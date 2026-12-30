@@ -22,6 +22,14 @@
 #include <immintrin.h>
 #endif
 
+#if defined(_MSC_VER)
+#  define STUBS_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#  define STUBS_NOINLINE __attribute__((noinline))
+#else
+#  define STUBS_NOINLINE
+#endif
+
 #if defined(__GNUC__) || defined(__clang__)
 #  define STUBS_LIKELY(x)    __builtin_expect(!!(x), 1)
 #  define STUBS_UNLIKELY(x)  __builtin_expect(!!(x), 0)
@@ -150,7 +158,7 @@ static int infamous_paused_probe(void)
 {
     using infamous_clock_probe::word; using infamous_clock_probe::base;
     static uint32_t lw = 0, lr = 0; static unsigned long long tw = 0, tr = 0;
-    if (!vm_base) return 0;
+    if (STUBS_UNLIKELY(!vm_base)) return 0;
     const unsigned long long now = GetTickCount64();
     const uint32_t w = word(base + 4), r = word(base + 0x24);
     if (w != lw) { lw = w; tw = now; }
@@ -211,7 +219,8 @@ static void pm_native_trim(ppu_context* ctx)
         vm_write32(h + 4, n);
     }
     static int logs = 0;
-    if (logs++ < 20) {
+    if (STUBS_UNLIKELY(logs < 20)) {
+        logs++;
         std::fprintf(stderr, "[pausemenu] rows %u of %u:", n, n0);
         for (uint32_t i = 0; i < n; i++) std::fprintf(stderr, " %05X", v[i]);
         std::fprintf(stderr, "\n");
@@ -509,9 +518,11 @@ uint32_t infamous_movie_pool(uint32_t player)
         g_movie_player_ea.store(player, std::memory_order_release);
     uint32_t pool = vm_read32(player + 0x4C);
     static int n = 0;
-    if (n++ < 8)
+    if (STUBS_UNLIKELY(n < 8)) {
+        n++;
         std::fprintf(stderr, "[infamous] movie texture pool player=0x%08X pool=0x%08X%s\n",
                      player, pool, pool ? "" : " (not ready, retrying)");
+    }
     return pool;
 }
 
@@ -532,7 +543,7 @@ void infamous_movie_pool_wait(uint32_t player)
     if (player >= 0x10000u && player < 0xC0000000u)
         g_movie_player_ea.store(player, std::memory_order_release);
     static int limit_ms = -1;
-    if (limit_ms < 0) {
+    if (STUBS_UNLIKELY(limit_ms < 0)) {
         const char* e = std::getenv("INFAMOUS_MOVIE_POOL_WAIT_MS");
         limit_ms = e ? std::atoi(e) : 0;   /* 2026-10-03: off by default; the real lwcond handshake delivers the pool */
     }
@@ -551,6 +562,12 @@ void infamous_movie_pool_wait(uint32_t player)
  * their cell is ready). Every 10 s: queries, not-ready answers, cells that turned ready + wait mean/max, cells
  * still waiting (and for how long), ready bits set. CELL_PROBE=0 disables. */
 #include <chrono>
+static STUBS_NOINLINE void inf_cell_probe_log(unsigned long q, unsigned long nr, unsigned long done,
+                                              double sum_ms, double max_ms, int nw, double oldest, int bits)
+{
+    std::fprintf(stderr, "[CELL] v151 10s: %lu ready-queries (%lu not ready); %lu cells became ready, wait mean %.0f ms max %.0f ms; %d still waiting (oldest %.0f ms); %d ready bits\n",
+                 q, nr, done, done ? sum_ms / done : 0.0, max_ms, nw, oldest, bits);
+}
 extern "C" void inf_cell_probe(uint32_t g, int32_t idx, int ready)
 {
     static int on = -1;
@@ -577,8 +594,7 @@ extern "C" void inf_cell_probe(uint32_t g, int32_t idx, int ready)
         for (int i = 0; i < 128; i++) if (waiting[i]) { nw++; double ms = std::chrono::duration<double, std::milli>(now - first[i]).count(); if (ms > oldest) oldest = ms; }
         int bits = 0;
         if (last_g) for (int w = 0; w < 4; w++) { bits += stubs_popcnt32(vm_read32(last_g + 4u * w)); }
-        std::fprintf(stderr, "[CELL] v151 10s: %lu ready-queries (%lu not ready); %lu cells became ready, wait mean %.0f ms max %.0f ms; %d still waiting (oldest %.0f ms); %d ready bits\n",
-                     q, nr, done, done ? sum_ms / done : 0.0, max_ms, nw, oldest, bits);
+        inf_cell_probe_log(q, nr, done, sum_ms, max_ms, nw, oldest, bits);
         win0 = now; q = nr = done = 0; sum_ms = max_ms = 0;
     }
 }
@@ -608,7 +624,7 @@ static unsigned s_al_last_frame = 0;
 static uint32_t s_al_player = 0; static uint16_t s_al_player_sz = 0; static unsigned s_al_player_off = 0;
 static uint32_t s_al_unnoted[256]; static uint32_t s_al_unnoted_set[512]; static int s_al_nun = 0; static uint32_t s_al_player_unnoted = 0;   /* v219c */
 static int s_al_env = -1, s_al_max = 0x30, s_al_all = 0, s_al_dump = 0, s_al_player_pos_on = 1;
-static void al_init_cfg(void)
+static STUBS_NOINLINE void al_init_cfg(void)
 {
     const char* e = std::getenv("ANIM_LOD");
     s_al_env = (e && *e == '1') ? 1 : 0;
@@ -656,7 +672,7 @@ static bool al_scan_range(const uint8_t* mem, uint32_t bytes, uint32_t lo, uint3
     }
     return false;
 }
-static bool al_is_player(uint32_t obj, unsigned* off_out)
+static STUBS_NOINLINE bool al_is_player(uint32_t obj, unsigned* off_out)
 {
     if (STUBS_UNLIKELY(s_al_env < 0)) al_init_cfg();
     if (!s_al_player_pos_on) return false;
@@ -740,7 +756,7 @@ static inline bool al_unnoted_insert_if_new(uint32_t obj)
 static inline bool al_enabled(void)
 {
     if (STUBS_UNLIKELY(s_al_env < 0)) al_init_cfg();
-    return s_al_env || (g_abx & 0x800000);
+    return STUBS_UNLIKELY(s_al_env != 0 || (g_abx & 0x800000) != 0);
 }
 static AlEnt* al_find(uint32_t obj, bool add)
 {
@@ -751,7 +767,7 @@ static AlEnt* al_find(uint32_t obj, bool add)
     }
     return nullptr;
 }
-static void al_report(unsigned frame)
+static STUBS_NOINLINE void al_report(unsigned frame)
 {
     if (!s_al_frames0) { s_al_frames0 = frame; return; }
     if (frame - s_al_frames0 < 600) return;
@@ -809,10 +825,14 @@ extern "C" void infamous_anim_lod_note(ppu_context* ctx)
     s_al_kick[szc >= 0x100u ? 15 : (szc >> 4) & 15]++;
 }
 /* trainer.cpp: the Player Model stand-in's animation job is replaced by Cole's bones (1 = skip, report done) */
+extern "C" uint32_t g_trainer_anim_ea;   /* 0 when no stand-in is live */
 extern "C" int infamous_trainer_anim_hook(uint32_t anim_obj);
 extern "C" int infamous_anim_lod_skip(ppu_context* ctx)
 {
-    if (STUBS_UNLIKELY(infamous_trainer_anim_hook((uint32_t)ctx->gpr[3]))) return 1;
+    if (STUBS_UNLIKELY(g_trainer_anim_ea != 0u)) {
+        const uint32_t anim = (uint32_t)ctx->gpr[3];
+        if (anim == g_trainer_anim_ea && infamous_trainer_anim_hook(anim)) return 1;
+    }
     if (STUBS_LIKELY(!al_enabled())) return 0;
     const unsigned frame = ppu_boot_frames_presented();
     if (STUBS_UNLIKELY(frame != s_al_last_frame)) { s_al_last_frame = frame; al_report(frame); }

@@ -48,6 +48,11 @@ extern PPU_THREAD_LOCAL ppu_context* g_active_ctx;          /* ppu_loader.cpp */
 extern PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);     /* lifted code */
 }
 
+/* Animation object whose job the Player Model stand-in replaces (read by stubs.cpp's per-job hook). */
+extern "C" {
+uint32_t g_trainer_anim_ea = 0;
+}
+
 namespace {
 
 /* ---- addresses ------------------------------------------------------------------------------------------------ */
@@ -103,14 +108,14 @@ uint32_t player_object()
     const uint32_t v0 = vm_read32(kPlayerSlots[0]);
     const uint32_t v1 = vm_read32(kPlayerSlots[1]);
     const uint32_t v2 = vm_read32(kPlayerSlots[2]);
-    const uint32_t v3 = vm_read32(kPlayerSlots[3]);
-    const uint32_t v4 = vm_read32(kPlayerSlots[4]);
-    /* Exact majority vote (first valid heap_ptr with highest votes >= 2). */
-    const uint32_t v[5] = { v0, v1, v2, v3, v4 };
     uint32_t best = 0; int best_votes = 0;
     if (TR_LIKELY(heap_ptr(v0) && v0 == v1 && v0 == v2)) {
+        /* Exact majority vote: the first three slots already agree. */
         best = v0; best_votes = 3;
     } else {
+        const uint32_t v3 = vm_read32(kPlayerSlots[3]);
+        const uint32_t v4 = vm_read32(kPlayerSlots[4]);
+        const uint32_t v[5] = { v0, v1, v2, v3, v4 };
         for (int i = 0; i < 5; ++i) {
             const uint32_t cand = v[i];
             if (!heap_ptr(cand)) continue;
@@ -410,7 +415,7 @@ std::atomic<int>      g_model_req{0};       /* row value: 0 = Cole, 1..kCharsN =
 std::atomic<int>      g_model_status{0};    /* 0 Cole, 3 loading, 1 preparing, 2 live, -1 nobody nearby, -2 failed */
 std::atomic<uint32_t> g_model_show{0};      /* model id shown in the row */
 int      s_model_k = 0;
-uint32_t s_si = 0, s_si_anim = 0, s_cole = 0;
+uint32_t s_si = 0, s_cole = 0;
 bool     s_si_coll_off = false, s_rt_ok = false, s_si_spawned = false;
 BindCap  s_cap_cole, s_cap_ped;
 Retarget s_rt;
@@ -475,7 +480,7 @@ void standin_release(const char* why)
     g_frozen_actor.store(0);
     if (s_si && s_si_team_set && actor_ok(s_si)) vm_write32(s_si + kOffTeam, s_si_team);
     s_si_team_set = false;
-    s_si = s_si_anim = 0; s_si_coll_off = false; s_rt_ok = false; s_si_spawned = false; s_cap_ped.obj = 0; s_cap_ped.state = 0; s_cap_ped.tries = 0;
+    s_si = 0; g_trainer_anim_ea = 0; s_si_coll_off = false; s_rt_ok = false; s_si_spawned = false; s_cap_ped.obj = 0; s_cap_ped.state = 0; s_cap_ped.tries = 0;
 }
 
 /* Put the ped on Cole's feet with Cole's heading. */
@@ -805,7 +810,7 @@ void model_tick(uint32_t cole)
         /* user 2026-10-22: the shared-only head fix (session 6d) suits Zeke but stretched Kessler/Trish heads -> Zeke only */
         if (!build_retarget(s_cap_ped, s_cap_cole, s_rt, s_char == 0, s_char != 0 && s_char != 2)) {   /* head lock: not Zeke / Kessler */ model_fail("retarget failed"); return; }
         s_rt_ok = true;
-        s_si_anim = vm_read32(s_si + kOffAnim);
+        g_trainer_anim_ea = vm_read32(s_si + kOffAnim);
         guest_call1(func_00200568, kCollOff, s_si + kOffCollList); s_si_coll_off = true;
         g_model_status.store(2);
         std::fprintf(stderr, "[TRAINER] player model LIVE: 0x%08X (%d bones) wears Cole (%d): %d shared bones (%d hand bones on the wrist, %d on the head), "
@@ -838,6 +843,30 @@ std::atomic<int> g_res_refill{0};     std::atomic<long long> g_res_refill_ms{0};
 std::atomic<int> g_res_enemies{0};    std::atomic<long long> g_res_enemies_ms{0};
 std::atomic<int> g_res_civilians{0};  std::atomic<long long> g_res_civilians_ms{0};
 
+/* Cached activity flags: idle gameplay ticks and the closed-menu HUD take one atomic load.
+ * Render-thread toggle/request bits live here alongside main-thread runtime-state bit TF_RUNTIME. */
+enum : uint32_t {
+    TF_GOD        = 1u << 0,
+    TF_ENERGY     = 1u << 1,
+    TF_MAXHP      = 1u << 2,
+    TF_HIDE       = 1u << 3,
+    TF_MODEL      = 1u << 4,
+    TF_SPEED      = 1u << 5,
+    TF_REQ_REFILL = 1u << 8,
+    TF_REQ_XP     = 1u << 9,
+    TF_REQ_KARMA  = 1u << 10,
+    TF_REQ_KILL   = 1u << 11,
+    TF_RUNTIME    = 1u << 12,
+};
+constexpr uint32_t kReqMask  = TF_REQ_REFILL | TF_REQ_XP | TF_REQ_KARMA | TF_REQ_KILL;
+constexpr uint32_t kTickMask = ~TF_SPEED;
+std::atomic<uint32_t> g_tick_flags{0};
+inline void tick_flag_set(uint32_t bit, bool on)
+{
+    if (on) g_tick_flags.fetch_or(bit, std::memory_order_acq_rel);
+    else    g_tick_flags.fetch_and(~bit, std::memory_order_acq_rel);
+}
+
 /* ---- main-thread work ----------------------------------------------------------------------------------------- */
 int kill_matching(int which)
 {
@@ -869,29 +898,25 @@ void trainer_tick(void)
      * (upgrade) -> add the same amount to the base, so the multiplier does not compound. */
     static uint32_t s_obj = 0, s_hidden = 0;
     static float s_base = 0.0f, s_written = 0.0f;
+    static bool s_runtime_bit = false;
 
-    /* Idle fast path: zero guest VM reads when no trainer feature, request or active state is enabled. */
+    /* Idle fast path: one cached flag load, zero guest VM reads or formatting. */
+    const uint32_t flags = g_tick_flags.load(std::memory_order_acquire);
+    if (TR_LIKELY((flags & kTickMask) == 0u)) return;
+    if (flags & kReqMask) g_tick_flags.fetch_and(~kReqMask, std::memory_order_acq_rel);
+
     const int maxhp_idx = g_maxhp.load(std::memory_order_relaxed);
     const int god_on = g_god.load(std::memory_order_relaxed);
     const int energy_on = g_energy.load(std::memory_order_relaxed);
     const int hide_on = g_hide_cole.load(std::memory_order_relaxed);
-    const int model_want = g_model_req.load(std::memory_order_relaxed);
-    const int pending_req = g_req_refill.load(std::memory_order_relaxed) |
-                            g_req_xp.load(std::memory_order_relaxed) |
-                            g_req_karma.load(std::memory_order_relaxed) |
-                            g_req_kill.load(std::memory_order_relaxed);
-    if (TR_LIKELY(!(maxhp_idx | god_on | energy_on | hide_on | model_want | pending_req |
-                    s_model_k | s_si | (s_char >= 0) | s_hidden) && s_base <= 0.0f)) {
-        return;
-    }
 
     const uint32_t obj = player_object();
 
     if (obj != s_obj) { s_obj = obj; s_base = s_written = 0.0f; }
     if (obj) {
         const int k = kMaxHpMult[maxhp_idx];
-        const float mx = rdf(obj + kOffHpMax);
         if (k > 1) {
+            const float mx = rdf(obj + kOffHpMax);
             if (s_base <= 0.0f) s_base = mx;
             else if (s_written > 0.0f && mx != s_written) s_base = mx < s_written ? mx : s_base + (mx - s_written);
             const float want = s_base * (float)k;
@@ -901,6 +926,7 @@ void trainer_tick(void)
             }
             s_written = want;
         } else if (s_base > 0.0f) {
+            const float mx = rdf(obj + kOffHpMax);
             if (mx == s_written) {
                 wrf(obj + kOffHpMax, s_base);
                 if (rdf(obj + kOffHp) > s_base) wrf(obj + kOffHp, s_base);
@@ -934,7 +960,7 @@ void trainer_tick(void)
     /* Super speed lives in the movement hooks below (infamous_trainer_move_pre / _set), not in this tick. */
 
     /* Player Model: the stand-in ped (captures bind poses first, then follows Cole every frame). */
-    model_tick(obj);
+    if ((flags & (TF_MODEL | TF_RUNTIME)) != 0u || s_model_k || s_si || s_char >= 0) model_tick(obj);
 
     /* Hide Cole (Player Model step 1): keep his draw slot out of the draw list while the row is on (the game re-adds it
      * on respawn / refresh -- removed again next frame).  Off: the game's refresh puts him back.  Also on while a
@@ -990,6 +1016,14 @@ void trainer_tick(void)
             g_res_civilians.store(n); g_res_civilians_ms.store(now_ms());
             std::fprintf(stderr, "[TRAINER] killed %d civilians\n", n);
         }
+    }
+
+    /* Keep the cached runtime-state bit in sync for the idle fast path. */
+    const bool busy = s_model_k != 0 || s_si != 0 || s_char >= 0 || s_hidden != 0 || !(s_base <= 0.0f);
+    if (TR_UNLIKELY(busy != s_runtime_bit)) {
+        s_runtime_bit = busy;
+        if (busy) g_tick_flags.fetch_or(TF_RUNTIME, std::memory_order_release);
+        else      g_tick_flags.fetch_and(~TF_RUNTIME, std::memory_order_release);
     }
 }
 
@@ -1075,36 +1109,55 @@ void api_change(int i, int dir)
     switch (i) {
     case R_GOD: {
         const int v = !g_god.load(); g_god.store(v);
+        tick_flag_set(TF_GOD, v != 0);
         std::fprintf(stderr, "[TRAINER] god mode %s\n", v ? "ON" : "OFF");
         break; }
     case R_ENERGY: {
         const int v = !g_energy.load(); g_energy.store(v);
+        tick_flag_set(TF_ENERGY, v != 0);
         std::fprintf(stderr, "[TRAINER] infinite energy %s\n", v ? "ON" : "OFF");
         break; }
     case R_MAXHP: {
         const int d = dir < 0 ? -1 : 1;
-        g_maxhp.store((g_maxhp.load() + d + kMaxHpN) % kMaxHpN);
+        const int v = (g_maxhp.load() + d + kMaxHpN) % kMaxHpN;
+        g_maxhp.store(v);
+        tick_flag_set(TF_MAXHP, v != 0);
         break; }
     case R_SPEED: {
         const int d = dir < 0 ? -1 : 1;
         const int v = (g_speed.load() + d + kSpeedN) % kSpeedN; g_speed.store(v);
+        tick_flag_set(TF_SPEED, v != 0);
         std::fprintf(stderr, "[TRAINER] super speed %s\n", kSpeedName[v]);
         break; }
     case R_MODEL: {
         const int d = dir < 0 ? -1 : 1;
         const int v = (g_model_req.load() + d + kModelPed + 1) % (kModelPed + 1); g_model_req.store(v);
+        tick_flag_set(TF_MODEL, v != 0);
         std::fprintf(stderr, "[TRAINER] player model -> %d\n", v);
         break; }
     case R_HIDE_COLE: {
         const int v = !g_hide_cole.load(); g_hide_cole.store(v);
+        tick_flag_set(TF_HIDE, v != 0);
         std::fprintf(stderr, "[TRAINER] hide Cole %s\n", v ? "ON" : "OFF");
         break; }
-    case R_REFILL:         if (dir == 0) g_req_refill.store(1); break;
-    case R_XP:             if (dir == 0) g_req_xp.fetch_add(1); break;
-    case R_KARMA_GOOD:     if (dir == 0) g_req_karma.fetch_add(1); break;
-    case R_KARMA_EVIL:     if (dir == 0) g_req_karma.fetch_sub(1); break;
-    case R_KILL_ENEMIES:   if (dir == 0) g_req_kill.fetch_or(KILL_ENEMIES); break;
-    case R_KILL_CIVILIANS: if (dir == 0) g_req_kill.fetch_or(KILL_CIVILIANS); break;
+    case R_REFILL:
+        if (dir == 0) { g_req_refill.store(1); g_tick_flags.fetch_or(TF_REQ_REFILL, std::memory_order_release); }
+        break;
+    case R_XP:
+        if (dir == 0) { g_req_xp.fetch_add(1); g_tick_flags.fetch_or(TF_REQ_XP, std::memory_order_release); }
+        break;
+    case R_KARMA_GOOD:
+        if (dir == 0) { g_req_karma.fetch_add(1); g_tick_flags.fetch_or(TF_REQ_KARMA, std::memory_order_release); }
+        break;
+    case R_KARMA_EVIL:
+        if (dir == 0) { g_req_karma.fetch_sub(1); g_tick_flags.fetch_or(TF_REQ_KARMA, std::memory_order_release); }
+        break;
+    case R_KILL_ENEMIES:
+        if (dir == 0) { g_req_kill.fetch_or(KILL_ENEMIES); g_tick_flags.fetch_or(TF_REQ_KILL, std::memory_order_release); }
+        break;
+    case R_KILL_CIVILIANS:
+        if (dir == 0) { g_req_kill.fetch_or(KILL_CIVILIANS); g_tick_flags.fetch_or(TF_REQ_KILL, std::memory_order_release); }
+        break;
     default: break;
     }
 }
@@ -1120,6 +1173,7 @@ int api_status(char* t, size_t cap)
 
 int api_hud(char* t, size_t cap)
 {
+    if (TR_LIKELY(g_tick_flags.load(std::memory_order_acquire) == 0u)) return 0;
     const int god = g_god.load(std::memory_order_relaxed);
     const int k = g_maxhp.load(std::memory_order_relaxed);
     const int en = g_energy.load(std::memory_order_relaxed);
@@ -1241,7 +1295,7 @@ bool freeze_hooks_install()
  * job is not kicked ("done"); its bones are Cole's, written here and in the tick.  1 = skip. */
 extern "C" int infamous_trainer_anim_hook(uint32_t anim)
 {
-    if (TR_LIKELY(!s_si_anim || anim != s_si_anim)) return 0;
+    if (TR_LIKELY(!g_trainer_anim_ea || anim != g_trainer_anim_ea)) return 0;
     if (!standin_live()) return 0;
     standin_write_bones();
     return 1;

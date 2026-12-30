@@ -52,6 +52,8 @@ extern "C" volatile int g_ab_phase;
 
 namespace carv {
 static uint8_t s_init = 0, s_vis = 0, s_phase = 0, s_k_active = 0, s_any = 0;
+/* 0 = uninitialized, 1 = initialized/inactive, 2 = initialized/active (hot-path single-byte state) */
+static uint8_t s_vis_state = 0, s_dscale_state = 0;
 static float s_k = 1.0f, s_radius = 0.0f, s_spmin = 0.0f, s_spvr = 0.0f, s_spmin2 = 0.0f;
 static double s_k2 = 1.0, s_inv_k2 = 1.0;
 static const uint32_t EA_SPAWN_MIN2 = 0x0076B564u, EA_SPAWN_VISR = 0x0076B580u;   /* traffic-module literal pool */
@@ -80,6 +82,8 @@ static void init()
     s_spmin2 = s_spmin * s_spmin;
     e = std::getenv("CAR_V233_PHASE");     s_phase = (e && *e == '1') ? 1 : 0;
     s_any = (s_vis || s_k_active || s_radius > 0.0f || s_spmin > 0.0f || s_spvr > 0.0f) ? 1 : 0;
+    s_dscale_state = s_k_active ? 2 : 1;
+    s_vis_state = s_any ? 2 : 1;
     if (s_any)
         std::fprintf(stderr, "[CARVIS] v233A car probe %s, CAR_DIST_SCALE x%.2f, CAR_TRAFFIC_RADIUS %.0f, CAR_SPAWN_MIN_DIST %.0f, CAR_SPAWN_VIS_RADIUS %.0f (0 = game)%s\n",
                      s_vis ? "ON" : "off", s_k, s_radius, s_spmin, s_spvr, s_phase ? ", CAR_V233_PHASE: even=new, odd=original" : "");
@@ -177,12 +181,14 @@ static void traffic_tick()
 {
     if (s_spmin > 0.0f) { const float d2 = knobs_now() ? s_spmin2 : 2.5e7f; if (rf(EA_SPAWN_MIN2) != d2) wf(EA_SPAWN_MIN2, d2); }
     if (s_spvr > 0.0f)  { const float r = knobs_now() ? s_spvr : 1000.0f;  if (rf(EA_SPAWN_VISR) != r) wf(EA_SPAWN_VISR, r); }
+    if (CARV_LIKELY(!(s_vis || s_k_active || s_radius > 0.0f))) return;   /* spawn knobs only: no traffic scan */
     const uint32_t tm = vm_read32(0x00917144u);
     if (!va(tm)) return;
     if (s_radius > 0.0f) {
         const float want = knobs_now() ? s_radius : 14000.0f;   /* odd phase = game default */
         if (rf(tm + 0xA0) != want) { wf(tm + 0xA0, want); vm_write8(0x00917140u, 1); }
     }
+    if (CARV_LIKELY(!(s_vis || s_k_active))) return;   /* radius knob only: no table/log bookkeeping */
     const uint32_t slots = vm_read32(tm + 0x130), objs = vm_read32(tm + 0x140);
     int n = (int)vm_read32(tm + 0x134);
     if (!va(slots) || !va(objs) || n <= 0) return;
@@ -198,7 +204,8 @@ static void traffic_tick()
                 if (va(inst)) { const int idx = find_or_add(inst); if (idx >= 0) s_tab_flags[idx] |= F_TRAFFIC; } }
             continue;
         }
-        float p[3] = { rf(sl + 0x80), rf(sl + 0x84), rf(sl + 0x88) };
+        float p[3] = { 0.0f, 0.0f, 0.0f };
+        if (s_vis) { p[0] = rf(sl + 0x80); p[1] = rf(sl + 0x84); p[2] = rf(sl + 0x88); }
         if (prev) {
             s_despawn_n++;
             if (s_vis) std::fprintf(stderr, "[CARVIS] f%u despawn slot %d obj 0x%08X at d_cole %.0f d_cam %.0f ang %.0f\n",
@@ -210,12 +217,14 @@ static void traffic_tick()
             uint32_t model = 0;
             if (va(inst)) { model = vm_read32(inst); add_vmodel(model);
                 const int idx = find_or_add(inst); if (idx >= 0) s_tab_flags[idx] |= F_TRAFFIC; }
-            const float dc = dist3(p, s_cam), ang = view_angle(p);
-            s_spawn_n++; if (ang < 50.0f) s_spawn_front++; if (dc < 6000.0f) s_spawn_lt60++;
-            s_spawn_hist[dc >= 15000.0f ? 15 : (int)(dc / 1000.0f)]++;
-            if (s_vis) std::fprintf(stderr, "[CARVIS] f%u spawn slot %d obj 0x%08X inst 0x%08X model 0x%08X at (%.0f %.0f %.0f) d_cole %.0f d_cam %.0f ang %.0f%s | radius %.0f max %d\n",
-                                    s_frame, i, obj, inst, model, p[0], p[1], p[2], dist3(p, s_cole), dc, ang, ang < 50.0f ? " FRONT" : "",
-                                    rf(tm + 0xA0), (int)vm_read32(tm + 0x60));
+            if (s_vis) {
+                const float dc = dist3(p, s_cam), ang = view_angle(p);
+                s_spawn_n++; if (ang < 50.0f) s_spawn_front++; if (dc < 6000.0f) s_spawn_lt60++;
+                s_spawn_hist[dc >= 15000.0f ? 15 : (int)(dc / 1000.0f)]++;
+                std::fprintf(stderr, "[CARVIS] f%u spawn slot %d obj 0x%08X inst 0x%08X model 0x%08X at (%.0f %.0f %.0f) d_cole %.0f d_cam %.0f ang %.0f%s | radius %.0f max %d\n",
+                                        s_frame, i, obj, inst, model, p[0], p[1], p[2], dist3(p, s_cole), dc, ang, ang < 50.0f ? " FRONT" : "",
+                                        rf(tm + 0xA0), (int)vm_read32(tm + 0x60));
+            }
         }
     }
 }
@@ -250,9 +259,9 @@ static void report()
 static void frame_tick(unsigned fr)
 {
     s_frame = fr;
-    s_cole[0] = rf(0x00915430u); s_cole[1] = rf(0x00915434u); s_cole[2] = rf(0x00915438u);
+    if (s_vis) { s_cole[0] = rf(0x00915430u); s_cole[1] = rf(0x00915434u); s_cole[2] = rf(0x00915438u); }
     traffic_tick();
-    report();
+    if (s_vis) report();
 }
 } /* namespace carv */
 
@@ -291,18 +300,17 @@ extern "C" void car_pop_leave(void) { s_pop_cur = 0; }
  * scaling modes 0+1 or 1 alone left almost no parked cars (tested 2026-10-30). */
 extern "C" double car_park_scale_mode(int mode)
 {
-    static uint8_t s_pop_init = 0, s_pop_active = 0;
+    static uint8_t s_pop_state = 0;   /* 0 = uninitialized, 1 = game default, 2 = scaled */
     static double k = 1.0; static int mask = 7;
-    if (CARV_UNLIKELY(!s_pop_init)) {
-        s_pop_init = 1;
+    if (CARV_UNLIKELY(s_pop_state == 0)) {
         const char* e = std::getenv("CAR_PARK_SCALE");
         k = e ? std::atof(e) : 1.0;
         if (!(k >= 0.25 && k <= 8.0)) k = 1.0;
-        s_pop_active = (k != 1.0) ? 1 : 0;
         e = std::getenv("CAR_PARK_MODES"); if (e && *e) mask = std::atoi(e);
+        s_pop_state = (k != 1.0) ? 2 : 1;
         std::fprintf(stderr, "[CARPARK] parked-car spawner regions x%.2f (CAR_PARK_SCALE; 1 = game), modes mask %d (CAR_PARK_MODES)\n", k, mask);
     }
-    if (CARV_LIKELY(!s_pop_active)) return 1.0;
+    if (CARV_LIKELY(s_pop_state == 1)) return 1.0;
     const uint32_t cur = s_pop_cur;
     if (mode < 0 || mode > 7 || !((mask >> mode) & 1) || !cur || !car_pop_is_veh(cur)) return 1.0;
     { static int seen = 0; if (!((seen >> mode) & 1)) { seen |= 1 << mode;
@@ -333,8 +341,10 @@ extern "C" void car_pop_vehicle(void)
 extern "C" double car_v233_dscale(ppu_context* ctx)
 {
     using namespace carv;
-    if (CARV_UNLIKELY(!s_init)) init();
-    if (CARV_LIKELY(!s_k_active || !knobs_now())) return 1.0;
+    const uint8_t st = s_dscale_state;
+    if (CARV_LIKELY(st == 1)) return 1.0;
+    if (CARV_UNLIKELY(st == 0)) { init(); if (CARV_LIKELY(s_dscale_state == 1)) return 1.0; }
+    if (CARV_UNLIKELY(!knobs_now())) return 1.0;
     const uint32_t inst = (uint32_t)ctx->gpr[27];
     int empty = -1;
     int idx = find_slot(inst, &empty);
@@ -353,8 +363,9 @@ extern "C" double car_v233_dscale(ppu_context* ctx)
 extern "C" void car_v233_vis(ppu_context* ctx)
 {
     using namespace carv;
-    if (CARV_UNLIKELY(!s_init)) init();
-    if (CARV_LIKELY(!s_any)) return;
+    const uint8_t st = s_vis_state;
+    if (CARV_LIKELY(st == 1)) return;
+    if (CARV_UNLIKELY(st == 0)) { init(); if (CARV_LIKELY(s_vis_state == 1)) return; }
     const unsigned fr = ppu_boot_frames_presented();
     if (fr != s_frame) frame_tick(fr);
     if (CARV_LIKELY(!s_vis)) return;

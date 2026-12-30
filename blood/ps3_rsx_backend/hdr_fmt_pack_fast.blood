@@ -1,0 +1,306 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable HDR render-target format pack/unpack batch kernels
+//
+// Hardware-agnostic, zero-allocation implementations using only portable
+// `std.f32` and `std.u32` operations. No architecture or vendor intrinsics are
+// used:
+//   - R10G10B10A2_UNORM (HDR10 swapchain) pack/unpack
+//   - R11G11B10_FLOAT (HDR lighting target) pack/unpack
+//
+// Every kernel validates all slice bounds before writing; rejected calls
+// return -1 and leave the destination untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// R10G10B10A2_UNORM helpers.
+// ----------------------------------------------------------------------------
+
+// Clamp to [0.0, 1.0] with NaN sanitized to 0.0.
+@inline(always)
+@overflow(wrap)
+priv fn hdr_fmt_sat_unorm(v: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        0.0f32
+    } else if v <= 0.0f32 {
+        0.0f32
+    } else if v >= 1.0f32 {
+        1.0f32
+    } else {
+        v
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hdr_fmt_pack_unorm10(v: f32) -> u32 {
+    std.f32.round(hdr_fmt_sat_unorm(v) * 1023.0f32).to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hdr_fmt_pack_unorm2(v: f32) -> u32 {
+    std.f32.round(hdr_fmt_sat_unorm(v) * 3.0f32).to_u32()
+}
+
+// ----------------------------------------------------------------------------
+// Pack R,G,B,A f32 pixels into R10G10B10A2_UNORM words.
+//
+// Layout: (a2 << 30) | (b10 << 20) | (g10 << 10) | r10.
+// Channels are clamped to [0.0, 1.0] (NaN -> 0.0) before quantization.
+// Returns `count`, or -1 when any slice bound is exceeded.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pack_r10g10b10a2_unorm_batch(
+    src_rgba: [f32],
+    count: u32,
+    mut dst_u32: [u32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n * 4u64 > src_rgba.len() {
+        return -1i32
+    }
+    if n > dst_u32.len() {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let s = i * 4u64
+        let r = hdr_fmt_pack_unorm10(src_rgba[s])
+        let g = hdr_fmt_pack_unorm10(src_rgba[s + 1u64])
+        let b = hdr_fmt_pack_unorm10(src_rgba[s + 2u64])
+        let a = hdr_fmt_pack_unorm2(src_rgba[s + 3u64])
+        dst_u32[i] = (a << 30u32) | (b << 20u32) | (g << 10u32) | r
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Unpack R10G10B10A2_UNORM words into R,G,B,A f32 pixels.
+//
+// Exact inverse of `native_rsx_pack_r10g10b10a2_unorm_batch`.
+// Returns `count`, or -1 when any slice bound is exceeded.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_unpack_r10g10b10a2_unorm_batch(
+    src_u32: [u32],
+    count: u32,
+    mut dst_rgba: [f32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n > src_u32.len() {
+        return -1i32
+    }
+    if n * 4u64 > dst_rgba.len() {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let w = src_u32[i]
+        let d = i * 4u64
+        dst_rgba[d] = (w & 0x3FFu32).to_f32() / 1023.0f32
+        dst_rgba[d + 1u64] = ((w >> 10u32) & 0x3FFu32).to_f32() / 1023.0f32
+        dst_rgba[d + 2u64] = ((w >> 20u32) & 0x3FFu32).to_f32() / 1023.0f32
+        dst_rgba[d + 3u64] = ((w >> 30u32) & 0x3u32).to_f32() / 3.0f32
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// R11G11B10_FLOAT helpers.
+//
+// Unsigned 5-bit-exponent floating point (bias 15) with no sign bit:
+//   - 11-bit fields (R/G): 6-bit mantissa, max finite 65024, Inf 0x7C0
+//   - 10-bit field  (B):   5-bit mantissa, max finite 64512, Inf 0x3E0
+// ----------------------------------------------------------------------------
+
+// Pack one f32 into an unsigned reduced-float field with `mant_bits`
+// mantissa bits. Negative values and NaN map to 0, finite overflow clamps to
+// the field's max finite encoding, +Inf maps to the field's Inf encoding.
+// Normal and subnormal outputs use round-to-nearest-even.
+@inline(always)
+@overflow(wrap)
+priv fn hdr_fmt_pack_ufield(v: f32, mant_bits: u32) -> u32 {
+    let max_finite = if mant_bits == 6u32 { 65024.0f32 } else { 64512.0f32 }
+    let max_bits = if mant_bits == 6u32 { 0x7BFu32 } else { 0x3DFu32 }
+    let inf_bits = if mant_bits == 6u32 { 0x7C0u32 } else { 0x3E0u32 }
+
+    if std.f32.is_nan(v) {
+        return 0u32
+    }
+    let raw = std.f32.to_bits(v)
+    if (raw & 0x80000000u32) != 0u32 {
+        return 0u32
+    }
+    if (raw & 0x7F800000u32) == 0x7F800000u32 {
+        return inf_bits
+    }
+    if v > max_finite {
+        return max_bits
+    }
+
+    let exp8 = (raw >> 23u32) & 0xFFu32
+    if exp8 == 0u32 {
+        return 0u32
+    }
+    let mant23 = raw & 0x7FFFFFu32
+    let e = exp8.to_i32() - 127i32
+
+    if e >= -14i32 {
+        if e > 15i32 {
+            return max_bits
+        }
+        let target_exp = (e + 15i32).to_u32()
+        let shift = 23u32 - mant_bits
+        let q0 = mant23 >> shift
+        let rem = mant23 & ((1u32 << shift) - 1u32)
+        let half = 1u32 << (shift - 1u32)
+        let q = q0
+        if rem > half || (rem == half && (q & 1u32) != 0u32) {
+            q = q + 1u32
+        }
+        if q >= (1u32 << mant_bits) {
+            if target_exp >= 30u32 {
+                return max_bits
+            }
+            return (target_exp + 1u32) << mant_bits
+        }
+        (target_exp << mant_bits) | q
+    } else {
+        let m23 = (1u32 << 23u32) | mant23
+        let s_i = (9i32 - mant_bits.to_i32()) - e
+        if s_i >= 25i32 {
+            return 0u32
+        }
+        let s = s_i.to_u32()
+        let q0 = m23 >> s
+        let rem = m23 & ((1u32 << s) - 1u32)
+        let half = 1u32 << (s - 1u32)
+        let q = q0
+        if rem > half || (rem == half && (q & 1u32) != 0u32) {
+            q = q + 1u32
+        }
+        if q >= (1u32 << mant_bits) {
+            return 1u32 << mant_bits
+        }
+        q
+    }
+}
+
+// Unpack one unsigned reduced-float field into f32.
+@inline(always)
+@overflow(wrap)
+priv fn hdr_fmt_unpack_ufield(bits: u32, mant_bits: u32) -> f32 {
+    let mant_mask = (1u32 << mant_bits) - 1u32
+    let exp = (bits >> mant_bits) & 0x1Fu32
+    let mant = bits & mant_mask
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return 0.0f32
+        }
+        let unit_exp = (127i32 - 14i32 - mant_bits.to_i32()).to_u32()
+        return mant.to_f32() * std.f32.from_bits(unit_exp << 23u32)
+    }
+    if exp == 31u32 {
+        if mant == 0u32 {
+            return std.f32.from_bits(0x7F800000u32)
+        }
+        return std.f32.from_bits(
+            0x7F800000u32 | 0x400000u32 | (mant << (23u32 - mant_bits)),
+        )
+    }
+    let f32_exp = exp + 112u32
+    let f32_mant = mant << (23u32 - mant_bits)
+    std.f32.from_bits((f32_exp << 23u32) | f32_mant)
+}
+
+// ----------------------------------------------------------------------------
+// Pack R,G,B f32 values into R11G11B10_FLOAT words.
+//
+// Layout: (b10 << 22) | (g11 << 11) | r11. Negative values and NaN clamp to
+// 0, finite overflow clamps to the channel's max finite value, +Inf encodes
+// as Inf. Returns `count`, or -1 when any slice bound is exceeded.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pack_r11g11b10_float_batch(
+    src_rgb: [f32],
+    count: u32,
+    mut dst_u32: [u32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n * 3u64 > src_rgb.len() {
+        return -1i32
+    }
+    if n > dst_u32.len() {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let s = i * 3u64
+        let r = hdr_fmt_pack_ufield(src_rgb[s], 6u32)
+        let g = hdr_fmt_pack_ufield(src_rgb[s + 1u64], 6u32)
+        let b = hdr_fmt_pack_ufield(src_rgb[s + 2u64], 5u32)
+        dst_u32[i] = (b << 22u32) | (g << 11u32) | r
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Unpack R11G11B10_FLOAT words into R,G,B f32 values.
+//
+// Exact inverse of `native_rsx_pack_r11g11b10_float_batch`, including
+// subnormal, zero, Inf and NaN encodings. Returns `count`, or -1 when any
+// slice bound is exceeded.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_unpack_r11g11b10_float_batch(
+    src_u32: [u32],
+    count: u32,
+    mut dst_rgb: [f32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n > src_u32.len() {
+        return -1i32
+    }
+    if n * 3u64 > dst_rgb.len() {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let w = src_u32[i]
+        let d = i * 3u64
+        dst_rgb[d] = hdr_fmt_unpack_ufield(w & 0x7FFu32, 6u32)
+        dst_rgb[d + 1u64] = hdr_fmt_unpack_ufield((w >> 11u32) & 0x7FFu32, 6u32)
+        dst_rgb[d + 2u64] = hdr_fmt_unpack_ufield((w >> 22u32) & 0x3FFu32, 5u32)
+        i += 1u64
+    }
+    count.to_i32()
+}

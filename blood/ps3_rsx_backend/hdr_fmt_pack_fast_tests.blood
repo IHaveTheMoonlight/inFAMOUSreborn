@@ -1,0 +1,574 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for hdr_fmt_pack_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn hdrp_t_bits_eq(a: f32, b: f32) -> bool {
+    std.f32.to_bits(a) == std.f32.to_bits(b)
+}
+
+@inline
+@overflow(wrap)
+priv fn hdrp_t_pow2(e: i32) -> f32 {
+    std.f32.from_bits(((127i32 + e).to_u32()) << 23u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn hdrp_t_sat01(v: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        0.0f32
+    } else if v <= 0.0f32 {
+        0.0f32
+    } else if v >= 1.0f32 {
+        1.0f32
+    } else {
+        v
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn hdrp_t_ref_pack_r10(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    let rq = std.f32.round(hdrp_t_sat01(r) * 1023.0f32).to_u32()
+    let gq = std.f32.round(hdrp_t_sat01(g) * 1023.0f32).to_u32()
+    let bq = std.f32.round(hdrp_t_sat01(b) * 1023.0f32).to_u32()
+    let aq = std.f32.round(hdrp_t_sat01(a) * 3.0f32).to_u32()
+    (aq << 30u32) | (bq << 20u32) | (gq << 10u32) | rq
+}
+
+// ----------------------------------------------------------------------------
+// R10G10B10A2_UNORM pack/unpack
+// ----------------------------------------------------------------------------
+
+test "hdr_fmt_pack R10G10B10A2 pack known values, clamping and NaN" {
+    let src: [f32; 32] = [0.0f32; 32]
+    let dst: [u32; 8] = [0xDEADBEEFu32; 8]
+
+    // 0, 0.5, 1, and out-of-range / NaN pixels.
+    src[0] = 0.0f32
+    src[1] = 0.0f32
+    src[2] = 0.0f32
+    src[3] = 0.0f32
+    src[4] = 0.5f32
+    src[5] = 0.5f32
+    src[6] = 0.5f32
+    src[7] = 0.5f32
+    src[8] = 1.0f32
+    src[9] = 1.0f32
+    src[10] = 1.0f32
+    src[11] = 1.0f32
+    src[12] = -1.0f32
+    src[13] = 2.0f32
+    src[14] = std.f32.from_bits(0x7FC00000u32)
+    src[15] = 1.5f32
+    src[16] = 2.0f32
+    src[17] = -1.0f32
+    src[18] = std.f32.from_bits(0x7F800000u32)
+    src[19] = std.f32.from_bits(0xFF800000u32)
+    src[20] = std.f32.from_bits(0x7FC00000u32)
+    src[21] = std.f32.from_bits(0xFFC00000u32)
+    src[22] = std.f32.from_bits(0xFF800000u32)
+    src[23] = std.f32.from_bits(0x7F800000u32)
+    src[24] = 0.25f32
+    src[25] = 0.75f32
+    src[26] = 0.125f32
+    src[27] = 0.875f32
+
+    assert native_rsx_pack_r10g10b10a2_unorm_batch(src, 7u32, mut dst) == 7i32
+    assert dst[0] == 0x00000000u32
+    assert dst[1] == 0xA0080200u32
+    assert dst[2] == 0xFFFFFFFFu32
+    assert dst[3] == 0xC00FFC00u32
+    assert dst[4] == 0x3FF003FFu32
+    assert dst[5] == 0xC0000000u32
+    assert dst[6] == hdrp_t_ref_pack_r10(0.25f32, 0.75f32, 0.125f32, 0.875f32)
+    assert dst[7] == 0xDEADBEEFu32
+}
+
+test "hdr_fmt_pack R10G10B10A2 unpack exact values and roundtrip counts" {
+    let words: [u32; 6] = [
+        0x00000000u32,
+        0xFFFFFFFFu32,
+        0x00000001u32,
+        0x00000400u32,
+        0x00100000u32,
+        0x40000000u32,
+    ]
+    let out: [f32; 24] = [123.5f32; 24]
+    assert native_rsx_unpack_r10g10b10a2_unorm_batch(words, 6u32, mut out) == 6i32
+    assert hdrp_t_bits_eq(out[0], 0.0f32)
+    assert hdrp_t_bits_eq(out[1], 0.0f32)
+    assert hdrp_t_bits_eq(out[2], 0.0f32)
+    assert hdrp_t_bits_eq(out[3], 0.0f32)
+    assert hdrp_t_bits_eq(out[4], 1.0f32)
+    assert hdrp_t_bits_eq(out[5], 1.0f32)
+    assert hdrp_t_bits_eq(out[6], 1.0f32)
+    assert hdrp_t_bits_eq(out[7], 1.0f32)
+    assert hdrp_t_bits_eq(out[8], 1.0f32 / 1023.0f32)
+    assert hdrp_t_bits_eq(out[9], 0.0f32)
+    assert hdrp_t_bits_eq(out[10], 0.0f32)
+    assert hdrp_t_bits_eq(out[11], 0.0f32)
+    assert hdrp_t_bits_eq(out[12], 0.0f32)
+    assert hdrp_t_bits_eq(out[13], 1.0f32 / 1023.0f32)
+    assert hdrp_t_bits_eq(out[14], 0.0f32)
+    assert hdrp_t_bits_eq(out[15], 0.0f32)
+    assert hdrp_t_bits_eq(out[16], 0.0f32)
+    assert hdrp_t_bits_eq(out[17], 0.0f32)
+    assert hdrp_t_bits_eq(out[18], 1.0f32 / 1023.0f32)
+    assert hdrp_t_bits_eq(out[19], 0.0f32)
+    assert hdrp_t_bits_eq(out[20], 0.0f32)
+    assert hdrp_t_bits_eq(out[21], 0.0f32)
+    assert hdrp_t_bits_eq(out[22], 0.0f32)
+    assert hdrp_t_bits_eq(out[23], 1.0f32 / 3.0f32)
+
+    // Pack -> unpack roundtrip across counts and extreme inputs.
+    let src: [f32; 24] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        0.5f32, 0.5f32, 0.5f32, 0.5f32,
+        -2.0f32, 3.0f32, 0.25f32, 0.75f32,
+        0.1f32, 0.2f32, 0.3f32, 0.4f32,
+        std.f32.from_bits(0x7FC00000u32),
+        std.f32.from_bits(0x7F800000u32),
+        std.f32.from_bits(0xFF800000u32),
+        1.0f32,
+    ]
+    let counts: [u32; 6] = [0u32, 1u32, 2u32, 3u32, 5u32, 6u32]
+    let c: u64 = 0u64
+    while c < 6u64 {
+        let count = counts[c]
+        let packed: [u32; 6] = [0xAAAA5555u32; 6]
+        let rc = native_rsx_pack_r10g10b10a2_unorm_batch(src, count, mut packed)
+        assert rc == count.to_i32()
+        let j: u64 = 0u64
+        while j < count.to_u64() {
+            let base = j * 4u64
+            let want = hdrp_t_ref_pack_r10(
+                src[base],
+                src[base + 1u64],
+                src[base + 2u64],
+                src[base + 3u64],
+            )
+            assert packed[j] == want
+            j += 1u64
+        }
+        while j < 6u64 {
+            assert packed[j] == 0xAAAA5555u32
+            j += 1u64
+        }
+
+        let rgba: [f32; 24] = [7.25f32; 24]
+        assert native_rsx_unpack_r10g10b10a2_unorm_batch(packed, count, mut rgba) == count.to_i32()
+        j = 0u64
+        while j < count.to_u64() {
+            let w = packed[j]
+            let base = j * 4u64
+            assert hdrp_t_bits_eq(rgba[base], (w & 0x3FFu32).to_f32() / 1023.0f32)
+            assert hdrp_t_bits_eq(
+                rgba[base + 1u64],
+                ((w >> 10u32) & 0x3FFu32).to_f32() / 1023.0f32,
+            )
+            assert hdrp_t_bits_eq(
+                rgba[base + 2u64],
+                ((w >> 20u32) & 0x3FFu32).to_f32() / 1023.0f32,
+            )
+            assert hdrp_t_bits_eq(
+                rgba[base + 3u64],
+                ((w >> 30u32) & 0x3u32).to_f32() / 3.0f32,
+            )
+            j += 1u64
+        }
+        j = count.to_u64() * 4u64
+        while j < 24u64 {
+            assert hdrp_t_bits_eq(rgba[j], 7.25f32)
+            j += 1u64
+        }
+        c += 1u64
+    }
+}
+
+test "hdr_fmt_pack R10G10B10A2 bounds rejection" {
+    let src4: [f32; 4] = [0.25f32, 0.5f32, 0.75f32, 1.0f32]
+    let src8: [f32; 8] = [0.25f32; 8]
+    let dst_small: [u32; 1] = [0xCAFEBABEu32; 1]
+    assert native_rsx_pack_r10g10b10a2_unorm_batch(src4, 2u32, mut dst_small) == -1i32
+    assert dst_small[0] == 0xCAFEBABEu32
+
+    let dst2: [u32; 2] = [0x12345678u32; 2]
+    let dst1: [u32; 1] = [0x87654321u32; 1]
+    assert native_rsx_pack_r10g10b10a2_unorm_batch(src8, 2u32, mut dst1) == -1i32
+    assert dst1[0] == 0x87654321u32
+    assert native_rsx_pack_r10g10b10a2_unorm_batch(src8, 0x80000000u32, mut dst2) == -1i32
+    assert dst2[0] == 0x12345678u32
+    assert dst2[1] == 0x12345678u32
+
+    let w_small: [u32; 1] = [0xFFFFFFFFu32; 1]
+    let rgba8: [f32; 8] = [3.5f32; 8]
+    assert native_rsx_unpack_r10g10b10a2_unorm_batch(w_small, 2u32, mut rgba8) == -1i32
+    assert hdrp_t_bits_eq(rgba8[0], 3.5f32)
+    assert hdrp_t_bits_eq(rgba8[7], 3.5f32)
+
+    let w2: [u32; 2] = [0xFFFFFFFFu32, 0x00000000u32]
+    let rgba7: [f32; 7] = [4.5f32; 7]
+    assert native_rsx_unpack_r10g10b10a2_unorm_batch(w2, 2u32, mut rgba7) == -1i32
+    assert hdrp_t_bits_eq(rgba7[0], 4.5f32)
+    assert hdrp_t_bits_eq(rgba7[6], 4.5f32)
+    let rgba8b: [f32; 8] = [5.5f32; 8]
+    assert native_rsx_unpack_r10g10b10a2_unorm_batch(w2, 0x80000000u32, mut rgba8b) == -1i32
+    assert hdrp_t_bits_eq(rgba8b[0], 5.5f32)
+    assert native_rsx_unpack_r10g10b10a2_unorm_batch(w2, 2u32, mut rgba8b) == 2i32
+    assert hdrp_t_bits_eq(rgba8b[0], 1.0f32)
+    assert hdrp_t_bits_eq(rgba8b[3], 1.0f32)
+    assert hdrp_t_bits_eq(rgba8b[4], 0.0f32)
+    assert hdrp_t_bits_eq(rgba8b[7], 0.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// R11G11B10_FLOAT pack/unpack
+// ----------------------------------------------------------------------------
+
+test "hdr_fmt_pack R11G11B10 pack known values and clamping" {
+    let src: [f32; 24] = [0.0f32; 24]
+    let dst: [u32; 8] = [0xDEADBEEFu32; 8]
+
+    // Pixel 0: 0,0,0.
+    // Pixel 1: 1,1,1.
+    src[3] = 1.0f32
+    src[4] = 1.0f32
+    src[5] = 1.0f32
+    // Pixel 2: 2.5,2.5,2.5.
+    src[6] = 2.5f32
+    src[7] = 2.5f32
+    src[8] = 2.5f32
+    // Pixel 3: max finite R/G and clamped B.
+    src[9] = 65024.0f32
+    src[10] = 65024.0f32
+    src[11] = 65024.0f32
+    // Pixel 4: max finite all channels.
+    src[12] = 64512.0f32
+    src[13] = 64512.0f32
+    src[14] = 64512.0f32
+    // Pixel 5: negative and NaN clamp to zero.
+    src[15] = -1.0f32
+    src[16] = std.f32.from_bits(0x7FC00000u32)
+    src[17] = std.f32.from_bits(0xFF800000u32)
+    // Pixel 6: positive Inf encodes as Inf.
+    src[18] = std.f32.from_bits(0x7F800000u32)
+    src[19] = std.f32.from_bits(0x7F800000u32)
+    src[20] = std.f32.from_bits(0x7F800000u32)
+    // Pixel 7: mixed finite overflow clamps to max finite.
+    src[21] = 65024.0f32
+    src[22] = 64512.0f32
+    src[23] = 64512.0f32
+
+    assert native_rsx_pack_r11g11b10_float_batch(src, 8u32, mut dst) == 8i32
+    assert dst[0] == 0x00000000u32
+    assert dst[1] == 0x781E03C0u32
+    assert dst[2] == 0x82208410u32
+    assert dst[3] == 0xF7FDFFBFu32
+    assert dst[4] == 0xF7FDF7BEu32
+    assert dst[5] == 0x00000000u32
+    assert dst[6] == 0xF83E07C0u32
+    assert dst[7] == 0xF7FDF7BFu32
+
+    // Negative zero and finite overflow edge values.
+    let over: [f32; 6] = [
+        -0.0f32,
+        -65024.0f32,
+        -1.0e30f32,
+        65025.0f32,
+        1.0e30f32,
+        64513.0f32,
+    ]
+    let over_dst: [u32; 2] = [0u32; 2]
+    assert native_rsx_pack_r11g11b10_float_batch(over, 2u32, mut over_dst) == 2i32
+    assert over_dst[0] == 0x00000000u32
+    assert over_dst[1] == 0xF7FDFFBFu32
+}
+
+test "hdr_fmt_pack R11G11B10 unpack exact values, Inf and NaN" {
+    let words: [u32; 5] = [
+        0x00000000u32,
+        0x781E03C0u32,
+        0x82208410u32,
+        0xF7FDFFBFu32,
+        0xF83E07C0u32,
+    ]
+    let out: [f32; 15] = [99.25f32; 15]
+    assert native_rsx_unpack_r11g11b10_float_batch(words, 5u32, mut out) == 5i32
+    assert hdrp_t_bits_eq(out[0], 0.0f32)
+    assert hdrp_t_bits_eq(out[1], 0.0f32)
+    assert hdrp_t_bits_eq(out[2], 0.0f32)
+    assert hdrp_t_bits_eq(out[3], 1.0f32)
+    assert hdrp_t_bits_eq(out[4], 1.0f32)
+    assert hdrp_t_bits_eq(out[5], 1.0f32)
+    assert hdrp_t_bits_eq(out[6], 2.5f32)
+    assert hdrp_t_bits_eq(out[7], 2.5f32)
+    assert hdrp_t_bits_eq(out[8], 2.5f32)
+    assert hdrp_t_bits_eq(out[9], 65024.0f32)
+    assert hdrp_t_bits_eq(out[10], 65024.0f32)
+    assert hdrp_t_bits_eq(out[11], 64512.0f32)
+    assert hdrp_t_bits_eq(out[12], std.f32.from_bits(0x7F800000u32))
+    assert hdrp_t_bits_eq(out[13], std.f32.from_bits(0x7F800000u32))
+    assert hdrp_t_bits_eq(out[14], std.f32.from_bits(0x7F800000u32))
+
+    // Mixed Inf / NaN field encodings.
+    let nan_r: u32 = (0x3E0u32 << 22u32) | (0x7C1u32 << 11u32) | 0x7C0u32
+    let nan_g: u32 = (0x3E0u32 << 22u32) | (0x7C0u32 << 11u32) | 0x7C1u32
+    let nan_b: u32 = (0x3FFu32 << 22u32) | (0x7C0u32 << 11u32) | 0x7C0u32
+    let special: [u32; 3] = [nan_r, nan_g, nan_b]
+    let spec_out: [f32; 9] = [0.0f32; 9]
+    assert native_rsx_unpack_r11g11b10_float_batch(special, 3u32, mut spec_out) == 3i32
+    assert hdrp_t_bits_eq(spec_out[0], std.f32.from_bits(0x7F800000u32))
+    assert std.f32.is_nan(spec_out[1])
+    assert hdrp_t_bits_eq(spec_out[2], std.f32.from_bits(0x7F800000u32))
+    assert std.f32.is_nan(spec_out[3])
+    assert hdrp_t_bits_eq(spec_out[4], std.f32.from_bits(0x7F800000u32))
+    assert hdrp_t_bits_eq(spec_out[5], std.f32.from_bits(0x7F800000u32))
+    assert hdrp_t_bits_eq(spec_out[6], std.f32.from_bits(0x7F800000u32))
+    assert hdrp_t_bits_eq(spec_out[7], std.f32.from_bits(0x7F800000u32))
+    assert std.f32.is_nan(spec_out[8])
+}
+
+test "hdr_fmt_pack R11G11B10 subnormals, rounding and roundtrip counts" {
+    let r_sub = hdrp_t_pow2(-20)
+    let b_sub = hdrp_t_pow2(-19)
+    let smallest_normal = hdrp_t_pow2(-14)
+
+    // Subnormal field encodings and exact round-trip.
+    let sub_in: [f32; 27] = [
+        r_sub, r_sub, b_sub,
+        r_sub * 3.0f32, r_sub * 3.0f32, b_sub * 3.0f32,
+        r_sub * 63.0f32, r_sub * 63.0f32, b_sub * 31.0f32,
+        smallest_normal, smallest_normal, smallest_normal,
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        2.5f32, 2.5f32, 2.5f32,
+        -1.0f32, -2.5f32, std.f32.from_bits(0xFF800000u32),
+        65024.0f32, 65024.0f32, 64512.0f32,
+    ]
+    let sub_packed: [u32; 9] = [0xAAAA5555u32; 9]
+    assert native_rsx_pack_r11g11b10_float_batch(sub_in, 9u32, mut sub_packed) == 9i32
+    assert sub_packed[0] == ((1u32 << 22u32) | (1u32 << 11u32) | 1u32)
+    assert sub_packed[1] == ((3u32 << 22u32) | (3u32 << 11u32) | 3u32)
+    assert sub_packed[2] == ((0x1Fu32 << 22u32) | (0x3Fu32 << 11u32) | 0x3Fu32)
+    assert sub_packed[3] == ((0x20u32 << 22u32) | (0x40u32 << 11u32) | 0x40u32)
+    assert sub_packed[4] == 0x00000000u32
+    assert sub_packed[5] == 0x781E03C0u32
+    assert sub_packed[6] == 0x82208410u32
+    assert sub_packed[7] == 0x00000000u32
+    assert sub_packed[8] == 0xF7FDFFBFu32
+
+    let sub_out: [f32; 27] = [77.5f32; 27]
+    assert native_rsx_unpack_r11g11b10_float_batch(sub_packed, 9u32, mut sub_out) == 9i32
+    assert hdrp_t_bits_eq(sub_out[0], r_sub)
+    assert hdrp_t_bits_eq(sub_out[1], r_sub)
+    assert hdrp_t_bits_eq(sub_out[2], b_sub)
+    assert hdrp_t_bits_eq(sub_out[3], r_sub * 3.0f32)
+    assert hdrp_t_bits_eq(sub_out[4], r_sub * 3.0f32)
+    assert hdrp_t_bits_eq(sub_out[5], b_sub * 3.0f32)
+    assert hdrp_t_bits_eq(sub_out[6], r_sub * 63.0f32)
+    assert hdrp_t_bits_eq(sub_out[7], r_sub * 63.0f32)
+    assert hdrp_t_bits_eq(sub_out[8], b_sub * 31.0f32)
+    assert hdrp_t_bits_eq(sub_out[9], smallest_normal)
+    assert hdrp_t_bits_eq(sub_out[10], smallest_normal)
+    assert hdrp_t_bits_eq(sub_out[11], smallest_normal)
+    assert hdrp_t_bits_eq(sub_out[12], 0.0f32)
+    assert hdrp_t_bits_eq(sub_out[13], 0.0f32)
+    assert hdrp_t_bits_eq(sub_out[14], 0.0f32)
+    assert hdrp_t_bits_eq(sub_out[15], 1.0f32)
+    assert hdrp_t_bits_eq(sub_out[16], 1.0f32)
+    assert hdrp_t_bits_eq(sub_out[17], 1.0f32)
+    assert hdrp_t_bits_eq(sub_out[18], 2.5f32)
+    assert hdrp_t_bits_eq(sub_out[19], 2.5f32)
+    assert hdrp_t_bits_eq(sub_out[20], 2.5f32)
+    assert hdrp_t_bits_eq(sub_out[21], 0.0f32)
+    assert hdrp_t_bits_eq(sub_out[22], 0.0f32)
+    assert hdrp_t_bits_eq(sub_out[23], 0.0f32)
+    assert hdrp_t_bits_eq(sub_out[24], 65024.0f32)
+    assert hdrp_t_bits_eq(sub_out[25], 65024.0f32)
+    assert hdrp_t_bits_eq(sub_out[26], 64512.0f32)
+
+    // Round-to-nearest-even in the subnormal and normal ranges.
+    let ties: [f32; 6] = [
+        r_sub * 0.5f32, r_sub * 1.5f32, b_sub * 0.5f32,
+        r_sub * 2.5f32, r_sub * 0.5f32, b_sub * 1.5f32,
+    ]
+    let tie_packed: [u32; 2] = [0u32; 2]
+    assert native_rsx_pack_r11g11b10_float_batch(ties, 2u32, mut tie_packed) == 2i32
+    // Pixel 0: R tie -> 0, G tie -> 2, B tie -> 0.
+    assert tie_packed[0] == (0u32 << 22u32) | (2u32 << 11u32) | 0u32
+    // Pixel 1: R tie -> 2, G tie -> 0, B tie -> 2.
+    assert tie_packed[1] == (2u32 << 22u32) | (0u32 << 11u32) | 2u32
+
+    // 1.0 + 1/128 ties to even mantissa 0; 1.0 + 3/128 ties to even mantissa 2.
+    let tie_packed2: [u32; 2] = [0u32; 2]
+    let ties2: [f32; 6] = [
+        1.0f32 + 1.0f32 / 128.0f32,
+        1.0f32 + 3.0f32 / 128.0f32,
+        1.0f32 + 1.0f32 / 128.0f32,
+        1.0f32,
+        1.0f32,
+        1.0f32,
+    ]
+    assert native_rsx_pack_r11g11b10_float_batch(ties2, 2u32, mut tie_packed2) == 2i32
+    assert tie_packed2[0] == (0x1E0u32 << 22u32) | (0x3C2u32 << 11u32) | 0x3C0u32
+    assert tie_packed2[1] == (0x1E0u32 << 22u32) | (0x3C0u32 << 11u32) | 0x3C0u32
+
+    // Pack -> unpack roundtrip across counts and tail preservation.
+    let counts: [u32; 4] = [0u32, 1u32, 2u32, 3u32]
+    let c: u64 = 0u64
+    while c < 4u64 {
+        let count = counts[c]
+        let packed: [u32; 3] = [0x5555AAAAu32; 3]
+        let rc = native_rsx_pack_r11g11b10_float_batch(sub_in, count, mut packed)
+        assert rc == count.to_i32()
+        let j: u64 = 0u64
+        while j < count.to_u64() {
+            assert packed[j] == sub_packed[j]
+            j += 1u64
+        }
+        while j < 3u64 {
+            assert packed[j] == 0x5555AAAAu32
+            j += 1u64
+        }
+        let out_rgb: [f32; 9] = [66.25f32; 9]
+        assert native_rsx_unpack_r11g11b10_float_batch(packed, count, mut out_rgb) == count.to_i32()
+        j = 0u64
+        while j < count.to_u64() * 3u64 {
+            assert hdrp_t_bits_eq(out_rgb[j], sub_out[j])
+            j += 1u64
+        }
+        while j < 9u64 {
+            assert hdrp_t_bits_eq(out_rgb[j], 66.25f32)
+            j += 1u64
+        }
+        c += 1u64
+    }
+}
+
+test "hdr_fmt_pack R11G11B10 bounds rejection" {
+    let src3: [f32; 3] = [1.0f32, 2.5f32, 3.0f32]
+    let src6: [f32; 6] = [1.0f32; 6]
+    let dst_small: [u32; 1] = [0xCAFEBABEu32; 1]
+    assert native_rsx_pack_r11g11b10_float_batch(src3, 2u32, mut dst_small) == -1i32
+    assert dst_small[0] == 0xCAFEBABEu32
+
+    let dst2: [u32; 2] = [0x12345678u32; 2]
+    let dst1: [u32; 1] = [0x87654321u32; 1]
+    assert native_rsx_pack_r11g11b10_float_batch(src6, 2u32, mut dst1) == -1i32
+    assert dst1[0] == 0x87654321u32
+    assert native_rsx_pack_r11g11b10_float_batch(src6, 0x80000000u32, mut dst2) == -1i32
+    assert dst2[0] == 0x12345678u32
+    assert dst2[1] == 0x12345678u32
+
+    let w_small: [u32; 1] = [0x781E03C0u32; 1]
+    let rgb6: [f32; 6] = [3.5f32; 6]
+    assert native_rsx_unpack_r11g11b10_float_batch(w_small, 2u32, mut rgb6) == -1i32
+    assert hdrp_t_bits_eq(rgb6[0], 3.5f32)
+    assert hdrp_t_bits_eq(rgb6[5], 3.5f32)
+
+    let w2: [u32; 2] = [0x781E03C0u32, 0x00000000u32]
+    let rgb5: [f32; 5] = [4.5f32; 5]
+    assert native_rsx_unpack_r11g11b10_float_batch(w2, 2u32, mut rgb5) == -1i32
+    assert hdrp_t_bits_eq(rgb5[0], 4.5f32)
+    assert hdrp_t_bits_eq(rgb5[4], 4.5f32)
+    let rgb6b: [f32; 6] = [5.5f32; 6]
+    assert native_rsx_unpack_r11g11b10_float_batch(w2, 0x80000000u32, mut rgb6b) == -1i32
+    assert hdrp_t_bits_eq(rgb6b[0], 5.5f32)
+    assert native_rsx_unpack_r11g11b10_float_batch(w2, 2u32, mut rgb6b) == 2i32
+    assert hdrp_t_bits_eq(rgb6b[0], 1.0f32)
+    assert hdrp_t_bits_eq(rgb6b[1], 1.0f32)
+    assert hdrp_t_bits_eq(rgb6b[2], 1.0f32)
+    assert hdrp_t_bits_eq(rgb6b[3], 0.0f32)
+    assert hdrp_t_bits_eq(rgb6b[4], 0.0f32)
+    assert hdrp_t_bits_eq(rgb6b[5], 0.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn hdrp_t_zero_alloc_pack_r10(
+    src_rgba: [f32],
+    count: u32,
+    mut dst_u32: [u32],
+) -> i32 {
+    native_rsx_pack_r10g10b10a2_unorm_batch(src_rgba, count, mut dst_u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hdrp_t_zero_alloc_unpack_r10(
+    src_u32: [u32],
+    count: u32,
+    mut dst_rgba: [f32],
+) -> i32 {
+    native_rsx_unpack_r10g10b10a2_unorm_batch(src_u32, count, mut dst_rgba)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hdrp_t_zero_alloc_pack_r11(
+    src_rgb: [f32],
+    count: u32,
+    mut dst_u32: [u32],
+) -> i32 {
+    native_rsx_pack_r11g11b10_float_batch(src_rgb, count, mut dst_u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hdrp_t_zero_alloc_unpack_r11(
+    src_u32: [u32],
+    count: u32,
+    mut dst_rgb: [f32],
+) -> i32 {
+    native_rsx_unpack_r11g11b10_float_batch(src_u32, count, mut dst_rgb)
+}
+
+test "hdr_fmt_pack fast kernels run under @budget(max_heap_allocs: 0)" {
+    let rgba: [f32; 8] = [
+        1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        0.25f32, 0.75f32, 0.125f32, 0.5f32,
+    ]
+    let packed10: [u32; 2] = [0u32; 2]
+    assert hdrp_t_zero_alloc_pack_r10(rgba, 2u32, mut packed10) == 2i32
+    assert packed10[0] == 0xFFFFFFFFu32
+    assert packed10[1] == hdrp_t_ref_pack_r10(0.25f32, 0.75f32, 0.125f32, 0.5f32)
+
+    let unpacked10: [f32; 8] = [0.0f32; 8]
+    assert hdrp_t_zero_alloc_unpack_r10(packed10, 2u32, mut unpacked10) == 2i32
+    assert hdrp_t_bits_eq(unpacked10[0], 1.0f32)
+    assert hdrp_t_bits_eq(unpacked10[1], 1.0f32)
+    assert hdrp_t_bits_eq(unpacked10[2], 1.0f32)
+    assert hdrp_t_bits_eq(unpacked10[3], 1.0f32)
+
+    let rgb: [f32; 6] = [
+        1.0f32, 2.5f32, 0.0f32,
+        65024.0f32, 65024.0f32, 64512.0f32,
+    ]
+    let packed11: [u32; 2] = [0u32; 2]
+    assert hdrp_t_zero_alloc_pack_r11(rgb, 2u32, mut packed11) == 2i32
+    assert packed11[0] == 0x002083C0u32
+    assert packed11[1] == 0xF7FDFFBFu32
+
+    let unpacked11: [f32; 6] = [0.0f32; 6]
+    assert hdrp_t_zero_alloc_unpack_r11(packed11, 2u32, mut unpacked11) == 2i32
+    assert hdrp_t_bits_eq(unpacked11[0], 1.0f32)
+    assert hdrp_t_bits_eq(unpacked11[1], 2.5f32)
+    assert hdrp_t_bits_eq(unpacked11[2], 0.0f32)
+    assert hdrp_t_bits_eq(unpacked11[3], 65024.0f32)
+    assert hdrp_t_bits_eq(unpacked11[4], 65024.0f32)
+    assert hdrp_t_bits_eq(unpacked11[5], 64512.0f32)
+
+    // Rejected bounds paths also stay allocation-free.
+    let small: [u32; 1] = [0u32; 1]
+    assert hdrp_t_zero_alloc_pack_r10(rgba, 2u32, mut small) == -1i32
+    assert hdrp_t_zero_alloc_pack_r11(rgb, 2u32, mut small) == -1i32
+    let smallf: [f32; 2] = [0.0f32; 2]
+    assert hdrp_t_zero_alloc_unpack_r10(packed10, 2u32, mut smallf) == -1i32
+    assert hdrp_t_zero_alloc_unpack_r11(packed11, 2u32, mut smallf) == -1i32
+}

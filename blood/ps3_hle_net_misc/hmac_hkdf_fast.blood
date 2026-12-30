@@ -1,0 +1,421 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// Portable, hardware-agnostic, zero-allocation RFC 2104 HMAC-SHA256,
+// RFC 5869 HKDF-SHA256 and constant-time MAC equality kernels.
+//
+// 100% portable across all CPUs: pure scalar u8/u32/u64 arithmetic plus
+// standard Blood byte access only. No x86 / AVX2 / NEON / SIMD or hardware
+// crypto intrinsics are used.
+//
+// A private, self-contained FIPS 180-4 SHA-256 implementation is embedded
+// below (prefixed hmac_sha256_) because ps3_hle_net_misc does not depend on
+// ps3_hle_system. All hashing uses fixed-size stack arrays only, so every
+// public kernel performs zero heap allocations (@budget(max_heap_allocs: 0))
+// and uses wrapping arithmetic (@overflow(wrap)).
+//
+// Every public kernel validates all slice bounds upfront and returns -1
+// without modifying any output on invalid input.
+// ============================================================================
+
+priv const hmac_sha256_k: [u32; 64] = [
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+]
+
+// ----------------------------------------------------------------------------
+// Private FIPS 180-4 SHA-256 helpers (prefixed hmac_sha256_).
+// ----------------------------------------------------------------------------
+
+// Compress one 64-byte block starting at `at` inside `block` into `h`.
+// `w` is the caller-provided 64-word stack message schedule.
+@overflow(wrap)
+priv fn hmac_sha256_compress(
+    mut h: [u32; 8],
+    block: [u8],
+    at: u64,
+    mut w: [u32; 64],
+) {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let o = at + i * 4u64
+        w[i] = (block[o].to_u32() << 24u32)
+            | (block[o + 1u64].to_u32() << 16u32)
+            | (block[o + 2u64].to_u32() << 8u32)
+            | block[o + 3u64].to_u32()
+        i += 1u64
+    }
+    while i < 64u64 {
+        let x15 = w[i - 15u64]
+        let s0 = std.u32.rotate_right(x15, 7u32)
+            ^ std.u32.rotate_right(x15, 18u32)
+            ^ (x15 >> 3u32)
+        let x2 = w[i - 2u64]
+        let s1 = std.u32.rotate_right(x2, 17u32)
+            ^ std.u32.rotate_right(x2, 19u32)
+            ^ (x2 >> 10u32)
+        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+        i += 1u64
+    }
+
+    let a = h[0]
+    let bv = h[1]
+    let c = h[2]
+    let d = h[3]
+    let e = h[4]
+    let f = h[5]
+    let g = h[6]
+    let hh = h[7]
+    let r: u64 = 0u64
+    while r < 64u64 {
+        let s1 = std.u32.rotate_right(e, 6u32)
+            ^ std.u32.rotate_right(e, 11u32)
+            ^ std.u32.rotate_right(e, 25u32)
+        let ch = (e & f) ^ ((e ^ 0xFFFFFFFFu32) & g)
+        let t1 = hh + s1 + ch + hmac_sha256_k[r] + w[r]
+        let s0 = std.u32.rotate_right(a, 2u32)
+            ^ std.u32.rotate_right(a, 13u32)
+            ^ std.u32.rotate_right(a, 22u32)
+        let maj = (a & bv) ^ (a & c) ^ (bv & c)
+        let t2 = s0 + maj
+        hh = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = bv
+        bv = a
+        a = t1 + t2
+        r += 1u64
+    }
+
+    h[0] += a
+    h[1] += bv
+    h[2] += c
+    h[3] += d
+    h[4] += e
+    h[5] += f
+    h[6] += g
+    h[7] += hh
+}
+
+// Feed `data[0..len]` into a streaming SHA-256 state, buffering partial
+// 64-byte blocks in the fixed stack array `blk`. Returns the new buffered
+// byte count (0..63).
+@overflow(wrap)
+priv fn hmac_sha256_feed(
+    data: [u8],
+    len: u64,
+    mut h: [u32; 8],
+    mut blk: [u8; 64],
+    mut w: [u32; 64],
+    fill0: u64,
+) -> u64 {
+    let fill = fill0
+    let i: u64 = 0u64
+    while i < len {
+        blk[fill] = data[i]
+        fill += 1u64
+        i += 1u64
+        if fill == 64u64 {
+            hmac_sha256_compress(mut h, blk, 0u64, mut w)
+            fill = 0u64
+        }
+    }
+    fill
+}
+
+// Hash the concatenation of up to four slices (p1 || p2 || p3 || p4) with
+// SHA-256 and write the 32-byte big-endian digest into out32[0..32].
+// Callers guarantee every length fits its slice and out32.len() >= 32.
+// Uses only fixed stack arrays: zero heap allocation.
+@overflow(wrap)
+priv fn hmac_sha256_hash_parts(
+    p1: [u8],
+    p1_len: u64,
+    p2: [u8],
+    p2_len: u64,
+    p3: [u8],
+    p3_len: u64,
+    p4: [u8],
+    p4_len: u64,
+    mut out32: [u8],
+) {
+    let h: [u32; 8] = [
+        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+    ]
+    let w: [u32; 64] = [0u32; 64]
+    let blk: [u8; 64] = [0u8; 64]
+    let fill: u64 = 0u64
+
+    fill = hmac_sha256_feed(p1, p1_len, mut h, mut blk, mut w, fill)
+    fill = hmac_sha256_feed(p2, p2_len, mut h, mut blk, mut w, fill)
+    fill = hmac_sha256_feed(p3, p3_len, mut h, mut blk, mut w, fill)
+    fill = hmac_sha256_feed(p4, p4_len, mut h, mut blk, mut w, fill)
+
+    let total = p1_len + p2_len + p3_len + p4_len
+    let bit_len = total * 8u64
+
+    blk[fill] = 0x80u8
+    fill += 1u64
+    if fill > 56u64 {
+        while fill < 64u64 {
+            blk[fill] = 0u8
+            fill += 1u64
+        }
+        hmac_sha256_compress(mut h, blk, 0u64, mut w)
+        fill = 0u64
+    }
+    while fill < 56u64 {
+        blk[fill] = 0u8
+        fill += 1u64
+    }
+
+    blk[56u64] = (bit_len >> 56u64).to_u8()
+    blk[57u64] = (bit_len >> 48u64).to_u8()
+    blk[58u64] = (bit_len >> 40u64).to_u8()
+    blk[59u64] = (bit_len >> 32u64).to_u8()
+    blk[60u64] = (bit_len >> 24u64).to_u8()
+    blk[61u64] = (bit_len >> 16u64).to_u8()
+    blk[62u64] = (bit_len >> 8u64).to_u8()
+    blk[63u64] = bit_len.to_u8()
+    hmac_sha256_compress(mut h, blk, 0u64, mut w)
+
+    let k: u64 = 0u64
+    while k < 8u64 {
+        let word = h[k]
+        out32[k * 4u64] = (word >> 24u32).to_u8()
+        out32[k * 4u64 + 1u64] = ((word >> 16u32) & 0xFFu32).to_u8()
+        out32[k * 4u64 + 2u64] = ((word >> 8u32) & 0xFFu32).to_u8()
+        out32[k * 4u64 + 3u64] = (word & 0xFFu32).to_u8()
+        k += 1u64
+    }
+}
+
+// Core RFC 2104 HMAC-SHA256 over key || message where the message is the
+// concatenation of three slices (m1 || m2 || m3). Handles keys of any length:
+// keys longer than the 64-byte block size are first hashed down to 32 bytes,
+// shorter keys are zero-padded to 64 bytes. ipad = 0x36, opad = 0x5C.
+// Callers guarantee bounds and out32.len() >= 32.
+@overflow(wrap)
+priv fn hmac_sha256_core(
+    key: [u8],
+    key_len: u64,
+    m1: [u8],
+    m1_len: u64,
+    m2: [u8],
+    m2_len: u64,
+    m3: [u8],
+    m3_len: u64,
+    mut out32: [u8],
+) {
+    let kblock: [u8; 64] = [0u8; 64]
+    if key_len > 64u64 {
+        let kh: [u8; 32] = [0u8; 32]
+        hmac_sha256_hash_parts(
+            key, key_len, key, 0u64, key, 0u64, key, 0u64, mut kh,
+        )
+        let i: u64 = 0u64
+        while i < 32u64 {
+            kblock[i] = kh[i]
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < key_len {
+            kblock[i] = key[i]
+            i += 1u64
+        }
+    }
+
+    let ipad: [u8; 64] = [0u8; 64]
+    let opad: [u8; 64] = [0u8; 64]
+    let j: u64 = 0u64
+    while j < 64u64 {
+        ipad[j] = kblock[j] ^ 0x36u8
+        opad[j] = kblock[j] ^ 0x5Cu8
+        j += 1u64
+    }
+
+    let inner: [u8; 32] = [0u8; 32]
+    hmac_sha256_hash_parts(
+        ipad, 64u64, m1, m1_len, m2, m2_len, m3, m3_len, mut inner,
+    )
+    hmac_sha256_hash_parts(
+        opad, 64u64, inner, 32u64, inner, 0u64, inner, 0u64, mut out32,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// RFC 2104 HMAC-SHA256.
+//
+// Handles keys of any length: 0, <= 64 (zero-padded to the block size) and
+// > 64 (hashed to 32 bytes first). Inner and outer hashes stream through a
+// fixed stack block buffer, so no heap allocation occurs. Writes the 32-byte
+// MAC into out_mac32[0..32] and returns 1, or returns -1 without modifying
+// out_mac32 when key_len > key.len(), msg_len > msg.len() or
+// out_mac32.len() < 32.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_hmac_sha256(
+    key: [u8],
+    key_len: u32,
+    msg: [u8],
+    msg_len: u32,
+    mut out_mac32: [u8],
+) -> i32 {
+    let kn = key_len.to_u64()
+    let mn = msg_len.to_u64()
+    let key_end = 0u64 + kn
+    let msg_end = 0u64 + mn
+    if key_end > key.len() || msg_end > msg.len() || out_mac32.len() < 32u64 {
+        return -1i32
+    }
+    hmac_sha256_core(
+        key, kn, msg, mn, msg, 0u64, msg, 0u64, mut out_mac32,
+    )
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// RFC 5869 HKDF-SHA256 Extract.
+//
+// PRK = HMAC-SHA256(salt, IKM), with an empty salt (salt_len == 0 or a
+// zero-length salt slice) replaced by a 32-byte all-zero key as required by
+// RFC 5869 Section 2.2. Writes the 32-byte PRK into out_prk32[0..32] and
+// returns 1, or returns -1 without modifying out_prk32 when salt_len >
+// salt.len(), ikm_len > ikm.len() or out_prk32.len() < 32.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_hkdf_sha256_extract(
+    salt: [u8],
+    salt_len: u32,
+    ikm: [u8],
+    ikm_len: u32,
+    mut out_prk32: [u8],
+) -> i32 {
+    let sn = salt_len.to_u64()
+    let in_len = ikm_len.to_u64()
+    let salt_end = 0u64 + sn
+    let ikm_end = 0u64 + in_len
+    if salt_end > salt.len() || ikm_end > ikm.len() || out_prk32.len() < 32u64 {
+        return -1i32
+    }
+    if sn == 0u64 {
+        let zeros: [u8; 32] = [0u8; 32]
+        hmac_sha256_core(
+            zeros, 32u64, ikm, in_len, ikm, 0u64, ikm, 0u64, mut out_prk32,
+        )
+    } else {
+        hmac_sha256_core(
+            salt, sn, ikm, in_len, ikm, 0u64, ikm, 0u64, mut out_prk32,
+        )
+    }
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// RFC 5869 HKDF-SHA256 Expand.
+//
+// Computes T(1)..T(N) where T(i) = HMAC-SHA256(PRK, T(i-1) || info || i),
+// T(0) = empty and i is the single octet 0x01..0xFE, then truncates the
+// concatenation to out_len bytes. Uses fixed stack arrays only (zero heap
+// allocation). Writes out_okm[0..out_len] and returns out_len as i32 (0 for
+// out_len == 0), or returns -1 without modifying out_okm when prk32.len() <
+// 32, info_len > info.len(), out_len > 255 * 32 or out_len > out_okm.len().
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_hkdf_sha256_expand(
+    prk32: [u8],
+    info: [u8],
+    info_len: u32,
+    out_len: u32,
+    mut out_okm: [u8],
+) -> i32 {
+    let inf_n = info_len.to_u64()
+    let n = out_len.to_u64()
+    if prk32.len() < 32u64 || inf_n > info.len() || out_len > 8160u32 {
+        return -1i32
+    }
+    if n > out_okm.len() {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let prev: [u8; 32] = [0u8; 32]
+    let t: [u8; 32] = [0u8; 32]
+    let ctr: [u8; 1] = [0u8; 1]
+    let prev_len: u64 = 0u64
+    let produced: u64 = 0u64
+    let counter: u32 = 1u32
+    while produced < n {
+        ctr[0] = counter.to_u8()
+        hmac_sha256_core(
+            prk32, 32u64, prev, prev_len, info, inf_n, ctr, 1u64, mut t,
+        )
+        let remaining = n - produced
+        let take = if remaining < 32u64 { remaining } else { 32u64 }
+        let j: u64 = 0u64
+        while j < take {
+            out_okm[produced + j] = t[j]
+            j += 1u64
+        }
+        let k: u64 = 0u64
+        while k < 32u64 {
+            prev[k] = t[k]
+            k += 1u64
+        }
+        produced += 32u64
+        prev_len = 32u64
+        counter += 1u32
+    }
+    out_len.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Constant-time byte comparison for MACs / digests.
+//
+// Accumulates diff = diff | (a[i] ^ b[i]) over every one of the `len` bytes
+// with no early exit, then returns 1 if all bytes match, 0 if any differ, or
+// -1 when len > a.len() or len > b.len(). An empty comparison (len == 0)
+// succeeds and returns 1.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_ct_memeq(a: [u8], b: [u8], len: u32) -> i32 {
+    let n = len.to_u64()
+    if n > a.len() || n > b.len() {
+        return -1i32
+    }
+    let diff: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        diff = diff | (a[i] ^ b[i]).to_u32()
+        i += 1u64
+    }
+    if diff == 0u32 {
+        1i32
+    } else {
+        0i32
+    }
+}

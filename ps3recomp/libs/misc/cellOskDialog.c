@@ -26,13 +26,14 @@ static CellOskDialogChar s_result_text[CELL_OSK_MAX_TEXT_LENGTH + 1];
 static u32               s_result_length = 0;
 
 /* Convert narrow string to UTF-16LE (simple ASCII subset) */
-static void osk_ascii_to_utf16(const char* src, CellOskDialogChar* dst,
-                                u32 maxChars)
+static u32 osk_ascii_to_utf16(const char* src, CellOskDialogChar* dst,
+                               u32 maxChars)
 {
     u32 i;
     for (i = 0; i < maxChars && src[i] != '\0'; i++)
         dst[i] = (CellOskDialogChar)src[i];
     dst[i] = 0;
+    return i;
 }
 
 /* Convert UTF-16LE to narrow string for logging (ASCII subset) */
@@ -81,13 +82,87 @@ static u32 osk_guest_utf16(u32 ea, CellOskDialogChar* dst, u32 max)
     return n;
 }
 
+/* Cold trace helpers keep formatting and stack buffers out of hot frames. */
+static PPU_MEM_NOINLINE void osk_trace_init(void)
+{
+    printf("[cellOskDialog] Init()\n");
+}
+
+static PPU_MEM_NOINLINE void osk_trace_end(void)
+{
+    printf("[cellOskDialog] End()\n");
+}
+
+static PPU_MEM_NOINLINE void osk_trace_unload(void)
+{
+    printf("[cellOskDialog] UnloadAsync()\n");
+}
+
+static PPU_MEM_NOINLINE void osk_trace_abort(void)
+{
+    printf("[cellOskDialog] Abort()\n");
+}
+
+static PPU_MEM_NOINLINE void osk_trace_key_layout(u32 layout)
+{
+    printf("[cellOskDialog] SetInitialKeyLayout(%u)\n", layout);
+}
+
+static PPU_MEM_NOINLINE void osk_trace_layout_mode(u32 mode)
+{
+    printf("[cellOskDialog] SetLayoutMode(%u)\n", mode);
+}
+
+static PPU_MEM_NOINLINE void osk_trace_prompt(u32 message_ea)
+{
+    if (!message_ea) {
+        printf("[cellOskDialog] LoadAsync - (no prompt)\n");
+        return;
+    }
+    static CellOskDialogChar host_msg[CELL_OSK_MAX_TEXT_LENGTH + 1];
+    osk_guest_utf16(message_ea, host_msg, CELL_OSK_MAX_TEXT_LENGTH);
+    char prompt[256];
+    osk_utf16_to_ascii(host_msg, prompt, sizeof(prompt) - 1);
+    printf("[cellOskDialog] LoadAsync - Prompt: \"%s\"\n", prompt);
+}
+
+static PPU_MEM_NOINLINE void osk_trace_initial_text(const CellOskDialogChar* host_init)
+{
+    char init[256];
+    osk_utf16_to_ascii(host_init, init, sizeof(init) - 1);
+    printf("[cellOskDialog] Initial text: \"%s\"\n", init);
+}
+
+static PPU_MEM_NOINLINE void osk_trace_default_response(const char* response)
+{
+    printf("[cellOskDialog] Returning default response: \"%s\"\n", response);
+}
+
+/* Push the stored UTF-16 result into the guest callback struct. */
+static inline void osk_write_guest_result(CellOskDialogCallbackReturnParam* result,
+                                          u32 result_code)
+{
+    const u32 res_ea = GUEST_EA(result);
+    vm_write32(res_ea + OSKRET_O_RESULT, result_code);
+    vm_write32(res_ea + OSKRET_O_NUMCHARS, s_result_length);
+    const u32 str_ea = vm_read32(res_ea + OSKRET_O_PRESULTSTRING);
+    if (str_ea && s_result_length > 0) {
+        /* UTF-16, big-endian in guest memory: one unit at a time. */
+        for (u32 i = 0; i <= s_result_length; i++)
+            vm_write16(str_ea + i * 2, s_result_text[i]);
+    }
+}
+
 void cellOskDialogSetDefaultResponse(const char* text)
 {
-    if (text) {
-        strncpy(s_default_response, GUEST_PTR(text, const char*),
-                CELL_OSK_MAX_TEXT_LENGTH);
-        s_default_response[CELL_OSK_MAX_TEXT_LENGTH] = '\0';
-    }
+    if (!text)
+        return;
+    const char* src = GUEST_PTR(text, const char*);
+    u32 i = 0;
+    for (; i < CELL_OSK_MAX_TEXT_LENGTH && src[i] != '\0'; i++)
+        s_default_response[i] = src[i];
+    for (; i <= CELL_OSK_MAX_TEXT_LENGTH; i++)
+        s_default_response[i] = '\0';
 }
 
 /* ---------------------------------------------------------------------------
@@ -97,9 +172,9 @@ void cellOskDialogSetDefaultResponse(const char* text)
 s32 cellOskDialogInit(u32 container)
 {
     (void)container;
-    printf("[cellOskDialog] Init()\n");
+    osk_trace_init();
 
-    if (s_osk_initialized)
+    if (PPU_MEM_UNLIKELY(s_osk_initialized))
         return CELL_OSK_ERROR_ALREADY_INITIALIZED;
 
     s_osk_initialized = 1;
@@ -109,9 +184,9 @@ s32 cellOskDialogInit(u32 container)
 
 s32 cellOskDialogEnd(void)
 {
-    printf("[cellOskDialog] End()\n");
+    osk_trace_end();
 
-    if (!s_osk_initialized)
+    if (PPU_MEM_UNLIKELY(!s_osk_initialized))
         return CELL_OSK_ERROR_NOT_INITIALIZED;
 
     s_osk_initialized = 0;
@@ -125,10 +200,10 @@ s32 cellOskDialogLoadAsync(u32 container,
 {
     (void)container; (void)dialogParam;
 
-    if (!s_osk_initialized)
+    if (PPU_MEM_UNLIKELY(!s_osk_initialized))
         return CELL_OSK_ERROR_NOT_INITIALIZED;
 
-    if (s_osk_loaded)
+    if (PPU_MEM_UNLIKELY(s_osk_loaded))
         return CELL_OSK_ERROR_DIALOG_ALREADY_LOADED;
 
     s_osk_loaded = 1;
@@ -141,30 +216,17 @@ s32 cellOskDialogLoadAsync(u32 container,
     u32 init_len = osk_guest_utf16(init_ea, host_init, CELL_OSK_MAX_TEXT_LENGTH);
 
     /* Log the prompt if available */
-    if (message_ea) {
-        static CellOskDialogChar host_msg[CELL_OSK_MAX_TEXT_LENGTH + 1];
-        osk_guest_utf16(message_ea, host_msg, CELL_OSK_MAX_TEXT_LENGTH);
-        char prompt[256];
-        osk_utf16_to_ascii(host_msg, prompt, sizeof(prompt) - 1);
-        printf("[cellOskDialog] LoadAsync - Prompt: \"%s\"\n", prompt);
-    } else {
-        printf("[cellOskDialog] LoadAsync - (no prompt)\n");
-    }
+    osk_trace_prompt(message_ea);
 
-    if (init_ea) {
-        char init[256];
-        osk_utf16_to_ascii(host_init, init, sizeof(init) - 1);
-        printf("[cellOskDialog] Initial text: \"%s\"\n", init);
-    }
+    if (init_ea)
+        osk_trace_initial_text(host_init);
 
     /* Prepare the result: use default response or empty string */
     memset(s_result_text, 0, sizeof(s_result_text));
     if (s_default_response[0] != '\0') {
-        osk_ascii_to_utf16(s_default_response, s_result_text,
-                           CELL_OSK_MAX_TEXT_LENGTH);
-        s_result_length = (u32)strlen(s_default_response);
-        printf("[cellOskDialog] Returning default response: \"%s\"\n",
-               s_default_response);
+        s_result_length = osk_ascii_to_utf16(s_default_response, s_result_text,
+                                              CELL_OSK_MAX_TEXT_LENGTH);
+        osk_trace_default_response(s_default_response);
     } else if (init_ea) {
         /* Copy initial text as the response */
         memcpy(s_result_text, host_init,
@@ -179,26 +241,16 @@ s32 cellOskDialogLoadAsync(u32 container,
 
 s32 cellOskDialogUnloadAsync(CellOskDialogCallbackReturnParam* result)
 {
-    if (!s_osk_initialized)
+    if (PPU_MEM_UNLIKELY(!s_osk_initialized))
         return CELL_OSK_ERROR_NOT_INITIALIZED;
 
-    if (!s_osk_loaded)
+    if (PPU_MEM_UNLIKELY(!s_osk_loaded))
         return CELL_OSK_ERROR_DIALOG_NOT_LOADED;
 
-    printf("[cellOskDialog] UnloadAsync()\n");
+    osk_trace_unload();
 
-    if (result) {
-        u32 res_ea = GUEST_EA(result);
-        vm_write32(res_ea + OSKRET_O_RESULT,
-                   CELL_OSK_DIALOG_INPUT_FIELD_RESULT_OK);
-        vm_write32(res_ea + OSKRET_O_NUMCHARS, s_result_length);
-        u32 str_ea = vm_read32(res_ea + OSKRET_O_PRESULTSTRING);
-        if (str_ea && s_result_length > 0) {
-            /* UTF-16, big-endian in guest memory: one unit at a time. */
-            for (u32 i = 0; i <= s_result_length; i++)
-                vm_write16(str_ea + i * 2, s_result_text[i]);
-        }
-    }
+    if (result)
+        osk_write_guest_result(result, CELL_OSK_DIALOG_INPUT_FIELD_RESULT_OK);
 
     s_osk_loaded = 0;
     return CELL_OK;
@@ -206,7 +258,7 @@ s32 cellOskDialogUnloadAsync(CellOskDialogCallbackReturnParam* result)
 
 s32 cellOskDialogGetSize(u32* width, u32* height)
 {
-    if (!width || !height)
+    if (PPU_MEM_UNLIKELY(!width || !height))
         return CELL_OSK_ERROR_INVALID_PARAMETER;
 
     /* Standard PS3 OSK dimensions */
@@ -217,9 +269,9 @@ s32 cellOskDialogGetSize(u32* width, u32* height)
 
 s32 cellOskDialogAbort(void)
 {
-    printf("[cellOskDialog] Abort()\n");
+    osk_trace_abort();
 
-    if (!s_osk_loaded)
+    if (PPU_MEM_UNLIKELY(!s_osk_loaded))
         return CELL_OSK_ERROR_DIALOG_NOT_LOADED;
 
     s_osk_loaded = 0;
@@ -235,14 +287,14 @@ s32 cellOskDialogSetInitialInputDevice(u32 device)
 s32 cellOskDialogSetInitialKeyLayout(u32 layout)
 {
     (void)layout;
-    printf("[cellOskDialog] SetInitialKeyLayout(%u)\n", layout);
+    osk_trace_key_layout(layout);
     return CELL_OK;
 }
 
 s32 cellOskDialogSetLayoutMode(u32 mode)
 {
     (void)mode;
-    printf("[cellOskDialog] SetLayoutMode(%u)\n", mode);
+    osk_trace_layout_mode(mode);
     return CELL_OK;
 }
 
@@ -254,24 +306,16 @@ s32 cellOskDialogSetSeparateWindowOption(u32 option)
 
 s32 cellOskDialogGetInputText(CellOskDialogCallbackReturnParam* result)
 {
-    if (!s_osk_initialized)
+    if (PPU_MEM_UNLIKELY(!s_osk_initialized))
         return CELL_OSK_ERROR_NOT_INITIALIZED;
 
-    if (!result)
+    if (PPU_MEM_UNLIKELY(!result))
         return CELL_OSK_ERROR_INVALID_PARAMETER;
 
-    u32 res_ea = GUEST_EA(result);
-    vm_write32(res_ea + OSKRET_O_RESULT, (s_result_length > 0)
-               ? CELL_OSK_DIALOG_INPUT_FIELD_RESULT_OK
-               : CELL_OSK_DIALOG_INPUT_FIELD_RESULT_NO_INPUT_TEXT);
-    vm_write32(res_ea + OSKRET_O_NUMCHARS, s_result_length);
-
-    u32 str_ea = vm_read32(res_ea + OSKRET_O_PRESULTSTRING);
-    if (str_ea && s_result_length > 0) {
-        /* UTF-16, big-endian in guest memory: one unit at a time. */
-        for (u32 i = 0; i <= s_result_length; i++)
-            vm_write16(str_ea + i * 2, s_result_text[i]);
-    }
+    const u32 code = (s_result_length > 0)
+                   ? CELL_OSK_DIALOG_INPUT_FIELD_RESULT_OK
+                   : CELL_OSK_DIALOG_INPUT_FIELD_RESULT_NO_INPUT_TEXT;
+    osk_write_guest_result(result, code);
 
     return CELL_OK;
 }

@@ -13,12 +13,22 @@
 static int s_initialized = 0;
 static u32 s_next_handle = 1;
 
+static PPU_MEM_NOINLINE void ovis_trace_init(void)
+{
+    printf("[cellOvis] Init()\n");
+}
+
+static PPU_MEM_NOINLINE void ovis_trace_term(void)
+{
+    printf("[cellOvis] Term()\n");
+}
+
 /* API */
 
 s32 cellOvisInit(void)
 {
-    printf("[cellOvis] Init()\n");
-    if (s_initialized)
+    ovis_trace_init();
+    if (PPU_MEM_UNLIKELY(s_initialized))
         return (s32)CELL_OVIS_ERROR_ALREADY_INITIALIZED;
     s_initialized = 1;
     s_next_handle = 1;
@@ -27,7 +37,7 @@ s32 cellOvisInit(void)
 
 s32 cellOvisTerm(void)
 {
-    printf("[cellOvis] Term()\n");
+    ovis_trace_term();
     s_initialized = 0;
     return CELL_OK;
 }
@@ -35,8 +45,8 @@ s32 cellOvisTerm(void)
 s32 cellOvisGetOverlayTableSize(const char* filePath, u32* tableSize)
 {
     (void)filePath;
-    if (!s_initialized) return (s32)CELL_OVIS_ERROR_NOT_INITIALIZED;
-    if (!tableSize) return (s32)CELL_OVIS_ERROR_INVALID_ARGUMENT;
+    if (PPU_MEM_UNLIKELY(!s_initialized)) return (s32)CELL_OVIS_ERROR_NOT_INITIALIZED;
+    if (PPU_MEM_UNLIKELY(!tableSize)) return (s32)CELL_OVIS_ERROR_INVALID_ARGUMENT;
     vm_write32((u32)(uintptr_t)tableSize, (u32)0);
     return CELL_OK;
 }
@@ -44,8 +54,8 @@ s32 cellOvisGetOverlayTableSize(const char* filePath, u32* tableSize)
 s32 cellOvisCreateOverlay(const void* table, u32 tableSize, CellOvisHandle* handle)
 {
     (void)table; (void)tableSize;
-    if (!s_initialized) return (s32)CELL_OVIS_ERROR_NOT_INITIALIZED;
-    if (!handle) return (s32)CELL_OVIS_ERROR_INVALID_ARGUMENT;
+    if (PPU_MEM_UNLIKELY(!s_initialized)) return (s32)CELL_OVIS_ERROR_NOT_INITIALIZED;
+    if (PPU_MEM_UNLIKELY(!handle)) return (s32)CELL_OVIS_ERROR_INVALID_ARGUMENT;
     vm_write32((u32)(uintptr_t)handle, (u32)s_next_handle++);
     return CELL_OK;
 }
@@ -53,13 +63,13 @@ s32 cellOvisCreateOverlay(const void* table, u32 tableSize, CellOvisHandle* hand
 s32 cellOvisDestroyOverlay(CellOvisHandle handle)
 {
     (void)handle;
-    if (!s_initialized) return (s32)CELL_OVIS_ERROR_NOT_INITIALIZED;
+    if (PPU_MEM_UNLIKELY(!s_initialized)) return (s32)CELL_OVIS_ERROR_NOT_INITIALIZED;
     return CELL_OK;
 }
 
 s32 cellOvisInvalidateOverlay(CellOvisHandle handle)
 {
     (void)handle;
-    if (!s_initialized) return (s32)CELL_OVIS_ERROR_NOT_INITIALIZED;
+    if (PPU_MEM_UNLIKELY(!s_initialized)) return (s32)CELL_OVIS_ERROR_NOT_INITIALIZED;
     return CELL_OK;
 }

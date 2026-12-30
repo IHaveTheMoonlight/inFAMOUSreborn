@@ -72,22 +72,42 @@ static const char s_shifted_numbers[] = {
     '!', '@', '#', '$', '%', '^', '&', '*', '(', ')'
 };
 
+static const char s_unshifted_numbers[] = {
+    '1', '2', '3', '4', '5', '6', '7', '8', '9', '0'
+};
+
+/* HID 0x28 - 0x2C: Enter, Escape, Backspace, Tab, Space */
+static const u16 s_special_chars[] = {
+    '\n', 0x1B, 0x08, '\t', ' '
+};
+
+static PPU_MEM_NOINLINE void k2c_trace_open(u32 arrangement)
+{
+    printf("[cellKey2char] Open(arrangement=%u)\n", arrangement);
+}
+
+static PPU_MEM_NOINLINE void k2c_trace_close(CellKey2CharHandle handle)
+{
+    printf("[cellKey2char] Close(handle=%u)\n", handle);
+}
+
 /* ---------------------------------------------------------------------------
  * API implementations
  * -----------------------------------------------------------------------*/
 
 s32 cellKey2CharOpen(u32 arrangement, CellKey2CharHandle* handle)
 {
-    printf("[cellKey2char] Open(arrangement=%u)\n", arrangement);
+    k2c_trace_open(arrangement);
 
-    if (!handle)
+    if (PPU_MEM_UNLIKELY(!handle))
         return (s32)CELL_K2C_ERROR_INVALID_PARAMETER;
 
     for (int i = 0; i < MAX_K2C_HANDLES; i++) {
-        if (!s_contexts[i].in_use) {
-            s_contexts[i].in_use = 1;
-            s_contexts[i].arrangement = arrangement;
-            s_contexts[i].mode = 0;
+        K2CContext* c = &s_contexts[i];
+        if (!c->in_use) {
+            c->in_use = 1;
+            c->arrangement = arrangement;
+            c->mode = 0;
             vm_write32((u32)(uintptr_t)handle, (u32)i);
             return CELL_OK;
         }
@@ -98,9 +118,9 @@ s32 cellKey2CharOpen(u32 arrangement, CellKey2CharHandle* handle)
 
 s32 cellKey2CharClose(CellKey2CharHandle handle)
 {
-    printf("[cellKey2char] Close(handle=%u)\n", handle);
+    k2c_trace_close(handle);
 
-    if (handle >= MAX_K2C_HANDLES || !s_contexts[handle].in_use)
+    if (PPU_MEM_UNLIKELY(handle >= MAX_K2C_HANDLES || !s_contexts[handle].in_use))
         return (s32)CELL_K2C_ERROR_INVALID_HANDLE;
 
     s_contexts[handle].in_use = 0;
@@ -111,82 +131,52 @@ s32 cellKey2CharKeyCodeToChar(CellKey2CharHandle handle,
                                u32 mkey, u32 led, u16 rawcode,
                                u16* charCode, u32* charNum)
 {
-    if (handle >= MAX_K2C_HANDLES || !s_contexts[handle].in_use)
+    if (PPU_MEM_UNLIKELY(handle >= MAX_K2C_HANDLES || !s_contexts[handle].in_use))
         return (s32)CELL_K2C_ERROR_INVALID_HANDLE;
 
-    if (!charCode || !charNum)
+    if (PPU_MEM_UNLIKELY(!charCode || !charNum))
         return (s32)CELL_K2C_ERROR_INVALID_PARAMETER;
 
-    int shift = (mkey & MKEY_SHIFT) != 0;
-    int caps  = (led & LED_CAPS_LOCK) != 0;
+    const int shift = (mkey & MKEY_SHIFT) != 0;
+    const int caps  = (led & LED_CAPS_LOCK) != 0;
+    const u32 code = rawcode;
+    u32 out = 0;
+    u32 count = 0;
 
-    vm_write32((u32)(uintptr_t)charNum, (u32)0);
-
-    /* Letters A-Z (HID 0x04 - 0x1D) */
-    if (rawcode >= HID_KEY_A && rawcode <= HID_KEY_Z) {
-        char base = 'a' + (char)(rawcode - HID_KEY_A);
+    if (code >= HID_KEY_A && code <= HID_KEY_Z) {
+        /* Letters A-Z (HID 0x04 - 0x1D) */
+        char base = (char)('a' + (code - HID_KEY_A));
         if (shift ^ caps) /* XOR: shift or caps but not both */
             base = (char)(base - 32); /* to uppercase */
-        charCode[0] = (u16)base;
-        vm_write32((u32)(uintptr_t)charNum, (u32)1);
-        return CELL_OK;
-    }
-
-    /* Numbers 1-9, 0 (HID 0x1E - 0x27) */
-    if (rawcode >= HID_KEY_1 && rawcode <= HID_KEY_0) {
-        int idx = rawcode - HID_KEY_1;
-        if (shift) {
-            charCode[0] = (u16)s_shifted_numbers[idx];
-        } else {
-            charCode[0] = (idx < 9) ? (u16)('1' + idx) : (u16)'0';
-        }
-        vm_write32((u32)(uintptr_t)charNum, (u32)1);
-        return CELL_OK;
-    }
-
-    /* Special keys */
-    switch (rawcode) {
-    case HID_KEY_ENTER:
-        charCode[0] = '\n';
-        vm_write32((u32)(uintptr_t)charNum, (u32)1);
-        return CELL_OK;
-    case HID_KEY_TAB:
-        charCode[0] = '\t';
-        vm_write32((u32)(uintptr_t)charNum, (u32)1);
-        return CELL_OK;
-    case HID_KEY_SPACE:
-        charCode[0] = ' ';
-        vm_write32((u32)(uintptr_t)charNum, (u32)1);
-        return CELL_OK;
-    case HID_KEY_BACKSPACE:
-        charCode[0] = 0x08;
-        vm_write32((u32)(uintptr_t)charNum, (u32)1);
-        return CELL_OK;
-    case HID_KEY_ESCAPE:
-        charCode[0] = 0x1B;
-        vm_write32((u32)(uintptr_t)charNum, (u32)1);
-        return CELL_OK;
-    }
-
-    /* Symbol keys (0x2D - 0x38) */
-    if (rawcode >= HID_KEY_MINUS && rawcode <= HID_KEY_SLASH) {
-        int idx = rawcode - HID_KEY_MINUS;
-        if (idx < (int)sizeof(s_unshifted_symbols)) {
-            charCode[0] = shift ? (u16)s_shifted_symbols[idx]
-                                : (u16)s_unshifted_symbols[idx];
-            vm_write32((u32)(uintptr_t)charNum, (u32)1);
-            return CELL_OK;
+        out = (u16)base;
+        count = 1;
+    } else if (code >= HID_KEY_1 && code <= HID_KEY_0) {
+        /* Numbers 1-9, 0 (HID 0x1E - 0x27) */
+        const u32 idx = code - HID_KEY_1;
+        out = (u16)(shift ? s_shifted_numbers[idx] : s_unshifted_numbers[idx]);
+        count = 1;
+    } else if (code >= HID_KEY_ENTER && code <= HID_KEY_SPACE) {
+        out = s_special_chars[code - HID_KEY_ENTER];
+        count = 1;
+    } else if (code >= HID_KEY_MINUS && code <= HID_KEY_SLASH) {
+        /* Symbol keys (0x2D - 0x38) */
+        const u32 idx = code - HID_KEY_MINUS;
+        if (idx < sizeof(s_unshifted_symbols)) {
+            out = shift ? (u16)s_shifted_symbols[idx]
+                        : (u16)s_unshifted_symbols[idx];
+            count = 1;
         }
     }
 
-    /* Unknown key - no character output */
-    vm_write32((u32)(uintptr_t)charNum, (u32)0);
+    if (count)
+        charCode[0] = (u16)out;
+    vm_write32((u32)(uintptr_t)charNum, count);
     return CELL_OK;
 }
 
 s32 cellKey2CharSetMode(CellKey2CharHandle handle, s32 mode)
 {
-    if (handle >= MAX_K2C_HANDLES || !s_contexts[handle].in_use)
+    if (PPU_MEM_UNLIKELY(handle >= MAX_K2C_HANDLES || !s_contexts[handle].in_use))
         return (s32)CELL_K2C_ERROR_INVALID_HANDLE;
 
     s_contexts[handle].mode = mode;
@@ -195,10 +185,10 @@ s32 cellKey2CharSetMode(CellKey2CharHandle handle, s32 mode)
 
 s32 cellKey2CharGetMode(CellKey2CharHandle handle, s32* mode)
 {
-    if (handle >= MAX_K2C_HANDLES || !s_contexts[handle].in_use)
+    if (PPU_MEM_UNLIKELY(handle >= MAX_K2C_HANDLES || !s_contexts[handle].in_use))
         return (s32)CELL_K2C_ERROR_INVALID_HANDLE;
 
-    if (!mode)
+    if (PPU_MEM_UNLIKELY(!mode))
         return (s32)CELL_K2C_ERROR_INVALID_PARAMETER;
 
     vm_write32((u32)(uintptr_t)mode, (u32)s_contexts[handle].mode);

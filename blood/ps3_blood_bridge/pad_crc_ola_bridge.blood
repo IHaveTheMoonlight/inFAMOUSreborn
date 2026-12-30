@@ -1,0 +1,305 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable pad input
+// filtering, Hann-windowed overlap-add / autocorrelation pitch-lag, CRC-32C /
+// FNV-1a-64 / MurmurHash3-32 and cubic Bezier arc-length kernels in
+// ps3_hle_input, ps3_hle_audio, ps3_hle_net_misc and infamous_game.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_pad_crc_ola_fast_kernel_addr(slot) and call them directly on the
+// hot path.
+//
+// Slot map (blood_pad_crc_ola_fast_kernel_count() == 12):
+//   0  blood_pco_stick_radial_deadzone_fast    ps3_hle_input.native_input_stick_radial_deadzone
+//   1  blood_pco_trigger_hysteresis_batch_fast ps3_hle_input.native_input_trigger_hysteresis_batch
+//   2  blood_pco_rumble_mix_motors_fast        ps3_hle_input.native_input_rumble_mix_motors
+//   3  blood_pco_ola_hann_accum_f32_fast       ps3_hle_audio.native_audio_ola_hann_accum_f32
+//   4  blood_pco_ola_normalize_f32_fast        ps3_hle_audio.native_audio_ola_normalize_f32
+//   5  blood_pco_autocorr_pitch_lag_f32_fast   ps3_hle_audio.native_audio_autocorr_pitch_lag_f32
+//   6  blood_pco_crc32c_update_fast            ps3_hle_net_misc.native_misc_crc32c_update
+//   7  blood_pco_fnv1a_64_update_fast          ps3_hle_net_misc.native_misc_fnv1a_64_update
+//   8  blood_pco_murmur3_32_fast               ps3_hle_net_misc.native_misc_murmur3_32
+//   9  blood_pco_cubic_bezier_eval_3d_fast     infamous_game.native_game_cubic_bezier_eval_3d
+//  10  blood_pco_bezier_arclen_lut_fast        infamous_game.native_game_bezier_arclen_lut
+//  11  blood_pco_bezier_sample_by_dist_fast     infamous_game.native_game_bezier_sample_by_dist
+// ============================================================================
+
+extern service PadCrcOlaFastKernels {
+    @c_symbol("blood_pco_stick_radial_deadzone_fast")
+    fn stick_radial_deadzone_fast() -> std.ffi.CFn<fn(u8, u8, f32, f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_pco_trigger_hysteresis_batch_fast")
+    fn trigger_hysteresis_batch_fast() -> std.ffi.CFn<fn([u8], [u8], mut [f32], mut [u8], u32, u8, u8, u8) -> i32>
+    @c_symbol("blood_pco_rumble_mix_motors_fast")
+    fn rumble_mix_motors_fast() -> std.ffi.CFn<fn([f32], u32, mut [u8]) -> i32>
+    @c_symbol("blood_pco_ola_hann_accum_f32_fast")
+    fn ola_hann_accum_f32_fast() -> std.ffi.CFn<fn([f32], [f32], mut [f32], mut [f32], u32, u32, f32) -> i32>
+    @c_symbol("blood_pco_ola_normalize_f32_fast")
+    fn ola_normalize_f32_fast() -> std.ffi.CFn<fn(mut [f32], [f32], u32) -> i32>
+    @c_symbol("blood_pco_autocorr_pitch_lag_f32_fast")
+    fn autocorr_pitch_lag_f32_fast() -> std.ffi.CFn<fn([f32], u32, u32, u32) -> i32>
+    @c_symbol("blood_pco_crc32c_update_fast")
+    fn crc32c_update_fast() -> std.ffi.CFn<fn([u8], u32, u32) -> u32>
+    @c_symbol("blood_pco_fnv1a_64_update_fast")
+    fn fnv1a_64_update_fast() -> std.ffi.CFn<fn([u8], u32, u64) -> u64>
+    @c_symbol("blood_pco_murmur3_32_fast")
+    fn murmur3_32_fast() -> std.ffi.CFn<fn([u8], u32, u32) -> u32>
+    @c_symbol("blood_pco_cubic_bezier_eval_3d_fast")
+    fn cubic_bezier_eval_3d_fast() -> std.ffi.CFn<fn([f32], f32, mut [f32]) -> i32>
+    @c_symbol("blood_pco_bezier_arclen_lut_fast")
+    fn bezier_arclen_lut_fast() -> std.ffi.CFn<fn([f32], mut [f32], u32) -> i32>
+    @c_symbol("blood_pco_bezier_sample_by_dist_fast")
+    fn bezier_sample_by_dist_fast() -> std.ffi.CFn<fn([f32], [f32], u32, f32, mut [f32]) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_input: pad filtering
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_pco_stick_radial_deadzone_fast", signal_safe: true)
+pub fn pco_br_stick_radial_deadzone(
+    raw_x: u8,
+    raw_y: u8,
+    inner_dz: f32,
+    outer_dz: f32,
+    gamma: f32,
+    mut out_xy2: [f32],
+) -> i32 {
+    ps3_hle_input.native_input_stick_radial_deadzone(
+        raw_x,
+        raw_y,
+        inner_dz,
+        outer_dz,
+        gamma,
+        mut out_xy2,
+    )
+}
+
+@c_fn("blood_pco_trigger_hysteresis_batch_fast", signal_safe: true)
+pub fn pco_br_trigger_hysteresis_batch(
+    raw_vals: [u8],
+    prev_pressed: [u8],
+    mut out_analog: [f32],
+    mut out_pressed: [u8],
+    count: u32,
+    deadzone: u8,
+    press_thresh: u8,
+    release_thresh: u8,
+) -> i32 {
+    ps3_hle_input.native_input_trigger_hysteresis_batch(
+        raw_vals,
+        prev_pressed,
+        mut out_analog,
+        mut out_pressed,
+        count,
+        deadzone,
+        press_thresh,
+        release_thresh,
+    )
+}
+
+@c_fn("blood_pco_rumble_mix_motors_fast", signal_safe: true)
+pub fn pco_br_rumble_mix_motors(
+    events_4f: [f32],
+    count: u32,
+    mut out_motors2: [u8],
+) -> i32 {
+    ps3_hle_input.native_input_rumble_mix_motors(events_4f, count, mut out_motors2)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_audio: Hann-windowed OLA and autocorrelation pitch lag
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_pco_ola_hann_accum_f32_fast", signal_safe: true)
+pub fn pco_br_ola_hann_accum_f32(
+    src: [f32],
+    win: [f32],
+    mut dst: [f32],
+    mut norm_acc: [f32],
+    win_len: u32,
+    dst_off: u32,
+    gain: f32,
+) -> i32 {
+    ps3_hle_audio.native_audio_ola_hann_accum_f32(
+        src,
+        win,
+        mut dst,
+        mut norm_acc,
+        win_len,
+        dst_off,
+        gain,
+    )
+}
+
+@c_fn("blood_pco_ola_normalize_f32_fast", signal_safe: true)
+pub fn pco_br_ola_normalize_f32(
+    mut dst: [f32],
+    norm_acc: [f32],
+    len: u32,
+) -> i32 {
+    ps3_hle_audio.native_audio_ola_normalize_f32(mut dst, norm_acc, len)
+}
+
+@c_fn("blood_pco_autocorr_pitch_lag_f32_fast", signal_safe: true)
+pub fn pco_br_autocorr_pitch_lag_f32(
+    samples: [f32],
+    len: u32,
+    min_lag: u32,
+    max_lag: u32,
+) -> i32 {
+    ps3_hle_audio.native_audio_autocorr_pitch_lag_f32(samples, len, min_lag, max_lag)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_net_misc: CRC-32C / FNV-1a-64 / MurmurHash3-32
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_pco_crc32c_update_fast", signal_safe: true)
+pub fn pco_br_crc32c_update(
+    data: [u8],
+    len: u32,
+    init_crc: u32,
+) -> u32 {
+    ps3_hle_net_misc.native_misc_crc32c_update(data, len, init_crc)
+}
+
+@c_fn("blood_pco_fnv1a_64_update_fast", signal_safe: true)
+pub fn pco_br_fnv1a_64_update(
+    data: [u8],
+    len: u32,
+    seed: u64,
+) -> u64 {
+    ps3_hle_net_misc.native_misc_fnv1a_64_update(data, len, seed)
+}
+
+@c_fn("blood_pco_murmur3_32_fast", signal_safe: true)
+pub fn pco_br_murmur3_32(
+    data: [u8],
+    len: u32,
+    seed: u32,
+) -> u32 {
+    ps3_hle_net_misc.native_misc_murmur3_32(data, len, seed)
+}
+
+// ----------------------------------------------------------------------------
+// infamous_game: cubic Bezier evaluation and arc-length sampling
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_pco_cubic_bezier_eval_3d_fast", signal_safe: true)
+pub fn pco_br_cubic_bezier_eval_3d(
+    ctrl12: [f32],
+    t: f32,
+    mut out_pos_tan6: [f32],
+) -> i32 {
+    infamous_game.native_game_cubic_bezier_eval_3d(ctrl12, t, mut out_pos_tan6)
+}
+
+@c_fn("blood_pco_bezier_arclen_lut_fast", signal_safe: true)
+pub fn pco_br_bezier_arclen_lut(
+    ctrl12: [f32],
+    mut out_lut: [f32],
+    segments: u32,
+) -> i32 {
+    infamous_game.native_game_bezier_arclen_lut(ctrl12, mut out_lut, segments)
+}
+
+@c_fn("blood_pco_bezier_sample_by_dist_fast", signal_safe: true)
+pub fn pco_br_bezier_sample_by_dist(
+    ctrl12: [f32],
+    lut: [f32],
+    segments: u32,
+    dist: f32,
+    mut out_pos_unit_tan6: [f32],
+) -> i32 {
+    infamous_game.native_game_bezier_sample_by_dist(
+        ctrl12,
+        lut,
+        segments,
+        dist,
+        mut out_pos_unit_tan6,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Raw C function pointer lookup for C/C++ callers (fetch once at init).
+// ----------------------------------------------------------------------------
+
+@export("blood_pad_crc_ola_fast_kernel_addr")
+pub fn blood_pad_crc_ola_fast_kernel_addr(
+    slot: u32,
+) -> u64 needs { PadCrcOlaFastKernels } {
+    match slot {
+        0u32 => PadCrcOlaFastKernels.stick_radial_deadzone_fast().raw(),
+        1u32 => PadCrcOlaFastKernels.trigger_hysteresis_batch_fast().raw(),
+        2u32 => PadCrcOlaFastKernels.rumble_mix_motors_fast().raw(),
+        3u32 => PadCrcOlaFastKernels.ola_hann_accum_f32_fast().raw(),
+        4u32 => PadCrcOlaFastKernels.ola_normalize_f32_fast().raw(),
+        5u32 => PadCrcOlaFastKernels.autocorr_pitch_lag_f32_fast().raw(),
+        6u32 => PadCrcOlaFastKernels.crc32c_update_fast().raw(),
+        7u32 => PadCrcOlaFastKernels.fnv1a_64_update_fast().raw(),
+        8u32 => PadCrcOlaFastKernels.murmur3_32_fast().raw(),
+        9u32 => PadCrcOlaFastKernels.cubic_bezier_eval_3d_fast().raw(),
+        10u32 => PadCrcOlaFastKernels.bezier_arclen_lut_fast().raw(),
+        11u32 => PadCrcOlaFastKernels.bezier_sample_by_dist_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_pad_crc_ola_fast_kernel_count")
+pub fn blood_pad_crc_ola_fast_kernel_count() -> u32 {
+    12u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "pad_crc_ola_bridge kernel count and addr table" {
+    assert blood_pad_crc_ola_fast_kernel_count() == 12u32
+    provide { PadCrcOlaFastKernels } {
+        let addrs: [u64; 12] = [0u64; 12]
+        let s: u32 = 0u32
+        while s < 12u32 {
+            let a = blood_pad_crc_ola_fast_kernel_addr(s)
+            assert a != 0u64
+            let j: u32 = 0u32
+            while j < s {
+                assert addrs[j.to_u64()] != a
+                j += 1u32
+            }
+            addrs[s.to_u64()] = a
+            s += 1u32
+        }
+        assert blood_pad_crc_ola_fast_kernel_addr(12u32) == 0u64
+        assert blood_pad_crc_ola_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "pad_crc_ola_bridge smoke crc32c and stick deadzone" {
+    let data: [u8; 9] = [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8]
+    assert pco_br_crc32c_update(data, 9u32, 0u32) == 0xE3069283u32
+
+    let center_xy: [f32; 2] = [1.0f32; 2]
+    assert pco_br_stick_radial_deadzone(
+        127u8,
+        128u8,
+        0.2f32,
+        1.0f32,
+        1.0f32,
+        mut center_xy,
+    ) == 0i32
+    assert center_xy[0] == 0.0f32 && center_xy[1] == 0.0f32
+
+    let edge_xy: [f32; 2] = [0.0f32; 2]
+    assert pco_br_stick_radial_deadzone(
+        255u8,
+        127u8,
+        0.2f32,
+        1.0f32,
+        1.0f32,
+        mut edge_xy,
+    ) == 1i32
+    assert edge_xy[0] > 0.9f32
+}

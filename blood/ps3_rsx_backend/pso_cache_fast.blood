@@ -1,0 +1,274 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX Pipeline State Object (PSO) hash-table cache kernels
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// scalar std.u32 / std.u64 operations.  No vendor intrinsics or backend-
+// specific code is used, so the same kernels drive D3D12, Vulkan, Metal and
+// software backends:
+//   - Deterministic 64-bit PSO key hash with Murmur3-64 final avalanche and a
+//     guaranteed non-zero result.
+//   - Open-addressed power-of-two table lookup with bounded linear probing.
+//   - Bounded-probe insert with first-empty preference and oldest-stamp LRU
+//     eviction when the probe window is full.
+//   - Stale-slot sweep with wraparound-safe frame-age comparison.
+//
+// Table layout:
+//   keys[slot]   u64  PSO key; 0 marks an empty slot (keys are non-zero)
+//   vals[slot]   u32  opaque PSO handle id
+//   stamps[slot] u32  last-used frame tick
+//
+// All slice bounds and argument constraints are validated before any write.
+// Kernels return -1i32 on invalid arguments / OOB and leave caller buffers
+// untouched on error.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Murmur3-64 final avalanche mixer.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn pso_cf_mix64(v: u64) -> u64 {
+    let x = v ^ (v >> 33u64)
+    let y = x.wrapping_mul(0xFF51AFD7ED558CCDu64)
+    let z = y ^ (y >> 33u64)
+    let w = z.wrapping_mul(0xC4CEB9FE1A85EC53u64)
+    w ^ (w >> 33u64)
+}
+
+// ----------------------------------------------------------------------------
+// Shared table validation: cap >= 8, power of two, and all three table slices
+// covering at least cap entries.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn pso_cf_valid_table(
+    keys: [u64],
+    vals: [u32],
+    stamps: [u32],
+    cap: u32,
+) -> bool {
+    if cap < 8u32 {
+        return false
+    }
+    if (cap & (cap - 1u32)) != 0u32 {
+        return false
+    }
+    let c = cap.to_u64()
+    if keys.len() < c || vals.len() < c || stamps.len() < c {
+        return false
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// Hash a PSO key word array.
+//
+// Hashes `words[0..min(count, words.len())]` with a 64-bit Murmur3-style
+// absorb loop followed by the Murmur3-64 finalizer.  Returns a non-zero u64:
+// a zero final result is remapped to 1 so it can never collide with the empty
+// slot marker.
+//
+// Note: the namespace already exposes `native_rsx_pso_key_hash64` from
+// shader_cache_hash_fast.blood (a different 4-lane Wyhash kernel).  This
+// cache's Murmur3-64 key hash is therefore named
+// `native_rsx_pso_cache_key_hash64` to avoid a duplicate namespace symbol.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pso_cache_key_hash64(words: [u32], count: u32) -> u64 {
+    let requested = count.to_u64()
+    let available = words.len()
+    let n = if requested < available { requested } else { available }
+    let h: u64 = 0x9E3779B97F4A7C15u64
+    let i: u64 = 0u64
+    while i < n {
+        let k = words[i].to_u64().wrapping_mul(0x87C37B91114253D5u64)
+        let kr = std.u64.rotate_left(k, 31u64)
+        let kf = kr.wrapping_mul(0x4CF5AD432745937Fu64)
+        h = h ^ kf
+        h = std.u64.rotate_left(h, 27u64)
+        h = h.wrapping_mul(5u64).wrapping_add(0x52DCE729u64)
+        i += 1u64
+    }
+    h = h ^ n
+    let mixed = pso_cf_mix64(h)
+    if mixed == 0u64 { 1u64 } else { mixed }
+}
+
+// ----------------------------------------------------------------------------
+// Bounded-probe lookup.
+//
+// Validates cap >= 8, power-of-two cap, non-zero key, max_probe >= 1, table
+// slice lengths and out_val capacity.  Linearly probes up to
+// min(max_probe, cap) slots starting at `(key as u32) & (cap - 1)`.
+//
+// On hit: updates `stamps[slot] = frame_tick`, writes `out_val[0] = vals[slot]`
+// and returns the slot index.  On empty slot or probe-limit miss: returns -2
+// without touching out_val or stamps.  Returns -1 on invalid arguments/OOB.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pso_table_lookup(
+    keys: [u64],
+    vals: [u32],
+    mut stamps: [u32],
+    cap: u32,
+    key: u64,
+    frame_tick: u32,
+    max_probe: u32,
+    mut out_val: [u32],
+) -> i32 {
+    if !pso_cf_valid_table(keys, vals, stamps, cap) {
+        return -1i32
+    }
+    if key == 0u64 || max_probe == 0u32 || out_val.len() == 0u64 {
+        return -1i32
+    }
+    let mask = (cap - 1u32).to_u64()
+    let start = (key.to_u32() & (cap - 1u32)).to_u64()
+    let probes = if max_probe < cap {
+        max_probe.to_u64()
+    } else {
+        cap.to_u64()
+    }
+    let step: u64 = 0u64
+    while step < probes {
+        let slot = (start + step) & mask
+        let k = keys[slot]
+        if k == 0u64 {
+            return -2i32
+        }
+        if k == key {
+            stamps[slot] = frame_tick
+            out_val[0] = vals[slot]
+            return slot.to_i32()
+        }
+        step += 1u64
+    }
+    -2i32
+}
+
+// ----------------------------------------------------------------------------
+// Bounded-probe insert with first-empty preference and LRU eviction.
+//
+// Validates cap >= 8, power-of-two cap, non-zero key, max_probe >= 1 and
+// table slice lengths.  Linearly probes up to min(max_probe, cap) slots
+// starting at `(key as u32) & (cap - 1)`.
+//
+//   - Existing key: updates vals[slot], stamps[slot], returns the slot.
+//   - Otherwise: records the first empty slot and the occupied slot with the
+//     maximum `frame_tick.wrapping_sub(stamps[slot])` age.
+//   - If an empty slot was seen, writes (key, val, frame_tick) there.
+//   - If the probe window is full, evicts the oldest-stamp slot and writes
+//     (key, val, frame_tick) there.
+//
+// Returns the written slot index, or -1 on invalid arguments/OOB.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pso_table_insert(
+    mut keys: [u64],
+    mut vals: [u32],
+    mut stamps: [u32],
+    cap: u32,
+    key: u64,
+    val: u32,
+    frame_tick: u32,
+    max_probe: u32,
+) -> i32 {
+    if !pso_cf_valid_table(keys, vals, stamps, cap) {
+        return -1i32
+    }
+    if key == 0u64 || max_probe == 0u32 {
+        return -1i32
+    }
+    let mask = (cap - 1u32).to_u64()
+    let start = (key.to_u32() & (cap - 1u32)).to_u64()
+    let probes = if max_probe < cap {
+        max_probe.to_u64()
+    } else {
+        cap.to_u64()
+    }
+    let has_empty = false
+    let empty_slot: u64 = 0u64
+    let has_oldest = false
+    let oldest_slot: u64 = 0u64
+    let oldest_age: u32 = 0u32
+    let step: u64 = 0u64
+    while step < probes {
+        let slot = (start + step) & mask
+        let k = keys[slot]
+        if k == key {
+            vals[slot] = val
+            stamps[slot] = frame_tick
+            return slot.to_i32()
+        }
+        if k == 0u64 {
+            if !has_empty {
+                has_empty = true
+                empty_slot = slot
+            }
+        } else {
+            let age = frame_tick.wrapping_sub(stamps[slot])
+            if !has_oldest || age > oldest_age {
+                has_oldest = true
+                oldest_age = age
+                oldest_slot = slot
+            }
+        }
+        step += 1u64
+    }
+    let target = if has_empty { empty_slot } else { oldest_slot }
+    keys[target] = key
+    vals[target] = val
+    stamps[target] = frame_tick
+    target.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Evict stale table slots.
+//
+// Sweeps slots 0..cap and clears every occupied slot whose wraparound frame
+// age `frame_tick.wrapping_sub(stamps[i])` is strictly greater than max_age.
+// Cleared slots are reset to (keys=0, vals=0, stamps=0).  Empty slots
+// (keys[i] == 0) are left untouched.
+//
+// Returns the number of evicted slots (>= 0), or -1 on invalid arguments/OOB.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pso_table_evict_stale(
+    mut keys: [u64],
+    mut vals: [u32],
+    mut stamps: [u32],
+    cap: u32,
+    frame_tick: u32,
+    max_age: u32,
+) -> i32 {
+    if !pso_cf_valid_table(keys, vals, stamps, cap) {
+        return -1i32
+    }
+    let c = cap.to_u64()
+    let evicted: u64 = 0u64
+    let i: u64 = 0u64
+    while i < c {
+        let k = keys[i]
+        if k != 0u64 {
+            let age = frame_tick.wrapping_sub(stamps[i])
+            if age > max_age {
+                keys[i] = 0u64
+                vals[i] = 0u32
+                stamps[i] = 0u32
+                evicted += 1u64
+            }
+        }
+        i += 1u64
+    }
+    evicted.to_i32()
+}

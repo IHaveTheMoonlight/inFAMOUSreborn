@@ -1,0 +1,702 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for pso_cache_fast.blood
+// ============================================================================
+
+@overflow(wrap)
+priv fn pso_t_fill_words(mut buf: [u32], seed: u32) {
+    let n = buf.len()
+    let i: u64 = 0u64
+    while i < n {
+        buf[i] = (i.to_u32() * 0x9E3779B1u32) ^ (seed * 0x85EBCA6Bu32)
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn pso_t_key(slot: u32, tag: u32, cap: u32) -> u64 {
+    let low = (slot & (cap - 1u32)).to_u64()
+    let high = tag.to_u64() << 32u64
+    high | low
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pso_t_zero_alloc_hash(words: [u32], count: u32) -> u64 {
+    native_rsx_pso_cache_key_hash64(words, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pso_t_zero_alloc_lookup(
+    keys: [u64],
+    vals: [u32],
+    mut stamps: [u32],
+    cap: u32,
+    key: u64,
+    frame_tick: u32,
+    max_probe: u32,
+    mut out_val: [u32],
+) -> i32 {
+    native_rsx_pso_table_lookup(
+        keys,
+        vals,
+        mut stamps,
+        cap,
+        key,
+        frame_tick,
+        max_probe,
+        mut out_val,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pso_t_zero_alloc_insert(
+    mut keys: [u64],
+    mut vals: [u32],
+    mut stamps: [u32],
+    cap: u32,
+    key: u64,
+    val: u32,
+    frame_tick: u32,
+    max_probe: u32,
+) -> i32 {
+    native_rsx_pso_table_insert(
+        mut keys,
+        mut vals,
+        mut stamps,
+        cap,
+        key,
+        val,
+        frame_tick,
+        max_probe,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pso_t_zero_alloc_evict(
+    mut keys: [u64],
+    mut vals: [u32],
+    mut stamps: [u32],
+    cap: u32,
+    frame_tick: u32,
+    max_age: u32,
+) -> i32 {
+    native_rsx_pso_table_evict_stale(
+        mut keys,
+        mut vals,
+        mut stamps,
+        cap,
+        frame_tick,
+        max_age,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Hash kernel: determinism, non-zero guarantee, clamping and avalanche
+// ----------------------------------------------------------------------------
+
+test "pso_cache hash deterministic nonzero and count clamping" {
+    let words: [u32; 8] = [0u32; 8]
+    pso_t_fill_words(mut words, 17u32)
+
+    let h = native_rsx_pso_cache_key_hash64(words, 8u32)
+    assert h != 0u64
+    assert h == native_rsx_pso_cache_key_hash64(words, 8u32)
+
+    // Empty input and count 0 both produce a non-zero hash.
+    let h0 = native_rsx_pso_cache_key_hash64(words, 0u32)
+    assert h0 != 0u64
+    let empty: [u32; 0] = []
+    assert native_rsx_pso_cache_key_hash64(empty, 0u32) != 0u64
+    assert native_rsx_pso_cache_key_hash64(empty, 99u32) != 0u64
+
+    // All-zero words still hash to non-zero.
+    let zeros: [u32; 8] = [0u32; 8]
+    assert native_rsx_pso_cache_key_hash64(zeros, 8u32) != 0u64
+
+    // count past the slice length clamps to words.len().
+    assert native_rsx_pso_cache_key_hash64(words, 100u32) == h
+    assert native_rsx_pso_cache_key_hash64(words, 0xFFFFFFFFu32) == h
+
+    // Prefix capacity does not affect the hash.
+    let prefix4 = words[0u64..4u64]
+    assert native_rsx_pso_cache_key_hash64(prefix4, 4u32) ==
+        native_rsx_pso_cache_key_hash64(words, 4u32)
+    let prefix1 = words[0u64..1u64]
+    assert native_rsx_pso_cache_key_hash64(prefix1, 1u32) ==
+        native_rsx_pso_cache_key_hash64(words, 1u32)
+
+    // Distinct word order and lengths produce distinct hashes.
+    let k1: [u32; 4] = [1u32, 2u32, 3u32, 4u32]
+    let k2: [u32; 4] = [2u32, 1u32, 3u32, 4u32]
+    let k3: [u32; 4] = [1u32, 2u32, 4u32, 3u32]
+    let hk1 = native_rsx_pso_cache_key_hash64(k1, 4u32)
+    assert hk1 != native_rsx_pso_cache_key_hash64(k2, 4u32)
+    assert hk1 != native_rsx_pso_cache_key_hash64(k3, 4u32)
+    assert hk1 != native_rsx_pso_cache_key_hash64(k1, 3u32)
+}
+
+test "pso_cache hash single-bit avalanche" {
+    let base: [u32; 8] = [0u32; 8]
+    pso_t_fill_words(mut base, 29u32)
+    let base_h = native_rsx_pso_cache_key_hash64(base, 8u32)
+
+    // Flip every bit of one word; every variant must differ and the average
+    // output bit difference must be close to half of 64 bits.
+    let total_diff_bits: u64 = 0u64
+    let bit: u32 = 0u32
+    while bit < 32u32 {
+        let mutated: [u32; 8] = [0u32; 8]
+        let k: u64 = 0u64
+        while k < 8u64 {
+            mutated[k] = base[k]
+            k += 1u64
+        }
+        mutated[3] = mutated[3] ^ (1u32 << bit)
+        let mh = native_rsx_pso_cache_key_hash64(mutated, 8u32)
+        assert mh != 0u64
+        assert mh != base_h
+        total_diff_bits += std.u64.popcount(mh ^ base_h)
+        bit += 1u32
+    }
+    // 32 flips * > 24 changed bits on average is far below the expected ~32.
+    assert total_diff_bits > 768u64
+
+    // Single-bit flips at different word positions also change the hash.
+    let mutated2: [u32; 8] = [0u32; 8]
+    let j: u64 = 0u64
+    while j < 8u64 {
+        mutated2[j] = base[j]
+        j += 1u64
+    }
+    mutated2[0] = mutated2[0] ^ 0x80000000u32
+    assert native_rsx_pso_cache_key_hash64(mutated2, 8u32) != base_h
+    mutated2[0] = base[0]
+    mutated2[7] = mutated2[7] ^ 1u32
+    assert native_rsx_pso_cache_key_hash64(mutated2, 8u32) != base_h
+}
+
+// ----------------------------------------------------------------------------
+// Lookup / insert hit and miss behavior
+// ----------------------------------------------------------------------------
+
+test "pso_cache table insert lookup hit miss and stamp touch" {
+    let keys: [u64; 8] = [0u64; 8]
+    let vals: [u32; 8] = [0u32; 8]
+    let stamps: [u32; 8] = [0u32; 8]
+    let out: [u32; 1] = [0xDEADBEEFu32]
+
+    let k1 = pso_t_key(1u32, 1u32, 8u32)
+
+    // Miss on an empty table leaves out_val and stamps untouched.
+    assert native_rsx_pso_table_lookup(
+        keys, vals, mut stamps, 8u32, k1, 1u32, 8u32, mut out,
+    ) == -2i32
+    assert out[0] == 0xDEADBEEFu32
+    assert stamps[1] == 0u32
+
+    // Insert lands at the home slot and records key/value/stamp.
+    assert native_rsx_pso_table_insert(
+        mut keys, mut vals, mut stamps, 8u32, k1, 100u32, 1u32, 8u32,
+    ) == 1i32
+    assert keys[1] == k1
+    assert vals[1] == 100u32
+    assert stamps[1] == 1u32
+
+    // Lookup hit returns slot, writes value and updates stamp.
+    assert native_rsx_pso_table_lookup(
+        keys, vals, mut stamps, 8u32, k1, 7u32, 8u32, mut out,
+    ) == 1i32
+    assert out[0] == 100u32
+    assert stamps[1] == 7u32
+
+    // Miss with a different home slot leaves everything untouched.
+    let out2: [u32; 1] = [0xCAFEBABEu32]
+    let k_other = pso_t_key(2u32, 1u32, 8u32)
+    assert native_rsx_pso_table_lookup(
+        keys, vals, mut stamps, 8u32, k_other, 9u32, 8u32, mut out2,
+    ) == -2i32
+    assert out2[0] == 0xCAFEBABEu32
+    assert stamps[1] == 7u32
+
+    // Re-inserting the same key updates in place instead of duplicating.
+    assert native_rsx_pso_table_insert(
+        mut keys, mut vals, mut stamps, 8u32, k1, 222u32, 11u32, 8u32,
+    ) == 1i32
+    assert keys[1] == k1
+    assert vals[1] == 222u32
+    assert stamps[1] == 11u32
+    assert keys[2] == 0u64
+    assert vals[2] == 0u32
+    assert stamps[2] == 0u32
+
+    assert native_rsx_pso_table_lookup(
+        keys, vals, mut stamps, 8u32, k1, 12u32, 8u32, mut out,
+    ) == 1i32
+    assert out[0] == 222u32
+    assert stamps[1] == 12u32
+}
+
+// ----------------------------------------------------------------------------
+// Collision probe window and wrap-around probing
+// ----------------------------------------------------------------------------
+
+test "pso_cache table collision probe window and wrap-around" {
+    let keys: [u64; 8] = [0u64; 8]
+    let vals: [u32; 8] = [0u32; 8]
+    let stamps: [u32; 8] = [0u32; 8]
+
+    // All three keys share home slot 1.
+    let ka = pso_t_key(1u32, 1u32, 8u32)
+    let kb = pso_t_key(1u32, 2u32, 8u32)
+    let kc = pso_t_key(1u32, 3u32, 8u32)
+    let kd = pso_t_key(1u32, 4u32, 8u32)
+
+    assert native_rsx_pso_table_insert(
+        mut keys, mut vals, mut stamps, 8u32, ka, 10u32, 1u32, 8u32,
+    ) == 1i32
+    assert native_rsx_pso_table_insert(
+        mut keys, mut vals, mut stamps, 8u32, kb, 20u32, 2u32, 8u32,
+    ) == 2i32
+    assert native_rsx_pso_table_insert(
+        mut keys, mut vals, mut stamps, 8u32, kc, 30u32, 3u32, 8u32,
+    ) == 3i32
+
+    let out: [u32; 1] = [0u32]
+
+    // Probe limit 1 cannot reach slot 2, so kb misses.
+    assert native_rsx_pso_table_lookup(
+        keys, vals, mut stamps, 8u32, kb, 4u32, 1u32, mut out,
+    ) == -2i32
+    assert out[0] == 0u32
+    assert stamps[1] == 1u32
+
+    // Probe limit 2 reaches kb at slot 2.
+    assert native_rsx_pso_table_lookup(
+        keys, vals, mut stamps, 8u32, kb, 5u32, 2u32, mut out,
+    ) == 2i32
+    assert out[0] == 20u32
+    assert stamps[2] == 5u32
+
+    // Probe limit 2 misses kc at slot 3; limit 3 finds it.
+    assert native_rsx_pso_table_lookup(
+        keys, vals, mut stamps, 8u32, kc, 6u32, 2u32, mut out,
+    ) == -2i32
+    assert native_rsx_pso_table_lookup(
+        keys, vals, mut stamps, 8u32, kc, 6u32, 3u32, mut out,
+    ) == 3i32
+    assert out[0] == 30u32
+    assert stamps[3] == 6u32
+
+    // Full probe window of occupied slots with no match is a miss and leaves
+    // stamps unchanged.
+    let out_miss: [u32; 1] = [0x11111111u32]
+    assert native_rsx_pso_table_lookup(
+        keys, vals, mut stamps, 8u32, kd, 9u32, 3u32, mut out_miss,
+    ) == -2i32
+    assert out_miss[0] == 0x11111111u32
+    assert stamps[1] == 1u32
+    assert stamps[2] == 5u32
+    assert stamps[3] == 6u32
+
+    // Linear probing wraps from slot 7 to slot 0.
+    let keys2: [u64; 8] = [0u64; 8]
+    let vals2: [u32; 8] = [0u32; 8]
+    let stamps2: [u32; 8] = [0u32; 8]
+    let k7a = pso_t_key(7u32, 1u32, 8u32)
+    let k7b = pso_t_key(7u32, 2u32, 8u32)
+    assert native_rsx_pso_table_insert(
+        mut keys2, mut vals2, mut stamps2, 8u32, k7a, 70u32, 1u32, 8u32,
+    ) == 7i32
+    assert native_rsx_pso_table_insert(
+        mut keys2, mut vals2, mut stamps2, 8u32, k7b, 71u32, 2u32, 8u32,
+    ) == 0i32
+    let out2: [u32; 1] = [0u32]
+    assert native_rsx_pso_table_lookup(
+        keys2, vals2, mut stamps2, 8u32, k7b, 3u32, 2u32, mut out2,
+    ) == 0i32
+    assert out2[0] == 71u32
+}
+
+// ----------------------------------------------------------------------------
+// Bounded-probe LRU eviction
+// ----------------------------------------------------------------------------
+
+test "pso_cache table insert evicts oldest stamp when probe window full" {
+    let keys: [u64; 8] = [0u64; 8]
+    let vals: [u32; 8] = [0u32; 8]
+    let stamps: [u32; 8] = [0u32; 8]
+
+    // All keys share home slot 2 and fill slots 2, 3, 4.
+    let k1 = pso_t_key(2u32, 1u32, 8u32)
+    let k2 = pso_t_key(2u32, 2u32, 8u32)
+    let k3 = pso_t_key(2u32, 3u32, 8u32)
+    let k4 = pso_t_key(2u32, 4u32, 8u32)
+    assert native_rsx_pso_table_insert(
+        mut keys, mut vals, mut stamps, 8u32, k1, 11u32, 10u32, 8u32,
+    ) == 2i32
+    assert native_rsx_pso_table_insert(
+        mut keys, mut vals, mut stamps, 8u32, k2, 22u32, 30u32, 8u32,
+    ) == 3i32
+    assert native_rsx_pso_table_insert(
+        mut keys, mut vals, mut stamps, 8u32, k3, 33u32, 20u32, 8u32,
+    ) == 4i32
+
+    // Probe window [2, 4] is full.  At frame 50 the ages are:
+    //   slot 2: 40 (oldest), slot 3: 20, slot 4: 30.
+    // The new key evicts slot 2 and leaves slots 3 and 4 untouched.
+    assert native_rsx_pso_table_insert(
+        mut keys, mut vals, mut stamps, 8u32, k4, 44u32, 50u32, 3u32,
+    ) == 2i32
+    assert keys[2] == k4
+    assert vals[2] == 44u32
+    assert stamps[2] == 50u32
+    assert keys[3] == k2
+    assert vals[3] == 22u32
+    assert stamps[3] == 30u32
+    assert keys[4] == k3
+    assert vals[4] == 33u32
+    assert stamps[4] == 20u32
+    assert keys[5] == 0u64
+    assert vals[5] == 0u32
+    assert stamps[5] == 0u32
+
+    // An empty slot in the probe window is preferred over evicting an older
+    // occupied slot.
+    let keys2: [u64; 8] = [0u64; 8]
+    let vals2: [u32; 8] = [0u32; 8]
+    let stamps2: [u32; 8] = [0u32; 8]
+    let a = pso_t_key(0u32, 1u32, 8u32)
+    let b = pso_t_key(0u32, 2u32, 8u32)
+    assert native_rsx_pso_table_insert(
+        mut keys2, mut vals2, mut stamps2, 8u32, a, 1u32, 100u32, 8u32,
+    ) == 0i32
+    assert native_rsx_pso_table_insert(
+        mut keys2, mut vals2, mut stamps2, 8u32, b, 2u32, 200u32, 4u32,
+    ) == 1i32
+    assert keys2[0] == a
+    assert vals2[0] == 1u32
+    assert stamps2[0] == 100u32
+    assert keys2[1] == b
+    assert vals2[1] == 2u32
+    assert stamps2[1] == 200u32
+
+    // Wraparound age comparison: at frame tick 10, stamp 0xFFFFFFF8 is 18
+    // ticks old, 0xFFFFFFFE is 12 ticks old, and stamp 9 is 1 tick old.
+    let keys3: [u64; 8] = [0u64; 8]
+    let vals3: [u32; 8] = [0u32; 8]
+    let stamps3: [u32; 8] = [0u32; 8]
+    let w1 = pso_t_key(3u32, 1u32, 8u32)
+    let w2 = pso_t_key(3u32, 2u32, 8u32)
+    let w3 = pso_t_key(3u32, 3u32, 8u32)
+    let w4 = pso_t_key(3u32, 4u32, 8u32)
+    keys3[3] = w1
+    vals3[3] = 1u32
+    stamps3[3] = 0xFFFFFFFEu32
+    keys3[4] = w2
+    vals3[4] = 2u32
+    stamps3[4] = 9u32
+    keys3[5] = w3
+    vals3[5] = 3u32
+    stamps3[5] = 0xFFFFFFF8u32
+    assert native_rsx_pso_table_insert(
+        mut keys3, mut vals3, mut stamps3, 8u32, w4, 4u32, 10u32, 3u32,
+    ) == 5i32
+    assert keys3[5] == w4
+    assert vals3[5] == 4u32
+    assert stamps3[5] == 10u32
+    assert keys3[3] == w1
+    assert keys3[4] == w2
+
+    // Full-table probe window with max_probe == cap evicts the oldest entry.
+    let keys4: [u64; 8] = [0u64; 8]
+    let vals4: [u32; 8] = [0u32; 8]
+    let stamps4: [u32; 8] = [0u32; 8]
+    let n: u32 = 0u32
+    while n < 8u32 {
+        let kn = pso_t_key(0u32, n + 1u32, 8u32)
+        assert native_rsx_pso_table_insert(
+            mut keys4, mut vals4, mut stamps4, 8u32, kn, n, n + 1u32, 8u32,
+        ) == n.to_i32()
+        n += 1u32
+    }
+    let k9 = pso_t_key(0u32, 9u32, 8u32)
+    assert native_rsx_pso_table_insert(
+        mut keys4, mut vals4, mut stamps4, 8u32, k9, 99u32, 9u32, 8u32,
+    ) == 0i32
+    assert keys4[0] == k9
+    assert vals4[0] == 99u32
+    assert stamps4[0] == 9u32
+    assert keys4[1] == pso_t_key(0u32, 2u32, 8u32)
+    assert stamps4[1] == 2u32
+    assert keys4[7] == pso_t_key(0u32, 8u32, 8u32)
+    assert stamps4[7] == 8u32
+}
+
+// ----------------------------------------------------------------------------
+// Stale slot eviction and frame-tick wraparound
+// ----------------------------------------------------------------------------
+
+test "pso_cache evict_stale sweep and frame-tick wraparound" {
+    let keys: [u64; 8] = [0u64; 8]
+    let vals: [u32; 8] = [0u32; 8]
+    let stamps: [u32; 8] = [0u32; 8]
+
+    let k0 = pso_t_key(0u32, 1u32, 8u32)
+    let k1 = pso_t_key(1u32, 1u32, 8u32)
+    let k3 = pso_t_key(3u32, 1u32, 8u32)
+    let k4 = pso_t_key(4u32, 1u32, 8u32)
+
+    // At frame 100 with max_age 10: slot 0 age 10 kept, slot 1 age 11
+    // evicted, slot 2 empty key left untouched, slot 3 age 0 kept, slot 4
+    // age 100 evicted.
+    keys[0] = k0
+    vals[0] = 10u32
+    stamps[0] = 90u32
+    keys[1] = k1
+    vals[1] = 11u32
+    stamps[1] = 89u32
+    keys[2] = 0u64
+    vals[2] = 99u32
+    stamps[2] = 0u32
+    keys[3] = k3
+    vals[3] = 13u32
+    stamps[3] = 100u32
+    keys[4] = k4
+    vals[4] = 14u32
+    stamps[4] = 0u32
+
+    let n = native_rsx_pso_table_evict_stale(
+        mut keys, mut vals, mut stamps, 8u32, 100u32, 10u32,
+    )
+    assert n == 2i32
+    assert keys[0] == k0
+    assert vals[0] == 10u32
+    assert stamps[0] == 90u32
+    assert keys[1] == 0u64
+    assert vals[1] == 0u32
+    assert stamps[1] == 0u32
+    assert keys[2] == 0u64
+    assert vals[2] == 99u32
+    assert stamps[2] == 0u32
+    assert keys[3] == k3
+    assert vals[3] == 13u32
+    assert stamps[3] == 100u32
+    assert keys[4] == 0u64
+    assert vals[4] == 0u32
+    assert stamps[4] == 0u32
+
+    // Frame-tick wraparound: at frame 5 with max_age 10, stamp 0xFFFFFFFE
+    // has age 7 (keep), 0xFFFFFFF8 has age 13 (evict), and 0xFFFFFFF0 has
+    // age 21 (evict).
+    let keys2: [u64; 8] = [0u64; 8]
+    let vals2: [u32; 8] = [0u32; 8]
+    let stamps2: [u32; 8] = [0u32; 8]
+    keys2[0] = pso_t_key(0u32, 1u32, 8u32)
+    vals2[0] = 1u32
+    stamps2[0] = 0xFFFFFFFEu32
+    keys2[1] = pso_t_key(1u32, 1u32, 8u32)
+    vals2[1] = 2u32
+    stamps2[1] = 0xFFFFFFF8u32
+    keys2[2] = pso_t_key(2u32, 1u32, 8u32)
+    vals2[2] = 3u32
+    stamps2[2] = 0xFFFFFFF0u32
+    keys2[3] = pso_t_key(3u32, 1u32, 8u32)
+    vals2[3] = 4u32
+    stamps2[3] = 2u32
+
+    let n2 = native_rsx_pso_table_evict_stale(
+        mut keys2, mut vals2, mut stamps2, 8u32, 5u32, 10u32,
+    )
+    assert n2 == 2i32
+    assert keys2[0] == pso_t_key(0u32, 1u32, 8u32)
+    assert vals2[0] == 1u32
+    assert stamps2[0] == 0xFFFFFFFEu32
+    assert keys2[1] == 0u64
+    assert vals2[1] == 0u32
+    assert stamps2[1] == 0u32
+    assert keys2[2] == 0u64
+    assert vals2[2] == 0u32
+    assert stamps2[2] == 0u32
+    assert keys2[3] == pso_t_key(3u32, 1u32, 8u32)
+    assert vals2[3] == 4u32
+    assert stamps2[3] == 2u32
+
+    // max_age 0 evicts only slots with non-zero age.
+    let keys3: [u64; 8] = [0u64; 8]
+    let vals3: [u32; 8] = [0u32; 8]
+    let stamps3: [u32; 8] = [0u32; 8]
+    keys3[0] = pso_t_key(0u32, 1u32, 8u32)
+    vals3[0] = 5u32
+    stamps3[0] = 42u32
+    keys3[1] = pso_t_key(1u32, 1u32, 8u32)
+    vals3[1] = 6u32
+    stamps3[1] = 41u32
+    let n3 = native_rsx_pso_table_evict_stale(
+        mut keys3, mut vals3, mut stamps3, 8u32, 42u32, 0u32,
+    )
+    assert n3 == 1i32
+    assert keys3[0] == pso_t_key(0u32, 1u32, 8u32)
+    assert vals3[0] == 5u32
+    assert keys3[1] == 0u64
+    assert vals3[1] == 0u32
+    assert stamps3[1] == 0u32
+}
+
+// ----------------------------------------------------------------------------
+// Invalid argument / OOB rejection with no output or table mutation
+// ----------------------------------------------------------------------------
+
+test "pso_cache rejects invalid cap key probe bounds and short slices" {
+    let keys: [u64; 8] = [0u64; 8]
+    let vals: [u32; 8] = [0u32; 8]
+    let stamps: [u32; 8] = [0u32; 8]
+    let out: [u32; 1] = [0xABCDEF01u32]
+    let k = pso_t_key(1u32, 1u32, 8u32)
+
+    // Invalid cap values: too small, non-power-of-two, or larger than slices.
+    assert native_rsx_pso_table_lookup(
+        keys, vals, mut stamps, 0u32, k, 1u32, 8u32, mut out,
+    ) == -1i32
+    assert native_rsx_pso_table_lookup(
+        keys, vals, mut stamps, 4u32, k, 1u32, 8u32, mut out,
+    ) == -1i32
+    assert native_rsx_pso_table_lookup(
+        keys, vals, mut stamps, 7u32, k, 1u32, 8u32, mut out,
+    ) == -1i32
+    assert native_rsx_pso_table_lookup(
+        keys, vals, mut stamps, 12u32, k, 1u32, 8u32, mut out,
+    ) == -1i32
+    assert native_rsx_pso_table_lookup(
+        keys, vals, mut stamps, 16u32, k, 1u32, 8u32, mut out,
+    ) == -1i32
+
+    // Zero key, zero probe limit and empty output storage are invalid.
+    assert native_rsx_pso_table_lookup(
+        keys, vals, mut stamps, 8u32, 0u64, 1u32, 8u32, mut out,
+    ) == -1i32
+    assert native_rsx_pso_table_lookup(
+        keys, vals, mut stamps, 8u32, k, 1u32, 0u32, mut out,
+    ) == -1i32
+    let empty_out: [u32; 0] = []
+    assert native_rsx_pso_table_lookup(
+        keys, vals, mut stamps, 8u32, k, 1u32, 8u32, mut empty_out,
+    ) == -1i32
+
+    // Short keys / vals / stamps slices are rejected.
+    let short_keys: [u64; 7] = [0u64; 7]
+    let short_vals: [u32; 7] = [0u32; 7]
+    let short_stamps: [u32; 7] = [0u32; 7]
+    assert native_rsx_pso_table_lookup(
+        short_keys, vals, mut stamps, 8u32, k, 1u32, 8u32, mut out,
+    ) == -1i32
+    assert native_rsx_pso_table_lookup(
+        keys, short_vals, mut stamps, 8u32, k, 1u32, 8u32, mut out,
+    ) == -1i32
+    assert native_rsx_pso_table_lookup(
+        keys, vals, mut short_stamps, 8u32, k, 1u32, 8u32, mut out,
+    ) == -1i32
+    assert out[0] == 0xABCDEF01u32
+    assert stamps[0] == 0u32
+    assert stamps[1] == 0u32
+    assert short_stamps[0] == 0u32
+
+    // Insert rejects invalid arguments without mutating any table entry.
+    let keys2: [u64; 8] = [0u64; 8]
+    let vals2: [u32; 8] = [0u32; 8]
+    let stamps2: [u32; 8] = [7u32; 8]
+    assert native_rsx_pso_table_insert(
+        mut keys2, mut vals2, mut stamps2, 12u32, k, 5u32, 1u32, 8u32,
+    ) == -1i32
+    assert native_rsx_pso_table_insert(
+        mut keys2, mut vals2, mut stamps2, 8u32, 0u64, 5u32, 1u32, 8u32,
+    ) == -1i32
+    assert native_rsx_pso_table_insert(
+        mut keys2, mut vals2, mut stamps2, 8u32, k, 5u32, 1u32, 0u32,
+    ) == -1i32
+    assert native_rsx_pso_table_insert(
+        mut short_keys, mut vals2, mut stamps2, 8u32, k, 5u32, 1u32, 8u32,
+    ) == -1i32
+    assert native_rsx_pso_table_insert(
+        mut keys2, mut short_vals, mut stamps2, 8u32, k, 5u32, 1u32, 8u32,
+    ) == -1i32
+    assert native_rsx_pso_table_insert(
+        mut keys2, mut vals2, mut short_stamps, 8u32, k, 5u32, 1u32, 8u32,
+    ) == -1i32
+
+    let check_i: u64 = 0u64
+    while check_i < 8u64 {
+        assert keys2[check_i] == 0u64
+        assert vals2[check_i] == 0u32
+        assert stamps2[check_i] == 7u32
+        check_i += 1u64
+    }
+
+    // Evict rejects invalid cap and short slices without clearing entries.
+    let keys3: [u64; 8] = [0u64; 8]
+    let vals3: [u32; 8] = [0u32; 8]
+    let stamps3: [u32; 8] = [0u32; 8]
+    keys3[0] = k
+    vals3[0] = 123u32
+    stamps3[0] = 1u32
+    assert native_rsx_pso_table_evict_stale(
+        mut keys3, mut vals3, mut stamps3, 0u32, 100u32, 0u32,
+    ) == -1i32
+    assert native_rsx_pso_table_evict_stale(
+        mut keys3, mut vals3, mut stamps3, 7u32, 100u32, 0u32,
+    ) == -1i32
+    assert native_rsx_pso_table_evict_stale(
+        mut keys3, mut vals3, mut stamps3, 12u32, 100u32, 0u32,
+    ) == -1i32
+    assert native_rsx_pso_table_evict_stale(
+        mut keys3, mut vals3, mut stamps3, 16u32, 100u32, 0u32,
+    ) == -1i32
+    assert native_rsx_pso_table_evict_stale(
+        mut short_keys, mut vals3, mut stamps3, 8u32, 100u32, 0u32,
+    ) == -1i32
+    assert native_rsx_pso_table_evict_stale(
+        mut keys3, mut short_vals, mut stamps3, 8u32, 100u32, 0u32,
+    ) == -1i32
+    assert native_rsx_pso_table_evict_stale(
+        mut keys3, mut vals3, mut short_stamps, 8u32, 100u32, 0u32,
+    ) == -1i32
+    assert keys3[0] == k
+    assert vals3[0] == 123u32
+    assert stamps3[0] == 1u32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "pso_cache kernels run under @budget(max_heap_allocs: 0)" {
+    let words: [u32; 8] = [0u32; 8]
+    pso_t_fill_words(mut words, 23u32)
+    let h = pso_t_zero_alloc_hash(words, 8u32)
+    assert h != 0u64
+    assert h == native_rsx_pso_cache_key_hash64(words, 8u32)
+
+    let keys: [u64; 8] = [0u64; 8]
+    let vals: [u32; 8] = [0u32; 8]
+    let stamps: [u32; 8] = [0u32; 8]
+    let k = pso_t_key(1u32, 1u32, 8u32)
+
+    assert pso_t_zero_alloc_insert(
+        mut keys, mut vals, mut stamps, 8u32, k, 555u32, 1u32, 8u32,
+    ) == 1i32
+
+    let out: [u32; 1] = [0u32]
+    assert pso_t_zero_alloc_lookup(
+        keys, vals, mut stamps, 8u32, k, 2u32, 8u32, mut out,
+    ) == 1i32
+    assert out[0] == 555u32
+    assert stamps[1] == 2u32
+
+    assert pso_t_zero_alloc_evict(
+        mut keys, mut vals, mut stamps, 8u32, 100u32, 10u32,
+    ) == 1i32
+    assert keys[1] == 0u64
+    assert vals[1] == 0u32
+    assert stamps[1] == 0u32
+}

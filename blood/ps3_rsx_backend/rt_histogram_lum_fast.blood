@@ -1,0 +1,260 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX HDR luminance histogram, trimmed-mean scene luminance and
+// eye-adaptation kernels.
+//
+// 100% hardware-agnostic and zero-allocation: only portable scalar
+// `std.f32`, `std.u32` and `std.u64` operations are used. No architecture- or
+// vendor-specific intrinsics are referenced, so the same kernels run unchanged
+// on D3D12, Vulkan, Metal and software backends:
+//   1. 64-bin log2-luminance histogram over packed RGB f32 triples.
+//   2. Trimmed-mean average scene luminance from the 64-bin histogram.
+//   3. Frame-rate independent asymmetric eye-adaptation step.
+//
+// Every kernel validates all slice bounds and scalar parameters before any
+// destination word is written. Rejected calls return -1 and leave caller
+// buffers untouched.
+// ============================================================================
+
+priv const hlum_k_HIST_BINS: u64 = 64u64
+priv const hlum_k_LAST_BIN: u64 = 63u64
+priv const hlum_k_BIN_SPAN: f32 = 62.0f32
+priv const hlum_k_LUMA_EPS: f32 = 1.0e-5f32
+
+// ----------------------------------------------------------------------------
+// 64-bin log2-luminance histogram for HDR eye adaptation.
+//
+// `rgb32f` holds `count` tightly packed RGB f32 triples (3 * count floats).
+// For each pixel the BT.709 luminance is
+//   lum = 0.2126*R + 0.7152*G + 0.0722*B
+// Non-finite luminance (NaN / +/-Inf) or luminance <= 1e-5 lands in black bin
+// 0. Positive luminance is mapped to
+//   t   = clamp((log2(lum) - min_log_lum) / (max_log_lum - min_log_lum), 0, 1)
+//   bin = clamp(1 + floor(t * 62 + 0.5), 1, 63)
+// so bin b (1..63) has log2 center
+//   min_log_lum + ((b - 1) / 62) * (max_log_lum - min_log_lum).
+//
+// All 64 bins are zeroed before accumulation; extra slots beyond 64 are left
+// untouched. Bin counts never overflow u32 because count is limited to the
+// non-negative i32 range.
+//
+// Returns count, or -1 when out_bins64 has fewer than 64 slots, count exceeds
+// the non-negative i32 range, rgb32f is shorter than 3 * count, or
+// min_log_lum / max_log_lum are non-finite or max_log_lum <= min_log_lum
+// (out_bins64 untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_hdr_lum_histogram64(
+    rgb32f: [f32],
+    count: u32,
+    min_log_lum: f32,
+    max_log_lum: f32,
+    mut out_bins64: [u32],
+) -> i32 {
+    if out_bins64.len() < hlum_k_HIST_BINS {
+        return -1i32
+    }
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(min_log_lum) || !std.f32.is_finite(max_log_lum) ||
+        !(max_log_lum > min_log_lum) {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if n * 3u64 > rgb32f.len() {
+        return -1i32
+    }
+
+    let z: u64 = 0u64
+    while z < hlum_k_HIST_BINS {
+        out_bins64[z] = 0u32
+        z += 1u64
+    }
+
+    let log_range = max_log_lum - min_log_lum
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 3u64
+        let r = rgb32f[base]
+        let g = rgb32f[base + 1u64]
+        let b = rgb32f[base + 2u64]
+        let lum = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+
+        let bin: u64 = if !std.f32.is_finite(lum) || lum <= hlum_k_LUMA_EPS {
+            0u64
+        } else {
+            let t_raw = (std.f32.log2(lum) - min_log_lum) / log_range
+            let t = std.f32.clamp(t_raw, 0.0f32, 1.0f32)
+            let raw = 1u64 + std.f32.to_u32_sat(
+                std.f32.floor(t * hlum_k_BIN_SPAN + 0.5f32),
+            ).to_u64()
+            if raw < 1u64 {
+                1u64
+            } else if raw > hlum_k_LAST_BIN {
+                hlum_k_LAST_BIN
+            } else {
+                raw
+            }
+        }
+        out_bins64[bin] = out_bins64[bin] + 1u32
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Trimmed-mean average scene luminance from a 64-bin log2 histogram.
+//
+// Bin 0 (black / invalid pixels) is ignored entirely. The total non-black
+// count is the sum of bins 1..63. When that total is zero (or no pixels
+// survive trimming), `out_avg_lum1[0]` receives exp2(min_log_lum) and the
+// kernel returns 0.
+//
+// Otherwise the bottom floor(total * low_pct) and everything at or above
+// floor(total * high_pct) are trimmed across bins 1..63 (a bin straddling a
+// cut contributes only its surviving pixel count). Each surviving bin b
+// contributes its log2 center
+//   min_log_lum + ((b - 1) / 62) * (max_log_lum - min_log_lum)
+// weighted by its surviving count. The weighted average log2 value is
+// converted back with std.f32.exp2 and written to `out_avg_lum1[0]`.
+//
+// `low_pct` and `high_pct` are fractions in [0, 1] with low_pct < high_pct.
+// Returns 1 on success, 0 for an empty/all-trimmed histogram, or -1 when
+// bins64 has fewer than 64 slots, out_avg_lum1 is empty, the log bounds are
+// non-finite or max_log_lum <= min_log_lum, or the percentiles are non-finite
+// or out of range (out_avg_lum1 untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_hdr_hist_avg_lum(
+    bins64: [u32],
+    min_log_lum: f32,
+    max_log_lum: f32,
+    low_pct: f32,
+    high_pct: f32,
+    mut out_avg_lum1: [f32],
+) -> i32 {
+    if bins64.len() < hlum_k_HIST_BINS || out_avg_lum1.len() < 1u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(min_log_lum) || !std.f32.is_finite(max_log_lum) ||
+        !(max_log_lum > min_log_lum) {
+        return -1i32
+    }
+    if !std.f32.is_finite(low_pct) || !std.f32.is_finite(high_pct) {
+        return -1i32
+    }
+    if low_pct < 0.0f32 || !(low_pct < high_pct) || high_pct > 1.0f32 {
+        return -1i32
+    }
+
+    let total: u64 = 0u64
+    let b: u64 = 1u64
+    while b < hlum_k_HIST_BINS {
+        total += bins64[b].to_u64()
+        b += 1u64
+    }
+    if total == 0u64 {
+        out_avg_lum1[0] = std.f32.exp2(min_log_lum)
+        return 0i32
+    }
+
+    let total_f = total.to_f32()
+    let lo_u = std.f32.to_u64(
+        std.f32.clamp(std.f32.floor(total_f * low_pct), 0.0f32, total_f),
+    )
+    let hi_u = std.f32.to_u64(
+        std.f32.clamp(std.f32.floor(total_f * high_pct), 0.0f32, total_f),
+    )
+    let low_cut = if lo_u > total { total } else { lo_u }
+    let high_cut = if hi_u > total { total } else { hi_u }
+
+    let log_range = max_log_lum - min_log_lum
+    let cum: u64 = 0u64
+    let included: u64 = 0u64
+    let weighted: f32 = 0.0f32
+    b = 1u64
+    while b < hlum_k_HIST_BINS {
+        let c = bins64[b].to_u64()
+        let bin_lo = cum
+        let bin_hi = cum + c
+        let take_lo = if bin_lo > low_cut { bin_lo } else { low_cut }
+        let take_hi = if bin_hi < high_cut { bin_hi } else { high_cut }
+        if take_hi > take_lo {
+            let weight = take_hi - take_lo
+            let center = min_log_lum +
+                ((b - 1u64).to_f32() / hlum_k_BIN_SPAN) * log_range
+            weighted += weight.to_f32() * center
+            included += weight
+        }
+        cum = bin_hi
+        b += 1u64
+    }
+    if included == 0u64 {
+        out_avg_lum1[0] = std.f32.exp2(min_log_lum)
+        return 0i32
+    }
+
+    let avg_log = weighted / included.to_f32()
+    out_avg_lum1[0] = std.f32.exp2(avg_log)
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Frame-rate independent asymmetric eye-adaptation step.
+//
+// `cur_lum` and `target_lum` are clamped to [min_lum, max_lum]. Brightening
+// (target > current) uses `speed_up`; darkening uses `speed_down`:
+//   rate = if t > c { speed_up } else { speed_down }
+//   next = clamp(c + (t - c) * (1 - exp(-dt * rate)), min_lum, max_lum)
+// The exponential response makes the result independent of frame rate and
+// monotonic toward the target. With dt == 0 the result is the clamped current
+// luminance.
+//
+// Validates every scalar is finite, dt / speed_up / speed_down >= 0,
+// min_lum > 0, max_lum >= min_lum and out_lum1.len() >= 1 before writing.
+// Writes next to out_lum1[0] and returns 0, or -1 on invalid input
+// (out_lum1 untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_hdr_adapt_exposure(
+    cur_lum: f32,
+    target_lum: f32,
+    dt: f32,
+    speed_up: f32,
+    speed_down: f32,
+    min_lum: f32,
+    max_lum: f32,
+    mut out_lum1: [f32],
+) -> i32 {
+    if out_lum1.len() < 1u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(cur_lum) || !std.f32.is_finite(target_lum) ||
+        !std.f32.is_finite(dt) || !std.f32.is_finite(speed_up) ||
+        !std.f32.is_finite(speed_down) || !std.f32.is_finite(min_lum) ||
+        !std.f32.is_finite(max_lum) {
+        return -1i32
+    }
+    if dt < 0.0f32 || speed_up < 0.0f32 || speed_down < 0.0f32 {
+        return -1i32
+    }
+    if !(min_lum > 0.0f32) || !(max_lum >= min_lum) {
+        return -1i32
+    }
+
+    let c = std.f32.clamp(cur_lum, min_lum, max_lum)
+    let t = std.f32.clamp(target_lum, min_lum, max_lum)
+    let rate = if t > c { speed_up } else { speed_down }
+    let alpha = 1.0f32 - std.f32.exp(-dt * rate)
+    let next = std.f32.clamp(c + (t - c) * alpha, min_lum, max_lum)
+    out_lum1[0] = next
+    0i32
+}

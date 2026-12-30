@@ -1,0 +1,1143 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB, NaN & Zero-Alloc Budget Tests for
+// rt_histogram_lum_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn hlum_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) {
+        return false
+    }
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn hlum_t_put_px(mut buf: [f32], idx: u64, r: f32, g: f32, b: f32) {
+    let off = idx * 3u64
+    buf[off] = r
+    buf[off + 1u64] = g
+    buf[off + 2u64] = b
+}
+
+@overflow(wrap)
+priv fn hlum_t_sum_bins(bins: [u32]) -> u32 {
+    let total: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 64u64 {
+        total += bins[i]
+        i += 1u64
+    }
+    total
+}
+
+@overflow(wrap)
+priv fn hlum_t_all_eq_u32(buf: [u32], value: u32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn hlum_t_bin_center(b: u64, min_log_lum: f32, max_log_lum: f32) -> f32 {
+    min_log_lum +
+        ((b - 1u64).to_f32() / 62.0f32) * (max_log_lum - min_log_lum)
+}
+
+@inline
+@overflow(wrap)
+priv fn hlum_t_adapt_ref(
+    cur_lum: f32,
+    target_lum: f32,
+    dt: f32,
+    speed_up: f32,
+    speed_down: f32,
+    min_lum: f32,
+    max_lum: f32,
+) -> f32 {
+    let c = std.f32.clamp(cur_lum, min_lum, max_lum)
+    let t = std.f32.clamp(target_lum, min_lum, max_lum)
+    let rate = if t > c { speed_up } else { speed_down }
+    std.f32.clamp(
+        c + (t - c) * (1.0f32 - std.f32.exp(-dt * rate)),
+        min_lum,
+        max_lum,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hlum_t_zero_alloc_hist(
+    rgb32f: [f32],
+    count: u32,
+    min_log_lum: f32,
+    max_log_lum: f32,
+    mut out_bins64: [u32],
+) -> i32 {
+    native_rsx_hdr_lum_histogram64(
+        rgb32f,
+        count,
+        min_log_lum,
+        max_log_lum,
+        mut out_bins64,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hlum_t_zero_alloc_avg(
+    bins64: [u32],
+    min_log_lum: f32,
+    max_log_lum: f32,
+    low_pct: f32,
+    high_pct: f32,
+    mut out_avg_lum1: [f32],
+) -> i32 {
+    native_rsx_hdr_hist_avg_lum(
+        bins64,
+        min_log_lum,
+        max_log_lum,
+        low_pct,
+        high_pct,
+        mut out_avg_lum1,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hlum_t_zero_alloc_adapt(
+    cur_lum: f32,
+    target_lum: f32,
+    dt: f32,
+    speed_up: f32,
+    speed_down: f32,
+    min_lum: f32,
+    max_lum: f32,
+    mut out_lum1: [f32],
+) -> i32 {
+    native_rsx_hdr_adapt_exposure(
+        cur_lum,
+        target_lum,
+        dt,
+        speed_up,
+        speed_down,
+        min_lum,
+        max_lum,
+        mut out_lum1,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: 64-bin log2-luminance histogram
+// ----------------------------------------------------------------------------
+
+test "rt_histogram_lum_fast histogram bins black NaN mid-grey and total" {
+    let min_log_lum = -8.0f32
+    let max_log_lum = 8.0f32
+    let rgb: [f32; 36] = [0.0f32; 36]
+
+    hlum_t_put_px(mut rgb, 0u64, 0.0f32, 0.0f32, 0.0f32)              // bin 0 black
+    hlum_t_put_px(mut rgb, 1u64, -1.0f32, -1.0f32, -1.0f32)           // bin 0 negative
+    hlum_t_put_px(mut rgb, 2u64, std.f32.NAN, 0.0f32, 0.0f32)         // bin 0 NaN
+    hlum_t_put_px(mut rgb, 3u64, std.f32.INFINITY, 0.0f32, 0.0f32)    // bin 0 Inf
+    hlum_t_put_px(mut rgb, 4u64, 1.0e-6f32, 1.0e-6f32, 1.0e-6f32)     // bin 0 <= 1e-5
+    hlum_t_put_px(mut rgb, 5u64, 1.0f32, 1.0f32, 1.0f32)              // bin 32 mid-grey
+    hlum_t_put_px(mut rgb, 6u64, 1.0f32, 1.0f32, 1.0f32)              // bin 32 mid-grey
+    hlum_t_put_px(mut rgb, 7u64, 0.18f32, 0.18f32, 0.18f32)           // bin 22
+    hlum_t_put_px(mut rgb, 8u64, 2.0f32, 2.0f32, 2.0f32)              // bin 36
+    hlum_t_put_px(mut rgb, 9u64, 4.0f32, 4.0f32, 4.0f32)              // bin 40
+    hlum_t_put_px(mut rgb, 10u64, 1.0e9f32, 1.0e9f32, 1.0e9f32)       // bin 63 clamp
+    hlum_t_put_px(mut rgb, 11u64, 1.0e9f32, 1.0e9f32, 1.0e9f32)       // bin 63 clamp
+
+    let hist: [u32; 66] = [0xAAAAAAAAu32; 66]
+    let rc = native_rsx_hdr_lum_histogram64(
+        rgb,
+        12u32,
+        min_log_lum,
+        max_log_lum,
+        mut hist,
+    )
+    assert rc == 12i32
+
+    let expected: [u32; 64] = [0u32; 64]
+    expected[0] = 5u32
+    expected[22] = 1u32
+    expected[32] = 2u32
+    expected[36] = 1u32
+    expected[40] = 1u32
+    expected[63] = 2u32
+
+    let b: u64 = 0u64
+    while b < 64u64 {
+        assert hist[b] == expected[b]
+        b += 1u64
+    }
+    // Extra slots beyond 64 are untouched.
+    assert hist[64] == 0xAAAAAAAAu32
+    assert hist[65] == 0xAAAAAAAAu32
+    // Sum of all 64 bins equals count.
+    assert hlum_t_sum_bins(hist) == 12u32
+
+    // Uniform mid-grey (lum = 1.0, log2 = 0) lands in exact bin 32.
+    let grey: [f32; 30] = [1.0f32; 30]
+    let grey_hist: [u32; 64] = [9u32; 64]
+    assert native_rsx_hdr_lum_histogram64(
+        grey,
+        10u32,
+        min_log_lum,
+        max_log_lum,
+        mut grey_hist,
+    ) == 10i32
+    assert grey_hist[32] == 10u32
+    assert hlum_t_sum_bins(grey_hist) == 10u32
+    assert hlum_t_bin_center(32u64, min_log_lum, max_log_lum) == 0.0f32
+
+    // BT.709 channel weights separate the pure R/G/B primaries.
+    let prim: [f32; 9] = [
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+    ]
+    let prim_hist: [u32; 64] = [0u32; 64]
+    assert native_rsx_hdr_lum_histogram64(
+        prim,
+        3u32,
+        min_log_lum,
+        max_log_lum,
+        mut prim_hist,
+    ) == 3i32
+    assert prim_hist[23] == 1u32
+    assert prim_hist[30] == 1u32
+    assert prim_hist[17] == 1u32
+    assert hlum_t_sum_bins(prim_hist) == 3u32
+
+    // Empty scan zeroes all 64 bins, leaves extra slots untouched, returns 0.
+    let empty_hist: [u32; 66] = [7u32; 66]
+    assert native_rsx_hdr_lum_histogram64(
+        rgb,
+        0u32,
+        min_log_lum,
+        max_log_lum,
+        mut empty_hist,
+    ) == 0i32
+    let z: u64 = 0u64
+    while z < 64u64 {
+        assert empty_hist[z] == 0u32
+        z += 1u64
+    }
+    assert empty_hist[64] == 7u32 && empty_hist[65] == 7u32
+}
+
+test "rt_histogram_lum_fast histogram rejects OOB and invalid params" {
+    let rgb: [f32; 6] = [1.0f32; 6]
+    let hist: [u32; 64] = [0x12345678u32; 64]
+
+    // Source shorter than 3 * count.
+    let short_rgb: [f32; 5] = [1.0f32; 5]
+    assert native_rsx_hdr_lum_histogram64(
+        short_rgb,
+        2u32,
+        -8.0f32,
+        8.0f32,
+        mut hist,
+    ) == -1i32
+    assert hlum_t_all_eq_u32(hist, 0x12345678u32)
+
+    // Output slice shorter than 64 bins.
+    let hist63: [u32; 63] = [0x12345678u32; 63]
+    assert native_rsx_hdr_lum_histogram64(
+        rgb,
+        2u32,
+        -8.0f32,
+        8.0f32,
+        mut hist63,
+    ) == -1i32
+    assert hlum_t_all_eq_u32(hist63, 0x12345678u32)
+
+    // Count beyond the non-negative i32 return range.
+    assert native_rsx_hdr_lum_histogram64(
+        rgb,
+        0x80000000u32,
+        -8.0f32,
+        8.0f32,
+        mut hist,
+    ) == -1i32
+    assert hlum_t_all_eq_u32(hist, 0x12345678u32)
+    assert native_rsx_hdr_lum_histogram64(
+        rgb,
+        0xFFFFFFFFu32,
+        -8.0f32,
+        8.0f32,
+        mut hist,
+    ) == -1i32
+    assert hlum_t_all_eq_u32(hist, 0x12345678u32)
+
+    // Invalid / non-finite log bounds.
+    assert native_rsx_hdr_lum_histogram64(
+        rgb,
+        2u32,
+        std.f32.NAN,
+        8.0f32,
+        mut hist,
+    ) == -1i32
+    assert native_rsx_hdr_lum_histogram64(
+        rgb,
+        2u32,
+        -8.0f32,
+        std.f32.NAN,
+        mut hist,
+    ) == -1i32
+    assert native_rsx_hdr_lum_histogram64(
+        rgb,
+        2u32,
+        std.f32.NEG_INFINITY,
+        8.0f32,
+        mut hist,
+    ) == -1i32
+    assert native_rsx_hdr_lum_histogram64(
+        rgb,
+        2u32,
+        -8.0f32,
+        std.f32.INFINITY,
+        mut hist,
+    ) == -1i32
+    assert native_rsx_hdr_lum_histogram64(
+        rgb,
+        2u32,
+        8.0f32,
+        8.0f32,
+        mut hist,
+    ) == -1i32
+    assert native_rsx_hdr_lum_histogram64(
+        rgb,
+        2u32,
+        8.0f32,
+        -8.0f32,
+        mut hist,
+    ) == -1i32
+    assert hlum_t_all_eq_u32(hist, 0x12345678u32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: trimmed-mean average luminance
+// ----------------------------------------------------------------------------
+
+test "rt_histogram_lum_fast hist_avg_lum uniform and outlier rejection" {
+    let min_log_lum = -8.0f32
+    let max_log_lum = 8.0f32
+
+    // Uniform mid-grey: all 64 pixels in bin 32 (center 0 -> luma 1.0).
+    let uniform: [u32; 64] = [0u32; 64]
+    uniform[32] = 64u32
+    let out: [f32; 2] = [-5.0f32; 2]
+    assert native_rsx_hdr_hist_avg_lum(
+        uniform,
+        min_log_lum,
+        max_log_lum,
+        0.05f32,
+        0.95f32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 1.0f32
+    assert out[1] == -5.0f32
+
+    // Black bin 0 is ignored even with a huge black population.
+    let with_black: [u32; 64] = [0u32; 64]
+    with_black[0] = 1000000u32
+    with_black[32] = 64u32
+    out[0] = -5.0f32
+    assert native_rsx_hdr_hist_avg_lum(
+        with_black,
+        min_log_lum,
+        max_log_lum,
+        0.05f32,
+        0.95f32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 1.0f32
+
+    // 10 mid-grey pixels plus single dark (bin 6) and bright (bin 63) spikes.
+    // total = 12; trim 10% -> low_cut = 1, high_cut = floor(10.8) = 10.
+    // bin 6 [0,1) is trimmed, bin 32 [1,11) keeps 9, bin 63 [11,12) trimmed.
+    let spikes: [u32; 64] = [0u32; 64]
+    spikes[6] = 1u32
+    spikes[32] = 10u32
+    spikes[63] = 1u32
+    out[0] = -5.0f32
+    assert native_rsx_hdr_hist_avg_lum(
+        spikes,
+        min_log_lum,
+        max_log_lum,
+        0.1f32,
+        0.9f32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 1.0f32
+
+    // Weighted average of bin log2 centers across all surviving pixels.
+    let spread: [u32; 64] = [0u32; 64]
+    spread[1] = 3u32
+    spread[63] = 7u32
+    out[0] = -5.0f32
+    assert native_rsx_hdr_hist_avg_lum(
+        spread,
+        -1.0f32,
+        1.0f32,
+        0.0f32,
+        1.0f32,
+        mut out,
+    ) == 1i32
+    // Bin 1 center = -1, bin 63 center = +1; avg log = (3*-1 + 7*1)/10 = 0.4.
+    assert hlum_t_approx(out[0], std.f32.exp2(0.4f32), 1.0e-5f32)
+    assert hlum_t_bin_center(1u64, -1.0f32, 1.0f32) == -1.0f32
+    assert hlum_t_bin_center(63u64, -1.0f32, 1.0f32) == 1.0f32
+
+    // Partial-bin trim keeps 3 pixels from each end bin.
+    let partial: [u32; 64] = [0u32; 64]
+    partial[1] = 5u32
+    partial[63] = 5u32
+    out[0] = -5.0f32
+    assert native_rsx_hdr_hist_avg_lum(
+        partial,
+        -1.0f32,
+        1.0f32,
+        0.2f32,
+        0.8f32,
+        mut out,
+    ) == 1i32
+    // total = 10, low_cut = 2, high_cut = 8: keep 3 from each end bin.
+    // avg log = (3*-1 + 3*1)/6 = 0 -> exp2(0) = 1.0.
+    assert out[0] == 1.0f32
+
+    // Empty non-black histogram -> exp2(min_log_lum), return 0.
+    let empty: [u32; 64] = [0u32; 64]
+    out[0] = -5.0f32
+    assert native_rsx_hdr_hist_avg_lum(
+        empty,
+        -3.0f32,
+        5.0f32,
+        0.0f32,
+        1.0f32,
+        mut out,
+    ) == 0i32
+    assert out[0] == 0.125f32
+
+    // Only black bin 0 populated is still an empty non-black histogram.
+    let only_black: [u32; 64] = [0u32; 64]
+    only_black[0] = 77u32
+    out[0] = -5.0f32
+    assert native_rsx_hdr_hist_avg_lum(
+        only_black,
+        -3.0f32,
+        5.0f32,
+        0.0f32,
+        1.0f32,
+        mut out,
+    ) == 0i32
+    assert out[0] == 0.125f32
+
+    // All non-black pixels trimmed away -> same empty fallback, return 0.
+    let trimmed_all: [u32; 64] = [0u32; 64]
+    trimmed_all[10] = 1u32
+    out[0] = -5.0f32
+    assert native_rsx_hdr_hist_avg_lum(
+        trimmed_all,
+        -3.0f32,
+        5.0f32,
+        0.0f32,
+        0.5f32,
+        mut out,
+    ) == 0i32
+    assert out[0] == 0.125f32
+}
+
+test "rt_histogram_lum_fast hist_avg_lum rejects OOB and invalid params" {
+    let bins: [u32; 64] = [0u32; 64]
+    bins[32] = 4u32
+    let out: [f32; 1] = [-7.5f32; 1]
+
+    // Too-short histogram slice.
+    let bins63: [u32; 63] = [0u32; 63]
+    assert native_rsx_hdr_hist_avg_lum(
+        bins63,
+        -8.0f32,
+        8.0f32,
+        0.0f32,
+        1.0f32,
+        mut out,
+    ) == -1i32
+    assert out[0] == -7.5f32
+
+    // Empty output slice.
+    let no_out: [f32; 0] = []
+    assert native_rsx_hdr_hist_avg_lum(
+        bins,
+        -8.0f32,
+        8.0f32,
+        0.0f32,
+        1.0f32,
+        mut no_out,
+    ) == -1i32
+
+    // Invalid / non-finite log bounds.
+    assert native_rsx_hdr_hist_avg_lum(
+        bins,
+        std.f32.NAN,
+        8.0f32,
+        0.0f32,
+        1.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_hist_avg_lum(
+        bins,
+        -8.0f32,
+        std.f32.NAN,
+        0.0f32,
+        1.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_hist_avg_lum(
+        bins,
+        std.f32.NEG_INFINITY,
+        8.0f32,
+        0.0f32,
+        1.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_hist_avg_lum(
+        bins,
+        -8.0f32,
+        std.f32.INFINITY,
+        0.0f32,
+        1.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_hist_avg_lum(
+        bins,
+        8.0f32,
+        8.0f32,
+        0.0f32,
+        1.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_hist_avg_lum(
+        bins,
+        8.0f32,
+        -8.0f32,
+        0.0f32,
+        1.0f32,
+        mut out,
+    ) == -1i32
+    assert out[0] == -7.5f32
+
+    // Invalid / non-finite percentiles.
+    assert native_rsx_hdr_hist_avg_lum(
+        bins,
+        -8.0f32,
+        8.0f32,
+        std.f32.NAN,
+        1.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_hist_avg_lum(
+        bins,
+        -8.0f32,
+        8.0f32,
+        0.0f32,
+        std.f32.NAN,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_hist_avg_lum(
+        bins,
+        -8.0f32,
+        8.0f32,
+        std.f32.NEG_INFINITY,
+        1.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_hist_avg_lum(
+        bins,
+        -8.0f32,
+        8.0f32,
+        0.0f32,
+        std.f32.INFINITY,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_hist_avg_lum(
+        bins,
+        -8.0f32,
+        8.0f32,
+        -0.1f32,
+        1.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_hist_avg_lum(
+        bins,
+        -8.0f32,
+        8.0f32,
+        0.0f32,
+        1.1f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_hist_avg_lum(
+        bins,
+        -8.0f32,
+        8.0f32,
+        0.5f32,
+        0.5f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_hist_avg_lum(
+        bins,
+        -8.0f32,
+        8.0f32,
+        0.8f32,
+        0.2f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_hist_avg_lum(
+        bins,
+        -8.0f32,
+        8.0f32,
+        1.0f32,
+        1.0f32,
+        mut out,
+    ) == -1i32
+    assert out[0] == -7.5f32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: eye adaptation
+// ----------------------------------------------------------------------------
+
+test "rt_histogram_lum_fast adapt_exposure dt0 asymmetric and clamping" {
+    let out: [f32; 2] = [-7.0f32; 2]
+
+    // dt == 0 preserves the (clamped) current luminance both directions.
+    assert native_rsx_hdr_adapt_exposure(
+        0.5f32,
+        2.0f32,
+        0.0f32,
+        4.0f32,
+        1.0f32,
+        0.01f32,
+        10.0f32,
+        mut out,
+    ) == 0i32
+    assert out[0] == 0.5f32
+    assert out[1] == -7.0f32
+    assert native_rsx_hdr_adapt_exposure(
+        2.0f32,
+        0.5f32,
+        0.0f32,
+        4.0f32,
+        1.0f32,
+        0.01f32,
+        10.0f32,
+        mut out,
+    ) == 0i32
+    assert out[0] == 2.0f32
+
+    // cur_lum outside [min_lum, max_lum] is clamped before adapting.
+    assert native_rsx_hdr_adapt_exposure(
+        100.0f32,
+        100.0f32,
+        0.0f32,
+        4.0f32,
+        1.0f32,
+        0.1f32,
+        5.0f32,
+        mut out,
+    ) == 0i32
+    assert out[0] == 5.0f32
+    assert native_rsx_hdr_adapt_exposure(
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        4.0f32,
+        1.0f32,
+        0.1f32,
+        5.0f32,
+        mut out,
+    ) == 0i32
+    assert out[0] == 0.1f32
+
+    // Bright-up (speed_up = 5) is faster than dark-down (speed_down = 1).
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        4.0f32,
+        0.1f32,
+        5.0f32,
+        1.0f32,
+        0.01f32,
+        10.0f32,
+        mut out,
+    ) == 0i32
+    let up = out[0]
+    assert hlum_t_approx(
+        up,
+        hlum_t_adapt_ref(1.0f32, 4.0f32, 0.1f32, 5.0f32, 1.0f32, 0.01f32, 10.0f32),
+        1.0e-6f32,
+    )
+    assert hlum_t_approx(up, 2.180408f32, 1.0e-5f32)
+
+    assert native_rsx_hdr_adapt_exposure(
+        4.0f32,
+        1.0f32,
+        0.1f32,
+        5.0f32,
+        1.0f32,
+        0.01f32,
+        10.0f32,
+        mut out,
+    ) == 0i32
+    let down = out[0]
+    assert hlum_t_approx(
+        down,
+        hlum_t_adapt_ref(4.0f32, 1.0f32, 0.1f32, 5.0f32, 1.0f32, 0.01f32, 10.0f32),
+        1.0e-6f32,
+    )
+    assert hlum_t_approx(down, 3.7145123f32, 1.0e-5f32)
+    assert (up - 1.0f32) > (4.0f32 - down)
+
+    // Equal rates and symmetric deltas produce symmetric step sizes.
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        4.0f32,
+        0.1f32,
+        2.0f32,
+        2.0f32,
+        0.01f32,
+        10.0f32,
+        mut out,
+    ) == 0i32
+    let up_sym = out[0]
+    assert native_rsx_hdr_adapt_exposure(
+        4.0f32,
+        1.0f32,
+        0.1f32,
+        2.0f32,
+        2.0f32,
+        0.01f32,
+        10.0f32,
+        mut out,
+    ) == 0i32
+    let down_sym = out[0]
+    assert hlum_t_approx(up_sym - 1.0f32, 4.0f32 - down_sym, 1.0e-6f32)
+
+    // Zero speed holds position.
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        4.0f32,
+        0.1f32,
+        0.0f32,
+        1.0f32,
+        0.01f32,
+        10.0f32,
+        mut out,
+    ) == 0i32
+    assert out[0] == 1.0f32
+    assert native_rsx_hdr_adapt_exposure(
+        4.0f32,
+        1.0f32,
+        0.1f32,
+        5.0f32,
+        0.0f32,
+        0.01f32,
+        10.0f32,
+        mut out,
+    ) == 0i32
+    assert out[0] == 4.0f32
+
+    // Target beyond max clamps the approach to max_lum.
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        100.0f32,
+        1.0f32,
+        10.0f32,
+        1.0f32,
+        0.1f32,
+        5.0f32,
+        mut out,
+    ) == 0i32
+    assert out[0] > 1.0f32 && out[0] <= 5.0f32
+
+    // Target below min clamps the approach to min_lum.
+    assert native_rsx_hdr_adapt_exposure(
+        4.0f32,
+        0.0f32,
+        1.0f32,
+        10.0f32,
+        10.0f32,
+        0.1f32,
+        5.0f32,
+        mut out,
+    ) == 0i32
+    assert out[0] >= 0.1f32 && out[0] < 4.0f32
+
+    // min_lum == max_lum is valid and pins the result.
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        9.0f32,
+        0.5f32,
+        2.0f32,
+        2.0f32,
+        2.5f32,
+        2.5f32,
+        mut out,
+    ) == 0i32
+    assert out[0] == 2.5f32
+}
+
+test "rt_histogram_lum_fast adapt_exposure monotonic approach" {
+    let out: [f32; 1] = [-7.0f32; 1]
+    let min_lum = 0.05f32
+    let max_lum = 5.0f32
+
+    // Approach target from below: monotonic, never overshoots, converges.
+    let cur_up: f32 = 0.2f32
+    let target_up = 3.0f32
+    let prev_up: f32 = 0.2f32
+    let step: u32 = 0u32
+    while step < 300u32 {
+        assert native_rsx_hdr_adapt_exposure(
+            cur_up,
+            target_up,
+            0.1f32,
+            2.0f32,
+            0.5f32,
+            min_lum,
+            max_lum,
+            mut out,
+        ) == 0i32
+        assert out[0] >= prev_up
+        assert out[0] <= target_up
+        prev_up = out[0]
+        cur_up = out[0]
+        step += 1u32
+    }
+    assert hlum_t_approx(prev_up, target_up, 1.0e-4f32)
+
+    // Approach target from above: monotonic, never undershoots, converges.
+    let cur_dn: f32 = 4.0f32
+    let target_dn = 0.3f32
+    let prev_dn: f32 = 4.0f32
+    step = 0u32
+    while step < 300u32 {
+        assert native_rsx_hdr_adapt_exposure(
+            cur_dn,
+            target_dn,
+            0.1f32,
+            2.0f32,
+            0.5f32,
+            min_lum,
+            max_lum,
+            mut out,
+        ) == 0i32
+        assert out[0] <= prev_dn
+        assert out[0] >= target_dn
+        prev_dn = out[0]
+        cur_dn = out[0]
+        step += 1u32
+    }
+    assert hlum_t_approx(prev_dn, target_dn, 1.0e-4f32)
+}
+
+test "rt_histogram_lum_fast adapt_exposure rejects OOB and invalid params" {
+    let out: [f32; 1] = [-7.0f32; 1]
+
+    // Empty output slice.
+    let no_out: [f32; 0] = []
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        2.0f32,
+        0.1f32,
+        2.0f32,
+        1.0f32,
+        0.1f32,
+        5.0f32,
+        mut no_out,
+    ) == -1i32
+
+    // Non-finite scalar parameters.
+    assert native_rsx_hdr_adapt_exposure(
+        std.f32.NAN,
+        2.0f32,
+        0.1f32,
+        2.0f32,
+        1.0f32,
+        0.1f32,
+        5.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        std.f32.NAN,
+        0.1f32,
+        2.0f32,
+        1.0f32,
+        0.1f32,
+        5.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        2.0f32,
+        std.f32.NAN,
+        2.0f32,
+        1.0f32,
+        0.1f32,
+        5.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        2.0f32,
+        0.1f32,
+        std.f32.NAN,
+        1.0f32,
+        0.1f32,
+        5.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        2.0f32,
+        0.1f32,
+        2.0f32,
+        std.f32.NAN,
+        0.1f32,
+        5.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        2.0f32,
+        0.1f32,
+        2.0f32,
+        1.0f32,
+        std.f32.NAN,
+        5.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        2.0f32,
+        0.1f32,
+        2.0f32,
+        1.0f32,
+        0.1f32,
+        std.f32.NAN,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_adapt_exposure(
+        std.f32.INFINITY,
+        2.0f32,
+        0.1f32,
+        2.0f32,
+        1.0f32,
+        0.1f32,
+        5.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        std.f32.NEG_INFINITY,
+        0.1f32,
+        2.0f32,
+        1.0f32,
+        0.1f32,
+        5.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        2.0f32,
+        std.f32.INFINITY,
+        2.0f32,
+        1.0f32,
+        0.1f32,
+        5.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        2.0f32,
+        0.1f32,
+        std.f32.INFINITY,
+        1.0f32,
+        0.1f32,
+        5.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        2.0f32,
+        0.1f32,
+        2.0f32,
+        std.f32.INFINITY,
+        0.1f32,
+        5.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        2.0f32,
+        0.1f32,
+        2.0f32,
+        1.0f32,
+        std.f32.INFINITY,
+        5.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        2.0f32,
+        0.1f32,
+        2.0f32,
+        1.0f32,
+        0.1f32,
+        std.f32.INFINITY,
+        mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Negative dt or speeds.
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        2.0f32,
+        -0.1f32,
+        2.0f32,
+        1.0f32,
+        0.1f32,
+        5.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        2.0f32,
+        0.1f32,
+        -1.0f32,
+        1.0f32,
+        0.1f32,
+        5.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        2.0f32,
+        0.1f32,
+        2.0f32,
+        -1.0f32,
+        0.1f32,
+        5.0f32,
+        mut out,
+    ) == -1i32
+
+    // min_lum must be positive; max_lum >= min_lum.
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        2.0f32,
+        0.1f32,
+        2.0f32,
+        1.0f32,
+        0.0f32,
+        5.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        2.0f32,
+        0.1f32,
+        2.0f32,
+        1.0f32,
+        -0.5f32,
+        5.0f32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_hdr_adapt_exposure(
+        1.0f32,
+        2.0f32,
+        0.1f32,
+        2.0f32,
+        1.0f32,
+        3.0f32,
+        2.0f32,
+        mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+}
+
+// ----------------------------------------------------------------------------
+// End-to-end pipeline and zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "rt_histogram_lum_fast histogram to avg_lum end to end" {
+    // 16 uniform mid-grey pixels all land in bin 32 -> trimmed mean 1.0.
+    let rgb: [f32; 48] = [1.0f32; 48]
+    let hist: [u32; 64] = [0u32; 64]
+    assert native_rsx_hdr_lum_histogram64(
+        rgb,
+        16u32,
+        -8.0f32,
+        8.0f32,
+        mut hist,
+    ) == 16i32
+    assert hist[32] == 16u32
+    assert hlum_t_sum_bins(hist) == 16u32
+
+    let avg: [f32; 1] = [-5.0f32; 1]
+    assert native_rsx_hdr_hist_avg_lum(
+        hist,
+        -8.0f32,
+        8.0f32,
+        0.1f32,
+        0.9f32,
+        mut avg,
+    ) == 1i32
+    assert avg[0] == 1.0f32
+}
+
+test "rt_histogram_lum_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let rgb: [f32; 12] = [0.0f32; 12]
+    hlum_t_put_px(mut rgb, 0u64, 1.0f32, 1.0f32, 1.0f32)
+    hlum_t_put_px(mut rgb, 1u64, 1.0f32, 1.0f32, 1.0f32)
+    hlum_t_put_px(mut rgb, 2u64, 0.0f32, 0.0f32, 0.0f32)
+    hlum_t_put_px(mut rgb, 3u64, std.f32.NAN, 0.0f32, 0.0f32)
+
+    let hist: [u32; 64] = [0u32; 64]
+    assert hlum_t_zero_alloc_hist(rgb, 4u32, -8.0f32, 8.0f32, mut hist) == 4i32
+    assert hist[0] == 2u32
+    assert hist[32] == 2u32
+    assert hlum_t_sum_bins(hist) == 4u32
+
+    let avg: [f32; 1] = [-5.0f32; 1]
+    assert hlum_t_zero_alloc_avg(
+        hist,
+        -8.0f32,
+        8.0f32,
+        0.0f32,
+        1.0f32,
+        mut avg,
+    ) == 1i32
+    assert avg[0] == 1.0f32
+
+    let lum: [f32; 1] = [-5.0f32; 1]
+    assert hlum_t_zero_alloc_adapt(
+        1.0f32,
+        4.0f32,
+        0.1f32,
+        5.0f32,
+        1.0f32,
+        0.01f32,
+        10.0f32,
+        mut lum,
+    ) == 0i32
+    assert hlum_t_approx(lum[0], 2.180408f32, 1.0e-5f32)
+}

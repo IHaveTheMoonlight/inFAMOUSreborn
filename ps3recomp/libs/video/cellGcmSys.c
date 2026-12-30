@@ -76,7 +76,12 @@ static inline void gcm_msvc_store_rel_u32(volatile u32* p, u32 v) { _WriteBarrie
 #define GCM_ATOMIC_ADD_RELX_U64(p, v)  InterlockedExchangeAdd64((volatile LONG64*)(p), (LONGLONG)(v))
 #define GCM_ATOMIC_XCHG_RELX_U64(p, v) InterlockedExchange64((volatile LONG64*)(p), (LONGLONG)(v))
 #endif
-#if defined(GCM_TC_SSE41_X86)
+#if defined(GCM_TC_SSE41_X86) && (defined(__GNUC__) || defined(__clang__))
+/* __builtin_prefetch is a T0 prefetch (locality 3) and also compiles inside
+ * GCM_WALK_TARGET functions under -mavx2, where _mm_prefetch's always_inline
+ * target check rejects the no-avx target attribute on some GCC versions. */
+#define GCM_PREFETCH_T0(ptr) __builtin_prefetch((ptr), 0, 3)
+#elif defined(GCM_TC_SSE41_X86)
 #define GCM_PREFETCH_T0(ptr) _mm_prefetch((const char*)(ptr), _MM_HINT_T0)
 #else
 #define GCM_PREFETCH_T0(ptr) GCM_PREFETCH_R(ptr)
@@ -150,6 +155,56 @@ u32 cellGcm_flip_request_count(void)
 }
 static u32  s_debug_level = CELL_GCM_DEBUG_LEVEL0;
 
+/* Cached diagnostic/environment knobs consulted on hot FIFO / flip / label
+ * paths. Each entry used to call getenv() per poll or per flip; capture them
+ * once into a single bitmask instead. The top bit marks "initialized" so the
+ * common case is one atomic load + test. */
+enum {
+    GCM_DIAG_FLIP_DBG        = 1u << 0,
+    GCM_DIAG_YDKJ_FIX        = 1u << 1,
+    GCM_DIAG_RECDBG          = 1u << 2,
+    GCM_DIAG_FLIPCOUNT       = 1u << 3,
+    GCM_DIAG_FRAME_DRAWS     = 1u << 4,
+    GCM_DIAG_FLIPCB_ONTICK   = 1u << 5,
+    GCM_DIAG_FLIP_ORDERED    = 1u << 6,
+    GCM_DIAG_FLIP_NEEDS_FIFO = 1u << 7,
+    GCM_DIAG_A2O_DBG         = 1u << 8,
+    GCM_DIAG_A2O_FAILDBG     = 1u << 9,
+    GCM_DIAG_FIFO_KICK       = 1u << 10,
+    GCM_DIAG_BLINKDBG        = 1u << 11,
+    GCM_DIAG_INIT            = 1u << 31
+};
+static volatile u32 s_gcm_diag_mask = 0;
+static int s_a2o_dbg_cap = 0;
+static GCM_NOINLINE u32 gcm_diag_mask_init(void)
+{
+    u32 m = GCM_DIAG_INIT;
+    if (getenv("FLIP_DBG"))          m |= GCM_DIAG_FLIP_DBG;
+    if (getenv("YDKJ_HANDLERFIX"))   m |= GCM_DIAG_YDKJ_FIX;
+    if (getenv("GCM_RECDBG"))        m |= GCM_DIAG_RECDBG;
+    if (getenv("GCM_FLIPCOUNT"))     m |= GCM_DIAG_FLIPCOUNT;
+    if (getenv("FRAME_DRAWS"))       m |= GCM_DIAG_FRAME_DRAWS;
+    if (getenv("GCM_FLIPCB_ONTICK")) m |= GCM_DIAG_FLIPCB_ONTICK;
+    { const char* e = getenv("GCM_FLIP_ORDERED");
+      if (!(e && *e == '0')) m |= GCM_DIAG_FLIP_ORDERED; }
+    { const char* e = getenv("GCM_FLIP_NEEDS_FIFO");
+      if (e && atoi(e) != 0) m |= GCM_DIAG_FLIP_NEEDS_FIFO; }
+    { const char* e = getenv("A2O_DBG");
+      if (e) { const int c = atoi(e); if (c > 0) { s_a2o_dbg_cap = c; m |= GCM_DIAG_A2O_DBG; } } }
+    if (getenv("A2O_FAILDBG"))       m |= GCM_DIAG_A2O_FAILDBG;
+    { const char* e = getenv("GCM_FIFO_KICK");
+      if (!(e && *e == '0')) m |= GCM_DIAG_FIFO_KICK; }
+    if (getenv("CELLMARK_BLINKDBG")) m |= GCM_DIAG_BLINKDBG;
+    GCM_ATOMIC_STORE_REL_U32(&s_gcm_diag_mask, m);
+    return m;
+}
+static GCM_FORCEINLINE u32 gcm_diag_mask(void)
+{
+    const u32 m = GCM_ATOMIC_LOAD_ACQ_U32(&s_gcm_diag_mask);
+    if (__builtin_expect(!(m & GCM_DIAG_INIT), 0)) return gcm_diag_mask_init();
+    return m;
+}
+
 /* Display buffers */
 static CellGcmDisplayInfo s_display_buffers[CELL_GCM_MAX_DISPLAY_BUFFER_NUM];
 static int s_display_buffer_set[CELL_GCM_MAX_DISPLAY_BUFFER_NUM];
@@ -203,6 +258,10 @@ uint32_t ppu_hle_inject_base = 0x20000000u;
 
 static u16 s_io_address_table[65536];
 static u16 s_ea_address_table[65536];
+/* Guest-window mirror of the offset tables; republished only when a mapping
+ * actually changes (cellGcmGetOffsetTable used to rewrite all 8192 entries on
+ * every call). */
+static int s_offset_table_pub_dirty = 1;
 
 #define GCM_OFFSET_TABLE_PAGES   4096u                 /* 4 GiB / 1 MiB       */
 #define GCM_OFFSET_TABLE_IO_ADDR (VM_HLE_INJECT_BASE + 0x3000u)           /* ea >> 20  -> io>>20 */
@@ -243,11 +302,9 @@ static u32 s_flip_handler_opd     = 0;
 
 /* GCM_FLIPCB_ONTICK=1: fire the guest flip handler only when the flip
  * completes (cellGcmTickFlip), not also when it is requested. */
-static int gcm_flipcb_on_tick_only(void)
+static GCM_FORCEINLINE int gcm_flipcb_on_tick_only(void)
 {
-    static int v = -1;
-    if (v < 0) v = getenv("GCM_FLIPCB_ONTICK") ? 1 : 0;
-    return v;
+    return (gcm_diag_mask() & GCM_DIAG_FLIPCB_ONTICK) ? 1 : 0;
 }
 
 static u32 s_vblank_handler_opd   = 0;
@@ -262,7 +319,7 @@ extern u32 vm_read32(unsigned int);
 static u32 s_flip_handler_code    = 0;
 static u32 s_vblank_handler_code  = 0;
 static void ydkj_restore_handler_opd(u32 opd, u32 code) {
-    if (!getenv("YDKJ_HANDLERFIX") || !opd || !code) return;
+    if (!(gcm_diag_mask() & GCM_DIAG_YDKJ_FIX) || !opd || !code) return;
     extern u8* vm_base; if (!vm_base) return;
     if (vm_read32(opd) == 0) {
         u8* p = vm_base + opd; p[0]=(u8)(code>>24); p[1]=(u8)(code>>16); p[2]=(u8)(code>>8); p[3]=(u8)code;
@@ -398,6 +455,7 @@ static void populate_offset_table(u32 ea, u32 io, u32 size)
         s_io_address_table[ea_page + i] = (u16)(io_page + i);
         s_ea_address_table[io_page + i] = (u16)(ea_page + i);
     }
+    if (pages) s_offset_table_pub_dirty = 1;
 }
 
 /* Clear offset table entries for an IO mapping */
@@ -411,6 +469,7 @@ static void clear_offset_table(u32 ea, u32 io, u32 size)
         s_io_address_table[ea_page + i] = 0xFFFF;
         s_ea_address_table[io_page + i] = 0xFFFF;
     }
+    if (pages) s_offset_table_pub_dirty = 1;
 }
 
 /* Find an IO mapping by EA */
@@ -493,6 +552,7 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
     memset(s_labels, 0, sizeof(s_labels));
     memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
+    s_offset_table_pub_dirty = 1;
 
     /*
      * Populate a plausible configuration.
@@ -512,6 +572,7 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
      * producing plausible-but-wrong offsets instead of a translation failure. */
     memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
+    s_offset_table_pub_dirty = 1;
     s_current_display_buffer_id = 0;
     s_flip_handler = NULL;
     s_vblank_handler = NULL;
@@ -691,9 +752,11 @@ void cellGcmSetWaitFlipUnsafe(void) { cellGcmSetWaitFlip(); }
 /* NID: 0x51C9D62B */
 void cellGcmResetFlipStatus(void)
 {
-    { static int n = 0;
-      if (getenv("FLIP_DBG") && (n < 12 && n++ < 12))
-          fprintf(stderr, "[FLIP] ResetFlipStatus%c", 10); }
+    if (__builtin_expect((gcm_diag_mask() & GCM_DIAG_FLIP_DBG) != 0, 0)) {
+        static int n = 0;
+        if (n < 12 && n++ < 12)
+            fprintf(stderr, "[FLIP] ResetFlipStatus%c", 10);
+    }
     s_flip_status = CELL_GCM_FLIP_STATUS_WAITING;
 }
 
@@ -707,11 +770,14 @@ u32 cellGcmGetFlipStatus(void)
      * beat) completes pending flips. The old self-completing version made
      * every wait-for-flip loop exit on its first poll, so titles ran
      * completely unpaced (wave: 95 fps with a fixed-dt simulation). */
-    { static int n = 0;
-      if (getenv("FLIP_DBG") && (n < 24 && n++ < 24))
-          fprintf(stderr, "[FLIP] GetFlipStatus -> %u (0=DONE 1=WAITING)%c",
-                  s_flip_status, 10); }
-    return s_flip_status;
+    const u32 status = s_flip_status;
+    if (__builtin_expect((gcm_diag_mask() & GCM_DIAG_FLIP_DBG) != 0, 0)) {
+        static int n = 0;
+        if (n < 24 && n++ < 24)
+            fprintf(stderr, "[FLIP] GetFlipStatus -> %u (0=DONE 1=WAITING)%c",
+                    status, 10);
+    }
+    return status;
 }
 
 /* Host-side ticks. The game's host driver (e.g. flow main.cpp) calls
@@ -791,13 +857,11 @@ void cellGcm_request_tick(void)
      * it recycles a FIFO block the walker is still inside, overwriting the
      * JUMP out of it. Off by default: a title whose FIFO never drains would
      * stop flipping entirely. */
-    { static int need = -1;
-      if (need < 0) { const char* e = getenv("GCM_FLIP_NEEDS_FIFO"); need = e ? atoi(e) : 0; }
-      if (need) {
-          u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
-          GCM_PENDING_SET(s_fifo_getoff == put ? 3 : 1);
-          return;
-      } }
+    if (__builtin_expect((gcm_diag_mask() & GCM_DIAG_FLIP_NEEDS_FIFO) != 0, 0)) {
+        u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
+        GCM_PENDING_SET(s_fifo_getoff == put ? 3 : 1);
+        return;
+    }
     GCM_PENDING_SET(3);
 }
 
@@ -1518,7 +1582,7 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
 static void gcm_fifo_dump_around(u32 getoff)
 {
     static int d = 0;
-    if (!getenv("GCM_RECDBG") || d++ >= 3) return;
+    if (!(gcm_diag_mask() & GCM_DIAG_RECDBG) || d++ >= 3) return;
     for (u32 t = 0; t < GCM_TRACE_N; t++) {
         u32 k = (s_tr_i + t) % GCM_TRACE_N;
         if (!s_tr_w[k]) continue;
@@ -1665,8 +1729,7 @@ void cellGcm_put_kick(void)
 }
 void cellGcm_fifo_kick_wait(unsigned ms)
 {
-    static int on = -1;
-    if (__builtin_expect(on < 0, 0)) { const char* e = getenv("GCM_FIFO_KICK"); on = (e && *e == '0') ? 0 : 1; }
+    const int on = (gcm_diag_mask() & GCM_DIAG_FIFO_KICK) ? 1 : 0;
     HANDLE ev = NULL;
     if (__builtin_expect(on, 1)) {
         ev = (HANDLE)GCM_ATOMIC_LOAD_ACQ_PTR(&s_gcm_kick_ev);
@@ -1920,8 +1983,8 @@ static __attribute__((noinline)) int gcm_fifo_handle_flip_word(u32 w, u32* p_get
     }
     extern s32 cellGcmSetFlipCommand(u32 bufferId);
     *p_getoff += 4u;
-    { static unsigned long long flips = 0; static int dbg = -1;
-      if (dbg < 0) dbg = getenv("GCM_FLIPCOUNT") ? 1 : 0;
+    { static unsigned long long flips = 0;
+      const int dbg = (gcm_diag_mask() & GCM_DIAG_FLIPCOUNT) ? 1 : 0;
       ++flips;
       if (dbg && (flips <= 8ull || (flips % 200ull) == 0))
           fprintf(stderr, "[flipword] %llu FIFO flip words decoded%c", flips, 10); }
@@ -1962,8 +2025,8 @@ static GCM_NOINLINE int gcm_fifo_handle_sema(u32 getoff, u32 type, u32 method, u
         const u32 m = (type == 0) ? method + i * 4u : method;
         const u32 v = vm_read32(dea);
         const u32 la = GCM_LABEL_GUEST_BASE + (s_sema_offset & 0xFFFFu);
-        { static int sn = 0; static int rd = -1;
-          if (__builtin_expect(rd < 0, 0)) rd = getenv("GCM_RECDBG") ? 1 : 0;
+        { static int sn = 0;
+          const int rd = (gcm_diag_mask() & GCM_DIAG_RECDBG) ? 1 : 0;
           if (__builtin_expect(rd && (sn < 12 && sn++ < 12), 0))
               fprintf(stderr, "[SEMA] m=0x%02X v=0x%08X off=0x%X\n", m, v, s_sema_offset); }
         if (m == 0x64u) {
@@ -2680,6 +2743,10 @@ static GCM_FORCEINLINE GCM_WALK_TARGET int gcm_fifo_handle_state1_cold(rsx_state
     }
 }
 
+#ifndef NV4097_NO_OPERATION
+#define NV4097_NO_OPERATION 0x00000100u
+#endif
+
 static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
     rsx_state* GCM_RESTRICT const st, const u8* const vm,
     u32* const p_getoff, u32* const p_last_ring_off,
@@ -2729,11 +2796,38 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
             const u8* const pword = cur_page_ptr + get_off;
             /* Wave 53D: prefetch upcoming GCM command words within the current valid FIFO span. */
             {
-                const u32 pf_rem = seg_end - getoff;
+                const u32 pf_rem = (seg_end > getoff) ? (seg_end - getoff) : 0u;
                 if (__builtin_expect(pf_rem > 16u, 1)) GCM_PREFETCH_T0(pword + 16);
                 if (__builtin_expect(pf_rem > 64u, 1)) GCM_PREFETCH_T0(pword + 64);
+                if (__builtin_expect(pf_rem > 128u, 1)) GCM_PREFETCH_R(pword + 128);
+                if (__builtin_expect(pf_rem > 256u, 0)) GCM_PREFETCH_R(pword + 256);
             }
             const u32 w = gcm_be32_w(pword);
+            /* Bulk-skip runs of empty (all-zero) NOP words. A zero word is a
+             * valid zero-count packet and padding between packets often spans
+             * many words; count/budget accounting matches the single-word path. */
+            if (__builtin_expect(w == 0u && getoff < put, 0)) {
+                u32 end = getoff + 4u;
+                const u32 lim = (seg_end < put) ? seg_end : put;
+                while (end + 8u <= lim && budget >= 2) {
+                    u64 raw64;
+                    __builtin_memcpy(&raw64, cur_page_ptr + (end - base_io), 8);
+                    if (raw64 != 0ull) break;
+                    end += 8u;
+                    budget -= 2;
+                }
+                while (end < lim && budget > 0) {
+                    u32 raw32;
+                    __builtin_memcpy(&raw32, cur_page_ptr + (end - base_io), 4);
+                    if (raw32 != 0u) break;
+                    end += 4u;
+                    budget--;
+                }
+                getoff = end;
+                last_ring_off = end;
+                if (end >= seg_end || budget <= 0) break;
+                continue;
+            }
             const u32 count = (w >> 18) & 0x7FFu;
             const u32 hdr_tag = w & 0xE003E003u;
 
@@ -2749,6 +2843,9 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
                 const u32 next_off = getoff + 4u + bytes;
                 if (__builtin_expect(get_off + 4u + bytes <= 0x100000u, 1)) {
                     const u8* const args = pword + 4u;
+                    if (__builtin_expect(method == NV4097_NO_OPERATION, 0)) {
+                        getoff = next_off; goto next_pkt_n;
+                    }
                     const u32 tc_off = method - 0x1EFCu;
                     if (__builtin_expect(tc_off < 0x84u, 1)) {
                         if (__builtin_expect(bytes <= 0x84u - tc_off, 1)) {
@@ -2762,6 +2859,26 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
                     }
                     if (__builtin_expect(count == 1u, 1)) {
                         const u32 d = gcm_be32_w(args);
+                        const u32 tex_off = method - NV4097_SET_TEXTURE_OFFSET;
+                        if (__builtin_expect(tex_off < RSX_MAX_TEXTURES * 0x20u, 1)) {
+                            const u32 unit = tex_off >> 5;
+                            rsx_texture_state* const t = &st->textures[unit];
+                            u32* const slot = &t->offset + ((tex_off >> 2) & 7u);
+                            const u32 umask = 1u << unit;
+                            if (st->texture_dirty_mask & umask) {
+                                *slot = d;
+                            } else if (*slot != d) {
+                                *slot = d;
+                                t->dirty = 1;
+                                st->texture_dirty_mask |= umask;
+                                st->texture_dirty = 1;
+                            } else if (__builtin_expect(g_rsx_tex_b8_maybe || ((t->format >> 8) & 0x9Fu) == 0x81u, 0)) {
+                                t->dirty = 1;
+                                st->texture_dirty_mask |= umask;
+                                st->texture_dirty = 1;
+                            }
+                            getoff = next_off; goto next_pkt_n;
+                        }
                         if (method == NV4097_SET_BEGIN_END) {
                             if (d == 0u) {
                                 if (__builtin_expect(st->imm_count == 0u, 1)) {
@@ -2824,30 +2941,28 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
                             if (st->alpha_test_enable != v) { st->alpha_test_enable = v; st->alpha_dirty = 1; }
                             getoff = next_off; goto next_pkt_n;
                         }
+                        const u32 voff_off = method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET;
+                        if (__builtin_expect(voff_off < RSX_MAX_VERTEX_ATTRIBS * 4u, 1)) {
+                            rsx_vertex_attrib* const a = &st->vertex_attribs[voff_off >> 2];
+                            if (a->offset != d) { a->offset = d; st->vertex_dirty = 1; g_rsx_vattr_gen++; }
+                            getoff = next_off; goto next_pkt_n;
+                        }
+                        const u32 vfmt_off = method - NV4097_SET_VERTEX_DATA_ARRAY_FORMAT;
+                        if (__builtin_expect(vfmt_off < RSX_MAX_VERTEX_ATTRIBS * 4u, 1)) {
+                            rsx_vertex_attrib* const a = &st->vertex_attribs[vfmt_off >> 2];
+                            if (a->format != d) {
+                                const u32 sz = (d >> 4) & 0xFu;
+                                a->type = d & 0xFu; a->size = sz;
+                                a->stride = (d >> 8) & 0xFFu; a->frequency = d >> 16;
+                                a->enabled = (sz != 0u); a->format = d;
+                                st->vertex_dirty = 1; g_rsx_vattr_gen++;
+                            }
+                            getoff = next_off; goto next_pkt_n;
+                        }
                         if (__builtin_expect(method == 0x0050u, 0)) {
                             if (g_rsx_vtx_sync) g_rsx_vtx_sync();
                             g_rsx_last_reference = d;
                             gcm_ref_push_at(d, getoff);
-                            getoff = next_off; goto next_pkt_n;
-                        }
-                        const u32 tex_off = method - NV4097_SET_TEXTURE_OFFSET;
-                        if (__builtin_expect(tex_off < RSX_MAX_TEXTURES * 0x20u, 1)) {
-                            const u32 unit = tex_off >> 5;
-                            rsx_texture_state* const t = &st->textures[unit];
-                            u32* const slot = &t->offset + ((tex_off >> 2) & 7u);
-                            const u32 umask = 1u << unit;
-                            if (st->texture_dirty_mask & umask) {
-                                *slot = d;
-                            } else if (*slot != d) {
-                                *slot = d;
-                                t->dirty = 1;
-                                st->texture_dirty_mask |= umask;
-                                st->texture_dirty = 1;
-                            } else if (__builtin_expect(g_rsx_tex_b8_maybe || ((t->format >> 8) & 0x9Fu) == 0x81u, 0)) {
-                                t->dirty = 1;
-                                st->texture_dirty_mask |= umask;
-                                st->texture_dirty = 1;
-                            }
                             getoff = next_off; goto next_pkt_n;
                         }
                         const int sr = gcm_fifo_handle_state1_cold(st, method, d, getoff);
@@ -3153,6 +3268,10 @@ next_pkt_n:
                     break;
                 }
                 if (getoff < put) last_ring_off = getoff + 4u;
+                if (__builtin_expect(method == NV4097_NO_OPERATION, 0)) {
+                    getoff = next_off;
+                    break;
+                }
                 if (__builtin_expect((method - 0x64u) <= 8u, 0)) {
                     if (gcm_fifo_handle_sema(getoff, 2u, method, count)) goto stop_sema;
                 } else if (get_off + 4u + bytes <= 0x100000u) {
@@ -3620,8 +3739,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
              * appearing on screen the first question is which side stopped:
              * this counter still climbing while presents do not is a runtime
              * problem, both stopping together is the guest's. */
-            { static unsigned long long flips = 0; static int dbg = -1;
-              if (dbg < 0) dbg = getenv("GCM_FLIPCOUNT") ? 1 : 0;
+            { static unsigned long long flips = 0;
+              const int dbg = (gcm_diag_mask() & GCM_DIAG_FLIPCOUNT) ? 1 : 0;
               ++flips;
               if (dbg && (flips <= 8ull || (flips % 200ull) == 0))
                   fprintf(stderr, "[flipword] %llu FIFO flip words decoded%c",
@@ -3652,9 +3771,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
         }
 
         if (type == 1) {                       /* JUMP: 0x20000000 | offset */
-            { static int _rd = -1; if (_rd < 0) _rd = getenv("GCM_RECDBG") ? 1 : 0;
-              if (_rd) fprintf(stderr, "[JMP] %08X -> %08X (put=%08X)\n",
-                               s_fifo_getoff, w & 0x1FFFFFFCu, put); }
+            { const int _rd = (gcm_diag_mask() & GCM_DIAG_RECDBG) ? 1 : 0;
+              if (__builtin_expect(_rd != 0, 0))
+                  fprintf(stderr, "[JMP] %08X -> %08X (put=%08X)\n",
+                          s_fifo_getoff, w & 0x1FFFFFFCu, put); }
             { u32 tgt = w & 0x1FFFFFFCu;
               if (__builtin_expect((tgt >> 20) != cur_io_page && !gcm_io2ea(tgt), 0)) { gcm_fifo_bad_branch("JUMP", tgt, w); gcm_fifo_dump_around(s_fifo_getoff); gcm_fifo_resync_why("unmapped-JUMP", &s_fifo_getoff, put); break; }
               /* A JUMP to its own address is the "park the RSX here" idiom:
@@ -3755,7 +3875,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     u32 m = (type == 0) ? method + i * 4 : method;
                     u32 v = vm_read32(dea);
                     u32 la = GCM_LABEL_GUEST_BASE + (s_sema_offset & 0xFFFFu);
-                    { static int sn = 0; static int rd = -1; if (rd < 0) rd = getenv("GCM_RECDBG") ? 1 : 0; if (rd && (sn < 12 && sn++ < 12))
+                    { static int sn = 0; const int rd = (gcm_diag_mask() & GCM_DIAG_RECDBG) ? 1 : 0;
+                      if (__builtin_expect(rd && (sn < 12 && sn++ < 12), 0))
                         fprintf(stderr, "[SEMA] m=0x%02X v=0x%08X off=0x%X\n", m, v, s_sema_offset); }
                     if (m == 0x68u) { static unsigned long s_acq = 0; if (((++s_acq) & 0x3FFFu) == 1)   /* v173 diag */
                         fprintf(stderr, "[SEMA] NV406E acquire #%lu: label 0x%X = 0x%08X, want 0x%08X%c", s_acq, la, vm_read32(la), v, 10); }
@@ -4554,14 +4675,13 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
     u32 current = vm_read32(ctx_ea + 0x8);
     if (current <= begin) return;                       /* nothing to recycle */
 
-    if (getenv("CELLMARK_BLINKDBG"))
+    if (__builtin_expect((gcm_diag_mask() & GCM_DIAG_BLINKDBG) != 0, 0))
         printf("[RECYCLE] ring wrap: current=0x%08X -> begin=0x%08X\n", current, begin);
 
-    static int s_recdbg = -1;
-    if (s_recdbg < 0) s_recdbg = getenv("GCM_RECDBG") ? 1 : 0;
+    const int s_recdbg = (gcm_diag_mask() & GCM_DIAG_RECDBG) ? 1 : 0;
     if (s_recdbg)
         fprintf(stderr, "[REC>] tid=%lu begin=%08X cur=%08X put=%08X get=%08X drained=%08X\n",
-                GetCurrentThreadId(), begin, current,
+                (unsigned long)GetCurrentThreadId(), begin, current,
                 vm_read32(GCM_CONTROL_GUEST_ADDR + 0),
                 vm_read32(GCM_CONTROL_GUEST_ADDR + 4),
                 g_gcm_fifo_drained_ea);
@@ -4596,7 +4716,7 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
 
     if (s_recdbg)
         fprintf(stderr, "[REC<] tid=%lu cur-now=%08X put=%08X get=%08X drained=%08X spins=%d\n",
-                GetCurrentThreadId(), vm_read32(ctx_ea + 0x8),
+                (unsigned long)GetCurrentThreadId(), vm_read32(ctx_ea + 0x8),
                 vm_read32(GCM_CONTROL_GUEST_ADDR + 0),
                 vm_read32(GCM_CONTROL_GUEST_ADDR + 4),
                 g_gcm_fifo_drained_ea, spins);
@@ -4664,11 +4784,9 @@ volatile u32 g_gcm_last_flip_off = 0;
  * drops a one-word marker into the guest command stream (as the real library writes its
  * flip there); the drain sets g_gcm_fifo_flip_off when it reaches it, so the backend
  * presents the buffer of the last flip the RSX has actually executed up to. */
-static int gcm_flip_ordered_on(void)
+static GCM_FORCEINLINE int gcm_flip_ordered_on(void)
 {
-    static int v = -1;
-    if (v < 0) { const char* e = getenv("GCM_FLIP_ORDERED"); v = (e && *e == '0') ? 0 : 1; }
-    return v;
+    return (gcm_diag_mask() & GCM_DIAG_FLIP_ORDERED) ? 1 : 0;
 }
 static u32 s_flip_note_ctx = 0;   /* context of the current flip call (0 = default) */
 static void gcm_flip_note_into_fifo(u32 bufferId)
@@ -4690,14 +4808,14 @@ static void gcm_flip_note_into_fifo(u32 bufferId)
 }
 static s32 gcm_flip_request(u32 bufferId, int in_fifo)
 {
+    const u32 diag = gcm_diag_mask();
     hz_guest_flip();   /* v225A */
     if (bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM && s_display_buffer_set[bufferId])
         g_gcm_last_flip_off = s_display_buffers[bufferId].offset;
     /* FRAME_DRAWS=1: primitive batches per frame. Prints "[world] FIRST BIG FRAME"
      * the first time a frame carries >= 500 batches (inFamous: loading screen = 1,
      * in-world ~1270), then every 50th flip. Cheap, so it is safe to leave on. */
-    { static int fd = -1;
-      if (fd < 0) fd = getenv("FRAME_DRAWS") ? 1 : 0;
+    { const int fd = (diag & GCM_DIAG_FRAME_DRAWS) ? 1 : 0;
       extern volatile unsigned g_rsx_frame_draws;
       extern volatile unsigned g_rsx_frame_verts;
       unsigned d = g_rsx_frame_draws; g_rsx_frame_draws = 0;
@@ -4725,8 +4843,7 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
      * screen. Virtua Fighter 5 does not use the in-FIFO 0xFEADxxxx flip word at
      * all (that counter stays at zero for the whole run); it flips through
      * cellGcmSetFlip, so this is where its frame rate actually is. */
-    { static int dbg = -1;
-      if (dbg < 0) dbg = getenv("GCM_FLIPCOUNT") ? 1 : 0;
+    { const int dbg = (diag & GCM_DIAG_FLIPCOUNT) ? 1 : 0;
       if (dbg) {
           extern unsigned long long ps3_ms_now(void);
           static unsigned long long n = 0, t0 = 0;
@@ -4760,7 +4877,7 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
           }
       } }
 
-    { static int _n=0; if (getenv("FLIP_DBG") && (_n < 20 && _n++ < 20))
+    { static int _n=0; if (__builtin_expect((diag & GCM_DIAG_FLIP_DBG) != 0, 0) && (_n < 20 && _n++ < 20))
         fprintf(stderr, "[FLIP] SetFlipCommand(buf=%u) set=%d\n",
                 bufferId, bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM ? s_display_buffer_set[bufferId] : -1); }
     if (bufferId >= CELL_GCM_MAX_DISPLAY_BUFFER_NUM)
@@ -4969,10 +5086,13 @@ static void gcm_publish_offset_tables(void)
 s32 cellGcmGetOffsetTable(CellGcmOffsetTable* table)
 {
     u32 ea = (u32)(uintptr_t)table;
-    if (!ea)
+    if (__builtin_expect(!ea, 0))
         return CELL_GCM_ERROR_INVALID_VALUE;
 
-    gcm_publish_offset_tables();
+    if (__builtin_expect(s_offset_table_pub_dirty, 1)) {
+        gcm_publish_offset_tables();
+        s_offset_table_pub_dirty = 0;
+    }
 
     /* The guest struct is two 4-byte EAs, not two host pointers. */
     vm_write32(ea + 0, GCM_OFFSET_TABLE_IO_ADDR);
@@ -4983,21 +5103,27 @@ s32 cellGcmGetOffsetTable(CellGcmOffsetTable* table)
 /* NID: 0xDB769B32 */
 static u32 gcm_io_alloc(u32 size);   /* defined below */
 
+static GCM_NOINLINE void gcm_a2o_dbg_dump(u32 address)
+{
+    /* A2O_DBG=<N>: the EA->offset conversions a title asks for. A texture bound
+     * at an offset nothing ever writes usually means the offset came from an EA
+     * in a space we classified wrongly, and that is only visible here. */
+    static int k = 0;
+    if (k < s_a2o_dbg_cap) { k++;
+        u32 nz = 0;
+        for (u32 i = 0; i < 0x400u; i += 13) if (vm_base && vm_base[address + i]) nz++;
+        printf("[A2O] ea=0x%08X  (first 1KB nonzero=%u/79)\n", address, nz); }
+}
+
 s32 cellGcmAddressToOffset(u32 address, u32* offset)
 {
     /* `offset` is a GUEST address; write big-endian via vm_write32. */
     uint32_t off_ea = (uint32_t)(uintptr_t)offset;
-    if (!off_ea)
+    if (__builtin_expect(!off_ea, 0))
         return CELL_GCM_ERROR_INVALID_VALUE;
-    /* A2O_DBG=<N>: the EA->offset conversions a title asks for. A texture bound
-     * at an offset nothing ever writes usually means the offset came from an EA
-     * in a space we classified wrongly, and that is only visible here. */
-    { static int cap = -1, k = 0;
-      if (cap < 0) { const char* e = getenv("A2O_DBG"); cap = e ? atoi(e) : 0; }
-      if (cap && k < cap) { k++;
-        u32 nz = 0;
-        for (u32 i = 0; i < 0x400u; i += 13) if (vm_base && vm_base[address + i]) nz++;
-        printf("[A2O] ea=0x%08X  (first 1KB nonzero=%u/79)\n", address, nz); } }
+    const u32 diag = gcm_diag_mask();
+    if (__builtin_expect((diag & GCM_DIAG_A2O_DBG) != 0, 0))
+        gcm_a2o_dbg_dump(address);
 
     /* Local memory: offset = address - localBase. Record the offset page as
      * LOCAL-derived so cellGcmResolveOffset can disambiguate it from an IO
@@ -5095,10 +5221,12 @@ s32 cellGcmAddressToOffset(u32 address, u32* offset)
 
     printf("[cellGcmSys] WARNING: AddressToOffset failed for 0x%08X\n", address);
     vm_write32(off_ea, 0);
-    { static int _d = -1; if (_d < 0) _d = getenv("A2O_FAILDBG") ? 1 : 0;
-      if (_d) { static int _n = 0; if ((_n < 12 && _n++ < 12))
-          fprintf(stderr, "[A2O] FAILED ea=0x%08X (not in local or IO space)%c",
-                  address, 10); } }
+    if (__builtin_expect((diag & GCM_DIAG_A2O_FAILDBG) != 0, 0)) {
+        static int _n = 0;
+        if (_n < 12 && _n++ < 12)
+            fprintf(stderr, "[A2O] FAILED ea=0x%08X (not in local or IO space)%c",
+                    address, 10);
+    }
     return CELL_GCM_ERROR_FAILURE;
 }
 
@@ -5325,11 +5453,10 @@ u32 cellGcmResolveLocated(int local, u32 offset)
 /* NID: 0xF80196C1 */
 u32* cellGcmGetLabelAddress(u8 index)
 {
-    if (index >= CELL_GCM_MAX_LABEL_COUNT) {
-        printf("[cellGcmSys] WARNING: GetLabelAddress index %u out of range\n", index);
-        return NULL;
-    }
-    return (u32*)(uintptr_t)(GCM_LABEL_GUEST_BASE + (u32)index * GCM_LABEL_STRIDE);
+    /* The u8 parameter spans 0..255, exactly CELL_GCM_MAX_LABEL_COUNT (256)
+     * entries, so every index is in range -- no branch in the polling path. */
+    _Static_assert(CELL_GCM_MAX_LABEL_COUNT == 256, "label index must cover u8 range");
+    return (u32*)(uintptr_t)(GCM_LABEL_GUEST_BASE + ((u32)index * GCM_LABEL_STRIDE));
 }
 
 /* NID: 0x8572ADE4 */
@@ -5644,6 +5771,7 @@ void cellGcmTerminate(void)
     memset(s_labels, 0, sizeof(s_labels));
     memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
+    s_offset_table_pub_dirty = 1;
 
     s_flip_handler     = NULL;
     s_vblank_handler   = NULL;
@@ -5658,6 +5786,7 @@ void cellGcmTerminate(void)
      * producing plausible-but-wrong offsets instead of a translation failure. */
     memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
+    s_offset_table_pub_dirty = 1;
     /* Also reset published/drained trackers when shutting down. */
     s_last_pub_get = 0xFFFFFFFFu;
     s_last_drained_off = 0xFFFFFFFFu;

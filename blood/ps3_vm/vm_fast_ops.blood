@@ -1,0 +1,290 @@
+namespace ps3_vm
+
+// ============================================================================
+// Portable PS3 guest virtual-memory bulk kernels
+//
+// These kernels operate on a flat guest-memory byte slice (`vm`) and use only
+// portable `std.simd` vectors (`std.simd.u8x16`).  No architecture or vendor
+// intrinsics are used; every kernel is zero-allocation and validates slice
+// bounds before touching memory.
+// ============================================================================
+
+// Validate `[ea, ea + len)` against a byte-slice length without overflowing
+// 32-bit or 64-bit address arithmetic.  An empty range at the end is valid.
+@inline
+@overflow(wrap)
+priv fn vm_fast_range_ok(vm_len: u64, ea: u32, len: u64) -> bool {
+    let off = ea.to_u64()
+    if off > vm_len {
+        return false
+    }
+    len <= vm_len - off
+}
+
+// ----------------------------------------------------------------------------
+// 1. SIMD guest memset
+//
+// Fills `[ea, ea + len)` with `val` using four-way unrolled 16-byte stores,
+// then a 16-byte loop and a scalar tail.  Returns bytes written or -1 on OOB.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vm_memset_simd(mut vm: [u8], ea: u32, val: u8, len: u32) -> i32 {
+    let n = len.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if !vm_fast_range_ok(vm.len(), ea, n) {
+        return -1i32
+    }
+
+    let off = ea.to_u64()
+    let fill_v = std.simd.u8x16.splat(val)
+    let i: u64 = 0u64
+    while i + 64u64 <= n {
+        std.simd.u8x16.store(fill_v, mut vm, off + i)
+        std.simd.u8x16.store(fill_v, mut vm, off + i + 16u64)
+        std.simd.u8x16.store(fill_v, mut vm, off + i + 32u64)
+        std.simd.u8x16.store(fill_v, mut vm, off + i + 48u64)
+        i += 64u64
+    }
+    while i + 16u64 <= n {
+        std.simd.u8x16.store(fill_v, mut vm, off + i)
+        i += 16u64
+    }
+    while i < n {
+        vm[off + i] = val
+        i += 1u64
+    }
+    len.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. SIMD guest memmove
+//
+// Copies `[src_ea, src_ea + len)` to `[dst_ea, dst_ea + len)` with 16-byte
+// vectors, selecting forward or backward direction for overlapping ranges and
+// handling the remaining bytes with scalar tails.  Returns bytes moved or -1
+// on OOB.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vm_memmove_simd(
+    mut vm: [u8],
+    dst_ea: u32,
+    src_ea: u32,
+    len: u32,
+) -> i32 {
+    let n = len.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if !vm_fast_range_ok(vm.len(), dst_ea, n) {
+        return -1i32
+    }
+    if !vm_fast_range_ok(vm.len(), src_ea, n) {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let dst = dst_ea.to_u64()
+    let src = src_ea.to_u64()
+    if dst > src && dst < src + n {
+        // Destination starts inside the source range: copy high-to-low.
+        let i: u64 = n
+        while i >= 16u64 {
+            i -= 16u64
+            let v = std.simd.u8x16.load(vm, src + i)
+            std.simd.u8x16.store(v, mut vm, dst + i)
+        }
+        while i > 0u64 {
+            i -= 1u64
+            vm[dst + i] = vm[src + i]
+        }
+    } else {
+        // Non-overlapping or dst < src: copy low-to-high.
+        let i: u64 = 0u64
+        while i + 16u64 <= n {
+            let v = std.simd.u8x16.load(vm, src + i)
+            std.simd.u8x16.store(v, mut vm, dst + i)
+            i += 16u64
+        }
+        while i < n {
+            vm[dst + i] = vm[src + i]
+            i += 1u64
+        }
+    }
+    len.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. SIMD guest memcmp
+//
+// Lexicographically compares unsigned bytes of `[a_ea, a_ea + len)` and
+// `[b_ea, b_ea + len)`.  Writes -1, 0, or 1 to `out_cmp[0]` and returns 0 on
+// success; returns -1 on OOB or if `out_cmp` has no slot.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vm_memcmp_simd(
+    vm: [u8],
+    a_ea: u32,
+    b_ea: u32,
+    len: u32,
+    mut out_cmp: [i32],
+) -> i32 {
+    let n = len.to_u64()
+    if out_cmp.len() < 1u64 {
+        return -1i32
+    }
+    if !vm_fast_range_ok(vm.len(), a_ea, n) {
+        return -1i32
+    }
+    if !vm_fast_range_ok(vm.len(), b_ea, n) {
+        return -1i32
+    }
+
+    let a_off = a_ea.to_u64()
+    let b_off = b_ea.to_u64()
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let va = std.simd.u8x16.load(vm, a_off + i)
+        let vb = std.simd.u8x16.load(vm, b_off + i)
+        let eq_mask = std.simd.boolx16.bitmask(va == vb)
+        if eq_mask != 0xFFFFu32 {
+            let lane = std.u32.trailing_zeros(eq_mask ^ 0xFFFFu32).to_u64()
+            let ab = vm[a_off + i + lane]
+            let bb = vm[b_off + i + lane]
+            out_cmp[0] = if ab < bb { -1i32 } else { 1i32 }
+            return 0i32
+        }
+        i += 16u64
+    }
+    while i < n {
+        let ab = vm[a_off + i]
+        let bb = vm[b_off + i]
+        if ab != bb {
+            out_cmp[0] = if ab < bb { -1i32 } else { 1i32 }
+            return 0i32
+        }
+        i += 1u64
+    }
+    out_cmp[0] = 0i32
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// 4. SIMD guest strlen
+//
+// Scans at most `max_len` bytes starting at `ea` for a NUL byte.  Returns the
+// offset of the first NUL, `max_len` when no NUL is present, or -1 on OOB.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vm_strlen_simd(vm: [u8], ea: u32, max_len: u32) -> i32 {
+    let n = max_len.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if !vm_fast_range_ok(vm.len(), ea, n) {
+        return -1i32
+    }
+
+    let off = ea.to_u64()
+    let zero16 = std.simd.u8x16.splat(0u8)
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v = std.simd.u8x16.load(vm, off + i)
+        let mask = std.simd.boolx16.bitmask(v == zero16)
+        if mask != 0u32 {
+            return (i + std.u32.trailing_zeros(mask).to_u64()).to_i32()
+        }
+        i += 16u64
+    }
+    while i < n {
+        if vm[off + i] == 0u8 {
+            return i.to_i32()
+        }
+        i += 1u64
+    }
+    max_len.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 5. Dirty-page bitmap scan
+//
+// Walks dirty bits in `[start_page, start_page + page_count)`, emitting dirty
+// page indices into `out_pages` in ascending order.  Uses `trailing_zeros` and
+// the `word & (word - 1)` bit-clear idiom so sparse words skip directly between
+// dirty pages.  Returns the number of pages emitted (capped at `max_out`) or
+// -1 when the bitmap/window/output bounds are invalid.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vm_dirty_page_scan(
+    dirty_bits: [u64],
+    start_page: u32,
+    page_count: u32,
+    mut out_pages: [u32],
+    max_out: u32,
+) -> i32 {
+    let cap = max_out.to_u64()
+    if cap > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if cap > out_pages.len() {
+        return -1i32
+    }
+
+    let start = start_page.to_u64()
+    let end = start + page_count.to_u64()
+    if end > 0x100000000u64 {
+        return -1i32
+    }
+    if end > dirty_bits.len() * 64u64 {
+        return -1i32
+    }
+    if page_count == 0u32 || max_out == 0u32 {
+        return 0i32
+    }
+
+    let first_word = start >> 6u64
+    let last_word = (end - 1u64) >> 6u64
+    let emitted: u64 = 0u64
+    let w = first_word
+    while w <= last_word {
+        if emitted >= cap {
+            break
+        }
+        let word_base = w << 6u64
+        let lo_off = if start > word_base { start - word_base } else { 0u64 }
+        let hi_off = if end < word_base + 64u64 { end - word_base } else { 64u64 }
+        let lo_mask = if lo_off == 0u64 {
+            0xFFFFFFFFFFFFFFFFu64
+        } else {
+            0xFFFFFFFFFFFFFFFFu64 << lo_off
+        }
+        let hi_mask = if hi_off >= 64u64 {
+            0xFFFFFFFFFFFFFFFFu64
+        } else {
+            (1u64 << hi_off) - 1u64
+        }
+        let bits = dirty_bits[w] & lo_mask & hi_mask
+        let pending = bits
+        while pending != 0u64 && emitted < cap {
+            let bit = std.u64.trailing_zeros(pending)
+            out_pages[emitted] = (word_base + bit).to_u32()
+            emitted += 1u64
+            pending = pending & (pending - 1u64)
+        }
+        w += 1u64
+    }
+    emitted.to_i32()
+}

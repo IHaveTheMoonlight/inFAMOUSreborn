@@ -1,0 +1,510 @@
+namespace ps3_vm
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for vm_fast_ops.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn vm_fast_t_fill_pattern(mut buf: [u8], base: u64, len: u64, seed: u32) {
+    let i: u64 = 0u64
+    while i < len {
+        buf[base + i] = ((seed + i.to_u32() * 29u32 + 11u32) & 0xFFu32).to_u8()
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn vm_fast_t_verify_memmove(size: u32, dst_ea: u32, src_ea: u32) -> bool {
+    let vm: [u8; 1024] = [0u8; 1024]
+    let exp: [u8; 1024] = [0u8; 1024]
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        let b = ((i * 29u64 + 11u64) & 0xFFu64).to_u8()
+        vm[i] = b
+        exp[i] = b
+        i += 1u64
+    }
+
+    let n = size.to_u64()
+    let dst = dst_ea.to_u64()
+    let src = src_ea.to_u64()
+    if dst > src && dst < src + n {
+        let j = n
+        while j > 0u64 {
+            j -= 1u64
+            exp[dst + j] = exp[src + j]
+        }
+    } else {
+        let j = 0u64
+        while j < n {
+            exp[dst + j] = exp[src + j]
+            j += 1u64
+        }
+    }
+
+    let rc = native_vm_memmove_simd(mut vm, dst_ea, src_ea, size)
+    if rc != size.to_i32() {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < 1024u64 {
+        if vm[k] != exp[k] {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn vm_fast_t_set_page_bit(mut bits: [u64], page: u32) {
+    let word = (page >> 6u32).to_u64()
+    let bit = (page & 63u32).to_u64()
+    bits[word] = bits[word] | (1u64 << bit)
+}
+
+// ----------------------------------------------------------------------------
+// 1. memset
+// ----------------------------------------------------------------------------
+
+test "vm_fast memset_simd sizes 0/1/15/16/63/64/257 and sentinels" {
+    let sizes: [u32; 7] = [0u32, 1u32, 15u32, 16u32, 63u32, 64u32, 257u32]
+    let offsets: [u32; 4] = [0u32, 1u32, 17u32, 31u32]
+    let si: u64 = 0u64
+    while si < 7u64 {
+        let size = sizes[si]
+        let oi: u64 = 0u64
+        while oi < 4u64 {
+            let base = offsets[oi]
+            let vm: [u8; 512] = [0xAAu8; 512]
+            let rc = native_vm_memset_simd(mut vm, base, 0x5Cu8, size)
+            assert rc == size.to_i32()
+            let start = base.to_u64()
+            let end = start + size.to_u64()
+            let j: u64 = 0u64
+            while j < 512u64 {
+                if j >= start && j < end {
+                    assert vm[j] == 0x5Cu8
+                } else {
+                    assert vm[j] == 0xAAu8
+                }
+                j += 1u64
+            }
+            oi += 1u64
+        }
+        si += 1u64
+    }
+
+    // Zero and 0xFF fill values over the unrolled 64-byte path.
+    let vmz: [u8; 64] = [0xFFu8; 64]
+    assert native_vm_memset_simd(mut vmz, 0u32, 0x00u8, 64u32) == 64i32
+    let k: u64 = 0u64
+    while k < 64u64 {
+        assert vmz[k] == 0u8
+        k += 1u64
+    }
+    assert native_vm_memset_simd(mut vmz, 0u32, 0xFFu8, 64u32) == 64i32
+    k = 0u64
+    while k < 64u64 {
+        assert vmz[k] == 0xFFu8
+        k += 1u64
+    }
+}
+
+test "vm_fast memset_simd OOB safety" {
+    let vm: [u8; 32] = [0x11u8; 32]
+    assert native_vm_memset_simd(mut vm, 31u32, 0x22u8, 2u32) == -1i32
+    assert vm[31] == 0x11u8
+    assert native_vm_memset_simd(mut vm, 33u32, 0x22u8, 0u32) == -1i32
+    assert native_vm_memset_simd(mut vm, 32u32, 0x22u8, 0u32) == 0i32
+    assert native_vm_memset_simd(mut vm, 0xFFFFFFFFu32, 0x22u8, 1u32) == -1i32
+    assert native_vm_memset_simd(mut vm, 0u32, 0x22u8, 0x80000000u32) == -1i32
+    assert vm[0] == 0x11u8
+}
+
+// ----------------------------------------------------------------------------
+// 2. memmove
+// ----------------------------------------------------------------------------
+
+test "vm_fast memmove_simd sizes and overlap directions" {
+    let sizes: [u32; 8] = [0u32, 1u32, 15u32, 16u32, 17u32, 63u32, 64u32, 257u32]
+    let si: u64 = 0u64
+    while si < 8u64 {
+        let size = sizes[si]
+        // Non-overlapping, both directions (unaligned).
+        assert vm_fast_t_verify_memmove(size, 5u32, 700u32)
+        assert vm_fast_t_verify_memmove(size, 700u32, 5u32)
+        // Overlapping dst < src (forward copy).
+        assert vm_fast_t_verify_memmove(size, 100u32, 103u32)
+        // Overlapping dst > src (backward copy).
+        assert vm_fast_t_verify_memmove(size, 103u32, 100u32)
+        // Identical source and destination.
+        assert vm_fast_t_verify_memmove(size, 200u32, 200u32)
+        si += 1u64
+    }
+}
+
+test "vm_fast memmove_simd explicit overlap patterns and OOB safety" {
+    // dst > src by 2 bytes: backward copy must preserve source bytes.
+    let vm: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        vm[i] = i.to_u8()
+        i += 1u64
+    }
+    assert native_vm_memmove_simd(mut vm, 2u32, 0u32, 8u32) == 8i32
+    assert vm[0] == 0u8
+    assert vm[1] == 1u8
+    assert vm[2] == 0u8
+    assert vm[9] == 7u8
+    assert vm[10] == 10u8
+
+    // dst < src by 2 bytes: forward copy must preserve source bytes.
+    let vm2: [u8; 16] = [0u8; 16]
+    i = 0u64
+    while i < 16u64 {
+        vm2[i] = i.to_u8()
+        i += 1u64
+    }
+    assert native_vm_memmove_simd(mut vm2, 0u32, 2u32, 8u32) == 8i32
+    assert vm2[0] == 2u8
+    assert vm2[7] == 9u8
+    assert vm2[8] == 8u8
+    assert vm2[15] == 15u8
+
+    let oob: [u8; 32] = [0x77u8; 32]
+    assert native_vm_memmove_simd(mut oob, 0u32, 16u32, 17u32) == -1i32
+    assert oob[0] == 0x77u8 && oob[31] == 0x77u8
+    assert native_vm_memmove_simd(mut oob, 16u32, 0u32, 17u32) == -1i32
+    assert native_vm_memmove_simd(mut oob, 33u32, 0u32, 0u32) == -1i32
+    assert native_vm_memmove_simd(mut oob, 0u32, 33u32, 0u32) == -1i32
+    assert native_vm_memmove_simd(mut oob, 32u32, 32u32, 0u32) == 0i32
+    assert native_vm_memmove_simd(mut oob, 0u32, 0u32, 0x80000000u32) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. memcmp
+// ----------------------------------------------------------------------------
+
+test "vm_fast memcmp_simd sizes and first/middle/last differences" {
+    let sizes: [u32; 7] = [0u32, 1u32, 15u32, 16u32, 63u32, 64u32, 257u32]
+    let si: u64 = 0u64
+    while si < 7u64 {
+        let size = sizes[si]
+        let vm: [u8; 1024] = [0u8; 1024]
+        let j: u64 = 0u64
+        while j < size.to_u64() {
+            let b = ((j.to_u32() * 37u32 + 3u32) & 0x7Fu32).to_u8()
+            vm[13u64 + j] = b
+            vm[500u64 + j] = b
+            j += 1u64
+        }
+        let out: [i32; 1] = [99i32]
+        assert native_vm_memcmp_simd(vm, 13u32, 500u32, size, mut out) == 0i32
+        assert out[0] == 0i32
+        si += 1u64
+    }
+
+    let positions: [u32; 7] = [0u32, 1u32, 15u32, 16u32, 128u32, 255u32, 256u32]
+    let pi: u64 = 0u64
+    while pi < 7u64 {
+        let pos = positions[pi]
+        let vm: [u8; 1024] = [0u8; 1024]
+        let j: u64 = 0u64
+        while j < 257u64 {
+            let b = ((j.to_u32() * 37u32 + 3u32) & 0x7Fu32).to_u8()
+            vm[13u64 + j] = b
+            vm[500u64 + j] = b
+            j += 1u64
+        }
+        let out: [i32; 1] = [0i32]
+        let at = pos.to_u64()
+        vm[500u64 + at] = vm[13u64 + at] + 1u8
+        assert native_vm_memcmp_simd(vm, 13u32, 500u32, 257u32, mut out) == 0i32
+        assert out[0] == -1i32
+        vm[500u64 + at] = vm[13u64 + at] - 1u8
+        assert native_vm_memcmp_simd(vm, 13u32, 500u32, 257u32, mut out) == 0i32
+        assert out[0] == 1i32
+        pi += 1u64
+    }
+
+    // First differing byte decides, even when later bytes differ the other way.
+    let vm: [u8; 256] = [0u8; 256]
+    let j: u64 = 0u64
+    while j < 64u64 {
+        vm[10u64 + j] = 5u8
+        vm[80u64 + j] = 5u8
+        j += 1u64
+    }
+    vm[20u64] = 5u8
+    vm[90u64] = 6u8
+    vm[30u64] = 200u8
+    vm[100u64] = 1u8
+    let out: [i32; 1] = [0i32]
+    assert native_vm_memcmp_simd(vm, 10u32, 80u32, 64u32, mut out) == 0i32
+    assert out[0] == -1i32
+    vm[20u64] = 7u8
+    vm[90u64] = 6u8
+    assert native_vm_memcmp_simd(vm, 10u32, 80u32, 64u32, mut out) == 0i32
+    assert out[0] == 1i32
+}
+
+test "vm_fast memcmp_simd OOB safety" {
+    let vm: [u8; 64] = [0u8; 64]
+    let out: [i32; 1] = [123i32]
+    assert native_vm_memcmp_simd(vm, 0u32, 32u32, 33u32, mut out) == -1i32
+    assert out[0] == 123i32
+    assert native_vm_memcmp_simd(vm, 32u32, 0u32, 33u32, mut out) == -1i32
+    assert native_vm_memcmp_simd(vm, 0u32, 0u32, 65u32, mut out) == -1i32
+    assert native_vm_memcmp_simd(vm, 65u32, 0u32, 0u32, mut out) == -1i32
+    let out0: [i32; 0] = []
+    assert native_vm_memcmp_simd(vm, 0u32, 0u32, 0u32, mut out0) == -1i32
+    assert native_vm_memcmp_simd(vm, 64u32, 64u32, 0u32, mut out) == 0i32
+    assert out[0] == 0i32
+}
+
+// ----------------------------------------------------------------------------
+// 4. strlen
+// ----------------------------------------------------------------------------
+
+test "vm_fast strlen_simd across 16-byte boundaries and max_len" {
+    let vm: [u8; 512] = [0x41u8; 512]
+    let base: u32 = 7u32
+    let positions: [u32; 12] = [
+        0u32, 1u32, 14u32, 15u32, 16u32, 17u32,
+        31u32, 32u32, 47u32, 48u32, 63u32, 64u32,
+    ]
+    let pi: u64 = 0u64
+    while pi < 12u64 {
+        let pos = positions[pi]
+        vm[base.to_u64() + pos.to_u64()] = 0u8
+        assert native_vm_strlen_simd(vm, base, 128u32) == pos.to_i32()
+        vm[base.to_u64() + pos.to_u64()] = 0x41u8
+        pi += 1u64
+    }
+
+    // NUL at offset 255 with max_len 256.
+    vm[base.to_u64() + 255u64] = 0u8
+    assert native_vm_strlen_simd(vm, base, 256u32) == 255i32
+    vm[base.to_u64() + 255u64] = 0x41u8
+
+    // max_len boundary: NUL just outside or inside the scan window.
+    vm[base.to_u64() + 15u64] = 0u8
+    assert native_vm_strlen_simd(vm, base, 15u32) == 15i32
+    assert native_vm_strlen_simd(vm, base, 16u32) == 15i32
+    vm[base.to_u64() + 15u64] = 0x41u8
+
+    vm[base.to_u64() + 16u64] = 0u8
+    assert native_vm_strlen_simd(vm, base, 16u32) == 16i32
+    assert native_vm_strlen_simd(vm, base, 17u32) == 16i32
+    vm[base.to_u64() + 16u64] = 0x41u8
+
+    // No NUL within max_len returns max_len.
+    assert native_vm_strlen_simd(vm, base, 257u32) == 257i32
+    assert native_vm_strlen_simd(vm, base, 0u32) == 0i32
+
+    vm[base.to_u64() + 256u64] = 0u8
+    assert native_vm_strlen_simd(vm, base, 257u32) == 256i32
+    vm[base.to_u64() + 256u64] = 0x41u8
+}
+
+test "vm_fast strlen_simd OOB safety" {
+    let vm: [u8; 512] = [0x41u8; 512]
+    vm[500u64] = 0u8
+    assert native_vm_strlen_simd(vm, 500u32, 13u32) == -1i32
+    assert native_vm_strlen_simd(vm, 500u32, 12u32) == 0i32
+    assert native_vm_strlen_simd(vm, 513u32, 0u32) == -1i32
+    assert native_vm_strlen_simd(vm, 512u32, 0u32) == 0i32
+    assert native_vm_strlen_simd(vm, 0u32, 0x80000000u32) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// 5. Dirty-page bitmap scan
+// ----------------------------------------------------------------------------
+
+test "vm_fast dirty_page_scan word boundaries and masking" {
+    let bits: [u64; 4] = [0u64; 4]
+    let pages: [u32; 10] = [
+        0u32, 1u32, 63u32, 64u32, 65u32,
+        127u32, 128u32, 130u32, 200u32, 255u32,
+    ]
+    let pi: u64 = 0u64
+    while pi < 10u64 {
+        vm_fast_t_set_page_bit(mut bits, pages[pi])
+        pi += 1u64
+    }
+
+    let out: [u32; 16] = [0xDEADu32; 16]
+    assert native_vm_dirty_page_scan(bits, 0u32, 256u32, mut out, 16u32) == 10i32
+    pi = 0u64
+    while pi < 10u64 {
+        assert out[pi] == pages[pi]
+        pi += 1u64
+    }
+    while pi < 16u64 {
+        assert out[pi] == 0xDEADu32
+        pi += 1u64
+    }
+
+    // Window spanning the word 0/1 boundary masks out earlier and later bits.
+    let out2: [u32; 8] = [0u32; 8]
+    assert native_vm_dirty_page_scan(bits, 60u32, 10u32, mut out2, 8u32) == 3i32
+    assert out2[0] == 63u32
+    assert out2[1] == 64u32
+    assert out2[2] == 65u32
+
+    let out3: [u32; 8] = [0u32; 8]
+    assert native_vm_dirty_page_scan(bits, 1u32, 127u32, mut out3, 8u32) == 5i32
+    assert out3[0] == 1u32
+    assert out3[1] == 63u32
+    assert out3[2] == 64u32
+    assert out3[3] == 65u32
+    assert out3[4] == 127u32
+
+    let out4: [u32; 8] = [0u32; 8]
+    assert native_vm_dirty_page_scan(bits, 64u32, 64u32, mut out4, 8u32) == 3i32
+    assert out4[0] == 64u32
+    assert out4[1] == 65u32
+    assert out4[2] == 127u32
+
+    assert native_vm_dirty_page_scan(bits, 128u32, 2u32, mut out4, 8u32) == 1i32
+    assert out4[0] == 128u32
+
+    // Single-word bitmap with lowest and highest bits set.
+    let edge_bits: [u64; 1] = [0x8000000000000001u64]
+    let edge_out: [u32; 4] = [0u32; 4]
+    assert native_vm_dirty_page_scan(edge_bits, 0u32, 64u32, mut edge_out, 4u32) == 2i32
+    assert edge_out[0] == 0u32
+    assert edge_out[1] == 63u32
+
+    // Sparse word containing no dirty bits emits nothing.
+    let zero_bits: [u64; 2] = [0u64; 2]
+    let zero_out: [u32; 4] = [99u32; 4]
+    assert native_vm_dirty_page_scan(zero_bits, 10u32, 20u32, mut zero_out, 4u32) == 0i32
+    assert zero_out[0] == 99u32
+    assert native_vm_dirty_page_scan(zero_bits, 0u32, 0u32, mut zero_out, 4u32) == 0i32
+}
+
+test "vm_fast dirty_page_scan cap and OOB safety" {
+    let dense: [u64; 2] = [0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64]
+    let out: [u32; 8] = [0xDEADu32; 8]
+    assert native_vm_dirty_page_scan(dense, 0u32, 128u32, mut out, 5u32) == 5i32
+    assert out[0] == 0u32
+    assert out[1] == 1u32
+    assert out[2] == 2u32
+    assert out[3] == 3u32
+    assert out[4] == 4u32
+    assert out[5] == 0xDEADu32
+
+    // Mid-word start and partial-word end on a fully set bitmap.
+    let mid_out: [u32; 4] = [0u32; 4]
+    assert native_vm_dirty_page_scan(dense, 70u32, 5u32, mut mid_out, 4u32) == 4i32
+    assert mid_out[0] == 70u32
+    assert mid_out[1] == 71u32
+    assert mid_out[2] == 72u32
+    assert mid_out[3] == 73u32
+
+    let head_out: [u32; 4] = [0u32; 4]
+    assert native_vm_dirty_page_scan(dense, 0u32, 3u32, mut head_out, 4u32) == 3i32
+    assert head_out[0] == 0u32
+    assert head_out[1] == 1u32
+    assert head_out[2] == 2u32
+
+    let zero_out: [u32; 4] = [77u32; 4]
+    assert native_vm_dirty_page_scan(dense, 0u32, 128u32, mut zero_out, 0u32) == 0i32
+    assert zero_out[0] == 77u32
+
+    let oob_out: [u32; 4] = [55u32; 4]
+    assert native_vm_dirty_page_scan(dense, 100u32, 29u32, mut oob_out, 4u32) == -1i32
+    assert native_vm_dirty_page_scan(dense, 0u32, 129u32, mut oob_out, 4u32) == -1i32
+    assert native_vm_dirty_page_scan(dense, 200u32, 0u32, mut oob_out, 4u32) == -1i32
+    assert native_vm_dirty_page_scan(dense, 0u32, 128u32, mut oob_out, 5u32) == -1i32
+    assert native_vm_dirty_page_scan(dense, 0xFFFFFFFFu32, 2u32, mut oob_out, 4u32) == -1i32
+    assert oob_out[0] == 55u32
+
+    let empty_out: [u32; 0] = []
+    assert native_vm_dirty_page_scan(dense, 0u32, 128u32, mut empty_out, 1u32) == -1i32
+    assert native_vm_dirty_page_scan(dense, 0u32, 128u32, mut empty_out, 0u32) == 0i32
+
+    let empty_bits: [u64; 0] = []
+    assert native_vm_dirty_page_scan(empty_bits, 0u32, 0u32, mut oob_out, 4u32) == 0i32
+    assert native_vm_dirty_page_scan(empty_bits, 0u32, 1u32, mut oob_out, 4u32) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn vm_fast_t_zero_alloc_memset(mut vm: [u8], ea: u32, val: u8, len: u32) -> i32 {
+    native_vm_memset_simd(mut vm, ea, val, len)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vm_fast_t_zero_alloc_memmove(
+    mut vm: [u8],
+    dst_ea: u32,
+    src_ea: u32,
+    len: u32,
+) -> i32 {
+    native_vm_memmove_simd(mut vm, dst_ea, src_ea, len)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vm_fast_t_zero_alloc_memcmp(
+    vm: [u8],
+    a_ea: u32,
+    b_ea: u32,
+    len: u32,
+    mut out_cmp: [i32],
+) -> i32 {
+    native_vm_memcmp_simd(vm, a_ea, b_ea, len, mut out_cmp)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vm_fast_t_zero_alloc_strlen(vm: [u8], ea: u32, max_len: u32) -> i32 {
+    native_vm_strlen_simd(vm, ea, max_len)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vm_fast_t_zero_alloc_dirty_scan(
+    dirty_bits: [u64],
+    start_page: u32,
+    page_count: u32,
+    mut out_pages: [u32],
+    max_out: u32,
+) -> i32 {
+    native_vm_dirty_page_scan(dirty_bits, start_page, page_count, mut out_pages, max_out)
+}
+
+test "vm_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let vm: [u8; 512] = [0x11u8; 512]
+    assert vm_fast_t_zero_alloc_memset(mut vm, 16u32, 0x00u8, 257u32) == 257i32
+    assert vm[15] == 0x11u8
+    assert vm[16] == 0u8
+    assert vm[272] == 0u8
+    assert vm[273] == 0x11u8
+
+    assert vm_fast_t_zero_alloc_strlen(vm, 16u32, 300u32) == 0i32
+    let k: u64 = 0u64
+    while k < 40u64 {
+        vm[100u64 + k] = 0x41u8
+        k += 1u64
+    }
+    assert vm_fast_t_zero_alloc_strlen(vm, 100u32, 300u32) == 40i32
+
+    assert vm_fast_t_zero_alloc_memmove(mut vm, 0u32, 16u32, 257u32) == 257i32
+    let out_cmp: [i32; 1] = [9i32]
+    assert vm_fast_t_zero_alloc_memcmp(vm, 0u32, 0u32, 257u32, mut out_cmp) == 0i32
+    assert out_cmp[0] == 0i32
+
+    let bits: [u64; 2] = [0x3u64, 0x1u64]
+    let pages: [u32; 4] = [0u32; 4]
+    assert vm_fast_t_zero_alloc_dirty_scan(bits, 0u32, 128u32, mut pages, 4u32) == 3i32
+    assert pages[0] == 0u32
+    assert pages[1] == 1u32
+    assert pages[2] == 64u32
+}

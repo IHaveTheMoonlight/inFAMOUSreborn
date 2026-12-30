@@ -1,0 +1,410 @@
+namespace ps3_hle_spurs
+
+// ============================================================================
+// Unit, edge-case and zero-allocation budget tests for
+// spurs_dag_barrier_fast.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn dag_t_zero_alloc_complete(
+    job_id: u32,
+    num_jobs: u32,
+    edge_offs: [u32],
+    edge_targets: [u32],
+    mut in_degree: [u16],
+    mut out_ready: [u32],
+    max_ready: u32,
+) -> i32 {
+    native_spurs_dag_complete_job(
+        job_id,
+        num_jobs,
+        edge_offs,
+        edge_targets,
+        mut in_degree,
+        mut out_ready,
+        max_ready,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dag_t_zero_alloc_barrier(
+    mut state2: [u32],
+    spu_bit: u32,
+    expected_mask: u32,
+) -> i32 {
+    native_spurs_barrier_arrive(mut state2, spu_bit, expected_mask)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dag_t_zero_alloc_pm_select(pending_mask: u32, enabled_mask: u32) -> i32 {
+    native_spurs_pm_select_event(pending_mask, enabled_mask)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: Job-DAG completion / ready-queue stepper
+// ----------------------------------------------------------------------------
+
+test "spurs_dag_barrier diamond dag completion ready queue and capacity" {
+    // Diamond DAG: 0 -> {1, 2} -> 3.
+    // CSR: 0:{1,2}, 1:{3}, 2:{3}, 3:{}.
+    let edge_offs: [u32; 5] = [0u32, 2u32, 3u32, 4u32, 4u32]
+    let edge_targets: [u32; 4] = [1u32, 2u32, 3u32, 3u32]
+    let in_degree: [u16; 4] = [0u16, 1u16, 1u16, 2u16]
+    let out_ready: [u32; 4] = [0xDEADBEEFu32; 4]
+
+    // Completing 0 unlocks 1 and 2 in adjacency order.
+    assert native_spurs_dag_complete_job(
+        0u32,
+        4u32,
+        edge_offs,
+        edge_targets,
+        mut in_degree,
+        mut out_ready,
+        4u32,
+    ) == 2i32
+    assert in_degree[0] == 0u16
+    assert in_degree[1] == 0u16
+    assert in_degree[2] == 0u16
+    assert in_degree[3] == 2u16
+    assert out_ready[0] == 1u32
+    assert out_ready[1] == 2u32
+    assert out_ready[2] == 0xDEADBEEFu32
+    assert out_ready[3] == 0xDEADBEEFu32
+
+    // Completing 1 decrements 3 to 1: nothing newly ready.
+    out_ready[0] = 0xDEADBEEFu32
+    out_ready[1] = 0xDEADBEEFu32
+    assert native_spurs_dag_complete_job(
+        1u32,
+        4u32,
+        edge_offs,
+        edge_targets,
+        mut in_degree,
+        mut out_ready,
+        4u32,
+    ) == 0i32
+    assert in_degree[3] == 1u16
+    assert out_ready[0] == 0xDEADBEEFu32
+    assert out_ready[1] == 0xDEADBEEFu32
+
+    // Completing 2 unlocks 3.
+    assert native_spurs_dag_complete_job(
+        2u32,
+        4u32,
+        edge_offs,
+        edge_targets,
+        mut in_degree,
+        mut out_ready,
+        4u32,
+    ) == 1i32
+    assert in_degree[3] == 0u16
+    assert out_ready[0] == 3u32
+    assert out_ready[1] == 0xDEADBEEFu32
+
+    // Completing the sink 3 has no dependents.
+    assert native_spurs_dag_complete_job(
+        3u32,
+        4u32,
+        edge_offs,
+        edge_targets,
+        mut in_degree,
+        mut out_ready,
+        4u32,
+    ) == 0i32
+
+    // Capacity overflow returns -2 before mutating in_degree or out_ready.
+    let cap_degree: [u16; 4] = [0u16, 1u16, 1u16, 2u16]
+    let cap_ready: [u32; 1] = [0xCAFEBABEu32; 1]
+    assert native_spurs_dag_complete_job(
+        0u32,
+        4u32,
+        edge_offs,
+        edge_targets,
+        mut cap_degree,
+        mut cap_ready,
+        1u32,
+    ) == -2i32
+    assert cap_degree[0] == 0u16
+    assert cap_degree[1] == 1u16
+    assert cap_degree[2] == 1u16
+    assert cap_degree[3] == 2u16
+    assert cap_ready[0] == 0xCAFEBABEu32
+
+    // max_ready == 0 also overflows before mutation.
+    let zero_degree: [u16; 4] = [0u16, 1u16, 1u16, 2u16]
+    let zero_ready: [u32; 1] = [0x12345678u32; 1]
+    assert native_spurs_dag_complete_job(
+        0u32,
+        4u32,
+        edge_offs,
+        edge_targets,
+        mut zero_degree,
+        mut zero_ready,
+        0u32,
+    ) == -2i32
+    assert zero_degree[1] == 1u16
+    assert zero_degree[2] == 1u16
+    assert zero_degree[3] == 2u16
+    assert zero_ready[0] == 0x12345678u32
+
+    // Duplicate edges to one dependent are applied in sequence; the dependent
+    // becomes ready exactly once, so capacity 1 is sufficient.
+    let dup_offs: [u32; 3] = [0u32, 2u32, 2u32]
+    let dup_targets: [u32; 2] = [1u32, 1u32]
+    let dup_degree: [u16; 2] = [0u16, 2u16]
+    let dup_ready: [u32; 1] = [0xAAAAAAAAu32; 1]
+    assert native_spurs_dag_complete_job(
+        0u32,
+        2u32,
+        dup_offs,
+        dup_targets,
+        mut dup_degree,
+        mut dup_ready,
+        1u32,
+    ) == 1i32
+    assert dup_degree[1] == 0u16
+    assert dup_ready[0] == 1u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: SPU barrier bitmask arrive / release
+// ----------------------------------------------------------------------------
+
+test "spurs_dag_barrier six spu barrier out of order release reuse and validation" {
+    // Six-SPU barrier: expected mask covers SPUs 0..5.
+    let state: [u32; 2] = [0u32, 0u32]
+    let expected: u32 = 0x3Fu32
+
+    // Arrive out of order: 5, 2, 0, 4, 1 all wait.
+    assert native_spurs_barrier_arrive(mut state, 5u32, expected) == 0i32
+    assert state[0] == 0x20u32
+    assert state[1] == 0u32
+    assert native_spurs_barrier_arrive(mut state, 2u32, expected) == 0i32
+    assert state[0] == 0x24u32
+    assert state[1] == 0u32
+    assert native_spurs_barrier_arrive(mut state, 0u32, expected) == 0i32
+    assert state[0] == 0x25u32
+    assert state[1] == 0u32
+    assert native_spurs_barrier_arrive(mut state, 4u32, expected) == 0i32
+    assert state[0] == 0x35u32
+    assert state[1] == 0u32
+    assert native_spurs_barrier_arrive(mut state, 1u32, expected) == 0i32
+    assert state[0] == 0x37u32
+    assert state[1] == 0u32
+
+    // Final SPU 3 releases: mask reset, generation incremented.
+    assert native_spurs_barrier_arrive(mut state, 3u32, expected) == 1i32
+    assert state[0] == 0u32
+    assert state[1] == 1u32
+
+    // Second epoch reuses the same state and releases again.
+    assert native_spurs_barrier_arrive(mut state, 0u32, expected) == 0i32
+    assert native_spurs_barrier_arrive(mut state, 3u32, expected) == 0i32
+    assert native_spurs_barrier_arrive(mut state, 1u32, expected) == 0i32
+    assert native_spurs_barrier_arrive(mut state, 5u32, expected) == 0i32
+    assert native_spurs_barrier_arrive(mut state, 4u32, expected) == 0i32
+    assert native_spurs_barrier_arrive(mut state, 2u32, expected) == 1i32
+    assert state[0] == 0u32
+    assert state[1] == 2u32
+
+    // Generation wraps from 0xFFFFFFFF to 0 on release.
+    let wrap_state: [u32; 2] = [0u32, 0xFFFFFFFFu32]
+    assert native_spurs_barrier_arrive(mut wrap_state, 0u32, 0x00000001u32) == 1i32
+    assert wrap_state[0] == 0u32
+    assert wrap_state[1] == 0u32
+
+    // High bit (SPU 31) is valid when expected.
+    let high_state: [u32; 2] = [0u32, 7u32]
+    assert native_spurs_barrier_arrive(mut high_state, 31u32, 0x80000000u32) == 1i32
+    assert high_state[0] == 0u32
+    assert high_state[1] == 8u32
+
+    // Invalid state slice length, zero mask, out-of-range bit and unexpected
+    // bit all return -1 without modifying state.
+    let short_state: [u32; 1] = [0x12345678u32; 1]
+    assert native_spurs_barrier_arrive(mut short_state, 0u32, expected) == -1i32
+    assert short_state[0] == 0x12345678u32
+
+    let keep_state: [u32; 2] = [0x00000015u32, 9u32]
+    assert native_spurs_barrier_arrive(mut keep_state, 0u32, 0u32) == -1i32
+    assert keep_state[0] == 0x00000015u32
+    assert keep_state[1] == 9u32
+    assert native_spurs_barrier_arrive(mut keep_state, 32u32, expected) == -1i32
+    assert keep_state[0] == 0x00000015u32
+    assert keep_state[1] == 9u32
+    assert native_spurs_barrier_arrive(mut keep_state, 6u32, expected) == -1i32
+    assert keep_state[0] == 0x00000015u32
+    assert keep_state[1] == 9u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: Policy Module event selector
+// ----------------------------------------------------------------------------
+
+test "spurs_dag_barrier pm event selection priority and empty" {
+    // Lowest-index active bit wins.
+    assert native_spurs_pm_select_event(0xFFFFFFFFu32, 0xFFFFFFFFu32) == 0i32
+    assert native_spurs_pm_select_event(0x0000000Au32, 0x0000000Au32) == 1i32
+    assert native_spurs_pm_select_event(0x00000006u32, 0x00000004u32) == 2i32
+    assert native_spurs_pm_select_event(0x000000F0u32, 0x00000040u32) == 6i32
+    assert native_spurs_pm_select_event(0x80000000u32, 0x80000000u32) == 31i32
+    assert native_spurs_pm_select_event(0x80000001u32, 0x80000001u32) == 0i32
+
+    // Pending outside enabled and enabled outside pending are ignored.
+    assert native_spurs_pm_select_event(0x00000001u32, 0x80000001u32) == 0i32
+    assert native_spurs_pm_select_event(0x80000000u32, 0x00000001u32) == -2i32
+
+    // No active pending+enabled event returns -2.
+    assert native_spurs_pm_select_event(0u32, 0xFFFFFFFFu32) == -2i32
+    assert native_spurs_pm_select_event(0xFFFFFFFFu32, 0u32) == -2i32
+    assert native_spurs_pm_select_event(0x000000F0u32, 0x00000F00u32) == -2i32
+}
+
+// ----------------------------------------------------------------------------
+// OOB / invalid input validation
+// ----------------------------------------------------------------------------
+
+test "spurs_dag_barrier oob and invalid inputs" {
+    let edge_offs: [u32; 5] = [0u32, 2u32, 3u32, 4u32, 4u32]
+    let edge_targets: [u32; 4] = [1u32, 2u32, 3u32, 3u32]
+    let keep_degree: [u16; 4] = [7u16, 8u16, 9u16, 10u16]
+    let keep_ready: [u32; 4] = [0x11111111u32; 4]
+
+    // job_id >= num_jobs and num_jobs == 0.
+    assert native_spurs_dag_complete_job(
+        4u32,
+        4u32,
+        edge_offs,
+        edge_targets,
+        mut keep_degree,
+        mut keep_ready,
+        4u32,
+    ) == -1i32
+    assert native_spurs_dag_complete_job(
+        0u32,
+        0u32,
+        edge_offs,
+        edge_targets,
+        mut keep_degree,
+        mut keep_ready,
+        4u32,
+    ) == -1i32
+
+    // edge_offs shorter than num_jobs + 1.
+    let short_offs: [u32; 4] = [0u32, 2u32, 3u32, 4u32]
+    assert native_spurs_dag_complete_job(
+        0u32,
+        4u32,
+        short_offs,
+        edge_targets,
+        mut keep_degree,
+        mut keep_ready,
+        4u32,
+    ) == -1i32
+
+    // start > end.
+    let bad_offs: [u32; 5] = [0u32, 2u32, 1u32, 1u32, 1u32]
+    assert native_spurs_dag_complete_job(
+        1u32,
+        4u32,
+        bad_offs,
+        edge_targets,
+        mut keep_degree,
+        mut keep_ready,
+        4u32,
+    ) == -1i32
+
+    // end > edge_targets.len().
+    let long_offs: [u32; 5] = [0u32, 5u32, 5u32, 5u32, 5u32]
+    assert native_spurs_dag_complete_job(
+        0u32,
+        4u32,
+        long_offs,
+        edge_targets,
+        mut keep_degree,
+        mut keep_ready,
+        4u32,
+    ) == -1i32
+
+    // Target id >= num_jobs.
+    let bad_targets: [u32; 4] = [1u32, 9u32, 3u32, 3u32]
+    assert native_spurs_dag_complete_job(
+        0u32,
+        4u32,
+        edge_offs,
+        bad_targets,
+        mut keep_degree,
+        mut keep_ready,
+        4u32,
+    ) == -1i32
+
+    // in_degree shorter than num_jobs.
+    let short_degree: [u16; 3] = [0u16, 1u16, 1u16]
+    assert native_spurs_dag_complete_job(
+        0u32,
+        4u32,
+        edge_offs,
+        edge_targets,
+        mut short_degree,
+        mut keep_ready,
+        4u32,
+    ) == -1i32
+
+    // out_ready shorter than max_ready.
+    let short_ready: [u32; 1] = [0x22222222u32; 1]
+    assert native_spurs_dag_complete_job(
+        0u32,
+        4u32,
+        edge_offs,
+        edge_targets,
+        mut keep_degree,
+        mut short_ready,
+        2u32,
+    ) == -1i32
+
+    // None of the invalid calls modified in_degree or out_ready.
+    assert keep_degree[0] == 7u16
+    assert keep_degree[1] == 8u16
+    assert keep_degree[2] == 9u16
+    assert keep_degree[3] == 10u16
+    assert keep_ready[0] == 0x11111111u32
+    assert keep_ready[1] == 0x11111111u32
+    assert keep_ready[2] == 0x11111111u32
+    assert keep_ready[3] == 0x11111111u32
+    assert short_ready[0] == 0x22222222u32
+}
+
+// ----------------------------------------------------------------------------
+// Zero heap allocation budget test
+// ----------------------------------------------------------------------------
+
+test "spurs_dag_barrier kernels run under budget max_heap_allocs 0" {
+    let edge_offs: [u32; 5] = [0u32, 2u32, 3u32, 4u32, 4u32]
+    let edge_targets: [u32; 4] = [1u32, 2u32, 3u32, 3u32]
+    let in_degree: [u16; 4] = [0u16, 1u16, 1u16, 2u16]
+    let out_ready: [u32; 4] = [0u32; 4]
+
+    // Diamond DAG completion under budget.
+    assert dag_t_zero_alloc_complete(
+        0u32,
+        4u32,
+        edge_offs,
+        edge_targets,
+        mut in_degree,
+        mut out_ready,
+        4u32,
+    ) == 2i32
+    assert out_ready[0] == 1u32
+    assert out_ready[1] == 2u32
+
+    // Barrier arrive/release under budget.
+    let state: [u32; 2] = [0u32, 0u32]
+    assert dag_t_zero_alloc_barrier(mut state, 0u32, 0x00000003u32) == 0i32
+    assert dag_t_zero_alloc_barrier(mut state, 1u32, 0x00000003u32) == 1i32
+    assert state[0] == 0u32
+    assert state[1] == 1u32
+
+    // Policy Module event selection under budget.
+    assert dag_t_zero_alloc_pm_select(0x00000030u32, 0x00000010u32) == 4i32
+    assert dag_t_zero_alloc_pm_select(0x00000001u32, 0x00000002u32) == -2i32
+}

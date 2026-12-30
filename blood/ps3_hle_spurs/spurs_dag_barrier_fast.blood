@@ -1,0 +1,187 @@
+// Kernel: portable zero-allocation CellSpurs job-DAG completion/ready-queue
+// stepper, SPU barrier bitmask and Policy Module event selector kernels.
+// Reference: blood/ps3_hle_spurs/spurs_core.blood (CellSpurs job DAG,
+//            barrier and Policy Module event layouts).
+// Test: blood/ps3_hle_spurs/spurs_dag_barrier_fast_tests.blood
+namespace ps3_hle_spurs
+
+// ============================================================================
+// Portable CellSpurs DAG / barrier / Policy Module kernels (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation kernels over plain scalar words.
+// No architecture-specific intrinsics, SIMD or host-endianness assumptions
+// are used.
+//
+// Return values:
+//   DAG completion : newly ready count >= 0, -2 capacity overflow,
+//                    -1 invalid/OOB
+//   barrier arrive : 1 released (mask reset, generation incremented),
+//                    0 waiting, -1 invalid/OOB
+//   PM event select: 0..31 selected event, -2 none pending+enabled
+// ============================================================================
+
+priv const SPURS_DAG_FAST_MAX_SPUS: u32 = 32u32
+
+// ----------------------------------------------------------------------------
+// 1. Job-DAG completion / ready-queue stepper
+//
+// `edge_offs` / `edge_targets` form a CSR adjacency list. The dependents of
+// `job_id` are `edge_targets[edge_offs[job_id] .. edge_offs[job_id + 1]]`.
+//
+// Validates upfront that `job_id < num_jobs`, `edge_offs.len() >= num_jobs + 1`,
+// `start <= end <= edge_targets.len()`, every target id is `< num_jobs`,
+// `in_degree.len() >= num_jobs` and `out_ready.len() >= max_ready`. Returns -1
+// on any invalid/OOB input without modifying outputs.
+//
+// Each dependent whose `in_degree` is non-zero is decremented. Dependents
+// whose counter reaches zero are appended to `out_ready` in adjacency order.
+// If more jobs become ready than `max_ready`, returns -2 before mutating
+// `in_degree` or `out_ready`. Otherwise returns the number of newly ready
+// jobs (>= 0).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spurs_dag_complete_job(
+    job_id: u32,
+    num_jobs: u32,
+    edge_offs: [u32],
+    edge_targets: [u32],
+    mut in_degree: [u16],
+    mut out_ready: [u32],
+    max_ready: u32,
+) -> i32 {
+    if job_id >= num_jobs {
+        return -1i32
+    }
+    if edge_offs.len() < num_jobs.to_u64() + 1u64 {
+        return -1i32
+    }
+    let start = edge_offs[job_id.to_u64()]
+    let end = edge_offs[job_id.to_u64() + 1u64]
+    if start > end || end.to_u64() > edge_targets.len() {
+        return -1i32
+    }
+    if in_degree.len() < num_jobs.to_u64() {
+        return -1i32
+    }
+    if out_ready.len() < max_ready.to_u64() {
+        return -1i32
+    }
+
+    let end_idx = end.to_u64()
+
+    // Validate every target id before touching any state.
+    let v: u64 = start.to_u64()
+    while v < end_idx {
+        if edge_targets[v] >= num_jobs {
+            return -1i32
+        }
+        v += 1u64
+    }
+
+    // Count newly ready jobs without mutating. Duplicate edges to the same
+    // dependent are accounted for by counting earlier occurrences.
+    let ready_count: u32 = 0u32
+    let i1: u64 = start.to_u64()
+    while i1 < end_idx {
+        let dep = edge_targets[i1]
+        let degree = in_degree[dep.to_u64()].to_u32()
+        if degree > 0u32 {
+            let prior: u32 = 0u32
+            let j: u64 = start.to_u64()
+            while j < i1 {
+                if edge_targets[j] == dep {
+                    prior += 1u32
+                }
+                j += 1u64
+            }
+            if prior < degree && degree == prior + 1u32 {
+                ready_count += 1u32
+            }
+        }
+        i1 += 1u64
+    }
+    if ready_count > max_ready {
+        return -2i32
+    }
+
+    // Capacity is sufficient: apply decrements and fill the ready queue.
+    let ready_count2: u32 = 0u32
+    let i2: u64 = start.to_u64()
+    while i2 < end_idx {
+        let dep = edge_targets[i2]
+        let idx = dep.to_u64()
+        let cur = in_degree[idx]
+        if cur > 0u16 {
+            let next_deg = cur - 1u16
+            in_degree[idx] = next_deg
+            if next_deg == 0u16 {
+                out_ready[ready_count2.to_u64()] = dep
+                ready_count2 += 1u32
+            }
+        }
+        i2 += 1u64
+    }
+    ready_count2.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. SPU barrier arrive
+//
+// `state2` is `[arrived_mask, generation]`. Validates `state2.len() >= 2`,
+// `expected_mask != 0`, `spu_bit < 32` and that `spu_bit` is present in
+// `expected_mask`; returns -1 with `state2` untouched on invalid input.
+//
+// Sets `spu_bit` in `arrived_mask`. When all bits of `expected_mask` have
+// arrived, resets `arrived_mask` to 0, increments `generation` (wrapping u32)
+// and returns 1. Otherwise stores the updated mask and returns 0.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spurs_barrier_arrive(
+    mut state2: [u32],
+    spu_bit: u32,
+    expected_mask: u32,
+) -> i32 {
+    if state2.len() < 2u64 {
+        return -1i32
+    }
+    if expected_mask == 0u32 {
+        return -1i32
+    }
+    if spu_bit >= SPURS_DAG_FAST_MAX_SPUS {
+        return -1i32
+    }
+    if ((expected_mask >> spu_bit) & 1u32) == 0u32 {
+        return -1i32
+    }
+
+    let arrived = state2[0] | (1u32 << spu_bit)
+    if (arrived & expected_mask) == expected_mask {
+        state2[0] = 0u32
+        state2[1] = state2[1].wrapping_add(1u32)
+        return 1i32
+    }
+    state2[0] = arrived
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Policy Module event selector
+//
+// Selects the lowest-index pending event that is also enabled:
+// `active = pending_mask & enabled_mask`. Returns the lowest set bit index
+// (0..31), or -2 when no pending event is enabled.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spurs_pm_select_event(pending_mask: u32, enabled_mask: u32) -> i32 {
+    let active = pending_mask & enabled_mask
+    if active == 0u32 {
+        return -2i32
+    }
+    std.u32.trailing_zeros(active).to_i32()
+}

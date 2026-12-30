@@ -30,6 +30,14 @@
 #define SPU_PM_TLS _Thread_local
 #endif
 #endif
+/* Force-inline tiny hot policy predicates whose cold init lives out of line. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define SPURS_ALWAYS_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define SPURS_ALWAYS_INLINE inline __attribute__((always_inline))
+#else
+#define SPURS_ALWAYS_INLINE inline
+#endif
 
 /* Bridge the real (BE) taskset EA + selected taskId from CreateTask to the image-22
  * SPU dispatch (spu_workload.c), so spurs_pm_build_context can build the leaf's
@@ -645,13 +653,20 @@ static void spurs_wkl_map_init(void)
 /* v97f: PS3_AB phase 1 = "v97f features off" (also used by the lane-chain switch). On builds
  * without the PS3_AB thread (Linux), V97_AB_TOGGLE_SEC=<n> flips it every n seconds for testing. */
 extern volatile int g_ab_mask;
-static int v97_ab_off(void)
+#ifndef _WIN32
+static volatile int s_v97_ab_tog = -1;
+static int v97_ab_toggle_eval(void)
+{
+    int t = __atomic_load_n(&s_v97_ab_tog, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(t < 0, 0)) { const char* e = getenv("V97_AB_TOGGLE_SEC"); t = e ? atoi(e) : 0; if (t < 0) t = 0; __atomic_store_n(&s_v97_ab_tog, t, __ATOMIC_RELEASE); }
+    if (t) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int)((ts.tv_sec / t) & 1); }
+    return g_ab_mask == 1;
+}
+#endif
+static SPURS_ALWAYS_INLINE int v97_ab_off(void)
 {
 #ifndef _WIN32
-    static int s_tog = -1;
-    int t = __atomic_load_n(&s_tog, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(t < 0, 0)) { const char* e = getenv("V97_AB_TOGGLE_SEC"); t = e ? atoi(e) : 0; if (t < 0) t = 0; __atomic_store_n(&s_tog, t, __ATOMIC_RELEASE); }
-    if (t) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int)((ts.tv_sec / t) & 1); }
+    if (__builtin_expect(s_v97_ab_tog != 0, 0)) return v97_ab_toggle_eval();
 #endif
     return g_ab_mask == 1;
 }
@@ -730,16 +745,18 @@ enum { WKL_ST_NONE = 0, WKL_ST_PREPARING = 1, WKL_ST_RUNNABLE = 2, WKL_ST_SHUTTI
 #define SPURS_PM_ERR_NULL  0x80410811u
 static long long tw_now_us(void);
 extern volatile long long g_spurs_tw_open_us;
-static int spurs_wkl_lifecycle_on(void)
+static int s_wkl_lifecycle_on = -1;
+static void spurs_wkl_lifecycle_init(void)
 {
-    static int on = -1;
-    if (on < 0) {
-        const char* e = getenv("SPURS_WKL_LIFECYCLE"); int v = (e && *e == '0') ? 0 : 1;
-        fprintf(stderr, "[WKL] v102 SPURS_WKL_LIFECYCLE=%d (%s)\n", v,
-                v ? "real Shutdown/Wait/Remove state machine, in-flight quanta finish first" : "v101: Shutdown/Wait no-ops");
-        on = v;
-    }
-    return on;
+    const char* e = getenv("SPURS_WKL_LIFECYCLE"); int v = (e && *e == '0') ? 0 : 1;
+    fprintf(stderr, "[WKL] v102 SPURS_WKL_LIFECYCLE=%d (%s)\n", v,
+            v ? "real Shutdown/Wait/Remove state machine, in-flight quanta finish first" : "v101: Shutdown/Wait no-ops");
+    s_wkl_lifecycle_on = v;
+}
+static SPURS_ALWAYS_INLINE int spurs_wkl_lifecycle_on(void)
+{
+    if (__builtin_expect(s_wkl_lifecycle_on < 0, 0)) spurs_wkl_lifecycle_init();
+    return s_wkl_lifecycle_on;
 }
 static int spurs_wkl_add_fresh_on(void)
 {
@@ -1153,15 +1170,20 @@ s32 cellSpursGetNumSpuThread(const CellSpurs* spurs, u32* nThreads)
 /* v203 SPURS_GUEST_MAXCONT=<wid>:<n>[,...] (experiment, default none): the maxContention the GUEST sees for these
  * workloads (SPURS instance bytes MAXCONT/CURCONT), e.g. 2:5 for BatchJobList. Host dispatch is unchanged (the
  * parallel lane sweep runs all of the instance's lanes anyway); only what the game's own job code reads changes. */
-static int spurs_guest_maxcont(u32 wid)
+static int s_gmc_init = 0;
+static u8 s_gmc_v[CELL_SPURS_MAX_WORKLOAD];
+static void spurs_guest_maxcont_init(void)
 {
-    static int init = 0; static u8 v[CELL_SPURS_MAX_WORKLOAD];
-    if (!init) { init = 1; const char* e = getenv("SPURS_GUEST_MAXCONT");
-        while (e && *e) { int w = atoi(e); const char* c = strchr(e, ':'); if (!c) break; int n = atoi(c + 1);
-            if (w >= 0 && w < CELL_SPURS_MAX_WORKLOAD && n >= 1 && n <= 8) v[w] = (u8)n;
-            const char* q = strchr(c, ','); e = q ? q + 1 : NULL; }
-        for (int w = 0; w < CELL_SPURS_MAX_WORKLOAD; w++) if (v[w]) fprintf(stderr, "[spurs] v203 guest maxContention of w%d -> %d (SPURS_GUEST_MAXCONT)\n", w, v[w]); }
-    return wid < CELL_SPURS_MAX_WORKLOAD ? v[wid] : 0;
+    s_gmc_init = 1; const char* e = getenv("SPURS_GUEST_MAXCONT");
+    while (e && *e) { int w = atoi(e); const char* c = strchr(e, ':'); if (!c) break; int n = atoi(c + 1);
+        if (w >= 0 && w < CELL_SPURS_MAX_WORKLOAD && n >= 1 && n <= 8) s_gmc_v[w] = (u8)n;
+        const char* q = strchr(c, ','); e = q ? q + 1 : NULL; }
+    for (int w = 0; w < CELL_SPURS_MAX_WORKLOAD; w++) if (s_gmc_v[w]) fprintf(stderr, "[spurs] v203 guest maxContention of w%d -> %d (SPURS_GUEST_MAXCONT)\n", w, s_gmc_v[w]);
+}
+static SPURS_ALWAYS_INLINE int spurs_guest_maxcont(u32 wid)
+{
+    if (__builtin_expect(!s_gmc_init, 0)) spurs_guest_maxcont_init();
+    return wid < CELL_SPURS_MAX_WORKLOAD ? s_gmc_v[wid] : 0;
 }
 s32 cellSpursSetMaxContention(CellSpurs* spurs, CellSpursWorkloadId wid,
                               u32 maxContention)
@@ -2243,15 +2265,17 @@ extern volatile int g_abx;
  *   V221A_COH   spu_coherency.c: reservation bitmap / armed flag written only when they change (no RFO on every
  *               GETLLAR into lines the PPU store path reads) + notify walks skip contexts whose reserved line differs. */
 static inline int v221a_on(void) { return !(g_abx & 0x200000); }
-static int v221a_env(int k)   /* 0 KICK, 1 HOT, 2 RCS */
+static int s_v221a_env[3] = { -1, -1, -1 };
+static const char* const s_v221a_env_nm[3] = { "V221A_KICK", "V221A_HOT", "V221A_RCS" };
+static void v221a_env_init(int k)
 {
-    static int v[3] = { -1, -1, -1 };
-    static const char* const nm[3] = { "V221A_KICK", "V221A_HOT", "V221A_RCS" };
-    if (__builtin_expect(v[k] < 0, 0)) {
-        const char* e = getenv(nm[k]); v[k] = (e && *e == '0') ? 0 : 1;
-        fprintf(stderr, "[spurs-kern] v221A %s=%d (ABX 0x200000 = every v221A change off)\n", nm[k], v[k]);
-    }
-    return v[k];
+    const char* e = getenv(s_v221a_env_nm[k]); s_v221a_env[k] = (e && *e == '0') ? 0 : 1;
+    fprintf(stderr, "[spurs-kern] v221A %s=%d (ABX 0x200000 = every v221A change off)\n", s_v221a_env_nm[k], s_v221a_env[k]);
+}
+static SPURS_ALWAYS_INLINE int v221a_env(int k)   /* 0 KICK, 1 HOT, 2 RCS */
+{
+    if (__builtin_expect(s_v221a_env[k] < 0, 0)) v221a_env_init(k);
+    return s_v221a_env[k];
 }
 /* v221A V221A_PLACE=1 (EXPERIMENT, default off): the lanes/kernels of SPURS_PCORE_WIDS (w1/w6) keep ABOVE_NORMAL
  * but may run on EVERY CPU (no P-core CPU-set restriction): with main + audio (+ FIFO) owning 3 P-cores, 12 P logical
@@ -2270,7 +2294,7 @@ static int v221a_place(void)
     return 1;
 }
 /* v132 ABX 0x04: open hooked PPU waits per waited workload ([16] = not attributed). */
-volatile long g_tw_wid_n[17];
+_Alignas(64) volatile long g_tw_wid_n[17];
 static inline int spurs_tw_boost_wid(u32 w) { return (g_abx & 0x04) && w < 16 && g_tw_wid_n[w] > 0; }   /* attributed waits only */
 /* v226 TASKWAIT_EVENT: the PPU completion hooks used to busy-rescan their
  * progress rows for the whole wait (2.3-3.7M scans/10 s in city traversal).
@@ -2316,43 +2340,52 @@ static int taskwait_adapt_active(void)
  * V241A_LEAN unset/"auto": on when the process affinity mask has fewer than V241A_LEAN_CPUS (default 17 since v242A, was 16) logical
  * CPUs (re-checked every 2 s, so a mask set after start counts); "0" = never (old behaviour); "1" = always.
  * V241A_LEAN_PHASE=0|1: only in that PS3_AB phase parity (in-run A/B). */
-static int v241a_lean(void)
+static int s_lean_mode = -2, s_lean_phase = -1, s_lean_lim = 17;   /* v242A: 16 -> 17 (b947: 16 CPUs +0.4 fps, 1 % low +4.3, CPU -225 %) */
+#ifdef _WIN32
+static volatile int s_lean_auto = 0;
+static volatile unsigned long long s_lean_chk = 0;
+static SPU_PM_TLS unsigned s_lean_chk_calls = 0;
+static void v241a_lean_probe_auto(void)
+{
+    const unsigned long long now = GetTickCount64();
+    if (now - s_lean_chk >= 2000) {
+        DWORD_PTR pm = 0, sm = 0; int n = 64;
+        if (GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm)) n = (int)__builtin_popcountll((unsigned long long)pm);
+        const int a = n < s_lean_lim;
+        if (a != s_lean_auto || !s_lean_chk) fprintf(stderr, "[LEAN] v241A %d logical CPUs in the affinity mask -> lean %s\n", n, a ? "ON" : "off");
+        s_lean_auto = a; s_lean_chk = now;
+    }
+}
+#endif
+static void v241a_lean_init_cfg(void)
+{
+    const char* e = getenv("V241A_LEAN"); const char* ph = getenv("V241A_LEAN_PHASE"); const char* c = getenv("V241A_LEAN_CPUS");
+    s_lean_mode = (e && *e == '0') ? 0 : (e && *e == '1') ? 1 : -1;
+    s_lean_phase = (ph && *ph) ? atoi(ph) : -1;
+    if (c && *c) s_lean_lim = atoi(c);
+    fprintf(stderr, "[LEAN] v241A V241A_LEAN mode %s, auto threshold < %d logical CPUs in the affinity mask, A/B parity %d\n",
+            s_lean_mode == 0 ? "off" : s_lean_mode == 1 ? "forced on" : "auto", s_lean_lim, s_lean_phase);
+}
+/* Hot path is inlined at every policy check; the env parse + affinity probe stay cold. */
+static SPURS_ALWAYS_INLINE int v241a_lean(void)
 {
     extern volatile int g_ab_phase;
-    static int mode = -2, phase = -1, lim = 17;   /* v242A: 16 -> 17 (b947: 16 CPUs +0.4 fps, 1 % low +4.3, CPU -225 %) */ static volatile int s_auto = 0; static volatile unsigned long long s_chk = 0;
-    if (__builtin_expect(mode == -2, 0)) {
-        const char* e = getenv("V241A_LEAN"); const char* ph = getenv("V241A_LEAN_PHASE"); const char* c = getenv("V241A_LEAN_CPUS");
-        mode = (e && *e == '0') ? 0 : (e && *e == '1') ? 1 : -1;
-        phase = (ph && *ph) ? atoi(ph) : -1;
-        if (c && *c) lim = atoi(c);
-        fprintf(stderr, "[LEAN] v241A V241A_LEAN mode %s, auto threshold < %d logical CPUs in the affinity mask, A/B parity %d\n",
-                mode == 0 ? "off" : mode == 1 ? "forced on" : "auto", lim, phase);
-    }
-    int on = mode;
+    if (__builtin_expect(s_lean_mode == -2, 0)) v241a_lean_init_cfg();
+    int on = s_lean_mode;
 #ifdef _WIN32
     if (on < 0) {
         /* Wave 59: v241a_lean() is called on every v242a_lean_bit()/v242a_feat() check (lane
          * spin, chaining, taskwait signal, kernel idle policy).  Probe GetTickCount64() only
          * every 16384 calls per thread instead of on every call; the 2 s affinity re-check
          * still runs at the same cadence, just sampled. */
-        static SPU_PM_TLS unsigned s_chk_calls = 0;
-        const unsigned c = s_chk_calls++;
-        if (c == 0u || (c & 0x3FFFu) == 0u) {
-            const unsigned long long now = GetTickCount64();
-            if (now - s_chk >= 2000) {
-                DWORD_PTR pm = 0, sm = 0; int n = 64;
-                if (GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm)) n = (int)__builtin_popcountll((unsigned long long)pm);
-                const int a = n < lim;
-                if (a != s_auto || !s_chk) fprintf(stderr, "[LEAN] v241A %d logical CPUs in the affinity mask -> lean %s\n", n, a ? "ON" : "off");
-                s_auto = a; s_chk = now;
-            }
-        }
-        on = s_auto;
+        const unsigned c = s_lean_chk_calls++;
+        if (__builtin_expect(c == 0u || (c & 0x3FFFu) == 0u, 0)) v241a_lean_probe_auto();
+        on = s_lean_auto;
     }
 #else
     if (on < 0) on = 0;
 #endif
-    return on && (phase < 0 || ((g_ab_phase & 1) == (phase & 1)));
+    return on && (s_lean_phase < 0 || ((g_ab_phase & 1) == (s_lean_phase & 1)));
 }
 /* v242A (weak-PC / low-CPU). Helpers + switches. Every switch: unset = default (see each), "0" = old path
  * byte-for-byte, "1" = forced on; "auto" features follow v241a_lean() (on only when the process affinity has fewer
@@ -2414,16 +2447,18 @@ static int v242a_cpu_in_aff(int group, int idx)   /* 1 = logical CPU group:idx i
 #endif
 /* generic v242A feature switch: def = default mode when unset (0 off, 1 on, -1 auto = follow lean) */
 struct v242a_sw { const char* name; int mode, phase; };
-static int v242a_feat(struct v242a_sw* f, int def)
+static void v242a_feat_init(struct v242a_sw* f, int def)
+{
+    char b[64]; const char* e = getenv(f->name);
+    snprintf(b, sizeof b, "%s_PHASE", f->name); const char* ph = (getenv)(b);   /* real getenv: the rsx_getenv_cache macro keys on the pointer (stack buffer!) */
+    f->mode = (e && *e == '0') ? 0 : (e && *e == '1') ? 1 : (e && *e) ? -1 : def;
+    f->phase = (ph && *ph) ? atoi(ph) : -1;
+    fprintf(stderr, "[LEAN] v242A %s mode %s, A/B parity %d\n", f->name, f->mode == 0 ? "off" : f->mode == 1 ? "forced on" : "auto (= lean)", f->phase);
+}
+static SPURS_ALWAYS_INLINE int v242a_feat(struct v242a_sw* f, int def)
 {
     extern volatile int g_ab_phase;
-    if (__builtin_expect(f->mode == -2, 0)) {
-        char b[64]; const char* e = getenv(f->name);
-        snprintf(b, sizeof b, "%s_PHASE", f->name); const char* ph = (getenv)(b);   /* real getenv: the rsx_getenv_cache macro keys on the pointer (stack buffer!) */
-        f->mode = (e && *e == '0') ? 0 : (e && *e == '1') ? 1 : (e && *e) ? -1 : def;
-        f->phase = (ph && *ph) ? atoi(ph) : -1;
-        fprintf(stderr, "[LEAN] v242A %s mode %s, A/B parity %d\n", f->name, f->mode == 0 ? "off" : f->mode == 1 ? "forced on" : "auto (= lean)", f->phase);
-    }
+    if (__builtin_expect(f->mode == -2, 0)) v242a_feat_init(f, def);
     int on = f->mode < 0 ? v241a_lean() : f->mode;
     /* _PHASE 0|1: PS3_AB phase parity; 2|3: bit 1 of the phase counter (2 = clear, 3 = set) -> two features with
      * PHASE 0 and PHASE 2 give a 2x2 factorial A/B in one run (cpuab.py --fact) */
@@ -2443,6 +2478,14 @@ static int v242a_ncpu_cached(void)
     if (!s_n) s_n = v242a_aff_ncpu();
 #endif
     return s_n;
+}
+/* Same as v242a_feat with the auto default "off on >=12 CPUs, lean otherwise",
+ * but only probes the affinity CPU count while the feature is still uninitialised. */
+static SPURS_ALWAYS_INLINE int v242a_feat_auto12(struct v242a_sw* f)
+{
+    int def = 0;
+    if (__builtin_expect(f->mode == -2, 0)) def = v242a_ncpu_cached() >= 12 ? 0 : -1;
+    return v242a_feat(f, def);
 }
 static long v242a_width_workers(u32 nworkers)   /* 0 = all workers (old) */
 {
@@ -2479,58 +2522,63 @@ static u32 v242a_serial_mask(void)
  *     apply only the components in V242A_LITE_BITS (hex, default 12 = audio nap + no EF pre-spin), i.e. the ones that
  *     save CPU without sitting on the critical path. Lean off + lite off = old behaviour exactly. */
 static struct v242a_sw s_v242a_lite = { "V242A_LITE", -2, -1 }, s_v242a_audkeep = { "V242A_AUDKEEP", -2, -1 };
-static int v242a_lean_bit(int bit)
+static int s_lean_bit_lb = -1, s_lean_bit_lite = -1, s_audkeep_cpus = -1;
+static void v242a_lean_bit_init(void)
 {
-    static int s_lb = -1, s_lite = -1;
-    if (__builtin_expect(s_lb < 0, 0)) {
-        const char* a = getenv("V241A_LEAN_BITS"); const char* b = getenv("V242A_LITE_BITS");
-        /* Wave 17a cross-vendor tuning: on >= 12 logical CPUs (AMD/Intel 6C/12T..8C/16T), keep
-         * hot-poll + lane-pool spin + PPU taskwait responsive (0x13: short kernel spin + audio nap
-         * + no EF pre-spin) to slash w2/w6/w10 PPU taskwait latency and eliminate frame pacing stalls;
-         * on < 12 logical CPUs (4C-8T laptops), keep full 0x3F lean mode. */
-        const int def_lb = (v242a_ncpu_cached() >= 12) ? 0x13 : 0x3F;
-        int lb = (a && *a) ? (int)strtoul(a, 0, 16) : def_lb, li = (b && *b) ? (int)strtoul(b, 0, 16) : 0x12;
-        s_lite = li; s_lb = lb;
-        fprintf(stderr, "[LEAN] v242A lean components 0x%02X, lite components 0x%02X (V241A_LEAN_BITS / V242A_LITE_BITS)\n", lb, li);
-    }
-    if (v241a_lean()) {
+    const char* a = getenv("V241A_LEAN_BITS"); const char* b = getenv("V242A_LITE_BITS");
+    /* Wave 17a cross-vendor tuning: on >= 12 logical CPUs (AMD/Intel 6C/12T..8C/16T), keep
+     * hot-poll + lane-pool spin + PPU taskwait responsive (0x13: short kernel spin + audio nap
+     * + no EF pre-spin) to slash w2/w6/w10 PPU taskwait latency and eliminate frame pacing stalls;
+     * on < 12 logical CPUs (4C-8T laptops), keep full 0x3F lean mode. */
+    const int def_lb = (v242a_ncpu_cached() >= 12) ? 0x13 : 0x3F;
+    int lb = (a && *a) ? (int)strtoul(a, 0, 16) : def_lb, li = (b && *b) ? (int)strtoul(b, 0, 16) : 0x12;
+    s_lean_bit_lite = li; s_lean_bit_lb = lb;
+    fprintf(stderr, "[LEAN] v242A lean components 0x%02X, lite components 0x%02X (V241A_LEAN_BITS / V242A_LITE_BITS)\n", lb, li);
+}
+static SPURS_ALWAYS_INLINE int v242a_lean_bit_ex(int bit, int lean_on)
+{
+    if (__builtin_expect(s_lean_bit_lb < 0, 0)) v242a_lean_bit_init();
+    if (lean_on) {
         /* v242A V242A_AUDKEEP (Wave 60: default 0 = audio kernel naps; 1 = keep the old spin; _PHASE A/B): the audio
          * kernel's 50 us PAUSE spin burns ~0.8 of a logical CPU.  On a 16T Zen 2 with the game's ~14 busy threads the
          * freed core goes straight to the SPURS workers / main thread: 3 interleaved A/B pairs on the 16T bench
          * (V242A_AUDKEEP=0 vs default) gave +11..+23% steady-state FPS, 1% low 51-64 -> 75-77 fps, taskwait 3.2 -> 2.2 ms,
          * with 0 late audio holes during gameplay (only startup/loading holes).  On >= 28 CPUs the spin is free, so
          * V242A_AUDKEEP=1 restores the old behaviour.  V242A_AUDKEEP_CPUS still gates the spin default by CPU count. */
-        if (bit == 0x02 && (s_lb & 0x02)) {
-            static int s_ak = -1; if (s_ak < 0) { const char* e = getenv("V242A_AUDKEEP_CPUS"); s_ak = (e && *e) ? atoi(e) : 14; }
-            if (v242a_ncpu_cached() >= s_ak && v242a_feat(&s_v242a_audkeep, 0)) return 0;
+        if (bit == 0x02 && (s_lean_bit_lb & 0x02)) {
+            if (s_audkeep_cpus < 0) { const char* e = getenv("V242A_AUDKEEP_CPUS"); s_audkeep_cpus = (e && *e) ? atoi(e) : 14; }
+            if (v242a_ncpu_cached() >= s_audkeep_cpus && v242a_feat(&s_v242a_audkeep, 0)) return 0;
         }
-        return (s_lb & bit) != 0;
+        return (s_lean_bit_lb & bit) != 0;
     }
     if (s_v242a_lite.mode == 0) return 0;
-    return (s_lite & bit) && v242a_feat(&s_v242a_lite, 0);
+    return (s_lean_bit_lite & bit) && v242a_feat(&s_v242a_lite, 0);
 }
-static int taskwait_event_active(void)
+static SPURS_ALWAYS_INLINE int v242a_lean_bit(int bit) { return v242a_lean_bit_ex(bit, v241a_lean()); }
+static int s_tw_event_cfg_on = -1, s_tw_event_cfg_phase = -2;
+static void taskwait_event_init_cfg(void)
+{
+    const char* e = getenv("TASKWAIT_EVENT");
+    const char* p = getenv("TASKWAIT_EVENT_PHASE");
+    s_tw_event_cfg_on = (e && *e == '1') ? 1 : 0;
+    s_tw_event_cfg_phase = (p && *p) ? atoi(p) : -1;
+    fprintf(stderr, "[spurs-kern] v226 TASKWAIT_EVENT %s (64 rescans then workload-generation wait; A/B parity %d)\n",
+            s_tw_event_cfg_on ? "ON" : "off", s_tw_event_cfg_phase);
+}
+static SPURS_ALWAYS_INLINE int taskwait_event_active(void)
 {
     extern volatile int g_ab_phase;
     if (v242a_lean_bit(0x20)) return 1;   /* v241A lean: block instead of spinning in pure task waits (v242A: component 20) */
-    static int on = -1, phase = -2;
-    if (on < 0) {
-        const char* e = getenv("TASKWAIT_EVENT");
-        const char* p = getenv("TASKWAIT_EVENT_PHASE");
-        on = (e && *e == '1') ? 1 : 0;
-        phase = (p && *p) ? atoi(p) : -1;
-        fprintf(stderr, "[spurs-kern] v226 TASKWAIT_EVENT %s (64 rescans then workload-generation wait; A/B parity %d)\n",
-                on ? "ON" : "off", phase);
-    }
-    return on && (phase < 0 || ((g_ab_phase & 1) == (phase & 1)));
+    if (__builtin_expect(s_tw_event_cfg_on < 0, 0)) taskwait_event_init_cfg();
+    return s_tw_event_cfg_on && (s_tw_event_cfg_phase < 0 || ((g_ab_phase & 1) == (s_tw_event_cfg_phase & 1)));
 }
-static inline void taskwait_event_signal(u32 wid)
+static SPURS_ALWAYS_INLINE void taskwait_event_signal(u32 wid)
 {
     if (wid >= 16 || g_tw_wid_n[wid] <= 0 || !taskwait_event_active()) return;
     InterlockedIncrement(&s_tw_event_gen[wid].gen);
     WakeByAddressAll((PVOID)&s_tw_event_gen[wid].gen);
 }
-static inline void v242a_twsig(u32 wid)   /* v242A V242A_TWSIG: mid-quantum wake of a blocked PPU waiter */
+static SPURS_ALWAYS_INLINE void v242a_twsig(u32 wid)   /* v242A V242A_TWSIG: mid-quantum wake of a blocked PPU waiter */
 {
     if (wid < 16 && g_tw_wid_n[wid] > 0 && v242a_feat(&s_v242a_twsig, -1)) taskwait_event_signal(wid);   /* default auto (b943: +10 % fps at 4 CPUs) */
 }
@@ -2689,15 +2737,17 @@ _Alignas(64) static volatile long     s_gpool_wake_seq = 0;  /* bumped by pre-wa
 static volatile long s_gpool_init_state = 0;                 /* 0 uninit, 1 initing, 2 ready */
 static int s_gpool_n = 0;
 
-static int spurs_shared_pool_on(void)
+static volatile int s_shared_pool_on = -1;
+static int spurs_shared_pool_on_slow(void)
 {
-    static volatile int s_on = -1;
-    int v = __atomic_load_n(&s_on, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(v < 0, 0)) {
-        const char* e = getenv("SPURS_SHARED_POOL");
-        v = (e && *e == '0') ? 0 : 1;
-        __atomic_store_n(&s_on, v, __ATOMIC_RELEASE);
-    }
+    const char* e = getenv("SPURS_SHARED_POOL"); int v = (e && *e == '0') ? 0 : 1;
+    __atomic_store_n(&s_shared_pool_on, v, __ATOMIC_RELEASE);
+    return v;
+}
+static SPURS_ALWAYS_INLINE int spurs_shared_pool_on(void)
+{
+    int v = __atomic_load_n(&s_shared_pool_on, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(v < 0, 0)) v = spurs_shared_pool_on_slow();
     return v;
 }
 
@@ -2741,11 +2791,17 @@ static void spurs_lane_spin(volatile long* p, long v, int ne, int us)
         }
     }
 }
-static int spurs_stats_on(void)
+static volatile int s_stats_on = -1;
+static int spurs_stats_on_slow(void)
 {
-    static int on = -1;
-    int v = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(v < 0, 0)) { const char* e = getenv("SPURS_PMTIME"); v = (e && *e == '0') ? 0 : 1; __atomic_store_n(&on, v, __ATOMIC_RELEASE); }
+    const char* e = getenv("SPURS_PMTIME"); int v = (e && *e == '0') ? 0 : 1;
+    __atomic_store_n(&s_stats_on, v, __ATOMIC_RELEASE);
+    return v;
+}
+static SPURS_ALWAYS_INLINE int spurs_stats_on(void)
+{
+    int v = __atomic_load_n(&s_stats_on, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(v < 0, 0)) v = spurs_stats_on_slow();
     return v;
 }
 /* v97f SPURS_LANE_CHAIN (default 1; 0 = off; off in PS3_AB phase 1): a lane whose policy-module run
@@ -2758,23 +2814,24 @@ static int spurs_stats_on(void)
  * that finds nothing (unless another lane finished a busy run meanwhile, max 2 such re-checks),
  * after SPURS_LANE_CHAIN_US (default 2000) of chaining, 64 re-runs, or when the workload is no
  * longer enabled/running or its argument changed. */
-static int spurs_lane_chain_us(void)
+static int s_lane_chain_us = -2;
+static void spurs_lane_chain_init(void)
 {
-    static int us = -2;
-    int uv = __atomic_load_n(&us, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(uv == -2, 0)) {
-        const char* e = getenv("SPURS_LANE_CHAIN");
-        const char* u = getenv("SPURS_LANE_CHAIN_US");
-        int v = u ? atoi(u) : 2000;
-        if (e && *e == '0') v = 0;
-        if (v < 0) v = 0; if (v > 20000) v = 20000;
-        if (__atomic_exchange_n(&us, v, __ATOMIC_RELEASE) == -2)
-            fprintf(stderr, "[spurs-kern] v97f SPURS_LANE_CHAIN %s (busy lanes re-run at once, <= %d us per pass; off in PS3_AB phase 1)\n", v ? "ON" : "off", v);
-        uv = v;
-    }
+    const char* e = getenv("SPURS_LANE_CHAIN");
+    const char* u = getenv("SPURS_LANE_CHAIN_US");
+    int v = u ? atoi(u) : 2000;
+    if (e && *e == '0') v = 0;
+    if (v < 0) v = 0; if (v > 20000) v = 20000;
+    if (__atomic_exchange_n(&s_lane_chain_us, v, __ATOMIC_RELEASE) == -2)
+        fprintf(stderr, "[spurs-kern] v97f SPURS_LANE_CHAIN %s (busy lanes re-run at once, <= %d us per pass; off in PS3_AB phase 1)\n", v ? "ON" : "off", v);
+}
+static SPURS_ALWAYS_INLINE int spurs_lane_chain_us(void)
+{
+    int uv = __atomic_load_n(&s_lane_chain_us, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(uv == -2, 0)) { spurs_lane_chain_init(); uv = __atomic_load_n(&s_lane_chain_us, __ATOMIC_ACQUIRE); }
     return v97_ab_off() ? 0 : uv;
 }
-static int spurs_wkl_still_runs(u32 wid, u32 ea, uint64_t arg)
+static SPURS_ALWAYS_INLINE int spurs_wkl_still_runs(u32 wid, u32 ea, uint64_t arg)
 {
     if (wid >= 16 || !s_workloads[wid].in_use || s_workloads[wid].spurs_ea != ea) return 0;
     const u8* base = vm_base + ea;
@@ -2792,41 +2849,49 @@ static int spurs_wkl_still_runs(u32 wid, u32 ea, uint64_t arg)
  * keeps moving (the PPU's "done" needs all of them). Scheduling only: which code runs and in what order per lane
  * is unchanged (more empty polls). Off by default (g_abx 0x3F); A/B with PS3_ABX_SEQ=0x3F,0x83F. */
 extern volatile long g_spurs_ppu_tw;
-static u32 spurs_hot_wids(void)
+static volatile int s_hot_wids_done = 0;
+static u32 s_hot_wids_mask = 0;
+static void spurs_hot_wids_init(void)
 {
-    static int done = 0; static u32 m = 0;
-    if (__builtin_expect(!__atomic_load_n(&done, __ATOMIC_ACQUIRE), 0)) {
-        const char* e = getenv("SPURS_HOT_WIDS");
-        if (!e) e = "2,6,9";
-        u32 tmp = 0;
-        if (*e && *e != '-') { const char* q = e;
-            while (*q) { while (*q == ',' || *q == ' ') q++; if (!*q) break;
-                int w = atoi(q); if (w >= 0 && w < 16) tmp |= 1u << w;
-                while (*q && *q != ',') q++; } }
-        __atomic_store_n(&m, tmp, __ATOMIC_RELAXED);
-        if (!__atomic_exchange_n(&done, 1, __ATOMIC_RELEASE))
-            fprintf(stderr, "[spurs-kern] v147 hot poll (ABX 0x800): SPURS_HOT_WIDS mask 0x%04X, SPURS_HOT_POLL_US=%s\n", tmp,
-                    getenv("SPURS_HOT_POLL_US") ? getenv("SPURS_HOT_POLL_US") : "40");
-    }
-    return __atomic_load_n(&m, __ATOMIC_RELAXED);
+    const char* e = getenv("SPURS_HOT_WIDS");
+    if (!e) e = "2,6,9";
+    u32 tmp = 0;
+    if (*e && *e != '-') { const char* q = e;
+        while (*q) { while (*q == ',' || *q == ' ') q++; if (!*q) break;
+            int w = atoi(q); if (w >= 0 && w < 16) tmp |= 1u << w;
+            while (*q && *q != ',') q++; } }
+    __atomic_store_n(&s_hot_wids_mask, tmp, __ATOMIC_RELAXED);
+    if (!__atomic_exchange_n(&s_hot_wids_done, 1, __ATOMIC_RELEASE))
+        fprintf(stderr, "[spurs-kern] v147 hot poll (ABX 0x800): SPURS_HOT_WIDS mask 0x%04X, SPURS_HOT_POLL_US=%s\n", tmp,
+                getenv("SPURS_HOT_POLL_US") ? getenv("SPURS_HOT_POLL_US") : "40");
+}
+static SPURS_ALWAYS_INLINE u32 spurs_hot_wids(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&s_hot_wids_done, __ATOMIC_ACQUIRE), 0)) spurs_hot_wids_init();
+    return __atomic_load_n(&s_hot_wids_mask, __ATOMIC_RELAXED);
 }
 /* v241A V241A_HOTX_WIDS=<wid,...> (default empty = old): extra workloads that get the v147 hot-lane mode + spin poll
  * while the PPU waits on them (e.g. 1 = m_joblistMesh, 8), on top of SPURS_HOT_WIDS. V241A_HOTX_PHASE=0|1: only in that
  * PS3_AB phase parity (in-run A/B). Scheduling only. */
-static u32 v241a_hotx(void)
+static int s_hotx_init = 0, s_hotx_phase = -1;
+static u32 s_hotx_mask = 0;
+static void v241a_hotx_init(void)
+{
+    const char* e = getenv("V241A_HOTX_WIDS"); const char* ph = getenv("V241A_HOTX_PHASE");
+    u32 m = 0;
+    if (e) for (const char* q = e; *q; ) { while (*q == ',' || *q == ' ') q++; if (!*q) break;
+        int w = atoi(q); if (w >= 0 && w < 16) m |= 1u << w; while (*q && *q != ',') q++; }
+    s_hotx_mask = m;
+    s_hotx_phase = (ph && *ph) ? atoi(ph) : -1;
+    fprintf(stderr, "[spurs-kern] v241A V241A_HOTX_WIDS mask 0x%04X (A/B parity %d)\n", m, s_hotx_phase);
+    s_hotx_init = 1;
+}
+static SPURS_ALWAYS_INLINE u32 v241a_hotx(void)
 {
     extern volatile int g_ab_phase;
-    static int init = 0, phase = -1; static u32 m = 0;
-    if (__builtin_expect(!init, 0)) {
-        const char* e = getenv("V241A_HOTX_WIDS"); const char* ph = getenv("V241A_HOTX_PHASE");
-        if (e) for (const char* q = e; *q; ) { while (*q == ',' || *q == ' ') q++; if (!*q) break;
-            int w = atoi(q); if (w >= 0 && w < 16) m |= 1u << w; while (*q && *q != ',') q++; }
-        phase = (ph && *ph) ? atoi(ph) : -1;
-        fprintf(stderr, "[spurs-kern] v241A V241A_HOTX_WIDS mask 0x%04X (A/B parity %d)\n", m, phase);
-        init = 1;
-    }
-    if (!m) return 0;
-    return (phase < 0 || ((g_ab_phase & 1) == (phase & 1))) ? m : 0;
+    if (__builtin_expect(!s_hotx_init, 0)) v241a_hotx_init();
+    if (!s_hotx_mask) return 0;
+    return (s_hotx_phase < 0 || ((g_ab_phase & 1) == (s_hotx_phase & 1))) ? s_hotx_mask : 0;
 }
 static int spurs_hot_poll_us(void)
 {
@@ -2838,14 +2903,25 @@ static int spurs_hot_poll_us(void)
 /* v204 BJDIAG=1 [BJCONC]: lane concurrency of one workload (BJCONC_WID, default 2 = BatchJobList) against the main
  * thread's waits. Every BUSY policy-module run of that workload (polls > 0) is logged as [t0,t1] (rdtsc), every PPU
  * taskwait as [t0,t1]; every 10 s the overlap is swept: share of PPU wait time with 0/1/2/3/4/5+ lanes busy. */
-static int bj_on(void);
+static int s_bj_diag_on = -1;
+static SPURS_ALWAYS_INLINE int bj_on(void)
+{
+    int v = s_bj_diag_on;
+    if (__builtin_expect(v < 0, 0)) { const char* e = getenv("BJDIAG"); v = (e && *e == '1'); s_bj_diag_on = v; }
+    return v;
+}
 #define BJC_RN 65536
 #define BJC_WN 16384
 struct bjc_iv { unsigned long long t0, t1; int lane; };
 static struct bjc_iv s_bjc_run[BJC_RN], s_bjc_wait[BJC_WN];
 static volatile long s_bjc_ri = 0, s_bjc_wi = 0;
 static volatile long s_bjc_lane[8];
-static int bjc_wid(void) { static int w = -2; if (w == -2) { const char* e = getenv("BJCONC_WID"); w = e ? atoi(e) : 2; } return w; }
+static int s_bjc_wid = -2;
+static SPURS_ALWAYS_INLINE int bjc_wid(void)
+{
+    if (__builtin_expect(s_bjc_wid == -2, 0)) { const char* e = getenv("BJCONC_WID"); s_bjc_wid = e ? atoi(e) : 2; }
+    return s_bjc_wid;
+}
 /* v241A BJEV=1 (diagnostic, needs BJDIAG=1): event log of the BJCONC workload -- every policy-module run (busy AND idle)
  * with the BatchJobList header words 0x40..0x7F (shared claim index + per-lane cursors of the 4 sub-lists) at its end,
  * and every ReadyCountStore of that wid. [BJEV] prints the events around 2 long PPU waits per 10 s window. */
@@ -2863,10 +2939,9 @@ static void bjev_add(unsigned long long t0, unsigned long long t1, int lane, int
     const u32 d = bj_data();
     for (int k = 0; k < 16; k++) e->h[k] = d ? vm_read32(d + 0x40 + 4u * k) : 0;
 }
-static void bjc_pm(spu_lifted_entry_fn fn, int image_id, const uint8_t* pm, uint32_t sz, uint64_t arg, u32 wid, u32 ea, u32 lane)
+static void bjc_pm_diag(spu_lifted_entry_fn fn, int image_id, const uint8_t* pm, uint32_t sz, uint64_t arg, u32 wid, u32 ea, u32 lane)
 {
     extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;
-    if (!bj_on() || (int)wid != bjc_wid()) { spu_run_policy_module(fn, image_id, pm, sz, arg, wid, ea, lane); return; }
     const unsigned long long t0 = __rdtsc();
     spu_run_policy_module(fn, image_id, pm, sz, arg, wid, ea, lane);
     if (bjev_on()) bjev_add(t0, __rdtsc(), (int)lane, (int)g_spurs_pm_polls, 1);   /* v241A */
@@ -2876,6 +2951,14 @@ static void bjc_pm(spu_lifted_entry_fn fn, int image_id, const uint8_t* pm, uint
         s_bjc_run[i & (BJC_RN - 1)].t0 = t0; s_bjc_run[i & (BJC_RN - 1)].t1 = t1; s_bjc_run[i & (BJC_RN - 1)].lane = (int)lane;
         InterlockedIncrement(&s_bjc_lane[lane & 7]);
     }
+}
+static SPURS_ALWAYS_INLINE void bjc_pm(spu_lifted_entry_fn fn, int image_id, const uint8_t* pm, uint32_t sz, uint64_t arg, u32 wid, u32 ea, u32 lane)
+{
+    if (__builtin_expect(!bj_on() || (int)wid != bjc_wid(), 1)) {
+        spu_run_policy_module(fn, image_id, pm, sz, arg, wid, ea, lane);
+        return;
+    }
+    bjc_pm_diag(fn, image_id, pm, sz, arg, wid, ea, lane);
 }
 static void bjc_wait(unsigned long long t0, unsigned long long t1)
 {
@@ -3381,7 +3464,7 @@ static DWORD WINAPI spurs_lane_worker(LPVOID p)
             /* v132 ABX 0x04: while the PPU waits on THIS workload, its lanes stay hot (spin) instead of parking */
             while (__atomic_load_n(&lp->gen, __ATOMIC_ACQUIRE) == my && my > 0 &&
                    spurs_tw_boost_wid(last_wid) &&
-                   !v242a_feat(&s_v242a_noboost, v242a_ncpu_cached() >= 12 ? 0 : -1))
+                   !v242a_feat_auto12(&s_v242a_noboost))
                 spurs_lane_spin(&lp->gen, my, 1, 50);   /* v242A V242A_NOBOOST */
             g = __atomic_load_n(&lp->gen, __ATOMIC_ACQUIRE);
             if (g == my && fastwake && my > 0 && !__atomic_load_n(&lp->v242_w, __ATOMIC_ACQUIRE)) {
@@ -3839,7 +3922,7 @@ static inline void spurs_lane_pool_kick(
         __atomic_store_n(&lp->sh_w242, pw, __ATOMIC_RELAXED);
         __atomic_store_n(&lp->sh_tgt, tgt, __ATOMIC_RELAXED);
         __atomic_store_n(&lp->sh_next, 0, __ATOMIC_RELAXED);
-        lp->kick_tsc = spurs_laneprof_on_cached() ? __rdtsc() : 0;
+        if (spurs_laneprof_on_cached()) lp->kick_tsc = __rdtsc();   /* stays 0 (lp zeroed) when LANEPROF off */
         const long next_gen = (long)((unsigned long)lp->gen + 1u);
         __atomic_store_n(&lp->gen, next_gen, __ATOMIC_RELEASE);
         if (tgt > 0) {
@@ -3875,7 +3958,7 @@ static inline void spurs_lane_pool_kick(
     }
     *out_w = pw;
     __atomic_store_n(&lp->done, 0, __ATOMIC_RELAXED);
-    lp->kick_tsc = spurs_laneprof_on_cached() ? __rdtsc() : 0;
+    if (spurs_laneprof_on_cached()) lp->kick_tsc = __rdtsc();   /* stays 0 (lp zeroed) when LANEPROF off */
     const long next_gen = (long)((unsigned long)lp->gen + 1u);
     __atomic_store_n(&lp->gen, next_gen, __ATOMIC_SEQ_CST);
     if (need_lk) {
@@ -4095,7 +4178,11 @@ static _Alignas(64) volatile uint64_t s_kick_parked_mask = 0;   /* bit slot = ke
 static _Alignas(64) volatile uint64_t s_kick_wid_mask[16];      /* bit slot = kernel thread owns wid */
 static volatile long s_kick_n = 0;
 static volatile long s_kick_woke = 0, s_kick_calls = 0;
-static volatile long s_kt_calls, s_kt_woke, s_kt_fallback, s_rcs_n[16], s_rcs_woke;
+/* Counters are printed every 10 s only; keep the per-wid ReadyCountStore counter
+ * isolated per cache line so parallel PPU publishers never false-share it. */
+static _Alignas(64) volatile long s_kt_calls;
+static _Alignas(64) volatile long s_kt_woke, s_kt_fallback, s_rcs_woke;
+static struct { _Alignas(64) volatile long n; } s_rcs_n[16];
 static int spurs_kick_on(void)
 {
     static int on = -1;
@@ -4118,31 +4205,39 @@ int ps3_spurs_kick_us(void)
  * generated func_0041FC38 now calls ps3_taskwait_begin/_spin/_end: begin wakes every parked kernel thread
  * once, and while a wait is open the kernel thread that owns CTaskMgr (instance 0 / part 0) keeps passing
  * instead of napping (phase 2 of the v83 PS3_AB cycle: every kernel thread does). [TASKWAIT] every 10 s. */
-volatile long g_spurs_ppu_waiting = 0;
+_Alignas(64) volatile long g_spurs_ppu_waiting = 0;
 /* v92 TASKWAIT_SWEEP (default 1; 0 off): the main thread's CTaskMgr wait (func_0041D028) needs EVERY lane's
  * progress cursor to reach n. Once the list is idle the kernel visits ONE lane per pass (SPURS_IDLE_ROTATE)
  * and naps between passes, so the last cursors trail by up to nl passes -- ~1 ms mean, 10-15 ms max per wait
  * in play91 ([TASKWAIT] 30-34% of wall). While any such wait is open, idle workloads sweep all lanes. */
-volatile long g_spurs_ppu_tw = 0;
-volatile long long g_spurs_tw_open_us = 0;   /* v97b: start (us) of the open PPU CTaskMgr wait, 0 = none */
-static int spurs_tw_sweep_on(void)
+_Alignas(64) volatile long g_spurs_ppu_tw = 0;
+_Alignas(64) volatile long long g_spurs_tw_open_us = 0;   /* v97b: start (us) of the open PPU CTaskMgr wait, 0 = none */
+static int s_tw_sweep_on = -1;
+static void spurs_tw_sweep_init(void)
 {
-    static int on = -1;
-    if (on < 0) { const char* e = getenv("TASKWAIT_SWEEP"); on = (e && *e == '0') ? 0 : 1;
-        fprintf(stderr, "[spurs-kern] v92 TASKWAIT_SWEEP %s (full lane sweeps while the PPU waits on a task list)\n", on ? "ON" : "off"); }
-    return on;
+    const char* e = getenv("TASKWAIT_SWEEP"); s_tw_sweep_on = (e && *e == '0') ? 0 : 1;
+    fprintf(stderr, "[spurs-kern] v92 TASKWAIT_SWEEP %s (full lane sweeps while the PPU waits on a task list)\n", s_tw_sweep_on ? "ON" : "off");
 }
-static int spurs_taskwait_mode(void)   /* 0 off, 1 owner kernel only, 2 every kernel */
+static SPURS_ALWAYS_INLINE int spurs_tw_sweep_on(void)
 {
-    static int on = -1;
-    if (on < 0) { const char* e = getenv("TASKWAIT_BOOST"); on = (e && *e == '1') ? 1 : 0;   /* v84: default OFF (play83 A/B: no gain) */
-        fprintf(stderr, "[spurs-kern] TASKWAIT_BOOST %s (v83: no napping while the PPU waits on CTaskMgr)\n", on ? "ON" : "off"); }
+    if (__builtin_expect(s_tw_sweep_on < 0, 0)) spurs_tw_sweep_init();
+    return s_tw_sweep_on;
+}
+static int s_tw_mode_on = -1, s_tw_mode_bp = -2;
+static void spurs_taskwait_mode_init(void)
+{
+    const char* e = getenv("TASKWAIT_BOOST"); s_tw_mode_on = (e && *e == '1') ? 1 : 0;   /* v84: default OFF (play83 A/B: no gain) */
+    fprintf(stderr, "[spurs-kern] TASKWAIT_BOOST %s (v83: no napping while the PPU waits on CTaskMgr)\n", s_tw_mode_on ? "ON" : "off");
     /* v129 TASKWAIT_BOOST_PHASE=<phase> (default -1 = none): in that PS3_AB phase EVERY kernel keeps polling while
      * the PPU is in a hooked wait (mode 2), whatever TASKWAIT_BOOST says -> in-run A/B for the hidden job poll in
      * func_00287058 (now hooked), whose "done" needs every lane's progress cursor to move (v82 lesson). */
-    { static int s_bp = -2; if (s_bp == -2) { const char* e = getenv("TASKWAIT_BOOST_PHASE"); s_bp = (e && *e) ? atoi(e) : -1; }
-      if (s_bp >= 0 && g_ab_mask == s_bp) return 2; }
-    if (!on || g_ab_mask == 1) return 0;
+    const char* b = getenv("TASKWAIT_BOOST_PHASE"); s_tw_mode_bp = (b && *b) ? atoi(b) : -1;
+}
+static SPURS_ALWAYS_INLINE int spurs_taskwait_mode(void)   /* 0 off, 1 owner kernel only, 2 every kernel */
+{
+    if (__builtin_expect(s_tw_mode_on < 0, 0)) spurs_taskwait_mode_init();
+    if (s_tw_mode_bp >= 0 && g_ab_mask == s_tw_mode_bp) return 2;
+    if (!s_tw_mode_on || g_ab_mask == 1) return 0;
     return g_ab_mask == 2 ? 2 : 1;
 }
 /* v97b [STALL] guard for the v31d stall breaker. The breaker zeroed + reloaded every lane of ANY
@@ -4301,8 +4396,19 @@ static SPU_PM_TLS int t_tw_marked;
 static long long s_tw_n, s_tw_us, s_tw_max, s_tw_fast, s_tw_win0, s_tw_spins;
 static long long tw_now_us(void)
 {
-    /* Wave 53E: calibrated TSC (0 Wine/OS syscalls on the ~1,800/s taskwait hooks). */
-    return (long long)((double)spurs_tsc_now() * 1000000.0 / (double)spurs_tsc_freq());
+    /* Wave 53E: calibrated TSC (0 Wine/OS syscalls on the ~1,800/s taskwait hooks).
+     * Cache the ticks->us multiplier (freq is invariant) so the hot hooks pay a
+     * multiply instead of a double divide per call. */
+    static uint64_t s_us_per_tick_bits;
+    uint64_t bits = __atomic_load_n(&s_us_per_tick_bits, __ATOMIC_RELAXED);
+    if (__builtin_expect(bits == 0, 0)) {
+        const double k = 1000000.0 / (double)spurs_tsc_freq();
+        memcpy(&bits, &k, sizeof bits);
+        __atomic_store_n(&s_us_per_tick_bits, bits, __ATOMIC_RELAXED);
+    }
+    double k;
+    memcpy(&k, &bits, sizeof k);
+    return (long long)((double)spurs_tsc_now() * k);
 }
 /* v97f [TWCUR]: WHICH workload the PPU's CTaskMgr wait (func_0041FC38 -> func_0041D028) waits on.
  * The waited object's first word is the task list = the workload's data EA (wklInfo arg; the cursor
@@ -4367,9 +4473,21 @@ static int tw_wid_of_wait(void)
  * (sim keeps running, drawn positions freeze ~1 s), what changes slice by slice -- presents/draws,
  * CTaskMgr waits per workload, SPU busy per workload, FIOS reads / event-flag waits. Counters are
  * cumulative and never reset; the sampler only reads them. */
-volatile long long g_fr_tw_us[17], g_fr_tw_n[17];
-volatile long long g_fr_busy_us[2][16], g_fr_runs[2][16];
-volatile long long g_fr_ef_us, g_fr_ef_n, g_fr_reads, g_fr_presents, g_fr_draws;
+/* Keep the PPU-written taskwait timeline on its own line: the RSX frame report
+ * reads it every frame and the kernel writes the SPURS busy/runs counters below. */
+_Alignas(64) volatile long long g_fr_tw_us[17];
+_Alignas(64) volatile long long g_fr_tw_n[17];
+_Alignas(64) volatile long long g_fr_busy_us[2][16];
+_Alignas(64) volatile long long g_fr_runs[2][16];
+_Alignas(64) volatile long long g_fr_ef_us;
+_Alignas(64) volatile long long g_fr_ef_n;
+_Alignas(64) volatile long long g_fr_reads;
+_Alignas(64) volatile long long g_fr_presents;
+_Alignas(64) volatile long long g_fr_draws;
+/* 1 once FRAMEREC=1 is active: FRAMEREC-only counters are not touched otherwise.
+ * s_tw_us_record also enables the g_fr_tw_us timeline for PS3_TELEM=1 readers. */
+static volatile int s_fr_on = 0;
+static volatile int s_tw_us_record = 0;
 void (*volatile g_ps3_fr_dump)(void) = 0;   /* sys_ppu_thread.c F8 */
 typedef struct { double t; long long tw_us[17], tw_n[17], busy[2][16], runs[2][16], ef_us, ef_n, reads, pres, draws; unsigned flips; } FrSnap;
 #define FR_N 256
@@ -4488,7 +4606,10 @@ static void fr_start(void)
     static volatile long once = 0;
     if (once || InterlockedExchange(&once, 1)) return;
     const char* e = getenv("FRAMEREC");
+    const char* t = getenv("PS3_TELEM");
+    s_tw_us_record = ((e && *e == '1') || (t && *t == '1'));
     if (!e || *e != '1') return;
+    s_fr_on = 1;
     g_ps3_fr_dump = fr_dump;
     HANDLE h = CreateThread(NULL, 0, fr_thread, NULL, 0, NULL);
     if (h) CloseHandle(h);
@@ -4498,6 +4619,7 @@ static SPU_PM_TLS unsigned t_tw_k;   /* v132: rescans in the open wait */
 static SPU_PM_TLS int t_tw_bw = -1;   /* v132 ABX 0x04: wid counted in g_tw_wid_n by this wait */
 static SPU_PM_TLS int t_tw_event_wid = -1;   /* v226: exact generation this waiter may sleep on */
 static SPU_PM_TLS unsigned t_tw_adapt_scans, t_tw_adapt_pauses;
+static SPU_PM_TLS int t_tw_adapt_on = -1;   /* v228 cached per wait (avoids a call per rescan) */
 /* Wave 35E: per-wait hot-spin statistics stay thread-local during the spin
  * loop and are folded into the shared 10 s counters once in _end(). Keeps
  * the event-wait path free of locked RMW traffic on shared cache lines. */
@@ -4508,7 +4630,6 @@ static SPU_PM_TLS LONG t_tw_event_waits, t_tw_event_wakes, t_tw_event_timeouts;
  * (slot = sub-list 0..3), sub-list EAs at data+0x30..0x3C, entries 8 bytes: (0x00300001, job) or (4, n) = sync.
  * [BJDIAG] every 10 s: waits, jobs done per wait, lanes that advanced per wait, biggest lane share; plus the list
  * layout (job runs between syncs) of the last wait. */
-static int bj_on(void) { static int v = -1; if (v < 0) { const char* e = getenv("BJDIAG"); v = (e && *e == '1'); } return v; }
 static u32 bj_data(void)
 {
     if (!s_workloads[2].in_use) return 0;
@@ -4684,6 +4805,7 @@ void ps3_taskwait_begin_obj(u32 obj)
     t_tw_t0 = tw_now_us();
     g_spurs_tw_open_us = t_tw_t0;
     t_tw_marked = 0; t_tw_k = 0; t_tw_adapt_scans = t_tw_adapt_pauses = 0;
+    t_tw_adapt_on = -1;
     t_tw_spins = 0; t_tw_event_waits = t_tw_event_wakes = t_tw_event_timeouts = 0;
     t_tw_wid = spurs_laneprof_on_cached() ? tw_wid_of_obj(obj) : -1;   /* v97f [TWCUR] */
     if (s_w16p_mode != 0) w16p_begin(t_tw_wid >= 0 ? t_tw_wid : tw_wid_of_obj(obj));   /* v241A W16PROF */
@@ -4733,27 +4855,34 @@ void ps3_taskwait_spin(void)
      * stealing issue/cache bandwidth from the SPU lane that must finish the
      * list. The hook returns to guest code after every wake and rechecks the
      * real predicate, so a spurious wake changes no guest-visible result. */
-    if (k > 64 && t_tw_event_wid >= 0) {
-        LONG before = __atomic_load_n(&s_tw_event_gen[t_tw_event_wid].gen, __ATOMIC_ACQUIRE);
-        t_tw_event_waits++;
-        if (WaitOnAddress((volatile VOID*)&s_tw_event_gen[t_tw_event_wid].gen, &before,
-                          sizeof(before), 1))
-            t_tw_event_wakes++;
-        else
-            t_tw_event_timeouts++;
-    }
-    /* v132 ABX 0x08 "less spinning": after ~64 rescans (~20 us) pause 16x per rescan -- the main thread (HIGHEST,
-     * P-core) re-scanned the job list ~1.8M times/s, taking issue slots and cache lines from the SPU threads it waits on */
-    if ((g_abx & 0x08) && k > 64 && t_tw_event_wid < 0) for (int i = 0; i < 15; i++) YieldProcessor();
-    /* v228: the default less-spinning path above totals 16 PAUSEs including
-     * the unconditional one.  Long waits get 32, then 64 total.  This reduces
-     * issue/cache pressure on the SPU lane which must finish the list without
-     * the scheduler hand-off that regressed TASKWAIT_EVENT. */
-    if (t_tw_event_wid < 0 && k > 256 && taskwait_adapt_active()) {
-        const unsigned extra = k > 1024 ? 48u : 16u;
-        for (unsigned i = 0; i < extra; i++) YieldProcessor();
-        t_tw_adapt_scans++;
-        t_tw_adapt_pauses += extra;
+    if (__builtin_expect(k > 64, 0)) {
+        if (t_tw_event_wid >= 0) {
+            LONG before = __atomic_load_n(&s_tw_event_gen[t_tw_event_wid].gen, __ATOMIC_ACQUIRE);
+            t_tw_event_waits++;
+            if (WaitOnAddress((volatile VOID*)&s_tw_event_gen[t_tw_event_wid].gen, &before,
+                              sizeof(before), 1))
+                t_tw_event_wakes++;
+            else
+                t_tw_event_timeouts++;
+        } else {
+            /* v132 ABX 0x08 "less spinning": after ~64 rescans (~20 us) pause 16x per rescan -- the main thread (HIGHEST,
+             * P-core) re-scanned the job list ~1.8M times/s, taking issue slots and cache lines from the SPU threads it waits on */
+            if (g_abx & 0x08) for (int i = 0; i < 15; i++) YieldProcessor();
+            /* v228: the default less-spinning path above totals 16 PAUSEs including
+             * the unconditional one.  Long waits get 32, then 64 total.  This reduces
+             * issue/cache pressure on the SPU lane which must finish the list without
+             * the scheduler hand-off that regressed TASKWAIT_EVENT. */
+            if (k > 256) {
+                int adapt = t_tw_adapt_on;
+                if (__builtin_expect(adapt < 0, 0)) { adapt = taskwait_adapt_active(); t_tw_adapt_on = adapt; }
+                if (adapt) {
+                    const unsigned extra = k > 1024 ? 48u : 16u;
+                    for (unsigned i = 0; i < extra; i++) YieldProcessor();
+                    t_tw_adapt_scans++;
+                    t_tw_adapt_pauses += extra;
+                }
+            }
+        }
     }
 }
 void ps3_taskwait_end(void)
@@ -4777,10 +4906,17 @@ void ps3_taskwait_end(void)
         InterlockedIncrement64(&s_tw_adapt_waits);
     }
     long long now = tw_now_us(), d = now - t_tw_t0;
-    if (t_tw_wid >= 0 && t_tw_wid <= 16) { g_fr_tw_us[t_tw_wid] += d; g_fr_tw_n[t_tw_wid]++; }   /* v113 */
-    else { g_fr_tw_us[16] += d; g_fr_tw_n[16]++; }
+    if (__builtin_expect(s_tw_us_record, 0)) {
+        const int tw_idx = (t_tw_wid >= 0 && t_tw_wid <= 16) ? t_tw_wid : 16;
+        g_fr_tw_us[tw_idx] += d;   /* v113 (read by the RSX frame report / FRAMEREC) */
+        if (s_fr_on) g_fr_tw_n[tw_idx]++;
+    }
     bj_end(d);   /* v202 */
-    { extern void w6tl_wait(int wid, long long dur_us); w6tl_wait(t_tw_wid, d); }   /* v246 W6TL diagnostic (default off) */
+    {   /* v246 W6TL diagnostic (default off): skip the cross-TU call entirely when unset */
+        static int s_w6tl = -1;
+        if (__builtin_expect(s_w6tl < 0, 0)) { const char* e = getenv("W6TL"); s_w6tl = (e && *e && atoi(e) >= 0) ? 1 : 0; }
+        if (__builtin_expect(s_w6tl != 0, 0)) { extern void w6tl_wait(int wid, long long dur_us); w6tl_wait(t_tw_wid, d); }
+    }
     s_tw_n++; s_tw_us += d; if (d > s_tw_max) s_tw_max = d; if (d < 5) s_tw_fast++;
     if (t_tws_t0 && t_tw_wid >= 0 && t_tw_wid <= 16) {   /* v241A [TWSPLIT]: the tail rescan before the end counts too */
         const unsigned long long n = __rdtsc();
@@ -4855,7 +4991,7 @@ void ps3_taskwait_end(void)
             }
             char r[512]; int q = snprintf(r, sizeof r, "[KICK221] 10s: targeted kicks %ld (woke %ld, %ld fell back to wake-all) | ReadyCountStore per wid:",
                                           InterlockedExchange(&s_kt_calls, 0), InterlockedExchange(&s_kt_woke, 0), InterlockedExchange(&s_kt_fallback, 0));
-            for (int k = 0; k < 16; k++) { const long c = InterlockedExchange(&s_rcs_n[k], 0); if (c && q < (int)sizeof r - 24) q += snprintf(r + q, sizeof r - q, " w%d %ld", k, c); }
+            for (int k = 0; k < 16; k++) { const long c = InterlockedExchange(&s_rcs_n[k].n, 0); if (c && q < (int)sizeof r - 24) q += snprintf(r + q, sizeof r - q, " w%d %ld", k, c); }
             fprintf(stderr, "%s (woke %ld) (abx 0x%X)\n", r, InterlockedExchange(&s_rcs_woke, 0), (unsigned)g_abx);
         }
         s_tw_n = s_tw_us = s_tw_max = s_tw_fast = s_tw_spins = 0; s_tw_win0 = now;
@@ -5077,7 +5213,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                 int m = spurs_taskwait_mode();
                 tw_spin = m == 2 || (m == 1 && (int)(si - s_inst) == 0 && k_part == 0);
             }
-            if (!k_busy_pass && !tw_spin && k_owned && (g_abx & 0x04) && !v242a_feat(&s_v242a_noboost, v242a_ncpu_cached() >= 12 ? 0 : -1)) {   /* v132: no nap while the PPU waits on one of OUR workloads (v242A V242A_NOBOOST: nap) */
+            if (!k_busy_pass && !tw_spin && k_owned && (g_abx & 0x04) && !v242a_feat_auto12(&s_v242a_noboost)) {   /* v132: no nap while the PPU waits on one of OUR workloads (v242A V242A_NOBOOST: nap) */
                 for (u32 rem = k_owned; rem; ) {
                     unsigned w = spurs_ctz32(rem); rem &= rem - 1;
                     if (g_tw_wid_n[w] > 0) { tw_spin = 1; break; }
@@ -5092,7 +5228,6 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
             static int s_inst1_nap = -1;
             if (s_inst1_nap < 0) { const char* e = getenv("SPURS_INST1_NAP"); s_inst1_nap = (e && *e == '1') ? 1 : 0;
                                    fprintf(stderr, "[spurs-kern] v182 audio kernel naps: %s (SPURS_INST1_NAP)\n", s_inst1_nap ? "after 2 ms idle (old)" : "never (spin)"); }
-            const int k_lean = v241a_lean();   /* v241A */
             {   /* v242A V242A_LLSPIN -> spu_channels.c */
                 extern volatile int g_v242a_llspin; extern volatile unsigned g_v242a_ll_cv, g_v242a_ll_y;
                 static int s_ll_init = 0;
@@ -5101,11 +5236,17 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                 const int ll = v242a_feat(&s_v242a_llspin, 0);   /* default 0 (b951 F +0.9, b953 FF with SERIAL -2.6 fps) */
                 if (g_v242a_llspin != ll) g_v242a_llspin = ll;
             }
-            const int k_lean_aud = v242a_lean_bit(0x02), k_lean_spin = v242a_lean_bit(0x01);   /* v242A components (== k_lean by default) */
-            LONGLONG k_aud_t = k_lean_aud ? s_freq / 3333 : s_freq / 500;
-            if (k_hot && k_lean_aud && v242a_feat(&s_v242a_audspin, 0)) {   /* v242A V242A_AUDSPIN */
-                static LONGLONG s_as = -1; if (s_as < 0) { const char* e = getenv("V242A_AUDSPIN_US"); long us = e ? atol(e) : 50; if (us < 0) us = 0; s_as = (LONGLONG)us * s_freq / 1000000; }
-                k_aud_t = s_as;
+            /* v242A lean components: only evaluate the audio ones on the audio kernel and
+             * the kernel-spin one in the idle branch (skips two policy calls per busy pass). */
+            int k_lean_aud = 0;
+            LONGLONG k_aud_t = 0;
+            if (k_hot) {
+                k_lean_aud = v242a_lean_bit(0x02);
+                k_aud_t = k_lean_aud ? s_freq / 3333 : s_freq / 500;
+                if (k_lean_aud && v242a_feat(&s_v242a_audspin, 0)) {   /* v242A V242A_AUDSPIN */
+                    static LONGLONG s_as = -1; if (s_as < 0) { const char* e = getenv("V242A_AUDSPIN_US"); long us = e ? atol(e) : 50; if (us < 0) us = 0; s_as = (LONGLONG)us * s_freq / 1000000; }
+                    k_aud_t = s_as;
+                }
             }
             if (k_hot && (k_busy_pass || (!s_inst1_nap && !k_lean_aud) || now_q - t_last_busy < k_aud_t)) {
                 if (k_busy_pass) {
@@ -5147,6 +5288,8 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
              * timer) per empty pass instead of Sleep(1). PS3_AB=1 cycles 5 (spin, wait) pairs. */
             else {
                 static const int ab_spin[5] = { -1, -1, -1, 2000, -1 }, ab_wait[5] = { -1, -1, -1, 50, -1 };   /* v93: phase 3 = boost owner + 2 ms spin / 50 us naps */   /* v83: PS3_AB phases select TASKWAIT_BOOST modes, idle policy fixed */
+                const int k_lean = v241a_lean();   /* v241A */
+                const int k_lean_spin = v242a_lean_bit_ex(0x01, k_lean);   /* v242A component 01 */
                 static LONGLONG s_wait_us = -1;
                 if (s_wait_us < 0) { const char* e = getenv("SPURS_IDLE_WAIT_US"); s_wait_us = e ? atol(e) : 250; }
                 const int ph = g_ab_mask; /* phase index 0..4 under PS3_AB, else 0 */
@@ -5245,11 +5388,13 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
             static int _seen[MAX_SPURS_INST][16];
             static uint16_t s_seen_done[MAX_SPURS_INST];
             int slot = (int)(si - s_inst);
-            if (__builtin_expect(s_seen_done[slot] != 0xFFFFu, 0)) {
+            u32 poke_rem = (uint16_t)~s_seen_done[slot];
+            if (__builtin_expect(poke_rem != 0, 0)) {
                 const u8* ib = vm_base + ea;
                 u32 sig = ((u32)ib[SPURS_WKL_SIGNAL1] << 8) | ib[SPURS_WKL_SIGNAL1 + 1];
-                for (u32 w = 0; w < 16; w++) {
-                    if (_seen[slot][w] >= 4) { s_seen_done[slot] |= (uint16_t)(1u << w); continue; }
+                while (poke_rem) {
+                    u32 w = spurs_ctz32(poke_rem);
+                    poke_rem &= poke_rem - 1;
                     u8 rc = ib[SPURS_WKL_READY1 + w];
                     if (rc || (sig & (0x8000u >> w))) {
                         if (++_seen[slot][w] >= 4) s_seen_done[slot] |= (uint16_t)(1u << w);
@@ -5377,8 +5522,9 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                 s_fs = e ? atoi(e) : -1; }
               if (s_fs > 0) maxcont = (u8)(s_fs > 6 ? 6 : s_fs); }
             *(vm_base + ea + SPURS_WKL_CURCONT + wid) = gmc ? (u8)gmc : maxcont;
-            LONGLONG _pmt0 = spurs_stats_on() ? spurs_tsc_now() : 0;
-            unsigned long long _spin0 = spurs_stats_on() ? g_spu_spin_polls : 0;
+            const int wl_stats = spurs_stats_on();
+            LONGLONG _pmt0 = wl_stats ? spurs_tsc_now() : 0;
+            unsigned long long _spin0 = wl_stats ? g_spu_spin_polls : 0;
             spurs_wkl_run_lock(wid);   /* v97f */
             if (!spurs_wkl_may_run(ea, wid, arg)) {   /* v102: shut down / removed since the check above */
                 spurs_wkl_run_unlock(wid);
@@ -5472,7 +5618,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
              * every 10 s by kernel thread 0 -- names the workload that serialises a
              * kernel thread (one thread at ~92% while the rest idle). */
             {
-                if (spurs_stats_on()) {
+                if (wl_stats) {
                     typedef struct {
                         _Alignas(64) LONGLONG tsum, tmax;
                         unsigned runs, busy;
@@ -5489,7 +5635,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                     pmts->tsum += d; pmts->runs++;
                     if (d > pmts->tmax) pmts->tmax = d;
                     if (g_spurs_pm_polls) pmts->busy++;
-                    if (sl < 2) { g_fr_runs[sl][wid]++; if (g_spurs_pm_polls) g_fr_busy_us[sl][wid] += d * 1000000 / s_freq2; }   /* v113 */
+                    if (sl < 2 && __builtin_expect(s_fr_on, 0)) { g_fr_runs[sl][wid]++; if (g_spurs_pm_polls) g_fr_busy_us[sl][wid] += d * 1000000 / s_freq2; }   /* v113 */
                     pmts->spin += g_spu_spin_polls - _spin0;
                     if (k_part == 0 && t1_q - s_last_rep[sl] > 10 * s_freq2) {
                         double win = (double)(t1_q - s_last_rep[sl]) / (double)s_freq2;
@@ -5603,16 +5749,18 @@ s32 cellSpursReadyCountStore(CellSpurs* spurs, CellSpursWorkloadId wid,
     /* The real store: the instance byte the kernel (poll thread) watches. */
     *(vm_base + (u32)(uintptr_t)spurs + SPURS_WKL_READY1 + wid) = (u8)value;
     if (wid < 16) {   /* v221A V221A_RCS: the kernel that owns wid sees the new ready count now, not after its nap */
-        InterlockedIncrement(&s_rcs_n[wid]);
+        InterlockedIncrement(&s_rcs_n[wid].n);
         if ((int)wid == bjc_wid() && bj_on() && bjev_on()) { const unsigned long long t = __rdtsc(); bjev_add(t, t, -1, (int)value, 2); }   /* v241A */
         if (value && v221a_on() && v221a_env(2)) { const long k = ps3_spurs_kick_wid((int)wid); if (k) InterlockedExchangeAdd(&s_rcs_woke, k); }
     }
     {   static int _n = 0;
-        if (_n < 32)
-            printf("[cellSpurs] ReadyCountStore(wid=%u, value=%u)\n", wid, value);
-        else if (_n == 32)
-            printf("[cellSpurs] ReadyCountStore further logs suppressed\n");
-        if (_n <= 32) _n++;   /* v221A: no shared-line RMW per call after the cap */
+        if (__builtin_expect(_n < 33, 0)) {
+            if (_n < 32)
+                printf("[cellSpurs] ReadyCountStore(wid=%u, value=%u)\n", wid, value);
+            else
+                printf("[cellSpurs] ReadyCountStore further logs suppressed\n");
+            _n++;   /* v221A: no shared-line RMW per call after the cap */
+        }
     }
     return CELL_OK;
 }
@@ -5771,12 +5919,17 @@ s32 cellSpursEventFlagSet(CellSpursEventFlag* eventFlag, u16 bits)
     return CELL_OK;
 }
 
+static int ef_stats_on(void)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) on = getenv("SPURS_EF_STATS") ? 1 : 0;
+    return on;
+}
 /* SPURS_EF_STATS=1: per flag, how many PPU waits completed in the last 5 s
  * and their mean / max duration -- one SPU task round trip each. */
 static void ef_wait_stats(uint32_t ea, long long t0)
 {
-    static int on = -1; if (on < 0) on = getenv("SPURS_EF_STATS") ? 1 : 0;
-    if (!on) return;
+    if (!ef_stats_on()) return;
     static uint32_t fea[8]; static unsigned n[8]; static double sum[8], mx[8];
     static long long last; static SRWLOCK lk = SRWLOCK_INIT;
     LARGE_INTEGER now, f; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&f);
@@ -5821,20 +5974,19 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
      * (an SPU set that does not reach ef_line_committed, e.g. a plain DMA PUT, wakes nobody). Spinning
      * outside the lock keeps the SPU-side set paths (spurs_ef_set_from_spu takes ef_lock) unblocked. */
     {   static int spin_us = -1;
-        static LONGLONG s_ef_freq = 0;
         if (__builtin_expect(spin_us < 0, 0)) { const char* e = getenv("SPURS_EF_SPIN_US"); spin_us = e ? atoi(e) : 500; if (spin_us < 0) spin_us = 0;
                            fprintf(stderr, "[cellSpurs] v111 EventFlagWait: spin up to %d us on the flag word before the CV wait (SPURS_EF_SPIN_US)\n", spin_us); }
-        if (spin_us > 0 && !v242a_lean_bit(0x10)) {   /* v241A lean: no pre-spin (v242A: component 10) */
+        if (spin_us > 0) {
             u16 cur = vm_read16(ea + EF_EVENTS);
-            if (!(mode == CELL_SPURS_EVENT_FLAG_AND ? ((cur & pattern) == pattern) : ((cur & pattern) != 0))) {
-                if (__builtin_expect(!s_ef_freq, 0)) { LARGE_INTEGER sf; QueryPerformanceFrequency(&sf); s_ef_freq = sf.QuadPart; }
-                LARGE_INTEGER st0, st; QueryPerformanceCounter(&st0);
-                const long long lim = (long long)s_ef_freq * spin_us / 1000000;
+            const int met = (mode == CELL_SPURS_EVENT_FLAG_AND) ? ((cur & pattern) == pattern) : ((cur & pattern) != 0);
+            if (!met && !v242a_lean_bit(0x10)) {   /* v241A lean: no pre-spin (v242A: component 10) */
+                const LONGLONG sf = spurs_tsc_freq();
+                const LONGLONG dl = spurs_tsc_now() + (LONGLONG)spin_us * sf / 1000000;
                 for (unsigned it = 0;; it++) {
                     YieldProcessor();
                     cur = vm_read16(ea + EF_EVENTS);
                     if (mode == CELL_SPURS_EVENT_FLAG_AND ? ((cur & pattern) == pattern) : ((cur & pattern) != 0)) break;
-                    if ((it & 63) == 63) { QueryPerformanceCounter(&st); if (st.QuadPart - st0.QuadPart > lim) break; }
+                    if ((it & 63) == 63) { if (spurs_tsc_now() >= dl) break; }
                 }
             }
         }
@@ -5857,7 +6009,10 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
     u16 current;
     __atomic_add_fetch(&sync->waiters, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&s_ef_ppu_waiters, 1, __ATOMIC_SEQ_CST);
-    LARGE_INTEGER ef_t0; QueryPerformanceCounter(&ef_t0);
+    const int ef_stats = ef_stats_on();
+    const int fr_on = s_fr_on;
+    LARGE_INTEGER ef_t0; ef_t0.QuadPart = 0;
+    if (ef_stats || fr_on) QueryPerformanceCounter(&ef_t0);
     for (;;) {
         current = vm_read16(ea + EF_EVENTS);
 
@@ -5895,8 +6050,8 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
     __atomic_sub_fetch(&s_ef_ppu_waiters, 1, __ATOMIC_SEQ_CST);
     __atomic_sub_fetch(&sync->waiters, 1, __ATOMIC_RELEASE);
     if (g_ftl_line && g_ftl_line != 0xFFFFFFFFu && (ea & ~127u) == g_ftl_line) { ps3_ftl(9, ea, current); ps3_fiosreq_woke(ea, current); }   /* v115/v118 */
-    ef_wait_stats(ea, ef_t0.QuadPart);
-    { static LONGLONG s_fr_freq = 0;
+    if (ef_stats) ef_wait_stats(ea, ef_t0.QuadPart);
+    if (__builtin_expect(fr_on, 0)) { static LONGLONG s_fr_freq = 0;
       if (__builtin_expect(!s_fr_freq, 0)) { LARGE_INTEGER ff; QueryPerformanceFrequency(&ff); s_fr_freq = ff.QuadPart; }
       LARGE_INTEGER fn; QueryPerformanceCounter(&fn);   /* v113 FRAMEREC */
       g_fr_ef_us += (fn.QuadPart - ef_t0.QuadPart) * 1000000 / s_fr_freq; g_fr_ef_n++; }
@@ -6770,12 +6925,14 @@ s32 cellSpursQueuePushBody(u64 queue_ea, u64 data_ea, u32 isBlocking)
 
     static int _n = 0;
     if (!s_exp) {
-        if (_n < 8)
-            printf("[cellSpurs] QueuePushBody(q=0x%08X data=0x%08X blocking=%u)\n",
-                   (u32)queue_ea, (u32)data_ea, isBlocking);
-        else if (_n == 8)
-            printf("[cellSpurs] QueuePushBody further logs suppressed\n");
-        _n++;
+        if (__builtin_expect(_n < 9, 0)) {
+            if (_n < 8)
+                printf("[cellSpurs] QueuePushBody(q=0x%08X data=0x%08X blocking=%u)\n",
+                       (u32)queue_ea, (u32)data_ea, isBlocking);
+            else
+                printf("[cellSpurs] QueuePushBody further logs suppressed\n");
+            _n++;
+        }
         return CELL_OK;
     }
 
@@ -7314,7 +7471,8 @@ static int fios_hle_try(uint32_t q, uint32_t data)
 s32 _cellSpursLFQueuePushBody(u64 queue_ea, u64 data_ea, u32 isBlocking)
 {
     if (data_ea && fios_hle_try((uint32_t)queue_ea, (uint32_t)data_ea)) return CELL_OK;   /* v119 FIOS_HLE */
-    ps3_fiosreq_push((uint32_t)queue_ea, (uint32_t)data_ea, vm_read32((uint32_t)queue_ea + 0x10));   /* v117 */
+    if (__builtin_expect(s_rq_n < 0 || s_rq != NULL, 0))   /* v117 capture: skip the call when inactive */
+        ps3_fiosreq_push((uint32_t)queue_ea, (uint32_t)data_ea, vm_read32((uint32_t)queue_ea + 0x10));
     if (ftl_line()) ps3_ftl(1, (uint32_t)queue_ea, 0);   /* v115 */
     if (!queue_ea || !data_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
 

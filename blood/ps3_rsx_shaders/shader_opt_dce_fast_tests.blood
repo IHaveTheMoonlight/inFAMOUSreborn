@@ -1,0 +1,605 @@
+namespace ps3_rsx_shaders
+
+// ============================================================================
+// Unit, Edge-Case, Exhaustive Swizzle, OOB & Zero-Alloc Budget Tests for
+// shader_opt_dce_fast.blood
+//
+// Every test name contains "shader_opt_dce" so
+//   blood test ps3_rsx_shaders -k shader_opt_dce
+// runs the complete suite. All private test helpers use the `sh_dce_t_`
+// prefix to avoid collisions with other files in `ps3_rsx_shaders`.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn sh_dce_t_swz_ref_compose(outer: u8, inner: u8) -> u8 {
+    let result: u8 = 0u8
+    let i: u8 = 0u8
+    while i < 4u8 {
+        let outer_lane = (outer >> (i << 1u8)) & 3u8
+        let inner_lane = (inner >> (outer_lane << 1u8)) & 3u8
+        result |= inner_lane << (i << 1u8)
+        i += 1u8
+    }
+    result
+}
+
+@overflow(wrap)
+priv fn sh_dce_t_swz_ref_identity(swz: u8, writemask: u8) -> u32 {
+    let m = writemask & 0xFu8
+    let i: u8 = 0u8
+    while i < 4u8 {
+        if ((m >> i) & 1u8) != 0u8 {
+            let lane = (swz >> (i << 1u8)) & 3u8
+            if lane != i {
+                return 0u32
+            }
+        }
+        i += 1u8
+    }
+    1u32
+}
+
+@inline
+@overflow(wrap)
+priv fn sh_dce_t_f32_close(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sh_dce_t_z_swizzle_compose(outer: u8, inner: u8) -> u8 {
+    native_rsx_shader_swizzle_compose(outer, inner)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sh_dce_t_z_swizzle_identity(swz: u8, writemask: u8) -> u32 {
+    native_rsx_shader_swizzle_is_identity(swz, writemask)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sh_dce_t_z_liveness_dce(
+    def_reg: [u8],
+    use_a: [u8],
+    use_b: [u8],
+    use_c: [u8],
+    side_fx: [u8],
+    insn_count: u32,
+    live_out_mask: u64,
+    mut out_keep: [u8],
+) -> i32 {
+    native_rsx_shader_liveness_dce(
+        def_reg,
+        use_a,
+        use_b,
+        use_c,
+        side_fx,
+        insn_count,
+        live_out_mask,
+        mut out_keep,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sh_dce_t_z_const_fold(
+    op: u32,
+    a4: [f32],
+    b4: [f32],
+    c4: [f32],
+    mut out4: [f32],
+) -> i32 {
+    native_rsx_shader_const_fold_f32x4(op, a4, b4, c4, mut out4)
+}
+
+// ============================================================================
+// 1. Swizzle composition: exhaustive reference, identity laws, associativity
+// ============================================================================
+
+test "shader_opt_dce swizzle compose exhaustive reference and algebra" {
+    // Identity is x->x, y->y, z->z, w->w.
+    assert native_rsx_shader_swizzle_compose(0xE4u8, 0xE4u8) == 0xE4u8
+
+    // Reversed swizzle 0x1B maps (x,y,z,w) <- (w,z,y,x).
+    // Broadcast-x outer reads inner lane x = w, yielding broadcast-w (0xFF).
+    assert native_rsx_shader_swizzle_compose(0x00u8, 0x1Bu8) == 0xFFu8
+    // Broadcast-w outer reads inner lane w = x, yielding broadcast-x (0x00).
+    assert native_rsx_shader_swizzle_compose(0xFFu8, 0x1Bu8) == 0x00u8
+
+    // Exhaustive 256 x 256 pair check against the lane-by-lane reference.
+    let outer_i: u64 = 0u64
+    while outer_i < 256u64 {
+        let outer = outer_i.to_u8()
+        let inner_i: u64 = 0u64
+        while inner_i < 256u64 {
+            let inner = inner_i.to_u8()
+            let got = native_rsx_shader_swizzle_compose(outer, inner)
+            let want = sh_dce_t_swz_ref_compose(outer, inner)
+            assert got == want
+            inner_i += 1u64
+        }
+        outer_i += 1u64
+    }
+
+    // Left/right identity over all 256 swizzles.
+    let s_i: u64 = 0u64
+    while s_i < 256u64 {
+        let s = s_i.to_u8()
+        assert native_rsx_shader_swizzle_compose(s, 0xE4u8) == s
+        assert native_rsx_shader_swizzle_compose(0xE4u8, s) == s
+        s_i += 1u64
+    }
+
+    // Associativity: compose(compose(a,b),c) == compose(a,compose(b,c)).
+    let a_i: u64 = 0u64
+    while a_i < 256u64 {
+        let a = a_i.to_u8()
+        let b_i: u64 = 0u64
+        while b_i < 256u64 {
+            let b = b_i.to_u8()
+            let c = ((a_i * 37u64 + b_i * 11u64 + 5u64) & 0xFFu64).to_u8()
+            let left = native_rsx_shader_swizzle_compose(
+                native_rsx_shader_swizzle_compose(a, b),
+                c,
+            )
+            let right = native_rsx_shader_swizzle_compose(
+                a,
+                native_rsx_shader_swizzle_compose(b, c),
+            )
+            assert left == right
+            b_i += 1u64
+        }
+        a_i += 1u64
+    }
+}
+
+// ============================================================================
+// 2. Swizzle identity under full, partial and zero writemasks
+// ============================================================================
+
+test "shader_opt_dce swizzle identity partial writemasks" {
+    // Identity swizzle matches every writemask (high bits ignored).
+    let m: u64 = 0u64
+    while m < 16u64 {
+        assert native_rsx_shader_swizzle_is_identity(0xE4u8, m.to_u8()) == 1u32
+        assert native_rsx_shader_swizzle_is_identity(0xE4u8, (m.to_u8() | 0xF0u8)) == 1u32
+        m += 1u64
+    }
+
+    // Zero active lanes are vacuously identity.
+    assert native_rsx_shader_swizzle_is_identity(0x00u8, 0x00u8) == 1u32
+    assert native_rsx_shader_swizzle_is_identity(0xFFu8, 0xF0u8) == 1u32
+
+    // Broadcast-x (0x00): identity only when lane x is the sole active lane.
+    assert native_rsx_shader_swizzle_is_identity(0x00u8, 0x1u8) == 1u32
+    assert native_rsx_shader_swizzle_is_identity(0x00u8, 0x2u8) == 0u32
+    assert native_rsx_shader_swizzle_is_identity(0x00u8, 0x5u8) == 0u32
+
+    // Swizzle wrong only on lane y (x->x, y->x, z->z, w->w = 0xE0).
+    assert native_rsx_shader_swizzle_is_identity(0xE0u8, 0xDu8) == 1u32
+    assert native_rsx_shader_swizzle_is_identity(0xE0u8, 0x2u8) == 0u32
+    assert native_rsx_shader_swizzle_is_identity(0xE0u8, 0xFu8) == 0u32
+    // High writemask bits are ignored: 0xFA & 0xF = 0xA (y,w).
+    assert native_rsx_shader_swizzle_is_identity(0xE0u8, 0xFAu8) == 0u32
+    assert native_rsx_shader_swizzle_is_identity(0xE4u8, 0xFAu8) == 1u32
+
+    // Exhaustive 256 swizzles x 16 writemasks against the reference.
+    let s_i: u64 = 0u64
+    while s_i < 256u64 {
+        let swz = s_i.to_u8()
+        let mask_i: u64 = 0u64
+        while mask_i < 16u64 {
+            let mask = mask_i.to_u8()
+            let got = native_rsx_shader_swizzle_is_identity(swz, mask)
+            let want = sh_dce_t_swz_ref_identity(swz, mask)
+            assert got == want
+            // Only 1u32 or 0u32 may be returned.
+            assert got == 0u32 || got == 1u32
+            mask_i += 1u64
+        }
+        s_i += 1u64
+    }
+}
+
+// ============================================================================
+// 3. Backward liveness DCE
+// ============================================================================
+
+test "shader_opt_dce liveness backward chain and side effects" {
+    // 0: def r5
+    // 1: def r6
+    // 2: def r0
+    // 3: def r1, use r0
+    // 4: def r2, use r1, r5
+    // 5: def r3, use r2, r6
+    // 6: def r7, use r3, SIDE EFFECT
+    // 7: def r9, use r10 (dead)
+    let def_reg: [u8; 8] = [5u8, 6u8, 0u8, 1u8, 2u8, 3u8, 7u8, 9u8]
+    let use_a: [u8; 8] = [0xFFu8, 0xFFu8, 0xFFu8, 0u8, 1u8, 2u8, 3u8, 10u8]
+    let use_b: [u8; 8] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 5u8, 6u8, 0xFFu8, 0xFFu8]
+    let use_c: [u8; 8] = [0xFFu8; 8]
+    let side_fx: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8]
+    let keep: [u8; 8] = [0xAAu8; 8]
+
+    let rc = native_rsx_shader_liveness_dce(
+        def_reg, use_a, use_b, use_c, side_fx, 8u32, 0u64, mut keep,
+    )
+    assert rc == 7i32
+    let i: u64 = 0u64
+    while i < 7u64 {
+        assert keep[i] == 1u8
+        i += 1u64
+    }
+    assert keep[7] == 0u8
+}
+
+test "shader_opt_dce liveness live_out mask, overwrite kill and same-reg use" {
+    // 0: def r0
+    // 1: def r1, use r0
+    // 2: def r2, use r1
+    // 3: def r0 (overwrite)
+    // 4: def r3, use r0
+    // 5: def r4, use r3
+    let def_reg: [u8; 6] = [0u8, 1u8, 2u8, 0u8, 3u8, 4u8]
+    let use_a: [u8; 6] = [0xFFu8, 0u8, 0xFFu8, 0xFFu8, 0u8, 3u8]
+    let use_b: [u8; 6] = [0xFFu8, 0xFFu8, 1u8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let use_c: [u8; 6] = [0xFFu8; 6]
+    let side_fx: [u8; 6] = [0u8; 6]
+
+    // Live out r4: keeps the second r0 definition (3), r3 (4), r4 (5).
+    // The overwritten first r0 and its dead producers (1, 2) are dropped.
+    let keep4: [u8; 6] = [0xAAu8; 6]
+    assert native_rsx_shader_liveness_dce(
+        def_reg, use_a, use_b, use_c, side_fx, 6u32, 1u64 << 4u64, mut keep4,
+    ) == 3i32
+    assert keep4[0] == 0u8 && keep4[1] == 0u8 && keep4[2] == 0u8
+    assert keep4[3] == 1u8 && keep4[4] == 1u8 && keep4[5] == 1u8
+
+    // Live out r2: keeps r2 (2), r1 (1), and the original r0 (0);
+    // the later overwrite (3) and its chain (4, 5) are dead.
+    let keep2: [u8; 6] = [0xAAu8; 6]
+    assert native_rsx_shader_liveness_dce(
+        def_reg, use_a, use_b, use_c, side_fx, 6u32, 1u64 << 2u64, mut keep2,
+    ) == 3i32
+    assert keep2[0] == 1u8 && keep2[1] == 1u8 && keep2[2] == 1u8
+    assert keep2[3] == 0u8 && keep2[4] == 0u8 && keep2[5] == 0u8
+
+    // Same-register use and def keeps the preceding definition live.
+    let sd_def: [u8; 2] = [7u8, 7u8]
+    let sd_ua: [u8; 2] = [0xFFu8, 7u8]
+    let sd_none: [u8; 2] = [0xFFu8, 0xFFu8]
+    let sd_sfx: [u8; 2] = [0u8, 0u8]
+    let sd_keep: [u8; 2] = [0xAAu8; 2]
+    assert native_rsx_shader_liveness_dce(
+        sd_def, sd_ua, sd_none, sd_none, sd_sfx, 2u32, 1u64 << 7u64, mut sd_keep,
+    ) == 2i32
+    assert sd_keep[0] == 1u8 && sd_keep[1] == 1u8
+}
+
+test "shader_opt_dce liveness dead uses ignored, no-def side effects, reg 63" {
+    // Dead instruction's uses must not pull earlier definitions live.
+    // 0: def r10
+    // 1: def r11, use r10
+    // 2: def 0xFF, SIDE EFFECT (no uses)
+    let def_reg: [u8; 3] = [10u8, 11u8, 0xFFu8]
+    let use_a: [u8; 3] = [0xFFu8, 10u8, 0xFFu8]
+    let use_b: [u8; 3] = [0xFFu8; 3]
+    let use_c: [u8; 3] = [0xFFu8; 3]
+    let side_fx: [u8; 3] = [0u8, 0u8, 0x80u8]
+    let keep: [u8; 3] = [0xAAu8; 3]
+    assert native_rsx_shader_liveness_dce(
+        def_reg, use_a, use_b, use_c, side_fx, 3u32, 0u64, mut keep,
+    ) == 1i32
+    assert keep[0] == 0u8 && keep[1] == 0u8 && keep[2] == 1u8
+
+    // Highest register bit 63 in live_out_mask, reg 63 use via use_c.
+    let hi_def: [u8; 2] = [63u8, 5u8]
+    let hi_ua: [u8; 2] = [0xFFu8, 0xFFu8]
+    let hi_ub: [u8; 2] = [0xFFu8, 0xFFu8]
+    let hi_uc: [u8; 2] = [0xFFu8, 0xFFu8]
+    let hi_sfx: [u8; 2] = [0u8, 0u8]
+    let hi_keep: [u8; 2] = [0xAAu8; 2]
+    assert native_rsx_shader_liveness_dce(
+        hi_def, hi_ua, hi_ub, hi_uc, hi_sfx, 2u32, 1u64 << 63u64, mut hi_keep,
+    ) == 1i32
+    assert hi_keep[0] == 1u8 && hi_keep[1] == 0u8
+
+    let use63_def: [u8; 2] = [63u8, 0xFFu8]
+    let use63_ua: [u8; 2] = [0xFFu8, 0xFFu8]
+    let use63_ub: [u8; 2] = [0xFFu8, 0xFFu8]
+    let use63_uc: [u8; 2] = [0xFFu8, 63u8]
+    let use63_sfx: [u8; 2] = [0u8, 1u8]
+    let use63_keep: [u8; 2] = [0xAAu8; 2]
+    assert native_rsx_shader_liveness_dce(
+        use63_def, use63_ua, use63_ub, use63_uc, use63_sfx, 2u32, 0u64, mut use63_keep,
+    ) == 2i32
+    assert use63_keep[0] == 1u8 && use63_keep[1] == 1u8
+
+    // Register 0 live out and a dead no-def instruction.
+    let lo_def: [u8; 2] = [0xFFu8, 0u8]
+    let lo_ua: [u8; 2] = [0xFFu8, 0xFFu8]
+    let lo_ub: [u8; 2] = [0xFFu8, 0xFFu8]
+    let lo_uc: [u8; 2] = [0xFFu8, 0xFFu8]
+    let lo_sfx: [u8; 2] = [0u8, 0u8]
+    let lo_keep: [u8; 2] = [0xAAu8; 2]
+    assert native_rsx_shader_liveness_dce(
+        lo_def, lo_ua, lo_ub, lo_uc, lo_sfx, 2u32, 1u64, mut lo_keep,
+    ) == 1i32
+    assert lo_keep[0] == 0u8 && lo_keep[1] == 1u8
+}
+
+test "shader_opt_dce liveness empty, extra capacity and OOB validation" {
+    // Zero instructions succeeds even with empty slices and writes nothing.
+    let empty_u8: [u8; 0] = []
+    let untouched: [u8; 2] = [0xAAu8, 0x55u8]
+    assert native_rsx_shader_liveness_dce(
+        empty_u8, empty_u8, empty_u8, empty_u8, empty_u8, 0u32, 0xFFFFFFFFFFFFFFFFu64,
+        mut untouched,
+    ) == 0i32
+    assert untouched[0] == 0xAAu8 && untouched[1] == 0x55u8
+
+    // Entries past insn_count are left untouched.
+    let def4: [u8; 4] = [0u8, 1u8, 2u8, 3u8]
+    let ua4: [u8; 4] = [0xFFu8, 0u8, 0xFFu8, 0xFFu8]
+    let ub4: [u8; 4] = [0xFFu8; 4]
+    let uc4: [u8; 4] = [0xFFu8; 4]
+    let sfx4: [u8; 4] = [0u8, 1u8, 0u8, 0u8]
+    let keep4: [u8; 4] = [0xAAu8; 4]
+    assert native_rsx_shader_liveness_dce(
+        def4, ua4, ub4, uc4, sfx4, 2u32, 0u64, mut keep4,
+    ) == 2i32
+    assert keep4[0] == 1u8 && keep4[1] == 1u8
+    assert keep4[2] == 0xAAu8 && keep4[3] == 0xAAu8
+
+    // Each input slice shorter than insn_count is rejected without writes.
+    let def3: [u8; 3] = [0u8, 1u8, 2u8]
+    let def2: [u8; 2] = [0u8, 1u8]
+    let ua3: [u8; 3] = [0xFFu8, 0u8, 0xFFu8]
+    let ub3: [u8; 3] = [0xFFu8; 3]
+    let uc3: [u8; 3] = [0xFFu8; 3]
+    let sfx3: [u8; 3] = [0u8, 1u8, 0u8]
+    let out3: [u8; 3] = [0xCCu8; 3]
+
+    assert native_rsx_shader_liveness_dce(
+        def2, ua3, ub3, uc3, sfx3, 3u32, 0u64, mut out3,
+    ) == -1i32
+    assert out3[0] == 0xCCu8 && out3[1] == 0xCCu8 && out3[2] == 0xCCu8
+
+    assert native_rsx_shader_liveness_dce(
+        def3, def2, ub3, uc3, sfx3, 3u32, 0u64, mut out3,
+    ) == -1i32
+    assert out3[0] == 0xCCu8 && out3[1] == 0xCCu8 && out3[2] == 0xCCu8
+
+    assert native_rsx_shader_liveness_dce(
+        def3, ua3, def2, uc3, sfx3, 3u32, 0u64, mut out3,
+    ) == -1i32
+    assert out3[0] == 0xCCu8 && out3[1] == 0xCCu8 && out3[2] == 0xCCu8
+
+    assert native_rsx_shader_liveness_dce(
+        def3, ua3, ub3, def2, sfx3, 3u32, 0u64, mut out3,
+    ) == -1i32
+    assert out3[0] == 0xCCu8 && out3[1] == 0xCCu8 && out3[2] == 0xCCu8
+
+    assert native_rsx_shader_liveness_dce(
+        def3, ua3, ub3, uc3, def2, 3u32, 0u64, mut out3,
+    ) == -1i32
+    assert out3[0] == 0xCCu8 && out3[1] == 0xCCu8 && out3[2] == 0xCCu8
+
+    let out2: [u8; 2] = [0xCCu8, 0xDDu8]
+    assert native_rsx_shader_liveness_dce(
+        def3, ua3, ub3, uc3, sfx3, 3u32, 0u64, mut out2,
+    ) == -1i32
+    assert out2[0] == 0xCCu8 && out2[1] == 0xDDu8
+
+    // Invalid register operands (>= 64 and not 0xFF) are rejected up front.
+    let bad_def: [u8; 3] = [0u8, 64u8, 2u8]
+    let bad_ua: [u8; 3] = [0xFFu8, 0xFEu8, 0xFFu8]
+    let bad_ub: [u8; 3] = [0xFFu8, 64u8, 0xFFu8]
+    let bad_uc: [u8; 3] = [0xFFu8, 200u8, 0xFFu8]
+    let out_sentinel: [u8; 3] = [0xCCu8; 3]
+
+    assert native_rsx_shader_liveness_dce(
+        bad_def, ua3, ub3, uc3, sfx3, 3u32, 0u64, mut out_sentinel,
+    ) == -1i32
+    assert out_sentinel[0] == 0xCCu8 && out_sentinel[1] == 0xCCu8 && out_sentinel[2] == 0xCCu8
+
+    assert native_rsx_shader_liveness_dce(
+        def3, bad_ua, ub3, uc3, sfx3, 3u32, 0u64, mut out_sentinel,
+    ) == -1i32
+    assert out_sentinel[0] == 0xCCu8 && out_sentinel[1] == 0xCCu8 && out_sentinel[2] == 0xCCu8
+
+    assert native_rsx_shader_liveness_dce(
+        def3, ua3, bad_ub, uc3, sfx3, 3u32, 0u64, mut out_sentinel,
+    ) == -1i32
+    assert out_sentinel[0] == 0xCCu8 && out_sentinel[1] == 0xCCu8 && out_sentinel[2] == 0xCCu8
+
+    assert native_rsx_shader_liveness_dce(
+        def3, ua3, ub3, bad_uc, sfx3, 3u32, 0u64, mut out_sentinel,
+    ) == -1i32
+    assert out_sentinel[0] == 0xCCu8 && out_sentinel[1] == 0xCCu8 && out_sentinel[2] == 0xCCu8
+
+    // insn_count exceeding i32 range or slice lengths is rejected.
+    assert native_rsx_shader_liveness_dce(
+        def3, ua3, ub3, uc3, sfx3, 0x80000000u32, 0u64, mut out_sentinel,
+    ) == -1i32
+    assert native_rsx_shader_liveness_dce(
+        def3, ua3, ub3, uc3, sfx3, 4u32, 0u64, mut out_sentinel,
+    ) == -1i32
+    assert out_sentinel[0] == 0xCCu8 && out_sentinel[1] == 0xCCu8 && out_sentinel[2] == 0xCCu8
+}
+
+// ============================================================================
+// 4. f32x4 constant folding: all nine ops
+// ============================================================================
+
+test "shader_opt_dce const fold ADD SUB MUL MAD" {
+    let a: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let b: [f32; 4] = [10.0f32, 20.0f32, 30.0f32, 40.0f32]
+    let c: [f32; 4] = [0.5f32, 1.5f32, 2.5f32, 3.5f32]
+    let out: [f32; 4] = [0.0f32; 4]
+
+    assert native_rsx_shader_const_fold_f32x4(0u32, a, b, c, mut out) == 1i32
+    assert out[0] == 11.0f32 && out[1] == 22.0f32
+    assert out[2] == 33.0f32 && out[3] == 44.0f32
+
+    assert native_rsx_shader_const_fold_f32x4(1u32, a, b, c, mut out) == 1i32
+    assert out[0] == -9.0f32 && out[1] == -18.0f32
+    assert out[2] == -27.0f32 && out[3] == -36.0f32
+
+    assert native_rsx_shader_const_fold_f32x4(2u32, a, b, c, mut out) == 1i32
+    assert out[0] == 10.0f32 && out[1] == 40.0f32
+    assert out[2] == 90.0f32 && out[3] == 160.0f32
+
+    assert native_rsx_shader_const_fold_f32x4(3u32, a, b, c, mut out) == 1i32
+    assert out[0] == 10.5f32 && out[1] == 41.5f32
+    assert out[2] == 92.5f32 && out[3] == 163.5f32
+
+    // Fractional MAD folded with a small tolerance (non-contracted mul+add).
+    let fa: [f32; 4] = [0.1f32, 0.2f32, 0.3f32, 0.4f32]
+    let fb: [f32; 4] = [0.5f32, 0.25f32, 0.75f32, 1.5f32]
+    let fc: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    assert native_rsx_shader_const_fold_f32x4(3u32, fa, fb, fc, mut out) == 1i32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert sh_dce_t_f32_close(out[i], fa[i] * fb[i] + fc[i], 0.000001f32)
+        i += 1u64
+    }
+}
+
+test "shader_opt_dce const fold MIN MAX DP3 DP4 SAT" {
+    let a: [f32; 4] = [-2.0f32, 5.0f32, 0.0f32, 3.5f32]
+    let b: [f32; 4] = [1.0f32, 2.0f32, 0.0f32, 7.0f32]
+    let c: [f32; 4] = [0.25f32; 4]
+    let out: [f32; 4] = [0.0f32; 4]
+
+    assert native_rsx_shader_const_fold_f32x4(4u32, a, b, c, mut out) == 1i32
+    assert out[0] == -2.0f32 && out[1] == 2.0f32
+    assert out[2] == 0.0f32 && out[3] == 3.5f32
+
+    assert native_rsx_shader_const_fold_f32x4(5u32, a, b, c, mut out) == 1i32
+    assert out[0] == 1.0f32 && out[1] == 5.0f32
+    assert out[2] == 0.0f32 && out[3] == 7.0f32
+
+    // DP3 / DP4 broadcast the scalar dot product to all four lanes.
+    let da: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let db: [f32; 4] = [5.0f32, 6.0f32, 7.0f32, 8.0f32]
+    assert native_rsx_shader_const_fold_f32x4(6u32, da, db, c, mut out) == 1i32
+    assert out[0] == 38.0f32 && out[1] == 38.0f32
+    assert out[2] == 38.0f32 && out[3] == 38.0f32
+
+    assert native_rsx_shader_const_fold_f32x4(7u32, da, db, c, mut out) == 1i32
+    assert out[0] == 70.0f32 && out[1] == 70.0f32
+    assert out[2] == 70.0f32 && out[3] == 70.0f32
+
+    // DP3 ignores lane w while DP4 includes it.
+    let dw_a: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 100.0f32]
+    let dw_b: [f32; 4] = [4.0f32, 5.0f32, 6.0f32, 1000.0f32]
+    assert native_rsx_shader_const_fold_f32x4(6u32, dw_a, dw_b, c, mut out) == 1i32
+    assert out[0] == 32.0f32 && out[1] == 32.0f32
+    assert out[2] == 32.0f32 && out[3] == 32.0f32
+    assert native_rsx_shader_const_fold_f32x4(7u32, dw_a, dw_b, c, mut out) == 1i32
+    assert out[0] == 100032.0f32 && out[1] == 100032.0f32
+    assert out[2] == 100032.0f32 && out[3] == 100032.0f32
+
+    // SAT clamps each lane to [0, 1], ignoring b and c.
+    let sa: [f32; 4] = [-2.0f32, -0.5f32, 0.25f32, 3.0f32]
+    let sb: [f32; 4] = [99.0f32, -99.0f32, 99.0f32, -99.0f32]
+    let sc: [f32; 4] = [42.0f32; 4]
+    assert native_rsx_shader_const_fold_f32x4(8u32, sa, sb, sc, mut out) == 1i32
+    assert out[0] == 0.0f32 && out[1] == 0.0f32
+    assert out[2] == 0.25f32 && out[3] == 1.0f32
+
+    // SAT boundary values and infinities.
+    let ba: [f32; 4] = [0.0f32, 1.0f32, std.f32.NEG_INFINITY, std.f32.INFINITY]
+    assert native_rsx_shader_const_fold_f32x4(8u32, ba, sb, sc, mut out) == 1i32
+    assert out[0] == 0.0f32 && out[1] == 1.0f32
+    assert out[2] == 0.0f32 && out[3] == 1.0f32
+}
+
+test "shader_opt_dce const fold unknown op, OOB and extra capacity" {
+    let a: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let b: [f32; 4] = [5.0f32, 6.0f32, 7.0f32, 8.0f32]
+    let c: [f32; 4] = [9.0f32, 10.0f32, 11.0f32, 12.0f32]
+    let sentinel: [f32; 4] = [7.0f32, 7.0f32, 7.0f32, 7.0f32]
+
+    // Unknown opcodes return 0 and leave the output untouched.
+    assert native_rsx_shader_const_fold_f32x4(9u32, a, b, c, mut sentinel) == 0i32
+    assert sentinel[0] == 7.0f32 && sentinel[1] == 7.0f32
+    assert sentinel[2] == 7.0f32 && sentinel[3] == 7.0f32
+    assert native_rsx_shader_const_fold_f32x4(0xFFFFFFFFu32, a, b, c, mut sentinel) == 0i32
+    assert sentinel[0] == 7.0f32 && sentinel[3] == 7.0f32
+
+    // Each short input or output slice returns -1 and writes nothing.
+    let short3: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    assert native_rsx_shader_const_fold_f32x4(0u32, short3, b, c, mut sentinel) == -1i32
+    assert sentinel[0] == 7.0f32 && sentinel[3] == 7.0f32
+    assert native_rsx_shader_const_fold_f32x4(0u32, a, short3, c, mut sentinel) == -1i32
+    assert sentinel[0] == 7.0f32 && sentinel[3] == 7.0f32
+    assert native_rsx_shader_const_fold_f32x4(0u32, a, b, short3, mut sentinel) == -1i32
+    assert sentinel[0] == 7.0f32 && sentinel[3] == 7.0f32
+    // Even SAT validates unused b/c slices up front.
+    assert native_rsx_shader_const_fold_f32x4(8u32, a, short3, c, mut sentinel) == -1i32
+    assert sentinel[0] == 7.0f32 && sentinel[3] == 7.0f32
+    assert native_rsx_shader_const_fold_f32x4(0u32, a, b, c, mut short3) == -1i32
+    assert short3[0] == 1.0f32 && short3[2] == 3.0f32
+
+    // Empty slices are OOB for a 4-lane fold.
+    let empty_f32: [f32; 0] = []
+    assert native_rsx_shader_const_fold_f32x4(0u32, empty_f32, b, c, mut sentinel) == -1i32
+    assert sentinel[0] == 7.0f32
+
+    // Extra lanes past 4 are ignored and left untouched.
+    let a5: [f32; 5] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 99.0f32]
+    let b5: [f32; 5] = [10.0f32, 20.0f32, 30.0f32, 40.0f32, 99.0f32]
+    let c5: [f32; 5] = [0.0f32; 5]
+    let out5: [f32; 5] = [7.0f32; 5]
+    assert native_rsx_shader_const_fold_f32x4(0u32, a5, b5, c5, mut out5) == 1i32
+    assert out5[0] == 11.0f32 && out5[1] == 22.0f32
+    assert out5[2] == 33.0f32 && out5[3] == 44.0f32
+    assert out5[4] == 7.0f32
+}
+
+// ============================================================================
+// 5. Zero heap allocation budget across all four kernels
+// ============================================================================
+
+test "shader_opt_dce kernels run under @budget(max_heap_allocs: 0)" {
+    let a: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let b: [f32; 4] = [5.0f32, 6.0f32, 7.0f32, 8.0f32]
+    let c: [f32; 4] = [0.25f32; 4]
+    let out: [f32; 4] = [0.0f32; 4]
+    let def_reg: [u8; 2] = [0u8, 1u8]
+    let use_a: [u8; 2] = [0xFFu8, 0u8]
+    let use_b: [u8; 2] = [0xFFu8, 0xFFu8]
+    let use_c: [u8; 2] = [0xFFu8, 0xFFu8]
+    let side_fx: [u8; 2] = [0u8, 1u8]
+    let keep: [u8; 2] = [0u8, 0u8]
+
+    let base_allocs = std.perf.heap_allocs()
+    let sink: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 8u64 {
+        let composed = sh_dce_t_z_swizzle_compose(0xE4u8, 0x1Bu8)
+        assert composed == 0x1Bu8
+        let is_id = sh_dce_t_z_swizzle_identity(0xE4u8, 0xFu8)
+        assert is_id == 1u32
+
+        let kept = sh_dce_t_z_liveness_dce(
+            def_reg, use_a, use_b, use_c, side_fx, 2u32, 0u64, mut keep,
+        )
+        assert kept == 2i32
+        assert keep[0] == 1u8 && keep[1] == 1u8
+
+        let op: u32 = 0u32
+        while op < 9u32 {
+            assert sh_dce_t_z_const_fold(op, a, b, c, mut out) == 1i32
+            op += 1u32
+        }
+
+        sink = sink.wrapping_add(composed.to_u64())
+        sink = sink.wrapping_add(is_id.to_u64())
+        sink = sink.wrapping_add(kept.to_u64())
+        sink = sink.wrapping_add(std.f32.to_bits(out[0]).to_u64())
+        k += 1u64
+    }
+    assert std.perf.heap_allocs() - base_allocs == 0u64
+    assert sink > 0u64
+}

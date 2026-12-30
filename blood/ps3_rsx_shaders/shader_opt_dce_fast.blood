@@ -1,0 +1,241 @@
+namespace ps3_rsx_shaders
+
+// ============================================================================
+// Portable RSX Shader IR Optimization & Constant-Folding Kernels
+//
+// Hardware-agnostic pure-Blood implementations using only portable std.simd
+// and scalar helpers (no vendor or architecture intrinsics). Works identically
+// on D3D12/HLSL, Vulkan/SPIR-V/GLSL and Metal targets:
+//   - 8-bit 4-lane RSX swizzle composition and identity checks
+//   - Backward liveness dead-code elimination over up to 64 temp registers
+//   - f32x4 constant folding for ADD/SUB/MUL/MAD/MIN/MAX/DP3/DP4/SAT
+//
+// Every kernel validates all bounds before writing, performs zero heap
+// allocation (`@budget(max_heap_allocs: 0)`) and uses wrapping arithmetic.
+// ============================================================================
+
+// RSX swizzle encoding: 2 bits per lane, lane i in bits (2*i .. 2*i+1):
+//   x = bits 0..1, y = bits 2..3, z = bits 4..5, w = bits 6..7.
+// Identity is x->x, y->y, z->z, w->w = 0b11_10_01_00 = 0xE4.
+priv const SHADER_OPT_DCE_SWZ_IDENTITY: u8 = 0xE4u8
+
+// DCE register encoding: 0..63 are temp registers, 0xFF means unused.
+priv const SHADER_OPT_DCE_REG_NONE: u8 = 0xFFu8
+priv const SHADER_OPT_DCE_REG_LIMIT: u8 = 64u8
+
+// Constant-folder opcodes (RSX shader ALU subset).
+priv const SHADER_OPT_DCE_OP_ADD: u32 = 0u32
+priv const SHADER_OPT_DCE_OP_SUB: u32 = 1u32
+priv const SHADER_OPT_DCE_OP_MUL: u32 = 2u32
+priv const SHADER_OPT_DCE_OP_MAD: u32 = 3u32
+priv const SHADER_OPT_DCE_OP_MIN: u32 = 4u32
+priv const SHADER_OPT_DCE_OP_MAX: u32 = 5u32
+priv const SHADER_OPT_DCE_OP_DP3: u32 = 6u32
+priv const SHADER_OPT_DCE_OP_DP4: u32 = 7u32
+priv const SHADER_OPT_DCE_OP_SAT: u32 = 8u32
+
+// ----------------------------------------------------------------------------
+// Compose two packed 4-lane RSX swizzles in O(1): outer(inner(v)).
+//
+// For each output lane i, `outer` selects lane j = lane(outer, i) from the
+// intermediate vector, which `inner` itself fetched from lane(inner, j) of the
+// original vector. Chained swizzles therefore collapse into one byte.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_shader_swizzle_compose(outer_swz: u8, inner_swz: u8) -> u8 {
+    let ox = outer_swz & 3u8
+    let oy = (outer_swz >> 2u8) & 3u8
+    let oz = (outer_swz >> 4u8) & 3u8
+    let ow = (outer_swz >> 6u8) & 3u8
+
+    let rx = (inner_swz >> (ox << 1u8)) & 3u8
+    let ry = (inner_swz >> (oy << 1u8)) & 3u8
+    let rz = (inner_swz >> (oz << 1u8)) & 3u8
+    let rw = (inner_swz >> (ow << 1u8)) & 3u8
+
+    rx | (ry << 2u8) | (rz << 4u8) | (rw << 6u8)
+}
+
+// ----------------------------------------------------------------------------
+// Return 1u32 when `swz` is the identity on every active lane of
+// `writemask & 0xF`, otherwise 0u32.
+//
+// Only the lanes whose writemask bit is set matter: an inactive lane may hold
+// any select value, so emitters can omit redundant `.xyzw` swizzles under
+// partial writemasks (and a zero writemask is vacuously identity).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_shader_swizzle_is_identity(swz: u8, writemask: u8) -> u32 {
+    let m = writemask & 0xFu8
+    // Expand each writemask bit to a pair of lane-select bits.
+    let lane_bits = ((m & 1u8) * 3u8) |
+                    (((m & 2u8) * 3u8) << 1u8) |
+                    (((m & 4u8) * 3u8) << 2u8) |
+                    (((m & 8u8) * 3u8) << 3u8)
+    if ((swz ^ SHADER_OPT_DCE_SWZ_IDENTITY) & lane_bits) == 0u8 {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Validate one DCE register operand (0..63 temp register or 0xFF unused).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn shader_opt_dce_reg_valid(reg: u8) -> bool {
+    reg < SHADER_OPT_DCE_REG_LIMIT || reg == SHADER_OPT_DCE_REG_NONE
+}
+
+// ----------------------------------------------------------------------------
+// Backward dataflow dead-code elimination over up to 64 temp registers.
+//
+// Per instruction i in 0..insn_count:
+//   def_reg[i] : destination temp register, or 0xFF if the instruction has no
+//                destination
+//   use_a/b/c[i]: source temp registers, or 0xFF when unused
+//   side_fx[i] : nonzero when the instruction has observable side effects
+//                (texture fetch, KIL, store, export, flow control, ...)
+//
+// `live_out_mask` is the bitmask (bit r = temp r) of registers live at the
+// end of the program. Walking backward, an instruction is kept when it has a
+// side effect or defines a currently-live register. A kept instruction kills
+// its destination and marks its sources live; a dropped instruction neither
+// marks sources live nor kills its destination.
+//
+// Writes out_keep[i] = 1u8 for kept instructions and 0u8 for dropped ones
+// (entries past insn_count are untouched) and returns the kept count.
+// Returns -1i32 without writing out_keep when any slice is shorter than
+// insn_count, insn_count exceeds i32 range, or any register operand is
+// neither 0xFF nor < 64.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_shader_liveness_dce(
+    def_reg: [u8],
+    use_a: [u8],
+    use_b: [u8],
+    use_c: [u8],
+    side_fx: [u8],
+    insn_count: u32,
+    live_out_mask: u64,
+    mut out_keep: [u8],
+) -> i32 {
+    let n = insn_count.to_u64()
+    if n > 0x7FFFFFFFu64 ||
+       def_reg.len() < n ||
+       use_a.len() < n ||
+       use_b.len() < n ||
+       use_c.len() < n ||
+       side_fx.len() < n ||
+       out_keep.len() < n {
+        return -1i32
+    }
+
+    // Validate every register operand up front so an error never leaves a
+    // partially written out_keep buffer.
+    let check: u64 = 0u64
+    while check < n {
+        if !shader_opt_dce_reg_valid(def_reg[check]) ||
+           !shader_opt_dce_reg_valid(use_a[check]) ||
+           !shader_opt_dce_reg_valid(use_b[check]) ||
+           !shader_opt_dce_reg_valid(use_c[check]) {
+            return -1i32
+        }
+        check += 1u64
+    }
+
+    let live: u64 = live_out_mask
+    let kept: i32 = 0i32
+    let idx: u64 = n
+    while idx > 0u64 {
+        idx -= 1u64
+        let d = def_reg[idx]
+        let defs_live = d != SHADER_OPT_DCE_REG_NONE &&
+                        ((live >> d.to_u64()) & 1u64) != 0u64
+        if side_fx[idx] != 0u8 || defs_live {
+            out_keep[idx] = 1u8
+            kept += 1i32
+
+            if d != SHADER_OPT_DCE_REG_NONE {
+                live = live & (0xFFFFFFFFFFFFFFFFu64 ^ (1u64 << d.to_u64()))
+            }
+            let ua = use_a[idx]
+            if ua != SHADER_OPT_DCE_REG_NONE {
+                live |= 1u64 << ua.to_u64()
+            }
+            let ub = use_b[idx]
+            if ub != SHADER_OPT_DCE_REG_NONE {
+                live |= 1u64 << ub.to_u64()
+            }
+            let uc = use_c[idx]
+            if uc != SHADER_OPT_DCE_REG_NONE {
+                live |= 1u64 << uc.to_u64()
+            }
+        } else {
+            out_keep[idx] = 0u8
+        }
+    }
+    kept
+}
+
+// ----------------------------------------------------------------------------
+// Portable f32x4 constant folding for the common RSX shader ALU ops:
+//   0 ADD : a + b
+//   1 SUB : a - b
+//   2 MUL : a * b
+//   3 MAD : a * b + c          (separate multiply then add; no contraction)
+//   4 MIN : min(a, b)
+//   5 MAX : max(a, b)
+//   6 DP3 : splat(a.x*b.x + a.y*b.y + a.z*b.z)
+//   7 DP4 : splat(dot3 + a.w*b.w)
+//   8 SAT : clamp(a, 0.0, 1.0)
+//
+// Writes four result lanes to out4[0..4] and returns 1i32 when folded.
+// Returns 0i32 for an unknown opcode (out4 untouched) and -1i32 when any
+// input or output slice has fewer than 4 lanes (out4 untouched).
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_shader_const_fold_f32x4(
+    op: u32,
+    a4: [f32],
+    b4: [f32],
+    c4: [f32],
+    mut out4: [f32],
+) -> i32 {
+    if a4.len() < 4u64 || b4.len() < 4u64 || c4.len() < 4u64 || out4.len() < 4u64 {
+        return -1i32
+    }
+
+    let a = std.simd.f32x4.load_slice(a4, 0u64)
+    let b = std.simd.f32x4.load_slice(b4, 0u64)
+    let c = std.simd.f32x4.load_slice(c4, 0u64)
+
+    let result: simd<f32, 4> = match op {
+        SHADER_OPT_DCE_OP_ADD => std.simd.f32x4.add(a, b),
+        SHADER_OPT_DCE_OP_SUB => std.simd.f32x4.sub(a, b),
+        SHADER_OPT_DCE_OP_MUL => std.simd.f32x4.mul(a, b),
+        SHADER_OPT_DCE_OP_MAD => std.simd.f32x4.add(std.simd.f32x4.mul(a, b), c),
+        SHADER_OPT_DCE_OP_MIN => std.simd.f32x4.min(a, b),
+        SHADER_OPT_DCE_OP_MAX => std.simd.f32x4.max(a, b),
+        SHADER_OPT_DCE_OP_DP3 => {
+            let p = std.simd.f32x4.to_array(std.simd.f32x4.mul(a, b))
+            std.simd.f32x4.splat(p[0] + p[1] + p[2])
+        },
+        SHADER_OPT_DCE_OP_DP4 => {
+            let p = std.simd.f32x4.to_array(std.simd.f32x4.mul(a, b))
+            std.simd.f32x4.splat(p[0] + p[1] + p[2] + p[3])
+        },
+        SHADER_OPT_DCE_OP_SAT => std.simd.f32x4.clamp(a, 0.0f32, 1.0f32),
+        _ => return 0i32,
+    }
+
+    std.simd.f32x4.store_slice(result, mut out4, 0u64)
+    1i32
+}

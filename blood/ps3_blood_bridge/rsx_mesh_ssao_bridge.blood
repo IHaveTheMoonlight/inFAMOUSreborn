@@ -1,0 +1,344 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn bridge for portable meshlet builder,
+// SSAO/bilateral depth kernels, SPU SIMD arithmetic and audio FFT/dynamics
+// kernels.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_rsx_mesh_fast_kernel_addr() and call them directly on the hot path.
+//
+// Slot map (0..11):
+//   0  build_meshlets_u16
+//   1  compute_meshlet_bounds
+//   2  gen_ssao_hemisphere
+//   3  gen_vogel_disk
+//   4  joint_bilateral_depth_row
+//   5  linearize_depth_batch
+//   6  spu_avgb_batch
+//   7  spu_cntb_batch
+//   8  spu_mpya_be_batch
+//   9  audio_fft_radix2_f32
+//  10  audio_compressor_stereo_f32
+//  11  audio_crossfade_eq_power_f32x4
+// ============================================================================
+
+extern service RsxMeshSsaoFastKernels {
+    @c_symbol("blood_rsx4_build_meshlets_u16_fast")
+    fn build_meshlets_u16_fast() -> std.ffi.CFn<fn([u16], u32, u32, u32, mut [u32], u32, mut [u16], mut [u8]) -> i32>
+    @c_symbol("blood_rsx4_compute_meshlet_bounds_fast")
+    fn compute_meshlet_bounds_fast() -> std.ffi.CFn<fn([f32], u32, [u32], u32, [u16], [u8], mut [f32]) -> i32>
+    @c_symbol("blood_rsx4_gen_ssao_hemisphere_fast")
+    fn gen_ssao_hemisphere_fast() -> std.ffi.CFn<fn(u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx4_gen_vogel_disk_fast")
+    fn gen_vogel_disk_fast() -> std.ffi.CFn<fn(u32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx4_joint_bilateral_depth_row_fast")
+    fn joint_bilateral_depth_row_fast() -> std.ffi.CFn<fn([f32], [f32], u32, u32, f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx4_linearize_depth_batch_fast")
+    fn linearize_depth_batch_fast() -> std.ffi.CFn<fn([f32], u32, f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx4_spu_avgb_batch_fast")
+    fn spu_avgb_batch_fast() -> std.ffi.CFn<fn([u8], [u8], mut [u8], u32) -> i32>
+    @c_symbol("blood_rsx4_spu_cntb_batch_fast")
+    fn spu_cntb_batch_fast() -> std.ffi.CFn<fn([u8], mut [u8], u32) -> i32>
+    @c_symbol("blood_rsx4_spu_mpya_be_batch_fast")
+    fn spu_mpya_be_batch_fast() -> std.ffi.CFn<fn([u8], [u8], [u8], mut [u8], u32) -> i32>
+    @c_symbol("blood_rsx4_audio_fft_radix2_f32_fast")
+    fn audio_fft_radix2_f32_fast() -> std.ffi.CFn<fn(mut [f32], mut [f32], u32, u32) -> i32>
+    @c_symbol("blood_rsx4_audio_compressor_stereo_f32_fast")
+    fn audio_compressor_stereo_f32_fast() -> std.ffi.CFn<fn(mut [f32], u32, f32, f32, f32, f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx4_audio_crossfade_eq_power_f32x4_fast")
+    fn audio_crossfade_eq_power_f32x4_fast() -> std.ffi.CFn<fn([f32], [f32], mut [f32], u32, f32) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// Slot 0: greedy u16 triangle-list -> meshlet builder.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx4_build_meshlets_u16_fast", signal_safe: true)
+pub fn blood_rsx4_build_meshlets_u16_fast_impl(
+    indices: [u16],
+    tri_count: u32,
+    max_verts: u32,
+    max_tris: u32,
+    mut out_meshlets4: [u32],
+    max_meshlets: u32,
+    mut out_unique_verts: [u16],
+    mut out_local_tris: [u8],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_build_meshlets_u16(
+        indices,
+        tri_count,
+        max_verts,
+        max_tris,
+        mut out_meshlets4,
+        max_meshlets,
+        mut out_unique_verts,
+        mut out_local_tris,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 1: meshlet bounding sphere + conservative normal-cone metadata.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx4_compute_meshlet_bounds_fast", signal_safe: true)
+pub fn blood_rsx4_compute_meshlet_bounds_fast_impl(
+    positions_xyz: [f32],
+    vertex_count: u32,
+    meshlets4: [u32],
+    meshlet_count: u32,
+    unique_verts: [u16],
+    local_tris: [u8],
+    mut out_bounds8: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_compute_meshlet_bounds(
+        positions_xyz,
+        vertex_count,
+        meshlets4,
+        meshlet_count,
+        unique_verts,
+        local_tris,
+        mut out_bounds8,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 2: deterministic Halton(2, 3) SSAO hemisphere sample generator.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx4_gen_ssao_hemisphere_fast", signal_safe: true)
+pub fn blood_rsx4_gen_ssao_hemisphere_fast_impl(
+    count: u32,
+    mut out_xyz: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_gen_ssao_hemisphere(count, mut out_xyz)
+}
+
+// ----------------------------------------------------------------------------
+// Slot 3: golden-angle Vogel disk offsets.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx4_gen_vogel_disk_fast", signal_safe: true)
+pub fn blood_rsx4_gen_vogel_disk_fast_impl(
+    count: u32,
+    angle_offset: f32,
+    mut out_uv: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_gen_vogel_disk(count, angle_offset, mut out_uv)
+}
+
+// ----------------------------------------------------------------------------
+// Slot 4: joint-bilateral depth-aware blur of a single AO row.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx4_joint_bilateral_depth_row_fast", signal_safe: true)
+pub fn blood_rsx4_joint_bilateral_depth_row_fast_impl(
+    ao_in: [f32],
+    depth_in: [f32],
+    width: u32,
+    radius: u32,
+    sigma_spatial: f32,
+    sigma_depth: f32,
+    mut ao_out: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_joint_bilateral_depth_row(
+        ao_in,
+        depth_in,
+        width,
+        radius,
+        sigma_spatial,
+        sigma_depth,
+        mut ao_out,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 5: linearize [0, 1] NDC depth to view-space z.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx4_linearize_depth_batch_fast", signal_safe: true)
+pub fn blood_rsx4_linearize_depth_batch_fast_impl(
+    ndc_z: [f32],
+    count: u32,
+    near_z: f32,
+    far_z: f32,
+    mut out_view_z: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_linearize_depth_batch(
+        ndc_z,
+        count,
+        near_z,
+        far_z,
+        mut out_view_z,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 6: SPU avgb batch kernel.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx4_spu_avgb_batch_fast", signal_safe: true)
+pub fn blood_rsx4_spu_avgb_batch_fast_impl(
+    a: [u8],
+    b: [u8],
+    mut out: [u8],
+    qword_count: u32,
+) -> i32 {
+    ps3_spu.native_spu_avgb_batch(a, b, mut out, qword_count)
+}
+
+// ----------------------------------------------------------------------------
+// Slot 7: SPU cntb batch kernel.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx4_spu_cntb_batch_fast", signal_safe: true)
+pub fn blood_rsx4_spu_cntb_batch_fast_impl(
+    a: [u8],
+    mut out: [u8],
+    qword_count: u32,
+) -> i32 {
+    ps3_spu.native_spu_cntb_batch(a, mut out, qword_count)
+}
+
+// ----------------------------------------------------------------------------
+// Slot 8: SPU mpya big-endian batch kernel.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx4_spu_mpya_be_batch_fast", signal_safe: true)
+pub fn blood_rsx4_spu_mpya_be_batch_fast_impl(
+    a_be: [u8],
+    b_be: [u8],
+    c_be: [u8],
+    mut out_be: [u8],
+    qword_count: u32,
+) -> i32 {
+    ps3_spu.native_spu_mpya_be_batch(a_be, b_be, c_be, mut out_be, qword_count)
+}
+
+// ----------------------------------------------------------------------------
+// Slot 9: in-place radix-2 Cooley-Tukey FFT / scaled IFFT.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx4_audio_fft_radix2_f32_fast", signal_safe: true)
+pub fn blood_rsx4_audio_fft_radix2_f32_fast_impl(
+    mut re: [f32],
+    mut im: [f32],
+    n: u32,
+    inverse: u32,
+) -> i32 {
+    ps3_hle_audio.native_audio_fft_radix2_f32(mut re, mut im, n, inverse)
+}
+
+// ----------------------------------------------------------------------------
+// Slot 10: stereo-linked dynamic-range compressor.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx4_audio_compressor_stereo_f32_fast", signal_safe: true)
+pub fn blood_rsx4_audio_compressor_stereo_f32_fast_impl(
+    mut interleaved_lr: [f32],
+    frames: u32,
+    threshold_lin: f32,
+    ratio: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+    makeup_gain: f32,
+    mut state: [f32],
+) -> i32 {
+    ps3_hle_audio.native_audio_compressor_stereo_f32(
+        mut interleaved_lr,
+        frames,
+        threshold_lin,
+        ratio,
+        attack_coeff,
+        release_coeff,
+        makeup_gain,
+        mut state,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 11: equal-power crossfade f32x4.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx4_audio_crossfade_eq_power_f32x4_fast", signal_safe: true)
+pub fn blood_rsx4_audio_crossfade_eq_power_f32x4_fast_impl(
+    a: [f32],
+    b: [f32],
+    mut out: [f32],
+    count: u32,
+    t: f32,
+) -> i32 {
+    ps3_hle_audio.native_audio_crossfade_eq_power_f32x4(a, b, mut out, count, t)
+}
+
+// ----------------------------------------------------------------------------
+// Raw C function pointer lookup for C/C++ callers (fetch once at init).
+// ----------------------------------------------------------------------------
+@export("blood_rsx_mesh_fast_kernel_addr")
+pub fn blood_rsx_mesh_fast_kernel_addr(slot: u32) -> u64 needs { RsxMeshSsaoFastKernels } {
+    match slot {
+        0u32 => RsxMeshSsaoFastKernels.build_meshlets_u16_fast().raw(),
+        1u32 => RsxMeshSsaoFastKernels.compute_meshlet_bounds_fast().raw(),
+        2u32 => RsxMeshSsaoFastKernels.gen_ssao_hemisphere_fast().raw(),
+        3u32 => RsxMeshSsaoFastKernels.gen_vogel_disk_fast().raw(),
+        4u32 => RsxMeshSsaoFastKernels.joint_bilateral_depth_row_fast().raw(),
+        5u32 => RsxMeshSsaoFastKernels.linearize_depth_batch_fast().raw(),
+        6u32 => RsxMeshSsaoFastKernels.spu_avgb_batch_fast().raw(),
+        7u32 => RsxMeshSsaoFastKernels.spu_cntb_batch_fast().raw(),
+        8u32 => RsxMeshSsaoFastKernels.spu_mpya_be_batch_fast().raw(),
+        9u32 => RsxMeshSsaoFastKernels.audio_fft_radix2_f32_fast().raw(),
+        10u32 => RsxMeshSsaoFastKernels.audio_compressor_stereo_f32_fast().raw(),
+        11u32 => RsxMeshSsaoFastKernels.audio_crossfade_eq_power_f32x4_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_rsx_mesh_fast_kernel_count")
+pub fn blood_rsx_mesh_fast_kernel_count() -> u32 {
+    12u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "rsx_mesh_ssao_bridge kernel count and addr table" {
+    assert blood_rsx_mesh_fast_kernel_count() == 12u32
+    provide { RsxMeshSsaoFastKernels } {
+        for s in 0u32..12u32 {
+            assert blood_rsx_mesh_fast_kernel_addr(s) != 0u64
+        }
+        assert blood_rsx_mesh_fast_kernel_addr(12u32) == 0u64
+        assert blood_rsx_mesh_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "rsx_mesh_ssao_bridge smoke gen_vogel_disk and spu_cntb_batch" {
+    // Slot 3 wrapper: Vogel disk stays inside the unit disk and starts on +X.
+    let uv: [f32; 8] = [0.0f32; 8]
+    assert blood_rsx4_gen_vogel_disk_fast_impl(4u32, 0.0f32, mut uv) == 4i32
+    assert uv[0] > 0.0f32
+    assert uv[1] == 0.0f32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let x = uv[i * 2u64]
+        let y = uv[i * 2u64 + 1u64]
+        assert x * x + y * y <= 1.0f32
+        i += 1u64
+    }
+
+    // Slot 7 wrapper: exact per-byte population counts for one quadword.
+    let a: [u8; 16] = [
+        0x00u8, 0x01u8, 0x03u8, 0x07u8,
+        0x0Fu8, 0x1Fu8, 0x3Fu8, 0x7Fu8,
+        0xFFu8, 0xAAu8, 0x55u8, 0x80u8,
+        0x0Fu8, 0xF0u8, 0x33u8, 0xCCu8,
+    ]
+    let out: [u8; 16] = [0u8; 16]
+    assert blood_rsx4_spu_cntb_batch_fast_impl(a, mut out, 1u32) == 1i32
+    assert out[0] == 0u8
+    assert out[1] == 1u8
+    assert out[2] == 2u8
+    assert out[3] == 3u8
+    assert out[4] == 4u8
+    assert out[5] == 5u8
+    assert out[6] == 6u8
+    assert out[7] == 7u8
+    assert out[8] == 8u8
+    assert out[9] == 4u8
+    assert out[10] == 4u8
+    assert out[11] == 1u8
+    assert out[12] == 4u8
+    assert out[13] == 4u8
+    assert out[14] == 4u8
+    assert out[15] == 4u8
+}

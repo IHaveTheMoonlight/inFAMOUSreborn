@@ -1,0 +1,859 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for rt_atlas_pack_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn atl_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+// True when two axis-aligned rectangles have positive-area interior overlap.
+// Touching edges do not overlap.
+@inline
+@overflow(wrap)
+priv fn atl_t_overlap(
+    ax: u32,
+    ay: u32,
+    aw: u32,
+    ah: u32,
+    bx: u32,
+    by: u32,
+    bw: u32,
+    bh: u32,
+) -> bool {
+    let ax64 = ax.to_u64()
+    let ay64 = ay.to_u64()
+    let aw64 = aw.to_u64()
+    let ah64 = ah.to_u64()
+    let bx64 = bx.to_u64()
+    let by64 = by.to_u64()
+    let bw64 = bw.to_u64()
+    let bh64 = bh.to_u64()
+    ax64 < bx64 + bw64 && bx64 < ax64 + aw64 &&
+        ay64 < by64 + bh64 && by64 < ay64 + ah64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn atl_t_zero_alloc_init(
+    mut meta4: [u32],
+    atlas_w: u32,
+    atlas_h: u32,
+) -> i32 {
+    native_rsx_atlas_shelf_init(mut meta4, atlas_w, atlas_h)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn atl_t_zero_alloc_alloc(
+    mut meta4: [u32],
+    mut shelves3: [u32],
+    max_shelves: u32,
+    rect_w: u32,
+    rect_h: u32,
+    pad: u32,
+    mut out_xy2: [u32],
+) -> i32 {
+    native_rsx_atlas_shelf_alloc(
+        mut meta4,
+        mut shelves3,
+        max_shelves,
+        rect_w,
+        rect_h,
+        pad,
+        mut out_xy2,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn atl_t_zero_alloc_uv(
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    atlas_w: u32,
+    atlas_h: u32,
+    half_texel_inset: u32,
+    mut out_uv4: [f32],
+) -> i32 {
+    native_rsx_atlas_uv_scale_bias(
+        x,
+        y,
+        w,
+        h,
+        atlas_w,
+        atlas_h,
+        half_texel_inset,
+        mut out_uv4,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn atl_t_zero_alloc_union(
+    rects4: [u32],
+    count: u32,
+    mut out_bbox4: [u32],
+) -> i32 {
+    native_rsx_dirty_rects_union(rects4, count, mut out_bbox4)
+}
+
+// ----------------------------------------------------------------------------
+// Shelf init
+// ----------------------------------------------------------------------------
+
+test "rt_atlas_pack shelf_init validates and initializes meta" {
+    let meta: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_rsx_atlas_shelf_init(mut meta, 512u32, 256u32) == 1i32
+    assert meta[0] == 512u32
+    assert meta[1] == 256u32
+    assert meta[2] == 0u32
+    assert meta[3] == 0u32
+
+    // Zero dimensions rejected and meta untouched.
+    let meta_bad: [u32; 4] = [9u32, 8u32, 7u32, 6u32]
+    assert native_rsx_atlas_shelf_init(mut meta_bad, 0u32, 256u32) == -1i32
+    assert native_rsx_atlas_shelf_init(mut meta_bad, 256u32, 0u32) == -1i32
+    assert native_rsx_atlas_shelf_init(mut meta_bad, 0u32, 0u32) == -1i32
+    assert meta_bad[0] == 9u32 && meta_bad[1] == 8u32
+    assert meta_bad[2] == 7u32 && meta_bad[3] == 6u32
+
+    // Short meta slice rejected and untouched.
+    let short_meta: [u32; 3] = [1u32, 2u32, 3u32]
+    assert native_rsx_atlas_shelf_init(mut short_meta, 64u32, 64u32) == -1i32
+    assert short_meta[0] == 1u32
+    assert short_meta[1] == 2u32
+    assert short_meta[2] == 3u32
+
+    let empty_meta: [u32; 0] = []
+    assert native_rsx_atlas_shelf_init(mut empty_meta, 64u32, 64u32) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Shelf packing: 20 mixed-size rectangles, overlap/bounds/padding checks
+// ----------------------------------------------------------------------------
+
+test "rt_atlas_pack shelf_alloc packs 20 mixed rects without overlap" {
+    let atlas_w: u32 = 256u32
+    let atlas_h: u32 = 256u32
+    let pad: u32 = 2u32
+    let max_shelves: u32 = 32u32
+    let meta: [u32; 4] = [0u32; 4]
+    let shelves: [u32; 96] = [0u32; 96]
+    assert native_rsx_atlas_shelf_init(mut meta, atlas_w, atlas_h) == 1i32
+
+    let widths: [u32; 20] = [
+        64u32, 32u32, 128u32, 48u32, 16u32,
+        96u32, 40u32, 24u32, 80u32, 56u32,
+        20u32, 72u32, 36u32, 28u32, 60u32,
+        44u32, 12u32, 88u32, 52u32, 68u32,
+    ]
+    let heights: [u32; 20] = [
+        32u32, 64u32, 16u32, 40u32, 24u32,
+        48u32, 20u32, 36u32, 28u32, 60u32,
+        44u32, 12u32, 56u32, 32u32, 20u32,
+        48u32, 16u32, 24u32, 36u32, 28u32,
+    ]
+    let out: [u32; 2] = [0xFFFFFFFFu32; 2]
+    let xs: [u32; 20] = [0u32; 20]
+    let ys: [u32; 20] = [0u32; 20]
+
+    let i: u64 = 0u64
+    while i < 20u64 {
+        let rc = native_rsx_atlas_shelf_alloc(
+            mut meta,
+            mut shelves,
+            max_shelves,
+            widths[i],
+            heights[i],
+            pad,
+            mut out,
+        )
+        assert rc == 1i32
+        xs[i] = out[0]
+        ys[i] = out[1]
+        // Actual rect and padded footprint stay inside the atlas.
+        assert out[0].to_u64() + widths[i].to_u64() <= atlas_w.to_u64()
+        assert out[1].to_u64() + heights[i].to_u64() <= atlas_h.to_u64()
+        assert out[0].to_u64() + widths[i].to_u64() + pad.to_u64() <= atlas_w.to_u64()
+        assert out[1].to_u64() + heights[i].to_u64() + pad.to_u64() <= atlas_h.to_u64()
+        i += 1u64
+    }
+
+    // Meta and shelf table stay within their declared capacities and bounds.
+    assert meta[0] == atlas_w && meta[1] == atlas_h
+    assert meta[2] >= 1u32 && meta[2] <= max_shelves
+    assert meta[3] > 0u32 && meta[3] <= atlas_h
+    let s: u64 = 0u64
+    while s < meta[2].to_u64() {
+        let base = s * 3u64
+        let sy = shelves[base]
+        let sh = shelves[base + 1u64]
+        let sx = shelves[base + 2u64]
+        assert sh >= 1u32
+        assert sy.to_u64() + sh.to_u64() <= atlas_h.to_u64()
+        assert sx <= atlas_w
+        s += 1u64
+    }
+    // Allocations beyond shelf_count stay untouched.
+    let used_words = meta[2].to_u64() * 3u64
+    let w: u64 = used_words
+    while w < 96u64 {
+        assert shelves[w] == 0u32
+        w += 1u64
+    }
+
+    // Pairwise: actual rects AND padded footprints have zero overlap.
+    let a: u64 = 0u64
+    while a < 20u64 {
+        let b: u64 = a + 1u64
+        while b < 20u64 {
+            assert !atl_t_overlap(
+                xs[a],
+                ys[a],
+                widths[a],
+                heights[a],
+                xs[b],
+                ys[b],
+                widths[b],
+                heights[b],
+            )
+            assert !atl_t_overlap(
+                xs[a],
+                ys[a],
+                widths[a] + pad,
+                heights[a] + pad,
+                xs[b],
+                ys[b],
+                widths[b] + pad,
+                heights[b] + pad,
+            )
+            b += 1u64
+        }
+        a += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Best-height-fit shelf selection
+// ----------------------------------------------------------------------------
+
+test "rt_atlas_pack shelf_alloc best-height-fit picks tightest shelf" {
+    let meta: [u32; 4] = [0u32; 4]
+    let shelves: [u32; 24] = [0u32; 24]
+    assert native_rsx_atlas_shelf_init(mut meta, 40u32, 100u32) == 1i32
+    let out: [u32; 2] = [0u32; 2]
+
+    // Shelf 0: y=0, height=30, cur_x=20.
+    assert native_rsx_atlas_shelf_alloc(
+        mut meta,
+        mut shelves,
+        8u32,
+        20u32,
+        30u32,
+        0u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 0u32 && out[1] == 0u32
+    assert meta[2] == 1u32 && meta[3] == 30u32
+
+    // Fits shelf 0 at x=20 (height 30 >= 20); shelf cur_x becomes 30.
+    assert native_rsx_atlas_shelf_alloc(
+        mut meta,
+        mut shelves,
+        8u32,
+        10u32,
+        20u32,
+        0u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 20u32 && out[1] == 0u32
+    assert shelves[2] == 30u32
+
+    // Too wide for shelf 0 (30 + 15 > 40): opens shelf 1 at y=30, h=20.
+    assert native_rsx_atlas_shelf_alloc(
+        mut meta,
+        mut shelves,
+        8u32,
+        15u32,
+        20u32,
+        0u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 0u32 && out[1] == 30u32
+    assert meta[2] == 2u32 && meta[3] == 50u32
+    assert shelves[3] == 30u32 && shelves[4] == 20u32 && shelves[5] == 15u32
+
+    // Both shelf 0 (h=30, room 10) and shelf 1 (h=20, room 25) fit 10x15.
+    // Best-height-fit must pick shelf 1 rather than first-fit shelf 0.
+    assert native_rsx_atlas_shelf_alloc(
+        mut meta,
+        mut shelves,
+        8u32,
+        10u32,
+        15u32,
+        0u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 15u32 && out[1] == 30u32
+    assert shelves[2] == 30u32
+    assert shelves[5] == 25u32
+}
+
+// ----------------------------------------------------------------------------
+// Full atlas / full shelf table / footprint overflow
+// ----------------------------------------------------------------------------
+
+test "rt_atlas_pack shelf_alloc returns 0 when full and leaves state untouched" {
+    // Exact fill of 32x32.
+    let meta: [u32; 4] = [0u32; 4]
+    let shelves: [u32; 12] = [0u32; 12]
+    assert native_rsx_atlas_shelf_init(mut meta, 32u32, 32u32) == 1i32
+    let out: [u32; 2] = [0u32; 2]
+    assert native_rsx_atlas_shelf_alloc(
+        mut meta,
+        mut shelves,
+        4u32,
+        32u32,
+        32u32,
+        0u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 0u32 && out[1] == 0u32
+    assert meta[2] == 1u32 && meta[3] == 32u32
+    assert shelves[0] == 0u32 && shelves[1] == 32u32 && shelves[2] == 32u32
+
+    let out_full: [u32; 2] = [0xDEADBEEFu32, 0xCAFEBABEu32]
+    assert native_rsx_atlas_shelf_alloc(
+        mut meta,
+        mut shelves,
+        4u32,
+        1u32,
+        1u32,
+        0u32,
+        mut out_full,
+    ) == 0i32
+    assert out_full[0] == 0xDEADBEEFu32 && out_full[1] == 0xCAFEBABEu32
+    assert meta[2] == 1u32 && meta[3] == 32u32
+    assert shelves[0] == 0u32 && shelves[1] == 32u32 && shelves[2] == 32u32
+    assert shelves[3] == 0u32 && shelves[4] == 0u32 && shelves[5] == 0u32
+
+    // Shelf table full: a taller second rect cannot open another shelf.
+    let meta2: [u32; 4] = [0u32; 4]
+    let shelves2: [u32; 3] = [0u32; 3]
+    assert native_rsx_atlas_shelf_init(mut meta2, 64u32, 64u32) == 1i32
+    assert native_rsx_atlas_shelf_alloc(
+        mut meta2,
+        mut shelves2,
+        1u32,
+        10u32,
+        5u32,
+        0u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 0u32 && out[1] == 0u32
+    let out_full2: [u32; 2] = [0x11111111u32, 0x22222222u32]
+    assert native_rsx_atlas_shelf_alloc(
+        mut meta2,
+        mut shelves2,
+        1u32,
+        10u32,
+        10u32,
+        0u32,
+        mut out_full2,
+    ) == 0i32
+    assert out_full2[0] == 0x11111111u32 && out_full2[1] == 0x22222222u32
+    assert meta2[2] == 1u32 && meta2[3] == 5u32
+    assert shelves2[0] == 0u32 && shelves2[1] == 5u32 && shelves2[2] == 10u32
+
+    // Padding pushing the footprint past u32 range is full (0), not a wrap.
+    let meta3: [u32; 4] = [0u32; 4]
+    let shelves3: [u32; 3] = [0u32; 3]
+    assert native_rsx_atlas_shelf_init(mut meta3, 16u32, 16u32) == 1i32
+    let out_ov: [u32; 2] = [0x33333333u32, 0x44444444u32]
+    assert native_rsx_atlas_shelf_alloc(
+        mut meta3,
+        mut shelves3,
+        1u32,
+        0xFFFFFFFFu32,
+        1u32,
+        1u32,
+        mut out_ov,
+    ) == 0i32
+    assert out_ov[0] == 0x33333333u32 && out_ov[1] == 0x44444444u32
+    assert meta3[2] == 0u32 && meta3[3] == 0u32
+    assert shelves3[0] == 0u32 && shelves3[1] == 0u32 && shelves3[2] == 0u32
+}
+
+// ----------------------------------------------------------------------------
+// Shelf alloc invalid / OOB validation
+// ----------------------------------------------------------------------------
+
+test "rt_atlas_pack shelf_alloc invalid and OOB inputs leave state untouched" {
+    let meta: [u32; 4] = [0u32; 4]
+    let shelves: [u32; 12] = [0u32; 12]
+    assert native_rsx_atlas_shelf_init(mut meta, 64u32, 64u32) == 1i32
+    let out: [u32; 2] = [0xAAAA5555u32, 0xBBBB6666u32]
+
+    // Invalid rect dimensions.
+    assert native_rsx_atlas_shelf_alloc(
+        mut meta,
+        mut shelves,
+        4u32,
+        0u32,
+        8u32,
+        0u32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_atlas_shelf_alloc(
+        mut meta,
+        mut shelves,
+        4u32,
+        8u32,
+        0u32,
+        0u32,
+        mut out,
+    ) == -1i32
+
+    // Short output, meta and shelf slices.
+    let out_short: [u32; 1] = [0x77777777u32]
+    assert native_rsx_atlas_shelf_alloc(
+        mut meta,
+        mut shelves,
+        4u32,
+        4u32,
+        4u32,
+        0u32,
+        mut out_short,
+    ) == -1i32
+    assert out_short[0] == 0x77777777u32
+    let meta_short: [u32; 3] = [64u32, 64u32, 0u32]
+    assert native_rsx_atlas_shelf_alloc(
+        mut meta_short,
+        mut shelves,
+        4u32,
+        4u32,
+        4u32,
+        0u32,
+        mut out,
+    ) == -1i32
+    let shelves_short: [u32; 11] = [0u32; 11]
+    assert native_rsx_atlas_shelf_alloc(
+        mut meta,
+        mut shelves_short,
+        4u32,
+        4u32,
+        4u32,
+        0u32,
+        mut out,
+    ) == -1i32
+    // max_shelves * 3 capacity check must not overflow u32.
+    assert native_rsx_atlas_shelf_alloc(
+        mut meta,
+        mut shelves,
+        0x80000000u32,
+        4u32,
+        4u32,
+        0u32,
+        mut out,
+    ) == -1i32
+
+    // Invalid atlas dimensions in meta and shelf_count > max_shelves.
+    let meta_zero_w: [u32; 4] = [0u32, 64u32, 0u32, 0u32]
+    let meta_zero_h: [u32; 4] = [64u32, 0u32, 0u32, 0u32]
+    let meta_bad_count: [u32; 4] = [64u32, 64u32, 5u32, 0u32]
+    assert native_rsx_atlas_shelf_alloc(
+        mut meta_zero_w,
+        mut shelves,
+        4u32,
+        4u32,
+        4u32,
+        0u32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_atlas_shelf_alloc(
+        mut meta_zero_h,
+        mut shelves,
+        4u32,
+        4u32,
+        4u32,
+        0u32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_atlas_shelf_alloc(
+        mut meta_bad_count,
+        mut shelves,
+        4u32,
+        4u32,
+        4u32,
+        0u32,
+        mut out,
+    ) == -1i32
+
+    // Zero shelf capacity with a clean state is valid but full -> 0.
+    let meta_zero_cap: [u32; 4] = [64u32, 64u32, 0u32, 0u32]
+    let shelves_empty: [u32; 0] = []
+    assert native_rsx_atlas_shelf_alloc(
+        mut meta_zero_cap,
+        mut shelves_empty,
+        0u32,
+        4u32,
+        4u32,
+        0u32,
+        mut out,
+    ) == 0i32
+    assert meta_zero_cap[2] == 0u32 && meta_zero_cap[3] == 0u32
+
+    // Every rejected/full call left out and the original state untouched.
+    assert out[0] == 0xAAAA5555u32 && out[1] == 0xBBBB6666u32
+    assert meta[0] == 64u32 && meta[1] == 64u32
+    assert meta[2] == 0u32 && meta[3] == 0u32
+    let s: u64 = 0u64
+    while s < 12u64 {
+        assert shelves[s] == 0u32
+        s += 1u64
+    }
+    let u: u64 = 0u64
+    while u < 11u64 {
+        assert shelves_short[u] == 0u32
+        u += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// UV scale/bias emission
+// ----------------------------------------------------------------------------
+
+test "rt_atlas_pack uv_scale_bias without and with half-texel inset" {
+    // Without inset: [16,32]..[80,64] in 256x128.
+    let uv: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_atlas_uv_scale_bias(
+        16u32,
+        32u32,
+        64u32,
+        32u32,
+        256u32,
+        128u32,
+        0u32,
+        mut uv,
+    ) == 1i32
+    assert atl_t_approx(uv[0], 0.25f32, 1.0e-6f32)
+    assert atl_t_approx(uv[1], 0.25f32, 1.0e-6f32)
+    assert atl_t_approx(uv[2], 0.0625f32, 1.0e-6f32)
+    assert atl_t_approx(uv[3], 0.25f32, 1.0e-6f32)
+
+    // With half-texel inset: scale loses one texel per axis, bias moves in
+    // by half a texel.
+    let uv_in: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_atlas_uv_scale_bias(
+        16u32,
+        32u32,
+        64u32,
+        32u32,
+        256u32,
+        128u32,
+        1u32,
+        mut uv_in,
+    ) == 1i32
+    assert atl_t_approx(uv_in[0], 63.0f32 / 256.0f32, 1.0e-6f32)
+    assert atl_t_approx(uv_in[1], 31.0f32 / 128.0f32, 1.0e-6f32)
+    assert atl_t_approx(uv_in[2], 16.5f32 / 256.0f32, 1.0e-6f32)
+    assert atl_t_approx(uv_in[3], 32.5f32 / 128.0f32, 1.0e-6f32)
+    // Endpoints land on the inset texel edges.
+    assert atl_t_approx(uv_in[2] + uv_in[0], 79.5f32 / 256.0f32, 1.0e-6f32)
+    assert atl_t_approx(uv_in[3] + uv_in[1], 63.5f32 / 128.0f32, 1.0e-6f32)
+
+    // Full-atlas rect maps to [0,1] without inset.
+    let uv_full: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_atlas_uv_scale_bias(
+        0u32,
+        0u32,
+        256u32,
+        128u32,
+        256u32,
+        128u32,
+        0u32,
+        mut uv_full,
+    ) == 1i32
+    assert uv_full[0] == 1.0f32 && uv_full[1] == 1.0f32
+    assert uv_full[2] == 0.0f32 && uv_full[3] == 0.0f32
+
+    // 1x1 rect with inset: zero (never negative) scale and half-texel bias.
+    let uv_one: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_atlas_uv_scale_bias(
+        7u32,
+        9u32,
+        1u32,
+        1u32,
+        64u32,
+        64u32,
+        1u32,
+        mut uv_one,
+    ) == 1i32
+    assert uv_one[0] >= 0.0f32 && uv_one[0] == 0.0f32
+    assert uv_one[1] >= 0.0f32 && uv_one[1] == 0.0f32
+    assert atl_t_approx(uv_one[2], 7.5f32 / 64.0f32, 1.0e-6f32)
+    assert atl_t_approx(uv_one[3], 9.5f32 / 64.0f32, 1.0e-6f32)
+
+    // 1x1 full-atlas rect with inset: 0.5 bias, 0 scale, non-negative.
+    let uv_one_full: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_atlas_uv_scale_bias(
+        0u32,
+        0u32,
+        1u32,
+        1u32,
+        1u32,
+        1u32,
+        1u32,
+        mut uv_one_full,
+    ) == 1i32
+    assert uv_one_full[0] == 0.0f32 && uv_one_full[1] == 0.0f32
+    assert uv_one_full[2] == 0.5f32 && uv_one_full[3] == 0.5f32
+
+    // 1x1 rect without inset has one-texel scale.
+    let uv_one_raw: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_atlas_uv_scale_bias(
+        7u32,
+        9u32,
+        1u32,
+        1u32,
+        64u32,
+        32u32,
+        0u32,
+        mut uv_one_raw,
+    ) == 1i32
+    assert atl_t_approx(uv_one_raw[0], 1.0f32 / 64.0f32, 1.0e-6f32)
+    assert atl_t_approx(uv_one_raw[1], 1.0f32 / 32.0f32, 1.0e-6f32)
+    assert atl_t_approx(uv_one_raw[2], 7.0f32 / 64.0f32, 1.0e-6f32)
+    assert atl_t_approx(uv_one_raw[3], 9.0f32 / 32.0f32, 1.0e-6f32)
+
+    // Right/bottom edge rect accepted (x+w == atlas_w, y+h == atlas_h).
+    let uv_edge: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_atlas_uv_scale_bias(
+        200u32,
+        100u32,
+        56u32,
+        28u32,
+        256u32,
+        128u32,
+        0u32,
+        mut uv_edge,
+    ) == 1i32
+    assert atl_t_approx(uv_edge[2] + uv_edge[0], 1.0f32, 1.0e-6f32)
+    assert atl_t_approx(uv_edge[3] + uv_edge[1], 1.0f32, 1.0e-6f32)
+}
+
+test "rt_atlas_pack uv_scale_bias invalid and OOB inputs leave output untouched" {
+    let out: [f32; 4] = [-7.0f32; 4]
+
+    // Zero dimensions.
+    assert native_rsx_atlas_uv_scale_bias(
+        0u32, 0u32, 0u32, 4u32, 64u32, 64u32, 0u32, mut out,
+    ) == -1i32
+    assert native_rsx_atlas_uv_scale_bias(
+        0u32, 0u32, 4u32, 0u32, 64u32, 64u32, 0u32, mut out,
+    ) == -1i32
+    assert native_rsx_atlas_uv_scale_bias(
+        0u32, 0u32, 4u32, 4u32, 0u32, 64u32, 0u32, mut out,
+    ) == -1i32
+    assert native_rsx_atlas_uv_scale_bias(
+        0u32, 0u32, 4u32, 4u32, 64u32, 0u32, 0u32, mut out,
+    ) == -1i32
+
+    // Out of atlas bounds.
+    assert native_rsx_atlas_uv_scale_bias(
+        61u32, 0u32, 4u32, 4u32, 64u32, 64u32, 0u32, mut out,
+    ) == -1i32
+    assert native_rsx_atlas_uv_scale_bias(
+        0u32, 61u32, 4u32, 4u32, 64u32, 64u32, 0u32, mut out,
+    ) == -1i32
+
+    // u32 overflow in x + w / y + h must not wrap into range.
+    assert native_rsx_atlas_uv_scale_bias(
+        0xFFFFFFFFu32, 0u32, 1u32, 1u32, 0xFFFFFFFFu32, 16u32, 0u32, mut out,
+    ) == -1i32
+    assert native_rsx_atlas_uv_scale_bias(
+        0u32, 0xFFFFFFFFu32, 1u32, 1u32, 16u32, 0xFFFFFFFFu32, 0u32, mut out,
+    ) == -1i32
+    assert native_rsx_atlas_uv_scale_bias(
+        0xFFFFFFFEu32, 0u32, 4u32, 1u32, 0xFFFFFFFFu32, 16u32, 0u32, mut out,
+    ) == -1i32
+
+    // Short output slices.
+    let short_out: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_atlas_uv_scale_bias(
+        0u32, 0u32, 4u32, 4u32, 64u32, 64u32, 0u32, mut short_out,
+    ) == -1i32
+    let empty_out: [f32; 0] = []
+    assert native_rsx_atlas_uv_scale_bias(
+        0u32, 0u32, 4u32, 4u32, 64u32, 64u32, 0u32, mut empty_out,
+    ) == -1i32
+
+    // No rejected call touched any output slice.
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert out[i] == -7.0f32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 3u64 {
+        assert short_out[i] == -7.0f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Dirty-rect union
+// ----------------------------------------------------------------------------
+
+test "rt_atlas_pack dirty_rects_union skips empty rects and computes tight bbox" {
+    let rects: [u32; 28] = [
+        10u32, 20u32, 30u32, 40u32, // valid
+        5u32, 50u32, 5u32, 60u32, // empty: x0 == x1
+        7u32, 8u32, 6u32, 9u32, // empty: inverted x
+        0u32, 0u32, 100u32, 1u32, // valid, expands min/max x
+        50u32, 60u32, 70u32, 60u32, // empty: y0 == y1
+        2u32, 3u32, 4u32, 5u32, // valid, interior
+        0u32, 70u32, 8u32, 80u32, // valid, expands max y
+    ]
+    let bbox: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_rsx_dirty_rects_union(rects, 7u32, mut bbox) == 4i32
+    assert bbox[0] == 0u32
+    assert bbox[1] == 0u32
+    assert bbox[2] == 100u32
+    assert bbox[3] == 80u32
+
+    // Single rect.
+    let one: [u32; 4] = [12u32, 34u32, 56u32, 78u32]
+    let bbox_one: [u32; 4] = [0u32; 4]
+    assert native_rsx_dirty_rects_union(one, 1u32, mut bbox_one) == 1i32
+    assert bbox_one[0] == 12u32 && bbox_one[1] == 34u32
+    assert bbox_one[2] == 56u32 && bbox_one[3] == 78u32
+
+    // Large coordinates near u32 max stay ordered.
+    let high: [u32; 4] = [
+        0xFFFFFF00u32,
+        0xFFFFFE00u32,
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+    ]
+    let bbox_high: [u32; 4] = [0u32; 4]
+    assert native_rsx_dirty_rects_union(high, 1u32, mut bbox_high) == 1i32
+    assert bbox_high[0] == 0xFFFFFF00u32
+    assert bbox_high[1] == 0xFFFFFE00u32
+    assert bbox_high[2] == 0xFFFFFFFFu32
+    assert bbox_high[3] == 0xFFFFFFFFu32
+
+    // All-empty input returns 0 and leaves the output untouched.
+    let empties: [u32; 8] = [
+        5u32, 5u32, 5u32, 9u32,
+        9u32, 0u32, 2u32, 4u32,
+    ]
+    let bbox_empty: [u32; 4] = [0x12345678u32; 4]
+    assert native_rsx_dirty_rects_union(empties, 2u32, mut bbox_empty) == 0i32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert bbox_empty[i] == 0x12345678u32
+        i += 1u64
+    }
+
+    // Zero count with an empty slice succeeds without writing.
+    let no_rects: [u32; 0] = []
+    let bbox_zero: [u32; 4] = [0x87654321u32; 4]
+    assert native_rsx_dirty_rects_union(no_rects, 0u32, mut bbox_zero) == 0i32
+    i = 0u64
+    while i < 4u64 {
+        assert bbox_zero[i] == 0x87654321u32
+        i += 1u64
+    }
+}
+
+test "rt_atlas_pack dirty_rects_union invalid and OOB inputs leave output untouched" {
+    let rects: [u32; 4] = [1u32, 2u32, 3u32, 4u32]
+    let bbox: [u32; 4] = [0xDEADBEEFu32; 4]
+
+    // Output slice too short.
+    let short_out: [u32; 3] = [0xAAAAu32; 3]
+    assert native_rsx_dirty_rects_union(rects, 1u32, mut short_out) == -1i32
+    let empty_out: [u32; 0] = []
+    assert native_rsx_dirty_rects_union(rects, 1u32, mut empty_out) == -1i32
+
+    // Input slice shorter than count * 4.
+    assert native_rsx_dirty_rects_union(rects, 2u32, mut bbox) == -1i32
+    let empty_in: [u32; 0] = []
+    assert native_rsx_dirty_rects_union(empty_in, 1u32, mut bbox) == -1i32
+
+    // Count beyond i32 return range.
+    assert native_rsx_dirty_rects_union(rects, 0x80000000u32, mut bbox) == -1i32
+    assert native_rsx_dirty_rects_union(rects, 0xFFFFFFFFu32, mut bbox) == -1i32
+
+    // No rejected call touched any output.
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert bbox[i] == 0xDEADBEEFu32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 3u64 {
+        assert short_out[i] == 0xAAAAu32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget verification
+// ----------------------------------------------------------------------------
+
+test "rt_atlas_pack kernels run under @budget(max_heap_allocs: 0)" {
+    let meta: [u32; 4] = [0u32; 4]
+    let shelves: [u32; 12] = [0u32; 12]
+    assert atl_t_zero_alloc_init(mut meta, 128u32, 128u32) == 1i32
+    assert meta[0] == 128u32 && meta[1] == 128u32
+
+    let out: [u32; 2] = [0u32; 2]
+    assert atl_t_zero_alloc_alloc(
+        mut meta,
+        mut shelves,
+        4u32,
+        32u32,
+        16u32,
+        2u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 0u32 && out[1] == 0u32
+    assert meta[2] == 1u32 && meta[3] == 18u32
+    assert atl_t_zero_alloc_alloc(
+        mut meta,
+        mut shelves,
+        4u32,
+        32u32,
+        16u32,
+        2u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 34u32 && out[1] == 0u32
+    assert meta[2] == 1u32 && meta[3] == 18u32
+
+    let uv: [f32; 4] = [-7.0f32; 4]
+    assert atl_t_zero_alloc_uv(
+        0u32,
+        0u32,
+        32u32,
+        16u32,
+        128u32,
+        128u32,
+        1u32,
+        mut uv,
+    ) == 1i32
+    assert atl_t_approx(uv[0], 31.0f32 / 128.0f32, 1.0e-6f32)
+    assert atl_t_approx(uv[2], 0.5f32 / 128.0f32, 1.0e-6f32)
+
+    let rects: [u32; 8] = [
+        4u32, 5u32, 10u32, 20u32,
+        0u32, 0u32, 0u32, 9u32,
+    ]
+    let bbox: [u32; 4] = [0u32; 4]
+    assert atl_t_zero_alloc_union(rects, 2u32, mut bbox) == 1i32
+    assert bbox[0] == 4u32 && bbox[1] == 5u32
+    assert bbox[2] == 10u32 && bbox[3] == 20u32
+}

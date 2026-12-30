@@ -1,0 +1,301 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX 2D shelf texture / shadow-atlas rectangle packer, UV
+// scale-bias emitter and dirty-rectangle union kernels.
+//
+// 100% hardware-agnostic and zero-allocation: only portable scalar
+// `std.f32` / `std.u32` operations are used.  No architecture- or vendor-
+// specific intrinsics are referenced, so the same kernels run unchanged on
+// D3D12, Vulkan, Metal and software backends:
+//   1. Shelf atlas state initialization.
+//   2. Best-height-fit shelf rectangle allocation with trailing padding.
+//   3. Half-texel-safe UV scale/bias emission for a packed sub-rectangle.
+//   4. Tight bounding-box union of dirty rectangles (empty rects skipped).
+//
+// Shelf atlas state layout:
+//   meta4[0..4]          u32  [atlas_w, atlas_h, shelf_count, next_y]
+//   shelves3[0..count*3] u32  per shelf [y, height, cur_x]
+//
+// Every kernel validates all slice bounds and scalar constraints before any
+// output or state word is written.  Rejected calls return -1 and leave caller
+// buffers untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Initialize shelf-atlas state.
+//
+// Validates atlas_w >= 1, atlas_h >= 1 and meta4.len() >= 4.  Writes
+// meta4 = [atlas_w, atlas_h, 0, 0] and returns 1, or -1 on invalid/OOB.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_atlas_shelf_init(
+    mut meta4: [u32],
+    atlas_w: u32,
+    atlas_h: u32,
+) -> i32 {
+    if atlas_w < 1u32 || atlas_h < 1u32 {
+        return -1i32
+    }
+    if meta4.len() < 4u64 {
+        return -1i32
+    }
+    meta4[0] = atlas_w
+    meta4[1] = atlas_h
+    meta4[2] = 0u32
+    meta4[3] = 0u32
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Allocate a rectangle from a shelf atlas.
+//
+// The effective footprint of a request is (ew, eh) = (rect_w + pad,
+// rect_h + pad).  Existing shelves are scanned for best-height-fit: among
+// shelves with height >= eh and cur_x + ew <= atlas_w, the shelf with the
+// smallest height (tightest vertical fit, avoiding waste) is selected; ties
+// keep the lowest shelf index.  If no existing shelf fits, a new shelf of
+// height eh is opened at y = next_y when shelf_count < max_shelves,
+// next_y + eh <= atlas_h and ew <= atlas_w.
+//
+// Validates rect_w >= 1, rect_h >= 1, meta4.len() >= 4,
+// shelves3.len() >= max_shelves * 3, out_xy2.len() >= 2,
+// shelf_count <= max_shelves, atlas_w >= 1 and atlas_h >= 1 before writing.
+//
+// On success updates the shelf/meta state, writes [alloc_x, alloc_y] into
+// out_xy2[0..2] and returns 1.  Returns 0 when the atlas (or shelf table) is
+// full, leaving state and output untouched.  Returns -1 on invalid/OOB input,
+// also leaving state and output untouched.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_atlas_shelf_alloc(
+    mut meta4: [u32],
+    mut shelves3: [u32],
+    max_shelves: u32,
+    rect_w: u32,
+    rect_h: u32,
+    pad: u32,
+    mut out_xy2: [u32],
+) -> i32 {
+    if rect_w < 1u32 || rect_h < 1u32 {
+        return -1i32
+    }
+    if meta4.len() < 4u64 || out_xy2.len() < 2u64 {
+        return -1i32
+    }
+    let shelf_cap = max_shelves.to_u64() * 3u64
+    if shelves3.len() < shelf_cap {
+        return -1i32
+    }
+
+    let atlas_w = meta4[0]
+    let atlas_h = meta4[1]
+    let shelf_count = meta4[2]
+    let next_y = meta4[3]
+    if atlas_w < 1u32 || atlas_h < 1u32 || shelf_count > max_shelves {
+        return -1i32
+    }
+
+    let ew = rect_w.to_u64() + pad.to_u64()
+    let eh = rect_h.to_u64() + pad.to_u64()
+    let atlas_w64 = atlas_w.to_u64()
+    let atlas_h64 = atlas_h.to_u64()
+    if ew > atlas_w64 || eh > atlas_h64 {
+        return 0i32
+    }
+
+    // Best-height-fit scan across existing shelves.
+    let best_found = false
+    let best_idx: u64 = 0u64
+    let best_h: u64 = 0u64
+    let shelf_count64 = shelf_count.to_u64()
+    let i: u64 = 0u64
+    while i < shelf_count64 {
+        let base = i * 3u64
+        let sh_h = shelves3[base + 1u64].to_u64()
+        let cur_x = shelves3[base + 2u64].to_u64()
+        if sh_h >= eh && cur_x + ew <= atlas_w64 {
+            if !best_found || sh_h < best_h {
+                best_found = true
+                best_idx = i
+                best_h = sh_h
+            }
+        }
+        i += 1u64
+    }
+
+    if best_found {
+        let base = best_idx * 3u64
+        let alloc_x = shelves3[base + 2u64]
+        let alloc_y = shelves3[base]
+        let new_cur_x = alloc_x.to_u64() + ew
+        shelves3[base + 2u64] = new_cur_x.to_u32()
+        out_xy2[0] = alloc_x
+        out_xy2[1] = alloc_y
+        return 1i32
+    }
+
+    if shelf_count < max_shelves &&
+        next_y.to_u64() + eh <= atlas_h64 &&
+        ew <= atlas_w64 {
+        let base = shelf_count.to_u64() * 3u64
+        let new_y = next_y.to_u64() + eh
+        shelves3[base] = next_y
+        shelves3[base + 1u64] = eh.to_u32()
+        shelves3[base + 2u64] = ew.to_u32()
+        meta4[2] = shelf_count + 1u32
+        meta4[3] = new_y.to_u32()
+        out_xy2[0] = 0u32
+        out_xy2[1] = next_y
+        return 1i32
+    }
+
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// Emit UV scale/bias for a packed atlas sub-rectangle.
+//
+// Writes out_uv4 = [u_scale, v_scale, u_bias, v_bias] so that
+//   uv' = uv * scale + bias
+// maps the unit square [0, 1]^2 onto the sub-rectangle [x, x + w) x [y, y + h)
+// in a (atlas_w, atlas_h) texture.  When half_texel_inset != 0 the mapped
+// range is inset by half a texel on every edge:
+//   u0 = (x + 0.5) / atlas_w,  u1 = (x + w - 0.5) / atlas_w
+//   u_scale = max(0.0, u1 - u0)
+// and likewise for v.  A 1x1 rect therefore gets zero (never negative) scale.
+//
+// Validates w >= 1, h >= 1, atlas_w >= 1, atlas_h >= 1, x + w <= atlas_w,
+// y + h <= atlas_h and out_uv4.len() >= 4 (using overflow-safe arithmetic).
+// Returns 1 on success, or -1 on invalid/OOB without touching out_uv4.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_atlas_uv_scale_bias(
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    atlas_w: u32,
+    atlas_h: u32,
+    half_texel_inset: u32,
+    mut out_uv4: [f32],
+) -> i32 {
+    if w < 1u32 || h < 1u32 || atlas_w < 1u32 || atlas_h < 1u32 {
+        return -1i32
+    }
+    if out_uv4.len() < 4u64 {
+        return -1i32
+    }
+    if x.to_u64() + w.to_u64() > atlas_w.to_u64() ||
+        y.to_u64() + h.to_u64() > atlas_h.to_u64() {
+        return -1i32
+    }
+
+    let aw = atlas_w.to_f32()
+    let ah = atlas_h.to_f32()
+    let xf = x.to_f32()
+    let yf = y.to_f32()
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let inset = half_texel_inset != 0u32
+    let u_bias = if inset { (xf + 0.5f32) / aw } else { xf / aw }
+    let v_bias = if inset { (yf + 0.5f32) / ah } else { yf / ah }
+    let u_scale = if inset {
+        std.f32.max(0.0f32, ((xf + wf - 0.5f32) / aw) - u_bias)
+    } else {
+        wf / aw
+    }
+    let v_scale = if inset {
+        std.f32.max(0.0f32, ((yf + hf - 0.5f32) / ah) - v_bias)
+    } else {
+        hf / ah
+    }
+
+    out_uv4[0] = u_scale
+    out_uv4[1] = v_scale
+    out_uv4[2] = u_bias
+    out_uv4[3] = v_bias
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Tight bounding-box union of dirty rectangles.
+//
+// Each input rectangle is four u32 words [x0, y0, x1, y1].  Rectangles that
+// are empty (x0 >= x1 or y0 >= y1) are skipped; the remaining rectangles are
+// merged into the tight union [min_x0, min_y0, max_x1, max_y1] written to
+// out_bbox4[0..4].
+//
+// Validates out_bbox4.len() >= 4, count <= 0x7FFFFFFF and
+// rects4.len() >= count * 4 before writing.  Returns the number of non-empty
+// rectangles merged (>= 0).  When no non-empty rectangle is present (including
+// count == 0), returns 0 and leaves out_bbox4 untouched.  Returns -1 on
+// invalid/OOB input, also leaving out_bbox4 untouched.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_dirty_rects_union(
+    rects4: [u32],
+    count: u32,
+    mut out_bbox4: [u32],
+) -> i32 {
+    if out_bbox4.len() < 4u64 {
+        return -1i32
+    }
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if rects4.len() < n * 4u64 {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let min_x0: u32 = 0xFFFFFFFFu32
+    let min_y0: u32 = 0xFFFFFFFFu32
+    let max_x1: u32 = 0u32
+    let max_y1: u32 = 0u32
+    let merged: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 4u64
+        let x0 = rects4[base]
+        let y0 = rects4[base + 1u64]
+        let x1 = rects4[base + 2u64]
+        let y1 = rects4[base + 3u64]
+        if x0 < x1 && y0 < y1 {
+            if x0 < min_x0 {
+                min_x0 = x0
+            }
+            if y0 < min_y0 {
+                min_y0 = y0
+            }
+            if x1 > max_x1 {
+                max_x1 = x1
+            }
+            if y1 > max_y1 {
+                max_y1 = y1
+            }
+            merged += 1u32
+        }
+        i += 1u64
+    }
+
+    if merged == 0u32 {
+        return 0i32
+    }
+    out_bbox4[0] = min_x0
+    out_bbox4[1] = min_y0
+    out_bbox4[2] = max_x1
+    out_bbox4[3] = max_y1
+    merged.to_i32()
+}

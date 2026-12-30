@@ -1,0 +1,380 @@
+namespace ps3_platform
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Allocation Budget Tests for
+// telemetry_hist_fast.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn thist_t_zero_record(mut buckets: [u64], val: u64) -> i32 {
+    native_plat_log_hist_record(mut buckets, val)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn thist_t_zero_percentile(
+    buckets: [u64],
+    pct_bps: u32,
+    mut out_upper: [u64],
+) -> i32 {
+    native_plat_log_hist_percentile(buckets, pct_bps, mut out_upper)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn thist_t_zero_ema(mut state: [f32], sample: f32, alpha: f32) -> i32 {
+    native_plat_ema_var_step(mut state, sample, alpha)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn thist_t_zero_stutter(
+    frame_us: [u32],
+    count: u32,
+    mult: u32,
+    mut out: [u32],
+) -> i32 {
+    native_plat_stutter_summary(frame_us, count, mult, mut out)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: logarithmic histogram recording
+// ----------------------------------------------------------------------------
+
+test "telemetry_hist_fast log histogram bucket mapping" {
+    let buckets: [u64; 64] = [0u64; 64]
+
+    // Required mapping: 0->0, 1->1, 2->2, 3->2, 4->3, 16667->15.
+    assert native_plat_log_hist_record(mut buckets, 0u64) == 0i32
+    assert native_plat_log_hist_record(mut buckets, 1u64) == 1i32
+    assert native_plat_log_hist_record(mut buckets, 2u64) == 2i32
+    assert native_plat_log_hist_record(mut buckets, 3u64) == 2i32
+    assert native_plat_log_hist_record(mut buckets, 4u64) == 3i32
+    assert native_plat_log_hist_record(mut buckets, 16667u64) == 15i32
+
+    assert buckets[0u64] == 1u64
+    assert buckets[1u64] == 1u64
+    assert buckets[2u64] == 2u64
+    assert buckets[3u64] == 1u64
+    assert buckets[15u64] == 1u64
+
+    // Power-of-two bucket boundaries: bucket k = [2^(k-1) .. 2^k - 1].
+    assert native_plat_log_hist_record(mut buckets, 7u64) == 3i32
+    assert native_plat_log_hist_record(mut buckets, 8u64) == 4i32
+    assert native_plat_log_hist_record(mut buckets, 15u64) == 4i32
+    assert native_plat_log_hist_record(mut buckets, 16u64) == 5i32
+    assert buckets[3u64] == 2u64
+    assert buckets[4u64] == 2u64
+    assert buckets[5u64] == 1u64
+
+    // Values at and above 2^62 saturate into bucket 63.
+    assert native_plat_log_hist_record(mut buckets, 1u64 << 62u64) == 63i32
+    assert native_plat_log_hist_record(mut buckets, 0xFFFFFFFFFFFFFFFFu64) == 63i32
+    assert buckets[63u64] == 2u64
+
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 64u64 {
+        sum += buckets[i]
+        i += 1u64
+    }
+    assert sum == 12u64
+
+    // OOB slice (63 slots) is rejected without modification.
+    let short: [u64; 63] = [0xDEADBEEFDEADBEEFu64; 63]
+    assert native_plat_log_hist_record(mut short, 16667u64) == -1i32
+    assert short[0u64] == 0xDEADBEEFDEADBEEFu64
+    assert short[62u64] == 0xDEADBEEFDEADBEEFu64
+    let empty: [u64; 0] = []
+    assert native_plat_log_hist_record(mut empty, 0u64) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: percentile queries
+// ----------------------------------------------------------------------------
+
+test "telemetry_hist_fast percentile queries and empty histogram" {
+    // 50 samples at 1000 us (bucket 10), 40 at 10000 us (bucket 14),
+    // 10 at 50000 us (bucket 16). Total N = 100.
+    let hist: [u64; 64] = [0u64; 64]
+    let i: u64 = 0u64
+    while i < 50u64 {
+        assert native_plat_log_hist_record(mut hist, 1000u64) == 10i32
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 40u64 {
+        assert native_plat_log_hist_record(mut hist, 10000u64) == 14i32
+        j += 1u64
+    }
+    let k: u64 = 0u64
+    while k < 10u64 {
+        assert native_plat_log_hist_record(mut hist, 50000u64) == 16i32
+        k += 1u64
+    }
+
+    let out: [u64; 2] = [0xAAAAAAAAAAAAAAAAu64; 2]
+
+    // p50: target 50 -> bucket 10 (cumulative 50), upper (1<<10)-1 = 1023.
+    assert native_plat_log_hist_percentile(hist, 5000u32, mut out) == 10i32
+    assert out[0u64] == 1023u64
+    assert out[1u64] == 0xAAAAAAAAAAAAAAAAu64
+
+    // p90: target 90 -> bucket 14, upper (1<<14)-1 = 16383.
+    assert native_plat_log_hist_percentile(hist, 9000u32, mut out) == 14i32
+    assert out[0u64] == 16383u64
+
+    // p91: target 91 -> bucket 16, upper (1<<16)-1 = 65535.
+    assert native_plat_log_hist_percentile(hist, 9100u32, mut out) == 16i32
+    assert out[0u64] == 65535u64
+
+    // p99 and p100 both land in bucket 16.
+    assert native_plat_log_hist_percentile(hist, 9900u32, mut out) == 16i32
+    assert out[0u64] == 65535u64
+    assert native_plat_log_hist_percentile(hist, 10000u32, mut out) == 16i32
+    assert out[0u64] == 65535u64
+
+    // Single sample at 16667 us (bucket 15, upper 32767).
+    let one: [u64; 64] = [0u64; 64]
+    assert native_plat_log_hist_record(mut one, 16667u64) == 15i32
+    assert native_plat_log_hist_percentile(one, 5000u32, mut out) == 15i32
+    assert out[0u64] == 32767u64
+    assert native_plat_log_hist_percentile(one, 9900u32, mut out) == 15i32
+    assert out[0u64] == 32767u64
+    assert native_plat_log_hist_percentile(one, 10000u32, mut out) == 15i32
+    assert out[0u64] == 32767u64
+
+    // Bucket 0 upper bound is 0; bucket 63 upper bound is u64 max.
+    let zero_hist: [u64; 64] = [0u64; 64]
+    assert native_plat_log_hist_record(mut zero_hist, 0u64) == 0i32
+    assert native_plat_log_hist_percentile(zero_hist, 5000u32, mut out) == 0i32
+    assert out[0u64] == 0u64
+
+    let max_hist: [u64; 64] = [0u64; 64]
+    assert native_plat_log_hist_record(mut max_hist, 0xFFFFFFFFFFFFFFFFu64) == 63i32
+    assert native_plat_log_hist_percentile(max_hist, 5000u32, mut out) == 63i32
+    assert out[0u64] == 0xFFFFFFFFFFFFFFFFu64
+
+    // Empty histogram: writes 0 and returns 0.
+    let empty_hist: [u64; 64] = [0u64; 64]
+    let empty_out: [u64; 1] = [0xDEADBEEFCAFEBABEu64; 1]
+    assert native_plat_log_hist_percentile(empty_hist, 9900u32, mut empty_out) == 0i32
+    assert empty_out[0u64] == 0u64
+
+    // Invalid inputs return -1 without touching the output.
+    let short_hist: [u64; 63] = [0u64; 63]
+    let sentinel: [u64; 1] = [0x1122334455667788u64; 1]
+    assert native_plat_log_hist_percentile(short_hist, 5000u32, mut sentinel) == -1i32
+    assert sentinel[0u64] == 0x1122334455667788u64
+    assert native_plat_log_hist_percentile(hist, 10001u32, mut sentinel) == -1i32
+    assert sentinel[0u64] == 0x1122334455667788u64
+    let no_out: [u64; 0] = []
+    assert native_plat_log_hist_percentile(hist, 5000u32, mut no_out) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: EMA / variance tracker
+// ----------------------------------------------------------------------------
+
+test "telemetry_hist_fast ema convergence constant vs oscillating" {
+    // Constant 100 us signal: mean converges to 100, variance collapses to 0.
+    let cstate: [f32; 4] = [0.0f32, 0.0f32, 100.0f32, 100.0f32]
+    let i: u32 = 0u32
+    while i < 300u32 {
+        assert native_plat_ema_var_step(mut cstate, 100.0f32, 0.1f32) == 1i32
+        i += 1u32
+    }
+    assert std.f32.abs(cstate[0u64] - 100.0f32) < 0.01f32
+    assert cstate[1u64] < 0.01f32
+    assert cstate[2u64] == 100.0f32
+    assert cstate[3u64] == 100.0f32
+
+    // Oscillating 10/20 us signal: mean hovers near 15 and variance stays
+    // clearly positive, while min/max track the extremes.
+    let ostate: [f32; 4] = [0.0f32, 0.0f32, 10.0f32, 20.0f32]
+    let j: u32 = 0u32
+    while j < 400u32 {
+        let sample: f32 = if (j & 1u32) == 0u32 { 10.0f32 } else { 20.0f32 }
+        assert native_plat_ema_var_step(mut ostate, sample, 0.2f32) == 1i32
+        j += 1u32
+    }
+    assert std.f32.abs(ostate[0u64] - 15.0f32) < 1.0f32
+    assert ostate[1u64] > 10.0f32
+    assert ostate[1u64] < 40.0f32
+    assert ostate[2u64] == 10.0f32
+    assert ostate[3u64] == 20.0f32
+
+    // Single-step arithmetic and min/max expansion.
+    let state: [f32; 4] = [100.0f32, 0.0f32, 100.0f32, 100.0f32]
+    assert native_plat_ema_var_step(mut state, 150.0f32, 0.5f32) == 1i32
+    assert state[0u64] == 125.0f32
+    assert state[1u64] == 625.0f32
+    assert state[2u64] == 100.0f32
+    assert state[3u64] == 150.0f32
+
+    assert native_plat_ema_var_step(mut state, 50.0f32, 0.5f32) == 1i32
+    assert state[0u64] == 87.5f32
+    assert state[1u64] == 1718.75f32
+    assert state[2u64] == 50.0f32
+    assert state[3u64] == 150.0f32
+
+    // alpha == 1.0 snaps mean to the sample and zeroes the variance.
+    let snap: [f32; 4] = [10.0f32, 5.0f32, 10.0f32, 10.0f32]
+    assert native_plat_ema_var_step(mut snap, 30.0f32, 1.0f32) == 1i32
+    assert snap[0u64] == 30.0f32
+    assert snap[1u64] == 0.0f32
+    assert snap[2u64] == 10.0f32
+    assert snap[3u64] == 30.0f32
+}
+
+test "telemetry_hist_fast ema OOB and NaN rejection" {
+    // OOB state slices return -1 and remain untouched.
+    let short: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    assert native_plat_ema_var_step(mut short, 4.0f32, 0.5f32) == -1i32
+    assert short[0u64] == 1.0f32
+    assert short[1u64] == 2.0f32
+    assert short[2u64] == 3.0f32
+    let empty: [f32; 0] = []
+    assert native_plat_ema_var_step(mut empty, 4.0f32, 0.5f32) == -1i32
+
+    let state: [f32; 4] = [10.0f32, 2.0f32, 5.0f32, 20.0f32]
+
+    // Invalid alpha: zero, negative, > 1, NaN, infinities.
+    assert native_plat_ema_var_step(mut state, 12.0f32, 0.0f32) == -1i32
+    assert native_plat_ema_var_step(mut state, 12.0f32, -0.25f32) == -1i32
+    assert native_plat_ema_var_step(mut state, 12.0f32, 1.0001f32) == -1i32
+    assert native_plat_ema_var_step(mut state, 12.0f32, std.f32.NAN) == -1i32
+    assert native_plat_ema_var_step(mut state, 12.0f32, std.f32.INFINITY) == -1i32
+    assert native_plat_ema_var_step(mut state, 12.0f32, std.f32.NEG_INFINITY) == -1i32
+
+    // Non-finite samples.
+    assert native_plat_ema_var_step(mut state, std.f32.NAN, 0.5f32) == -1i32
+    assert native_plat_ema_var_step(mut state, std.f32.INFINITY, 0.5f32) == -1i32
+    assert native_plat_ema_var_step(mut state, std.f32.NEG_INFINITY, 0.5f32) == -1i32
+
+    // State is untouched by every rejected call.
+    assert state[0u64] == 10.0f32
+    assert state[1u64] == 2.0f32
+    assert state[2u64] == 5.0f32
+    assert state[3u64] == 20.0f32
+
+    // Non-finite values in each state slot are rejected.
+    let bad_mean: [f32; 4] = [std.f32.NAN, 0.0f32, 0.0f32, 0.0f32]
+    assert native_plat_ema_var_step(mut bad_mean, 1.0f32, 0.5f32) == -1i32
+    let bad_var: [f32; 4] = [0.0f32, std.f32.INFINITY, 0.0f32, 0.0f32]
+    assert native_plat_ema_var_step(mut bad_var, 1.0f32, 0.5f32) == -1i32
+    let bad_min: [f32; 4] = [0.0f32, 0.0f32, std.f32.NEG_INFINITY, 0.0f32]
+    assert native_plat_ema_var_step(mut bad_min, 1.0f32, 0.5f32) == -1i32
+    let bad_max: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, std.f32.NAN]
+    assert native_plat_ema_var_step(mut bad_max, 1.0f32, 0.5f32) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: frame-stutter summary
+// ----------------------------------------------------------------------------
+
+test "telemetry_hist_fast stutter summary steady 60fps and spike" {
+    // Steady 60 FPS: 16667 us -> 600 fps_x10 and zero stutters.
+    let steady: [u32; 120] = [16667u32; 120]
+    let stats: [u32; 6] = [0xAAAAAAAAu32; 6]
+    assert native_plat_stutter_summary(steady, 120u32, 15u32, mut stats) == 1i32
+    assert stats[0u64] == 16667u32
+    assert stats[1u64] == 16667u32
+    assert stats[2u64] == 600u32
+    assert stats[3u64] == 0u32
+    assert stats[4u64] == 0xAAAAAAAAu32
+    assert stats[5u64] == 0xAAAAAAAAu32
+
+    // Inject one 50000 us spike: average drops to 16944 us, one stutter.
+    let spike: [u32; 120] = [16667u32; 120]
+    spike[119u64] = 50000u32
+    let sstats: [u32; 4] = [0u32; 4]
+    assert native_plat_stutter_summary(spike, 120u32, 15u32, mut sstats) == 1i32
+    assert sstats[0u64] == 16944u32
+    assert sstats[1u64] == 50000u32
+    assert sstats[2u64] == 590u32
+    assert sstats[3u64] == 1u32
+
+    // Zero frames: success with all-zero stats.
+    let frames: [u32; 4] = [100u32, 200u32, 300u32, 400u32]
+    let zstats: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_plat_stutter_summary(frames, 0u32, 15u32, mut zstats) == 0i32
+    let z: u64 = 0u64
+    while z < 4u64 {
+        assert zstats[z] == 0u32
+        z += 1u64
+    }
+
+    // All-zero frame times avoid division by zero and report 0 FPS.
+    let zeros: [u32; 3] = [0u32; 3]
+    let zero_stats: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_plat_stutter_summary(zeros, 3u32, 15u32, mut zero_stats) == 1i32
+    assert zero_stats[0u64] == 0u32
+    assert zero_stats[1u64] == 0u32
+    assert zero_stats[2u64] == 0u32
+    assert zero_stats[3u64] == 0u32
+
+    // 1.0x multiplier (10): only frames above average count as stutters.
+    let two: [u32; 2] = [10u32, 20u32]
+    let tstats: [u32; 4] = [0u32; 4]
+    assert native_plat_stutter_summary(two, 2u32, 10u32, mut tstats) == 1i32
+    assert tstats[0u64] == 15u32
+    assert tstats[1u64] == 20u32
+    assert tstats[2u64] == 666667u32
+    assert tstats[3u64] == 1u32
+}
+
+test "telemetry_hist_fast stutter summary OOB and invalid multiplier" {
+    let frames: [u32; 4] = [100u32, 200u32, 300u32, 400u32]
+    let out: [u32; 4] = [0xDEADBEEFu32; 4]
+
+    // count exceeds frame_us length.
+    assert native_plat_stutter_summary(frames, 5u32, 15u32, mut out) == -1i32
+    assert out[0u64] == 0xDEADBEEFu32
+    assert out[3u64] == 0xDEADBEEFu32
+    assert native_plat_stutter_summary(frames, 0xFFFFFFFFu32, 15u32, mut out) == -1i32
+    assert out[0u64] == 0xDEADBEEFu32
+
+    // Invalid stutter multipliers (< 10).
+    assert native_plat_stutter_summary(frames, 4u32, 9u32, mut out) == -1i32
+    assert native_plat_stutter_summary(frames, 4u32, 0u32, mut out) == -1i32
+    assert out[0u64] == 0xDEADBEEFu32
+
+    // Output slice too small.
+    let short_out: [u32; 3] = [0xCAFEBABEu32; 3]
+    assert native_plat_stutter_summary(frames, 4u32, 15u32, mut short_out) == -1i32
+    assert short_out[0u64] == 0xCAFEBABEu32
+    assert short_out[2u64] == 0xCAFEBABEu32
+    let no_out: [u32; 0] = []
+    assert native_plat_stutter_summary(frames, 4u32, 15u32, mut no_out) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "telemetry_hist_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let hist: [u64; 64] = [0u64; 64]
+    assert thist_t_zero_record(mut hist, 0u64) == 0i32
+    assert thist_t_zero_record(mut hist, 1u64) == 1i32
+    assert thist_t_zero_record(mut hist, 2u64) == 2i32
+    assert thist_t_zero_record(mut hist, 3u64) == 2i32
+    assert thist_t_zero_record(mut hist, 4u64) == 3i32
+    assert thist_t_zero_record(mut hist, 16667u64) == 15i32
+
+    let out: [u64; 1] = [0u64; 1]
+    assert thist_t_zero_percentile(hist, 5000u32, mut out) == 2i32
+    assert out[0u64] == 3u64
+
+    let ema: [f32; 4] = [0.0f32, 0.0f32, 100.0f32, 100.0f32]
+    assert thist_t_zero_ema(mut ema, 100.0f32, 0.5f32) == 1i32
+    assert ema[0u64] == 50.0f32
+    assert ema[1u64] == 2500.0f32
+    assert ema[2u64] == 100.0f32
+    assert ema[3u64] == 100.0f32
+
+    let frames: [u32; 4] = [16667u32; 4]
+    let stats: [u32; 4] = [0u32; 4]
+    assert thist_t_zero_stutter(frames, 4u32, 15u32, mut stats) == 1i32
+    assert stats[0u64] == 16667u32
+    assert stats[1u64] == 16667u32
+    assert stats[2u64] == 600u32
+    assert stats[3u64] == 0u32
+}

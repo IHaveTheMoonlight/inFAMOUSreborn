@@ -1,0 +1,261 @@
+namespace ps3_platform
+
+// ============================================================================
+// Portable Zero-Allocation Telemetry Kernels:
+//   - 64-bucket logarithmic latency histogram (u64 microseconds)
+//   - Basis-point percentile queries
+//   - EMA mean/variance + min/max tracker
+//   - Frame-stutter summary (average, max, FPS and stutter count)
+//
+// Hardware-agnostic scalar kernels that operate on caller-provided slices
+// only. No SIMD, atomics, OS calls, timers or host-endianness assumptions are
+// used, so results are identical on every CPU architecture and operating
+// system. Every public kernel is annotated with
+// `@budget(max_heap_allocs: 0)` and `@overflow(wrap)`, validates all slice
+// bounds upfront, and returns -1 without modifying outputs on invalid input.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 1. Record one microsecond sample into a 64-bucket logarithmic histogram.
+//
+// Bucket mapping (64 buckets 0..=63):
+//   val == 0  -> bucket 0
+//   val >= 1  -> msb = 63 - leading_zeros(val), bucket = min(msb + 1, 63)
+// so bucket 1 = 1, bucket 2 = 2..3, bucket k = [2^(k-1) .. 2^k - 1] and
+// bucket 63 = [2^62 .. 2^64 - 1].
+//
+// Returns the bucket index (0..=63), or -1 without touching the slice when
+// `buckets64` has fewer than 64 entries.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_plat_log_hist_record(mut buckets64: [u64], val: u64) -> i32 {
+    if buckets64.len() < 64u64 {
+        return -1i32
+    }
+
+    let b: u64 = if val == 0u64 {
+        0u64
+    } else {
+        let msb = 63u64 - std.u64.leading_zeros(val)
+        let cand = msb + 1u64
+        if cand > 63u64 { 63u64 } else { cand }
+    }
+
+    buckets64[b] = buckets64[b].wrapping_add(1u64)
+    b.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. Query a percentile from a 64-bucket logarithmic histogram.
+//
+// `pct_bps` is expressed in basis points: 5000 = p50, 9900 = p99,
+// 10000 = p100. The rank target is ceil(N * pct_bps / 10000), clamped to at
+// least 1 when `pct_bps > 0`. The first bucket whose cumulative count reaches
+// the target is selected and its inclusive upper bound is written:
+//   b == 0        -> 0
+//   b in 1..=62   -> (1 << b) - 1
+//   b == 63       -> 0xFFFFFFFFFFFFFFFF
+//
+// Returns the bucket index (0..=63) on success, or 0 with a zero written when
+// the histogram is empty. Returns -1 without writing any output when
+// `buckets64` has fewer than 64 entries, `pct_bps > 10000`, or
+// `out_upper_val` has fewer than 1 slot.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_plat_log_hist_percentile(
+    buckets64: [u64],
+    pct_bps: u32,
+    mut out_upper_val: [u64],
+) -> i32 {
+    if buckets64.len() < 64u64 {
+        return -1i32
+    }
+    if pct_bps > 10000u32 {
+        return -1i32
+    }
+    if out_upper_val.len() < 1u64 {
+        return -1i32
+    }
+
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 64u64 {
+        total = total.wrapping_add(buckets64[i])
+        i += 1u64
+    }
+
+    if total == 0u64 {
+        out_upper_val[0u64] = 0u64
+        return 0i32
+    }
+
+    // ceil(total * pct_bps / 10000) without overflowing u64:
+    // total = q * 10000 + r, so ceil(total * pct / 10000)
+    // = q * pct + ceil(r * pct / 10000).
+    let pct = pct_bps.to_u64()
+    let q = total / 10000u64
+    let r = total % 10000u64
+    let frac_num = r * pct
+    let frac_ceil = (frac_num + 9999u64) / 10000u64
+    let target = q * pct + frac_ceil
+    if pct_bps > 0u32 && target == 0u64 {
+        target = 1u64
+    }
+
+    let cum: u64 = 0u64
+    let b: u64 = 0u64
+    while b < 64u64 {
+        cum = cum.wrapping_add(buckets64[b])
+        if cum >= target {
+            let upper: u64 = if b == 0u64 {
+                0u64
+            } else if b >= 63u64 {
+                0xFFFFFFFFFFFFFFFFu64
+            } else {
+                (1u64 << b) - 1u64
+            }
+            out_upper_val[0u64] = upper
+            return b.to_i32()
+        }
+        b += 1u64
+    }
+
+    out_upper_val[0u64] = 0xFFFFFFFFFFFFFFFFu64
+    63i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. One exponential moving average / variance update step.
+//
+// `state4` layout: [mean, variance, min_val, max_val].
+// Update rule (alpha in (0, 1]):
+//   diff     = sample - mean
+//   incr     = alpha * diff
+//   new_mean = mean + incr
+//   new_var  = (1 - alpha) * (var + diff * incr)
+// min_val / max_val track the extremes of observed samples.
+//
+// Returns 1 on success, or -1 without modifying `state4` when the state slice
+// has fewer than 4 slots, alpha is outside (0, 1], or sample/alpha/state
+// contains a non-finite value (NaN or infinity).
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_plat_ema_var_step(mut state4: [f32], sample: f32, alpha: f32) -> i32 {
+    if state4.len() < 4u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(sample) || !std.f32.is_finite(alpha) {
+        return -1i32
+    }
+    if alpha <= 0.0f32 || alpha > 1.0f32 {
+        return -1i32
+    }
+
+    let mean = state4[0u64]
+    let var = state4[1u64]
+    let mn = state4[2u64]
+    let mx = state4[3u64]
+    if !std.f32.is_finite(mean)
+        || !std.f32.is_finite(var)
+        || !std.f32.is_finite(mn)
+        || !std.f32.is_finite(mx)
+    {
+        return -1i32
+    }
+
+    let diff = sample - mean
+    let incr = alpha * diff
+    let new_mean = mean + incr
+    let new_var = (1.0f32 - alpha) * (var + diff * incr)
+    let new_min = if sample < mn { sample } else { mn }
+    let new_max = if sample > mx { sample } else { mx }
+
+    state4[0u64] = new_mean
+    state4[1u64] = new_var
+    state4[2u64] = new_min
+    state4[3u64] = new_max
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 4. Frame-stutter summary for a frame-time trace (microseconds).
+//
+// Writes into `out_stats4`:
+//   [0] avg_us        floor average frame time
+//   [1] max_us        slowest frame
+//   [2] avg_fps_x10   average FPS * 10, rounded to nearest (0 when avg_us == 0)
+//   [3] stutter_count frames with frame_us * 10 > avg_us * stutter_mult_x10
+//
+// `stutter_mult_x10` is the stutter threshold multiplier * 10 (e.g. 15 =
+// 1.5x average). Returns 1 on success, 0 with four zeroes when `count == 0`,
+// or -1 without writing any output when `frame_us` has fewer than `count`
+// entries, `out_stats4` has fewer than 4 slots, or `stutter_mult_x10 < 10`.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_plat_stutter_summary(
+    frame_us: [u32],
+    count: u32,
+    stutter_mult_x10: u32,
+    mut out_stats4: [u32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > frame_us.len() {
+        return -1i32
+    }
+    if out_stats4.len() < 4u64 {
+        return -1i32
+    }
+    if stutter_mult_x10 < 10u32 {
+        return -1i32
+    }
+
+    if count == 0u32 {
+        out_stats4[0u64] = 0u32
+        out_stats4[1u64] = 0u32
+        out_stats4[2u64] = 0u32
+        out_stats4[3u64] = 0u32
+        return 0i32
+    }
+
+    let sum: u64 = 0u64
+    let max_us: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let f = frame_us[i]
+        sum = sum.wrapping_add(f.to_u64())
+        if f > max_us {
+            max_us = f
+        }
+        i += 1u64
+    }
+
+    let avg_u64 = sum / n
+    let avg_us = avg_u64.to_u32()
+    let avg_fps_x10: u32 = if avg_us > 0u32 {
+        let num = 10_000_000u64 + avg_u64 / 2u64
+        (num / avg_u64).to_u32()
+    } else {
+        0u32
+    }
+
+    let threshold = avg_u64 * stutter_mult_x10.to_u64()
+    let stutters: u32 = 0u32
+    let j: u64 = 0u64
+    while j < n {
+        let scaled = frame_us[j].to_u64() * 10u64
+        if scaled > threshold {
+            stutters = stutters.wrapping_add(1u32)
+        }
+        j += 1u64
+    }
+
+    out_stats4[0u64] = avg_us
+    out_stats4[1u64] = max_us
+    out_stats4[2u64] = avg_fps_x10
+    out_stats4[3u64] = stutters
+    1i32
+}

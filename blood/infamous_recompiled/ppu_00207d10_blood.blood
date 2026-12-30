@@ -1,0 +1,261 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Pure-memory Blood kernel for PPU func_00207D10 (BCES00220).
+//
+// Source: infamous-recomp/ppu_native_hot.h ppu_native_00207D10 (0.58% PPU
+// Main Thread profile).
+//
+// The guest routine maintains an ascending sorted array of 12-byte entries:
+//
+//   entry + 0 : u8  key (used to index the position table)
+//   entry + 1 : u8  payload byte 1
+//   entry + 2 : u8  payload byte 2
+//   entry + 3 : u8  padding (preserved byte-for-byte)
+//   entry + 4 : f32 sort key (big-endian IEEE-754 single)
+//   entry + 8 : u32 ptr to a bucket/list header (big-endian)
+//
+// `base_ea` points at entry 0 and `end_ea` is the exclusive end of the array.
+// The scan starts at entry 1, remembering the maximum f32 seen so far.  When an
+// entry is smaller than that maximum it is inserted backwards into its sorted
+// position.  Every shifted entry (and the inserted entry) updates a big-endian
+// u16 position slot at:
+//
+//   ptr + 0x70 + (bucket_index << 2) + (key << 1)
+//
+// The original body calls two external helpers:
+//   - func_002078F8: a virtual-dispatch/list hook invoked when adjacent keys
+//     differ.  It has no pure-memory contract, so this kernel models it as a
+//     no-op while preserving the post-call byte reloads that matter if a table
+//     write aliases the entry array.
+//   - func_00448368: a memmove(dst, src, len) helper.  Its exact forward and
+//     backward overlap-copy semantics are inlined below.
+//
+// All guest addresses are 32-bit wrapping PPU addresses.  Every guest access is
+// range-checked against `vm` before it is performed; malformed or truncated
+// guest ranges terminate cleanly without trapping or writing out of bounds.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Guest memory / arithmetic helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn p00207_in_bounds(vm: [u8], ea: u32, size: u64) -> bool {
+    ea.to_u64() + size <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn p00207_sraw2(v: u32) -> u32 {
+    (v.to_i32() >> 2i32).to_u32()
+}
+
+// PPC CR0 encoding for a floating-point compare: 0x1 unordered, 0x8 LT,
+// 0x4 GT, 0x2 EQ.
+@inline
+@overflow(wrap)
+priv fn p00207_cr_f32(a: f32, b: f32) -> u32 {
+    if a != a || b != b {
+        1u32
+    } else if a < b {
+        8u32
+    } else if a > b {
+        4u32
+    } else {
+        2u32
+    }
+}
+
+// Bit-exact memmove semantics of func_00448368 over a flat guest byte slice.
+@inline
+@overflow(wrap)
+priv fn p00207_memmove_raw(
+    mut vm: [u8],
+    dst_ea: u32,
+    src_ea: u32,
+    byte_len: u32,
+) -> bool {
+    let n = byte_len.to_u64()
+    if n == 0u64 {
+        return true
+    }
+    let dst = dst_ea.to_u64()
+    let src = src_ea.to_u64()
+    if dst + n > vm.len() || src + n > vm.len() {
+        return false
+    }
+    if dst_ea > src_ea && dst_ea < (src_ea + byte_len) {
+        let i: u64 = 0u64
+        while i < n {
+            let k = n - 1u64 - i
+            vm[dst + k] = vm[src + k]
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < n {
+            vm[dst + i] = vm[src + i]
+            i += 1u64
+        }
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// Public kernels
+// ----------------------------------------------------------------------------
+
+// Portable memmove helper matching func_00448368's overlap direction rules.
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00207D10_memmove(
+    mut vm: [u8],
+    dst_ea: u32,
+    src_ea: u32,
+    byte_len: u32,
+) -> bool {
+    p00207_memmove_raw(mut vm, dst_ea, src_ea, byte_len)
+}
+
+// Insertion-sort pass over the 12-byte entry array [base_ea, end_ea).
+// Returns the number of insertion operations completed before reaching the end
+// of the range or aborting safely on an out-of-bounds guest access.
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00207D10_sorted_insert(
+    mut vm: [u8],
+    base_ea: u32,
+    end_ea: u32,
+    bucket_index: u32,
+) -> u32 {
+    // The original reads entry 0's f32 before testing the loop bound.
+    if !p00207_in_bounds(vm, base_ea, 8u64) {
+        return 0u32
+    }
+    let f30 = std.f32.from_bits(std.bytes.load_u32_be(vm, base_ea.to_u64() + 4u64))
+
+    let cur = base_ea + 12u32
+    if !(cur < end_ea) {
+        return 0u32
+    }
+    // Once scanning starts, the backward scan may touch the whole base entry.
+    if !p00207_in_bounds(vm, base_ea, 12u64) {
+        return 0u32
+    }
+
+    let r19 = bucket_index << 1u32
+    let offset: u32 = 0u32
+    let insertions: u32 = 0u32
+
+    while cur < end_ea {
+        if !p00207_in_bounds(vm, cur, 12u64) {
+            break
+        }
+        let f31 = std.f32.from_bits(std.bytes.load_u32_be(vm, cur.to_u64() + 4u64))
+
+        if (p00207_cr_f32(f31, f30) & 8u32) != 0u32 {
+            // loc_00207E00: start one entry before `cur` and walk backwards.
+            let r28 = base_ea + offset
+            let r21 = vm[cur.to_u64()]
+            let r27 = offset
+            let r29 = r28
+            let keep_scanning = true
+
+            while keep_scanning {
+                if !p00207_in_bounds(vm, r29, 12u64) {
+                    return insertions
+                }
+                let r10 = vm[r29.to_u64()]
+                let cur_key_before = r21
+                r28 = r28 - 12u32
+
+                if cur_key_before != r10 {
+                    // func_002078F8(...) would be called here; it is a no-op
+                    // in the pure-memory model, followed by the lifted reloads.
+                    r10 = vm[r29.to_u64()]
+                    r21 = vm[cur.to_u64()]
+                }
+
+                // loc_00207E4C: update the shifted entry's position table slot.
+                let r11 = p00207_sraw2(r27)
+                let old_key = r10.to_u32()
+                let old_ptr = std.bytes.load_u32_be(vm, r29.to_u64() + 8u64)
+                let stop_at_base = base_ea > r28
+                let table_off = ((r19 + old_key) << 1u32) + 0x70u32
+                let table_ea = old_ptr + table_off
+                let table_val = ((r11 * 0xAAAAAAABu32) + 1u32).to_u16()
+
+                r29 = r28
+                r27 = r27 - 12u32
+
+                if !p00207_in_bounds(vm, table_ea, 2u64) {
+                    return insertions
+                }
+                std.bytes.store_u16_be_slice(mut vm, table_ea.to_u64(), table_val)
+
+                if stop_at_base {
+                    keep_scanning = false
+                } else if !p00207_in_bounds(vm, r28, 12u64) {
+                    keep_scanning = false
+                } else {
+                    let f0 = std.f32.from_bits(std.bytes.load_u32_be(vm, r29.to_u64() + 4u64))
+                    if (p00207_cr_f32(f0, f31) & 4u32) == 0u32 {
+                        keep_scanning = false
+                    }
+                }
+            }
+
+            // loc_00207E90: slot = r28 + 12; shift [slot, cur) right by 12.
+            let slot = r28 + 12u32
+            if !p00207_in_bounds(vm, slot, 12u64) {
+                return insertions
+            }
+
+            let cur_ptr = std.bytes.load_u32_be(vm, cur.to_u64() + 8u64)
+            let cur_f32_bits = std.bytes.load_u32_be(vm, cur.to_u64() + 4u64)
+            let cur_b1 = vm[cur.to_u64() + 1u64]
+            let cur_b2 = vm[cur.to_u64() + 2u64]
+            let cur_key = r21
+
+            let final_off = ((r19 + cur_key.to_u32()) << 1u32) + 0x70u32
+            let final_table_ea = cur_ptr + final_off
+            let move_len = cur - slot
+
+            if !p00207_in_bounds(vm, final_table_ea, 2u64) {
+                return insertions
+            }
+            if move_len != 0u32 {
+                let dst_ea = slot + 12u32
+                if !p00207_in_bounds(vm, dst_ea, move_len.to_u64())
+                    || !p00207_in_bounds(vm, slot, move_len.to_u64()) {
+                    return insertions
+                }
+            }
+            if !p00207_memmove_raw(mut vm, slot + 12u32, slot, move_len) {
+                return insertions
+            }
+
+            // Exact post-memmove store order: +4 f32, +1, +2, +0, +8, table.
+            std.bytes.store_u32_be_slice(mut vm, slot.to_u64() + 4u64, cur_f32_bits)
+            let slot_index = p00207_sraw2(slot - base_ea) * 0xAAAAAAABu32
+            vm[slot.to_u64() + 1u64] = cur_b1
+            vm[slot.to_u64() + 2u64] = cur_b2
+            vm[slot.to_u64()] = cur_key
+            std.bytes.store_u32_be_slice(mut vm, slot.to_u64() + 8u64, cur_ptr)
+            std.bytes.store_u16_be_slice(mut vm, final_table_ea.to_u64(), slot_index.to_u16())
+            insertions += 1u32
+        } else {
+            f30 = f31
+        }
+
+        // loc_00207DA0
+        cur = cur + 12u32
+        offset = offset + 12u32
+    }
+
+    insertions
+}

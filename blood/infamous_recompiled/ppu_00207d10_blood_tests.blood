@@ -1,0 +1,530 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Tests for ppu_00207d10_blood.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn z00207_sorted_insert(
+    mut vm: [u8],
+    base_ea: u32,
+    end_ea: u32,
+    bucket_index: u32,
+) -> u32 {
+    native_ppu_00207D10_sorted_insert(mut vm, base_ea, end_ea, bucket_index)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn z00207_memmove(
+    mut vm: [u8],
+    dst_ea: u32,
+    src_ea: u32,
+    byte_len: u32,
+) -> bool {
+    native_ppu_00207D10_memmove(mut vm, dst_ea, src_ea, byte_len)
+}
+
+// ----------------------------------------------------------------------------
+// Guest-memory test helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn t_put_u16_be(mut vm: [u8], off: u64, value: u16) {
+    std.bytes.store_u16_be_slice(mut vm, off, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_get_u16_be(vm: [u8], off: u64) -> u16 {
+    std.bytes.load_u16_be(vm, off)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_put_u32_be(mut vm: [u8], off: u64, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, off, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_get_u32_be(vm: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_be(vm, off)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_put_f32_bits_be(mut vm: [u8], off: u64, bits: u32) {
+    t_put_u32_be(mut vm, off, bits)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_set_entry(
+    mut vm: [u8],
+    ea: u32,
+    key: u8,
+    b1: u8,
+    b2: u8,
+    pad: u8,
+    f_bits: u32,
+    ptr: u32,
+) {
+    let off = ea.to_u64()
+    vm[off] = key
+    vm[off + 1u64] = b1
+    vm[off + 2u64] = b2
+    vm[off + 3u64] = pad
+    t_put_f32_bits_be(mut vm, off + 4u64, f_bits)
+    t_put_u32_be(mut vm, off + 8u64, ptr)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_assert_entry(
+    vm: [u8],
+    ea: u32,
+    key: u8,
+    b1: u8,
+    b2: u8,
+    pad: u8,
+    f_bits: u32,
+    ptr: u32,
+) {
+    let off = ea.to_u64()
+    assert vm[off] == key
+    assert vm[off + 1u64] == b1
+    assert vm[off + 2u64] == b2
+    assert vm[off + 3u64] == pad
+    assert t_get_u32_be(vm, off + 4u64) == f_bits
+    assert t_get_u32_be(vm, off + 8u64) == ptr
+}
+
+@inline
+@overflow(wrap)
+priv fn t_table_ea(ptr: u32, bucket_index: u32, key: u8) -> u32 {
+    ptr + 0x70u32 + (bucket_index << 2u32) + (key.to_u32() << 1u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_fill(mut vm: [u8], value: u8) {
+    let i: u64 = 0u64
+    while i < vm.len() {
+        vm[i] = value
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn t_all_byte(vm: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < vm.len() {
+        if vm[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// 1. Sorted insertion, full entry preservation, big-endian updates, tables
+// ----------------------------------------------------------------------------
+
+test "00207d10 sorted insertion orders entries and updates big-endian table slots" {
+    let vm: [u8; 16384] = [0u8; 16384]
+    t_fill(mut vm, 0x5Au8)
+
+    let base: u32 = 0x1000u32
+    let bucket: u32 = 3u32
+    let e0 = base
+    let e1 = base + 12u32
+    let e2 = base + 24u32
+    let e3 = base + 36u32
+    let end = base + 48u32
+
+    t_set_entry(mut vm, e0, 1u8, 0x11u8, 0x21u8, 0xEEu8, 0x40A00000u32, 0x2000u32) // 5.0
+    t_set_entry(mut vm, e1, 2u8, 0x12u8, 0x22u8, 0xEEu8, 0x3F800000u32, 0x2100u32) // 1.0
+    t_set_entry(mut vm, e2, 3u8, 0x13u8, 0x23u8, 0xEEu8, 0x40800000u32, 0x2200u32) // 4.0
+    t_set_entry(mut vm, e3, 4u8, 0x14u8, 0x24u8, 0xEEu8, 0x40000000u32, 0x2300u32) // 2.0
+
+    let n = z00207_sorted_insert(mut vm, base, end, bucket)
+    assert n == 3u32
+
+    // Final ascending order: 1.0 (e1), 2.0 (e3), 4.0 (e2), 5.0 (e0).
+    t_assert_entry(vm, base, 2u8, 0x12u8, 0x22u8, 0xEEu8, 0x3F800000u32, 0x2100u32)
+    t_assert_entry(vm, base + 12u32, 4u8, 0x14u8, 0x24u8, 0xEEu8, 0x40000000u32, 0x2300u32)
+    t_assert_entry(vm, base + 24u32, 3u8, 0x13u8, 0x23u8, 0xEEu8, 0x40800000u32, 0x2200u32)
+    t_assert_entry(vm, base + 36u32, 1u8, 0x11u8, 0x21u8, 0xEEu8, 0x40A00000u32, 0x2000u32)
+
+    // Table entries are big-endian u16 and hold each entry's final index.
+    assert t_get_u16_be(vm, t_table_ea(0x2100u32, bucket, 2u8).to_u64()) == 0u16
+    assert t_get_u16_be(vm, t_table_ea(0x2300u32, bucket, 4u8).to_u64()) == 1u16
+    assert t_get_u16_be(vm, t_table_ea(0x2200u32, bucket, 3u8).to_u64()) == 2u16
+    assert t_get_u16_be(vm, t_table_ea(0x2000u32, bucket, 1u8).to_u64()) == 3u16
+
+    // Raw big-endian bytes for f32 1.0 (0x3F800000) at slot 0 + 4.
+    assert vm[(base + 4u32).to_u64()] == 0x3Fu8
+    assert vm[(base + 5u32).to_u64()] == 0x80u8
+    assert vm[(base + 6u32).to_u64()] == 0x00u8
+    assert vm[(base + 7u32).to_u64()] == 0x00u8
+    // Raw big-endian bytes for ptr 0x00002100 at slot 0 + 8.
+    assert vm[(base + 8u32).to_u64()] == 0x00u8
+    assert vm[(base + 9u32).to_u64()] == 0x00u8
+    assert vm[(base + 10u32).to_u64()] == 0x21u8
+    assert vm[(base + 11u32).to_u64()] == 0x00u8
+
+    // Memory outside the entry array and table slots is untouched.
+    assert vm[0x0FFFu64] == 0x5Au8
+    assert vm[(end).to_u64()] == 0x5Au8
+    assert vm[t_table_ea(0x2100u32, bucket, 2u8).to_u64() + 2u64] == 0x5Au8
+}
+
+test "00207d10 insertion preserves the stale byte-3 padding quirk" {
+    let vm: [u8; 1024] = [0u8; 1024]
+    let base: u32 = 0x100u32
+    let end: u32 = base + 24u32
+    // e0 = 2.0, pad 0xAA; e1 = 1.0, pad 0xBB. e1 is inserted before e0.
+    t_set_entry(mut vm, base, 0u8, 0x01u8, 0x02u8, 0xAAu8, 0x40000000u32, 0x300u32)
+    t_set_entry(mut vm, base + 12u32, 1u8, 0x03u8, 0x04u8, 0xBBu8, 0x3F800000u32, 0x310u32)
+
+    assert z00207_sorted_insert(mut vm, base, end, 0u32) == 1u32
+    // New slot keeps the old slot's byte 3 (0xAA), not e1's 0xBB.
+    assert vm[base.to_u64() + 3u64] == 0xAAu8
+    // The shifted e0 entry keeps its own byte 3 (0xAA) from memmove.
+    assert vm[(base + 12u32).to_u64() + 3u64] == 0xAAu8
+    assert vm[base.to_u64()] == 1u8
+    assert vm[(base + 12u32).to_u64()] == 0u8
+}
+
+test "00207d10 same-key insertion skips the external key-change reload path" {
+    let vm: [u8; 2048] = [0u8; 2048]
+    let base: u32 = 0x200u32
+    let end: u32 = base + 36u32
+    t_set_entry(mut vm, base, 7u8, 0xA0u8, 0xA1u8, 0x00u8, 0x40A00000u32, 0x400u32) // 5.0
+    t_set_entry(mut vm, base + 12u32, 7u8, 0xB0u8, 0xB1u8, 0x00u8, 0x3F800000u32, 0x410u32) // 1.0
+    t_set_entry(mut vm, base + 24u32, 7u8, 0xC0u8, 0xC1u8, 0x00u8, 0x40400000u32, 0x420u32) // 3.0
+
+    assert z00207_sorted_insert(mut vm, base, end, 1u32) == 2u32
+    t_assert_entry(vm, base, 7u8, 0xB0u8, 0xB1u8, 0x00u8, 0x3F800000u32, 0x410u32)
+    t_assert_entry(vm, base + 12u32, 7u8, 0xC0u8, 0xC1u8, 0x00u8, 0x40400000u32, 0x420u32)
+    t_assert_entry(vm, base + 24u32, 7u8, 0xA0u8, 0xA1u8, 0x00u8, 0x40A00000u32, 0x400u32)
+    assert t_get_u16_be(vm, t_table_ea(0x410u32, 1u32, 7u8).to_u64()) == 0u16
+    assert t_get_u16_be(vm, t_table_ea(0x420u32, 1u32, 7u8).to_u64()) == 1u16
+    assert t_get_u16_be(vm, t_table_ea(0x400u32, 1u32, 7u8).to_u64()) == 2u16
+}
+
+// ----------------------------------------------------------------------------
+// 2. No-insert / equal / NaN / infinity / empty / single-element branches
+// ----------------------------------------------------------------------------
+
+test "00207d10 empty single and sorted arrays are no-ops" {
+    let vm: [u8; 2048] = [0u8; 2048]
+    t_fill(mut vm, 0x5Au8)
+    let base: u32 = 0x100u32
+
+    // Entry 0 is only needed for its +4 f32 read; nothing should be written.
+    t_set_entry(mut vm, base, 1u8, 0x11u8, 0x21u8, 0xEEu8, 0x40400000u32, 0x300u32)
+    assert z00207_sorted_insert(mut vm, base, base, 0u32) == 0u32
+    assert z00207_sorted_insert(mut vm, base, base + 12u32, 0u32) == 0u32
+    t_assert_entry(vm, base, 1u8, 0x11u8, 0x21u8, 0xEEu8, 0x40400000u32, 0x300u32)
+
+    // Already ascending: 1.0, 2.0, 3.0, 4.0.
+    let end = base + 48u32
+    t_set_entry(mut vm, base, 1u8, 0x01u8, 0x01u8, 0x10u8, 0x3F800000u32, 0x500u32)
+    t_set_entry(mut vm, base + 12u32, 2u8, 0x02u8, 0x02u8, 0x10u8, 0x40000000u32, 0x510u32)
+    t_set_entry(mut vm, base + 24u32, 3u8, 0x03u8, 0x03u8, 0x10u8, 0x40400000u32, 0x520u32)
+    t_set_entry(mut vm, base + 36u32, 4u8, 0x04u8, 0x04u8, 0x10u8, 0x40800000u32, 0x530u32)
+    assert z00207_sorted_insert(mut vm, base, end, 2u32) == 0u32
+    t_assert_entry(vm, base, 1u8, 0x01u8, 0x01u8, 0x10u8, 0x3F800000u32, 0x500u32)
+    t_assert_entry(vm, base + 36u32, 4u8, 0x04u8, 0x04u8, 0x10u8, 0x40800000u32, 0x530u32)
+    assert t_all_byte(vm, 0x5Au8) == false
+}
+
+test "00207d10 equal duplicate zeros and NaN never trigger insertion" {
+    let vm: [u8; 2048] = [0u8; 2048]
+    let base: u32 = 0x100u32
+    let end = base + 48u32
+
+    // Equal floats.
+    t_set_entry(mut vm, base, 1u8, 0x10u8, 0x11u8, 0x00u8, 0x40000000u32, 0x300u32)
+    t_set_entry(mut vm, base + 12u32, 2u8, 0x20u8, 0x21u8, 0x00u8, 0x40000000u32, 0x310u32)
+    t_set_entry(mut vm, base + 24u32, 3u8, 0x30u8, 0x31u8, 0x00u8, 0x40000000u32, 0x320u32)
+    t_set_entry(mut vm, base + 36u32, 4u8, 0x40u8, 0x41u8, 0x00u8, 0x40000000u32, 0x330u32)
+    assert z00207_sorted_insert(mut vm, base, end, 0u32) == 0u32
+    t_assert_entry(vm, base, 1u8, 0x10u8, 0x11u8, 0x00u8, 0x40000000u32, 0x300u32)
+    t_assert_entry(vm, base + 36u32, 4u8, 0x40u8, 0x41u8, 0x00u8, 0x40000000u32, 0x330u32)
+
+    // +0.0 and -0.0 compare equal (not less-than).
+    t_set_entry(mut vm, base, 1u8, 0x01u8, 0x02u8, 0x00u8, 0x00000000u32, 0x340u32)
+    t_set_entry(mut vm, base + 12u32, 2u8, 0x03u8, 0x04u8, 0x00u8, 0x80000000u32, 0x350u32)
+    t_set_entry(mut vm, base + 24u32, 3u8, 0x05u8, 0x06u8, 0x00u8, 0x3F800000u32, 0x360u32)
+    t_set_entry(mut vm, base + 36u32, 4u8, 0x07u8, 0x08u8, 0x00u8, 0x3F800000u32, 0x370u32)
+    assert z00207_sorted_insert(mut vm, base, end, 0u32) == 0u32
+    t_assert_entry(vm, base + 12u32, 2u8, 0x03u8, 0x04u8, 0x00u8, 0x80000000u32, 0x350u32)
+
+    // NaN is unordered: neither LT nor GT. Entry 2 (0.0) resets the running
+    // max from NaN to 0.0, so entry 3 (-1.0) still inserts before it.
+    t_set_entry(mut vm, base, 1u8, 0x01u8, 0x01u8, 0x00u8, 0x3F800000u32, 0x380u32) // 1.0
+    t_set_entry(mut vm, base + 12u32, 2u8, 0x02u8, 0x02u8, 0x00u8, 0x7FC00000u32, 0x390u32) // qNaN
+    t_set_entry(mut vm, base + 24u32, 3u8, 0x03u8, 0x03u8, 0x00u8, 0x00000000u32, 0x3A0u32) // 0.0
+    t_set_entry(mut vm, base + 36u32, 4u8, 0x04u8, 0x04u8, 0x00u8, 0xBF800000u32, 0x3B0u32) // -1.0
+    assert z00207_sorted_insert(mut vm, base, end, 0u32) == 1u32
+    t_assert_entry(vm, base + 12u32, 2u8, 0x02u8, 0x02u8, 0x00u8, 0x7FC00000u32, 0x390u32)
+    t_assert_entry(vm, base + 24u32, 4u8, 0x04u8, 0x04u8, 0x00u8, 0xBF800000u32, 0x3B0u32)
+    t_assert_entry(vm, base + 36u32, 3u8, 0x03u8, 0x03u8, 0x00u8, 0x00000000u32, 0x3A0u32)
+
+    // Signaling NaN in entry 0 also keeps the array untouched.
+    t_set_entry(mut vm, base, 1u8, 0x11u8, 0x11u8, 0x00u8, 0x7F800001u32, 0x3C0u32)
+    t_set_entry(mut vm, base + 12u32, 2u8, 0x22u8, 0x22u8, 0x00u8, 0xBF800000u32, 0x3D0u32)
+    assert z00207_sorted_insert(mut vm, base, base + 24u32, 0u32) == 0u32
+    t_assert_entry(vm, base, 1u8, 0x11u8, 0x11u8, 0x00u8, 0x7F800001u32, 0x3C0u32)
+    t_assert_entry(vm, base + 12u32, 2u8, 0x22u8, 0x22u8, 0x00u8, 0xBF800000u32, 0x3D0u32)
+}
+
+test "00207d10 handles infinities as ordered values" {
+    let vm: [u8; 1024] = [0u8; 1024]
+    let base: u32 = 0x100u32
+    let end = base + 24u32
+    t_set_entry(mut vm, base, 1u8, 0x10u8, 0x11u8, 0x00u8, 0x7F800000u32, 0x300u32) // +inf
+    t_set_entry(mut vm, base + 12u32, 2u8, 0x20u8, 0x21u8, 0x00u8, 0xFF800000u32, 0x310u32) // -inf
+    assert z00207_sorted_insert(mut vm, base, end, 0u32) == 1u32
+    t_assert_entry(vm, base, 2u8, 0x20u8, 0x21u8, 0x00u8, 0xFF800000u32, 0x310u32)
+    t_assert_entry(vm, base + 12u32, 1u8, 0x10u8, 0x11u8, 0x00u8, 0x7F800000u32, 0x300u32)
+}
+
+// ----------------------------------------------------------------------------
+// 3. Table-index big-endian high bytes and wrapping address arithmetic
+// ----------------------------------------------------------------------------
+
+test "00207d10 writes big-endian u16 indices above 255" {
+    let vm: [u8; 8192] = [0u8; 8192]
+    t_fill(mut vm, 0x5Au8)
+    let base: u32 = 0x100u32
+    let ptr: u32 = 0x1800u32
+    let bucket: u32 = 0u32
+    let n: u32 = 258u32
+    let end = base + n * 12u32
+
+    // Entries 0..255: 1.0 .. 256.0 ascending.
+    let i: u32 = 0u32
+    while i < 256u32 {
+        let ea = base + i * 12u32
+        t_set_entry(
+            mut vm,
+            ea,
+            0u8,
+            i.to_u8(),
+            (i + 1u32).to_u8(),
+            0x00u8,
+            std.f32.to_bits((i + 1u32).to_f32()),
+            ptr,
+        )
+        i += 1u32
+    }
+    // Entry 256 is the running max (1000.0); entry 257 (500.0) inserts before it.
+    t_set_entry(mut vm, base + 256u32 * 12u32, 1u8, 0xAAu8, 0xABu8, 0x00u8, 0x447A0000u32, ptr)
+    t_set_entry(mut vm, base + 257u32 * 12u32, 2u8, 0xBAu8, 0xBBu8, 0x00u8, 0x43FA0000u32, ptr)
+
+    assert z00207_sorted_insert(mut vm, base, end, bucket) == 1u32
+
+    // Entry 257 ends at index 256 (0x0100); entry 256 shifts to index 257 (0x0101).
+    let slot_256 = t_table_ea(ptr, bucket, 2u8).to_u64()
+    let slot_257 = t_table_ea(ptr, bucket, 1u8).to_u64()
+    assert t_get_u16_be(vm, slot_256) == 0x0100u16
+    assert t_get_u16_be(vm, slot_257) == 0x0101u16
+    assert vm[slot_256] == 0x01u8
+    assert vm[slot_256 + 1u64] == 0x00u8
+    assert vm[slot_257] == 0x01u8
+    assert vm[slot_257 + 1u64] == 0x01u8
+}
+
+test "00207d10 wraps bucket table offsets and guest addresses modulo 2^32" {
+    let vm: [u8; 4096] = [0u8; 4096]
+    t_fill(mut vm, 0x5Au8)
+    let base: u32 = 0x100u32
+    let end = base + 24u32
+    // ptr + 0x70 wraps to 0x30; ptr + 0x72 wraps to 0x32.
+    let wrap_ptr: u32 = 0xFFFFFFC0u32
+    t_set_entry(mut vm, base, 0u8, 0x10u8, 0x11u8, 0x00u8, 0x40000000u32, wrap_ptr) // 2.0
+    t_set_entry(mut vm, base + 12u32, 1u8, 0x20u8, 0x21u8, 0x00u8, 0x3F800000u32, wrap_ptr) // 1.0
+
+    assert z00207_sorted_insert(mut vm, base, end, 0u32) == 1u32
+    // Shifted key 0 entry -> 1 at 0x30, inserted key 1 entry -> 0 at 0x32.
+    assert t_get_u16_be(vm, 0x30u64) == 1u16
+    assert t_get_u16_be(vm, 0x32u64) == 0u16
+    assert vm[0x30u64] == 0x00u8
+    assert vm[0x31u64] == 0x01u8
+    assert vm[0x32u64] == 0x00u8
+    assert vm[0x33u64] == 0x00u8
+    assert vm[0x34u64] == 0x5Au8
+
+    // bucket_index 0x40000000 shifts out; only key*2 + 0x70 remains.
+    let vm2: [u8; 4096] = [0u8; 4096]
+    t_fill(mut vm2, 0x5Au8)
+    t_set_entry(mut vm2, base, 5u8, 0x01u8, 0x02u8, 0x00u8, 0x40000000u32, 0x800u32)
+    t_set_entry(mut vm2, base + 12u32, 6u8, 0x03u8, 0x04u8, 0x00u8, 0x3F800000u32, 0x800u32)
+    assert z00207_sorted_insert(mut vm2, base, end, 0x40000000u32) == 1u32
+    assert t_get_u16_be(vm2, 0x800u64 + 0x70u64 + 10u64) == 1u16 // key 5 shifted
+    assert t_get_u16_be(vm2, 0x800u64 + 0x70u64 + 12u64) == 0u16 // key 6 inserted
+}
+
+test "00207d10 handles base address zero with 32-bit wrap arithmetic" {
+    let vm: [u8; 1024] = [0u8; 1024]
+    t_fill(mut vm, 0x5Au8)
+    // Entry 0 at guest offset 0; its backward address wraps to 0xFFFFFFF4.
+    t_set_entry(mut vm, 0u32, 0u8, 0x10u8, 0x11u8, 0x00u8, 0x40000000u32, 0x100u32)
+    t_set_entry(mut vm, 12u32, 1u8, 0x20u8, 0x21u8, 0x00u8, 0x3F800000u32, 0x100u32)
+    assert z00207_sorted_insert(mut vm, 0u32, 24u32, 0u32) == 1u32
+    t_assert_entry(vm, 0u32, 1u8, 0x20u8, 0x21u8, 0x00u8, 0x3F800000u32, 0x100u32)
+    t_assert_entry(vm, 12u32, 0u8, 0x10u8, 0x11u8, 0x00u8, 0x40000000u32, 0x100u32)
+    assert t_get_u16_be(vm, 0x170u64) == 1u16 // shifted key 0 entry -> index 1
+    assert t_get_u16_be(vm, 0x172u64) == 0u16 // inserted key 1 entry -> index 0
+}
+
+// ----------------------------------------------------------------------------
+// 4. Out-of-bounds safety
+// ----------------------------------------------------------------------------
+
+test "00207d10 rejects invalid base/end ranges without writes" {
+    let vm: [u8; 256] = [0u8; 256]
+    t_fill(mut vm, 0x5Au8)
+
+    // Entire array outside vm.
+    assert z00207_sorted_insert(mut vm, 0x1000u32, 0x1010u32, 0u32) == 0u32
+    assert t_all_byte(vm, 0x5Au8)
+
+    // base+4 f32 read is out of bounds (base=252 needs bytes 252..259).
+    assert z00207_sorted_insert(mut vm, 252u32, 264u32, 0u32) == 0u32
+    assert t_all_byte(vm, 0x5Au8)
+
+    // base entry header fits only 8 bytes, but scanning needs the full 12.
+    assert z00207_sorted_insert(mut vm, 248u32, 260u32, 0u32) == 0u32
+    assert t_all_byte(vm, 0x5Au8)
+}
+
+test "00207d10 stops cleanly when end extends past vm" {
+    let vm: [u8; 4096] = [0u8; 4096]
+    t_fill(mut vm, 0x5Au8)
+    let base: u32 = 0xFE8u32 // two entries occupy 0xFE8..0x1000 exactly.
+    t_set_entry(mut vm, base, 0u8, 0x10u8, 0x11u8, 0x00u8, 0x40000000u32, 0x100u32) // 2.0
+    t_set_entry(mut vm, base + 12u32, 1u8, 0x20u8, 0x21u8, 0x00u8, 0x3F800000u32, 0x110u32) // 1.0
+
+    // end claims 4 entries, but only the first two lie inside vm.
+    let n = z00207_sorted_insert(mut vm, base, base + 48u32, 0u32)
+    assert n == 1u32
+    t_assert_entry(vm, base, 1u8, 0x20u8, 0x21u8, 0x00u8, 0x3F800000u32, 0x110u32)
+    t_assert_entry(vm, base + 12u32, 0u8, 0x10u8, 0x11u8, 0x00u8, 0x40000000u32, 0x100u32)
+}
+
+test "00207d10 aborts before mutation when a table pointer is out of bounds" {
+    let vm: [u8; 512] = [0u8; 512]
+    t_fill(mut vm, 0x5Au8)
+    let base: u32 = 0x100u32
+    let end = base + 24u32
+    // Previous entry's table pointer points outside vm.
+    t_set_entry(mut vm, base, 0u8, 0x10u8, 0x11u8, 0x00u8, 0x40000000u32, 0x1000u32)
+    t_set_entry(mut vm, base + 12u32, 1u8, 0x20u8, 0x21u8, 0x00u8, 0x3F800000u32, 0x200u32)
+
+    assert z00207_sorted_insert(mut vm, base, end, 0u32) == 0u32
+    // No table write, memmove, or slot write occurred.
+    t_assert_entry(vm, base, 0u8, 0x10u8, 0x11u8, 0x00u8, 0x40000000u32, 0x1000u32)
+    t_assert_entry(vm, base + 12u32, 1u8, 0x20u8, 0x21u8, 0x00u8, 0x3F800000u32, 0x200u32)
+    assert vm[0x30u64] == 0x5Au8
+
+    // Table target one byte before the end of vm is also rejected atomically.
+    let vm2: [u8; 512] = [0u8; 512]
+    t_fill(mut vm2, 0x5Au8)
+    // table_ea = 0x1FF + 0x70 = 0x26F? Instead set ptr so ptr + 0x70 = 511.
+    let edge_ptr: u32 = 511u32 - 0x70u32
+    t_set_entry(mut vm2, base, 0u8, 0x10u8, 0x11u8, 0x00u8, 0x40000000u32, edge_ptr)
+    t_set_entry(mut vm2, base + 12u32, 1u8, 0x20u8, 0x21u8, 0x00u8, 0x3F800000u32, 0x200u32)
+    assert z00207_sorted_insert(mut vm2, base, end, 0u32) == 0u32
+    t_assert_entry(vm2, base, 0u8, 0x10u8, 0x11u8, 0x00u8, 0x40000000u32, edge_ptr)
+    t_assert_entry(vm2, base + 12u32, 1u8, 0x20u8, 0x21u8, 0x00u8, 0x3F800000u32, 0x200u32)
+    // A table slot whose final byte is the last byte of vm is rejected, while
+    // a slot ending exactly at vm.len() is accepted.
+    let vm2: [u8; 512] = [0u8; 512]
+    t_fill(mut vm2, 0x5Au8)
+    // table_ea = 0x1FF + 0x70 = 0x26F? Instead set ptr so ptr + 0x70 = 511.
+    let edge_ptr: u32 = 511u32 - 0x70u32
+    t_set_entry(mut vm2, base, 0u8, 0x10u8, 0x11u8, 0x00u8, 0x40000000u32, edge_ptr)
+    t_set_entry(mut vm2, base + 12u32, 1u8, 0x20u8, 0x21u8, 0x00u8, 0x3F800000u32, 0x200u32)
+    assert z00207_sorted_insert(mut vm2, base, end, 0u32) == 0u32
+    t_assert_entry(vm2, base, 0u8, 0x10u8, 0x11u8, 0x00u8, 0x40000000u32, edge_ptr)
+    t_assert_entry(vm2, base + 12u32, 1u8, 0x20u8, 0x21u8, 0x00u8, 0x3F800000u32, 0x200u32)
+    assert vm2[511u64] == 0x5Au8
+
+    let vm3: [u8; 512] = [0u8; 512]
+    t_fill(mut vm3, 0x5Au8)
+    let last_valid_ptr: u32 = 510u32 - 0x70u32 // table_ea = 510, two bytes 510..512
+    t_set_entry(mut vm3, base, 0u8, 0x10u8, 0x11u8, 0x00u8, 0x40000000u32, last_valid_ptr)
+    t_set_entry(mut vm3, base + 12u32, 0u8, 0x20u8, 0x21u8, 0x00u8, 0x3F800000u32, last_valid_ptr)
+    assert z00207_sorted_insert(mut vm3, base, end, 0u32) == 1u32
+    assert t_get_u16_be(vm3, 510u64) == 0u16
+    assert vm3[510u64] == 0x00u8
+    assert vm3[511u64] == 0x00u8
+}
+
+// ----------------------------------------------------------------------------
+// 5. Inlined memmove helper (func_00448368) semantics
+// ----------------------------------------------------------------------------
+
+test "00207d10 memmove handles forward, backward overlap, zero length and OOB" {
+    let vm: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        vm[i] = i.to_u8()
+        i += 1u64
+    }
+
+    // Non-overlapping forward copy.
+    assert z00207_memmove(mut vm, 32u32, 0u32, 8u32)
+    assert vm[32u64] == 0u8
+    assert vm[39u64] == 7u8
+    assert vm[0u64] == 0u8
+
+    // dst > src overlapping: must copy backwards.
+    let vm2: [u8; 64] = [0u8; 64]
+    let j: u64 = 0u64
+    while j < 16u64 {
+        vm2[j] = j.to_u8()
+        j += 1u64
+    }
+    assert z00207_memmove(mut vm2, 4u32, 0u32, 12u32)
+    assert vm2[0u64] == 0u8
+    assert vm2[1u64] == 1u8
+    assert vm2[2u64] == 2u8
+    assert vm2[3u64] == 3u8
+    assert vm2[4u64] == 0u8
+    assert vm2[5u64] == 1u8
+    assert vm2[6u64] == 2u8
+    assert vm2[7u64] == 3u8
+    assert vm2[8u64] == 4u8
+    assert vm2[15u64] == 11u8
+
+    // dst < src overlapping: forward copy is safe.
+    let vm3: [u8; 64] = [0u8; 64]
+    let k: u64 = 0u64
+    while k < 16u64 {
+        vm3[k] = k.to_u8()
+        k += 1u64
+    }
+    assert z00207_memmove(mut vm3, 0u32, 4u32, 12u32)
+    assert vm3[0u64] == 4u8
+    assert vm3[1u64] == 5u8
+    assert vm3[11u64] == 15u8
+
+    // Zero length is a successful no-op even at the end of the slice.
+    assert z00207_memmove(mut vm3, 64u32, 64u32, 0u32)
+
+    // Out-of-bounds source/destination returns false without partial writes.
+    let vm4: [u8; 32] = [0u8; 32]
+    t_fill(mut vm4, 0x5Au8)
+    assert !z00207_memmove(mut vm4, 28u32, 0u32, 8u32)
+    assert !z00207_memmove(mut vm4, 0u32, 28u32, 8u32)
+    assert !z00207_memmove(mut vm4, 0x100u32, 0u32, 4u32)
+    assert t_all_byte(vm4, 0x5Au8)
+}

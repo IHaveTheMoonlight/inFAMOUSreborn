@@ -24,6 +24,7 @@ pub const EXIT_FE38: i32 = 0xFE38i32
 pub const EXIT_F968: i32 = 0xF968i32
 pub const EXIT_101DC: i32 = 0x101DCi32
 pub const EXIT_101E8: i32 = 0x101E8i32
+pub const EXIT_SLOW_CALLEE: i32 = 5i32
 
 // ----------------------------------------------------------------------------
 // `regs` word layout (low 32-bit lane of each SPU GPR)
@@ -426,4 +427,69 @@ pub fn native_edf40_stream_loop(
         }
     }
     EXIT_FALLBACK
+}
+
+// ----------------------------------------------------------------------------
+// Fused 0x10318 -> 0xB2C8 -> 0xFC50 wrapper.
+//
+// 0x10318 sets r6 = r86, r7 = r81, r89 = r1 + 32, r86 = 544, r4 = r1 + 576
+// and calls 0xB2C8.  0xB2C8's 2-byte early-out tests the bytes at r6/r7 and
+// returns immediately when
+//   (ls[a6] & 0x40) != 0 || ls[a7] != 0.
+// On that fast path we apply the wrapper's live-out registers and tail-call
+// the fused stream loop in the same Blood call.  If the early-out is false
+// (or the arguments are out of bounds) we leave regs/ls untouched and report
+// EXIT_SLOW_CALLEE so the caller can run the full lifted 0xB2C8 body.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_edf40_10318_fused(
+    mut ls: [u8],
+    vm: [u8],
+    mut regs: [u32],
+) -> i32 {
+    if ls.len() < EDF40_LS_SIZE.to_u64() || regs.len() < EDF40_STREAM_REGS_WORDS {
+        return EXIT_FALLBACK
+    }
+    let a6 = regs[EDF40_REG_R86]
+    let a7 = regs[EDF40_REG_R81]
+    if a6 >= EDF40_LS_SIZE || a7 >= EDF40_LS_SIZE {
+        return EXIT_SLOW_CALLEE
+    }
+    if (ls[a6.to_u64()] & 0x40u8) == 0u8 && ls[a7.to_u64()] == 0u8 {
+        return EXIT_SLOW_CALLEE
+    }
+    regs[EDF40_REG_R89] = regs[EDF40_REG_R1].wrapping_add(32u32)
+    regs[EDF40_REG_R86] = 544u32
+    native_edf40_stream_loop(mut ls, vm, mut regs)
+}
+
+// ----------------------------------------------------------------------------
+// Fused 0x102E0 -> 0x9838 -> 0xFC50 wrapper.
+//
+// 0x102E0 writes only r58 = 544 and r60 = r1 + 32, which are outside the
+// stream-loop word layout; r86/r89 are left untouched before 0xFC50.
+// 0x9838 has the exact same 2-byte early-out as 0xB2C8.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_edf40_102e0_fused(
+    mut ls: [u8],
+    vm: [u8],
+    mut regs: [u32],
+) -> i32 {
+    if ls.len() < EDF40_LS_SIZE.to_u64() || regs.len() < EDF40_STREAM_REGS_WORDS {
+        return EXIT_FALLBACK
+    }
+    let a6 = regs[EDF40_REG_R86]
+    let a7 = regs[EDF40_REG_R81]
+    if a6 >= EDF40_LS_SIZE || a7 >= EDF40_LS_SIZE {
+        return EXIT_SLOW_CALLEE
+    }
+    if (ls[a6.to_u64()] & 0x40u8) == 0u8 && ls[a7.to_u64()] == 0u8 {
+        return EXIT_SLOW_CALLEE
+    }
+    native_edf40_stream_loop(mut ls, vm, mut regs)
 }

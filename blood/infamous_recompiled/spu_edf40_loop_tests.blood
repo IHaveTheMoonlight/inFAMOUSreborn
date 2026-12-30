@@ -303,3 +303,246 @@ test "edf40 stream loop is zero-allocation" {
     ls[0x2308] = 0u8
     assert edf40_t_zero_alloc_stream(mut ls, vm, mut regs) == EXIT_FE38
 }
+
+// ----------------------------------------------------------------------------
+// Test 6: fused 0x10318 wrapper (early-out via r86 bit 6)
+// ----------------------------------------------------------------------------
+
+test "edf40 10318 fused early-out via r86 bit6 runs stream loop" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 16] = [0u8; 16]
+    let regs: [u32; 32] = [0u32; 32]
+
+    regs[EDF40_REG_R1] = 0x1000u32
+    regs[EDF40_REG_R86] = 0x800u32
+    regs[EDF40_REG_R81] = 0x900u32
+    regs[EDF40_REG_R88] = 0xAAu32
+    regs[EDF40_REG_R90] = 0xBBu32
+    regs[EDF40_REG_R92] = 0xCCu32
+    regs[EDF40_REG_R94] = 0x1020u32 // matches wrapper r89 = r1 + 32
+    regs[EDF40_REG_R91] = 0x3000u32
+    regs[EDF40_REG_R95] = 0u32
+    regs[EDF40_REG_R96] = 0u32
+    regs[EDF40_REG_R104] = 0u32
+    regs[EDF40_REG_R106] = 1u32
+
+    ls[0x800] = 0x40u8
+    ls[0x900] = 0u8
+
+    assert native_edf40_10318_fused(mut ls, vm, mut regs) == EXIT_101E8
+    // Wrapper writes r89 = r1 + 32 and r86 = 544 before FC50.
+    assert regs[EDF40_REG_R86] == 544u32
+    assert regs[EDF40_REG_R89] == 0x1020u32
+    // Stream loop FC50 + 0x101DC state.
+    assert regs[EDF40_REG_R3] == 0u32
+    assert regs[EDF40_REG_R83] == 0xBBu32
+    assert regs[EDF40_REG_R90] == 0xAAu32
+    assert regs[EDF40_REG_R93] == 0xCCu32
+    assert regs[EDF40_REG_R91] == 0x300Cu32
+    assert regs[EDF40_REG_R104] == 1u32
+    assert regs[EDF40_REG_R96] == 1u32
+    assert regs[EDF40_REG_R88] == 1u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 7: fused 0x10318 wrapper (early-out via r81 byte != 0 -> FE38)
+// ----------------------------------------------------------------------------
+
+test "edf40 10318 fused early-out via r81 runs stream loop to FE38" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x11000] = [0u8; 0x11000]
+    let regs: [u32; 32] = [0u32; 32]
+
+    edf40_t_setup_single(mut ls, mut regs)
+    ls[0x2308] = 0u8
+    regs[EDF40_REG_R86] = 0x800u32
+    regs[EDF40_REG_R81] = 0x900u32
+    ls[0x800] = 0u8
+    ls[0x900] = 1u8
+
+    assert native_edf40_10318_fused(mut ls, vm, mut regs) == EXIT_FE38
+    edf40_t_expect_copy(ls, 0xD520u64, vm, 0x10100u64, 32u64)
+    assert regs[EDF40_REG_R86] == 0xD500u32
+    assert regs[EDF40_REG_R81] == 9u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 8: fused 0x10318 slow path leaves regs/ls untouched
+// ----------------------------------------------------------------------------
+
+test "edf40 10318 fused slow path leaves state untouched" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 16] = [0u8; 16]
+    let regs: [u32; 32] = [0u32; 32]
+
+    regs[EDF40_REG_R1] = 0x1000u32
+    regs[EDF40_REG_R86] = 0x800u32
+    regs[EDF40_REG_R81] = 0x900u32
+    regs[EDF40_REG_R89] = 0x1234u32
+    ls[0x800] = 0x3Fu8 // bit 6 clear
+    ls[0x900] = 0u8
+
+    assert native_edf40_10318_fused(mut ls, vm, mut regs) == EXIT_SLOW_CALLEE
+    assert regs[EDF40_REG_R86] == 0x800u32
+    assert regs[EDF40_REG_R89] == 0x1234u32
+    assert regs[EDF40_REG_R1] == 0x1000u32
+    assert ls[0x800] == 0x3Fu8
+    assert ls[0x900] == 0u8
+    assert ls[0xD520] == 0u8
+
+    // Out-of-bounds a6/a7 also report EXIT_SLOW_CALLEE without mutation.
+    regs[EDF40_REG_R86] = 0x40000u32
+    regs[EDF40_REG_R81] = 0x900u32
+    ls[0x900] = 1u8
+    assert native_edf40_10318_fused(mut ls, vm, mut regs) == EXIT_SLOW_CALLEE
+    assert regs[EDF40_REG_R86] == 0x40000u32
+    assert regs[EDF40_REG_R89] == 0x1234u32
+
+    regs[EDF40_REG_R86] = 0x800u32
+    regs[EDF40_REG_R81] = 0x40000u32
+    ls[0x800] = 0x40u8
+    assert native_edf40_10318_fused(mut ls, vm, mut regs) == EXIT_SLOW_CALLEE
+    assert regs[EDF40_REG_R86] == 0x800u32
+    assert regs[EDF40_REG_R89] == 0x1234u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 9: fused 0x102E0 wrapper early-out (r86 bit6 and r81 byte)
+// ----------------------------------------------------------------------------
+
+test "edf40 102e0 fused early-out via r86 bit6 runs stream loop" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 16] = [0u8; 16]
+    let regs: [u32; 32] = [0u32; 32]
+
+    regs[EDF40_REG_R1] = 0x1000u32
+    regs[EDF40_REG_R86] = 0x800u32
+    regs[EDF40_REG_R81] = 0x900u32
+    regs[EDF40_REG_R89] = 0x1234u32
+    regs[EDF40_REG_R88] = 0xAAu32
+    regs[EDF40_REG_R90] = 0xBBu32
+    regs[EDF40_REG_R92] = 0xCCu32
+    regs[EDF40_REG_R94] = 0xDDu32
+    regs[EDF40_REG_R91] = 0x3000u32
+    regs[EDF40_REG_R95] = 0u32
+    regs[EDF40_REG_R96] = 0u32
+    regs[EDF40_REG_R104] = 0u32
+    regs[EDF40_REG_R106] = 1u32
+
+    ls[0x800] = 0x40u8
+    ls[0x900] = 0u8
+
+    assert native_edf40_102e0_fused(mut ls, vm, mut regs) == EXIT_101E8
+    // 102E0 leaves r86/r89 unchanged before FC50; FC50 sets r89 = r94.
+    assert regs[EDF40_REG_R86] == 0x800u32
+    assert regs[EDF40_REG_R89] == 0xDDu32
+    assert regs[EDF40_REG_R3] == 0u32
+    assert regs[EDF40_REG_R83] == 0xBBu32
+    assert regs[EDF40_REG_R90] == 0xAAu32
+    assert regs[EDF40_REG_R93] == 0xCCu32
+    assert regs[EDF40_REG_R91] == 0x300Cu32
+    assert regs[EDF40_REG_R104] == 1u32
+    assert regs[EDF40_REG_R96] == 1u32
+    assert regs[EDF40_REG_R88] == 1u32
+}
+
+test "edf40 102e0 fused early-out via r81 runs stream loop to FE38" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x11000] = [0u8; 0x11000]
+    let regs: [u32; 32] = [0u32; 32]
+
+    edf40_t_setup_single(mut ls, mut regs)
+    ls[0x2308] = 0u8
+    regs[EDF40_REG_R86] = 0x800u32
+    regs[EDF40_REG_R81] = 0x900u32
+    ls[0x800] = 0u8
+    ls[0x900] = 1u8
+
+    assert native_edf40_102e0_fused(mut ls, vm, mut regs) == EXIT_FE38
+    edf40_t_expect_copy(ls, 0xD520u64, vm, 0x10100u64, 32u64)
+    assert regs[EDF40_REG_R86] == 0xD500u32
+    assert regs[EDF40_REG_R81] == 9u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 10: fused 0x102E0 slow path and out-of-bounds a6/a7
+// ----------------------------------------------------------------------------
+
+test "edf40 102e0 fused slow path and bounds fallbacks" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 16] = [0u8; 16]
+    let regs: [u32; 32] = [0u32; 32]
+
+    regs[EDF40_REG_R1] = 0x1000u32
+    regs[EDF40_REG_R86] = 0x800u32
+    regs[EDF40_REG_R81] = 0x900u32
+    regs[EDF40_REG_R89] = 0x1234u32
+    ls[0x800] = 0x3Fu8 // bit 6 clear
+    ls[0x900] = 0u8
+
+    assert native_edf40_102e0_fused(mut ls, vm, mut regs) == EXIT_SLOW_CALLEE
+    assert regs[EDF40_REG_R86] == 0x800u32
+    assert regs[EDF40_REG_R89] == 0x1234u32
+    assert regs[EDF40_REG_R1] == 0x1000u32
+    assert ls[0x800] == 0x3Fu8
+    assert ls[0x900] == 0u8
+    assert ls[0xD520] == 0u8
+
+    // Out-of-bounds a6 returns SLOW even when a7 would early-out.
+    regs[EDF40_REG_R86] = 0x40000u32
+    regs[EDF40_REG_R81] = 0x900u32
+    ls[0x900] = 1u8
+    assert native_edf40_102e0_fused(mut ls, vm, mut regs) == EXIT_SLOW_CALLEE
+    assert regs[EDF40_REG_R86] == 0x40000u32
+    assert regs[EDF40_REG_R89] == 0x1234u32
+
+    // Out-of-bounds a7 returns SLOW even when a6 would early-out.
+    regs[EDF40_REG_R86] = 0x800u32
+    regs[EDF40_REG_R81] = 0x40000u32
+    ls[0x800] = 0x40u8
+    assert native_edf40_102e0_fused(mut ls, vm, mut regs) == EXIT_SLOW_CALLEE
+    assert regs[EDF40_REG_R86] == 0x800u32
+    assert regs[EDF40_REG_R89] == 0x1234u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 11: zero heap allocation budget for both fused wrappers
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn edf40_t_zero_alloc_fused_10318(
+    mut ls: [u8],
+    vm: [u8],
+    mut regs: [u32],
+) -> i32 {
+    native_edf40_10318_fused(mut ls, vm, mut regs)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn edf40_t_zero_alloc_fused_102e0(
+    mut ls: [u8],
+    vm: [u8],
+    mut regs: [u32],
+) -> i32 {
+    native_edf40_102e0_fused(mut ls, vm, mut regs)
+}
+
+test "edf40 fused wrappers are zero-allocation" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x11000] = [0u8; 0x11000]
+    let regs: [u32; 32] = [0u32; 32]
+
+    edf40_t_setup_single(mut ls, mut regs)
+    ls[0x2308] = 0u8
+    regs[EDF40_REG_R86] = 0x800u32
+    regs[EDF40_REG_R81] = 0x900u32
+    ls[0x800] = 0x40u8
+    assert edf40_t_zero_alloc_fused_10318(mut ls, vm, mut regs) == EXIT_FE38
+
+    edf40_t_setup_single(mut ls, mut regs)
+    ls[0x2308] = 0u8
+    regs[EDF40_REG_R86] = 0x800u32
+    regs[EDF40_REG_R81] = 0x900u32
+    ls[0x800] = 0x40u8
+    assert edf40_t_zero_alloc_fused_102e0(mut ls, vm, mut regs) == EXIT_FE38
+}

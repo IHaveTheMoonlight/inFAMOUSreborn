@@ -1,0 +1,914 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Tests for scene_graph_blood.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn sgb_zero_alloc_bucket_drain(
+    mut vm: [u8],
+    buckets_ea: u32,
+    bucket_count: u32,
+    mut out_ptrs: [u32],
+    max_out: u32,
+) -> u32 {
+    native_scene_bucket_drain_0020a930(mut vm, buckets_ea, bucket_count, mut out_ptrs, max_out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sgb_zero_alloc_unlink_walk(
+    mut vm: [u8],
+    list_head_ea: u32,
+    next_off: u32,
+    prev_off: u32,
+    mut out_nodes: [u32],
+    max_nodes: u32,
+) -> u32 {
+    native_scene_intrusive_unlink_walk(
+        mut vm,
+        list_head_ea,
+        next_off,
+        prev_off,
+        mut out_nodes,
+        max_nodes,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sgb_zero_alloc_sphere_batch(
+    vm: [u8],
+    ref_x: f32,
+    ref_y: f32,
+    ref_z: f32,
+    max_dist_sq: f32,
+    obj_ptrs: [u32],
+    pos_off: u32,
+    count: u32,
+    mut out_pass_mask: [u8],
+) -> u32 {
+    native_scene_sphere_dist_batch_f32x4(
+        vm,
+        ref_x,
+        ref_y,
+        ref_z,
+        max_dist_sq,
+        obj_ptrs,
+        pos_off,
+        count,
+        mut out_pass_mask,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Shared guest-memory test helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn sgb_put_be32(mut vm: [u8], off: u64, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, off, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn sgb_get_be32(vm: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_be(vm, off)
+}
+
+@inline
+@overflow(wrap)
+priv fn sgb_put_be_f32(mut vm: [u8], off: u64, value: f32) {
+    std.bytes.store_u32_be_slice(mut vm, off, std.f32.to_bits(value))
+}
+
+@inline
+@overflow(wrap)
+priv fn sgb_get_be_f32(vm: [u8], off: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_be(vm, off))
+}
+
+@inline
+@overflow(wrap)
+priv fn sgb_set_bucket(
+    mut vm: [u8],
+    buckets_ea: u32,
+    index: u32,
+    head_ea: u32,
+    tail_ea: u32,
+    count: u32,
+) {
+    let off = buckets_ea.to_u64() + index.to_u64() * 12u64
+    sgb_put_be32(mut vm, off, head_ea)
+    sgb_put_be32(mut vm, off + 4u64, tail_ea)
+    sgb_put_be32(mut vm, off + 8u64, count)
+}
+
+@inline
+@overflow(wrap)
+priv fn sgb_fill_byte(mut vm: [u8], value: u8) {
+    let i: u64 = 0u64
+    while i < vm.len() {
+        vm[i] = value
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1. Bucket drain tests
+// ----------------------------------------------------------------------------
+
+test "native_scene_bucket_drain_0020a930 drains 0/1/4/17/64 entries" {
+    let counts: [u32; 5] = [0u32, 1u32, 4u32, 17u32, 64u32]
+    let buckets_ea: u32 = 0x0100u32
+    let entries_base: u32 = 0x1000u32
+
+    for ci in 0u64..5u64 {
+        let count = counts[ci]
+        let n = count.to_u64()
+        let vm: [u8; 8192] = [0u8; 8192]
+        sgb_fill_byte(mut vm, 0x5Au8)
+
+        let k: u64 = 0u64
+        while k < n {
+            let entry_ea = 0x8000u32 + k.to_u32() * 4u32
+            sgb_put_be32(mut vm, entries_base.to_u64() + k * 4u64, entry_ea)
+            k += 1u64
+        }
+        let head = if count == 0u32 { 0u32 } else { entries_base }
+        let tail = if count == 0u32 { 0u32 } else { entries_base + (count - 1u32) * 4u32 }
+        sgb_set_bucket(mut vm, buckets_ea, 0u32, head, tail, count)
+
+        let out_ptrs: [u32; 128] = [0u32; 128]
+        let rc = sgb_zero_alloc_bucket_drain(mut vm, buckets_ea, 1u32, mut out_ptrs, 128u32)
+        assert rc == count
+
+        let j: u64 = 0u64
+        while j < n {
+            assert out_ptrs[j] == 0x8000u32 + j.to_u32() * 4u32
+            j += 1u64
+        }
+        // Header cleared; surrounding header sentinels untouched.
+        assert sgb_get_be32(vm, buckets_ea.to_u64()) == 0u32
+        assert sgb_get_be32(vm, buckets_ea.to_u64() + 4u64) == 0u32
+        assert sgb_get_be32(vm, buckets_ea.to_u64() + 8u64) == 0u32
+        assert vm[buckets_ea.to_u64() - 1u64] == 0x5Au8
+        assert vm[buckets_ea.to_u64() + 12u64] == 0x5Au8
+    }
+}
+
+test "native_scene_bucket_drain_0020a930 handles multiple mixed buckets" {
+    let buckets_ea: u32 = 0x0200u32
+    let entries_ea: u32 = 0x1000u32
+    let vm: [u8; 8192] = [0u8; 8192]
+    sgb_fill_byte(mut vm, 0x33u8)
+
+    // Bucket layout: counts 2, 0, 5, 0, 3 -> 10 entries total.
+    let counts: [u32; 5] = [2u32, 0u32, 5u32, 0u32, 3u32]
+    let expected: [u32; 10] = [
+        0xA000u32, 0xA004u32,
+        0xB000u32, 0xB004u32, 0xB008u32, 0xB00Cu32, 0xB010u32,
+        0xC000u32, 0xC004u32, 0xC008u32,
+    ]
+
+    let cursor: u64 = entries_ea.to_u64()
+    let expected_at: u64 = 0u64
+    let b: u64 = 0u64
+    while b < 5u64 {
+        let count = counts[b]
+        let n = count.to_u64()
+        if count > 0u32 {
+            let head = cursor.to_u32()
+            let k: u64 = 0u64
+            while k < n {
+                sgb_put_be32(mut vm, cursor + k * 4u64, expected[expected_at + k])
+                k += 1u64
+            }
+            let tail = (cursor + (n - 1u64) * 4u64).to_u32()
+            sgb_set_bucket(mut vm, buckets_ea, b.to_u32(), head, tail, count)
+            cursor += n * 4u64
+            expected_at += n
+        } else {
+            sgb_set_bucket(mut vm, buckets_ea, b.to_u32(), 0u32, 0u32, 0u32)
+        }
+        b += 1u64
+    }
+
+    let out_ptrs: [u32; 32] = [0u32; 32]
+    let rc = sgb_zero_alloc_bucket_drain(mut vm, buckets_ea, 5u32, mut out_ptrs, 32u32)
+    assert rc == 10u32
+
+    let i: u64 = 0u64
+    while i < 10u64 {
+        assert out_ptrs[i] == expected[i]
+        i += 1u64
+    }
+    // Every bucket header zeroed, sentinel bytes preserved.
+    let hb: u64 = 0u64
+    while hb < 5u64 {
+        let off = buckets_ea.to_u64() + hb * 12u64
+        assert sgb_get_be32(vm, off) == 0u32
+        assert sgb_get_be32(vm, off + 4u64) == 0u32
+        assert sgb_get_be32(vm, off + 8u64) == 0u32
+        hb += 1u64
+    }
+    assert vm[buckets_ea.to_u64() - 1u64] == 0x33u8
+    assert vm[buckets_ea.to_u64() + 5u64 * 12u64] == 0x33u8
+}
+
+test "native_scene_bucket_drain_0020a930 respects max_out atomically and bounds" {
+    let buckets_ea: u32 = 0x0100u32
+    let entries_ea: u32 = 0x1000u32
+    let vm: [u8; 8192] = [0u8; 8192]
+    sgb_fill_byte(mut vm, 0x77u8)
+
+    // Three buckets with 4 entries each.
+    let b: u64 = 0u64
+    while b < 3u64 {
+        let head = entries_ea + b.to_u32() * 16u32
+        let k: u64 = 0u64
+        while k < 4u64 {
+            sgb_put_be32(mut vm, head.to_u64() + k * 4u64, 0x5000u32 + b.to_u32() * 0x100u32 + k.to_u32())
+            k += 1u64
+        }
+        sgb_set_bucket(mut vm, buckets_ea, b.to_u32(), head, head + 12u32, 4u32)
+        b += 1u64
+    }
+
+    // Only 6 slots: first bucket fits (4), second would need 8 -> stop intact.
+    let out_ptrs: [u32; 16] = [0u32; 16]
+    let rc1 = sgb_zero_alloc_bucket_drain(mut vm, buckets_ea, 3u32, mut out_ptrs, 6u32)
+    assert rc1 == 4u32
+    assert out_ptrs[0] == 0x5000u32
+    assert out_ptrs[3] == 0x5003u32
+    assert sgb_get_be32(vm, buckets_ea.to_u64() + 8u64) == 0u32
+    // Second bucket header still intact.
+    assert sgb_get_be32(vm, buckets_ea.to_u64() + 12u64 + 8u64) == 4u32
+    assert sgb_get_be32(vm, buckets_ea.to_u64() + 12u64 + 4u64) == entries_ea + 28u32
+
+    // Drain the remaining two buckets now (empty first header is harmless).
+    let out2: [u32; 16] = [0u32; 16]
+    let rc2 = sgb_zero_alloc_bucket_drain(mut vm, buckets_ea, 3u32, mut out2, 16u32)
+    assert rc2 == 8u32
+    assert out2[0] == 0x5100u32
+    assert out2[7] == 0x5203u32
+    assert sgb_get_be32(vm, buckets_ea.to_u64() + 24u64 + 8u64) == 0u32
+
+    // max_out is clamped to out_ptrs.len().
+    let vm2: [u8; 8192] = [0u8; 8192]
+    sgb_set_bucket(mut vm2, buckets_ea, 0u32, entries_ea, entries_ea + 12u32, 4u32)
+    let k: u64 = 0u64
+    while k < 4u64 {
+        sgb_put_be32(mut vm2, entries_ea.to_u64() + k * 4u64, 0x6000u32 + k.to_u32())
+        k += 1u64
+    }
+    let tiny_out: [u32; 2] = [0u32; 2]
+    assert sgb_zero_alloc_bucket_drain(mut vm2, buckets_ea, 1u32, mut tiny_out, 100u32) == 0u32
+    assert sgb_get_be32(vm2, buckets_ea.to_u64() + 8u64) == 4u32
+
+    // Empty table and out-of-bounds table.
+    let out3: [u32; 4] = [0u32; 4]
+    assert sgb_zero_alloc_bucket_drain(mut vm2, 0xFFFFFFFFu32, 0u32, mut out3, 4u32) == 0u32
+    assert sgb_zero_alloc_bucket_drain(mut vm2, 0x1FF8u32, 1u32, mut out3, 4u32) == 0u32
+
+    // Entry pointer slots out of bounds: bucket left intact.
+    let vm3: [u8; 256] = [0u8; 256]
+    let buckets_small: u32 = 0x0040u32
+    sgb_set_bucket(mut vm3, buckets_small, 0u32, 0x200u32, 0x208u32, 3u32)
+    assert sgb_zero_alloc_bucket_drain(mut vm3, buckets_small, 1u32, mut out3, 4u32) == 0u32
+    assert sgb_get_be32(vm3, buckets_small.to_u64() + 8u64) == 3u32
+    assert sgb_get_be32(vm3, buckets_small.to_u64()) == 0x200u32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Intrusive unlink-walk tests
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn sgb_node_ea(index: u32) -> u32 {
+    0x1000u32 + index * 0x20u32
+}
+
+@overflow(wrap)
+priv fn sgb_build_doubly_list(
+    mut vm: [u8],
+    list_head_ea: u32,
+    count: u32,
+    next_off: u32,
+    prev_off: u32,
+) {
+    if count == 0u32 {
+        sgb_put_be32(mut vm, list_head_ea.to_u64(), 0u32)
+        return
+    }
+    sgb_put_be32(mut vm, list_head_ea.to_u64(), sgb_node_ea(0u32))
+    let i: u32 = 0u32
+    while i < count {
+        let node = sgb_node_ea(i)
+        let next = if i + 1u32 < count { sgb_node_ea(i + 1u32) } else { 0u32 }
+        let prev = if i > 0u32 { sgb_node_ea(i - 1u32) } else { 0u32 }
+        sgb_put_be32(mut vm, node.to_u64() + next_off.to_u64(), next)
+        sgb_put_be32(mut vm, node.to_u64() + prev_off.to_u64(), prev)
+        i += 1u32
+    }
+}
+
+test "native_scene_intrusive_unlink_walk unlinks 0/1/4/17/64 nodes" {
+    let counts: [u32; 5] = [0u32, 1u32, 4u32, 17u32, 64u32]
+    let list_head_ea: u32 = 0x0100u32
+    let next_off: u32 = 0x10u32
+    let prev_off: u32 = 0x14u32
+
+    for ci in 0u64..5u64 {
+        let count = counts[ci]
+        let vm: [u8; 8192] = [0u8; 8192]
+        sgb_fill_byte(mut vm, 0x44u8)
+        sgb_build_doubly_list(mut vm, list_head_ea, count, next_off, prev_off)
+
+        let out_nodes: [u32; 128] = [0u32; 128]
+        let rc = sgb_zero_alloc_unlink_walk(
+            mut vm,
+            list_head_ea,
+            next_off,
+            prev_off,
+            mut out_nodes,
+            128u32,
+        )
+        assert rc == count
+        assert sgb_get_be32(vm, list_head_ea.to_u64()) == 0u32
+        assert vm[list_head_ea.to_u64() - 1u64] == 0x44u8
+
+        let i: u64 = 0u64
+        while i < count.to_u64() {
+            let node = sgb_node_ea(i.to_u32())
+            assert out_nodes[i] == node
+            assert sgb_get_be32(vm, node.to_u64() + next_off.to_u64()) == 0u32
+            assert sgb_get_be32(vm, node.to_u64() + prev_off.to_u64()) == 0u32
+            i += 1u64
+        }
+    }
+}
+
+test "native_scene_intrusive_unlink_walk respects max_nodes and output capacity" {
+    let list_head_ea: u32 = 0x0100u32
+    let next_off: u32 = 0x10u32
+    let prev_off: u32 = 0x14u32
+    let vm: [u8; 8192] = [0u8; 8192]
+    sgb_build_doubly_list(mut vm, list_head_ea, 10u32, next_off, prev_off)
+
+    // max_nodes = 4: only the prefix is unlinked; remainder stays linked.
+    let out_nodes: [u32; 16] = [0u32; 16]
+    let rc1 = sgb_zero_alloc_unlink_walk(
+        mut vm,
+        list_head_ea,
+        next_off,
+        prev_off,
+        mut out_nodes,
+        4u32,
+    )
+    assert rc1 == 4u32
+    assert out_nodes[0] == sgb_node_ea(0u32)
+    assert out_nodes[3] == sgb_node_ea(3u32)
+    assert sgb_get_be32(vm, list_head_ea.to_u64()) == sgb_node_ea(4u32)
+    let node4 = sgb_node_ea(4u32).to_u64()
+    assert sgb_get_be32(vm, node4 + prev_off.to_u64()) == 0u32
+    assert sgb_get_be32(vm, node4 + next_off.to_u64()) == sgb_node_ea(5u32)
+    // Processed nodes are detached.
+    let node3 = sgb_node_ea(3u32).to_u64()
+    assert sgb_get_be32(vm, node3 + next_off.to_u64()) == 0u32
+    assert sgb_get_be32(vm, node3 + prev_off.to_u64()) == 0u32
+
+    // Second walk drains the rest.
+    let out_rest: [u32; 16] = [0u32; 16]
+    let rc2 = sgb_zero_alloc_unlink_walk(
+        mut vm,
+        list_head_ea,
+        next_off,
+        prev_off,
+        mut out_rest,
+        16u32,
+    )
+    assert rc2 == 6u32
+    assert out_rest[0] == sgb_node_ea(4u32)
+    assert out_rest[5] == sgb_node_ea(9u32)
+    assert sgb_get_be32(vm, list_head_ea.to_u64()) == 0u32
+
+    // Output array capacity clamps max_nodes.
+    let vm2: [u8; 8192] = [0u8; 8192]
+    sgb_build_doubly_list(mut vm2, list_head_ea, 5u32, next_off, prev_off)
+    let out_small: [u32; 3] = [0u32; 3]
+    let rc3 = sgb_zero_alloc_unlink_walk(
+        mut vm2,
+        list_head_ea,
+        next_off,
+        prev_off,
+        mut out_small,
+        100u32,
+    )
+    assert rc3 == 3u32
+    assert sgb_get_be32(vm2, list_head_ea.to_u64()) == sgb_node_ea(3u32)
+
+    // max_nodes = 0 leaves the list untouched.
+    let vm3: [u8; 8192] = [0u8; 8192]
+    sgb_build_doubly_list(mut vm3, list_head_ea, 2u32, next_off, prev_off)
+    let out_zero: [u32; 4] = [0u32; 4]
+    assert sgb_zero_alloc_unlink_walk(
+        mut vm3,
+        list_head_ea,
+        next_off,
+        prev_off,
+        mut out_zero,
+        0u32,
+    ) == 0u32
+    assert sgb_get_be32(vm3, list_head_ea.to_u64()) == sgb_node_ea(0u32)
+}
+
+test "native_scene_intrusive_unlink_walk breaks cycles cleanly" {
+    let list_head_ea: u32 = 0x0100u32
+    let next_off: u32 = 0x10u32
+    let prev_off: u32 = 0x14u32
+    let out_nodes: [u32; 16] = [0u32; 16]
+
+    // Self-loop on one node.
+    let vm_self: [u8; 8192] = [0u8; 8192]
+    let node0 = sgb_node_ea(0u32)
+    sgb_put_be32(mut vm_self, list_head_ea.to_u64(), node0)
+    sgb_put_be32(mut vm_self, node0.to_u64() + next_off.to_u64(), node0)
+    sgb_put_be32(mut vm_self, node0.to_u64() + prev_off.to_u64(), node0)
+    let rc_self = sgb_zero_alloc_unlink_walk(
+        mut vm_self,
+        list_head_ea,
+        next_off,
+        prev_off,
+        mut out_nodes,
+        16u32,
+    )
+    assert rc_self == 1u32
+    assert out_nodes[0] == node0
+    assert sgb_get_be32(vm_self, list_head_ea.to_u64()) == 0u32
+    assert sgb_get_be32(vm_self, node0.to_u64() + next_off.to_u64()) == 0u32
+    assert sgb_get_be32(vm_self, node0.to_u64() + prev_off.to_u64()) == 0u32
+
+    // Two-node next-cycle (A -> B -> A) with a head-pointer rooted list.
+    let vm_2: [u8; 8192] = [0u8; 8192]
+    let a = sgb_node_ea(0u32)
+    let b = sgb_node_ea(1u32)
+    sgb_put_be32(mut vm_2, list_head_ea.to_u64(), a)
+    sgb_put_be32(mut vm_2, a.to_u64() + next_off.to_u64(), b)
+    sgb_put_be32(mut vm_2, a.to_u64() + prev_off.to_u64(), 0u32)
+    sgb_put_be32(mut vm_2, b.to_u64() + next_off.to_u64(), a)
+    sgb_put_be32(mut vm_2, b.to_u64() + prev_off.to_u64(), a)
+    let out2: [u32; 16] = [0u32; 16]
+    let rc_2 = sgb_zero_alloc_unlink_walk(
+        mut vm_2,
+        list_head_ea,
+        next_off,
+        prev_off,
+        mut out2,
+        16u32,
+    )
+    assert rc_2 == 2u32
+    assert out2[0] == a
+    assert out2[1] == b
+    assert sgb_get_be32(vm_2, list_head_ea.to_u64()) == 0u32
+
+    // Lasso cycle: A -> B -> C -> B.
+    let vm_lasso: [u8; 8192] = [0u8; 8192]
+    let c = sgb_node_ea(2u32)
+    sgb_put_be32(mut vm_lasso, list_head_ea.to_u64(), a)
+    sgb_put_be32(mut vm_lasso, a.to_u64() + next_off.to_u64(), b)
+    sgb_put_be32(mut vm_lasso, a.to_u64() + prev_off.to_u64(), 0u32)
+    sgb_put_be32(mut vm_lasso, b.to_u64() + next_off.to_u64(), c)
+    sgb_put_be32(mut vm_lasso, b.to_u64() + prev_off.to_u64(), a)
+    sgb_put_be32(mut vm_lasso, c.to_u64() + next_off.to_u64(), b)
+    sgb_put_be32(mut vm_lasso, c.to_u64() + prev_off.to_u64(), b)
+    let out3: [u32; 16] = [0u32; 16]
+    let rc_lasso = sgb_zero_alloc_unlink_walk(
+        mut vm_lasso,
+        list_head_ea,
+        next_off,
+        prev_off,
+        mut out3,
+        16u32,
+    )
+    assert rc_lasso == 3u32
+    assert out3[0] == a
+    assert out3[1] == b
+    assert out3[2] == c
+    assert sgb_get_be32(vm_lasso, list_head_ea.to_u64()) == 0u32
+}
+
+test "native_scene_intrusive_unlink_walk bounds checks never trap" {
+    let list_head_ea: u32 = 0x0100u32
+    let next_off: u32 = 0x10u32
+    let prev_off: u32 = 0x14u32
+    let out_nodes: [u32; 8] = [0u32; 8]
+
+    // Head-pointer slot outside vm.
+    let vm_tiny: [u8; 16] = [0u8; 16]
+    assert sgb_zero_alloc_unlink_walk(
+        mut vm_tiny,
+        0x0100u32,
+        next_off,
+        prev_off,
+        mut out_nodes,
+        8u32,
+    ) == 0u32
+
+    // Null head.
+    let vm_null: [u8; 8192] = [0u8; 8192]
+    sgb_put_be32(mut vm_null, list_head_ea.to_u64(), 0u32)
+    assert sgb_zero_alloc_unlink_walk(
+        mut vm_null,
+        list_head_ea,
+        next_off,
+        prev_off,
+        mut out_nodes,
+        8u32,
+    ) == 0u32
+
+    // Head node EA outside vm.
+    let vm_oob: [u8; 8192] = [0u8; 8192]
+    sgb_put_be32(mut vm_oob, list_head_ea.to_u64(), 0xFFFF0000u32)
+    assert sgb_zero_alloc_unlink_walk(
+        mut vm_oob,
+        list_head_ea,
+        next_off,
+        prev_off,
+        mut out_nodes,
+        8u32,
+    ) == 0u32
+
+    // Node 0 valid, its next pointer invalid -> node 0 unlinked cleanly.
+    let vm_bad_next: [u8; 8192] = [0u8; 8192]
+    let node0 = sgb_node_ea(0u32)
+    sgb_put_be32(mut vm_bad_next, list_head_ea.to_u64(), node0)
+    sgb_put_be32(mut vm_bad_next, node0.to_u64() + next_off.to_u64(), 0xFFFF0000u32)
+    sgb_put_be32(mut vm_bad_next, node0.to_u64() + prev_off.to_u64(), 0u32)
+    let out_bad: [u32; 8] = [0u32; 8]
+    let rc = sgb_zero_alloc_unlink_walk(
+        mut vm_bad_next,
+        list_head_ea,
+        next_off,
+        prev_off,
+        mut out_bad,
+        8u32,
+    )
+    assert rc == 1u32
+    assert out_bad[0] == node0
+    assert sgb_get_be32(vm_bad_next, list_head_ea.to_u64()) == 0u32
+
+    // Node's own next/prev fields lie outside vm -> stop before reading.
+    let vm_bad_fields: [u8; 8192] = [0u8; 8192]
+    sgb_put_be32(mut vm_bad_fields, list_head_ea.to_u64(), 0x1FF8u32)
+    assert sgb_zero_alloc_unlink_walk(
+        mut vm_bad_fields,
+        list_head_ea,
+        next_off,
+        prev_off,
+        mut out_nodes,
+        8u32,
+    ) == 0u32
+}
+
+// ----------------------------------------------------------------------------
+// 3. SIMD sphere-distance batch tests
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn sgb_obj_ea(index: u32) -> u32 {
+    0x1000u32 + index * 0x20u32
+}
+
+@inline
+@overflow(wrap)
+priv fn sgb_set_obj_pos(mut vm: [u8], obj_ea: u32, pos_off: u32, x: f32, y: f32, z: f32) {
+    let base = obj_ea.to_u64() + pos_off.to_u64()
+    sgb_put_be_f32(mut vm, base, x)
+    sgb_put_be_f32(mut vm, base + 4u64, y)
+    sgb_put_be_f32(mut vm, base + 8u64, z)
+}
+
+@overflow(wrap)
+priv fn sgb_scalar_reference_pass(
+    vm: [u8],
+    obj_ea: u32,
+    pos_off: u32,
+    ref_x: f32,
+    ref_y: f32,
+    ref_z: f32,
+    max_dist_sq: f32,
+) -> bool {
+    let base = obj_ea.to_u64() + pos_off.to_u64()
+    if base + 12u64 > vm.len() { return false }
+    let x = sgb_get_be_f32(vm, base)
+    let y = sgb_get_be_f32(vm, base + 4u64)
+    let z = sgb_get_be_f32(vm, base + 8u64)
+    let dx = x - ref_x
+    let dy = y - ref_y
+    let dz = z - ref_z
+    let dist_sq = (dx * dx + dy * dy) + dz * dz
+    dist_sq <= max_dist_sq
+}
+
+test "native_scene_sphere_dist_batch_f32x4 matches scalar reference for 0/1/4/17/64 objects" {
+    let counts: [u32; 5] = [0u32, 1u32, 4u32, 17u32, 64u32]
+    let pos_off: u32 = 0x10u32
+    let ref_x = 1.25f32
+    let ref_y = -0.5f32
+    let ref_z = 2.0f32
+    let max_dist_sq = 36.0f32
+
+    for ci in 0u64..5u64 {
+        let count = counts[ci]
+        let n = count.to_u64()
+        let vm: [u8; 8192] = [0u8; 8192]
+        sgb_fill_byte(mut vm, 0x22u8)
+
+        let ptrs: [u32; 64] = [0u32; 64]
+        let mask: [u8; 64] = [0xAAu8; 64]
+
+        let i: u64 = 0u64
+        while i < n {
+            let obj = sgb_obj_ea(i.to_u32())
+            ptrs[i] = obj
+            // Deterministic spread around the reference point.
+            let fi = i.to_f32()
+            let x = (fi % 9.0f32) - 4.0f32 + ref_x
+            let y = ((fi * 3.0f32) % 7.0f32) - 3.0f32 + ref_y
+            let z = ((fi * 5.0f32) % 11.0f32) - 5.0f32 + ref_z
+            sgb_set_obj_pos(mut vm, obj, pos_off, x, y, z)
+            i += 1u64
+        }
+
+        let rc = sgb_zero_alloc_sphere_batch(
+            vm,
+            ref_x,
+            ref_y,
+            ref_z,
+            max_dist_sq,
+            ptrs,
+            pos_off,
+            count,
+            mut mask,
+        )
+
+        let expected_pass: u64 = 0u64
+        let j: u64 = 0u64
+        while j < n {
+            let want = sgb_scalar_reference_pass(
+                vm,
+                ptrs[j],
+                pos_off,
+                ref_x,
+                ref_y,
+                ref_z,
+                max_dist_sq,
+            )
+            let want_byte: u8 = if want { 1u8 } else { 0u8 }
+            assert mask[j] == want_byte
+            if want { expected_pass += 1u64 }
+            j += 1u64
+        }
+        assert rc.to_u64() == expected_pass
+        // Bytes past count are untouched.
+        if count < 64u32 {
+            assert mask[count.to_u64()] == 0xAAu8
+        }
+    }
+}
+
+test "native_scene_sphere_dist_batch_f32x4 uses inclusive <= and unfused arithmetic" {
+    let pos_off: u32 = 0x10u32
+    let vm: [u8; 8192] = [0u8; 8192]
+
+    // Exact boundary: distance squared == max_dist_sq passes.
+    let ptrs: [u32; 5] = [
+        sgb_obj_ea(0u32),
+        sgb_obj_ea(1u32),
+        sgb_obj_ea(2u32),
+        sgb_obj_ea(3u32),
+        sgb_obj_ea(4u32),
+    ]
+    sgb_set_obj_pos(mut vm, ptrs[0], pos_off, 3.0f32, 0.0f32, 0.0f32)
+    sgb_set_obj_pos(mut vm, ptrs[1], pos_off, 0.0f32, 3.0f32, 0.0f32)
+    sgb_set_obj_pos(mut vm, ptrs[2], pos_off, 0.0f32, 0.0f32, 3.0f32)
+    sgb_set_obj_pos(mut vm, ptrs[3], pos_off, -3.0f32, 0.0f32, 0.0f32)
+    sgb_set_obj_pos(mut vm, ptrs[4], pos_off, 3.0001f32, 0.0f32, 0.0f32)
+    let mask: [u8; 5] = [0u8; 5]
+    let rc = sgb_zero_alloc_sphere_batch(
+        vm,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        9.0f32,
+        ptrs,
+        pos_off,
+        5u32,
+        mut mask,
+    )
+    assert rc == 4u32
+    assert mask[0] == 1u8
+    assert mask[1] == 1u8
+    assert mask[2] == 1u8
+    assert mask[3] == 1u8
+    assert mask[4] == 0u8
+
+    // FMA-contracted result would be one ULP larger (0x409615C4) and fail;
+    // the exact unfused result is 0x409615C3 and passes at that threshold.
+    let vm_fma: [u8; 8192] = [0u8; 8192]
+    let p: [u32; 1] = [sgb_obj_ea(0u32)]
+    sgb_set_obj_pos(
+        mut vm_fma,
+        p[0],
+        pos_off,
+        std.f32.from_bits(0x3F0AE2ACu32),
+        std.f32.from_bits(0x3FE07787u32),
+        std.f32.from_bits(0x3F93175Eu32),
+    )
+    let mask_fma: [u8; 1] = [0u8; 1]
+    let rc_fma = sgb_zero_alloc_sphere_batch(
+        vm_fma,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        std.f32.from_bits(0x409615C3u32),
+        p,
+        pos_off,
+        1u32,
+        mut mask_fma,
+    )
+    assert rc_fma == 1u32
+    assert mask_fma[0] == 1u8
+}
+
+test "native_scene_sphere_dist_batch_f32x4 rejects NaN and Inf distances" {
+    let pos_off: u32 = 0x10u32
+    let vm: [u8; 8192] = [0u8; 8192]
+    let ptrs: [u32; 4] = [
+        sgb_obj_ea(0u32),
+        sgb_obj_ea(1u32),
+        sgb_obj_ea(2u32),
+        sgb_obj_ea(3u32),
+    ]
+    sgb_set_obj_pos(mut vm, ptrs[0], pos_off, std.f32.from_bits(0x7FC00000u32), 0.0f32, 0.0f32)
+    sgb_set_obj_pos(mut vm, ptrs[1], pos_off, std.f32.from_bits(0x7F800000u32), 0.0f32, 0.0f32)
+    sgb_set_obj_pos(mut vm, ptrs[2], pos_off, std.f32.from_bits(0xFF800000u32), 0.0f32, 0.0f32)
+    sgb_set_obj_pos(mut vm, ptrs[3], pos_off, 1.0f32, 0.0f32, 0.0f32)
+
+    let mask: [u8; 4] = [0u8; 4]
+    let rc = sgb_zero_alloc_sphere_batch(
+        vm,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        100.0f32,
+        ptrs,
+        pos_off,
+        4u32,
+        mut mask,
+    )
+    assert rc == 1u32
+    assert mask[0] == 0u8
+    assert mask[1] == 0u8
+    assert mask[2] == 0u8
+    assert mask[3] == 1u8
+
+    // NaN max_dist_sq rejects everything.
+    let finite_ptrs: [u32; 4] = [
+        sgb_obj_ea(4u32),
+        sgb_obj_ea(5u32),
+        sgb_obj_ea(6u32),
+        sgb_obj_ea(7u32),
+    ]
+    let vm2: [u8; 8192] = [0u8; 8192]
+    let k: u64 = 0u64
+    while k < 4u64 {
+        sgb_set_obj_pos(mut vm2, finite_ptrs[k], pos_off, 0.0f32, 0.0f32, 0.0f32)
+        k += 1u64
+    }
+    let mask2: [u8; 4] = [0u8; 4]
+    let rc2 = sgb_zero_alloc_sphere_batch(
+        vm2,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        std.f32.from_bits(0x7FC00000u32),
+        finite_ptrs,
+        pos_off,
+        4u32,
+        mut mask2,
+    )
+    assert rc2 == 0u32
+    let j: u64 = 0u64
+    while j < 4u64 {
+        assert mask2[j] == 0u8
+        j += 1u64
+    }
+}
+
+test "native_scene_sphere_dist_batch_f32x4 bounds checks and partial groups" {
+    let pos_off: u32 = 0x10u32
+    let vm: [u8; 8192] = [0u8; 8192]
+
+    // Mixed group: valid, OOB object, valid, valid, valid.
+    let ptrs: [u32; 5] = [
+        sgb_obj_ea(0u32),
+        0xFFFF0000u32,
+        sgb_obj_ea(2u32),
+        sgb_obj_ea(3u32),
+        sgb_obj_ea(4u32),
+    ]
+    sgb_set_obj_pos(mut vm, ptrs[0], pos_off, 1.0f32, 0.0f32, 0.0f32)
+    sgb_set_obj_pos(mut vm, ptrs[2], pos_off, 2.0f32, 0.0f32, 0.0f32)
+    sgb_set_obj_pos(mut vm, ptrs[3], pos_off, 0.0f32, 0.0f32, 0.0f32)
+    sgb_set_obj_pos(mut vm, ptrs[4], pos_off, 20.0f32, 0.0f32, 0.0f32)
+
+    let mask: [u8; 5] = [0xEEu8; 5]
+    let rc = sgb_zero_alloc_sphere_batch(
+        vm,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        10.0f32,
+        ptrs,
+        pos_off,
+        5u32,
+        mut mask,
+    )
+    assert rc == 3u32
+    assert mask[0] == 1u8
+    assert mask[1] == 0u8
+    assert mask[2] == 1u8
+    assert mask[3] == 1u8
+    assert mask[4] == 0u8
+
+    // out_pass_mask capacity limits writes/return.
+    let mask_small: [u8; 3] = [0xDDu8; 3]
+    let rc_small = sgb_zero_alloc_sphere_batch(
+        vm,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        10.0f32,
+        ptrs,
+        pos_off,
+        5u32,
+        mut mask_small,
+    )
+    assert rc_small == 2u32
+    assert mask_small[0] == 1u8
+    assert mask_small[1] == 0u8
+    assert mask_small[2] == 1u8
+
+    // obj_ptrs capacity limits processing.
+    let ptrs_small: [u32; 2] = [sgb_obj_ea(0u32), sgb_obj_ea(2u32)]
+    let mask2: [u8; 5] = [0xCCu8; 5]
+    let rc_ptrs = sgb_zero_alloc_sphere_batch(
+        vm,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        10.0f32,
+        ptrs_small,
+        pos_off,
+        5u32,
+        mut mask2,
+    )
+    assert rc_ptrs == 2u32
+    assert mask2[0] == 1u8
+    assert mask2[1] == 1u8
+    assert mask2[2] == 0xCCu8
+
+    // Position offset near the end of vm is rejected per object.
+    let vm_tiny: [u8; 32] = [0u8; 32]
+    let p_tiny: [u32; 1] = [0x10u32]
+    let mask_tiny: [u8; 1] = [0u8; 1]
+    let rc_tiny = sgb_zero_alloc_sphere_batch(
+        vm_tiny,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        1000.0f32,
+        p_tiny,
+        0x10u32,
+        1u32,
+        mut mask_tiny,
+    )
+    assert rc_tiny == 0u32
+    assert mask_tiny[0] == 0u8
+
+    // Empty count.
+    assert sgb_zero_alloc_sphere_batch(
+        vm,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        ptrs,
+        pos_off,
+        0u32,
+        mut mask,
+    ) == 0u32
+}

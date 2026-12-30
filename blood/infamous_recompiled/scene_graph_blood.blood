@@ -1,0 +1,420 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Native Blood kernels for the PPU scene/entity graph update and intrusive
+// list maintenance subsystem (0020AB18 -> 0035F460 / 0020A930).
+//
+// All kernels operate directly on a flat guest-memory byte slice (`vm`) using
+// big-endian guest words, perform zero heap allocations, and validate every
+// guest range before reading or writing it.  Host-side result arrays
+// (`out_ptrs`, `out_nodes`, `out_pass_mask`) are ordinary Blood slices.
+//
+// Guest layouts:
+//   - Bucket table: `bucket_count` consecutive 12-byte headers, each holding
+//       +0 : head_ea  (BE u32, address of the first entry-pointer slot)
+//       +4 : tail_ea  (BE u32, address of the last entry-pointer slot)
+//       +8 : count    (BE u32, number of active entries in the bucket)
+//     The bucket's active entries are `count` consecutive BE u32 entry EAs
+//     stored at `head_ea + k * 4`.
+//   - Intrusive list: `list_head_ea` is the address of a BE u32 head pointer
+//     slot (0 = empty).  Each node at EA `node` stores:
+//       node + next_off : next node EA (BE u32, 0 = end)
+//       node + prev_off : previous node EA (BE u32, 0 = head)
+//   - Object positions: each object EA in `obj_ptrs` has a BE f32 (x, y, z)
+//     triple at `obj_ea + pos_off`.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Guest-memory helpers (all 32-bit guest words are big-endian).
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn scene_load_be32(vm: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_be(vm, off)
+}
+
+@inline
+@overflow(wrap)
+priv fn scene_store_be32(mut vm: [u8], off: u64, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, off, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn scene_load_be_f32(vm: [u8], off: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_be(vm, off))
+}
+
+@inline
+@overflow(wrap)
+priv fn scene_field_in_bounds(vm: [u8], ea: u32, off: u32) -> bool {
+    ea.to_u64() + off.to_u64() + 4u64 <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn scene_node_fields_in_bounds(vm: [u8], ea: u32, next_off: u32, prev_off: u32) -> bool {
+    scene_field_in_bounds(vm, ea, next_off) && scene_field_in_bounds(vm, ea, prev_off)
+}
+
+@inline
+@overflow(wrap)
+priv fn scene_pos_in_bounds(vm: [u8], obj_ea: u32, pos_off: u32) -> bool {
+    obj_ea.to_u64() + pos_off.to_u64() + 12u64 <= vm.len()
+}
+
+// ============================================================================
+// 1. Scene bucket drain (func_0020A930)
+//
+// Walks `bucket_count` 12-byte big-endian bucket headers starting at
+// `buckets_ea`.  For each bucket:
+//   - empty buckets (count == 0) have their header cleared,
+//   - non-empty buckets copy their `count` active entry pointers into
+//     `out_ptrs` and are then cleared by writing 12 zero bytes to the header.
+//
+// Draining is atomic per bucket: a bucket is only copied and cleared when its
+// complete entry run fits in the remaining `out_ptrs` capacity and both the
+// header and entry-pointer slots lie inside `vm`.  On the first truncated or
+// out-of-bounds bucket the walk stops without modifying that bucket or any
+// later bucket.  `max_out` is clamped to `out_ptrs.len()`.
+//
+// Returns the total number of entry pointers drained.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+pub fn native_scene_bucket_drain_0020a930(
+    mut vm: [u8],
+    buckets_ea: u32,
+    bucket_count: u32,
+    mut out_ptrs: [u32],
+    max_out: u32,
+) -> u32 {
+    let n_buckets = bucket_count.to_u64()
+    if n_buckets == 0u64 { return 0u32 }
+
+    let out_cap = out_ptrs.len()
+    let mut_limit = max_out.to_u64()
+    if mut_limit > out_cap { mut_limit = out_cap }
+
+    let buckets_off = buckets_ea.to_u64()
+    let vm_len = vm.len()
+    let drained: u64 = 0u64
+    let bi: u64 = 0u64
+
+    while bi < n_buckets {
+        let header_off = buckets_off + bi * 12u64
+        if header_off + 12u64 > vm_len { break }
+
+        let head_ea = scene_load_be32(vm, header_off)
+        let _tail_ea = scene_load_be32(vm, header_off + 4u64)
+        let entry_count = scene_load_be32(vm, header_off + 8u64)
+        let count_u64 = entry_count.to_u64()
+
+        if count_u64 == 0u64 {
+            // An empty bucket has nothing to extract; normalize its header.
+            scene_store_be32(mut vm, header_off, 0u32)
+            scene_store_be32(mut vm, header_off + 4u64, 0u32)
+            scene_store_be32(mut vm, header_off + 8u64, 0u32)
+            bi += 1u64
+            continue
+        }
+
+        if head_ea == 0u32 { break }
+
+        // Keep the whole bucket drain atomic: it must fit completely.
+        if drained + count_u64 > mut_limit { break }
+
+        let entries_off = head_ea.to_u64()
+        let entries_bytes = count_u64 * 4u64
+        if entries_off + entries_bytes > vm_len { break }
+
+        // Copy all active entry pointers (guest BE u32 -> host u32).
+        let k: u64 = 0u64
+        while k < count_u64 {
+            let entry_ea = scene_load_be32(vm, entries_off + k * 4u64)
+            out_ptrs[drained + k] = entry_ea
+            k += 1u64
+        }
+
+        // Clear the drained bucket header atomically (all three words).
+        scene_store_be32(mut vm, header_off, 0u32)
+        scene_store_be32(mut vm, header_off + 4u64, 0u32)
+        scene_store_be32(mut vm, header_off + 8u64, 0u32)
+
+        drained += count_u64
+        bi += 1u64
+    }
+
+    drained.to_u32()
+}
+
+// ============================================================================
+// 2. Intrusive doubly-linked list unlink walk
+//
+// Traverses the list rooted at the head-pointer slot `list_head_ea`, collecting
+// up to `max_nodes` node EAs (clamped to `out_nodes.len()`) into `out_nodes`.
+// Every processed node is unlinked:
+//   - its predecessor's next link (or the head-pointer slot) skips past it,
+//   - its successor's prev link points back to its predecessor,
+//   - the node's own next/prev words are cleared to 0.
+//
+// A cycle guard checks already-collected nodes before following any link.  If
+// the next link closes a cycle (including a self-loop), the current node is
+// treated as the tail so the walk terminates and the list is left cleanly
+// empty.  Out-of-bounds head/node pointers are treated as end-of-list and never
+// trap.  When `max_nodes` stops the walk early, only the collected prefix is
+// unlinked and the remaining list stays linked from the updated head slot.
+//
+// Returns the number of nodes collected/unlinked.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn scene_node_seen(nodes: [u32], count: u64, ea: u32) -> bool {
+    let i: u64 = 0u64
+    while i < count {
+        if nodes[i] == ea { return true }
+        i += 1u64
+    }
+    false
+}
+
+@inline
+@overflow(wrap)
+pub fn native_scene_intrusive_unlink_walk(
+    mut vm: [u8],
+    list_head_ea: u32,
+    next_off: u32,
+    prev_off: u32,
+    mut out_nodes: [u32],
+    max_nodes: u32,
+) -> u32 {
+    let mut_limit = max_nodes.to_u64()
+    if mut_limit > out_nodes.len() { mut_limit = out_nodes.len() }
+    if mut_limit == 0u64 { return 0u32 }
+
+    let head_slot_off = list_head_ea.to_u64()
+    if head_slot_off + 4u64 > vm.len() { return 0u32 }
+
+    let head_ea = scene_load_be32(vm, head_slot_off)
+    if head_ea == 0u32 { return 0u32 }
+
+    let collected: u64 = 0u64
+    let cur = head_ea
+
+    while cur != 0u32 && collected < mut_limit {
+        if scene_node_seen(out_nodes, collected, cur) { break }
+        if !scene_node_fields_in_bounds(vm, cur, next_off, prev_off) { break }
+
+        let next_ea = scene_load_be32(vm, cur.to_u64() + next_off.to_u64())
+        let prev_ea = scene_load_be32(vm, cur.to_u64() + prev_off.to_u64())
+
+        // A link that points back into the processed set closes a cycle; treat
+        // it as a null link so the unlink terminates and detaches the cycle.
+        let next_is_cycle = next_ea != 0u32
+            && (next_ea == cur || scene_node_seen(out_nodes, collected, next_ea))
+        let next_valid = if next_is_cycle {
+            0u32
+        } else if next_ea == 0u32 {
+            0u32
+        } else if !scene_node_fields_in_bounds(vm, next_ea, next_off, prev_off) {
+            0u32
+        } else {
+            next_ea
+        }
+
+        let prev_is_cycle = prev_ea != 0u32
+            && (prev_ea == cur || scene_node_seen(out_nodes, collected, prev_ea))
+        let prev_valid = if prev_is_cycle {
+            0u32
+        } else if prev_ea == 0u32 {
+            0u32
+        } else if !scene_node_fields_in_bounds(vm, prev_ea, next_off, prev_off) {
+            0u32
+        } else {
+            prev_ea
+        }
+
+        out_nodes[collected] = cur
+        collected += 1u64
+
+        // Unlink the processed node from its neighbours / list head.
+        if prev_valid != 0u32 {
+            scene_store_be32(mut vm, prev_valid.to_u64() + next_off.to_u64(), next_valid)
+        } else {
+            scene_store_be32(mut vm, head_slot_off, next_valid)
+        }
+        if next_valid != 0u32 {
+            scene_store_be32(mut vm, next_valid.to_u64() + prev_off.to_u64(), prev_valid)
+        }
+
+        // Detach the removed node's own intrusive links.
+        scene_store_be32(mut vm, cur.to_u64() + next_off.to_u64(), 0u32)
+        scene_store_be32(mut vm, cur.to_u64() + prev_off.to_u64(), 0u32)
+
+        if next_is_cycle { break }
+        cur = next_valid
+    }
+
+    collected.to_u32()
+}
+
+// ============================================================================
+// 3. SIMD sphere-distance batch test (exact unfused f32 arithmetic)
+//
+// Tests `count` objects.  For object i:
+//   pos = (BE f32 x, y, z) at obj_ptrs[i] + pos_off
+//   dx = x - ref_x, dy = y - ref_y, dz = z - ref_z
+//   dist_sq = (dx*dx + dy*dy) + dz*dz        // unfused mul/add only
+//   pass[i] = dist_sq <= max_dist_sq         // false for NaN
+//
+// Four objects are gathered into x/y/z `std.simd.f32x4` vectors per iteration;
+// the remaining tail and any group with an out-of-bounds object position use
+// the same formula scalarly.  `out_pass_mask[i]` receives 1u8 or 0u8.
+//
+// The processed count is clamped to `count`, `obj_ptrs.len()`, and
+// `out_pass_mask.len()`.  An object whose position lies outside `vm` is
+// reported as 0 (not passing) without trapping.  Returns the number of
+// passing objects.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn scene_sphere_test_one(
+    vm: [u8],
+    obj_ea: u32,
+    pos_off: u32,
+    ref_x: f32,
+    ref_y: f32,
+    ref_z: f32,
+    max_dist_sq: f32,
+) -> bool {
+    if !scene_pos_in_bounds(vm, obj_ea, pos_off) { return false }
+    let base = obj_ea.to_u64() + pos_off.to_u64()
+    let x = scene_load_be_f32(vm, base)
+    let y = scene_load_be_f32(vm, base + 4u64)
+    let z = scene_load_be_f32(vm, base + 8u64)
+    let dx = x - ref_x
+    let dy = y - ref_y
+    let dz = z - ref_z
+    let dx2 = dx * dx
+    let dy2 = dy * dy
+    let dz2 = dz * dz
+    let dist_sq = (dx2 + dy2) + dz2
+    dist_sq <= max_dist_sq
+}
+
+@inline
+@overflow(wrap)
+pub fn native_scene_sphere_dist_batch_f32x4(
+    vm: [u8],
+    ref_x: f32,
+    ref_y: f32,
+    ref_z: f32,
+    max_dist_sq: f32,
+    obj_ptrs: [u32],
+    pos_off: u32,
+    count: u32,
+    mut out_pass_mask: [u8],
+) -> u32 {
+    let mut_limit = count.to_u64()
+    if mut_limit > obj_ptrs.len() { mut_limit = obj_ptrs.len() }
+    if mut_limit > out_pass_mask.len() { mut_limit = out_pass_mask.len() }
+    if mut_limit == 0u64 { return 0u32 }
+
+    let ref_xv = std.simd.f32x4.splat(ref_x)
+    let ref_yv = std.simd.f32x4.splat(ref_y)
+    let ref_zv = std.simd.f32x4.splat(ref_z)
+    let max_v = std.simd.f32x4.splat(max_dist_sq)
+
+    let passing: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i + 4u64 <= mut_limit {
+        let p0 = obj_ptrs[i]
+        let p1 = obj_ptrs[i + 1u64]
+        let p2 = obj_ptrs[i + 2u64]
+        let p3 = obj_ptrs[i + 3u64]
+
+        if scene_pos_in_bounds(vm, p0, pos_off)
+            && scene_pos_in_bounds(vm, p1, pos_off)
+            && scene_pos_in_bounds(vm, p2, pos_off)
+            && scene_pos_in_bounds(vm, p3, pos_off) {
+            let b0 = p0.to_u64() + pos_off.to_u64()
+            let b1 = p1.to_u64() + pos_off.to_u64()
+            let b2 = p2.to_u64() + pos_off.to_u64()
+            let b3 = p3.to_u64() + pos_off.to_u64()
+
+            let x4 = std.simd.f32x4.from_array([
+                scene_load_be_f32(vm, b0),
+                scene_load_be_f32(vm, b1),
+                scene_load_be_f32(vm, b2),
+                scene_load_be_f32(vm, b3),
+            ])
+            let y4 = std.simd.f32x4.from_array([
+                scene_load_be_f32(vm, b0 + 4u64),
+                scene_load_be_f32(vm, b1 + 4u64),
+                scene_load_be_f32(vm, b2 + 4u64),
+                scene_load_be_f32(vm, b3 + 4u64),
+            ])
+            let z4 = std.simd.f32x4.from_array([
+                scene_load_be_f32(vm, b0 + 8u64),
+                scene_load_be_f32(vm, b1 + 8u64),
+                scene_load_be_f32(vm, b2 + 8u64),
+                scene_load_be_f32(vm, b3 + 8u64),
+            ])
+
+            let dx = x4 - ref_xv
+            let dy = y4 - ref_yv
+            let dz = z4 - ref_zv
+            let dx2 = std.simd.f32x4.mul(dx, dx)
+            let dy2 = std.simd.f32x4.mul(dy, dy)
+            let dz2 = std.simd.f32x4.mul(dz, dz)
+            let dist_sq = std.simd.f32x4.add(std.simd.f32x4.add(dx2, dy2), dz2)
+            let mask = std.simd.boolx4.bitmask(dist_sq <= max_v)
+
+            out_pass_mask[i] = if (mask & 1u32) != 0u32 { 1u8 } else { 0u8 }
+            out_pass_mask[i + 1u64] = if (mask & 2u32) != 0u32 { 1u8 } else { 0u8 }
+            out_pass_mask[i + 2u64] = if (mask & 4u32) != 0u32 { 1u8 } else { 0u8 }
+            out_pass_mask[i + 3u64] = if (mask & 8u32) != 0u32 { 1u8 } else { 0u8 }
+            passing += std.u32.popcount(mask & 0xFu32).to_u64()
+        } else {
+            let j: u64 = 0u64
+            while j < 4u64 {
+                let idx = i + j
+                let pass = scene_sphere_test_one(
+                    vm,
+                    obj_ptrs[idx],
+                    pos_off,
+                    ref_x,
+                    ref_y,
+                    ref_z,
+                    max_dist_sq,
+                )
+                out_pass_mask[idx] = if pass { 1u8 } else { 0u8 }
+                if pass { passing += 1u64 }
+                j += 1u64
+            }
+        }
+        i += 4u64
+    }
+
+    while i < mut_limit {
+        let pass = scene_sphere_test_one(
+            vm,
+            obj_ptrs[i],
+            pos_off,
+            ref_x,
+            ref_y,
+            ref_z,
+            max_dist_sq,
+        )
+        out_pass_mask[i] = if pass { 1u8 } else { 0u8 }
+        if pass { passing += 1u64 }
+        i += 1u64
+    }
+
+    passing.to_u32()
+}

@@ -1,0 +1,872 @@
+namespace ps3_ppu
+
+// ============================================================================
+// Unit, big-endian, malformed-input, OOB and zero-allocation tests for
+// elf_reloc_fast.blood. Every test name contains "elf_reloc" so
+//   blood test ps3_ppu -k elf_reloc
+// runs the complete suite.
+// ============================================================================
+
+priv const ELF_REL_T_VM_SIZE: u64 = 0x400u64
+
+@inline
+@overflow(wrap)
+priv fn elf_rel_t_put_u16_be(mut buf: [u8], off: u64, v: u16) {
+    buf[off + 1u64] = v.to_u8()
+    buf[off] = (v >> 8u16).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn elf_rel_t_put_u32_be(mut buf: [u8], off: u64, v: u32) {
+    buf[off + 3u64] = v.to_u8()
+    buf[off + 2u64] = (v >> 8u32).to_u8()
+    buf[off + 1u64] = (v >> 16u32).to_u8()
+    buf[off] = (v >> 24u32).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn elf_rel_t_put_u64_be(mut buf: [u8], off: u64, v: u64) {
+    elf_rel_t_put_u32_be(mut buf, off, (v >> 32u64).to_u32())
+    elf_rel_t_put_u32_be(mut buf, off + 4u64, v.to_u32())
+}
+
+@inline
+@overflow(wrap)
+priv fn elf_rel_t_get_u16_be(buf: [u8], off: u64) -> u16 {
+    (buf[off].to_u16() << 8u16) | buf[off + 1u64].to_u16()
+}
+
+@inline
+@overflow(wrap)
+priv fn elf_rel_t_get_u32_be(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24u32)
+        | (buf[off + 1u64].to_u32() << 16u32)
+        | (buf[off + 2u64].to_u32() << 8u32)
+        | buf[off + 3u64].to_u32()
+}
+
+@inline
+@overflow(wrap)
+priv fn elf_rel_t_get_u64_be(buf: [u8], off: u64) -> u64 {
+    (elf_rel_t_get_u32_be(buf, off).to_u64() << 32u64)
+        | elf_rel_t_get_u32_be(buf, off + 4u64).to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn elf_rel_t_fill(mut buf: [u8], value: u8) {
+    for i in 0u64..buf.len() {
+        buf[i] = value
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn elf_rel_t_fill_u32(mut buf: [u32], value: u32) {
+    for i in 0u64..buf.len() {
+        buf[i] = value
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn elf_rel_t_fill_u64(mut buf: [u64], value: u64) {
+    for i in 0u64..buf.len() {
+        buf[i] = value
+    }
+}
+
+@overflow(wrap)
+priv fn elf_rel_t_checksum(buf: [u8]) -> u64 {
+    let h: u64 = 1469598103934665603u64
+    for i in 0u64..buf.len() {
+        h = (h ^ buf[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn elf_rel_t_put_elf_header(
+    mut buf: [u8],
+    e_type: u16,
+    e_machine: u16,
+    e_entry: u64,
+    e_phoff: u64,
+    e_shoff: u64,
+    e_phentsize: u16,
+    e_phnum: u16,
+) {
+    buf[0u64] = 0x7Fu8
+    buf[1u64] = 0x45u8
+    buf[2u64] = 0x4Cu8
+    buf[3u64] = 0x46u8
+    buf[4u64] = 2u8
+    buf[5u64] = 2u8
+    buf[6u64] = 1u8
+    elf_rel_t_put_u16_be(mut buf, 16u64, e_type)
+    elf_rel_t_put_u16_be(mut buf, 18u64, e_machine)
+    elf_rel_t_put_u32_be(mut buf, 20u64, 1u32)
+    elf_rel_t_put_u64_be(mut buf, 24u64, e_entry)
+    elf_rel_t_put_u64_be(mut buf, 32u64, e_phoff)
+    elf_rel_t_put_u64_be(mut buf, 40u64, e_shoff)
+    elf_rel_t_put_u16_be(mut buf, 52u64, 64u16)
+    elf_rel_t_put_u16_be(mut buf, 54u64, e_phentsize)
+    elf_rel_t_put_u16_be(mut buf, 56u64, e_phnum)
+    elf_rel_t_put_u16_be(mut buf, 58u64, 64u16)
+    elf_rel_t_put_u16_be(mut buf, 60u64, 2u16)
+    elf_rel_t_put_u16_be(mut buf, 62u64, 1u16)
+}
+
+@overflow(wrap)
+priv fn elf_rel_t_put_valid_header(mut buf: [u8]) {
+    elf_rel_t_put_elf_header(
+        mut buf,
+        0xFFA4u16,
+        21u16,
+        0x00010020u64,
+        0x40u64,
+        0x2000u64,
+        56u16,
+        4u16,
+    )
+}
+
+@overflow(wrap)
+priv fn elf_rel_t_put_prx_record(
+    mut vm: [u8],
+    rec_ea: u64,
+    size: u8,
+    num_funcs: u16,
+    num_vars: u16,
+    num_tlsvars: u16,
+    nid_table_ea: u32,
+    stub_table_ea: u32,
+) {
+    vm[rec_ea] = size
+    vm[rec_ea + 1u64] = 0u8
+    elf_rel_t_put_u16_be(mut vm, rec_ea + 2u64, 1u16)
+    elf_rel_t_put_u16_be(mut vm, rec_ea + 4u64, 0x8000u16)
+    elf_rel_t_put_u16_be(mut vm, rec_ea + 6u64, num_funcs)
+    elf_rel_t_put_u16_be(mut vm, rec_ea + 8u64, num_vars)
+    elf_rel_t_put_u16_be(mut vm, rec_ea + 10u64, num_tlsvars)
+    elf_rel_t_put_u32_be(mut vm, rec_ea + 12u64, 0u32)
+    elf_rel_t_put_u32_be(mut vm, rec_ea + 16u64, (rec_ea + 0x80u64).to_u32())
+    elf_rel_t_put_u32_be(mut vm, rec_ea + 20u64, nid_table_ea)
+    elf_rel_t_put_u32_be(mut vm, rec_ea + 24u64, stub_table_ea)
+}
+
+// Two 0x2C-byte records at 0x100..0x158 with 3 + 2 NIDs at 0x300/0x320.
+@overflow(wrap)
+priv fn elf_rel_t_fill_prx_fixture(mut vm: [u8]) {
+    for i in 0u64..vm.len() {
+        vm[i] = 0u8
+    }
+    elf_rel_t_put_prx_record(mut vm, 0x100u64, 0x2Cu8, 2u16, 1u16, 0u16, 0x300u32, 0x340u32)
+    elf_rel_t_put_prx_record(mut vm, 0x12Cu64, 0x2Cu8, 1u16, 0u16, 1u16, 0x320u32, 0x350u32)
+    elf_rel_t_put_u32_be(mut vm, 0x300u64, 0x11223344u32)
+    elf_rel_t_put_u32_be(mut vm, 0x304u64, 0xAABBCCDDu32)
+    elf_rel_t_put_u32_be(mut vm, 0x308u64, 0xDEADBEEFu32)
+    elf_rel_t_put_u32_be(mut vm, 0x320u64, 0xCAFEBABEu32)
+    elf_rel_t_put_u32_be(mut vm, 0x324u64, 0x01020304u32)
+}
+
+// ----------------------------------------------------------------------------
+// 1. ELF64 header validation: valid big-endian PS3 header and field extraction
+// ----------------------------------------------------------------------------
+test "elf_reloc validate ELF64 BE header fields" {
+    let buf: [u8; 128] = [0u8; 128]
+    elf_rel_t_put_elf_header(
+        mut buf,
+        0xFFA4u16,
+        21u16,
+        0x0000000100010020u64,
+        0x40u64,
+        0x2000u64,
+        56u16,
+        4u16,
+    )
+    let out_hdr: [u64; 8] = [0xDEADBEEFu64; 8]
+    let rc = native_ppu_elf64_validate_be(buf, 128u32, mut out_hdr)
+    assert rc == 1i32
+    assert out_hdr[0] == 0x0000000100010020u64
+    assert out_hdr[1] == 0x40u64
+    assert out_hdr[2] == 0x2000u64
+    assert out_hdr[3] == 4u64
+    assert out_hdr[4] == 56u64
+    assert out_hdr[5] == 0xFFA4u64
+    assert out_hdr[6] == 0xDEADBEEFu64
+    assert out_hdr[7] == 0xDEADBEEFu64
+
+    // A 64-byte header-only view is still valid; trailing bytes are unused.
+    let hdr_only: [u64; 6] = [0u64; 6]
+    assert native_ppu_elf64_validate_be(buf, 64u32, mut hdr_only) == 1i32
+    assert hdr_only[0] == 0x0000000100010020u64
+    assert hdr_only[1] == 0x40u64
+    assert hdr_only[2] == 0x2000u64
+    assert hdr_only[3] == 4u64
+    assert hdr_only[4] == 56u64
+    assert hdr_only[5] == 0xFFA4u64
+
+    // ET_EXEC with distinct fields verifies big-endian decoding of each field.
+    let exec_buf: [u8; 64] = [0u8; 64]
+    elf_rel_t_put_elf_header(
+        mut exec_buf,
+        2u16,
+        21u16,
+        0x00123456789ABCDEu64,
+        0x123456789ABCDEF0u64,
+        0x0FEDCBA987654321u64,
+        0x0038u16,
+        0x0002u16,
+    )
+    let exec_hdr: [u64; 6] = [0u64; 6]
+    assert native_ppu_elf64_validate_be(exec_buf, 64u32, mut exec_hdr) == 1i32
+    assert exec_hdr[0] == 0x00123456789ABCDEu64
+    assert exec_hdr[1] == 0x123456789ABCDEF0u64
+    assert exec_hdr[2] == 0x0FEDCBA987654321u64
+    assert exec_hdr[3] == 2u64
+    assert exec_hdr[4] == 0x38u64
+    assert exec_hdr[5] == 2u64
+    // Byte-order spot check on the raw header (e_entry at 24).
+    assert exec_buf[24u64] == 0x00u8
+    assert exec_buf[25u64] == 0x12u8
+    assert exec_buf[26u64] == 0x34u8
+    assert exec_buf[27u64] == 0x56u8
+}
+
+// ----------------------------------------------------------------------------
+// 2. ELF64 header validation: invalid magic/class/data/machine/len/out_hdr
+// ----------------------------------------------------------------------------
+test "elf_reloc validate ELF64 BE rejects malformed headers and OOB" {
+    let buf: [u8; 128] = [0u8; 128]
+    let out_hdr: [u64; 8] = [0xDEADBEEFu64; 8]
+
+    // Bad magic byte 0.
+    elf_rel_t_put_valid_header(mut buf)
+    buf[0u64] = 0x00u8
+    assert native_ppu_elf64_validate_be(buf, 128u32, mut out_hdr) == 0i32
+    for i in 0u64..8u64 { assert out_hdr[i] == 0xDEADBEEFu64 }
+
+    // Bad magic byte 3.
+    elf_rel_t_put_valid_header(mut buf)
+    buf[3u64] = 0x47u8
+    assert native_ppu_elf64_validate_be(buf, 128u32, mut out_hdr) == 0i32
+
+    // Wrong class (32-bit ELFCLASS32 = 1, and class 0/3).
+    elf_rel_t_put_valid_header(mut buf)
+    buf[4u64] = 1u8
+    assert native_ppu_elf64_validate_be(buf, 128u32, mut out_hdr) == 0i32
+    buf[4u64] = 0u8
+    assert native_ppu_elf64_validate_be(buf, 128u32, mut out_hdr) == 0i32
+    buf[4u64] = 3u8
+    assert native_ppu_elf64_validate_be(buf, 128u32, mut out_hdr) == 0i32
+
+    // Wrong data encoding (little-endian ELFDATA2LSB = 1, and 0/3).
+    elf_rel_t_put_valid_header(mut buf)
+    buf[5u64] = 1u8
+    assert native_ppu_elf64_validate_be(buf, 128u32, mut out_hdr) == 0i32
+    buf[5u64] = 0u8
+    assert native_ppu_elf64_validate_be(buf, 128u32, mut out_hdr) == 0i32
+    buf[5u64] = 3u8
+    assert native_ppu_elf64_validate_be(buf, 128u32, mut out_hdr) == 0i32
+
+    // Wrong machine (x86-64 62, 0, 20, and byte-swapped 21 = 0x1500).
+    elf_rel_t_put_valid_header(mut buf)
+    elf_rel_t_put_u16_be(mut buf, 18u64, 62u16)
+    assert native_ppu_elf64_validate_be(buf, 128u32, mut out_hdr) == 0i32
+    elf_rel_t_put_u16_be(mut buf, 18u64, 0u16)
+    assert native_ppu_elf64_validate_be(buf, 128u32, mut out_hdr) == 0i32
+    elf_rel_t_put_u16_be(mut buf, 18u64, 20u16)
+    assert native_ppu_elf64_validate_be(buf, 128u32, mut out_hdr) == 0i32
+    elf_rel_t_put_u16_be(mut buf, 18u64, 0x1500u16)
+    assert native_ppu_elf64_validate_be(buf, 128u32, mut out_hdr) == 0i32
+
+    // `len` shorter than the header, zero, or larger than the slice.
+    elf_rel_t_put_valid_header(mut buf)
+    assert native_ppu_elf64_validate_be(buf, 63u32, mut out_hdr) == 0i32
+    assert native_ppu_elf64_validate_be(buf, 0u32, mut out_hdr) == 0i32
+    assert native_ppu_elf64_validate_be(buf, 129u32, mut out_hdr) == 0i32
+    assert native_ppu_elf64_validate_be(buf, 0xFFFFFFFFu32, mut out_hdr) == 0i32
+
+    // Slice shorter than 64 bytes cannot contain a header.
+    let short_buf: [u8; 63] = [0u8; 63]
+    short_buf[0u64] = 0x7Fu8
+    short_buf[1u64] = 0x45u8
+    short_buf[2u64] = 0x4Cu8
+    short_buf[3u64] = 0x46u8
+    short_buf[4u64] = 2u8
+    short_buf[5u64] = 2u8
+    elf_rel_t_put_u16_be(mut short_buf, 18u64, 21u16)
+    assert native_ppu_elf64_validate_be(short_buf, 63u32, mut out_hdr) == 0i32
+
+    // Output slice too small (< 6 u64 words), left untouched.
+    elf_rel_t_put_valid_header(mut buf)
+    let small_hdr: [u64; 5] = [0xCAFEBABEu64; 5]
+    assert native_ppu_elf64_validate_be(buf, 128u32, mut small_hdr) == 0i32
+    for i in 0u64..5u64 { assert small_hdr[i] == 0xCAFEBABEu64 }
+    for i in 0u64..8u64 { assert out_hdr[i] == 0xDEADBEEFu64 }
+}
+
+// ----------------------------------------------------------------------------
+// 3. Relocations: ADDR32, ADDR64, ADDR16_LO/HI/HA (incl. HA +0x8000 carry)
+// ----------------------------------------------------------------------------
+test "elf_reloc apply ADDR32 ADDR64 ADDR16_LO HI HA relocations" {
+    let vm: [u8; 256] = [0u8; 256]
+    elf_rel_t_fill(mut vm, 0xA5u8)
+    let toc: u64 = 0x0D028000u64
+
+    // ADDR32 with zero addend.
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x10u32, 1u32, 0x12345678u64, 0i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u32_be(vm, 0x10u64) == 0x12345678u32
+    assert vm[0x0Fu64] == 0xA5u8
+    assert vm[0x14u64] == 0xA5u8
+
+    // ADDR32 with negative addend: S + A wraps cleanly.
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x18u32, 1u32, 0x1000u64, -0x10i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u32_be(vm, 0x18u64) == 0x00000FF0u32
+
+    // ADDR64 big-endian with positive addend.
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x20u32, 38u32, 0x0123456789ABCDEFu64, 0x10i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u64_be(vm, 0x20u64) == 0x0123456789ABCDFFu64
+    assert vm[0x20u64] == 0x01u8
+    assert vm[0x21u64] == 0x23u8
+    assert vm[0x22u64] == 0x45u8
+    assert vm[0x23u64] == 0x67u8
+    assert vm[0x24u64] == 0x89u8
+    assert vm[0x25u64] == 0xABu8
+    assert vm[0x26u64] == 0xCDu8
+    assert vm[0x27u64] == 0xFFu8
+    assert vm[0x1Fu64] == 0xA5u8
+    assert vm[0x28u64] == 0xA5u8
+
+    // ADDR64 with negative addend.
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x30u32, 38u32, 0x100u64, -1i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u64_be(vm, 0x30u64) == 0xFFu64
+
+    // ADDR16_LO / HI / HA for 0x0D018004: bit 15 is set, so HA carries +1.
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x40u32, 4u32, 0x0D018004u64, 0i64, toc,
+    ) == 1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x44u32, 5u32, 0x0D018004u64, 0i64, toc,
+    ) == 1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x48u32, 6u32, 0x0D018004u64, 0i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u16_be(vm, 0x40u64) == 0x8004u16
+    assert elf_rel_t_get_u16_be(vm, 0x44u64) == 0x0D01u16
+    assert elf_rel_t_get_u16_be(vm, 0x48u64) == 0x0D02u16
+    assert vm[0x40u64] == 0x80u8
+    assert vm[0x41u64] == 0x04u8
+    assert vm[0x3Fu64] == 0xA5u8
+    assert vm[0x42u64] == 0xA5u8
+
+    // HA without carry (bit 15 clear): 0x0D007FFF -> 0x0D00.
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x50u32, 6u32, 0x0D007FFFu64, 0i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u16_be(vm, 0x50u64) == 0x0D00u16
+
+    // HA exact boundary 0x0000FFFF: (0 + 1) -> 0x0001.
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x54u32, 6u32, 0x0000FFFFu64, 0i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u16_be(vm, 0x54u64) == 0x0001u16
+
+    // HA wrap at 0xFFFF8000: (0xFFFF + 1) & 0xFFFF -> 0x0000.
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x58u32, 6u32, 0xFFFF8000u64, 0i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u16_be(vm, 0x58u64) == 0x0000u16
+
+    // Addend participates before HI/HA extraction.
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x60u32, 5u32, 0x0D010000u64, 0x8004i64, toc,
+    ) == 1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x64u32, 6u32, 0x0D010000u64, 0x8004i64, toc,
+    ) == 1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x68u32, 4u32, 0x0D010000u64, 0x8004i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u16_be(vm, 0x60u64) == 0x0D01u16
+    assert elf_rel_t_get_u16_be(vm, 0x64u64) == 0x0D02u16
+    assert elf_rel_t_get_u16_be(vm, 0x68u64) == 0x8004u16
+}
+
+// ----------------------------------------------------------------------------
+// 4. Relocations: REL24 preserves opcode/AA/LK and masks the 26-bit delta
+// ----------------------------------------------------------------------------
+test "elf_reloc apply REL24 preserves opcode and AA LK bits" {
+    let vm: [u8; 512] = [0u8; 512]
+    elf_rel_t_fill(mut vm, 0xA5u8)
+    let toc: u64 = 0u64
+
+    // Forward branch: bl +0x140 from 0x100 -> 0x48000141.
+    elf_rel_t_put_u32_be(mut vm, 0x100u64, 0x48000001u32)
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x100u32, 10u32, 0x240u64, 0i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u32_be(vm, 0x100u64) == 0x48000141u32
+    assert vm[0x100u64] == 0x48u8
+    assert vm[0x101u64] == 0x00u8
+    assert vm[0x102u64] == 0x01u8
+    assert vm[0x103u64] == 0x41u8
+    assert vm[0xFFu64] == 0xA5u8
+    assert vm[0x104u64] == 0xA5u8
+
+    // Backward branch: -4 masked to 26 bits -> 0x03FFFFFC.
+    elf_rel_t_put_u32_be(mut vm, 0x104u64, 0x48000001u32)
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x104u32, 10u32, 0x100u64, 0i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u32_be(vm, 0x104u64) == 0x4BFFFFFDu32
+
+    // AA=1 and LK=1 are preserved; displacement still patched.
+    elf_rel_t_put_u32_be(mut vm, 0x108u64, 0x48000003u32)
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x108u32, 10u32, 0x148u64, 0i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u32_be(vm, 0x108u64) == 0x48000043u32
+
+    // Bits above bit 25 are dropped by the 0x03FFFFFC mask:
+    // (0x04000110 - 0x10C) = 0x04000004 -> masked delta 0x00000004.
+    elf_rel_t_put_u32_be(mut vm, 0x10Cu64, 0x48000001u32)
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x10Cu32, 10u32, 0x04000110u64, 0i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u32_be(vm, 0x10Cu64) == 0x48000005u32
+
+    // Addend is included in the branch target.
+    elf_rel_t_put_u32_be(mut vm, 0x110u64, 0x48000001u32)
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x110u32, 10u32, 0x200u64, 0x20i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u32_be(vm, 0x110u64) == 0x48000111u32
+}
+
+// ----------------------------------------------------------------------------
+// 5. Relocations: TOC16, TOC16_LO/HI/HA incl. HA carry and negative offset
+// ----------------------------------------------------------------------------
+test "elf_reloc apply TOC16 TOC16_LO HI HA relocations" {
+    let vm: [u8; 256] = [0u8; 256]
+    elf_rel_t_fill(mut vm, 0xA5u8)
+    let toc: u64 = 0x0D028000u64
+
+    // Offset 0x18004 relative to TOC: bit 15 set -> HA carries to 0x0002.
+    let sym_big = toc + 0x18004u64
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x10u32, 47u32, sym_big, 0i64, toc,
+    ) == 1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x14u32, 48u32, sym_big, 0i64, toc,
+    ) == 1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x18u32, 49u32, sym_big, 0i64, toc,
+    ) == 1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x1Cu32, 50u32, sym_big, 0i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u16_be(vm, 0x10u64) == 0x8004u16
+    assert elf_rel_t_get_u16_be(vm, 0x14u64) == 0x8004u16
+    assert elf_rel_t_get_u16_be(vm, 0x18u64) == 0x0001u16
+    assert elf_rel_t_get_u16_be(vm, 0x1Cu64) == 0x0002u16
+    assert vm[0x0Fu64] == 0xA5u8
+    assert vm[0x1Eu64] == 0xA5u8
+
+    // Small offset 0x104: HI=0, HA=0, LO/TOC16=0x0104.
+    let sym_small = toc + 0x104u64
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x20u32, 47u32, sym_small, 0i64, toc,
+    ) == 1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x24u32, 48u32, sym_small, 0i64, toc,
+    ) == 1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x28u32, 49u32, sym_small, 0i64, toc,
+    ) == 1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x2Cu32, 50u32, sym_small, 0i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u16_be(vm, 0x20u64) == 0x0104u16
+    assert elf_rel_t_get_u16_be(vm, 0x24u64) == 0x0104u16
+    assert elf_rel_t_get_u16_be(vm, 0x28u64) == 0x0000u16
+    assert elf_rel_t_get_u16_be(vm, 0x2Cu64) == 0x0000u16
+
+    // Addend is applied before subtracting TOC: 0x100 + 0x8000 = 0x8100.
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x30u32, 48u32, toc + 0x100u64, 0x8000i64, toc,
+    ) == 1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x34u32, 49u32, toc + 0x100u64, 0x8000i64, toc,
+    ) == 1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x38u32, 50u32, toc + 0x100u64, 0x8000i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u16_be(vm, 0x30u64) == 0x8100u16
+    assert elf_rel_t_get_u16_be(vm, 0x34u64) == 0x0000u16
+    assert elf_rel_t_get_u16_be(vm, 0x38u64) == 0x0001u16
+
+    // Negative TOC offset -4: 64-bit wrap gives LO=0xFFFC, HI=0xFFFF, HA=0.
+    let sym_before = toc - 4u64
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x40u32, 47u32, sym_before, 0i64, toc,
+    ) == 1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x44u32, 48u32, sym_before, 0i64, toc,
+    ) == 1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x48u32, 49u32, sym_before, 0i64, toc,
+    ) == 1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0x4Cu32, 50u32, sym_before, 0i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u16_be(vm, 0x40u64) == 0xFFFCu16
+    assert elf_rel_t_get_u16_be(vm, 0x44u64) == 0xFFFCu16
+    assert elf_rel_t_get_u16_be(vm, 0x48u64) == 0xFFFFu16
+    assert elf_rel_t_get_u16_be(vm, 0x4Cu64) == 0x0000u16
+}
+
+// ----------------------------------------------------------------------------
+// 6. Unsupported relocation types and OOB patches leave memory untouched
+// ----------------------------------------------------------------------------
+test "elf_reloc rejects unsupported relocation types and OOB patches" {
+    let vm: [u8; 256] = [0u8; 256]
+    elf_rel_t_fill(mut vm, 0x5Au8)
+    let before = elf_rel_t_checksum(vm)
+    let toc: u64 = 0x1000u64
+
+    // Unsupported types return 0 and write nothing.
+    let bad_types: [u32; 10] = [
+        0u32, 2u32, 3u32, 7u32, 11u32, 22u32, 44u32, 57u32, 0x1234u32, 0xFFFFFFFFu32,
+    ]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        assert native_ppu_elf64_apply_reloc_be(
+            mut vm, 0x10u32, bad_types[i], 0x123456789ABCDEF0u64, 0x20i64, toc,
+        ) == 0i32
+        i = i + 1u64
+    }
+    assert elf_rel_t_checksum(vm) == before
+
+    // OOB for each access width (patch_ea + width > vm.len()).
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 254u32, 1u32, 0x11111111u64, 0i64, toc,
+    ) == -1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 253u32, 38u32, 0x1111111111111111u64, 0i64, toc,
+    ) == -1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 255u32, 4u32, 0x11111111u64, 0i64, toc,
+    ) == -1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 255u32, 5u32, 0x11111111u64, 0i64, toc,
+    ) == -1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 255u32, 6u32, 0x11111111u64, 0i64, toc,
+    ) == -1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 254u32, 10u32, 0x11111111u64, 0i64, toc,
+    ) == -1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 255u32, 47u32, 0x11111111u64, 0i64, toc,
+    ) == -1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 255u32, 48u32, 0x11111111u64, 0i64, toc,
+    ) == -1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 255u32, 49u32, 0x11111111u64, 0i64, toc,
+    ) == -1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 255u32, 50u32, 0x11111111u64, 0i64, toc,
+    ) == -1i32
+
+    // Near-4GiB patch addresses are rejected without u32 wrap.
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0xFFFFFFFCu32, 1u32, 0x11111111u64, 0i64, toc,
+    ) == -1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0xFFFFFFF8u32, 38u32, 0x1111111111111111u64, 0i64, toc,
+    ) == -1i32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 0xFFFFFFFFu32, 4u32, 0x11111111u64, 0i64, toc,
+    ) == -1i32
+    assert elf_rel_t_checksum(vm) == before
+
+    // Exact-fit tail patches succeed and write only their own bytes.
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 248u32, 38u32, 0x0102030405060708u64, 0i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u64_be(vm, 248u64) == 0x0102030405060708u64
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 252u32, 1u32, 0xA1B2C3D4u64, 0i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u32_be(vm, 252u64) == 0xA1B2C3D4u32
+    assert native_ppu_elf64_apply_reloc_be(
+        mut vm, 254u32, 4u32, 0x0000BEEFu64, 0i64, toc,
+    ) == 1i32
+    assert elf_rel_t_get_u16_be(vm, 254u64) == 0xBEEFu16
+}
+
+// ----------------------------------------------------------------------------
+// 7. OPD resolution: big-endian pair, 4-byte alignment, OOB and out slice
+// ----------------------------------------------------------------------------
+test "elf_reloc OPD resolves big-endian pairs with alignment and OOB checks" {
+    let vm: [u8; 512] = [0u8; 512]
+    elf_rel_t_fill(mut vm, 0xA5u8)
+
+    // Normal 4-byte aligned OPD entry.
+    elf_rel_t_put_u32_be(mut vm, 0x60u64, 0x00010000u32)
+    elf_rel_t_put_u32_be(mut vm, 0x64u64, 0x00010100u32)
+    let out_pair: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_ppu_opd_resolve_be(vm, 0x60u32, mut out_pair) == 1i32
+    assert out_pair[0] == 0x00010000u32
+    assert out_pair[1] == 0x00010100u32
+    assert out_pair[2] == 0xDEADBEEFu32
+    assert out_pair[3] == 0xDEADBEEFu32
+
+    // 4-byte aligned but not 8-byte aligned is accepted per OPD alignment.
+    elf_rel_t_put_u32_be(mut vm, 0x84u64, 0x00020040u32)
+    elf_rel_t_put_u32_be(mut vm, 0x88u64, 0x0D028000u32)
+    let out_pair2: [u32; 2] = [0u32; 2]
+    assert native_ppu_opd_resolve_be(vm, 0x84u32, mut out_pair2) == 1i32
+    assert out_pair2[0] == 0x00020040u32
+    assert out_pair2[1] == 0x0D028000u32
+
+    // Exact fit at the end of the slice.
+    elf_rel_t_put_u32_be(mut vm, 504u64, 0x00ABCDEFu32)
+    elf_rel_t_put_u32_be(mut vm, 508u64, 0x0D02F000u32)
+    let tail_pair: [u32; 2] = [0u32; 2]
+    assert native_ppu_opd_resolve_be(vm, 504u32, mut tail_pair) == 1i32
+    assert tail_pair[0] == 0x00ABCDEFu32
+    assert tail_pair[1] == 0x0D02F000u32
+
+    // Misaligned addresses are rejected and output is untouched.
+    let bad_pair: [u32; 2] = [0xCAFEBABEu32; 2]
+    assert native_ppu_opd_resolve_be(vm, 0x61u32, mut bad_pair) == -1i32
+    assert native_ppu_opd_resolve_be(vm, 0x62u32, mut bad_pair) == -1i32
+    assert native_ppu_opd_resolve_be(vm, 0x63u32, mut bad_pair) == -1i32
+    assert native_ppu_opd_resolve_be(vm, 0x65u32, mut bad_pair) == -1i32
+    assert bad_pair[0] == 0xCAFEBABEu32
+    assert bad_pair[1] == 0xCAFEBABEu32
+
+    // OOB: only 4 bytes left at 508, address at/after end, near 4GiB.
+    assert native_ppu_opd_resolve_be(vm, 508u32, mut bad_pair) == -1i32
+    assert native_ppu_opd_resolve_be(vm, 512u32, mut bad_pair) == -1i32
+    assert native_ppu_opd_resolve_be(vm, 0xFFFFFFFCu32, mut bad_pair) == -1i32
+    assert native_ppu_opd_resolve_be(vm, 0xFFFFFFF8u32, mut bad_pair) == -1i32
+    assert bad_pair[0] == 0xCAFEBABEu32
+    assert bad_pair[1] == 0xCAFEBABEu32
+
+    // Too-small output slice is rejected even for a valid OPD address.
+    let one_pair: [u32; 1] = [0x12345678u32; 1]
+    assert native_ppu_opd_resolve_be(vm, 0x60u32, mut one_pair) == -1i32
+    assert one_pair[0] == 0x12345678u32
+}
+
+// ----------------------------------------------------------------------------
+// 8. PRX stub scan: parses records and extracts NIDs in order
+// ----------------------------------------------------------------------------
+test "elf_reloc scan PRX stubs extracts NID tables from records" {
+    let vm: [u8; 0x400] = [0u8; 0x400]
+    elf_rel_t_fill_prx_fixture(mut vm)
+
+    let out_nids: [u32; 8] = [0xFFFFFFFFu32; 8]
+    let rc = native_ppu_scan_prx_stubs(vm, 0x100u32, 0x158u32, mut out_nids, 8u32)
+    assert rc == 5i32
+    assert out_nids[0] == 0x11223344u32
+    assert out_nids[1] == 0xAABBCCDDu32
+    assert out_nids[2] == 0xDEADBEEFu32
+    assert out_nids[3] == 0xCAFEBABEu32
+    assert out_nids[4] == 0x01020304u32
+    assert out_nids[5] == 0xFFFFFFFFu32
+    assert out_nids[6] == 0xFFFFFFFFu32
+    assert out_nids[7] == 0xFFFFFFFFu32
+
+    // Minimal 0x1C-byte record with one NID is accepted.
+    let min_vm: [u8; 0x400] = [0u8; 0x400]
+    elf_rel_t_put_prx_record(mut min_vm, 0x100u64, 0x1Cu8, 1u16, 0u16, 0u16, 0x380u32, 0x390u32)
+    elf_rel_t_put_u32_be(mut min_vm, 0x380u64, 0x55667788u32)
+    let min_out: [u32; 4] = [0xFFFFFFFFu32; 4]
+    assert native_ppu_scan_prx_stubs(min_vm, 0x100u32, 0x11Cu32, mut min_out, 4u32) == 1i32
+    assert min_out[0] == 0x55667788u32
+    assert min_out[1] == 0xFFFFFFFFu32
+}
+
+// ----------------------------------------------------------------------------
+// 9. PRX stub scan: output caps, zero-size terminator and empty records
+// ----------------------------------------------------------------------------
+test "elf_reloc scan PRX stubs caps output and handles terminators" {
+    let vm: [u8; 0x400] = [0u8; 0x400]
+    elf_rel_t_fill_prx_fixture(mut vm)
+
+    // max_nids smaller than the total truncates cleanly.
+    let out_a: [u32; 8] = [0xFFFFFFFFu32; 8]
+    assert native_ppu_scan_prx_stubs(vm, 0x100u32, 0x158u32, mut out_a, 3u32) == 3i32
+    assert out_a[0] == 0x11223344u32
+    assert out_a[1] == 0xAABBCCDDu32
+    assert out_a[2] == 0xDEADBEEFu32
+    assert out_a[3] == 0xFFFFFFFFu32
+
+    // out_nids slice length also bounds the write count.
+    let out_b: [u32; 2] = [0xFFFFFFFFu32; 2]
+    assert native_ppu_scan_prx_stubs(vm, 0x100u32, 0x158u32, mut out_b, 8u32) == 2i32
+    assert out_b[0] == 0x11223344u32
+    assert out_b[1] == 0xAABBCCDDu32
+
+    // Zero max_nids emits nothing.
+    let out_c: [u32; 4] = [0xFFFFFFFFu32; 4]
+    assert native_ppu_scan_prx_stubs(vm, 0x100u32, 0x158u32, mut out_c, 0u32) == 0i32
+    for i in 0u64..4u64 { assert out_c[i] == 0xFFFFFFFFu32 }
+
+    // A zero size byte terminates the table even if end_ea extends past it.
+    vm[0x158u64] = 0u8
+    let out_d: [u32; 8] = [0xFFFFFFFFu32; 8]
+    assert native_ppu_scan_prx_stubs(vm, 0x100u32, 0x170u32, mut out_d, 8u32) == 5i32
+    assert out_d[4] == 0x01020304u32
+
+    // Empty record (all counts zero) and empty range return zero.
+    let empty_vm: [u8; 0x400] = [0u8; 0x400]
+    elf_rel_t_put_prx_record(mut empty_vm, 0x100u64, 0x2Cu8, 0u16, 0u16, 0u16, 0u32, 0u32)
+    let out_e: [u32; 4] = [0xFFFFFFFFu32; 4]
+    assert native_ppu_scan_prx_stubs(empty_vm, 0x100u32, 0x12Cu32, mut out_e, 4u32) == 0i32
+    assert native_ppu_scan_prx_stubs(empty_vm, 0x100u32, 0x100u32, mut out_e, 4u32) == 0i32
+    for i in 0u64..4u64 { assert out_e[i] == 0xFFFFFFFFu32 }
+
+    // Zero size at the start of the range is an empty table.
+    empty_vm[0x100u64] = 0u8
+    assert native_ppu_scan_prx_stubs(empty_vm, 0x100u32, 0x120u32, mut out_e, 4u32) == 0i32
+}
+
+// ----------------------------------------------------------------------------
+// 10. PRX stub scan: malformed/OOB inputs rejected atomically
+// ----------------------------------------------------------------------------
+test "elf_reloc scan PRX stubs rejects malformed and OOB inputs atomically" {
+    let vm: [u8; 0x400] = [0u8; 0x400]
+    elf_rel_t_fill_prx_fixture(mut vm)
+    let out_nids: [u32; 8] = [0xFFFFFFFFu32; 8]
+
+    // Bad range ordering / out of bounds.
+    assert native_ppu_scan_prx_stubs(vm, 0x100u32, 0x0F0u32, mut out_nids, 8u32) == -1i32
+    assert native_ppu_scan_prx_stubs(vm, 0x100u32, 0x401u32, mut out_nids, 8u32) == -1i32
+    assert native_ppu_scan_prx_stubs(vm, 0x500u32, 0x600u32, mut out_nids, 8u32) == -1i32
+    assert native_ppu_scan_prx_stubs(vm, 0x100u32, 0x110u32, mut out_nids, 8u32) == -1i32
+
+    // Second record truncated by end_ea: pass 1 must reject before any write.
+    assert native_ppu_scan_prx_stubs(vm, 0x100u32, 0x140u32, mut out_nids, 8u32) == -1i32
+    for i in 0u64..8u64 { assert out_nids[i] == 0xFFFFFFFFu32 }
+
+    // Record size below the 0x1C-byte minimum.
+    vm[0x100u64] = 0x10u8
+    assert native_ppu_scan_prx_stubs(vm, 0x100u32, 0x158u32, mut out_nids, 8u32) == -1i32
+    for i in 0u64..8u64 { assert out_nids[i] == 0xFFFFFFFFu32 }
+    elf_rel_t_fill_prx_fixture(mut vm)
+
+    // First record's NID table OOB (needs 12 bytes at 0x3FC).
+    elf_rel_t_put_u32_be(mut vm, 0x114u64, 0x3FCu32)
+    assert native_ppu_scan_prx_stubs(vm, 0x100u32, 0x158u32, mut out_nids, 8u32) == -1i32
+    elf_rel_t_fill_prx_fixture(mut vm)
+
+    // Null NID table pointer with a non-zero NID count.
+    elf_rel_t_put_u32_be(mut vm, 0x114u64, 0u32)
+    assert native_ppu_scan_prx_stubs(vm, 0x100u32, 0x158u32, mut out_nids, 8u32) == -1i32
+    elf_rel_t_fill_prx_fixture(mut vm)
+
+    // Near-4GiB NID table pointer with a non-zero NID count.
+    elf_rel_t_put_u32_be(mut vm, 0x114u64, 0xFFFFFFFCu32)
+    assert native_ppu_scan_prx_stubs(vm, 0x100u32, 0x158u32, mut out_nids, 8u32) == -1i32
+    elf_rel_t_fill_prx_fixture(mut vm)
+
+    // Second record's NID table OOB after a valid first record: no partial
+    // NIDs may leak into out_nids.
+    elf_rel_t_put_u32_be(mut vm, 0x12Cu64 + 20u64, 0x3FCu32)
+    assert native_ppu_scan_prx_stubs(vm, 0x100u32, 0x158u32, mut out_nids, 8u32) == -1i32
+    for i in 0u64..8u64 { assert out_nids[i] == 0xFFFFFFFFu32 }
+}
+
+// ----------------------------------------------------------------------------
+// 11. Zero-allocation budget across all four kernels (success + error paths)
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+priv fn elf_rel_t_zero_alloc_validate(elf_bytes: [u8], len: u32, mut out_hdr: [u64]) -> i32 {
+    native_ppu_elf64_validate_be(elf_bytes, len, mut out_hdr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn elf_rel_t_zero_alloc_reloc(
+    mut vm: [u8],
+    patch_ea: u32,
+    r_type: u32,
+    sym_val: u64,
+    addend: i64,
+    toc_base: u64,
+) -> i32 {
+    native_ppu_elf64_apply_reloc_be(mut vm, patch_ea, r_type, sym_val, addend, toc_base)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn elf_rel_t_zero_alloc_opd(vm: [u8], opd_ea: u32, mut out_pair: [u32]) -> i32 {
+    native_ppu_opd_resolve_be(vm, opd_ea, mut out_pair)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn elf_rel_t_zero_alloc_scan(
+    vm: [u8],
+    start_ea: u32,
+    end_ea: u32,
+    mut out_nids: [u32],
+    max_nids: u32,
+) -> i32 {
+    native_ppu_scan_prx_stubs(vm, start_ea, end_ea, mut out_nids, max_nids)
+}
+
+test "elf_reloc kernels run under @budget(max_heap_allocs: 0)" {
+    let elf_buf: [u8; 128] = [0u8; 128]
+    elf_rel_t_put_valid_header(mut elf_buf)
+    let hdr: [u64; 6] = [0u64; 6]
+    assert elf_rel_t_zero_alloc_validate(elf_buf, 128u32, mut hdr) == 1i32
+    assert hdr[0] == 0x00010020u64
+    assert elf_rel_t_zero_alloc_validate(elf_buf, 63u32, mut hdr) == 0i32
+
+    let vm: [u8; 256] = [0u8; 256]
+    elf_rel_t_fill(mut vm, 0u8)
+    assert elf_rel_t_zero_alloc_reloc(
+        mut vm, 0x10u32, 1u32, 0x12345678u64, 0i64, 0u64,
+    ) == 1i32
+    assert elf_rel_t_get_u32_be(vm, 0x10u64) == 0x12345678u32
+    assert elf_rel_t_zero_alloc_reloc(
+        mut vm, 254u32, 1u32, 0x12345678u64, 0i64, 0u64,
+    ) == -1i32
+    assert elf_rel_t_zero_alloc_reloc(
+        mut vm, 0x10u32, 22u32, 0x12345678u64, 0i64, 0u64,
+    ) == 0i32
+
+    elf_rel_t_put_u32_be(mut vm, 0x60u64, 0x00010000u32)
+    elf_rel_t_put_u32_be(mut vm, 0x64u64, 0x00010100u32)
+    let pair: [u32; 2] = [0u32; 2]
+    assert elf_rel_t_zero_alloc_opd(vm, 0x60u32, mut pair) == 1i32
+    assert pair[0] == 0x00010000u32
+    assert pair[1] == 0x00010100u32
+    assert elf_rel_t_zero_alloc_opd(vm, 0x61u32, mut pair) == -1i32
+
+    let prx_vm: [u8; 0x400] = [0u8; 0x400]
+    elf_rel_t_fill_prx_fixture(mut prx_vm)
+    let nids: [u32; 8] = [0u32; 8]
+    assert elf_rel_t_zero_alloc_scan(
+        prx_vm, 0x100u32, 0x158u32, mut nids, 8u32,
+    ) == 5i32
+    assert nids[4] == 0x01020304u32
+    assert elf_rel_t_zero_alloc_scan(
+        prx_vm, 0x100u32, 0x401u32, mut nids, 8u32,
+    ) == -1i32
+}

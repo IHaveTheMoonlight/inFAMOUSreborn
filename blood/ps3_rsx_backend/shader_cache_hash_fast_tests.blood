@@ -1,0 +1,554 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case & Zero-Alloc Budget Tests for shader_cache_hash_fast.blood
+// ============================================================================
+
+@overflow(wrap)
+priv fn schf_fill_pattern(mut buf: [u8], seed: u8) {
+    let n = buf.len()
+    let i: u64 = 0u64
+    while i < n {
+        buf[i] = ((i.to_u32() * 37u32 + seed.to_u32() + 11u32) & 0xFFu32).to_u8()
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn schf_fill_words(mut buf: [u32], seed: u32) {
+    let n = buf.len()
+    let i: u64 = 0u64
+    while i < n {
+        buf[i] = (i.to_u32() * 0x9E3779B1u32) ^ (seed * 0x85EBCA6Bu32)
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn schf_put_fp_word(mut buf: [u8], off: u64, host_word: u32) {
+    // Guest layout is big-endian with the 16-bit half-words swapped.
+    let be = (host_word << 16u32) | (host_word >> 16u32)
+    std.bytes.store_u32_be_slice(mut buf, off, be)
+}
+
+@inline
+@overflow(wrap)
+priv fn schf_put_fp_instr(mut buf: [u8], off: u64, w0: u32, w1: u32, w2: u32, w3: u32) {
+    schf_put_fp_word(mut buf, off, w0)
+    schf_put_fp_word(mut buf, off + 4u64, w1)
+    schf_put_fp_word(mut buf, off + 8u64, w2)
+    schf_put_fp_word(mut buf, off + 12u64, w3)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn schf_zero_alloc_ucode_hash(ucode: [u8], byte_len: u32) -> u64 {
+    native_rsx_fp_ucode_hash64(ucode, byte_len)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn schf_zero_alloc_eq(a: [u8], b: [u8], byte_len: u32) -> i32 {
+    native_rsx_ucode_eq_simd(a, b, byte_len)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn schf_zero_alloc_scan(ucode: [u8], max_bytes: u32, mut out_hash: [u64]) -> i32 {
+    native_rsx_fp_scan_len_and_hash(ucode, max_bytes, mut out_hash)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn schf_zero_alloc_pso_hash(words: [u32], count: u32) -> u64 {
+    native_rsx_pso_key_hash64(words, count)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: RSX FP microcode hash
+// ----------------------------------------------------------------------------
+
+test "shader_cache_hash_fast native_rsx_fp_ucode_hash64 covers 0/1/15/16/64/256 and tail sizes" {
+    let buf: [u8; 256] = [0u8; 256]
+    schf_fill_pattern(mut buf, 3u8)
+
+    let sizes: [u32; 11] = [
+        0u32, 1u32, 7u32, 8u32, 15u32, 16u32,
+        31u32, 32u32, 64u32, 256u32, 128u32,
+    ]
+    let prev: u64 = 0u64
+    let s: u64 = 0u64
+    while s < sizes.len() {
+        let n = sizes[s]
+        let h = native_rsx_fp_ucode_hash64(buf, n)
+        assert h != 0u64
+        assert h == native_rsx_fp_ucode_hash64(buf, n)
+        if s > 0u64 {
+            assert h != prev
+        }
+        prev = h
+        s += 1u64
+    }
+
+    // A shorter slice with the same prefix hashes identically.
+    let n64 = native_rsx_fp_ucode_hash64(buf, 64u32)
+    let prefix = buf[0u64..64u64]
+    assert native_rsx_fp_ucode_hash64(prefix, 64u32) == n64
+    let n1 = native_rsx_fp_ucode_hash64(buf, 1u32)
+    let prefix1 = buf[0u64..1u64]
+    assert native_rsx_fp_ucode_hash64(prefix1, 1u32) == n1
+
+    // Empty input is valid and domain-separated from zero bytes.
+    let empty: [u8; 0] = []
+    let empty_h = native_rsx_fp_ucode_hash64(empty, 0u32)
+    assert empty_h != 0u64
+    assert empty_h == native_rsx_fp_ucode_hash64(buf, 0u32)
+    let zeros: [u8; 16] = [0u8; 16]
+    assert native_rsx_fp_ucode_hash64(zeros, 16u32) != empty_h
+}
+
+test "shader_cache_hash_fast native_rsx_fp_ucode_hash64 single-bit sensitivity and OOB rejection" {
+    let base: [u8; 64] = [0u8; 64]
+    schf_fill_pattern(mut base, 9u8)
+    let h0 = native_rsx_fp_ucode_hash64(base, 64u32)
+
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let m: [u8; 64] = [0u8; 64]
+        let k: u64 = 0u64
+        while k < 64u64 {
+            m[k] = base[k]
+            k += 1u64
+        }
+        m[i] = m[i] ^ 0x01u8
+        assert native_rsx_fp_ucode_hash64(m, 64u32) != h0
+        i += 1u64
+    }
+
+    // Prefix-only hashing ignores bytes beyond byte_len.
+    let a: [u8; 64] = [0u8; 64]
+    let b: [u8; 64] = [0u8; 64]
+    schf_fill_pattern(mut a, 5u8)
+    schf_fill_pattern(mut b, 5u8)
+    b[63] = b[63] ^ 0xFFu8
+    assert native_rsx_fp_ucode_hash64(a, 63u32) == native_rsx_fp_ucode_hash64(b, 63u32)
+    assert native_rsx_fp_ucode_hash64(a, 64u32) != native_rsx_fp_ucode_hash64(b, 64u32)
+
+    // Out-of-bounds length is rejected with 0.
+    assert native_rsx_fp_ucode_hash64(base, 65u32) == 0u64
+    let empty: [u8; 0] = []
+    assert native_rsx_fp_ucode_hash64(empty, 1u32) == 0u64
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: Portable SIMD microcode equality
+// ----------------------------------------------------------------------------
+
+test "shader_cache_hash_fast native_rsx_ucode_eq_simd sizes, tails and bounds" {
+    let a: [u8; 256] = [0u8; 256]
+    let b: [u8; 256] = [0u8; 256]
+    schf_fill_pattern(mut a, 17u8)
+    schf_fill_pattern(mut b, 17u8)
+
+    let sizes: [u32; 12] = [
+        0u32, 1u32, 15u32, 16u32, 17u32, 31u32,
+        32u32, 63u32, 64u32, 65u32, 128u32, 256u32,
+    ]
+    let s: u64 = 0u64
+    while s < sizes.len() {
+        let n = sizes[s]
+        assert native_rsx_ucode_eq_simd(a, b, n) == 1i32
+        // A mismatch just past byte_len is ignored.
+        if n < 256u32 {
+            b[n.to_u64()] = b[n.to_u64()] ^ 0x5Au8
+            assert native_rsx_ucode_eq_simd(a, b, n) == 1i32
+            assert native_rsx_ucode_eq_simd(a, b, 256u32) == 0i32
+            b[n.to_u64()] = b[n.to_u64()] ^ 0x5Au8
+        }
+        s += 1u64
+    }
+    assert native_rsx_ucode_eq_simd(a, b, 256u32) == 1i32
+
+    // OOB: either slice shorter than byte_len is rejected with -1.
+    assert native_rsx_ucode_eq_simd(a, b, 257u32) == -1i32
+    let short: [u8; 16] = [0u8; 16]
+    let long: [u8; 32] = [0u8; 32]
+    assert native_rsx_ucode_eq_simd(short, long, 16u32) == 1i32
+    assert native_rsx_ucode_eq_simd(short, long, 17u32) == -1i32
+    assert native_rsx_ucode_eq_simd(long, short, 17u32) == -1i32
+    let empty: [u8; 0] = []
+    assert native_rsx_ucode_eq_simd(empty, empty, 0u32) == 1i32
+    assert native_rsx_ucode_eq_simd(empty, long, 1u32) == -1i32
+    assert native_rsx_ucode_eq_simd(long, empty, 1u32) == -1i32
+}
+
+test "shader_cache_hash_fast native_rsx_ucode_eq_simd single-bit mismatch at every offset" {
+    let a: [u8; 256] = [0u8; 256]
+    let b: [u8; 256] = [0u8; 256]
+    schf_fill_pattern(mut a, 23u8)
+    schf_fill_pattern(mut b, 23u8)
+
+    // Includes exact vector multiples and scalar tails.
+    let sizes: [u32; 7] = [1u32, 15u32, 16u32, 65u32, 91u32, 256u32, 77u32]
+    assert native_rsx_ucode_eq_simd(a, b, 256u32) == 1i32
+    let s: u64 = 0u64
+    while s < sizes.len() {
+        let n = sizes[s]
+        assert native_rsx_ucode_eq_simd(a, b, n) == 1i32
+        let i: u64 = 0u64
+        while i < n.to_u64() {
+            let orig = b[i]
+            b[i] = orig ^ 0x01u8
+            assert native_rsx_ucode_eq_simd(a, b, n) == 0i32
+            b[i] = orig ^ 0x80u8
+            assert native_rsx_ucode_eq_simd(a, b, n) == 0i32
+            b[i] = orig
+            i += 1u64
+        }
+        assert native_rsx_ucode_eq_simd(a, b, n) == 1i32
+        s += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: Single-pass FP length scan + hash
+// ----------------------------------------------------------------------------
+
+test "shader_cache_hash_fast native_rsx_fp_scan_len_and_hash detects half-word swapped FP_END bit" {
+    let buf: [u8; 64] = [0u8; 64]
+    schf_fill_pattern(mut buf, 31u8)
+    let out: [u64; 2] = [0xDEADBEEFu64, 0x12345678u64]
+
+    // Host word 0 bit 0 set (0x00000001) => guest BE word 0x00010000.
+    schf_put_fp_instr(mut buf, 0u64, 1u32, 0u32, 0u32, 0u32)
+    let len1 = native_rsx_fp_scan_len_and_hash(buf, 64u32, mut out)
+    assert len1 == 16i32
+    assert out[0] == native_rsx_fp_ucode_hash64(buf, 16u32)
+    assert out[0] != native_rsx_fp_ucode_hash64(buf, 64u32)
+    assert out[1] == 0x12345678u64
+
+    // Host word 0 bit 16 set (0x00010000) is NOT FP_END: after the 16-bit
+    // half-word swap it lands on guest bit 0 instead of guest bit 16.
+    let buf2: [u8; 64] = [0u8; 64]
+    schf_fill_pattern(mut buf2, 33u8)
+    schf_put_fp_instr(mut buf2, 0u64, 0x00010000u32, 0u32, 0u32, 0u32)
+    schf_put_fp_instr(mut buf2, 16u64, 1u32, 0u32, 0u32, 0u32)
+    let out2: [u64; 1] = [0u64]
+    let len2 = native_rsx_fp_scan_len_and_hash(buf2, 64u32, mut out2)
+    assert len2 == 32i32
+    assert out2[0] == native_rsx_fp_ucode_hash64(buf2, 32u32)
+
+    // END together with other host word 0 bits still terminates. Source words
+    // keep low two bits != 2 so no inline constant slot is consumed.
+    let buf3: [u8; 32] = [0u8; 32]
+    schf_put_fp_instr(mut buf3, 0u64, 0x3F800001u32, 0x11111111u32, 0x22222220u32, 0x33333333u32)
+    let out3: [u64; 1] = [0u64]
+    assert native_rsx_fp_scan_len_and_hash(buf3, 32u32, mut out3) == 16i32
+    assert out3[0] == native_rsx_fp_ucode_hash64(buf3, 16u32)
+
+    // No END bit anywhere => failure with zeroed hash output.
+    let buf4: [u8; 32] = [0u8; 32]
+    schf_fill_pattern(mut buf4, 41u8)
+    // Clear the END bit on both guest words (host word 0 bit 0).
+    let w0a = std.u32.swap_bytes(std.bytes.load_u32_be(buf4, 0u64)) & 0xFFFFFFFEu32
+    let w0b = std.u32.swap_bytes(std.bytes.load_u32_be(buf4, 16u64)) & 0xFFFFFFFEu32
+    schf_put_fp_instr(mut buf4, 0u64, w0a, 0u32, 0u32, 0u32)
+    schf_put_fp_instr(mut buf4, 16u64, w0b, 0u32, 0u32, 0u32)
+    let out4: [u64; 1] = [0xCAFEBABEu64]
+    assert native_rsx_fp_scan_len_and_hash(buf4, 32u32, mut out4) == 0i32
+    assert out4[0] == 0u64
+}
+
+test "shader_cache_hash_fast native_rsx_fp_scan_len_and_hash skips inline constant slots" {
+    // Instruction 0 uses a CONST source in w1, followed by a 16-byte constant
+    // slot, then instruction 1 is END.
+    let variants: [u64; 3] = [0u64, 1u64, 2u64]
+    let v: u64 = 0u64
+    while v < 3u64 {
+        let buf: [u8; 48] = [0u8; 48]
+        schf_fill_pattern(mut buf, 43u8)
+        let w1 = if variants[v] == 0u64 { 2u32 } else { 0u32 }
+        let w2 = if variants[v] == 1u64 { 2u32 } else { 0u32 }
+        let w3 = if variants[v] == 2u64 { 2u32 } else { 0u32 }
+        schf_put_fp_instr(mut buf, 0u64, 0u32, w1, w2, w3)
+        // Constant slot at bytes 16..32 keeps the pattern bytes.
+        schf_put_fp_instr(mut buf, 32u64, 1u32, 0u32, 0u32, 0u32)
+        let out: [u64; 1] = [0u64]
+        let len = native_rsx_fp_scan_len_and_hash(buf, 48u32, mut out)
+        assert len == 48i32
+        assert out[0] == native_rsx_fp_ucode_hash64(buf, 48u32)
+        v += 1u64
+    }
+
+    // Non-CONST register types (0, 1, 3) do not consume a constant slot.
+    let non_const: [u32; 4] = [0u32, 1u32, 3u32, 0xFFFFFFFDu32]
+    let nc: u64 = 0u64
+    while nc < 4u64 {
+        let buf: [u8; 48] = [0u8; 48]
+        schf_fill_pattern(mut buf, 47u8)
+        schf_put_fp_instr(mut buf, 0u64, 0u32, non_const[nc], 0u32, 0u32)
+        schf_put_fp_instr(mut buf, 16u64, 1u32, 0u32, 0u32, 0u32)
+        let out: [u64; 1] = [0u64]
+        assert native_rsx_fp_scan_len_and_hash(buf, 48u32, mut out) == 32i32
+        assert out[0] == native_rsx_fp_ucode_hash64(buf, 32u32)
+        nc += 1u64
+    }
+
+    // Const high bits set, low two bits still 2 => still CONST.
+    let buf_hi: [u8; 48] = [0u8; 48]
+    schf_fill_pattern(mut buf_hi, 49u8)
+    schf_put_fp_instr(mut buf_hi, 0u64, 0u32, 0xFFFFFFFEu32, 0u32, 0u32)
+    schf_put_fp_instr(mut buf_hi, 32u64, 1u32, 0u32, 0u32, 0u32)
+    let out_hi: [u64; 1] = [0u64]
+    assert native_rsx_fp_scan_len_and_hash(buf_hi, 48u32, mut out_hi) == 48i32
+    assert out_hi[0] == native_rsx_fp_ucode_hash64(buf_hi, 48u32)
+
+    // Multiple consecutive const instructions: instr0 + const + instr1 + const
+    // + END instr2 = 80 bytes.
+    let buf_multi: [u8; 80] = [0u8; 80]
+    schf_fill_pattern(mut buf_multi, 53u8)
+    schf_put_fp_instr(mut buf_multi, 0u64, 0u32, 2u32, 0u32, 0u32)
+    schf_put_fp_instr(mut buf_multi, 32u64, 0u32, 0u32, 2u32, 0u32)
+    schf_put_fp_instr(mut buf_multi, 64u64, 1u32, 0u32, 0u32, 0u32)
+    let out_multi: [u64; 1] = [0u64]
+    assert native_rsx_fp_scan_len_and_hash(buf_multi, 80u32, mut out_multi) == 80i32
+    assert out_multi[0] == native_rsx_fp_ucode_hash64(buf_multi, 80u32)
+
+    // Truncated const slot: END on the instruction still reports just that
+    // instruction; a non-END instruction with no room for its const slot fails.
+    let buf_trunc: [u8; 16] = [0u8; 16]
+    schf_put_fp_instr(mut buf_trunc, 0u64, 1u32, 2u32, 0u32, 0u32)
+    let out_trunc: [u64; 1] = [0u64]
+    assert native_rsx_fp_scan_len_and_hash(buf_trunc, 16u32, mut out_trunc) == 16i32
+    assert out_trunc[0] == native_rsx_fp_ucode_hash64(buf_trunc, 16u32)
+
+    let buf_trunc2: [u8; 16] = [0u8; 16]
+    schf_put_fp_instr(mut buf_trunc2, 0u64, 0u32, 2u32, 0u32, 0u32)
+    let out_trunc2: [u64; 1] = [0xAAAAu64]
+    assert native_rsx_fp_scan_len_and_hash(buf_trunc2, 16u32, mut out_trunc2) == 0i32
+    assert out_trunc2[0] == 0u64
+}
+
+test "shader_cache_hash_fast native_rsx_fp_scan_len_and_hash bounds, truncation and output checks" {
+    let buf: [u8; 48] = [0u8; 48]
+    schf_fill_pattern(mut buf, 59u8)
+    schf_put_fp_instr(mut buf, 0u64, 0u32, 2u32, 0u32, 0u32)
+    schf_put_fp_instr(mut buf, 32u64, 1u32, 0u32, 0u32, 0u32)
+
+    // max_bytes past the slice end is rejected and leaves out_hash untouched.
+    let out_oob: [u64; 1] = [0x1111222233334444u64]
+    assert native_rsx_fp_scan_len_and_hash(buf, 49u32, mut out_oob) == -1i32
+    assert out_oob[0] == 0x1111222233334444u64
+
+    // Empty output slice cannot receive the hash.
+    let empty_out: [u64; 0] = []
+    assert native_rsx_fp_scan_len_and_hash(buf, 48u32, mut empty_out) == -1i32
+
+    // Scan capped before the END instruction finds no terminator.
+    let out_short: [u64; 1] = [0x5555u64]
+    assert native_rsx_fp_scan_len_and_hash(buf, 32u32, mut out_short) == 0i32
+    assert out_short[0] == 0u64
+    let out_short2: [u64; 1] = [0x6666u64]
+    assert native_rsx_fp_scan_len_and_hash(buf, 47u32, mut out_short2) == 0i32
+    assert out_short2[0] == 0u64
+
+    // max_bytes = 0 and sub-instruction caps are safe no-END scans.
+    let out_zero: [u64; 1] = [0x7777u64]
+    assert native_rsx_fp_scan_len_and_hash(buf, 0u32, mut out_zero) == 0i32
+    assert out_zero[0] == 0u64
+    let out_15: [u64; 1] = [0x8888u64]
+    assert native_rsx_fp_scan_len_and_hash(buf, 15u32, mut out_15) == 0i32
+    assert out_15[0] == 0u64
+
+    // Valid cap with trailing bytes beyond max_bytes hashes only the program.
+    let out_ok: [u64; 2] = [0u64, 0x9999u64]
+    assert native_rsx_fp_scan_len_and_hash(buf, 48u32, mut out_ok) == 48i32
+    assert out_ok[0] == native_rsx_fp_ucode_hash64(buf, 48u32)
+    assert out_ok[1] == 0x9999u64
+
+    // Empty microcode with max_bytes 0 fails cleanly with zeroed hash.
+    let empty_ucode: [u8; 0] = []
+    let out_empty: [u64; 1] = [0xAAAAu64]
+    assert native_rsx_fp_scan_len_and_hash(empty_ucode, 0u32, mut out_empty) == 0i32
+    assert out_empty[0] == 0u64
+    let out_empty_oob: [u64; 1] = [0xBBBBu64]
+    assert native_rsx_fp_scan_len_and_hash(empty_ucode, 1u32, mut out_empty_oob) == -1i32
+    assert out_empty_oob[0] == 0xBBBBu64
+
+    // A 1-instruction END program capped at 16 or 24 bytes scans identically.
+    let one: [u8; 32] = [0u8; 32]
+    schf_put_fp_instr(mut one, 0u64, 1u32, 0u32, 0u32, 0u32)
+    let out_16: [u64; 1] = [0u64]
+    let out_24: [u64; 1] = [0u64]
+    assert native_rsx_fp_scan_len_and_hash(one, 16u32, mut out_16) == 16i32
+    assert native_rsx_fp_scan_len_and_hash(one, 24u32, mut out_24) == 16i32
+    assert out_16[0] == out_24[0]
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: PSO key hash
+// ----------------------------------------------------------------------------
+
+test "shader_cache_hash_fast native_rsx_pso_key_hash64 sizes, tails and bounds" {
+    let words: [u32; 64] = [0u32; 64]
+    schf_fill_words(mut words, 7u32)
+
+    let counts: [u32; 14] = [
+        0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 7u32,
+        8u32, 9u32, 15u32, 16u32, 31u32, 32u32, 64u32,
+    ]
+    let prev: u64 = 0u64
+    let c: u64 = 0u64
+    while c < counts.len() {
+        let n = counts[c]
+        let h = native_rsx_pso_key_hash64(words, n)
+        assert h != 0u64
+        assert h == native_rsx_pso_key_hash64(words, n)
+        if c > 0u64 {
+            assert h != prev
+        }
+        prev = h
+        c += 1u64
+    }
+
+    // Prefix capacity does not affect the hash.
+    let h8 = native_rsx_pso_key_hash64(words, 8u32)
+    let prefix8 = words[0u64..8u64]
+    assert native_rsx_pso_key_hash64(prefix8, 8u32) == h8
+    let h1 = native_rsx_pso_key_hash64(words, 1u32)
+    let prefix1 = words[0u64..1u64]
+    assert native_rsx_pso_key_hash64(prefix1, 1u32) == h1
+
+    // Word order matters.
+    let k1: [u32; 4] = [1u32, 2u32, 3u32, 4u32]
+    let k2: [u32; 4] = [2u32, 1u32, 3u32, 4u32]
+    let k3: [u32; 4] = [1u32, 2u32, 4u32, 3u32]
+    let k4: [u32; 4] = [1u32, 2u32, 3u32, 5u32]
+    let hk1 = native_rsx_pso_key_hash64(k1, 4u32)
+    assert hk1 != native_rsx_pso_key_hash64(k2, 4u32)
+    assert hk1 != native_rsx_pso_key_hash64(k3, 4u32)
+    assert hk1 != native_rsx_pso_key_hash64(k4, 4u32)
+    assert hk1 != native_rsx_pso_key_hash64(k1, 3u32)
+
+    // PSO empty-key hash is domain-separated from the ucode empty hash.
+    let empty_words: [u32; 0] = []
+    let empty_pso = native_rsx_pso_key_hash64(empty_words, 0u32)
+    assert empty_pso != 0u64
+    assert empty_pso == native_rsx_pso_key_hash64(words, 0u32)
+    let empty_ucode: [u8; 0] = []
+    assert empty_pso != native_rsx_fp_ucode_hash64(empty_ucode, 0u32)
+
+    // OOB counts are rejected with 0.
+    assert native_rsx_pso_key_hash64(words, 65u32) == 0u64
+    assert native_rsx_pso_key_hash64(empty_words, 1u32) == 0u64
+}
+
+test "shader_cache_hash_fast native_rsx_pso_key_hash64 collision resistance across single-bit flips" {
+    let base: [u32; 4] = [0x12345678u32, 0x9ABCDEF0u32, 0x0F1E2D3Cu32, 0x4B5A6978u32]
+    let base_h = native_rsx_pso_key_hash64(base, 4u32)
+    let hashes: [u64; 129] = [0u64; 129]
+    hashes[0] = base_h
+    let idx: u64 = 1u64
+    let w: u64 = 0u64
+    while w < 4u64 {
+        let bit: u32 = 0u32
+        while bit < 32u32 {
+            let key: [u32; 4] = [0u32; 4]
+            let k: u64 = 0u64
+            while k < 4u64 {
+                key[k] = base[k]
+                k += 1u64
+            }
+            key[w] = key[w] ^ (1u32 << bit)
+            hashes[idx] = native_rsx_pso_key_hash64(key, 4u32)
+            idx += 1u64
+            bit += 1u32
+        }
+        w += 1u64
+    }
+
+    // Every single-bit variant and the base must produce a distinct hash.
+    let i: u64 = 0u64
+    while i < 129u64 {
+        assert hashes[i] != 0u64
+        let j: u64 = i + 1u64
+        while j < 129u64 {
+            assert hashes[i] != hashes[j]
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    // Distinct sequential keys in one word also hash uniquely.
+    let keys: [u64; 64] = [0u64; 64]
+    let n: u32 = 0u32
+    while n < 64u32 {
+        let key: [u32; 8] = [0u32; 8]
+        schf_fill_words(mut key, 11u32)
+        key[3] = n
+        keys[n.to_u64()] = native_rsx_pso_key_hash64(key, 8u32)
+        n += 1u32
+    }
+    let a: u64 = 0u64
+    while a < 64u64 {
+        let b: u64 = a + 1u64
+        while b < 64u64 {
+            assert keys[a] != keys[b]
+            b += 1u64
+        }
+        a += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Deterministic cross-platform known vectors
+// ----------------------------------------------------------------------------
+
+test "shader_cache_hash_fast known deterministic vectors" {
+    let buf: [u8; 64] = [0u8; 64]
+    schf_fill_pattern(mut buf, 3u8)
+    assert native_rsx_fp_ucode_hash64(buf, 64u32) == 5152283643482922249u64
+
+    let scan_buf: [u8; 48] = [0u8; 48]
+    schf_fill_pattern(mut scan_buf, 43u8)
+    schf_put_fp_instr(mut scan_buf, 0u64, 0u32, 2u32, 0u32, 0u32)
+    schf_put_fp_instr(mut scan_buf, 32u64, 1u32, 0u32, 0u32, 0u32)
+    let out: [u64; 1] = [0u64]
+    assert native_rsx_fp_scan_len_and_hash(scan_buf, 48u32, mut out) == 48i32
+    assert out[0] == 16978096858168885649u64
+
+    let words: [u32; 8] = [0u32; 8]
+    schf_fill_words(mut words, 7u32)
+    assert native_rsx_pso_key_hash64(words, 8u32) == 17624931722133801587u64
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "shader_cache_hash_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let buf: [u8; 48] = [0u8; 48]
+    schf_fill_pattern(mut buf, 67u8)
+    schf_put_fp_instr(mut buf, 0u64, 0u32, 2u32, 0u32, 0u32)
+    schf_put_fp_instr(mut buf, 32u64, 1u32, 0u32, 0u32, 0u32)
+
+    let h = schf_zero_alloc_ucode_hash(buf, 48u32)
+    assert h != 0u64
+    assert schf_zero_alloc_eq(buf, buf, 48u32) == 1i32
+    let flipped: [u8; 48] = [0u8; 48]
+    let i: u64 = 0u64
+    while i < 48u64 {
+        flipped[i] = buf[i]
+        i += 1u64
+    }
+    flipped[47] = flipped[47] ^ 0x10u8
+    assert schf_zero_alloc_eq(buf, flipped, 48u32) == 0i32
+
+    let out: [u64; 1] = [0u64]
+    let len = schf_zero_alloc_scan(buf, 48u32, mut out)
+    assert len == 48i32
+    assert out[0] == h
+
+    let words: [u32; 16] = [0u32; 16]
+    schf_fill_words(mut words, 71u32)
+    let ph = schf_zero_alloc_pso_hash(words, 16u32)
+    assert ph != 0u64
+    assert ph == native_rsx_pso_key_hash64(words, 16u32)
+}

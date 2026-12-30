@@ -1,0 +1,328 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX shader-microcode & pipeline-state-key hashing/dedup kernels
+//
+// Hardware-agnostic, zero-allocation implementations using only portable
+// std.bytes / std.simd operations:
+//   - 4-lane Wyhash-style 64-bit hash over RSX FP microcode
+//   - Portable u8x16 byte-equality check for shader snapshot verification
+//   - Single-pass RSX FP microcode length scan + hash to the END instruction
+//   - 4-lane 64-bit hash over PSO key word arrays
+//
+// RSX FP guest microcode is big-endian with a 16-bit half-word swap:
+//   host_word = (be_word << 16) | (be_word >> 16)
+// FP_END is host word 0 bit 0, i.e. big-endian word 0 bit 16:
+//   ((be0 >> 16) & 1) != 0
+// An inline constant slot follows an instruction whose source register type is
+// CONST (host source word low 2 bits == 2, i.e. big-endian word bits 17..16).
+// ============================================================================
+
+priv const RSX_WY_K0: u64 = 0xA0761D6478BD642Fu64
+priv const RSX_WY_K1: u64 = 0xE7037ED1A0B428DBu64
+priv const RSX_WY_K2: u64 = 0x8EBC6AF09C88C6E3u64
+priv const RSX_WY_K3: u64 = 0x589965CC75374CC3u64
+priv const RSX_WY_K4: u64 = 0x1D8E4E27C47D124Fu64
+
+priv const RSX_UCODE_SEED0: u64 = 0x243F6A8885A308D3u64
+priv const RSX_UCODE_SEED1: u64 = 0x13198A2E03707344u64
+priv const RSX_UCODE_SEED2: u64 = 0xA4093822299F31D0u64
+priv const RSX_UCODE_SEED3: u64 = 0x082EFA98EC4E6C89u64
+
+priv const RSX_PSO_SEED0: u64 = 0x452821E638D01377u64
+priv const RSX_PSO_SEED1: u64 = 0xBE5466CF34E90C6Cu64
+priv const RSX_PSO_SEED2: u64 = 0xC0AC29B7C97C50DDu64
+priv const RSX_PSO_SEED3: u64 = 0x3F84D5B5B5470917u64
+
+priv const RSX_UCODE_DOMAIN: u64 = 0x52535855434F4445u64
+priv const RSX_PSO_DOMAIN: u64 = 0x50534F4B45594831u64
+
+// ----------------------------------------------------------------------------
+// Wyhash-style 128-bit folded multiply mix and Murmur3-64 final avalanche.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn rsx_wymix(a: u64, b: u64) -> u64 {
+    a.wrapping_mul(b) ^ std.u64.mul_hi(a, b)
+}
+
+@inline
+@overflow(wrap)
+priv fn rsx_avalanche(v: u64) -> u64 {
+    let x = v ^ (v >> 33u64)
+    let y = x.wrapping_mul(0xFF51AFD7ED558CCDu64)
+    let z = y ^ (y >> 33u64)
+    let w = z.wrapping_mul(0xC4CEB9FE1A85EC53u64)
+    w ^ (w >> 33u64)
+}
+
+// ----------------------------------------------------------------------------
+// Streaming 4-lane hash state.
+//
+// Each 16-byte microcode instruction (two u64 words) is absorbed in pairs so
+// two instructions fill all four lanes exactly like a 32-byte unrolled chunk.
+// An odd trailing 16-byte block updates lanes 0 and 1 at finish time. The
+// standalone hash and the single-pass FP scanner share this state, so their
+// hashes are identical for every complete program length.
+// ----------------------------------------------------------------------------
+@derive(Copy)
+priv struct RsxHashState {
+    pub s0: u64 = RSX_UCODE_SEED0
+    pub s1: u64 = RSX_UCODE_SEED1
+    pub s2: u64 = RSX_UCODE_SEED2
+    pub s3: u64 = RSX_UCODE_SEED3
+    pub pending_lo: u64 = 0u64
+    pub pending_hi: u64 = 0u64
+    pub has_pending: bool = false
+    pub total_bytes: u64 = 0u64
+}
+
+@inline
+@overflow(wrap)
+priv fn rsx_hash_absorb16(mut st: RsxHashState, bytes: [u8], at: u64) {
+    let lo = std.bytes.load_u64_le(bytes, at)
+    let hi = std.bytes.load_u64_le(bytes, at + 8u64)
+    if st.has_pending {
+        st.s0 = rsx_wymix(st.s0 ^ st.pending_lo, RSX_WY_K0)
+        st.s1 = rsx_wymix(st.s1 ^ st.pending_hi, RSX_WY_K1)
+        st.s2 = rsx_wymix(st.s2 ^ lo, RSX_WY_K2)
+        st.s3 = rsx_wymix(st.s3 ^ hi, RSX_WY_K3)
+        st.has_pending = false
+    } else {
+        st.pending_lo = lo
+        st.pending_hi = hi
+        st.has_pending = true
+    }
+    st.total_bytes += 16u64
+}
+
+@inline
+@overflow(wrap)
+priv fn rsx_hash_absorb8(mut st: RsxHashState, bytes: [u8], at: u64) {
+    let w = std.bytes.load_u64_le(bytes, at)
+    st.s2 = rsx_wymix(st.s2 ^ w, RSX_WY_K2)
+    st.total_bytes += 8u64
+}
+
+@inline
+@overflow(wrap)
+priv fn rsx_load_tail_le(bytes: [u8], at: u64, rem: u64) -> u64 {
+    let v: u64 = 0u64
+    let k: u64 = 0u64
+    while k < rem {
+        v |= bytes[at + k].to_u64() << (k * 8u64)
+        k += 1u64
+    }
+    v
+}
+
+@inline
+@overflow(wrap)
+priv fn rsx_hash_absorb_tail(mut st: RsxHashState, bytes: [u8], at: u64, rem: u64) {
+    let tail = rsx_load_tail_le(bytes, at, rem)
+    st.s3 = rsx_wymix(st.s3 ^ tail, RSX_WY_K3 ^ rem)
+    st.total_bytes += rem
+}
+
+@inline
+@overflow(wrap)
+priv fn rsx_hash_finish(st: RsxHashState) -> u64 {
+    let s0 = if st.has_pending {
+        rsx_wymix(st.s0 ^ st.pending_lo, RSX_WY_K0)
+    } else {
+        st.s0
+    }
+    let s1 = if st.has_pending {
+        rsx_wymix(st.s1 ^ st.pending_hi, RSX_WY_K1)
+    } else {
+        st.s1
+    }
+    let len = st.total_bytes
+    let a = rsx_wymix(s0 ^ len.wrapping_mul(RSX_WY_K0), RSX_WY_K4)
+    let b = rsx_wymix(s1 ^ len.wrapping_mul(RSX_WY_K1), RSX_WY_K2)
+    let c = rsx_wymix(st.s2 ^ len.wrapping_mul(RSX_WY_K2), RSX_WY_K3)
+    let d = rsx_wymix(st.s3 ^ len.wrapping_mul(RSX_WY_K3), RSX_WY_K0)
+    let folded = (a ^ std.u64.rotate_left(b, 17u64)) ^
+        (std.u64.rotate_left(c, 34u64) ^ std.u64.rotate_left(d, 51u64))
+    rsx_avalanche(rsx_wymix(folded ^ RSX_UCODE_DOMAIN, len ^ RSX_WY_K4))
+}
+
+// ----------------------------------------------------------------------------
+// Hash an RSX fragment-program microcode buffer of `byte_len` bytes.
+//
+// The loop absorbs 32-byte chunks (two 16-byte instructions) across four
+// independent u64 lanes, followed by 16-byte, 8-byte and scalar byte tails.
+// Returns 0 when `byte_len` exceeds the slice capacity.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_fp_ucode_hash64(ucode: [u8], byte_len: u32) -> u64 {
+    let n = byte_len.to_u64()
+    if n > ucode.len() {
+        return 0u64
+    }
+    let st = RsxHashState {}
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        rsx_hash_absorb16(mut st, ucode, i)
+        i += 16u64
+    }
+    if i + 8u64 <= n {
+        rsx_hash_absorb8(mut st, ucode, i)
+        i += 8u64
+    }
+    if i < n {
+        let rem = n - i
+        rsx_hash_absorb_tail(mut st, ucode, i, rem)
+        i = n
+    }
+    rsx_hash_finish(st)
+}
+
+// ----------------------------------------------------------------------------
+// Portable SIMD byte equality for RSX FP/VP microcode snapshot verification.
+//
+// Compares 64-byte chunks (four unrolled u8x16 vectors), then 16-byte vectors,
+// then a scalar tail. Returns 1 when equal, 0 on mismatch, -1 on OOB.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_ucode_eq_simd(a: [u8], b: [u8], byte_len: u32) -> i32 {
+    let n = byte_len.to_u64()
+    if n > a.len() || n > b.len() {
+        return -1i32
+    }
+    let zero = std.simd.u8x16.splat(0u8)
+    let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let d0 = std.simd.u8x16.load(a, i) ^ std.simd.u8x16.load(b, i)
+        let d1 = std.simd.u8x16.load(a, i + 16u64) ^ std.simd.u8x16.load(b, i + 16u64)
+        let d2 = std.simd.u8x16.load(a, i + 32u64) ^ std.simd.u8x16.load(b, i + 32u64)
+        let d3 = std.simd.u8x16.load(a, i + 48u64) ^ std.simd.u8x16.load(b, i + 48u64)
+        let diff = (d0 | d1) | (d2 | d3)
+        if std.simd.boolx16.bitmask(diff != zero) != 0u32 {
+            return 0i32
+        }
+        i += 64u64
+    }
+    while i + 16u64 <= n {
+        let d = std.simd.u8x16.load(a, i) ^ std.simd.u8x16.load(b, i)
+        if std.simd.boolx16.bitmask(d != zero) != 0u32 {
+            return 0i32
+        }
+        i += 16u64
+    }
+    while i < n {
+        if a[i] != b[i] {
+            return 0i32
+        }
+        i += 1u64
+    }
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Scan big-endian RSX FP microcode until FP_END while hashing in one pass.
+//
+// Walks 16-byte instructions, skipping an inline constant slot when any source
+// register type is CONST (matching fp_program_size / fp_decode_program). Stops
+// at the first instruction whose host word 0 bit 0 is set. Writes the hash of
+// all consumed bytes to `out_hash[0]` and returns the exact byte length.
+//
+// Returns -1 on invalid output storage or `max_bytes` past the slice end, and
+// 0 when no complete END-terminated instruction fits within `max_bytes`.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_fp_scan_len_and_hash(
+    ucode: [u8],
+    max_bytes: u32,
+    mut out_hash: [u64],
+) -> i32 {
+    if out_hash.len() == 0u64 {
+        return -1i32
+    }
+    let limit = max_bytes.to_u64()
+    if limit > ucode.len() {
+        return -1i32
+    }
+    let st = RsxHashState {}
+    let off: u64 = 0u64
+    while off + 16u64 <= limit {
+        let be0 = std.bytes.load_u32_be(ucode, off)
+        let be1 = std.bytes.load_u32_be(ucode, off + 4u64)
+        let be2 = std.bytes.load_u32_be(ucode, off + 8u64)
+        let be3 = std.bytes.load_u32_be(ucode, off + 12u64)
+        rsx_hash_absorb16(mut st, ucode, off)
+        off += 16u64
+
+        // Source register type: host word low 2 bits == 2, which is bits
+        // 17..16 of the big-endian guest word.
+        let has_const = ((be1 >> 16u32) & 3u32) == 2u32 ||
+            ((be2 >> 16u32) & 3u32) == 2u32 ||
+            ((be3 >> 16u32) & 3u32) == 2u32
+        if has_const && off + 16u64 <= limit {
+            rsx_hash_absorb16(mut st, ucode, off)
+            off += 16u64
+        }
+
+        // FP_END: host word 0 bit 0 == big-endian word 0 bit 16.
+        if ((be0 >> 16u32) & 1u32) != 0u32 {
+            out_hash[0] = rsx_hash_finish(st)
+            return off.to_i32()
+        }
+    }
+    out_hash[0] = 0u64
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// Hash a pipeline-state-object (PSO) key word array for GPU-agnostic pipeline
+// cache lookups. Four words are absorbed per iteration into four independent
+// 64-bit lanes, followed by a 0..3 word tail. Returns 0 when `count` exceeds
+// the slice capacity.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pso_key_hash64(words: [u32], count: u32) -> u64 {
+    let n = count.to_u64()
+    if n > words.len() {
+        return 0u64
+    }
+    let s0 = RSX_PSO_SEED0
+    let s1 = RSX_PSO_SEED1
+    let s2 = RSX_PSO_SEED2
+    let s3 = RSX_PSO_SEED3
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        s0 = rsx_wymix(s0 ^ words[i].to_u64(), RSX_WY_K0)
+        s1 = rsx_wymix(s1 ^ words[i + 1u64].to_u64(), RSX_WY_K1)
+        s2 = rsx_wymix(s2 ^ words[i + 2u64].to_u64(), RSX_WY_K2)
+        s3 = rsx_wymix(s3 ^ words[i + 3u64].to_u64(), RSX_WY_K3)
+        i += 4u64
+    }
+    if i < n {
+        s0 = rsx_wymix(s0 ^ words[i].to_u64(), RSX_WY_K4)
+        i += 1u64
+    }
+    if i < n {
+        s1 = rsx_wymix(s1 ^ words[i].to_u64(), RSX_WY_K0)
+        i += 1u64
+    }
+    if i < n {
+        s2 = rsx_wymix(s2 ^ words[i].to_u64(), RSX_WY_K1)
+        i += 1u64
+    }
+    let len_mix = n.wrapping_mul(RSX_WY_K4) ^ RSX_PSO_DOMAIN
+    let a = rsx_wymix(s0 ^ len_mix, RSX_WY_K2)
+    let b = rsx_wymix(s1 ^ len_mix, RSX_WY_K3)
+    let c = rsx_wymix(s2 ^ len_mix, RSX_WY_K0)
+    let d = rsx_wymix(s3 ^ len_mix, RSX_WY_K1)
+    let folded = (a ^ std.u64.rotate_left(b, 17u64)) ^
+        (std.u64.rotate_left(c, 34u64) ^ std.u64.rotate_left(d, 51u64))
+    rsx_avalanche(rsx_wymix(folded, RSX_PSO_DOMAIN ^ n))
+}

@@ -1,0 +1,1153 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Portable Blood rewrite of PPU func_000B0ED0 (renderer draw-list batch
+// builder / 3-slot list builder).  Source: infamous-recomp/ppu_native_hot.h
+// (ppu_native_000B0ED0, lines 6617-7078, 0.58% PPU main thread).
+//
+// The lifted function is an orchestrator around a handful of external game
+// callees.  This file ports every pure-memory and algorithmic part 1:1
+// bit-exact over a flat guest-memory byte slice (`vm`):
+//
+//   1. Lazy slot creation / refcounted assignment at ctx_obj:
+//        G    = be32(ctx_obj)
+//        slot = G + 0x8A0
+//        S    = be32(slot)
+//      When S == 0 the lifted slow path allocates 0x78 bytes, constructs the
+//      object, bumps the new object's refcount at +0, decrements the old
+//      slot target's refcount at +0, optionally destroys the old object, and
+//      stores the new pointer into the slot.
+//
+//   2. Weight accumulation over the 0x50-byte entry list at ctx_obj+0x380:
+//        count = (i32)be32(ctx_obj + 0x384)
+//        base  = be32(ctx_obj + 0x380)
+//        weights[120] = 0
+//        for i in 0..max(count, 0):
+//            delta = be32(base + i*0x50 + 0x18)
+//            idx   = be32(base + i*0x50 + 0x34)
+//            acc  += delta                       (u32 wrap)
+//            weights[idx] += delta               (u32 wrap)
+//
+//   3. Contribution formula (used twice):
+//        if flag_byte != 0: 8
+//        else:
+//            num = (weight << 3) & 0xFFFFFFF8
+//            den = acc + 0x40                    (u32 wrap)
+//            q   = signed_div(num as i32, den as i32)  (0 on den==0 or
+//                                                       INT32_MIN / -1)
+//            result = q + 1                      (u32 wrap)
+//
+//   4. Outer/inner batch append loop:
+//      For each slot index i in 0..119, lookup results decide whether the
+//      slot is active; an entry pointer P drives a flag test at P+0x1FC /
+//      P+0x2C0 and an optional virtual call + post call.  The contribution
+//      count r22 = contribution(weights[i], acc, P+0x88) gates an inner loop
+//      that appends r22 entries to the 0x50-byte list at ctx_obj+0x380:
+//        E = base + count*0x50               (u32 wrap)
+//        count += 1
+//        E+0x00 = r22        E+0x04 = k       E+0x10 = 0
+//        E+0x30 = r5_0       E+0x34 = i       E+0x38 = 0
+//        E+0x40 = u16 0      E+0x44 = 0       E+0x48 = 0xFFFFFFFF
+//      After the fill boundary, 12 bytes from the stack temp C are copied to
+//      E+0x40..E+0x4B and the emit virtual method is invoked with
+//      (G, acc+0x40, 0, ~count_before_reserve, 0, 0).
+//
+// External callee boundaries are factored out as explicit return codes from
+// `native_ppu_000b0ed0_step`.  All arguments for the pending call are placed
+// in the state slice (ARG3..ARG10 + ARG4_HI/ARG5_HI + CALL_CTR/CALL_TOC), and
+// the caller writes the callee's return value into ST_RET0 before resuming.
+// Every guest range is validated before any read/write; OOB or malformed
+// state returns an explicit negative code.  Zero heap allocations.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Public status / boundary return codes
+// ----------------------------------------------------------------------------
+pub const B0ED0_OK: i32 = 0i32
+pub const B0ED0_ERR_OOB: i32 = -1i32
+pub const B0ED0_ERR_BAD_INDEX: i32 = -2i32
+pub const B0ED0_ERR_BAD_STATE: i32 = -3i32
+
+// `native_ppu_000b0ed0_slot_commit` result when the old slot target's
+// refcount dropped below zero: the caller must invoke func_002CF468(old)
+// followed by func_003621E0(old), then store new_ptr into the slot.
+pub const B0ED0_NEED_DESTROY_OLD: i32 = 1i32
+
+pub const B0ED0_CALL_ALLOC: i32 = 1i32
+pub const B0ED0_CALL_CTOR: i32 = 2i32
+pub const B0ED0_CALL_DESTROY_A: i32 = 3i32
+pub const B0ED0_CALL_DESTROY_B: i32 = 4i32
+pub const B0ED0_CALL_INIT_B: i32 = 5i32
+pub const B0ED0_CALL_FILL_A: i32 = 6i32
+pub const B0ED0_CALL_LOOKUP_ACTIVE: i32 = 7i32
+pub const B0ED0_CALL_LOOKUP_ENTRY: i32 = 8i32
+pub const B0ED0_CALL_RESERVE_ALL: i32 = 9i32
+pub const B0ED0_CALL_RESET: i32 = 10i32
+pub const B0ED0_CALL_ENTRY_VIRTUAL: i32 = 11i32
+pub const B0ED0_CALL_ENTRY_POST: i32 = 12i32
+pub const B0ED0_CALL_RESERVE_ONE: i32 = 13i32
+pub const B0ED0_CALL_FILL_C: i32 = 14i32
+pub const B0ED0_CALL_EMIT: i32 = 15i32
+
+// ----------------------------------------------------------------------------
+// State slice layout (u32 words, `B0ED0_STATE_WORDS` words total)
+// ----------------------------------------------------------------------------
+pub const B0ED0_STATE_WORDS: u64 = 38u64
+
+pub const B0ED0_ST_PHASE: u64 = 0u64
+pub const B0ED0_ST_STACK: u64 = 1u64       // r1 frame base (0x350 bytes)
+pub const B0ED0_ST_TOC: u64 = 2u64         // r2 TOC pointer
+pub const B0ED0_ST_CTX_OBJ: u64 = 3u64     // r3_0 object pointer
+pub const B0ED0_ST_R5: u64 = 4u64          // r5 parameter (low 32)
+pub const B0ED0_ST_R5_HI: u64 = 5u64       // sign extension of r5
+pub const B0ED0_ST_SLOT: u64 = 6u64        // G + 0x8A0 slot address
+pub const B0ED0_ST_S: u64 = 7u64           // sub-object S
+pub const B0ED0_ST_G: u64 = 8u64           // be32(ctx_obj)
+pub const B0ED0_ST_R30: u64 = 9u64         // be32(toc - 0x7E98)
+pub const B0ED0_ST_M: u64 = 10u64          // be32(r30 - 0x7FB0)
+pub const B0ED0_ST_ACC: u64 = 11u64        // accumulated delta sum
+pub const B0ED0_ST_TOTAL: u64 = 12u64      // loop-2 contribution total
+pub const B0ED0_ST_I: u64 = 13u64          // loop index 0..119
+pub const B0ED0_ST_P: u64 = 14u64          // lookup entry pointer
+pub const B0ED0_ST_R19: u64 = 15u64        // post-call result (or 0)
+pub const B0ED0_ST_R22: u64 = 16u64        // outer contribution count
+pub const B0ED0_ST_K: u64 = 17u64          // inner loop counter
+pub const B0ED0_ST_E: u64 = 18u64          // new entry address
+pub const B0ED0_ST_COUNT_OLD: u64 = 19u64  // list count before reserve
+pub const B0ED0_ST_NEW_PTR: u64 = 20u64    // allocated object pointer
+pub const B0ED0_ST_CTOR_ARG: u64 = 21u64   // constructor argument
+pub const B0ED0_ST_OLD_PTR: u64 = 22u64    // old slot target to destroy
+pub const B0ED0_ST_ARG3: u64 = 23u64
+pub const B0ED0_ST_ARG4: u64 = 24u64
+pub const B0ED0_ST_ARG5: u64 = 25u64
+pub const B0ED0_ST_ARG6: u64 = 26u64
+pub const B0ED0_ST_ARG7: u64 = 27u64
+pub const B0ED0_ST_ARG8: u64 = 28u64
+pub const B0ED0_ST_ARG9: u64 = 29u64
+pub const B0ED0_ST_ARG10: u64 = 30u64
+pub const B0ED0_ST_ARG4_HI: u64 = 31u64
+pub const B0ED0_ST_ARG5_HI: u64 = 32u64
+pub const B0ED0_ST_CALL_CTR: u64 = 33u64
+pub const B0ED0_ST_CALL_TOC: u64 = 34u64
+pub const B0ED0_ST_RET0: u64 = 35u64
+pub const B0ED0_ST_C: u64 = 36u64
+pub const B0ED0_ST_A0: u64 = 37u64
+
+// ----------------------------------------------------------------------------
+// Stack frame offsets used by the lifted function (frame base = r1)
+// ----------------------------------------------------------------------------
+priv const B0ED0_FRAME_SIZE: u32 = 0x350u32
+priv const B0ED0_STACK_A: u32 = 0x80u32      // struct filled by func_000FB058
+priv const B0ED0_STACK_B: u32 = 0x88u32      // struct filled by func_002CFDB8
+priv const B0ED0_STACK_C: u32 = 0x98u32      // 12-byte temp filled by func_00298A50
+priv const B0ED0_STACK_W: u32 = 0xA8u32      // weights[120]
+priv const B0ED0_STACK_ACC: u32 = 0x290u32
+priv const B0ED0_STACK_R5: u32 = 0x294u32
+priv const B0ED0_STACK_M: u32 = 0x298u32
+priv const B0ED0_STACK_S: u32 = 0x2A0u32
+priv const B0ED0_STACK_CTX80: u32 = 0x2A8u32
+priv const B0ED0_STACK_C_PTR: u32 = 0x2B0u32
+priv const B0ED0_STACK_SPILL: u32 = 0x70u32
+
+priv const B0ED0_WEIGHTS_BYTES: u32 = 0x1E0u32
+priv const B0ED0_WEIGHT_SLOTS: u32 = 120u32
+priv const B0ED0_ENTRY_STRIDE: u32 = 0x50u32
+priv const B0ED0_LIST_OFF: u32 = 0x380u32
+
+// ----------------------------------------------------------------------------
+// Internal phases
+// ----------------------------------------------------------------------------
+priv const B0ED0_PH_ENTRY: u32 = 0u32
+priv const B0ED0_PH_AFTER_ALLOC: u32 = 1u32
+priv const B0ED0_PH_AFTER_CTOR: u32 = 2u32
+priv const B0ED0_PH_AFTER_DESTROY_A: u32 = 3u32
+priv const B0ED0_PH_AFTER_DESTROY_B: u32 = 4u32
+priv const B0ED0_PH_MAIN_INIT: u32 = 5u32
+priv const B0ED0_PH_AFTER_INIT_B: u32 = 6u32
+priv const B0ED0_PH_AFTER_FILL_A: u32 = 7u32
+priv const B0ED0_PH_AFTER_ACC: u32 = 8u32
+priv const B0ED0_PH_LOOP2_ACTIVE: u32 = 9u32
+priv const B0ED0_PH_LOOP2_AFTER_ACTIVE: u32 = 10u32
+priv const B0ED0_PH_LOOP2_AFTER_ENTRY: u32 = 11u32
+priv const B0ED0_PH_AFTER_LOOP2: u32 = 12u32
+priv const B0ED0_PH_AFTER_RESERVE_ALL: u32 = 13u32
+priv const B0ED0_PH_AFTER_RESET: u32 = 14u32
+priv const B0ED0_PH_OUTER_ACTIVE: u32 = 15u32
+priv const B0ED0_PH_OUTER_AFTER_ACTIVE: u32 = 16u32
+priv const B0ED0_PH_OUTER_AFTER_ENTRY: u32 = 17u32
+priv const B0ED0_PH_OUTER_AFTER_VIRTUAL: u32 = 18u32
+priv const B0ED0_PH_OUTER_AFTER_POST: u32 = 19u32
+priv const B0ED0_PH_OUTER_COMMON: u32 = 20u32
+priv const B0ED0_PH_INNER_RESERVE: u32 = 21u32
+priv const B0ED0_PH_INNER_AFTER_RESERVE: u32 = 22u32
+priv const B0ED0_PH_INNER_AFTER_FILL_C: u32 = 23u32
+priv const B0ED0_PH_INNER_AFTER_EMIT: u32 = 24u32
+
+// ----------------------------------------------------------------------------
+// Small big-endian guest-memory helpers
+// ----------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn b0ed0_range_ok(vm: [u8], ea: u32, len: u32) -> bool {
+    ea.to_u64() + len.to_u64() <= vm.len()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn b0ed0_load32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn b0ed0_store32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn b0ed0_store16(mut vm: [u8], ea: u32, value: u16) {
+    std.bytes.store_u16_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn b0ed0_store64(mut vm: [u8], ea: u32, value: u64) {
+    b0ed0_store32(mut vm, ea, (value >> 32u64).to_u32())
+    b0ed0_store32(mut vm, ea.wrapping_add(4u32), value.to_u32())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn b0ed0_load64(vm: [u8], ea: u32) -> u64 {
+    (b0ed0_load32(vm, ea).to_u64() << 32u64)
+        | b0ed0_load32(vm, ea.wrapping_add(4u32)).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn b0ed0_sign_hi(value: u32) -> u32 {
+    if value.to_i32() < 0i32 { 0xFFFFFFFFu32 } else { 0u32 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn b0ed0_sdiv_i32(num: i32, den: i32) -> i32 {
+    if den == 0i32 { return 0i32 }
+    if num == -2147483648i32 && den == -1i32 { return 0i32 }
+    num / den
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn b0ed0_zero_weights(mut vm: [u8], weights_ea: u32) {
+    let zero16 = std.simd.u8x16.splat(0u8)
+    let off = weights_ea.to_u64()
+    let i: u64 = 0u64
+    while i < 30u64 {
+        std.simd.u8x16.store(zero16, mut vm, off + i * 16u64)
+        i += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn b0ed0_clear_args(mut state: [u32]) {
+    state[B0ED0_ST_ARG3] = 0u32
+    state[B0ED0_ST_ARG4] = 0u32
+    state[B0ED0_ST_ARG5] = 0u32
+    state[B0ED0_ST_ARG6] = 0u32
+    state[B0ED0_ST_ARG7] = 0u32
+    state[B0ED0_ST_ARG8] = 0u32
+    state[B0ED0_ST_ARG9] = 0u32
+    state[B0ED0_ST_ARG10] = 0u32
+    state[B0ED0_ST_ARG4_HI] = 0u32
+    state[B0ED0_ST_ARG5_HI] = 0u32
+    state[B0ED0_ST_CALL_CTR] = 0u32
+    state[B0ED0_ST_CALL_TOC] = 0u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: pure weight accumulation loop (0xB0FD0..0xB100C)
+//
+// `weights_ea` points at the 120-entry big-endian u32 weight table (the
+// lifted stack array at r1+0xA8).  The table is zeroed even when the list
+// count is <= 0.  All entry ranges and indices are validated before any
+// mutation, so OOB / index >= 120 returns an error without touching vm.
+//
+// Returns (status, acc).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_000b0ed0_accumulate_weights(
+    mut vm: [u8],
+    obj_ea: u32,
+    weights_ea: u32,
+) -> (i32, u32) {
+    if !b0ed0_range_ok(vm, weights_ea, B0ED0_WEIGHTS_BYTES) {
+        return (B0ED0_ERR_OOB, 0u32)
+    }
+    let list_ea = obj_ea.wrapping_add(B0ED0_LIST_OFF)
+    if !b0ed0_range_ok(vm, list_ea, 8u32) {
+        return (B0ED0_ERR_OOB, 0u32)
+    }
+
+    let base = b0ed0_load32(vm, list_ea)
+    let count_raw = b0ed0_load32(vm, list_ea.wrapping_add(4u32))
+    if count_raw.to_i32() <= 0i32 {
+        b0ed0_zero_weights(mut vm, weights_ea)
+        return (B0ED0_OK, 0u32)
+    }
+
+    let count = count_raw.to_u64()
+    let last_end = base.to_u64() + (count - 1u64) * 0x50u64 + 0x38u64
+    if last_end > vm.len() {
+        return (B0ED0_ERR_OOB, 0u32)
+    }
+
+    // Prevalidate every weight index so bad input leaves weights untouched.
+    let p: u64 = 0u64
+    while p < count {
+        let entry_base = base.to_u64() + p * 0x50u64
+        let index = std.bytes.load_u32_be(vm, entry_base + 0x34u64)
+        if index >= B0ED0_WEIGHT_SLOTS {
+            return (B0ED0_ERR_BAD_INDEX, 0u32)
+        }
+        p += 1u64
+    }
+
+    b0ed0_zero_weights(mut vm, weights_ea)
+
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < count {
+        let entry_base = base.to_u64() + i * 0x50u64
+        let delta = std.bytes.load_u32_be(vm, entry_base + 0x18u64)
+        let index = std.bytes.load_u32_be(vm, entry_base + 0x34u64)
+        acc = acc.wrapping_add(delta)
+        let w_off = weights_ea.to_u64() + (index << 2u32).to_u64()
+        let weight = std.bytes.load_u32_be(vm, w_off)
+        std.bytes.store_u32_be_slice(mut vm, w_off, weight.wrapping_add(delta))
+        i += 1u64
+    }
+
+    (B0ED0_OK, acc)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: exact contribution formula (0xB107C..0xB10A4 / 0xB11AC)
+//
+// Returns 8 when `flag_byte != 0`; otherwise performs the lifted signed
+// 32-bit division with the PPC zero/overflow guard and returns quotient + 1.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_000b0ed0_contribution(
+    weight: u32,
+    acc: u32,
+    flag_byte: u8,
+) -> u32 {
+    if flag_byte != 0u8 {
+        return 8u32
+    }
+    let num = (weight << 3u32) & 0xFFFFFFF8u32
+    let den = acc.wrapping_add(0x40u32)
+    let q = b0ed0_sdiv_i32(num.to_i32(), den.to_i32())
+    q.to_u32().wrapping_add(1u32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: outer contribution gate (0xB11AC..0xB11E0)
+//
+// Returns (enter_inner_loop, r22).  When flag_byte != 0 r22 = 8 and the inner
+// loop always runs; otherwise r22 = contribution(...) and the inner loop is
+// skipped unless (i32)r22 > 0.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_000b0ed0_outer_count(
+    weight: u32,
+    acc: u32,
+    flag_byte: u8,
+) -> (bool, u32) {
+    if flag_byte != 0u8 {
+        return (true, 8u32)
+    }
+    let r22 = native_ppu_000b0ed0_contribution(weight, acc, 0u8)
+    (r22.to_i32() > 0i32, r22)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: pure loop-2 contribution summation (0xB1048..0xB10B4)
+//
+// Given the external lookup results for the 120 slots (`active[i]` from
+// func_00259D80 and `flags[i]` = byte at entry+0x88 from func_00259D50), sums
+// the contributions with u32 wrap exactly like the lifted loop.
+// Returns (status, total).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_000b0ed0_sum_contributions(
+    vm: [u8],
+    weights_ea: u32,
+    acc: u32,
+    active: [u8],
+    flags: [u8],
+) -> (i32, u32) {
+    if !b0ed0_range_ok(vm, weights_ea, B0ED0_WEIGHTS_BYTES) {
+        return (B0ED0_ERR_OOB, 0u32)
+    }
+    if active.len() < B0ED0_WEIGHT_SLOTS.to_u64()
+        || flags.len() < B0ED0_WEIGHT_SLOTS.to_u64() {
+        return (B0ED0_ERR_OOB, 0u32)
+    }
+
+    let total: u32 = 0u32
+    let i: u64 = 0u64
+    while i < B0ED0_WEIGHT_SLOTS.to_u64() {
+        if active[i] != 0u8 {
+            let weight = std.bytes.load_u32_be(vm, weights_ea.to_u64() + i * 4u64)
+            let contrib = native_ppu_000b0ed0_contribution(weight, acc, flags[i])
+            total = total.wrapping_add(contrib)
+        }
+        i += 1u64
+    }
+    (B0ED0_OK, total)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 5: pure append-entry field initialisation (0xB1210..0xB1268)
+//
+// Reads the current list count/base from `list_ea`, computes the new entry
+// E = base + count*0x50 (u32 wrap), increments the list count, and writes the
+// exact pre-fill fields.  Returns (status, entry_ea).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_000b0ed0_append_entry_init(
+    mut vm: [u8],
+    list_ea: u32,
+    r22: u32,
+    k: u32,
+    i: u32,
+    r5_0: u32,
+) -> (i32, u32) {
+    if !b0ed0_range_ok(vm, list_ea, 8u32) {
+        return (B0ED0_ERR_OOB, 0u32)
+    }
+    let base = b0ed0_load32(vm, list_ea)
+    let count = b0ed0_load32(vm, list_ea.wrapping_add(4u32))
+    let e_ea = base.wrapping_add(count.wrapping_mul(B0ED0_ENTRY_STRIDE))
+    if !b0ed0_range_ok(vm, e_ea, B0ED0_ENTRY_STRIDE) {
+        return (B0ED0_ERR_OOB, 0u32)
+    }
+
+    b0ed0_store32(mut vm, list_ea.wrapping_add(4u32), count.wrapping_add(1u32))
+    b0ed0_store16(mut vm, e_ea.wrapping_add(0x40u32), 0u16)
+    b0ed0_store32(mut vm, e_ea.wrapping_add(0x48u32), 0xFFFFFFFFu32)
+    b0ed0_store32(mut vm, e_ea.wrapping_add(0x04u32), k)
+    b0ed0_store32(mut vm, e_ea.wrapping_add(0x30u32), r5_0)
+    b0ed0_store32(mut vm, e_ea.wrapping_add(0x44u32), 0u32)
+    b0ed0_store32(mut vm, e_ea, r22)
+    b0ed0_store32(mut vm, e_ea.wrapping_add(0x10u32), 0u32)
+    b0ed0_store32(mut vm, e_ea.wrapping_add(0x34u32), i)
+    b0ed0_store32(mut vm, e_ea.wrapping_add(0x38u32), 0u32)
+
+    (B0ED0_OK, e_ea)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 6: pure append-entry finish copy (0xB12A0..0xB12BC)
+//
+// Copies the 12 bytes filled by func_00298A50 at `temp_ea` into
+// entry+0x40 (8 bytes) and entry+0x48 (4 bytes).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_000b0ed0_append_entry_finish(
+    mut vm: [u8],
+    entry_ea: u32,
+    temp_ea: u32,
+) -> i32 {
+    if !b0ed0_range_ok(vm, entry_ea, B0ED0_ENTRY_STRIDE)
+        || !b0ed0_range_ok(vm, temp_ea, 12u32) {
+        return B0ED0_ERR_OOB
+    }
+    let w0 = b0ed0_load32(vm, temp_ea)
+    let w1 = b0ed0_load32(vm, temp_ea.wrapping_add(4u32))
+    let w2 = b0ed0_load32(vm, temp_ea.wrapping_add(8u32))
+    b0ed0_store32(mut vm, entry_ea.wrapping_add(0x40u32), w0)
+    b0ed0_store32(mut vm, entry_ea.wrapping_add(0x44u32), w1)
+    b0ed0_store32(mut vm, entry_ea.wrapping_add(0x48u32), w2)
+    B0ED0_OK
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 7: lazy slot refcount assignment (0xB1364..0xB13CC pure part)
+//
+// - if (i32)new_ptr >= 0: increment be32(new_ptr)
+// - old = be32(slot_ea)
+// - if old == 0: store slot = new_ptr, return (OK, 0)
+// - decrement be32(old); if (i32)new_rc < 0 return (NEED_DESTROY_OLD, old)
+//   WITHOUT storing the slot (caller runs the two destroy callees first)
+// - otherwise store slot = new_ptr, return (OK, 0)
+// All addresses are validated before mutation.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_000b0ed0_slot_commit(
+    mut vm: [u8],
+    slot_ea: u32,
+    new_ptr: u32,
+) -> (i32, u32) {
+    if !b0ed0_range_ok(vm, slot_ea, 4u32) {
+        return (B0ED0_ERR_OOB, 0u32)
+    }
+    let new_signed = new_ptr.to_i32()
+    if new_signed >= 0i32 && !b0ed0_range_ok(vm, new_ptr, 4u32) {
+        return (B0ED0_ERR_OOB, 0u32)
+    }
+    let old = b0ed0_load32(vm, slot_ea)
+    if old != 0u32 && !b0ed0_range_ok(vm, old, 4u32) {
+        return (B0ED0_ERR_OOB, 0u32)
+    }
+
+    if new_signed >= 0i32 {
+        let new_rc = b0ed0_load32(vm, new_ptr)
+        b0ed0_store32(mut vm, new_ptr, new_rc.wrapping_add(1u32))
+    }
+    if old == 0u32 {
+        b0ed0_store32(mut vm, slot_ea, new_ptr)
+        return (B0ED0_OK, 0u32)
+    }
+    let old_rc = b0ed0_load32(vm, old)
+    let next_rc = old_rc.wrapping_sub(1u32)
+    b0ed0_store32(mut vm, old, next_rc)
+    if next_rc.to_i32() < 0i32 {
+        return (B0ED0_NEED_DESTROY_OLD, old)
+    }
+    b0ed0_store32(mut vm, slot_ea, new_ptr)
+    (B0ED0_OK, 0u32)
+}
+
+// ----------------------------------------------------------------------------
+// State machine driver
+// ----------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_000b0ed0_init(
+    mut state: [u32],
+    stack_ea: u32,
+    ctx_obj_ea: u32,
+    toc_ea: u32,
+    r5_0: u32,
+) -> i32 {
+    if state.len() < B0ED0_STATE_WORDS {
+        return B0ED0_ERR_BAD_STATE
+    }
+    let i: u64 = 0u64
+    while i < B0ED0_STATE_WORDS {
+        state[i] = 0u32
+        i += 1u64
+    }
+    state[B0ED0_ST_PHASE] = B0ED0_PH_ENTRY
+    state[B0ED0_ST_STACK] = stack_ea
+    state[B0ED0_ST_CTX_OBJ] = ctx_obj_ea
+    state[B0ED0_ST_TOC] = toc_ea
+    state[B0ED0_ST_R5] = r5_0
+    state[B0ED0_ST_R5_HI] = b0ed0_sign_hi(r5_0)
+    B0ED0_OK
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_000b0ed0_start(
+    mut vm: [u8],
+    mut state: [u32],
+    stack_ea: u32,
+    ctx_obj_ea: u32,
+    toc_ea: u32,
+    r5_0: u32,
+) -> i32 {
+    let rc = native_ppu_000b0ed0_init(
+        mut state,
+        stack_ea,
+        ctx_obj_ea,
+        toc_ea,
+        r5_0,
+    )
+    if rc != B0ED0_OK {
+        return rc
+    }
+    native_ppu_000b0ed0_step(mut vm, mut state)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_000b0ed0_resume(
+    mut vm: [u8],
+    mut state: [u32],
+    ret0: u32,
+) -> i32 {
+    if state.len() < B0ED0_STATE_WORDS {
+        return B0ED0_ERR_BAD_STATE
+    }
+    state[B0ED0_ST_RET0] = ret0
+    native_ppu_000b0ed0_step(mut vm, mut state)
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_000b0ed0_step(
+    mut vm: [u8],
+    mut state: [u32],
+) -> i32 {
+    if state.len() < B0ED0_STATE_WORDS {
+        return B0ED0_ERR_BAD_STATE
+    }
+    let stack_ea = state[B0ED0_ST_STACK]
+    if !b0ed0_range_ok(vm, stack_ea, B0ED0_FRAME_SIZE) {
+        return B0ED0_ERR_OOB
+    }
+
+    while true {
+        let phase = state[B0ED0_ST_PHASE]
+        match phase {
+            B0ED0_PH_ENTRY => {
+                let ctx_ea = state[B0ED0_ST_CTX_OBJ]
+                let toc_ea = state[B0ED0_ST_TOC]
+                b0ed0_store32(mut vm, stack_ea.wrapping_add(B0ED0_STACK_R5), state[B0ED0_ST_R5])
+                if !b0ed0_range_ok(vm, ctx_ea, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let r30_ea = toc_ea.wrapping_sub(0x7E98u32)
+                if !b0ed0_range_ok(vm, r30_ea, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let g = b0ed0_load32(vm, ctx_ea)
+                state[B0ED0_ST_G] = g
+                let slot = g.wrapping_add(0x8A0u32)
+                state[B0ED0_ST_SLOT] = slot
+                if !b0ed0_range_ok(vm, slot, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let r30 = b0ed0_load32(vm, r30_ea)
+                state[B0ED0_ST_R30] = r30
+                let s = b0ed0_load32(vm, slot)
+                state[B0ED0_ST_S] = s
+                if s != 0u32 {
+                    state[B0ED0_ST_PHASE] = B0ED0_PH_MAIN_INIT
+                    continue
+                }
+                b0ed0_clear_args(mut state)
+                state[B0ED0_ST_ARG3] = 0x78u32
+                state[B0ED0_ST_PHASE] = B0ED0_PH_AFTER_ALLOC
+                return B0ED0_CALL_ALLOC
+            }
+
+            B0ED0_PH_AFTER_ALLOC => {
+                let new_ptr = state[B0ED0_ST_RET0]
+                state[B0ED0_ST_NEW_PTR] = new_ptr
+                let r30 = state[B0ED0_ST_R30]
+                let r9_ea = r30.wrapping_sub(0x7FB4u32)
+                if !b0ed0_range_ok(vm, r9_ea, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let r9 = b0ed0_load32(vm, r9_ea)
+                if !b0ed0_range_ok(vm, r9, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let ctor_arg = b0ed0_load32(vm, r9)
+                state[B0ED0_ST_CTOR_ARG] = ctor_arg
+                b0ed0_clear_args(mut state)
+                state[B0ED0_ST_ARG3] = new_ptr
+                state[B0ED0_ST_ARG4] = ctor_arg
+                state[B0ED0_ST_PHASE] = B0ED0_PH_AFTER_CTOR
+                return B0ED0_CALL_CTOR
+            }
+
+            B0ED0_PH_AFTER_CTOR => {
+                let new_ptr = state[B0ED0_ST_NEW_PTR]
+                let slot = state[B0ED0_ST_SLOT]
+                let (rc, old_ptr) = native_ppu_000b0ed0_slot_commit(
+                    mut vm,
+                    slot,
+                    new_ptr,
+                )
+                if rc == B0ED0_ERR_OOB {
+                    return B0ED0_ERR_OOB
+                }
+                if rc == B0ED0_NEED_DESTROY_OLD {
+                    state[B0ED0_ST_OLD_PTR] = old_ptr
+                    b0ed0_clear_args(mut state)
+                    state[B0ED0_ST_ARG3] = old_ptr
+                    state[B0ED0_ST_PHASE] = B0ED0_PH_AFTER_DESTROY_A
+                    return B0ED0_CALL_DESTROY_A
+                }
+                state[B0ED0_ST_S] = new_ptr
+                state[B0ED0_ST_PHASE] = B0ED0_PH_MAIN_INIT
+                continue
+            }
+
+            B0ED0_PH_AFTER_DESTROY_A => {
+                let old_ptr = state[B0ED0_ST_OLD_PTR]
+                b0ed0_clear_args(mut state)
+                state[B0ED0_ST_ARG3] = old_ptr
+                state[B0ED0_ST_PHASE] = B0ED0_PH_AFTER_DESTROY_B
+                return B0ED0_CALL_DESTROY_B
+            }
+
+            B0ED0_PH_AFTER_DESTROY_B => {
+                let slot = state[B0ED0_ST_SLOT]
+                let new_ptr = state[B0ED0_ST_NEW_PTR]
+                if !b0ed0_range_ok(vm, slot, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                b0ed0_store32(mut vm, slot, new_ptr)
+                state[B0ED0_ST_S] = new_ptr
+                state[B0ED0_ST_PHASE] = B0ED0_PH_MAIN_INIT
+                continue
+            }
+
+            B0ED0_PH_MAIN_INIT => {
+                let s = state[B0ED0_ST_S]
+                b0ed0_store64(mut vm, stack_ea.wrapping_add(B0ED0_STACK_S), s.to_u64())
+                b0ed0_clear_args(mut state)
+                state[B0ED0_ST_ARG3] = stack_ea.wrapping_add(B0ED0_STACK_B)
+                state[B0ED0_ST_ARG4] = s
+                state[B0ED0_ST_PHASE] = B0ED0_PH_AFTER_INIT_B
+                return B0ED0_CALL_INIT_B
+            }
+
+            B0ED0_PH_AFTER_INIT_B => {
+                let ctx_ea = state[B0ED0_ST_CTX_OBJ]
+                b0ed0_clear_args(mut state)
+                state[B0ED0_ST_ARG3] = ctx_ea.wrapping_add(0x1B0u32)
+                state[B0ED0_ST_ARG4] = stack_ea.wrapping_add(B0ED0_STACK_A)
+                state[B0ED0_ST_PHASE] = B0ED0_PH_AFTER_FILL_A
+                return B0ED0_CALL_FILL_A
+            }
+
+            B0ED0_PH_AFTER_FILL_A => {
+                b0ed0_store32(mut vm, stack_ea.wrapping_add(B0ED0_STACK_ACC), 0u32)
+                let (rc, acc) = native_ppu_000b0ed0_accumulate_weights(
+                    mut vm,
+                    state[B0ED0_ST_CTX_OBJ],
+                    stack_ea.wrapping_add(B0ED0_STACK_W),
+                )
+                if rc != B0ED0_OK {
+                    return rc
+                }
+                state[B0ED0_ST_ACC] = acc
+                b0ed0_store32(mut vm, stack_ea.wrapping_add(B0ED0_STACK_ACC), acc)
+                state[B0ED0_ST_PHASE] = B0ED0_PH_AFTER_ACC
+                continue
+            }
+
+            B0ED0_PH_AFTER_ACC => {
+                let r30 = state[B0ED0_ST_R30]
+                let m_ea = r30.wrapping_sub(0x7FB0u32)
+                if !b0ed0_range_ok(vm, m_ea, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                state[B0ED0_ST_M] = b0ed0_load32(vm, m_ea)
+                let r5_ea = stack_ea.wrapping_add(B0ED0_STACK_R5)
+                if !b0ed0_range_ok(vm, r5_ea, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let r5 = b0ed0_load32(vm, r5_ea)
+                state[B0ED0_ST_R5] = r5
+                state[B0ED0_ST_R5_HI] = b0ed0_sign_hi(r5)
+                state[B0ED0_ST_TOTAL] = 0u32
+                state[B0ED0_ST_I] = 0u32
+                state[B0ED0_ST_PHASE] = B0ED0_PH_LOOP2_ACTIVE
+                continue
+            }
+
+            B0ED0_PH_LOOP2_ACTIVE => {
+                let i = state[B0ED0_ST_I]
+                if i >= B0ED0_WEIGHT_SLOTS {
+                    state[B0ED0_ST_PHASE] = B0ED0_PH_AFTER_LOOP2
+                    continue
+                }
+                b0ed0_clear_args(mut state)
+                state[B0ED0_ST_ARG3] = state[B0ED0_ST_M]
+                state[B0ED0_ST_ARG4] = i
+                state[B0ED0_ST_ARG5] = state[B0ED0_ST_R5]
+                state[B0ED0_ST_ARG5_HI] = state[B0ED0_ST_R5_HI]
+                state[B0ED0_ST_PHASE] = B0ED0_PH_LOOP2_AFTER_ACTIVE
+                return B0ED0_CALL_LOOKUP_ACTIVE
+            }
+
+            B0ED0_PH_LOOP2_AFTER_ACTIVE => {
+                let i = state[B0ED0_ST_I]
+                let active = state[B0ED0_ST_RET0] & 0xFFu32
+                if active == 0u32 {
+                    state[B0ED0_ST_I] = i.wrapping_add(1u32)
+                    state[B0ED0_ST_PHASE] = B0ED0_PH_LOOP2_ACTIVE
+                    continue
+                }
+                b0ed0_clear_args(mut state)
+                state[B0ED0_ST_ARG3] = state[B0ED0_ST_M]
+                state[B0ED0_ST_ARG4] = i
+                state[B0ED0_ST_ARG5] = state[B0ED0_ST_R5]
+                state[B0ED0_ST_ARG5_HI] = state[B0ED0_ST_R5_HI]
+                state[B0ED0_ST_PHASE] = B0ED0_PH_LOOP2_AFTER_ENTRY
+                return B0ED0_CALL_LOOKUP_ENTRY
+            }
+
+            B0ED0_PH_LOOP2_AFTER_ENTRY => {
+                let p = state[B0ED0_ST_RET0]
+                let flag_ea = p.wrapping_add(0x88u32)
+                if !b0ed0_range_ok(vm, flag_ea, 1u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let flag = vm[flag_ea.to_u64()]
+                let i = state[B0ED0_ST_I]
+                let w_ea = stack_ea
+                    .wrapping_add(B0ED0_STACK_W)
+                    .wrapping_add(i << 2u32)
+                if !b0ed0_range_ok(vm, w_ea, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let weight = b0ed0_load32(vm, w_ea)
+                let contrib = native_ppu_000b0ed0_contribution(
+                    weight,
+                    state[B0ED0_ST_ACC],
+                    flag,
+                )
+                state[B0ED0_ST_TOTAL] = state[B0ED0_ST_TOTAL].wrapping_add(contrib)
+                state[B0ED0_ST_I] = i.wrapping_add(1u32)
+                state[B0ED0_ST_PHASE] = B0ED0_PH_LOOP2_ACTIVE
+                continue
+            }
+
+            B0ED0_PH_AFTER_LOOP2 => {
+                let m = state[B0ED0_ST_M]
+                b0ed0_store64(mut vm, stack_ea.wrapping_add(B0ED0_STACK_M), m.to_u64())
+                let ctx_ea = state[B0ED0_ST_CTX_OBJ]
+                let total = state[B0ED0_ST_TOTAL]
+                b0ed0_clear_args(mut state)
+                state[B0ED0_ST_ARG3] = ctx_ea.wrapping_add(B0ED0_LIST_OFF)
+                state[B0ED0_ST_ARG4] = total
+                state[B0ED0_ST_ARG4_HI] = b0ed0_sign_hi(total)
+                state[B0ED0_ST_ARG5] = state[B0ED0_ST_R5]
+                state[B0ED0_ST_ARG5_HI] = state[B0ED0_ST_R5_HI]
+                state[B0ED0_ST_PHASE] = B0ED0_PH_AFTER_RESERVE_ALL
+                return B0ED0_CALL_RESERVE_ALL
+            }
+
+            B0ED0_PH_AFTER_RESERVE_ALL => {
+                let ctx_ea = state[B0ED0_ST_CTX_OBJ]
+                b0ed0_store32(
+                    mut vm,
+                    stack_ea.wrapping_add(B0ED0_STACK_CTX80),
+                    ctx_ea.wrapping_add(0x80u32),
+                )
+                b0ed0_store64(
+                    mut vm,
+                    stack_ea.wrapping_add(B0ED0_STACK_C_PTR),
+                    stack_ea.wrapping_add(B0ED0_STACK_C).to_u64(),
+                )
+                b0ed0_clear_args(mut state)
+                state[B0ED0_ST_ARG3] = ctx_ea.wrapping_add(B0ED0_LIST_OFF)
+                state[B0ED0_ST_PHASE] = B0ED0_PH_AFTER_RESET
+                return B0ED0_CALL_RESET
+            }
+
+            B0ED0_PH_AFTER_RESET => {
+                state[B0ED0_ST_I] = 0u32
+                state[B0ED0_ST_R19] = 0u32
+                state[B0ED0_ST_PHASE] = B0ED0_PH_OUTER_ACTIVE
+                continue
+            }
+
+            B0ED0_PH_OUTER_ACTIVE => {
+                let i = state[B0ED0_ST_I]
+                if i >= B0ED0_WEIGHT_SLOTS {
+                    return B0ED0_OK
+                }
+                let m_ea = stack_ea.wrapping_add(B0ED0_STACK_M).wrapping_add(4u32)
+                if !b0ed0_range_ok(vm, m_ea, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let m_outer = b0ed0_load32(vm, m_ea)
+                b0ed0_clear_args(mut state)
+                state[B0ED0_ST_ARG3] = m_outer
+                state[B0ED0_ST_ARG4] = i
+                state[B0ED0_ST_ARG5] = state[B0ED0_ST_R5]
+                state[B0ED0_ST_ARG5_HI] = state[B0ED0_ST_R5_HI]
+                state[B0ED0_ST_PHASE] = B0ED0_PH_OUTER_AFTER_ACTIVE
+                return B0ED0_CALL_LOOKUP_ACTIVE
+            }
+
+            B0ED0_PH_OUTER_AFTER_ACTIVE => {
+                let i = state[B0ED0_ST_I]
+                let active = state[B0ED0_ST_RET0] & 0xFFu32
+                if active == 0u32 {
+                    state[B0ED0_ST_I] = i.wrapping_add(1u32)
+                    state[B0ED0_ST_PHASE] = B0ED0_PH_OUTER_ACTIVE
+                    continue
+                }
+                let m_ea = stack_ea.wrapping_add(B0ED0_STACK_M).wrapping_add(4u32)
+                if !b0ed0_range_ok(vm, m_ea, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let m_outer = b0ed0_load32(vm, m_ea)
+                b0ed0_clear_args(mut state)
+                state[B0ED0_ST_ARG3] = m_outer
+                state[B0ED0_ST_ARG4] = i
+                state[B0ED0_ST_ARG5] = state[B0ED0_ST_R5]
+                state[B0ED0_ST_ARG5_HI] = state[B0ED0_ST_R5_HI]
+                state[B0ED0_ST_PHASE] = B0ED0_PH_OUTER_AFTER_ENTRY
+                return B0ED0_CALL_LOOKUP_ENTRY
+            }
+
+            B0ED0_PH_OUTER_AFTER_ENTRY => {
+                let p = state[B0ED0_ST_RET0]
+                state[B0ED0_ST_P] = p
+                let flag1_ea = p.wrapping_add(0x1FCu32)
+                if !b0ed0_range_ok(vm, flag1_ea, 1u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let flag1 = vm[flag1_ea.to_u64()]
+                if flag1 == 0u8 {
+                    let flag2_ea = p.wrapping_add(0x2C0u32)
+                    if !b0ed0_range_ok(vm, flag2_ea, 1u32) {
+                        return B0ED0_ERR_OOB
+                    }
+                    let flag2 = vm[flag2_ea.to_u64()]
+                    if flag2 == 0u8 {
+                        state[B0ED0_ST_R19] = 0u32
+                        state[B0ED0_ST_PHASE] = B0ED0_PH_OUTER_COMMON
+                        continue
+                    }
+                }
+                let ctx_ea = state[B0ED0_ST_CTX_OBJ]
+                if !b0ed0_range_ok(vm, p, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let q = b0ed0_load32(vm, p)
+                let q_14_ea = q.wrapping_add(0x14u32)
+                if !b0ed0_range_ok(vm, q_14_ea, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let v = b0ed0_load32(vm, q_14_ea)
+                if !b0ed0_range_ok(vm, v, 8u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let code = b0ed0_load32(vm, v)
+                let toc = b0ed0_load32(vm, v.wrapping_add(4u32))
+                if !b0ed0_range_ok(vm, ctx_ea, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let g_reload = b0ed0_load32(vm, ctx_ea)
+                b0ed0_clear_args(mut state)
+                state[B0ED0_ST_ARG3] = p
+                state[B0ED0_ST_ARG4] = g_reload
+                state[B0ED0_ST_CALL_CTR] = code
+                state[B0ED0_ST_CALL_TOC] = toc
+                state[B0ED0_ST_PHASE] = B0ED0_PH_OUTER_AFTER_VIRTUAL
+                return B0ED0_CALL_ENTRY_VIRTUAL
+            }
+
+            B0ED0_PH_OUTER_AFTER_VIRTUAL => {
+                let p = state[B0ED0_ST_P]
+                b0ed0_clear_args(mut state)
+                state[B0ED0_ST_ARG3] = p
+                state[B0ED0_ST_PHASE] = B0ED0_PH_OUTER_AFTER_POST
+                return B0ED0_CALL_ENTRY_POST
+            }
+
+            B0ED0_PH_OUTER_AFTER_POST => {
+                state[B0ED0_ST_R19] = state[B0ED0_ST_RET0]
+                state[B0ED0_ST_PHASE] = B0ED0_PH_OUTER_COMMON
+                continue
+            }
+
+            B0ED0_PH_OUTER_COMMON => {
+                let p = state[B0ED0_ST_P]
+                let i = state[B0ED0_ST_I]
+                let flag_ea = p.wrapping_add(0x88u32)
+                if !b0ed0_range_ok(vm, flag_ea, 1u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let flag = vm[flag_ea.to_u64()]
+                let r22: u32 = if flag != 0u8 {
+                    8u32
+                } else {
+                    let w_ea = stack_ea
+                        .wrapping_add(B0ED0_STACK_W)
+                        .wrapping_add(i << 2u32)
+                    if !b0ed0_range_ok(vm, w_ea, 4u32) {
+                        return B0ED0_ERR_OOB
+                    }
+                    let weight = b0ed0_load32(vm, w_ea)
+                    let contrib = native_ppu_000b0ed0_contribution(
+                        weight,
+                        state[B0ED0_ST_ACC],
+                        0u8,
+                    )
+                    if contrib.to_i32() <= 0i32 {
+                        state[B0ED0_ST_I] = i.wrapping_add(1u32)
+                        state[B0ED0_ST_PHASE] = B0ED0_PH_OUTER_ACTIVE
+                        continue
+                    }
+                    contrib
+                }
+                state[B0ED0_ST_R22] = r22
+                state[B0ED0_ST_K] = 0u32
+                state[B0ED0_ST_PHASE] = B0ED0_PH_INNER_RESERVE
+                continue
+            }
+
+            B0ED0_PH_INNER_RESERVE => {
+                let ctx_ea = state[B0ED0_ST_CTX_OBJ]
+                let list_ea = ctx_ea.wrapping_add(B0ED0_LIST_OFF)
+                if !b0ed0_range_ok(vm, list_ea, 8u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let count = b0ed0_load32(vm, list_ea.wrapping_add(4u32))
+                state[B0ED0_ST_COUNT_OLD] = count
+                let c_ptr_ea = stack_ea.wrapping_add(B0ED0_STACK_C_PTR).wrapping_add(4u32)
+                if !b0ed0_range_ok(vm, c_ptr_ea, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                state[B0ED0_ST_C] = b0ed0_load32(vm, c_ptr_ea)
+                b0ed0_clear_args(mut state)
+                state[B0ED0_ST_ARG3] = list_ea
+                state[B0ED0_ST_ARG4] = count.wrapping_add(1u32)
+                state[B0ED0_ST_ARG4_HI] = b0ed0_sign_hi(count.wrapping_add(1u32))
+                state[B0ED0_ST_ARG5] = state[B0ED0_ST_R5]
+                state[B0ED0_ST_ARG5_HI] = state[B0ED0_ST_R5_HI]
+                state[B0ED0_ST_PHASE] = B0ED0_PH_INNER_AFTER_RESERVE
+                return B0ED0_CALL_RESERVE_ONE
+            }
+
+            B0ED0_PH_INNER_AFTER_RESERVE => {
+                let ctx_ea = state[B0ED0_ST_CTX_OBJ]
+                let list_ea = ctx_ea.wrapping_add(B0ED0_LIST_OFF)
+                let r5_ea = stack_ea.wrapping_add(B0ED0_STACK_R5)
+                if !b0ed0_range_ok(vm, r5_ea, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let r5_for_entry = b0ed0_load32(vm, r5_ea)
+                let (rc, e_ea) = native_ppu_000b0ed0_append_entry_init(
+                    mut vm,
+                    list_ea,
+                    state[B0ED0_ST_R22],
+                    state[B0ED0_ST_K],
+                    state[B0ED0_ST_I],
+                    r5_for_entry,
+                )
+                if rc != B0ED0_OK {
+                    return rc
+                }
+                state[B0ED0_ST_E] = e_ea
+
+                let p = state[B0ED0_ST_P]
+                let p_1c_ea = p.wrapping_add(0x1Cu32)
+                if !b0ed0_range_ok(vm, p_1c_ea, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let p_1c = b0ed0_load32(vm, p_1c_ea)
+                let a0_ea = stack_ea.wrapping_add(B0ED0_STACK_A)
+                if !b0ed0_range_ok(vm, a0_ea, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let a0 = b0ed0_load32(vm, a0_ea)
+                let ctx80_ea = stack_ea.wrapping_add(B0ED0_STACK_CTX80)
+                if !b0ed0_range_ok(vm, ctx80_ea, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let ctx80 = b0ed0_load32(vm, ctx80_ea)
+                let s64 = b0ed0_load64(vm, stack_ea.wrapping_add(B0ED0_STACK_S))
+                b0ed0_store64(mut vm, stack_ea.wrapping_add(B0ED0_STACK_SPILL), s64)
+
+                b0ed0_clear_args(mut state)
+                state[B0ED0_ST_ARG3] = state[B0ED0_ST_C]
+                state[B0ED0_ST_ARG4] = ctx80
+                state[B0ED0_ST_ARG5] = p.wrapping_add(0x80u32)
+                state[B0ED0_ST_ARG6] = e_ea
+                state[B0ED0_ST_ARG7] = p_1c
+                state[B0ED0_ST_ARG8] = state[B0ED0_ST_R19]
+                state[B0ED0_ST_ARG9] = a0
+                state[B0ED0_ST_ARG10] = e_ea.wrapping_add(0x10u32)
+                state[B0ED0_ST_PHASE] = B0ED0_PH_INNER_AFTER_FILL_C
+                return B0ED0_CALL_FILL_C
+            }
+
+            B0ED0_PH_INNER_AFTER_FILL_C => {
+                let e_ea = state[B0ED0_ST_E]
+                let rc = native_ppu_000b0ed0_append_entry_finish(
+                    mut vm,
+                    e_ea,
+                    state[B0ED0_ST_C],
+                )
+                if rc != B0ED0_OK {
+                    return rc
+                }
+                let ctx_ea = state[B0ED0_ST_CTX_OBJ]
+                if !b0ed0_range_ok(vm, ctx_ea, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let g = b0ed0_load32(vm, ctx_ea)
+                if !b0ed0_range_ok(vm, g, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let vt = b0ed0_load32(vm, g)
+                let slot_ea = vt.wrapping_add(0x54u32)
+                if !b0ed0_range_ok(vm, slot_ea, 4u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let v = b0ed0_load32(vm, slot_ea)
+                if !b0ed0_range_ok(vm, v, 8u32) {
+                    return B0ED0_ERR_OOB
+                }
+                let code = b0ed0_load32(vm, v)
+                let toc = b0ed0_load32(vm, v.wrapping_add(4u32))
+                let count_old = state[B0ED0_ST_COUNT_OLD]
+                state[B0ED0_ST_K] = state[B0ED0_ST_K].wrapping_add(1u32)
+                b0ed0_clear_args(mut state)
+                state[B0ED0_ST_ARG3] = g
+                state[B0ED0_ST_ARG4] = state[B0ED0_ST_ACC].wrapping_add(0x40u32)
+                state[B0ED0_ST_ARG5] = 0u32
+                state[B0ED0_ST_ARG6] = count_old ^ 0xFFFFFFFFu32
+                state[B0ED0_ST_ARG7] = 0u32
+                state[B0ED0_ST_ARG8] = 0u32
+                state[B0ED0_ST_CALL_CTR] = code
+                state[B0ED0_ST_CALL_TOC] = toc
+                state[B0ED0_ST_PHASE] = B0ED0_PH_INNER_AFTER_EMIT
+                return B0ED0_CALL_EMIT
+            }
+
+            B0ED0_PH_INNER_AFTER_EMIT => {
+                let r22 = state[B0ED0_ST_R22]
+                let k = state[B0ED0_ST_K]
+                if r22.to_i32() > k.to_i32() {
+                    state[B0ED0_ST_PHASE] = B0ED0_PH_INNER_RESERVE
+                    continue
+                }
+                let i = state[B0ED0_ST_I]
+                if i == (B0ED0_WEIGHT_SLOTS - 1u32) {
+                    return B0ED0_OK
+                }
+                state[B0ED0_ST_I] = i.wrapping_add(1u32)
+                state[B0ED0_ST_PHASE] = B0ED0_PH_OUTER_ACTIVE
+                continue
+            }
+
+            _ => return B0ED0_ERR_BAD_STATE
+        }
+    }
+    B0ED0_ERR_BAD_STATE
+}

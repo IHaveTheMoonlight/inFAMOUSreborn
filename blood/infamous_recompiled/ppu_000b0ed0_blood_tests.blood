@@ -1,0 +1,1715 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, Branch, OOB & Zero-Alloc Tests for ppu_000b0ed0_blood.blood
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+priv fn z_accumulate_weights(
+    mut vm: [u8],
+    obj_ea: u32,
+    weights_ea: u32,
+) -> (i32, u32) {
+    native_ppu_000b0ed0_accumulate_weights(mut vm, obj_ea, weights_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn z_contribution(weight: u32, acc: u32, flag_byte: u8) -> u32 {
+    native_ppu_000b0ed0_contribution(weight, acc, flag_byte)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn z_outer_count(weight: u32, acc: u32, flag_byte: u8) -> (bool, u32) {
+    native_ppu_000b0ed0_outer_count(weight, acc, flag_byte)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn z_sum_contributions(
+    vm: [u8],
+    weights_ea: u32,
+    acc: u32,
+    active: [u8],
+    flags: [u8],
+) -> (i32, u32) {
+    native_ppu_000b0ed0_sum_contributions(vm, weights_ea, acc, active, flags)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn z_append_init(
+    mut vm: [u8],
+    list_ea: u32,
+    r22: u32,
+    k: u32,
+    i: u32,
+    r5_0: u32,
+) -> (i32, u32) {
+    native_ppu_000b0ed0_append_entry_init(mut vm, list_ea, r22, k, i, r5_0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn z_append_finish(mut vm: [u8], entry_ea: u32, temp_ea: u32) -> i32 {
+    native_ppu_000b0ed0_append_entry_finish(mut vm, entry_ea, temp_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn z_slot_commit(mut vm: [u8], slot_ea: u32, new_ptr: u32) -> (i32, u32) {
+    native_ppu_000b0ed0_slot_commit(mut vm, slot_ea, new_ptr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn z_start(
+    mut vm: [u8],
+    mut state: [u32],
+    stack_ea: u32,
+    ctx_ea: u32,
+    toc_ea: u32,
+    r5_0: u32,
+) -> i32 {
+    native_ppu_000b0ed0_start(mut vm, mut state, stack_ea, ctx_ea, toc_ea, r5_0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn z_resume(mut vm: [u8], mut state: [u32], ret0: u32) -> i32 {
+    native_ppu_000b0ed0_resume(mut vm, mut state, ret0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn z_step(mut vm: [u8], mut state: [u32]) -> i32 {
+    native_ppu_000b0ed0_step(mut vm, mut state)
+}
+
+// ----------------------------------------------------------------------------
+// Shared test helpers
+// ----------------------------------------------------------------------------
+priv const T_VM_SIZE: u64 = 0x10000u64
+priv const T_CTX: u32 = 0x1000u32
+priv const T_G: u32 = 0x2000u32
+priv const T_SLOT: u32 = 0x28A0u32
+priv const T_TOC: u32 = 0x9000u32
+priv const T_R30_EA: u32 = 0x1168u32 // T_TOC - 0x7E98
+priv const T_R30: u32 = 0x9000u32
+priv const T_M_EA: u32 = 0x1050u32 // T_R30 - 0x7FB0
+priv const T_CTOR_PTR_EA: u32 = 0x104Cu32 // T_R30 - 0x7FB4
+priv const T_CTOR_ARG_SLOT: u32 = 0x1080u32
+priv const T_CTOR_ARG: u32 = 0xABCD1234u32
+priv const T_M: u32 = 0x3000u32
+priv const T_STACK: u32 = 0x8000u32
+priv const T_LIST_EA: u32 = 0x1380u32 // T_CTX + 0x380
+priv const T_LIST_BASE: u32 = 0x4000u32
+priv const T_P0: u32 = 0x5000u32
+priv const T_P2: u32 = 0x5400u32
+priv const T_P4: u32 = 0x5800u32
+priv const T_EMIT_CODE: u32 = 0x11112222u32
+priv const T_EMIT_TOC: u32 = 0x33334444u32
+priv const T_A0: u32 = 0xCAFE0001u32
+
+@inline
+@overflow(wrap)
+priv fn t_put32(mut vm: [u8], off: u64, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, off, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_get32(vm: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_be(vm, off)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_put16(mut vm: [u8], off: u64, value: u16) {
+    std.bytes.store_u16_be_slice(mut vm, off, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_get16(vm: [u8], off: u64) -> u16 {
+    std.bytes.load_u16_be(vm, off)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_put64(mut vm: [u8], off: u64, value: u64) {
+    t_put32(mut vm, off, (value >> 32u64).to_u32())
+    t_put32(mut vm, off + 4u64, value.to_u32())
+}
+
+@inline
+@overflow(wrap)
+priv fn t_get64(vm: [u8], off: u64) -> u64 {
+    (t_get32(vm, off).to_u64() << 32u64) | t_get32(vm, off + 4u64).to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn t_fill(mut vm: [u8], value: u8) {
+    let i: u64 = 0u64
+    while i < vm.len() {
+        vm[i] = value
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn t_setup_env(
+    mut vm: [u8],
+    s_value: u32,
+    list_base: u32,
+    list_count: u32,
+) {
+    t_put32(mut vm, T_CTX.to_u64(), T_G)
+    t_put32(mut vm, T_SLOT.to_u64(), s_value)
+    t_put32(mut vm, T_R30_EA.to_u64(), T_R30)
+    t_put32(mut vm, T_M_EA.to_u64(), T_M)
+    t_put32(mut vm, T_CTOR_PTR_EA.to_u64(), T_CTOR_ARG_SLOT)
+    t_put32(mut vm, T_CTOR_ARG_SLOT.to_u64(), T_CTOR_ARG)
+    t_put32(mut vm, T_LIST_EA.to_u64(), list_base)
+    t_put32(mut vm, T_LIST_EA.to_u64() + 4u64, list_count)
+    // G emit virtual method descriptor chain.
+    t_put32(mut vm, T_G.to_u64(), 0x2200u32)
+    t_put32(mut vm, 0x2254u64, 0x2300u32)
+    t_put32(mut vm, 0x2300u64, T_EMIT_CODE)
+    t_put32(mut vm, 0x2304u64, T_EMIT_TOC)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_set_list_entry(
+    mut vm: [u8],
+    base: u32,
+    index: u32,
+    delta: u32,
+    weight_index: u32,
+) {
+    let e = base.to_u64() + index.to_u64() * 0x50u64
+    t_put32(mut vm, e + 0x18u64, delta)
+    t_put32(mut vm, e + 0x34u64, weight_index)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_set_p_entry(
+    mut vm: [u8],
+    p: u32,
+    flag88: u8,
+    flag1fc: u8,
+    flag2c0: u8,
+    p1c: u32,
+    q: u32,
+    vdesc: u32,
+    code: u32,
+    toc: u32,
+) {
+    let po = p.to_u64()
+    vm[po + 0x88u64] = flag88
+    vm[po + 0x1FCu64] = flag1fc
+    vm[po + 0x2C0u64] = flag2c0
+    t_put32(mut vm, po + 0x1Cu64, p1c)
+    t_put32(mut vm, po, q)
+    t_put32(mut vm, q.to_u64() + 0x14u64, vdesc)
+    t_put32(mut vm, vdesc.to_u64(), code)
+    t_put32(mut vm, vdesc.to_u64() + 4u64, toc)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_setup_fast_scenario(mut vm: [u8]) {
+    t_setup_env(mut vm, 0x2400u32, T_LIST_BASE, 2u32)
+    t_set_list_entry(mut vm, T_LIST_BASE, 0u32, 5u32, 3u32)
+    t_set_list_entry(mut vm, T_LIST_BASE, 1u32, 7u32, 3u32)
+    t_set_p_entry(
+        mut vm,
+        T_P0,
+        0u8,
+        0u8,
+        0u8,
+        0xAAAA0000u32,
+        0x6000u32,
+        0x6100u32,
+        0xDEAD0000u32,
+        0xDEAD0004u32,
+    )
+    t_set_p_entry(
+        mut vm,
+        T_P2,
+        1u8,
+        1u8,
+        0u8,
+        0xBBBB0000u32,
+        0x6200u32,
+        0x6300u32,
+        0xDEADBEEFu32,
+        0x00C0FFEEu32,
+    )
+    t_set_p_entry(
+        mut vm,
+        T_P4,
+        0u8,
+        0u8,
+        1u8,
+        0xCCCC0000u32,
+        0x6400u32,
+        0x6500u32,
+        0xCAFEBABEu32,
+        0x0BADF00Du32,
+    )
+}
+
+@inline
+@overflow(wrap)
+priv fn t_slot_active(i: u32) -> bool {
+    i == 0u32 || i == 2u32 || i == 4u32
+}
+
+@inline
+@overflow(wrap)
+priv fn t_slot_entry(i: u32) -> u32 {
+    if i == 0u32 {
+        T_P0
+    } else if i == 2u32 {
+        T_P2
+    } else if i == 4u32 {
+        T_P4
+    } else {
+        0u32
+    }
+}
+
+// ============================================================================
+// 1. Weight accumulation kernel
+// ============================================================================
+
+test "ppu_native_000b0ed0 accumulate_weights covers counts, wrap, and zeroing" {
+    let vm: [u8; 4096] = [0u8; 4096]
+    t_fill(mut vm, 0x5Au8)
+    let obj_ea: u32 = 0x100u32
+    let weights_ea: u32 = 0x800u32
+
+    // count == 0: weights zeroed, surrounding bytes intact, acc 0.
+    t_put32(mut vm, obj_ea.to_u64() + 0x380u64, 0x200u32)
+    t_put32(mut vm, obj_ea.to_u64() + 0x384u64, 0u32)
+    let (rc0, acc0) = z_accumulate_weights(mut vm, obj_ea, weights_ea)
+    assert rc0 == B0ED0_OK
+    assert acc0 == 0u32
+    let z: u64 = 0u64
+    while z < 0x1E0u64 {
+        assert vm[weights_ea.to_u64() + z] == 0u8
+        z += 1u64
+    }
+    assert vm[weights_ea.to_u64() - 1u64] == 0x5Au8
+    assert vm[weights_ea.to_u64() + 0x1E0u64] == 0x5Au8
+
+    // Negative signed count is treated as <= 0 and still clears weights.
+    t_fill(mut vm, 0xA5u8)
+    t_put32(mut vm, obj_ea.to_u64() + 0x380u64, 0x200u32)
+    t_put32(mut vm, obj_ea.to_u64() + 0x384u64, 0xFFFFFFFFu32)
+    let (rc1, acc1) = z_accumulate_weights(mut vm, obj_ea, weights_ea)
+    assert rc1 == B0ED0_OK
+    assert acc1 == 0u32
+    assert vm[weights_ea.to_u64()] == 0u8
+    assert vm[weights_ea.to_u64() + 0x1DFu64] == 0u8
+
+    // Three entries: duplicate weight index wraps, acc wraps.
+    t_fill(mut vm, 0x00u8)
+    t_put32(mut vm, obj_ea.to_u64() + 0x380u64, 0x200u32)
+    t_put32(mut vm, obj_ea.to_u64() + 0x384u64, 3u32)
+    t_set_list_entry(mut vm, 0x200u32, 0u32, 1u32, 5u32)
+    t_set_list_entry(mut vm, 0x200u32, 1u32, 2u32, 5u32)
+    t_set_list_entry(mut vm, 0x200u32, 2u32, 0xFFFFFFFFu32, 119u32)
+    let (rc2, acc2) = z_accumulate_weights(mut vm, obj_ea, weights_ea)
+    assert rc2 == B0ED0_OK
+    assert acc2 == 2u32
+    assert t_get32(vm, weights_ea.to_u64() + 5u64 * 4u64) == 3u32
+    assert t_get32(vm, weights_ea.to_u64() + 119u64 * 4u64) == 0xFFFFFFFFu32
+    assert t_get32(vm, weights_ea.to_u64()) == 0u32
+
+    // Single entry at max weight index 119.
+    t_put32(mut vm, obj_ea.to_u64() + 0x384u64, 1u32)
+    t_set_list_entry(mut vm, 0x200u32, 0u32, 0x80000000u32, 119u32)
+    let (rc3, acc3) = z_accumulate_weights(mut vm, obj_ea, weights_ea)
+    assert rc3 == B0ED0_OK
+    assert acc3 == 0x80000000u32
+    assert t_get32(vm, weights_ea.to_u64() + 119u64 * 4u64) == 0x80000000u32
+}
+
+test "ppu_native_000b0ed0 accumulate_weights OOB and bad index leave vm untouched" {
+    let vm: [u8; 4096] = [0u8; 4096]
+    let obj_ea: u32 = 0x100u32
+    let weights_ea: u32 = 0x800u32
+    t_fill(mut vm, 0x3Cu8)
+
+    // weights region OOB.
+    let (rc_w, _acc_w) = z_accumulate_weights(mut vm, obj_ea, 0x0E00u32)
+    assert rc_w == B0ED0_ERR_OOB
+    assert vm[0x0E00u64] == 0x3Cu8
+
+    // obj list header OOB.
+    let (rc_h, _acc_h) = z_accumulate_weights(mut vm, 0xFF0u32, weights_ea)
+    assert rc_h == B0ED0_ERR_OOB
+
+    // Entry range OOB (count 2, base near end).
+    t_put32(mut vm, obj_ea.to_u64() + 0x380u64, 0x0FC0u32)
+    t_put32(mut vm, obj_ea.to_u64() + 0x384u64, 2u32)
+    let (rc_e, _acc_e) = z_accumulate_weights(mut vm, obj_ea, weights_ea)
+    assert rc_e == B0ED0_ERR_OOB
+    assert vm[weights_ea.to_u64()] == 0x3Cu8
+
+    // Index 120 is rejected before any mutation.
+    t_put32(mut vm, obj_ea.to_u64() + 0x380u64, 0x200u32)
+    t_put32(mut vm, obj_ea.to_u64() + 0x384u64, 1u32)
+    t_set_list_entry(mut vm, 0x200u32, 0u32, 0x11111111u32, 120u32)
+    let (rc_i, _acc_i) = z_accumulate_weights(mut vm, obj_ea, weights_ea)
+    assert rc_i == B0ED0_ERR_BAD_INDEX
+    assert vm[weights_ea.to_u64()] == 0x3Cu8
+    assert t_get32(vm, 0x200u64 + 0x18u64) == 0x11111111u32
+}
+
+// ============================================================================
+// 2. Contribution formula / outer gate
+// ============================================================================
+
+test "ppu_native_000b0ed0 contribution exact signed division cases" {
+    // Flag nonzero forces 8 regardless of operands.
+    assert z_contribution(0u32, 0u32, 1u8) == 8u32
+    assert z_contribution(0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFu8) == 8u32
+
+    // weight=0, acc=0: num=0, den=0x40 -> q=0 -> 1.
+    assert z_contribution(0u32, 0u32, 0u8) == 1u32
+    // weight=8 -> num=64, den=64 -> q=1 -> 2.
+    assert z_contribution(8u32, 0u32, 0u8) == 2u32
+    // weight=0xFFFFFFFF -> num=0xFFFFFFF8 (-8), den=64 -> q=0 -> 1.
+    assert z_contribution(0xFFFFFFFFu32, 0u32, 0u8) == 1u32
+    // weight=0x10000000 -> num=0x80000000 (INT32_MIN), den=64.
+    assert z_contribution(0x10000000u32, 0u32, 0u8) == 0xFE000001u32
+    // den == 0 guard: acc+0x40 wraps to 0.
+    assert z_contribution(8u32, 0xFFFFFFC0u32, 0u8) == 1u32
+    // INT32_MIN / -1 guard: den = acc+0x40 = 0xFFFFFFFF.
+    assert z_contribution(0x10000000u32, 0xFFFFFFBFu32, 0u8) == 1u32
+    // INT32_MIN / -2.
+    assert z_contribution(0x10000000u32, 0xFFFFFFBEu32, 0u8) == 0x40000001u32
+    // Max positive numerator 0x7FFFFFF8, den=1.
+    assert z_contribution(0x0FFFFFFFu32, 0xFFFFFFC1u32, 0u8) == 0x7FFFFFF9u32
+    // Truncation toward zero with negative numerator (INT32_MIN / 48 + 1).
+    assert z_contribution(0x10000000u32, 0xFFFFFFF0u32, 0u8) == 0xFD555557u32
+}
+
+test "ppu_native_000b0ed0 outer_count gate branches" {
+    let (enter_f, r22_f) = z_outer_count(0x10000000u32, 0u32, 0u8)
+    assert !enter_f
+    assert r22_f == 0xFE000001u32
+
+    let (enter_z, r22_z) = z_outer_count(0u32, 0u32, 0u8)
+    assert enter_z
+    assert r22_z == 1u32
+
+    let (enter_f8, r22_f8) = z_outer_count(0x10000000u32, 0u32, 7u8)
+    assert enter_f8
+    assert r22_f8 == 8u32
+
+    // den == 0 gives q=0 -> r22=1 -> enters.
+    let (enter_d0, r22_d0) = z_outer_count(0u32, 0xFFFFFFC0u32, 0u8)
+    assert enter_d0
+    assert r22_d0 == 1u32
+
+    // INT32_MIN / -1 guard gives q=0 -> r22=1 -> enters.
+    let (enter_ov, r22_ov) = z_outer_count(0x10000000u32, 0xFFFFFFBFu32, 0u8)
+    assert enter_ov
+    assert r22_ov == 1u32
+}
+
+// ============================================================================
+// 3. Pure loop-2 summation
+// ============================================================================
+
+test "ppu_native_000b0ed0 sum_contributions matches lifted loop" {
+    let vm: [u8; 2048] = [0u8; 2048]
+    let weights_ea: u32 = 0x100u32
+    let acc: u32 = 0x10u32
+    let i: u64 = 0u64
+    while i < 120u64 {
+        let w: u32 = if i == 0u64 {
+            0u32
+        } else if i == 1u64 {
+            8u32
+        } else if i == 2u64 {
+            0xFFFFFFFFu32
+        } else if i == 3u64 {
+            0x10000000u32
+        } else {
+            0u32
+        }
+        t_put32(mut vm, weights_ea.to_u64() + i * 4u64, w)
+        i += 1u64
+    }
+
+    let active: [u8; 120] = [0u8; 120]
+    let flags: [u8; 120] = [0u8; 120]
+    active[0] = 1u8
+    active[1] = 1u8
+    active[2] = 1u8
+    active[3] = 1u8
+    active[50] = 0xFFu8 // low byte nonzero counts as active
+    flags[0] = 0u8
+    flags[1] = 0u8
+    flags[2] = 0u8
+    flags[3] = 0u8
+    flags[50] = 1u8 // forced 8
+
+    // Manual expected sum using the exact formula.
+    // acc=0x10, den=0x50=80.
+    // w=0 -> num 0 -> q 0 -> 1
+    // w=8 -> num 64 -> q 0 -> 1
+    // w=0xFFFFFFFF -> num -8 -> q 0 -> 1
+    // w=0x10000000 -> num INT32_MIN -> q = INT32_MIN/80 = -26843545 -> +1 = -26843544
+    let expected: u32 = 1u32
+        .wrapping_add(1u32)
+        .wrapping_add(1u32)
+        .wrapping_add(0xFE666668u32) // -26843544
+        .wrapping_add(8u32)
+
+    let (rc, total) = z_sum_contributions(vm, weights_ea, acc, active, flags)
+    assert rc == B0ED0_OK
+    assert total == expected
+
+    // Inactive entries are ignored even when their flag byte is nonzero.
+    active[50] = 0u8
+    let (rc2, total2) = z_sum_contributions(vm, weights_ea, acc, active, flags)
+    assert rc2 == B0ED0_OK
+    assert total2 == expected.wrapping_sub(8u32)
+}
+
+test "ppu_native_000b0ed0 sum_contributions OOB slice and weights cases" {
+    let vm: [u8; 1024] = [0u8; 1024]
+    let active: [u8; 120] = [0u8; 120]
+    let flags: [u8; 120] = [0u8; 120]
+    let short_active: [u8; 119] = [0u8; 119]
+    let short_flags: [u8; 119] = [0u8; 119]
+
+    let (rc0, total0) = z_sum_contributions(vm, 0x0100u32, 0u32, active, flags)
+    assert rc0 == B0ED0_OK
+    assert total0 == 0u32
+
+    let (rc1, _t1) = z_sum_contributions(vm, 0x0100u32, 0u32, short_active, flags)
+    assert rc1 == B0ED0_ERR_OOB
+    let (rc2, _t2) = z_sum_contributions(vm, 0x0100u32, 0u32, active, short_flags)
+    assert rc2 == B0ED0_ERR_OOB
+    let (rc3, _t3) = z_sum_contributions(vm, 0x0100u32, 0u32, active, flags)
+    assert rc3 == B0ED0_OK
+    let (rc4, _t4) = z_sum_contributions(vm, 0x0280u32, 0u32, active, flags)
+    assert rc4 == B0ED0_ERR_OOB
+}
+
+// ============================================================================
+// 4. Append entry init / finish kernels
+// ============================================================================
+
+test "ppu_native_000b0ed0 append_entry_init writes exact fields and wraps" {
+    let vm: [u8; 2048] = [0u8; 2048]
+    t_fill(mut vm, 0x5Au8)
+    let list_ea: u32 = 0x100u32
+    let base: u32 = 0x300u32
+    t_put32(mut vm, list_ea.to_u64(), base)
+    t_put32(mut vm, list_ea.to_u64() + 4u64, 2u32)
+
+    let (rc, e) = z_append_init(mut vm, list_ea, 9u32, 7u32, 4u32, 0x12345678u32)
+    assert rc == B0ED0_OK
+    assert e == base + 2u32 * 0x50u32
+    assert t_get32(vm, list_ea.to_u64() + 4u64) == 3u32
+    assert t_get32(vm, e.to_u64()) == 9u32
+    assert t_get32(vm, e.to_u64() + 4u64) == 7u32
+    assert t_get32(vm, e.to_u64() + 0x10u64) == 0u32
+    assert t_get32(vm, e.to_u64() + 0x30u64) == 0x12345678u32
+    assert t_get32(vm, e.to_u64() + 0x34u64) == 4u32
+    assert t_get32(vm, e.to_u64() + 0x38u64) == 0u32
+    assert t_get16(vm, e.to_u64() + 0x40u64) == 0u16
+    assert vm[e.to_u64() + 0x42u64] == 0x5Au8
+    assert vm[e.to_u64() + 0x43u64] == 0x5Au8
+    assert t_get32(vm, e.to_u64() + 0x44u64) == 0u32
+    assert t_get32(vm, e.to_u64() + 0x48u64) == 0xFFFFFFFFu32
+    // Untouched fields remain sentinel.
+    assert vm[e.to_u64() + 0x18u64] == 0x5Au8
+    assert vm[e.to_u64() + 0x1Cu64] == 0x5Au8
+    assert vm[e.to_u64() + 0x4Cu64] == 0x5Au8
+
+    // u32 wrap of count * 0x50: count=0x10000000 -> product low32 = 0.
+    let vm2: [u8; 2048] = [0u8; 2048]
+    t_fill(mut vm2, 0x33u8)
+    t_put32(mut vm2, list_ea.to_u64(), base)
+    t_put32(mut vm2, list_ea.to_u64() + 4u64, 0x10000000u32)
+    let (rc2, e2) = z_append_init(mut vm2, list_ea, 1u32, 2u32, 3u32, 4u32)
+    assert rc2 == B0ED0_OK
+    assert e2 == base
+    assert t_get32(vm2, list_ea.to_u64() + 4u64) == 0x10000001u32
+
+    // OOB list header and OOB destination entry.
+    let (rc3, _e3) = z_append_init(mut vm, 0x07FCu32, 1u32, 2u32, 3u32, 4u32)
+    assert rc3 == B0ED0_ERR_OOB
+    t_put32(mut vm, list_ea.to_u64() + 4u64, 0u32)
+    t_put32(mut vm, list_ea.to_u64(), 0x07D0u32)
+    let (rc4, _e4) = z_append_init(mut vm, list_ea, 1u32, 2u32, 3u32, 4u32)
+    assert rc4 == B0ED0_ERR_OOB
+    assert t_get32(vm, list_ea.to_u64() + 4u64) == 0u32
+}
+
+test "ppu_native_000b0ed0 append_entry_finish copies 12 bytes and checks bounds" {
+    let vm: [u8; 1024] = [0u8; 1024]
+    t_fill(mut vm, 0x7Eu8)
+    let entry: u32 = 0x100u32
+    let temp: u32 = 0x200u32
+    t_put32(mut vm, temp.to_u64(), 0x11223344u32)
+    t_put32(mut vm, temp.to_u64() + 4u64, 0x55667788u32)
+    t_put32(mut vm, temp.to_u64() + 8u64, 0x99AABBCCu32)
+
+    assert z_append_finish(mut vm, entry, temp) == B0ED0_OK
+    assert t_get32(vm, entry.to_u64() + 0x40u64) == 0x11223344u32
+    assert t_get32(vm, entry.to_u64() + 0x44u64) == 0x55667788u32
+    assert t_get32(vm, entry.to_u64() + 0x48u64) == 0x99AABBCCu32
+    assert vm[entry.to_u64() + 0x3Fu64] == 0x7Eu8
+    assert vm[entry.to_u64() + 0x4Cu64] == 0x7Eu8
+    assert vm[temp.to_u64() + 0xBu64] == 0xCCu8
+    assert vm[temp.to_u64() + 0xCu64] == 0x7Eu8
+
+    // OOB entry / temp ranges return OOB without mutation.
+    assert z_append_finish(mut vm, 0x03D0u32, temp) == B0ED0_ERR_OOB
+    assert z_append_finish(mut vm, entry, 0x03F8u32) == B0ED0_ERR_OOB
+    assert vm[entry.to_u64() + 0x40u64] == 0x11u8 // untouched first byte
+}
+
+// ============================================================================
+// 5. Lazy slot refcount assignment kernel
+// ============================================================================
+
+test "ppu_native_000b0ed0 slot_commit covers all refcount branches" {
+    let vm: [u8; 1024] = [0u8; 1024]
+    let slot: u32 = 0x100u32
+    let newp: u32 = 0x200u32
+    let oldp: u32 = 0x300u32
+
+    // old == 0, new positive -> increment new and store slot.
+    t_put32(mut vm, slot.to_u64(), 0u32)
+    t_put32(mut vm, newp.to_u64(), 5u32)
+    let (rc0, d0) = z_slot_commit(mut vm, slot, newp)
+    assert rc0 == B0ED0_OK
+    assert d0 == 0u32
+    assert t_get32(vm, newp.to_u64()) == 6u32
+    assert t_get32(vm, slot.to_u64()) == newp
+
+    // old nonzero, old rc stays >= 0 -> decrement old, store slot.
+    t_put32(mut vm, slot.to_u64(), oldp)
+    t_put32(mut vm, oldp.to_u64(), 2u32)
+    t_put32(mut vm, newp.to_u64(), 10u32)
+    let (rc1, d1) = z_slot_commit(mut vm, slot, newp)
+    assert rc1 == B0ED0_OK
+    assert d1 == 0u32
+    assert t_get32(vm, oldp.to_u64()) == 1u32
+    assert t_get32(vm, newp.to_u64()) == 11u32
+    assert t_get32(vm, slot.to_u64()) == newp
+
+    // old rc drops below zero -> NEED_DESTROY_OLD, slot not updated.
+    t_put32(mut vm, slot.to_u64(), oldp)
+    t_put32(mut vm, oldp.to_u64(), 0u32)
+    t_put32(mut vm, newp.to_u64(), 20u32)
+    let (rc2, d2) = z_slot_commit(mut vm, slot, newp)
+    assert rc2 == B0ED0_NEED_DESTROY_OLD
+    assert d2 == oldp
+    assert t_get32(vm, oldp.to_u64()) == 0xFFFFFFFFu32
+    assert t_get32(vm, newp.to_u64()) == 21u32
+    assert t_get32(vm, slot.to_u64()) == oldp
+
+    // Negative new pointer skips the new refcount bump.
+    t_put32(mut vm, slot.to_u64(), oldp)
+    t_put32(mut vm, oldp.to_u64(), 1u32)
+    let (rc3, d3) = z_slot_commit(mut vm, slot, 0xFFFFFF80u32)
+    assert rc3 == B0ED0_OK
+    assert d3 == 0u32
+    assert t_get32(vm, oldp.to_u64()) == 0u32
+    assert t_get32(vm, slot.to_u64()) == 0xFFFFFF80u32
+
+    // new == old: bump then decrement cancels out.
+    t_put32(mut vm, slot.to_u64(), oldp)
+    t_put32(mut vm, oldp.to_u64(), 3u32)
+    let (rc4, _d4) = z_slot_commit(mut vm, slot, oldp)
+    assert rc4 == B0ED0_OK
+    assert t_get32(vm, oldp.to_u64()) == 3u32
+    assert t_get32(vm, slot.to_u64()) == oldp
+
+    // OOB slot / new / old pointer all fail atomically.
+    let (rc5, _d5) = z_slot_commit(mut vm, 0x03FEu32, newp)
+    assert rc5 == B0ED0_ERR_OOB
+    t_put32(mut vm, slot.to_u64(), 0u32)
+    t_put32(mut vm, newp.to_u64(), 7u32)
+    let (rc6, _d6) = z_slot_commit(mut vm, slot, 0x03FEu32)
+    assert rc6 == B0ED0_ERR_OOB
+    assert t_get32(vm, newp.to_u64()) == 7u32
+    assert t_get32(vm, slot.to_u64()) == 0u32
+    t_put32(mut vm, slot.to_u64(), 0x03FEu32)
+    let (rc7, _d7) = z_slot_commit(mut vm, slot, newp)
+    assert rc7 == B0ED0_ERR_OOB
+    assert t_get32(vm, newp.to_u64()) == 7u32
+}
+
+// ============================================================================
+// 6. Full state-machine fast path
+// ============================================================================
+
+test "ppu_native_000b0ed0 step fast path builds batches with all boundaries" {
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    let state: [u32; 40] = [0u32; 40]
+    t_setup_fast_scenario(mut vm)
+
+    let rc_start = z_start(mut vm, mut state, T_STACK, T_CTX, T_TOC, 0x1234u32)
+    assert rc_start == B0ED0_CALL_INIT_B
+    assert state[B0ED0_ST_PHASE] == 6u32 // PH_AFTER_INIT_B
+    assert state[B0ED0_ST_ARG3] == T_STACK + 0x88u32
+    assert state[B0ED0_ST_ARG4] == 0x2400u32
+    assert state[B0ED0_ST_ARG5] == 0u32
+    assert t_get32(vm, T_STACK.to_u64() + 0x2A0u64 + 4u64) == 0x2400u32
+
+    let rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_FILL_A
+    assert state[B0ED0_ST_ARG3] == T_CTX + 0x1B0u32
+    assert state[B0ED0_ST_ARG4] == T_STACK + 0x80u32
+    // Simulate func_000FB058 writing the A header field read later by r9.
+    t_put32(mut vm, (T_STACK + 0x80u32).to_u64(), T_A0)
+
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_LOOKUP_ACTIVE
+    assert state[B0ED0_ST_PHASE] == 10u32 // PH_LOOP2_AFTER_ACTIVE
+    assert state[B0ED0_ST_ARG3] == T_M
+    assert state[B0ED0_ST_ARG4] == 0u32
+    assert state[B0ED0_ST_ARG5] == 0x1234u32
+    assert state[B0ED0_ST_ARG5_HI] == 0u32
+    // Weights were cleared and accumulated from the two existing entries.
+    assert t_get32(vm, T_STACK.to_u64() + 0xA8u64 + 3u64 * 4u64) == 12u32
+    assert t_get32(vm, T_STACK.to_u64() + 0x290u64) == 12u32
+
+    let lookups: u32 = 0u32
+    let reserve_all_seen: u32 = 0u32
+    let reset_seen: u32 = 0u32
+    let virtual_seen: u32 = 0u32
+    let post_seen: u32 = 0u32
+    let reserve_one_seen: u32 = 0u32
+    let fill_c_seen: u32 = 0u32
+    let emit_seen: u32 = 0u32
+    let expected_count: u32 = 2u32
+    let last_count_old: u32 = 0u32
+    let fill_index: u32 = 0u32
+
+    while rc != B0ED0_OK {
+        assert rc > 0i32
+        match rc {
+            B0ED0_CALL_LOOKUP_ACTIVE => {
+                let i = state[B0ED0_ST_ARG4]
+                assert state[B0ED0_ST_ARG3] == T_M
+                assert state[B0ED0_ST_ARG5] == 0x1234u32
+                assert state[B0ED0_ST_ARG5_HI] == 0u32
+                assert state[B0ED0_ST_ARG4_HI] == 0u32
+                lookups += 1u32
+                let active: u32 = if t_slot_active(i) { 1u32 } else { 0u32 }
+                rc = z_resume(mut vm, mut state, active)
+            }
+            B0ED0_CALL_LOOKUP_ENTRY => {
+                let i = state[B0ED0_ST_ARG4]
+                assert state[B0ED0_ST_ARG3] == T_M
+                assert state[B0ED0_ST_ARG5] == 0x1234u32
+                assert state[B0ED0_ST_ARG5_HI] == 0u32
+                rc = z_resume(mut vm, mut state, t_slot_entry(i))
+            }
+            B0ED0_CALL_RESERVE_ALL => {
+                assert state[B0ED0_ST_ARG3] == T_LIST_EA
+                assert state[B0ED0_ST_ARG4] == 10u32
+                assert state[B0ED0_ST_ARG4_HI] == 0u32
+                assert state[B0ED0_ST_ARG5] == 0x1234u32
+                assert state[B0ED0_ST_ARG5_HI] == 0u32
+                reserve_all_seen += 1u32
+                rc = z_resume(mut vm, mut state, 0u32)
+            }
+            B0ED0_CALL_RESET => {
+                assert state[B0ED0_ST_ARG3] == T_LIST_EA
+                assert state[B0ED0_ST_ARG4] == 0u32
+                reset_seen += 1u32
+                rc = z_resume(mut vm, mut state, 0u32)
+            }
+            B0ED0_CALL_ENTRY_VIRTUAL => {
+                let p = state[B0ED0_ST_ARG3]
+                assert state[B0ED0_ST_ARG4] == T_G
+                if p == T_P2 {
+                    assert state[B0ED0_ST_CALL_CTR] == 0xDEADBEEFu32
+                    assert state[B0ED0_ST_CALL_TOC] == 0x00C0FFEEu32
+                } else {
+                    assert p == T_P4
+                    assert state[B0ED0_ST_CALL_CTR] == 0xCAFEBABEu32
+                    assert state[B0ED0_ST_CALL_TOC] == 0x0BADF00Du32
+                }
+                virtual_seen += 1u32
+                rc = z_resume(mut vm, mut state, 0u32)
+            }
+            B0ED0_CALL_ENTRY_POST => {
+                let p = state[B0ED0_ST_ARG3]
+                post_seen += 1u32
+                let r19: u32 = if p == T_P2 { 0x777u32 } else { 0x888u32 }
+                rc = z_resume(mut vm, mut state, r19)
+            }
+            B0ED0_CALL_RESERVE_ONE => {
+                assert state[B0ED0_ST_ARG3] == T_LIST_EA
+                assert state[B0ED0_ST_ARG4] == expected_count + 1u32
+                assert state[B0ED0_ST_ARG4_HI] == 0u32
+                assert state[B0ED0_ST_ARG5] == 0x1234u32
+                assert state[B0ED0_ST_ARG5_HI] == 0u32
+                last_count_old = expected_count
+                expected_count += 1u32
+                reserve_one_seen += 1u32
+                rc = z_resume(mut vm, mut state, 0u32)
+            }
+            B0ED0_CALL_FILL_C => {
+                let e = T_LIST_BASE + (expected_count - 1u32) * 0x50u32
+                let p = state[B0ED0_ST_P]
+                let p1c: u32 = if p == T_P0 {
+                    0xAAAA0000u32
+                } else if p == T_P2 {
+                    0xBBBB0000u32
+                } else {
+                    0xCCCC0000u32
+                }
+                let r19: u32 = if p == T_P0 {
+                    0u32
+                } else if p == T_P2 {
+                    0x777u32
+                } else {
+                    0x888u32
+                }
+                assert state[B0ED0_ST_ARG3] == T_STACK + 0x98u32
+                assert state[B0ED0_ST_ARG4] == T_CTX + 0x80u32
+                assert state[B0ED0_ST_ARG5] == p + 0x80u32
+                assert state[B0ED0_ST_ARG6] == e
+                assert state[B0ED0_ST_ARG7] == p1c
+                assert state[B0ED0_ST_ARG8] == r19
+                assert state[B0ED0_ST_ARG9] == T_A0
+                assert state[B0ED0_ST_ARG10] == e + 0x10u32
+                t_put32(mut vm, (T_STACK + 0x98u32).to_u64(), 0x10000000u32 + fill_index)
+                t_put32(mut vm, (T_STACK + 0x9Cu32).to_u64(), 0x20000000u32 + fill_index)
+                t_put32(mut vm, (T_STACK + 0xA0u32).to_u64(), 0x30000000u32 + fill_index)
+                fill_index += 1u32
+                fill_c_seen += 1u32
+                rc = z_resume(mut vm, mut state, 0u32)
+            }
+            B0ED0_CALL_EMIT => {
+                assert state[B0ED0_ST_ARG3] == T_G
+                assert state[B0ED0_ST_ARG4] == 0x4Cu32 // acc(12) + 0x40
+                assert state[B0ED0_ST_ARG5] == 0u32
+                assert state[B0ED0_ST_ARG6] == (last_count_old ^ 0xFFFFFFFFu32)
+                assert state[B0ED0_ST_ARG7] == 0u32
+                assert state[B0ED0_ST_ARG8] == 0u32
+                assert state[B0ED0_ST_CALL_CTR] == T_EMIT_CODE
+                assert state[B0ED0_ST_CALL_TOC] == T_EMIT_TOC
+                emit_seen += 1u32
+                rc = z_resume(mut vm, mut state, 0u32)
+            }
+            _ => {
+                assert false
+            }
+        }
+    }
+
+    assert rc == B0ED0_OK
+    assert lookups == 240u32
+    assert reserve_all_seen == 1u32
+    assert reset_seen == 1u32
+    assert virtual_seen == 2u32
+    assert post_seen == 2u32
+    assert reserve_one_seen == 10u32
+    assert fill_c_seen == 10u32
+    assert emit_seen == 10u32
+
+    // Final list count and header.
+    assert t_get32(vm, T_LIST_EA.to_u64()) == T_LIST_BASE
+    assert t_get32(vm, T_LIST_EA.to_u64() + 4u64) == 12u32
+
+    // Existing entries 0 and 1 are untouched.
+    assert t_get32(vm, T_LIST_BASE.to_u64() + 0x18u64) == 5u32
+    assert t_get32(vm, T_LIST_BASE.to_u64() + 0x34u64) == 3u32
+    assert t_get32(vm, T_LIST_BASE.to_u64() + 0x50u64 + 0x18u64) == 7u32
+    assert t_get32(vm, T_LIST_BASE.to_u64() + 0x50u64 + 0x34u64) == 3u32
+
+    // Entry 2: slot i=0, r22=1, k=0, C words from fill_index 0.
+    let e2 = T_LIST_BASE.to_u64() + 2u64 * 0x50u64
+    assert t_get32(vm, e2) == 1u32
+    assert t_get32(vm, e2 + 4u64) == 0u32
+    assert t_get32(vm, e2 + 0x10u64) == 0u32
+    assert t_get32(vm, e2 + 0x30u64) == 0x1234u32
+    assert t_get32(vm, e2 + 0x34u64) == 0u32
+    assert t_get32(vm, e2 + 0x38u64) == 0u32
+    assert t_get32(vm, e2 + 0x40u64) == 0x10000000u32
+    assert t_get32(vm, e2 + 0x44u64) == 0x20000000u32
+    assert t_get32(vm, e2 + 0x48u64) == 0x30000000u32
+
+    // Entry 3..10: slot i=2, r22=8, k=0..7.
+    let kk: u32 = 0u32
+    while kk < 8u32 {
+        let ek = T_LIST_BASE.to_u64() + (3u64 + kk.to_u64()) * 0x50u64
+        assert t_get32(vm, ek) == 8u32
+        assert t_get32(vm, ek + 4u64) == kk
+        assert t_get32(vm, ek + 0x30u64) == 0x1234u32
+        assert t_get32(vm, ek + 0x34u64) == 2u32
+        assert t_get32(vm, ek + 0x40u64) == 0x10000001u32 + kk
+        assert t_get32(vm, ek + 0x44u64) == 0x20000001u32 + kk
+        assert t_get32(vm, ek + 0x48u64) == 0x30000001u32 + kk
+        kk += 1u32
+    }
+
+    // Entry 11: slot i=4 (flag2 virtual path), r22=1, k=0, C words from fill_index 9.
+    let e11 = T_LIST_BASE.to_u64() + 11u64 * 0x50u64
+    assert t_get32(vm, e11) == 1u32
+    assert t_get32(vm, e11 + 4u64) == 0u32
+    assert t_get32(vm, e11 + 0x30u64) == 0x1234u32
+    assert t_get32(vm, e11 + 0x34u64) == 4u32
+    assert t_get32(vm, e11 + 0x40u64) == 0x10000009u32
+    assert t_get32(vm, e11 + 0x44u64) == 0x20000009u32
+    assert t_get32(vm, e11 + 0x48u64) == 0x30000009u32
+
+    // Stack frame side effects match the lifted spills.
+    assert t_get32(vm, T_STACK.to_u64() + 0x290u64) == 12u32
+    assert t_get32(vm, T_STACK.to_u64() + 0x294u64) == 0x1234u32
+    assert t_get64(vm, T_STACK.to_u64() + 0x298u64) == T_M.to_u64()
+    assert t_get64(vm, T_STACK.to_u64() + 0x2A0u64) == 0x2400u64
+    assert t_get32(vm, T_STACK.to_u64() + 0x2A8u64) == T_CTX + 0x80u32
+    assert t_get64(vm, T_STACK.to_u64() + 0x2B0u64) == (T_STACK + 0x98u32).to_u64()
+    assert t_get64(vm, T_STACK.to_u64() + 0x70u64) == 0x2400u64
+}
+
+// ============================================================================
+// 7. State machine lazy slot path branches
+// ============================================================================
+
+test "ppu_native_000b0ed0 step lazy path alloc, ctor, old=0, negative r5" {
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    let state: [u32; 40] = [0u32; 40]
+    t_setup_env(mut vm, 0u32, T_LIST_BASE, 0u32)
+    t_put32(mut vm, 0x7000u64, 0u32) // new object refcount starts at 0
+
+    let rc = z_start(mut vm, mut state, T_STACK, T_CTX, T_TOC, 0xFFFFFFF0u32)
+    assert rc == B0ED0_CALL_ALLOC
+    assert state[B0ED0_ST_ARG3] == 0x78u32
+    assert state[B0ED0_ST_ARG4] == 0u32
+    assert state[B0ED0_ST_ARG5] == 0u32
+    assert state[B0ED0_ST_R5_HI] == 0xFFFFFFFFu32
+
+    rc = z_resume(mut vm, mut state, 0x7000u32)
+    assert rc == B0ED0_CALL_CTOR
+    assert state[B0ED0_ST_ARG3] == 0x7000u32
+    assert state[B0ED0_ST_ARG4] == T_CTOR_ARG
+    assert state[B0ED0_ST_ARG5] == 0u32
+
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_INIT_B
+    assert state[B0ED0_ST_ARG3] == T_STACK + 0x88u32
+    assert state[B0ED0_ST_ARG4] == 0x7000u32
+    assert t_get32(vm, T_SLOT.to_u64()) == 0x7000u32
+    assert t_get32(vm, 0x7000u64) == 1u32
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_FILL_A
+
+    let lookups: u32 = 0u32
+    let phase_after_init: u32 = 0u32
+    while rc != B0ED0_OK {
+        assert rc > 0i32
+        match rc {
+            B0ED0_CALL_FILL_A => {
+                assert state[B0ED0_ST_ARG3] == T_CTX + 0x1B0u32
+                assert state[B0ED0_ST_ARG4] == T_STACK + 0x80u32
+                t_put32(mut vm, (T_STACK + 0x80u32).to_u64(), T_A0)
+                rc = z_resume(mut vm, mut state, 0u32)
+            }
+            B0ED0_CALL_LOOKUP_ACTIVE => {
+                assert state[B0ED0_ST_ARG3] == T_M
+                assert state[B0ED0_ST_ARG5] == 0xFFFFFFF0u32
+                assert state[B0ED0_ST_ARG5_HI] == 0xFFFFFFFFu32
+                assert state[B0ED0_ST_ARG4_HI] == 0u32
+                lookups += 1u32
+                rc = z_resume(mut vm, mut state, 0u32)
+            }
+            B0ED0_CALL_RESERVE_ALL => {
+                assert state[B0ED0_ST_ARG3] == T_LIST_EA
+                assert state[B0ED0_ST_ARG4] == 0u32
+                assert state[B0ED0_ST_ARG4_HI] == 0u32
+                assert state[B0ED0_ST_ARG5] == 0xFFFFFFF0u32
+                assert state[B0ED0_ST_ARG5_HI] == 0xFFFFFFFFu32
+                rc = z_resume(mut vm, mut state, 0u32)
+            }
+            B0ED0_CALL_RESET => {
+                assert state[B0ED0_ST_ARG3] == T_LIST_EA
+                assert state[B0ED0_ST_ARG4] == 0u32
+                rc = z_resume(mut vm, mut state, 0u32)
+                phase_after_init = state[B0ED0_ST_I]
+            }
+            _ => {
+                assert false
+            }
+        }
+    }
+    assert rc == B0ED0_OK
+    assert lookups == 240u32
+    assert phase_after_init == 0u32
+    assert t_get32(vm, T_STACK.to_u64() + 0x290u64) == 0u32
+    assert t_get32(vm, T_STACK.to_u64() + 0x294u64) == 0xFFFFFFF0u32
+    assert t_get64(vm, T_STACK.to_u64() + 0x2A0u64) == 0x7000u64
+    assert t_get32(vm, T_LIST_EA.to_u64() + 4u64) == 0u32
+}
+
+test "ppu_native_000b0ed0 step lazy path old refcount decrement and destroy" {
+    // Case A: old refcount 1 -> 0, no destroy.
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    let state: [u32; 40] = [0u32; 40]
+    t_setup_env(mut vm, 0u32, T_LIST_BASE, 0u32)
+    t_put32(mut vm, 0x7100u64, 0u32)
+    let rc = z_start(mut vm, mut state, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc == B0ED0_CALL_ALLOC
+    rc = z_resume(mut vm, mut state, 0x7100u32)
+    assert rc == B0ED0_CALL_CTOR
+    // Constructor boundary re-enters the slot with an old object.
+    t_put32(mut vm, T_SLOT.to_u64(), 0x7200u32)
+    t_put32(mut vm, 0x7200u64, 1u32)
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_INIT_B
+    assert state[B0ED0_ST_ARG4] == 0x7100u32
+    assert t_get32(vm, 0x7100u64) == 1u32
+    assert t_get32(vm, 0x7200u64) == 0u32
+    assert t_get32(vm, T_SLOT.to_u64()) == 0x7100u32
+
+    // Case B: old refcount 0 -> -1, destroy A then B before slot store.
+    let vm2: [u8; 0x10000] = [0u8; 0x10000]
+    let state2: [u32; 40] = [0u32; 40]
+    t_setup_env(mut vm2, 0u32, T_LIST_BASE, 0u32)
+    t_put32(mut vm2, 0x7100u64, 0u32)
+    let rc2 = z_start(mut vm2, mut state2, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc2 == B0ED0_CALL_ALLOC
+    rc2 = z_resume(mut vm2, mut state2, 0x7100u32)
+    assert rc2 == B0ED0_CALL_CTOR
+    t_put32(mut vm2, T_SLOT.to_u64(), 0x7200u32)
+    t_put32(mut vm2, 0x7200u64, 0u32)
+    rc2 = z_resume(mut vm2, mut state2, 0u32)
+    assert rc2 == B0ED0_CALL_DESTROY_A
+    assert state2[B0ED0_ST_ARG3] == 0x7200u32
+    assert t_get32(vm2, 0x7200u64) == 0xFFFFFFFFu32
+    assert t_get32(vm2, T_SLOT.to_u64()) == 0x7200u32 // slot not stored yet
+    rc2 = z_resume(mut vm2, mut state2, 0u32)
+    assert rc2 == B0ED0_CALL_DESTROY_B
+    assert state2[B0ED0_ST_ARG3] == 0x7200u32
+    assert t_get32(vm2, T_SLOT.to_u64()) == 0x7200u32 // still not stored
+    rc2 = z_resume(mut vm2, mut state2, 0u32)
+    assert rc2 == B0ED0_CALL_INIT_B
+    assert state2[B0ED0_ST_ARG4] == 0x7100u32
+    assert t_get32(vm2, 0x7100u64) == 1u32
+    assert t_get32(vm2, T_SLOT.to_u64()) == 0x7100u32
+}
+
+test "ppu_native_000b0ed0 step lazy path negative new pointer skips increment" {
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    let state: [u32; 40] = [0u32; 40]
+    t_setup_env(mut vm, 0u32, T_LIST_BASE, 0u32)
+    let rc = z_start(mut vm, mut state, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc == B0ED0_CALL_ALLOC
+    rc = z_resume(mut vm, mut state, 0xFFFFFF80u32)
+    assert rc == B0ED0_CALL_CTOR
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_INIT_B
+    assert state[B0ED0_ST_ARG4] == 0xFFFFFF80u32
+    assert t_get32(vm, T_SLOT.to_u64()) == 0xFFFFFF80u32
+}
+
+// ============================================================================
+// 8. Negative contribution outer-skip + signed total propagation
+// ============================================================================
+
+test "ppu_native_000b0ed0 step skips nonpositive outer count and sign-extends total" {
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    let state: [u32; 40] = [0u32; 40]
+    t_setup_env(mut vm, 0x2400u32, T_LIST_BASE, 1u32)
+    t_set_list_entry(mut vm, T_LIST_BASE, 0u32, 0x10000000u32, 0u32)
+    t_set_p_entry(
+        mut vm,
+        T_P0,
+        0u8,
+        0u8,
+        0u8,
+        0xAAAA0000u32,
+        0x6000u32,
+        0x6100u32,
+        0xDEAD0000u32,
+        0xDEAD0004u32,
+    )
+
+    let rc = z_start(mut vm, mut state, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc == B0ED0_CALL_INIT_B
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_FILL_A
+    t_put32(mut vm, (T_STACK + 0x80u32).to_u64(), T_A0)
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_LOOKUP_ACTIVE
+
+    let reserve_all_checked: bool = false
+    while rc != B0ED0_OK {
+        assert rc > 0i32
+        match rc {
+            B0ED0_CALL_LOOKUP_ACTIVE => {
+                let i = state[B0ED0_ST_ARG4]
+                rc = z_resume(mut vm, mut state, if i == 0u32 { 1u32 } else { 0u32 })
+            }
+            B0ED0_CALL_LOOKUP_ENTRY => {
+                assert state[B0ED0_ST_ARG4] == 0u32
+                rc = z_resume(mut vm, mut state, T_P0)
+            }
+            B0ED0_CALL_RESERVE_ALL => {
+                // acc = 0x10000000, den = 0x10000040, num = INT32_MIN
+                // q = -7, r22 = -6 = 0xFFFFFFFA; sign-extended arg4_hi.
+                assert state[B0ED0_ST_ARG4] == 0xFFFFFFFAu32
+                assert state[B0ED0_ST_ARG4_HI] == 0xFFFFFFFFu32
+                reserve_all_checked = true
+                rc = z_resume(mut vm, mut state, 0u32)
+            }
+            B0ED0_CALL_RESET => {
+                rc = z_resume(mut vm, mut state, 0u32)
+            }
+            _ => {
+                // No inner-loop boundaries may be reached.
+                assert false
+            }
+        }
+    }
+    assert rc == B0ED0_OK
+    assert reserve_all_checked
+    assert t_get32(vm, T_LIST_EA.to_u64() + 4u64) == 1u32 // no append
+}
+
+// ============================================================================
+// 9. State-machine OOB / malformed state coverage
+// ============================================================================
+
+test "ppu_native_000b0ed0 step rejects bad state and OOB entry ranges" {
+    let state_small: [u32; 8] = [0u32; 8]
+    let vm_small: [u8; 0x100] = [0u8; 0x100]
+    assert native_ppu_000b0ed0_init(mut state_small, 0u32, 0u32, 0u32, 0u32) == B0ED0_ERR_BAD_STATE
+    assert z_start(mut vm_small, mut state_small, 0u32, 0u32, 0u32, 0u32) == B0ED0_ERR_BAD_STATE
+    assert z_step(mut vm_small, mut state_small) == B0ED0_ERR_BAD_STATE
+    assert z_resume(mut vm_small, mut state_small, 0u32) == B0ED0_ERR_BAD_STATE
+
+    // Stack frame OOB.
+    let state: [u32; 40] = [0u32; 40]
+    let rc = z_start(mut vm_small, mut state, 0x80u32, 0x10u32, 0x20u32, 0u32)
+    assert rc == B0ED0_ERR_OOB
+
+    // Bad phase word.
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    t_setup_env(mut vm, 0x2400u32, T_LIST_BASE, 0u32)
+    assert native_ppu_000b0ed0_init(mut state, T_STACK, T_CTX, T_TOC, 0u32) == B0ED0_OK
+    state[B0ED0_ST_PHASE] = 99u32
+    assert z_step(mut vm, mut state) == B0ED0_ERR_BAD_STATE
+
+    // PH_ENTRY ctx OOB.
+    let vm2: [u8; 0x10000] = [0u8; 0x10000]
+    t_setup_env(mut vm2, 0x2400u32, T_LIST_BASE, 0u32)
+    assert z_start(mut vm2, mut state, T_STACK, 0xFFFEu32, T_TOC, 0u32) == B0ED0_ERR_OOB
+
+    // PH_ENTRY toc - 0x7E98 OOB.
+    t_setup_env(mut vm2, 0x2400u32, T_LIST_BASE, 0u32)
+    assert z_start(mut vm2, mut state, T_STACK, T_CTX, 0x10u32, 0u32) == B0ED0_ERR_OOB
+
+    // PH_ENTRY slot OOB (G near 4 GiB wraps to out-of-vm slot).
+    t_setup_env(mut vm2, 0x2400u32, T_LIST_BASE, 0u32)
+    t_put32(mut vm2, T_CTX.to_u64(), 0xFFFFF000u32)
+    assert z_start(mut vm2, mut state, T_STACK, T_CTX, T_TOC, 0u32) == B0ED0_ERR_OOB
+
+    // PH_AFTER_ALLOC ctor argument pointer chain OOB.
+    t_setup_env(mut vm2, 0u32, T_LIST_BASE, 0u32)
+    t_put32(mut vm2, T_R30_EA.to_u64(), 0x100u32) // r30 - 0x7FB4 wraps out of range
+    rc = z_start(mut vm2, mut state, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc == B0ED0_CALL_ALLOC
+    rc = z_resume(mut vm2, mut state, 0x7000u32)
+    assert rc == B0ED0_ERR_OOB
+
+    t_setup_env(mut vm2, 0u32, T_LIST_BASE, 0u32)
+    t_put32(mut vm2, T_CTOR_PTR_EA.to_u64(), 0xFFFF0000u32)
+    rc = z_start(mut vm2, mut state, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc == B0ED0_CALL_ALLOC
+    rc = z_resume(mut vm2, mut state, 0x7000u32)
+    assert rc == B0ED0_ERR_OOB
+
+    // Accumulation error propagates out of PH_AFTER_FILL_A.
+    t_setup_env(mut vm2, 0x2400u32, T_LIST_BASE, 1u32)
+    t_set_list_entry(mut vm2, T_LIST_BASE, 0u32, 1u32, 120u32)
+    rc = z_start(mut vm2, mut state, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc == B0ED0_CALL_INIT_B
+    rc = z_resume(mut vm2, mut state, 0u32)
+    assert rc == B0ED0_CALL_FILL_A
+    rc = z_resume(mut vm2, mut state, 0u32)
+    assert rc == B0ED0_ERR_BAD_INDEX
+
+    // Loop-2 entry pointer +0x88 OOB.
+    t_setup_env(mut vm2, 0x2400u32, T_LIST_BASE, 0u32)
+    rc = z_start(mut vm2, mut state, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc == B0ED0_CALL_INIT_B
+    rc = z_resume(mut vm2, mut state, 0u32)
+    assert rc == B0ED0_CALL_FILL_A
+    rc = z_resume(mut vm2, mut state, 0u32)
+    assert rc == B0ED0_CALL_LOOKUP_ACTIVE
+    rc = z_resume(mut vm2, mut state, 1u32)
+    assert rc == B0ED0_CALL_LOOKUP_ENTRY
+    rc = z_resume(mut vm2, mut state, 0xFFF0u32)
+    assert rc == B0ED0_ERR_OOB
+}
+
+test "ppu_native_000b0ed0 step OOB in outer entry, virtual chain and inner emit" {
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    let state: [u32; 40] = [0u32; 40]
+    t_setup_env(mut vm, 0x2400u32, T_LIST_BASE, 0u32)
+    t_set_p_entry(
+        mut vm,
+        T_P0,
+        0u8,
+        0u8,
+        0u8,
+        0xAAAA0000u32,
+        0x6000u32,
+        0x6100u32,
+        0xDEAD0000u32,
+        0xDEAD0004u32,
+    )
+
+    let rc = z_start(mut vm, mut state, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc == B0ED0_CALL_INIT_B
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_FILL_A
+    t_put32(mut vm, (T_STACK + 0x80u32).to_u64(), T_A0)
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_LOOKUP_ACTIVE
+
+    // Skip all loop-2 lookups.
+    while rc == B0ED0_CALL_LOOKUP_ACTIVE && state[B0ED0_ST_PHASE] == 10u32 {
+        rc = z_resume(mut vm, mut state, 0u32)
+    }
+    assert rc == B0ED0_CALL_RESERVE_ALL
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_RESET
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_LOOKUP_ACTIVE
+
+    // Outer slot 0 active, entry P+0x1FC out of range.
+    rc = z_resume(mut vm, mut state, 1u32)
+    assert rc == B0ED0_CALL_LOOKUP_ENTRY
+    rc = z_resume(mut vm, mut state, 0xFFF0u32)
+    assert rc == B0ED0_ERR_OOB
+
+    // Reset to outer entry phase with flag1=0 and flag2 OOB: P=0xFE00
+    // has P+0x1FC in range (0xFFFC) and P+0x2C0 out of range (0x100C0).
+    let vm2: [u8; 0x10000] = [0u8; 0x10000]
+    let state2: [u32; 40] = [0u32; 40]
+    t_setup_env(mut vm2, 0x2400u32, T_LIST_BASE, 0u32)
+    t_put32(mut vm2, 0xFE00u64 + 0x1FCu64, 0u32)
+    vm2[0xFE00u64 + 0x1FCu64] = 0u8
+    let rc2 = z_start(mut vm2, mut state2, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc2 == B0ED0_CALL_INIT_B
+    rc2 = z_resume(mut vm2, mut state2, 0u32)
+    assert rc2 == B0ED0_CALL_FILL_A
+    rc2 = z_resume(mut vm2, mut state2, 0u32)
+    while rc2 == B0ED0_CALL_LOOKUP_ACTIVE && state2[B0ED0_ST_PHASE] == 10u32 {
+        rc2 = z_resume(mut vm2, mut state2, 0u32)
+    }
+    assert rc2 == B0ED0_CALL_RESERVE_ALL
+    rc2 = z_resume(mut vm2, mut state2, 0u32)
+    rc2 = z_resume(mut vm2, mut state2, 0u32)
+    assert rc2 == B0ED0_CALL_LOOKUP_ACTIVE
+    rc2 = z_resume(mut vm2, mut state2, 1u32)
+    assert rc2 == B0ED0_CALL_LOOKUP_ENTRY
+    rc2 = z_resume(mut vm2, mut state2, 0xFE00u32)
+    assert rc2 == B0ED0_ERR_OOB
+
+    // Virtual chain OOB (P -> Q out of range).
+    let vm3: [u8; 0x10000] = [0u8; 0x10000]
+    let state3: [u32; 40] = [0u32; 40]
+    t_setup_env(mut vm3, 0x2400u32, T_LIST_BASE, 0u32)
+    t_set_p_entry(
+        mut vm3,
+        T_P0,
+        0u8,
+        1u8,
+        0u8,
+        0xAAAA0000u32,
+        0x6000u32,
+        0x6100u32,
+        0xDEAD0000u32,
+        0xDEAD0004u32,
+    )
+    t_put32(mut vm3, T_P0.to_u64(), 0xFFFF0000u32)
+    let rc3 = z_start(mut vm3, mut state3, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc3 == B0ED0_CALL_INIT_B
+    rc3 = z_resume(mut vm3, mut state3, 0u32)
+    assert rc3 == B0ED0_CALL_FILL_A
+    rc3 = z_resume(mut vm3, mut state3, 0u32)
+    while rc3 == B0ED0_CALL_LOOKUP_ACTIVE && state3[B0ED0_ST_PHASE] == 10u32 {
+        rc3 = z_resume(mut vm3, mut state3, 0u32)
+    }
+    assert rc3 == B0ED0_CALL_RESERVE_ALL
+    rc3 = z_resume(mut vm3, mut state3, 0u32)
+    rc3 = z_resume(mut vm3, mut state3, 0u32)
+    assert rc3 == B0ED0_CALL_LOOKUP_ACTIVE
+    rc3 = z_resume(mut vm3, mut state3, 1u32)
+    assert rc3 == B0ED0_CALL_LOOKUP_ENTRY
+    rc3 = z_resume(mut vm3, mut state3, T_P0)
+    assert rc3 == B0ED0_ERR_OOB
+
+    // Emit descriptor OOB after a successful FILL_C.
+    let vm4: [u8; 0x10000] = [0u8; 0x10000]
+    let state4: [u32; 40] = [0u32; 40]
+    t_setup_env(mut vm4, 0x2400u32, T_LIST_BASE, 0u32)
+    t_set_p_entry(
+        mut vm4,
+        T_P0,
+        0u8,
+        0u8,
+        0u8,
+        0xAAAA0000u32,
+        0x6000u32,
+        0x6100u32,
+        0xDEAD0000u32,
+        0xDEAD0004u32,
+    )
+    let rc4 = z_start(mut vm4, mut state4, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc4 == B0ED0_CALL_INIT_B
+    rc4 = z_resume(mut vm4, mut state4, 0u32)
+    assert rc4 == B0ED0_CALL_FILL_A
+    t_put32(mut vm4, (T_STACK + 0x80u32).to_u64(), T_A0)
+    rc4 = z_resume(mut vm4, mut state4, 0u32)
+    while rc4 == B0ED0_CALL_LOOKUP_ACTIVE && state4[B0ED0_ST_PHASE] == 10u32 {
+        rc4 = z_resume(mut vm4, mut state4, 0u32)
+    }
+    assert rc4 == B0ED0_CALL_RESERVE_ALL
+    rc4 = z_resume(mut vm4, mut state4, 0u32)
+    rc4 = z_resume(mut vm4, mut state4, 0u32)
+    assert rc4 == B0ED0_CALL_LOOKUP_ACTIVE
+    rc4 = z_resume(mut vm4, mut state4, 1u32)
+    assert rc4 == B0ED0_CALL_LOOKUP_ENTRY
+    rc4 = z_resume(mut vm4, mut state4, T_P0)
+    assert rc4 == B0ED0_CALL_RESERVE_ONE
+    rc4 = z_resume(mut vm4, mut state4, 0u32)
+    assert rc4 == B0ED0_CALL_FILL_C
+    rc4 = z_resume(mut vm4, mut state4, 0u32)
+    assert rc4 == B0ED0_CALL_EMIT
+    // Break G's vtable pointer before resuming so the next inner iteration
+    // cannot resolve its emit descriptor? Emit already returned boundary; the
+    // next iteration would hit RESERVE_ONE again. Instead break G vtable
+    // before FILL_C completion in a fresh run below.
+    assert state4[B0ED0_ST_CALL_CTR] == T_EMIT_CODE
+
+    let vm5: [u8; 0x10000] = [0u8; 0x10000]
+    let state5: [u32; 40] = [0u32; 40]
+    t_setup_env(mut vm5, 0x2400u32, T_LIST_BASE, 0u32)
+    t_set_p_entry(
+        mut vm5,
+        T_P0,
+        0u8,
+        0u8,
+        0u8,
+        0xAAAA0000u32,
+        0x6000u32,
+        0x6100u32,
+        0xDEAD0000u32,
+        0xDEAD0004u32,
+    )
+    let rc5 = z_start(mut vm5, mut state5, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc5 == B0ED0_CALL_INIT_B
+    rc5 = z_resume(mut vm5, mut state5, 0u32)
+    assert rc5 == B0ED0_CALL_FILL_A
+    t_put32(mut vm5, (T_STACK + 0x80u32).to_u64(), T_A0)
+    rc5 = z_resume(mut vm5, mut state5, 0u32)
+    while rc5 == B0ED0_CALL_LOOKUP_ACTIVE && state5[B0ED0_ST_PHASE] == 10u32 {
+        rc5 = z_resume(mut vm5, mut state5, 0u32)
+    }
+    assert rc5 == B0ED0_CALL_RESERVE_ALL
+    rc5 = z_resume(mut vm5, mut state5, 0u32)
+    rc5 = z_resume(mut vm5, mut state5, 0u32)
+    assert rc5 == B0ED0_CALL_LOOKUP_ACTIVE
+    rc5 = z_resume(mut vm5, mut state5, 1u32)
+    assert rc5 == B0ED0_CALL_LOOKUP_ENTRY
+    rc5 = z_resume(mut vm5, mut state5, T_P0)
+    assert rc5 == B0ED0_CALL_RESERVE_ONE
+    // Make list destination out of range so append_entry_init fails.
+    t_put32(mut vm5, T_LIST_EA.to_u64() + 4u64, 0xFFFFu32)
+    rc5 = z_resume(mut vm5, mut state5, 0u32)
+    assert rc5 == B0ED0_ERR_OOB
+}
+
+test "ppu_native_000b0ed0 step OOB in emit descriptor and finish temp" {
+    // Fresh run reaching FILL_C then corrupting G's vtable before resuming.
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    let state: [u32; 40] = [0u32; 40]
+    t_setup_env(mut vm, 0x2400u32, T_LIST_BASE, 0u32)
+    t_set_p_entry(
+        mut vm,
+        T_P0,
+        0u8,
+        0u8,
+        0u8,
+        0xAAAA0000u32,
+        0x6000u32,
+        0x6100u32,
+        0xDEAD0000u32,
+        0xDEAD0004u32,
+    )
+    let rc = z_start(mut vm, mut state, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc == B0ED0_CALL_INIT_B
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_FILL_A
+    t_put32(mut vm, (T_STACK + 0x80u32).to_u64(), T_A0)
+    rc = z_resume(mut vm, mut state, 0u32)
+    while rc == B0ED0_CALL_LOOKUP_ACTIVE && state[B0ED0_ST_PHASE] == 10u32 {
+        rc = z_resume(mut vm, mut state, 0u32)
+    }
+    assert rc == B0ED0_CALL_RESERVE_ALL
+    rc = z_resume(mut vm, mut state, 0u32)
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_LOOKUP_ACTIVE
+    rc = z_resume(mut vm, mut state, 1u32)
+    assert rc == B0ED0_CALL_LOOKUP_ENTRY
+    rc = z_resume(mut vm, mut state, T_P0)
+    assert rc == B0ED0_CALL_RESERVE_ONE
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_FILL_C
+    t_put32(mut vm, T_G.to_u64(), 0xFFF0u32) // vt+0x54 OOB
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_ERR_OOB
+
+    // Fresh run where RESET corrupts the saved C pointer so finish copy OOBs.
+    let vm2: [u8; 0x10000] = [0u8; 0x10000]
+    let state2: [u32; 40] = [0u32; 40]
+    t_setup_env(mut vm2, 0x2400u32, T_LIST_BASE, 0u32)
+    t_set_p_entry(
+        mut vm2,
+        T_P0,
+        0u8,
+        0u8,
+        0u8,
+        0xAAAA0000u32,
+        0x6000u32,
+        0x6100u32,
+        0xDEAD0000u32,
+        0xDEAD0004u32,
+    )
+    let rc2 = z_start(mut vm2, mut state2, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc2 == B0ED0_CALL_INIT_B
+    rc2 = z_resume(mut vm2, mut state2, 0u32)
+    assert rc2 == B0ED0_CALL_FILL_A
+    t_put32(mut vm2, (T_STACK + 0x80u32).to_u64(), T_A0)
+    rc2 = z_resume(mut vm2, mut state2, 0u32)
+    while rc2 == B0ED0_CALL_LOOKUP_ACTIVE && state2[B0ED0_ST_PHASE] == 10u32 {
+        rc2 = z_resume(mut vm2, mut state2, 0u32)
+    }
+    assert rc2 == B0ED0_CALL_RESERVE_ALL
+    rc2 = z_resume(mut vm2, mut state2, 0u32)
+    assert rc2 == B0ED0_CALL_RESET
+    // Corrupt the saved C pointer low word to near vm end.
+    t_put32(mut vm2, (T_STACK + 0x2B0u32).to_u64() + 4u64, 0xFFF8u32)
+    rc2 = z_resume(mut vm2, mut state2, 0u32)
+    assert rc2 == B0ED0_CALL_LOOKUP_ACTIVE
+    rc2 = z_resume(mut vm2, mut state2, 1u32)
+    assert rc2 == B0ED0_CALL_LOOKUP_ENTRY
+    rc2 = z_resume(mut vm2, mut state2, T_P0)
+    assert rc2 == B0ED0_CALL_RESERVE_ONE
+    rc2 = z_resume(mut vm2, mut state2, 0u32)
+    assert rc2 == B0ED0_CALL_FILL_C
+    assert state2[B0ED0_ST_ARG3] == 0xFFF8u32
+    rc2 = z_resume(mut vm2, mut state2, 0u32)
+    assert rc2 == B0ED0_ERR_OOB
+}
+
+test "ppu_native_000b0ed0 step handles active slot 119 and exits after inner loop" {
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    let state: [u32; 40] = [0u32; 40]
+    t_setup_env(mut vm, 0x2400u32, T_LIST_BASE, 0u32)
+    t_set_p_entry(
+        mut vm,
+        T_P0,
+        0u8,
+        0u8,
+        0u8,
+        0xAAAA0000u32,
+        0x6000u32,
+        0x6100u32,
+        0xDEAD0000u32,
+        0xDEAD0004u32,
+    )
+
+    let rc = z_start(mut vm, mut state, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc == B0ED0_CALL_INIT_B
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_FILL_A
+    t_put32(mut vm, (T_STACK + 0x80u32).to_u64(), T_A0)
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_LOOKUP_ACTIVE
+
+    let reserve_one: u32 = 0u32
+    let emits: u32 = 0u32
+    while rc != B0ED0_OK {
+        assert rc > 0i32
+        match rc {
+            B0ED0_CALL_LOOKUP_ACTIVE => {
+                let i = state[B0ED0_ST_ARG4]
+                let active: u32 = if i == 119u32 { 1u32 } else { 0u32 }
+                rc = z_resume(mut vm, mut state, active)
+            }
+            B0ED0_CALL_LOOKUP_ENTRY => {
+                assert state[B0ED0_ST_ARG4] == 119u32
+                rc = z_resume(mut vm, mut state, T_P0)
+            }
+            B0ED0_CALL_RESERVE_ALL => {
+                assert state[B0ED0_ST_ARG4] == 1u32
+                assert state[B0ED0_ST_ARG4_HI] == 0u32
+                rc = z_resume(mut vm, mut state, 0u32)
+            }
+            B0ED0_CALL_RESET => {
+                rc = z_resume(mut vm, mut state, 0u32)
+            }
+            B0ED0_CALL_RESERVE_ONE => {
+                assert state[B0ED0_ST_ARG4] == 1u32
+                reserve_one += 1u32
+                rc = z_resume(mut vm, mut state, 0u32)
+            }
+            B0ED0_CALL_FILL_C => {
+                assert state[B0ED0_ST_ARG6] == T_LIST_BASE
+                assert state[B0ED0_ST_ARG10] == T_LIST_BASE + 0x10u32
+                t_put32(mut vm, (T_STACK + 0x98u32).to_u64(), 0xA1A2A3A4u32)
+                t_put32(mut vm, (T_STACK + 0x9Cu32).to_u64(), 0xB1B2B3B4u32)
+                t_put32(mut vm, (T_STACK + 0xA0u32).to_u64(), 0xC1C2C3C4u32)
+                rc = z_resume(mut vm, mut state, 0u32)
+            }
+            B0ED0_CALL_EMIT => {
+                assert state[B0ED0_ST_ARG4] == 0x40u32 // acc 0 + 0x40
+                assert state[B0ED0_ST_ARG6] == 0xFFFFFFFFu32 // ~0
+                emits += 1u32
+                rc = z_resume(mut vm, mut state, 0u32)
+            }
+            _ => {
+                assert false
+            }
+        }
+    }
+    assert rc == B0ED0_OK
+    assert reserve_one == 1u32
+    assert emits == 1u32
+    assert t_get32(vm, T_LIST_EA.to_u64() + 4u64) == 1u32
+    let e0 = T_LIST_BASE.to_u64()
+    assert t_get32(vm, e0) == 1u32
+    assert t_get32(vm, e0 + 4u64) == 0u32
+    assert t_get32(vm, e0 + 0x34u64) == 119u32
+    assert t_get32(vm, e0 + 0x40u64) == 0xA1A2A3A4u32
+    assert t_get32(vm, e0 + 0x44u64) == 0xB1B2B3B4u32
+    assert t_get32(vm, e0 + 0x48u64) == 0xC1C2C3C4u32
+}
+
+test "ppu_native_000b0ed0 step covers remaining OOB branches" {
+    // (a) PH_AFTER_ACC: M address (r30 - 0x7FB0) out of range.
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    let state: [u32; 40] = [0u32; 40]
+    t_setup_env(mut vm, 0x2400u32, T_LIST_BASE, 0u32)
+    t_put32(mut vm, T_R30_EA.to_u64(), 0x1000u32)
+    let rc = z_start(mut vm, mut state, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc == B0ED0_CALL_INIT_B
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_FILL_A
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_ERR_OOB
+
+    // (b) PH_AFTER_CTOR: slot target out of range inside slot_commit.
+    let vm2: [u8; 0x10000] = [0u8; 0x10000]
+    let state2: [u32; 40] = [0u32; 40]
+    t_setup_env(mut vm2, 0u32, T_LIST_BASE, 0u32)
+    rc = z_start(mut vm2, mut state2, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc == B0ED0_CALL_ALLOC
+    rc = z_resume(mut vm2, mut state2, 0x7000u32)
+    assert rc == B0ED0_CALL_CTOR
+    t_put32(mut vm2, T_SLOT.to_u64(), 0xFFFF0000u32)
+    rc = z_resume(mut vm2, mut state2, 0u32)
+    assert rc == B0ED0_ERR_OOB
+
+    // (c) Virtual descriptor V = be32(Q+0x14) out of range.
+    let vm3: [u8; 0x10000] = [0u8; 0x10000]
+    let state3: [u32; 40] = [0u32; 40]
+    t_setup_env(mut vm3, 0x2400u32, T_LIST_BASE, 0u32)
+    t_set_p_entry(
+        mut vm3,
+        T_P0,
+        0u8,
+        1u8,
+        0u8,
+        0xAAAA0000u32,
+        0x6000u32,
+        0x6100u32,
+        0xDEAD0000u32,
+        0xDEAD0004u32,
+    )
+    t_put32(mut vm3, 0x6014u64, 0xFFFF0000u32)
+    let rc3 = z_start(mut vm3, mut state3, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc3 == B0ED0_CALL_INIT_B
+    rc3 = z_resume(mut vm3, mut state3, 0u32)
+    assert rc3 == B0ED0_CALL_FILL_A
+    rc3 = z_resume(mut vm3, mut state3, 0u32)
+    while rc3 == B0ED0_CALL_LOOKUP_ACTIVE && state3[B0ED0_ST_PHASE] == 10u32 {
+        rc3 = z_resume(mut vm3, mut state3, 0u32)
+    }
+    assert rc3 == B0ED0_CALL_RESERVE_ALL
+    rc3 = z_resume(mut vm3, mut state3, 0u32)
+    rc3 = z_resume(mut vm3, mut state3, 0u32)
+    assert rc3 == B0ED0_CALL_LOOKUP_ACTIVE
+    rc3 = z_resume(mut vm3, mut state3, 1u32)
+    assert rc3 == B0ED0_CALL_LOOKUP_ENTRY
+    rc3 = z_resume(mut vm3, mut state3, T_P0)
+    assert rc3 == B0ED0_ERR_OOB
+
+    // (d) Emit descriptor pointer V out of range (vt+0x54 valid, V invalid).
+    let vm4: [u8; 0x10000] = [0u8; 0x10000]
+    let state4: [u32; 40] = [0u32; 40]
+    t_setup_env(mut vm4, 0x2400u32, T_LIST_BASE, 0u32)
+    t_set_p_entry(
+        mut vm4,
+        T_P0,
+        0u8,
+        0u8,
+        0u8,
+        0xAAAA0000u32,
+        0x6000u32,
+        0x6100u32,
+        0xDEAD0000u32,
+        0xDEAD0004u32,
+    )
+    let rc4 = z_start(mut vm4, mut state4, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc4 == B0ED0_CALL_INIT_B
+    rc4 = z_resume(mut vm4, mut state4, 0u32)
+    assert rc4 == B0ED0_CALL_FILL_A
+    t_put32(mut vm4, (T_STACK + 0x80u32).to_u64(), T_A0)
+    rc4 = z_resume(mut vm4, mut state4, 0u32)
+    while rc4 == B0ED0_CALL_LOOKUP_ACTIVE && state4[B0ED0_ST_PHASE] == 10u32 {
+        rc4 = z_resume(mut vm4, mut state4, 0u32)
+    }
+    assert rc4 == B0ED0_CALL_RESERVE_ALL
+    rc4 = z_resume(mut vm4, mut state4, 0u32)
+    rc4 = z_resume(mut vm4, mut state4, 0u32)
+    assert rc4 == B0ED0_CALL_LOOKUP_ACTIVE
+    rc4 = z_resume(mut vm4, mut state4, 1u32)
+    assert rc4 == B0ED0_CALL_LOOKUP_ENTRY
+    rc4 = z_resume(mut vm4, mut state4, T_P0)
+    assert rc4 == B0ED0_CALL_RESERVE_ONE
+    rc4 = z_resume(mut vm4, mut state4, 0u32)
+    assert rc4 == B0ED0_CALL_FILL_C
+    t_put32(mut vm4, 0x2254u64, 0xFFFF0000u32) // emit V descriptor OOB
+    rc4 = z_resume(mut vm4, mut state4, 0u32)
+    assert rc4 == B0ED0_ERR_OOB
+
+    // (e) Emit G pointer itself becomes out of range.
+    let vm5: [u8; 0x10000] = [0u8; 0x10000]
+    let state5: [u32; 40] = [0u32; 40]
+    t_setup_env(mut vm5, 0x2400u32, T_LIST_BASE, 0u32)
+    t_set_p_entry(
+        mut vm5,
+        T_P0,
+        0u8,
+        0u8,
+        0u8,
+        0xAAAA0000u32,
+        0x6000u32,
+        0x6100u32,
+        0xDEAD0000u32,
+        0xDEAD0004u32,
+    )
+    let rc5 = z_start(mut vm5, mut state5, T_STACK, T_CTX, T_TOC, 0u32)
+    assert rc5 == B0ED0_CALL_INIT_B
+    rc5 = z_resume(mut vm5, mut state5, 0u32)
+    assert rc5 == B0ED0_CALL_FILL_A
+    t_put32(mut vm5, (T_STACK + 0x80u32).to_u64(), T_A0)
+    rc5 = z_resume(mut vm5, mut state5, 0u32)
+    while rc5 == B0ED0_CALL_LOOKUP_ACTIVE && state5[B0ED0_ST_PHASE] == 10u32 {
+        rc5 = z_resume(mut vm5, mut state5, 0u32)
+    }
+    assert rc5 == B0ED0_CALL_RESERVE_ALL
+    rc5 = z_resume(mut vm5, mut state5, 0u32)
+    rc5 = z_resume(mut vm5, mut state5, 0u32)
+    assert rc5 == B0ED0_CALL_LOOKUP_ACTIVE
+    rc5 = z_resume(mut vm5, mut state5, 1u32)
+    assert rc5 == B0ED0_CALL_LOOKUP_ENTRY
+    rc5 = z_resume(mut vm5, mut state5, T_P0)
+    assert rc5 == B0ED0_CALL_RESERVE_ONE
+    rc5 = z_resume(mut vm5, mut state5, 0u32)
+    assert rc5 == B0ED0_CALL_FILL_C
+    t_put32(mut vm5, T_CTX.to_u64(), 0xFFFF0000u32)
+    rc5 = z_resume(mut vm5, mut state5, 0u32)
+    assert rc5 == B0ED0_ERR_OOB
+}
+
+// ============================================================================
+// 10. Zero heap allocation budget for every public entry point
+// ============================================================================
+
+test "ppu_native_000b0ed0 public kernels run under zero-alloc budget" {
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    let state: [u32; 40] = [0u32; 40]
+    t_setup_fast_scenario(mut vm)
+
+    let (rc_a, _acc_a) = z_accumulate_weights(mut vm, T_CTX, T_STACK + 0xA8u32)
+    assert rc_a == B0ED0_OK
+    assert z_contribution(8u32, 0u32, 0u8) == 2u32
+    let (enter_o, r22_o) = z_outer_count(0u32, 0u32, 0u8)
+    assert enter_o
+    assert r22_o == 1u32
+
+    let active: [u8; 120] = [0u8; 120]
+    let flags: [u8; 120] = [0u8; 120]
+    let (rc_s, _tot_s) = z_sum_contributions(vm, T_STACK + 0xA8u32, 12u32, active, flags)
+    assert rc_s == B0ED0_OK
+
+    let (rc_i, e_i) = z_append_init(
+        mut vm,
+        T_LIST_EA,
+        8u32,
+        0u32,
+        2u32,
+        0x1234u32,
+    )
+    assert rc_i == B0ED0_OK
+    assert e_i == T_LIST_BASE + 2u32 * 0x50u32
+    t_put32(mut vm, (T_STACK + 0x98u32).to_u64(), 0x12345678u32)
+    assert z_append_finish(mut vm, e_i, T_STACK + 0x98u32) == B0ED0_OK
+
+    t_put32(mut vm, T_SLOT.to_u64(), 0u32)
+    t_put32(mut vm, 0x7100u64, 0u32)
+    let (rc_c, _d) = z_slot_commit(mut vm, T_SLOT, 0x7100u32)
+    assert rc_c == B0ED0_OK
+
+    let rc = z_start(mut vm, mut state, T_STACK, T_CTX, T_TOC, 0x1234u32)
+    assert rc == B0ED0_CALL_INIT_B
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_FILL_A
+    t_put32(mut vm, (T_STACK + 0x80u32).to_u64(), T_A0)
+    rc = z_resume(mut vm, mut state, 0u32)
+    assert rc == B0ED0_CALL_LOOKUP_ACTIVE
+    // Finish the entire run with all lookups inactive under the same budget.
+    while rc != B0ED0_OK {
+        assert rc > 0i32
+        match rc {
+            B0ED0_CALL_LOOKUP_ACTIVE => {
+                rc = z_resume(mut vm, mut state, 0u32)
+            }
+            B0ED0_CALL_RESERVE_ALL => {
+                rc = z_resume(mut vm, mut state, 0u32)
+            }
+            B0ED0_CALL_RESET => {
+                rc = z_resume(mut vm, mut state, 0u32)
+            }
+            _ => {
+                assert false
+            }
+        }
+    }
+    assert rc == B0ED0_OK
+}

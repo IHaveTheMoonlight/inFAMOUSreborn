@@ -1,0 +1,402 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable GPU-agnostic
+// RSX volumetric fog, TAA, sky/atmosphere, RGBA8 readback/diff and texture
+// format kernels in ps3_rsx_backend and ps3_rsx_core.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_rsx_env_fast_kernel_addr(slot) and call them directly on the hot
+// path.
+//
+// Slot map (blood_rsx_env_fast_kernel_count() == 16):
+//   0  blood_rsx8_henyey_greenstein_batch_fast       ps3_rsx_backend.native_rsx_henyey_greenstein_batch
+//   1  blood_rsx8_height_fog_transmittance_batch_fast ps3_rsx_backend.native_rsx_height_fog_transmittance_batch
+//   2  blood_rsx8_froxel_integrate_column_fast       ps3_rsx_backend.native_rsx_froxel_integrate_column
+//   3  blood_rsx8_rgb_to_ycocg_batch_fast            ps3_rsx_backend.native_rsx_rgb_to_ycocg_batch
+//   4  blood_rsx8_ycocg_to_rgb_batch_fast            ps3_rsx_backend.native_rsx_ycocg_to_rgb_batch
+//   5  blood_rsx8_taa_variance_clamp_3x3_fast        ps3_rsx_backend.native_rsx_taa_variance_clamp_3x3
+//   6  blood_rsx8_taa_blend_rgb_batch_fast           ps3_rsx_backend.native_rsx_taa_blend_rgb_batch
+//   7  blood_rsx8_rayleigh_mie_sky_batch_fast        ps3_rsx_backend.native_rsx_rayleigh_mie_sky_batch
+//   8  blood_rsx8_cubemap_uv_to_dir_batch_fast       ps3_rsx_backend.native_rsx_cubemap_uv_to_dir_batch
+//   9  blood_rsx8_equirect_uv_to_dir_batch_fast      ps3_rsx_backend.native_rsx_equirect_uv_to_dir_batch
+//  10  blood_rsx8_rgba8_swap_rb_simd_fast            ps3_rsx_backend.native_rsx_rgba8_swap_rb_simd
+//  11  blood_rsx8_copy_flip_y_rows_simd_fast         ps3_rsx_backend.native_rsx_copy_flip_y_rows_simd
+//  12  blood_rsx8_find_diff_bbox_rgba8_fast          ps3_rsx_backend.native_rsx_find_diff_bbox_rgba8
+//  13  blood_rsx8_classify_tex_format_fast          ps3_rsx_core.native_rsx_classify_tex_format
+//  14  blood_rsx8_unpack_sampler_regs_fast          ps3_rsx_core.native_rsx_unpack_sampler_regs
+//  15  blood_rsx8_calc_tex_mip_total_bytes_fast     ps3_rsx_core.native_rsx_calc_tex_mip_total_bytes
+// ============================================================================
+
+extern service RsxEnvTaaFastKernels {
+    @c_symbol("blood_rsx8_henyey_greenstein_batch_fast")
+    fn henyey_greenstein_batch_fast() -> std.ffi.CFn<fn([f32], u32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx8_height_fog_transmittance_batch_fast")
+    fn height_fog_transmittance_batch_fast() -> std.ffi.CFn<fn(f32, [f32], [f32], u32, f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx8_froxel_integrate_column_fast")
+    fn froxel_integrate_column_fast() -> std.ffi.CFn<fn([f32], [f32], u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx8_rgb_to_ycocg_batch_fast")
+    fn rgb_to_ycocg_batch_fast() -> std.ffi.CFn<fn([f32], u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx8_ycocg_to_rgb_batch_fast")
+    fn ycocg_to_rgb_batch_fast() -> std.ffi.CFn<fn([f32], u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx8_taa_variance_clamp_3x3_fast")
+    fn taa_variance_clamp_3x3_fast() -> std.ffi.CFn<fn([f32], [f32], f32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx8_taa_blend_rgb_batch_fast")
+    fn taa_blend_rgb_batch_fast() -> std.ffi.CFn<fn([f32], [f32], u32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx8_rayleigh_mie_sky_batch_fast")
+    fn rayleigh_mie_sky_batch_fast() -> std.ffi.CFn<fn([f32], u32, [f32], f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx8_cubemap_uv_to_dir_batch_fast")
+    fn cubemap_uv_to_dir_batch_fast() -> std.ffi.CFn<fn(u32, [f32], u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx8_equirect_uv_to_dir_batch_fast")
+    fn equirect_uv_to_dir_batch_fast() -> std.ffi.CFn<fn([f32], u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx8_rgba8_swap_rb_simd_fast")
+    fn rgba8_swap_rb_simd_fast() -> std.ffi.CFn<fn([u8], mut [u8], u32) -> i32>
+    @c_symbol("blood_rsx8_copy_flip_y_rows_simd_fast")
+    fn copy_flip_y_rows_simd_fast() -> std.ffi.CFn<fn([u8], u32, mut [u8], u32, u32, u32) -> i32>
+    @c_symbol("blood_rsx8_find_diff_bbox_rgba8_fast")
+    fn find_diff_bbox_rgba8_fast() -> std.ffi.CFn<fn([u8], [u8], u32, u32, u32, u8, mut [u32]) -> i32>
+    @c_symbol("blood_rsx8_classify_tex_format_fast")
+    fn classify_tex_format_fast() -> std.ffi.CFn<fn(u32, mut [u32]) -> i32>
+    @c_symbol("blood_rsx8_unpack_sampler_regs_fast")
+    fn unpack_sampler_regs_fast() -> std.ffi.CFn<fn(u32, u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_rsx8_calc_tex_mip_total_bytes_fast")
+    fn calc_tex_mip_total_bytes_fast() -> std.ffi.CFn<fn(u32, u32, u32, u32, u32, u32, mut [u64]) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: volumetric fog
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx8_henyey_greenstein_batch_fast", signal_safe: true)
+pub fn blood_rsx8_henyey_greenstein_batch_fast_impl(
+    cos_theta: [f32],
+    count: u32,
+    g: f32,
+    mut out_phase: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_henyey_greenstein_batch(
+        cos_theta,
+        count,
+        g,
+        mut out_phase,
+    )
+}
+
+@c_fn("blood_rsx8_height_fog_transmittance_batch_fast", signal_safe: true)
+pub fn blood_rsx8_height_fog_transmittance_batch_fast_impl(
+    cam_y: f32,
+    world_y: [f32],
+    dist: [f32],
+    count: u32,
+    base_density: f32,
+    height_falloff: f32,
+    mut out_trans: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_height_fog_transmittance_batch(
+        cam_y,
+        world_y,
+        dist,
+        count,
+        base_density,
+        height_falloff,
+        mut out_trans,
+    )
+}
+
+@c_fn("blood_rsx8_froxel_integrate_column_fast", signal_safe: true)
+pub fn blood_rsx8_froxel_integrate_column_fast_impl(
+    in_scat_ext4: [f32],
+    slice_depths: [f32],
+    slice_count: u32,
+    mut out_accum_trans4: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_froxel_integrate_column(
+        in_scat_ext4,
+        slice_depths,
+        slice_count,
+        mut out_accum_trans4,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: TAA
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx8_rgb_to_ycocg_batch_fast", signal_safe: true)
+pub fn blood_rsx8_rgb_to_ycocg_batch_fast_impl(
+    src_rgb: [f32],
+    count: u32,
+    mut dst_ycocg: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_rgb_to_ycocg_batch(src_rgb, count, mut dst_ycocg)
+}
+
+@c_fn("blood_rsx8_ycocg_to_rgb_batch_fast", signal_safe: true)
+pub fn blood_rsx8_ycocg_to_rgb_batch_fast_impl(
+    src_ycocg: [f32],
+    count: u32,
+    mut dst_rgb: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_ycocg_to_rgb_batch(src_ycocg, count, mut dst_rgb)
+}
+
+@c_fn("blood_rsx8_taa_variance_clamp_3x3_fast", signal_safe: true)
+pub fn blood_rsx8_taa_variance_clamp_3x3_fast_impl(
+    neigh9_rgb: [f32],
+    hist_rgb3: [f32],
+    gamma: f32,
+    mut out_clamped3: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_taa_variance_clamp_3x3(
+        neigh9_rgb,
+        hist_rgb3,
+        gamma,
+        mut out_clamped3,
+    )
+}
+
+@c_fn("blood_rsx8_taa_blend_rgb_batch_fast", signal_safe: true)
+pub fn blood_rsx8_taa_blend_rgb_batch_fast_impl(
+    cur_rgb: [f32],
+    clamped_hist_rgb: [f32],
+    count: u32,
+    alpha: f32,
+    mut out_rgb: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_taa_blend_rgb_batch(
+        cur_rgb,
+        clamped_hist_rgb,
+        count,
+        alpha,
+        mut out_rgb,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: sky / atmosphere
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx8_rayleigh_mie_sky_batch_fast", signal_safe: true)
+pub fn blood_rsx8_rayleigh_mie_sky_batch_fast_impl(
+    view_dirs3: [f32],
+    count: u32,
+    sun_dir3: [f32],
+    sun_intensity: f32,
+    mie_g: f32,
+    mut out_rgb3: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_rayleigh_mie_sky_batch(
+        view_dirs3,
+        count,
+        sun_dir3,
+        sun_intensity,
+        mie_g,
+        mut out_rgb3,
+    )
+}
+
+@c_fn("blood_rsx8_cubemap_uv_to_dir_batch_fast", signal_safe: true)
+pub fn blood_rsx8_cubemap_uv_to_dir_batch_fast_impl(
+    face: u32,
+    uv2: [f32],
+    count: u32,
+    mut out_dir3: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_cubemap_uv_to_dir_batch(
+        face,
+        uv2,
+        count,
+        mut out_dir3,
+    )
+}
+
+@c_fn("blood_rsx8_equirect_uv_to_dir_batch_fast", signal_safe: true)
+pub fn blood_rsx8_equirect_uv_to_dir_batch_fast_impl(
+    uv2: [f32],
+    count: u32,
+    mut out_dir3: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_equirect_uv_to_dir_batch(uv2, count, mut out_dir3)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: RGBA8 readback / flip / diff
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx8_rgba8_swap_rb_simd_fast", signal_safe: true)
+pub fn blood_rsx8_rgba8_swap_rb_simd_fast_impl(
+    src: [u8],
+    mut dst: [u8],
+    pixel_count: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_rgba8_swap_rb_simd(src, mut dst, pixel_count)
+}
+
+@c_fn("blood_rsx8_copy_flip_y_rows_simd_fast", signal_safe: true)
+pub fn blood_rsx8_copy_flip_y_rows_simd_fast_impl(
+    src: [u8],
+    src_pitch: u32,
+    mut dst: [u8],
+    dst_pitch: u32,
+    row_bytes: u32,
+    height: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_copy_flip_y_rows_simd(
+        src,
+        src_pitch,
+        mut dst,
+        dst_pitch,
+        row_bytes,
+        height,
+    )
+}
+
+@c_fn("blood_rsx8_find_diff_bbox_rgba8_fast", signal_safe: true)
+pub fn blood_rsx8_find_diff_bbox_rgba8_fast_impl(
+    a: [u8],
+    b: [u8],
+    width: u32,
+    height: u32,
+    pitch: u32,
+    tolerance: u8,
+    mut out_bbox4: [u32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_find_diff_bbox_rgba8(
+        a,
+        b,
+        width,
+        height,
+        pitch,
+        tolerance,
+        mut out_bbox4,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_core: texture format / sampler / mip footprint
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx8_classify_tex_format_fast", signal_safe: true)
+pub fn blood_rsx8_classify_tex_format_fast_impl(
+    raw_fmt: u32,
+    mut out_info4: [u32],
+) -> i32 {
+    ps3_rsx_core.native_rsx_classify_tex_format(raw_fmt, mut out_info4)
+}
+
+@c_fn("blood_rsx8_unpack_sampler_regs_fast", signal_safe: true)
+pub fn blood_rsx8_unpack_sampler_regs_fast_impl(
+    addr_reg: u32,
+    filter_reg: u32,
+    ctrl0_reg: u32,
+    mut out_fields8: [u32],
+) -> i32 {
+    ps3_rsx_core.native_rsx_unpack_sampler_regs(
+        addr_reg,
+        filter_reg,
+        ctrl0_reg,
+        mut out_fields8,
+    )
+}
+
+@c_fn("blood_rsx8_calc_tex_mip_total_bytes_fast", signal_safe: true)
+pub fn blood_rsx8_calc_tex_mip_total_bytes_fast_impl(
+    raw_fmt: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    mip_levels: u32,
+    is_cubemap: u32,
+    mut out_bytes: [u64],
+) -> i32 {
+    ps3_rsx_core.native_rsx_calc_tex_mip_total_bytes(
+        raw_fmt,
+        width,
+        height,
+        depth,
+        mip_levels,
+        is_cubemap,
+        mut out_bytes,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Raw C function pointer lookup for C/C++ callers (fetch once at init).
+// ----------------------------------------------------------------------------
+
+@export("blood_rsx_env_fast_kernel_addr")
+pub fn blood_rsx_env_fast_kernel_addr(
+    slot: u32,
+) -> u64 needs { RsxEnvTaaFastKernels } {
+    match slot {
+        0u32 => RsxEnvTaaFastKernels.henyey_greenstein_batch_fast().raw(),
+        1u32 => RsxEnvTaaFastKernels.height_fog_transmittance_batch_fast().raw(),
+        2u32 => RsxEnvTaaFastKernels.froxel_integrate_column_fast().raw(),
+        3u32 => RsxEnvTaaFastKernels.rgb_to_ycocg_batch_fast().raw(),
+        4u32 => RsxEnvTaaFastKernels.ycocg_to_rgb_batch_fast().raw(),
+        5u32 => RsxEnvTaaFastKernels.taa_variance_clamp_3x3_fast().raw(),
+        6u32 => RsxEnvTaaFastKernels.taa_blend_rgb_batch_fast().raw(),
+        7u32 => RsxEnvTaaFastKernels.rayleigh_mie_sky_batch_fast().raw(),
+        8u32 => RsxEnvTaaFastKernels.cubemap_uv_to_dir_batch_fast().raw(),
+        9u32 => RsxEnvTaaFastKernels.equirect_uv_to_dir_batch_fast().raw(),
+        10u32 => RsxEnvTaaFastKernels.rgba8_swap_rb_simd_fast().raw(),
+        11u32 => RsxEnvTaaFastKernels.copy_flip_y_rows_simd_fast().raw(),
+        12u32 => RsxEnvTaaFastKernels.find_diff_bbox_rgba8_fast().raw(),
+        13u32 => RsxEnvTaaFastKernels.classify_tex_format_fast().raw(),
+        14u32 => RsxEnvTaaFastKernels.unpack_sampler_regs_fast().raw(),
+        15u32 => RsxEnvTaaFastKernels.calc_tex_mip_total_bytes_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_rsx_env_fast_kernel_count")
+pub fn blood_rsx_env_fast_kernel_count() -> u32 {
+    16u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "rsx_env_taa_bridge kernel count and addr table" {
+    assert blood_rsx_env_fast_kernel_count() == 16u32
+    provide { RsxEnvTaaFastKernels } {
+        let s: u32 = 0u32
+        while s < 16u32 {
+            assert blood_rsx_env_fast_kernel_addr(s) != 0u64
+            s += 1u32
+        }
+        assert blood_rsx_env_fast_kernel_addr(16u32) == 0u64
+        assert blood_rsx_env_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "rsx_env_taa_bridge smoke classify and swap rb" {
+    let info: [u32; 4] = [0u32; 4]
+    assert blood_rsx8_classify_tex_format_fast_impl(0x85u32, mut info) == 1i32
+    assert info[0] == 4u32
+    assert info[1] == 1u32
+    assert info[2] == 1u32
+    assert info[3] == 0u32
+
+    let dxt_info: [u32; 4] = [0u32; 4]
+    assert blood_rsx8_classify_tex_format_fast_impl(0x86u32, mut dxt_info) == 1i32
+    assert dxt_info[0] == 8u32
+    assert dxt_info[1] == 4u32
+    assert dxt_info[2] == 4u32
+    assert dxt_info[3] == 1u32
+
+    let src: [u8; 16] = [
+        1u8, 2u8, 3u8, 4u8,
+        5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8,
+        13u8, 14u8, 15u8, 16u8,
+    ]
+    let dst: [u8; 16] = [0u8; 16]
+    assert blood_rsx8_rgba8_swap_rb_simd_fast_impl(src, mut dst, 4u32) == 4i32
+    assert dst[0] == 3u8 && dst[1] == 2u8 && dst[2] == 1u8 && dst[3] == 4u8
+    assert dst[4] == 7u8 && dst[5] == 6u8 && dst[6] == 5u8 && dst[7] == 8u8
+    assert dst[8] == 11u8 && dst[9] == 10u8 && dst[10] == 9u8 && dst[11] == 12u8
+    assert dst[12] == 15u8 && dst[13] == 14u8 && dst[14] == 13u8 && dst[15] == 16u8
+}

@@ -20,7 +20,6 @@ namespace ps3_hle_codec
 @overflow(wrap)
 pub fn native_codec_lpc_restore_fixed_i32(mut samples: [i32], count: u32, order: u32) -> i32 {
     let n = count.to_u64()
-    let ord = order.to_u64()
     if order > 4u32 || count < order || samples.len() < n {
         return -1i32
     }
@@ -28,24 +27,57 @@ pub fn native_codec_lpc_restore_fixed_i32(mut samples: [i32], count: u32, order:
         return count.to_i32()
     }
 
-    let i: u64 = ord
-    while i < n {
-        let residual = samples[i].to_i64()
-        let s1 = samples[i - 1u64].to_i64()
-        let pred: i64 = if order == 1u32 {
-            s1
-        } else if order == 2u32 {
-            2i64 * s1 - samples[i - 2u64].to_i64()
-        } else if order == 3u32 {
-            3i64 * s1 - 3i64 * samples[i - 2u64].to_i64() + samples[i - 3u64].to_i64()
-        } else {
-            4i64 * s1
-                - 6i64 * samples[i - 2u64].to_i64()
-                + 4i64 * samples[i - 3u64].to_i64()
-                - samples[i - 4u64].to_i64()
+    if order == 1u32 {
+        let s1 = samples[0u64].to_i64()
+        let i: u64 = 1u64
+        while i < n {
+            let out = (samples[i].to_i64() + s1).to_i32()
+            samples[i] = out
+            s1 = out.to_i64()
+            i = i + 1u64
         }
-        samples[i] = (residual + pred).to_i32()
-        i = i + 1u64
+    } else if order == 2u32 {
+        let s2 = samples[0u64].to_i64()
+        let s1 = samples[1u64].to_i64()
+        let i: u64 = 2u64
+        while i < n {
+            let pred = 2i64 * s1 - s2
+            let out = (samples[i].to_i64() + pred).to_i32()
+            samples[i] = out
+            s2 = s1
+            s1 = out.to_i64()
+            i = i + 1u64
+        }
+    } else if order == 3u32 {
+        let s3 = samples[0u64].to_i64()
+        let s2 = samples[1u64].to_i64()
+        let s1 = samples[2u64].to_i64()
+        let i: u64 = 3u64
+        while i < n {
+            let pred = 3i64 * s1 - 3i64 * s2 + s3
+            let out = (samples[i].to_i64() + pred).to_i32()
+            samples[i] = out
+            s3 = s2
+            s2 = s1
+            s1 = out.to_i64()
+            i = i + 1u64
+        }
+    } else {
+        let s4 = samples[0u64].to_i64()
+        let s3 = samples[1u64].to_i64()
+        let s2 = samples[2u64].to_i64()
+        let s1 = samples[3u64].to_i64()
+        let i: u64 = 4u64
+        while i < n {
+            let pred = 4i64 * s1 - 6i64 * s2 + 4i64 * s3 - s4
+            let out = (samples[i].to_i64() + pred).to_i32()
+            samples[i] = out
+            s4 = s3
+            s3 = s2
+            s2 = s1
+            s1 = out.to_i64()
+            i = i + 1u64
+        }
     }
     count.to_i32()
 }
@@ -82,10 +114,21 @@ pub fn native_codec_lpc_restore_fir_i32(
     let sh = shift.to_i64()
     let i: u64 = ord
     while i < n {
-        let acc: i64 = 0i64
+        let acc0: i64 = 0i64
+        let acc1: i64 = 0i64
+        let acc2: i64 = 0i64
+        let acc3: i64 = 0i64
         let j: u64 = 0u64
+        while j + 4u64 <= ord {
+            acc0 = acc0 + coeffs[j].to_i64() * samples[i - 1u64 - j].to_i64()
+            acc1 = acc1 + coeffs[j + 1u64].to_i64() * samples[i - 2u64 - j].to_i64()
+            acc2 = acc2 + coeffs[j + 2u64].to_i64() * samples[i - 3u64 - j].to_i64()
+            acc3 = acc3 + coeffs[j + 3u64].to_i64() * samples[i - 4u64 - j].to_i64()
+            j = j + 4u64
+        }
+        let acc = (acc0 + acc1) + (acc2 + acc3)
         while j < ord {
-            acc = acc + (coeffs[j].to_i64() * samples[i - 1u64 - j].to_i64())
+            acc = acc + coeffs[j].to_i64() * samples[i - 1u64 - j].to_i64()
             j = j + 1u64
         }
         let residual = samples[i].to_i64()

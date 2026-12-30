@@ -109,20 +109,17 @@ pub fn native_zlib_build_huff_table(
         return -1i32
     }
 
-    // Validate all code lengths before touching any output storage.
+    // Validate all code lengths and accumulate counts in one pass; only
+    // stack storage is touched, so outputs stay untouched on rejection.
+    let local_counts: [u16; 16] = [0u16; 16]
     let i: u64 = 0u64
     while i < n {
-        if code_lens[i] > 15u8 {
+        let cl = code_lens[i]
+        if cl > 15u8 {
             return -1i32
         }
-        i += 1u64
-    }
-
-    let local_counts: [u16; 16] = [0u16; 16]
-    i = 0u64
-    while i < n {
-        let len = code_lens[i].to_u64()
-        if len != 0u64 {
+        if cl != 0u8 {
+            let len = cl.to_u64()
             local_counts[len] = local_counts[len] + 1u16
         }
         i += 1u64
@@ -263,6 +260,27 @@ pub fn native_zlib_huff_decode_sym(
     -2i32
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn zlibh_copy_span(
+    mut dst: [u8],
+    dst_pos: u64,
+    src: [u8],
+    src_pos: u64,
+    count: u64,
+) {
+    let k: u64 = 0u64
+    while k + 16u64 <= count {
+        let chunk = std.simd.u8x16.load_slice(src, src_pos + k)
+        std.simd.u8x16.store_slice(chunk, mut dst, dst_pos + k)
+        k += 16u64
+    }
+    while k < count {
+        dst[dst_pos + k] = src[src_pos + k]
+        k += 1u64
+    }
+}
+
 // ----------------------------------------------------------------------------
 // RFC 1951 stored (uncompressed) block decoder.
 //
@@ -322,11 +340,7 @@ pub fn native_zlib_inflate_stored_block(
         return -1i32
     }
 
-    let i: u64 = 0u64
-    while i < len {
-        dst[dpos + i] = src[payload_pos + i]
-        i += 1u64
-    }
+    zlibh_copy_span(mut dst, dpos, src, payload_pos, len)
 
     state[0] = payload_pos + len
     state[1] = 0u64

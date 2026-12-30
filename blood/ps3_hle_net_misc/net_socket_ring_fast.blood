@@ -11,6 +11,27 @@ namespace ps3_hle_net_misc
 // heap allocations (@budget(max_heap_allocs: 0), @overflow(wrap)).
 // ============================================================================
 
+@inline(always)
+@overflow(wrap)
+priv fn nring_copy_span(
+    mut dst: [u8],
+    dst_pos: u64,
+    src: [u8],
+    src_pos: u64,
+    count: u64,
+) {
+    let k: u64 = 0u64
+    while k + 16u64 <= count {
+        let chunk = std.simd.u8x16.load_slice(src, src_pos + k)
+        std.simd.u8x16.store_slice(chunk, mut dst, dst_pos + k)
+        k += 16u64
+    }
+    while k < count {
+        dst[dst_pos + k] = src[src_pos + k]
+        k += 1u64
+    }
+}
+
 // ----------------------------------------------------------------------------
 // Parse a big-endian IPv4/UDP datagram.
 //
@@ -130,14 +151,18 @@ pub fn native_net_dgram_ring_push(
         }
         k += 1u32
     }
-    let i: u64 = 0u64
-    while i < len64 {
-        ring[pos] = payload[i]
-        pos += 1u64
+    let first = if len64 <= cap64 - pos { len64 } else { cap64 - pos }
+    if first > 0u64 {
+        nring_copy_span(mut ring, pos, payload, 0u64, first)
+        pos += first
         if pos >= cap64 {
             pos = 0u64
         }
-        i += 1u64
+    }
+    if first < len64 {
+        let rest = len64 - first
+        nring_copy_span(mut ring, 0u64, payload, first, rest)
+        pos = rest
     }
 
     meta[1] = pos.to_u32()
@@ -207,17 +232,24 @@ pub fn native_net_dgram_ring_pop(
     }
 
     let src_pos = pos
-    let i: u64 = 0u64
-    while i < msg_len64 {
-        out_payload[i] = ring[src_pos]
-        src_pos += 1u64
-        if src_pos >= cap64 {
-            src_pos = 0u64
-        }
-        i += 1u64
+    let first = if msg_len64 <= cap64 - src_pos {
+        msg_len64
+    } else {
+        cap64 - src_pos
+    }
+    if first > 0u64 {
+        nring_copy_span(mut out_payload, 0u64, ring, src_pos, first)
+    }
+    let new_head: u64 = if first < msg_len64 {
+        let rest = msg_len64 - first
+        nring_copy_span(mut out_payload, first, ring, 0u64, rest)
+        rest
+    } else {
+        let p2 = src_pos + first
+        if p2 >= cap64 { 0u64 } else { p2 }
     }
 
-    meta[0] = src_pos.to_u32()
+    meta[0] = new_head.to_u32()
     meta[2] = (used - 4u64 - msg_len64).to_u32()
     msg_len.to_i32()
 }

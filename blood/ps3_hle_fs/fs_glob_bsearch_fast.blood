@@ -17,7 +17,7 @@ namespace ps3_hle_fs
 // Fold a byte for case-insensitive path matching: ASCII A..Z -> a..z and
 // '\' (92) -> '/' (47). Other bytes, including high bytes, are unchanged.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn fs_gbf_fold(b: u8) -> u8 {
     if b == 92u8 {
@@ -66,18 +66,23 @@ pub fn native_fs_glob_match_ci(
     let has_star = false
 
     while t < tn {
-        if p < pn && pattern[p] == 42u8 {
-            // Remember the most recent '*' and try matching it as empty first.
-            star_p = p
-            star_t = t
-            has_star = true
-            p += 1u64
-        } else if p < pn
-            && (pattern[p] == 63u8
-                || fs_gbf_fold(pattern[p]) == fs_gbf_fold(text[t])) {
-            p += 1u64
-            t += 1u64
-        } else if has_star {
+        if p < pn {
+            let pc = pattern[p]
+            if pc == 42u8 {
+                // Remember the most recent '*' and try matching it as empty first.
+                star_p = p
+                star_t = t
+                has_star = true
+                p += 1u64
+                continue
+            }
+            if pc == 63u8 || fs_gbf_fold(pc) == fs_gbf_fold(text[t]) {
+                p += 1u64
+                t += 1u64
+                continue
+            }
+        }
+        if has_star {
             // Let the most recent '*' consume one more byte and retry.
             p = star_p + 1u64
             star_t += 1u64

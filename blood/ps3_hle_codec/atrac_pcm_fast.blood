@@ -14,7 +14,7 @@ namespace ps3_hle_codec
 priv const CODEC_VAG_FILTER_F0: [i32; 5] = [0i32, 60i32, 115i32, 98i32, 122i32]
 priv const CODEC_VAG_FILTER_F1: [i32; 5] = [0i32, 0i32, -52i32, -55i32, -60i32]
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn codec_vag_hist_to_i32(h: f32) -> i32 {
     if !std.f32.is_finite(h) {
@@ -46,14 +46,29 @@ pub fn native_codec_imdct_overlap_add_f32x4(
     if cur.len() < n || prev.len() < n || win.len() < n || out.len() < n {
         return -1i32
     }
-    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let i: u64 = 0u64
-    while i < end4 {
-        let vcur = std.simd.f32x4.load_slice(cur, i)
-        let vwin = std.simd.f32x4.load_slice(win, i)
-        let vprev = std.simd.f32x4.load_slice(prev, i)
-        let mixed = std.simd.f32x4.fma(vcur, vwin, vprev)
-        std.simd.f32x4.store_slice(mixed, mut out, i)
+    while i < end8 {
+        let c0 = std.simd.f32x4.load_slice(cur, i)
+        let w0 = std.simd.f32x4.load_slice(win, i)
+        let p0 = std.simd.f32x4.load_slice(prev, i)
+        let m0 = std.simd.f32x4.fma(c0, w0, p0)
+        std.simd.f32x4.store_slice(m0, mut out, i)
+        let i1 = i + 4u64
+        let c1 = std.simd.f32x4.load_slice(cur, i1)
+        let w1 = std.simd.f32x4.load_slice(win, i1)
+        let p1 = std.simd.f32x4.load_slice(prev, i1)
+        let m1 = std.simd.f32x4.fma(c1, w1, p1)
+        std.simd.f32x4.store_slice(m1, mut out, i1)
+        i = i + 8u64
+    }
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    if i < end4 {
+        let c0 = std.simd.f32x4.load_slice(cur, i)
+        let w0 = std.simd.f32x4.load_slice(win, i)
+        let p0 = std.simd.f32x4.load_slice(prev, i)
+        let m0 = std.simd.f32x4.fma(c0, w0, p0)
+        std.simd.f32x4.store_slice(m0, mut out, i)
         i = i + 4u64
     }
     while i < n {
@@ -92,30 +107,45 @@ pub fn native_codec_vag_decode_block(
     let h1 = codec_vag_hist_to_i32(hist[0])
     let h2 = codec_vag_hist_to_i32(hist[1])
 
-    for i in 0u64..28u64 {
-        let byte = block16[2u64 + (i >> 1u64)]
-        let nibble = if (i & 1u64) == 0u64 {
-            ((byte >> 4u8) & 0x0Fu8).to_i32()
-        } else {
-            (byte & 0x0Fu8).to_i32()
-        }
-        let signed_nibble = if nibble >= 8i32 { nibble - 16i32 } else { nibble }
-        let predicted = (h1 * f0 + h2 * f1 + 32i32) >> 6i32
-        let raw_sample = (signed_nibble << shift) + predicted
-        let sample = if raw_sample > 32767i32 {
+    let scale = 1.0f32 / 32768.0f32
+    let bi: u64 = 0u64
+    while bi < 14u64 {
+        let byte = block16[2u64 + bi]
+
+        let hi = ((byte >> 4u8) & 0x0Fu8).to_i32()
+        let shi = if hi >= 8i32 { hi - 16i32 } else { hi }
+        let ph = (h1 * f0 + h2 * f1 + 32i32) >> 6i32
+        let rh = (shi << shift) + ph
+        let s_hi = if rh > 32767i32 {
             32767i32
-        } else if raw_sample < -32768i32 {
+        } else if rh < -32768i32 {
             -32768i32
         } else {
-            raw_sample
+            rh
         }
         h2 = h1
-        h1 = sample
-        out28[i] = sample.to_f32() / 32768.0f32
+        h1 = s_hi
+        out28[bi * 2u64] = s_hi.to_f32() * scale
+
+        let lo = (byte & 0x0Fu8).to_i32()
+        let slo = if lo >= 8i32 { lo - 16i32 } else { lo }
+        let pl = (h1 * f0 + h2 * f1 + 32i32) >> 6i32
+        let rl = (slo << shift) + pl
+        let s_lo = if rl > 32767i32 {
+            32767i32
+        } else if rl < -32768i32 {
+            -32768i32
+        } else {
+            rl
+        }
+        h2 = h1
+        h1 = s_lo
+        out28[bi * 2u64 + 1u64] = s_lo.to_f32() * scale
+        bi += 1u64
     }
 
-    hist[0] = h1.to_f32() / 32768.0f32
-    hist[1] = h2.to_f32() / 32768.0f32
+    hist[0] = h1.to_f32() * scale
+    hist[1] = h2.to_f32() * scale
     28i32
 }
 

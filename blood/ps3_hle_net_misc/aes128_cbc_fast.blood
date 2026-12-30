@@ -92,6 +92,7 @@ priv const AES_RCON: [u32; 11] = [
 // GF(2^8) multiplication by x modulo the AES irreducible polynomial
 // x^8 + x^4 + x^3 + x + 1 (0x11B).
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 priv fn aes_xtime(x: u8) -> u8 {
     let r = x << 1u8
@@ -101,6 +102,7 @@ priv fn aes_xtime(x: u8) -> u8 {
     r
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn aes_sub_word(w: u32) -> u32 {
     (AES_SBOX[((w >> 24u32) & 0xFFu32).to_u64()].to_u32() << 24u32)
@@ -109,6 +111,7 @@ priv fn aes_sub_word(w: u32) -> u32 {
         | AES_SBOX[(w & 0xFFu32).to_u64()].to_u32()
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn aes_sub_bytes(mut s: [u8; 16]) {
     let i: u64 = 0u64
@@ -118,6 +121,7 @@ priv fn aes_sub_bytes(mut s: [u8; 16]) {
     }
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn aes_inv_sub_bytes(mut s: [u8; 16]) {
     let i: u64 = 0u64
@@ -128,6 +132,7 @@ priv fn aes_inv_sub_bytes(mut s: [u8; 16]) {
 }
 
 // State layout is column-major: s[r + 4*c] is row r, column c.
+@inline(always)
 @overflow(wrap)
 priv fn aes_shift_rows(mut s: [u8; 16]) {
     let t: [u8; 16] = [0u8; 16]
@@ -154,6 +159,7 @@ priv fn aes_shift_rows(mut s: [u8; 16]) {
     }
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn aes_inv_shift_rows(mut s: [u8; 16]) {
     let t: [u8; 16] = [0u8; 16]
@@ -180,6 +186,7 @@ priv fn aes_inv_shift_rows(mut s: [u8; 16]) {
     }
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn aes_add_round_key(mut s: [u8; 16], rk44: [u32], round: u32) {
     let base = (round * 4u32).to_u64()
@@ -195,6 +202,7 @@ priv fn aes_add_round_key(mut s: [u8; 16], rk44: [u32], round: u32) {
     }
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn aes_mix_columns(mut s: [u8; 16]) {
     let c: u64 = 0u64
@@ -213,6 +221,7 @@ priv fn aes_mix_columns(mut s: [u8; 16]) {
     }
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn aes_inv_mix_columns(mut s: [u8; 16]) {
     let c: u64 = 0u64
@@ -326,6 +335,7 @@ priv fn aes_decrypt_block_unchecked(rk44: [u32], in16: [u8], mut out16: [u8]) {
 }
 
 // Decrypt one CBC block: plaintext = D(ct) XOR prev, then advance prev to ct.
+@inline(always)
 @overflow(wrap)
 priv fn aes_cbc_decrypt_block_step(
     rk44: [u32],
@@ -467,10 +477,17 @@ pub fn native_misc_aes128_ctr_xor(
 
         let remaining = n - off
         let take = if remaining < 16u64 { remaining } else { 16u64 }
-        let j: u64 = 0u64
-        while j < take {
-            dst[off + j] = src[off + j] ^ ks[j]
-            j += 1u64
+        if take == 16u64 {
+            let ks_view = ks[0u64..16u64]
+            let sv = std.simd.u8x16.load_slice(src, off)
+            let kv = std.simd.u8x16.load_slice(ks_view, 0u64)
+            std.simd.u8x16.store_slice(sv ^ kv, mut dst, off)
+        } else {
+            let j: u64 = 0u64
+            while j < take {
+                dst[off + j] = src[off + j] ^ ks[j]
+                j += 1u64
+            }
         }
 
         // Increment the 128-bit big-endian counter with carry propagation.

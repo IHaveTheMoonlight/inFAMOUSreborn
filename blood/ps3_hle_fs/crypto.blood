@@ -55,6 +55,7 @@ priv fn aes_xtime(a: u8) -> u8 {
     (a << 1u8) ^ hi
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn aes128_expand_key(key: [u8; 16]) -> [u8; 176] {
     let rk: [u8; 176] = [0u8; 176]
@@ -88,6 +89,7 @@ pub fn aes128_expand_key(key: [u8; 16]) -> [u8; 176] {
     rk
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn aes128_encrypt_block(rk: [u8; 176], input: [u8; 16]) -> [u8; 16] {
     let s: [u8; 16] = [0u8; 16]
@@ -130,6 +132,7 @@ pub fn aes128_encrypt_block(rk: [u8; 176], input: [u8; 16]) -> [u8; 16] {
     s
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn aes128_decrypt_block(rk: [u8; 176], input: [u8; 16]) -> [u8; 16] {
     let s: [u8; 16] = [0u8; 16]
@@ -257,6 +260,7 @@ priv fn cmac_shift_left(input: [u8; 16]) -> [u8; 16] {
     out
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn aes128_cmac(key: [u8; 16], msg: [u8]) -> [u8; 16] {
     let rk = aes128_expand_key(key)

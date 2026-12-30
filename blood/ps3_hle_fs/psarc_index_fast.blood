@@ -39,27 +39,22 @@ priv const psrc_k_min_block_size: u32 = 1024u32
 priv const psrc_k_md5_len: u64 = 16u64
 priv const psrc_k_i32_max_u64: u64 = 0x7FFFFFFFu64
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn psrc_k_load_u32_be(buf: [u8], off: u64) -> u32 {
-    (buf[off].to_u32() << 24u32)
-        | (buf[off + 1u64].to_u32() << 16u32)
-        | (buf[off + 2u64].to_u32() << 8u32)
-        | buf[off + 3u64].to_u32()
+    std.bytes.load_u32_be(buf, off)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn psrc_k_load_u64_be(buf: [u8], off: u64) -> u64 {
-    let hi = psrc_k_load_u32_be(buf, off).to_u64()
-    let lo = psrc_k_load_u32_be(buf, off + 4u64).to_u64()
-    (hi << 32u64) | lo
+    std.bytes.load_u64_be(buf, off)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn psrc_k_load_u40_be(buf: [u8], off: u64) -> u64 {
-    let hi = psrc_k_load_u32_be(buf, off).to_u64()
+    let hi = std.bytes.load_u32_be(buf, off).to_u64()
     (hi << 8u64) | buf[off + 4u64].to_u64()
 }
 
@@ -161,11 +156,8 @@ pub fn native_fs_psarc_read_entry_be(
     let uncompressed_size = psrc_k_load_u40_be(toc_bytes, base + 20u64)
     let data_offset = psrc_k_load_u40_be(toc_bytes, base + 25u64)
 
-    let i: u64 = 0u64
-    while i < psrc_k_md5_len {
-        out_md5_16[i] = toc_bytes[base + i]
-        i += 1u64
-    }
+    let md5_chunk = std.simd.u8x16.load_slice(toc_bytes, base)
+    std.simd.u8x16.store_slice(md5_chunk, mut out_md5_16, 0u64)
     out_meta3[0u64] = first_block_idx
     out_meta3[1u64] = uncompressed_size
     out_meta3[2u64] = data_offset

@@ -53,6 +53,115 @@ priv const ZINF_CL_ORDER: [u8; 19] = [
     14u8, 1u8, 15u8,
 ]
 
+// Precomputed canonical tables for RFC 1951 fixed Huffman blocks (BTYPE 1).
+priv const zinf_fixed_lit_counts: [u16; 16] = [
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 24u16,
+    152u16, 112u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+]
+
+priv const zinf_fixed_lit_syms: [u16; 288] = [
+    256u16, 257u16, 258u16, 259u16, 260u16, 261u16, 262u16, 263u16, 264u16, 265u16, 266u16, 267u16,
+    268u16, 269u16, 270u16, 271u16, 272u16, 273u16, 274u16, 275u16, 276u16, 277u16, 278u16, 279u16,
+    0u16, 1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 11u16,
+    12u16, 13u16, 14u16, 15u16, 16u16, 17u16, 18u16, 19u16, 20u16, 21u16, 22u16, 23u16,
+    24u16, 25u16, 26u16, 27u16, 28u16, 29u16, 30u16, 31u16, 32u16, 33u16, 34u16, 35u16,
+    36u16, 37u16, 38u16, 39u16, 40u16, 41u16, 42u16, 43u16, 44u16, 45u16, 46u16, 47u16,
+    48u16, 49u16, 50u16, 51u16, 52u16, 53u16, 54u16, 55u16, 56u16, 57u16, 58u16, 59u16,
+    60u16, 61u16, 62u16, 63u16, 64u16, 65u16, 66u16, 67u16, 68u16, 69u16, 70u16, 71u16,
+    72u16, 73u16, 74u16, 75u16, 76u16, 77u16, 78u16, 79u16, 80u16, 81u16, 82u16, 83u16,
+    84u16, 85u16, 86u16, 87u16, 88u16, 89u16, 90u16, 91u16, 92u16, 93u16, 94u16, 95u16,
+    96u16, 97u16, 98u16, 99u16, 100u16, 101u16, 102u16, 103u16, 104u16, 105u16, 106u16, 107u16,
+    108u16, 109u16, 110u16, 111u16, 112u16, 113u16, 114u16, 115u16, 116u16, 117u16, 118u16, 119u16,
+    120u16, 121u16, 122u16, 123u16, 124u16, 125u16, 126u16, 127u16, 128u16, 129u16, 130u16, 131u16,
+    132u16, 133u16, 134u16, 135u16, 136u16, 137u16, 138u16, 139u16, 140u16, 141u16, 142u16, 143u16,
+    280u16, 281u16, 282u16, 283u16, 284u16, 285u16, 286u16, 287u16, 144u16, 145u16, 146u16, 147u16,
+    148u16, 149u16, 150u16, 151u16, 152u16, 153u16, 154u16, 155u16, 156u16, 157u16, 158u16, 159u16,
+    160u16, 161u16, 162u16, 163u16, 164u16, 165u16, 166u16, 167u16, 168u16, 169u16, 170u16, 171u16,
+    172u16, 173u16, 174u16, 175u16, 176u16, 177u16, 178u16, 179u16, 180u16, 181u16, 182u16, 183u16,
+    184u16, 185u16, 186u16, 187u16, 188u16, 189u16, 190u16, 191u16, 192u16, 193u16, 194u16, 195u16,
+    196u16, 197u16, 198u16, 199u16, 200u16, 201u16, 202u16, 203u16, 204u16, 205u16, 206u16, 207u16,
+    208u16, 209u16, 210u16, 211u16, 212u16, 213u16, 214u16, 215u16, 216u16, 217u16, 218u16, 219u16,
+    220u16, 221u16, 222u16, 223u16, 224u16, 225u16, 226u16, 227u16, 228u16, 229u16, 230u16, 231u16,
+    232u16, 233u16, 234u16, 235u16, 236u16, 237u16, 238u16, 239u16, 240u16, 241u16, 242u16, 243u16,
+    244u16, 245u16, 246u16, 247u16, 248u16, 249u16, 250u16, 251u16, 252u16, 253u16, 254u16, 255u16,
+]
+
+priv const zinf_fixed_dist_counts: [u16; 16] = [
+    0u16, 0u16, 0u16, 0u16, 0u16, 32u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+]
+
+priv const zinf_fixed_dist_syms: [u16; 32] = [
+    0u16, 1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 11u16, 12u16, 13u16, 14u16, 15u16,
+    16u16, 17u16, 18u16, 19u16, 20u16, 21u16, 22u16, 23u16, 24u16, 25u16, 26u16, 27u16, 28u16, 29u16, 30u16, 31u16,
+]
+
+@inline(always)
+@overflow(wrap)
+priv fn zinf_copy_span(
+    mut dst: [u8],
+    dst_pos: u64,
+    src: [u8],
+    src_pos: u64,
+    count: u64,
+) {
+    let k: u64 = 0u64
+    while k + 16u64 <= count {
+        let chunk = std.simd.u8x16.load_slice(src, src_pos + k)
+        std.simd.u8x16.store_slice(chunk, mut dst, dst_pos + k)
+        k += 16u64
+    }
+    while k < count {
+        dst[dst_pos + k] = src[src_pos + k]
+        k += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn zinf_fill_span(mut dst: [u8], dst_pos: u64, b: u8, count: u64) {
+    let fill = std.simd.u8x16.splat(b)
+    let k: u64 = 0u64
+    while k + 16u64 <= count {
+        std.simd.u8x16.store_slice(fill, mut dst, dst_pos + k)
+        k += 16u64
+    }
+    while k < count {
+        dst[dst_pos + k] = b
+        k += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn zinf_match_copy(mut dst: [u8], dst_pos: u64, dist: u64, count: u64) {
+    if count == 0u64 {
+        return
+    }
+    if dist == 1u64 {
+        zinf_fill_span(mut dst, dst_pos, dst[dst_pos - 1u64], count)
+        return
+    }
+    let src_pos = dst_pos - dist
+    if dist >= 16u64 {
+        let k: u64 = 0u64
+        while k + 16u64 <= count {
+            let chunk = std.simd.u8x16.load_slice(dst, src_pos + k)
+            std.simd.u8x16.store_slice(chunk, mut dst, dst_pos + k)
+            k += 16u64
+        }
+        while k < count {
+            dst[dst_pos + k] = dst[src_pos + k]
+            k += 1u64
+        }
+        return
+    }
+    let k: u64 = 0u64
+    while k < count {
+        dst[dst_pos + k] = dst[src_pos + k]
+        k += 1u64
+    }
+}
+
 // ----------------------------------------------------------------------------
 // LSB-first bit reader over a bounded byte slice.
 //
@@ -294,6 +403,28 @@ priv fn zinf_adler32(data: [u8], len: u64) -> u32 {
         } else {
             n
         }
+        while i + 8u64 <= block_end {
+            let b0 = data[i].to_u32()
+            let b1 = data[i + 1u64].to_u32()
+            let b2 = data[i + 2u64].to_u32()
+            let b3 = data[i + 3u64].to_u32()
+            let b4 = data[i + 4u64].to_u32()
+            let b5 = data[i + 5u64].to_u32()
+            let b6 = data[i + 6u64].to_u32()
+            let b7 = data[i + 7u64].to_u32()
+            let sum = b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7
+            s2 += (s1 << 3u32)
+                + (b0 << 3u32)
+                + b1 * 7u32
+                + b2 * 6u32
+                + b3 * 5u32
+                + (b4 << 2u32)
+                + b5 * 3u32
+                + (b6 << 1u32)
+                + b7
+            s1 += sum
+            i += 8u64
+        }
         while i < block_end {
             s1 += data[i].to_u32()
             s2 += s1
@@ -361,11 +492,7 @@ priv fn zinf_block_stored(
         return -3i32
     }
 
-    let i: u64 = 0u64
-    while i < len {
-        dst[dpos + i] = src[payload_pos + i]
-        i += 1u64
-    }
+    zinf_copy_span(mut dst, dpos, src, payload_pos, len)
 
     state[0] = payload_pos + len
     state[1] = 0u64
@@ -491,14 +618,7 @@ priv fn zinf_decode_huff_block(
             return -3i32
         }
 
-        // Byte-by-byte copy naturally implements LZ77 overlap semantics
-        // (dist == 1 repeats the previous byte across the whole match).
-        let src_pos = dpos - dist
-        let i: u64 = 0u64
-        while i < match_len {
-            dst[dpos + i] = dst[src_pos + i]
-            i += 1u64
-        }
+        zinf_match_copy(mut dst, dpos, dist, match_len)
         dpos_box[0] = dpos + match_len
     }
 }
@@ -507,7 +627,6 @@ priv fn zinf_decode_huff_block(
 // RFC 1951 fixed Huffman (BTYPE == 1) block decoder.
 // ----------------------------------------------------------------------------
 @budget(max_heap_allocs: 0)
-@overflow(wrap)
 priv fn zinf_block_fixed(
     src: [u8],
     src_len: u64,
@@ -516,50 +635,6 @@ priv fn zinf_block_fixed(
     dst_cap: u64,
     mut dpos_box: [u64],
 ) -> i32 {
-    let lit_lens: [u8; 288] = [0u8; 288]
-    let i: u64 = 0u64
-    while i < 144u64 {
-        lit_lens[i] = 8u8
-        i += 1u64
-    }
-    while i < 256u64 {
-        lit_lens[i] = 9u8
-        i += 1u64
-    }
-    while i < 280u64 {
-        lit_lens[i] = 7u8
-        i += 1u64
-    }
-    while i < 288u64 {
-        lit_lens[i] = 8u8
-        i += 1u64
-    }
-    let dist_lens: [u8; 32] = [5u8; 32]
-
-    let lit_counts: [u16; 16] = [0u16; 16]
-    let lit_syms: [u16; 288] = [0u16; 288]
-    let dist_counts: [u16; 16] = [0u16; 16]
-    let dist_syms: [u16; 32] = [0u16; 32]
-
-    if zinf_build_huff(
-        lit_lens,
-        0u64,
-        288u64,
-        mut lit_counts,
-        mut lit_syms,
-    ) != 288i32 {
-        return -2i32
-    }
-    if zinf_build_huff(
-        dist_lens,
-        0u64,
-        32u64,
-        mut dist_counts,
-        mut dist_syms,
-    ) != 32i32 {
-        return -2i32
-    }
-
     zinf_decode_huff_block(
         src,
         src_len,
@@ -567,10 +642,10 @@ priv fn zinf_block_fixed(
         mut dst,
         dst_cap,
         mut dpos_box,
-        lit_counts,
-        lit_syms,
-        dist_counts,
-        dist_syms,
+        zinf_fixed_lit_counts,
+        zinf_fixed_lit_syms,
+        zinf_fixed_dist_counts,
+        zinf_fixed_dist_syms,
     )
 }
 

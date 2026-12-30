@@ -10,7 +10,7 @@ namespace ps3_hle_codec
 // allocations (`@budget(max_heap_allocs: 0)`, `@overflow(wrap)`).
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn hmc_clamp_u8(v: i32) -> u8 {
     if v < 0i32 {
@@ -50,20 +50,28 @@ pub fn native_codec_h264_luma_6tap_h_4x4(
         return -1i32
     }
 
-    for y in 0u64..4u64 {
+    let y: u64 = 0u64
+    while y < 4u64 {
         let src_row = y * rs
         let dst_row = y * ds
-        for x in 0u64..4u64 {
-            let p0 = ref_src[src_row + x].to_i32()
-            let p1 = ref_src[src_row + x + 1u64].to_i32()
-            let p2 = ref_src[src_row + x + 2u64].to_i32()
-            let p3 = ref_src[src_row + x + 3u64].to_i32()
-            let p4 = ref_src[src_row + x + 4u64].to_i32()
-            let p5 = ref_src[src_row + x + 5u64].to_i32()
-            let v = (p0 - 5i32 * p1 + 20i32 * p2 + 20i32 * p3
-                - 5i32 * p4 + p5 + 16i32) >> 5i32
-            dst[dst_row + x] = hmc_clamp_u8(v)
-        }
+        let p0 = ref_src[src_row].to_i32()
+        let p1 = ref_src[src_row + 1u64].to_i32()
+        let p2 = ref_src[src_row + 2u64].to_i32()
+        let p3 = ref_src[src_row + 3u64].to_i32()
+        let p4 = ref_src[src_row + 4u64].to_i32()
+        let p5 = ref_src[src_row + 5u64].to_i32()
+        let p6 = ref_src[src_row + 6u64].to_i32()
+        let p7 = ref_src[src_row + 7u64].to_i32()
+        let p8 = ref_src[src_row + 8u64].to_i32()
+        let v0 = (p0 - 5i32 * p1 + 20i32 * p2 + 20i32 * p3 - 5i32 * p4 + p5 + 16i32) >> 5i32
+        let v1 = (p1 - 5i32 * p2 + 20i32 * p3 + 20i32 * p4 - 5i32 * p5 + p6 + 16i32) >> 5i32
+        let v2 = (p2 - 5i32 * p3 + 20i32 * p4 + 20i32 * p5 - 5i32 * p6 + p7 + 16i32) >> 5i32
+        let v3 = (p3 - 5i32 * p4 + 20i32 * p5 + 20i32 * p6 - 5i32 * p7 + p8 + 16i32) >> 5i32
+        dst[dst_row] = hmc_clamp_u8(v0)
+        dst[dst_row + 1u64] = hmc_clamp_u8(v1)
+        dst[dst_row + 2u64] = hmc_clamp_u8(v2)
+        dst[dst_row + 3u64] = hmc_clamp_u8(v3)
+        y += 1u64
     }
 
     1i32
@@ -116,17 +124,27 @@ pub fn native_codec_h264_chroma_mc_bilinear(
     let w01 = ((8u64 - dxx) * dyy).to_i32()
     let w11 = (dxx * dyy).to_i32()
 
-    for y in 0u64..h {
+    let y: u64 = 0u64
+    while y < h {
         let src_row = y * rs
         let dst_row = y * ds
-        for x in 0u64..w {
-            let a = ref_src[src_row + x].to_i32()
-            let b = ref_src[src_row + x + 1u64].to_i32()
-            let c = ref_src[src_row + rs + x].to_i32()
-            let d = ref_src[src_row + rs + x + 1u64].to_i32()
+        let a = ref_src[src_row].to_i32()
+        let b = ref_src[src_row + 1u64].to_i32()
+        let c = ref_src[src_row + rs].to_i32()
+        let d = ref_src[src_row + rs + 1u64].to_i32()
+        let x: u64 = 0u64
+        while x + 1u64 < w {
             let out = (w00 * a + w10 * b + w01 * c + w11 * d + 32i32) >> 6i32
             dst[dst_row + x] = out.to_u8()
+            a = b
+            b = ref_src[src_row + x + 2u64].to_i32()
+            c = d
+            d = ref_src[src_row + rs + x + 2u64].to_i32()
+            x += 1u64
         }
+        let last = (w00 * a + w10 * b + w01 * c + w11 * d + 32i32) >> 6i32
+        dst[dst_row + x] = last.to_u8()
+        y += 1u64
     }
 
     (w * h).to_i32()
@@ -170,10 +188,18 @@ pub fn native_codec_h264_intra4x4_predict(
         if !top_avail {
             return -2i32
         }
-        for y in 0u64..4u64 {
-            for x in 0u64..4u64 {
-                dst[y * ds + x] = top4[x]
-            }
+        let t0 = top4[0]
+        let t1 = top4[1]
+        let t2 = top4[2]
+        let t3 = top4[3]
+        let y: u64 = 0u64
+        while y < 4u64 {
+            let base = y * ds
+            dst[base] = t0
+            dst[base + 1u64] = t1
+            dst[base + 2u64] = t2
+            dst[base + 3u64] = t3
+            y += 1u64
         }
         return 1i32
     }
@@ -182,11 +208,15 @@ pub fn native_codec_h264_intra4x4_predict(
         if !left_avail {
             return -2i32
         }
-        for y in 0u64..4u64 {
+        let y: u64 = 0u64
+        while y < 4u64 {
             let v = left4[y]
-            for x in 0u64..4u64 {
-                dst[y * ds + x] = v
-            }
+            let base = y * ds
+            dst[base] = v
+            dst[base + 1u64] = v
+            dst[base + 2u64] = v
+            dst[base + 3u64] = v
+            y += 1u64
         }
         return 1i32
     }
@@ -209,10 +239,14 @@ pub fn native_codec_h264_intra4x4_predict(
         128u8
     }
 
-    for y in 0u64..4u64 {
-        for x in 0u64..4u64 {
-            dst[y * ds + x] = dc
-        }
+    let y: u64 = 0u64
+    while y < 4u64 {
+        let base = y * ds
+        dst[base] = dc
+        dst[base + 1u64] = dc
+        dst[base + 2u64] = dc
+        dst[base + 3u64] = dc
+        y += 1u64
     }
 
     1i32

@@ -63,11 +63,7 @@ priv fn md5_compress(
 ) {
     let i: u64 = 0u64
     while i < 16u64 {
-        let o = at + i * 4u64
-        w[i] = block[o].to_u32()
-            | (block[o + 1u64].to_u32() << 8u32)
-            | (block[o + 2u64].to_u32() << 16u32)
-            | (block[o + 3u64].to_u32() << 24u32)
+        w[i] = std.bytes.load_u32_le(block, at + i * 4u64)
         i += 1u64
     }
 
@@ -80,22 +76,41 @@ priv fn md5_compress(
     let c = c0
     let d = d0
     let r: u64 = 0u64
+    while r < 16u64 {
+        let f = (b & c) | ((b ^ 0xFFFFFFFFu32) & d)
+        let sum = f + a + md5_k[r] + w[r]
+        let rot = std.u32.rotate_left(sum, md5_s[r])
+        a = d
+        d = c
+        c = b
+        b = b + rot
+        r += 1u64
+    }
+    while r < 32u64 {
+        let f = (d & b) | ((d ^ 0xFFFFFFFFu32) & c)
+        let g = (5u64 * r + 1u64) & 15u64
+        let sum = f + a + md5_k[r] + w[g]
+        let rot = std.u32.rotate_left(sum, md5_s[r])
+        a = d
+        d = c
+        c = b
+        b = b + rot
+        r += 1u64
+    }
+    while r < 48u64 {
+        let f = b ^ c ^ d
+        let g = (3u64 * r + 5u64) & 15u64
+        let sum = f + a + md5_k[r] + w[g]
+        let rot = std.u32.rotate_left(sum, md5_s[r])
+        a = d
+        d = c
+        c = b
+        b = b + rot
+        r += 1u64
+    }
     while r < 64u64 {
-        let f: u32 = 0u32
-        let g: u64 = 0u64
-        if r < 16u64 {
-            f = (b & c) | ((b ^ 0xFFFFFFFFu32) & d)
-            g = r
-        } else if r < 32u64 {
-            f = (d & b) | ((d ^ 0xFFFFFFFFu32) & c)
-            g = (5u64 * r + 1u64) % 16u64
-        } else if r < 48u64 {
-            f = b ^ c ^ d
-            g = (3u64 * r + 5u64) % 16u64
-        } else {
-            f = c ^ (b | (d ^ 0xFFFFFFFFu32))
-            g = (7u64 * r) % 16u64
-        }
+        let f = c ^ (b | (d ^ 0xFFFFFFFFu32))
+        let g = (7u64 * r) & 15u64
         let sum = f + a + md5_k[r] + w[g]
         let rot = std.u32.rotate_left(sum, md5_s[r])
         a = d
@@ -125,14 +140,29 @@ priv fn md5_feed(
 ) -> u64 {
     let fill = fill0
     let i: u64 = 0u64
-    while i < len {
-        blk[fill] = data[i]
-        fill += 1u64
-        i += 1u64
+    if fill != 0u64 {
+        let need = 64u64 - fill
+        let take = if len < need { len } else { need }
+        let k: u64 = 0u64
+        while k < take {
+            blk[fill + k] = data[k]
+            k += 1u64
+        }
+        fill += take
+        i = take
         if fill == 64u64 {
             md5_compress(mut h, blk, 0u64, mut w)
             fill = 0u64
         }
+    }
+    while i + 64u64 <= len {
+        md5_compress(mut h, data, i, mut w)
+        i += 64u64
+    }
+    while i < len {
+        blk[fill] = data[i]
+        fill += 1u64
+        i += 1u64
     }
     fill
 }
@@ -201,11 +231,7 @@ priv fn sha1_compress(
 ) {
     let i: u64 = 0u64
     while i < 16u64 {
-        let o = at + i * 4u64
-        w[i] = (block[o].to_u32() << 24u32)
-            | (block[o + 1u64].to_u32() << 16u32)
-            | (block[o + 2u64].to_u32() << 8u32)
-            | block[o + 3u64].to_u32()
+        w[i] = std.bytes.load_u32_be(block, at + i * 4u64)
         i += 1u64
     }
     while i < 80u64 {
@@ -220,23 +246,39 @@ priv fn sha1_compress(
     let d = h[3]
     let e = h[4]
     let r: u64 = 0u64
+    while r < 20u64 {
+        let f = (b & c) | ((b ^ 0xFFFFFFFFu32) & d)
+        let temp = std.u32.rotate_left(a, 5u32) + f + e + 0x5A827999u32 + w[r]
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = temp
+        r += 1u64
+    }
+    while r < 40u64 {
+        let f = b ^ c ^ d
+        let temp = std.u32.rotate_left(a, 5u32) + f + e + 0x6ED9EBA1u32 + w[r]
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = temp
+        r += 1u64
+    }
+    while r < 60u64 {
+        let f = (b & c) | (b & d) | (c & d)
+        let temp = std.u32.rotate_left(a, 5u32) + f + e + 0x8F1BBCDCu32 + w[r]
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = temp
+        r += 1u64
+    }
     while r < 80u64 {
-        let f: u32 = 0u32
-        let k: u32 = 0u32
-        if r < 20u64 {
-            f = (b & c) | ((b ^ 0xFFFFFFFFu32) & d)
-            k = 0x5A827999u32
-        } else if r < 40u64 {
-            f = b ^ c ^ d
-            k = 0x6ED9EBA1u32
-        } else if r < 60u64 {
-            f = (b & c) | (b & d) | (c & d)
-            k = 0x8F1BBCDCu32
-        } else {
-            f = b ^ c ^ d
-            k = 0xCA62C1D6u32
-        }
-        let temp = std.u32.rotate_left(a, 5u32) + f + e + k + w[r]
+        let f = b ^ c ^ d
+        let temp = std.u32.rotate_left(a, 5u32) + f + e + 0xCA62C1D6u32 + w[r]
         e = d
         d = c
         c = std.u32.rotate_left(b, 30u32)
@@ -266,14 +308,29 @@ priv fn sha1_feed(
 ) -> u64 {
     let fill = fill0
     let i: u64 = 0u64
-    while i < len {
-        blk[fill] = data[i]
-        fill += 1u64
-        i += 1u64
+    if fill != 0u64 {
+        let need = 64u64 - fill
+        let take = if len < need { len } else { need }
+        let k: u64 = 0u64
+        while k < take {
+            blk[fill + k] = data[k]
+            k += 1u64
+        }
+        fill += take
+        i = take
         if fill == 64u64 {
             sha1_compress(mut h, blk, 0u64, mut w)
             fill = 0u64
         }
+    }
+    while i + 64u64 <= len {
+        sha1_compress(mut h, data, i, mut w)
+        i += 64u64
+    }
+    while i < len {
+        blk[fill] = data[i]
+        fill += 1u64
+        i += 1u64
     }
     fill
 }

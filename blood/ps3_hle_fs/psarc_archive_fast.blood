@@ -34,7 +34,7 @@ priv const PSARC_FAST_HEADER_SIZE: u64 = 32u64
 priv const PSARC_FAST_TOC_ENTRY_SIZE: u32 = 30u32
 priv const PSARC_FAST_U40_OOB: u64 = 0xFFFFFFFFFFFFFFFFu64
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn psarc_fast_read_u40(buf: [u8], at: u64) -> u64 {
     let hi = std.bytes.load_u32_be(buf, at).to_u64()
@@ -164,11 +164,8 @@ pub fn native_fs_psarc_parse_toc_entry(
     let uncompressed_size = psarc_fast_read_u40(toc_buf, base + 20u64)
     let data_offset = psarc_fast_read_u40(toc_buf, base + 25u64)
 
-    let i: u64 = 0u64
-    while i < 16u64 {
-        out_md5_16[i] = toc_buf[base + i]
-        i += 1u64
-    }
+    let md5_chunk = std.simd.u8x16.load_slice(toc_buf, base)
+    std.simd.u8x16.store_slice(md5_chunk, mut out_md5_16, 0u64)
     out_meta3[0u64] = zsize_idx
     out_meta3[1u64] = uncompressed_size
     out_meta3[2u64] = data_offset

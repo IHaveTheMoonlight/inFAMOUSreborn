@@ -219,10 +219,21 @@ pub fn native_misc_chacha20_xor(
 
         let remaining = n - pos
         let take = if remaining < 64u64 { remaining } else { 64u64 }
-        let j: u64 = 0u64
-        while j < take {
-            dst[pos + j] = src[pos + j] ^ ks[j]
-            j += 1u64
+        if take == 64u64 {
+            let ks_view = ks[0u64..64u64]
+            let j: u64 = 0u64
+            while j < 64u64 {
+                let sv = std.simd.u8x16.load_slice(src, pos + j)
+                let kv = std.simd.u8x16.load_slice(ks_view, j)
+                std.simd.u8x16.store_slice(sv ^ kv, mut dst, pos + j)
+                j += 16u64
+            }
+        } else {
+            let j: u64 = 0u64
+            while j < take {
+                dst[pos + j] = src[pos + j] ^ ks[j]
+                j += 1u64
+            }
         }
 
         pos += 64u64

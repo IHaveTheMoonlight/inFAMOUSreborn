@@ -16,13 +16,13 @@ priv const VFSC_U64_MAX: u64 = 0xFFFFFFFFFFFFFFFFu64
 priv const VFSC_I32_MAX_U64: u64 = 0x7FFFFFFFu64
 priv const VFSC_U32_MAX_U64: u64 = 0xFFFFFFFFu64
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn vfsc_ascii_lower(b: u8) -> u8 {
     if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn vfsc_sat_add_u64(a: u64, b: u64) -> u64 {
     if a > VFSC_U64_MAX - b { VFSC_U64_MAX } else { a + b }
@@ -104,14 +104,24 @@ pub fn native_fs_lru4_lookup(
     }
     let set_idx = tag.to_u32() & (num_sets - 1u32)
     let base = set_idx.to_u64() * 4u64
-    let way: u64 = 0u64
-    while way < 4u64 {
-        let slot = base + way
-        if tags[slot] == tag {
-            stamps[slot] = tick
-            return slot.to_i32()
-        }
-        way += 1u64
+    if tags[base] == tag {
+        stamps[base] = tick
+        return base.to_i32()
+    }
+    let slot1 = base + 1u64
+    if tags[slot1] == tag {
+        stamps[slot1] = tick
+        return slot1.to_i32()
+    }
+    let slot2 = base + 2u64
+    if tags[slot2] == tag {
+        stamps[slot2] = tick
+        return slot2.to_i32()
+    }
+    let slot3 = base + 3u64
+    if tags[slot3] == tag {
+        stamps[slot3] = tick
+        return slot3.to_i32()
     }
     -2i32
 }

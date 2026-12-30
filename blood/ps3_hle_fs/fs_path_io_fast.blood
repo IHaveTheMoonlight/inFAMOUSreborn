@@ -12,13 +12,13 @@ namespace ps3_hle_fs
 priv const FS_FAST_FNV64_OFFSET: u64 = 0xcbf29ce484222325u64
 priv const FS_FAST_FNV64_PRIME: u64 = 0x100000001b3u64
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn fs_fast_is_sep(b: u8) -> bool {
     b == 47u8 || b == 92u8
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn fs_fast_ascii_lower(b: u8) -> u8 {
     if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
@@ -131,6 +131,12 @@ pub fn native_fs_normalize_ps3_path(
         }
         write_pos -= seg_len
         let k: u64 = 0u64
+        let vec_end = seg_len & 0xFFFFFFFFFFFFFFF0u64
+        while k < vec_end {
+            let chunk = std.simd.u8x16.load_slice(src, seg_start + k)
+            std.simd.u8x16.store_slice(chunk, mut dst, write_pos + k)
+            k += 16u64
+        }
         while k < seg_len {
             dst[write_pos + k] = src[seg_start + k]
             k += 1u64
@@ -209,7 +215,7 @@ pub fn native_fs_bsearch_u64_toc(sorted_hashes: [u64], count: u32, needle: u64) 
 // sibling names do not collide; `/dev_usb` also accepts trailing port digits
 // (e.g. `/dev_usb000`). Returns 0 (UNKNOWN) for no match or OOB length.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn fs_fast_match_root_ci(path: [u8], start: u64, n: u64, lit: [u8]) -> bool {
     let m = lit.len()
@@ -226,7 +232,7 @@ priv fn fs_fast_match_root_ci(path: [u8], start: u64, n: u64, lit: [u8]) -> bool
     true
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn fs_fast_root_boundary(path: [u8], at: u64, n: u64, allow_digit: bool) -> bool {
     if at >= n {

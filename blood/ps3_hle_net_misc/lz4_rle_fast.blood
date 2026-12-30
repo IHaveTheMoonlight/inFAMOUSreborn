@@ -16,6 +16,73 @@ namespace ps3_hle_net_misc
 //   -3  destination buffer overflow (dst_cap too small)
 // ============================================================================
 
+@inline(always)
+@overflow(wrap)
+priv fn lz4f_copy_span(
+    mut dst: [u8],
+    dst_pos: u64,
+    src: [u8],
+    src_pos: u64,
+    count: u64,
+) {
+    let k: u64 = 0u64
+    while k + 16u64 <= count {
+        let chunk = std.simd.u8x16.load_slice(src, src_pos + k)
+        std.simd.u8x16.store_slice(chunk, mut dst, dst_pos + k)
+        k += 16u64
+    }
+    while k < count {
+        dst[dst_pos + k] = src[src_pos + k]
+        k += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lz4f_fill_span(mut dst: [u8], dst_pos: u64, b: u8, count: u64) {
+    let fill = std.simd.u8x16.splat(b)
+    let k: u64 = 0u64
+    while k + 16u64 <= count {
+        std.simd.u8x16.store_slice(fill, mut dst, dst_pos + k)
+        k += 16u64
+    }
+    while k < count {
+        dst[dst_pos + k] = b
+        k += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lz4f_match_copy(mut dst: [u8], dst_pos: u64, offset: u64, count: u64) {
+    if count == 0u64 {
+        return
+    }
+    if offset == 1u64 {
+        lz4f_fill_span(mut dst, dst_pos, dst[dst_pos - 1u64], count)
+        return
+    }
+    let src_pos = dst_pos - offset
+    if offset >= 16u64 {
+        let k: u64 = 0u64
+        while k + 16u64 <= count {
+            let chunk = std.simd.u8x16.load_slice(dst, src_pos + k)
+            std.simd.u8x16.store_slice(chunk, mut dst, dst_pos + k)
+            k += 16u64
+        }
+        while k < count {
+            dst[dst_pos + k] = dst[src_pos + k]
+            k += 1u64
+        }
+        return
+    }
+    let k: u64 = 0u64
+    while k < count {
+        dst[dst_pos + k] = dst[src_pos + k]
+        k += 1u64
+    }
+}
+
 // ----------------------------------------------------------------------------
 // Standard LZ4 block decompressor.
 //
@@ -76,11 +143,7 @@ pub fn native_misc_lz4_decompress_block(
         if lit_len > cap - dp {
             return -3i32
         }
-        let li: u64 = 0u64
-        while li < lit_len {
-            dst[dp + li] = src[sp + li]
-            li += 1u64
-        }
+        lz4f_copy_span(mut dst, dp, src, sp, lit_len)
         sp += lit_len
         dp += lit_len
 
@@ -118,13 +181,7 @@ pub fn native_misc_lz4_decompress_block(
             return -3i32
         }
 
-        // Byte-wise forward copy is overlap-safe (offset == 1 repeats a byte).
-        let src_pos = dp - offset
-        let mi: u64 = 0u64
-        while mi < match_len {
-            dst[dp + mi] = dst[src_pos + mi]
-            mi += 1u64
-        }
+        lz4f_match_copy(mut dst, dp, offset, match_len)
         dp += match_len
     }
 
@@ -197,7 +254,18 @@ pub fn native_misc_lz4_compress_block(
         if matched {
             let lit_len = ip - anchor
             let ml: u64 = 4u64
-            while ip + ml < match_limit && src[candidate + ml] == src[ip + ml] {
+            let scan_done = false
+            while !scan_done && ip + ml + 8u64 <= match_limit {
+                let wa = std.bytes.load_u64_le(src, candidate + ml)
+                let wb = std.bytes.load_u64_le(src, ip + ml)
+                if wa == wb {
+                    ml += 8u64
+                } else {
+                    ml += std.u64.trailing_zeros(wa ^ wb) >> 3u64
+                    scan_done = true
+                }
+            }
+            while !scan_done && ip + ml < match_limit && src[candidate + ml] == src[ip + ml] {
                 ml += 1u64
             }
             let ml_code = ml - 4u64
@@ -233,11 +301,7 @@ pub fn native_misc_lz4_compress_block(
                 dp += 1u64
             }
 
-            let li: u64 = 0u64
-            while li < lit_len {
-                dst[dp + li] = src[anchor + li]
-                li += 1u64
-            }
+            lz4f_copy_span(mut dst, dp, src, anchor, lit_len)
             dp += lit_len
 
             std.bytes.store_u16_le_slice(mut dst, dp, (ip - candidate).to_u16())
@@ -286,11 +350,7 @@ pub fn native_misc_lz4_compress_block(
         dst[dp] = last_rem.to_u8()
         dp += 1u64
     }
-    let lj: u64 = 0u64
-    while lj < last_lit {
-        dst[dp + lj] = src[anchor + lj]
-        lj += 1u64
-    }
+    lz4f_copy_span(mut dst, dp, src, anchor, last_lit)
     dp += last_lit
 
     out_written[0] = dp.to_u32()
@@ -363,11 +423,7 @@ pub fn native_misc_packbits_encode(
             }
             dst[dp] = (lit_len - 1u64).to_u8()
             dp += 1u64
-            let li: u64 = 0u64
-            while li < lit_len {
-                dst[dp + li] = src[sp + li]
-                li += 1u64
-            }
+            lz4f_copy_span(mut dst, dp, src, sp, lit_len)
             dp += lit_len
             sp += lit_len
         }
@@ -418,11 +474,7 @@ pub fn native_misc_packbits_decode(
             if cap - dp < count {
                 return -3i32
             }
-            let li: u64 = 0u64
-            while li < count {
-                dst[dp + li] = src[sp + li]
-                li += 1u64
-            }
+            lz4f_copy_span(mut dst, dp, src, sp, count)
             sp += count
             dp += count
         } else if hdr > 128u32 {
@@ -435,11 +487,7 @@ pub fn native_misc_packbits_decode(
             }
             let b = src[sp]
             sp += 1u64
-            let ri: u64 = 0u64
-            while ri < count {
-                dst[dp + ri] = b
-                ri += 1u64
-            }
+            lz4f_fill_span(mut dst, dp, b, count)
             dp += count
         }
         // hdr == 128 is a NOP packet.

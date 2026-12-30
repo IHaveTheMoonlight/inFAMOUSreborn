@@ -10,7 +10,7 @@ namespace ps3_hle_codec
 // allocations (`@budget(max_heap_allocs: 0)`, `@overflow(wrap)`).
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn codec_clamp_u8(v: i32) -> u8 {
     if v < 0i32 {
@@ -77,17 +77,18 @@ pub fn native_codec_h264_idct4x4_add(
         let e1 = c0 - c2
         let e2 = (c1 >> 1i32) - c3
         let e3 = c1 + (c3 >> 1i32)
-        let vals: [i32; 4] = [
-            (e0 + e3 + 32i32) >> 6i32,
-            (e1 + e2 + 32i32) >> 6i32,
-            (e1 - e2 + 32i32) >> 6i32,
-            (e0 - e3 + 32i32) >> 6i32,
-        ]
-        for y in 0u64..4u64 {
-            let idx = y * st + x
-            let sum = pred_dst[idx].to_i32() + vals[y]
-            pred_dst[idx] = codec_clamp_u8(sum)
-        }
+        let v0 = (e0 + e3 + 32i32) >> 6i32
+        let v1 = (e1 + e2 + 32i32) >> 6i32
+        let v2 = (e1 - e2 + 32i32) >> 6i32
+        let v3 = (e0 - e3 + 32i32) >> 6i32
+        let i0 = x
+        let i1 = st + x
+        let i2 = st * 2u64 + x
+        let i3 = st * 3u64 + x
+        pred_dst[i0] = codec_clamp_u8(pred_dst[i0].to_i32() + v0)
+        pred_dst[i1] = codec_clamp_u8(pred_dst[i1].to_i32() + v1)
+        pred_dst[i2] = codec_clamp_u8(pred_dst[i2].to_i32() + v2)
+        pred_dst[i3] = codec_clamp_u8(pred_dst[i3].to_i32() + v3)
     }
 
     1i32
@@ -142,23 +143,45 @@ pub fn native_codec_nv12_bt709_to_rgba8(
         let uv_base = (y >> 1u64) * uvp
         let dst_base = y * dp
         let x: u64 = 0u64
-        while x < w {
-            let luma = y_plane[y_base + x].to_i32()
+        while x + 1u64 < w {
+            let u = uv_plane[uv_base + x].to_i32()
+            let v = uv_plane[uv_base + x + 1u64].to_i32()
+            let d = u - 128i32
+            let e = v - 128i32
+            let r_off = 459i32 * e + 128i32
+            let g_off = -55i32 * d - 136i32 * e + 128i32
+            let b_off = 541i32 * d + 128i32
+
+            let c0 = y_plane[y_base + x].to_i32() - 16i32
+            let c0_298 = 298i32 * c0
+            let o0 = dst_base + x * 4u64
+            dst_rgba[o0] = codec_clamp_u8((c0_298 + r_off) >> 8i32)
+            dst_rgba[o0 + 1u64] = codec_clamp_u8((c0_298 + g_off) >> 8i32)
+            dst_rgba[o0 + 2u64] = codec_clamp_u8((c0_298 + b_off) >> 8i32)
+            dst_rgba[o0 + 3u64] = 255u8
+
+            let c1 = y_plane[y_base + x + 1u64].to_i32() - 16i32
+            let c1_298 = 298i32 * c1
+            let o1 = o0 + 4u64
+            dst_rgba[o1] = codec_clamp_u8((c1_298 + r_off) >> 8i32)
+            dst_rgba[o1 + 1u64] = codec_clamp_u8((c1_298 + g_off) >> 8i32)
+            dst_rgba[o1 + 2u64] = codec_clamp_u8((c1_298 + b_off) >> 8i32)
+            dst_rgba[o1 + 3u64] = 255u8
+            x += 2u64
+        }
+        if x < w {
             let uv_x = (x >> 1u64) * 2u64
             let u = uv_plane[uv_base + uv_x].to_i32()
             let v = uv_plane[uv_base + uv_x + 1u64].to_i32()
-            let c = luma - 16i32
             let d = u - 128i32
             let e = v - 128i32
-            let r = (298i32 * c + 459i32 * e + 128i32) >> 8i32
-            let g = (298i32 * c - 55i32 * d - 136i32 * e + 128i32) >> 8i32
-            let b = (298i32 * c + 541i32 * d + 128i32) >> 8i32
+            let c = y_plane[y_base + x].to_i32() - 16i32
+            let c_298 = 298i32 * c
             let out = dst_base + x * 4u64
-            dst_rgba[out] = codec_clamp_u8(r)
-            dst_rgba[out + 1u64] = codec_clamp_u8(g)
-            dst_rgba[out + 2u64] = codec_clamp_u8(b)
+            dst_rgba[out] = codec_clamp_u8((c_298 + 459i32 * e + 128i32) >> 8i32)
+            dst_rgba[out + 1u64] = codec_clamp_u8((c_298 - 55i32 * d - 136i32 * e + 128i32) >> 8i32)
+            dst_rgba[out + 2u64] = codec_clamp_u8((c_298 + 541i32 * d + 128i32) >> 8i32)
             dst_rgba[out + 3u64] = 255u8
-            x = x + 1u64
         }
         y = y + 1u64
     }
@@ -197,6 +220,25 @@ pub fn native_codec_h264_read_ue(
     let lz: u32 = 0u32
     let found = false
     while pos < total && lz <= 31u32 {
+        if (pos & 7u64) == 0u64 && total - pos >= 8u64 {
+            let byte = bitstream[pos >> 3u64].to_u32()
+            if byte == 0u32 {
+                if lz + 8u32 > 31u32 {
+                    return -2i32
+                }
+                lz = lz + 8u32
+                pos = pos + 8u64
+                continue
+            }
+            let z = std.u32.leading_zeros(byte) - 24u32
+            lz = lz + z
+            pos = pos + z.to_u64()
+            if lz > 31u32 {
+                return -2i32
+            }
+            found = true
+            break
+        }
         let byte = bitstream[pos >> 3u64].to_u32()
         let shift = 7u32 - (pos & 7u64).to_u32()
         let bit = (byte >> shift) & 1u32
@@ -217,14 +259,29 @@ pub fn native_codec_h264_read_ue(
     }
 
     let suffix: u32 = 0u32
-    let k: u32 = 0u32
-    while k < lz {
-        let p = pos + 1u64 + k.to_u64()
+    let p = pos + 1u64
+    let bits_left = lz
+    while bits_left >= 8u32 {
+        let byte_idx = p >> 3u64
+        let off = (p & 7u64).to_u32()
+        let val: u32 = if off == 0u32 {
+            bitstream[byte_idx].to_u32()
+        } else {
+            let hi = bitstream[byte_idx].to_u32()
+            let lo = bitstream[byte_idx + 1u64].to_u32()
+            ((hi << off) & 0xFFu32) | (lo >> (8u32 - off))
+        }
+        suffix = (suffix << 8u32) | val
+        p = p + 8u64
+        bits_left = bits_left - 8u32
+    }
+    while bits_left > 0u32 {
         let byte = bitstream[p >> 3u64].to_u32()
         let shift = 7u32 - (p & 7u64).to_u32()
         let bit = (byte >> shift) & 1u32
         suffix = (suffix << 1u32) | bit
-        k = k + 1u32
+        p = p + 1u64
+        bits_left = bits_left - 1u32
     }
 
     let value = ((1u32 << lz) - 1u32) + suffix

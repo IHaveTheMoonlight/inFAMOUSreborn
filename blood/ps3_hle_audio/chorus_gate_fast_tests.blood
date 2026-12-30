@@ -1,0 +1,597 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Unit, edge-case, OOB and zero-allocation tests for chorus_gate_fast.blood.
+// Every test name contains "chorus_gate" so
+//   blood test ps3_hle_audio -k chorus_gate
+// runs the complete suite.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn chr_t_abs(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 - x } else { x }
+}
+
+@inline
+@overflow(wrap)
+priv fn chr_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    chr_t_abs(a - b) <= eps
+}
+
+// Zero-allocation budget wrappers (the public kernels also carry @budget).
+@budget(max_heap_allocs: 0)
+priv fn chr_t_z_filter(
+    src: [f32],
+    mut dst: [f32],
+    count: u32,
+    alpha: f32,
+    is_highpass: u32,
+    mut state: [f32],
+) -> i32 {
+    native_audio_onepole_filter_f32(src, mut dst, count, alpha, is_highpass, mut state)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chr_t_z_chorus(
+    src: [f32],
+    mut dst: [f32],
+    count: u32,
+    mut delay_ring: [f32],
+    ring_len: u32,
+    mut state_pos_phase: [f32],
+    base_delay: f32,
+    depth: f32,
+    lfo_inc_rad: f32,
+    wet: f32,
+) -> i32 {
+    native_audio_lfo_chorus_mono_f32(
+        src,
+        mut dst,
+        count,
+        mut delay_ring,
+        ring_len,
+        mut state_pos_phase,
+        base_delay,
+        depth,
+        lfo_inc_rad,
+        wet,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chr_t_z_gate(
+    src: [f32],
+    mut dst: [f32],
+    count: u32,
+    open_thresh: f32,
+    close_thresh: f32,
+    attack_step: f32,
+    release_step: f32,
+    mut state2: [f32],
+) -> i32 {
+    native_audio_noise_gate_f32(
+        src,
+        mut dst,
+        count,
+        open_thresh,
+        close_thresh,
+        attack_step,
+        release_step,
+        mut state2,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chr_t_z_all(
+    f_src: [f32],
+    mut f_dst: [f32],
+    mut f_state: [f32],
+    c_src: [f32],
+    mut c_dst: [f32],
+    mut c_ring: [f32],
+    mut c_state: [f32],
+    g_src: [f32],
+    mut g_dst: [f32],
+    mut g_state: [f32],
+) -> (i32, i32, i32) {
+    let a = native_audio_onepole_filter_f32(f_src, mut f_dst, 4u32, 0.5f32, 0u32, mut f_state)
+    let b = native_audio_lfo_chorus_mono_f32(
+        c_src,
+        mut c_dst,
+        4u32,
+        mut c_ring,
+        16u32,
+        mut c_state,
+        4.0f32,
+        0.5f32,
+        0.1f32,
+        0.0f32,
+    )
+    let c = native_audio_noise_gate_f32(
+        g_src,
+        mut g_dst,
+        4u32,
+        0.5f32,
+        0.2f32,
+        0.25f32,
+        0.5f32,
+        mut g_state,
+    )
+    (a, b, c)
+}
+
+// ============================================================================
+// One-pole lowpass / highpass filter
+// ============================================================================
+
+test "chorus_gate onepole lowpass passes DC and highpass blocks DC" {
+    // alpha = 1 gives an exact one-sample response.
+    let lp_src: [f32; 8] = [1.0f32; 8]
+    let lp_dst: [f32; 8] = [9.0f32; 8]
+    let lp_state: [f32; 1] = [0.0f32]
+    assert chr_t_z_filter(lp_src, mut lp_dst, 8u32, 1.0f32, 0u32, mut lp_state) == 8i32
+    for i in 0u64..8u64 {
+        assert lp_dst[i] == 1.0f32
+    }
+    assert lp_state[0u64] == 1.0f32
+
+    // alpha = 0.5 converges toward DC.
+    let lp2_src: [f32; 12] = [1.0f32; 12]
+    let lp2_dst: [f32; 12] = [0.0f32; 12]
+    let lp2_state: [f32; 1] = [0.0f32]
+    assert chr_t_z_filter(lp2_src, mut lp2_dst, 12u32, 0.5f32, 0u32, mut lp2_state) == 12i32
+    assert chr_t_approx(lp2_dst[0u64], 0.5f32, 0.000001f32)
+    assert chr_t_approx(lp2_dst[1u64], 0.75f32, 0.000001f32)
+    assert lp2_dst[11u64] > 0.999f32 && lp2_dst[11u64] <= 1.0f32
+    assert chr_t_approx(lp2_state[0u64], lp2_dst[11u64], 0.000001f32)
+
+    // alpha = 1 highpass removes DC exactly.
+    let hp_src: [f32; 8] = [1.0f32; 8]
+    let hp_dst: [f32; 8] = [9.0f32; 8]
+    let hp_state: [f32; 1] = [0.0f32]
+    assert chr_t_z_filter(hp_src, mut hp_dst, 8u32, 1.0f32, 1u32, mut hp_state) == 8i32
+    for i in 0u64..8u64 {
+        assert hp_dst[i] == 0.0f32
+    }
+    assert hp_state[0u64] == 1.0f32
+
+    // alpha = 0.5 highpass decays to zero on a DC input.
+    let hp2_src: [f32; 16] = [1.0f32; 16]
+    let hp2_dst: [f32; 16] = [0.0f32; 16]
+    let hp2_state: [f32; 1] = [0.0f32]
+    assert chr_t_z_filter(hp2_src, mut hp2_dst, 16u32, 0.5f32, 1u32, mut hp2_state) == 16i32
+    assert chr_t_approx(hp2_dst[0u64], 0.5f32, 0.000001f32)
+    assert chr_t_approx(hp2_dst[1u64], 0.25f32, 0.000001f32)
+    assert chr_t_approx(hp2_dst[15u64], 0.000015258789f32, 0.0000001f32)
+    assert hp2_dst[15u64] < 0.0001f32
+    assert chr_t_approx(hp2_state[0u64], 0.99998474121f32, 0.00001f32)
+}
+
+test "chorus_gate onepole flushes denormals and maps NaN input to zero" {
+    let tiny = 1.0e-30f32
+    let den_src: [f32; 3] = [tiny, 0.0f32, 0.0f32 - tiny]
+    let den_dst: [f32; 3] = [5.0f32; 3]
+    let den_state: [f32; 1] = [tiny]
+    assert chr_t_z_filter(den_src, mut den_dst, 3u32, 0.5f32, 0u32, mut den_state) == 3i32
+    for i in 0u64..3u64 {
+        assert den_dst[i] == 0.0f32
+    }
+    assert den_state[0u64] == 0.0f32
+
+    // Highpass output of flushed denormals is also exactly zero.
+    let den_hp_src: [f32; 2] = [tiny, 0.0f32 - tiny]
+    let den_hp_dst: [f32; 2] = [5.0f32; 2]
+    let den_hp_state: [f32; 1] = [0.0f32]
+    assert chr_t_z_filter(den_hp_src, mut den_hp_dst, 2u32, 0.25f32, 1u32, mut den_hp_state) == 2i32
+    assert den_hp_dst[0u64] == 0.0f32 && den_hp_dst[1u64] == 0.0f32
+    assert den_hp_state[0u64] == 0.0f32
+
+    // NaN input is treated as zero and does not poison state.
+    let nan_src: [f32; 3] = [0.5f32, std.f32.from_bits(0x7FC00000u32), 0.5f32]
+    let nan_dst: [f32; 3] = [9.0f32; 3]
+    let nan_state: [f32; 1] = [0.0f32]
+    assert chr_t_z_filter(nan_src, mut nan_dst, 3u32, 1.0f32, 0u32, mut nan_state) == 3i32
+    assert nan_dst[0u64] == 0.5f32
+    assert nan_dst[1u64] == 0.0f32
+    assert nan_dst[2u64] == 0.5f32
+    assert nan_state[0u64] == 0.5f32
+    for i in 0u64..3u64 {
+        assert std.f32.is_finite(nan_dst[i])
+    }
+    assert std.f32.is_finite(nan_state[0u64])
+}
+
+// ============================================================================
+// LFO chorus
+// ============================================================================
+
+test "chorus_gate chorus wet zero is exact dry passthrough" {
+    let src: [f32; 6] = [0.5f32, -0.25f32, 0.75f32, 0.125f32, -0.5f32, 0.0f32]
+    let dst: [f32; 6] = [9.0f32; 6]
+    let ring: [f32; 16] = [0.0f32; 16]
+    let state: [f32; 2] = [0.0f32, 0.0f32]
+    let rc = chr_t_z_chorus(
+        src,
+        mut dst,
+        6u32,
+        mut ring,
+        16u32,
+        mut state,
+        4.0f32,
+        1.0f32,
+        0.0f32,
+        0.0f32,
+    )
+    assert rc == 6i32
+    for i in 0u64..6u64 {
+        assert dst[i] == src[i]
+        assert ring[i] == src[i]
+    }
+    for i in 6u64..16u64 {
+        assert ring[i] == 0.0f32
+    }
+    assert state[0u64] == 6.0f32
+    assert state[1u64] == 0.0f32
+}
+
+test "chorus_gate chorus wet one depth zero is exact integer delay" {
+    let src: [f32; 20] = [0.0f32; 20]
+    for i in 0u64..20u64 {
+        src[i] = i.to_f32() * 0.25f32 + 0.5f32
+    }
+    let dst: [f32; 20] = [9.0f32; 20]
+    let ring: [f32; 16] = [0.0f32; 16]
+    let state: [f32; 2] = [0.0f32, 0.0f32]
+    let rc = chr_t_z_chorus(
+        src,
+        mut dst,
+        20u32,
+        mut ring,
+        16u32,
+        mut state,
+        4.0f32,
+        0.0f32,
+        0.0f32,
+        1.0f32,
+    )
+    assert rc == 20i32
+    for i in 0u64..4u64 {
+        assert dst[i] == 0.0f32
+    }
+    for i in 4u64..20u64 {
+        assert dst[i] == src[i - 4u64]
+    }
+    // (0 + 20) % 16 == 4; the ring holds the most recent 16 writes.
+    assert state[0u64] == 4.0f32
+    assert state[1u64] == 0.0f32
+    for i in 0u64..4u64 {
+        assert ring[i] == src[16u64 + i]
+    }
+    for i in 4u64..16u64 {
+        assert ring[i] == src[i]
+    }
+}
+
+test "chorus_gate chorus interpolates fractional delay and wraps LFO phase" {
+    let ring: [f32; 16] = [0.0f32; 16]
+    for i in 0u64..16u64 {
+        ring[i] = i.to_f32()
+    }
+    let src: [f32; 1] = [99.0f32]
+    let dst: [f32; 1] = [0.0f32]
+    let state: [f32; 2] = [8.0f32, 0.0f32]
+    let rc = chr_t_z_chorus(
+        src,
+        mut dst,
+        1u32,
+        mut ring,
+        16u32,
+        mut state,
+        4.5f32,
+        0.0f32,
+        0.0f32,
+        1.0f32,
+    )
+    assert rc == 1i32
+    // Read position is 8 - 4.5 = 3.5 -> midpoint of ring[3] and ring[4].
+    assert chr_t_approx(dst[0u64], 3.5f32, 0.00001f32)
+    assert ring[8u64] == 99.0f32
+    assert state[0u64] == 9.0f32
+
+    // Phase starts at 5.0, advances by 2.0 twice: 9.0 wraps to 9 - 2*pi.
+    let phase_src: [f32; 2] = [0.25f32, -0.5f32]
+    let phase_dst: [f32; 2] = [0.0f32; 2]
+    let phase_ring: [f32; 16] = [0.0f32; 16]
+    let phase_state: [f32; 2] = [0.0f32, 5.0f32]
+    let rc2 = chr_t_z_chorus(
+        phase_src,
+        mut phase_dst,
+        2u32,
+        mut phase_ring,
+        16u32,
+        mut phase_state,
+        4.0f32,
+        1.0f32,
+        2.0f32,
+        0.0f32,
+    )
+    assert rc2 == 2i32
+    let two_pi = 6.283185307179586f32
+    assert chr_t_approx(phase_state[1u64], 9.0f32 - two_pi, 0.00001f32)
+    assert phase_state[1u64] >= 0.0f32 && phase_state[1u64] < two_pi
+}
+
+// ============================================================================
+// Smooth hysteresis noise gate
+// ============================================================================
+
+test "chorus_gate noise gate hysteresis and smooth gain slewing" {
+    let src: [f32; 8] = [0.1f32, 0.6f32, 0.35f32, -0.3f32, 0.1f32, 0.4f32, -0.55f32, 0.0f32]
+    let dst: [f32; 8] = [9.0f32; 8]
+    let state: [f32; 2] = [0.0f32, 0.0f32]
+    let rc = chr_t_z_gate(
+        src,
+        mut dst,
+        8u32,
+        0.5f32,
+        0.2f32,
+        0.25f32,
+        0.5f32,
+        mut state,
+    )
+    assert rc == 8i32
+    // 0.1 <= close_thresh: stays closed, gain 0.
+    assert dst[0u64] == 0.0f32
+    // 0.6 >= open_thresh: opens, gain 0 -> 0.25.
+    assert chr_t_approx(dst[1u64], 0.15f32, 0.000001f32)
+    // 0.35 is between thresholds: hysteresis keeps it open, gain 0.25 -> 0.5.
+    assert chr_t_approx(dst[2u64], 0.175f32, 0.000001f32)
+    // |-0.3| between thresholds: still open, gain 0.5 -> 0.75.
+    assert chr_t_approx(dst[3u64], -0.225f32, 0.000001f32)
+    // 0.1 <= close_thresh: closes, gain 0.75 -> 0.25.
+    assert chr_t_approx(dst[4u64], 0.025f32, 0.000001f32)
+    // 0.4 is between thresholds while closed: stays closed, gain 0.25 -> 0.
+    assert dst[5u64] == 0.0f32
+    // |-0.55| >= open_thresh: reopens, gain 0 -> 0.25.
+    assert chr_t_approx(dst[6u64], -0.1375f32, 0.000001f32)
+    // 0.0 <= close_thresh: closes, gain 0.25 -> 0.
+    assert dst[7u64] == 0.0f32
+    assert state[0u64] == 0.0f32
+    assert state[1u64] == 0.0f32
+}
+
+test "chorus_gate noise gate clamps gain to unity and zero" {
+    let src: [f32; 4] = [1.0f32, 0.3f32, 0.1f32, 0.0f32]
+    let dst: [f32; 4] = [0.0f32; 4]
+    let state: [f32; 2] = [0.5f32, 1.0f32]
+    let rc = chr_t_z_gate(
+        src,
+        mut dst,
+        4u32,
+        0.5f32,
+        0.2f32,
+        1.0f32,
+        0.25f32,
+        mut state,
+    )
+    assert rc == 4i32
+    // Already open with gain 0.5, attack 1.0 clamps at 1.0.
+    assert dst[0u64] == 1.0f32
+    // Between thresholds, stays open at unity gain.
+    assert chr_t_approx(dst[1u64], 0.3f32, 0.000001f32)
+    // Closes on 0.1, release 0.25 -> gain 0.75.
+    assert chr_t_approx(dst[2u64], 0.075f32, 0.000001f32)
+    // Stays closed on 0.0, gain 0.75 -> 0.5.
+    assert dst[3u64] == 0.0f32
+    assert chr_t_approx(state[0u64], 0.5f32, 0.000001f32)
+    assert state[1u64] == 0.0f32
+}
+
+// ============================================================================
+// OOB / invalid argument rejection (no writes on error)
+// ============================================================================
+
+test "chorus_gate kernels reject OOB and NaN input without writing" {
+    // One-pole filter
+    let f_src1: [f32; 1] = [0.5f32]
+    let f_src2: [f32; 2] = [0.5f32, -0.5f32]
+    let f_dst1: [f32; 1] = [7.0f32]
+    let f_dst2: [f32; 2] = [7.0f32, 8.0f32]
+    let f_state0: [f32; 0] = []
+    let f_state1: [f32; 1] = [0.25f32]
+    assert chr_t_z_filter(f_src1, mut f_dst2, 2u32, 0.5f32, 0u32, mut f_state1) == -1i32
+    assert chr_t_z_filter(f_src2, mut f_dst1, 2u32, 0.5f32, 0u32, mut f_state1) == -1i32
+    assert chr_t_z_filter(f_src2, mut f_dst2, 2u32, 0.5f32, 0u32, mut f_state0) == -1i32
+    assert chr_t_z_filter(f_src2, mut f_dst2, 2u32, -0.1f32, 0u32, mut f_state1) == -1i32
+    assert chr_t_z_filter(f_src2, mut f_dst2, 2u32, 1.1f32, 0u32, mut f_state1) == -1i32
+    assert chr_t_z_filter(f_src2, mut f_dst2, 2u32, std.f32.NAN, 0u32, mut f_state1) == -1i32
+    assert chr_t_z_filter(f_src2, mut f_dst2, 2u32, std.f32.INFINITY, 0u32, mut f_state1) == -1i32
+    assert chr_t_z_filter(f_src2, mut f_dst2, 0xFFFFFFFFu32, 0.5f32, 0u32, mut f_state1) == -1i32
+    assert f_dst2[0u64] == 7.0f32 && f_dst2[1u64] == 8.0f32
+    assert f_dst1[0u64] == 7.0f32
+    assert f_state1[0u64] == 0.25f32
+    assert chr_t_z_filter(f_src2, mut f_dst2, 0u32, 0.5f32, 0u32, mut f_state1) == 0i32
+    assert f_dst2[0u64] == 7.0f32 && f_dst2[1u64] == 8.0f32
+    assert f_state1[0u64] == 0.25f32
+
+    // LFO chorus
+    let c_src1: [f32; 1] = [0.5f32]
+    let c_src2: [f32; 2] = [0.5f32, -0.5f32]
+    let c_dst1: [f32; 1] = [7.0f32]
+    let c_dst2: [f32; 2] = [7.0f32, 8.0f32]
+    let c_ring7: [f32; 7] = [3.0f32; 7]
+    let c_ring8: [f32; 8] = [3.0f32; 8]
+    let c_ring16: [f32; 16] = [3.0f32; 16]
+    let c_state0: [f32; 0] = []
+    let c_state1: [f32; 1] = [0.0f32]
+    let c_state2: [f32; 2] = [0.0f32, 0.0f32]
+    let c_bad_pos: [f32; 2] = [16.0f32, 0.0f32]
+    let c_bad_neg: [f32; 2] = [-1.0f32, 0.0f32]
+    let c_bad_phase: [f32; 2] = [0.0f32, std.f32.NAN]
+    let c_bad_pos_nan: [f32; 2] = [std.f32.NAN, 0.0f32]
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst2, 2u32, mut c_ring8, 7u32, mut c_state2,
+        4.0f32, 0.0f32, 0.0f32, 0.5f32,
+    ) == -1i32
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst2, 2u32, mut c_ring7, 8u32, mut c_state2,
+        4.0f32, 0.0f32, 0.0f32, 0.5f32,
+    ) == -1i32
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst2, 2u32, mut c_ring16, 16u32, mut c_state0,
+        4.0f32, 0.0f32, 0.0f32, 0.5f32,
+    ) == -1i32
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst2, 2u32, mut c_ring16, 16u32, mut c_state1,
+        4.0f32, 0.0f32, 0.0f32, 0.5f32,
+    ) == -1i32
+    assert chr_t_z_chorus(
+        c_src1, mut c_dst2, 2u32, mut c_ring16, 16u32, mut c_state2,
+        4.0f32, 0.0f32, 0.0f32, 0.5f32,
+    ) == -1i32
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst1, 2u32, mut c_ring16, 16u32, mut c_state2,
+        4.0f32, 0.0f32, 0.0f32, 0.5f32,
+    ) == -1i32
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst2, 2u32, mut c_ring16, 16u32, mut c_state2,
+        1.5f32, 1.0f32, 0.0f32, 0.5f32,
+    ) == -1i32
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst2, 2u32, mut c_ring16, 16u32, mut c_state2,
+        10.0f32, 4.0f32, 0.0f32, 0.5f32,
+    ) == -1i32
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst2, 2u32, mut c_ring16, 16u32, mut c_state2,
+        4.0f32, -0.5f32, 0.0f32, 0.5f32,
+    ) == -1i32
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst2, 2u32, mut c_ring16, 16u32, mut c_state2,
+        4.0f32, 0.0f32, 0.0f32, -0.1f32,
+    ) == -1i32
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst2, 2u32, mut c_ring16, 16u32, mut c_state2,
+        4.0f32, 0.0f32, 0.0f32, 1.1f32,
+    ) == -1i32
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst2, 2u32, mut c_ring16, 16u32, mut c_state2,
+        std.f32.NAN, 0.0f32, 0.0f32, 0.5f32,
+    ) == -1i32
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst2, 2u32, mut c_ring16, 16u32, mut c_state2,
+        4.0f32, std.f32.NAN, 0.0f32, 0.5f32,
+    ) == -1i32
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst2, 2u32, mut c_ring16, 16u32, mut c_state2,
+        4.0f32, 0.0f32, std.f32.INFINITY, 0.5f32,
+    ) == -1i32
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst2, 2u32, mut c_ring16, 16u32, mut c_state2,
+        4.0f32, 0.0f32, 0.0f32, std.f32.NAN,
+    ) == -1i32
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst2, 0xFFFFFFFFu32, mut c_ring16, 16u32, mut c_state2,
+        4.0f32, 0.0f32, 0.0f32, 0.5f32,
+    ) == -1i32
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst2, 2u32, mut c_ring16, 16u32, mut c_bad_pos,
+        4.0f32, 0.0f32, 0.0f32, 0.5f32,
+    ) == -1i32
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst2, 2u32, mut c_ring16, 16u32, mut c_bad_neg,
+        4.0f32, 0.0f32, 0.0f32, 0.5f32,
+    ) == -1i32
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst2, 2u32, mut c_ring16, 16u32, mut c_bad_phase,
+        4.0f32, 0.0f32, 0.0f32, 0.5f32,
+    ) == -1i32
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst2, 2u32, mut c_ring16, 16u32, mut c_bad_pos_nan,
+        4.0f32, 0.0f32, 0.0f32, 0.5f32,
+    ) == -1i32
+    assert c_dst2[0u64] == 7.0f32 && c_dst2[1u64] == 8.0f32
+    assert c_dst1[0u64] == 7.0f32
+    assert c_ring16[0u64] == 3.0f32 && c_ring16[15u64] == 3.0f32
+    assert c_state2[0u64] == 0.0f32 && c_state2[1u64] == 0.0f32
+    assert c_state1[0u64] == 0.0f32
+    assert chr_t_z_chorus(
+        c_src2, mut c_dst2, 0u32, mut c_ring16, 16u32, mut c_state2,
+        4.0f32, 0.0f32, 0.0f32, 0.5f32,
+    ) == 0i32
+    assert c_dst2[0u64] == 7.0f32 && c_state2[0u64] == 0.0f32
+
+    // Noise gate
+    let g_src1: [f32; 1] = [0.5f32]
+    let g_src2: [f32; 2] = [0.5f32, -0.5f32]
+    let g_dst1: [f32; 1] = [7.0f32]
+    let g_dst2: [f32; 2] = [7.0f32, 8.0f32]
+    let g_state0: [f32; 0] = []
+    let g_state1: [f32; 1] = [0.25f32]
+    let g_state2: [f32; 2] = [0.25f32, 1.0f32]
+    assert chr_t_z_gate(g_src1, mut g_dst2, 2u32, 0.5f32, 0.2f32, 0.25f32, 0.5f32, mut g_state2) == -1i32
+    assert chr_t_z_gate(g_src2, mut g_dst1, 2u32, 0.5f32, 0.2f32, 0.25f32, 0.5f32, mut g_state2) == -1i32
+    assert chr_t_z_gate(g_src2, mut g_dst2, 2u32, 0.5f32, 0.2f32, 0.25f32, 0.5f32, mut g_state1) == -1i32
+    assert chr_t_z_gate(g_src2, mut g_dst2, 2u32, 0.5f32, 0.2f32, 0.25f32, 0.5f32, mut g_state0) == -1i32
+    assert chr_t_z_gate(g_src2, mut g_dst2, 2u32, 0.2f32, 0.5f32, 0.25f32, 0.5f32, mut g_state2) == -1i32
+    assert chr_t_z_gate(g_src2, mut g_dst2, 2u32, 0.5f32, -0.1f32, 0.25f32, 0.5f32, mut g_state2) == -1i32
+    assert chr_t_z_gate(g_src2, mut g_dst2, 2u32, std.f32.NAN, 0.2f32, 0.25f32, 0.5f32, mut g_state2) == -1i32
+    assert chr_t_z_gate(g_src2, mut g_dst2, 2u32, 0.5f32, std.f32.NAN, 0.25f32, 0.5f32, mut g_state2) == -1i32
+    assert chr_t_z_gate(g_src2, mut g_dst2, 2u32, 0.5f32, 0.2f32, 0.0f32, 0.5f32, mut g_state2) == -1i32
+    assert chr_t_z_gate(g_src2, mut g_dst2, 2u32, 0.5f32, 0.2f32, 1.1f32, 0.5f32, mut g_state2) == -1i32
+    assert chr_t_z_gate(g_src2, mut g_dst2, 2u32, 0.5f32, 0.2f32, std.f32.NAN, 0.5f32, mut g_state2) == -1i32
+    assert chr_t_z_gate(g_src2, mut g_dst2, 2u32, 0.5f32, 0.2f32, 0.25f32, 0.0f32, mut g_state2) == -1i32
+    assert chr_t_z_gate(g_src2, mut g_dst2, 2u32, 0.5f32, 0.2f32, 0.25f32, 1.1f32, mut g_state2) == -1i32
+    assert chr_t_z_gate(g_src2, mut g_dst2, 2u32, 0.5f32, 0.2f32, 0.25f32, std.f32.INFINITY, mut g_state2) == -1i32
+    assert chr_t_z_gate(g_src2, mut g_dst2, 0xFFFFFFFFu32, 0.5f32, 0.2f32, 0.25f32, 0.5f32, mut g_state2) == -1i32
+    assert g_dst2[0u64] == 7.0f32 && g_dst2[1u64] == 8.0f32
+    assert g_dst1[0u64] == 7.0f32
+    assert g_state2[0u64] == 0.25f32 && g_state2[1u64] == 1.0f32
+    assert g_state1[0u64] == 0.25f32
+    assert chr_t_z_gate(g_src2, mut g_dst2, 0u32, 0.5f32, 0.2f32, 0.25f32, 0.5f32, mut g_state2) == 0i32
+    assert g_dst2[0u64] == 7.0f32 && g_state2[0u64] == 0.25f32 && g_state2[1u64] == 1.0f32
+}
+
+// ============================================================================
+// Zero heap allocation budget across all three kernels
+// ============================================================================
+
+test "chorus_gate fast kernels run with zero heap allocations" {
+    let f_src: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let f_dst: [f32; 4] = [0.0f32; 4]
+    let f_state: [f32; 1] = [0.0f32]
+    let c_src: [f32; 4] = [0.5f32, -0.25f32, 0.75f32, 0.0f32]
+    let c_dst: [f32; 4] = [0.0f32; 4]
+    let c_ring: [f32; 16] = [0.0f32; 16]
+    let c_state: [f32; 2] = [0.0f32, 0.0f32]
+    let g_src: [f32; 4] = [0.6f32, 0.3f32, 0.1f32, 0.0f32]
+    let g_dst: [f32; 4] = [0.0f32; 4]
+    let g_state: [f32; 2] = [0.0f32, 0.0f32]
+    let (a, b, c) = chr_t_z_all(
+        f_src,
+        mut f_dst,
+        mut f_state,
+        c_src,
+        mut c_dst,
+        mut c_ring,
+        mut c_state,
+        g_src,
+        mut g_dst,
+        mut g_state,
+    )
+    assert a == 4i32 && b == 4i32 && c == 4i32
+    assert chr_t_approx(f_dst[0u64], 0.5f32, 0.000001f32)
+    assert chr_t_approx(f_dst[1u64], 0.75f32, 0.000001f32)
+    assert chr_t_approx(f_dst[2u64], 0.875f32, 0.000001f32)
+    assert chr_t_approx(f_dst[3u64], 0.9375f32, 0.000001f32)
+    assert chr_t_approx(f_state[0u64], 0.9375f32, 0.000001f32)
+    for i in 0u64..4u64 {
+        assert c_dst[i] == c_src[i]
+    }
+    assert c_state[0u64] == 4.0f32
+    assert chr_t_approx(g_dst[0u64], 0.15f32, 0.000001f32)
+    assert chr_t_approx(g_dst[1u64], 0.15f32, 0.000001f32)
+    assert g_dst[2u64] == 0.0f32
+    assert g_dst[3u64] == 0.0f32
+    assert g_state[0u64] == 0.0f32 && g_state[1u64] == 0.0f32
+}

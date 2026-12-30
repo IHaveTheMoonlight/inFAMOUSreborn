@@ -1,0 +1,262 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Portable One-Pole Filter, LFO Chorus & Smooth Hysteresis Noise-Gate Kernels
+//
+// 100% hardware-agnostic: scalar `std.f32` / `std.u32` math only, with no
+// architecture or vendor intrinsics. Every kernel validates all slice bounds
+// and scalar arguments before touching memory, returns -1i32 on invalid/OOB
+// input without modifying outputs, flushes denormals (`|x| < 1e-20`) and
+// non-finite values to +0.0, and performs zero heap allocations
+// (`@budget(max_heap_allocs: 0)`, `@overflow(wrap)`).
+// ============================================================================
+
+priv const CHR_I32_MAX: u64 = 2147483647u64
+// Magnitude below which values are flushed to +0.0.
+priv const CHR_DENORMAL_EPS: f32 = 1.0e-20f32
+// 2*pi used to wrap the chorus LFO phase into [0, 2*pi).
+priv const CHR_TWO_PI_F32: f32 = 6.283185307179586f32
+
+// Flush NaN, +/-Inf and tiny (denormal-risk) values to +0.0.
+@inline
+@overflow(wrap)
+priv fn chr_flush_f32(x: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        return 0.0f32
+    }
+    if std.f32.abs(x) < CHR_DENORMAL_EPS {
+        return 0.0f32
+    }
+    x
+}
+
+// Wrap a finite phase into [0, 2*pi). Non-finite intermediates fall back to 0.
+@inline
+@overflow(wrap)
+priv fn chr_wrap_phase(phase: f32) -> f32 {
+    let k = std.f32.floor(phase / CHR_TWO_PI_F32)
+    let p = phase - k * CHR_TWO_PI_F32
+    if !std.f32.is_finite(p) {
+        return 0.0f32
+    }
+    let wrapped = if p < 0.0f32 { p + CHR_TWO_PI_F32 } else { p }
+    let wrapped2 = if wrapped >= CHR_TWO_PI_F32 { wrapped - CHR_TWO_PI_F32 } else { wrapped }
+    if wrapped2 < 0.0f32 || wrapped2 >= CHR_TWO_PI_F32 {
+        return 0.0f32
+    }
+    wrapped2
+}
+
+// ============================================================================
+// Public Kernels
+// ============================================================================
+
+/// Single-pole lowpass/highpass filter over `src[0..count]`.
+/// The state update is `lp = lp + alpha * (x - lp)` with the lowpass state in
+/// `state[0]`, updated in place. When `is_highpass == 0` the output is `lp`;
+/// otherwise the complementary highpass output `x - lp` is written. Non-finite
+/// and denormal inputs/states/outputs are flushed to 0. Requires finite
+/// `0 <= alpha <= 1`, `src`/`dst` length >= `count`, and `state` length >= 1.
+/// Returns `count` on success, or -1i32 without writing on invalid/OOB input.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_onepole_filter_f32(
+    src: [f32],
+    mut dst: [f32],
+    count: u32,
+    alpha: f32,
+    is_highpass: u32,
+    mut state: [f32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > CHR_I32_MAX || src.len() < n || dst.len() < n || state.len() < 1u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(alpha) || alpha < 0.0f32 || alpha > 1.0f32 {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+    let lp = chr_flush_f32(state[0u64])
+    let i: u64 = 0u64
+    while i < n {
+        let x = chr_flush_f32(src[i])
+        let next_lp = chr_flush_f32(lp + alpha * (x - lp))
+        if is_highpass == 0u32 {
+            dst[i] = next_lp
+        } else {
+            dst[i] = chr_flush_f32(x - next_lp)
+        }
+        lp = next_lp
+        i = i + 1u64
+    }
+    state[0u64] = lp
+    count.to_i32()
+}
+
+/// Mono LFO-modulated chorus over `src[0..count]`.
+/// `delay_ring[0..ring_len]` is the circular delay line and `state_pos_phase`
+/// holds `[write_pos_as_f32, lfo_phase_rad]`. Each sample is written at
+/// `wpos`, the modulated delay `d = base_delay + depth * sin(phase)` is read
+/// with linear interpolation from `wpos - d`, and the output is
+/// `src[i] * (1 - wet) + y_del * wet`. `wpos` advances modulo `ring_len` and
+/// `phase` advances by `lfo_inc_rad` wrapped into `[0, 2*pi)`. Requires
+/// `ring_len >= 8`, `delay_ring.len() >= ring_len`, finite parameters,
+/// `depth >= 0`, `base_delay >= depth + 1`, `base_delay + depth < ring_len - 2`,
+/// `0 <= wet <= 1`, `src`/`dst` length >= `count`, `state_pos_phase` length
+/// >= 2 with a finite in-range write position and finite phase. Returns
+/// `count` on success, or -1i32 without writing on invalid/OOB input.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_lfo_chorus_mono_f32(
+    src: [f32],
+    mut dst: [f32],
+    count: u32,
+    mut delay_ring: [f32],
+    ring_len: u32,
+    mut state_pos_phase: [f32],
+    base_delay: f32,
+    depth: f32,
+    lfo_inc_rad: f32,
+    wet: f32,
+) -> i32 {
+    let n = count.to_u64()
+    let rlen = ring_len.to_u64()
+    if n > CHR_I32_MAX || rlen < 8u64 {
+        return -1i32
+    }
+    if src.len() < n || dst.len() < n || delay_ring.len() < rlen ||
+        state_pos_phase.len() < 2u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(base_delay) || !std.f32.is_finite(depth) ||
+        !std.f32.is_finite(lfo_inc_rad) || !std.f32.is_finite(wet) {
+        return -1i32
+    }
+    if depth < 0.0f32 || wet < 0.0f32 || wet > 1.0f32 {
+        return -1i32
+    }
+    if base_delay < depth + 1.0f32 {
+        return -1i32
+    }
+    let max_delay = (ring_len - 2u32).to_f32()
+    if !(base_delay + depth < max_delay) {
+        return -1i32
+    }
+    let pos_f = state_pos_phase[0u64]
+    let phase_f = state_pos_phase[1u64]
+    if !std.f32.is_finite(pos_f) || !std.f32.is_finite(phase_f) {
+        return -1i32
+    }
+    let rlen_f = ring_len.to_f32()
+    if pos_f < 0.0f32 || pos_f >= rlen_f {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+    let wpos_start = pos_f.to_u32().to_u64()
+    if wpos_start >= rlen {
+        return -1i32
+    }
+
+    let dry_gain = 1.0f32 - wet
+    let wpos = wpos_start
+    let phase = chr_wrap_phase(phase_f)
+    let i: u64 = 0u64
+    while i < n {
+        let x = chr_flush_f32(src[i])
+        delay_ring[wpos] = x
+        let d = base_delay + depth * std.f32.sin(phase)
+        let read_f = wpos.to_f32() - d
+        let floor_f = std.f32.floor(read_f)
+        let frac = read_f - floor_f
+        let base_f = if floor_f < 0.0f32 { floor_f + rlen_f } else { floor_f }
+        let idx0_raw = base_f.to_u32().to_u64()
+        let idx0 = if idx0_raw >= rlen { idx0_raw - rlen } else { idx0_raw }
+        let idx1 = if idx0 + 1u64 >= rlen { 0u64 } else { idx0 + 1u64 }
+        let s0 = chr_flush_f32(delay_ring[idx0])
+        let s1 = chr_flush_f32(delay_ring[idx1])
+        let y_del = chr_flush_f32(std.f32.fma(frac, s1 - s0, s0))
+        dst[i] = chr_flush_f32(x * dry_gain + y_del * wet)
+        wpos = wpos + 1u64
+        if wpos >= rlen {
+            wpos = 0u64
+        }
+        phase = chr_wrap_phase(phase + lfo_inc_rad)
+        i = i + 1u64
+    }
+    state_pos_phase[0u64] = wpos.to_f32()
+    state_pos_phase[1u64] = phase
+    count.to_i32()
+}
+
+/// Smooth hysteresis noise gate over `src[0..count]`.
+/// `state2` holds `[cur_gain (0..1), is_open_flag (0.0 or 1.0)]`. For each
+/// sample `x = |src[i]|`: if `x >= open_thresh` the gate opens, else if
+/// `x <= close_thresh` it closes (between thresholds it keeps its previous
+/// state). `cur_gain` slews toward the open/closed target by `+attack_step`
+/// or `-release_step`, clamped to `[0, 1]`, and `dst[i] = src[i] * cur_gain`.
+/// Requires finite `0 <= close_thresh <= open_thresh`,
+/// `0 < attack_step <= 1`, `0 < release_step <= 1`, `src`/`dst` length >=
+/// `count`, and `state2` length >= 2. Returns `count` on success, or -1i32
+/// without writing on invalid/OOB input.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_noise_gate_f32(
+    src: [f32],
+    mut dst: [f32],
+    count: u32,
+    open_thresh: f32,
+    close_thresh: f32,
+    attack_step: f32,
+    release_step: f32,
+    mut state2: [f32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > CHR_I32_MAX || src.len() < n || dst.len() < n || state2.len() < 2u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(open_thresh) || !std.f32.is_finite(close_thresh) ||
+        !std.f32.is_finite(attack_step) || !std.f32.is_finite(release_step) {
+        return -1i32
+    }
+    if close_thresh < 0.0f32 || close_thresh > open_thresh {
+        return -1i32
+    }
+    if attack_step <= 0.0f32 || attack_step > 1.0f32 {
+        return -1i32
+    }
+    if release_step <= 0.0f32 || release_step > 1.0f32 {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+    let cur_gain = std.f32.clamp(chr_flush_f32(state2[0u64]), 0.0f32, 1.0f32)
+    let open_flag = state2[1u64]
+    let is_open = std.f32.is_finite(open_flag) && open_flag > 0.5f32
+    let i: u64 = 0u64
+    while i < n {
+        let x = chr_flush_f32(src[i])
+        let ax = std.f32.abs(x)
+        if ax >= open_thresh {
+            is_open = true
+        } else if ax <= close_thresh {
+            is_open = false
+        }
+        if is_open {
+            let next_gain = cur_gain + attack_step
+            cur_gain = if next_gain > 1.0f32 { 1.0f32 } else { chr_flush_f32(next_gain) }
+        } else {
+            let next_gain = cur_gain - release_step
+            cur_gain = if next_gain < 0.0f32 { 0.0f32 } else { chr_flush_f32(next_gain) }
+        }
+        dst[i] = chr_flush_f32(x * cur_gain)
+        i = i + 1u64
+    }
+    state2[0u64] = cur_gain
+    state2[1u64] = if is_open { 1.0f32 } else { 0.0f32 }
+    count.to_i32()
+}

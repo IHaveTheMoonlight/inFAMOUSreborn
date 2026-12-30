@@ -1,0 +1,288 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX depth-of-field / bokeh fast kernels (Blood 0.0.28)
+//
+// 100% hardware-agnostic and zero-allocation implementations using only
+// portable `std.f32` / `std.u32` scalar operations. No architecture- or
+// vendor-specific intrinsics are used, so the same code runs on every CPU and
+// GPU backend:
+//   1. Linear-depth circle-of-confusion (CoC) batch generation
+//   2. 1D horizontal CoC-weighted bokeh gather row
+//   3. Near/far CoC composite blend batch
+//
+// Every public kernel validates all scalar parameters and slice bounds before
+// writing and returns -1i32 on invalid input with outputs left untouched.
+// ============================================================================
+
+// Maximum supported gather radius in pixels.
+priv const dof_k_MAX_RADIUS: u32 = 16u32
+
+// Sanitize a CoC sample: NaN degrades to 0.0 (in-focus / no blur).
+@inline(always)
+@overflow(wrap)
+priv fn dof_k_sanitize_coc(c: f32) -> f32 {
+    if std.f32.is_nan(c) {
+        0.0f32
+    } else {
+        c
+    }
+}
+
+// Convert a signed CoC magnitude into an integer gather radius in
+// [0, max_radius]: r = clamp(floor(|c|), 0, max_radius).
+@inline(always)
+@overflow(wrap)
+priv fn dof_k_coc_radius(c: f32, max_radius: u32) -> u32 {
+    let mag = std.f32.floor(std.f32.abs(dof_k_sanitize_coc(c)))
+    let hi = max_radius.to_f32()
+    std.f32.to_u32_sat(std.f32.clamp(mag, 0.0f32, hi))
+}
+
+// Depth-aware bokeh tap weight for a center CoC `c0` and sample CoC `cs`.
+// A far-field center (c0 > 0) attenuates sharp / near foreground samples:
+//   cs <= 0  -> 0
+//   0 < cs < c0 -> cs / c0
+// Otherwise the sample is fully accepted (weight 1.0).
+@inline(always)
+@overflow(wrap)
+priv fn dof_k_depth_weight(c0: f32, cs: f32) -> f32 {
+    if c0 > 0.0f32 && cs < c0 {
+        if cs <= 0.0f32 {
+            0.0f32
+        } else {
+            cs / c0
+        }
+    } else {
+        1.0f32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: linear-depth circle-of-confusion batch generation.
+//
+// For each pixel i in 0..count:
+//   d = lin_depth[i]
+//   if d is NaN or d <= 0: coc = 0
+//   else: coc = clamp(((d - focus_dist) / focus_range) * max_coc_px,
+//                     -max_coc_px, max_coc_px)
+// Negative CoC denotes the near field, positive the far field.
+//
+// Returns count, or -1 when focus_dist / focus_range is not finite or <= 0,
+// max_coc_px is not finite or < 0, count overflows i32, or either slice has
+// fewer than `count` elements. Output is untouched on error; count == 0
+// writes nothing and returns 0.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_dof_coc_batch(
+    lin_depth: [f32],
+    mut out_coc: [f32],
+    count: u32,
+    focus_dist: f32,
+    focus_range: f32,
+    max_coc_px: f32,
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(focus_dist) || !(focus_dist > 0.0f32) {
+        return -1i32
+    }
+    if !std.f32.is_finite(focus_range) || !(focus_range > 0.0f32) {
+        return -1i32
+    }
+    if !std.f32.is_finite(max_coc_px) || !(max_coc_px >= 0.0f32) {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if lin_depth.len() < n || out_coc.len() < n {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let d = lin_depth[i]
+        if std.f32.is_nan(d) || d <= 0.0f32 || max_coc_px == 0.0f32 {
+            out_coc[i] = 0.0f32
+        } else {
+            let raw = ((d - focus_dist) / focus_range) * max_coc_px
+            out_coc[i] = std.f32.clamp(raw, -max_coc_px, max_coc_px)
+        }
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 1D horizontal CoC-weighted bokeh gather row.
+//
+// For each pixel x in 0..width:
+//   c0 = sanitize(coc[x])                 (NaN -> 0)
+//   r  = clamp(floor(|c0|), 0, max_radius)
+// If r == 0 the source pixel is copied bit-exact. Otherwise the row gathers
+// taps dx in -r..=r with clamp-to-edge source coordinates:
+//   sx = clamp(x + dx, 0, width - 1)
+//   w  = depth_weight(c0, sanitize(coc[sx]))
+//        * (1 - |dx| / (r + 1))
+// The center tap (dx == 0) always carries weight 1.0. Accumulated RGB and A
+// are normalized by the total tap weight.
+//
+// Returns width (0 for an empty row), or -1 when width overflows i32,
+// max_radius > 16, or any slice is too short. Destination is untouched on
+// error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_dof_bokeh_gather_row(
+    src_rgba: [f32],
+    coc: [f32],
+    mut dst_rgba: [f32],
+    width: u32,
+    max_radius: u32,
+) -> i32 {
+    if width > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if max_radius > dof_k_MAX_RADIUS {
+        return -1i32
+    }
+    let w = width.to_u64()
+    let floats = w * 4u64
+    if src_rgba.len() < floats || coc.len() < w || dst_rgba.len() < floats {
+        return -1i32
+    }
+    if width == 0u32 {
+        return 0i32
+    }
+
+    let max_x = width.to_i64() - 1i64
+    let x: u64 = 0u64
+    while x < w {
+        let out_off = x * 4u64
+        let c0 = dof_k_sanitize_coc(coc[x])
+        let r = dof_k_coc_radius(c0, max_radius)
+        if r == 0u32 {
+            dst_rgba[out_off] = src_rgba[out_off]
+            dst_rgba[out_off + 1u64] = src_rgba[out_off + 1u64]
+            dst_rgba[out_off + 2u64] = src_rgba[out_off + 2u64]
+            dst_rgba[out_off + 3u64] = src_rgba[out_off + 3u64]
+        } else {
+            let ri = r.to_i64()
+            let r_f = r.to_f32()
+            let denom = r_f + 1.0f32
+            let xi = x.to_i64()
+            let sum_r: f32 = 0.0f32
+            let sum_g: f32 = 0.0f32
+            let sum_b: f32 = 0.0f32
+            let sum_a: f32 = 0.0f32
+            let sum_w: f32 = 0.0f32
+            let dx: i64 = -ri
+            while dx <= ri {
+                let raw_x = xi + dx
+                let sx_i = if raw_x < 0i64 {
+                    0i64
+                } else if raw_x > max_x {
+                    max_x
+                } else {
+                    raw_x
+                }
+                let sx = sx_i.to_u64()
+                let cs = dof_k_sanitize_coc(coc[sx])
+                let weight = if dx == 0i64 {
+                    1.0f32
+                } else {
+                    let dw = dof_k_depth_weight(c0, cs)
+                    let tent = 1.0f32 -
+                        std.f32.abs(dx.to_f32()) / denom
+                    dw * tent
+                }
+                let src_off = sx * 4u64
+                sum_r += src_rgba[src_off] * weight
+                sum_g += src_rgba[src_off + 1u64] * weight
+                sum_b += src_rgba[src_off + 2u64] * weight
+                sum_a += src_rgba[src_off + 3u64] * weight
+                sum_w += weight
+                dx += 1i64
+            }
+            let inv_w = 1.0f32 / sum_w
+            dst_rgba[out_off] = sum_r * inv_w
+            dst_rgba[out_off + 1u64] = sum_g * inv_w
+            dst_rgba[out_off + 2u64] = sum_b * inv_w
+            dst_rgba[out_off + 3u64] = sum_a * inv_w
+        }
+        x += 1u64
+    }
+    width.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: near/far CoC composite blend batch.
+//
+// For each pixel i in 0..count:
+//   c      = sanitize(coc[i])                       (NaN -> 0)
+//   far_w  = clamp( c / max_coc_px, 0, 1)
+//   near_w = clamp(-c / max_coc_px, 0, 1)
+//   base   = lerp(sharp, far, far_w)
+//   out    = lerp(base, near, near_w)
+// applied per RGB channel.
+//
+// Returns count, or -1 when max_coc_px is not finite or <= 0, count overflows
+// i32, any RGB slice has fewer than count * 3 elements, or coc has fewer than
+// `count` elements. Output is untouched on error; count == 0 writes nothing
+// and returns 0.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_dof_composite_near_far_batch(
+    sharp_rgb: [f32],
+    near_rgb: [f32],
+    far_rgb: [f32],
+    coc: [f32],
+    mut out_rgb: [f32],
+    count: u32,
+    max_coc_px: f32,
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(max_coc_px) || !(max_coc_px > 0.0f32) {
+        return -1i32
+    }
+    let n = count.to_u64()
+    let floats = n * 3u64
+    if sharp_rgb.len() < floats || near_rgb.len() < floats ||
+        far_rgb.len() < floats || coc.len() < n ||
+        out_rgb.len() < floats {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let c = dof_k_sanitize_coc(coc[i])
+        let far_w = std.f32.clamp(c / max_coc_px, 0.0f32, 1.0f32)
+        let near_w = std.f32.clamp(-c / max_coc_px, 0.0f32, 1.0f32)
+        let base = i * 3u64
+        let r0 = std.f32.lerp(
+            sharp_rgb[base], far_rgb[base], far_w,
+        )
+        let g0 = std.f32.lerp(
+            sharp_rgb[base + 1u64], far_rgb[base + 1u64], far_w,
+        )
+        let b0 = std.f32.lerp(
+            sharp_rgb[base + 2u64], far_rgb[base + 2u64], far_w,
+        )
+        out_rgb[base] = std.f32.lerp(r0, near_rgb[base], near_w)
+        out_rgb[base + 1u64] = std.f32.lerp(
+            g0, near_rgb[base + 1u64], near_w,
+        )
+        out_rgb[base + 2u64] = std.f32.lerp(
+            b0, near_rgb[base + 2u64], near_w,
+        )
+        i += 1u64
+    }
+    count.to_i32()
+}

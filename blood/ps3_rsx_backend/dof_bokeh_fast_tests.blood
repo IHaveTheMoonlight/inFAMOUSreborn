@@ -1,0 +1,648 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds, NaN & Zero-Alloc Budget Tests for
+// dof_bokeh_fast.blood
+//
+// Every test title contains "dof_bokeh" so
+//   blood test ps3_rsx_backend -k dof_bokeh
+// runs the complete suite.
+//
+// Every private helper in this file is prefixed with `dof_t_`.
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn dof_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+@overflow(wrap)
+priv fn dof_t_all_eq_f32(buf: [f32], value: f32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dof_t_put_rgba(
+    mut buf: [f32],
+    idx: u64,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) {
+    let off = idx * 4u64
+    buf[off] = r
+    buf[off + 1u64] = g
+    buf[off + 2u64] = b
+    buf[off + 3u64] = a
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dof_t_put_rgb(
+    mut buf: [f32],
+    idx: u64,
+    r: f32,
+    g: f32,
+    b: f32,
+) {
+    let off = idx * 3u64
+    buf[off] = r
+    buf[off + 1u64] = g
+    buf[off + 2u64] = b
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dof_t_px_approx(
+    buf: [f32],
+    off: u64,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    eps: f32,
+) -> bool {
+    dof_t_approx(buf[off], r, eps) &&
+        dof_t_approx(buf[off + 1u64], g, eps) &&
+        dof_t_approx(buf[off + 2u64], b, eps) &&
+        dof_t_approx(buf[off + 3u64], a, eps)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: linear-depth CoC batch
+// ----------------------------------------------------------------------------
+
+test "dof_bokeh coc focus near far clamp and invalid depth" {
+    // focus_dist = 10, focus_range = 5, max_coc_px = 8.
+    let depths: [f32; 10] = [
+        10.0f32,
+        5.0f32,
+        20.0f32,
+        12.5f32,
+        7.5f32,
+        std.f32.NAN,
+        0.0f32,
+        -3.0f32,
+        std.f32.INFINITY,
+        15.0f32,
+    ]
+    let out: [f32; 11] = [123.5f32; 11]
+    assert native_rsx_dof_coc_batch(
+        depths, mut out, 10u32, 10.0f32, 5.0f32, 8.0f32,
+    ) == 10i32
+    assert out[0] == 0.0f32
+    assert out[1] == -8.0f32
+    assert out[2] == 8.0f32
+    assert out[3] == 4.0f32
+    assert out[4] == -4.0f32
+    assert out[5] == 0.0f32
+    assert out[6] == 0.0f32
+    assert out[7] == 0.0f32
+    assert out[8] == 8.0f32
+    assert out[9] == 8.0f32
+    assert out[10] == 123.5f32
+
+    // max_coc_px == 0 is valid and produces all zeros.
+    let depths2: [f32; 3] = [5.0f32, 15.0f32, std.f32.INFINITY]
+    let out2: [f32; 4] = [77.0f32; 4]
+    assert native_rsx_dof_coc_batch(
+        depths2, mut out2, 3u32, 10.0f32, 5.0f32, 0.0f32,
+    ) == 3i32
+    assert out2[0] == 0.0f32
+    assert out2[1] == 0.0f32
+    assert out2[2] == 0.0f32
+    assert out2[3] == 77.0f32
+
+    // Zero count succeeds and writes nothing.
+    let out3: [f32; 2] = [9.5f32; 2]
+    assert native_rsx_dof_coc_batch(
+        depths, mut out3, 0u32, 10.0f32, 5.0f32, 8.0f32,
+    ) == 0i32
+    assert dof_t_all_eq_f32(out3, 9.5f32)
+}
+
+test "dof_bokeh coc rejects invalid params and short slices" {
+    let depths: [f32; 4] = [10.0f32; 4]
+    let short_in: [f32; 3] = [10.0f32; 3]
+    let out: [f32; 4] = [123.5f32; 4]
+    let short_out: [f32; 3] = [123.5f32; 3]
+
+    let bad_focus_dist: [f32; 5] = [
+        0.0f32,
+        -1.0f32,
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+    ]
+    let i0: u64 = 0u64
+    while i0 < 5u64 {
+        assert native_rsx_dof_coc_batch(
+            depths, mut out, 4u32, bad_focus_dist[i0], 5.0f32, 8.0f32,
+        ) == -1i32
+        assert dof_t_all_eq_f32(out, 123.5f32)
+        i0 += 1u64
+    }
+
+    let bad_focus_range: [f32; 5] = [
+        0.0f32,
+        -2.0f32,
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+    ]
+    let i1: u64 = 0u64
+    while i1 < 5u64 {
+        assert native_rsx_dof_coc_batch(
+            depths, mut out, 4u32, 10.0f32, bad_focus_range[i1], 8.0f32,
+        ) == -1i32
+        assert dof_t_all_eq_f32(out, 123.5f32)
+        i1 += 1u64
+    }
+
+    let bad_max_coc: [f32; 4] = [
+        -0.5f32,
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+    ]
+    let i2: u64 = 0u64
+    while i2 < 4u64 {
+        assert native_rsx_dof_coc_batch(
+            depths, mut out, 4u32, 10.0f32, 5.0f32, bad_max_coc[i2],
+        ) == -1i32
+        assert dof_t_all_eq_f32(out, 123.5f32)
+        i2 += 1u64
+    }
+
+    assert native_rsx_dof_coc_batch(
+        short_in, mut out, 4u32, 10.0f32, 5.0f32, 8.0f32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(out, 123.5f32)
+
+    assert native_rsx_dof_coc_batch(
+        depths, mut short_out, 4u32, 10.0f32, 5.0f32, 8.0f32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(short_out, 123.5f32)
+
+    assert native_rsx_dof_coc_batch(
+        depths, mut out, 5u32, 10.0f32, 5.0f32, 8.0f32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(out, 123.5f32)
+
+    assert native_rsx_dof_coc_batch(
+        depths, mut out, 0x80000000u32, 10.0f32, 5.0f32, 8.0f32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(out, 123.5f32)
+    assert native_rsx_dof_coc_batch(
+        depths, mut out, 0xFFFFFFFFu32, 10.0f32, 5.0f32, 8.0f32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(out, 123.5f32)
+
+    // Zero count still validates scalar params.
+    assert native_rsx_dof_coc_batch(
+        depths, mut out, 0u32, 0.0f32, 5.0f32, 8.0f32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(out, 123.5f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 1D horizontal CoC-weighted bokeh gather row
+// ----------------------------------------------------------------------------
+
+test "dof_bokeh gather r zero copies pixels bit-exact" {
+    let src: [f32; 16] = [
+        0.1f32, 0.2f32, 0.3f32, 1.0f32,
+        0.7f32, -0.4f32, 12.5f32, 0.25f32,
+        3.0f32, 0.0f32, -2.0f32, 0.5f32,
+        9.75f32, 1.25f32, 0.125f32, 0.875f32,
+    ]
+    // All CoC values floor to radius 0; NaN is sanitized to 0 as well.
+    let coc: [f32; 4] = [
+        0.0f32,
+        0.25f32,
+        -0.9f32,
+        std.f32.NAN,
+    ]
+    let dst: [f32; 18] = [123.5f32; 18]
+    assert native_rsx_dof_bokeh_gather_row(
+        src, coc, mut dst, 4u32, 16u32,
+    ) == 4i32
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert dst[i] == src[i]
+        i += 1u64
+    }
+    assert dst[16] == 123.5f32 && dst[17] == 123.5f32
+
+    // max_radius == 0 forces r == 0 even for large CoC values.
+    let coc2: [f32; 4] = [5.0f32, -7.0f32, 0.5f32, 100.0f32]
+    let dst2: [f32; 16] = [123.5f32; 16]
+    assert native_rsx_dof_bokeh_gather_row(
+        src, coc2, mut dst2, 4u32, 0u32,
+    ) == 4i32
+    let j: u64 = 0u64
+    while j < 16u64 {
+        assert dst2[j] == src[j]
+        j += 1u64
+    }
+}
+
+test "dof_bokeh gather uniform field invariance and radius clamp" {
+    // Uniform color and uniform CoC must survive the weighted average.
+    let src: [f32; 28] = [0.0f32; 28]
+    let coc: [f32; 7] = [2.0f32; 7]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        dof_t_put_rgba(mut src, i, 0.25f32, 0.5f32, 0.75f32, 1.0f32)
+        i += 1u64
+    }
+    let dst: [f32; 28] = [123.5f32; 28]
+    assert native_rsx_dof_bokeh_gather_row(
+        src, coc, mut dst, 7u32, 4u32,
+    ) == 7i32
+    let k: u64 = 0u64
+    while k < 7u64 {
+        assert dof_t_px_approx(
+            dst, k * 4u64, 0.25f32, 0.5f32, 0.75f32, 1.0f32, 1.0e-5f32,
+        )
+        k += 1u64
+    }
+
+    // CoC 100 clamps to max_radius 1, so only x-1, x, x+1 are sampled.
+    let src2: [f32; 20] = [0.0f32; 20]
+    dof_t_put_rgba(mut src2, 0u64, 0.0f32, 1.0f32, 0.0f32, 1.0f32)
+    dof_t_put_rgba(mut src2, 1u64, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    dof_t_put_rgba(mut src2, 2u64, 0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    dof_t_put_rgba(mut src2, 3u64, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    dof_t_put_rgba(mut src2, 4u64, 0.0f32, 1.0f32, 0.0f32, 1.0f32)
+    let coc2: [f32; 5] = [100.0f32; 5]
+    let dst2: [f32; 20] = [123.5f32; 20]
+    assert native_rsx_dof_bokeh_gather_row(
+        src2, coc2, mut dst2, 5u32, 1u32,
+    ) == 5i32
+    // Center: tent weights 0.5, 1.0, 0.5 over red, blue, red.
+    assert dof_t_px_approx(
+        dst2, 2u64 * 4u64, 0.5f32, 0.0f32, 0.5f32, 1.0f32, 1.0e-5f32,
+    )
+}
+
+test "dof_bokeh gather rejects foreground bleed from far center" {
+    // Center x=2 is far-field (c0 = 2, r = 2). Neighbors x=0 (near, c=-1)
+    // and x=1 (sharp, c=0) must contribute zero weight.
+    let src: [f32; 20] = [0.0f32; 20]
+    dof_t_put_rgba(mut src, 0u64, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    dof_t_put_rgba(mut src, 1u64, 0.0f32, 1.0f32, 0.0f32, 1.0f32)
+    dof_t_put_rgba(mut src, 2u64, 0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    dof_t_put_rgba(mut src, 3u64, 0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    dof_t_put_rgba(mut src, 4u64, 0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    let coc: [f32; 5] = [
+        -1.0f32,
+        0.0f32,
+        2.0f32,
+        2.0f32,
+        2.0f32,
+    ]
+    let dst: [f32; 20] = [123.5f32; 20]
+    assert native_rsx_dof_bokeh_gather_row(
+        src, coc, mut dst, 5u32, 4u32,
+    ) == 5i32
+    assert dof_t_px_approx(
+        dst, 2u64 * 4u64, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0e-5f32,
+    )
+}
+
+test "dof_bokeh gather partially attenuates positive sub-threshold coc" {
+    // Center x=1 has c0 = 2 (r = 2). Neighbor x=0 has cs = 1 in (0, c0),
+    // so its depth weight is cs / c0 = 0.5.
+    let src: [f32; 12] = [0.0f32; 12]
+    dof_t_put_rgba(mut src, 0u64, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    dof_t_put_rgba(mut src, 1u64, 0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    dof_t_put_rgba(mut src, 2u64, 0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    let coc: [f32; 3] = [1.0f32, 2.0f32, 2.0f32]
+    let dst: [f32; 12] = [123.5f32; 12]
+    assert native_rsx_dof_bokeh_gather_row(
+        src, coc, mut dst, 3u32, 2u32,
+    ) == 3i32
+    // Total weight = 5/2; red weight = 1/2; blue weight = 2.
+    assert dof_t_px_approx(
+        dst, 1u64 * 4u64, 0.2f32, 0.0f32, 0.8f32, 1.0f32, 1.0e-5f32,
+    )
+}
+
+test "dof_bokeh gather rejects oob and invalid params" {
+    let src: [f32; 12] = [1.0f32; 12]
+    let coc: [f32; 3] = [1.0f32; 3]
+    let dst: [f32; 12] = [123.5f32; 12]
+    let short_src: [f32; 11] = [1.0f32; 11]
+    let short_coc: [f32; 2] = [1.0f32; 2]
+    let short_dst: [f32; 11] = [123.5f32; 11]
+
+    assert native_rsx_dof_bokeh_gather_row(
+        short_src, coc, mut dst, 3u32, 4u32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(dst, 123.5f32)
+
+    assert native_rsx_dof_bokeh_gather_row(
+        src, short_coc, mut dst, 3u32, 4u32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(dst, 123.5f32)
+
+    assert native_rsx_dof_bokeh_gather_row(
+        src, coc, mut short_dst, 3u32, 4u32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(short_dst, 123.5f32)
+
+    assert native_rsx_dof_bokeh_gather_row(
+        src, coc, mut dst, 3u32, 17u32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(dst, 123.5f32)
+    assert native_rsx_dof_bokeh_gather_row(
+        src, coc, mut dst, 3u32, 0xFFFFFFFFu32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(dst, 123.5f32)
+
+    assert native_rsx_dof_bokeh_gather_row(
+        src, coc, mut dst, 0x80000000u32, 4u32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(dst, 123.5f32)
+    assert native_rsx_dof_bokeh_gather_row(
+        src, coc, mut dst, 0xFFFFFFFFu32, 4u32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(dst, 123.5f32)
+
+    // Empty row is valid and writes nothing.
+    assert native_rsx_dof_bokeh_gather_row(
+        src, coc, mut dst, 0u32, 16u32,
+    ) == 0i32
+    assert dof_t_all_eq_f32(dst, 123.5f32)
+
+    let empty_src: [f32; 0] = []
+    let empty_coc: [f32; 0] = []
+    let empty_dst: [f32; 0] = []
+    assert native_rsx_dof_bokeh_gather_row(
+        empty_src, empty_coc, mut empty_dst, 0u32, 16u32,
+    ) == 0i32
+
+    // Empty row still validates max_radius.
+    assert native_rsx_dof_bokeh_gather_row(
+        empty_src, empty_coc, mut empty_dst, 0u32, 17u32,
+    ) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: near/far CoC composite blend batch
+// ----------------------------------------------------------------------------
+
+test "dof_bokeh composite exact endpoints and intermediate blend" {
+    let count: u64 = 8u64
+    let sharp: [f32; 24] = [0.0f32; 24]
+    let near: [f32; 24] = [0.0f32; 24]
+    let far: [f32; 24] = [0.0f32; 24]
+    let i: u64 = 0u64
+    while i < count {
+        dof_t_put_rgb(mut sharp, i, 0.25f32, 0.5f32, 0.75f32)
+        dof_t_put_rgb(mut near, i, 1.0f32, 0.0f32, 0.0f32)
+        dof_t_put_rgb(mut far, i, 0.0f32, 1.0f32, 0.0f32)
+        i += 1u64
+    }
+    let coc: [f32; 8] = [
+        0.0f32,
+        4.0f32,
+        -4.0f32,
+        2.0f32,
+        -2.0f32,
+        100.0f32,
+        -100.0f32,
+        std.f32.NAN,
+    ]
+    let out: [f32; 25] = [123.5f32; 25]
+    assert native_rsx_dof_composite_near_far_batch(
+        sharp, near, far, coc, mut out, 8u32, 4.0f32,
+    ) == 8i32
+
+    // c = 0 -> exact sharp.
+    assert out[0] == 0.25f32
+    assert out[1] == 0.5f32
+    assert out[2] == 0.75f32
+    // c = +max_coc -> exact far.
+    assert out[3] == 0.0f32
+    assert out[4] == 1.0f32
+    assert out[5] == 0.0f32
+    // c = -max_coc -> exact near.
+    assert out[6] == 1.0f32
+    assert out[7] == 0.0f32
+    assert out[8] == 0.0f32
+    // c = +max_coc/2 -> halfway sharp->far.
+    assert dof_t_approx(out[9], 0.125f32, 1.0e-6f32)
+    assert dof_t_approx(out[10], 0.75f32, 1.0e-6f32)
+    assert dof_t_approx(out[11], 0.375f32, 1.0e-6f32)
+    // c = -max_coc/2 -> halfway sharp->near.
+    assert dof_t_approx(out[12], 0.625f32, 1.0e-6f32)
+    assert dof_t_approx(out[13], 0.25f32, 1.0e-6f32)
+    assert dof_t_approx(out[14], 0.375f32, 1.0e-6f32)
+    // Out-of-range CoC saturates to far / near.
+    assert out[15] == 0.0f32
+    assert out[16] == 1.0f32
+    assert out[17] == 0.0f32
+    assert out[18] == 1.0f32
+    assert out[19] == 0.0f32
+    assert out[20] == 0.0f32
+    // NaN CoC behaves as 0 -> sharp.
+    assert out[21] == 0.25f32
+    assert out[22] == 0.5f32
+    assert out[23] == 0.75f32
+    assert out[24] == 123.5f32
+
+    // Zero count succeeds and writes nothing.
+    let out0: [f32; 3] = [9.5f32; 3]
+    assert native_rsx_dof_composite_near_far_batch(
+        sharp, near, far, coc, mut out0, 0u32, 4.0f32,
+    ) == 0i32
+    assert dof_t_all_eq_f32(out0, 9.5f32)
+}
+
+test "dof_bokeh composite rejects invalid params and short slices" {
+    let sharp: [f32; 6] = [0.25f32; 6]
+    let near: [f32; 6] = [0.5f32; 6]
+    let far: [f32; 6] = [0.75f32; 6]
+    let coc: [f32; 2] = [1.0f32; 2]
+    let out: [f32; 6] = [123.5f32; 6]
+
+    let short_rgb: [f32; 5] = [0.25f32; 5]
+    let short_coc: [f32; 1] = [1.0f32; 1]
+    let short_out: [f32; 5] = [123.5f32; 5]
+
+    let bad_max_coc: [f32; 5] = [
+        0.0f32,
+        -1.0f32,
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+    ]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        assert native_rsx_dof_composite_near_far_batch(
+            sharp, near, far, coc, mut out, 2u32, bad_max_coc[i],
+        ) == -1i32
+        assert dof_t_all_eq_f32(out, 123.5f32)
+        i += 1u64
+    }
+
+    assert native_rsx_dof_composite_near_far_batch(
+        short_rgb, near, far, coc, mut out, 2u32, 4.0f32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(out, 123.5f32)
+
+    assert native_rsx_dof_composite_near_far_batch(
+        sharp, short_rgb, far, coc, mut out, 2u32, 4.0f32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(out, 123.5f32)
+
+    assert native_rsx_dof_composite_near_far_batch(
+        sharp, near, short_rgb, coc, mut out, 2u32, 4.0f32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(out, 123.5f32)
+
+    assert native_rsx_dof_composite_near_far_batch(
+        sharp, near, far, short_coc, mut out, 2u32, 4.0f32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(out, 123.5f32)
+
+    assert native_rsx_dof_composite_near_far_batch(
+        sharp, near, far, coc, mut short_out, 2u32, 4.0f32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(short_out, 123.5f32)
+
+    assert native_rsx_dof_composite_near_far_batch(
+        sharp, near, far, coc, mut out, 0x80000000u32, 4.0f32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(out, 123.5f32)
+    assert native_rsx_dof_composite_near_far_batch(
+        sharp, near, far, coc, mut out, 0xFFFFFFFFu32, 4.0f32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(out, 123.5f32)
+
+    // Zero count still validates max_coc_px.
+    assert native_rsx_dof_composite_near_far_batch(
+        sharp, near, far, coc, mut out, 0u32, 0.0f32,
+    ) == -1i32
+    assert dof_t_all_eq_f32(out, 123.5f32)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn dof_t_zero_alloc_coc(
+    lin_depth: [f32],
+    mut out_coc: [f32],
+    count: u32,
+    focus_dist: f32,
+    focus_range: f32,
+    max_coc_px: f32,
+) -> i32 {
+    native_rsx_dof_coc_batch(
+        lin_depth, mut out_coc, count, focus_dist, focus_range, max_coc_px,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dof_t_zero_alloc_gather(
+    src_rgba: [f32],
+    coc: [f32],
+    mut dst_rgba: [f32],
+    width: u32,
+    max_radius: u32,
+) -> i32 {
+    native_rsx_dof_bokeh_gather_row(
+        src_rgba, coc, mut dst_rgba, width, max_radius,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dof_t_zero_alloc_composite(
+    sharp_rgb: [f32],
+    near_rgb: [f32],
+    far_rgb: [f32],
+    coc: [f32],
+    mut out_rgb: [f32],
+    count: u32,
+    max_coc_px: f32,
+) -> i32 {
+    native_rsx_dof_composite_near_far_batch(
+        sharp_rgb, near_rgb, far_rgb, coc, mut out_rgb, count, max_coc_px,
+    )
+}
+
+test "dof_bokeh kernels run under @budget(max_heap_allocs: 0)" {
+    let depths: [f32; 4] = [
+        10.0f32,
+        5.0f32,
+        20.0f32,
+        std.f32.NAN,
+    ]
+    let coc: [f32; 4] = [123.5f32; 4]
+    assert dof_t_zero_alloc_coc(
+        depths, mut coc, 4u32, 10.0f32, 5.0f32, 8.0f32,
+    ) == 4i32
+    assert coc[0] == 0.0f32
+    assert coc[1] == -8.0f32
+    assert coc[2] == 8.0f32
+    assert coc[3] == 0.0f32
+
+    let src: [f32; 16] = [0.0f32; 16]
+    let gi: u64 = 0u64
+    while gi < 4u64 {
+        dof_t_put_rgba(mut src, gi, 0.25f32, 0.5f32, 0.75f32, 1.0f32)
+        gi += 1u64
+    }
+    let g_coc: [f32; 4] = [2.0f32; 4]
+    let dst: [f32; 16] = [123.5f32; 16]
+    assert dof_t_zero_alloc_gather(
+        src, g_coc, mut dst, 4u32, 4u32,
+    ) == 4i32
+    let gk: u64 = 0u64
+    while gk < 4u64 {
+        assert dof_t_px_approx(
+            dst, gk * 4u64, 0.25f32, 0.5f32, 0.75f32, 1.0f32, 1.0e-5f32,
+        )
+        gk += 1u64
+    }
+
+    let sharp: [f32; 6] = [0.0f32; 6]
+    let near: [f32; 6] = [0.0f32; 6]
+    let far: [f32; 6] = [0.0f32; 6]
+    dof_t_put_rgb(mut sharp, 0u64, 0.25f32, 0.5f32, 0.75f32)
+    dof_t_put_rgb(mut sharp, 1u64, 0.25f32, 0.5f32, 0.75f32)
+    dof_t_put_rgb(mut near, 0u64, 1.0f32, 0.0f32, 0.0f32)
+    dof_t_put_rgb(mut near, 1u64, 1.0f32, 0.0f32, 0.0f32)
+    dof_t_put_rgb(mut far, 0u64, 0.0f32, 1.0f32, 0.0f32)
+    dof_t_put_rgb(mut far, 1u64, 0.0f32, 1.0f32, 0.0f32)
+    let c_coc: [f32; 2] = [4.0f32, -4.0f32]
+    let out: [f32; 6] = [123.5f32; 6]
+    assert dof_t_zero_alloc_composite(
+        sharp, near, far, c_coc, mut out, 2u32, 4.0f32,
+    ) == 2i32
+    assert out[0] == 0.0f32
+    assert out[1] == 1.0f32
+    assert out[2] == 0.0f32
+    assert out[3] == 1.0f32
+    assert out[4] == 0.0f32
+    assert out[5] == 0.0f32
+}

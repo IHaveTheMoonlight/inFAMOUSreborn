@@ -1,0 +1,803 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Portable Blood 0.0.28 rewrites of the pure-memory / algorithmic logic from
+// infamous-recomp/ppu_native_hot.h:
+//
+//   1. ppu_native_002235C0 (lines 6005-6339)
+//        Command-list / descriptor entry builder:
+//          - resolves TOC + caller stack arguments,
+//          - appends 12-byte big-endian entries { tag, value, flags } to the
+//            out_base array returned by the indirect allocation call,
+//          - walks the r7/r5/r10/stack-0x84 side tables and linked list,
+//          - returns the exact argument plan for the trailing func_002CF5C8
+//            call (r3/r4/r6/r7/r8/r10/r11 + CR0).
+//
+//   2. ppu_native_002208A0 (lines 2223-2251)
+//        Wrapper around func_002CFFE0's hidden particle-job poll state machine
+//        (whose fence check is func_0041D028):
+//          - resolves the TOC object chain and poll context (r3 + 0xB8),
+//          - implements the exact early-exit / mismatch-clear / poll-pending /
+//            poll-done branches, including the 7-lane BE u16 min fence,
+//          - reports the exact live-out r3/r9 values.
+//
+//   3. ppu_native_00219BA8 (lines 8420-8485)
+//        Post-func_00355420 conditional dispatch gate:
+//          - resolves the TOC config object and r3+0x110 state block,
+//          - implements the exact byte gate at r3+0x1B1 and signed-word checks
+//            at r28+8 / r28+4,
+//          - resolves the func_0018A058 argument (TOC-relative pointer + 0x30),
+//            r0/CR0 state and call decision.
+//
+// Every kernel:
+//   - operates directly on a flat guest-memory byte slice (`vm: [u8]`),
+//   - uses portable `std.bytes` big-endian loads/stores and `std.simd` min,
+//   - is bit-exact for valid guest memory (32-bit PPC wrapping semantics),
+//   - is zero-allocation (`@budget(max_heap_allocs: 0)`, `@overflow(wrap)`),
+//   - validates every guest access and returns an explicit failure/OOB result
+//     instead of trapping.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Bounds-checked big-endian guest-memory helpers (32-bit guest addresses)
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn ppu00223_in_range(vm: [u8], ea: u32, width: u64) -> bool {
+    ea.to_u64() + width <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00223_ld_u8(vm: [u8], ea: u32) -> (bool, u8) {
+    if !ppu00223_in_range(vm, ea, 1u64) {
+        return (false, 0u8)
+    }
+    (true, vm[ea.to_u64()])
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00223_ld_u16(vm: [u8], ea: u32) -> (bool, u16) {
+    if !ppu00223_in_range(vm, ea, 2u64) {
+        return (false, 0u16)
+    }
+    (true, std.bytes.load_u16_be(vm, ea.to_u64()))
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00223_ld_u32(vm: [u8], ea: u32) -> (bool, u32) {
+    if !ppu00223_in_range(vm, ea, 4u64) {
+        return (false, 0u32)
+    }
+    (true, std.bytes.load_u32_be(vm, ea.to_u64()))
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00223_st_u16(mut vm: [u8], ea: u32, value: u16) -> bool {
+    if !ppu00223_in_range(vm, ea, 2u64) {
+        return false
+    }
+    std.bytes.store_u16_be_slice(mut vm, ea.to_u64(), value)
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00223_st_u32(mut vm: [u8], ea: u32, value: u32) -> bool {
+    if !ppu00223_in_range(vm, ea, 4u64) {
+        return false
+    }
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+    true
+}
+
+// PPC CR0 field encoding for cmpwi a, 0 (LT=8, GT=4, EQ=2, SO=1).
+@inline
+@overflow(wrap)
+priv fn ppu00223_cr0_s32(value: u32) -> u32 {
+    if (value & 0x80000000u32) != 0u32 {
+        8u32
+    } else if value == 0u32 {
+        2u32
+    } else {
+        4u32
+    }
+}
+
+// ============================================================================
+// 1. func_002235C0 -- command-list builder
+// ============================================================================
+//
+// Output entry layout (12 bytes, big-endian u32 words):
+//   +0x00 : tag (command/type word)
+//   +0x04 : value
+//   +0x08 : flags / count
+//
+// The lifted function builds the entry array returned by the indirect call in
+// r3 (`out_base_ea`), then calls func_002CF5C8 with the exact argument plan
+// returned in `Ppu002235C0Result`:
+//   r3  = r3 (caller argument, passed through)
+//   r4  = cfg_value       (*(u32 *)(toc_obj - 0x7FEC))
+//   r6  = count           (signed-extended entry count)
+//   r7  = out_base_ea
+//   r8  = -1              (0xFFFFFFFFFFFFFFFF)
+//   r10 = entry_9c_ea     (pointer to the [0, stack_9c, 3] entry)
+//   r11 = entry_3f70_ea   (pointer to the [0x3F70, 0, 2] entry)
+//   CR0 = call_cr0        (cmpwi r15(stack_94), 0)
+
+@derive(Copy)
+pub struct Ppu002235C0Result {
+    pub ok: bool,
+    pub count: u32,
+    pub out_gpr3: u32,
+    pub toc_obj: u32,
+    pub global_obj: u32,
+    pub cfg_value: u32,
+    pub r29: u32,
+    pub desc_size: u32,
+    pub entry_9c_ea: u32,
+    pub entry_3f70_ea: u32,
+    pub call_cr0: u32,
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00223_002235c0_empty() -> Ppu002235C0Result {
+    Ppu002235C0Result {
+        ok: false,
+        count: 0u32,
+        out_gpr3: 0u32,
+        toc_obj: 0u32,
+        global_obj: 0u32,
+        cfg_value: 0u32,
+        r29: 0u32,
+        desc_size: 0u32,
+        entry_9c_ea: 0u32,
+        entry_3f70_ea: 0u32,
+        call_cr0: 0u32,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00223_append_entry(
+    mut vm: [u8],
+    out_base: u32,
+    mut index: u32,
+    tag: u32,
+    value: u32,
+    flags: u32,
+) -> bool {
+    let entry_ea = out_base.wrapping_add(index.wrapping_mul(12u32))
+    if !ppu00223_in_range(vm, entry_ea, 12u64) {
+        return false
+    }
+    if !ppu00223_st_u32(mut vm, entry_ea, tag) {
+        return false
+    }
+    if !ppu00223_st_u32(mut vm, entry_ea.wrapping_add(4u32), value) {
+        return false
+    }
+    if !ppu00223_st_u32(mut vm, entry_ea.wrapping_add(8u32), flags) {
+        return false
+    }
+    index = index.wrapping_add(1u32)
+    true
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_002235C0_command_list(
+    mut vm: [u8],
+    stack_ea: u32,
+    toc_ea: u32,
+    r3: u32,
+    r4: u32,
+    r5: u32,
+    r6: u32,
+    r7: u32,
+    r8: u32,
+    r9: u32,
+    r10: u32,
+    out_base_ea: u32,
+) -> Ppu002235C0Result {
+    let res = ppu00223_002235c0_empty()
+    res.out_gpr3 = r3
+
+    // TOC chain: r30 = *(u32 *)(r2 - 0x7C88); r19 = *(u32 *)(r30 - 0x8000).
+    let (ok_toc, toc_obj) = ppu00223_ld_u32(vm, toc_ea.wrapping_sub(0x7C88u32))
+    if !ok_toc {
+        return res
+    }
+    res.toc_obj = toc_obj
+
+    let (ok_global, global_obj) = ppu00223_ld_u32(vm, toc_obj.wrapping_sub(0x8000u32))
+    if !ok_global {
+        return res
+    }
+    res.global_obj = global_obj
+
+    // Caller stack arguments (r1 = r1_0 - 0x130 in the lifted frame):
+    //   r1+0x1BC -> r1_0+0x8C (r29 = value + 0xC)
+    //   r1+0x1B4 -> r1_0+0x84 (r16)
+    //   r1+0x1C4 -> r1_0+0x94 (r15)
+    //   r1+0x1CC -> r1_0+0x9C (final entry value)
+    let (ok_8c, stack_8c) = ppu00223_ld_u32(vm, stack_ea.wrapping_add(0x8Cu32))
+    if !ok_8c {
+        return res
+    }
+    let r29 = stack_8c.wrapping_add(0xCu32)
+    res.r29 = r29
+    res.desc_size = r29.wrapping_mul(12u32)
+
+    let (ok_84, stack_84) = ppu00223_ld_u32(vm, stack_ea.wrapping_add(0x84u32))
+    if !ok_84 {
+        return res
+    }
+    let (ok_94, stack_94) = ppu00223_ld_u32(vm, stack_ea.wrapping_add(0x94u32))
+    if !ok_94 {
+        return res
+    }
+    let (ok_9c, stack_9c) = ppu00223_ld_u32(vm, stack_ea.wrapping_add(0x9Cu32))
+    if !ok_9c {
+        return res
+    }
+
+    let out_base = out_base_ea
+    let count = 0u32
+
+    // Fixed leading entries.
+    if !ppu00223_append_entry(mut vm, out_base, mut count, 0x140u32, r4, 1u32) {
+        res.count = count
+        return res
+    }
+    res.count = count
+    if !ppu00223_append_entry(mut vm, out_base, mut count, 0x90u32, r5, 1u32) {
+        res.count = count
+        return res
+    }
+    res.count = count
+    if !ppu00223_append_entry(mut vm, out_base, mut count, 0xC0u32, r6, 1u32) {
+        res.count = count
+        return res
+    }
+    res.count = count
+    if !ppu00223_append_entry(mut vm, out_base, mut count, 0xA0u32, r7, 3u32) {
+        res.count = count
+        return res
+    }
+    res.count = count
+
+    // Optional r8 entry: skipped when r24(r8) == 0 (CR0 EQ).
+    if r8 != 0u32 {
+        if !ppu00223_append_entry(mut vm, out_base, mut count, 0x2400u32, r8, 1u32) {
+            res.count = count
+            return res
+        }
+        res.count = count
+    }
+
+    // Optional r9 entry: skipped when r23(r9) == 0 (CR0 EQ).
+    if r9 != 0u32 {
+        if !ppu00223_append_entry(mut vm, out_base, mut count, 0x90u32, r9, 1u32) {
+            res.count = count
+            return res
+        }
+        res.count = count
+    }
+
+    // Optional r10 entry plus the two r5+0x84 / r5+0x86 derived entries.
+    if r10 != 0u32 {
+        let (ok_a, a16) = ppu00223_ld_u16(vm, r5.wrapping_add(0x84u32))
+        if !ok_a {
+            res.count = count
+            return res
+        }
+        if !ppu00223_append_entry(mut vm, out_base, mut count, 0xD0u32, r10, 1u32) {
+            res.count = count
+            return res
+        }
+        res.count = count
+
+        if a16 != 0u16 {
+            let (ok_b, b16) = ppu00223_ld_u16(vm, r5.wrapping_add(0x86u32))
+            if !ok_b {
+                res.count = count
+                return res
+            }
+            let (ok_74, stack_74) = ppu00223_ld_u32(vm, stack_ea.wrapping_add(0x74u32))
+            if !ok_74 {
+                res.count = count
+                return res
+            }
+            let (ok_7c, stack_7c) = ppu00223_ld_u32(vm, stack_ea.wrapping_add(0x7Cu32))
+            if !ok_7c {
+                res.count = count
+                return res
+            }
+
+            // Entry 8: tag = rlwinm(a, 4, 0, 27) = a * 16.
+            let tag_a = a16.to_u32() << 4u32
+            if !ppu00223_append_entry(mut vm, out_base, mut count, tag_a, stack_74, 1u32) {
+                res.count = count
+                return res
+            }
+            res.count = count
+
+            // Entry 9: tag = rlwinm(b*12 + 0xF, 0, 0, 27) = align16(b * 12).
+            let tag_b = b16.to_u32()
+                .wrapping_mul(12u32)
+                .wrapping_add(0xFu32)
+                & 0xFFFFFFF0u32
+            if !ppu00223_append_entry(mut vm, out_base, mut count, tag_b, stack_7c, 1u32) {
+                res.count = count
+                return res
+            }
+            res.count = count
+        }
+    }
+
+    // Linked-list entries from stack_84: [0x30, node, 1] while next != 0.
+    // Matches the lifted write/read order: +4 = node, next = *(node + 0x2C),
+    // then +8 = 1, +0 = 0x30.
+    if stack_84 != 0u32 {
+        let node = stack_84
+        let walking = true
+        while walking {
+            let entry_ea = out_base.wrapping_add(count.wrapping_mul(12u32))
+            if !ppu00223_in_range(vm, entry_ea, 12u64) {
+                res.count = count
+                return res
+            }
+            if !ppu00223_st_u32(mut vm, entry_ea.wrapping_add(4u32), node) {
+                res.count = count
+                return res
+            }
+            let (ok_next, next_node) = ppu00223_ld_u32(vm, node.wrapping_add(0x2Cu32))
+            if !ok_next {
+                res.count = count
+                return res
+            }
+            if !ppu00223_st_u32(mut vm, entry_ea.wrapping_add(8u32), 1u32) {
+                res.count = count
+                return res
+            }
+            if !ppu00223_st_u32(mut vm, entry_ea, 0x30u32) {
+                res.count = count
+                return res
+            }
+            count = count.wrapping_add(1u32)
+            res.count = count
+            if next_node == 0u32 {
+                walking = false
+            } else {
+                node = next_node
+            }
+        }
+    }
+
+    // Optional stack_94 entry: tag = rlwinm(*(r7+0x88), 5, 0, 26) = value << 5.
+    if stack_94 != 0u32 {
+        let (ok_tag, tag_src) = ppu00223_ld_u32(vm, r7.wrapping_add(0x88u32))
+        if !ok_tag {
+            res.count = count
+            return res
+        }
+        let tag = (tag_src << 5u32) & 0xFFFFFFE0u32
+        if !ppu00223_append_entry(mut vm, out_base, mut count, tag, stack_94, 1u32) {
+            res.count = count
+            return res
+        }
+        res.count = count
+    }
+
+    // CR0 for the trailing func_002CF5C8 call: cmpwi stack_94, 0.
+    res.call_cr0 = ppu00223_cr0_s32(stack_94)
+
+    // r4 = *(u32 *)(toc_obj - 0x7FEC), read before the two terminal entries.
+    let (ok_cfg, cfg_value) = ppu00223_ld_u32(vm, toc_obj.wrapping_sub(0x7FECu32))
+    if !ok_cfg {
+        res.count = count
+        return res
+    }
+    res.cfg_value = cfg_value
+
+    // Terminal entries: [0, stack_9c, 3] and [0x3F70, 0, 2].
+    let entry_9c_ea = out_base.wrapping_add(count.wrapping_mul(12u32))
+    if !ppu00223_append_entry(mut vm, out_base, mut count, 0u32, stack_9c, 3u32) {
+        res.count = count
+        return res
+    }
+    res.entry_9c_ea = entry_9c_ea
+    res.count = count
+
+    let entry_3f70_ea = out_base.wrapping_add(count.wrapping_mul(12u32))
+    if !ppu00223_append_entry(mut vm, out_base, mut count, 0x3F70u32, 0u32, 2u32) {
+        res.count = count
+        return res
+    }
+    res.entry_3f70_ea = entry_3f70_ea
+    res.count = count
+
+    res.ok = true
+    res
+}
+
+// ============================================================================
+// 2. func_002208A0 -- particle-job poll wrapper (func_002CFFE0 state machine)
+// ============================================================================
+//
+// 002208A0 resolves:
+//   r30 = *(u32 *)(r2 - 0x7C8C)
+//   r3  = *(u32 *)(r30 - 0x7F9C)      (poll object)
+//   r4  = caller_r3 + 0xB8            (poll context)
+// and calls 002CFFE0.  Its pure-memory state machine:
+//   - if *(u32 *)(obj+0x58) == 0            -> early exit
+//   - if *(u32 *)(ctx+0x04) == 0            -> early exit
+//   - if *(u32 *)(ctx+0x08) != *(u32 *)(obj+0x5C):
+//         clear u16 ctx+0 and u32 ctx+4, return r3 = obj, r9 = 0
+//   - else poll func_0041D028(mgr = *(u32 *)(ctx+4), bucket = 3,
+//                             target = *(u16 *)(ctx+0)):
+//         fence min of 7 BE u16 lanes at slot+2..slot+14,
+//         slot = *(u32 *)(mgr) + 0x40 + ((3 << 4) & 0xFFFFFFF0)
+//         if min >= target: clear ctx+0/ctx+4, return r3 = 1, r9 = 0
+//         otherwise: spin/retry (represented as STATUS_PENDING in one step).
+
+pub const PPU_002208A0_STATUS_OOB: u8 = 0u8
+pub const PPU_002208A0_STATUS_EARLY: u8 = 1u8
+pub const PPU_002208A0_STATUS_MISMATCH: u8 = 2u8
+pub const PPU_002208A0_STATUS_PENDING: u8 = 3u8
+pub const PPU_002208A0_STATUS_DONE: u8 = 4u8
+
+@derive(Copy)
+pub struct Ppu002208A0Resolve {
+    pub ok: bool,
+    pub toc_obj: u32,
+    pub poll_obj_ea: u32,
+    pub poll_ctx_ea: u32,
+}
+
+@derive(Copy)
+pub struct Ppu002208A0Result {
+    pub status: u8,
+    pub poll_obj_ea: u32,
+    pub poll_ctx_ea: u32,
+    pub out_gpr3: u32,
+    pub out_gpr9: u32,
+    pub poll_min: u32,
+    pub poll_min6: u32,
+    pub poll_slot_ea: u32,
+    pub poll_c5: u32,
+    pub cleared: bool,
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_002208A0_resolve(
+    vm: [u8],
+    toc_ea: u32,
+    r3: u32,
+) -> Ppu002208A0Resolve {
+    let res = Ppu002208A0Resolve {
+        ok: false,
+        toc_obj: 0u32,
+        poll_obj_ea: 0u32,
+        poll_ctx_ea: 0u32,
+    }
+    let (ok_toc, toc_obj) = ppu00223_ld_u32(vm, toc_ea.wrapping_sub(0x7C8Cu32))
+    if !ok_toc {
+        return res
+    }
+    res.toc_obj = toc_obj
+    let (ok_obj, poll_obj) = ppu00223_ld_u32(vm, toc_obj.wrapping_sub(0x7F9Cu32))
+    if !ok_obj {
+        return res
+    }
+    res.poll_obj_ea = poll_obj
+    res.poll_ctx_ea = r3.wrapping_add(0xB8u32)
+    res.ok = true
+    res
+}
+
+// Pure-memory model of func_0041D028's 7-lane BE u16 min fence:
+// returns (ok, min_of_7, min_of_first_6, slot_ea, lane5).
+@inline
+@overflow(wrap)
+priv fn ppu00223_poll_fence_min(
+    vm: [u8],
+    mgr_ea: u32,
+    bucket: u32,
+) -> (bool, u32, u32, u32, u32) {
+    let (ok_base, base) = ppu00223_ld_u32(vm, mgr_ea)
+    if !ok_base {
+        return (false, 0u32, 0u32, 0u32, 0u32)
+    }
+    let slot = base
+        .wrapping_add(0x40u32)
+        .wrapping_add((bucket << 4u32) & 0xFFFFFFF0u32)
+
+    let (ok0, v0) = ppu00223_ld_u16(vm, slot.wrapping_add(2u32))
+    if !ok0 {
+        return (false, 0u32, 0u32, 0u32, 0u32)
+    }
+    let (ok1, v1) = ppu00223_ld_u16(vm, slot.wrapping_add(4u32))
+    if !ok1 {
+        return (false, 0u32, 0u32, 0u32, 0u32)
+    }
+    let (ok2, v2) = ppu00223_ld_u16(vm, slot.wrapping_add(6u32))
+    if !ok2 {
+        return (false, 0u32, 0u32, 0u32, 0u32)
+    }
+    let (ok3, v3) = ppu00223_ld_u16(vm, slot.wrapping_add(8u32))
+    if !ok3 {
+        return (false, 0u32, 0u32, 0u32, 0u32)
+    }
+    let (ok4, v4) = ppu00223_ld_u16(vm, slot.wrapping_add(10u32))
+    if !ok4 {
+        return (false, 0u32, 0u32, 0u32, 0u32)
+    }
+    let (ok5, v5) = ppu00223_ld_u16(vm, slot.wrapping_add(12u32))
+    if !ok5 {
+        return (false, 0u32, 0u32, 0u32, 0u32)
+    }
+    let (ok6, v6) = ppu00223_ld_u16(vm, slot.wrapping_add(14u32))
+    if !ok6 {
+        return (false, 0u32, 0u32, 0u32, 0u32)
+    }
+
+    let c0 = v0.to_u32()
+    let c1 = v1.to_u32()
+    let c2 = v2.to_u32()
+    let c3 = v3.to_u32()
+    let c4 = v4.to_u32()
+    let c5 = v5.to_u32()
+    let c6 = v6.to_u32()
+
+    let lanes_lo = std.simd.u32x4.from_array([c0, c1, c2, c3])
+    let lanes_hi = std.simd.u32x4.from_array([c4, c5, c6, 0xFFFFFFFFu32])
+    let min7 = std.simd.u32x4.reduce_min(
+        std.simd.u32x4.min(lanes_lo, lanes_hi),
+    )
+    let lanes_hi6 = std.simd.u32x4.from_array([c4, c5, 0xFFFFFFFFu32, 0xFFFFFFFFu32])
+    let min6 = std.simd.u32x4.reduce_min(
+        std.simd.u32x4.min(lanes_lo, lanes_hi6),
+    )
+    (true, min7, min6, slot, c5)
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_002208A0_poll_step(
+    mut vm: [u8],
+    toc_ea: u32,
+    r3: u32,
+    input_gpr9: u32,
+) -> Ppu002208A0Result {
+    let res = Ppu002208A0Result {
+        status: PPU_002208A0_STATUS_OOB,
+        poll_obj_ea: 0u32,
+        poll_ctx_ea: 0u32,
+        out_gpr3: 0u32,
+        out_gpr9: 0u32,
+        poll_min: 0u32,
+        poll_min6: 0u32,
+        poll_slot_ea: 0u32,
+        poll_c5: 0u32,
+        cleared: false,
+    }
+
+    let resolved = native_ppu_002208A0_resolve(vm, toc_ea, r3)
+    if !resolved.ok {
+        return res
+    }
+    res.poll_obj_ea = resolved.poll_obj_ea
+    res.poll_ctx_ea = resolved.poll_ctx_ea
+    let obj = resolved.poll_obj_ea
+    let ctx = resolved.poll_ctx_ea
+
+    // 002CFFE0 early exit #1: *(u32 *)(obj + 0x58) == 0.
+    let (ok_obj58, obj58) = ppu00223_ld_u32(vm, obj.wrapping_add(0x58u32))
+    if !ok_obj58 {
+        return res
+    }
+    if obj58 == 0u32 {
+        res.status = PPU_002208A0_STATUS_EARLY
+        res.out_gpr3 = obj
+        res.out_gpr9 = input_gpr9
+        return res
+    }
+
+    // 002CFFE0 early exit #2: *(u32 *)(ctx + 0x04) == 0.
+    let (ok_ctx4, ctx4) = ppu00223_ld_u32(vm, ctx.wrapping_add(4u32))
+    if !ok_ctx4 {
+        return res
+    }
+    if ctx4 == 0u32 {
+        res.status = PPU_002208A0_STATUS_EARLY
+        res.out_gpr3 = obj
+        res.out_gpr9 = input_gpr9
+        return res
+    }
+
+    // Compare *(u32 *)(ctx + 0x08) with *(u32 *)(obj + 0x5C).
+    let (ok_ctx8, ctx8) = ppu00223_ld_u32(vm, ctx.wrapping_add(8u32))
+    if !ok_ctx8 {
+        return res
+    }
+    let (ok_obj5c, obj5c) = ppu00223_ld_u32(vm, obj.wrapping_add(0x5Cu32))
+    if !ok_obj5c {
+        return res
+    }
+    if ctx8 != obj5c {
+        if !ppu00223_in_range(vm, ctx, 2u64)
+            || !ppu00223_in_range(vm, ctx.wrapping_add(4u32), 4u64) {
+            return res
+        }
+        let _ = ppu00223_st_u16(mut vm, ctx, 0u16)
+        let _ = ppu00223_st_u32(mut vm, ctx.wrapping_add(4u32), 0u32)
+        res.cleared = true
+        res.status = PPU_002208A0_STATUS_MISMATCH
+        res.out_gpr3 = obj
+        res.out_gpr9 = 0u32
+        return res
+    }
+
+    // Matching generation: perform one poll fence check.
+    let (ok_target, target16) = ppu00223_ld_u16(vm, ctx)
+    if !ok_target {
+        return res
+    }
+    let target = target16.to_u32()
+    let (ok_poll, min7, min6, slot, c5) =
+        ppu00223_poll_fence_min(vm, ctx4, 3u32)
+    if !ok_poll {
+        return res
+    }
+    res.poll_min = min7
+    res.poll_min6 = min6
+    res.poll_slot_ea = slot
+    res.poll_c5 = c5
+
+    if min7 < target {
+        // 0041D028 returned 0; 002CFFE0 would taskwait-spin and retry.
+        res.status = PPU_002208A0_STATUS_PENDING
+        res.out_gpr3 = 0u32
+        res.out_gpr9 = min6
+        return res
+    }
+
+    // 0041D028 returned 1: clear the poll slot and context.
+    if !ppu00223_in_range(vm, ctx, 2u64)
+        || !ppu00223_in_range(vm, ctx.wrapping_add(4u32), 4u64) {
+        return res
+    }
+    let _ = ppu00223_st_u16(mut vm, ctx, 0u16)
+    let _ = ppu00223_st_u32(mut vm, ctx.wrapping_add(4u32), 0u32)
+    res.cleared = true
+    res.status = PPU_002208A0_STATUS_DONE
+    res.out_gpr3 = 1u32
+    res.out_gpr9 = 0u32
+    res
+}
+
+// ============================================================================
+// 3. func_00219BA8 -- post-00355420 conditional 0018A058 dispatch gate
+// ============================================================================
+//
+// After func_00355420 returns:
+//   r30 = *(u32 *)(r2 - 0x7C90)          (TOC config object)
+//   r28 = r3 + 0x110                     (passed as r4)
+//   flag = *(u8 *)(r3 + 0x1B1)
+//   if flag == 0                          -> skip
+//   else if *(i32 *)(r28 + 8) >= 0        -> call
+//   else if *(i32 *)(r28 + 4) >= 0        -> call
+//   else                                  -> skip
+// On call:
+//   r3 = *(u32 *)(r30 - 0x7FE4) + 0x30
+//   r4 = r28
+//   r0 = last tested signed word (r28+8 if non-negative, else r28+4)
+//   CR0 = cmpwi that word, 0
+
+@derive(Copy)
+pub struct Ppu00219BA8Plan {
+    pub ok: bool,
+    pub should_call: bool,
+    pub toc_obj: u32,
+    pub gate_flag: u8,
+    pub word_r28_plus8: u32,
+    pub word_r28_plus4: u32,
+    pub call_r0: u32,
+    pub call_r3: u32,
+    pub call_r4: u32,
+    pub call_cr0: u32,
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00219BA8_plan(
+    vm: [u8],
+    toc_ea: u32,
+    r3: u32,
+) -> Ppu00219BA8Plan {
+    let res = Ppu00219BA8Plan {
+        ok: false,
+        should_call: false,
+        toc_obj: 0u32,
+        gate_flag: 0u8,
+        word_r28_plus8: 0u32,
+        word_r28_plus4: 0u32,
+        call_r0: 0u32,
+        call_r3: 0u32,
+        call_r4: 0u32,
+        call_cr0: 0u32,
+    }
+
+    let (ok_toc, toc_obj) = ppu00223_ld_u32(vm, toc_ea.wrapping_sub(0x7C90u32))
+    if !ok_toc {
+        return res
+    }
+    res.toc_obj = toc_obj
+
+    let r28 = r3.wrapping_add(0x110u32)
+    res.call_r4 = r28
+
+    let (ok_flag, flag) = ppu00223_ld_u8(vm, r3.wrapping_add(0x1B1u32))
+    if !ok_flag {
+        return res
+    }
+    res.gate_flag = flag
+    res.call_cr0 = ppu00223_cr0_s32(flag.to_u32())
+    if flag == 0u8 {
+        res.ok = true
+        return res
+    }
+
+    let (ok_v8, v8) = ppu00223_ld_u32(vm, r28.wrapping_add(8u32))
+    if !ok_v8 {
+        return res
+    }
+    res.word_r28_plus8 = v8
+    let cr8 = ppu00223_cr0_s32(v8)
+
+    if (v8 & 0x80000000u32) != 0u32 {
+        let (ok_v4, v4) = ppu00223_ld_u32(vm, r28.wrapping_add(4u32))
+        if !ok_v4 {
+            return res
+        }
+        res.word_r28_plus4 = v4
+        let cr4 = ppu00223_cr0_s32(v4)
+        res.call_r0 = v4
+        res.call_cr0 = cr4
+        if (v4 & 0x80000000u32) != 0u32 {
+            res.ok = true
+            return res
+        }
+        let (ok_cfg, cfg) = ppu00223_ld_u32(vm, toc_obj.wrapping_sub(0x7FE4u32))
+        if !ok_cfg {
+            return res
+        }
+        res.call_r3 = cfg.wrapping_add(0x30u32)
+        res.should_call = true
+        res.ok = true
+        return res
+    }
+
+    res.call_r0 = v8
+    res.call_cr0 = cr8
+    let (ok_cfg, cfg) = ppu00223_ld_u32(vm, toc_obj.wrapping_sub(0x7FE4u32))
+    if !ok_cfg {
+        return res
+    }
+    res.call_r3 = cfg.wrapping_add(0x30u32)
+    res.should_call = true
+    res.ok = true
+    res
+}

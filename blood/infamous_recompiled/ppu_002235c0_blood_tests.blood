@@ -1,0 +1,1128 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, branch, OOB-safety & zero-allocation tests for ppu_002235c0_blood.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn ppu00223_zero_alloc_002235c0(
+    mut vm: [u8],
+    stack_ea: u32,
+    toc_ea: u32,
+    r3: u32,
+    r4: u32,
+    r5: u32,
+    r6: u32,
+    r7: u32,
+    r8: u32,
+    r9: u32,
+    r10: u32,
+    out_base: u32,
+) -> Ppu002235C0Result {
+    native_ppu_002235C0_command_list(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        r3,
+        r4,
+        r5,
+        r6,
+        r7,
+        r8,
+        r9,
+        r10,
+        out_base,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ppu00223_zero_alloc_002208a0(
+    mut vm: [u8],
+    toc_ea: u32,
+    r3: u32,
+    input_gpr9: u32,
+) -> Ppu002208A0Result {
+    native_ppu_002208A0_poll_step(mut vm, toc_ea, r3, input_gpr9)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ppu00223_zero_alloc_00219ba8(
+    vm: [u8],
+    toc_ea: u32,
+    r3: u32,
+) -> Ppu00219BA8Plan {
+    native_ppu_00219BA8_plan(vm, toc_ea, r3)
+}
+
+// ----------------------------------------------------------------------------
+// Shared test helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn ppu00223_t_put_u8(mut vm: [u8], ea: u32, value: u8) {
+    vm[ea.to_u64()] = value
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00223_t_put_u16(mut vm: [u8], ea: u32, value: u16) {
+    std.bytes.store_u16_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00223_t_put_u32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00223_t_get_u16(vm: [u8], ea: u32) -> u16 {
+    std.bytes.load_u16_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00223_t_get_u32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@overflow(wrap)
+priv fn ppu00223_t_fill(mut vm: [u8], value: u8) {
+    let i: u64 = 0u64
+    while i < vm.len() {
+        vm[i] = value
+        i += 1u64
+    }
+}
+
+priv fn ppu00223_t_expect_entry(
+    vm: [u8],
+    ea: u32,
+    tag: u32,
+    value: u32,
+    flags: u32,
+) {
+    assert ppu00223_t_get_u32(vm, ea) == tag
+    assert ppu00223_t_get_u32(vm, ea.wrapping_add(4u32)) == value
+    assert ppu00223_t_get_u32(vm, ea.wrapping_add(8u32)) == flags
+}
+
+@overflow(wrap)
+priv fn ppu00223_t_setup_235(
+    mut vm: [u8],
+    stack_ea: u32,
+    toc_ea: u32,
+    toc_obj: u32,
+    global_obj: u32,
+    cfg_value: u32,
+    stack_74: u32,
+    stack_7c: u32,
+    stack_84: u32,
+    stack_8c: u32,
+    stack_94: u32,
+    stack_9c: u32,
+) {
+    ppu00223_t_put_u32(mut vm, toc_ea.wrapping_sub(0x7C88u32), toc_obj)
+    ppu00223_t_put_u32(mut vm, toc_obj.wrapping_sub(0x8000u32), global_obj)
+    ppu00223_t_put_u32(mut vm, toc_obj.wrapping_sub(0x7FECu32), cfg_value)
+    ppu00223_t_put_u32(mut vm, stack_ea.wrapping_add(0x74u32), stack_74)
+    ppu00223_t_put_u32(mut vm, stack_ea.wrapping_add(0x7Cu32), stack_7c)
+    ppu00223_t_put_u32(mut vm, stack_ea.wrapping_add(0x84u32), stack_84)
+    ppu00223_t_put_u32(mut vm, stack_ea.wrapping_add(0x8Cu32), stack_8c)
+    ppu00223_t_put_u32(mut vm, stack_ea.wrapping_add(0x94u32), stack_94)
+    ppu00223_t_put_u32(mut vm, stack_ea.wrapping_add(0x9Cu32), stack_9c)
+}
+
+@overflow(wrap)
+priv fn ppu00223_t_setup_208_toc(
+    mut vm: [u8],
+    toc_ea: u32,
+    toc_obj: u32,
+    poll_obj: u32,
+) {
+    ppu00223_t_put_u32(mut vm, toc_ea.wrapping_sub(0x7C8Cu32), toc_obj)
+    ppu00223_t_put_u32(mut vm, toc_obj.wrapping_sub(0x7F9Cu32), poll_obj)
+}
+
+@overflow(wrap)
+priv fn ppu00223_t_setup_208_fence(
+    mut vm: [u8],
+    mgr_ea: u32,
+    mgr_base: u32,
+    lanes: [u16; 7],
+) {
+    ppu00223_t_put_u32(mut vm, mgr_ea, mgr_base)
+    let slot = mgr_base.wrapping_add(0x70u32)
+    // Bytes outside the seven u16 lanes must be ignored.
+    ppu00223_t_put_u8(mut vm, slot, 0xEEu8)
+    ppu00223_t_put_u8(mut vm, slot.wrapping_add(1u32), 0xEEu8)
+    ppu00223_t_put_u8(mut vm, slot.wrapping_add(15u32), 0xEEu8)
+    for i in 0u64..7u64 {
+        ppu00223_t_put_u16(
+            mut vm,
+            slot.wrapping_add(2u32).wrapping_add(i.to_u32() * 2u32),
+            lanes[i],
+        )
+    }
+}
+
+@overflow(wrap)
+priv fn ppu00223_t_set_208_fields(
+    mut vm: [u8],
+    poll_obj: u32,
+    poll_ctx: u32,
+    obj58: u32,
+    obj5c: u32,
+    target: u16,
+    mgr_ea: u32,
+    generation: u32,
+) {
+    ppu00223_t_put_u32(mut vm, poll_obj.wrapping_add(0x58u32), obj58)
+    ppu00223_t_put_u32(mut vm, poll_obj.wrapping_add(0x5Cu32), obj5c)
+    ppu00223_t_put_u16(mut vm, poll_ctx, target)
+    ppu00223_t_put_u32(mut vm, poll_ctx.wrapping_add(4u32), mgr_ea)
+    ppu00223_t_put_u32(mut vm, poll_ctx.wrapping_add(8u32), generation)
+}
+
+@overflow(wrap)
+priv fn ppu00223_t_setup_19b(
+    mut vm: [u8],
+    toc_ea: u32,
+    toc_obj: u32,
+    cfg_value: u32,
+    r3: u32,
+    flag: u8,
+    v8: u32,
+    v4: u32,
+) {
+    ppu00223_t_put_u32(mut vm, toc_ea.wrapping_sub(0x7C90u32), toc_obj)
+    ppu00223_t_put_u32(mut vm, toc_obj.wrapping_sub(0x7FE4u32), cfg_value)
+    ppu00223_t_put_u8(mut vm, r3.wrapping_add(0x1B1u32), flag)
+    let r28 = r3.wrapping_add(0x110u32)
+    ppu00223_t_put_u32(mut vm, r28.wrapping_add(8u32), v8)
+    ppu00223_t_put_u32(mut vm, r28.wrapping_add(4u32), v4)
+}
+
+// ============================================================================
+// 002235C0 tests
+// ============================================================================
+
+test "ppu_00223 002235c0 command list all branches and call plan" {
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    ppu00223_t_fill(mut vm, 0xCCu8)
+
+    let stack_ea: u32 = 0x2000u32
+    let toc_ea: u32 = 0x8000u32
+    let toc_obj: u32 = 0x9000u32
+    let global_obj: u32 = 0x9100u32
+    let cfg_value: u32 = 0x12345678u32
+    let r5: u32 = 0x4000u32
+    let r7: u32 = 0x5000u32
+    let out_base: u32 = 0x3000u32
+
+    ppu00223_t_setup_235(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        toc_obj,
+        global_obj,
+        cfg_value,
+        0x11112222u32,
+        0x33334444u32,
+        0x6000u32,
+        0x00000010u32,
+        0x00000002u32,
+        0x55556666u32,
+    )
+    ppu00223_t_put_u16(mut vm, r5.wrapping_add(0x84u32), 3u16)
+    ppu00223_t_put_u16(mut vm, r5.wrapping_add(0x86u32), 7u16)
+    ppu00223_t_put_u32(mut vm, r7.wrapping_add(0x88u32), 5u32)
+    ppu00223_t_put_u32(mut vm, 0x6000u32.wrapping_add(0x2Cu32), 0x6100u32)
+    ppu00223_t_put_u32(mut vm, 0x6100u32.wrapping_add(0x2Cu32), 0u32)
+
+    let res = ppu00223_zero_alloc_002235c0(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        0x77778888u32,
+        0x000000A1u32,
+        r5,
+        0x000000C3u32,
+        r7,
+        0x000000D4u32,
+        0x000000E5u32,
+        0x000000F6u32,
+        out_base,
+    )
+    assert res.ok
+    assert res.count == 14u32
+    assert res.out_gpr3 == 0x77778888u32
+    assert res.toc_obj == toc_obj
+    assert res.global_obj == global_obj
+    assert res.cfg_value == cfg_value
+    assert res.r29 == 0x1Cu32
+    assert res.desc_size == 0x150u32
+    assert res.entry_9c_ea == out_base.wrapping_add(0x90u32)
+    assert res.entry_3f70_ea == out_base.wrapping_add(0x9Cu32)
+    assert res.call_cr0 == 4u32
+
+    ppu00223_t_expect_entry(vm, out_base, 0x140u32, 0x000000A1u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(12u32), 0x90u32, r5, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(24u32), 0xC0u32, 0x000000C3u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(36u32), 0xA0u32, r7, 3u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(48u32), 0x2400u32, 0x000000D4u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(60u32), 0x90u32, 0x000000E5u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(72u32), 0xD0u32, 0x000000F6u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(84u32), 0x30u32, 0x11112222u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(96u32), 0x60u32, 0x33334444u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(108u32), 0x30u32, 0x6000u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(120u32), 0x30u32, 0x6100u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(132u32), 0xA0u32, 0x00000002u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(144u32), 0u32, 0x55556666u32, 3u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(156u32), 0x3F70u32, 0u32, 2u32)
+    // No bytes past the final entry may be touched.
+    assert ppu00223_t_get_u32(vm, out_base.wrapping_add(168u32)) == 0xCCCCCCCCu32
+}
+
+test "ppu_00223 002235c0 optional branches, lazy fields and wrapping" {
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    ppu00223_t_fill(mut vm, 0xCCu8)
+
+    let stack_ea: u32 = 0x2000u32
+    let toc_ea: u32 = 0x8000u32
+    let toc_obj: u32 = 0x9000u32
+    let out_base: u32 = 0x3000u32
+
+    // All optional branches disabled; r5/r7 point outside vm and must not be
+    // dereferenced. stack_8c wraps to r29 = 0xB and desc_size = 0x84.
+    ppu00223_t_setup_235(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        toc_obj,
+        0x9100u32,
+        0xAABBCCDDu32,
+        0u32,
+        0u32,
+        0u32,
+        0xFFFFFFFFu32,
+        0u32,
+        0x01020304u32,
+    )
+    let res = ppu00223_zero_alloc_002235c0(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        0x12345678u32,
+        1u32,
+        0xFFFFF000u32,
+        2u32,
+        0xFFFFF000u32,
+        0u32,
+        0u32,
+        0u32,
+        out_base,
+    )
+    assert res.ok
+    assert res.count == 6u32
+    assert res.out_gpr3 == 0x12345678u32
+    assert res.r29 == 0xBu32
+    assert res.desc_size == 0x84u32
+    assert res.call_cr0 == 2u32
+    assert res.entry_9c_ea == out_base.wrapping_add(48u32)
+    assert res.entry_3f70_ea == out_base.wrapping_add(60u32)
+    ppu00223_t_expect_entry(vm, out_base, 0x140u32, 1u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(12u32), 0x90u32, 0xFFFFF000u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(24u32), 0xC0u32, 2u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(36u32), 0xA0u32, 0xFFFFF000u32, 3u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(48u32), 0u32, 0x01020304u32, 3u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(60u32), 0x3F70u32, 0u32, 2u32)
+    assert ppu00223_t_get_u32(vm, out_base.wrapping_add(72u32)) == 0xCCCCCCCCu32
+
+    // Negative stack_94 gives CR0 LT (8) and tag = (*(r7+0x88) << 5) & ~31.
+    ppu00223_t_setup_235(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        toc_obj,
+        0x9100u32,
+        0xAABBCCDDu32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0x80000000u32,
+        0x01020304u32,
+    )
+    ppu00223_t_put_u32(mut vm, 0x5000u32.wrapping_add(0x88u32), 0xFFFFFFFFu32)
+    let res_lt = ppu00223_zero_alloc_002235c0(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        0x11111111u32,
+        1u32,
+        0u32,
+        2u32,
+        0x5000u32,
+        0u32,
+        0u32,
+        0u32,
+        out_base,
+    )
+    assert res_lt.ok
+    assert res_lt.count == 7u32
+    assert res_lt.call_cr0 == 8u32
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(48u32), 0xFFFFFFE0u32, 0x80000000u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(60u32), 0u32, 0x01020304u32, 3u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(72u32), 0x3F70u32, 0u32, 2u32)
+}
+
+test "ppu_00223 002235c0 r10 a/b derived entries and lazy b read" {
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    ppu00223_t_fill(mut vm, 0xCCu8)
+    let stack_ea: u32 = 0x2000u32
+    let toc_ea: u32 = 0x8000u32
+    let toc_obj: u32 = 0x9000u32
+    let out_base: u32 = 0x3000u32
+
+    // a == 0: append only the 0xD0 entry; b at r5+0x86 is OOB and not read.
+    ppu00223_t_setup_235(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        toc_obj,
+        0x9100u32,
+        0x01010101u32,
+        0x11111111u32,
+        0x22222222u32,
+        0u32,
+        0u32,
+        0u32,
+        0x33333333u32,
+    )
+    let r5_lazy: u32 = 0x0000FF7Au32 // +0x84 = 0xFFFE valid u16, +0x86 = 0x10000 OOB
+    ppu00223_t_put_u16(mut vm, 0xFFFEu32, 0u16)
+    let res_a0 = ppu00223_zero_alloc_002235c0(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        0u32,
+        0u32,
+        r5_lazy,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0x55u32,
+        out_base,
+    )
+    assert res_a0.ok
+    assert res_a0.count == 7u32
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(48u32), 0xD0u32, 0x55u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(60u32), 0u32, 0x33333333u32, 3u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(72u32), 0x3F70u32, 0u32, 2u32)
+
+    // a == 1, b == 0: both derived entries, tag_b = align16(0) = 0.
+    let r5: u32 = 0x4000u32
+    ppu00223_t_setup_235(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        toc_obj,
+        0x9100u32,
+        0x01010101u32,
+        0x11111111u32,
+        0x22222222u32,
+        0u32,
+        0u32,
+        0u32,
+        0x33333333u32,
+    )
+    ppu00223_t_put_u16(mut vm, r5.wrapping_add(0x84u32), 1u16)
+    ppu00223_t_put_u16(mut vm, r5.wrapping_add(0x86u32), 0u16)
+    let res_b0 = ppu00223_zero_alloc_002235c0(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        0u32,
+        0u32,
+        r5,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0x66u32,
+        out_base,
+    )
+    assert res_b0.ok
+    assert res_b0.count == 9u32
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(48u32), 0xD0u32, 0x66u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(60u32), 0x10u32, 0x11111111u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(72u32), 0u32, 0x22222222u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(84u32), 0u32, 0x33333333u32, 3u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(96u32), 0x3F70u32, 0u32, 2u32)
+
+    // a != 0 and b OOB: fails cleanly after the fixed + 0xD0 entries.
+    ppu00223_t_setup_235(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        toc_obj,
+        0x9100u32,
+        0x01010101u32,
+        0x11111111u32,
+        0x22222222u32,
+        0u32,
+        0u32,
+        0u32,
+        0x33333333u32,
+    )
+    ppu00223_t_put_u16(mut vm, 0xFFFEu32, 1u16)
+    let res_b_oob = ppu00223_zero_alloc_002235c0(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        0u32,
+        0u32,
+        r5_lazy,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0x77u32,
+        out_base,
+    )
+    assert !res_b_oob.ok
+    assert res_b_oob.count == 5u32
+
+    // a read itself OOB: fails before appending 0xD0 (count stays 4).
+    let res_a_oob = ppu00223_zero_alloc_002235c0(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        0u32,
+        0u32,
+        0x0000FFF0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0x77u32,
+        out_base,
+    )
+    assert !res_a_oob.ok
+    assert res_a_oob.count == 4u32
+}
+
+test "ppu_00223 002235c0 linked list walk, cycle guard and OOB safety" {
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    ppu00223_t_fill(mut vm, 0xCCu8)
+    let stack_ea: u32 = 0x2000u32
+    let toc_ea: u32 = 0x8000u32
+    let toc_obj: u32 = 0x9000u32
+    let out_base: u32 = 0x3000u32
+
+    // Three-node list 0x6000 -> 0x6100 -> 0x6200 -> 0.
+    ppu00223_t_setup_235(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        toc_obj,
+        0x9100u32,
+        0x01010101u32,
+        0u32,
+        0u32,
+        0x6000u32,
+        0u32,
+        0u32,
+        0x33333333u32,
+    )
+    ppu00223_t_put_u32(mut vm, 0x6000u32.wrapping_add(0x2Cu32), 0x6100u32)
+    ppu00223_t_put_u32(mut vm, 0x6100u32.wrapping_add(0x2Cu32), 0x6200u32)
+    ppu00223_t_put_u32(mut vm, 0x6200u32.wrapping_add(0x2Cu32), 0u32)
+    let res = ppu00223_zero_alloc_002235c0(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        out_base,
+    )
+    assert res.ok
+    assert res.count == 9u32
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(48u32), 0x30u32, 0x6000u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(60u32), 0x30u32, 0x6100u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(72u32), 0x30u32, 0x6200u32, 1u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(84u32), 0u32, 0x33333333u32, 3u32)
+    ppu00223_t_expect_entry(vm, out_base.wrapping_add(96u32), 0x3F70u32, 0u32, 2u32)
+
+    // Self-cycle at 0x6000: output capacity (0xFF00..0x10000 = 21 entries)
+    // bounds the walk; kernel returns ok=false with count=21 instead of
+    // looping forever.
+    ppu00223_t_setup_235(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        toc_obj,
+        0x9100u32,
+        0x01010101u32,
+        0u32,
+        0u32,
+        0x6000u32,
+        0u32,
+        0u32,
+        0u32,
+    )
+    ppu00223_t_put_u32(mut vm, 0x6000u32.wrapping_add(0x2Cu32), 0x6000u32)
+    let res_cycle = ppu00223_zero_alloc_002235c0(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0x0000FF00u32,
+    )
+    assert !res_cycle.ok
+    assert res_cycle.count == 21u32
+
+    // Node next-pointer read OOB after writing the node's +4 word.
+    ppu00223_t_setup_235(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        toc_obj,
+        0x9100u32,
+        0x01010101u32,
+        0u32,
+        0u32,
+        0xFFE0u32,
+        0u32,
+        0u32,
+        0u32,
+    )
+    let res_next_oob = ppu00223_zero_alloc_002235c0(
+        mut vm,
+        stack_ea,
+        toc_ea,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        out_base,
+    )
+    assert !res_next_oob.ok
+    assert res_next_oob.count == 4u32
+}
+
+test "ppu_00223 002235c0 TOC, stack, cfg and output OOB safety" {
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    ppu00223_t_fill(mut vm, 0xCCu8)
+    let stack_ea: u32 = 0x2000u32
+    let toc_ea: u32 = 0x8000u32
+    let toc_obj: u32 = 0x9000u32
+    let out_base: u32 = 0x3000u32
+
+    // TOC slot OOB (0x1000 - 0x7C88 wraps high).
+    let r_toc = ppu00223_zero_alloc_002235c0(
+        mut vm, stack_ea, 0x1000u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, out_base,
+    )
+    assert !r_toc.ok
+
+    // Global pointer read OOB.
+    ppu00223_t_put_u32(mut vm, 0x378u32, 0xFFFFF000u32)
+    let r_global = ppu00223_zero_alloc_002235c0(
+        mut vm, stack_ea, toc_ea, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, out_base,
+    )
+    assert !r_global.ok
+
+    // Stack argument read OOB.
+    ppu00223_t_setup_235(
+        mut vm, stack_ea, toc_ea, toc_obj, 0x9100u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+    )
+    let r_stack = ppu00223_zero_alloc_002235c0(
+        mut vm, 0xFFF0u32, toc_ea, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, out_base,
+    )
+    assert !r_stack.ok
+
+    // cfg read OOB: toc_obj-0x8000 = 0xFFFC valid, toc_obj-0x7FEC = 0x10010 OOB.
+    ppu00223_t_put_u32(mut vm, 0x378u32, 0x00017FFCu32)
+    ppu00223_t_put_u32(mut vm, 0xFFFCu32, 0x9100u32)
+    ppu00223_t_put_u32(mut vm, stack_ea.wrapping_add(0x84u32), 0u32)
+    ppu00223_t_put_u32(mut vm, stack_ea.wrapping_add(0x8Cu32), 0u32)
+    ppu00223_t_put_u32(mut vm, stack_ea.wrapping_add(0x94u32), 0u32)
+    ppu00223_t_put_u32(mut vm, stack_ea.wrapping_add(0x9Cu32), 0x01020304u32)
+    let r_cfg = ppu00223_zero_alloc_002235c0(
+        mut vm, stack_ea, toc_ea, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, out_base,
+    )
+    assert !r_cfg.ok
+    assert r_cfg.count == 4u32
+
+    // r7+0x88 tag-source read OOB only when stack_94 != 0.
+    ppu00223_t_setup_235(
+        mut vm, stack_ea, toc_ea, toc_obj, 0x9100u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, 1u32, 0u32,
+    )
+    let r_tag = ppu00223_zero_alloc_002235c0(
+        mut vm, stack_ea, toc_ea, 0u32, 0u32, 0u32, 0u32, 0xFFFFF000u32, 0u32, 0u32, 0u32, out_base,
+    )
+    assert !r_tag.ok
+    assert r_tag.count == 4u32
+
+    // Output base out of range / truncated: no write past vm.
+    ppu00223_t_setup_235(
+        mut vm, stack_ea, toc_ea, toc_obj, 0x9100u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+    )
+    let r_out_hi = ppu00223_zero_alloc_002235c0(
+        mut vm, stack_ea, toc_ea, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0x00020000u32,
+    )
+    assert !r_out_hi.ok
+    assert r_out_hi.count == 0u32
+    let r_out_edge = ppu00223_zero_alloc_002235c0(
+        mut vm, stack_ea, toc_ea, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0x0000FFF8u32,
+    )
+    assert !r_out_edge.ok
+    assert r_out_edge.count == 0u32
+    assert ppu00223_t_get_u32(vm, 0xFFF8u32) == 0xCCCCCCCCu32
+}
+
+// ============================================================================
+// 002208A0 tests
+// ============================================================================
+
+test "ppu_00223 002208a0 resolve, early exits and wrap ctx" {
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    ppu00223_t_fill(mut vm, 0x5Au8)
+
+    let toc_ea: u32 = 0x8000u32
+    let toc_obj: u32 = 0x9000u32
+    let poll_obj: u32 = 0x1000u32
+    let poll_ctx: u32 = 0x20B8u32
+    let mgr_ea: u32 = 0x3000u32
+    let mgr_base: u32 = 0x4000u32
+
+    ppu00223_t_setup_208_toc(mut vm, toc_ea, toc_obj, poll_obj)
+    ppu00223_t_setup_208_fence(
+        mut vm,
+        mgr_ea,
+        mgr_base,
+        [12u16, 11u16, 10u16, 15u16, 20u16, 13u16, 9u16],
+    )
+
+    let rv = native_ppu_002208A0_resolve(vm, toc_ea, 0x2000u32)
+    assert rv.ok
+    assert rv.toc_obj == toc_obj
+    assert rv.poll_obj_ea == poll_obj
+    assert rv.poll_ctx_ea == poll_ctx
+
+    // r3 + 0xB8 wraps in 32-bit guest address space.
+    let rv_wrap = native_ppu_002208A0_resolve(vm, toc_ea, 0xFFFFFFF0u32)
+    assert rv_wrap.ok
+    assert rv_wrap.poll_ctx_ea == 0x000000A8u32
+
+    // Early exit #1: *(u32 *)(obj + 0x58) == 0.
+    ppu00223_t_set_208_fields(
+        mut vm, poll_obj, poll_ctx, 0u32, 0x11111111u32, 10u16, mgr_ea, 0x11111111u32,
+    )
+    let res_obj0 = ppu00223_zero_alloc_002208a0(mut vm, toc_ea, 0x2000u32, 0xDEADBEEFu32)
+    assert res_obj0.status == PPU_002208A0_STATUS_EARLY
+    assert res_obj0.out_gpr3 == poll_obj
+    assert res_obj0.out_gpr9 == 0xDEADBEEFu32
+    assert !res_obj0.cleared
+    assert res_obj0.poll_obj_ea == poll_obj
+    assert res_obj0.poll_ctx_ea == poll_ctx
+    assert ppu00223_t_get_u16(vm, poll_ctx) == 10u16
+    assert ppu00223_t_get_u32(vm, poll_ctx.wrapping_add(4u32)) == mgr_ea
+    assert ppu00223_t_get_u32(vm, poll_ctx.wrapping_add(8u32)) == 0x11111111u32
+
+    // Early exit #2: *(u32 *)(ctx + 4) == 0.
+    ppu00223_t_set_208_fields(
+        mut vm, poll_obj, poll_ctx, 1u32, 0x11111111u32, 10u16, 0u32, 0x11111111u32,
+    )
+    let res_ctx0 = ppu00223_zero_alloc_002208a0(mut vm, toc_ea, 0x2000u32, 0xCAFEBABEu32)
+    assert res_ctx0.status == PPU_002208A0_STATUS_EARLY
+    assert res_ctx0.out_gpr3 == poll_obj
+    assert res_ctx0.out_gpr9 == 0xCAFEBABEu32
+    assert !res_ctx0.cleared
+    assert ppu00223_t_get_u16(vm, poll_ctx) == 10u16
+    assert ppu00223_t_get_u32(vm, poll_ctx.wrapping_add(8u32)) == 0x11111111u32
+}
+
+test "ppu_00223 002208a0 mismatch, pending, done and 7-lane SIMD fence" {
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    ppu00223_t_fill(mut vm, 0x5Au8)
+
+    let toc_ea: u32 = 0x8000u32
+    let toc_obj: u32 = 0x9000u32
+    let poll_obj: u32 = 0x1000u32
+    let poll_ctx: u32 = 0x20B8u32
+    let mgr_ea: u32 = 0x3000u32
+    let mgr_base: u32 = 0x4000u32
+
+    ppu00223_t_setup_208_toc(mut vm, toc_ea, toc_obj, poll_obj)
+    ppu00223_t_setup_208_fence(
+        mut vm,
+        mgr_ea,
+        mgr_base,
+        [12u16, 11u16, 10u16, 15u16, 20u16, 13u16, 9u16],
+    )
+
+    // Generation mismatch clears u16 ctx+0 and u32 ctx+4, preserves ctx+8.
+    ppu00223_t_set_208_fields(
+        mut vm, poll_obj, poll_ctx, 1u32, 0x22222222u32, 10u16, mgr_ea, 0x11111111u32,
+    )
+    let res_mis = ppu00223_zero_alloc_002208a0(mut vm, toc_ea, 0x2000u32, 0x77777777u32)
+    assert res_mis.status == PPU_002208A0_STATUS_MISMATCH
+    assert res_mis.cleared
+    assert res_mis.out_gpr3 == poll_obj
+    assert res_mis.out_gpr9 == 0u32
+    assert ppu00223_t_get_u16(vm, poll_ctx) == 0u16
+    assert ppu00223_t_get_u32(vm, poll_ctx.wrapping_add(4u32)) == 0u32
+    assert ppu00223_t_get_u32(vm, poll_ctx.wrapping_add(8u32)) == 0x11111111u32
+    assert vm[(poll_ctx - 1u32).to_u64()] == 0x5Au8
+    assert vm[(poll_ctx + 2u32).to_u64()] == 0x5Au8
+
+    // Pending: min7 = 9 < target 10, min6 = 10. No writes, ctx unchanged.
+    ppu00223_t_set_208_fields(
+        mut vm, poll_obj, poll_ctx, 1u32, 0x22222222u32, 10u16, mgr_ea, 0x22222222u32,
+    )
+    let res_pend = ppu00223_zero_alloc_002208a0(mut vm, toc_ea, 0x2000u32, 0x12345678u32)
+    assert res_pend.status == PPU_002208A0_STATUS_PENDING
+    assert !res_pend.cleared
+    assert res_pend.out_gpr3 == 0u32
+    assert res_pend.out_gpr9 == 10u32
+    assert res_pend.poll_min == 9u32
+    assert res_pend.poll_min6 == 10u32
+    assert res_pend.poll_slot_ea == 0x4070u32
+    assert res_pend.poll_c5 == 13u32
+    assert ppu00223_t_get_u16(vm, poll_ctx) == 10u16
+    assert ppu00223_t_get_u32(vm, poll_ctx.wrapping_add(4u32)) == mgr_ea
+    assert ppu00223_t_get_u32(vm, poll_ctx.wrapping_add(8u32)) == 0x22222222u32
+
+    // Done: lane6 raised to 10 so min7 = 10 >= target 10.
+    ppu00223_t_put_u16(mut vm, 0x4070u32.wrapping_add(14u32), 10u16)
+    let res_done = ppu00223_zero_alloc_002208a0(mut vm, toc_ea, 0x2000u32, 0x12345678u32)
+    assert res_done.status == PPU_002208A0_STATUS_DONE
+    assert res_done.cleared
+    assert res_done.out_gpr3 == 1u32
+    assert res_done.out_gpr9 == 0u32
+    assert res_done.poll_min == 10u32
+    assert res_done.poll_min6 == 10u32
+    assert res_done.poll_c5 == 13u32
+    assert ppu00223_t_get_u16(vm, poll_ctx) == 0u16
+    assert ppu00223_t_get_u32(vm, poll_ctx.wrapping_add(4u32)) == 0u32
+    assert ppu00223_t_get_u32(vm, poll_ctx.wrapping_add(8u32)) == 0x22222222u32
+
+    // Lane 6 affects min7 but not min6: lanes [12,11,12,15,20,13,10],
+    // target 11 -> min7=10 (pending), min6=11.
+    ppu00223_t_setup_208_fence(
+        mut vm,
+        mgr_ea,
+        mgr_base,
+        [12u16, 11u16, 12u16, 15u16, 20u16, 13u16, 10u16],
+    )
+    ppu00223_t_set_208_fields(
+        mut vm, poll_obj, poll_ctx, 1u32, 0x33333333u32, 11u16, mgr_ea, 0x33333333u32,
+    )
+    let res_lane6 = ppu00223_zero_alloc_002208a0(mut vm, toc_ea, 0x2000u32, 0u32)
+    assert res_lane6.status == PPU_002208A0_STATUS_PENDING
+    assert res_lane6.poll_min == 10u32
+    assert res_lane6.poll_min6 == 11u32
+    assert res_lane6.out_gpr9 == 11u32
+    assert !res_lane6.cleared
+
+    // Target 0 always passes even with all-zero lanes.
+    ppu00223_t_setup_208_fence(
+        mut vm,
+        mgr_ea,
+        mgr_base,
+        [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16],
+    )
+    ppu00223_t_set_208_fields(
+        mut vm, poll_obj, poll_ctx, 1u32, 0x33333333u32, 0u16, mgr_ea, 0x33333333u32,
+    )
+    let res_zero = ppu00223_zero_alloc_002208a0(mut vm, toc_ea, 0x2000u32, 0u32)
+    assert res_zero.status == PPU_002208A0_STATUS_DONE
+    assert res_zero.poll_min == 0u32
+    assert res_zero.poll_min6 == 0u32
+    assert res_zero.out_gpr3 == 1u32
+}
+
+test "ppu_00223 002208a0 OOB reads, fence OOB and wrapped clear write" {
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    ppu00223_t_fill(mut vm, 0x5Au8)
+
+    let toc_ea: u32 = 0x8000u32
+    let toc_obj: u32 = 0x9000u32
+    let poll_obj: u32 = 0x1000u32
+    let poll_ctx: u32 = 0x20B8u32
+    let mgr_ea: u32 = 0x3000u32
+
+    // TOC read OOB.
+    let res_toc = ppu00223_zero_alloc_002208a0(mut vm, 0x1000u32, 0x2000u32, 0u32)
+    assert res_toc.status == PPU_002208A0_STATUS_OOB
+
+    // Poll-object pointer read OOB.
+    ppu00223_t_put_u32(mut vm, 0x8000u32.wrapping_sub(0x7C8Cu32), 0xFFFFF000u32)
+    let res_objptr = ppu00223_zero_alloc_002208a0(mut vm, toc_ea, 0x2000u32, 0u32)
+    assert res_objptr.status == PPU_002208A0_STATUS_OOB
+
+    // poll_obj+0x58 read OOB.
+    ppu00223_t_setup_208_toc(mut vm, toc_ea, toc_obj, 0xFFB0u32)
+    let res_obj58 = ppu00223_zero_alloc_002208a0(mut vm, toc_ea, 0x2000u32, 0u32)
+    assert res_obj58.status == PPU_002208A0_STATUS_OOB
+
+    // poll_obj+0x5C read OOB while poll_obj+0x58 is still valid.
+    ppu00223_t_setup_208_toc(mut vm, toc_ea, toc_obj, 0xFFA4u32)
+    ppu00223_t_put_u32(mut vm, 0xFFFCu32, 1u32)
+    let res_obj5c = ppu00223_zero_alloc_002208a0(mut vm, toc_ea, 0x2000u32, 0u32)
+    assert res_obj5c.status == PPU_002208A0_STATUS_OOB
+
+    // ctx+8 read OOB (ctx = 0xFFF8, ctx+4 valid, ctx+8 = 0x10000 OOB).
+    ppu00223_t_setup_208_toc(mut vm, toc_ea, toc_obj, poll_obj)
+    ppu00223_t_set_208_fields(
+        mut vm, poll_obj, 0x20B8u32, 1u32, 0x11111111u32, 10u16, mgr_ea, 0x11111111u32,
+    )
+    let res_ctx8 = ppu00223_zero_alloc_002208a0(mut vm, toc_ea, 0xFF40u32, 0u32)
+    assert res_ctx8.status == PPU_002208A0_STATUS_OOB
+
+    // Fence manager base read OOB.
+    ppu00223_t_set_208_fields(
+        mut vm, poll_obj, poll_ctx, 1u32, 0x11111111u32, 10u16, 0xFFFFF000u32, 0x11111111u32,
+    )
+    let res_mgr = ppu00223_zero_alloc_002208a0(mut vm, toc_ea, 0x2000u32, 0u32)
+    assert res_mgr.status == PPU_002208A0_STATUS_OOB
+
+    // Fence slot lane read OOB (base 0xFFE0 -> slot 0x10050).
+    ppu00223_t_set_208_fields(
+        mut vm, poll_obj, poll_ctx, 1u32, 0x11111111u32, 10u16, mgr_ea, 0x11111111u32,
+    )
+    ppu00223_t_put_u32(mut vm, mgr_ea, 0xFFE0u32)
+    let res_slot = ppu00223_zero_alloc_002208a0(mut vm, toc_ea, 0x2000u32, 0u32)
+    assert res_slot.status == PPU_002208A0_STATUS_OOB
+
+    // Wrapped ctx = 0xFFFFFFFC: ctx+4/ctx+8 wrap to low valid addresses, but
+    // clearing u16 ctx+0 would be OOB -> precheck fails without writing.
+    ppu00223_t_set_208_fields(
+        mut vm, poll_obj, poll_ctx, 1u32, 0x11111111u32, 10u16, mgr_ea, 0x11111111u32,
+    )
+    ppu00223_t_put_u32(mut vm, 0u32, 0x12345678u32)
+    ppu00223_t_put_u32(mut vm, 4u32, 0x11111111u32)
+    ppu00223_t_put_u32(mut vm, poll_obj.wrapping_add(0x5Cu32), 0x22222222u32)
+    let res_wrap = ppu00223_zero_alloc_002208a0(mut vm, toc_ea, 0xFFFFFF44u32, 0u32)
+    assert res_wrap.status == PPU_002208A0_STATUS_OOB
+    assert ppu00223_t_get_u32(vm, 0u32) == 0x12345678u32
+    assert ppu00223_t_get_u32(vm, 4u32) == 0x11111111u32
+}
+
+// ============================================================================
+// 00219BA8 tests
+// ============================================================================
+
+test "ppu_00223 00219ba8 gate branches and lazy field reads" {
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    ppu00223_t_fill(mut vm, 0x6Bu8)
+
+    let toc_ea: u32 = 0x8000u32
+    let toc_obj: u32 = 0x9000u32
+    let r3: u32 = 0x2000u32
+    let r28: u32 = 0x2110u32
+
+    // flag == 0: skip, CR0 = EQ, v8/v4/cfg are not read.
+    ppu00223_t_setup_19b(mut vm, toc_ea, toc_obj, 0x1234u32, r3, 0u8, 0xDEADBEEFu32, 0xCAFEBABEu32)
+    let p_flag0 = ppu00223_zero_alloc_00219ba8(vm, toc_ea, r3)
+    assert p_flag0.ok
+    assert !p_flag0.should_call
+    assert p_flag0.toc_obj == toc_obj
+    assert p_flag0.gate_flag == 0u8
+    assert p_flag0.word_r28_plus8 == 0u32
+    assert p_flag0.word_r28_plus4 == 0u32
+    assert p_flag0.call_r0 == 0u32
+    assert p_flag0.call_r3 == 0u32
+    assert p_flag0.call_r4 == r28
+    assert p_flag0.call_cr0 == 2u32
+
+    // flag != 0, v8 == 0: call, CR0 = EQ, v4 is not read.
+    ppu00223_t_setup_19b(mut vm, toc_ea, toc_obj, 0x1234u32, r3, 1u8, 0u32, 0xDEADBEEFu32)
+    let p_v8_zero = ppu00223_zero_alloc_00219ba8(vm, toc_ea, r3)
+    assert p_v8_zero.ok
+    assert p_v8_zero.should_call
+    assert p_v8_zero.gate_flag == 1u8
+    assert p_v8_zero.word_r28_plus8 == 0u32
+    assert p_v8_zero.word_r28_plus4 == 0u32
+    assert p_v8_zero.call_r0 == 0u32
+    assert p_v8_zero.call_r3 == 0x1264u32
+    assert p_v8_zero.call_r4 == r28
+    assert p_v8_zero.call_cr0 == 2u32
+
+    // flag != 0, v8 positive: call, CR0 = GT.
+    ppu00223_t_setup_19b(mut vm, toc_ea, toc_obj, 0x1234u32, r3, 1u8, 0x7FFFFFFFu32, 0u32)
+    let p_v8_pos = ppu00223_zero_alloc_00219ba8(vm, toc_ea, r3)
+    assert p_v8_pos.ok
+    assert p_v8_pos.should_call
+    assert p_v8_pos.word_r28_plus8 == 0x7FFFFFFFu32
+    assert p_v8_pos.call_r0 == 0x7FFFFFFFu32
+    assert p_v8_pos.call_cr0 == 4u32
+    assert p_v8_pos.call_r3 == 0x1264u32
+
+    // flag != 0, v8 negative, v4 == 0: call, r0 = v4, CR0 = EQ.
+    ppu00223_t_setup_19b(mut vm, toc_ea, toc_obj, 0x1234u32, r3, 0xFFu8, 0x80000000u32, 0u32)
+    let p_v4_zero = ppu00223_zero_alloc_00219ba8(vm, toc_ea, r3)
+    assert p_v4_zero.ok
+    assert p_v4_zero.should_call
+    assert p_v4_zero.gate_flag == 0xFFu8
+    assert p_v4_zero.word_r28_plus8 == 0x80000000u32
+    assert p_v4_zero.word_r28_plus4 == 0u32
+    assert p_v4_zero.call_r0 == 0u32
+    assert p_v4_zero.call_cr0 == 2u32
+    assert p_v4_zero.call_r3 == 0x1264u32
+
+    // flag != 0, v8 negative, v4 positive: call, r0 = v4, CR0 = GT.
+    ppu00223_t_setup_19b(mut vm, toc_ea, toc_obj, 0x1234u32, r3, 1u8, 0x80000000u32, 1u32)
+    let p_v4_pos = ppu00223_zero_alloc_00219ba8(vm, toc_ea, r3)
+    assert p_v4_pos.ok
+    assert p_v4_pos.should_call
+    assert p_v4_pos.word_r28_plus4 == 1u32
+    assert p_v4_pos.call_r0 == 1u32
+    assert p_v4_pos.call_cr0 == 4u32
+
+    // flag != 0, v8 negative, v4 negative: skip, CR0 = LT.
+    ppu00223_t_setup_19b(mut vm, toc_ea, toc_obj, 0x1234u32, r3, 1u8, 0x80000000u32, 0xFFFFFFFFu32)
+    let p_both_neg = ppu00223_zero_alloc_00219ba8(vm, toc_ea, r3)
+    assert p_both_neg.ok
+    assert !p_both_neg.should_call
+    assert p_both_neg.word_r28_plus8 == 0x80000000u32
+    assert p_both_neg.word_r28_plus4 == 0xFFFFFFFFu32
+    assert p_both_neg.call_r0 == 0xFFFFFFFFu32
+    assert p_both_neg.call_r3 == 0u32
+    assert p_both_neg.call_cr0 == 8u32
+
+    // call_r3 addition wraps: cfg 0xFFFFFFF0 + 0x30 = 0x20.
+    ppu00223_t_setup_19b(mut vm, toc_ea, toc_obj, 0xFFFFFFF0u32, r3, 1u8, 5u32, 0u32)
+    let p_wrap = ppu00223_zero_alloc_00219ba8(vm, toc_ea, r3)
+    assert p_wrap.ok
+    assert p_wrap.should_call
+    assert p_wrap.call_r3 == 0x20u32
+
+    // r28 wraps: r3 = 0xFFFFFFF0 -> r28 = 0x100; flag at 0x1A1.
+    ppu00223_t_put_u32(mut vm, 0x370u32, toc_obj)
+    ppu00223_t_put_u32(mut vm, toc_obj.wrapping_sub(0x7FE4u32), 0x1234u32)
+    ppu00223_t_put_u8(mut vm, 0x000001A1u32, 0u8)
+    let p_r28_wrap = ppu00223_zero_alloc_00219ba8(vm, toc_ea, 0xFFFFFFF0u32)
+    assert p_r28_wrap.ok
+    assert !p_r28_wrap.should_call
+    assert p_r28_wrap.call_r4 == 0x00000100u32
+}
+
+test "ppu_00223 00219ba8 OOB reads and lazy cfg access" {
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    ppu00223_t_fill(mut vm, 0x6Bu8)
+    let toc_ea: u32 = 0x8000u32
+    let toc_obj: u32 = 0x9000u32
+    let r3: u32 = 0x2000u32
+
+    // TOC read OOB.
+    let p_toc = ppu00223_zero_alloc_00219ba8(vm, 0x1000u32, r3)
+    assert !p_toc.ok
+
+    // Gate flag read OOB (r3 + 0x1B1 > vm.len()).
+    ppu00223_t_put_u32(mut vm, 0x370u32, toc_obj)
+    let p_flag_oob = ppu00223_zero_alloc_00219ba8(vm, toc_ea, 0xFFF0u32)
+    assert !p_flag_oob.ok
+
+    // flag == 0 skips cfg read: toc_obj - 0x7FE4 = 0x10018 OOB still ok.
+    ppu00223_t_put_u32(mut vm, 0x370u32, 0x00017FFCu32)
+    ppu00223_t_put_u8(mut vm, r3.wrapping_add(0x1B1u32), 0u8)
+    let p_skip_cfg_oob = ppu00223_zero_alloc_00219ba8(vm, toc_ea, r3)
+    assert p_skip_cfg_oob.ok
+    assert !p_skip_cfg_oob.should_call
+
+    // flag != 0 and v8 read OOB: r3 = 0xFFFFFE50 wraps flag to 0x1, while
+    // r28+8 = 0xFFFFFF68 is outside vm.
+    ppu00223_t_put_u32(mut vm, 0x370u32, toc_obj)
+    ppu00223_t_put_u8(mut vm, 1u32, 1u8)
+    let p_v8_oob = ppu00223_zero_alloc_00219ba8(vm, toc_ea, 0xFFFFFE50u32)
+    assert !p_v8_oob.ok
+
+    // v8 valid (wrapped to address 0) and negative, v4 read OOB at 0xFFFFFFFC.
+    ppu00223_t_put_u32(mut vm, 0x370u32, toc_obj)
+    ppu00223_t_put_u8(mut vm, 0x99u32, 1u8)
+    ppu00223_t_put_u32(mut vm, 0u32, 0x80000000u32)
+    let p_v4_oob = ppu00223_zero_alloc_00219ba8(vm, toc_ea, 0xFFFFFEE8u32)
+    assert !p_v4_oob.ok
+
+    // flag != 0, v8 >= 0, cfg read OOB -> call plan fails.
+    ppu00223_t_put_u32(mut vm, 0x370u32, 0x00017FFCu32)
+    ppu00223_t_put_u8(mut vm, r3.wrapping_add(0x1B1u32), 1u8)
+    ppu00223_t_put_u32(mut vm, r3.wrapping_add(0x118u32), 0u32)
+    let p_cfg_oob = ppu00223_zero_alloc_00219ba8(vm, toc_ea, r3)
+    assert !p_cfg_oob.ok
+    assert !p_cfg_oob.should_call
+
+    // Same OOB cfg, but v8<0 and v4<0 skips without touching cfg.
+    ppu00223_t_put_u32(mut vm, r3.wrapping_add(0x118u32), 0x80000000u32)
+    ppu00223_t_put_u32(mut vm, r3.wrapping_add(0x114u32), 0x80000000u32)
+    let p_skip_neg_cfg_oob = ppu00223_zero_alloc_00219ba8(vm, toc_ea, r3)
+    assert p_skip_neg_cfg_oob.ok
+    assert !p_skip_neg_cfg_oob.should_call
+    assert p_skip_neg_cfg_oob.call_cr0 == 8u32
+}
+
+// ============================================================================
+// Explicit zero-allocation budget coverage for all three kernels
+// ============================================================================
+
+test "ppu_00223 all kernels satisfy zero-allocation budget" {
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+
+    // 002235C0 minimal path.
+    ppu00223_t_setup_235(
+        mut vm, 0x2000u32, 0x8000u32, 0x9000u32, 0x9100u32, 0x42u32,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0x99u32,
+    )
+    let r235 = ppu00223_zero_alloc_002235c0(
+        mut vm, 0x2000u32, 0x8000u32, 1u32, 2u32, 3u32, 4u32, 5u32,
+        0u32, 0u32, 0u32, 0x3000u32,
+    )
+    assert r235.ok
+    assert r235.count == 6u32
+
+    // 002208A0 done path.
+    ppu00223_t_setup_208_toc(mut vm, 0x8000u32, 0x9000u32, 0x1000u32)
+    ppu00223_t_setup_208_fence(
+        mut vm, 0x3000u32, 0x4000u32,
+        [7u16, 7u16, 7u16, 7u16, 7u16, 7u16, 7u16],
+    )
+    ppu00223_t_set_208_fields(
+        mut vm, 0x1000u32, 0x20B8u32, 1u32, 0x55u32, 7u16, 0x3000u32, 0x55u32,
+    )
+    let r208 = ppu00223_zero_alloc_002208a0(mut vm, 0x8000u32, 0x2000u32, 0u32)
+    assert r208.status == PPU_002208A0_STATUS_DONE
+
+    // 00219BA8 call path.
+    ppu00223_t_setup_19b(
+        mut vm, 0x8000u32, 0x9000u32, 0x1000u32, 0x2000u32, 1u8, 0u32, 0u32,
+    )
+    let r19b = ppu00223_zero_alloc_00219ba8(vm, 0x8000u32, 0x2000u32)
+    assert r19b.ok
+    assert r19b.should_call
+}

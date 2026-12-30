@@ -1,0 +1,320 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for rt_morph_jfa_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn mrph_t_all_u8_eq(buf: [u8], expected: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != expected {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn mrph_t_all_i16_eq(buf: [i16], expected: i16) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != expected {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn mrph_t_count_valid_i16(buf: [i16], w: u64, h: u64) -> i32 {
+    let count: i32 = 0i32
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let off = (y * w + x) * 2u64
+            if buf[off] >= 0i16 && buf[off + 1u64] >= 0i16 {
+                count += 1i32
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    count
+}
+
+// Verify every pixel holds one of the two supplied seeds and that its squared
+// distance to the assigned seed equals the minimum distance to either seed.
+@inline
+@overflow(wrap)
+priv fn mrph_t_voronoi_ok(
+    buf: [i16],
+    w: u64,
+    h: u64,
+    ax: i64,
+    ay: i64,
+    bx: i64,
+    by: i64,
+) -> bool {
+    let y: u64 = 0u64
+    while y < h {
+        let yi = y.to_i64()
+        let x: u64 = 0u64
+        while x < w {
+            let xi = x.to_i64()
+            let off = (y * w + x) * 2u64
+            let sx = buf[off].to_i64()
+            let sy = buf[off + 1u64].to_i64()
+            if sx < 0i64 || sy < 0i64 {
+                return false
+            }
+            let is_a = sx == ax && sy == ay
+            let is_b = sx == bx && sy == by
+            if !is_a && !is_b {
+                return false
+            }
+            let adx = ax - xi
+            let ady = ay - yi
+            let da = adx * adx + ady * ady
+            let bdx = bx - xi
+            let bdy = by - yi
+            let db = bdx * bdx + bdy * bdy
+            let sdx = sx - xi
+            let sdy = sy - yi
+            let ds = sdx * sdx + sdy * sdy
+            let best = if da < db { da } else { db }
+            if ds != best {
+                return false
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// 3x3 erosion and dilation
+// ----------------------------------------------------------------------------
+
+test "rt_morph_jfa erode removes single bright pixel" {
+    let src: [u8; 25] = [0u8; 25]
+    src[2u64 * 5u64 + 2u64] = 255u8
+    let dst: [u8; 25] = [77u8; 25]
+    let rc = native_rsx_morph_erode_3x3_u8(src, mut dst, 5u32, 5u32)
+    assert rc == 25i32
+    assert mrph_t_all_u8_eq(dst, 0u8)
+
+    // A 3x3 image with only the center bright still erodes to all zeros.
+    let small: [u8; 9] = [0u8; 9]
+    small[4u64] = 255u8
+    let small_dst: [u8; 9] = [77u8; 9]
+    assert native_rsx_morph_erode_3x3_u8(small, mut small_dst, 3u32, 3u32) == 9i32
+    assert mrph_t_all_u8_eq(small_dst, 0u8)
+}
+
+test "rt_morph_jfa dilate expands single bright pixel into 3x3 square" {
+    let src: [u8; 25] = [0u8; 25]
+    src[2u64 * 5u64 + 2u64] = 200u8
+    let dst: [u8; 25] = [77u8; 25]
+    let rc = native_rsx_morph_dilate_3x3_u8(src, mut dst, 5u32, 5u32)
+    assert rc == 25i32
+
+    let y: u64 = 0u64
+    while y < 5u64 {
+        let x: u64 = 0u64
+        while x < 5u64 {
+            let in_square = x >= 1u64 && x <= 3u64 && y >= 1u64 && y <= 3u64
+            let expected = if in_square { 200u8 } else { 0u8 }
+            assert dst[y * 5u64 + x] == expected
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+test "rt_morph_jfa erode and dilate preserve constant image" {
+    let src: [u8; 16] = [123u8; 16]
+    let er: [u8; 16] = [77u8; 16]
+    let di: [u8; 16] = [77u8; 16]
+    assert native_rsx_morph_erode_3x3_u8(src, mut er, 4u32, 4u32) == 16i32
+    assert mrph_t_all_u8_eq(er, 123u8)
+    assert native_rsx_morph_dilate_3x3_u8(src, mut di, 4u32, 4u32) == 16i32
+    assert mrph_t_all_u8_eq(di, 123u8)
+
+    // 1x1 edge case preserves the lone value under clamping.
+    let one: [u8; 1] = [55u8]
+    let one_er: [u8; 1] = [77u8]
+    let one_di: [u8; 1] = [77u8]
+    assert native_rsx_morph_erode_3x3_u8(one, mut one_er, 1u32, 1u32) == 1i32
+    assert one_er[0] == 55u8
+    assert native_rsx_morph_dilate_3x3_u8(one, mut one_di, 1u32, 1u32) == 1i32
+    assert one_di[0] == 55u8
+}
+
+// ----------------------------------------------------------------------------
+// Jump flooding
+// ----------------------------------------------------------------------------
+
+test "rt_morph_jfa 8x8 two seeds exact voronoi after steps 4 2 1" {
+    let seed0: [i16; 128] = [-1i16; 128]
+    // Seed A at (0, 0), seed B at (7, 7).
+    seed0[0u64] = 0i16
+    seed0[1u64] = 0i16
+    seed0[126u64] = 7i16
+    seed0[127u64] = 7i16
+
+    let buf1: [i16; 128] = [-9i16; 128]
+    let buf2: [i16; 128] = [-9i16; 128]
+
+    assert native_rsx_jfa_step_2d_i16(seed0, mut buf1, 8u32, 8u32, 4u32) == 8i32
+    assert native_rsx_jfa_step_2d_i16(buf1, mut buf2, 8u32, 8u32, 2u32) == 32i32
+    assert native_rsx_jfa_step_2d_i16(buf2, mut buf1, 8u32, 8u32, 1u32) == 64i32
+
+    // All 64 pixels are valid and assigned to a nearest Voronoi seed.
+    assert mrph_t_count_valid_i16(buf1, 8u64, 8u64) == 64i32
+    assert mrph_t_voronoi_ok(buf1, 8u64, 8u64, 0i64, 0i64, 7i64, 7i64)
+}
+
+test "rt_morph_jfa empty grid stays all minus one and returns zero" {
+    let src: [i16; 128] = [-1i16; 128]
+    let dst: [i16; 128] = [42i16; 128]
+    let rc = native_rsx_jfa_step_2d_i16(src, mut dst, 8u32, 8u32, 2u32)
+    assert rc == 0i32
+    assert mrph_t_all_i16_eq(dst, -1i16)
+    assert mrph_t_count_valid_i16(dst, 8u64, 8u64) == 0i32
+}
+
+// ----------------------------------------------------------------------------
+// Validation / OOB rejection (outputs untouched)
+// ----------------------------------------------------------------------------
+
+test "rt_morph_jfa rejects invalid input leaving outputs untouched" {
+    // Erosion.
+    let e_guard: [u8; 9] = [17u8; 9]
+    let e_full: [u8; 9] = [200u8; 9]
+    let e_short: [u8; 8] = [200u8; 8]
+    assert native_rsx_morph_erode_3x3_u8(e_short, mut e_guard, 3u32, 3u32) == -1i32
+    assert mrph_t_all_u8_eq(e_guard, 17u8)
+    assert native_rsx_morph_erode_3x3_u8(e_full, mut e_guard, 0u32, 3u32) == -1i32
+    assert mrph_t_all_u8_eq(e_guard, 17u8)
+    assert native_rsx_morph_erode_3x3_u8(e_full, mut e_guard, 3u32, 0u32) == -1i32
+    assert mrph_t_all_u8_eq(e_guard, 17u8)
+    assert native_rsx_morph_erode_3x3_u8(
+        e_full, mut e_guard, 0xFFFFFFFFu32, 0xFFFFFFFFu32,
+    ) == -1i32
+    assert mrph_t_all_u8_eq(e_guard, 17u8)
+    let e_guard_short: [u8; 8] = [17u8; 8]
+    assert native_rsx_morph_erode_3x3_u8(e_full, mut e_guard_short, 3u32, 3u32) == -1i32
+    assert mrph_t_all_u8_eq(e_guard_short, 17u8)
+
+    // Dilation.
+    let d_guard: [u8; 9] = [17u8; 9]
+    let d_full: [u8; 9] = [200u8; 9]
+    let d_short: [u8; 8] = [200u8; 8]
+    assert native_rsx_morph_dilate_3x3_u8(d_short, mut d_guard, 3u32, 3u32) == -1i32
+    assert mrph_t_all_u8_eq(d_guard, 17u8)
+    assert native_rsx_morph_dilate_3x3_u8(d_full, mut d_guard, 0u32, 3u32) == -1i32
+    assert mrph_t_all_u8_eq(d_guard, 17u8)
+    assert native_rsx_morph_dilate_3x3_u8(d_full, mut d_guard, 3u32, 0u32) == -1i32
+    assert mrph_t_all_u8_eq(d_guard, 17u8)
+    assert native_rsx_morph_dilate_3x3_u8(
+        d_full, mut d_guard, 0xFFFFFFFFu32, 0xFFFFFFFFu32,
+    ) == -1i32
+    assert mrph_t_all_u8_eq(d_guard, 17u8)
+    let d_guard_short: [u8; 8] = [17u8; 8]
+    assert native_rsx_morph_dilate_3x3_u8(d_full, mut d_guard_short, 3u32, 3u32) == -1i32
+    assert mrph_t_all_u8_eq(d_guard_short, 17u8)
+
+    // Jump flooding.
+    let j_src: [i16; 128] = [-1i16; 128]
+    let j_guard: [i16; 128] = [123i16; 128]
+    assert native_rsx_jfa_step_2d_i16(j_src, mut j_guard, 0u32, 8u32, 1u32) == -1i32
+    assert mrph_t_all_i16_eq(j_guard, 123i16)
+    assert native_rsx_jfa_step_2d_i16(j_src, mut j_guard, 8u32, 0u32, 1u32) == -1i32
+    assert mrph_t_all_i16_eq(j_guard, 123i16)
+    assert native_rsx_jfa_step_2d_i16(j_src, mut j_guard, 8u32, 8u32, 0u32) == -1i32
+    assert mrph_t_all_i16_eq(j_guard, 123i16)
+    assert native_rsx_jfa_step_2d_i16(j_src, mut j_guard, 16385u32, 1u32, 1u32) == -1i32
+    assert mrph_t_all_i16_eq(j_guard, 123i16)
+    assert native_rsx_jfa_step_2d_i16(j_src, mut j_guard, 1u32, 16385u32, 1u32) == -1i32
+    assert mrph_t_all_i16_eq(j_guard, 123i16)
+    assert native_rsx_jfa_step_2d_i16(
+        j_src, mut j_guard, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 1u32,
+    ) == -1i32
+    assert mrph_t_all_i16_eq(j_guard, 123i16)
+
+    // Slice bounds: one element short on source or destination.
+    let j_short_src: [i16; 126] = [-1i16; 126]
+    assert native_rsx_jfa_step_2d_i16(j_short_src, mut j_guard, 8u32, 8u32, 1u32) == -1i32
+    assert mrph_t_all_i16_eq(j_guard, 123i16)
+    let j_guard_short: [i16; 127] = [123i16; 127]
+    assert native_rsx_jfa_step_2d_i16(j_src, mut j_guard_short, 8u32, 8u32, 1u32) == -1i32
+    assert mrph_t_all_i16_eq(j_guard_short, 123i16)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn mrph_t_zero_alloc_erode(
+    src: [u8],
+    mut dst: [u8],
+    w: u32,
+    h: u32,
+) -> i32 {
+    native_rsx_morph_erode_3x3_u8(src, mut dst, w, h)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrph_t_zero_alloc_dilate(
+    src: [u8],
+    mut dst: [u8],
+    w: u32,
+    h: u32,
+) -> i32 {
+    native_rsx_morph_dilate_3x3_u8(src, mut dst, w, h)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrph_t_zero_alloc_jfa(
+    src_xy2: [i16],
+    mut dst_xy2: [i16],
+    w: u32,
+    h: u32,
+    step: u32,
+) -> i32 {
+    native_rsx_jfa_step_2d_i16(src_xy2, mut dst_xy2, w, h, step)
+}
+
+test "rt_morph_jfa kernels run under @budget(max_heap_allocs: 0)" {
+    let src: [u8; 25] = [0u8; 25]
+    src[2u64 * 5u64 + 2u64] = 255u8
+    let er: [u8; 25] = [77u8; 25]
+    assert mrph_t_zero_alloc_erode(src, mut er, 5u32, 5u32) == 25i32
+    assert mrph_t_all_u8_eq(er, 0u8)
+
+    let di: [u8; 25] = [77u8; 25]
+    assert mrph_t_zero_alloc_dilate(src, mut di, 5u32, 5u32) == 25i32
+    assert di[1u64 * 5u64 + 1u64] == 255u8
+    assert di[0u64] == 0u8
+
+    let seeds: [i16; 128] = [-1i16; 128]
+    seeds[0u64] = 0i16
+    seeds[1u64] = 0i16
+    seeds[126u64] = 7i16
+    seeds[127u64] = 7i16
+    let b1: [i16; 128] = [-9i16; 128]
+    let b2: [i16; 128] = [-9i16; 128]
+    assert mrph_t_zero_alloc_jfa(seeds, mut b1, 8u32, 8u32, 4u32) == 8i32
+    assert mrph_t_zero_alloc_jfa(b1, mut b2, 8u32, 8u32, 2u32) == 32i32
+    assert mrph_t_zero_alloc_jfa(b2, mut b1, 8u32, 8u32, 1u32) == 64i32
+    assert mrph_t_voronoi_ok(b1, 8u64, 8u64, 0i64, 0i64, 7i64, 7i64)
+}

@@ -1,0 +1,263 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX 3x3 morphology and 2D jump-flooding distance transform kernels
+//
+// 100% hardware-agnostic, zero-allocation Blood 0.0.28 implementations using
+// only portable scalar operations (std.u32 / std.i32 / std.i16 semantics).
+// No architecture-, vendor- or ISA-specific intrinsics are used.
+//
+//   1. 3x3 grayscale erosion (minimum) with clamp-to-edge boundaries
+//   2. 3x3 grayscale dilation (maximum) with clamp-to-edge boundaries
+//   3. One 2D jump-flooding step over [sx, sy] seed coordinates
+//
+// Every public kernel validates all scalar parameters and slice bounds before
+// writing anything; rejected calls return -1i32 and leave outputs untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Private helpers: clamp-to-edge neighbor indices.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn mrph_k_clamp_minus(v: u64) -> u64 {
+    if v == 0u64 { 0u64 } else { v - 1u64 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mrph_k_clamp_plus(v: u64, last: u64) -> u64 {
+    if v < last { v + 1u64 } else { last }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: 3x3 grayscale erosion (minimum) with clamp-to-edge boundaries.
+//
+// Requires w >= 1, h >= 1, and both slices at least w * h elements long.
+// Returns w * h, or -1 on invalid/OOB input (destination untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_morph_erode_3x3_u8(
+    src: [u8],
+    mut dst: [u8],
+    w: u32,
+    h: u32,
+) -> i32 {
+    if w < 1u32 || h < 1u32 {
+        return -1i32
+    }
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let total = w64 * h64
+    if total > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if src.len() < total || dst.len() < total {
+        return -1i32
+    }
+
+    let y: u64 = 0u64
+    while y < h64 {
+        let ym = mrph_k_clamp_minus(y)
+        let yp = mrph_k_clamp_plus(y, h64 - 1u64)
+        let row = y * w64
+        let row_m = ym * w64
+        let row_p = yp * w64
+        let x: u64 = 0u64
+        while x < w64 {
+            let xm = mrph_k_clamp_minus(x)
+            let xp = mrph_k_clamp_plus(x, w64 - 1u64)
+
+            let mn = src[row_m + xm]
+            let v01 = src[row_m + x]
+            if v01 < mn { mn = v01 }
+            let v02 = src[row_m + xp]
+            if v02 < mn { mn = v02 }
+            let v10 = src[row + xm]
+            if v10 < mn { mn = v10 }
+            let v11 = src[row + x]
+            if v11 < mn { mn = v11 }
+            let v12 = src[row + xp]
+            if v12 < mn { mn = v12 }
+            let v20 = src[row_p + xm]
+            if v20 < mn { mn = v20 }
+            let v21 = src[row_p + x]
+            if v21 < mn { mn = v21 }
+            let v22 = src[row_p + xp]
+            if v22 < mn { mn = v22 }
+
+            dst[row + x] = mn
+            x += 1u64
+        }
+        y += 1u64
+    }
+    total.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 3x3 grayscale dilation (maximum) with clamp-to-edge boundaries.
+//
+// Requires w >= 1, h >= 1, and both slices at least w * h elements long.
+// Returns w * h, or -1 on invalid/OOB input (destination untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_morph_dilate_3x3_u8(
+    src: [u8],
+    mut dst: [u8],
+    w: u32,
+    h: u32,
+) -> i32 {
+    if w < 1u32 || h < 1u32 {
+        return -1i32
+    }
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let total = w64 * h64
+    if total > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if src.len() < total || dst.len() < total {
+        return -1i32
+    }
+
+    let y: u64 = 0u64
+    while y < h64 {
+        let ym = mrph_k_clamp_minus(y)
+        let yp = mrph_k_clamp_plus(y, h64 - 1u64)
+        let row = y * w64
+        let row_m = ym * w64
+        let row_p = yp * w64
+        let x: u64 = 0u64
+        while x < w64 {
+            let xm = mrph_k_clamp_minus(x)
+            let xp = mrph_k_clamp_plus(x, w64 - 1u64)
+
+            let mx = src[row_m + xm]
+            let v01 = src[row_m + x]
+            if v01 > mx { mx = v01 }
+            let v02 = src[row_m + xp]
+            if v02 > mx { mx = v02 }
+            let v10 = src[row + xm]
+            if v10 > mx { mx = v10 }
+            let v11 = src[row + x]
+            if v11 > mx { mx = v11 }
+            let v12 = src[row + xp]
+            if v12 > mx { mx = v12 }
+            let v20 = src[row_p + xm]
+            if v20 > mx { mx = v20 }
+            let v21 = src[row_p + x]
+            if v21 > mx { mx = v21 }
+            let v22 = src[row_p + xp]
+            if v22 > mx { mx = v22 }
+
+            dst[row + x] = mx
+            x += 1u64
+        }
+        y += 1u64
+    }
+    total.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: one 2D jump-flooding step.
+//
+// Each pixel stores two i16 values [sx, sy]; sx < 0 or sy < 0 means "no seed
+// yet". For every pixel (x, y) the kernel inspects the nine offsets
+// (dx, dy) in {-step, 0, +step}^2, skipping out-of-bounds neighbors. Among
+// all candidate seeds (cx >= 0 && cy >= 0) it picks the one minimizing
+// (cx - x)^2 + (cy - y)^2 (evaluated in i64), keeping the first candidate in
+// scan order (dy outer, dx inner, both ascending) on ties. If no neighbor has
+// a seed, [-1i16, -1i16] is written.
+//
+// Requires 1 <= w <= 16384, 1 <= h <= 16384, step >= 1, and both slices at
+// least w * h * 2 elements long. Returns the number of pixels with a valid
+// seed in dst_xy2, or -1 on invalid/OOB input (destination untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_jfa_step_2d_i16(
+    src_xy2: [i16],
+    mut dst_xy2: [i16],
+    w: u32,
+    h: u32,
+    step: u32,
+) -> i32 {
+    if w < 1u32 || h < 1u32 || w > 16384u32 || h > 16384u32 {
+        return -1i32
+    }
+    if step < 1u32 {
+        return -1i32
+    }
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let total = w64 * h64
+    let elems = total * 2u64
+    if src_xy2.len() < elems || dst_xy2.len() < elems {
+        return -1i32
+    }
+
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let si = step.to_i64()
+    let count: i32 = 0i32
+    let y: u64 = 0u64
+    while y < h64 {
+        let yi = y.to_i64()
+        let x: u64 = 0u64
+        while x < w64 {
+            let xi = x.to_i64()
+            let found = false
+            let best_d: i64 = 0i64
+            let best_x: i64 = -1i64
+            let best_y: i64 = -1i64
+
+            let oy: i64 = -1i64
+            while oy <= 1i64 {
+                let ny = yi + oy * si
+                if ny >= 0i64 && ny < hi {
+                    let ox: i64 = -1i64
+                    while ox <= 1i64 {
+                        let nx = xi + ox * si
+                        if nx >= 0i64 && nx < wi {
+                            let noff = (ny * wi + nx) * 2i64
+                            let nu = noff.to_u64()
+                            let sx = src_xy2[nu].to_i64()
+                            let sy = src_xy2[nu + 1u64].to_i64()
+                            if sx >= 0i64 && sy >= 0i64 {
+                                let dx = sx - xi
+                                let dy = sy - yi
+                                let d = dx * dx + dy * dy
+                                if !found || d < best_d {
+                                    found = true
+                                    best_d = d
+                                    best_x = sx
+                                    best_y = sy
+                                }
+                            }
+                        }
+                        ox += 1i64
+                    }
+                }
+                oy += 1i64
+            }
+
+            let out_off = (y * w64 + x) * 2u64
+            if found {
+                dst_xy2[out_off] = best_x.to_i16()
+                dst_xy2[out_off + 1u64] = best_y.to_i16()
+                count += 1i32
+            } else {
+                dst_xy2[out_off] = -1i16
+                dst_xy2[out_off + 1u64] = -1i16
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    count
+}

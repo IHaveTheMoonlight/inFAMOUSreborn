@@ -1,0 +1,489 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case & Zero-Alloc Budget Tests for gcm_fifo_fast.blood
+// ============================================================================
+
+@overflow(wrap)
+priv fn gcm_test_write_be32(mut buf: [u8], off: u64, value: u32) {
+    buf[off] = ((value >> 24u32) & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((value >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((value >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = (value & 0xFFu32).to_u8()
+}
+
+@overflow(wrap)
+priv fn gcm_test_read_be32(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24u32) |
+    (buf[off + 1u64].to_u32() << 16u32) |
+    (buf[off + 2u64].to_u32() << 8u32) |
+    buf[off + 3u64].to_u32()
+}
+
+@overflow(wrap)
+priv fn gcm_test_emit_inc(
+    mut buf: [u8],
+    cur_in: u64,
+    method: u32,
+    args: [u32],
+) -> u64 {
+    let cur = cur_in
+    let count = args.len().to_u32()
+    gcm_test_write_be32(mut buf, cur, (count << 18u32) | (method & 0x1FFCu32))
+    let off = cur + 4u64
+    let i: u64 = 0u64
+    while i < args.len() {
+        gcm_test_write_be32(mut buf, off + i * 4u64, args[i])
+        i += 1u64
+    }
+    off + args.len() * 4u64
+}
+
+@overflow(wrap)
+priv fn gcm_test_emit_non_inc(
+    mut buf: [u8],
+    cur_in: u64,
+    method: u32,
+    args: [u32],
+) -> u64 {
+    let cur = cur_in
+    let count = args.len().to_u32()
+    gcm_test_write_be32(
+        mut buf,
+        cur,
+        0x40000000u32 | (count << 18u32) | (method & 0x1FFCu32),
+    )
+    let off = cur + 4u64
+    let i: u64 = 0u64
+    while i < args.len() {
+        gcm_test_write_be32(mut buf, off + i * 4u64, args[i])
+        i += 1u64
+    }
+    off + args.len() * 4u64
+}
+
+@overflow(wrap)
+priv fn gcm_test_fill_nops(mut buf: [u8], cur_in: u64, word_count: u64) -> u64 {
+    let cur = cur_in
+    let i: u64 = 0u64
+    while i < word_count {
+        gcm_test_write_be32(mut buf, cur + i * 4u64, 0u32)
+        i += 1u64
+    }
+    cur + word_count * 4u64
+}
+
+priv fn gcm_test_desc_off(desc1: u32) -> u64 {
+    (desc1 >> GCM_PRESCAN_OFF_SHIFT).to_u64()
+}
+
+priv fn gcm_test_desc_count(desc1: u32) -> u32 {
+    desc1 & GCM_PRESCAN_COUNT_MASK
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gcm_zero_alloc_bswap(src_be: [u8], mut dst_le: [u32], count: u64) -> i32 {
+    native_gcm_bswap_u32_batch(src_be, mut dst_le, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gcm_zero_alloc_upload(
+    src_be: [u8],
+    start_slot: u32,
+    word_count: u32,
+    mut dst_f32: [f32],
+) -> u32 {
+    native_gcm_upload_transform_consts_be(src_be, start_slot, word_count, mut dst_f32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gcm_zero_alloc_prescan(
+    fifo_be: [u8],
+    start_off: u32,
+    end_off: u32,
+    mut out_cmds: [u32],
+    max_cmds: u32,
+) -> u32 {
+    native_gcm_prescan_packets(fifo_be, start_off, end_off, mut out_cmds, max_cmds)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: BE u32 batch conversion
+// ----------------------------------------------------------------------------
+
+test "native_gcm_bswap_u32_batch exact across all vector and scalar tails" {
+    let src: [u8; 140] = [0u8; 140]
+    let i: u64 = 0u64
+    while i < 140u64 {
+        src[i] = ((i.to_u32() * 73u32 + 19u32) & 0xFFu32).to_u8()
+        i += 1u64
+    }
+
+    let counts: [u64; 16] = [
+        0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 7u64, 8u64,
+        9u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 35u64,
+    ]
+    let c: u64 = 0u64
+    while c < counts.len() {
+        let count = counts[c]
+        let dst: [u32; 35] = [0xDEADBEEFu32; 35]
+        let rc = native_gcm_bswap_u32_batch(src, mut dst, count)
+        assert rc == count.to_i32()
+        let k: u64 = 0u64
+        while k < count {
+            let off = k * 4u64
+            let expected = (src[off].to_u32() << 24u32) |
+                (src[off + 1u64].to_u32() << 16u32) |
+                (src[off + 2u64].to_u32() << 8u32) |
+                src[off + 3u64].to_u32()
+            assert dst[k] == expected
+            k += 1u64
+        }
+        // Words beyond `count` are untouched.
+        while k < 35u64 {
+            assert dst[k] == 0xDEADBEEFu32
+            k += 1u64
+        }
+        c += 1u64
+    }
+
+    // Known endianness patterns.
+    let known: [u8; 16] = [
+        0x3Fu8, 0x80u8, 0x00u8, 0x00u8,
+        0x12u8, 0x34u8, 0x56u8, 0x78u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xFFu8, 0x00u8, 0x00u8, 0x01u8,
+    ]
+    let out: [u32; 4] = [0u32; 4]
+    assert native_gcm_bswap_u32_batch(known, mut out, 4u64) == 4i32
+    assert out[0] == 0x3F800000u32
+    assert out[1] == 0x12345678u32
+    assert out[2] == 0u32
+    assert out[3] == 0xFF000001u32
+}
+
+test "native_gcm_bswap_u32_batch bounds safety" {
+    let src: [u8; 16] = [0u8; 16]
+    let dst: [u32; 4] = [0xA5A5A5A5u32; 4]
+    // Requesting more words than the source/destination holds fails cleanly.
+    assert native_gcm_bswap_u32_batch(src, mut dst, 5u64) == -1i32
+    assert dst[0] == 0xA5A5A5A5u32
+    assert dst[3] == 0xA5A5A5A5u32
+
+    let dst_small: [u32; 2] = [0x5A5A5A5Au32; 2]
+    assert native_gcm_bswap_u32_batch(src, mut dst_small, 3u64) == -1i32
+    assert dst_small[0] == 0x5A5A5A5Au32
+
+    // Trailing partial byte in the source slice does not count as a word.
+    let src_odd: [u8; 7] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    let dst_one: [u32; 1] = [0u32; 1]
+    assert native_gcm_bswap_u32_batch(src_odd, mut dst_one, 2u64) == -1i32
+    assert native_gcm_bswap_u32_batch(src_odd, mut dst_one, 1u64) == 1i32
+    assert dst_one[0] == 0x01020304u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: transform-constant BE float4 upload
+// ----------------------------------------------------------------------------
+
+test "native_gcm_upload_transform_consts_be exact bit patterns and slot return" {
+    let words: [u32; 16] = [
+        0x3F800000u32,  //  1.0
+        0x80000000u32,  // -0.0
+        0x7FC01234u32,  // NaN payload
+        0xC2F68000u32,  // -123.25
+        0x00000000u32,  // +0.0
+        0x40490FDBu32,  // pi
+        0xBF000000u32,  // -0.5
+        0x4B189680u32,  // 1e7
+        0x3E2AAAABu32,  // 1/6 approx
+        0x7F7FFFFFu32,  // FLT_MAX
+        0x00800000u32,  // FLT_MIN
+        0x00000001u32,  // subnormal
+        0xDEADBEEFu32,  // arbitrary bits
+        0x12345678u32,
+        0xCAFEBABEu32,
+        0x3F000000u32,  // 0.5
+    ]
+    let src: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        gcm_test_write_be32(mut src, i * 4u64, words[i])
+        i += 1u64
+    }
+
+    let dst: [f32; 64] = [-99.5f32; 64]
+    // start_slot = 3 -> dst index 12, 16 words (4 slots).
+    let slots = native_gcm_upload_transform_consts_be(src, 3u32, 16u32, mut dst)
+    assert slots == 4u32
+    let k: u64 = 0u64
+    while k < 16u64 {
+        assert std.f32.to_bits(dst[12u64 + k]) == words[k]
+        k += 1u64
+    }
+    // Everything outside [12..28) stays untouched.
+    let j: u64 = 0u64
+    while j < 12u64 {
+        assert std.f32.to_bits(dst[j]) == std.f32.to_bits(-99.5f32)
+        j += 1u64
+    }
+    j = 28u64
+    while j < 64u64 {
+        assert std.f32.to_bits(dst[j]) == std.f32.to_bits(-99.5f32)
+        j += 1u64
+    }
+
+    // Exercise every SIMD/scalar tail size with start_slot = 0.
+    let counts: [u32; 8] = [1u32, 3u32, 4u32, 5u32, 8u32, 9u32, 15u32, 16u32]
+    let c: u64 = 0u64
+    while c < 8u64 {
+        let count = counts[c]
+        let d: [f32; 32] = [7.25f32; 32]
+        let rc = native_gcm_upload_transform_consts_be(src, 0u32, count, mut d)
+        let expected_slots = (count + 3u32) >> 2u32
+        assert rc == expected_slots
+        let n: u64 = 0u64
+        while n < count.to_u64() {
+            assert std.f32.to_bits(d[n]) == words[n]
+            n += 1u64
+        }
+        while n < 32u64 {
+            assert std.f32.to_bits(d[n]) == std.f32.to_bits(7.25f32)
+            n += 1u64
+        }
+        c += 1u64
+    }
+}
+
+test "native_gcm_upload_transform_consts_be bounds safety" {
+    let src: [u8; 16] = [0u8; 16]
+    gcm_test_write_be32(mut src, 0u64, 0x3F800000u32)
+    gcm_test_write_be32(mut src, 4u64, 0x40000000u32)
+    gcm_test_write_be32(mut src, 8u64, 0x40400000u32)
+    gcm_test_write_be32(mut src, 12u64, 0x40800000u32)
+
+    let dst: [f32; 8] = [3.5f32; 8]
+
+    // start_slot * 4 past the end.
+    assert native_gcm_upload_transform_consts_be(src, 2u32, 4u32, mut dst) == 0u32
+    // Word count exceeds remaining destination capacity.
+    assert native_gcm_upload_transform_consts_be(src, 1u32, 5u32, mut dst) == 0u32
+    // Source slice too short for the requested word count.
+    assert native_gcm_upload_transform_consts_be(src, 0u32, 5u32, mut dst) == 0u32
+    // Zero words is a no-op.
+    assert native_gcm_upload_transform_consts_be(src, 0u32, 0u32, mut dst) == 0u32
+
+    // Nothing was written by any rejected request.
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert std.f32.to_bits(dst[i]) == std.f32.to_bits(3.5f32)
+        i += 1u64
+    }
+
+    // Exactly filling the destination succeeds.
+    let dst_full: [f32; 8] = [0.0f32; 8]
+    assert native_gcm_upload_transform_consts_be(src, 1u32, 4u32, mut dst_full) == 1u32
+    assert std.f32.to_bits(dst_full[4]) == 0x3F800000u32
+    assert std.f32.to_bits(dst_full[7]) == 0x40800000u32
+    assert std.f32.to_bits(dst_full[0]) == 0u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: FIFO packet prescan
+// ----------------------------------------------------------------------------
+
+test "native_gcm_prescan_packets skips NOPs in bulk and decodes INCR packets" {
+    let fifo: [u8; 512] = [0u8; 512]
+    // 40 NOP words -> 160 bytes.
+    let cur = gcm_test_fill_nops(mut fifo, 0u64, 40u64)
+    assert cur == 160u64
+
+    let tc_args: [u32; 8] = [
+        0x3F800000u32, 0x40000000u32, 0x40400000u32, 0x40800000u32,
+        0x40A00000u32, 0x40C00000u32, 0x40E00000u32, 0x41000000u32,
+    ]
+    let off1 = gcm_test_emit_inc(mut fifo, cur, 0x1EFCu32, tc_args)
+    assert off1 == 160u64 + 4u64 + 32u64
+
+    // Four NOP words between packets.
+    let cur2 = gcm_test_fill_nops(mut fifo, off1, 4u64)
+    let args2: [u32; 2] = [0x11223344u32, 0x55667788u32]
+    let off2 = gcm_test_emit_inc(mut fifo, cur2, 0x0A20u32, args2)
+    // Three trailing NOP words inside the slice.
+    let end = gcm_test_fill_nops(mut fifo, off2, 3u64)
+
+    let out: [u32; 8] = [0u32; 8]
+    let n = native_gcm_prescan_packets(fifo, 0u32, end.to_u32(), mut out, 8u32)
+    assert n == 2u32
+
+    // Descriptor 0: INCR 0x1EFC, payload at 164, count 8.
+    assert out[0] == 0x1EFCu32
+    assert gcm_test_desc_off(out[1]) == 164u64
+    assert gcm_test_desc_count(out[1]) == 8u32
+    let p0 = gcm_test_desc_off(out[1])
+    assert gcm_test_read_be32(fifo, p0) == tc_args[0]
+    assert gcm_test_read_be32(fifo, p0 + 28u64) == tc_args[7]
+
+    // Descriptor 1: INCR 0x0A20, payload at 216, count 2.
+    assert out[2] == 0x0A20u32
+    assert gcm_test_desc_off(out[3]) == 216u64
+    assert gcm_test_desc_count(out[3]) == 2u32
+    let p1 = gcm_test_desc_off(out[3])
+    assert gcm_test_read_be32(fifo, p1) == 0x11223344u32
+    assert gcm_test_read_be32(fifo, p1 + 4u64) == 0x55667788u32
+}
+
+test "native_gcm_prescan_packets handles NON-INCR and zero-count headers" {
+    let fifo: [u8; 128] = [0u8; 128]
+    let args0: [u32; 4] = [1u32, 2u32, 3u32, 4u32]
+    let cur = gcm_test_emit_non_inc(mut fifo, 0u64, 0x1F00u32, args0)
+    let args1: [u32; 1] = [0xCAFEBABEu32]
+    let end = gcm_test_emit_inc(mut fifo, cur, 0x0A24u32, args1)
+
+    let out: [u32; 8] = [0u32; 8]
+    let n = native_gcm_prescan_packets(fifo, 0u32, end.to_u32(), mut out, 8u32)
+    assert n == 2u32
+    assert out[0] == (0x80000000u32 | 0x1F00u32)
+    assert gcm_test_desc_off(out[1]) == 4u64
+    assert gcm_test_desc_count(out[1]) == 4u32
+    assert out[2] == 0x0A24u32
+    assert gcm_test_desc_off(out[3]) == 24u64
+    assert gcm_test_desc_count(out[3]) == 1u32
+
+    // Zero-count INCR/NON-INCR headers are consumed as no-ops.
+    let fifo2: [u8; 64] = [0u8; 64]
+    gcm_test_write_be32(mut fifo2, 0u64, 0x1EFCu32)          // count 0
+    gcm_test_write_be32(mut fifo2, 4u64, 0x40000A20u32)      // NON-INCR count 0
+    let args2: [u32; 1] = [0x99u32]
+    let end2 = gcm_test_emit_inc(mut fifo2, 8u64, 0x0A20u32, args2)
+    let out2: [u32; 4] = [0u32; 4]
+    let n2 = native_gcm_prescan_packets(fifo2, 0u32, end2.to_u32(), mut out2, 4u32)
+    assert n2 == 1u32
+    assert out2[0] == 0x0A20u32
+    assert gcm_test_desc_off(out2[1]) == 12u64
+    assert gcm_test_desc_count(out2[1]) == 1u32
+}
+
+test "native_gcm_prescan_packets stops cleanly at JUMP, CALL, RETURN and invalid headers" {
+    let args: [u32; 1] = [0x42u32]
+
+    // Each boundary word is placed after one valid packet; another packet
+    // follows the boundary and must not be reached.
+    let boundaries: [u32; 3] = [
+        0x20000100u32,  // JUMP target 0x100
+        0x00000202u32,  // CALL target 0x200 | 2
+        0x00020000u32,  // RETURN
+    ]
+    let b: u64 = 0u64
+    while b < 3u64 {
+        let fifo: [u8; 128] = [0u8; 128]
+        let cur = gcm_test_emit_inc(mut fifo, 0u64, 0x0A20u32, args)
+        gcm_test_write_be32(mut fifo, cur, boundaries[b])
+        let end = gcm_test_emit_inc(mut fifo, cur + 4u64, 0x0A24u32, args)
+        let out: [u32; 8] = [0u32; 8]
+        let n = native_gcm_prescan_packets(fifo, 0u32, end.to_u32(), mut out, 8u32)
+        assert n == 1u32
+        assert out[0] == 0x0A20u32
+        b += 1u64
+    }
+
+    // A boundary word at the very start emits nothing.
+    let fifo_start: [u8; 16] = [0u8; 16]
+    gcm_test_write_be32(mut fifo_start, 0u64, 0x00020000u32)
+    let out_start: [u32; 4] = [0u32; 4]
+    assert native_gcm_prescan_packets(fifo_start, 0u32, 16u32, mut out_start, 4u32) == 0u32
+
+    // Invalid headers: non-zero subchannel, low type bits, unsupported type 3.
+    let invalid: [u32; 3] = [
+        0x00002000u32 | 0x0A20u32,
+        0x0A21u32,
+        0x60000000u32,
+    ]
+    let iv: u64 = 0u64
+    while iv < 3u64 {
+        let fifo: [u8; 128] = [0u8; 128]
+        let cur = gcm_test_emit_inc(mut fifo, 0u64, 0x0A20u32, args)
+        gcm_test_write_be32(mut fifo, cur, invalid[iv])
+        let end = gcm_test_emit_inc(mut fifo, cur + 4u64, 0x0A24u32, args)
+        let out: [u32; 8] = [0u32; 8]
+        let n = native_gcm_prescan_packets(fifo, 0u32, end.to_u32(), mut out, 8u32)
+        assert n == 1u32
+        assert out[0] == 0x0A20u32
+        iv += 1u64
+    }
+}
+
+test "native_gcm_prescan_packets bounds, truncation and descriptor caps" {
+    let args: [u32; 2] = [0xAAu32, 0xBBu32]
+    let fifo: [u8; 64] = [0u8; 64]
+    let end = gcm_test_emit_inc(mut fifo, 0u64, 0x0A20u32, args)
+    assert end == 12u64
+
+    // Slice bounds: start >= len, end <= start, and end clamped to len.
+    let out: [u32; 8] = [0u32; 8]
+    assert native_gcm_prescan_packets(fifo, 64u32, 64u32, mut out, 8u32) == 0u32
+    assert native_gcm_prescan_packets(fifo, 8u32, 8u32, mut out, 8u32) == 0u32
+    assert native_gcm_prescan_packets(fifo, 8u32, 4u32, mut out, 8u32) == 0u32
+    assert native_gcm_prescan_packets(fifo, 0u32, 1000u32, mut out, 8u32) == 1u32
+
+    // Truncated payload inside the slice emits nothing.
+    let out_trunc: [u32; 4] = [0u32; 4]
+    assert native_gcm_prescan_packets(fifo, 0u32, 8u32, mut out_trunc, 4u32) == 0u32
+
+    // out_cmds too small (1 word cannot hold a 2-word descriptor).
+    let out_one: [u32; 1] = [0u32; 1]
+    assert native_gcm_prescan_packets(fifo, 0u32, 12u32, mut out_one, 4u32) == 0u32
+
+    // max_cmds cap stops after one descriptor.
+    let fifo2: [u8; 64] = [0u8; 64]
+    let c1 = gcm_test_emit_inc(mut fifo2, 0u64, 0x0A20u32, args)
+    let c2 = gcm_test_emit_inc(mut fifo2, c1, 0x0A24u32, args)
+    let out_cap: [u32; 8] = [0u32; 8]
+    let n_cap = native_gcm_prescan_packets(fifo2, 0u32, c2.to_u32(), mut out_cap, 1u32)
+    assert n_cap == 1u32
+    assert out_cap[0] == 0x0A20u32
+    let n_zero = native_gcm_prescan_packets(fifo2, 0u32, c2.to_u32(), mut out_cap, 0u32)
+    assert n_zero == 0u32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "gcm_fifo_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // bswap batch
+    let src_words: [u32; 8] = [
+        0x3F800000u32, 0x40000000u32, 0x40400000u32, 0x40800000u32,
+        0x40A00000u32, 0x40C00000u32, 0x40E00000u32, 0x41000000u32,
+    ]
+    let src: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        gcm_test_write_be32(mut src, i * 4u64, src_words[i])
+        i += 1u64
+    }
+    let dst_words: [u32; 8] = [0u32; 8]
+    assert gcm_zero_alloc_bswap(src, mut dst_words, 8u64) == 8i32
+    assert dst_words[0] == 0x3F800000u32
+    assert dst_words[7] == 0x41000000u32
+
+    // transform constant upload
+    let dst_f: [f32; 32] = [0.0f32; 32]
+    assert gcm_zero_alloc_upload(src, 2u32, 8u32, mut dst_f) == 2u32
+    assert std.f32.to_bits(dst_f[8]) == 0x3F800000u32
+    assert std.f32.to_bits(dst_f[15]) == 0x41000000u32
+
+    // FIFO prescan with NOPs, INCR and NON-INCR packets.
+    let fifo: [u8; 256] = [0u8; 256]
+    let cur = gcm_test_fill_nops(mut fifo, 0u64, 20u64)
+    let args: [u32; 4] = [1u32, 2u32, 3u32, 4u32]
+    let cur2 = gcm_test_emit_inc(mut fifo, cur, 0x1EFCu32, args)
+    let cur3 = gcm_test_emit_non_inc(mut fifo, cur2, 0x0A20u32, args)
+    let out: [u32; 8] = [0u32; 8]
+    let n = gcm_zero_alloc_prescan(fifo, 0u32, cur3.to_u32(), mut out, 4u32)
+    assert n == 2u32
+    assert out[0] == 0x1EFCu32
+    assert out[2] == (0x80000000u32 | 0x0A20u32)
+    assert gcm_test_desc_count(out[1]) == 4u32
+    assert gcm_test_desc_off(out[3]) == cur2 + 4u64
+}

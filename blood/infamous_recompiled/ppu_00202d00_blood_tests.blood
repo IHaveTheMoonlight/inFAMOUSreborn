@@ -1,0 +1,791 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Tests for ppu_00202d00_blood.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn z00202_scan(
+    vm: [u8],
+    obj_ea: u32,
+    mut matched: [u32],
+) -> (bool, u32, u32) {
+    native_ppu_00202d00_scan(vm, obj_ea, mut matched)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn z00202_update(
+    mut vm: [u8],
+    obj_ea: u32,
+    call_output: [u8],
+) -> (i32, u32) {
+    native_ppu_00202d98_update(mut vm, obj_ea, call_output)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn z00202_dispatch(
+    mut vm: [u8],
+    dst_ea: u32,
+    src_desc_ea: u32,
+    obj_ea: u32,
+    call_result_ea: u32,
+) -> (i32, u32, u32, i32) {
+    native_ppu_002039a0_dispatch(
+        mut vm, dst_ea, src_desc_ea, obj_ea, call_result_ea,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Shared guest-memory test helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn t00202_put32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn t00202_put64(mut vm: [u8], ea: u32, value: u64) {
+    std.bytes.store_u64_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn t00202_get32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn t00202_fill(mut vm: [u8], value: u8) {
+    let i: u64 = 0u64
+    while i < vm.len() {
+        vm[i] = value
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn t00202_fill_range(mut vm: [u8], start: u32, count: u32, value: u8) {
+    let i: u32 = 0u32
+    while i < count {
+        vm[(start + i).to_u64()] = value
+        i += 1u32
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn t00202_put_pattern(mut vm: [u8], start: u32, count: u32, seed: u32) {
+    let i: u32 = 0u32
+    while i < count {
+        let b = ((seed + i * 7u32 + 0x11u32) & 0xFFu32).to_u8()
+        vm[(start + i).to_u64()] = b
+        i += 1u32
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn t00202_expect_pattern(vm: [u8], start: u32, count: u32, seed: u32) {
+    let i: u32 = 0u32
+    while i < count {
+        let b = ((seed + i * 7u32 + 0x11u32) & 0xFFu32).to_u8()
+        assert vm[(start + i).to_u64()] == b
+        i += 1u32
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn t00202_expect_byte_range(
+    vm: [u8],
+    start: u32,
+    count: u32,
+    expected: u8,
+) {
+    let i: u32 = 0u32
+    while i < count {
+        assert vm[(start + i).to_u64()] == expected
+        i += 1u32
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn t00202_expect_same(
+    vm: [u8],
+    dst_start: u32,
+    src_start: u32,
+    count: u32,
+) {
+    let i: u32 = 0u32
+    while i < count {
+        assert vm[(dst_start + i).to_u64()] == vm[(src_start + i).to_u64()]
+        i += 1u32
+    }
+}
+
+@overflow(wrap)
+priv fn t00202_setup_00202d98(
+    mut vm: [u8],
+    obj: u32,
+    ptr_a: u32,
+    ptr_b: u32,
+    ptr_c: u32,
+    compare_val: u32,
+    r29: u32,
+    base_off: u32,
+    raw64: u64,
+    post_flag: u32,
+) {
+    t00202_put32(mut vm, obj + 0x90u32, post_flag)
+    t00202_put32(mut vm, obj + 0x9Cu32, ptr_a)
+    t00202_put32(mut vm, obj + 0xA0u32, ptr_b)
+    t00202_put32(mut vm, obj + 0xA4u32, compare_val)
+    t00202_put32(mut vm, ptr_a + 0x14u32, ptr_c)
+    t00202_put32(mut vm, ptr_c + 0xF0u32, r29)
+    t00202_put32(mut vm, ptr_c + 0xF8u32, base_off)
+    t00202_put64(mut vm, ptr_b + 0x60u32, raw64)
+}
+
+@overflow(wrap)
+priv fn t00202_setup_002039a0(
+    mut vm: [u8],
+    src_desc_ea: u32,
+    obj_ea: u32,
+    call_result_ea: u32,
+    ptr_a: u32,
+    ptr_b: u32,
+    code_ea: u32,
+    toc_ea: u32,
+    raw64: u64,
+    count: u32,
+    base_off: u32,
+) {
+    t00202_put32(mut vm, obj_ea, ptr_a)
+    t00202_put32(mut vm, ptr_a + 8u32, ptr_b)
+    t00202_put32(mut vm, ptr_b, code_ea)
+    t00202_put32(mut vm, ptr_b + 4u32, toc_ea)
+    t00202_put64(mut vm, src_desc_ea + 0x60u32, raw64)
+    t00202_put32(mut vm, call_result_ea + 4u32, count)
+    t00202_put32(mut vm, obj_ea + 0xF8u32, base_off)
+}
+
+// ----------------------------------------------------------------------------
+// 1. func_00202D00 scan tests
+// ----------------------------------------------------------------------------
+
+test "ppu_00202d00 scan selects zero-flag entries in order" {
+    let vm: [u8; 0x1000] = [0u8; 0x1000]
+    t00202_fill(mut vm, 0xA5u8)
+
+    let obj: u32 = 0x40u32
+    let base: u32 = 0x200u32
+    t00202_put32(mut vm, obj + 0x18u32, base)
+    t00202_put32(mut vm, obj + 0x1Cu32, 5u32)
+
+    // Entry flags at base + i*0xC0 + 0xAC.
+    vm[(base + 0xACu32).to_u64()] = 0u8
+    vm[(base + 0xC0u32 + 0xACu32).to_u64()] = 1u8
+    vm[(base + 0x180u32 + 0xACu32).to_u64()] = 0u8
+    vm[(base + 0x240u32 + 0xACu32).to_u64()] = 0x80u8
+    vm[(base + 0x300u32 + 0xACu32).to_u64()] = 0u8
+
+    // Sentinels next to the checked byte and outside the entries.
+    vm[(base + 0xABu32).to_u64()] = 0x5Au8
+    vm[(base + 0xADu32).to_u64()] = 0x5Bu8
+
+    let out: [u32; 8] = [0u32; 8]
+    let (ok, scanned, matched) = z00202_scan(vm, obj, mut out)
+    assert ok
+    assert scanned == 5u32
+    assert matched == 3u32
+    assert out[0] == base
+    assert out[1] == base + 0x180u32
+    assert out[2] == base + 0x300u32
+    assert out[3] == 0u32
+    assert vm[(base + 0xABu32).to_u64()] == 0x5Au8
+    assert vm[(base + 0xADu32).to_u64()] == 0x5Bu8
+    assert vm[0u64] == 0xA5u8
+}
+
+test "ppu_00202d00 scan handles nonpositive count and unaligned base" {
+    let vm: [u8; 0x400] = [0u8; 0x400]
+    t00202_fill(mut vm, 0x5Au8)
+
+    let obj: u32 = 0x10u32
+    let out: [u32; 4] = [0u32; 4]
+
+    // count == 0 with an invalid base must short-circuit without reading base.
+    t00202_put32(mut vm, obj + 0x18u32, 0xFFFFFF00u32)
+    t00202_put32(mut vm, obj + 0x1Cu32, 0u32)
+    let (ok0, s0, m0) = z00202_scan(vm, obj, mut out)
+    assert ok0 && s0 == 0u32 && m0 == 0u32
+    assert out[0] == 0u32
+
+    // Negative signed counts: -1 and INT_MIN.
+    t00202_put32(mut vm, obj + 0x1Cu32, 0xFFFFFFFFu32)
+    let (ok1, s1, m1) = z00202_scan(vm, obj, mut out)
+    assert ok1 && s1 == 0u32 && m1 == 0u32
+    t00202_put32(mut vm, obj + 0x1Cu32, 0x80000000u32)
+    let (ok2, s2, m2) = z00202_scan(vm, obj, mut out)
+    assert ok2 && s2 == 0u32 && m2 == 0u32
+
+    // Unaligned base: second entry flag is nonzero.
+    let base: u32 = 0x101u32
+    t00202_put32(mut vm, obj + 0x18u32, base)
+    t00202_put32(mut vm, obj + 0x1Cu32, 2u32)
+    vm[(base + 0xACu32).to_u64()] = 0u8
+    vm[(base + 0xC0u32 + 0xACu32).to_u64()] = 0xFFu8
+
+    let out2: [u32; 4] = [0u32; 4]
+    let (ok3, s3, m3) = z00202_scan(vm, obj, mut out2)
+    assert ok3 && s3 == 2u32 && m3 == 1u32
+    assert out2[0] == base
+    assert out2[1] == 0u32
+}
+
+test "ppu_00202d00 scan wraps entry address and enforces bounds" {
+    let vm: [u8; 0x200] = [0u8; 0x200]
+    t00202_fill(mut vm, 0x77u8)
+
+    let obj: u32 = 0x10u32
+    // base = 0xFFFFFFF0; entry + 0xAC wraps to 0x9C.
+    let base: u32 = 0xFFFFFFF0u32
+    t00202_put32(mut vm, obj + 0x18u32, base)
+    t00202_put32(mut vm, obj + 0x1Cu32, 1u32)
+    vm[0x9Cu64] = 0u8
+
+    let out: [u32; 2] = [0u32; 2]
+    let (ok, scanned, matched) = z00202_scan(vm, obj, mut out)
+    assert ok
+    assert scanned == 1u32
+    assert matched == 1u32
+    assert out[0] == base
+
+    // Same wrapped address with nonzero flag: scanned but no match.
+    vm[0x9Cu64] = 1u8
+    let out2: [u32; 2] = [0u32; 2]
+    let (ok2, s2, m2) = z00202_scan(vm, obj, mut out2)
+    assert ok2 && s2 == 1u32 && m2 == 0u32
+    assert out2[0] == 0u32
+
+    // Header OOB: obj + 0x1C + 4 > vm.len().
+    let (ok3, _, _) = z00202_scan(vm, 0x1ECu32, mut out2)
+    assert !ok3
+
+    // Entry flag OOB: base near the end of vm (0x160 + 0xAC > 0x200).
+    t00202_put32(mut vm, obj + 0x18u32, 0x160u32)
+    t00202_put32(mut vm, obj + 0x1Cu32, 1u32)
+    let (ok4, _, _) = z00202_scan(vm, obj, mut out2)
+    assert !ok4
+
+    // Output capacity: two matches but one output slot.
+    let out_one: [u32; 1] = [0u32; 1]
+    t00202_put32(mut vm, obj + 0x18u32, 0x40u32)
+    t00202_put32(mut vm, obj + 0x1Cu32, 2u32)
+    vm[(0x40u32 + 0xACu32).to_u64()] = 0u8
+    vm[(0x40u32 + 0xC0u32 + 0xACu32).to_u64()] = 0u8
+    let (ok5, _, _) = z00202_scan(vm, obj, mut out_one)
+    assert !ok5
+    assert out_one[0] == 0x40u32
+
+    // Zero-length output buffer on a matching entry fails safely.
+    let out_zero: [u32; 0] = []
+    let (ok6, _, _) = z00202_scan(vm, obj, mut out_zero)
+    assert !ok6
+}
+
+// ----------------------------------------------------------------------------
+// 2. func_00202D98 update tests
+// ----------------------------------------------------------------------------
+
+test "ppu_00202d98 update copies aligned vectors and call output" {
+    let vm: [u8; 0x1000] = [0u8; 0x1000]
+    t00202_fill(mut vm, 0xAAu8)
+
+    let obj: u32 = 0x100u32
+    let ptr_a: u32 = 0x300u32
+    let ptr_b: u32 = 0x340u32
+    let ptr_c: u32 = 0x400u32
+    // low32 = 0x00400000 -> sraw22 = 1 -> index = (1 + 1) << 6 = 0x80.
+    // base_off = 0x800 -> src_ea = 0x880 (aligned).
+    let raw64: u64 = 0x11223344_00400000u64
+    t00202_setup_00202d98(
+        mut vm, obj, ptr_a, ptr_b, ptr_c,
+        0x1111u32, 0x2222u32, 0x800u32, raw64, 0u32,
+    )
+    t00202_put_pattern(mut vm, 0x880u32, 64u32, 0x20u32)
+    t00202_put_pattern(mut vm, 0x340u32, 16u32, 0x90u32)
+
+    let call_out: [u8; 16] = [0u8; 16]
+    t00202_put_pattern(mut call_out, 0u32, 16u32, 0x55u32)
+
+    let (status, tail_arg) = z00202_update(mut vm, obj, call_out)
+    assert status == PPU_00202D98_UPDATED
+    assert tail_arg == 0u32
+    assert t00202_get32(vm, obj + 0xA4u32) == 0x2222u32
+    // Four aligned chunks copied into obj+0x40 (aligned to 0x140..0x180).
+    t00202_expect_pattern(vm, 0x140u32, 64u32, 0x20u32)
+    t00202_expect_same(vm, 0x140u32, 0x880u32, 64u32)
+    // Call output copied into aligned(obj+0x80) == 0x180..0x190.
+    t00202_expect_pattern(vm, 0x180u32, 16u32, 0x55u32)
+    // Surrounding bytes and untouched B vector region remain intact.
+    assert vm[0x13Fu64] == 0xAAu8
+    assert vm[0x190u64] == 0u8
+    t00202_expect_pattern(vm, 0x340u32, 16u32, 0x90u32)
+    t00202_expect_pattern(vm, 0x880u32, 64u32, 0x20u32)
+}
+
+test "ppu_00202d98 update early-skips without touching invalid main fields" {
+    let vm: [u8; 0x400] = [0u8; 0x400]
+    t00202_fill(mut vm, 0x3Cu8)
+
+    let obj: u32 = 0x100u32
+    let ptr_a: u32 = 0x180u32
+    let ptr_c: u32 = 0x1C0u32
+    t00202_put32(mut vm, obj + 0x9Cu32, ptr_a)
+    t00202_put32(mut vm, obj + 0xA4u32, 0x55AA55AAu32)
+    t00202_put32(mut vm, ptr_a + 0x14u32, ptr_c)
+    t00202_put32(mut vm, ptr_c + 0xF0u32, 0x55AA55AAu32)
+
+    // Deliberately invalid main-path fields: the early branch must not read them.
+    t00202_put32(mut vm, obj + 0xA0u32, 0xFFFFFF00u32)
+    t00202_put32(mut vm, ptr_c + 0xF8u32, 0xFFFFFF00u32)
+    t00202_put32(mut vm, obj + 0x90u32, 0xDEADBEEFu32)
+
+    let empty: [u8; 0] = []
+    let (status, tail_arg) = z00202_update(mut vm, obj, empty)
+    assert status == PPU_00202D98_NOOP
+    assert tail_arg == 0u32
+    assert t00202_get32(vm, obj + 0xA4u32) == 0x55AA55AAu32
+    assert t00202_get32(vm, obj + 0x90u32) == 0xDEADBEEFu32
+    assert t00202_get32(vm, obj + 0xA0u32) == 0xFFFFFF00u32
+    t00202_expect_byte_range(vm, 0x140u32, 64u32, 0x3Cu8)
+    t00202_expect_byte_range(vm, 0x180u32, 16u32, 0x3Cu8)
+}
+
+test "ppu_00202d98 update tail-calls on nonzero post flag" {
+    let vm: [u8; 0x1000] = [0u8; 0x1000]
+    t00202_fill(mut vm, 0x66u8)
+
+    let obj: u32 = 0x100u32
+    let raw64: u64 = 0x00000000_00200000u64 // sraw 0 -> index 0x40
+    t00202_setup_00202d98(
+        mut vm, obj, 0x300u32, 0x340u32, 0x400u32,
+        0x1111u32, 0x2222u32, 0x800u32, raw64, 0x00000042u32,
+    )
+    t00202_put_pattern(mut vm, 0x840u32, 64u32, 0x31u32)
+
+    let call_out: [u8; 16] = [0u8; 16]
+    t00202_put_pattern(mut call_out, 0u32, 16u32, 0x77u32)
+
+    let (status, tail_arg) = z00202_update(mut vm, obj, call_out)
+    assert status == PPU_00202D98_TAIL_CALL
+    assert tail_arg == 0x00000042u32
+    assert t00202_get32(vm, obj + 0xA4u32) == 0x2222u32
+    t00202_expect_pattern(vm, 0x140u32, 64u32, 0x31u32)
+    t00202_expect_pattern(vm, 0x180u32, 16u32, 0x77u32)
+
+    // High-bit-set flag is still nonzero -> tail call with the exact value.
+    t00202_put32(mut vm, obj + 0xA4u32, 0x1111u32)
+    t00202_put32(mut vm, obj + 0x90u32, 0xFFFFFFFFu32)
+    let (status2, tail_arg2) = z00202_update(mut vm, obj, call_out)
+    assert status2 == PPU_00202D98_TAIL_CALL
+    assert tail_arg2 == 0xFFFFFFFFu32
+}
+
+test "ppu_00202d98 update handles sraw index wrap and unaligned bases" {
+    let vm: [u8; 0x1000] = [0u8; 0x1000]
+    t00202_fill(mut vm, 0x99u8)
+
+    let obj: u32 = 0x103u32 // unaligned by 3 bytes
+    // low32 = 0x80000000 -> sraw22 = -512; +1 = -511 -> index 0xFFFF8040.
+    // base_off = 0x7FC0 -> src_ea wraps to 0x00000000.
+    let raw64: u64 = 0xCAFEBABE_80000000u64
+    t00202_setup_00202d98(
+        mut vm, obj, 0x300u32, 0x340u32, 0x400u32,
+        0x10u32, 0x20u32, 0x00007FC0u32, raw64, 0u32,
+    )
+    t00202_put_pattern(mut vm, 0x0000u32, 64u32, 0x44u32)
+
+    let call_out: [u8; 16] = [0u8; 16]
+    t00202_put_pattern(mut call_out, 0u32, 16u32, 0x23u32)
+
+    // dest aligned = (0x103 + 0x40) & ~0xF = 0x140; out aligned = 0x180.
+    let (status, tail_arg) = z00202_update(mut vm, obj, call_out)
+    assert status == PPU_00202D98_UPDATED
+    assert tail_arg == 0u32
+    assert t00202_get32(vm, obj + 0xA4u32) == 0x20u32
+    t00202_expect_pattern(vm, 0x140u32, 64u32, 0x44u32)
+    t00202_expect_pattern(vm, 0x180u32, 16u32, 0x23u32)
+    assert vm[0x13Fu64] == 0x99u8
+    assert vm[0x190u64] == 0x99u8
+    assert t00202_get32(vm, obj + 0x9Cu32) == 0x300u32
+    assert t00202_get32(vm, obj + 0xA0u32) == 0x340u32
+}
+
+test "ppu_00202d98 update rejects OOB ranges without partial writes" {
+    let call_out: [u8; 16] = [0u8; 16]
+    let tiny: [u8; 0x20] = [0u8; 0x20]
+    let (st_tiny, ta_tiny) = z00202_update(mut tiny, 0x10u32, call_out)
+    assert st_tiny == PPU_00202D98_OOB
+    assert ta_tiny == 0u32
+
+    let vm: [u8; 0x400] = [0u8; 0x400]
+    let obj: u32 = 0x40u32
+    let ptr_a: u32 = 0x100u32
+    let ptr_b: u32 = 0x140u32
+    let ptr_c: u32 = 0x180u32
+
+    // Case 1: ptr_a + 0x14 OOB.
+    t00202_fill(mut vm, 0x88u8)
+    t00202_setup_00202d98(
+        mut vm, obj, ptr_a, ptr_b, ptr_c,
+        1u32, 2u32, 0x280u32, 0x00200000u64, 0u32,
+    )
+    t00202_put32(mut vm, obj + 0x9Cu32, 0x3F8u32)
+    let (st1, _) = z00202_update(mut vm, obj, call_out)
+    assert st1 == PPU_00202D98_OOB
+    assert t00202_get32(vm, obj + 0xA4u32) == 1u32
+    t00202_expect_byte_range(vm, 0x80u32, 64u32, 0x88u8)
+
+    // Case 2: ptr_c + 0xF0 OOB.
+    t00202_fill(mut vm, 0x88u8)
+    t00202_setup_00202d98(
+        mut vm, obj, ptr_a, ptr_b, ptr_c,
+        1u32, 2u32, 0x280u32, 0x00200000u64, 0u32,
+    )
+    t00202_put32(mut vm, ptr_a + 0x14u32, 0x3F0u32)
+    let (st2, _) = z00202_update(mut vm, obj, call_out)
+    assert st2 == PPU_00202D98_OOB
+    assert t00202_get32(vm, obj + 0xA4u32) == 1u32
+
+    // Case 3: ptr_b + 0x60 (8-byte load) OOB.
+    t00202_fill(mut vm, 0x88u8)
+    t00202_setup_00202d98(
+        mut vm, obj, ptr_a, ptr_b, ptr_c,
+        1u32, 2u32, 0x280u32, 0x00200000u64, 0u32,
+    )
+    t00202_put32(mut vm, obj + 0xA0u32, 0x3A0u32)
+    let (st3, _) = z00202_update(mut vm, obj, call_out)
+    assert st3 == PPU_00202D98_OOB
+    assert t00202_get32(vm, obj + 0xA4u32) == 1u32
+
+    // Case 4: source copy range OOB (base_off pushes src past vm.len()).
+    t00202_fill(mut vm, 0x88u8)
+    t00202_setup_00202d98(
+        mut vm, obj, ptr_a, ptr_b, ptr_c,
+        1u32, 2u32, 0x3C0u32, 0x00200000u64, 0u32,
+    )
+    let (st4, _) = z00202_update(mut vm, obj, call_out)
+    assert st4 == PPU_00202D98_OOB
+    assert t00202_get32(vm, obj + 0xA4u32) == 1u32
+    t00202_expect_byte_range(vm, 0x80u32, 64u32, 0x88u8)
+    t00202_expect_byte_range(vm, 0xC0u32, 16u32, 0x88u8)
+
+    // Case 5: call_output shorter than 16 bytes.
+    let short_out: [u8; 15] = [0u8; 15]
+    t00202_fill(mut vm, 0x88u8)
+    t00202_setup_00202d98(
+        mut vm, obj, ptr_a, ptr_b, ptr_c,
+        1u32, 2u32, 0x280u32, 0x00200000u64, 0u32,
+    )
+    let (st5, _) = z00202_update(mut vm, obj, short_out)
+    assert st5 == PPU_00202D98_OOB
+    assert t00202_get32(vm, obj + 0xA4u32) == 1u32
+    t00202_expect_byte_range(vm, 0x80u32, 64u32, 0x88u8)
+    t00202_expect_byte_range(vm, 0xC0u32, 16u32, 0x88u8)
+
+    // Case 6: wrapped obj pointer keeps header fields in bounds but puts the
+    // aligned destination vector range out of bounds.
+    t00202_fill(mut vm, 0x88u8)
+    let wrapped_obj: u32 = 0xFFFFFF80u32
+    t00202_setup_00202d98(
+        mut vm, wrapped_obj, ptr_a, ptr_b, ptr_c,
+        1u32, 2u32, 0x280u32, 0x00200000u64, 0u32,
+    )
+    let (st6, _) = z00202_update(mut vm, wrapped_obj, call_out)
+    assert st6 == PPU_00202D98_OOB
+    let wrapped_a4 = wrapped_obj.wrapping_add(0xA4u32)
+    assert t00202_get32(vm, wrapped_a4) == 1u32
+    t00202_expect_byte_range(vm, 0x80u32, 64u32, 0x88u8)
+}
+
+// ----------------------------------------------------------------------------
+// 3. func_002039A0 dispatch tests
+// ----------------------------------------------------------------------------
+
+test "ppu_00202 cluster 002039a0 dispatch resolves OPD and copies aligned vectors" {
+    let vm: [u8; 0x1000] = [0u8; 0x1000]
+    t00202_fill(mut vm, 0xCCu8)
+
+    let dst: u32 = 0x200u32
+    let src_desc: u32 = 0x20u32
+    let obj: u32 = 0x100u32
+    let call_result: u32 = 0x180u32
+    let ptr_a: u32 = 0x300u32
+    let ptr_b: u32 = 0x340u32
+    let code_ea: u32 = 0xC0DE1234u32
+    let toc_ea: u32 = 0x0078BFC0u32
+    // low32 = 0x00400000 -> sraw22 = 1 -> index = 0x80.
+    // base_off = 0x380 -> src_ea = 0x400 (aligned).
+    let raw64: u64 = 0x11223344_00400000u64
+    t00202_setup_002039a0(
+        mut vm, src_desc, obj, call_result, ptr_a, ptr_b,
+        code_ea, toc_ea, raw64, 4u32, 0x380u32,
+    )
+    t00202_put_pattern(mut vm, 0x400u32, 64u32, 0x61u32)
+
+    let (status, code, toc, sraw_value) = z00202_dispatch(
+        mut vm, dst, src_desc, obj, call_result,
+    )
+    assert status == PPU_002039A0_COPIED
+    assert code == code_ea
+    assert toc == toc_ea
+    assert sraw_value == 1i32
+    t00202_expect_pattern(vm, 0x200u32, 64u32, 0x61u32)
+    t00202_expect_same(vm, 0x200u32, 0x400u32, 64u32)
+    assert vm[0x1FFu64] == 0xCCu8
+    assert vm[0x240u64] == 0xCCu8
+    // Source and metadata remain unchanged.
+    t00202_expect_pattern(vm, 0x400u32, 64u32, 0x61u32)
+    assert t00202_get32(vm, obj + 0xF8u32) == 0x380u32
+    assert t00202_get32(vm, call_result + 4u32) == 4u32
+}
+
+test "ppu_00202 cluster 002039a0 dispatch branches on signed count bounds" {
+    let vm: [u8; 0x1000] = [0u8; 0x1000]
+    t00202_fill(mut vm, 0xCCu8)
+
+    let dst: u32 = 0x200u32
+    let src_desc: u32 = 0x20u32
+    let obj: u32 = 0x100u32
+    let call_result: u32 = 0x180u32
+    let ptr_a: u32 = 0x300u32
+    let ptr_b: u32 = 0x340u32
+    let code_ea: u32 = 0xDEADBEEFu32
+    let toc_ea: u32 = 0x12345678u32
+    let raw64: u64 = 0x00000000_00400000u64
+    t00202_setup_002039a0(
+        mut vm, src_desc, obj, call_result, ptr_a, ptr_b,
+        code_ea, toc_ea, raw64, 4u32, 0x380u32,
+    )
+    t00202_put_pattern(mut vm, 0x400u32, 64u32, 0x61u32)
+
+    let counts: [u32; 7] = [
+        0u32, 3u32, 4u32, 0x68u32, 0x69u32, 0xFFFFFFFFu32, 0x80000000u32,
+    ]
+    for i in 0u64..7u64 {
+        let count = counts[i]
+        t00202_fill_range(mut vm, dst, 64u32, 0xCCu8)
+        t00202_put32(mut vm, call_result + 4u32, count)
+        let (status, code, toc, sraw_value) = z00202_dispatch(
+            mut vm, dst, src_desc, obj, call_result,
+        )
+        assert code == code_ea
+        assert toc == toc_ea
+        assert sraw_value == 1i32
+        let should_copy = count.to_i32() > 3i32 && count.to_i32() <= 0x68i32
+        if should_copy {
+            assert status == PPU_002039A0_COPIED
+            t00202_expect_pattern(vm, dst, 64u32, 0x61u32)
+        } else {
+            assert status == PPU_002039A0_FALLBACK
+            t00202_expect_byte_range(vm, dst, 64u32, 0xCCu8)
+        }
+    }
+}
+
+test "ppu_00202 cluster 002039a0 dispatch handles negative sraw wrap and unaligned dst" {
+    let vm: [u8; 0x800] = [0u8; 0x800]
+    t00202_fill(mut vm, 0xDDu8)
+
+    let dst: u32 = 0x243u32 // unaligned by 3 bytes
+    let src_desc: u32 = 0x60u32
+    let obj: u32 = 0x100u32
+    let call_result: u32 = 0x180u32
+    let ptr_a: u32 = 0x300u32
+    let ptr_b: u32 = 0x340u32
+    // low32 = 0x80000000 -> sraw22 = -512 -> index 0xFFFF8040.
+    // base_off = 0x00007FC0 -> src_ea wraps to 0x00000000.
+    let raw64: u64 = 0xCAFEBABE_80000000u64
+    t00202_setup_002039a0(
+        mut vm, src_desc, obj, call_result, ptr_a, ptr_b,
+        0x11112222u32, 0x33334444u32, raw64, 0x68u32, 0x00007FC0u32,
+    )
+    t00202_put_pattern(mut vm, 0x0000u32, 64u32, 0x73u32)
+
+    let (status, code, toc, sraw_value) = z00202_dispatch(
+        mut vm, dst, src_desc, obj, call_result,
+    )
+    assert status == PPU_002039A0_COPIED
+    assert code == 0x11112222u32
+    assert toc == 0x33334444u32
+    assert sraw_value == -512i32
+    // dest aligned = 0x243 & ~0xF = 0x240..0x280.
+    t00202_expect_pattern(vm, 0x240u32, 64u32, 0x73u32)
+    assert vm[0x23Fu64] == 0xDDu8
+    assert vm[0x280u64] == 0xDDu8
+}
+
+test "ppu_00202 cluster 002039a0 dispatch rejects OOB ranges without partial writes" {
+    let vm: [u8; 0x400] = [0u8; 0x400]
+    let dst: u32 = 0x200u32
+    let src_desc: u32 = 0x20u32
+    let obj: u32 = 0x100u32
+    let call_result: u32 = 0x180u32
+    let ptr_a: u32 = 0x300u32
+    let ptr_b: u32 = 0x340u32
+    let code_ea: u32 = 0x00010203u32
+    let toc_ea: u32 = 0x0078BFC0u32
+    let raw64: u64 = 0x00000000_00200000u64 // sraw 0 -> index 0x40
+    t00202_setup_002039a0(
+        mut vm, src_desc, obj, call_result, ptr_a, ptr_b,
+        code_ea, toc_ea, raw64, 4u32, 0x280u32,
+    )
+    t00202_put_pattern(mut vm, 0x2C0u32, 64u32, 0x52u32)
+
+    // Baseline copy succeeds: src = 0x280 + 0x40 = 0x2C0.
+    let (st_ok, code_ok, toc_ok, sraw_ok) = z00202_dispatch(
+        mut vm, dst, src_desc, obj, call_result,
+    )
+    assert st_ok == PPU_002039A0_COPIED
+    assert code_ok == code_ea && toc_ok == toc_ea && sraw_ok == 0i32
+    t00202_expect_pattern(vm, dst, 64u32, 0x52u32)
+
+    // 1. obj header OOB.
+    t00202_fill_range(mut vm, dst, 64u32, 0xCCu8)
+    let (st1, _, _, _) = z00202_dispatch(
+        mut vm, dst, src_desc, 0x3FEu32, call_result,
+    )
+    assert st1 == PPU_002039A0_OOB
+    t00202_expect_byte_range(vm, dst, 64u32, 0xCCu8)
+
+    // 2. ptr_a + 8 OOB.
+    t00202_put32(mut vm, obj, 0x3FCu32)
+    let (st2, _, _, _) = z00202_dispatch(
+        mut vm, dst, src_desc, obj, call_result,
+    )
+    assert st2 == PPU_002039A0_OOB
+    t00202_expect_byte_range(vm, dst, 64u32, 0xCCu8)
+    t00202_put32(mut vm, obj, ptr_a)
+
+    // 3. descriptor ptr_b (8 bytes) OOB.
+    t00202_put32(mut vm, ptr_a + 8u32, 0x3FCu32)
+    let (st3, _, _, _) = z00202_dispatch(
+        mut vm, dst, src_desc, obj, call_result,
+    )
+    assert st3 == PPU_002039A0_OOB
+    t00202_expect_byte_range(vm, dst, 64u32, 0xCCu8)
+    t00202_put32(mut vm, ptr_a + 8u32, ptr_b)
+
+    // 4. src_desc + 0x60 (8-byte load) OOB.
+    let (st4, _, _, _) = z00202_dispatch(
+        mut vm, dst, 0x3A0u32, obj, call_result,
+    )
+    assert st4 == PPU_002039A0_OOB
+    t00202_expect_byte_range(vm, dst, 64u32, 0xCCu8)
+
+    // 5. call_result + 4 OOB.
+    let (st5, _, _, _) = z00202_dispatch(
+        mut vm, dst, src_desc, obj, 0x3FCu32,
+    )
+    assert st5 == PPU_002039A0_OOB
+    t00202_expect_byte_range(vm, dst, 64u32, 0xCCu8)
+
+    // 6. obj + 0xF8 OOB on the copy path (after descriptor resolution).
+    let obj_high: u32 = 0x380u32
+    t00202_put32(mut vm, obj_high, ptr_a)
+    let (st6, code6, toc6, sraw6) = z00202_dispatch(
+        mut vm, dst, src_desc, obj_high, call_result,
+    )
+    assert st6 == PPU_002039A0_OOB
+    assert code6 == code_ea && toc6 == toc_ea && sraw6 == 0i32
+    t00202_expect_byte_range(vm, dst, 64u32, 0xCCu8)
+
+    // 7. source copy range OOB (base_off pushes src past vm.len()).
+    t00202_put32(mut vm, obj + 0xF8u32, 0x3E0u32)
+    let (st7, code7, toc7, sraw7) = z00202_dispatch(
+        mut vm, dst, src_desc, obj, call_result,
+    )
+    assert st7 == PPU_002039A0_OOB
+    assert code7 == code_ea && toc7 == toc_ea && sraw7 == 0i32
+    t00202_expect_byte_range(vm, dst, 64u32, 0xCCu8)
+
+    // 8. destination copy range OOB: preflight rejects all four chunks before
+    // writing the first three in-bounds chunks.
+    t00202_put32(mut vm, obj + 0xF8u32, 0x280u32)
+    let (st8, _, _, _) = z00202_dispatch(
+        mut vm, 0x3D0u32, src_desc, obj, call_result,
+    )
+    assert st8 == PPU_002039A0_OOB
+    t00202_expect_byte_range(vm, 0x3D0u32, 0x30u32, 0u8)
+}
+
+// ----------------------------------------------------------------------------
+// 4. Zero heap allocation budget
+// ----------------------------------------------------------------------------
+
+test "ppu_00202 cluster kernels stay within zero-allocation budget" {
+    let vm: [u8; 0x1000] = [0u8; 0x1000]
+    t00202_fill(mut vm, 0u8)
+
+    // 00202D00 scan.
+    let obj0: u32 = 0x40u32
+    t00202_put32(mut vm, obj0 + 0x18u32, 0x200u32)
+    t00202_put32(mut vm, obj0 + 0x1Cu32, 2u32)
+    vm[(0x200u32 + 0xACu32).to_u64()] = 0u8
+    vm[(0x200u32 + 0xC0u32 + 0xACu32).to_u64()] = 0u8
+    let out: [u32; 4] = [0u32; 4]
+    let (ok, scanned, matched) = z00202_scan(vm, obj0, mut out)
+    assert ok && scanned == 2u32 && matched == 2u32
+    assert out[0] == 0x200u32
+    assert out[1] == 0x200u32 + 0xC0u32
+
+    // 00202D98 update.
+    let obj1: u32 = 0x100u32
+    t00202_setup_00202d98(
+        mut vm, obj1, 0x300u32, 0x340u32, 0x400u32,
+        1u32, 2u32, 0x600u32, 0x00200000u64, 0u32,
+    )
+    let call_out: [u8; 16] = [0u8; 16]
+    let (st1, ta1) = z00202_update(mut vm, obj1, call_out)
+    assert st1 == PPU_00202D98_UPDATED
+    assert ta1 == 0u32
+
+    // 002039A0 dispatch.
+    t00202_fill(mut vm, 0u8)
+    let dst: u32 = 0x200u32
+    let src_desc: u32 = 0x20u32
+    let obj2: u32 = 0x100u32
+    let call_result: u32 = 0x180u32
+    let ptr_a: u32 = 0x300u32
+    let ptr_b: u32 = 0x340u32
+    t00202_setup_002039a0(
+        mut vm, src_desc, obj2, call_result, ptr_a, ptr_b,
+        0x00010203u32, 0x0078BFC0u32, 0x00200000u64, 4u32, 0x280u32,
+    )
+    let (st2, code2, toc2, sraw2) = z00202_dispatch(
+        mut vm, dst, src_desc, obj2, call_result,
+    )
+    assert st2 == PPU_002039A0_COPIED
+    assert code2 == 0x00010203u32
+    assert toc2 == 0x0078BFC0u32
+    assert sraw2 == 0i32
+
+    // Failure paths also stay inside the zero-allocation budget.
+    let tiny: [u8; 0x20] = [0u8; 0x20]
+    let (st3, ta3) = z00202_update(mut tiny, 0x10u32, call_out)
+    assert st3 == PPU_00202D98_OOB && ta3 == 0u32
+    let (st4, _, _, _) = z00202_dispatch(
+        mut tiny, 0u32, 0u32, 0u32, 0u32,
+    )
+    assert st4 == PPU_002039A0_OOB
+    let (ok5, _, _) = z00202_scan(tiny, 0u32, mut out)
+    assert ok5
+}

@@ -1,0 +1,406 @@
+namespace infamous_game
+
+// ============================================================================
+// Portable Crowd Flow-Field, Obstacle Avoidance & SIMD Integration Kernels
+// (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation Structure-of-Arrays (SoA) crowd kernels
+// built only from portable std.simd.f32x4 operations and scalar std.f32 /
+// std.u32 helpers. No x86, AVX2, NEON, or vendor-specific intrinsics are used,
+// so the same code runs on every CPU and GPU backend Blood targets.
+//
+//   - 2D flow-field bilinear sampling with clamped grid coordinates and
+//     NaN-safe coordinate mapping
+//   - 2D circle obstacle-avoidance steering accumulator with degenerate
+//     exact-center push along +X
+//   - 2D crowd velocity integration with max-speed clamping
+//     (4 agents per f32x4 step plus scalar tail)
+//
+// Every public kernel is @budget(max_heap_allocs: 0) and @overflow(wrap),
+// validates all slice bounds and input values up front, and returns -1i32
+// without modifying any output on invalid input. Kernels return the processed
+// count (or active repulsion count) otherwise.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Private helpers (prefixed crowd_fast_ to stay unique within namespace).
+// ----------------------------------------------------------------------------
+
+// Clamp a raw grid coordinate to [0, max_coord]. NaN fails the >= 0.0 test
+// and therefore maps to 0.0; +inf clamps to max_coord and -inf to 0.0.
+@inline
+@overflow(wrap)
+priv fn crowd_fast_clamp_grid_coord(raw: f32, max_coord: f32) -> f32 {
+    if raw >= 0.0f32 {
+        if raw > max_coord {
+            max_coord
+        } else {
+            raw
+        }
+    } else {
+        0.0f32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1. 2D flow-field bilinear sampling
+//
+// Maps each agent position to grid coordinates:
+//   gx = clamp((px - origin_x) * inv_cell_size, 0, grid_w - 1)
+//   gz = clamp((pz - origin_z) * inv_cell_size, 0, grid_h - 1)
+// with NaN mapping to 0.0, then bilinearly interpolates (grid_vx, grid_vz).
+// Grid values are stored row-major: index = z * grid_w + x.
+// Returns agent_count as i32, or -1 on invalid/OOB input without modifying
+// out_vx / out_vz.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_crowd_flow_sample_2d(
+    pos_x: [f32],
+    pos_z: [f32],
+    agent_count: u32,
+    grid_vx: [f32],
+    grid_vz: [f32],
+    grid_w: u32,
+    grid_h: u32,
+    origin_x: f32,
+    origin_z: f32,
+    inv_cell_size: f32,
+    mut out_vx: [f32],
+    mut out_vz: [f32],
+) -> i32 {
+    if agent_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if grid_w == 0u32 || grid_h == 0u32
+        || grid_w > 0x7FFFFFFFu32 || grid_h > 0x7FFFFFFFu32
+    {
+        return -1i32
+    }
+    if !std.f32.is_finite(origin_x) || !std.f32.is_finite(origin_z) {
+        return -1i32
+    }
+    if !std.f32.is_finite(inv_cell_size) || inv_cell_size <= 0.0f32 {
+        return -1i32
+    }
+
+    let n = agent_count.to_u64()
+    let gw = grid_w.to_u64()
+    let gh = grid_h.to_u64()
+    let cells = gw * gh
+    if pos_x.len() < n
+        || pos_z.len() < n
+        || grid_vx.len() < cells
+        || grid_vz.len() < cells
+        || out_vx.len() < n
+        || out_vz.len() < n
+    {
+        return -1i32
+    }
+    if agent_count == 0u32 {
+        return 0i32
+    }
+
+    let max_gx = (grid_w - 1u32).to_f32()
+    let max_gz = (grid_h - 1u32).to_f32()
+
+    let i: u64 = 0u64
+    while i < n {
+        let raw_gx = (pos_x[i] - origin_x) * inv_cell_size
+        let raw_gz = (pos_z[i] - origin_z) * inv_cell_size
+        let gx = crowd_fast_clamp_grid_coord(raw_gx, max_gx)
+        let gz = crowd_fast_clamp_grid_coord(raw_gz, max_gz)
+
+        let x0_i = std.f32.to_i32_sat(std.f32.floor(gx))
+        let z0_i = std.f32.to_i32_sat(std.f32.floor(gz))
+        let x0 = x0_i.to_u32().to_u64()
+        let z0 = z0_i.to_u32().to_u64()
+        let x1 = if x0 + 1u64 < gw { x0 + 1u64 } else { x0 }
+        let z1 = if z0 + 1u64 < gh { z0 + 1u64 } else { z0 }
+
+        let fx = gx - x0_i.to_f32()
+        let fz = gz - z0_i.to_f32()
+        let one_minus_fx = 1.0f32 - fx
+        let one_minus_fz = 1.0f32 - fz
+        let w00 = one_minus_fx * one_minus_fz
+        let w10 = fx * one_minus_fz
+        let w01 = one_minus_fx * fz
+        let w11 = fx * fz
+
+        let row0 = z0 * gw
+        let row1 = z1 * gw
+        let idx00 = row0 + x0
+        let idx10 = row0 + x1
+        let idx01 = row1 + x0
+        let idx11 = row1 + x1
+
+        out_vx[i] = grid_vx[idx00] * w00
+            + grid_vx[idx10] * w10
+            + grid_vx[idx01] * w01
+            + grid_vx[idx11] * w11
+        out_vz[i] = grid_vz[idx00] * w00
+            + grid_vz[idx10] * w10
+            + grid_vz[idx01] * w01
+            + grid_vz[idx11] * w11
+        i += 1u64
+    }
+    agent_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. 2D circle obstacle-avoidance steering accumulator
+//
+// obs3 holds 3 floats per obstacle: [ox, oz, radius] with radius >= 0.0.
+// For each agent i and obstacle j:
+//   min_d = agent_radius + obs_r
+//   dx = pos_x[i] - ox, dz = pos_z[i] - oz, dist = sqrt(dx*dx + dz*dz)
+//   if dist < min_d:
+//     steer += (dx/dist, dz/dist) * ((min_d - dist) / min_d) * avoid_weight
+//     (if dist < 1e-6 the direction is (+1, 0))
+// Repulsions are accumulated onto the existing steer values. Returns the total
+// number of active repulsions applied (>= 0), or -1 on invalid/OOB input
+// without modifying steer_x / steer_z.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_crowd_avoid_circles_2d(
+    pos_x: [f32],
+    pos_z: [f32],
+    agent_radius: f32,
+    agent_count: u32,
+    obs3: [f32],
+    obs_count: u32,
+    avoid_weight: f32,
+    mut steer_x: [f32],
+    mut steer_z: [f32],
+) -> i32 {
+    if agent_count > 0x7FFFFFFFu32 || obs_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(agent_radius) || agent_radius < 0.0f32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(avoid_weight) || avoid_weight < 0.0f32 {
+        return -1i32
+    }
+
+    let n = agent_count.to_u64()
+    let m = obs_count.to_u64()
+    if n * m > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if pos_x.len() < n
+        || pos_z.len() < n
+        || steer_x.len() < n
+        || steer_z.len() < n
+        || obs3.len() < m * 3u64
+    {
+        return -1i32
+    }
+
+    // Validate every geometric input before mutating any steering output.
+    let vi: u64 = 0u64
+    while vi < n {
+        if !std.f32.is_finite(pos_x[vi]) || !std.f32.is_finite(pos_z[vi]) {
+            return -1i32
+        }
+        vi += 1u64
+    }
+    let vj: u64 = 0u64
+    while vj < m {
+        let base = vj * 3u64
+        let ox = obs3[base]
+        let oz = obs3[base + 1u64]
+        let radius = obs3[base + 2u64]
+        if !std.f32.is_finite(ox)
+            || !std.f32.is_finite(oz)
+            || !std.f32.is_finite(radius)
+            || radius < 0.0f32
+            || !std.f32.is_finite(agent_radius + radius)
+        {
+            return -1i32
+        }
+        vj += 1u64
+    }
+
+    if agent_count == 0u32 || obs_count == 0u32 {
+        return 0i32
+    }
+
+    let hits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let px = pos_x[i]
+        let pz = pos_z[i]
+        let sx = steer_x[i]
+        let sz = steer_z[i]
+        let j: u64 = 0u64
+        while j < m {
+            let base = j * 3u64
+            let ox = obs3[base]
+            let oz = obs3[base + 1u64]
+            let obs_r = obs3[base + 2u64]
+            let min_d = agent_radius + obs_r
+            let dx = px - ox
+            let dz = pz - oz
+            let dist_sq = dx * dx + dz * dz
+            let dist = std.f32.sqrt(dist_sq)
+            if dist < min_d {
+                let pen = (min_d - dist) / min_d
+                if dist < 1.0e-6f32 {
+                    sx += pen * avoid_weight
+                } else {
+                    sx += (dx / dist) * pen * avoid_weight
+                    sz += (dz / dist) * pen * avoid_weight
+                }
+                hits += 1u64
+            }
+            j += 1u64
+        }
+        steer_x[i] = sx
+        steer_z[i] = sz
+        i += 1u64
+    }
+    hits.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. 2D crowd velocity integration with max-speed clamping (f32x4)
+//
+// For each agent:
+//   v' = v + steer * dt
+//   if |v'| > max_speed: v' = v' * (max_speed / |v'|)
+//   pos' = pos + v' * dt
+// Uses portable std.simd.f32x4 for 4 agents at a time plus a scalar tail.
+// Returns agent_count as i32, or -1 on invalid/OOB input without modifying
+// pos_x / pos_z / vel_x / vel_z.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_crowd_integrate_2d_f32x4(
+    mut pos_x: [f32],
+    mut pos_z: [f32],
+    mut vel_x: [f32],
+    mut vel_z: [f32],
+    steer_x: [f32],
+    steer_z: [f32],
+    agent_count: u32,
+    max_speed: f32,
+    dt: f32,
+) -> i32 {
+    if agent_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(max_speed) || max_speed <= 0.0f32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(dt) || dt < 0.0f32 {
+        return -1i32
+    }
+
+    let n = agent_count.to_u64()
+    if pos_x.len() < n
+        || pos_z.len() < n
+        || vel_x.len() < n
+        || vel_z.len() < n
+        || steer_x.len() < n
+        || steer_z.len() < n
+    {
+        return -1i32
+    }
+
+    // Reject non-finite state before touching any output.
+    let vi: u64 = 0u64
+    while vi < n {
+        if !std.f32.is_finite(pos_x[vi])
+            || !std.f32.is_finite(pos_z[vi])
+            || !std.f32.is_finite(vel_x[vi])
+            || !std.f32.is_finite(vel_z[vi])
+            || !std.f32.is_finite(steer_x[vi])
+            || !std.f32.is_finite(steer_z[vi])
+        {
+            return -1i32
+        }
+        vi += 1u64
+    }
+    if agent_count == 0u32 {
+        return 0i32
+    }
+
+    let max_speed_v = std.simd.f32x4.splat(max_speed)
+    let dt_v = std.simd.f32x4.splat(dt)
+    let one_v = std.simd.f32x4.splat(1.0f32)
+
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let vx = std.simd.f32x4.load_slice(vel_x, i)
+        let vz = std.simd.f32x4.load_slice(vel_z, i)
+        let sx = std.simd.f32x4.load_slice(steer_x, i)
+        let sz = std.simd.f32x4.load_slice(steer_z, i)
+
+        let raw_vx = std.simd.f32x4.add(
+            vx,
+            std.simd.f32x4.mul(sx, dt_v),
+        )
+        let raw_vz = std.simd.f32x4.add(
+            vz,
+            std.simd.f32x4.mul(sz, dt_v),
+        )
+        let speed_sq = std.simd.f32x4.add(
+            std.simd.f32x4.mul(raw_vx, raw_vx),
+            std.simd.f32x4.mul(raw_vz, raw_vz),
+        )
+        let speed = std.simd.f32x4.sqrt(speed_sq)
+        let over = speed > max_speed_v
+        let safe_speed = std.simd.f32x4.select(over, speed, one_v)
+        let scale = std.simd.f32x4.select(
+            over,
+            std.simd.f32x4.div(max_speed_v, safe_speed),
+            one_v,
+        )
+        let new_vx = std.simd.f32x4.mul(raw_vx, scale)
+        let new_vz = std.simd.f32x4.mul(raw_vz, scale)
+        std.simd.f32x4.store_slice(new_vx, mut vel_x, i)
+        std.simd.f32x4.store_slice(new_vz, mut vel_z, i)
+
+        let px = std.simd.f32x4.load_slice(pos_x, i)
+        let pz = std.simd.f32x4.load_slice(pos_z, i)
+        let new_px = std.simd.f32x4.add(
+            px,
+            std.simd.f32x4.mul(new_vx, dt_v),
+        )
+        let new_pz = std.simd.f32x4.add(
+            pz,
+            std.simd.f32x4.mul(new_vz, dt_v),
+        )
+        std.simd.f32x4.store_slice(new_px, mut pos_x, i)
+        std.simd.f32x4.store_slice(new_pz, mut pos_z, i)
+        i += 4u64
+    }
+
+    while i < n {
+        let raw_vx = vel_x[i] + steer_x[i] * dt
+        let raw_vz = vel_z[i] + steer_z[i] * dt
+        let speed_sq = raw_vx * raw_vx + raw_vz * raw_vz
+        let speed = std.f32.sqrt(speed_sq)
+        let new_vx = if speed > max_speed {
+            raw_vx * (max_speed / speed)
+        } else {
+            raw_vx
+        }
+        let new_vz = if speed > max_speed {
+            raw_vz * (max_speed / speed)
+        } else {
+            raw_vz
+        }
+        vel_x[i] = new_vx
+        vel_z[i] = new_vz
+        pos_x[i] = pos_x[i] + new_vx * dt
+        pos_z[i] = pos_z[i] + new_vz * dt
+        i += 1u64
+    }
+    agent_count.to_i32()
+}

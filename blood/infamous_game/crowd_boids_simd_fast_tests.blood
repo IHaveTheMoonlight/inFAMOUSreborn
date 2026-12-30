@@ -1,0 +1,871 @@
+namespace infamous_game
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// crowd_boids_simd_fast.blood
+//
+// Every test title contains "crowd_boids" so
+//   blood test infamous_game -k crowd_boids
+// runs the complete suite.
+//
+// Every private helper in this file is prefixed with crd_t_.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn crd_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn crd_t_zero_flow_sample(
+    pos_x: [f32],
+    pos_z: [f32],
+    agent_count: u32,
+    grid_vx: [f32],
+    grid_vz: [f32],
+    grid_w: u32,
+    grid_h: u32,
+    origin_x: f32,
+    origin_z: f32,
+    inv_cell_size: f32,
+    mut out_vx: [f32],
+    mut out_vz: [f32],
+) -> i32 {
+    native_game_crowd_flow_sample_2d(
+        pos_x,
+        pos_z,
+        agent_count,
+        grid_vx,
+        grid_vz,
+        grid_w,
+        grid_h,
+        origin_x,
+        origin_z,
+        inv_cell_size,
+        mut out_vx,
+        mut out_vz,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn crd_t_zero_avoid_circles(
+    pos_x: [f32],
+    pos_z: [f32],
+    agent_radius: f32,
+    agent_count: u32,
+    obs3: [f32],
+    obs_count: u32,
+    avoid_weight: f32,
+    mut steer_x: [f32],
+    mut steer_z: [f32],
+) -> i32 {
+    native_game_crowd_avoid_circles_2d(
+        pos_x,
+        pos_z,
+        agent_radius,
+        agent_count,
+        obs3,
+        obs_count,
+        avoid_weight,
+        mut steer_x,
+        mut steer_z,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn crd_t_zero_integrate(
+    mut pos_x: [f32],
+    mut pos_z: [f32],
+    mut vel_x: [f32],
+    mut vel_z: [f32],
+    steer_x: [f32],
+    steer_z: [f32],
+    agent_count: u32,
+    max_speed: f32,
+    dt: f32,
+) -> i32 {
+    native_game_crowd_integrate_2d_f32x4(
+        mut pos_x,
+        mut pos_z,
+        mut vel_x,
+        mut vel_z,
+        steer_x,
+        steer_z,
+        agent_count,
+        max_speed,
+        dt,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// 1. Flow-field bilinear sampling
+// ----------------------------------------------------------------------------
+
+test "crowd_boids flow_sample bilinear cell centers midpoints and clamping" {
+    // 3x2 grid, row-major:
+    //   row z=0: (0,1)  (10,2)  (20,3)
+    //   row z=1: (100,4) (110,5) (120,6)
+    let grid_vx: [f32; 6] = [0.0f32, 10.0f32, 20.0f32, 100.0f32, 110.0f32, 120.0f32]
+    let grid_vz: [f32; 6] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32]
+
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let pos_x: [f32; 8] = [
+        0.0f32, 1.0f32, 2.0f32, 0.5f32, 0.5f32, -10.0f32, 99.0f32, nan,
+    ]
+    let pos_z: [f32; 8] = [
+        0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.5f32, -10.0f32, 99.0f32, nan,
+    ]
+    let out_vx: [f32; 8] = [-1.0f32; 8]
+    let out_vz: [f32; 8] = [-1.0f32; 8]
+
+    let ret = native_game_crowd_flow_sample_2d(
+        pos_x,
+        pos_z,
+        8u32,
+        grid_vx,
+        grid_vz,
+        3u32,
+        2u32,
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        mut out_vx,
+        mut out_vz,
+    )
+    assert ret == 8i32
+
+    // Cell centers (integer grid coordinates) reproduce grid values exactly.
+    assert out_vx[0] == 0.0f32 && out_vz[0] == 1.0f32
+    assert out_vx[1] == 10.0f32 && out_vz[1] == 2.0f32
+    assert out_vx[2] == 120.0f32 && out_vz[2] == 6.0f32
+
+    // Midpoint between cell (0,0) and (1,0).
+    assert crd_t_approx(out_vx[3], 5.0f32, 1.0e-6f32)
+    assert crd_t_approx(out_vz[3], 1.5f32, 1.0e-6f32)
+
+    // Diagonal cell midpoint averages all four corners.
+    assert crd_t_approx(out_vx[4], 55.0f32, 1.0e-6f32)
+    assert crd_t_approx(out_vz[4], 3.0f32, 1.0e-6f32)
+
+    // Out-of-bounds positions clamp to the nearest grid edge.
+    assert out_vx[5] == 0.0f32 && out_vz[5] == 1.0f32
+    assert out_vx[6] == 120.0f32 && out_vz[6] == 6.0f32
+
+    // NaN coordinates map to grid coordinate 0.0.
+    assert out_vx[7] == 0.0f32 && out_vz[7] == 1.0f32
+
+    // Non-zero origin and fractional inv_cell_size.
+    // origin (-5, 2), cell size 2.0 (inv 0.5):
+    //   (-3, 4) -> grid (1, 1) -> (4, 8)
+    //   (-4, 3) -> grid (0.5, 0.5) -> (2.5, 6.5)
+    //   (-5, 2) -> grid (0, 0) -> (1, 5)
+    let g2_vx: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let g2_vz: [f32; 4] = [5.0f32, 6.0f32, 7.0f32, 8.0f32]
+    let p2_x: [f32; 3] = [-3.0f32, -4.0f32, -5.0f32]
+    let p2_z: [f32; 3] = [4.0f32, 3.0f32, 2.0f32]
+    let o2_vx: [f32; 3] = [0.0f32; 3]
+    let o2_vz: [f32; 3] = [0.0f32; 3]
+    assert native_game_crowd_flow_sample_2d(
+        p2_x,
+        p2_z,
+        3u32,
+        g2_vx,
+        g2_vz,
+        2u32,
+        2u32,
+        -5.0f32,
+        2.0f32,
+        0.5f32,
+        mut o2_vx,
+        mut o2_vz,
+    ) == 3i32
+    assert crd_t_approx(o2_vx[0], 4.0f32, 1.0e-6f32)
+    assert crd_t_approx(o2_vz[0], 8.0f32, 1.0e-6f32)
+    assert crd_t_approx(o2_vx[1], 2.5f32, 1.0e-6f32)
+    assert crd_t_approx(o2_vz[1], 6.5f32, 1.0e-6f32)
+    assert crd_t_approx(o2_vx[2], 1.0f32, 1.0e-6f32)
+    assert crd_t_approx(o2_vz[2], 5.0f32, 1.0e-6f32)
+
+    // Zero agents succeeds without touching outputs.
+    let z_vx: [f32; 2] = [42.0f32, 43.0f32]
+    let z_vz: [f32; 2] = [44.0f32, 45.0f32]
+    assert native_game_crowd_flow_sample_2d(
+        pos_x,
+        pos_z,
+        0u32,
+        grid_vx,
+        grid_vz,
+        3u32,
+        2u32,
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        mut z_vx,
+        mut z_vz,
+    ) == 0i32
+    assert z_vx[0] == 42.0f32 && z_vx[1] == 43.0f32
+    assert z_vz[0] == 44.0f32 && z_vz[1] == 45.0f32
+}
+
+test "crowd_boids flow_sample rejects OOB and invalid params" {
+    let pos_x: [f32; 2] = [0.0f32, 1.0f32]
+    let pos_z: [f32; 2] = [0.0f32, 1.0f32]
+    let short_pos: [f32; 1] = [0.0f32]
+    let grid_vx: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let grid_vz: [f32; 4] = [5.0f32, 6.0f32, 7.0f32, 8.0f32]
+    let short_grid: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let out_vx: [f32; 2] = [77.0f32, 78.0f32]
+    let out_vz: [f32; 2] = [79.0f32, 80.0f32]
+    let short_out: [f32; 1] = [81.0f32]
+
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+
+    // OOB slices.
+    assert native_game_crowd_flow_sample_2d(short_pos, pos_z, 2u32, grid_vx, grid_vz, 2u32, 2u32, 0.0f32, 0.0f32, 1.0f32, mut out_vx, mut out_vz) == -1i32
+    assert native_game_crowd_flow_sample_2d(pos_x, short_pos, 2u32, grid_vx, grid_vz, 2u32, 2u32, 0.0f32, 0.0f32, 1.0f32, mut out_vx, mut out_vz) == -1i32
+    assert native_game_crowd_flow_sample_2d(pos_x, pos_z, 2u32, short_grid, grid_vz, 2u32, 2u32, 0.0f32, 0.0f32, 1.0f32, mut out_vx, mut out_vz) == -1i32
+    assert native_game_crowd_flow_sample_2d(pos_x, pos_z, 2u32, grid_vx, short_grid, 2u32, 2u32, 0.0f32, 0.0f32, 1.0f32, mut out_vx, mut out_vz) == -1i32
+    assert native_game_crowd_flow_sample_2d(pos_x, pos_z, 2u32, grid_vx, grid_vz, 2u32, 2u32, 0.0f32, 0.0f32, 1.0f32, mut short_out, mut out_vz) == -1i32
+    assert native_game_crowd_flow_sample_2d(pos_x, pos_z, 2u32, grid_vx, grid_vz, 2u32, 2u32, 0.0f32, 0.0f32, 1.0f32, mut out_vx, mut short_out) == -1i32
+
+    // Degenerate grid dimensions.
+    assert native_game_crowd_flow_sample_2d(pos_x, pos_z, 2u32, grid_vx, grid_vz, 0u32, 2u32, 0.0f32, 0.0f32, 1.0f32, mut out_vx, mut out_vz) == -1i32
+    assert native_game_crowd_flow_sample_2d(pos_x, pos_z, 2u32, grid_vx, grid_vz, 2u32, 0u32, 0.0f32, 0.0f32, 1.0f32, mut out_vx, mut out_vz) == -1i32
+    assert native_game_crowd_flow_sample_2d(pos_x, pos_z, 2u32, grid_vx, grid_vz, 0x80000000u32, 2u32, 0.0f32, 0.0f32, 1.0f32, mut out_vx, mut out_vz) == -1i32
+    assert native_game_crowd_flow_sample_2d(pos_x, pos_z, 2u32, grid_vx, grid_vz, 2u32, 0x80000000u32, 0.0f32, 0.0f32, 1.0f32, mut out_vx, mut out_vz) == -1i32
+
+    // Invalid scale and origin parameters.
+    assert native_game_crowd_flow_sample_2d(pos_x, pos_z, 2u32, grid_vx, grid_vz, 2u32, 2u32, 0.0f32, 0.0f32, 0.0f32, mut out_vx, mut out_vz) == -1i32
+    assert native_game_crowd_flow_sample_2d(pos_x, pos_z, 2u32, grid_vx, grid_vz, 2u32, 2u32, 0.0f32, 0.0f32, -1.0f32, mut out_vx, mut out_vz) == -1i32
+    assert native_game_crowd_flow_sample_2d(pos_x, pos_z, 2u32, grid_vx, grid_vz, 2u32, 2u32, 0.0f32, 0.0f32, nan, mut out_vx, mut out_vz) == -1i32
+    assert native_game_crowd_flow_sample_2d(pos_x, pos_z, 2u32, grid_vx, grid_vz, 2u32, 2u32, 0.0f32, 0.0f32, inf, mut out_vx, mut out_vz) == -1i32
+    assert native_game_crowd_flow_sample_2d(pos_x, pos_z, 2u32, grid_vx, grid_vz, 2u32, 2u32, nan, 0.0f32, 1.0f32, mut out_vx, mut out_vz) == -1i32
+    assert native_game_crowd_flow_sample_2d(pos_x, pos_z, 2u32, grid_vx, grid_vz, 2u32, 2u32, 0.0f32, inf, 1.0f32, mut out_vx, mut out_vz) == -1i32
+
+    // Count overflow.
+    assert native_game_crowd_flow_sample_2d(pos_x, pos_z, 0x80000000u32, grid_vx, grid_vz, 2u32, 2u32, 0.0f32, 0.0f32, 1.0f32, mut out_vx, mut out_vz) == -1i32
+    assert native_game_crowd_flow_sample_2d(pos_x, pos_z, 0xFFFFFFFFu32, grid_vx, grid_vz, 2u32, 2u32, 0.0f32, 0.0f32, 1.0f32, mut out_vx, mut out_vz) == -1i32
+
+    // Rejected calls must not modify outputs.
+    assert out_vx[0] == 77.0f32 && out_vx[1] == 78.0f32
+    assert out_vz[0] == 79.0f32 && out_vz[1] == 80.0f32
+    assert short_out[0] == 81.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Circle obstacle avoidance
+// ----------------------------------------------------------------------------
+
+test "crowd_boids avoid_circles outside inside and center degenerate" {
+    // Outside and exactly tangent obstacles produce zero impulse.
+    let px0: [f32; 1] = [0.0f32]
+    let pz0: [f32; 1] = [0.0f32]
+    let obs_outside: [f32; 6] = [
+        3.0f32, 0.0f32, 1.0f32,
+        2.0f32, 0.0f32, 1.0f32,
+    ]
+    let sx0: [f32; 1] = [0.25f32]
+    let sz0: [f32; 1] = [-0.5f32]
+    assert native_game_crowd_avoid_circles_2d(
+        px0,
+        pz0,
+        1.0f32,
+        1u32,
+        obs_outside,
+        2u32,
+        4.0f32,
+        mut sx0,
+        mut sz0,
+    ) == 0i32
+    assert sx0[0] == 0.25f32 && sz0[0] == -0.5f32
+
+    // Inside overlap pushes outward along the obstacle-to-agent normal.
+    // min_d = 1 + 1 = 2, dist = 1.5, pen = 0.25, weight = 4 -> (-1, 0).
+    let obs_inside: [f32; 3] = [1.5f32, 0.0f32, 1.0f32]
+    let sx1: [f32; 1] = [0.0f32]
+    let sz1: [f32; 1] = [0.0f32]
+    assert native_game_crowd_avoid_circles_2d(
+        px0,
+        pz0,
+        1.0f32,
+        1u32,
+        obs_inside,
+        1u32,
+        4.0f32,
+        mut sx1,
+        mut sz1,
+    ) == 1i32
+    assert crd_t_approx(sx1[0], -1.0f32, 1.0e-6f32)
+    assert crd_t_approx(sz1[0], 0.0f32, 1.0e-6f32)
+
+    // Diagonal overlap:
+    // min_d = 0.5 + 0.5 = 1, dist = 0.5, pen = 0.5, weight = 2 -> impulse 1.
+    // normal = (-0.3, -0.4) / 0.5 = (-0.6, -0.8).
+    let obs_diag: [f32; 3] = [0.3f32, 0.4f32, 0.5f32]
+    let sx2: [f32; 1] = [0.0f32]
+    let sz2: [f32; 1] = [0.0f32]
+    assert native_game_crowd_avoid_circles_2d(
+        px0,
+        pz0,
+        0.5f32,
+        1u32,
+        obs_diag,
+        1u32,
+        2.0f32,
+        mut sx2,
+        mut sz2,
+    ) == 1i32
+    assert crd_t_approx(sx2[0], -0.6f32, 1.0e-6f32)
+    assert crd_t_approx(sz2[0], -0.8f32, 1.0e-6f32)
+
+    // Existing steering is accumulated, not overwritten.
+    let sx3: [f32; 1] = [1.0f32]
+    let sz3: [f32; 1] = [1.0f32]
+    assert native_game_crowd_avoid_circles_2d(
+        px0,
+        pz0,
+        0.5f32,
+        1u32,
+        obs_diag,
+        1u32,
+        2.0f32,
+        mut sx3,
+        mut sz3,
+    ) == 1i32
+    assert crd_t_approx(sx3[0], 0.4f32, 1.0e-6f32)
+    assert crd_t_approx(sz3[0], 0.2f32, 1.0e-6f32)
+
+    // Two overlapping obstacles accumulate and count twice.
+    // obs1 at (0.5, 0) -> push (-1, 0); obs2 at (0, 0.5) -> push (0, -1).
+    let obs_two: [f32; 6] = [
+        0.5f32, 0.0f32, 0.5f32,
+        0.0f32, 0.5f32, 0.5f32,
+    ]
+    let sx4: [f32; 1] = [0.0f32]
+    let sz4: [f32; 1] = [0.0f32]
+    assert native_game_crowd_avoid_circles_2d(
+        px0,
+        pz0,
+        0.5f32,
+        1u32,
+        obs_two,
+        2u32,
+        2.0f32,
+        mut sx4,
+        mut sz4,
+    ) == 2i32
+    assert crd_t_approx(sx4[0], -1.0f32, 1.0e-6f32)
+    assert crd_t_approx(sz4[0], -1.0f32, 1.0e-6f32)
+
+    // Exact center overlap is degenerate: push along (+1, 0).
+    // min_d = 0.5 + 1.5 = 2, dist = 0, pen = 1, weight = 3 -> (+3, 0).
+    let px_c: [f32; 1] = [1.0f32]
+    let pz_c: [f32; 1] = [2.0f32]
+    let obs_center: [f32; 3] = [1.0f32, 2.0f32, 1.5f32]
+    let sx_c: [f32; 1] = [0.0f32]
+    let sz_c: [f32; 1] = [0.0f32]
+    assert native_game_crowd_avoid_circles_2d(
+        px_c,
+        pz_c,
+        0.5f32,
+        1u32,
+        obs_center,
+        1u32,
+        3.0f32,
+        mut sx_c,
+        mut sz_c,
+    ) == 1i32
+    assert crd_t_approx(sx_c[0], 3.0f32, 1.0e-6f32)
+    assert sz_c[0] == 0.0f32
+
+    // Near-center (dist < 1e-6) also uses the +X fallback direction.
+    let px_n: [f32; 1] = [1.0f32]
+    let pz_n: [f32; 1] = [2.0000005f32]
+    let sx_n: [f32; 1] = [0.0f32]
+    let sz_n: [f32; 1] = [0.0f32]
+    assert native_game_crowd_avoid_circles_2d(
+        px_n,
+        pz_n,
+        0.5f32,
+        1u32,
+        obs_center,
+        1u32,
+        3.0f32,
+        mut sx_n,
+        mut sz_n,
+    ) == 1i32
+    assert crd_t_approx(sx_n[0], 3.0f32, 1.0e-4f32)
+    assert sz_n[0] == 0.0f32
+
+    // Multiple agents each test every obstacle independently.
+    let px_m: [f32; 2] = [0.0f32, 10.0f32]
+    let pz_m: [f32; 2] = [0.0f32, 10.0f32]
+    let obs_m: [f32; 3] = [0.5f32, 0.0f32, 0.5f32]
+    let sx_m: [f32; 2] = [0.0f32, 0.0f32]
+    let sz_m: [f32; 2] = [0.0f32, 0.0f32]
+    assert native_game_crowd_avoid_circles_2d(
+        px_m,
+        pz_m,
+        0.5f32,
+        2u32,
+        obs_m,
+        1u32,
+        2.0f32,
+        mut sx_m,
+        mut sz_m,
+    ) == 1i32
+    assert crd_t_approx(sx_m[0], -1.0f32, 1.0e-6f32)
+    assert sx_m[1] == 0.0f32 && sz_m[1] == 0.0f32
+
+    // Zero agents and zero obstacles are no-ops that leave steering untouched.
+    let sx_z: [f32; 1] = [9.0f32]
+    let sz_z: [f32; 1] = [10.0f32]
+    assert native_game_crowd_avoid_circles_2d(
+        px0,
+        pz0,
+        1.0f32,
+        0u32,
+        obs_inside,
+        1u32,
+        4.0f32,
+        mut sx_z,
+        mut sz_z,
+    ) == 0i32
+    assert sx_z[0] == 9.0f32 && sz_z[0] == 10.0f32
+    assert native_game_crowd_avoid_circles_2d(
+        px0,
+        pz0,
+        1.0f32,
+        1u32,
+        obs_inside,
+        0u32,
+        4.0f32,
+        mut sx_z,
+        mut sz_z,
+    ) == 0i32
+    assert sx_z[0] == 9.0f32 && sz_z[0] == 10.0f32
+}
+
+test "crowd_boids avoid_circles rejects OOB and non-finite inputs" {
+    let pos_x: [f32; 2] = [0.0f32, 1.0f32]
+    let pos_z: [f32; 2] = [0.0f32, 1.0f32]
+    let short_pos: [f32; 1] = [0.0f32]
+    let obs3: [f32; 3] = [1.0f32, 0.0f32, 0.5f32]
+    let short_obs: [f32; 2] = [1.0f32, 0.0f32]
+    let steer_x: [f32; 2] = [5.0f32, 6.0f32]
+    let steer_z: [f32; 2] = [7.0f32, 8.0f32]
+    let short_steer: [f32; 1] = [9.0f32]
+
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+
+    // Invalid scalar parameters.
+    assert native_game_crowd_avoid_circles_2d(pos_x, pos_z, -0.1f32, 2u32, obs3, 1u32, 1.0f32, mut steer_x, mut steer_z) == -1i32
+    assert native_game_crowd_avoid_circles_2d(pos_x, pos_z, nan, 2u32, obs3, 1u32, 1.0f32, mut steer_x, mut steer_z) == -1i32
+    assert native_game_crowd_avoid_circles_2d(pos_x, pos_z, inf, 2u32, obs3, 1u32, 1.0f32, mut steer_x, mut steer_z) == -1i32
+    assert native_game_crowd_avoid_circles_2d(pos_x, pos_z, 1.0f32, 2u32, obs3, 1u32, -1.0f32, mut steer_x, mut steer_z) == -1i32
+    assert native_game_crowd_avoid_circles_2d(pos_x, pos_z, 1.0f32, 2u32, obs3, 1u32, nan, mut steer_x, mut steer_z) == -1i32
+    assert native_game_crowd_avoid_circles_2d(pos_x, pos_z, 1.0f32, 2u32, obs3, 1u32, inf, mut steer_x, mut steer_z) == -1i32
+
+    // OOB slices.
+    assert native_game_crowd_avoid_circles_2d(short_pos, pos_z, 1.0f32, 2u32, obs3, 1u32, 1.0f32, mut steer_x, mut steer_z) == -1i32
+    assert native_game_crowd_avoid_circles_2d(pos_x, short_pos, 1.0f32, 2u32, obs3, 1u32, 1.0f32, mut steer_x, mut steer_z) == -1i32
+    assert native_game_crowd_avoid_circles_2d(pos_x, pos_z, 1.0f32, 2u32, short_obs, 1u32, 1.0f32, mut steer_x, mut steer_z) == -1i32
+    assert native_game_crowd_avoid_circles_2d(pos_x, pos_z, 1.0f32, 2u32, obs3, 1u32, 1.0f32, mut short_steer, mut steer_z) == -1i32
+    assert native_game_crowd_avoid_circles_2d(pos_x, pos_z, 1.0f32, 2u32, obs3, 1u32, 1.0f32, mut steer_x, mut short_steer) == -1i32
+
+    // Invalid obstacle entries.
+    let neg_r: [f32; 3] = [0.0f32, 0.0f32, -0.5f32]
+    let nan_r: [f32; 3] = [0.0f32, 0.0f32, nan]
+    let nan_ox: [f32; 3] = [nan, 0.0f32, 0.5f32]
+    let inf_oz: [f32; 3] = [0.0f32, inf, 0.5f32]
+    assert native_game_crowd_avoid_circles_2d(pos_x, pos_z, 1.0f32, 2u32, neg_r, 1u32, 1.0f32, mut steer_x, mut steer_z) == -1i32
+    assert native_game_crowd_avoid_circles_2d(pos_x, pos_z, 1.0f32, 2u32, nan_r, 1u32, 1.0f32, mut steer_x, mut steer_z) == -1i32
+    assert native_game_crowd_avoid_circles_2d(pos_x, pos_z, 1.0f32, 2u32, nan_ox, 1u32, 1.0f32, mut steer_x, mut steer_z) == -1i32
+    assert native_game_crowd_avoid_circles_2d(pos_x, pos_z, 1.0f32, 2u32, inf_oz, 1u32, 1.0f32, mut steer_x, mut steer_z) == -1i32
+
+    // Non-finite agent positions.
+    let nan_px: [f32; 2] = [nan, 1.0f32]
+    let inf_pz: [f32; 2] = [0.0f32, inf]
+    assert native_game_crowd_avoid_circles_2d(nan_px, pos_z, 1.0f32, 2u32, obs3, 1u32, 1.0f32, mut steer_x, mut steer_z) == -1i32
+    assert native_game_crowd_avoid_circles_2d(pos_x, inf_pz, 1.0f32, 2u32, obs3, 1u32, 1.0f32, mut steer_x, mut steer_z) == -1i32
+
+    // Count overflow.
+    assert native_game_crowd_avoid_circles_2d(pos_x, pos_z, 1.0f32, 0x80000000u32, obs3, 1u32, 1.0f32, mut steer_x, mut steer_z) == -1i32
+    assert native_game_crowd_avoid_circles_2d(pos_x, pos_z, 1.0f32, 2u32, obs3, 0x80000000u32, 1.0f32, mut steer_x, mut steer_z) == -1i32
+    assert native_game_crowd_avoid_circles_2d(pos_x, pos_z, 1.0f32, 0xFFFFFFFFu32, obs3, 1u32, 1.0f32, mut steer_x, mut steer_z) == -1i32
+    assert native_game_crowd_avoid_circles_2d(pos_x, pos_z, 1.0f32, 2u32, obs3, 0xFFFFFFFFu32, 1.0f32, mut steer_x, mut steer_z) == -1i32
+
+    // Rejected calls must not modify steering outputs.
+    assert steer_x[0] == 5.0f32 && steer_x[1] == 6.0f32
+    assert steer_z[0] == 7.0f32 && steer_z[1] == 8.0f32
+    assert short_steer[0] == 9.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 3. SIMD velocity integration
+// ----------------------------------------------------------------------------
+
+test "crowd_boids integrate SIMD and scalar tail across counts 0 1 3 4 9" {
+    let counts: [u32; 5] = [0u32, 1u32, 3u32, 4u32, 9u32]
+    let dt = 0.1f32
+    let max_speed = 100.0f32
+
+    let ci: u64 = 0u64
+    while ci < 5u64 {
+        let count = counts[ci]
+        let pos_x: [f32; 9] = [0.0f32; 9]
+        let pos_z: [f32; 9] = [0.0f32; 9]
+        let vel_x: [f32; 9] = [0.0f32; 9]
+        let vel_z: [f32; 9] = [0.0f32; 9]
+        let steer_x: [f32; 9] = [0.0f32; 9]
+        let steer_z: [f32; 9] = [0.0f32; 9]
+
+        let i: u64 = 0u64
+        while i < 9u64 {
+            let fi = i.to_f32()
+            pos_x[i] = fi
+            pos_z[i] = -fi * 0.5f32
+            vel_x[i] = 1.0f32 + fi * 0.25f32
+            vel_z[i] = -0.5f32 + fi * 0.1f32
+            steer_x[i] = 0.5f32
+            steer_z[i] = -0.25f32
+            i += 1u64
+        }
+
+        let ret = native_game_crowd_integrate_2d_f32x4(
+            mut pos_x,
+            mut pos_z,
+            mut vel_x,
+            mut vel_z,
+            steer_x,
+            steer_z,
+            count,
+            max_speed,
+            dt,
+        )
+        assert ret == count.to_i32()
+
+        let j: u64 = 0u64
+        while j < 9u64 {
+            let fj = j.to_f32()
+            let px0 = fj
+            let pz0 = -fj * 0.5f32
+            let vx0 = 1.0f32 + fj * 0.25f32
+            let vz0 = -0.5f32 + fj * 0.1f32
+            if j < count.to_u64() {
+                let nvx = vx0 + 0.5f32 * dt
+                let nvz = vz0 + (-0.25f32) * dt
+                let npx = px0 + nvx * dt
+                let npz = pz0 + nvz * dt
+                assert crd_t_approx(vel_x[j], nvx, 1.0e-5f32)
+                assert crd_t_approx(vel_z[j], nvz, 1.0e-5f32)
+                assert crd_t_approx(pos_x[j], npx, 1.0e-5f32)
+                assert crd_t_approx(pos_z[j], npz, 1.0e-5f32)
+            } else {
+                // Elements at or beyond count must be untouched.
+                assert pos_x[j] == px0
+                assert pos_z[j] == pz0
+                assert vel_x[j] == vx0
+                assert vel_z[j] == vz0
+            }
+            j += 1u64
+        }
+        ci += 1u64
+    }
+}
+
+test "crowd_boids integrate clamps max speed across SIMD and tail" {
+    // Four agents (one full f32x4 vector) with |v| = 5 -> clamped to 2.
+    let px4: [f32; 4] = [0.0f32, 1.0f32, 2.0f32, 3.0f32]
+    let pz4: [f32; 4] = [0.0f32, -1.0f32, -2.0f32, -3.0f32]
+    let vx4: [f32; 4] = [3.0f32, 3.0f32, 3.0f32, 3.0f32]
+    let vz4: [f32; 4] = [4.0f32, 4.0f32, 4.0f32, 4.0f32]
+    let sx4: [f32; 4] = [0.0f32; 4]
+    let sz4: [f32; 4] = [0.0f32; 4]
+    assert native_game_crowd_integrate_2d_f32x4(
+        mut px4,
+        mut pz4,
+        mut vx4,
+        mut vz4,
+        sx4,
+        sz4,
+        4u32,
+        2.0f32,
+        0.1f32,
+    ) == 4i32
+    let k4: u64 = 0u64
+    while k4 < 4u64 {
+        assert crd_t_approx(vx4[k4], 1.2f32, 1.0e-5f32)
+        assert crd_t_approx(vz4[k4], 1.6f32, 1.0e-5f32)
+        assert crd_t_approx(px4[k4], k4.to_f32() + 0.12f32, 1.0e-5f32)
+        assert crd_t_approx(pz4[k4], -k4.to_f32() + 0.16f32, 1.0e-5f32)
+        k4 += 1u64
+    }
+
+    // Five agents: one f32x4 vector plus one scalar tail lane.
+    let px5: [f32; 5] = [0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let pz5: [f32; 5] = [0.0f32, -1.0f32, -2.0f32, -3.0f32, -4.0f32]
+    let vx5: [f32; 5] = [3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32]
+    let vz5: [f32; 5] = [4.0f32, 4.0f32, 4.0f32, 4.0f32, 4.0f32]
+    let sx5: [f32; 5] = [0.0f32; 5]
+    let sz5: [f32; 5] = [0.0f32; 5]
+    assert native_game_crowd_integrate_2d_f32x4(
+        mut px5,
+        mut pz5,
+        mut vx5,
+        mut vz5,
+        sx5,
+        sz5,
+        5u32,
+        2.0f32,
+        0.1f32,
+    ) == 5i32
+    let k5: u64 = 0u64
+    while k5 < 5u64 {
+        assert crd_t_approx(vx5[k5], 1.2f32, 1.0e-5f32)
+        assert crd_t_approx(vz5[k5], 1.6f32, 1.0e-5f32)
+        assert crd_t_approx(px5[k5], k5.to_f32() + 0.12f32, 1.0e-5f32)
+        assert crd_t_approx(pz5[k5], -k5.to_f32() + 0.16f32, 1.0e-5f32)
+        k5 += 1u64
+    }
+
+    // Nine agents with mixed unclamped, steer-accelerated, and clamped lanes.
+    let px9: [f32; 9] = [0.0f32; 9]
+    let pz9: [f32; 9] = [0.0f32; 9]
+    let vx9: [f32; 9] = [
+        3.0f32, 1.0f32, 0.0f32, 0.0f32, 2.0f32, -3.0f32, 0.5f32, 0.0f32, 3.0f32,
+    ]
+    let vz9: [f32; 9] = [
+        4.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -4.0f32, 0.5f32, 0.0f32, 4.0f32,
+    ]
+    let sx9: [f32; 9] = [
+        0.0f32, 0.0f32, 10.0f32, 0.0f32, 0.0f32, 0.0f32, 0.5f32, 30.0f32, 0.0f32,
+    ]
+    let sz9: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32, 30.0f32, 0.0f32, 0.0f32, -0.5f32, 40.0f32, 0.0f32,
+    ]
+    let i9: u64 = 0u64
+    while i9 < 9u64 {
+        px9[i9] = i9.to_f32() * 10.0f32
+        pz9[i9] = -i9.to_f32() * 5.0f32
+        i9 += 1u64
+    }
+    assert native_game_crowd_integrate_2d_f32x4(
+        mut px9,
+        mut pz9,
+        mut vx9,
+        mut vz9,
+        sx9,
+        sz9,
+        9u32,
+        2.0f32,
+        0.1f32,
+    ) == 9i32
+
+    // Verify against the scalar reference using the initial velocities.
+    let init_vx: [f32; 9] = [
+        3.0f32, 1.0f32, 0.0f32, 0.0f32, 2.0f32, -3.0f32, 0.5f32, 0.0f32, 3.0f32,
+    ]
+    let init_vz: [f32; 9] = [
+        4.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -4.0f32, 0.5f32, 0.0f32, 4.0f32,
+    ]
+    let r9: u64 = 0u64
+    while r9 < 9u64 {
+        let dt = 0.1f32
+        let raw_vx = init_vx[r9] + sx9[r9] * dt
+        let raw_vz = init_vz[r9] + sz9[r9] * dt
+        let speed = std.f32.sqrt(raw_vx * raw_vx + raw_vz * raw_vz)
+        let want_vx = if speed > 2.0f32 { raw_vx * (2.0f32 / speed) } else { raw_vx }
+        let want_vz = if speed > 2.0f32 { raw_vz * (2.0f32 / speed) } else { raw_vz }
+        let want_px = r9.to_f32() * 10.0f32 + want_vx * dt
+        let want_pz = -r9.to_f32() * 5.0f32 + want_vz * dt
+        assert crd_t_approx(vx9[r9], want_vx, 1.0e-5f32)
+        assert crd_t_approx(vz9[r9], want_vz, 1.0e-5f32)
+        assert crd_t_approx(px9[r9], want_px, 1.0e-5f32)
+        assert crd_t_approx(pz9[r9], want_pz, 1.0e-5f32)
+        r9 += 1u64
+    }
+    // Explicit hand-checked lanes: (3,4) -> (1.2,1.6); (0,30)*0.1 -> (0,3)
+    // clamped to (0,2); exact max-speed boundary (2,0) stays (2,0).
+    assert crd_t_approx(vx9[0], 1.2f32, 1.0e-5f32)
+    assert crd_t_approx(vz9[0], 1.6f32, 1.0e-5f32)
+    assert crd_t_approx(vx9[3], 0.0f32, 1.0e-5f32)
+    assert crd_t_approx(vz9[3], 2.0f32, 1.0e-5f32)
+    assert crd_t_approx(vx9[4], 2.0f32, 1.0e-5f32)
+    assert crd_t_approx(vz9[4], 0.0f32, 1.0e-5f32)
+
+    // dt == 0 leaves positions unchanged while still clamping velocities.
+    let pz_dt: [f32; 1] = [7.0f32]
+    let pz_dt2: [f32; 1] = [-3.0f32]
+    let vx_dt: [f32; 1] = [3.0f32]
+    let vz_dt: [f32; 1] = [4.0f32]
+    let sx_dt: [f32; 1] = [0.0f32]
+    let sz_dt: [f32; 1] = [0.0f32]
+    assert native_game_crowd_integrate_2d_f32x4(
+        mut pz_dt,
+        mut pz_dt2,
+        mut vx_dt,
+        mut vz_dt,
+        sx_dt,
+        sz_dt,
+        1u32,
+        2.0f32,
+        0.0f32,
+    ) == 1i32
+    assert pz_dt[0] == 7.0f32 && pz_dt2[0] == -3.0f32
+    assert crd_t_approx(vx_dt[0], 1.2f32, 1.0e-5f32)
+    assert crd_t_approx(vz_dt[0], 1.6f32, 1.0e-5f32)
+}
+
+test "crowd_boids integrate rejects OOB and NaN params" {
+    let pos_x: [f32; 2] = [1.0f32, 2.0f32]
+    let pos_z: [f32; 2] = [3.0f32, 4.0f32]
+    let vel_x: [f32; 2] = [5.0f32, 6.0f32]
+    let vel_z: [f32; 2] = [7.0f32, 8.0f32]
+    let steer_x: [f32; 2] = [9.0f32, 10.0f32]
+    let steer_z: [f32; 2] = [11.0f32, 12.0f32]
+    let short: [f32; 1] = [13.0f32]
+
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+
+    // Invalid scalar parameters.
+    assert native_game_crowd_integrate_2d_f32x4(mut pos_x, mut pos_z, mut vel_x, mut vel_z, steer_x, steer_z, 2u32, 0.0f32, 0.1f32) == -1i32
+    assert native_game_crowd_integrate_2d_f32x4(mut pos_x, mut pos_z, mut vel_x, mut vel_z, steer_x, steer_z, 2u32, -1.0f32, 0.1f32) == -1i32
+    assert native_game_crowd_integrate_2d_f32x4(mut pos_x, mut pos_z, mut vel_x, mut vel_z, steer_x, steer_z, 2u32, nan, 0.1f32) == -1i32
+    assert native_game_crowd_integrate_2d_f32x4(mut pos_x, mut pos_z, mut vel_x, mut vel_z, steer_x, steer_z, 2u32, inf, 0.1f32) == -1i32
+    assert native_game_crowd_integrate_2d_f32x4(mut pos_x, mut pos_z, mut vel_x, mut vel_z, steer_x, steer_z, 2u32, 5.0f32, -0.1f32) == -1i32
+    assert native_game_crowd_integrate_2d_f32x4(mut pos_x, mut pos_z, mut vel_x, mut vel_z, steer_x, steer_z, 2u32, 5.0f32, nan) == -1i32
+    assert native_game_crowd_integrate_2d_f32x4(mut pos_x, mut pos_z, mut vel_x, mut vel_z, steer_x, steer_z, 2u32, 5.0f32, inf) == -1i32
+
+    // OOB slices.
+    assert native_game_crowd_integrate_2d_f32x4(mut short, mut pos_z, mut vel_x, mut vel_z, steer_x, steer_z, 2u32, 5.0f32, 0.1f32) == -1i32
+    assert native_game_crowd_integrate_2d_f32x4(mut pos_x, mut short, mut vel_x, mut vel_z, steer_x, steer_z, 2u32, 5.0f32, 0.1f32) == -1i32
+    assert native_game_crowd_integrate_2d_f32x4(mut pos_x, mut pos_z, mut short, mut vel_z, steer_x, steer_z, 2u32, 5.0f32, 0.1f32) == -1i32
+    assert native_game_crowd_integrate_2d_f32x4(mut pos_x, mut pos_z, mut vel_x, mut short, steer_x, steer_z, 2u32, 5.0f32, 0.1f32) == -1i32
+    assert native_game_crowd_integrate_2d_f32x4(mut pos_x, mut pos_z, mut vel_x, mut vel_z, short, steer_z, 2u32, 5.0f32, 0.1f32) == -1i32
+    assert native_game_crowd_integrate_2d_f32x4(mut pos_x, mut pos_z, mut vel_x, mut vel_z, steer_x, short, 2u32, 5.0f32, 0.1f32) == -1i32
+
+    // Count overflow.
+    assert native_game_crowd_integrate_2d_f32x4(mut pos_x, mut pos_z, mut vel_x, mut vel_z, steer_x, steer_z, 0x80000000u32, 5.0f32, 0.1f32) == -1i32
+    assert native_game_crowd_integrate_2d_f32x4(mut pos_x, mut pos_z, mut vel_x, mut vel_z, steer_x, steer_z, 0xFFFFFFFFu32, 5.0f32, 0.1f32) == -1i32
+
+    // Rejected calls must not modify any state.
+    assert pos_x[0] == 1.0f32 && pos_x[1] == 2.0f32
+    assert pos_z[0] == 3.0f32 && pos_z[1] == 4.0f32
+    assert vel_x[0] == 5.0f32 && vel_x[1] == 6.0f32
+    assert vel_z[0] == 7.0f32 && vel_z[1] == 8.0f32
+    assert steer_x[0] == 9.0f32 && steer_x[1] == 10.0f32
+    assert steer_z[0] == 11.0f32 && steer_z[1] == 12.0f32
+    assert short[0] == 13.0f32
+
+    // Non-finite state is rejected without modifying any output.
+    let bad_px: [f32; 2] = [nan, 2.0f32]
+    let bad_vz: [f32; 2] = [7.0f32, inf]
+    let bad_sx: [f32; 2] = [9.0f32, nan]
+    assert native_game_crowd_integrate_2d_f32x4(mut bad_px, mut pos_z, mut vel_x, mut vel_z, steer_x, steer_z, 2u32, 5.0f32, 0.1f32) == -1i32
+    assert native_game_crowd_integrate_2d_f32x4(mut pos_x, mut pos_z, mut vel_x, mut bad_vz, steer_x, steer_z, 2u32, 5.0f32, 0.1f32) == -1i32
+    assert native_game_crowd_integrate_2d_f32x4(mut pos_x, mut pos_z, mut vel_x, mut vel_z, bad_sx, steer_z, 2u32, 5.0f32, 0.1f32) == -1i32
+    assert bad_px[0] != bad_px[0] && bad_px[1] == 2.0f32
+    assert bad_vz[0] == 7.0f32 && !std.f32.is_finite(bad_vz[1])
+    assert bad_sx[0] == 9.0f32 && !std.f32.is_finite(bad_sx[1])
+    assert pos_x[0] == 1.0f32 && pos_x[1] == 2.0f32
+    assert pos_z[0] == 3.0f32 && pos_z[1] == 4.0f32
+    assert vel_x[0] == 5.0f32 && vel_x[1] == 6.0f32
+    assert vel_z[0] == 7.0f32 && vel_z[1] == 8.0f32
+    assert steer_x[0] == 9.0f32 && steer_x[1] == 10.0f32
+    assert steer_z[0] == 11.0f32 && steer_z[1] == 12.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "crowd_boids kernels run under @budget(max_heap_allocs: 0)" {
+    // Flow sample: 5 agents on a 2x2 grid.
+    let grid_vx: [f32; 4] = [0.0f32, 1.0f32, 2.0f32, 3.0f32]
+    let grid_vz: [f32; 4] = [4.0f32, 5.0f32, 6.0f32, 7.0f32]
+    let fx: [f32; 5] = [0.0f32; 5]
+    let fz: [f32; 5] = [0.0f32; 5]
+    let out_vx: [f32; 5] = [-1.0f32; 5]
+    let out_vz: [f32; 5] = [-1.0f32; 5]
+    assert crd_t_zero_flow_sample(
+        fx,
+        fz,
+        5u32,
+        grid_vx,
+        grid_vz,
+        2u32,
+        2u32,
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        mut out_vx,
+        mut out_vz,
+    ) == 5i32
+    assert out_vx[0] == 0.0f32 && out_vz[0] == 4.0f32
+    assert out_vx[4] == 0.0f32 && out_vz[4] == 4.0f32
+
+    // Circle avoidance: 5 agents overlapping one circle.
+    let ax: [f32; 5] = [0.0f32; 5]
+    let az: [f32; 5] = [0.0f32; 5]
+    let obs3: [f32; 3] = [1.0f32, 0.0f32, 1.0f32]
+    let steer_x: [f32; 5] = [0.0f32; 5]
+    let steer_z: [f32; 5] = [0.0f32; 5]
+    assert crd_t_zero_avoid_circles(
+        ax,
+        az,
+        0.5f32,
+        5u32,
+        obs3,
+        1u32,
+        2.0f32,
+        mut steer_x,
+        mut steer_z,
+    ) == 5i32
+    assert crd_t_approx(steer_x[0], -0.6666667f32, 1.0e-5f32)
+    assert crd_t_approx(steer_x[4], -0.6666667f32, 1.0e-5f32)
+    assert steer_z[0] == 0.0f32 && steer_z[4] == 0.0f32
+
+    // Integrate: 5 agents = one f32x4 chunk plus scalar tail.
+    let px: [f32; 5] = [0.0f32; 5]
+    let pz: [f32; 5] = [0.0f32; 5]
+    let vx: [f32; 5] = [3.0f32; 5]
+    let vz: [f32; 5] = [4.0f32; 5]
+    let sx: [f32; 5] = [0.0f32; 5]
+    let sz: [f32; 5] = [0.0f32; 5]
+    assert crd_t_zero_integrate(
+        mut px,
+        mut pz,
+        mut vx,
+        mut vz,
+        sx,
+        sz,
+        5u32,
+        2.0f32,
+        0.1f32,
+    ) == 5i32
+    assert crd_t_approx(vx[0], 1.2f32, 1.0e-5f32)
+    assert crd_t_approx(vz[0], 1.6f32, 1.0e-5f32)
+    assert crd_t_approx(px[0], 0.12f32, 1.0e-5f32)
+    assert crd_t_approx(pz[0], 0.16f32, 1.0e-5f32)
+    assert crd_t_approx(vx[4], 1.2f32, 1.0e-5f32)
+    assert crd_t_approx(vz[4], 1.6f32, 1.0e-5f32)
+    assert crd_t_approx(px[4], 0.12f32, 1.0e-5f32)
+    assert crd_t_approx(pz[4], 0.16f32, 1.0e-5f32)
+}

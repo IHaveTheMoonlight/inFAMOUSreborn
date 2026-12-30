@@ -1,0 +1,212 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Portable Radix-2 FFT / IFFT, Hann Window & SIMD Power-Spectrum Kernels
+//
+// All kernels use only portable `std.simd.f32x4` and scalar `std.f32` /
+// `std.f64` math, never architecture-specific intrinsics. Every kernel
+// validates all slice bounds before writing, returns -1i32 on invalid or OOB
+// input without modifying outputs, and performs zero heap allocations.
+// ============================================================================
+
+priv const FFT_FAST_MAX_N: u32 = 4096u32
+priv const FFT_FAST_I32_MAX: u32 = 2147483647u32
+priv const FFT_FAST_TWO_PI_F32: f32 = 6.283185307179586f32
+priv const FFT_FAST_TWO_PI_F64: f64 = 6.283185307179586476925286766559f64
+
+@inline
+@overflow(wrap)
+priv fn fft_fast_is_valid_pow2_n(n: u32) -> bool {
+    if n < 2u32 || n > FFT_FAST_MAX_N {
+        return false
+    }
+    (n & (n - 1u32)) == 0u32
+}
+
+@inline
+@overflow(wrap)
+priv fn fft_fast_bitrev_impl(mut re: [f32], mut im: [f32], n: u64) {
+    let j: u64 = 0u64
+    let i: u64 = 1u64
+    while i < n {
+        let bit: u64 = n >> 1u64
+        while (j & bit) != 0u64 {
+            j = j ^ bit
+            bit = bit >> 1u64
+        }
+        j = j ^ bit
+        if i < j {
+            let tr = re[i]
+            let ti = im[i]
+            re[i] = re[j]
+            im[i] = im[j]
+            re[j] = tr
+            im[j] = ti
+        }
+        i = i + 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn fft_fast_fft_impl(mut re: [f32], mut im: [f32], n: u64, inverse: u32) {
+    fft_fast_bitrev_impl(mut re, mut im, n)
+    let sign: f64 = if inverse != 0u32 { 1.0f64 } else { -1.0f64 }
+    let len: u64 = 2u64
+    while len <= n {
+        let ang = sign * FFT_FAST_TWO_PI_F64 / len.to_f64()
+        let wlen_r = std.f64.cos(ang)
+        let wlen_i = std.f64.sin(ang)
+        let half = len >> 1u64
+        let base: u64 = 0u64
+        while base < n {
+            let wr: f64 = 1.0f64
+            let wi: f64 = 0.0f64
+            let j: u64 = 0u64
+            while j < half {
+                let u = base + j
+                let v = u + half
+                let wrf = wr.to_f32()
+                let wif = wi.to_f32()
+                let vr = re[v] * wrf - im[v] * wif
+                let vi = re[v] * wif + im[v] * wrf
+                let ur = re[u]
+                let ui = im[u]
+                re[u] = ur + vr
+                im[u] = ui + vi
+                re[v] = ur - vr
+                im[v] = ui - vi
+                let nwr = wr * wlen_r - wi * wlen_i
+                let nwi = wr * wlen_i + wi * wlen_r
+                wr = nwr
+                wi = nwi
+                j = j + 1u64
+            }
+            base = base + len
+        }
+        len = len << 1u64
+    }
+    if inverse != 0u32 {
+        let scale = 1.0f32 / n.to_f32()
+        let k: u64 = 0u64
+        while k < n {
+            re[k] = re[k] * scale
+            im[k] = im[k] * scale
+            k = k + 1u64
+        }
+    }
+}
+
+// ============================================================================
+// Public Kernels
+// ============================================================================
+
+/// In-place bit-reversal permutation of `re[0..n]` and `im[0..n]`.
+/// `n` must be a power of two in [2, 4096]. Returns 1 on success, or -1i32
+/// without modifying outputs on invalid `n` or OOB slices.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_bitrev_permute_f32(mut re: [f32], mut im: [f32], n: u32) -> i32 {
+    if !fft_fast_is_valid_pow2_n(n) {
+        return -1i32
+    }
+    let nu = n.to_u64()
+    if re.len() < nu || im.len() < nu {
+        return -1i32
+    }
+    fft_fast_bitrev_impl(mut re, mut im, nu)
+    1i32
+}
+
+/// In-place radix-2 Cooley-Tukey FFT (`inverse == 0`) or scaled IFFT
+/// (`inverse != 0`) on `re[0..n]` / `im[0..n]`. `n` must be a power of two in
+/// [2, 4096]. The inverse transform scales all `n` outputs by `1.0 / n`.
+/// Returns 1 on success, or -1i32 without modifying outputs on invalid `n` or
+/// OOB slices.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_fft_radix2_f32(
+    mut re: [f32],
+    mut im: [f32],
+    n: u32,
+    inverse: u32,
+) -> i32 {
+    if !fft_fast_is_valid_pow2_n(n) {
+        return -1i32
+    }
+    let nu = n.to_u64()
+    if re.len() < nu || im.len() < nu {
+        return -1i32
+    }
+    fft_fast_fft_impl(mut re, mut im, nu, inverse)
+    1i32
+}
+
+/// Apply a Hann window `w[i] = 0.5 * (1 - cos(2*pi*i / (n - 1)))` to
+/// `src[0..n]`, writing `dst[0..n]`. For `n == 1` the sample passes through
+/// unchanged; endpoints are exactly 0.0. Returns `n` on success, or -1i32
+/// without modifying outputs on invalid `n` or OOB slices.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_apply_hann_window_f32(src: [f32], mut dst: [f32], n: u32) -> i32 {
+    if n < 1u32 || n > FFT_FAST_I32_MAX {
+        return -1i32
+    }
+    let nu = n.to_u64()
+    if src.len() < nu || dst.len() < nu {
+        return -1i32
+    }
+    if nu == 1u64 {
+        dst[0u64] = src[0u64]
+        return 1i32
+    }
+    let last = nu - 1u64
+    let last_f = last.to_f32()
+    let i: u64 = 0u64
+    while i < nu {
+        if i == 0u64 || i == last {
+            dst[i] = 0.0f32
+        } else {
+            let t = i.to_f32() / last_f
+            let w = 0.5f32 * (1.0f32 - std.f32.cos(FFT_FAST_TWO_PI_F32 * t))
+            dst[i] = src[i] * w
+        }
+        i = i + 1u64
+    }
+    n.to_i32()
+}
+
+/// Compute `out_pow[i] = re[i]*re[i] + im[i]*im[i]` for `0 <= i < count`
+/// using portable `std.simd.f32x4` (4 bins per vector plus scalar tail).
+/// Returns `count` on success, or -1i32 without modifying outputs on OOB
+/// slices or invalid `count`.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_fft_mag_sq_f32x4(
+    re: [f32],
+    im: [f32],
+    mut out_pow: [f32],
+    count: u32,
+) -> i32 {
+    if count > FFT_FAST_I32_MAX {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if re.len() < n || im.len() < n || out_pow.len() < n {
+        return -1i32
+    }
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let vr = std.simd.f32x4.load_slice(re, i)
+        let vi = std.simd.f32x4.load_slice(im, i)
+        let p = std.simd.f32x4.fma(vr, vr, std.simd.f32x4.mul(vi, vi))
+        std.simd.f32x4.store_slice(p, mut out_pow, i)
+        i = i + 4u64
+    }
+    while i < n {
+        out_pow[i] = re[i] * re[i] + im[i] * im[i]
+        i = i + 1u64
+    }
+    count.to_i32()
+}

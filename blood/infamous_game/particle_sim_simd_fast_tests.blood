@@ -1,0 +1,774 @@
+namespace infamous_game
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// particle_sim_simd_fast.blood
+//
+// Every test title contains "particle_sim" so
+//   blood test infamous_game -k particle_sim
+// runs the complete suite.
+//
+// Every private helper in this file is prefixed with ptcl_t_.
+// ============================================================================
+
+@overflow(wrap)
+priv fn ptcl_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn ptcl_t_zero_integrate(
+    mut px: [f32],
+    mut py: [f32],
+    mut pz: [f32],
+    mut vx: [f32],
+    mut vy: [f32],
+    mut vz: [f32],
+    mut life: [f32],
+    count: u32,
+    dt: f32,
+    gx: f32,
+    gy: f32,
+    gz: f32,
+    drag: f32,
+) -> i32 {
+    native_game_particle_integrate_soa_f32x4(
+        mut px,
+        mut py,
+        mut pz,
+        mut vx,
+        mut vy,
+        mut vz,
+        mut life,
+        count,
+        dt,
+        gx,
+        gy,
+        gz,
+        drag,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn ptcl_t_zero_compact(
+    mut px: [f32],
+    mut py: [f32],
+    mut pz: [f32],
+    mut vx: [f32],
+    mut vy: [f32],
+    mut vz: [f32],
+    mut life: [f32],
+    count: u32,
+) -> i32 {
+    native_game_particle_compact_alive(
+        mut px,
+        mut py,
+        mut pz,
+        mut vx,
+        mut vy,
+        mut vz,
+        mut life,
+        count,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn ptcl_t_zero_billboard(
+    px: [f32],
+    py: [f32],
+    pz: [f32],
+    sizes: [f32],
+    count: u32,
+    cam_right_3: [f32],
+    cam_up_3: [f32],
+    mut out_vtx_xyz: [f32],
+) -> i32 {
+    native_game_billboard_quads_batch(
+        px,
+        py,
+        pz,
+        sizes,
+        count,
+        cam_right_3,
+        cam_up_3,
+        mut out_vtx_xyz,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn ptcl_t_zero_color_fade(
+    life: [f32],
+    inv_max_life: [f32],
+    count: u32,
+    rgb_u32: u32,
+    mut out_rgba: [u32],
+) -> i32 {
+    native_game_color_fade_pack_rgba8(
+        life,
+        inv_max_life,
+        count,
+        rgb_u32,
+        mut out_rgba,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// 1. Semi-implicit Euler SoA integrator
+// ----------------------------------------------------------------------------
+
+test "particle_sim integrate gravity drag physics across counts" {
+    let counts: [u32; 7] = [0u32, 1u32, 3u32, 4u32, 15u32, 16u32, 64u32]
+    let dt = 0.05f32
+    let gx = 0.0f32
+    let gy = -9.8f32
+    let gz = 2.5f32
+    let drag = 0.98f32
+
+    let ci: u64 = 0u64
+    while ci < 7u64 {
+        let count = counts[ci]
+        let px: [f32; 64] = [0.0f32; 64]
+        let py: [f32; 64] = [0.0f32; 64]
+        let pz: [f32; 64] = [0.0f32; 64]
+        let vx: [f32; 64] = [0.0f32; 64]
+        let vy: [f32; 64] = [0.0f32; 64]
+        let vz: [f32; 64] = [0.0f32; 64]
+        let life: [f32; 64] = [0.0f32; 64]
+
+        let i: u64 = 0u64
+        while i < 64u64 {
+            let fi = i.to_f32()
+            px[i] = fi * 0.5f32
+            py[i] = 1.0f32 - fi * 0.25f32
+            pz[i] = fi * -0.1f32
+            vx[i] = 2.0f32 + fi * 0.1f32
+            vy[i] = -1.0f32 + fi * 0.05f32
+            vz[i] = fi * 0.3f32
+            life[i] = 0.5f32 - (i % 7u64).to_f32() * 0.1f32
+            i += 1u64
+        }
+
+        let alive = native_game_particle_integrate_soa_f32x4(
+            mut px,
+            mut py,
+            mut pz,
+            mut vx,
+            mut vy,
+            mut vz,
+            mut life,
+            count,
+            dt,
+            gx,
+            gy,
+            gz,
+            drag,
+        )
+
+        let expected_alive: i32 = 0i32
+        let j: u64 = 0u64
+        while j < count.to_u64() {
+            let fi = j.to_f32()
+            let px0 = fi * 0.5f32
+            let py0 = 1.0f32 - fi * 0.25f32
+            let pz0 = fi * -0.1f32
+            let vx0 = 2.0f32 + fi * 0.1f32
+            let vy0 = -1.0f32 + fi * 0.05f32
+            let vz0 = fi * 0.3f32
+            let life0 = 0.5f32 - (j % 7u64).to_f32() * 0.1f32
+
+            let nvx = (vx0 + gx * dt) * drag
+            let nvy = (vy0 + gy * dt) * drag
+            let nvz = (vz0 + gz * dt) * drag
+            let npx = px0 + nvx * dt
+            let npy = py0 + nvy * dt
+            let npz = pz0 + nvz * dt
+            let nlife = life0 - dt
+
+            assert ptcl_t_approx(vx[j], nvx, 1.0e-5f32)
+            assert ptcl_t_approx(vy[j], nvy, 1.0e-5f32)
+            assert ptcl_t_approx(vz[j], nvz, 1.0e-5f32)
+            assert ptcl_t_approx(px[j], npx, 1.0e-5f32)
+            assert ptcl_t_approx(py[j], npy, 1.0e-5f32)
+            assert ptcl_t_approx(pz[j], npz, 1.0e-5f32)
+            assert ptcl_t_approx(life[j], nlife, 1.0e-5f32)
+            if nlife > 0.0f32 {
+                expected_alive += 1i32
+            }
+            j += 1u64
+        }
+        assert alive == expected_alive
+
+        // Elements at or beyond count must be untouched.
+        let k = count.to_u64()
+        while k < 64u64 {
+            let fi = k.to_f32()
+            assert px[k] == fi * 0.5f32
+            assert py[k] == 1.0f32 - fi * 0.25f32
+            assert pz[k] == fi * -0.1f32
+            assert vx[k] == 2.0f32 + fi * 0.1f32
+            assert vy[k] == -1.0f32 + fi * 0.05f32
+            assert vz[k] == fi * 0.3f32
+            assert life[k] == 0.5f32 - (k % 7u64).to_f32() * 0.1f32
+            k += 1u64
+        }
+        ci += 1u64
+    }
+
+    // Explicit hand-checked semi-implicit Euler step:
+    //   v = (v + g*dt) * drag = (2 + 4*0.5) * 0.5 = 2
+    //   p = p + v*dt = 10 + 2*0.5 = 11
+    let hx: [f32; 1] = [10.0f32]
+    let hy: [f32; 1] = [0.0f32]
+    let hz: [f32; 1] = [0.0f32]
+    let hvx: [f32; 1] = [2.0f32]
+    let hvy: [f32; 1] = [0.0f32]
+    let hvz: [f32; 1] = [0.0f32]
+    let hlife: [f32; 1] = [1.0f32]
+    assert native_game_particle_integrate_soa_f32x4(
+        mut hx,
+        mut hy,
+        mut hz,
+        mut hvx,
+        mut hvy,
+        mut hvz,
+        mut hlife,
+        1u32,
+        0.5f32,
+        4.0f32,
+        0.0f32,
+        0.0f32,
+        0.5f32,
+    ) == 1i32
+    assert ptcl_t_approx(hvx[0], 2.0f32, 1.0e-6f32)
+    assert ptcl_t_approx(hx[0], 11.0f32, 1.0e-6f32)
+    assert ptcl_t_approx(hlife[0], 0.5f32, 1.0e-6f32)
+}
+
+test "particle_sim integrate rejects OOB and count overflow" {
+    let a: [f32; 2] = [1.0f32, 2.0f32]
+    let b: [f32; 2] = [3.0f32, 4.0f32]
+    let c: [f32; 2] = [5.0f32, 6.0f32]
+    let d: [f32; 2] = [7.0f32, 8.0f32]
+    let e: [f32; 2] = [9.0f32, 10.0f32]
+    let f: [f32; 2] = [11.0f32, 12.0f32]
+    let l: [f32; 2] = [1.0f32, 1.0f32]
+    let short: [f32; 1] = [42.0f32]
+
+    assert native_game_particle_integrate_soa_f32x4(mut short, mut b, mut c, mut d, mut e, mut f, mut l, 2u32, 0.1f32, 0.0f32, -1.0f32, 0.0f32, 1.0f32) == -1i32
+    assert native_game_particle_integrate_soa_f32x4(mut a, mut short, mut c, mut d, mut e, mut f, mut l, 2u32, 0.1f32, 0.0f32, -1.0f32, 0.0f32, 1.0f32) == -1i32
+    assert native_game_particle_integrate_soa_f32x4(mut a, mut b, mut short, mut d, mut e, mut f, mut l, 2u32, 0.1f32, 0.0f32, -1.0f32, 0.0f32, 1.0f32) == -1i32
+    assert native_game_particle_integrate_soa_f32x4(mut a, mut b, mut c, mut short, mut e, mut f, mut l, 2u32, 0.1f32, 0.0f32, -1.0f32, 0.0f32, 1.0f32) == -1i32
+    assert native_game_particle_integrate_soa_f32x4(mut a, mut b, mut c, mut d, mut short, mut f, mut l, 2u32, 0.1f32, 0.0f32, -1.0f32, 0.0f32, 1.0f32) == -1i32
+    assert native_game_particle_integrate_soa_f32x4(mut a, mut b, mut c, mut d, mut e, mut short, mut l, 2u32, 0.1f32, 0.0f32, -1.0f32, 0.0f32, 1.0f32) == -1i32
+    assert native_game_particle_integrate_soa_f32x4(mut a, mut b, mut c, mut d, mut e, mut f, mut short, 2u32, 0.1f32, 0.0f32, -1.0f32, 0.0f32, 1.0f32) == -1i32
+    assert native_game_particle_integrate_soa_f32x4(mut a, mut b, mut c, mut d, mut e, mut f, mut l, 0x80000000u32, 0.1f32, 0.0f32, -1.0f32, 0.0f32, 1.0f32) == -1i32
+    assert native_game_particle_integrate_soa_f32x4(mut a, mut b, mut c, mut d, mut e, mut f, mut l, 0xFFFFFFFFu32, 0.1f32, 0.0f32, -1.0f32, 0.0f32, 1.0f32) == -1i32
+
+    // Rejected calls must not mutate inputs.
+    assert a[0] == 1.0f32 && a[1] == 2.0f32
+    assert l[0] == 1.0f32 && l[1] == 1.0f32
+    assert short[0] == 42.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Alive-particle swap-with-last compaction
+// ----------------------------------------------------------------------------
+
+test "particle_sim compact_alive preserves survivors across counts" {
+    let counts: [u32; 7] = [0u32, 1u32, 3u32, 4u32, 15u32, 16u32, 64u32]
+    let ci: u64 = 0u64
+    while ci < 7u64 {
+        let count = counts[ci]
+        let px: [f32; 64] = [0.0f32; 64]
+        let py: [f32; 64] = [0.0f32; 64]
+        let pz: [f32; 64] = [0.0f32; 64]
+        let vx: [f32; 64] = [0.0f32; 64]
+        let vy: [f32; 64] = [0.0f32; 64]
+        let vz: [f32; 64] = [0.0f32; 64]
+        let life: [f32; 64] = [0.0f32; 64]
+
+        let expected_mask: u64 = 0u64
+        let expected_alive: u32 = 0u32
+        let i: u64 = 0u64
+        while i < 64u64 {
+            let fi = i.to_f32()
+            px[i] = fi
+            py[i] = fi * 2.0f32
+            pz[i] = fi * 3.0f32
+            vx[i] = fi * 4.0f32
+            vy[i] = fi * 5.0f32
+            vz[i] = fi * 6.0f32
+            let alive_i = (i % 5u64) != 0u64 && (i % 7u64) != 0u64
+            life[i] = if (i % 5u64) == 0u64 {
+                -1.0f32
+            } else if (i % 7u64) == 0u64 {
+                0.0f32
+            } else {
+                1.0f32 + fi * 0.01f32
+            }
+            if alive_i && i < count.to_u64() {
+                expected_mask |= 1u64 << i
+                expected_alive += 1u32
+            }
+            i += 1u64
+        }
+
+        let new_alive = native_game_particle_compact_alive(
+            mut px,
+            mut py,
+            mut pz,
+            mut vx,
+            mut vy,
+            mut vz,
+            mut life,
+            count,
+        )
+        assert new_alive == expected_alive.to_i32()
+
+        let seen: u64 = 0u64
+        let k: u64 = 0u64
+        while k < new_alive.to_u64() {
+            assert life[k] > 0.0f32
+            let fid = px[k]
+            let id = fid.to_u32().to_u64()
+            assert id < count.to_u64()
+            assert (seen & (1u64 << id)) == 0u64
+            seen |= 1u64 << id
+            assert ptcl_t_approx(py[k], fid * 2.0f32, 1.0e-5f32)
+            assert ptcl_t_approx(pz[k], fid * 3.0f32, 1.0e-5f32)
+            assert ptcl_t_approx(vx[k], fid * 4.0f32, 1.0e-5f32)
+            assert ptcl_t_approx(vy[k], fid * 5.0f32, 1.0e-5f32)
+            assert ptcl_t_approx(vz[k], fid * 6.0f32, 1.0e-5f32)
+            assert ptcl_t_approx(life[k], 1.0f32 + fid * 0.01f32, 1.0e-5f32)
+            k += 1u64
+        }
+        assert seen == expected_mask
+
+        // Everything in the dead tail must have life <= 0.
+        let t: u64 = new_alive.to_u64()
+        while t < count.to_u64() {
+            assert life[t] <= 0.0f32
+            t += 1u64
+        }
+        ci += 1u64
+    }
+
+    // Single live particle stays untouched.
+    let sx: [f32; 1] = [7.0f32]
+    let sy: [f32; 1] = [8.0f32]
+    let sz: [f32; 1] = [9.0f32]
+    let svx: [f32; 1] = [10.0f32]
+    let svy: [f32; 1] = [11.0f32]
+    let svz: [f32; 1] = [12.0f32]
+    let slife: [f32; 1] = [2.0f32]
+    assert native_game_particle_compact_alive(mut sx, mut sy, mut sz, mut svx, mut svy, mut svz, mut slife, 1u32) == 1i32
+    assert sx[0] == 7.0f32 && sy[0] == 8.0f32 && sz[0] == 9.0f32
+    assert svx[0] == 10.0f32 && svy[0] == 11.0f32 && svz[0] == 12.0f32
+    assert slife[0] == 2.0f32
+
+    // Single dead particle (life == 0 boundary) compacts to zero.
+    let dlife: [f32; 1] = [0.0f32]
+    assert native_game_particle_compact_alive(mut sx, mut sy, mut sz, mut svx, mut svy, mut svz, mut dlife, 1u32) == 0i32
+}
+
+test "particle_sim compact_alive rejects OOB and count overflow" {
+    let a: [f32; 2] = [1.0f32, 2.0f32]
+    let b: [f32; 2] = [3.0f32, 4.0f32]
+    let c: [f32; 2] = [5.0f32, 6.0f32]
+    let d: [f32; 2] = [7.0f32, 8.0f32]
+    let e: [f32; 2] = [9.0f32, 10.0f32]
+    let f: [f32; 2] = [11.0f32, 12.0f32]
+    let l: [f32; 2] = [1.0f32, 1.0f32]
+    let short: [f32; 1] = [-5.0f32]
+
+    assert native_game_particle_compact_alive(mut short, mut b, mut c, mut d, mut e, mut f, mut l, 2u32) == -1i32
+    assert native_game_particle_compact_alive(mut a, mut short, mut c, mut d, mut e, mut f, mut l, 2u32) == -1i32
+    assert native_game_particle_compact_alive(mut a, mut b, mut short, mut d, mut e, mut f, mut l, 2u32) == -1i32
+    assert native_game_particle_compact_alive(mut a, mut b, mut c, mut short, mut e, mut f, mut l, 2u32) == -1i32
+    assert native_game_particle_compact_alive(mut a, mut b, mut c, mut d, mut short, mut f, mut l, 2u32) == -1i32
+    assert native_game_particle_compact_alive(mut a, mut b, mut c, mut d, mut e, mut short, mut l, 2u32) == -1i32
+    assert native_game_particle_compact_alive(mut a, mut b, mut c, mut d, mut e, mut f, mut short, 2u32) == -1i32
+    assert native_game_particle_compact_alive(mut a, mut b, mut c, mut d, mut e, mut f, mut l, 0x80000000u32) == -1i32
+    assert native_game_particle_compact_alive(mut a, mut b, mut c, mut d, mut e, mut f, mut l, 0xFFFFFFFFu32) == -1i32
+
+    assert a[0] == 1.0f32 && a[1] == 2.0f32
+    assert l[0] == 1.0f32 && l[1] == 1.0f32
+    assert short[0] == -5.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Camera-aligned billboard quad batch
+// ----------------------------------------------------------------------------
+
+test "particle_sim billboard quads orthogonality size across counts" {
+    let counts: [u32; 7] = [0u32, 1u32, 3u32, 4u32, 15u32, 16u32, 64u32]
+    let right: [f32; 3] = [0.6f32, 0.8f32, 0.0f32]
+    let up: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+
+    let ci: u64 = 0u64
+    while ci < 7u64 {
+        let count = counts[ci]
+        let px: [f32; 64] = [0.0f32; 64]
+        let py: [f32; 64] = [0.0f32; 64]
+        let pz: [f32; 64] = [0.0f32; 64]
+        let sizes: [f32; 64] = [0.0f32; 64]
+        let i: u64 = 0u64
+        while i < 64u64 {
+            let fi = i.to_f32()
+            px[i] = fi * 1.5f32 - 3.0f32
+            py[i] = fi * 0.75f32
+            pz[i] = 2.0f32 - fi * 0.5f32
+            sizes[i] = 0.5f32 + fi * 0.25f32
+            i += 1u64
+        }
+
+        let out: [f32; 768] = [-999.0f32; 768]
+        let ret = native_game_billboard_quads_batch(
+            px,
+            py,
+            pz,
+            sizes,
+            count,
+            right,
+            up,
+            mut out,
+        )
+        assert ret == count.to_i32()
+
+        // Nothing beyond count * 12 may be written.
+        if count < 64u32 {
+            assert out[count.to_u64() * 12u64] == -999.0f32
+        }
+
+        let j: u64 = 0u64
+        while j < count.to_u64() {
+            let o = j * 12u64
+            let c0x = out[o]
+            let c0y = out[o + 1u64]
+            let c0z = out[o + 2u64]
+            let c1x = out[o + 3u64]
+            let c1y = out[o + 4u64]
+            let c1z = out[o + 5u64]
+            let c2x = out[o + 6u64]
+            let c2y = out[o + 7u64]
+            let c2z = out[o + 8u64]
+            let c3x = out[o + 9u64]
+            let c3y = out[o + 10u64]
+            let c3z = out[o + 11u64]
+
+            // Quad is centered on the particle.
+            assert ptcl_t_approx(c0x + c2x, px[j] * 2.0f32, 1.0e-4f32)
+            assert ptcl_t_approx(c0y + c2y, py[j] * 2.0f32, 1.0e-4f32)
+            assert ptcl_t_approx(c0z + c2z, pz[j] * 2.0f32, 1.0e-4f32)
+            assert ptcl_t_approx(c1x + c3x, px[j] * 2.0f32, 1.0e-4f32)
+            assert ptcl_t_approx(c1y + c3y, py[j] * 2.0f32, 1.0e-4f32)
+            assert ptcl_t_approx(c1z + c3z, pz[j] * 2.0f32, 1.0e-4f32)
+
+            // Right edge c1 - c0 and up edge c3 - c0 match camera basis * size.
+            let sz = sizes[j]
+            let erx = c1x - c0x
+            let ery = c1y - c0y
+            let erz = c1z - c0z
+            let eux = c3x - c0x
+            let euy = c3y - c0y
+            let euz = c3z - c0z
+            assert ptcl_t_approx(erx, right[0] * sz, 1.0e-4f32)
+            assert ptcl_t_approx(ery, right[1] * sz, 1.0e-4f32)
+            assert ptcl_t_approx(erz, right[2] * sz, 1.0e-4f32)
+            assert ptcl_t_approx(eux, up[0] * sz, 1.0e-4f32)
+            assert ptcl_t_approx(euy, up[1] * sz, 1.0e-4f32)
+            assert ptcl_t_approx(euz, up[2] * sz, 1.0e-4f32)
+
+            // Opposite edges mirror the same basis vectors.
+            assert ptcl_t_approx(c2x - c3x, erx, 1.0e-4f32)
+            assert ptcl_t_approx(c2y - c3y, ery, 1.0e-4f32)
+            assert ptcl_t_approx(c2z - c3z, erz, 1.0e-4f32)
+            assert ptcl_t_approx(c2x - c1x, eux, 1.0e-4f32)
+            assert ptcl_t_approx(c2y - c1y, euy, 1.0e-4f32)
+            assert ptcl_t_approx(c2z - c1z, euz, 1.0e-4f32)
+
+            // Edges are orthogonal and have length == size (unit camera basis).
+            let dot = erx * eux + ery * euy + erz * euz
+            assert ptcl_t_approx(dot, 0.0f32, 1.0e-3f32)
+            let rlen2 = erx * erx + ery * ery + erz * erz
+            let ulen2 = eux * eux + euy * euy + euz * euz
+            assert ptcl_t_approx(rlen2, sz * sz, 1.0e-3f32)
+            assert ptcl_t_approx(ulen2, sz * sz, 1.0e-3f32)
+            j += 1u64
+        }
+        ci += 1u64
+    }
+}
+
+test "particle_sim billboard rejects OOB and count overflow" {
+    let px: [f32; 2] = [1.0f32, 2.0f32]
+    let py: [f32; 2] = [3.0f32, 4.0f32]
+    let pz: [f32; 2] = [5.0f32, 6.0f32]
+    let sizes: [f32; 2] = [1.0f32, 2.0f32]
+    let short: [f32; 1] = [1.0f32]
+    let right: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let up: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let short_basis: [f32; 2] = [1.0f32, 0.0f32]
+    let out: [f32; 24] = [-7.0f32; 24]
+    let short_out: [f32; 23] = [-7.0f32; 23]
+
+    assert native_game_billboard_quads_batch(short, py, pz, sizes, 2u32, right, up, mut out) == -1i32
+    assert native_game_billboard_quads_batch(px, short, pz, sizes, 2u32, right, up, mut out) == -1i32
+    assert native_game_billboard_quads_batch(px, py, short, sizes, 2u32, right, up, mut out) == -1i32
+    assert native_game_billboard_quads_batch(px, py, pz, short, 2u32, right, up, mut out) == -1i32
+    assert native_game_billboard_quads_batch(px, py, pz, sizes, 2u32, short_basis, up, mut out) == -1i32
+    assert native_game_billboard_quads_batch(px, py, pz, sizes, 2u32, right, short_basis, mut out) == -1i32
+    assert native_game_billboard_quads_batch(px, py, pz, sizes, 2u32, right, up, mut short_out) == -1i32
+    assert native_game_billboard_quads_batch(px, py, pz, sizes, 0x80000000u32, right, up, mut out) == -1i32
+    assert native_game_billboard_quads_batch(px, py, pz, sizes, 0xFFFFFFFFu32, right, up, mut out) == -1i32
+
+    assert out[0] == -7.0f32
+    assert short_out[0] == -7.0f32
+
+    let zero_out: [f32; 4] = [11.0f32, 12.0f32, 13.0f32, 14.0f32]
+    assert native_game_billboard_quads_batch(px, py, pz, sizes, 0u32, right, up, mut zero_out) == 0i32
+    assert zero_out[0] == 11.0f32 && zero_out[3] == 14.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 4. Color fade RGBA8 packer
+// ----------------------------------------------------------------------------
+
+test "particle_sim color_fade_pack clamping and NaN safety across counts" {
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let counts: [u32; 7] = [0u32, 1u32, 3u32, 4u32, 15u32, 16u32, 64u32]
+    let rgb = 0xABC12345u32
+    let rgb_masked = rgb & 0x00FFFFFFu32
+
+    let ci: u64 = 0u64
+    while ci < 7u64 {
+        let count = counts[ci]
+        let life: [f32; 64] = [0.0f32; 64]
+        let inv: [f32; 64] = [0.0f32; 64]
+        let i: u64 = 0u64
+        while i < 64u64 {
+            let kind = i % 16u64
+            if kind == 0u64 {
+                life[i] = 0.0f32
+                inv[i] = 1.0f32
+            } else if kind == 1u64 {
+                life[i] = 1.0f32
+                inv[i] = 1.0f32
+            } else if kind == 2u64 {
+                life[i] = 0.5f32
+                inv[i] = 1.0f32
+            } else if kind == 3u64 {
+                life[i] = 2.0f32
+                inv[i] = 1.0f32
+            } else if kind == 4u64 {
+                life[i] = -1.0f32
+                inv[i] = 1.0f32
+            } else if kind == 5u64 {
+                life[i] = 0.25f32
+                inv[i] = 0.5f32
+            } else if kind == 6u64 {
+                life[i] = nan
+                inv[i] = 1.0f32
+            } else if kind == 7u64 {
+                life[i] = 1.0f32
+                inv[i] = nan
+            } else if kind == 8u64 {
+                life[i] = 0.0f32
+                inv[i] = inf
+            } else if kind == 9u64 {
+                life[i] = inf
+                inv[i] = 0.0f32
+            } else if kind == 10u64 {
+                life[i] = inf
+                inv[i] = 1.0f32
+            } else if kind == 11u64 {
+                life[i] = -inf
+                inv[i] = 1.0f32
+            } else if kind == 12u64 {
+                life[i] = 1.0f32
+                inv[i] = 0.0f32
+            } else if kind == 13u64 {
+                life[i] = 10.0f32
+                inv[i] = -1.0f32
+            } else if kind == 14u64 {
+                life[i] = 1.0f32
+                inv[i] = 2.0f32
+            } else {
+                life[i] = 0.5f32
+                inv[i] = 2.0f32
+            }
+            i += 1u64
+        }
+
+        let out: [u32; 64] = [0xDEADBEEFu32; 64]
+        let ret = native_game_color_fade_pack_rgba8(
+            life,
+            inv,
+            count,
+            rgb,
+            mut out,
+        )
+        assert ret == count.to_i32()
+
+        // Nothing beyond count may be written.
+        if count < 64u32 {
+            assert out[count.to_u64()] == 0xDEADBEEFu32
+        }
+
+        let j: u64 = 0u64
+        while j < count.to_u64() {
+            let t = life[j] * inv[j]
+            let alpha_f = if t >= 0.0f32 {
+                if t > 1.0f32 { 1.0f32 } else { t }
+            } else {
+                0.0f32
+            }
+            let expected_alpha = (alpha_f * 255.0f32).to_u32()
+            let want = (expected_alpha << 24u32) | rgb_masked
+            assert out[j] == want
+            j += 1u64
+        }
+
+        // Explicit checks for the first 16 pattern entries (when present).
+        if count >= 16u32 {
+            assert out[0] == rgb_masked
+            assert out[1] == (0xFFu32 << 24u32) | rgb_masked
+            assert out[2] == (127u32 << 24u32) | rgb_masked
+            assert out[3] == (255u32 << 24u32) | rgb_masked
+            assert out[4] == rgb_masked
+            assert out[5] == (31u32 << 24u32) | rgb_masked
+            assert out[6] == rgb_masked
+            assert out[7] == rgb_masked
+            assert out[8] == rgb_masked
+            assert out[9] == rgb_masked
+            assert out[10] == (255u32 << 24u32) | rgb_masked
+            assert out[11] == rgb_masked
+            assert out[12] == rgb_masked
+            assert out[13] == rgb_masked
+            assert out[14] == (255u32 << 24u32) | rgb_masked
+            assert out[15] == (255u32 << 24u32) | rgb_masked
+        }
+        ci += 1u64
+    }
+}
+
+test "particle_sim color_fade rejects OOB and count overflow" {
+    let life: [f32; 2] = [1.0f32, 1.0f32]
+    let inv: [f32; 2] = [1.0f32, 1.0f32]
+    let short: [f32; 1] = [1.0f32]
+    let out: [u32; 2] = [7u32, 8u32]
+    let short_out: [u32; 1] = [7u32]
+
+    assert native_game_color_fade_pack_rgba8(short, inv, 2u32, 0x112233u32, mut out) == -1i32
+    assert native_game_color_fade_pack_rgba8(life, short, 2u32, 0x112233u32, mut out) == -1i32
+    assert native_game_color_fade_pack_rgba8(life, inv, 2u32, 0x112233u32, mut short_out) == -1i32
+    assert native_game_color_fade_pack_rgba8(life, inv, 0x80000000u32, 0x112233u32, mut out) == -1i32
+    assert native_game_color_fade_pack_rgba8(life, inv, 0xFFFFFFFFu32, 0x112233u32, mut out) == -1i32
+
+    assert out[0] == 7u32 && out[1] == 8u32
+    assert short_out[0] == 7u32
+
+    let zero_out: [u32; 1] = [99u32]
+    assert native_game_color_fade_pack_rgba8(life, inv, 0u32, 0x112233u32, mut zero_out) == 0i32
+    assert zero_out[0] == 99u32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "particle_sim kernels run under @budget(max_heap_allocs: 0)" {
+    // Integrate: 5 particles = one f32x4 chunk + scalar tail.
+    let px: [f32; 5] = [0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let py: [f32; 5] = [0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let pz: [f32; 5] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let vx: [f32; 5] = [1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let vy: [f32; 5] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let vz: [f32; 5] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let life: [f32; 5] = [10.0f32, 10.0f32, 10.0f32, 10.0f32, 10.0f32]
+    assert ptcl_t_zero_integrate(
+        mut px,
+        mut py,
+        mut pz,
+        mut vx,
+        mut vy,
+        mut vz,
+        mut life,
+        5u32,
+        0.1f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        1.0f32,
+    ) == 5i32
+    assert ptcl_t_approx(px[0], 0.1f32, 1.0e-5f32)
+    assert ptcl_t_approx(px[4], 4.1f32, 1.0e-5f32)
+
+    // Compact: particle 1 is dead -> 4 survivors.
+    let cpx: [f32; 5] = [10.0f32, 11.0f32, 12.0f32, 13.0f32, 14.0f32]
+    let cpy: [f32; 5] = [0.0f32; 5]
+    let cpz: [f32; 5] = [0.0f32; 5]
+    let cvx: [f32; 5] = [0.0f32; 5]
+    let cvy: [f32; 5] = [0.0f32; 5]
+    let cvz: [f32; 5] = [0.0f32; 5]
+    let clife: [f32; 5] = [1.0f32, -1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    assert ptcl_t_zero_compact(
+        mut cpx,
+        mut cpy,
+        mut cpz,
+        mut cvx,
+        mut cvy,
+        mut cvz,
+        mut clife,
+        5u32,
+    ) == 4i32
+
+    // Billboard: 5 particles -> 60 output floats.
+    let bpx: [f32; 5] = [0.0f32; 5]
+    let bpy: [f32; 5] = [0.0f32; 5]
+    let bpz: [f32; 5] = [0.0f32; 5]
+    let bsz: [f32; 5] = [2.0f32; 5]
+    let right: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let up: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let b_out: [f32; 60] = [0.0f32; 60]
+    assert ptcl_t_zero_billboard(
+        bpx,
+        bpy,
+        bpz,
+        bsz,
+        5u32,
+        right,
+        up,
+        mut b_out,
+    ) == 5i32
+    assert ptcl_t_approx(b_out[0], -1.0f32, 1.0e-5f32)
+    assert ptcl_t_approx(b_out[48], -1.0f32, 1.0e-5f32)
+
+    // Color fade: 5 particles -> 5 packed RGBA words.
+    let flife: [f32; 5] = [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32]
+    let finv: [f32; 5] = [1.0f32; 5]
+    let f_out: [u32; 5] = [0u32; 5]
+    assert ptcl_t_zero_color_fade(
+        flife,
+        finv,
+        5u32,
+        0x112233u32,
+        mut f_out,
+    ) == 5i32
+    assert f_out[0] == 0x00112233u32
+    assert f_out[4] == 0xFF112233u32
+}

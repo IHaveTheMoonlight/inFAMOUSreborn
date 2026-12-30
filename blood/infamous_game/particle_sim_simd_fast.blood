@@ -1,0 +1,409 @@
+namespace infamous_game
+
+// ============================================================================
+// Portable Particle Simulation & Billboard Kernels (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation Structure-of-Arrays (SoA) particle
+// kernels built only from portable std.simd.f32x4 operations and scalar f32
+// math. No x86, AVX2, NEON, or vendor-specific intrinsics are used, so the
+// same code runs well on every CPU and GPU backend Blood targets.
+//
+//   - Semi-implicit Euler particle integrator (gravity + drag + lifetime)
+//   - In-place swap-with-last alive-particle compaction
+//   - Camera-aligned billboard quad vertex batch (lightning/spark/smoke)
+//   - Color fade RGBA8 packer with clamped alpha and NaN safety
+//
+// Every public kernel is @budget(max_heap_allocs: 0) and @overflow(wrap),
+// validates all slice bounds up front, and returns -1i32 on out-of-bounds
+// input or count overflow. Kernels return the processed/alive count otherwise.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 1. Semi-implicit Euler SoA particle integration
+//
+// For each particle:
+//   v = (v + g * dt) * drag
+//   p += v * dt
+//   life -= dt
+// Returns the number of particles with life > 0 after the step. NaN lifetimes
+// are treated as dead (the > 0 comparison is false).
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_particle_integrate_soa_f32x4(
+    mut px: [f32],
+    mut py: [f32],
+    mut pz: [f32],
+    mut vx: [f32],
+    mut vy: [f32],
+    mut vz: [f32],
+    mut life: [f32],
+    count: u32,
+    dt: f32,
+    gx: f32,
+    gy: f32,
+    gz: f32,
+    drag: f32,
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if px.len() < n
+        || py.len() < n
+        || pz.len() < n
+        || vx.len() < n
+        || vy.len() < n
+        || vz.len() < n
+        || life.len() < n
+    {
+        return -1i32
+    }
+    if count == 0u32 {
+        return 0i32
+    }
+
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let dt_v = std.simd.f32x4.splat(dt)
+    let gx_dt_v = std.simd.f32x4.splat(gx * dt)
+    let gy_dt_v = std.simd.f32x4.splat(gy * dt)
+    let gz_dt_v = std.simd.f32x4.splat(gz * dt)
+    let drag_v = std.simd.f32x4.splat(drag)
+
+    let alive: u32 = 0u32
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let vxv = std.simd.f32x4.mul(
+            std.simd.f32x4.add(std.simd.f32x4.load_slice(vx, i), gx_dt_v),
+            drag_v,
+        )
+        let vyv = std.simd.f32x4.mul(
+            std.simd.f32x4.add(std.simd.f32x4.load_slice(vy, i), gy_dt_v),
+            drag_v,
+        )
+        let vzv = std.simd.f32x4.mul(
+            std.simd.f32x4.add(std.simd.f32x4.load_slice(vz, i), gz_dt_v),
+            drag_v,
+        )
+        std.simd.f32x4.store_slice(vxv, mut vx, i)
+        std.simd.f32x4.store_slice(vyv, mut vy, i)
+        std.simd.f32x4.store_slice(vzv, mut vz, i)
+
+        let pxv = std.simd.f32x4.add(
+            std.simd.f32x4.load_slice(px, i),
+            std.simd.f32x4.mul(vxv, dt_v),
+        )
+        let pyv = std.simd.f32x4.add(
+            std.simd.f32x4.load_slice(py, i),
+            std.simd.f32x4.mul(vyv, dt_v),
+        )
+        let pzv = std.simd.f32x4.add(
+            std.simd.f32x4.load_slice(pz, i),
+            std.simd.f32x4.mul(vzv, dt_v),
+        )
+        std.simd.f32x4.store_slice(pxv, mut px, i)
+        std.simd.f32x4.store_slice(pyv, mut py, i)
+        std.simd.f32x4.store_slice(pzv, mut pz, i)
+
+        let life_v = std.simd.f32x4.sub(std.simd.f32x4.load_slice(life, i), dt_v)
+        std.simd.f32x4.store_slice(life_v, mut life, i)
+        let alive_mask = life_v > zero
+        alive += std.u32.popcount(std.simd.boolx4.bitmask(alive_mask))
+        i += 4u64
+    }
+
+    while i < n {
+        vx[i] = (vx[i] + gx * dt) * drag
+        vy[i] = (vy[i] + gy * dt) * drag
+        vz[i] = (vz[i] + gz * dt) * drag
+        px[i] = px[i] + vx[i] * dt
+        py[i] = py[i] + vy[i] * dt
+        pz[i] = pz[i] + vz[i] * dt
+        life[i] = life[i] - dt
+        if life[i] > 0.0f32 {
+            alive += 1u32
+        }
+        i += 1u64
+    }
+    alive.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. In-place O(N) swap-with-last alive compaction
+//
+// Dead particles (life <= 0.0) are swapped with the last live slot and the
+// live region shrinks from the end. Survivors keep their original fields, but
+// their order may change; every slot at or beyond the returned alive count is
+// dead. Returns the new alive count.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_particle_compact_alive(
+    mut px: [f32],
+    mut py: [f32],
+    mut pz: [f32],
+    mut vx: [f32],
+    mut vy: [f32],
+    mut vz: [f32],
+    mut life: [f32],
+    count: u32,
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if px.len() < n
+        || py.len() < n
+        || pz.len() < n
+        || vx.len() < n
+        || vy.len() < n
+        || vz.len() < n
+        || life.len() < n
+    {
+        return -1i32
+    }
+    if count == 0u32 {
+        return 0i32
+    }
+
+    let alive: u64 = n
+    let i: u64 = 0u64
+    while i < alive {
+        if life[i] <= 0.0f32 {
+            let last = alive - 1u64
+            if i != last {
+                let tpx = px[i]
+                let tpy = py[i]
+                let tpz = pz[i]
+                let tvx = vx[i]
+                let tvy = vy[i]
+                let tvz = vz[i]
+                let tlife = life[i]
+
+                px[i] = px[last]
+                py[i] = py[last]
+                pz[i] = pz[last]
+                vx[i] = vx[last]
+                vy[i] = vy[last]
+                vz[i] = vz[last]
+                life[i] = life[last]
+
+                px[last] = tpx
+                py[last] = tpy
+                pz[last] = tpz
+                vx[last] = tvx
+                vy[last] = tvy
+                vz[last] = tvz
+                life[last] = tlife
+            }
+            alive -= 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    alive.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. Camera-aligned billboard quad vertex batch
+//
+// For each particle, emits 4 corners of a quad in out_vtx_xyz (12 floats per
+// particle, xyz interleaved):
+//   c0 = p - right*half - up*half   (bottom-left)
+//   c1 = p + right*half - up*half   (bottom-right)
+//   c2 = p + right*half + up*half   (top-right)
+//   c3 = p - right*half + up*half   (top-left)
+// where half = sizes[i] * 0.5, so the quad edge length equals sizes[i] when
+// cam_right_3 and cam_up_3 are orthonormal. The camera basis is used as given
+// (not normalized) to keep the kernel division-free and SIMD-friendly.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_billboard_quads_batch(
+    px: [f32],
+    py: [f32],
+    pz: [f32],
+    sizes: [f32],
+    count: u32,
+    cam_right_3: [f32],
+    cam_up_3: [f32],
+    mut out_vtx_xyz: [f32],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if cam_right_3.len() < 3u64 || cam_up_3.len() < 3u64 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if px.len() < n
+        || py.len() < n
+        || pz.len() < n
+        || sizes.len() < n
+        || out_vtx_xyz.len() < n * 12u64
+    {
+        return -1i32
+    }
+    if count == 0u32 {
+        return 0i32
+    }
+
+    let rx = cam_right_3[0u64]
+    let ry = cam_right_3[1u64]
+    let rz = cam_right_3[2u64]
+    let ux = cam_up_3[0u64]
+    let uy = cam_up_3[1u64]
+    let uz = cam_up_3[2u64]
+
+    let rxv = std.simd.f32x4.splat(rx)
+    let ryv = std.simd.f32x4.splat(ry)
+    let rzv = std.simd.f32x4.splat(rz)
+    let uxv = std.simd.f32x4.splat(ux)
+    let uyv = std.simd.f32x4.splat(uy)
+    let uzv = std.simd.f32x4.splat(uz)
+    let half_v = std.simd.f32x4.splat(0.5f32)
+
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let pxs = std.simd.f32x4.load_slice(px, i)
+        let pys = std.simd.f32x4.load_slice(py, i)
+        let pzs = std.simd.f32x4.load_slice(pz, i)
+        let halves = std.simd.f32x4.mul(std.simd.f32x4.load_slice(sizes, i), half_v)
+        let rxs = std.simd.f32x4.mul(rxv, halves)
+        let rys = std.simd.f32x4.mul(ryv, halves)
+        let rzs = std.simd.f32x4.mul(rzv, halves)
+        let uxs = std.simd.f32x4.mul(uxv, halves)
+        let uys = std.simd.f32x4.mul(uyv, halves)
+        let uzs = std.simd.f32x4.mul(uzv, halves)
+
+        let c0x = std.simd.f32x4.to_array(std.simd.f32x4.sub(std.simd.f32x4.sub(pxs, rxs), uxs))
+        let c0y = std.simd.f32x4.to_array(std.simd.f32x4.sub(std.simd.f32x4.sub(pys, rys), uys))
+        let c0z = std.simd.f32x4.to_array(std.simd.f32x4.sub(std.simd.f32x4.sub(pzs, rzs), uzs))
+        let c1x = std.simd.f32x4.to_array(std.simd.f32x4.sub(std.simd.f32x4.add(pxs, rxs), uxs))
+        let c1y = std.simd.f32x4.to_array(std.simd.f32x4.sub(std.simd.f32x4.add(pys, rys), uys))
+        let c1z = std.simd.f32x4.to_array(std.simd.f32x4.sub(std.simd.f32x4.add(pzs, rzs), uzs))
+        let c2x = std.simd.f32x4.to_array(std.simd.f32x4.add(std.simd.f32x4.add(pxs, rxs), uxs))
+        let c2y = std.simd.f32x4.to_array(std.simd.f32x4.add(std.simd.f32x4.add(pys, rys), uys))
+        let c2z = std.simd.f32x4.to_array(std.simd.f32x4.add(std.simd.f32x4.add(pzs, rzs), uzs))
+        let c3x = std.simd.f32x4.to_array(std.simd.f32x4.add(std.simd.f32x4.sub(pxs, rxs), uxs))
+        let c3y = std.simd.f32x4.to_array(std.simd.f32x4.add(std.simd.f32x4.sub(pys, rys), uys))
+        let c3z = std.simd.f32x4.to_array(std.simd.f32x4.add(std.simd.f32x4.sub(pzs, rzs), uzs))
+
+        let lane: u64 = 0u64
+        while lane < 4u64 {
+            let o = (i + lane) * 12u64
+            out_vtx_xyz[o] = c0x[lane]
+            out_vtx_xyz[o + 1u64] = c0y[lane]
+            out_vtx_xyz[o + 2u64] = c0z[lane]
+            out_vtx_xyz[o + 3u64] = c1x[lane]
+            out_vtx_xyz[o + 4u64] = c1y[lane]
+            out_vtx_xyz[o + 5u64] = c1z[lane]
+            out_vtx_xyz[o + 6u64] = c2x[lane]
+            out_vtx_xyz[o + 7u64] = c2y[lane]
+            out_vtx_xyz[o + 8u64] = c2z[lane]
+            out_vtx_xyz[o + 9u64] = c3x[lane]
+            out_vtx_xyz[o + 10u64] = c3y[lane]
+            out_vtx_xyz[o + 11u64] = c3z[lane]
+            lane += 1u64
+        }
+        i += 4u64
+    }
+
+    while i < n {
+        let cx = px[i]
+        let cy = py[i]
+        let cz = pz[i]
+        let half = sizes[i] * 0.5f32
+        let rxh = rx * half
+        let ryh = ry * half
+        let rzh = rz * half
+        let uxh = ux * half
+        let uyh = uy * half
+        let uzh = uz * half
+        let o = i * 12u64
+
+        out_vtx_xyz[o] = cx - rxh - uxh
+        out_vtx_xyz[o + 1u64] = cy - ryh - uyh
+        out_vtx_xyz[o + 2u64] = cz - rzh - uzh
+        out_vtx_xyz[o + 3u64] = cx + rxh - uxh
+        out_vtx_xyz[o + 4u64] = cy + ryh - uyh
+        out_vtx_xyz[o + 5u64] = cz + rzh - uzh
+        out_vtx_xyz[o + 6u64] = cx + rxh + uxh
+        out_vtx_xyz[o + 7u64] = cy + ryh + uyh
+        out_vtx_xyz[o + 8u64] = cz + rzh + uzh
+        out_vtx_xyz[o + 9u64] = cx - rxh + uxh
+        out_vtx_xyz[o + 10u64] = cy - ryh + uyh
+        out_vtx_xyz[o + 11u64] = cz - rzh + uzh
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 4. Color fade RGBA8 packer
+//
+// alpha_f = clamp(life[i] * inv_max_life[i], 0.0, 1.0), with NaN and negative
+// products mapping to 0.0, then alpha = trunc(alpha_f * 255.0) in [0..255].
+// Each output word is (alpha << 24) | (rgb_u32 & 0xFFFFFF), so callers pass a
+// 0xRRGGBB color and get back 0xAARRGGBB.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_color_fade_pack_rgba8(
+    life: [f32],
+    inv_max_life: [f32],
+    count: u32,
+    rgb_u32: u32,
+    mut out_rgba: [u32],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if life.len() < n || inv_max_life.len() < n || out_rgba.len() < n {
+        return -1i32
+    }
+    if count == 0u32 {
+        return 0i32
+    }
+
+    let rgb_masked = rgb_u32 & 0x00FFFFFFu32
+    let zero_v = std.simd.f32x4.splat(0.0f32)
+    let one_v = std.simd.f32x4.splat(1.0f32)
+    let scale_v = std.simd.f32x4.splat(255.0f32)
+
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let life_v = std.simd.f32x4.load_slice(life, i)
+        let inv_v = std.simd.f32x4.load_slice(inv_max_life, i)
+        let t = std.simd.f32x4.mul(life_v, inv_v)
+        // NaN fails >= 0.0, so select maps NaN and negatives to zero.
+        let nonneg = t >= zero_v
+        let safe = std.simd.f32x4.select(nonneg, t, zero_v)
+        let clamped = std.simd.f32x4.min(safe, one_v)
+        let scaled = std.simd.f32x4.mul(clamped, scale_v)
+        let alphas = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(scaled))
+        out_rgba[i] = (alphas[0] << 24u32) | rgb_masked
+        out_rgba[i + 1u64] = (alphas[1] << 24u32) | rgb_masked
+        out_rgba[i + 2u64] = (alphas[2] << 24u32) | rgb_masked
+        out_rgba[i + 3u64] = (alphas[3] << 24u32) | rgb_masked
+        i += 4u64
+    }
+
+    while i < n {
+        let t = life[i] * inv_max_life[i]
+        let alpha_f = if t >= 0.0f32 {
+            if t > 1.0f32 { 1.0f32 } else { t }
+        } else {
+            0.0f32
+        }
+        let alpha = (alpha_f * 255.0f32).to_u32()
+        out_rgba[i] = (alpha << 24u32) | rgb_masked
+        i += 1u64
+    }
+    count.to_i32()
+}

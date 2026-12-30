@@ -10,6 +10,14 @@
 
 #include "rsx_commands.h"
 
+#if defined(_MSC_VER)
+#define RSX_VTX_FORCE_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define RSX_VTX_FORCE_INLINE inline __attribute__((always_inline))
+#else
+#define RSX_VTX_FORCE_INLINE inline
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -24,23 +32,20 @@ extern "C" {
 #define RSX_VERTEX_TYPE_CMP            6  /* compressed (11-11-10 packed) */
 #define RSX_VERTEX_TYPE_UB256          7  /* unsigned byte (0-255, NOT normalized) */
 
+/* One byte per type; types outside 0..7 are disabled/unknown (size 0). */
+static const u8 rsx_vertex_type_size_lut[8] = {
+    0, 2, 4, 2, 1, 2, 4, 1
+};
+
 /* Get the byte size of one component for an RSX vertex type */
-static inline u32 rsx_vertex_type_size(u32 type)
+static RSX_VTX_FORCE_INLINE u32 rsx_vertex_type_size(u32 type)
 {
-    switch (type) {
-    case RSX_VERTEX_TYPE_S1:     return 2;
-    case RSX_VERTEX_TYPE_F:      return 4;
-    case RSX_VERTEX_TYPE_SF:     return 2;
-    case RSX_VERTEX_TYPE_UB:     return 1;
-    case RSX_VERTEX_TYPE_S32K:   return 2;
-    case RSX_VERTEX_TYPE_CMP:    return 4; /* packed */
-    case RSX_VERTEX_TYPE_UB256:  return 1;
-    default:                     return 0;
-    }
+    return type < 8u ? (u32)rsx_vertex_type_size_lut[type] : 0u;
 }
 
 /* Get the total byte size of a vertex attribute (type * components) */
-static inline u32 rsx_vertex_attrib_size(u32 type, u32 num_components)
+static RSX_VTX_FORCE_INLINE u32 rsx_vertex_attrib_size(u32 type,
+                                                       u32 num_components)
 {
     if (type == RSX_VERTEX_TYPE_CMP) return 4; /* always 4 bytes packed */
     return rsx_vertex_type_size(type) * num_components;
@@ -50,8 +55,10 @@ static inline u32 rsx_vertex_attrib_size(u32 type, u32 num_components)
  * NV4097_SET_FREQUENCY_DIVIDER_OPERATION. Frequency 0/1 is ordinary vertex
  * fetch, a set operation bit is modulo (instanced template), and a clear bit
  * is division (one per-instance datum shared by `frequency` vertices). */
-static inline u32 rsx_vertex_element_index(u32 vertex_id, u32 base_index,
-                                           u32 frequency, u32 modulo)
+static RSX_VTX_FORCE_INLINE u32 rsx_vertex_element_index(u32 vertex_id,
+                                                         u32 base_index,
+                                                         u32 frequency,
+                                                         u32 modulo)
 {
     if (frequency <= 1)
         return (vertex_id + base_index) & 0x000FFFFFu;
@@ -78,49 +85,27 @@ static inline u32 rsx_vertex_element_index(u32 vertex_id, u32 base_index,
 #define DXGI_FORMAT_R16G16_SNORM        36
 #define DXGI_FORMAT_R16G16B16A16_SNORM  13
 
+/* Indexed by [RSX type][component count 0..4]. Unsupported combinations are
+ * 0 (DXGI_FORMAT_UNKNOWN), matching the old nested switch exactly. */
+static const u8 rsx_vertex_dxgi_lut[8][5] = {
+    /* NONE  */ {  0,  0,  0,  0,  0 },
+    /* S1    */ {  0, 56, 36,  0, 13 },
+    /* F     */ {  0, 41, 16,  6,  2 },
+    /* SF    */ {  0, 54, 34,  0, 10 },
+    /* UB    */ {  0, 61, 49,  0, 28 },
+    /* S32K  */ {  0,  0,  0,  0,  0 },
+    /* CMP   */ {  0,  0,  0,  0,  0 },
+    /* UB256 */ {  0, 62, 50,  0, 30 },
+};
+
 /* Map RSX vertex type + component count to DXGI format.
  * Returns 0 (DXGI_FORMAT_UNKNOWN) for unsupported combinations. */
-static inline u32 rsx_to_dxgi_format(u32 type, u32 num_components)
+static RSX_VTX_FORCE_INLINE u32 rsx_to_dxgi_format(u32 type,
+                                                   u32 num_components)
 {
-    switch (type) {
-    case RSX_VERTEX_TYPE_F:
-        switch (num_components) {
-        case 1: return DXGI_FORMAT_R32_FLOAT;
-        case 2: return DXGI_FORMAT_R32G32_FLOAT;
-        case 3: return DXGI_FORMAT_R32G32B32_FLOAT;
-        case 4: return DXGI_FORMAT_R32G32B32A32_FLOAT;
-        }
-        break;
-    case RSX_VERTEX_TYPE_SF:
-        switch (num_components) {
-        case 1: return DXGI_FORMAT_R16_FLOAT;
-        case 2: return DXGI_FORMAT_R16G16_FLOAT;
-        case 4: return DXGI_FORMAT_R16G16B16A16_FLOAT;
-        }
-        break;
-    case RSX_VERTEX_TYPE_UB: /* normalized unsigned byte */
-        switch (num_components) {
-        case 1: return DXGI_FORMAT_R8_UNORM;
-        case 2: return DXGI_FORMAT_R8G8_UNORM;
-        case 4: return DXGI_FORMAT_R8G8B8A8_UNORM;
-        }
-        break;
-    case RSX_VERTEX_TYPE_UB256: /* non-normalized unsigned byte */
-        switch (num_components) {
-        case 1: return DXGI_FORMAT_R8_UINT;
-        case 2: return DXGI_FORMAT_R8G8_UINT;
-        case 4: return DXGI_FORMAT_R8G8B8A8_UINT;
-        }
-        break;
-    case RSX_VERTEX_TYPE_S1: /* signed normalized 16-bit */
-        switch (num_components) {
-        case 1: return DXGI_FORMAT_R16_SNORM;
-        case 2: return DXGI_FORMAT_R16G16_SNORM;
-        case 4: return DXGI_FORMAT_R16G16B16A16_SNORM;
-        }
-        break;
-    }
-    return 0; /* DXGI_FORMAT_UNKNOWN */
+    if (type >= 8u || num_components >= 5u)
+        return 0u;
+    return (u32)rsx_vertex_dxgi_lut[type][num_components];
 }
 
 #ifdef __cplusplus

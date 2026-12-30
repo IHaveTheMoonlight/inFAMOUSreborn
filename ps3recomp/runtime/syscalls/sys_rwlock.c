@@ -224,6 +224,15 @@ int64_t sys_rwlock_create(ppu_context* ctx)
     uint32_t id_out_addr = LV2_ARG_PTR(ctx, 0);
     uint32_t attr_addr   = LV2_ARG_PTR(ctx, 1);
 
+    /* Guest attribute reads happen outside the global table lock. */
+    uint32_t proto = 0;
+    char name[8] = {0};
+    if (attr_addr != 0) {
+        const uint8_t* attr_raw = (const uint8_t*)vm_to_host(attr_addr);
+        proto = read_be32_raw(attr_raw);
+        memcpy(name, attr_raw + 8, 8);
+    }
+
     rwl_table_lock();
 
     int slot = -1;
@@ -245,14 +254,6 @@ int64_t sys_rwlock_create(ppu_context* ctx)
     s_rwl_alloc_hint = (slot + 1 < SYS_RWLOCK_MAX) ? (slot + 1) : 0;
 
     sys_rwlock_info* r = &g_sys_rwlocks[slot];
-    uint32_t proto = 0;
-    char name[8] = {0};
-    if (attr_addr != 0) {
-        const uint8_t* attr_raw = (const uint8_t*)vm_to_host(attr_addr);
-        proto = read_be32_raw(attr_raw);
-        memcpy(name, attr_raw + 8, 8);
-    }
-
     r->protocol = proto;
     memcpy(r->name, name, 8);
 
@@ -281,11 +282,12 @@ int64_t sys_rwlock_create(ppu_context* ctx)
 #endif
 
     uint32_t rwlock_id = (uint32_t)(slot + 1);
+    rwl_table_unlock();
+
     if (id_out_addr != 0) {
         write_be32(id_out_addr, rwlock_id);
     }
 
-    rwl_table_unlock();
     return CELL_OK;
 }
 
@@ -434,8 +436,9 @@ int64_t sys_rwlock_wlock(ppu_context* ctx)
     if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&s->active)))
         return (int64_t)(int32_t)CELL_ESRCH;
     uint64_t caller_tid = ctx->thread_id;
-    if (RWL_UNLIKELY(RWL_LOAD_RLX64(&s->writer_tid) == caller_tid))
-        return (int64_t)(int32_t)CELL_EDEADLK;
+    /* Uncontended fast path: skip the owner load unless the CAS fails. A
+     * successful CAS proves ownership was free, so the caller cannot already
+     * be the writer; the failure path checks EDEADLK before blocking. */
     uint32_t exp = 0;
     if (RWL_LIKELY(RWL_CAS_SC32(&s->writer_flag, &exp, RWL_WRITER_HELD))) {
         if (RWL_UNLIKELY(rwl_has_readers(s))) {
@@ -444,6 +447,8 @@ int64_t sys_rwlock_wlock(ppu_context* ctx)
         RWL_STORE_RLX64(&s->writer_tid, caller_tid);
         return CELL_OK;
     }
+    if (RWL_UNLIKELY(RWL_LOAD_RLX64(&s->writer_tid) == caller_tid))
+        return (int64_t)(int32_t)CELL_EDEADLK;
     return rwl_wlock_slow(s, caller_tid);
 #endif
 }
@@ -470,11 +475,12 @@ int64_t sys_rwlock_trywlock(ppu_context* ctx)
     if (RWL_UNLIKELY(!RWL_LOAD_ACQ32(&s->active)))
         return (int64_t)(int32_t)CELL_ESRCH;
     uint64_t caller_tid = ctx->thread_id;
-    if (RWL_UNLIKELY(RWL_LOAD_RLX64(&s->writer_tid) == caller_tid))
-        return (int64_t)(int32_t)CELL_EDEADLK;
     uint32_t exp = 0;
-    if (RWL_UNLIKELY(!RWL_CAS_SC32(&s->writer_flag, &exp, RWL_WRITER_HELD)))
+    if (RWL_UNLIKELY(!RWL_CAS_SC32(&s->writer_flag, &exp, RWL_WRITER_HELD))) {
+        if (RWL_UNLIKELY(RWL_LOAD_RLX64(&s->writer_tid) == caller_tid))
+            return (int64_t)(int32_t)CELL_EDEADLK;
         return (int64_t)(int32_t)CELL_EBUSY;
+    }
     if (RWL_UNLIKELY(rwl_has_readers(s))) {
         uint32_t prev = RWL_FAND_REL32(&s->writer_flag, ~RWL_WRITER_HELD);
         if (prev & (RWL_WRITER_WAIT | RWL_READER_WAIT)) rwl_wake_waiters(s);

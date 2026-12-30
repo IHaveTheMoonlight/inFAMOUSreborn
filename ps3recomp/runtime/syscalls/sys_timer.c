@@ -6,6 +6,7 @@
 #include "sys_event.h"
 #include "ps3emu/blood_hybrid.h"
 #include "../memory/vm.h"
+#include <errno.h>
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
 #include <string.h>
 #ifdef _WIN32
@@ -23,6 +24,16 @@
 #  define TMR_ALIGN64 __attribute__((aligned(64)))
 #  define TMR_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define TMR_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#endif
+
+#ifndef _WIN32
+static inline uint64_t timer_ns_to_tb(uint64_t ns)
+{
+    uint64_t sec = ns / 1000000000ULL;
+    uint64_t rem = ns - sec * 1000000000ULL;
+    /* Exact: 79800000 / 1000000000 == 399 / 5000 (rem * 399 < 2^39). */
+    return sec * PS3_TIMEBASE_FREQ + (rem * 399ULL) / 5000ULL;
+}
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -106,13 +117,15 @@ typedef struct timer_cpu_anchor {
     uint64_t tsc0;
     uint64_t mono0_ns;
     uint64_t rt0_ns;
-    uint8_t  pad_line[32];
+    uint64_t tb0;          /* PS3 timebase at the anchor instant */
+    uint8_t  pad_line[24];
 } timer_cpu_anchor;
 
 #define TIMER_CPU_ANCHOR_MAX 256u
 static TMR_ALIGN64 timer_cpu_anchor s_cpu_anchors[TIMER_CPU_ANCHOR_MAX];
 static int      s_tsc_mode = 0;         /* 0 = uninit, 1 = active, -1 = fallback */
 static uint64_t s_tsc_to_ns_q32 = 0;    /* (1000000000 << 32) / tsc_hz */
+static uint64_t s_tsc_to_tb_q64 = 0;    /* (PS3_TIMEBASE_FREQ << 64) / tsc_hz */
 static pthread_once_t s_tsc_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t s_cpu_anchor_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local uint64_t t_last_tb = 0;
@@ -177,6 +190,7 @@ static void timer_tsc_calibrate_impl(void)
         return;
     }
     s_tsc_to_ns_q32 = (uint64_t)(1000000000.0 * 4294967296.0 / tsc_hz + 0.5);
+    s_tsc_to_tb_q64 = (uint64_t)((double)PS3_TIMEBASE_FREQ * 18446744073709551616.0 / tsc_hz + 0.5);
     __atomic_store_n(&s_tsc_mode, 1, __ATOMIC_RELEASE);
 }
 
@@ -214,6 +228,7 @@ static const timer_cpu_anchor* timer_anchor_init_cpu(unsigned int cpu_slot, uint
             target->tsc0     = (uint64_t)c;
             target->mono0_ns = (uint64_t)m.tv_sec * 1000000000ULL + (uint64_t)m.tv_nsec;
             target->rt0_ns   = (uint64_t)r.tv_sec * 1000000000ULL + (uint64_t)r.tv_nsec;
+            target->tb0      = timer_ns_to_tb(target->mono0_ns);
             __atomic_store_n(&target->inited, 1, __ATOMIC_RELEASE);
         }
         a = target;
@@ -226,7 +241,7 @@ static const timer_cpu_anchor* timer_anchor_init_cpu(unsigned int cpu_slot, uint
     return a;
 }
 
-static inline uint64_t timer_tsc_sample_dt(unsigned int* out_cpu, const timer_cpu_anchor** out_anchor)
+static inline uint64_t timer_tsc_sample_dt(const timer_cpu_anchor** out_anchor)
 {
     unsigned int aux = 0;
     uint64_t now_tsc = (uint64_t)__rdtscp(&aux);
@@ -235,7 +250,6 @@ static inline uint64_t timer_tsc_sample_dt(unsigned int* out_cpu, const timer_cp
     if (TMR_UNLIKELY(!__atomic_load_n(&a->inited, __ATOMIC_ACQUIRE))) {
         a = timer_anchor_init_cpu(cpu, &now_tsc);
     }
-    *out_cpu = cpu;
     *out_anchor = a;
     return (now_tsc >= a->tsc0) ? (now_tsc - a->tsc0) : 0;
 }
@@ -276,14 +290,11 @@ uint64_t ppu_timebase_now(void)
 #else
 #if defined(__x86_64__) || defined(_M_X64)
     if (TMR_LIKELY(timer_tsc_ready())) {
-        unsigned int cpu = 0;
         const timer_cpu_anchor* a = NULL;
-        uint64_t dtsc = timer_tsc_sample_dt(&cpu, &a);
-        (void)cpu;
-        uint64_t mono_ns = a->mono0_ns + (uint64_t)(((__uint128_t)dtsc * s_tsc_to_ns_q32) >> 32);
-        uint64_t sec = mono_ns / 1000000000ULL;
-        uint64_t rem_ns = mono_ns - sec * 1000000000ULL;
-        uint64_t tb = sec * PS3_TIMEBASE_FREQ + (rem_ns * 399ULL) / 5000ULL;
+        uint64_t dtsc = timer_tsc_sample_dt(&a);
+        /* Direct TSC -> PS3 timebase scaling avoids the intermediate ns
+         * conversion (and its two divide-by-constants) on every mftb. */
+        uint64_t tb = a->tb0 + (uint64_t)(((__uint128_t)dtsc * s_tsc_to_tb_q64) >> 64);
         /* Guarantee strict per-thread monotonicity across CPU migrations. */
         if (tb < t_last_tb) tb = t_last_tb;
         else                t_last_tb = tb;
@@ -292,10 +303,8 @@ uint64_t ppu_timebase_now(void)
 #endif
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t sec = (uint64_t)ts.tv_sec;
-    uint64_t nsec = (uint64_t)ts.tv_nsec;
-    /* Exact: 79800000 / 1000000000 == 399 / 5000 (nsec * 399 < 2^39). */
-    return sec * PS3_TIMEBASE_FREQ + (nsec * 399ULL) / 5000ULL;
+    uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    return timer_ns_to_tb(ns);
 #endif
 }
 
@@ -631,10 +640,13 @@ int64_t sys_timer_usleep(ppu_context* ctx)
     }
 #else
     {
-        struct timespec ts;
+        struct timespec ts, rem;
         ts.tv_sec  = (time_t)(usec / 1000000);
         ts.tv_nsec = (long)((usec % 1000000) * 1000);
-        nanosleep(&ts, NULL);
+        while (nanosleep(&ts, &rem) != 0) {
+            if (errno != EINTR) break;
+            ts = rem;
+        }
     }
 #endif
 
@@ -653,7 +665,8 @@ int64_t sys_timer_sleep(ppu_context* ctx)
 #ifdef _WIN32
     Sleep(sec * 1000);
 #else
-    sleep(sec);
+    unsigned int rem = sec;
+    while (rem != 0) rem = sleep(rem);
 #endif
 
     return CELL_OK;
@@ -690,10 +703,8 @@ int64_t sys_time_get_current_time(ppu_context* ctx)
 #else
 #if defined(__x86_64__) || defined(_M_X64)
     if (TMR_LIKELY(timer_tsc_ready())) {
-        unsigned int cpu = 0;
         const timer_cpu_anchor* a = NULL;
-        uint64_t dtsc = timer_tsc_sample_dt(&cpu, &a);
-        (void)cpu;
+        uint64_t dtsc = timer_tsc_sample_dt(&a);
         uint64_t dns = (uint64_t)(((__uint128_t)dtsc * s_tsc_to_ns_q32) >> 32);
         uint64_t total_ns = a->rt0_ns + dns;
         sec  = total_ns / 1000000000ULL;

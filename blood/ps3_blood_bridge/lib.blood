@@ -1958,6 +1958,92 @@ pub fn blood_spu_5334_qaabb_cull(
     spu_5334_qaabb_cull_impl(planes16, mat16, qaabb_bytes, mut vis_out, count)
 }
 
+@export("blood_ppu_drawlist_sort")
+@overflow(wrap)
+pub fn blood_ppu_drawlist_sort(mut vm: [u8], list_ea: u32, count: u32) -> i32 {
+    infamous_recompiled.native_drawlist_sort_00449fc0(mut vm, list_ea, count)
+}
+
+@export("blood_ppu_spurs_stamp_and_zero_done")
+@overflow(wrap)
+pub fn blood_ppu_spurs_stamp_and_zero_done(
+    mut vm: [u8],
+    ptrs_ea: u32,
+    done_ea: u32,
+    job_count: u32,
+) -> i32 {
+    infamous_recompiled.native_spurs_stamp_and_zero_done(mut vm, ptrs_ea, done_ea, job_count)
+}
+
+@export("blood_ppu_spurs_scan_done_window")
+@overflow(wrap)
+pub fn blood_ppu_spurs_scan_done_window(
+    vm: [u8],
+    done_ea: u32,
+    start_idx: u32,
+    job_count: u32,
+) -> u64 {
+    infamous_recompiled.native_spurs_scan_done_window(vm, done_ea, start_idx, job_count)
+}
+
+@export("blood_ppu_spurs_topo_pack_chain")
+@overflow(wrap)
+pub fn blood_ppu_spurs_topo_pack_chain(
+    mut vm: [u8],
+    slot_jobs_ea: u32,
+    state_ea: u32,
+    ids_ea: u32,
+    ptrs_ea: u32,
+    stack_ea: u32,
+    job_count: u32,
+) -> i32 {
+    infamous_recompiled.native_spurs_topo_pack_chain(
+        mut vm, slot_jobs_ea, state_ea, ids_ea, ptrs_ea, stack_ea, job_count,
+    )
+}
+
+@export("blood_spu_e3d90_walk_all")
+@overflow(wrap)
+pub fn blood_spu_e3d90_walk_all(
+    mut ls: [u8],
+    vm: [u8],
+    mut out_state: [u32],
+) -> i32 {
+    infamous_recompiled.native_e3d90_walk_all(mut ls, vm, mut out_state)
+}
+
+@export("blood_rsx_vcb_mark_dirty_range")
+@overflow(wrap)
+pub fn blood_rsx_vcb_mark_dirty_range(
+    mut hist_masks: [u32],
+    hist_count: u32,
+    rlo: u32,
+    rhi: u32,
+) {
+    ps3_rsx_backend.native_vcb_mark_dirty_range(mut hist_masks, hist_count, rlo, rhi)
+}
+
+@export("blood_rsx_vcb_diff_and_copy_masked")
+@overflow(wrap)
+pub fn blood_rsx_vcb_diff_and_copy_masked(
+    src: [u8],
+    mut dst: [u8],
+    dirty_mask16: [u32],
+    used_mask16: [u32],
+) -> u32 {
+    ps3_rsx_backend.native_vcb_diff_and_copy_masked(src, mut dst, dirty_mask16, used_mask16)
+}
+
+@export("blood_rsx_vcb_copy_used_consts")
+@overflow(wrap)
+pub fn blood_rsx_vcb_copy_used_consts(
+    src: [u8],
+    mut dst: [u8],
+    used_mask16: [u32],
+) -> u32 {
+    ps3_rsx_backend.native_vcb_copy_used_consts(src, mut dst, used_mask16)
+}
+
 test "native blood cdylib v6 exports cover 18/18 modules incl rsx_renderer and ppu_spu_cpu" {
     assert blood_bridge_version() == 6u32
     assert blood_bridge_module_count() == 18u32

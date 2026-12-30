@@ -1,0 +1,253 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX meshlet frustum + normal-cone backface culler, indirect draw
+// command builder and stream-compaction kernels
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.f32` and `std.u32` scalar operations. No architecture- or vendor-specific
+// intrinsics are used, so the same code runs on every CPU and every GPU:
+//
+//   1. Per-meshlet frustum bounding-sphere test + optional conservative
+//      Kaplanyan/meshoptimizer normal-cone backface cull, emitting visible
+//      meshlet indices.
+//   2. Visible meshlet index list -> standard 5-word DrawIndexedIndirect
+//      command stream (compatible with D3D12/Vulkan/Metal layouts).
+//   3. Stable stream compaction of u32 values selected by a u8 visibility mask.
+//
+// Every kernel validates all slice bounds before any output is written and
+// returns -1 on invalid arguments / OOB (leaving caller buffers untouched).
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Kernel 1: batch meshlet frustum + normal-cone culling.
+//
+// `bounds8` holds 8 floats per meshlet:
+//   [cx, cy, cz, radius, axis_x, axis_y, axis_z, cutoff]
+// matching `native_rsx_compute_meshlet_bounds`.
+//
+// `frustum_planes24` holds six normalized inward-pointing planes [a, b, c, d].
+// A meshlet sphere (c, r) passes the frustum test when, for all six planes:
+//   a*cx + b*cy + c*cz + d >= -r
+//
+// When `enable_cone_cull != 0` and `cutoff < 1.0`, with v = center - eye:
+//   dist = sqrt(vx*vx + vy*vy + vz*vz)
+// the meshlet is backface-culled iff:
+//   dist > radius && dot(v, axis) >= cutoff * dist + radius
+//
+// Visible meshlet indices are appended to `out_vis_ids` in ascending meshlet
+// order up to `max_vis` entries. Returns the number of indices written, or -1
+// on invalid parameters / slice OOB (out_vis_ids is untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_cull_meshlets_batch(
+    bounds8: [f32],
+    meshlet_count: u32,
+    frustum_planes24: [f32],
+    eye3: [f32],
+    enable_cone_cull: u32,
+    mut out_vis_ids: [u32],
+    max_vis: u32,
+) -> i32 {
+    let n = meshlet_count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if bounds8.len() < n * 8u64 {
+        return -1i32
+    }
+    if frustum_planes24.len() < 24u64 {
+        return -1i32
+    }
+    if eye3.len() < 3u64 {
+        return -1i32
+    }
+    let cap = max_vis.to_u64()
+    if cap > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if out_vis_ids.len() < cap {
+        return -1i32
+    }
+
+    let eye_x = eye3[0]
+    let eye_y = eye3[1]
+    let eye_z = eye3[2]
+    let written: u64 = 0u64
+    let m: u64 = 0u64
+    while m < n {
+        let o = m * 8u64
+        let cx = bounds8[o]
+        let cy = bounds8[o + 1u64]
+        let cz = bounds8[o + 2u64]
+        let radius = bounds8[o + 3u64]
+        let ax = bounds8[o + 4u64]
+        let ay = bounds8[o + 5u64]
+        let az = bounds8[o + 6u64]
+        let cutoff = bounds8[o + 7u64]
+
+        // Frustum sphere test: must pass all six inward planes.
+        let visible: bool = true
+        let p: u64 = 0u64
+        while p < 6u64 {
+            let po = p * 4u64
+            let sd = ((frustum_planes24[po] * cx +
+                frustum_planes24[po + 1u64] * cy) +
+                frustum_planes24[po + 2u64] * cz) +
+                frustum_planes24[po + 3u64]
+            if !(sd >= -radius) {
+                visible = false
+                p = 6u64
+            } else {
+                p += 1u64
+            }
+        }
+
+        // Conservative normal-cone backface test.
+        if visible && enable_cone_cull != 0u32 && cutoff < 1.0f32 {
+            let vx = cx - eye_x
+            let vy = cy - eye_y
+            let vz = cz - eye_z
+            let dist = std.f32.sqrt(vx * vx + vy * vy + vz * vz)
+            let dot_v = vx * ax + vy * ay + vz * az
+            if dist > radius && dot_v >= cutoff * dist + radius {
+                visible = false
+            }
+        }
+
+        if visible && written < cap {
+            out_vis_ids[written] = m.to_u32()
+            written += 1u64
+        }
+        m += 1u64
+    }
+    written.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: visible meshlet ids -> DrawIndexedIndirect command stream.
+//
+// `meshlets4` holds 4 words per meshlet:
+//   [vert_offset, vert_count, tri_offset, tri_count]
+// For each visible meshlet id m = vis_ids[i], emits one standard 5-word
+// DrawIndexedIndirect command at out_cmds5[i * 5 .. i * 5 + 5]:
+//   [tri_count * 3, 1, tri_offset * 3, base_vertex as u32, i]
+//
+// All visible ids are validated against `total_meshlets` before any command
+// is written. Returns `vis_count`, or -1 on invalid parameters / slice OOB /
+// out-of-range meshlet id (out_cmds5 is untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_meshlets_to_indirect_cmds(
+    vis_ids: [u32],
+    vis_count: u32,
+    meshlets4: [u32],
+    total_meshlets: u32,
+    base_vertex: i32,
+    mut out_cmds5: [u32],
+) -> i32 {
+    let n = vis_count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if vis_ids.len() < n {
+        return -1i32
+    }
+    let tm = total_meshlets.to_u64()
+    if meshlets4.len() < tm * 4u64 {
+        return -1i32
+    }
+    if out_cmds5.len() < n * 5u64 {
+        return -1i32
+    }
+
+    // Pass 1: validate every visible meshlet id before writing any output.
+    let k: u64 = 0u64
+    while k < n {
+        if vis_ids[k].to_u64() >= tm {
+            return -1i32
+        }
+        k += 1u64
+    }
+
+    // Pass 2: emit one 5-word DrawIndexedIndirect record per visible meshlet.
+    let base_bits = base_vertex.to_u32()
+    let i: u64 = 0u64
+    while i < n {
+        let m = vis_ids[i].to_u64()
+        let m4 = m * 4u64
+        let tri_offset = meshlets4[m4 + 2u64]
+        let tri_count = meshlets4[m4 + 3u64]
+        let at = i * 5u64
+        out_cmds5[at] = tri_count * 3u32
+        out_cmds5[at + 1u64] = 1u32
+        out_cmds5[at + 2u64] = tri_offset * 3u32
+        out_cmds5[at + 3u64] = base_bits
+        out_cmds5[at + 4u64] = i.to_u32()
+        i += 1u64
+    }
+    vis_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: stable stream compaction of u32 values by a u8 visibility mask.
+//
+// Copies src[i] into dst in ascending order wherever vis_mask[i] != 0.
+// Capacity is `dst_cap`. Returns the compacted count (>= 0), -2 when the total
+// visible count exceeds `dst_cap` (dst untouched), or -1 on invalid parameters
+// / slice OOB (dst untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_compact_u32_by_mask(
+    src: [u32],
+    vis_mask: [u8],
+    count: u32,
+    mut dst: [u32],
+    dst_cap: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if src.len() < n || vis_mask.len() < n {
+        return -1i32
+    }
+    let cap = dst_cap.to_u64()
+    if cap > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if dst.len() < cap {
+        return -1i32
+    }
+
+    // Pass 1: count visible entries so capacity failure leaves dst untouched.
+    let visible: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if vis_mask[i] != 0u8 {
+            visible += 1u64
+        }
+        i += 1u64
+    }
+    if visible > cap {
+        return -2i32
+    }
+
+    // Pass 2: stable compaction into dst.
+    let out: u64 = 0u64
+    i = 0u64
+    while i < n {
+        if vis_mask[i] != 0u8 {
+            dst[out] = src[i]
+            out += 1u64
+        }
+        i += 1u64
+    }
+    visible.to_i32()
+}

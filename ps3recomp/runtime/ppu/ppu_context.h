@@ -36,6 +36,20 @@ extern "C" {
 #  endif
 #endif
 
+/* Force-inline the tiny per-instruction helpers below and in ppu_ops.h.
+ * Lifted PPU TUs are huge; generic inline cost models can decline to inline
+ * these, leaving constant CR field shifts and rotate/mask immediates
+ * un-folded. Always-inlining keeps those compile-time constants visible. */
+#ifndef PPU_FORCEINLINE
+#  if defined(_MSC_VER)
+#    define PPU_FORCEINLINE __forceinline
+#  elif defined(__GNUC__) || defined(__clang__)
+#    define PPU_FORCEINLINE inline __attribute__((always_inline))
+#  else
+#    define PPU_FORCEINLINE inline
+#  endif
+#endif
+
 /* ---------------------------------------------------------------------------
  * Condition Register field -- 4 bits: LT, GT, EQ, SO
  * -----------------------------------------------------------------------*/
@@ -108,7 +122,7 @@ typedef struct ppu_context {
  * -----------------------------------------------------------------------*/
 static inline void ppu_context_init(ppu_context* ctx)
 {
-    memset(ctx, 0, sizeof(*ctx));
+    memset((void*)ctx, 0, sizeof(*ctx));
     /* r1 (stack pointer) gets set during thread creation.
      * r2 (TOC) gets set from the ELF entry descriptor.
      * r13 (SDA base) gets set from the module loader. */
@@ -119,72 +133,79 @@ static inline void ppu_context_init(ppu_context* ctx)
  * -----------------------------------------------------------------------*/
 
 /* Get a 4-bit CR field (0-7). */
-static inline uint8_t ppu_cr_get(const ppu_context* ctx, int field)
+static PPU_FORCEINLINE uint8_t ppu_cr_get(const ppu_context* ctx, int field)
 {
     return (uint8_t)((ctx->cr >> (28 - field * 4)) & 0xF);
 }
 
 /* Set a 4-bit CR field (0-7). */
-static inline void ppu_cr_set(ppu_context* ctx, int field, uint8_t value)
+static PPU_FORCEINLINE void ppu_cr_set(ppu_context* ctx, int field, uint8_t value)
 {
     uint32_t shift = (uint32_t)(28 - field * 4);
     ctx->cr = (ctx->cr & ~(0xFu << shift)) | ((uint32_t)(value & 0xF) << shift);
 }
 
-/* Set a CR field from a signed 64-bit comparison result. */
-static inline void ppu_cr_set_s64(ppu_context* ctx, int field, int64_t a, int64_t b)
+/* Branchless 3-way compare encoding:
+ *   LT (a < b) -> 0b1000, GT (a > b) -> 0b0100, EQ -> 0b0010, plus SO.
+ * The arithmetic mapping (2 + 2*(gt + 3*lt)) stays branchless on GCC/Clang
+ * (a nested if/else on unsigned turns into an unpredictable branch in GCC)
+ * and avoids sign-extending 32-bit compares on LP64 targets. */
+static PPU_FORCEINLINE void ppu_cr_set_cmp_(ppu_context* ctx, int field,
+                                            uint32_t lt, uint32_t gt)
 {
-    uint8_t val;
-    if (a < b)      val = PPU_CR_LT;
-    else if (a > b) val = PPU_CR_GT;
-    else            val = PPU_CR_EQ;
-    if (ctx->xer & PPU_XER_SO) val |= PPU_CR_SO;
+    uint32_t d = gt + 3u * lt;
+    uint8_t  val = (uint8_t)((d << 1) + 2u + (ctx->xer >> 31));
     ppu_cr_set(ctx, field, val);
+}
+
+/* Set a CR field from a signed 64-bit comparison result. */
+static PPU_FORCEINLINE void ppu_cr_set_s64(ppu_context* ctx, int field, int64_t a, int64_t b)
+{
+    ppu_cr_set_cmp_(ctx, field, (uint32_t)(a < b), (uint32_t)(a > b));
 }
 
 /* Set a CR field from an unsigned 64-bit comparison result. */
-static inline void ppu_cr_set_u64(ppu_context* ctx, int field, uint64_t a, uint64_t b)
+static PPU_FORCEINLINE void ppu_cr_set_u64(ppu_context* ctx, int field, uint64_t a, uint64_t b)
 {
-    uint8_t val;
-    if (a < b)      val = PPU_CR_LT;
-    else if (a > b) val = PPU_CR_GT;
-    else            val = PPU_CR_EQ;
-    if (ctx->xer & PPU_XER_SO) val |= PPU_CR_SO;
-    ppu_cr_set(ctx, field, val);
+    ppu_cr_set_cmp_(ctx, field, (uint32_t)(a < b), (uint32_t)(a > b));
 }
 
-/* Set a CR field from a signed 32-bit comparison. */
-static inline void ppu_cr_set_s32(ppu_context* ctx, int field, int32_t a, int32_t b)
+/* Set a CR field from a signed/unsigned 32-bit comparison. */
+static PPU_FORCEINLINE void ppu_cr_set_s32(ppu_context* ctx, int field, int32_t a, int32_t b)
 {
-    ppu_cr_set_s64(ctx, field, (int64_t)a, (int64_t)b);
+    ppu_cr_set_cmp_(ctx, field, (uint32_t)(a < b), (uint32_t)(a > b));
 }
 
-static inline void ppu_cr_set_u32(ppu_context* ctx, int field, uint32_t a, uint32_t b)
+static PPU_FORCEINLINE void ppu_cr_set_u32(ppu_context* ctx, int field, uint32_t a, uint32_t b)
 {
-    ppu_cr_set_u64(ctx, field, (uint64_t)a, (uint64_t)b);
+    ppu_cr_set_cmp_(ctx, field, (uint32_t)(a < b), (uint32_t)(a > b));
 }
 
 /* ---------------------------------------------------------------------------
  * XER helpers
  * -----------------------------------------------------------------------*/
-static inline int ppu_xer_get_so(const ppu_context* ctx) { return (ctx->xer & PPU_XER_SO) != 0; }
-static inline int ppu_xer_get_ov(const ppu_context* ctx) { return (ctx->xer & PPU_XER_OV) != 0; }
-static inline int ppu_xer_get_ca(const ppu_context* ctx) { return (ctx->xer & PPU_XER_CA) != 0; }
+static PPU_FORCEINLINE int ppu_xer_get_so(const ppu_context* ctx) { return (ctx->xer & PPU_XER_SO) != 0; }
+static PPU_FORCEINLINE int ppu_xer_get_ov(const ppu_context* ctx) { return (ctx->xer & PPU_XER_OV) != 0; }
+static PPU_FORCEINLINE int ppu_xer_get_ca(const ppu_context* ctx) { return (ctx->xer & PPU_XER_CA) != 0; }
 
-static inline void ppu_xer_set_ca(ppu_context* ctx, int ca)
+static PPU_FORCEINLINE void ppu_xer_set_ca(ppu_context* ctx, int ca)
 {
-    if (ca) ctx->xer |= PPU_XER_CA;
-    else    ctx->xer &= ~PPU_XER_CA;
+    ctx->xer = (ctx->xer & ~PPU_XER_CA) |
+               ((uint32_t)(ca != 0) * PPU_XER_CA);
 }
 
-static inline void ppu_xer_set_ov(ppu_context* ctx, int ov)
+static PPU_FORCEINLINE void ppu_xer_set_ov(ppu_context* ctx, int ov)
 {
-    if (ov) { ctx->xer |= PPU_XER_OV | PPU_XER_SO; }
-    else    { ctx->xer &= ~PPU_XER_OV; }
+    /* Branchless cmov on Clang/GCC: set OV+SO when ov, else clear OV only
+     * (SO is sticky when clearing OV). */
+    uint32_t x = ctx->xer;
+    uint32_t set = x | (PPU_XER_OV | PPU_XER_SO);
+    uint32_t clr = x & ~PPU_XER_OV;
+    ctx->xer = ov ? set : clr;
 }
 
 /* XER[24:31] byte count field for lswx/stswx */
-static inline uint8_t ppu_xer_get_byte_count(const ppu_context* ctx)
+static PPU_FORCEINLINE uint8_t ppu_xer_get_byte_count(const ppu_context* ctx)
 {
     return (uint8_t)(ctx->xer & 0x7F);
 }

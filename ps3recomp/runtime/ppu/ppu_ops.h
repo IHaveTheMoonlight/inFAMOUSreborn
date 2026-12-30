@@ -45,6 +45,15 @@
 #  define PPU_OPS_LZCNT 0
 #endif
 
+#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+#  define PPU_OPS_NEON 1
+#else
+#  define PPU_OPS_NEON 0
+#endif
+
+#if PPU_OPS_NEON
+#  include <arm_neon.h>
+#endif
 #if PPU_OPS_SSE2 || PPU_OPS_SSSE3 || PPU_OPS_BMI2 || PPU_OPS_LZCNT
 #  include <immintrin.h>
 #elif defined(_MSC_VER) && !defined(__clang__) && !defined(__GNUC__)
@@ -59,33 +68,37 @@ extern "C" {
  * Internal branchless helpers (preserve exact PPC64 / IEEE-754 semantics)
  * =====================================================================*/
 
-static inline void ppu_ops_set_ca_(ppu_context* ctx, uint32_t ca)
+static PPU_FORCEINLINE void ppu_ops_set_ca_(ppu_context* ctx, uint32_t ca)
 {
-    ctx->xer = (ctx->xer & ~PPU_XER_CA) | (ca ? PPU_XER_CA : 0u);
+    ctx->xer = (ctx->xer & ~PPU_XER_CA) |
+               ((uint32_t)(ca != 0u) * PPU_XER_CA);
 }
 
-static inline uint32_t ppu_ops_rotl32_(uint32_t v, uint32_t sh)
+static PPU_FORCEINLINE uint32_t ppu_ops_rotl32_(uint32_t v, uint32_t sh)
 {
     sh &= 31u;
     return (v << sh) | (v >> ((32u - sh) & 31u));
 }
 
-static inline uint64_t ppu_ops_rotl64_(uint64_t v, uint32_t sh)
+static PPU_FORCEINLINE uint64_t ppu_ops_rotl64_(uint64_t v, uint32_t sh)
 {
     sh &= 63u;
     return (v << sh) | (v >> ((64u - sh) & 63u));
 }
 
-static inline uint32_t ppu_ops_mask32_(uint32_t mb, uint32_t me)
+/* PPC big-endian bit numbering: mask covers the wrapped inclusive range
+ * mb..me. It is a contiguous run of ((me - mb) & 31) + 1 one-bits placed
+ * with a single variable shift and a rotate -- no compare/cmov select.
+ * Verified exhaustively for all 32x32 (mb, me) pairs. */
+static PPU_FORCEINLINE uint32_t ppu_ops_mask32_(uint32_t mb, uint32_t me)
 {
     mb &= 31u;
     me &= 31u;
-    uint32_t m1 = 0xFFFFFFFFu >> mb;
-    uint32_t m2 = 0xFFFFFFFFu << (31u - me);
-    return (mb <= me) ? (m1 & m2) : (m1 | m2);
+    uint32_t run = 0xFFFFFFFFu >> (31u - ((me - mb) & 31u));
+    return ppu_ops_rotl32_(run, 31u - me);
 }
 
-static inline uint32_t ppu_ops_cntlzw_(uint32_t v)
+static PPU_FORCEINLINE uint32_t ppu_ops_cntlzw_(uint32_t v)
 {
 #if PPU_OPS_LZCNT
     return _lzcnt_u32(v);
@@ -97,7 +110,7 @@ static inline uint32_t ppu_ops_cntlzw_(uint32_t v)
 #endif
 }
 
-static inline uint64_t ppu_ops_cntlzd_(uint64_t v)
+static PPU_FORCEINLINE uint64_t ppu_ops_cntlzd_(uint64_t v)
 {
 #if PPU_OPS_LZCNT && (defined(__x86_64__) || defined(_M_X64))
     return (uint64_t)_lzcnt_u64(v);
@@ -109,7 +122,7 @@ static inline uint64_t ppu_ops_cntlzd_(uint64_t v)
 #endif
 }
 
-static inline int32_t ppu_ops_sraw_(ppu_context* ctx, int32_t s, uint32_t n)
+static PPU_FORCEINLINE int32_t ppu_ops_sraw_(ppu_context* ctx, int32_t s, uint32_t n)
 {
     uint32_t u = (uint32_t)s;
     uint32_t eff = (n < 32u) ? n : 31u;
@@ -124,7 +137,7 @@ static inline int32_t ppu_ops_sraw_(ppu_context* ctx, int32_t s, uint32_t n)
     return r;
 }
 
-static inline int64_t ppu_ops_srad_(ppu_context* ctx, int64_t s, uint32_t n)
+static PPU_FORCEINLINE int64_t ppu_ops_srad_(ppu_context* ctx, int64_t s, uint32_t n)
 {
     uint64_t u = (uint64_t)s;
     uint32_t eff = (n < 64u) ? n : 63u;
@@ -140,7 +153,7 @@ static inline int64_t ppu_ops_srad_(ppu_context* ctx, int64_t s, uint32_t n)
 }
 
 #if PPU_OPS_SSSE3
-static inline __m128i ppu_ops_bswap64_x2_(__m128i v)
+static PPU_FORCEINLINE __m128i ppu_ops_bswap64_x2_(__m128i v)
 {
     const __m128i mask = _mm_set_epi8(8,9,10,11,12,13,14,15, 0,1,2,3,4,5,6,7);
     return _mm_shuffle_epi8(v, mask);
@@ -180,7 +193,7 @@ static inline void ppu_ops_stvx_slow_(uint32_t ea, uint64_t lo, uint64_t hi)
     (ctx)->gpr[rd] = ((ra) ? (ctx)->gpr[ra] : 0) + (int64_t)(int16_t)(simm)
 
 #define PPU_ADDIS(ctx, rd, ra, simm) \
-    (ctx)->gpr[rd] = ((ra) ? (ctx)->gpr[ra] : 0) + ((int64_t)(int16_t)(simm) << 16)
+    (ctx)->gpr[rd] = ((ra) ? (ctx)->gpr[ra] : 0) + ((uint64_t)(int64_t)(int16_t)(simm) << 16)
 
 #define PPU_ADDIC(ctx, rd, ra, simm) do {                           \
     uint64_t _a = (ctx)->gpr[ra];                                   \
@@ -334,17 +347,19 @@ static inline void ppu_ops_stvx_slow_(uint32_t ea, uint64_t lo, uint64_t hi)
  * Shift / Rotate
  * =====================================================================*/
 
-/* 32-bit shifts (result is sign-extended to 64 bits for some) */
+/* 32-bit shifts (zero-extended to 64 bits for SLW/SRW).
+ * Shift in 64 bits and truncate low 32: because the 64-bit shift count is
+ * masked to 0..63, a count >= 32 produces an all-zero low word with no
+ * compare/cmov/branch. Upper bits of rS cannot reach bits 0..31 of SLW. */
 #define PPU_SLW(ctx, rd, rs, rb) do {                               \
     uint32_t _n = (uint32_t)(ctx)->gpr[rb] & 0x3Fu;                 \
-    (ctx)->gpr[rd] = (_n < 32u)                                     \
-        ? (uint64_t)((uint32_t)(ctx)->gpr[rs] << (_n & 0x1Fu)) : 0; \
+    (ctx)->gpr[rd] = (uint64_t)(uint32_t)((ctx)->gpr[rs] << _n);    \
 } while(0)
 
 #define PPU_SRW(ctx, rd, rs, rb) do {                               \
     uint32_t _n = (uint32_t)(ctx)->gpr[rb] & 0x3Fu;                 \
-    (ctx)->gpr[rd] = (_n < 32u)                                     \
-        ? (uint64_t)((uint32_t)(ctx)->gpr[rs] >> (_n & 0x1Fu)) : 0; \
+    uint64_t _v = (uint32_t)(ctx)->gpr[rs];                         \
+    (ctx)->gpr[rd] = _v >> _n;                                      \
 } while(0)
 
 #define PPU_SRAW(ctx, rd, rs, rb) \
@@ -360,17 +375,20 @@ static inline void ppu_ops_stvx_slow_(uint32_t ea, uint64_t lo, uint64_t hi)
     (ctx)->gpr[rd] = (uint64_t)(int64_t)_r;                         \
 } while(0)
 
-/* 64-bit shifts */
+/* 64-bit shifts.
+ * _n is masked to 0..127: bit 6 selects "shift count >= 64" -> result 0.
+ * The low 6 bits drive the shift; the result is ANDed with 0 - (bit6 == 0)
+ * ((_n >> 6) - 1 is all-ones for 0, zero for 1), branchless on all targets. */
 #define PPU_SLD(ctx, rd, rs, rb) do {                               \
     uint32_t _n = (uint32_t)(ctx)->gpr[rb] & 0x7Fu;                 \
-    (ctx)->gpr[rd] = (_n < 64u)                                     \
-        ? ((ctx)->gpr[rs] << (_n & 0x3Fu)) : 0;                     \
+    uint64_t _r = (ctx)->gpr[rs] << (_n & 0x3Fu);                   \
+    (ctx)->gpr[rd] = _r & ((uint64_t)(_n >> 6) - 1ULL);             \
 } while(0)
 
 #define PPU_SRD(ctx, rd, rs, rb) do {                               \
     uint32_t _n = (uint32_t)(ctx)->gpr[rb] & 0x7Fu;                 \
-    (ctx)->gpr[rd] = (_n < 64u)                                     \
-        ? ((ctx)->gpr[rs] >> (_n & 0x3Fu)) : 0;                     \
+    uint64_t _r = (ctx)->gpr[rs] >> (_n & 0x3Fu);                   \
+    (ctx)->gpr[rd] = _r & ((uint64_t)(_n >> 6) - 1ULL);             \
 } while(0)
 
 #define PPU_SRAD(ctx, rd, rs, rb) \
@@ -611,6 +629,27 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
         _mm_storeu_si128((__m128i*)vm_ptr8(_ea), _v);               \
     }                                                               \
 } while(0)
+#elif PPU_OPS_NEON
+/* ARM64: vrev64q_u8 swaps the 8 bytes inside each 64-bit lane, matching the
+ * big-endian 64-bit vector elements. */
+#define PPU_LVX(ctx, vd, ra, rb) do {                               \
+    uint32_t _ea = (uint32_t)(((ra) ? (ctx)->gpr[ra] : 0) + (ctx)->gpr[rb]); \
+    _ea &= ~0xFu;  /* 16-byte aligned */                            \
+    uint8x16_t _v = vld1q_u8(vm_ptr8(_ea));                         \
+    vst1q_u8((uint8_t*)&(ctx)->vr[vd], vrev64q_u8(_v));             \
+} while(0)
+
+#define PPU_STVX(ctx, vs, ra, rb) do {                              \
+    uint32_t _ea = (uint32_t)(((ra) ? (ctx)->gpr[ra] : 0) + (ctx)->gpr[rb]); \
+    _ea &= ~0xFu;                                                   \
+    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 || spu_coh_is_reserved(_ea))) { \
+        const u128* _src = &(ctx)->vr[vs];                          \
+        ppu_ops_stvx_slow_(_ea, _src->_u64[0], _src->_u64[1]);      \
+    } else {                                                        \
+        uint8x16_t _v = vrev64q_u8(vld1q_u8((const uint8_t*)&(ctx)->vr[vs])); \
+        vst1q_u8(vm_ptr8(_ea), _v);                                 \
+    }                                                               \
+} while(0)
 #else
 #define PPU_LVX(ctx, vd, ra, rb) do {                               \
     uint32_t _ea = (uint32_t)(((ra) ? (ctx)->gpr[ra] : 0) + (ctx)->gpr[rb]); \
@@ -797,16 +836,36 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
     __m128i _pb  = _mm_shuffle_epi8(_b, _mm_sub_epi8(_m, _mm_set1_epi8(0x10))); \
     _mm_store_si128((__m128i*)&(ctx)->vr[vd], _mm_or_si128(_pa, _pb)); \
 } while(0)
-#else
-#define PPU_VPERM(ctx, vd, va, vb, vc) do {                       \
-    u128 _tmp;                                                      \
-    uint8_t _ab[32];                                                \
-    memcpy(_ab, &(ctx)->vr[va], 16);                                \
-    memcpy(_ab + 16, &(ctx)->vr[vb], 16);                           \
-    for (int _i = 0; _i < 16; _i++)                                \
-        _tmp._u8[_i] = _ab[(ctx)->vr[vc]._u8[_i] & 0x1F];          \
-    (ctx)->vr[vd] = _tmp;                                           \
+#elif PPU_OPS_NEON
+/* ARM64: TBL over the 32-byte {va, vb} table is the native byte permute;
+ * masking the control to 5 bits gives the same [0,31] modulo as PPC vperm. */
+#define PPU_VPERM(ctx, vd, va, vb, vc) do {                        \
+    uint8x16x2_t _tab;                                              \
+    _tab.val[0] = vld1q_u8((const uint8_t*)&(ctx)->vr[va]);         \
+    _tab.val[1] = vld1q_u8((const uint8_t*)&(ctx)->vr[vb]);         \
+    uint8x16_t _m = vandq_u8(vld1q_u8((const uint8_t*)&(ctx)->vr[vc]), \
+                             vdupq_n_u8(0x1F));                     \
+    vst1q_u8((uint8_t*)&(ctx)->vr[vd], vqtbl2q_u8(_tab, _m));       \
 } while(0)
+#else
+/* Portable fallback: copy the 32-byte source table into a contiguous u128
+ * pair (no char-array stack copy / memcpy call) and permute bytes with a
+ * tight indexed loop that compilers can unroll or vectorize. */
+static PPU_FORCEINLINE void ppu_ops_vperm_(ppu_context* ctx, int vd, int va,
+                                           int vb, int vc)
+{
+    u128 _ab[2];
+    _ab[0] = ctx->vr[va];
+    _ab[1] = ctx->vr[vb];
+    const u128* _ctrl = &ctx->vr[vc];
+    const uint8_t* _table = (const uint8_t*)_ab;
+    u128 _tmp;
+    for (int _i = 0; _i < 16; _i++)
+        _tmp._u8[_i] = _table[_ctrl->_u8[_i] & 0x1Fu];
+    ctx->vr[vd] = _tmp;
+}
+#define PPU_VPERM(ctx, vd, va, vb, vc) \
+    ppu_ops_vperm_((ctx), (vd), (va), (vb), (vc))
 #endif
 
 #ifdef __cplusplus

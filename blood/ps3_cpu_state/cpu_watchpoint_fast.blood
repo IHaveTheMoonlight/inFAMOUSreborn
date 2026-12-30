@@ -1,0 +1,144 @@
+namespace ps3_cpu_state
+
+// ============================================================================
+// Portable CPU Address Watchpoint, PC Trace Ring & Hot-PC Profiler Kernels
+//
+// Hardware-agnostic, zero-allocation helpers for PS3 CPU debugging:
+//   - Address watchpoint matcher over packed [start_ea, len, flags] triples
+//     with u64 interval endpoints so 32-bit address wrap cannot alias ranges
+//   - Power-of-two PC/tid trace ring push with a wrapping 64-bit cursor
+//   - Open-addressing hot-PC hit counter table with deterministic hashing
+//
+// All kernels use only portable std.u32 / std.u64 operations, validate every
+// slice bound up front, and leave outputs untouched on invalid input.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Match the lowest-indexed enabled watchpoint overlapping the access interval.
+//
+// `wp_table3` holds `wp_count * 3` words: `[start_ea, len, flags]` per entry.
+// Entries with `flags == 0` or `len == 0` are disabled. The access and
+// watchpoint intervals are widened to u64 before computing their exclusive
+// end addresses, so ranges near 0xFFFFFFFF never wrap around into low memory.
+// Returns the lowest matching index, -2 when no watchpoint matches, or -1 on
+// invalid input or out-of-bounds slices.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_cpu_watchpoint_match(
+    wp_table3: [u32],
+    wp_count: u32,
+    access_ea: u32,
+    access_len: u32,
+    access_flags: u32,
+) -> i32 {
+    if wp_count > 32u32 || access_len == 0u32 {
+        return -1i32
+    }
+    let needed = wp_count.to_u64() * 3u64
+    if wp_table3.len() < needed {
+        return -1i32
+    }
+
+    let access_start = access_ea.to_u64()
+    let access_end = access_start + access_len.to_u64()
+    let i: u32 = 0u32
+    while i < wp_count {
+        let base = i.to_u64() * 3u64
+        let wp_start = wp_table3[base].to_u64()
+        let wp_len = wp_table3[base + 1u64]
+        let wp_flags = wp_table3[base + 2u64]
+        if wp_flags != 0u32 && wp_len != 0u32 && (wp_flags & access_flags) != 0u32 {
+            let wp_end = wp_start + wp_len.to_u64()
+            if access_start < wp_end && wp_start < access_end {
+                return i.to_i32()
+            }
+        }
+        i += 1u32
+    }
+    -2i32
+}
+
+// ----------------------------------------------------------------------------
+// Push one PC/tid sample into a power-of-two trace ring.
+//
+// `cap` must be at least 4 and a power of two. The slot is derived from the
+// low bits of the 64-bit cursor and the cursor advances with wrapping u64
+// arithmetic. Returns the written slot index, or -1 on invalid input or
+// out-of-bounds slices (with no writes performed).
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_cpu_pc_trace_push(
+    mut ring_pc: [u32],
+    mut ring_tid: [u32],
+    cap: u32,
+    mut cursor_io: [u64],
+    pc: u32,
+    tid: u32,
+) -> i32 {
+    if cap < 4u32 || (cap & (cap - 1u32)) != 0u32 {
+        return -1i32
+    }
+    let cap64 = cap.to_u64()
+    if ring_pc.len() < cap64 || ring_tid.len() < cap64 || cursor_io.len() < 1u64 {
+        return -1i32
+    }
+
+    let slot = cursor_io[0].to_u32() & (cap - 1u32)
+    let slot64 = slot.to_u64()
+    ring_pc[slot64] = pc
+    ring_tid[slot64] = tid
+    cursor_io[0] = cursor_io[0].wrapping_add(1u64)
+    slot.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Record a hot PC in an open-addressing power-of-two counter table.
+//
+// `keys_pc` uses 0 as the empty-key sentinel, so `pc` must be non-zero.
+// `cap` must be at least 8 and a power of two; `max_probe` must be at least 1
+// and is clamped to `cap`. Probing starts at the mixed hash slot and advances
+// linearly modulo `cap`. On a matching key the hit counter is incremented; on
+// an empty slot the key is inserted with hit count 1. Returns the occupied
+// slot index, -2 when the probe window is full, or -1 on invalid input or
+// out-of-bounds slices (with no writes performed).
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_cpu_hot_pc_record(
+    mut keys_pc: [u32],
+    mut hits: [u64],
+    cap: u32,
+    pc: u32,
+    max_probe: u32,
+) -> i32 {
+    if pc == 0u32 || cap < 8u32 || (cap & (cap - 1u32)) != 0u32 || max_probe == 0u32 {
+        return -1i32
+    }
+    let cap64 = cap.to_u64()
+    if keys_pc.len() < cap64 || hits.len() < cap64 {
+        return -1i32
+    }
+
+    let mask = cap - 1u32
+    let start = (pc ^ (pc >> 16u32)).wrapping_mul(0x45D9F3Bu32) & mask
+    let probes = if max_probe < cap { max_probe } else { cap }
+    let i: u32 = 0u32
+    while i < probes {
+        let slot = (start + i) & mask
+        let idx = slot.to_u64()
+        let key = keys_pc[idx]
+        if key == pc {
+            hits[idx] = hits[idx] + 1u64
+            return slot.to_i32()
+        }
+        if key == 0u32 {
+            keys_pc[idx] = pc
+            hits[idx] = 1u64
+            return slot.to_i32()
+        }
+        i += 1u32
+    }
+    -2i32
+}

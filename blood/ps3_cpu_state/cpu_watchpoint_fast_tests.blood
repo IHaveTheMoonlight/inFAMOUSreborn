@@ -1,0 +1,445 @@
+namespace ps3_cpu_state
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for cpu_watchpoint_fast.blood
+// ============================================================================
+
+// Independent scalar reference implementation and helpers for the tests.
+@overflow(wrap)
+priv fn cwp_t_ref_watchpoint_match(
+    wp_table3: [u32],
+    wp_count: u32,
+    access_ea: u32,
+    access_len: u32,
+    access_flags: u32,
+) -> i32 {
+    if wp_count > 32u32 || access_len == 0u32 {
+        return -1i32
+    }
+    if wp_table3.len() < wp_count.to_u64() * 3u64 {
+        return -1i32
+    }
+    let a0 = access_ea.to_u64()
+    let a1 = a0 + access_len.to_u64()
+    let i: u32 = 0u32
+    while i < wp_count {
+        let base = i.to_u64() * 3u64
+        let w0 = wp_table3[base].to_u64()
+        let wlen = wp_table3[base + 1u64]
+        let wflags = wp_table3[base + 2u64]
+        let w1 = w0 + wlen.to_u64()
+        let overlaps = a0 < w1 && w0 < a1
+        if wflags != 0u32 && wlen != 0u32 && (wflags & access_flags) != 0u32 && overlaps {
+            return i.to_i32()
+        }
+        i += 1u32
+    }
+    -2i32
+}
+
+@overflow(wrap)
+priv fn cwp_t_hot_slot(pc: u32, cap: u32) -> u32 {
+    ((pc ^ (pc >> 16u32)).wrapping_mul(0x45D9F3Bu32)) & (cap - 1u32)
+}
+
+@overflow(wrap)
+priv fn cwp_t_find_collider(base_pc: u32, cap: u32, want_slot: u32) -> u32 {
+    let target = cwp_t_hot_slot(base_pc, cap)
+    let candidate: u32 = base_pc.wrapping_add(1u32)
+    while candidate != 0u32 && candidate != base_pc {
+        if cwp_t_hot_slot(candidate, cap) == target {
+            if want_slot == 0u32 || target == want_slot {
+                return candidate
+            }
+        }
+        candidate = candidate.wrapping_add(1u32)
+    }
+    0u32
+}
+
+// Zero-allocation budget wrappers (the public kernels also carry @budget).
+@budget(max_heap_allocs: 0)
+priv fn cwp_t_zero_watchpoint_match(
+    wp_table3: [u32],
+    wp_count: u32,
+    access_ea: u32,
+    access_len: u32,
+    access_flags: u32,
+) -> i32 {
+    native_cpu_watchpoint_match(wp_table3, wp_count, access_ea, access_len, access_flags)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cwp_t_zero_pc_trace_push(
+    mut ring_pc: [u32],
+    mut ring_tid: [u32],
+    cap: u32,
+    mut cursor_io: [u64],
+    pc: u32,
+    tid: u32,
+) -> i32 {
+    native_cpu_pc_trace_push(mut ring_pc, mut ring_tid, cap, mut cursor_io, pc, tid)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cwp_t_zero_hot_pc_record(
+    mut keys_pc: [u32],
+    mut hits: [u64],
+    cap: u32,
+    pc: u32,
+    max_probe: u32,
+) -> i32 {
+    native_cpu_hot_pc_record(mut keys_pc, mut hits, cap, pc, max_probe)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: address watchpoint matching
+// ----------------------------------------------------------------------------
+
+test "cpu_watchpoint_fast watchpoint exact, partial and adjacent overlap" {
+    // Entry 0 disabled by zero flags, entry 1 disabled by zero length.
+    // Entry 2 [0x3000, 0x3010) flags 0x3, entry 3 [0x4000, 0x4010) flags 0xC,
+    // entry 4 [0x5000, 0x5004) flags 0x1.
+    let table: [u32; 15] = [
+        0x1000u32, 16u32, 0u32,
+        0x2000u32, 0u32, 0xFu32,
+        0x3000u32, 0x10u32, 0x3u32,
+        0x4000u32, 0x10u32, 0xCu32,
+        0x5000u32, 4u32, 0x1u32,
+    ]
+
+    // Exact overlap.
+    assert native_cpu_watchpoint_match(table, 5u32, 0x3000u32, 0x10u32, 0x1u32) == 2i32
+    // Partial overlap on the left edge.
+    assert native_cpu_watchpoint_match(table, 5u32, 0x2FFCu32, 8u32, 0x1u32) == 2i32
+    // Partial overlap on the right edge.
+    assert native_cpu_watchpoint_match(table, 5u32, 0x300Cu32, 4u32, 0x2u32) == 2i32
+    // Access fully inside the watchpoint.
+    assert native_cpu_watchpoint_match(table, 5u32, 0x3008u32, 1u32, 0x1u32) == 2i32
+    // Watchpoint fully inside the access.
+    assert native_cpu_watchpoint_match(table, 5u32, 0x2FF0u32, 0x30u32, 0x1u32) == 2i32
+
+    // Adjacent intervals must not match ([end, ...) is exclusive).
+    assert native_cpu_watchpoint_match(table, 5u32, 0x2FF0u32, 0x10u32, 0x1u32) == -2i32
+    assert native_cpu_watchpoint_match(table, 5u32, 0x3010u32, 0x10u32, 0x1u32) == -2i32
+    assert native_cpu_watchpoint_match(table, 5u32, 0x3010u32, 0xFF0u32, 0x1u32) == -2i32
+    // Spanning two entries returns the lowest matching index, skipping flag
+    // mismatches until a compatible entry is found.
+    assert native_cpu_watchpoint_match(table, 5u32, 0x3008u32, 0x1000u32, 0x1u32) == 2i32
+    assert native_cpu_watchpoint_match(table, 5u32, 0x3008u32, 0x1000u32, 0x8u32) == 3i32
+
+    // Flag mismatch on the only overlapping entry.
+    assert native_cpu_watchpoint_match(table, 5u32, 0x3000u32, 4u32, 0x4u32) == -2i32
+    assert native_cpu_watchpoint_match(table, 5u32, 0x3000u32, 4u32, 0u32) == -2i32
+    assert native_cpu_watchpoint_match(table, 5u32, 0x4000u32, 4u32, 0x3u32) == -2i32
+    assert native_cpu_watchpoint_match(table, 5u32, 0x4000u32, 4u32, 0x8u32) == 3i32
+
+    // Disabled entries are ignored.
+    assert native_cpu_watchpoint_match(table, 5u32, 0x1000u32, 4u32, 0x1u32) == -2i32
+    assert native_cpu_watchpoint_match(table, 5u32, 0x2000u32, 4u32, 0xFu32) == -2i32
+
+    // Count zero is valid and simply finds no match.
+    assert native_cpu_watchpoint_match(table, 0u32, 0x3000u32, 4u32, 0x1u32) == -2i32
+
+    // Lowest matching index wins when multiple entries overlap.
+    let dup: [u32; 9] = [
+        0x8000u32, 0x20u32, 0xFu32,
+        0x8008u32, 0x10u32, 0xFu32,
+        0x9000u32, 0x10u32, 0xFu32,
+    ];
+    assert native_cpu_watchpoint_match(dup, 3u32, 0x800Cu32, 4u32, 0x1u32) == 0i32
+    assert native_cpu_watchpoint_match(dup, 2u32, 0x9000u32, 4u32, 0x1u32) == -2i32
+
+    // Maximum watchpoint count (32) is accepted; index 31 is reachable.
+    let many: [u32; 96] = [0u32; 96];
+    let idx: u64 = 0u64;
+    while idx < 32u64 {
+        many[idx * 3u64] = 0x10000u32 + idx.to_u32() * 0x100u32
+        many[idx * 3u64 + 1u64] = 0x10u32
+        many[idx * 3u64 + 2u64] = 0x1u32
+        idx += 1u64
+    }
+    assert native_cpu_watchpoint_match(many, 32u32, 0x11F08u32, 4u32, 0x1u32) == 31i32
+    assert native_cpu_watchpoint_match(many, 32u32, 0x11F20u32, 4u32, 0x1u32) == -2i32
+}
+
+test "cpu_watchpoint_fast watchpoint u32 boundary and invalid rejection" {
+    // Watchpoint starting near the top of the 32-bit address space with a
+    // length that carries past 0xFFFFFFFF.
+    let top: [u32; 9] = [
+        0xFFFFFFF0u32, 0x20u32, 0xFu32,
+        0xFFFFFFFEu32, 4u32, 0x1u32,
+        0x00000000u32, 4u32, 0x1u32,
+    ];
+
+    assert native_cpu_watchpoint_match(top, 1u32, 0xFFFFFFFEu32, 4u32, 0x1u32) == 0i32
+    assert native_cpu_watchpoint_match(top, 1u32, 0xFFFFFFFFu32, 1u32, 0x1u32) == 0i32
+    assert native_cpu_watchpoint_match(top, 1u32, 0xFFFFFFEFu32, 1u32, 0x1u32) == -2i32
+    // Access [0, 4) must not wrap backward into [0xFFFFFFFE, 0x100000002).
+    assert native_cpu_watchpoint_match(top, 3u32, 0x00000000u32, 4u32, 0x1u32) == 2i32
+    assert native_cpu_watchpoint_match(top, 2u32, 0x00000000u32, 4u32, 0x1u32) == -2i32
+    assert native_cpu_watchpoint_match(top, 1u32, 0x00000000u32, 4u32, 0x1u32) == -2i32
+    // Access near the top must not wrap forward into the low-memory entry.
+    let low_only: [u32; 3] = [0x00000000u32, 4u32, 0x1u32];
+    assert native_cpu_watchpoint_match(low_only, 1u32, 0xFFFFFFFEu32, 4u32, 0x1u32) == -2i32
+    assert native_cpu_watchpoint_match(low_only, 1u32, 0xFFFFFFF0u32, 0x10u32, 0x1u32) == -2i32
+    let top_only: [u32; 3] = [0xFFFFFFFEu32, 4u32, 0x1u32];
+    assert native_cpu_watchpoint_match(top_only, 1u32, 0x00000000u32, 4u32, 0x1u32) == -2i32
+    assert native_cpu_watchpoint_match(top, 3u32, 0xFFFFFFFEu32, 4u32, 0x1u32) == 0i32
+    assert native_cpu_watchpoint_match(top, 3u32, 0xFFFFFFF0u32, 0x10u32, 0x1u32) == 0i32
+
+    // Maximum length endpoints still fit in u64 without wrap.
+    let max_len: [u32; 3] = [0xFFFFFFFFu32, 0xFFFFFFFFu32, 0x1u32];
+    assert native_cpu_watchpoint_match(max_len, 1u32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0x1u32) == 0i32
+    assert native_cpu_watchpoint_match(max_len, 1u32, 0u32, 1u32, 0x1u32) == -2i32
+
+    // Invalid/OOB inputs return -1.
+    assert native_cpu_watchpoint_match(top, 4u32, 0u32, 4u32, 0x1u32) == -1i32
+    assert native_cpu_watchpoint_match(top, 3u32, 0u32, 0u32, 0x1u32) == -1i32
+    let short: [u32; 5] = [0u32; 5];
+    assert native_cpu_watchpoint_match(short, 2u32, 0u32, 4u32, 0x1u32) == -1i32
+    let empty: [u32; 0] = [];
+    assert native_cpu_watchpoint_match(empty, 0u32, 0u32, 4u32, 0x1u32) == -2i32
+    assert native_cpu_watchpoint_match(empty, 1u32, 0u32, 4u32, 0x1u32) == -1i32
+    let huge: [u32; 99] = [0u32; 99];
+    assert native_cpu_watchpoint_match(huge, 33u32, 0u32, 4u32, 0x1u32) == -1i32
+    assert native_cpu_watchpoint_match(huge, 0xFFFFFFFFu32, 0u32, 4u32, 0x1u32) == -1i32
+
+    // Reference implementation agrees on all boundary queries.
+    assert native_cpu_watchpoint_match(top, 3u32, 0xFFFFFFFEu32, 4u32, 0x1u32)
+        == cwp_t_ref_watchpoint_match(top, 3u32, 0xFFFFFFFEu32, 4u32, 0x1u32)
+    assert native_cpu_watchpoint_match(top, 3u32, 0xFFFFFFF0u32, 0x10u32, 0x1u32)
+        == cwp_t_ref_watchpoint_match(top, 3u32, 0xFFFFFFF0u32, 0x10u32, 0x1u32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: power-of-two PC trace ring
+// ----------------------------------------------------------------------------
+
+test "cpu_watchpoint_fast pc trace push records and wraps" {
+    let ring_pc: [u32; 4] = [0u32; 4];
+    let ring_tid: [u32; 4] = [0u32; 4];
+    let cursor: [u64; 1] = [0u64];
+
+    assert native_cpu_pc_trace_push(mut ring_pc, mut ring_tid, 4u32, mut cursor, 0x100u32, 1u32) == 0i32
+    assert cursor[0] == 1u64
+    assert ring_pc[0] == 0x100u32 && ring_tid[0] == 1u32
+
+    assert native_cpu_pc_trace_push(mut ring_pc, mut ring_tid, 4u32, mut cursor, 0x200u32, 2u32) == 1i32
+    assert native_cpu_pc_trace_push(mut ring_pc, mut ring_tid, 4u32, mut cursor, 0x300u32, 3u32) == 2i32
+    assert native_cpu_pc_trace_push(mut ring_pc, mut ring_tid, 4u32, mut cursor, 0x400u32, 4u32) == 3i32
+    assert cursor[0] == 4u64
+
+    // Fifth sample wraps to slot 0, sixth to slot 1.
+    assert native_cpu_pc_trace_push(mut ring_pc, mut ring_tid, 4u32, mut cursor, 0x500u32, 5u32) == 0i32
+    assert ring_pc[0] == 0x500u32 && ring_tid[0] == 5u32
+    assert ring_pc[1] == 0x200u32 && ring_tid[1] == 2u32
+    assert ring_pc[2] == 0x300u32 && ring_tid[2] == 3u32
+    assert ring_pc[3] == 0x400u32 && ring_tid[3] == 4u32
+    assert native_cpu_pc_trace_push(mut ring_pc, mut ring_tid, 4u32, mut cursor, 0x600u32, 6u32) == 1i32
+    assert ring_pc[1] == 0x600u32 && ring_tid[1] == 6u32
+    assert cursor[0] == 6u64
+
+    // Cursor u64 wrap-around and low-32-bit slot selection.
+    let wrap_cursor: [u64; 1] = [0xFFFFFFFFFFFFFFFFu64];
+    let wrap_pc: [u32; 4] = [0u32; 4];
+    let wrap_tid: [u32; 4] = [0u32; 4];
+    assert native_cpu_pc_trace_push(mut wrap_pc, mut wrap_tid, 4u32, mut wrap_cursor, 0xAAu32, 7u32) == 3i32
+    assert wrap_cursor[0] == 0u64
+    assert wrap_pc[3] == 0xAAu32 && wrap_tid[3] == 7u32
+    assert native_cpu_pc_trace_push(mut wrap_pc, mut wrap_tid, 4u32, mut wrap_cursor, 0xBBu32, 8u32) == 0i32
+    assert wrap_cursor[0] == 1u64
+    assert wrap_pc[0] == 0xBBu32 && wrap_tid[0] == 8u32
+
+    // Larger ring with oversized backing slices uses cap, not slice length.
+    let big_pc: [u32; 8] = [0xDEADBEEFu32; 8];
+    let big_tid: [u32; 8] = [0xDEADBEEFu32; 8];
+    let big_cursor: [u64; 1] = [4u64];
+    assert native_cpu_pc_trace_push(mut big_pc, mut big_tid, 4u32, mut big_cursor, 0x777u32, 9u32) == 0i32
+    assert big_pc[0] == 0x777u32 && big_tid[0] == 9u32
+    assert big_pc[4] == 0xDEADBEEFu32 && big_tid[4] == 0xDEADBEEFu32
+}
+
+test "cpu_watchpoint_fast pc trace push rejects invalid input without writes" {
+    let ring_pc: [u32; 4] = [0x11111111u32; 4];
+    let ring_tid: [u32; 4] = [0x22222222u32; 4];
+    let cursor: [u64; 1] = [7u64];
+
+    // Non-power-of-two, too-small, and zero capacities.
+    assert native_cpu_pc_trace_push(mut ring_pc, mut ring_tid, 0u32, mut cursor, 1u32, 1u32) == -1i32
+    assert native_cpu_pc_trace_push(mut ring_pc, mut ring_tid, 2u32, mut cursor, 1u32, 1u32) == -1i32
+    assert native_cpu_pc_trace_push(mut ring_pc, mut ring_tid, 3u32, mut cursor, 1u32, 1u32) == -1i32
+    assert native_cpu_pc_trace_push(mut ring_pc, mut ring_tid, 5u32, mut cursor, 1u32, 1u32) == -1i32
+    assert native_cpu_pc_trace_push(mut ring_pc, mut ring_tid, 6u32, mut cursor, 1u32, 1u32) == -1i32
+    assert native_cpu_pc_trace_push(mut ring_pc, mut ring_tid, 7u32, mut cursor, 1u32, 1u32) == -1i32
+
+    // Out-of-bounds ring and cursor slices.
+    let short_pc: [u32; 3] = [0u32; 3];
+    let short_tid: [u32; 3] = [0u32; 3];
+    let empty_cursor: [u64; 0] = [];
+    assert native_cpu_pc_trace_push(mut short_pc, mut ring_tid, 4u32, mut cursor, 1u32, 1u32) == -1i32
+    assert native_cpu_pc_trace_push(mut ring_pc, mut short_tid, 4u32, mut cursor, 1u32, 1u32) == -1i32
+    assert native_cpu_pc_trace_push(mut ring_pc, mut ring_tid, 4u32, mut empty_cursor, 1u32, 1u32) == -1i32
+    assert native_cpu_pc_trace_push(mut ring_pc, mut ring_tid, 8u32, mut cursor, 1u32, 1u32) == -1i32
+
+    // Nothing changed on any error path.
+    assert cursor[0] == 7u64
+    assert ring_pc[0] == 0x11111111u32 && ring_pc[3] == 0x11111111u32
+    assert ring_tid[0] == 0x22222222u32 && ring_tid[3] == 0x22222222u32
+    assert short_pc[0] == 0u32 && short_tid[0] == 0u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: open-addressing hot-PC profiler table
+// ----------------------------------------------------------------------------
+
+test "cpu_watchpoint_fast hot pc counts hits and probes collisions" {
+    let keys: [u32; 8] = [0u32; 8];
+    let hits: [u64; 8] = [0u64; 8];
+
+    let pc_a: u32 = 0x1000u32;
+    let slot_a = cwp_t_hot_slot(pc_a, 8u32);
+    let r0 = native_cpu_hot_pc_record(mut keys, mut hits, 8u32, pc_a, 8u32)
+    assert r0 == slot_a.to_i32()
+    assert keys[slot_a.to_u64()] == pc_a
+    assert hits[slot_a.to_u64()] == 1u64
+
+    // Repeated hits increment the same slot.
+    let r1 = native_cpu_hot_pc_record(mut keys, mut hits, 8u32, pc_a, 8u32)
+    assert r1 == r0
+    assert hits[slot_a.to_u64()] == 2u64
+    assert native_cpu_hot_pc_record(mut keys, mut hits, 8u32, pc_a, 8u32) == r0
+    assert hits[slot_a.to_u64()] == 3u64
+
+    // Find a distinct PC that hashes to the same initial slot and force a
+    // linear-probe collision.
+    let pc_b = cwp_t_find_collider(pc_a, 8u32, 0u32)
+    assert pc_b != 0u32 && pc_b != pc_a
+    assert cwp_t_hot_slot(pc_b, 8u32) == slot_a
+    let expected_b = (slot_a + 1u32) & 7u32
+    let rb = native_cpu_hot_pc_record(mut keys, mut hits, 8u32, pc_b, 8u32)
+    assert rb == expected_b.to_i32()
+    assert keys[slot_a.to_u64()] == pc_a
+    assert keys[expected_b.to_u64()] == pc_b
+    assert hits[expected_b.to_u64()] == 1u64
+    assert native_cpu_hot_pc_record(mut keys, mut hits, 8u32, pc_b, 8u32) == rb
+    assert hits[expected_b.to_u64()] == 2u64
+
+    // Probe-full with max_probe 1: a colliding key cannot displace the first.
+    let tight_keys: [u32; 8] = [0u32; 8];
+    let tight_hits: [u64; 8] = [0u64; 8];
+    let ta = native_cpu_hot_pc_record(mut tight_keys, mut tight_hits, 8u32, pc_a, 1u32)
+    assert ta == slot_a.to_i32()
+    let tb = native_cpu_hot_pc_record(mut tight_keys, mut tight_hits, 8u32, pc_b, 1u32)
+    assert tb == -2i32
+    assert tight_keys[slot_a.to_u64()] == pc_a
+    assert tight_hits[slot_a.to_u64()] == 1u64
+    let empty_slot = (slot_a + 1u32) & 7u32
+    assert tight_keys[empty_slot.to_u64()] == 0u32
+    assert tight_hits[empty_slot.to_u64()] == 0u64
+    // With a two-entry probe window the colliding key lands in the next slot.
+    let tb2 = native_cpu_hot_pc_record(mut tight_keys, mut tight_hits, 8u32, pc_b, 2u32)
+    assert tb2 == empty_slot.to_i32()
+    assert tight_keys[empty_slot.to_u64()] == pc_b
+    assert tight_hits[empty_slot.to_u64()] == 1u64
+
+    // Probe wraparound when the initial slot is the final table slot.
+    let wrap_keys: [u32; 8] = [0u32; 8];
+    let wrap_hits: [u64; 8] = [0u64; 8];
+    let seed: u32 = 1u32;
+    while cwp_t_hot_slot(seed, 8u32) != 7u32 {
+        seed = seed.wrapping_add(1u32)
+    }
+    let seed_b = cwp_t_find_collider(seed, 8u32, 7u32)
+    assert seed_b != 0u32 && seed_b != seed
+    assert native_cpu_hot_pc_record(mut wrap_keys, mut wrap_hits, 8u32, seed, 2u32) == 7i32
+    assert native_cpu_hot_pc_record(mut wrap_keys, mut wrap_hits, 8u32, seed_b, 2u32) == 0i32
+    assert wrap_keys[7] == seed && wrap_keys[0] == seed_b
+
+    // Full table: max_probe is clamped to cap and a new key returns -2.
+    let full_keys: [u32; 8] = [0u32; 8];
+    let full_hits: [u64; 8] = [0u64; 8];
+    let pc: u32 = 0x2000u32;
+    let inserted: u32 = 0u32;
+    while inserted < 8u32 {
+        assert native_cpu_hot_pc_record(mut full_keys, mut full_hits, 8u32, pc, 0xFFFFFFFFu32) >= 0i32
+        pc = pc.wrapping_add(1u32)
+        inserted += 1u32
+    }
+    assert native_cpu_hot_pc_record(mut full_keys, mut full_hits, 8u32, 0x9999u32, 0xFFFFFFFFu32) == -2i32
+    // Existing keys remain findable and count hits even when the table is full.
+    let find_pc: u32 = 0x2003u32
+    let found = native_cpu_hot_pc_record(mut full_keys, mut full_hits, 8u32, find_pc, 0xFFFFFFFFu32)
+    assert found >= 0i32
+    assert full_keys[found.to_u64()] == find_pc
+    assert full_hits[found.to_u64()] == 2u64
+}
+
+test "cpu_watchpoint_fast hot pc rejects invalid input without writes" {
+    let keys: [u32; 8] = [0u32; 8];
+    let hits: [u64; 8] = [0u64; 8];
+
+    // Zero PC is reserved as the empty sentinel.
+    assert native_cpu_hot_pc_record(mut keys, mut hits, 8u32, 0u32, 8u32) == -1i32
+    // Invalid capacity and probe counts.
+    assert native_cpu_hot_pc_record(mut keys, mut hits, 0u32, 1u32, 8u32) == -1i32
+    assert native_cpu_hot_pc_record(mut keys, mut hits, 4u32, 1u32, 8u32) == -1i32
+    assert native_cpu_hot_pc_record(mut keys, mut hits, 7u32, 1u32, 8u32) == -1i32
+    assert native_cpu_hot_pc_record(mut keys, mut hits, 12u32, 1u32, 8u32) == -1i32
+    assert native_cpu_hot_pc_record(mut keys, mut hits, 8u32, 1u32, 0u32) == -1i32
+    // Out-of-bounds tables.
+    let short_keys: [u32; 7] = [0u32; 7];
+    let short_hits: [u64; 7] = [0u64; 7];
+    assert native_cpu_hot_pc_record(mut short_keys, mut hits, 8u32, 1u32, 8u32) == -1i32
+    assert native_cpu_hot_pc_record(mut keys, mut short_hits, 8u32, 1u32, 8u32) == -1i32
+    let empty_keys: [u32; 0] = [];
+    let empty_hits: [u64; 0] = [];
+    assert native_cpu_hot_pc_record(mut empty_keys, mut empty_hits, 8u32, 1u32, 8u32) == -1i32
+
+    // Nothing changed on any error path.
+    let i: u64 = 0u64;
+    while i < 8u64 {
+        assert keys[i] == 0u32
+        assert hits[i] == 0u64
+        i += 1u64
+    }
+    let j: u64 = 0u64;
+    while j < 7u64 {
+        assert short_keys[j] == 0u32
+        assert short_hits[j] == 0u64
+        j += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "cpu_watchpoint_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let table: [u32; 6] = [
+        0x3000u32, 0x10u32, 0x3u32,
+        0x4000u32, 0x10u32, 0xCu32,
+    ];
+    assert cwp_t_zero_watchpoint_match(table, 2u32, 0x3008u32, 4u32, 0x1u32) == 0i32
+    assert cwp_t_zero_watchpoint_match(table, 2u32, 0x3010u32, 4u32, 0x1u32) == -2i32
+    assert cwp_t_zero_watchpoint_match(table, 3u32, 0x3000u32, 4u32, 0x1u32) == -1i32
+
+    let ring_pc: [u32; 4] = [0u32; 4];
+    let ring_tid: [u32; 4] = [0u32; 4];
+    let cursor: [u64; 1] = [0u64];
+    assert cwp_t_zero_pc_trace_push(mut ring_pc, mut ring_tid, 4u32, mut cursor, 0x100u32, 1u32) == 0i32
+    assert ring_pc[0] == 0x100u32 && ring_tid[0] == 1u32 && cursor[0] == 1u64
+    assert cwp_t_zero_pc_trace_push(mut ring_pc, mut ring_tid, 5u32, mut cursor, 0x200u32, 2u32) == -1i32
+    assert cursor[0] == 1u64
+
+    let keys: [u32; 8] = [0u32; 8];
+    let hits: [u64; 8] = [0u64; 8];
+    let slot = cwp_t_zero_hot_pc_record(mut keys, mut hits, 8u32, 0x5000u32, 8u32)
+    assert slot >= 0i32
+    assert keys[slot.to_u64()] == 0x5000u32 && hits[slot.to_u64()] == 1u64
+    assert cwp_t_zero_hot_pc_record(mut keys, mut hits, 8u32, 0x5000u32, 8u32) == slot
+    assert hits[slot.to_u64()] == 2u64
+    // Invalid paths are allocation-free too.
+    assert cwp_t_zero_hot_pc_record(mut keys, mut hits, 8u32, 0u32, 8u32) == -1i32
+    assert cwp_t_zero_hot_pc_record(mut keys, mut hits, 6u32, 0x6000u32, 8u32) == -1i32
+}

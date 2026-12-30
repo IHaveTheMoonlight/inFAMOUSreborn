@@ -1,0 +1,271 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable software 4 KiB
+// TLB + dirty-page bitset, smooth normals/tangents/SNORM and SPU float-math
+// kernels.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_tlb_tan_fast_kernel_addr() and call them directly on the hot path.
+// ============================================================================
+
+extern service VmTlbTanFastKernels {
+    @c_symbol("blood_tlbt_vm_tlb_insert_fast")
+    fn vm_tlb_insert_fast() -> std.ffi.CFn<fn(mut [u32], mut [u64], mut [u8], u32, u32, u64, u8) -> i32>
+    @c_symbol("blood_tlbt_vm_tlb_lookup_fast")
+    fn vm_tlb_lookup_fast() -> std.ffi.CFn<fn([u32], [u64], [u8], u32, u32, u8, mut [u64]) -> i32>
+    @c_symbol("blood_tlbt_vm_tlb_invalidate_range_fast")
+    fn vm_tlb_invalidate_range_fast() -> std.ffi.CFn<fn(mut [u32], u32, u32, u32) -> i32>
+    @c_symbol("blood_tlbt_vm_dirty_bitset_mark_range_fast")
+    fn vm_dirty_bitset_mark_range_fast() -> std.ffi.CFn<fn(mut [u64], u32, u32, u32) -> i32>
+    @c_symbol("blood_tlbt_vm_dirty_bitset_drain_fast")
+    fn vm_dirty_bitset_drain_fast() -> std.ffi.CFn<fn(mut [u64], u32, mut [u32], u32) -> i32>
+    @c_symbol("blood_tlbt_compute_smooth_normals_u16_fast")
+    fn compute_smooth_normals_u16_fast() -> std.ffi.CFn<fn([f32], u32, [u16], u32, mut [f32]) -> i32>
+    @c_symbol("blood_tlbt_compute_tangents_u16_fast")
+    fn compute_tangents_u16_fast() -> std.ffi.CFn<fn([f32], [f32], [f32], u32, [u16], u32, mut [f32], mut [f32]) -> i32>
+    @c_symbol("blood_tlbt_pack_snorm_10_10_10_2_batch_fast")
+    fn pack_snorm_10_10_10_2_batch_fast() -> std.ffi.CFn<fn([f32], u32, mut [u32]) -> i32>
+    @c_symbol("blood_tlbt_spu_rcp_nr_batch_f32x4_fast")
+    fn spu_rcp_nr_batch_f32x4_fast() -> std.ffi.CFn<fn([f32], mut [f32], u32) -> i32>
+    @c_symbol("blood_tlbt_spu_rsqrt_nr_batch_f32x4_fast")
+    fn spu_rsqrt_nr_batch_f32x4_fast() -> std.ffi.CFn<fn([f32], mut [f32], u32) -> i32>
+    @c_symbol("blood_tlbt_spu_cflts_batch_fast")
+    fn spu_cflts_batch_fast() -> std.ffi.CFn<fn([f32], u32, mut [i32], u32) -> i32>
+    @c_symbol("blood_tlbt_spu_csflt_batch_fast")
+    fn spu_csflt_batch_fast() -> std.ffi.CFn<fn([i32], u32, mut [f32], u32) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// Slots 0-4: Portable software 4 KiB TLB and dirty-page bitset kernels
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_tlbt_vm_tlb_insert_fast", signal_safe: true)
+pub fn blood_tlbt_vm_tlb_insert_fast_impl(
+    mut tags: [u32],
+    mut host_offs: [u64],
+    mut perms: [u8],
+    cap: u32,
+    guest_ea: u32,
+    host_page_off: u64,
+    perm_bits: u8,
+) -> i32 {
+    ps3_vm.native_vm_tlb_insert(
+        mut tags,
+        mut host_offs,
+        mut perms,
+        cap,
+        guest_ea,
+        host_page_off,
+        perm_bits,
+    )
+}
+
+@c_fn("blood_tlbt_vm_tlb_lookup_fast", signal_safe: true)
+pub fn blood_tlbt_vm_tlb_lookup_fast_impl(
+    tags: [u32],
+    host_offs: [u64],
+    perms: [u8],
+    cap: u32,
+    guest_ea: u32,
+    req_perm: u8,
+    mut out_host_addr: [u64],
+) -> i32 {
+    ps3_vm.native_vm_tlb_lookup(
+        tags,
+        host_offs,
+        perms,
+        cap,
+        guest_ea,
+        req_perm,
+        mut out_host_addr,
+    )
+}
+
+@c_fn("blood_tlbt_vm_tlb_invalidate_range_fast", signal_safe: true)
+pub fn blood_tlbt_vm_tlb_invalidate_range_fast_impl(
+    mut tags: [u32],
+    cap: u32,
+    ea_start: u32,
+    byte_len: u32,
+) -> i32 {
+    ps3_vm.native_vm_tlb_invalidate_range(mut tags, cap, ea_start, byte_len)
+}
+
+@c_fn("blood_tlbt_vm_dirty_bitset_mark_range_fast", signal_safe: true)
+pub fn blood_tlbt_vm_dirty_bitset_mark_range_fast_impl(
+    mut bitset: [u64],
+    total_pages: u32,
+    ea_start: u32,
+    byte_len: u32,
+) -> i32 {
+    ps3_vm.native_vm_dirty_bitset_mark_range(mut bitset, total_pages, ea_start, byte_len)
+}
+
+@c_fn("blood_tlbt_vm_dirty_bitset_drain_fast", signal_safe: true)
+pub fn blood_tlbt_vm_dirty_bitset_drain_fast_impl(
+    mut bitset: [u64],
+    total_pages: u32,
+    mut out_vpns: [u32],
+    max_out: u32,
+) -> i32 {
+    ps3_vm.native_vm_dirty_bitset_drain(mut bitset, total_pages, mut out_vpns, max_out)
+}
+
+// ----------------------------------------------------------------------------
+// Slots 5-7: Portable smooth normals, tangent frames and SNORM 10_10_10_2
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_tlbt_compute_smooth_normals_u16_fast", signal_safe: true)
+pub fn blood_tlbt_compute_smooth_normals_u16_fast_impl(
+    pos3: [f32],
+    vertex_count: u32,
+    indices: [u16],
+    tri_count: u32,
+    mut out_norm3: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_compute_smooth_normals_u16(
+        pos3,
+        vertex_count,
+        indices,
+        tri_count,
+        mut out_norm3,
+    )
+}
+
+@c_fn("blood_tlbt_compute_tangents_u16_fast", signal_safe: true)
+pub fn blood_tlbt_compute_tangents_u16_fast_impl(
+    pos3: [f32],
+    norm3: [f32],
+    uv2: [f32],
+    vertex_count: u32,
+    indices: [u16],
+    tri_count: u32,
+    mut scratch_b3: [f32],
+    mut out_tan4: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_compute_tangents_u16(
+        pos3,
+        norm3,
+        uv2,
+        vertex_count,
+        indices,
+        tri_count,
+        mut scratch_b3,
+        mut out_tan4,
+    )
+}
+
+@c_fn("blood_tlbt_pack_snorm_10_10_10_2_batch_fast", signal_safe: true)
+pub fn blood_tlbt_pack_snorm_10_10_10_2_batch_fast_impl(
+    xyzw: [f32],
+    count: u32,
+    mut out_packed: [u32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_pack_snorm_10_10_10_2_batch(xyzw, count, mut out_packed)
+}
+
+// ----------------------------------------------------------------------------
+// Slots 8-11: Portable SPU float-math batch kernels
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_tlbt_spu_rcp_nr_batch_f32x4_fast", signal_safe: true)
+pub fn blood_tlbt_spu_rcp_nr_batch_f32x4_fast_impl(
+    src: [f32],
+    mut dst: [f32],
+    count: u32,
+) -> i32 {
+    ps3_spu.native_spu_rcp_nr_batch_f32x4(src, mut dst, count)
+}
+
+@c_fn("blood_tlbt_spu_rsqrt_nr_batch_f32x4_fast", signal_safe: true)
+pub fn blood_tlbt_spu_rsqrt_nr_batch_f32x4_fast_impl(
+    src: [f32],
+    mut dst: [f32],
+    count: u32,
+) -> i32 {
+    ps3_spu.native_spu_rsqrt_nr_batch_f32x4(src, mut dst, count)
+}
+
+@c_fn("blood_tlbt_spu_cflts_batch_fast", signal_safe: true)
+pub fn blood_tlbt_spu_cflts_batch_fast_impl(
+    src: [f32],
+    scale_exp: u32,
+    mut dst_i32: [i32],
+    count: u32,
+) -> i32 {
+    ps3_spu.native_spu_cflts_batch(src, scale_exp, mut dst_i32, count)
+}
+
+@c_fn("blood_tlbt_spu_csflt_batch_fast", signal_safe: true)
+pub fn blood_tlbt_spu_csflt_batch_fast_impl(
+    src_i32: [i32],
+    scale_exp: u32,
+    mut dst: [f32],
+    count: u32,
+) -> i32 {
+    ps3_spu.native_spu_csflt_batch(src_i32, scale_exp, mut dst, count)
+}
+
+@export("blood_tlb_tan_fast_kernel_addr")
+pub fn blood_tlb_tan_fast_kernel_addr(slot: u32) -> u64 needs { VmTlbTanFastKernels } {
+    match slot {
+        0u32 => VmTlbTanFastKernels.vm_tlb_insert_fast().raw(),
+        1u32 => VmTlbTanFastKernels.vm_tlb_lookup_fast().raw(),
+        2u32 => VmTlbTanFastKernels.vm_tlb_invalidate_range_fast().raw(),
+        3u32 => VmTlbTanFastKernels.vm_dirty_bitset_mark_range_fast().raw(),
+        4u32 => VmTlbTanFastKernels.vm_dirty_bitset_drain_fast().raw(),
+        5u32 => VmTlbTanFastKernels.compute_smooth_normals_u16_fast().raw(),
+        6u32 => VmTlbTanFastKernels.compute_tangents_u16_fast().raw(),
+        7u32 => VmTlbTanFastKernels.pack_snorm_10_10_10_2_batch_fast().raw(),
+        8u32 => VmTlbTanFastKernels.spu_rcp_nr_batch_f32x4_fast().raw(),
+        9u32 => VmTlbTanFastKernels.spu_rsqrt_nr_batch_f32x4_fast().raw(),
+        10u32 => VmTlbTanFastKernels.spu_cflts_batch_fast().raw(),
+        11u32 => VmTlbTanFastKernels.spu_csflt_batch_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_tlb_tan_fast_kernel_count")
+pub fn blood_tlb_tan_fast_kernel_count() -> u32 {
+    12u32
+}
+
+test "vm_tlb_tan_bridge kernel count and addr table" {
+    assert blood_tlb_tan_fast_kernel_count() == 12u32
+    provide { VmTlbTanFastKernels } {
+        for s in 0u32..12u32 {
+            assert blood_tlb_tan_fast_kernel_addr(s) != 0u64
+        }
+        assert blood_tlb_tan_fast_kernel_addr(12u32) == 0u64
+        assert blood_tlb_tan_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "vm_tlb_tan_bridge smoke vm tlb insert and lookup" {
+    let tags: [u32; 16] = [0xFFFFFFFFu32; 16]
+    let host_offs: [u64; 16] = [0u64; 16]
+    let perms: [u8; 16] = [0u8; 16]
+    let slot = blood_tlbt_vm_tlb_insert_fast_impl(
+        mut tags,
+        mut host_offs,
+        mut perms,
+        16u32,
+        0x00012000u32,
+        0x10000000u64,
+        3u8,
+    )
+    assert slot >= 0i32
+    let out_addr: [u64; 1] = [0u64; 1]
+    assert blood_tlbt_vm_tlb_lookup_fast_impl(
+        tags,
+        host_offs,
+        perms,
+        16u32,
+        0x00012ABCu32,
+        1u8,
+        mut out_addr,
+    ) == 1i32
+    assert out_addr[0] == 0x10000ABCu64
+}

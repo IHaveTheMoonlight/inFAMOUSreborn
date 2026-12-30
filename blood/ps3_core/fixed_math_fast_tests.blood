@@ -1,0 +1,416 @@
+namespace ps3_core
+
+// ============================================================================
+// Unit, edge-case, OOB and zero-allocation tests for fixed_math_fast.blood.
+// Every test name contains "fixed_math" so
+//   blood test ps3_core -k fixed_math
+// runs the complete suite. All private helpers are prefixed with `fxm_t_` to
+// avoid collisions with other test files in ps3_core.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn fxm_t_fill_f32(mut buf: [f32], value: f32) {
+    for i in 0u64..buf.len() {
+        buf[i] = value
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn fxm_t_all_eq_f32(buf: [f32], value: f32) -> bool {
+    for i in 0u64..buf.len() {
+        if buf[i] != value {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn fxm_t_abs_f32(v: f32) -> f32 {
+    if v < 0.0f32 {
+        -v
+    } else {
+        v
+    }
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn fxm_t_z_all_kernels(
+    angles: [f32],
+    mut out_sin: [f32],
+    mut out_cos: [f32],
+    mut out_exp: [f32],
+    mut out_log: [f32],
+) -> (i32, i32, i32, i32, i32, i32) {
+    let m = native_core_q16_mul_sat(163840i32, 196608i32)
+    let d = native_core_q16_div_sat(491520i32, 163840i32)
+    let q = native_core_q16_sqrt(262144i32)
+    let s = native_core_fast_sincos_batch(angles, 32u32, mut out_sin, mut out_cos)
+    let e = native_core_fast_exp2_batch(angles, 32u32, mut out_exp)
+    let l = native_core_fast_log2_batch(angles, 32u32, mut out_log)
+    (m, d, q, s, e, l)
+}
+
+// ============================================================================
+// 1. Q16.16 saturating multiply and divide
+// ============================================================================
+
+test "fixed_math q16 mul_sat exact and saturating" {
+    let one: i32 = 65536i32
+    let two_point_five: i32 = 163840i32
+    let three: i32 = 196608i32
+    let seven_point_five: i32 = 491520i32
+
+    // 2.5 * 3.0 == 7.5 in Q16.16.
+    assert native_core_q16_mul_sat(two_point_five, three) == seven_point_five
+    assert native_core_q16_mul_sat(three, two_point_five) == seven_point_five
+    assert native_core_q16_mul_sat(-two_point_five, three) == -seven_point_five
+    assert native_core_q16_mul_sat(one, seven_point_five) == seven_point_five
+    assert native_core_q16_mul_sat(0i32, std.i32.MAX) == 0i32
+
+    // Positive and negative overflow saturation to i32::MAX / i32::MIN.
+    assert native_core_q16_mul_sat(std.i32.MAX, std.i32.MAX) == std.i32.MAX
+    assert native_core_q16_mul_sat(std.i32.MIN, std.i32.MAX) == std.i32.MIN
+    assert native_core_q16_mul_sat(std.i32.MIN, std.i32.MIN) == std.i32.MAX
+    assert native_core_q16_mul_sat(std.i32.MIN, one) == std.i32.MIN
+}
+
+test "fixed_math q16 div_sat exact and saturating" {
+    let three: i32 = 196608i32
+    let two_point_five: i32 = 163840i32
+    let seven_point_five: i32 = 491520i32
+
+    // 7.5 / 2.5 == 3.0 in Q16.16.
+    assert native_core_q16_div_sat(seven_point_five, two_point_five) == three
+    assert native_core_q16_div_sat(-seven_point_five, two_point_five) == -three
+    assert native_core_q16_div_sat(0i32, 65536i32) == 0i32
+
+    // Division by zero saturates by numerator sign (zero is non-negative).
+    assert native_core_q16_div_sat(1i32, 0i32) == std.i32.MAX
+    assert native_core_q16_div_sat(0i32, 0i32) == std.i32.MAX
+    assert native_core_q16_div_sat(-1i32, 0i32) == std.i32.MIN
+    assert native_core_q16_div_sat(std.i32.MIN, 0i32) == std.i32.MIN
+
+    // Quotient overflow saturates to both limits.
+    assert native_core_q16_div_sat(std.i32.MAX, 1i32) == std.i32.MAX
+    assert native_core_q16_div_sat(std.i32.MIN, 1i32) == std.i32.MIN
+    assert native_core_q16_div_sat(std.i32.MAX, -1i32) == std.i32.MIN
+    assert native_core_q16_div_sat(std.i32.MIN, -1i32) == std.i32.MAX
+}
+
+// ============================================================================
+// 2. Q16.16 integer square root
+// ============================================================================
+
+test "fixed_math q16 sqrt exact integer results" {
+    assert native_core_q16_sqrt(0i32) == 0i32
+    assert native_core_q16_sqrt(65536i32) == 65536i32 // 1.0 -> 1.0
+    assert native_core_q16_sqrt(262144i32) == 131072i32 // 4.0 -> 2.0
+    assert native_core_q16_sqrt(589824i32) == 196608i32 // 9.0 -> 3.0
+    assert native_core_q16_sqrt(16384i32) == 32768i32 // 0.25 -> 0.5
+
+    // 2.0 -> sqrt(2) ~= 1.4142, within 1 LSB of the rounded Q16 value.
+    let r2 = native_core_q16_sqrt(131072i32)
+    let expected_r2: i32 = 92682i32
+    let diff = r2 - expected_r2
+    assert diff >= -1i32 && diff <= 1i32
+
+    // Non-positive inputs return 0.
+    assert native_core_q16_sqrt(-1i32) == 0i32
+    assert native_core_q16_sqrt(std.i32.MIN) == 0i32
+
+    // Largest positive input: floor(sqrt((2^31 - 1) << 16)).
+    assert native_core_q16_sqrt(std.i32.MAX) == 11863283i32
+}
+
+// ============================================================================
+// 3. Minimax sin/cos batch vs std.f32 reference
+// ============================================================================
+
+test "fixed_math fast_sincos_batch matches std within 1e-5" {
+    let angles: [f32; 100] = [0.0f32; 100]
+    for i in 0u64..100u64 {
+        let t = i.to_f32() / 99.0f32
+        angles[i] = t * 100.0f32 - 50.0f32
+    }
+
+    let out_sin: [f32; 100] = [0.0f32; 100]
+    let out_cos: [f32; 100] = [0.0f32; 100]
+    let rc = native_core_fast_sincos_batch(angles, 100u32, mut out_sin, mut out_cos)
+    assert rc == 100i32
+
+    let max_err: f32 = 0.0f32
+    for i in 0u64..100u64 {
+        let ref_s = std.f32.sin(angles[i])
+        let ref_c = std.f32.cos(angles[i])
+        let err_s = fxm_t_abs_f32(out_sin[i] - ref_s)
+        let err_c = fxm_t_abs_f32(out_cos[i] - ref_c)
+        if err_s > max_err {
+            max_err = err_s
+        }
+        if err_c > max_err {
+            max_err = err_c
+        }
+        let norm = out_sin[i] * out_sin[i] + out_cos[i] * out_cos[i]
+        assert fxm_t_abs_f32(norm - 1.0f32) < 1.0e-4f32
+    }
+    assert max_err < 1.0e-5f32
+}
+
+test "fixed_math fast_sincos_batch wide range stays under 1e-5" {
+    let angles: [f32; 21] = [0.0f32; 21]
+    for i in 0u64..21u64 {
+        angles[i] = (i.to_f32() - 10.0f32) * 100.0f32
+    }
+
+    let out_sin: [f32; 21] = [0.0f32; 21]
+    let out_cos: [f32; 21] = [0.0f32; 21]
+    let rc = native_core_fast_sincos_batch(angles, 21u32, mut out_sin, mut out_cos)
+    assert rc == 21i32
+
+    let max_err: f32 = 0.0f32
+    for i in 0u64..21u64 {
+        let err_s = fxm_t_abs_f32(out_sin[i] - std.f32.sin(angles[i]))
+        let err_c = fxm_t_abs_f32(out_cos[i] - std.f32.cos(angles[i]))
+        if err_s > max_err {
+            max_err = err_s
+        }
+        if err_c > max_err {
+            max_err = err_c
+        }
+        let norm = out_sin[i] * out_sin[i] + out_cos[i] * out_cos[i]
+        assert fxm_t_abs_f32(norm - 1.0f32) < 1.0e-4f32
+    }
+    assert max_err < 1.0e-5f32
+}
+
+// ============================================================================
+// 4. Minimax exp2 batch vs std.f32.exp2 reference
+// ============================================================================
+
+test "fixed_math fast_exp2_batch relative error under 1e-4" {
+    let xs: [f32; 6] = [-10.0f32, -1.0f32, 0.0f32, 0.5f32, 1.0f32, 10.0f32]
+    let out: [f32; 6] = [0.0f32; 6]
+    let rc = native_core_fast_exp2_batch(xs, 6u32, mut out)
+    assert rc == 6i32
+
+    for i in 0u64..6u64 {
+        let ref = std.f32.exp2(xs[i])
+        let rel = fxm_t_abs_f32(out[i] - ref) / fxm_t_abs_f32(ref)
+        assert rel < 1.0e-4f32
+    }
+    // Integer exponents hit the bit-constructed scale exactly.
+    assert out[0] == 0.0009765625f32
+    assert out[1] == 0.5f32
+    assert out[2] == 1.0f32
+    assert out[4] == 2.0f32
+    assert out[5] == 1024.0f32
+}
+
+test "fixed_math fast_exp2_batch clamps and handles NaN" {
+    let xs: [f32; 5] = [std.f32.NAN, -1000.0f32, -126.0f32, 127.0f32, 1000.0f32]
+    let out: [f32; 5] = [42.0f32; 5]
+    let rc = native_core_fast_exp2_batch(xs, 5u32, mut out)
+    assert rc == 5i32
+
+    // NaN -> 0.0.
+    assert out[0] == 0.0f32
+    // Clamps to [-126, 127] -> 2^-126 and 2^127 exactly.
+    assert std.f32.to_bits(out[1]) == 0x00800000u32
+    assert std.f32.to_bits(out[2]) == 0x00800000u32
+    assert std.f32.to_bits(out[3]) == 0x7F000000u32
+    assert std.f32.to_bits(out[4]) == 0x7F000000u32
+}
+
+test "fixed_math fast_log2_batch matches std within 1e-4" {
+    let xs: [f32; 8] = [
+        0.5f32,
+        1.0f32,
+        2.0f32,
+        3.0f32,
+        10.0f32,
+        0.1f32,
+        1024.0f32,
+        0.0009765625f32,
+    ]
+    let out: [f32; 8] = [42.0f32; 8]
+    let rc = native_core_fast_log2_batch(xs, 8u32, mut out)
+    assert rc == 8i32
+
+    for i in 0u64..8u64 {
+        let ref = std.f32.log2(xs[i])
+        let err = fxm_t_abs_f32(out[i] - ref)
+        let scale = fxm_t_abs_f32(ref)
+        let denom = if scale > 1.0f32 { scale } else { 1.0f32 }
+        assert err / denom < 1.0e-4f32
+    }
+    assert out[0] == -1.0f32
+    assert out[1] == 0.0f32
+    assert out[2] == 1.0f32
+    assert out[6] == 10.0f32
+    assert out[7] == -10.0f32
+}
+
+test "fixed_math fast_log2_batch handles NaN zero and infinities" {
+    let xs: [f32; 4] = [std.f32.NAN, 0.0f32, -1.0f32, std.f32.INFINITY]
+    let out: [f32; 4] = [42.0f32; 4]
+    let rc = native_core_fast_log2_batch(xs, 4u32, mut out)
+    assert rc == 4i32
+    assert out[0] == 0.0f32
+    assert out[1] == -128.0f32
+    assert out[2] == -128.0f32
+    assert out[3] == 128.0f32
+}
+
+test "fixed_math fast_sincos_batch non-finite inputs yield zero" {
+    let angles: [f32; 4] = [
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+        0.0f32,
+    ]
+    let out_sin: [f32; 4] = [42.0f32; 4]
+    let out_cos: [f32; 4] = [42.0f32; 4]
+    let rc = native_core_fast_sincos_batch(angles, 4u32, mut out_sin, mut out_cos)
+    assert rc == 4i32
+
+    for i in 0u64..3u64 {
+        assert out_sin[i] == 0.0f32
+        assert out_cos[i] == 0.0f32
+    }
+    assert out_sin[3] == 0.0f32
+    assert out_cos[3] == 1.0f32
+}
+
+// ============================================================================
+// 5. Out-of-bounds rejection is atomic and leaves outputs untouched
+// ============================================================================
+
+test "fixed_math kernels reject out-of-bounds slices without writes" {
+    let in4: [f32; 4] = [0.0f32, 1.0f32, 2.0f32, 3.0f32]
+    let out4: [f32; 4] = [77.0f32; 4]
+    let out3: [f32; 3] = [77.0f32; 3]
+    let out_cos4: [f32; 4] = [88.0f32; 4]
+
+    // sincos: short input, short sin output, short cos output, huge counts.
+    fxm_t_fill_f32(mut out4, 77.0f32)
+    fxm_t_fill_f32(mut out3, 77.0f32)
+    fxm_t_fill_f32(mut out_cos4, 88.0f32)
+
+    assert native_core_fast_sincos_batch(in4, 5u32, mut out4, mut out_cos4) == -1i32
+    assert fxm_t_all_eq_f32(out4, 77.0f32)
+    assert fxm_t_all_eq_f32(out_cos4, 88.0f32)
+
+    assert native_core_fast_sincos_batch(in4, 4u32, mut out3, mut out_cos4) == -1i32
+    assert fxm_t_all_eq_f32(out3, 77.0f32)
+    assert fxm_t_all_eq_f32(out_cos4, 88.0f32)
+
+    assert native_core_fast_sincos_batch(in4, 4u32, mut out4, mut out3) == -1i32
+    assert fxm_t_all_eq_f32(out4, 77.0f32)
+    assert fxm_t_all_eq_f32(out3, 77.0f32)
+
+    assert native_core_fast_sincos_batch(in4, 0x80000000u32, mut out4, mut out_cos4) == -1i32
+    assert fxm_t_all_eq_f32(out4, 77.0f32)
+    assert fxm_t_all_eq_f32(out_cos4, 88.0f32)
+
+    assert native_core_fast_sincos_batch(in4, 0xFFFFFFFFu32, mut out4, mut out_cos4) == -1i32
+    assert fxm_t_all_eq_f32(out4, 77.0f32)
+    assert fxm_t_all_eq_f32(out_cos4, 88.0f32)
+
+    // exp2: short input, short output, huge counts.
+    assert native_core_fast_exp2_batch(in4, 5u32, mut out4) == -1i32
+    assert fxm_t_all_eq_f32(out4, 77.0f32)
+
+    assert native_core_fast_exp2_batch(in4, 4u32, mut out3) == -1i32
+    assert fxm_t_all_eq_f32(out3, 77.0f32)
+
+    assert native_core_fast_exp2_batch(in4, 0x80000000u32, mut out4) == -1i32
+    assert fxm_t_all_eq_f32(out4, 77.0f32)
+
+    assert native_core_fast_exp2_batch(in4, 0xFFFFFFFFu32, mut out4) == -1i32
+    assert fxm_t_all_eq_f32(out4, 77.0f32)
+
+    // log2: short input, short output, huge counts.
+    assert native_core_fast_log2_batch(in4, 5u32, mut out4) == -1i32
+    assert fxm_t_all_eq_f32(out4, 77.0f32)
+
+    assert native_core_fast_log2_batch(in4, 4u32, mut out3) == -1i32
+    assert fxm_t_all_eq_f32(out3, 77.0f32)
+
+    assert native_core_fast_log2_batch(in4, 0x80000000u32, mut out4) == -1i32
+    assert fxm_t_all_eq_f32(out4, 77.0f32)
+
+    assert native_core_fast_log2_batch(in4, 0xFFFFFFFFu32, mut out4) == -1i32
+    assert fxm_t_all_eq_f32(out4, 77.0f32)
+
+    // Zero count succeeds even with empty slices.
+    let empty_in: [f32; 0] = []
+    let empty_sin: [f32; 0] = []
+    let empty_cos: [f32; 0] = []
+    let empty_exp: [f32; 0] = []
+    let empty_log: [f32; 0] = []
+    assert native_core_fast_sincos_batch(empty_in, 0u32, mut empty_sin, mut empty_cos) == 0i32
+    assert native_core_fast_exp2_batch(empty_in, 0u32, mut empty_exp) == 0i32
+    assert native_core_fast_log2_batch(empty_in, 0u32, mut empty_log) == 0i32
+
+    // Exact-fit slices are accepted and leave suffixes untouched.
+    let out5_sin: [f32; 5] = [11.0f32; 5]
+    let out5_cos: [f32; 5] = [12.0f32; 5]
+    fxm_t_fill_f32(mut out5_sin, 11.0f32)
+    fxm_t_fill_f32(mut out5_cos, 12.0f32)
+    assert native_core_fast_sincos_batch(in4, 4u32, mut out5_sin, mut out5_cos) == 4i32
+    assert out5_sin[4] == 11.0f32
+    assert out5_cos[4] == 12.0f32
+    assert out5_sin[0] == 0.0f32
+    assert out5_cos[0] == 1.0f32
+
+    let out5_exp: [f32; 5] = [13.0f32; 5]
+    fxm_t_fill_f32(mut out5_exp, 13.0f32)
+    assert native_core_fast_exp2_batch(in4, 4u32, mut out5_exp) == 4i32
+    assert out5_exp[4] == 13.0f32
+    assert out5_exp[0] == 1.0f32
+}
+
+// ============================================================================
+// 6. Zero heap allocation budget across all kernels
+// ============================================================================
+
+test "fixed_math kernels run with zero heap allocations" {
+    let angles: [f32; 32] = [0.0f32; 32]
+    for i in 0u64..32u64 {
+        angles[i] = (i.to_f32() - 16.0f32) * 0.25f32
+    }
+    let out_sin: [f32; 32] = [0.0f32; 32]
+    let out_cos: [f32; 32] = [0.0f32; 32]
+    let out_exp: [f32; 32] = [0.0f32; 32]
+    let out_log: [f32; 32] = [0.0f32; 32]
+
+    let a0 = std.perf.heap_allocs()
+    let sink: u64 = 0u64
+    for _k in 0u64..8u64 {
+        let (m, d, q, s, e, l) = fxm_t_z_all_kernels(
+            angles,
+            mut out_sin,
+            mut out_cos,
+            mut out_exp,
+            mut out_log,
+        )
+        assert m == 491520i32
+        assert d == 196608i32
+        assert q == 131072i32
+        assert s == 32i32
+        assert e == 32i32
+        assert l == 32i32
+        sink = sink.wrapping_add(m.to_u64() + d.to_u64() + q.to_u64() + s.to_u64() + e.to_u64() + l.to_u64())
+        sink = sink.wrapping_add(std.f32.to_bits(out_sin[0]).to_u64())
+        sink = sink.wrapping_add(std.f32.to_bits(out_cos[0]).to_u64())
+        sink = sink.wrapping_add(std.f32.to_bits(out_exp[0]).to_u64())
+        sink = sink.wrapping_add(std.f32.to_bits(out_log[0]).to_u64())
+    }
+    assert std.perf.heap_allocs() - a0 == 0u64
+    assert sink > 0u64
+}

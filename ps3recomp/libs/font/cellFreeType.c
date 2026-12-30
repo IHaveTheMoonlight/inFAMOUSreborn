@@ -7,8 +7,42 @@
 
 #include "cellFreeType.h"
 #include <stdio.h>
+#include <stdlib.h>   /* getenv -- cached one-time below */
 #include <string.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host */
+
+/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
+static int s_freetype_verbose = -1;
+static inline int freetype_trace_on(void)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    int v = __atomic_load_n(&s_freetype_verbose, __ATOMIC_RELAXED);
+    if (PPU_MEM_UNLIKELY(v < 0)) {
+        const char* e = getenv("PS3_VERBOSE");
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
+        __atomic_store_n(&s_freetype_verbose, v, __ATOMIC_RELAXED);
+    }
+    return v;
+#else
+    int v = s_freetype_verbose;
+    if (v < 0) {
+        const char* e = getenv("PS3_VERBOSE");
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
+        s_freetype_verbose = v;
+    }
+    return v;
+#endif
+}
+
+/* Cold trace helpers keep formatting/code size out of the hot frames. */
+static PPU_MEM_NOINLINE void freetype_trace_init(void)
+{
+    printf("[cellFreeType] Init()\n");
+}
+static PPU_MEM_NOINLINE void freetype_trace_end(void)
+{
+    printf("[cellFreeType] End()\n");
+}
 
 /* Internal state */
 
@@ -19,8 +53,9 @@ static CellFreeTypeLibrary s_lib = 0;
 
 s32 cellFreeTypeInit(const CellFreeTypeConfig* config, CellFreeTypeLibrary* lib)
 {
-    printf("[cellFreeType] Init()\n");
     (void)config;
+    if (PPU_MEM_UNLIKELY(freetype_trace_on()))
+        freetype_trace_init();
 
     if (s_initialized)
         return (s32)CELL_FREETYPE_ERROR_ALREADY_INITIALIZED;
@@ -33,8 +68,9 @@ s32 cellFreeTypeInit(const CellFreeTypeConfig* config, CellFreeTypeLibrary* lib)
 
 s32 cellFreeTypeEnd(CellFreeTypeLibrary lib)
 {
-    printf("[cellFreeType] End()\n");
     (void)lib;
+    if (PPU_MEM_UNLIKELY(freetype_trace_on()))
+        freetype_trace_end();
     s_initialized = 0;
     s_lib = 0;
     return CELL_OK;

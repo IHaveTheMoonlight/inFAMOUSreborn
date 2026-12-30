@@ -9,14 +9,63 @@
 
 #include "cellL10n.h"
 #include <stdio.h>
+#include <stdlib.h>   /* getenv -- cached one-time below */
 #include <string.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define L10N_LIKELY(x)   __builtin_expect(!!(x), 1)
+#  define L10N_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define L10N_NOINLINE    __attribute__((noinline, cold))
+#elif defined(_MSC_VER)
+#  define L10N_LIKELY(x)   (x)
+#  define L10N_UNLIKELY(x) (x)
+#  define L10N_NOINLINE    __declspec(noinline)
+#else
+#  define L10N_LIKELY(x)   (x)
+#  define L10N_UNLIKELY(x) (x)
+#  define L10N_NOINLINE
+#endif
+
+/* Cached opt-in trace flag: PS3_VERBOSE truthy enables the diagnostics. */
+static int s_l10n_verbose = -1;
+static inline int l10n_trace_on(void)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    int v = __atomic_load_n(&s_l10n_verbose, __ATOMIC_RELAXED);
+    if (L10N_UNLIKELY(v < 0)) {
+        const char* e = getenv("PS3_VERBOSE");
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
+        __atomic_store_n(&s_l10n_verbose, v, __ATOMIC_RELAXED);
+    }
+    return v;
+#else
+    int v = s_l10n_verbose;
+    if (v < 0) {
+        const char* e = getenv("PS3_VERBOSE");
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
+        s_l10n_verbose = v;
+    }
+    return v;
+#endif
+}
+
+/* Cold trace helpers keep printf formatting out of the conversion paths. */
+static L10N_NOINLINE void l10n_trace_unsupported_converter(u32 src, u32 dst)
+{
+    printf("[cellL10n] get_converter: unsupported %u -> %u\n", src, dst);
+}
+
+static L10N_NOINLINE void l10n_trace_unsupported_convert(u32 src, u32 dst)
+{
+    printf("[cellL10n] convert: unsupported %u -> %u\n", src, dst);
+}
 
 /* ---------------------------------------------------------------------------
  * Internal UTF helpers
  * -----------------------------------------------------------------------*/
 
 /* Decode one UTF-8 codepoint. Returns bytes consumed, 0 on error. */
-static int decode_utf8(const u8* s, u32 len, u32* cp)
+static inline int decode_utf8(const u8* s, u32 len, u32* cp)
 {
     if (len == 0) return 0;
 
@@ -47,7 +96,7 @@ static int decode_utf8(const u8* s, u32 len, u32* cp)
 }
 
 /* Encode one codepoint to UTF-8. Returns bytes written. */
-static int encode_utf8(u32 cp, u8* out, u32 max)
+static inline int encode_utf8(u32 cp, u8* out, u32 max)
 {
     if (cp < 0x80) {
         if (max < 1) return 0;
@@ -77,7 +126,7 @@ static int encode_utf8(u32 cp, u8* out, u32 max)
 }
 
 /* Decode one UTF-16 codepoint (handles surrogates). Returns u16s consumed. */
-static int decode_utf16(const u16* s, u32 len, u32* cp)
+static inline int decode_utf16(const u16* s, u32 len, u32* cp)
 {
     if (len == 0) return 0;
 
@@ -97,7 +146,7 @@ static int decode_utf16(const u16* s, u32 len, u32* cp)
 }
 
 /* Encode one codepoint to UTF-16. Returns u16s written. */
-static int encode_utf16(u32 cp, u16* out, u32 max)
+static inline int encode_utf16(u32 cp, u16* out, u32 max)
 {
     if (cp < 0x10000) {
         if (cp >= 0xD800 && cp <= 0xDFFF) return 0;
@@ -129,17 +178,34 @@ s32 UTF8toUTF16(const u8* utf8, u32 utf8_len,
     u32 in_pos = 0;
 
     while (in_pos < utf8_len) {
+        u8 b = utf8[in_pos];
+        if (L10N_LIKELY(b < 0x80)) {
+            u32 avail = out_max - out_pos;
+            if (L10N_UNLIKELY(avail == 0))
+                return (s32)CELL_L10N_ERROR_INSUFFICIENT;
+            u32 run = utf8_len - in_pos;
+            if (run > avail) run = avail;
+            u32 i = 0;
+            while (i < run && utf8[in_pos + i] < 0x80) {
+                utf16[out_pos + i] = (u16)utf8[in_pos + i];
+                i++;
+            }
+            in_pos += i;
+            out_pos += i;
+            continue;
+        }
+
         u32 cp;
         int consumed = decode_utf8(utf8 + in_pos, utf8_len - in_pos, &cp);
-        if (consumed == 0)
+        if (L10N_UNLIKELY(consumed == 0))
             return (s32)CELL_L10N_ERROR_ILLEGAL_SEQUENCE;
 
         int written = encode_utf16(cp, utf16 + out_pos, out_max - out_pos);
-        if (written == 0)
+        if (L10N_UNLIKELY(written == 0))
             return (s32)CELL_L10N_ERROR_INSUFFICIENT;
 
-        in_pos += consumed;
-        out_pos += written;
+        in_pos += (u32)consumed;
+        out_pos += (u32)written;
     }
 
     *utf16_len = out_pos;
@@ -157,17 +223,34 @@ s32 UTF16toUTF8(const u16* utf16, u32 utf16_len,
     u32 in_pos = 0;
 
     while (in_pos < utf16_len) {
+        u16 w = utf16[in_pos];
+        if (L10N_LIKELY(w < 0x80)) {
+            u32 avail = out_max - out_pos;
+            if (L10N_UNLIKELY(avail == 0))
+                return (s32)CELL_L10N_ERROR_INSUFFICIENT;
+            u32 run = utf16_len - in_pos;
+            if (run > avail) run = avail;
+            u32 i = 0;
+            while (i < run && utf16[in_pos + i] < 0x80) {
+                utf8[out_pos + i] = (u8)utf16[in_pos + i];
+                i++;
+            }
+            in_pos += i;
+            out_pos += i;
+            continue;
+        }
+
         u32 cp;
         int consumed = decode_utf16(utf16 + in_pos, utf16_len - in_pos, &cp);
-        if (consumed == 0)
+        if (L10N_UNLIKELY(consumed == 0))
             return (s32)CELL_L10N_ERROR_ILLEGAL_SEQUENCE;
 
         int written = encode_utf8(cp, utf8 + out_pos, out_max - out_pos);
-        if (written == 0)
+        if (L10N_UNLIKELY(written == 0))
             return (s32)CELL_L10N_ERROR_INSUFFICIENT;
 
-        in_pos += consumed;
-        out_pos += written;
+        in_pos += (u32)consumed;
+        out_pos += (u32)written;
     }
 
     *utf8_len = out_pos;
@@ -189,16 +272,33 @@ s32 UTF8toUTF32(const u8* utf8, u32 utf8_len,
     u32 in_pos = 0;
 
     while (in_pos < utf8_len) {
+        u8 b = utf8[in_pos];
+        if (L10N_LIKELY(b < 0x80)) {
+            u32 avail = out_max - out_pos;
+            if (L10N_UNLIKELY(avail == 0))
+                return (s32)CELL_L10N_ERROR_INSUFFICIENT;
+            u32 run = utf8_len - in_pos;
+            if (run > avail) run = avail;
+            u32 i = 0;
+            while (i < run && utf8[in_pos + i] < 0x80) {
+                utf32[out_pos + i] = utf8[in_pos + i];
+                i++;
+            }
+            in_pos += i;
+            out_pos += i;
+            continue;
+        }
+
         u32 cp;
         int consumed = decode_utf8(utf8 + in_pos, utf8_len - in_pos, &cp);
-        if (consumed == 0)
+        if (L10N_UNLIKELY(consumed == 0))
             return (s32)CELL_L10N_ERROR_ILLEGAL_SEQUENCE;
 
-        if (out_pos >= out_max)
+        if (L10N_UNLIKELY(out_pos >= out_max))
             return (s32)CELL_L10N_ERROR_INSUFFICIENT;
 
         utf32[out_pos++] = cp;
-        in_pos += consumed;
+        in_pos += (u32)consumed;
     }
 
     *utf32_len = out_pos;
@@ -213,12 +313,31 @@ s32 UTF32toUTF8(const u32* utf32, u32 utf32_len,
 
     u32 out_max = *utf8_len;
     u32 out_pos = 0;
+    u32 i = 0;
 
-    for (u32 i = 0; i < utf32_len; i++) {
-        int written = encode_utf8(utf32[i], utf8 + out_pos, out_max - out_pos);
-        if (written == 0)
+    while (i < utf32_len) {
+        u32 cp = utf32[i];
+        if (L10N_LIKELY(cp < 0x80)) {
+            u32 avail = out_max - out_pos;
+            if (L10N_UNLIKELY(avail == 0))
+                return (s32)CELL_L10N_ERROR_INSUFFICIENT;
+            u32 run = utf32_len - i;
+            if (run > avail) run = avail;
+            u32 j = 0;
+            while (j < run && utf32[i + j] < 0x80) {
+                utf8[out_pos + j] = (u8)utf32[i + j];
+                j++;
+            }
+            out_pos += j;
+            i += j;
+            continue;
+        }
+
+        int written = encode_utf8(cp, utf8 + out_pos, out_max - out_pos);
+        if (L10N_UNLIKELY(written == 0))
             return (s32)CELL_L10N_ERROR_INSUFFICIENT;
-        out_pos += written;
+        out_pos += (u32)written;
+        i++;
     }
 
     *utf8_len = out_pos;
@@ -240,16 +359,33 @@ s32 UTF16toUTF32(const u16* utf16, u32 utf16_len,
     u32 in_pos = 0;
 
     while (in_pos < utf16_len) {
+        u16 w = utf16[in_pos];
+        if (L10N_LIKELY(w < 0x80)) {
+            u32 avail = out_max - out_pos;
+            if (L10N_UNLIKELY(avail == 0))
+                return (s32)CELL_L10N_ERROR_INSUFFICIENT;
+            u32 run = utf16_len - in_pos;
+            if (run > avail) run = avail;
+            u32 i = 0;
+            while (i < run && utf16[in_pos + i] < 0x80) {
+                utf32[out_pos + i] = utf16[in_pos + i];
+                i++;
+            }
+            in_pos += i;
+            out_pos += i;
+            continue;
+        }
+
         u32 cp;
         int consumed = decode_utf16(utf16 + in_pos, utf16_len - in_pos, &cp);
-        if (consumed == 0)
+        if (L10N_UNLIKELY(consumed == 0))
             return (s32)CELL_L10N_ERROR_ILLEGAL_SEQUENCE;
 
-        if (out_pos >= out_max)
+        if (L10N_UNLIKELY(out_pos >= out_max))
             return (s32)CELL_L10N_ERROR_INSUFFICIENT;
 
         utf32[out_pos++] = cp;
-        in_pos += consumed;
+        in_pos += (u32)consumed;
     }
 
     *utf32_len = out_pos;
@@ -264,12 +400,31 @@ s32 UTF32toUTF16(const u32* utf32, u32 utf32_len,
 
     u32 out_max = *utf16_len;
     u32 out_pos = 0;
+    u32 i = 0;
 
-    for (u32 i = 0; i < utf32_len; i++) {
-        int written = encode_utf16(utf32[i], utf16 + out_pos, out_max - out_pos);
-        if (written == 0)
+    while (i < utf32_len) {
+        u32 cp = utf32[i];
+        if (L10N_LIKELY(cp < 0x80)) {
+            u32 avail = out_max - out_pos;
+            if (L10N_UNLIKELY(avail == 0))
+                return (s32)CELL_L10N_ERROR_INSUFFICIENT;
+            u32 run = utf32_len - i;
+            if (run > avail) run = avail;
+            u32 j = 0;
+            while (j < run && utf32[i + j] < 0x80) {
+                utf16[out_pos + j] = (u16)utf32[i + j];
+                j++;
+            }
+            out_pos += j;
+            i += j;
+            continue;
+        }
+
+        int written = encode_utf16(cp, utf16 + out_pos, out_max - out_pos);
+        if (L10N_UNLIKELY(written == 0))
             return (s32)CELL_L10N_ERROR_INSUFFICIENT;
-        out_pos += written;
+        out_pos += (u32)written;
+        i++;
     }
 
     *utf16_len = out_pos;
@@ -291,19 +446,36 @@ s32 UTF8toUCS2(const u8* utf8, u32 utf8_len,
     u32 in_pos = 0;
 
     while (in_pos < utf8_len) {
+        u8 b = utf8[in_pos];
+        if (L10N_LIKELY(b < 0x80)) {
+            u32 avail = out_max - out_pos;
+            if (L10N_UNLIKELY(avail == 0))
+                return (s32)CELL_L10N_ERROR_INSUFFICIENT;
+            u32 run = utf8_len - in_pos;
+            if (run > avail) run = avail;
+            u32 i = 0;
+            while (i < run && utf8[in_pos + i] < 0x80) {
+                ucs2[out_pos + i] = (u16)utf8[in_pos + i];
+                i++;
+            }
+            in_pos += i;
+            out_pos += i;
+            continue;
+        }
+
         u32 cp;
         int consumed = decode_utf8(utf8 + in_pos, utf8_len - in_pos, &cp);
-        if (consumed == 0)
+        if (L10N_UNLIKELY(consumed == 0))
             return (s32)CELL_L10N_ERROR_ILLEGAL_SEQUENCE;
 
-        if (cp > 0xFFFF)
+        if (L10N_UNLIKELY(cp > 0xFFFF))
             return (s32)CELL_L10N_ERROR_ILLEGAL_SEQUENCE;
 
-        if (out_pos >= out_max)
+        if (L10N_UNLIKELY(out_pos >= out_max))
             return (s32)CELL_L10N_ERROR_INSUFFICIENT;
 
         ucs2[out_pos++] = (u16)cp;
-        in_pos += consumed;
+        in_pos += (u32)consumed;
     }
 
     *ucs2_len = out_pos;
@@ -328,9 +500,10 @@ s32 UTF8stoUTF16s(const u8* utf8, u32* utf8_len,
         return (s32)CELL_L10N_ERROR_INVALID_PARAM;
 
     /* Find actual string length (up to *utf8_len) */
-    u32 src_len = 0;
-    while (src_len < *utf8_len && utf8[src_len] != 0)
-        src_len++;
+    u32 src_len = *utf8_len;
+    const u8* nul = (const u8*)memchr(utf8, 0, src_len);
+    if (nul)
+        src_len = (u32)(nul - utf8);
 
     u32 dst_max = *utf16_len;
     s32 rc = UTF8toUTF16(utf8, src_len, utf16, &dst_max);
@@ -380,11 +553,20 @@ s32 UTF8toUTF16Size(const u8* utf8, u32 utf8_len, u32* out_size)
     u32 pos = 0;
 
     while (pos < utf8_len) {
+        if (L10N_LIKELY(utf8[pos] < 0x80)) {
+            u32 run_start = pos;
+            do {
+                pos++;
+            } while (pos < utf8_len && utf8[pos] < 0x80);
+            count += pos - run_start;
+            continue;
+        }
+
         u32 cp;
         int consumed = decode_utf8(utf8 + pos, utf8_len - pos, &cp);
-        if (consumed == 0)
+        if (L10N_UNLIKELY(consumed == 0))
             return (s32)CELL_L10N_ERROR_ILLEGAL_SEQUENCE;
-        pos += consumed;
+        pos += (u32)consumed;
         count += (cp >= 0x10000) ? 2 : 1;
     }
 
@@ -401,11 +583,20 @@ s32 UTF16toUTF8Size(const u16* utf16, u32 utf16_len, u32* out_size)
     u32 pos = 0;
 
     while (pos < utf16_len) {
+        if (L10N_LIKELY(utf16[pos] < 0x80)) {
+            u32 run_start = pos;
+            do {
+                pos++;
+            } while (pos < utf16_len && utf16[pos] < 0x80);
+            count += pos - run_start;
+            continue;
+        }
+
         u32 cp;
         int consumed = decode_utf16(utf16 + pos, utf16_len - pos, &cp);
-        if (consumed == 0)
+        if (L10N_UNLIKELY(consumed == 0))
             return (s32)CELL_L10N_ERROR_ILLEGAL_SEQUENCE;
-        pos += consumed;
+        pos += (u32)consumed;
 
         if (cp < 0x80) count += 1;
         else if (cp < 0x800) count += 2;
@@ -463,8 +654,8 @@ s32 l10n_get_converter(u32 src_encoding, u32 dst_encoding)
     if (src_encoding <= L10N_UCS2 && dst_encoding == L10N_ISO_8859_1)
         return CELL_OK;
 
-    printf("[cellL10n] get_converter: unsupported %u -> %u\n",
-           src_encoding, dst_encoding);
+    if (L10N_UNLIKELY(l10n_trace_on()))
+        l10n_trace_unsupported_converter(src_encoding, dst_encoding);
     return (s32)CELL_L10N_ERROR_NOT_SUPPORTED;
 }
 
@@ -513,11 +704,29 @@ s32 l10n_convert(u32 src_encoding, const void* src, u32 src_len,
         const u8* s = (const u8*)src;
         u8* d = (u8*)dst;
         u32 out_pos = 0;
-        for (u32 i = 0; i < src_len; i++) {
-            int w = encode_utf8(s[i], d + out_pos, dst_max - out_pos);
-            if (w == 0)
+        u32 i = 0;
+        while (i < src_len) {
+            u8 c = s[i];
+            if (L10N_LIKELY(c < 0x80)) {
+                u32 avail = dst_max - out_pos;
+                if (L10N_UNLIKELY(avail == 0))
+                    return (s32)CELL_L10N_ERROR_INSUFFICIENT;
+                u32 run = src_len - i;
+                if (run > avail) run = avail;
+                u32 j = 0;
+                while (j < run && s[i + j] < 0x80) {
+                    d[out_pos + j] = s[i + j];
+                    j++;
+                }
+                out_pos += j;
+                i += j;
+                continue;
+            }
+            int w = encode_utf8(c, d + out_pos, dst_max - out_pos);
+            if (L10N_UNLIKELY(w == 0))
                 return (s32)CELL_L10N_ERROR_INSUFFICIENT;
-            out_pos += w;
+            out_pos += (u32)w;
+            i++;
         }
         *dst_len = out_pos;
         return CELL_OK;
@@ -535,8 +744,8 @@ s32 l10n_convert(u32 src_encoding, const void* src, u32 src_len,
         return CELL_OK;
     }
 
-    printf("[cellL10n] convert: unsupported %u -> %u\n",
-           src_encoding, dst_encoding);
+    if (L10N_UNLIKELY(l10n_trace_on()))
+        l10n_trace_unsupported_convert(src_encoding, dst_encoding);
     return (s32)CELL_L10N_ERROR_NOT_SUPPORTED;
 }
 

@@ -9,7 +9,49 @@
 #include "cellFontFT.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_read/vm_write: guest EA -> host */
 #include <stdio.h>
+#include <stdlib.h>   /* getenv -- cached one-time below */
 #include <string.h>
+
+/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
+static int s_fontft_verbose = -1;
+static inline int fontft_trace_on(void)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    int v = __atomic_load_n(&s_fontft_verbose, __ATOMIC_RELAXED);
+    if (PPU_MEM_UNLIKELY(v < 0)) {
+        const char* e = getenv("PS3_VERBOSE");
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
+        __atomic_store_n(&s_fontft_verbose, v, __ATOMIC_RELAXED);
+    }
+    return v;
+#else
+    int v = s_fontft_verbose;
+    if (v < 0) {
+        const char* e = getenv("PS3_VERBOSE");
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
+        s_fontft_verbose = v;
+    }
+    return v;
+#endif
+}
+
+/* Cold trace helpers keep formatting/code size out of the hot frames. */
+static PPU_MEM_NOINLINE void fontft_trace_init(void)
+{
+    printf("[cellFontFT] Init()\n");
+}
+static PPU_MEM_NOINLINE void fontft_trace_end(void)
+{
+    printf("[cellFontFT] End()\n");
+}
+static PPU_MEM_NOINLINE void fontft_trace_open_file(const char* path)
+{
+    printf("[cellFontFT] OpenFontFile(%s)\n", path ? path : "(null)");
+}
+static PPU_MEM_NOINLINE void fontft_trace_open_memory(u32 dataSize)
+{
+    printf("[cellFontFT] OpenFontMemory(size=%u)\n", dataSize);
+}
 
 /* ---------------------------------------------------------------------------
  * Guest struct access
@@ -28,6 +70,41 @@ enum {
 
 #define FT_EA(p) ((u32)(uintptr_t)(p))
 
+static inline u32 ft_float_bits(float v)
+{
+    u32 bits;
+    memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+/* Batch-store big-endian guest words (nwords <= 8 per chunk), preserving
+ * WWATCH, SPU coherence and PPU reservation semantics. */
+static void ft_store_words(u32 ea, const u32* words, u32 nwords)
+{
+    if (!ea || !nwords) return;
+    while (nwords > 0u) {
+        u32 chunk = nwords > 8u ? 8u : nwords;
+        u8 be[32];
+        for (u32 i = 0; i < chunk; i++) {
+            u32 raw = ps3_bswap32(words[i]);
+            memcpy(be + (size_t)i * 4u, &raw, 4u);
+        }
+        if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi &&
+                             (u64)ea + (u64)chunk * 4u > g_ww_lo)) {
+            for (u32 i = 0; i < chunk; i++)
+                PS3_WW_CHECK(ea + i * 4u, words[i], 4);
+        }
+        vm_memcpy_to(ea, be, (size_t)chunk * 4u);
+        if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+            for (u32 i = 0; i < chunk; i++)
+                ppu_resv_break_store(ea + i * 4u);
+        }
+        ea += chunk * 4u;
+        words += chunk;
+        nwords -= chunk;
+    }
+}
+
 static u32 ft_handle(const CellFontFT* font)
 {
     u32 ea = FT_EA(font);
@@ -38,19 +115,19 @@ static void ft_font_store(CellFontFT* font, u32 handle, u32 type, float scale)
 {
     u32 ea = FT_EA(font);
     if (!ea) return;
-    for (u32 o = 0; o < FT_FONT_GUEST_SIZE; o += 4)
-        vm_write32(ea + o, 0);
-    vm_write32(ea + FT_O_HANDLE, handle);
-    vm_write32(ea + FT_O_TYPE, type);
-    vm_write_f32(ea + FT_O_SCALE, scale);
+    u32 words[7] = {0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    words[FT_O_HANDLE / 4u] = handle;
+    words[FT_O_TYPE / 4u] = type;
+    words[FT_O_SCALE / 4u] = ft_float_bits(scale);
+    ft_store_words(ea, words, 7u);
 }
 
 static void ft_font_clear(CellFontFT* font)
 {
     u32 ea = FT_EA(font);
     if (!ea) return;
-    for (u32 o = 0; o < FT_FONT_GUEST_SIZE; o += 4)
-        vm_write32(ea + o, 0);
+    u32 words[7] = {0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    ft_store_words(ea, words, 7u);
 }
 
 /* Internal state */
@@ -72,8 +149,9 @@ static FTFontSlot s_fonts[MAX_FT_FONTS];
 
 s32 cellFontFTInit(const CellFontFTConfig* config, CellFontFTLibrary* lib)
 {
-    printf("[cellFontFT] Init()\n");
     (void)config;
+    if (PPU_MEM_UNLIKELY(fontft_trace_on()))
+        fontft_trace_init();
 
     if (s_initialized)
         return (s32)CELL_FONTFT_ERROR_ALREADY_INITIALIZED;
@@ -87,8 +165,9 @@ s32 cellFontFTInit(const CellFontFTConfig* config, CellFontFTLibrary* lib)
 
 s32 cellFontFTEnd(CellFontFTLibrary lib)
 {
-    printf("[cellFontFT] End()\n");
     (void)lib;
+    if (PPU_MEM_UNLIKELY(fontft_trace_on()))
+        fontft_trace_end();
 
     memset(s_fonts, 0, sizeof(s_fonts));
     s_initialized = 0;
@@ -110,7 +189,8 @@ s32 cellFontFTOpenFontFile(CellFontFTLibrary lib, const char* path,
 {
     (void)lib; (void)index;
     path = GUEST_PTR(path, const char*);
-    printf("[cellFontFT] OpenFontFile(%s)\n", path ? path : "(null)");
+    if (PPU_MEM_UNLIKELY(fontft_trace_on()))
+        fontft_trace_open_file(path);
 
     if (!s_initialized) return (s32)CELL_FONTFT_ERROR_NOT_INITIALIZED;
     if (!path || !font) return (s32)CELL_FONTFT_ERROR_INVALID_ARGUMENT;
@@ -133,7 +213,8 @@ s32 cellFontFTOpenFontMemory(CellFontFTLibrary lib, const void* data,
                              u32 dataSize, u32 index, CellFontFT* font)
 {
     (void)lib; (void)data; (void)dataSize; (void)index;
-    printf("[cellFontFT] OpenFontMemory(size=%u)\n", dataSize);
+    if (PPU_MEM_UNLIKELY(fontft_trace_on()))
+        fontft_trace_open_memory(dataSize);
 
     if (!s_initialized) return (s32)CELL_FONTFT_ERROR_NOT_INITIALIZED;
     if (!data || !font) return (s32)CELL_FONTFT_ERROR_INVALID_ARGUMENT;
@@ -190,10 +271,12 @@ s32 cellFontFTGetFontMetrics(const CellFontFT* font, CellFontFTFontMetrics* metr
     float size = s_fonts[h].size;
 
     /* Fallback metrics based on typical proportions */
-    vm_write_f32(FT_EA(metrics) +  0, size * 0.8f);   /* ascender   */
-    vm_write_f32(FT_EA(metrics) +  4, size * -0.2f);  /* descender  */
-    vm_write_f32(FT_EA(metrics) +  8, size * 1.2f);   /* lineHeight */
-    vm_write_f32(FT_EA(metrics) + 12, size * 0.6f);   /* maxAdvance */
+    u32 words[4];
+    words[0] = ft_float_bits(size * 0.8f);   /* ascender   */
+    words[1] = ft_float_bits(size * -0.2f);  /* descender  */
+    words[2] = ft_float_bits(size * 1.2f);   /* lineHeight */
+    words[3] = ft_float_bits(size * 0.6f);   /* maxAdvance */
+    ft_store_words(FT_EA(metrics), words, 4u);
 
     return CELL_OK;
 }
@@ -212,14 +295,16 @@ s32 cellFontFTGetGlyphMetrics(const CellFontFT* font, u32 charCode,
     float size = s_fonts[h].size;
 
     /* Fallback glyph metrics */
-    vm_write_f32(FT_EA(metrics) +  0, size * 0.5f);    /* width     */
-    vm_write_f32(FT_EA(metrics) +  4, size * 0.8f);    /* height    */
-    vm_write_f32(FT_EA(metrics) +  8, 0.0f);           /* hBearingX */
-    vm_write_f32(FT_EA(metrics) + 12, size * 0.8f);    /* hBearingY */
-    vm_write_f32(FT_EA(metrics) + 16, size * 0.6f);    /* hAdvance  */
-    vm_write_f32(FT_EA(metrics) + 20, size * -0.25f);  /* vBearingX */
-    vm_write_f32(FT_EA(metrics) + 24, size * 0.1f);    /* vBearingY */
-    vm_write_f32(FT_EA(metrics) + 28, size * 1.2f);    /* vAdvance  */
+    u32 words[8];
+    words[0] = ft_float_bits(size * 0.5f);    /* width     */
+    words[1] = ft_float_bits(size * 0.8f);    /* height    */
+    words[2] = 0u;                            /* hBearingX */
+    words[3] = ft_float_bits(size * 0.8f);    /* hBearingY */
+    words[4] = ft_float_bits(size * 0.6f);    /* hAdvance  */
+    words[5] = ft_float_bits(size * -0.25f);  /* vBearingX */
+    words[6] = ft_float_bits(size * 0.1f);    /* vBearingY */
+    words[7] = ft_float_bits(size * 1.2f);    /* vAdvance  */
+    ft_store_words(FT_EA(metrics), words, 8u);
 
     return CELL_OK;
 }
@@ -244,10 +329,8 @@ s32 cellFontFTRenderGlyph(const CellFontFT* font, u32 charCode,
     if (hh < 1) hh = 1;
 
     u32 img_ea = FT_EA(image);
-    vm_write32(img_ea + FTIMG_O_WIDTH,  w);
-    vm_write32(img_ea + FTIMG_O_HEIGHT, hh);
-    vm_write32(img_ea + FTIMG_O_PITCH,  w);
-    vm_write32(img_ea + FTIMG_O_FORMAT, 0); /* 8-bit alpha */
+    u32 words[4] = { w, hh, w, 0u }; /* width, height, pitch, 8-bit alpha */
+    ft_store_words(img_ea + FTIMG_O_WIDTH, words, 4u);
 
     /* If caller provided a buffer, zero it */
     u32 buf_ea = vm_read32(img_ea + FTIMG_O_BUFFER);

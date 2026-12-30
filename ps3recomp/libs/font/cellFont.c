@@ -13,6 +13,17 @@
 #include <string.h>
 #include <math.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define FONT_LIKELY(x) __builtin_expect(!!(x), 1)
+#else
+#  define FONT_LIKELY(x) (x)
+#endif
+
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+  #define FONT_HAS_SSE2 1
+  #include <emmintrin.h>
+#endif
 #if (defined(_M_X64) || defined(__x86_64__)) && (defined(__AVX2__) || defined(__SSE4_1__))
   #include <immintrin.h>
 #endif
@@ -30,6 +41,68 @@
 #else
   #define FONT_HAS_STB 0
 #endif
+
+/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
+static int s_font_verbose = -1;
+static inline int font_trace_on(void)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    int v = __atomic_load_n(&s_font_verbose, __ATOMIC_RELAXED);
+    if (PPU_MEM_UNLIKELY(v < 0)) {
+        const char* e = getenv("PS3_VERBOSE");
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
+        __atomic_store_n(&s_font_verbose, v, __ATOMIC_RELAXED);
+    }
+    return v;
+#else
+    int v = s_font_verbose;
+    if (v < 0) {
+        const char* e = getenv("PS3_VERBOSE");
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
+        s_font_verbose = v;
+    }
+    return v;
+#endif
+}
+
+/* Cold trace helpers keep formatting/code size out of the hot frames. */
+static PPU_MEM_NOINLINE void font_trace_init(void)
+{
+    printf("[cellFont] Init()\n");
+}
+static PPU_MEM_NOINLINE void font_trace_end(void)
+{
+    printf("[cellFont] End()\n");
+}
+static PPU_MEM_NOINLINE void font_trace_open_file(const char* path)
+{
+    printf("[cellFont] OpenFontFile(%s)\n", path ? path : "(null)");
+}
+static PPU_MEM_NOINLINE void font_trace_open_memory(u32 dataSize)
+{
+    printf("[cellFont] OpenFontMemory(size=%u)\n", dataSize);
+}
+static PPU_MEM_NOINLINE void font_trace_open_fontset(u32 want_type)
+{
+    printf("[cellFont] OpenFontset(type=0x%X)\n", want_type);
+}
+static PPU_MEM_NOINLINE void font_log_open_failed(const char* path)
+{
+    printf("[cellFont] Cannot open font file: %s\n", path);
+}
+#if FONT_HAS_STB
+static PPU_MEM_NOINLINE void font_log_stb_init_failed(const char* path)
+{
+    printf("[cellFont] stbtt_InitFont failed for: %s\n", path);
+}
+#endif
+
+static inline u32 font_float_bits(float v)
+{
+    u32 bits;
+    memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
 
 /* ---------------------------------------------------------------------------
  * Per-font L2-friendly caches (lazily allocated only for active STB fonts)
@@ -76,21 +149,16 @@ typedef struct {
     u8               slab[FONT_BITMAP_SLAB];
 } FontCache;
 
-static inline u32 font_float_bits(float v)
-{
-    u32 bits;
-    memcpy(&bits, &v, sizeof(bits));
-    return bits;
-}
-
 static inline u32 font_hash_code(u32 code)
 {
-    return (code ^ (code >> 8)) & FONT_CACHE_MASK;
+    u32 h = code * 0x9E3779B1u;
+    return (h ^ (h >> 16)) & FONT_CACHE_MASK;
 }
 
 static inline u32 font_hash_code_scale(u32 code, u32 scale_bits)
 {
-    return (code ^ (scale_bits * 0x9E3779B1u)) & FONT_CACHE_MASK;
+    u32 h = (code * 0x9E3779B1u) ^ (scale_bits * 0x85EBCA6Bu);
+    return (h ^ (h >> 16)) & FONT_CACHE_MASK;
 }
 #endif
 
@@ -191,12 +259,13 @@ static void font_init_stb_metadata(FontSlot* slot)
 static const FontGlyphEntry* font_lookup_glyph(FontSlot* slot, u32 code, FontGlyphEntry* scratch)
 {
     FontCache* cache = slot->cache;
-    if (cache) {
+    if (FONT_LIKELY(cache != NULL)) {
         FontGlyphEntry* e = &cache->glyphs[font_hash_code(code)];
-        if (e->valid && e->code == code) return e;
+        if (FONT_LIKELY(e->valid && e->code == code))
+            return e;
         int glyph = stbtt_FindGlyphIndex(&slot->stb_info, (int)code);
         int adv = 0, lsb = 0;
-        if (glyph != 0)
+        if (FONT_LIKELY(glyph != 0))
             stbtt_GetGlyphHMetrics(&slot->stb_info, glyph, &adv, &lsb);
         e->code = code;
         e->glyph = glyph;
@@ -217,33 +286,140 @@ static const FontGlyphEntry* font_lookup_glyph(FontSlot* slot, u32 code, FontGly
     return scratch;
 }
 
+static inline u64 font_zero_mask64(u64 x)
+{
+    u64 z = ~((((x & 0x7F7F7F7F7F7F7F7FULL) + 0x7F7F7F7F7F7F7F7FULL) | x) |
+             0x7F7F7F7F7F7F7F7FULL);
+    return z | (z - (z >> 7));
+}
+
+static inline u32 font_zero_mask32(u32 x)
+{
+    u32 z = ~((((x & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | x) | 0x7F7F7F7Fu);
+    return z | (z - (z >> 7));
+}
+
 static inline void font_blit_row_1byte(u8* dst, const u8* src, int count)
 {
     int col = 0;
 #if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
     const __m256i zero256 = _mm256_setzero_si256();
-    for (; col + 32 <= count; col += 32) {
+    for (; col + 64 <= count; col += 64) {
+        __m256i s0 = _mm256_loadu_si256((const __m256i*)(src + col));
+        __m256i s1 = _mm256_loadu_si256((const __m256i*)(src + col + 32));
+        __m256i d0 = _mm256_loadu_si256((const __m256i*)(dst + col));
+        __m256i d1 = _mm256_loadu_si256((const __m256i*)(dst + col + 32));
+        __m256i z0 = _mm256_cmpeq_epi8(s0, zero256);
+        __m256i z1 = _mm256_cmpeq_epi8(s1, zero256);
+        _mm256_storeu_si256((__m256i*)(dst + col),
+                            _mm256_blendv_epi8(s0, d0, z0));
+        _mm256_storeu_si256((__m256i*)(dst + col + 32),
+                            _mm256_blendv_epi8(s1, d1, z1));
+    }
+    if (col + 32 <= count) {
         __m256i s = _mm256_loadu_si256((const __m256i*)(src + col));
         __m256i is_zero = _mm256_cmpeq_epi8(s, zero256);
         __m256i d = _mm256_loadu_si256((const __m256i*)(dst + col));
-        _mm256_storeu_si256((__m256i*)(dst + col), _mm256_blendv_epi8(s, d, is_zero));
+        _mm256_storeu_si256((__m256i*)(dst + col),
+                            _mm256_blendv_epi8(s, d, is_zero));
+        col += 32;
     }
 #endif
 #if (defined(_M_X64) || defined(__x86_64__)) && (defined(__AVX2__) || defined(__SSE4_1__))
     const __m128i zero128 = _mm_setzero_si128();
-    for (; col + 16 <= count; col += 16) {
+    for (; col + 32 <= count; col += 32) {
+        __m128i s0 = _mm_loadu_si128((const __m128i*)(src + col));
+        __m128i s1 = _mm_loadu_si128((const __m128i*)(src + col + 16));
+        __m128i d0 = _mm_loadu_si128((const __m128i*)(dst + col));
+        __m128i d1 = _mm_loadu_si128((const __m128i*)(dst + col + 16));
+        __m128i z0 = _mm_cmpeq_epi8(s0, zero128);
+        __m128i z1 = _mm_cmpeq_epi8(s1, zero128);
+        _mm_storeu_si128((__m128i*)(dst + col), _mm_blendv_epi8(s0, d0, z0));
+        _mm_storeu_si128((__m128i*)(dst + col + 16), _mm_blendv_epi8(s1, d1, z1));
+    }
+    if (col + 16 <= count) {
         __m128i s = _mm_loadu_si128((const __m128i*)(src + col));
         __m128i is_zero = _mm_cmpeq_epi8(s, zero128);
         __m128i d = _mm_loadu_si128((const __m128i*)(dst + col));
-        _mm_storeu_si128((__m128i*)(dst + col), _mm_blendv_epi8(s, d, is_zero));
+        _mm_storeu_si128((__m128i*)(dst + col),
+                         _mm_blendv_epi8(s, d, is_zero));
+        col += 16;
     }
 #endif
-    /* Strictly branchless mask select avoids anti-aliased edge mispredictions on Zen 2. */
+    /*
+     * Strictly branchless word-wide mask select.  The scalar tail covers
+     * narrow glyphs and non-x86 hosts without any edge mispredictions.
+     */
+    for (; col + 8 <= count; col += 8) {
+        u64 s, d;
+        memcpy(&s, src + col, sizeof(s));
+        memcpy(&d, dst + col, sizeof(d));
+        d = s | (d & font_zero_mask64(s));
+        memcpy(dst + col, &d, sizeof(d));
+    }
+    if (col + 4 <= count) {
+        u32 s, d;
+        memcpy(&s, src + col, sizeof(s));
+        memcpy(&d, dst + col, sizeof(d));
+        d = s | (d & font_zero_mask32(s));
+        memcpy(dst + col, &d, sizeof(d));
+        col += 4;
+    }
     for (; col < count; col++) {
         u32 a = src[col];
         u32 keep = 0u - (u32)(a == 0u);
         dst[col] = (u8)(a | ((u32)dst[col] & keep));
     }
+}
+
+static inline void font_blend_pixel_4byte(u8* d, u8 a)
+{
+    u32 keep = 0u - (u32)(a == 0u);
+    d[0] = (u8)(a | ((u32)d[0] & keep));
+}
+
+#if FONT_HAS_SSE2
+static inline void font_blit4_pixels_sse2(__m128i alpha, u8* dst,
+                                          __m128i zero, __m128i hi_mask)
+{
+    __m128i d = _mm_loadu_si128((const __m128i*)dst);
+    __m128i is_zero = _mm_cmpeq_epi32(alpha, zero);
+    __m128i low = _mm_or_si128(alpha, _mm_and_si128(d, is_zero));
+    __m128i res = _mm_or_si128(_mm_and_si128(d, hi_mask), low);
+    _mm_storeu_si128((__m128i*)dst, res);
+}
+#endif
+
+static inline void font_blit_row_4byte(u8* dst, const u8* src, int count)
+{
+    int col = 0;
+#if FONT_HAS_SSE2
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i hi_mask = _mm_set1_epi32((int)0xFFFFFF00u);
+    for (; col + 16 <= count; col += 16) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(src + col));
+        __m128i lo = _mm_unpacklo_epi8(a, zero);
+        __m128i hi = _mm_unpackhi_epi8(a, zero);
+        __m128i p0 = _mm_unpacklo_epi16(lo, zero);
+        __m128i p1 = _mm_unpackhi_epi16(lo, zero);
+        __m128i p2 = _mm_unpacklo_epi16(hi, zero);
+        __m128i p3 = _mm_unpackhi_epi16(hi, zero);
+        u8* d = dst + (size_t)col * 4u;
+        font_blit4_pixels_sse2(p0, d,      zero, hi_mask);
+        font_blit4_pixels_sse2(p1, d + 16, zero, hi_mask);
+        font_blit4_pixels_sse2(p2, d + 32, zero, hi_mask);
+        font_blit4_pixels_sse2(p3, d + 48, zero, hi_mask);
+    }
+#endif
+    for (; col + 4 <= count; col += 4) {
+        u8* d = dst + (size_t)col * 4u;
+        font_blend_pixel_4byte(d,      src[col]);
+        font_blend_pixel_4byte(d + 4,  src[col + 1]);
+        font_blend_pixel_4byte(d + 8,  src[col + 2]);
+        font_blend_pixel_4byte(d + 12, src[col + 3]);
+    }
+    for (; col < count; col++)
+        font_blend_pixel_4byte(dst + (size_t)col * 4u, src[col]);
 }
 #endif
 
@@ -261,20 +437,50 @@ enum {
 
 #define FONT_EA(p) ((u32)(uintptr_t)(p))
 
+/* Batch-store big-endian guest words while preserving WWATCH, SPU coherence
+ * and PPU reservation semantics. */
+static void font_store_words(u32 ea, const u32* words, u32 nwords)
+{
+    if (!ea || !nwords) return;
+    while (nwords > 0u) {
+        u32 chunk = nwords > 8u ? 8u : nwords;
+        u8 be[32];
+        for (u32 i = 0; i < chunk; i++) {
+            u32 raw = ps3_bswap32(words[i]);
+            memcpy(be + (size_t)i * 4u, &raw, 4u);
+        }
+        if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi &&
+                             (u64)ea + (u64)chunk * 4u > g_ww_lo)) {
+            for (u32 i = 0; i < chunk; i++)
+                PS3_WW_CHECK(ea + i * 4u, words[i], 4);
+        }
+        vm_memcpy_to(ea, be, (size_t)chunk * 4u);
+        if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+            for (u32 i = 0; i < chunk; i++)
+                ppu_resv_break_store(ea + i * 4u);
+        }
+        ea += chunk * 4u;
+        words += chunk;
+        nwords -= chunk;
+    }
+}
+
 /* CellFontGlyphMetrics is eight consecutive floats in guest order. */
 static void font_metrics_store(CellFontGlyphMetrics* guest_ea,
                                const CellFontGlyphMetrics* h)
 {
     u32 ea = FONT_EA(guest_ea);
     if (!ea) return;
-    vm_write_f32(ea +  0, h->width);
-    vm_write_f32(ea +  4, h->height);
-    vm_write_f32(ea +  8, h->h_bearing_x);
-    vm_write_f32(ea + 12, h->h_bearing_y);
-    vm_write_f32(ea + 16, h->h_advance);
-    vm_write_f32(ea + 20, h->v_bearing_x);
-    vm_write_f32(ea + 24, h->v_bearing_y);
-    vm_write_f32(ea + 28, h->v_advance);
+    u32 words[8];
+    words[0] = font_float_bits(h->width);
+    words[1] = font_float_bits(h->height);
+    words[2] = font_float_bits(h->h_bearing_x);
+    words[3] = font_float_bits(h->h_bearing_y);
+    words[4] = font_float_bits(h->h_advance);
+    words[5] = font_float_bits(h->v_bearing_x);
+    words[6] = font_float_bits(h->v_bearing_y);
+    words[7] = font_float_bits(h->v_advance);
+    font_store_words(ea, words, 8u);
 }
 
 static void font_surface_load(CellFontRenderSurface* h,
@@ -289,12 +495,14 @@ static void font_surface_load(CellFontRenderSurface* h,
         h->height = 0;
         return;
     }
-    u32 buf = vm_read32(ea + SURF_O_BUFFER);
+    u32 raw[5];
+    vm_memcpy_from(raw, ea, sizeof(raw));
+    u32 buf = ps3_bswap32(raw[0]);
     h->buffer        = buf ? (u8*)(vm_base + buf) : NULL;
-    h->widthByte     = (s32)vm_read32(ea + SURF_O_WIDTHBYTE);
-    h->pixelSizeByte = (s32)vm_read32(ea + SURF_O_PIXELSIZE);
-    h->width         = (s32)vm_read32(ea + SURF_O_WIDTH);
-    h->height        = (s32)vm_read32(ea + SURF_O_HEIGHT);
+    h->widthByte     = (s32)ps3_bswap32(raw[1]);
+    h->pixelSizeByte = (s32)ps3_bswap32(raw[2]);
+    h->width         = (s32)ps3_bswap32(raw[3]);
+    h->height        = (s32)ps3_bswap32(raw[4]);
 }
 
 /* buffer is left as the title set it -- we render into the surface, never
@@ -304,11 +512,13 @@ static void font_image_store(CellFontGlyphImage* guest_ea,
 {
     u32 ea = FONT_EA(guest_ea);
     if (!ea) return;
-    vm_write32(ea + IMG_O_BUFFER,    0);
-    vm_write32(ea + IMG_O_WIDTHBYTE, (u32)widthByte);
-    vm_write32(ea + IMG_O_PIXELSIZE, (u32)pixelSizeByte);
-    vm_write32(ea + IMG_O_WIDTH,     (u32)w);
-    vm_write32(ea + IMG_O_HEIGHT,    (u32)hgt);
+    u32 words[5];
+    words[0] = 0u;
+    words[1] = (u32)widthByte;
+    words[2] = (u32)pixelSizeByte;
+    words[3] = (u32)w;
+    words[4] = (u32)hgt;
+    font_store_words(ea, words, 5u);
 }
 
 static void font_store(CellFont* guest_ea, u32 handle, u32 type,
@@ -316,10 +526,12 @@ static void font_store(CellFont* guest_ea, u32 handle, u32 type,
 {
     u32 ea = FONT_EA(guest_ea);
     if (!ea) return;
-    vm_write32(ea + FONT_O_HANDLE, handle);
-    vm_write32(ea + FONT_O_TYPE,   type);
-    vm_write_f32(ea + FONT_O_SCALEX, sx);
-    vm_write_f32(ea + FONT_O_SCALEY, sy);
+    u32 words[4];
+    words[0] = handle;
+    words[1] = type;
+    words[2] = font_float_bits(sx);
+    words[3] = font_float_bits(sy);
+    font_store_words(ea, words, 4u);
 }
 
 static FontSlot* font_get_slot(CellFont* font)
@@ -343,7 +555,8 @@ static FontSlot* font_get_slot(CellFont* font)
 s32 cellFontInit(const CellFontConfig* config)
 {
     (void)config;
-    printf("[cellFont] Init()\n");
+    if (PPU_MEM_UNLIKELY(font_trace_on()))
+        font_trace_init();
 
     if (s_font_initialized)
         return CELL_FONT_ERROR_ALREADY_INITIALIZED;
@@ -356,7 +569,8 @@ s32 cellFontInit(const CellFontConfig* config)
 
 s32 cellFontEnd(void)
 {
-    printf("[cellFont] End()\n");
+    if (PPU_MEM_UNLIKELY(font_trace_on()))
+        font_trace_end();
 
     if (!s_font_initialized)
         return CELL_FONT_ERROR_UNINITIALIZED;
@@ -375,7 +589,8 @@ s32 cellFontOpenFontFile(CellFont* font, const char* fontPath, u32 subNum, s32 u
     (void)subNum;
     (void)uniqueId;
     fontPath = GUEST_PTR(fontPath, const char*);
-    printf("[cellFont] OpenFontFile(%s)\n", fontPath ? fontPath : "(null)");
+    if (PPU_MEM_UNLIKELY(font_trace_on()))
+        font_trace_open_file(fontPath);
 
     if (!s_font_initialized) return CELL_FONT_ERROR_UNINITIALIZED;
     if (!font || !fontPath)  return CELL_FONT_ERROR_INVALID_PARAMETER;
@@ -386,7 +601,7 @@ s32 cellFontOpenFontFile(CellFont* font, const char* fontPath, u32 subNum, s32 u
     FILE* f = fopen(fontPath, "rb");
     if (!f) {
         slot->in_use = 0;
-        printf("[cellFont] Cannot open font file: %s\n", fontPath);
+        font_log_open_failed(fontPath);
         return CELL_FONT_ERROR_OPEN_FAILED;
     }
 
@@ -415,7 +630,7 @@ s32 cellFontOpenFontFile(CellFont* font, const char* fontPath, u32 subNum, s32 u
                        stbtt_GetFontOffsetForIndex(slot->font_data, 0))) {
         font_init_stb_metadata(slot);
     } else {
-        printf("[cellFont] stbtt_InitFont failed for: %s\n", fontPath);
+        font_log_stb_init_failed(fontPath);
         slot->stb_valid = 0;
     }
 #endif
@@ -429,7 +644,8 @@ s32 cellFontOpenFontMemory(CellFont* font, const void* data, u32 dataSize, u32 s
 {
     (void)subNum;
     (void)uniqueId;
-    printf("[cellFont] OpenFontMemory(size=%u)\n", dataSize);
+    if (PPU_MEM_UNLIKELY(font_trace_on()))
+        font_trace_open_memory(dataSize);
 
     if (!s_font_initialized) return CELL_FONT_ERROR_UNINITIALIZED;
     if (!font || !data || dataSize == 0) return CELL_FONT_ERROR_INVALID_PARAMETER;
@@ -459,7 +675,8 @@ s32 cellFontOpenFontset(CellFontLibrary lib, CellFontType* fontType, CellFont* f
 {
     (void)lib;
     u32 want_type = fontType ? vm_read32(FONT_EA(fontType)) : 0;
-    printf("[cellFont] OpenFontset(type=0x%X)\n", want_type);
+    if (PPU_MEM_UNLIKELY(font_trace_on()))
+        font_trace_open_fontset(want_type);
 
     if (!s_font_initialized) return CELL_FONT_ERROR_UNINITIALIZED;
     if (!font) return CELL_FONT_ERROR_INVALID_PARAMETER;
@@ -610,13 +827,16 @@ s32 cellFontGetHorizontalLayout(CellFont* font, CellFontHorizontalLayout* layout
 static void font_metrics_for_slot(FontSlot* slot, u32 code,
                                   CellFontGlyphMetrics* metrics, int* out_glyph)
 {
+    (void)code;
 #if FONT_HAS_STB
     if (slot->stb_valid) {
         u32 scale_bits = slot->stb_scale_bits;
         FontCache* cache = slot->cache;
-        if (cache) {
-            FontMetricsEntry* me = &cache->metrics[font_hash_code_scale(code, scale_bits)];
-            if (me->valid && me->code == code && me->scale_bits == scale_bits) {
+        FontMetricsEntry* me = NULL;
+        if (FONT_LIKELY(cache != NULL)) {
+            me = &cache->metrics[font_hash_code_scale(code, scale_bits)];
+            if (FONT_LIKELY(me->valid && me->code == code &&
+                               me->scale_bits == scale_bits)) {
                 if (me->glyph == 0) {
                     metrics->width = 0.0f;
                     metrics->height = 0.0f;
@@ -647,7 +867,7 @@ static void font_metrics_for_slot(FontSlot* slot, u32 code,
         metrics->v_bearing_y = 0.0f;
         metrics->v_advance = 0.0f;
 
-        if (glyph == 0) {
+        if (PPU_MEM_UNLIKELY(glyph == 0)) {
             metrics->h_advance = slot->scale_x * 0.5f;
         } else {
             float scale = slot->stb_scale;
@@ -661,8 +881,7 @@ static void font_metrics_for_slot(FontSlot* slot, u32 code,
             metrics->v_advance   = metrics->height;
         }
 
-        if (cache) {
-            FontMetricsEntry* me = &cache->metrics[font_hash_code_scale(code, scale_bits)];
+        if (me) {
             me->code = code;
             me->scale_bits = scale_bits;
             me->glyph = glyph;
@@ -722,6 +941,8 @@ s32 cellFontRenderCharGlyphImage(CellFont* font, u32 code,
                                   CellFontGlyphMetrics* metrics,
                                   CellFontGlyphImage* image)
 {
+    (void)x;
+    (void)y;
     if (!s_font_initialized) return CELL_FONT_ERROR_UNINITIALIZED;
 
     FontSlot* slot = font_get_slot(font);
@@ -747,14 +968,14 @@ s32 cellFontRenderCharGlyphImage(CellFont* font, u32 code,
         u32 scale_bits = slot->stb_scale_bits;
         FontCache* cache = slot->cache;
 
-        if (cache) {
+        if (FONT_LIKELY(cache != NULL)) {
             u32 bidx = font_hash_code_scale(code, scale_bits);
             FontBitmapEntry* be = &cache->bitmaps[bidx];
-            if (be->valid && be->gen == cache->slab_gen &&
-                be->code == code && be->scale_bits == scale_bits) {
+            if (FONT_LIKELY(be->valid && be->gen == cache->slab_gen &&
+                               be->code == code && be->scale_bits == scale_bits)) {
                 bw = be->bw;
                 bh = be->bh;
-                if (bw <= 0 || bh <= 0) goto done;
+                if (PPU_MEM_UNLIKELY(bw <= 0 || bh <= 0)) goto done;
                 bitmap = cache->slab + be->off;
             } else if (bw > 0 && bh > 0 && (u32)bw * (u32)bh <= FONT_BITMAP_MAX) {
                 u32 need = (u32)bw * (u32)bh;
@@ -805,16 +1026,23 @@ s32 cellFontRenderCharGlyphImage(CellFont* font, u32 code,
 
         if (row0 < row1 && col0 < col1) {
             int count = col1 - col0;
+            const int dst_stride = hs.widthByte;
+            const int ps = hs.pixelSizeByte;
             const u8* src_row = bitmap + row0 * bw + col0;
-            u8* dst_row = hs.buffer + (dy + row0) * hs.widthByte + (dx + col0) * hs.pixelSizeByte;
-            if (hs.pixelSizeByte == 1) {
+            u8* dst_row = hs.buffer + (dy + row0) * dst_stride + (dx + col0) * ps;
+            if (ps == 1) {
                 for (int row = row0; row < row1; row++) {
                     font_blit_row_1byte(dst_row, src_row, count);
                     src_row += bw;
-                    dst_row += hs.widthByte;
+                    dst_row += dst_stride;
+                }
+            } else if (ps == 4) {
+                for (int row = row0; row < row1; row++) {
+                    font_blit_row_4byte(dst_row, src_row, count);
+                    src_row += bw;
+                    dst_row += dst_stride;
                 }
             } else {
-                const int ps = hs.pixelSizeByte;
                 for (int row = row0; row < row1; row++) {
                     u8* d = dst_row;
                     for (int col = 0; col < count; col++) {
@@ -824,7 +1052,7 @@ s32 cellFontRenderCharGlyphImage(CellFont* font, u32 code,
                         d += ps;
                     }
                     src_row += bw;
-                    dst_row += hs.widthByte;
+                    dst_row += dst_stride;
                 }
             }
         }
@@ -836,9 +1064,8 @@ s32 cellFontRenderCharGlyphImage(CellFont* font, u32 code,
 
         return CELL_OK;
     }
-#endif
-
 done:
+#endif
     if (image) {
         font_image_store(image, (s32)hm.width, 1,
                          (s32)hm.width, (s32)hm.height);

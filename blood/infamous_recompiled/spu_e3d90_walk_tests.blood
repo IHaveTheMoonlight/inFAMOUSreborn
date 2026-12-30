@@ -1,0 +1,646 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit tests for spu_e3d90_walk.blood (native_e3d90_walk_all)
+// ============================================================================
+
+priv fn t_wr_u16(mut b: [u8], off: u64, v: u16) {
+    ps3_core.write_be_u16(mut b, off, v)
+}
+
+priv fn t_wr_u32(mut b: [u8], off: u64, v: u32) {
+    ps3_core.write_be_u32(mut b, off, v)
+}
+
+priv fn t_wr_f32(mut b: [u8], off: u64, v: f32) {
+    ps3_core.write_be_u32(mut b, off, std.f32.to_bits(v))
+}
+
+priv fn t_wr_node(
+    mut ls: [u8],
+    node: u32,
+    px: f32, py: f32, pz: f32, pd: f32,
+    neg: u32, pos: u32,
+) {
+    let o = node.to_u64()
+    t_wr_f32(mut ls, o, px)
+    t_wr_f32(mut ls, o + 4u64, py)
+    t_wr_f32(mut ls, o + 8u64, pz)
+    t_wr_f32(mut ls, o + 12u64, pd)
+    t_wr_u32(mut ls, o + 16u64, neg)
+    t_wr_u32(mut ls, o + 20u64, pos)
+}
+
+priv fn t_set_plane(
+    mut ls: [u8],
+    idx: u32,
+    px: f32, py: f32, pz: f32, pd: f32,
+) {
+    let node = 0x10000u32 + idx * 0x20u32
+    t_wr_node(mut ls, node, px, py, pz, pd, 0u32, 1u32)
+}
+
+priv fn t_set_bsp(mut ls: [u8], px: f32, py: f32, pz: f32, pd: f32, neg: u32, pos: u32) {
+    t_wr_node(mut ls, 0x10080u32, px, py, pz, pd, neg, pos)
+}
+
+priv fn t_set_matrix_identity(mut ls: [u8]) {
+    let m = 0x10A0u64
+    t_wr_f32(mut ls, m, 1.0f32)
+    t_wr_f32(mut ls, m + 4u64, 0.0f32)
+    t_wr_f32(mut ls, m + 8u64, 0.0f32)
+    t_wr_f32(mut ls, m + 12u64, 0.0f32)
+    t_wr_f32(mut ls, m + 16u64, 0.0f32)
+    t_wr_f32(mut ls, m + 20u64, 1.0f32)
+    t_wr_f32(mut ls, m + 24u64, 0.0f32)
+    t_wr_f32(mut ls, m + 28u64, 0.0f32)
+    t_wr_f32(mut ls, m + 32u64, 0.0f32)
+    t_wr_f32(mut ls, m + 36u64, 0.0f32)
+    t_wr_f32(mut ls, m + 40u64, 1.0f32)
+    t_wr_f32(mut ls, m + 44u64, 0.0f32)
+    t_wr_f32(mut ls, m + 48u64, 0.0f32)
+    t_wr_f32(mut ls, m + 52u64, 0.0f32)
+    t_wr_f32(mut ls, m + 56u64, 0.0f32)
+    t_wr_f32(mut ls, m + 60u64, 0.0f32)
+}
+
+priv fn t_setup(
+    mut ls: [u8],
+    mut state: [u32],
+    root_ea: u32,
+    root_sz: u32,
+    root_lod: u32,
+) {
+    t_set_matrix_identity(mut ls)
+    // r87 = 0x2000, r87_72 = 0x2048; draw stride at r87+0x44 = 0x2044.
+    t_wr_u16(mut ls, 0x2044u64, 16u16)
+    for i in 0u64..8u64 {
+        let th: f32 = if i == 7u64 { 1.0f32 } else { 10.0f32 }
+        t_wr_f32(mut ls, 0x2048u64 + i * 4u64, th)
+    }
+    // Four frustum planes: -1000 <= x,y <= 1000 (stored as [a,b,c,d]).
+    t_set_plane(mut ls, 0u32, 1.0f32, 0.0f32, 0.0f32, -1000.0f32)
+    t_set_plane(mut ls, 1u32, -1.0f32, 0.0f32, 0.0f32, -1000.0f32)
+    t_set_plane(mut ls, 2u32, 0.0f32, 1.0f32, 0.0f32, -1000.0f32)
+    t_set_plane(mut ls, 3u32, 0.0f32, -1.0f32, 0.0f32, -1000.0f32)
+    // BSP root is a visible leaf for boxes around the origin.
+    t_set_bsp(mut ls, 1.0f32, 0.0f32, 0.0f32, -1000.0f32, 0u32, 0u32)
+
+    for i in 0u64..31u64 {
+        state[i] = 0u32
+    }
+    state[STATE_OUT_PTR] = 0x8000u32
+    state[STATE_OUT_CNT] = 0u32
+    state[STATE_R87_72] = 0x2048u32
+    state[STATE_ROOT_EA] = root_ea
+    state[STATE_ROOT_SZ] = root_sz
+    state[STATE_ROOT_LOD] = root_lod
+    state[STATE_R1] = 0x1000u32
+    state[STATE_R104] = 0x8000u32
+    state[STATE_BSP_ROOT] = 0x10000u32
+    state[STATE_DRAW_MASK] = 7u32
+    state[STATE_W1] = 0x1000u32
+    state[STATE_W2] = 0xCAFEBABEu32
+    state[STATE_ROOT_IN_VM] = 0u32
+}
+
+priv fn t_qaabb(mut buf: [u8], off: u64, sx: u8, cx: u8, cy: u8, cz: u8, sy: u8, ex: u8, ey: u8, ez: u8) {
+    buf[off] = sx
+    buf[off + 1u64] = cx
+    buf[off + 2u64] = cy
+    buf[off + 3u64] = cz
+    buf[off + 4u64] = sy
+    buf[off + 5u64] = ex
+    buf[off + 6u64] = ey
+    buf[off + 7u64] = ez
+}
+
+priv fn t_wr_op7(mut buf: [u8], off: u64, marker: u8, idx: u32, mask_bits: u8, payload: u32) {
+    buf[off] = 7u8
+    buf[off + 1u64] = marker
+    let hi = (mask_bits & 0xE0u8) | ((idx >> 8u32) & 0x1Fu32).to_u8()
+    let lo = (idx & 0xFFu32).to_u8()
+    t_wr_u16(mut buf, off + 2u64, (hi.to_u16() << 8u16) | lo.to_u16())
+    t_wr_u32(mut buf, off + 4u64, payload)
+}
+
+priv fn t_wr_op2(
+    mut buf: [u8], off: u64,
+    sx: u8, cx: u8, cy: u8, cz: u8, sy: u8, ex: u8, ey: u8, ez: u8,
+    sz: u16, child_ea: u32,
+) {
+    buf[off] = 2u8
+    buf[off + 1u64] = 0u8
+    t_wr_u16(mut buf, off + 2u64, sz)
+    t_qaabb(mut buf, off + 4u64, sx, cx, cy, cz, sy, ex, ey, ez)
+    t_wr_u32(mut buf, off + 12u64, child_ea)
+}
+
+priv fn t_expect_u32(ls: [u8], off: u64, v: u32) {
+    assert ps3_core.read_be_u32(ls, off) == v
+}
+
+// ----------------------------------------------------------------------------
+// Test 1: op7 leaf emit, draw mask suppress, op0 skip, op8/9, default table
+// ----------------------------------------------------------------------------
+
+test "e3d90 walk leaf emit, draw mask, op0/op8/op9 and default skip table" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x1000] = [0u8; 0x1000]
+    let state: [u32; 32] = [0u32; 32]
+
+    // Root stream at 0x4000.
+    // 0: op7 emit (idx=5, mask bit 0 set via byte2 bit5)
+    t_wr_op7(mut ls, 0x4000u64, 0xA1u8, 5u32, 0x20u8, 0xDEADBEEFu32)
+    // 8: op7 suppressed (byte2 mask bits zero)
+    t_wr_op7(mut ls, 0x4008u64, 0xAAu8, 0u32, 0x00u8, 0x11111111u32)
+    // 16: op8 skip 8
+    ls[0x4010] = 8u8
+    // 24: op9 skip 8
+    ls[0x4018] = 9u8
+    // 32: op0 skip 16 -> 48; op7 at 40 must be skipped
+    ls[0x4020] = 0u8
+    t_wr_u16(mut ls, 0x4022u64, 16u16)
+    t_wr_op7(mut ls, 0x4028u64, 0xEEu8, 1u32, 0x20u8, 0x22222222u32)
+    // 48: unknown opcode 20 with default size table entry at 0x8030+20*4 = 0x8080
+    ls[0x4030] = 20u8
+    t_wr_u32(mut ls, 0x8080u64, 8u32)
+    // 56: op7 emit (idx=2)
+    t_wr_op7(mut ls, 0x4038u64, 0xB2u8, 2u32, 0x20u8, 0x11223344u32)
+    // 64: op0 zero skip ends stream
+    ls[0x4040] = 0u8
+    t_wr_u16(mut ls, 0x4042u64, 0u16)
+    // Extra op7 after zero skip must not run.
+    t_wr_op7(mut ls, 0x4044u64, 0xEFu8, 0u32, 0x20u8, 0x33333333u32)
+
+    t_setup(mut ls, mut state, 0x4000u32, 72u32, 5u32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 2u32
+    assert state[STATE_OUT_PTR] == 0x8020u32
+    assert state[STATE_FLUSH_COUNT] == 0u32
+
+    // Record 0: marker, raw 4 bytes, BE(w1 + 5*16 = 0x1050), BE(w2)
+    assert ls[0x8000] == 0xA1u8
+    t_expect_u32(ls, 0x8004u64, 0xDEADBEEFu32)
+    t_expect_u32(ls, 0x8008u64, 0x1050u32)
+    t_expect_u32(ls, 0x800Cu64, 0xCAFEBABEu32)
+    // Record 1: marker, raw 4 bytes, BE(w1 + 2*16 = 0x1020), BE(w2)
+    assert ls[0x8010] == 0xB2u8
+    t_expect_u32(ls, 0x8014u64, 0x11223344u32)
+    t_expect_u32(ls, 0x8018u64, 0x1020u32)
+    t_expect_u32(ls, 0x801Cu64, 0xCAFEBABEu32)
+    // End-of-walk side effect clears LS[0x8370].
+    t_expect_u32(ls, 0x8370u64, 0u32)
+}
+
+test "e3d90 walk op0 zero skip and default zero skip end traversal" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x1000] = [0u8; 0x1000]
+    let state: [u32; 32] = [0u32; 32]
+    // op0 with zero skip ends immediately despite following op7.
+    ls[0x4000] = 0u8
+    t_wr_u16(mut ls, 0x4002u64, 0u16)
+    t_wr_op7(mut ls, 0x4004u64, 0xAAu8, 0u32, 0x20u8, 0x12345678u32)
+    t_setup(mut ls, mut state, 0x4000u32, 12u32, 5u32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 0u32
+
+    // default opcode 21 with zero size-table entry ends immediately.
+    ls[0x4010] = 21u8
+    t_wr_op7(mut ls, 0x4018u64, 0xBBu8, 0u32, 0x20u8, 0x12345678u32)
+    t_setup(mut ls, mut state, 0x4010u32, 12u32, 5u32)
+    t_wr_u32(mut ls, 0x8084u64, 0u32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 0u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 2: AABB cull pass/reject (op1 skip, op2 push, frustum + BSP)
+// ----------------------------------------------------------------------------
+
+test "e3d90 walk op1 AABB frustum cull pass and reject" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    let state: [u32; 32] = [0u32; 32]
+
+    // Visible: op1 at 0, skip=8, qaabb centered origin ext 10; op7 at 12.
+    ls[0x4000] = 1u8
+    t_wr_u16(mut ls, 0x4002u64, 8u16)
+    t_qaabb(mut ls, 0x4004u64, 0u8, 0u8, 0u8, 0u8, 0u8, 10u8, 10u8, 10u8)
+    t_wr_op7(mut ls, 0x400Cu64, 0xA1u8, 0u32, 0x20u8, 0x0A0B0C0Du32)
+    ls[0x4014] = 0u8
+    t_wr_u16(mut ls, 0x4016u64, 0u16)
+    t_setup(mut ls, mut state, 0x4000u32, 24u32, 5u32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 1u32
+    assert ls[0x8000] == 0xA1u8
+
+    // Culled by frustum plane x >= 15 (box xmax=10 < 15): skip 8 -> op7 at 20.
+    t_set_plane(mut ls, 0u32, 1.0f32, 0.0f32, 0.0f32, 15.0f32)
+    ls[0x4000] = 1u8
+    t_wr_u16(mut ls, 0x4002u64, 8u16)
+    t_qaabb(mut ls, 0x4004u64, 0u8, 0u8, 0u8, 0u8, 0u8, 10u8, 10u8, 10u8)
+    t_wr_op7(mut ls, 0x400Cu64, 0xEEu8, 0u32, 0x20u8, 0x11111111u32)
+    t_wr_op7(mut ls, 0x4014u64, 0xA2u8, 0u32, 0x20u8, 0x22222222u32)
+    ls[0x401C] = 0u8
+    t_wr_u16(mut ls, 0x401Eu64, 0u16)
+    t_setup(mut ls, mut state, 0x4000u32, 32u32, 5u32)
+    t_set_plane(mut ls, 0u32, 1.0f32, 0.0f32, 0.0f32, 15.0f32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 1u32
+    assert ls[0x8000] == 0xA2u8
+    t_expect_u32(ls, 0x8004u64, 0x22222222u32)
+
+    // Culled by BSP root occlusion plane while frustum passes.
+    t_setup(mut ls, mut state, 0x4000u32, 32u32, 5u32)
+    t_set_plane(mut ls, 0u32, 1.0f32, 0.0f32, 0.0f32, -1000.0f32)
+    t_set_bsp(mut ls, 1.0f32, 0.0f32, 0.0f32, 100.0f32, 0u32, 0u32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 1u32
+    assert ls[0x8000] == 0xA2u8
+}
+
+test "e3d90 walk op2 pushes visible child and rejects culled/sz0" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    let state: [u32; 32] = [0u32; 32]
+
+    // Child at vm 0x1000: op7 marker C1 then op0 zero end (size 12).
+    t_wr_op7(mut vm, 0x1000u64, 0xC1u8, 0u32, 0x20u8, 0x55667788u32)
+    vm[0x1008] = 0u8
+    t_wr_u16(mut vm, 0x100Au64, 0u16)
+
+    // Root: op2 visible (sz=12, ea=0x1000), then op0 zero end.
+    t_wr_op2(mut ls, 0x4000u64, 0u8, 0u8, 0u8, 0u8, 0u8, 10u8, 10u8, 10u8, 12u16, 0x1000u32)
+    ls[0x4010] = 0u8
+    t_wr_u16(mut ls, 0x4012u64, 0u16)
+    t_setup(mut ls, mut state, 0x4000u32, 20u32, 5u32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 1u32
+    assert ls[0x8000] == 0xC1u8
+    t_expect_u32(ls, 0x8004u64, 0x55667788u32)
+
+    // Root op2 rejected by frustum plane x >= 15.
+    t_setup(mut ls, mut state, 0x4000u32, 20u32, 5u32)
+    t_set_plane(mut ls, 0u32, 1.0f32, 0.0f32, 0.0f32, 15.0f32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 0u32
+
+    // Root op2 with sz == 0 does not push even when visible.
+    t_setup(mut ls, mut state, 0x4000u32, 20u32, 5u32)
+    t_wr_op2(mut ls, 0x4000u64, 0u8, 0u8, 0u8, 0u8, 0u8, 10u8, 10u8, 10u8, 0u16, 0x1000u32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 0u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 3: op11 transform push/pop, w1/w2 restore, matrix pool refcount
+// ----------------------------------------------------------------------------
+
+test "e3d90 walk op11 transform push/pop restores matrix and draw words" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x4000] = [0u8; 0x4000]
+    let state: [u32; 32] = [0u32; 32]
+
+    // Sibling S at vm 0x1000: op7 marker C1 (parent matrix + parent w1/w2).
+    t_wr_op7(mut vm, 0x1000u64, 0xC1u8, 0u32, 0x20u8, 0x01020304u32)
+    vm[0x1008] = 0u8
+    t_wr_u16(mut vm, 0x100Au64, 0u16)
+
+    // Transformed child T at vm 0x2000:
+    //   op1 at 0 (qaabb centered origin ext 10, skip=8) -> if T's translated
+    //   matrix is active, box is [0,20]x[10,30]x[20,40] and passes plane x>=15;
+    //   with parent identity it is [-10,10] and is culled.
+    //   op7 at 12 marker D1; op0 zero end at 20. Size 24.
+    vm[0x2000] = 1u8
+    t_wr_u16(mut vm, 0x2002u64, 8u16)
+    t_qaabb(mut vm, 0x2004u64, 0u8, 0u8, 0u8, 0u8, 0u8, 10u8, 10u8, 10u8)
+    t_wr_op7(mut vm, 0x200Cu64, 0xD1u8, 1u32, 0x20u8, 0x0F1E2D3Cu32)
+    vm[0x2014] = 0u8
+    t_wr_u16(mut vm, 0x2016u64, 0u16)
+
+    // Root at LS 0x4000:
+    //   0: op2 pushes S (qaabb center x=20 ext 5 -> xmax=25 passes plane x>=15)
+    t_wr_op2(mut ls, 0x4000u64, 0u8, 20u8, 0u8, 0u8, 0u8, 5u8, 5u8, 5u8, 12u16, 0x1000u32)
+    //  16: op11 pushes T with local translation (10,20,30), w1=0x2000,w2=0xBBBB0002
+    ls[0x4010] = 11u8
+    ls[0x4011] = 0u8
+    t_wr_u32(mut ls, 0x4014u64, 0x2000u32)
+    t_wr_u32(mut ls, 0x4018u64, 24u32)
+    t_wr_u32(mut ls, 0x401Cu64, 0u32)
+    t_wr_u32(mut ls, 0x4020u64, 0x2000u32)
+    t_wr_u32(mut ls, 0x4024u64, 0xBBBB0002u32)
+    // v0 = [c0x,c0y,c0z,c1x] = [1,0,0,0]
+    t_wr_f32(mut ls, 0x4028u64, 1.0f32)
+    t_wr_f32(mut ls, 0x402Cu64, 0.0f32)
+    t_wr_f32(mut ls, 0x4030u64, 0.0f32)
+    t_wr_f32(mut ls, 0x4034u64, 0.0f32)
+    // v1 = [c1y,c1z,c2x,c2y] = [1,0,0,0]
+    t_wr_f32(mut ls, 0x4038u64, 1.0f32)
+    t_wr_f32(mut ls, 0x403Cu64, 0.0f32)
+    t_wr_f32(mut ls, 0x4040u64, 0.0f32)
+    t_wr_f32(mut ls, 0x4044u64, 0.0f32)
+    // v2 = [c2z,c3x,c3y,c3z] = [1,10,20,30]
+    t_wr_f32(mut ls, 0x4048u64, 1.0f32)
+    t_wr_f32(mut ls, 0x404Cu64, 10.0f32)
+    t_wr_f32(mut ls, 0x4050u64, 20.0f32)
+    t_wr_f32(mut ls, 0x4054u64, 30.0f32)
+    // 88: op0 zero end
+    ls[0x4058] = 0u8
+    t_wr_u16(mut ls, 0x405Au64, 0u16)
+
+    t_setup(mut ls, mut state, 0x4000u32, 92u32, 5u32)
+    t_set_plane(mut ls, 0u32, 1.0f32, 0.0f32, 0.0f32, 15.0f32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    // LIFO stack: T (pushed second) emits first, then S with restored parent words.
+    assert state[STATE_OUT_CNT] == 2u32
+    assert ls[0x8000] == 0xD1u8
+    t_expect_u32(ls, 0x8004u64, 0x0F1E2D3Cu32)
+    t_expect_u32(ls, 0x8008u64, 0x2010u32)   // 0x2000 + 1*16
+    t_expect_u32(ls, 0x800Cu64, 0xBBBB0002u32)
+    assert ls[0x8010] == 0xC1u8
+    t_expect_u32(ls, 0x8014u64, 0x01020304u32)
+    t_expect_u32(ls, 0x8018u64, 0x1000u32)   // restored parent w1
+    t_expect_u32(ls, 0x801Cu64, 0xCAFEBABEu32)
+}
+
+// ----------------------------------------------------------------------------
+// Test 4: vis-mask skip (op6/op14) and LOD branches (op3/4/5/12/13)
+// ----------------------------------------------------------------------------
+
+priv fn t_setup_children_emit(mut vm: [u8], ea: u32, marker: u8) {
+    let o = ea.to_u64()
+    t_wr_op7(mut vm, o, marker, 0u32, 0x20u8, 0x01010101u32)
+    vm[o + 8u64] = 0u8
+    t_wr_u16(mut vm, o + 10u64, 0u16)
+}
+
+test "e3d90 walk op6 vis-mask skip and LOD primary/alt selection" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x4000] = [0u8; 0x4000]
+    let state: [u32; 32] = [0u32; 32]
+    t_setup_children_emit(mut vm, 0x1000u32, 0x51u8)
+    t_setup_children_emit(mut vm, 0x2000u32, 0x52u8)
+
+    // op6 at 0: nlod=2, p=(0,0,0) bytes at +2..+7, primary ea=0x1000 sz=12,
+    // alt ea=0x2000 sz=12, vis bit 0.
+    ls[0x4000] = 6u8
+    ls[0x4001] = 2u8
+    for i in 0u64..6u64 { ls[0x4002u64 + i] = 0u8 }
+    t_wr_u16(mut ls, 0x4008u64, 12u16)
+    t_wr_u32(mut ls, 0x400Cu64, 0x1000u32)
+    t_wr_u32(mut ls, 0x4010u64, 0x2000u32)
+    t_wr_u16(mut ls, 0x4014u64, 12u16)
+    ls[0x4016] = 0u8
+    ls[0x4018] = 0u8
+    t_wr_u16(mut ls, 0x401Au64, 0u16)
+
+    // Vis bit clear -> push alt (0x2000) with cur_lod=5.
+    t_setup(mut ls, mut state, 0x4000u32, 28u32, 5u32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 1u32
+    assert ls[0x8000] == 0x52u8
+
+    // Vis bit set (vis_lo bit 0) -> op5 LOD path, p=0 passes threshold -> primary.
+    t_setup(mut ls, mut state, 0x4000u32, 28u32, 5u32)
+    state[STATE_VIS_LO + 1u64] = 1u32
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 1u32
+    assert ls[0x8000] == 0x51u8
+
+    // Vis bit set, far p=(400,0,0) fails threshold[2]^2=100 -> alt.
+    t_wr_u16(mut ls, 0x4002u64, 400i16.to_u16())
+    t_setup(mut ls, mut state, 0x4000u32, 28u32, 5u32)
+    state[STATE_VIS_LO + 1u64] = 1u32
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 1u32
+    assert ls[0x8000] == 0x52u8
+}
+
+test "e3d90 walk op3 skip, op4/op12 LOD push, op13/op14 float3 vis+LOD" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x4000] = [0u8; 0x4000]
+    let state: [u32; 32] = [0u32; 32]
+    t_setup_children_emit(mut vm, 0x1000u32, 0x61u8)
+    t_setup_children_emit(mut vm, 0x2000u32, 0x62u8)
+
+    // op3 skip: cur_lod=5 > nlod=2, far p fails -> skip 12+8=20.
+    ls[0x4000] = 3u8
+    ls[0x4001] = 2u8
+    t_wr_u16(mut ls, 0x4002u64, 400i16.to_u16())
+    t_wr_u16(mut ls, 0x4004u64, 0u16)
+    t_wr_u16(mut ls, 0x4006u64, 0u16)
+    t_wr_u16(mut ls, 0x4008u64, 8u16)
+    t_wr_op7(mut ls, 0x400Cu64, 0xEEu8, 0u32, 0x20u8, 0x0u32)
+    t_wr_op7(mut ls, 0x4014u64, 0xA3u8, 0u32, 0x20u8, 0x0u32)
+    ls[0x401C] = 0u8
+    t_wr_u16(mut ls, 0x401Eu64, 0u16)
+    t_setup(mut ls, mut state, 0x4000u32, 32u32, 5u32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 1u32
+    assert ls[0x8000] == 0xA3u8
+
+    // op4: far p fails -> no child; near p passes -> primary child with nlod.
+    ls[0x4000] = 4u8
+    ls[0x4001] = 2u8
+    t_wr_u16(mut ls, 0x4002u64, 400i16.to_u16())
+    t_wr_u16(mut ls, 0x4004u64, 0u16)
+    t_wr_u16(mut ls, 0x4006u64, 0u16)
+    t_wr_u16(mut ls, 0x4008u64, 12u16)
+    t_wr_u32(mut ls, 0x400Cu64, 0x1000u32)
+    ls[0x4010] = 0u8
+    t_wr_u16(mut ls, 0x4012u64, 0u16)
+    t_setup(mut ls, mut state, 0x4000u32, 20u32, 5u32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 0u32
+    // Near p passes.
+    t_wr_u16(mut ls, 0x4002u64, 0u16)
+    t_setup(mut ls, mut state, 0x4000u32, 20u32, 5u32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 1u32
+    assert ls[0x8000] == 0x61u8
+    // cur_lod <= nlod bypasses distance test and pushes with cur_lod.
+    t_wr_u16(mut ls, 0x4002u64, 400i16.to_u16())
+    t_setup(mut ls, mut state, 0x4000u32, 20u32, 2u32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 1u32
+    assert ls[0x8000] == 0x61u8
+
+    // op12 float3: nlod=2, sz=12, ea=0x1000, p at +8,+12,+16.
+    ls[0x4000] = 12u8
+    ls[0x4001] = 2u8
+    t_wr_u16(mut ls, 0x4002u64, 12u16)
+    t_wr_u32(mut ls, 0x4004u64, 0x1000u32)
+    t_wr_f32(mut ls, 0x4008u64, 400.0f32)
+    t_wr_f32(mut ls, 0x400Cu64, 0.0f32)
+    t_wr_f32(mut ls, 0x4010u64, 0.0f32)
+    ls[0x4014] = 0u8
+    t_wr_u16(mut ls, 0x4016u64, 0u16)
+    t_setup(mut ls, mut state, 0x4000u32, 24u32, 5u32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 0u32
+    t_wr_f32(mut ls, 0x4008u64, 0.0f32)
+    t_setup(mut ls, mut state, 0x4000u32, 24u32, 5u32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 1u32
+    assert ls[0x8000] == 0x61u8
+
+    // op14 vis bit 0 clear -> push alt (0x2000) regardless of LOD.
+    ls[0x4000] = 14u8
+    ls[0x4001] = 2u8
+    t_wr_u16(mut ls, 0x4002u64, 12u16)
+    t_wr_u32(mut ls, 0x4004u64, 0x1000u32)
+    t_wr_f32(mut ls, 0x4008u64, 400.0f32)
+    t_wr_f32(mut ls, 0x400Cu64, 0.0f32)
+    t_wr_f32(mut ls, 0x4010u64, 0.0f32)
+    t_wr_u32(mut ls, 0x4014u64, 0x2000u32)
+    t_wr_u16(mut ls, 0x4018u64, 12u16)
+    ls[0x401A] = 0u8
+    ls[0x401C] = 0u8
+    t_wr_u16(mut ls, 0x401Eu64, 0u16)
+    t_setup(mut ls, mut state, 0x4000u32, 32u32, 5u32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 1u32
+    assert ls[0x8000] == 0x62u8
+
+    // op14 vis bit 0 set, near p -> op13 primary; far p -> alt.
+    t_wr_f32(mut ls, 0x4008u64, 0.0f32)
+    t_setup(mut ls, mut state, 0x4000u32, 32u32, 5u32)
+    state[STATE_VIS_LO + 1u64] = 1u32
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 1u32
+    assert ls[0x8000] == 0x61u8
+    t_wr_f32(mut ls, 0x4008u64, 400.0f32)
+    t_setup(mut ls, mut state, 0x4000u32, 32u32, 5u32)
+    state[STATE_VIS_LO + 1u64] = 1u32
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 1u32
+    assert ls[0x8000] == 0x62u8
+
+    // op13 direct: nlod=2, primary(4,2), alt(20,24), float3 p.
+    ls[0x4000] = 13u8
+    ls[0x4001] = 2u8
+    t_wr_u16(mut ls, 0x4002u64, 12u16)
+    t_wr_u32(mut ls, 0x4004u64, 0x1000u32)
+    t_wr_f32(mut ls, 0x4008u64, 0.0f32)
+    t_wr_f32(mut ls, 0x400Cu64, 0.0f32)
+    t_wr_f32(mut ls, 0x4010u64, 0.0f32)
+    t_wr_u32(mut ls, 0x4014u64, 0x2000u32)
+    t_wr_u16(mut ls, 0x4018u64, 12u16)
+    ls[0x401C] = 0u8
+    t_wr_u16(mut ls, 0x401Eu64, 0u16)
+    t_setup(mut ls, mut state, 0x4000u32, 32u32, 5u32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 1u32
+    assert ls[0x8000] == 0x61u8
+}
+
+// ----------------------------------------------------------------------------
+// Test 5: nested traversal, invalid child skip, exact prefetch order
+// ----------------------------------------------------------------------------
+
+test "e3d90 walk nested stack, invalid child skip, exact prefetch order" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    let state: [u32; 32] = [0u32; 32]
+
+    // A at 0x1000: op7 marker A0 (size 12).
+    t_setup_children_emit(mut vm, 0x1000u32, 0xA0u8)
+    // C at 0x3000: op7 marker C0 (size 12).
+    t_setup_children_emit(mut vm, 0x3000u32, 0xC0u8)
+    // B at 0x2000: op7 marker B0, then op2 pushes C (ea 0x3000, sz 12), op0 end.
+    t_wr_op7(mut vm, 0x2000u64, 0xB0u8, 0u32, 0x20u8, 0x0B0B0B0Bu32)
+    t_wr_op2(mut vm, 0x2008u64, 0u8, 0u8, 0u8, 0u8, 0u8, 10u8, 10u8, 10u8, 12u16, 0x3000u32)
+    vm[0x2018] = 0u8
+    t_wr_u16(mut vm, 0x201Au64, 0u16)
+
+    // Root pushes A (0x1000), B (0x2000, sz 28), invalid unaligned 0x2001.
+    t_wr_op2(mut ls, 0x4000u64, 0u8, 0u8, 0u8, 0u8, 0u8, 10u8, 10u8, 10u8, 12u16, 0x1000u32)
+    t_wr_op2(mut ls, 0x4010u64, 0u8, 0u8, 0u8, 0u8, 0u8, 10u8, 10u8, 10u8, 28u16, 0x2000u32)
+    t_wr_op2(mut ls, 0x4020u64, 0u8, 0u8, 0u8, 0u8, 0u8, 10u8, 10u8, 10u8, 12u16, 0x2001u32)
+    ls[0x4030] = 0u8
+    t_wr_u16(mut ls, 0x4032u64, 0u16)
+
+    t_setup(mut ls, mut state, 0x4000u32, 52u32, 5u32)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    // Exact 1-slot double-buffer order: invalid skipped, then B (prefetched A
+    // is consumed before B's newly pushed C), then A, then C.
+    assert state[STATE_OUT_CNT] == 3u32
+    assert ls[0x8000] == 0xB0u8
+    assert ls[0x8010] == 0xA0u8
+    assert ls[0x8020] == 0xC0u8
+}
+
+// ----------------------------------------------------------------------------
+// Test 6: op10 (r107 enable path) + unaligned slow output path
+// ----------------------------------------------------------------------------
+
+test "e3d90 walk op10 visible and r107 enabled path advances" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    let state: [u32; 32] = [0u32; 32]
+    t_setup_children_emit(mut vm, 0x1000u32, 0xD0u8)
+
+    // op10 at 0: sz=12, ea=0x1000, plane words zero.
+    ls[0x4000] = 10u8
+    t_wr_u16(mut ls, 0x4002u64, 12u16)
+    t_wr_u32(mut ls, 0x4004u64, 0x1000u32)
+    ls[0x4018] = 0u8
+    t_wr_u16(mut ls, 0x401Au64, 0u16)
+    t_setup(mut ls, mut state, 0x4000u32, 28u32, 5u32)
+    // r107.w0 == 0 -> always visible, pushes child.
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 1u32
+    assert ls[0x8000] == 0xD0u8
+
+    // r107.w0 != 0: exercise exact portal path; op10 still advances 24 bytes and
+    // the following op7 marker E0 is always emitted.
+    t_setup(mut ls, mut state, 0x4000u32, 36u32, 5u32)
+    state[STATE_R107_W0] = 1u32
+    t_wr_op7(mut ls, 0x4018u64, 0xE0u8, 0u32, 0x20u8, 0x0E0E0E0Eu32)
+    ls[0x4020] = 0u8
+    t_wr_u16(mut ls, 0x4022u64, 0u16)
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] >= 1u32
+    assert ls[0x8000] == 0xE0u8
+}
+
+test "e3d90 walk unaligned output pointer slow path" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x1000] = [0u8; 0x1000]
+    let state: [u32; 32] = [0u32; 32]
+    t_wr_op7(mut ls, 0x4000u64, 0x77u8, 3u32, 0x20u8, 0xAABBCCDDu32)
+    ls[0x4008] = 0u8
+    t_wr_u16(mut ls, 0x400Au64, 0u16)
+    t_setup(mut ls, mut state, 0x4000u32, 12u32, 5u32)
+    state[STATE_OUT_PTR] = 0x8001u32
+    state[STATE_R104] = 0x8001u32
+    assert native_e3d90_walk_all(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 1u32
+    assert state[STATE_OUT_PTR] == 0x8011u32
+    assert ls[0x8001] == 0x77u8
+    t_expect_u32(ls, 0x8005u64, 0xAABBCCDDu32)
+    t_expect_u32(ls, 0x8009u64, 0x1030u32)   // 0x1000 + 3*16
+    t_expect_u32(ls, 0x800Du64, 0xCAFEBABEu32)
+}
+
+// ----------------------------------------------------------------------------
+// Test 7: zero heap allocation budget
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn t_zero_alloc_walk(mut ls: [u8], vm: [u8], mut state: [u32]) -> i32 {
+    native_e3d90_walk_all(mut ls, vm, mut state)
+}
+
+test "e3d90 walk is zero-allocation" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    let state: [u32; 32] = [0u32; 32]
+    t_wr_op7(mut ls, 0x4000u64, 0x5Au8, 1u32, 0x20u8, 0x13572468u32)
+    ls[0x4008] = 0u8
+    t_wr_u16(mut ls, 0x400Au64, 0u16)
+    t_setup(mut ls, mut state, 0x4000u32, 12u32, 5u32)
+    assert t_zero_alloc_walk(mut ls, vm, mut state) == 0i32
+    assert state[STATE_OUT_CNT] == 1u32
+}

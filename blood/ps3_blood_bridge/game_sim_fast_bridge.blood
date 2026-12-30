@@ -1,0 +1,536 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable, GPU-agnostic
+// game simulation kernels in infamous_game: BVH build/query/raycast/refit,
+// spatial hash build/query, A* graph pathfinding, radix sort, 4-bone skinning,
+// ray-AABB batch, pose blending, skeleton FK, two-bone IK, look-at matrix,
+// perspective matrix and frustum plane extraction.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_game_fast_kernel_addr(slot) and call them directly on the hot
+// path.
+//
+// Slot map (blood_game_fast_kernel_count() == 16):
+//   0  blood_game_bvh_build_flat_fast            infamous_game.native_game_bvh_build_flat
+//   1  blood_game_bvh_query_aabb_fast            infamous_game.native_game_bvh_query_aabb
+//   2  blood_game_bvh_raycast_first_fast         infamous_game.native_game_bvh_raycast_first
+//   3  blood_game_bvh_refit_fast                 infamous_game.native_game_bvh_refit
+//   4  blood_game_spatial_grid_build_fast        infamous_game.native_game_spatial_grid_build
+//   5  blood_game_spatial_query_sphere_fast      infamous_game.native_game_spatial_query_sphere
+//   6  blood_game_astar_graph_fast               infamous_game.native_game_astar_graph
+//   7  blood_game_radix_sort_u32_pairs_fast      infamous_game.native_game_radix_sort_u32_pairs
+//   8  blood_game_skin_4bone_batch_fast          infamous_game.native_game_skin_4bone_batch
+//   9  blood_game_ray_aabb_batch_f32x4_fast      infamous_game.native_game_ray_aabb_batch_f32x4
+//  10  blood_game_pose_blend_trs_fast            infamous_game.native_game_pose_blend_trs
+//  11  blood_game_skeleton_fk_world_mats_fast    infamous_game.native_game_skeleton_fk_world_mats
+//  12  blood_game_ik_two_bone_solve_fast         infamous_game.native_game_ik_two_bone_solve
+//  13  blood_game_look_at_rh_mat4_fast           infamous_game.native_game_look_at_rh_mat4
+//  14  blood_game_perspective_rh_zo_mat4_fast    infamous_game.native_game_perspective_rh_zo_mat4
+//  15  blood_game_extract_frustum_planes_zo_fast infamous_game.native_game_extract_frustum_planes_zo
+// ============================================================================
+
+extern service GameSimFastKernels {
+    @c_symbol("blood_game_bvh_build_flat_fast")
+    fn bvh_build_flat_fast() -> std.ffi.CFn<fn([f32], u32, u32, mut [u32], mut [u32]) -> i32>
+    @c_symbol("blood_game_bvh_query_aabb_fast")
+    fn bvh_query_aabb_fast() -> std.ffi.CFn<fn([u32], u32, [u32], [f32], [f32], mut [u32], u32) -> i32>
+    @c_symbol("blood_game_bvh_raycast_first_fast")
+    fn bvh_raycast_first_fast() -> std.ffi.CFn<fn([u32], u32, [u32], [f32], [f32], [f32], f32, mut [u32], mut [f32]) -> i32>
+    @c_symbol("blood_game_bvh_refit_fast")
+    fn bvh_refit_fast() -> std.ffi.CFn<fn(mut [u32], u32, [u32], [f32]) -> i32>
+    @c_symbol("blood_game_spatial_grid_build_fast")
+    fn spatial_grid_build_fast() -> std.ffi.CFn<fn([f32], u32, f32, u32, mut [i32], mut [i32]) -> i32>
+    @c_symbol("blood_game_spatial_query_sphere_fast")
+    fn spatial_query_sphere_fast() -> std.ffi.CFn<fn([f32], u32, f32, u32, [i32], [i32], f32, f32, f32, f32, mut [u32], u32) -> i32>
+    @c_symbol("blood_game_astar_graph_fast")
+    fn astar_graph_fast() -> std.ffi.CFn<fn([f32], [u32], [u32], [f32], u32, u32, u32, mut [f32], mut [i32], mut [u8], mut [f32], mut [u32], mut [u32], u32) -> i32>
+    @c_symbol("blood_game_radix_sort_u32_pairs_fast")
+    fn radix_sort_u32_pairs_fast() -> std.ffi.CFn<fn(mut [u32], mut [u32], mut [u32], mut [u32], u32) -> i32>
+    @c_symbol("blood_game_skin_4bone_batch_fast")
+    fn skin_4bone_batch_fast() -> std.ffi.CFn<fn([f32], [u8], [f32], [f32], u32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_game_ray_aabb_batch_f32x4_fast")
+    fn ray_aabb_batch_f32x4_fast() -> std.ffi.CFn<fn([f32], [f32], f32, [f32], [f32], u32, mut [f32]) -> i32>
+    @c_symbol("blood_game_pose_blend_trs_fast")
+    fn pose_blend_trs_fast() -> std.ffi.CFn<fn([f32], [f32], u32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_game_skeleton_fk_world_mats_fast")
+    fn skeleton_fk_world_mats_fast() -> std.ffi.CFn<fn([f32], [i32], u32, mut [f32]) -> i32>
+    @c_symbol("blood_game_ik_two_bone_solve_fast")
+    fn ik_two_bone_solve_fast() -> std.ffi.CFn<fn([f32], [f32], [f32], f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_game_look_at_rh_mat4_fast")
+    fn look_at_rh_mat4_fast() -> std.ffi.CFn<fn([f32], [f32], [f32], mut [f32]) -> i32>
+    @c_symbol("blood_game_perspective_rh_zo_mat4_fast")
+    fn perspective_rh_zo_mat4_fast() -> std.ffi.CFn<fn(f32, f32, f32, f32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_game_extract_frustum_planes_zo_fast")
+    fn extract_frustum_planes_zo_fast() -> std.ffi.CFn<fn([f32], mut [f32]) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// infamous_game: collision BVH build / query / raycast / refit
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_game_bvh_build_flat_fast", signal_safe: true)
+pub fn game_br_bvh_build_flat(
+    prim_aabbs: [f32],
+    prim_count: u32,
+    max_leaf_prims: u32,
+    mut prim_indices: [u32],
+    mut nodes: [u32],
+) -> i32 {
+    infamous_game.native_game_bvh_build_flat(
+        prim_aabbs,
+        prim_count,
+        max_leaf_prims,
+        mut prim_indices,
+        mut nodes,
+    )
+}
+
+@c_fn("blood_game_bvh_query_aabb_fast", signal_safe: true)
+pub fn game_br_bvh_query_aabb(
+    nodes: [u32],
+    node_count: u32,
+    prim_indices: [u32],
+    prim_aabbs: [f32],
+    query_aabb: [f32],
+    mut out_hits: [u32],
+    max_hits: u32,
+) -> i32 {
+    infamous_game.native_game_bvh_query_aabb(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        query_aabb,
+        mut out_hits,
+        max_hits,
+    )
+}
+
+@c_fn("blood_game_bvh_raycast_first_fast", signal_safe: true)
+pub fn game_br_bvh_raycast_first(
+    nodes: [u32],
+    node_count: u32,
+    prim_indices: [u32],
+    prim_aabbs: [f32],
+    ray_orig: [f32],
+    ray_dir: [f32],
+    t_max: f32,
+    mut out_hit_prim: [u32],
+    mut out_hit_t: [f32],
+) -> i32 {
+    infamous_game.native_game_bvh_raycast_first(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        ray_orig,
+        ray_dir,
+        t_max,
+        mut out_hit_prim,
+        mut out_hit_t,
+    )
+}
+
+@c_fn("blood_game_bvh_refit_fast", signal_safe: true)
+pub fn game_br_bvh_refit(
+    mut nodes: [u32],
+    node_count: u32,
+    prim_indices: [u32],
+    prim_aabbs: [f32],
+) -> i32 {
+    infamous_game.native_game_bvh_refit(
+        mut nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// infamous_game: spatial hash grid build / sphere query
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_game_spatial_grid_build_fast", signal_safe: true)
+pub fn game_br_spatial_grid_build(
+    pos_xyz: [f32],
+    count: u32,
+    inv_cell_size: f32,
+    table_mask: u32,
+    mut heads: [i32],
+    mut nexts: [i32],
+) -> i32 {
+    infamous_game.native_game_spatial_grid_build(
+        pos_xyz,
+        count,
+        inv_cell_size,
+        table_mask,
+        mut heads,
+        mut nexts,
+    )
+}
+
+@c_fn("blood_game_spatial_query_sphere_fast", signal_safe: true)
+pub fn game_br_spatial_query_sphere(
+    pos_xyz: [f32],
+    count: u32,
+    inv_cell_size: f32,
+    table_mask: u32,
+    heads: [i32],
+    nexts: [i32],
+    qx: f32,
+    qy: f32,
+    qz: f32,
+    radius: f32,
+    mut out_ids: [u32],
+    max_out: u32,
+) -> i32 {
+    infamous_game.native_game_spatial_query_sphere(
+        pos_xyz,
+        count,
+        inv_cell_size,
+        table_mask,
+        heads,
+        nexts,
+        qx,
+        qy,
+        qz,
+        radius,
+        mut out_ids,
+        max_out,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// infamous_game: A* graph pathfinding
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_game_astar_graph_fast", signal_safe: true)
+pub fn game_br_astar_graph(
+    node_pos_xyz: [f32],
+    adj_offsets: [u32],
+    adj_neighbors: [u32],
+    adj_costs: [f32],
+    node_count: u32,
+    start_node: u32,
+    goal_node: u32,
+    mut g_score: [f32],
+    mut parent: [i32],
+    mut closed: [u8],
+    mut heap_k: [f32],
+    mut heap_v: [u32],
+    mut out_path: [u32],
+    max_path: u32,
+) -> i32 {
+    infamous_game.native_game_astar_graph(
+        node_pos_xyz,
+        adj_offsets,
+        adj_neighbors,
+        adj_costs,
+        node_count,
+        start_node,
+        goal_node,
+        mut g_score,
+        mut parent,
+        mut closed,
+        mut heap_k,
+        mut heap_v,
+        mut out_path,
+        max_path,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// infamous_game: radix sort (u32 key/value pairs)
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_game_radix_sort_u32_pairs_fast", signal_safe: true)
+pub fn game_br_radix_sort_u32_pairs(
+    mut keys: [u32],
+    mut vals: [u32],
+    mut tmp_keys: [u32],
+    mut tmp_vals: [u32],
+    count: u32,
+) -> i32 {
+    infamous_game.native_game_radix_sort_u32_pairs(
+        mut keys,
+        mut vals,
+        mut tmp_keys,
+        mut tmp_vals,
+        count,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// infamous_game: skinning / ray-AABB SIMD batches
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_game_skin_4bone_batch_fast", signal_safe: true)
+pub fn game_br_skin_4bone_batch(
+    pos_xyz: [f32],
+    bone_idx4: [u8],
+    bone_w4: [f32],
+    bone_mats: [f32],
+    bone_count: u32,
+    vtx_count: u32,
+    mut out_xyz: [f32],
+) -> i32 {
+    infamous_game.native_game_skin_4bone_batch(
+        pos_xyz,
+        bone_idx4,
+        bone_w4,
+        bone_mats,
+        bone_count,
+        vtx_count,
+        mut out_xyz,
+    )
+}
+
+@c_fn("blood_game_ray_aabb_batch_f32x4_fast", signal_safe: true)
+pub fn game_br_ray_aabb_batch_f32x4(
+    origin_3: [f32],
+    inv_dir_3: [f32],
+    max_t: f32,
+    aabb_min_xyz: [f32],
+    aabb_max_xyz: [f32],
+    count: u32,
+    mut out_hit_t: [f32],
+) -> i32 {
+    infamous_game.native_game_ray_aabb_batch_f32x4(
+        origin_3,
+        inv_dir_3,
+        max_t,
+        aabb_min_xyz,
+        aabb_max_xyz,
+        count,
+        mut out_hit_t,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// infamous_game: animation pose / skeleton / IK
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_game_pose_blend_trs_fast", signal_safe: true)
+pub fn game_br_pose_blend_trs(
+    pose_a: [f32],
+    pose_b: [f32],
+    bone_count: u32,
+    weight: f32,
+    mut out_pose: [f32],
+) -> i32 {
+    infamous_game.native_game_pose_blend_trs(
+        pose_a,
+        pose_b,
+        bone_count,
+        weight,
+        mut out_pose,
+    )
+}
+
+@c_fn("blood_game_skeleton_fk_world_mats_fast", signal_safe: true)
+pub fn game_br_skeleton_fk_world_mats(
+    local_mats16: [f32],
+    parent_idx: [i32],
+    bone_count: u32,
+    mut world_mats16: [f32],
+) -> i32 {
+    infamous_game.native_game_skeleton_fk_world_mats(
+        local_mats16,
+        parent_idx,
+        bone_count,
+        mut world_mats16,
+    )
+}
+
+@c_fn("blood_game_ik_two_bone_solve_fast", signal_safe: true)
+pub fn game_br_ik_two_bone_solve(
+    root3: [f32],
+    target3: [f32],
+    pole3: [f32],
+    len_upper: f32,
+    len_lower: f32,
+    mut out_mid_end6: [f32],
+) -> i32 {
+    infamous_game.native_game_ik_two_bone_solve(
+        root3,
+        target3,
+        pole3,
+        len_upper,
+        len_lower,
+        mut out_mid_end6,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// infamous_game: camera matrices / frustum planes
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_game_look_at_rh_mat4_fast", signal_safe: true)
+pub fn game_br_look_at_rh_mat4(
+    eye3: [f32],
+    target3: [f32],
+    up3: [f32],
+    mut out_mat16: [f32],
+) -> i32 {
+    infamous_game.native_game_look_at_rh_mat4(
+        eye3,
+        target3,
+        up3,
+        mut out_mat16,
+    )
+}
+
+@c_fn("blood_game_perspective_rh_zo_mat4_fast", signal_safe: true)
+pub fn game_br_perspective_rh_zo_mat4(
+    fov_y_rad: f32,
+    aspect: f32,
+    near_z: f32,
+    far_z: f32,
+    reversed_z: u32,
+    mut out_mat16: [f32],
+) -> i32 {
+    infamous_game.native_game_perspective_rh_zo_mat4(
+        fov_y_rad,
+        aspect,
+        near_z,
+        far_z,
+        reversed_z,
+        mut out_mat16,
+    )
+}
+
+@c_fn("blood_game_extract_frustum_planes_zo_fast", signal_safe: true)
+pub fn game_br_extract_frustum_planes_zo(
+    vp16: [f32],
+    mut out_planes24: [f32],
+) -> i32 {
+    infamous_game.native_game_extract_frustum_planes_zo(
+        vp16,
+        mut out_planes24,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Raw C function pointer lookup for C/C++ callers (fetch once at init).
+// ----------------------------------------------------------------------------
+
+@export("blood_game_fast_kernel_addr")
+pub fn blood_game_fast_kernel_addr(
+    slot: u32,
+) -> u64 needs { GameSimFastKernels } {
+    match slot {
+        0u32 => GameSimFastKernels.bvh_build_flat_fast().raw(),
+        1u32 => GameSimFastKernels.bvh_query_aabb_fast().raw(),
+        2u32 => GameSimFastKernels.bvh_raycast_first_fast().raw(),
+        3u32 => GameSimFastKernels.bvh_refit_fast().raw(),
+        4u32 => GameSimFastKernels.spatial_grid_build_fast().raw(),
+        5u32 => GameSimFastKernels.spatial_query_sphere_fast().raw(),
+        6u32 => GameSimFastKernels.astar_graph_fast().raw(),
+        7u32 => GameSimFastKernels.radix_sort_u32_pairs_fast().raw(),
+        8u32 => GameSimFastKernels.skin_4bone_batch_fast().raw(),
+        9u32 => GameSimFastKernels.ray_aabb_batch_f32x4_fast().raw(),
+        10u32 => GameSimFastKernels.pose_blend_trs_fast().raw(),
+        11u32 => GameSimFastKernels.skeleton_fk_world_mats_fast().raw(),
+        12u32 => GameSimFastKernels.ik_two_bone_solve_fast().raw(),
+        13u32 => GameSimFastKernels.look_at_rh_mat4_fast().raw(),
+        14u32 => GameSimFastKernels.perspective_rh_zo_mat4_fast().raw(),
+        15u32 => GameSimFastKernels.extract_frustum_planes_zo_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_game_fast_kernel_count")
+pub fn blood_game_fast_kernel_count() -> u32 {
+    16u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "game_sim_fast_bridge kernel count and addr table" {
+    assert blood_game_fast_kernel_count() == 16u32
+    provide { GameSimFastKernels } {
+        let addrs: [u64; 16] = [0u64; 16]
+        let s: u32 = 0u32
+        while s < 16u32 {
+            let a = blood_game_fast_kernel_addr(s)
+            assert a != 0u64
+            addrs[s.to_u64()] = a
+            s += 1u32
+        }
+        let i: u32 = 0u32
+        while i < 16u32 {
+            let j: u32 = i + 1u32
+            while j < 16u32 {
+                assert addrs[i.to_u64()] != addrs[j.to_u64()]
+                j += 1u32
+            }
+            i += 1u32
+        }
+        assert blood_game_fast_kernel_addr(16u32) == 0u64
+        assert blood_game_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "game_sim_fast_bridge smoke perspective and radix sort" {
+    let mat: [f32; 16] = [0.0f32; 16]
+    assert game_br_perspective_rh_zo_mat4(
+        1.0f32,
+        1.0f32,
+        1.0f32,
+        100.0f32,
+        0u32,
+        mut mat,
+    ) == 1i32
+    assert mat[0u64] > 0.0f32
+    assert mat[5u64] == mat[0u64]
+    assert mat[10u64] < 0.0f32
+    assert mat[11u64] == -1.0f32
+    assert mat[14u64] < 0.0f32
+    assert mat[15u64] == 0.0f32
+
+    let bad_mat: [f32; 16] = [0.0f32; 16]
+    assert game_br_perspective_rh_zo_mat4(
+        1.0f32,
+        1.0f32,
+        0.0f32,
+        100.0f32,
+        0u32,
+        mut bad_mat,
+    ) == -1i32
+
+    let keys: [u32; 8] = [4u32, 1u32, 3u32, 2u32, 1u32, 0u32, 7u32, 5u32]
+    let vals: [u32; 8] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32]
+    let tmp_keys: [u32; 8] = [0u32; 8]
+    let tmp_vals: [u32; 8] = [0u32; 8]
+    assert game_br_radix_sort_u32_pairs(
+        mut keys,
+        mut vals,
+        mut tmp_keys,
+        mut tmp_vals,
+        8u32,
+    ) == 8i32
+    assert keys[0u64] == 0u32 && vals[0u64] == 5u32
+    assert keys[1u64] == 1u32 && vals[1u64] == 1u32
+    assert keys[2u64] == 1u32 && vals[2u64] == 4u32
+    assert keys[3u64] == 2u32 && vals[3u64] == 3u32
+    assert keys[4u64] == 3u32 && vals[4u64] == 2u32
+    assert keys[5u64] == 4u32 && vals[5u64] == 0u32
+    assert keys[6u64] == 5u32 && vals[6u64] == 7u32
+    assert keys[7u64] == 7u32 && vals[7u64] == 6u32
+
+    let out_of_range_keys: [u32; 8] = [0u32; 8]
+    let out_of_range_vals: [u32; 8] = [0u32; 8]
+    let out_of_range_tmp_keys: [u32; 8] = [0u32; 8]
+    let out_of_range_tmp_vals: [u32; 8] = [0u32; 8]
+    assert game_br_radix_sort_u32_pairs(
+        mut out_of_range_keys,
+        mut out_of_range_vals,
+        mut out_of_range_tmp_keys,
+        mut out_of_range_tmp_vals,
+        9u32,
+    ) == -1i32
+}

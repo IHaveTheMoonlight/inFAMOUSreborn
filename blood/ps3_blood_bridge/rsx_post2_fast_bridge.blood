@@ -1,0 +1,441 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable GPU-agnostic
+// RSX water/upscale/RCAS, voxel GI, light-probe, HDR format pack and depth
+// Sobel/dilation kernels in ps3_rsx_backend.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_rsx_post2_fast_kernel_addr(slot) and call them directly on the hot
+// path.
+//
+// Slot map (blood_rsx_post2_fast_kernel_count() == 16):
+//   0  blood_rsx9_gerstner_wave_batch_fast          ps3_rsx_backend.native_rsx_gerstner_wave_batch
+//   1  blood_rsx9_planar_reflection_mat4_fast        ps3_rsx_backend.native_rsx_planar_reflection_mat4
+//   2  blood_rsx9_bilinear_scale_rgba8_fast          ps3_rsx_backend.native_rsx_bilinear_scale_rgba8
+//   3  blood_rsx9_bicubic_row_rgba8_fast             ps3_rsx_backend.native_rsx_bicubic_row_rgba8
+//   4  blood_rsx9_rcas_sharpen_2d_rgba8_fast         ps3_rsx_backend.native_rsx_rcas_sharpen_2d_rgba8
+//   5  blood_rsx9_voxel_downsample_2x2x2_rgba32f_fast ps3_rsx_backend.native_rsx_voxel_downsample_2x2x2_rgba32f
+//   6  blood_rsx9_voxel_trilinear_rgba32f_fast       ps3_rsx_backend.native_rsx_voxel_trilinear_rgba32f
+//   7  blood_rsx9_voxel_march_rgba32f_fast           ps3_rsx_backend.native_rsx_voxel_march_rgba32f
+//   8  blood_rsx9_tetra_barycentric_3d_fast          ps3_rsx_backend.native_rsx_tetra_barycentric_3d
+//   9  blood_rsx9_parallax_box_reflect_batch_fast    ps3_rsx_backend.native_rsx_parallax_box_reflect_batch
+//  10  blood_rsx9_sh9_probe_blend4_fast              ps3_rsx_backend.native_rsx_sh9_probe_blend4
+//  11  blood_rsx9_pack_r10g10b10a2_unorm_batch_fast  ps3_rsx_backend.native_rsx_pack_r10g10b10a2_unorm_batch
+//  12  blood_rsx9_pack_r11g11b10_float_batch_fast    ps3_rsx_backend.native_rsx_pack_r11g11b10_float_batch
+//  13  blood_rsx9_depth_to_normals_2d_fast           ps3_rsx_backend.native_rsx_depth_to_normals_2d
+//  14  blood_rsx9_sobel_mag_2d_f32_fast              ps3_rsx_backend.native_rsx_sobel_mag_2d_f32
+//  15  blood_rsx9_depth_dilate_min_3x3_fast          ps3_rsx_backend.native_rsx_depth_dilate_min_3x3
+// ============================================================================
+
+extern service RsxPost2FastKernels {
+    @c_symbol("blood_rsx9_gerstner_wave_batch_fast")
+    fn gerstner_wave_batch_fast() -> std.ffi.CFn<fn([f32], u32, [f32], u32, f32, mut [f32], mut [f32]) -> i32>
+    @c_symbol("blood_rsx9_planar_reflection_mat4_fast")
+    fn planar_reflection_mat4_fast() -> std.ffi.CFn<fn([f32], mut [f32]) -> i32>
+    @c_symbol("blood_rsx9_bilinear_scale_rgba8_fast")
+    fn bilinear_scale_rgba8_fast() -> std.ffi.CFn<fn([u8], u32, u32, mut [u8], u32, u32) -> i32>
+    @c_symbol("blood_rsx9_bicubic_row_rgba8_fast")
+    fn bicubic_row_rgba8_fast() -> std.ffi.CFn<fn([u8], u32, mut [u8], u32) -> i32>
+    @c_symbol("blood_rsx9_rcas_sharpen_2d_rgba8_fast")
+    fn rcas_sharpen_2d_rgba8_fast() -> std.ffi.CFn<fn([u8], u32, u32, f32, mut [u8]) -> i32>
+    @c_symbol("blood_rsx9_voxel_downsample_2x2x2_rgba32f_fast")
+    fn voxel_downsample_2x2x2_rgba32f_fast() -> std.ffi.CFn<fn([f32], u32, u32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx9_voxel_trilinear_rgba32f_fast")
+    fn voxel_trilinear_rgba32f_fast() -> std.ffi.CFn<fn([f32], u32, u32, u32, f32, f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx9_voxel_march_rgba32f_fast")
+    fn voxel_march_rgba32f_fast() -> std.ffi.CFn<fn([f32], u32, u32, u32, [f32], [f32], f32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx9_tetra_barycentric_3d_fast")
+    fn tetra_barycentric_3d_fast() -> std.ffi.CFn<fn([f32], [f32], mut [f32]) -> i32>
+    @c_symbol("blood_rsx9_parallax_box_reflect_batch_fast")
+    fn parallax_box_reflect_batch_fast() -> std.ffi.CFn<fn([f32], [f32], u32, [f32], [f32], [f32], mut [f32]) -> i32>
+    @c_symbol("blood_rsx9_sh9_probe_blend4_fast")
+    fn sh9_probe_blend4_fast() -> std.ffi.CFn<fn([f32], [f32], [f32], [f32], [f32], mut [f32]) -> i32>
+    @c_symbol("blood_rsx9_pack_r10g10b10a2_unorm_batch_fast")
+    fn pack_r10g10b10a2_unorm_batch_fast() -> std.ffi.CFn<fn([f32], u32, mut [u32]) -> i32>
+    @c_symbol("blood_rsx9_pack_r11g11b10_float_batch_fast")
+    fn pack_r11g11b10_float_batch_fast() -> std.ffi.CFn<fn([f32], u32, mut [u32]) -> i32>
+    @c_symbol("blood_rsx9_depth_to_normals_2d_fast")
+    fn depth_to_normals_2d_fast() -> std.ffi.CFn<fn([f32], u32, u32, f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx9_sobel_mag_2d_f32_fast")
+    fn sobel_mag_2d_f32_fast() -> std.ffi.CFn<fn([f32], u32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx9_depth_dilate_min_3x3_fast")
+    fn depth_dilate_min_3x3_fast() -> std.ffi.CFn<fn([f32], u32, u32, mut [f32]) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: water Gerstner waves and planar reflection matrix
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx9_gerstner_wave_batch_fast", signal_safe: true)
+pub fn rsx9_br_gerstner_wave_batch(
+    xz2: [f32],
+    pt_count: u32,
+    waves5: [f32],
+    wave_count: u32,
+    time_sec: f32,
+    mut out_pos3: [f32],
+    mut out_norm3: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_gerstner_wave_batch(
+        xz2,
+        pt_count,
+        waves5,
+        wave_count,
+        time_sec,
+        mut out_pos3,
+        mut out_norm3,
+    )
+}
+
+@c_fn("blood_rsx9_planar_reflection_mat4_fast", signal_safe: true)
+pub fn rsx9_br_planar_reflection_mat4(
+    plane4: [f32],
+    mut out_mat16: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_planar_reflection_mat4(plane4, mut out_mat16)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: upscale / bicubic / RCAS sharpen
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx9_bilinear_scale_rgba8_fast", signal_safe: true)
+pub fn rsx9_br_bilinear_scale_rgba8(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    mut dst: [u8],
+    dst_w: u32,
+    dst_h: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_bilinear_scale_rgba8(
+        src,
+        src_w,
+        src_h,
+        mut dst,
+        dst_w,
+        dst_h,
+    )
+}
+
+@c_fn("blood_rsx9_bicubic_row_rgba8_fast", signal_safe: true)
+pub fn rsx9_br_bicubic_row_rgba8(
+    src_row: [u8],
+    src_w: u32,
+    mut dst_row: [u8],
+    dst_w: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_bicubic_row_rgba8(
+        src_row,
+        src_w,
+        mut dst_row,
+        dst_w,
+    )
+}
+
+@c_fn("blood_rsx9_rcas_sharpen_2d_rgba8_fast", signal_safe: true)
+pub fn rsx9_br_rcas_sharpen_2d_rgba8(
+    src: [u8],
+    width: u32,
+    height: u32,
+    sharpness: f32,
+    mut dst: [u8],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_rcas_sharpen_2d_rgba8(
+        src,
+        width,
+        height,
+        sharpness,
+        mut dst,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: voxel GI downsample / trilinear / march
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx9_voxel_downsample_2x2x2_rgba32f_fast", signal_safe: true)
+pub fn rsx9_br_voxel_downsample_2x2x2_rgba32f(
+    src: [f32],
+    sx: u32,
+    sy: u32,
+    sz: u32,
+    mut dst: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_voxel_downsample_2x2x2_rgba32f(
+        src,
+        sx,
+        sy,
+        sz,
+        mut dst,
+    )
+}
+
+@c_fn("blood_rsx9_voxel_trilinear_rgba32f_fast", signal_safe: true)
+pub fn rsx9_br_voxel_trilinear_rgba32f(
+    grid: [f32],
+    dx: u32,
+    dy: u32,
+    dz: u32,
+    fx: f32,
+    fy: f32,
+    fz: f32,
+    mut out_rgba4: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_voxel_trilinear_rgba32f(
+        grid,
+        dx,
+        dy,
+        dz,
+        fx,
+        fy,
+        fz,
+        mut out_rgba4,
+    )
+}
+
+@c_fn("blood_rsx9_voxel_march_rgba32f_fast", signal_safe: true)
+pub fn rsx9_br_voxel_march_rgba32f(
+    grid: [f32],
+    dx: u32,
+    dy: u32,
+    dz: u32,
+    orig3: [f32],
+    dir3: [f32],
+    step_size: f32,
+    max_steps: u32,
+    mut out_rgba4: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_voxel_march_rgba32f(
+        grid,
+        dx,
+        dy,
+        dz,
+        orig3,
+        dir3,
+        step_size,
+        max_steps,
+        mut out_rgba4,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: light-probe barycentric / parallax box / SH9 blend
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx9_tetra_barycentric_3d_fast", signal_safe: true)
+pub fn rsx9_br_tetra_barycentric_3d(
+    p3: [f32],
+    verts12: [f32],
+    mut out_w4: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_tetra_barycentric_3d(p3, verts12, mut out_w4)
+}
+
+@c_fn("blood_rsx9_parallax_box_reflect_batch_fast", signal_safe: true)
+pub fn rsx9_br_parallax_box_reflect_batch(
+    pos3: [f32],
+    refl3: [f32],
+    count: u32,
+    box_min3: [f32],
+    box_max3: [f32],
+    probe_pos3: [f32],
+    mut out_dir3: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_parallax_box_reflect_batch(
+        pos3,
+        refl3,
+        count,
+        box_min3,
+        box_max3,
+        probe_pos3,
+        mut out_dir3,
+    )
+}
+
+@c_fn("blood_rsx9_sh9_probe_blend4_fast", signal_safe: true)
+pub fn rsx9_br_sh9_probe_blend4(
+    p0_27: [f32],
+    p1_27: [f32],
+    p2_27: [f32],
+    p3_27: [f32],
+    w4: [f32],
+    mut out_27: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_sh9_probe_blend4(
+        p0_27,
+        p1_27,
+        p2_27,
+        p3_27,
+        w4,
+        mut out_27,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: HDR format pack (R10G10B10A2 / R11G11B10F)
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx9_pack_r10g10b10a2_unorm_batch_fast", signal_safe: true)
+pub fn rsx9_br_pack_r10g10b10a2_unorm_batch(
+    src_rgba: [f32],
+    count: u32,
+    mut dst_u32: [u32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_pack_r10g10b10a2_unorm_batch(
+        src_rgba,
+        count,
+        mut dst_u32,
+    )
+}
+
+@c_fn("blood_rsx9_pack_r11g11b10_float_batch_fast", signal_safe: true)
+pub fn rsx9_br_pack_r11g11b10_float_batch(
+    src_rgb: [f32],
+    count: u32,
+    mut dst_u32: [u32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_pack_r11g11b10_float_batch(
+        src_rgb,
+        count,
+        mut dst_u32,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: depth-to-normal, Sobel magnitude, min-depth dilation
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx9_depth_to_normals_2d_fast", signal_safe: true)
+pub fn rsx9_br_depth_to_normals_2d(
+    lin_depth: [f32],
+    width: u32,
+    height: u32,
+    scale_x: f32,
+    scale_y: f32,
+    mut out_norm3: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_depth_to_normals_2d(
+        lin_depth,
+        width,
+        height,
+        scale_x,
+        scale_y,
+        mut out_norm3,
+    )
+}
+
+@c_fn("blood_rsx9_sobel_mag_2d_f32_fast", signal_safe: true)
+pub fn rsx9_br_sobel_mag_2d_f32(
+    src: [f32],
+    width: u32,
+    height: u32,
+    mut out_mag: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_sobel_mag_2d_f32(
+        src,
+        width,
+        height,
+        mut out_mag,
+    )
+}
+
+@c_fn("blood_rsx9_depth_dilate_min_3x3_fast", signal_safe: true)
+pub fn rsx9_br_depth_dilate_min_3x3(
+    src: [f32],
+    width: u32,
+    height: u32,
+    mut dst: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_depth_dilate_min_3x3(
+        src,
+        width,
+        height,
+        mut dst,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Raw C function pointer lookup for C/C++ callers (fetch once at init).
+// ----------------------------------------------------------------------------
+
+@export("blood_rsx_post2_fast_kernel_addr")
+pub fn blood_rsx_post2_fast_kernel_addr(
+    slot: u32,
+) -> u64 needs { RsxPost2FastKernels } {
+    match slot {
+        0u32 => RsxPost2FastKernels.gerstner_wave_batch_fast().raw(),
+        1u32 => RsxPost2FastKernels.planar_reflection_mat4_fast().raw(),
+        2u32 => RsxPost2FastKernels.bilinear_scale_rgba8_fast().raw(),
+        3u32 => RsxPost2FastKernels.bicubic_row_rgba8_fast().raw(),
+        4u32 => RsxPost2FastKernels.rcas_sharpen_2d_rgba8_fast().raw(),
+        5u32 => RsxPost2FastKernels.voxel_downsample_2x2x2_rgba32f_fast().raw(),
+        6u32 => RsxPost2FastKernels.voxel_trilinear_rgba32f_fast().raw(),
+        7u32 => RsxPost2FastKernels.voxel_march_rgba32f_fast().raw(),
+        8u32 => RsxPost2FastKernels.tetra_barycentric_3d_fast().raw(),
+        9u32 => RsxPost2FastKernels.parallax_box_reflect_batch_fast().raw(),
+        10u32 => RsxPost2FastKernels.sh9_probe_blend4_fast().raw(),
+        11u32 => RsxPost2FastKernels.pack_r10g10b10a2_unorm_batch_fast().raw(),
+        12u32 => RsxPost2FastKernels.pack_r11g11b10_float_batch_fast().raw(),
+        13u32 => RsxPost2FastKernels.depth_to_normals_2d_fast().raw(),
+        14u32 => RsxPost2FastKernels.sobel_mag_2d_f32_fast().raw(),
+        15u32 => RsxPost2FastKernels.depth_dilate_min_3x3_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_rsx_post2_fast_kernel_count")
+pub fn blood_rsx_post2_fast_kernel_count() -> u32 {
+    16u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "rsx_post2_fast_bridge kernel count and distinct addresses" {
+    assert blood_rsx_post2_fast_kernel_count() == 16u32
+    provide { RsxPost2FastKernels } {
+        let addrs: [u64; 16] = [0u64; 16]
+        let s: u32 = 0u32
+        while s < 16u32 {
+            let a = blood_rsx_post2_fast_kernel_addr(s)
+            assert a != 0u64
+            let j: u32 = 0u32
+            while j < s {
+                assert a != addrs[j.to_u64()]
+                j += 1u32
+            }
+            addrs[s.to_u64()] = a
+            s += 1u32
+        }
+        assert blood_rsx_post2_fast_kernel_addr(16u32) == 0u64
+        assert blood_rsx_post2_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "rsx_post2_fast_bridge smoke pack and planar reflection" {
+    // R10G10B10A2 pack: zero -> 0, all ones -> all ones.
+    let src: [f32; 8] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32, 1.0f32,
+    ]
+    let dst: [u32; 2] = [0xDEADBEEFu32; 2]
+    assert rsx9_br_pack_r10g10b10a2_unorm_batch(src, 2u32, mut dst) == 2i32
+    assert dst[0] == 0x00000000u32
+    assert dst[1] == 0xFFFFFFFFu32
+
+    // Planar reflection across y == 3: diag(1, -1, 1, 1), translation +6 in y.
+    let plane: [f32; 4] = [0.0f32, 1.0f32, 0.0f32, -3.0f32]
+    let m: [f32; 16] = [-99.0f32; 16]
+    assert rsx9_br_planar_reflection_mat4(plane, mut m) == 1i32
+    assert m[0] == 1.0f32
+    assert m[5] == -1.0f32
+    assert m[10] == 1.0f32
+    assert m[15] == 1.0f32
+    assert m[12] == 0.0f32
+    assert m[13] == 6.0f32
+    assert m[14] == 0.0f32
+}

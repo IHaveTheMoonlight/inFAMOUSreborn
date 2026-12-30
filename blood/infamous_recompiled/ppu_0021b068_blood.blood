@@ -1,0 +1,949 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Portable Blood kernels for PPU func_0021B068 and func_0021FB90
+//
+// Reference: infamous-recomp/ppu_native_hot.h (inFamous BCES00220)
+//
+// All kernels operate on a flat guest-memory byte slice (`vm`), use big-endian
+// guest words through `std.bytes`, use portable `std.simd` / scalar IEEE-754
+// float operations, allocate no heap memory, and validate every guest range
+// before reading or writing it.
+//
+// Both lifted functions are orchestrators around guest calls.  The kernels
+// below port every pure-memory and algorithmic step 1:1; the actual guest /
+// indirect calls stay caller-side and are identified by explicit result flags
+// and arguments.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Shared status codes and big-endian guest-memory helpers
+// ----------------------------------------------------------------------------
+
+pub const PPU_0021B068_OK: i32 = 0i32
+pub const PPU_0021B068_OOB: i32 = -1i32
+
+pub const PPU_0021FB90_OK: i32 = 0i32
+pub const PPU_0021FB90_OOB: i32 = -1i32
+
+@inline
+@overflow(wrap)
+priv fn load_be32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn store_be32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn in_bounds(vm: [u8], ea: u32, width: u64) -> bool {
+    ea.to_u64() + width <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn load_be_u128(vm: [u8], ea: u32) -> ps3_core.U128 {
+    let off = ea.to_u64()
+    ps3_core.U128 {
+        w0: std.bytes.load_u32_be(vm, off),
+        w1: std.bytes.load_u32_be(vm, off + 4u64),
+        w2: std.bytes.load_u32_be(vm, off + 8u64),
+        w3: std.bytes.load_u32_be(vm, off + 12u64),
+    }
+}
+
+// ============================================================================
+// 1. func_0021B068 -- node-list walker with per-node virtual call
+//
+// Guest layout (all 32-bit words are big-endian):
+//   self_ea + 0x1A4 : u32 state
+//   self_ea + 0x1AC : u8  flag A
+//   self_ea + 0x1AD : u8  flag B (only read when flag A != 0)
+//   self_ea + 0x1B0 : u8  result byte written at the end
+//   self_ea + 0x170 : u32 head pointer of the node list
+//   node + 0x000    : u32 object pointer
+//   node + 0x068    : u32 next-node pointer
+//   object + 0x014  : u32 vtable pointer
+//   vtable + 0x000  : u32 virtual method address
+//   vtable + 0x004  : u32 callee TOC value
+//
+// Stack frame scratch used by the lifted body (caller supplies sp_ea, the
+// post-prologue r1 = r1_0 - 0xC0):
+//   sp + 0x028 : u64 saved r2 before each virtual call
+//   sp + 0x070 : u8  callback output byte 0
+//   sp + 0x071 : u8  callback output byte 1
+//   sp + 0x074 : u32 current link-pointer slot
+//   sp + 0x078 : u32 saved old global head (written by push_frame)
+//   toc_ea - 0x7C90 -> r30; r30 - 0x8000 -> pointer to global frame head.
+//
+// Host calls left caller-side:
+//   - virtual call at vtable[0] with (r3=node, r4=mode,
+//     r5=sp+0x70, r6=sp+0x71); invoked through the walk_nodes callback.
+//   - func_004ACCB8(r3=sp+0x74) after the walk.
+//   - func_00219908(r3=self_ea) when r31 == 0.
+//   - func_0021AFC8(r3=self_ea) when head_is_empty() reports empty.
+// ============================================================================
+
+@derive(Copy)
+pub struct Ppu0021b068Mode {
+    pub status: i32
+    pub mode: u32
+}
+
+@derive(Copy)
+pub struct Ppu0021b068Walk {
+    pub status: i32
+    pub r29: u8
+    pub r31: u8
+    pub r2_after: u32
+    pub nodes_visited: u32
+}
+
+@derive(Copy)
+pub struct Ppu0021b068StateWrite {
+    pub status: i32
+    pub old_state: u32
+    pub became_two: bool
+}
+
+@inline
+priv fn p068_walk_oob(
+    r29: u8,
+    r31: u8,
+    r2_after: u32,
+    nodes: u32,
+) -> Ppu0021b068Walk {
+    Ppu0021b068Walk {
+        status: PPU_0021B068_OOB,
+        r29,
+        r31,
+        r2_after,
+        nodes_visited: nodes,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Mode selector (prologue branchless arithmetic simplified to its exact
+// result): state 0 -> 3, state 2 -> 0, every other state -> 1; then when
+// flagA != 0 && flagB == 0 the low bit is cleared.
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_0021b068_select_mode(
+    vm: [u8],
+    self_ea: u32,
+) -> Ppu0021b068Mode {
+    let state_ea = self_ea + 0x1A4u32
+    if !in_bounds(vm, state_ea, 4u64) {
+        return Ppu0021b068Mode { status: PPU_0021B068_OOB, mode: 0u32 }
+    }
+    let state = load_be32(vm, state_ea)
+    let mode: u32 = if state == 0u32 {
+        3u32
+    } else if state == 2u32 {
+        0u32
+    } else {
+        1u32
+    }
+
+    let flag_a_ea = self_ea + 0x1ACu32
+    if !in_bounds(vm, flag_a_ea, 1u64) {
+        return Ppu0021b068Mode { status: PPU_0021B068_OOB, mode: 0u32 }
+    }
+    if vm[flag_a_ea.to_u64()] != 0u8 {
+        let flag_b_ea = self_ea + 0x1ADu32
+        if !in_bounds(vm, flag_b_ea, 1u64) {
+            return Ppu0021b068Mode { status: PPU_0021B068_OOB, mode: 0u32 }
+        }
+        if vm[flag_b_ea.to_u64()] == 0u8 {
+            mode = mode & 0xFFFFFFFEu32
+        }
+    }
+    Ppu0021b068Mode { status: PPU_0021B068_OK, mode }
+}
+
+// ----------------------------------------------------------------------------
+// Sentinel-frame push at loc_0021B0E4.
+//   r9 = be32(be32(toc_ea - 0x7C90) - 0x8000)
+//   sp+0x74 = self_ea + 0x170
+//   old = *r9
+//   *r9 = sp + 0x74
+//   sp+0x78 = old
+// Exact store/read ordering is preserved (r9 may alias sp+0x74).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_0021b068_push_frame(
+    mut vm: [u8],
+    self_ea: u32,
+    sp_ea: u32,
+    toc_ea: u32,
+) -> i32 {
+    let toc_slot_ea = toc_ea - 0x7C90u32
+    if !in_bounds(vm, toc_slot_ea, 4u64) {
+        return PPU_0021B068_OOB
+    }
+    let r30 = load_be32(vm, toc_slot_ea)
+    let global_slot_ea = r30 - 0x8000u32
+    if !in_bounds(vm, global_slot_ea, 4u64) {
+        return PPU_0021B068_OOB
+    }
+    let r9 = load_be32(vm, global_slot_ea)
+
+    let sp74 = sp_ea + 0x74u32
+    let sp78 = sp_ea + 0x78u32
+    if !in_bounds(vm, sp74, 4u64) || !in_bounds(vm, sp78, 4u64) {
+        return PPU_0021B068_OOB
+    }
+    if !in_bounds(vm, r9, 4u64) {
+        return PPU_0021B068_OOB
+    }
+
+    let frame_ea = self_ea + 0x170u32
+    store_be32(mut vm, sp74, frame_ea)
+    let old_head = load_be32(vm, r9)
+    store_be32(mut vm, r9, sp74)
+    store_be32(mut vm, sp78, old_head)
+    PPU_0021B068_OK
+}
+
+// ----------------------------------------------------------------------------
+// Node-list traversal (loc_0021B108 .. loc_0021B1AC).
+//
+// Loop invariant (exactly as lifted):
+//   link = be32(sp + 0x74)
+//   node = be32(link)
+//   sp + 0x74 = node + 0x68        (stored even when node == 0)
+//   if node == 0: stop
+//   read object/vtable/method/callee-TOC, save r2 at sp+0x28, invoke callback
+//   update sticky r29/r31 from bytes at sp+0x70 and sp+0x71.
+//
+// `r29` captures the first non-zero output byte 0.  `r31` captures the first
+// non-zero (out0 != 0 ? 1 : out1) value while it is still zero.  Both are
+// sticky once non-zero.  `r2_after` is toc_ea when no node was visited, else
+// the lifted 0x0078BFC0 reload performed after every virtual call.
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_0021b068_walk_nodes(
+    mut vm: [u8],
+    mode: u32,
+    sp_ea: u32,
+    toc_ea: u32,
+    node_cb: fn(mut [u8], u32, u32, u32, u32, u32, u32),
+) -> Ppu0021b068Walk {
+    let sp28 = sp_ea + 0x28u32
+    let sp70 = sp_ea + 0x70u32
+    let sp71 = sp_ea + 0x71u32
+    let sp74 = sp_ea + 0x74u32
+
+    let r29: u8 = 0u8
+    let r31: u8 = 0u8
+    let r2_save: u32 = toc_ea
+    let nodes: u32 = 0u32
+
+    let running = true
+    while running {
+        if !in_bounds(vm, sp74, 4u64) {
+            return p068_walk_oob(r29, r31, r2_save, nodes)
+        }
+        let link_ea = load_be32(vm, sp74)
+        if !in_bounds(vm, link_ea, 4u64) {
+            return p068_walk_oob(r29, r31, r2_save, nodes)
+        }
+        let node = load_be32(vm, link_ea)
+        let next_link_ea = node + 0x68u32
+        store_be32(mut vm, sp74, next_link_ea)
+        if node == 0u32 {
+            running = false
+            continue
+        }
+
+        if !in_bounds(vm, sp70, 1u64)
+            || !in_bounds(vm, sp71, 1u64)
+            || !in_bounds(vm, sp28, 8u64) {
+            return p068_walk_oob(r29, r31, r2_save, nodes)
+        }
+
+        // loc_0021B134 dispatch header reads.
+        if !in_bounds(vm, node, 4u64) {
+            return p068_walk_oob(r29, r31, r2_save, nodes)
+        }
+        let obj_ea = load_be32(vm, node)
+        let vt_slot_ea = obj_ea + 0x14u32
+        if !in_bounds(vm, vt_slot_ea, 4u64) {
+            return p068_walk_oob(r29, r31, r2_save, nodes)
+        }
+        let vt_ea = load_be32(vm, vt_slot_ea)
+        if !in_bounds(vm, vt_ea, 4u64) {
+            return p068_walk_oob(r29, r31, r2_save, nodes)
+        }
+        let fn_ea = load_be32(vm, vt_ea)
+        let callee_toc_ea = vt_ea + 4u32
+        if !in_bounds(vm, callee_toc_ea, 4u64) {
+            return p068_walk_oob(r29, r31, r2_save, nodes)
+        }
+        std.bytes.store_u64_be_slice(mut vm, sp28.to_u64(), r2_save.to_u64())
+        let callee_toc = load_be32(vm, callee_toc_ea)
+
+        node_cb(mut vm, node, mode, sp70, sp71, fn_ea, callee_toc)
+        r2_save = 0x0078BFC0u32
+
+        let out0 = vm[sp70.to_u64()]
+        let out1 = vm[sp71.to_u64()]
+        if r31 == 0u8 {
+            if out0 != 0u8 {
+                r31 = 1u8
+            } else {
+                r31 = out1
+            }
+        }
+        if r29 == 0u8 {
+            r29 = out0
+        }
+        nodes += 1u32
+    }
+
+    Ppu0021b068Walk {
+        status: PPU_0021B068_OK,
+        r29,
+        r31,
+        r2_after: r2_save,
+        nodes_visited: nodes,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Post-cleanup state write (loc_0021B1AC .. loc_0021B22C):
+//   old = be32(self + 0x1A4)
+//   be8(self + 0x1B0) = r29
+//   if old == 1: be32(self + 0x1A4) = 2
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_0021b068_write_state(
+    mut vm: [u8],
+    self_ea: u32,
+    r29: u8,
+) -> Ppu0021b068StateWrite {
+    let state_ea = self_ea + 0x1A4u32
+    let out_ea = self_ea + 0x1B0u32
+    if !in_bounds(vm, state_ea, 4u64) || !in_bounds(vm, out_ea, 1u64) {
+        return Ppu0021b068StateWrite {
+            status: PPU_0021B068_OOB,
+            old_state: 0u32,
+            became_two: false,
+        }
+    }
+    let old_state = load_be32(vm, state_ea)
+    vm[out_ea.to_u64()] = r29
+    let became_two = old_state == 1u32
+    if became_two {
+        store_be32(mut vm, state_ea, 2u32)
+    }
+    Ppu0021b068StateWrite {
+        status: PPU_0021B068_OK,
+        old_state,
+        became_two,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Final head check (loc_0021B1D4):
+//   returns 1 if be32(self + 0x170) == 0 (caller must call func_0021AFC8),
+//   0 if non-zero, -1 on out-of-bounds.
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_0021b068_head_is_empty(vm: [u8], self_ea: u32) -> i32 {
+    let head_ea = self_ea + 0x170u32
+    if !in_bounds(vm, head_ea, 4u64) {
+        return -1i32
+    }
+    if load_be32(vm, head_ea) == 0u32 {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+// ============================================================================
+// 2. func_0021FB90 -- SIMD vector compare / indirect-call wrapper
+//
+// Guest layout (all 32-bit words are big-endian):
+//   obj_ea + 0x00 : u32 object pointer (used to reach the virtual call)
+//   obj_ea + 0x20 : aligned-down 16-byte scratch vector v31 slot
+//   obj_ea + 0x30 : u32 probe value (also read after the indirect call)
+//   obj_ea + 0x34 : u32 argument passed to func_0021E880
+//   obj_ea + 0x65 : u8  byte tested when r22 & 0xFF != 0
+//   obj2 + 0x24   : u32 vtable pointer; vtable[0] = call address,
+//                   vtable[4] = callee TOC
+//   r28_ea + 0x18 : i32 signed condition for func_0018A058
+//   r28_ea + 0x28 : three BE f32 inputs (also overwritten with v31 lanes 0..2
+//                   on the not-all-greater path)
+//   r28_ea + 0xB0 : u32 flag word, low nibble checked against 1
+//   toc_r2 - 0x7C90 -> r30; r30 - 0x7EC8 -> 16-byte constant vector pointer;
+//   r30 - 0x7EC4 -> argument for func_0018A058.
+//
+// Stack frame scratch used by the lifted body (caller supplies sp_ea, the
+// post-prologue r1 = r1_0 - 0x160):
+//   sp + 0x028 : u64 saved r2 before the indirect call
+//   sp + 0x0B0 : r3 argument for func_0021E880
+//   sp + 0x0E0 : aligned-down 16-byte vector output read after func_0021E880
+//
+// Host calls left caller-side:
+//   - func_0021F4B8(r3=obj_ea) when (flags & 1) != 0; its r3 return becomes
+//     r22 (otherwise r22 == 0).
+//   - func_0021E880(r3=sp+0xB0, r4=e880_arg) when probe != 0.
+//   - indirect call through vtable[0] with r3=obj_ea; its r3 return is r26.
+//   - func_002881D0(r3=r28_ea) when need_call_2881d0 is set.
+//   - func_0018A058(r3=call18_r3, r4=call18_r4) when need_call_18a058 is set.
+//   - func_0021AE98(r3=obj_ea) when need_call_21ae98 is set.
+// ============================================================================
+
+@derive(Copy)
+pub struct Ppu0021fb90Entry {
+    pub status: i32
+    pub toc_global: u32
+    pub need_call_f4b8: bool
+}
+
+@derive(Copy)
+pub struct Ppu0021fb90Probe {
+    pub status: i32
+    pub probe: u32
+    pub r28_ea: u32
+    pub path_fc08: bool
+    pub e880_arg: u32
+    pub e880_out_ea: u32
+    pub e880_vec_src_ea: u32
+}
+
+@derive(Copy)
+pub struct Ppu0021fb90Dispatch {
+    pub status: i32
+    pub obj2_ea: u32
+    pub vt_ea: u32
+    pub fn_ea: u32
+    pub callee_toc: u32
+    pub aligned_v31_ea: u32
+}
+
+@derive(Copy)
+pub struct Ppu0021fb90AfterIndirect {
+    pub status: i32
+    pub r28_ea: u32
+    pub v31: ps3_core.U128
+    pub flag_old: u32
+    pub need_call_2881d0: bool
+}
+
+@derive(Copy)
+pub struct Ppu0021fb90Compare {
+    pub status: i32
+    pub vr12: ps3_core.U128
+    pub c6: u32
+    pub all_gt: bool
+    pub max_f32_bits: u32
+    pub need_call_18a058: bool
+    pub call18_r3: u32
+    pub call18_r4: u32
+}
+
+@derive(Copy)
+pub struct Ppu0021fb90Tail {
+    pub status: i32
+    pub out_a: u8
+    pub out_b: u8
+    pub need_call_21ae98: bool
+}
+
+@inline
+priv fn p90_entry_oob() -> Ppu0021fb90Entry {
+    Ppu0021fb90Entry {
+        status: PPU_0021FB90_OOB,
+        toc_global: 0u32,
+        need_call_f4b8: false,
+    }
+}
+
+@inline
+priv fn p90_probe_oob() -> Ppu0021fb90Probe {
+    Ppu0021fb90Probe {
+        status: PPU_0021FB90_OOB,
+        probe: 0u32,
+        r28_ea: 0u32,
+        path_fc08: false,
+        e880_arg: 0u32,
+        e880_out_ea: 0u32,
+        e880_vec_src_ea: 0u32,
+    }
+}
+
+@inline
+priv fn p90_dispatch_oob() -> Ppu0021fb90Dispatch {
+    Ppu0021fb90Dispatch {
+        status: PPU_0021FB90_OOB,
+        obj2_ea: 0u32,
+        vt_ea: 0u32,
+        fn_ea: 0u32,
+        callee_toc: 0u32,
+        aligned_v31_ea: 0u32,
+    }
+}
+
+@inline
+priv fn p90_after_oob() -> Ppu0021fb90AfterIndirect {
+    Ppu0021fb90AfterIndirect {
+        status: PPU_0021FB90_OOB,
+        r28_ea: 0u32,
+        v31: ps3_core.U128.zero(),
+        flag_old: 0u32,
+        need_call_2881d0: false,
+    }
+}
+
+@inline
+priv fn p90_compare_oob() -> Ppu0021fb90Compare {
+    Ppu0021fb90Compare {
+        status: PPU_0021FB90_OOB,
+        vr12: ps3_core.U128.zero(),
+        c6: 0u32,
+        all_gt: false,
+        max_f32_bits: 0u32,
+        need_call_18a058: false,
+        call18_r3: 0u32,
+        call18_r4: 0u32,
+    }
+}
+
+@inline
+priv fn p90_tail_oob() -> Ppu0021fb90Tail {
+    Ppu0021fb90Tail {
+        status: PPU_0021FB90_OOB,
+        out_a: 0u8,
+        out_b: 0u8,
+        need_call_21ae98: false,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Exact pnh_0021fb90_f2d2f: float -> double -> float round trip.  Finite,
+// infinite, and zero values are unchanged; NaNs are quieted with the same
+// payload and sign.
+// ----------------------------------------------------------------------------
+
+pub fn native_ppu_0021fb90_f2d2f(x: f32) -> f32 {
+    let bits = std.f32.to_bits(x)
+    let exp = bits & 0x7F800000u32
+    let frac = bits & 0x007FFFFFu32
+    if exp == 0x7F800000u32 && frac != 0u32 {
+        std.f32.from_bits(bits | 0x00400000u32)
+    } else {
+        x
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Exact vmaxfp lane semantics used by the lifted scalar template and by
+// pnh_vmax_f4: NaN a wins over NaN b (both quieted), ordered max otherwise,
+// with signbit(a) resolving equal values (so vmax(+0,-0)=+0, vmax(-0,+0)=+0,
+// vmax(-0,-0)=-0).
+// ----------------------------------------------------------------------------
+
+pub fn native_ppu_0021fb90_vmax(a: f32, b: f32) -> f32 {
+    let ab = std.f32.to_bits(a)
+    let bb = std.f32.to_bits(b)
+    let a_nan = (ab & 0x7FFFFFFFu32) > 0x7F800000u32
+    let b_nan = (bb & 0x7FFFFFFFu32) > 0x7F800000u32
+    if a_nan {
+        return std.f32.from_bits(ab | 0x00400000u32)
+    }
+    if b_nan {
+        return std.f32.from_bits(bb | 0x00400000u32)
+    }
+    if a > b {
+        return a
+    }
+    if b > a {
+        return b
+    }
+    if (ab & 0x80000000u32) != 0u32 {
+        b
+    } else {
+        a
+    }
+}
+
+@inline
+priv fn clear_sign_f32(x: f32) -> f32 {
+    std.f32.from_bits(std.f32.to_bits(x) & 0x7FFFFFFFu32)
+}
+
+// ----------------------------------------------------------------------------
+// Entry read: r30 = be32(toc_r2 - 0x7C90), flags bit 0 selects the optional
+// func_0021F4B8 call.
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_0021fb90_entry(
+    vm: [u8],
+    toc_r2: u64,
+    flags: u32,
+) -> Ppu0021fb90Entry {
+    let toc_slot_ea = toc_r2.to_u32() - 0x7C90u32
+    if !in_bounds(vm, toc_slot_ea, 4u64) {
+        return p90_entry_oob()
+    }
+    let toc_global = load_be32(vm, toc_slot_ea)
+    Ppu0021fb90Entry {
+        status: PPU_0021FB90_OK,
+        toc_global,
+        need_call_f4b8: (flags & 1u32) != 0u32,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Probe read after the optional func_0021F4B8 call:
+//   r28_ea = obj_ea + 0x30
+//   probe  = be32(r28_ea)
+//   if probe != 0: e880_arg = be32(obj_ea + 0x34) (FC08 path)
+//   else: FD98 path skips func_0021E880 and the SIMD compare entirely.
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_0021fb90_probe(
+    vm: [u8],
+    obj_ea: u32,
+    sp_ea: u32,
+) -> Ppu0021fb90Probe {
+    let probe_ea = obj_ea + 0x30u32
+    if !in_bounds(vm, probe_ea, 4u64) {
+        return p90_probe_oob()
+    }
+    let probe = load_be32(vm, probe_ea)
+    let path_fc08 = probe != 0u32
+    let e880_arg = 0u32
+    if path_fc08 {
+        let arg_ea = obj_ea + 0x34u32
+        if !in_bounds(vm, arg_ea, 4u64) {
+            return p90_probe_oob()
+        }
+        e880_arg = load_be32(vm, arg_ea)
+    }
+    Ppu0021fb90Probe {
+        status: PPU_0021FB90_OK,
+        probe,
+        r28_ea: probe_ea,
+        path_fc08,
+        e880_arg,
+        e880_out_ea: sp_ea + 0xB0u32,
+        e880_vec_src_ea: (sp_ea + 0xE0u32) & 0xFFFFFFF0u32,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Indirect-call dispatch header (both FD98 and FC08 paths):
+//   obj2 = be32(obj_ea); vt = be32(obj2 + 0x24); fn = be32(vt);
+//   save r2 (64-bit BE) at sp + 0x28; callee_toc = be32(vt + 4).
+// On the FC08 path (store_v0 == true), the 16-byte vector at vec_src_ea is
+// copied to (obj_ea + 0x20) & ~0xF before reading fn/callee_toc, matching
+// ppu_stvx16's alignment mask and the lifted read order.
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_0021fb90_dispatch_indirect(
+    mut vm: [u8],
+    sp_ea: u32,
+    obj_ea: u32,
+    r2_to_save: u64,
+    store_v0: bool,
+    vec_src_ea: u32,
+) -> Ppu0021fb90Dispatch {
+    let aligned_v31_ea = (obj_ea + 0x20u32) & 0xFFFFFFF0u32
+    let sp28 = sp_ea + 0x28u32
+
+    if !in_bounds(vm, obj_ea, 4u64) {
+        return p90_dispatch_oob()
+    }
+    let obj2_ea = load_be32(vm, obj_ea)
+    let vt_slot_ea = obj2_ea + 0x24u32
+    if !in_bounds(vm, vt_slot_ea, 4u64) {
+        return p90_dispatch_oob()
+    }
+    let vt_ea = load_be32(vm, vt_slot_ea)
+    let vt_toc_ea = vt_ea + 4u32
+    if !in_bounds(vm, sp28, 8u64)
+        || !in_bounds(vm, vt_ea, 4u64)
+        || !in_bounds(vm, vt_toc_ea, 4u64) {
+        return p90_dispatch_oob()
+    }
+    if store_v0 {
+        if !in_bounds(vm, vec_src_ea, 16u64)
+            || !in_bounds(vm, aligned_v31_ea, 16u64) {
+            return p90_dispatch_oob()
+        }
+    }
+
+    if store_v0 {
+        let chunk = std.simd.u8x16.load(vm, vec_src_ea.to_u64())
+        std.simd.u8x16.store(chunk, mut vm, aligned_v31_ea.to_u64())
+    }
+    let fn_ea = load_be32(vm, vt_ea)
+    std.bytes.store_u64_be_slice(mut vm, sp28.to_u64(), r2_to_save)
+    let callee_toc = load_be32(vm, vt_toc_ea)
+
+    Ppu0021fb90Dispatch {
+        status: PPU_0021FB90_OK,
+        obj2_ea,
+        vt_ea,
+        fn_ea,
+        callee_toc,
+        aligned_v31_ea,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Post-indirect-call FC08 preparation:
+//   v31 = 16 raw bytes at aligned_v31_ea (loaded before the flag call)
+//   r28 = be32(obj_ea + 0x30)
+//   flag = be32(r28 + 0xB0)
+//   if (flag & 0xF) != 1:
+//       be32(r28 + 0xB0) = (flag & ~0xF) | 1; need_call_2881d0 = true
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_0021fb90_after_indirect_fc08(
+    mut vm: [u8],
+    obj_ea: u32,
+    aligned_v31_ea: u32,
+) -> Ppu0021fb90AfterIndirect {
+    let probe_ea = obj_ea + 0x30u32
+    if !in_bounds(vm, probe_ea, 4u64) || !in_bounds(vm, aligned_v31_ea, 16u64) {
+        return p90_after_oob()
+    }
+    let v31 = load_be_u128(vm, aligned_v31_ea)
+    let r28_ea = load_be32(vm, probe_ea)
+    let flag_ea = r28_ea + 0xB0u32
+    if !in_bounds(vm, flag_ea, 4u64) {
+        return p90_after_oob()
+    }
+    let flag_old = load_be32(vm, flag_ea)
+    let need_call = (flag_old & 0xFu32) != 1u32
+    if need_call {
+        let flag_new = (flag_old & 0xFFFFFFF0u32) | 1u32
+        store_be32(mut vm, flag_ea, flag_new)
+    }
+    Ppu0021fb90AfterIndirect {
+        status: PPU_0021FB90_OK,
+        r28_ea,
+        v31,
+        flag_old,
+        need_call_2881d0: need_call,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// FC80 SIMD compare/reduction and FDC8 update.
+//
+// 1. const = be32(be32(toc_global - 0x7EC8) & ~0xF) loaded as BE f32 lane 0.
+// 2. Load the three object floats at r28+0x28, +0x2C, +0x30:
+//      lane0 = f0
+//      lane1 = f2d2f(f1)
+//      lane2 = f2d2f(f2)
+//      lane3 = f2d2f(f2) (computed in the lifted vector but unused below)
+// 3. lane-wise (lane - v31_lane), then clear the sign bit of each lane.
+// 4. m = vmax(vmax(lane0, lane1), lane2) with exact vmaxfp semantics.
+// 5. Compare (const > m) in all 4 splatted lanes -> vr12 mask (0xFFFFFFFF or
+//    0 per lane), c6 = (t == 4 ? 8 : 0) | (t == 0 ? 2 : 0).
+// 6. If not all-greater (c6 lacks 8):
+//      write v31 lanes 0..2 to r28+0x28, +0x2C, +0x30
+//      r9 = be32(r28+0x18); if signed r9 > 0:
+//          need_call_18a058 = true
+//          call18_r3 = be32(toc_global - 0x7EC4)
+//          call18_r4 = r28 + 0x14
+//
+// The lifted transient stack splats (sp+0xA0.., sp+0x70/80/90) are represented
+// by direct local lane values; every guest-object/global read and write is
+// reproduced bit-exactly.
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_0021fb90_compare_update(
+    mut vm: [u8],
+    r28_ea: u32,
+    toc_global: u32,
+    v31: ps3_core.U128,
+) -> Ppu0021fb90Compare {
+    let const_slot_ea = toc_global - 0x7EC8u32
+    if !in_bounds(vm, const_slot_ea, 4u64) {
+        return p90_compare_oob()
+    }
+    let const_ptr = load_be32(vm, const_slot_ea)
+    let const_vec_ea = const_ptr & 0xFFFFFFF0u32
+    if !in_bounds(vm, const_vec_ea, 16u64) {
+        return p90_compare_oob()
+    }
+
+    let r11 = r28_ea + 0x28u32
+    let lane0_ea = r11
+    let lane1_ea = r11 + 4u32
+    let lane2_ea = r11 + 8u32
+    if !in_bounds(vm, lane0_ea, 4u64)
+        || !in_bounds(vm, lane1_ea, 4u64)
+        || !in_bounds(vm, lane2_ea, 4u64) {
+        return p90_compare_oob()
+    }
+
+    let const_bits = load_be32(vm, const_vec_ea)
+    let ff0 = std.f32.from_bits(load_be32(vm, lane0_ea))
+    let f13 = std.f32.from_bits(load_be32(vm, lane1_ea))
+    let f12 = std.f32.from_bits(load_be32(vm, lane2_ea))
+    let f13_q = native_ppu_0021fb90_f2d2f(f13)
+    let f12_q = native_ppu_0021fb90_f2d2f(f12)
+
+    // Portable 4-lane subtraction, then clear each lane's sign bit.
+    let v0 = std.simd.f32x4.from_array([ff0, f13_q, f12_q, f12_q])
+    let v31v = std.simd.f32x4.from_array([
+        std.f32.from_bits(v31.w0),
+        std.f32.from_bits(v31.w1),
+        std.f32.from_bits(v31.w2),
+        std.f32.from_bits(v31.w3),
+    ])
+    let diff_a = std.simd.f32x4.to_array(std.simd.f32x4.sub(v0, v31v))
+    let d0 = clear_sign_f32(diff_a[0])
+    let d1 = clear_sign_f32(diff_a[1])
+    let d2 = clear_sign_f32(diff_a[2])
+    let m = native_ppu_0021fb90_vmax(
+        native_ppu_0021fb90_vmax(d0, d1),
+        d2,
+    )
+    let const_f = std.f32.from_bits(const_bits)
+    let gt = const_f > m
+    let t: u32 = if gt { 4u32 } else { 0u32 }
+    let mask_word: u32 = if gt { 0xFFFFFFFFu32 } else { 0u32 }
+    let vr12 = ps3_core.U128 {
+        w0: mask_word,
+        w1: mask_word,
+        w2: mask_word,
+        w3: mask_word,
+    }
+    let c6: u32 = if t == 4u32 {
+        8u32
+    } else if t == 0u32 {
+        2u32
+    } else {
+        0u32
+    }
+    let all_gt = t == 4u32
+    let need_call = false
+    let call_r3 = 0u32
+    let call_r4 = 0u32
+
+    if !all_gt {
+        let cond_ea = r28_ea + 0x18u32
+        let toc_arg_ea = toc_global - 0x7EC4u32
+        if !in_bounds(vm, cond_ea, 4u64) || !in_bounds(vm, toc_arg_ea, 4u64) {
+            return p90_compare_oob()
+        }
+        store_be32(mut vm, lane0_ea, v31.w0)
+        store_be32(mut vm, lane1_ea, v31.w1)
+        store_be32(mut vm, lane2_ea, v31.w2)
+        let r9 = load_be32(vm, cond_ea).to_i32()
+        if r9 > 0i32 {
+            need_call = true
+            call_r3 = load_be32(vm, toc_arg_ea)
+            call_r4 = r28_ea + 0x14u32
+        }
+    }
+
+    Ppu0021fb90Compare {
+        status: PPU_0021FB90_OK,
+        vr12,
+        c6,
+        all_gt,
+        max_f32_bits: std.f32.to_bits(m),
+        need_call_18a058: need_call,
+        call18_r3: call_r3,
+        call18_r4: call_r4,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// FCE4 tail decision:
+//   out_a = (u8)r26
+//   if (r22 & 0xFF) != 0:
+//       out_b = (be8(obj_ea + 0x65) == 0) ? 1 : 0
+//       need_call_21ae98 = false
+//   else:
+//       out_b = 0
+//       need_call_21ae98 = ((r26 & 0xFF) == 0) && ((flags & 2) != 0)
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_0021fb90_tail_decide(
+    vm: [u8],
+    obj_ea: u32,
+    flags: u32,
+    r22: u32,
+    r26: u32,
+) -> Ppu0021fb90Tail {
+    let out_a = (r26 & 0xFFu32).to_u8()
+    let r22_low = r22 & 0xFFu32
+    let r26_low = r26 & 0xFFu32
+    let out_b = 0u8
+    let need_call = false
+    if r22_low != 0u32 {
+        let byte_ea = obj_ea + 0x65u32
+        if !in_bounds(vm, byte_ea, 1u64) {
+            return p90_tail_oob()
+        }
+        if vm[byte_ea.to_u64()] == 0u8 {
+            out_b = 1u8
+        }
+    } else if r26_low == 0u32 && (flags & 2u32) != 0u32 {
+        need_call = true
+    }
+    Ppu0021fb90Tail {
+        status: PPU_0021FB90_OK,
+        out_a,
+        out_b,
+        need_call_21ae98: need_call,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Final output byte stores (FCFC/FD04): out_a at r24, then out_b at r23.
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_0021fb90_write_outputs(
+    mut vm: [u8],
+    out_a_ea: u32,
+    out_b_ea: u32,
+    out_a: u8,
+    out_b: u8,
+) -> i32 {
+    if !in_bounds(vm, out_a_ea, 1u64) || !in_bounds(vm, out_b_ea, 1u64) {
+        return PPU_0021FB90_OOB
+    }
+    vm[out_a_ea.to_u64()] = out_a
+    vm[out_b_ea.to_u64()] = out_b
+    PPU_0021FB90_OK
+}

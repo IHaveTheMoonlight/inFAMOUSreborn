@@ -1,0 +1,207 @@
+// Kernels: PS3 RSX cellGcm Tile (15 slots) & ZCull (8 slots) region lookup,
+// tiled pitch alignment and surface byte-size computation.
+// Reference: blood/ps3_rsx_core/gcm_sys.blood#lookup_tiled_pitch
+//            cellGcmSetTileInfo / cellGcmSetZcullInfo register tables.
+// Test: blood/ps3_rsx_core/gcm_tile_zcull_fast_tests.blood
+namespace ps3_rsx_core
+
+// ============================================================================
+// Portable PS3 RSX cellGcm Tile/ZCull kernels (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation kernels built from portable scalar
+// operations over plain slices. No architecture-, SIMD- or GPU-vendor-specific
+// code is used; every kernel validates slice bounds before touching memory.
+//
+// Register table layouts:
+//   - Tile table:  15 slots x 6 u32 words = 90 u32 words
+//                  [valid, offset, size, pitch, comp, bank]
+//   - ZCull table:  8 slots x 6 u32 words = 48 u32 words
+//                  [valid, offset, width, height, zformat, aaformat]
+// ============================================================================
+
+priv const GCM_TZC_TILE_SLOTS: u64 = 15u64
+priv const GCM_TZC_TILE_STRIDE: u64 = 6u64
+priv const GCM_TZC_TILE_WORDS: u64 = 90u64
+priv const GCM_TZC_ZCULL_SLOTS: u64 = 8u64
+priv const GCM_TZC_ZCULL_STRIDE: u64 = 6u64
+priv const GCM_TZC_ZCULL_WORDS: u64 = 48u64
+priv const GCM_TZC_TILED_MAX_PITCH: u32 = 0x10000u32
+priv const GCM_TZC_ALIGN64_MASK_U64: u64 = 0xFFFFFFFFFFFFFFC0u64
+priv const GCM_TZC_ALIGN64K_MASK_U64: u64 = 0xFFFFFFFFFFFF0000u64
+
+// ----------------------------------------------------------------------------
+// 1. Tile region lookup
+//
+// Scans the 15 tile slots in order. A slot matches when it is valid, has a
+// non-zero size, and `offset <= vram_offset < offset + size` (evaluated in
+// 64-bit arithmetic to avoid 32-bit overflow). On a hit, writes
+// `[slot_idx, pitch, comp, bank]` to `out_info4[0..4]` and returns the slot
+// index (0..14). Returns -2 when no tile region covers `vram_offset`, and -1
+// without writing outputs when either slice is too short.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_tile_find_region(
+    tile_table90: [u32],
+    vram_offset: u32,
+    mut out_info4: [u32],
+) -> i32 {
+    if tile_table90.len() < GCM_TZC_TILE_WORDS || out_info4.len() < 4u64 {
+        return -1i32
+    }
+
+    let off = vram_offset.to_u64()
+    let slot: u64 = 0u64
+    while slot < GCM_TZC_TILE_SLOTS {
+        let base = slot * GCM_TZC_TILE_STRIDE
+        if tile_table90[base] != 0u32 {
+            let start = tile_table90[base + 1u64].to_u64()
+            let size = tile_table90[base + 2u64].to_u64()
+            if size > 0u64 && off >= start && off - start < size {
+                out_info4[0u64] = slot.to_u32()
+                out_info4[1u64] = tile_table90[base + 3u64]
+                out_info4[2u64] = tile_table90[base + 4u64]
+                out_info4[3u64] = tile_table90[base + 5u64]
+                return slot.to_i32()
+            }
+        }
+        slot += 1u64
+    }
+    -2i32
+}
+
+// ----------------------------------------------------------------------------
+// 2. ZCull region lookup
+//
+// Scans the 8 ZCull slots in order. A slot matches when it is valid, has
+// non-zero width and height, and its offset equals `vram_offset` exactly. On a
+// hit, writes `[slot_idx, width, height, zformat | (aaformat << 16)]` to
+// `out_info4[0..4]` and returns the slot index (0..7). Returns -2 when no slot
+// matches, and -1 without writing outputs when either slice is too short.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_zcull_find_region(
+    zcull_table48: [u32],
+    vram_offset: u32,
+    mut out_info4: [u32],
+) -> i32 {
+    if zcull_table48.len() < GCM_TZC_ZCULL_WORDS || out_info4.len() < 4u64 {
+        return -1i32
+    }
+
+    let slot: u64 = 0u64
+    while slot < GCM_TZC_ZCULL_SLOTS {
+        let base = slot * GCM_TZC_ZCULL_STRIDE
+        let width = zcull_table48[base + 2u64]
+        let height = zcull_table48[base + 3u64]
+        if zcull_table48[base] != 0u32
+            && width > 0u32
+            && height > 0u32
+            && zcull_table48[base + 1u64] == vram_offset
+        {
+            let zformat = zcull_table48[base + 4u64]
+            let aaformat = zcull_table48[base + 5u64]
+            out_info4[0u64] = slot.to_u32()
+            out_info4[1u64] = width
+            out_info4[2u64] = height
+            out_info4[3u64] = zformat | (aaformat << 16u32)
+            return slot.to_i32()
+        }
+        slot += 1u64
+    }
+    -2i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Align a raw pitch to the next valid RSX tiled pitch
+//
+// Uses the exact `cellGcmSetTileInfo` valid tiled pitch table. Returns the
+// smallest valid tiled pitch `>= raw_pitch`, or -1 when `raw_pitch` is zero or
+// exceeds the largest valid tiled pitch (0x10000).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_gcm_align_tiled_pitch(raw_pitch: u32) -> i32 {
+    if raw_pitch == 0u32 || raw_pitch > GCM_TZC_TILED_MAX_PITCH {
+        return -1i32
+    }
+
+    let pitches: [u32; 32] = [
+        0x0200u32, 0x0300u32, 0x0400u32, 0x0500u32,
+        0x0600u32, 0x0700u32, 0x0800u32, 0x0A00u32,
+        0x0C00u32, 0x0D00u32, 0x0E00u32, 0x1000u32,
+        0x1400u32, 0x1800u32, 0x1A00u32, 0x1C00u32,
+        0x2000u32, 0x2800u32, 0x3000u32, 0x3400u32,
+        0x3800u32, 0x4000u32, 0x5000u32, 0x6000u32,
+        0x6800u32, 0x7000u32, 0x8000u32, 0xA000u32,
+        0xC000u32, 0xD000u32, 0xE000u32, 0x10000u32,
+    ]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if pitches[i] >= raw_pitch {
+            return pitches[i].to_i32()
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+// ----------------------------------------------------------------------------
+// 4. Compute surface pitch and total byte size
+//
+// Requires `width >= 1`, `height >= 1`, `bpp` in {1, 2, 4, 8, 16}, and
+// `out_pitch_size2.len() >= 2`. `raw_pitch = width * bpp`.
+//   - Tiled: pitch is aligned to a valid tiled pitch (fails -1 when the raw
+//     pitch exceeds 0x10000), height is rounded up to 64 rows, and the total
+//     size is rounded up to 64 KiB.
+//   - Linear: pitch is rounded up to 64 bytes and size = pitch * height.
+// Writes `[pitch, size]` to `out_pitch_size2[0..2]` and returns 1, or -1
+// without writing outputs on invalid input or short output slice.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_gcm_surface_byte_size(
+    width: u32,
+    height: u32,
+    bpp: u32,
+    tiled: u32,
+    mut out_pitch_size2: [u64],
+) -> i32 {
+    if width == 0u32 || height == 0u32 || out_pitch_size2.len() < 2u64 {
+        return -1i32
+    }
+    if bpp != 1u32 && bpp != 2u32 && bpp != 4u32
+        && bpp != 8u32 && bpp != 16u32
+    {
+        return -1i32
+    }
+
+    let raw_pitch = width.to_u64() * bpp.to_u64()
+    let h = height.to_u64()
+    if tiled != 0u32 {
+        if raw_pitch > GCM_TZC_TILED_MAX_PITCH.to_u64() {
+            return -1i32
+        }
+        let aligned = native_rsx_gcm_align_tiled_pitch(raw_pitch.to_u32())
+        if aligned < 0i32 {
+            return -1i32
+        }
+        let pitch = aligned.to_u32().to_u64()
+        let aligned_h = (h + 63u64) & GCM_TZC_ALIGN64_MASK_U64
+        let size = (pitch * aligned_h + 0xFFFFu64) & GCM_TZC_ALIGN64K_MASK_U64
+        out_pitch_size2[0u64] = pitch
+        out_pitch_size2[1u64] = size
+        return 1i32
+    }
+
+    let pitch = (raw_pitch + 63u64) & GCM_TZC_ALIGN64_MASK_U64
+    let size = pitch * h
+    out_pitch_size2[0u64] = pitch
+    out_pitch_size2[1u64] = size
+    1i32
+}

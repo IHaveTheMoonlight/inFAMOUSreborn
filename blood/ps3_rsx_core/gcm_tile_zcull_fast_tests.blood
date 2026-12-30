@@ -1,0 +1,455 @@
+namespace ps3_rsx_core
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// gcm_tile_zcull_fast.blood
+// ============================================================================
+
+@overflow(wrap)
+priv fn tzc_t_set_tile(
+    mut table: [u32],
+    slot: u32,
+    valid: u32,
+    offset: u32,
+    size: u32,
+    pitch: u32,
+    comp: u32,
+    bank: u32,
+) {
+    let base = slot.to_u64() * 6u64
+    table[base] = valid
+    table[base + 1u64] = offset
+    table[base + 2u64] = size
+    table[base + 3u64] = pitch
+    table[base + 4u64] = comp
+    table[base + 5u64] = bank
+}
+
+@overflow(wrap)
+priv fn tzc_t_set_zcull(
+    mut table: [u32],
+    slot: u32,
+    valid: u32,
+    offset: u32,
+    width: u32,
+    height: u32,
+    zformat: u32,
+    aaformat: u32,
+) {
+    let base = slot.to_u64() * 6u64
+    table[base] = valid
+    table[base + 1u64] = offset
+    table[base + 2u64] = width
+    table[base + 3u64] = height
+    table[base + 4u64] = zformat
+    table[base + 5u64] = aaformat
+}
+
+// ----------------------------------------------------------------------------
+// 1. Tile region lookup
+// ----------------------------------------------------------------------------
+
+test "gcm_tile_zcull tile_find_region hits bounds and skips inactive" {
+    let table: [u32; 90] = [0u32; 90]
+    // Slot 0: inactive, would otherwise cover [0x1000, 0x2000).
+    tzc_t_set_tile(mut table, 0u32, 0u32, 0x1000u32, 0x1000u32, 0x400u32, 1u32, 2u32)
+    // Slot 1: active, [0x2000, 0x3000).
+    tzc_t_set_tile(mut table, 1u32, 1u32, 0x2000u32, 0x1000u32, 0x500u32, 3u32, 4u32)
+    // Slot 2: active but zero size, never matches.
+    tzc_t_set_tile(mut table, 2u32, 1u32, 0x4000u32, 0u32, 0x600u32, 5u32, 6u32)
+    // Slot 3: active, [0x5000, 0x5800).
+    tzc_t_set_tile(mut table, 3u32, 1u32, 0x5000u32, 0x800u32, 0x700u32, 7u32, 8u32)
+    // Slot 4: active, covers the 32-bit wrap boundary.
+    tzc_t_set_tile(mut table, 4u32, 1u32, 0xFFFFFF00u32, 0x200u32, 0x900u32, 9u32, 10u32)
+    // Slot 14: last slot in the table.
+    tzc_t_set_tile(mut table, 14u32, 1u32, 0x8000u32, 0x100u32, 0x200u32, 11u32, 12u32)
+
+    let out: [u32; 4] = [0xDEADBEEFu32; 4]
+
+    // Hit at start of slot 1.
+    assert native_rsx_tile_find_region(table, 0x2000u32, mut out) == 1i32
+    assert out[0u64] == 1u32
+    assert out[1u64] == 0x500u32
+    assert out[2u64] == 3u32
+    assert out[3u64] == 4u32
+
+    // Hit in the middle of slot 1.
+    assert native_rsx_tile_find_region(table, 0x2345u32, mut out) == 1i32
+    assert out[0u64] == 1u32
+    assert out[1u64] == 0x500u32
+    assert out[2u64] == 3u32
+    assert out[3u64] == 4u32
+
+    // Hit at end - 1 of slot 1.
+    assert native_rsx_tile_find_region(table, 0x2FFFu32, mut out) == 1i32
+    assert out[0u64] == 1u32
+
+    // Miss at exact end of slot 1, leaving output untouched.
+    let out_miss: [u32; 4] = [0xCAFEBABEu32; 4]
+    assert native_rsx_tile_find_region(table, 0x3000u32, mut out_miss) == -2i32
+    assert out_miss[0u64] == 0xCAFEBABEu32
+    assert out_miss[1u64] == 0xCAFEBABEu32
+    assert out_miss[2u64] == 0xCAFEBABEu32
+    assert out_miss[3u64] == 0xCAFEBABEu32
+
+    // Inactive slot 0 is skipped even though the offset lies inside it.
+    assert native_rsx_tile_find_region(table, 0x1000u32, mut out_miss) == -2i32
+    assert native_rsx_tile_find_region(table, 0x1FFFu32, mut out_miss) == -2i32
+    assert out_miss[0u64] == 0xCAFEBABEu32
+
+    // Zero-size slot 2 never matches.
+    assert native_rsx_tile_find_region(table, 0x4000u32, mut out_miss) == -2i32
+
+    // Slot 3 hit at end - 1.
+    assert native_rsx_tile_find_region(table, 0x57FFu32, mut out) == 3i32
+    assert out[0u64] == 3u32
+    assert out[1u64] == 0x700u32
+    assert out[2u64] == 7u32
+    assert out[3u64] == 8u32
+    assert native_rsx_tile_find_region(table, 0x5800u32, mut out_miss) == -2i32
+
+    // Slot 4 covers the 32-bit boundary without overflow.
+    assert native_rsx_tile_find_region(table, 0xFFFFFF00u32, mut out) == 4i32
+    assert out[0u64] == 4u32
+    assert out[1u64] == 0x900u32
+    assert out[2u64] == 9u32
+    assert out[3u64] == 10u32
+    assert native_rsx_tile_find_region(table, 0xFFFFFFFFu32, mut out) == 4i32
+    assert native_rsx_tile_find_region(table, 0xFFFFFEFFu32, mut out_miss) == -2i32
+    assert native_rsx_tile_find_region(table, 0u32, mut out_miss) == -2i32
+
+    // Slot 14 (last slot) is reachable.
+    assert native_rsx_tile_find_region(table, 0x80FFu32, mut out) == 14i32
+    assert out[0u64] == 14u32
+    assert out[1u64] == 0x200u32
+    assert out[2u64] == 11u32
+    assert out[3u64] == 12u32
+
+    // First active match wins when slots overlap.
+    let overlap: [u32; 90] = [0u32; 90]
+    tzc_t_set_tile(mut overlap, 0u32, 1u32, 0x1000u32, 0x1000u32, 0x300u32, 1u32, 1u32)
+    tzc_t_set_tile(mut overlap, 1u32, 1u32, 0x1000u32, 0x1000u32, 0x400u32, 2u32, 2u32)
+    assert native_rsx_tile_find_region(overlap, 0x1234u32, mut out) == 0i32
+    assert out[1u64] == 0x300u32
+}
+
+// ----------------------------------------------------------------------------
+// 2. ZCull region lookup
+// ----------------------------------------------------------------------------
+
+test "gcm_tile_zcull zcull_find_region exact match and miss" {
+    let table: [u32; 48] = [0u32; 48]
+    // Slot 0: inactive, exact offset.
+    tzc_t_set_zcull(mut table, 0u32, 0u32, 0x1000u32, 0x400u32, 0x300u32, 0x11u32, 0x22u32)
+    // Slot 1: active but zero width, never matches.
+    tzc_t_set_zcull(mut table, 1u32, 1u32, 0x2000u32, 0u32, 0x300u32, 0x11u32, 0x22u32)
+    // Slot 2: active but zero height, never matches.
+    tzc_t_set_zcull(mut table, 2u32, 1u32, 0x3000u32, 0x400u32, 0u32, 0x11u32, 0x22u32)
+    // Slot 3: active, exact match at 0x4000.
+    tzc_t_set_zcull(mut table, 3u32, 1u32, 0x4000u32, 0x400u32, 0x300u32, 0x12u32, 0x34u32)
+    // Slot 7: last slot, exact match at 0x7000.
+    tzc_t_set_zcull(mut table, 7u32, 1u32, 0x7000u32, 0x800u32, 0x600u32, 0x0Fu32, 0x01u32)
+
+    let out: [u32; 4] = [0xDEADBEEFu32; 4]
+
+    // Exact match on slot 3.
+    assert native_rsx_zcull_find_region(table, 0x4000u32, mut out) == 3i32
+    assert out[0u64] == 3u32
+    assert out[1u64] == 0x400u32
+    assert out[2u64] == 0x300u32
+    assert out[3u64] == 0x00340012u32
+
+    // Exact match on last slot 7.
+    assert native_rsx_zcull_find_region(table, 0x7000u32, mut out) == 7i32
+    assert out[0u64] == 7u32
+    assert out[1u64] == 0x800u32
+    assert out[2u64] == 0x600u32
+    assert out[3u64] == 0x0001000Fu32
+
+    // Misses leave the output untouched.
+    let out_miss: [u32; 4] = [0xCAFEBABEu32; 4]
+    assert native_rsx_zcull_find_region(table, 0x5000u32, mut out_miss) == -2i32
+    assert out_miss[0u64] == 0xCAFEBABEu32
+    assert out_miss[1u64] == 0xCAFEBABEu32
+    assert out_miss[2u64] == 0xCAFEBABEu32
+    assert out_miss[3u64] == 0xCAFEBABEu32
+
+    // Offset must match exactly, not just lie inside a range.
+    assert native_rsx_zcull_find_region(table, 0x4001u32, mut out_miss) == -2i32
+    assert native_rsx_zcull_find_region(table, 0x3FFFu32, mut out_miss) == -2i32
+    assert native_rsx_zcull_find_region(table, 0u32, mut out_miss) == -2i32
+
+    // Inactive and zero-dimension slots are skipped.
+    assert native_rsx_zcull_find_region(table, 0x1000u32, mut out_miss) == -2i32
+    assert native_rsx_zcull_find_region(table, 0x2000u32, mut out_miss) == -2i32
+    assert native_rsx_zcull_find_region(table, 0x3000u32, mut out_miss) == -2i32
+    assert out_miss[0u64] == 0xCAFEBABEu32
+
+    // First active match wins when two slots share an offset.
+    let overlap: [u32; 48] = [0u32; 48]
+    tzc_t_set_zcull(mut overlap, 1u32, 1u32, 0x1000u32, 0x100u32, 0x100u32, 1u32, 2u32)
+    tzc_t_set_zcull(mut overlap, 2u32, 1u32, 0x1000u32, 0x200u32, 0x200u32, 3u32, 4u32)
+    assert native_rsx_zcull_find_region(overlap, 0x1000u32, mut out) == 1i32
+    assert out[1u64] == 0x100u32
+    assert out[3u64] == 0x00020001u32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Tiled pitch alignment
+// ----------------------------------------------------------------------------
+
+test "gcm_tile_zcull align_tiled_pitch boundaries and table" {
+    assert native_rsx_gcm_align_tiled_pitch(0u32) == -1i32
+    assert native_rsx_gcm_align_tiled_pitch(1u32) == 0x200i32
+    assert native_rsx_gcm_align_tiled_pitch(0x1FFu32) == 0x200i32
+    assert native_rsx_gcm_align_tiled_pitch(0x200u32) == 0x200i32
+    assert native_rsx_gcm_align_tiled_pitch(0x201u32) == 0x300i32
+    assert native_rsx_gcm_align_tiled_pitch(0x300u32) == 0x300i32
+    assert native_rsx_gcm_align_tiled_pitch(0x301u32) == 0x400i32
+    assert native_rsx_gcm_align_tiled_pitch(0x800u32) == 0x800i32
+    assert native_rsx_gcm_align_tiled_pitch(0x801u32) == 0xA00i32
+    assert native_rsx_gcm_align_tiled_pitch(0x1400u32) == 0x1400i32
+    assert native_rsx_gcm_align_tiled_pitch(0x1401u32) == 0x1800i32
+    assert native_rsx_gcm_align_tiled_pitch(0x10000u32) == 0x10000i32
+    assert native_rsx_gcm_align_tiled_pitch(0x10001u32) == -1i32
+    assert native_rsx_gcm_align_tiled_pitch(0xFFFFFFFFu32) == -1i32
+
+    // Every table entry aligns to itself, and one past it moves to the next.
+    let pitches: [u32; 32] = [
+        0x0200u32, 0x0300u32, 0x0400u32, 0x0500u32,
+        0x0600u32, 0x0700u32, 0x0800u32, 0x0A00u32,
+        0x0C00u32, 0x0D00u32, 0x0E00u32, 0x1000u32,
+        0x1400u32, 0x1800u32, 0x1A00u32, 0x1C00u32,
+        0x2000u32, 0x2800u32, 0x3000u32, 0x3400u32,
+        0x3800u32, 0x4000u32, 0x5000u32, 0x6000u32,
+        0x6800u32, 0x7000u32, 0x8000u32, 0xA000u32,
+        0xC000u32, 0xD000u32, 0xE000u32, 0x10000u32,
+    ]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        assert native_rsx_gcm_align_tiled_pitch(pitches[i]) == pitches[i].to_i32()
+        if i > 0u64 {
+            let prev = pitches[i - 1u64]
+            assert native_rsx_gcm_align_tiled_pitch(prev) == prev.to_i32()
+            assert native_rsx_gcm_align_tiled_pitch(prev + 1u32) == pitches[i].to_i32()
+        }
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 4. Surface pitch and byte size
+// ----------------------------------------------------------------------------
+
+test "gcm_tile_zcull surface_byte_size 1280x720 RGBA8 linear and tiled" {
+    let out_linear: [u64; 2] = [0xDEADBEEFDEADBEEFu64; 2]
+    assert native_rsx_gcm_surface_byte_size(1280u32, 720u32, 4u32, 0u32, mut out_linear) == 1i32
+    assert out_linear[0u64] == 0x1400u64
+    assert out_linear[1u64] == 0x384000u64
+
+    let out_tiled: [u64; 2] = [0u64; 2]
+    assert native_rsx_gcm_surface_byte_size(1280u32, 720u32, 4u32, 1u32, mut out_tiled) == 1i32
+    assert out_tiled[0u64] == 0x1400u64
+    assert out_tiled[1u64] == 0x3C0000u64
+
+    // Tiled: height rounds up to 64 rows and size rounds up to 64 KiB.
+    // width 64, bpp 1 -> raw pitch 64 -> tiled pitch 0x200;
+    // height 1 -> aligned height 64 -> 0x8000 -> size 0x10000.
+    let out_small: [u64; 2] = [0u64; 2]
+    assert native_rsx_gcm_surface_byte_size(64u32, 1u32, 1u32, 1u32, mut out_small) == 1i32
+    assert out_small[0u64] == 0x200u64
+    assert out_small[1u64] == 0x10000u64
+
+    // Tiled: height 65 aligns to 128 rows.
+    // width 64, bpp 1 -> pitch 0x200; 0x200 * 128 = 0x10000.
+    assert native_rsx_gcm_surface_byte_size(64u32, 65u32, 1u32, 1u32, mut out_small) == 1i32
+    assert out_small[0u64] == 0x200u64
+    assert out_small[1u64] == 0x10000u64
+
+    // Tiled: raw pitch exactly at the maximum valid tiled pitch.
+    assert native_rsx_gcm_surface_byte_size(16384u32, 1u32, 4u32, 1u32, mut out_small) == 1i32
+    assert out_small[0u64] == 0x10000u64
+    assert out_small[1u64] == 0x400000u64
+
+    // Linear: pitch rounds up to 64 bytes, size = pitch * height.
+    // width 100, bpp 2 -> raw 200 -> pitch 0x100 -> size 0x300.
+    let out_lin2: [u64; 2] = [0u64; 2]
+    assert native_rsx_gcm_surface_byte_size(100u32, 3u32, 2u32, 0u32, mut out_lin2) == 1i32
+    assert out_lin2[0u64] == 0x100u64
+    assert out_lin2[1u64] == 0x300u64
+
+    // Linear: pitch already 64-byte aligned stays unchanged.
+    assert native_rsx_gcm_surface_byte_size(16u32, 16u32, 4u32, 0u32, mut out_lin2) == 1i32
+    assert out_lin2[0u64] == 0x40u64
+    assert out_lin2[1u64] == 0x400u64
+
+    // Every supported bpp is accepted.
+    assert native_rsx_gcm_surface_byte_size(8u32, 2u32, 1u32, 0u32, mut out_lin2) == 1i32
+    assert out_lin2[0u64] == 0x40u64
+    assert out_lin2[1u64] == 0x80u64
+    assert native_rsx_gcm_surface_byte_size(8u32, 2u32, 8u32, 0u32, mut out_lin2) == 1i32
+    assert out_lin2[0u64] == 0x40u64
+    assert out_lin2[1u64] == 0x80u64
+    assert native_rsx_gcm_surface_byte_size(4u32, 2u32, 16u32, 0u32, mut out_lin2) == 1i32
+    assert out_lin2[0u64] == 0x40u64
+    assert out_lin2[1u64] == 0x80u64
+}
+
+test "gcm_tile_zcull surface_byte_size rejects invalid inputs without writes" {
+    let out: [u64; 2] = [0x123456789ABCDEF0u64; 2]
+
+    // Zero dimensions.
+    assert native_rsx_gcm_surface_byte_size(0u32, 720u32, 4u32, 0u32, mut out) == -1i32
+    assert native_rsx_gcm_surface_byte_size(1280u32, 0u32, 4u32, 0u32, mut out) == -1i32
+    assert native_rsx_gcm_surface_byte_size(0u32, 0u32, 4u32, 1u32, mut out) == -1i32
+
+    // Unsupported bpp values.
+    assert native_rsx_gcm_surface_byte_size(1280u32, 720u32, 0u32, 0u32, mut out) == -1i32
+    assert native_rsx_gcm_surface_byte_size(1280u32, 720u32, 3u32, 0u32, mut out) == -1i32
+    assert native_rsx_gcm_surface_byte_size(1280u32, 720u32, 6u32, 1u32, mut out) == -1i32
+    assert native_rsx_gcm_surface_byte_size(1280u32, 720u32, 32u32, 0u32, mut out) == -1i32
+
+    // Tiled raw pitch exceeds the largest valid tiled pitch (0x10000).
+    assert native_rsx_gcm_surface_byte_size(16385u32, 1u32, 4u32, 1u32, mut out) == -1i32
+    assert native_rsx_gcm_surface_byte_size(0xFFFFFFFFu32, 1u32, 16u32, 1u32, mut out) == -1i32
+
+    // Failed calls must not modify outputs.
+    assert out[0u64] == 0x123456789ABCDEF0u64
+    assert out[1u64] == 0x123456789ABCDEF0u64
+
+    // Output slice shorter than 2 words.
+    let short: [u64; 1] = [0xAAAABBBBCCCCDDDDu64]
+    assert native_rsx_gcm_surface_byte_size(16u32, 16u32, 4u32, 0u32, mut short) == -1i32
+    assert short[0u64] == 0xAAAABBBBCCCCDDDDu64
+    let empty: [u64; 0] = []
+    assert native_rsx_gcm_surface_byte_size(16u32, 16u32, 4u32, 0u32, mut empty) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// 5. Slice bounds rejection
+// ----------------------------------------------------------------------------
+
+test "gcm_tile_zcull rejects OOB tables and outputs without writes" {
+    // Tile table shorter than 90 words, with slot 0 otherwise matching.
+    let short_tile: [u32; 89] = [0u32; 89]
+    tzc_t_set_tile(mut short_tile, 0u32, 1u32, 0x1000u32, 0x1000u32, 0x500u32, 3u32, 4u32)
+    let out: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_rsx_tile_find_region(short_tile, 0x1000u32, mut out) == -1i32
+    assert out[0u64] == 0xDEADBEEFu32
+    assert out[1u64] == 0xDEADBEEFu32
+    assert out[2u64] == 0xDEADBEEFu32
+    assert out[3u64] == 0xDEADBEEFu32
+
+    // Valid tile table but output shorter than 4 words.
+    let tile: [u32; 90] = [0u32; 90]
+    tzc_t_set_tile(mut tile, 0u32, 1u32, 0x1000u32, 0x1000u32, 0x500u32, 3u32, 4u32)
+    let out3: [u32; 3] = [0x11112222u32; 3]
+    assert native_rsx_tile_find_region(tile, 0x1000u32, mut out3) == -1i32
+    assert out3[0u64] == 0x11112222u32
+    assert out3[1u64] == 0x11112222u32
+    assert out3[2u64] == 0x11112222u32
+    let empty_u32: [u32; 0] = []
+    assert native_rsx_tile_find_region(tile, 0x1000u32, mut empty_u32) == -1i32
+    let empty_tile: [u32; 0] = []
+    assert native_rsx_tile_find_region(empty_tile, 0x1000u32, mut out) == -1i32
+    assert out[0u64] == 0xDEADBEEFu32
+
+    // ZCull table shorter than 48 words, with slot 0 otherwise matching.
+    let short_zcull: [u32; 47] = [0u32; 47]
+    tzc_t_set_zcull(mut short_zcull, 0u32, 1u32, 0x1000u32, 0x400u32, 0x300u32, 0x12u32, 0x34u32)
+    assert native_rsx_zcull_find_region(short_zcull, 0x1000u32, mut out) == -1i32
+    assert out[0u64] == 0xDEADBEEFu32
+    assert out[1u64] == 0xDEADBEEFu32
+    assert out[2u64] == 0xDEADBEEFu32
+    assert out[3u64] == 0xDEADBEEFu32
+
+    // Valid ZCull table but output shorter than 4 words.
+    let zcull: [u32; 48] = [0u32; 48]
+    tzc_t_set_zcull(mut zcull, 0u32, 1u32, 0x1000u32, 0x400u32, 0x300u32, 0x12u32, 0x34u32)
+    assert native_rsx_zcull_find_region(zcull, 0x1000u32, mut out3) == -1i32
+    assert out3[0u64] == 0x11112222u32
+    assert out3[2u64] == 0x11112222u32
+    assert native_rsx_zcull_find_region(zcull, 0x1000u32, mut empty_u32) == -1i32
+    let empty_zcull: [u32; 0] = []
+    assert native_rsx_zcull_find_region(empty_zcull, 0x1000u32, mut out) == -1i32
+    assert out[0u64] == 0xDEADBEEFu32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn tzc_t_zero_alloc_tile_find_region(
+    tile_table90: [u32],
+    vram_offset: u32,
+    mut out_info4: [u32],
+) -> i32 {
+    native_rsx_tile_find_region(tile_table90, vram_offset, mut out_info4)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tzc_t_zero_alloc_zcull_find_region(
+    zcull_table48: [u32],
+    vram_offset: u32,
+    mut out_info4: [u32],
+) -> i32 {
+    native_rsx_zcull_find_region(zcull_table48, vram_offset, mut out_info4)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tzc_t_zero_alloc_align_tiled_pitch(raw_pitch: u32) -> i32 {
+    native_rsx_gcm_align_tiled_pitch(raw_pitch)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tzc_t_zero_alloc_surface_byte_size(
+    width: u32,
+    height: u32,
+    bpp: u32,
+    tiled: u32,
+    mut out_pitch_size2: [u64],
+) -> i32 {
+    native_rsx_gcm_surface_byte_size(width, height, bpp, tiled, mut out_pitch_size2)
+}
+
+test "gcm_tile_zcull kernels run under @budget(max_heap_allocs: 0)" {
+    let tile: [u32; 90] = [0u32; 90]
+    tzc_t_set_tile(mut tile, 2u32, 1u32, 0x4000u32, 0x1000u32, 0x1400u32, 1u32, 2u32)
+    let info: [u32; 4] = [0u32; 4]
+    assert tzc_t_zero_alloc_tile_find_region(tile, 0x4321u32, mut info) == 2i32
+    assert info[0u64] == 2u32
+    assert info[1u64] == 0x1400u32
+    assert info[2u64] == 1u32
+    assert info[3u64] == 2u32
+    assert tzc_t_zero_alloc_tile_find_region(tile, 0x5000u32, mut info) == -2i32
+
+    let zcull: [u32; 48] = [0u32; 48]
+    tzc_t_set_zcull(mut zcull, 5u32, 1u32, 0x6000u32, 0x400u32, 0x300u32, 0x12u32, 0x34u32)
+    assert tzc_t_zero_alloc_zcull_find_region(zcull, 0x6000u32, mut info) == 5i32
+    assert info[0u64] == 5u32
+    assert info[1u64] == 0x400u32
+    assert info[2u64] == 0x300u32
+    assert info[3u64] == 0x00340012u32
+    assert tzc_t_zero_alloc_zcull_find_region(zcull, 0x6001u32, mut info) == -2i32
+
+    assert tzc_t_zero_alloc_align_tiled_pitch(0x1401u32) == 0x1800i32
+    assert tzc_t_zero_alloc_align_tiled_pitch(0x10001u32) == -1i32
+
+    let surf: [u64; 2] = [0u64; 2]
+    assert tzc_t_zero_alloc_surface_byte_size(1280u32, 720u32, 4u32, 0u32, mut surf) == 1i32
+    assert surf[0u64] == 0x1400u64
+    assert surf[1u64] == 0x384000u64
+    assert tzc_t_zero_alloc_surface_byte_size(1280u32, 720u32, 4u32, 1u32, mut surf) == 1i32
+    assert surf[0u64] == 0x1400u64
+    assert surf[1u64] == 0x3C0000u64
+
+    // Error and OOB paths are also allocation-free.
+    let short_tile: [u32; 8] = [0u32; 8]
+    assert tzc_t_zero_alloc_tile_find_region(short_tile, 0u32, mut info) == -1i32
+    let short_zcull: [u32; 8] = [0u32; 8]
+    assert tzc_t_zero_alloc_zcull_find_region(short_zcull, 0u32, mut info) == -1i32
+    assert tzc_t_zero_alloc_surface_byte_size(0u32, 720u32, 4u32, 0u32, mut surf) == -1i32
+    let short_surf: [u64; 1] = [0u64]
+    assert tzc_t_zero_alloc_surface_byte_size(16u32, 16u32, 4u32, 0u32, mut short_surf) == -1i32
+}

@@ -1,0 +1,396 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable PPU/SPU
+// register-allocation, ULEB128/delta-varint, cellNet socket-ring and platform
+// telemetry kernels in ps3_ppu_lifter, ps3_spu_lifter, ps3_hle_net_misc and
+// ps3_platform.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_lifter_telem_fast_kernel_addr(slot) and call them directly on the
+// hot path.
+//
+// Slot map (blood_lifter_telem_fast_kernel_count() == 16):
+//   0  blood_lflt_ppu_cfg_rpo_order_fast          ps3_ppu_lifter.native_ppu_cfg_rpo_order
+//   1  blood_lflt_ppu_liveness_dataflow_gpr32_fast ps3_ppu_lifter.native_ppu_liveness_dataflow_gpr32
+//   2  blood_lflt_ppu_linear_scan_gpr32_fast      ps3_ppu_lifter.native_ppu_linear_scan_gpr32
+//   3  blood_lflt_spu_live_intervals_build_fast   ps3_spu_lifter.native_spu_live_intervals_build
+//   4  blood_lflt_spu_linear_scan_alloc_fast      ps3_spu_lifter.native_spu_linear_scan_alloc
+//   5  blood_lflt_spu_mark_dead_defs_fast         ps3_spu_lifter.native_spu_mark_dead_defs
+//   6  blood_lflt_uleb128_encode_fast             ps3_hle_net_misc.native_misc_uleb128_encode
+//   7  blood_lflt_uleb128_decode_fast             ps3_hle_net_misc.native_misc_uleb128_decode
+//   8  blood_lflt_delta_varint_encode_u32_fast    ps3_hle_net_misc.native_misc_delta_varint_encode_u32
+//   9  blood_lflt_delta_varint_decode_u32_fast    ps3_hle_net_misc.native_misc_delta_varint_decode_u32
+//  10  blood_lflt_net_parse_ipv4_udp_be_fast      ps3_hle_net_misc.native_net_parse_ipv4_udp_be
+//  11  blood_lflt_net_dgram_ring_push_fast        ps3_hle_net_misc.native_net_dgram_ring_push
+//  12  blood_lflt_net_dgram_ring_pop_fast         ps3_hle_net_misc.native_net_dgram_ring_pop
+//  13  blood_lflt_net_token_bucket_consume_fast   ps3_hle_net_misc.native_net_token_bucket_consume
+//  14  blood_lflt_plat_log_hist_record_fast       ps3_platform.native_plat_log_hist_record
+//  15  blood_lflt_plat_log_hist_percentile_fast   ps3_platform.native_plat_log_hist_percentile
+// ============================================================================
+
+extern service LifterTelemFastKernels {
+    @c_symbol("blood_lflt_ppu_cfg_rpo_order_fast")
+    fn ppu_cfg_rpo_order_fast() -> std.ffi.CFn<fn([i32], [i32], u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_lflt_ppu_liveness_dataflow_gpr32_fast")
+    fn ppu_liveness_dataflow_gpr32_fast() -> std.ffi.CFn<fn([u32], [u32], [i32], [i32], u32, mut [u32], mut [u32]) -> i32>
+    @c_symbol("blood_lflt_ppu_linear_scan_gpr32_fast")
+    fn ppu_linear_scan_gpr32_fast() -> std.ffi.CFn<fn([i32], [i32], u32, mut [u32]) -> i32>
+    @c_symbol("blood_lflt_spu_live_intervals_build_fast")
+    fn spu_live_intervals_build_fast() -> std.ffi.CFn<fn([u8], u32, mut [i32], mut [i32]) -> i32>
+    @c_symbol("blood_lflt_spu_linear_scan_alloc_fast")
+    fn spu_linear_scan_alloc_fast() -> std.ffi.CFn<fn([i32], [i32], u32, mut [u32]) -> i32>
+    @c_symbol("blood_lflt_spu_mark_dead_defs_fast")
+    fn spu_mark_dead_defs_fast() -> std.ffi.CFn<fn([u8], [u8], u32, u64, u64, mut [u8]) -> i32>
+    @c_symbol("blood_lflt_uleb128_encode_fast")
+    fn uleb128_encode_fast() -> std.ffi.CFn<fn(u64, mut [u8], u32) -> i32>
+    @c_symbol("blood_lflt_uleb128_decode_fast")
+    fn uleb128_decode_fast() -> std.ffi.CFn<fn([u8], u32, u32, mut [u64]) -> i32>
+    @c_symbol("blood_lflt_delta_varint_encode_u32_fast")
+    fn delta_varint_encode_u32_fast() -> std.ffi.CFn<fn([u32], u32, mut [u8], u32, mut [u32]) -> i32>
+    @c_symbol("blood_lflt_delta_varint_decode_u32_fast")
+    fn delta_varint_decode_u32_fast() -> std.ffi.CFn<fn([u8], u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_lflt_net_parse_ipv4_udp_be_fast")
+    fn net_parse_ipv4_udp_be_fast() -> std.ffi.CFn<fn([u8], u32, mut [u32]) -> i32>
+    @c_symbol("blood_lflt_net_dgram_ring_push_fast")
+    fn net_dgram_ring_push_fast() -> std.ffi.CFn<fn(mut [u8], u32, mut [u32], [u8], u32) -> i32>
+    @c_symbol("blood_lflt_net_dgram_ring_pop_fast")
+    fn net_dgram_ring_pop_fast() -> std.ffi.CFn<fn([u8], u32, mut [u32], mut [u8], u32) -> i32>
+    @c_symbol("blood_lflt_net_token_bucket_consume_fast")
+    fn net_token_bucket_consume_fast() -> std.ffi.CFn<fn(mut [u64], u64, u64, u64, u64) -> i32>
+    @c_symbol("blood_lflt_plat_log_hist_record_fast")
+    fn plat_log_hist_record_fast() -> std.ffi.CFn<fn(mut [u64], u64) -> i32>
+    @c_symbol("blood_lflt_plat_log_hist_percentile_fast")
+    fn plat_log_hist_percentile_fast() -> std.ffi.CFn<fn([u64], u32, mut [u64]) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// ps3_ppu_lifter: CFG RPO, liveness dataflow, linear-scan GPR allocation
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_lflt_ppu_cfg_rpo_order_fast", signal_safe: true)
+pub fn lflt_br_ppu_cfg_rpo_order(
+    succ0: [i32],
+    succ1: [i32],
+    block_count: u32,
+    entry_block: u32,
+    mut out_rpo: [u32],
+) -> i32 {
+    ps3_ppu_lifter.native_ppu_cfg_rpo_order(
+        succ0,
+        succ1,
+        block_count,
+        entry_block,
+        mut out_rpo,
+    )
+}
+
+@c_fn("blood_lflt_ppu_liveness_dataflow_gpr32_fast", signal_safe: true)
+pub fn lflt_br_ppu_liveness_dataflow_gpr32(
+    gen_mask: [u32],
+    kill_mask: [u32],
+    succ0: [i32],
+    succ1: [i32],
+    block_count: u32,
+    mut live_in: [u32],
+    mut live_out: [u32],
+) -> i32 {
+    ps3_ppu_lifter.native_ppu_liveness_dataflow_gpr32(
+        gen_mask,
+        kill_mask,
+        succ0,
+        succ1,
+        block_count,
+        mut live_in,
+        mut live_out,
+    )
+}
+
+@c_fn("blood_lflt_ppu_linear_scan_gpr32_fast", signal_safe: true)
+pub fn lflt_br_ppu_linear_scan_gpr32(
+    start32: [i32],
+    end32: [i32],
+    host_gpr_count: u32,
+    mut out_assign32: [u32],
+) -> i32 {
+    ps3_ppu_lifter.native_ppu_linear_scan_gpr32(
+        start32,
+        end32,
+        host_gpr_count,
+        mut out_assign32,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_spu_lifter: live intervals, linear-scan allocation, dead-def elimination
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_lflt_spu_live_intervals_build_fast", signal_safe: true)
+pub fn lflt_br_spu_live_intervals_build(
+    insns4: [u8],
+    insn_count: u32,
+    mut out_start128: [i32],
+    mut out_end128: [i32],
+) -> i32 {
+    ps3_spu_lifter.native_spu_live_intervals_build(
+        insns4,
+        insn_count,
+        mut out_start128,
+        mut out_end128,
+    )
+}
+
+@c_fn("blood_lflt_spu_linear_scan_alloc_fast", signal_safe: true)
+pub fn lflt_br_spu_linear_scan_alloc(
+    start128: [i32],
+    end128: [i32],
+    host_vreg_count: u32,
+    mut out_assign128: [u32],
+) -> i32 {
+    ps3_spu_lifter.native_spu_linear_scan_alloc(
+        start128,
+        end128,
+        host_vreg_count,
+        mut out_assign128,
+    )
+}
+
+@c_fn("blood_lflt_spu_mark_dead_defs_fast", signal_safe: true)
+pub fn lflt_br_spu_mark_dead_defs(
+    insns4: [u8],
+    flags: [u8],
+    insn_count: u32,
+    live_out_lo: u64,
+    live_out_hi: u64,
+    mut out_dead: [u8],
+) -> i32 {
+    ps3_spu_lifter.native_spu_mark_dead_defs(
+        insns4,
+        flags,
+        insn_count,
+        live_out_lo,
+        live_out_hi,
+        mut out_dead,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_net_misc: ULEB128 and ZigZag delta-varint codecs
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_lflt_uleb128_encode_fast", signal_safe: true)
+pub fn lflt_br_uleb128_encode(
+    val: u64,
+    mut dst: [u8],
+    pos: u32,
+) -> i32 {
+    ps3_hle_net_misc.native_misc_uleb128_encode(val, mut dst, pos)
+}
+
+@c_fn("blood_lflt_uleb128_decode_fast", signal_safe: true)
+pub fn lflt_br_uleb128_decode(
+    src: [u8],
+    src_len: u32,
+    pos: u32,
+    mut out_val: [u64],
+) -> i32 {
+    ps3_hle_net_misc.native_misc_uleb128_decode(src, src_len, pos, mut out_val)
+}
+
+@c_fn("blood_lflt_delta_varint_encode_u32_fast", signal_safe: true)
+pub fn lflt_br_delta_varint_encode_u32(
+    vals: [u32],
+    count: u32,
+    mut dst: [u8],
+    dst_cap: u32,
+    mut out_written: [u32],
+) -> i32 {
+    ps3_hle_net_misc.native_misc_delta_varint_encode_u32(
+        vals,
+        count,
+        mut dst,
+        dst_cap,
+        mut out_written,
+    )
+}
+
+@c_fn("blood_lflt_delta_varint_decode_u32_fast", signal_safe: true)
+pub fn lflt_br_delta_varint_decode_u32(
+    src: [u8],
+    src_len: u32,
+    count: u32,
+    mut out_vals: [u32],
+) -> i32 {
+    ps3_hle_net_misc.native_misc_delta_varint_decode_u32(
+        src,
+        src_len,
+        count,
+        mut out_vals,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_net_misc: cellNet IPv4/UDP parser, datagram ring, token bucket
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_lflt_net_parse_ipv4_udp_be_fast", signal_safe: true)
+pub fn lflt_br_net_parse_ipv4_udp_be(
+    pkt: [u8],
+    pkt_len: u32,
+    mut out_info6: [u32],
+) -> i32 {
+    ps3_hle_net_misc.native_net_parse_ipv4_udp_be(pkt, pkt_len, mut out_info6)
+}
+
+@c_fn("blood_lflt_net_dgram_ring_push_fast", signal_safe: true)
+pub fn lflt_br_net_dgram_ring_push(
+    mut ring: [u8],
+    cap: u32,
+    mut meta: [u32],
+    payload: [u8],
+    len: u32,
+) -> i32 {
+    ps3_hle_net_misc.native_net_dgram_ring_push(
+        mut ring,
+        cap,
+        mut meta,
+        payload,
+        len,
+    )
+}
+
+@c_fn("blood_lflt_net_dgram_ring_pop_fast", signal_safe: true)
+pub fn lflt_br_net_dgram_ring_pop(
+    ring: [u8],
+    cap: u32,
+    mut meta: [u32],
+    mut out_payload: [u8],
+    out_cap: u32,
+) -> i32 {
+    ps3_hle_net_misc.native_net_dgram_ring_pop(
+        ring,
+        cap,
+        mut meta,
+        mut out_payload,
+        out_cap,
+    )
+}
+
+@c_fn("blood_lflt_net_token_bucket_consume_fast", signal_safe: true)
+pub fn lflt_br_net_token_bucket_consume(
+    mut tokens_q16: [u64],
+    cap_tokens: u64,
+    rate_per_sec: u64,
+    elapsed_us: u64,
+    cost_tokens: u64,
+) -> i32 {
+    ps3_hle_net_misc.native_net_token_bucket_consume(
+        mut tokens_q16,
+        cap_tokens,
+        rate_per_sec,
+        elapsed_us,
+        cost_tokens,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_platform: telemetry log histogram record and percentile
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_lflt_plat_log_hist_record_fast", signal_safe: true)
+pub fn lflt_br_plat_log_hist_record(
+    mut buckets64: [u64],
+    val: u64,
+) -> i32 {
+    ps3_platform.native_plat_log_hist_record(mut buckets64, val)
+}
+
+@c_fn("blood_lflt_plat_log_hist_percentile_fast", signal_safe: true)
+pub fn lflt_br_plat_log_hist_percentile(
+    buckets64: [u64],
+    pct_bps: u32,
+    mut out_upper_val: [u64],
+) -> i32 {
+    ps3_platform.native_plat_log_hist_percentile(
+        buckets64,
+        pct_bps,
+        mut out_upper_val,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Raw C function pointer lookup for C/C++ callers (fetch once at init).
+// ----------------------------------------------------------------------------
+
+@export("blood_lifter_telem_fast_kernel_addr")
+pub fn blood_lifter_telem_fast_kernel_addr(
+    slot: u32,
+) -> u64 needs { LifterTelemFastKernels } {
+    match slot {
+        0u32 => LifterTelemFastKernels.ppu_cfg_rpo_order_fast().raw(),
+        1u32 => LifterTelemFastKernels.ppu_liveness_dataflow_gpr32_fast().raw(),
+        2u32 => LifterTelemFastKernels.ppu_linear_scan_gpr32_fast().raw(),
+        3u32 => LifterTelemFastKernels.spu_live_intervals_build_fast().raw(),
+        4u32 => LifterTelemFastKernels.spu_linear_scan_alloc_fast().raw(),
+        5u32 => LifterTelemFastKernels.spu_mark_dead_defs_fast().raw(),
+        6u32 => LifterTelemFastKernels.uleb128_encode_fast().raw(),
+        7u32 => LifterTelemFastKernels.uleb128_decode_fast().raw(),
+        8u32 => LifterTelemFastKernels.delta_varint_encode_u32_fast().raw(),
+        9u32 => LifterTelemFastKernels.delta_varint_decode_u32_fast().raw(),
+        10u32 => LifterTelemFastKernels.net_parse_ipv4_udp_be_fast().raw(),
+        11u32 => LifterTelemFastKernels.net_dgram_ring_push_fast().raw(),
+        12u32 => LifterTelemFastKernels.net_dgram_ring_pop_fast().raw(),
+        13u32 => LifterTelemFastKernels.net_token_bucket_consume_fast().raw(),
+        14u32 => LifterTelemFastKernels.plat_log_hist_record_fast().raw(),
+        15u32 => LifterTelemFastKernels.plat_log_hist_percentile_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_lifter_telem_fast_kernel_count")
+pub fn blood_lifter_telem_fast_kernel_count() -> u32 {
+    16u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "lifter_telem_bridge kernel count and addr table" {
+    assert blood_lifter_telem_fast_kernel_count() == 16u32
+    provide { LifterTelemFastKernels } {
+        let addrs: [u64; 16] = [0u64; 16]
+        let s: u32 = 0u32
+        while s < 16u32 {
+            let a = blood_lifter_telem_fast_kernel_addr(s)
+            assert a != 0u64
+            let j: u32 = 0u32
+            while j < s {
+                assert addrs[j.to_u64()] != a
+                j += 1u32
+            }
+            addrs[s.to_u64()] = a
+            s += 1u32
+        }
+        assert blood_lifter_telem_fast_kernel_addr(16u32) == 0u64
+        assert blood_lifter_telem_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "lifter_telem_bridge smoke uleb128 encode and decode" {
+    let buf: [u8; 16] = [0u8; 16]
+    assert lflt_br_uleb128_encode(300u64, mut buf, 0u32) == 2i32
+    assert buf[0] == 0xACu8
+    assert buf[1] == 0x02u8
+
+    let out_val: [u64; 1] = [0u64; 1]
+    assert lflt_br_uleb128_decode(buf, 2u32, 0u32, mut out_val) == 2i32
+    assert out_val[0] == 300u64
+
+    let big: [u8; 16] = [0u8; 16]
+    assert lflt_br_uleb128_encode(0xFFFFFFFFFFFFFFFFu64, mut big, 0u32) == 10i32
+    let out_big: [u64; 1] = [0u64; 1]
+    assert lflt_br_uleb128_decode(big, 10u32, 0u32, mut out_big) == 10i32
+    assert out_big[0] == 0xFFFFFFFFFFFFFFFFu64
+}

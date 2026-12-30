@@ -1,0 +1,236 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for portable RSX depth/stencil
+// kernels, PowerPC PPU bitops kernels and PS3 ELF64/PRX relocation kernels.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_depth_bitops_fast_kernel_addr() and call them directly on the hot
+// path.
+//
+// Slot map (0..11):
+//   0  f32 -> U16UNORM depth batch conversion
+//   1  U16UNORM -> f32 depth batch conversion
+//   2  stencil read-mask match bitmask extraction
+//   3  R32F 2x2 box downsample
+//   4  PPU rlwinm scalar
+//   5  PPU rlwinm batch
+//   6  PPU rldicl scalar
+//   7  PPU rldicr scalar
+//   8  PPU cntlzd / popcntd batch
+//   9  PS3 ELF64 big-endian header validation
+//  10  PS3 PPC64 / PRX big-endian relocation apply
+//  11  PS3 PRX import/stub NID table scan
+// ============================================================================
+
+extern service DepthBitopsFastKernels {
+    @c_symbol("blood_dbit_f32_to_u16_unorm_batch_fast")
+    fn f32_to_u16_unorm_batch_fast() -> std.ffi.CFn<fn([f32], u32, mut [u16]) -> i32>
+    @c_symbol("blood_dbit_u16_unorm_to_f32_batch_fast")
+    fn u16_unorm_to_f32_batch_fast() -> std.ffi.CFn<fn([u16], u32, mut [f32]) -> i32>
+    @c_symbol("blood_dbit_stencil_match_bitmask_fast")
+    fn stencil_match_bitmask_fast() -> std.ffi.CFn<fn([u8], u32, u8, u8, mut [u64]) -> i32>
+    @c_symbol("blood_dbit_r32f_box_downsample_2x2_fast")
+    fn r32f_box_downsample_2x2_fast() -> std.ffi.CFn<fn([f32], u32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_dbit_ppu_rlwinm_u32_fast")
+    fn ppu_rlwinm_u32_fast() -> std.ffi.CFn<fn(u32, u32, u32, u32) -> u32>
+    @c_symbol("blood_dbit_ppu_rlwinm_batch_fast")
+    fn ppu_rlwinm_batch_fast() -> std.ffi.CFn<fn([u32], u32, u32, u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_dbit_ppu_rldicl_u64_fast")
+    fn ppu_rldicl_u64_fast() -> std.ffi.CFn<fn(u64, u32, u32) -> u64>
+    @c_symbol("blood_dbit_ppu_rldicr_u64_fast")
+    fn ppu_rldicr_u64_fast() -> std.ffi.CFn<fn(u64, u32, u32) -> u64>
+    @c_symbol("blood_dbit_ppu_cntlzd_popcntd_batch_fast")
+    fn ppu_cntlzd_popcntd_batch_fast() -> std.ffi.CFn<fn([u64], u32, mut [u8], mut [u8]) -> i32>
+    @c_symbol("blood_dbit_elf64_validate_be_fast")
+    fn elf64_validate_be_fast() -> std.ffi.CFn<fn([u8], u32, mut [u64]) -> i32>
+    @c_symbol("blood_dbit_elf64_apply_reloc_be_fast")
+    fn elf64_apply_reloc_be_fast() -> std.ffi.CFn<fn(mut [u8], u32, u32, u64, i64, u64) -> i32>
+    @c_symbol("blood_dbit_scan_prx_stubs_fast")
+    fn scan_prx_stubs_fast() -> std.ffi.CFn<fn([u8], u32, u32, mut [u32], u32) -> i32>
+}
+
+@c_fn("blood_dbit_f32_to_u16_unorm_batch_fast", signal_safe: true)
+pub fn dbit_br_f32_to_u16_unorm_batch_fast(
+    src: [f32],
+    count: u32,
+    mut dst: [u16],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_f32_to_u16_unorm_batch(src, count, mut dst)
+}
+
+@c_fn("blood_dbit_u16_unorm_to_f32_batch_fast", signal_safe: true)
+pub fn dbit_br_u16_unorm_to_f32_batch_fast(
+    src: [u16],
+    count: u32,
+    mut dst: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_u16_unorm_to_f32_batch(src, count, mut dst)
+}
+
+@c_fn("blood_dbit_stencil_match_bitmask_fast", signal_safe: true)
+pub fn dbit_br_stencil_match_bitmask_fast(
+    stencil: [u8],
+    count: u32,
+    ref_val: u8,
+    read_mask: u8,
+    mut out_bits: [u64],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_stencil_match_bitmask(
+        stencil,
+        count,
+        ref_val,
+        read_mask,
+        mut out_bits,
+    )
+}
+
+@c_fn("blood_dbit_r32f_box_downsample_2x2_fast", signal_safe: true)
+pub fn dbit_br_r32f_box_downsample_2x2_fast(
+    src: [f32],
+    src_w: u32,
+    src_h: u32,
+    mut dst: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_r32f_box_downsample_2x2(src, src_w, src_h, mut dst)
+}
+
+@c_fn("blood_dbit_ppu_rlwinm_u32_fast", signal_safe: true)
+pub fn dbit_br_ppu_rlwinm_u32_fast(
+    val: u32,
+    sh: u32,
+    mb: u32,
+    me: u32,
+) -> u32 {
+    ps3_ppu.native_ppu_rlwinm_u32(val, sh, mb, me)
+}
+
+@c_fn("blood_dbit_ppu_rlwinm_batch_fast", signal_safe: true)
+pub fn dbit_br_ppu_rlwinm_batch_fast(
+    src: [u32],
+    count: u32,
+    sh: u32,
+    mb: u32,
+    me: u32,
+    mut dst: [u32],
+) -> i32 {
+    ps3_ppu.native_ppu_rlwinm_batch(src, count, sh, mb, me, mut dst)
+}
+
+@c_fn("blood_dbit_ppu_rldicl_u64_fast", signal_safe: true)
+pub fn dbit_br_ppu_rldicl_u64_fast(val: u64, sh: u32, mb: u32) -> u64 {
+    ps3_ppu.native_ppu_rldicl_u64(val, sh, mb)
+}
+
+@c_fn("blood_dbit_ppu_rldicr_u64_fast", signal_safe: true)
+pub fn dbit_br_ppu_rldicr_u64_fast(val: u64, sh: u32, me: u32) -> u64 {
+    ps3_ppu.native_ppu_rldicr_u64(val, sh, me)
+}
+
+@c_fn("blood_dbit_ppu_cntlzd_popcntd_batch_fast", signal_safe: true)
+pub fn dbit_br_ppu_cntlzd_popcntd_batch_fast(
+    src: [u64],
+    count: u32,
+    mut out_clz: [u8],
+    mut out_pop: [u8],
+) -> i32 {
+    ps3_ppu.native_ppu_cntlzd_popcntd_batch(src, count, mut out_clz, mut out_pop)
+}
+
+@c_fn("blood_dbit_elf64_validate_be_fast", signal_safe: true)
+pub fn dbit_br_elf64_validate_be_fast(
+    elf_bytes: [u8],
+    len: u32,
+    mut out_hdr: [u64],
+) -> i32 {
+    ps3_ppu.native_ppu_elf64_validate_be(elf_bytes, len, mut out_hdr)
+}
+
+@c_fn("blood_dbit_elf64_apply_reloc_be_fast", signal_safe: true)
+pub fn dbit_br_elf64_apply_reloc_be_fast(
+    mut vm: [u8],
+    patch_ea: u32,
+    r_type: u32,
+    sym_val: u64,
+    addend: i64,
+    toc_base: u64,
+) -> i32 {
+    ps3_ppu.native_ppu_elf64_apply_reloc_be(
+        mut vm,
+        patch_ea,
+        r_type,
+        sym_val,
+        addend,
+        toc_base,
+    )
+}
+
+@c_fn("blood_dbit_scan_prx_stubs_fast", signal_safe: true)
+pub fn dbit_br_scan_prx_stubs_fast(
+    vm: [u8],
+    start_ea: u32,
+    end_ea: u32,
+    mut out_nids: [u32],
+    max_nids: u32,
+) -> i32 {
+    ps3_ppu.native_ppu_scan_prx_stubs(
+        vm,
+        start_ea,
+        end_ea,
+        mut out_nids,
+        max_nids,
+    )
+}
+
+@export("blood_depth_bitops_fast_kernel_addr")
+pub fn blood_depth_bitops_fast_kernel_addr(slot: u32) -> u64 needs { DepthBitopsFastKernels } {
+    match slot {
+        0u32 => DepthBitopsFastKernels.f32_to_u16_unorm_batch_fast().raw(),
+        1u32 => DepthBitopsFastKernels.u16_unorm_to_f32_batch_fast().raw(),
+        2u32 => DepthBitopsFastKernels.stencil_match_bitmask_fast().raw(),
+        3u32 => DepthBitopsFastKernels.r32f_box_downsample_2x2_fast().raw(),
+        4u32 => DepthBitopsFastKernels.ppu_rlwinm_u32_fast().raw(),
+        5u32 => DepthBitopsFastKernels.ppu_rlwinm_batch_fast().raw(),
+        6u32 => DepthBitopsFastKernels.ppu_rldicl_u64_fast().raw(),
+        7u32 => DepthBitopsFastKernels.ppu_rldicr_u64_fast().raw(),
+        8u32 => DepthBitopsFastKernels.ppu_cntlzd_popcntd_batch_fast().raw(),
+        9u32 => DepthBitopsFastKernels.elf64_validate_be_fast().raw(),
+        10u32 => DepthBitopsFastKernels.elf64_apply_reloc_be_fast().raw(),
+        11u32 => DepthBitopsFastKernels.scan_prx_stubs_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_depth_bitops_fast_kernel_count")
+pub fn blood_depth_bitops_fast_kernel_count() -> u32 {
+    12u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "rsx_depth_bitops_bridge kernel count and addr table" {
+    assert blood_depth_bitops_fast_kernel_count() == 12u32
+    provide { DepthBitopsFastKernels } {
+        for s in 0u32..12u32 {
+            assert blood_depth_bitops_fast_kernel_addr(s) != 0u64
+        }
+        assert blood_depth_bitops_fast_kernel_addr(12u32) == 0u64
+        assert blood_depth_bitops_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "rsx_depth_bitops_bridge smoke rlwinm and depth conversion" {
+    assert dbit_br_ppu_rlwinm_u32_fast(0x12345678u32, 0u32, 24u32, 31u32) == 0x00000078u32
+    assert dbit_br_ppu_rlwinm_u32_fast(0x12345678u32, 4u32, 28u32, 3u32) == 0x20000001u32
+
+    let src: [f32; 4] = [0.0f32, 0.5f32, 1.0f32, -1.0f32]
+    let dst: [u16; 4] = [0xBEEFu16; 4]
+    assert dbit_br_f32_to_u16_unorm_batch_fast(src, 4u32, mut dst) == 4i32
+    assert dst[0] == 0u16
+    assert dst[1] == 32768u16
+    assert dst[2] == 65535u16
+    assert dst[3] == 0u16
+}

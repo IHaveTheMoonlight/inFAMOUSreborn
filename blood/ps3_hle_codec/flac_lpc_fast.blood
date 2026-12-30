@@ -1,0 +1,128 @@
+namespace ps3_hle_codec
+
+// ============================================================================
+// Portable FLAC Fixed-Predictor / LPC / Mid-Side Stereo Kernels
+//
+// 100% hardware-agnostic: only portable `std.i32`, `std.i64` and `std.u32`
+// operations, with no x86 / AVX2 / NEON intrinsics. Every kernel validates
+// all slice bounds and numeric parameters before touching memory, returns
+// -1i32 on any invalid/OOB input without modifying outputs, and performs zero
+// heap allocations (`@budget(max_heap_allocs: 0)`, `@overflow(wrap)`).
+// ============================================================================
+
+/// Restores `count` FLAC fixed-predictor samples in place.
+/// `samples[0..order]` are the warmup samples and `samples[order..count]`
+/// hold residuals. Supports orders 0..4; order 0 leaves samples unchanged.
+/// All prediction arithmetic uses i64 intermediates and wraps back to i32.
+/// Returns `count as i32`, or -1i32 if `order > 4`, `count < order`, or
+/// `samples.len() < count` (outputs untouched on rejection).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_codec_lpc_restore_fixed_i32(mut samples: [i32], count: u32, order: u32) -> i32 {
+    let n = count.to_u64()
+    let ord = order.to_u64()
+    if order > 4u32 || count < order || samples.len() < n {
+        return -1i32
+    }
+    if order == 0u32 {
+        return count.to_i32()
+    }
+
+    let i: u64 = ord
+    while i < n {
+        let residual = samples[i].to_i64()
+        let s1 = samples[i - 1u64].to_i64()
+        let pred: i64 = if order == 1u32 {
+            s1
+        } else if order == 2u32 {
+            2i64 * s1 - samples[i - 2u64].to_i64()
+        } else if order == 3u32 {
+            3i64 * s1 - 3i64 * samples[i - 2u64].to_i64() + samples[i - 3u64].to_i64()
+        } else {
+            4i64 * s1
+                - 6i64 * samples[i - 2u64].to_i64()
+                + 4i64 * samples[i - 3u64].to_i64()
+                - samples[i - 4u64].to_i64()
+        }
+        samples[i] = (residual + pred).to_i32()
+        i = i + 1u64
+    }
+    count.to_i32()
+}
+
+/// Restores `count` FLAC FIR LPC samples in place.
+/// `samples[0..order]` are the warmup samples and `samples[order..count]`
+/// hold residuals. For each i >= order the predictor is
+/// `(sum_j coeffs[j] * samples[i - 1 - j]) >> shift` using i64 arithmetic,
+/// and `samples[i]` becomes `samples[i] + predictor` cast to i32.
+/// Returns `count as i32`, or -1i32 if `order < 1`, `order > 32`,
+/// `shift > 31`, `count < order`, `samples.len() < count`, or
+/// `coeffs.len() < order` (outputs untouched on rejection).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_codec_lpc_restore_fir_i32(
+    mut samples: [i32],
+    count: u32,
+    coeffs: [i32],
+    order: u32,
+    shift: u32,
+) -> i32 {
+    let n = count.to_u64()
+    let ord = order.to_u64()
+    if order < 1u32
+        || order > 32u32
+        || shift > 31u32
+        || count < order
+        || samples.len() < n
+        || coeffs.len() < ord
+    {
+        return -1i32
+    }
+
+    let sh = shift.to_i64()
+    let i: u64 = ord
+    while i < n {
+        let acc: i64 = 0i64
+        let j: u64 = 0u64
+        while j < ord {
+            acc = acc + (coeffs[j].to_i64() * samples[i - 1u64 - j].to_i64())
+            j = j + 1u64
+        }
+        let residual = samples[i].to_i64()
+        samples[i] = (residual + (acc >> sh)).to_i32()
+        i = i + 1u64
+    }
+    count.to_i32()
+}
+
+/// Lossless FLAC Mid/Side stereo decorrelation inverse.
+/// For each i in 0..count:
+///   s = side[i]; m = (mid[i] << 1) | (s & 1);
+///   left[i] = (m + s) >> 1; right[i] = (m - s) >> 1.
+/// Uses i64 intermediates and arithmetic right shifts so odd negative
+/// differences round-trip exactly. Returns `count as i32`, or -1i32 if any
+/// of the four slices is shorter than `count` (outputs untouched).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_codec_stereo_midside_decode_i32(
+    mid: [i32],
+    side: [i32],
+    mut left: [i32],
+    mut right: [i32],
+    count: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if mid.len() < n || side.len() < n || left.len() < n || right.len() < n {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let s = side[i].to_i64()
+        let m = (mid[i].to_i64() << 1i64) | (s & 1i64)
+        left[i] = ((m + s) >> 1i64).to_i32()
+        right[i] = ((m - s) >> 1i64).to_i32()
+        i = i + 1u64
+    }
+    count.to_i32()
+}

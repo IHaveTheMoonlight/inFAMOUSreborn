@@ -1,0 +1,461 @@
+namespace ps3_hle_codec
+
+// ============================================================================
+// Unit, edge-case, bounds and zero-allocation tests for flac_lpc_fast.blood.
+//
+// Every test name contains "flac_lpc" so
+//   blood test ps3_hle_codec -k flac_lpc
+// runs the complete suite. All private helpers are prefixed with lpc_t_ to
+// avoid colliding with other test files in this namespace.
+// ============================================================================
+
+@overflow(wrap)
+priv fn lpc_t_ref_fixed_restore(mut samples: [i32], count: u32, order: u32) {
+    let n = count.to_u64()
+    let ord = order.to_u64()
+    if order == 0u32 {
+        return
+    }
+    let i: u64 = ord
+    while i < n {
+        let residual = samples[i].to_i64()
+        let pred: i64 = if order == 1u32 {
+            samples[i - 1u64].to_i64()
+        } else if order == 2u32 {
+            2i64 * samples[i - 1u64].to_i64() - samples[i - 2u64].to_i64()
+        } else if order == 3u32 {
+            3i64 * samples[i - 1u64].to_i64()
+                - 3i64 * samples[i - 2u64].to_i64()
+                + samples[i - 3u64].to_i64()
+        } else {
+            4i64 * samples[i - 1u64].to_i64()
+                - 6i64 * samples[i - 2u64].to_i64()
+                + 4i64 * samples[i - 3u64].to_i64()
+                - samples[i - 4u64].to_i64()
+        }
+        samples[i] = (residual + pred).to_i32()
+        i = i + 1u64
+    }
+}
+
+// Independent FIR LPC residual generator: warmups pass through unchanged,
+// residuals[i] = signal[i] - ((sum coeffs[j] * signal[i-1-j]) >> shift).
+@overflow(wrap)
+priv fn lpc_t_ref_fir_residuals(
+    signal: [i32],
+    count: u32,
+    coeffs: [i32],
+    order: u32,
+    shift: u32,
+    mut out_residuals: [i32],
+) {
+    let n = count.to_u64()
+    let ord = order.to_u64()
+    let sh = shift.to_i64()
+    let i: u64 = 0u64
+    while i < ord {
+        out_residuals[i] = signal[i]
+        i = i + 1u64
+    }
+    while i < n {
+        let acc: i64 = 0i64
+        let j: u64 = 0u64
+        while j < ord {
+            acc = acc + (coeffs[j].to_i64() * signal[i - 1u64 - j].to_i64())
+            j = j + 1u64
+        }
+        out_residuals[i] = (signal[i].to_i64() - (acc >> sh)).to_i32()
+        i = i + 1u64
+    }
+}
+
+// Independent FLAC Mid/Side encoder: mid = (L + R) >> 1, side = L - R.
+@overflow(wrap)
+priv fn lpc_t_ref_midside_encode(
+    left: [i32],
+    right: [i32],
+    count: u32,
+    mut mid: [i32],
+    mut side: [i32],
+) {
+    let n = count.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        let l = left[i].to_i64()
+        let r = right[i].to_i64()
+        mid[i] = ((l + r) >> 1i64).to_i32()
+        side[i] = (l - r).to_i32()
+        i = i + 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lpc_t_zero_alloc_all(
+    mut fixed_samples: [i32],
+    mut fir_samples: [i32],
+    coeffs: [i32],
+    mid: [i32],
+    side: [i32],
+    mut left: [i32],
+    mut right: [i32],
+) -> (i32, i32, i32) {
+    let r1 = native_codec_lpc_restore_fixed_i32(mut fixed_samples, 8u32, 2u32)
+    let r2 = native_codec_lpc_restore_fir_i32(mut fir_samples, 8u32, coeffs, 2u32, 0u32)
+    let r3 = native_codec_stereo_midside_decode_i32(mid, side, mut left, mut right, 8u32)
+    (r1, r2, r3)
+}
+
+// ============================================================================
+// 1. Fixed predictors: zero-residual constant/ramp/quadratic/cubic signals
+// ============================================================================
+
+test "flac_lpc fixed predictors orders 0..4 restore constant ramp quadratic cubic with zero residuals" {
+    // Order 0 leaves every sample unchanged.
+    let z: [i32; 5] = [7i32, -3i32, 42i32, 0i32, 99i32]
+    assert native_codec_lpc_restore_fixed_i32(mut z, 5u32, 0u32) == 5i32
+    assert z[0] == 7i32
+    assert z[1] == -3i32
+    assert z[2] == 42i32
+    assert z[3] == 0i32
+    assert z[4] == 99i32
+
+    // Order 1: constant signal, only one warmup sample, zero residuals.
+    let c1: [i32; 16] = [0i32; 16]
+    c1[0] = 12345i32
+    assert native_codec_lpc_restore_fixed_i32(mut c1, 16u32, 1u32) == 16i32
+    for i in 0u64..16u64 {
+        assert c1[i] == 12345i32
+    }
+
+    // Order 2: linear ramp 50 - 3*i, two warmups, zero residuals.
+    let ramp: [i32; 20] = [0i32; 20]
+    ramp[0] = 50i32
+    ramp[1] = 47i32
+    assert native_codec_lpc_restore_fixed_i32(mut ramp, 20u32, 2u32) == 20i32
+    for i in 0u64..20u64 {
+        assert ramp[i] == 50i32 - 3i32 * i.to_i32()
+    }
+
+    // Order 3: quadratic sequence i^2, three warmups, zero residuals.
+    let quad: [i32; 20] = [0i32; 20]
+    quad[0] = 0i32
+    quad[1] = 1i32
+    quad[2] = 4i32
+    assert native_codec_lpc_restore_fixed_i32(mut quad, 20u32, 3u32) == 20i32
+    for i in 0u64..20u64 {
+        let k = i.to_i32()
+        assert quad[i] == k * k
+    }
+
+    // Order 4: cubic sequence i^3, four warmups, zero residuals.
+    let cubic: [i32; 20] = [0i32; 20]
+    cubic[0] = 0i32
+    cubic[1] = 1i32
+    cubic[2] = 8i32
+    cubic[3] = 27i32
+    assert native_codec_lpc_restore_fixed_i32(mut cubic, 20u32, 4u32) == 20i32
+    for i in 0u64..20u64 {
+        let k = i.to_i32()
+        assert cubic[i] == k * k * k
+    }
+
+    // count == order leaves the warmups untouched and succeeds.
+    let warm: [i32; 4] = [11i32, -22i32, 33i32, -44i32]
+    assert native_codec_lpc_restore_fixed_i32(mut warm, 4u32, 4u32) == 4i32
+    assert warm[0] == 11i32
+    assert warm[1] == -22i32
+    assert warm[2] == 33i32
+    assert warm[3] == -44i32
+}
+
+// ============================================================================
+// 2. Fixed predictors: nonzero residuals match independent reference
+// ============================================================================
+
+test "flac_lpc fixed predictors with nonzero residuals match independent reference" {
+    let ord_i: u64 = 1u64
+    while ord_i <= 4u64 {
+        let order = ord_i.to_u32()
+        let a: [i32; 32] = [0i32; 32]
+        let b: [i32; 32] = [0i32; 32]
+        for i in 0u64..32u64 {
+            let k = i.to_i32()
+            let v: i32 = if i < ord_i {
+                k * 17i32 - 100i32
+            } else {
+                k * 23i32 - 300i32 + ((k * k) % 29i32) - 11i32
+            }
+            a[i] = v
+            b[i] = v
+        }
+        assert native_codec_lpc_restore_fixed_i32(mut a, 32u32, order) == 32i32
+        lpc_t_ref_fixed_restore(mut b, 32u32, order)
+        for i in 0u64..32u64 {
+            assert a[i] == b[i]
+        }
+        ord_i = ord_i + 1u64
+    }
+}
+
+// ============================================================================
+// 3. FIR LPC: exact restoration with known coefficients and shifts
+// ============================================================================
+
+test "flac_lpc fir lpc restores exact signal with known coefficients and shift" {
+    // Order 2 linear ramp predicted exactly by coeffs [2, -1], shift 0.
+    let ramp: [i32; 24] = [0i32; 24]
+    ramp[0] = -20i32
+    ramp[1] = -17i32
+    let coeffs2: [i32; 2] = [2i32, -1i32]
+    assert native_codec_lpc_restore_fir_i32(mut ramp, 24u32, coeffs2, 2u32, 0u32) == 24i32
+    for i in 0u64..24u64 {
+        assert ramp[i] == -20i32 + 3i32 * i.to_i32()
+    }
+
+    // Order 1 constant predicted exactly with shift 2: (4 * x) >> 2 == x.
+    let constant: [i32; 12] = [0i32; 12]
+    constant[0] = -12345i32
+    let coeffs1: [i32; 1] = [4i32]
+    assert native_codec_lpc_restore_fir_i32(mut constant, 12u32, coeffs1, 1u32, 2u32) == 12i32
+    for i in 0u64..12u64 {
+        assert constant[i] == -12345i32
+    }
+
+    // Order 3 quadratic predicted exactly by coeffs [3, -3, 1], shift 0.
+    let quad: [i32; 16] = [0i32; 16]
+    quad[0] = 0i32
+    quad[1] = 1i32
+    quad[2] = 4i32
+    let coeffs3: [i32; 3] = [3i32, -3i32, 1i32]
+    assert native_codec_lpc_restore_fir_i32(mut quad, 16u32, coeffs3, 3u32, 0u32) == 16i32
+    for i in 0u64..16u64 {
+        let k = i.to_i32()
+        assert quad[i] == k * k
+    }
+
+    // Order 32 boundary: coeffs[0] = 1 with zero residuals restores a
+    // constant signal across the maximum supported order.
+    let c32: [i32; 40] = [0i32; 40]
+    for i in 0u64..32u64 {
+        c32[i] = 7i32
+    }
+    let coeffs32: [i32; 32] = [0i32; 32]
+    coeffs32[0] = 1i32
+    assert native_codec_lpc_restore_fir_i32(mut c32, 40u32, coeffs32, 32u32, 0u32) == 40i32
+    for i in 0u64..40u64 {
+        assert c32[i] == 7i32
+    }
+
+    // Arbitrary coefficients including negatives with shift 3: generate
+    // residuals from a known signal and restore it exactly.
+    let signal: [i32; 28] = [0i32; 28]
+    for i in 0u64..28u64 {
+        let k = i.to_i32()
+        signal[i] = k * 37i32 - 200i32 + ((k * k) % 17i32)
+    }
+    let coeffs4: [i32; 4] = [3i32, -2i32, 1i32, -1i32]
+    let residuals: [i32; 28] = [0i32; 28]
+    lpc_t_ref_fir_residuals(signal, 28u32, coeffs4, 4u32, 3u32, mut residuals)
+    assert native_codec_lpc_restore_fir_i32(mut residuals, 28u32, coeffs4, 4u32, 3u32) == 28i32
+    for i in 0u64..28u64 {
+        assert residuals[i] == signal[i]
+    }
+
+    // Maximum shift 31 is accepted and matches the reference arithmetic
+    // shift for both positive and negative accumulators.
+    let hi_sig: [i32; 8] = [
+        100i32, -200i32, 300i32, -400i32, 500i32, -600i32, 700i32, -800i32,
+    ]
+    let hi_res: [i32; 8] = [0i32; 8]
+    let coeffs_hi: [i32; 2] = [1i32, -1i32]
+    lpc_t_ref_fir_residuals(hi_sig, 8u32, coeffs_hi, 2u32, 31u32, mut hi_res)
+    assert native_codec_lpc_restore_fir_i32(mut hi_res, 8u32, coeffs_hi, 2u32, 31u32) == 8i32
+    for i in 0u64..8u64 {
+        assert hi_res[i] == hi_sig[i]
+    }
+}
+
+// ============================================================================
+// 4. Mid/Side stereo decode: exact round-trip for even/odd +/- differences
+// ============================================================================
+
+test "flac_lpc stereo midside decode exact round-trip for even and odd differences positive and negative" {
+    let left: [i32; 14] = [
+        10i32, 4i32, 10i32, 3i32, 0i32, -1i32, -10i32,
+        -4i32, -10i32, -3i32, 12345i32, -12345i32, 7i32, -8i32,
+    ]
+    let right: [i32; 14] = [
+        4i32, 10i32, 3i32, 10i32, 0i32, 0i32, -4i32,
+        -10i32, -3i32, -10i32, -12345i32, 12345i32, -8i32, 7i32,
+    ]
+    let mid: [i32; 14] = [0i32; 14]
+    let side: [i32; 14] = [0i32; 14]
+    lpc_t_ref_midside_encode(left, right, 14u32, mut mid, mut side)
+
+    // Cover even positive/negative and odd positive/negative differences.
+    assert side[0] == 6i32
+    assert side[1] == -6i32
+    assert side[2] == 7i32
+    assert side[3] == -7i32
+    assert side[8] == -7i32
+    assert side[9] == 7i32
+    assert side[12] == 15i32
+    assert side[13] == -15i32
+
+    let out_l: [i32; 14] = [0i32; 14]
+    let out_r: [i32; 14] = [0i32; 14]
+    assert native_codec_stereo_midside_decode_i32(mid, side, mut out_l, mut out_r, 14u32) == 14i32
+    for i in 0u64..14u64 {
+        assert out_l[i] == left[i]
+        assert out_r[i] == right[i]
+    }
+
+    // Explicit single-frame negative odd difference: mid = -7, side = -7
+    // decodes back to left = -10, right = -3.
+    let mid1: [i32; 1] = [-7i32]
+    let side1: [i32; 1] = [-7i32]
+    let l1: [i32; 1] = [0i32]
+    let r1: [i32; 1] = [0i32]
+    assert native_codec_stereo_midside_decode_i32(mid1, side1, mut l1, mut r1, 1u32) == 1i32
+    assert l1[0] == -10i32
+    assert r1[0] == -3i32
+
+    // count == 0 succeeds without touching outputs.
+    let l0: [i32; 1] = [77i32]
+    let r0: [i32; 1] = [88i32]
+    assert native_codec_stereo_midside_decode_i32(mid1, side1, mut l0, mut r0, 0u32) == 0i32
+    assert l0[0] == 77i32
+    assert r0[0] == 88i32
+}
+
+// ============================================================================
+// 5. Fixed predictor: rejection and OOB leave outputs untouched
+// ============================================================================
+
+test "flac_lpc fixed rejects invalid order count and OOB without writes" {
+    let s: [i32; 8] = [0x5A5A5A5Ai32; 8]
+    let short_s: [i32; 4] = [0x5A5A5A5Ai32; 4]
+
+    // order > 4 rejected.
+    assert native_codec_lpc_restore_fixed_i32(mut s, 8u32, 5u32) == -1i32
+    assert native_codec_lpc_restore_fixed_i32(mut s, 8u32, 0xFFFFFFFFu32) == -1i32
+    // count < order rejected.
+    assert native_codec_lpc_restore_fixed_i32(mut s, 2u32, 3u32) == -1i32
+    // samples.len() < count rejected.
+    assert native_codec_lpc_restore_fixed_i32(mut short_s, 8u32, 2u32) == -1i32
+    assert native_codec_lpc_restore_fixed_i32(mut s, 0xFFFFFFFFu32, 2u32) == -1i32
+
+    for i in 0u64..8u64 {
+        assert s[i] == 0x5A5A5A5Ai32
+    }
+    for i in 0u64..4u64 {
+        assert short_s[i] == 0x5A5A5A5Ai32
+    }
+}
+
+// ============================================================================
+// 6. FIR LPC: order == 0 / shift > 31 / OOB rejection without writes
+// ============================================================================
+
+test "flac_lpc fir rejects invalid order zero shift and OOB without writes" {
+    let s: [i32; 8] = [0x5A5A5A5Ai32; 8]
+    let short_s: [i32; 4] = [0x5A5A5A5Ai32; 4]
+    let coeffs: [i32; 4] = [1i32, 0i32, 0i32, 0i32]
+    let short_coeffs: [i32; 3] = [1i32, 0i32, 0i32]
+
+    // order == 0 rejected by the FIR kernel.
+    assert native_codec_lpc_restore_fir_i32(mut s, 8u32, coeffs, 0u32, 0u32) == -1i32
+    // order > 32 rejected.
+    assert native_codec_lpc_restore_fir_i32(mut s, 8u32, coeffs, 33u32, 0u32) == -1i32
+    assert native_codec_lpc_restore_fir_i32(mut s, 8u32, coeffs, 0xFFFFFFFFu32, 0u32) == -1i32
+    // shift > 31 rejected.
+    assert native_codec_lpc_restore_fir_i32(mut s, 8u32, coeffs, 2u32, 32u32) == -1i32
+    assert native_codec_lpc_restore_fir_i32(mut s, 8u32, coeffs, 2u32, 0xFFFFFFFFu32) == -1i32
+    // count < order rejected.
+    assert native_codec_lpc_restore_fir_i32(mut s, 3u32, coeffs, 4u32, 0u32) == -1i32
+    // samples.len() < count rejected.
+    assert native_codec_lpc_restore_fir_i32(mut short_s, 8u32, coeffs, 2u32, 0u32) == -1i32
+    // coeffs.len() < order rejected.
+    assert native_codec_lpc_restore_fir_i32(mut s, 8u32, short_coeffs, 4u32, 0u32) == -1i32
+    // Huge count rejected.
+    assert native_codec_lpc_restore_fir_i32(mut s, 0xFFFFFFFFu32, coeffs, 2u32, 0u32) == -1i32
+
+    for i in 0u64..8u64 {
+        assert s[i] == 0x5A5A5A5Ai32
+    }
+    for i in 0u64..4u64 {
+        assert short_s[i] == 0x5A5A5A5Ai32
+    }
+}
+
+// ============================================================================
+// 7. Mid/Side decode: OOB rejection leaves left/right untouched
+// ============================================================================
+
+test "flac_lpc stereo midside decode rejects OOB without writes" {
+    let mid: [i32; 8] = [1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32]
+    let side: [i32; 8] = [1i32, 0i32, 1i32, 0i32, 1i32, 0i32, 1i32, 0i32]
+    let short4: [i32; 4] = [0i32; 4]
+    let left: [i32; 8] = [0x5A5A5A5Ai32; 8]
+    let right: [i32; 8] = [0x5A5A5A5Ai32; 8]
+    let left_short: [i32; 4] = [0x5A5A5A5Ai32; 4]
+    let right_short: [i32; 4] = [0x5A5A5A5Ai32; 4]
+
+    assert native_codec_stereo_midside_decode_i32(short4, side, mut left, mut right, 8u32) == -1i32
+    assert native_codec_stereo_midside_decode_i32(mid, short4, mut left, mut right, 8u32) == -1i32
+    assert native_codec_stereo_midside_decode_i32(mid, side, mut left_short, mut right, 8u32) == -1i32
+    assert native_codec_stereo_midside_decode_i32(mid, side, mut left, mut right_short, 8u32) == -1i32
+    assert native_codec_stereo_midside_decode_i32(mid, side, mut left, mut right, 0xFFFFFFFFu32) == -1i32
+
+    for i in 0u64..8u64 {
+        assert left[i] == 0x5A5A5A5Ai32
+        assert right[i] == 0x5A5A5A5Ai32
+    }
+    for i in 0u64..4u64 {
+        assert left_short[i] == 0x5A5A5A5Ai32
+        assert right_short[i] == 0x5A5A5A5Ai32
+    }
+
+    // count == 0 is valid and leaves outputs untouched.
+    assert native_codec_stereo_midside_decode_i32(mid, side, mut left, mut right, 0u32) == 0i32
+    for i in 0u64..8u64 {
+        assert left[i] == 0x5A5A5A5Ai32
+        assert right[i] == 0x5A5A5A5Ai32
+    }
+}
+
+// ============================================================================
+// 8. Zero heap allocation budget across all three kernels
+// ============================================================================
+
+test "flac_lpc kernels run with zero heap allocations" {
+    let fixed: [i32; 8] = [0i32; 8]
+    fixed[0] = 5i32
+    fixed[1] = 8i32
+    let fir: [i32; 8] = [0i32; 8]
+    fir[0] = 5i32
+    fir[1] = 8i32
+    let coeffs: [i32; 2] = [2i32, -1i32]
+
+    let src_left: [i32; 8] = [10i32, -5i32, 0i32, 3i32, -3i32, 100i32, -100i32, 7i32]
+    let src_right: [i32; 8] = [4i32, -5i32, 1i32, -4i32, 4i32, -50i32, 50i32, 0i32]
+    let mid: [i32; 8] = [0i32; 8]
+    let side: [i32; 8] = [0i32; 8]
+    lpc_t_ref_midside_encode(src_left, src_right, 8u32, mut mid, mut side)
+    let left: [i32; 8] = [0i32; 8]
+    let right: [i32; 8] = [0i32; 8]
+
+    let (r1, r2, r3) = lpc_t_zero_alloc_all(
+        mut fixed, mut fir, coeffs,
+        mid, side, mut left, mut right,
+    )
+    assert r1 == 8i32
+    assert r2 == 8i32
+    assert r3 == 8i32
+    for i in 0u64..8u64 {
+        assert fixed[i] == 5i32 + 3i32 * i.to_i32()
+        assert fir[i] == 5i32 + 3i32 * i.to_i32()
+        assert left[i] == src_left[i]
+        assert right[i] == src_right[i]
+    }
+}

@@ -1,0 +1,592 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Portable Blood kernels for PPU func_000B0880 and func_0027FDF0.
+//
+// Source: infamous-recomp/ppu_native_hot.h
+//   - ppu_native_000B0880 (lines 2956-3208): renderer draw-list node/material
+//     setup.  Deduplicates a node by a 16-byte key in a chained hash table,
+//     allocates/initializes a 0x60-byte node block when absent, and appends
+//     draw entries to an 8-slot chunked array (0x40-byte overflow chunks).
+//     A second hash-table lookup keyed by the 8-byte r4 pair registers a
+//     0x10-byte inner node and either inserts it into a map or appends it to
+//     the flat {data, count} array at obj+4.
+//   - ppu_native_0027FDF0 (lines 1793-1902): visibility/update dispatcher.
+//     Chooses between vtable slot +0x9C, func_000285A0 on [obj+0x160], or
+//     vtable slot +0x8C; only a result of exactly 1 runs the cleanup chain
+//     (func_00354D88, func_0016DDD8, then func_00114250 / func_00202E98 when
+//     the low byte of func_0016DDD8's result is nonzero).
+//
+// The kernels below port every pure-memory load/store, hash computation,
+// branch decision, and chunk/list layout 1:1.  Engine calls with side effects
+// outside guest memory (allocators 00362410/003624D0 and container helpers
+// 004841C0/00484308/00484568/00484EE0/00485168/00485400/00485588, plus
+// 0027FDF0's guest call dispatch) are represented by explicit plan/result
+// parameters and status returns, so no guest code is executed and no heap
+// allocation occurs.
+//
+// All guest 32-bit words are big-endian.  Every kernel validates its guest
+// ranges against vm.len() before reading or writing and never traps on an
+// out-of-bounds EA.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Guest layout constants (addresses in bytes).
+// ----------------------------------------------------------------------------
+
+// func_004841F0 chained hash table (embedded at obj+0x24):
+//   +0x00 : bucket_count (BE u32, unsigned divisor; 0 = empty table)
+//   +0x04 : buckets_ea   (BE u32)
+//   bucket[i]            (BE u32) -> first entry
+//   entry:
+//     +0x00 : hash (BE u32)
+//     +0x04 : key[0]
+//     +0x08 : key[1]
+//     +0x0C : key[2]
+//     +0x10 : key[3]
+//     +0x14 : value / returned entry pointer (returned pointer is entry+0x14)
+//     +0x18 : next entry (BE u32, 0 = end)
+priv const B0880_HASH_TABLE_BYTES: u64 = 8u64
+priv const B0880_HASH_ENTRY_BYTES: u64 = 0x1Cu64
+priv const B0880_HASH_ENTRY_VALUE_OFF: u64 = 0x14u64
+priv const B0880_HASH_ENTRY_NEXT_OFF: u64 = 0x18u64
+priv const B0880_HASH_ENTRY_KEY_OFF: u64 = 4u64
+
+// 0x60-byte node block created at loc_000B09E0:
+//   +0x00 : [r5+0] (BE u32)
+//   +0x04 : [r5+4] (BE u32)
+//   +0x08 : 0
+//   +0x0C : 0
+//   +0x10 : embedded chunk header { data_ea = block+0x20, count = 0,
+//            next_ea at header+0x30 (= block+0x40) }
+//   +0x40 : 0 (embedded chunk header next link)
+//   +0x50 : header_ea = block+0x10
+priv const B0880_NODE_BYTES: u64 = 0x60u64
+priv const B0880_NODE_HEADER_OFF: u64 = 0x10u64
+priv const B0880_NODE_DATA_OFF: u64 = 0x20u64
+priv const B0880_NODE_HEADER_HOLDER_OFF: u64 = 0x50u64
+
+// Chunked array header / overflow chunk layout:
+//   header+0x00 : data_ea (BE u32)
+//   header+0x04 : count   (BE u32; signed compare <= 7 keeps current chunk)
+//   header+0x30 : next chunk header EA (BE u32, 0 = none)
+// Initial embedded header is at block+0x10, data at block+0x20 (8 x u32).
+// Overflow chunks are 0x40 bytes: header at +0x00, data at +0x10 (8 x u32),
+// next link at +0x30.
+priv const B0880_CHUNK_HEADER_BYTES: u64 = 8u64
+priv const B0880_CHUNK_LINK_OFF: u64 = 0x30u64
+priv const B0880_CHUNK_DATA_OFF: u64 = 0x10u64
+priv const B0880_CHUNK_BYTES: u64 = 0x40u64
+priv const B0880_CHUNK_CAPACITY_SIGNED: i32 = 7i32
+
+// 0x10-byte inner node created at loc_000B0AA0.
+priv const B0880_INNER_NODE_BYTES: u64 = 0x10u64
+
+// 000B0880 object fields.
+priv const B0880_OBJ_FIRST_TABLE_OFF: u64 = 0x24u64
+priv const B0880_OBJ_SECONDARY_FLAG_OFF: u64 = 0x58u64
+
+// 0027FDF0 object / vtable fields.
+priv const B0880_DISPATCH_OBJ_258_OFF: u64 = 0x258u64
+priv const B0880_DISPATCH_OBJ_160_OFF: u64 = 0x160u64
+priv const B0880_DISPATCH_VTABLE_9C_OFF: u64 = 0x9Cu64
+priv const B0880_DISPATCH_VTABLE_8C_OFF: u64 = 0x8Cu64
+priv const B0880_DISPATCH_OPD_BYTES: u64 = 8u64
+priv const B0880_DISPATCH_STATE_PTR_OFF: u64 = 0x11Cu64
+priv const B0880_DISPATCH_FINALIZE_ARG_OFF: u32 = 0x120u32
+pub const B0880_FUNC_000285A0: u32 = 0x000285A0u32
+
+pub const B0880_DISPATCH_INVALID: u32 = 0u32
+pub const B0880_DISPATCH_VTABLE_9C: u32 = 1u32
+pub const B0880_DISPATCH_ANIM_160: u32 = 2u32
+pub const B0880_DISPATCH_VTABLE_8C: u32 = 3u32
+
+pub const B0880_CLEANUP_DISPATCH: u32 = 1u32
+pub const B0880_CLEANUP_STATE_CHECK: u32 = 2u32
+pub const B0880_CLEANUP_STATE_UPDATE: u32 = 4u32
+pub const B0880_CLEANUP_FINALIZE: u32 = 8u32
+
+// ----------------------------------------------------------------------------
+// Guest-memory helpers (big-endian u32, bounds checks).
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn b0880_ld32(vm: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_be(vm, off)
+}
+
+@inline
+@overflow(wrap)
+priv fn b0880_st32(mut vm: [u8], off: u64, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, off, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn b0880_range_ok(vm: [u8], ea: u32, bytes: u64) -> bool {
+    ea.to_u64() + bytes <= vm.len()
+}
+
+// ============================================================================
+// 1. func_004841F0 -- chained hash-table lookup (called by 000B0880 at 0xB0910)
+//
+// Computes h = (k0 ^ k1) ^ (k2 ^ k3).  Bucket index is computed with the
+// lifted signed-32 quotient/product sequence:
+//   q      = (u32)h / (u32)count          (unsigned 32-bit division)
+//   prod   = sign_extend(q) * sign_extend(count)   (wrapping 64-bit)
+//   rem    = (u64)h - prod                (wrapping 64-bit)
+//   index  = (u32)rem << 2                (rlwinm 2,0,29)
+// For normal nonnegative counts this equals h % count; for high-bit counts
+// the lifted sequence is reproduced bit-exactly.
+//
+// Returns status (1 = found, 0 = not found, -1 = OOB) and the entry pointer
+// (entry + 0x14) when found.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn b0880_hash_lookup_status(
+    vm: [u8],
+    table_ea: u32,
+    k0: u32,
+    k1: u32,
+    k2: u32,
+    k3: u32,
+) -> (i32, u32) {
+    if !b0880_range_ok(vm, table_ea, B0880_HASH_TABLE_BYTES) {
+        return (-1i32, 0u32)
+    }
+    let table_off = table_ea.to_u64()
+    let bucket_count = b0880_ld32(vm, table_off)
+    if bucket_count == 0u32 {
+        return (0i32, 0u32)
+    }
+
+    let buckets_ea = b0880_ld32(vm, table_off + 4u64)
+    let h = (k0 ^ k1) ^ (k2 ^ k3)
+
+    let q_u32 = h / bucket_count
+    let q_i64 = q_u32.to_i32().to_i64()
+    let count_i64 = bucket_count.to_i32().to_i64()
+    let prod_u64 = (q_i64 * count_i64).to_u64()
+    let rem_u64 = h.to_u64().wrapping_sub(prod_u64)
+    let bucket_index = (rem_u64.to_u32() << 2u32) & 0xFFFFFFFCu32
+    let bucket_ea = buckets_ea.wrapping_add(bucket_index)
+    if !b0880_range_ok(vm, bucket_ea, 4u64) {
+        return (-1i32, 0u32)
+    }
+
+    let entry_ea = b0880_ld32(vm, bucket_ea.to_u64())
+    while entry_ea != 0u32 {
+        if !b0880_range_ok(vm, entry_ea, B0880_HASH_ENTRY_BYTES) {
+            return (-1i32, 0u32)
+        }
+        let entry_off = entry_ea.to_u64()
+        if b0880_ld32(vm, entry_off) == h
+            && b0880_ld32(vm, entry_off + B0880_HASH_ENTRY_KEY_OFF) == k0
+            && b0880_ld32(vm, entry_off + B0880_HASH_ENTRY_KEY_OFF + 4u64) == k1
+            && b0880_ld32(vm, entry_off + B0880_HASH_ENTRY_KEY_OFF + 8u64) == k2
+            && b0880_ld32(vm, entry_off + B0880_HASH_ENTRY_KEY_OFF + 12u64) == k3 {
+            return (1i32, entry_ea.wrapping_add(B0880_HASH_ENTRY_VALUE_OFF.to_u32()))
+        }
+        entry_ea = b0880_ld32(vm, entry_off + B0880_HASH_ENTRY_NEXT_OFF)
+    }
+    (0i32, 0u32)
+}
+
+// Public kernel: returns entry+0x14 when found, 0 when absent or OOB.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_000b0880_hash_lookup(
+    vm: [u8],
+    table_ea: u32,
+    k0: u32,
+    k1: u32,
+    k2: u32,
+    k3: u32,
+) -> u32 {
+    let (status, entry_ptr) = b0880_hash_lookup_status(vm, table_ea, k0, k1, k2, k3)
+    if status == 1i32 { entry_ptr } else { 0u32 }
+}
+
+// ============================================================================
+// 2. Key construction and first-stage resolve (lines 2974-3015)
+//
+// Stack key at r1+0x78:
+//   key[0] = [r5+0], key[1] = [r5+4], key[2] = [r4+0], key[3] = [r4+4]
+// ============================================================================
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_000b0880_build_key(
+    vm: [u8],
+    r4_ea: u32,
+    r5_ea: u32,
+) -> (bool, u32, u32, u32, u32) {
+    if !b0880_range_ok(vm, r4_ea, 8u64) || !b0880_range_ok(vm, r5_ea, 8u64) {
+        return (false, 0u32, 0u32, 0u32, 0u32)
+    }
+    let r4_off = r4_ea.to_u64()
+    let r5_off = r5_ea.to_u64()
+    (
+        true,
+        b0880_ld32(vm, r5_off),
+        b0880_ld32(vm, r5_off + 4u64),
+        b0880_ld32(vm, r4_off),
+        b0880_ld32(vm, r4_off + 4u64),
+    )
+}
+
+// Full first stage: build key from r4/r5, look up table at obj+0x24, and on a
+// hit read [entry_ptr] into the node pointer slot (the original stack+0x70).
+// Returns (status, node_ea, entry_ptr_ea):
+//   status 1  = found, node_ea = [entry_ptr_ea]
+//   status 0  = not found (caller allocates/initializes a 0x60 block)
+//   status -1 = out-of-bounds guest range
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_000b0880_first_stage(
+    vm: [u8],
+    obj_ea: u32,
+    r4_ea: u32,
+    r5_ea: u32,
+) -> (i32, u32, u32) {
+    if !b0880_range_ok(vm, obj_ea, B0880_OBJ_FIRST_TABLE_OFF + B0880_HASH_TABLE_BYTES) {
+        return (-1i32, 0u32, 0u32)
+    }
+    let (key_ok, k0, k1, k2, k3) = native_000b0880_build_key(vm, r4_ea, r5_ea)
+    if !key_ok {
+        return (-1i32, 0u32, 0u32)
+    }
+    let table_ea = obj_ea.wrapping_add(B0880_OBJ_FIRST_TABLE_OFF.to_u32())
+    let (status, entry_ptr) = b0880_hash_lookup_status(vm, table_ea, k0, k1, k2, k3)
+    if status < 0i32 {
+        return (-1i32, 0u32, 0u32)
+    }
+    if status == 0i32 {
+        return (0i32, 0u32, 0u32)
+    }
+    if !b0880_range_ok(vm, entry_ptr, 4u64) {
+        return (-1i32, 0u32, 0u32)
+    }
+    let node_ea = b0880_ld32(vm, entry_ptr.to_u64())
+    (1i32, node_ea, entry_ptr)
+}
+
+// ============================================================================
+// 3. New 0x60-byte node initialization (loc_000B09E0)
+//
+// Direct stores performed by 000B0880 around func_004841C0:
+//   [block+0x00] = [r5+0]        [block+0x04] = [r5+4]
+//   [block+0x08] = 0             [block+0x0C] = 0
+//   [block+0x10] = block+0x20    [block+0x14] = 0
+//   [block+0x40] = 0             [block+0x50] = block+0x10
+// All other bytes are left untouched, exactly as the lifted stores do.
+// Returns 0 on success, -1 on OOB (with no bytes modified).
+// ============================================================================
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_000b0880_init_node(
+    mut vm: [u8],
+    block_ea: u32,
+    r5_ea: u32,
+) -> i32 {
+    if !b0880_range_ok(vm, block_ea, B0880_NODE_BYTES)
+        || !b0880_range_ok(vm, r5_ea, 8u64) {
+        return -1i32
+    }
+    let block_off = block_ea.to_u64()
+    let r5_off = r5_ea.to_u64()
+    let r5_0 = b0880_ld32(vm, r5_off)
+    let r5_4 = b0880_ld32(vm, r5_off + 4u64)
+    let header_ea = block_ea.wrapping_add(B0880_NODE_HEADER_OFF.to_u32())
+    let data_ea = block_ea.wrapping_add(B0880_NODE_DATA_OFF.to_u32())
+
+    b0880_st32(mut vm, block_off, r5_0)
+    b0880_st32(mut vm, block_off + 4u64, r5_4)
+    b0880_st32(mut vm, block_off + 8u64, 0u32)
+    b0880_st32(mut vm, block_off + 12u64, 0u32)
+    b0880_st32(mut vm, block_off + 16u64, data_ea)
+    b0880_st32(mut vm, block_off + 20u64, 0u32)
+    // The original also calls func_004841C0(block+0x10) here.  That opaque
+    // constructor is external to the pure-memory layout; the lifted direct
+    // stores after it are reproduced below.
+    b0880_st32(mut vm, block_off + 0x40u64, 0u32)
+    b0880_st32(mut vm, block_off + B0880_NODE_HEADER_HOLDER_OFF, header_ea)
+    0i32
+}
+
+// ============================================================================
+// 4. Chunked-array append (loc_000B092C / loc_000B097C)
+//
+// node+0x50 holds the current chunk header.  When the header count is
+// signed-greater than 7, a 0x40-byte overflow chunk is initialized and linked:
+//   [new+0x30] = 0, [new+0x04] = 0, [new+0x00] = new+0x10
+//   [old_header+0x30] = new, [node+0x50] = new
+// Then [header+4] is incremented and [data + (count << 2)] = [value_ea].
+//
+// new_chunk_ea is the preallocated 0x40-byte chunk supplied by the caller's
+// allocator (func_00362410(0x40, obj+0x34)); it is only touched on rollover.
+// Returns 0 on success, -1 on OOB / missing chunk (no bytes modified).
+// ============================================================================
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_000b0880_append_chunked(
+    mut vm: [u8],
+    node_ea: u32,
+    value_ea: u32,
+    new_chunk_ea: u32,
+) -> i32 {
+    if !b0880_range_ok(vm, node_ea, B0880_NODE_HEADER_HOLDER_OFF + 4u64)
+        || !b0880_range_ok(vm, value_ea, 4u64) {
+        return -1i32
+    }
+    let node_off = node_ea.to_u64()
+    let header_ea = b0880_ld32(vm, node_off + B0880_NODE_HEADER_HOLDER_OFF)
+    if !b0880_range_ok(vm, header_ea, B0880_CHUNK_HEADER_BYTES) {
+        return -1i32
+    }
+    let header_off = header_ea.to_u64()
+    let count = b0880_ld32(vm, header_off + 4u64)
+    let header_off_use = header_off
+
+    if count.to_i32() > B0880_CHUNK_CAPACITY_SIGNED {
+        if new_chunk_ea == 0u32 {
+            return -1i32
+        }
+        if !b0880_range_ok(vm, new_chunk_ea, B0880_CHUNK_BYTES)
+            || !b0880_range_ok(vm, header_ea, B0880_CHUNK_LINK_OFF + 4u64) {
+            return -1i32
+        }
+        let new_off = new_chunk_ea.to_u64()
+        let new_data_ea = new_chunk_ea.wrapping_add(B0880_CHUNK_DATA_OFF.to_u32())
+        b0880_st32(mut vm, new_off + B0880_CHUNK_LINK_OFF, 0u32)
+        b0880_st32(mut vm, new_off + 4u64, 0u32)
+        b0880_st32(mut vm, new_off, new_data_ea)
+        b0880_st32(mut vm, header_off + B0880_CHUNK_LINK_OFF, new_chunk_ea)
+        b0880_st32(mut vm, node_off + B0880_NODE_HEADER_HOLDER_OFF, new_chunk_ea)
+        header_off_use = new_off
+        count = 0u32
+    }
+
+    let data_ea = b0880_ld32(vm, header_off_use)
+    let slot_ea = data_ea.wrapping_add((count << 2u32) & 0xFFFFFFFCu32)
+    if !b0880_range_ok(vm, slot_ea, 4u64) {
+        return -1i32
+    }
+    let value = b0880_ld32(vm, value_ea.to_u64())
+    let next_count = count.wrapping_add(1u32)
+    b0880_st32(mut vm, header_off_use + 4u64, next_count)
+    b0880_st32(mut vm, slot_ea.to_u64(), value)
+    0i32
+}
+
+// ============================================================================
+// 5. Secondary 0x10-byte inner node + flat array append (lines 3107-3201)
+// ============================================================================
+
+// loc_000B0AA0 direct stores for the 0x10-byte inner node:
+//   [block+0x00] = [r4+0], [block+0x04] = [r4+4],
+//   [block+0x08] = 0,      [block+0x0C] = 0.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_000b0880_init_inner_node(
+    mut vm: [u8],
+    block_ea: u32,
+    r4_ea: u32,
+) -> i32 {
+    if !b0880_range_ok(vm, block_ea, B0880_INNER_NODE_BYTES)
+        || !b0880_range_ok(vm, r4_ea, 8u64) {
+        return -1i32
+    }
+    let block_off = block_ea.to_u64()
+    let r4_off = r4_ea.to_u64()
+    let r4_0 = b0880_ld32(vm, r4_off)
+    let r4_4 = b0880_ld32(vm, r4_off + 4u64)
+    b0880_st32(mut vm, block_off, r4_0)
+    b0880_st32(mut vm, block_off + 4u64, r4_4)
+    b0880_st32(mut vm, block_off + 8u64, 0u32)
+    b0880_st32(mut vm, block_off + 12u64, 0u32)
+    0i32
+}
+
+// Tail of loc_000B0B0C after func_00485400 has ensured capacity:
+//   count = [array+4], data = [array+0]
+//   [data + (count << 2)] = [value_ea], [array+4] = count + 1
+// Returns 0 on success, -1 on OOB (no bytes modified).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_000b0880_append_flat(
+    mut vm: [u8],
+    array_ea: u32,
+    value_ea: u32,
+) -> i32 {
+    if !b0880_range_ok(vm, array_ea, 8u64) || !b0880_range_ok(vm, value_ea, 4u64) {
+        return -1i32
+    }
+    let array_off = array_ea.to_u64()
+    let data_ea = b0880_ld32(vm, array_off)
+    let count = b0880_ld32(vm, array_off + 4u64)
+    let slot_ea = data_ea.wrapping_add((count << 2u32) & 0xFFFFFFFCu32)
+    if !b0880_range_ok(vm, slot_ea, 4u64) {
+        return -1i32
+    }
+    let value = b0880_ld32(vm, value_ea.to_u64())
+    b0880_st32(mut vm, array_off + 4u64, count.wrapping_add(1u32))
+    b0880_st32(mut vm, slot_ea.to_u64(), value)
+    0i32
+}
+
+// Branch selector at line 3160: [obj+0x58] != 0 chooses the
+// func_00485588 map-insert path; == 0 chooses the func_00485400 flat-append
+// path.  Returns 1, 0, or -1 when obj+0x58 is out of bounds.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_000b0880_secondary_branch(vm: [u8], obj_ea: u32) -> i32 {
+    let flag_off = obj_ea.to_u64() + B0880_OBJ_SECONDARY_FLAG_OFF
+    if flag_off + 1u64 > vm.len() {
+        return -1i32
+    }
+    if vm[flag_off] != 0u8 { 1i32 } else { 0i32 }
+}
+
+// Found branch of func_00484308: if lookup_result_ea != 0 read [lookup_result].
+// Returns (status, value_ea): 1 = found/read, 0 = lookup_result_ea == 0
+// (caller initializes a 0x10-byte inner node), -1 = OOB.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_000b0880_secondary_value(
+    vm: [u8],
+    lookup_result_ea: u32,
+) -> (i32, u32) {
+    if lookup_result_ea == 0u32 {
+        return (0i32, 0u32)
+    }
+    if !b0880_range_ok(vm, lookup_result_ea, 4u64) {
+        return (-1i32, 0u32)
+    }
+    (1i32, b0880_ld32(vm, lookup_result_ea.to_u64()))
+}
+
+// ============================================================================
+// 6. func_0027FDF0 dispatch decision (lines 1806-1856)
+//
+// Priority:
+//   1. [obj+0x258] != 0 -> vtable slot +0x9C (OPD pointer -> target/toc)
+//   2. else [obj+0x160] != 0 -> func_000285A0([obj+0x160])
+//   3. else vtable slot +0x8C
+// Returns (kind, opd_ea, target_ea, toc_ea, arg_ea); kind 0 means OOB.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn b0880_vtable_dispatch_plan(
+    vm: [u8],
+    obj_ea: u32,
+    slot_off: u64,
+    kind: u32,
+) -> (u32, u32, u32, u32, u32) {
+    if !b0880_range_ok(vm, obj_ea, 4u64) {
+        return (B0880_DISPATCH_INVALID, 0u32, 0u32, 0u32, 0u32)
+    }
+    let vt_ea = b0880_ld32(vm, obj_ea.to_u64())
+    if !b0880_range_ok(vm, vt_ea, slot_off + 4u64) {
+        return (B0880_DISPATCH_INVALID, 0u32, 0u32, 0u32, 0u32)
+    }
+    let opd_ea = b0880_ld32(vm, vt_ea.to_u64() + slot_off)
+    if !b0880_range_ok(vm, opd_ea, B0880_DISPATCH_OPD_BYTES) {
+        return (B0880_DISPATCH_INVALID, 0u32, 0u32, 0u32, 0u32)
+    }
+    let opd_off = opd_ea.to_u64()
+    (
+        kind,
+        opd_ea,
+        b0880_ld32(vm, opd_off),
+        b0880_ld32(vm, opd_off + 4u64),
+        obj_ea,
+    )
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_0027fdf0_dispatch_plan(
+    vm: [u8],
+    obj_ea: u32,
+) -> (u32, u32, u32, u32, u32) {
+    if !b0880_range_ok(vm, obj_ea, B0880_DISPATCH_OBJ_258_OFF + 4u64) {
+        return (B0880_DISPATCH_INVALID, 0u32, 0u32, 0u32, 0u32)
+    }
+    let obj_off = obj_ea.to_u64()
+    let f258 = b0880_ld32(vm, obj_off + B0880_DISPATCH_OBJ_258_OFF)
+    if f258 != 0u32 {
+        return b0880_vtable_dispatch_plan(
+            vm,
+            obj_ea,
+            B0880_DISPATCH_VTABLE_9C_OFF,
+            B0880_DISPATCH_VTABLE_9C,
+        )
+    }
+    let f160 = b0880_ld32(vm, obj_off + B0880_DISPATCH_OBJ_160_OFF)
+    if f160 != 0u32 {
+        return (
+            B0880_DISPATCH_ANIM_160,
+            0u32,
+            B0880_FUNC_000285A0,
+            0u32,
+            f160,
+        )
+    }
+    b0880_vtable_dispatch_plan(
+        vm,
+        obj_ea,
+        B0880_DISPATCH_VTABLE_8C_OFF,
+        B0880_DISPATCH_VTABLE_8C,
+    )
+}
+
+// ============================================================================
+// 7. func_0027FDF0 cleanup decision (lines 1857-1895)
+//
+// When dispatch_result != 1 the function returns immediately with no cleanup.
+// When dispatch_result == 1:
+//   - always call func_00354D88(obj)
+//   - always call func_0016DDD8(obj); use low byte of its result
+//   - if that byte is nonzero:
+//       state_arg    = [obj+0x11C] -> func_00114250(state_arg)
+//       finalize_arg = obj+0x120   -> func_00202E98(finalize_arg)
+// Returns (valid, action_mask, state_arg_ea, finalize_arg_ea, result).
+// action_mask bits use B0880_CLEANUP_*.
+// ============================================================================
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_0027fdf0_cleanup_plan(
+    vm: [u8],
+    obj_ea: u32,
+    dispatch_result: u32,
+    state_check_byte: u32,
+) -> (bool, u32, u32, u32, u32) {
+    if dispatch_result != 1u32 {
+        return (true, 0u32, 0u32, 0u32, dispatch_result)
+    }
+    let base_mask = B0880_CLEANUP_DISPATCH | B0880_CLEANUP_STATE_CHECK
+    if (state_check_byte & 0xFFu32) == 0u32 {
+        return (true, base_mask, 0u32, 0u32, dispatch_result)
+    }
+    let obj_off = obj_ea.to_u64()
+    if obj_off + B0880_DISPATCH_FINALIZE_ARG_OFF.to_u64() > vm.len() {
+        return (false, 0u32, 0u32, 0u32, dispatch_result)
+    }
+    let state_arg = b0880_ld32(vm, obj_off + B0880_DISPATCH_STATE_PTR_OFF)
+    let finalize_arg = obj_ea.wrapping_add(B0880_DISPATCH_FINALIZE_ARG_OFF)
+    (
+        true,
+        base_mask | B0880_CLEANUP_STATE_UPDATE | B0880_CLEANUP_FINALIZE,
+        state_arg,
+        finalize_arg,
+        dispatch_result,
+    )
+}

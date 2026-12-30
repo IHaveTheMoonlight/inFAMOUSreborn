@@ -1,0 +1,645 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, edge-case, bounds & zero-allocation tests for
+// ppu_000b0880_blood.blood (func_000B0880 + func_0027FDF0).
+//
+// Every test name contains "000b0880" so
+//   blood test infamous_recompiled -k 000b0880
+// runs the complete suite.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn b0880_t_hash_lookup(
+    vm: [u8],
+    table_ea: u32,
+    k0: u32,
+    k1: u32,
+    k2: u32,
+    k3: u32,
+) -> u32 {
+    native_000b0880_hash_lookup(vm, table_ea, k0, k1, k2, k3)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn b0880_t_build_key(vm: [u8], r4_ea: u32, r5_ea: u32) -> (bool, u32, u32, u32, u32) {
+    native_000b0880_build_key(vm, r4_ea, r5_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn b0880_t_first_stage(vm: [u8], obj_ea: u32, r4_ea: u32, r5_ea: u32) -> (i32, u32, u32) {
+    native_000b0880_first_stage(vm, obj_ea, r4_ea, r5_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn b0880_t_init_node(mut vm: [u8], block_ea: u32, r5_ea: u32) -> i32 {
+    native_000b0880_init_node(mut vm, block_ea, r5_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn b0880_t_append_chunked(
+    mut vm: [u8],
+    node_ea: u32,
+    value_ea: u32,
+    new_chunk_ea: u32,
+) -> i32 {
+    native_000b0880_append_chunked(mut vm, node_ea, value_ea, new_chunk_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn b0880_t_init_inner_node(mut vm: [u8], block_ea: u32, r4_ea: u32) -> i32 {
+    native_000b0880_init_inner_node(mut vm, block_ea, r4_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn b0880_t_append_flat(mut vm: [u8], array_ea: u32, value_ea: u32) -> i32 {
+    native_000b0880_append_flat(mut vm, array_ea, value_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn b0880_t_secondary_branch(vm: [u8], obj_ea: u32) -> i32 {
+    native_000b0880_secondary_branch(vm, obj_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn b0880_t_secondary_value(vm: [u8], lookup_result_ea: u32) -> (i32, u32) {
+    native_000b0880_secondary_value(vm, lookup_result_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn b0880_t_dispatch_plan(vm: [u8], obj_ea: u32) -> (u32, u32, u32, u32, u32) {
+    native_0027fdf0_dispatch_plan(vm, obj_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn b0880_t_cleanup_plan(
+    vm: [u8],
+    obj_ea: u32,
+    dispatch_result: u32,
+    state_check_byte: u32,
+) -> (bool, u32, u32, u32, u32) {
+    native_0027fdf0_cleanup_plan(vm, obj_ea, dispatch_result, state_check_byte)
+}
+
+// ----------------------------------------------------------------------------
+// Shared test helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn b0880_put32(mut vm: [u8], off: u64, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, off, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn b0880_get32(vm: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_be(vm, off)
+}
+
+@inline
+@overflow(wrap)
+priv fn b0880_fill(mut vm: [u8], value: u8) {
+    let i: u64 = 0u64
+    while i < vm.len() {
+        vm[i] = value
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn b0880_set_entry(
+    mut vm: [u8],
+    entry_ea: u32,
+    hash: u32,
+    k0: u32,
+    k1: u32,
+    k2: u32,
+    k3: u32,
+    value: u32,
+    next_ea: u32,
+) {
+    let o = entry_ea.to_u64()
+    b0880_put32(mut vm, o, hash)
+    b0880_put32(mut vm, o + 4u64, k0)
+    b0880_put32(mut vm, o + 8u64, k1)
+    b0880_put32(mut vm, o + 12u64, k2)
+    b0880_put32(mut vm, o + 16u64, k3)
+    b0880_put32(mut vm, o + 0x14u64, value)
+    b0880_put32(mut vm, o + 0x18u64, next_ea)
+}
+
+@overflow(wrap)
+priv fn b0880_set_table(
+    mut vm: [u8],
+    table_ea: u32,
+    bucket_count: u32,
+    buckets_ea: u32,
+) {
+    b0880_put32(mut vm, table_ea.to_u64(), bucket_count)
+    b0880_put32(mut vm, table_ea.to_u64() + 4u64, buckets_ea)
+}
+
+// ----------------------------------------------------------------------------
+// 1. Hash-table lookup (func_004841F0)
+// ----------------------------------------------------------------------------
+
+test "ppu_000b0880 hash lookup exact buckets, chains, signed modulo, and OOB" {
+    let vm: [u8; 8192] = [0u8; 8192]
+    let table: u32 = 0x100u32
+    let buckets: u32 = 0x200u32
+    let k0: u32 = 0x11223344u32
+    let k1: u32 = 0x55667788u32
+    let k2: u32 = 0x99AABBCCu32
+    let k3: u32 = 0xDDEEFF00u32
+    let h: u32 = (k0 ^ k1) ^ (k2 ^ k3)
+
+    // Empty table (bucket_count == 0) always returns 0.
+    b0880_set_table(mut vm, table, 0u32, buckets)
+    assert b0880_t_hash_lookup(vm, table, k0, k1, k2, k3) == 0u32
+
+    // Normal table: chain walks hash mismatch -> key mismatch -> match.
+    let count: u32 = 5u32
+    let idx = h % count
+    b0880_set_table(mut vm, table, count, buckets)
+    b0880_put32(mut vm, buckets.to_u64() + idx.to_u64() * 4u64, 0x1000u32)
+    b0880_set_entry(mut vm, 0x1000u32, h ^ 1u32, k0, k1, k2, k3, 0xAAAAu32, 0x1040u32)
+    b0880_set_entry(mut vm, 0x1040u32, h, k0, k1, k2, k3 ^ 1u32, 0xBBBBu32, 0x1080u32)
+    b0880_set_entry(mut vm, 0x1080u32, h, k0, k1, k2, k3, 0xCCCCu32, 0u32)
+    assert b0880_t_hash_lookup(vm, table, k0, k1, k2, k3) == 0x1080u32 + 0x14u32
+
+    // First entry match.
+    b0880_put32(mut vm, buckets.to_u64() + idx.to_u64() * 4u64, 0x1000u32)
+    b0880_set_entry(mut vm, 0x1000u32, h, k0, k1, k2, k3, 0xAAAAu32, 0u32)
+    assert b0880_t_hash_lookup(vm, table, k0, k1, k2, k3) == 0x1000u32 + 0x14u32
+
+    // Bucket slot empty -> not found.
+    b0880_put32(mut vm, buckets.to_u64() + idx.to_u64() * 4u64, 0u32)
+    assert b0880_t_hash_lookup(vm, table, k0, k1, k2, k3) == 0u32
+
+    // High-bit count/hash exercises the lifted signed quotient/product
+    // sequence: count=0x80000001, h=0xFFFFFFFF -> q=1,
+    // prod=0xFFFFFFFF80000001, rem=0x17FFFFFFE, low32=0x7FFFFFFE,
+    // rlwinm(...,2,0,29)=0xFFFFFFF8 -> bucket_ea = buckets - 8 (wraps).
+    let weird_table: u32 = 0x300u32
+    let weird_buckets: u32 = 0x400u32
+    let weird_count: u32 = 0x80000001u32
+    let wk0: u32 = 0xFFFFFFFFu32
+    let wk1: u32 = 0u32
+    let wk2: u32 = 0u32
+    let wk3: u32 = 0u32
+    let weird_bucket_ea: u32 = weird_buckets.wrapping_add(0xFFFFFFF8u32)
+    b0880_set_table(mut vm, weird_table, weird_count, weird_buckets)
+    b0880_put32(mut vm, weird_bucket_ea.to_u64(), 0x1C00u32)
+    b0880_set_entry(mut vm, 0x1C00u32, 0xFFFFFFFFu32, wk0, wk1, wk2, wk3, 0x1234u32, 0u32)
+    assert b0880_t_hash_lookup(vm, weird_table, wk0, wk1, wk2, wk3) == 0x1C00u32 + 0x14u32
+
+    // OOB table header (only 4 bytes available at end).
+    assert b0880_t_hash_lookup(vm, 8188u32, k0, k1, k2, k3) == 0u32
+
+    // OOB bucket pointer slot.
+    b0880_set_table(mut vm, table, 1u32, 0xFFFFFFFCu32)
+    assert b0880_t_hash_lookup(vm, table, k0, k1, k2, k3) == 0u32
+
+    // OOB entry (entry+0x1C crosses vm end).
+    b0880_set_table(mut vm, table, 1u32, buckets)
+    b0880_put32(mut vm, buckets.to_u64(), 8180u32)
+    assert b0880_t_hash_lookup(vm, table, k0, k1, k2, k3) == 0u32
+
+    // OOB next pointer in a non-matching chain.
+    b0880_set_table(mut vm, table, 1u32, buckets)
+    b0880_put32(mut vm, buckets.to_u64(), 0x1800u32)
+    b0880_set_entry(mut vm, 0x1800u32, h ^ 1u32, k0, k1, k2, k3, 0u32, 8180u32)
+    assert b0880_t_hash_lookup(vm, table, k0, k1, k2, k3) == 0u32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Key construction and first-stage resolve (000B0880 entry)
+// ----------------------------------------------------------------------------
+
+test "ppu_000b0880 build key and first stage found, not-found, and OOB" {
+    let vm: [u8; 8192] = [0u8; 8192]
+    let r4: u32 = 0x100u32
+    let r5: u32 = 0x200u32
+    b0880_put32(mut vm, r4.to_u64(), 0xA1A2A3A4u32)
+    b0880_put32(mut vm, r4.to_u64() + 4u64, 0xB1B2B3B4u32)
+    b0880_put32(mut vm, r5.to_u64(), 0xC1C2C3C4u32)
+    b0880_put32(mut vm, r5.to_u64() + 4u64, 0xD1D2D3D4u32)
+
+    let (ok, k0, k1, k2, k3) = b0880_t_build_key(vm, r4, r5)
+    assert ok
+    assert k0 == 0xC1C2C3C4u32
+    assert k1 == 0xD1D2D3D4u32
+    assert k2 == 0xA1A2A3A4u32
+    assert k3 == 0xB1B2B3B4u32
+
+    let (bad4, z0, z1, z2, z3) = b0880_t_build_key(vm, 8188u32, r5)
+    assert !bad4
+    assert z0 == 0u32 && z1 == 0u32 && z2 == 0u32 && z3 == 0u32
+    let (bad5, w0, w1, w2, w3) = b0880_t_build_key(vm, r4, 8188u32)
+    assert !bad5
+    assert w0 == 0u32 && w1 == 0u32 && w2 == 0u32 && w3 == 0u32
+
+    let obj: u32 = 0x300u32
+    let table: u32 = obj + 0x24u32
+    let buckets: u32 = 0x400u32
+    let h = (k0 ^ k1) ^ (k2 ^ k3)
+    let idx = h % 1u32
+    b0880_set_table(mut vm, table, 1u32, buckets)
+    b0880_put32(mut vm, buckets.to_u64() + idx.to_u64() * 4u64, 0x1000u32)
+    b0880_set_entry(mut vm, 0x1000u32, h, k0, k1, k2, k3, 0x7777u32, 0u32)
+
+    let (st, node_ea, entry_ptr) = b0880_t_first_stage(vm, obj, r4, r5)
+    assert st == 1i32
+    assert node_ea == 0x7777u32
+    assert entry_ptr == 0x1000u32 + 0x14u32
+
+    // Change key source -> not found.
+    b0880_put32(mut vm, r4.to_u64(), 0xA1A2A3A5u32)
+    let (st2, node2, entry2) = b0880_t_first_stage(vm, obj, r4, r5)
+    assert st2 == 0i32
+    assert node2 == 0u32 && entry2 == 0u32
+
+    // OOB obj table range.
+    let (st3, _, _) = b0880_t_first_stage(vm, 8188u32, r4, r5)
+    assert st3 == -1i32
+    // OOB r4/r5 source range.
+    let (st4, _, _) = b0880_t_first_stage(vm, obj, 8188u32, r5)
+    assert st4 == -1i32
+    let (st5, _, _) = b0880_t_first_stage(vm, obj, r4, 8188u32)
+    assert st5 == -1i32
+    // OOB matched entry.
+    b0880_put32(mut vm, r4.to_u64(), 0xA1A2A3A4u32)
+    b0880_put32(mut vm, buckets.to_u64(), 8180u32)
+    let (st6, _, _) = b0880_t_first_stage(vm, obj, r4, r5)
+    assert st6 == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. 0x60-byte node initialization
+// ----------------------------------------------------------------------------
+
+test "ppu_000b0880 init node writes exact layout and preserves untouched bytes" {
+    let vm: [u8; 8192] = [0u8; 8192]
+    b0880_fill(mut vm, 0xAAu8)
+    let r5: u32 = 0x100u32
+    let block: u32 = 0x400u32
+    b0880_put32(mut vm, r5.to_u64(), 0x11223344u32)
+    b0880_put32(mut vm, r5.to_u64() + 4u64, 0x55667788u32)
+
+    assert b0880_t_init_node(mut vm, block, r5) == 0i32
+    let b = block.to_u64()
+    assert b0880_get32(vm, b) == 0x11223344u32
+    assert b0880_get32(vm, b + 4u64) == 0x55667788u32
+    assert b0880_get32(vm, b + 8u64) == 0u32
+    assert b0880_get32(vm, b + 12u64) == 0u32
+    assert b0880_get32(vm, b + 16u64) == block + 0x20u32
+    assert b0880_get32(vm, b + 20u64) == 0u32
+    assert b0880_get32(vm, b + 0x40u64) == 0u32
+    assert b0880_get32(vm, b + 0x50u64) == block + 0x10u32
+
+    // Bytes not written by the lifted stores remain poisoned.
+    assert vm[b + 0x18u64] == 0xAAu8
+    assert vm[b + 0x3Fu64] == 0xAAu8
+    assert vm[b + 0x44u64] == 0xAAu8
+    assert vm[b + 0x54u64] == 0xAAu8
+    assert vm[b + 0x5Fu64] == 0xAAu8
+    assert vm[b - 1u64] == 0xAAu8
+    assert vm[b + 0x60u64] == 0xAAu8
+
+    // OOB block / source must fail without touching memory.
+    let vm2: [u8; 256] = [0u8; 256]
+    b0880_fill(mut vm2, 0x55u8)
+    b0880_put32(mut vm2, 0u64, 0xDEADBEEFu32)
+    assert b0880_t_init_node(mut vm2, 0x100u32 - 0x60u32 + 1u32, r5) == -1i32
+    assert b0880_t_init_node(mut vm2, 0u32, 252u32) == -1i32
+    assert b0880_get32(vm2, 0u64) == 0xDEADBEEFu32
+    assert vm2[0x50u64] == 0x55u8
+}
+
+// ----------------------------------------------------------------------------
+// 4. Chunked-array append and overflow chunks
+// ----------------------------------------------------------------------------
+
+test "ppu_000b0880 append chunked fills 8 slots, rolls over, chains, signed count" {
+    let vm: [u8; 8192] = [0u8; 8192]
+    b0880_fill(mut vm, 0xCCu8)
+    let r5: u32 = 0x100u32
+    let node: u32 = 0x400u32
+    let value_ea: u32 = 0x300u32
+    b0880_put32(mut vm, r5.to_u64(), 0x11u32)
+    b0880_put32(mut vm, r5.to_u64() + 4u64, 0x22u32)
+    assert b0880_t_init_node(mut vm, node, r5) == 0i32
+
+    // First 8 entries stay in the embedded 8-slot chunk.
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let val = 0x1000u32 + i.to_u32()
+        b0880_put32(mut vm, value_ea.to_u64(), val)
+        assert b0880_t_append_chunked(mut vm, node, value_ea, 0u32) == 0i32
+        assert b0880_get32(vm, node.to_u64() + 0x10u64) == node + 0x20u32
+        assert b0880_get32(vm, node.to_u64() + 0x14u64) == (i + 1u64).to_u32()
+        assert b0880_get32(vm, node.to_u64() + 0x20u64 + i * 4u64) == val
+        i += 1u64
+    }
+    // No rollover was triggered; node holder still points to embedded header.
+    assert b0880_get32(vm, node.to_u64() + 0x50u64) == node + 0x10u32
+    assert b0880_get32(vm, node.to_u64() + 0x40u64) == 0u32
+
+    // 9th entry rolls over to a 0x40-byte chunk at 0x800.
+    let chunk1: u32 = 0x800u32
+    b0880_put32(mut vm, value_ea.to_u64(), 0x9999u32)
+    assert b0880_t_append_chunked(mut vm, node, value_ea, chunk1) == 0i32
+    assert b0880_get32(vm, node.to_u64() + 0x40u64) == chunk1
+    assert b0880_get32(vm, node.to_u64() + 0x50u64) == chunk1
+    assert b0880_get32(vm, chunk1.to_u64()) == chunk1 + 0x10u32
+    assert b0880_get32(vm, chunk1.to_u64() + 4u64) == 1u32
+    assert b0880_get32(vm, chunk1.to_u64() + 0x30u64) == 0u32
+    assert b0880_get32(vm, chunk1.to_u64() + 0x10u64) == 0x9999u32
+
+    // Fill chunk1 to 8 entries, then roll over again to chunk2.
+    let j: u64 = 0u64
+    while j < 7u64 {
+        let val = 0x2000u32 + j.to_u32()
+        b0880_put32(mut vm, value_ea.to_u64(), val)
+        assert b0880_t_append_chunked(mut vm, node, value_ea, 0u32) == 0i32
+        assert b0880_get32(vm, chunk1.to_u64() + 4u64) == (j + 2u64).to_u32()
+        assert b0880_get32(vm, chunk1.to_u64() + 0x10u64 + (j + 1u64) * 4u64) == val
+        j += 1u64
+    }
+    assert b0880_get32(vm, chunk1.to_u64() + 4u64) == 8u32
+    let chunk2: u32 = 0x900u32
+    b0880_put32(mut vm, value_ea.to_u64(), 0xABCDu32)
+    assert b0880_t_append_chunked(mut vm, node, value_ea, chunk2) == 0i32
+    assert b0880_get32(vm, chunk1.to_u64() + 0x30u64) == chunk2
+    assert b0880_get32(vm, node.to_u64() + 0x50u64) == chunk2
+    assert b0880_get32(vm, chunk2.to_u64()) == chunk2 + 0x10u32
+    assert b0880_get32(vm, chunk2.to_u64() + 4u64) == 1u32
+    assert b0880_get32(vm, chunk2.to_u64() + 0x10u64) == 0xABCDu32
+
+    // Signed count branch: count=0x80000000 is signed <= 7, so no rollover is
+    // attempted (new_chunk_ea == 0 is accepted) and (count << 2) wraps to 0.
+    let vm_signed: [u8; 8192] = [0u8; 8192]
+    let snode: u32 = 0x400u32
+    let sheader: u32 = 0x500u32
+    let sdata: u32 = 0x600u32
+    let svalue: u32 = 0x300u32
+    b0880_put32(mut vm_signed, snode.to_u64() + 0x50u64, sheader)
+    b0880_put32(mut vm_signed, sheader.to_u64(), sdata)
+    b0880_put32(mut vm_signed, sheader.to_u64() + 4u64, 0x80000000u32)
+    b0880_put32(mut vm_signed, svalue.to_u64(), 0x12345678u32)
+    assert b0880_t_append_chunked(mut vm_signed, snode, svalue, 0u32) == 0i32
+    assert b0880_get32(vm_signed, sheader.to_u64() + 4u64) == 0x80000001u32
+    assert b0880_get32(vm_signed, sdata.to_u64()) == 0x12345678u32
+
+    // Missing overflow chunk fails with no mutation.
+    let vm_noroll: [u8; 8192] = [0u8; 8192]
+    b0880_put32(mut vm_noroll, snode.to_u64() + 0x50u64, sheader)
+    b0880_put32(mut vm_noroll, sheader.to_u64(), sdata)
+    b0880_put32(mut vm_noroll, sheader.to_u64() + 4u64, 8u32)
+    b0880_put32(mut vm_noroll, svalue.to_u64(), 0x7777u32)
+    assert b0880_t_append_chunked(mut vm_noroll, snode, svalue, 0u32) == -1i32
+    assert b0880_get32(vm_noroll, sheader.to_u64() + 4u64) == 8u32
+    assert b0880_get32(vm_noroll, snode.to_u64() + 0x50u64) == sheader
+
+    // OOB node, value, header, chunk, and slot all fail cleanly.
+    assert b0880_t_append_chunked(mut vm_noroll, 8188u32, svalue, 0u32) == -1i32
+    assert b0880_t_append_chunked(mut vm_noroll, snode, 8189u32, 0u32) == -1i32
+    b0880_put32(mut vm_noroll, snode.to_u64() + 0x50u64, 0xFFFFFFFCu32)
+    assert b0880_t_append_chunked(mut vm_noroll, snode, svalue, 0u32) == -1i32
+    b0880_put32(mut vm_noroll, snode.to_u64() + 0x50u64, sheader)
+    b0880_put32(mut vm_noroll, sheader.to_u64() + 4u64, 8u32)
+    // Chunk at 8160 has only 32 bytes before vm end (< 0x40).
+    assert b0880_t_append_chunked(mut vm_noroll, snode, svalue, 8160u32) == -1i32
+    // Slot target OOB in the no-rollover path.
+    b0880_put32(mut vm_noroll, sheader.to_u64() + 4u64, 0u32)
+    b0880_put32(mut vm_noroll, sheader.to_u64(), 0xFFFFFFFCu32)
+    assert b0880_t_append_chunked(mut vm_noroll, snode, svalue, 0u32) == -1i32
+    assert b0880_get32(vm_noroll, sheader.to_u64() + 4u64) == 0u32
+}
+
+// ----------------------------------------------------------------------------
+// 5. Secondary 0x10-byte node, flat append, branch selector, lookup value
+// ----------------------------------------------------------------------------
+
+test "ppu_000b0880 secondary inner node, flat append, branch, and lookup value" {
+    let vm: [u8; 8192] = [0u8; 8192]
+    b0880_fill(mut vm, 0xAAu8)
+    let r4: u32 = 0x100u32
+    let block: u32 = 0x400u32
+    b0880_put32(mut vm, r4.to_u64(), 0xAABBCCDDu32)
+    b0880_put32(mut vm, r4.to_u64() + 4u64, 0xEEFF0011u32)
+
+    assert b0880_t_init_inner_node(mut vm, block, r4) == 0i32
+    let b = block.to_u64()
+    assert b0880_get32(vm, b) == 0xAABBCCDDu32
+    assert b0880_get32(vm, b + 4u64) == 0xEEFF0011u32
+    assert b0880_get32(vm, b + 8u64) == 0u32
+    assert b0880_get32(vm, b + 12u64) == 0u32
+    assert vm[b + 0x10u64] == 0xAAu8
+    assert vm[b - 1u64] == 0xAAu8
+    assert b0880_t_init_inner_node(mut vm, 8180u32, r4) == -1i32
+    assert b0880_t_init_inner_node(mut vm, block, 8188u32) == -1i32
+    assert b0880_get32(vm, b) == 0xAABBCCDDu32
+
+    // Flat {data, count} array append.
+    let array: u32 = 0x500u32
+    let data: u32 = 0x600u32
+    let value_ea: u32 = 0x300u32
+    b0880_put32(mut vm, array.to_u64(), data)
+    b0880_put32(mut vm, array.to_u64() + 4u64, 0u32)
+    b0880_put32(mut vm, value_ea.to_u64(), 0x1111u32)
+    assert b0880_t_append_flat(mut vm, array, value_ea) == 0i32
+    assert b0880_get32(vm, array.to_u64() + 4u64) == 1u32
+    assert b0880_get32(vm, data.to_u64()) == 0x1111u32
+    b0880_put32(mut vm, value_ea.to_u64(), 0x2222u32)
+    assert b0880_t_append_flat(mut vm, array, value_ea) == 0i32
+    assert b0880_get32(vm, array.to_u64() + 4u64) == 2u32
+    assert b0880_get32(vm, data.to_u64() + 4u64) == 0x2222u32
+
+    // Signed high-bit count wraps (count << 2) to zero, writing data[0].
+    b0880_put32(mut vm, array.to_u64() + 4u64, 0x80000000u32)
+    b0880_put32(mut vm, value_ea.to_u64(), 0x3333u32)
+    assert b0880_t_append_flat(mut vm, array, value_ea) == 0i32
+    assert b0880_get32(vm, array.to_u64() + 4u64) == 0x80000001u32
+    assert b0880_get32(vm, data.to_u64()) == 0x3333u32
+
+    // OOB array/value/slot.
+    assert b0880_t_append_flat(mut vm, 8188u32, value_ea) == -1i32
+    assert b0880_t_append_flat(mut vm, array, 8189u32) == -1i32
+    b0880_put32(mut vm, array.to_u64() + 4u64, 0u32)
+    b0880_put32(mut vm, array.to_u64(), 0xFFFFFFFCu32)
+    assert b0880_t_append_flat(mut vm, array, value_ea) == -1i32
+    assert b0880_get32(vm, array.to_u64() + 4u64) == 0u32
+
+    // Branch selector at obj+0x58.
+    let obj: u32 = 0x700u32
+    vm[obj.to_u64() + 0x58u64] = 0u8
+    assert b0880_t_secondary_branch(vm, obj) == 0i32
+    vm[obj.to_u64() + 0x58u64] = 1u8
+    assert b0880_t_secondary_branch(vm, obj) == 1i32
+    vm[obj.to_u64() + 0x58u64] = 0xFFu8
+    assert b0880_t_secondary_branch(vm, obj) == 1i32
+    assert b0880_t_secondary_branch(vm, 8191u32) == -1i32
+
+    // Secondary lookup value: 0 means allocate, nonzero reads [ptr].
+    let (s0, v0) = b0880_t_secondary_value(vm, 0u32)
+    assert s0 == 0i32 && v0 == 0u32
+    b0880_put32(mut vm, 0x800u64, 0x4242u32)
+    let (s1, v1) = b0880_t_secondary_value(vm, 0x800u32)
+    assert s1 == 1i32 && v1 == 0x4242u32
+    let (s2, v2) = b0880_t_secondary_value(vm, 8189u32)
+    assert s2 == -1i32 && v2 == 0u32
+}
+
+// ----------------------------------------------------------------------------
+// 6. func_0027FDF0 dispatch plan
+// ----------------------------------------------------------------------------
+
+test "ppu_000b0880 0027fdf0 dispatch plan branches, priority, and OOB" {
+    let vm: [u8; 8192] = [0u8; 8192]
+    let obj: u32 = 0x400u32
+    let vt: u32 = 0x800u32
+    let opd9c: u32 = 0x1000u32
+    let opd8c: u32 = 0x1100u32
+    b0880_put32(mut vm, obj.to_u64(), vt)
+    b0880_put32(mut vm, vt.to_u64() + 0x9Cu64, opd9c)
+    b0880_put32(mut vm, vt.to_u64() + 0x8Cu64, opd8c)
+    b0880_put32(mut vm, opd9c.to_u64(), 0x11111111u32)
+    b0880_put32(mut vm, opd9c.to_u64() + 4u64, 0x22222222u32)
+    b0880_put32(mut vm, opd8c.to_u64(), 0x33333333u32)
+    b0880_put32(mut vm, opd8c.to_u64() + 4u64, 0x44444444u32)
+
+    // [obj+0x258] != 0 wins even when [obj+0x160] is also nonzero.
+    b0880_put32(mut vm, obj.to_u64() + 0x258u64, 1u32)
+    b0880_put32(mut vm, obj.to_u64() + 0x160u64, 0x9999u32)
+    let (k1, opd1, tgt1, toc1, arg1) = b0880_t_dispatch_plan(vm, obj)
+    assert k1 == B0880_DISPATCH_VTABLE_9C
+    assert opd1 == opd9c
+    assert tgt1 == 0x11111111u32
+    assert toc1 == 0x22222222u32
+    assert arg1 == obj
+
+    // [obj+0x258] == 0, [obj+0x160] != 0 -> func_000285A0([obj+0x160]).
+    b0880_put32(mut vm, obj.to_u64() + 0x258u64, 0u32)
+    let (k2, opd2, tgt2, toc2, arg2) = b0880_t_dispatch_plan(vm, obj)
+    assert k2 == B0880_DISPATCH_ANIM_160
+    assert opd2 == 0u32 && toc2 == 0u32
+    assert tgt2 == B0880_FUNC_000285A0
+    assert arg2 == 0x9999u32
+
+    // Both zero -> vtable slot +0x8C.
+    b0880_put32(mut vm, obj.to_u64() + 0x160u64, 0u32)
+    let (k3, opd3, tgt3, toc3, arg3) = b0880_t_dispatch_plan(vm, obj)
+    assert k3 == B0880_DISPATCH_VTABLE_8C
+    assert opd3 == opd8c
+    assert tgt3 == 0x33333333u32
+    assert toc3 == 0x44444444u32
+    assert arg3 == obj
+
+    // OOB object fields.
+    let (k4, opd4, tgt4, toc4, arg4) = b0880_t_dispatch_plan(vm, 7589u32)
+    assert k4 == B0880_DISPATCH_INVALID
+    assert opd4 == 0u32 && tgt4 == 0u32 && toc4 == 0u32 && arg4 == 0u32
+
+    // OOB vtable pointer.
+    b0880_put32(mut vm, obj.to_u64(), 0xFFFFFFF0u32)
+    let (k5, opd5, tgt5, toc5, arg5) = b0880_t_dispatch_plan(vm, obj)
+    assert k5 == B0880_DISPATCH_INVALID
+    assert opd5 == 0u32 && tgt5 == 0u32 && toc5 == 0u32 && arg5 == 0u32
+
+    // OOB OPD slot pointer.
+    b0880_put32(mut vm, obj.to_u64(), vt)
+    b0880_put32(mut vm, vt.to_u64() + 0x8Cu64, 0xFFFFFFFCu32)
+    let (k6, opd6, tgt6, toc6, arg6) = b0880_t_dispatch_plan(vm, obj)
+    assert k6 == B0880_DISPATCH_INVALID
+    assert opd6 == 0u32 && tgt6 == 0u32 && toc6 == 0u32 && arg6 == 0u32
+
+    // OPD pointer only 4 bytes before vm end (needs 8 bytes).
+    b0880_put32(mut vm, vt.to_u64() + 0x8Cu64, 8188u32)
+    let (k7, opd7, tgt7, toc7, arg7) = b0880_t_dispatch_plan(vm, obj)
+    assert k7 == B0880_DISPATCH_INVALID
+    assert opd7 == 0u32 && tgt7 == 0u32 && toc7 == 0u32 && arg7 == 0u32
+}
+
+// ----------------------------------------------------------------------------
+// 7. func_0027FDF0 cleanup plan
+// ----------------------------------------------------------------------------
+
+test "ppu_000b0880 0027fdf0 cleanup plan result, byte, and OOB branches" {
+    let vm: [u8; 8192] = [0u8; 8192]
+    let obj: u32 = 0x400u32
+    b0880_put32(mut vm, obj.to_u64() + 0x11Cu64, 0x12345678u32)
+
+    // Any result other than 1 skips cleanup entirely, even with an OOB obj.
+    let (ok0, m0, s0, f0, r0) = b0880_t_cleanup_plan(vm, 0xFFFFFF00u32, 0u32, 1u32)
+    assert ok0 && m0 == 0u32 && s0 == 0u32 && f0 == 0u32 && r0 == 0u32
+    let (ok2, m2, s2, f2, r2) = b0880_t_cleanup_plan(vm, 0xFFFFFF00u32, 2u32, 1u32)
+    assert ok2 && m2 == 0u32 && s2 == 0u32 && f2 == 0u32 && r2 == 2u32
+    let (okf, mf, sf, ff, rf) = b0880_t_cleanup_plan(vm, obj, 0xFFFFFFFFu32, 1u32)
+    assert okf && mf == 0u32 && sf == 0u32 && ff == 0u32 && rf == 0xFFFFFFFFu32
+
+    // Result == 1 always requests 00354D88 + 0016DDD8.
+    let base = B0880_CLEANUP_DISPATCH | B0880_CLEANUP_STATE_CHECK
+    // Low byte zero (0x100) -> stop before reading [obj+0x11C].
+    let (ok1, m1, s1, f1, r1) = b0880_t_cleanup_plan(vm, obj, 1u32, 0x100u32)
+    assert ok1 && m1 == base && s1 == 0u32 && f1 == 0u32 && r1 == 1u32
+
+    // Low byte nonzero -> also 00114250([obj+0x11C]) and 00202E98(obj+0x120).
+    let all = base | B0880_CLEANUP_STATE_UPDATE | B0880_CLEANUP_FINALIZE
+    let (ok3, m3, s3, f3, r3) = b0880_t_cleanup_plan(vm, obj, 1u32, 0x101u32)
+    assert ok3 && m3 == all
+    assert s3 == 0x12345678u32
+    assert f3 == obj + 0x120u32
+    assert r3 == 1u32
+    let (ok4, m4, s4, f4, r4) = b0880_t_cleanup_plan(vm, obj, 1u32, 0xFFFFFFFFu32)
+    assert ok4 && m4 == all && s4 == 0x12345678u32 && f4 == obj + 0x120u32 && r4 == 1u32
+
+    // Boundary: obj+0x120 exactly at vm end is valid and [obj+0x11C] readable.
+    let edge_obj: u32 = 8192u32 - 0x120u32
+    b0880_put32(mut vm, edge_obj.to_u64() + 0x11Cu64, 0xCAFEBABEu32)
+    let (ok5, m5, s5, f5, r5) = b0880_t_cleanup_plan(vm, edge_obj, 1u32, 1u32)
+    assert ok5 && m5 == all && s5 == 0xCAFEBABEu32 && f5 == 8192u32 && r5 == 1u32
+
+    // OOB obj+0x120 with nonzero check byte -> invalid plan.
+    let (ok6, m6, s6, f6, r6) = b0880_t_cleanup_plan(vm, edge_obj + 1u32, 1u32, 1u32)
+    assert !ok6 && m6 == 0u32 && s6 == 0u32 && f6 == 0u32 && r6 == 1u32
+}
+
+// ----------------------------------------------------------------------------
+// 8. Explicit zero-allocation smoke test across every kernel
+// ----------------------------------------------------------------------------
+
+test "ppu_000b0880 all kernels run under zero-allocation budgets" {
+    let vm: [u8; 8192] = [0u8; 8192]
+    let table: u32 = 0x100u32
+    let buckets: u32 = 0x200u32
+    let k0: u32 = 1u32
+    let k1: u32 = 2u32
+    let k2: u32 = 3u32
+    let k3: u32 = 4u32
+    let h = (k0 ^ k1) ^ (k2 ^ k3)
+    b0880_set_table(mut vm, table, 1u32, buckets)
+    b0880_put32(mut vm, buckets.to_u64(), 0x1000u32)
+    b0880_set_entry(mut vm, 0x1000u32, h, k0, k1, k2, k3, 0x4242u32, 0u32)
+
+    assert b0880_t_hash_lookup(vm, table, k0, k1, k2, k3) == 0x1014u32
+    let (key_ok, _, _, _, _) = b0880_t_build_key(vm, 0x300u32, 0x400u32)
+    assert key_ok
+    let (_, _, _) = b0880_t_first_stage(vm, 0x500u32, 0x300u32, 0x400u32)
+    assert b0880_t_init_node(mut vm, 0x600u32, 0x400u32) == 0i32
+    b0880_put32(mut vm, 0x700u64, 0x5555u32)
+    assert b0880_t_append_chunked(mut vm, 0x600u32, 0x700u32, 0u32) == 0i32
+    assert b0880_t_init_inner_node(mut vm, 0x800u32, 0x300u32) == 0i32
+    b0880_put32(mut vm, 0x900u64, 0xB00u32)
+    b0880_put32(mut vm, 0x900u64 + 4u64, 0u32)
+    assert b0880_t_append_flat(mut vm, 0x900u32, 0x700u32) == 0i32
+    assert b0880_t_secondary_branch(vm, 0xA00u32) == 0i32
+    let (_, _) = b0880_t_secondary_value(vm, 0x700u32)
+    let (_, _, _, _, _) = b0880_t_dispatch_plan(vm, 0x500u32)
+    let (_, _, _, _, _) = b0880_t_cleanup_plan(vm, 0x500u32, 0u32, 0u32)
+}

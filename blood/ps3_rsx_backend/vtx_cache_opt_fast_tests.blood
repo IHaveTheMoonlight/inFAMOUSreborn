@@ -1,0 +1,661 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for vtx_cache_opt_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn vco_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn vco_t_bytes_eq(a: [u8], a_off: u64, b: [u8], b_off: u64, len: u64) -> bool {
+    let i: u64 = 0u64
+    while i < len {
+        if a[a_off + i] != b[b_off + i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vco_t_zero_alloc_acmr(
+    idx: [u16],
+    tri_count: u32,
+    fifo_size: u32,
+    mut out_misses: [u32],
+) -> f32 {
+    native_rsx_compute_acmr_u16(idx, tri_count, fifo_size, mut out_misses)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vco_t_zero_alloc_remap(
+    idx: [u16],
+    idx_count: u32,
+    vtx_count: u32,
+    mut remap_tbl: [i32],
+    mut out_idx: [u16],
+) -> i32 {
+    native_rsx_remap_vertex_fetch_order_u16(
+        idx, idx_count, vtx_count, mut remap_tbl, mut out_idx,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vco_t_zero_alloc_apply(
+    src_vtx: [u8],
+    vtx_stride: u32,
+    vtx_count: u32,
+    remap_tbl: [i32],
+    mut dst_vtx: [u8],
+) -> i32 {
+    native_rsx_apply_vertex_remap_bytes(
+        src_vtx, vtx_stride, vtx_count, remap_tbl, mut dst_vtx,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vco_t_zero_alloc_layout(
+    types_16: [u8],
+    sizes_16: [u8],
+    strides_16: [u16],
+    enabled_mask: u32,
+) -> i32 {
+    native_rsx_validate_vtx_attrib_layout(
+        types_16, sizes_16, strides_16, enabled_mask,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: FIFO vertex-cache ACMR
+// ----------------------------------------------------------------------------
+
+test "vtx_cache_opt acmr shared strip vs disjoint triangles" {
+    // Shared triangle strip expanded to a list:
+    //   (0,1,2), (2,1,3), (2,3,4), (3,4,5) -> 6 unique vertices.
+    let strip: [u16; 12] = [
+        0u16, 1u16, 2u16,
+        2u16, 1u16, 3u16,
+        2u16, 3u16, 4u16,
+        3u16, 4u16, 5u16,
+    ]
+    let misses: [u32; 1] = [99u32]
+    let acmr = native_rsx_compute_acmr_u16(strip, 4u32, 32u32, mut misses)
+    assert misses[0] == 6u32
+    assert vco_t_approx(acmr, 1.5f32, 1.0e-6f32)
+
+    // Same strip with a 1-slot cache: no reuse survives between indices.
+    let misses_small: [u32; 1] = [0u32]
+    let acmr_small = native_rsx_compute_acmr_u16(
+        strip, 4u32, 1u32, mut misses_small,
+    )
+    // One hit occurs across the tri0/tri1 boundary (2 followed by 2).
+    assert misses_small[0] == 11u32
+    assert vco_t_approx(acmr_small, 2.75f32, 1.0e-6f32)
+
+    // Four completely disjoint triangles -> 12 misses, ACMR = 3.0.
+    let disjoint: [u16; 12] = [
+        0u16, 1u16, 2u16,
+        3u16, 4u16, 5u16,
+        6u16, 7u16, 8u16,
+        9u16, 10u16, 11u16,
+    ]
+    let d_misses: [u32; 1] = [0u32]
+    let d_acmr = native_rsx_compute_acmr_u16(
+        disjoint, 4u32, 64u32, mut d_misses,
+    )
+    assert d_misses[0] == 12u32
+    assert vco_t_approx(d_acmr, 3.0f32, 1.0e-6f32)
+    assert acmr < d_acmr
+}
+
+test "vtx_cache_opt acmr fifo eviction and hit behavior" {
+    // Repeating one triangle with a 3-slot cache: 3 misses then all hits.
+    let rep: [u16; 9] = [
+        0u16, 1u16, 2u16,
+        0u16, 1u16, 2u16,
+        0u16, 1u16, 2u16,
+    ]
+    let m3: [u32; 1] = [0u32]
+    let a3 = native_rsx_compute_acmr_u16(rep, 3u32, 3u32, mut m3)
+    assert m3[0] == 3u32
+    assert vco_t_approx(a3, 1.0f32, 1.0e-6f32)
+
+    // 2-slot cache cannot hold a full triangle, so every index misses.
+    let m2: [u32; 1] = [0u32]
+    let a2 = native_rsx_compute_acmr_u16(rep, 3u32, 2u32, mut m2)
+    assert m2[0] == 9u32
+    assert vco_t_approx(a2, 3.0f32, 1.0e-6f32)
+
+    // 1-slot cache: consecutive duplicate indices still hit.
+    let deg: [u16; 3] = [7u16, 7u16, 7u16]
+    let m1: [u32; 1] = [0u32]
+    let a1 = native_rsx_compute_acmr_u16(deg, 1u32, 1u32, mut m1)
+    assert m1[0] == 1u32
+    assert vco_t_approx(a1, 1.0f32, 1.0e-6f32)
+
+    // Strict FIFO: hits do NOT refresh the eviction order.
+    //   tri 0 (0,1,0): misses 0,1 -> cache [0,1]
+    //   tri 1 (2,0,0): miss 2 evicts 0, then miss 0 evicts 1, then hit 0
+    // Total 4 misses over 2 triangles -> ACMR 2.0 (an LRU cache would hit 0).
+    let fifo_seq: [u16; 6] = [0u16, 1u16, 0u16, 2u16, 0u16, 0u16]
+    let mf: [u32; 1] = [0u32]
+    let af = native_rsx_compute_acmr_u16(fifo_seq, 2u32, 2u32, mut mf)
+    assert mf[0] == 4u32
+    assert vco_t_approx(af, 2.0f32, 1.0e-6f32)
+}
+
+test "vtx_cache_opt acmr empty and invalid arguments" {
+    let idx: [u16; 6] = [0u16, 1u16, 2u16, 3u16, 4u16, 5u16]
+
+    // tri_count == 0 writes 0 misses and returns 0.0f32.
+    let zero_m: [u32; 1] = [123u32]
+    let zero_acmr = native_rsx_compute_acmr_u16(
+        idx, 0u32, 16u32, mut zero_m,
+    )
+    assert zero_m[0] == 0u32
+    assert vco_t_approx(zero_acmr, 0.0f32, 1.0e-6f32)
+
+    // Invalid fifo_size (0 and 65) leaves out_misses untouched.
+    let guard: [u32; 1] = [0xDEADBEEFu32]
+    assert native_rsx_compute_acmr_u16(
+        idx, 2u32, 0u32, mut guard,
+    ) < 0.0f32
+    assert guard[0] == 0xDEADBEEFu32
+    assert native_rsx_compute_acmr_u16(
+        idx, 2u32, 65u32, mut guard,
+    ) < 0.0f32
+    assert guard[0] == 0xDEADBEEFu32
+
+    // Empty out_misses slice is rejected.
+    let empty_m: [u32; 0] = []
+    assert native_rsx_compute_acmr_u16(
+        idx, 2u32, 16u32, mut empty_m,
+    ) < 0.0f32
+
+    // Index buffer too short for 3 triangles (needs 9 > 6).
+    assert native_rsx_compute_acmr_u16(
+        idx, 3u32, 16u32, mut guard,
+    ) < 0.0f32
+    assert guard[0] == 0xDEADBEEFu32
+
+    // Absurd triangle count rejected without touching output.
+    assert native_rsx_compute_acmr_u16(
+        idx, 0x80000000u32, 16u32, mut guard,
+    ) < 0.0f32
+    assert guard[0] == 0xDEADBEEFu32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: first-use vertex fetch order remap
+// ----------------------------------------------------------------------------
+
+test "vtx_cache_opt remap vertex fetch order first use sequential" {
+    // Original vertices referenced in non-sequential order: 5,2,5,7,2,9.
+    // First-use assignment: 5->0, 2->1, 7->2, 9->3; vertices 0,1,3,4,6,8 unused.
+    let idx: [u16; 6] = [5u16, 2u16, 5u16, 7u16, 2u16, 9u16]
+    let remap: [i32; 10] = [77i32; 10]
+    let out_idx: [u16; 6] = [0xFFFFu16; 6]
+    let unique = native_rsx_remap_vertex_fetch_order_u16(
+        idx, 6u32, 10u32, mut remap, mut out_idx,
+    )
+    assert unique == 4i32
+    assert out_idx[0] == 0u16
+    assert out_idx[1] == 1u16
+    assert out_idx[2] == 0u16
+    assert out_idx[3] == 2u16
+    assert out_idx[4] == 1u16
+    assert out_idx[5] == 3u16
+
+    assert remap[5] == 0i32
+    assert remap[2] == 1i32
+    assert remap[7] == 2i32
+    assert remap[9] == 3i32
+    assert remap[0] == -1i32
+    assert remap[1] == -1i32
+    assert remap[3] == -1i32
+    assert remap[4] == -1i32
+    assert remap[6] == -1i32
+    assert remap[8] == -1i32
+
+    // New IDs are assigned in strictly increasing first-use order.
+    let max_seen: i32 = -1i32
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let v = out_idx[i].to_i32()
+        assert v >= 0i32 && v <= max_seen + 1i32
+        if v > max_seen {
+            max_seen = v
+        }
+        i += 1u64
+    }
+    assert max_seen == 3i32
+
+    // Already-sequential indices stay identity.
+    let seq_idx: [u16; 4] = [0u16, 1u16, 2u16, 3u16]
+    let seq_remap: [i32; 4] = [-1i32; 4]
+    let seq_out: [u16; 4] = [0u16; 4]
+    assert native_rsx_remap_vertex_fetch_order_u16(
+        seq_idx, 4u32, 4u32, mut seq_remap, mut seq_out,
+    ) == 4i32
+    i = 0u64
+    while i < 4u64 {
+        assert seq_remap[i] == i.to_i32()
+        assert seq_out[i] == i.to_u16()
+        i += 1u64
+    }
+}
+
+test "vtx_cache_opt remap empty and OOB rejection" {
+    // idx_count == 0: all remap entries become -1, out_idx untouched, returns 0.
+    let idx: [u16; 4] = [3u16, 1u16, 3u16, 2u16]
+    let remap: [i32; 5] = [55i32; 5]
+    let out_idx: [u16; 4] = [0xAAAAu16; 4]
+    assert native_rsx_remap_vertex_fetch_order_u16(
+        idx, 0u32, 5u32, mut remap, mut out_idx,
+    ) == 0i32
+    let i: u64 = 0u64
+    while i < 5u64 {
+        assert remap[i] == -1i32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        assert out_idx[i] == 0xAAAAu16
+        i += 1u64
+    }
+
+    // idx_count beyond idx capacity.
+    let guard_remap: [i32; 5] = [9i32; 5]
+    let guard_out: [u16; 4] = [0xBBBBu16; 4]
+    assert native_rsx_remap_vertex_fetch_order_u16(
+        idx, 5u32, 5u32, mut guard_remap, mut guard_out,
+    ) == -1i32
+    // idx_count beyond out_idx capacity.
+    assert native_rsx_remap_vertex_fetch_order_u16(
+        idx, 4u32, 5u32, mut guard_remap, mut guard_out,
+    ) == 3i32
+    assert guard_out[0] == 0u16
+    assert guard_out[1] == 1u16
+    assert guard_out[2] == 0u16
+    assert guard_out[3] == 2u16
+    assert guard_remap[3] == 0i32
+    assert guard_remap[1] == 1i32
+    assert guard_remap[2] == 2i32
+    assert guard_remap[0] == -1i32
+    assert guard_remap[4] == -1i32
+    // Reset and test out_idx too short with 5 indices.
+    let idx5: [u16; 5] = [0u16, 1u16, 2u16, 3u16, 4u16]
+    let guard_out5: [u16; 4] = [0xCCCCu16; 4]
+    let guard_remap5: [i32; 5] = [8i32; 5]
+    assert native_rsx_remap_vertex_fetch_order_u16(
+        idx5, 5u32, 5u32, mut guard_remap5, mut guard_out5,
+    ) == -1i32
+    assert guard_out5[0] == 0xCCCCu16
+    assert guard_remap5[0] == 8i32
+
+    // vtx_count beyond remap_tbl capacity.
+    let short_remap: [i32; 4] = [7i32; 4]
+    let out4: [u16; 4] = [0u16; 4]
+    assert native_rsx_remap_vertex_fetch_order_u16(
+        idx, 4u32, 5u32, mut short_remap, mut out4,
+    ) == -1i32
+
+    // Source index >= vtx_count rejected with no partial writes.
+    let bad_idx: [u16; 4] = [0u16, 5u16, 1u16, 2u16]
+    let bad_remap: [i32; 5] = [42i32; 5]
+    let bad_out: [u16; 4] = [0xDDDDu16; 4]
+    assert native_rsx_remap_vertex_fetch_order_u16(
+        bad_idx, 4u32, 5u32, mut bad_remap, mut bad_out,
+    ) == -1i32
+    i = 0u64
+    while i < 5u64 {
+        assert bad_remap[i] == 42i32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        assert bad_out[i] == 0xDDDDu16
+        i += 1u64
+    }
+
+    // vtx_count == 0 with non-empty index buffer is rejected.
+    let zero_remap: [i32; 2] = [3i32; 2]
+    let zero_out: [u16; 2] = [0xEEEEu16; 2]
+    let nz_idx: [u16; 2] = [0u16, 0u16]
+    assert native_rsx_remap_vertex_fetch_order_u16(
+        nz_idx, 2u32, 0u32, mut zero_remap, mut zero_out,
+    ) == -1i32
+    assert zero_out[0] == 0xEEEEu16
+    assert zero_remap[0] == 3i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: apply vertex remap bytes
+// ----------------------------------------------------------------------------
+
+test "vtx_cache_opt apply remap preserves triangle vertex data" {
+    // 8 source vertices * 12-byte stride = 96 bytes; vertex 4 is unused.
+    let stride: u32 = 12u32
+    let src: [u8; 96] = [0u8; 96]
+    let k: u64 = 0u64
+    while k < 96u64 {
+        src[k] = ((k * 37u64 + 11u64) & 0xFFu64).to_u8()
+        k += 1u64
+    }
+
+    // 4 triangles referencing vertices in scattered order.
+    let orig_idx: [u16; 12] = [
+        6u16, 2u16, 6u16,
+        5u16, 2u16, 7u16,
+        5u16, 7u16, 1u16,
+        3u16, 1u16, 0u16,
+    ]
+    let remap: [i32; 8] = [-1i32; 8]
+    let new_idx: [u16; 12] = [0u16; 12]
+    let unique = native_rsx_remap_vertex_fetch_order_u16(
+        orig_idx, 12u32, 8u32, mut remap, mut new_idx,
+    )
+    assert unique == 7i32
+    assert remap[4] == -1i32
+
+    let dst: [u8; 96] = [0xA5u8; 96]
+    let applied = native_rsx_apply_vertex_remap_bytes(
+        src, stride, 8u32, remap, mut dst,
+    )
+    assert applied == 7i32
+
+    // Every triangle vertex in the reordered buffer equals the original
+    // vertex data it came from.
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let old_id = orig_idx[i].to_u64()
+        let new_id = new_idx[i].to_u64()
+        assert vco_t_bytes_eq(
+            src,
+            old_id * 12u64,
+            dst,
+            new_id * 12u64,
+            12u64,
+        )
+        i += 1u64
+    }
+
+    // New IDs are tightly compacted: dst[0] = src[6], dst[1] = src[2], ...
+    assert vco_t_bytes_eq(src, 6u64 * 12u64, dst, 0u64, 12u64)
+    assert vco_t_bytes_eq(src, 2u64 * 12u64, dst, 1u64 * 12u64, 12u64)
+    assert vco_t_bytes_eq(src, 5u64 * 12u64, dst, 2u64 * 12u64, 12u64)
+    assert vco_t_bytes_eq(src, 7u64 * 12u64, dst, 3u64 * 12u64, 12u64)
+    assert vco_t_bytes_eq(src, 1u64 * 12u64, dst, 4u64 * 12u64, 12u64)
+    assert vco_t_bytes_eq(src, 3u64 * 12u64, dst, 5u64 * 12u64, 12u64)
+    assert vco_t_bytes_eq(src, 0u64 * 12u64, dst, 6u64 * 12u64, 12u64)
+
+    // The unused 8th destination slot stays untouched.
+    k = 7u64 * 12u64
+    while k < 96u64 {
+        assert dst[k] == 0xA5u8
+        k += 1u64
+    }
+}
+
+test "vtx_cache_opt apply remap handles odd and word strides" {
+    let strides: [u32; 6] = [1u32, 4u32, 7u32, 8u32, 12u32, 16u32]
+    let w: u64 = 0u64
+    while w < 6u64 {
+        let stride = strides[w]
+        let s64 = stride.to_u64()
+
+        let src: [u8; 64] = [0u8; 64]
+        let k: u64 = 0u64
+        while k < 64u64 {
+            src[k] = ((k * 29u64 + 5u64) & 0xFFu64).to_u8()
+            k += 1u64
+        }
+
+        // old 0 -> new 2, old 1 unused, old 2 -> new 0, old 3 -> new 1.
+        let remap: [i32; 4] = [2i32, -1i32, 0i32, 1i32]
+        let dst: [u8; 64] = [0x5Au8; 64]
+        let written = native_rsx_apply_vertex_remap_bytes(
+            src, stride, 4u32, remap, mut dst,
+        )
+        assert written == 3i32
+
+        assert vco_t_bytes_eq(src, 2u64 * s64, dst, 0u64 * s64, s64)
+        assert vco_t_bytes_eq(src, 3u64 * s64, dst, 1u64 * s64, s64)
+        assert vco_t_bytes_eq(src, 0u64 * s64, dst, 2u64 * s64, s64)
+
+        let tail = 3u64 * s64
+        k = tail
+        while k < 64u64 {
+            assert dst[k] == 0x5Au8
+            k += 1u64
+        }
+        w += 1u64
+    }
+}
+
+test "vtx_cache_opt apply remap rejects invalid args and OOB" {
+    let src: [u8; 48] = [0u8; 48]
+    let k: u64 = 0u64
+    while k < 48u64 {
+        src[k] = (k + 3u64).to_u8()
+        k += 1u64
+    }
+    let remap_ok: [i32; 4] = [3i32, -1i32, 0i32, 1i32]
+    let guard: [u8; 48] = [0xC3u8; 48]
+
+    // Zero stride rejected.
+    assert native_rsx_apply_vertex_remap_bytes(
+        src, 0u32, 4u32, remap_ok, mut guard,
+    ) == -1i32
+    // remap_tbl too short.
+    let short_remap: [i32; 3] = [0i32, 1i32, 2i32]
+    assert native_rsx_apply_vertex_remap_bytes(
+        src, 12u32, 4u32, short_remap, mut guard,
+    ) == -1i32
+    // src_vtx too short for 4 vertices * 12 bytes (48 == ok; 4 * 13 > 48).
+    assert native_rsx_apply_vertex_remap_bytes(
+        src, 13u32, 4u32, remap_ok, mut guard,
+    ) == -1i32
+    // dst_vtx too short: max new id 3 needs 4 * 12 = 48; 47 is short.
+    let short_dst: [u8; 47] = [0x77u8; 47]
+    assert native_rsx_apply_vertex_remap_bytes(
+        src, 12u32, 4u32, remap_ok, mut short_dst,
+    ) == -1i32
+    assert short_dst[0] == 0x77u8
+    assert short_dst[46] == 0x77u8
+
+    // Negative remap entry other than -1.
+    let neg_remap: [i32; 4] = [0i32, -2i32, 1i32, 2i32]
+    assert native_rsx_apply_vertex_remap_bytes(
+        src, 12u32, 4u32, neg_remap, mut guard,
+    ) == -1i32
+    // Remap entry >= vtx_count.
+    let big_remap: [i32; 4] = [0i32, 4i32, 1i32, 2i32]
+    assert native_rsx_apply_vertex_remap_bytes(
+        src, 12u32, 4u32, big_remap, mut guard,
+    ) == -1i32
+
+    // Nothing was written by any rejected call.
+    k = 0u64
+    while k < 48u64 {
+        assert guard[k] == 0xC3u8
+        k += 1u64
+    }
+
+    // All entries unused: returns 0 and leaves destination untouched.
+    let none_remap: [i32; 4] = [-1i32; 4]
+    let dst_none: [u8; 48] = [0x99u8; 48]
+    assert native_rsx_apply_vertex_remap_bytes(
+        src, 12u32, 4u32, none_remap, mut dst_none,
+    ) == 0i32
+    k = 0u64
+    while k < 48u64 {
+        assert dst_none[k] == 0x99u8
+        k += 1u64
+    }
+
+    // vtx_count == 0 returns 0.
+    let empty_src: [u8; 0] = []
+    let empty_remap: [i32; 0] = []
+    let empty_dst: [u8; 0] = []
+    assert native_rsx_apply_vertex_remap_bytes(
+        empty_src, 12u32, 0u32, empty_remap, mut empty_dst,
+    ) == 0i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: vertex attribute layout validation
+// ----------------------------------------------------------------------------
+
+test "vtx_cache_opt validate attrib layout accepts valid descriptors" {
+    let types: [u8; 16] = [
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 1u8,
+        2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 1u8, 2u8,
+    ]
+    let sizes: [u8; 16] = [
+        1u8, 2u8, 3u8, 4u8, 1u8, 2u8, 3u8, 4u8,
+        1u8, 2u8, 3u8, 4u8, 1u8, 2u8, 3u8, 4u8,
+    ]
+    let strides: [u16; 16] = [
+        1u16, 4u16, 8u16, 12u16, 16u16, 24u16, 32u16, 48u16,
+        64u16, 96u16, 128u16, 255u16, 20u16, 28u16, 36u16, 44u16,
+    ]
+
+    assert native_rsx_validate_vtx_attrib_layout(
+        types, sizes, strides, 0u32,
+    ) == 0i32
+    assert native_rsx_validate_vtx_attrib_layout(
+        types, sizes, strides, 0x0001u32,
+    ) == 1i32
+    assert native_rsx_validate_vtx_attrib_layout(
+        types, sizes, strides, 0x8000u32,
+    ) == 1i32
+    assert native_rsx_validate_vtx_attrib_layout(
+        types, sizes, strides, 0x0005u32,
+    ) == 2i32
+    assert native_rsx_validate_vtx_attrib_layout(
+        types, sizes, strides, 0xFFFFu32,
+    ) == 16i32
+    // Bits 16..31 are outside the 16 descriptors and ignored.
+    assert native_rsx_validate_vtx_attrib_layout(
+        types, sizes, strides, 0xFFFFFFFFu32,
+    ) == 16i32
+    assert native_rsx_validate_vtx_attrib_layout(
+        types, sizes, strides, 0x00010003u32,
+    ) == 2i32
+}
+
+test "vtx_cache_opt validate attrib layout rejects invalid descriptors" {
+    let good_types: [u8; 16] = [2u8; 16]
+    let good_sizes: [u8; 16] = [3u8; 16]
+    let good_strides: [u16; 16] = [12u16; 16]
+
+    // Type 0 and 8 rejected (including in a disabled slot).
+    let t0: [u8; 16] = [2u8; 16]
+    t0[7] = 0u8
+    assert native_rsx_validate_vtx_attrib_layout(
+        t0, good_sizes, good_strides, 0u32,
+    ) == -1i32
+    let t8: [u8; 16] = [2u8; 16]
+    t8[0] = 8u8
+    assert native_rsx_validate_vtx_attrib_layout(
+        t8, good_sizes, good_strides, 0u32,
+    ) == -1i32
+
+    // Size 0 and 5 rejected.
+    let s0: [u8; 16] = [3u8; 16]
+    s0[15] = 0u8
+    assert native_rsx_validate_vtx_attrib_layout(
+        good_types, s0, good_strides, 0xFFFFu32,
+    ) == -1i32
+    let s5: [u8; 16] = [3u8; 16]
+    s5[2] = 5u8
+    assert native_rsx_validate_vtx_attrib_layout(
+        good_types, s5, good_strides, 0xFFFFu32,
+    ) == -1i32
+
+    // Stride 0 and 256 rejected; 1 and 255 accepted at the boundaries.
+    let st0: [u16; 16] = [12u16; 16]
+    st0[4] = 0u16
+    assert native_rsx_validate_vtx_attrib_layout(
+        good_types, good_sizes, st0, 0xFFFFu32,
+    ) == -1i32
+    let st256: [u16; 16] = [12u16; 16]
+    st256[9] = 256u16
+    assert native_rsx_validate_vtx_attrib_layout(
+        good_types, good_sizes, st256, 0xFFFFu32,
+    ) == -1i32
+    let st_edges: [u16; 16] = [1u16; 16]
+    st_edges[1] = 255u16
+    assert native_rsx_validate_vtx_attrib_layout(
+        good_types, good_sizes, st_edges, 0x0003u32,
+    ) == 2i32
+
+    // Short descriptor slices rejected.
+    let short_u8: [u8; 15] = [2u8; 15]
+    let short_u16: [u16; 15] = [12u16; 15]
+    assert native_rsx_validate_vtx_attrib_layout(
+        short_u8, good_sizes, good_strides, 0u32,
+    ) == -1i32
+    assert native_rsx_validate_vtx_attrib_layout(
+        good_types, short_u8, good_strides, 0u32,
+    ) == -1i32
+    assert native_rsx_validate_vtx_attrib_layout(
+        good_types, good_sizes, short_u16, 0u32,
+    ) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "vtx_cache_opt kernels run under @budget(max_heap_allocs: 0)" {
+    // ACMR: two shared triangles, fifo 8 -> 4 misses, ACMR 2.0.
+    let idx: [u16; 6] = [0u16, 1u16, 2u16, 2u16, 1u16, 3u16]
+    let misses: [u32; 1] = [0u32]
+    let acmr = vco_t_zero_alloc_acmr(idx, 2u32, 8u32, mut misses)
+    assert misses[0] == 4u32
+    assert vco_t_approx(acmr, 2.0f32, 1.0e-6f32)
+
+    // Remap + apply bytes in a single pipeline.
+    let remap: [i32; 6] = [-1i32; 6]
+    let out_idx: [u16; 6] = [0u16; 6]
+    assert vco_t_zero_alloc_remap(
+        idx, 6u32, 6u32, mut remap, mut out_idx,
+    ) == 4i32
+    assert out_idx[0] == 0u16
+    assert out_idx[1] == 1u16
+    assert out_idx[2] == 2u16
+    assert out_idx[3] == 2u16
+    assert out_idx[4] == 1u16
+    assert out_idx[5] == 3u16
+
+    let src: [u8; 48] = [0u8; 48]
+    let k: u64 = 0u64
+    while k < 48u64 {
+        src[k] = (k + 1u64).to_u8()
+        k += 1u64
+    }
+    let dst: [u8; 48] = [0u8; 48]
+    assert vco_t_zero_alloc_apply(
+        src, 8u32, 6u32, remap, mut dst,
+    ) == 4i32
+    assert vco_t_bytes_eq(src, 0u64 * 8u64, dst, 0u64 * 8u64, 8u64)
+    assert vco_t_bytes_eq(src, 1u64 * 8u64, dst, 1u64 * 8u64, 8u64)
+    assert vco_t_bytes_eq(src, 2u64 * 8u64, dst, 2u64 * 8u64, 8u64)
+    assert vco_t_bytes_eq(src, 3u64 * 8u64, dst, 3u64 * 8u64, 8u64)
+
+    // Attribute layout validation.
+    let types: [u8; 16] = [2u8; 16]
+    let sizes: [u8; 16] = [3u8; 16]
+    let strides: [u16; 16] = [12u16; 16]
+    assert vco_t_zero_alloc_layout(
+        types, sizes, strides, 0x000Fu32,
+    ) == 4i32
+}

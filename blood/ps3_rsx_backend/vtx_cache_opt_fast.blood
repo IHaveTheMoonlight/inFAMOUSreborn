@@ -1,0 +1,336 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX vertex-cache & geometry-locality kernels
+//
+// 100% hardware-agnostic implementations using only portable scalar ops and
+// `std.bytes` word moves. No architecture- or vendor-specific intrinsics are
+// used, and every kernel is zero-allocation with `@overflow(wrap)`. Results
+// are deterministic across all CPUs and GPUs (NVIDIA, AMD, Intel, Apple).
+//
+//   1. Post-transform FIFO vertex-cache simulation (ACMR metric) for a
+//      1..64-entry cache over a u16 triangle-list index buffer.
+//   2. O(N) first-use vertex-fetch locality remapper: assigns contiguous
+//      sequential vertex IDs in index-buffer traversal order so GPU vertex
+//      shader fetches stream linearly through cache lines.
+//   3. Vertex-buffer byte reorder/compaction applying the remap table from
+//      kernel 2 (`dst[new_id] = src[old_id]`).
+//   4. PS3 RSX 16-attribute vertex descriptor layout validation.
+//
+// All slice bounds are validated before any output is written. Kernels return
+// -1 / -1.0f32 on invalid arguments or OOB and leave caller buffers untouched
+// on error.
+// ============================================================================
+
+// PS3 RSX NV4097 vertex-array format stride field is 8 bits wide.
+priv const VCO_MAX_VTX_STRIDE: u16 = 255u16
+
+// ----------------------------------------------------------------------------
+// Kernel 1: post-transform FIFO vertex-cache simulation (ACMR).
+//
+// Simulates a strict first-in-first-out vertex cache with `fifo_size` slots
+// (1..=64) over `tri_count` triangles (3 u16 indices each). Hits do not
+// refresh a slot; on a miss the new vertex is appended, and once full the
+// oldest slot is evicted.
+//
+// Writes the total cache miss count into `out_misses[0]` and returns the
+// average cache miss ratio `misses / tri_count` as f32. For `tri_count == 0`
+// the miss count is 0 and the returned ACMR is 0.0f32.
+//
+// Returns -1.0f32 on invalid `fifo_size`, short `out_misses`, index-buffer
+// OOB, or a miss count that cannot fit in u32 (out_misses untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_compute_acmr_u16(
+    idx: [u16],
+    tri_count: u32,
+    fifo_size: u32,
+    mut out_misses: [u32],
+) -> f32 {
+    if out_misses.len() < 1u64 {
+        return -1.0f32
+    }
+    if fifo_size < 1u32 || fifo_size > 64u32 {
+        return -1.0f32
+    }
+    let n = tri_count.to_u64()
+    let needed = n * 3u64
+    if needed > idx.len() {
+        return -1.0f32
+    }
+    if needed > 0xFFFFFFFFu64 {
+        return -1.0f32
+    }
+    if n == 0u64 {
+        out_misses[0] = 0u32
+        return 0.0f32
+    }
+
+    // Ring buffer of cached vertex indices; only the first `used` slots
+    // starting at `head` are live.
+    let cache: [u32; 64] = [0u32; 64]
+    let head: u32 = 0u32
+    let used: u32 = 0u32
+    let misses: u64 = 0u64
+
+    let t: u64 = 0u64
+    while t < n {
+        let base = t * 3u64
+        let lane: u64 = 0u64
+        while lane < 3u64 {
+            let v = idx[base + lane].to_u32()
+            let hit = false
+            let k: u32 = 0u32
+            while k < used {
+                let slot = head + k
+                let s = if slot >= fifo_size { slot - fifo_size } else { slot }
+                if cache[s.to_u64()] == v {
+                    hit = true
+                    break
+                }
+                k += 1u32
+            }
+            if !hit {
+                misses += 1u64
+                if used < fifo_size {
+                    let slot = head + used
+                    let s = if slot >= fifo_size { slot - fifo_size } else { slot }
+                    cache[s.to_u64()] = v
+                    used += 1u32
+                } else {
+                    cache[head.to_u64()] = v
+                    head += 1u32
+                    if head >= fifo_size {
+                        head = 0u32
+                    }
+                }
+            }
+            lane += 1u64
+        }
+        t += 1u64
+    }
+
+    out_misses[0] = misses.to_u32()
+    misses.to_f32() / tri_count.to_f32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: first-use vertex-fetch locality remap (u16 indices).
+//
+// Walks the first `idx_count` indices in traversal order and assigns each
+// distinct source vertex a contiguous sequential ID 0, 1, 2, ... on its first
+// use. `remap_tbl[old_id]` receives the new ID (`-1` for unused vertices) and
+// `out_idx[i]` receives the remapped index. `remap_tbl` must have at least
+// `vtx_count` entries; `out_idx` and `idx` must have at least `idx_count`.
+//
+// Every index is validated against `vtx_count` before any output is written,
+// so `remap_tbl` and `out_idx` are untouched on error.
+//
+// Returns the unique vertex count, 0 when `idx_count == 0`, or -1 on OOB /
+// out-of-range index / i32 overflow.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_remap_vertex_fetch_order_u16(
+    idx: [u16],
+    idx_count: u32,
+    vtx_count: u32,
+    mut remap_tbl: [i32],
+    mut out_idx: [u16],
+) -> i32 {
+    let n = idx_count.to_u64()
+    let v = vtx_count.to_u64()
+    if n > 0x7FFFFFFFu64 || v > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n > idx.len() || n > out_idx.len() {
+        return -1i32
+    }
+    if v > remap_tbl.len() {
+        return -1i32
+    }
+
+    // Pass 1: validate every source index before mutating any output.
+    let i: u64 = 0u64
+    while i < n {
+        if idx[i].to_u64() >= v {
+            return -1i32
+        }
+        i += 1u64
+    }
+
+    // Initialize the remap table to "unused".
+    i = 0u64
+    while i < v {
+        remap_tbl[i] = -1i32
+        i += 1u64
+    }
+
+    // Pass 2: assign sequential IDs on first use.
+    let next_id: u32 = 0u32
+    i = 0u64
+    while i < n {
+        let old = idx[i].to_u32()
+        let old_u64 = old.to_u64()
+        let rid = remap_tbl[old_u64]
+        if rid < 0i32 {
+            rid = next_id.to_i32()
+            remap_tbl[old_u64] = rid
+            next_id += 1u32
+        }
+        out_idx[i] = rid.to_u16()
+        i += 1u64
+    }
+    next_id.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: apply a vertex remap table to a strided vertex buffer.
+//
+// For every `old_id` in 0..vtx_count with `remap_tbl[old_id] >= 0`, copies
+// `vtx_stride` bytes from `src_vtx[old_id * vtx_stride ..]` to
+// `dst_vtx[new_id * vtx_stride ..]`. Entries equal to `-1` are unused and
+// skipped. Portable `std.bytes` 8/4/1-byte moves copy each vertex.
+//
+// Validation completes before any write: `vtx_stride` must be non-zero,
+// `remap_tbl` must cover `vtx_count`, `src_vtx` must hold all `vtx_count`
+// source vertices, remap entries must be `-1` or in `0..vtx_count`, and
+// `dst_vtx` must hold up to the highest remapped new ID.
+//
+// Returns the number of vertices written (equals the unique vertex count for
+// tables produced by kernel 2), 0 when nothing is remapped, or -1 on invalid
+// stride / OOB / invalid remap entry (nothing written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_apply_vertex_remap_bytes(
+    src_vtx: [u8],
+    vtx_stride: u32,
+    vtx_count: u32,
+    remap_tbl: [i32],
+    mut dst_vtx: [u8],
+) -> i32 {
+    if vtx_stride == 0u32 {
+        return -1i32
+    }
+    let n = vtx_count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n > remap_tbl.len() {
+        return -1i32
+    }
+    let stride = vtx_stride.to_u64()
+    let src_bytes = n * stride
+    if src_bytes > src_vtx.len() {
+        return -1i32
+    }
+
+    // Pass 1: validate remap entries and find the highest destination slot.
+    let max_new: i32 = -1i32
+    let copied: u64 = 0u64
+    let old: u64 = 0u64
+    while old < n {
+        let r = remap_tbl[old]
+        if r != -1i32 {
+            if r < 0i32 || r.to_u64() >= n {
+                return -1i32
+            }
+            if r > max_new {
+                max_new = r
+            }
+            copied += 1u64
+        }
+        old += 1u64
+    }
+
+    let required = if max_new < 0i32 {
+        0u64
+    } else {
+        (max_new.to_u64() + 1u64) * stride
+    }
+    if required > dst_vtx.len() {
+        return -1i32
+    }
+    if copied == 0u64 {
+        return 0i32
+    }
+
+    // Pass 2: copy each used vertex to its remapped slot.
+    old = 0u64
+    while old < n {
+        let r = remap_tbl[old]
+        if r >= 0i32 {
+            let src_base = old * stride
+            let dst_base = r.to_u64() * stride
+            let off: u64 = 0u64
+            while off + 8u64 <= stride {
+                let w = std.bytes.load_u64_le(src_vtx, src_base + off)
+                std.bytes.store_u64_le_slice(mut dst_vtx, dst_base + off, w)
+                off += 8u64
+            }
+            while off + 4u64 <= stride {
+                let w = std.bytes.load_u32_le(src_vtx, src_base + off)
+                std.bytes.store_u32_le_slice(mut dst_vtx, dst_base + off, w)
+                off += 4u64
+            }
+            while off < stride {
+                dst_vtx[dst_base + off] = src_vtx[src_base + off]
+                off += 1u64
+            }
+        }
+        old += 1u64
+    }
+    copied.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: validate a 16-slot PS3 RSX vertex attribute descriptor layout.
+//
+// Checks every one of the 16 descriptors:
+//   - `type`  in 1..=7  (S1, F, SF, UB, S32K, CMP, UB256)
+//   - `size`  in 1..=4  (components)
+//   - `stride` in 1..=255 (8-bit NV4097 vertex-array stride field)
+// All three slices must hold at least 16 entries. `enabled_mask` selects which
+// of the 16 descriptors are active (bits 16..31 are ignored); the return
+// value is the popcount of the low 16 mask bits.
+//
+// Returns the enabled attribute count, or -1 on slice OOB or any invalid
+// descriptor.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_validate_vtx_attrib_layout(
+    types_16: [u8],
+    sizes_16: [u8],
+    strides_16: [u16],
+    enabled_mask: u32,
+) -> i32 {
+    if types_16.len() < 16u64 ||
+        sizes_16.len() < 16u64 ||
+        strides_16.len() < 16u64 {
+        return -1i32
+    }
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let t = types_16[i]
+        let s = sizes_16[i]
+        let st = strides_16[i]
+        if t < 1u8 || t > 7u8 {
+            return -1i32
+        }
+        if s < 1u8 || s > 4u8 {
+            return -1i32
+        }
+        if st < 1u16 || st > VCO_MAX_VTX_STRIDE {
+            return -1i32
+        }
+        i += 1u64
+    }
+    std.u32.popcount(enabled_mask & 0xFFFFu32).to_i32()
+}

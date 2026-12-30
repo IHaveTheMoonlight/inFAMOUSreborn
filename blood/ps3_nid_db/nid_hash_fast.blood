@@ -1,0 +1,294 @@
+namespace ps3_nid_db
+
+// ============================================================================
+// Portable PS3 PRX/NID resolution kernels
+//
+// Hardware-agnostic, zero-allocation implementations using only portable
+// scalar arithmetic and std.bytes operations:
+//   - Branch-minimized binary search over a sorted 32-bit PS3 NID table
+//   - O(1) open-addressed power-of-two NID hash table probe / insert
+//   - Exact PS3 NID computation: SHA-1(name || PS3_NID_SUFFIX) prefix
+// ============================================================================
+
+priv const NID_FAST_HASH_MULTIPLIER: u32 = 2654435761u32
+priv const NID_FAST_I32_MAX_U64: u64 = 2147483647u64
+
+// Standard 16-byte PS3 NID salt:
+//   67 59 65 99 04 25 04 90 56 64 27 49 94 89 74 1A
+priv const NID_FAST_PS3_SUFFIX: [u8; 16] = [
+    0x67u8, 0x59u8, 0x65u8, 0x99u8, 0x04u8, 0x25u8, 0x04u8, 0x90u8,
+    0x56u8, 0x64u8, 0x27u8, 0x49u8, 0x94u8, 0x89u8, 0x74u8, 0x1Au8,
+]
+
+// ----------------------------------------------------------------------------
+// Branch-minimized binary search over a sorted 32-bit PS3 NID table.
+//
+// Returns the index of `needle` in `sorted_nids[0..count]`, or -1 when the
+// needle is absent, `count` is zero, or `count` exceeds the slice bounds.
+// The search halves the interval each iteration and updates the candidate
+// index with a single comparison-driven increment (no early-exit branch).
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_nid_bsearch_u32(sorted_nids: [u32], count: u32, needle: u32) -> i32 {
+    let n = count.to_u64()
+    if n == 0u64 || n > sorted_nids.len() || n > NID_FAST_I32_MAX_U64 {
+        return -1i32
+    }
+    let lo: u64 = 0u64
+    let span: u64 = n
+    while span > 1u64 {
+        let half = span >> 1u64
+        let mid = lo + half
+        let advance = if sorted_nids[mid] <= needle { 1u64 } else { 0u64 }
+        lo = lo + half * advance
+        span = span - half
+    }
+    if sorted_nids[lo] == needle {
+        return lo.to_i32()
+    }
+    -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Open-addressed power-of-two hash table helpers.
+//
+// Table size is `mask + 1` where `mask` must be `2^k - 1`. An empty slot is
+// marked by key `0`; hash slot is `(key * 2654435761) & mask`.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn nid_fast_valid_mask(mask: u32) -> bool {
+    (mask & (mask + 1u32)) == 0u32
+}
+
+// Lookup `needle` in an open-addressed NID table.
+// Returns 1 on hit (writes vals[slot] to out_val[0]), 0 on miss, or -1 for
+// invalid mask/table/output storage or out-of-bounds slices.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_nid_hash_probe_u32(
+    keys: [u32],
+    vals: [u32],
+    mask: u32,
+    needle: u32,
+    mut out_val: [u32],
+) -> i32 {
+    if out_val.len() == 0u64 {
+        return -1i32
+    }
+    if !nid_fast_valid_mask(mask) {
+        return -1i32
+    }
+    let cap = mask.to_u64() + 1u64
+    if keys.len() < cap || vals.len() < cap {
+        return -1i32
+    }
+    if needle == 0u32 {
+        return 0i32
+    }
+    let mask_u64 = mask.to_u64()
+    let start = ((needle * NID_FAST_HASH_MULTIPLIER) & mask).to_u64()
+    let probe: u64 = 0u64
+    while probe < cap {
+        let slot = (start + probe) & mask_u64
+        let key = keys[slot]
+        if key == needle {
+            out_val[0] = vals[slot]
+            return 1i32
+        }
+        if key == 0u32 {
+            return 0i32
+        }
+        probe += 1u64
+    }
+    0i32
+}
+
+// Insert or overwrite `key -> val` using the same probing scheme as probe.
+// Returns 1 when inserted/updated, 0 when the table is full, or -1 for an
+// invalid key/mask/table or out-of-bounds slices.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_nid_hash_insert_u32(
+    mut keys: [u32],
+    mut vals: [u32],
+    mask: u32,
+    key: u32,
+    val: u32,
+) -> i32 {
+    if !nid_fast_valid_mask(mask) {
+        return -1i32
+    }
+    let cap = mask.to_u64() + 1u64
+    if keys.len() < cap || vals.len() < cap {
+        return -1i32
+    }
+    if key == 0u32 {
+        return -1i32
+    }
+    let mask_u64 = mask.to_u64()
+    let start = ((key * NID_FAST_HASH_MULTIPLIER) & mask).to_u64()
+    let probe: u64 = 0u64
+    while probe < cap {
+        let slot = (start + probe) & mask_u64
+        let existing = keys[slot]
+        if existing == key {
+            vals[slot] = val
+            return 1i32
+        }
+        if existing == 0u32 {
+            keys[slot] = key
+            vals[slot] = val
+            return 1i32
+        }
+        probe += 1u64
+    }
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// Portable SHA-1 compression (RFC 3174) using a 16-word rolling schedule.
+// Pure scalar arithmetic + std.bytes big-endian loads; no hardware SHA code.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+priv fn nid_fast_sha1_compress(h: [u32; 5], block: [u8], base: u64) -> [u32; 5] {
+    let w: [u32; 16] = [0u32; 16]
+    let a = h[0]
+    let b = h[1]
+    let c = h[2]
+    let d = h[3]
+    let e = h[4]
+
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let wi = std.bytes.load_u32_be(block, base + i * 4u64)
+        w[i] = wi
+        let t = std.u32.rotate_left(a, 5u32) + (d ^ (b & (c ^ d))) + e + 0x5A827999u32 + wi
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t
+        i += 1u64
+    }
+    while i < 20u64 {
+        let j = i & 15u64
+        let wi = std.u32.rotate_left(
+            w[(j + 13u64) & 15u64] ^ w[(j + 8u64) & 15u64] ^
+                w[(j + 2u64) & 15u64] ^ w[j],
+            1u32,
+        )
+        w[j] = wi
+        let t = std.u32.rotate_left(a, 5u32) + (d ^ (b & (c ^ d))) + e + 0x5A827999u32 + wi
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t
+        i += 1u64
+    }
+    while i < 40u64 {
+        let j = i & 15u64
+        let wi = std.u32.rotate_left(
+            w[(j + 13u64) & 15u64] ^ w[(j + 8u64) & 15u64] ^
+                w[(j + 2u64) & 15u64] ^ w[j],
+            1u32,
+        )
+        w[j] = wi
+        let t = std.u32.rotate_left(a, 5u32) + (b ^ c ^ d) + e + 0x6ED9EBA1u32 + wi
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t
+        i += 1u64
+    }
+    while i < 60u64 {
+        let j = i & 15u64
+        let wi = std.u32.rotate_left(
+            w[(j + 13u64) & 15u64] ^ w[(j + 8u64) & 15u64] ^
+                w[(j + 2u64) & 15u64] ^ w[j],
+            1u32,
+        )
+        w[j] = wi
+        let t = std.u32.rotate_left(a, 5u32) + ((b & (c | d)) | (c & d)) + e + 0x8F1BBCDCu32 + wi
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t
+        i += 1u64
+    }
+    while i < 80u64 {
+        let j = i & 15u64
+        let wi = std.u32.rotate_left(
+            w[(j + 13u64) & 15u64] ^ w[(j + 8u64) & 15u64] ^
+                w[(j + 2u64) & 15u64] ^ w[j],
+            1u32,
+        )
+        w[j] = wi
+        let t = std.u32.rotate_left(a, 5u32) + (b ^ c ^ d) + e + 0xCA62C1D6u32 + wi
+        e = d
+        d = c
+        c = std.u32.rotate_left(b, 30u32)
+        b = a
+        a = t
+        i += 1u64
+    }
+    [h[0] + a, h[1] + b, h[2] + c, h[3] + d, h[4] + e]
+}
+
+// ----------------------------------------------------------------------------
+// Exact PS3 NID computation:
+//   NID = first 4 bytes of SHA-1(name[0..name_len] || PS3_NID_SUFFIX)
+// interpreted as a little-endian u32.
+//
+// Zero heap allocation: streams full 64-byte name blocks directly and uses
+// one 128-byte stack buffer for the name tail, 16-byte suffix and padding.
+// Returns 0 when `name_len` exceeds the slice bounds.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_nid_compute_sha1_prefix32(name: [u8], name_len: u32) -> u32 {
+    let n = name_len.to_u64()
+    if n > name.len() {
+        return 0u32
+    }
+
+    let h: [u32; 5] = [
+        0x67452301u32,
+        0xEFCDAB89u32,
+        0x98BADCFEu32,
+        0x10325476u32,
+        0xC3D2E1F0u32,
+    ]
+    let off: u64 = 0u64
+    while off + 64u64 <= n {
+        h = nid_fast_sha1_compress(h, name, off)
+        off += 64u64
+    }
+
+    let rem = n - off
+    let tail: [u8; 128] = [0u8; 128]
+    if rem > 0u64 {
+        let _ = std.slice.copy_bytes(mut tail[0u64..rem], name[off..n])
+    }
+    let _ = std.slice.copy_bytes(mut tail[rem..rem + 16u64], NID_FAST_PS3_SUFFIX)
+
+    let msg_tail = rem + 16u64
+    tail[msg_tail] = 0x80u8
+    let total_bits = (n + 16u64) * 8u64
+
+    if msg_tail <= 55u64 {
+        std.bytes.store_u64_be_slice(mut tail, 56u64, total_bits)
+        h = nid_fast_sha1_compress(h, tail, 0u64)
+    } else {
+        std.bytes.store_u64_be_slice(mut tail, 120u64, total_bits)
+        h = nid_fast_sha1_compress(h, tail, 0u64)
+        h = nid_fast_sha1_compress(h, tail, 64u64)
+    }
+
+    // SHA-1 emits h[0] big-endian; the NID reads those four bytes as LE.
+    std.u32.swap_bytes(h[0])
+}

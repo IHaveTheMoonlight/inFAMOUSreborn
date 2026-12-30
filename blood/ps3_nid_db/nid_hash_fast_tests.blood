@@ -1,0 +1,358 @@
+namespace ps3_nid_db
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for nid_hash_fast.blood
+// ============================================================================
+
+@overflow(wrap)
+priv fn nid_fast_t_fill_pattern(mut buf: [u8], seed: u32) {
+    let n = buf.len()
+    let i: u64 = 0u64
+    while i < n {
+        buf[i] = ((i.to_u32() * 37u32 + seed + 11u32) & 0xFFu32).to_u8()
+        i += 1u64
+    }
+}
+
+// Zero-allocation budget wrappers (the public kernels also carry @budget).
+@budget(max_heap_allocs: 0)
+priv fn nid_fast_t_zero_alloc_bsearch(sorted_nids: [u32], count: u32, needle: u32) -> i32 {
+    native_nid_bsearch_u32(sorted_nids, count, needle)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nid_fast_t_zero_alloc_probe(
+    keys: [u32],
+    vals: [u32],
+    mask: u32,
+    needle: u32,
+    mut out_val: [u32],
+) -> i32 {
+    native_nid_hash_probe_u32(keys, vals, mask, needle, mut out_val)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nid_fast_t_zero_alloc_insert(
+    mut keys: [u32],
+    mut vals: [u32],
+    mask: u32,
+    key: u32,
+    val: u32,
+) -> i32 {
+    native_nid_hash_insert_u32(mut keys, mut vals, mask, key, val)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nid_fast_t_zero_alloc_sha1(name: [u8], name_len: u32) -> u32 {
+    native_nid_compute_sha1_prefix32(name, name_len)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: branch-minimized binary search
+// ----------------------------------------------------------------------------
+
+test "nid_hash_fast bsearch finds every infamous imported NID" {
+    let nids = infamous_imported_nids()
+    let view = nids.view_of()
+    let count = view.len().to_u32()
+    assert count == 194u32
+
+    let i: u64 = 0u64
+    while i < view.len() {
+        assert native_nid_bsearch_u32(view, count, view[i]) == i.to_i32()
+        // A shorter logical table must not expose entries past `count`.
+        if i > 0u64 {
+            assert native_nid_bsearch_u32(view, i.to_u32(), view[i]) == -1i32
+        }
+        i += 1u64
+    }
+
+    // Absent values below, between and above the sorted table.
+    assert native_nid_bsearch_u32(view, count, 0u32) == -1i32
+    assert native_nid_bsearch_u32(view, count, 0x00000001u32) == -1i32
+    assert native_nid_bsearch_u32(view, count, 0xFFFFFFFFu32) == -1i32
+    assert native_nid_bsearch_u32(view, count, 0x7FFFFFFFu32) == -1i32
+}
+
+test "nid_hash_fast bsearch handles empty single duplicate and OOB counts" {
+    let empty: [u32; 0] = []
+    assert native_nid_bsearch_u32(empty, 0u32, 0u32) == -1i32
+    assert native_nid_bsearch_u32(empty, 1u32, 0u32) == -1i32
+
+    let one: [u32; 1] = [0x12345678u32]
+    assert native_nid_bsearch_u32(one, 1u32, 0x12345678u32) == 0i32
+    assert native_nid_bsearch_u32(one, 1u32, 0x12345679u32) == -1i32
+    assert native_nid_bsearch_u32(one, 0u32, 0x12345678u32) == -1i32
+    assert native_nid_bsearch_u32(one, 2u32, 0x12345678u32) == -1i32
+
+    let table: [u32; 8] = [
+        1u32, 5u32, 9u32, 13u32, 17u32, 21u32, 25u32, 29u32,
+    ]
+    let targets: [u32; 8] = [
+        1u32, 5u32, 9u32, 13u32, 17u32, 21u32, 25u32, 29u32,
+    ]
+    let idx: u64 = 0u64
+    while idx < 8u64 {
+        assert native_nid_bsearch_u32(table, 8u32, targets[idx]) == idx.to_i32()
+        assert native_nid_bsearch_u32(table, idx.to_u32(), targets[idx]) == -1i32
+        idx += 1u64
+    }
+    assert native_nid_bsearch_u32(table, 8u32, 0u32) == -1i32
+    assert native_nid_bsearch_u32(table, 8u32, 2u32) == -1i32
+    assert native_nid_bsearch_u32(table, 8u32, 14u32) == -1i32
+    assert native_nid_bsearch_u32(table, 8u32, 30u32) == -1i32
+    assert native_nid_bsearch_u32(table, 8u32, 0xFFFFFFFFu32) == -1i32
+    assert native_nid_bsearch_u32(table, 9u32, 29u32) == -1i32
+
+    let dups: [u32; 5] = [7u32, 7u32, 7u32, 7u32, 7u32]
+    let found = native_nid_bsearch_u32(dups, 5u32, 7u32)
+    assert found >= 0i32 && found < 5i32
+    assert dups[found.to_u64()] == 7u32
+    assert native_nid_bsearch_u32(dups, 5u32, 6u32) == -1i32
+    assert native_nid_bsearch_u32(dups, 5u32, 8u32) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernels 2 & 3: open-addressed NID hash probe and insert
+// ----------------------------------------------------------------------------
+
+test "nid_hash_fast hash table collisions overwrite and full-table handling" {
+    let keys: [u32; 8] = [0u32; 8]
+    let vals: [u32; 8] = [0u32; 8]
+    let out: [u32; 1] = [0xDEADBEEFu32]
+
+    // Keys 1, 9, 17, 25 all map to slot 1 for mask 7, forming a probe chain.
+    assert native_nid_hash_insert_u32(mut keys, mut vals, 7u32, 1u32, 101u32) == 1i32
+    assert native_nid_hash_insert_u32(mut keys, mut vals, 7u32, 9u32, 202u32) == 1i32
+    assert native_nid_hash_insert_u32(mut keys, mut vals, 7u32, 17u32, 303u32) == 1i32
+    assert native_nid_hash_insert_u32(mut keys, mut vals, 7u32, 25u32, 404u32) == 1i32
+
+    assert native_nid_hash_probe_u32(keys, vals, 7u32, 1u32, mut out) == 1i32
+    assert out[0] == 101u32
+    assert native_nid_hash_probe_u32(keys, vals, 7u32, 9u32, mut out) == 1i32
+    assert out[0] == 202u32
+    assert native_nid_hash_probe_u32(keys, vals, 7u32, 17u32, mut out) == 1i32
+    assert out[0] == 303u32
+    assert native_nid_hash_probe_u32(keys, vals, 7u32, 25u32, mut out) == 1i32
+    assert out[0] == 404u32
+
+    // Missing key sharing the collision slot traverses to the first empty slot.
+    out[0] = 0xDEADBEEFu32
+    assert native_nid_hash_probe_u32(keys, vals, 7u32, 33u32, mut out) == 0i32
+    assert out[0] == 0xDEADBEEFu32
+
+    // Overwrite updates the value in place and still reports success.
+    assert native_nid_hash_insert_u32(mut keys, mut vals, 7u32, 9u32, 2222u32) == 1i32
+    assert native_nid_hash_probe_u32(keys, vals, 7u32, 9u32, mut out) == 1i32
+    assert out[0] == 2222u32
+    assert native_nid_hash_probe_u32(keys, vals, 7u32, 1u32, mut out) == 1i32
+    assert out[0] == 101u32
+
+    // Fill all remaining slots (keys 2, 3, 4, 5 map to slots 2, 3, 4, 5).
+    assert native_nid_hash_insert_u32(mut keys, mut vals, 7u32, 2u32, 502u32) == 1i32
+    assert native_nid_hash_insert_u32(mut keys, mut vals, 7u32, 3u32, 503u32) == 1i32
+    assert native_nid_hash_insert_u32(mut keys, mut vals, 7u32, 4u32, 504u32) == 1i32
+    assert native_nid_hash_insert_u32(mut keys, mut vals, 7u32, 5u32, 505u32) == 1i32
+
+    // Table is full: new inserts miss, lookups still find existing entries.
+    assert native_nid_hash_insert_u32(mut keys, mut vals, 7u32, 6u32, 606u32) == 0i32
+    out[0] = 0xDEADBEEFu32
+    assert native_nid_hash_probe_u32(keys, vals, 7u32, 6u32, mut out) == 0i32
+    assert out[0] == 0xDEADBEEFu32
+    assert native_nid_hash_probe_u32(keys, vals, 7u32, 25u32, mut out) == 1i32
+    assert out[0] == 404u32
+
+    // Overwrite of an existing key succeeds even when the table is full.
+    assert native_nid_hash_insert_u32(mut keys, mut vals, 7u32, 25u32, 4444u32) == 1i32
+    assert native_nid_hash_probe_u32(keys, vals, 7u32, 25u32, mut out) == 1i32
+    assert out[0] == 4444u32
+
+    // Key 0 is the empty-slot sentinel: rejected on insert, miss on probe.
+    assert native_nid_hash_insert_u32(mut keys, mut vals, 7u32, 0u32, 999u32) == -1i32
+    out[0] = 0xDEADBEEFu32
+    assert native_nid_hash_probe_u32(keys, vals, 7u32, 0u32, mut out) == 0i32
+    assert out[0] == 0xDEADBEEFu32
+}
+
+test "nid_hash_fast hash table validates masks bounds and zero-size table" {
+    let keys: [u32; 8] = [0u32; 8]
+    let vals: [u32; 8] = [0u32; 8]
+    let out: [u32; 1] = [0xDEADBEEFu32]
+
+    // Masks must be 2^k - 1.
+    assert native_nid_hash_probe_u32(keys, vals, 2u32, 1u32, mut out) == -1i32
+    assert native_nid_hash_probe_u32(keys, vals, 5u32, 1u32, mut out) == -1i32
+    assert native_nid_hash_probe_u32(keys, vals, 0xFFFFFFFEu32, 1u32, mut out) == -1i32
+    assert native_nid_hash_insert_u32(mut keys, mut vals, 2u32, 1u32, 10u32) == -1i32
+    assert native_nid_hash_insert_u32(mut keys, mut vals, 5u32, 1u32, 10u32) == -1i32
+    assert native_nid_hash_insert_u32(mut keys, mut vals, 0xFFFFFFFEu32, 1u32, 10u32) == -1i32
+
+    // Table slices must cover mask + 1 entries.
+    let short_k: [u32; 4] = [0u32; 4]
+    let short_v: [u32; 4] = [0u32; 4]
+    assert native_nid_hash_probe_u32(short_k, short_v, 7u32, 1u32, mut out) == -1i32
+    assert native_nid_hash_insert_u32(mut short_k, mut short_v, 7u32, 1u32, 10u32) == -1i32
+    assert short_k[0] == 0u32 && short_v[0] == 0u32
+
+    let seven_v: [u32; 7] = [0u32; 7]
+    assert native_nid_hash_probe_u32(keys, seven_v, 7u32, 1u32, mut out) == -1i32
+    assert native_nid_hash_insert_u32(mut keys, mut seven_v, 7u32, 1u32, 10u32) == -1i32
+
+    // Output storage must have at least one element.
+    let no_out: [u32; 0] = []
+    assert native_nid_hash_probe_u32(keys, vals, 7u32, 1u32, mut no_out) == -1i32
+
+    // Huge mask does not overflow the capacity calculation or loop forever.
+    assert native_nid_hash_probe_u32(short_k, short_v, 0xFFFFFFFFu32, 1u32, mut out) == -1i32
+    assert native_nid_hash_insert_u32(mut short_k, mut short_v, 0xFFFFFFFFu32, 1u32, 10u32) == -1i32
+
+    // Capacity 1 table (mask 0) supports one entry and rejects the second.
+    let one_k: [u32; 1] = [0u32]
+    let one_v: [u32; 1] = [0u32]
+    assert native_nid_hash_probe_u32(one_k, one_v, 0u32, 42u32, mut out) == 0i32
+    assert out[0] == 0xDEADBEEFu32
+    assert native_nid_hash_insert_u32(mut one_k, mut one_v, 0u32, 42u32, 7u32) == 1i32
+    assert native_nid_hash_probe_u32(one_k, one_v, 0u32, 42u32, mut out) == 1i32
+    assert out[0] == 7u32
+    assert native_nid_hash_insert_u32(mut one_k, mut one_v, 0u32, 43u32, 8u32) == 0i32
+    assert native_nid_hash_probe_u32(one_k, one_v, 0u32, 43u32, mut out) == 0i32
+    assert native_nid_hash_insert_u32(mut one_k, mut one_v, 0u32, 42u32, 70u32) == 1i32
+    assert native_nid_hash_probe_u32(one_k, one_v, 0u32, 42u32, mut out) == 1i32
+    assert out[0] == 70u32
+
+    // Larger backing slices than the logical table are valid.
+    let big_k: [u32; 16] = [0u32; 16]
+    let big_v: [u32; 16] = [0u32; 16]
+    assert native_nid_hash_insert_u32(mut big_k, mut big_v, 7u32, 123u32, 456u32) == 1i32
+    assert native_nid_hash_probe_u32(big_k, big_v, 7u32, 123u32, mut out) == 1i32
+    assert out[0] == 456u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: exact PS3 NID SHA-1 prefix computation
+// ----------------------------------------------------------------------------
+
+test "nid_hash_fast compute_sha1 matches known PS3 NID vectors" {
+    let names: [str; 14] = [
+        "_cellGcmInitBody",
+        "cellGcmSetFlipMode",
+        "cellGcmSetDisplayBuffer",
+        "cellAudioInit",
+        "cellSpursInitialize",
+        "cellSpursInitializeWithAttribute",
+        "cellFsOpen",
+        "cellPadInit",
+        "cellNetCtlInit",
+        "sceNpDrmIsAvailable",
+        "cellSysutilCheckCallback",
+        "sys_initialize_tls",
+        "_cellSpursLFQueuePushBody",
+        "cellGcmGetConfiguration",
+    ]
+    let expected: [u32; 14] = [
+        0x15BAE46Bu32,
+        0x4AE8D215u32,
+        0xA53D12AEu32,
+        0x0B168F92u32,
+        0xACFC8DBCu32,
+        0xAA6269A8u32,
+        0x718BF5F8u32,
+        0x1CF98800u32,
+        0xBD5A59FCu32,
+        0xAD218FAFu32,
+        0x189A74DAu32,
+        0x744680A2u32,
+        0x8A85674Du32,
+        0xE315A0B2u32,
+    ]
+
+    let i: u64 = 0u64
+    while i < names.len() {
+        let b: [u8] = names[i]
+        assert native_nid_compute_sha1_prefix32(b, b.len().to_u32()) == expected[i]
+        assert native_nid_compute_sha1_prefix32(b, b.len().to_u32()) == compute_nid(names[i])
+        assert native_nid_compute_sha1_prefix32(b, b.len().to_u32()) == compute_nid_ex(names[i], PS3_NID_SUFFIX)
+        i += 1u64
+    }
+
+    // Empty name is SHA-1(PS3_NID_SUFFIX) prefix.
+    let empty: [u8; 0] = []
+    assert native_nid_compute_sha1_prefix32(empty, 0u32) == 0xEEC67611u32
+
+    // Only the first `name_len` bytes are hashed when the slice is longer.
+    let padded: [u8] = "cellGcmSetFlipMode_ignored_tail"
+    assert native_nid_compute_sha1_prefix32(padded, 18u32) == 0x4AE8D215u32
+}
+
+test "nid_hash_fast compute_sha1 handles block and padding boundaries" {
+    let buf: [u8; 300] = [0u8; 300]
+    nid_fast_t_fill_pattern(mut buf, 5u32)
+
+    let lengths: [u64; 23] = [
+        0u64, 1u64, 15u64, 16u64, 31u64, 39u64, 40u64, 47u64,
+        48u64, 55u64, 56u64, 63u64, 64u64, 65u64, 103u64, 104u64,
+        119u64, 120u64, 127u64, 128u64, 255u64, 256u64, 300u64,
+    ]
+    let expected: [u32; 23] = [
+        0xEEC67611u32, 0x87A10054u32, 0xBCBF3604u32, 0x5E239C65u32,
+        0xC4D68096u32, 0x626AD50Bu32, 0x1AEB66D6u32, 0x67B9608Au32,
+        0x64AFDEFDu32, 0xDC1AA16Du32, 0x89EF426Du32, 0x6B83B9D1u32,
+        0xB0907A69u32, 0x3D660A4Eu32, 0x5A76F4BEu32, 0x2F6F3225u32,
+        0xDB96FF33u32, 0x46E35C91u32, 0xBB829D17u32, 0x29BA828Eu32,
+        0x07515240u32, 0x3598C859u32, 0x776BE3DBu32,
+    ]
+
+    assert native_nid_compute_sha1_prefix32(buf, 64u32) == 0xB0907A69u32
+    let i: u64 = 0u64
+    while i < lengths.len() {
+        let n = lengths[i]
+        assert native_nid_compute_sha1_prefix32(buf[0u64..n], n.to_u32()) == expected[i]
+        assert native_nid_compute_sha1_prefix32(buf, n.to_u32()) == expected[i]
+        i += 1u64
+    }
+    assert i == lengths.len()
+}
+
+test "nid_hash_fast compute_sha1 rejects OOB name_len and matches builtin DB" {
+    let empty: [u8; 0] = []
+    assert native_nid_compute_sha1_prefix32(empty, 1u32) == 0u32
+    assert native_nid_compute_sha1_prefix32(empty, 0xFFFFFFFFu32) == 0u32
+
+    let small: [u8; 4] = [99u8, 100u8, 101u8, 102u8]
+    assert native_nid_compute_sha1_prefix32(small, 5u32) == 0u32
+    assert native_nid_compute_sha1_prefix32(small, 0xFFFFFFFFu32) == 0u32
+
+    // Verify exact SHA-1 parity against every real entry in the builtin DB.
+    let db = NidDatabase.builtin()
+    let i: u64 = 0u64
+    while i < db.entries.len() {
+        let e = db.entries[i]
+        let b: [u8] = e.name
+        assert native_nid_compute_sha1_prefix32(b, b.len().to_u32()) == e.nid
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "nid_hash_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let sorted: [u32; 4] = [0x011EE38Bu32, 0x4AE8D215u32, 0x718BF5F8u32, 0xFFFFFFFFu32]
+    assert nid_fast_t_zero_alloc_bsearch(sorted, 4u32, 0x4AE8D215u32) == 1i32
+    assert nid_fast_t_zero_alloc_bsearch(sorted, 4u32, 0x12345678u32) == -1i32
+
+    let keys: [u32; 4] = [0u32; 4]
+    let vals: [u32; 4] = [0u32; 4]
+    let out: [u32; 1] = [0u32]
+    assert nid_fast_t_zero_alloc_insert(mut keys, mut vals, 3u32, 0x4AE8D215u32, 77u32) == 1i32
+    assert nid_fast_t_zero_alloc_probe(keys, vals, 3u32, 0x4AE8D215u32, mut out) == 1i32
+    assert out[0] == 77u32
+
+    let name: [u8] = "cellGcmSetFlipMode"
+    assert nid_fast_t_zero_alloc_sha1(name, name.len().to_u32()) == 0x4AE8D215u32
+    let name2: [u8] = "cellAudioInit"
+    assert nid_fast_t_zero_alloc_sha1(name2, name2.len().to_u32()) == 0x0B168F92u32
+    let name3: [u8] = "cellSpursInitialize"
+    assert nid_fast_t_zero_alloc_sha1(name3, name3.len().to_u32()) == 0xACFC8DBCu32
+}

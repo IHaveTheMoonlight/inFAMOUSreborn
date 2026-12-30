@@ -1,0 +1,240 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for portable cellVdec H.264 /
+// NV12, codec CRC-16, audio FFT/envelope and reverb/delay kernels in
+// ps3_hle_codec and ps3_hle_audio.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_vdec_fast_kernel_addr() and call them directly on the hot path.
+// ============================================================================
+
+extern service CodecVdecFastKernels {
+    @c_symbol("blood_vdec_h264_idct4x4_add_fast")
+    fn h264_idct4x4_add_fast() -> std.ffi.CFn<fn([i16], mut [u8], u32) -> i32>
+    @c_symbol("blood_vdec_nv12_bt709_to_rgba8_fast")
+    fn nv12_bt709_to_rgba8_fast() -> std.ffi.CFn<fn([u8], u32, [u8], u32, u32, u32, mut [u8], u32) -> i32>
+    @c_symbol("blood_vdec_h264_read_ue_fast")
+    fn h264_read_ue_fast() -> std.ffi.CFn<fn([u8], u32, mut [u32], mut [u32]) -> i32>
+    @c_symbol("blood_vdec_h264_ue_to_se_fast")
+    fn h264_ue_to_se_fast() -> std.ffi.CFn<fn(u32) -> i32>
+    @c_symbol("blood_vdec_codec_crc16_ccitt_fast")
+    fn codec_crc16_ccitt_fast() -> std.ffi.CFn<fn([u8], u32, u32) -> i32>
+    @c_symbol("blood_vdec_audio_bitrev_permute_f32_fast")
+    fn audio_bitrev_permute_f32_fast() -> std.ffi.CFn<fn(mut [f32], mut [f32], u32) -> i32>
+    @c_symbol("blood_vdec_audio_apply_hann_window_f32_fast")
+    fn audio_apply_hann_window_f32_fast() -> std.ffi.CFn<fn([f32], mut [f32], u32) -> i32>
+    @c_symbol("blood_vdec_audio_fft_mag_sq_f32x4_fast")
+    fn audio_fft_mag_sq_f32x4_fast() -> std.ffi.CFn<fn([f32], [f32], mut [f32], u32) -> i32>
+    @c_symbol("blood_vdec_audio_envelope_follow_f32_fast")
+    fn audio_envelope_follow_f32_fast() -> std.ffi.CFn<fn([f32], mut [f32], u32, f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_vdec_audio_deinterleave_stereo_f32x4_fast")
+    fn audio_deinterleave_stereo_f32x4_fast() -> std.ffi.CFn<fn([f32], mut [f32], mut [f32], u32) -> i32>
+    @c_symbol("blood_vdec_audio_allpass_filter_block_fast")
+    fn audio_allpass_filter_block_fast() -> std.ffi.CFn<fn(mut [f32], mut [f32], u32, mut [u32], f32, u32) -> i32>
+    @c_symbol("blood_vdec_audio_stereo_width_mix_f32x4_fast")
+    fn audio_stereo_width_mix_f32x4_fast() -> std.ffi.CFn<fn([f32], [f32], mut [f32], u32, f32, f32, f32) -> i32>
+}
+
+@c_fn("blood_vdec_h264_idct4x4_add_fast", signal_safe: true)
+pub fn vdec_br_h264_idct4x4_add_fast(
+    coeffs16: [i16],
+    mut pred_dst: [u8],
+    stride: u32,
+) -> i32 {
+    ps3_hle_codec.native_codec_h264_idct4x4_add(coeffs16, mut pred_dst, stride)
+}
+
+@c_fn("blood_vdec_nv12_bt709_to_rgba8_fast", signal_safe: true)
+pub fn vdec_br_nv12_bt709_to_rgba8_fast(
+    y_plane: [u8],
+    y_pitch: u32,
+    uv_plane: [u8],
+    uv_pitch: u32,
+    width: u32,
+    height: u32,
+    mut dst_rgba: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    ps3_hle_codec.native_codec_nv12_bt709_to_rgba8(
+        y_plane,
+        y_pitch,
+        uv_plane,
+        uv_pitch,
+        width,
+        height,
+        mut dst_rgba,
+        dst_pitch,
+    )
+}
+
+@c_fn("blood_vdec_h264_read_ue_fast", signal_safe: true)
+pub fn vdec_br_h264_read_ue_fast(
+    bitstream: [u8],
+    byte_len: u32,
+    mut bit_pos: [u32],
+    mut out_val: [u32],
+) -> i32 {
+    ps3_hle_codec.native_codec_h264_read_ue(bitstream, byte_len, mut bit_pos, mut out_val)
+}
+
+@c_fn("blood_vdec_h264_ue_to_se_fast", signal_safe: true)
+pub fn vdec_br_h264_ue_to_se_fast(ue: u32) -> i32 {
+    ps3_hle_codec.native_codec_h264_ue_to_se(ue)
+}
+
+@c_fn("blood_vdec_codec_crc16_ccitt_fast", signal_safe: true)
+pub fn vdec_br_codec_crc16_ccitt_fast(data: [u8], len: u32, init_crc: u32) -> i32 {
+    ps3_hle_codec.native_codec_crc16_ccitt(data, len, init_crc)
+}
+
+@c_fn("blood_vdec_audio_bitrev_permute_f32_fast", signal_safe: true)
+pub fn vdec_br_audio_bitrev_permute_f32_fast(
+    mut re: [f32],
+    mut im: [f32],
+    n: u32,
+) -> i32 {
+    ps3_hle_audio.native_audio_bitrev_permute_f32(mut re, mut im, n)
+}
+
+@c_fn("blood_vdec_audio_apply_hann_window_f32_fast", signal_safe: true)
+pub fn vdec_br_audio_apply_hann_window_f32_fast(
+    src: [f32],
+    mut dst: [f32],
+    n: u32,
+) -> i32 {
+    ps3_hle_audio.native_audio_apply_hann_window_f32(src, mut dst, n)
+}
+
+@c_fn("blood_vdec_audio_fft_mag_sq_f32x4_fast", signal_safe: true)
+pub fn vdec_br_audio_fft_mag_sq_f32x4_fast(
+    re: [f32],
+    im: [f32],
+    mut out_pow: [f32],
+    count: u32,
+) -> i32 {
+    ps3_hle_audio.native_audio_fft_mag_sq_f32x4(re, im, mut out_pow, count)
+}
+
+@c_fn("blood_vdec_audio_envelope_follow_f32_fast", signal_safe: true)
+pub fn vdec_br_audio_envelope_follow_f32_fast(
+    src: [f32],
+    mut out_env: [f32],
+    count: u32,
+    attack_coeff: f32,
+    release_coeff: f32,
+    mut state: [f32],
+) -> i32 {
+    ps3_hle_audio.native_audio_envelope_follow_f32(
+        src,
+        mut out_env,
+        count,
+        attack_coeff,
+        release_coeff,
+        mut state,
+    )
+}
+
+@c_fn("blood_vdec_audio_deinterleave_stereo_f32x4_fast", signal_safe: true)
+pub fn vdec_br_audio_deinterleave_stereo_f32x4_fast(
+    interleaved_lr: [f32],
+    mut out_l: [f32],
+    mut out_r: [f32],
+    frames: u32,
+) -> i32 {
+    ps3_hle_audio.native_audio_deinterleave_stereo_f32x4(
+        interleaved_lr,
+        mut out_l,
+        mut out_r,
+        frames,
+    )
+}
+
+@c_fn("blood_vdec_audio_allpass_filter_block_fast", signal_safe: true)
+pub fn vdec_br_audio_allpass_filter_block_fast(
+    mut buf: [f32],
+    mut delay_buf: [f32],
+    delay_len: u32,
+    mut pos_box: [u32],
+    feedback: f32,
+    count: u32,
+) -> i32 {
+    ps3_hle_audio.native_audio_allpass_filter_block(
+        mut buf,
+        mut delay_buf,
+        delay_len,
+        mut pos_box,
+        feedback,
+        count,
+    )
+}
+
+@c_fn("blood_vdec_audio_stereo_width_mix_f32x4_fast", signal_safe: true)
+pub fn vdec_br_audio_stereo_width_mix_f32x4_fast(
+    wet_l: [f32],
+    wet_r: [f32],
+    mut dst_interleaved: [f32],
+    frames: u32,
+    wet_gain: f32,
+    dry_gain: f32,
+    width: f32,
+) -> i32 {
+    ps3_hle_audio.native_audio_stereo_width_mix_f32x4(
+        wet_l,
+        wet_r,
+        mut dst_interleaved,
+        frames,
+        wet_gain,
+        dry_gain,
+        width,
+    )
+}
+
+@export("blood_vdec_fast_kernel_addr")
+pub fn blood_vdec_fast_kernel_addr(slot: u32) -> u64 needs { CodecVdecFastKernels } {
+    match slot {
+        0u32 => CodecVdecFastKernels.h264_idct4x4_add_fast().raw(),
+        1u32 => CodecVdecFastKernels.nv12_bt709_to_rgba8_fast().raw(),
+        2u32 => CodecVdecFastKernels.h264_read_ue_fast().raw(),
+        3u32 => CodecVdecFastKernels.h264_ue_to_se_fast().raw(),
+        4u32 => CodecVdecFastKernels.codec_crc16_ccitt_fast().raw(),
+        5u32 => CodecVdecFastKernels.audio_bitrev_permute_f32_fast().raw(),
+        6u32 => CodecVdecFastKernels.audio_apply_hann_window_f32_fast().raw(),
+        7u32 => CodecVdecFastKernels.audio_fft_mag_sq_f32x4_fast().raw(),
+        8u32 => CodecVdecFastKernels.audio_envelope_follow_f32_fast().raw(),
+        9u32 => CodecVdecFastKernels.audio_deinterleave_stereo_f32x4_fast().raw(),
+        10u32 => CodecVdecFastKernels.audio_allpass_filter_block_fast().raw(),
+        11u32 => CodecVdecFastKernels.audio_stereo_width_mix_f32x4_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_vdec_fast_kernel_count")
+pub fn blood_vdec_fast_kernel_count() -> u32 {
+    12u32
+}
+
+test "codec_vdec_fast_bridge kernel count and addr table" {
+    assert blood_vdec_fast_kernel_count() == 12u32
+    provide { CodecVdecFastKernels } {
+        for s in 0u32..12u32 {
+            assert blood_vdec_fast_kernel_addr(s) != 0u64
+        }
+        assert blood_vdec_fast_kernel_addr(12u32) == 0u64
+        assert blood_vdec_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "codec_vdec_fast_bridge smoke h264 ue to se and crc16" {
+    assert vdec_br_h264_ue_to_se_fast(0u32) == 0i32
+    assert vdec_br_h264_ue_to_se_fast(1u32) == 1i32
+    assert vdec_br_h264_ue_to_se_fast(2u32) == -1i32
+    assert vdec_br_h264_ue_to_se_fast(3u32) == 2i32
+    assert vdec_br_h264_ue_to_se_fast(4u32) == -2i32
+
+    let check: [u8; 9] = [
+        0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8,
+    ]
+    assert vdec_br_codec_crc16_ccitt_fast(check, 9u32, 0xFFFFu32) == 0x29B1i32
+}

@@ -1,0 +1,456 @@
+namespace ps3_hle_system
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// trophy_sha256_fast.blood
+//
+// Every test title contains "trophy_sha256_fast" so
+//   blood test ps3_hle_system -k trophy_sha256
+// runs the complete suite.
+//
+// Every private helper in this file is prefixed with trp_t_.
+// ============================================================================
+
+@overflow(wrap)
+priv fn trp_t_digest_eq(actual: [u8], expected: [u8]) -> bool {
+    if actual.len() < 32u64 || expected.len() < 32u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if actual[i] != expected[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn trp_t_zero_sha256(data: [u8], len: u32, mut out_digest32: [u8]) -> i32 {
+    native_sys_sha256_hash(data, len, mut out_digest32)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn trp_t_zero_unlock(mut bitmap2: [u64], trophy_id: u32, total_trophies: u32) -> i32 {
+    native_sys_trophy_unlock_set(mut bitmap2, trophy_id, total_trophies)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn trp_t_zero_stats(
+    bitmap2: [u64],
+    grades: [u8],
+    total_trophies: u32,
+    mut out_stats: [u32],
+) -> i32 {
+    native_sys_trophy_bitmap_stats(bitmap2, grades, total_trophies, mut out_stats)
+}
+
+// ----------------------------------------------------------------------------
+// SHA-256: NIST FIPS 180-4 test vectors
+// ----------------------------------------------------------------------------
+
+test "trophy_sha256_fast sha256 matches NIST FIPS 180-4 vectors" {
+    // "" (empty input)
+    let empty: [u8] = []
+    let out: [u8; 32] = [0u8; 32]
+    assert native_sys_sha256_hash(empty, 0u32, mut out) == 1i32
+    let e_empty: [u8; 32] = [
+        0xE3u8, 0xB0u8, 0xC4u8, 0x42u8, 0x98u8, 0xFCu8, 0x1Cu8, 0x14u8,
+        0x9Au8, 0xFBu8, 0xF4u8, 0xC8u8, 0x99u8, 0x6Fu8, 0xB9u8, 0x24u8,
+        0x27u8, 0xAEu8, 0x41u8, 0xE4u8, 0x64u8, 0x9Bu8, 0x93u8, 0x4Cu8,
+        0xA4u8, 0x95u8, 0x99u8, 0x1Bu8, 0x78u8, 0x52u8, 0xB8u8, 0x55u8,
+    ]
+    assert trp_t_digest_eq(out, e_empty)
+
+    // "abc"
+    let abc: [u8] = "abc"
+    assert native_sys_sha256_hash(abc, 3u32, mut out) == 1i32
+    let e_abc: [u8; 32] = [
+        0xBAu8, 0x78u8, 0x16u8, 0xBFu8, 0x8Fu8, 0x01u8, 0xCFu8, 0xEAu8,
+        0x41u8, 0x41u8, 0x40u8, 0xDEu8, 0x5Du8, 0xAEu8, 0x22u8, 0x23u8,
+        0xB0u8, 0x03u8, 0x61u8, 0xA3u8, 0x96u8, 0x17u8, 0x7Au8, 0x9Cu8,
+        0xB4u8, 0x10u8, 0xFFu8, 0x61u8, 0xF2u8, 0x00u8, 0x15u8, 0xADu8,
+    ]
+    assert trp_t_digest_eq(out, e_abc)
+
+    // 56-byte two-block boundary vector
+    let b56: [u8] = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    assert b56.len() == 56u64
+    assert native_sys_sha256_hash(b56, 56u32, mut out) == 1i32
+    let e_b56: [u8; 32] = [
+        0x24u8, 0x8Du8, 0x6Au8, 0x61u8, 0xD2u8, 0x06u8, 0x38u8, 0xB8u8,
+        0xE5u8, 0xC0u8, 0x26u8, 0x93u8, 0x0Cu8, 0x3Eu8, 0x60u8, 0x39u8,
+        0xA3u8, 0x3Cu8, 0xE4u8, 0x59u8, 0x64u8, 0xFFu8, 0x21u8, 0x67u8,
+        0xF6u8, 0xECu8, 0xEDu8, 0xD4u8, 0x19u8, 0xDBu8, 0x06u8, 0xC1u8,
+    ]
+    assert trp_t_digest_eq(out, e_b56)
+}
+
+test "trophy_sha256_fast sha256 padding boundaries and multi-block 1000 a" {
+    let out: [u8; 32] = [0u8; 32]
+
+    // 1000-byte repeating 'a' spans 15 full blocks plus padding blocks.
+    let thousand: [u8; 1000] = [0u8; 1000]
+    let i: u64 = 0u64
+    while i < 1000u64 {
+        thousand[i] = 0x61u8
+        i += 1u64
+    }
+    assert native_sys_sha256_hash(thousand, 1000u32, mut out) == 1i32
+    let e_1000a: [u8; 32] = [
+        0x41u8, 0xEDu8, 0xECu8, 0xE4u8, 0x2Du8, 0x63u8, 0xE8u8, 0xD9u8,
+        0xBFu8, 0x51u8, 0x5Au8, 0x9Bu8, 0xA6u8, 0x93u8, 0x2Eu8, 0x1Cu8,
+        0x20u8, 0xCBu8, 0xC9u8, 0xF5u8, 0xA5u8, 0xD1u8, 0x34u8, 0x64u8,
+        0x5Au8, 0xDBu8, 0x5Du8, 0xB1u8, 0xB9u8, 0x73u8, 0x7Eu8, 0xA3u8,
+    ]
+    assert trp_t_digest_eq(out, e_1000a)
+
+    // Boundary lengths around the 55/56 padding split and 64/128 block sizes.
+    let buf: [u8; 130] = [0u8; 130]
+    let j: u64 = 0u64
+    while j < 130u64 {
+        buf[j] = 0x61u8
+        j += 1u64
+    }
+
+    let e_55a: [u8; 32] = [
+        0x9Fu8, 0x43u8, 0x90u8, 0xF8u8, 0xD3u8, 0x0Cu8, 0x2Du8, 0xD9u8,
+        0x2Eu8, 0xC9u8, 0xF0u8, 0x95u8, 0xB6u8, 0x5Eu8, 0x2Bu8, 0x9Au8,
+        0xE9u8, 0xB0u8, 0xA9u8, 0x25u8, 0xA5u8, 0x25u8, 0x8Eu8, 0x24u8,
+        0x1Cu8, 0x9Fu8, 0x1Eu8, 0x91u8, 0x0Fu8, 0x73u8, 0x43u8, 0x18u8,
+    ]
+    assert native_sys_sha256_hash(buf, 55u32, mut out) == 1i32
+    assert trp_t_digest_eq(out, e_55a)
+
+    let e_56a: [u8; 32] = [
+        0xB3u8, 0x54u8, 0x39u8, 0xA4u8, 0xACu8, 0x6Fu8, 0x09u8, 0x48u8,
+        0xB6u8, 0xD6u8, 0xF9u8, 0xE3u8, 0xC6u8, 0xAFu8, 0x0Fu8, 0x5Fu8,
+        0x59u8, 0x0Cu8, 0xE2u8, 0x0Fu8, 0x1Bu8, 0xDEu8, 0x70u8, 0x90u8,
+        0xEFu8, 0x79u8, 0x70u8, 0x68u8, 0x6Eu8, 0xC6u8, 0x73u8, 0x8Au8,
+    ]
+    assert native_sys_sha256_hash(buf, 56u32, mut out) == 1i32
+    assert trp_t_digest_eq(out, e_56a)
+
+    let e_64a: [u8; 32] = [
+        0xFFu8, 0xE0u8, 0x54u8, 0xFEu8, 0x7Au8, 0xE0u8, 0xCBu8, 0x6Du8,
+        0xC6u8, 0x5Cu8, 0x3Au8, 0xF9u8, 0xB6u8, 0x1Du8, 0x52u8, 0x09u8,
+        0xF4u8, 0x39u8, 0x85u8, 0x1Du8, 0xB4u8, 0x3Du8, 0x0Bu8, 0xA5u8,
+        0x99u8, 0x73u8, 0x37u8, 0xDFu8, 0x15u8, 0x46u8, 0x68u8, 0xEBu8,
+    ]
+    assert native_sys_sha256_hash(buf, 64u32, mut out) == 1i32
+    assert trp_t_digest_eq(out, e_64a)
+
+    let e_128a: [u8; 32] = [
+        0x68u8, 0x36u8, 0xCFu8, 0x13u8, 0xBAu8, 0xC4u8, 0x00u8, 0xE9u8,
+        0x10u8, 0x50u8, 0x71u8, 0xCDu8, 0x6Au8, 0xF4u8, 0x70u8, 0x84u8,
+        0xDFu8, 0xACu8, 0xADu8, 0x4Eu8, 0x5Eu8, 0x30u8, 0x2Cu8, 0x94u8,
+        0xBFu8, 0xEDu8, 0x24u8, 0xE0u8, 0x13u8, 0xAFu8, 0xB7u8, 0x3Eu8,
+    ]
+    assert native_sys_sha256_hash(buf, 128u32, mut out) == 1i32
+    assert trp_t_digest_eq(out, e_128a)
+
+    let e_129a: [u8; 32] = [
+        0xC1u8, 0x2Cu8, 0xB0u8, 0x24u8, 0xA2u8, 0xE5u8, 0x55u8, 0x1Cu8,
+        0xCAu8, 0x0Eu8, 0x08u8, 0xFCu8, 0xE8u8, 0xF1u8, 0xC5u8, 0xE3u8,
+        0x14u8, 0x55u8, 0x5Cu8, 0xC3u8, 0xFEu8, 0xF6u8, 0x32u8, 0x9Eu8,
+        0xE9u8, 0x94u8, 0xA3u8, 0xDBu8, 0x75u8, 0x21u8, 0x66u8, 0xAEu8,
+    ]
+    assert native_sys_sha256_hash(buf, 129u32, mut out) == 1i32
+    assert trp_t_digest_eq(out, e_129a)
+
+    // len selects a prefix of a longer backing slice.
+    let abc: [u8] = "abc"
+    assert native_sys_sha256_hash(abc, 3u32, mut out) == 1i32
+    let e_abc: [u8; 32] = [
+        0xBAu8, 0x78u8, 0x16u8, 0xBFu8, 0x8Fu8, 0x01u8, 0xCFu8, 0xEAu8,
+        0x41u8, 0x41u8, 0x40u8, 0xDEu8, 0x5Du8, 0xAEu8, 0x22u8, 0x23u8,
+        0xB0u8, 0x03u8, 0x61u8, 0xA3u8, 0x96u8, 0x17u8, 0x7Au8, 0x9Cu8,
+        0xB4u8, 0x10u8, 0xFFu8, 0x61u8, 0xF2u8, 0x00u8, 0x15u8, 0xADu8,
+    ]
+    let longer: [u8] = "abcdef"
+    assert native_sys_sha256_hash(longer, 3u32, mut out) == 1i32
+    assert trp_t_digest_eq(out, e_abc)
+}
+
+test "trophy_sha256_fast sha256 rejects OOB without modifying output" {
+    let abc: [u8] = "abc"
+
+    // len > data.len()
+    let out: [u8; 32] = [0xA5u8; 32]
+    assert native_sys_sha256_hash(abc, 4u32, mut out) == -1i32
+    assert native_sys_sha256_hash(abc, 0xFFFFFFFFu32, mut out) == -1i32
+    let i: u64 = 0u64
+    while i < 32u64 {
+        assert out[i] == 0xA5u8
+        i += 1u64
+    }
+
+    // output slice shorter than 32 bytes
+    let small: [u8; 31] = [0x5Au8; 31]
+    assert native_sys_sha256_hash(abc, 3u32, mut small) == -1i32
+    let j: u64 = 0u64
+    while j < 31u64 {
+        assert small[j] == 0x5Au8
+        j += 1u64
+    }
+    let none: [u8; 0] = []
+    assert native_sys_sha256_hash(abc, 3u32, mut none) == -1i32
+
+    // Longer output slice: only the first 32 bytes are written.
+    let big: [u8; 40] = [0xCCu8; 40]
+    assert native_sys_sha256_hash(abc, 3u32, mut big) == 1i32
+    let e_abc: [u8; 32] = [
+        0xBAu8, 0x78u8, 0x16u8, 0xBFu8, 0x8Fu8, 0x01u8, 0xCFu8, 0xEAu8,
+        0x41u8, 0x41u8, 0x40u8, 0xDEu8, 0x5Du8, 0xAEu8, 0x22u8, 0x23u8,
+        0xB0u8, 0x03u8, 0x61u8, 0xA3u8, 0x96u8, 0x17u8, 0x7Au8, 0x9Cu8,
+        0xB4u8, 0x10u8, 0xFFu8, 0x61u8, 0xF2u8, 0x00u8, 0x15u8, 0xADu8,
+    ]
+    assert trp_t_digest_eq(big, e_abc)
+    let k: u64 = 32u64
+    while k < 40u64 {
+        assert big[k] == 0xCCu8
+        k += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Trophy unlock bitmap
+// ----------------------------------------------------------------------------
+
+test "trophy_sha256_fast unlock_set is idempotent across word 0 and word 1" {
+    let bmp: [u64; 2] = [0u64; 2]
+    assert bmp.len() == 2u64
+
+    // Word 0: IDs 0..63
+    assert native_sys_trophy_unlock_set(mut bmp, 0u32, 128u32) == 1i32
+    assert bmp[0u64] == 1u64
+    assert bmp[1u64] == 0u64
+    assert native_sys_trophy_unlock_set(mut bmp, 0u32, 128u32) == 0i32
+    assert bmp[0u64] == 1u64
+
+    assert native_sys_trophy_unlock_set(mut bmp, 63u32, 128u32) == 1i32
+    assert bmp[0u64] == 0x8000000000000001u64
+    assert bmp[1u64] == 0u64
+    assert native_sys_trophy_unlock_set(mut bmp, 63u32, 128u32) == 0i32
+    assert bmp[0u64] == 0x8000000000000001u64
+
+    // Word 1: IDs 64..127
+    assert native_sys_trophy_unlock_set(mut bmp, 64u32, 128u32) == 1i32
+    assert bmp[0u64] == 0x8000000000000001u64
+    assert bmp[1u64] == 1u64
+    assert native_sys_trophy_unlock_set(mut bmp, 64u32, 128u32) == 0i32
+    assert bmp[1u64] == 1u64
+
+    assert native_sys_trophy_unlock_set(mut bmp, 127u32, 128u32) == 1i32
+    assert bmp[0u64] == 0x8000000000000001u64
+    assert bmp[1u64] == 0x8000000000000001u64
+    assert native_sys_trophy_unlock_set(mut bmp, 127u32, 128u32) == 0i32
+    assert bmp[1u64] == 0x8000000000000001u64
+
+    // total_trophies bounds: ID 63 is valid for 64, ID 64 is not.
+    let half: [u64; 2] = [0u64; 2]
+    assert native_sys_trophy_unlock_set(mut half, 63u32, 64u32) == 1i32
+    assert half[0u64] == 0x8000000000000000u64
+    assert half[1u64] == 0u64
+    assert native_sys_trophy_unlock_set(mut half, 64u32, 64u32) == -1i32
+    assert half[0u64] == 0x8000000000000000u64
+    assert half[1u64] == 0u64
+
+    // total_trophies = 65 makes ID 64 valid and ID 65 invalid.
+    let just_over: [u64; 2] = [0u64; 2]
+    assert native_sys_trophy_unlock_set(mut just_over, 64u32, 65u32) == 1i32
+    assert just_over[1u64] == 1u64
+    assert native_sys_trophy_unlock_set(mut just_over, 65u32, 65u32) == -1i32
+    assert just_over[1u64] == 1u64
+}
+
+test "trophy_sha256_fast unlock_set rejects invalid arguments without mutation" {
+    let guard: [u64; 2] = [0x1111222233334444u64, 0x5555666677778888u64]
+    assert native_sys_trophy_unlock_set(mut guard, 0u32, 0u32) == -1i32
+    assert native_sys_trophy_unlock_set(mut guard, 0u32, 129u32) == -1i32
+    assert native_sys_trophy_unlock_set(mut guard, 0u32, 0xFFFFFFFFu32) == -1i32
+    assert native_sys_trophy_unlock_set(mut guard, 128u32, 128u32) == -1i32
+    assert native_sys_trophy_unlock_set(mut guard, 10u32, 10u32) == -1i32
+    assert guard[0u64] == 0x1111222233334444u64
+    assert guard[1u64] == 0x5555666677778888u64
+
+    // bitmap slice shorter than two u64 words.
+    let one: [u64; 1] = [7u64]
+    assert native_sys_trophy_unlock_set(mut one, 0u32, 128u32) == -1i32
+    assert one[0u64] == 7u64
+    let none: [u64; 0] = []
+    assert native_sys_trophy_unlock_set(mut none, 0u32, 128u32) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Trophy bitmap stats / weighted progress
+// ----------------------------------------------------------------------------
+
+test "trophy_sha256_fast bitmap_stats weighted progress excludes platinum" {
+    // Platinum, Gold, Silver, Bronze, Bronze => 90 + 30 + 15 + 15 = 150 pts.
+    let grades: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 4u8]
+    let bmp: [u64; 2] = [0u64; 2]
+    assert native_sys_trophy_unlock_set(mut bmp, 0u32, 5u32) == 1i32
+    assert native_sys_trophy_unlock_set(mut bmp, 1u32, 5u32) == 1i32
+    assert native_sys_trophy_unlock_set(mut bmp, 3u32, 5u32) == 1i32
+
+    let stats: [u32; 6] = [0u32; 6]
+    assert native_sys_trophy_bitmap_stats(bmp, grades, 5u32, mut stats) == 1i32
+    assert stats[0u64] == 3u32 // unlocked total
+    assert stats[1u64] == 1u32 // bronze
+    assert stats[2u64] == 0u32 // silver
+    assert stats[3u64] == 1u32 // gold
+    assert stats[4u64] == 1u32 // platinum
+    // earned = 90 (gold) + 15 (bronze) = 105; 105 * 100 / 150 = 70.
+    assert stats[5u64] == 70u32
+
+    // Unlock remaining Silver + Bronze => 100%.
+    assert native_sys_trophy_unlock_set(mut bmp, 2u32, 5u32) == 1i32
+    assert native_sys_trophy_unlock_set(mut bmp, 4u32, 5u32) == 1i32
+    assert native_sys_trophy_bitmap_stats(bmp, grades, 5u32, mut stats) == 1i32
+    assert stats[0u64] == 5u32
+    assert stats[1u64] == 2u32
+    assert stats[2u64] == 1u32
+    assert stats[3u64] == 1u32
+    assert stats[4u64] == 1u32
+    assert stats[5u64] == 100u32
+
+    // Empty bitmap => 0 counts and 0% (denominator still 150).
+    let zero_bmp: [u64; 2] = [0u64; 2]
+    assert native_sys_trophy_bitmap_stats(zero_bmp, grades, 5u32, mut stats) == 1i32
+    assert stats[0u64] == 0u32
+    assert stats[1u64] == 0u32
+    assert stats[2u64] == 0u32
+    assert stats[3u64] == 0u32
+    assert stats[4u64] == 0u32
+    assert stats[5u64] == 0u32
+}
+
+test "trophy_sha256_fast bitmap_stats spans word 1 and handles all-platinum" {
+    // 66 trophies: ID 0 Platinum, ID 64 Gold, all others Bronze.
+    // Denominator = 90 + 64 * 15 = 1050.
+    let grades: [u8; 66] = [4u8; 66]
+    grades[0u64] = 1u8
+    grades[64u64] = 2u8
+
+    let bmp: [u64; 2] = [0u64; 2]
+    assert native_sys_trophy_unlock_set(mut bmp, 0u32, 66u32) == 1i32
+    assert native_sys_trophy_unlock_set(mut bmp, 64u32, 66u32) == 1i32
+    assert native_sys_trophy_unlock_set(mut bmp, 65u32, 66u32) == 1i32
+    assert bmp[0u64] == 1u64
+    assert bmp[1u64] == 3u64
+
+    let stats: [u32; 6] = [0u32; 6]
+    assert native_sys_trophy_bitmap_stats(bmp, grades, 66u32, mut stats) == 1i32
+    assert stats[0u64] == 3u32
+    assert stats[1u64] == 1u32
+    assert stats[2u64] == 0u32
+    assert stats[3u64] == 1u32
+    assert stats[4u64] == 1u32
+    // earned = 90 + 15 = 105; 105 * 100 / 1050 = 10.
+    assert stats[5u64] == 10u32
+
+    // Bits set above total_trophies are ignored by the stats scan.
+    let partial: [u64; 2] = [0u64; 2]
+    partial[0u64] = 0x401u64 // bits 0 and 10
+    let two_grades: [u8; 2] = [4u8, 4u8]
+    assert native_sys_trophy_bitmap_stats(partial, two_grades, 2u32, mut stats) == 1i32
+    assert stats[0u64] == 1u32
+    assert stats[1u64] == 1u32
+    assert stats[5u64] == 50u32
+
+    // Platinum-only set: zero denominator yields 100%.
+    let plat: [u8; 3] = [1u8, 1u8, 1u8]
+    let pbmp: [u64; 2] = [0u64; 2]
+    assert native_sys_trophy_bitmap_stats(pbmp, plat, 3u32, mut stats) == 1i32
+    assert stats[0u64] == 0u32
+    assert stats[4u64] == 0u32
+    assert stats[5u64] == 100u32
+
+    assert native_sys_trophy_unlock_set(mut pbmp, 1u32, 3u32) == 1i32
+    assert native_sys_trophy_bitmap_stats(pbmp, plat, 3u32, mut stats) == 1i32
+    assert stats[0u64] == 1u32
+    assert stats[1u64] == 0u32
+    assert stats[2u64] == 0u32
+    assert stats[3u64] == 0u32
+    assert stats[4u64] == 1u32
+    assert stats[5u64] == 100u32
+}
+
+test "trophy_sha256_fast bitmap_stats rejects OOB without modifying output" {
+    let grades: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 4u8]
+    let bmp: [u64; 2] = [0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64]
+    let stats: [u32; 6] = [0xDEADBEEFu32; 6]
+
+    // bitmap slice too small
+    let one: [u64; 1] = [0u64]
+    assert native_sys_trophy_bitmap_stats(one, grades, 5u32, mut stats) == -1i32
+    let none: [u64; 0] = []
+    assert native_sys_trophy_bitmap_stats(none, grades, 5u32, mut stats) == -1i32
+
+    // total_trophies out of [1, 128]
+    assert native_sys_trophy_bitmap_stats(bmp, grades, 0u32, mut stats) == -1i32
+    assert native_sys_trophy_bitmap_stats(bmp, grades, 129u32, mut stats) == -1i32
+    assert native_sys_trophy_bitmap_stats(bmp, grades, 0xFFFFFFFFu32, mut stats) == -1i32
+
+    // grades slice shorter than total_trophies
+    let short_grades: [u8; 4] = [4u8, 4u8, 4u8, 4u8]
+    assert native_sys_trophy_bitmap_stats(bmp, short_grades, 5u32, mut stats) == -1i32
+
+    // output slice shorter than 6 words
+    let small: [u32; 5] = [0xDEADBEEFu32; 5]
+    assert native_sys_trophy_bitmap_stats(bmp, grades, 5u32, mut small) == -1i32
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert stats[i] == 0xDEADBEEFu32
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 5u64 {
+        assert small[j] == 0xDEADBEEFu32
+        j += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "trophy_sha256_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let abc: [u8] = "abc"
+    let out: [u8; 32] = [0u8; 32]
+    assert trp_t_zero_sha256(abc, 3u32, mut out) == 1i32
+    let e_abc: [u8; 32] = [
+        0xBAu8, 0x78u8, 0x16u8, 0xBFu8, 0x8Fu8, 0x01u8, 0xCFu8, 0xEAu8,
+        0x41u8, 0x41u8, 0x40u8, 0xDEu8, 0x5Du8, 0xAEu8, 0x22u8, 0x23u8,
+        0xB0u8, 0x03u8, 0x61u8, 0xA3u8, 0x96u8, 0x17u8, 0x7Au8, 0x9Cu8,
+        0xB4u8, 0x10u8, 0xFFu8, 0x61u8, 0xF2u8, 0x00u8, 0x15u8, 0xADu8,
+    ]
+    assert trp_t_digest_eq(out, e_abc)
+
+    let bmp: [u64; 2] = [0u64; 2]
+    assert trp_t_zero_unlock(mut bmp, 0u32, 5u32) == 1i32
+    assert trp_t_zero_unlock(mut bmp, 0u32, 5u32) == 0i32
+    assert trp_t_zero_unlock(mut bmp, 4u32, 5u32) == 1i32
+    assert trp_t_zero_unlock(mut bmp, 5u32, 5u32) == -1i32
+
+    let grades: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 4u8]
+    let stats: [u32; 6] = [0u32; 6]
+    assert trp_t_zero_stats(bmp, grades, 5u32, mut stats) == 1i32
+    assert stats[0u64] == 2u32
+    assert stats[1u64] == 1u32
+    assert stats[2u64] == 0u32
+    assert stats[3u64] == 0u32
+    assert stats[4u64] == 1u32
+    assert stats[5u64] == 10u32
+
+    // Word-1 unlock under budget as well.
+    let high: [u64; 2] = [0u64; 2]
+    assert trp_t_zero_unlock(mut high, 64u32, 128u32) == 1i32
+    assert high[1u64] == 1u64
+}

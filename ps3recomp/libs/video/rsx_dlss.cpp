@@ -12,6 +12,7 @@
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -41,10 +42,18 @@
 #include <dxgi1_6.h>
 #endif
 #include "rsx_dlss.h"
+#include "rsx_getenv_cache.h"   /* getenv() literals cached once per translation unit */
 
 #ifdef _MSC_VER
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "d3dcompiler.lib")
+#  define DLSS_INLINE __forceinline
+#  define DLSS_LIKELY(x)   (x)
+#  define DLSS_UNLIKELY(x) (x)
+#else
+#  define DLSS_INLINE inline __attribute__((always_inline))
+#  define DLSS_LIKELY(x)   __builtin_expect(!!(x), 1)
+#  define DLSS_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #endif
 
 namespace {
@@ -68,19 +77,39 @@ const char* const kModeName[5] = { "DLAA", "Quality", "Balanced", "Performance",
 const float kFsrRatio[5] = { 1.0f, 1.0f / 1.5f, 1.0f / 1.7f, 0.5f, 1.0f / 3.0f };
 const char* const kFsrName[5] = { "Native AA", "Quality", "Balanced", "Performance", "Ultra Performance" };
 Cfg g;
-int g_cfg_loaded = 0;
+std::atomic<int> s_cfg_state{0};            /* 0 unloaded, 1 loading, 2 ready */
+std::atomic<int> s_hooks_cached{-1};        /* cached (g.mode || g.probe), -1 = unloaded */
+std::atomic<int> s_active{0};               /* cached (s_ngx_ok || s_ffx_ok) && !s_failed */
+std::atomic<int> s_upscaling_cached{0};     /* cached active && output != render size */
+std::atomic<uint64_t> s_mip_bias_cached{0}; /* high 32 = ready flag, low 32 = float bits */
 inline float ratio_of(int m) { return g.backend ? kFsrRatio[m] : kModeRatio[m]; }
 inline const char* name_of(int m) { return g.backend ? kFsrName[m] : kModeName[m]; }
 #define TAG (g.backend ? "[FSR]" : "[DLSS]")
 
-void cfg_load()
+inline uint32_t float_bits(float v) { uint32_t b; memcpy(&b, &v, sizeof b); return b; }
+inline float bits_float(uint32_t b) { float v; memcpy(&v, &b, sizeof v); return v; }
+
+void publish_hot();
+void cfg_load_slow();
+
+inline void cfg_load()
 {
-    if (g_cfg_loaded) return;
-    g_cfg_loaded = 1;
+    if (DLSS_UNLIKELY(s_cfg_state.load(std::memory_order_acquire) != 2)) cfg_load_slow();
+}
+
+void cfg_load_slow()
+{
+    int expected = 0;
+    if (!s_cfg_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel,
+                                             std::memory_order_acquire)) {
+        while (s_cfg_state.load(std::memory_order_acquire) != 2) { }
+        return;
+    }
     /* v243K: the in-game Settings menu stores one UPSCALER=<off|dlaa|dlss_quality|dlss_balanced|dlss_performance|
      * fsr_native|fsr_quality|fsr_balanced|fsr_performance> (settings.ini); explicit DLSS / FSR env still wins. */
     {   const char* u = getenv("UPSCALER");
-        const char* d0 = getenv("DLSS"); const char* f0 = getenv("FSR");
+        /* These are rewritten by _putenv_s below; read the live environment directly. */
+        const char* d0 = (getenv)("DLSS"); const char* f0 = (getenv)("FSR");
         if (u && *u && !(d0 && *d0) && !(f0 && *f0)) {
             const char* m = strchr(u, '_');
             if (!_stricmp(u, "dlaa") || !_strnicmp(u, "dlss", 4)) {
@@ -102,7 +131,7 @@ void cfg_load()
         if (e && _stricmp(e, "nowarp") == 0) g.debug_mv = 4;
         if (e && _stricmp(e, "zcheck") == 0) g.debug_mv = 5;
         if ((e = getenv("DLSS_MIPBIAS")) && *e) { g.mipbias = (float)atof(e); g.mipbias_set = 1; }
-        if ((e = getenv("DLSS_MODE")) && *e) {
+        if ((e = (getenv)("DLSS_MODE")) && *e) {
             if (!_stricmp(e, "quality")) g.up = 1;
             else if (!_stricmp(e, "balanced")) g.up = 2;
             else if (!_stricmp(e, "performance")) g.up = 3;
@@ -117,7 +146,7 @@ void cfg_load()
         e = f0;
         if (e && *e && *e != '0' && _stricmp(e, "off") != 0) {
             g.mode = 1; g.backend = 1; g.up = 0;
-            if ((e = getenv("FSR_MODE")) && *e) {
+            if ((e = (getenv)("FSR_MODE")) && *e) {
                 if (!_stricmp(e, "quality")) g.up = 1;
                 else if (!_stricmp(e, "balanced")) g.up = 2;
                 else if (!_stricmp(e, "performance")) g.up = 3;
@@ -128,6 +157,8 @@ void cfg_load()
         }
         if ((e = getenv("FSR_FG")) && *e && *e != '0' && _stricmp(e, "off") != 0) g.fg = 1;
     }
+    publish_hot();
+    s_cfg_state.store(2, std::memory_order_release);
 }
 
 /* ---------------------------------------------------------------- NGX state */
@@ -196,10 +227,44 @@ uint32_t s_out_w = 0, s_out_h = 0;         /* the size DLSS writes (the backbuff
 uint32_t s_jphases = 16;                   /* jitter sequence length: 8 x (output / render)^2, at least 16 */
 inline bool upscaling() { return s_out_w != s_render_w || s_out_h != s_render_h; }
 
+/* Everything the per-draw / per-frame entry points need, sunk into single cached
+ * atomics: when DLSS/FSR is off or has failed, each hook is one load + branch. */
+void publish_hot()
+{
+    if (s_cfg_state.load(std::memory_order_relaxed) == 0) return;
+    const int active = ((s_ngx_ok || s_ffx_ok) && !s_failed) ? 1 : 0;
+    const int hooks = (g.mode || g.probe) ? 1 : 0;
+    const float mb = (g.mode && !s_failed) ? g.mipbias : 0.0f;
+    s_active.store(active, std::memory_order_release);
+    s_upscaling_cached.store(active && upscaling() ? 1 : 0, std::memory_order_release);
+    s_hooks_cached.store(hooks, std::memory_order_release);
+    s_mip_bias_cached.store(((uint64_t)1u << 32) | (uint64_t)float_bits(mb),
+                            std::memory_order_release);
+}
+DLSS_INLINE int active_fast() { return s_active.load(std::memory_order_acquire); }
+DLSS_INLINE int upscaling_fast() { return s_upscaling_cached.load(std::memory_order_acquire); }
+DLSS_INLINE int hooks_on_fast()
+{
+    const int h = s_hooks_cached.load(std::memory_order_acquire);
+    if (DLSS_LIKELY(h >= 0)) return h;
+    cfg_load();
+    return s_hooks_cached.load(std::memory_order_acquire) > 0 ? 1 : 0;
+}
+DLSS_INLINE float mip_bias_fast()
+{
+    uint64_t v = s_mip_bias_cached.load(std::memory_order_acquire);
+    if (DLSS_UNLIKELY((uint32_t)(v >> 32) == 0u)) {
+        cfg_load();
+        v = s_mip_bias_cached.load(std::memory_order_acquire);
+    }
+    return bits_float((uint32_t)v);
+}
+
 void fail(const char* what, long long code)
 {
     fprintf(stderr, "%s %s failed (0x%llX) -- %s off for this run%c", TAG, what, (unsigned long long)code, g.backend ? "FSR" : "DLSS", 10);
     s_failed = 1;
+    publish_hot();
 }
 
 /* ---------------------------------------------------------------- jitter (Halton 2,3; s_jphases phases, precomputed) */
@@ -1076,25 +1141,29 @@ void rsx_dlss_device_init(ID3D12Device* dev, uint32_t render_w, uint32_t render_
         s_jphases = ph > 64.0f ? 64u : ph < 16.0f ? 16u : (uint32_t)ceilf(ph);
         if (s_render_w && s_render_h) ensure_jitter_ndc();
     }
+    publish_hot();
     if (g.probe) { s_pskip = g.probe; fprintf(stderr, "[DLSS] probe armed: frame after %d gameplay frames%c", g.probe, 10); }
     if (!g.mode || !dev || s_ngx_ok || s_ffx_ok || s_failed) return;
     s_dev = dev;
     if (g.backend) {
 #ifdef PS3RECOMP_FFX
-        if (!ffx_load()) { fprintf(stderr, "[FSR] -- off%c", 10); s_failed = 1; return; }
+        if (!ffx_load()) { fprintf(stderr, "[FSR] -- off%c", 10); s_failed = 1; publish_hot(); return; }
         s_ffx_ok = 1;
+        publish_hot();
         fprintf(stderr, "[FSR] ready: %s, render %ux%u -> output %ux%u, jitter %s (%u phases), motion vectors %s, mip bias %+.2f%c",
                 kFsrName[upscaling() ? (g.up ? g.up : 1) : 0], s_render_w, s_render_h, s_out_w, s_out_h,
                 g.jitter ? "on" : "off", s_jphases, g.mv ? "on" : "off", g.mipbias, 10);
 #else
         fprintf(stderr, "[FSR] FSR=1, but this build has no AMD FSR (no fsr-sdk folder at build time) -- off%c", 10);
         s_failed = 1;
+        publish_hot();
 #endif
         return;
     }
 #ifndef PS3RECOMP_NGX
     fprintf(stderr, "[DLSS] DLSS=1, but this build has no NVIDIA DLSS (no dlss-sdk folder at build time) -- off%c", 10);
     s_failed = 1;
+    publish_hot();
     return;
 #else
     /* NGX logs + scratch next to the game (cwd = infamous-recomp); the DLSS model DLL is looked up next to the
@@ -1123,19 +1192,20 @@ void rsx_dlss_device_init(ID3D12Device* dev, uint32_t render_w, uint32_t render_
     if (!avail) {
         fprintf(stderr, "[DLSS] DLSS is not available on this system%s (min driver %u.%u) -- off%c",
                 need_drv ? ": the graphics driver is too old" : "", drv_maj, drv_min, 10);
-        s_failed = 1; return;
+        s_failed = 1; publish_hot(); return;
     }
     s_ngx_ok = 1;
+    publish_hot();
     fprintf(stderr, "[DLSS] NGX ready: %s, render %ux%u -> output %ux%u, jitter %s (%u phases), motion vectors %s, mip bias %+.2f%c",
             kModeName[upscaling() ? (g.up ? g.up : 1) : 0], s_render_w, s_render_h, s_out_w, s_out_h,
             g.jitter ? "on" : "off", s_jphases, g.mv ? "on" : "off", g.mipbias, 10);
 #endif
 }
 
-int rsx_dlss_active(void) { return (s_ngx_ok || s_ffx_ok) && !s_failed; }
-int rsx_dlss_upscaling(void) { return rsx_dlss_active() && upscaling(); }
+int rsx_dlss_active(void) { return active_fast(); }
+int rsx_dlss_upscaling(void) { return upscaling_fast(); }
 int rsx_dlss_probe_on(void) { cfg_load(); return g.probe && s_pstate < 2; }
-float rsx_dlss_mip_bias(void) { cfg_load(); return (g.mode && !s_failed) ? g.mipbias : 0.0f; }
+float rsx_dlss_mip_bias(void) { return mip_bias_fast(); }
 
 int rsx_dlss_draw_qualifies(int depth_test, uint32_t zeta_off, uint32_t zw, uint32_t zh, uint32_t rt_off,
                             uint32_t rt_w, uint32_t rt_h, uint32_t vp_w, uint32_t vp_h, uint32_t guest_w, uint32_t guest_h)
@@ -1148,8 +1218,8 @@ int rsx_dlss_draw_qualifies(int depth_test, uint32_t zeta_off, uint32_t zw, uint
 
 void rsx_dlss_jitter_ndc(float* dx, float* dy)
 {
-    if (!rsx_dlss_active() || !g.jitter || !s_render_w || !s_render_h) return;
-    if (s_ndc_w != s_render_w || s_ndc_h != s_render_h) ensure_jitter_ndc();
+    if (!active_fast() || !g.jitter || !s_render_w || !s_render_h) return;
+    if (DLSS_UNLIKELY(s_ndc_w != s_render_w || s_ndc_h != s_render_h)) ensure_jitter_ndc();
     const uint32_t idx = s_rec_jidx % s_jphases;
     *dx += s_halton_ndc[idx][0];              /* geometry moves +jx px right ...  */
     *dy += s_halton_ndc[idx][1];              /* ... and +jy px down (NDC y is up) */
@@ -1171,19 +1241,20 @@ void rsx_dlss_note_draw(const rsx_dlss_draw_info* di, int qualifies)
     s_rec.last_q = di->rec_index;
     s_rec.composite = 0xFFFFFFFFu;   /* the scene went on after a candidate */
     s_zeta_votes.add(di->zeta_off);
-    if (rsx_dlss_active() && g.mv) cam_note(di);
+    if (active_fast() && g.mv) cam_note(di);
 }
 
 /* v243K: 1 when DLSS / FSR or the probe is configured; the backend skips all per-draw hooks otherwise. */
-int rsx_dlss_hooks_on(void) { cfg_load(); return (g.mode || g.probe) ? 1 : 0; }
+int rsx_dlss_hooks_on(void) { return hooks_on_fast(); }
 
 void rsx_dlss_handoff(int present)
 {
-    if (!rsx_dlss_hooks_on()) return;   /* v243K: nothing was recorded */
-    if (present && rsx_dlss_active() && g.mv) cam_finish(s_rec);
+    if (!hooks_on_fast()) return;   /* v243K: nothing was recorded */
+    const int active = active_fast();
+    if (present && active && g.mv) cam_finish(s_rec);
     s_exec = s_rec;
     s_exec.zeta = s_zeta_votes.best();
-    if (rsx_dlss_active() && g.jitter) jitter_px(s_rec_jidx, &s_exec.jx, &s_exec.jy);
+    if (active && g.jitter) jitter_px(s_rec_jidx, &s_exec.jx, &s_exec.jy);
     else s_exec.jx = s_exec.jy = 0.0f;
     s_rec.last_q = 0xFFFFFFFFu;          /* record indices restart with the next batch */
     s_rec.composite = 0xFFFFFFFFu;
@@ -1195,8 +1266,8 @@ void rsx_dlss_handoff(int present)
 }
 
 uint32_t rsx_dlss_exec_zeta(void) { return s_exec.zeta; }
-uint32_t rsx_dlss_exec_last_scene_draw(void) { return rsx_dlss_active() ? s_exec.last_q : 0xFFFFFFFFu; }
-uint32_t rsx_dlss_exec_composite_draw(void) { return rsx_dlss_active() ? s_exec.composite : 0xFFFFFFFFu; }
+uint32_t rsx_dlss_exec_last_scene_draw(void) { return active_fast() ? s_exec.last_q : 0xFFFFFFFFu; }
+uint32_t rsx_dlss_exec_composite_draw(void) { return active_fast() ? s_exec.composite : 0xFFFFFFFFu; }
 
 /* The render-size colour snapshots must match the render size DLSS was set up for. */
 static int capture_ok(ID3D12Resource* src, const char* what)
@@ -1216,7 +1287,7 @@ static int capture_ok(ID3D12Resource* src, const char* what)
 
 void rsx_dlss_capture_color(ID3D12GraphicsCommandList* cl, ID3D12Resource* src, uint32_t* state)
 {
-    if (!rsx_dlss_active() || !cl || !src || !state) return;
+    if (!active_fast() || !cl || !src || !state) return;
     if (!capture_ok(src, "display buffer")) return;
     D3D12_RESOURCE_STATES st = (D3D12_RESOURCE_STATES)*state;
     const D3D12_RESOURCE_STATES orig = st;
@@ -1231,7 +1302,7 @@ void rsx_dlss_capture_color(ID3D12GraphicsCommandList* cl, ID3D12Resource* src, 
 static int s_fsnap = 0;   /* upscaling: the finished frame (render size, with the HUD) taken into s_hud for this present */
 void rsx_dlss_capture_finished(ID3D12GraphicsCommandList* cl, ID3D12Resource* src)
 {
-    if (!rsx_dlss_upscaling() || !cl || !src) return;
+    if (!upscaling_fast() || !cl || !src) return;
     if (!capture_ok(src, "finished frame")) return;
     barrier(cl, s_hud, s_hud_st, D3D12_RESOURCE_STATE_COPY_DEST);
     cl->CopyResource(s_hud, src);   /* src: COPY_SOURCE (the caller's) */
@@ -1240,7 +1311,7 @@ void rsx_dlss_capture_finished(ID3D12GraphicsCommandList* cl, ID3D12Resource* sr
 
 void rsx_dlss_capture_depth(ID3D12GraphicsCommandList* cl, ID3D12Resource* z, uint32_t* zstate)
 {
-    if (!rsx_dlss_active() || !cl || !z || !zstate) return;
+    if (!active_fast() || !cl || !z || !zstate) return;
     const D3D12_RESOURCE_DESC d = z->GetDesc();
     if (!s_zcopy || s_zc_w != (uint32_t)d.Width || s_zc_h != d.Height) {
         release(s_zcopy);
@@ -1566,7 +1637,7 @@ extern "C" int rsx_dlss_wrap_swapchain(void** swap3, ID3D12CommandQueue* queue)
     cfg_load();
 #ifdef PS3RECOMP_FFX
     if (!g.fg) return 0;
-    if (!rsx_dlss_active()) { fprintf(stderr, "[FSR] frame generation needs DLSS or FSR on (their depth and motion vectors) -- off%c", 10); return 0; }
+    if (!active_fast()) { fprintf(stderr, "[FSR] frame generation needs DLSS or FSR on (their depth and motion vectors) -- off%c", 10); return 0; }
     if (!swap3 || !*swap3 || !queue || !ffx_load()) return 0;
     IDXGISwapChain3* sc3 = (IDXGISwapChain3*)*swap3;
     IDXGISwapChain4* sc4 = nullptr;
@@ -1625,7 +1696,7 @@ extern "C" int rsx_dlss_wrap_swapchain(void** swap3, ID3D12CommandQueue* queue)
 extern "C" void rsx_dlss_frame_end(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb, uint32_t w, uint32_t h,
                                    ID3D12Resource* zeta, uint32_t zeta_state)
 {
-    if (!rsx_dlss_active() || !cl || !bb || !w || !h) return;
+    if (!active_fast() || !cl || !bb || !w || !h) return;
     (void)zeta; (void)zeta_state;   /* the frame-end depth is the HUD's; the snapshot holds the scene */
     if (w != s_out_w || h != s_out_h) {
         static int n = 0; if (n++ < 3) fprintf(stderr, "[DLSS] backbuffer %ux%u is not the output size %ux%u -- skipped%c", w, h, s_out_w, s_out_h, 10);

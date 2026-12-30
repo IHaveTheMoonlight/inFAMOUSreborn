@@ -14,26 +14,87 @@
 #include <stdlib.h>
 #include <stdint.h>
 
-static inline char* rsx_cached_getenv(const char* name)
+#if defined(_MSC_VER)
+#  include <intrin.h>
+#  define RSX_GETENV_INLINE __forceinline
+#  define RSX_GETENV_LIKELY(x)   (x)
+#  define RSX_GETENV_UNLIKELY(x) (x)
+static RSX_GETENV_INLINE const char* rsx_env_load_key(const char* volatile* p)
+{
+    return *p;
+}
+static RSX_GETENV_INLINE void rsx_env_acquire_fence(void)
+{
+    _ReadBarrier();
+}
+static RSX_GETENV_INLINE int rsx_env_cas_key(const char* volatile* p,
+                                             const char* expected, const char* desired)
+{
+    return _InterlockedCompareExchangePointer((void* volatile*)p, (void*)desired,
+                                              (void*)expected) == (void*)expected;
+}
+static RSX_GETENV_INLINE void rsx_env_store_key(const char* volatile* p, const char* v)
+{
+    _WriteBarrier();
+    *p = v;
+}
+#else
+#  define RSX_GETENV_INLINE inline __attribute__((always_inline))
+#  if defined(__GNUC__) || defined(__clang__)
+#    define RSX_GETENV_LIKELY(x)   __builtin_expect(!!(x), 1)
+#    define RSX_GETENV_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  else
+#    define RSX_GETENV_LIKELY(x)   (x)
+#    define RSX_GETENV_UNLIKELY(x) (x)
+#  endif
+static RSX_GETENV_INLINE const char* rsx_env_load_key(const char* volatile* p)
+{
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+}
+static RSX_GETENV_INLINE void rsx_env_acquire_fence(void)
+{
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+}
+static RSX_GETENV_INLINE int rsx_env_cas_key(const char* volatile* p,
+                                             const char* expected, const char* desired)
+{
+    return __atomic_compare_exchange_n(p, &expected, desired, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+static RSX_GETENV_INLINE void rsx_env_store_key(const char* volatile* p, const char* v)
+{
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+#endif
+
+static RSX_GETENV_INLINE char* rsx_cached_getenv(const char* name)
 {
     enum { N = 1024 };
-    static const char* volatile s_keys[N];
-    static char* s_vals[N];
-    uintptr_t h = ((uintptr_t)name >> 2) * (uintptr_t)2654435761u;
-    for (unsigned i = 0; i < N; i++) {
-        unsigned k = (unsigned)((h + i) & (N - 1));
-        const char* kk = s_keys[k];
-        if (kk == name) return s_vals[k];
-        if (kk == (const char*)1) return (getenv)(name);   /* slot being filled by another thread */
-        if (!kk) {
-            char* v = (getenv)(name);
-            if (__sync_bool_compare_and_swap(&s_keys[k], (const char*)0, (const char*)1)) {
-                s_vals[k] = v;
-                __sync_synchronize();
-                s_keys[k] = name;
+    struct RsxEnvEntry {
+        const char* volatile key;   /* 0 empty, 1 filling, else literal address */
+        char* val;
+    };
+    static struct RsxEnvEntry s_entries[N];   /* zero-initialised, no lazy-init branch */
+    const uintptr_t h = ((uintptr_t)name >> 2) * (uintptr_t)2654435761u;
+    unsigned k = (unsigned)h & (N - 1u);
+    for (unsigned remaining = N; remaining != 0; remaining--) {
+        struct RsxEnvEntry* const e = &s_entries[k];
+        const char* const kk = rsx_env_load_key(&e->key);
+        if (RSX_GETENV_LIKELY(kk == name)) {
+            rsx_env_acquire_fence();
+            return e->val;
+        }
+        if (RSX_GETENV_UNLIKELY(!kk)) {
+            char* const v = (getenv)(name);
+            if (rsx_env_cas_key(&e->key, (const char*)0, (const char*)1)) {
+                e->val = v;
+                rsx_env_store_key(&e->key, name);
             }
             return v;
         }
+        if (RSX_GETENV_UNLIKELY(kk == (const char*)1))
+            return (getenv)(name);   /* slot being filled by another thread */
+        k = (k + 1u) & (N - 1u);
     }
     return (getenv)(name);
 }

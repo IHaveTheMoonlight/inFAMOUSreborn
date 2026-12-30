@@ -1,0 +1,299 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn bridge for the portable VM, Core endian/SIMD,
+// CPU-state, NID, System CRC32 and PPU VMX hot kernels.
+//
+// C callers fetch the hidden @c_fn pointers once at init via
+// blood_vmcore_fast_kernel_addr(slot) and invoke them directly on the hot path
+// with no trap-firewall prologue (no setjmp/TLS frame or slice overlap checks).
+// ============================================================================
+
+extern service VmCoreFastKernels {
+    @c_symbol("blood_vmcore_vm_memset_simd_fast")
+    fn vm_memset_simd_fast() -> std.ffi.CFn<fn(mut [u8], u32, u8, u32) -> i32>
+    @c_symbol("blood_vmcore_vm_memmove_simd_fast")
+    fn vm_memmove_simd_fast() -> std.ffi.CFn<fn(mut [u8], u32, u32, u32) -> i32>
+    @c_symbol("blood_vmcore_vm_memcmp_simd_fast")
+    fn vm_memcmp_simd_fast() -> std.ffi.CFn<fn([u8], u32, u32, u32, mut [i32]) -> i32>
+    @c_symbol("blood_vmcore_vm_strlen_simd_fast")
+    fn vm_strlen_simd_fast() -> std.ffi.CFn<fn([u8], u32, u32) -> i32>
+    @c_symbol("blood_vmcore_vm_classify_region_fast")
+    fn vm_classify_region_fast() -> std.ffi.CFn<fn(u32) -> u32>
+    @c_symbol("blood_vmcore_vm_bitmap_alloc_pages_fast")
+    fn vm_bitmap_alloc_pages_fast() -> std.ffi.CFn<fn(mut [u64], u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_vmcore_vm_bitmap_free_pages_fast")
+    fn vm_bitmap_free_pages_fast() -> std.ffi.CFn<fn(mut [u64], u32, u32, u32) -> i32>
+    @c_symbol("blood_vmcore_core_bswap_u16_slice_fast")
+    fn core_bswap_u16_slice_fast() -> std.ffi.CFn<fn([u8], mut [u8], u32) -> i32>
+    @c_symbol("blood_vmcore_core_bswap_u32_slice_fast")
+    fn core_bswap_u32_slice_fast() -> std.ffi.CFn<fn([u8], mut [u8], u32) -> i32>
+    @c_symbol("blood_vmcore_core_bswap_u64_slice_fast")
+    fn core_bswap_u64_slice_fast() -> std.ffi.CFn<fn([u8], mut [u8], u32) -> i32>
+    @c_symbol("blood_vmcore_core_f16_be_to_f32_batch_fast")
+    fn core_f16_be_to_f32_batch_fast() -> std.ffi.CFn<fn([u8], mut [f32], u32) -> i32>
+    @c_symbol("blood_vmcore_cpu_gpr32_hash64_fast")
+    fn cpu_gpr32_hash64_fast() -> std.ffi.CFn<fn([u64], u32) -> u64>
+    @c_symbol("blood_vmcore_nid_sha1_prefix32_fast")
+    fn nid_sha1_prefix32_fast() -> std.ffi.CFn<fn([u8], u32) -> u32>
+    @c_symbol("blood_vmcore_sys_crc32_ieee_fast")
+    fn sys_crc32_ieee_fast() -> std.ffi.CFn<fn([u8], u32, u32) -> u32>
+    @c_symbol("blood_vmcore_ppu_mat4_batch_mul_be_fast")
+    fn ppu_mat4_batch_mul_be_fast() -> std.ffi.CFn<fn(mut [u8], u32, u32, u32, u32) -> i32>
+    @c_symbol("blood_vmcore_ppu_vec4_batch_transform_be_fast")
+    fn ppu_vec4_batch_transform_be_fast() -> std.ffi.CFn<fn([u8], u32, u32, mut [u8], u32, u32) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// Slot 0-3: Portable PS3 VM bulk SIMD kernels
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_vmcore_vm_memset_simd_fast", signal_safe: true)
+pub fn blood_vmcore_vm_memset_simd_fast_impl(
+    mut vm: [u8],
+    ea: u32,
+    val: u8,
+    len: u32,
+) -> i32 {
+    ps3_vm.native_vm_memset_simd(mut vm, ea, val, len)
+}
+
+@c_fn("blood_vmcore_vm_memmove_simd_fast", signal_safe: true)
+pub fn blood_vmcore_vm_memmove_simd_fast_impl(
+    mut vm: [u8],
+    dst_ea: u32,
+    src_ea: u32,
+    len: u32,
+) -> i32 {
+    ps3_vm.native_vm_memmove_simd(mut vm, dst_ea, src_ea, len)
+}
+
+@c_fn("blood_vmcore_vm_memcmp_simd_fast", signal_safe: true)
+pub fn blood_vmcore_vm_memcmp_simd_fast_impl(
+    vm: [u8],
+    a_ea: u32,
+    b_ea: u32,
+    len: u32,
+    mut out_cmp: [i32],
+) -> i32 {
+    ps3_vm.native_vm_memcmp_simd(vm, a_ea, b_ea, len, mut out_cmp)
+}
+
+@c_fn("blood_vmcore_vm_strlen_simd_fast", signal_safe: true)
+pub fn blood_vmcore_vm_strlen_simd_fast_impl(
+    vm: [u8],
+    ea: u32,
+    max_len: u32,
+) -> i32 {
+    ps3_vm.native_vm_strlen_simd(vm, ea, max_len)
+}
+
+// ----------------------------------------------------------------------------
+// Slot 4-6: Portable PS3 VM page classification and bitmap allocator kernels
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_vmcore_vm_classify_region_fast", signal_safe: true)
+pub fn blood_vmcore_vm_classify_region_fast_impl(ea: u32) -> u32 {
+    ps3_vm.native_vm_classify_region(ea)
+}
+
+@c_fn("blood_vmcore_vm_bitmap_alloc_pages_fast", signal_safe: true)
+pub fn blood_vmcore_vm_bitmap_alloc_pages_fast_impl(
+    mut bitmap: [u64],
+    total_pages: u32,
+    req_pages: u32,
+    mut out_first: [u32],
+) -> i32 {
+    ps3_vm.native_vm_bitmap_alloc_pages(
+        mut bitmap,
+        total_pages,
+        req_pages,
+        mut out_first,
+    )
+}
+
+@c_fn("blood_vmcore_vm_bitmap_free_pages_fast", signal_safe: true)
+pub fn blood_vmcore_vm_bitmap_free_pages_fast_impl(
+    mut bitmap: [u64],
+    total_pages: u32,
+    first_page: u32,
+    page_count: u32,
+) -> i32 {
+    ps3_vm.native_vm_bitmap_free_pages(
+        mut bitmap,
+        total_pages,
+        first_page,
+        page_count,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 7-10: Portable Core endian/SIMD conversion kernels
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_vmcore_core_bswap_u16_slice_fast", signal_safe: true)
+pub fn blood_vmcore_core_bswap_u16_slice_fast_impl(
+    src: [u8],
+    mut dst: [u8],
+    count: u32,
+) -> i32 {
+    ps3_core.native_core_bswap_u16_slice(src, mut dst, count)
+}
+
+@c_fn("blood_vmcore_core_bswap_u32_slice_fast", signal_safe: true)
+pub fn blood_vmcore_core_bswap_u32_slice_fast_impl(
+    src: [u8],
+    mut dst: [u8],
+    count: u32,
+) -> i32 {
+    ps3_core.native_core_bswap_u32_slice(src, mut dst, count)
+}
+
+@c_fn("blood_vmcore_core_bswap_u64_slice_fast", signal_safe: true)
+pub fn blood_vmcore_core_bswap_u64_slice_fast_impl(
+    src: [u8],
+    mut dst: [u8],
+    count: u32,
+) -> i32 {
+    ps3_core.native_core_bswap_u64_slice(src, mut dst, count)
+}
+
+@c_fn("blood_vmcore_core_f16_be_to_f32_batch_fast", signal_safe: true)
+pub fn blood_vmcore_core_f16_be_to_f32_batch_fast_impl(
+    src_be: [u8],
+    mut dst_f32: [f32],
+    count: u32,
+) -> i32 {
+    ps3_core.native_core_f16_be_to_f32_batch(src_be, mut dst_f32, count)
+}
+
+// ----------------------------------------------------------------------------
+// Slot 11: Portable CPU-state GPR hash kernel
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_vmcore_cpu_gpr32_hash64_fast", signal_safe: true)
+pub fn blood_vmcore_cpu_gpr32_hash64_fast_impl(
+    gprs: [u64],
+    count: u32,
+) -> u64 {
+    ps3_cpu_state.native_cpu_gpr32_hash64(gprs, count)
+}
+
+// ----------------------------------------------------------------------------
+// Slot 12: Portable NID SHA-1 prefix kernel
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_vmcore_nid_sha1_prefix32_fast", signal_safe: true)
+pub fn blood_vmcore_nid_sha1_prefix32_fast_impl(
+    name: [u8],
+    name_len: u32,
+) -> u32 {
+    ps3_nid_db.native_nid_compute_sha1_prefix32(name, name_len)
+}
+
+// ----------------------------------------------------------------------------
+// Slot 13: Portable System IEEE CRC32 kernel
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_vmcore_sys_crc32_ieee_fast", signal_safe: true)
+pub fn blood_vmcore_sys_crc32_ieee_fast_impl(
+    data: [u8],
+    len: u32,
+    seed: u32,
+) -> u32 {
+    ps3_hle_system.native_sys_crc32_ieee(data, len, seed)
+}
+
+// ----------------------------------------------------------------------------
+// Slot 14-15: Portable PPU VMX/AltiVec batch math kernels
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_vmcore_ppu_mat4_batch_mul_be_fast", signal_safe: true)
+pub fn blood_vmcore_ppu_mat4_batch_mul_be_fast_impl(
+    mut vm: [u8],
+    parent_ea: u32,
+    locals_ea: u32,
+    worlds_ea: u32,
+    count: u32,
+) -> i32 {
+    ps3_ppu.native_ppu_mat4_batch_mul_be(
+        mut vm,
+        parent_ea,
+        locals_ea,
+        worlds_ea,
+        count,
+    )
+}
+
+@c_fn("blood_vmcore_ppu_vec4_batch_transform_be_fast", signal_safe: true)
+pub fn blood_vmcore_ppu_vec4_batch_transform_be_fast_impl(
+    vm: [u8],
+    mat_ea: u32,
+    in_ea: u32,
+    mut out_vm: [u8],
+    out_ea: u32,
+    count: u32,
+) -> i32 {
+    ps3_ppu.native_ppu_vec4_batch_transform_be(
+        vm,
+        mat_ea,
+        in_ea,
+        mut out_vm,
+        out_ea,
+        count,
+    )
+}
+
+@export("blood_vmcore_fast_kernel_addr")
+pub fn blood_vmcore_fast_kernel_addr(slot: u32) -> u64 needs { VmCoreFastKernels } {
+    match slot {
+        0u32 => VmCoreFastKernels.vm_memset_simd_fast().raw(),
+        1u32 => VmCoreFastKernels.vm_memmove_simd_fast().raw(),
+        2u32 => VmCoreFastKernels.vm_memcmp_simd_fast().raw(),
+        3u32 => VmCoreFastKernels.vm_strlen_simd_fast().raw(),
+        4u32 => VmCoreFastKernels.vm_classify_region_fast().raw(),
+        5u32 => VmCoreFastKernels.vm_bitmap_alloc_pages_fast().raw(),
+        6u32 => VmCoreFastKernels.vm_bitmap_free_pages_fast().raw(),
+        7u32 => VmCoreFastKernels.core_bswap_u16_slice_fast().raw(),
+        8u32 => VmCoreFastKernels.core_bswap_u32_slice_fast().raw(),
+        9u32 => VmCoreFastKernels.core_bswap_u64_slice_fast().raw(),
+        10u32 => VmCoreFastKernels.core_f16_be_to_f32_batch_fast().raw(),
+        11u32 => VmCoreFastKernels.cpu_gpr32_hash64_fast().raw(),
+        12u32 => VmCoreFastKernels.nid_sha1_prefix32_fast().raw(),
+        13u32 => VmCoreFastKernels.sys_crc32_ieee_fast().raw(),
+        14u32 => VmCoreFastKernels.ppu_mat4_batch_mul_be_fast().raw(),
+        15u32 => VmCoreFastKernels.ppu_vec4_batch_transform_be_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_vmcore_fast_kernel_count")
+pub fn blood_vmcore_fast_kernel_count() -> u32 {
+    16u32
+}
+
+test "vm_core_fast_bridge kernel table" {
+    assert blood_vmcore_fast_kernel_count() == 16u32
+    provide { VmCoreFastKernels } {
+        for s in 0u32..16u32 {
+            assert blood_vmcore_fast_kernel_addr(s) != 0u64
+        }
+        assert blood_vmcore_fast_kernel_addr(16u32) == 0u64
+        assert blood_vmcore_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "vm_core_fast_bridge direct smoke" {
+    let mem: [u8; 64] = [0u8; 64]
+    assert blood_vmcore_vm_memset_simd_fast_impl(mut mem, 8u32, 0x5Au8, 16u32) == 16i32
+    assert mem[7u64] == 0u8 && mem[8u64] == 0x5Au8 && mem[23u64] == 0x5Au8 && mem[24u64] == 0u8
+
+    let src: [u8; 8] = [
+        0x11u8, 0x22u8, 0x33u8, 0x44u8,
+        0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8,
+    ]
+    let dst: [u8; 8] = [0u8; 8]
+    assert blood_vmcore_core_bswap_u32_slice_fast_impl(src, mut dst, 2u32) == 2i32
+    assert dst[0u64] == 0x44u8 && dst[1u64] == 0x33u8 && dst[2u64] == 0x22u8 && dst[3u64] == 0x11u8
+    assert dst[4u64] == 0xDDu8 && dst[5u64] == 0xCCu8 && dst[6u64] == 0xBBu8 && dst[7u64] == 0xAAu8
+}

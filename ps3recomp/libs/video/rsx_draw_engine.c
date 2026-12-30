@@ -1470,7 +1470,21 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
             if (!dc_refs_reserve(count)) { dc.fetch_ok = 0; break; }
             const u32 base_refs = dc.n_refs;
             rsx_vertex_ref* dst = dc.refs + base_refs;
-            if (!restart_en) {
+            u32 emitted = count;
+            const u32 cut_base = dc.n_cuts;
+            if (restart_en) {
+                /* Vectorized/SWAR scan records the exact cut positions and
+                 * leaves emitted == count for the common no-restart draw. */
+                if (!rsx_restart_scan(run, count, ia.is_u32, restart_val,
+                                      base_refs, &dc.cuts, &dc.n_cuts,
+                                      &dc.cap_cuts, &emitted)) {
+                    dc.fetch_ok = 0;
+                    break;
+                }
+            }
+            if (RSX_DE_LIKELY(emitted == count)) {
+                /* No restart sentinel in this run: expand without any
+                 * per-index restart check. */
                 if (ia.is_u32) {
                     const u8* p = run;
                     for (u32 i = 0; i < count; i++, p += 4) {
@@ -1486,44 +1500,38 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
                 }
                 dc.n_refs = base_refs + count;
             } else {
-                u32 emitted = 0;
+                /* Cut positions are absolute reference offsets: emit each
+                 * non-restart span and step over its sentinel index. */
+                const u8* p = run;
+                u32 out = 0;
                 if (ia.is_u32) {
-                    const u8* p = run;
-                    for (u32 i = 0; i < count; i++, p += 4) {
-                        const u32 index = rsx_de_rd_be32(p);
-                        if (RSX_DE_UNLIKELY(index == restart_val)) {
-                            if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts,
-                                                      &dc.cap_cuts,
-                                                      base_refs + emitted)) {
-                                dc.fetch_ok = 0;
-                                break;
-                            }
-                            continue;
+                    for (u32 c = cut_base; c < dc.n_cuts; c++) {
+                        const u32 limit = dc.cuts[c] - base_refs;
+                        for (; out < limit; out++, p += 4) {
+                            dst[out].vertex_id = rsx_de_rd_be32(p);
+                            dst[out].base_index = base_index;
                         }
-                        dst[emitted].vertex_id = index;
-                        dst[emitted].base_index = base_index;
-                        emitted++;
+                        p += 4;
+                    }
+                    for (; out < emitted; out++, p += 4) {
+                        dst[out].vertex_id = rsx_de_rd_be32(p);
+                        dst[out].base_index = base_index;
                     }
                 } else {
-                    const u8* p = run;
-                    for (u32 i = 0; i < count; i++, p += 2) {
-                        const u32 index = (u32)rsx_de_rd_be16(p);
-                        if (RSX_DE_UNLIKELY(index == restart_val)) {
-                            if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts,
-                                                      &dc.cap_cuts,
-                                                      base_refs + emitted)) {
-                                dc.fetch_ok = 0;
-                                break;
-                            }
-                            continue;
+                    for (u32 c = cut_base; c < dc.n_cuts; c++) {
+                        const u32 limit = dc.cuts[c] - base_refs;
+                        for (; out < limit; out++, p += 2) {
+                            dst[out].vertex_id = (u32)rsx_de_rd_be16(p);
+                            dst[out].base_index = base_index;
                         }
-                        dst[emitted].vertex_id = index;
-                        dst[emitted].base_index = base_index;
-                        emitted++;
+                        p += 2;
+                    }
+                    for (; out < emitted; out++, p += 2) {
+                        dst[out].vertex_id = (u32)rsx_de_rd_be16(p);
+                        dst[out].base_index = base_index;
                     }
                 }
                 dc.n_refs = base_refs + emitted;
-                if (!dc.fetch_ok) break;
             }
         }
     }

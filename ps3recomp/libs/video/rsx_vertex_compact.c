@@ -903,6 +903,17 @@ static inline int rsx_vertex_decode_element_core(
     u32 type, u32 size, const u8* source, float out[4])
 {
     const u32 n = size < 4u ? size : 4u;
+    if (RSX_CMP_LIKELY(type == RSX_VTX_TYPE_FLOAT && n == 4u)) {
+#ifdef RSX_CMP_SSSE3
+        const __m128i bs32 = _mm_setr_epi8(
+            3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+        _mm_storeu_si128((__m128i*)out,
+            _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)source), bs32));
+#else
+        rsx_compact_decode_f32_generic(n, source, out);
+#endif
+        return 1;
+    }
     if (type == RSX_VTX_TYPE_CMP32) {
         if (RSX_CMP_UNLIKELY(n == 0u)) {
             out[0] = out[1] = out[2] = 0.0f;
@@ -925,13 +936,6 @@ static inline int rsx_vertex_decode_element_core(
     switch (type) {
     case RSX_VTX_TYPE_FLOAT:
 #ifdef RSX_CMP_SSSE3
-        if (n == 4u) {
-            const __m128i bs32 = _mm_setr_epi8(
-                3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
-            _mm_storeu_si128((__m128i*)out,
-                _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)source), bs32));
-            return 1;
-        }
 #ifdef RSX_CMP_SSE41
         if (n == 3u) {
             const __m128i bs32 = _mm_setr_epi8(
@@ -1218,15 +1222,16 @@ void rsx_vertex_fetch_plan_prepare(
 
         u32 first = UINT_MAX;
         u32 last = 0;
-        if (fetch->desc.frequency <= 1u) {
+        const u32 frequency = fetch->desc.frequency;
+        if (frequency <= 1u) {
             first = base_first;
             last = base_last;
         } else {
+            const int modulo = (int)((plan->divider_mask >> attr) & 1u);
             for (u32 i = 0; i < count; i++) {
-                const u32 element = rsx_vertex_element_index(
-                    refs[i].vertex_id, refs[i].base_index,
-                    fetch->desc.frequency,
-                    (plan->divider_mask >> attr) & 1u);
+                const u32 vertex_id = refs[i].vertex_id;
+                const u32 element = modulo
+                    ? vertex_id % frequency : vertex_id / frequency;
                 if (element < first) first = element;
                 if (element > last) last = element;
             }
@@ -1300,6 +1305,7 @@ int rsx_vertex_fetch_one(
     const u32 count = plan->layout.count;
     const u32 base_element =
         (ref->vertex_id + ref->base_index) & 0x000FFFFFu;
+    const u32 divider_mask = plan->divider_mask;
     const u8* attr_it = plan->layout.attrs;
     const u8* const attr_end = attr_it + count;
     u8* value_ptr = out;
@@ -1317,16 +1323,17 @@ int rsx_vertex_fetch_one(
 
         const u32 freq = fetch->desc.frequency;
         u32 element;
-        if (RSX_CMP_LIKELY(freq <= 1u))
+        if (RSX_CMP_LIKELY(freq <= 1u)) {
             element = base_element;
-        else
-            element = rsx_vertex_element_index(
-                ref->vertex_id, ref->base_index, freq,
-                (plan->divider_mask >> attr) & 1u);
+        } else {
+            element = ((divider_mask >> attr) & 1u)
+                ? ref->vertex_id % freq : ref->vertex_id / freq;
+        }
 
         const u8* const stable_base = fetch->stable_base;
+        const u32 stable_first = fetch->stable_first;
         if (RSX_CMP_UNLIKELY(!stable_base ||
-                             element < fetch->stable_first ||
+                             element < stable_first ||
                              element > fetch->stable_last)) {
             if (RSX_CMP_LIKELY(plan->inline_data || !plan->guest_ptr)) {
                 if (RSX_CMP_UNLIKELY(attr == 0))
@@ -1337,8 +1344,8 @@ int rsx_vertex_fetch_one(
             return rsx_vertex_fetch_one_slow(plan, ref, out);
         }
         const u8* const source = stable_base +
-            (u64)(element - fetch->stable_first) * fetch->stride;
-        if (RSX_CMP_UNLIKELY(!source || !rsx_vertex_decode_element_core(
+            (u64)(element - stable_first) * fetch->stride;
+        if (RSX_CMP_UNLIKELY(!rsx_vertex_decode_element_core(
                 type, size, source, value))) {
             if (RSX_CMP_UNLIKELY(attr == 0))
                 return 0;

@@ -1,0 +1,187 @@
+namespace ps3_hle_spurs
+
+// ============================================================================
+// Portable zero-allocation CellSpurs 16-workload SPU-slot scheduler,
+// contention-cap and ready-count kernels (Blood 0.0.28).
+//
+// Hardware-agnostic and endian-neutral kernels over plain scalar words.
+// Only standard Blood `std.u32`, `std.u64` primitives are used; there are no
+// architecture-specific intrinsics or heap allocations.
+//
+// All kernels validate their inputs upfront and leave outputs untouched when
+// returning -1.
+// ============================================================================
+
+priv const SPURS_WL_FAST_WORKLOADS: u32 = 16u32
+priv const SPURS_WL_FAST_SPUS: u32 = 8u32
+priv const SPURS_WL_FAST_PRIO_BYTES: u64 = 128u64
+
+// ----------------------------------------------------------------------------
+// 1. SPU-slot workload assignment
+//
+// `prio_16x8[wid * 8 + spu]` gives the priority of workload `wid` (0..15) on
+// SPU `spu` (0..7): 0 disables the workload on that SPU, while 1..15 is an
+// active priority where the smaller number is the higher priority.
+//
+// `max_contention[wid]` caps how many SPUs may run workload `wid`
+// simultaneously. For each SPU `s` in 0..num_spus, the ready workload
+// (`(ready_mask >> w) & 1 != 0`) with `prio > 0`, `running[w] <
+// max_contention[w]`, and the smallest priority is assigned; ties go to the
+// lowest workload id. If none is eligible, `out_spu_wl[s] = -1`.
+//
+// Returns the number of SPUs assigned a workload (0..=num_spus), or -1 on
+// invalid input (`num_spus` not in 1..8, or any slice too short) with
+// `out_spu_wl` untouched.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spurs_wl_assign_spus(
+    num_spus: u32,
+    ready_mask: u32,
+    max_contention: [u8],
+    prio_16x8: [u8],
+    mut out_spu_wl: [i32],
+) -> i32 {
+    if num_spus == 0u32 || num_spus > SPURS_WL_FAST_SPUS {
+        return -1i32
+    }
+    if max_contention.len() < SPURS_WL_FAST_WORKLOADS.to_u64() {
+        return -1i32
+    }
+    if prio_16x8.len() < SPURS_WL_FAST_PRIO_BYTES {
+        return -1i32
+    }
+    if out_spu_wl.len() < num_spus.to_u64() {
+        return -1i32
+    }
+
+    let running: [u8; 16] = [0u8; 16]
+    let assigned: i32 = 0i32
+    let s: u32 = 0u32
+    while s < num_spus {
+        let best_w: i32 = -1i32
+        let best_prio: u8 = 0xFFu8
+        let w: u32 = 0u32
+        while w < SPURS_WL_FAST_WORKLOADS {
+            let bit = (ready_mask >> w) & 1u32
+            if bit != 0u32 {
+                let prio = prio_16x8[(w * SPURS_WL_FAST_SPUS + s).to_u64()]
+                let wu = w.to_u64()
+                if prio > 0u8 && running[wu] < max_contention[wu] {
+                    if best_w < 0i32 || prio < best_prio {
+                        best_w = w.to_i32()
+                        best_prio = prio
+                    }
+                }
+            }
+            w += 1u32
+        }
+
+        let su = s.to_u64()
+        if best_w >= 0i32 {
+            out_spu_wl[su] = best_w
+            let bw = best_w.to_u64()
+            running[bw] = running[bw] + 1u8
+            assigned += 1i32
+        } else {
+            out_spu_wl[su] = -1i32
+        }
+        s += 1u32
+    }
+    assigned
+}
+
+// ----------------------------------------------------------------------------
+// 2. Ready-count step with mask synchronization
+//
+// Adds `delta` to `ready_counts[wid]`, clamped to [0, 255], then sets bit
+// `wid` in `ready_mask_io[0]` when the new count is non-zero and clears it
+// when the new count is zero (other bits are preserved).
+//
+// Returns the new count (0..=255), or -1 when `wid >= 16` or either slice is
+// too short; on -1 all slices are left untouched.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spurs_wl_ready_count_step(
+    mut ready_counts: [u8],
+    wid: u32,
+    delta: i32,
+    mut ready_mask_io: [u32],
+) -> i32 {
+    if wid >= SPURS_WL_FAST_WORKLOADS {
+        return -1i32
+    }
+    if ready_counts.len() < SPURS_WL_FAST_WORKLOADS.to_u64() {
+        return -1i32
+    }
+    if ready_mask_io.len() < 1u64 {
+        return -1i32
+    }
+
+    let idx = wid.to_u64()
+    let next = ready_counts[idx].to_i64() + delta.to_i64()
+    let clamped: u8 = if next < 0i64 {
+        0u8
+    } else if next > 255i64 {
+        255u8
+    } else {
+        next.to_u8()
+    }
+    ready_counts[idx] = clamped
+
+    let mask = ready_mask_io[0]
+    let bit = 1u32 << wid
+    if clamped > 0u8 {
+        ready_mask_io[0] = mask | bit
+    } else {
+        ready_mask_io[0] = mask & (bit ^ 0xFFFFFFFFu32)
+    }
+    clamped.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. Signal-bits latch and ready-mask recomputation
+//
+// Latches `sig_mask & 0xFFFF` into `signal_bits[0]` and recomputes the 16-bit
+// `out_ready_mask[0]`, where bit `w` is set iff `ready_counts[w] > 0` or bit
+// `w` of `signal_bits[0]` is set.
+//
+// Returns the popcount of `out_ready_mask[0]` (0..=16), or -1 when any slice
+// is too short; on -1 all slices are left untouched.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spurs_wl_apply_signals(
+    mut signal_bits: [u32],
+    sig_mask: u32,
+    ready_counts: [u8],
+    mut out_ready_mask: [u32],
+) -> i32 {
+    if signal_bits.len() < 1u64 {
+        return -1i32
+    }
+    if ready_counts.len() < SPURS_WL_FAST_WORKLOADS.to_u64() {
+        return -1i32
+    }
+    if out_ready_mask.len() < 1u64 {
+        return -1i32
+    }
+
+    let bits = signal_bits[0] | (sig_mask & 0xFFFFu32)
+    signal_bits[0] = bits
+
+    let mask: u32 = 0u32
+    let w: u32 = 0u32
+    while w < SPURS_WL_FAST_WORKLOADS {
+        if ready_counts[w.to_u64()] > 0u8 || ((bits >> w) & 1u32) != 0u32 {
+            mask |= 1u32 << w
+        }
+        w += 1u32
+    }
+    out_ready_mask[0] = mask
+    std.u32.popcount(mask).to_i32()
+}

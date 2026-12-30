@@ -1,0 +1,354 @@
+namespace ps3_hle_spurs
+
+// ============================================================================
+// Unit, edge-case and zero-allocation budget tests for
+// spurs_workload_sched_fast.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn wls_t_zero_alloc_assign(
+    num_spus: u32,
+    ready_mask: u32,
+    max_contention: [u8],
+    prio_16x8: [u8],
+    mut out_spu_wl: [i32],
+) -> i32 {
+    native_spurs_wl_assign_spus(num_spus, ready_mask, max_contention, prio_16x8, mut out_spu_wl)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wls_t_zero_alloc_ready_step(
+    mut ready_counts: [u8],
+    wid: u32,
+    delta: i32,
+    mut ready_mask_io: [u32],
+) -> i32 {
+    native_spurs_wl_ready_count_step(mut ready_counts, wid, delta, mut ready_mask_io)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wls_t_zero_alloc_apply_signals(
+    mut signal_bits: [u32],
+    sig_mask: u32,
+    ready_counts: [u8],
+    mut out_ready_mask: [u32],
+) -> i32 {
+    native_spurs_wl_apply_signals(mut signal_bits, sig_mask, ready_counts, mut out_ready_mask)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: SPU-slot workload assignment
+// ----------------------------------------------------------------------------
+
+test "spurs_workload_sched_fast assign spus priority contention disabled idle ties" {
+    // Workload 0 has priority 1 and is capped at 2 SPUs; workload 1 has
+    // priority 2 and is uncapped; workload 2 is disabled everywhere (prio 0).
+    let max_contention: [u8; 16] = [16u8; 16]
+    max_contention[0] = 2u8
+
+    let prio: [u8; 128] = [0u8; 128]
+    let s: u32 = 0u32
+    while s < 6u32 {
+        prio[s.to_u64()] = 1u8
+        prio[(8u32 + s).to_u64()] = 2u8
+        s += 1u32
+    }
+
+    // Ready workloads 0, 1 and 2 across 6 SPUs: w0 takes SPUs 0..1, then the
+    // cap spills SPUs 2..5 to w1; w2 stays disabled.
+    let out: [i32; 8] = [777i32; 8]
+    assert native_spurs_wl_assign_spus(6u32, 0x7u32, max_contention, prio, mut out) == 6i32
+    assert out[0] == 0i32
+    assert out[1] == 0i32
+    assert out[2] == 1i32
+    assert out[3] == 1i32
+    assert out[4] == 1i32
+    assert out[5] == 1i32
+    // Slots beyond num_spus are untouched.
+    assert out[6] == 777i32
+    assert out[7] == 777i32
+
+    // Idle SPUs: only workload 0 ready and capped at 2 -> remaining are -1.
+    assert native_spurs_wl_assign_spus(6u32, 0x1u32, max_contention, prio, mut out) == 2i32
+    assert out[0] == 0i32
+    assert out[1] == 0i32
+    assert out[2] == -1i32
+    assert out[3] == -1i32
+    assert out[4] == -1i32
+    assert out[5] == -1i32
+
+    // Only the disabled workload is ready -> all idle, 0 assigned.
+    assert native_spurs_wl_assign_spus(6u32, 0x4u32, max_contention, prio, mut out) == 0i32
+    let i: u32 = 0u32
+    while i < 6u32 {
+        assert out[i.to_u64()] == -1i32
+        i += 1u32
+    }
+
+    // Empty ready mask and upper-mask-only bits ignore workloads 0..15.
+    assert native_spurs_wl_assign_spus(6u32, 0u32, max_contention, prio, mut out) == 0i32
+    assert native_spurs_wl_assign_spus(6u32, 0xFFFF0000u32, max_contention, prio, mut out) == 0i32
+    assert out[0] == -1i32
+    assert out[5] == -1i32
+
+    // Per-SPU layout `prio[wid * 8 + spu]`: workload 3 is enabled only on
+    // SPUs 2 and 4.
+    let per_spu_prio: [u8; 128] = [0u8; 128]
+    per_spu_prio[(3u32 * 8u32 + 2u32).to_u64()] = 1u8
+    per_spu_prio[(3u32 * 8u32 + 4u32).to_u64()] = 1u8
+    assert native_spurs_wl_assign_spus(6u32, 1u32 << 3u32, max_contention, per_spu_prio, mut out) == 2i32
+    assert out[0] == -1i32
+    assert out[1] == -1i32
+    assert out[2] == 3i32
+    assert out[3] == -1i32
+    assert out[4] == 3i32
+    assert out[5] == -1i32
+
+    // Tie-breaking: workloads 3 and 4 both priority 2, workload 5 priority 3.
+    // Lower workload id wins ties; lower priority number wins over higher.
+    let tie_prio: [u8; 128] = [0u8; 128]
+    let tie_cap: [u8; 16] = [16u8; 16]
+    let t: u32 = 0u32
+    while t < 6u32 {
+        tie_prio[(3u32 * 8u32 + t).to_u64()] = 2u8
+        tie_prio[(4u32 * 8u32 + t).to_u64()] = 2u8
+        tie_prio[(5u32 * 8u32 + t).to_u64()] = 3u8
+        t += 1u32
+    }
+    let tie_mask: u32 = (1u32 << 3u32) | (1u32 << 4u32) | (1u32 << 5u32)
+
+    // Two SPUs, no contention: w3 wins both because it ties w4 and is lower.
+    let tie_out: [i32; 8] = [0i32; 8]
+    assert native_spurs_wl_assign_spus(2u32, tie_mask, tie_cap, tie_prio, mut tie_out) == 2i32
+    assert tie_out[0] == 3i32
+    assert tie_out[1] == 3i32
+
+    // Cap w3 at 1: SPU 0 takes w3, SPU 1 falls through the tie to w4 (not w5).
+    tie_cap[3] = 1u8
+    assert native_spurs_wl_assign_spus(2u32, tie_mask, tie_cap, tie_prio, mut tie_out) == 2i32
+    assert tie_out[0] == 3i32
+    assert tie_out[1] == 4i32
+
+    // Lower priority number is higher priority even with a higher workload id:
+    // w5 priority 1 beats w3/w4 priority 2 on SPU 0.
+    tie_prio[(5u32 * 8u32).to_u64()] = 1u8
+    assert native_spurs_wl_assign_spus(1u32, tie_mask, tie_cap, tie_prio, mut tie_out) == 1i32
+    assert tie_out[0] == 5i32
+
+    // Invalid inputs return -1 and leave out untouched.
+    let sentinel: [i32; 8] = [0x5A5A5A5Ai32; 8]
+    assert native_spurs_wl_assign_spus(0u32, tie_mask, tie_cap, tie_prio, mut sentinel) == -1i32
+    assert native_spurs_wl_assign_spus(9u32, tie_mask, tie_cap, tie_prio, mut sentinel) == -1i32
+    assert native_spurs_wl_assign_spus(0xFFFFFFFFu32, tie_mask, tie_cap, tie_prio, mut sentinel) == -1i32
+
+    let short_cap: [u8; 15] = [16u8; 15]
+    assert native_spurs_wl_assign_spus(2u32, tie_mask, short_cap, tie_prio, mut sentinel) == -1i32
+    let none_cap: [u8; 0] = []
+    assert native_spurs_wl_assign_spus(2u32, tie_mask, none_cap, tie_prio, mut sentinel) == -1i32
+
+    let short_prio: [u8; 127] = [0u8; 127]
+    assert native_spurs_wl_assign_spus(2u32, tie_mask, tie_cap, short_prio, mut sentinel) == -1i32
+    let none_prio: [u8; 0] = []
+    assert native_spurs_wl_assign_spus(2u32, tie_mask, tie_cap, none_prio, mut sentinel) == -1i32
+
+    let short_out: [i32; 5] = [0x11111111i32; 5]
+    assert native_spurs_wl_assign_spus(6u32, tie_mask, tie_cap, tie_prio, mut short_out) == -1i32
+    assert short_out[0] == 0x11111111i32
+    assert short_out[4] == 0x11111111i32
+    let none_out: [i32; 0] = []
+    assert native_spurs_wl_assign_spus(1u32, tie_mask, tie_cap, tie_prio, mut none_out) == -1i32
+
+    let k: u32 = 0u32
+    while k < 8u32 {
+        assert sentinel[k.to_u64()] == 0x5A5A5A5Ai32
+        k += 1u32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: ready-count step and mask synchronization
+// ----------------------------------------------------------------------------
+
+test "spurs_workload_sched_fast ready count step clamp and mask sync" {
+    let counts: [u8; 16] = [0u8; 16]
+    let mask: [u32; 1] = [0x80000000u32; 1]
+
+    // Increment sets the workload bit and preserves unrelated bits.
+    assert native_spurs_wl_ready_count_step(mut counts, 3u32, 5i32, mut mask) == 5i32
+    assert counts[3] == 5u8
+    assert mask[0] == 0x80000008u32
+
+    // Decrement keeps the bit set while the count is non-zero.
+    assert native_spurs_wl_ready_count_step(mut counts, 3u32, -2i32, mut mask) == 3i32
+    assert counts[3] == 3u8
+    assert mask[0] == 0x80000008u32
+
+    // Reaching zero clears the bit.
+    assert native_spurs_wl_ready_count_step(mut counts, 3u32, -3i32, mut mask) == 0i32
+    assert counts[3] == 0u8
+    assert mask[0] == 0x80000000u32
+
+    // Negative underflow clamps at 0 and leaves the bit clear.
+    assert native_spurs_wl_ready_count_step(mut counts, 3u32, -1i32, mut mask) == 0i32
+    assert counts[3] == 0u8
+    assert mask[0] == 0x80000000u32
+    assert native_spurs_wl_ready_count_step(mut counts, 3u32, -2147483648i32, mut mask) == 0i32
+    assert counts[3] == 0u8
+    assert mask[0] == 0x80000000u32
+
+    // Positive saturation clamps at 255 and keeps the bit set.
+    assert native_spurs_wl_ready_count_step(mut counts, 5u32, 255i32, mut mask) == 255i32
+    assert counts[5] == 255u8
+    assert mask[0] == 0x80000020u32
+    assert native_spurs_wl_ready_count_step(mut counts, 5u32, 1i32, mut mask) == 255i32
+    assert counts[5] == 255u8
+    assert mask[0] == 0x80000020u32
+    assert native_spurs_wl_ready_count_step(mut counts, 5u32, 2147483647i32, mut mask) == 255i32
+    assert counts[5] == 255u8
+    assert mask[0] == 0x80000020u32
+
+    // Drain from saturation back to zero.
+    assert native_spurs_wl_ready_count_step(mut counts, 5u32, -255i32, mut mask) == 0i32
+    assert counts[5] == 0u8
+    assert mask[0] == 0x80000000u32
+
+    // Independent workloads share the mask without disturbing each other.
+    assert native_spurs_wl_ready_count_step(mut counts, 15u32, 1i32, mut mask) == 1i32
+    assert mask[0] == 0x80008000u32
+    assert native_spurs_wl_ready_count_step(mut counts, 0u32, 1i32, mut mask) == 1i32
+    assert mask[0] == 0x80008001u32
+    assert native_spurs_wl_ready_count_step(mut counts, 15u32, -1i32, mut mask) == 0i32
+    assert counts[15] == 0u8
+    assert mask[0] == 0x80000001u32
+
+    // A pre-existing non-zero count is synced into the mask even at delta 0.
+    counts[7] = 4u8
+    assert native_spurs_wl_ready_count_step(mut counts, 7u32, 0i32, mut mask) == 4i32
+    assert counts[7] == 4u8
+    assert mask[0] == 0x80000081u32
+    assert native_spurs_wl_ready_count_step(mut counts, 7u32, -4i32, mut mask) == 0i32
+    assert mask[0] == 0x80000001u32
+    assert counts[0] == 1u8
+    assert counts[3] == 0u8
+    assert counts[5] == 0u8
+
+    // Invalid workload id and short slices return -1 untouched.
+    counts[2] = 9u8
+    mask[0] = 0x12345678u32
+    assert native_spurs_wl_ready_count_step(mut counts, 16u32, 5i32, mut mask) == -1i32
+    assert native_spurs_wl_ready_count_step(mut counts, 0xFFFFFFFFu32, 5i32, mut mask) == -1i32
+    assert counts[2] == 9u8
+    assert counts[0] == 1u8
+    assert mask[0] == 0x12345678u32
+
+    let short_counts: [u8; 15] = [7u8; 15]
+    assert native_spurs_wl_ready_count_step(mut short_counts, 0u32, 5i32, mut mask) == -1i32
+    assert short_counts[0] == 7u8
+    assert mask[0] == 0x12345678u32
+    let none_counts: [u8; 0] = []
+    assert native_spurs_wl_ready_count_step(mut none_counts, 0u32, 5i32, mut mask) == -1i32
+    assert mask[0] == 0x12345678u32
+
+    let none_mask: [u32; 0] = []
+    assert native_spurs_wl_ready_count_step(mut counts, 0u32, 5i32, mut none_mask) == -1i32
+    assert counts[0] == 1u8
+    assert counts[2] == 9u8
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: signal latch and ready-mask recomputation
+// ----------------------------------------------------------------------------
+
+test "spurs_workload_sched_fast apply signals combine counts and bits" {
+    let counts: [u8; 16] = [0u8; 16]
+    counts[0] = 3u8
+    counts[3] = 1u8
+    counts[15] = 2u8
+
+    // Counts mark bits 0, 3, 15; sig_mask marks bits 0, 2, 15. Union is
+    // 0x800D (bits 0, 2, 3, 15), popcount 4. Upper signal_bits are preserved.
+    let sig: [u32; 1] = [0x00010000u32; 1]
+    let out: [u32; 1] = [0xDEADBEEFu32; 1]
+    assert native_spurs_wl_apply_signals(mut sig, 0x00008005u32, counts, mut out) == 4i32
+    assert sig[0] == 0x00018005u32
+    assert out[0] == 0x800Du32
+
+    // Latched signal bits persist when counts are zero and sig_mask is 0.
+    let zero_counts: [u8; 16] = [0u8; 16]
+    let out2: [u32; 1] = [0u32; 1]
+    assert native_spurs_wl_apply_signals(mut sig, 0u32, zero_counts, mut out2) == 3i32
+    assert sig[0] == 0x00018005u32
+    assert out2[0] == 0x8005u32
+
+    // sig_mask upper bits are ignored; stale output bits are recomputed away.
+    let sig3: [u32; 1] = [0u32; 1]
+    let out3: [u32; 1] = [0xFFFFFFFFu32; 1]
+    assert native_spurs_wl_apply_signals(mut sig3, 0xFFFF0000u32, zero_counts, mut out3) == 0i32
+    assert sig3[0] == 0u32
+    assert out3[0] == 0u32
+
+    // sig_mask is masked to 16 bits and latches all workloads.
+    let sig4: [u32; 1] = [0x00000001u32; 1]
+    let out4: [u32; 1] = [0u32; 1]
+    assert native_spurs_wl_apply_signals(mut sig4, 0xFFFFFFFFu32, zero_counts, mut out4) == 16i32
+    assert sig4[0] == 0x0000FFFFu32
+    assert out4[0] == 0xFFFFu32
+
+    // All non-zero counts produce the full 16-bit ready mask.
+    let all_counts: [u8; 16] = [1u8; 16]
+    let sig5: [u32; 1] = [0u32; 1]
+    let out5: [u32; 1] = [0u32; 1]
+    assert native_spurs_wl_apply_signals(mut sig5, 0u32, all_counts, mut out5) == 16i32
+    assert out5[0] == 0xFFFFu32
+
+    // OOB slices return -1 without touching signal_bits or output mask.
+    let sig_sentinel: [u32; 1] = [0x12345678u32; 1]
+    let out_sentinel: [u32; 1] = [0xCAFEBABEu32; 1]
+    let none_u32: [u32; 0] = []
+    assert native_spurs_wl_apply_signals(mut none_u32, 0xFFFFu32, counts, mut out_sentinel) == -1i32
+    assert out_sentinel[0] == 0xCAFEBABEu32
+
+    let short_counts: [u8; 15] = [1u8; 15]
+    assert native_spurs_wl_apply_signals(mut sig_sentinel, 0xFFFFu32, short_counts, mut out_sentinel) == -1i32
+    assert sig_sentinel[0] == 0x12345678u32
+    assert out_sentinel[0] == 0xCAFEBABEu32
+
+    let none_counts: [u8; 0] = []
+    assert native_spurs_wl_apply_signals(mut sig_sentinel, 0xFFFFu32, none_counts, mut out_sentinel) == -1i32
+    assert sig_sentinel[0] == 0x12345678u32
+    assert out_sentinel[0] == 0xCAFEBABEu32
+
+    assert native_spurs_wl_apply_signals(mut sig_sentinel, 0xFFFFu32, counts, mut none_u32) == -1i32
+    assert sig_sentinel[0] == 0x12345678u32
+}
+
+// ----------------------------------------------------------------------------
+// Zero heap allocation budget test
+// ----------------------------------------------------------------------------
+
+test "spurs_workload_sched_fast kernels run under budget max_heap_allocs 0" {
+    let max_c: [u8; 16] = [16u8; 16]
+    let prio: [u8; 128] = [0u8; 128]
+    prio[0] = 1u8
+    prio[8] = 2u8
+    prio[9] = 2u8
+    let out: [i32; 2] = [0i32; 2]
+    assert wls_t_zero_alloc_assign(2u32, 3u32, max_c, prio, mut out) == 2i32
+    assert out[0] == 0i32
+    assert out[1] == 1i32
+
+    let counts: [u8; 16] = [0u8; 16]
+    let mask: [u32; 1] = [0u32; 1]
+    assert wls_t_zero_alloc_ready_step(mut counts, 2u32, 2i32, mut mask) == 2i32
+    assert counts[2] == 2u8
+    assert mask[0] == 4u32
+    assert wls_t_zero_alloc_ready_step(mut counts, 2u32, -2i32, mut mask) == 0i32
+    assert counts[2] == 0u8
+    assert mask[0] == 0u32
+
+    let sig: [u32; 1] = [0u32; 1]
+    let out_mask: [u32; 1] = [0u32; 1]
+    assert wls_t_zero_alloc_apply_signals(mut sig, 0x0002u32, counts, mut out_mask) == 1i32
+    assert sig[0] == 2u32
+    assert out_mask[0] == 2u32
+}

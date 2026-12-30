@@ -1,0 +1,281 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX 32-bit primitive-topology conversion & widening kernels
+//
+// PS3 RSX exposes GL_QUADS, GL_TRIANGLE_FAN and GL_TRIANGLE_STRIP, none of
+// which is a native primitive on D3D12, Vulkan or Metal. These kernels lower
+// those primitives to plain triangle lists for 32-bit index buffers, and widen
+// 16-bit index batches to 32-bit indices for merged draws requiring a uniform
+// index format. All kernels are 100% hardware-agnostic (portable scalar
+// operations, zero vendor intrinsics), zero-allocation, and validate both
+// source and destination bounds before writing anything.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// GL_QUADS -> triangle list.
+//
+// Each complete group of four indices (q0, q1, q2, q3) becomes two triangles:
+//   (q0, q1, q2), (q0, q2, q3)
+// A trailing partial quad (idx_count % 4 != 0) is ignored. Returns the emitted
+// index count ((idx_count / 4) * 6), or -1 on source/destination OOB (nothing
+// is written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_quads_to_trilist_u32(
+    src_idx: [u32],
+    idx_count: u32,
+    mut dst_idx: [u32],
+) -> i32 {
+    let n = idx_count.to_u64()
+    if n > src_idx.len() {
+        return -1i32
+    }
+    let quads = n / 4u64
+    let emitted = quads * 6u64
+    if emitted > dst_idx.len() || emitted > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+
+    let q: u64 = 0u64
+    let o: u64 = 0u64
+    while q < quads {
+        let b = q * 4u64
+        let q0 = src_idx[b]
+        let q1 = src_idx[b + 1u64]
+        let q2 = src_idx[b + 2u64]
+        let q3 = src_idx[b + 3u64]
+        dst_idx[o] = q0
+        dst_idx[o + 1u64] = q1
+        dst_idx[o + 2u64] = q2
+        dst_idx[o + 3u64] = q0
+        dst_idx[o + 4u64] = q2
+        dst_idx[o + 5u64] = q3
+        o += 6u64
+        q += 1u64
+    }
+    emitted.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// GL_TRIANGLE_FAN -> triangle list, with optional primitive restart.
+//
+// Each restart-delimited fan emits (anchor, prev, cur) for every vertex after
+// the first two, so a segment of L vertices produces max(0, L - 2) triangles.
+// When `restart_en != 0`, occurrences of `restart_idx` end the current fan and
+// reset the anchor on the next vertex; otherwise `restart_idx` is an ordinary
+// vertex index. Returns the emitted index count, or -1 on source/destination
+// OOB (nothing is written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_trifan_to_trilist_u32(
+    src_idx: [u32],
+    idx_count: u32,
+    restart_en: u32,
+    restart_idx: u32,
+    mut dst_idx: [u32],
+) -> i32 {
+    let n = idx_count.to_u64()
+    if n > src_idx.len() {
+        return -1i32
+    }
+    let use_restart = restart_en != 0u32
+
+    // Pass 1: count emitted triangles across restart-delimited fan segments
+    // so destination capacity can be validated before writing.
+    let tris: u64 = 0u64
+    let seg_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let v = src_idx[i]
+        if use_restart && v == restart_idx {
+            if seg_len >= 3u64 {
+                tris += seg_len - 2u64
+            }
+            seg_len = 0u64
+        } else {
+            seg_len += 1u64
+        }
+        i += 1u64
+    }
+    if seg_len >= 3u64 {
+        tris += seg_len - 2u64
+    }
+    let emitted = tris * 3u64
+    if emitted > dst_idx.len() || emitted > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+
+    // Pass 2: emit (anchor, prev, cur) for each fan segment.
+    let o: u64 = 0u64
+    let anchor: u32 = 0u32
+    let prev: u32 = 0u32
+    let have: u32 = 0u32
+    i = 0u64
+    while i < n {
+        let v = src_idx[i]
+        if use_restart && v == restart_idx {
+            have = 0u32
+        } else if have == 0u32 {
+            anchor = v
+            have = 1u32
+        } else if have == 1u32 {
+            prev = v
+            have = 2u32
+        } else {
+            dst_idx[o] = anchor
+            dst_idx[o + 1u64] = prev
+            dst_idx[o + 2u64] = v
+            o += 3u64
+            prev = v
+        }
+        i += 1u64
+    }
+    emitted.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// GL_TRIANGLE_STRIP -> triangle list, with alternating winding, degenerate
+// triangle elimination and optional primitive restart.
+//
+// Within a restart-delimited strip segment, triangle t (0-based) uses vertices
+// (a, b, c) = (v[t], v[t+1], v[t+2]) and is emitted as:
+//   even t: (a, b, c)
+//   odd  t: (b, a, c)
+// so every triangle keeps the same winding. Triangles with any repeated index
+// (a == b || b == c || a == c) are skipped without changing parity. When
+// `restart_en != 0`, occurrences of `restart_idx` cut the strip and reset both
+// the segment vertices and winding parity; otherwise `restart_idx` is an
+// ordinary vertex index. Returns the emitted index count, or -1 on
+// source/destination OOB (nothing is written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_tristrip_to_trilist_u32(
+    src_idx: [u32],
+    idx_count: u32,
+    restart_en: u32,
+    restart_idx: u32,
+    mut dst_idx: [u32],
+) -> i32 {
+    let n = idx_count.to_u64()
+    if n > src_idx.len() {
+        return -1i32
+    }
+    let use_restart = restart_en != 0u32
+
+    // Pass 1: count emitted non-degenerate triangles so destination capacity
+    // can be validated before writing.
+    let tris: u64 = 0u64
+    let seg_pos: u64 = 0u64
+    let a: u32 = 0u32
+    let b: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let c = src_idx[i]
+        if use_restart && c == restart_idx {
+            seg_pos = 0u64
+        } else if seg_pos == 0u64 {
+            a = c
+            seg_pos = 1u64
+        } else if seg_pos == 1u64 {
+            b = c
+            seg_pos = 2u64
+        } else {
+            if a != b && b != c && a != c {
+                tris += 1u64
+            }
+            a = b
+            b = c
+            seg_pos += 1u64
+        }
+        i += 1u64
+    }
+    let emitted = tris * 3u64
+    if emitted > dst_idx.len() || emitted > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+
+    // Pass 2: emit with alternating winding, skipping degenerate triangles.
+    let o: u64 = 0u64
+    seg_pos = 0u64
+    a = 0u32
+    b = 0u32
+    i = 0u64
+    while i < n {
+        let c = src_idx[i]
+        if use_restart && c == restart_idx {
+            seg_pos = 0u64
+        } else if seg_pos == 0u64 {
+            a = c
+            seg_pos = 1u64
+        } else if seg_pos == 1u64 {
+            b = c
+            seg_pos = 2u64
+        } else {
+            if a != b && b != c && a != c {
+                if (seg_pos & 1u64) == 0u64 {
+                    dst_idx[o] = a
+                    dst_idx[o + 1u64] = b
+                    dst_idx[o + 2u64] = c
+                } else {
+                    dst_idx[o] = b
+                    dst_idx[o + 1u64] = a
+                    dst_idx[o + 2u64] = c
+                }
+                o += 3u64
+            }
+            a = b
+            b = c
+            seg_pos += 1u64
+        }
+        i += 1u64
+    }
+    emitted.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// u16 -> u32 index-buffer widening batch, with optional restart remapping.
+//
+// Widens `count` 16-bit indices into 32-bit indices. When `restart_en != 0`,
+// every occurrence of `restart_u16` is remapped to `restart_u32` so the
+// widened buffer keeps its primitive-restart sentinel in the 32-bit domain;
+// when `restart_en == 0`, all values widen unchanged (including any index that
+// happens to equal `restart_u16`). Returns `count` as i32, or -1 on
+// source/destination OOB or count exceeding the i32 return range (nothing is
+// written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_widen_u16_to_u32_batch(
+    src_u16: [u16],
+    count: u32,
+    restart_en: u32,
+    restart_u16: u16,
+    restart_u32: u32,
+    mut dst_u32: [u32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > src_u16.len() || n > dst_u32.len() || n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let use_restart = restart_en != 0u32
+
+    let i: u64 = 0u64
+    while i < n {
+        let v = src_u16[i]
+        if use_restart && v == restart_u16 {
+            dst_u32[i] = restart_u32
+        } else {
+            dst_u32[i] = v.to_u32()
+        }
+        i += 1u64
+    }
+    count.to_i32()
+}

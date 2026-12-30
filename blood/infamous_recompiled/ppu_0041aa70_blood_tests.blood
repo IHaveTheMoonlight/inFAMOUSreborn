@@ -1,0 +1,607 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Tests for ppu_0041aa70_blood.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_0041aa70_copy(mut vm: [u8], dst_ea: u32, src_ea: u32) -> i32 {
+    native_ppu_0041aa70_copy_packet(mut vm, dst_ea, src_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_0041dc00_poll(vm: [u8], desc_ea: u32, info_ea: u32) -> i32 {
+    native_ppu_0041dc00_drain_poll(vm, desc_ea, info_ea)
+}
+
+// ----------------------------------------------------------------------------
+// Shared test helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn pkt_put_be16(mut vm: [u8], off: u64, value: u16) {
+    std.bytes.store_u16_be_slice(mut vm, off, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn pkt_put_be32(mut vm: [u8], off: u64, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, off, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn pkt_get_be32(vm: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_be(vm, off)
+}
+
+@inline
+@overflow(wrap)
+priv fn pkt_fill_byte(mut vm: [u8], value: u8) {
+    let i: u64 = 0u64
+    while i < vm.len() {
+        vm[i] = value
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn pkt_expect_region(vm: [u8], start: u64, count: u64, expected: u8) {
+    let i: u64 = 0u64
+    while i < count {
+        assert vm[start + i] == expected
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn pkt_pattern(seed: u32, index: u64) -> u8 {
+    ((seed * 37u32 + index.to_u32() * 11u32 + 0x5Au32) & 0xFFu32).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn pkt_expected_end(dst_ptr: u32, n16: u32) -> u32 {
+    let full = n16 >> 3u32
+    let tail = n16 & 7u32
+    dst_ptr + 0xCu32 + full * 0x84u32 + tail * 0x10u32
+}
+
+@overflow(wrap)
+priv fn pkt_setup_packet(
+    mut vm: [u8],
+    dst_ea: u32,
+    src_ea: u32,
+    dst_ptr: u32,
+    dst_limit: u32,
+    n16: u32,
+    hdr16: u32,
+    src_offset: u32,
+    seed: u32,
+) {
+    let src_off = src_ea.to_u64()
+    let payload_off = (src_ea + src_offset).to_u64()
+    let nbytes = n16.to_u64() * 16u64
+    let i: u64 = 0u64
+    while i < nbytes {
+        vm[payload_off + i] = pkt_pattern(seed, i)
+        i += 1u64
+    }
+    pkt_put_be16(mut vm, src_off, n16.to_u16())
+    pkt_put_be16(mut vm, src_off + 2u64, hdr16.to_u16())
+    pkt_put_be16(mut vm, src_off + 0x12u64, src_offset.to_u16())
+    pkt_put_be32(mut vm, dst_ea.to_u64() + 4u64, dst_limit)
+    pkt_put_be32(mut vm, dst_ea.to_u64() + 8u64, dst_ptr)
+}
+
+@overflow(wrap)
+priv fn pkt_verify_result(
+    vm: [u8],
+    dst_ea: u32,
+    src_ea: u32,
+    dst_ptr: u32,
+    n16: u32,
+    hdr16: u32,
+    src_offset: u32,
+) {
+    let full = n16 >> 3u32
+    let tail = n16 & 7u32
+    let dptr = dst_ptr.to_u64()
+
+    assert pkt_get_be32(vm, dptr) == 0x00041E9Cu32
+    assert pkt_get_be32(vm, dptr + 4u64) == hdr16
+
+    let s = (src_ea + src_offset).to_u64()
+    let d = dptr + 8u64
+    let b: u32 = 0u32
+    while b < full {
+        assert pkt_get_be32(vm, d) == 0x00800B80u32
+        let k: u64 = 0u64
+        while k < 0x80u64 {
+            assert vm[d + 4u64 + k] == vm[s + k]
+            k += 1u64
+        }
+        s += 0x80u64
+        d += 0x84u64
+        b += 1u32
+    }
+    if tail != 0u32 {
+        let tail_header = (tail << 20u32) | 0xB80u32
+        assert pkt_get_be32(vm, d) == tail_header
+        d += 4u64
+        let tail_bytes = tail.to_u64() * 16u64
+        let k: u64 = 0u64
+        while k < tail_bytes {
+            assert vm[d + k] == vm[s + k]
+            k += 1u64
+        }
+        d += tail_bytes
+    }
+    // dst.ptr is updated after full blocks and again after the tail.
+    assert pkt_get_be32(vm, dst_ea.to_u64() + 8u64) == d.to_u32()
+}
+
+// ----------------------------------------------------------------------------
+// 1. func_0041AA70 packet copier tests
+// ----------------------------------------------------------------------------
+
+test "native_ppu_0041aa70_copy_packet matches reference for 0..1024 units" {
+    let counts: [u32; 27] = [
+        0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32,
+        15u32, 16u32, 17u32, 23u32, 24u32, 31u32, 32u32, 63u32, 64u32,
+        65u32, 127u32, 128u32, 255u32, 256u32, 511u32, 512u32, 1024u32,
+    ]
+    let vm_size: u64 = 0x10000u64
+    let backing = std.bytes.Bytes.zeroed(vm_size)
+    let vm = backing.slice_mut(0u64, vm_size)
+    let dst_ea: u32 = 0x0100u32
+    let src_ea: u32 = 0x2000u32
+    let dst_ptr: u32 = 0x8000u32
+
+    let ci: u64 = 0u64
+    while ci < 27u64 {
+        pkt_fill_byte(mut vm, 0xA5u8)
+        let n16 = counts[ci]
+        let src_offset = 0x20u32 + (ci.to_u32() & 3u32) * 0x10u32
+        let hdr16 = (0x8000u32 + ci.to_u32() * 7u32) & 0xFFFFu32
+        let seed = 0x100u32 + ci.to_u32()
+        let limit = pkt_expected_end(dst_ptr, n16)
+        pkt_setup_packet(
+            mut vm,
+            dst_ea,
+            src_ea,
+            dst_ptr,
+            limit,
+            n16,
+            hdr16,
+            src_offset,
+            seed,
+        )
+
+        let rc = zero_alloc_0041aa70_copy(mut vm, dst_ea, src_ea)
+        assert rc == PPU_0041AA70_OK
+        pkt_verify_result(vm, dst_ea, src_ea, dst_ptr, n16, hdr16, src_offset)
+
+        // Struct limit untouched, struct prefix untouched, surrounding bytes sentinel.
+        assert pkt_get_be32(vm, dst_ea.to_u64() + 4u64) == limit
+        pkt_expect_region(vm, dst_ea.to_u64(), 4u64, 0xA5u8)
+        assert vm[dst_ptr.to_u64() - 1u64] == 0xA5u8
+
+        let end = limit.to_u64()
+        let full = n16 >> 3u32
+        let tail = n16 & 7u32
+        if tail == 0u32 {
+            // The lifted `end` formula includes a 4-byte phantom tail header.
+            let actual_end = dst_ptr.to_u64() + 8u64 + full.to_u64() * 0x84u64
+            pkt_expect_region(vm, actual_end, 4u64, 0xA5u8)
+        }
+        assert vm[end] == 0xA5u8
+
+        // Source payload must be untouched.
+        let payload_off = (src_ea + src_offset).to_u64()
+        let nbytes = n16.to_u64() * 16u64
+        let p: u64 = 0u64
+        while p < nbytes {
+            assert vm[payload_off + p] == pkt_pattern(seed, p)
+            p += 1u64
+        }
+
+        ci += 1u64
+    }
+}
+
+test "native_ppu_0041aa70_copy_packet enforces exact limit and phantom-tail boundaries" {
+    let vm_size: u64 = 0x10000u64
+    let backing = std.bytes.Bytes.zeroed(vm_size)
+    let vm = backing.slice_mut(0u64, vm_size)
+    let dst_ea: u32 = 0x0100u32
+    let src_ea: u32 = 0x2000u32
+    let dst_ptr: u32 = 0x8000u32
+
+    // Full + tail: end = 0xC + 0x84 + 0x10 = 0xA0.
+    pkt_fill_byte(mut vm, 0xA5u8)
+    let end9 = pkt_expected_end(dst_ptr, 9u32)
+    assert end9 == dst_ptr + 0xA0u32
+    pkt_setup_packet(mut vm, dst_ea, src_ea, dst_ptr, end9 - 1u32, 9u32, 0x1234u32, 0x20u32, 0x11u32)
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_ea) == PPU_0041AA70_FALLBACK
+    pkt_expect_region(vm, dst_ptr.to_u64(), 0xA0u64, 0xA5u8)
+    assert pkt_get_be32(vm, dst_ea.to_u64() + 8u64) == dst_ptr
+
+    pkt_fill_byte(mut vm, 0xA5u8)
+    pkt_setup_packet(mut vm, dst_ea, src_ea, dst_ptr, end9, 9u32, 0x1234u32, 0x20u32, 0x11u32)
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_ea) == PPU_0041AA70_OK
+    pkt_verify_result(vm, dst_ea, src_ea, dst_ptr, 9u32, 0x1234u32, 0x20u32)
+
+    // Full blocks only: end = 0xC + 0x84 = 0x90, actual write ends at +0x8C.
+    pkt_fill_byte(mut vm, 0xA5u8)
+    let end8 = pkt_expected_end(dst_ptr, 8u32)
+    assert end8 == dst_ptr + 0x90u32
+    pkt_setup_packet(mut vm, dst_ea, src_ea, dst_ptr, dst_ptr + 0x8Cu32, 8u32, 0xBEEFu32, 0x30u32, 0x22u32)
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_ea) == PPU_0041AA70_FALLBACK
+    pkt_expect_region(vm, dst_ptr.to_u64(), 0x90u64, 0xA5u8)
+
+    pkt_fill_byte(mut vm, 0xA5u8)
+    pkt_setup_packet(mut vm, dst_ea, src_ea, dst_ptr, end8, 8u32, 0xBEEFu32, 0x30u32, 0x22u32)
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_ea) == PPU_0041AA70_OK
+    pkt_verify_result(vm, dst_ea, src_ea, dst_ptr, 8u32, 0xBEEFu32, 0x30u32)
+    pkt_expect_region(vm, dst_ptr.to_u64() + 0x8Cu64, 4u64, 0xA5u8)
+    assert vm[end8.to_u64()] == 0xA5u8
+
+    // Empty packet: end = 0xC, writes header + hdr16, advances ptr to +8.
+    pkt_fill_byte(mut vm, 0xA5u8)
+    pkt_setup_packet(mut vm, dst_ea, src_ea, dst_ptr, dst_ptr + 0xBu32, 0u32, 0x5678u32, 0x40u32, 0x33u32)
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_ea) == PPU_0041AA70_FALLBACK
+    pkt_expect_region(vm, dst_ptr.to_u64(), 0xCu64, 0xA5u8)
+
+    pkt_fill_byte(mut vm, 0xA5u8)
+    pkt_setup_packet(mut vm, dst_ea, src_ea, dst_ptr, dst_ptr + 0xCu32, 0u32, 0x5678u32, 0x40u32, 0x33u32)
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_ea) == PPU_0041AA70_OK
+    pkt_verify_result(vm, dst_ea, src_ea, dst_ptr, 0u32, 0x5678u32, 0x40u32)
+    pkt_expect_region(vm, dst_ptr.to_u64() + 8u64, 4u64, 0xA5u8)
+}
+
+test "native_ppu_0041aa70_copy_packet validates low dst ptr, guest upper bound and wrapping end" {
+    let vm_size: u64 = 0x4000u64
+    let backing = std.bytes.Bytes.zeroed(vm_size)
+    let vm = backing.slice_mut(0u64, vm_size)
+    let dst_ea: u32 = 0x0100u32
+    let src_ea: u32 = 0x2000u32
+
+    // dst.ptr < 0x1000 is rejected before any write.
+    pkt_fill_byte(mut vm, 0xA5u8)
+    pkt_setup_packet(mut vm, dst_ea, src_ea, 0x0FFFu32, 0xFFFFFFFFu32, 0u32, 0x1111u32, 0x20u32, 0x44u32)
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_ea) == PPU_0041AA70_FALLBACK
+    pkt_expect_region(vm, 0x0FF0u64, 0x40u64, 0xA5u8)
+    assert pkt_get_be32(vm, dst_ea.to_u64() + 8u64) == 0x0FFFu32
+
+    // dst.ptr == 0x1000 is the exact accepted lower boundary.
+    pkt_fill_byte(mut vm, 0xA5u8)
+    pkt_setup_packet(mut vm, dst_ea, src_ea, 0x1000u32, 0x100Cu32, 0u32, 0x2222u32, 0x20u32, 0x45u32)
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_ea) == PPU_0041AA70_OK
+    pkt_verify_result(vm, dst_ea, src_ea, 0x1000u32, 0u32, 0x2222u32, 0x20u32)
+
+    // dst_ptr + length wrapping past 2^32 must not slip through as a small end.
+    pkt_fill_byte(mut vm, 0xA5u8)
+    pkt_setup_packet(mut vm, dst_ea, src_ea, 0xFFFFFFF8u32, 0xFFFFFFFFu32, 0u32, 0x3333u32, 0x20u32, 0x46u32)
+    assert pkt_expected_end(0xFFFFFFF8u32, 0u32) == 4u32
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_ea) == PPU_0041AA70_FALLBACK
+    pkt_expect_region(vm, 0x1000u64, 0x20u64, 0xA5u8)
+    assert pkt_get_be32(vm, dst_ea.to_u64() + 8u64) == 0xFFFFFFF8u32
+
+    // End at/above the guest upper bound is rejected.
+    pkt_fill_byte(mut vm, 0xA5u8)
+    pkt_setup_packet(mut vm, dst_ea, src_ea, 0xE0000000u32, 0xFFFFFFFFu32, 0u32, 0x4444u32, 0x20u32, 0x47u32)
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_ea) == PPU_0041AA70_FALLBACK
+
+    pkt_fill_byte(mut vm, 0xA5u8)
+    pkt_setup_packet(mut vm, dst_ea, src_ea, 0xDFFFFFF4u32, 0xFFFFFFFFu32, 0u32, 0x5555u32, 0x20u32, 0x48u32)
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_ea) == PPU_0041AA70_FALLBACK
+}
+
+test "native_ppu_0041aa70_copy_packet copies overlapping header payload and big-endian fields" {
+    let vm_size: u64 = 0x8000u64
+    let backing = std.bytes.Bytes.zeroed(vm_size)
+    let vm = backing.slice_mut(0u64, vm_size)
+    let dst_ea: u32 = 0x0100u32
+    let src_ea: u32 = 0x2000u32
+    let dst_ptr: u32 = 0x4000u32
+
+    // src_offset == 0: payload begins at the packet header itself, so the
+    // first 4 bytes and +0x12 field are part of the copied source bytes.
+    pkt_fill_byte(mut vm, 0xA5u8)
+    let limit = pkt_expected_end(dst_ptr, 8u32)
+    pkt_setup_packet(mut vm, dst_ea, src_ea, dst_ptr, limit, 8u32, 0xABCDu32, 0u32, 0x55u32)
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_ea) == PPU_0041AA70_OK
+    pkt_verify_result(vm, dst_ea, src_ea, dst_ptr, 8u32, 0xABCDu32, 0u32)
+    assert pkt_get_be32(vm, dst_ptr.to_u64() + 4u64) == 0x0000ABCDu32
+
+    // Tail-only packet with src_offset == 2 reads across the header bytes.
+    pkt_fill_byte(mut vm, 0xA5u8)
+    let limit1 = pkt_expected_end(dst_ptr, 1u32)
+    pkt_setup_packet(mut vm, dst_ea, src_ea, dst_ptr, limit1, 1u32, 0x1357u32, 2u32, 0x66u32)
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_ea) == PPU_0041AA70_OK
+    pkt_verify_result(vm, dst_ea, src_ea, dst_ptr, 1u32, 0x1357u32, 2u32)
+}
+
+test "native_ppu_0041aa70_copy_packet rejects OOB reads/writes atomically" {
+    let vm_size: u64 = 0x4000u64
+    let backing = std.bytes.Bytes.zeroed(vm_size)
+    let vm = backing.slice_mut(0u64, vm_size)
+    let dst_ea: u32 = 0x0100u32
+    let src_ea: u32 = 0x2000u32
+    let dst_ptr: u32 = 0x1000u32
+    let n16: u32 = 8u32
+    let limit = pkt_expected_end(dst_ptr, n16)
+
+    // Baseline success proves the setup is valid and destination area starts sentinel.
+    pkt_fill_byte(mut vm, 0xA5u8)
+    pkt_setup_packet(mut vm, dst_ea, src_ea, dst_ptr, limit, n16, 0x7777u32, 0x20u32, 0x77u32)
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_ea) == PPU_0041AA70_OK
+    pkt_verify_result(vm, dst_ea, src_ea, dst_ptr, n16, 0x7777u32, 0x20u32)
+
+    // Destination struct OOB (needs dst_ea + 12).
+    pkt_fill_byte(mut vm, 0xA5u8)
+    assert zero_alloc_0041aa70_copy(mut vm, 0x3FF8u32, src_ea) == PPU_0041AA70_FALLBACK
+    assert zero_alloc_0041aa70_copy(mut vm, 0xFFFFFFFFu32, src_ea) == PPU_0041AA70_FALLBACK
+
+    // Source packet header OOB and source +0x12 field OOB.
+    pkt_fill_byte(mut vm, 0xA5u8)
+    pkt_put_be32(mut vm, dst_ea.to_u64() + 4u64, limit)
+    pkt_put_be32(mut vm, dst_ea.to_u64() + 8u64, dst_ptr)
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, 0x3FFEu32) == PPU_0041AA70_FALLBACK
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, 0x3FEDu32) == PPU_0041AA70_FALLBACK
+    // src_ea = len - 0x14 is the exact accepted upper boundary for header reads.
+    let src_edge_ea: u32 = 0x3FECu32
+    pkt_put_be16(mut vm, 0x3FECu64, 0u16)
+    pkt_put_be16(mut vm, 0x3FEEu64, 0u16)
+    pkt_put_be16(mut vm, 0x3FECu64 + 0x12u64, 0u16)
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_edge_ea) == PPU_0041AA70_OK
+    assert pkt_get_be32(vm, dst_ptr.to_u64()) == 0x00041E9Cu32
+    assert pkt_get_be32(vm, dst_ptr.to_u64() + 4u64) == 0u32
+    pkt_expect_region(vm, dst_ptr.to_u64() + 8u64, 4u64, 0xA5u8)
+
+    // Source payload OOB: destination must remain untouched.
+    pkt_fill_byte(mut vm, 0xA5u8)
+    pkt_setup_packet(mut vm, dst_ea, src_ea, dst_ptr, limit, n16, 0x8888u32, 0x20u32, 0x78u32)
+    // Move payload start so src + n16*16 exceeds vm.len().
+    pkt_put_be16(mut vm, src_ea.to_u64() + 0x12u64, 0x1FF1u16)
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_ea) == PPU_0041AA70_FALLBACK
+    pkt_expect_region(vm, dst_ptr.to_u64(), limit.to_u64() - dst_ptr.to_u64(), 0xA5u8)
+    assert pkt_get_be32(vm, dst_ea.to_u64() + 8u64) == dst_ptr
+
+    // Exact source upper boundary succeeds (src + 0x1000 == 0x4000).
+    pkt_fill_byte(mut vm, 0xA5u8)
+    let src_off_ea: u32 = 0x2000u32
+    let dst_ptr2: u32 = 0x1000u32
+    let limit2 = pkt_expected_end(dst_ptr2, 256u32)
+    pkt_setup_packet(mut vm, dst_ea, src_off_ea, dst_ptr2, limit2, 256u32, 0x9999u32, 0x1000u32, 0x79u32)
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_off_ea) == PPU_0041AA70_OK
+    pkt_verify_result(vm, dst_ea, src_off_ea, dst_ptr2, 256u32, 0x9999u32, 0x1000u32)
+
+    // Destination write OOB: dst_ptr + end beyond vm.len().
+    pkt_fill_byte(mut vm, 0xA5u8)
+    let dst_ptr3: u32 = 0x3FF0u32
+    let limit3 = pkt_expected_end(dst_ptr3, n16)
+    pkt_setup_packet(mut vm, dst_ea, src_ea, dst_ptr3, limit3, n16, 0xAAAAu32, 0x20u32, 0x7Au32)
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_ea) == PPU_0041AA70_FALLBACK
+    pkt_expect_region(vm, 0x3FF0u64, 0x10u64, 0xA5u8)
+    assert pkt_get_be32(vm, dst_ea.to_u64() + 8u64) == dst_ptr3
+
+    // Zero-length source payload skips the source payload bound check, matching
+    // the lifted `src_bytes != 0` guard even when src_base is far past vm.
+    pkt_fill_byte(mut vm, 0xA5u8)
+    let dst_ptr4: u32 = 0x1000u32
+    let limit4 = pkt_expected_end(dst_ptr4, 0u32)
+    pkt_setup_packet(mut vm, dst_ea, src_ea, dst_ptr4, limit4, 0u32, 0xBBBBu32, 0u32, 0x7Bu32)
+    pkt_put_be16(mut vm, src_ea.to_u64() + 0x12u64, 0xFFFFu16)
+    assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_ea) == PPU_0041AA70_OK
+    pkt_verify_result(vm, dst_ea, src_ea, dst_ptr4, 0u32, 0xBBBBu32, 0u32)
+}
+
+test "native_ppu_0041aa70_copy_packet zero-allocation wrapper across repeated calls" {
+    let vm_size: u64 = 0x4000u64
+    let backing = std.bytes.Bytes.zeroed(vm_size)
+    let vm = backing.slice_mut(0u64, vm_size)
+    let dst_ea: u32 = 0x0100u32
+    let src_ea: u32 = 0x2000u32
+    let dst_ptr: u32 = 0x1000u32
+
+    let i: u32 = 0u32
+    while i < 64u32 {
+        let n16 = i & 0x3Fu32
+        pkt_fill_byte(mut vm, 0xA5u8)
+        let limit = pkt_expected_end(dst_ptr, n16)
+        pkt_setup_packet(mut vm, dst_ea, src_ea, dst_ptr, limit, n16, 0xCCCCu32, 0x20u32, i)
+        assert zero_alloc_0041aa70_copy(mut vm, dst_ea, src_ea) == PPU_0041AA70_OK
+        pkt_verify_result(vm, dst_ea, src_ea, dst_ptr, n16, 0xCCCCu32, 0x20u32)
+        i += 1u32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2. func_0041DC00 drain poll tests
+// ----------------------------------------------------------------------------
+
+test "native_ppu_0041dc00_drain_poll matches descriptor/ready/contention logic" {
+    let vm_size: u64 = 0x4000u64
+    let backing = std.bytes.Bytes.zeroed(vm_size)
+    let vm = backing.slice_mut(0u64, vm_size)
+    let desc_ea: u32 = 0x0100u32
+    let info_ea: u32 = 0x1000u32
+    let desc_off = desc_ea.to_u64()
+    let info_off = info_ea.to_u64()
+
+    // Null Spurs instance: loop exits immediately without consulting info.
+    pkt_put_be32(mut vm, desc_off + 4u64, 0u32)
+    pkt_put_be32(mut vm, desc_off + 8u64, 5u32)
+    assert zero_alloc_0041dc00_poll(vm, desc_ea, info_ea) == PPU_0041DC00_DONE
+    vm[info_off + 0x23u64] = 0xFFu8
+    vm[info_off + 0x20u64] = 0xFFu8
+    assert zero_alloc_0041dc00_poll(vm, desc_ea, info_ea) == PPU_0041DC00_DONE
+    vm[info_off + 0x23u64] = 0u8
+    vm[info_off + 0x20u64] = 0u8
+
+    // Non-null instance: both readyCount and contention must be zero to finish.
+    pkt_put_be32(mut vm, desc_off + 4u64, 0x12345678u32)
+    pkt_put_be32(mut vm, desc_off + 8u64, 3u32)
+    pkt_expect_region(vm, info_off, 0x30u64, 0u8)
+    assert zero_alloc_0041dc00_poll(vm, desc_ea, info_ea) == PPU_0041DC00_DONE
+
+    vm[info_off + 0x23u64] = 1u8
+    assert zero_alloc_0041dc00_poll(vm, desc_ea, info_ea) == PPU_0041DC00_PENDING
+    vm[info_off + 0x23u64] = 0xFFu8
+    assert zero_alloc_0041dc00_poll(vm, desc_ea, info_ea) == PPU_0041DC00_PENDING
+
+    vm[info_off + 0x23u64] = 0u8
+    vm[info_off + 0x20u64] = 1u8
+    assert zero_alloc_0041dc00_poll(vm, desc_ea, info_ea) == PPU_0041DC00_PENDING
+    vm[info_off + 0x20u64] = 0x80u8
+    assert zero_alloc_0041dc00_poll(vm, desc_ea, info_ea) == PPU_0041DC00_PENDING
+
+    vm[info_off + 0x23u64] = 1u8
+    vm[info_off + 0x20u64] = 1u8
+    assert zero_alloc_0041dc00_poll(vm, desc_ea, info_ea) == PPU_0041DC00_PENDING
+
+    // Only readyCount (+0x23) and contention (+0x20) matter; all other info
+    // bytes may be non-zero.
+    vm[info_off + 0x23u64] = 0u8
+    vm[info_off + 0x20u64] = 0u8
+    let i: u64 = 0u64
+    while i < 0x30u64 {
+        if i != 0x20u64 && i != 0x23u64 {
+            vm[info_off + i] = 0xFFu8
+        }
+        i += 1u64
+    }
+    assert zero_alloc_0041dc00_poll(vm, desc_ea, info_ea) == PPU_0041DC00_DONE
+
+    // Big-endian non-zero spurs_ea patterns are both recognized as non-null.
+    pkt_put_be32(mut vm, desc_off + 4u64, 0x00000001u32)
+    assert zero_alloc_0041dc00_poll(vm, desc_ea, info_ea) == PPU_0041DC00_DONE
+    pkt_put_be32(mut vm, desc_off + 4u64, 0x01000000u32)
+    assert zero_alloc_0041dc00_poll(vm, desc_ea, info_ea) == PPU_0041DC00_DONE
+}
+
+test "native_ppu_0041dc00_drain_poll models poll-until-drained sequence" {
+    let vm_size: u64 = 0x4000u64
+    let backing = std.bytes.Bytes.zeroed(vm_size)
+    let vm = backing.slice_mut(0u64, vm_size)
+    let desc_ea: u32 = 0x0100u32
+    let info_ea: u32 = 0x1000u32
+    let info_off = info_ea.to_u64()
+
+    pkt_put_be32(mut vm, desc_ea.to_u64() + 4u64, 0x20000000u32)
+    pkt_put_be32(mut vm, desc_ea.to_u64() + 8u64, 2u32)
+    vm[info_off + 0x23u64] = 2u8
+    vm[info_off + 0x20u64] = 1u8
+
+    let polls: u32 = 0u32
+    let done = false
+    while polls < 8u32 && !done {
+        let status = zero_alloc_0041dc00_poll(vm, desc_ea, info_ea)
+        polls += 1u32
+        if status == PPU_0041DC00_DONE {
+            done = true
+        } else if status == PPU_0041DC00_PENDING {
+            if polls == 1u32 {
+                vm[info_off + 0x23u64] = 1u8
+            } else if polls == 2u32 {
+                vm[info_off + 0x23u64] = 0u8
+                vm[info_off + 0x20u64] = 1u8
+            } else if polls == 3u32 {
+                vm[info_off + 0x20u64] = 0u8
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+    assert done
+    assert polls == 4u32
+
+    // Null descriptor terminates on the first poll.
+    pkt_put_be32(mut vm, desc_ea.to_u64() + 4u64, 0u32)
+    let done2 = false
+    let polls2: u32 = 0u32
+    while polls2 < 4u32 && !done2 {
+        let status = zero_alloc_0041dc00_poll(vm, desc_ea, info_ea)
+        polls2 += 1u32
+        if status == PPU_0041DC00_DONE { done2 = true }
+        else if status == PPU_0041DC00_OOB { assert false }
+    }
+    assert done2
+    assert polls2 == 1u32
+}
+
+test "native_ppu_0041dc00_drain_poll rejects out-of-bounds descriptor and info" {
+    let vm_size: u64 = 0x4000u64
+    let backing = std.bytes.Bytes.zeroed(vm_size)
+    let vm = backing.slice_mut(0u64, vm_size)
+    let desc_ea: u32 = 0x0100u32
+    let info_ea: u32 = 0x1000u32
+    let desc_off = desc_ea.to_u64()
+    let info_off = info_ea.to_u64()
+
+    pkt_put_be32(mut vm, desc_off + 4u64, 0x30000000u32)
+    pkt_put_be32(mut vm, desc_off + 8u64, 4u32)
+    pkt_expect_region(vm, info_off, 0x30u64, 0u8)
+    assert zero_alloc_0041dc00_poll(vm, desc_ea, info_ea) == PPU_0041DC00_DONE
+
+    // desc + 4..8 must be in bounds before reading spurs_ea.
+    assert zero_alloc_0041dc00_poll(vm, 0x3FFDu32, info_ea) == PPU_0041DC00_OOB
+    assert zero_alloc_0041dc00_poll(vm, 0x3FF9u32, info_ea) == PPU_0041DC00_OOB
+    assert zero_alloc_0041dc00_poll(vm, 0xFFFFFFFFu32, info_ea) == PPU_0041DC00_OOB
+
+    // desc_ea = len - 8: +4 fits, +8 does not.
+    let edge_desc: u32 = 0x3FF8u32
+    pkt_put_be32(mut vm, 0x3FF8u64 + 4u64, 0u32)
+    assert zero_alloc_0041dc00_poll(vm, edge_desc, info_ea) == PPU_0041DC00_DONE
+    pkt_put_be32(mut vm, 0x3FF8u64 + 4u64, 1u32)
+    assert zero_alloc_0041dc00_poll(vm, edge_desc, info_ea) == PPU_0041DC00_OOB
+
+    // desc_ea = len - 12 is the exact accepted upper boundary for a non-null desc.
+    let edge_desc2: u32 = 0x3FF4u32
+    pkt_put_be32(mut vm, 0x3FF4u64 + 4u64, 1u32)
+    pkt_put_be32(mut vm, 0x3FF4u64 + 8u64, 9u32)
+    assert zero_alloc_0041dc00_poll(vm, edge_desc2, info_ea) == PPU_0041DC00_DONE
+
+    // info buffer bounds: full 0x30-byte CellSpursWorkloadInfo must fit.
+    let info_edge: u32 = 0x3FD0u32
+    assert info_edge + 0x30u32 == 0x4000u32
+    assert zero_alloc_0041dc00_poll(vm, desc_ea, info_edge) == PPU_0041DC00_DONE
+    assert zero_alloc_0041dc00_poll(vm, desc_ea, 0x3FD1u32) == PPU_0041DC00_OOB
+    assert zero_alloc_0041dc00_poll(vm, desc_ea, 0xFFFFFFFFu32) == PPU_0041DC00_OOB
+
+    // Null descriptor short-circuits even when info_ea is wildly out of bounds.
+    pkt_put_be32(mut vm, desc_off + 4u64, 0u32)
+    assert zero_alloc_0041dc00_poll(vm, desc_ea, 0xFFFFFFFFu32) == PPU_0041DC00_DONE
+}
+
+test "native_ppu_0041dc00_drain_poll zero-allocation wrapper across repeated calls" {
+    let vm_size: u64 = 0x4000u64
+    let backing = std.bytes.Bytes.zeroed(vm_size)
+    let vm = backing.slice_mut(0u64, vm_size)
+    let desc_ea: u32 = 0x0100u32
+    let info_ea: u32 = 0x1000u32
+
+    pkt_put_be32(mut vm, desc_ea.to_u64() + 4u64, 0x40000000u32)
+    pkt_put_be32(mut vm, desc_ea.to_u64() + 8u64, 7u32)
+
+    let i: u32 = 0u32
+    while i < 64u32 {
+        vm[info_ea.to_u64() + 0x23u64] = (i & 1u32).to_u8()
+        vm[info_ea.to_u64() + 0x20u64] = ((i >> 1u32) & 1u32).to_u8()
+        // Only i with both bits clear should finish; otherwise pending.
+        let expected = if (i & 3u32) == 0u32 {
+            PPU_0041DC00_DONE
+        } else {
+            PPU_0041DC00_PENDING
+        }
+        assert zero_alloc_0041dc00_poll(vm, desc_ea, info_ea) == expected
+        i += 1u32
+    }
+}

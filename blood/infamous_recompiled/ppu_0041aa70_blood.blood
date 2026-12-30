@@ -1,0 +1,237 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Portable Blood kernels for PPU func_0041AA70 and func_0041DC00
+//
+// Reference: infamous-recomp/ppu_native_hot.h (inFamous BCES00220)
+//
+// All kernels operate on a flat guest-memory byte slice (`vm`), use
+// big-endian guest words through `std.bytes`, use portable `std.simd` for bulk
+// copies, allocate no heap memory, and validate every guest range before
+// mutating `vm`.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Return status codes
+// ----------------------------------------------------------------------------
+pub const PPU_0041AA70_OK: i32 = 0i32
+pub const PPU_0041AA70_FALLBACK: i32 = -1i32
+
+pub const PPU_0041DC00_DONE: i32 = 0i32
+pub const PPU_0041DC00_PENDING: i32 = 1i32
+pub const PPU_0041DC00_OOB: i32 = -1i32
+
+// ----------------------------------------------------------------------------
+// func_0041AA70 -- Command packet block copier (pure leaf, no calls)
+//
+// Inputs (guest memory):
+//   dst_ea : struct { u32 limit@+4 (BE); u32 ptr@+8 (BE) }
+//   src_ea : packet header {
+//       u16 n16@+0      number of 0x10-byte source units (BE)
+//       u16 hdr@+2      header value written as a BE u32 at dst.ptr + 4
+//       u16 src_off@+0x12 offset from src_ea to the packet payload (BE)
+//   }
+//
+// Algorithm (bit-exact with ppu_native_0041AA70):
+//   full = n16 >> 3; tail = n16 & 7
+//   end  = dst.ptr + 0xC + full * 0x84 + tail * 0x10   (u32 wrap)
+//   if end > dst.limit -> overflow/trampoline fallback (no vm mutation here)
+//   write BE32 0x00041E9C at dst.ptr
+//   write BE32 hdr at dst.ptr + 4
+//   for each full block:
+//       write BE32 0x00800B80, copy 0x80 payload bytes (stride 0x84)
+//   store dst.ptr = current write cursor
+//   if tail != 0:
+//       write BE32 (tail << 20) | 0xB80, copy tail * 0x10 payload bytes
+//       store dst.ptr = final write cursor
+//
+// Every read and write range is checked before the first store, including the
+// low-address guard (dst.ptr >= 0x1000) and guest upper bound (0xE0000000).
+// Returns 0 on success, -1 on OOB or overflow/fallback.
+// ----------------------------------------------------------------------------
+
+priv const PACKET_DST_LOW_LIMIT: u32 = 0x1000u32
+priv const PACKET_GUEST_LIMIT: u64 = 0xE0000000u64
+priv const PACKET_HEADER: u32 = 0x00041E9Cu32
+priv const PACKET_BLOCK_HEADER: u32 = 0x00800B80u32
+priv const PACKET_BLOCK_STRIDE: u32 = 0x84u32
+priv const PACKET_BLOCK_DATA: u64 = 0x80u64
+priv const PACKET_TAIL_STRIDE: u32 = 0x10u32
+priv const PACKET_TAIL_FLAG: u32 = 0xB80u32
+priv const PACKET_FIXED_OVERHEAD: u32 = 0xCu32
+
+@inline
+@overflow(wrap)
+priv fn packet_load_be16(vm: [u8], off: u64) -> u32 {
+    std.bytes.load_u16_be(vm, off).to_u32()
+}
+
+@inline
+@overflow(wrap)
+priv fn packet_load_be32(vm: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_be(vm, off)
+}
+
+@inline
+@overflow(wrap)
+priv fn packet_store_be32(mut vm: [u8], off: u64, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, off, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn packet_copy_bytes(mut vm: [u8], dst_off: u64, src_off: u64, count: u64) {
+    let i: u64 = 0u64
+    while i + 16u64 <= count {
+        let chunk = std.simd.u8x16.load(vm, src_off + i)
+        std.simd.u8x16.store(chunk, mut vm, dst_off + i)
+        i += 16u64
+    }
+    while i < count {
+        vm[dst_off + i] = vm[src_off + i]
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn native_ppu_0041aa70_copy_packet(
+    mut vm: [u8],
+    dst_ea: u32,
+    src_ea: u32,
+) -> i32 {
+    let len = vm.len()
+    let dst_struct_off = dst_ea.to_u64()
+    let src_off = src_ea.to_u64()
+
+    // Validate every guest header/struct read before touching vm.
+    if dst_struct_off + 12u64 > len { return PPU_0041AA70_FALLBACK }
+    if src_off + 4u64 > len || src_off + 0x14u64 > len {
+        return PPU_0041AA70_FALLBACK
+    }
+
+    let n16 = packet_load_be16(vm, src_off)
+    let hdr16 = packet_load_be16(vm, src_off + 2u64)
+    let dst_limit = packet_load_be32(vm, dst_struct_off + 4u64)
+    let dst_ptr = packet_load_be32(vm, dst_struct_off + 8u64)
+    let src_off16 = packet_load_be16(vm, src_off + 0x12u64)
+
+    let full_blocks = n16 >> 3u32
+    let tail_blocks = n16 & 7u32
+    let end = dst_ptr + PACKET_FIXED_OVERHEAD + full_blocks * PACKET_BLOCK_STRIDE + tail_blocks * PACKET_TAIL_STRIDE
+
+    // Lifted overflow condition: `end > dst.limit` falls back to func_0041AC3C.
+    if end > dst_limit { return PPU_0041AA70_FALLBACK }
+
+    // Validate the destination range exactly like pnh_bulk_st_ok on a flat vm.
+    let dst_len = end - dst_ptr
+    let dst_ptr_64 = dst_ptr.to_u64()
+    let dst_len_64 = dst_len.to_u64()
+    if dst_len == 0u32
+        || dst_ptr < PACKET_DST_LOW_LIMIT
+        || dst_ptr_64 + dst_len_64 > PACKET_GUEST_LIMIT
+        || dst_ptr_64 + dst_len_64 > len {
+        return PPU_0041AA70_FALLBACK
+    }
+
+    // Validate the source payload range (wrapping u32 source EA like the lifted body).
+    let src_base = src_ea + src_off16
+    let src_bytes = n16.to_u64() * 16u64
+    let src_base_64 = src_base.to_u64()
+    if src_bytes != 0u64 {
+        if src_base_64 + src_bytes > PACKET_GUEST_LIMIT
+            || src_base_64 + src_bytes > len {
+            return PPU_0041AA70_FALLBACK
+        }
+    }
+
+    // All validation passed: perform the exact forward copy sequence.
+    packet_store_be32(mut vm, dst_ptr_64, PACKET_HEADER)
+    packet_store_be32(mut vm, dst_ptr_64 + 4u64, hdr16)
+
+    let s = src_base_64
+    let d = dst_ptr_64 + 8u64
+    let block: u32 = 0u32
+    while block < full_blocks {
+        packet_store_be32(mut vm, d, PACKET_BLOCK_HEADER)
+        packet_copy_bytes(mut vm, d + 4u64, s, PACKET_BLOCK_DATA)
+        s += 0x80u64
+        d += PACKET_BLOCK_STRIDE.to_u64()
+        block += 1u32
+    }
+    packet_store_be32(mut vm, dst_struct_off + 8u64, d.to_u32())
+
+    if tail_blocks != 0u32 {
+        let tail_header = (tail_blocks << 20u32) | PACKET_TAIL_FLAG
+        packet_store_be32(mut vm, d, tail_header)
+        d += 4u64
+        let tail_bytes = tail_blocks.to_u64() * 16u64
+        packet_copy_bytes(mut vm, d, s, tail_bytes)
+        d += tail_bytes
+        packet_store_be32(mut vm, dst_struct_off + 8u64, d.to_u32())
+    }
+
+    PPU_0041AA70_OK
+}
+
+// ----------------------------------------------------------------------------
+// func_0041DC00 -- cellSpursGetWorkloadInfo drain wait loop
+//
+// The lifted function's only pure-memory logic is the polling predicate around
+// its two cellSpursGetWorkloadInfo (NID 0x4E153E3E) calls:
+//   desc_ea : guest struct { u32 spurs_ea@+4 (BE); u32 wid@+8 (BE) }
+//   info_ea : 0x30-byte CellSpursWorkloadInfo output buffer
+//             readyCount@+0x23, contention@+0x20 (both u8)
+//
+// Loop behavior:
+//   r0 = be32(desc + 4)
+//   if r0 == 0 -> exit (no HLE call, no info access)
+//   call cellSpursGetWorkloadInfo(spurs_ea, wid, info)
+//   if info.readyCount != 0 -> continue polling
+//   call cellSpursGetWorkloadInfo(spurs_ea, wid, info)
+//   if info.contention != 0 -> continue polling
+//   exit
+//
+// This kernel evaluates one poll decision over guest memory. The host HLE call
+// that fills `info_ea` remains caller-side; callers loop while the result is
+// PPU_0041DC00_PENDING (1). Returns:
+//   0  (PPU_0041DC00_DONE)    loop terminates
+//   1  (PPU_0041DC00_PENDING) poll again
+//  -1  (PPU_0041DC00_OOB)     descriptor/info range outside vm
+// ----------------------------------------------------------------------------
+
+priv const SPURS_INFO_READY_COUNT_OFF: u64 = 0x23u64
+priv const SPURS_INFO_CONTENTION_OFF: u64 = 0x20u64
+priv const SPURS_INFO_SIZE: u64 = 0x30u64
+
+@inline
+@overflow(wrap)
+pub fn native_ppu_0041dc00_drain_poll(
+    vm: [u8],
+    desc_ea: u32,
+    info_ea: u32,
+) -> i32 {
+    let len = vm.len()
+    let desc_off = desc_ea.to_u64()
+
+    // First lifted read: r0 = be32(desc + 4).
+    if desc_off + 8u64 > len { return PPU_0041DC00_OOB }
+    let spurs_ea = std.bytes.load_u32_be(vm, desc_off + 4u64)
+    if spurs_ea == 0u32 { return PPU_0041DC00_DONE }
+
+    // Non-null Spurs instance: both HLE calls also read desc + 8.
+    if desc_off + 12u64 > len { return PPU_0041DC00_OOB }
+    let _wid = std.bytes.load_u32_be(vm, desc_off + 8u64)
+
+    // The HLE call fills the full 0x30-byte CellSpursWorkloadInfo buffer.
+    let info_off = info_ea.to_u64()
+    if info_off + SPURS_INFO_SIZE > len { return PPU_0041DC00_OOB }
+
+    if vm[info_off + SPURS_INFO_READY_COUNT_OFF] != 0u8 {
+        return PPU_0041DC00_PENDING
+    }
+    if vm[info_off + SPURS_INFO_CONTENTION_OFF] != 0u8 {
+        return PPU_0041DC00_PENDING
+    }
+    PPU_0041DC00_DONE
+}

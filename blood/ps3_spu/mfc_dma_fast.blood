@@ -1,0 +1,326 @@
+namespace ps3_spu
+
+// ============================================================================
+// Portable SPU MFC DMA Fast-Path Kernels
+//
+// Pure-memory, zero-allocation kernels for SPU MFC DMA transfers and DMA
+// lists.  Everything is expressed with portable `std.simd.u8x16` / `std.bytes`
+// operations and wrapping 32-bit address arithmetic; no host-specific layout
+// or hardware feature is assumed.
+//
+// List return status codes:
+//   MFC_DMA_FAST_OK    0   whole list executed
+//   MFC_DMA_FAST_STALL 1   stopped after executing a stall-and-notify entry
+//   MFC_DMA_FAST_OOB  -1   invalid/OOB list entry, list range, or transfer
+//   MFC_DMA_FAST_MMIO -2   transfer touched the 0xC0000000.. MMIO window
+//
+// `out_total[0]` always receives the number of bytes transferred before the
+// function returned (partial progress on stall/OOB/MMIO).
+// ============================================================================
+
+pub const MFC_DMA_FAST_OK: i32 = 0i32
+pub const MFC_DMA_FAST_STALL: i32 = 1i32
+pub const MFC_DMA_FAST_OOB: i32 = -1i32
+pub const MFC_DMA_FAST_MMIO: i32 = -2i32
+
+const MFC_DMA_FAST_MMIO_BASE: u32 = 0xC0000000u32
+const MFC_DMA_FAST_ADDR_LIMIT: u64 = 0x100000000u64
+
+// ----------------------------------------------------------------------------
+// Portable 16-byte aligned copy
+//
+// Copies `size_bytes` from `src[src_off..]` to `dst[dst_off..]` using a 4x
+// unrolled 64-byte u8x16 loop, a 16-byte loop, and a scalar tail.  Returns the
+// copied byte count (0..=16384), or -1 on out-of-bounds / unsupported size.
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spu_mfc_copy_aligned16(
+    mut dst: [u8],
+    dst_off: u32,
+    src: [u8],
+    src_off: u32,
+    size_bytes: u32,
+) -> i32 {
+    if size_bytes > MFC_MAX_DMA_SIZE {
+        return -1i32
+    }
+    let n = size_bytes.to_u64()
+    let d = dst_off.to_u64()
+    let s = src_off.to_u64()
+    if d + n > dst.len() || s + n > src.len() {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let v0 = std.simd.u8x16.load(src, s + i)
+        let v1 = std.simd.u8x16.load(src, s + i + 16u64)
+        let v2 = std.simd.u8x16.load(src, s + i + 32u64)
+        let v3 = std.simd.u8x16.load(src, s + i + 48u64)
+        std.simd.u8x16.store(v0, mut dst, d + i)
+        std.simd.u8x16.store(v1, mut dst, d + i + 16u64)
+        std.simd.u8x16.store(v2, mut dst, d + i + 32u64)
+        std.simd.u8x16.store(v3, mut dst, d + i + 48u64)
+        i += 64u64
+    }
+    while i + 16u64 <= n {
+        let v = std.simd.u8x16.load(src, s + i)
+        std.simd.u8x16.store(v, mut dst, d + i)
+        i += 16u64
+    }
+    while i < n {
+        dst[d + i] = src[s + i]
+        i += 1u64
+    }
+    size_bytes.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// List transfer validation / stepping helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn mfc_fast_transfer_lsa(dest_lsa: u32, eal: u32) -> u32 {
+    (dest_lsa & 0xFFFFFFF0u32) | (eal & 0xFu32)
+}
+
+@inline
+@overflow(wrap)
+priv fn mfc_fast_next_lsa(dest_lsa: u32, xfer_size: u32) -> u32 {
+    (dest_lsa & 0xFFFFFFF0u32) + ((xfer_size + 15u32) & 0xFFFFFFF0u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn mfc_fast_check_transfer(
+    ls_len: u64,
+    vm_len: u64,
+    transfer_lsa: u32,
+    xfer_size: u32,
+    eal: u32,
+) -> i32 {
+    if xfer_size > MFC_MAX_DMA_SIZE {
+        return MFC_DMA_FAST_OOB
+    }
+    if xfer_size >= 16u32 && (xfer_size & 15u32) != 0u32 {
+        return MFC_DMA_FAST_OOB
+    }
+    if eal >= MFC_DMA_FAST_MMIO_BASE {
+        return MFC_DMA_FAST_MMIO
+    }
+    let ea_end = eal.to_u64() + xfer_size.to_u64()
+    if ea_end > MFC_DMA_FAST_ADDR_LIMIT {
+        return MFC_DMA_FAST_OOB
+    }
+    if ea_end > MFC_DMA_FAST_MMIO_BASE.to_u64() {
+        return MFC_DMA_FAST_MMIO
+    }
+    if ea_end > vm_len {
+        return MFC_DMA_FAST_OOB
+    }
+    let ls_end = transfer_lsa.to_u64() + xfer_size.to_u64()
+    if ls_end > ls_len {
+        return MFC_DMA_FAST_OOB
+    }
+    MFC_DMA_FAST_OK
+}
+
+// ----------------------------------------------------------------------------
+// GETL / GETLB / GETLF DMA list executor
+//
+// Each big-endian list entry is `{ size_flags: u32, eal: u32 }`:
+//   bits 0..14  transfer size (0..=16384)
+//   bit 31      stall-and-notify (entry transfers, then execution stops)
+// `lsa` starts at `base_lsa`; for each non-zero entry the LS address is
+// `(lsa & ~15) | (eal & 15)` and `lsa` advances by `align_up(size, 16)`.
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spu_mfc_exec_get_list(
+    mut ls: [u8],
+    vm: [u8],
+    base_lsa: u32,
+    list_lsa: u32,
+    list_bytes: u32,
+    mut out_total: [u32],
+) -> i32 {
+    if out_total.len() == 0u64 {
+        return MFC_DMA_FAST_OOB
+    }
+    let list_end = list_lsa.to_u64() + list_bytes.to_u64()
+    if (list_bytes & 7u32) != 0u32 || list_end > ls.len() {
+        out_total[0] = 0u32
+        return MFC_DMA_FAST_OOB
+    }
+
+    let num_entries = list_bytes / 8u32
+    let dest_lsa = base_lsa
+    let total: u32 = 0u32
+    let i: u32 = 0u32
+    while i < num_entries {
+        let entry_off = list_lsa.to_u64() + i.to_u64() * 8u64
+        let size_and_flags = std.bytes.load_u32_be(ls, entry_off)
+        let eal = std.bytes.load_u32_be(ls, entry_off + 4u64)
+        let xfer_size = size_and_flags & 0x7FFFu32
+        let stall_notify = (size_and_flags >> 31u32) != 0u32
+
+        if xfer_size != 0u32 {
+            let transfer_lsa = mfc_fast_transfer_lsa(dest_lsa, eal)
+            let check = mfc_fast_check_transfer(
+                ls.len(),
+                vm.len(),
+                transfer_lsa,
+                xfer_size,
+                eal,
+            )
+            if check != MFC_DMA_FAST_OK {
+                out_total[0] = total
+                return check
+            }
+            let rc = native_spu_mfc_copy_aligned16(
+                mut ls,
+                transfer_lsa,
+                vm,
+                eal,
+                xfer_size,
+            )
+            if rc < 0i32 {
+                out_total[0] = total
+                return MFC_DMA_FAST_OOB
+            }
+            total = total + xfer_size
+            dest_lsa = mfc_fast_next_lsa(dest_lsa, xfer_size)
+        }
+
+        if stall_notify {
+            out_total[0] = total
+            return MFC_DMA_FAST_STALL
+        }
+        i = i + 1u32
+    }
+
+    out_total[0] = total
+    MFC_DMA_FAST_OK
+}
+
+// ----------------------------------------------------------------------------
+// PUTL / PUTLB / PUTLF DMA list executor
+//
+// Same big-endian entry format and LS stepping as the GET list executor, with
+// data flowing from `ls` into `vm`.  Every transfer is validated before any
+// byte is written, and MMIO/OOB/stall entries stop the list cleanly.
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spu_mfc_exec_put_list(
+    ls: [u8],
+    mut vm: [u8],
+    base_lsa: u32,
+    list_lsa: u32,
+    list_bytes: u32,
+    mut out_total: [u32],
+) -> i32 {
+    if out_total.len() == 0u64 {
+        return MFC_DMA_FAST_OOB
+    }
+    let list_end = list_lsa.to_u64() + list_bytes.to_u64()
+    if (list_bytes & 7u32) != 0u32 || list_end > ls.len() {
+        out_total[0] = 0u32
+        return MFC_DMA_FAST_OOB
+    }
+
+    let num_entries = list_bytes / 8u32
+    let dest_lsa = base_lsa
+    let total: u32 = 0u32
+    let i: u32 = 0u32
+    while i < num_entries {
+        let entry_off = list_lsa.to_u64() + i.to_u64() * 8u64
+        let size_and_flags = std.bytes.load_u32_be(ls, entry_off)
+        let eal = std.bytes.load_u32_be(ls, entry_off + 4u64)
+        let xfer_size = size_and_flags & 0x7FFFu32
+        let stall_notify = (size_and_flags >> 31u32) != 0u32
+
+        if xfer_size != 0u32 {
+            let transfer_lsa = mfc_fast_transfer_lsa(dest_lsa, eal)
+            let check = mfc_fast_check_transfer(
+                ls.len(),
+                vm.len(),
+                transfer_lsa,
+                xfer_size,
+                eal,
+            )
+            if check != MFC_DMA_FAST_OK {
+                out_total[0] = total
+                return check
+            }
+            let rc = native_spu_mfc_copy_aligned16(
+                mut vm,
+                eal,
+                ls,
+                transfer_lsa,
+                xfer_size,
+            )
+            if rc < 0i32 {
+                out_total[0] = total
+                return MFC_DMA_FAST_OOB
+            }
+            total = total + xfer_size
+            dest_lsa = mfc_fast_next_lsa(dest_lsa, xfer_size)
+        }
+
+        if stall_notify {
+            out_total[0] = total
+            return MFC_DMA_FAST_STALL
+        }
+        i = i + 1u32
+    }
+
+    out_total[0] = total
+    MFC_DMA_FAST_OK
+}
+
+// ----------------------------------------------------------------------------
+// Branchless MFC_WrTagUpdate status evaluator
+//
+// Returns the updated MFC_TagStatus bitmask:
+//   IMMEDIATE (0): completed tags in `tag_mask`
+//   ANY       (1): completed tags in `tag_mask` when at least one completed
+//   ALL       (2): completed tags in `tag_mask` only when all completed
+// Unknown update types return 0.  Implemented with arithmetic masks only.
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn mfc_fast_eq_mask(a: u32, b: u32) -> u32 {
+    let x = a ^ b
+    let nonzero = (x | (0u32.wrapping_sub(x))) >> 31u32
+    0u32.wrapping_sub(nonzero ^ 1u32)
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spu_mfc_tag_status_update(
+    tag_mask: u32,
+    completed_mask: u32,
+    update_type: u32,
+) -> u32 {
+    let completed = completed_mask & tag_mask
+    let diff = completed ^ tag_mask
+    let diff_nonzero = (diff | (0u32.wrapping_sub(diff))) >> 31u32
+    let all_done_mask = 0u32.wrapping_sub(diff_nonzero ^ 1u32)
+
+    let is_immediate = mfc_fast_eq_mask(update_type, MFC_TAG_UPDATE_IMMEDIATE)
+    let is_any = mfc_fast_eq_mask(update_type, MFC_TAG_UPDATE_ANY)
+    let is_all = mfc_fast_eq_mask(update_type, MFC_TAG_UPDATE_ALL)
+    let ready_mask = is_immediate | is_any | (is_all & all_done_mask)
+    completed & ready_mask
+}

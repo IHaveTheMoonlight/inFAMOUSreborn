@@ -1,0 +1,629 @@
+namespace ps3_spu
+
+// ============================================================================
+// Unit, Bounds, Alignment, Stall/MMIO/OOB and Zero-Alloc Tests for
+// mfc_dma_fast.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mfc_dma_za_copy(
+    mut dst: [u8],
+    dst_off: u32,
+    src: [u8],
+    src_off: u32,
+    size_bytes: u32,
+) -> i32 {
+    native_spu_mfc_copy_aligned16(mut dst, dst_off, src, src_off, size_bytes)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mfc_dma_za_get(
+    mut ls: [u8],
+    vm: [u8],
+    base_lsa: u32,
+    list_lsa: u32,
+    list_bytes: u32,
+    mut out_total: [u32],
+) -> i32 {
+    native_spu_mfc_exec_get_list(
+        mut ls,
+        vm,
+        base_lsa,
+        list_lsa,
+        list_bytes,
+        mut out_total,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mfc_dma_za_put(
+    ls: [u8],
+    mut vm: [u8],
+    base_lsa: u32,
+    list_lsa: u32,
+    list_bytes: u32,
+    mut out_total: [u32],
+) -> i32 {
+    native_spu_mfc_exec_put_list(
+        ls,
+        mut vm,
+        base_lsa,
+        list_lsa,
+        list_bytes,
+        mut out_total,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mfc_dma_za_tag(
+    tag_mask: u32,
+    completed_mask: u32,
+    update_type: u32,
+) -> u32 {
+    native_spu_mfc_tag_status_update(tag_mask, completed_mask, update_type)
+}
+
+// ----------------------------------------------------------------------------
+// Shared test helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn mfc_dma_t_pattern(seed: u64, i: u64) -> u8 {
+    (((seed * 131u64) + (i * 37u64) + ((i >> 4u64) * 17u64)) ^ 0xA5u64).to_u8()
+}
+
+@overflow(wrap)
+priv fn mfc_dma_t_fill(mut buf: [u8], start: u64, count: u64, seed: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        buf[start + i] = mfc_dma_t_pattern(seed, i)
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn mfc_dma_t_fill_all(mut buf: [u8], value: u8) {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        buf[i] = value
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn mfc_dma_t_put_entry(
+    mut ls: [u8],
+    list_lsa: u32,
+    index: u32,
+    size_flags: u32,
+    eal: u32,
+) {
+    let off = list_lsa.to_u64() + index.to_u64() * 8u64
+    std.bytes.store_u32_be_slice(mut ls, off, size_flags)
+    std.bytes.store_u32_be_slice(mut ls, off + 4u64, eal)
+}
+
+@overflow(wrap)
+priv fn mfc_dma_t_expect_match(
+    dst: [u8],
+    dst_off: u64,
+    src: [u8],
+    src_off: u64,
+    count: u64,
+) {
+    let i: u64 = 0u64
+    while i < count {
+        assert dst[dst_off + i] == src[src_off + i]
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn mfc_dma_t_ref_tag_update(
+    tag_mask: u32,
+    completed_mask: u32,
+    update_type: u32,
+) -> u32 {
+    let completed = completed_mask & tag_mask
+    if update_type == MFC_TAG_UPDATE_IMMEDIATE {
+        return completed
+    }
+    if update_type == MFC_TAG_UPDATE_ANY {
+        if completed != 0u32 {
+            return completed
+        }
+        return 0u32
+    }
+    if update_type == MFC_TAG_UPDATE_ALL {
+        if completed == tag_mask {
+            return completed
+        }
+        return 0u32
+    }
+    0u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 1: copy sizes 0/1/15/16/64/256/16384, unaligned offsets and bounds
+// ----------------------------------------------------------------------------
+
+test "mfc_dma copy aligned16 sizes and bounds" {
+    let total_len: u64 = 0x4100u64
+    let src: [u8; 0x4100] = [0u8; 0x4100]
+    let dst: [u8; 0x4100] = [0xEEu8; 0x4100]
+    mfc_dma_t_fill(mut src, 0u64, total_len, 1u64)
+
+    let sizes: [u32; 9] = [
+        0u32, 1u32, 15u32, 16u32, 17u32, 63u32, 64u32, 256u32, 16384u32,
+    ]
+    let dst_off: u32 = 32u32
+    let src_off: u32 = 64u32
+    for idx in 0u64..sizes.len() {
+        let sz = sizes[idx]
+        mfc_dma_t_fill_all(mut dst, 0xEEu8)
+        let rc = native_spu_mfc_copy_aligned16(
+            mut dst,
+            dst_off,
+            src,
+            src_off,
+            sz,
+        )
+        assert rc == sz.to_i32()
+        mfc_dma_t_expect_match(
+            dst,
+            dst_off.to_u64(),
+            src,
+            src_off.to_u64(),
+            sz.to_u64(),
+        )
+        let i: u64 = 0u64
+        while i < dst_off.to_u64() {
+            assert dst[i] == 0xEEu8
+            i += 1u64
+        }
+        let after = dst_off.to_u64() + sz.to_u64()
+        let guard_end = after + 16u64
+        let j = after
+        while j < guard_end {
+            assert dst[j] == 0xEEu8
+            j += 1u64
+        }
+    }
+
+    // Arbitrary non-16-aligned offsets still copy correctly.
+    mfc_dma_t_fill_all(mut dst, 0xEEu8)
+    assert native_spu_mfc_copy_aligned16(
+        mut dst,
+        33u32,
+        src,
+        65u32,
+        100u32,
+    ) == 100i32
+    mfc_dma_t_expect_match(dst, 33u64, src, 65u64, 100u64)
+    assert dst[32] == 0xEEu8 && dst[133] == 0xEEu8
+
+    // Out-of-bounds / oversize rejection leaves destination untouched.
+    mfc_dma_t_fill_all(mut dst, 0xEEu8)
+    assert native_spu_mfc_copy_aligned16(mut dst, 0u32, src, 0u32, 16385u32) == -1i32
+    assert native_spu_mfc_copy_aligned16(mut dst, 0u32, src, 0u32, 0xFFFFFFFFu32) == -1i32
+    assert native_spu_mfc_copy_aligned16(mut dst, 0x4100u32, src, 0u32, 1u32) == -1i32
+    assert native_spu_mfc_copy_aligned16(mut dst, 0u32, src, 0x4100u32, 1u32) == -1i32
+    assert native_spu_mfc_copy_aligned16(mut dst, 0x40F8u32, src, 0u32, 16u32) == -1i32
+    assert native_spu_mfc_copy_aligned16(mut dst, 0u32, src, 0x40F8u32, 16u32) == -1i32
+    assert dst[0] == 0xEEu8 && dst[0x4100u64 - 1u64] == 0xEEu8
+
+    // Zero-byte copies succeed at the exact end and reject past the end.
+    assert native_spu_mfc_copy_aligned16(mut dst, 0x4100u32, src, 0x4100u32, 0u32) == 0i32
+    assert native_spu_mfc_copy_aligned16(mut dst, 0x4101u32, src, 0u32, 0u32) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Test 2: multi-entry GETL list, all sizes, zero entry, alignment stepping
+// ----------------------------------------------------------------------------
+
+test "mfc_dma getl list multi entry sizes and alignment stepping" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x20000] = [0u8; 0x20000]
+    mfc_dma_t_fill(mut vm, 0x10000u64, 0x4200u64, 7u64)
+    mfc_dma_t_fill_all(mut ls, 0xCCu8)
+
+    // Entry layout:
+    //  0: 16B    -> LS 0x8000   (step to 0x8010)
+    //  1: 64B    -> LS 0x8010   (step to 0x8050)
+    //  2: 256B   -> LS 0x8050   (step to 0x8150)
+    //  3: 16384B -> LS 0x8150   (step to 0xC150)
+    //  4: 0B     -> no transfer, no LS advance
+    //  5: 1B     -> LS 0xC155   (low nibble from EAL 5; step to 0xC160)
+    //  6: 15B    -> LS 0xC160   (step to 0xC170)
+    //  7: 16B    -> LS 0xC170   (step to 0xC180)
+    let list_lsa: u32 = 0x3000u32
+    mfc_dma_t_put_entry(mut ls, list_lsa, 0u32, 16u32, 0x10000u32)
+    mfc_dma_t_put_entry(mut ls, list_lsa, 1u32, 64u32, 0x10010u32)
+    mfc_dma_t_put_entry(mut ls, list_lsa, 2u32, 256u32, 0x10050u32)
+    mfc_dma_t_put_entry(mut ls, list_lsa, 3u32, 16384u32, 0x10150u32)
+    mfc_dma_t_put_entry(mut ls, list_lsa, 4u32, 0u32, 0x20000u32)
+    mfc_dma_t_put_entry(mut ls, list_lsa, 5u32, 1u32, 0x14155u32)
+    mfc_dma_t_put_entry(mut ls, list_lsa, 6u32, 15u32, 0x14160u32)
+    mfc_dma_t_put_entry(mut ls, list_lsa, 7u32, 16u32, 0x14170u32)
+
+    let total: [u32; 1] = [0u32]
+    let rc = native_spu_mfc_exec_get_list(
+        mut ls,
+        vm,
+        0x8000u32,
+        list_lsa,
+        64u32,
+        mut total,
+    )
+    assert rc == MFC_DMA_FAST_OK
+    assert total[0] == 16752u32
+
+    mfc_dma_t_expect_match(ls, 0x8000u64, vm, 0x10000u64, 16u64)
+    mfc_dma_t_expect_match(ls, 0x8010u64, vm, 0x10010u64, 64u64)
+    mfc_dma_t_expect_match(ls, 0x8050u64, vm, 0x10050u64, 256u64)
+    mfc_dma_t_expect_match(ls, 0x8150u64, vm, 0x10150u64, 16384u64)
+    mfc_dma_t_expect_match(ls, 0xC155u64, vm, 0x14155u64, 1u64)
+    mfc_dma_t_expect_match(ls, 0xC160u64, vm, 0x14160u64, 15u64)
+    mfc_dma_t_expect_match(ls, 0xC170u64, vm, 0x14170u64, 16u64)
+
+    // Zero-size entry did not advance the cursor; gaps stayed sentinel.
+    assert ls[0xC150] == 0xCCu8
+    assert ls[0xC154] == 0xCCu8
+    assert ls[0xC156] == 0xCCu8
+    assert ls[0xC15F] == 0xCCu8
+    assert ls[0xC180] == 0xCCu8
+}
+
+// ----------------------------------------------------------------------------
+// Test 3: multi-entry PUTL list, all sizes, zero entry, alignment stepping
+// ----------------------------------------------------------------------------
+
+test "mfc_dma putl list multi entry sizes and alignment stepping" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x20000] = [0xEEu8; 0x20000]
+    mfc_dma_t_fill(mut ls, 0x8000u64, 0x4200u64, 9u64)
+
+    let list_lsa: u32 = 0x3000u32
+    mfc_dma_t_put_entry(mut ls, list_lsa, 0u32, 16u32, 0x10000u32)
+    mfc_dma_t_put_entry(mut ls, list_lsa, 1u32, 64u32, 0x10010u32)
+    mfc_dma_t_put_entry(mut ls, list_lsa, 2u32, 256u32, 0x10050u32)
+    mfc_dma_t_put_entry(mut ls, list_lsa, 3u32, 16384u32, 0x10150u32)
+    mfc_dma_t_put_entry(mut ls, list_lsa, 4u32, 0u32, 0x20000u32)
+    mfc_dma_t_put_entry(mut ls, list_lsa, 5u32, 1u32, 0x14155u32)
+    mfc_dma_t_put_entry(mut ls, list_lsa, 6u32, 15u32, 0x14160u32)
+    mfc_dma_t_put_entry(mut ls, list_lsa, 7u32, 16u32, 0x14170u32)
+
+    let total: [u32; 1] = [0u32]
+    let rc = native_spu_mfc_exec_put_list(
+        ls,
+        mut vm,
+        0x8000u32,
+        list_lsa,
+        64u32,
+        mut total,
+    )
+    assert rc == MFC_DMA_FAST_OK
+    assert total[0] == 16752u32
+
+    mfc_dma_t_expect_match(vm, 0x10000u64, ls, 0x8000u64, 16u64)
+    mfc_dma_t_expect_match(vm, 0x10010u64, ls, 0x8010u64, 64u64)
+    mfc_dma_t_expect_match(vm, 0x10050u64, ls, 0x8050u64, 256u64)
+    mfc_dma_t_expect_match(vm, 0x10150u64, ls, 0x8150u64, 16384u64)
+    mfc_dma_t_expect_match(vm, 0x14155u64, ls, 0xC155u64, 1u64)
+    mfc_dma_t_expect_match(vm, 0x14160u64, ls, 0xC160u64, 15u64)
+    mfc_dma_t_expect_match(vm, 0x14170u64, ls, 0xC170u64, 16u64)
+
+    assert vm[0x14150] == 0xEEu8
+    assert vm[0x14154] == 0xEEu8
+    assert vm[0x14156] == 0xEEu8
+    assert vm[0x1415F] == 0xEEu8
+    assert vm[0x14180] == 0xEEu8
+}
+
+// ----------------------------------------------------------------------------
+// Test 4: stall-notify, MMIO, OOB and malformed list rejection
+// ----------------------------------------------------------------------------
+
+test "mfc_dma list stall mmio and oob rejection" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x20000] = [0xEEu8; 0x20000]
+    mfc_dma_t_fill(mut vm, 0x10000u64, 0x400u64, 21u64)
+    mfc_dma_t_fill(mut ls, 0x8000u64, 0x400u64, 22u64)
+    let total: [u32; 1] = [0u32]
+
+    // GETL stall-and-notify executes the flagged entry then stops.
+    ls[0x8030] = 0xAAu8
+    mfc_dma_t_put_entry(mut ls, 0x3000u32, 0u32, 16u32, 0x10000u32)
+    mfc_dma_t_put_entry(mut ls, 0x3000u32, 1u32, 0x80000020u32, 0x10010u32)
+    mfc_dma_t_put_entry(mut ls, 0x3000u32, 2u32, 16u32, 0x10040u32)
+    let rc_stall_get = native_spu_mfc_exec_get_list(
+        mut ls,
+        vm,
+        0x8000u32,
+        0x3000u32,
+        24u32,
+        mut total,
+    )
+    assert rc_stall_get == MFC_DMA_FAST_STALL
+    assert total[0] == 48u32
+    mfc_dma_t_expect_match(ls, 0x8000u64, vm, 0x10000u64, 16u64)
+    mfc_dma_t_expect_match(ls, 0x8010u64, vm, 0x10010u64, 32u64)
+    assert ls[0x8030] == 0xAAu8
+
+    // PUTL stall-and-notify executes the flagged entry then stops.
+    let k: u64 = 0u64
+    while k < 0x40u64 {
+        vm[0x11000u64 + k] = 0xEEu8
+        k += 1u64
+    }
+    mfc_dma_t_put_entry(mut ls, 0x3040u32, 0u32, 16u32, 0x11000u32)
+    mfc_dma_t_put_entry(mut ls, 0x3040u32, 1u32, 0x80000020u32, 0x11010u32)
+    mfc_dma_t_put_entry(mut ls, 0x3040u32, 2u32, 16u32, 0x11040u32)
+    let rc_stall_put = native_spu_mfc_exec_put_list(
+        ls,
+        mut vm,
+        0x8000u32,
+        0x3040u32,
+        24u32,
+        mut total,
+    )
+    assert rc_stall_put == MFC_DMA_FAST_STALL
+    assert total[0] == 48u32
+    mfc_dma_t_expect_match(vm, 0x11000u64, ls, 0x8000u64, 16u64)
+    mfc_dma_t_expect_match(vm, 0x11010u64, ls, 0x8010u64, 32u64)
+    assert vm[0x11030] == 0xEEu8
+
+    // Empty list is a clean no-op.
+    assert native_spu_mfc_exec_get_list(
+        mut ls,
+        vm,
+        0x8000u32,
+        0x3000u32,
+        0u32,
+        mut total,
+    ) == MFC_DMA_FAST_OK
+    assert total[0] == 0u32
+
+    // List range OOB and non-multiple-of-8 list size.
+    assert native_spu_mfc_exec_get_list(
+        mut ls,
+        vm,
+        0x8000u32,
+        0x3FFFCu32,
+        8u32,
+        mut total,
+    ) == MFC_DMA_FAST_OOB
+    assert total[0] == 0u32
+    assert native_spu_mfc_exec_get_list(
+        mut ls,
+        vm,
+        0x8000u32,
+        0x3000u32,
+        12u32,
+        mut total,
+    ) == MFC_DMA_FAST_OOB
+    assert total[0] == 0u32
+
+    // Oversize (>16384) second entry stops after the first entry.
+    mfc_dma_t_put_entry(mut ls, 0x3080u32, 0u32, 16u32, 0x10000u32)
+    mfc_dma_t_put_entry(mut ls, 0x3080u32, 1u32, 16385u32, 0x10010u32)
+    ls[0x8010] = 0xBBu8
+    assert native_spu_mfc_exec_get_list(
+        mut ls,
+        vm,
+        0x8000u32,
+        0x3080u32,
+        16u32,
+        mut total,
+    ) == MFC_DMA_FAST_OOB
+    assert total[0] == 16u32
+    assert ls[0x8010] == 0xBBu8
+
+    // Size >= 16 must be a multiple of 16.
+    mfc_dma_t_put_entry(mut ls, 0x30C0u32, 0u32, 24u32, 0x10000u32)
+    assert native_spu_mfc_exec_get_list(
+        mut ls,
+        vm,
+        0x8000u32,
+        0x30C0u32,
+        8u32,
+        mut total,
+    ) == MFC_DMA_FAST_OOB
+    assert total[0] == 0u32
+
+    // VM end OOB and LS end OOB.
+    mfc_dma_t_put_entry(mut ls, 0x3100u32, 0u32, 16u32, 0x1FFF8u32)
+    assert native_spu_mfc_exec_get_list(
+        mut ls,
+        vm,
+        0x8000u32,
+        0x3100u32,
+        8u32,
+        mut total,
+    ) == MFC_DMA_FAST_OOB
+    assert total[0] == 0u32
+    mfc_dma_t_put_entry(mut ls, 0x3140u32, 0u32, 32u32, 0x10000u32)
+    assert native_spu_mfc_exec_get_list(
+        mut ls,
+        vm,
+        0x3FFF0u32,
+        0x3140u32,
+        8u32,
+        mut total,
+    ) == MFC_DMA_FAST_OOB
+    assert total[0] == 0u32
+
+    // Direct MMIO and range crossing into 0xC0000000..
+    mfc_dma_t_put_entry(mut ls, 0x3180u32, 0u32, 16u32, 0xC0000000u32)
+    assert native_spu_mfc_exec_get_list(
+        mut ls,
+        vm,
+        0x8000u32,
+        0x3180u32,
+        8u32,
+        mut total,
+    ) == MFC_DMA_FAST_MMIO
+    assert total[0] == 0u32
+    mfc_dma_t_put_entry(mut ls, 0x31C0u32, 0u32, 16u32, 0x10000u32)
+    mfc_dma_t_put_entry(mut ls, 0x31C0u32, 1u32, 16u32, 0xBFFFFFF8u32)
+    ls[0x8010] = 0xDDu8
+    assert native_spu_mfc_exec_get_list(
+        mut ls,
+        vm,
+        0x8000u32,
+        0x31C0u32,
+        16u32,
+        mut total,
+    ) == MFC_DMA_FAST_MMIO
+    assert total[0] == 16u32
+    assert ls[0x8010] == 0xDDu8
+    mfc_dma_t_expect_match(ls, 0x8000u64, vm, 0x10000u64, 16u64)
+
+    // PUTL rejects MMIO before writing any guest memory.
+    mfc_dma_t_put_entry(mut ls, 0x3200u32, 0u32, 16u32, 0xC0000000u32)
+    assert native_spu_mfc_exec_put_list(
+        ls,
+        mut vm,
+        0x8000u32,
+        0x3200u32,
+        8u32,
+        mut total,
+    ) == MFC_DMA_FAST_MMIO
+    assert total[0] == 0u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 5: branchless tag status update modes 0/1/2
+// ----------------------------------------------------------------------------
+
+test "mfc_dma tag status update modes 0 1 2 branchless" {
+    assert native_spu_mfc_tag_status_update(
+        0x0Fu32,
+        0x05u32,
+        MFC_TAG_UPDATE_IMMEDIATE,
+    ) == 0x05u32
+    assert native_spu_mfc_tag_status_update(
+        0x0Fu32,
+        0x05u32,
+        MFC_TAG_UPDATE_ANY,
+    ) == 0x05u32
+    assert native_spu_mfc_tag_status_update(
+        0x0Fu32,
+        0x05u32,
+        MFC_TAG_UPDATE_ALL,
+    ) == 0u32
+    assert native_spu_mfc_tag_status_update(
+        0x0Fu32,
+        0xFFu32,
+        MFC_TAG_UPDATE_ALL,
+    ) == 0x0Fu32
+    assert native_spu_mfc_tag_status_update(
+        0x0Fu32,
+        0x00u32,
+        MFC_TAG_UPDATE_ANY,
+    ) == 0u32
+    assert native_spu_mfc_tag_status_update(
+        0u32,
+        0xFFFFFFFFu32,
+        MFC_TAG_UPDATE_ALL,
+    ) == 0u32
+    assert native_spu_mfc_tag_status_update(
+        0x80000000u32,
+        0x80000000u32,
+        MFC_TAG_UPDATE_ALL,
+    ) == 0x80000000u32
+    assert native_spu_mfc_tag_status_update(
+        0x0Fu32,
+        0xFFu32,
+        3u32,
+    ) == 0u32
+
+    let masks: [u32; 6] = [
+        0u32,
+        0x1u32,
+        0x5u32,
+        0x0Fu32,
+        0x80000000u32,
+        0xFFFFFFFFu32,
+    ]
+    let completed: [u32; 6] = [
+        0u32,
+        0x1u32,
+        0x2u32,
+        0x5u32,
+        0x80000000u32,
+        0xFFFFFFFFu32,
+    ]
+    for mi in 0u64..masks.len() {
+        for ci in 0u64..completed.len() {
+            for mode in 0u32..4u32 {
+                let got = native_spu_mfc_tag_status_update(
+                    masks[mi],
+                    completed[ci],
+                    mode,
+                )
+                let want = mfc_dma_t_ref_tag_update(
+                    masks[mi],
+                    completed[ci],
+                    mode,
+                )
+                assert got == want
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 6: zero-allocation budget wrappers for all four kernels
+// ----------------------------------------------------------------------------
+
+test "mfc_dma zero alloc budget wrappers" {
+    let src: [u8; 256] = [0u8; 256]
+    let dst: [u8; 256] = [0u8; 256]
+    mfc_dma_t_fill(mut src, 0u64, 256u64, 31u64)
+    assert mfc_dma_za_copy(mut dst, 0u32, src, 0u32, 256u32) == 256i32
+    mfc_dma_t_expect_match(dst, 0u64, src, 0u64, 256u64)
+
+    let ls: [u8; 0x2000] = [0u8; 0x2000]
+    let vm: [u8; 0x400] = [0u8; 0x400]
+    mfc_dma_t_fill(mut vm, 0x100u64, 0x80u64, 41u64)
+    mfc_dma_t_put_entry(mut ls, 0x100u32, 0u32, 16u32, 0x100u32)
+    mfc_dma_t_put_entry(mut ls, 0x100u32, 1u32, 64u32, 0x110u32)
+    let total: [u32; 1] = [0u32]
+    assert mfc_dma_za_get(
+        mut ls,
+        vm,
+        0x400u32,
+        0x100u32,
+        16u32,
+        mut total,
+    ) == MFC_DMA_FAST_OK
+    assert total[0] == 80u32
+    mfc_dma_t_expect_match(ls, 0x400u64, vm, 0x100u64, 16u64)
+    mfc_dma_t_expect_match(ls, 0x410u64, vm, 0x110u64, 64u64)
+
+    mfc_dma_t_fill(mut ls, 0x800u64, 0x80u64, 43u64)
+    mfc_dma_t_put_entry(mut ls, 0x140u32, 0u32, 16u32, 0x200u32)
+    mfc_dma_t_put_entry(mut ls, 0x140u32, 1u32, 64u32, 0x210u32)
+    assert mfc_dma_za_put(
+        ls,
+        mut vm,
+        0x800u32,
+        0x140u32,
+        16u32,
+        mut total,
+    ) == MFC_DMA_FAST_OK
+    assert total[0] == 80u32
+    mfc_dma_t_expect_match(vm, 0x200u64, ls, 0x800u64, 16u64)
+    mfc_dma_t_expect_match(vm, 0x210u64, ls, 0x810u64, 64u64)
+
+    assert mfc_dma_za_tag(0x0Fu32, 0xFFu32, MFC_TAG_UPDATE_ALL) == 0x0Fu32
+    assert mfc_dma_za_tag(0x0Fu32, 0x05u32, MFC_TAG_UPDATE_ALL) == 0u32
+    assert mfc_dma_za_tag(0x0Fu32, 0x05u32, MFC_TAG_UPDATE_IMMEDIATE) == 0x05u32
+    assert mfc_dma_za_tag(0x0Fu32, 0x05u32, MFC_TAG_UPDATE_ANY) == 0x05u32
+}

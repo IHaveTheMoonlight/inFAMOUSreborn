@@ -1,0 +1,219 @@
+namespace ps3_hle_codec
+
+// ============================================================================
+// Portable H.264 Motion-Compensation and Intra-Prediction Kernels for cellVdec
+//
+// 100% hardware-agnostic: standard Blood `std.u32` / `std.i32` / `std.u8`
+// types only, with no x86 / AVX2 / NEON / GPU vendor intrinsics. Every kernel
+// validates all slice bounds before touching memory, returns -1i32 on invalid
+// or out-of-bounds input without modifying outputs, and performs zero heap
+// allocations (`@budget(max_heap_allocs: 0)`, `@overflow(wrap)`).
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn hmc_clamp_u8(v: i32) -> u8 {
+    if v < 0i32 {
+        0u8
+    } else if v > 255i32 {
+        255u8
+    } else {
+        v.to_u8()
+    }
+}
+
+/// Exact ITU-T H.264 6-tap half-pel luma interpolation, horizontal 4x4 block.
+/// `ref_src` points two pixels left of the 4x4 block, so each output row
+/// consumes 9 pixels: for `x = 0..3` the taps are `p0..p5` at `x..x+5` and
+/// `v = (p0 - 5*p1 + 20*p2 + 20*p3 - 5*p4 + p5 + 16) >> 5`, clamped to
+/// [0, 255]. Validates `ref_stride >= 9`, `dst_stride >= 4`,
+/// `ref_src.len() >= 3 * ref_stride + 9` and
+/// `dst.len() >= 3 * dst_stride + 4`. Returns 1 on success, or -1 on invalid
+/// or out-of-bounds input (outputs untouched).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_codec_h264_luma_6tap_h_4x4(
+    ref_src: [u8],
+    ref_stride: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+) -> i32 {
+    let rs = ref_stride.to_u64()
+    let ds = dst_stride.to_u64()
+    if rs < 9u64 || ds < 4u64 {
+        return -1i32
+    }
+    if ref_src.len() < 3u64 * rs + 9u64 {
+        return -1i32
+    }
+    if dst.len() < 3u64 * ds + 4u64 {
+        return -1i32
+    }
+
+    for y in 0u64..4u64 {
+        let src_row = y * rs
+        let dst_row = y * ds
+        for x in 0u64..4u64 {
+            let p0 = ref_src[src_row + x].to_i32()
+            let p1 = ref_src[src_row + x + 1u64].to_i32()
+            let p2 = ref_src[src_row + x + 2u64].to_i32()
+            let p3 = ref_src[src_row + x + 3u64].to_i32()
+            let p4 = ref_src[src_row + x + 4u64].to_i32()
+            let p5 = ref_src[src_row + x + 5u64].to_i32()
+            let v = (p0 - 5i32 * p1 + 20i32 * p2 + 20i32 * p3
+                - 5i32 * p4 + p5 + 16i32) >> 5i32
+            dst[dst_row + x] = hmc_clamp_u8(v)
+        }
+    }
+
+    1i32
+}
+
+/// Exact ITU-T H.264 1/8-pel bilinear chroma motion compensation.
+/// For each output pixel, `A/B` are the horizontal neighbors at `(x, y)` and
+/// `(x+1, y)`, `C/D` at `(x, y+1)` and `(x+1, y+1)`, with weights
+/// `w00 = (8-dx)*(8-dy)`, `w10 = dx*(8-dy)`, `w01 = (8-dx)*dy`,
+/// `w11 = dx*dy` and `out = (w00*A + w10*B + w01*C + w11*D + 32) >> 6`.
+/// Validates `width >= 1`, `height >= 1`, `dx <= 7`, `dy <= 7`,
+/// `ref_stride >= width + 1`, `dst_stride >= width`,
+/// `ref_src.len() >= height * ref_stride + width + 1` and
+/// `dst.len() >= (height - 1) * dst_stride + width`. Returns
+/// `(width * height) as i32` on success, or -1 on invalid / out-of-bounds
+/// input (outputs untouched).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_codec_h264_chroma_mc_bilinear(
+    ref_src: [u8],
+    ref_stride: u32,
+    width: u32,
+    height: u32,
+    dx: u32,
+    dy: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+) -> i32 {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let rs = ref_stride.to_u64()
+    let ds = dst_stride.to_u64()
+    let dxx = dx.to_u64()
+    let dyy = dy.to_u64()
+    if w < 1u64 || h < 1u64 || dxx > 7u64 || dyy > 7u64 {
+        return -1i32
+    }
+    if rs < w + 1u64 || ds < w {
+        return -1i32
+    }
+    if ref_src.len() < h * rs + w + 1u64 {
+        return -1i32
+    }
+    if dst.len() < (h - 1u64) * ds + w {
+        return -1i32
+    }
+
+    let w00 = ((8u64 - dxx) * (8u64 - dyy)).to_i32()
+    let w10 = (dxx * (8u64 - dyy)).to_i32()
+    let w01 = ((8u64 - dxx) * dyy).to_i32()
+    let w11 = (dxx * dyy).to_i32()
+
+    for y in 0u64..h {
+        let src_row = y * rs
+        let dst_row = y * ds
+        for x in 0u64..w {
+            let a = ref_src[src_row + x].to_i32()
+            let b = ref_src[src_row + x + 1u64].to_i32()
+            let c = ref_src[src_row + rs + x].to_i32()
+            let d = ref_src[src_row + rs + x + 1u64].to_i32()
+            let out = (w00 * a + w10 * b + w01 * c + w11 * d + 32i32) >> 6i32
+            dst[dst_row + x] = out.to_u8()
+        }
+    }
+
+    (w * h).to_i32()
+}
+
+/// Exact ITU-T H.264 Intra 4x4 luma prediction for modes 0 (Vertical),
+/// 1 (Horizontal) and 2 (DC). `avail_mask` bit 0 marks top samples available
+/// and bit 1 marks left samples available. Vertical requires top (`-2` if
+/// missing), Horizontal requires left (`-2` if missing); DC averages both
+/// neighbors when available, one neighbor when only that side is available,
+/// or falls back to 128 when neither is available. Validates `mode <= 2`,
+/// `top4.len() >= 4`, `left4.len() >= 4`, `dst_stride >= 4` and
+/// `dst.len() >= 3 * dst_stride + 4`. Returns 1 on success, -2 when the mode's
+/// required neighbor is unavailable, or -1 on invalid / out-of-bounds input
+/// (outputs untouched).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_codec_h264_intra4x4_predict(
+    top4: [u8],
+    left4: [u8],
+    avail_mask: u32,
+    mode: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+) -> i32 {
+    if mode > 2u32 {
+        return -1i32
+    }
+    if top4.len() < 4u64 || left4.len() < 4u64 {
+        return -1i32
+    }
+    let ds = dst_stride.to_u64()
+    if ds < 4u64 || dst.len() < 3u64 * ds + 4u64 {
+        return -1i32
+    }
+
+    let top_avail = (avail_mask & 1u32) != 0u32
+    let left_avail = (avail_mask & 2u32) != 0u32
+
+    if mode == 0u32 {
+        if !top_avail {
+            return -2i32
+        }
+        for y in 0u64..4u64 {
+            for x in 0u64..4u64 {
+                dst[y * ds + x] = top4[x]
+            }
+        }
+        return 1i32
+    }
+
+    if mode == 1u32 {
+        if !left_avail {
+            return -2i32
+        }
+        for y in 0u64..4u64 {
+            let v = left4[y]
+            for x in 0u64..4u64 {
+                dst[y * ds + x] = v
+            }
+        }
+        return 1i32
+    }
+
+    let dc: u8 = if top_avail && left_avail {
+        let sum = top4[0].to_i32() + top4[1].to_i32()
+            + top4[2].to_i32() + top4[3].to_i32()
+            + left4[0].to_i32() + left4[1].to_i32()
+            + left4[2].to_i32() + left4[3].to_i32()
+        ((sum + 4i32) >> 3i32).to_u8()
+    } else if top_avail {
+        let sum = top4[0].to_i32() + top4[1].to_i32()
+            + top4[2].to_i32() + top4[3].to_i32()
+        ((sum + 2i32) >> 2i32).to_u8()
+    } else if left_avail {
+        let sum = left4[0].to_i32() + left4[1].to_i32()
+            + left4[2].to_i32() + left4[3].to_i32()
+        ((sum + 2i32) >> 2i32).to_u8()
+    } else {
+        128u8
+    }
+
+    for y in 0u64..4u64 {
+        for x in 0u64..4u64 {
+            dst[y * ds + x] = dc
+        }
+    }
+
+    1i32
+}

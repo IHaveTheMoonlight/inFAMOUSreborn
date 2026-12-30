@@ -1,0 +1,766 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Pure-memory port of PPU func_0025E418 (per-item render command packet
+// emitter, 0.65% PPU main thread).
+//
+// Source reference: infamous-recomp/ppu_native_hot.h, ppu_native_0025E418.
+//
+// The lifted function performs four memory-visible packet operations:
+//
+//   1. Range check on the item field at item+0x24 against the renderer pool
+//      window [pool_base, pool_base + 0x690000).  When the field falls inside
+//      that window the guest calls func_0032D528(item+0x24), clears the
+//      item+0x28 flag, and then continues on the normal path.
+//   2. Copy the item's transform-program packet (returned by func_003A7968
+//      from item+0x14) into the global GCM command buffer via func_0041AA70.
+//   3. Patch the top byte of the header word at *(item+0x1C)+8 using the
+//      wrapping sum of item+0x40 and item+0x44.  If the signed sum is > 0x2F
+//      the top byte is 0x30; otherwise it is (sum & 0xFF) << 24.  The guest
+//      then calls func_0041B030(dst, item+0x1C) and clears item+0x28.
+//   4. Build up to three 16-byte transform-constant vectors from the current
+//      rect (func_00196ED0 output) and the three renderer constants at
+//      g30-0x7E30 / g30-0x7E28 / g30-0x7EF4, then emit each as a 0x1EFC
+//      transform-constant-load packet via func_0041AD20:
+//        - item+0x308 is emitted when its signed value is >= 0.
+//        - item+0x30C and item+0x310 are emitted together when the signed
+//          value at item+0x30C is >= 0 (item+0x310 is not range-gated).
+//
+// Every helper that touches guest memory is implemented here with explicit
+// big-endian guest word access, portable `std.bytes`/`std.simd`, zero heap
+// allocation, and full bounds validation before any write.  Calls to
+// func_003A7968 (source packet lookup), func_0041A950 / func_0041B030
+// (renderer state callbacks) and func_0032D528 (range-window callback) are
+// represented by their memory-visible inputs/outputs: `packet_src_ea` is the
+// pointer returned by func_003A7968, `rect_ea` is the 16-byte big-endian
+// float rect produced by func_00196ED0, and `special_range` reports whether
+// func_0032D528 would have been called.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Guest item / renderer-context field offsets and GCM packet headers.
+// ----------------------------------------------------------------------------
+
+pub const PPU0025E418_ITEM_FIELD_14: u32 = 0x14u32
+pub const PPU0025E418_ITEM_PACKET_PTR: u32 = 0x1Cu32
+pub const PPU0025E418_ITEM_POOL_FIELD: u32 = 0x24u32
+pub const PPU0025E418_ITEM_FLAG: u32 = 0x28u32
+pub const PPU0025E418_ITEM_COUNT_A: u32 = 0x40u32
+pub const PPU0025E418_ITEM_COUNT_B: u32 = 0x44u32
+pub const PPU0025E418_ITEM_CONST_ID_A: u32 = 0x308u32
+pub const PPU0025E418_ITEM_CONST_ID_B: u32 = 0x30Cu32
+pub const PPU0025E418_ITEM_CONST_ID_C: u32 = 0x310u32
+
+pub const PPU0025E418_TOC_RENDER_GLOBAL: u32 = 0xFFFF83D4u32
+pub const PPU0025E418_GLOBAL_POOL_OBJ: u32 = 0xFFFF8114u32
+pub const PPU0025E418_GLOBAL_RENDER_MGR: u32 = 0xFFFF8028u32
+pub const PPU0025E418_GLOBAL_CONST_Y: u32 = 0xFFFF81D8u32
+pub const PPU0025E418_GLOBAL_CONST_X: u32 = 0xFFFF81D0u32
+pub const PPU0025E418_GLOBAL_CONST_BIAS: u32 = 0xFFFF810Cu32
+pub const PPU0025E418_POOL_OBJ_BASE: u32 = 0x2020u32
+pub const PPU0025E418_POOL_WINDOW_SIZE: u32 = 0x690000u32
+
+// GCM FIFO packet headers, encoded as (word_count << 18) | method.
+pub const PPU0025E418_GCM_PROGRAM_LOAD_HDR: u32 = 0x00041E9Cu32
+pub const PPU0025E418_GCM_PROGRAM_BLOCK_HDR: u32 = 0x00800B80u32
+pub const PPU0025E418_GCM_PROGRAM_TAIL_METHOD: u32 = 0x00000B80u32
+pub const PPU0025E418_GCM_CONST_LOAD_HDR: u32 = 0x00141EFCu32
+
+// Command buffer sink layout: u32 limit at +4, u32 write pointer at +8.
+pub const PPU0025E418_SINK_LIMIT_OFF: u32 = 4u32
+pub const PPU0025E418_SINK_PTR_OFF: u32 = 8u32
+pub const PPU0025E418_CONST_PACKET_SIZE: u32 = 0x18u32
+
+@derive(Copy)
+pub struct Ppu0025E418Vectors {
+    pub v_308: simd<f32, 4>
+    pub v_30c: simd<f32, 4>
+    pub v_310: simd<f32, 4>
+}
+
+@derive(Copy)
+pub struct Ppu0025E418EmitResult {
+    pub ok: bool
+    pub special_range: bool
+    pub constants_emitted: u32
+}
+
+@derive(Copy)
+priv struct Ppu25CopyPlan {
+    pub ok: bool
+    pub n16: u16
+    pub load_hdr: u16
+    pub src_offset: u16
+    pub full_blocks: u32
+    pub tail_blocks: u32
+    pub dst_ptr: u32
+    pub reserved_end: u64
+    pub final_ptr: u64
+}
+
+// ----------------------------------------------------------------------------
+// Guest-memory access helpers (all guest words are big-endian).
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn ppu25_has_range(vm: [u8], off: u64, len: u64) -> bool {
+    off <= vm.len() && len <= vm.len() - off
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu25_load_be16(vm: [u8], off: u64) -> u16 {
+    std.bytes.load_u16_be(vm, off)
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu25_load_be32(vm: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_be(vm, off)
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu25_store_be32(mut vm: [u8], off: u64, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, off, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu25_load_be_f32(vm: [u8], off: u64) -> f32 {
+    std.f32.from_bits(ppu25_load_be32(vm, off))
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu25_load_rect(vm: [u8], rect_ea: u32) -> simd<f32, 4> {
+    let off = rect_ea.to_u64()
+    std.simd.f32x4.from_array([
+        ppu25_load_be_f32(vm, off),
+        ppu25_load_be_f32(vm, off + 4u64),
+        ppu25_load_be_f32(vm, off + 8u64),
+        ppu25_load_be_f32(vm, off + 12u64),
+    ])
+}
+
+// ----------------------------------------------------------------------------
+// PPU single-precision FP helpers (bit-exact with the lifted C sequence).
+//
+// The lifted code computes in f64 and rounds each add/sub/mul/fmadd result
+// back to f32 via ppu_fp_single(), preserving PPC NaN quieting rules.
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn ppu25_fp_quiet(x: f64) -> f64 {
+    std.f64.from_bits(std.f64.to_bits(x) | 0x0008000000000000u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu25_fp_bin(a: f64, b: f64, r: f64) -> f64 {
+    if std.f64.is_nan(a) { return ppu25_fp_quiet(a) }
+    if std.f64.is_nan(b) { return ppu25_fp_quiet(b) }
+    if std.f64.is_nan(r) { return std.f64.from_bits(0x7FF8000000000000u64) }
+    r
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu25_fadd(a: f64, b: f64) -> f64 {
+    ppu25_fp_bin(a, b, a + b)
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu25_fsub(a: f64, b: f64) -> f64 {
+    ppu25_fp_bin(a, b, a - b)
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu25_fmul(a: f64, b: f64) -> f64 {
+    ppu25_fp_bin(a, b, a * b)
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu25_fmadd_core(a: f64, c: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) { return ppu25_fp_quiet(a) }
+    if std.f64.is_nan(b) { return ppu25_fp_quiet(b) }
+    if std.f64.is_nan(c) { return ppu25_fp_quiet(c) }
+    let r = std.f64.fma(a, c, b)
+    if std.f64.is_nan(r) { return std.f64.from_bits(0x7FF8000000000000u64) }
+    r
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu25_fp_single(r: f64) -> f64 {
+    if std.f64.is_nan(r) { r } else { r.to_f32().to_f64() }
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu25_add_s(a: f64, b: f64) -> f64 {
+    ppu25_fp_single(ppu25_fadd(a, b))
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu25_sub_s(a: f64, b: f64) -> f64 {
+    ppu25_fp_single(ppu25_fsub(a, b))
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu25_mul_s(a: f64, b: f64) -> f64 {
+    ppu25_fp_single(ppu25_fmul(a, b))
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu25_fma_s(a: f64, c: f64, b: f64) -> f64 {
+    ppu25_fp_single(ppu25_fmadd_core(a, c, b))
+}
+
+// ----------------------------------------------------------------------------
+// 1. Pure header-tag calculation and packet header patch.
+//
+// The guest computes:
+//   sum = item[+0x40] + item[+0x44]          (u32 wrap)
+//   tag = ((i32)sum > 0x2F) ? 0x30000000 : ((sum & 0xFF) << 24)
+// and writes (old & 0x00FFFFFF) | tag to *(u32*)(item[+0x1C] + 8).
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_0025E418_header_tag(sum: u32) -> u32 {
+    if sum.to_i32() > 0x2F {
+        0x30000000u32
+    } else {
+        (sum & 0xFFu32) << 24u32
+    }
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_0025E418_patch_packet_header(
+    mut vm: [u8],
+    item_ea: u32,
+) -> bool {
+    let item_off = item_ea.to_u64()
+    if !ppu25_has_range(vm, item_off + PPU0025E418_ITEM_PACKET_PTR.to_u64(), 4u64)
+        || !ppu25_has_range(vm, item_off + PPU0025E418_ITEM_COUNT_A.to_u64(), 4u64)
+        || !ppu25_has_range(vm, item_off + PPU0025E418_ITEM_COUNT_B.to_u64(), 4u64) {
+        return false
+    }
+
+    let pkt_ea = ppu25_load_be32(
+        vm,
+        item_off + PPU0025E418_ITEM_PACKET_PTR.to_u64(),
+    )
+    let word_off = pkt_ea.to_u64() + 8u64
+    if !ppu25_has_range(vm, word_off, 4u64) {
+        return false
+    }
+
+    let a = ppu25_load_be32(vm, item_off + PPU0025E418_ITEM_COUNT_A.to_u64())
+    let b = ppu25_load_be32(vm, item_off + PPU0025E418_ITEM_COUNT_B.to_u64())
+    let tag = native_ppu_0025E418_header_tag(a + b)
+    let old = ppu25_load_be32(vm, word_off)
+    ppu25_store_be32(mut vm, word_off, (old & 0x00FFFFFFu32) | tag)
+    true
+}
+
+// ----------------------------------------------------------------------------
+// 2. Constant-vector builder.
+//
+// rect = (x1, y1, x2, y2) in guest order.
+//   v_308 = [ (x2-x1)*sx, (y2-y1)*sy, (x2+x1)*sx, fma(y2+y1, sy, bias) ]
+//   v_30c = [ (x2-x1)*sx, (y2-y1)*sy, sx, sx ]
+//   v_310 = [ (x2+x1)*sx, fma(y2+y1, sy, bias), sx, sx ]
+//
+// Every arithmetic step uses the lifted function's f64 intermediate with
+// single-precision rounding and fused multiply-add semantics.
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_0025E418_build_constant_vectors(
+    rect: simd<f32, 4>,
+    scale_x: f32,
+    scale_y: f32,
+    bias: f32,
+) -> Ppu0025E418Vectors {
+    let r = std.simd.f32x4.to_array(rect)
+    let x1 = r[0].to_f64()
+    let y1 = r[1].to_f64()
+    let x2 = r[2].to_f64()
+    let y2 = r[3].to_f64()
+    let sx = scale_x.to_f64()
+    let sy = scale_y.to_f64()
+    let b = bias.to_f64()
+
+    // First (item+0x308) constant packet.
+    let sum_x = ppu25_add_s(x2, x1)
+    let sum_y = ppu25_add_s(y2, y1)
+    let diff_x = ppu25_sub_s(x2, x1)
+    let diff_y = ppu25_sub_s(y2, y1)
+    let v308_0 = ppu25_mul_s(diff_x, sx)
+    let v308_1 = ppu25_mul_s(diff_y, sy)
+    let v308_2 = ppu25_mul_s(sum_x, sx)
+    let v308_3 = ppu25_fma_s(sum_y, sy, b)
+
+    // Second (item+0x30C) and third (item+0x310) constant packets.
+    let v30c_0 = ppu25_mul_s(diff_x, sx)
+    let v30c_1 = ppu25_mul_s(diff_y, sy)
+    let v310_0 = ppu25_mul_s(sum_x, sx)
+    let v310_1 = ppu25_fma_s(sum_y, sy, b)
+
+    Ppu0025E418Vectors {
+        v_308: std.simd.f32x4.from_array([
+            v308_0.to_f32(),
+            v308_1.to_f32(),
+            v308_2.to_f32(),
+            v308_3.to_f32(),
+        ]),
+        v_30c: std.simd.f32x4.from_array([
+            v30c_0.to_f32(),
+            v30c_1.to_f32(),
+            scale_x,
+            scale_x,
+        ]),
+        v_310: std.simd.f32x4.from_array([
+            v310_0.to_f32(),
+            v310_1.to_f32(),
+            scale_x,
+            scale_x,
+        ]),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. func_0041AD20 equivalent: emit a 0x1EFC transform-constant-load packet.
+//
+// Packet layout at dst.ptr (24 bytes, all big-endian):
+//   +0x00 : header 0x00141EFC  (5 words: 1 load-id word + 4 float words)
+//   +0x04 : constant load id
+//   +0x08 : vec.x
+//   +0x0C : vec.y
+//   +0x10 : vec.z
+//   +0x14 : vec.w
+// dst.ptr is advanced by 0x18.  The packet is emitted only when the whole
+// 0x18-byte packet fits in both dst.limit and vm; otherwise no bytes change.
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_0025E418_emit_const_packet(
+    mut vm: [u8],
+    sink_ea: u32,
+    const_id: u32,
+    vec: simd<f32, 4>,
+) -> bool {
+    let sink_off = sink_ea.to_u64()
+    if !ppu25_has_range(vm, sink_off, 12u64) {
+        return false
+    }
+
+    let limit = ppu25_load_be32(
+        vm,
+        sink_off + PPU0025E418_SINK_LIMIT_OFF.to_u64(),
+    )
+    let ptr = ppu25_load_be32(
+        vm,
+        sink_off + PPU0025E418_SINK_PTR_OFF.to_u64(),
+    )
+    let end = ptr.to_u64() + PPU0025E418_CONST_PACKET_SIZE.to_u64()
+    if end > limit.to_u64() || end > vm.len() {
+        return false
+    }
+
+    let dst = ptr.to_u64()
+    let a = std.simd.f32x4.to_array(vec)
+    ppu25_store_be32(mut vm, dst, PPU0025E418_GCM_CONST_LOAD_HDR)
+    ppu25_store_be32(mut vm, dst + 4u64, const_id)
+    ppu25_store_be32(mut vm, dst + 8u64, std.f32.to_bits(a[0]))
+    ppu25_store_be32(mut vm, dst + 12u64, std.f32.to_bits(a[1]))
+    ppu25_store_be32(mut vm, dst + 16u64, std.f32.to_bits(a[2]))
+    ppu25_store_be32(mut vm, dst + 20u64, std.f32.to_bits(a[3]))
+    ppu25_store_be32(
+        mut vm,
+        sink_off + PPU0025E418_SINK_PTR_OFF.to_u64(),
+        end.to_u32(),
+    )
+    true
+}
+
+// ----------------------------------------------------------------------------
+// 4. func_0041AA70 equivalent: copy a transform-program packet into the GCM
+//    command buffer.
+//
+// Source packet header (big-endian):
+//   +0x00 : u16 n16          number of 16-byte program units
+//   +0x02 : u16 load_id      argument to SET_TRANSFORM_PROGRAM_LOAD
+//   +0x12 : u16 data_offset  byte offset from src to program bytes
+//
+// Destination layout starting at dst.ptr:
+//   +0x00 : u32 0x00041E9C   SET_TRANSFORM_PROGRAM_LOAD (1 word)
+//   +0x04 : u32 load_id
+//   then (n16 >> 3) full blocks, each:
+//     u32 0x00800B80 + 0x80 raw bytes
+//   then, if (n16 & 7) != 0:
+//     u32 ((n16 & 7) << 20) | 0x0B80 + (n16 & 7) * 16 raw bytes
+//
+// The reserved-size check matches the lifted function:
+//   reserved_end = ptr + 0xC + full*0x84 + tail*0x10
+// (it reserves 4 tail-header bytes even when tail == 0).  dst.ptr is set to
+// the actual end of the emitted packet.  Any bounds or limit failure leaves
+// vm and dst untouched.
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn ppu25_plan_packet_copy(
+    vm: [u8],
+    sink_ea: u32,
+    src_ea: u32,
+) -> Ppu25CopyPlan {
+    let empty = Ppu25CopyPlan {
+        ok: false,
+        n16: 0u16,
+        load_hdr: 0u16,
+        src_offset: 0u16,
+        full_blocks: 0u32,
+        tail_blocks: 0u32,
+        dst_ptr: 0u32,
+        reserved_end: 0u64,
+        final_ptr: 0u64,
+    }
+
+    let sink_off = sink_ea.to_u64()
+    let src_off = src_ea.to_u64()
+    if !ppu25_has_range(vm, sink_off, 12u64)
+        || !ppu25_has_range(vm, src_off, 0x14u64) {
+        return empty
+    }
+
+    let limit = ppu25_load_be32(
+        vm,
+        sink_off + PPU0025E418_SINK_LIMIT_OFF.to_u64(),
+    )
+    let ptr = ppu25_load_be32(
+        vm,
+        sink_off + PPU0025E418_SINK_PTR_OFF.to_u64(),
+    )
+    let n16 = ppu25_load_be16(vm, src_off)
+    let load_hdr = ppu25_load_be16(vm, src_off + 2u64)
+    let src_offset = ppu25_load_be16(vm, src_off + 0x12u64)
+    let full_blocks = n16.to_u32() >> 3u32
+    let tail_blocks = n16.to_u32() & 7u32
+
+    let reserved_end = ptr.to_u64()
+        + 0xCu64
+        + full_blocks.to_u64() * 0x84u64
+        + tail_blocks.to_u64() * 0x10u64
+    let final_ptr = ptr.to_u64()
+        + 8u64
+        + full_blocks.to_u64() * 0x84u64
+        + (if tail_blocks != 0u32 {
+            4u64 + tail_blocks.to_u64() * 0x10u64
+        } else {
+            0u64
+        })
+
+    if reserved_end > limit.to_u64() || reserved_end > vm.len() {
+        return empty
+    }
+
+    if n16 != 0u16 {
+        let data_start = src_off + src_offset.to_u64()
+        let data_bytes = n16.to_u64() * 16u64
+        if !ppu25_has_range(vm, data_start, data_bytes) {
+            return empty
+        }
+    }
+
+    Ppu25CopyPlan {
+        ok: true,
+        n16: n16,
+        load_hdr: load_hdr,
+        src_offset: src_offset,
+        full_blocks: full_blocks,
+        tail_blocks: tail_blocks,
+        dst_ptr: ptr,
+        reserved_end: reserved_end,
+        final_ptr: final_ptr,
+    }
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_0025E418_copy_program_packet(
+    mut vm: [u8],
+    sink_ea: u32,
+    src_ea: u32,
+) -> bool {
+    let plan = ppu25_plan_packet_copy(vm, sink_ea, src_ea)
+    if !plan.ok {
+        return false
+    }
+
+    let sink_off = sink_ea.to_u64()
+    let src_data = src_ea.to_u64() + plan.src_offset.to_u64()
+    let dst_base = plan.dst_ptr.to_u64()
+
+    ppu25_store_be32(mut vm, dst_base, PPU0025E418_GCM_PROGRAM_LOAD_HDR)
+    ppu25_store_be32(mut vm, dst_base + 4u64, plan.load_hdr.to_u32())
+
+    let s = src_data
+    let d = dst_base + 8u64
+    let full = plan.full_blocks
+    let i: u32 = 0u32
+    while i < full {
+        ppu25_store_be32(mut vm, d, PPU0025E418_GCM_PROGRAM_BLOCK_HDR)
+        std.slice.copy_within(mut vm, d + 4u64, s, 0x80u64)
+        s += 0x80u64
+        d += 0x84u64
+        i += 1u32
+    }
+
+    let tail = plan.tail_blocks
+    if tail != 0u32 {
+        let tail_hdr = (tail << 20u32) | PPU0025E418_GCM_PROGRAM_TAIL_METHOD
+        ppu25_store_be32(mut vm, d, tail_hdr)
+        d += 4u64
+        let tail_bytes = tail.to_u64() * 16u64
+        std.slice.copy_within(mut vm, d, s, tail_bytes)
+        d += tail_bytes
+    }
+
+    ppu25_store_be32(
+        mut vm,
+        sink_off + PPU0025E418_SINK_PTR_OFF.to_u64(),
+        d.to_u32(),
+    )
+    true
+}
+
+// ----------------------------------------------------------------------------
+// 5. Full pure-memory item emission kernel (func_0025E418).
+//
+// Inputs:
+//   vm            flat guest-memory byte slice
+//   item_ea       render-item struct EA (r31 in the lifted function)
+//   toc_ea        PPU TOC base EA (r2); negative global offsets wrap mod 2^32
+//   rect_ea       EA of the 16-byte BE f32 rect produced by func_00196ED0
+//   packet_src_ea packet EA returned by func_003A7968(item+0x14)
+//
+// All guest ranges, command-buffer capacity and source packet layout are
+// validated before the first write, so an invalid request leaves vm
+// untouched.  Returns ok=false on any out-of-bounds/invalid input; otherwise
+// reports the pool-window branch and the number of constant packets emitted.
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_0025E418_emit_item(
+    mut vm: [u8],
+    item_ea: u32,
+    toc_ea: u32,
+    rect_ea: u32,
+    packet_src_ea: u32,
+) -> Ppu0025E418EmitResult {
+    let fail = Ppu0025E418EmitResult {
+        ok: false,
+        special_range: false,
+        constants_emitted: 0u32,
+    }
+
+    let item_off = item_ea.to_u64()
+    let toc_global_off = toc_ea
+        .wrapping_add(PPU0025E418_TOC_RENDER_GLOBAL)
+        .to_u64()
+    if !ppu25_has_range(vm, toc_global_off, 4u64) {
+        return fail
+    }
+    let g30 = ppu25_load_be32(vm, toc_global_off)
+
+    let pool_obj_off = g30.wrapping_add(PPU0025E418_GLOBAL_POOL_OBJ).to_u64()
+    let render_mgr_off = g30.wrapping_add(PPU0025E418_GLOBAL_RENDER_MGR).to_u64()
+    let const_y_off = g30.wrapping_add(PPU0025E418_GLOBAL_CONST_Y).to_u64()
+    let const_x_off = g30.wrapping_add(PPU0025E418_GLOBAL_CONST_X).to_u64()
+    let const_bias_off = g30.wrapping_add(PPU0025E418_GLOBAL_CONST_BIAS).to_u64()
+
+    if !ppu25_has_range(vm, pool_obj_off, 4u64)
+        || !ppu25_has_range(vm, render_mgr_off, 4u64)
+        || !ppu25_has_range(vm, item_off + PPU0025E418_ITEM_FIELD_14.to_u64(), 4u64)
+        || !ppu25_has_range(vm, item_off + PPU0025E418_ITEM_PACKET_PTR.to_u64(), 4u64)
+        || !ppu25_has_range(vm, item_off + PPU0025E418_ITEM_POOL_FIELD.to_u64(), 4u64)
+        || !ppu25_has_range(vm, item_off + PPU0025E418_ITEM_FLAG.to_u64(), 1u64)
+        || !ppu25_has_range(vm, item_off + PPU0025E418_ITEM_COUNT_A.to_u64(), 4u64)
+        || !ppu25_has_range(vm, item_off + PPU0025E418_ITEM_COUNT_B.to_u64(), 4u64)
+        || !ppu25_has_range(vm, item_off + PPU0025E418_ITEM_CONST_ID_A.to_u64(), 4u64)
+        || !ppu25_has_range(vm, item_off + PPU0025E418_ITEM_CONST_ID_B.to_u64(), 4u64)
+        || !ppu25_has_range(vm, item_off + PPU0025E418_ITEM_CONST_ID_C.to_u64(), 4u64) {
+        return fail
+    }
+
+    let pool_obj = ppu25_load_be32(vm, pool_obj_off)
+    let pool_base_off = pool_obj
+        .wrapping_add(PPU0025E418_POOL_OBJ_BASE)
+        .to_u64()
+    if !ppu25_has_range(vm, pool_base_off, 4u64) {
+        return fail
+    }
+    let pool_base = ppu25_load_be32(vm, pool_base_off)
+
+    let render_mgr = ppu25_load_be32(vm, render_mgr_off)
+    let cmd_ptr_slot_off = render_mgr.to_u64()
+    if !ppu25_has_range(vm, cmd_ptr_slot_off, 4u64) {
+        return fail
+    }
+    let sink_ea = ppu25_load_be32(vm, cmd_ptr_slot_off)
+    let sink_off = sink_ea.to_u64()
+    if !ppu25_has_range(vm, sink_off, 12u64) {
+        return fail
+    }
+
+    let field24 = ppu25_load_be32(
+        vm,
+        item_off + PPU0025E418_ITEM_POOL_FIELD.to_u64(),
+    )
+    let pool_upper = pool_base.wrapping_add(PPU0025E418_POOL_WINDOW_SIZE)
+    let special_range = field24 >= pool_base && pool_upper > field24
+
+    let item_pkt_ea = ppu25_load_be32(
+        vm,
+        item_off + PPU0025E418_ITEM_PACKET_PTR.to_u64(),
+    )
+    if !ppu25_has_range(vm, item_pkt_ea.to_u64() + 8u64, 4u64) {
+        return fail
+    }
+
+    let id_a = ppu25_load_be32(
+        vm,
+        item_off + PPU0025E418_ITEM_CONST_ID_A.to_u64(),
+    )
+    let id_b = ppu25_load_be32(
+        vm,
+        item_off + PPU0025E418_ITEM_CONST_ID_B.to_u64(),
+    )
+    let id_c = ppu25_load_be32(
+        vm,
+        item_off + PPU0025E418_ITEM_CONST_ID_C.to_u64(),
+    )
+    let emit_a = id_a.to_i32() >= 0i32
+    let emit_bc = id_b.to_i32() >= 0i32
+    let constant_count = (if emit_a { 1u32 } else { 0u32 })
+        + (if emit_bc { 2u32 } else { 0u32 })
+
+    // Pre-validate the source packet copy plan and all command-buffer space
+    // needed by the copy plus any constant packets.
+    let copy_plan = ppu25_plan_packet_copy(vm, sink_ea, packet_src_ea)
+    if !copy_plan.ok {
+        return fail
+    }
+    let sink_limit = ppu25_load_be32(
+        vm,
+        sink_off + PPU0025E418_SINK_LIMIT_OFF.to_u64(),
+    )
+    let const_bytes = constant_count.to_u64()
+        * PPU0025E418_CONST_PACKET_SIZE.to_u64()
+    let final_end = copy_plan.final_ptr + const_bytes
+    if final_end > sink_limit.to_u64() || final_end > vm.len() {
+        return fail
+    }
+
+    if constant_count != 0u32 {
+        if !ppu25_has_range(vm, rect_ea.to_u64(), 16u64)
+            || !ppu25_has_range(vm, const_x_off, 4u64)
+            || !ppu25_has_range(vm, const_y_off, 4u64)
+            || !ppu25_has_range(vm, const_bias_off, 4u64) {
+            return fail
+        }
+    }
+
+    // ---- All validation complete; perform the guest writes. ----
+    if special_range {
+        vm[item_off + PPU0025E418_ITEM_FLAG.to_u64()] = 0u8
+    }
+
+    let _copied = native_ppu_0025E418_copy_program_packet(
+        mut vm,
+        sink_ea,
+        packet_src_ea,
+    )
+    if !_copied {
+        return fail
+    }
+
+    let _patched = native_ppu_0025E418_patch_packet_header(mut vm, item_ea)
+    if !_patched {
+        return fail
+    }
+
+    vm[item_off + PPU0025E418_ITEM_FLAG.to_u64()] = 0u8
+
+    let emitted: u32 = 0u32
+    if constant_count != 0u32 {
+        let rect = ppu25_load_rect(vm, rect_ea)
+        let scale_x = ppu25_load_be_f32(vm, const_x_off)
+        let scale_y = ppu25_load_be_f32(vm, const_y_off)
+        let bias = ppu25_load_be_f32(vm, const_bias_off)
+        let vectors = native_ppu_0025E418_build_constant_vectors(
+            rect,
+            scale_x,
+            scale_y,
+            bias,
+        )
+
+        if emit_a {
+            if !native_ppu_0025E418_emit_const_packet(
+                mut vm,
+                sink_ea,
+                id_a,
+                vectors.v_308,
+            ) {
+                return fail
+            }
+            emitted += 1u32
+        }
+        if emit_bc {
+            if !native_ppu_0025E418_emit_const_packet(
+                mut vm,
+                sink_ea,
+                id_b,
+                vectors.v_30c,
+            ) {
+                return fail
+            }
+            if !native_ppu_0025E418_emit_const_packet(
+                mut vm,
+                sink_ea,
+                id_c,
+                vectors.v_310,
+            ) {
+                return fail
+            }
+            emitted += 2u32
+        }
+    }
+
+    Ppu0025E418EmitResult {
+        ok: true,
+        special_range: special_range,
+        constants_emitted: emitted,
+    }
+}

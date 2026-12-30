@@ -1,0 +1,1002 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, layout, OOB-safety and zero-allocation tests for
+// ppu_0025e418_blood.blood.
+// ============================================================================
+
+priv const P25_VM_SIZE: u64 = 0x18000u64
+
+priv const P25_ITEM_EA: u32 = 0x2000u32
+priv const P25_ITEM_PKT_EA: u32 = 0x3000u32
+priv const P25_RECT_EA: u32 = 0x2800u32
+priv const P25_POOL_OBJ_EA: u32 = 0x4000u32
+priv const P25_RENDER_MGR_EA: u32 = 0x5000u32
+priv const P25_SRC_EA: u32 = 0x7000u32
+priv const P25_SRC_DATA_EA: u32 = 0x7020u32
+priv const P25_SINK_EA: u32 = 0x8000u32
+priv const P25_SINK_PTR_START: u32 = 0x8100u32
+priv const P25_SINK_LIMIT: u32 = 0x10000u32
+priv const P25_TOC_EA: u32 = 0x14000u32
+priv const P25_G30_EA: u32 = 0xC000u32
+priv const P25_POOL_BASE: u32 = 0x100000u32
+priv const P25_SRC_DATA_OFF: u16 = 0x20u16
+
+@budget(max_heap_allocs: 0)
+priv fn p25_zero_alloc_emit_const(
+    mut vm: [u8],
+    sink_ea: u32,
+    id: u32,
+    vec: simd<f32, 4>,
+) -> bool {
+    native_ppu_0025E418_emit_const_packet(mut vm, sink_ea, id, vec)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn p25_zero_alloc_copy(
+    mut vm: [u8],
+    sink_ea: u32,
+    src_ea: u32,
+) -> bool {
+    native_ppu_0025E418_copy_program_packet(mut vm, sink_ea, src_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn p25_zero_alloc_patch(mut vm: [u8], item_ea: u32) -> bool {
+    native_ppu_0025E418_patch_packet_header(mut vm, item_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn p25_zero_alloc_exercise(
+    mut vm: [u8],
+    item_ea: u32,
+    toc_ea: u32,
+    rect_ea: u32,
+    src_ea: u32,
+    sink_ea: u32,
+) -> u32 {
+    let result = native_ppu_0025E418_emit_item(
+        mut vm,
+        item_ea,
+        toc_ea,
+        rect_ea,
+        src_ea,
+    )
+    let tag = native_ppu_0025E418_header_tag(3u32)
+    let rect = std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 1.0f32])
+    let vectors = native_ppu_0025E418_build_constant_vectors(
+        rect,
+        2.0f32,
+        4.0f32,
+        10.0f32,
+    )
+    let ok_const = native_ppu_0025E418_emit_const_packet(
+        mut vm,
+        sink_ea,
+        0x77u32,
+        vectors.v_308,
+    )
+    let ok_copy = native_ppu_0025E418_copy_program_packet(
+        mut vm,
+        sink_ea,
+        src_ea,
+    )
+    let ok_patch = native_ppu_0025E418_patch_packet_header(mut vm, item_ea)
+    (if result.ok { 1u32 } else { 0u32 })
+        + result.constants_emitted
+        + (tag >> 24u32)
+        + (if ok_const { 1u32 } else { 0u32 })
+        + (if ok_copy { 1u32 } else { 0u32 })
+        + (if ok_patch { 1u32 } else { 0u32 })
+}
+
+@inline
+@overflow(wrap)
+priv fn p25_put_be16(mut vm: [u8], ea: u32, value: u16) {
+    std.bytes.store_u16_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn p25_put_be32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn p25_get_be16(vm: [u8], ea: u32) -> u16 {
+    std.bytes.load_u16_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn p25_get_be32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn p25_put_f32(mut vm: [u8], ea: u32, value: f32) {
+    p25_put_be32(mut vm, ea, std.f32.to_bits(value))
+}
+
+@overflow(wrap)
+priv fn p25_fill(mut vm: [u8], value: u8) {
+    let fill16 = std.simd.u8x16.splat(value)
+    let off: u64 = 0u64
+    while off + 64u64 <= vm.len() {
+        std.simd.u8x16.store(fill16, mut vm, off)
+        std.simd.u8x16.store(fill16, mut vm, off + 16u64)
+        std.simd.u8x16.store(fill16, mut vm, off + 32u64)
+        std.simd.u8x16.store(fill16, mut vm, off + 48u64)
+        off += 64u64
+    }
+    while off < vm.len() {
+        vm[off] = value
+        off += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn p25_same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn p25_setup_vm(mut vm: [u8], n16: u16) {
+    // Renderer TOC/global chain.
+    p25_put_be32(
+        mut vm,
+        P25_TOC_EA.wrapping_add(PPU0025E418_TOC_RENDER_GLOBAL),
+        P25_G30_EA,
+    )
+    p25_put_be32(
+        mut vm,
+        P25_G30_EA.wrapping_add(PPU0025E418_GLOBAL_POOL_OBJ),
+        P25_POOL_OBJ_EA,
+    )
+    p25_put_be32(
+        mut vm,
+        P25_POOL_OBJ_EA.wrapping_add(PPU0025E418_POOL_OBJ_BASE),
+        P25_POOL_BASE,
+    )
+    p25_put_be32(
+        mut vm,
+        P25_G30_EA.wrapping_add(PPU0025E418_GLOBAL_RENDER_MGR),
+        P25_RENDER_MGR_EA,
+    )
+    p25_put_be32(mut vm, P25_RENDER_MGR_EA, P25_SINK_EA)
+    p25_put_be32(mut vm, P25_SINK_EA + 4u32, P25_SINK_LIMIT)
+    p25_put_be32(mut vm, P25_SINK_EA + 8u32, P25_SINK_PTR_START)
+
+    // Renderer constants.
+    p25_put_f32(
+        mut vm,
+        P25_G30_EA.wrapping_add(PPU0025E418_GLOBAL_CONST_X),
+        2.0f32,
+    )
+    p25_put_f32(
+        mut vm,
+        P25_G30_EA.wrapping_add(PPU0025E418_GLOBAL_CONST_Y),
+        4.0f32,
+    )
+    p25_put_f32(
+        mut vm,
+        P25_G30_EA.wrapping_add(PPU0025E418_GLOBAL_CONST_BIAS),
+        10.0f32,
+    )
+
+    // func_00196ED0 rect output: (0, 0, 1, 1).
+    p25_put_f32(mut vm, P25_RECT_EA, 0.0f32)
+    p25_put_f32(mut vm, P25_RECT_EA + 4u32, 0.0f32)
+    p25_put_f32(mut vm, P25_RECT_EA + 8u32, 1.0f32)
+    p25_put_f32(mut vm, P25_RECT_EA + 12u32, 1.0f32)
+
+    // Item fields.
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x14u32, 0x1234u32)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x1Cu32, P25_ITEM_PKT_EA)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x24u32, 0x100u32)
+    vm[(P25_ITEM_EA + 0x28u32).to_u64()] = 0xA5u8
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x40u32, 1u32)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x44u32, 2u32)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x308u32, 0x10u32)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x30Cu32, 0x11u32)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x310u32, 0x12u32)
+    p25_put_be32(mut vm, P25_ITEM_PKT_EA + 8u32, 0xA5A5A5A5u32)
+
+    // Transform-program source packet.
+    p25_put_be16(mut vm, P25_SRC_EA, n16)
+    p25_put_be16(mut vm, P25_SRC_EA + 2u32, 0x1234u16)
+    p25_put_be16(mut vm, P25_SRC_EA + 0x12u32, P25_SRC_DATA_OFF)
+    let k: u32 = 0u32
+    while k < 0x400u32 {
+        vm[(P25_SRC_DATA_EA + k).to_u64()] =
+            ((k * 7u32 + 0x33u32) & 0xFFu32).to_u8()
+        k += 1u32
+    }
+}
+
+@overflow(wrap)
+priv fn p25_setup_sink_only(
+    mut vm: [u8],
+    sink_ea: u32,
+    limit: u32,
+    ptr: u32,
+) {
+    p25_put_be32(mut vm, sink_ea + 4u32, limit)
+    p25_put_be32(mut vm, sink_ea + 8u32, ptr)
+}
+
+@overflow(wrap)
+priv fn p25_setup_copy_source(
+    mut vm: [u8],
+    src_ea: u32,
+    n16: u16,
+    load_hdr: u16,
+    data_off: u16,
+) {
+    p25_put_be16(mut vm, src_ea, n16)
+    p25_put_be16(mut vm, src_ea + 2u32, load_hdr)
+    p25_put_be16(mut vm, src_ea + 0x12u32, data_off)
+    let data_ea = src_ea + data_off.to_u32()
+    let want = n16.to_u64() * 16u64
+    if data_ea.to_u64() < vm.len() {
+        let avail = vm.len() - data_ea.to_u64()
+        let count = if avail < want { avail } else { want }
+        let k: u64 = 0u64
+        while k < count {
+            vm[data_ea.to_u64() + k] =
+                ((k.to_u32() * 13u32 + 0x5Au32) & 0xFFu32).to_u8()
+            k += 1u64
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Header tag and packet header patch.
+// ----------------------------------------------------------------------------
+
+test "ppu_0025e418 header tag matches signed clamp and low-byte branches" {
+    assert native_ppu_0025E418_header_tag(0u32) == 0x00000000u32
+    assert native_ppu_0025E418_header_tag(1u32) == 0x01000000u32
+    assert native_ppu_0025E418_header_tag(0x2Fu32) == 0x2F000000u32
+    assert native_ppu_0025E418_header_tag(0x30u32) == 0x30000000u32
+    assert native_ppu_0025E418_header_tag(0x100u32) == 0x30000000u32
+    assert native_ppu_0025E418_header_tag(0xFFFFFFFFu32) == 0xFF000000u32
+    assert native_ppu_0025E418_header_tag(0xFFFFFFD0u32) == 0xD0000000u32
+    assert native_ppu_0025E418_header_tag(0x80000000u32) == 0x00000000u32
+
+    let backing = std.bytes.Bytes.zeroed(P25_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P25_VM_SIZE)
+    p25_fill(mut vm, 0x5Au8)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x1Cu32, P25_ITEM_PKT_EA)
+    p25_put_be32(mut vm, P25_ITEM_PKT_EA + 8u32, 0xA5A5A5A5u32)
+
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x40u32, 0u32)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x44u32, 0u32)
+    assert p25_zero_alloc_patch(mut vm, P25_ITEM_EA)
+    assert p25_get_be32(vm, P25_ITEM_PKT_EA + 8u32) == 0x00A5A5A5u32
+
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x40u32, 0x2Fu32)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x44u32, 0u32)
+    assert p25_zero_alloc_patch(mut vm, P25_ITEM_EA)
+    assert p25_get_be32(vm, P25_ITEM_PKT_EA + 8u32) == 0x2FA5A5A5u32
+
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x40u32, 0x30u32)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x44u32, 0u32)
+    assert p25_zero_alloc_patch(mut vm, P25_ITEM_EA)
+    assert p25_get_be32(vm, P25_ITEM_PKT_EA + 8u32) == 0x30A5A5A5u32
+
+    // Wrapping sum: 0xFFFFFFFF + 2 = 1.
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x40u32, 0xFFFFFFFFu32)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x44u32, 2u32)
+    assert p25_zero_alloc_patch(mut vm, P25_ITEM_EA)
+    assert p25_get_be32(vm, P25_ITEM_PKT_EA + 8u32) == 0x01A5A5A5u32
+
+    // Signed negative sum uses low byte, not the 0x30 clamp.
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x40u32, 0xFFFFFFD0u32)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x44u32, 0u32)
+    assert p25_zero_alloc_patch(mut vm, P25_ITEM_EA)
+    assert p25_get_be32(vm, P25_ITEM_PKT_EA + 8u32) == 0xD0A5A5A5u32
+
+    // OOB item or packet pointer fails without modifying memory.
+    let backup = std.bytes.Bytes.zeroed(P25_VM_SIZE)
+    let backup_slice = backup.slice_mut(0u64, P25_VM_SIZE)
+    let _ = std.slice.copy_bytes(mut backup_slice, vm)
+    assert !p25_zero_alloc_patch(mut vm, 0x17FFCu32)
+    assert p25_same_bytes(vm, backup_slice)
+
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x1Cu32, 0x17FFCu32)
+    let _ = std.slice.copy_bytes(mut backup_slice, vm)
+    assert !p25_zero_alloc_patch(mut vm, P25_ITEM_EA)
+    assert p25_same_bytes(vm, backup_slice)
+}
+
+// ----------------------------------------------------------------------------
+// Constant-vector math.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn p25_vec_bits(v: simd<f32, 4>) -> (u32, u32, u32, u32) {
+    let a = std.simd.f32x4.to_array(v)
+    (
+        std.f32.to_bits(a[0]),
+        std.f32.to_bits(a[1]),
+        std.f32.to_bits(a[2]),
+        std.f32.to_bits(a[3]),
+    )
+}
+
+test "ppu_0025e418 constant vectors exact bits and fused multiply-add" {
+    let rect = std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 1.0f32])
+    let v = native_ppu_0025E418_build_constant_vectors(
+        rect,
+        2.0f32,
+        4.0f32,
+        10.0f32,
+    )
+    assert p25_vec_bits(v.v_308) == (0x40000000u32, 0x40800000u32, 0x40000000u32, 0x41600000u32)
+    assert p25_vec_bits(v.v_30c) == (0x40000000u32, 0x40800000u32, 0x40000000u32, 0x40000000u32)
+    assert p25_vec_bits(v.v_310) == (0x40000000u32, 0x41600000u32, 0x40000000u32, 0x40000000u32)
+
+    let rect2 = std.simd.f32x4.from_array([-1.5f32, 2.25f32, 3.75f32, -0.5f32])
+    let v2 = native_ppu_0025E418_build_constant_vectors(
+        rect2,
+        0.1f32,
+        0.3f32,
+        0.5f32,
+    )
+    assert p25_vec_bits(v2.v_308) == (0x3F066667u32, 0xBF533334u32, 0x3E666667u32, 0x3F833333u32)
+    assert p25_vec_bits(v2.v_30c) == (0x3F066667u32, 0xBF533334u32, 0x3DCCCCCDu32, 0x3DCCCCCDu32)
+    assert p25_vec_bits(v2.v_310) == (0x3E666667u32, 0x3F833333u32, 0x3DCCCCCDu32, 0x3DCCCCCDu32)
+
+    // Fused vs separate multiply-add differs by one ulp here:
+    //   fma(5.245601654052734, -9.957879066467285, -1.0922560691833496)
+    //   = 0xC2554F2E, while round(round(a*b)+c) would be 0xC2554F2D.
+    let rect_fma = std.simd.f32x4.from_array([
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        std.f32.from_bits(0x40A7DBF8u32),
+    ])
+    let vf = native_ppu_0025E418_build_constant_vectors(
+        rect_fma,
+        1.0f32,
+        std.f32.from_bits(0xC11F5379u32),
+        std.f32.from_bits(0xBF8BCF0Cu32),
+    )
+    assert p25_vec_bits(vf.v_308) == (0x3F800000u32, 0xC250F0B5u32, 0x3F800000u32, 0xC2554F2Eu32)
+    assert p25_vec_bits(vf.v_30c) == (0x3F800000u32, 0xC250F0B5u32, 0x3F800000u32, 0x3F800000u32)
+    assert p25_vec_bits(vf.v_310) == (0x3F800000u32, 0xC2554F2Eu32, 0x3F800000u32, 0x3F800000u32)
+
+    // NaN input propagates as NaN through the single-precision helpers.
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let rect_nan = std.simd.f32x4.from_array([nan, 0.0f32, 1.0f32, 1.0f32])
+    let vn = native_ppu_0025E418_build_constant_vectors(
+        rect_nan,
+        1.0f32,
+        1.0f32,
+        1.0f32,
+    )
+    let na = std.simd.f32x4.to_array(vn.v_308)
+    assert std.f32.is_nan(na[0])
+}
+
+// ----------------------------------------------------------------------------
+// func_0041AD20 constant packet emitter.
+// ----------------------------------------------------------------------------
+
+test "ppu_0025e418 emit_const_packet big-endian layout and exact bounds" {
+    let vm: [u8; 0x200] = [0u8; 0x200]
+    p25_fill(mut vm, 0xA5u8)
+    let sink_ea: u32 = 0x40u32
+    p25_setup_sink_only(mut vm, sink_ea, 0x100u32, 0x80u32)
+    let vec = std.simd.f32x4.from_array([1.5f32, -2.25f32, 0.0f32, 3.125f32])
+    assert p25_zero_alloc_emit_const(mut vm, sink_ea, 0x12345678u32, vec)
+
+    // Big-endian 24-byte packet: header, id, four float bit patterns.
+    assert p25_get_be32(vm, 0x80u32) == 0x00141EFCu32
+    assert p25_get_be32(vm, 0x84u32) == 0x12345678u32
+    assert p25_get_be32(vm, 0x88u32) == 0x3FC00000u32
+    assert p25_get_be32(vm, 0x8Cu32) == 0xC0100000u32
+    assert p25_get_be32(vm, 0x90u32) == 0x00000000u32
+    assert p25_get_be32(vm, 0x94u32) == 0x40480000u32
+    assert p25_get_be32(vm, sink_ea + 4u32) == 0x100u32
+    assert p25_get_be32(vm, sink_ea + 8u32) == 0x98u32
+    assert vm[0x7Fu64] == 0xA5u8
+    assert vm[0x98u64] == 0xA5u8
+
+    // Exact limit boundary: ptr + 0x18 == limit succeeds.
+    p25_fill(mut vm, 0x5Au8)
+    p25_setup_sink_only(mut vm, sink_ea, 0x98u32, 0x80u32)
+    assert p25_zero_alloc_emit_const(mut vm, sink_ea, 0x00000001u32, vec)
+    assert p25_get_be32(vm, sink_ea + 8u32) == 0x98u32
+
+    // One byte short: fails atomically, no bytes or pointer change.
+    p25_fill(mut vm, 0x5Au8)
+    p25_setup_sink_only(mut vm, sink_ea, 0x97u32, 0x80u32)
+    let backup: [u8; 0x200] = [0u8; 0x200]
+    let _ = std.slice.copy_bytes(mut backup, vm)
+    assert !p25_zero_alloc_emit_const(mut vm, sink_ea, 0x00000001u32, vec)
+    assert p25_same_bytes(vm, backup)
+
+    // Destination exactly reaches vm end succeeds; one byte past fails.
+    p25_fill(mut vm, 0x5Au8)
+    p25_setup_sink_only(mut vm, sink_ea, 0x200u32, 0x1E8u32)
+    assert p25_zero_alloc_emit_const(mut vm, sink_ea, 0x99u32, vec)
+    assert p25_get_be32(vm, 0x1FCu32) == 0x40480000u32
+
+    p25_fill(mut vm, 0x5Au8)
+    p25_setup_sink_only(mut vm, sink_ea, 0x200u32, 0x1E9u32)
+    let _ = std.slice.copy_bytes(mut backup, vm)
+    assert !p25_zero_alloc_emit_const(mut vm, sink_ea, 0x99u32, vec)
+    assert p25_same_bytes(vm, backup)
+
+    // Sink struct itself OOB fails without touching memory.
+    p25_fill(mut vm, 0x5Au8)
+    let _ = std.slice.copy_bytes(mut backup, vm)
+    assert !p25_zero_alloc_emit_const(mut vm, 0x1F8u32, 1u32, vec)
+    assert p25_same_bytes(vm, backup)
+
+    // Wrapping/huge ptr with huge limit fails cleanly.
+    p25_setup_sink_only(mut vm, sink_ea, 0xFFFFFFFFu32, 0xFFFFFFF0u32)
+    let _ = std.slice.copy_bytes(mut backup, vm)
+    assert !p25_zero_alloc_emit_const(mut vm, sink_ea, 1u32, vec)
+    assert p25_same_bytes(vm, backup)
+}
+
+// ----------------------------------------------------------------------------
+// func_0041AA70 program packet copier.
+// ----------------------------------------------------------------------------
+
+test "ppu_0025e418 copy_program_packet block layouts and raw bytes" {
+    let n16s: [u16; 8] = [
+        0u16, 1u16, 7u16, 8u16, 9u16, 15u16, 16u16, 17u16,
+    ]
+    let vm: [u8; 0x1000] = [0u8; 0x1000]
+    let sink_ea: u32 = 0x40u32
+    let ptr0: u32 = 0x500u32
+    let src_ea: u32 = 0x100u32
+    let data_off: u16 = 0x20u16
+    let data_ea = src_ea + data_off.to_u32()
+
+    for ni in 0u64..8u64 {
+        let n16 = n16s[ni]
+        p25_fill(mut vm, 0xA5u8)
+        p25_setup_copy_source(mut vm, src_ea, n16, 0x4321u16, data_off)
+        p25_setup_sink_only(mut vm, sink_ea, 0xC00u32, ptr0)
+        assert p25_zero_alloc_copy(mut vm, sink_ea, src_ea)
+
+        let full = n16.to_u32() >> 3u32
+        let tail = n16.to_u32() & 7u32
+        assert p25_get_be32(vm, ptr0) == 0x00041E9Cu32
+        assert p25_get_be32(vm, ptr0 + 4u32) == 0x00004321u32
+
+        let s = data_ea
+        let d = ptr0 + 8u32
+        let bi: u32 = 0u32
+        while bi < full {
+            assert p25_get_be32(vm, d) == 0x00800B80u32
+            let k: u32 = 0u32
+            while k < 0x80u32 {
+                assert vm[(d + 4u32 + k).to_u64()] == vm[(s + k).to_u64()]
+                k += 1u32
+            }
+            d += 0x84u32
+            s += 0x80u32
+            bi += 1u32
+        }
+        if tail != 0u32 {
+            assert p25_get_be32(vm, d) == ((tail << 20u32) | 0x00000B80u32)
+            d += 4u32
+            let tail_bytes = tail * 16u32
+            let k: u32 = 0u32
+            while k < tail_bytes {
+                assert vm[(d + k).to_u64()] == vm[(s + k).to_u64()]
+                k += 1u32
+            }
+            d += tail_bytes
+        }
+        assert p25_get_be32(vm, sink_ea + 8u32) == d
+        // Reserved end includes the +4 tail-header reservation even when tail=0.
+        let reserved_end = ptr0 + 0xCu32
+            + full * 0x84u32
+            + tail * 0x10u32
+        if tail == 0u32 {
+            assert d == reserved_end - 4u32
+        } else {
+            assert d == reserved_end
+        }
+        // Sentinel immediately outside the actual packet is untouched.
+        if d < 0x1000u32 {
+            assert vm[d.to_u64()] == 0xA5u8
+        }
+    }
+
+    // Exact reserved-end limit boundary for n16=0 and n16=8.
+    p25_fill(mut vm, 0x5Au8)
+    p25_setup_copy_source(mut vm, src_ea, 0u16, 0x1111u16, data_off)
+    p25_setup_sink_only(mut vm, sink_ea, ptr0 + 0xBu32, ptr0)
+    let backup: [u8; 0x1000] = [0u8; 0x1000]
+    let _ = std.slice.copy_bytes(mut backup, vm)
+    assert !p25_zero_alloc_copy(mut vm, sink_ea, src_ea)
+    assert p25_same_bytes(vm, backup)
+
+    p25_setup_sink_only(mut vm, sink_ea, ptr0 + 0xCu32, ptr0)
+    assert p25_zero_alloc_copy(mut vm, sink_ea, src_ea)
+    assert p25_get_be32(vm, sink_ea + 8u32) == ptr0 + 8u32
+
+    p25_fill(mut vm, 0x5Au8)
+    p25_setup_copy_source(mut vm, src_ea, 8u16, 0x2222u16, data_off)
+    p25_setup_sink_only(mut vm, sink_ea, ptr0 + 0x8Fu32, ptr0)
+    let _ = std.slice.copy_bytes(mut backup, vm)
+    assert !p25_zero_alloc_copy(mut vm, sink_ea, src_ea)
+    assert p25_same_bytes(vm, backup)
+
+    p25_setup_sink_only(mut vm, sink_ea, ptr0 + 0x90u32, ptr0)
+    assert p25_zero_alloc_copy(mut vm, sink_ea, src_ea)
+    assert p25_get_be32(vm, sink_ea + 8u32) == ptr0 + 0x8Cu32
+}
+
+test "ppu_0025e418 copy_program_packet OOB and limit failures are atomic" {
+    let vm: [u8; 0x1000] = [0u8; 0x1000]
+    let backup: [u8; 0x1000] = [0u8; 0x1000]
+    let sink_ea: u32 = 0x40u32
+    let ptr0: u32 = 0x500u32
+    let src_ea: u32 = 0x100u32
+
+    // Source header OOB.
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_sink_only(mut vm, sink_ea, 0xC00u32, ptr0)
+    let _ = std.slice.copy_bytes(mut backup, vm)
+    assert !p25_zero_alloc_copy(mut vm, sink_ea, 0xFF0u32)
+    assert p25_same_bytes(vm, backup)
+
+    // Source data OOB (header valid, data range exceeds vm).
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_copy_source(mut vm, src_ea, 8u16, 0x1234u16, 0xFC0u16)
+    p25_setup_sink_only(mut vm, sink_ea, 0xC00u32, ptr0)
+    let _ = std.slice.copy_bytes(mut backup, vm)
+    assert !p25_zero_alloc_copy(mut vm, sink_ea, src_ea)
+    assert p25_same_bytes(vm, backup)
+
+    // Destination exceeds vm even though limit is large.
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_copy_source(mut vm, src_ea, 8u16, 0x1234u16, 0x20u16)
+    p25_setup_sink_only(mut vm, sink_ea, 0x2000u32, 0xFF0u32)
+    let _ = std.slice.copy_bytes(mut backup, vm)
+    assert !p25_zero_alloc_copy(mut vm, sink_ea, src_ea)
+    assert p25_same_bytes(vm, backup)
+
+    // Sink struct OOB.
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_copy_source(mut vm, src_ea, 0u16, 0x1234u16, 0x20u16)
+    let _ = std.slice.copy_bytes(mut backup, vm)
+    assert !p25_zero_alloc_copy(mut vm, 0xFFCu32, src_ea)
+    assert p25_same_bytes(vm, backup)
+
+    // Limit too small for reserved end.
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_copy_source(mut vm, src_ea, 7u16, 0x1234u16, 0x20u16)
+    p25_setup_sink_only(mut vm, sink_ea, ptr0 + 0x7Bu32, ptr0)
+    let _ = std.slice.copy_bytes(mut backup, vm)
+    assert !p25_zero_alloc_copy(mut vm, sink_ea, src_ea)
+    assert p25_same_bytes(vm, backup)
+}
+
+// ----------------------------------------------------------------------------
+// Full func_0025E418 emit_item kernel.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn p25_expect_const_packet(
+    vm: [u8],
+    ea: u32,
+    id: u32,
+    b0: u32,
+    b1: u32,
+    b2: u32,
+    b3: u32,
+) {
+    assert p25_get_be32(vm, ea) == 0x00141EFCu32
+    assert p25_get_be32(vm, ea + 4u32) == id
+    assert p25_get_be32(vm, ea + 8u32) == b0
+    assert p25_get_be32(vm, ea + 12u32) == b1
+    assert p25_get_be32(vm, ea + 16u32) == b2
+    assert p25_get_be32(vm, ea + 20u32) == b3
+}
+
+test "ppu_0025e418 emit_item emits copied packet and three constants in order" {
+    let backing = std.bytes.Bytes.zeroed(P25_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P25_VM_SIZE)
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_vm(mut vm, 9u16)
+
+    let result = native_ppu_0025E418_emit_item(
+        mut vm,
+        P25_ITEM_EA,
+        P25_TOC_EA,
+        P25_RECT_EA,
+        P25_SRC_EA,
+    )
+    assert result.ok
+    assert !result.special_range
+    assert result.constants_emitted == 3u32
+
+    // Copied transform program packet: header + load id + full block + tail.
+    let p = P25_SINK_PTR_START
+    assert p25_get_be32(vm, p) == 0x00041E9Cu32
+    assert p25_get_be32(vm, p + 4u32) == 0x00001234u32
+    assert p25_get_be32(vm, p + 8u32) == 0x00800B80u32
+    let k: u32 = 0u32
+    while k < 0x80u32 {
+        assert vm[(p + 12u32 + k).to_u64()] == vm[(P25_SRC_DATA_EA + k).to_u64()]
+        k += 1u32
+    }
+    let tail_hdr_ea = p + 8u32 + 0x84u32
+    assert p25_get_be32(vm, tail_hdr_ea) == 0x00100B80u32
+    let tail_data_ea = tail_hdr_ea + 4u32
+    let k2: u32 = 0u32
+    while k2 < 0x10u32 {
+        assert vm[(tail_data_ea + k2).to_u64()] == vm[(P25_SRC_DATA_EA + 0x80u32 + k2).to_u64()]
+        k2 += 1u32
+    }
+    let const_base = tail_data_ea + 0x10u32
+    assert const_base == P25_SINK_PTR_START + 0xA0u32
+
+    // v308 / v30c / v310 from rect (0,0,1,1), sx=2, sy=4, bias=10.
+    p25_expect_const_packet(
+        vm,
+        const_base,
+        0x10u32,
+        0x40000000u32,
+        0x40800000u32,
+        0x40000000u32,
+        0x41600000u32,
+    )
+    p25_expect_const_packet(
+        vm,
+        const_base + 0x18u32,
+        0x11u32,
+        0x40000000u32,
+        0x40800000u32,
+        0x40000000u32,
+        0x40000000u32,
+    )
+    p25_expect_const_packet(
+        vm,
+        const_base + 0x30u32,
+        0x12u32,
+        0x40000000u32,
+        0x41600000u32,
+        0x40000000u32,
+        0x40000000u32,
+    )
+    assert p25_get_be32(vm, P25_SINK_EA + 8u32) == const_base + 0x48u32
+    assert p25_get_be32(vm, P25_ITEM_PKT_EA + 8u32) == 0x03A5A5A5u32
+    assert vm[(P25_ITEM_EA + 0x28u32).to_u64()] == 0u8
+    assert vm[(const_base + 0x48u32).to_u64()] == 0xA5u8
+}
+
+test "ppu_0025e418 emit_item constant id gating branches" {
+    let backing = std.bytes.Bytes.zeroed(P25_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P25_VM_SIZE)
+
+    // 0x308 negative: skip first, still emit 0x30C + 0x310.
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_vm(mut vm, 9u16)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x308u32, 0xFFFFFFFFu32)
+    let r1 = native_ppu_0025E418_emit_item(
+        mut vm,
+        P25_ITEM_EA,
+        P25_TOC_EA,
+        P25_RECT_EA,
+        P25_SRC_EA,
+    )
+    assert r1.ok
+    assert r1.constants_emitted == 2u32
+    let base = P25_SINK_PTR_START + 0xA0u32
+    p25_expect_const_packet(
+        vm,
+        base,
+        0x11u32,
+        0x40000000u32,
+        0x40800000u32,
+        0x40000000u32,
+        0x40000000u32,
+    )
+    p25_expect_const_packet(
+        vm,
+        base + 0x18u32,
+        0x12u32,
+        0x40000000u32,
+        0x41600000u32,
+        0x40000000u32,
+        0x40000000u32,
+    )
+
+    // 0x30C negative: skip both 0x30C and 0x310 even though 0x310 is valid.
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_vm(mut vm, 9u16)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x30Cu32, 0x80000000u32)
+    let r2 = native_ppu_0025E418_emit_item(
+        mut vm,
+        P25_ITEM_EA,
+        P25_TOC_EA,
+        P25_RECT_EA,
+        P25_SRC_EA,
+    )
+    assert r2.ok
+    assert r2.constants_emitted == 1u32
+    p25_expect_const_packet(
+        vm,
+        base,
+        0x10u32,
+        0x40000000u32,
+        0x40800000u32,
+        0x40000000u32,
+        0x41600000u32,
+    )
+    assert p25_get_be32(vm, P25_SINK_EA + 8u32) == base + 0x18u32
+
+    // All negative: no constants, and rect_ea is not read at all.
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_vm(mut vm, 9u16)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x308u32, 0xFFFFFFFFu32)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x30Cu32, 0xFFFFFFFFu32)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x310u32, 0x12u32)
+    let r3 = native_ppu_0025E418_emit_item(
+        mut vm,
+        P25_ITEM_EA,
+        P25_TOC_EA,
+        0xFFFFFFFFu32,
+        P25_SRC_EA,
+    )
+    assert r3.ok
+    assert r3.constants_emitted == 0u32
+    assert p25_get_be32(vm, P25_SINK_EA + 8u32) == base
+
+    // 0x310 is not range-gated: a negative 0x310 is emitted raw when 0x30C >= 0.
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_vm(mut vm, 9u16)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x308u32, 0x80000000u32)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x30Cu32, 0x7FFFFFFFu32)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x310u32, 0xFFFFFFFFu32)
+    let r4 = native_ppu_0025E418_emit_item(
+        mut vm,
+        P25_ITEM_EA,
+        P25_TOC_EA,
+        P25_RECT_EA,
+        P25_SRC_EA,
+    )
+    assert r4.ok
+    assert r4.constants_emitted == 2u32
+    p25_expect_const_packet(
+        vm,
+        base,
+        0x7FFFFFFFu32,
+        0x40000000u32,
+        0x40800000u32,
+        0x40000000u32,
+        0x40000000u32,
+    )
+    p25_expect_const_packet(
+        vm,
+        base + 0x18u32,
+        0xFFFFFFFFu32,
+        0x40000000u32,
+        0x41600000u32,
+        0x40000000u32,
+        0x40000000u32,
+    )
+}
+
+test "ppu_0025e418 emit_item pool range branch and atomic OOB failures" {
+    let backing = std.bytes.Bytes.zeroed(P25_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P25_VM_SIZE)
+    let backup = std.bytes.Bytes.zeroed(P25_VM_SIZE)
+    let backup_slice = backup.slice_mut(0u64, P25_VM_SIZE)
+
+    // Pool window is [pool_base, pool_base + 0x690000).
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_vm(mut vm, 9u16)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x24u32, P25_POOL_BASE)
+    let rs1 = native_ppu_0025E418_emit_item(
+        mut vm,
+        P25_ITEM_EA,
+        P25_TOC_EA,
+        P25_RECT_EA,
+        P25_SRC_EA,
+    )
+    assert rs1.ok && rs1.special_range
+    assert vm[(P25_ITEM_EA + 0x28u32).to_u64()] == 0u8
+
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x24u32, P25_POOL_BASE - 1u32)
+    let rs2 = native_ppu_0025E418_emit_item(
+        mut vm,
+        P25_ITEM_EA,
+        P25_TOC_EA,
+        P25_RECT_EA,
+        P25_SRC_EA,
+    )
+    assert rs2.ok && !rs2.special_range
+
+    p25_put_be32(
+        mut vm,
+        P25_ITEM_EA + 0x24u32,
+        P25_POOL_BASE + PPU0025E418_POOL_WINDOW_SIZE - 1u32,
+    )
+    let rs3 = native_ppu_0025E418_emit_item(
+        mut vm,
+        P25_ITEM_EA,
+        P25_TOC_EA,
+        P25_RECT_EA,
+        P25_SRC_EA,
+    )
+    assert rs3.ok && rs3.special_range
+
+    p25_put_be32(
+        mut vm,
+        P25_ITEM_EA + 0x24u32,
+        P25_POOL_BASE + PPU0025E418_POOL_WINDOW_SIZE,
+    )
+    let rs4 = native_ppu_0025E418_emit_item(
+        mut vm,
+        P25_ITEM_EA,
+        P25_TOC_EA,
+        P25_RECT_EA,
+        P25_SRC_EA,
+    )
+    assert rs4.ok && !rs4.special_range
+
+    // Failure 1: sink limit has room for copy + only two constants.
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_vm(mut vm, 9u16)
+    p25_put_be32(
+        mut vm,
+        P25_SINK_EA + 4u32,
+        P25_SINK_PTR_START + 0xA0u32 + 0x30u32,
+    )
+    let _ = std.slice.copy_bytes(mut backup_slice, vm)
+    let f1 = native_ppu_0025E418_emit_item(
+        mut vm,
+        P25_ITEM_EA,
+        P25_TOC_EA,
+        P25_RECT_EA,
+        P25_SRC_EA,
+    )
+    assert !f1.ok
+    assert p25_same_bytes(vm, backup_slice)
+
+    // Failure 2: sink limit is one byte short of the copy reserved end.
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_vm(mut vm, 9u16)
+    p25_put_be32(
+        mut vm,
+        P25_SINK_EA + 4u32,
+        P25_SINK_PTR_START + 0x9Fu32,
+    )
+    let _ = std.slice.copy_bytes(mut backup_slice, vm)
+    let f2 = native_ppu_0025E418_emit_item(
+        mut vm,
+        P25_ITEM_EA,
+        P25_TOC_EA,
+        P25_RECT_EA,
+        P25_SRC_EA,
+    )
+    assert !f2.ok
+    assert p25_same_bytes(vm, backup_slice)
+
+    // Failure 3: rect_ea OOB while a constant packet is required.
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_vm(mut vm, 9u16)
+    let _ = std.slice.copy_bytes(mut backup_slice, vm)
+    let f3 = native_ppu_0025E418_emit_item(
+        mut vm,
+        P25_ITEM_EA,
+        P25_TOC_EA,
+        0x17FF8u32,
+        P25_SRC_EA,
+    )
+    assert !f3.ok
+    assert p25_same_bytes(vm, backup_slice)
+
+    // Failure 4: source packet header OOB.
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_vm(mut vm, 9u16)
+    let _ = std.slice.copy_bytes(mut backup_slice, vm)
+    let f4 = native_ppu_0025E418_emit_item(
+        mut vm,
+        P25_ITEM_EA,
+        P25_TOC_EA,
+        P25_RECT_EA,
+        0x17FF8u32,
+    )
+    assert !f4.ok
+    assert p25_same_bytes(vm, backup_slice)
+
+    // Failure 5: item struct OOB.
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_vm(mut vm, 9u16)
+    let _ = std.slice.copy_bytes(mut backup_slice, vm)
+    let f5 = native_ppu_0025E418_emit_item(
+        mut vm,
+        0x17FF0u32,
+        P25_TOC_EA,
+        P25_RECT_EA,
+        P25_SRC_EA,
+    )
+    assert !f5.ok
+    assert p25_same_bytes(vm, backup_slice)
+
+    // Failure 6: TOC render-global pointer OOB.
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_vm(mut vm, 9u16)
+    let _ = std.slice.copy_bytes(mut backup_slice, vm)
+    let f6 = native_ppu_0025E418_emit_item(
+        mut vm,
+        P25_ITEM_EA,
+        0x100u32,
+        P25_RECT_EA,
+        P25_SRC_EA,
+    )
+    assert !f6.ok
+    assert p25_same_bytes(vm, backup_slice)
+
+    // Failure 7: item+0x1C packet pointer OOB.
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_vm(mut vm, 9u16)
+    p25_put_be32(mut vm, P25_ITEM_EA + 0x1Cu32, 0x17FFCu32)
+    let _ = std.slice.copy_bytes(mut backup_slice, vm)
+    let f7 = native_ppu_0025E418_emit_item(
+        mut vm,
+        P25_ITEM_EA,
+        P25_TOC_EA,
+        P25_RECT_EA,
+        P25_SRC_EA,
+    )
+    assert !f7.ok
+    assert p25_same_bytes(vm, backup_slice)
+
+    // Failure 8: command buffer sink struct OOB via renderer manager.
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_vm(mut vm, 9u16)
+    p25_put_be32(mut vm, P25_RENDER_MGR_EA, 0x17FFCu32)
+    let _ = std.slice.copy_bytes(mut backup_slice, vm)
+    let f8 = native_ppu_0025E418_emit_item(
+        mut vm,
+        P25_ITEM_EA,
+        P25_TOC_EA,
+        P25_RECT_EA,
+        P25_SRC_EA,
+    )
+    assert !f8.ok
+    assert p25_same_bytes(vm, backup_slice)
+}
+
+test "ppu_0025e418 kernels run under zero-allocation budget" {
+    let backing = std.bytes.Bytes.zeroed(P25_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P25_VM_SIZE)
+    p25_fill(mut vm, 0xA5u8)
+    p25_setup_vm(mut vm, 9u16)
+
+    let rc = p25_zero_alloc_exercise(
+        mut vm,
+        P25_ITEM_EA,
+        P25_TOC_EA,
+        P25_RECT_EA,
+        P25_SRC_EA,
+        P25_SINK_EA,
+    )
+    assert rc == 10u32
+}

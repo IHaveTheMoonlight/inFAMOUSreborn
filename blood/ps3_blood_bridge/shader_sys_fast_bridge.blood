@@ -1,0 +1,303 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for portable shader IR/text/
+// PSO-cache, SIMD string and PARAM.SFO kernels across ps3_rsx_shaders,
+// ps3_rsx_backend, ps3_core and ps3_hle_system.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_shsys_fast_kernel_addr() and call them directly on the hot path.
+// ============================================================================
+
+extern service ShaderSysFastKernels {
+    @c_symbol("blood_shsys_vp_scan_used_consts_fast")
+    fn vp_scan_used_consts_fast() -> std.ffi.CFn<fn([u32], u32, mut [u32], mut [u32]) -> i32>
+    @c_symbol("blood_shsys_fp_scan_tex_and_consts_fast")
+    fn fp_scan_tex_and_consts_fast() -> std.ffi.CFn<fn([u8], u32, mut [u32]) -> i32>
+    @c_symbol("blood_shsys_shader_liveness_dce_fast")
+    fn shader_liveness_dce_fast() -> std.ffi.CFn<fn([u8], [u8], [u8], [u8], [u8], u32, u64, mut [u8]) -> i32>
+    @c_symbol("blood_shsys_shbuf_append_u32_dec_fast")
+    fn shbuf_append_u32_dec_fast() -> std.ffi.CFn<fn(mut [u8], u32, u32) -> i32>
+    @c_symbol("blood_shsys_shbuf_append_swizzle_fast")
+    fn shbuf_append_swizzle_fast() -> std.ffi.CFn<fn(mut [u8], u32, u32, u32) -> i32>
+    @c_symbol("blood_shsys_shader_pack_bindings_fast")
+    fn shader_pack_bindings_fast() -> std.ffi.CFn<fn(u32, u32, u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_shsys_pso_table_lookup_fast")
+    fn pso_table_lookup_fast() -> std.ffi.CFn<fn([u64], [u32], mut [u32], u32, u64, u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_shsys_pso_table_insert_fast")
+    fn pso_table_insert_fast() -> std.ffi.CFn<fn(mut [u64], mut [u32], mut [u32], u32, u64, u32, u32, u32) -> i32>
+    @c_symbol("blood_shsys_pso_table_evict_stale_fast")
+    fn pso_table_evict_stale_fast() -> std.ffi.CFn<fn(mut [u64], mut [u32], mut [u32], u32, u32, u32) -> i32>
+    @c_symbol("blood_shsys_core_find_byte_simd_fast")
+    fn core_find_byte_simd_fast() -> std.ffi.CFn<fn([u8], u32, u8) -> i32>
+    @c_symbol("blood_shsys_core_ascii_to_lower_simd_fast")
+    fn core_ascii_to_lower_simd_fast() -> std.ffi.CFn<fn([u8], mut [u8], u32) -> i32>
+    @c_symbol("blood_shsys_sfo_find_key_fast")
+    fn sfo_find_key_fast() -> std.ffi.CFn<fn([u8], u32, [u8], u32, mut [u32]) -> i32>
+}
+
+@c_fn("blood_shsys_vp_scan_used_consts_fast", signal_safe: true)
+pub fn shs_br_vp_scan_used_consts_fast(
+    vp_words: [u32],
+    insn_count: u32,
+    mut out_mask16: [u32],
+    mut out_meta: [u32],
+) -> i32 {
+    ps3_rsx_shaders.native_rsx_vp_scan_used_consts(
+        vp_words,
+        insn_count,
+        mut out_mask16,
+        mut out_meta,
+    )
+}
+
+@c_fn("blood_shsys_fp_scan_tex_and_consts_fast", signal_safe: true)
+pub fn shs_br_fp_scan_tex_and_consts_fast(
+    fp_be: [u8],
+    max_bytes: u32,
+    mut out_meta: [u32],
+) -> i32 {
+    ps3_rsx_shaders.native_rsx_fp_scan_tex_and_consts(fp_be, max_bytes, mut out_meta)
+}
+
+@c_fn("blood_shsys_shader_liveness_dce_fast", signal_safe: true)
+pub fn shs_br_shader_liveness_dce_fast(
+    def_reg: [u8],
+    use_a: [u8],
+    use_b: [u8],
+    use_c: [u8],
+    side_fx: [u8],
+    insn_count: u32,
+    live_out_mask: u64,
+    mut out_keep: [u8],
+) -> i32 {
+    ps3_rsx_shaders.native_rsx_shader_liveness_dce(
+        def_reg,
+        use_a,
+        use_b,
+        use_c,
+        side_fx,
+        insn_count,
+        live_out_mask,
+        mut out_keep,
+    )
+}
+
+@c_fn("blood_shsys_shbuf_append_u32_dec_fast", signal_safe: true)
+pub fn shs_br_shbuf_append_u32_dec_fast(
+    mut buf: [u8],
+    cursor: u32,
+    val: u32,
+) -> i32 {
+    ps3_rsx_shaders.native_rsx_shbuf_append_u32_dec(mut buf, cursor, val)
+}
+
+@c_fn("blood_shsys_shbuf_append_swizzle_fast", signal_safe: true)
+pub fn shs_br_shbuf_append_swizzle_fast(
+    mut buf: [u8],
+    cursor: u32,
+    swizzle8: u32,
+    writemask4: u32,
+) -> i32 {
+    ps3_rsx_shaders.native_rsx_shbuf_append_swizzle(
+        mut buf,
+        cursor,
+        swizzle8,
+        writemask4,
+    )
+}
+
+@c_fn("blood_shsys_shader_pack_bindings_fast", signal_safe: true)
+pub fn shs_br_shader_pack_bindings_fast(
+    tex_mask16: u32,
+    vp_const_count: u32,
+    fp_const_count: u32,
+    mrt_mask4: u32,
+    mut out_slots: [u32],
+) -> i32 {
+    ps3_rsx_shaders.native_rsx_shader_pack_bindings(
+        tex_mask16,
+        vp_const_count,
+        fp_const_count,
+        mrt_mask4,
+        mut out_slots,
+    )
+}
+
+@c_fn("blood_shsys_pso_table_lookup_fast", signal_safe: true)
+pub fn shs_br_pso_table_lookup_fast(
+    keys: [u64],
+    vals: [u32],
+    mut stamps: [u32],
+    cap: u32,
+    key: u64,
+    frame_tick: u32,
+    max_probe: u32,
+    mut out_val: [u32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_pso_table_lookup(
+        keys,
+        vals,
+        mut stamps,
+        cap,
+        key,
+        frame_tick,
+        max_probe,
+        mut out_val,
+    )
+}
+
+@c_fn("blood_shsys_pso_table_insert_fast", signal_safe: true)
+pub fn shs_br_pso_table_insert_fast(
+    mut keys: [u64],
+    mut vals: [u32],
+    mut stamps: [u32],
+    cap: u32,
+    key: u64,
+    val: u32,
+    frame_tick: u32,
+    max_probe: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_pso_table_insert(
+        mut keys,
+        mut vals,
+        mut stamps,
+        cap,
+        key,
+        val,
+        frame_tick,
+        max_probe,
+    )
+}
+
+@c_fn("blood_shsys_pso_table_evict_stale_fast", signal_safe: true)
+pub fn shs_br_pso_table_evict_stale_fast(
+    mut keys: [u64],
+    mut vals: [u32],
+    mut stamps: [u32],
+    cap: u32,
+    frame_tick: u32,
+    max_age: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_pso_table_evict_stale(
+        mut keys,
+        mut vals,
+        mut stamps,
+        cap,
+        frame_tick,
+        max_age,
+    )
+}
+
+@c_fn("blood_shsys_core_find_byte_simd_fast", signal_safe: true)
+pub fn shs_br_core_find_byte_simd_fast(data: [u8], len: u32, needle: u8) -> i32 {
+    ps3_core.native_core_find_byte_simd(data, len, needle)
+}
+
+@c_fn("blood_shsys_core_ascii_to_lower_simd_fast", signal_safe: true)
+pub fn shs_br_core_ascii_to_lower_simd_fast(
+    src: [u8],
+    mut dst: [u8],
+    len: u32,
+) -> i32 {
+    ps3_core.native_core_ascii_to_lower_simd(src, mut dst, len)
+}
+
+@c_fn("blood_shsys_sfo_find_key_fast", signal_safe: true)
+pub fn shs_br_sfo_find_key_fast(
+    buf: [u8],
+    len: u32,
+    key: [u8],
+    key_len: u32,
+    mut out_val_span: [u32],
+) -> i32 {
+    ps3_hle_system.native_sys_sfo_find_key(buf, len, key, key_len, mut out_val_span)
+}
+
+@export("blood_shsys_fast_kernel_addr")
+pub fn blood_shsys_fast_kernel_addr(slot: u32) -> u64 needs { ShaderSysFastKernels } {
+    match slot {
+        0u32 => ShaderSysFastKernels.vp_scan_used_consts_fast().raw(),
+        1u32 => ShaderSysFastKernels.fp_scan_tex_and_consts_fast().raw(),
+        2u32 => ShaderSysFastKernels.shader_liveness_dce_fast().raw(),
+        3u32 => ShaderSysFastKernels.shbuf_append_u32_dec_fast().raw(),
+        4u32 => ShaderSysFastKernels.shbuf_append_swizzle_fast().raw(),
+        5u32 => ShaderSysFastKernels.shader_pack_bindings_fast().raw(),
+        6u32 => ShaderSysFastKernels.pso_table_lookup_fast().raw(),
+        7u32 => ShaderSysFastKernels.pso_table_insert_fast().raw(),
+        8u32 => ShaderSysFastKernels.pso_table_evict_stale_fast().raw(),
+        9u32 => ShaderSysFastKernels.core_find_byte_simd_fast().raw(),
+        10u32 => ShaderSysFastKernels.core_ascii_to_lower_simd_fast().raw(),
+        11u32 => ShaderSysFastKernels.sfo_find_key_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_shsys_fast_kernel_count")
+pub fn blood_shsys_fast_kernel_count() -> u32 {
+    12u32
+}
+
+test "shader_sys_fast_bridge kernel count and addr table" {
+    assert blood_shsys_fast_kernel_count() == 12u32
+    provide { ShaderSysFastKernels } {
+        for s in 0u32..12u32 {
+            assert blood_shsys_fast_kernel_addr(s) != 0u64
+        }
+        assert blood_shsys_fast_kernel_addr(12u32) == 0u64
+        assert blood_shsys_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "shader_sys_fast_bridge smoke simd byte find and binding pack" {
+    let data: [u8; 20] = [
+        65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8,
+        73u8, 74u8, 75u8, 76u8, 77u8, 78u8, 79u8, 80u8,
+        81u8, 82u8, 83u8, 90u8,
+    ]
+    assert shs_br_core_find_byte_simd_fast(data, 20u32, 66u8) == 1i32
+    assert shs_br_core_find_byte_simd_fast(data, 20u32, 90u8) == 19i32
+    assert shs_br_core_find_byte_simd_fast(data, 20u32, 33u8) == -2i32
+
+    let slots: [u32; 20] = [0u32; 20]
+    assert shs_br_shader_pack_bindings_fast(0x0005u32, 1u32, 0u32, 0x3u32, mut slots) == 1i32
+    assert slots[0] == 1u32
+    assert slots[1] == 2u32
+    assert slots[2] == 2u32
+    assert slots[3] == 5u32
+    assert slots[4] == 0u32
+    assert slots[5] == 0xFFFFFFFFu32
+    assert slots[6] == 1u32
+    assert slots[7] == 0xFFFFFFFFu32
+}
+
+test "shader_sys_fast_bridge smoke shbuf decimal and sfo find key" {
+    let buf: [u8; 16] = [0u8; 16]
+    assert shs_br_shbuf_append_u32_dec_fast(mut buf, 0u32, 12345u32) == 5i32
+    assert buf[0] == 49u8 && buf[1] == 50u8 && buf[2] == 51u8
+    assert buf[3] == 52u8 && buf[4] == 53u8
+
+    let sfo: [u8; 64] = [
+        0x00u8, 0x50u8, 0x53u8, 0x46u8,
+        0x01u8, 0x01u8, 0x00u8, 0x00u8,
+        0x24u8, 0x00u8, 0x00u8, 0x00u8,
+        0x30u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x04u8, 0x02u8,
+        0x06u8, 0x00u8, 0x00u8, 0x00u8,
+        0x08u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        84u8, 73u8, 84u8, 76u8, 69u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        65u8, 66u8, 67u8, 68u8, 69u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+    ]
+    let key: [u8] = "TITLE"
+    let span: [u32; 3] = [0u32; 3]
+    assert shs_br_sfo_find_key_fast(sfo, 64u32, key, 5u32, mut span) == 1i32
+    assert span[0] == 48u32
+    assert span[1] == 6u32
+    assert span[2] == 0x0204u32
+}

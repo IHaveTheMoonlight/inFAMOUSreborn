@@ -1,0 +1,283 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Native Blood kernels for the hot pure-memory inner loops of SPURS job-chain
+// dispatch (PPU func_00287058, the #1 main-thread hotspot).
+//
+// Every kernel works directly on a flat guest-memory byte slice (`vm`), reads
+// and writes guest 32-bit words in big-endian order, and performs zero heap
+// allocations.  Offsets are guest effective addresses (EA) used as indices
+// into `vm`.
+//
+// Guest layout conventions (all 32-bit words are big-endian):
+//   - A job pointer table is `count` consecutive u32 job EAs.
+//   - A job record has:
+//       +0 : dependency slot index (u32, 0xFFFFFFFF = no dependency)
+//       +4 : packed / dispatch index stamped by these kernels
+//   - `done[]` is a byte array, one byte per job (0 = unfinished, nonzero = done).
+//   - `state[]` is a byte array, one byte per slot:
+//       0 = unvisited, 1 = visiting (on DFS stack), 2 = done/emitted.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 1. Stamp job indices and zero the completion array.
+//
+// For each i in 0..job_count:
+//   - load the big-endian u32 job pointer at `ptrs_ea + i * 4`
+//   - stamp `job_ea + 4` with the big-endian u32 index `i`
+// Then zero `job_count` bytes at `done_ea` using 16-byte SIMD stores.
+//
+// Returns job_count on success, or -1 if an input range or job pointer is out
+// of bounds (the caller must ensure non-overlapping regions).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+pub fn native_spurs_stamp_and_zero_done(
+    mut vm: [u8],
+    ptrs_ea: u32,
+    done_ea: u32,
+    job_count: u32,
+) -> i32 {
+    let n = job_count.to_u64()
+    if n == 0u64 { return 0i32 }
+    if n > 0x7FFFFFFFu64 { return -1i32 }
+
+    let len = vm.len()
+    let ptrs_off = ptrs_ea.to_u64()
+    let done_off = done_ea.to_u64()
+    let ptrs_end = ptrs_off + n * 4u64
+    let done_end = done_off + n
+    if ptrs_end > len || done_end > len { return -1i32 }
+
+    // Stamp each job record's +4 field with its big-endian sequence index.
+    let i: u64 = 0u64
+    while i < n {
+        let job_ea = std.bytes.load_u32_be(vm, ptrs_off + i * 4u64)
+        let stamp_off = job_ea.to_u64() + 4u64
+        if stamp_off + 4u64 > len { return -1i32 }
+        std.bytes.store_u32_be_slice(mut vm, stamp_off, i.to_u32())
+        i += 1u64
+    }
+
+    // Zero the completion array with 64-byte (4x u8x16) unrolled stores.
+    let zero16 = std.simd.u8x16.splat(0u8)
+    let off = done_off
+    while off + 64u64 <= done_end {
+        std.simd.u8x16.store(zero16, mut vm, off)
+        std.simd.u8x16.store(zero16, mut vm, off + 16u64)
+        std.simd.u8x16.store(zero16, mut vm, off + 32u64)
+        std.simd.u8x16.store(zero16, mut vm, off + 48u64)
+        off += 64u64
+    }
+    while off + 16u64 <= done_end {
+        std.simd.u8x16.store(zero16, mut vm, off)
+        off += 16u64
+    }
+    while off < done_end {
+        vm[off] = 0u8
+        off += 1u64
+    }
+
+    job_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. Scan a done[] window with SIMD.
+//
+// Scans `done[start_idx .. job_count]` for unfinished entries (`done[i] == 0`).
+// Returns a packed u64:
+//   low  32 bits = first unfinished index
+//   high 32 bits = last unfinished index + 1
+// If every entry in the window is done (or the window is empty), returns
+// `((job_count as u64) << 32) | (job_count as u64)`.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+pub fn native_spurs_scan_done_window(
+    vm: [u8],
+    done_ea: u32,
+    start_idx: u32,
+    job_count: u32,
+) -> u64 {
+    let n = job_count.to_u64()
+    let all_done = (n << 32u64) | n
+    let done_off = done_ea.to_u64()
+    if done_off + n > vm.len() { return all_done }
+
+    let mut_i = start_idx.to_u64()
+    if mut_i > n { mut_i = n }
+
+    let zero16 = std.simd.u8x16.splat(0u8)
+    let first: u64 = n
+    let end: u64 = n
+    let found: bool = false
+
+    let i = mut_i
+    while i + 16u64 <= n {
+        let v = std.simd.u8x16.load(vm, done_off + i)
+        let mask = std.simd.boolx16.bitmask(v == zero16)
+        if mask != 0u32 {
+            if !found {
+                first = i + std.u32.trailing_zeros(mask).to_u64()
+                found = true
+            }
+            let highest = 31u32 - std.u32.leading_zeros(mask)
+            end = i + highest.to_u64() + 1u64
+        }
+        i += 16u64
+    }
+    while i < n {
+        if vm[done_off + i] == 0u8 {
+            if !found {
+                first = i
+                found = true
+            }
+            end = i + 1u64
+        }
+        i += 1u64
+    }
+
+    if !found { return all_done }
+    ((end & 0xFFFFFFFFu64) << 32u64) | (first & 0xFFFFFFFFu64)
+}
+
+// ----------------------------------------------------------------------------
+// 3. Iterative topological dependency packer.
+//
+// Packs `job_count` jobs from `slot_jobs_ea` into dependency order (parents
+// before children) using an explicit big-endian DFS stack at `stack_ea`.
+//
+// Inputs:
+//   slot_jobs_ea : job_count big-endian u32 job EAs (initial slot order)
+//   state_ea     : job_count bytes of scratch state (cleared then stamped)
+//   ids_ea       : job_count big-endian u32 output slot ids (packed order)
+//   ptrs_ea      : job_count big-endian u32 output job pointers (packed order)
+//   stack_ea     : job_count big-endian u32 scratch DFS stack
+//   job_count    : number of jobs
+//
+// Each job record at `job_ea`:
+//   +0 : dependency slot index (big-endian u32, 0xFFFFFFFF = none)
+//   +4 : stamped packed index (big-endian u32)
+//
+// `slot_jobs_ea` is rewritten in place to the packed job-pointer order and each
+// job's +4 field is stamped with its packed index.  `ids_ea` receives the
+// original slot indices in packed order; `ptrs_ea` receives the packed job
+// pointers.  The output/scratch regions must not alias each other.
+//
+// Returns job_count on success, or -1 on out-of-bounds memory, an invalid
+// dependency index, or a dependency cycle.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+pub fn native_spurs_topo_pack_chain(
+    mut vm: [u8],
+    slot_jobs_ea: u32,
+    state_ea: u32,
+    ids_ea: u32,
+    ptrs_ea: u32,
+    stack_ea: u32,
+    job_count: u32,
+) -> i32 {
+    let n = job_count.to_u64()
+    if n == 0u64 { return 0i32 }
+    if n > 0x7FFFFFFFu64 { return -1i32 }
+
+    let len = vm.len()
+    let slot_off = slot_jobs_ea.to_u64()
+    let state_off = state_ea.to_u64()
+    let ids_off = ids_ea.to_u64()
+    let ptrs_off = ptrs_ea.to_u64()
+    let stack_off = stack_ea.to_u64()
+    let words = n * 4u64
+    if slot_off + words > len
+        || state_off + n > len
+        || ids_off + words > len
+        || ptrs_off + words > len
+        || stack_off + words > len {
+        return -1i32
+    }
+
+    // Clear state[] and copy the original slot pointer table into ptrs_ea so
+    // slot_jobs_ea can be rewritten in place without clobbering unread inputs.
+    let i: u64 = 0u64
+    while i < n {
+        vm[state_off + i] = 0u8
+        let p = std.bytes.load_u32_be(vm, slot_off + i * 4u64)
+        std.bytes.store_u32_be_slice(mut vm, ptrs_off + i * 4u64, p)
+        i += 1u64
+    }
+
+    let packed: u64 = 0u64
+    let root: u64 = 0u64
+    while root < n {
+        if vm[state_off + root] == 0u8 {
+            // Push root as visiting.
+            vm[state_off + root] = 1u8
+            std.bytes.store_u32_be_slice(mut vm, stack_off, root.to_u32())
+            let sp: u64 = 1u64
+
+            while sp > 0u64 {
+                let top_off = stack_off + (sp - 1u64) * 4u64
+                let s = std.bytes.load_u32_be(vm, top_off).to_u64()
+                let s_byte = vm[state_off + s]
+
+                if s_byte == 2u8 {
+                    sp -= 1u64
+                    continue
+                }
+
+                // Look up the job record for slot s from the saved input table.
+                let job_ea = std.bytes.load_u32_be(vm, ptrs_off + s * 4u64)
+                if job_ea.to_u64() + 8u64 > len { return -1i32 }
+                let dep = std.bytes.load_u32_be(vm, job_ea.to_u64())
+
+                if dep == 0xFFFFFFFFu32 {
+                    // No dependency: emit immediately.
+                    let out_off = slot_off + packed * 4u64
+                    std.bytes.store_u32_be_slice(mut vm, out_off, job_ea)
+                    std.bytes.store_u32_be_slice(mut vm, ids_off + packed * 4u64, s.to_u32())
+                    std.bytes.store_u32_be_slice(mut vm, job_ea.to_u64() + 4u64, packed.to_u32())
+                    vm[state_off + s] = 2u8
+                    packed += 1u64
+                    sp -= 1u64
+                    continue
+                }
+
+                let d = dep.to_u64()
+                if d >= n { return -1i32 }
+                let d_byte = vm[state_off + d]
+                if d_byte == 2u8 {
+                    // Dependency already emitted: emit s.
+                    let out_off = slot_off + packed * 4u64
+                    std.bytes.store_u32_be_slice(mut vm, out_off, job_ea)
+                    std.bytes.store_u32_be_slice(mut vm, ids_off + packed * 4u64, s.to_u32())
+                    std.bytes.store_u32_be_slice(mut vm, job_ea.to_u64() + 4u64, packed.to_u32())
+                    vm[state_off + s] = 2u8
+                    packed += 1u64
+                    sp -= 1u64
+                    continue
+                }
+                if d_byte == 0u8 {
+                    // Visit dependency first.
+                    vm[state_off + d] = 1u8
+                    std.bytes.store_u32_be_slice(mut vm, stack_off + sp * 4u64, d.to_u32())
+                    sp += 1u64
+                    continue
+                }
+                // d_byte == 1: back edge -> dependency cycle.
+                return -1i32
+            }
+        }
+        root += 1u64
+    }
+
+    // Publish the packed pointer order into ptrs_ea as well.
+    let j: u64 = 0u64
+    while j < n {
+        let p = std.bytes.load_u32_be(vm, slot_off + j * 4u64)
+        std.bytes.store_u32_be_slice(mut vm, ptrs_off + j * 4u64, p)
+        j += 1u64
+    }
+
+    packed.to_i32()
+}

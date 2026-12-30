@@ -1,0 +1,315 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, Edge-Case & Zero-Alloc Budget Tests for spurs_job_dispatch.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_stamp_zero(
+    mut vm: [u8],
+    ptrs_ea: u32,
+    done_ea: u32,
+    job_count: u32,
+) -> i32 {
+    native_spurs_stamp_and_zero_done(mut vm, ptrs_ea, done_ea, job_count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan(vm: [u8], done_ea: u32, start_idx: u32, job_count: u32) -> u64 {
+    native_spurs_scan_done_window(vm, done_ea, start_idx, job_count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_topo(
+    mut vm: [u8],
+    slot_jobs_ea: u32,
+    state_ea: u32,
+    ids_ea: u32,
+    ptrs_ea: u32,
+    stack_ea: u32,
+    job_count: u32,
+) -> i32 {
+    native_spurs_topo_pack_chain(
+        mut vm,
+        slot_jobs_ea,
+        state_ea,
+        ids_ea,
+        ptrs_ea,
+        stack_ea,
+        job_count,
+    )
+}
+
+priv fn scan_done_reference(done: [u8], start_idx: u32, job_count: u32) -> u64 {
+    let n = job_count.to_u64()
+    let i = if start_idx.to_u64() > n { n } else { start_idx.to_u64() }
+    let first: u64 = n
+    let end: u64 = n
+    let found: bool = false
+    let k = i
+    while k < n {
+        if done[k] == 0u8 {
+            if !found {
+                first = k
+                found = true
+            }
+            end = k + 1u64
+        }
+        k += 1u64
+    }
+    if !found { (n << 32u64) | n } else { (end << 32u64) | first }
+}
+
+test "native_spurs_stamp_and_zero_done handles 0,1,15,16,17,64,256 jobs" {
+    let counts: [u32; 7] = [0u32, 1u32, 15u32, 16u32, 17u32, 64u32, 256u32]
+    let ptrs_off: u32 = 0x0100u32
+    let done_off: u32 = 0x1000u32
+    let job_base: u32 = 0x2000u32
+
+    for ci in 0u64..7u64 {
+        let count = counts[ci]
+        let vm: [u8; 16384] = [0u8; 16384]
+        let k: u64 = 0u64
+        while k < 16384u64 {
+            vm[k] = 0x5Au8
+            k += 1u64
+        }
+
+        let i: u64 = 0u64
+        while i < count.to_u64() {
+            let job_ea = job_base + i.to_u32() * 8u32
+            std.bytes.store_u32_be_slice(mut vm, ptrs_off.to_u64() + i * 4u64, job_ea)
+            i += 1u64
+        }
+
+        let rc = zero_alloc_stamp_zero(mut vm, ptrs_off, done_off, count)
+        assert rc == count.to_i32()
+
+        let n = count.to_u64()
+        let j: u64 = 0u64
+        while j < n {
+            let job_ea = (job_base + j.to_u32() * 8u32).to_u64()
+            // +0 untouched, +4 stamped with big-endian index.
+            assert std.bytes.load_u32_be(vm, job_ea) == 0x5A5A5A5Au32
+            assert std.bytes.load_u32_be(vm, job_ea + 4u64) == j.to_u32()
+            // done[] zeroed, surrounding sentinels untouched.
+            assert vm[done_off.to_u64() + j] == 0u8
+            j += 1u64
+        }
+        if count > 0u32 {
+            assert vm[done_off.to_u64() - 1u64] == 0x5Au8
+            assert vm[done_off.to_u64() + n] == 0x5Au8
+        }
+        // Pointer table unchanged.
+        let p: u64 = 0u64
+        while p < n {
+            let expected = job_base + p.to_u32() * 8u32
+            assert std.bytes.load_u32_be(vm, ptrs_off.to_u64() + p * 4u64) == expected
+            p += 1u64
+        }
+    }
+
+    // Out-of-bounds inputs fail cleanly.
+    let small: [u8; 64] = [0u8; 64]
+    assert zero_alloc_stamp_zero(mut small, 0u32, 0u32, 64u32) == (-1i32)
+}
+
+test "native_spurs_scan_done_window matches scalar reference across edge patterns" {
+    let counts: [u32; 7] = [0u32, 1u32, 15u32, 16u32, 17u32, 64u32, 256u32]
+    let done_off: u32 = 0x0200u32
+
+    for ci in 0u64..7u64 {
+        let count = counts[ci]
+        let n = count.to_u64()
+        let vm: [u8; 4096] = [0u8; 4096]
+
+        // Pattern A: all done (nonzero).
+        let i: u64 = 0u64
+        while i < n {
+            vm[done_off.to_u64() + i] = 1u8
+            i += 1u64
+        }
+        let expected_all = (n << 32u64) | n
+        assert zero_alloc_scan(vm, done_off, 0u32, count) == expected_all
+        assert zero_alloc_scan(vm, done_off, count, count) == expected_all
+
+        // Pattern B: all unfinished.
+        i = 0u64
+        while i < n {
+            vm[done_off.to_u64() + i] = 0u8
+            i += 1u64
+        }
+        let expected_none: u64 = if n == 0u64 {
+            (n << 32u64) | n
+        } else {
+            (n << 32u64) | 0u64
+        }
+        assert zero_alloc_scan(vm, done_off, 0u32, count) == expected_none
+
+        // Pattern C: alternating holes at block boundaries, check several start offsets.
+        i = 0u64
+        while i < n {
+            vm[done_off.to_u64() + i] = 3u8
+            i += 1u64
+        }
+        if n > 0u64 {
+            let holes: [u64; 5] = [0u64, 1u64, 15u64, 16u64, n - 1u64]
+            let h: u64 = 0u64
+            while h < 5u64 {
+                let pos = holes[h]
+                vm[done_off.to_u64() + pos] = 0u8
+                let starts: [u32; 4] = [0u32, 1u32, 16u32, count]
+                let s: u64 = 0u64
+                while s < 4u64 {
+                    let st = starts[s]
+                    let got = zero_alloc_scan(vm, done_off, st, count)
+                    let done_slice = vm[done_off.to_u64()..done_off.to_u64() + n]
+                    let want = scan_done_reference(done_slice, st, count)
+                    assert got == want
+                    s += 1u64
+                }
+                vm[done_off.to_u64() + pos] = 3u8
+                h += 1u64
+            }
+        }
+    }
+
+    // Multi-block window: first unfinished at 3, last at 200 (count 256).
+    let vm: [u8; 4096] = [0u8; 4096]
+    let done_off: u32 = 0x0100u32
+    let n: u64 = 256u64
+    let i: u64 = 0u64
+    while i < n {
+        vm[done_off.to_u64() + i] = 1u8
+        i += 1u64
+    }
+    vm[done_off.to_u64() + 3u64] = 0u8
+    vm[done_off.to_u64() + 200u64] = 0u8
+    let packed = zero_alloc_scan(vm, done_off, 0u32, 256u32)
+    assert (packed & 0xFFFFFFFFu64) == 3u64
+    assert (packed >> 32u64) == 201u64
+    // Starting after the first hole sees only the second.
+    let packed2 = zero_alloc_scan(vm, done_off, 4u32, 256u32)
+    assert (packed2 & 0xFFFFFFFFu64) == 200u64
+    assert (packed2 >> 32u64) == 201u64
+
+    // Out-of-bounds window reports all done.
+    let tiny: [u8; 8] = [0u8; 8]
+    let all_done = (100u64 << 32u64) | 100u64
+    assert zero_alloc_scan(tiny, 0u32, 0u32, 100u32) == all_done
+}
+
+test "native_spurs_topo_pack_chain orders dependencies and handles edge cases" {
+    let counts: [u32; 6] = [1u32, 15u32, 16u32, 17u32, 64u32, 256u32]
+    let slot_off: u32 = 0x0100u32
+    let state_off: u32 = 0x1000u32
+    let ids_off: u32 = 0x2000u32
+    let ptrs_off: u32 = 0x3000u32
+    let stack_off: u32 = 0x4000u32
+    let job_base: u32 = 0x5000u32
+
+    for ci in 0u64..6u64 {
+        let count = counts[ci]
+        let n = count.to_u64()
+        let vm: [u8; 24576] = [0u8; 24576]
+
+        // Reverse chain: slot i depends on slot i+1; last slot has no dep.
+        let i: u64 = 0u64
+        while i < n {
+            let job_ea = job_base + i.to_u32() * 8u32
+            std.bytes.store_u32_be_slice(mut vm, slot_off.to_u64() + i * 4u64, job_ea)
+            let dep = if i + 1u64 < n { (i + 1u64).to_u32() } else { 0xFFFFFFFFu32 }
+            std.bytes.store_u32_be_slice(mut vm, job_ea.to_u64(), dep)
+            std.bytes.store_u32_be_slice(mut vm, job_ea.to_u64() + 4u64, 0xDEADBEEFu32)
+            i += 1u64
+        }
+
+        let rc = zero_alloc_topo(
+            mut vm, slot_off, state_off, ids_off, ptrs_off, stack_off, count,
+        )
+        assert rc == count.to_i32()
+
+        // Packed order must be reversed: id k == n-1-k.
+        let k: u64 = 0u64
+        while k < n {
+            let expect_slot = n - 1u64 - k
+            let expect_job = job_base + expect_slot.to_u32() * 8u32
+            assert std.bytes.load_u32_be(vm, slot_off.to_u64() + k * 4u64) == expect_job
+            assert std.bytes.load_u32_be(vm, ptrs_off.to_u64() + k * 4u64) == expect_job
+            assert std.bytes.load_u32_be(vm, ids_off.to_u64() + k * 4u64) == expect_slot.to_u32()
+            assert std.bytes.load_u32_be(vm, expect_job.to_u64() + 4u64) == k.to_u32()
+            assert vm[state_off.to_u64() + expect_slot] == 2u8
+            k += 1u64
+        }
+    }
+
+    // Branching heap forest: parent(i) = (i-1)/2, acyclic but interleaved.
+    let count: u32 = 64u32
+    let n = count.to_u64()
+    let vm: [u8; 24576] = [0u8; 24576]
+    let i: u64 = 0u64
+    while i < n {
+        let job_ea = job_base + i.to_u32() * 8u32
+        std.bytes.store_u32_be_slice(mut vm, slot_off.to_u64() + i * 4u64, job_ea)
+        let dep = if i == 0u64 { 0xFFFFFFFFu32 } else { ((i - 1u64) / 2u64).to_u32() }
+        std.bytes.store_u32_be_slice(mut vm, job_ea.to_u64(), dep)
+        i += 1u64
+    }
+    let rc = zero_alloc_topo(
+        mut vm, slot_off, state_off, ids_off, ptrs_off, stack_off, count,
+    )
+    assert rc == 64i32
+    // Verify each child appears after its parent in packed order.
+    let packed_pos: [u32; 64] = [0u32; 64]
+    let k: u64 = 0u64
+    while k < n {
+        let slot = std.bytes.load_u32_be(vm, ids_off.to_u64() + k * 4u64).to_u64()
+        packed_pos[slot] = k.to_u32()
+        let job_ea = job_base + slot.to_u32() * 8u32
+        assert std.bytes.load_u32_be(vm, job_ea.to_u64() + 4u64) == k.to_u32()
+        k += 1u64
+    }
+    let c: u64 = 1u64
+    while c < n {
+        let parent = (c - 1u64) / 2u64
+        assert packed_pos[parent] < packed_pos[c]
+        c += 1u64
+    }
+
+    // Cycle: slot 0 depends on slot 1, slot 1 depends on slot 0 -> -1.
+    let vm_cycle: [u8; 24576] = [0u8; 24576]
+    std.bytes.store_u32_be_slice(mut vm_cycle, slot_off.to_u64(), job_base)
+    std.bytes.store_u32_be_slice(mut vm_cycle, slot_off.to_u64() + 4u64, job_base + 8u32)
+    std.bytes.store_u32_be_slice(mut vm_cycle, job_base.to_u64(), 1u32)
+    std.bytes.store_u32_be_slice(mut vm_cycle, job_base.to_u64() + 8u64, 0u32)
+    assert zero_alloc_topo(
+        mut vm_cycle, slot_off, state_off, ids_off, ptrs_off, stack_off, 2u32,
+    ) == (-1i32)
+
+    // Invalid dependency index -> -1.
+    let vm_bad_dep: [u8; 24576] = [0u8; 24576]
+    std.bytes.store_u32_be_slice(mut vm_bad_dep, slot_off.to_u64(), job_base)
+    std.bytes.store_u32_be_slice(mut vm_bad_dep, job_base.to_u64(), 7u32)
+    assert zero_alloc_topo(
+        mut vm_bad_dep, slot_off, state_off, ids_off, ptrs_off, stack_off, 1u32,
+    ) == (-1i32)
+
+    // Out-of-bounds job pointer -> -1.
+    let vm_bad_ptr: [u8; 24576] = [0u8; 24576]
+    std.bytes.store_u32_be_slice(mut vm_bad_ptr, slot_off.to_u64(), 0xFFFF0000u32)
+    assert zero_alloc_topo(
+        mut vm_bad_ptr, slot_off, state_off, ids_off, ptrs_off, stack_off, 1u32,
+    ) == (-1i32)
+
+    // Empty job list -> 0.
+    let vm_empty: [u8; 16] = [0u8; 16]
+    assert zero_alloc_topo(
+        mut vm_empty, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+    ) == 0i32
+
+    // Truncated memory -> -1.
+    let vm_small: [u8; 32] = [0u8; 32]
+    assert zero_alloc_topo(
+        mut vm_small, 0u32, 0u32, 0u32, 0u32, 0u32, 16u32,
+    ) == (-1i32)
+}

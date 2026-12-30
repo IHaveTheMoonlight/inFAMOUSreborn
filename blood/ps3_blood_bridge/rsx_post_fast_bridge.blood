@@ -1,0 +1,448 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for portable GPU-agnostic RSX
+// post-processing, mipmap, shadow, lighting, FIFO & SPIR-V kernels.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C callers fetch these hidden @c_fn pointers once at init
+// via blood_rsx_post_fast_kernel_addr() and call them directly on the hot path.
+//
+// Slot map (0..15):
+//   0  RGBA8 2x2 box-filter mip downsample
+//   1  RGBA8 gamma-correct sRGB mip downsample
+//   2  Tangent-space normal-map mip downsample
+//   3  BC5/ATI2 normal surface decode
+//   4  BC1/DXT1 RGBA8 rectangle encode
+//   5  ACES filmic tonemap f32x4
+//   6  4x MSAA RGBA8 -> 1x RGBA8 resolve
+//   7  Zero-centered Halton(2,3) jitter
+//   8  Cascaded shadow-map split computation
+//   9  SH9 diffuse irradiance batch
+//  10  Filtered 4x3 instance matrix pack
+//  11  Vertex-cache ACMR (u16 indices)
+//  12  Vertex-fetch remap order (u16 indices)
+//  13  GCM FIFO command scan
+//  14  GCM FIFO draw/sync counter
+//  15  SPIR-V validate + FNV-1a hash
+// ============================================================================
+
+extern service RsxPostFastKernels {
+    @c_symbol("blood_rsx2_mip_box_fast")
+    fn mip_box_fast() -> std.ffi.CFn<fn([u8], u32, u32, u32, mut [u8], u32) -> i32>
+    @c_symbol("blood_rsx2_mip_srgb_fast")
+    fn mip_srgb_fast() -> std.ffi.CFn<fn([u8], u32, u32, u32, mut [u8], u32) -> i32>
+    @c_symbol("blood_rsx2_mip_normal_fast")
+    fn mip_normal_fast() -> std.ffi.CFn<fn([u8], u32, u32, u32, mut [u8], u32) -> i32>
+    @c_symbol("blood_rsx2_bc5_decode_fast")
+    fn bc5_decode_fast() -> std.ffi.CFn<fn([u8], u32, u32, mut [u8], u32) -> i32>
+    @c_symbol("blood_rsx2_bc1_encode_fast")
+    fn bc1_encode_fast() -> std.ffi.CFn<fn([u8], u32, u32, u32, mut [u8]) -> i32>
+    @c_symbol("blood_rsx2_aces_tonemap_fast")
+    fn aces_tonemap_fast() -> std.ffi.CFn<fn([f32], mut [f32], u32, f32) -> i32>
+    @c_symbol("blood_rsx2_msaa4x_resolve_fast")
+    fn msaa4x_resolve_fast() -> std.ffi.CFn<fn([u8], u32, mut [u8]) -> i32>
+    @c_symbol("blood_rsx2_halton_jitter_fast")
+    fn halton_jitter_fast() -> std.ffi.CFn<fn(u32, u32, u32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx2_csm_splits_fast")
+    fn csm_splits_fast() -> std.ffi.CFn<fn(f32, f32, f32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx2_sh9_irradiance_fast")
+    fn sh9_irradiance_fast() -> std.ffi.CFn<fn([f32], [f32], u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx2_instance_pack_fast")
+    fn instance_pack_fast() -> std.ffi.CFn<fn([f32], [u8], u32, mut [f32], u32) -> i32>
+    @c_symbol("blood_rsx2_vtx_acmr_fast")
+    fn vtx_acmr_fast() -> std.ffi.CFn<fn([u16], u32, u32, mut [u32]) -> f32>
+    @c_symbol("blood_rsx2_vtx_remap_fast")
+    fn vtx_remap_fast() -> std.ffi.CFn<fn([u16], u32, u32, mut [i32], mut [u16]) -> i32>
+    @c_symbol("blood_rsx2_fifo_scan_fast")
+    fn fifo_scan_fast() -> std.ffi.CFn<fn([u8], u32, u32, mut [u32], u32, mut [u32]) -> i32>
+    @c_symbol("blood_rsx2_fifo_draw_count_fast")
+    fn fifo_draw_count_fast() -> std.ffi.CFn<fn([u8], u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_rsx2_spv_validate_hash_fast")
+    fn spv_validate_hash_fast() -> std.ffi.CFn<fn([u32], u32, mut [u64]) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// Slot 0: RGBA8 2x2 box-filter mipmap downsample.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx2_mip_box_fast", signal_safe: true)
+pub fn blood_rsx2_mip_box_fast_impl(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    src_pitch: u32,
+    mut dst: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_rgba8_mip_downsample_box(
+        src,
+        src_w,
+        src_h,
+        src_pitch,
+        mut dst,
+        dst_pitch,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 1: Gamma-correct sRGB RGBA8 2x2 mipmap downsample.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx2_mip_srgb_fast", signal_safe: true)
+pub fn blood_rsx2_mip_srgb_fast_impl(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    src_pitch: u32,
+    mut dst: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_rgba8_srgb_mip_downsample(
+        src,
+        src_w,
+        src_h,
+        src_pitch,
+        mut dst,
+        dst_pitch,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 2: Tangent-space normal-map RGBA8 2x2 mipmap downsample.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx2_mip_normal_fast", signal_safe: true)
+pub fn blood_rsx2_mip_normal_fast_impl(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    src_pitch: u32,
+    mut dst: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_normal_map_mip_downsample(
+        src,
+        src_w,
+        src_h,
+        src_pitch,
+        mut dst,
+        dst_pitch,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 3: BC5/ATI2 compressed normal surface decode to pitched RGBA8.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx2_bc5_decode_fast", signal_safe: true)
+pub fn blood_rsx2_bc5_decode_fast_impl(
+    blocks: [u8],
+    width: u32,
+    height: u32,
+    mut dst_rgba: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_decode_bc5_surface(
+        blocks,
+        width,
+        height,
+        mut dst_rgba,
+        dst_pitch,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 4: BC1/DXT1 rectangle encode from pitched RGBA8.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx2_bc1_encode_fast", signal_safe: true)
+pub fn blood_rsx2_bc1_encode_fast_impl(
+    src: [u8],
+    width: u32,
+    height: u32,
+    src_pitch: u32,
+    mut dst: [u8],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_bc1_encode_rgba8_rect(
+        src,
+        width,
+        height,
+        src_pitch,
+        mut dst,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 5: ACES filmic tonemap over packed f32 RGB triples.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx2_aces_tonemap_fast", signal_safe: true)
+pub fn blood_rsx2_aces_tonemap_fast_impl(
+    hdr_rgb: [f32],
+    mut out_ldr_rgb: [f32],
+    pixel_count: u32,
+    exposure: f32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_aces_tonemap_f32x4(
+        hdr_rgb,
+        mut out_ldr_rgb,
+        pixel_count,
+        exposure,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 6: 4x MSAA RGBA8 -> 1x RGBA8 resolve.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx2_msaa4x_resolve_fast", signal_safe: true)
+pub fn blood_rsx2_msaa4x_resolve_fast_impl(
+    src_4x: [u8],
+    pixel_count: u32,
+    mut dst_1x: [u8],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_msaa4x_resolve_rgba8(
+        src_4x,
+        pixel_count,
+        mut dst_1x,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 7: Zero-centered Halton(2,3) subpixel jitter in NDC space.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx2_halton_jitter_fast", signal_safe: true)
+pub fn blood_rsx2_halton_jitter_fast_impl(
+    frame_idx: u32,
+    period: u32,
+    render_w: u32,
+    render_h: u32,
+    mut out_xy: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_halton_2_3_jitter(
+        frame_idx,
+        period,
+        render_w,
+        render_h,
+        mut out_xy,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 8: Practical Split Scheme CSM cascade splits.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx2_csm_splits_fast", signal_safe: true)
+pub fn blood_rsx2_csm_splits_fast_impl(
+    near_z: f32,
+    far_z: f32,
+    lambda: f32,
+    cascade_count: u32,
+    mut out_splits: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_csm_compute_splits(
+        near_z,
+        far_z,
+        lambda,
+        cascade_count,
+        mut out_splits,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 9: SH9 diffuse irradiance batch evaluation.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx2_sh9_irradiance_fast", signal_safe: true)
+pub fn blood_rsx2_sh9_irradiance_fast_impl(
+    sh_rgb27: [f32],
+    normals_xyz: [f32],
+    count: u32,
+    mut out_rgb: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_sh9_eval_irradiance_batch(
+        sh_rgb27,
+        normals_xyz,
+        count,
+        mut out_rgb,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 10: Filtered 4x3 instance matrix pack.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx2_instance_pack_fast", signal_safe: true)
+pub fn blood_rsx2_instance_pack_fast_impl(
+    mats16: [f32],
+    vis_mask: [u8],
+    count: u32,
+    mut out_mats12: [f32],
+    max_out: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_pack_instances_4x3_filtered(
+        mats16,
+        vis_mask,
+        count,
+        mut out_mats12,
+        max_out,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 11: Vertex-cache ACMR over u16 triangle indices.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx2_vtx_acmr_fast", signal_safe: true)
+pub fn blood_rsx2_vtx_acmr_fast_impl(
+    idx: [u16],
+    tri_count: u32,
+    fifo_size: u32,
+    mut out_misses: [u32],
+) -> f32 {
+    ps3_rsx_backend.native_rsx_compute_acmr_u16(
+        idx,
+        tri_count,
+        fifo_size,
+        mut out_misses,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 12: Vertex-fetch remap order over u16 indices.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx2_vtx_remap_fast", signal_safe: true)
+pub fn blood_rsx2_vtx_remap_fast_impl(
+    idx: [u16],
+    idx_count: u32,
+    vtx_count: u32,
+    mut remap_tbl: [i32],
+    mut out_idx: [u16],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_remap_vertex_fetch_order_u16(
+        idx,
+        idx_count,
+        vtx_count,
+        mut remap_tbl,
+        mut out_idx,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 13: GCM FIFO command scan.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx2_fifo_scan_fast", signal_safe: true)
+pub fn blood_rsx2_fifo_scan_fast_impl(
+    fifo_be: [u8],
+    start_word: u32,
+    end_word: u32,
+    mut out_records: [u32],
+    max_records: u32,
+    mut out_next_word: [u32],
+) -> i32 {
+    ps3_rsx_core.native_rsx_fifo_scan_commands(
+        fifo_be,
+        start_word,
+        end_word,
+        mut out_records,
+        max_records,
+        mut out_next_word,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 14: GCM FIFO draw/sync counter.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx2_fifo_draw_count_fast", signal_safe: true)
+pub fn blood_rsx2_fifo_draw_count_fast_impl(
+    fifo_be: [u8],
+    start_word: u32,
+    end_word: u32,
+    mut out_stats: [u32],
+) -> i32 {
+    ps3_rsx_core.native_rsx_fifo_count_draws_and_syncs(
+        fifo_be,
+        start_word,
+        end_word,
+        mut out_stats,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 15: SPIR-V validate + FNV-1a hash.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx2_spv_validate_hash_fast", signal_safe: true)
+pub fn blood_rsx2_spv_validate_hash_fast_impl(
+    words: [u32],
+    word_len: u32,
+    mut out_hash64: [u64],
+) -> i32 {
+    ps3_rsx_shaders.native_rsx_spv_validate_and_hash(
+        words,
+        word_len,
+        mut out_hash64,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Raw C function pointer lookup for C/C++ callers (fetch once at init).
+// ----------------------------------------------------------------------------
+@export("blood_rsx_post_fast_kernel_addr")
+pub fn blood_rsx_post_fast_kernel_addr(slot: u32) -> u64 needs { RsxPostFastKernels } {
+    match slot {
+        0u32 => RsxPostFastKernels.mip_box_fast().raw(),
+        1u32 => RsxPostFastKernels.mip_srgb_fast().raw(),
+        2u32 => RsxPostFastKernels.mip_normal_fast().raw(),
+        3u32 => RsxPostFastKernels.bc5_decode_fast().raw(),
+        4u32 => RsxPostFastKernels.bc1_encode_fast().raw(),
+        5u32 => RsxPostFastKernels.aces_tonemap_fast().raw(),
+        6u32 => RsxPostFastKernels.msaa4x_resolve_fast().raw(),
+        7u32 => RsxPostFastKernels.halton_jitter_fast().raw(),
+        8u32 => RsxPostFastKernels.csm_splits_fast().raw(),
+        9u32 => RsxPostFastKernels.sh9_irradiance_fast().raw(),
+        10u32 => RsxPostFastKernels.instance_pack_fast().raw(),
+        11u32 => RsxPostFastKernels.vtx_acmr_fast().raw(),
+        12u32 => RsxPostFastKernels.vtx_remap_fast().raw(),
+        13u32 => RsxPostFastKernels.fifo_scan_fast().raw(),
+        14u32 => RsxPostFastKernels.fifo_draw_count_fast().raw(),
+        15u32 => RsxPostFastKernels.spv_validate_hash_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_rsx_post_fast_kernel_count")
+pub fn blood_rsx_post_fast_kernel_count() -> u32 {
+    16u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "rsx_post_fast_bridge count and slot addresses" {
+    provide { RsxPostFastKernels } {
+        assert blood_rsx_post_fast_kernel_count() == 16u32
+        let s: u32 = 0u32
+        while s < 16u32 {
+            assert blood_rsx_post_fast_kernel_addr(s) != 0u64
+            s += 1u32
+        }
+        assert blood_rsx_post_fast_kernel_addr(16u32) == 0u64
+        assert blood_rsx_post_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "rsx_post_fast_bridge smoke kernels" {
+    // Slot 0 wrapper: RGBA8 2x2 box mip -> 1x1 average of 0, 4, 8, 12 = 6.
+    let src: [u8; 16] = [
+        0u8, 0u8, 0u8, 0u8,
+        4u8, 4u8, 4u8, 4u8,
+        8u8, 8u8, 8u8, 8u8,
+        12u8, 12u8, 12u8, 12u8,
+    ]
+    let dst: [u8; 4] = [0u8; 4]
+    assert blood_rsx2_mip_box_fast_impl(src, 2u32, 2u32, 8u32, mut dst, 4u32) == 1i32
+    assert dst[0] == 6u8 && dst[1] == 6u8 && dst[2] == 6u8 && dst[3] == 6u8
+
+    // Slot 6 wrapper: MSAA4x resolve of four samples 0, 4, 8, 12 = 6.
+    let msaa_dst: [u8; 4] = [0u8; 4]
+    assert blood_rsx2_msaa4x_resolve_fast_impl(src, 1u32, mut msaa_dst) == 1i32
+    assert msaa_dst[0] == 6u8 && msaa_dst[1] == 6u8 &&
+        msaa_dst[2] == 6u8 && msaa_dst[3] == 6u8
+
+    // Slot 7 wrapper: Halton jitter stays inside the half-texel NDC bounds.
+    let out_xy: [f32; 2] = [0.0f32; 2]
+    assert blood_rsx2_halton_jitter_fast_impl(0u32, 16u32, 64u32, 64u32, mut out_xy) == 1i32
+    assert std.f32.abs(out_xy[0]) <= 0.5f32 / 64.0f32
+    assert std.f32.abs(out_xy[1]) <= 0.5f32 / 64.0f32
+}

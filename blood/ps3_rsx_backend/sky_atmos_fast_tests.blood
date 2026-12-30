@@ -1,0 +1,581 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for sky_atmos_fast.blood
+//
+// Every test title contains "sky_atmos" so
+//   blood test ps3_rsx_backend -k sky_atmos
+// runs the complete suite.
+//
+// Every private helper and constant in this file is prefixed with `sky_t_`.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn sky_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn sky_t_len3(x: f32, y: f32, z: f32) -> f32 {
+    std.f32.sqrt(x * x + y * y + z * z)
+}
+
+@inline
+@overflow(wrap)
+priv fn sky_t_nonneg_finite(v: f32) -> bool {
+    std.f32.is_finite(v) && v >= 0.0f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sky_t_zero_alloc_sky(
+    view_dirs3: [f32],
+    count: u32,
+    sun_dir3: [f32],
+    sun_intensity: f32,
+    mie_g: f32,
+    mut out_rgb3: [f32],
+) -> i32 {
+    native_rsx_rayleigh_mie_sky_batch(
+        view_dirs3, count, sun_dir3, sun_intensity, mie_g, mut out_rgb3,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sky_t_zero_alloc_cubemap(
+    face: u32,
+    uv2: [f32],
+    count: u32,
+    mut out_dir3: [f32],
+) -> i32 {
+    native_rsx_cubemap_uv_to_dir_batch(face, uv2, count, mut out_dir3)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sky_t_zero_alloc_equirect(
+    uv2: [f32],
+    count: u32,
+    mut out_dir3: [f32],
+) -> i32 {
+    native_rsx_equirect_uv_to_dir_batch(uv2, count, mut out_dir3)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: Rayleigh + Mie atmospheric sky scattering
+// ----------------------------------------------------------------------------
+
+test "sky_atmos rayleigh sky bluer than red at zenith away from sun" {
+    let view: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let sun: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let out: [f32; 3] = [-1.0f32; 3]
+    assert native_rsx_rayleigh_mie_sky_batch(
+        view, 1u32, sun, 3.0f32, 0.7f32, mut out,
+    ) == 1i32
+    assert sky_t_nonneg_finite(out[0])
+    assert sky_t_nonneg_finite(out[1])
+    assert sky_t_nonneg_finite(out[2])
+    // Rayleigh beta (0.058, 0.135, 0.331): blue > green > red.
+    assert out[2] > out[0]
+    assert out[1] > out[0]
+}
+
+test "sky_atmos mie forward scatter brighter toward sun than opposite" {
+    let sun: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    // Both view directions lie in the horizon plane so the zenith/airmass
+    // factor is identical; only the phase function differs.
+    let views: [f32; 6] = [
+        1.0f32, 0.0f32, 0.0f32,
+        -1.0f32, 0.0f32, 0.0f32,
+    ]
+    let out: [f32; 6] = [-1.0f32; 6]
+    assert native_rsx_rayleigh_mie_sky_batch(
+        views, 2u32, sun, 4.0f32, 0.75f32, mut out,
+    ) == 2i32
+    let c: u64 = 0u64
+    while c < 3u64 {
+        assert sky_t_nonneg_finite(out[c])
+        assert sky_t_nonneg_finite(out[3u64 + c])
+        assert out[c] > out[3u64 + c]
+        c += 1u64
+    }
+}
+
+test "sky_atmos rayleigh mie matches scalar reference" {
+    let view: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let sun: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let intensity = 2.0f32
+    let g = 0.5f32
+    let out: [f32; 3] = [-1.0f32; 3]
+    assert native_rsx_rayleigh_mie_sky_batch(
+        view, 1u32, sun, intensity, g, mut out,
+    ) == 1i32
+
+    let cos_t = 0.0f32
+    let pr = 0.0596831f32 * (1.0f32 + cos_t * cos_t)
+    let pm = (1.0f32 - g * g) / (
+        12.5663706f32 * std.f32.pow(1.0f32 + g * g - 2.0f32 * g * cos_t, 1.5f32)
+    )
+    let zen = 1.0f32
+    let m = 1.0f32 / (zen + 0.15f32)
+    let scale = intensity * (1.0f32 - std.f32.exp(-m * 0.45f32))
+    let er = scale * (0.058f32 * pr + 0.021f32 * pm)
+    let eg = scale * (0.135f32 * pr + 0.021f32 * pm)
+    let eb = scale * (0.331f32 * pr + 0.021f32 * pm)
+    assert sky_t_approx(out[0], er, 1e-5f32)
+    assert sky_t_approx(out[1], eg, 1e-5f32)
+    assert sky_t_approx(out[2], eb, 1e-5f32)
+}
+
+test "sky_atmos rayleigh view normalization and zero or NaN dirs" {
+    let sun: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let views: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32,
+        std.f32.NAN, 0.0f32, 0.0f32,
+        std.f32.INFINITY, 0.0f32, 0.0f32,
+        0.0f32, 2.0f32, 0.0f32,
+    ]
+    let out: [f32; 12] = [-7.0f32; 12]
+    assert native_rsx_rayleigh_mie_sky_batch(
+        views, 4u32, sun, 2.0f32, 0.5f32, mut out,
+    ) == 4i32
+
+    let k: u64 = 0u64
+    while k < 9u64 {
+        assert out[k] == 0.0f32
+        k += 1u64
+    }
+
+    let unit_view: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let unit_out: [f32; 3] = [-1.0f32; 3]
+    assert native_rsx_rayleigh_mie_sky_batch(
+        unit_view, 1u32, sun, 2.0f32, 0.5f32, mut unit_out,
+    ) == 1i32
+    let c: u64 = 0u64
+    while c < 3u64 {
+        assert sky_t_approx(out[9u64 + c], unit_out[c], 1e-6f32)
+        c += 1u64
+    }
+}
+
+test "sky_atmos rayleigh mie rejects invalid params and bounds" {
+    let view: [f32; 6] = [
+        0.0f32, 1.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+    ]
+    let sun: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let out: [f32; 6] = [-7.0f32; 6]
+
+    // Non-finite / negative sun intensity.
+    assert native_rsx_rayleigh_mie_sky_batch(
+        view, 2u32, sun, -0.1f32, 0.5f32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    assert native_rsx_rayleigh_mie_sky_batch(
+        view, 2u32, sun, std.f32.NAN, 0.5f32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    assert native_rsx_rayleigh_mie_sky_batch(
+        view, 2u32, sun, std.f32.INFINITY, 0.5f32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    assert native_rsx_rayleigh_mie_sky_batch(
+        view, 2u32, sun, std.f32.NEG_INFINITY, 0.5f32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // mie_g outside [-0.95, 0.95] or non-finite.
+    assert native_rsx_rayleigh_mie_sky_batch(
+        view, 2u32, sun, 1.0f32, -0.96f32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    assert native_rsx_rayleigh_mie_sky_batch(
+        view, 2u32, sun, 1.0f32, 0.96f32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    assert native_rsx_rayleigh_mie_sky_batch(
+        view, 2u32, sun, 1.0f32, std.f32.NAN, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    assert native_rsx_rayleigh_mie_sky_batch(
+        view, 2u32, sun, 1.0f32, std.f32.INFINITY, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Sun direction too short, zero-length, NaN or infinite.
+    let short_sun: [f32; 2] = [0.0f32, 1.0f32]
+    assert native_rsx_rayleigh_mie_sky_batch(
+        view, 2u32, short_sun, 1.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    let zero_sun: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    assert native_rsx_rayleigh_mie_sky_batch(
+        view, 2u32, zero_sun, 1.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    let nan_sun: [f32; 3] = [std.f32.NAN, 0.0f32, 0.0f32]
+    assert native_rsx_rayleigh_mie_sky_batch(
+        view, 2u32, nan_sun, 1.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    let inf_sun: [f32; 3] = [0.0f32, std.f32.INFINITY, 0.0f32]
+    assert native_rsx_rayleigh_mie_sky_batch(
+        view, 2u32, inf_sun, 1.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Short view buffer (needs 2 * 3 = 6 floats, only 5 present).
+    let short_view: [f32; 5] = [0.0f32; 5]
+    assert native_rsx_rayleigh_mie_sky_batch(
+        short_view, 2u32, sun, 1.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Short output buffer.
+    let short_out: [f32; 5] = [-7.0f32; 5]
+    assert native_rsx_rayleigh_mie_sky_batch(
+        view, 2u32, sun, 1.0f32, 0.5f32, mut short_out,
+    ) == -1i32
+    assert short_out[0] == -7.0f32
+    assert short_out[4] == -7.0f32
+
+    // count beyond i32 return range.
+    assert native_rsx_rayleigh_mie_sky_batch(
+        view, 0x80000000u32, sun, 1.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Empty batch succeeds and writes nothing.
+    assert native_rsx_rayleigh_mie_sky_batch(
+        view, 0u32, sun, 1.0f32, 0.5f32, mut out,
+    ) == 0i32
+    assert out[0] == -7.0f32
+
+    // Inclusive mie_g bounds are accepted and produce finite radiance.
+    let ok_out: [f32; 6] = [-1.0f32; 6]
+    assert native_rsx_rayleigh_mie_sky_batch(
+        view, 2u32, sun, 1.0f32, -0.95f32, mut ok_out,
+    ) == 2i32
+    assert sky_t_nonneg_finite(ok_out[0])
+    assert sky_t_nonneg_finite(ok_out[5])
+    assert native_rsx_rayleigh_mie_sky_batch(
+        view, 2u32, sun, 1.0f32, 0.95f32, mut ok_out,
+    ) == 2i32
+    assert sky_t_nonneg_finite(ok_out[0])
+    assert sky_t_nonneg_finite(ok_out[5])
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: cubemap face UV -> direction
+// ----------------------------------------------------------------------------
+
+test "sky_atmos cubemap face centers are exact cardinal axes" {
+    let expected: [f32; 18] = [
+        1.0f32, 0.0f32, 0.0f32,
+        -1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, -1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, -1.0f32,
+    ]
+    let uv: [f32; 2] = [0.5f32, 0.5f32]
+    let out: [f32; 3] = [-9.0f32; 3]
+    let face: u64 = 0u64
+    while face < 6u64 {
+        assert native_rsx_cubemap_uv_to_dir_batch(
+            face.to_u32(), uv, 1u32, mut out,
+        ) == 1i32
+        let e = face * 3u64
+        assert out[0] == expected[e]
+        assert out[1] == expected[e + 1u64]
+        assert out[2] == expected[e + 2u64]
+        face += 1u64
+    }
+}
+
+test "sky_atmos cubemap face orientation and unit norm everywhere" {
+    // Orientation probes: (face, u, v) -> expected normalized direction.
+    let s2 = 1.0f32 / std.f32.sqrt(2.0f32)
+    let s3 = 1.0f32 / std.f32.sqrt(3.0f32)
+    let out: [f32; 3] = [-9.0f32; 3]
+
+    // 0 (+X): a=1, b=0 -> (1, 0, -1) / sqrt(2)
+    assert native_rsx_cubemap_uv_to_dir_batch(
+        0u32, [1.0f32, 0.5f32], 1u32, mut out,
+    ) == 1i32
+    assert sky_t_approx(out[0], s2, 1e-5f32)
+    assert sky_t_approx(out[1], 0.0f32, 1e-5f32)
+    assert sky_t_approx(out[2], -s2, 1e-5f32)
+
+    // 1 (-X): a=1, b=0 -> (-1, 0, 1) / sqrt(2)
+    assert native_rsx_cubemap_uv_to_dir_batch(
+        1u32, [1.0f32, 0.5f32], 1u32, mut out,
+    ) == 1i32
+    assert sky_t_approx(out[0], -s2, 1e-5f32)
+    assert sky_t_approx(out[1], 0.0f32, 1e-5f32)
+    assert sky_t_approx(out[2], s2, 1e-5f32)
+
+    // 2 (+Y): a=0, b=1 -> (0, 1, -1) / sqrt(2)
+    assert native_rsx_cubemap_uv_to_dir_batch(
+        2u32, [0.5f32, 0.0f32], 1u32, mut out,
+    ) == 1i32
+    assert sky_t_approx(out[0], 0.0f32, 1e-5f32)
+    assert sky_t_approx(out[1], s2, 1e-5f32)
+    assert sky_t_approx(out[2], -s2, 1e-5f32)
+
+    // 3 (-Y): a=0, b=1 -> (0, -1, 1) / sqrt(2)
+    assert native_rsx_cubemap_uv_to_dir_batch(
+        3u32, [0.5f32, 0.0f32], 1u32, mut out,
+    ) == 1i32
+    assert sky_t_approx(out[0], 0.0f32, 1e-5f32)
+    assert sky_t_approx(out[1], -s2, 1e-5f32)
+    assert sky_t_approx(out[2], s2, 1e-5f32)
+
+    // 4 (+Z): a=1, b=1 -> (1, 1, 1) / sqrt(3)
+    assert native_rsx_cubemap_uv_to_dir_batch(
+        4u32, [1.0f32, 0.0f32], 1u32, mut out,
+    ) == 1i32
+    assert sky_t_approx(out[0], s3, 1e-5f32)
+    assert sky_t_approx(out[1], s3, 1e-5f32)
+    assert sky_t_approx(out[2], s3, 1e-5f32)
+
+    // 5 (-Z): a=1, b=1 -> (-1, 1, -1) / sqrt(3)
+    assert native_rsx_cubemap_uv_to_dir_batch(
+        5u32, [1.0f32, 0.0f32], 1u32, mut out,
+    ) == 1i32
+    assert sky_t_approx(out[0], -s3, 1e-5f32)
+    assert sky_t_approx(out[1], s3, 1e-5f32)
+    assert sky_t_approx(out[2], -s3, 1e-5f32)
+
+    // Sample corners, edges, center and arbitrary UVs on every face.
+    let uvs: [f32; 18] = [
+        0.0f32, 0.0f32,
+        1.0f32, 0.0f32,
+        0.0f32, 1.0f32,
+        1.0f32, 1.0f32,
+        0.5f32, 0.5f32,
+        0.25f32, 0.75f32,
+        0.1f32, 0.9f32,
+        0.9f32, 0.1f32,
+        0.5f32, 0.0f32,
+    ]
+    let dirs: [f32; 27] = [-9.0f32; 27]
+    let face: u64 = 0u64
+    while face < 6u64 {
+        assert native_rsx_cubemap_uv_to_dir_batch(
+            face.to_u32(), uvs, 9u32, mut dirs,
+        ) == 9i32
+        let s: u64 = 0u64
+        while s < 9u64 {
+            let o = s * 3u64
+            assert std.f32.is_finite(dirs[o])
+            assert std.f32.is_finite(dirs[o + 1u64])
+            assert std.f32.is_finite(dirs[o + 2u64])
+            let len = sky_t_len3(dirs[o], dirs[o + 1u64], dirs[o + 2u64])
+            assert sky_t_approx(len, 1.0f32, 1e-5f32)
+            s += 1u64
+        }
+        face += 1u64
+    }
+}
+
+test "sky_atmos cubemap rejects bad face and OOB" {
+    let uv: [f32; 4] = [0.5f32, 0.5f32, 0.25f32, 0.75f32]
+    let out: [f32; 6] = [-7.0f32; 6]
+
+    // face > 5.
+    assert native_rsx_cubemap_uv_to_dir_batch(
+        6u32, uv, 2u32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    assert native_rsx_cubemap_uv_to_dir_batch(
+        0xFFFFFFFFu32, uv, 2u32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Short UV buffer (needs 2 * 2 = 4 floats, only 3 present).
+    let short_uv: [f32; 3] = [0.5f32, 0.5f32, 0.5f32]
+    assert native_rsx_cubemap_uv_to_dir_batch(
+        0u32, short_uv, 2u32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Short output buffer.
+    let short_out: [f32; 5] = [-7.0f32; 5]
+    assert native_rsx_cubemap_uv_to_dir_batch(
+        0u32, uv, 2u32, mut short_out,
+    ) == -1i32
+    assert short_out[0] == -7.0f32
+    assert short_out[4] == -7.0f32
+
+    // count beyond i32 return range.
+    assert native_rsx_cubemap_uv_to_dir_batch(
+        0u32, uv, 0x80000000u32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Empty batch succeeds and writes nothing.
+    let zero_out: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_cubemap_uv_to_dir_batch(
+        0u32, uv, 0u32, mut zero_out,
+    ) == 0i32
+    assert zero_out[0] == -7.0f32
+
+    // NaN UVs produce zero directions without failing the batch.
+    let nan_uv: [f32; 4] = [
+        std.f32.NAN, 0.5f32,
+        0.5f32, std.f32.NAN,
+    ]
+    let nan_out: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_cubemap_uv_to_dir_batch(
+        0u32, nan_uv, 2u32, mut nan_out,
+    ) == 2i32
+    let k: u64 = 0u64
+    while k < 6u64 {
+        assert nan_out[k] == 0.0f32
+        k += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: equirectangular UV -> direction
+// ----------------------------------------------------------------------------
+
+test "sky_atmos equirect north south poles and equator" {
+    let uv: [f32; 8] = [
+        0.5f32, 0.0f32,    // north pole
+        0.5f32, 1.0f32,    // south pole
+        0.25f32, 0.5f32,   // equator, -X
+        0.75f32, 0.5f32,   // equator, +X
+    ]
+    let out: [f32; 12] = [-9.0f32; 12]
+    assert native_rsx_equirect_uv_to_dir_batch(
+        uv, 4u32, mut out,
+    ) == 4i32
+
+    // North pole -> (0, 1, 0).
+    assert sky_t_approx(out[0], 0.0f32, 1e-5f32)
+    assert sky_t_approx(out[1], 1.0f32, 1e-5f32)
+    assert sky_t_approx(out[2], 0.0f32, 1e-5f32)
+
+    // South pole -> (0, -1, 0).
+    assert sky_t_approx(out[3], 0.0f32, 1e-5f32)
+    assert sky_t_approx(out[4], -1.0f32, 1e-5f32)
+    assert sky_t_approx(out[5], 0.0f32, 1e-5f32)
+
+    // Equator directions.
+    assert sky_t_approx(out[6], -1.0f32, 1e-5f32)
+    assert sky_t_approx(out[7], 0.0f32, 1e-5f32)
+    assert sky_t_approx(out[8], 0.0f32, 1e-5f32)
+    assert sky_t_approx(out[9], 1.0f32, 1e-5f32)
+    assert sky_t_approx(out[10], 0.0f32, 1e-5f32)
+    assert sky_t_approx(out[11], 0.0f32, 1e-5f32)
+
+    // Equator unit length across the full u range.
+    let eq_uv: [f32; 10] = [
+        0.0f32, 0.5f32,
+        0.125f32, 0.5f32,
+        0.375f32, 0.5f32,
+        0.625f32, 0.5f32,
+        1.0f32, 0.5f32,
+    ]
+    let eq_out: [f32; 15] = [-9.0f32; 15]
+    assert native_rsx_equirect_uv_to_dir_batch(
+        eq_uv, 5u32, mut eq_out,
+    ) == 5i32
+    let s: u64 = 0u64
+    while s < 5u64 {
+        let o = s * 3u64
+        assert std.f32.is_finite(eq_out[o])
+        assert std.f32.is_finite(eq_out[o + 1u64])
+        assert std.f32.is_finite(eq_out[o + 2u64])
+        assert sky_t_approx(eq_out[o + 1u64], 0.0f32, 1e-5f32)
+        let len = sky_t_len3(
+            eq_out[o], eq_out[o + 1u64], eq_out[o + 2u64],
+        )
+        assert sky_t_approx(len, 1.0f32, 1e-5f32)
+        s += 1u64
+    }
+}
+
+test "sky_atmos equirect rejects OOB" {
+    let uv: [f32; 4] = [0.5f32, 0.0f32, 0.25f32, 0.5f32]
+    let out: [f32; 6] = [-7.0f32; 6]
+
+    // Short UV buffer (needs 2 * 2 = 4 floats, only 3 present).
+    let short_uv: [f32; 3] = [0.5f32, 0.0f32, 0.25f32]
+    assert native_rsx_equirect_uv_to_dir_batch(
+        short_uv, 2u32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Short output buffer.
+    let short_out: [f32; 5] = [-7.0f32; 5]
+    assert native_rsx_equirect_uv_to_dir_batch(
+        uv, 2u32, mut short_out,
+    ) == -1i32
+    assert short_out[0] == -7.0f32
+    assert short_out[4] == -7.0f32
+
+    // count beyond i32 return range.
+    assert native_rsx_equirect_uv_to_dir_batch(
+        uv, 0x80000000u32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Empty batch succeeds and writes nothing.
+    let zero_out: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_equirect_uv_to_dir_batch(
+        uv, 0u32, mut zero_out,
+    ) == 0i32
+    assert zero_out[0] == -7.0f32
+
+    // NaN UVs produce zero directions without failing the batch.
+    let nan_uv: [f32; 4] = [
+        std.f32.NAN, 0.5f32,
+        0.5f32, std.f32.NAN,
+    ]
+    let nan_out: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_equirect_uv_to_dir_batch(
+        nan_uv, 2u32, mut nan_out,
+    ) == 2i32
+    let k: u64 = 0u64
+    while k < 6u64 {
+        assert nan_out[k] == 0.0f32
+        k += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "sky_atmos kernels run under @budget(max_heap_allocs: 0)" {
+    // Rayleigh + Mie sky scattering.
+    let views: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let sun: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let rgb: [f32; 3] = [0.0f32; 3]
+    assert sky_t_zero_alloc_sky(
+        views, 1u32, sun, 2.0f32, 0.7f32, mut rgb,
+    ) == 1i32
+    assert sky_t_nonneg_finite(rgb[0])
+    assert sky_t_nonneg_finite(rgb[1])
+    assert sky_t_nonneg_finite(rgb[2])
+    assert rgb[2] > rgb[0]
+
+    // Cubemap +Z face center.
+    let uv: [f32; 2] = [0.5f32, 0.5f32]
+    let dir: [f32; 3] = [0.0f32; 3]
+    assert sky_t_zero_alloc_cubemap(4u32, uv, 1u32, mut dir) == 1i32
+    assert dir[0] == 0.0f32
+    assert dir[1] == 0.0f32
+    assert dir[2] == 1.0f32
+
+    // Equirect north pole.
+    let eq_uv: [f32; 2] = [0.5f32, 0.0f32]
+    let eq_dir: [f32; 3] = [0.0f32; 3]
+    assert sky_t_zero_alloc_equirect(eq_uv, 1u32, mut eq_dir) == 1i32
+    assert sky_t_approx(eq_dir[0], 0.0f32, 1e-5f32)
+    assert sky_t_approx(eq_dir[1], 1.0f32, 1e-5f32)
+    assert sky_t_approx(eq_dir[2], 0.0f32, 1e-5f32)
+}

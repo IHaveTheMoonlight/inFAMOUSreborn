@@ -1,0 +1,362 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX sky / atmosphere kernels (Blood 0.0.28)
+//
+// 100% portable, hardware-agnostic, zero-allocation kernels built only from
+// standard scalar `std.f32` / `std.u32` operations. No x86/AVX, vendor
+// intrinsics, or GPU-specific code is used, so the same code runs on every
+// CPU and GPU backend Blood targets (D3D12 / Vulkan / Metal).
+//
+//   - Rayleigh + Mie atmospheric scattering batch (sky radiance RGB)
+//   - Cubemap face UV -> unit direction (6 standard faces)
+//   - Equirectangular UV -> unit direction
+//
+// Every public kernel validates all slice bounds and scalar parameters before
+// writing and returns -1i32 on invalid / out-of-bounds input without touching
+// the destination. All public kernels are annotated with
+// `@budget(max_heap_allocs: 0)` and `@overflow(wrap)`.
+// ============================================================================
+
+// Rayleigh scattering coefficients (RGB, per unit optical depth).
+priv const SKY_RAYLEIGH_BETA_R: f32 = 0.058f32
+priv const SKY_RAYLEIGH_BETA_G: f32 = 0.135f32
+priv const SKY_RAYLEIGH_BETA_B: f32 = 0.331f32
+
+// Mie scattering coefficient (grey, per unit optical depth).
+priv const SKY_MIE_BETA: f32 = 0.021f32
+
+// Phase-function constants: 3/(16*pi) for Rayleigh, 4*pi for Mie.
+priv const SKY_RAYLEIGH_PHASE: f32 = 0.0596831f32
+priv const SKY_FOUR_PI: f32 = 12.5663706f32
+
+// Minimum allowed zenith component and extinction scale for optical airmass.
+priv const SKY_ZENITH_MIN: f32 = 0.02f32
+priv const SKY_AIRMASS_OFFSET: f32 = 0.15f32
+priv const SKY_EXTINCTION_SCALE: f32 = 0.45f32
+
+// Safe normalization of a direction triple. Non-finite or zero-length input
+// yields the zero vector (0, 0, 0); finite non-zero input yields a unit vector
+// without intermediate overflow/underflow.
+@inline
+@overflow(wrap)
+priv fn sky_normalize_dir3(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) ||
+        !std.f32.is_finite(z) {
+        return (0.0f32, 0.0f32, 0.0f32)
+    }
+    let ax = std.f32.abs(x)
+    let ay = std.f32.abs(y)
+    let az = std.f32.abs(z)
+    let m = std.f32.max(ax, std.f32.max(ay, az))
+    if !(m > 0.0f32) {
+        return (0.0f32, 0.0f32, 0.0f32)
+    }
+    let sx = x / m
+    let sy = y / m
+    let sz = z / m
+    let len = std.f32.sqrt(sx * sx + sy * sy + sz * sz)
+    if !(len > 0.0f32) || !std.f32.is_finite(len) {
+        return (0.0f32, 0.0f32, 0.0f32)
+    }
+    let inv = 1.0f32 / len
+    (sx * inv, sy * inv, sz * inv)
+}
+
+// Clamp a radiance channel to a non-negative finite value.
+@inline
+@overflow(wrap)
+priv fn sky_sanitize_radiance(v: f32) -> f32 {
+    if std.f32.is_nan(v) || v <= 0.0f32 {
+        0.0f32
+    } else if !std.f32.is_finite(v) {
+        std.f32.MAX
+    } else {
+        v
+    }
+}
+
+// Unnormalized cubemap face direction for a, b in [-1, 1].
+@inline
+@overflow(wrap)
+priv fn sky_cubemap_raw_dir(
+    face: u32,
+    a: f32,
+    b: f32,
+) -> (f32, f32, f32) {
+    if face == 0u32 {
+        // +X
+        (1.0f32, b, -a)
+    } else if face == 1u32 {
+        // -X
+        (-1.0f32, b, a)
+    } else if face == 2u32 {
+        // +Y
+        (a, 1.0f32, -b)
+    } else if face == 3u32 {
+        // -Y
+        (a, -1.0f32, b)
+    } else if face == 4u32 {
+        // +Z
+        (a, b, 1.0f32)
+    } else if face == 5u32 {
+        // -Z
+        (-a, b, -1.0f32)
+    } else {
+        (0.0f32, 0.0f32, 0.0f32)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Rayleigh + Mie atmospheric sky scattering batch.
+//
+// For each packed view direction `v` (normalized; zero/NaN/non-finite view
+// directions produce (0, 0, 0)):
+//   cos_t = clamp(dot(v, sun_dir), -1, 1)
+//   pr    = 0.0596831 * (1 + cos_t^2)                    [3/(16*pi)]
+//   pm    = (1 - g^2) / (4*pi * (1 + g^2 - 2*g*cos_t)^1.5)
+//   zen   = clamp(v.y, 0.02, 1)
+//   m     = 1 / (zen + 0.15)
+//   rgb   = sun_intensity * (beta_r * pr + beta_m * pm)
+//                     * (1 - exp(-m * 0.45))
+// where beta_r = (0.058, 0.135, 0.331) and beta_m = 0.021.
+//
+// Returns `count` on success, 0 for an empty batch, or -1i32 when any slice
+// bound is exceeded, `count` exceeds the i32 range, `sun_intensity` is not
+// finite/non-negative, `mie_g` is not finite or outside [-0.95, 0.95], or
+// `sun_dir3` is too short, non-finite, or zero-length (nothing written).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_rayleigh_mie_sky_batch(
+    view_dirs3: [f32],
+    count: u32,
+    sun_dir3: [f32],
+    sun_intensity: f32,
+    mie_g: f32,
+    mut out_rgb3: [f32],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(sun_intensity) || !(sun_intensity >= 0.0f32) {
+        return -1i32
+    }
+    if !std.f32.is_finite(mie_g) || !(mie_g >= -0.95f32) ||
+        !(mie_g <= 0.95f32) {
+        return -1i32
+    }
+    if sun_dir3.len() < 3u64 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    let need = n * 3u64
+    if view_dirs3.len() < need || out_rgb3.len() < need {
+        return -1i32
+    }
+
+    let (sun_x, sun_y, sun_z) = sky_normalize_dir3(
+        sun_dir3[0],
+        sun_dir3[1],
+        sun_dir3[2],
+    )
+    if sun_x == 0.0f32 && sun_y == 0.0f32 && sun_z == 0.0f32 {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let g = mie_g
+    let one_minus_g2 = 1.0f32 - g * g
+    let two_g = 2.0f32 * g
+    let beta_m = SKY_MIE_BETA
+    let phase_const = SKY_RAYLEIGH_PHASE
+    let four_pi = SKY_FOUR_PI
+
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 3u64
+        let (vx, vy, vz) = sky_normalize_dir3(
+            view_dirs3[base],
+            view_dirs3[base + 1u64],
+            view_dirs3[base + 2u64],
+        )
+        if vx == 0.0f32 && vy == 0.0f32 && vz == 0.0f32 {
+            out_rgb3[base] = 0.0f32
+            out_rgb3[base + 1u64] = 0.0f32
+            out_rgb3[base + 2u64] = 0.0f32
+            i += 1u64
+            continue
+        }
+
+        let cos_t = std.f32.clamp(
+            vx * sun_x + vy * sun_y + vz * sun_z,
+            -1.0f32,
+            1.0f32,
+        )
+        let pr = phase_const * (1.0f32 + cos_t * cos_t)
+        let mie_base = 1.0f32 + g * g - two_g * cos_t
+        let pm = one_minus_g2 /
+            (four_pi * std.f32.pow(mie_base, 1.5f32))
+
+        let zen = std.f32.clamp(vy, SKY_ZENITH_MIN, 1.0f32)
+        let airmass = 1.0f32 / (zen + SKY_AIRMASS_OFFSET)
+        let trans = 1.0f32 -
+            std.f32.exp(-airmass * SKY_EXTINCTION_SCALE)
+        let scale = sun_intensity * trans
+
+        let r = scale * (SKY_RAYLEIGH_BETA_R * pr + beta_m * pm)
+        let g_rad = scale * (SKY_RAYLEIGH_BETA_G * pr + beta_m * pm)
+        let b = scale * (SKY_RAYLEIGH_BETA_B * pr + beta_m * pm)
+
+        out_rgb3[base] = sky_sanitize_radiance(r)
+        out_rgb3[base + 1u64] = sky_sanitize_radiance(g_rad)
+        out_rgb3[base + 2u64] = sky_sanitize_radiance(b)
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Cubemap face UV -> unit direction batch.
+//
+// `face` selects the standard cubemap face:
+//   0: +X, 1: -X, 2: +Y, 3: -Y, 4: +Z, 5: -Z
+// Each UV pair in `uv2` maps u, v in [0, 1] to a = 2*u - 1, b = 1 - 2*v:
+//   0 (+X): ( 1, b, -a)   1 (-X): (-1, b,  a)
+//   2 (+Y): ( a, 1, -b)   3 (-Y): ( a,-1,  b)
+//   4 (+Z): ( a, b,  1)   5 (-Z): (-a, b, -1)
+// and the result is normalized to unit length. Non-finite UVs produce
+// (0, 0, 0) for that entry.
+//
+// Returns `count` on success, 0 for an empty batch, or -1i32 when `face > 5`,
+// `count` exceeds the i32 range, or either slice is too short (nothing
+// written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_cubemap_uv_to_dir_batch(
+    face: u32,
+    uv2: [f32],
+    count: u32,
+    mut out_dir3: [f32],
+) -> i32 {
+    if face > 5u32 {
+        return -1i32
+    }
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if uv2.len() < n * 2u64 || out_dir3.len() < n * 3u64 {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let ibase = i * 2u64
+        let obase = i * 3u64
+        let u = uv2[ibase]
+        let v = uv2[ibase + 1u64]
+        if !std.f32.is_finite(u) || !std.f32.is_finite(v) {
+            out_dir3[obase] = 0.0f32
+            out_dir3[obase + 1u64] = 0.0f32
+            out_dir3[obase + 2u64] = 0.0f32
+            i += 1u64
+            continue
+        }
+        let a = 2.0f32 * u - 1.0f32
+        let b = 1.0f32 - 2.0f32 * v
+        let (rx, ry, rz) = sky_cubemap_raw_dir(face, a, b)
+        let (dx, dy, dz) = sky_normalize_dir3(rx, ry, rz)
+        out_dir3[obase] = dx
+        out_dir3[obase + 1u64] = dy
+        out_dir3[obase + 2u64] = dz
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Equirectangular UV -> unit direction batch.
+//
+// For each UV pair in `uv2`:
+//   phi = (u - 0.5) * 2*pi
+//   theta = v * pi
+//   dir = (sin(theta)*sin(phi), cos(theta), sin(theta)*cos(phi))
+// Non-finite UVs (or inputs whose trig result is non-finite) produce
+// (0, 0, 0) for that entry.
+//
+// Returns `count` on success, 0 for an empty batch, or -1i32 when `count`
+// exceeds the i32 range or either slice is too short (nothing written on
+// error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_equirect_uv_to_dir_batch(
+    uv2: [f32],
+    count: u32,
+    mut out_dir3: [f32],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if uv2.len() < n * 2u64 || out_dir3.len() < n * 3u64 {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let two_pi = 2.0f32 * std.f32.PI
+    let i: u64 = 0u64
+    while i < n {
+        let ibase = i * 2u64
+        let obase = i * 3u64
+        let u = uv2[ibase]
+        let v = uv2[ibase + 1u64]
+        if !std.f32.is_finite(u) || !std.f32.is_finite(v) {
+            out_dir3[obase] = 0.0f32
+            out_dir3[obase + 1u64] = 0.0f32
+            out_dir3[obase + 2u64] = 0.0f32
+            i += 1u64
+            continue
+        }
+        let phi = (u - 0.5f32) * two_pi
+        let theta = v * std.f32.PI
+        if !std.f32.is_finite(phi) || !std.f32.is_finite(theta) {
+            out_dir3[obase] = 0.0f32
+            out_dir3[obase + 1u64] = 0.0f32
+            out_dir3[obase + 2u64] = 0.0f32
+            i += 1u64
+            continue
+        }
+        let sin_theta = std.f32.sin(theta)
+        let cos_theta = std.f32.cos(theta)
+        let sin_phi = std.f32.sin(phi)
+        let cos_phi = std.f32.cos(phi)
+        let dx = sin_theta * sin_phi
+        let dy = cos_theta
+        let dz = sin_theta * cos_phi
+        if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) ||
+            !std.f32.is_finite(dz) {
+            out_dir3[obase] = 0.0f32
+            out_dir3[obase + 1u64] = 0.0f32
+            out_dir3[obase + 2u64] = 0.0f32
+        } else {
+            out_dir3[obase] = dx
+            out_dir3[obase + 1u64] = dy
+            out_dir3[obase + 2u64] = dz
+        }
+        i += 1u64
+    }
+    count.to_i32()
+}

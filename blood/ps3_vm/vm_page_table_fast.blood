@@ -1,0 +1,262 @@
+namespace ps3_vm
+
+// ============================================================================
+// Portable PS3 virtual-memory page-table and allocator kernels
+//
+// Every kernel is 100% hardware-agnostic and works identically on all CPUs and
+// operating systems: it operates only on portable flat slices (`[u64]` page
+// bitmaps, `[u8]` protection tables, `[u32]` scalar outputs) and portable
+// integer primitives, with zero heap allocation and explicit bounds validation
+// before touching memory.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 1. PS3 32-bit guest address-space classifier
+//
+// Returns an O(1) region tag for a guest effective address:
+//   0 = UNMAPPED
+//   1 = MAIN_RAM   0x00010000..0x1FFFFFFF
+//   2 = USER_VM    0x20000000..0x2FFFFFFF
+//   3 = RSX_IO     0x30000000..0x3FFFFFFF
+//   4 = RSX_VRAM   0xC0000000..0xCFFFFFFF
+//   5 = STACK      0xD0000000..0xDFFFFFFF
+//   6 = SPU_LS     0xE0000000..0xEFFFFFFF
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vm_classify_region(ea: u32) -> u32 {
+    if ea >= 0x00010000u32 && ea <= 0x1FFFFFFFu32 {
+        return 1u32
+    }
+    if ea >= 0x20000000u32 && ea <= 0x2FFFFFFFu32 {
+        return 2u32
+    }
+    if ea >= 0x30000000u32 && ea <= 0x3FFFFFFFu32 {
+        return 3u32
+    }
+    if ea >= 0xC0000000u32 && ea <= 0xCFFFFFFFu32 {
+        return 4u32
+    }
+    if ea >= 0xD0000000u32 && ea <= 0xDFFFFFFFu32 {
+        return 5u32
+    }
+    if ea >= 0xE0000000u32 && ea <= 0xEFFFFFFFu32 {
+        return 6u32
+    }
+    0u32
+}
+
+// Set or clear a contiguous range of page bits in a 64-bit-word bitmap.
+// Bit 1 means allocated/used, bit 0 means free.  Callers guarantee `page_count`
+// is non-zero and the range lies within the bitmap capacity.
+@inline
+@overflow(wrap)
+priv fn vm_pt_apply_range(
+    mut bitmap: [u64],
+    start_page: u64,
+    page_count: u64,
+    mark_used: bool,
+) {
+    let end_page = start_page + page_count
+    let first_word = start_page >> 6u64
+    let last_word = (end_page - 1u64) >> 6u64
+    let w = first_word
+    while w <= last_word {
+        let word_base = w << 6u64
+        let lo = if start_page > word_base { start_page - word_base } else { 0u64 }
+        let hi = if end_page < word_base + 64u64 { end_page - word_base } else { 64u64 }
+        let lo_mask = if lo == 0u64 {
+            0xFFFFFFFFFFFFFFFFu64
+        } else {
+            0xFFFFFFFFFFFFFFFFu64 << lo
+        }
+        let hi_mask = if hi >= 64u64 {
+            0xFFFFFFFFFFFFFFFFu64
+        } else {
+            (1u64 << hi) - 1u64
+        }
+        let mask = lo_mask & hi_mask
+        if mark_used {
+            bitmap[w] = bitmap[w] | mask
+        } else {
+            bitmap[w] = bitmap[w] & (mask ^ 0xFFFFFFFFFFFFFFFFu64)
+        }
+        w += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2. First-fit contiguous page allocator over a 64-bit-word free/used bitmap
+//
+// Bit 1 marks an allocated page and bit 0 marks a free page.  The scan walks
+// words in ascending order, skipping fully-allocated (`0xFFFFFFFFFFFFFFFF`)
+// words in O(1), and finds runs of zero bits with `trailing_zeros`.  When a
+// contiguous run of `req_pages` fits, its bits are marked used and
+// `out_first[0]` receives the first page index.
+//
+// Returns 1 on success, 0 if no contiguous run fits, or -1 on invalid/OOB
+// inputs (empty output slice, zero total/request, or bitmap too small).
+// Bits beyond `total_pages` in the final word are ignored and never modified.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vm_bitmap_alloc_pages(
+    mut bitmap: [u64],
+    total_pages: u32,
+    req_pages: u32,
+    mut out_first: [u32],
+) -> i32 {
+    if out_first.len() < 1u64 || total_pages == 0u32 || req_pages == 0u32 {
+        return -1i32
+    }
+    let total = total_pages.to_u64()
+    let need_words = (total + 63u64) >> 6u64
+    if bitmap.len() < need_words {
+        return -1i32
+    }
+    let req = req_pages.to_u64()
+    if req > total {
+        return 0i32
+    }
+
+    let run_start: u64 = 0u64
+    let run_len: u64 = 0u64
+    let w: u64 = 0u64
+    while w < need_words {
+        let word_base = w << 6u64
+        let rem_bits = total - word_base
+        let valid_bits = if rem_bits >= 64u64 { 64u64 } else { rem_bits }
+        let raw = bitmap[w]
+        // Treat padding bits past `total_pages` as used so no run crosses them.
+        let masked = if valid_bits >= 64u64 {
+            raw
+        } else {
+            raw | (0xFFFFFFFFFFFFFFFFu64 << valid_bits)
+        }
+        // Free pages are zero bits; invert so each set bit is a free page.
+        let free = masked ^ 0xFFFFFFFFFFFFFFFFu64
+        if free == 0u64 {
+            // Fully allocated word: skip in O(1) and break any open run.
+            run_len = 0u64
+            w += 1u64
+            continue
+        }
+        let pos: u64 = 0u64
+        while pos < valid_bits {
+            let tz = std.u64.trailing_zeros(free >> pos)
+            let start = pos + tz
+            if start >= valid_bits {
+                // No further free bits in this word: any open run ends here.
+                run_len = 0u64
+                break
+            }
+            if start > pos {
+                // Skipped over used bits, so any earlier run is broken.
+                run_len = 0u64
+            }
+            let shifted = free >> start
+            let ones = std.u64.trailing_zeros(shifted ^ 0xFFFFFFFFFFFFFFFFu64)
+            let avail = valid_bits - start
+            let run = if ones > avail { avail } else { ones }
+            if run_len == 0u64 {
+                run_start = word_base + start
+            }
+            run_len += run
+            if run_len >= req {
+                vm_pt_apply_range(mut bitmap, run_start, req, true)
+                out_first[0] = run_start.to_u32()
+                return 1i32
+            }
+            pos = start + run
+        }
+        w += 1u64
+    }
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Contiguous page-range free over a 64-bit-word bitmap
+//
+// Clears bits `[first_page, first_page + page_count)` and returns 1 on success.
+// Returns -1 when the range exceeds `total_pages` or the bitmap is too small
+// for `total_pages`.  A zero-length range inside `[0, total_pages]` is a no-op
+// and returns 1.  Bits beyond `total_pages` are never touched.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vm_bitmap_free_pages(
+    mut bitmap: [u64],
+    total_pages: u32,
+    first_page: u32,
+    page_count: u32,
+) -> i32 {
+    let total = total_pages.to_u64()
+    let need_words = (total + 63u64) >> 6u64
+    if bitmap.len() < need_words {
+        return -1i32
+    }
+    let start = first_page.to_u64()
+    let count = page_count.to_u64()
+    if start > total || count > total - start {
+        return -1i32
+    }
+    if count == 0u64 {
+        return 1i32
+    }
+    vm_pt_apply_range(mut bitmap, start, count, false)
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 4. Page protection range check
+//
+// Verifies that every page spanned by `[ea, ea + size)` satisfies
+// `(prot_bytes[page] & req_mask) == req_mask`, where a page's index is
+// `ea >> page_shift`.  Bounds are validated for the whole range before any
+// protection bit is inspected, so OOB always reports -1 even if an earlier
+// page would have faulted.
+//
+// Returns 1 if the whole range is allowed, 0 if any page lacks a required bit,
+// or -1 if `page_shift` is invalid, the range leaves the 32-bit address space,
+// or the range touches a page index past `prot_bytes.len()`.  A zero-byte range
+// spans no pages and returns 1.  `req_mask == 0` always succeeds when in range.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vm_page_prot_check_range(
+    prot_bytes: [u8],
+    page_shift: u32,
+    ea: u32,
+    size: u32,
+    req_mask: u8,
+) -> i32 {
+    if page_shift > 31u32 {
+        return -1i32
+    }
+    if size == 0u32 {
+        return 1i32
+    }
+    let shift = page_shift.to_u64()
+    let start = ea.to_u64()
+    let end = start + size.to_u64()
+    if end > 0x100000000u64 {
+        return -1i32
+    }
+    let first_page = start >> shift
+    let last_page = (end - 1u64) >> shift
+    if last_page >= prot_bytes.len() {
+        return -1i32
+    }
+    let page = first_page
+    while page <= last_page {
+        if (prot_bytes[page] & req_mask) != req_mask {
+            return 0i32
+        }
+        page += 1u64
+    }
+    1i32
+}

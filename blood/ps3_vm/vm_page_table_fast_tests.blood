@@ -1,0 +1,485 @@
+namespace ps3_vm
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for vm_page_table_fast
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn vm_pt_t_set_used(mut bitmap: [u64], page: u32) {
+    let word = (page >> 6u32).to_u64()
+    let bit = (page & 63u32).to_u64()
+    bitmap[word] = bitmap[word] | (1u64 << bit)
+}
+
+@inline
+@overflow(wrap)
+priv fn vm_pt_t_is_used(bitmap: [u64], page: u32) -> bool {
+    let word = (page >> 6u32).to_u64()
+    let bit = (page & 63u32).to_u64()
+    ((bitmap[word] >> bit) & 1u64) != 0u64
+}
+
+@inline
+@overflow(wrap)
+priv fn vm_pt_t_all_bits_in_range_match(
+    bitmap: [u64],
+    first_page: u32,
+    page_count: u32,
+    expected: bool,
+) -> bool {
+    let p = first_page
+    let end = first_page + page_count
+    while p < end {
+        if vm_pt_t_is_used(bitmap, p) != expected {
+            return false
+        }
+        p += 1u32
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// 1. Region classifier
+// ----------------------------------------------------------------------------
+
+test "vm_page_table classify_region covers all PS3 regions and boundaries" {
+    // UNMAPPED holes: low 64 KiB, 0x40000000..0xBFFFFFFF, 0xF0000000..0xFFFFFFFF.
+    assert native_vm_classify_region(0x00000000u32) == 0u32
+    assert native_vm_classify_region(0x00000001u32) == 0u32
+    assert native_vm_classify_region(0x0000FFFFu32) == 0u32
+    assert native_vm_classify_region(0x40000000u32) == 0u32
+    assert native_vm_classify_region(0x7FFFFFFFu32) == 0u32
+    assert native_vm_classify_region(0xBFFFFFFFu32) == 0u32
+    assert native_vm_classify_region(0xF0000000u32) == 0u32
+    assert native_vm_classify_region(0xFFFFFFFFu32) == 0u32
+
+    // MAIN_RAM: 0x00010000..0x1FFFFFFF.
+    assert native_vm_classify_region(0x00010000u32) == 1u32
+    assert native_vm_classify_region(0x00010001u32) == 1u32
+    assert native_vm_classify_region(0x02000000u32) == 1u32
+    assert native_vm_classify_region(0x10000000u32) == 1u32
+    assert native_vm_classify_region(0x1FFFFFFEu32) == 1u32
+    assert native_vm_classify_region(0x1FFFFFFFu32) == 1u32
+
+    // USER_VM: 0x20000000..0x2FFFFFFF.
+    assert native_vm_classify_region(0x20000000u32) == 2u32
+    assert native_vm_classify_region(0x28000000u32) == 2u32
+    assert native_vm_classify_region(0x2FFFFFFFu32) == 2u32
+
+    // RSX_IO: 0x30000000..0x3FFFFFFF.
+    assert native_vm_classify_region(0x30000000u32) == 3u32
+    assert native_vm_classify_region(0x38000000u32) == 3u32
+    assert native_vm_classify_region(0x3FFFFFFFu32) == 3u32
+
+    // RSX_VRAM: 0xC0000000..0xCFFFFFFF.
+    assert native_vm_classify_region(0xC0000000u32) == 4u32
+    assert native_vm_classify_region(0xC8000000u32) == 4u32
+    assert native_vm_classify_region(0xCFFFFFFFu32) == 4u32
+
+    // STACK: 0xD0000000..0xDFFFFFFF.
+    assert native_vm_classify_region(0xD0000000u32) == 5u32
+    assert native_vm_classify_region(0xD8000000u32) == 5u32
+    assert native_vm_classify_region(0xDFFFFFFFu32) == 5u32
+
+    // SPU_LS: 0xE0000000..0xEFFFFFFF.
+    assert native_vm_classify_region(0xE0000000u32) == 6u32
+    assert native_vm_classify_region(0xE8000000u32) == 6u32
+    assert native_vm_classify_region(0xEFFFFFFFu32) == 6u32
+
+    // Neighbors just across each region boundary.
+    assert native_vm_classify_region(0x1FFFFFFFu32 + 1u32) == 2u32
+    assert native_vm_classify_region(0x2FFFFFFFu32 + 1u32) == 3u32
+    assert native_vm_classify_region(0x3FFFFFFFu32 + 1u32) == 0u32
+    assert native_vm_classify_region(0xBFFFFFFFu32 + 1u32) == 4u32
+    assert native_vm_classify_region(0xCFFFFFFFu32 + 1u32) == 5u32
+    assert native_vm_classify_region(0xDFFFFFFFu32 + 1u32) == 6u32
+    assert native_vm_classify_region(0xEFFFFFFFu32 + 1u32) == 0u32
+
+    // Dense sweep over the top nibble of the address space (each 256 MiB).
+    let nibble: u32 = 0u32
+    while nibble < 16u32 {
+        let base = nibble << 28u32
+        let got = native_vm_classify_region(base | 0x00123456u32)
+        let expect = if nibble == 0u32 || nibble == 1u32 {
+            1u32
+        } else if nibble == 2u32 {
+            2u32
+        } else if nibble == 3u32 {
+            3u32
+        } else if nibble == 0xCu32 {
+            4u32
+        } else if nibble == 0xDu32 {
+            5u32
+        } else if nibble == 0xEu32 {
+            6u32
+        } else {
+            0u32
+        }
+        assert got == expect
+        nibble += 1u32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2. Bitmap allocator
+// ----------------------------------------------------------------------------
+
+test "vm_page_table bitmap_alloc_pages first-fit and bit marking" {
+    let bm: [u64; 2] = [0u64; 2]
+    let out: [u32; 1] = [0xDEADu32]
+
+    assert native_vm_bitmap_alloc_pages(mut bm, 128u32, 1u32, mut out) == 1i32
+    assert out[0] == 0u32
+    assert bm[0] == 0x1u64
+    assert bm[1] == 0u64
+
+    assert native_vm_bitmap_alloc_pages(mut bm, 128u32, 3u32, mut out) == 1i32
+    assert out[0] == 1u32
+    assert bm[0] == 0xFu64
+    assert bm[1] == 0u64
+
+    // Free the middle run and confirm first-fit reuses the lowest hole.
+    assert native_vm_bitmap_free_pages(mut bm, 128u32, 1u32, 3u32) == 1i32
+    assert bm[0] == 0x1u64
+    assert native_vm_bitmap_alloc_pages(mut bm, 128u32, 2u32, mut out) == 1i32
+    assert out[0] == 1u32
+    assert bm[0] == 0x7u64
+    assert vm_pt_t_all_bits_in_range_match(bm, 0u32, 3u32, true)
+    assert vm_pt_t_all_bits_in_range_match(bm, 3u32, 125u32, false)
+}
+
+test "vm_page_table bitmap_alloc_pages fragmentation and no-fit" {
+    // Alternating free/used bits: every free page is isolated, so no 2-page run.
+    let bm: [u64; 2] = [0xAAAAAAAAAAAAAAAAu64, 0xAAAAAAAAAAAAAAAAu64]
+    let out: [u32; 1] = [0xCAFEu32]
+
+    assert native_vm_bitmap_alloc_pages(mut bm, 128u32, 2u32, mut out) == 0i32
+    assert out[0] == 0xCAFEu32
+    assert bm[0] == 0xAAAAAAAAAAAAAAAAu64
+    assert bm[1] == 0xAAAAAAAAAAAAAAAAu64
+
+    assert native_vm_bitmap_alloc_pages(mut bm, 128u32, 1u32, mut out) == 1i32
+    assert out[0] == 0u32
+    assert bm[0] == 0xAAAAAAAAAAAAAAABu64
+    // Next isolated free page is page 2.
+    assert native_vm_bitmap_alloc_pages(mut bm, 128u32, 1u32, mut out) == 1i32
+    assert out[0] == 2u32
+    assert bm[0] == 0xAAAAAAAAAAAAAAAFu64
+    assert native_vm_bitmap_alloc_pages(mut bm, 128u32, 2u32, mut out) == 0i32
+    assert out[0] == 2u32
+}
+
+test "vm_page_table bitmap_alloc_pages skips full words and partial words" {
+    // Two leading full used words must be skipped in O(1).
+    let bm: [u64; 4] = [
+        0xFFFFFFFFFFFFFFFFu64,
+        0xFFFFFFFFFFFFFFFFu64,
+        0u64,
+        0xFFFFFFFFFFFFFFFFu64,
+    ]
+    let out: [u32; 1] = [0u32]
+    assert native_vm_bitmap_alloc_pages(mut bm, 256u32, 5u32, mut out) == 1i32
+    assert out[0] == 128u32
+    assert bm[2] == 0x1Fu64
+    assert bm[0] == 0xFFFFFFFFFFFFFFFFu64
+    assert bm[1] == 0xFFFFFFFFFFFFFFFFu64
+    assert bm[3] == 0xFFFFFFFFFFFFFFFFu64
+
+    // One free page at the end of word 0 cannot pair across the full word 1.
+    let bm2: [u64; 4] = [
+        0x7FFFFFFFFFFFFFFFu64,
+        0xFFFFFFFFFFFFFFFFu64,
+        0u64,
+        0u64,
+    ]
+    assert native_vm_bitmap_alloc_pages(mut bm2, 256u32, 2u32, mut out) == 1i32
+    assert out[0] == 128u32
+    assert bm2[2] == 0x3u64
+
+    // Partial final word: total_pages=70 leaves only pages 64..69 allocatable.
+    let bm3: [u64; 2] = [0xFFFFFFFFFFFFFFFFu64, 0u64]
+    let out3: [u32; 1] = [0x1234u32]
+    assert native_vm_bitmap_alloc_pages(mut bm3, 70u32, 7u32, mut out3) == 0i32
+    assert out3[0] == 0x1234u32
+    assert bm3[1] == 0u64
+    assert native_vm_bitmap_alloc_pages(mut bm3, 70u32, 6u32, mut out3) == 1i32
+    assert out3[0] == 64u32
+    assert bm3[1] == 0x3Fu64
+    // Bits 70..127 are padding and must not satisfy a request.
+    assert native_vm_bitmap_alloc_pages(mut bm3, 70u32, 1u32, mut out3) == 0i32
+    assert bm3[1] == 0x3Fu64
+
+    // Padding bits pre-set to 1 in the final word do not disturb valid pages.
+    let bm4: [u64; 2] = [0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFC0u64]
+    let out4: [u32; 1] = [0u32]
+    assert native_vm_bitmap_alloc_pages(mut bm4, 70u32, 6u32, mut out4) == 1i32
+    assert out4[0] == 64u32
+    assert bm4[1] == 0xFFFFFFFFFFFFFFFFu64
+}
+
+test "vm_page_table bitmap_alloc_free_realloc across 64-page word boundaries" {
+    let bm: [u64; 4] = [0u64; 4]
+    let out: [u32; 1] = [0u32]
+
+    // Consume pages 0..61, leaving page 62 as the first free page.
+    assert native_vm_bitmap_alloc_pages(mut bm, 256u32, 62u32, mut out) == 1i32
+    assert out[0] == 0u32
+    assert bm[0] == 0x3FFFFFFFFFFFFFFFu64
+    assert bm[1] == 0u64
+
+    // Allocate 8 pages at 62..69 spanning the word 0 -> word 1 boundary.
+    assert native_vm_bitmap_alloc_pages(mut bm, 256u32, 8u32, mut out) == 1i32
+    assert out[0] == 62u32
+    assert bm[0] == 0xFFFFFFFFFFFFFFFFu64
+    assert bm[1] == 0x3Fu64
+
+    // Free the same cross-word range and check exact clearing.
+    assert native_vm_bitmap_free_pages(mut bm, 256u32, 62u32, 8u32) == 1i32
+    assert bm[0] == 0x3FFFFFFFFFFFFFFFu64
+    assert bm[1] == 0u64
+    assert vm_pt_t_all_bits_in_range_match(bm, 62u32, 8u32, false)
+
+    // Reallocate: first-fit returns the identical cross-word start.
+    assert native_vm_bitmap_alloc_pages(mut bm, 256u32, 8u32, mut out) == 1i32
+    assert out[0] == 62u32
+    assert bm[0] == 0xFFFFFFFFFFFFFFFFu64
+    assert bm[1] == 0x3Fu64
+
+    // Free everything, then allocate a 130-page run across three words.
+    assert native_vm_bitmap_free_pages(mut bm, 256u32, 0u32, 70u32) == 1i32
+    assert bm[0] == 0u64 && bm[1] == 0u64
+    assert native_vm_bitmap_alloc_pages(mut bm, 256u32, 130u32, mut out) == 1i32
+    assert out[0] == 0u32
+    assert bm[0] == 0xFFFFFFFFFFFFFFFFu64
+    assert bm[1] == 0xFFFFFFFFFFFFFFFFu64
+    assert bm[2] == 0x3u64
+    assert bm[3] == 0u64
+
+    // Next allocation starts right at page 130 and crosses into word 2.
+    assert native_vm_bitmap_alloc_pages(mut bm, 256u32, 3u32, mut out) == 1i32
+    assert out[0] == 130u32
+    assert bm[2] == 0x1Fu64
+    assert native_vm_bitmap_free_pages(mut bm, 256u32, 130u32, 3u32) == 1i32
+    assert bm[2] == 0x3u64
+    assert native_vm_bitmap_alloc_pages(mut bm, 256u32, 1u32, mut out) == 1i32
+    assert out[0] == 130u32
+    assert bm[2] == 0x7u64
+
+    // Free a single range that spans from word 0 into word 1 on a full bitmap.
+    let full: [u64; 2] = [0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64]
+    assert native_vm_bitmap_free_pages(mut full, 128u32, 63u32, 3u32) == 1i32
+    assert full[0] == 0x7FFFFFFFFFFFFFFFu64
+    assert full[1] == 0xFFFFFFFFFFFFFFFCu64
+    assert vm_pt_t_is_used(full, 62u32)
+    assert !vm_pt_t_is_used(full, 63u32)
+    assert !vm_pt_t_is_used(full, 64u32)
+    assert !vm_pt_t_is_used(full, 65u32)
+    assert vm_pt_t_is_used(full, 66u32)
+}
+
+test "vm_page_table bitmap_alloc_pages invalid requests and OOB safety" {
+    let bm: [u64; 1] = [0u64; 1]
+    let out: [u32; 1] = [0x5555u32]
+    let out0: [u32; 0] = []
+
+    assert native_vm_bitmap_alloc_pages(mut bm, 64u32, 1u32, mut out0) == -1i32
+    assert native_vm_bitmap_alloc_pages(mut bm, 0u32, 1u32, mut out) == -1i32
+    assert native_vm_bitmap_alloc_pages(mut bm, 64u32, 0u32, mut out) == -1i32
+    assert native_vm_bitmap_alloc_pages(mut bm, 65u32, 1u32, mut out) == -1i32
+    assert native_vm_bitmap_alloc_pages(mut bm, 0xFFFFFFFFu32, 1u32, mut out) == -1i32
+    assert native_vm_bitmap_alloc_pages(mut bm, 64u32, 65u32, mut out) == 0i32
+    assert out[0] == 0x5555u32
+    assert bm[0] == 0u64
+
+    let empty_bm: [u64; 0] = []
+    assert native_vm_bitmap_alloc_pages(mut empty_bm, 0u32, 1u32, mut out) == -1i32
+    assert native_vm_bitmap_alloc_pages(mut empty_bm, 1u32, 1u32, mut out) == -1i32
+    assert native_vm_bitmap_alloc_pages(mut empty_bm, 0u32, 0u32, mut out) == -1i32
+
+    // Single-page word: allocating the only page succeeds, next one fails.
+    let one: [u64; 1] = [0u64; 1]
+    assert native_vm_bitmap_alloc_pages(mut one, 1u32, 1u32, mut out) == 1i32
+    assert out[0] == 0u32
+    assert one[0] == 0x1u64
+    assert native_vm_bitmap_alloc_pages(mut one, 1u32, 1u32, mut out) == 0i32
+    assert out[0] == 0u32
+    assert one[0] == 0x1u64
+}
+
+test "vm_page_table bitmap_free_pages OOB and zero-length behavior" {
+    let bm: [u64; 2] = [0u64; 2]
+    assert native_vm_bitmap_free_pages(mut bm, 128u32, 0u32, 0u32) == 1i32
+    assert native_vm_bitmap_free_pages(mut bm, 128u32, 128u32, 0u32) == 1i32
+    assert native_vm_bitmap_free_pages(mut bm, 128u32, 129u32, 0u32) == -1i32
+    assert native_vm_bitmap_free_pages(mut bm, 128u32, 120u32, 9u32) == -1i32
+    assert native_vm_bitmap_free_pages(mut bm, 128u32, 128u32, 1u32) == -1i32
+    assert native_vm_bitmap_free_pages(mut bm, 128u32, 0xFFFFFFFFu32, 2u32) == -1i32
+    assert native_vm_bitmap_free_pages(mut bm, 129u32, 0u32, 1u32) == -1i32
+    assert bm[0] == 0u64 && bm[1] == 0u64
+
+    let empty_bm: [u64; 0] = []
+    assert native_vm_bitmap_free_pages(mut empty_bm, 0u32, 0u32, 0u32) == 1i32
+    assert native_vm_bitmap_free_pages(mut empty_bm, 0u32, 1u32, 0u32) == -1i32
+    assert native_vm_bitmap_free_pages(mut empty_bm, 1u32, 0u32, 1u32) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Page protection check
+// ----------------------------------------------------------------------------
+
+test "vm_page_table page_prot_check_range hit fault and boundary spanning" {
+    // 8 pages of 4 KiB at shift 12:
+    //   0=RW, 1=R, 2=RWX, 3=NONE, 4=RW, 5=RX, 6=RW, 7=RW
+    let prot: [u8; 8] = [3u8, 1u8, 7u8, 0u8, 3u8, 5u8, 3u8, 3u8]
+
+    // Single-page hits and faults.
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x0000u32, 1u32, 3u8) == 1i32
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x0FFFu32, 1u32, 1u8) == 1i32
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x1000u32, 0x1000u32, 3u8) == 0i32
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x1000u32, 0x1000u32, 1u8) == 1i32
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x5000u32, 0x1000u32, 5u8) == 1i32
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x5000u32, 0x1000u32, 7u8) == 0i32
+    // Page 3 is PROT_NONE: even a zero required mask passes, any bit faults.
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x3000u32, 0x1000u32, 0u8) == 1i32
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x3000u32, 0x1000u32, 1u8) == 0i32
+
+    // Cross-boundary ranges: 0x0FF0..0x100F spans pages 0 and 1.
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x0FF0u32, 0x20u32, 1u8) == 1i32
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x0FF0u32, 0x20u32, 3u8) == 0i32
+    // 0x1FFF..0x2000 spans pages 1 and 2; page 1 lacks write.
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x1FFFu32, 2u32, 1u8) == 1i32
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x1FFFu32, 2u32, 2u8) == 0i32
+    // Pages 2..3 include PROT_NONE page 3, fault is at the end of the range.
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x2000u32, 0x2000u32, 7u8) == 0i32
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x2000u32, 0x1000u32, 7u8) == 1i32
+    // Pages 6..7 both RW.
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x6000u32, 0x2000u32, 3u8) == 1i32
+    // Last byte of the protection table.
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x7FFFu32, 1u32, 3u8) == 1i32
+    // Subset mask (READ only) over RW pages succeeds.
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x0000u32, 0x1000u32, 1u8) == 1i32
+    // Mask zero always succeeds for in-range pages.
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x0000u32, 0x8000u32, 0u8) == 1i32
+}
+
+test "vm_page_table page_prot_check_range page shifts and empty ranges" {
+    let p16: [u8; 4] = [1u8, 3u8, 3u8, 7u8]
+    // Shift 16: 64 KiB pages.
+    assert native_vm_page_prot_check_range(p16, 16u32, 0x0000FFFFu32, 2u32, 1u8) == 1i32
+    assert native_vm_page_prot_check_range(p16, 16u32, 0x0000FFFFu32, 2u32, 3u8) == 0i32
+    assert native_vm_page_prot_check_range(p16, 16u32, 0x0001FFFEu32, 4u32, 3u8) == 1i32
+    assert native_vm_page_prot_check_range(p16, 16u32, 0x0002FFFFu32, 2u32, 3u8) == 1i32
+    assert native_vm_page_prot_check_range(p16, 16u32, 0x0002FFFFu32, 2u32, 7u8) == 0i32
+
+    let p20: [u8; 4] = [3u8, 3u8, 1u8, 1u8]
+    // Shift 20: 1 MiB pages.
+    assert native_vm_page_prot_check_range(p20, 20u32, 0x000FFFFFu32, 2u32, 3u8) == 1i32
+    assert native_vm_page_prot_check_range(p20, 20u32, 0x001FFFFFu32, 2u32, 3u8) == 0i32
+    assert native_vm_page_prot_check_range(p20, 20u32, 0x002FFFFFu32, 2u32, 1u8) == 1i32
+
+    let p0: [u8; 4] = [1u8, 3u8, 3u8, 7u8]
+    // Shift 0: byte-granular pages.
+    assert native_vm_page_prot_check_range(p0, 0u32, 1u32, 2u32, 3u8) == 1i32
+    assert native_vm_page_prot_check_range(p0, 0u32, 0u32, 2u32, 3u8) == 0i32
+    assert native_vm_page_prot_check_range(p0, 0u32, 3u32, 1u32, 7u8) == 1i32
+
+    // Empty range spans no pages and succeeds regardless of the table.
+    let empty: [u8; 0] = []
+    assert native_vm_page_prot_check_range(empty, 12u32, 0xFFFFFFFFu32, 0u32, 7u8) == 1i32
+    assert native_vm_page_prot_check_range(p16, 16u32, 0xFFFFFFFFu32, 0u32, 7u8) == 1i32
+}
+
+test "vm_page_table page_prot_check_range OOB safety" {
+    // Page 0 is PROT_NONE so we can prove OOB wins over an earlier fault.
+    let prot: [u8; 4] = [0u8, 3u8, 3u8, 3u8]
+
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x4000u32, 1u32, 1u8) == -1i32
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x3FFFu32, 2u32, 1u8) == -1i32
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x3FFFu32, 1u32, 1u8) == 1i32
+    // Range starts on a faulting page and ends one page past the table.
+    assert native_vm_page_prot_check_range(prot, 12u32, 0x0FFFu32, 0x4002u32, 7u8) == -1i32
+    // Range would leave the 32-bit address space.
+    assert native_vm_page_prot_check_range(prot, 12u32, 0xFFFFFFF0u32, 0x20u32, 1u8) == -1i32
+    assert native_vm_page_prot_check_range(prot, 12u32, 0xFFFFFFFFu32, 2u32, 1u8) == -1i32
+
+    // Shift 31 (2 GiB pages): two entries cover the entire 4 GiB space.
+    let big: [u8; 2] = [3u8, 1u8]
+    assert native_vm_page_prot_check_range(big, 31u32, 0x7FFFFFF0u32, 0x20u32, 1u8) == 1i32
+    assert native_vm_page_prot_check_range(big, 31u32, 0x80000000u32, 0x80000000u32, 1u8) == 1i32
+    assert native_vm_page_prot_check_range(big, 31u32, 0x80000000u32, 0x80000000u32, 3u8) == 0i32
+    assert native_vm_page_prot_check_range(big, 31u32, 0x80000000u32, 0x80000001u32, 1u8) == -1i32
+
+    // Empty table with a non-empty range is OOB; empty range is still allowed.
+    let empty: [u8; 0] = []
+    assert native_vm_page_prot_check_range(empty, 12u32, 0u32, 1u32, 1u8) == -1i32
+    assert native_vm_page_prot_check_range(empty, 12u32, 0u32, 0u32, 1u8) == 1i32
+
+    // Invalid page shifts.
+    assert native_vm_page_prot_check_range(prot, 32u32, 0u32, 0u32, 1u8) == -1i32
+    assert native_vm_page_prot_check_range(prot, 32u32, 0u32, 1u32, 1u8) == -1i32
+    assert native_vm_page_prot_check_range(prot, 0xFFFFFFFFu32, 0u32, 1u32, 1u8) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn vm_pt_t_zero_alloc_classify(ea: u32) -> u32 {
+    native_vm_classify_region(ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vm_pt_t_zero_alloc_alloc(
+    mut bitmap: [u64],
+    total_pages: u32,
+    req_pages: u32,
+    mut out_first: [u32],
+) -> i32 {
+    native_vm_bitmap_alloc_pages(mut bitmap, total_pages, req_pages, mut out_first)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vm_pt_t_zero_alloc_free(
+    mut bitmap: [u64],
+    total_pages: u32,
+    first_page: u32,
+    page_count: u32,
+) -> i32 {
+    native_vm_bitmap_free_pages(mut bitmap, total_pages, first_page, page_count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vm_pt_t_zero_alloc_prot(
+    prot_bytes: [u8],
+    page_shift: u32,
+    ea: u32,
+    size: u32,
+    req_mask: u8,
+) -> i32 {
+    native_vm_page_prot_check_range(prot_bytes, page_shift, ea, size, req_mask)
+}
+
+test "vm_page_table kernels run under @budget(max_heap_allocs: 0)" {
+    assert vm_pt_t_zero_alloc_classify(0x00010000u32) == 1u32
+    assert vm_pt_t_zero_alloc_classify(0xD0000000u32) == 5u32
+    assert vm_pt_t_zero_alloc_classify(0xF0000000u32) == 0u32
+
+    let bm: [u64; 4] = [0xFFFFFFFFFFFFFFFFu64, 0u64, 0u64, 0u64]
+    let out: [u32; 1] = [0u32]
+    assert vm_pt_t_zero_alloc_alloc(mut bm, 256u32, 70u32, mut out) == 1i32
+    assert out[0] == 64u32
+    assert vm_pt_t_zero_alloc_alloc(mut bm, 256u32, 5u32, mut out) == 1i32
+    assert out[0] == 134u32
+    assert vm_pt_t_zero_alloc_free(mut bm, 256u32, 64u32, 75u32) == 1i32
+    assert vm_pt_t_zero_alloc_alloc(mut bm, 256u32, 3u32, mut out) == 1i32
+    assert out[0] == 64u32
+    assert vm_pt_t_zero_alloc_alloc(mut bm, 256u32, 300u32, mut out) == 0i32
+    assert vm_pt_t_zero_alloc_free(mut bm, 256u32, 200u32, 57u32) == -1i32
+
+    let prot: [u8; 8] = [3u8, 3u8, 3u8, 1u8, 7u8, 7u8, 7u8, 7u8]
+    assert vm_pt_t_zero_alloc_prot(prot, 12u32, 0x1FF0u32, 0x1010u32, 3u8) == 1i32
+    assert vm_pt_t_zero_alloc_prot(prot, 12u32, 0x2FF0u32, 0x1010u32, 3u8) == 0i32
+    assert vm_pt_t_zero_alloc_prot(prot, 12u32, 0x8000u32, 1u32, 1u8) == -1i32
+}

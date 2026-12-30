@@ -1,0 +1,461 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX RGBA8 upscale and RCAS sharpening kernels
+//
+// Hardware-agnostic, zero-allocation implementations using only portable
+// `std.f32`, `std.u32` and `std.bytes` operations. No architecture or vendor
+// intrinsics are used:
+//   - Center-aligned RGBA8 bilinear scaler (upscale and downscale)
+//   - 4-tap Catmull-Rom cubic horizontal row scaler
+//   - Ringing-free 5-tap cross RCAS contrast-adaptive sharpener
+//
+// Every kernel validates all dimensions and slice bounds before writing;
+// rejected calls return -1 and leave the destination untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Clamp a floating-point channel value to [0..255] and round to nearest
+// (half up) using only portable f32 operations.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn ups_f32_to_u8(v: f32) -> u32 {
+    std.f32.to_u32_sat(std.f32.clamp(v, 0.0f32, 255.0f32) + 0.5f32)
+}
+
+// ----------------------------------------------------------------------------
+// Bilinear blend of one RGBA8 channel from four clamped source texels.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn ups_bilinear_channel(
+    src: [u8],
+    o00: u64,
+    o10: u64,
+    o01: u64,
+    o11: u64,
+    ch: u64,
+    w00: f32,
+    w10: f32,
+    w01: f32,
+    w11: f32,
+) -> u32 {
+    let v = src[o00 + ch].to_f32() * w00 +
+        src[o10 + ch].to_f32() * w10 +
+        src[o01 + ch].to_f32() * w01 +
+        src[o11 + ch].to_f32() * w11
+    ups_f32_to_u8(v)
+}
+
+// ----------------------------------------------------------------------------
+// Center-aligned RGBA8 bilinear scale.
+//
+// For each destination pixel (dx, dy):
+//   sx = (dx + 0.5) * (src_w / dst_w) - 0.5, clamped to [0, src_w - 1]
+//   sy = (dy + 0.5) * (src_h / dst_h) - 0.5, clamped to [0, src_h - 1]
+// The four surrounding texels are blended bilinearly across all four RGBA8
+// channels and rounded to u8. Works for both upscaling and downscaling.
+//
+// Returns the number of destination pixels written, or -1 when any dimension
+// is zero, the destination pixel count overflows i32, or either slice is too
+// short. Destination is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_bilinear_scale_rgba8(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    mut dst: [u8],
+    dst_w: u32,
+    dst_h: u32,
+) -> i32 {
+    if src_w < 1u32 || src_h < 1u32 || dst_w < 1u32 || dst_h < 1u32 {
+        return -1i32
+    }
+    if src_w > 0x7FFFFFFFu32 || src_h > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let src_pixels = src_w.to_u64() * src_h.to_u64()
+    let dst_pixels = dst_w.to_u64() * dst_h.to_u64()
+    if dst_pixels > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if src.len() < src_pixels * 4u64 || dst.len() < dst_pixels * 4u64 {
+        return -1i32
+    }
+
+    let sw = src_w.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let scale_x = src_w.to_f32() / dst_w.to_f32()
+    let scale_y = src_h.to_f32() / dst_h.to_f32()
+    let max_x = (src_w - 1u32).to_f32()
+    let max_y = (src_h - 1u32).to_f32()
+    let max_xi = sw - 1u64
+    let max_yi = src_h.to_u64() - 1u64
+    let src_row_bytes = sw * 4u64
+    let dst_row_bytes = dw * 4u64
+
+    let dy: u64 = 0u64
+    while dy < dh {
+        let sy = std.f32.clamp(
+            (dy.to_f32() + 0.5f32) * scale_y - 0.5f32,
+            0.0f32,
+            max_y,
+        )
+        let iy0f = std.f32.floor(sy)
+        let fy = sy - iy0f
+        let iy0 = iy0f.to_i32().to_u32().to_u64()
+        let iy1 = if iy0 + 1u64 > max_yi { max_yi } else { iy0 + 1u64 }
+        let row0 = iy0 * src_row_bytes
+        let row1 = iy1 * src_row_bytes
+        let drow = dy * dst_row_bytes
+        let dx: u64 = 0u64
+        while dx < dw {
+            let sx = std.f32.clamp(
+                (dx.to_f32() + 0.5f32) * scale_x - 0.5f32,
+                0.0f32,
+                max_x,
+            )
+            let ix0f = std.f32.floor(sx)
+            let fx = sx - ix0f
+            let ix0 = ix0f.to_i32().to_u32().to_u64()
+            let ix1 = if ix0 + 1u64 > max_xi { max_xi } else { ix0 + 1u64 }
+            let o00 = row0 + ix0 * 4u64
+            let o10 = row0 + ix1 * 4u64
+            let o01 = row1 + ix0 * 4u64
+            let o11 = row1 + ix1 * 4u64
+            let ifx = 1.0f32 - fx
+            let ify = 1.0f32 - fy
+            let w00 = ifx * ify
+            let w10 = fx * ify
+            let w01 = ifx * fy
+            let w11 = fx * fy
+            let r = ups_bilinear_channel(
+                src,
+                o00,
+                o10,
+                o01,
+                o11,
+                0u64,
+                w00,
+                w10,
+                w01,
+                w11,
+            )
+            let g = ups_bilinear_channel(
+                src,
+                o00,
+                o10,
+                o01,
+                o11,
+                1u64,
+                w00,
+                w10,
+                w01,
+                w11,
+            )
+            let b = ups_bilinear_channel(
+                src,
+                o00,
+                o10,
+                o01,
+                o11,
+                2u64,
+                w00,
+                w10,
+                w01,
+                w11,
+            )
+            let a = ups_bilinear_channel(
+                src,
+                o00,
+                o10,
+                o01,
+                o11,
+                3u64,
+                w00,
+                w10,
+                w01,
+                w11,
+            )
+            let packed = r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+            std.bytes.store_u32_le_slice(mut dst, drow + dx * 4u64, packed)
+            dx += 1u64
+        }
+        dy += 1u64
+    }
+    dst_pixels.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Catmull-Rom cubic blend of one RGBA8 channel from four clamped taps.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn ups_cubic_channel(
+    src_row: [u8],
+    o0: u64,
+    o1: u64,
+    o2: u64,
+    o3: u64,
+    ch: u64,
+    w0: f32,
+    w1: f32,
+    w2: f32,
+    w3: f32,
+) -> u32 {
+    let v = src_row[o0 + ch].to_f32() * w0 +
+        src_row[o1 + ch].to_f32() * w1 +
+        src_row[o2 + ch].to_f32() * w2 +
+        src_row[o3 + ch].to_f32() * w3
+    ups_f32_to_u8(v)
+}
+
+// ----------------------------------------------------------------------------
+// 4-tap Catmull-Rom cubic horizontal RGBA8 row scaler.
+//
+// Sample coordinate along X uses the same center-aligned mapping:
+//   sx = (dx + 0.5) * (src_w / dst_w) - 0.5, clamped to [0, src_w - 1]
+// The four taps are at floor(sx) + [-1, 0, 1, 2], each index clamped to
+// [0, src_w - 1]. Catmull-Rom weights:
+//   w0 = -0.5t^3 + t^2 - 0.5t
+//   w1 =  1.5t^3 - 2.5t^2 + 1
+//   w2 = -1.5t^3 + 2t^2 + 0.5t
+//   w3 =  0.5t^3 - 0.5t^2
+// Every channel is clamped to [0..255] and rounded to u8.
+//
+// Returns dst_w, or -1 when either width is zero, dst_w overflows i32, or
+// either slice is too short. Destination is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_bicubic_row_rgba8(
+    src_row: [u8],
+    src_w: u32,
+    mut dst_row: [u8],
+    dst_w: u32,
+) -> i32 {
+    if src_w < 1u32 || dst_w < 1u32 {
+        return -1i32
+    }
+    if src_w > 0x7FFFFFFFu32 || dst_w > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let src_bytes = src_w.to_u64() * 4u64
+    let dst_bytes = dst_w.to_u64() * 4u64
+    if src_row.len() < src_bytes || dst_row.len() < dst_bytes {
+        return -1i32
+    }
+
+    let scale_x = src_w.to_f32() / dst_w.to_f32()
+    let max_x = (src_w - 1u32).to_f32()
+    let max_xi = src_w.to_u64() - 1u64
+    let dx: u64 = 0u64
+    while dx < dst_w.to_u64() {
+        let sx = std.f32.clamp(
+            (dx.to_f32() + 0.5f32) * scale_x - 0.5f32,
+            0.0f32,
+            max_x,
+        )
+        let ix0f = std.f32.floor(sx)
+        let t = sx - ix0f
+        let ix = ix0f.to_i32().to_u32()
+        let xm1 = if ix == 0u32 { 0u32 } else { ix - 1u32 }
+        let xp1 = if ix + 1u32 > src_w - 1u32 {
+            max_xi.to_u32()
+        } else {
+            ix + 1u32
+        }
+        let xp2 = if ix + 2u32 > src_w - 1u32 {
+            max_xi.to_u32()
+        } else {
+            ix + 2u32
+        }
+        let t2 = t * t
+        let t3 = t2 * t
+        let w0 = -0.5f32 * t3 + t2 - 0.5f32 * t
+        let w1 = 1.5f32 * t3 - 2.5f32 * t2 + 1.0f32
+        let w2 = -1.5f32 * t3 + 2.0f32 * t2 + 0.5f32 * t
+        let w3 = 0.5f32 * t3 - 0.5f32 * t2
+        let o0 = xm1.to_u64() * 4u64
+        let o1 = ix.to_u64() * 4u64
+        let o2 = xp1.to_u64() * 4u64
+        let o3 = xp2.to_u64() * 4u64
+        let r = ups_cubic_channel(
+            src_row,
+            o0,
+            o1,
+            o2,
+            o3,
+            0u64,
+            w0,
+            w1,
+            w2,
+            w3,
+        )
+        let g = ups_cubic_channel(
+            src_row,
+            o0,
+            o1,
+            o2,
+            o3,
+            1u64,
+            w0,
+            w1,
+            w2,
+            w3,
+        )
+        let b = ups_cubic_channel(
+            src_row,
+            o0,
+            o1,
+            o2,
+            o3,
+            2u64,
+            w0,
+            w1,
+            w2,
+            w3,
+        )
+        let a = ups_cubic_channel(
+            src_row,
+            o0,
+            o1,
+            o2,
+            o3,
+            3u64,
+            w0,
+            w1,
+            w2,
+            w3,
+        )
+        let packed = r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+        std.bytes.store_u32_le_slice(mut dst_row, dx * 4u64, packed)
+        dx += 1u64
+    }
+    dst_w.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Ringing-free adaptive RCAS sharpening for one RGB channel.
+//
+//   min4 = min(N, S, W, E), max4 = max(N, S, W, E)
+//   lobe = -0.18 * sharpness * min(min4, 255 - max4) / max(max4, 1)
+//          clamped to [-0.18, 0.0]
+//   out  = (C + lobe * (N + S + W + E)) / (1 + 4 * lobe)
+//
+// The negative lobe is scaled down near white so highlights never ring or
+// clip, and the result is clamped to [0..255].
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn ups_rcas_channel(
+    c: f32,
+    n: f32,
+    s: f32,
+    w: f32,
+    e: f32,
+    sharpness: f32,
+) -> u32 {
+    let min4 = std.f32.min(std.f32.min(n, s), std.f32.min(w, e))
+    let max4 = std.f32.max(std.f32.max(n, s), std.f32.max(w, e))
+    let lobe_raw = (-0.18f32 * sharpness *
+        std.f32.min(min4, 255.0f32 - max4)) /
+        std.f32.max(max4, 1.0f32)
+    let lobe = std.f32.clamp(lobe_raw, -0.18f32, 0.0f32)
+    let out = (c + lobe * (n + s + w + e)) / (1.0f32 + 4.0f32 * lobe)
+    ups_f32_to_u8(out)
+}
+
+// ----------------------------------------------------------------------------
+// Ringing-free 5-tap cross RCAS contrast-adaptive sharpening (RGBA8 2D).
+//
+// Each pixel is sharpened using its center and four edge-clamped neighbors
+// (N, S, W, E). The adaptive negative lobe is bounded to [-0.18, 0.0] and
+// shrinks near white, preventing ringing and highlight clipping. Alpha is
+// preserved unchanged from the source center pixel.
+//
+// sharpness must be finite and within [0.0, 1.0]; 0.0 is an exact identity.
+// Returns the number of pixels written, or -1 when a dimension is zero,
+// sharpness is out of range / non-finite, the pixel count overflows i32, or
+// either slice is too short. Destination is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_rcas_sharpen_2d_rgba8(
+    src: [u8],
+    width: u32,
+    height: u32,
+    sharpness: f32,
+    mut dst: [u8],
+) -> i32 {
+    if width < 1u32 || height < 1u32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(sharpness) ||
+        sharpness < 0.0f32 || sharpness > 1.0f32 {
+        return -1i32
+    }
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let bytes = pixels * 4u64
+    if src.len() < bytes || dst.len() < bytes {
+        return -1i32
+    }
+
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let y: u64 = 0u64
+    while y < h64 {
+        let yn = if y == 0u64 { 0u64 } else { y - 1u64 }
+        let ys = if y + 1u64 >= h64 { h64 - 1u64 } else { y + 1u64 }
+        let x: u64 = 0u64
+        while x < w64 {
+            let xw = if x == 0u64 { 0u64 } else { x - 1u64 }
+            let xe = if x + 1u64 >= w64 { w64 - 1u64 } else { x + 1u64 }
+            let coff = (y * w64 + x) * 4u64
+            let noff = (yn * w64 + x) * 4u64
+            let soff = (ys * w64 + x) * 4u64
+            let woff = (y * w64 + xw) * 4u64
+            let eoff = (y * w64 + xe) * 4u64
+            let r = ups_rcas_channel(
+                src[coff].to_f32(),
+                src[noff].to_f32(),
+                src[soff].to_f32(),
+                src[woff].to_f32(),
+                src[eoff].to_f32(),
+                sharpness,
+            )
+            let g = ups_rcas_channel(
+                src[coff + 1u64].to_f32(),
+                src[noff + 1u64].to_f32(),
+                src[soff + 1u64].to_f32(),
+                src[woff + 1u64].to_f32(),
+                src[eoff + 1u64].to_f32(),
+                sharpness,
+            )
+            let b = ups_rcas_channel(
+                src[coff + 2u64].to_f32(),
+                src[noff + 2u64].to_f32(),
+                src[soff + 2u64].to_f32(),
+                src[woff + 2u64].to_f32(),
+                src[eoff + 2u64].to_f32(),
+                sharpness,
+            )
+            let a = src[coff + 3u64].to_u32()
+            let packed = r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+            std.bytes.store_u32_le_slice(mut dst, coff, packed)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    pixels.to_i32()
+}

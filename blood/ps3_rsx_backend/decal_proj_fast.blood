@@ -1,0 +1,313 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX Blood 0.0.28 OBB decal projector, 3D Sutherland-Hodgman convex
+// polygon plane clipper and normal-angle fade batch kernels
+//
+// 100% hardware-agnostic: only portable `std.f32` and `std.u32` scalar
+// operations are used, with no architecture- or vendor-specific intrinsics.
+// All kernels are zero-allocation and validate every slice bound and scalar
+// parameter before writing any output. Invalid calls return -1 and leave
+// outputs untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Kernel 1: OBB decal UV projection batch.
+//
+// `inv_mat12` is a row-major 3x4 world -> OBB-local affine matrix:
+//   [m00, m01, m02, tx,
+//    m10, m11, m12, ty,
+//    m20, m21, m22, tz]
+// mapping the OBB volume to [-0.5, 0.5]^3. For each point p:
+//   local = M * p + t
+// A point is inside iff |lx| <= 0.5 && |ly| <= 0.5 && |lz| <= 0.5
+// (NaN comparisons are false => outside). `out_uv2[2*i..2*i+2]` receives
+// `[lx + 0.5, ly + 0.5]`.
+//
+// Returns the total inside count (>= 0), or -1 on invalid/OOB input
+// (outputs untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_obb_project_uv_batch(
+    pts3: [f32],
+    count: u32,
+    inv_mat12: [f32],
+    mut out_inside: [u8],
+    mut out_uv2: [f32],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if pts3.len() < n * 3u64 || inv_mat12.len() < 12u64 {
+        return -1i32
+    }
+    if out_inside.len() < n || out_uv2.len() < n * 2u64 {
+        return -1i32
+    }
+
+    let m00 = inv_mat12[0]
+    let m01 = inv_mat12[1]
+    let m02 = inv_mat12[2]
+    let tx = inv_mat12[3]
+    let m10 = inv_mat12[4]
+    let m11 = inv_mat12[5]
+    let m12 = inv_mat12[6]
+    let ty = inv_mat12[7]
+    let m20 = inv_mat12[8]
+    let m21 = inv_mat12[9]
+    let m22 = inv_mat12[10]
+    let tz = inv_mat12[11]
+    if !std.f32.is_finite(m00) || !std.f32.is_finite(m01) ||
+        !std.f32.is_finite(m02) || !std.f32.is_finite(tx) ||
+        !std.f32.is_finite(m10) || !std.f32.is_finite(m11) ||
+        !std.f32.is_finite(m12) || !std.f32.is_finite(ty) ||
+        !std.f32.is_finite(m20) || !std.f32.is_finite(m21) ||
+        !std.f32.is_finite(m22) || !std.f32.is_finite(tz) {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let inside_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let off = i * 3u64
+        let x = pts3[off]
+        let y = pts3[off + 1u64]
+        let z = pts3[off + 2u64]
+        let lx = ((m00 * x + m01 * y) + m02 * z) + tx
+        let ly = ((m10 * x + m11 * y) + m12 * z) + ty
+        let lz = ((m20 * x + m21 * y) + m22 * z) + tz
+        let inside = (std.f32.abs(lx) <= 0.5f32) &&
+            (std.f32.abs(ly) <= 0.5f32) &&
+            (std.f32.abs(lz) <= 0.5f32)
+        if inside {
+            out_inside[i] = 1u8
+            inside_count += 1u64
+        } else {
+            out_inside[i] = 0u8
+        }
+        let uv_off = i * 2u64
+        out_uv2[uv_off] = lx + 0.5f32
+        out_uv2[uv_off + 1u64] = ly + 0.5f32
+        i += 1u64
+    }
+    inside_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: Sutherland-Hodgman 3D convex polygon plane clipper.
+//
+// Clips the input polygon against the half-space
+//   plane4[0]*x + plane4[1]*y + plane4[2]*z + plane4[3] >= 0.0
+// keeping vertices on the positive side (boundary inclusive). `in_count` is
+// limited to 16 vertices. Intersection points are linearly interpolated along
+// crossing edges and lie exactly on the plane in exact arithmetic.
+//
+// Returns the output vertex count (>= 0), -1 on invalid/OOB input (output
+// untouched), or -2 when the clipped vertex count exceeds `max_out` (output
+// untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_clip_poly_plane_3d(
+    in_pts3: [f32],
+    in_count: u32,
+    plane4: [f32],
+    mut out_pts3: [f32],
+    max_out: u32,
+) -> i32 {
+    if in_count > 16u32 {
+        return -1i32
+    }
+    let n = in_count.to_u64()
+    if in_pts3.len() < n * 3u64 {
+        return -1i32
+    }
+    if plane4.len() < 4u64 {
+        return -1i32
+    }
+    if out_pts3.len() < max_out.to_u64() * 3u64 {
+        return -1i32
+    }
+    let pa = plane4[0]
+    let pb = plane4[1]
+    let pc = plane4[2]
+    let pd = plane4[3]
+    if !std.f32.is_finite(pa) || !std.f32.is_finite(pb) ||
+        !std.f32.is_finite(pc) || !std.f32.is_finite(pd) {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    // Each input edge emits at most two vertices (an intersection and the
+    // entering vertex), so 16 edges produce at most 32 vertices.
+    let buf: [f32; 96] = [0.0f32; 96]
+    let out_n: u64 = 0u64
+
+    let prev = n - 1u64
+    let px = in_pts3[prev * 3u64]
+    let py = in_pts3[prev * 3u64 + 1u64]
+    let pz = in_pts3[prev * 3u64 + 2u64]
+    let pd_prev = ((pa * px + pb * py) + pc * pz) + pd
+    let prev_in = pd_prev >= 0.0f32
+
+    let i: u64 = 0u64
+    while i < n {
+        let off = i * 3u64
+        let cx = in_pts3[off]
+        let cy = in_pts3[off + 1u64]
+        let cz = in_pts3[off + 2u64]
+        let cd = ((pa * cx + pb * cy) + pc * cz) + pd
+        let cur_in = cd >= 0.0f32
+
+        if cur_in {
+            if !prev_in {
+                // Entering edge: emit the crossing point unless the current
+                // vertex lies exactly on the plane (it is emitted just below).
+                if cd > 0.0f32 && std.f32.is_finite(pd_prev) &&
+                    std.f32.is_finite(cd) {
+                    let denom = pd_prev - cd
+                    let t_raw = pd_prev / denom
+                    let t = if std.f32.is_finite(t_raw) {
+                        std.f32.clamp(t_raw, 0.0f32, 1.0f32)
+                    } else {
+                        0.0f32
+                    }
+                    let bo = out_n * 3u64
+                    buf[bo] = px + t * (cx - px)
+                    buf[bo + 1u64] = py + t * (cy - py)
+                    buf[bo + 2u64] = pz + t * (cz - pz)
+                    out_n += 1u64
+                }
+            }
+            let bo = out_n * 3u64
+            buf[bo] = cx
+            buf[bo + 1u64] = cy
+            buf[bo + 2u64] = cz
+            out_n += 1u64
+        } else if prev_in {
+            // Leaving edge: emit the crossing point unless the previous vertex
+            // lies exactly on the plane (it was already emitted on the prior
+            // edge).
+            if pd_prev > 0.0f32 && std.f32.is_finite(pd_prev) &&
+                std.f32.is_finite(cd) {
+                let denom = pd_prev - cd
+                let t_raw = pd_prev / denom
+                let t = if std.f32.is_finite(t_raw) {
+                    std.f32.clamp(t_raw, 0.0f32, 1.0f32)
+                } else {
+                    0.0f32
+                }
+                let bo = out_n * 3u64
+                buf[bo] = px + t * (cx - px)
+                buf[bo + 1u64] = py + t * (cy - py)
+                buf[bo + 2u64] = pz + t * (cz - pz)
+                out_n += 1u64
+            }
+        }
+
+        px = cx
+        py = cy
+        pz = cz
+        pd_prev = cd
+        prev_in = cur_in
+        i += 1u64
+    }
+
+    if out_n > max_out.to_u64() {
+        return -2i32
+    }
+    if out_n == 0u64 {
+        return 0i32
+    }
+
+    let total_floats = out_n * 3u64
+    let k: u64 = 0u64
+    while k < total_floats {
+        out_pts3[k] = buf[k]
+        k += 1u64
+    }
+    out_n.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: normal-angle decal fade batch.
+//
+// For each surface normal `s` and the shared decal normal `d`:
+//   dot  = s . d
+//   fade = clamp((dot - cos_outer) / (cos_inner - cos_outer), 0.0, 1.0)
+// A NaN fade (including a non-finite surface normal) maps to 0.0.
+//
+// Validates `-1.0 <= cos_outer < cos_inner <= 1.0` with finite scalar
+// parameters and a finite decal normal. Returns `count`, or -1 on invalid/OOB
+// input (output untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_decal_angle_fade_batch(
+    surf_n3: [f32],
+    count: u32,
+    decal_n3: [f32],
+    cos_outer: f32,
+    cos_inner: f32,
+    mut out_fade: [f32],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if surf_n3.len() < n * 3u64 || decal_n3.len() < 3u64 ||
+        out_fade.len() < n {
+        return -1i32
+    }
+    if !std.f32.is_finite(cos_outer) || !std.f32.is_finite(cos_inner) {
+        return -1i32
+    }
+    if !(cos_outer >= -1.0f32) || !(cos_outer < cos_inner) ||
+        !(cos_inner <= 1.0f32) {
+        return -1i32
+    }
+    let dn_x = decal_n3[0]
+    let dn_y = decal_n3[1]
+    let dn_z = decal_n3[2]
+    if !std.f32.is_finite(dn_x) || !std.f32.is_finite(dn_y) ||
+        !std.f32.is_finite(dn_z) {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let denom = cos_inner - cos_outer
+    let i: u64 = 0u64
+    while i < n {
+        let off = i * 3u64
+        let sx = surf_n3[off]
+        let sy = surf_n3[off + 1u64]
+        let sz = surf_n3[off + 2u64]
+        let fade = if !std.f32.is_finite(sx) || !std.f32.is_finite(sy) ||
+            !std.f32.is_finite(sz) {
+            0.0f32
+        } else {
+            let d = (sx * dn_x + sy * dn_y) + sz * dn_z
+            let raw = (d - cos_outer) / denom
+            if std.f32.is_nan(raw) {
+                0.0f32
+            } else {
+                std.f32.clamp(raw, 0.0f32, 1.0f32)
+            }
+        }
+        out_fade[i] = fade
+        i += 1u64
+    }
+    count.to_i32()
+}

@@ -1,0 +1,840 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, NaN-Safety, OOB & Zero-Alloc Budget Tests for
+// decal_proj_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn dcl_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn dcl_t_plane_dist(
+    plane4: [f32],
+    pts3: [f32],
+    idx: u64,
+) -> f32 {
+    let off = idx * 3u64
+    return ((plane4[0] * pts3[off] + plane4[1] * pts3[off + 1u64]) +
+        plane4[2] * pts3[off + 2u64]) + plane4[3]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dcl_t_zero_alloc_obb(
+    pts3: [f32],
+    count: u32,
+    inv_mat12: [f32],
+    mut out_inside: [u8],
+    mut out_uv2: [f32],
+) -> i32 {
+    native_rsx_obb_project_uv_batch(
+        pts3,
+        count,
+        inv_mat12,
+        mut out_inside,
+        mut out_uv2,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dcl_t_zero_alloc_clip(
+    in_pts3: [f32],
+    in_count: u32,
+    plane4: [f32],
+    mut out_pts3: [f32],
+    max_out: u32,
+) -> i32 {
+    native_rsx_clip_poly_plane_3d(
+        in_pts3,
+        in_count,
+        plane4,
+        mut out_pts3,
+        max_out,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dcl_t_zero_alloc_fade(
+    surf_n3: [f32],
+    count: u32,
+    decal_n3: [f32],
+    cos_outer: f32,
+    cos_inner: f32,
+    mut out_fade: [f32],
+) -> i32 {
+    native_rsx_decal_angle_fade_batch(
+        surf_n3,
+        count,
+        decal_n3,
+        cos_outer,
+        cos_inner,
+        mut out_fade,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: OBB decal UV projection batch
+// ----------------------------------------------------------------------------
+
+test "decal_proj_obb_project_uv_batch identity, boundaries and rejection" {
+    let inv_identity: [f32; 12] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    ]
+    let pts: [f32; 24] = [
+        0.0f32, 0.0f32, 0.0f32,          // 0: center, inside
+        0.5f32, 0.0f32, 0.0f32,          // 1: +x boundary, inside
+        -0.5f32, 0.0f32, 0.0f32,         // 2: -x boundary, inside
+        0.0f32, 0.5f32, -0.5f32,         // 3: y/z boundary, inside
+        0.5001f32, 0.0f32, 0.0f32,       // 4: outside +x
+        0.0f32, -0.5001f32, 0.0f32,      // 5: outside -y
+        0.0f32, 0.0f32, 0.51f32,         // 6: outside +z
+        std.f32.NAN, 0.0f32, 0.0f32,     // 7: NaN -> outside
+    ]
+    let out_inside: [u8; 10] = [0xAAu8; 10]
+    let out_uv2: [f32; 20] = [-7.0f32; 20]
+    let rc = native_rsx_obb_project_uv_batch(
+        pts,
+        8u32,
+        inv_identity,
+        mut out_inside,
+        mut out_uv2,
+    )
+    assert rc == 4i32
+    let expected: [u8; 8] = [
+        1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert out_inside[i] == expected[i]
+        i += 1u64
+    }
+    while i < 10u64 {
+        assert out_inside[i] == 0xAAu8
+        i += 1u64
+    }
+
+    // Center maps to uv (0.5, 0.5).
+    assert out_uv2[0] == 0.5f32
+    assert out_uv2[1] == 0.5f32
+    // +x boundary maps to u = 1.0, v = 0.5.
+    assert out_uv2[2] == 1.0f32
+    assert out_uv2[3] == 0.5f32
+    // -x boundary maps to u = 0.0, v = 0.5.
+    assert out_uv2[4] == 0.0f32
+    assert out_uv2[5] == 0.5f32
+    // y/z boundary maps to u = 0.5, v = 1.0.
+    assert out_uv2[6] == 0.5f32
+    assert out_uv2[7] == 1.0f32
+    // Outside point still writes its projected UV (0.5001 + 0.5).
+    assert dcl_t_approx(out_uv2[8], 1.0001f32, 1.0e-6f32)
+    assert dcl_t_approx(out_uv2[9], 0.5f32, 1.0e-6f32)
+    // NaN point produces NaN UV.
+    assert std.f32.is_nan(out_uv2[14])
+    assert std.f32.is_nan(out_uv2[15])
+    // Tail slots past count remain untouched.
+    let u: u64 = 16u64
+    while u < 20u64 {
+        assert out_uv2[u] == -7.0f32
+        u += 1u64
+    }
+}
+
+test "decal_proj_obb_project_uv_batch translated and scaled affine" {
+    // OBB centered at (10, -4, 2) with half-size 2 on every axis:
+    // local = (world - center) / 2.
+    let inv_affine: [f32; 12] = [
+        0.5f32, 0.0f32, 0.0f32, -5.0f32,
+        0.0f32, 0.5f32, 0.0f32, 2.0f32,
+        0.0f32, 0.0f32, 0.5f32, -1.0f32,
+    ]
+    let pts: [f32; 15] = [
+        10.0f32, -4.0f32, 2.0f32,        // center -> uv (0.5, 0.5)
+        11.0f32, -3.0f32, 3.0f32,        // corner -> uv (1, 1)
+        12.1f32, -4.0f32, 2.0f32,        // outside +x
+        8.0f32, -6.0f32, 0.0f32,         // outside corner (-1,-1,-1)
+        9.0f32, -4.0f32, 2.0f32,         // local (-0.5, 0, 0) boundary
+    ]
+    let out_inside: [u8; 5] = [0xFFu8; 5]
+    let out_uv2: [f32; 10] = [-9.0f32; 10]
+    let rc = native_rsx_obb_project_uv_batch(
+        pts,
+        5u32,
+        inv_affine,
+        mut out_inside,
+        mut out_uv2,
+    )
+    assert rc == 3i32
+    let expected: [u8; 5] = [1u8, 1u8, 0u8, 0u8, 1u8]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        assert out_inside[i] == expected[i]
+        i += 1u64
+    }
+    assert dcl_t_approx(out_uv2[0], 0.5f32, 1.0e-6f32)
+    assert dcl_t_approx(out_uv2[1], 0.5f32, 1.0e-6f32)
+    assert dcl_t_approx(out_uv2[2], 1.0f32, 1.0e-6f32)
+    assert dcl_t_approx(out_uv2[3], 1.0f32, 1.0e-6f32)
+    assert dcl_t_approx(out_uv2[4], 1.55f32, 1.0e-5f32)
+    assert dcl_t_approx(out_uv2[5], 0.5f32, 1.0e-6f32)
+    assert dcl_t_approx(out_uv2[6], -0.5f32, 1.0e-6f32)
+    assert dcl_t_approx(out_uv2[7], -0.5f32, 1.0e-6f32)
+    assert dcl_t_approx(out_uv2[8], 0.0f32, 1.0e-6f32)
+    assert dcl_t_approx(out_uv2[9], 0.5f32, 1.0e-6f32)
+}
+
+test "decal_proj_obb_project_uv_batch OOB and NaN matrix rejection" {
+    let inv: [f32; 12] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    ]
+    let pts: [f32; 6] = [0.0f32; 6]
+    let out_inside: [u8; 4] = [0x5Au8; 4]
+    let out_uv2: [f32; 8] = [3.25f32; 8]
+
+    // Points slice too short for 2 points (needs 6, only 5 supplied).
+    let short_pts: [f32; 5] = [0.0f32; 5]
+    assert native_rsx_obb_project_uv_batch(
+        short_pts,
+        2u32,
+        inv,
+        mut out_inside,
+        mut out_uv2,
+    ) == -1i32
+
+    // Matrix slice too short.
+    let short_mat: [f32; 11] = [0.0f32; 11]
+    assert native_rsx_obb_project_uv_batch(
+        pts,
+        2u32,
+        short_mat,
+        mut out_inside,
+        mut out_uv2,
+    ) == -1i32
+
+    // Inside output slice too short.
+    let short_inside: [u8; 1] = [0x5Au8; 1]
+    assert native_rsx_obb_project_uv_batch(
+        pts,
+        2u32,
+        inv,
+        mut short_inside,
+        mut out_uv2,
+    ) == -1i32
+
+    // UV output slice too short (needs 4, only 3 supplied).
+    let short_uv: [f32; 3] = [3.25f32; 3]
+    assert native_rsx_obb_project_uv_batch(
+        pts,
+        2u32,
+        inv,
+        mut out_inside,
+        mut short_uv,
+    ) == -1i32
+
+    // Count beyond i32 return range.
+    assert native_rsx_obb_project_uv_batch(
+        pts,
+        0x80000000u32,
+        inv,
+        mut out_inside,
+        mut out_uv2,
+    ) == -1i32
+
+    // NaN matrix rejected.
+    let nan_mat: [f32; 12] = [
+        1.0f32, 0.0f32, 0.0f32, std.f32.NAN,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    ]
+    assert native_rsx_obb_project_uv_batch(
+        pts,
+        2u32,
+        nan_mat,
+        mut out_inside,
+        mut out_uv2,
+    ) == -1i32
+
+    // Infinite matrix rejected.
+    let inf_mat: [f32; 12] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, std.f32.INFINITY, 0.0f32,
+    ]
+    assert native_rsx_obb_project_uv_batch(
+        pts,
+        2u32,
+        inf_mat,
+        mut out_inside,
+        mut out_uv2,
+    ) == -1i32
+
+    // No rejected call modified the outputs.
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert out_inside[i] == 0x5Au8
+        i += 1u64
+    }
+    i = 0u64
+    while i < 8u64 {
+        assert out_uv2[i] == 3.25f32
+        i += 1u64
+    }
+
+    // Empty batch succeeds without writing.
+    assert native_rsx_obb_project_uv_batch(
+        pts,
+        0u32,
+        inv,
+        mut out_inside,
+        mut out_uv2,
+    ) == 0i32
+    i = 0u64
+    while i < 4u64 {
+        assert out_inside[i] == 0x5Au8
+        i += 1u64
+    }
+    i = 0u64
+    while i < 8u64 {
+        assert out_uv2[i] == 3.25f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: Sutherland-Hodgman 3D polygon plane clipper
+// ----------------------------------------------------------------------------
+
+test "decal_proj_clip_poly_plane_3d inside, outside and half-clipped quad" {
+    let plane: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+
+    // Fully inside triangle.
+    let tri_in: [f32; 9] = [
+        1.0f32, 0.0f32, 0.0f32,
+        2.0f32, 1.0f32, 0.0f32,
+        3.0f32, 0.0f32, 1.0f32,
+    ]
+    let out_in: [f32; 12] = [-5.0f32; 12]
+    assert native_rsx_clip_poly_plane_3d(
+        tri_in,
+        3u32,
+        plane,
+        mut out_in,
+        4u32,
+    ) == 3i32
+    let i: u64 = 0u64
+    while i < 9u64 {
+        assert out_in[i] == tri_in[i]
+        i += 1u64
+    }
+    while i < 12u64 {
+        assert out_in[i] == -5.0f32
+        i += 1u64
+    }
+
+    // Fully outside triangle -> 0 vertices, output untouched.
+    let tri_out: [f32; 9] = [
+        -1.0f32, 0.0f32, 0.0f32,
+        -2.0f32, 1.0f32, 0.0f32,
+        -3.0f32, 0.0f32, 1.0f32,
+    ]
+    let out_out: [f32; 12] = [-5.0f32; 12]
+    assert native_rsx_clip_poly_plane_3d(
+        tri_out,
+        3u32,
+        plane,
+        mut out_out,
+        4u32,
+    ) == 0i32
+    i = 0u64
+    while i < 12u64 {
+        assert out_out[i] == -5.0f32
+        i += 1u64
+    }
+
+    // Half-clipped triangle -> 4-vertex quad with exact plane intersections.
+    let tri_half: [f32; 9] = [
+        1.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 0.0f32,
+        -1.0f32, 0.5f32, 0.0f32,
+    ]
+    let out_half: [f32; 12] = [-5.0f32; 12]
+    let rc = native_rsx_clip_poly_plane_3d(
+        tri_half,
+        3u32,
+        plane,
+        mut out_half,
+        4u32,
+    )
+    assert rc == 4i32
+    // Order: I(v2->v0), v0, v1, I(v1->v2).
+    assert out_half[0] == 0.0f32
+    assert dcl_t_approx(out_half[1], 0.25f32, 1.0e-6f32)
+    assert out_half[2] == 0.0f32
+    assert out_half[3] == 1.0f32
+    assert out_half[4] == 0.0f32
+    assert out_half[5] == 0.0f32
+    assert out_half[6] == 1.0f32
+    assert out_half[7] == 1.0f32
+    assert out_half[8] == 0.0f32
+    assert out_half[9] == 0.0f32
+    assert dcl_t_approx(out_half[10], 0.75f32, 1.0e-6f32)
+    assert out_half[11] == 0.0f32
+    // Every output vertex lies on the kept side; intersections on the plane.
+    assert dcl_t_plane_dist(plane, out_half, 0u64) == 0.0f32
+    assert dcl_t_plane_dist(plane, out_half, 3u64) == 0.0f32
+    assert dcl_t_plane_dist(plane, out_half, 1u64) >= 0.0f32
+    assert dcl_t_plane_dist(plane, out_half, 2u64) >= 0.0f32
+    // Diagonal offset plane x + y + z >= 1 in 3D.
+    let plane_diag: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, -1.0f32]
+    let tri_diag: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        2.0f32, 0.0f32, 0.0f32,
+        0.0f32, 2.0f32, 0.0f32,
+    ]
+    let out_diag: [f32; 12] = [-5.0f32; 12]
+    assert native_rsx_clip_poly_plane_3d(
+        tri_diag,
+        3u32,
+        plane_diag,
+        mut out_diag,
+        4u32,
+    ) == 4i32
+    // Vertices: I(v2->v0)=(0,1,0), I(v0->v1)=(1,0,0), v1, v2.
+    assert dcl_t_approx(out_diag[0], 0.0f32, 1.0e-6f32)
+    assert dcl_t_approx(out_diag[1], 1.0f32, 1.0e-6f32)
+    assert dcl_t_approx(out_diag[2], 0.0f32, 1.0e-6f32)
+    assert dcl_t_approx(out_diag[3], 1.0f32, 1.0e-6f32)
+    assert dcl_t_approx(out_diag[4], 0.0f32, 1.0e-6f32)
+    assert dcl_t_approx(out_diag[5], 0.0f32, 1.0e-6f32)
+    assert dcl_t_approx(out_diag[6], 2.0f32, 1.0e-6f32)
+    assert dcl_t_approx(out_diag[7], 0.0f32, 1.0e-6f32)
+    assert dcl_t_approx(out_diag[8], 0.0f32, 1.0e-6f32)
+    assert dcl_t_approx(out_diag[9], 0.0f32, 1.0e-6f32)
+    assert dcl_t_approx(out_diag[10], 2.0f32, 1.0e-6f32)
+    assert dcl_t_approx(out_diag[11], 0.0f32, 1.0e-6f32)
+    // Intersections lie exactly on the plane; original inside vertices stay
+    // strictly inside.
+    assert dcl_t_approx(dcl_t_plane_dist(plane_diag, out_diag, 0u64), 0.0f32, 1.0e-6f32)
+    assert dcl_t_approx(dcl_t_plane_dist(plane_diag, out_diag, 1u64), 0.0f32, 1.0e-6f32)
+    assert dcl_t_plane_dist(plane_diag, out_diag, 2u64) > 0.0f32
+    assert dcl_t_plane_dist(plane_diag, out_diag, 3u64) > 0.0f32
+}
+
+test "decal_proj_clip_poly_plane_3d boundary and capacity handling" {
+    let plane: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+
+    // One vertex exactly on the plane, other two outside -> single vertex, no
+    // duplicate emission.
+    let tri_touch: [f32; 9] = [
+        0.0f32, 1.0f32, 0.0f32,
+        -1.0f32, 2.0f32, 0.0f32,
+        -2.0f32, 3.0f32, 0.0f32,
+    ]
+    let out_touch: [f32; 12] = [-5.0f32; 12]
+    assert native_rsx_clip_poly_plane_3d(
+        tri_touch,
+        3u32,
+        plane,
+        mut out_touch,
+        4u32,
+    ) == 1i32
+    assert out_touch[0] == 0.0f32
+    assert out_touch[1] == 1.0f32
+    assert out_touch[2] == 0.0f32
+    let k: u64 = 3u64
+    while k < 12u64 {
+        assert out_touch[k] == -5.0f32
+        k += 1u64
+    }
+
+    // All vertices on the plane remain inside and unchanged in count.
+    let tri_on: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+    ]
+    let out_on: [f32; 9] = [-5.0f32; 9]
+    assert native_rsx_clip_poly_plane_3d(
+        tri_on,
+        3u32,
+        plane,
+        mut out_on,
+        3u32,
+    ) == 3i32
+    assert out_on[0] == 0.0f32
+    assert out_on[4] == 1.0f32
+    assert out_on[8] == 1.0f32
+
+    // Quad clipping requires 4 vertices but max_out is 3 -> -2, untouched.
+    let tri_half: [f32; 9] = [
+        1.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 0.0f32,
+        -1.0f32, 0.5f32, 0.0f32,
+    ]
+    let out_cap: [f32; 9] = [-5.0f32; 9]
+    assert native_rsx_clip_poly_plane_3d(
+        tri_half,
+        3u32,
+        plane,
+        mut out_cap,
+        3u32,
+    ) == -2i32
+    k = 0u64
+    while k < 9u64 {
+        assert out_cap[k] == -5.0f32
+        k += 1u64
+    }
+}
+
+test "decal_proj_clip_poly_plane_3d OOB and NaN rejection" {
+    let plane: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let tri: [f32; 9] = [
+        1.0f32, 0.0f32, 0.0f32,
+        2.0f32, 1.0f32, 0.0f32,
+        3.0f32, 0.0f32, 1.0f32,
+    ]
+    let out: [f32; 12] = [2.5f32; 12]
+
+    // in_count > 16 rejected.
+    let poly17: [f32; 51] = [0.0f32; 51]
+    let out_big: [f32; 51] = [2.5f32; 51]
+    assert native_rsx_clip_poly_plane_3d(
+        poly17,
+        17u32,
+        plane,
+        mut out_big,
+        17u32,
+    ) == -1i32
+
+    // Input slice too short for 3 vertices (needs 9, only 8).
+    let short_tri: [f32; 8] = [0.0f32; 8]
+    assert native_rsx_clip_poly_plane_3d(
+        short_tri,
+        3u32,
+        plane,
+        mut out,
+        4u32,
+    ) == -1i32
+
+    // Plane slice too short.
+    let short_plane: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    assert native_rsx_clip_poly_plane_3d(
+        tri,
+        3u32,
+        short_plane,
+        mut out,
+        4u32,
+    ) == -1i32
+
+    // Output slice too short for max_out = 4 (needs 12, only 11).
+    let short_out: [f32; 11] = [2.5f32; 11]
+    assert native_rsx_clip_poly_plane_3d(
+        tri,
+        3u32,
+        plane,
+        mut short_out,
+        4u32,
+    ) == -1i32
+
+    // NaN plane rejected.
+    let nan_plane: [f32; 4] = [1.0f32, std.f32.NAN, 0.0f32, 0.0f32]
+    assert native_rsx_clip_poly_plane_3d(
+        tri,
+        3u32,
+        nan_plane,
+        mut out,
+        4u32,
+    ) == -1i32
+
+    // Infinite plane constant rejected.
+    let inf_plane: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, std.f32.INFINITY]
+    assert native_rsx_clip_poly_plane_3d(
+        tri,
+        3u32,
+        inf_plane,
+        mut out,
+        4u32,
+    ) == -1i32
+
+    // No rejected call modified output.
+    let i: u64 = 0u64
+    while i < 12u64 {
+        assert out[i] == 2.5f32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 11u64 {
+        assert short_out[i] == 2.5f32
+        i += 1u64
+    }
+
+    // Empty polygon returns 0 without writing, even with max_out == 0.
+    assert native_rsx_clip_poly_plane_3d(
+        tri,
+        0u32,
+        plane,
+        mut out,
+        0u32,
+    ) == 0i32
+    i = 0u64
+    while i < 12u64 {
+        assert out[i] == 2.5f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: normal-angle decal fade batch
+// ----------------------------------------------------------------------------
+
+test "decal_proj_angle_fade_batch thresholds and midpoint" {
+    let decal: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let surf: [f32; 21] = [
+        0.0f32, 0.0f32, 0.25f32,   // d = 0.25 -> 0 (outer boundary)
+        0.0f32, 0.0f32, 0.0f32,    // d = 0.0  -> 0
+        0.0f32, 0.0f32, -0.5f32,   // d = -0.5 -> 0
+        0.0f32, 0.0f32, 0.75f32,   // d = 0.75 -> 1 (inner boundary)
+        0.0f32, 0.0f32, 1.0f32,    // d = 1.0  -> 1
+        0.0f32, 0.0f32, 0.5f32,    // d = 0.5  -> 0.5
+        0.0f32, 0.0f32, 0.625f32,  // d = 0.625 -> 0.75
+    ]
+    let out: [f32; 10] = [-9.0f32; 10]
+    let rc = native_rsx_decal_angle_fade_batch(
+        surf,
+        7u32,
+        decal,
+        0.25f32,
+        0.75f32,
+        mut out,
+    )
+    assert rc == 7i32
+    let expected: [f32; 7] = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.5f32, 0.75f32,
+    ]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        assert dcl_t_approx(out[i], expected[i], 1.0e-6f32)
+        i += 1u64
+    }
+    while i < 10u64 {
+        assert out[i] == -9.0f32
+        i += 1u64
+    }
+}
+
+test "decal_proj_angle_fade_batch 3D dot and NaN surface safety" {
+    // Non-unit decal normal exercises full 3D dot product.
+    let decal: [f32; 3] = [0.0f32, 2.0f32, 0.0f32]
+    let surf: [f32; 15] = [
+        0.0f32, 0.125f32, 0.0f32,  // d = 0.25 -> 0
+        0.0f32, 0.25f32, 0.0f32,   // d = 0.5  -> 0.5
+        0.0f32, 0.375f32, 0.0f32,  // d = 0.75 -> 1
+        1.0f32, 0.25f32, 1.0f32,   // d = 0.5  -> 0.5
+        std.f32.NAN, 0.0f32, 0.0f32, // NaN surface normal -> 0
+    ]
+    let out: [f32; 5] = [-9.0f32; 5]
+    assert native_rsx_decal_angle_fade_batch(
+        surf,
+        5u32,
+        decal,
+        0.25f32,
+        0.75f32,
+        mut out,
+    ) == 5i32
+    assert dcl_t_approx(out[0], 0.0f32, 1.0e-6f32)
+    assert dcl_t_approx(out[1], 0.5f32, 1.0e-6f32)
+    assert dcl_t_approx(out[2], 1.0f32, 1.0e-6f32)
+    assert dcl_t_approx(out[3], 0.5f32, 1.0e-6f32)
+    assert out[4] == 0.0f32
+
+    // Infinite surface normal also fails closed to 0.
+    let surf_inf: [f32; 6] = [
+        std.f32.INFINITY, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+    ]
+    let out_inf: [f32; 2] = [-9.0f32; 2]
+    assert native_rsx_decal_angle_fade_batch(
+        surf_inf,
+        2u32,
+        [0.0f32, 0.0f32, 1.0f32],
+        0.25f32,
+        0.75f32,
+        mut out_inf,
+    ) == 2i32
+    assert out_inf[0] == 0.0f32
+    assert dcl_t_approx(out_inf[1], 1.0f32, 1.0e-6f32)
+}
+
+test "decal_proj_angle_fade_batch OOB and parameter rejection" {
+    let decal: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let surf: [f32; 6] = [
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+    ]
+    let out: [f32; 4] = [4.5f32; 4]
+
+    // Surface slice too short for 2 normals (needs 6, only 5).
+    let short_surf: [f32; 5] = [0.0f32; 5]
+    assert native_rsx_decal_angle_fade_batch(
+        short_surf,
+        2u32,
+        decal,
+        0.25f32,
+        0.75f32,
+        mut out,
+    ) == -1i32
+
+    // Decal slice too short.
+    let short_decal: [f32; 2] = [0.0f32, 1.0f32]
+    assert native_rsx_decal_angle_fade_batch(
+        surf,
+        2u32,
+        short_decal,
+        0.25f32,
+        0.75f32,
+        mut out,
+    ) == -1i32
+
+    // Output slice too short for 2 entries.
+    let short_out: [f32; 1] = [4.5f32; 1]
+    assert native_rsx_decal_angle_fade_batch(
+        surf,
+        2u32,
+        decal,
+        0.25f32,
+        0.75f32,
+        mut short_out,
+    ) == -1i32
+
+    // Count beyond i32 range.
+    assert native_rsx_decal_angle_fade_batch(
+        surf,
+        0x80000000u32,
+        decal,
+        0.25f32,
+        0.75f32,
+        mut out,
+    ) == -1i32
+
+    // Out-of-range or non-finite cos_outer.
+    assert native_rsx_decal_angle_fade_batch(
+        surf, 2u32, decal, -1.01f32, 0.75f32, mut out,
+    ) == -1i32
+    assert native_rsx_decal_angle_fade_batch(
+        surf, 2u32, decal, std.f32.NAN, 0.75f32, mut out,
+    ) == -1i32
+    assert native_rsx_decal_angle_fade_batch(
+        surf, 2u32, decal, std.f32.INFINITY, 0.75f32, mut out,
+    ) == -1i32
+
+    // Out-of-range, inverted or non-finite cos_inner.
+    assert native_rsx_decal_angle_fade_batch(
+        surf, 2u32, decal, 0.25f32, 1.01f32, mut out,
+    ) == -1i32
+    assert native_rsx_decal_angle_fade_batch(
+        surf, 2u32, decal, 0.5f32, 0.5f32, mut out,
+    ) == -1i32
+    assert native_rsx_decal_angle_fade_batch(
+        surf, 2u32, decal, 0.8f32, 0.2f32, mut out,
+    ) == -1i32
+    assert native_rsx_decal_angle_fade_batch(
+        surf, 2u32, decal, 0.25f32, std.f32.NAN, mut out,
+    ) == -1i32
+
+    // Non-finite decal normal rejected.
+    let nan_decal: [f32; 3] = [0.0f32, std.f32.NAN, 1.0f32]
+    assert native_rsx_decal_angle_fade_batch(
+        surf, 2u32, nan_decal, 0.25f32, 0.75f32, mut out,
+    ) == -1i32
+    let inf_decal: [f32; 3] = [std.f32.INFINITY, 0.0f32, 1.0f32]
+    assert native_rsx_decal_angle_fade_batch(
+        surf, 2u32, inf_decal, 0.25f32, 0.75f32, mut out,
+    ) == -1i32
+
+    // No rejected call modified outputs.
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert out[i] == 4.5f32
+        i += 1u64
+    }
+    assert short_out[0] == 4.5f32
+
+    // Empty batch succeeds without writing.
+    assert native_rsx_decal_angle_fade_batch(
+        surf,
+        0u32,
+        decal,
+        0.25f32,
+        0.75f32,
+        mut out,
+    ) == 0i32
+    i = 0u64
+    while i < 4u64 {
+        assert out[i] == 4.5f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "decal_proj_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // OBB projection.
+    let inv: [f32; 12] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    ]
+    let pts: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let inside: [u8; 1] = [0u8; 1]
+    let uv2: [f32; 2] = [0.0f32; 2]
+    assert dcl_t_zero_alloc_obb(
+        pts,
+        1u32,
+        inv,
+        mut inside,
+        mut uv2,
+    ) == 1i32
+    assert inside[0] == 1u8
+    assert uv2[0] == 0.5f32
+    assert uv2[1] == 0.5f32
+
+    // Polygon plane clip.
+    let plane: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let tri: [f32; 9] = [
+        1.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 0.0f32,
+        -1.0f32, 0.5f32, 0.0f32,
+    ]
+    let clipped: [f32; 12] = [0.0f32; 12]
+    assert dcl_t_zero_alloc_clip(
+        tri,
+        3u32,
+        plane,
+        mut clipped,
+        4u32,
+    ) == 4i32
+    assert clipped[0] == 0.0f32
+
+    // Normal-angle fade.
+    let decal: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let surf: [f32; 3] = [0.0f32, 0.0f32, 0.5f32]
+    let fade: [f32; 1] = [0.0f32; 1]
+    assert dcl_t_zero_alloc_fade(
+        surf,
+        1u32,
+        decal,
+        0.25f32,
+        0.75f32,
+        mut fade,
+    ) == 1i32
+    assert fade[0] == 0.5f32
+}

@@ -1,0 +1,155 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Portable Hann-Windowed Overlap-Add & Autocorrelation Pitch-Lag Kernels
+//
+// 100% hardware-agnostic Blood 0.0.28: scalar `std.f32` math and plain integer
+// arithmetic only, with no architecture or vendor intrinsics. Every public
+// kernel validates all slice lengths and numeric parameters up front, returns
+// -1i32 without touching outputs on invalid/OOB/NaN arguments, and performs
+// zero heap allocations (`@budget(max_heap_allocs: 0)`, `@overflow(wrap)`).
+// ============================================================================
+
+priv const OLA_K_I32_MAX: u64 = 2147483647u64
+priv const OLA_K_ENERGY_EPS: f32 = 1.0e-12f32
+priv const OLA_K_NORM_EPS: f32 = 1.0e-6f32
+priv const OLA_K_CORR_FLOOR: f32 = -2.0f32
+
+// Replace NaN with +0.0 while preserving all other values.
+@inline
+@overflow(wrap)
+priv fn ola_k_nan_to_zero(x: f32) -> f32 {
+    if std.f32.is_nan(x) { 0.0f32 } else { x }
+}
+
+/// Accumulate a Hann-windowed frame into `dst[dst_off..dst_off + win_len]`
+/// and its squared window weights into `norm_acc[dst_off..dst_off + win_len]`.
+/// For each `i`, NaN samples/window values are treated as 0:
+/// `dst[o] += src[i] * win[i] * gain`, `norm_acc[o] += win[i] * win[i]`.
+/// Returns `win_len` on success, or -1i32 without writing on invalid gain,
+/// non-finite gain, or any OOB/overflowing range.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_ola_hann_accum_f32(
+    src: [f32],
+    win: [f32],
+    mut dst: [f32],
+    mut norm_acc: [f32],
+    win_len: u32,
+    dst_off: u32,
+    gain: f32,
+) -> i32 {
+    let n = win_len.to_u64()
+    let off = dst_off.to_u64()
+    if n > OLA_K_I32_MAX || !std.f32.is_finite(gain) {
+        return -1i32
+    }
+    if src.len() < n || win.len() < n {
+        return -1i32
+    }
+    if off + n > dst.len() || off + n > norm_acc.len() {
+        return -1i32
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let w = ola_k_nan_to_zero(win[i])
+        let s = ola_k_nan_to_zero(src[i])
+        let o = off + i
+        dst[o] = dst[o] + s * w * gain
+        norm_acc[o] = norm_acc[o] + w * w
+        i = i + 1u64
+    }
+    win_len.to_i32()
+}
+
+/// Normalize `dst[0..len]` by `norm_acc[0..len]`. Entries whose accumulated
+/// window energy is not finite or not greater than `1e-6f32`, and entries
+/// whose value is non-finite, are set to 0.0f32; all other entries are divided
+/// by their norm. Returns `len` on success, or -1i32 without writing on OOB.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_ola_normalize_f32(
+    mut dst: [f32],
+    norm_acc: [f32],
+    len: u32,
+) -> i32 {
+    let n = len.to_u64()
+    if n > OLA_K_I32_MAX || dst.len() < n || norm_acc.len() < n {
+        return -1i32
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let norm = norm_acc[i]
+        let value = dst[i]
+        if norm > OLA_K_NORM_EPS
+            && std.f32.is_finite(norm)
+            && std.f32.is_finite(value) {
+            dst[i] = value / norm
+        } else {
+            dst[i] = 0.0f32
+        }
+        i = i + 1u64
+    }
+    len.to_i32()
+}
+
+/// Find the fundamental pitch lag in `[min_lag, max_lag]` by normalized
+/// autocorrelation over `n = len - max_lag` samples. For each lag, NaN samples
+/// are treated as 0.0 and `num = sum s[i]*s[i+lag]`, `e0 = sum s[i]^2`,
+/// `e1 = sum s[i+lag]^2`; when `e0 * e1 <= 1e-12f32` the correlation is
+/// -2.0f32, otherwise `num / sqrt(e0 * e1)`. Ties keep the lowest lag.
+/// Returns the best lag, -2i32 when no positive correlation exists (silence or
+/// no periodic match), or -1i32 on invalid/OOB parameters.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_autocorr_pitch_lag_f32(
+    samples: [f32],
+    len: u32,
+    min_lag: u32,
+    max_lag: u32,
+) -> i32 {
+    if min_lag < 1u32 || max_lag < min_lag {
+        return -1i32
+    }
+    if max_lag.to_u64() > OLA_K_I32_MAX || len <= max_lag {
+        return -1i32
+    }
+    let total = len.to_u64()
+    if total > OLA_K_I32_MAX || samples.len() < total {
+        return -1i32
+    }
+    let n = total - max_lag.to_u64()
+    let best_corr: f32 = OLA_K_CORR_FLOOR
+    let best_lag: u64 = min_lag.to_u64()
+    let lag = min_lag.to_u64()
+    let lag_end = max_lag.to_u64()
+    while lag <= lag_end {
+        let num: f32 = 0.0f32
+        let e0: f32 = 0.0f32
+        let e1: f32 = 0.0f32
+        let i: u64 = 0u64
+        while i < n {
+            let a = ola_k_nan_to_zero(samples[i])
+            let b = ola_k_nan_to_zero(samples[i + lag])
+            num = num + a * b
+            e0 = e0 + a * a
+            e1 = e1 + b * b
+            i = i + 1u64
+        }
+        let energy = e0 * e1
+        let corr: f32 = if energy <= OLA_K_ENERGY_EPS {
+            OLA_K_CORR_FLOOR
+        } else {
+            num / std.f32.sqrt(energy)
+        }
+        if corr > best_corr {
+            best_corr = corr
+            best_lag = lag
+        }
+        lag = lag + 1u64
+    }
+    if best_corr <= 0.0f32 {
+        return -2i32
+    }
+    best_lag.to_i32()
+}

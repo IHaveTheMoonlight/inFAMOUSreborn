@@ -128,6 +128,11 @@ typedef uint32_t (*fn_blood_ppu_scene_walk_t)(uint8_t*, size_t, uint32_t, uint32
 typedef uint32_t (*fn_blood_ppu_scene_dist_t)(const uint8_t*, size_t, float, float, float, float, const uint32_t*, size_t, uint32_t, uint32_t, uint8_t*, size_t);
 typedef int32_t  (*fn_blood_spu_edf40_loop_t)(uint8_t*, size_t, const uint8_t*, size_t, uint32_t*, size_t);
 typedef uint64_t (*fn_blood_fast_kernel_addr_t)(uint32_t);
+typedef uint32_t (*fn_blood_fast_kernel_count_t)(void);
+typedef int32_t  (*fn_blood_zlib_inflate_fast_t)(const uint8_t*, size_t, uint32_t, uint8_t*, size_t, uint32_t, uint32_t*, size_t);
+typedef int32_t  (*fn_blood_lz4_decomp_fast_t)(const uint8_t*, size_t, uint32_t, uint8_t*, size_t, uint32_t, uint32_t*, size_t);
+typedef uint32_t (*fn_blood_crc32c_fast_t)(const uint8_t*, size_t, uint32_t, uint32_t);
+typedef int32_t  (*fn_blood_sha256_fast_t)(const uint8_t*, size_t, uint32_t, uint8_t*, size_t);
 
 static bh_lib_t               s_dll = NULL;
 static fn_blood_ver_t         s_fn_ver = NULL;
@@ -216,6 +221,56 @@ static fn_blood_spu_edf40_loop_t      s_fn_spu_edf40_10318_fast = NULL;
 static fn_blood_spu_edf40_loop_t      s_fn_spu_edf40_102e0_fast = NULL;
 static fn_blood_ppu_drawlist_sort_t   s_fn_ppu_drawlist_sort_fast = NULL;
 static fn_blood_spu_e3d90_walk_t      s_fn_spu_e3d90_walk_fast = NULL;
+
+#define BH_FAST_TABLE_MAX_SLOTS 16u
+static void*    s_fast_tables[BLOOD_FTBL_COUNT][BH_FAST_TABLE_MAX_SLOTS];
+static uint32_t s_fast_table_counts[BLOOD_FTBL_COUNT];
+static uint32_t s_fast_kernel_total = 0u;
+
+typedef struct {
+    const char*     addr_sym;
+    const char*     count_sym;
+    uint32_t        fixed_count;
+    blood_module_id mod;
+} BhFastTableDesc;
+
+static const BhFastTableDesc s_fast_table_descs[BLOOD_FTBL_COUNT] = {
+    { "blood_fast_kernel_addr",                  NULL,                                       5u,  BLOOD_MOD_PPU_SPU_CPU  },
+    { "blood_audio_fast_kernel_addr",            "blood_audio_fast_kernel_count",            0u,  BLOOD_MOD_HLE_AUDIO    },
+    { "blood_spu_fast_kernel_addr",              "blood_spu_fast_kernel_count",              0u,  BLOOD_MOD_PPU_SPU_CPU  },
+    { "blood_rsx_fast_kernel_addr",              "blood_rsx_fast_kernel_count",              0u,  BLOOD_MOD_RSX_RENDERER },
+    { "blood_vmcore_fast_kernel_addr",           "blood_vmcore_fast_kernel_count",           0u,  BLOOD_MOD_PPU_SPU_CPU  },
+    { "blood_rsx_post_fast_kernel_addr",         "blood_rsx_post_fast_kernel_count",         0u,  BLOOD_MOD_RSX_RENDERER },
+    { "blood_ppu_hot_fast_kernel_addr",          "blood_ppu_hot_fast_kernel_count",          0u,  BLOOD_MOD_PPU_SPU_CPU  },
+    { "blood_shsys_fast_kernel_addr",            "blood_shsys_fast_kernel_count",            0u,  BLOOD_MOD_RSX_VP_SHADER},
+    { "blood_rsx_cull_fast_kernel_addr",         "blood_rsx_cull_fast_kernel_count",         0u,  BLOOD_MOD_RSX_RENDERER },
+    { "blood_rsx_mem_fast_kernel_addr",          "blood_rsx_mem_fast_kernel_count",          0u,  BLOOD_MOD_RSX_RENDERER },
+    { "blood_rsx_mesh_fast_kernel_addr",         "blood_rsx_mesh_fast_kernel_count",         0u,  BLOOD_MOD_RSX_RENDERER },
+    { "blood_tile_vmx_fast_kernel_addr",         "blood_tile_vmx_fast_kernel_count",         0u,  BLOOD_MOD_RSX_RENDERER },
+    { "blood_rsx_tiled_fast_kernel_addr",        "blood_rsx_tiled_fast_kernel_count",        0u,  BLOOD_MOD_RSX_RENDERER },
+    { "blood_rsx_vfx_fast_kernel_addr",          "blood_rsx_vfx_fast_kernel_count",          0u,  BLOOD_MOD_RSX_RENDERER },
+    { "blood_vdec_fast_kernel_addr",             "blood_vdec_fast_kernel_count",             0u,  BLOOD_MOD_HLE_CODEC    },
+    { "blood_rsx_fx_fast_kernel_addr",           "blood_rsx_fx_fast_kernel_count",           0u,  BLOOD_MOD_RSX_RENDERER },
+    { "blood_tlb_tan_fast_kernel_addr",          "blood_tlb_tan_fast_kernel_count",          0u,  BLOOD_MOD_PPU_SPU_CPU  },
+    { "blood_atlas_aud_fast_kernel_addr",        "blood_atlas_aud_fast_kernel_count",        0u,  BLOOD_MOD_RSX_RENDERER },
+    { "blood_pbr_mblur_fast_kernel_addr",        "blood_pbr_mblur_fast_kernel_count",        0u,  BLOOD_MOD_RSX_RENDERER },
+    { "blood_rsx_env_fast_kernel_addr",          "blood_rsx_env_fast_kernel_count",          0u,  BLOOD_MOD_RSX_RENDERER },
+    { "blood_cpu_dbg_fast_kernel_addr",          "blood_cpu_dbg_fast_kernel_count",          0u,  BLOOD_MOD_PPU_SPU_CPU  },
+    { "blood_depth_bitops_fast_kernel_addr",     "blood_depth_bitops_fast_kernel_count",     0u,  BLOOD_MOD_RSX_RENDERER },
+    { "blood_math_fxaa_fast_kernel_addr",        "blood_math_fxaa_fast_kernel_count",        0u,  BLOOD_MOD_RSX_RENDERER },
+    { "blood_spurs_fast_kernel_addr",            "blood_spurs_fast_kernel_count",            0u,  BLOOD_MOD_HLE_SPURS    },
+    { "blood_fs_sys_plat_fast_kernel_addr",      "blood_fs_sys_plat_fast_kernel_count",      0u,  BLOOD_MOD_HLE_FS       },
+    { "blood_game_fast_kernel_addr",             "blood_game_fast_kernel_count",             0u,  BLOOD_MOD_PPU_SPU_CPU  },
+    { "blood_rsx_post2_fast_kernel_addr",        "blood_rsx_post2_fast_kernel_count",        0u,  BLOOD_MOD_RSX_RENDERER },
+    { "blood_lifter_telem_fast_kernel_addr",     "blood_lifter_telem_fast_kernel_count",     0u,  BLOOD_MOD_PPU_SPU_CPU  },
+    { "blood_net_crypto_fast_kernel_addr",       "blood_net_crypto_fast_kernel_count",       0u,  BLOOD_MOD_SFO_CRYPTO   },
+    { "blood_pad_crc_ola_fast_kernel_addr",      "blood_pad_crc_ola_fast_kernel_count",      0u,  BLOOD_MOD_HLE_INPUT    },
+    { "blood_game_fx_fast_kernel_addr",          "blood_game_fx_fast_kernel_count",          0u,  BLOOD_MOD_PPU_SPU_CPU  },
+    { "blood_rsx_post3_fast_kernel_addr",        "blood_rsx_post3_fast_kernel_count",        0u,  BLOOD_MOD_RSX_RENDERER },
+    { "blood_skin_oct_fast_kernel_addr",         "blood_skin_oct_fast_kernel_count",         0u,  BLOOD_MOD_RSX_RENDERER },
+    { "blood_vm_slab_ring_fast_kernel_addr",     "blood_vm_slab_ring_fast_kernel_count",     0u,  BLOOD_MOD_PPU_SPU_CPU  },
+    { "blood_dither_aud_fast_kernel_addr",       "blood_dither_aud_fast_kernel_count",       0u,  BLOOD_MOD_RSX_RENDERER }
+};
 
 static int s_inited = 0;
 static int s_loaded = 0;
@@ -636,6 +691,39 @@ void blood_hybrid_init(void) {
             bh_atomic_store_ptr_rel(&s_fn_spu_e3d90_walk_fast,
                 fast_e3d90 ? fast_e3d90 : (void*)s_fn_spu_e3d90_walk);
         }
+
+        /* Resolve all zero-firewall @c_fn(signal_safe: true) fast-kernel bridge tables once. */
+        if (s_loaded) {
+            uint32_t total_fast = 0u;
+            for (int t = 0; t < BLOOD_FTBL_COUNT; t++) {
+                s_fast_table_counts[t] = 0u;
+                for (uint32_t s = 0u; s < BH_FAST_TABLE_MAX_SLOTS; s++) {
+                    s_fast_tables[t][s] = NULL;
+                }
+                if (!s_mod_on[s_fast_table_descs[t].mod]) continue;
+                fn_blood_fast_kernel_addr_t addr_fn =
+                    (fn_blood_fast_kernel_addr_t)bh_sym(s_dll, s_fast_table_descs[t].addr_sym);
+                if (!addr_fn) continue;
+                uint32_t n = s_fast_table_descs[t].fixed_count;
+                if (s_fast_table_descs[t].count_sym) {
+                    fn_blood_fast_kernel_count_t cnt_fn =
+                        (fn_blood_fast_kernel_count_t)bh_sym(s_dll, s_fast_table_descs[t].count_sym);
+                    n = cnt_fn ? cnt_fn() : 0u;
+                }
+                if (n > BH_FAST_TABLE_MAX_SLOTS) n = BH_FAST_TABLE_MAX_SLOTS;
+                uint32_t resolved = 0u;
+                for (uint32_t s = 0u; s < n; s++) {
+                    uint64_t p = addr_fn(s);
+                    if (p != 0u) {
+                        s_fast_tables[t][s] = (void*)(uintptr_t)p;
+                        resolved++;
+                    }
+                }
+                s_fast_table_counts[t] = resolved;
+                total_fast += resolved;
+            }
+            bh_atomic_store_u32_rel(&s_fast_kernel_total, total_fast);
+        }
     }
 
     /* Count host-side Blood modules (launcher, desktop, settings, doctor) + active runtime modules */
@@ -648,8 +736,9 @@ void blood_hybrid_init(void) {
     s_total_blood_ui_mods = cnt;
 
     if (s_loaded) {
-        fprintf(stderr, "[BLOOD-NATIVE] Loaded ps3_blood_bridge.dll in-process (v%u, ZERO TCP shims, %u/%u modules in Pure Blood)\n",
-                bridge_ver, s_total_blood_ui_mods, s_total_ui_mods);
+        fprintf(stderr, "[BLOOD-NATIVE] Loaded ps3_blood_bridge in-process (v%u, %u/%u subsystems, %u zero-firewall kernels)\n",
+                bridge_ver, s_total_blood_ui_mods, s_total_ui_mods,
+                (unsigned)bh_atomic_load_u32_acq(&s_fast_kernel_total));
     } else {
 #ifdef _WIN32
         fprintf(stderr, "[BLOOD-NATIVE] ps3_blood_bridge.dll not found (err=%lu) -> Legacy fallback\n",
@@ -1667,6 +1756,66 @@ int blood_hybrid_spu_edf40_102e0_fused(u8* ls, size_t ls_len, const u8* vm, size
     *out_exit = (int)fn(ls, ls_len, vm, vm_len, regs, regs_len);
     if (__builtin_expect(s_diag_on, 0)) bh_stat_inc(st, BH_CAT_CPU);
     return 1;
+}
+
+u32 blood_hybrid_fast_kernel_total(void) {
+    if (__builtin_expect(!bh_atomic_load_int_acq(&s_inited), 0)) blood_hybrid_init();
+    return (u32)bh_atomic_load_u32_acq(&s_fast_kernel_total);
+}
+
+u32 blood_hybrid_fast_table_count(blood_fast_table_id tbl) {
+    if (__builtin_expect(!bh_atomic_load_int_acq(&s_inited), 0)) blood_hybrid_init();
+    if ((unsigned)tbl >= (unsigned)BLOOD_FTBL_COUNT) return 0u;
+    return (u32)s_fast_table_counts[tbl];
+}
+
+void* blood_hybrid_fast_kernel_ptr(blood_fast_table_id tbl, u32 slot) {
+    if (__builtin_expect(!bh_atomic_load_int_acq(&s_inited), 0)) blood_hybrid_init();
+    if ((unsigned)tbl >= (unsigned)BLOOD_FTBL_COUNT || slot >= BH_FAST_TABLE_MAX_SLOTS) return NULL;
+    return s_fast_tables[tbl][slot];
+}
+
+int blood_hybrid_zlib_inflate_stream_fast(const u8* src, u32 src_len,
+                                          u8* dst, u32 dst_cap, u32* out_written) {
+    if (!src || !dst || !out_written) return 0;
+    fn_blood_zlib_inflate_fast_t fn =
+        (fn_blood_zlib_inflate_fast_t)blood_hybrid_fast_kernel_ptr(BLOOD_FTBL_NET_CRYPTO, 1u);
+    if (!fn) return 0;
+    uint32_t w = 0u;
+    int32_t rc = fn(src, (size_t)src_len, src_len, dst, (size_t)dst_cap, dst_cap, &w, 1u);
+    if (rc < 0) return 0;
+    *out_written = (u32)w;
+    return 1;
+}
+
+int blood_hybrid_lz4_decompress_block_fast(const u8* src, u32 src_len,
+                                           u8* dst, u32 dst_cap, u32* out_written) {
+    if (!src || !dst || !out_written) return 0;
+    fn_blood_lz4_decomp_fast_t fn =
+        (fn_blood_lz4_decomp_fast_t)blood_hybrid_fast_kernel_ptr(BLOOD_FTBL_NET_CRYPTO, 2u);
+    if (!fn) return 0;
+    uint32_t w = 0u;
+    int32_t rc = fn(src, (size_t)src_len, src_len, dst, (size_t)dst_cap, dst_cap, &w, 1u);
+    if (rc < 0) return 0;
+    *out_written = (u32)w;
+    return 1;
+}
+
+int blood_hybrid_crc32c_fast(const u8* data, u32 len, u32 init_crc, u32* out_crc) {
+    if (!data || !out_crc) return 0;
+    fn_blood_crc32c_fast_t fn =
+        (fn_blood_crc32c_fast_t)blood_hybrid_fast_kernel_ptr(BLOOD_FTBL_PAD_CRC_OLA, 6u);
+    if (!fn) return 0;
+    *out_crc = (u32)fn(data, (size_t)len, len, init_crc);
+    return 1;
+}
+
+int blood_hybrid_sha256_fast(const u8* data, u32 len, u8 out_digest32[32]) {
+    if (!data || !out_digest32) return 0;
+    fn_blood_sha256_fast_t fn =
+        (fn_blood_sha256_fast_t)blood_hybrid_fast_kernel_ptr(BLOOD_FTBL_RSX_CULL, 11u);
+    if (!fn) return 0;
+    return fn(data, (size_t)len, len, out_digest32, 32u) >= 0 ? 1 : 0;
 }
 
 void blood_hybrid_note_fallback(blood_module_id mod, const char* reason) {

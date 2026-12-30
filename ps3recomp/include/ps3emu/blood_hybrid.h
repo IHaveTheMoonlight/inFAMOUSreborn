@@ -204,6 +204,61 @@ int blood_hybrid_spu_edf40_stream_loop(u8* ls, size_t ls_len, const u8* vm, size
 int blood_hybrid_spu_edf40_10318_fused(u8* ls, size_t ls_len, const u8* vm, size_t vm_len, u32* regs, size_t regs_len, int* out_exit);
 int blood_hybrid_spu_edf40_102e0_fused(u8* ls, size_t ls_len, const u8* vm, size_t vm_len, u32* regs, size_t regs_len, int* out_exit);
 
+/* Zero-firewall @c_fn(signal_safe: true) fast-kernel bridge tables (Blood 0.0.28). */
+typedef enum blood_fast_table_id {
+    BLOOD_FTBL_CORE_HOT      = 0,
+    BLOOD_FTBL_AUDIO         = 1,
+    BLOOD_FTBL_SPU           = 2,
+    BLOOD_FTBL_RSX           = 3,
+    BLOOD_FTBL_VMCORE        = 4,
+    BLOOD_FTBL_RSX_POST      = 5,
+    BLOOD_FTBL_PPU_HOT       = 6,
+    BLOOD_FTBL_SHSYS         = 7,
+    BLOOD_FTBL_RSX_CULL      = 8,
+    BLOOD_FTBL_RSX_MEM       = 9,
+    BLOOD_FTBL_RSX_MESH      = 10,
+    BLOOD_FTBL_TILE_VMX      = 11,
+    BLOOD_FTBL_RSX_TILED     = 12,
+    BLOOD_FTBL_RSX_VFX       = 13,
+    BLOOD_FTBL_VDEC          = 14,
+    BLOOD_FTBL_RSX_FX        = 15,
+    BLOOD_FTBL_TLB_TAN       = 16,
+    BLOOD_FTBL_ATLAS_AUD     = 17,
+    BLOOD_FTBL_PBR_MBLUR     = 18,
+    BLOOD_FTBL_RSX_ENV       = 19,
+    BLOOD_FTBL_CPU_DBG       = 20,
+    BLOOD_FTBL_DEPTH_BITOPS  = 21,
+    BLOOD_FTBL_MATH_FXAA     = 22,
+    BLOOD_FTBL_SPURS         = 23,
+    BLOOD_FTBL_FS_SYS_PLAT   = 24,
+    BLOOD_FTBL_GAME_SIM      = 25,
+    BLOOD_FTBL_RSX_POST2     = 26,
+    BLOOD_FTBL_LIFTER_TELEM  = 27,
+    BLOOD_FTBL_NET_CRYPTO    = 28,
+    BLOOD_FTBL_PAD_CRC_OLA   = 29,
+    BLOOD_FTBL_GAME_FX       = 30,
+    BLOOD_FTBL_RSX_POST3     = 31,
+    BLOOD_FTBL_SKIN_OCT      = 32,
+    BLOOD_FTBL_VM_SLAB_RING  = 33,
+    BLOOD_FTBL_DITHER_AUD    = 34,
+    BLOOD_FTBL_COUNT         = 35
+} blood_fast_table_id;
+
+/* Total resolved zero-firewall @c_fn kernel slots across all active bridge tables. */
+u32 blood_hybrid_fast_kernel_total(void);
+/* Number of resolved zero-firewall slots in a specific bridge table. */
+u32 blood_hybrid_fast_table_count(blood_fast_table_id tbl);
+/* Raw C function pointer for a resolved zero-firewall kernel slot (NULL if unavailable). */
+void* blood_hybrid_fast_kernel_ptr(blood_fast_table_id tbl, u32 slot);
+
+/* Direct zero-firewall C-ABI convenience wrappers for key portable kernels. */
+int blood_hybrid_zlib_inflate_stream_fast(const u8* src, u32 src_len,
+                                          u8* dst, u32 dst_cap, u32* out_written);
+int blood_hybrid_lz4_decompress_block_fast(const u8* src, u32 src_len,
+                                           u8* dst, u32 dst_cap, u32* out_written);
+int blood_hybrid_crc32c_fast(const u8* data, u32 len, u32 init_crc, u32* out_crc);
+int blood_hybrid_sha256_fast(const u8* data, u32 len, u8 out_digest32[32]);
+
 /* Record a fallback when a Blood-decompiled shader fails D3DCompile. */
 void blood_hybrid_note_fallback(blood_module_id mod, const char* reason);
 

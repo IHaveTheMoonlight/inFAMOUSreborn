@@ -143,11 +143,86 @@
 #define SYS_RSX_LIKELY(x)   (x)
 #endif
 
-static int s_rsx_dbg = -1;
-static int rsx_dbg(void)
+#if defined(_MSC_VER)
+#  define SYS_RSX_NOINLINE         __declspec(noinline)
+#  define SYS_RSX_LOAD_RLX32(p)    (*(const volatile int32_t*)(p))
+#  define SYS_RSX_STORE_RLX32(p,v) (*(volatile int32_t*)(p) = (int32_t)(v))
+#  define SYS_RSX_LOAD_RLX_U32(p)    (*(const volatile uint32_t*)(p))
+#  define SYS_RSX_STORE_RLX_U32(p,v) (*(volatile uint32_t*)(p) = (uint32_t)(v))
+#elif defined(__clang__) || defined(__GNUC__)
+#  define SYS_RSX_NOINLINE         __attribute__((noinline))
+#  define SYS_RSX_LOAD_RLX32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define SYS_RSX_STORE_RLX32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#  define SYS_RSX_LOAD_RLX_U32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define SYS_RSX_STORE_RLX_U32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#else
+#  define SYS_RSX_NOINLINE
+#  define SYS_RSX_LOAD_RLX32(p)    (*(const volatile int32_t*)(p))
+#  define SYS_RSX_STORE_RLX32(p,v) (*(volatile int32_t*)(p) = (int32_t)(v))
+#  define SYS_RSX_LOAD_RLX_U32(p)    (*(const volatile uint32_t*)(p))
+#  define SYS_RSX_STORE_RLX_U32(p,v) (*(volatile uint32_t*)(p) = (uint32_t)(v))
+#endif
+
+static int32_t s_rsx_dbg = -1;
+static inline int rsx_dbg(void)
 {
-    if (SYS_RSX_UNLIKELY(s_rsx_dbg < 0)) s_rsx_dbg = getenv("SYS_RSX_DBG") ? 1 : 0;
-    return s_rsx_dbg;
+    int32_t v = SYS_RSX_LOAD_RLX32(&s_rsx_dbg);
+    if (SYS_RSX_UNLIKELY(v < 0)) {
+        v = getenv("SYS_RSX_DBG") ? 1 : 0;
+        SYS_RSX_STORE_RLX32(&s_rsx_dbg, v);
+    }
+    return v != 0;
+}
+
+/* Hot paths only test the cached flag; the lazy getenv probe and the formatted
+ * diagnostics live out of line. */
+static inline int rsx_dbg_maybe(void)
+{
+    return SYS_RSX_LOAD_RLX32(&s_rsx_dbg) != 0;
+}
+
+static SYS_RSX_NOINLINE void rsx_log_memory_allocate(ppu_context* ctx,
+                                                      u32 size, u32 local)
+{
+    if (!rsx_dbg()) return;
+    fprintf(stderr, "[sys_rsx] memory_allocate(size=0x%X flags=0x%X) -> "
+                    "local=0x%08X handle=0x%08X\n",
+            size, (u32)ctx->gpr[6], local, RSX_MEM_HANDLE);
+}
+
+static SYS_RSX_NOINLINE void rsx_log_iomap(u32 io, u32 ea, u32 size)
+{
+    if (!rsx_dbg()) return;
+    fprintf(stderr, "[sys_rsx] iomap io=0x%08X <- ea=0x%08X size=0x%X\n",
+            io, ea, size);
+}
+
+static SYS_RSX_NOINLINE void rsx_log_fifo(u32 put, u32 get)
+{
+    if (!rsx_dbg()) return;
+    fprintf(stderr, "[sys_rsx] FIFO put=0x%08X get=0x%08X\n", put, get);
+}
+
+static SYS_RSX_NOINLINE void rsx_log_unhandled_packet(u32 pkt, u64 a3,
+                                                       u64 a4, u64 a5)
+{
+    fprintf(stderr, "[sys_rsx] context_attribute packet 0x%03X accepted "
+                    "(not emulated) a3=0x%llX a4=0x%llX a5=0x%llX\n",
+            pkt, (unsigned long long)a3, (unsigned long long)a4,
+            (unsigned long long)a5);
+}
+
+static SYS_RSX_NOINLINE void rsx_log_device_map_missing(u64 dev)
+{
+    if (!rsx_dbg()) return;
+    fprintf(stderr, "[sys_rsx] device_map(dev=%llu) -> not present\n",
+            (unsigned long long)dev);
+}
+
+static SYS_RSX_NOINLINE void rsx_log_device_map_ok(void)
+{
+    if (!rsx_dbg()) return;
+    fprintf(stderr, "[sys_rsx] device_map(dev=8) -> 0x%08X\n", RSX_DEVICE_EA);
 }
 
 /* Bulk-zero freshly allocated HLE inject pages (avoids 16k+ scalar byte-swapped
@@ -204,17 +279,28 @@ static void rsx_driver_info_init(u32 local_size)
 
 static uint32_t s_isr_qid = 0;
 
+static unsigned long s_user_cmd_count = 0;
+
+static SYS_RSX_NOINLINE void rsx_log_user_cmd(unsigned long n, uint32_t arg)
+{
+    uint32_t mask = vm_read32(RSX_DRIVER_INFO_EA + RSX_DI_HANDLERS);
+    fprintf(stderr, "[usercmd] #%lu arg=0x%08X handlers=0x%X qid=%u\n",
+            n, arg, mask, SYS_RSX_LOAD_RLX_U32(&s_isr_qid));
+    fflush(stderr);
+}
+
 /* Push one RSX event, filtered by the handler mask gcm publishes at +0x12C0,
  * exactly as rsx::thread::send_event does. Sending an unmasked event is not
  * merely wasteful: gcm's ISR dispatches on the flag bits, so a bit it never
  * asked for reaches a handler slot it never filled in. */
-static void rsx_send_event(uint64_t flags)
+static inline void rsx_send_event(uint64_t flags)
 {
-    if (!s_isr_qid) return;
+    uint32_t qid = SYS_RSX_LOAD_RLX_U32(&s_isr_qid);
+    if (!qid) return;
     uint32_t mask = vm_read32(RSX_DRIVER_INFO_EA + RSX_DI_HANDLERS);
     flags &= (uint64_t)mask;
     if (!flags) return;
-    sys_event_queue_push_by_id(s_isr_qid, 0, 0, flags, 0);
+    sys_event_queue_push_by_id(qid, 0, 0, flags, 0);
 }
 
 /* The RSX raises this when the FIFO executes GCM_SET_USER_COMMAND (method
@@ -229,31 +315,30 @@ static void rsx_send_event(uint64_t flags)
  * Called from the FIFO walker in cellGcmSys.c. */
 void rsx_raise_user_cmd(uint32_t arg)
 {
-    { static unsigned long n = 0;
-      /* Periodic, not just the first four: the question that matters is
-       * whether these STOP. A freeze parks the R3000 waiting on spu4, spu4
-       * waiting for SigNotify2 from the thread that services this event, so
-       * "did the last user command arrive before the freeze" is the join
-       * between the two halves of the deadlock. */
-      if (SYS_RSX_UNLIKELY(n++ < 4 || (n & 255u) == 0)) {
-          uint32_t mask = vm_read32(RSX_DRIVER_INFO_EA + RSX_DI_HANDLERS);
-          fprintf(stderr, "[usercmd] #%lu arg=0x%08X handlers=0x%X qid=%u\n",
-                  n, arg, mask, s_isr_qid); fflush(stderr); } }
+    unsigned long n = ++s_user_cmd_count;
+    /* Periodic, not just the first four: the question that matters is
+     * whether these STOP. A freeze parks the R3000 waiting on spu4, spu4
+     * waiting for SigNotify2 from the thread that services this event, so
+     * "did the last user command arrive before the freeze" is the join
+     * between the two halves of the deadlock. */
+    if (SYS_RSX_UNLIKELY(n <= 4ul || (n & 255u) == 0))
+        rsx_log_user_cmd(n, arg);
     vm_write32(RSX_DRIVER_INFO_EA + RSX_DI_USER_CMD_PARAM, arg);
     rsx_send_event(SYS_RSX_EVENT_USER_CMD);
 }
 
 static void rsx_isr_queue_bringup(void)
 {
-    if (s_isr_qid) return;
-    s_isr_qid = sys_event_queue_create_direct(RSX_ISR_QUEUE_KEY, 0x20);
-    if (!s_isr_qid) {
+    if (SYS_RSX_LOAD_RLX_U32(&s_isr_qid)) return;
+    uint32_t qid = sys_event_queue_create_direct(RSX_ISR_QUEUE_KEY, 0x20);
+    if (!qid) {
         fprintf(stderr, "[sys_rsx] could not create the gcm ISR event queue\n");
         return;
     }
-    vm_write32(RSX_DRIVER_INFO_EA + RSX_DI_HANDLER_QUEUE, s_isr_qid);
+    SYS_RSX_STORE_RLX_U32(&s_isr_qid, qid);
+    vm_write32(RSX_DRIVER_INFO_EA + RSX_DI_HANDLER_QUEUE, qid);
     fprintf(stderr, "[sys_rsx] gcm ISR queue id=%u published at driver_info+0x12D0\n",
-            s_isr_qid);
+            qid);
 }
 
 /* ---------------------------------------------------------------------------
@@ -280,14 +365,27 @@ static int64_t sc_rsx_memory_allocate(ppu_context* ctx)
     if (h_ea)    vm_write32(h_ea, RSX_MEM_HANDLE);
     if (addr_ea) vm_write64(addr_ea, (uint64_t)local);
 
-    if (rsx_dbg())
-        fprintf(stderr, "[sys_rsx] memory_allocate(size=0x%X flags=0x%X) -> "
-                        "local=0x%08X handle=0x%08X\n",
-                size, (u32)ctx->gpr[6], local, RSX_MEM_HANDLE);
+    if (SYS_RSX_UNLIKELY(rsx_dbg_maybe()))
+        rsx_log_memory_allocate(ctx, size, local);
     return CELL_OK;
 }
 
 static int64_t sc_rsx_memory_free(ppu_context* ctx) { (void)ctx; return CELL_OK; }
+
+/* SYS_RSX_DMACTL_OFF is a one-time process configuration; keep the lazy
+ * getenv() lookup cached even when the override is negative. */
+static int32_t s_rsx_dmactl_off = 0x40;
+static int32_t s_rsx_dmactl_off_ready = 0;
+static SYS_RSX_NOINLINE int32_t rsx_dmactl_off(void)
+{
+    if (SYS_RSX_UNLIKELY(!SYS_RSX_LOAD_RLX32(&s_rsx_dmactl_off_ready))) {
+        const char* e = getenv("SYS_RSX_DMACTL_OFF");
+        int32_t off = e ? (int32_t)strtol(e, NULL, 0) : 0x40;
+        SYS_RSX_STORE_RLX32(&s_rsx_dmactl_off, off);
+        SYS_RSX_STORE_RLX32(&s_rsx_dmactl_off_ready, 1);
+    }
+    return SYS_RSX_LOAD_RLX32(&s_rsx_dmactl_off);
+}
 
 /* 670: sys_rsx_context_allocate(u32* ctx_id, u64* lpar_dma_control,
  *                               u64* lpar_driver_info, u64* lpar_reports,
@@ -308,10 +406,8 @@ static int64_t sc_rsx_context_allocate(ppu_context* ctx)
      * and the driver's ordinary flushes drive the existing walker with no
      * further plumbing. SYS_RSX_DMACTL_OFF overrides the 0x40 if some other
      * firmware revision disagrees. */
-    static int off = -1;
-    if (off < 0) { const char* e = getenv("SYS_RSX_DMACTL_OFF");
-                   off = e ? (int)strtol(e, NULL, 0) : 0x40; }
-    u32 dma_control = cellGcm_control_guest_addr() - (u32)off;
+    const u32 ctrl = cellGcm_control_guest_addr();
+    u32 dma_control = ctrl - (u32)rsx_dmactl_off();
 
     if (id_ea)  vm_write32(id_ea, RSX_CONTEXT_ID);
     if (dma_ea) vm_write64(dma_ea, (uint64_t)dma_control);
@@ -320,7 +416,7 @@ static int64_t sc_rsx_context_allocate(ppu_context* ctx)
 
     fprintf(stderr, "[sys_rsx] context_allocate -> id=0x%08X dma_control=0x%08X "
                     "(ctrl=0x%08X) driver_info=0x%08X reports=0x%08X mode=0x%llX\n",
-            RSX_CONTEXT_ID, dma_control, cellGcm_control_guest_addr(),
+            RSX_CONTEXT_ID, dma_control, ctrl,
             RSX_DRIVER_INFO_EA, RSX_REPORTS_EA,
             (unsigned long long)ctx->gpr[8]);
     return CELL_OK;
@@ -338,9 +434,8 @@ static int64_t sc_rsx_context_iomap(ppu_context* ctx)
     u32 size = (u32)ctx->gpr[6];
 
     cellGcm_syscall_iomap(ea, io, size);
-    if (rsx_dbg())
-        fprintf(stderr, "[sys_rsx] iomap io=0x%08X <- ea=0x%08X size=0x%X\n",
-                io, ea, size);
+    if (SYS_RSX_UNLIKELY(rsx_dbg_maybe()))
+        rsx_log_iomap(io, ea, size);
     return CELL_OK;
 }
 
@@ -358,12 +453,13 @@ static int64_t sc_rsx_context_attribute(ppu_context* ctx)
     uint64_t a3 = ctx->gpr[5], a4 = ctx->gpr[6], a5 = ctx->gpr[7];
 
     switch (pkt) {
-    case 0x001:                       /* FIFO: a3 = put, a4 = get (IO offsets) */
-        cellGcm_syscall_set_fifo((u32)a3, (u32)a4);
-        if (rsx_dbg())
-            fprintf(stderr, "[sys_rsx] FIFO put=0x%08X get=0x%08X\n",
-                    (u32)a3, (u32)a4);
+    case 0x001: {                     /* FIFO: a3 = put, a4 = get (IO offsets) */
+        const u32 put = (u32)a3, get = (u32)a4;
+        cellGcm_syscall_set_fifo(put, get);
+        if (SYS_RSX_UNLIKELY(rsx_dbg_maybe()))
+            rsx_log_fifo(put, get);
         return CELL_OK;
+    }
 
     case 0x104: {                     /* display buffer set */
         /* Packing read off cellGcmSetDisplayBuffer(id, offset, pitch, w, h):
@@ -399,10 +495,7 @@ static int64_t sc_rsx_context_attribute(ppu_context* ctx)
         }
         if (is_new) {
             n++;
-            fprintf(stderr, "[sys_rsx] context_attribute packet 0x%03X accepted "
-                            "(not emulated) a3=0x%llX a4=0x%llX a5=0x%llX\n",
-                    pkt, (unsigned long long)a3, (unsigned long long)a4,
-                    (unsigned long long)a5);
+            rsx_log_unhandled_packet(pkt, a3, a4, a5);
         }
         return CELL_OK;
     }
@@ -418,15 +511,14 @@ static int64_t sc_rsx_device_map(ppu_context* ctx)
     uint64_t dev = ctx->gpr[5];
 
     if (dev != 8) {
-        if (rsx_dbg())
-            fprintf(stderr, "[sys_rsx] device_map(dev=%llu) -> not present\n",
-                    (unsigned long long)dev);
+        if (SYS_RSX_UNLIKELY(rsx_dbg_maybe()))
+            rsx_log_device_map_missing(dev);
         return CELL_EINVAL;
     }
     if (a_ea) vm_write64(a_ea, (uint64_t)RSX_DEVICE_EA);
     if (b_ea) vm_write64(b_ea, 0);
-    if (rsx_dbg())
-        fprintf(stderr, "[sys_rsx] device_map(dev=8) -> 0x%08X\n", RSX_DEVICE_EA);
+    if (SYS_RSX_UNLIKELY(rsx_dbg_maybe()))
+        rsx_log_device_map_ok();
     return CELL_OK;
 }
 

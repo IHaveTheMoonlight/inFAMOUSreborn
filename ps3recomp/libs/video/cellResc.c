@@ -14,13 +14,16 @@
 #include <string.h>
 
 #if defined(_MSC_VER)
+#  include <intrin.h>
 #  define RESC_LIKELY(x)   (x)
 #  define RESC_UNLIKELY(x) (x)
+#  define RESC_NOINLINE    __declspec(noinline)
 #  define RESC_LOAD_RLX32(p)    (*(const volatile int32_t*)(p))
 #  define RESC_STORE_RLX32(p,v) (*(volatile int32_t*)(p) = (int32_t)(v))
 #else
 #  define RESC_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define RESC_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define RESC_NOINLINE    __attribute__((noinline))
 #  define RESC_LOAD_RLX32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
 #  define RESC_STORE_RLX32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
 #endif
@@ -36,6 +39,74 @@ static inline int resc_log_verbose(void)
         RESC_STORE_RLX32(&s_resc_verbose, v);
     }
     return v;
+}
+
+/* Hot call sites only test the cached flag; environment probing and printf
+ * formatting stay in outlined cold helpers. */
+static inline int resc_log_maybe(void)
+{
+    return RESC_LOAD_RLX32(&s_resc_verbose) != 0;
+}
+
+static RESC_NOINLINE void resc_log_set_display_mode(u32 displayMode)
+{
+    if (!resc_log_verbose()) return;
+    printf("[cellResc] SetDisplayMode(0x%x)\n", displayMode);
+}
+
+static RESC_NOINLINE void resc_log_set_buffer_address(void)
+{
+    if (!resc_log_verbose()) return;
+    printf("[cellResc] SetBufferAddress()\n");
+}
+
+static RESC_NOINLINE void resc_log_set_src(s32 index)
+{
+    if (!resc_log_verbose()) return;
+    printf("[cellResc] SetSrc(index=%d)\n", index);
+}
+
+static RESC_NOINLINE void resc_log_set_src_detail(s32 index, const CellRescSrc* s)
+{
+    if (!resc_log_verbose()) return;
+    printf("[cellResc] SetSrc(%d): offset=0x%X pitch=%u %ux%u fmt=%u\n", index,
+           s->offset, s->pitch, s->width, s->height, s->format);
+}
+
+static RESC_NOINLINE void resc_log_set_dsts(u32 displayMode)
+{
+    if (!resc_log_verbose()) return;
+    printf("[cellResc] SetDsts(mode=0x%x)\n", displayMode);
+}
+
+static RESC_NOINLINE void resc_log_set_flip_handler(u32 opd)
+{
+    if (!resc_log_verbose()) return;
+    printf("[cellResc] SetFlipHandler(opd=0x%08X)\n", opd);
+}
+
+static RESC_NOINLINE void resc_log_set_vblank_handler(u32 opd)
+{
+    if (!resc_log_verbose()) return;
+    printf("[cellResc] SetVBlankHandler(opd=0x%08X)\n", opd);
+}
+
+static RESC_NOINLINE void resc_log_set_pal_ratio(float ratio)
+{
+    if (!resc_log_verbose()) return;
+    printf("[cellResc] SetPalInterpolateDropFlexRatio(%.2f)\n", ratio);
+}
+
+static RESC_NOINLINE void resc_log_interlace_table(u32 tableLen, s32 depth)
+{
+    if (!resc_log_verbose()) return;
+    printf("[cellResc] CreateInterlaceTable(len=%u, depth=%d)\n", tableLen, depth);
+}
+
+static RESC_NOINLINE void resc_log_adjust_aspect(float horizontal, float vertical)
+{
+    if (!resc_log_verbose()) return;
+    printf("[cellResc] AdjustAspectRatio(h=%.2f, v=%.2f)\n", horizontal, vertical);
 }
 
 /* ---------------------------------------------------------------------------
@@ -59,6 +130,26 @@ static u64 s_last_flip_time = 0;
 static float s_aspect_h = 1.0f;
 static float s_aspect_v = 1.0f;
 static float s_pal_ratio = 0.5f;
+static int s_flip_log_count = 0;
+
+/* Claim a pending flip without overwriting a status changed concurrently. */
+static inline int resc_try_clear_flip_status(void)
+{
+#if defined(_MSC_VER)
+    return _InterlockedCompareExchange((volatile long*)&s_flip_status, 0, 1) == 1;
+#else
+    int32_t expected = 1;
+    return __atomic_compare_exchange_n(&s_flip_status, &expected, 0, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+#endif
+}
+
+static RESC_NOINLINE void resc_log_convert_and_flip(s32 index, u32 nbuf)
+{
+    s_flip_log_count++;
+    printf("[cellResc] SetConvertAndFlip(src=%d) -> flip, %u display buffer(s)\n",
+           index, nbuf);
+}
 
 /* ---------------------------------------------------------------------------
  * API implementations
@@ -96,8 +187,8 @@ void cellRescExit(void)
 
 s32 cellRescSetDisplayMode(u32 displayMode)
 {
-    if (RESC_UNLIKELY(resc_log_verbose()))
-        printf("[cellResc] SetDisplayMode(0x%x)\n", displayMode);
+    if (RESC_UNLIKELY(resc_log_maybe()))
+        resc_log_set_display_mode(displayMode);
 
     if (RESC_UNLIKELY(!s_initialized))
         return (s32)CELL_RESC_ERROR_NOT_INITIALIZED;
@@ -114,8 +205,9 @@ s32 cellRescGetNumColorBuffers(u32 displayMode, u32 palTemporalMode, u32* numBuf
         return (s32)CELL_RESC_ERROR_BAD_ARGUMENT;
 
     /* PAL interpolation modes (2..4) need 6 buffers, others need 2 */
-    u32 count = (palTemporalMode >= CELL_RESC_PAL_60_INTERPOLATE &&
-                 palTemporalMode <= CELL_RESC_PAL_60_INTERPOLATE_DROP_FLEXIBLE) ? 6u : 2u;
+    u32 count = ((palTemporalMode - CELL_RESC_PAL_60_INTERPOLATE) <=
+                 (CELL_RESC_PAL_60_INTERPOLATE_DROP_FLEXIBLE -
+                  CELL_RESC_PAL_60_INTERPOLATE)) ? 6u : 2u;
     vm_write32((uint32_t)(uintptr_t)numBufs, count);
     return CELL_OK;
 }
@@ -142,8 +234,8 @@ s32 cellRescSetBufferAddress(void* colorBuf, void* vertexBuf, void* fragmentBuf)
     (void)vertexBuf;
     (void)fragmentBuf;
 
-    if (RESC_UNLIKELY(resc_log_verbose()))
-        printf("[cellResc] SetBufferAddress()\n");
+    if (RESC_UNLIKELY(resc_log_maybe()))
+        resc_log_set_buffer_address();
 
     if (RESC_UNLIKELY(!s_initialized))
         return (s32)CELL_RESC_ERROR_NOT_INITIALIZED;
@@ -154,8 +246,8 @@ s32 cellRescSetBufferAddress(void* colorBuf, void* vertexBuf, void* fragmentBuf)
 
 s32 cellRescSetSrc(s32 index, const CellRescSrc* src)
 {
-    if (RESC_UNLIKELY(resc_log_verbose()))
-        printf("[cellResc] SetSrc(index=%d)\n", index);
+    if (RESC_UNLIKELY(resc_log_maybe()))
+        resc_log_set_src(index);
 
     if (RESC_UNLIKELY(!s_initialized))
         return (s32)CELL_RESC_ERROR_NOT_INITIALIZED;
@@ -163,25 +255,26 @@ s32 cellRescSetSrc(s32 index, const CellRescSrc* src)
     if (RESC_UNLIKELY(!src || index < 0 || index >= 8))
         return (s32)CELL_RESC_ERROR_BAD_ARGUMENT;
 
-    /* Decoded to host order: the guest struct is big-endian. */
+    /* Decoded to host order: the guest struct is big-endian. Read the whole
+     * 16-byte struct once instead of four separate address translations. */
     const u32 ea = (u32)(uintptr_t)src;
-    const u32 wh = vm_read32(ea + 8);
-    s_src[index].format = vm_read32(ea + 0);
-    s_src[index].pitch  = vm_read32(ea + 4);
+    u32 raw[4];
+    memcpy(raw, vm_ptr8(ea), sizeof(raw));
+    const u32 wh = ps3_bswap32(raw[2]);
+    s_src[index].format = ps3_bswap32(raw[0]);
+    s_src[index].pitch  = ps3_bswap32(raw[1]);
     s_src[index].width  = (u16)(wh >> 16);
     s_src[index].height = (u16)(wh & 0xFFFFu);
-    s_src[index].offset = vm_read32(ea + 12);
-    if (RESC_UNLIKELY(resc_log_verbose()))
-        printf("[cellResc] SetSrc(%d): offset=0x%X pitch=%u %ux%u fmt=%u\n", index,
-               s_src[index].offset, s_src[index].pitch, s_src[index].width,
-               s_src[index].height, s_src[index].format);
+    s_src[index].offset = ps3_bswap32(raw[3]);
+    if (RESC_UNLIKELY(resc_log_maybe()))
+        resc_log_set_src_detail(index, &s_src[index]);
     return CELL_OK;
 }
 
 s32 cellRescSetDsts(u32 displayMode, const CellRescDsts* dsts)
 {
-    if (RESC_UNLIKELY(resc_log_verbose()))
-        printf("[cellResc] SetDsts(mode=0x%x)\n", displayMode);
+    if (RESC_UNLIKELY(resc_log_maybe()))
+        resc_log_set_dsts(displayMode);
 
     if (RESC_UNLIKELY(!s_initialized))
         return (s32)CELL_RESC_ERROR_NOT_INITIALIZED;
@@ -229,15 +322,11 @@ s32 cellRescSetConvertAndFlip(s32 index)
         s_flip_target = idx;
     }
 
-    s_flip_status = 0;      /* flip complete */
+    RESC_STORE_RLX32(&s_flip_status, 0);      /* flip complete */
     s_last_flip_time++;
 
-    { static int n = 0;
-      if (RESC_UNLIKELY(n < 4)) {
-          n++;
-          printf("[cellResc] SetConvertAndFlip(src=%d) -> flip, %u display buffer(s)\n",
-                 index, nbuf);
-      } }
+    if (RESC_UNLIKELY(s_flip_log_count < 4))
+        resc_log_convert_and_flip(index, nbuf);
 
     if (RESC_UNLIKELY(s_flip_handler_opd))
         ps3_invoke_guest(s_flip_handler_opd, 1, 0, 0, 0, 0, 0, 0, 0);
@@ -248,16 +337,16 @@ s32 cellRescSetConvertAndFlip(s32 index)
 s32 cellRescSetFlipHandler(void (*handler)(u32))
 {
     s_flip_handler_opd = (u32)(uintptr_t)handler;
-    if (RESC_UNLIKELY(resc_log_verbose()))
-        printf("[cellResc] SetFlipHandler(opd=0x%08X)\n", s_flip_handler_opd);
+    if (RESC_UNLIKELY(resc_log_maybe()))
+        resc_log_set_flip_handler(s_flip_handler_opd);
     return CELL_OK;
 }
 
 s32 cellRescSetVBlankHandler(void (*handler)(u32))
 {
     s_vblank_handler_opd = (u32)(uintptr_t)handler;
-    if (RESC_UNLIKELY(resc_log_verbose()))
-        printf("[cellResc] SetVBlankHandler(opd=0x%08X)\n", s_vblank_handler_opd);
+    if (RESC_UNLIKELY(resc_log_maybe()))
+        resc_log_set_vblank_handler(s_vblank_handler_opd);
     return CELL_OK;
 }
 
@@ -281,28 +370,30 @@ s32 cellRescGetLastFlipTime(u64* time)
 
 void cellRescResetFlipStatus(void)
 {
-    s_flip_status = 1; /* waiting for next flip */
+    RESC_STORE_RLX32(&s_flip_status, 1); /* waiting for next flip */
 }
 
 s32 cellRescGetFlipStatus(void)
 {
     /* Auto-complete pending flips when polled, so games don't stall
      * waiting for events in the null renderer. */
-    if (s_flip_status == 1) {
-        s_flip_status = 0;
-        s_last_flip_time++;
-        if (RESC_UNLIKELY(s_flip_handler_opd))
-            ps3_invoke_guest(s_flip_handler_opd, 1, 0, 0, 0, 0, 0, 0, 0);
-        if (RESC_UNLIKELY(s_vblank_handler_opd))
-            ps3_invoke_guest(s_vblank_handler_opd, 1, 0, 0, 0, 0, 0, 0, 0);
-    }
-    return s_flip_status;
+    s32 status = RESC_LOAD_RLX32(&s_flip_status);
+    if (RESC_LIKELY(status != 1))
+        return status;
+    if (RESC_UNLIKELY(!resc_try_clear_flip_status()))
+        return RESC_LOAD_RLX32(&s_flip_status);
+    s_last_flip_time++;
+    if (RESC_UNLIKELY(s_flip_handler_opd))
+        ps3_invoke_guest(s_flip_handler_opd, 1, 0, 0, 0, 0, 0, 0, 0);
+    if (RESC_UNLIKELY(s_vblank_handler_opd))
+        ps3_invoke_guest(s_vblank_handler_opd, 1, 0, 0, 0, 0, 0, 0, 0);
+    return RESC_LOAD_RLX32(&s_flip_status);
 }
 
 s32 cellRescSetPalInterpolateDropFlexRatio(float ratio)
 {
-    if (RESC_UNLIKELY(resc_log_verbose()))
-        printf("[cellResc] SetPalInterpolateDropFlexRatio(%.2f)\n", ratio);
+    if (RESC_UNLIKELY(resc_log_maybe()))
+        resc_log_set_pal_ratio(ratio);
     s_pal_ratio = ratio;
     return CELL_OK;
 }
@@ -312,8 +403,8 @@ s32 cellRescCreateInterlaceTable(void* buf, float ea, u32 tableLen, s32 depth)
     (void)ea;
     (void)depth;
 
-    if (RESC_UNLIKELY(resc_log_verbose()))
-        printf("[cellResc] CreateInterlaceTable(len=%u, depth=%d)\n", tableLen, depth);
+    if (RESC_UNLIKELY(resc_log_maybe()))
+        resc_log_interlace_table(tableLen, depth);
 
     if (RESC_UNLIKELY(!buf))
         return (s32)CELL_RESC_ERROR_BAD_ARGUMENT;
@@ -329,8 +420,8 @@ s32 cellRescCreateInterlaceTable(void* buf, float ea, u32 tableLen, s32 depth)
 
 s32 cellRescAdjustAspectRatio(float horizontal, float vertical)
 {
-    if (RESC_UNLIKELY(resc_log_verbose()))
-        printf("[cellResc] AdjustAspectRatio(h=%.2f, v=%.2f)\n", horizontal, vertical);
+    if (RESC_UNLIKELY(resc_log_maybe()))
+        resc_log_adjust_aspect(horizontal, vertical);
 
     if (RESC_UNLIKELY(!s_initialized))
         return (s32)CELL_RESC_ERROR_NOT_INITIALIZED;

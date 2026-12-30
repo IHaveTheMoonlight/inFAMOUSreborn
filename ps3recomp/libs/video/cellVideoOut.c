@@ -10,19 +10,26 @@
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base (guest mem) */
 #include "../../runtime/ps3_log.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 
 #if defined(_MSC_VER)
 #  define VOUT_LIKELY(x)   (x)
 #  define VOUT_UNLIKELY(x) (x)
+#  define VOUT_NOINLINE    __declspec(noinline)
 #  define VOUT_LOAD_RLX32(p)    (*(const volatile int32_t*)(p))
 #  define VOUT_STORE_RLX32(p,v) (*(volatile int32_t*)(p) = (int32_t)(v))
+#  define VOUT_LOAD_RLX_U32(p)    (*(const volatile u32*)(p))
+#  define VOUT_STORE_RLX_U32(p,v) (*(volatile u32*)(p) = (u32)(v))
 #else
 #  define VOUT_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define VOUT_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define VOUT_NOINLINE    __attribute__((noinline))
 #  define VOUT_LOAD_RLX32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
 #  define VOUT_STORE_RLX32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#  define VOUT_LOAD_RLX_U32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define VOUT_STORE_RLX_U32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
 #endif
 
 static int32_t s_vout_verbose = -1;
@@ -38,6 +45,81 @@ static inline int vout_log_verbose(void)
     return v;
 }
 
+/* Hot call sites only test the cached flag; the one-time getenv()/isatty()
+ * probe and the printf live out of line so the query functions stay compact. */
+static inline int vout_log_maybe(void)
+{
+    return VOUT_LOAD_RLX32(&s_vout_verbose) != 0;
+}
+
+static VOUT_NOINLINE s32 vout_log_state(u32 videoOut, u32 deviceIndex, s32 result)
+{
+    if (vout_log_verbose())
+        printf("[cellVideoOut] GetState(videoOut=%u, deviceIndex=%u)\n",
+               videoOut, deviceIndex);
+    return result;
+}
+
+static VOUT_NOINLINE s32 vout_log_resolution(u32 resolutionId, u16 w, u16 h)
+{
+    if (vout_log_verbose())
+        printf("[cellVideoOut] GetResolution(id=%u) -> %ux%u\n",
+               resolutionId, (u32)w, (u32)h);
+    return CELL_OK;
+}
+
+static VOUT_NOINLINE s32 vout_log_configure_error(u32 videoOut, s32 result)
+{
+    if (vout_log_verbose())
+        printf("[cellVideoOut] Configure(videoOut=%u)\n", videoOut);
+    return result;
+}
+
+static VOUT_NOINLINE s32 vout_log_configure_ok(u32 videoOut, u32 resolutionId,
+                                                 u32 colorFormat, u32 aspect,
+                                                 u32 pitch)
+{
+    if (vout_log_verbose()) {
+        printf("[cellVideoOut] Configure(videoOut=%u)\n", videoOut);
+        printf("[cellVideoOut] Configure: resId=%u, format=%u, aspect=%u, pitch=%u\n",
+               resolutionId, colorFormat, aspect, pitch);
+    }
+    return CELL_OK;
+}
+
+static VOUT_NOINLINE s32 vout_log_get_configuration(u32 videoOut, s32 result)
+{
+    if (vout_log_verbose())
+        printf("[cellVideoOut] GetConfiguration(videoOut=%u)\n", videoOut);
+    return result;
+}
+
+static VOUT_NOINLINE s32 vout_log_device_info(u32 videoOut, u32 deviceIndex,
+                                               s32 result)
+{
+    if (vout_log_verbose())
+        printf("[cellVideoOut] GetDeviceInfo(videoOut=%u, deviceIndex=%u)\n",
+               videoOut, deviceIndex);
+    return result;
+}
+
+static VOUT_NOINLINE s32 vout_log_device_count(u32 videoOut, s32 result)
+{
+    if (vout_log_verbose())
+        printf("[cellVideoOut] GetNumberOfDevice(videoOut=%u)\n", videoOut);
+    return result;
+}
+
+static VOUT_NOINLINE s32 vout_log_resolution_availability(u32 videoOut,
+                                                          u32 resolutionId,
+                                                          s32 result)
+{
+    if (vout_log_verbose())
+        printf("[cellVideoOut] GetResolutionAvailability(out=%u, res=%u) -> 1\n",
+               videoOut, resolutionId);
+    return result;
+}
+
 /* The generic HLE adapter passes GUEST addresses for pointer args; translate to
  * a host pointer. (Values written through it stay big-endian via ps3_bswap*.) */
 #ifndef GUEST_PTR
@@ -48,9 +130,9 @@ static inline int vout_log_verbose(void)
  * Internal state
  * -----------------------------------------------------------------------*/
 
-static u8  s_resolution_id  = CELL_VIDEO_OUT_RESOLUTION_720;
-static u8  s_color_format   = CELL_VIDEO_OUT_BUFFER_COLOR_FORMAT_X8R8G8B8;
-static u8  s_aspect         = CELL_VIDEO_OUT_ASPECT_16_9;
+static u32 s_resolution_id  = CELL_VIDEO_OUT_RESOLUTION_720;
+static u32 s_color_format   = CELL_VIDEO_OUT_BUFFER_COLOR_FORMAT_X8R8G8B8;
+static u32 s_aspect         = CELL_VIDEO_OUT_ASPECT_16_9;
 static u32 s_pitch          = 1280 * 4;
 
 static void get_resolution_wh(u32 resId, u16* w, u16* h);
@@ -61,13 +143,13 @@ static void get_resolution_wh(u32 resId, u16* w, u16* h);
 
 void cellVideoOut_set_resolution(u8 resolutionId)
 {
-    s_resolution_id = resolutionId;
+    VOUT_STORE_RLX_U32(&s_resolution_id, resolutionId);
 
     /* Update pitch based on resolution (host-endian helper; the public
      * cellVideoOutGetResolution writes guest big-endian now) */
     u16 w, h;
     get_resolution_wh(resolutionId, &w, &h);
-    s_pitch = (u32)w * 4;
+    VOUT_STORE_RLX_U32(&s_pitch, (u32)w * 4);
 }
 
 /* ---------------------------------------------------------------------------
@@ -122,29 +204,33 @@ static inline void get_resolution_wh(u32 resId, u16* w, u16* h)
 
 /* ---------------------------------------------------------------------------
  * API implementations
- * -----------------------------------------------------------------------*/
+ * ----------------------------------------------------------------------- */
 
 s32 cellVideoOutGetState(u32 videoOut, u32 deviceIndex, CellVideoOutState* state)
 {
-    if (VOUT_UNLIKELY(vout_log_verbose()))
-        printf("[cellVideoOut] GetState(videoOut=%u, deviceIndex=%u)\n",
-               videoOut, deviceIndex);
+    if (VOUT_UNLIKELY(!state)) {
+        const s32 err = CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER;
+        if (VOUT_UNLIKELY(vout_log_maybe()))
+            return vout_log_state(videoOut, deviceIndex, err);
+        return err;
+    }
 
-    if (VOUT_UNLIKELY(!state))
-        return CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER;
+    /* PRIMARY (0) and SECONDARY (1) are the only valid outputs. */
+    if (VOUT_UNLIKELY(videoOut > CELL_VIDEO_OUT_SECONDARY)) {
+        const s32 err = CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT;
+        if (VOUT_UNLIKELY(vout_log_maybe()))
+            return vout_log_state(videoOut, deviceIndex, err);
+        return err;
+    }
 
-    if (VOUT_UNLIKELY(videoOut != CELL_VIDEO_OUT_PRIMARY && videoOut != CELL_VIDEO_OUT_SECONDARY))
-        return CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT;
-
-    u64 w0 = 0, w1 = 0;
+    u8* dst = vm_base + (uint32_t)(uintptr_t)state;
     if (VOUT_LIKELY(videoOut == CELL_VIDEO_OUT_PRIMARY)) {
         /* state=0 (ENABLED; PhyreEngine gates RT config on ENABLED), colorSpace=RGB (1) */
-        const u8 hdr[8] = { 0, CELL_VIDEO_OUT_COLOR_SPACE_RGB, 0, 0, 0, 0, 0, 0 };
-        memcpy(&w0, hdr, 8);
+        static const u8 hdr[8] = { 0, CELL_VIDEO_OUT_COLOR_SPACE_RGB, 0, 0, 0, 0, 0, 0 };
         /* displayMode: resolutionId, scanMode=PROGRESSIVE, conversion=0, aspect=16:9,
          * refreshRates=be16(0x0001) (59.94Hz flag). Build in exact guest byte order. */
         u8 dm[8];
-        dm[0] = (u8)s_resolution_id;
+        dm[0] = (u8)VOUT_LOAD_RLX_U32(&s_resolution_id);
         dm[1] = CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE;
         dm[2] = 0;
         dm[3] = CELL_VIDEO_OUT_ASPECT_16_9;
@@ -152,11 +238,14 @@ s32 cellVideoOutGetState(u32 videoOut, u32 deviceIndex, CellVideoOutState* state
         dm[5] = 0;
         dm[6] = 0x00;
         dm[7] = 0x01;
-        memcpy(&w1, dm, 8);
+        memcpy(dst + 0, hdr, 8);
+        memcpy(dst + 8, dm, 8);
+    } else {
+        memset(dst, 0, sizeof(CellVideoOutState));
     }
-    u8* dst = vm_base + (uint32_t)(uintptr_t)state;
-    memcpy(dst + 0, &w0, 8);
-    memcpy(dst + 8, &w1, 8);
+
+    if (VOUT_UNLIKELY(vout_log_maybe()))
+        return vout_log_state(videoOut, deviceIndex, CELL_OK);
     return CELL_OK;
 }
 
@@ -175,9 +264,8 @@ s32 cellVideoOutGetResolution(u32 resolutionId, CellVideoOutResolution* resoluti
     resolution->width  = ps3_bswap16(w);
     resolution->height = ps3_bswap16(h);
 
-    if (VOUT_UNLIKELY(vout_log_verbose()))
-        printf("[cellVideoOut] GetResolution(id=%u) -> %ux%u\n", resolutionId, w, h);
-
+    if (VOUT_UNLIKELY(vout_log_maybe()))
+        return vout_log_resolution(resolutionId, w, h);
     return CELL_OK;
 }
 
@@ -187,34 +275,41 @@ s32 cellVideoOutConfigure(u32 videoOut, CellVideoOutConfiguration* config,
     (void)option;
     (void)waitForEvent;
 
-    if (VOUT_UNLIKELY(vout_log_verbose()))
-        printf("[cellVideoOut] Configure(videoOut=%u)\n", videoOut);
+    if (VOUT_UNLIKELY(!config)) {
+        const s32 err = CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER;
+        if (VOUT_UNLIKELY(vout_log_maybe()))
+            return vout_log_configure_error(videoOut, err);
+        return err;
+    }
 
-    if (VOUT_UNLIKELY(!config))
-        return CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER;
-
-    if (VOUT_UNLIKELY(videoOut != CELL_VIDEO_OUT_PRIMARY))
-        return CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT;
+    if (VOUT_UNLIKELY(videoOut != CELL_VIDEO_OUT_PRIMARY)) {
+        const s32 err = CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT;
+        if (VOUT_UNLIKELY(vout_log_maybe()))
+            return vout_log_configure_error(videoOut, err);
+        return err;
+    }
 
     config = GUEST_PTR(config, CellVideoOutConfiguration*);
-    s_resolution_id = config->resolutionId;
-    s_color_format  = config->format;
-    s_aspect        = config->aspect;
+    const u32 resolutionId = config->resolutionId;
+    const u32 colorFormat  = config->format;
+    const u32 aspect       = config->aspect;
+
+    VOUT_STORE_RLX_U32(&s_resolution_id, resolutionId);
+    VOUT_STORE_RLX_U32(&s_color_format, colorFormat);
+    VOUT_STORE_RLX_U32(&s_aspect, aspect);
 
     /* config is a guest BE struct: byte-swap multi-byte reads */
     u32 pitch = ps3_bswap32(config->pitch);
-    if (pitch > 0) {
-        s_pitch = pitch;
-    } else {
+    if (pitch == 0) {
         u16 w, h;
-        get_resolution_wh(s_resolution_id, &w, &h);
-        s_pitch = (u32)w * 4;
+        get_resolution_wh(resolutionId, &w, &h);
+        pitch = (u32)w * 4;
     }
+    VOUT_STORE_RLX_U32(&s_pitch, pitch);
 
-    if (VOUT_UNLIKELY(vout_log_verbose()))
-        printf("[cellVideoOut] Configure: resId=%u, format=%u, aspect=%u, pitch=%u\n",
-               s_resolution_id, s_color_format, s_aspect, s_pitch);
-
+    if (VOUT_UNLIKELY(vout_log_maybe()))
+        return vout_log_configure_ok(videoOut, resolutionId, colorFormat,
+                                     aspect, pitch);
     return CELL_OK;
 }
 
@@ -223,51 +318,64 @@ s32 cellVideoOutGetConfiguration(u32 videoOut, CellVideoOutConfiguration* config
 {
     (void)option;
 
-    if (VOUT_UNLIKELY(vout_log_verbose()))
-        printf("[cellVideoOut] GetConfiguration(videoOut=%u)\n", videoOut);
+    if (VOUT_UNLIKELY(!config)) {
+        const s32 err = CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER;
+        if (VOUT_UNLIKELY(vout_log_maybe()))
+            return vout_log_get_configuration(videoOut, err);
+        return err;
+    }
 
-    if (VOUT_UNLIKELY(!config))
-        return CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER;
-
-    if (VOUT_UNLIKELY(videoOut != CELL_VIDEO_OUT_PRIMARY))
-        return CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT;
+    if (VOUT_UNLIKELY(videoOut != CELL_VIDEO_OUT_PRIMARY)) {
+        const s32 err = CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT;
+        if (VOUT_UNLIKELY(vout_log_maybe()))
+            return vout_log_get_configuration(videoOut, err);
+        return err;
+    }
 
     CellVideoOutConfiguration cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.resolutionId = s_resolution_id;
-    cfg.format       = s_color_format;
-    cfg.aspect       = s_aspect;
-    cfg.pitch        = ps3_bswap32(s_pitch);  /* guest BE struct */
+    cfg.resolutionId = (u8)VOUT_LOAD_RLX_U32(&s_resolution_id);
+    cfg.format       = (u8)VOUT_LOAD_RLX_U32(&s_color_format);
+    cfg.aspect       = (u8)VOUT_LOAD_RLX_U32(&s_aspect);
+    cfg.pitch        = ps3_bswap32(VOUT_LOAD_RLX_U32(&s_pitch));  /* guest BE struct */
     memcpy(vm_base + (uint32_t)(uintptr_t)config, &cfg, sizeof(cfg));
 
+    if (VOUT_UNLIKELY(vout_log_maybe()))
+        return vout_log_get_configuration(videoOut, CELL_OK);
     return CELL_OK;
 }
 
 s32 cellVideoOutGetDeviceInfo(u32 videoOut, u32 deviceIndex,
                                CellVideoOutDeviceInfo* info)
 {
-    if (VOUT_UNLIKELY(vout_log_verbose()))
-        printf("[cellVideoOut] GetDeviceInfo(videoOut=%u, deviceIndex=%u)\n",
-               videoOut, deviceIndex);
+    if (VOUT_UNLIKELY(!info)) {
+        const s32 err = CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER;
+        if (VOUT_UNLIKELY(vout_log_maybe()))
+            return vout_log_device_info(videoOut, deviceIndex, err);
+        return err;
+    }
 
-    if (VOUT_UNLIKELY(!info))
-        return CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER;
-
-    if (VOUT_UNLIKELY(videoOut != CELL_VIDEO_OUT_PRIMARY))
-        return CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT;
+    if (VOUT_UNLIKELY(videoOut != CELL_VIDEO_OUT_PRIMARY)) {
+        const s32 err = CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT;
+        if (VOUT_UNLIKELY(vout_log_maybe()))
+            return vout_log_device_info(videoOut, deviceIndex, err);
+        return err;
+    }
 
     memcpy(vm_base + (uint32_t)(uintptr_t)info,
            &s_default_device_info, sizeof(s_default_device_info));
 
+    if (VOUT_UNLIKELY(vout_log_maybe()))
+        return vout_log_device_info(videoOut, deviceIndex, CELL_OK);
     return CELL_OK;
 }
 
 s32 cellVideoOutGetNumberOfDevice(u32 videoOut)
 {
-    if (VOUT_UNLIKELY(vout_log_verbose()))
-        printf("[cellVideoOut] GetNumberOfDevice(videoOut=%u)\n", videoOut);
-
-    return (videoOut == CELL_VIDEO_OUT_PRIMARY) ? 1 : 0;
+    const s32 result = (videoOut == CELL_VIDEO_OUT_PRIMARY) ? 1 : 0;
+    if (VOUT_UNLIKELY(vout_log_maybe()))
+        return vout_log_device_count(videoOut, result);
+    return result;
 }
 
 /* Is (resolutionId, aspect) available on this output? Return 1 (available) for
@@ -277,8 +385,8 @@ s32 cellVideoOutGetResolutionAvailability(u32 videoOut, u32 resolutionId,
                                           u32 aspect, u32 option)
 {
     (void)aspect; (void)option;
-    if (VOUT_UNLIKELY(vout_log_verbose()))
-        printf("[cellVideoOut] GetResolutionAvailability(out=%u, res=%u) -> 1\n",
-               videoOut, resolutionId);
-    return (videoOut == CELL_VIDEO_OUT_PRIMARY) ? 1 : 0;
+    const s32 result = (videoOut == CELL_VIDEO_OUT_PRIMARY) ? 1 : 0;
+    if (VOUT_UNLIKELY(vout_log_maybe()))
+        return vout_log_resolution_availability(videoOut, resolutionId, result);
+    return result;
 }

@@ -1,0 +1,399 @@
+namespace ps3_rsx_core
+
+// ============================================================================
+// Portable RSX FIFO command-buffer fast scanner & encoder kernels
+//
+// Hardware-agnostic, zero-allocation kernels built only on portable Blood
+// scalar operations and `std.bytes` big-endian helpers. No architecture-,
+// SIMD- or GPU-vendor-specific code is used, so every CPU and GPU backend
+// shares the exact same results.
+//
+// RSX FIFO words are big-endian 32-bit NV4097 command words:
+//   * 0x00000000                              NOP
+//   * 0x00020000                              RETURN
+//   * (word & 0xE0000003) == 0x20000000       JUMP   (target = word & 0x1FFFFFFC)
+//   * (word & 0x00000003) == 0x00000002       CALL   (target = word & 0xFFFFFFFC)
+//   * (word & 0xE0000003) == 0x00000000       incrementing method packet
+//   * (word & 0xE0000003) == 0x40000000       non-incrementing method packet
+//
+// Method packets encode count (bits [28:18]), subchannel (bits [15:13]) and
+// method (bits [12:2]); `count` payload words follow the header.
+//
+// Every kernel validates slice bounds and scalar arguments before reading or
+// writing, and returns -1 on invalid input without touching any output.
+// ============================================================================
+
+// Record kinds emitted by `native_rsx_fifo_scan_commands`.
+pub const RSX_FIFO_REC_INC: u32 = 0u32
+pub const RSX_FIFO_REC_NONINC: u32 = 1u32
+pub const RSX_FIFO_REC_JUMP: u32 = 2u32
+pub const RSX_FIFO_REC_CALL: u32 = 3u32
+pub const RSX_FIFO_REC_RET: u32 = 4u32
+
+// ----------------------------------------------------------------------------
+// 1. Linear FIFO command scanner
+//
+// Scans big-endian 32-bit words in `[start_word, end_word)` and decodes each
+// command into a 4-word record written to `out_records`:
+//
+//   method packet: [kind | (subch << 8), method, payload_word, count]
+//   JUMP:          [RSX_FIFO_REC_JUMP, target, cur_word, 0]
+//   CALL:          [RSX_FIFO_REC_CALL, target, cur_word, 0]
+//   RETURN:        [RSX_FIFO_REC_RET, 0, cur_word, 0]
+//
+// NOPs are skipped without emitting a record. JUMP/CALL/RET emit a record and
+// stop scanning with `out_next_word[0] = cur_word + 1`. A method packet that
+// would extend past `end_word` stops cleanly before the incomplete packet with
+// `out_next_word[0] = cur_word`. An unknown/invalid header word stops cleanly
+// with `out_next_word[0] = cur_word` and returns the records emitted so far,
+// or -2 when none were emitted.
+//
+// `out_records` must hold at least `max_records * 4` u32 words. When the record
+// capacity is reached the scan stops before the next record with
+// `out_next_word[0]` pointing at that unread header.
+//
+// Returns the number of records emitted (>= 0), -2 for an invalid header word
+// with zero records emitted, or -1 on invalid bounds (outputs untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_fifo_scan_commands(
+    fifo_be: [u8],
+    start_word: u32,
+    end_word: u32,
+    mut out_records: [u32],
+    max_records: u32,
+    mut out_next_word: [u32],
+) -> i32 {
+    if start_word > end_word {
+        return -1i32
+    }
+    let end64 = end_word.to_u64()
+    if end64 * 4u64 > fifo_be.len() {
+        return -1i32
+    }
+    let max_rec = max_records.to_u64()
+    if max_rec * 4u64 > out_records.len() {
+        return -1i32
+    }
+    if out_next_word.len() < 1u64 {
+        return -1i32
+    }
+
+    let cur: u64 = start_word.to_u64()
+    let emitted: u64 = 0u64
+    while cur < end64 {
+        if emitted >= max_rec {
+            break
+        }
+        let w = std.bytes.load_u32_be(fifo_be, cur * 4u64)
+        if w == 0x00000000u32 {
+            cur = cur + 1u64
+            continue
+        }
+        if w == 0x00020000u32 {
+            let base = emitted * 4u64
+            out_records[base] = RSX_FIFO_REC_RET
+            out_records[base + 1u64] = 0u32
+            out_records[base + 2u64] = cur.to_u32()
+            out_records[base + 3u64] = 0u32
+            emitted = emitted + 1u64
+            cur = cur + 1u64
+            break
+        }
+        if (w & 0xE0000003u32) == 0x20000000u32 {
+            let base = emitted * 4u64
+            out_records[base] = RSX_FIFO_REC_JUMP
+            out_records[base + 1u64] = w & 0x1FFFFFFCu32
+            out_records[base + 2u64] = cur.to_u32()
+            out_records[base + 3u64] = 0u32
+            emitted = emitted + 1u64
+            cur = cur + 1u64
+            break
+        }
+        if (w & 0x00000003u32) == 0x00000002u32 {
+            let base = emitted * 4u64
+            out_records[base] = RSX_FIFO_REC_CALL
+            out_records[base + 1u64] = w & 0xFFFFFFFCu32
+            out_records[base + 2u64] = cur.to_u32()
+            out_records[base + 3u64] = 0u32
+            emitted = emitted + 1u64
+            cur = cur + 1u64
+            break
+        }
+        let masked = w & 0xE0000003u32
+        if masked == 0x00000000u32 || masked == 0x40000000u32 {
+            let count = (w >> 18u32) & 0x7FFu32
+            let subch = (w >> 13u32) & 7u32
+            let method = w & 0x1FFCu32
+            let payload = count.to_u64()
+            if cur + 1u64 + payload > end64 {
+                break
+            }
+            let kind = if masked == 0x00000000u32 {
+                RSX_FIFO_REC_INC
+            } else {
+                RSX_FIFO_REC_NONINC
+            }
+            let base = emitted * 4u64
+            out_records[base] = kind | (subch << 8u32)
+            out_records[base + 1u64] = method
+            out_records[base + 2u64] = (cur + 1u64).to_u32()
+            out_records[base + 3u64] = count
+            emitted = emitted + 1u64
+            cur = cur + 1u64 + payload
+            continue
+        }
+        // Unknown / invalid header word.
+        out_next_word[0] = cur.to_u32()
+        if emitted == 0u64 {
+            return -2i32
+        }
+        return emitted.to_i32()
+    }
+    out_next_word[0] = cur.to_u32()
+    emitted.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. Single-pass draw & synchronization counter
+//
+// Scans `[start_word, end_word)` once and writes:
+//   out_stats[0] = draw calls (method 0x1808 SET_BEGIN_END with nonzero arg)
+//   out_stats[1] = semaphore releases (method 0x1D70 or 0x006C)
+//   out_stats[2] = control transfers (JUMP + CALL + RET)
+//   out_stats[3] = total method payload words consumed
+//
+// Incrementing packets advance the effective method by 4 per payload word;
+// non-incrementing packets keep the same method for every payload word.
+// Control transfers are single-word commands that are counted and skipped so
+// the rest of the linear range is still tallied. Incomplete trailing method
+// packets and unknown header words stop the scan cleanly.
+//
+// Returns 1 on success, or -1 on invalid bounds (`out_stats.len() < 4`,
+// `start_word > end_word`, or `fifo_be` too short for `end_word`) without
+// modifying `out_stats`.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_fifo_count_draws_and_syncs(
+    fifo_be: [u8],
+    start_word: u32,
+    end_word: u32,
+    mut out_stats: [u32],
+) -> i32 {
+    if start_word > end_word {
+        return -1i32
+    }
+    let end64 = end_word.to_u64()
+    if end64 * 4u64 > fifo_be.len() {
+        return -1i32
+    }
+    if out_stats.len() < 4u64 {
+        return -1i32
+    }
+
+    let draws: u32 = 0u32
+    let sems: u32 = 0u32
+    let ctrl: u32 = 0u32
+    let payload_words: u32 = 0u32
+    let cur: u64 = start_word.to_u64()
+    while cur < end64 {
+        let w = std.bytes.load_u32_be(fifo_be, cur * 4u64)
+        if w == 0x00000000u32 {
+            cur = cur + 1u64
+            continue
+        }
+        if w == 0x00020000u32 {
+            ctrl = ctrl + 1u32
+            cur = cur + 1u64
+            continue
+        }
+        if (w & 0xE0000003u32) == 0x20000000u32 {
+            ctrl = ctrl + 1u32
+            cur = cur + 1u64
+            continue
+        }
+        if (w & 0x00000003u32) == 0x00000002u32 {
+            ctrl = ctrl + 1u32
+            cur = cur + 1u64
+            continue
+        }
+        let masked = w & 0xE0000003u32
+        if masked == 0x00000000u32 || masked == 0x40000000u32 {
+            let is_noninc = masked == 0x40000000u32
+            let count = (w >> 18u32) & 0x7FFu32
+            let method = w & 0x1FFCu32
+            let n = count.to_u64()
+            if cur + 1u64 + n > end64 {
+                break
+            }
+            payload_words = payload_words + count
+            let payload_base = (cur + 1u64) * 4u64
+            if is_noninc {
+                if method == 0x1808u32 {
+                    let i: u64 = 0u64
+                    while i < n {
+                        let arg = std.bytes.load_u32_be(fifo_be, payload_base + i * 4u64)
+                        if arg != 0u32 {
+                            draws = draws + 1u32
+                        }
+                        i = i + 1u64
+                    }
+                } else if method == 0x1D70u32 || method == 0x006Cu32 {
+                    sems = sems + count
+                }
+            } else {
+                let i: u64 = 0u64
+                while i < n {
+                    let m = method + (i.to_u32() * 4u32)
+                    if m == 0x1808u32 {
+                        let arg = std.bytes.load_u32_be(fifo_be, payload_base + i * 4u64)
+                        if arg != 0u32 {
+                            draws = draws + 1u32
+                        }
+                    } else if m == 0x1D70u32 || m == 0x006Cu32 {
+                        sems = sems + 1u32
+                    }
+                    i = i + 1u64
+                }
+            }
+            cur = cur + 1u64 + n
+            continue
+        }
+        break
+    }
+
+    out_stats[0] = draws
+    out_stats[1] = sems
+    out_stats[2] = ctrl
+    out_stats[3] = payload_words
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Pack one method packet as big-endian FIFO words
+//
+// Writes the header
+//   ((noninc != 0 ? 0x40000000 : 0) | (args.len() << 18)
+//      | (subch << 13) | method)
+// followed by the big-endian payload words at `word_offset` in `fifo_be`.
+//
+// Validates subchannel (0..7), 4-byte-aligned method (0..0x1FFC), payload
+// length (0..0x7FF), result range, and buffer capacity before writing.
+// Returns the new word offset (`word_offset + 1 + args.len()`) as i32, or -1
+// on invalid input without modifying `fifo_be`.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_fifo_pack_method_be(
+    mut fifo_be: [u8],
+    word_offset: u32,
+    subch: u32,
+    method: u32,
+    noninc: u32,
+    args: [u32],
+) -> i32 {
+    if subch > 7u32 {
+        return -1i32
+    }
+    if (method & 3u32) != 0u32 || method > 0x1FFCu32 {
+        return -1i32
+    }
+    let n = args.len()
+    if n > 0x7FFu64 {
+        return -1i32
+    }
+    let total_words = word_offset.to_u64() + 1u64 + n
+    if total_words > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if total_words * 4u64 > fifo_be.len() {
+        return -1i32
+    }
+
+    let kind_bits = if noninc != 0u32 { 0x40000000u32 } else { 0u32 }
+    let header = kind_bits
+        | (n.to_u32() << 18u32)
+        | (subch << 13u32)
+        | method
+    let base_word = word_offset.to_u64()
+    std.bytes.store_u32_be_slice(mut fifo_be, base_word * 4u64, header)
+    let i: u64 = 0u64
+    while i < n {
+        std.bytes.store_u32_be_slice(
+            mut fifo_be,
+            (base_word + 1u64 + i) * 4u64,
+            args[i],
+        )
+        i = i + 1u64
+    }
+    total_words.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 4. Ring-buffer contiguous and total readable words
+//
+// Validates 4-byte alignment of all addresses, `ring_start < ring_end`, and
+// that `get_addr` and `put_addr` both lie in `[ring_start, ring_end)`.
+//
+// Writes:
+//   out_span[0] = contiguous readable words from `get_addr` up to `put_addr`
+//                 when `put_addr >= get_addr`, otherwise up to `ring_end`
+//   out_span[1] = total readable words, including the wrapped prefix when
+//                 `put_addr < get_addr`
+//
+// Returns 1 on success, or -1 on an invalid ring state or short `out_span`
+// (output untouched on failure).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_fifo_ring_contiguous_words(
+    ring_start: u32,
+    ring_end: u32,
+    get_addr: u32,
+    put_addr: u32,
+    mut out_span: [u32],
+) -> i32 {
+    if out_span.len() < 2u64 {
+        return -1i32
+    }
+    if (ring_start & 3u32) != 0u32
+        || (ring_end & 3u32) != 0u32
+        || (get_addr & 3u32) != 0u32
+        || (put_addr & 3u32) != 0u32
+    {
+        return -1i32
+    }
+    if ring_start >= ring_end {
+        return -1i32
+    }
+    if get_addr < ring_start || get_addr >= ring_end {
+        return -1i32
+    }
+    if put_addr < ring_start || put_addr >= ring_end {
+        return -1i32
+    }
+
+    let start64 = ring_start.to_u64()
+    let end64 = ring_end.to_u64()
+    let get64 = get_addr.to_u64()
+    let put64 = put_addr.to_u64()
+    let contiguous_bytes = if put64 >= get64 {
+        put64 - get64
+    } else {
+        end64 - get64
+    }
+    let total_bytes = if put64 >= get64 {
+        put64 - get64
+    } else {
+        (end64 - get64) + (put64 - start64)
+    }
+    out_span[0] = (contiguous_bytes >> 2u64).to_u32()
+    out_span[1] = (total_bytes >> 2u64).to_u32()
+    1i32
+}

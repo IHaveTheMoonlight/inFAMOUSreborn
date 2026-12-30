@@ -1,0 +1,1223 @@
+namespace ps3_rsx_core
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// gcm_fifo_parse_fast.blood
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Private test helpers (all prefixed fifo_t_ to avoid namespace collisions)
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn fifo_t_store_word(mut buf: [u8], word_index: u64, value: u32) {
+    std.bytes.store_u32_be_slice(mut buf, word_index * 4u64, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn fifo_t_load_word(buf: [u8], word_index: u64) -> u32 {
+    std.bytes.load_u32_be(buf, word_index * 4u64)
+}
+
+@overflow(wrap)
+priv fn fifo_t_write_words(mut buf: [u8], words: [u32]) {
+    let i: u64 = 0u64
+    while i < words.len() {
+        fifo_t_store_word(mut buf, i, words[i])
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn fifo_t_inc_header(count: u32, subch: u32, method: u32) -> u32 {
+    (count << 18u32) | (subch << 13u32) | method
+}
+
+@overflow(wrap)
+priv fn fifo_t_noninc_header(count: u32, subch: u32, method: u32) -> u32 {
+    0x40000000u32 | (count << 18u32) | (subch << 13u32) | method
+}
+
+@overflow(wrap)
+priv fn fifo_t_check_record(
+    records: [u32],
+    rec_index: u64,
+    w0: u32,
+    w1: u32,
+    w2: u32,
+    w3: u32,
+) {
+    let base = rec_index * 4u64
+    assert records[base] == w0
+    assert records[base + 1u64] == w1
+    assert records[base + 2u64] == w2
+    assert records[base + 3u64] == w3
+}
+
+@overflow(wrap)
+priv fn fifo_t_all_bytes_eq(buf: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn fifo_t_all_u32_eq(buf: [u32], value: u32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fifo_t_zero_alloc_scan(
+    fifo_be: [u8],
+    start_word: u32,
+    end_word: u32,
+    mut out_records: [u32],
+    max_records: u32,
+    mut out_next_word: [u32],
+) -> i32 {
+    native_rsx_fifo_scan_commands(
+        fifo_be,
+        start_word,
+        end_word,
+        mut out_records,
+        max_records,
+        mut out_next_word,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fifo_t_zero_alloc_count(
+    fifo_be: [u8],
+    start_word: u32,
+    end_word: u32,
+    mut out_stats: [u32],
+) -> i32 {
+    native_rsx_fifo_count_draws_and_syncs(fifo_be, start_word, end_word, mut out_stats)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fifo_t_zero_alloc_pack(
+    mut fifo_be: [u8],
+    word_offset: u32,
+    subch: u32,
+    method: u32,
+    noninc: u32,
+    args: [u32],
+) -> i32 {
+    native_rsx_fifo_pack_method_be(
+        mut fifo_be,
+        word_offset,
+        subch,
+        method,
+        noninc,
+        args,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fifo_t_zero_alloc_ring(
+    ring_start: u32,
+    ring_end: u32,
+    get_addr: u32,
+    put_addr: u32,
+    mut out_span: [u32],
+) -> i32 {
+    native_rsx_fifo_ring_contiguous_words(
+        ring_start,
+        ring_end,
+        get_addr,
+        put_addr,
+        mut out_span,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// 1. Pack -> scan round trips (incrementing & non-incrementing methods)
+// ----------------------------------------------------------------------------
+
+test "gcm_fifo_parse pack_scan roundtrip inc and noninc" {
+    let fifo: [u8; 64] = [0u8; 64]
+
+    // Incrementing packet at word 0: subch 0, method 0x1808, 3 args.
+    let args1: [u32; 3] = [0x11111111u32, 0x22222222u32, 0x33333333u32]
+    assert native_rsx_fifo_pack_method_be(
+        mut fifo,
+        0u32,
+        0u32,
+        0x1808u32,
+        0u32,
+        args1,
+    ) == 4i32
+    assert fifo_t_load_word(fifo, 0u64) == 0x000C1808u32
+    assert fifo_t_load_word(fifo, 1u64) == 0x11111111u32
+    assert fifo_t_load_word(fifo, 2u64) == 0x22222222u32
+    assert fifo_t_load_word(fifo, 3u64) == 0x33333333u32
+    // Big-endian byte layout check on the header and first argument.
+    assert fifo[0u64] == 0x00u8
+    assert fifo[1u64] == 0x0Cu8
+    assert fifo[2u64] == 0x18u8
+    assert fifo[3u64] == 0x08u8
+    assert fifo[4u64] == 0x11u8
+    assert fifo[7u64] == 0x11u8
+
+    // Non-incrementing packet at word 4: subch 2, method 0x0100, 2 args.
+    let args2: [u32; 2] = [0xAAAA5555u32, 0x12345678u32]
+    assert native_rsx_fifo_pack_method_be(
+        mut fifo,
+        4u32,
+        2u32,
+        0x0100u32,
+        1u32,
+        args2,
+    ) == 7i32
+    assert fifo_t_load_word(fifo, 4u64) == 0x40084100u32
+    assert fifo_t_load_word(fifo, 5u64) == 0xAAAA5555u32
+    assert fifo_t_load_word(fifo, 6u64) == 0x12345678u32
+
+    // Zero-length packet at word 7: subch 7, method 0x1FFC.
+    let args3: [u32; 0] = []
+    assert native_rsx_fifo_pack_method_be(
+        mut fifo,
+        7u32,
+        7u32,
+        0x1FFCu32,
+        0u32,
+        args3,
+    ) == 8i32
+    assert fifo_t_load_word(fifo, 7u64) == 0x0000FFFCu32
+
+    // Scan all 8 words back into records.
+    let records: [u32; 16] = [0xDEADBEEFu32; 16]
+    let next_word: [u32; 1] = [0xFFFFFFFFu32]
+    let rc = native_rsx_fifo_scan_commands(
+        fifo,
+        0u32,
+        8u32,
+        mut records,
+        4u32,
+        mut next_word,
+    )
+    assert rc == 3i32
+    assert next_word[0] == 8u32
+    fifo_t_check_record(records, 0u64, RSX_FIFO_REC_INC, 0x1808u32, 1u32, 3u32)
+    fifo_t_check_record(
+        records,
+        1u64,
+        RSX_FIFO_REC_NONINC | (2u32 << 8u32),
+        0x0100u32,
+        5u32,
+        2u32,
+    )
+    fifo_t_check_record(
+        records,
+        2u64,
+        RSX_FIFO_REC_INC | (7u32 << 8u32),
+        0x1FFCu32,
+        8u32,
+        0u32,
+    )
+    // Slots past the emitted records stay untouched.
+    assert records[12u64] == 0xDEADBEEFu32
+    assert records[15u64] == 0xDEADBEEFu32
+
+    // Scanning a sub-range starts at the requested word and stops at end.
+    let records2: [u32; 8] = [0xCAFEBABEu32; 8]
+    let next_word2: [u32; 1] = [0u32; 1]
+    assert native_rsx_fifo_scan_commands(
+        fifo,
+        4u32,
+        8u32,
+        mut records2,
+        2u32,
+        mut next_word2,
+    ) == 2i32
+    assert next_word2[0] == 8u32
+    fifo_t_check_record(
+        records2,
+        0u64,
+        RSX_FIFO_REC_NONINC | (2u32 << 8u32),
+        0x0100u32,
+        5u32,
+        2u32,
+    )
+    fifo_t_check_record(
+        records2,
+        1u64,
+        RSX_FIFO_REC_INC | (7u32 << 8u32),
+        0x1FFCu32,
+        8u32,
+        0u32,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// 2. NOP skipping and JUMP / CALL / RET stop behavior
+// ----------------------------------------------------------------------------
+
+test "gcm_fifo_parse scan skips NOPs and stops at control transfers" {
+    // NOPs around an incrementing packet, then a JUMP with full target mask.
+    let fifo: [u8; 64] = [0u8; 64]
+    let words: [u32; 7] = [
+        0x00000000u32,
+        fifo_t_inc_header(1u32, 0u32, 0x0200u32),
+        0xCAFEBABEu32,
+        0x00000000u32,
+        0x00000000u32,
+        0x3FFFFFFCu32,
+        fifo_t_inc_header(1u32, 0u32, 0x0204u32),
+    ]
+    fifo_t_write_words(mut fifo, words)
+
+    let records: [u32; 12] = [0u32; 12]
+    let next_word: [u32; 1] = [0u32; 1]
+    let rc = native_rsx_fifo_scan_commands(
+        fifo,
+        0u32,
+        7u32,
+        mut records,
+        3u32,
+        mut next_word,
+    )
+    assert rc == 2i32
+    assert next_word[0] == 6u32
+    fifo_t_check_record(records, 0u64, RSX_FIFO_REC_INC, 0x0200u32, 2u32, 1u32)
+    fifo_t_check_record(records, 1u64, RSX_FIFO_REC_JUMP, 0x1FFFFFFCu32, 5u32, 0u32)
+
+    // CALL stops the scan and masks its target with 0xFFFFFFFC.
+    let call_fifo: [u8; 16] = [0u8; 16]
+    let call_words: [u32; 3] = [
+        0x00000000u32,
+        0x2FFFFFFEu32,
+        fifo_t_inc_header(1u32, 0u32, 0x0200u32),
+    ]
+    fifo_t_write_words(mut call_fifo, call_words)
+    let call_records: [u32; 4] = [0u32; 4]
+    let call_next: [u32; 1] = [0u32; 1]
+    assert native_rsx_fifo_scan_commands(
+        call_fifo,
+        0u32,
+        3u32,
+        mut call_records,
+        1u32,
+        mut call_next,
+    ) == 1i32
+    assert call_next[0] == 2u32
+    fifo_t_check_record(
+        call_records,
+        0u64,
+        RSX_FIFO_REC_CALL,
+        0x2FFFFFFCu32,
+        1u32,
+        0u32,
+    )
+
+    // RET stops the scan; the packet after it is never emitted.
+    let ret_fifo: [u8; 16] = [0u8; 16]
+    let ret_words: [u32; 3] = [
+        0x00000000u32,
+        0x00020000u32,
+        fifo_t_inc_header(1u32, 0u32, 0x0200u32),
+    ]
+    fifo_t_write_words(mut ret_fifo, ret_words)
+    let ret_records: [u32; 4] = [0u32; 4]
+    let ret_next: [u32; 1] = [0u32; 1]
+    assert native_rsx_fifo_scan_commands(
+        ret_fifo,
+        0u32,
+        3u32,
+        mut ret_records,
+        1u32,
+        mut ret_next,
+    ) == 1i32
+    assert ret_next[0] == 2u32
+    fifo_t_check_record(ret_records, 0u64, RSX_FIFO_REC_RET, 0u32, 1u32, 0u32)
+
+    // RET as the final word advances the next word to end_word.
+    let last_fifo: [u8; 4] = [0u8; 4]
+    fifo_t_store_word(mut last_fifo, 0u64, 0x00020000u32)
+    let last_records: [u32; 4] = [0u32; 4]
+    let last_next: [u32; 1] = [0u32; 1]
+    assert native_rsx_fifo_scan_commands(
+        last_fifo,
+        0u32,
+        1u32,
+        mut last_records,
+        1u32,
+        mut last_next,
+    ) == 1i32
+    assert last_next[0] == 1u32
+    fifo_t_check_record(last_records, 0u64, RSX_FIFO_REC_RET, 0u32, 0u32, 0u32)
+
+    // A buffer of only NOPs emits nothing and consumes the whole range.
+    let nop_fifo: [u8; 12] = [0u8; 12]
+    fifo_t_store_word(mut nop_fifo, 0u64, 0u32)
+    fifo_t_store_word(mut nop_fifo, 1u64, 0u32)
+    fifo_t_store_word(mut nop_fifo, 2u64, 0u32)
+    let nop_records: [u32; 4] = [0xA5A5A5A5u32; 4]
+    let nop_next: [u32; 1] = [0u32; 1]
+    assert native_rsx_fifo_scan_commands(
+        nop_fifo,
+        0u32,
+        3u32,
+        mut nop_records,
+        1u32,
+        mut nop_next,
+    ) == 0i32
+    assert nop_next[0] == 3u32
+    assert fifo_t_all_u32_eq(nop_records, 0xA5A5A5A5u32)
+}
+
+// ----------------------------------------------------------------------------
+// 3. Truncated packets, unknown headers, capacity & invalid bounds
+// ----------------------------------------------------------------------------
+
+test "gcm_fifo_parse scan truncated unknown capacity and resume" {
+    // Complete packet at words 0..2, then a truncated 3-arg packet at word 3.
+    let fifo: [u8; 64] = [0u8; 64]
+    let words: [u32; 6] = [
+        fifo_t_inc_header(2u32, 0u32, 0x0100u32),
+        0xAAAA0001u32,
+        0xAAAA0002u32,
+        fifo_t_inc_header(3u32, 0u32, 0x0104u32),
+        0xBBBB0001u32,
+        0xBBBB0002u32,
+    ]
+    fifo_t_write_words(mut fifo, words)
+
+    let records: [u32; 16] = [0xDEADBEEFu32; 16]
+    let next_word: [u32; 1] = [0u32; 1]
+    let rc = native_rsx_fifo_scan_commands(
+        fifo,
+        0u32,
+        6u32,
+        mut records,
+        4u32,
+        mut next_word,
+    )
+    assert rc == 1i32
+    assert next_word[0] == 3u32
+    fifo_t_check_record(records, 0u64, RSX_FIFO_REC_INC, 0x0100u32, 1u32, 2u32)
+    assert records[4u64] == 0xDEADBEEFu32
+    assert records[15u64] == 0xDEADBEEFu32
+
+    // Truncated at the very first header: zero records emitted, no writes.
+    let trunc_records: [u32; 8] = [0xDEADBEEFu32; 8]
+    let trunc_next: [u32; 1] = [0xFFFFFFFFu32; 1]
+    assert native_rsx_fifo_scan_commands(
+        fifo,
+        3u32,
+        6u32,
+        mut trunc_records,
+        2u32,
+        mut trunc_next,
+    ) == 0i32
+    assert trunc_next[0] == 3u32
+    assert fifo_t_all_u32_eq(trunc_records, 0xDEADBEEFu32)
+
+    // Unknown header at word 0 returns -2 with next_word = 0.
+    let bad_fifo: [u8; 16] = [0u8; 16]
+    let bad_words: [u32; 2] = [
+        0x60000000u32,
+        fifo_t_inc_header(1u32, 0u32, 0x0100u32),
+    ]
+    fifo_t_write_words(mut bad_fifo, bad_words)
+    let bad_records: [u32; 8] = [0x12345678u32; 8]
+    let bad_next: [u32; 1] = [0xFFFFFFFFu32; 1]
+    assert native_rsx_fifo_scan_commands(
+        bad_fifo,
+        0u32,
+        2u32,
+        mut bad_records,
+        2u32,
+        mut bad_next,
+    ) == -2i32
+    assert bad_next[0] == 0u32
+    assert fifo_t_all_u32_eq(bad_records, 0x12345678u32)
+
+    // Unknown header after one good record returns the emitted count.
+    let bad2_fifo: [u8; 16] = [0u8; 16]
+    let bad2_words: [u32; 3] = [
+        fifo_t_inc_header(1u32, 0u32, 0x0100u32),
+        0x55555555u32,
+        0x60000000u32,
+    ]
+    fifo_t_write_words(mut bad2_fifo, bad2_words)
+    let bad2_records: [u32; 8] = [0u32; 8]
+    let bad2_next: [u32; 1] = [0u32; 1]
+    assert native_rsx_fifo_scan_commands(
+        bad2_fifo,
+        0u32,
+        3u32,
+        mut bad2_records,
+        2u32,
+        mut bad2_next,
+    ) == 1i32
+    assert bad2_next[0] == 2u32
+    fifo_t_check_record(bad2_records, 0u64, RSX_FIFO_REC_INC, 0x0100u32, 1u32, 1u32)
+
+    // Record capacity stops before the next header; resuming yields the rest.
+    let cap_fifo: [u8; 12] = [0u8; 12]
+    let cap_words: [u32; 3] = [
+        fifo_t_inc_header(0u32, 0u32, 0x0100u32),
+        fifo_t_inc_header(0u32, 1u32, 0x0200u32),
+        fifo_t_inc_header(0u32, 2u32, 0x0300u32),
+    ]
+    fifo_t_write_words(mut cap_fifo, cap_words)
+    let cap_records: [u32; 4] = [0u32; 4]
+    let cap_next: [u32; 1] = [0u32; 1]
+    assert native_rsx_fifo_scan_commands(
+        cap_fifo,
+        0u32,
+        3u32,
+        mut cap_records,
+        1u32,
+        mut cap_next,
+    ) == 1i32
+    assert cap_next[0] == 1u32
+    fifo_t_check_record(
+        cap_records,
+        0u64,
+        RSX_FIFO_REC_INC | (0u32 << 8u32),
+        0x0100u32,
+        1u32,
+        0u32,
+    )
+    let cap_records2: [u32; 8] = [0u32; 8]
+    let cap_next2: [u32; 1] = [0u32; 1]
+    assert native_rsx_fifo_scan_commands(
+        cap_fifo,
+        cap_next[0],
+        3u32,
+        mut cap_records2,
+        2u32,
+        mut cap_next2,
+    ) == 2i32
+    assert cap_next2[0] == 3u32
+    fifo_t_check_record(
+        cap_records2,
+        0u64,
+        RSX_FIFO_REC_INC | (1u32 << 8u32),
+        0x0200u32,
+        2u32,
+        0u32,
+    )
+    fifo_t_check_record(
+        cap_records2,
+        1u64,
+        RSX_FIFO_REC_INC | (2u32 << 8u32),
+        0x0300u32,
+        3u32,
+        0u32,
+    )
+
+    // max_records == 0 is valid and makes no progress.
+    let empty_records: [u32; 0] = []
+    let zero_next: [u32; 1] = [0xFFFFFFFFu32; 1]
+    assert native_rsx_fifo_scan_commands(
+        cap_fifo,
+        0u32,
+        3u32,
+        mut empty_records,
+        0u32,
+        mut zero_next,
+    ) == 0i32
+    assert zero_next[0] == 0u32
+
+    // Empty range succeeds with next_word = start_word.
+    let eq_next: [u32; 1] = [0xFFFFFFFFu32; 1]
+    let eq_records: [u32; 4] = [0xCAFEBABEu32; 4]
+    assert native_rsx_fifo_scan_commands(
+        cap_fifo,
+        2u32,
+        2u32,
+        mut eq_records,
+        1u32,
+        mut eq_next,
+    ) == 0i32
+    assert eq_next[0] == 2u32
+    assert fifo_t_all_u32_eq(eq_records, 0xCAFEBABEu32)
+}
+
+test "gcm_fifo_parse scan rejects invalid bounds without writes" {
+    let fifo: [u8; 16] = [0u8; 16]
+    let words: [u32; 4] = [
+        fifo_t_inc_header(0u32, 0u32, 0x0100u32),
+        fifo_t_inc_header(0u32, 0u32, 0x0200u32),
+        fifo_t_inc_header(0u32, 0u32, 0x0300u32),
+        fifo_t_inc_header(0u32, 0u32, 0x0400u32),
+    ]
+    fifo_t_write_words(mut fifo, words)
+
+    let records: [u32; 8] = [0xDEADBEEFu32; 8]
+    let next_word: [u32; 1] = [0xFFFFFFFFu32; 1]
+
+    // start_word > end_word.
+    assert native_rsx_fifo_scan_commands(
+        fifo,
+        3u32,
+        2u32,
+        mut records,
+        2u32,
+        mut next_word,
+    ) == -1i32
+    assert fifo_t_all_u32_eq(records, 0xDEADBEEFu32)
+    assert next_word[0] == 0xFFFFFFFFu32
+
+    // end_word extends past fifo_be.
+    assert native_rsx_fifo_scan_commands(
+        fifo,
+        0u32,
+        5u32,
+        mut records,
+        2u32,
+        mut next_word,
+    ) == -1i32
+    assert fifo_t_all_u32_eq(records, 0xDEADBEEFu32)
+    assert next_word[0] == 0xFFFFFFFFu32
+
+    // out_records shorter than max_records * 4.
+    assert native_rsx_fifo_scan_commands(
+        fifo,
+        0u32,
+        4u32,
+        mut records,
+        3u32,
+        mut next_word,
+    ) == -1i32
+    assert fifo_t_all_u32_eq(records, 0xDEADBEEFu32)
+    assert next_word[0] == 0xFFFFFFFFu32
+
+    // out_next_word too short.
+    let empty_next: [u32; 0] = []
+    assert native_rsx_fifo_scan_commands(
+        fifo,
+        0u32,
+        4u32,
+        mut records,
+        2u32,
+        mut empty_next,
+    ) == -1i32
+    assert fifo_t_all_u32_eq(records, 0xDEADBEEFu32)
+}
+
+// ----------------------------------------------------------------------------
+// 4. Draw & semaphore counting
+// ----------------------------------------------------------------------------
+
+test "gcm_fifo_parse count draws semaphores control and payload words" {
+    let fifo: [u8; 128] = [0u8; 128]
+    let words: [u32; 24] = [
+        0x00000000u32,                              // 0: NOP
+        fifo_t_inc_header(1u32, 0u32, 0x1808u32),   // 1: draw begin (arg 1)
+        1u32,                                       // 2
+        fifo_t_inc_header(2u32, 0u32, 0x1804u32),   // 3: methods 0x1804, 0x1808
+        0u32,                                       // 4: 0x1804 arg
+        5u32,                                       // 5: 0x1808 arg -> draw
+        fifo_t_inc_header(1u32, 0u32, 0x1808u32),   // 6: draw end (arg 0)
+        0u32,                                       // 7
+        fifo_t_noninc_header(3u32, 0u32, 0x1808u32), // 8: three BEGIN_END args
+        7u32,                                       // 9: draw
+        0u32,                                       // 10: end
+        9u32,                                       // 11: draw
+        fifo_t_inc_header(1u32, 0u32, 0x1D70u32),   // 12: semaphore release
+        0x1234u32,                                  // 13
+        fifo_t_noninc_header(2u32, 0u32, 0x006Cu32), // 14: 2 semaphore releases
+        1u32,                                       // 15
+        2u32,                                       // 16
+        fifo_t_inc_header(1u32, 0u32, 0x0068u32),   // 17: acquire, not release
+        3u32,                                       // 18
+        0x20000100u32,                              // 19: JUMP
+        0x1234567Au32,                              // 20: CALL
+        0x00020000u32,                              // 21: RET
+        fifo_t_inc_header(1u32, 0u32, 0x1808u32),   // 22: draw after control flow
+        1u32,                                       // 23
+    ]
+    fifo_t_write_words(mut fifo, words)
+
+    let stats: [u32; 4] = [0xFFFFFFFFu32; 4]
+    assert native_rsx_fifo_count_draws_and_syncs(
+        fifo,
+        0u32,
+        24u32,
+        mut stats,
+    ) == 1i32
+    assert stats[0u64] == 5u32
+    assert stats[1u64] == 3u32
+    assert stats[2u64] == 3u32
+    assert stats[3u64] == 12u32
+
+    // CALL and RET count as control transfers and scanning continues.
+    let call_fifo: [u8; 16] = [0u8; 16]
+    let call_words: [u32; 4] = [
+        0x1234567Au32,
+        fifo_t_inc_header(1u32, 0u32, 0x1808u32),
+        1u32,
+        0x00020000u32,
+    ]
+    fifo_t_write_words(mut call_fifo, call_words)
+    let call_stats: [u32; 4] = [0u32; 4]
+    assert native_rsx_fifo_count_draws_and_syncs(
+        call_fifo,
+        0u32,
+        4u32,
+        mut call_stats,
+    ) == 1i32
+    assert call_stats[0u64] == 1u32
+    assert call_stats[1u64] == 0u32
+    assert call_stats[2u64] == 2u32
+    assert call_stats[3u64] == 1u32
+
+    let ret_fifo: [u8; 12] = [0u8; 12]
+    let ret_words: [u32; 3] = [
+        fifo_t_inc_header(1u32, 0u32, 0x1808u32),
+        1u32,
+        0x00020000u32,
+    ]
+    fifo_t_write_words(mut ret_fifo, ret_words)
+    let ret_stats: [u32; 4] = [0u32; 4]
+    assert native_rsx_fifo_count_draws_and_syncs(
+        ret_fifo,
+        0u32,
+        3u32,
+        mut ret_stats,
+    ) == 1i32
+    assert ret_stats[0u64] == 1u32
+    assert ret_stats[1u64] == 0u32
+    assert ret_stats[2u64] == 1u32
+    assert ret_stats[3u64] == 1u32
+
+    // Truncated trailing packet contributes nothing.
+    let trunc_fifo: [u8; 16] = [0u8; 16]
+    let trunc_words: [u32; 4] = [
+        fifo_t_inc_header(1u32, 0u32, 0x1808u32),
+        1u32,
+        fifo_t_inc_header(2u32, 0u32, 0x1808u32),
+        1u32,
+    ]
+    fifo_t_write_words(mut trunc_fifo, trunc_words)
+    let trunc_stats: [u32; 4] = [0u32; 4]
+    assert native_rsx_fifo_count_draws_and_syncs(
+        trunc_fifo,
+        0u32,
+        4u32,
+        mut trunc_stats,
+    ) == 1i32
+    assert trunc_stats[0u64] == 1u32
+    assert trunc_stats[1u64] == 0u32
+    assert trunc_stats[2u64] == 0u32
+    assert trunc_stats[3u64] == 1u32
+
+    // Unknown header stops cleanly and keeps prior counts.
+    let bad_fifo: [u8; 16] = [0u8; 16]
+    let bad_words: [u32; 4] = [
+        fifo_t_inc_header(1u32, 0u32, 0x1808u32),
+        1u32,
+        0x60000000u32,
+        fifo_t_inc_header(1u32, 0u32, 0x1808u32),
+    ]
+    fifo_t_write_words(mut bad_fifo, bad_words)
+    let bad_stats: [u32; 4] = [0u32; 4]
+    assert native_rsx_fifo_count_draws_and_syncs(
+        bad_fifo,
+        0u32,
+        4u32,
+        mut bad_stats,
+    ) == 1i32
+    assert bad_stats[0u64] == 1u32
+    assert bad_stats[1u64] == 0u32
+    assert bad_stats[2u64] == 0u32
+    assert bad_stats[3u64] == 1u32
+
+    // Empty range succeeds with zeroed stats.
+    let empty_stats: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_rsx_fifo_count_draws_and_syncs(
+        fifo,
+        5u32,
+        5u32,
+        mut empty_stats,
+    ) == 1i32
+    assert fifo_t_all_u32_eq(empty_stats, 0u32)
+}
+
+test "gcm_fifo_parse count rejects invalid bounds without writes" {
+    let fifo: [u8; 12] = [0u8; 12]
+    let words: [u32; 3] = [
+        fifo_t_inc_header(1u32, 0u32, 0x1808u32),
+        1u32,
+        0u32,
+    ]
+    fifo_t_write_words(mut fifo, words)
+
+    let stats: [u32; 4] = [0xDEADBEEFu32; 4]
+    // start_word > end_word.
+    assert native_rsx_fifo_count_draws_and_syncs(
+        fifo,
+        2u32,
+        1u32,
+        mut stats,
+    ) == -1i32
+    assert fifo_t_all_u32_eq(stats, 0xDEADBEEFu32)
+
+    // end_word past fifo_be.
+    assert native_rsx_fifo_count_draws_and_syncs(
+        fifo,
+        0u32,
+        4u32,
+        mut stats,
+    ) == -1i32
+    assert fifo_t_all_u32_eq(stats, 0xDEADBEEFu32)
+
+    // out_stats shorter than 4.
+    let short_stats: [u32; 3] = [0xCAFEBABEu32; 3]
+    assert native_rsx_fifo_count_draws_and_syncs(
+        fifo,
+        0u32,
+        3u32,
+        mut short_stats,
+    ) == -1i32
+    assert fifo_t_all_u32_eq(short_stats, 0xCAFEBABEu32)
+}
+
+// ----------------------------------------------------------------------------
+// 5. Pack method validation and big-endian encoding
+// ----------------------------------------------------------------------------
+
+test "gcm_fifo_parse pack validates parameters and encodes big-endian" {
+    let fifo: [u8; 64] = [0xAAu8; 64]
+    let args: [u32; 2] = [0xDEADBEEFu32, 0x01020304u32]
+
+    // Invalid subchannel.
+    assert native_rsx_fifo_pack_method_be(
+        mut fifo,
+        0u32,
+        8u32,
+        0x0100u32,
+        0u32,
+        args,
+    ) == -1i32
+    assert fifo_t_all_bytes_eq(fifo, 0xAAu8)
+
+    // Misaligned or out-of-range method.
+    assert native_rsx_fifo_pack_method_be(
+        mut fifo,
+        0u32,
+        0u32,
+        0x0101u32,
+        0u32,
+        args,
+    ) == -1i32
+    assert native_rsx_fifo_pack_method_be(
+        mut fifo,
+        0u32,
+        0u32,
+        0x2000u32,
+        0u32,
+        args,
+    ) == -1i32
+    assert native_rsx_fifo_pack_method_be(
+        mut fifo,
+        0u32,
+        0u32,
+        0x1FFDu32,
+        0u32,
+        args,
+    ) == -1i32
+    assert fifo_t_all_bytes_eq(fifo, 0xAAu8)
+
+    // Buffer too small for header + payload.
+    let small: [u8; 8] = [0xAAu8; 8]
+    assert native_rsx_fifo_pack_method_be(
+        mut small,
+        0u32,
+        0u32,
+        0x0100u32,
+        0u32,
+        args,
+    ) == -1i32
+    assert fifo_t_all_bytes_eq(small, 0xAAu8)
+    let small2: [u8; 12] = [0xAAu8; 12]
+    assert native_rsx_fifo_pack_method_be(
+        mut small2,
+        1u32,
+        0u32,
+        0x0100u32,
+        0u32,
+        args,
+    ) == -1i32
+    assert fifo_t_all_bytes_eq(small2, 0xAAu8)
+
+    // Word offset that would overflow the i32 return value.
+    let tiny: [u8; 4] = [0xAAu8; 4]
+    let empty_args: [u32; 0] = []
+    assert native_rsx_fifo_pack_method_be(
+        mut tiny,
+        0x7FFFFFFFu32,
+        0u32,
+        0x0100u32,
+        0u32,
+        empty_args,
+    ) == -1i32
+    assert fifo_t_all_bytes_eq(tiny, 0xAAu8)
+
+    // Payload length limit 0x7FF accepted, 0x800 rejected.
+    let max_args: [u32; 2047] = [0u32; 2047]
+    let big_buf: [u8; 8192] = [0u8; 8192]
+    assert native_rsx_fifo_pack_method_be(
+        mut big_buf,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        max_args,
+    ) == 2048i32
+    assert fifo_t_load_word(big_buf, 0u64) == 0x1FFC0000u32
+    assert fifo_t_load_word(big_buf, 2047u64) == 0u32
+
+    let over_args: [u32; 2048] = [0u32; 2048]
+    let over_buf: [u8; 8192] = [0xAAu8; 8192]
+    assert native_rsx_fifo_pack_method_be(
+        mut over_buf,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        over_args,
+    ) == -1i32
+    assert fifo_t_all_bytes_eq(over_buf, 0xAAu8)
+
+    // Valid non-incrementing packet at a nonzero word offset.
+    let out: [u8; 32] = [0xAAu8; 32]
+    let rc = native_rsx_fifo_pack_method_be(
+        mut out,
+        2u32,
+        5u32,
+        0x0ABCu32,
+        1u32,
+        args,
+    )
+    assert rc == 5i32
+    assert fifo_t_load_word(out, 0u64) == 0xAAAAAAAAu32
+    assert fifo_t_load_word(out, 1u64) == 0xAAAAAAAAu32
+    assert fifo_t_load_word(out, 2u64) == 0x4008AABCu32
+    assert fifo_t_load_word(out, 3u64) == 0xDEADBEEFu32
+    assert fifo_t_load_word(out, 4u64) == 0x01020304u32
+    assert fifo_t_load_word(out, 5u64) == 0xAAAAAAAAu32
+
+    // Any nonzero noninc value selects non-incrementing encoding.
+    let out2: [u8; 16] = [0u8; 16]
+    let one_arg: [u32; 1] = [0x13579BDFu32]
+    assert native_rsx_fifo_pack_method_be(
+        mut out2,
+        0u32,
+        0u32,
+        0x0100u32,
+        0xFFFFFFFFu32,
+        one_arg,
+    ) == 2i32
+    assert fifo_t_load_word(out2, 0u64) == 0x40040100u32
+    assert fifo_t_load_word(out2, 1u64) == 0x13579BDFu32
+}
+
+// ----------------------------------------------------------------------------
+// 6. Ring contiguous vs total readable words
+// ----------------------------------------------------------------------------
+
+test "gcm_fifo_parse ring contiguous and total words across wraparound" {
+    let span: [u32; 2] = [0xDEADBEEFu32; 2]
+
+    // Normal non-wrapping range.
+    assert native_rsx_fifo_ring_contiguous_words(
+        0x1000u32,
+        0x2000u32,
+        0x1000u32,
+        0x1040u32,
+        mut span,
+    ) == 1i32
+    assert span[0u64] == 16u32
+    assert span[1u64] == 16u32
+
+    // Empty ring.
+    assert native_rsx_fifo_ring_contiguous_words(
+        0x1000u32,
+        0x2000u32,
+        0x1000u32,
+        0x1000u32,
+        mut span,
+    ) == 1i32
+    assert span[0u64] == 0u32
+    assert span[1u64] == 0u32
+
+    // Wrapped ring: contiguous tail stops at ring_end, total includes prefix.
+    assert native_rsx_fifo_ring_contiguous_words(
+        0x1000u32,
+        0x2000u32,
+        0x1FC0u32,
+        0x1040u32,
+        mut span,
+    ) == 1i32
+    assert span[0u64] == 16u32
+    assert span[1u64] == 32u32
+
+    // Full ring almost entirely consumed (put just before ring_end).
+    assert native_rsx_fifo_ring_contiguous_words(
+        0x1000u32,
+        0x2000u32,
+        0x1000u32,
+        0x1FFCu32,
+        mut span,
+    ) == 1i32
+    assert span[0u64] == 1023u32
+    assert span[1u64] == 1023u32
+
+    // Wrapped with put at ring_start: only the tail is readable.
+    assert native_rsx_fifo_ring_contiguous_words(
+        0x1000u32,
+        0x2000u32,
+        0x1FFCu32,
+        0x1000u32,
+        mut span,
+    ) == 1i32
+    assert span[0u64] == 1u32
+    assert span[1u64] == 1u32
+
+    // Small non-wrapped tail.
+    assert native_rsx_fifo_ring_contiguous_words(
+        0x1000u32,
+        0x2000u32,
+        0x1FF0u32,
+        0x1FFCu32,
+        mut span,
+    ) == 1i32
+    assert span[0u64] == 3u32
+    assert span[1u64] == 3u32
+
+    // Near the top of the 32-bit address space, with wraparound.
+    assert native_rsx_fifo_ring_contiguous_words(
+        0xFFFFF000u32,
+        0xFFFFFFFCu32,
+        0xFFFFFFF8u32,
+        0xFFFFF004u32,
+        mut span,
+    ) == 1i32
+    assert span[0u64] == 1u32
+    assert span[1u64] == 2u32
+
+    // Only the first two entries of a larger output slice are written.
+    let wide: [u32; 4] = [0xCAFEBABEu32; 4]
+    assert native_rsx_fifo_ring_contiguous_words(
+        0x1000u32,
+        0x2000u32,
+        0x1FC0u32,
+        0x1040u32,
+        mut wide,
+    ) == 1i32
+    assert wide[0u64] == 16u32
+    assert wide[1u64] == 32u32
+    assert wide[2u64] == 0xCAFEBABEu32
+    assert wide[3u64] == 0xCAFEBABEu32
+}
+
+test "gcm_fifo_parse ring rejects misalignment and invalid ring states" {
+    let span: [u32; 2] = [0xDEADBEEFu32; 2]
+
+    // Misaligned addresses.
+    assert native_rsx_fifo_ring_contiguous_words(
+        0x1001u32,
+        0x2000u32,
+        0x1000u32,
+        0x1040u32,
+        mut span,
+    ) == -1i32
+    assert native_rsx_fifo_ring_contiguous_words(
+        0x1000u32,
+        0x2001u32,
+        0x1000u32,
+        0x1040u32,
+        mut span,
+    ) == -1i32
+    assert native_rsx_fifo_ring_contiguous_words(
+        0x1000u32,
+        0x2000u32,
+        0x1002u32,
+        0x1040u32,
+        mut span,
+    ) == -1i32
+    assert native_rsx_fifo_ring_contiguous_words(
+        0x1000u32,
+        0x2000u32,
+        0x1000u32,
+        0x1041u32,
+        mut span,
+    ) == -1i32
+    assert fifo_t_all_u32_eq(span, 0xDEADBEEFu32)
+
+    // Invalid ring order.
+    assert native_rsx_fifo_ring_contiguous_words(
+        0x1000u32,
+        0x1000u32,
+        0x1000u32,
+        0x1000u32,
+        mut span,
+    ) == -1i32
+    assert native_rsx_fifo_ring_contiguous_words(
+        0x2000u32,
+        0x1000u32,
+        0x1000u32,
+        0x1040u32,
+        mut span,
+    ) == -1i32
+    assert fifo_t_all_u32_eq(span, 0xDEADBEEFu32)
+
+    // get_addr / put_addr outside [ring_start, ring_end).
+    assert native_rsx_fifo_ring_contiguous_words(
+        0x1000u32,
+        0x2000u32,
+        0x0FFCu32,
+        0x1040u32,
+        mut span,
+    ) == -1i32
+    assert native_rsx_fifo_ring_contiguous_words(
+        0x1000u32,
+        0x2000u32,
+        0x2000u32,
+        0x1040u32,
+        mut span,
+    ) == -1i32
+    assert native_rsx_fifo_ring_contiguous_words(
+        0x1000u32,
+        0x2000u32,
+        0x1000u32,
+        0x0FFCu32,
+        mut span,
+    ) == -1i32
+    assert native_rsx_fifo_ring_contiguous_words(
+        0x1000u32,
+        0x2000u32,
+        0x1000u32,
+        0x2000u32,
+        mut span,
+    ) == -1i32
+    assert fifo_t_all_u32_eq(span, 0xDEADBEEFu32)
+
+    // Output slice shorter than two words.
+    let short_span: [u32; 1] = [0xCAFEBABEu32; 1]
+    assert native_rsx_fifo_ring_contiguous_words(
+        0x1000u32,
+        0x2000u32,
+        0x1000u32,
+        0x1040u32,
+        mut short_span,
+    ) == -1i32
+    assert short_span[0u64] == 0xCAFEBABEu32
+    let empty_span: [u32; 0] = []
+    assert native_rsx_fifo_ring_contiguous_words(
+        0x1000u32,
+        0x2000u32,
+        0x1000u32,
+        0x1040u32,
+        mut empty_span,
+    ) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// 7. Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "gcm_fifo_parse kernels run under @budget(max_heap_allocs: 0)" {
+    let fifo: [u8; 32] = [0u8; 32]
+    let args: [u32; 2] = [1u32, 2u32]
+    assert fifo_t_zero_alloc_pack(
+        mut fifo,
+        0u32,
+        1u32,
+        0x0100u32,
+        0u32,
+        args,
+    ) == 3i32
+    assert fifo_t_load_word(fifo, 0u64) == 0x00082100u32
+
+    let records: [u32; 8] = [0u32; 8]
+    let next_word: [u32; 1] = [0xFFFFFFFFu32; 1]
+    assert fifo_t_zero_alloc_scan(
+        fifo,
+        0u32,
+        3u32,
+        mut records,
+        2u32,
+        mut next_word,
+    ) == 1i32
+    assert next_word[0] == 3u32
+    fifo_t_check_record(
+        records,
+        0u64,
+        RSX_FIFO_REC_INC | (1u32 << 8u32),
+        0x0100u32,
+        1u32,
+        2u32,
+    )
+
+    let stats: [u32; 4] = [0u32; 4]
+    assert fifo_t_zero_alloc_count(fifo, 0u32, 3u32, mut stats) == 1i32
+    assert stats[0u64] == 0u32
+    assert stats[1u64] == 0u32
+    assert stats[2u64] == 0u32
+    assert stats[3u64] == 2u32
+
+    let span: [u32; 2] = [0u32; 2]
+    assert fifo_t_zero_alloc_ring(
+        0x1000u32,
+        0x2000u32,
+        0x1FE0u32,
+        0x1040u32,
+        mut span,
+    ) == 1i32
+    assert span[0u64] == 8u32
+    assert span[1u64] == 24u32
+
+    // Error paths are allocation-free as well.
+    let err_records: [u32; 4] = [0u32; 4]
+    let err_next: [u32; 1] = [0u32; 1]
+    assert fifo_t_zero_alloc_scan(
+        fifo,
+        2u32,
+        1u32,
+        mut err_records,
+        1u32,
+        mut err_next,
+    ) == -1i32
+
+    let short_stats: [u32; 3] = [0u32; 3]
+    assert fifo_t_zero_alloc_count(fifo, 0u32, 3u32, mut short_stats) == -1i32
+
+    assert fifo_t_zero_alloc_pack(
+        mut fifo,
+        0u32,
+        8u32,
+        0x0100u32,
+        0u32,
+        args,
+    ) == -1i32
+
+    let bad_span: [u32; 2] = [0u32; 2]
+    assert fifo_t_zero_alloc_ring(
+        0x1000u32,
+        0x2000u32,
+        0x1002u32,
+        0x1040u32,
+        mut bad_span,
+    ) == -1i32
+}

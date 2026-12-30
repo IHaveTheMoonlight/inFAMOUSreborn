@@ -1,0 +1,613 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for rt_depth_copy_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn dcp_t_bits_eq(a: f32, b: f32) -> bool {
+    std.f32.to_bits(a) == std.f32.to_bits(b)
+}
+
+@inline
+@overflow(wrap)
+priv fn dcp_t_nan() -> f32 {
+    std.f32.from_bits(0x7FC00000u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn dcp_t_u16_ref_to_f32(v: u16) -> f32 {
+    v.to_f32() * (1.0f32 / 65535.0f32)
+}
+
+@inline
+@overflow(wrap)
+priv fn dcp_t_f32_ref_to_u16(v: f32) -> u16 {
+    let safe = if std.f32.is_nan(v) { 0.0f32 } else { v }
+    let clamped = std.f32.clamp(safe, 0.0f32, 1.0f32)
+    std.f32.to_u32_sat(std.f32.round(clamped * 65535.0f32)).to_u16()
+}
+
+@inline
+@overflow(wrap)
+priv fn dcp_t_box_ref(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    let sa = if std.f32.is_nan(a) { 0.0f32 } else { a }
+    let sb = if std.f32.is_nan(b) { 0.0f32 } else { b }
+    let sc = if std.f32.is_nan(c) { 0.0f32 } else { c }
+    let sd = if std.f32.is_nan(d) { 0.0f32 } else { d }
+    0.25f32 * (((sa + sb) + sc) + sd)
+}
+
+priv fn dcp_t_all_u16_eq(buf: [u16], expected: u16) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != expected {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn dcp_t_all_f32_bits_eq(buf: [f32], expected: f32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if !dcp_t_bits_eq(buf[i], expected) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn dcp_t_all_u64_eq(buf: [u64], expected: u64) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != expected {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// f32 <-> U16UNORM conversion
+// ----------------------------------------------------------------------------
+
+test "rt_depth_copy f32_to_u16_unorm min/mid/max, clamping and NaN" {
+    let src: [f32; 16] = [
+        0.0f32,
+        0.5f32,
+        1.0f32,
+        -1.0f32,
+        2.0f32,
+        dcp_t_nan(),
+        0.25f32,
+        0.75f32,
+        -0.0f32,
+        -0.0001f32,
+        1.0001f32,
+        std.f32.from_bits(0xFF800000u32), // -Inf
+        std.f32.from_bits(0x7F800000u32), // +Inf
+        1.0f32 / 65535.0f32,
+        32768.0f32 / 65535.0f32,
+        0.4999f32,
+    ]
+    let dst: [u16; 20] = [0xBEEFu16; 20]
+    let rc = native_rsx_f32_to_u16_unorm_batch(src, 16u32, mut dst)
+    assert rc == 16i32
+
+    assert dst[0] == 0u16
+    assert dst[1] == 32768u16
+    assert dst[2] == 65535u16
+    assert dst[3] == 0u16
+    assert dst[4] == 65535u16
+    assert dst[5] == 0u16
+    assert dst[6] == 16384u16
+    assert dst[7] == 49151u16
+    assert dst[8] == 0u16
+    assert dst[9] == 0u16
+    assert dst[10] == 65535u16
+    assert dst[11] == 0u16
+    assert dst[12] == 65535u16
+    assert dst[13] == 1u16
+    assert dst[14] == 32768u16
+    assert dst[15] == dcp_t_f32_ref_to_u16(0.4999f32)
+
+    // Tail sentinels beyond count stay untouched.
+    let j: u64 = 16u64
+    while j < 20u64 {
+        assert dst[j] == 0xBEEFu16
+        j += 1u64
+    }
+
+    // Zero count is a no-op returning 0.
+    let untouched: [u16; 4] = [0x1234u16; 4]
+    assert native_rsx_f32_to_u16_unorm_batch(src, 0u32, mut untouched) == 0i32
+    assert dcp_t_all_u16_eq(untouched, 0x1234u16)
+
+    // Sub-count batch leaves trailing elements untouched.
+    let partial: [u16; 4] = [0xABCDu16; 4]
+    assert native_rsx_f32_to_u16_unorm_batch(src, 2u32, mut partial) == 2i32
+    assert partial[0] == 0u16
+    assert partial[1] == 32768u16
+    assert partial[2] == 0xABCDu16
+    assert partial[3] == 0xABCDu16
+}
+
+test "rt_depth_copy u16_unorm_to_f32 conversion and full round-trip" {
+    let src: [u16; 8] = [
+        0u16, 1u16, 0x7FFFu16, 0x8000u16,
+        0x8001u16, 0xFFFEu16, 0xFFFFu16, 32768u16,
+    ]
+    let dst: [f32; 10] = [123.5f32; 10]
+    let rc = native_rsx_u16_unorm_to_f32_batch(src, 8u32, mut dst)
+    assert rc == 8i32
+    assert dcp_t_bits_eq(dst[0], 0.0f32)
+    assert dcp_t_bits_eq(dst[1], 1.0f32 / 65535.0f32)
+    assert dcp_t_bits_eq(dst[6], 1.0f32)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert dcp_t_bits_eq(dst[i], dcp_t_u16_ref_to_f32(src[i]))
+        i += 1u64
+    }
+    assert dcp_t_bits_eq(dst[8], 123.5f32)
+    assert dcp_t_bits_eq(dst[9], 123.5f32)
+
+    // Zero count is a no-op returning 0.
+    let untouched: [f32; 3] = [42.25f32; 3]
+    assert native_rsx_u16_unorm_to_f32_batch(src, 0u32, mut untouched) == 0i32
+    assert dcp_t_all_f32_bits_eq(untouched, 42.25f32)
+
+    // Representative round-trip: f32 -> u16 -> f32.
+    let f_in: [f32; 4] = [0.0f32, 0.5f32, 1.0f32, 0.25f32]
+    let u_mid: [u16; 4] = [0xFFFFu16; 4]
+    let f_out: [f32; 4] = [9.0f32; 4]
+    assert native_rsx_f32_to_u16_unorm_batch(f_in, 4u32, mut u_mid) == 4i32
+    assert u_mid[0] == 0u16
+    assert u_mid[1] == 32768u16
+    assert u_mid[2] == 65535u16
+    assert u_mid[3] == 16384u16
+    assert native_rsx_u16_unorm_to_f32_batch(u_mid, 4u32, mut f_out) == 4i32
+    assert dcp_t_bits_eq(f_out[0], 0.0f32)
+    assert dcp_t_bits_eq(f_out[1], dcp_t_u16_ref_to_f32(32768u16))
+    assert dcp_t_bits_eq(f_out[2], 1.0f32)
+    assert dcp_t_bits_eq(f_out[3], dcp_t_u16_ref_to_f32(16384u16))
+
+    // Exhaustive U16UNORM -> f32 -> U16UNORM round-trip in 256-value chunks.
+    let chunk_u: [u16; 257] = [0u16; 257]
+    let chunk_f: [f32; 257] = [0.0f32; 257]
+    let back_u: [u16; 257] = [0xFFFFu16; 257]
+    let base: u32 = 0u32
+    while base < 65536u32 {
+        let k: u64 = 0u64
+        while k < 256u64 {
+            chunk_u[k] = (base.to_u64() + k).to_u16()
+            k += 1u64
+        }
+        assert native_rsx_u16_unorm_to_f32_batch(chunk_u, 256u32, mut chunk_f) == 256i32
+        assert native_rsx_f32_to_u16_unorm_batch(chunk_f, 256u32, mut back_u) == 256i32
+        k = 0u64
+        while k < 256u64 {
+            assert back_u[k] == (base.to_u64() + k).to_u16()
+            assert dcp_t_bits_eq(chunk_f[k], dcp_t_u16_ref_to_f32(chunk_u[k]))
+            k += 1u64
+        }
+        assert back_u[256] == 0xFFFFu16
+        base += 256u32
+    }
+}
+
+test "rt_depth_copy conversion rejects OOB without writes" {
+    let src_f: [f32; 4] = [0.0f32, 0.25f32, 0.5f32, 1.0f32]
+    let dst_u: [u16; 4] = [0x7777u16; 4]
+
+    // Source f32 slice too short.
+    assert native_rsx_f32_to_u16_unorm_batch(src_f, 5u32, mut dst_u) == -1i32
+    assert dcp_t_all_u16_eq(dst_u, 0x7777u16)
+
+    // Destination u16 slice too short.
+    let dst_u3: [u16; 3] = [0x7777u16; 3]
+    assert native_rsx_f32_to_u16_unorm_batch(src_f, 4u32, mut dst_u3) == -1i32
+    assert dcp_t_all_u16_eq(dst_u3, 0x7777u16)
+
+    // Count beyond i32 return range.
+    assert native_rsx_f32_to_u16_unorm_batch(src_f, 0x80000000u32, mut dst_u) == -1i32
+    assert dcp_t_all_u16_eq(dst_u, 0x7777u16)
+
+    let src_u: [u16; 4] = [0u16, 16384u16, 32768u16, 65535u16]
+    let dst_f: [f32; 4] = [8.5f32; 4]
+
+    // Source u16 slice too short.
+    assert native_rsx_u16_unorm_to_f32_batch(src_u, 5u32, mut dst_f) == -1i32
+    assert dcp_t_all_f32_bits_eq(dst_f, 8.5f32)
+
+    // Destination f32 slice too short.
+    let dst_f3: [f32; 3] = [8.5f32; 3]
+    assert native_rsx_u16_unorm_to_f32_batch(src_u, 4u32, mut dst_f3) == -1i32
+    assert dcp_t_all_f32_bits_eq(dst_f3, 8.5f32)
+
+    // Count beyond i32 return range.
+    assert native_rsx_u16_unorm_to_f32_batch(src_u, 0x80000000u32, mut dst_f) == -1i32
+    assert dcp_t_all_f32_bits_eq(dst_f, 8.5f32)
+}
+
+// ----------------------------------------------------------------------------
+// Stencil bitmask extraction
+// ----------------------------------------------------------------------------
+
+test "rt_depth_copy stencil bitmask multi-word spans and read_mask filtering" {
+    let stencil: [u8; 200] = [0u8; 200]
+    let i: u64 = 0u64
+    while i < 200u64 {
+        stencil[i] = ((i * 37u64 + 5u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+
+    // 150 pixels spans three 64-bit words; read_mask filters to low nibble.
+    let out_bits: [u64; 5] = [0xDEADBEEFDEADBEEFu64; 5]
+    let rc = native_rsx_stencil_match_bitmask(
+        stencil,
+        150u32,
+        0x5Au8,
+        0x0Fu8,
+        mut out_bits,
+    )
+    let expected: [u64; 5] = [0u64, 0u64, 0u64, 0xDEADBEEFDEADBEEFu64, 0xDEADBEEFDEADBEEFu64]
+    let ref_masked = 0x5Au8 & 0x0Fu8
+    let matches: u64 = 0u64
+    i = 0u64
+    while i < 150u64 {
+        if (stencil[i] & 0x0Fu8) == ref_masked {
+            expected[i >> 6u64] = expected[i >> 6u64] | (1u64 << (i & 63u64))
+            matches += 1u64
+        }
+        i += 1u64
+    }
+    assert rc == matches.to_i32()
+    assert rc > 0i32
+    assert out_bits[0] == expected[0]
+    assert out_bits[1] == expected[1]
+    assert out_bits[2] == expected[2]
+    assert out_bits[3] == 0xDEADBEEFDEADBEEFu64
+    assert out_bits[4] == 0xDEADBEEFDEADBEEFu64
+
+    // The top nibble must be ignored: full-byte mask matches fewer pixels.
+    let strict: [u64; 3] = [0u64; 3]
+    let rc_strict = native_rsx_stencil_match_bitmask(
+        stencil,
+        150u32,
+        0x5Au8,
+        0xFFu8,
+        mut strict,
+    )
+    assert rc_strict >= 0i32
+    assert rc_strict <= rc
+
+    // Exact 64-bit word boundary and one pixel past it.
+    let bits64: [u64; 2] = [0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64]
+    let rc64 = native_rsx_stencil_match_bitmask(
+        stencil,
+        64u32,
+        0x00u8,
+        0x00u8,
+        mut bits64,
+    )
+    assert rc64 == 64i32
+    assert bits64[0] == 0xFFFFFFFFFFFFFFFFu64
+    assert bits64[1] == 0xFFFFFFFFFFFFFFFFu64
+
+    let bits65: [u64; 2] = [0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64]
+    let rc65 = native_rsx_stencil_match_bitmask(
+        stencil,
+        65u32,
+        0x00u8,
+        0x00u8,
+        mut bits65,
+    )
+    assert rc65 == 65i32
+    assert bits65[0] == 0xFFFFFFFFFFFFFFFFu64
+    assert bits65[1] == 1u64
+
+    // A non-matching mask yields zeroed words and count 0.
+    let none: [u64; 3] = [0xFFFFFFFFFFFFFFFFu64; 3]
+    let rc_none = native_rsx_stencil_match_bitmask(
+        stencil,
+        130u32,
+        0x5Au8,
+        0x00u8,
+        mut none,
+    )
+    // With read_mask 0, every pixel matches 0 == 0.
+    assert rc_none == 130i32
+    assert none[0] == 0xFFFFFFFFFFFFFFFFu64
+    assert none[1] == 0xFFFFFFFFFFFFFFFFu64
+    assert none[2] == 0x3u64
+
+    let zero_count: [u64; 2] = [0x1111111111111111u64; 2]
+    assert native_rsx_stencil_match_bitmask(
+        stencil,
+        0u32,
+        0x12u8,
+        0xFFu8,
+        mut zero_count,
+    ) == 0i32
+    assert dcp_t_all_u64_eq(zero_count, 0x1111111111111111u64)
+}
+
+test "rt_depth_copy stencil bitmask rejects OOB without writes" {
+    let stencil: [u8; 10] = [0xFFu8; 10]
+    let out: [u64; 2] = [0xA5A5A5A5A5A5A5A5u64; 2]
+
+    // Stencil too short for 11 pixels.
+    assert native_rsx_stencil_match_bitmask(
+        stencil,
+        11u32,
+        0xFFu8,
+        0xFFu8,
+        mut out,
+    ) == -1i32
+    assert dcp_t_all_u64_eq(out, 0xA5A5A5A5A5A5A5A5u64)
+
+    // out_bits too short: 65 pixels require 2 words, only 1 provided.
+    let stencil_big: [u8; 128] = [0xFFu8; 128]
+    let out_one: [u64; 1] = [0x5A5A5A5A5A5A5A5Au64; 1]
+    assert native_rsx_stencil_match_bitmask(
+        stencil_big,
+        65u32,
+        0xFFu8,
+        0xFFu8,
+        mut out_one,
+    ) == -1i32
+    assert out_one[0] == 0x5A5A5A5A5A5A5A5Au64
+
+    // Count beyond i32 return range.
+    assert native_rsx_stencil_match_bitmask(
+        stencil_big,
+        0x80000000u32,
+        0xFFu8,
+        0xFFu8,
+        mut out,
+    ) == -1i32
+    assert dcp_t_all_u64_eq(out, 0xA5A5A5A5A5A5A5A5u64)
+
+    // Exact fit succeeds.
+    let out_exact: [u64; 2] = [0u64; 2]
+    assert native_rsx_stencil_match_bitmask(
+        stencil_big,
+        65u32,
+        0xFFu8,
+        0xFFu8,
+        mut out_exact,
+    ) == 65i32
+    assert out_exact[0] == 0xFFFFFFFFFFFFFFFFu64
+    assert out_exact[1] == 1u64
+}
+
+// ----------------------------------------------------------------------------
+// R32F 2x2 box downsample
+// ----------------------------------------------------------------------------
+
+test "rt_depth_copy box downsample even 4x4 and 2x2" {
+    let src4: [f32; 16] = [
+        1.0f32, 2.0f32, 3.0f32, 4.0f32,
+        5.0f32, 6.0f32, 7.0f32, 8.0f32,
+        9.0f32, 10.0f32, 11.0f32, 12.0f32,
+        13.0f32, 14.0f32, 15.0f32, 16.0f32,
+    ]
+    let dst: [f32; 6] = [99.0f32; 6]
+    let rc = native_rsx_r32f_box_downsample_2x2(src4, 4u32, 4u32, mut dst)
+    assert rc == 4i32
+    assert dcp_t_bits_eq(dst[0], dcp_t_box_ref(1.0f32, 2.0f32, 5.0f32, 6.0f32))
+    assert dcp_t_bits_eq(dst[1], dcp_t_box_ref(3.0f32, 4.0f32, 7.0f32, 8.0f32))
+    assert dcp_t_bits_eq(dst[2], dcp_t_box_ref(9.0f32, 10.0f32, 13.0f32, 14.0f32))
+    assert dcp_t_bits_eq(dst[3], dcp_t_box_ref(11.0f32, 12.0f32, 15.0f32, 16.0f32))
+    assert dcp_t_bits_eq(dst[0], 3.5f32)
+    assert dcp_t_bits_eq(dst[1], 5.5f32)
+    assert dcp_t_bits_eq(dst[2], 11.5f32)
+    assert dcp_t_bits_eq(dst[3], 13.5f32)
+    assert dcp_t_bits_eq(dst[4], 99.0f32)
+    assert dcp_t_bits_eq(dst[5], 99.0f32)
+
+    // 2x2 -> 1x1.
+    let src2: [f32; 4] = [0.25f32, 0.5f32, 0.75f32, 1.0f32]
+    let dst1: [f32; 2] = [7.5f32; 2]
+    assert native_rsx_r32f_box_downsample_2x2(src2, 2u32, 2u32, mut dst1) == 1i32
+    assert dcp_t_bits_eq(dst1[0], dcp_t_box_ref(0.25f32, 0.5f32, 0.75f32, 1.0f32))
+    assert dcp_t_bits_eq(dst1[0], 0.625f32)
+    assert dcp_t_bits_eq(dst1[1], 7.5f32)
+}
+
+test "rt_depth_copy box downsample odd 5x3, degenerate dimensions and NaN" {
+    // 5x3 -> 2x1: column 4 and row 2 are ignored; odd edges clamp only when
+    // the destination reaches them (1-wide / 1-high cases below).
+    let src: [f32; 15] = [
+        1.0f32, 2.0f32, 3.0f32, 4.0f32, 100.0f32,
+        5.0f32, 6.0f32, 7.0f32, 8.0f32, 200.0f32,
+        9.0f32, 10.0f32, 11.0f32, 12.0f32, 300.0f32,
+    ]
+    let dst: [f32; 4] = [55.0f32; 4]
+    let rc = native_rsx_r32f_box_downsample_2x2(src, 5u32, 3u32, mut dst)
+    assert rc == 2i32
+    assert dcp_t_bits_eq(dst[0], dcp_t_box_ref(1.0f32, 2.0f32, 5.0f32, 6.0f32))
+    assert dcp_t_bits_eq(dst[1], dcp_t_box_ref(3.0f32, 4.0f32, 7.0f32, 8.0f32))
+    assert dcp_t_bits_eq(dst[0], 3.5f32)
+    assert dcp_t_bits_eq(dst[1], 5.5f32)
+    assert dcp_t_bits_eq(dst[2], 55.0f32)
+    assert dcp_t_bits_eq(dst[3], 55.0f32)
+
+    // 3x5 -> 1x2: row 4 and column 2 are ignored.
+    let src35: [f32; 15] = [
+        1.0f32, 2.0f32, 50.0f32,
+        3.0f32, 4.0f32, 60.0f32,
+        5.0f32, 6.0f32, 70.0f32,
+        7.0f32, 8.0f32, 80.0f32,
+        9.0f32, 10.0f32, 90.0f32,
+    ]
+    let dst35: [f32; 2] = [0.0f32; 2]
+    assert native_rsx_r32f_box_downsample_2x2(src35, 3u32, 5u32, mut dst35) == 2i32
+    assert dcp_t_bits_eq(dst35[0], dcp_t_box_ref(1.0f32, 2.0f32, 3.0f32, 4.0f32))
+    assert dcp_t_bits_eq(dst35[1], dcp_t_box_ref(5.0f32, 6.0f32, 7.0f32, 8.0f32))
+
+    // 1x1 -> 1x1: all four taps clamp to the single texel.
+    let src11: [f32; 1] = [0.375f32]
+    let dst11: [f32; 1] = [0.0f32]
+    assert native_rsx_r32f_box_downsample_2x2(src11, 1u32, 1u32, mut dst11) == 1i32
+    assert dcp_t_bits_eq(dst11[0], 0.375f32)
+
+    // 3x1 -> 1x1: y1 clamps to row 0, x1 uses column 1.
+    let src31: [f32; 3] = [1.0f32, 3.0f32, 99.0f32]
+    let dst31: [f32; 1] = [0.0f32]
+    assert native_rsx_r32f_box_downsample_2x2(src31, 3u32, 1u32, mut dst31) == 1i32
+    assert dcp_t_bits_eq(dst31[0], dcp_t_box_ref(1.0f32, 3.0f32, 1.0f32, 3.0f32))
+    assert dcp_t_bits_eq(dst31[0], 2.0f32)
+
+    // 1x3 -> 1x1: x1 clamps to column 0, y1 uses row 1.
+    let src13: [f32; 3] = [2.0f32, 6.0f32, 99.0f32]
+    let dst13: [f32; 1] = [0.0f32]
+    assert native_rsx_r32f_box_downsample_2x2(src13, 1u32, 3u32, mut dst13) == 1i32
+    assert dcp_t_bits_eq(dst13[0], dcp_t_box_ref(2.0f32, 2.0f32, 6.0f32, 6.0f32))
+    assert dcp_t_bits_eq(dst13[0], 4.0f32)
+
+    // NaN texel contributes 0.0 to the average.
+    let src_nan: [f32; 4] = [1.0f32, dcp_t_nan(), 3.0f32, 5.0f32]
+    let dst_nan: [f32; 1] = [0.0f32]
+    assert native_rsx_r32f_box_downsample_2x2(src_nan, 2u32, 2u32, mut dst_nan) == 1i32
+    assert dcp_t_bits_eq(dst_nan[0], dcp_t_box_ref(1.0f32, 0.0f32, 3.0f32, 5.0f32))
+    assert dcp_t_bits_eq(dst_nan[0], 2.25f32)
+}
+
+test "rt_depth_copy box downsample rejects invalid and OOB without writes" {
+    let src: [f32; 16] = [1.0f32; 16]
+    let dst: [f32; 4] = [77.0f32; 4]
+
+    // Zero dimensions.
+    assert native_rsx_r32f_box_downsample_2x2(src, 0u32, 4u32, mut dst) == -1i32
+    assert dcp_t_all_f32_bits_eq(dst, 77.0f32)
+    assert native_rsx_r32f_box_downsample_2x2(src, 4u32, 0u32, mut dst) == -1i32
+    assert dcp_t_all_f32_bits_eq(dst, 77.0f32)
+
+    // Source too short: 4x4 needs 16 texels.
+    let src15: [f32; 15] = [1.0f32; 15]
+    assert native_rsx_r32f_box_downsample_2x2(src15, 4u32, 4u32, mut dst) == -1i32
+    assert dcp_t_all_f32_bits_eq(dst, 77.0f32)
+
+    // Destination too short: 4x4 needs 2x2 = 4 texels.
+    let dst3: [f32; 3] = [77.0f32; 3]
+    assert native_rsx_r32f_box_downsample_2x2(src, 4u32, 4u32, mut dst3) == -1i32
+    assert dcp_t_all_f32_bits_eq(dst3, 77.0f32)
+
+    // Huge dimensions overflow dst count and/or slice bounds.
+    assert native_rsx_r32f_box_downsample_2x2(
+        src,
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+        mut dst,
+    ) == -1i32
+    assert dcp_t_all_f32_bits_eq(dst, 77.0f32)
+    assert native_rsx_r32f_box_downsample_2x2(
+        src,
+        0xFFFFFFFFu32,
+        2u32,
+        mut dst,
+    ) == -1i32
+    assert dcp_t_all_f32_bits_eq(dst, 77.0f32)
+
+    // Exact fit succeeds.
+    let dst_exact: [f32; 4] = [0.0f32; 4]
+    assert native_rsx_r32f_box_downsample_2x2(src, 4u32, 4u32, mut dst_exact) == 4i32
+    assert dcp_t_all_f32_bits_eq(dst_exact, 1.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn dcp_t_zero_alloc_f32_to_u16(
+    src: [f32],
+    count: u32,
+    mut dst: [u16],
+) -> i32 {
+    native_rsx_f32_to_u16_unorm_batch(src, count, mut dst)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dcp_t_zero_alloc_u16_to_f32(
+    src: [u16],
+    count: u32,
+    mut dst: [f32],
+) -> i32 {
+    native_rsx_u16_unorm_to_f32_batch(src, count, mut dst)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dcp_t_zero_alloc_stencil_mask(
+    stencil: [u8],
+    count: u32,
+    ref_val: u8,
+    read_mask: u8,
+    mut out_bits: [u64],
+) -> i32 {
+    native_rsx_stencil_match_bitmask(stencil, count, ref_val, read_mask, mut out_bits)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dcp_t_zero_alloc_box(
+    src: [f32],
+    src_w: u32,
+    src_h: u32,
+    mut dst: [f32],
+) -> i32 {
+    native_rsx_r32f_box_downsample_2x2(src, src_w, src_h, mut dst)
+}
+
+test "rt_depth_copy kernels run under @budget(max_heap_allocs: 0)" {
+    // f32 -> u16_unorm: 4 values + sentinel.
+    let src_f: [f32; 5] = [0.0f32, 0.5f32, 1.0f32, -2.0f32, 0.25f32]
+    let dst_u: [u16; 5] = [0x9999u16; 5]
+    assert dcp_t_zero_alloc_f32_to_u16(src_f, 4u32, mut dst_u) == 4i32
+    assert dst_u[0] == 0u16
+    assert dst_u[1] == 32768u16
+    assert dst_u[2] == 65535u16
+    assert dst_u[3] == 0u16
+    assert dst_u[4] == 0x9999u16
+
+    // u16_unorm -> f32: 4 values + sentinel.
+    let src_u: [u16; 5] = [0u16, 32768u16, 65535u16, 1u16, 1234u16]
+    let dst_f: [f32; 5] = [5.5f32; 5]
+    assert dcp_t_zero_alloc_u16_to_f32(src_u, 4u32, mut dst_f) == 4i32
+    assert dcp_t_bits_eq(dst_f[0], 0.0f32)
+    assert dcp_t_bits_eq(dst_f[1], dcp_t_u16_ref_to_f32(32768u16))
+    assert dcp_t_bits_eq(dst_f[2], 1.0f32)
+    assert dcp_t_bits_eq(dst_f[3], 1.0f32 / 65535.0f32)
+    assert dcp_t_bits_eq(dst_f[4], 5.5f32)
+
+    // Stencil bitmask across 70 pixels (two words) under zero-alloc budget.
+    let stencil: [u8; 70] = [0u8; 70]
+    let k: u64 = 0u64
+    while k < 70u64 {
+        stencil[k] = if (k & 1u64) == 0u64 { 0x0Au8 } else { 0xF5u8 }
+        k += 1u64
+    }
+    let bits: [u64; 3] = [0u64; 3]
+    assert dcp_t_zero_alloc_stencil_mask(stencil, 70u32, 0x0Au8, 0xFFu8, mut bits) == 35i32
+    assert bits[0] == 0x5555555555555555u64
+    assert bits[1] == 0x0000000000000015u64
+    assert bits[2] == 0u64
+
+    // 5x3 R32F box downsample under zero-alloc budget.
+    let src_box: [f32; 15] = [
+        1.0f32, 2.0f32, 3.0f32, 4.0f32, 50.0f32,
+        5.0f32, 6.0f32, 7.0f32, 8.0f32, 60.0f32,
+        9.0f32, 10.0f32, 11.0f32, 12.0f32, 70.0f32,
+    ]
+    let dst_box: [f32; 3] = [3.5f32; 3]
+    assert dcp_t_zero_alloc_box(src_box, 5u32, 3u32, mut dst_box) == 2i32
+    assert dcp_t_bits_eq(dst_box[0], 3.5f32)
+    assert dcp_t_bits_eq(dst_box[1], 5.5f32)
+    assert dcp_t_bits_eq(dst_box[2], 3.5f32)
+}

@@ -1,0 +1,227 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX depth/stencil conversion, stencil bitmask extraction and R32F
+// 2x2 box-downsample kernels
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.f32`, `std.u32` and `std.u64` operations. No architecture- or
+// vendor-specific intrinsics are used:
+//   1. Batch f32 -> U16UNORM depth conversion (clamp [0, 1], NaN -> 0,
+//      round-to-nearest on the 65535 lattice)
+//   2. Batch U16UNORM -> f32 depth conversion (multiply by 1 / 65535)
+//   3. Stencil read-mask match bitmask extraction across arbitrary 64-bit
+//      output words
+//   4. R32F 2x2 box downsample with NPOT odd-dimension edge clamping and
+//      NaN texel sanitization
+//
+// Every kernel validates all slice bounds before writing; rejected calls
+// return -1 and leave the destination untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Clamp a depth value to [0, 1] and quantize to U16UNORM. NaN maps to 0,
+// values below 0 saturate to 0, values above 1 saturate to 65535.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn dcp_f32_to_u16_unorm(v: f32) -> u16 {
+    let safe = if std.f32.is_nan(v) { 0.0f32 } else { v }
+    let clamped = std.f32.clamp(safe, 0.0f32, 1.0f32)
+    std.f32.to_u32_sat(std.f32.round(clamped * 65535.0f32)).to_u16()
+}
+
+// ----------------------------------------------------------------------------
+// Normalize a U16UNORM depth value into f32 [0, 1].
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn dcp_u16_unorm_to_f32(v: u16) -> f32 {
+    v.to_f32() * (1.0f32 / 65535.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Sanitize a texel before averaging: NaN contributes 0.0.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn dcp_finite_or_zero(v: f32) -> f32 {
+    if std.f32.is_nan(v) { 0.0f32 } else { v }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: batch f32 -> U16UNORM depth conversion.
+//
+// Each source value is sanitized (NaN -> 0.0), clamped to [0.0, 1.0], and
+// converted with round(v * 65535.0) to u16. Returns `count`, or -1 when
+// `count` overflows i32 or either slice is shorter than `count` (destination
+// untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_f32_to_u16_unorm_batch(
+    src: [f32],
+    count: u32,
+    mut dst: [u16],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if src.len() < n || dst.len() < n {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = dcp_f32_to_u16_unorm(src[i])
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: batch U16UNORM -> f32 depth conversion.
+//
+// Each source value is converted as `src[i] as f32 * (1.0 / 65535.0)`.
+// Returns `count`, or -1 when `count` overflows i32 or either slice is
+// shorter than `count` (destination untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_u16_unorm_to_f32_batch(
+    src: [u16],
+    count: u32,
+    mut dst: [f32],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if src.len() < n || dst.len() < n {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = dcp_u16_unorm_to_f32(src[i])
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: stencil read-mask match bitmask extraction.
+//
+// Zeroes the `ceil(count / 64)` required `out_bits` words, then sets bit `i`
+// iff `(stencil[i] & read_mask) == (ref_val & read_mask)`. Returns the number
+// of matching pixels (`>= 0`), or -1 when `count` overflows i32, `stencil` is
+// shorter than `count`, or `out_bits` is shorter than `ceil(count / 64)`
+// (destination untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_stencil_match_bitmask(
+    stencil: [u8],
+    count: u32,
+    ref_val: u8,
+    read_mask: u8,
+    mut out_bits: [u64],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    let words = (n + 63u64) >> 6u64
+    if stencil.len() < n || out_bits.len() < words {
+        return -1i32
+    }
+
+    let w: u64 = 0u64
+    while w < words {
+        out_bits[w] = 0u64
+        w += 1u64
+    }
+
+    let ref_masked = ref_val & read_mask
+    let matches: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if (stencil[i] & read_mask) == ref_masked {
+            let word_idx = i >> 6u64
+            let bit_idx = i & 63u64
+            out_bits[word_idx] = out_bits[word_idx] | (1u64 << bit_idx)
+            matches += 1u64
+        }
+        i += 1u64
+    }
+    matches.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: R32F 2x2 box downsample.
+//
+// Destination dimensions are `dst_w = max(1, src_w >> 1)` and
+// `dst_h = max(1, src_h >> 1)`. Each destination texel averages the four
+// source texels at `(x0, y0)`, `(x1, y0)`, `(x0, y1)`, `(x1, y1)` where
+// `x0 = 2x`, `x1 = min(2x + 1, src_w - 1)`, `y0 = 2y`,
+// `y1 = min(2y + 1, src_h - 1)`. Odd trailing rows/columns beyond the
+// floor-sized destination are ignored; 1-pixel dimensions clamp the partner
+// index to 0. NaN texels are treated as 0.0 and the result is
+// `0.25 * (a + b + c + d)`.
+//
+// Returns `dst_w * dst_h`, or -1 on zero dimensions, OOB slices or i32
+// count overflow (destination untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_r32f_box_downsample_2x2(
+    src: [f32],
+    src_w: u32,
+    src_h: u32,
+    mut dst: [f32],
+) -> i32 {
+    if src_w == 0u32 || src_h == 0u32 {
+        return -1i32
+    }
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dst_w_u32 = if src_w >= 2u32 { src_w >> 1u32 } else { 1u32 }
+    let dst_h_u32 = if src_h >= 2u32 { src_h >> 1u32 } else { 1u32 }
+    let dw = dst_w_u32.to_u64()
+    let dh = dst_h_u32.to_u64()
+    let src_texels = sw * sh
+    let dst_texels = dw * dh
+    if dst_texels > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if src.len() < src_texels || dst.len() < dst_texels {
+        return -1i32
+    }
+
+    let y: u64 = 0u64
+    while y < dh {
+        let y0 = y * 2u64
+        let y1 = if y0 + 1u64 < sh { y0 + 1u64 } else { sh - 1u64 }
+        let row0 = y0 * sw
+        let row1 = y1 * sw
+        let dst_row = y * dw
+        let x: u64 = 0u64
+        while x < dw {
+            let x0 = x * 2u64
+            let x1 = if x0 + 1u64 < sw { x0 + 1u64 } else { sw - 1u64 }
+            let a = dcp_finite_or_zero(src[row0 + x0])
+            let b = dcp_finite_or_zero(src[row0 + x1])
+            let c = dcp_finite_or_zero(src[row1 + x0])
+            let d = dcp_finite_or_zero(src[row1 + x1])
+            dst[dst_row + x] = 0.25f32 * (((a + b) + c) + d)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    dst_texels.to_i32()
+}

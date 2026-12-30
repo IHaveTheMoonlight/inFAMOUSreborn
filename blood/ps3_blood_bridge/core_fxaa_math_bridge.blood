@@ -1,0 +1,246 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable Q16.16/minimax
+// math kernels (ps3_core), BT.709 luma/FXAA kernels (ps3_rsx_backend) and
+// CPU CR/SPU snapshot kernels (ps3_cpu_state).
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_math_fxaa_fast_kernel_addr(slot) and call them directly on the
+// hot path.
+//
+// Slot map (blood_math_fxaa_fast_kernel_count() == 12):
+//   0  blood_mfx_q16_mul_sat_fast             ps3_core.native_core_q16_mul_sat
+//   1  blood_mfx_q16_div_sat_fast             ps3_core.native_core_q16_div_sat
+//   2  blood_mfx_q16_sqrt_fast                ps3_core.native_core_q16_sqrt
+//   3  blood_mfx_fast_sincos_batch_fast       ps3_core.native_core_fast_sincos_batch
+//   4  blood_mfx_fast_exp2_batch_fast         ps3_core.native_core_fast_exp2_batch
+//   5  blood_mfx_fast_log2_batch_fast         ps3_core.native_core_fast_log2_batch
+//   6  blood_mfx_rgba8_to_luma_u8_batch_fast  ps3_rsx_backend.native_rsx_rgba8_to_luma_u8_batch
+//   7  blood_mfx_fxaa_detect_edges_2d_fast    ps3_rsx_backend.native_rsx_fxaa_detect_edges_2d
+//   8  blood_mfx_fxaa_blend_2d_rgba8_fast     ps3_rsx_backend.native_rsx_fxaa_blend_2d_rgba8
+//   9  blood_mfx_cr_set_field_s32_fast        ps3_cpu_state.native_cpu_cr_set_field_s32
+//  10  blood_mfx_cr_set_field_u32_fast        ps3_cpu_state.native_cpu_cr_set_field_u32
+//  11  blood_mfx_pack_spu_gprs_be_fast        ps3_cpu_state.native_cpu_pack_spu_gprs_be
+// ============================================================================
+
+extern service CoreFxaaMathFastKernels {
+    @c_symbol("blood_mfx_q16_mul_sat_fast")
+    fn q16_mul_sat() -> std.ffi.CFn<fn(i32, i32) -> i32>
+    @c_symbol("blood_mfx_q16_div_sat_fast")
+    fn q16_div_sat() -> std.ffi.CFn<fn(i32, i32) -> i32>
+    @c_symbol("blood_mfx_q16_sqrt_fast")
+    fn q16_sqrt() -> std.ffi.CFn<fn(i32) -> i32>
+    @c_symbol("blood_mfx_fast_sincos_batch_fast")
+    fn fast_sincos_batch() -> std.ffi.CFn<fn([f32], u32, mut [f32], mut [f32]) -> i32>
+    @c_symbol("blood_mfx_fast_exp2_batch_fast")
+    fn fast_exp2_batch() -> std.ffi.CFn<fn([f32], u32, mut [f32]) -> i32>
+    @c_symbol("blood_mfx_fast_log2_batch_fast")
+    fn fast_log2_batch() -> std.ffi.CFn<fn([f32], u32, mut [f32]) -> i32>
+    @c_symbol("blood_mfx_rgba8_to_luma_u8_batch_fast")
+    fn rgba8_to_luma_u8_batch() -> std.ffi.CFn<fn([u8], u32, mut [u8]) -> i32>
+    @c_symbol("blood_mfx_fxaa_detect_edges_2d_fast")
+    fn fxaa_detect_edges_2d() -> std.ffi.CFn<fn([u8], u32, u32, u8, mut [u8]) -> i32>
+    @c_symbol("blood_mfx_fxaa_blend_2d_rgba8_fast")
+    fn fxaa_blend_2d_rgba8() -> std.ffi.CFn<fn([u8], [u8], u32, u32, f32, mut [u8]) -> i32>
+    @c_symbol("blood_mfx_cr_set_field_s32_fast")
+    fn cr_set_field_s32() -> std.ffi.CFn<fn(u32, u32, i32, i32, u32) -> u32>
+    @c_symbol("blood_mfx_cr_set_field_u32_fast")
+    fn cr_set_field_u32() -> std.ffi.CFn<fn(u32, u32, u32, u32, u32) -> u32>
+    @c_symbol("blood_mfx_pack_spu_gprs_be_fast")
+    fn pack_spu_gprs_be() -> std.ffi.CFn<fn([u32], mut [u8], u32) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// ps3_core: portable Q16.16 fixed-point and minimax transcendental kernels
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_mfx_q16_mul_sat_fast", signal_safe: true)
+pub fn mfx_br_q16_mul_sat_fast(a: i32, b: i32) -> i32 {
+    ps3_core.native_core_q16_mul_sat(a, b)
+}
+
+@c_fn("blood_mfx_q16_div_sat_fast", signal_safe: true)
+pub fn mfx_br_q16_div_sat_fast(a: i32, b: i32) -> i32 {
+    ps3_core.native_core_q16_div_sat(a, b)
+}
+
+@c_fn("blood_mfx_q16_sqrt_fast", signal_safe: true)
+pub fn mfx_br_q16_sqrt_fast(x: i32) -> i32 {
+    ps3_core.native_core_q16_sqrt(x)
+}
+
+@c_fn("blood_mfx_fast_sincos_batch_fast", signal_safe: true)
+pub fn mfx_br_fast_sincos_batch_fast(
+    angles_rad: [f32],
+    count: u32,
+    mut out_sin: [f32],
+    mut out_cos: [f32],
+) -> i32 {
+    ps3_core.native_core_fast_sincos_batch(angles_rad, count, mut out_sin, mut out_cos)
+}
+
+@c_fn("blood_mfx_fast_exp2_batch_fast", signal_safe: true)
+pub fn mfx_br_fast_exp2_batch_fast(
+    x_in: [f32],
+    count: u32,
+    mut out_exp2: [f32],
+) -> i32 {
+    ps3_core.native_core_fast_exp2_batch(x_in, count, mut out_exp2)
+}
+
+@c_fn("blood_mfx_fast_log2_batch_fast", signal_safe: true)
+pub fn mfx_br_fast_log2_batch_fast(
+    x_in: [f32],
+    count: u32,
+    mut out_log2: [f32],
+) -> i32 {
+    ps3_core.native_core_fast_log2_batch(x_in, count, mut out_log2)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: BT.709 luma extraction and FXAA 3x3 edge detection/blend
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_mfx_rgba8_to_luma_u8_batch_fast", signal_safe: true)
+pub fn mfx_br_rgba8_to_luma_u8_batch_fast(
+    src_rgba: [u8],
+    pixel_count: u32,
+    mut out_luma: [u8],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_rgba8_to_luma_u8_batch(src_rgba, pixel_count, mut out_luma)
+}
+
+@c_fn("blood_mfx_fxaa_detect_edges_2d_fast", signal_safe: true)
+pub fn mfx_br_fxaa_detect_edges_2d_fast(
+    luma: [u8],
+    width: u32,
+    height: u32,
+    min_contrast: u8,
+    mut out_edge_dir: [u8],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_fxaa_detect_edges_2d(
+        luma,
+        width,
+        height,
+        min_contrast,
+        mut out_edge_dir,
+    )
+}
+
+@c_fn("blood_mfx_fxaa_blend_2d_rgba8_fast", signal_safe: true)
+pub fn mfx_br_fxaa_blend_2d_rgba8_fast(
+    src_rgba: [u8],
+    edge_dir: [u8],
+    width: u32,
+    height: u32,
+    blend_weight: f32,
+    mut dst_rgba: [u8],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_fxaa_blend_2d_rgba8(
+        src_rgba,
+        edge_dir,
+        width,
+        height,
+        blend_weight,
+        mut dst_rgba,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_cpu_state: branchless CR field updates and big-endian SPU GPR packing
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_mfx_cr_set_field_s32_fast", signal_safe: true)
+pub fn mfx_br_cr_set_field_s32_fast(
+    cr: u32,
+    field: u32,
+    a: i32,
+    b: i32,
+    so: u32,
+) -> u32 {
+    ps3_cpu_state.native_cpu_cr_set_field_s32(cr, field, a, b, so)
+}
+
+@c_fn("blood_mfx_cr_set_field_u32_fast", signal_safe: true)
+pub fn mfx_br_cr_set_field_u32_fast(
+    cr: u32,
+    field: u32,
+    a: u32,
+    b: u32,
+    so: u32,
+) -> u32 {
+    ps3_cpu_state.native_cpu_cr_set_field_u32(cr, field, a, b, so)
+}
+
+@c_fn("blood_mfx_pack_spu_gprs_be_fast", signal_safe: true)
+pub fn mfx_br_pack_spu_gprs_be_fast(
+    gpr_words: [u32],
+    mut out_be: [u8],
+    reg_count: u32,
+) -> i32 {
+    ps3_cpu_state.native_cpu_pack_spu_gprs_be(gpr_words, mut out_be, reg_count)
+}
+
+// ----------------------------------------------------------------------------
+// Raw C function pointer lookup for C/C++ callers (fetch once at init).
+// ----------------------------------------------------------------------------
+
+@export("blood_math_fxaa_fast_kernel_addr")
+pub fn blood_math_fxaa_fast_kernel_addr(
+    slot: u32,
+) -> u64 needs { CoreFxaaMathFastKernels } {
+    match slot {
+        0u32 => CoreFxaaMathFastKernels.q16_mul_sat().raw(),
+        1u32 => CoreFxaaMathFastKernels.q16_div_sat().raw(),
+        2u32 => CoreFxaaMathFastKernels.q16_sqrt().raw(),
+        3u32 => CoreFxaaMathFastKernels.fast_sincos_batch().raw(),
+        4u32 => CoreFxaaMathFastKernels.fast_exp2_batch().raw(),
+        5u32 => CoreFxaaMathFastKernels.fast_log2_batch().raw(),
+        6u32 => CoreFxaaMathFastKernels.rgba8_to_luma_u8_batch().raw(),
+        7u32 => CoreFxaaMathFastKernels.fxaa_detect_edges_2d().raw(),
+        8u32 => CoreFxaaMathFastKernels.fxaa_blend_2d_rgba8().raw(),
+        9u32 => CoreFxaaMathFastKernels.cr_set_field_s32().raw(),
+        10u32 => CoreFxaaMathFastKernels.cr_set_field_u32().raw(),
+        11u32 => CoreFxaaMathFastKernels.pack_spu_gprs_be().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_math_fxaa_fast_kernel_count")
+pub fn blood_math_fxaa_fast_kernel_count() -> u32 {
+    12u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "core_fxaa_math_bridge kernel count and addr table" {
+    assert blood_math_fxaa_fast_kernel_count() == 12u32
+    provide { CoreFxaaMathFastKernels } {
+        for s in 0u32..12u32 {
+            assert blood_math_fxaa_fast_kernel_addr(s) != 0u64
+        }
+        assert blood_math_fxaa_fast_kernel_addr(12u32) == 0u64
+        assert blood_math_fxaa_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "core_fxaa_math_bridge smoke q16 mul and rgba8 luma" {
+    assert mfx_br_q16_mul_sat_fast(65536i32, 65536i32) == 65536i32
+    assert mfx_br_q16_mul_sat_fast(0i32, 12345i32) == 0i32
+    assert mfx_br_q16_mul_sat_fast(std.i32.MAX, std.i32.MAX) == std.i32.MAX
+
+    let rgba: [u8; 12] = [
+        255u8, 255u8, 255u8, 255u8,
+        0u8, 0u8, 0u8, 255u8,
+        255u8, 0u8, 0u8, 255u8,
+    ]
+    let luma: [u8; 3] = [0u8; 3]
+    assert mfx_br_rgba8_to_luma_u8_batch_fast(rgba, 3u32, mut luma) == 3i32
+    assert luma[0] == 255u8
+    assert luma[1] == 0u8
+    assert luma[2] == 54u8
+}

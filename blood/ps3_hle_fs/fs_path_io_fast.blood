@@ -1,0 +1,304 @@
+namespace ps3_hle_fs
+
+// ============================================================================
+// Portable PS3 cellFs VFS path & archive lookup kernels
+//
+// Hardware-agnostic, zero-allocation byte kernels for PS3 path normalization,
+// case-insensitive FNV-1a path hashing, sorted archive TOC binary search, and
+// mount-root prefix classification. All kernels validate slice bounds before
+// reading or writing and use only portable scalar byte operations.
+// ============================================================================
+
+priv const FS_FAST_FNV64_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const FS_FAST_FNV64_PRIME: u64 = 0x100000001b3u64
+
+@inline
+@overflow(wrap)
+priv fn fs_fast_is_sep(b: u8) -> bool {
+    b == 47u8 || b == 92u8
+}
+
+@inline
+@overflow(wrap)
+priv fn fs_fast_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+// ----------------------------------------------------------------------------
+// Path normalization
+//
+// Converts '\' separators to '/', collapses repeated separators, resolves '.'
+// and '..' segments (clamping at the root so '..' can never escape '/'), and
+// strips trailing separators except for the root '/' itself. Relative paths
+// preserve relative form; leading '..' segments are clamped at the path start.
+// Two right-to-left passes (length/validity, then back-to-front writes into
+// `dst`) resolve '..' with no segment stack, no heap allocation, no fixed
+// depth limit, and final capacity checks independent of transient prefixes.
+// Returns the normalized byte length, or -1 on invalid length/overflow.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_fs_normalize_ps3_path(
+    src: [u8],
+    src_len: u32,
+    mut dst: [u8],
+    dst_cap: u32,
+) -> i32 {
+    let n = src_len.to_u64()
+    let cap = dst_cap.to_u64()
+    if n > src.len() {
+        return -1i32
+    }
+    if cap > dst.len() {
+        return -1i32
+    }
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let absolute = fs_fast_is_sep(src[0u64])
+    let root_len: u64 = if absolute { 1u64 } else { 0u64 }
+
+    // Pass 1: right-to-left cancel count computes the final normalized length.
+    let total: u64 = root_len
+    let kept: u64 = 0u64
+    let cancel: u64 = 0u64
+    let end: u64 = n
+    while end > 0u64 {
+        while end > 0u64 && fs_fast_is_sep(src[end - 1u64]) {
+            end -= 1u64
+        }
+        if end == 0u64 {
+            break
+        }
+        let seg_end = end
+        while end > 0u64 && !fs_fast_is_sep(src[end - 1u64]) {
+            end -= 1u64
+        }
+        let seg_start = end
+        let seg_len = seg_end - seg_start
+        if seg_len == 1u64 && src[seg_start] == 46u8 {
+            continue
+        }
+        if seg_len == 2u64 && src[seg_start] == 46u8 && src[seg_start + 1u64] == 46u8 {
+            cancel += 1u64
+            continue
+        }
+        if cancel > 0u64 {
+            cancel -= 1u64
+            continue
+        }
+        if kept > 0u64 {
+            total += 1u64
+        }
+        total += seg_len
+        kept += 1u64
+    }
+    if total > cap {
+        return -1i32
+    }
+
+    // Pass 2: replay right-to-left, writing kept segments from the end.
+    let write_pos: u64 = total
+    let cancel2: u64 = 0u64
+    let end2: u64 = n
+    while end2 > 0u64 {
+        while end2 > 0u64 && fs_fast_is_sep(src[end2 - 1u64]) {
+            end2 -= 1u64
+        }
+        if end2 == 0u64 {
+            break
+        }
+        let seg_end = end2
+        while end2 > 0u64 && !fs_fast_is_sep(src[end2 - 1u64]) {
+            end2 -= 1u64
+        }
+        let seg_start = end2
+        let seg_len = seg_end - seg_start
+        if seg_len == 1u64 && src[seg_start] == 46u8 {
+            continue
+        }
+        if seg_len == 2u64 && src[seg_start] == 46u8 && src[seg_start + 1u64] == 46u8 {
+            cancel2 += 1u64
+            continue
+        }
+        if cancel2 > 0u64 {
+            cancel2 -= 1u64
+            continue
+        }
+        write_pos -= seg_len
+        let k: u64 = 0u64
+        while k < seg_len {
+            dst[write_pos + k] = src[seg_start + k]
+            k += 1u64
+        }
+        if write_pos > root_len {
+            write_pos -= 1u64
+            dst[write_pos] = 47u8
+        }
+    }
+    if absolute {
+        dst[0u64] = 47u8
+    }
+    total.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Case-insensitive FNV-1a 64-bit path hash
+//
+// Folds '\' to '/' and ASCII A..Z to a..z before hashing. `len` is clamped to
+// the slice length so an oversized guest length can never read out of bounds.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_fs_hash_path_ci_fnv64(path: [u8], len: u32) -> u64 {
+    let avail = path.len()
+    let requested = len.to_u64()
+    let n = if requested > avail { avail } else { requested }
+    let h: u64 = FS_FAST_FNV64_OFFSET
+    let i: u64 = 0u64
+    while i < n {
+        let raw = path[i]
+        let folded = if raw == 92u8 { 47u8 } else { fs_fast_ascii_lower(raw) }
+        h = (h ^ folded.to_u64()) * FS_FAST_FNV64_PRIME
+        i += 1u64
+    }
+    h
+}
+
+// ----------------------------------------------------------------------------
+// Branch-minimized binary search over sorted 64-bit archive TOC hashes
+//
+// Performs a lower-bound search with a single comparison branch per iteration
+// (the lo/hi updates are selects), then verifies the final slot. Returns the
+// matching index or -1 if absent, empty, or the requested count exceeds the
+// slice bounds.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_fs_bsearch_u64_toc(sorted_hashes: [u64], count: u32, needle: u64) -> i32 {
+    let n = count.to_u64()
+    if n > sorted_hashes.len() {
+        return -1i32
+    }
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let go_right = sorted_hashes[mid] < needle
+        lo = if go_right { mid + 1u64 } else { lo }
+        hi = if go_right { hi } else { mid }
+    }
+    if lo < n && sorted_hashes[lo] == needle {
+        return lo.to_i32()
+    }
+    -1i32
+}
+
+// ----------------------------------------------------------------------------
+// PS3 mount-root prefix classification
+//
+// Case-insensitive and separator-tolerant ('/' and '\', optional leading
+// separators). Requires a root boundary after the matched prefix so unrelated
+// sibling names do not collide; `/dev_usb` also accepts trailing port digits
+// (e.g. `/dev_usb000`). Returns 0 (UNKNOWN) for no match or OOB length.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn fs_fast_match_root_ci(path: [u8], start: u64, n: u64, lit: [u8]) -> bool {
+    let m = lit.len()
+    if m > n - start {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < m {
+        if fs_fast_ascii_lower(path[start + i]) != fs_fast_ascii_lower(lit[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn fs_fast_root_boundary(path: [u8], at: u64, n: u64, allow_digit: bool) -> bool {
+    if at >= n {
+        return true
+    }
+    let b = path[at]
+    if fs_fast_is_sep(b) {
+        return true
+    }
+    if allow_digit && b >= 48u8 && b <= 57u8 {
+        return true
+    }
+    false
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_fs_classify_mount_prefix(path: [u8], len: u32) -> u32 {
+    let n = len.to_u64()
+    if n > path.len() {
+        return 0u32
+    }
+    let start: u64 = 0u64
+    while start < n && fs_fast_is_sep(path[start]) {
+        start += 1u64
+    }
+    if start >= n {
+        return 0u32
+    }
+
+    let dev_hdd0: [u8] = "dev_hdd0"
+    let dev_bdvd: [u8] = "dev_bdvd"
+    let app_home: [u8] = "app_home"
+    let dev_hdd1: [u8] = "dev_hdd1"
+    let dev_usb: [u8] = "dev_usb"
+    let dev_flash: [u8] = "dev_flash"
+
+    if fs_fast_match_root_ci(path, start, n, dev_hdd0) {
+        if fs_fast_root_boundary(path, start + dev_hdd0.len(), n, false) {
+            return 1u32
+        }
+        return 0u32
+    }
+    if fs_fast_match_root_ci(path, start, n, dev_bdvd) {
+        if fs_fast_root_boundary(path, start + dev_bdvd.len(), n, false) {
+            return 2u32
+        }
+        return 0u32
+    }
+    if fs_fast_match_root_ci(path, start, n, app_home) {
+        if fs_fast_root_boundary(path, start + app_home.len(), n, false) {
+            return 3u32
+        }
+        return 0u32
+    }
+    if fs_fast_match_root_ci(path, start, n, dev_hdd1) {
+        if fs_fast_root_boundary(path, start + dev_hdd1.len(), n, false) {
+            return 4u32
+        }
+        return 0u32
+    }
+    if fs_fast_match_root_ci(path, start, n, dev_usb) {
+        if fs_fast_root_boundary(path, start + dev_usb.len(), n, true) {
+            return 5u32
+        }
+        return 0u32
+    }
+    if fs_fast_match_root_ci(path, start, n, dev_flash) {
+        if fs_fast_root_boundary(path, start + dev_flash.len(), n, false) {
+            return 6u32
+        }
+        return 0u32
+    }
+    0u32
+}

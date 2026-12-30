@@ -1,0 +1,455 @@
+namespace ps3_hle_fs
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for fs_path_io_fast.blood
+// ============================================================================
+
+@overflow(wrap)
+priv fn fs_fast_t_expect_norm(src: [u8], src_len: u32, expected: [u8]) -> i32 {
+    let dst: [u8; 128] = [0xAAu8; 128]
+    let rc = native_fs_normalize_ps3_path(src, src_len, mut dst, 128u32)
+    assert rc == expected.len().to_i32()
+    let i: u64 = 0u64
+    while i < expected.len() {
+        assert dst[i] == expected[i]
+        i += 1u64
+    }
+    while i < 128u64 {
+        assert dst[i] == 0xAAu8
+        i += 1u64
+    }
+    rc
+}
+
+@overflow(wrap)
+priv fn fs_fast_t_classify(s: [u8]) -> u32 {
+    native_fs_classify_mount_prefix(s, s.len().to_u32())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fs_fast_t_zero_norm(
+    src: [u8],
+    src_len: u32,
+    mut dst: [u8],
+    dst_cap: u32,
+) -> i32 {
+    native_fs_normalize_ps3_path(src, src_len, mut dst, dst_cap)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fs_fast_t_zero_hash(path: [u8], len: u32) -> u64 {
+    native_fs_hash_path_ci_fnv64(path, len)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fs_fast_t_zero_bsearch(sorted_hashes: [u64], count: u32, needle: u64) -> i32 {
+    native_fs_bsearch_u64_toc(sorted_hashes, count, needle)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fs_fast_t_zero_classify(path: [u8], len: u32) -> u32 {
+    native_fs_classify_mount_prefix(path, len)
+}
+
+// ----------------------------------------------------------------------------
+// Path normalization
+// ----------------------------------------------------------------------------
+
+test "fs_path_io_fast normalize slashes, dots and root clamping" {
+    let s1: [u8] = "/dev_hdd0//game/./EBOOT.BIN/"
+    let e1: [u8] = "/dev_hdd0/game/EBOOT.BIN"
+    assert fs_fast_t_expect_norm(s1, s1.len().to_u32(), e1) == e1.len().to_i32()
+
+    let s2: [u8] = "\\dev_hdd0\\game\\..\\EBOOT.BIN"
+    let e2: [u8] = "/dev_hdd0/EBOOT.BIN"
+    assert fs_fast_t_expect_norm(s2, s2.len().to_u32(), e2) == e2.len().to_i32()
+
+    let s3: [u8] = "///dev_hdd0///"
+    let e3: [u8] = "/dev_hdd0"
+    assert fs_fast_t_expect_norm(s3, s3.len().to_u32(), e3) == e3.len().to_i32()
+
+    let s4: [u8] = "/"
+    let e4: [u8] = "/"
+    assert fs_fast_t_expect_norm(s4, s4.len().to_u32(), e4) == 1i32
+
+    let s5: [u8] = "////\\\\"
+    let e5: [u8] = "/"
+    assert fs_fast_t_expect_norm(s5, s5.len().to_u32(), e5) == 1i32
+
+    let s6: [u8] = "/../../../../dev_bdvd/PS3_GAME"
+    let e6: [u8] = "/dev_bdvd/PS3_GAME"
+    assert fs_fast_t_expect_norm(s6, s6.len().to_u32(), e6) == e6.len().to_i32()
+
+    let s7: [u8] = "/a/b/c/../../../.."
+    let e7: [u8] = "/"
+    assert fs_fast_t_expect_norm(s7, s7.len().to_u32(), e7) == 1i32
+
+    let s8: [u8] = "/a/b/../c/./d/.."
+    let e8: [u8] = "/a/c"
+    assert fs_fast_t_expect_norm(s8, s8.len().to_u32(), e8) == e8.len().to_i32()
+
+    let s9: [u8] = "/a/..//..//b/../"
+    let e9: [u8] = "/"
+    assert fs_fast_t_expect_norm(s9, s9.len().to_u32(), e9) == 1i32
+
+    let s10: [u8] = "/..hidden/.../a..b/.."
+    let e10: [u8] = "/..hidden/..."
+    assert fs_fast_t_expect_norm(s10, s10.len().to_u32(), e10) == e10.len().to_i32()
+
+    // Relative paths keep relative form and clamp leading '..'.
+    let r1: [u8] = "a\\b\\..\\c//d/"
+    let er1: [u8] = "a/c/d"
+    assert fs_fast_t_expect_norm(r1, r1.len().to_u32(), er1) == er1.len().to_i32()
+
+    let r2: [u8] = "../a/./b"
+    let er2: [u8] = "a/b"
+    assert fs_fast_t_expect_norm(r2, r2.len().to_u32(), er2) == er2.len().to_i32()
+
+    let r3: [u8] = "./a/../.."
+    let er3: [u8] = []
+    assert fs_fast_t_expect_norm(r3, r3.len().to_u32(), er3) == 0i32
+
+    let r4: [u8] = "."
+    let er4: [u8] = []
+    assert fs_fast_t_expect_norm(r4, r4.len().to_u32(), er4) == 0i32
+
+    let r5: [u8] = ".."
+    let er5: [u8] = []
+    assert fs_fast_t_expect_norm(r5, r5.len().to_u32(), er5) == 0i32
+
+    let empty_src: [u8] = []
+    let empty_exp: [u8] = []
+    assert fs_fast_t_expect_norm(empty_src, 0u32, empty_exp) == 0i32
+}
+
+test "fs_path_io_fast normalize deep paths beyond fixed stack depth" {
+    // 100 segments followed by 99 parent steps: depth far beyond 64 slots.
+    let src: [u8; 512] = [0u8; 512]
+    let pos: u64 = 0u64
+    let seg: u64 = 0u64
+    while seg < 100u64 {
+        src[pos] = 47u8
+        src[pos + 1u64] = 97u8
+        pos += 2u64
+        seg += 1u64
+    }
+    let ups: u64 = 0u64
+    while ups < 99u64 {
+        src[pos] = 47u8
+        src[pos + 1u64] = 46u8
+        src[pos + 2u64] = 46u8
+        pos += 3u64
+        ups += 1u64
+    }
+    let expected: [u8] = "/a"
+    let rc = fs_fast_t_expect_norm(src, pos.to_u32(), expected)
+    assert rc == 2i32
+
+    // 100 segments with no '..' round-trips to a 201-byte path.
+    let flat: [u8; 512] = [0u8; 512]
+    let p: u64 = 0u64
+    let s: u64 = 0u64
+    while s < 100u64 {
+        flat[p] = 47u8
+        flat[p + 1u64] = 97u8
+        p += 2u64
+        s += 1u64
+    }
+    let dst: [u8; 256] = [0u8; 256]
+    assert native_fs_normalize_ps3_path(flat, p.to_u32(), mut dst, 256u32) == 200i32
+    assert dst[0u64] == 47u8
+    assert dst[1u64] == 97u8
+    assert dst[199u64] == 97u8
+    assert dst[200u64] == 0u8
+}
+
+test "fs_path_io_fast normalize bounds, capacity and OOB rejection" {
+    let src: [u8] = "/abcdefghij"
+    let n = src.len().to_u32()
+
+    // Source length beyond slice length.
+    let d_oob: [u8; 16] = [0xCCu8; 16]
+    assert native_fs_normalize_ps3_path(src, n + 1u32, mut d_oob, 16u32) == -1i32
+    assert d_oob[0u64] == 0xCCu8
+
+    // Destination capacity beyond slice length.
+    let d_cap_oob: [u8; 16] = [0xCCu8; 16]
+    assert native_fs_normalize_ps3_path(src, n, mut d_cap_oob, 17u32) == -1i32
+    assert d_cap_oob[0u64] == 0xCCu8
+
+    // Source length beyond i32 return range.
+    let d_range: [u8; 16] = [0xCCu8; 16]
+    assert native_fs_normalize_ps3_path(src, 0x80000000u32, mut d_range, 16u32) == -1i32
+    assert d_range[0u64] == 0xCCu8
+
+    // Output larger than capacity: rejected before writing anything.
+    let d_small: [u8; 16] = [0xCCu8; 16]
+    assert native_fs_normalize_ps3_path(src, n, mut d_small, 10u32) == -1i32
+    let guard: u64 = 0u64
+    while guard < 16u64 {
+        assert d_small[guard] == 0xCCu8
+        guard += 1u64
+    }
+
+    // Multi-segment partial write failure must not write past capacity.
+    let multi: [u8] = "/aa/bb/cc"
+    let d_partial: [u8; 8] = [0xDDu8; 8]
+    assert native_fs_normalize_ps3_path(multi, multi.len().to_u32(), mut d_partial, 5u32) == -1i32
+    guard = 5u64
+    while guard < 8u64 {
+        assert d_partial[guard] == 0xDDu8
+        guard += 1u64
+    }
+
+    // Zero capacity rejects absolute and non-empty relative paths.
+    let d_zero: [u8; 4] = [0xEEu8; 4]
+    assert native_fs_normalize_ps3_path(src, n, mut d_zero, 0u32) == -1i32
+    let rel: [u8] = "abc"
+    assert native_fs_normalize_ps3_path(rel, rel.len().to_u32(), mut d_zero, 0u32) == -1i32
+    let slash: [u8] = "/"
+    assert native_fs_normalize_ps3_path(slash, slash.len().to_u32(), mut d_zero, 0u32) == -1i32
+    let d_zero_empty: [u8; 4] = [0xEEu8; 4]
+    let empty_src: [u8] = []
+    assert native_fs_normalize_ps3_path(empty_src, 0u32, mut d_zero_empty, 0u32) == 0i32
+    assert d_zero_empty[0u64] == 0xEEu8
+
+    // Exact fit succeeds and leaves the tail untouched.
+    let d_exact: [u8; 16] = [0xCCu8; 16]
+    assert native_fs_normalize_ps3_path(src, n, mut d_exact, n) == n.to_i32()
+    let k: u64 = 0u64
+    while k < n.to_u64() {
+        assert d_exact[k] == src[k]
+        k += 1u64
+    }
+    while k < 16u64 {
+        assert d_exact[k] == 0xCCu8
+        k += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Case-insensitive FNV-1a 64-bit path hash
+// ----------------------------------------------------------------------------
+
+test "fs_path_io_fast hash known vectors, equivalence and length clamping" {
+    let empty: [u8] = []
+    assert native_fs_hash_path_ci_fnv64(empty, 0u32) == 0xcbf29ce484222325u64
+
+    let a: [u8] = "a"
+    assert native_fs_hash_path_ci_fnv64(a, 1u32) == 0xaf63dc4c8601ec8cu64
+
+    let foobar: [u8] = "foobar"
+    assert native_fs_hash_path_ci_fnv64(foobar, 6u32) == 0x85944171f73967e8u64
+
+    let lower: [u8] = "/dev_hdd0/game/eboot.bin"
+    let upper: [u8] = "/DEV_HDD0/Game/EBOOT.BIN"
+    let backslash: [u8] = "\\DEV_HDD0\\Game\\EBOOT.BIN"
+    let h = native_fs_hash_path_ci_fnv64(lower, lower.len().to_u32())
+    assert h == 0x2b3e89bbd56f118au64
+    assert native_fs_hash_path_ci_fnv64(upper, upper.len().to_u32()) == h
+    assert native_fs_hash_path_ci_fnv64(backslash, backslash.len().to_u32()) == h
+
+    let mixed1: [u8] = "a\\B/c"
+    let mixed2: [u8] = "A/b\\C"
+    assert native_fs_hash_path_ci_fnv64(mixed1, mixed1.len().to_u32())
+        == native_fs_hash_path_ci_fnv64(mixed2, mixed2.len().to_u32())
+
+    // Only the requested prefix is hashed.
+    let foo: [u8] = "foo"
+    assert native_fs_hash_path_ci_fnv64(foobar, 3u32)
+        == native_fs_hash_path_ci_fnv64(foo, foo.len().to_u32())
+    assert native_fs_hash_path_ci_fnv64(foobar, 0u32) == 0xcbf29ce484222325u64
+
+    // Oversized length clamps to the slice length instead of reading OOB.
+    let short: [u8] = "/DEV"
+    let short_lower: [u8] = "/dev"
+    assert native_fs_hash_path_ci_fnv64(short, 0xFFFFFFFFu32)
+        == native_fs_hash_path_ci_fnv64(short_lower, 4u32)
+    assert native_fs_hash_path_ci_fnv64(short, 100u32)
+        == native_fs_hash_path_ci_fnv64(short, short.len().to_u32())
+
+    // ASCII folding leaves high bytes alone.
+    let hi_a: [u8; 1] = [0xC1u8]
+    let hi_b: [u8; 1] = [0xE1u8]
+    assert native_fs_hash_path_ci_fnv64(hi_a, 1u32)
+        != native_fs_hash_path_ci_fnv64(hi_b, 1u32)
+    let upper_a: [u8; 1] = [65u8]
+    let lower_a: [u8; 1] = [97u8]
+    assert native_fs_hash_path_ci_fnv64(upper_a, 1u32)
+        == native_fs_hash_path_ci_fnv64(lower_a, 1u32)
+}
+
+// ----------------------------------------------------------------------------
+// Sorted 64-bit archive TOC binary search
+// ----------------------------------------------------------------------------
+
+test "fs_path_io_fast bsearch on 0, 1, 2 entries and bounds" {
+    let empty: [u64; 1] = [0u64; 1]
+    assert native_fs_bsearch_u64_toc(empty, 0u32, 0u64) == -1i32
+
+    let one: [u64; 1] = [42u64]
+    assert native_fs_bsearch_u64_toc(one, 1u32, 42u64) == 0i32
+    assert native_fs_bsearch_u64_toc(one, 1u32, 41u64) == -1i32
+    assert native_fs_bsearch_u64_toc(one, 1u32, 43u64) == -1i32
+
+    let two: [u64; 2] = [10u64, 20u64]
+    assert native_fs_bsearch_u64_toc(two, 2u32, 10u64) == 0i32
+    assert native_fs_bsearch_u64_toc(two, 2u32, 20u64) == 1i32
+    assert native_fs_bsearch_u64_toc(two, 2u32, 5u64) == -1i32
+    assert native_fs_bsearch_u64_toc(two, 2u32, 15u64) == -1i32
+    assert native_fs_bsearch_u64_toc(two, 2u32, 25u64) == -1i32
+
+    // Entries past `count` must not be searched.
+    let extra: [u64; 4] = [1u64, 3u64, 5u64, 7u64]
+    assert native_fs_bsearch_u64_toc(extra, 2u32, 3u64) == 1i32
+    assert native_fs_bsearch_u64_toc(extra, 2u32, 5u64) == -1i32
+    assert native_fs_bsearch_u64_toc(extra, 0u32, 1u64) == -1i32
+
+    // Count beyond slice bounds or i32 index range.
+    assert native_fs_bsearch_u64_toc(extra, 5u32, 1u64) == -1i32
+    assert native_fs_bsearch_u64_toc(extra, 0x80000000u32, 1u64) == -1i32
+    let empty0: [u64; 0] = []
+    assert native_fs_bsearch_u64_toc(empty0, 1u32, 0u64) == -1i32
+}
+
+test "fs_path_io_fast bsearch on 64 and 1024 sorted hashes" {
+    let arr64: [u64; 64] = [0u64; 64]
+    arr64[0u64] = 0u64
+    arr64[63u64] = 0xFFFFFFFFFFFFFFFFu64
+    let i: u64 = 1u64
+    while i < 63u64 {
+        arr64[i] = i * 0x100000001B3u64 + 17u64
+        i += 1u64
+    }
+    i = 0u64
+    while i < 64u64 {
+        assert native_fs_bsearch_u64_toc(arr64, 64u32, arr64[i]) == i.to_i32()
+        i += 1u64
+    }
+    assert native_fs_bsearch_u64_toc(arr64, 64u32, 1u64) == -1i32
+    assert native_fs_bsearch_u64_toc(arr64, 64u32, 0xFFFFFFFFFFFFFFFEu64) == -1i32
+    assert native_fs_bsearch_u64_toc(arr64, 63u32, 0xFFFFFFFFFFFFFFFFu64) == -1i32
+    assert native_fs_bsearch_u64_toc(arr64, 64u32, 0x100000001B3u64 + 18u64) == -1i32
+
+    let arr1024: [u64; 1024] = [0u64; 1024]
+    i = 0u64
+    while i < 1024u64 {
+        arr1024[i] = i * 0x100000001B3u64 + 7u64
+        i += 1u64
+    }
+    i = 0u64
+    while i < 1024u64 {
+        assert native_fs_bsearch_u64_toc(arr1024, 1024u32, arr1024[i]) == i.to_i32()
+        assert native_fs_bsearch_u64_toc(arr1024, 1024u32, arr1024[i] + 1u64) == -1i32
+        i += 1u64
+    }
+    assert native_fs_bsearch_u64_toc(arr1024, 1024u32, 0u64) == -1i32
+    assert native_fs_bsearch_u64_toc(arr1024, 1024u32, 0xFFFFFFFFFFFFFFFFu64) == -1i32
+    assert native_fs_bsearch_u64_toc(arr1024, 1025u32, arr1024[0u64]) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Mount-root prefix classification
+// ----------------------------------------------------------------------------
+
+test "fs_path_io_fast classify mount roots and reject non-matches" {
+    assert fs_fast_t_classify("/dev_hdd0") == 1u32
+    assert fs_fast_t_classify("/dev_hdd0/") == 1u32
+    assert fs_fast_t_classify("/dev_hdd0/game/eboot.bin") == 1u32
+    assert fs_fast_t_classify("\\DEV_HDD0\\GAME\\EBOOT.BIN") == 1u32
+    assert fs_fast_t_classify("dev_hdd0/game") == 1u32
+    assert fs_fast_t_classify("//dev_hdd0//game") == 1u32
+
+    assert fs_fast_t_classify("/dev_hdd1") == 4u32
+    assert fs_fast_t_classify("/dev_hdd1/cache") == 4u32
+    assert fs_fast_t_classify("/DEV_HDD1") == 4u32
+
+    assert fs_fast_t_classify("/dev_bdvd") == 2u32
+    assert fs_fast_t_classify("/dev_bdvd/PS3_GAME/USRDIR") == 2u32
+    assert fs_fast_t_classify("\\Dev_Bdvd\\PS3_GAME") == 2u32
+
+    assert fs_fast_t_classify("/app_home") == 3u32
+    assert fs_fast_t_classify("/app_home/USRDIR") == 3u32
+    assert fs_fast_t_classify("\\APP_HOME\\") == 3u32
+
+    assert fs_fast_t_classify("/dev_usb") == 5u32
+    assert fs_fast_t_classify("/dev_usb/") == 5u32
+    assert fs_fast_t_classify("/dev_usb/foo") == 5u32
+    assert fs_fast_t_classify("/dev_usb000/foo") == 5u32
+    assert fs_fast_t_classify("/dev_usb001") == 5u32
+    assert fs_fast_t_classify("\\DEV_USB123\\") == 5u32
+
+    assert fs_fast_t_classify("/dev_flash") == 6u32
+    assert fs_fast_t_classify("/dev_flash/vsh/module") == 6u32
+    assert fs_fast_t_classify("/DEV_FLASH/sys") == 6u32
+
+    assert fs_fast_t_classify("") == 0u32
+    assert fs_fast_t_classify("/") == 0u32
+    assert fs_fast_t_classify("////") == 0u32
+    assert fs_fast_t_classify("\\") == 0u32
+    assert fs_fast_t_classify("/dev") == 0u32
+    assert fs_fast_t_classify("/dev_hdd") == 0u32
+    assert fs_fast_t_classify("/dev_hdd0x") == 0u32
+    assert fs_fast_t_classify("/dev_hdd00") == 0u32
+    assert fs_fast_t_classify("/dev_hdd1x") == 0u32
+    assert fs_fast_t_classify("/dev_hdd2/foo") == 0u32
+    assert fs_fast_t_classify("/dev_bdvdx") == 0u32
+    assert fs_fast_t_classify("/dev_usbx") == 0u32
+    assert fs_fast_t_classify("/app_home2") == 0u32
+    assert fs_fast_t_classify("/dev_flashx") == 0u32
+    assert fs_fast_t_classify("/host_root/foo") == 0u32
+    assert fs_fast_t_classify("/xdev_hdd0") == 0u32
+}
+
+test "fs_path_io_fast classify bounds and OOB safety" {
+    let full: [u8] = "/dev_hdd0/game"
+    assert native_fs_classify_mount_prefix(full, full.len().to_u32()) == 1u32
+    assert native_fs_classify_mount_prefix(full, full.len().to_u32() + 1u32) == 0u32
+
+    let trunc: [u8] = "/dev_hdd0"
+    assert native_fs_classify_mount_prefix(trunc, 8u32) == 0u32
+    assert native_fs_classify_mount_prefix(trunc, 5u32) == 0u32
+    assert native_fs_classify_mount_prefix(trunc, 0u32) == 0u32
+
+    let short: [u8] = "/dev"
+    assert native_fs_classify_mount_prefix(short, 100u32) == 0u32
+    assert native_fs_classify_mount_prefix(short, 0xFFFFFFFFu32) == 0u32
+
+    let empty: [u8] = []
+    assert native_fs_classify_mount_prefix(empty, 0u32) == 0u32
+    assert native_fs_classify_mount_prefix(empty, 1u32) == 0u32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "fs_path_io_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let src: [u8] = "\\DEV_HDD0\\Game\\..\\EBOOT.BIN/"
+    let expected: [u8] = "/DEV_HDD0/EBOOT.BIN"
+    let dst: [u8; 64] = [0u8; 64]
+    let rc = fs_fast_t_zero_norm(src, src.len().to_u32(), mut dst, 64u32)
+    assert rc == expected.len().to_i32()
+    let i: u64 = 0u64
+    while i < expected.len() {
+        assert dst[i] == expected[i]
+        i += 1u64
+    }
+
+    let hash_src: [u8] = "/DEV_HDD0/Game/EBOOT.BIN"
+    let h = fs_fast_t_zero_hash(hash_src, hash_src.len().to_u32())
+    assert h == 0x2b3e89bbd56f118au64
+
+    let toc: [u64; 8] = [3u64, 11u64, 19u64, 29u64, 37u64, 47u64, 59u64, 71u64]
+    assert fs_fast_t_zero_bsearch(toc, 8u32, 3u64) == 0i32
+    assert fs_fast_t_zero_bsearch(toc, 8u32, 47u64) == 5i32
+    assert fs_fast_t_zero_bsearch(toc, 8u32, 71u64) == 7i32
+    assert fs_fast_t_zero_bsearch(toc, 8u32, 50u64) == -1i32
+
+    let mount: [u8] = "\\DEV_USB000\\GAME"
+    assert fs_fast_t_zero_classify(mount, mount.len().to_u32()) == 5u32
+    let mount2: [u8] = "/app_home/USRDIR"
+    assert fs_fast_t_zero_classify(mount2, mount2.len().to_u32()) == 3u32
+    let mount3: [u8] = "/dev_flash/vsh"
+    assert fs_fast_t_zero_classify(mount3, mount3.len().to_u32()) == 6u32
+}

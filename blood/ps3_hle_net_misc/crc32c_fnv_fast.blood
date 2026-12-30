@@ -1,0 +1,142 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// Portable, hardware-agnostic, zero-allocation CRC-32C (Castagnoli),
+// FNV-1a 64-bit and MurmurHash3-32 kernels.
+//
+// 100% portable across all CPUs: pure scalar u8/u32/u64 arithmetic and
+// plain slice indexing only. No x86 / AVX2 / NEON / SIMD or vendor/ISA
+// intrinsics are used, and no standard-library helper beyond core types is
+// required.
+//
+// Every public kernel validates (clamps) the requested length against the
+// slice length upfront, performs zero heap allocations
+// (@budget(max_heap_allocs: 0)) and uses wrapping arithmetic
+// (@overflow(wrap)).
+// ============================================================================
+
+// 16-entry nibble lookup table for the reflected Castagnoli CRC-32C
+// polynomial 0x82F63B78.
+priv const crc32c_k_nibble: [u32; 16] = [
+    0x00000000u32, 0x105EC76Fu32, 0x20BD8EDEu32, 0x30E349B1u32,
+    0x417B1DBCu32, 0x5125DAD3u32, 0x61C69362u32, 0x7198540Du32,
+    0x82F63B78u32, 0x92A8FC17u32, 0xA24BB5A6u32, 0xB21572C9u32,
+    0xC38D26C4u32, 0xD3D3E1ABu32, 0xE330A81Au32, 0xF36E6F75u32,
+]
+
+// FNV-1a 64-bit offset basis and prime.
+priv const crc32c_k_fnv_offset: u64 = 0xCBF29CE484222325u64
+priv const crc32c_k_fnv_prime: u64 = 0x00000100000001B3u64
+
+// Portable 32-bit left rotate for the MurmurHash3 body and tail mixers.
+@inline(always)
+@overflow(wrap)
+priv fn crc32c_k_rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+// ----------------------------------------------------------------------------
+// Portable Castagnoli CRC-32C update.
+//
+// Reflected polynomial 0x82F63B78 with the standard pre/post XOR of
+// 0xFFFFFFFF: init_crc is the externally visible CRC, so init_crc = 0u32
+// computes a full CRC-32C and passing a previous return value streams
+// consecutive chunks seamlessly. Processes n = min(len, data.len()) bytes
+// using a 16-entry nibble table (two table lookups per byte).
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_crc32c_update(data: [u8], len: u32, init_crc: u32) -> u32 {
+    let avail = data.len().to_u32()
+    let n = if len < avail { len } else { avail }
+
+    let crc = init_crc ^ 0xFFFFFFFFu32
+    let i: u32 = 0u32
+    while i < n {
+        let b = data[i.to_u64()].to_u32()
+        let lo = ((crc ^ b) & 0xFu32).to_u64()
+        crc = (crc >> 4u32) ^ crc32c_k_nibble[lo]
+        let hi = ((crc ^ (b >> 4u32)) & 0xFu32).to_u64()
+        crc = (crc >> 4u32) ^ crc32c_k_nibble[hi]
+        i += 1u32
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+// ----------------------------------------------------------------------------
+// Streaming FNV-1a 64-bit update.
+//
+// A seed of 0u64 selects the standard FNV-1a offset basis; any non-zero seed
+// is used as the starting hash state. Processes n = min(len, data.len())
+// bytes, one multiply per byte.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_fnv1a_64_update(data: [u8], len: u32, seed: u64) -> u64 {
+    let avail = data.len().to_u32()
+    let n = if len < avail { len } else { avail }
+
+    let h = if seed == 0u64 { crc32c_k_fnv_offset } else { seed }
+    let i: u32 = 0u32
+    while i < n {
+        h = (h ^ data[i.to_u64()].to_u64()) * crc32c_k_fnv_prime
+        i += 1u32
+    }
+    h
+}
+
+// ----------------------------------------------------------------------------
+// Canonical 32-bit MurmurHash3.
+//
+// Processes little-endian 4-byte blocks with c1 = 0xCC9E2D51 and
+// c2 = 0x1B873593, mixes the remaining 0..3 tail bytes, XORs the clamped
+// byte length into the state and applies the standard fmix32 finalizer.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_murmur3_32(data: [u8], len: u32, seed: u32) -> u32 {
+    let avail = data.len().to_u32()
+    let n = if len < avail { len } else { avail }
+
+    let c1 = 0xCC9E2D51u32
+    let c2 = 0x1B873593u32
+    let h = seed
+
+    let nbytes = n.to_u64()
+    let nblocks = nbytes / 4u64
+    let bi: u64 = 0u64
+    while bi < nblocks {
+        let o = bi * 4u64
+        let k1 = data[o].to_u32()
+            | (data[o + 1u64].to_u32() << 8u32)
+            | (data[o + 2u64].to_u32() << 16u32)
+            | (data[o + 3u64].to_u32() << 24u32)
+        let km = crc32c_k_rotl32(k1 * c1, 15u32) * c2
+        h = h ^ km
+        h = crc32c_k_rotl32(h, 13u32) * 5u32 + 0xE6546B64u32
+        bi += 1u64
+    }
+
+    let tail = nblocks * 4u64
+    let rem = nbytes - tail
+    let k1 = 0u32
+    if rem == 3u64 {
+        k1 = k1 ^ (data[tail + 2u64].to_u32() << 16u32)
+    }
+    if rem >= 2u64 {
+        k1 = k1 ^ (data[tail + 1u64].to_u32() << 8u32)
+    }
+    if rem >= 1u64 {
+        k1 = k1 ^ data[tail].to_u32()
+        k1 = crc32c_k_rotl32(k1 * c1, 15u32) * c2
+        h = h ^ k1
+    }
+
+    h = h ^ n
+    h = h ^ (h >> 16u32)
+    h = h * 0x85EBCA6Bu32
+    h = h ^ (h >> 13u32)
+    h = h * 0xC2B2AE35u32
+    h = h ^ (h >> 16u32)
+    h
+}

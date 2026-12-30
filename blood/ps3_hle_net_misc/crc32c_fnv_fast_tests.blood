@@ -1,0 +1,289 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// Unit, canonical-vector, streaming, clamping, differential and
+// zero-allocation tests for crc32c_fnv_fast.blood.
+//
+// Every test name contains "crc32c_fnv" so
+//   blood test ps3_hle_net_misc -k crc32c_fnv
+// runs the complete suite. Every private helper is prefixed crc32c_t_ so it
+// cannot collide with helpers in other files of this namespace.
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn crc32c_t_ref_rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+// Independent bitwise reflected CRC-32C reference.
+@overflow(wrap)
+priv fn crc32c_t_ref_crc32c(data: [u8], len: u32, init_crc: u32) -> u32 {
+    let avail = data.len().to_u32()
+    let n = if len < avail { len } else { avail }
+
+    let crc = init_crc ^ 0xFFFFFFFFu32
+    let i: u32 = 0u32
+    while i < n {
+        crc = crc ^ data[i.to_u64()].to_u32()
+        let bit: u32 = 0u32
+        while bit < 8u32 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0x82F63B78u32
+            } else {
+                crc = crc >> 1u32
+            }
+            bit += 1u32
+        }
+        i += 1u32
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+// Independent FNV-1a 64-bit reference.
+@overflow(wrap)
+priv fn crc32c_t_ref_fnv1a64(data: [u8], len: u32, seed: u64) -> u64 {
+    let avail = data.len().to_u32()
+    let n = if len < avail { len } else { avail }
+
+    let h = if seed == 0u64 { 0xCBF29CE484222325u64 } else { seed }
+    let i: u32 = 0u32
+    while i < n {
+        h = (h ^ data[i.to_u64()].to_u64()) * 0x00000100000001B3u64
+        i += 1u32
+    }
+    h
+}
+
+// Independent MurmurHash3-32 reference (tail assembled byte-by-byte).
+@overflow(wrap)
+priv fn crc32c_t_ref_murmur3_32(data: [u8], len: u32, seed: u32) -> u32 {
+    let avail = data.len().to_u32()
+    let n = if len < avail { len } else { avail }
+
+    let c1 = 0xCC9E2D51u32
+    let c2 = 0x1B873593u32
+    let h = seed
+
+    let nbytes = n.to_u64()
+    let pos: u64 = 0u64
+    while pos + 4u64 <= nbytes {
+        let k = data[pos].to_u32()
+            + (data[pos + 1u64].to_u32() << 8u32)
+            + (data[pos + 2u64].to_u32() << 16u32)
+            + (data[pos + 3u64].to_u32() << 24u32)
+        let km = crc32c_t_ref_rotl32(k * c1, 15u32) * c2
+        h = crc32c_t_ref_rotl32(h ^ km, 13u32) * 5u32 + 0xE6546B64u32
+        pos += 4u64
+    }
+
+    let rem = nbytes - pos
+    let k = if rem == 0u64 {
+        0u32
+    } else if rem == 1u64 {
+        data[pos].to_u32()
+    } else if rem == 2u64 {
+        data[pos].to_u32() | (data[pos + 1u64].to_u32() << 8u32)
+    } else {
+        data[pos].to_u32()
+            | (data[pos + 1u64].to_u32() << 8u32)
+            | (data[pos + 2u64].to_u32() << 16u32)
+    }
+    if rem != 0u64 {
+        h = h ^ (crc32c_t_ref_rotl32(k * c1, 15u32) * c2)
+    }
+
+    h = h ^ n
+    h = h ^ (h >> 16u32)
+    h = h * 0x85EBCA6Bu32
+    h = h ^ (h >> 13u32)
+    h = h * 0xC2B2AE35u32
+    h = h ^ (h >> 16u32)
+    h
+}
+
+// Zero-allocation budget wrapper for all three public kernels (budgets stop
+// inlining, so wrap the kernels).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn crc32c_t_zero_alloc_all(data: [u8], len: u32) -> (u32, u64, u32) {
+    let c = native_misc_crc32c_update(data, len, 0u32)
+    let f = native_misc_fnv1a_64_update(data, len, 0u64)
+    let m = native_misc_murmur3_32(data, len, 0u32)
+    (c, f, m)
+}
+
+// ============================================================================
+// 1. CRC-32C canonical RFC 3720 check value, empty input and streaming
+// ============================================================================
+
+test "crc32c_fnv crc32c RFC3720 canonical vector and streaming" {
+    let digits: [u8] = "123456789"
+    assert native_misc_crc32c_update(digits, 9u32, 0u32) == 0xE3069283u32
+
+    let empty: [u8] = []
+    assert native_misc_crc32c_update(empty, 0u32, 0u32) == 0u32
+
+    // Streaming every two-chunk split reproduces the single-shot result.
+    let split: u64 = 0u64
+    while split <= 9u64 {
+        let first = digits[0u64..split]
+        let second = digits[split..9u64]
+        let c1 = native_misc_crc32c_update(first, split.to_u32(), 0u32)
+        let c2 = native_misc_crc32c_update(second, (9u64 - split).to_u32(), c1)
+        assert c2 == 0xE3069283u32
+        split += 1u64
+    }
+
+    // Non-zero init_crc matches the independent bitwise reference.
+    let seeded = native_misc_crc32c_update(digits, 9u32, 0x12345678u32)
+    assert seeded == crc32c_t_ref_crc32c(digits, 9u32, 0x12345678u32)
+
+    // Additional canonical vectors.
+    let abc: [u8] = "abc"
+    assert native_misc_crc32c_update(abc, 3u32, 0u32) == 0x364B3FB7u32
+    let fox: [u8] = "The quick brown fox jumps over the lazy dog"
+    assert native_misc_crc32c_update(fox, 43u32, 0u32) == 0x22620404u32
+}
+
+// ============================================================================
+// 2. FNV-1a 64-bit canonical vectors and streaming
+// ============================================================================
+
+test "crc32c_fnv fnv1a64 canonical vectors and streaming" {
+    let empty: [u8] = []
+    assert native_misc_fnv1a_64_update(empty, 0u32, 0u64) == 0xCBF29CE484222325u64
+
+    let a: [u8] = "a"
+    assert native_misc_fnv1a_64_update(a, 1u32, 0u64) == 0xAF63DC4C8601EC8Cu64
+
+    let foobar: [u8] = "foobar"
+    assert native_misc_fnv1a_64_update(foobar, 6u32, 0u64) == 0x85944171F73967E8u64
+
+    // Streaming every two-chunk split reproduces the single-shot result.
+    let split: u64 = 0u64
+    while split <= 6u64 {
+        let first = foobar[0u64..split]
+        let second = foobar[split..6u64]
+        let h1 = native_misc_fnv1a_64_update(first, split.to_u32(), 0u64)
+        let h2 = native_misc_fnv1a_64_update(second, (6u64 - split).to_u32(), h1)
+        assert h2 == 0x85944171F73967E8u64
+        split += 1u64
+    }
+
+    // Non-zero seed is used directly as the starting state.
+    let digits: [u8] = "123456789"
+    assert native_misc_fnv1a_64_update(digits, 9u32, 0u64) == 0x06D5573923C6CDFCu64
+    assert native_misc_fnv1a_64_update(a, 1u32, 1u64)
+        == crc32c_t_ref_fnv1a64(a, 1u32, 1u64)
+}
+
+// ============================================================================
+// 3. MurmurHash3-32 canonical vectors
+// ============================================================================
+
+test "crc32c_fnv murmur3-32 canonical vectors" {
+    let empty: [u8] = []
+    assert native_misc_murmur3_32(empty, 0u32, 0u32) == 0u32
+    assert native_misc_murmur3_32(empty, 0u32, 1u32) == 0x514E28B7u32
+
+    let hello: [u8] = "hello"
+    assert native_misc_murmur3_32(hello, 5u32, 0u32) == 0x248BFA47u32
+
+    let hello_world: [u8] = "hello, world"
+    assert native_misc_murmur3_32(hello_world, 12u32, 0u32) == 0x149BBB7Fu32
+
+    // Extra vectors covering full blocks, 1/2/3-byte tails and non-zero seed.
+    let abc: [u8] = "abc"
+    assert native_misc_murmur3_32(abc, 3u32, 0u32) == 0xB3DD93FAu32
+    assert native_misc_murmur3_32(abc, 3u32, 1u32) == 0xAA75E9FFu32
+    let fox: [u8] = "The quick brown fox jumps over the lazy dog"
+    assert native_misc_murmur3_32(fox, 43u32, 0u32) == 0x2E4FF723u32
+}
+
+// ============================================================================
+// 4. Length clamping, prefix selection and differential sweeps
+// ============================================================================
+
+test "crc32c_fnv length clamping and differential sweeps" {
+    let digits: [u8] = "123456789"
+    let empty: [u8] = []
+
+    // len > data.len() clamps to data.len() for every kernel.
+    assert native_misc_crc32c_update(digits, 10u32, 0u32) == 0xE3069283u32
+    assert native_misc_crc32c_update(digits, 100u32, 0u32) == 0xE3069283u32
+    assert native_misc_crc32c_update(digits, 0xFFFFFFFFu32, 0u32) == 0xE3069283u32
+    assert native_misc_fnv1a_64_update(digits, 10u32, 0u64) == 0x06D5573923C6CDFCu64
+    assert native_misc_fnv1a_64_update(digits, 100u32, 0u64) == 0x06D5573923C6CDFCu64
+    assert native_misc_fnv1a_64_update(digits, 0xFFFFFFFFu32, 0u64) == 0x06D5573923C6CDFCu64
+    assert native_misc_murmur3_32(digits, 10u32, 0u32) == 0xB4FEF382u32
+    assert native_misc_murmur3_32(digits, 100u32, 0u32) == 0xB4FEF382u32
+    assert native_misc_murmur3_32(digits, 0xFFFFFFFFu32, 0u32) == 0xB4FEF382u32
+
+    // Empty slices clamp to zero bytes regardless of requested len.
+    assert native_misc_crc32c_update(empty, 7u32, 0u32) == 0u32
+    assert native_misc_fnv1a_64_update(empty, 7u32, 0u64) == 0xCBF29CE484222325u64
+    assert native_misc_murmur3_32(empty, 7u32, 0u32) == 0u32
+
+    // len selects a prefix of a longer slice.
+    assert native_misc_crc32c_update(digits, 5u32, 0u32)
+        == native_misc_crc32c_update(digits[0u64..5u64], 5u32, 0u32)
+    assert native_misc_fnv1a_64_update(digits, 5u32, 0u64)
+        == native_misc_fnv1a_64_update(digits[0u64..5u64], 5u32, 0u64)
+    assert native_misc_murmur3_32(digits, 5u32, 0u32)
+        == native_misc_murmur3_32(digits[0u64..5u64], 5u32, 0u32)
+
+    // Differential sweep across every length 0..=130 for both kernels.
+    let buf: [u8; 130] = [0u8; 130]
+    let i: u64 = 0u64
+    while i < 130u64 {
+        buf[i] = ((i * 37u64 + 11u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+
+    let init_seeds: [u32; 3] = [0u32, 0x12345678u32, 0xFFFFFFFFu32]
+    let si: u64 = 0u64
+    while si < 3u64 {
+        let len: u32 = 0u32
+        while len <= 130u32 {
+            assert native_misc_crc32c_update(buf, len, init_seeds[si])
+                == crc32c_t_ref_crc32c(buf, len, init_seeds[si])
+            assert native_misc_murmur3_32(buf, len, init_seeds[si])
+                == crc32c_t_ref_murmur3_32(buf, len, init_seeds[si])
+            len += 1u32
+        }
+        si += 1u64
+    }
+
+    let fnv_seeds: [u64; 3] = [
+        0u64, 1u64, 0x9E3779B97F4A7C15u64,
+    ]
+    let fi: u64 = 0u64
+    while fi < 3u64 {
+        let len: u32 = 0u32
+        while len <= 130u32 {
+            assert native_misc_fnv1a_64_update(buf, len, fnv_seeds[fi])
+                == crc32c_t_ref_fnv1a64(buf, len, fnv_seeds[fi])
+            len += 1u32
+        }
+        fi += 1u64
+    }
+}
+
+// ============================================================================
+// 5. Zero heap allocation budget across all three kernels
+// ============================================================================
+
+test "crc32c_fnv kernels run with zero heap allocations" {
+    let digits: [u8] = "123456789"
+    let (c, f, m) = crc32c_t_zero_alloc_all(digits, 9u32)
+    assert c == 0xE3069283u32
+    assert f == 0x06D5573923C6CDFCu64
+    assert m == 0xB4FEF382u32
+
+    let empty: [u8] = []
+    let (c0, f0, m0) = crc32c_t_zero_alloc_all(empty, 0u32)
+    assert c0 == 0u32
+    assert f0 == 0xCBF29CE484222325u64
+    assert m0 == 0u32
+}

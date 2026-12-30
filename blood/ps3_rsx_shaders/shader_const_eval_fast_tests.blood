@@ -1,0 +1,650 @@
+namespace ps3_rsx_shaders
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for
+// shader_const_eval_fast.blood
+// ============================================================================
+
+@overflow(wrap)
+priv fn sc_test_vp_put(mut words: [u32], insn: u32, d0: u32, d1: u32, d2: u32, d3: u32) {
+    let base = insn.to_u64() * 4u64
+    words[base] = d0
+    words[base + 1u64] = d1
+    words[base + 2u64] = d2
+    words[base + 3u64] = d3
+}
+
+@overflow(wrap)
+priv fn sc_test_vp_vec(
+    mut words: [u32],
+    insn: u32,
+    vec_op: u32,
+    input_src: u32,
+    const_src: u32,
+    src0: u32,
+    src1: u32,
+    src2: u32,
+    dst_out: u32,
+    vec_mask: u32,
+    vec_result: bool,
+    is_end: bool,
+    index_const: bool,
+) {
+    let vr_bit: u32 = if vec_result { 1u32 << 30u32 } else { 0u32 }
+    let end_bit: u32 = if is_end { 1u32 } else { 0u32 }
+    let idx_bit: u32 = if index_const { 1u32 << 1u32 } else { 0u32 }
+    let d0 = (0x3Fu32 << 15u32) | vr_bit
+    let d1 = (src0 >> 9u32) |
+             ((input_src & 0xFu32) << 8u32) |
+             ((const_src & 0x3FFu32) << 12u32) |
+             ((vec_op & 0x1Fu32) << 22u32)
+    let d2 = (src2 >> 11u32) |
+             ((src1 & 0x1FFFFu32) << 6u32) |
+             ((src0 & 0x1FFu32) << 23u32)
+    let d3 = end_bit |
+             idx_bit |
+             ((dst_out & 0x1Fu32) << 2u32) |
+             (0x3Fu32 << 7u32) |
+             ((vec_mask & 0xFu32) << 13u32) |
+             ((src2 & 0x7FFu32) << 21u32)
+    sc_test_vp_put(mut words, insn, d0, d1, d2, d3)
+}
+
+@overflow(wrap)
+priv fn sc_test_vp_sca(
+    mut words: [u32],
+    insn: u32,
+    sca_op: u32,
+    input_src: u32,
+    const_src: u32,
+    src2: u32,
+    dst_out: u32,
+    sca_mask: u32,
+    is_end: bool,
+    index_const: bool,
+) {
+    let src0 = test_vp_src(VP_SRC_TEMP, 0u32, test_vp_swz_ident(), false)
+    let src1 = src0
+    let end_bit: u32 = if is_end { 1u32 } else { 0u32 }
+    let idx_bit: u32 = if index_const { 1u32 << 1u32 } else { 0u32 }
+    let d0 = 0x3Fu32 << 15u32
+    let d1 = (src0 >> 9u32) |
+             ((input_src & 0xFu32) << 8u32) |
+             ((const_src & 0x3FFu32) << 12u32) |
+             ((sca_op & 0x1Fu32) << 27u32)
+    let d2 = (src2 >> 11u32) |
+             ((src1 & 0x1FFFFu32) << 6u32) |
+             ((src0 & 0x1FFu32) << 23u32)
+    let d3 = end_bit |
+             idx_bit |
+             ((dst_out & 0x1Fu32) << 2u32) |
+             (0x3Fu32 << 7u32) |
+             ((sca_mask & 0xFu32) << 17u32) |
+             ((src2 & 0x7FFu32) << 21u32)
+    sc_test_vp_put(mut words, insn, d0, d1, d2, d3)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_test_zero_alloc_vp_scan(
+    words: [u32],
+    count: u32,
+    mut mask: [u32],
+    mut meta: [u32],
+) -> i32 {
+    native_rsx_vp_scan_used_consts(words, count, mut mask, mut meta)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_test_zero_alloc_fp_scan(
+    fp_be: [u8],
+    max_bytes: u32,
+    mut meta: [u32],
+) -> i32 {
+    native_rsx_fp_scan_tex_and_consts(fp_be, max_bytes, mut meta)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_test_zero_alloc_popcount(mask16: [u32]) -> u32 {
+    native_rsx_mask16_popcount(mask16)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_test_zero_alloc_range(mask16: [u32], mut out_lo_hi: [u32]) -> i32 {
+    native_rsx_mask16_range_bounds(mask16, mut out_lo_hi)
+}
+
+// ============================================================================
+// VP Scanner Tests
+// ============================================================================
+
+test "shader_const_eval_fast VP used consts inputs outputs" {
+    let swz = test_vp_swz_ident()
+    let s_in0 = test_vp_src(VP_SRC_INPUT, 0u32, swz, false)
+    let s_in1 = test_vp_src(VP_SRC_INPUT, 1u32, swz, false)
+    let s_in3 = test_vp_src(VP_SRC_INPUT, 3u32, swz, false)
+    let s_in5 = test_vp_src(VP_SRC_INPUT, 5u32, swz, false)
+    let s_c = test_vp_src(VP_SRC_CONST, 0u32, swz, false)
+    let s_t0 = test_vp_src(VP_SRC_TEMP, 0u32, swz, false)
+
+    let words: [u32; 20] = [0u32; 20]
+    // 0: DP4 o[0], v[0], c[0]
+    sc_test_vp_vec(mut words, 0u32, VP_VEC_DP4, 0u32, 0u32, s_in0, s_c, 0u32,
+        VP_OUT_HPOS, 0xFu32, true, false, false)
+    // 1: ADD o[1], v[1], c[17] (src0 + src2)
+    sc_test_vp_vec(mut words, 1u32, VP_VEC_ADD, 1u32, 17u32, s_in1, 0u32, s_c,
+        VP_OUT_COL0, 0xFu32, true, false, false)
+    // 2: MUL r[0], c[300], v[3] (no output export)
+    sc_test_vp_vec(mut words, 2u32, VP_VEC_MUL, 3u32, 300u32, s_c, s_in3, 0u32,
+        VP_NO_OUT_DST, 0xFu32, false, false, false)
+    // 3: DP3 o[7], r[0], c[511]
+    sc_test_vp_vec(mut words, 3u32, VP_VEC_DP3, 0u32, 511u32, s_t0, s_c, 0u32,
+        VP_OUT_TEX0, 0xFu32, true, false, false)
+    // 4: MOV o[2], c[515] -> effective slot 515 & 0x1FF = 3 ; END
+    sc_test_vp_vec(mut words, 4u32, VP_VEC_MOV, 2u32, 515u32, s_c, 0u32, 0u32,
+        VP_OUT_COL1, 0xFu32, true, true, false)
+
+    let mask: [u32; 16] = [0u32; 16]
+    let meta: [u32; 3] = [0u32; 3]
+    let rc = native_rsx_vp_scan_used_consts(words, 5u32, mut mask, mut meta)
+    assert rc == 0i32
+    assert mask[0] == 0x00020009u32 // slots 0, 3, 17
+    assert mask[9] == 0x00001000u32 // slot 300
+    assert mask[15] == 0x80000000u32 // slot 511
+    let w: u64 = 0u64
+    while w < 16u64 {
+        if w != 0u64 && w != 9u64 && w != 15u64 {
+            assert mask[w] == 0u32
+        }
+        w += 1u64
+    }
+    assert meta[0] == 0x0Bu32 // input attribs 0, 1, 3
+    assert meta[1] == 0x87u32 // outputs HPOS, COL0, COL1, TEX0
+    assert meta[2] == 0u32
+
+    // Unused source operands must not contribute (s_in5 never consumed).
+    assert (meta[0] & (1u32 << 5u32)) == 0u32
+}
+
+test "shader_const_eval_fast VP indexed const flag and ARL exclusion" {
+    let swz = test_vp_swz_ident()
+    let s_in0 = test_vp_src(VP_SRC_INPUT, 0u32, swz, false)
+    let s_c = test_vp_src(VP_SRC_CONST, 0u32, swz, false)
+
+    let words: [u32; 8] = [0u32; 8]
+    // 0: ARL a0.x, v[0] (vec_result set but ARL never exports an output)
+    sc_test_vp_vec(mut words, 0u32, VP_VEC_ARL, 0u32, 0u32, s_in0, 0u32, 0u32,
+        VP_OUT_HPOS, 0x8u32, true, false, false)
+    // 1: MOV o[0], c[1 + a0.x] ; END
+    sc_test_vp_vec(mut words, 1u32, VP_VEC_MOV, 0u32, 1u32, s_c, 0u32, 0u32,
+        VP_OUT_HPOS, 0xFu32, true, true, true)
+
+    let mask: [u32; 16] = [0u32; 16]
+    let meta: [u32; 3] = [0u32; 3]
+    let rc = native_rsx_vp_scan_used_consts(words, 2u32, mut mask, mut meta)
+    assert rc == 0i32
+    assert mask[0] == 0x2u32 // static base slot 1
+    let w: u64 = 1u64
+    while w < 16u64 {
+        assert mask[w] == 0u32
+        w += 1u64
+    }
+    assert meta[0] == 0x1u32 // input attrib 0
+    assert meta[1] == 0x1u32 // only HPOS (ARL excluded)
+    assert meta[2] == 1u32 // indexed constant used
+
+    // index_const bit set without a constant source must not flag indexed use.
+    let words2: [u32; 4] = [0u32; 4]
+    sc_test_vp_vec(mut words2, 0u32, VP_VEC_MOV, 4u32, 9u32, s_in0, 0u32, 0u32,
+        VP_OUT_COL0, 0xFu32, true, true, true)
+    let mask2: [u32; 16] = [0u32; 16]
+    let meta2: [u32; 3] = [0u32; 3]
+    assert native_rsx_vp_scan_used_consts(words2, 1u32, mut mask2, mut meta2) == 0i32
+    assert mask2[0] == 0u32
+    assert meta2[0] == (1u32 << 4u32)
+    assert meta2[1] == (1u32 << VP_OUT_COL0)
+    assert meta2[2] == 0u32
+}
+
+test "shader_const_eval_fast VP scalar flow and NOP masking" {
+    let swz = test_vp_swz_ident()
+    let s_c = test_vp_src(VP_SRC_CONST, 0u32, swz, false)
+    let words: [u32; 20] = [0u32; 20]
+
+    // 0: scalar LIT o[1], c[70]
+    sc_test_vp_sca(mut words, 0u32, VP_SCA_LIT, 0u32, 70u32, s_c,
+        VP_OUT_COL0, 0xFu32, false, false)
+    // 1: scalar flow BRI (sca_mask clear like real flow instructions)
+    sc_test_vp_sca(mut words, 1u32, VP_SCA_BRI, 0u32, 80u32, s_c,
+        VP_OUT_HPOS, 0u32, false, false)
+    // 2: vector NOP with write mask + const operand must be ignored
+    sc_test_vp_vec(mut words, 2u32, VP_VEC_NOP, 0u32, 90u32, s_c, 0u32, 0u32,
+        VP_OUT_COL1, 0xFu32, true, false, false)
+    // 3: scalar NOP with write mask + const operand must be ignored
+    sc_test_vp_sca(mut words, 3u32, VP_SCA_NOP, 0u32, 91u32, s_c,
+        VP_OUT_COL1, 0xFu32, false, false)
+    // 4: MOV o[7], c[32] ; END
+    sc_test_vp_vec(mut words, 4u32, VP_VEC_MOV, 0u32, 32u32, s_c, 0u32, 0u32,
+        VP_OUT_TEX0, 0xFu32, true, true, false)
+
+    let mask: [u32; 16] = [0u32; 16]
+    let meta: [u32; 3] = [0u32; 3]
+    assert native_rsx_vp_scan_used_consts(words, 5u32, mut mask, mut meta) == 0i32
+    assert mask[1] == 0x1u32 // slot 32
+    assert mask[2] == 0x40u32 // slot 70
+    let w: u64 = 0u64
+    while w < 16u64 {
+        if w != 1u64 && w != 2u64 {
+            assert mask[w] == 0u32
+        }
+        w += 1u64
+    }
+    assert meta[0] == 0u32
+    assert meta[1] == ((1u32 << VP_OUT_COL0) | (1u32 << VP_OUT_TEX0))
+    assert meta[2] == 0u32
+}
+
+test "shader_const_eval_fast VP unknown opcode and empty scan" {
+    let swz = test_vp_swz_ident()
+    let s_in0 = test_vp_src(VP_SRC_INPUT, 0u32, swz, false)
+    let words: [u32; 4] = [0u32; 4]
+    sc_test_vp_vec(mut words, 0u32, 0x1Fu32, 0u32, 0u32, s_in0, 0u32, 0u32,
+        VP_OUT_HPOS, 0xFu32, true, true, false)
+    let mask: [u32; 16] = [0u32; 16]
+    let meta: [u32; 3] = [0u32; 3]
+    assert native_rsx_vp_scan_used_consts(words, 1u32, mut mask, mut meta) == 0i32
+    assert meta[0] == 0xFFFFu32 // conservative unknown-opcode input mask
+    assert meta[1] == (1u32 << VP_OUT_HPOS)
+    assert meta[2] == 0u32
+    let w: u64 = 0u64
+    while w < 16u64 {
+        assert mask[w] == 0u32
+        w += 1u64
+    }
+
+    let empty_words: [u32; 0] = []
+    let mask2: [u32; 16] = [0xFFFFFFFFu32; 16]
+    let meta2: [u32; 3] = [0xFFFFFFFFu32; 3]
+    assert native_rsx_vp_scan_used_consts(empty_words, 0u32, mut mask2, mut meta2) == 0i32
+    let w2: u64 = 0u64
+    while w2 < 16u64 {
+        assert mask2[w2] == 0u32
+        w2 += 1u64
+    }
+    assert meta2[0] == 0u32 && meta2[1] == 0u32 && meta2[2] == 0u32
+}
+
+test "shader_const_eval_fast VP OOB rejection" {
+    let swz = test_vp_swz_ident()
+    let s_c = test_vp_src(VP_SRC_CONST, 0u32, swz, false)
+    let words: [u32; 4] = [0u32; 4]
+    sc_test_vp_vec(mut words, 0u32, VP_VEC_MOV, 0u32, 5u32, s_c, 0u32, 0u32,
+        VP_OUT_HPOS, 0xFu32, true, true, false)
+
+    // out_mask16 too small
+    let small_mask: [u32; 15] = [0xDEADBEEFu32; 15]
+    let meta: [u32; 3] = [0xCAFEBABEu32; 3]
+    assert native_rsx_vp_scan_used_consts(words, 1u32, mut small_mask, mut meta) == -1i32
+    assert meta[0] == 0xCAFEBABEu32 && meta[1] == 0xCAFEBABEu32 && meta[2] == 0xCAFEBABEu32
+
+    // out_meta too small
+    let mask: [u32; 16] = [0xDEADBEEFu32; 16]
+    let small_meta: [u32; 2] = [0xCAFEBABEu32; 2]
+    assert native_rsx_vp_scan_used_consts(words, 1u32, mut mask, mut small_meta) == -1i32
+    assert mask[0] == 0xDEADBEEFu32 && mask[15] == 0xDEADBEEFu32
+
+    // vp_words shorter than insn_count * 4
+    let short_words: [u32; 3] = [0u32; 3]
+    let mask2: [u32; 16] = [0xDEADBEEFu32; 16]
+    let meta2: [u32; 3] = [0xCAFEBABEu32; 3]
+    assert native_rsx_vp_scan_used_consts(short_words, 1u32, mut mask2, mut meta2) == -1i32
+    assert mask2[0] == 0xDEADBEEFu32 && meta2[0] == 0xCAFEBABEu32
+
+    let mask3: [u32; 16] = [0xDEADBEEFu32; 16]
+    let meta3: [u32; 3] = [0xCAFEBABEu32; 3]
+    assert native_rsx_vp_scan_used_consts(words, 2u32, mut mask3, mut meta3) == -1i32
+    assert native_rsx_vp_scan_used_consts(words, VP_MAX_INSTR + 1u32, mut mask3, mut meta3) == -1i32
+    assert mask3[0] == 0xDEADBEEFu32 && meta3[0] == 0xCAFEBABEu32
+}
+
+// ============================================================================
+// FP Scanner Tests
+// ============================================================================
+
+test "shader_const_eval_fast FP tex consts KIL depth scan" {
+    let fp: Vec<u8> = []
+    let id = test_fp_swz_ident()
+    let s_in = test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false)
+    let s_t2 = test_fp_src(FP_REG_TYPE_TEMP, 2u32, false, id, false)
+    let s_t3 = test_fp_src(FP_REG_TYPE_TEMP, 3u32, false, id, false)
+    let s_c = test_fp_src(FP_REG_TYPE_CONST, 0u32, false, id, false)
+
+    // 0: TEX unit 0
+    test_fp_push_instr(mut fp,
+        test_fp_w0(FP_OP_TEX, 1u32, false, 0xFu32, FP_INPUT_TC0, 0u32, false, false),
+        s_in, 0u32, 0u32)
+    // 1: TXP unit 2
+    test_fp_push_instr(mut fp,
+        test_fp_w0(FP_OP_TXP, 2u32, false, 0xFu32, FP_INPUT_TC0, 2u32, false, false),
+        s_in, 0u32, 0u32)
+    // 2: TXD unit 5
+    test_fp_push_instr(mut fp,
+        test_fp_w0(FP_OP_TXD, 3u32, false, 0xFu32, FP_INPUT_TC0, 5u32, false, false),
+        s_in, 0u32, 0u32)
+    // 3: TXL unit 15
+    test_fp_push_instr(mut fp,
+        test_fp_w0(FP_OP_TXL, 4u32, false, 0xFu32, FP_INPUT_TC0, 15u32, false, false),
+        s_in, 0u32, 0u32)
+    // 4: TXB unit 7
+    test_fp_push_instr(mut fp,
+        test_fp_w0(FP_OP_TXB, 5u32, false, 0xFu32, FP_INPUT_TC0, 7u32, false, false),
+        s_in, 0u32, 0u32)
+    // 5: MAD r[0], r[2], r[3], c[0] + inline constant #1
+    test_fp_push_instr(mut fp,
+        test_fp_w0(FP_OP_MAD, 0u32, false, 0xFu32, FP_INPUT_COL0, 0u32, false, false),
+        s_t2, s_t3, s_c)
+    test_fp_push_const(mut fp, 0.25f32, 0.5f32, 0.75f32, 1.0f32)
+    // 6: KIL
+    test_fp_push_instr(mut fp,
+        test_fp_w0(FP_OP_KIL, 0u32, false, 0xFu32, 0u32, 0u32, false, false) | FP_OUT_NONE,
+        0u32, 0u32, 0u32)
+    // 7: MOV r[1].z, c[0] + inline constant #2 (depth export register r1)
+    test_fp_push_instr(mut fp,
+        test_fp_w0(FP_OP_MOV, 1u32, false, 0x4u32, 0u32, 0u32, false, false),
+        s_c, 0u32, 0u32)
+    test_fp_push_const(mut fp, 0.5f32, 0.5f32, 0.5f32, 0.5f32)
+    // 8: NOP ; END
+    test_fp_push_instr(mut fp,
+        test_fp_w0(FP_OP_NOP, 0u32, false, 0u32, 0u32, 0u32, false, true),
+        0u32, 0u32, 0u32)
+
+    assert fp.len() == 176u64
+    let meta: [u32; 4] = [0u32; 4]
+    let rc = native_rsx_fp_scan_tex_and_consts(fp, fp.len().to_u32(), mut meta)
+    assert rc == 176i32
+    assert meta[0] == 0x80A5u32 // texture units 0, 2, 5, 7, 15
+    assert meta[1] == 2u32
+    assert meta[2] == 1u32 // KIL
+    assert meta[3] == 1u32 // depth out r1
+
+    let .Ok(prog) = fp_decode_program(fp, FP_CTRL_32BIT_EXPORTS | FP_CTRL_DEPTH_EXPORT) else {
+        assert false
+        return
+    }
+    assert prog.program_bytes == 176u32
+    assert prog.instrs.len() == 9u64
+    assert prog.constants.len() == 2u64
+    assert prog.tex_mask == meta[0]
+    assert prog.writes_r1 && prog.depth_out
+    assert meta[1] == prog.constants.len().to_u32()
+
+    // Trailing instructions after FP_END are ignored; max_bytes may be larger.
+    let fp_pad = fp.clone()
+    test_fp_push_instr(mut fp_pad,
+        test_fp_w0(FP_OP_TEX, 0u32, false, 0xFu32, FP_INPUT_TC0, 9u32, false, true),
+        s_in, 0u32, 0u32)
+    let meta_pad: [u32; 4] = [0u32; 4]
+    assert native_rsx_fp_scan_tex_and_consts(fp_pad, fp_pad.len().to_u32(), mut meta_pad) == 176i32
+    assert meta_pad[0] == meta[0] && meta_pad[1] == meta[1] &&
+           meta_pad[2] == meta[2] && meta_pad[3] == meta[3]
+
+    // Exact max_bytes at program end works; one byte short fails.
+    let meta_exact: [u32; 4] = [0u32; 4]
+    assert native_rsx_fp_scan_tex_and_consts(fp, 176u32, mut meta_exact) == 176i32
+    assert meta_exact[0] == meta[0]
+    let meta_short: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_rsx_fp_scan_tex_and_consts(fp, 175u32, mut meta_short) == -2i32
+    assert meta_short[0] == 0xDEADBEEFu32
+}
+
+test "shader_const_eval_fast FP depth out variants" {
+    let id = test_fp_swz_ident()
+    let s_in = test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false)
+    let s_r1 = test_fp_src(FP_REG_TYPE_TEMP, 1u32, false, id, false)
+
+    // Source read of r1 (non-half) marks writes_r1 in fp_decoder.blood.
+    let fp_src_r1: Vec<u8> = []
+    test_fp_push_instr(mut fp_src_r1,
+        test_fp_w0(FP_OP_MOV, 0u32, false, 0xFu32, 0u32, 0u32, false, true),
+        s_r1, 0u32, 0u32)
+    let m1: [u32; 4] = [0u32; 4]
+    assert native_rsx_fp_scan_tex_and_consts(fp_src_r1, 16u32, mut m1) == 16i32
+    assert m1[0] == 0u32 && m1[1] == 0u32 && m1[2] == 0u32 && m1[3] == 1u32
+    let .Ok(p1) = fp_decode_program(fp_src_r1, FP_CTRL_32BIT_EXPORTS) else {
+        assert false
+        return
+    }
+    assert p1.writes_r1 && !p1.depth_out
+
+    // Half export h0 must not count as depth output.
+    let fp_half: Vec<u8> = []
+    test_fp_push_instr(mut fp_half,
+        test_fp_w0(FP_OP_MOV, 0u32, true, 0xFu32, FP_INPUT_COL0, 0u32, false, true),
+        s_in, 0u32, 0u32)
+    let m2: [u32; 4] = [0u32; 4]
+    assert native_rsx_fp_scan_tex_and_consts(fp_half, 16u32, mut m2) == 16i32
+    assert m2[3] == 0u32
+
+    // out_none suppresses r1 depth export.
+    let fp_none: Vec<u8> = []
+    test_fp_push_instr(mut fp_none,
+        test_fp_w0(FP_OP_MOV, 1u32, false, 0xFu32, FP_INPUT_COL0, 0u32, false, true) | FP_OUT_NONE,
+        s_in, 0u32, 0u32)
+    let m3: [u32; 4] = [0u32; 4]
+    assert native_rsx_fp_scan_tex_and_consts(fp_none, 16u32, mut m3) == 16i32
+    assert m3[3] == 0u32
+    let .Ok(p3) = fp_decode_program(fp_none, FP_CTRL_32BIT_EXPORTS) else {
+        assert false
+        return
+    }
+    assert !p3.writes_r1
+
+    // Half destination with dst_idx 1 must not count as r1 depth output.
+    let fp_dst_half: Vec<u8> = []
+    test_fp_push_instr(mut fp_dst_half,
+        test_fp_w0(FP_OP_MOV, 1u32, true, 0xFu32, FP_INPUT_COL0, 0u32, false, true),
+        s_in, 0u32, 0u32)
+    let m4: [u32; 4] = [0u32; 4]
+    assert native_rsx_fp_scan_tex_and_consts(fp_dst_half, 16u32, mut m4) == 16i32
+    assert m4[3] == 0u32
+
+    // KIL with dst_idx 1 is excluded from writes_r1 and sets uses_kil.
+    let fp_kil: Vec<u8> = []
+    test_fp_push_instr(mut fp_kil,
+        test_fp_w0(FP_OP_KIL, 1u32, false, 0xFu32, 0u32, 0u32, false, true),
+        0u32, 0u32, 0u32)
+    let m5: [u32; 4] = [0u32; 4]
+    assert native_rsx_fp_scan_tex_and_consts(fp_kil, 16u32, mut m5) == 16i32
+    assert m5[2] == 1u32 && m5[3] == 0u32
+}
+
+test "shader_const_eval_fast FP branch forces conservative tex mask" {
+    let fp: Vec<u8> = []
+    let id = test_fp_swz_ident()
+    let s_in = test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false)
+
+    // 0: TEX unit 3
+    test_fp_push_instr(mut fp,
+        test_fp_w0(FP_OP_TEX, 0u32, false, 0xFu32, FP_INPUT_TC0, 3u32, false, false),
+        s_in, 0u32, 0u32)
+    // 1: IFE branch
+    let w0_ife = test_fp_w0(FP_BR_IFE, 0u32, false, 0u32, 0u32, 0u32, false, false)
+    test_fp_push_instr(mut fp, w0_ife, 0u32, FP_BRANCH | 12u32, 16u32)
+    // 2: TXP unit 7
+    test_fp_push_instr(mut fp,
+        test_fp_w0(FP_OP_TXP, 0u32, false, 0xFu32, FP_INPUT_TC0, 7u32, false, false),
+        s_in, 0u32, 0u32)
+    // 3: NOP ; END
+    test_fp_push_instr(mut fp,
+        test_fp_w0(FP_OP_NOP, 0u32, false, 0u32, 0u32, 0u32, false, true),
+        0u32, 0u32, 0u32)
+
+    let meta: [u32; 4] = [0u32; 4]
+    assert native_rsx_fp_scan_tex_and_consts(fp, fp.len().to_u32(), mut meta) == 64i32
+    assert meta[0] == 0xFFFFu32
+    assert meta[1] == 0u32
+    assert meta[2] == 0u32
+    assert meta[3] == 0u32
+    let .Ok(prog) = fp_decode_program(fp, 0u32) else {
+        assert false
+        return
+    }
+    assert prog.tex_mask == 0xFFFFu32
+    assert prog.program_bytes == 64u32
+}
+
+test "shader_const_eval_fast FP OOB and malformed rejection" {
+    let id = test_fp_swz_ident()
+    let fp = test_fp_tex_r0_tc0(2u32)
+    assert fp.len() == 16u64
+
+    // out_meta too small
+    let small_meta: [u32; 3] = [0xDEADBEEFu32; 3]
+    assert native_rsx_fp_scan_tex_and_consts(fp, 16u32, mut small_meta) == -1i32
+    assert small_meta[0] == 0xDEADBEEFu32
+
+    // max_bytes beyond provided slice
+    let meta: [u32; 4] = [0xCAFEBABEu32; 4]
+    assert native_rsx_fp_scan_tex_and_consts(fp, 17u32, mut meta) == -1i32
+    assert meta[0] == 0xCAFEBABEu32
+
+    // max_bytes too small / no END
+    assert native_rsx_fp_scan_tex_and_consts(fp, 0u32, mut meta) == -2i32
+    assert native_rsx_fp_scan_tex_and_consts(fp, 15u32, mut meta) == -2i32
+    assert meta[0] == 0xCAFEBABEu32
+
+    // Unterminated instruction stream
+    let fp_unterminated: Vec<u8> = []
+    test_fp_push_instr(mut fp_unterminated,
+        test_fp_w0(FP_OP_MOV, 0u32, false, 0xFu32, FP_INPUT_COL0, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false), 0u32, 0u32)
+    let m_un: [u32; 4] = [0xCAFEBABEu32; 4]
+    assert native_rsx_fp_scan_tex_and_consts(fp_unterminated, 16u32, mut m_un) == -2i32
+    assert m_un[0] == 0xCAFEBABEu32
+
+    // Inline constant block missing/truncated
+    let fp_trunc_const: Vec<u8> = []
+    test_fp_push_instr(mut fp_trunc_const,
+        test_fp_w0(FP_OP_MAD, 0u32, false, 0xFu32, 0u32, 0u32, false, true),
+        test_fp_src(FP_REG_TYPE_CONST, 0u32, false, id, false), 0u32, 0u32)
+    let m_tr: [u32; 4] = [0xCAFEBABEu32; 4]
+    assert native_rsx_fp_scan_tex_and_consts(fp_trunc_const, 16u32, mut m_tr) == -2i32
+    assert m_tr[0] == 0xCAFEBABEu32
+
+    // Truncated inline constant in the middle of the byte limit
+    let fp_two: Vec<u8> = []
+    test_fp_push_instr(mut fp_two,
+        test_fp_w0(FP_OP_MAD, 0u32, false, 0xFu32, 0u32, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_CONST, 0u32, false, id, false), 0u32, 0u32)
+    test_fp_push_const(mut fp_two, 1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    test_fp_push_instr(mut fp_two,
+        test_fp_w0(FP_OP_NOP, 0u32, false, 0u32, 0u32, 0u32, false, true),
+        0u32, 0u32, 0u32)
+    let m_tr2: [u32; 4] = [0xCAFEBABEu32; 4]
+    assert native_rsx_fp_scan_tex_and_consts(fp_two, 24u32, mut m_tr2) == -2i32
+    assert m_tr2[0] == 0xCAFEBABEu32
+}
+
+// ============================================================================
+// 512-bit Mask Popcount & Range Bounds Tests
+// ============================================================================
+
+test "shader_const_eval_fast mask16 popcount" {
+    let empty: [u32; 16] = [0u32; 16]
+    assert native_rsx_mask16_popcount(empty) == 0u32
+
+    let all: [u32; 16] = [0xFFFFFFFFu32; 16]
+    assert native_rsx_mask16_popcount(all) == 512u32
+
+    let sparse: [u32; 16] = [0u32; 16]
+    sparse[0] = 1u32
+    sparse[9] = 1u32 << 12u32
+    sparse[15] = 0x80000000u32
+    assert native_rsx_mask16_popcount(sparse) == 3u32
+
+    let pattern: [u32; 16] = [0xAAAAAAAAu32; 16]
+    assert native_rsx_mask16_popcount(pattern) == 256u32
+
+    // Short slices count only available words; extra words past 16 are ignored.
+    let short: [u32; 4] = [0xFFFFFFFFu32; 4]
+    assert native_rsx_mask16_popcount(short) == 128u32
+    let extra: [u32; 20] = [0xFFFFFFFFu32; 20]
+    assert native_rsx_mask16_popcount(extra) == 512u32
+}
+
+test "shader_const_eval_fast mask16 range bounds" {
+    let empty: [u32; 16] = [0u32; 16]
+    let lh: [u32; 2] = [0xDEADBEEFu32, 0xCAFEBABEu32]
+    assert native_rsx_mask16_range_bounds(empty, mut lh) == 0i32
+    assert lh[0] == 0u32 && lh[1] == 0u32
+
+    let single0: [u32; 16] = [0u32; 16]
+    single0[0] = 1u32
+    assert native_rsx_mask16_range_bounds(single0, mut lh) == 1i32
+    assert lh[0] == 0u32 && lh[1] == 0u32
+
+    let single511: [u32; 16] = [0u32; 16]
+    single511[15] = 0x80000000u32
+    assert native_rsx_mask16_range_bounds(single511, mut lh) == 1i32
+    assert lh[0] == 511u32 && lh[1] == 511u32
+
+    let mixed: [u32; 16] = [0u32; 16]
+    mixed[0] = (1u32 << 5u32) | 0x80000000u32 // slots 5, 31
+    mixed[1] = 1u32 // slot 32
+    mixed[3] = 1u32 << 4u32 // slot 100
+    mixed[9] = 1u32 << 12u32 // slot 300
+    mixed[15] = 0x80000000u32 // slot 511
+    assert native_rsx_mask16_range_bounds(mixed, mut lh) == 1i32
+    assert lh[0] == 5u32 && lh[1] == 511u32
+
+    let mid: [u32; 16] = [0u32; 16]
+    mid[7] = (1u32 << 3u32) | (1u32 << 20u32) // slots 227, 244
+    assert native_rsx_mask16_range_bounds(mid, mut lh) == 1i32
+    assert lh[0] == 227u32 && lh[1] == 244u32
+
+    // Extra words past the 512-bit mask are ignored.
+    let extra: [u32; 18] = [0u32; 18]
+    extra[2] = 1u32 << 1u32 // slot 65
+    extra[16] = 0xFFFFFFFFu32
+    extra[17] = 0xFFFFFFFFu32
+    assert native_rsx_mask16_range_bounds(extra, mut lh) == 1i32
+    assert lh[0] == 65u32 && lh[1] == 65u32
+
+    // OOB rejection: outputs untouched on error.
+    let sentinel: [u32; 2] = [0xDEADBEEFu32, 0xCAFEBABEu32]
+    let short_mask: [u32; 15] = [0xFFFFFFFFu32; 15]
+    assert native_rsx_mask16_range_bounds(short_mask, mut sentinel) == -1i32
+    assert sentinel[0] == 0xDEADBEEFu32 && sentinel[1] == 0xCAFEBABEu32
+    let short_out: [u32; 1] = [0xDEADBEEFu32]
+    assert native_rsx_mask16_range_bounds(empty, mut short_out) == -1i32
+    assert short_out[0] == 0xDEADBEEFu32
+}
+
+// ============================================================================
+// Zero-Allocation Budget Checks
+// ============================================================================
+
+test "shader_const_eval_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let swz = test_vp_swz_ident()
+    let s_c = test_vp_src(VP_SRC_CONST, 0u32, swz, false)
+    let words: [u32; 4] = [0u32; 4]
+    sc_test_vp_vec(mut words, 0u32, VP_VEC_MOV, 0u32, 5u32, s_c, 0u32, 0u32,
+        VP_OUT_HPOS, 0xFu32, true, true, false)
+    let mask: [u32; 16] = [0u32; 16]
+    let meta: [u32; 3] = [0u32; 3]
+    assert sc_test_zero_alloc_vp_scan(words, 1u32, mut mask, mut meta) == 0i32
+    assert mask[0] == (1u32 << 5u32)
+    assert meta[0] == 0u32
+    assert meta[1] == (1u32 << VP_OUT_HPOS)
+    assert meta[2] == 0u32
+
+    let fp = test_fp_tex_r0_tc0(2u32)
+    let fp_meta: [u32; 4] = [0u32; 4]
+    assert sc_test_zero_alloc_fp_scan(fp, fp.len().to_u32(), mut fp_meta) == 16i32
+    assert fp_meta[0] == (1u32 << 2u32)
+    assert fp_meta[1] == 0u32 && fp_meta[2] == 0u32 && fp_meta[3] == 0u32
+
+    assert sc_test_zero_alloc_popcount(mask) == 1u32
+    let range_out: [u32; 2] = [0u32; 2]
+    assert sc_test_zero_alloc_range(mask, mut range_out) == 1i32
+    assert range_out[0] == 5u32 && range_out[1] == 5u32
+}

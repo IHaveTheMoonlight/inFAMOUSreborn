@@ -1,0 +1,345 @@
+namespace ps3_rsx_shaders
+
+// ============================================================================
+// Fast RSX Shader Constant / Texture Static-Analysis Kernels
+//
+// Portable pure-Blood kernels over raw NV40 VP/FP microcode:
+//   - VP used-constant 512-bit slot mask + input/output attribute masks
+//   - FP sampled texture unit mask, inline constant count, KIL / depth flags
+//   - 512-bit constant mask popcount and tight [min_slot, max_slot] bounds
+//
+// All kernels are hardware-agnostic (portable std.bytes/std.u32 helpers only),
+// branch-minimized, and perform zero heap allocation.
+// ============================================================================
+
+priv const SHADER_CONST_EVAL_MASK_WORDS: u64 = 16u64
+priv const SHADER_CONST_EVAL_ERR_ARG: i32 = -1i32
+priv const SHADER_CONST_EVAL_ERR_TRUNC: i32 = -2i32
+
+// ----------------------------------------------------------------------------
+// Scan `insn_count` 4-word (16-byte) RSX vertex program instructions.
+//
+// Bitfields match vp_decoder.blood:
+//   vec_op     = (d1 >> 22) & 0x1F
+//   sca_op     = (d1 >> 27) & 0x1F
+//   input_src  = (d1 >> 8)  & 0xF
+//   const_src  = (d1 >> 12) & 0x3FF   (decoder raw field)
+//   index_const= (d3 >> 1)  & 1
+//   src*_type  = (d2 >> 23) & 3, (d2 >> 6) & 3, (d3 >> 21) & 3
+//
+// The constant bank has 512 slots and every emitter indexes with
+// `const_src & 511`, so the effective used slot is `(d1 >> 12) & 0x1FF`.
+//
+// Outputs:
+//   out_mask16[0..16] : 512-bit used-constant-slot mask (static base slots;
+//                       callers must treat out_meta[2] != 0 as all 512 slots
+//                       potentially live because a0.x dynamically indexes them)
+//   out_meta[0]       : input attribute mask (0xFFFF if an unknown opcode was
+//                       encountered, matching vp_scan_meta_fast)
+//   out_meta[1]       : output register mask (bits 0..15)
+//   out_meta[2]       : uses_indexed_const (0/1)
+//
+// Returns 0 on success, -1 on invalid/OOB arguments (nothing is written).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_vp_scan_used_consts(
+    vp_words: [u32],
+    insn_count: u32,
+    mut out_mask16: [u32],
+    mut out_meta: [u32],
+) -> i32 {
+    if out_mask16.len() < SHADER_CONST_EVAL_MASK_WORDS ||
+       out_meta.len() < 3u64 ||
+       insn_count > VP_MAX_INSTR ||
+       insn_count.to_u64() * 4u64 > vp_words.len() {
+        return SHADER_CONST_EVAL_ERR_ARG
+    }
+
+    let wi: u64 = 0u64
+    while wi < SHADER_CONST_EVAL_MASK_WORDS {
+        out_mask16[wi] = 0u32
+        wi += 1u64
+    }
+
+    let input_mask: u32 = 0u32
+    let output_mask: u32 = 0u32
+    let uses_indexed: u32 = 0u32
+    let input_exact = true
+
+    let i: u32 = 0u32
+    while i < insn_count {
+        let base = i.to_u64() * 4u64
+        let d0 = vp_words[base]
+        let d1 = vp_words[base + 1u64]
+        let d2 = vp_words[base + 2u64]
+        let d3 = vp_words[base + 3u64]
+
+        let vec_op = (d1 >> 22u32) & 0x1Fu32
+        let sca_op = (d1 >> 27u32) & 0x1Fu32
+        let input_src = (d1 >> 8u32) & 0xFu32
+        let const_slot = (d1 >> 12u32) & 0x1FFu32
+        let index_const = ((d3 >> 1u32) & 1u32) != 0u32
+        let dst_out = (d3 >> 2u32) & 0x1Fu32
+        let vec_result = ((d0 >> 30u32) & 1u32) != 0u32
+        let vec_writes = ((d3 >> 13u32) & 0xFu32) != 0u32
+        let sca_writes = ((d3 >> 17u32) & 0xFu32) != 0u32
+
+        let use_mask: u32 = 0u32
+        if vec_writes && vec_op != VP_VEC_NOP {
+            let (u, ok) = vp_vec_source_use(vec_op)
+            use_mask |= u
+            if !ok { input_exact = false }
+            if vec_op != VP_VEC_ARL && vec_result && dst_out != VP_NO_OUT_DST {
+                output_mask |= 1u32 << (dst_out & 15u32)
+            }
+        }
+        if sca_writes && sca_op != VP_SCA_NOP {
+            let (u, ok) = vp_sca_source_use(sca_op)
+            use_mask |= u
+            if !ok { input_exact = false }
+            if !vp_is_flow(sca_op) && !vec_result && dst_out != VP_NO_OUT_DST {
+                output_mask |= 1u32 << (dst_out & 15u32)
+            }
+        }
+
+        let src0_type = (d2 >> 23u32) & 3u32
+        let src1_type = (d2 >> 6u32) & 3u32
+        let src2_type = (d3 >> 21u32) & 3u32
+        let used_const = false
+        let mask_word = (const_slot >> 5u32).to_u64()
+        let mask_bit = 1u32 << (const_slot & 31u32)
+
+        if (use_mask & 1u32) != 0u32 {
+            if src0_type == VP_SRC_INPUT { input_mask |= 1u32 << input_src }
+            if src0_type == VP_SRC_CONST {
+                out_mask16[mask_word] = out_mask16[mask_word] | mask_bit
+                used_const = true
+            }
+        }
+        if (use_mask & 2u32) != 0u32 {
+            if src1_type == VP_SRC_INPUT { input_mask |= 1u32 << input_src }
+            if src1_type == VP_SRC_CONST {
+                out_mask16[mask_word] = out_mask16[mask_word] | mask_bit
+                used_const = true
+            }
+        }
+        if (use_mask & 4u32) != 0u32 {
+            if src2_type == VP_SRC_INPUT { input_mask |= 1u32 << input_src }
+            if src2_type == VP_SRC_CONST {
+                out_mask16[mask_word] = out_mask16[mask_word] | mask_bit
+                used_const = true
+            }
+        }
+        if used_const && index_const {
+            uses_indexed = 1u32
+        }
+        i += 1u32
+    }
+
+    if !input_exact {
+        input_mask = 0xFFFFu32
+    }
+    out_meta[0] = input_mask
+    out_meta[1] = output_mask
+    out_meta[2] = uses_indexed
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// Scan big-endian RSX fragment program microcode up to the FP_END bit.
+//
+// Uses the exact fp_decoder.blood host-word convention:
+//   host_word = swap16(load_u32_be(fp_be, off))   (fp_read_word)
+//   opcode    = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT
+//   branch    = (w2 & FP_BRANCH) != 0
+//   tex_unit  = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT
+//   END       = (w0 & FP_END) != 0
+// An instruction with any CONST-typed source is followed by one 16-byte inline
+// constant block (fp_has_const_word / fp_decode_program).
+//
+// Outputs:
+//   out_meta[0] = tex_unit_mask (16-bit sampled texture mask; 0xFFFF when a
+//                 branch is present, matching fp_decode_program/fp_scan_meta_fast)
+//   out_meta[1] = embedded_const_count (inline constant slots consumed)
+//   out_meta[2] = uses_kil (0/1)
+//   out_meta[3] = uses_depth_out (0/1, matches fp_decode_program writes_r1)
+//
+// Returns the exact program byte length on success, -1 for invalid arguments
+// (out_meta < 4 words or max_bytes > fp_be.len()), or -2 for a truncated /
+// unterminated program (including a truncated inline constant). Nothing is
+// written to out_meta on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_fp_scan_tex_and_consts(
+    fp_be: [u8],
+    max_bytes: u32,
+    mut out_meta: [u32],
+) -> i32 {
+    if out_meta.len() < 4u64 {
+        return SHADER_CONST_EVAL_ERR_ARG
+    }
+    let limit = max_bytes.to_u64()
+    if limit > fp_be.len() {
+        return SHADER_CONST_EVAL_ERR_ARG
+    }
+
+    let tex_mask: u32 = 0u32
+    let const_count: u32 = 0u32
+    let uses_kil: u32 = 0u32
+    let uses_depth: u32 = 0u32
+    let has_branch = false
+    let ended = false
+    let off: u64 = 0u64
+
+    while off + 16u64 <= limit {
+        let w0 = fp_read_word(fp_be, off)
+        let w1 = fp_read_word(fp_be, off + 4u64)
+        let w2 = fp_read_word(fp_be, off + 8u64)
+        let w3 = fp_read_word(fp_be, off + 12u64)
+        off += 16u64
+
+        let opcode = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT
+        let is_branch = (w2 & FP_BRANCH) != 0u32
+
+        if fp_has_const_word(w1, w2, w3) {
+            if const_count >= FP_MAX_INLINE_CONSTANTS || off + 16u64 > limit {
+                return SHADER_CONST_EVAL_ERR_TRUNC
+            }
+            const_count += 1u32
+            off += 16u64
+        }
+
+        if is_branch {
+            has_branch = true
+        } else {
+            if fp_is_tex_op(opcode) {
+                let tex_unit = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT
+                tex_mask |= 1u32 << (tex_unit & 15u32)
+            }
+            if opcode == FP_OP_KIL {
+                uses_kil = 1u32
+            }
+
+            let dst_idx = (w0 & FP_OUT_REG_MASK) >> FP_OUT_REG_SHIFT
+            let dst_half = (w0 & FP_OUT_HALF) != 0u32
+            let out_none = (w0 & FP_OUT_NONE) != 0u32
+            if !out_none &&
+               opcode != FP_OP_NOP &&
+               opcode != FP_OP_KIL &&
+               opcode != FP_OP_FENCT &&
+               opcode != FP_OP_FENCB &&
+               !dst_half &&
+               dst_idx == 1u32 {
+                uses_depth = 1u32
+            }
+            if ((w1 & FP_REG_TYPE_MASK) == FP_REG_TYPE_TEMP) &&
+               (((w1 & FP_SRC_REG_MASK) >> FP_SRC_REG_SHIFT) == 1u32) &&
+               ((w1 & FP_SRC_HALF) == 0u32) {
+                uses_depth = 1u32
+            }
+            if ((w2 & FP_REG_TYPE_MASK) == FP_REG_TYPE_TEMP) &&
+               (((w2 & FP_SRC_REG_MASK) >> FP_SRC_REG_SHIFT) == 1u32) &&
+               ((w2 & FP_SRC_HALF) == 0u32) {
+                uses_depth = 1u32
+            }
+            if ((w3 & FP_REG_TYPE_MASK) == FP_REG_TYPE_TEMP) &&
+               (((w3 & FP_SRC_REG_MASK) >> FP_SRC_REG_SHIFT) == 1u32) &&
+               ((w3 & FP_SRC_HALF) == 0u32) {
+                uses_depth = 1u32
+            }
+        }
+
+        if (w0 & FP_END) != 0u32 {
+            ended = true
+            break
+        }
+    }
+
+    if !ended || off > 0x7FFFFFFFu64 {
+        return SHADER_CONST_EVAL_ERR_TRUNC
+    }
+    if has_branch {
+        tex_mask = 0xFFFFu32
+    }
+    out_meta[0] = tex_mask
+    out_meta[1] = const_count
+    out_meta[2] = uses_kil
+    out_meta[3] = uses_depth
+    off.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Popcount across a 512-bit (16 x u32) constant slot mask.
+// Counts set bits in the first min(mask16.len(), 16) words; extra words are
+// ignored and short slices are handled safely.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_mask16_popcount(mask16: [u32]) -> u32 {
+    let n = if mask16.len() < SHADER_CONST_EVAL_MASK_WORDS {
+        mask16.len()
+    } else {
+        SHADER_CONST_EVAL_MASK_WORDS
+    }
+    let total: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        total += std.u32.popcount(mask16[i])
+        i += 1u64
+    }
+    total
+}
+
+// ----------------------------------------------------------------------------
+// Find inclusive [min_slot, max_slot] of set bits in a 512-bit constant mask.
+//
+// Returns 1 and writes out_lo_hi[0] = min_slot, out_lo_hi[1] = max_slot when
+// at least one bit is set; returns 0 and writes [0, 0] when empty; returns -1
+// on invalid/OOB arguments (mask16 < 16 words or out_lo_hi < 2 words) without
+// writing outputs.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_mask16_range_bounds(
+    mask16: [u32],
+    mut out_lo_hi: [u32],
+) -> i32 {
+    if mask16.len() < SHADER_CONST_EVAL_MASK_WORDS || out_lo_hi.len() < 2u64 {
+        return SHADER_CONST_EVAL_ERR_ARG
+    }
+
+    let found = false
+    let lo: u32 = 0u32
+    let hi: u32 = 0u32
+    let i: u64 = 0u64
+    while i < SHADER_CONST_EVAL_MASK_WORDS {
+        let bits = mask16[i]
+        if bits != 0u32 {
+            let base = i.to_u32() << 5u32
+            if !found {
+                lo = base + std.u32.trailing_zeros(bits)
+                hi = base + (31u32 - std.u32.leading_zeros(bits))
+                found = true
+            } else {
+                let word_hi = base + (31u32 - std.u32.leading_zeros(bits))
+                if word_hi > hi { hi = word_hi }
+            }
+        }
+        i += 1u64
+    }
+
+    if !found {
+        out_lo_hi[0] = 0u32
+        out_lo_hi[1] = 0u32
+        return 0i32
+    }
+    out_lo_hi[0] = lo
+    out_lo_hi[1] = hi
+    1i32
+}

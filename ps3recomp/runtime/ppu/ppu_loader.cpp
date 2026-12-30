@@ -4830,7 +4830,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
     static int s_sc_u1_fast = -1;
     if (__builtin_expect(s_sc_u1_fast > 0 && ctx->gpr[11] == 141ULL &&
                          ctx->gpr[3] >= 1ULL && ctx->gpr[3] <= 10ULL, 0)) {
-        _mm_pause();
+        _mm_pause(); _mm_pause(); _mm_pause(); _mm_pause();
         ctx->gpr[3] = 0;
         return;
     }
@@ -4848,7 +4848,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
         s_sc_u1_fast = ((!e || *e != '0') && !has_diag && ps3_spurs_kick_us() < 0) ? 1 : 0;
         if (s_sc_u1_fast && ctx->gpr[11] == 141ULL &&
             ctx->gpr[3] >= 1ULL && ctx->gpr[3] <= 10ULL) {
-            _mm_pause();
+            _mm_pause(); _mm_pause(); _mm_pause(); _mm_pause();
             ctx->gpr[3] = 0;
             return;
         }

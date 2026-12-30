@@ -1,0 +1,292 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX draw-batch coalescing & state-key kernels
+//
+// Hardware-agnostic (portable scalar / std.bytes, zero allocation) kernels:
+//   - Coalesce big-endian NV4097_DRAW_INDEX_ARRAY bursts into contiguous
+//     {first, count} index runs to cut GPU draw-call count on every backend.
+//   - Pack rasterizer/depth/alpha/blend state into a compact 32-bit key.
+//   - Scan per-draw 64-bit PSO/texture keys for state-transition boundaries.
+//   - Emit 5-word DrawIndexedIndirect records shared by D3D12
+//     ExecuteIndirect and Vulkan vkCmdDrawIndexedIndirect.
+// ============================================================================
+
+// NV4097_DRAW_INDEX_ARRAY word layout:
+//   bits  0..23 : first index
+//   bits 24..31 : index count - 1 (so each word spans 1..256 indices)
+pub const RSX_DRAW_INDEX_FIRST_MASK: u32 = 0x00FFFFFFu32
+pub const RSX_DRAW_INDEX_COUNT_MAX: u32 = 256u32
+
+// Coalesced run layout in [u32]: two words per run.
+pub const RSX_DRAW_RUN_WORDS: u32 = 2u32
+
+// DrawIndexedIndirect record layout in [u32]: five words per draw.
+pub const RSX_INDIRECT_ARGS_WORDS: u32 = 5u32
+
+// Packed rasterizer/depth/blend state key layout (bits 0..18):
+//   bit  0      : cull enable (normalized to 0/1)
+//   bits 1..4   : cull face (low 4 bits of the RSX_CULL_* enum)
+//   bit  5      : front face (0 = CW, 1 = CCW)
+//   bits 6..8   : polygon mode (low 3 bits)
+//   bit  9      : depth test enable (normalized to 0/1)
+//   bit  10     : depth write enable (normalized to 0/1)
+//   bits 11..13 : depth compare func (low 3 bits of the RSX_CMP_* enum)
+//   bit  14     : alpha test enable (normalized to 0/1)
+//   bits 15..17 : alpha compare func (low 3 bits of the RSX_CMP_* enum)
+//   bit  18     : blend enable (normalized to 0/1)
+pub const RSX_RASTER_KEY_CULL_EN_SHIFT: u32 = 0u32
+pub const RSX_RASTER_KEY_CULL_FACE_SHIFT: u32 = 1u32
+pub const RSX_RASTER_KEY_CULL_FACE_MASK: u32 = 0xFu32
+pub const RSX_RASTER_KEY_FRONT_FACE_SHIFT: u32 = 5u32
+pub const RSX_RASTER_KEY_POLY_MODE_SHIFT: u32 = 6u32
+pub const RSX_RASTER_KEY_POLY_MODE_MASK: u32 = 0x7u32
+pub const RSX_RASTER_KEY_DEPTH_TEST_SHIFT: u32 = 9u32
+pub const RSX_RASTER_KEY_DEPTH_WRITE_SHIFT: u32 = 10u32
+pub const RSX_RASTER_KEY_DEPTH_FUNC_SHIFT: u32 = 11u32
+pub const RSX_RASTER_KEY_DEPTH_FUNC_MASK: u32 = 0x7u32
+pub const RSX_RASTER_KEY_ALPHA_TEST_SHIFT: u32 = 14u32
+pub const RSX_RASTER_KEY_ALPHA_FUNC_SHIFT: u32 = 15u32
+pub const RSX_RASTER_KEY_ALPHA_FUNC_MASK: u32 = 0x7u32
+pub const RSX_RASTER_KEY_BLEND_EN_SHIFT: u32 = 18u32
+pub const RSX_RASTER_KEY_BITS: u32 = 19u32
+
+// Normalize any nonzero enable value to bit 0 without branching.
+@inline(always)
+@overflow(wrap)
+priv fn rsx_bool_bit(value: u32) -> u32 {
+    (value | (0u32 - value)) >> 31u32
+}
+
+// ----------------------------------------------------------------------------
+// Coalesce a burst of big-endian NV4097_DRAW_INDEX_ARRAY words.
+//
+// Each input word decodes as:
+//   first = w & 0x00FFFFFF
+//   count = (w >> 24) + 1
+// Adjacent words whose ranges touch exactly (prev_first + prev_count ==
+// next_first) merge into one run. Emits {first, count} pairs into out_runs.
+//
+// Both source and destination bounds are validated before any write. Returns
+// the number of coalesced runs, or -1 on OOB/capacity failure (out_runs is
+// left untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_coalesce_draw_index_runs(
+    words_be: [u8],
+    word_count: u32,
+    mut out_runs: [u32],
+    max_runs: u32,
+) -> i32 {
+    let count = word_count.to_u64()
+    if count * 4u64 > words_be.len() {
+        return -1i32
+    }
+    let out_words = out_runs.len()
+    let out_cap = out_words / RSX_DRAW_RUN_WORDS.to_u64()
+    let max_cap = max_runs.to_u64()
+    let capacity = if out_cap < max_cap { out_cap } else { max_cap }
+    if count == 0u64 {
+        return 0i32
+    }
+    if capacity == 0u64 {
+        return -1i32
+    }
+
+    // Pass 1: count coalesced runs so capacity is checked before writing.
+    let run_count: u64 = 1u64
+    let w0 = std.bytes.load_u32_be(words_be, 0u64)
+    let prev_first = w0 & RSX_DRAW_INDEX_FIRST_MASK
+    let prev_count = (w0 >> 24u32) + 1u32
+    let i: u64 = 1u64
+    while i < count {
+        let w = std.bytes.load_u32_be(words_be, i * 4u64)
+        let first = w & RSX_DRAW_INDEX_FIRST_MASK
+        let index_count = (w >> 24u32) + 1u32
+        if prev_first + prev_count == first {
+            prev_count = prev_count + index_count
+        } else {
+            run_count = run_count + 1u64
+            prev_first = first
+            prev_count = index_count
+        }
+        i = i + 1u64
+    }
+    if run_count > capacity || run_count > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+
+    // Pass 2: emit the validated coalesced runs.
+    let out_idx: u64 = 0u64
+    let f0 = std.bytes.load_u32_be(words_be, 0u64)
+    let cur_first = f0 & RSX_DRAW_INDEX_FIRST_MASK
+    let cur_count = (f0 >> 24u32) + 1u32
+    let j: u64 = 1u64
+    while j < count {
+        let w = std.bytes.load_u32_be(words_be, j * 4u64)
+        let next_first = w & RSX_DRAW_INDEX_FIRST_MASK
+        let next_count = (w >> 24u32) + 1u32
+        if cur_first + cur_count == next_first {
+            cur_count = cur_count + next_count
+        } else {
+            out_runs[out_idx] = cur_first
+            out_runs[out_idx + 1u64] = cur_count
+            out_idx = out_idx + RSX_DRAW_RUN_WORDS.to_u64()
+            cur_first = next_first
+            cur_count = next_count
+        }
+        j = j + 1u64
+    }
+    out_runs[out_idx] = cur_first
+    out_runs[out_idx + 1u64] = cur_count
+    run_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Pack rasterizer/depth/alpha/blend state into a branchless 32-bit key.
+//
+// Enable fields accept any value and normalize to 0/1. Enum fields are
+// folded to their low distinguishing bits (see layout above), so the key is
+// stable across backends and requires no lookup tables.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pack_cull_raster_key(
+    cull_en: u32,
+    cull_face: u32,
+    front_face: u32,
+    poly_mode: u32,
+    depth_test: u32,
+    depth_write: u32,
+    depth_func: u32,
+    alpha_test: u32,
+    alpha_func: u32,
+    blend_en: u32,
+) -> u32 {
+    let cull_en_b = rsx_bool_bit(cull_en) << RSX_RASTER_KEY_CULL_EN_SHIFT
+    let cull_face_b = (cull_face & RSX_RASTER_KEY_CULL_FACE_MASK) << RSX_RASTER_KEY_CULL_FACE_SHIFT
+    let front_face_b = (front_face & 1u32) << RSX_RASTER_KEY_FRONT_FACE_SHIFT
+    let poly_mode_b = (poly_mode & RSX_RASTER_KEY_POLY_MODE_MASK) << RSX_RASTER_KEY_POLY_MODE_SHIFT
+    let depth_test_b = rsx_bool_bit(depth_test) << RSX_RASTER_KEY_DEPTH_TEST_SHIFT
+    let depth_write_b = rsx_bool_bit(depth_write) << RSX_RASTER_KEY_DEPTH_WRITE_SHIFT
+    let depth_func_b = (depth_func & RSX_RASTER_KEY_DEPTH_FUNC_MASK) << RSX_RASTER_KEY_DEPTH_FUNC_SHIFT
+    let alpha_test_b = rsx_bool_bit(alpha_test) << RSX_RASTER_KEY_ALPHA_TEST_SHIFT
+    let alpha_func_b = (alpha_func & RSX_RASTER_KEY_ALPHA_FUNC_MASK) << RSX_RASTER_KEY_ALPHA_FUNC_SHIFT
+    let blend_en_b = rsx_bool_bit(blend_en) << RSX_RASTER_KEY_BLEND_EN_SHIFT
+    cull_en_b
+        | cull_face_b
+        | front_face_b
+        | poly_mode_b
+        | depth_test_b
+        | depth_write_b
+        | depth_func_b
+        | alpha_test_b
+        | alpha_func_b
+        | blend_en_b
+}
+
+// ----------------------------------------------------------------------------
+// Scan per-draw 64-bit state keys and emit transition boundary indices.
+//
+// For i in 1..count, emits i whenever keys[i] != keys[i - 1]. Index 0 is
+// never a boundary. Returns the transition count, or -1 when count exceeds
+// keys or transitions exceed out_boundaries/max_out (out is untouched on
+// error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_diff_state_keys_u64(
+    keys: [u64],
+    count: u32,
+    mut out_boundaries: [u32],
+    max_out: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > keys.len() {
+        return -1i32
+    }
+    let out_len = out_boundaries.len()
+    let max_cap = max_out.to_u64()
+    let capacity = if out_len < max_cap { out_len } else { max_cap }
+    if n <= 1u64 {
+        return 0i32
+    }
+
+    // Pass 1: count transitions so output bounds are validated first.
+    let transitions: u64 = 0u64
+    let i: u64 = 1u64
+    while i < n {
+        if keys[i] != keys[i - 1u64] {
+            transitions = transitions + 1u64
+        }
+        i = i + 1u64
+    }
+    if transitions > capacity || transitions > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+
+    // Pass 2: emit the validated boundary indices.
+    let out_idx: u64 = 0u64
+    let j: u64 = 1u64
+    while j < n {
+        if keys[j] != keys[j - 1u64] {
+            out_boundaries[out_idx] = j.to_u32()
+            out_idx = out_idx + 1u64
+        }
+        j = j + 1u64
+    }
+    transitions.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Convert coalesced {first, count} runs into 5-word DrawIndexedIndirect
+// records:
+//   {index_count, instance_count = 1, first_index, base_vertex, first_instance = 0}
+// The layout is shared by D3D12 ExecuteIndirect and Vulkan
+// vkCmdDrawIndexedIndirect.
+//
+// Returns the number of records written (run_count), or -1 on OOB (out_args
+// is untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_compute_draw_indirect_args(
+    runs: [u32],
+    run_count: u32,
+    base_vertex: i32,
+    mut out_args: [u32],
+) -> i32 {
+    let n = run_count.to_u64()
+    let run_words = RSX_DRAW_RUN_WORDS.to_u64()
+    let record_words = RSX_INDIRECT_ARGS_WORDS.to_u64()
+    if n * run_words > runs.len() {
+        return -1i32
+    }
+    if n * record_words > out_args.len() {
+        return -1i32
+    }
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+
+    let base_bits = base_vertex.to_u32()
+    let i: u64 = 0u64
+    while i < n {
+        let in_idx = i * run_words
+        let out_idx = i * record_words
+        let first = runs[in_idx]
+        let index_count = runs[in_idx + 1u64]
+        out_args[out_idx] = index_count
+        out_args[out_idx + 1u64] = 1u32
+        out_args[out_idx + 2u64] = first
+        out_args[out_idx + 3u64] = base_bits
+        out_args[out_idx + 4u64] = 0u32
+        i = i + 1u64
+    }
+    run_count.to_i32()
+}

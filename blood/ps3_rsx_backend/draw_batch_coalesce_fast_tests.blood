@@ -1,0 +1,675 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for
+// draw_batch_coalesce_fast.blood
+// ============================================================================
+
+@overflow(wrap)
+priv fn dbc_test_pack_word(first: u32, count: u32) -> u32 {
+    (first & 0x00FFFFFFu32) | (((count - 1u32) & 0xFFu32) << 24u32)
+}
+
+@overflow(wrap)
+priv fn dbc_test_put_word(mut buf: [u8], word_index: u64, word: u32) {
+    std.bytes.store_u32_be_slice(mut buf, word_index * 4u64, word)
+}
+
+@overflow(wrap)
+priv fn dbc_test_field(key: u32, shift: u32, mask: u32) -> u32 {
+    (key >> shift) & mask
+}
+
+priv fn dbc_test_all_u32_eq(buf: [u32], expected: u32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != expected { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dbc_zero_alloc_coalesce(
+    words_be: [u8],
+    word_count: u32,
+    mut out_runs: [u32],
+    max_runs: u32,
+) -> i32 {
+    native_rsx_coalesce_draw_index_runs(words_be, word_count, mut out_runs, max_runs)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dbc_zero_alloc_pack(
+    cull_en: u32,
+    cull_face: u32,
+    front_face: u32,
+    poly_mode: u32,
+    depth_test: u32,
+    depth_write: u32,
+    depth_func: u32,
+    alpha_test: u32,
+    alpha_func: u32,
+    blend_en: u32,
+) -> u32 {
+    native_rsx_pack_cull_raster_key(
+        cull_en,
+        cull_face,
+        front_face,
+        poly_mode,
+        depth_test,
+        depth_write,
+        depth_func,
+        alpha_test,
+        alpha_func,
+        blend_en,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dbc_zero_alloc_diff(
+    keys: [u64],
+    count: u32,
+    mut out_boundaries: [u32],
+    max_out: u32,
+) -> i32 {
+    native_rsx_diff_state_keys_u64(keys, count, mut out_boundaries, max_out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dbc_zero_alloc_indirect(
+    runs: [u32],
+    run_count: u32,
+    base_vertex: i32,
+    mut out_args: [u32],
+) -> i32 {
+    native_rsx_compute_draw_indirect_args(runs, run_count, base_vertex, mut out_args)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: NV4097_DRAW_INDEX_ARRAY run coalescing
+// ----------------------------------------------------------------------------
+
+test "draw_batch coalesce contiguous index runs" {
+    let src: [u8; 32] = [0u8; 32]
+    dbc_test_put_word(mut src, 0u64, dbc_test_pack_word(10u32, 4u32))
+    dbc_test_put_word(mut src, 1u64, dbc_test_pack_word(14u32, 3u32))
+    dbc_test_put_word(mut src, 2u64, dbc_test_pack_word(17u32, 1u32))
+    dbc_test_put_word(mut src, 3u64, dbc_test_pack_word(100u32, 256u32))
+
+    let out: [u32; 8] = [0xDEADBEEFu32; 8]
+    let n = native_rsx_coalesce_draw_index_runs(src, 4u32, mut out, 4u32)
+    assert n == 2i32
+    assert out[0] == 10u32
+    assert out[1] == 8u32
+    assert out[2] == 100u32
+    assert out[3] == 256u32
+    assert out[4] == 0xDEADBEEFu32
+    assert out[5] == 0xDEADBEEFu32
+    assert out[6] == 0xDEADBEEFu32
+    assert out[7] == 0xDEADBEEFu32
+
+    // A single word yields a single run with the raw 24-bit first index.
+    let out1: [u32; 2] = [0u32; 2]
+    let n1 = native_rsx_coalesce_draw_index_runs(src, 1u32, mut out1, 1u32)
+    assert n1 == 1i32
+    assert out1[0] == 10u32
+    assert out1[1] == 4u32
+
+    // Zero-based run and maximum per-word count (256) decode correctly.
+    let zero_src: [u8; 4] = [0u8; 4]
+    dbc_test_put_word(mut zero_src, 0u64, dbc_test_pack_word(0u32, 256u32))
+    let out_zero: [u32; 2] = [0u32; 2]
+    let nz = native_rsx_coalesce_draw_index_runs(zero_src, 1u32, mut out_zero, 1u32)
+    assert nz == 1i32
+    assert out_zero[0] == 0u32
+    assert out_zero[1] == 256u32
+}
+
+test "draw_batch coalesce disjoint, mixed and overflowing index runs" {
+    // Disjoint run, then three contiguous words, then another disjoint run.
+    let src: [u8; 32] = [0u8; 32]
+    dbc_test_put_word(mut src, 0u64, dbc_test_pack_word(0u32, 3u32))
+    dbc_test_put_word(mut src, 1u64, dbc_test_pack_word(5u32, 2u32))
+    dbc_test_put_word(mut src, 2u64, dbc_test_pack_word(7u32, 1u32))
+    dbc_test_put_word(mut src, 3u64, dbc_test_pack_word(8u32, 4u32))
+    dbc_test_put_word(mut src, 4u64, dbc_test_pack_word(100u32, 1u32))
+
+    let out: [u32; 8] = [0u32; 8]
+    let n = native_rsx_coalesce_draw_index_runs(src, 5u32, mut out, 4u32)
+    assert n == 3i32
+    assert out[0] == 0u32
+    assert out[1] == 3u32
+    assert out[2] == 5u32
+    assert out[3] == 7u32
+    assert out[4] == 100u32
+    assert out[5] == 1u32
+    assert out[6] == 0u32
+    assert out[7] == 0u32
+
+    // Coalesced counts accumulate past the 8-bit per-word field width.
+    let wide: [u8; 12] = [0u8; 12]
+    dbc_test_put_word(mut wide, 0u64, dbc_test_pack_word(0u32, 256u32))
+    dbc_test_put_word(mut wide, 1u64, dbc_test_pack_word(256u32, 256u32))
+    dbc_test_put_word(mut wide, 2u64, dbc_test_pack_word(512u32, 200u32))
+    let out_wide: [u32; 2] = [0u32; 2]
+    let nw = native_rsx_coalesce_draw_index_runs(wide, 3u32, mut out_wide, 1u32)
+    assert nw == 1i32
+    assert out_wide[0] == 0u32
+    assert out_wide[1] == 712u32
+
+    // A run ending at 0x1000000 must not wrap into a contiguous run at 0.
+    let edge: [u8; 8] = [0u8; 8]
+    dbc_test_put_word(mut edge, 0u64, dbc_test_pack_word(0xFFFFF0u32, 16u32))
+    dbc_test_put_word(mut edge, 1u64, dbc_test_pack_word(0x000000u32, 4u32))
+    let out_edge: [u32; 4] = [0u32; 4]
+    let ne = native_rsx_coalesce_draw_index_runs(edge, 2u32, mut out_edge, 2u32)
+    assert ne == 2i32
+    assert out_edge[0] == 0xFFFFF0u32
+    assert out_edge[1] == 16u32
+    assert out_edge[2] == 0u32
+    assert out_edge[3] == 4u32
+
+    // Maximum first index (0xFFFFFF) with maximum count stays intact.
+    let top: [u8; 4] = [0u8; 4]
+    dbc_test_put_word(mut top, 0u64, dbc_test_pack_word(0xFFFFFFu32, 256u32))
+    let out_top: [u32; 2] = [0u32; 2]
+    let nt = native_rsx_coalesce_draw_index_runs(top, 1u32, mut out_top, 1u32)
+    assert nt == 1i32
+    assert out_top[0] == 0xFFFFFFu32
+    assert out_top[1] == 256u32
+
+    // 0xFFFFFE + 256 crosses 24 bits and must not coalesce with first = 0.
+    let top2: [u8; 8] = [0u8; 8]
+    dbc_test_put_word(mut top2, 0u64, dbc_test_pack_word(0xFFFFFEu32, 256u32))
+    dbc_test_put_word(mut top2, 1u64, dbc_test_pack_word(0x000000u32, 1u32))
+    let out_top2: [u32; 4] = [0u32; 4]
+    let nt2 = native_rsx_coalesce_draw_index_runs(top2, 2u32, mut out_top2, 2u32)
+    assert nt2 == 2i32
+    assert out_top2[0] == 0xFFFFFEu32
+    assert out_top2[1] == 256u32
+    assert out_top2[2] == 0u32
+    assert out_top2[3] == 1u32
+}
+
+test "draw_batch coalesce zero input and OOB safety" {
+    let src: [u8; 12] = [0u8; 12]
+    dbc_test_put_word(mut src, 0u64, dbc_test_pack_word(0u32, 2u32))
+    dbc_test_put_word(mut src, 1u64, dbc_test_pack_word(2u32, 2u32))
+    dbc_test_put_word(mut src, 2u64, dbc_test_pack_word(10u32, 2u32))
+
+    // Zero words is a no-op even with zero output capacity.
+    let out0: [u32; 2] = [0x5A5A5A5Au32; 2]
+    assert native_rsx_coalesce_draw_index_runs(src, 0u32, mut out0, 0u32) == 0i32
+    assert dbc_test_all_u32_eq(out0, 0x5A5A5A5Au32)
+
+    // Input slice too short: nothing written.
+    let out: [u32; 8] = [0xA5A5A5A5u32; 8]
+    assert native_rsx_coalesce_draw_index_runs(src, 4u32, mut out, 4u32) == -1i32
+    assert dbc_test_all_u32_eq(out, 0xA5A5A5A5u32)
+
+    // Trailing partial word does not count as a full word.
+    let src7: [u8; 7] = [0u8; 7]
+    dbc_test_put_word(mut src7, 0u64, dbc_test_pack_word(3u32, 2u32))
+    let out7: [u32; 2] = [0u32; 2]
+    assert native_rsx_coalesce_draw_index_runs(src7, 2u32, mut out7, 1u32) == -1i32
+    assert out7[0] == 0u32
+    assert out7[1] == 0u32
+    assert native_rsx_coalesce_draw_index_runs(src7, 1u32, mut out7, 1u32) == 1i32
+    assert out7[0] == 3u32
+    assert out7[1] == 2u32
+
+    // Output capacity is limited by slice length (two u32 per run); an odd
+    // trailing word is not enough to hold a third run.
+    let src3: [u8; 12] = [0u8; 12]
+    dbc_test_put_word(mut src3, 0u64, dbc_test_pack_word(0u32, 2u32))
+    dbc_test_put_word(mut src3, 1u64, dbc_test_pack_word(5u32, 2u32))
+    dbc_test_put_word(mut src3, 2u64, dbc_test_pack_word(10u32, 2u32))
+    let out_short: [u32; 5] = [0x11111111u32; 5]
+    assert native_rsx_coalesce_draw_index_runs(src3, 3u32, mut out_short, 4u32) == -1i32
+    assert dbc_test_all_u32_eq(out_short, 0x11111111u32)
+
+    // max_runs caps output even when the slice is large enough.
+    let out_cap: [u32; 8] = [0x22222222u32; 8]
+    assert native_rsx_coalesce_draw_index_runs(src, 3u32, mut out_cap, 1u32) == -1i32
+    assert dbc_test_all_u32_eq(out_cap, 0x22222222u32)
+    assert native_rsx_coalesce_draw_index_runs(src, 3u32, mut out_cap, 0u32) == -1i32
+    assert dbc_test_all_u32_eq(out_cap, 0x22222222u32)
+
+    // Exact capacity succeeds: 2 runs need 4 u32 words.
+    let out_exact: [u32; 4] = [0u32; 4]
+    assert native_rsx_coalesce_draw_index_runs(src, 3u32, mut out_exact, 2u32) == 2i32
+    assert out_exact[0] == 0u32
+    assert out_exact[1] == 4u32
+    assert out_exact[2] == 10u32
+    assert out_exact[3] == 2u32
+
+    // Huge word_count values fail without overflowing the byte-count check.
+    let out_big: [u32; 2] = [0x33333333u32; 2]
+    assert native_rsx_coalesce_draw_index_runs(src, 0xFFFFFFFFu32, mut out_big, 0xFFFFFFFFu32) == -1i32
+    assert native_rsx_coalesce_draw_index_runs(src, 0x40000000u32, mut out_big, 0xFFFFFFFFu32) == -1i32
+    assert dbc_test_all_u32_eq(out_big, 0x33333333u32)
+
+    // max_runs larger than slice capacity is clamped to the slice.
+    let out_clamp: [u32; 2] = [0u32; 2]
+    assert native_rsx_coalesce_draw_index_runs(src, 1u32, mut out_clamp, 0xFFFFFFFFu32) == 1i32
+    assert out_clamp[0] == 0u32
+    assert out_clamp[1] == 2u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: branchless rasterizer/depth/blend state key packer
+// ----------------------------------------------------------------------------
+
+test "draw_batch pack_cull_raster_key round-trip and field independence" {
+    let key = native_rsx_pack_cull_raster_key(
+        1u32,
+        RSX_CULL_BACK,
+        RSX_FRONT_CCW,
+        2u32,
+        1u32,
+        0u32,
+        RSX_CMP_GEQUAL,
+        1u32,
+        RSX_CMP_LESS,
+        1u32,
+    )
+    assert dbc_test_field(key, RSX_RASTER_KEY_CULL_EN_SHIFT, 1u32) == 1u32
+    assert dbc_test_field(key, RSX_RASTER_KEY_CULL_FACE_SHIFT, RSX_RASTER_KEY_CULL_FACE_MASK) == (RSX_CULL_BACK & 0xFu32)
+    assert dbc_test_field(key, RSX_RASTER_KEY_FRONT_FACE_SHIFT, 1u32) == 1u32
+    assert dbc_test_field(key, RSX_RASTER_KEY_POLY_MODE_SHIFT, RSX_RASTER_KEY_POLY_MODE_MASK) == 2u32
+    assert dbc_test_field(key, RSX_RASTER_KEY_DEPTH_TEST_SHIFT, 1u32) == 1u32
+    assert dbc_test_field(key, RSX_RASTER_KEY_DEPTH_WRITE_SHIFT, 1u32) == 0u32
+    assert dbc_test_field(key, RSX_RASTER_KEY_DEPTH_FUNC_SHIFT, RSX_RASTER_KEY_DEPTH_FUNC_MASK) == (RSX_CMP_GEQUAL & 7u32)
+    assert dbc_test_field(key, RSX_RASTER_KEY_ALPHA_TEST_SHIFT, 1u32) == 1u32
+    assert dbc_test_field(key, RSX_RASTER_KEY_ALPHA_FUNC_SHIFT, RSX_RASTER_KEY_ALPHA_FUNC_MASK) == (RSX_CMP_LESS & 7u32)
+    assert dbc_test_field(key, RSX_RASTER_KEY_BLEND_EN_SHIFT, 1u32) == 1u32
+    assert (key >> RSX_RASTER_KEY_BITS) == 0u32
+
+    let expected = 1u32
+        | ((RSX_CULL_BACK & RSX_RASTER_KEY_CULL_FACE_MASK) << RSX_RASTER_KEY_CULL_FACE_SHIFT)
+        | (1u32 << RSX_RASTER_KEY_FRONT_FACE_SHIFT)
+        | (2u32 << RSX_RASTER_KEY_POLY_MODE_SHIFT)
+        | (1u32 << RSX_RASTER_KEY_DEPTH_TEST_SHIFT)
+        | ((RSX_CMP_GEQUAL & RSX_RASTER_KEY_DEPTH_FUNC_MASK) << RSX_RASTER_KEY_DEPTH_FUNC_SHIFT)
+        | (1u32 << RSX_RASTER_KEY_ALPHA_TEST_SHIFT)
+        | ((RSX_CMP_LESS & RSX_RASTER_KEY_ALPHA_FUNC_MASK) << RSX_RASTER_KEY_ALPHA_FUNC_SHIFT)
+        | (1u32 << RSX_RASTER_KEY_BLEND_EN_SHIFT)
+    assert key == expected
+
+    // Every compare function round-trips through both function fields.
+    let cmps: [u32; 8] = [
+        RSX_CMP_NEVER,
+        RSX_CMP_LESS,
+        RSX_CMP_EQUAL,
+        RSX_CMP_LEQUAL,
+        RSX_CMP_GREATER,
+        RSX_CMP_NOTEQUAL,
+        RSX_CMP_GEQUAL,
+        RSX_CMP_ALWAYS,
+    ]
+    let c: u64 = 0u64
+    while c < 8u64 {
+        let f = cmps[c]
+        let kd = native_rsx_pack_cull_raster_key(0u32, 0u32, 0u32, 0u32, 0u32, 0u32, f, 0u32, 0u32, 0u32)
+        assert dbc_test_field(kd, RSX_RASTER_KEY_DEPTH_FUNC_SHIFT, RSX_RASTER_KEY_DEPTH_FUNC_MASK) == (f & 7u32)
+        let ka = native_rsx_pack_cull_raster_key(0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, f, 0u32)
+        assert dbc_test_field(ka, RSX_RASTER_KEY_ALPHA_FUNC_SHIFT, RSX_RASTER_KEY_ALPHA_FUNC_MASK) == (f & 7u32)
+        c = c + 1u64
+    }
+
+    // Cull face, front face and polygon mode round-trip through their fields.
+    let cull_faces: [u32; 3] = [RSX_CULL_FRONT, RSX_CULL_BACK, RSX_CULL_FRONT_AND_BACK]
+    let cf: u64 = 0u64
+    while cf < 3u64 {
+        let v = cull_faces[cf]
+        let k = native_rsx_pack_cull_raster_key(0u32, v, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        assert dbc_test_field(k, RSX_RASTER_KEY_CULL_FACE_SHIFT, RSX_RASTER_KEY_CULL_FACE_MASK) == (v & RSX_RASTER_KEY_CULL_FACE_MASK)
+        cf = cf + 1u64
+    }
+    let front_faces: [u32; 2] = [RSX_FRONT_CW, RSX_FRONT_CCW]
+    let ff: u64 = 0u64
+    while ff < 2u64 {
+        let v = front_faces[ff]
+        let k = native_rsx_pack_cull_raster_key(0u32, 0u32, v, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        assert dbc_test_field(k, RSX_RASTER_KEY_FRONT_FACE_SHIFT, 1u32) == (v & 1u32)
+        ff = ff + 1u64
+    }
+    let poly_modes: [u32; 6] = [0u32, 1u32, 2u32, 0x1B00u32, 0x1B01u32, 0x1B02u32]
+    let pm: u64 = 0u64
+    while pm < 6u64 {
+        let v = poly_modes[pm]
+        let k = native_rsx_pack_cull_raster_key(0u32, 0u32, 0u32, v, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        assert dbc_test_field(k, RSX_RASTER_KEY_POLY_MODE_SHIFT, RSX_RASTER_KEY_POLY_MODE_MASK) == (v & 7u32)
+        pm = pm + 1u64
+    }
+
+    // Enable fields normalize any nonzero value to bit 1 and zero to bit 0.
+    let enables: [u32; 5] = [0u32, 1u32, 2u32, 0x80000000u32, 0xFFFFFFFFu32]
+    let e: u64 = 0u64
+    while e < 5u64 {
+        let v = enables[e]
+        let b = if v == 0u32 { 0u32 } else { 1u32 }
+        let k = native_rsx_pack_cull_raster_key(v, 0u32, 0u32, 0u32, v, v, 0u32, v, 0u32, v)
+        let eb = b
+            | (b << RSX_RASTER_KEY_DEPTH_TEST_SHIFT)
+            | (b << RSX_RASTER_KEY_DEPTH_WRITE_SHIFT)
+            | (b << RSX_RASTER_KEY_ALPHA_TEST_SHIFT)
+            | (b << RSX_RASTER_KEY_BLEND_EN_SHIFT)
+        assert k == eb
+        e = e + 1u64
+    }
+
+    // All 64 combinations of the six single-bit fields produce exact keys.
+    let mask: u32 = 0u32
+    while mask < 64u32 {
+        let ce = mask & 1u32
+        let ff_b = (mask >> 1u32) & 1u32
+        let dt = (mask >> 2u32) & 1u32
+        let dw = (mask >> 3u32) & 1u32
+        let at = (mask >> 4u32) & 1u32
+        let be = (mask >> 5u32) & 1u32
+        let k = native_rsx_pack_cull_raster_key(ce, 0u32, ff_b, 0u32, dt, dw, 0u32, at, 0u32, be)
+        let want = ce
+            | (ff_b << RSX_RASTER_KEY_FRONT_FACE_SHIFT)
+            | (dt << RSX_RASTER_KEY_DEPTH_TEST_SHIFT)
+            | (dw << RSX_RASTER_KEY_DEPTH_WRITE_SHIFT)
+            | (at << RSX_RASTER_KEY_ALPHA_TEST_SHIFT)
+            | (be << RSX_RASTER_KEY_BLEND_EN_SHIFT)
+        assert k == want
+        mask = mask + 1u32
+    }
+
+    // Single-field keys match their exact packed bit positions.
+    assert native_rsx_pack_cull_raster_key(1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32) == 1u32
+    assert native_rsx_pack_cull_raster_key(0u32, RSX_CULL_BACK, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32) == (5u32 << 1u32)
+    assert native_rsx_pack_cull_raster_key(0u32, 0u32, RSX_FRONT_CCW, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32) == (1u32 << 5u32)
+    assert native_rsx_pack_cull_raster_key(0u32, 0u32, 0u32, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32) == (2u32 << 6u32)
+    assert native_rsx_pack_cull_raster_key(0u32, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32) == (1u32 << 9u32)
+    assert native_rsx_pack_cull_raster_key(0u32, 0u32, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32, 0u32) == (1u32 << 10u32)
+    assert native_rsx_pack_cull_raster_key(0u32, 0u32, 0u32, 0u32, 0u32, 0u32, RSX_CMP_GEQUAL, 0u32, 0u32, 0u32) == (6u32 << 11u32)
+    assert native_rsx_pack_cull_raster_key(0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32) == (1u32 << 14u32)
+    assert native_rsx_pack_cull_raster_key(0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, RSX_CMP_LESS, 0u32) == (1u32 << 15u32)
+    assert native_rsx_pack_cull_raster_key(0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 1u32) == (1u32 << 18u32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: per-draw u64 state-key boundary scan
+// ----------------------------------------------------------------------------
+
+test "draw_batch diff_state_keys_u64 boundaries (0, 1, same, all-different, mixed)" {
+    let empty: [u64; 0] = []
+    let out0: [u32; 4] = [0xAAAAAAAAu32; 4]
+    assert native_rsx_diff_state_keys_u64(empty, 0u32, mut out0, 4u32) == 0i32
+    assert dbc_test_all_u32_eq(out0, 0xAAAAAAAAu32)
+
+    let one: [u64; 1] = [0x123456789ABCDEF0u64]
+    assert native_rsx_diff_state_keys_u64(one, 1u32, mut out0, 4u32) == 0i32
+    assert dbc_test_all_u32_eq(out0, 0xAAAAAAAAu32)
+
+    let same: [u64; 5] = [7u64, 7u64, 7u64, 7u64, 7u64]
+    let out_same: [u32; 4] = [0xBBBBBBBBu32; 4]
+    assert native_rsx_diff_state_keys_u64(same, 5u32, mut out_same, 4u32) == 0i32
+    assert dbc_test_all_u32_eq(out_same, 0xBBBBBBBBu32)
+
+    let diff: [u64; 4] = [10u64, 20u64, 30u64, 40u64]
+    let out_diff: [u32; 4] = [0u32; 4]
+    assert native_rsx_diff_state_keys_u64(diff, 4u32, mut out_diff, 4u32) == 3i32
+    assert out_diff[0] == 1u32
+    assert out_diff[1] == 2u32
+    assert out_diff[2] == 3u32
+    assert out_diff[3] == 0u32
+
+    let mixed: [u64; 9] = [
+        0x100u64, 0x100u64, 0x200u64, 0x200u64, 0x200u64,
+        0x300u64, 0x100u64, 0x100u64, 0x400u64,
+    ]
+    let out_mixed: [u32; 6] = [0u32; 6]
+    assert native_rsx_diff_state_keys_u64(mixed, 9u32, mut out_mixed, 5u32) == 4i32
+    assert out_mixed[0] == 2u32
+    assert out_mixed[1] == 5u32
+    assert out_mixed[2] == 6u32
+    assert out_mixed[3] == 8u32
+    assert out_mixed[4] == 0u32
+    assert out_mixed[5] == 0u32
+
+    // Differences in either the high or low 32-bit half count as transitions.
+    let split: [u64; 4] = [
+        0x0000000100000000u64,
+        0x0000000100000000u64,
+        0x0000000200000000u64,
+        0x0000000200000001u64,
+    ]
+    let out_split: [u32; 4] = [0u32; 4]
+    assert native_rsx_diff_state_keys_u64(split, 4u32, mut out_split, 4u32) == 2i32
+    assert out_split[0] == 2u32
+    assert out_split[1] == 3u32
+    assert out_split[2] == 0u32
+    assert out_split[3] == 0u32
+
+    // count limits scanning to a prefix of the keys slice.
+    let prefix: [u64; 5] = [1u64, 1u64, 2u64, 2u64, 3u64]
+    let out_p2: [u32; 4] = [0xCCCCCCCCu32; 4]
+    assert native_rsx_diff_state_keys_u64(prefix, 2u32, mut out_p2, 4u32) == 0i32
+    assert dbc_test_all_u32_eq(out_p2, 0xCCCCCCCCu32)
+    let out_p3: [u32; 4] = [0xCCCCCCCCu32; 4]
+    assert native_rsx_diff_state_keys_u64(prefix, 3u32, mut out_p3, 4u32) == 1i32
+    assert out_p3[0] == 2u32
+    assert out_p3[1] == 0xCCCCCCCCu32
+    let out_p5: [u32; 4] = [0xCCCCCCCCu32; 4]
+    assert native_rsx_diff_state_keys_u64(prefix, 5u32, mut out_p5, 4u32) == 2i32
+    assert out_p5[0] == 2u32
+    assert out_p5[1] == 4u32
+    assert out_p5[2] == 0xCCCCCCCCu32
+    assert out_p5[3] == 0xCCCCCCCCu32
+}
+
+test "draw_batch diff_state_keys_u64 OOB safety" {
+    let keys: [u64; 5] = [1u64, 2u64, 3u64, 4u64, 5u64]
+    let out: [u32; 4] = [0x5A5A5A5Au32; 4]
+
+    // count exceeds keys length: nothing written.
+    assert native_rsx_diff_state_keys_u64(keys, 6u32, mut out, 4u32) == -1i32
+    assert dbc_test_all_u32_eq(out, 0x5A5A5A5Au32)
+    assert native_rsx_diff_state_keys_u64(keys, 0xFFFFFFFFu32, mut out, 4u32) == -1i32
+    assert dbc_test_all_u32_eq(out, 0x5A5A5A5Au32)
+
+    // Output slice too small for all 4 transitions: nothing written.
+    let out3: [u32; 3] = [0x6B6B6B6Bu32; 3]
+    assert native_rsx_diff_state_keys_u64(keys, 5u32, mut out3, 4u32) == -1i32
+    assert dbc_test_all_u32_eq(out3, 0x6B6B6B6Bu32)
+
+    // max_out caps transitions even when the output slice is large.
+    let out8: [u32; 8] = [0x7C7C7C7Cu32; 8]
+    assert native_rsx_diff_state_keys_u64(keys, 5u32, mut out8, 3u32) == -1i32
+    assert dbc_test_all_u32_eq(out8, 0x7C7C7C7Cu32)
+    assert native_rsx_diff_state_keys_u64(keys, 5u32, mut out8, 0u32) == -1i32
+    assert dbc_test_all_u32_eq(out8, 0x7C7C7C7Cu32)
+
+    // No transitions succeeds even with zero output capacity.
+    let same: [u64; 5] = [9u64; 5]
+    assert native_rsx_diff_state_keys_u64(same, 5u32, mut out8, 0u32) == 0i32
+    let out_empty: [u32; 0] = []
+    assert native_rsx_diff_state_keys_u64(same, 5u32, mut out_empty, 8u32) == 0i32
+    assert native_rsx_diff_state_keys_u64(keys, 5u32, mut out_empty, 8u32) == -1i32
+
+    // Exact capacity succeeds and writes exactly the transition indices.
+    let out4: [u32; 4] = [0u32; 4]
+    assert native_rsx_diff_state_keys_u64(keys, 5u32, mut out4, 4u32) == 4i32
+    assert out4[0] == 1u32
+    assert out4[1] == 2u32
+    assert out4[2] == 3u32
+    assert out4[3] == 4u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: DrawIndexedIndirect 5-word argument records
+// ----------------------------------------------------------------------------
+
+test "draw_batch compute_draw_indirect_args records and negative base_vertex" {
+    let runs: [u32; 6] = [10u32, 8u32, 100u32, 256u32, 0u32, 1u32]
+    let out: [u32; 20] = [0xDEADBEEFu32; 20]
+    let n = native_rsx_compute_draw_indirect_args(runs, 3u32, 42i32, mut out)
+    assert n == 3i32
+
+    // Record 0: {index_count=8, instance_count=1, first_index=10, base_vertex=42, first_instance=0}
+    assert out[0] == 8u32
+    assert out[1] == 1u32
+    assert out[2] == 10u32
+    assert out[3] == 42u32
+    assert out[4] == 0u32
+    // Record 1: {256, 1, 100, 42, 0}
+    assert out[5] == 256u32
+    assert out[6] == 1u32
+    assert out[7] == 100u32
+    assert out[8] == 42u32
+    assert out[9] == 0u32
+    // Record 2: {1, 1, 0, 42, 0}
+    assert out[10] == 1u32
+    assert out[11] == 1u32
+    assert out[12] == 0u32
+    assert out[13] == 42u32
+    assert out[14] == 0u32
+    let k: u64 = 15u64
+    while k < 20u64 {
+        assert out[k] == 0xDEADBEEFu32
+        k = k + 1u64
+    }
+
+    // Signed base_vertex is stored as its two's-complement u32 bit pattern.
+    let one_run: [u32; 2] = [5u32, 12u32]
+    let out_neg: [u32; 5] = [0u32; 5]
+    assert native_rsx_compute_draw_indirect_args(one_run, 1u32, -1i32, mut out_neg) == 1i32
+    assert out_neg[0] == 12u32
+    assert out_neg[1] == 1u32
+    assert out_neg[2] == 5u32
+    assert out_neg[3] == 0xFFFFFFFFu32
+    assert out_neg[4] == 0u32
+    assert native_rsx_compute_draw_indirect_args(one_run, 1u32, -32768i32, mut out_neg) == 1i32
+    assert out_neg[3] == 0xFFFF8000u32
+    assert native_rsx_compute_draw_indirect_args(one_run, 1u32, 0x7FFFFFFFi32, mut out_neg) == 1i32
+    assert out_neg[3] == 0x7FFFFFFFu32
+    assert native_rsx_compute_draw_indirect_args(one_run, 1u32, -2147483648i32, mut out_neg) == 1i32
+    assert out_neg[3] == 0x80000000u32
+
+    // Zero runs is a no-op and leaves the output untouched.
+    let out_noop: [u32; 5] = [0x12345678u32; 5]
+    assert native_rsx_compute_draw_indirect_args(runs, 0u32, 7i32, mut out_noop) == 0i32
+    assert dbc_test_all_u32_eq(out_noop, 0x12345678u32)
+}
+
+test "draw_batch compute_draw_indirect_args OOB safety" {
+    let runs3: [u32; 3] = [1u32, 2u32, 3u32]
+    let out10: [u32; 10] = [0xA5A5A5A5u32; 10]
+
+    // Two runs need 4 input words, but only 3 are present: nothing written.
+    assert native_rsx_compute_draw_indirect_args(runs3, 2u32, 0i32, mut out10) == -1i32
+    assert dbc_test_all_u32_eq(out10, 0xA5A5A5A5u32)
+
+    // One run needs 5 output words, but only 4 are present: nothing written.
+    let out4: [u32; 4] = [0xA5A5A5A5u32; 4]
+    assert native_rsx_compute_draw_indirect_args(runs3, 1u32, 0i32, mut out4) == -1i32
+    assert dbc_test_all_u32_eq(out4, 0xA5A5A5A5u32)
+
+    // Exact capacities succeed.
+    let out5: [u32; 5] = [0u32; 5]
+    assert native_rsx_compute_draw_indirect_args(runs3, 1u32, 0i32, mut out5) == 1i32
+    assert out5[0] == 2u32
+    assert out5[1] == 1u32
+    assert out5[2] == 1u32
+    assert out5[3] == 0u32
+    assert out5[4] == 0u32
+
+    let runs4: [u32; 4] = [1u32, 2u32, 3u32, 4u32]
+    let out10_ok: [u32; 10] = [0u32; 10]
+    assert native_rsx_compute_draw_indirect_args(runs4, 2u32, -5i32, mut out10_ok) == 2i32
+    assert out10_ok[0] == 2u32
+    assert out10_ok[1] == 1u32
+    assert out10_ok[2] == 1u32
+    assert out10_ok[3] == 0xFFFFFFFBu32
+    assert out10_ok[4] == 0u32
+    assert out10_ok[5] == 4u32
+    assert out10_ok[6] == 1u32
+    assert out10_ok[7] == 3u32
+    assert out10_ok[8] == 0xFFFFFFFBu32
+    assert out10_ok[9] == 0u32
+
+    // Huge run_count values fail without overflowing the word-count checks.
+    let out_big: [u32; 10] = [0xB6B6B6B6u32; 10]
+    assert native_rsx_compute_draw_indirect_args(runs3, 0xFFFFFFFFu32, 0i32, mut out_big) == -1i32
+    assert native_rsx_compute_draw_indirect_args(runs3, 0x80000000u32, 0i32, mut out_big) == -1i32
+    assert native_rsx_compute_draw_indirect_args(runs3, 0x40000000u32, 0i32, mut out_big) == -1i32
+    assert dbc_test_all_u32_eq(out_big, 0xB6B6B6B6u32)
+
+    // Empty slices are valid only when run_count is zero.
+    let empty_runs: [u32; 0] = []
+    let empty_out: [u32; 0] = []
+    assert native_rsx_compute_draw_indirect_args(empty_runs, 0u32, 123i32, mut empty_out) == 0i32
+    assert native_rsx_compute_draw_indirect_args(empty_runs, 1u32, 123i32, mut empty_out) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Integration and zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "draw_batch kernels integration and @budget(max_heap_allocs: 0)" {
+    // Coalesce a burst into two runs, then lower those runs to indirect args.
+    let src: [u8; 16] = [0u8; 16]
+    dbc_test_put_word(mut src, 0u64, dbc_test_pack_word(0u32, 4u32))
+    dbc_test_put_word(mut src, 1u64, dbc_test_pack_word(4u32, 4u32))
+    dbc_test_put_word(mut src, 2u64, dbc_test_pack_word(100u32, 2u32))
+    dbc_test_put_word(mut src, 3u64, dbc_test_pack_word(102u32, 6u32))
+
+    let runs: [u32; 4] = [0u32; 4]
+    let run_count = dbc_zero_alloc_coalesce(src, 4u32, mut runs, 2u32)
+    assert run_count == 2i32
+    assert runs[0] == 0u32
+    assert runs[1] == 8u32
+    assert runs[2] == 100u32
+    assert runs[3] == 8u32
+    assert dbc_zero_alloc_coalesce(src, 5u32, mut runs, 2u32) == -1i32
+
+    // State-key packing under zero-allocation budget.
+    let key = dbc_zero_alloc_pack(
+        1u32,
+        RSX_CULL_BACK,
+        RSX_FRONT_CCW,
+        2u32,
+        1u32,
+        1u32,
+        RSX_CMP_LEQUAL,
+        1u32,
+        RSX_CMP_GREATER,
+        1u32,
+    )
+    assert dbc_test_field(key, RSX_RASTER_KEY_CULL_EN_SHIFT, 1u32) == 1u32
+    assert dbc_test_field(key, RSX_RASTER_KEY_BLEND_EN_SHIFT, 1u32) == 1u32
+    assert (key >> RSX_RASTER_KEY_BITS) == 0u32
+
+    // Boundary scan under zero-allocation budget.
+    let keys: [u64; 6] = [5u64, 5u64, 9u64, 9u64, 9u64, 1u64]
+    let boundaries: [u32; 4] = [0u32; 4]
+    let tn = dbc_zero_alloc_diff(keys, 6u32, mut boundaries, 4u32)
+    assert tn == 2i32
+    assert boundaries[0] == 2u32
+    assert boundaries[1] == 5u32
+    assert boundaries[2] == 0u32
+    assert boundaries[3] == 0u32
+    assert dbc_zero_alloc_diff(keys, 7u32, mut boundaries, 4u32) == -1i32
+
+    // Indirect-argument lowering under zero-allocation budget.
+    let args: [u32; 10] = [0u32; 10]
+    let an = dbc_zero_alloc_indirect(runs, 2u32, -7i32, mut args)
+    assert an == 2i32
+    assert args[0] == 8u32
+    assert args[1] == 1u32
+    assert args[2] == 0u32
+    assert args[3] == (-7i32).to_u32()
+    assert args[4] == 0u32
+    assert args[5] == 8u32
+    assert args[6] == 1u32
+    assert args[7] == 100u32
+    assert args[8] == (-7i32).to_u32()
+    assert args[9] == 0u32
+    assert dbc_zero_alloc_indirect(runs, 3u32, 0i32, mut args) == -1i32
+}

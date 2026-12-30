@@ -1,0 +1,462 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn bridge for the portable, GPU-agnostic RSX
+// kernels in ps3_rsx_backend and ps3_rsx_core.
+//
+// C/C++ callers fetch the hidden @c_fn pointers once at init via
+// blood_rsx_fast_kernel_addr(slot) and call them directly on the hot path,
+// bypassing the trap-firewall prologue (setjmp/TLS frame + slice overlap
+// checks) that @export entries keep.
+//
+// Slot table (blood_rsx_fast_kernel_count() == 16):
+//   0  blood_rsx_bswap_indices_u16_fast      ps3_rsx_backend.native_rsx_bswap_indices_u16_batch
+//   1  blood_rsx_bswap_indices_u32_fast      ps3_rsx_backend.native_rsx_bswap_indices_u32_batch
+//   2  blood_rsx_unpack_cmp11_11_10_fast     ps3_rsx_backend.native_rsx_unpack_cmp11_11_10_batch
+//   3  blood_rsx_unswizzle_2d_u32_fast       ps3_rsx_backend.native_rsx_unswizzle_2d_u32
+//   4  blood_rsx_argb8_to_rgba8_fast         ps3_rsx_backend.native_rsx_argb8_be_to_rgba8
+//   5  blood_rsx_fp_ucode_hash64_fast        ps3_rsx_backend.native_rsx_fp_ucode_hash64
+//   6  blood_rsx_ucode_eq_simd_fast          ps3_rsx_backend.native_rsx_ucode_eq_simd
+//   7  blood_rsx_quads_to_trilist_fast       ps3_rsx_backend.native_rsx_quads_to_trilist_u16
+//   8  blood_rsx_tristrip_to_trilist_fast    ps3_rsx_backend.native_rsx_tristrip_to_trilist_u16
+//   9  blood_rsx_decode_bc1_surface_fast     ps3_rsx_backend.native_rsx_decode_bc1_surface
+//  10  blood_rsx_decode_bc3_surface_fast     ps3_rsx_backend.native_rsx_decode_bc3_surface
+//  11  blood_rsx_frustum_cull_aabb_fast      ps3_rsx_backend.native_rsx_frustum_cull_aabb_batch
+//  12  blood_rsx_plan_barriers_batch_fast    ps3_rsx_backend.native_rsx_plan_barriers_batch
+//  13  blood_rsx_detect_rt_tex_hazards_fast  ps3_rsx_backend.native_rsx_detect_rt_tex_hazards
+//  14  blood_rsx_diff_tex_units_fast         ps3_rsx_core.native_rsx_diff_tex_units_16
+//  15  blood_rsx_pack_blend_state_key_fast   ps3_rsx_core.native_rsx_pack_blend_state_key
+// ============================================================================
+
+extern service RsxFastKernels {
+    @c_symbol("blood_rsx_bswap_indices_u16_fast")
+    fn bswap_indices_u16_fast() -> std.ffi.CFn<fn([u8], mut [u16], u32, mut [u32]) -> i32>
+    @c_symbol("blood_rsx_bswap_indices_u32_fast")
+    fn bswap_indices_u32_fast() -> std.ffi.CFn<fn([u8], mut [u32], u32, u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_rsx_unpack_cmp11_11_10_fast")
+    fn unpack_cmp11_11_10_fast() -> std.ffi.CFn<fn([u8], mut [f32], u32) -> i32>
+    @c_symbol("blood_rsx_unswizzle_2d_u32_fast")
+    fn unswizzle_2d_u32_fast() -> std.ffi.CFn<fn([u8], mut [u8], u32, u32, u32) -> i32>
+    @c_symbol("blood_rsx_argb8_to_rgba8_fast")
+    fn argb8_to_rgba8_fast() -> std.ffi.CFn<fn([u8], mut [u8], u32) -> i32>
+    @c_symbol("blood_rsx_fp_ucode_hash64_fast")
+    fn fp_ucode_hash64_fast() -> std.ffi.CFn<fn([u8], u32) -> u64>
+    @c_symbol("blood_rsx_ucode_eq_simd_fast")
+    fn ucode_eq_simd_fast() -> std.ffi.CFn<fn([u8], [u8], u32) -> i32>
+    @c_symbol("blood_rsx_quads_to_trilist_fast")
+    fn quads_to_trilist_fast() -> std.ffi.CFn<fn([u16], u32, mut [u16]) -> i32>
+    @c_symbol("blood_rsx_tristrip_to_trilist_fast")
+    fn tristrip_to_trilist_fast() -> std.ffi.CFn<fn([u16], u32, u32, u16, mut [u16]) -> i32>
+    @c_symbol("blood_rsx_decode_bc1_surface_fast")
+    fn decode_bc1_surface_fast() -> std.ffi.CFn<fn([u8], u32, u32, u32, mut [u8], u32) -> i32>
+    @c_symbol("blood_rsx_decode_bc3_surface_fast")
+    fn decode_bc3_surface_fast() -> std.ffi.CFn<fn([u8], u32, u32, u32, mut [u8], u32) -> i32>
+    @c_symbol("blood_rsx_frustum_cull_aabb_fast")
+    fn frustum_cull_aabb_fast() -> std.ffi.CFn<fn([f32], [f32], [f32], u32, mut [u8]) -> i32>
+    @c_symbol("blood_rsx_plan_barriers_batch_fast")
+    fn plan_barriers_batch_fast() -> std.ffi.CFn<fn(mut [u32], [u32], [u32], u32, u32, mut [u32], u32) -> i32>
+    @c_symbol("blood_rsx_detect_rt_tex_hazards_fast")
+    fn detect_rt_tex_hazards_fast() -> std.ffi.CFn<fn([u32], u32, [u32], u32) -> u32>
+    @c_symbol("blood_rsx_diff_tex_units_fast")
+    fn diff_tex_units_fast() -> std.ffi.CFn<fn([u32], [u32]) -> u32>
+    @c_symbol("blood_rsx_pack_blend_state_key_fast")
+    fn pack_blend_state_key_fast() -> std.ffi.CFn<fn(u32, u32, u32, u32, u32, u32, u32, u32) -> u64>
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: big-endian index unpack + min/max
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx_bswap_indices_u16_fast", signal_safe: true)
+pub fn blood_rsx_bswap_indices_u16_fast_impl(
+    src_be: [u8],
+    mut dst_le: [u16],
+    count: u32,
+    mut out_min_max: [u32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_bswap_indices_u16_batch(
+        src_be,
+        mut dst_le,
+        count,
+        mut out_min_max,
+    )
+}
+
+@c_fn("blood_rsx_bswap_indices_u32_fast", signal_safe: true)
+pub fn blood_rsx_bswap_indices_u32_fast_impl(
+    src_be: [u8],
+    mut dst_le: [u32],
+    count: u32,
+    restart_en: u32,
+    restart_idx: u32,
+    mut out_min_max: [u32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_bswap_indices_u32_batch(
+        src_be,
+        mut dst_le,
+        count,
+        restart_en,
+        restart_idx,
+        mut out_min_max,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: CMP 11-11-10 vertex attribute unpack
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx_unpack_cmp11_11_10_fast", signal_safe: true)
+pub fn blood_rsx_unpack_cmp11_11_10_fast_impl(
+    src_be: [u8],
+    mut dst_f32: [f32],
+    vertex_count: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_unpack_cmp11_11_10_batch(
+        src_be,
+        mut dst_f32,
+        vertex_count,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: Morton texture unswizzle + ARGB8->RGBA8 conversion
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx_unswizzle_2d_u32_fast", signal_safe: true)
+pub fn blood_rsx_unswizzle_2d_u32_fast_impl(
+    src: [u8],
+    mut dst: [u8],
+    width: u32,
+    height: u32,
+    dst_pitch: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_unswizzle_2d_u32(
+        src,
+        mut dst,
+        width,
+        height,
+        dst_pitch,
+    )
+}
+
+@c_fn("blood_rsx_argb8_to_rgba8_fast", signal_safe: true)
+pub fn blood_rsx_argb8_to_rgba8_fast_impl(
+    src: [u8],
+    mut dst: [u8],
+    pixel_count: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_argb8_be_to_rgba8(src, mut dst, pixel_count)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: shader microcode hash + SIMD equality
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx_fp_ucode_hash64_fast", signal_safe: true)
+pub fn blood_rsx_fp_ucode_hash64_fast_impl(
+    ucode: [u8],
+    byte_len: u32,
+) -> u64 {
+    ps3_rsx_backend.native_rsx_fp_ucode_hash64(ucode, byte_len)
+}
+
+@c_fn("blood_rsx_ucode_eq_simd_fast", signal_safe: true)
+pub fn blood_rsx_ucode_eq_simd_fast_impl(
+    a: [u8],
+    b: [u8],
+    byte_len: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_ucode_eq_simd(a, b, byte_len)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: quad / triangle-strip -> triangle-list topology lowering
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx_quads_to_trilist_fast", signal_safe: true)
+pub fn blood_rsx_quads_to_trilist_fast_impl(
+    src_idx: [u16],
+    idx_count: u32,
+    mut dst_idx: [u16],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_quads_to_trilist_u16(
+        src_idx,
+        idx_count,
+        mut dst_idx,
+    )
+}
+
+@c_fn("blood_rsx_tristrip_to_trilist_fast", signal_safe: true)
+pub fn blood_rsx_tristrip_to_trilist_fast_impl(
+    src_idx: [u16],
+    idx_count: u32,
+    restart_en: u32,
+    restart_idx: u16,
+    mut dst_idx: [u16],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_tristrip_to_trilist_u16(
+        src_idx,
+        idx_count,
+        restart_en,
+        restart_idx,
+        mut dst_idx,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: BC1/DXT1 and BC3/DXT5 surface decode
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx_decode_bc1_surface_fast", signal_safe: true)
+pub fn blood_rsx_decode_bc1_surface_fast_impl(
+    src: [u8],
+    width: u32,
+    height: u32,
+    src_pitch: u32,
+    mut dst_rgba: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_decode_bc1_surface(
+        src,
+        width,
+        height,
+        src_pitch,
+        mut dst_rgba,
+        dst_pitch,
+    )
+}
+
+@c_fn("blood_rsx_decode_bc3_surface_fast", signal_safe: true)
+pub fn blood_rsx_decode_bc3_surface_fast_impl(
+    src: [u8],
+    width: u32,
+    height: u32,
+    src_pitch: u32,
+    mut dst_rgba: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_decode_bc3_surface(
+        src,
+        width,
+        height,
+        src_pitch,
+        mut dst_rgba,
+        dst_pitch,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: 6-plane frustum AABB batch culling
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx_frustum_cull_aabb_fast", signal_safe: true)
+pub fn blood_rsx_frustum_cull_aabb_fast_impl(
+    planes_24: [f32],
+    centers_xyz: [f32],
+    extents_xyz: [f32],
+    count: u32,
+    mut out_vis_mask: [u8],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_frustum_cull_aabb_batch(
+        planes_24,
+        centers_xyz,
+        extents_xyz,
+        count,
+        mut out_vis_mask,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: barrier batching + render-target/texture hazard detection
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx_plan_barriers_batch_fast", signal_safe: true)
+pub fn blood_rsx_plan_barriers_batch_fast_impl(
+    mut cur_states: [u32],
+    req_res_ids: [u32],
+    req_states: [u32],
+    req_count: u32,
+    res_cap: u32,
+    mut out_barriers3: [u32],
+    max_barriers: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_plan_barriers_batch(
+        mut cur_states,
+        req_res_ids,
+        req_states,
+        req_count,
+        res_cap,
+        mut out_barriers3,
+        max_barriers,
+    )
+}
+
+@c_fn("blood_rsx_detect_rt_tex_hazards_fast", signal_safe: true)
+pub fn blood_rsx_detect_rt_tex_hazards_fast_impl(
+    rt_offsets4: [u32],
+    rt_count: u32,
+    tex_offsets16: [u32],
+    tex_mask: u32,
+) -> u32 {
+    ps3_rsx_backend.native_rsx_detect_rt_tex_hazards(
+        rt_offsets4,
+        rt_count,
+        tex_offsets16,
+        tex_mask,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_core: RSX texture-unit state diff + canonical blend-state key
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx_diff_tex_units_fast", signal_safe: true)
+pub fn blood_rsx_diff_tex_units_fast_impl(
+    prev_words: [u32],
+    cur_words: [u32],
+) -> u32 {
+    ps3_rsx_core.native_rsx_diff_tex_units_16(prev_words, cur_words)
+}
+
+@c_fn("blood_rsx_pack_blend_state_key_fast", signal_safe: true)
+pub fn blood_rsx_pack_blend_state_key_fast_impl(
+    blend_en: u32,
+    sfactor_rgb: u32,
+    dfactor_rgb: u32,
+    sfactor_a: u32,
+    dfactor_a: u32,
+    eq_rgb: u32,
+    eq_a: u32,
+    color_mask: u32,
+) -> u64 {
+    ps3_rsx_core.native_rsx_pack_blend_state_key(
+        blend_en,
+        sfactor_rgb,
+        dfactor_rgb,
+        sfactor_a,
+        dfactor_a,
+        eq_rgb,
+        eq_a,
+        color_mask,
+    )
+}
+
+@export("blood_rsx_fast_kernel_addr")
+pub fn blood_rsx_fast_kernel_addr(slot: u32) -> u64 needs { RsxFastKernels } {
+    match slot {
+        0u32 => RsxFastKernels.bswap_indices_u16_fast().raw(),
+        1u32 => RsxFastKernels.bswap_indices_u32_fast().raw(),
+        2u32 => RsxFastKernels.unpack_cmp11_11_10_fast().raw(),
+        3u32 => RsxFastKernels.unswizzle_2d_u32_fast().raw(),
+        4u32 => RsxFastKernels.argb8_to_rgba8_fast().raw(),
+        5u32 => RsxFastKernels.fp_ucode_hash64_fast().raw(),
+        6u32 => RsxFastKernels.ucode_eq_simd_fast().raw(),
+        7u32 => RsxFastKernels.quads_to_trilist_fast().raw(),
+        8u32 => RsxFastKernels.tristrip_to_trilist_fast().raw(),
+        9u32 => RsxFastKernels.decode_bc1_surface_fast().raw(),
+        10u32 => RsxFastKernels.decode_bc3_surface_fast().raw(),
+        11u32 => RsxFastKernels.frustum_cull_aabb_fast().raw(),
+        12u32 => RsxFastKernels.plan_barriers_batch_fast().raw(),
+        13u32 => RsxFastKernels.detect_rt_tex_hazards_fast().raw(),
+        14u32 => RsxFastKernels.diff_tex_units_fast().raw(),
+        15u32 => RsxFastKernels.pack_blend_state_key_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_rsx_fast_kernel_count")
+pub fn blood_rsx_fast_kernel_count() -> u32 {
+    16u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "rsx_fast_bridge kernel count and address table" {
+    assert blood_rsx_fast_kernel_count() == 16u32
+    provide { RsxFastKernels } {
+        let s: u32 = 0u32
+        while s < 16u32 {
+            assert blood_rsx_fast_kernel_addr(s) != 0u64
+            s += 1u32
+        }
+        assert blood_rsx_fast_kernel_addr(16u32) == 0u64
+        assert blood_rsx_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "rsx_fast_bridge index bswap smoke" {
+    let src16: [u8; 8] = [
+        0x12u8, 0x34u8, 0xABu8, 0xCDu8,
+        0xFFu8, 0xFFu8, 0x00u8, 0x01u8,
+    ]
+    let dst16: [u16; 4] = [0u16; 4]
+    let mm16: [u32; 2] = [0u32; 2]
+    assert blood_rsx_bswap_indices_u16_fast_impl(src16, mut dst16, 4u32, mut mm16) == 4i32
+    assert dst16[0] == 0x1234u16
+    assert dst16[1] == 0xABCDu16
+    assert dst16[2] == 0xFFFFu16
+    assert dst16[3] == 0x0001u16
+    assert mm16[0] == 1u32
+    assert mm16[1] == 0xFFFFu32
+
+    let src32: [u8; 8] = [
+        0x12u8, 0x34u8, 0x56u8, 0x78u8,
+        0x9Au8, 0xBCu8, 0xDEu8, 0xF0u8,
+    ]
+    let dst32: [u32; 2] = [0u32; 2]
+    let mm32: [u32; 2] = [0u32; 2]
+    assert blood_rsx_bswap_indices_u32_fast_impl(
+        src32,
+        mut dst32,
+        2u32,
+        0u32,
+        0u32,
+        mut mm32,
+    ) == 2i32
+    assert dst32[0] == 0x12345678u32
+    assert dst32[1] == 0x9ABCDEF0u32
+    assert mm32[0] == 0x12345678u32
+    assert mm32[1] == 0x9ABCDEF0u32
+}
+
+test "rsx_fast_bridge frustum cull and rt hazard smoke" {
+    let planes: [f32; 24] = [
+        1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        0.0f32, 1.0f32, 0.0f32, 10.0f32,
+        0.0f32, -1.0f32, 0.0f32, 10.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, -1.0f32, 100.0f32,
+    ]
+    let centers: [f32; 6] = [
+        0.0f32, 0.0f32, 50.0f32,
+        20.0f32, 0.0f32, 50.0f32,
+    ]
+    let extents: [f32; 6] = [
+        1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+    ]
+    let vis: [u8; 2] = [0xAAu8, 0xAAu8]
+    assert blood_rsx_frustum_cull_aabb_fast_impl(
+        planes,
+        centers,
+        extents,
+        2u32,
+        mut vis,
+    ) == 1i32
+    assert vis[0] == 1u8
+    assert vis[1] == 0u8
+
+    let rts: [u32; 4] = [0x1000u32, 0x2000u32, 0x3000u32, 0x4000u32]
+    let texs: [u32; 4] = [0x1000u32, 0x9000u32, 0x2000u32, 0x4000u32]
+    let active_mask: u32 = 0xFu32
+    let expected: u32 = (1u32 << 0u32) | (1u32 << 2u32) | (1u32 << 3u32)
+    assert blood_rsx_detect_rt_tex_hazards_fast_impl(
+        rts,
+        4u32,
+        texs,
+        active_mask,
+    ) == expected
+}

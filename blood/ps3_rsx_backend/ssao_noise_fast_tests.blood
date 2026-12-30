@@ -1,0 +1,716 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds, NaN-Safety & Zero-Alloc Budget Tests for
+// ssao_noise_fast.blood
+//
+// Every test title contains "ssao_noise" so
+//   blood test ps3_rsx_backend -k ssao_noise
+// runs the complete suite.
+//
+// Every private helper in this file is prefixed with `ssao_t_`.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn ssao_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn ssao_t_len3(x: f32, y: f32, z: f32) -> f32 {
+    std.f32.sqrt(x * x + y * y + z * z)
+}
+
+// Scalar reference for one joint-bilateral output pixel.
+@inline
+@overflow(wrap)
+priv fn ssao_t_bilateral_ref(
+    ao_in: [f32],
+    depth_in: [f32],
+    width: u32,
+    radius: u32,
+    sigma_spatial: f32,
+    sigma_depth: f32,
+    px: u64,
+) -> f32 {
+    let r = radius.to_i64()
+    let max_x = width.to_i64() - 1i64
+    let xi = px.to_i64()
+    let dc = depth_in[px]
+    let acc: f32 = 0.0f32
+    let wsum: f32 = 0.0f32
+    let k: i64 = -r
+    while k <= r {
+        let raw = xi + k
+        let nx_i = if raw < 0i64 {
+            0i64
+        } else if raw > max_x {
+            max_x
+        } else {
+            raw
+        }
+        let nx = nx_i.to_u64()
+        let ws = k.to_f32() / sigma_spatial
+        let wd = (depth_in[nx] - dc) / sigma_depth
+        let wt = std.f32.exp(
+            -0.5f32 * (ws * ws) - 0.5f32 * (wd * wd),
+        )
+        acc += ao_in[nx] * wt
+        wsum += wt
+        k += 1i64
+    }
+    acc / wsum
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ssao_t_zero_alloc_hemisphere(
+    count: u32,
+    mut out_xyz: [f32],
+) -> i32 {
+    native_rsx_gen_ssao_hemisphere(count, mut out_xyz)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ssao_t_zero_alloc_vogel(
+    count: u32,
+    angle_offset: f32,
+    mut out_uv: [f32],
+) -> i32 {
+    native_rsx_gen_vogel_disk(count, angle_offset, mut out_uv)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ssao_t_zero_alloc_bilateral(
+    ao_in: [f32],
+    depth_in: [f32],
+    width: u32,
+    radius: u32,
+    sigma_spatial: f32,
+    sigma_depth: f32,
+    mut ao_out: [f32],
+) -> i32 {
+    native_rsx_joint_bilateral_depth_row(
+        ao_in,
+        depth_in,
+        width,
+        radius,
+        sigma_spatial,
+        sigma_depth,
+        mut ao_out,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ssao_t_zero_alloc_linearize(
+    ndc_z: [f32],
+    count: u32,
+    near_z: f32,
+    far_z: f32,
+    mut out_view_z: [f32],
+) -> i32 {
+    native_rsx_linearize_depth_batch(
+        ndc_z,
+        count,
+        near_z,
+        far_z,
+        mut out_view_z,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: SSAO hemisphere samples
+// ----------------------------------------------------------------------------
+
+test "ssao_noise native_rsx_gen_ssao_hemisphere bounds, accelerating scale and determinism" {
+    let counts: [u32; 5] = [1u32, 2u32, 7u32, 16u32, 64u32]
+    let ci: u64 = 0u64
+    while ci < 5u64 {
+        let count = counts[ci]
+        let n = count.to_u64()
+        let out: [f32; 192] = [-9.0f32; 192]
+        let rc = native_rsx_gen_ssao_hemisphere(count, mut out)
+        assert rc == count.to_i32()
+
+        let prev_len: f32 = -1.0f32
+        let i: u64 = 0u64
+        while i < n {
+            let base = i * 3u64
+            let x = out[base]
+            let y = out[base + 1u64]
+            let z = out[base + 2u64]
+            assert std.f32.is_finite(x)
+            assert std.f32.is_finite(y)
+            assert std.f32.is_finite(z)
+            assert z >= 0.0f32
+
+            let len = ssao_t_len3(x, y, z)
+            assert len >= 0.1f32 - 1.0e-5f32
+            assert len <= 1.0001f32
+
+            let t = (i + 1u64).to_f32() / count.to_f32()
+            let expected = 0.1f32 + 0.9f32 * (t * t)
+            assert ssao_t_approx(len, expected, 1.0e-4f32)
+            assert len >= prev_len - 1.0e-5f32
+            prev_len = len
+            i += 1u64
+        }
+
+        // Tail elements beyond count * 3 stay untouched.
+        let tail = n * 3u64
+        while tail < 192u64 {
+            assert out[tail] == -9.0f32
+            tail += 1u64
+        }
+
+        // Deterministic across repeated calls, bit-for-bit.
+        let out2: [f32; 192] = [7.0f32; 192]
+        assert native_rsx_gen_ssao_hemisphere(count, mut out2) == count.to_i32()
+        let j: u64 = 0u64
+        while j < n * 3u64 {
+            assert std.f32.to_bits(out[j]) == std.f32.to_bits(out2[j])
+            j += 1u64
+        }
+        ci += 1u64
+    }
+
+    // count == 1 gives t == 1, scale == 1 and a unit-length direction.
+    let one: [f32; 3] = [0.0f32; 3]
+    assert native_rsx_gen_ssao_hemisphere(1u32, mut one) == 1i32
+    assert ssao_t_approx(
+        ssao_t_len3(one[0], one[1], one[2]),
+        1.0f32,
+        1.0e-5f32,
+    )
+
+    // The first sample of a 64-sample set uses the smallest scale.
+    let many: [f32; 192] = [0.0f32; 192]
+    assert native_rsx_gen_ssao_hemisphere(64u32, mut many) == 64i32
+    let first_len = ssao_t_len3(many[0], many[1], many[2])
+    assert ssao_t_approx(
+        first_len,
+        0.1f32 + 0.9f32 * (1.0f32 / 64.0f32) * (1.0f32 / 64.0f32),
+        1.0e-5f32,
+    )
+    let last_base = 63u64 * 3u64
+    let last_len = ssao_t_len3(
+        many[last_base],
+        many[last_base + 1u64],
+        many[last_base + 2u64],
+    )
+    assert ssao_t_approx(last_len, 1.0f32, 1.0e-4f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: Vogel disk offsets
+// ----------------------------------------------------------------------------
+
+test "ssao_noise native_rsx_gen_vogel_disk unit circle and rotation invariance" {
+    let counts: [u32; 4] = [1u32, 5u32, 16u32, 64u32]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let count = counts[ci]
+        let n = count.to_u64()
+        let uv: [f32; 128] = [-9.0f32; 128]
+        assert native_rsx_gen_vogel_disk(count, 0.0f32, mut uv) == count.to_i32()
+
+        let i: u64 = 0u64
+        while i < n {
+            let base = i * 2u64
+            let u = uv[base]
+            let v = uv[base + 1u64]
+            assert std.f32.is_finite(u)
+            assert std.f32.is_finite(v)
+
+            let len = std.f32.sqrt(u * u + v * v)
+            let expected_r = std.f32.sqrt(
+                (i.to_f32() + 0.5f32) / count.to_f32(),
+            )
+            assert ssao_t_approx(len, expected_r, 1.0e-5f32)
+            assert len <= 1.0f32
+            assert u * u + v * v <= 1.0001f32
+
+            let theta = i.to_f32() * 2.39996323f32
+            assert ssao_t_approx(u, expected_r * std.f32.cos(theta), 1.0e-5f32)
+            assert ssao_t_approx(v, expected_r * std.f32.sin(theta), 1.0e-5f32)
+            i += 1u64
+        }
+
+        let tail = n * 2u64
+        while tail < 128u64 {
+            assert uv[tail] == -9.0f32
+            tail += 1u64
+        }
+        ci += 1u64
+    }
+
+    // Rotation by +pi/2 maps (u, v) -> (-v, u) for every sample.
+    let base_uv: [f32; 128] = [0.0f32; 128]
+    let rot_uv: [f32; 128] = [0.0f32; 128]
+    let count = 32u32
+    assert native_rsx_gen_vogel_disk(count, 0.0f32, mut base_uv) == 32i32
+    let quarter = std.f32.PI * 0.5f32
+    assert native_rsx_gen_vogel_disk(count, quarter, mut rot_uv) == 32i32
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let base = i * 2u64
+        assert ssao_t_approx(rot_uv[base], -base_uv[base + 1u64], 1.0e-5f32)
+        assert ssao_t_approx(rot_uv[base + 1u64], base_uv[base], 1.0e-5f32)
+        i += 1u64
+    }
+
+    // Rotation preserves radii for arbitrary offsets, including negative.
+    let rot2: [f32; 128] = [0.0f32; 128]
+    assert native_rsx_gen_vogel_disk(count, -1.75f32, mut rot2) == 32i32
+    i = 0u64
+    while i < count.to_u64() {
+        let base = i * 2u64
+        let l0 = std.f32.sqrt(
+            base_uv[base] * base_uv[base] +
+                base_uv[base + 1u64] * base_uv[base + 1u64],
+        )
+        let l2 = std.f32.sqrt(
+            rot2[base] * rot2[base] +
+                rot2[base + 1u64] * rot2[base + 1u64],
+        )
+        assert ssao_t_approx(l0, l2, 1.0e-5f32)
+        assert l2 <= 1.0f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: joint-bilateral depth-aware row blur
+// ----------------------------------------------------------------------------
+
+test "ssao_noise native_rsx_joint_bilateral_depth_row preserves step edge" {
+    let width = 16u32
+    let ao: [f32; 16] = [
+        0.2f32, 0.2f32, 0.2f32, 0.2f32,
+        0.2f32, 0.2f32, 0.2f32, 0.2f32,
+        0.8f32, 0.8f32, 0.8f32, 0.8f32,
+        0.8f32, 0.8f32, 0.8f32, 0.8f32,
+    ]
+    let depth: [f32; 16] = [
+        1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        10.0f32, 10.0f32, 10.0f32, 10.0f32,
+        10.0f32, 10.0f32, 10.0f32, 10.0f32,
+    ]
+    let out: [f32; 16] = [-7.0f32; 16]
+    assert native_rsx_joint_bilateral_depth_row(
+        ao,
+        depth,
+        width,
+        3u32,
+        2.0f32,
+        0.05f32,
+        mut out,
+    ) == 16i32
+
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert ssao_t_approx(out[i], 0.2f32, 1.0e-5f32)
+        i += 1u64
+    }
+    while i < 16u64 {
+        assert ssao_t_approx(out[i], 0.8f32, 1.0e-5f32)
+        i += 1u64
+    }
+    // Immediate boundary pixels must not bleed across the depth step.
+    assert ssao_t_approx(out[7], 0.2f32, 1.0e-5f32)
+    assert ssao_t_approx(out[8], 0.8f32, 1.0e-5f32)
+}
+
+test "ssao_noise native_rsx_joint_bilateral_depth_row smooths flat-depth noise" {
+    let width = 16u32
+    let depth: [f32; 16] = [2.5f32; 16]
+    let ao: [f32; 16] = [
+        0.2f32, 0.8f32, 0.2f32, 0.8f32,
+        0.2f32, 0.8f32, 0.2f32, 0.8f32,
+        0.2f32, 0.8f32, 0.2f32, 0.8f32,
+        0.2f32, 0.8f32, 0.2f32, 0.8f32,
+    ]
+    let out: [f32; 16] = [-7.0f32; 16]
+    assert native_rsx_joint_bilateral_depth_row(
+        ao,
+        depth,
+        width,
+        2u32,
+        1.5f32,
+        1.0f32,
+        mut out,
+    ) == 16i32
+
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let expected = ssao_t_bilateral_ref(
+            ao,
+            depth,
+            width,
+            2u32,
+            1.5f32,
+            1.0f32,
+            i,
+        )
+        assert ssao_t_approx(out[i], expected, 1.0e-5f32)
+        // Flat depth means the spatial kernel actually smooths the noise.
+        assert std.f32.abs(out[i] - 0.5f32) <=
+            std.f32.abs(ao[i] - 0.5f32) + 1.0e-6f32
+        i += 1u64
+    }
+    // Interior noisy samples are pulled strictly toward the mean.
+    assert out[4] > 0.2f32 && out[4] < 0.8f32
+    assert std.f32.abs(out[4] - 0.5f32) < std.f32.abs(ao[4] - 0.5f32)
+
+    // Constant AO and constant depth are preserved, including at edges.
+    let flat: [f32; 16] = [0.375f32; 16]
+    let flat_out: [f32; 16] = [-7.0f32; 16]
+    assert native_rsx_joint_bilateral_depth_row(
+        flat,
+        depth,
+        width,
+        4u32,
+        3.0f32,
+        0.5f32,
+        mut flat_out,
+    ) == 16i32
+    i = 0u64
+    while i < 16u64 {
+        assert ssao_t_approx(flat_out[i], 0.375f32, 1.0e-5f32)
+        i += 1u64
+    }
+
+    // Width 1 collapses to the single pixel value.
+    let one_ao: [f32; 1] = [0.625f32]
+    let one_d: [f32; 1] = [3.0f32]
+    let one_out: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_joint_bilateral_depth_row(
+        one_ao,
+        one_d,
+        1u32,
+        1u32,
+        1.0f32,
+        1.0f32,
+        mut one_out,
+    ) == 1i32
+    assert ssao_t_approx(one_out[0], 0.625f32, 1.0e-6f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: linearized depth
+// ----------------------------------------------------------------------------
+
+test "ssao_noise native_rsx_linearize_depth_batch endpoints and midpoint" {
+    let near_z = 0.25f32
+    let far_z = 16.0f32
+    let z: [f32; 6] = [
+        0.0f32, 1.0f32, 0.5f32, 0.25f32, 0.75f32, 0.1f32,
+    ]
+    let out: [f32; 8] = [-7.0f32; 8]
+    assert native_rsx_linearize_depth_batch(
+        z,
+        6u32,
+        near_z,
+        far_z,
+        mut out,
+    ) == 6i32
+
+    assert ssao_t_approx(out[0], near_z, 1.0e-6f32)
+    assert ssao_t_approx(out[1], far_z, 1.0e-5f32)
+    let mid_expected = (near_z * far_z) /
+        (far_z - 0.5f32 * (far_z - near_z))
+    assert ssao_t_approx(out[2], mid_expected, 1.0e-6f32)
+    let harmonic = 2.0f32 * near_z * far_z / (near_z + far_z)
+    assert ssao_t_approx(out[2], harmonic, 1.0e-5f32)
+
+    let i: u64 = 3u64
+    while i < 6u64 {
+        let zi = std.f32.clamp(z[i], 0.0f32, 1.0f32)
+        let expected = (near_z * far_z) /
+            (far_z - zi * (far_z - near_z))
+        assert ssao_t_approx(out[i], expected, 1.0e-5f32)
+        i += 1u64
+    }
+    assert out[6] == -7.0f32
+    assert out[7] == -7.0f32
+
+    // Clamping outside [0, 1] and NaN -> 1.0.
+    let special: [f32; 6] = [
+        -1.0f32,
+        2.0f32,
+        std.f32.NAN,
+        0.0f32,
+        1.0f32,
+        std.f32.NEG_INFINITY,
+    ]
+    let sp_out: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_linearize_depth_batch(
+        special,
+        6u32,
+        near_z,
+        far_z,
+        mut sp_out,
+    ) == 6i32
+    assert ssao_t_approx(sp_out[0], near_z, 1.0e-6f32)
+    assert ssao_t_approx(sp_out[1], far_z, 1.0e-5f32)
+    assert ssao_t_approx(sp_out[2], far_z, 1.0e-5f32)
+    assert ssao_t_approx(sp_out[3], near_z, 1.0e-6f32)
+    assert ssao_t_approx(sp_out[4], far_z, 1.0e-5f32)
+    assert ssao_t_approx(sp_out[5], near_z, 1.0e-6f32)
+
+    // count == 0 is a successful no-op.
+    let zero_out: [f32; 2] = [5.5f32; 2]
+    assert native_rsx_linearize_depth_batch(
+        z,
+        0u32,
+        near_z,
+        far_z,
+        mut zero_out,
+    ) == 0i32
+    assert zero_out[0] == 5.5f32 && zero_out[1] == 5.5f32
+
+    // Another frustum pair.
+    let z2: [f32; 3] = [0.0f32, 0.5f32, 1.0f32]
+    let out2: [f32; 3] = [-7.0f32; 3]
+    let near2 = 0.5f32
+    let far2 = 128.0f32
+    assert native_rsx_linearize_depth_batch(
+        z2,
+        3u32,
+        near2,
+        far2,
+        mut out2,
+    ) == 3i32
+    assert ssao_t_approx(out2[0], near2, 1.0e-6f32)
+    let mid2 = (near2 * far2) /
+        (far2 - 0.5f32 * (far2 - near2))
+    assert ssao_t_approx(out2[1], mid2, 1.0e-5f32)
+    assert ssao_t_approx(out2[2], far2, 1.0e-5f32)
+}
+
+// ----------------------------------------------------------------------------
+// Invalid parameters and OOB rejection leave outputs untouched
+// ----------------------------------------------------------------------------
+
+test "ssao_noise invalid inputs and OOB rejection" {
+    // Hemisphere generator: bad count and short outputs.
+    let h_out: [f32; 192] = [-7.0f32; 192]
+    assert native_rsx_gen_ssao_hemisphere(0u32, mut h_out) == -1i32
+    assert native_rsx_gen_ssao_hemisphere(65u32, mut h_out) == -1i32
+    assert native_rsx_gen_ssao_hemisphere(0xFFFFFFFFu32, mut h_out) == -1i32
+    let h_short: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_gen_ssao_hemisphere(1u32, mut h_short) == -1i32
+    let h_short2: [f32; 191] = [-7.0f32; 191]
+    assert native_rsx_gen_ssao_hemisphere(64u32, mut h_short2) == -1i32
+    let hi: u64 = 0u64
+    while hi < 192u64 {
+        assert h_out[hi] == -7.0f32
+        hi += 1u64
+    }
+    hi = 0u64
+    while hi < 2u64 {
+        assert h_short[hi] == -7.0f32
+        hi += 1u64
+    }
+    hi = 0u64
+    while hi < 191u64 {
+        assert h_short2[hi] == -7.0f32
+        hi += 1u64
+    }
+
+    // Vogel disk: bad count, non-finite offset and short output.
+    let v_out: [f32; 128] = [-7.0f32; 128]
+    assert native_rsx_gen_vogel_disk(0u32, 0.0f32, mut v_out) == -1i32
+    assert native_rsx_gen_vogel_disk(65u32, 0.0f32, mut v_out) == -1i32
+    assert native_rsx_gen_vogel_disk(
+        4u32,
+        std.f32.NAN,
+        mut v_out,
+    ) == -1i32
+    assert native_rsx_gen_vogel_disk(
+        4u32,
+        std.f32.INFINITY,
+        mut v_out,
+    ) == -1i32
+    assert native_rsx_gen_vogel_disk(
+        4u32,
+        std.f32.NEG_INFINITY,
+        mut v_out,
+    ) == -1i32
+    let v_short: [f32; 7] = [-7.0f32; 7]
+    assert native_rsx_gen_vogel_disk(4u32, 0.0f32, mut v_short) == -1i32
+    let vi: u64 = 0u64
+    while vi < 128u64 {
+        assert v_out[vi] == -7.0f32
+        vi += 1u64
+    }
+    vi = 0u64
+    while vi < 7u64 {
+        assert v_short[vi] == -7.0f32
+        vi += 1u64
+    }
+
+    // Joint bilateral: bad width / radius / sigmas and short slices.
+    let ao4: [f32; 4] = [0.1f32, 0.2f32, 0.3f32, 0.4f32]
+    let d4: [f32; 4] = [1.0f32, 1.0f32, 2.0f32, 2.0f32]
+    let b_out: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_joint_bilateral_depth_row(
+        ao4, d4, 0u32, 1u32, 1.0f32, 1.0f32, mut b_out,
+    ) == -1i32
+    assert native_rsx_joint_bilateral_depth_row(
+        ao4, d4, 0x80000000u32, 1u32, 1.0f32, 1.0f32, mut b_out,
+    ) == -1i32
+    assert native_rsx_joint_bilateral_depth_row(
+        ao4, d4, 4u32, 0u32, 1.0f32, 1.0f32, mut b_out,
+    ) == -1i32
+    assert native_rsx_joint_bilateral_depth_row(
+        ao4, d4, 4u32, 9u32, 1.0f32, 1.0f32, mut b_out,
+    ) == -1i32
+    assert native_rsx_joint_bilateral_depth_row(
+        ao4, d4, 4u32, 1u32, 0.0f32, 1.0f32, mut b_out,
+    ) == -1i32
+    assert native_rsx_joint_bilateral_depth_row(
+        ao4, d4, 4u32, 1u32, -1.0f32, 1.0f32, mut b_out,
+    ) == -1i32
+    assert native_rsx_joint_bilateral_depth_row(
+        ao4, d4, 4u32, 1u32, std.f32.NAN, 1.0f32, mut b_out,
+    ) == -1i32
+    assert native_rsx_joint_bilateral_depth_row(
+        ao4, d4, 4u32, 1u32, std.f32.INFINITY, 1.0f32, mut b_out,
+    ) == -1i32
+    assert native_rsx_joint_bilateral_depth_row(
+        ao4, d4, 4u32, 1u32, 1.0f32, 0.0f32, mut b_out,
+    ) == -1i32
+    assert native_rsx_joint_bilateral_depth_row(
+        ao4, d4, 4u32, 1u32, 1.0f32, -0.5f32, mut b_out,
+    ) == -1i32
+    assert native_rsx_joint_bilateral_depth_row(
+        ao4, d4, 4u32, 1u32, 1.0f32, std.f32.NAN, mut b_out,
+    ) == -1i32
+    assert native_rsx_joint_bilateral_depth_row(
+        ao4, d4, 4u32, 1u32, 1.0f32, std.f32.NEG_INFINITY, mut b_out,
+    ) == -1i32
+    let ao3: [f32; 3] = [0.1f32, 0.2f32, 0.3f32]
+    let d3: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let b_short: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_joint_bilateral_depth_row(
+        ao3, d4, 4u32, 1u32, 1.0f32, 1.0f32, mut b_out,
+    ) == -1i32
+    assert native_rsx_joint_bilateral_depth_row(
+        ao4, d3, 4u32, 1u32, 1.0f32, 1.0f32, mut b_out,
+    ) == -1i32
+    assert native_rsx_joint_bilateral_depth_row(
+        ao4, d4, 4u32, 1u32, 1.0f32, 1.0f32, mut b_short,
+    ) == -1i32
+    let bi: u64 = 0u64
+    while bi < 4u64 {
+        assert b_out[bi] == -7.0f32
+        bi += 1u64
+    }
+    bi = 0u64
+    while bi < 3u64 {
+        assert b_short[bi] == -7.0f32
+        bi += 1u64
+    }
+
+    // Linearize depth: bad near / far, short slices and count overflow.
+    let z4: [f32; 4] = [0.0f32, 0.25f32, 0.5f32, 1.0f32]
+    let z3: [f32; 3] = [0.0f32, 0.5f32, 1.0f32]
+    let l_out: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_linearize_depth_batch(
+        z4, 4u32, 0.0f32, 10.0f32, mut l_out,
+    ) == -1i32
+    assert native_rsx_linearize_depth_batch(
+        z4, 4u32, -1.0f32, 10.0f32, mut l_out,
+    ) == -1i32
+    assert native_rsx_linearize_depth_batch(
+        z4, 4u32, std.f32.NAN, 10.0f32, mut l_out,
+    ) == -1i32
+    assert native_rsx_linearize_depth_batch(
+        z4, 4u32, std.f32.INFINITY, 10.0f32, mut l_out,
+    ) == -1i32
+    assert native_rsx_linearize_depth_batch(
+        z4, 4u32, 10.0f32, 10.0f32, mut l_out,
+    ) == -1i32
+    assert native_rsx_linearize_depth_batch(
+        z4, 4u32, 10.0f32, 5.0f32, mut l_out,
+    ) == -1i32
+    assert native_rsx_linearize_depth_batch(
+        z4, 4u32, 1.0f32, std.f32.NAN, mut l_out,
+    ) == -1i32
+    assert native_rsx_linearize_depth_batch(
+        z4, 4u32, 1.0f32, std.f32.INFINITY, mut l_out,
+    ) == -1i32
+    let l_short: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_linearize_depth_batch(
+        z3, 4u32, 1.0f32, 10.0f32, mut l_out,
+    ) == -1i32
+    assert native_rsx_linearize_depth_batch(
+        z4, 4u32, 1.0f32, 10.0f32, mut l_short,
+    ) == -1i32
+    assert native_rsx_linearize_depth_batch(
+        z4, 0x80000000u32, 1.0f32, 10.0f32, mut l_out,
+    ) == -1i32
+    let li: u64 = 0u64
+    while li < 4u64 {
+        assert l_out[li] == -7.0f32
+        li += 1u64
+    }
+    li = 0u64
+    while li < 3u64 {
+        assert l_short[li] == -7.0f32
+        li += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "ssao_noise_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // Hemisphere generator.
+    let hemi: [f32; 48] = [-1.0f32; 48]
+    assert ssao_t_zero_alloc_hemisphere(16u32, mut hemi) == 16i32
+    let hlen = ssao_t_len3(hemi[0], hemi[1], hemi[2])
+    assert hlen >= 0.1f32 && hlen <= 1.0001f32
+    assert hemi[2] >= 0.0f32
+
+    // Vogel disk.
+    let disk: [f32; 32] = [-1.0f32; 32]
+    assert ssao_t_zero_alloc_vogel(16u32, 0.5f32, mut disk) == 16i32
+    let dlen = std.f32.sqrt(disk[0] * disk[0] + disk[1] * disk[1])
+    assert dlen <= 1.0f32
+
+    // Joint bilateral row.
+    let ao: [f32; 8] = [
+        0.1f32, 0.2f32, 0.3f32, 0.4f32,
+        0.4f32, 0.3f32, 0.2f32, 0.1f32,
+    ]
+    let depth: [f32; 8] = [1.0f32; 8]
+    let blur: [f32; 8] = [-7.0f32; 8]
+    assert ssao_t_zero_alloc_bilateral(
+        ao,
+        depth,
+        8u32,
+        2u32,
+        1.5f32,
+        0.5f32,
+        mut blur,
+    ) == 8i32
+    assert blur[0] > 0.0f32
+
+    // Depth linearization.
+    let z: [f32; 4] = [0.0f32, 0.25f32, 0.5f32, 1.0f32]
+    let lin: [f32; 4] = [-7.0f32; 4]
+    assert ssao_t_zero_alloc_linearize(
+        z,
+        4u32,
+        0.25f32,
+        16.0f32,
+        mut lin,
+    ) == 4i32
+    assert ssao_t_approx(lin[0], 0.25f32, 1.0e-6f32)
+    assert ssao_t_approx(lin[3], 16.0f32, 1.0e-5f32)
+}

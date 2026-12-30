@@ -1,0 +1,273 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX SSAO hemisphere sample, Vogel disk, joint-bilateral depth blur
+// and depth linearization kernels (Blood 0.0.28)
+//
+// 100% hardware-agnostic and zero-allocation: only portable `std.f32` and
+// `std.u32` scalar operations are used, with no architecture- or
+// vendor-specific intrinsics. The same code runs on every CPU and GPU backend.
+//
+// Every public kernel validates all scalar parameters and slice bounds before
+// writing and returns -1i32 on invalid input with outputs left untouched.
+// ============================================================================
+
+priv const SSAO_HALTON_BASE_X: u32 = 2u32
+priv const SSAO_HALTON_BASE_Y: u32 = 3u32
+priv const SSAO_GOLDEN_ANGLE: f32 = 2.39996323f32
+priv const SSAO_HEMISPHERE_MIN_SCALE: f32 = 0.1f32
+priv const SSAO_HEMISPHERE_SCALE_RANGE: f32 = 0.9f32
+
+// Van der Corput radical inverse in `base` for a positive 1-based index.
+@inline
+@overflow(wrap)
+priv fn ssao_radical_inverse(index: u32, base: u32) -> f32 {
+    let i = index
+    let inv_base = 1.0f32 / base.to_f32()
+    let f = inv_base
+    let result: f32 = 0.0f32
+    while i > 0u32 {
+        let digit = i % base
+        result += digit.to_f32() * f
+        i = i / base
+        f = f * inv_base
+    }
+    result
+}
+
+// Cosine-weighted tangent-space hemisphere direction for (u1, u2) in [0, 1).
+// The returned direction is unit length with z >= 0.
+@inline
+@overflow(wrap)
+priv fn ssao_cosine_hemisphere(u1: f32, u2: f32) -> (f32, f32, f32) {
+    let r = std.f32.sqrt(u1)
+    let phi = 2.0f32 * std.f32.PI * u2
+    let x = r * std.f32.cos(phi)
+    let y = r * std.f32.sin(phi)
+    let z = std.f32.sqrt(std.f32.max(1.0f32 - u1, 0.0f32))
+    (x, y, z)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: deterministic Halton(2, 3) SSAO hemisphere sample generator.
+//
+// For each i in 0..count:
+//     t     = (i + 1) / count
+//     scale = 0.1 + 0.9 * t^2
+//     dir   = cosine-weighted hemisphere direction from Halton(2, 3)
+//     out_xyz[3*i .. 3*i+3] = dir * scale
+// Every sample has z >= 0.0 and 0.1 <= |v| <= 1.0001.
+//
+// Returns count, or -1 when count is outside 1..64 or `out_xyz` has fewer
+// than count * 3 elements. Output is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_gen_ssao_hemisphere(
+    count: u32,
+    mut out_xyz: [f32],
+) -> i32 {
+    if count < 1u32 || count > 64u32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if out_xyz.len() < n * 3u64 {
+        return -1i32
+    }
+
+    let count_f = count.to_f32()
+    let i: u64 = 0u64
+    while i < n {
+        let halton_index = (i + 1u64).to_u32()
+        let u1 = ssao_radical_inverse(halton_index, SSAO_HALTON_BASE_X)
+        let u2 = ssao_radical_inverse(halton_index, SSAO_HALTON_BASE_Y)
+        let (dx, dy, dz) = ssao_cosine_hemisphere(u1, u2)
+        let t = (i + 1u64).to_f32() / count_f
+        let scale = SSAO_HEMISPHERE_MIN_SCALE +
+            SSAO_HEMISPHERE_SCALE_RANGE * (t * t)
+        let base = i * 3u64
+        out_xyz[base] = dx * scale
+        out_xyz[base + 1u64] = dy * scale
+        out_xyz[base + 2u64] = dz * scale
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: golden-angle Vogel disk offsets.
+//
+// For each i in 0..count:
+//     r     = sqrt((i + 0.5) / count)
+//     theta = i * 2.39996323 + angle_offset
+//     out_uv[2*i .. 2*i+2] = (r * cos(theta), r * sin(theta))
+// Every offset lies inside the unit disk and rotates rigidly with
+// `angle_offset`.
+//
+// Returns count, or -1 when count is outside 1..64, `angle_offset` is not
+// finite, or `out_uv` has fewer than count * 2 elements. Output is untouched
+// on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_gen_vogel_disk(
+    count: u32,
+    angle_offset: f32,
+    mut out_uv: [f32],
+) -> i32 {
+    if count < 1u32 || count > 64u32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(angle_offset) {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if out_uv.len() < n * 2u64 {
+        return -1i32
+    }
+
+    let count_f = count.to_f32()
+    let i: u64 = 0u64
+    while i < n {
+        let fi = i.to_f32()
+        let r = std.f32.sqrt((fi + 0.5f32) / count_f)
+        let theta = fi * SSAO_GOLDEN_ANGLE + angle_offset
+        let base = i * 2u64
+        out_uv[base] = r * std.f32.cos(theta)
+        out_uv[base + 1u64] = r * std.f32.sin(theta)
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: joint-bilateral depth-aware blur of a single AO row.
+//
+// For each pixel x in 0..width and offset k in -radius..radius:
+//     nx = clamp(x + k, 0, width - 1)
+//     w  = exp(-0.5 * (k / sigma_spatial)^2
+//              - 0.5 * ((depth[nx] - depth[x]) / sigma_depth)^2)
+//     ao_out[x] = sum(w * ao_in[nx]) / sum(w)
+// Depth discontinuities therefore do not bleed AO across edges while
+// same-depth neighborhoods are smoothed spatially.
+//
+// Returns width, or -1 when width is 0 / overflows i32, radius is outside
+// 1..8, either sigma is non-finite / non-positive, or any slice has fewer
+// than `width` elements. Output is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_joint_bilateral_depth_row(
+    ao_in: [f32],
+    depth_in: [f32],
+    width: u32,
+    radius: u32,
+    sigma_spatial: f32,
+    sigma_depth: f32,
+    mut ao_out: [f32],
+) -> i32 {
+    if width < 1u32 || width > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if radius < 1u32 || radius > 8u32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(sigma_spatial) || !(sigma_spatial > 0.0f32) {
+        return -1i32
+    }
+    if !std.f32.is_finite(sigma_depth) || !(sigma_depth > 0.0f32) {
+        return -1i32
+    }
+    let w = width.to_u64()
+    if ao_in.len() < w || depth_in.len() < w || ao_out.len() < w {
+        return -1i32
+    }
+
+    let r = radius.to_i64()
+    let max_x = width.to_i64() - 1i64
+    let x: u64 = 0u64
+    while x < w {
+        let xi = x.to_i64()
+        let dc = depth_in[x]
+        let acc: f32 = 0.0f32
+        let wsum: f32 = 0.0f32
+        let k: i64 = -r
+        while k <= r {
+            let raw = xi + k
+            let nx_i = if raw < 0i64 {
+                0i64
+            } else if raw > max_x {
+                max_x
+            } else {
+                raw
+            }
+            let nx = nx_i.to_u64()
+            let ws = k.to_f32() / sigma_spatial
+            let wd = (depth_in[nx] - dc) / sigma_depth
+            let wt = std.f32.exp(
+                -0.5f32 * (ws * ws) - 0.5f32 * (wd * wd),
+            )
+            acc += ao_in[nx] * wt
+            wsum += wt
+            k += 1i64
+        }
+        ao_out[x] = acc / wsum
+        x += 1u64
+    }
+    width.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: linearize [0, 1] D3D / Vulkan / RSX NDC depth to view-space z.
+//
+// For each i in 0..count:
+//     z = clamp(ndc_z[i], 0.0, 1.0)   (NaN maps to 1.0)
+//     out_view_z[i] = (near_z * far_z) / (far_z - z * (far_z - near_z))
+// so z = 0 maps to near_z and z = 1 maps to far_z.
+//
+// Returns count, or -1 when near_z <= 0, far_z <= near_z, either depth is
+// non-finite, count overflows i32, or any slice has fewer than `count`
+// elements. Output is untouched on error; count == 0 writes nothing.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_linearize_depth_batch(
+    ndc_z: [f32],
+    count: u32,
+    near_z: f32,
+    far_z: f32,
+    mut out_view_z: [f32],
+) -> i32 {
+    if !std.f32.is_finite(near_z) || !(near_z > 0.0f32) {
+        return -1i32
+    }
+    if !std.f32.is_finite(far_z) || !(far_z > near_z) {
+        return -1i32
+    }
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if ndc_z.len() < n || out_view_z.len() < n {
+        return -1i32
+    }
+
+    let near_far = near_z * far_z
+    let depth_range = far_z - near_z
+    let i: u64 = 0u64
+    while i < n {
+        let raw = ndc_z[i]
+        let z: f32 = if std.f32.is_nan(raw) {
+            1.0f32
+        } else {
+            std.f32.clamp(raw, 0.0f32, 1.0f32)
+        }
+        out_view_z[i] = near_far / (far_z - z * depth_range)
+        i += 1u64
+    }
+    count.to_i32()
+}

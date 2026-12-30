@@ -1,0 +1,1357 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Portable Blood 0.0.28 rewrite of the 0035xxxx physics/entity cluster from
+// infamous-recomp/ppu_native_hot.h.
+//
+// Kernels (all operate directly on a flat guest-memory byte slice `vm`):
+//   1. native_ppu_003546A0_dispatch   -- ppu_native_003546A0
+//   2. native_ppu_00354F20_dispatch   -- ppu_native_00354F20
+//   3. native_ppu_00354780_active_ptr -- ppu_native_00354780
+//   4. native_ppu_00355188_vec_update -- ppu_native_00355188
+//   5. native_ppu_003530A0_vec_inverse-- ppu_native_003530A0
+//   6. native_ppu_00354D88_dispatch   -- ppu_native_00354D88
+//   7. native_ppu_00355420_transform  -- ppu_native_00355420
+//
+// Guest words are big-endian.  Vector lanes are kept as the raw 32-bit guest
+// words (u32 lanes) and converted to IEEE-754 f32 lanes only for arithmetic,
+// with every multiply/add/sub/div kept unfused and in the lifted evaluation
+// order.  External PPU calls are represented as resolved dispatch descriptors
+// (target/TOC/args) with call results supplied as explicit scalar inputs, so
+// the kernels are deterministic, hardware-agnostic, allocation-free and never
+// trap on out-of-bounds guest addresses.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Shared bounds-checked guest-memory helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_has(vm: [u8], ea: u32, len: u32) -> bool {
+    ea.to_u64() + len.to_u64() <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_ld32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_st32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_ld8(vm: [u8], ea: u32) -> u8 {
+    vm[ea.to_u64()]
+}
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_zero_vec() -> simd<u32, 4> {
+    std.simd.u32x4.splat(0u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_ones_vec() -> simd<u32, 4> {
+    std.simd.u32x4.splat(0xFFFFFFFFu32)
+}
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_ld_vec4(vm: [u8], ea: u32) -> simd<u32, 4> {
+    let off = ea.to_u64()
+    std.simd.u32x4.from_array([
+        std.bytes.load_u32_be(vm, off),
+        std.bytes.load_u32_be(vm, off + 4u64),
+        std.bytes.load_u32_be(vm, off + 8u64),
+        std.bytes.load_u32_be(vm, off + 12u64),
+    ])
+}
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_st_vec4(mut vm: [u8], ea: u32, value: simd<u32, 4>) {
+    let w = std.simd.u32x4.to_array(value)
+    let off = ea.to_u64()
+    std.bytes.store_u32_be_slice(mut vm, off, w[0])
+    std.bytes.store_u32_be_slice(mut vm, off + 4u64, w[1])
+    std.bytes.store_u32_be_slice(mut vm, off + 8u64, w[2])
+    std.bytes.store_u32_be_slice(mut vm, off + 12u64, w[3])
+}
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_quad_ea(ea: u32) -> u32 {
+    ea & 0xFFFFFFF0u32
+}
+
+// ----------------------------------------------------------------------------
+// Raw VMX byte/lane permutations (match v241_lvsl / v241_vperm / alignr /
+// unpack / shuffle_epi32 on big-endian guest vector bytes).
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_vec_to_bytes(v: simd<u32, 4>) -> [u8; 16] {
+    let w = std.simd.u32x4.to_array(v)
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let x = w[i]
+        let base = i * 4u64
+        out[base] = (x >> 24u32).to_u8()
+        out[base + 1u64] = (x >> 16u32).to_u8()
+        out[base + 2u64] = (x >> 8u32).to_u8()
+        out[base + 3u64] = x.to_u8()
+        i += 1u64
+    }
+    out
+}
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_vec_from_bytes(b: [u8; 16]) -> simd<u32, 4> {
+    std.simd.u32x4.from_array([
+        (b[0].to_u32() << 24u32)
+            | (b[1].to_u32() << 16u32)
+            | (b[2].to_u32() << 8u32)
+            | b[3].to_u32(),
+        (b[4].to_u32() << 24u32)
+            | (b[5].to_u32() << 16u32)
+            | (b[6].to_u32() << 8u32)
+            | b[7].to_u32(),
+        (b[8].to_u32() << 24u32)
+            | (b[9].to_u32() << 16u32)
+            | (b[10].to_u32() << 8u32)
+            | b[11].to_u32(),
+        (b[12].to_u32() << 24u32)
+            | (b[13].to_u32() << 16u32)
+            | (b[14].to_u32() << 8u32)
+            | b[15].to_u32(),
+    ])
+}
+
+// _mm_alignr_epi8(a, b, imm): (b || a) >> imm bytes.
+@inline
+@overflow(wrap)
+priv fn p003546a0_alignr(a: simd<u32, 4>, b: simd<u32, 4>, imm: u32) -> simd<u32, 4> {
+    let ab = p003546a0_vec_to_bytes(a)
+    let bb = p003546a0_vec_to_bytes(b)
+    let out: [u8; 16] = [0u8; 16]
+    let shift = imm.to_u64()
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let p = i + shift
+        out[i] = if p < 16u64 { bb[p] } else { ab[p - 16u64] }
+        i += 1u64
+    }
+    p003546a0_vec_from_bytes(out)
+}
+
+// PPC vperm: selector low 4 bits index; bit 4 selects source b.
+@inline
+@overflow(wrap)
+priv fn p003546a0_vperm(a: simd<u32, 4>, b: simd<u32, 4>, c: simd<u32, 4>) -> simd<u32, 4> {
+    let ab = p003546a0_vec_to_bytes(a)
+    let bb = p003546a0_vec_to_bytes(b)
+    let cb = p003546a0_vec_to_bytes(c)
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let sel = cb[i]
+        let idx = (sel & 0x0Fu8).to_u64()
+        out[i] = if (sel & 0x10u8) != 0u8 { bb[idx] } else { ab[idx] }
+        i += 1u64
+    }
+    p003546a0_vec_from_bytes(out)
+}
+
+// lvsl base byte: bytes (base + i) mod 256.
+@inline
+@overflow(wrap)
+priv fn p003546a0_lvsl(base: u8) -> simd<u32, 4> {
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = (base.to_u32() + i.to_u32()).to_u8()
+        i += 1u64
+    }
+    p003546a0_vec_from_bytes(out)
+}
+
+// _mm_shuffle_epi32(v, imm).
+@inline
+@overflow(wrap)
+priv fn p003546a0_shuffle32(v: simd<u32, 4>, imm: u32) -> simd<u32, 4> {
+    let w = std.simd.u32x4.to_array(v)
+    let i0 = (imm & 3u32).to_u64()
+    let i1 = ((imm >> 2u32) & 3u32).to_u64()
+    let i2 = ((imm >> 4u32) & 3u32).to_u64()
+    let i3 = ((imm >> 6u32) & 3u32).to_u64()
+    std.simd.u32x4.from_array([w[i0], w[i1], w[i2], w[i3]])
+}
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_splat_lane(v: simd<u32, 4>, lane: u32) -> simd<u32, 4> {
+    let w = std.simd.u32x4.to_array(v)
+    let l = (lane & 3u32).to_u64()
+    let x = w[l]
+    std.simd.u32x4.from_array([x, x, x, x])
+}
+
+// _mm_unpacklo_epi32 / _mm_unpackhi_epi32.
+@inline
+@overflow(wrap)
+priv fn p003546a0_unpacklo32(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
+    let wa = std.simd.u32x4.to_array(a)
+    let wb = std.simd.u32x4.to_array(b)
+    std.simd.u32x4.from_array([wa[0], wb[0], wa[1], wb[1]])
+}
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_unpackhi32(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
+    let wa = std.simd.u32x4.to_array(a)
+    let wb = std.simd.u32x4.to_array(b)
+    std.simd.u32x4.from_array([wa[2], wb[2], wa[3], wb[3]])
+}
+
+// ----------------------------------------------------------------------------
+// Bit-exact guest big-endian f32x4 arithmetic (strictly unfused).
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_to_f32(v: simd<u32, 4>) -> simd<f32, 4> {
+    let w = std.simd.u32x4.to_array(v)
+    std.simd.f32x4.from_array([
+        std.f32.from_bits(w[0]),
+        std.f32.from_bits(w[1]),
+        std.f32.from_bits(w[2]),
+        std.f32.from_bits(w[3]),
+    ])
+}
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_from_f32(v: simd<f32, 4>) -> simd<u32, 4> {
+    let a = std.simd.f32x4.to_array(v)
+    std.simd.u32x4.from_array([
+        std.f32.to_bits(a[0]),
+        std.f32.to_bits(a[1]),
+        std.f32.to_bits(a[2]),
+        std.f32.to_bits(a[3]),
+    ])
+}
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_vadd(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
+    p003546a0_from_f32(std.simd.f32x4.add(
+        p003546a0_to_f32(a),
+        p003546a0_to_f32(b),
+    ))
+}
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_vsub(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
+    p003546a0_from_f32(std.simd.f32x4.sub(
+        p003546a0_to_f32(a),
+        p003546a0_to_f32(b),
+    ))
+}
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_vmul(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
+    p003546a0_from_f32(std.simd.f32x4.mul(
+        p003546a0_to_f32(a),
+        p003546a0_to_f32(b),
+    ))
+}
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_vdiv(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
+    p003546a0_from_f32(std.simd.f32x4.div(
+        p003546a0_to_f32(a),
+        p003546a0_to_f32(b),
+    ))
+}
+
+// ----------------------------------------------------------------------------
+// Dispatch descriptor helpers
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Ppu0035DispatchCall {
+    pub target: u32,
+    pub toc: u32,
+    pub arg0: u32,
+    pub arg1: u32,
+    pub vtable_ea: u32,
+    pub desc_ea: u32,
+    pub slot_off: u32,
+    pub is_direct: bool,
+}
+
+priv fn Ppu0035DispatchCall.zero() -> Ppu0035DispatchCall {
+    Ppu0035DispatchCall {
+        target: 0u32,
+        toc: 0u32,
+        arg0: 0u32,
+        arg1: 0u32,
+        vtable_ea: 0u32,
+        desc_ea: 0u32,
+        slot_off: 0u32,
+        is_direct: false,
+    }
+}
+
+// Resolve obj -> vtable -> slot_off -> descriptor -> (target, toc).
+@inline
+@overflow(wrap)
+priv fn p003546a0_resolve_vtable(
+    vm: [u8],
+    obj_ea: u32,
+    slot_off: u32,
+) -> (bool, Ppu0035DispatchCall) {
+    let call = Ppu0035DispatchCall.zero()
+    if !p003546a0_has(vm, obj_ea, 4u32) { return (false, call) }
+    let vtable_ea = p003546a0_ld32(vm, obj_ea)
+    let slot_ea = vtable_ea.wrapping_add(slot_off)
+    if !p003546a0_has(vm, slot_ea, 4u32) { return (false, call) }
+    let desc_ea = p003546a0_ld32(vm, slot_ea)
+    if !p003546a0_has(vm, desc_ea, 8u32) { return (false, call) }
+    let target = p003546a0_ld32(vm, desc_ea)
+    let toc = p003546a0_ld32(vm, desc_ea.wrapping_add(4u32))
+    let resolved = Ppu0035DispatchCall {
+        target: target,
+        toc: toc,
+        arg0: obj_ea,
+        arg1: 0u32,
+        vtable_ea: vtable_ea,
+        desc_ea: desc_ea,
+        slot_off: slot_off,
+        is_direct: false,
+    }
+    (true, resolved)
+}
+
+// ============================================================================
+// 1. ppu_native_003546A0 -- vtable dispatch wrapper
+//
+// Reads child = be32(self+0xF4).  When child != 0 and be32(self+0xA8) == 1,
+// calls child->vtable[0x0C] with r3=child and then self->vtable[0x90] with
+// r3=self.  Otherwise only self->vtable[0x90] is called.  Always returns 1.
+// ============================================================================
+
+pub struct Ppu003546A0Result {
+    pub ok: bool,
+    pub child_ea: u32,
+    pub has_child_call: bool,
+    pub call_child: Ppu0035DispatchCall,
+    pub call_self: Ppu0035DispatchCall,
+}
+
+priv fn Ppu003546A0Result.empty() -> Ppu003546A0Result {
+    Ppu003546A0Result {
+        ok: false,
+        child_ea: 0u32,
+        has_child_call: false,
+        call_child: Ppu0035DispatchCall.zero(),
+        call_self: Ppu0035DispatchCall.zero(),
+    }
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_003546A0_dispatch(vm: [u8], self_ea: u32) -> Ppu003546A0Result {
+    let empty = Ppu003546A0Result.empty()
+    let child_slot = self_ea.wrapping_add(0xF4u32)
+    if !p003546a0_has(vm, child_slot, 4u32) { return empty }
+    let child_ea = p003546a0_ld32(vm, child_slot)
+
+    let want_child = false
+    if child_ea != 0u32 {
+        let flag_slot = self_ea.wrapping_add(0xA8u32)
+        if !p003546a0_has(vm, flag_slot, 4u32) { return empty }
+        if p003546a0_ld32(vm, flag_slot) == 1u32 { want_child = true }
+    }
+
+    let call_child = Ppu0035DispatchCall.zero()
+    let has_child_call = false
+    if want_child {
+        let (ok_child, resolved_child) =
+            p003546a0_resolve_vtable(vm, child_ea, 0x0Cu32)
+        if !ok_child { return empty }
+        call_child = resolved_child
+        has_child_call = true
+    }
+
+    let (ok_self, call_self) = p003546a0_resolve_vtable(vm, self_ea, 0x90u32)
+    if !ok_self { return empty }
+
+    Ppu003546A0Result {
+        ok: true,
+        child_ea: child_ea,
+        has_child_call: has_child_call,
+        call_child: call_child,
+        call_self: call_self,
+    }
+}
+
+// ============================================================================
+// 3. ppu_native_00354780 -- active-object pointer probe (pure leaf)
+//
+// obj = be32(self+0x1C).  If obj != 0 and be32(obj+0xA8) != 0xFFFFFFFF,
+// returns obj+0xA0; otherwise returns 0.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00354780_active_ptr(vm: [u8], self_ea: u32) -> u32 {
+    let obj_slot = self_ea.wrapping_add(0x1Cu32)
+    if !p003546a0_has(vm, obj_slot, 4u32) { return 0u32 }
+    let obj_ea = p003546a0_ld32(vm, obj_slot)
+    if obj_ea == 0u32 { return 0u32 }
+    let state_slot = obj_ea.wrapping_add(0xA8u32)
+    if !p003546a0_has(vm, state_slot, 4u32) { return 0u32 }
+    let state = p003546a0_ld32(vm, state_slot)
+    if state == 0xFFFFFFFFu32 { return 0u32 }
+    obj_ea.wrapping_add(0xA0u32)
+}
+
+// ============================================================================
+// 4. ppu_native_00355188 -- pure vector update (fast and early paths)
+//
+// Inputs: vm, TOC (r2), self (r3), initial gpr[10], and VR8/VR11/VR12.
+// Reads the TOC global table and (on the fast path) the parent/transform
+// buffers, then computes the exact VR0/1/2/8/9/10/11/12/13 results.
+// ============================================================================
+
+pub struct Ppu00355188Result {
+    pub ok: bool,
+    pub fast_path: bool,
+    pub vr0: simd<u32, 4>,
+    pub vr1: simd<u32, 4>,
+    pub vr2: simd<u32, 4>,
+    pub vr8: simd<u32, 4>,
+    pub vr9: simd<u32, 4>,
+    pub vr10: simd<u32, 4>,
+    pub vr11: simd<u32, 4>,
+    pub vr12: simd<u32, 4>,
+    pub vr13: simd<u32, 4>,
+    pub r8_out: u32,
+    pub r10_out: u32,
+    pub r11_out: u32,
+}
+
+priv fn Ppu00355188Result.empty() -> Ppu00355188Result {
+    let z = p003546a0_zero_vec()
+    Ppu00355188Result {
+        ok: false,
+        fast_path: false,
+        vr0: z,
+        vr1: z,
+        vr2: z,
+        vr8: z,
+        vr9: z,
+        vr10: z,
+        vr11: z,
+        vr12: z,
+        vr13: z,
+        r8_out: 0u32,
+        r10_out: 0u32,
+        r11_out: 0u32,
+    }
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00355188_vec_update(
+    vm: [u8],
+    toc_ea: u32,
+    self_ea: u32,
+    gpr10_in: u32,
+    vr8_in: simd<u32, 4>,
+    vr11_in: simd<u32, 4>,
+    vr12_in: simd<u32, 4>,
+) -> Ppu00355188Result {
+    let empty = Ppu00355188Result.empty()
+
+    let toc_slot = toc_ea.wrapping_sub(0x7AF0u32)
+    if !p003546a0_has(vm, toc_slot, 4u32) { return empty }
+    let toc_ptr = p003546a0_ld32(vm, toc_slot)
+
+    let flag_slot = self_ea.wrapping_add(0x64u32)
+    if !p003546a0_has(vm, flag_slot, 1u32) { return empty }
+    let flag = p003546a0_ld8(vm, flag_slot)
+
+    let z = p003546a0_zero_vec()
+    let ones = p003546a0_ones_vec()
+    let mask_f = p003546a0_alignr(z, ones, 4u32)  // [FFFFFFFF, FFFFFFFF, FFFFFFFF, 0]
+    let mask_l = p003546a0_alignr(ones, z, 4u32)  // [0, 0, 0, FFFFFFFF]
+
+    let vr8 = vr8_in
+    let vr11 = vr11_in
+    let vr12 = vr12_in
+    let vr13 = mask_f
+    let r10_out = gpr10_in
+    let fast_path = false
+    let ptr_ea = 0u32
+
+    if flag != 0u8 {
+        let ptr_slot = self_ea.wrapping_add(0x1Cu32)
+        if !p003546a0_has(vm, ptr_slot, 4u32) { return empty }
+        ptr_ea = p003546a0_ld32(vm, ptr_slot)
+        vr8 = z
+        vr12 = mask_f
+        vr11 = mask_l
+        r10_out = ptr_ea
+        if ptr_ea != 0u32 { fast_path = true }
+    }
+
+    if fast_path {
+        let parent_slot = self_ea.wrapping_add(0x14u32)
+        let count_slot = self_ea.wrapping_add(0x60u32)
+        let base_slot = ptr_ea.wrapping_add(0xF8u32)
+        let glob_slot = toc_ptr.wrapping_sub(0x7FA8u32)
+        if !p003546a0_has(vm, parent_slot, 4u32)
+            || !p003546a0_has(vm, count_slot, 4u32)
+            || !p003546a0_has(vm, base_slot, 4u32)
+            || !p003546a0_has(vm, glob_slot, 4u32) {
+            return empty
+        }
+        let parent_ea = p003546a0_ld32(vm, parent_slot)
+        let count = p003546a0_ld32(vm, count_slot)
+        let base_ea = p003546a0_ld32(vm, base_slot)
+        let glob_ea = p003546a0_ld32(vm, glob_slot)
+
+        let self90 = p003546a0_quad_ea(self_ea.wrapping_add(0x90u32))
+        let parent80 = p003546a0_quad_ea(parent_ea.wrapping_add(0x80u32))
+        let glob16 = p003546a0_quad_ea(glob_ea)
+        let idx = (count.wrapping_add(1u32) << 6u32) & 0xFFFFFFC0u32
+        let row_unmasked = base_ea.wrapping_add(idx)
+        let row0 = p003546a0_quad_ea(row_unmasked)
+        let row1 = row0.wrapping_add(0x10u32)
+        let row2 = row0.wrapping_add(0x20u32)
+        let row3 = row0.wrapping_add(0x30u32)
+
+        if !p003546a0_has(vm, self90, 16u32)
+            || !p003546a0_has(vm, parent80, 16u32)
+            || !p003546a0_has(vm, glob16, 16u32)
+            || !p003546a0_has(vm, row0, 16u32)
+            || !p003546a0_has(vm, row1, 16u32)
+            || !p003546a0_has(vm, row2, 16u32)
+            || !p003546a0_has(vm, row3, 16u32) {
+            return empty
+        }
+
+        let v1_self = p003546a0_ld_vec4(vm, self90)
+        let glob_vec = p003546a0_ld_vec4(vm, glob16)
+        let v10_glob = p003546a0_splat_lane(glob_vec, 0u32)
+        let v0_parent = p003546a0_ld_vec4(vm, parent80) & vr12
+        let m0 = p003546a0_ld_vec4(vm, row0)
+        let m1 = p003546a0_ld_vec4(vm, row1)
+        let v1_sum = p003546a0_vadd(v1_self, v0_parent)
+        let m2 = p003546a0_ld_vec4(vm, row2)
+        let m3 = p003546a0_ld_vec4(vm, row3)
+
+        // Blend lane 3 from v10_glob into v1_sum; lanes 0..2 stay from v1_sum.
+        let v1_sel = (v1_sum & vr13) | (v10_glob & vr11)
+        let out_v11 = p003546a0_splat_lane(v1_sel, 0u32)
+        let out_v10 = p003546a0_splat_lane(v1_sel, 1u32)
+        let out_v1 = p003546a0_splat_lane(v1_sel, 2u32)
+        let out_v12 = p003546a0_vadd(p003546a0_vmul(m0, out_v11), vr8)
+        let out_v13 = p003546a0_vadd(p003546a0_vmul(m1, out_v10), out_v12)
+        let out_v0 = p003546a0_vadd(p003546a0_vmul(m2, out_v1), out_v13)
+        let out_v2 = p003546a0_vadd(out_v0, m3)
+
+        return Ppu00355188Result {
+            ok: true,
+            fast_path: true,
+            vr0: out_v0,
+            vr1: out_v1,
+            vr2: out_v2,
+            vr8: vr8,
+            vr9: m3,
+            vr10: out_v10,
+            vr11: out_v11,
+            vr12: out_v12,
+            vr13: out_v13,
+            r8_out: parent_ea,
+            r10_out: base_ea,
+            r11_out: row_unmasked,
+        }
+    }
+
+    // loc_00355250: early exit path.
+    let parent_slot = self_ea.wrapping_add(0x14u32)
+    if !p003546a0_has(vm, parent_slot, 4u32) { return empty }
+    let parent_ea = p003546a0_ld32(vm, parent_slot)
+    let parent80 = p003546a0_quad_ea(parent_ea.wrapping_add(0x80u32))
+    let self90 = p003546a0_quad_ea(self_ea.wrapping_add(0x90u32))
+    if !p003546a0_has(vm, parent80, 16u32)
+        || !p003546a0_has(vm, self90, 16u32) {
+        return empty
+    }
+    let v0_raw = p003546a0_ld_vec4(vm, parent80)
+    let out_v1 = p003546a0_ld_vec4(vm, self90)
+    let out_v0 = v0_raw & vr13
+    let out_v2 = p003546a0_vadd(out_v1, out_v0)
+
+    Ppu00355188Result {
+        ok: true,
+        fast_path: false,
+        vr0: out_v0,
+        vr1: out_v1,
+        vr2: out_v2,
+        vr8: vr8,
+        vr9: z,
+        vr10: z,
+        vr11: vr11,
+        vr12: vr12,
+        vr13: vr13,
+        r8_out: 0u32,
+        r10_out: r10_out,
+        r11_out: parent_ea,
+    }
+}
+
+// ============================================================================
+// 5. ppu_native_003530A0 -- 3x3 matrix inverse / transform vector math
+//
+// `stack_ea` is the frame base (r1); the caller (func_00355300) populates the
+// three 16-byte vectors at stack_ea+0x70, +0x80 and +0x90.  The kernel reads
+// those plus the TOC global vector, performs the exact byte-permuted vector
+// math, and returns all committed VR results.  The tail-call target
+// func_00351928 is constant metadata (not invoked here).
+// ============================================================================
+
+pub struct Ppu003530A0Result {
+    pub ok: bool,
+    pub setup_arg_r4: u32,
+    pub vr0: simd<u32, 4>,
+    pub vr1: simd<u32, 4>,
+    pub vr2: simd<u32, 4>,
+    pub vr3: simd<u32, 4>,
+    pub vr4: simd<u32, 4>,
+    pub vr5: simd<u32, 4>,
+    pub vr6: simd<u32, 4>,
+    pub vr7: simd<u32, 4>,
+    pub vr8: simd<u32, 4>,
+    pub vr9: simd<u32, 4>,
+    pub vr10: simd<u32, 4>,
+    pub vr11: simd<u32, 4>,
+    pub vr12: simd<u32, 4>,
+    pub vr13: simd<u32, 4>,
+    pub vr17: simd<u32, 4>,
+    pub vr18: simd<u32, 4>,
+    pub vr19: simd<u32, 4>,
+    pub vr31: simd<u32, 4>,
+}
+
+priv fn Ppu003530A0Result.empty() -> Ppu003530A0Result {
+    let z = p003546a0_zero_vec()
+    Ppu003530A0Result {
+        ok: false,
+        setup_arg_r4: 0u32,
+        vr0: z,
+        vr1: z,
+        vr2: z,
+        vr3: z,
+        vr4: z,
+        vr5: z,
+        vr6: z,
+        vr7: z,
+        vr8: z,
+        vr9: z,
+        vr10: z,
+        vr11: z,
+        vr12: z,
+        vr13: z,
+        vr17: z,
+        vr18: z,
+        vr19: z,
+        vr31: z,
+    }
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_003530A0_vec_inverse(
+    vm: [u8],
+    toc_ea: u32,
+    self_ea: u32,
+    stack_ea: u32,
+    vr2: simd<u32, 4>,
+    vr31: simd<u32, 4>,
+) -> Ppu003530A0Result {
+    let empty = Ppu003530A0Result.empty()
+
+    let toc_slot = toc_ea.wrapping_sub(0x7AF4u32)
+    if !p003546a0_has(vm, toc_slot, 4u32) { return empty }
+    let toc_ptr = p003546a0_ld32(vm, toc_slot)
+
+    let arg_slot = self_ea.wrapping_add(4u32)
+    if !p003546a0_has(vm, arg_slot, 4u32) { return empty }
+    let setup_arg = p003546a0_ld32(vm, arg_slot)
+
+    let glob_slot = toc_ptr.wrapping_sub(0x7F30u32)
+    if !p003546a0_has(vm, glob_slot, 4u32) { return empty }
+    let glob_ea = p003546a0_ld32(vm, glob_slot)
+    let glob16 = p003546a0_quad_ea(glob_ea)
+    let s70 = p003546a0_quad_ea(stack_ea.wrapping_add(0x70u32))
+    let s80 = p003546a0_quad_ea(stack_ea.wrapping_add(0x80u32))
+    let s90 = p003546a0_quad_ea(stack_ea.wrapping_add(0x90u32))
+
+    if !p003546a0_has(vm, glob16, 16u32)
+        || !p003546a0_has(vm, s70, 16u32)
+        || !p003546a0_has(vm, s80, 16u32)
+        || !p003546a0_has(vm, s90, 16u32) {
+        return empty
+    }
+
+    let z = p003546a0_zero_vec()
+    let ones = p003546a0_ones_vec()
+    let v3 = z
+    let v9 = z
+
+    let v17 = p003546a0_ld_vec4(vm, glob16)
+    let v8 = p003546a0_ld_vec4(vm, s80)
+    let v10_init = p003546a0_ld_vec4(vm, s70)
+    let v1_init = p003546a0_ld_vec4(vm, s90)
+
+    let v0_ctrl = p003546a0_lvsl(0u8)
+    let v12_lvsl = p003546a0_lvsl(12u8)
+    let v12_perm = p003546a0_vperm(v0_ctrl, v0_ctrl, v12_lvsl)
+    let v7 = p003546a0_alignr(z, ones, 4u32)
+    let v12 = p003546a0_alignr(v0_ctrl, v12_perm, 8u32)
+
+    let v31_masked = vr2 & v7
+    let v11_p = p003546a0_vperm(v8, v8, v12)
+    let v0_p = p003546a0_vperm(v10_init, v10_init, v12)
+    let v13_p = p003546a0_vperm(v1_init, v1_init, v12)
+
+    let v19 = p003546a0_splat_lane(v31_masked, 0u32)
+    let v6 = p003546a0_vadd(p003546a0_vmul(v10_init, v11_p), v9)
+    let v5 = p003546a0_vadd(p003546a0_vmul(v1_init, v0_p), v9)
+    let v18 = p003546a0_splat_lane(v31_masked, 1u32)
+    let v31_splat2 = p003546a0_splat_lane(v31_masked, 2u32)
+    let v4 = p003546a0_vadd(p003546a0_vmul(v8, v13_p), v9)
+
+    let v0_sub = p003546a0_vsub(v6, p003546a0_vmul(v0_p, v8))
+    let v13_sub = p003546a0_vsub(v5, p003546a0_vmul(v13_p, v10_init))
+    let v11_sub = p003546a0_vsub(v4, p003546a0_vmul(v11_p, v1_init))
+
+    let v0_perm = p003546a0_vperm(v0_sub, v0_sub, v12)
+    let v13_perm = p003546a0_vperm(v13_sub, v13_sub, v12)
+    let v1_mul = p003546a0_vadd(p003546a0_vmul(v0_perm, v1_init), v9)
+    let v11_perm = p003546a0_vperm(v11_sub, v11_sub, v12)
+
+    let v10_u = p003546a0_unpacklo32(v13_perm, v3)
+    let v13_u = p003546a0_unpackhi32(v13_perm, v3)
+    let v2_u = p003546a0_unpacklo32(v11_perm, v0_perm)
+    let v11_u = p003546a0_unpackhi32(v11_perm, v0_perm)
+    let v12_u = p003546a0_unpacklo32(v2_u, v10_u)
+    let v11_f0 = p003546a0_unpacklo32(v11_u, v13_u)
+    let v2_f0 = p003546a0_unpackhi32(v2_u, v10_u)
+
+    let v0_rot = p003546a0_alignr(v1_mul, v1_mul, 4u32)
+    let v13_rot = p003546a0_alignr(v1_mul, v1_mul, 8u32)
+    let v1_sum1 = p003546a0_vadd(v1_mul, v0_rot)
+    let v1_sum2 = p003546a0_vadd(v1_sum1, v13_rot)
+    let v1_splat = p003546a0_splat_lane(v1_sum2, 0u32)
+    let f32_one = std.simd.u32x4.splat(0x3F800000u32)
+    let v0_div = p003546a0_vdiv(f32_one, v1_splat)
+    let v1_a = p003546a0_vsub(v17, p003546a0_vmul(v0_div, v1_splat))
+    let v1_b = p003546a0_vadd(p003546a0_vmul(v1_a, v0_div), v0_div)
+    let v1_f = v1_b & v7
+
+    let v12_a = p003546a0_vadd(p003546a0_vmul(v12_u, v1_f), v9)
+    let v2_a = p003546a0_vadd(p003546a0_vmul(v2_f0, v1_f), v9)
+    let v11_a = p003546a0_vadd(p003546a0_vmul(v11_f0, v1_f), v9)
+    let v12_f = p003546a0_vadd(p003546a0_vmul(v12_a, v19), v9)
+    let v2_b = p003546a0_vadd(p003546a0_vmul(v2_a, v18), v12_f)
+    let v2_f = p003546a0_vadd(p003546a0_vmul(v11_a, v31_splat2), v2_b)
+
+    Ppu003530A0Result {
+        ok: true,
+        setup_arg_r4: setup_arg,
+        vr0: v0_div,
+        vr1: v1_f,
+        vr2: v2_f,
+        vr3: v3,
+        vr4: v4,
+        vr5: v5,
+        vr6: v6,
+        vr7: v7,
+        vr8: v8,
+        vr9: v9,
+        vr10: v10_u,
+        vr11: v11_a,
+        vr12: v12_f,
+        vr13: v13_u,
+        vr17: v17,
+        vr18: v18,
+        vr19: v19,
+        vr31: vr31,
+    }
+}
+
+// ============================================================================
+// 6. ppu_native_00354D88 -- vtable dispatch wrapper
+//
+// Pure-memory decision logic and call-plan resolution for the lifted wrapper.
+// Call results that the original obtains from guest code are explicit inputs:
+//   call1_result          : child vtable[0x08] call result
+//   call2_result          : self  vtable[0x70] call result
+//   call3_result          : self  vtable[0x08] call result
+//   call_00024018_result  : direct func_00024018 call result
+// The returned call plan lists every vtable/direct call in execution order.
+// ============================================================================
+
+pub struct Ppu00354D88Result {
+    pub ok: bool,
+    pub call_count: u8,
+    pub calls: [Ppu0035DispatchCall; 5],
+    pub r4: u32,
+    pub r9: u32,
+    pub path: u8,
+    pub final_compare_equal: bool,
+}
+
+priv fn Ppu00354D88Result.empty() -> Ppu00354D88Result {
+    Ppu00354D88Result {
+        ok: false,
+        call_count: 0u8,
+        calls: [Ppu0035DispatchCall.zero(); 5],
+        r4: 0u32,
+        r9: 0u32,
+        path: 0u8,
+        final_compare_equal: false,
+    }
+}
+
+// Exact lifted field comparison in loc_00354E48:
+//   r0 = ~(uint64_t)field60
+//   r10 = (uint64_t)ppc_sraw((int32_t)r0, 31)
+//   r9 = rlwinm((uint32_t)((r10 ^ r0) - r10 - 1), 1, 31, 31)
+//   result = (int32_t)res8 < (int32_t)r9
+@inline
+@overflow(wrap)
+priv fn p003546a0_00354d88_less(res8: u32, field60: u32) -> bool {
+    let r0: u64 = field60.to_u64() ^ 0xFFFFFFFFFFFFFFFFu64
+    let x: i32 = r0.to_u32().to_i32()
+    let s: i64 = if x < 0i32 { -1i64 } else { 0i64 }
+    let r10: u64 = s.to_u64()
+    let r9: u64 = r10 ^ r0
+    r9 = r9.wrapping_sub(r10)
+    r9 = r9.wrapping_sub(1u64)
+    let low = r9.to_u32()
+    let r9_bit: i32 = ((low >> 31u32) & 1u32).to_i32()
+    res8.to_i32() < r9_bit
+}
+
+@inline
+@overflow(wrap)
+priv fn p003546a0_append_call(
+    mut out: Ppu00354D88Result,
+    call: Ppu0035DispatchCall,
+) {
+    let idx = out.call_count.to_u64()
+    out.calls[idx] = call
+    out.call_count = out.call_count + 1u8
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00354D88_dispatch(
+    vm: [u8],
+    self_ea: u32,
+    call1_result: u32,
+    call2_result: u32,
+    call3_result: u32,
+    call_00024018_result: u32,
+) -> Ppu00354D88Result {
+    let empty = Ppu00354D88Result.empty()
+
+    let child_slot = self_ea.wrapping_add(0xF4u32)
+    if !p003546a0_has(vm, child_slot, 4u32) { return empty }
+    let child_ea = p003546a0_ld32(vm, child_slot)
+
+    let out = Ppu00354D88Result.empty()
+    let r4: u32 = 0u32
+    let r9: u32 = 0u32
+    let path: u8 = 0u8
+    let decided = false
+
+    if child_ea != 0u32 {
+        let (ok_child, call_child) =
+            p003546a0_resolve_vtable(vm, child_ea, 8u32)
+        if !ok_child { return empty }
+        p003546a0_append_call(mut out, call_child)
+        if (call1_result & 0xFFu32) == 0u32 {
+            r4 = 1u32
+            r9 = 1u32
+            path = 1u8
+            decided = true
+        }
+    }
+
+    if !decided {
+        // loc_00354E48: self->vtable[0x70]
+        let (ok_2, call_2) = p003546a0_resolve_vtable(vm, self_ea, 0x70u32)
+        if !ok_2 { return empty }
+        p003546a0_append_call(mut out, call_2)
+
+        let goto_ea4 = true
+        if call2_result != 0u32 {
+            let f60_slot = self_ea.wrapping_add(0x60u32)
+            let res8_slot = call2_result.wrapping_add(8u32)
+            if !p003546a0_has(vm, f60_slot, 4u32)
+                || !p003546a0_has(vm, res8_slot, 4u32) {
+                return empty
+            }
+            let field60 = p003546a0_ld32(vm, f60_slot)
+            let res8 = p003546a0_ld32(vm, res8_slot)
+            if !p003546a0_00354d88_less(res8, field60) {
+                r4 = 1u32
+                r9 = 1u32
+                path = 3u8
+                decided = true
+                goto_ea4 = false
+            } else {
+                path = 4u8
+            }
+        } else {
+            path = 2u8
+        }
+
+        if goto_ea4 && !decided {
+            // loc_00354EA4: self->vtable[0x08]
+            let (ok_3, call_3) = p003546a0_resolve_vtable(vm, self_ea, 8u32)
+            if !ok_3 { return empty }
+            p003546a0_append_call(mut out, call_3)
+
+            let f4_slot = call3_result.wrapping_add(4u32)
+            if !p003546a0_has(vm, f4_slot, 4u32) { return empty }
+            let f4 = p003546a0_ld32(vm, f4_slot).to_i32()
+
+            if f4 > 4i32 && f4 <= 0x44i32 {
+                let f160_slot = self_ea.wrapping_add(0x160u32)
+                if !p003546a0_has(vm, f160_slot, 4u32) { return empty }
+                let f160 = p003546a0_ld32(vm, f160_slot)
+                if f160 != 0u32 {
+                    let direct = Ppu0035DispatchCall.zero()
+                    direct.target = 0x00024018u32
+                    direct.arg0 = f160
+                    direct.is_direct = true
+                    p003546a0_append_call(mut out, direct)
+                    if (call_00024018_result & 0xFFu32) == 0u32 {
+                        r4 = 0u32
+                        r9 = 0u32
+                        path = 7u8
+                    } else {
+                        r4 = 0xFFFFFFFFu32
+                        r9 = 0xFFFFFFFFu32
+                        path = 8u8
+                    }
+                } else {
+                    r4 = 0xFFFFFFFFu32
+                    r9 = 0xFFFFFFFFu32
+                    path = 6u8
+                }
+            } else {
+                r4 = 0xFFFFFFFFu32
+                r9 = 0xFFFFFFFFu32
+                path = 5u8
+            }
+            decided = true
+        }
+    }
+
+    // loc_00354DF4: compare self+0xA8 against r9; conditionally call vt[0x80].
+    let fa8_slot = self_ea.wrapping_add(0xA8u32)
+    if !p003546a0_has(vm, fa8_slot, 4u32) { return empty }
+    let field_a8 = p003546a0_ld32(vm, fa8_slot)
+    let compare_equal = field_a8.to_i32() == r9.to_i32()
+    if !compare_equal {
+        let (ok_final, call_final) =
+            p003546a0_resolve_vtable(vm, self_ea, 0x80u32)
+        if !ok_final { return empty }
+        call_final.arg1 = r4
+        p003546a0_append_call(mut out, call_final)
+    }
+
+    out.ok = true
+    out.r4 = r4
+    out.r9 = r9
+    out.path = path
+    out.final_compare_equal = compare_equal
+    out
+}
+
+// ============================================================================
+// 2. ppu_native_00354F20 -- call self->vtable[0x8C], then func_00354D88
+//
+// The first call's return value (r28) is returned in r3 at function exit.
+// The 00354D88 dispatch plan is resolved with the same self pointer.
+// ============================================================================
+
+pub struct Ppu00354F20Result {
+    pub ok: bool,
+    pub call_vt8c: Ppu0035DispatchCall,
+    pub inner: Ppu00354D88Result,
+    pub return_r3: u32,
+}
+
+priv fn Ppu00354F20Result.empty() -> Ppu00354F20Result {
+    Ppu00354F20Result {
+        ok: false,
+        call_vt8c: Ppu0035DispatchCall.zero(),
+        inner: Ppu00354D88Result.empty(),
+        return_r3: 0u32,
+    }
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00354F20_dispatch(
+    vm: [u8],
+    self_ea: u32,
+    call0_result: u32,
+    call1_result: u32,
+    call2_result: u32,
+    call3_result: u32,
+    call_00024018_result: u32,
+) -> Ppu00354F20Result {
+    let empty = Ppu00354F20Result.empty()
+    let (ok0, call0) = p003546a0_resolve_vtable(vm, self_ea, 0x8Cu32)
+    if !ok0 { return empty }
+    let inner = native_ppu_00354D88_dispatch(
+        vm,
+        self_ea,
+        call1_result,
+        call2_result,
+        call3_result,
+        call_00024018_result,
+    )
+    if !inner.ok { return empty }
+    Ppu00354F20Result {
+        ok: true,
+        call_vt8c: call0,
+        inner: inner,
+        return_r3: call0_result,
+    }
+}
+
+// ============================================================================
+// 7. ppu_native_00355420 -- vector transform + vtable[0x40] call + counter
+//
+// `stack_ea` is the frame base (r1); the caller's vtable[0x40] call writes the
+// four input vectors at stack_ea+0x70, +0x80, +0x90 and +0xA0.  `vr_in[i]`
+// supplies the post-call VR reload values (only needed by the skip path).
+// On the transform path the 3x3 matrix at
+//   obj+0xF8 + ((be32(self+0x60)+1) << 6)
+// transforms the four vectors; the result writes self+0xB0/+0xC0/+0xD0/+0xE0,
+// increments the TOC counter at *(r2-0x7AF0)-0x7FF0 + 0x10000 - 0x4460, and
+// stores the new counter at self+0xF0.
+// ============================================================================
+
+pub struct Ppu00355420Result {
+    pub ok: bool,
+    pub transformed: bool,
+    pub planned_call: Ppu0035DispatchCall,
+    pub counter_value: u32,
+    pub vr0: simd<u32, 4>,
+    pub vr1: simd<u32, 4>,
+    pub vr2: simd<u32, 4>,
+    pub vr3: simd<u32, 4>,
+    pub vr4: simd<u32, 4>,
+    pub vr5: simd<u32, 4>,
+    pub vr6: simd<u32, 4>,
+    pub vr7: simd<u32, 4>,
+    pub vr8: simd<u32, 4>,
+    pub vr9: simd<u32, 4>,
+    pub vr10: simd<u32, 4>,
+    pub vr11: simd<u32, 4>,
+    pub vr12: simd<u32, 4>,
+    pub vr13: simd<u32, 4>,
+    pub vr16: simd<u32, 4>,
+    pub vr17: simd<u32, 4>,
+    pub vr18: simd<u32, 4>,
+    pub vr19: simd<u32, 4>,
+}
+
+priv fn Ppu00355420Result.empty() -> Ppu00355420Result {
+    let z = p003546a0_zero_vec()
+    Ppu00355420Result {
+        ok: false,
+        transformed: false,
+        planned_call: Ppu0035DispatchCall.zero(),
+        counter_value: 0u32,
+        vr0: z,
+        vr1: z,
+        vr2: z,
+        vr3: z,
+        vr4: z,
+        vr5: z,
+        vr6: z,
+        vr7: z,
+        vr8: z,
+        vr9: z,
+        vr10: z,
+        vr11: z,
+        vr12: z,
+        vr13: z,
+        vr16: z,
+        vr17: z,
+        vr18: z,
+        vr19: z,
+    }
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00355420_transform(
+    mut vm: [u8],
+    toc_ea: u32,
+    self_ea: u32,
+    stack_ea: u32,
+    vr_in: [simd<u32, 4>; 20],
+) -> Ppu00355420Result {
+    let empty = Ppu00355420Result.empty()
+
+    let (ok_call, planned_call) =
+        p003546a0_resolve_vtable(vm, self_ea, 0x40u32)
+    if !ok_call { return empty }
+    planned_call.arg0 = stack_ea.wrapping_add(0x70u32)
+    planned_call.arg1 = self_ea
+
+    let toc_slot = toc_ea.wrapping_sub(0x7AF0u32)
+    if !p003546a0_has(vm, toc_slot, 4u32) { return empty }
+    let toc_ptr = p003546a0_ld32(vm, toc_slot)
+
+    let counter_slot = toc_ptr.wrapping_sub(0x7FF0u32)
+    if !p003546a0_has(vm, counter_slot, 4u32) { return empty }
+    let counter_base = p003546a0_ld32(vm, counter_slot)
+    let counter_ea = counter_base
+        .wrapping_add(0x10000u32)
+        .wrapping_sub(0x4460u32)
+
+    let flag_slot = self_ea.wrapping_add(0x64u32)
+    if !p003546a0_has(vm, flag_slot, 1u32) { return empty }
+    let flag = p003546a0_ld8(vm, flag_slot)
+
+    let s70 = p003546a0_quad_ea(stack_ea.wrapping_add(0x70u32))
+    let s80 = p003546a0_quad_ea(stack_ea.wrapping_add(0x80u32))
+    let s90 = p003546a0_quad_ea(stack_ea.wrapping_add(0x90u32))
+    let sA0 = p003546a0_quad_ea(stack_ea.wrapping_add(0xA0u32))
+    if !p003546a0_has(vm, s70, 16u32)
+        || !p003546a0_has(vm, s80, 16u32)
+        || !p003546a0_has(vm, s90, 16u32)
+        || !p003546a0_has(vm, sA0, 16u32) {
+        return empty
+    }
+
+    let do_transform = false
+    let obj_ea = 0u32
+    if flag != 0u8 {
+        let obj_slot = self_ea.wrapping_add(0x1Cu32)
+        if !p003546a0_has(vm, obj_slot, 4u32) { return empty }
+        obj_ea = p003546a0_ld32(vm, obj_slot)
+        if obj_ea != 0u32 { do_transform = true }
+    }
+
+    let matrix_ea = 0u32
+    if do_transform {
+        let count_slot = self_ea.wrapping_add(0x60u32)
+        let base_slot = obj_ea.wrapping_add(0xF8u32)
+        if !p003546a0_has(vm, count_slot, 4u32)
+            || !p003546a0_has(vm, base_slot, 4u32) {
+            return empty
+        }
+        let count = p003546a0_ld32(vm, count_slot)
+        let base = p003546a0_ld32(vm, base_slot)
+        let idx = (count.wrapping_add(1u32) << 6u32) & 0xFFFFFFC0u32
+        matrix_ea = p003546a0_quad_ea(base.wrapping_add(idx))
+        if !p003546a0_has(vm, matrix_ea, 64u32) { return empty }
+    }
+
+    let dst_b0 = p003546a0_quad_ea(self_ea.wrapping_add(0xB0u32))
+    let dst_c0 = p003546a0_quad_ea(self_ea.wrapping_add(0xC0u32))
+    let dst_d0 = p003546a0_quad_ea(self_ea.wrapping_add(0xD0u32))
+    let dst_e0 = p003546a0_quad_ea(self_ea.wrapping_add(0xE0u32))
+    let f0_slot = self_ea.wrapping_add(0xF0u32)
+    if !p003546a0_has(vm, dst_b0, 16u32)
+        || !p003546a0_has(vm, dst_c0, 16u32)
+        || !p003546a0_has(vm, dst_d0, 16u32)
+        || !p003546a0_has(vm, dst_e0, 16u32)
+        || !p003546a0_has(vm, f0_slot, 4u32)
+        || !p003546a0_has(vm, counter_ea, 4u32) {
+        return empty
+    }
+
+    let a = p003546a0_ld_vec4(vm, s70)
+    let b = p003546a0_ld_vec4(vm, s80)
+    let c = p003546a0_ld_vec4(vm, s90)
+    let d = p003546a0_ld_vec4(vm, sA0)
+
+    // Skip-path defaults: VR0/1/11/12 come from the stack buffers, while the
+    // remaining committed VRs are the post-call reload values.
+    let out_v0 = a
+    let out_v1 = c
+    let out_v2 = vr_in[2]
+    let out_v3 = vr_in[3]
+    let out_v4 = vr_in[4]
+    let out_v5 = vr_in[5]
+    let out_v6 = vr_in[6]
+    let out_v7 = vr_in[7]
+    let out_v8 = vr_in[8]
+    let out_v9 = vr_in[9]
+    let out_v10 = vr_in[10]
+    let out_v11 = b
+    let out_v12 = d
+    let out_v13 = vr_in[13]
+    let out_v16 = vr_in[16]
+    let out_v17 = vr_in[17]
+    let out_v18 = vr_in[18]
+    let out_v19 = vr_in[19]
+
+    let transformed = false
+    if do_transform {
+        let m0 = p003546a0_ld_vec4(vm, matrix_ea)
+        let m1 = p003546a0_ld_vec4(vm, matrix_ea.wrapping_add(0x10u32))
+        let m2 = p003546a0_ld_vec4(vm, matrix_ea.wrapping_add(0x20u32))
+        let m3 = p003546a0_ld_vec4(vm, matrix_ea.wrapping_add(0x30u32))
+        let z = p003546a0_zero_vec()
+
+        let s_a0 = p003546a0_splat_lane(a, 0u32)
+        let s_a1 = p003546a0_splat_lane(a, 1u32)
+        let s_a2 = p003546a0_splat_lane(a, 2u32)
+        let s_b0 = p003546a0_splat_lane(b, 0u32)
+        let s_b1 = p003546a0_splat_lane(b, 1u32)
+        let s_b2 = p003546a0_splat_lane(b, 2u32)
+        let s_c0 = p003546a0_splat_lane(c, 0u32)
+        let s_c1 = p003546a0_splat_lane(c, 1u32)
+        let s_c2 = p003546a0_splat_lane(c, 2u32)
+        let s_d0 = p003546a0_splat_lane(d, 0u32)
+        let s_d1 = p003546a0_splat_lane(d, 1u32)
+        let s_d2 = p003546a0_splat_lane(d, 2u32)
+
+        let t_d = p003546a0_vadd(p003546a0_vmul(m0, s_d0), z)
+        let t_a = p003546a0_vadd(p003546a0_vmul(m0, s_a0), z)
+        let t_b = p003546a0_vadd(p003546a0_vmul(m0, s_b0), z)
+        let t_c = p003546a0_vadd(p003546a0_vmul(m0, s_c0), z)
+        let t_d2 = p003546a0_vadd(p003546a0_vmul(m1, s_d1), t_d)
+        let t_a2 = p003546a0_vadd(p003546a0_vmul(m1, s_a1), t_a)
+        let t_b2 = p003546a0_vadd(p003546a0_vmul(m1, s_b1), t_b)
+        let t_c2 = p003546a0_vadd(p003546a0_vmul(m1, s_c1), t_c)
+        let t_d3 = p003546a0_vadd(p003546a0_vmul(m2, s_d2), t_d2)
+        let t_a3 = p003546a0_vadd(p003546a0_vmul(m2, s_a2), t_a2)
+        let t_b3 = p003546a0_vadd(p003546a0_vmul(m2, s_b2), t_b2)
+        let t_c3 = p003546a0_vadd(p003546a0_vmul(m2, s_c2), t_c2)
+        let t_d4 = p003546a0_vadd(t_d3, m3)
+
+        out_v0 = t_a3
+        out_v1 = t_c3
+        out_v2 = s_c0
+        out_v3 = s_b1
+        out_v4 = s_b0
+        out_v5 = s_a1
+        out_v6 = s_c2
+        out_v7 = s_b2
+        out_v8 = s_a2
+        out_v9 = m3
+        out_v10 = t_b2
+        out_v11 = t_b3
+        out_v12 = t_d4
+        out_v13 = t_c2
+        out_v16 = s_d2
+        out_v17 = s_d1
+        out_v18 = s_d0
+        out_v19 = s_c1
+        transformed = true
+    } else if flag != 0u8 {
+        // flag != 0, obj == 0: the lifted body still executes the shuffle
+        // block before jumping to loc_00355550.  v0/v1/v11/v12 remain the
+        // stack vectors and v13 remains the post-call reload value.
+        let s_a0 = p003546a0_splat_lane(a, 0u32)
+        let s_a1 = p003546a0_splat_lane(a, 1u32)
+        let s_a2 = p003546a0_splat_lane(a, 2u32)
+        let s_b0 = p003546a0_splat_lane(b, 0u32)
+        let s_b1 = p003546a0_splat_lane(b, 1u32)
+        let s_b2 = p003546a0_splat_lane(b, 2u32)
+        let s_c0 = p003546a0_splat_lane(c, 0u32)
+        let s_c1 = p003546a0_splat_lane(c, 1u32)
+        let s_c2 = p003546a0_splat_lane(c, 2u32)
+        let s_d0 = p003546a0_splat_lane(d, 0u32)
+        let s_d1 = p003546a0_splat_lane(d, 1u32)
+        let s_d2 = p003546a0_splat_lane(d, 2u32)
+        out_v2 = s_c0
+        out_v3 = s_b1
+        out_v4 = s_b0
+        out_v5 = s_a1
+        out_v6 = s_c2
+        out_v7 = s_b2
+        out_v8 = s_a2
+        out_v9 = p003546a0_zero_vec()
+        out_v10 = s_a0
+        out_v16 = s_d2
+        out_v17 = s_d1
+        out_v18 = s_d0
+        out_v19 = s_c1
+    }
+
+    let old_counter = p003546a0_ld32(vm, counter_ea)
+    let new_counter = old_counter.wrapping_add(1u32)
+
+    p003546a0_st_vec4(mut vm, dst_b0, out_v0)
+    p003546a0_st_vec4(mut vm, dst_c0, out_v11)
+    p003546a0_st_vec4(mut vm, dst_d0, out_v1)
+    p003546a0_st_vec4(mut vm, dst_e0, out_v12)
+    p003546a0_st32(mut vm, counter_ea, new_counter)
+    p003546a0_st32(mut vm, f0_slot, new_counter)
+
+    Ppu00355420Result {
+        ok: true,
+        transformed: transformed,
+        planned_call: planned_call,
+        counter_value: new_counter,
+        vr0: out_v0,
+        vr1: out_v1,
+        vr2: out_v2,
+        vr3: out_v3,
+        vr4: out_v4,
+        vr5: out_v5,
+        vr6: out_v6,
+        vr7: out_v7,
+        vr8: out_v8,
+        vr9: out_v9,
+        vr10: out_v10,
+        vr11: out_v11,
+        vr12: out_v12,
+        vr13: out_v13,
+        vr16: out_v16,
+        vr17: out_v17,
+        vr18: out_v18,
+        vr19: out_v19,
+    }
+}

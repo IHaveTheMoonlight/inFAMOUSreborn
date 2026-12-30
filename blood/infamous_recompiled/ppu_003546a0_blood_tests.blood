@@ -1,0 +1,1183 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, edge-case, out-of-bounds and zero-allocation tests for
+// ppu_003546a0_blood.blood (0035xxxx physics/entity cluster).
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers for every kernel
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn p0035t_za_003546a0(vm: [u8], self_ea: u32) -> Ppu003546A0Result {
+    native_ppu_003546A0_dispatch(vm, self_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn p0035t_za_00354f20(
+    vm: [u8],
+    self_ea: u32,
+    call0_result: u32,
+    call1_result: u32,
+    call2_result: u32,
+    call3_result: u32,
+    call_00024018_result: u32,
+) -> Ppu00354F20Result {
+    native_ppu_00354F20_dispatch(
+        vm,
+        self_ea,
+        call0_result,
+        call1_result,
+        call2_result,
+        call3_result,
+        call_00024018_result,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn p0035t_za_00354780(vm: [u8], self_ea: u32) -> u32 {
+    native_ppu_00354780_active_ptr(vm, self_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn p0035t_za_00355188(
+    vm: [u8],
+    toc_ea: u32,
+    self_ea: u32,
+    gpr10_in: u32,
+    vr8_in: simd<u32, 4>,
+    vr11_in: simd<u32, 4>,
+    vr12_in: simd<u32, 4>,
+) -> Ppu00355188Result {
+    native_ppu_00355188_vec_update(
+        vm,
+        toc_ea,
+        self_ea,
+        gpr10_in,
+        vr8_in,
+        vr11_in,
+        vr12_in,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn p0035t_za_003530a0(
+    vm: [u8],
+    toc_ea: u32,
+    self_ea: u32,
+    stack_ea: u32,
+    vr2: simd<u32, 4>,
+    vr31: simd<u32, 4>,
+) -> Ppu003530A0Result {
+    native_ppu_003530A0_vec_inverse(vm, toc_ea, self_ea, stack_ea, vr2, vr31)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn p0035t_za_00354d88(
+    vm: [u8],
+    self_ea: u32,
+    call1_result: u32,
+    call2_result: u32,
+    call3_result: u32,
+    call_00024018_result: u32,
+) -> Ppu00354D88Result {
+    native_ppu_00354D88_dispatch(
+        vm,
+        self_ea,
+        call1_result,
+        call2_result,
+        call3_result,
+        call_00024018_result,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn p0035t_za_00355420(
+    mut vm: [u8],
+    toc_ea: u32,
+    self_ea: u32,
+    stack_ea: u32,
+    vr_in: [simd<u32, 4>; 20],
+) -> Ppu00355420Result {
+    native_ppu_00355420_transform(mut vm, toc_ea, self_ea, stack_ea, vr_in)
+}
+
+// ----------------------------------------------------------------------------
+// Test helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn p0035t_w32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn p0035t_r32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn p0035t_wvec(mut vm: [u8], ea: u32, v: simd<u32, 4>) {
+    let w = std.simd.u32x4.to_array(v)
+    let off = ea.to_u64()
+    std.bytes.store_u32_be_slice(mut vm, off, w[0])
+    std.bytes.store_u32_be_slice(mut vm, off + 4u64, w[1])
+    std.bytes.store_u32_be_slice(mut vm, off + 8u64, w[2])
+    std.bytes.store_u32_be_slice(mut vm, off + 12u64, w[3])
+}
+
+@inline
+@overflow(wrap)
+priv fn p0035t_rvec(vm: [u8], ea: u32) -> simd<u32, 4> {
+    let off = ea.to_u64()
+    std.simd.u32x4.from_array([
+        std.bytes.load_u32_be(vm, off),
+        std.bytes.load_u32_be(vm, off + 4u64),
+        std.bytes.load_u32_be(vm, off + 8u64),
+        std.bytes.load_u32_be(vm, off + 12u64),
+    ])
+}
+
+@inline
+@overflow(wrap)
+priv fn p0035t_vf(x0: f32, x1: f32, x2: f32, x3: f32) -> simd<u32, 4> {
+    std.simd.u32x4.from_array([
+        std.f32.to_bits(x0),
+        std.f32.to_bits(x1),
+        std.f32.to_bits(x2),
+        std.f32.to_bits(x3),
+    ])
+}
+
+@inline
+@overflow(wrap)
+priv fn p0035t_vw(w0: u32, w1: u32, w2: u32, w3: u32) -> simd<u32, 4> {
+    std.simd.u32x4.from_array([w0, w1, w2, w3])
+}
+
+@inline
+priv fn p0035t_expect_vec(v: simd<u32, 4>, w0: u32, w1: u32, w2: u32, w3: u32) {
+    let a = std.simd.u32x4.to_array(v)
+    assert a[0] == w0
+    assert a[1] == w1
+    assert a[2] == w2
+    assert a[3] == w3
+}
+
+@inline
+priv fn p0035t_expect_vf(v: simd<u32, 4>, x0: f32, x1: f32, x2: f32, x3: f32) {
+    p0035t_expect_vec(
+        v,
+        std.f32.to_bits(x0),
+        std.f32.to_bits(x1),
+        std.f32.to_bits(x2),
+        std.f32.to_bits(x3),
+    )
+}
+
+@inline
+@overflow(wrap)
+priv fn p0035t_set_vt_slot(
+    mut vm: [u8],
+    vtable_ea: u32,
+    slot_off: u32,
+    desc_ea: u32,
+    target: u32,
+    toc: u32,
+) {
+    p0035t_w32(mut vm, vtable_ea.wrapping_add(slot_off), desc_ea)
+    p0035t_w32(mut vm, desc_ea, target)
+    p0035t_w32(mut vm, desc_ea.wrapping_add(4u32), toc)
+}
+
+// ============================================================================
+// 1. native_ppu_003546A0_dispatch
+// ============================================================================
+
+test "003546A0 dispatch resolves child+self calls and self-only paths" {
+    let vm: [u8; 0x1000] = [0u8; 0x1000]
+    let self_ea: u32 = 0x100u32
+    let child_ea: u32 = 0x200u32
+    let self_vt: u32 = 0x300u32
+    let child_vt: u32 = 0x340u32
+
+    p0035t_w32(mut vm, self_ea, self_vt)
+    p0035t_w32(mut vm, child_ea, child_vt)
+    p0035t_set_vt_slot(mut vm, self_vt, 0x90u32, 0x3A0u32, 0x11111111u32, 0x22222222u32)
+    p0035t_set_vt_slot(mut vm, child_vt, 0x0Cu32, 0x3B0u32, 0x33333333u32, 0x44444444u32)
+
+    // child == 0: only self->vtable[0x90] is dispatched.
+    p0035t_w32(mut vm, self_ea.wrapping_add(0xF4u32), 0u32)
+    let r0 = native_ppu_003546A0_dispatch(vm, self_ea)
+    assert r0.ok
+    assert r0.child_ea == 0u32
+    assert !r0.has_child_call
+    assert r0.call_child.target == 0u32
+    assert r0.call_self.target == 0x11111111u32
+    assert r0.call_self.toc == 0x22222222u32
+    assert r0.call_self.arg0 == self_ea
+    assert r0.call_self.vtable_ea == self_vt
+    assert r0.call_self.desc_ea == 0x3A0u32
+    assert r0.call_self.slot_off == 0x90u32
+    assert !r0.call_self.is_direct
+
+    // child != 0, flag == 1: child call then self call.
+    p0035t_w32(mut vm, self_ea.wrapping_add(0xF4u32), child_ea)
+    p0035t_w32(mut vm, self_ea.wrapping_add(0xA8u32), 1u32)
+    let r1 = native_ppu_003546A0_dispatch(vm, self_ea)
+    assert r1.ok
+    assert r1.child_ea == child_ea
+    assert r1.has_child_call
+    assert r1.call_child.target == 0x33333333u32
+    assert r1.call_child.toc == 0x44444444u32
+    assert r1.call_child.arg0 == child_ea
+    assert r1.call_child.vtable_ea == child_vt
+    assert r1.call_child.desc_ea == 0x3B0u32
+    assert r1.call_child.slot_off == 0x0Cu32
+    assert r1.call_self.target == 0x11111111u32
+    assert r1.call_self.toc == 0x22222222u32
+    assert r1.call_self.arg0 == self_ea
+
+    // child != 0, flag != 1: only self call.
+    p0035t_w32(mut vm, self_ea.wrapping_add(0xA8u32), 2u32)
+    let r2 = native_ppu_003546A0_dispatch(vm, self_ea)
+    assert r2.ok
+    assert r2.child_ea == child_ea
+    assert !r2.has_child_call
+    assert r2.call_child.target == 0u32
+    assert r2.call_self.target == 0x11111111u32
+
+    p0035t_w32(mut vm, self_ea.wrapping_add(0xA8u32), 0xFFFFFFFFu32)
+    let r3 = native_ppu_003546A0_dispatch(vm, self_ea)
+    assert r3.ok
+    assert !r3.has_child_call
+}
+
+test "003546A0 dispatch is OOB-safe on fields, vtables and descriptors" {
+    // self+0xF4 out of bounds.
+    let tiny: [u8; 0x100] = [0u8; 0x100]
+    let r0 = native_ppu_003546A0_dispatch(tiny, 0x10u32)
+    assert !r0.ok
+    assert r0.call_self.target == 0u32
+
+    let self_ea: u32 = 0x100u32
+    let child_ea: u32 = 0x200u32
+
+    // child vtable slot 0x0C out of bounds.
+    let vm6: [u8; 0x400] = [0u8; 0x400]
+    p0035t_w32(mut vm6, self_ea, 0x300u32)
+    p0035t_w32(mut vm6, self_ea + 0xF4u32, child_ea)
+    p0035t_w32(mut vm6, self_ea + 0xA8u32, 1u32)
+    p0035t_w32(mut vm6, child_ea, 0x3F8u32)
+    p0035t_set_vt_slot(mut vm6, 0x300u32, 0x90u32, 0x380u32, 1u32, 2u32)
+    let rc = native_ppu_003546A0_dispatch(vm6, self_ea)
+    assert !rc.ok
+
+    // self vtable slot 0x90 out of bounds.
+    let vm7: [u8; 0x400] = [0u8; 0x400]
+    p0035t_w32(mut vm7, self_ea, 0x3F8u32)
+    p0035t_w32(mut vm7, self_ea + 0xF4u32, 0u32)
+    let rs = native_ppu_003546A0_dispatch(vm7, self_ea)
+    assert !rs.ok
+
+    // Child object vtable pointer points at end-of-vm so slot 0x0C is OOB.
+    let vm8: [u8; 0x400] = [0u8; 0x400]
+    p0035t_w32(mut vm8, self_ea, 0x300u32)
+    p0035t_w32(mut vm8, self_ea + 0xF4u32, 0x3F0u32)
+    p0035t_w32(mut vm8, self_ea + 0xA8u32, 1u32)
+    p0035t_w32(mut vm8, 0x3F0u32, 0x3FCu32)
+    p0035t_set_vt_slot(mut vm8, 0x300u32, 0x90u32, 0x380u32, 1u32, 2u32)
+    let r8 = native_ppu_003546A0_dispatch(vm8, self_ea)
+    assert !r8.ok
+}
+
+// ============================================================================
+// 2. native_ppu_00354780_active_ptr
+// ============================================================================
+
+test "00354780 active ptr handles zero, sentinel and normal object" {
+    let vm: [u8; 0x1000] = [0u8; 0x1000]
+    let self_ea: u32 = 0x100u32
+    let obj_ea: u32 = 0x200u32
+
+    p0035t_w32(mut vm, self_ea + 0x1Cu32, 0u32)
+    assert native_ppu_00354780_active_ptr(vm, self_ea) == 0u32
+
+    p0035t_w32(mut vm, self_ea + 0x1Cu32, obj_ea)
+    p0035t_w32(mut vm, obj_ea + 0xA8u32, 0u32)
+    assert native_ppu_00354780_active_ptr(vm, self_ea) == obj_ea + 0xA0u32
+
+    p0035t_w32(mut vm, obj_ea + 0xA8u32, 0xFFFFFFFFu32)
+    assert native_ppu_00354780_active_ptr(vm, self_ea) == 0u32
+
+    p0035t_w32(mut vm, obj_ea + 0xA8u32, 0xFFFFFFFEu32)
+    assert native_ppu_00354780_active_ptr(vm, self_ea) == obj_ea + 0xA0u32
+
+    p0035t_w32(mut vm, obj_ea + 0xA8u32, 1u32)
+    assert native_ppu_00354780_active_ptr(vm, self_ea) == obj_ea + 0xA0u32
+}
+
+test "00354780 active ptr is OOB-safe" {
+    let tiny: [u8; 0x20] = [0u8; 0x20]
+    assert native_ppu_00354780_active_ptr(tiny, 0x10u32) == 0u32
+
+    let vm: [u8; 0x800] = [0u8; 0x800]
+    let self_ea: u32 = 0x100u32
+    p0035t_w32(mut vm, self_ea + 0x1Cu32, 0x780u32)
+    // obj+0xA8 = 0x828 out of bounds.
+    assert native_ppu_00354780_active_ptr(vm, self_ea) == 0u32
+
+    // self+0x1C out of bounds.
+    assert native_ppu_00354780_active_ptr(vm, 0x7F0u32) == 0u32
+}
+
+// ============================================================================
+// 3. native_ppu_00355188_vec_update
+// ============================================================================
+
+test "00355188 fast path matches exact vector math and outputs" {
+    let vm: [u8; 0x4000] = [0u8; 0x4000]
+    let toc_ea: u32 = 0x7C00u32
+    let self_ea: u32 = 0x2000u32
+    let ptr_ea: u32 = 0x2400u32
+    let parent_ea: u32 = 0x2800u32
+
+    // TOC chain: toc_ea-0x7AF0 -> toc_ptr; toc_ptr-0x7FA8 -> glob_ea.
+    p0035t_w32(mut vm, toc_ea.wrapping_sub(0x7AF0u32), 0x8000u32)
+    p0035t_w32(mut vm, 0x8000u32.wrapping_sub(0x7FA8u32), 0x900u32)
+    p0035t_wvec(mut vm, 0x900u32, p0035t_vf(100.0f32, 200.0f32, 300.0f32, 400.0f32))
+
+    // self fields: flag != 0, ptr != 0, parent, count.
+    vm[0x2064] = 1u8
+    p0035t_w32(mut vm, self_ea + 0x14u32, parent_ea)
+    p0035t_w32(mut vm, self_ea + 0x1Cu32, ptr_ea)
+    p0035t_w32(mut vm, self_ea + 0x60u32, 1u32)
+    p0035t_w32(mut vm, ptr_ea + 0xF8u32, 0x3000u32)
+
+    p0035t_wvec(mut vm, 0x2090u32, p0035t_vf(1.0f32, 2.0f32, 3.0f32, 4.0f32))
+    p0035t_wvec(mut vm, 0x2880u32, p0035t_vf(10.0f32, 20.0f32, 30.0f32, 40.0f32))
+    p0035t_wvec(mut vm, 0x3080u32, p0035t_vf(1.0f32, 2.0f32, 3.0f32, 4.0f32))
+    p0035t_wvec(mut vm, 0x3090u32, p0035t_vf(5.0f32, 6.0f32, 7.0f32, 8.0f32))
+    p0035t_wvec(mut vm, 0x30A0u32, p0035t_vf(9.0f32, 10.0f32, 11.0f32, 12.0f32))
+    p0035t_wvec(mut vm, 0x30B0u32, p0035t_vf(13.0f32, 14.0f32, 15.0f32, 16.0f32))
+
+    let vr8_in = p0035t_vf(9.0f32, 9.0f32, 9.0f32, 9.0f32)
+    let vr11_in = p0035t_vf(8.0f32, 8.0f32, 8.0f32, 8.0f32)
+    let vr12_in = p0035t_vf(7.0f32, 7.0f32, 7.0f32, 7.0f32)
+    let r = native_ppu_00355188_vec_update(
+        vm,
+        toc_ea,
+        self_ea,
+        0x12345678u32,
+        vr8_in,
+        vr11_in,
+        vr12_in,
+    )
+    assert r.ok
+    assert r.fast_path
+    p0035t_expect_vf(r.vr0, 418.0f32, 484.0f32, 550.0f32, 616.0f32)
+    p0035t_expect_vf(r.vr1, 33.0f32, 33.0f32, 33.0f32, 33.0f32)
+    p0035t_expect_vf(r.vr2, 431.0f32, 498.0f32, 565.0f32, 632.0f32)
+    p0035t_expect_vf(r.vr8, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    p0035t_expect_vf(r.vr9, 13.0f32, 14.0f32, 15.0f32, 16.0f32)
+    p0035t_expect_vf(r.vr10, 22.0f32, 22.0f32, 22.0f32, 22.0f32)
+    p0035t_expect_vf(r.vr11, 11.0f32, 11.0f32, 11.0f32, 11.0f32)
+    p0035t_expect_vf(r.vr12, 11.0f32, 22.0f32, 33.0f32, 44.0f32)
+    p0035t_expect_vf(r.vr13, 121.0f32, 154.0f32, 187.0f32, 220.0f32)
+    assert r.r8_out == parent_ea
+    assert r.r10_out == 0x3000u32
+    assert r.r11_out == 0x3080u32
+}
+
+test "00355188 early paths preserve masks and input vectors" {
+    let vm: [u8; 0x4000] = [0u8; 0x4000]
+    let toc_ea: u32 = 0x7C00u32
+    p0035t_w32(mut vm, toc_ea.wrapping_sub(0x7AF0u32), 0x8000u32)
+
+    // Early path 1: flag byte == 0 (vr8/vr11/vr12 unchanged).
+    let self1: u32 = 0x2100u32
+    let parent1: u32 = 0x2900u32
+    vm[0x2164] = 0u8
+    p0035t_w32(mut vm, self1 + 0x14u32, parent1)
+    p0035t_wvec(mut vm, 0x2190u32, p0035t_vf(1.0f32, 2.0f32, 3.0f32, 4.0f32))
+    p0035t_wvec(mut vm, 0x2980u32, p0035t_vf(10.0f32, 20.0f32, 30.0f32, 40.0f32))
+    let in8 = p0035t_vf(5.0f32, 6.0f32, 7.0f32, 8.0f32)
+    let in11 = p0035t_vf(9.0f32, 10.0f32, 11.0f32, 12.0f32)
+    let in12 = p0035t_vf(13.0f32, 14.0f32, 15.0f32, 16.0f32)
+    let r1 = native_ppu_00355188_vec_update(
+        vm,
+        toc_ea,
+        self1,
+        0xABCDEF01u32,
+        in8,
+        in11,
+        in12,
+    )
+    assert r1.ok
+    assert !r1.fast_path
+    p0035t_expect_vf(r1.vr0, 10.0f32, 20.0f32, 30.0f32, 0.0f32)
+    p0035t_expect_vf(r1.vr1, 1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    p0035t_expect_vf(r1.vr2, 11.0f32, 22.0f32, 33.0f32, 4.0f32)
+    p0035t_expect_vec(r1.vr8, std.simd.u32x4.to_array(in8)[0], std.simd.u32x4.to_array(in8)[1], std.simd.u32x4.to_array(in8)[2], std.simd.u32x4.to_array(in8)[3])
+    p0035t_expect_vec(r1.vr11, std.simd.u32x4.to_array(in11)[0], std.simd.u32x4.to_array(in11)[1], std.simd.u32x4.to_array(in11)[2], std.simd.u32x4.to_array(in11)[3])
+    p0035t_expect_vec(r1.vr12, std.simd.u32x4.to_array(in12)[0], std.simd.u32x4.to_array(in12)[1], std.simd.u32x4.to_array(in12)[2], std.simd.u32x4.to_array(in12)[3])
+    p0035t_expect_vec(r1.vr13, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0u32)
+    assert r1.r10_out == 0xABCDEF01u32
+    assert r1.r11_out == parent1
+
+    // Early path 2: flag != 0 but ptr (self+0x1C) == 0.
+    let self2: u32 = 0x2200u32
+    let parent2: u32 = 0x2A00u32
+    vm[0x2264] = 1u8
+    p0035t_w32(mut vm, self2 + 0x14u32, parent2)
+    p0035t_w32(mut vm, self2 + 0x1Cu32, 0u32)
+    p0035t_wvec(mut vm, 0x2290u32, p0035t_vf(1.0f32, 1.0f32, 1.0f32, 1.0f32))
+    p0035t_wvec(mut vm, 0x2A80u32, p0035t_vf(10.0f32, 20.0f32, 30.0f32, 40.0f32))
+    let r2 = native_ppu_00355188_vec_update(
+        vm,
+        toc_ea,
+        self2,
+        0x55555555u32,
+        in8,
+        in11,
+        in12,
+    )
+    assert r2.ok
+    assert !r2.fast_path
+    p0035t_expect_vf(r2.vr0, 10.0f32, 20.0f32, 30.0f32, 0.0f32)
+    p0035t_expect_vf(r2.vr1, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    p0035t_expect_vf(r2.vr2, 11.0f32, 21.0f32, 31.0f32, 1.0f32)
+    p0035t_expect_vf(r2.vr8, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    p0035t_expect_vec(r2.vr11, 0u32, 0u32, 0u32, 0xFFFFFFFFu32)
+    p0035t_expect_vec(r2.vr12, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0u32)
+    p0035t_expect_vec(r2.vr13, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0u32)
+    assert r2.r10_out == 0u32
+    assert r2.r11_out == parent2
+}
+
+test "00355188 vec update is OOB-safe" {
+    let tiny: [u8; 0x100] = [0u8; 0x100]
+    let z = p0035t_vf(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let r0 = native_ppu_00355188_vec_update(tiny, 0x100u32, 0x10u32, 0u32, z, z, z)
+    assert !r0.ok
+
+    let vm: [u8; 0x80] = [0u8; 0x80]
+    let r1 = native_ppu_00355188_vec_update(vm, 0x7B00u32, 0x70u32, 0u32, z, z, z)
+    assert !r1.ok
+
+    // Fast path matrix row out of bounds.
+    let vm2: [u8; 0x3100] = [0u8; 0x3100]
+    p0035t_w32(mut vm2, 0x7C00u32 - 0x7AF0u32, 0x8000u32)
+    p0035t_w32(mut vm2, 0x8000u32 - 0x7FA8u32, 0x900u32)
+    p0035t_wvec(mut vm2, 0x900u32, p0035t_vf(1.0f32, 1.0f32, 1.0f32, 1.0f32))
+    let self_ea: u32 = 0x2000u32
+    vm2[0x2064] = 1u8
+    p0035t_w32(mut vm2, self_ea + 0x14u32, 0x2800u32)
+    p0035t_w32(mut vm2, self_ea + 0x1Cu32, 0x2400u32)
+    p0035t_w32(mut vm2, self_ea + 0x60u32, 1u32)
+    p0035t_w32(mut vm2, 0x24F8u32, 0x30C0u32) // row0 = 0x3140 > len
+    let r2 = native_ppu_00355188_vec_update(vm2, 0x7C00u32, self_ea, 0u32, z, z, z)
+    assert !r2.ok
+}
+
+// ============================================================================
+// 4. native_ppu_003530A0_vec_inverse
+// ============================================================================
+
+test "003530A0 vector inverse matches exact byte-permuted math" {
+    let vm: [u8; 0x4000] = [0u8; 0x4000]
+    let toc_ea: u32 = 0x7C00u32
+    let self_ea: u32 = 0x1000u32
+    let stack_ea: u32 = 0x2000u32
+
+    p0035t_w32(mut vm, toc_ea.wrapping_sub(0x7AF4u32), 0x8000u32)
+    p0035t_w32(mut vm, 0x8000u32.wrapping_sub(0x7F30u32), 0x900u32)
+    p0035t_wvec(mut vm, 0x900u32, p0035t_vf(10.0f32, 20.0f32, 30.0f32, 40.0f32))
+    p0035t_w32(mut vm, self_ea + 4u32, 0x2468ACE0u32)
+
+    p0035t_wvec(mut vm, 0x2070u32, p0035t_vf(1.0f32, 0.0f32, 0.0f32, 0.0f32))
+    p0035t_wvec(mut vm, 0x2080u32, p0035t_vf(0.0f32, 1.0f32, 0.0f32, 0.0f32))
+    p0035t_wvec(mut vm, 0x2090u32, p0035t_vf(0.0f32, 0.0f32, 1.0f32, 0.0f32))
+
+    let vr2 = p0035t_vf(2.0f32, 3.0f32, 4.0f32, 5.0f32)
+    let vr31 = p0035t_vf(7.0f32, 8.0f32, 9.0f32, 10.0f32)
+    let r = native_ppu_003530A0_vec_inverse(
+        vm,
+        toc_ea,
+        self_ea,
+        stack_ea,
+        vr2,
+        vr31,
+    )
+    assert r.ok
+    assert r.setup_arg_r4 == 0x2468ACE0u32
+    p0035t_expect_vf(r.vr0, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    p0035t_expect_vf(r.vr1, 10.0f32, 20.0f32, 30.0f32, 0.0f32)
+    p0035t_expect_vf(r.vr2, 20.0f32, 60.0f32, 120.0f32, 0.0f32)
+    p0035t_expect_vf(r.vr3, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    p0035t_expect_vf(r.vr4, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    p0035t_expect_vf(r.vr5, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    p0035t_expect_vf(r.vr6, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    p0035t_expect_vec(r.vr7, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0u32)
+    p0035t_expect_vf(r.vr8, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    p0035t_expect_vf(r.vr9, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    p0035t_expect_vf(r.vr10, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    p0035t_expect_vf(r.vr11, 0.0f32, 0.0f32, 30.0f32, 0.0f32)
+    p0035t_expect_vf(r.vr12, 20.0f32, 0.0f32, 0.0f32, 0.0f32)
+    p0035t_expect_vf(r.vr13, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    p0035t_expect_vf(r.vr17, 10.0f32, 20.0f32, 30.0f32, 40.0f32)
+    p0035t_expect_vf(r.vr18, 3.0f32, 3.0f32, 3.0f32, 3.0f32)
+    p0035t_expect_vf(r.vr19, 2.0f32, 2.0f32, 2.0f32, 2.0f32)
+    p0035t_expect_vf(r.vr31, 7.0f32, 8.0f32, 9.0f32, 10.0f32)
+}
+
+test "003530A0 vector inverse is OOB-safe" {
+    let z = p0035t_vf(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let tiny: [u8; 0x80] = [0u8; 0x80]
+    let r0 = native_ppu_003530A0_vec_inverse(tiny, 0x100u32, 0x10u32, 0x20u32, z, z)
+    assert !r0.ok
+
+    let vm: [u8; 0x120] = [0u8; 0x120]
+    p0035t_w32(mut vm, 0x7C00u32 - 0x7AF4u32, 0x8000u32)
+    // self+4 is in bounds, but glob slot at 0x8000-0x7F30=0xD0 points to
+    // 0x128 whose aligned 16-byte quadword at 0x120 exceeds len 0x120.
+    p0035t_w32(mut vm, 0x14u32, 0u32)
+    p0035t_w32(mut vm, 0xD0u32, 0x128u32)
+    let r1 = native_ppu_003530A0_vec_inverse(vm, 0x7C00u32, 0x10u32, 0x20u32, z, z)
+    assert !r1.ok
+
+    let vm2: [u8; 0x4000] = [0u8; 0x4000]
+    p0035t_w32(mut vm2, 0x7C00u32 - 0x7AF4u32, 0x8000u32)
+    p0035t_w32(mut vm2, 0x8000u32 - 0x7F30u32, 0x900u32)
+    p0035t_wvec(mut vm2, 0x900u32, p0035t_vf(1.0f32, 1.0f32, 1.0f32, 1.0f32))
+    p0035t_w32(mut vm2, 0x1004u32, 0u32)
+    // stack_ea+0x90 = 0x4030 out of bounds.
+    let r2 = native_ppu_003530A0_vec_inverse(vm2, 0x7C00u32, 0x1000u32, 0x3FC0u32, z, z)
+    assert !r2.ok
+}
+
+// ============================================================================
+// 5. native_ppu_00354D88_dispatch
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn p0035t_setup_00354d88(
+    mut vm: [u8],
+    self_ea: u32,
+    child_ea: u32,
+    self_vt: u32,
+    child_vt: u32,
+) {
+    p0035t_w32(mut vm, self_ea, self_vt)
+    p0035t_w32(mut vm, child_ea, child_vt)
+    p0035t_set_vt_slot(mut vm, self_vt, 0x70u32, 0x600u32, 0x700070u32, 0x700071u32)
+    p0035t_set_vt_slot(mut vm, self_vt, 0x08u32, 0x610u32, 0x800008u32, 0x800009u32)
+    p0035t_set_vt_slot(mut vm, self_vt, 0x80u32, 0x620u32, 0x900080u32, 0x900081u32)
+    p0035t_set_vt_slot(mut vm, child_vt, 0x08u32, 0x630u32, 0xA00008u32, 0xA00009u32)
+}
+
+test "00354D88 dispatch covers all decision branches and call plans" {
+    let vm: [u8; 0x4000] = [0u8; 0x4000]
+    let self_ea: u32 = 0x100u32
+    let child_ea: u32 = 0x200u32
+    let self_vt: u32 = 0x400u32
+    let child_vt: u32 = 0x500u32
+    p0035t_setup_00354d88(mut vm, self_ea, child_ea, self_vt, child_vt)
+
+    // Subcase 1: child == 0, call2 == 0 -> EA4 -> field4 <= 4 -> F10.
+    p0035t_w32(mut vm, self_ea + 0xF4u32, 0u32)
+    p0035t_w32(mut vm, 0x3004u32, 0u32)
+    p0035t_w32(mut vm, self_ea + 0xA8u32, 0xFFFFFFFFu32)
+    let r1 = native_ppu_00354D88_dispatch(vm, self_ea, 0u32, 0u32, 0x3000u32, 0u32)
+    assert r1.ok
+    assert r1.call_count == 2u8
+    assert r1.calls[0].target == 0x700070u32
+    assert r1.calls[0].toc == 0x700071u32
+    assert r1.calls[0].arg0 == self_ea
+    assert r1.calls[1].target == 0x800008u32
+    assert r1.calls[1].toc == 0x800009u32
+    assert r1.r4 == 0xFFFFFFFFu32
+    assert r1.r9 == 0xFFFFFFFFu32
+    assert r1.path == 5u8
+    assert r1.final_compare_equal
+
+    // Subcase 1b: fieldA8 != r9 -> final vt[0x80] call with arg1 = -1.
+    p0035t_w32(mut vm, self_ea + 0xA8u32, 0u32)
+    let r1b = native_ppu_00354D88_dispatch(vm, self_ea, 0u32, 0u32, 0x3000u32, 0u32)
+    assert r1b.ok
+    assert r1b.call_count == 3u8
+    assert r1b.calls[2].target == 0x900080u32
+    assert r1b.calls[2].toc == 0x900081u32
+    assert r1b.calls[2].arg0 == self_ea
+    assert r1b.calls[2].arg1 == 0xFFFFFFFFu32
+    assert r1b.calls[2].slot_off == 0x80u32
+    assert !r1b.final_compare_equal
+
+    // Subcase 2: child call result low byte == 0 -> DEC r4=1,r9=1.
+    p0035t_w32(mut vm, self_ea + 0xF4u32, child_ea)
+    p0035t_w32(mut vm, self_ea + 0xA8u32, 1u32)
+    let r2 = native_ppu_00354D88_dispatch(vm, self_ea, 0x100u32, 0u32, 0x3000u32, 0u32)
+    assert r2.ok
+    assert r2.call_count == 1u8
+    assert r2.calls[0].target == 0xA00008u32
+    assert r2.calls[0].toc == 0xA00009u32
+    assert r2.calls[0].arg0 == child_ea
+    assert r2.calls[0].vtable_ea == child_vt
+    assert r2.calls[0].slot_off == 8u32
+    assert r2.r4 == 1u32
+    assert r2.r9 == 1u32
+    assert r2.path == 1u8
+    assert r2.final_compare_equal
+
+    // Subcase 2b: DEC with final call arg1 = 1.
+    p0035t_w32(mut vm, self_ea + 0xA8u32, 2u32)
+    let r2b = native_ppu_00354D88_dispatch(vm, self_ea, 0x100u32, 0u32, 0x3000u32, 0u32)
+    assert r2b.ok
+    assert r2b.call_count == 2u8
+    assert r2b.calls[1].target == 0x900080u32
+    assert r2b.calls[1].arg1 == 1u32
+    assert !r2b.final_compare_equal
+
+    // Subcase 3: child call nonzero -> E48 call2 == 0 -> EA4 valid range,
+    // f160 != 0, func_00024018 low byte == 0 -> DF4 r4=0,r9=0, no final call.
+    p0035t_w32(mut vm, 0x3004u32, 0x44u32)
+    p0035t_w32(mut vm, self_ea + 0x160u32, 0x260u32)
+    p0035t_w32(mut vm, self_ea + 0xA8u32, 0u32)
+    let r3 = native_ppu_00354D88_dispatch(vm, self_ea, 0x123u32, 0u32, 0x3000u32, 0x100u32)
+    assert r3.ok
+    assert r3.call_count == 4u8
+    assert r3.calls[0].target == 0xA00008u32
+    assert r3.calls[1].target == 0x700070u32
+    assert r3.calls[2].target == 0x800008u32
+    assert r3.calls[3].target == 0x00024018u32
+    assert r3.calls[3].is_direct
+    assert r3.calls[3].arg0 == 0x260u32
+    assert r3.calls[3].toc == 0u32
+    assert r3.r4 == 0u32
+    assert r3.r9 == 0u32
+    assert r3.path == 7u8
+    assert r3.final_compare_equal
+
+    // Subcase 4: same path, fieldA8 mismatch -> final call arg1 = 0.
+    p0035t_w32(mut vm, self_ea + 0xA8u32, 0x12345678u32)
+    let r4 = native_ppu_00354D88_dispatch(vm, self_ea, 0x123u32, 0u32, 0x3000u32, 0x100u32)
+    assert r4.ok
+    assert r4.call_count == 5u8
+    assert r4.calls[4].target == 0x900080u32
+    assert r4.calls[4].arg1 == 0u32
+    assert r4.r4 == 0u32
+    assert r4.r9 == 0u32
+    assert r4.path == 7u8
+    assert !r4.final_compare_equal
+
+    // Subcase 5: call2 result nonzero, field60=0, res8=-1 -> less true -> EA4.
+    // field4=0x44 valid, func_00024018 low byte != 0 -> F10 path 8.
+    p0035t_w32(mut vm, 0x3108u32, 0xFFFFFFFFu32)
+    p0035t_w32(mut vm, self_ea + 0x60u32, 0u32)
+    p0035t_w32(mut vm, self_ea + 0xA8u32, 0xFFFFFFFFu32)
+    let r5 = native_ppu_00354D88_dispatch(vm, self_ea, 0x123u32, 0x3100u32, 0x3000u32, 0x1u32)
+    assert r5.ok
+    assert r5.call_count == 4u8
+    assert r5.calls[0].target == 0xA00008u32
+    assert r5.calls[1].target == 0x700070u32
+    assert r5.calls[2].target == 0x800008u32
+    assert r5.calls[3].target == 0x00024018u32
+    assert r5.r4 == 0xFFFFFFFFu32
+    assert r5.r9 == 0xFFFFFFFFu32
+    assert r5.path == 8u8
+    assert r5.final_compare_equal
+
+    // Subcase 6: field60=0xFFFFFFFF -> r9bit=1; res8=1 -> 1<1 false -> DEC.
+    p0035t_w32(mut vm, 0x3108u32, 1u32)
+    p0035t_w32(mut vm, self_ea + 0x60u32, 0xFFFFFFFFu32)
+    p0035t_w32(mut vm, self_ea + 0xA8u32, 1u32)
+    let r6 = native_ppu_00354D88_dispatch(vm, self_ea, 0x123u32, 0x3100u32, 0x3000u32, 0u32)
+    assert r6.ok
+    assert r6.call_count == 2u8
+    assert r6.calls[0].target == 0xA00008u32
+    assert r6.calls[1].target == 0x700070u32
+    assert r6.r4 == 1u32
+    assert r6.r9 == 1u32
+    assert r6.path == 3u8
+    assert r6.final_compare_equal
+
+    // Subcase 7: field60=0xFFFFFFFF, res8=0 -> 0<1 true -> EA4 path.
+    p0035t_w32(mut vm, 0x3108u32, 0u32)
+    p0035t_w32(mut vm, self_ea + 0xA8u32, 0xFFFFFFFFu32)
+    let r7 = native_ppu_00354D88_dispatch(vm, self_ea, 0x123u32, 0x3100u32, 0x3000u32, 0x2u32)
+    assert r7.ok
+    assert r7.call_count == 4u8
+    assert r7.calls[2].target == 0x800008u32
+    assert r7.calls[3].target == 0x00024018u32
+    assert r7.path == 8u8
+    assert r7.final_compare_equal
+
+    // Subcase 8: EA4 field4 == 4 (boundary reject) and == 0x45 (reject).
+    p0035t_w32(mut vm, self_ea + 0xF4u32, 0u32)
+    p0035t_w32(mut vm, 0x3004u32, 4u32)
+    p0035t_w32(mut vm, self_ea + 0xA8u32, 0xFFFFFFFFu32)
+    let r8 = native_ppu_00354D88_dispatch(vm, self_ea, 0u32, 0u32, 0x3000u32, 0u32)
+    assert r8.ok
+    assert r8.call_count == 2u8
+    assert r8.path == 5u8
+    assert r8.r4 == 0xFFFFFFFFu32
+    assert r8.r9 == 0xFFFFFFFFu32
+    assert r8.final_compare_equal
+
+    p0035t_w32(mut vm, 0x3004u32, 0x45u32)
+    let r9 = native_ppu_00354D88_dispatch(vm, self_ea, 0u32, 0u32, 0x3000u32, 0u32)
+    assert r9.ok
+    assert r9.path == 5u8
+    assert r9.call_count == 2u8
+
+    // Subcase 9: EA4 valid range but self+0x160 == 0 -> F10 path 6.
+    p0035t_w32(mut vm, 0x3004u32, 0x44u32)
+    p0035t_w32(mut vm, self_ea + 0x160u32, 0u32)
+    let r10 = native_ppu_00354D88_dispatch(vm, self_ea, 0u32, 0u32, 0x3000u32, 0u32)
+    assert r10.ok
+    assert r10.call_count == 2u8
+    assert r10.path == 6u8
+    assert r10.r4 == 0xFFFFFFFFu32
+    assert r10.r9 == 0xFFFFFFFFu32
+    assert r10.final_compare_equal
+
+    // Subcase 10: EA4 valid range, f160 nonzero, func_00024018 low byte != 0
+    // -> F10 path 8, direct call recorded.
+    p0035t_w32(mut vm, self_ea + 0x160u32, 0x260u32)
+    let r11 = native_ppu_00354D88_dispatch(vm, self_ea, 0u32, 0u32, 0x3000u32, 0xFFu32)
+    assert r11.ok
+    assert r11.call_count == 3u8
+    assert r11.calls[2].target == 0x00024018u32
+    assert r11.calls[2].arg0 == 0x260u32
+    assert r11.path == 8u8
+    assert r11.r4 == 0xFFFFFFFFu32
+    assert r11.r9 == 0xFFFFFFFFu32
+    assert r11.final_compare_equal
+}
+
+test "00354D88 dispatch is OOB-safe" {
+    let tiny: [u8; 0x100] = [0u8; 0x100]
+    let r0 = native_ppu_00354D88_dispatch(tiny, 0x10u32, 0u32, 0u32, 0u32, 0u32)
+    assert !r0.ok
+    assert r0.call_count == 0u8
+
+    let self_ea: u32 = 0x100u32
+
+    // Self vtable slot 0x70 descriptor TOC out of bounds.
+    let vm: [u8; 0x1000] = [0u8; 0x1000]
+    p0035t_w32(mut vm, self_ea, 0x800u32)
+    p0035t_w32(mut vm, self_ea + 0xF4u32, 0u32)
+    p0035t_w32(mut vm, 0x870u32, 0xFFCu32)
+    p0035t_w32(mut vm, 0xFFCu32, 1u32)
+    let r1 = native_ppu_00354D88_dispatch(vm, self_ea, 0u32, 0u32, 0u32, 0u32)
+    assert !r1.ok
+
+    // call2 result + 8 out of bounds.
+    let vm2: [u8; 0x2000] = [0u8; 0x2000]
+    p0035t_setup_00354d88(mut vm2, self_ea, 0x200u32, 0x400u32, 0x500u32)
+    p0035t_w32(mut vm2, self_ea + 0xF4u32, 0u32)
+    let r2 = native_ppu_00354D88_dispatch(vm2, self_ea, 0u32, 0x1FF8u32, 0u32, 0u32)
+    assert !r2.ok
+
+    // call3 result + 4 out of bounds.
+    let vm3: [u8; 0x2000] = [0u8; 0x2000]
+    p0035t_setup_00354d88(mut vm3, self_ea, 0x200u32, 0x400u32, 0x500u32)
+    p0035t_w32(mut vm3, self_ea + 0xF4u32, 0u32)
+    let r3 = native_ppu_00354D88_dispatch(vm3, self_ea, 0u32, 0u32, 0x1FFCu32, 0u32)
+    assert !r3.ok
+
+    // self+0x160 out of bounds during EA4 valid field range.
+    let vm5: [u8; 0xFE4] = [0u8; 0xFE4]
+    let self2: u32 = 0xE90u32
+    p0035t_setup_00354d88(mut vm5, self2, 0x200u32, 0x400u32, 0x500u32)
+    p0035t_w32(mut vm5, self2 + 0xF4u32, 0u32)
+    p0035t_w32(mut vm5, 0x904u32, 0x44u32)
+    let r4 = native_ppu_00354D88_dispatch(vm5, self2, 0u32, 0u32, 0x900u32, 0u32)
+    assert !r4.ok
+
+    // Final vtable slot 0x80 descriptor TOC out of bounds.
+    let vm6: [u8; 0x1000] = [0u8; 0x1000]
+    p0035t_w32(mut vm6, self_ea, 0x400u32)
+    p0035t_w32(mut vm6, self_ea + 0xF4u32, 0u32)
+    p0035t_set_vt_slot(mut vm6, 0x400u32, 0x70u32, 0x600u32, 0x700070u32, 0x700071u32)
+    p0035t_set_vt_slot(mut vm6, 0x400u32, 0x08u32, 0x610u32, 0x800008u32, 0x800009u32)
+    p0035t_w32(mut vm6, 0x480u32, 0xFFCu32)
+    p0035t_w32(mut vm6, 0xFFCu32, 1u32)
+    // field4 <= 4 -> F10; fieldA8 != -1 -> final resolve slot 0x80 fails.
+    p0035t_w32(mut vm6, 0x904u32, 0u32)
+    p0035t_w32(mut vm6, self_ea + 0xA8u32, 0u32)
+    let r5 = native_ppu_00354D88_dispatch(vm6, self_ea, 0u32, 0u32, 0x900u32, 0u32)
+    assert !r5.ok
+}
+
+// ============================================================================
+// 6. native_ppu_00354F20_dispatch
+// ============================================================================
+
+test "00354F20 resolves vt[0x8C] and nests 00354D88 dispatch" {
+    let vm: [u8; 0x4000] = [0u8; 0x4000]
+    let self_ea: u32 = 0x100u32
+    let self_vt: u32 = 0x400u32
+    p0035t_setup_00354d88(mut vm, self_ea, 0x200u32, self_vt, 0x500u32)
+    p0035t_set_vt_slot(mut vm, self_vt, 0x8Cu32, 0x640u32, 0x8C8C8C8Cu32, 0x8D8D8D8Du32)
+
+    p0035t_w32(mut vm, self_ea + 0xF4u32, 0u32)
+    p0035t_w32(mut vm, 0x3004u32, 0x44u32)
+    p0035t_w32(mut vm, self_ea + 0x160u32, 0u32)
+    p0035t_w32(mut vm, self_ea + 0xA8u32, 0xFFFFFFFFu32)
+
+    let r = native_ppu_00354F20_dispatch(
+        vm,
+        self_ea,
+        0xDEADBEEFu32,
+        0u32,
+        0u32,
+        0x3000u32,
+        0u32,
+    )
+    assert r.ok
+    assert r.return_r3 == 0xDEADBEEFu32
+    assert r.call_vt8c.target == 0x8C8C8C8Cu32
+    assert r.call_vt8c.toc == 0x8D8D8D8Du32
+    assert r.call_vt8c.arg0 == self_ea
+    assert r.call_vt8c.vtable_ea == self_vt
+    assert r.call_vt8c.desc_ea == 0x640u32
+    assert r.call_vt8c.slot_off == 0x8Cu32
+    assert r.inner.ok
+    assert r.inner.call_count == 2u8
+    assert r.inner.calls[0].target == 0x700070u32
+    assert r.inner.calls[1].target == 0x800008u32
+    assert r.inner.r4 == 0xFFFFFFFFu32
+    assert r.inner.r9 == 0xFFFFFFFFu32
+    assert r.inner.path == 6u8
+    assert r.inner.final_compare_equal
+}
+
+test "00354F20 is OOB-safe" {
+    let tiny: [u8; 0x20] = [0u8; 0x20]
+    let r0 = native_ppu_00354F20_dispatch(tiny, 0x10u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+    assert !r0.ok
+    assert r0.return_r3 == 0u32
+}
+
+// ============================================================================
+// 7. native_ppu_00355420_transform
+// ============================================================================
+
+test "00355420 transform updates vectors, counter and VR outputs" {
+    let vm: [u8; 0x4000] = [0u8; 0x4000]
+    let toc_ea: u32 = 0x7C00u32
+    let self_ea: u32 = 0x2000u32
+    let obj_ea: u32 = 0x2800u32
+    let stack_ea: u32 = 0x2200u32
+
+    p0035t_w32(mut vm, toc_ea.wrapping_sub(0x7AF0u32), 0x8000u32)
+    // counter_base wraps to counter_ea = 0x1000.
+    p0035t_w32(mut vm, 0x8000u32.wrapping_sub(0x7FF0u32), 0xFFFF5460u32)
+    p0035t_w32(mut vm, 0x1000u32, 5u32)
+
+    let self_vt: u32 = 0x2400u32
+    p0035t_w32(mut vm, self_ea, self_vt)
+    p0035t_set_vt_slot(mut vm, self_vt, 0x40u32, 0x2500u32, 0x40404040u32, 0x41414141u32)
+    vm[0x2064] = 1u8
+    p0035t_w32(mut vm, self_ea + 0x1Cu32, obj_ea)
+    p0035t_w32(mut vm, self_ea + 0x60u32, 1u32)
+    p0035t_w32(mut vm, obj_ea + 0xF8u32, 0x3000u32)
+
+    // Matrix at 0x3000 + ((1+1)<<6) = 0x3080.
+    p0035t_wvec(mut vm, 0x3080u32, p0035t_vf(1.0f32, 0.0f32, 0.0f32, 0.0f32))
+    p0035t_wvec(mut vm, 0x3090u32, p0035t_vf(0.0f32, 1.0f32, 0.0f32, 0.0f32))
+    p0035t_wvec(mut vm, 0x30A0u32, p0035t_vf(0.0f32, 0.0f32, 1.0f32, 0.0f32))
+    p0035t_wvec(mut vm, 0x30B0u32, p0035t_vf(10.0f32, 20.0f32, 30.0f32, 40.0f32))
+
+    // Stack input vectors at stack_ea+0x70..+0xA0.
+    p0035t_wvec(mut vm, 0x2270u32, p0035t_vf(1.0f32, 2.0f32, 3.0f32, 4.0f32))
+    p0035t_wvec(mut vm, 0x2280u32, p0035t_vf(5.0f32, 6.0f32, 7.0f32, 8.0f32))
+    p0035t_wvec(mut vm, 0x2290u32, p0035t_vf(9.0f32, 10.0f32, 11.0f32, 12.0f32))
+    p0035t_wvec(mut vm, 0x22A0u32, p0035t_vf(13.0f32, 14.0f32, 15.0f32, 16.0f32))
+
+    let vr_in: [simd<u32, 4>; 20] = [std.simd.u32x4.splat(0u32); 20]
+    let r = native_ppu_00355420_transform(mut vm, toc_ea, self_ea, stack_ea, vr_in)
+    assert r.ok
+    assert r.transformed
+    assert r.counter_value == 6u32
+    assert r.planned_call.target == 0x40404040u32
+    assert r.planned_call.toc == 0x41414141u32
+    assert r.planned_call.arg0 == stack_ea + 0x70u32
+    assert r.planned_call.arg1 == self_ea
+    assert r.planned_call.vtable_ea == self_vt
+    assert r.planned_call.desc_ea == 0x2500u32
+    assert r.planned_call.slot_off == 0x40u32
+
+    p0035t_expect_vf(r.vr0, 1.0f32, 2.0f32, 3.0f32, 0.0f32)
+    p0035t_expect_vf(r.vr1, 9.0f32, 10.0f32, 11.0f32, 0.0f32)
+    p0035t_expect_vf(r.vr2, 9.0f32, 9.0f32, 9.0f32, 9.0f32)
+    p0035t_expect_vf(r.vr3, 6.0f32, 6.0f32, 6.0f32, 6.0f32)
+    p0035t_expect_vf(r.vr4, 5.0f32, 5.0f32, 5.0f32, 5.0f32)
+    p0035t_expect_vf(r.vr5, 2.0f32, 2.0f32, 2.0f32, 2.0f32)
+    p0035t_expect_vf(r.vr6, 11.0f32, 11.0f32, 11.0f32, 11.0f32)
+    p0035t_expect_vf(r.vr7, 7.0f32, 7.0f32, 7.0f32, 7.0f32)
+    p0035t_expect_vf(r.vr8, 3.0f32, 3.0f32, 3.0f32, 3.0f32)
+    p0035t_expect_vf(r.vr9, 10.0f32, 20.0f32, 30.0f32, 40.0f32)
+    p0035t_expect_vf(r.vr10, 5.0f32, 6.0f32, 0.0f32, 0.0f32)
+    p0035t_expect_vf(r.vr11, 5.0f32, 6.0f32, 7.0f32, 0.0f32)
+    p0035t_expect_vf(r.vr12, 23.0f32, 34.0f32, 45.0f32, 40.0f32)
+    p0035t_expect_vf(r.vr13, 9.0f32, 10.0f32, 0.0f32, 0.0f32)
+    p0035t_expect_vf(r.vr16, 15.0f32, 15.0f32, 15.0f32, 15.0f32)
+    p0035t_expect_vf(r.vr17, 14.0f32, 14.0f32, 14.0f32, 14.0f32)
+    p0035t_expect_vf(r.vr18, 13.0f32, 13.0f32, 13.0f32, 13.0f32)
+    p0035t_expect_vf(r.vr19, 10.0f32, 10.0f32, 10.0f32, 10.0f32)
+
+    // Guest memory writes: self+0xB0/+0xC0/+0xD0/+0xE0 and counter/f0.
+    p0035t_expect_vf(p0035t_rvec(vm, 0x20B0u32), 1.0f32, 2.0f32, 3.0f32, 0.0f32)
+    p0035t_expect_vf(p0035t_rvec(vm, 0x20C0u32), 5.0f32, 6.0f32, 7.0f32, 0.0f32)
+    p0035t_expect_vf(p0035t_rvec(vm, 0x20D0u32), 9.0f32, 10.0f32, 11.0f32, 0.0f32)
+    p0035t_expect_vf(p0035t_rvec(vm, 0x20E0u32), 23.0f32, 34.0f32, 45.0f32, 40.0f32)
+    assert p0035t_r32(vm, 0x1000u32) == 6u32
+    assert p0035t_r32(vm, 0x20F0u32) == 6u32
+}
+
+test "00355420 skip paths echo vectors and wrap the counter" {
+    let vm: [u8; 0x4000] = [0u8; 0x4000]
+    let toc_ea: u32 = 0x7C00u32
+    p0035t_w32(mut vm, toc_ea.wrapping_sub(0x7AF0u32), 0x8000u32)
+    p0035t_w32(mut vm, 0x8000u32.wrapping_sub(0x7FF0u32), 0xFFFF5460u32)
+    p0035t_w32(mut vm, 0x1000u32, 0xFFFFFFFFu32)
+
+    let self_vt: u32 = 0x2400u32
+    p0035t_w32(mut vm, self_vt + 0x40u32, 0x2500u32)
+    p0035t_w32(mut vm, 0x2500u32, 0x40404040u32)
+    p0035t_w32(mut vm, 0x2504u32, 0x41414141u32)
+
+    let self_ea: u32 = 0x2600u32
+    let stack_ea: u32 = 0x2300u32
+    p0035t_w32(mut vm, self_ea, self_vt)
+    vm[0x2664] = 0u8
+    p0035t_wvec(mut vm, 0x2370u32, p0035t_vf(1.0f32, 2.0f32, 3.0f32, 4.0f32))
+    p0035t_wvec(mut vm, 0x2380u32, p0035t_vf(5.0f32, 6.0f32, 7.0f32, 8.0f32))
+    p0035t_wvec(mut vm, 0x2390u32, p0035t_vf(9.0f32, 10.0f32, 11.0f32, 12.0f32))
+    p0035t_wvec(mut vm, 0x23A0u32, p0035t_vf(13.0f32, 14.0f32, 15.0f32, 16.0f32))
+
+    let vr_in: [simd<u32, 4>; 20] = [std.simd.u32x4.splat(0u32); 20]
+    let i: u64 = 0u64
+    while i < 20u64 {
+        vr_in[i] = std.simd.u32x4.splat(i.to_u32())
+        i += 1u64
+    }
+
+    let r = native_ppu_00355420_transform(mut vm, toc_ea, self_ea, stack_ea, vr_in)
+    assert r.ok
+    assert !r.transformed
+    assert r.counter_value == 0u32
+    assert r.planned_call.arg0 == stack_ea + 0x70u32
+    assert r.planned_call.arg1 == self_ea
+    p0035t_expect_vf(r.vr0, 1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    p0035t_expect_vf(r.vr1, 9.0f32, 10.0f32, 11.0f32, 12.0f32)
+    p0035t_expect_vf(r.vr11, 5.0f32, 6.0f32, 7.0f32, 8.0f32)
+    p0035t_expect_vf(r.vr12, 13.0f32, 14.0f32, 15.0f32, 16.0f32)
+    p0035t_expect_vec(r.vr2, 2u32, 2u32, 2u32, 2u32)
+    p0035t_expect_vec(r.vr3, 3u32, 3u32, 3u32, 3u32)
+    p0035t_expect_vec(r.vr4, 4u32, 4u32, 4u32, 4u32)
+    p0035t_expect_vec(r.vr5, 5u32, 5u32, 5u32, 5u32)
+    p0035t_expect_vec(r.vr6, 6u32, 6u32, 6u32, 6u32)
+    p0035t_expect_vec(r.vr7, 7u32, 7u32, 7u32, 7u32)
+    p0035t_expect_vec(r.vr8, 8u32, 8u32, 8u32, 8u32)
+    p0035t_expect_vec(r.vr9, 9u32, 9u32, 9u32, 9u32)
+    p0035t_expect_vec(r.vr10, 10u32, 10u32, 10u32, 10u32)
+    p0035t_expect_vec(r.vr13, 13u32, 13u32, 13u32, 13u32)
+    p0035t_expect_vec(r.vr16, 16u32, 16u32, 16u32, 16u32)
+    p0035t_expect_vec(r.vr17, 17u32, 17u32, 17u32, 17u32)
+    p0035t_expect_vec(r.vr18, 18u32, 18u32, 18u32, 18u32)
+    p0035t_expect_vec(r.vr19, 19u32, 19u32, 19u32, 19u32)
+
+    p0035t_expect_vf(p0035t_rvec(vm, 0x26B0u32), 1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    p0035t_expect_vf(p0035t_rvec(vm, 0x26C0u32), 5.0f32, 6.0f32, 7.0f32, 8.0f32)
+    p0035t_expect_vf(p0035t_rvec(vm, 0x26D0u32), 9.0f32, 10.0f32, 11.0f32, 12.0f32)
+    p0035t_expect_vf(p0035t_rvec(vm, 0x26E0u32), 13.0f32, 14.0f32, 15.0f32, 16.0f32)
+    assert p0035t_r32(vm, 0x1000u32) == 0u32
+    assert p0035t_r32(vm, 0x26F0u32) == 0u32
+
+    // flag != 0 but ptr self+0x1C == 0 also skips the transform.
+    let self2: u32 = 0x2700u32
+    let stack2: u32 = 0x2C00u32
+    p0035t_w32(mut vm, self2, self_vt)
+    vm[0x2764] = 1u8
+    p0035t_w32(mut vm, self2 + 0x1Cu32, 0u32)
+    p0035t_wvec(mut vm, 0x2C70u32, p0035t_vf(21.0f32, 22.0f32, 23.0f32, 24.0f32))
+    p0035t_wvec(mut vm, 0x2C80u32, p0035t_vf(25.0f32, 26.0f32, 27.0f32, 28.0f32))
+    p0035t_wvec(mut vm, 0x2C90u32, p0035t_vf(29.0f32, 30.0f32, 31.0f32, 32.0f32))
+    p0035t_wvec(mut vm, 0x2CA0u32, p0035t_vf(33.0f32, 34.0f32, 35.0f32, 36.0f32))
+    let r2 = native_ppu_00355420_transform(mut vm, toc_ea, self2, stack2, vr_in)
+    assert r2.ok
+    assert !r2.transformed
+    p0035t_expect_vf(r2.vr0, 21.0f32, 22.0f32, 23.0f32, 24.0f32)
+    p0035t_expect_vf(r2.vr11, 25.0f32, 26.0f32, 27.0f32, 28.0f32)
+    p0035t_expect_vf(r2.vr1, 29.0f32, 30.0f32, 31.0f32, 32.0f32)
+    p0035t_expect_vf(r2.vr12, 33.0f32, 34.0f32, 35.0f32, 36.0f32)
+    // flag != 0 with obj == 0 still commits the shuffle block.
+    p0035t_expect_vf(r2.vr2, 29.0f32, 29.0f32, 29.0f32, 29.0f32)
+    p0035t_expect_vf(r2.vr3, 26.0f32, 26.0f32, 26.0f32, 26.0f32)
+    p0035t_expect_vf(r2.vr4, 25.0f32, 25.0f32, 25.0f32, 25.0f32)
+    p0035t_expect_vf(r2.vr5, 22.0f32, 22.0f32, 22.0f32, 22.0f32)
+    p0035t_expect_vf(r2.vr6, 31.0f32, 31.0f32, 31.0f32, 31.0f32)
+    p0035t_expect_vf(r2.vr7, 27.0f32, 27.0f32, 27.0f32, 27.0f32)
+    p0035t_expect_vf(r2.vr8, 23.0f32, 23.0f32, 23.0f32, 23.0f32)
+    p0035t_expect_vf(r2.vr9, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    p0035t_expect_vf(r2.vr10, 21.0f32, 21.0f32, 21.0f32, 21.0f32)
+    p0035t_expect_vec(r2.vr13, 13u32, 13u32, 13u32, 13u32)
+    p0035t_expect_vf(r2.vr16, 35.0f32, 35.0f32, 35.0f32, 35.0f32)
+    p0035t_expect_vf(r2.vr17, 34.0f32, 34.0f32, 34.0f32, 34.0f32)
+    p0035t_expect_vf(r2.vr18, 33.0f32, 33.0f32, 33.0f32, 33.0f32)
+    p0035t_expect_vf(r2.vr19, 30.0f32, 30.0f32, 30.0f32, 30.0f32)
+    assert p0035t_r32(vm, 0x2700u32) == self_vt
+    assert p0035t_r32(vm, 0x1000u32) == 1u32
+}
+
+test "00355420 transform is OOB-safe and atomic on failure" {
+    let z = p0035t_vf(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let vr_in: [simd<u32, 4>; 20] = [std.simd.u32x4.splat(0u32); 20]
+
+    let tiny: [u8; 0x100] = [0u8; 0x100]
+    let r0 = native_ppu_00355420_transform(mut tiny, 0x100u32, 0x10u32, 0x20u32, vr_in)
+    assert !r0.ok
+
+    // vtable slot 0x40 out of bounds.
+    let vm1: [u8; 0x100] = [0u8; 0x100]
+    p0035t_w32(mut vm1, 0x10u32, 0xF0u32)
+    let r1 = native_ppu_00355420_transform(mut vm1, 0x7C00u32, 0x10u32, 0x20u32, vr_in)
+    assert !r1.ok
+
+    // Stack vector out of bounds; verify no output write occurred.
+    let vm2: [u8; 0x1000] = [0u8; 0x1000]
+    p0035t_w32(mut vm2, 0x7C00u32 - 0x7AF0u32, 0x8000u32)
+    p0035t_w32(mut vm2, 0x8000u32 - 0x7FF0u32, 0xFFFF4480u32) // counter_ea = 0x20
+    p0035t_w32(mut vm2, 0x20u32, 7u32)
+    let self_ea: u32 = 0x200u32
+    let self_vt: u32 = 0x400u32
+    p0035t_w32(mut vm2, self_ea, self_vt)
+    p0035t_set_vt_slot(mut vm2, self_vt, 0x40u32, 0x500u32, 0x11u32, 0x22u32)
+    vm2[0x264] = 0u8
+    p0035t_w32(mut vm2, 0x2B0u32, 0xDEADBEEFu32)
+    let r2 = native_ppu_00355420_transform(mut vm2, 0x7C00u32, self_ea, 0xF80u32, vr_in)
+    assert !r2.ok
+    assert p0035t_r32(vm2, 0x2B0u32) == 0xDEADBEEFu32
+    assert p0035t_r32(vm2, 0x20u32) == 7u32
+
+    // Matrix out of bounds on transform path.
+    let vm3: [u8; 0x3100] = [0u8; 0x3100]
+    p0035t_w32(mut vm3, 0x7C00u32 - 0x7AF0u32, 0x8000u32)
+    p0035t_w32(mut vm3, 0x8000u32 - 0x7FF0u32, 0xFFFF5460u32)
+    p0035t_w32(mut vm3, 0x1000u32, 0u32)
+    let self3: u32 = 0x2000u32
+    p0035t_w32(mut vm3, self3, 0x2400u32)
+    p0035t_set_vt_slot(mut vm3, 0x2400u32, 0x40u32, 0x2500u32, 1u32, 2u32)
+    vm3[0x2064] = 1u8
+    p0035t_w32(mut vm3, self3 + 0x1Cu32, 0x2800u32)
+    p0035t_w32(mut vm3, self3 + 0x60u32, 1u32)
+    p0035t_w32(mut vm3, 0x28F8u32, 0x30C0u32) // matrix 0x3140 > len
+    p0035t_wvec(mut vm3, 0x2270u32, z)
+    p0035t_wvec(mut vm3, 0x2280u32, z)
+    p0035t_wvec(mut vm3, 0x2290u32, z)
+    p0035t_wvec(mut vm3, 0x22A0u32, z)
+    let r3 = native_ppu_00355420_transform(mut vm3, 0x7C00u32, self3, 0x2200u32, vr_in)
+    assert !r3.ok
+
+    // self+0xF0 counter store out of bounds.
+    let vm4: [u8; 0x20F0] = [0u8; 0x20F0]
+    p0035t_w32(mut vm4, 0x7C00u32 - 0x7AF0u32, 0x8000u32)
+    p0035t_w32(mut vm4, 0x8000u32 - 0x7FF0u32, 0xFFFF5460u32)
+    p0035t_w32(mut vm4, 0x1000u32, 0u32)
+    p0035t_w32(mut vm4, self3, 0x1200u32)
+    p0035t_set_vt_slot(mut vm4, 0x1200u32, 0x40u32, 0x1300u32, 1u32, 2u32)
+    vm4[0x2064] = 0u8
+    p0035t_wvec(mut vm4, 0x1C70u32, z)
+    p0035t_wvec(mut vm4, 0x1C80u32, z)
+    p0035t_wvec(mut vm4, 0x1C90u32, z)
+    p0035t_wvec(mut vm4, 0x1CA0u32, z)
+    let r4 = native_ppu_00355420_transform(mut vm4, 0x7C00u32, self3, 0x1C00u32, vr_in)
+    assert !r4.ok
+    assert p0035t_r32(vm4, 0x1000u32) == 0u32
+}
+
+// ============================================================================
+// Zero-allocation budget test across all seven kernels
+// ============================================================================
+
+test "0035 kernels run with zero heap allocations" {
+    let vm: [u8; 0x4000] = [0u8; 0x4000]
+    let toc_ea: u32 = 0x7C00u32
+    p0035t_w32(mut vm, toc_ea.wrapping_sub(0x7AF0u32), 0x8000u32)
+    p0035t_w32(mut vm, toc_ea.wrapping_sub(0x7AF4u32), 0x8000u32)
+    p0035t_w32(mut vm, 0x8000u32.wrapping_sub(0x7FA8u32), 0x900u32)
+    p0035t_w32(mut vm, 0x8000u32.wrapping_sub(0x7F30u32), 0x900u32)
+    p0035t_w32(mut vm, 0x8000u32.wrapping_sub(0x7FF0u32), 0xFFFF5460u32)
+    p0035t_w32(mut vm, 0x1000u32, 0u32)
+
+    // 003546A0 / 00354F20 / 00354D88 setup.
+    let self_ea: u32 = 0x100u32
+    let self_vt: u32 = 0x400u32
+    p0035t_setup_00354d88(mut vm, self_ea, 0x200u32, self_vt, 0x500u32)
+    p0035t_set_vt_slot(mut vm, self_vt, 0x8Cu32, 0x640u32, 0x8C8C8C8Cu32, 0x8D8D8D8Du32)
+    p0035t_w32(mut vm, self_ea + 0xF4u32, 0u32)
+    p0035t_w32(mut vm, self_ea + 0x160u32, 0u32)
+    p0035t_w32(mut vm, self_ea + 0xA8u32, 0xFFFFFFFFu32)
+    p0035t_w32(mut vm, 0x3004u32, 0x44u32)
+
+    let a0 = p0035t_za_003546a0(vm, self_ea)
+    assert a0.ok
+
+    let a1 = p0035t_za_00354f20(vm, self_ea, 1u32, 0u32, 0u32, 0x3000u32, 0u32)
+    assert a1.ok
+
+    // 00354780.
+    let self2: u32 = 0x200u32
+    p0035t_w32(mut vm, self2 + 0x1Cu32, 0u32)
+    assert p0035t_za_00354780(vm, self2) == 0u32
+
+    // 00355188 early path.
+    let self3: u32 = 0x300u32
+    vm[0x364] = 0u8
+    p0035t_w32(mut vm, self3 + 0x14u32, 0x500u32)
+    p0035t_wvec(mut vm, 0x390u32, p0035t_vf(1.0f32, 2.0f32, 3.0f32, 4.0f32))
+    p0035t_wvec(mut vm, 0x580u32, p0035t_vf(5.0f32, 6.0f32, 7.0f32, 8.0f32))
+    let z = p0035t_vf(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let a2 = p0035t_za_00355188(vm, toc_ea, self3, 0u32, z, z, z)
+    assert a2.ok
+
+    // 003530A0.
+    p0035t_w32(mut vm, 0x704u32, 0u32)
+    p0035t_wvec(mut vm, 0x900u32, p0035t_vf(10.0f32, 20.0f32, 30.0f32, 40.0f32))
+    p0035t_wvec(mut vm, 0xA70u32, p0035t_vf(1.0f32, 0.0f32, 0.0f32, 0.0f32))
+    p0035t_wvec(mut vm, 0xA80u32, p0035t_vf(0.0f32, 1.0f32, 0.0f32, 0.0f32))
+    p0035t_wvec(mut vm, 0xA90u32, p0035t_vf(0.0f32, 0.0f32, 1.0f32, 0.0f32))
+    let a3 = p0035t_za_003530a0(
+        vm,
+        toc_ea,
+        0x700u32,
+        0xA00u32,
+        p0035t_vf(2.0f32, 3.0f32, 4.0f32, 5.0f32),
+        p0035t_vf(7.0f32, 8.0f32, 9.0f32, 10.0f32),
+    )
+    assert a3.ok
+
+    let a4 = p0035t_za_00354d88(vm, self_ea, 0u32, 0u32, 0x3000u32, 0u32)
+    assert a4.ok
+
+    // 00355420 skip path.
+    let self4: u32 = 0x1800u32
+    p0035t_w32(mut vm, self4, self_vt)
+    p0035t_set_vt_slot(mut vm, self_vt, 0x40u32, 0x610u32, 1u32, 2u32)
+    vm[0x1864] = 0u8
+    p0035t_wvec(mut vm, 0x1C70u32, z)
+    p0035t_wvec(mut vm, 0x1C80u32, z)
+    p0035t_wvec(mut vm, 0x1C90u32, z)
+    p0035t_wvec(mut vm, 0x1CA0u32, z)
+    let vr_in: [simd<u32, 4>; 20] = [std.simd.u32x4.splat(0u32); 20]
+    let a5 = p0035t_za_00355420(mut vm, toc_ea, self4, 0x1C00u32, vr_in)
+    assert a5.ok
+}

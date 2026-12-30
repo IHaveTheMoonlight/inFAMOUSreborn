@@ -1,0 +1,448 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable GPU-agnostic
+// RSX dual-quaternion skinning, octahedral normal encode/decode, HDR luminance
+// histogram/adaptation, scissor/viewport/clip outcode and cellAudio tanh /
+// limiter / 3-band EQ kernels in ps3_rsx_backend, ps3_rsx_core and
+// ps3_hle_audio.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_skin_oct_fast_kernel_addr(slot) and call them directly on the hot
+// path.
+//
+// Slot map (blood_skin_oct_fast_kernel_count() == 16):
+//   0  blood_skoct_quat_trans_to_dualquat_batch_fast ps3_rsx_backend.native_rsx_quat_trans_to_dualquat_batch
+//   1  blood_skoct_skin_dualquat_4bone_batch_fast    ps3_rsx_backend.native_rsx_skin_dualquat_4bone_batch
+//   2  blood_skoct_quat_slerp_batch_fast             ps3_rsx_backend.native_rsx_quat_slerp_batch
+//   3  blood_skoct_oct_encode_f32_batch_fast         ps3_rsx_backend.native_rsx_oct_encode_f32_batch
+//   4  blood_skoct_oct_decode_f32_batch_fast         ps3_rsx_backend.native_rsx_oct_decode_f32_batch
+//   5  blood_skoct_oct_pack_snorm16_batch_fast       ps3_rsx_backend.native_rsx_oct_pack_snorm16_batch
+//   6  blood_skoct_oct_unpack_snorm16_batch_fast     ps3_rsx_backend.native_rsx_oct_unpack_snorm16_batch
+//   7  blood_skoct_hdr_lum_histogram64_fast          ps3_rsx_backend.native_rsx_hdr_lum_histogram64
+//   8  blood_skoct_hdr_hist_avg_lum_fast             ps3_rsx_backend.native_rsx_hdr_hist_avg_lum
+//   9  blood_skoct_hdr_adapt_exposure_fast           ps3_rsx_backend.native_rsx_hdr_adapt_exposure
+//  10  blood_skoct_scissor_intersect_batch_fast      ps3_rsx_core.native_rsx_scissor_intersect_batch
+//  11  blood_skoct_viewport_transform_batch_fast     ps3_rsx_core.native_rsx_viewport_transform_batch
+//  12  blood_skoct_clip_outcode_batch_fast           ps3_rsx_core.native_rsx_clip_outcode_batch
+//  13  blood_skoct_audio_tanh_saturate_f32x4_fast    ps3_hle_audio.native_audio_tanh_saturate_f32x4
+//  14  blood_skoct_audio_peak_limiter_stereo_fast    ps3_hle_audio.native_audio_peak_limiter_stereo
+//  15  blood_skoct_audio_3band_eq_split_mono_fast    ps3_hle_audio.native_audio_3band_eq_split_mono
+// ============================================================================
+
+extern service RsxSkinOctFastKernels {
+    @c_symbol("blood_skoct_quat_trans_to_dualquat_batch_fast")
+    fn quat_trans_to_dualquat_batch_fast() -> std.ffi.CFn<fn([f32], mut [f32], u32) -> i32>
+    @c_symbol("blood_skoct_skin_dualquat_4bone_batch_fast")
+    fn skin_dualquat_4bone_batch_fast() -> std.ffi.CFn<fn([f32], [f32], [u16], [f32], [f32], u32, mut [f32], mut [f32], u32) -> i32>
+    @c_symbol("blood_skoct_quat_slerp_batch_fast")
+    fn quat_slerp_batch_fast() -> std.ffi.CFn<fn([f32], [f32], f32, mut [f32], u32) -> i32>
+    @c_symbol("blood_skoct_oct_encode_f32_batch_fast")
+    fn oct_encode_f32_batch_fast() -> std.ffi.CFn<fn([f32], mut [f32], u32) -> i32>
+    @c_symbol("blood_skoct_oct_decode_f32_batch_fast")
+    fn oct_decode_f32_batch_fast() -> std.ffi.CFn<fn([f32], mut [f32], u32) -> i32>
+    @c_symbol("blood_skoct_oct_pack_snorm16_batch_fast")
+    fn oct_pack_snorm16_batch_fast() -> std.ffi.CFn<fn([f32], mut [u32], u32) -> i32>
+    @c_symbol("blood_skoct_oct_unpack_snorm16_batch_fast")
+    fn oct_unpack_snorm16_batch_fast() -> std.ffi.CFn<fn([u32], mut [f32], u32) -> i32>
+    @c_symbol("blood_skoct_hdr_lum_histogram64_fast")
+    fn hdr_lum_histogram64_fast() -> std.ffi.CFn<fn([f32], u32, f32, f32, mut [u32]) -> i32>
+    @c_symbol("blood_skoct_hdr_hist_avg_lum_fast")
+    fn hdr_hist_avg_lum_fast() -> std.ffi.CFn<fn([u32], f32, f32, f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_skoct_hdr_adapt_exposure_fast")
+    fn hdr_adapt_exposure_fast() -> std.ffi.CFn<fn(f32, f32, f32, f32, f32, f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_skoct_scissor_intersect_batch_fast")
+    fn scissor_intersect_batch_fast() -> std.ffi.CFn<fn([i32], u32, i32, i32, i32, i32, mut [i32]) -> i32>
+    @c_symbol("blood_skoct_viewport_transform_batch_fast")
+    fn viewport_transform_batch_fast() -> std.ffi.CFn<fn([f32], [f32], [f32], f32, f32, mut [f32], u32) -> i32>
+    @c_symbol("blood_skoct_clip_outcode_batch_fast")
+    fn clip_outcode_batch_fast() -> std.ffi.CFn<fn([f32], mut [u8], u32, u32) -> i32>
+    @c_symbol("blood_skoct_audio_tanh_saturate_f32x4_fast")
+    fn audio_tanh_saturate_f32x4_fast() -> std.ffi.CFn<fn(mut [f32], u32, f32) -> i32>
+    @c_symbol("blood_skoct_audio_peak_limiter_stereo_fast")
+    fn audio_peak_limiter_stereo_fast() -> std.ffi.CFn<fn(mut [f32], mut [f32], u32, f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_skoct_audio_3band_eq_split_mono_fast")
+    fn audio_3band_eq_split_mono_fast() -> std.ffi.CFn<fn([f32], mut [f32], u32, f32, f32, f32, f32, f32, mut [f32]) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: dual-quaternion skinning / SLERP
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_skoct_quat_trans_to_dualquat_batch_fast", signal_safe: true)
+pub fn skoct_br_quat_trans_to_dualquat_batch(
+    qt7: [f32],
+    mut out_dq8: [f32],
+    count: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_quat_trans_to_dualquat_batch(
+        qt7,
+        mut out_dq8,
+        count,
+    )
+}
+
+@c_fn("blood_skoct_skin_dualquat_4bone_batch_fast", signal_safe: true)
+pub fn skoct_br_skin_dualquat_4bone_batch(
+    pos_xyz: [f32],
+    norm_xyz: [f32],
+    bone_idx4: [u16],
+    bone_w4: [f32],
+    bone_dq8: [f32],
+    bone_count: u32,
+    mut out_pos_xyz: [f32],
+    mut out_norm_xyz: [f32],
+    vert_count: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_skin_dualquat_4bone_batch(
+        pos_xyz,
+        norm_xyz,
+        bone_idx4,
+        bone_w4,
+        bone_dq8,
+        bone_count,
+        mut out_pos_xyz,
+        mut out_norm_xyz,
+        vert_count,
+    )
+}
+
+@c_fn("blood_skoct_quat_slerp_batch_fast", signal_safe: true)
+pub fn skoct_br_quat_slerp_batch(
+    qa4: [f32],
+    qb4: [f32],
+    t: f32,
+    mut out4: [f32],
+    count: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_quat_slerp_batch(
+        qa4,
+        qb4,
+        t,
+        mut out4,
+        count,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: octahedral normal encode / decode / SNORM16 pack
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_skoct_oct_encode_f32_batch_fast", signal_safe: true)
+pub fn skoct_br_oct_encode_f32_batch(
+    norm_xyz: [f32],
+    mut out_uv2: [f32],
+    count: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_oct_encode_f32_batch(
+        norm_xyz,
+        mut out_uv2,
+        count,
+    )
+}
+
+@c_fn("blood_skoct_oct_decode_f32_batch_fast", signal_safe: true)
+pub fn skoct_br_oct_decode_f32_batch(
+    uv2: [f32],
+    mut out_norm_xyz: [f32],
+    count: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_oct_decode_f32_batch(
+        uv2,
+        mut out_norm_xyz,
+        count,
+    )
+}
+
+@c_fn("blood_skoct_oct_pack_snorm16_batch_fast", signal_safe: true)
+pub fn skoct_br_oct_pack_snorm16_batch(
+    norm_xyz: [f32],
+    mut out_u32: [u32],
+    count: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_oct_pack_snorm16_batch(
+        norm_xyz,
+        mut out_u32,
+        count,
+    )
+}
+
+@c_fn("blood_skoct_oct_unpack_snorm16_batch_fast", signal_safe: true)
+pub fn skoct_br_oct_unpack_snorm16_batch(
+    packed_u32: [u32],
+    mut out_norm_xyz: [f32],
+    count: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_oct_unpack_snorm16_batch(
+        packed_u32,
+        mut out_norm_xyz,
+        count,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: HDR luminance histogram / adaptation
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_skoct_hdr_lum_histogram64_fast", signal_safe: true)
+pub fn skoct_br_hdr_lum_histogram64(
+    rgb32f: [f32],
+    count: u32,
+    min_log_lum: f32,
+    max_log_lum: f32,
+    mut out_bins64: [u32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_hdr_lum_histogram64(
+        rgb32f,
+        count,
+        min_log_lum,
+        max_log_lum,
+        mut out_bins64,
+    )
+}
+
+@c_fn("blood_skoct_hdr_hist_avg_lum_fast", signal_safe: true)
+pub fn skoct_br_hdr_hist_avg_lum(
+    bins64: [u32],
+    min_log_lum: f32,
+    max_log_lum: f32,
+    low_pct: f32,
+    high_pct: f32,
+    mut out_avg_lum1: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_hdr_hist_avg_lum(
+        bins64,
+        min_log_lum,
+        max_log_lum,
+        low_pct,
+        high_pct,
+        mut out_avg_lum1,
+    )
+}
+
+@c_fn("blood_skoct_hdr_adapt_exposure_fast", signal_safe: true)
+pub fn skoct_br_hdr_adapt_exposure(
+    cur_lum: f32,
+    target_lum: f32,
+    dt: f32,
+    speed_up: f32,
+    speed_down: f32,
+    min_lum: f32,
+    max_lum: f32,
+    mut out_lum1: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_hdr_adapt_exposure(
+        cur_lum,
+        target_lum,
+        dt,
+        speed_up,
+        speed_down,
+        min_lum,
+        max_lum,
+        mut out_lum1,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_core: scissor / viewport / clip outcode
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_skoct_scissor_intersect_batch_fast", signal_safe: true)
+pub fn skoct_br_scissor_intersect_batch(
+    rects4: [i32],
+    count: u32,
+    clip_x: i32,
+    clip_y: i32,
+    clip_w: i32,
+    clip_h: i32,
+    mut out_rects4: [i32],
+) -> i32 {
+    ps3_rsx_core.native_rsx_scissor_intersect_batch(
+        rects4,
+        count,
+        clip_x,
+        clip_y,
+        clip_w,
+        clip_h,
+        mut out_rects4,
+    )
+}
+
+@c_fn("blood_skoct_viewport_transform_batch_fast", signal_safe: true)
+pub fn skoct_br_viewport_transform_batch(
+    ndc_xyz: [f32],
+    scale3: [f32],
+    offset3: [f32],
+    zmin: f32,
+    zmax: f32,
+    mut out_xyz: [f32],
+    count: u32,
+) -> i32 {
+    ps3_rsx_core.native_rsx_viewport_transform_batch(
+        ndc_xyz,
+        scale3,
+        offset3,
+        zmin,
+        zmax,
+        mut out_xyz,
+        count,
+    )
+}
+
+@c_fn("blood_skoct_clip_outcode_batch_fast", signal_safe: true)
+pub fn skoct_br_clip_outcode_batch(
+    clip_xyzw: [f32],
+    mut out_codes: [u8],
+    count: u32,
+    zero_to_one_z: u32,
+) -> i32 {
+    ps3_rsx_core.native_rsx_clip_outcode_batch(
+        clip_xyzw,
+        mut out_codes,
+        count,
+        zero_to_one_z,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_audio: tanh saturator / peak limiter / 3-band split EQ
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_skoct_audio_tanh_saturate_f32x4_fast", signal_safe: true)
+pub fn skoct_br_audio_tanh_saturate_f32x4(
+    mut buf: [f32],
+    count: u32,
+    drive: f32,
+) -> i32 {
+    ps3_hle_audio.native_audio_tanh_saturate_f32x4(mut buf, count, drive)
+}
+
+@c_fn("blood_skoct_audio_peak_limiter_stereo_fast", signal_safe: true)
+pub fn skoct_br_audio_peak_limiter_stereo(
+    mut left: [f32],
+    mut right: [f32],
+    frames: u32,
+    ceiling: f32,
+    release_coeff: f32,
+    mut state_gain1: [f32],
+) -> i32 {
+    ps3_hle_audio.native_audio_peak_limiter_stereo(
+        mut left,
+        mut right,
+        frames,
+        ceiling,
+        release_coeff,
+        mut state_gain1,
+    )
+}
+
+@c_fn("blood_skoct_audio_3band_eq_split_mono_fast", signal_safe: true)
+pub fn skoct_br_audio_3band_eq_split_mono(
+    src: [f32],
+    mut dst: [f32],
+    frames: u32,
+    low_alpha: f32,
+    high_alpha: f32,
+    low_gain: f32,
+    mid_gain: f32,
+    high_gain: f32,
+    mut state2: [f32],
+) -> i32 {
+    ps3_hle_audio.native_audio_3band_eq_split_mono(
+        src,
+        mut dst,
+        frames,
+        low_alpha,
+        high_alpha,
+        low_gain,
+        mid_gain,
+        high_gain,
+        mut state2,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Raw C function pointer lookup for C/C++ callers (fetch once at init).
+// ----------------------------------------------------------------------------
+
+@export("blood_skin_oct_fast_kernel_addr")
+pub fn blood_skin_oct_fast_kernel_addr(
+    slot: u32,
+) -> u64 needs { RsxSkinOctFastKernels } {
+    match slot {
+        0u32 => RsxSkinOctFastKernels.quat_trans_to_dualquat_batch_fast().raw(),
+        1u32 => RsxSkinOctFastKernels.skin_dualquat_4bone_batch_fast().raw(),
+        2u32 => RsxSkinOctFastKernels.quat_slerp_batch_fast().raw(),
+        3u32 => RsxSkinOctFastKernels.oct_encode_f32_batch_fast().raw(),
+        4u32 => RsxSkinOctFastKernels.oct_decode_f32_batch_fast().raw(),
+        5u32 => RsxSkinOctFastKernels.oct_pack_snorm16_batch_fast().raw(),
+        6u32 => RsxSkinOctFastKernels.oct_unpack_snorm16_batch_fast().raw(),
+        7u32 => RsxSkinOctFastKernels.hdr_lum_histogram64_fast().raw(),
+        8u32 => RsxSkinOctFastKernels.hdr_hist_avg_lum_fast().raw(),
+        9u32 => RsxSkinOctFastKernels.hdr_adapt_exposure_fast().raw(),
+        10u32 => RsxSkinOctFastKernels.scissor_intersect_batch_fast().raw(),
+        11u32 => RsxSkinOctFastKernels.viewport_transform_batch_fast().raw(),
+        12u32 => RsxSkinOctFastKernels.clip_outcode_batch_fast().raw(),
+        13u32 => RsxSkinOctFastKernels.audio_tanh_saturate_f32x4_fast().raw(),
+        14u32 => RsxSkinOctFastKernels.audio_peak_limiter_stereo_fast().raw(),
+        15u32 => RsxSkinOctFastKernels.audio_3band_eq_split_mono_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_skin_oct_fast_kernel_count")
+pub fn blood_skin_oct_fast_kernel_count() -> u32 {
+    16u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "rsx_skin_oct_bridge kernel count and distinct addresses" {
+    assert blood_skin_oct_fast_kernel_count() == 16u32
+    provide { RsxSkinOctFastKernels } {
+        let addrs: [u64; 16] = [0u64; 16]
+        let s: u32 = 0u32
+        while s < 16u32 {
+            let a = blood_skin_oct_fast_kernel_addr(s)
+            assert a != 0u64
+            let j: u32 = 0u32
+            while j < s {
+                assert a != addrs[j.to_u64()]
+                j += 1u32
+            }
+            addrs[s.to_u64()] = a
+            s += 1u32
+        }
+        assert blood_skin_oct_fast_kernel_addr(16u32) == 0u64
+        assert blood_skin_oct_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "rsx_skin_oct_bridge smoke oct pack and clip outcode" {
+    // Octahedral SNORM16 pack: +Z -> 0, +X -> 32767, -X -> 0x8001 (32769).
+    let normals: [f32; 9] = [
+        0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        -1.0f32, 0.0f32, 0.0f32,
+    ]
+    let packed: [u32; 3] = [0xDEADBEEFu32; 3]
+    assert skoct_br_oct_pack_snorm16_batch(normals, mut packed, 3u32) == 3i32
+    assert packed[0] == 0u32
+    assert packed[1] == 32767u32
+    assert packed[2] == 32769u32
+
+    // Clip outcode (OpenGL z): inside -> 0, x > w -> 0x02, w <= 0 -> 0x40.
+    let verts: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        2.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    let codes: [u8; 3] = [0xFFu8; 3]
+    assert skoct_br_clip_outcode_batch(verts, mut codes, 3u32, 0u32) == 1i32
+    assert codes[0] == 0x00u8
+    assert codes[1] == 0x02u8
+    assert codes[2] == 0x40u8
+}

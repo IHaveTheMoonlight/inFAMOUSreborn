@@ -1,0 +1,738 @@
+namespace ps3_hle_fs
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// psarc_archive_fast.blood
+// ============================================================================
+
+@overflow(wrap)
+priv fn psarc_t_put_u32_be(mut buf: [u8], off: u64, v: u32) {
+    buf[off] = ((v >> 24u32) & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = (v & 0xFFu32).to_u8()
+}
+
+@overflow(wrap)
+priv fn psarc_t_put_u40_be(mut buf: [u8], off: u64, v: u64) {
+    buf[off] = ((v >> 32u64) & 0xFFu64).to_u8()
+    buf[off + 1u64] = ((v >> 24u64) & 0xFFu64).to_u8()
+    buf[off + 2u64] = ((v >> 16u64) & 0xFFu64).to_u8()
+    buf[off + 3u64] = ((v >> 8u64) & 0xFFu64).to_u8()
+    buf[off + 4u64] = (v & 0xFFu64).to_u8()
+}
+
+@overflow(wrap)
+priv fn psarc_t_put_bytes(mut buf: [u8], off: u64, src: [u8]) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        buf[off + i] = src[i]
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn psarc_t_fill_md5(mut dst: [u8], seed: u8) {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        dst[i] = seed + i.to_u8()
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn psarc_t_build_header(
+    mut buf: [u8],
+    version: u32,
+    compression: u32,
+    toc_length: u32,
+    entry_size: u32,
+    entry_count: u32,
+    block_size: u32,
+    flags: u32,
+) {
+    psarc_t_put_u32_be(mut buf, 0u64, 0x50534152u32) // "PSAR"
+    psarc_t_put_u32_be(mut buf, 4u64, version)
+    psarc_t_put_u32_be(mut buf, 8u64, compression)
+    psarc_t_put_u32_be(mut buf, 12u64, toc_length)
+    psarc_t_put_u32_be(mut buf, 16u64, entry_size)
+    psarc_t_put_u32_be(mut buf, 20u64, entry_count)
+    psarc_t_put_u32_be(mut buf, 24u64, block_size)
+    psarc_t_put_u32_be(mut buf, 28u64, flags)
+}
+
+@overflow(wrap)
+priv fn psarc_t_build_default_header(mut buf: [u8]) {
+    psarc_t_build_header(
+        mut buf,
+        0x00010004u32,
+        0x7A6C6962u32, // "zlib"
+        130u32,
+        30u32,
+        3u32,
+        65536u32,
+        0u32,
+    )
+}
+
+@overflow(wrap)
+priv fn psarc_t_put_toc_entry(
+    mut buf: [u8],
+    off: u64,
+    md5: [u8],
+    zsize_idx: u32,
+    uncompressed_size: u64,
+    data_offset: u64,
+) {
+    psarc_t_put_bytes(mut buf, off, md5)
+    psarc_t_put_u32_be(mut buf, off + 16u64, zsize_idx)
+    psarc_t_put_u40_be(mut buf, off + 20u64, uncompressed_size)
+    psarc_t_put_u40_be(mut buf, off + 25u64, data_offset)
+}
+
+@overflow(wrap)
+priv fn psarc_t_build_three_entry_toc(mut toc: [u8]) {
+    let m0: [u8; 16] = [0u8; 16]
+    let m1: [u8; 16] = [
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+    ]
+    let m2: [u8; 16] = [
+        0x80u8, 0x81u8, 0x82u8, 0x83u8, 0x84u8, 0x85u8, 0x86u8, 0x87u8,
+        0x88u8, 0x89u8, 0x8Au8, 0x8Bu8, 0x8Cu8, 0x8Du8, 0x8Eu8, 0x8Fu8,
+    ]
+    psarc_t_put_toc_entry(mut toc, 0u64, m0, 0u32, 0u64, 0u64)
+    psarc_t_put_toc_entry(
+        mut toc,
+        30u64,
+        m1,
+        0x12345678u32,
+        0x0102030405u64,
+        0xABCDEF0123u64,
+    )
+    psarc_t_put_toc_entry(
+        mut toc,
+        60u64,
+        m2,
+        0xFFFFFFFFu32,
+        0xFFFFFFFFFFu64,
+        0x8000000000u64,
+    )
+}
+
+@overflow(wrap)
+priv fn psarc_t_build_strided_toc(mut toc: [u8]) {
+    let m0: [u8; 16] = [
+        0x20u8, 0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8, 0x27u8,
+        0x28u8, 0x29u8, 0x2Au8, 0x2Bu8, 0x2Cu8, 0x2Du8, 0x2Eu8, 0x2Fu8,
+    ]
+    let m1: [u8; 16] = [
+        0x40u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8,
+        0x48u8, 0x49u8, 0x4Au8, 0x4Bu8, 0x4Cu8, 0x4Du8, 0x4Eu8, 0x4Fu8,
+    ]
+    let m2: [u8; 16] = [
+        0x60u8, 0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8,
+        0x68u8, 0x69u8, 0x6Au8, 0x6Bu8, 0x6Cu8, 0x6Du8, 0x6Eu8, 0x6Fu8,
+    ]
+    psarc_t_put_toc_entry(mut toc, 0u64, m0, 1u32, 0x100u64, 0x200u64)
+    psarc_t_put_toc_entry(mut toc, 32u64, m1, 2u32, 0x200000001u64, 0x300000002u64)
+    psarc_t_put_toc_entry(mut toc, 64u64, m2, 3u32, 0x300u64, 0x400u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn psarc_t_zero_parse_header(buf: [u8], len: u32, mut out_hdr: [u32]) -> i32 {
+    native_fs_psarc_parse_header(buf, len, mut out_hdr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn psarc_t_zero_read_u40(buf: [u8], off: u32) -> u64 {
+    native_fs_psarc_read_u40_be(buf, off)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn psarc_t_zero_parse_toc(
+    toc_buf: [u8],
+    entry_idx: u32,
+    entry_size: u32,
+    mut out_md5: [u8],
+    mut out_meta: [u64],
+) -> i32 {
+    native_fs_psarc_parse_toc_entry(
+        toc_buf,
+        entry_idx,
+        entry_size,
+        mut out_md5,
+        mut out_meta,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn psarc_t_zero_find_md5(
+    toc_buf: [u8],
+    entry_count: u32,
+    entry_size: u32,
+    needle_md5: [u8],
+) -> i32 {
+    native_fs_psarc_find_md5_entry(toc_buf, entry_count, entry_size, needle_md5)
+}
+
+// ----------------------------------------------------------------------------
+// PSARC header parsing
+// ----------------------------------------------------------------------------
+
+test "psarc_archive_fast parse_header accepts valid zlib and lzma headers" {
+    let hdr: [u8; 32] = [0u8; 32]
+    psarc_t_build_default_header(mut hdr)
+
+    let out: [u32; 8] = [0xDEADBEEFu32; 8]
+    assert native_fs_psarc_parse_header(hdr, 32u32, mut out) == 1i32
+    assert out[0u64] == 0x50534152u32
+    assert out[1u64] == 0x00010004u32
+    assert out[2u64] == 0x7A6C6962u32
+    assert out[3u64] == 130u32
+    assert out[4u64] == 30u32
+    assert out[5u64] == 3u32
+    assert out[6u64] == 65536u32
+    assert out[7u64] == 0u32
+
+    // Larger backing buffer with len == 64 still parses the 32-byte header.
+    let big: [u8; 64] = [0xAAu8; 64]
+    psarc_t_build_header(
+        mut big,
+        0x00010000u32,
+        0x6C7A6D61u32, // "lzma"
+        32u32,
+        30u32,
+        0u32,
+        1u32,
+        0x80000000u32,
+    )
+    let out2: [u32; 10] = [0xCAFEBABEu32; 10]
+    assert native_fs_psarc_parse_header(big, 64u32, mut out2) == 1i32
+    assert out2[0u64] == 0x50534152u32
+    assert out2[1u64] == 0x00010000u32
+    assert out2[2u64] == 0x6C7A6D61u32
+    assert out2[3u64] == 32u32
+    assert out2[4u64] == 30u32
+    assert out2[5u64] == 0u32
+    assert out2[6u64] == 1u32
+    assert out2[7u64] == 0x80000000u32
+    assert out2[8u64] == 0xCAFEBABEu32
+    assert out2[9u64] == 0xCAFEBABEu32
+
+    // Exact TOC length fit: 32 + 1 * 30 == 62 is accepted.
+    let tight: [u8; 32] = [0u8; 32]
+    psarc_t_build_header(
+        mut tight,
+        0x00010004u32,
+        0x7A6C6962u32,
+        62u32,
+        30u32,
+        1u32,
+        32768u32,
+        1u32,
+    )
+    let out3: [u32; 8] = [0u32; 8]
+    assert native_fs_psarc_parse_header(tight, 32u32, mut out3) == 1i32
+    assert out3[3u64] == 62u32
+    assert out3[5u64] == 1u32
+    assert out3[7u64] == 1u32
+}
+
+test "psarc_archive_fast parse_header rejects malformed, inconsistent and OOB" {
+    let good: [u8; 32] = [0u8; 32]
+    psarc_t_build_default_header(mut good)
+    let out: [u32; 8] = [0xDEADBEEFu32; 8]
+
+    // Bad magic (first and last magic byte).
+    let bad_magic0: [u8; 32] = [0u8; 32]
+    psarc_t_build_default_header(mut bad_magic0)
+    bad_magic0[0u64] = 0x51u8
+    assert native_fs_psarc_parse_header(bad_magic0, 32u32, mut out) == 0i32
+
+    let bad_magic3: [u8; 32] = [0u8; 32]
+    psarc_t_build_default_header(mut bad_magic3)
+    bad_magic3[3u64] = 0x53u8
+    assert native_fs_psarc_parse_header(bad_magic3, 32u32, mut out) == 0i32
+
+    // Bad version: zero, major 0, major 2.
+    let bad_ver0: [u8; 32] = [0u8; 32]
+    psarc_t_build_header(mut bad_ver0, 0u32, 0x7A6C6962u32, 130u32, 30u32, 3u32, 65536u32, 0u32)
+    assert native_fs_psarc_parse_header(bad_ver0, 32u32, mut out) == 0i32
+
+    let bad_ver_major0: [u8; 32] = [0u8; 32]
+    psarc_t_build_header(mut bad_ver_major0, 0x00000001u32, 0x7A6C6962u32, 130u32, 30u32, 3u32, 65536u32, 0u32)
+    assert native_fs_psarc_parse_header(bad_ver_major0, 32u32, mut out) == 0i32
+
+    let bad_ver2: [u8; 32] = [0u8; 32]
+    psarc_t_build_header(mut bad_ver2, 0x00020004u32, 0x7A6C6962u32, 130u32, 30u32, 3u32, 65536u32, 0u32)
+    assert native_fs_psarc_parse_header(bad_ver2, 32u32, mut out) == 0i32
+
+    // Unsupported / malformed compression tags.
+    let bad_comp_gzip: [u8; 32] = [0u8; 32]
+    psarc_t_build_header(mut bad_comp_gzip, 0x00010004u32, 0x677A6970u32, 130u32, 30u32, 3u32, 65536u32, 0u32)
+    assert native_fs_psarc_parse_header(bad_comp_gzip, 32u32, mut out) == 0i32
+
+    let bad_comp_zero: [u8; 32] = [0u8; 32]
+    psarc_t_build_header(mut bad_comp_zero, 0x00010004u32, 0u32, 130u32, 30u32, 3u32, 65536u32, 0u32)
+    assert native_fs_psarc_parse_header(bad_comp_zero, 32u32, mut out) == 0i32
+
+    let bad_comp_upper: [u8; 32] = [0u8; 32]
+    psarc_t_build_header(mut bad_comp_upper, 0x00010004u32, 0x5A4C4942u32, 130u32, 30u32, 3u32, 65536u32, 0u32)
+    assert native_fs_psarc_parse_header(bad_comp_upper, 32u32, mut out) == 0i32
+
+    // Entry size must be exactly 30.
+    let bad_es0: [u8; 32] = [0u8; 32]
+    psarc_t_build_header(mut bad_es0, 0x00010004u32, 0x7A6C6962u32, 130u32, 0u32, 3u32, 65536u32, 0u32)
+    assert native_fs_psarc_parse_header(bad_es0, 32u32, mut out) == 0i32
+
+    let bad_es29: [u8; 32] = [0u8; 32]
+    psarc_t_build_header(mut bad_es29, 0x00010004u32, 0x7A6C6962u32, 130u32, 29u32, 3u32, 65536u32, 0u32)
+    assert native_fs_psarc_parse_header(bad_es29, 32u32, mut out) == 0i32
+
+    let bad_es31: [u8; 32] = [0u8; 32]
+    psarc_t_build_header(mut bad_es31, 0x00010004u32, 0x7A6C6962u32, 130u32, 31u32, 3u32, 65536u32, 0u32)
+    assert native_fs_psarc_parse_header(bad_es31, 32u32, mut out) == 0i32
+
+    // toc_length must be at least 32 and cover every declared entry.
+    let bad_toc0: [u8; 32] = [0u8; 32]
+    psarc_t_build_header(mut bad_toc0, 0x00010004u32, 0x7A6C6962u32, 0u32, 30u32, 0u32, 65536u32, 0u32)
+    assert native_fs_psarc_parse_header(bad_toc0, 32u32, mut out) == 0i32
+
+    let bad_toc31: [u8; 32] = [0u8; 32]
+    psarc_t_build_header(mut bad_toc31, 0x00010004u32, 0x7A6C6962u32, 31u32, 30u32, 0u32, 65536u32, 0u32)
+    assert native_fs_psarc_parse_header(bad_toc31, 32u32, mut out) == 0i32
+
+    let bad_toc_fit: [u8; 32] = [0u8; 32]
+    psarc_t_build_header(mut bad_toc_fit, 0x00010004u32, 0x7A6C6962u32, 61u32, 30u32, 1u32, 65536u32, 0u32)
+    assert native_fs_psarc_parse_header(bad_toc_fit, 32u32, mut out) == 0i32
+
+    // block_size must be non-zero.
+    let bad_bs: [u8; 32] = [0u8; 32]
+    psarc_t_build_header(mut bad_bs, 0x00010004u32, 0x7A6C6962u32, 130u32, 30u32, 3u32, 0u32, 0u32)
+    assert native_fs_psarc_parse_header(bad_bs, 32u32, mut out) == 0i32
+
+    // Header length shorter than 32 or longer than backing slice.
+    assert native_fs_psarc_parse_header(good, 0u32, mut out) == 0i32
+    assert native_fs_psarc_parse_header(good, 31u32, mut out) == 0i32
+    assert native_fs_psarc_parse_header(good, 33u32, mut out) == 0i32
+    assert native_fs_psarc_parse_header(good, 0xFFFFFFFFu32, mut out) == 0i32
+
+    let short_buf: [u8; 16] = [0u8; 16]
+    assert native_fs_psarc_parse_header(short_buf, 16u32, mut out) == 0i32
+
+    // Output slice smaller than 8 slots.
+    let out7: [u32; 7] = [0xDEADBEEFu32; 7]
+    assert native_fs_psarc_parse_header(good, 32u32, mut out7) == 0i32
+    let out0: [u32; 0] = []
+    assert native_fs_psarc_parse_header(good, 32u32, mut out0) == 0i32
+
+    // Failure calls must not clobber out_hdr.
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert out[i] == 0xDEADBEEFu32
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 7u64 {
+        assert out7[j] == 0xDEADBEEFu32
+        j += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 40-bit big-endian integer reader
+// ----------------------------------------------------------------------------
+
+test "psarc_archive_fast read_u40_be decodes 40-bit values and OOB" {
+    let b1: [u8] = [
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8,
+    ]
+    assert native_fs_psarc_read_u40_be(b1, 0u32) == 0x0102030405u64
+
+    let bmax: [u8] = [
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    ]
+    assert native_fs_psarc_read_u40_be(bmax, 0u32) == 0xFFFFFFFFFFu64
+    assert native_fs_psarc_read_u40_be(bmax, 0u32) > 0xFFFFFFFFu64
+
+    // Exactly 4 GiB and a value well above 4 GiB.
+    let b4g: [u8] = [
+        0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert native_fs_psarc_read_u40_be(b4g, 0u32) == 0x100000000u64
+
+    let b512g: [u8] = [
+        0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert native_fs_psarc_read_u40_be(b512g, 0u32) == 0x8000000000u64
+
+    let bzero: [u8] = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert native_fs_psarc_read_u40_be(bzero, 0u32) == 0u64
+
+    // Non-zero offset with guard bytes on both sides.
+    let guarded: [u8] = [
+        0xAAu8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0xBBu8,
+    ]
+    assert native_fs_psarc_read_u40_be(guarded, 1u32) == 0x0102030405u64
+    assert native_fs_psarc_read_u40_be(guarded, 0u32) == 0xAA01020304u64
+    assert native_fs_psarc_read_u40_be(guarded, 2u32) == 0x02030405BBu64
+    // Last in-bounds 5-byte window is offset 2 (bytes 2..6); offset 3 is OOB.
+    assert native_fs_psarc_read_u40_be(guarded, 3u32) == 0xFFFFFFFFFFFFFFFFu64
+    assert native_fs_psarc_read_u40_be(guarded, 7u32) == 0xFFFFFFFFFFFFFFFFu64
+
+    // Bounds edge cases and huge offsets never read past the slice.
+    assert native_fs_psarc_read_u40_be(b1, 1u32) == 0xFFFFFFFFFFFFFFFFu64
+    assert native_fs_psarc_read_u40_be(b1, 0xFFFFFFFFu32) == 0xFFFFFFFFFFFFFFFFu64
+    assert native_fs_psarc_read_u40_be(b1, 0xFFFFFFFEu32) == 0xFFFFFFFFFFFFFFFFu64
+
+    let short4: [u8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    assert native_fs_psarc_read_u40_be(short4, 0u32) == 0xFFFFFFFFFFFFFFFFu64
+
+    let empty: [u8] = []
+    assert native_fs_psarc_read_u40_be(empty, 0u32) == 0xFFFFFFFFFFFFFFFFu64
+
+    // Six-byte buffer: offset 1 is the last valid window.
+    let six: [u8] = [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8]
+    assert native_fs_psarc_read_u40_be(six, 1u32) == 0x2030405060u64
+    assert native_fs_psarc_read_u40_be(six, 2u32) == 0xFFFFFFFFFFFFFFFFu64
+}
+
+// ----------------------------------------------------------------------------
+// TOC entry parsing
+// ----------------------------------------------------------------------------
+
+test "psarc_archive_fast parse_toc_entry decodes md5, zsize and 40-bit fields" {
+    let toc: [u8; 90] = [0u8; 90]
+    psarc_t_build_three_entry_toc(mut toc)
+
+    // Entry 0: zeroed manifest entry.
+    let md5_0: [u8; 16] = [0xAAu8; 16]
+    let meta_0: [u64; 5] = [0xDEADBEEFu64; 5]
+    assert native_fs_psarc_parse_toc_entry(toc, 0u32, 30u32, mut md5_0, mut meta_0) == 1i32
+    let i0: u64 = 0u64
+    while i0 < 16u64 {
+        assert md5_0[i0] == 0u8
+        i0 += 1u64
+    }
+    assert meta_0[0u64] == 0u64
+    assert meta_0[1u64] == 0u64
+    assert meta_0[2u64] == 0u64
+    assert meta_0[3u64] == 0xDEADBEEFu64
+    assert meta_0[4u64] == 0xDEADBEEFu64
+
+    // Entry 1: >4 GiB sizes and offsets, non-trivial block index.
+    let md5_1: [u8; 16] = [0xAAu8; 16]
+    let meta_1: [u64; 3] = [0u64; 3]
+    assert native_fs_psarc_parse_toc_entry(toc, 1u32, 30u32, mut md5_1, mut meta_1) == 1i32
+    let i1: u64 = 0u64
+    while i1 < 16u64 {
+        assert md5_1[i1] == 0x10u8 + i1.to_u8()
+        i1 += 1u64
+    }
+    assert meta_1[0u64] == 0x12345678u64
+    assert meta_1[1u64] == 0x0102030405u64
+    assert meta_1[2u64] == 0xABCDEF0123u64
+    assert meta_1[1u64] > 0xFFFFFFFFu64
+    assert meta_1[2u64] > 0xFFFFFFFFu64
+
+    // Entry 2: max u32 block index and max 40-bit values.
+    let md5_2: [u8; 20] = [0xCCu8; 20]
+    let meta_2: [u64; 3] = [0u64; 3]
+    assert native_fs_psarc_parse_toc_entry(toc, 2u32, 30u32, mut md5_2, mut meta_2) == 1i32
+    let i2: u64 = 0u64
+    while i2 < 16u64 {
+        assert md5_2[i2] == 0x80u8 + i2.to_u8()
+        i2 += 1u64
+    }
+    while i2 < 20u64 {
+        assert md5_2[i2] == 0xCCu8
+        i2 += 1u64
+    }
+    assert meta_2[0u64] == 0xFFFFFFFFu64
+    assert meta_2[1u64] == 0xFFFFFFFFFFu64
+    assert meta_2[2u64] == 0x8000000000u64
+
+    // Non-default entry stride (32 bytes) uses entry_size as the row stride.
+    let strided: [u8; 96] = [0xEEu8; 96]
+    psarc_t_build_strided_toc(mut strided)
+    let md5_s: [u8; 16] = [0u8; 16]
+    let meta_s: [u64; 3] = [0u64; 3]
+    assert native_fs_psarc_parse_toc_entry(strided, 1u32, 32u32, mut md5_s, mut meta_s) == 1i32
+    let i3: u64 = 0u64
+    while i3 < 16u64 {
+        assert md5_s[i3] == 0x40u8 + i3.to_u8()
+        i3 += 1u64
+    }
+    assert meta_s[0u64] == 2u64
+    assert meta_s[1u64] == 0x200000001u64
+    assert meta_s[2u64] == 0x300000002u64
+}
+
+test "psarc_archive_fast parse_toc_entry rejects bad stride, OOB and small outputs" {
+    let toc: [u8; 90] = [0u8; 90]
+    psarc_t_build_three_entry_toc(mut toc)
+
+    let md5: [u8; 16] = [0xABu8; 16]
+    let meta: [u64; 3] = [0x12345678u64; 3]
+
+    // entry_size below 30 is rejected.
+    assert native_fs_psarc_parse_toc_entry(toc, 0u32, 0u32, mut md5, mut meta) == -1i32
+    assert native_fs_psarc_parse_toc_entry(toc, 0u32, 1u32, mut md5, mut meta) == -1i32
+    assert native_fs_psarc_parse_toc_entry(toc, 0u32, 29u32, mut md5, mut meta) == -1i32
+
+    // Entry extends past TOC buffer.
+    assert native_fs_psarc_parse_toc_entry(toc, 3u32, 30u32, mut md5, mut meta) == -1i32
+    assert native_fs_psarc_parse_toc_entry(toc, 0xFFFFFFFFu32, 30u32, mut md5, mut meta) == -1i32
+
+    let short_toc: [u8; 89] = [0u8; 89]
+    assert native_fs_psarc_parse_toc_entry(short_toc, 2u32, 30u32, mut md5, mut meta) == -1i32
+    let empty_toc: [u8] = []
+    assert native_fs_psarc_parse_toc_entry(empty_toc, 0u32, 30u32, mut md5, mut meta) == -1i32
+
+    // Output slices that are too small are rejected.
+    let md5_15: [u8; 15] = [0xCDu8; 15]
+    let meta_3: [u64; 3] = [0x11111111u64; 3]
+    assert native_fs_psarc_parse_toc_entry(toc, 1u32, 30u32, mut md5_15, mut meta_3) == -1i32
+
+    let md5_16: [u8; 16] = [0xCDu8; 16]
+    let meta_2: [u64; 2] = [0x22222222u64; 2]
+    assert native_fs_psarc_parse_toc_entry(toc, 1u32, 30u32, mut md5_16, mut meta_2) == -1i32
+
+    let md5_empty: [u8; 1] = [0xEEu8; 1]
+    let meta_empty: [u64; 1] = [0xEEEEEEEEu64; 1]
+    assert native_fs_psarc_parse_toc_entry(toc, 0u32, 30u32, mut md5_empty, mut meta_empty) == -1i32
+    assert md5_empty[0u64] == 0xEEu8
+    assert meta_empty[0u64] == 0xEEEEEEEEu64
+
+    // Failure calls must not clobber either output array.
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert md5[i] == 0xABu8
+        assert md5_16[i] == 0xCDu8
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 15u64 {
+        assert md5_15[j] == 0xCDu8
+        j += 1u64
+    }
+    let k: u64 = 0u64
+    while k < 3u64 {
+        assert meta[k] == 0x12345678u64
+        assert meta_3[k] == 0x11111111u64
+        k += 1u64
+    }
+    let m: u64 = 0u64
+    while m < 2u64 {
+        assert meta_2[m] == 0x22222222u64
+        m += 1u64
+    }
+
+    // Huge stride with a non-zero index must not wrap into an in-bounds base.
+    let tiny: [u8; 30] = [0u8; 30]
+    assert native_fs_psarc_parse_toc_entry(tiny, 1u32, 0xFFFFFFFFu32, mut md5, mut meta) == -1i32
+    assert native_fs_psarc_parse_toc_entry(tiny, 0xFFFFFFFFu32, 0xFFFFFFFFu32, mut md5, mut meta) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// MD5 TOC lookup
+// ----------------------------------------------------------------------------
+
+test "psarc_archive_fast find_md5_entry finds hits and misses across TOC" {
+    let count: u64 = 64u64
+    let toc: [u8; 1920] = [0u8; 1920]
+    let idx: u64 = 0u64
+    while idx < count {
+        let seed = (idx * 4u64).to_u8()
+        let m: [u8; 16] = [0u8; 16]
+        psarc_t_fill_md5(mut m, seed)
+        psarc_t_put_toc_entry(
+            mut toc,
+            idx * 30u64,
+            m,
+            idx.to_u32(),
+            idx * 0x100000000u64 + 3u64,
+            0x100000000u64 + idx,
+        )
+        idx += 1u64
+    }
+
+    // Every stored entry is found at its exact index.
+    let i: u64 = 0u64
+    while i < count {
+        let needle: [u8; 16] = [0u8; 16]
+        psarc_t_fill_md5(mut needle, (i * 4u64).to_u8())
+        assert native_fs_psarc_find_md5_entry(toc, count.to_u32(), 30u32, needle) == i.to_i32()
+        i += 1u64
+    }
+
+    // Misses: absent seeds and needles differing in one byte of either u64 half.
+    let absent: [u8; 16] = [0u8; 16]
+    psarc_t_fill_md5(mut absent, 1u8)
+    assert native_fs_psarc_find_md5_entry(toc, count.to_u32(), 30u32, absent) == -1i32
+
+    let absent_ff: [u8; 16] = [0xFFu8; 16]
+    assert native_fs_psarc_find_md5_entry(toc, count.to_u32(), 30u32, absent_ff) == -1i32
+
+    let base: [u8; 16] = [0u8; 16]
+    psarc_t_fill_md5(mut base, 40u8) // entry 10
+    assert native_fs_psarc_find_md5_entry(toc, count.to_u32(), 30u32, base) == 10i32
+
+    let mut_byte0: [u8; 16] = [0u8; 16]
+    psarc_t_fill_md5(mut mut_byte0, 40u8)
+    mut_byte0[0u64] = mut_byte0[0u64] ^ 0xFFu8
+    assert native_fs_psarc_find_md5_entry(toc, count.to_u32(), 30u32, mut_byte0) == -1i32
+
+    let mut_byte7: [u8; 16] = [0u8; 16]
+    psarc_t_fill_md5(mut mut_byte7, 40u8)
+    mut_byte7[7u64] = mut_byte7[7u64] ^ 0x01u8
+    assert native_fs_psarc_find_md5_entry(toc, count.to_u32(), 30u32, mut_byte7) == -1i32
+
+    let mut_byte8: [u8; 16] = [0u8; 16]
+    psarc_t_fill_md5(mut mut_byte8, 40u8)
+    mut_byte8[8u64] = mut_byte8[8u64] ^ 0x01u8
+    assert native_fs_psarc_find_md5_entry(toc, count.to_u32(), 30u32, mut_byte8) == -1i32
+
+    let mut_byte15: [u8; 16] = [0u8; 16]
+    psarc_t_fill_md5(mut mut_byte15, 40u8)
+    mut_byte15[15u64] = mut_byte15[15u64] ^ 0x80u8
+    assert native_fs_psarc_find_md5_entry(toc, count.to_u32(), 30u32, mut_byte15) == -1i32
+
+    // Only the first entry_count rows are scanned.
+    let needle_last: [u8; 16] = [0u8; 16]
+    psarc_t_fill_md5(mut needle_last, 252u8) // entry 63
+    assert native_fs_psarc_find_md5_entry(toc, 63u32, 30u32, needle_last) == -1i32
+    assert native_fs_psarc_find_md5_entry(toc, 64u32, 30u32, needle_last) == 63i32
+
+    // Zero-entry scan is an immediate miss.
+    assert native_fs_psarc_find_md5_entry(toc, 0u32, 30u32, base) == -1i32
+    let empty: [u8] = []
+    assert native_fs_psarc_find_md5_entry(empty, 0u32, 30u32, base) == -1i32
+}
+
+test "psarc_archive_fast find_md5_entry compares two u64 halves and stride" {
+    // Three entries: two deliberately share the low u64 or high u64.
+    let toc: [u8; 96] = [0u8; 96]
+    let m0: [u8; 16] = [
+        0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8,
+        0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8,
+    ]
+    let m1: [u8; 16] = [
+        0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8,
+        0x33u8, 0x33u8, 0x33u8, 0x33u8, 0x33u8, 0x33u8, 0x33u8, 0x33u8,
+    ]
+    let m2: [u8; 16] = [
+        0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8,
+        0x55u8, 0x55u8, 0x55u8, 0x55u8, 0x55u8, 0x55u8, 0x55u8, 0x55u8,
+    ]
+    psarc_t_put_toc_entry(mut toc, 0u64, m0, 0u32, 1u64, 2u64)
+    psarc_t_put_toc_entry(mut toc, 32u64, m1, 1u32, 3u64, 4u64)
+    psarc_t_put_toc_entry(mut toc, 64u64, m2, 2u32, 5u64, 6u64)
+
+    assert native_fs_psarc_find_md5_entry(toc, 3u32, 32u32, m0) == 0i32
+    assert native_fs_psarc_find_md5_entry(toc, 3u32, 32u32, m1) == 1i32
+    assert native_fs_psarc_find_md5_entry(toc, 3u32, 32u32, m2) == 2i32
+
+    // Same first 8 bytes as m1, different last 8 bytes.
+    let lo_match: [u8; 16] = [
+        0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8,
+        0x34u8, 0x33u8, 0x33u8, 0x33u8, 0x33u8, 0x33u8, 0x33u8, 0x33u8,
+    ]
+    assert native_fs_psarc_find_md5_entry(toc, 3u32, 32u32, lo_match) == -1i32
+
+    // Same last 8 bytes as m1, different first 8 bytes.
+    let hi_match: [u8; 16] = [
+        0x23u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8, 0x22u8,
+        0x33u8, 0x33u8, 0x33u8, 0x33u8, 0x33u8, 0x33u8, 0x33u8, 0x33u8,
+    ]
+    assert native_fs_psarc_find_md5_entry(toc, 3u32, 32u32, hi_match) == -1i32
+
+    // Needle longer than 16 bytes uses only its first 16 bytes.
+    let long_needle: [u8; 20] = [
+        0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8,
+        0x55u8, 0x55u8, 0x55u8, 0x55u8, 0x55u8, 0x55u8, 0x55u8, 0x55u8,
+        0x99u8, 0x99u8, 0x99u8, 0x99u8,
+    ]
+    assert native_fs_psarc_find_md5_entry(toc, 3u32, 32u32, long_needle) == 2i32
+}
+
+test "psarc_archive_fast find_md5_entry rejects OOB and bad arguments" {
+    let toc: [u8; 90] = [0u8; 90]
+    psarc_t_build_three_entry_toc(mut toc)
+    let m1: [u8; 16] = [
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+    ]
+    assert native_fs_psarc_find_md5_entry(toc, 3u32, 30u32, m1) == 1i32
+
+    // entry_size below 30 is rejected.
+    assert native_fs_psarc_find_md5_entry(toc, 3u32, 0u32, m1) == -1i32
+    assert native_fs_psarc_find_md5_entry(toc, 3u32, 1u32, m1) == -1i32
+    assert native_fs_psarc_find_md5_entry(toc, 3u32, 29u32, m1) == -1i32
+
+    // entry_count * entry_size beyond the slice is rejected.
+    assert native_fs_psarc_find_md5_entry(toc, 4u32, 30u32, m1) == -1i32
+    assert native_fs_psarc_find_md5_entry(toc, 100u32, 30u32, m1) == -1i32
+    assert native_fs_psarc_find_md5_entry(toc, 0xFFFFFFFFu32, 30u32, m1) == -1i32
+    assert native_fs_psarc_find_md5_entry(toc, 0x80000000u32, 30u32, m1) == -1i32
+
+    let short_toc: [u8; 89] = [0u8; 89]
+    assert native_fs_psarc_find_md5_entry(short_toc, 3u32, 30u32, m1) == -1i32
+    let one_entry: [u8; 30] = [0u8; 30]
+    assert native_fs_psarc_find_md5_entry(one_entry, 2u32, 30u32, m1) == -1i32
+    assert native_fs_psarc_find_md5_entry(one_entry, 1u32, 30u32, m1) == -1i32
+
+    // Huge stride/count combinations must not wrap into an in-bounds span.
+    assert native_fs_psarc_find_md5_entry(toc, 1u32, 0xFFFFFFFFu32, m1) == -1i32
+    assert native_fs_psarc_find_md5_entry(toc, 2u32, 0xFFFFFFFFu32, m1) == -1i32
+
+    // Needle shorter than 16 bytes is rejected.
+    let needle_15: [u8; 15] = [0u8; 15]
+    assert native_fs_psarc_find_md5_entry(toc, 3u32, 30u32, needle_15) == -1i32
+    let needle_empty: [u8] = []
+    assert native_fs_psarc_find_md5_entry(toc, 3u32, 30u32, needle_empty) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "psarc_archive_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let hdr: [u8; 32] = [0u8; 32]
+    psarc_t_build_default_header(mut hdr)
+    let out: [u32; 8] = [0u32; 8]
+    assert psarc_t_zero_parse_header(hdr, 32u32, mut out) == 1i32
+    assert out[0u64] == 0x50534152u32
+    assert out[2u64] == 0x7A6C6962u32
+    assert out[3u64] == 130u32
+    assert out[5u64] == 3u32
+
+    let bad: [u8; 32] = [0u8; 32]
+    psarc_t_build_header(mut bad, 0x00010004u32, 0x7A6C6962u32, 130u32, 31u32, 3u32, 65536u32, 0u32)
+    let out_bad: [u32; 8] = [0u32; 8]
+    assert psarc_t_zero_parse_header(bad, 32u32, mut out_bad) == 0i32
+
+    let u40: [u8] = [0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    assert psarc_t_zero_read_u40(u40, 0u32) == 0x8000000001u64
+    assert psarc_t_zero_read_u40(u40, 1u32) == 0xFFFFFFFFFFFFFFFFu64
+
+    let toc: [u8; 90] = [0u8; 90]
+    psarc_t_build_three_entry_toc(mut toc)
+    let md5: [u8; 16] = [0u8; 16]
+    let meta: [u64; 3] = [0u64; 3]
+    assert psarc_t_zero_parse_toc(toc, 1u32, 30u32, mut md5, mut meta) == 1i32
+    assert meta[0u64] == 0x12345678u64
+    assert meta[1u64] == 0x0102030405u64
+    assert meta[2u64] == 0xABCDEF0123u64
+
+    let needle: [u8; 16] = [
+        0x80u8, 0x81u8, 0x82u8, 0x83u8, 0x84u8, 0x85u8, 0x86u8, 0x87u8,
+        0x88u8, 0x89u8, 0x8Au8, 0x8Bu8, 0x8Cu8, 0x8Du8, 0x8Eu8, 0x8Fu8,
+    ]
+    assert psarc_t_zero_find_md5(toc, 3u32, 30u32, needle) == 2i32
+    let miss: [u8; 16] = [0xEEu8; 16]
+    assert psarc_t_zero_find_md5(toc, 3u32, 30u32, miss) == -1i32
+}

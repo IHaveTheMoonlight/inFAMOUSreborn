@@ -1,0 +1,225 @@
+namespace ps3_hle_fs
+
+// ============================================================================
+// Portable PS3 PSARC archive parsing kernels
+//
+// Hardware-agnostic, zero-allocation byte kernels for parsing Sony PS3 PSARC
+// archive headers and table-of-contents (TOC) entries. All multi-byte fields
+// are big-endian, matching the PSARC on-disc layout:
+//
+//   Header (32 bytes):
+//     +0x00 magic[4]          "PSAR"
+//     +0x04 version           u32 (v1.x, major in high 16 bits)
+//     +0x08 compression[4]    "zlib" or "lzma"
+//     +0x0C toc_length        u32
+//     +0x10 toc_entry_size    u32 (30)
+//     +0x14 toc_entries       u32
+//     +0x18 block_size        u32
+//     +0x1C archive_flags     u32
+//
+//   TOC entry (30 bytes):
+//     +0x00 md5[16]           16-byte MD5 key
+//     +0x10 zsize_idx         u32 big-endian block-size table index
+//     +0x14 uncompressed_size u40 big-endian
+//     +0x19 data_offset       u40 big-endian
+//
+// Every kernel validates slice bounds before reading or writing, uses only
+// portable std.bytes scalar operations, and never allocates heap memory.
+// ============================================================================
+
+priv const PSARC_FAST_MAGIC: u32 = 0x50534152u32          // "PSAR"
+priv const PSARC_FAST_COMP_ZLIB: u32 = 0x7A6C6962u32      // "zlib"
+priv const PSARC_FAST_COMP_LZMA: u32 = 0x6C7A6D61u32      // "lzma"
+priv const PSARC_FAST_HEADER_SIZE: u64 = 32u64
+priv const PSARC_FAST_TOC_ENTRY_SIZE: u32 = 30u32
+priv const PSARC_FAST_U40_OOB: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+@inline
+@overflow(wrap)
+priv fn psarc_fast_read_u40(buf: [u8], at: u64) -> u64 {
+    let hi = std.bytes.load_u32_be(buf, at).to_u64()
+    (hi << 8u64) | buf[at + 4u64].to_u64()
+}
+
+// ----------------------------------------------------------------------------
+// Parse and validate a 32-byte big-endian PSARC header.
+//
+// `len` is the caller-visible header buffer length; it must be at least 32
+// and no larger than `buf`. On success all eight big-endian header fields are
+// written to `out_hdr`:
+//   [0] magic, [1] version, [2] compression, [3] toc_length,
+//   [4] toc_entry_size, [5] toc_entries, [6] block_size, [7] archive_flags
+// and 1i32 is returned. Validation requires magic "PSAR", version major 1,
+// compression "zlib" or "lzma", toc_entry_size == 30, toc_length >= 32,
+// block_size != 0, and enough TOC length for every declared entry. Returns
+// 0i32 on any invalid field, out-of-bounds length, or too-small out_hdr; on
+// failure `out_hdr` is left untouched.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_fs_psarc_parse_header(
+    buf: [u8],
+    len: u32,
+    mut out_hdr: [u32],
+) -> i32 {
+    let n = len.to_u64()
+    if n < PSARC_FAST_HEADER_SIZE || n > buf.len() {
+        return 0i32
+    }
+    if out_hdr.len() < 8u64 {
+        return 0i32
+    }
+
+    let magic = std.bytes.load_u32_be(buf, 0u64)
+    let version = std.bytes.load_u32_be(buf, 4u64)
+    let compression = std.bytes.load_u32_be(buf, 8u64)
+    let toc_length = std.bytes.load_u32_be(buf, 12u64)
+    let toc_entry_size = std.bytes.load_u32_be(buf, 16u64)
+    let toc_entries = std.bytes.load_u32_be(buf, 20u64)
+    let block_size = std.bytes.load_u32_be(buf, 24u64)
+    let archive_flags = std.bytes.load_u32_be(buf, 28u64)
+
+    if magic != PSARC_FAST_MAGIC {
+        return 0i32
+    }
+    if (version >> 16u32) != 1u32 {
+        return 0i32
+    }
+    if compression != PSARC_FAST_COMP_ZLIB && compression != PSARC_FAST_COMP_LZMA {
+        return 0i32
+    }
+    if toc_entry_size != PSARC_FAST_TOC_ENTRY_SIZE {
+        return 0i32
+    }
+    if toc_length < PSARC_FAST_HEADER_SIZE.to_u32() || block_size == 0u32 {
+        return 0i32
+    }
+    let entries_bytes = toc_entries.to_u64() * toc_entry_size.to_u64()
+    if PSARC_FAST_HEADER_SIZE + entries_bytes > toc_length.to_u64() {
+        return 0i32
+    }
+
+    out_hdr[0u64] = magic
+    out_hdr[1u64] = version
+    out_hdr[2u64] = compression
+    out_hdr[3u64] = toc_length
+    out_hdr[4u64] = toc_entry_size
+    out_hdr[5u64] = toc_entries
+    out_hdr[6u64] = block_size
+    out_hdr[7u64] = archive_flags
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Read a big-endian 40-bit (5-byte) unsigned integer at byte offset `off`.
+//
+// Returns 0xFFFFFFFFFFFFFFFFu64 when `off + 5` extends past `buf`.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_fs_psarc_read_u40_be(buf: [u8], off: u32) -> u64 {
+    let at = off.to_u64()
+    if at + 5u64 > buf.len() {
+        return PSARC_FAST_U40_OOB
+    }
+    psarc_fast_read_u40(buf, at)
+}
+
+// ----------------------------------------------------------------------------
+// Parse one 30-byte PSARC TOC entry from `toc_buf`.
+//
+// Entry `entry_idx` begins at `entry_idx * entry_size` bytes into the TOC
+// buffer (entry_size must be at least 30). On success writes:
+//   out_md5_16[0..16] = 16-byte MD5 key
+//   out_meta3[0]      = zsize_idx (u32 zero-extended)
+//   out_meta3[1]      = uncompressed_size (u40)
+//   out_meta3[2]      = data_offset (u40)
+// and returns 1i32. Returns -1i32 on an entry_size below 30, an output slice
+// that is too small, or an entry that extends past `toc_buf`; on failure the
+// outputs are left untouched.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_fs_psarc_parse_toc_entry(
+    toc_buf: [u8],
+    entry_idx: u32,
+    entry_size: u32,
+    mut out_md5_16: [u8],
+    mut out_meta3: [u64],
+) -> i32 {
+    let es = entry_size.to_u64()
+    if es < PSARC_FAST_TOC_ENTRY_SIZE.to_u64() {
+        return -1i32
+    }
+    if out_md5_16.len() < 16u64 || out_meta3.len() < 3u64 {
+        return -1i32
+    }
+    let base = entry_idx.to_u64() * es
+    if base + PSARC_FAST_TOC_ENTRY_SIZE.to_u64() > toc_buf.len() {
+        return -1i32
+    }
+
+    let zsize_idx = std.bytes.load_u32_be(toc_buf, base + 16u64).to_u64()
+    let uncompressed_size = psarc_fast_read_u40(toc_buf, base + 20u64)
+    let data_offset = psarc_fast_read_u40(toc_buf, base + 25u64)
+
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out_md5_16[i] = toc_buf[base + i]
+        i += 1u64
+    }
+    out_meta3[0u64] = zsize_idx
+    out_meta3[1u64] = uncompressed_size
+    out_meta3[2u64] = data_offset
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Linear scan of a PSARC TOC for a matching 16-byte MD5 key.
+//
+// Each entry's MD5 is compared as two big-endian u64 words (first 8 bytes,
+// then last 8 bytes) against the needle's two u64 words. Returns the matching
+// entry index, or -1i32 when absent, when entry_size < 30, when the needle is
+// shorter than 16 bytes, when entry_count exceeds i32 index range, or when
+// `entry_count * entry_size` extends past `toc_buf`.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_fs_psarc_find_md5_entry(
+    toc_buf: [u8],
+    entry_count: u32,
+    entry_size: u32,
+    needle_md5_16: [u8],
+) -> i32 {
+    let es = entry_size.to_u64()
+    if es < PSARC_FAST_TOC_ENTRY_SIZE.to_u64() {
+        return -1i32
+    }
+    if needle_md5_16.len() < 16u64 {
+        return -1i32
+    }
+    let count = entry_count.to_u64()
+    if count > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if count * es > toc_buf.len() {
+        return -1i32
+    }
+
+    let needle_lo = std.bytes.load_u64_be(needle_md5_16, 0u64)
+    let needle_hi = std.bytes.load_u64_be(needle_md5_16, 8u64)
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * es
+        let lo = std.bytes.load_u64_be(toc_buf, base)
+        if lo == needle_lo {
+            let hi = std.bytes.load_u64_be(toc_buf, base + 8u64)
+            if hi == needle_hi {
+                return i.to_i32()
+            }
+        }
+        i += 1u64
+    }
+    -1i32
+}

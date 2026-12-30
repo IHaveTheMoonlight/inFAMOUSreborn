@@ -1,0 +1,731 @@
+namespace ps3_hle_input
+
+// ============================================================================
+// Unit, Edge-Case, OOB, NaN & Zero-Alloc Budget Tests for pad_filter_fast
+//
+// Every test name contains "pad_filter" so
+//   blood test ps3_hle_input -k pad_filter
+// runs the complete suite.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn padf_t_stick(
+    raw_x: u8,
+    raw_y: u8,
+    inner_dz: f32,
+    outer_dz: f32,
+    gamma: f32,
+    mut out_xy2: [f32],
+) -> i32 {
+    native_input_stick_radial_deadzone(
+        raw_x,
+        raw_y,
+        inner_dz,
+        outer_dz,
+        gamma,
+        mut out_xy2,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn padf_t_trigger(
+    raw_vals: [u8],
+    prev_pressed: [u8],
+    mut out_analog: [f32],
+    mut out_pressed: [u8],
+    count: u32,
+    deadzone: u8,
+    press_thresh: u8,
+    release_thresh: u8,
+) -> i32 {
+    native_input_trigger_hysteresis_batch(
+        raw_vals,
+        prev_pressed,
+        mut out_analog,
+        mut out_pressed,
+        count,
+        deadzone,
+        press_thresh,
+        release_thresh,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn padf_t_rumble(
+    events_4f: [f32],
+    count: u32,
+    mut out_motors2: [u8],
+) -> i32 {
+    native_input_rumble_mix_motors(events_4f, count, mut out_motors2)
+}
+
+// ----------------------------------------------------------------------------
+// Shared test helpers (all prefixed padf_t_ to avoid namespace collisions).
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn padf_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn padf_t_nan() -> f32 {
+    std.f32.from_bits(0x7FC00000u32)
+}
+
+priv fn padf_t_inf(negative: bool) -> f32 {
+    if negative {
+        std.f32.from_bits(0xFF800000u32)
+    } else {
+        std.f32.from_bits(0x7F800000u32)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: radial deadzone + power response stick curve
+// ----------------------------------------------------------------------------
+
+test "pad_filter_fast stick radial deadzone center, full right, diagonal and gamma" {
+    // Center stick (128, 128) inside deadzone snaps to (0, 0) and returns 0.
+    let center: [f32; 2] = [9.0f32, -9.0f32]
+    assert native_input_stick_radial_deadzone(
+        128u8,
+        128u8,
+        0.2f32,
+        0.9f32,
+        1.0f32,
+        mut center,
+    ) == 0i32
+    assert center[0] == 0.0f32
+    assert center[1] == 0.0f32
+
+    // Full right (255, 128) maps to (~1.0, ~0.0).
+    let right: [f32; 2] = [0.0f32; 2]
+    assert native_input_stick_radial_deadzone(
+        255u8,
+        128u8,
+        0.2f32,
+        0.9f32,
+        1.0f32,
+        mut right,
+    ) == 1i32
+    assert padf_t_approx(right[0], 1.0f32, 1e-3f32)
+    assert padf_t_approx(right[1], 0.0f32, 1e-2f32)
+
+    // Full left mirrors full right.
+    let left: [f32; 2] = [0.0f32; 2]
+    assert native_input_stick_radial_deadzone(
+        0u8,
+        128u8,
+        0.2f32,
+        0.9f32,
+        1.0f32,
+        mut left,
+    ) == 1i32
+    assert padf_t_approx(left[0], -1.0f32, 1e-3f32)
+    assert padf_t_approx(left[1], 0.0f32, 1e-2f32)
+
+    // Full diagonal clamps the output magnitude to <= 1.0.
+    let diag: [f32; 2] = [0.0f32; 2]
+    assert native_input_stick_radial_deadzone(
+        255u8,
+        255u8,
+        0.2f32,
+        0.9f32,
+        1.0f32,
+        mut diag,
+    ) == 1i32
+    let diag_mag = std.f32.sqrt(diag[0] * diag[0] + diag[1] * diag[1])
+    assert diag_mag <= 1.0f32 + 1e-4f32
+    assert padf_t_approx(diag_mag, 1.0f32, 1e-3f32)
+    assert padf_t_approx(diag[0], diag[1], 1e-5f32)
+
+    // gamma = 2.0 halves the midpoint radius (0.5 -> 0.25).
+    let mid_lin: [f32; 2] = [0.0f32; 2]
+    let mid_sq: [f32; 2] = [0.0f32; 2]
+    assert native_input_stick_radial_deadzone(
+        191u8,
+        128u8,
+        0.0f32,
+        1.0f32,
+        1.0f32,
+        mut mid_lin,
+    ) == 1i32
+    assert native_input_stick_radial_deadzone(
+        191u8,
+        128u8,
+        0.0f32,
+        1.0f32,
+        2.0f32,
+        mut mid_sq,
+    ) == 1i32
+    let mag_lin = std.f32.sqrt(mid_lin[0] * mid_lin[0] + mid_lin[1] * mid_lin[1])
+    let mag_sq = std.f32.sqrt(mid_sq[0] * mid_sq[0] + mid_sq[1] * mid_sq[1])
+    assert padf_t_approx(mag_lin, 0.5f32, 1e-2f32)
+    assert padf_t_approx(mag_sq, 0.25f32, 1e-2f32)
+    assert padf_t_approx(mag_sq, mag_lin * mag_lin, 1e-4f32)
+    assert padf_t_approx(mid_sq[1] / mid_sq[0], mid_lin[1] / mid_lin[0], 1e-3f32)
+
+    // Extra output capacity past the two written lanes is preserved.
+    let trail: [f32; 4] = [0.0f32, 0.0f32, 12.5f32, -3.25f32]
+    assert native_input_stick_radial_deadzone(
+        255u8,
+        128u8,
+        0.2f32,
+        0.9f32,
+        1.0f32,
+        mut trail,
+    ) == 1i32
+    assert trail[2] == 12.5f32
+    assert trail[3] == -3.25f32
+}
+
+test "pad_filter_fast stick radial deadzone OOB and invalid rejection" {
+    let xy: [f32; 2] = [7.5f32, -8.5f32]
+
+    // OOB output slices reject without writes.
+    let one: [f32; 1] = [42.0f32]
+    assert native_input_stick_radial_deadzone(
+        255u8,
+        128u8,
+        0.2f32,
+        0.9f32,
+        1.0f32,
+        mut one,
+    ) == -1i32
+    assert one[0] == 42.0f32
+
+    let empty: [f32; 0] = []
+    assert native_input_stick_radial_deadzone(
+        255u8,
+        128u8,
+        0.2f32,
+        0.9f32,
+        1.0f32,
+        mut empty,
+    ) == -1i32
+
+    // Invalid deadzone range / ordering.
+    assert native_input_stick_radial_deadzone(
+        255u8,
+        128u8,
+        -0.1f32,
+        0.9f32,
+        1.0f32,
+        mut xy,
+    ) == -1i32
+    assert native_input_stick_radial_deadzone(
+        255u8,
+        128u8,
+        1.0f32,
+        1.0f32,
+        1.0f32,
+        mut xy,
+    ) == -1i32
+    assert native_input_stick_radial_deadzone(
+        255u8,
+        128u8,
+        0.5f32,
+        0.5f32,
+        1.0f32,
+        mut xy,
+    ) == -1i32
+    assert native_input_stick_radial_deadzone(
+        255u8,
+        128u8,
+        0.6f32,
+        0.4f32,
+        1.0f32,
+        mut xy,
+    ) == -1i32
+    assert native_input_stick_radial_deadzone(
+        255u8,
+        128u8,
+        0.2f32,
+        1.1f32,
+        1.0f32,
+        mut xy,
+    ) == -1i32
+
+    // Invalid gamma range.
+    assert native_input_stick_radial_deadzone(
+        255u8,
+        128u8,
+        0.2f32,
+        0.9f32,
+        0.0f32,
+        mut xy,
+    ) == -1i32
+    assert native_input_stick_radial_deadzone(
+        255u8,
+        128u8,
+        0.2f32,
+        0.9f32,
+        -1.0f32,
+        mut xy,
+    ) == -1i32
+    assert native_input_stick_radial_deadzone(
+        255u8,
+        128u8,
+        0.2f32,
+        0.9f32,
+        8.5f32,
+        mut xy,
+    ) == -1i32
+
+    // NaN / infinity in every scalar parameter rejects.
+    let nan = padf_t_nan()
+    let inf = padf_t_inf(false)
+    let ninf = padf_t_inf(true)
+    assert native_input_stick_radial_deadzone(
+        255u8,
+        128u8,
+        nan,
+        0.9f32,
+        1.0f32,
+        mut xy,
+    ) == -1i32
+    assert native_input_stick_radial_deadzone(
+        255u8,
+        128u8,
+        inf,
+        0.9f32,
+        1.0f32,
+        mut xy,
+    ) == -1i32
+    assert native_input_stick_radial_deadzone(
+        255u8,
+        128u8,
+        0.2f32,
+        nan,
+        1.0f32,
+        mut xy,
+    ) == -1i32
+    assert native_input_stick_radial_deadzone(
+        255u8,
+        128u8,
+        0.2f32,
+        ninf,
+        1.0f32,
+        mut xy,
+    ) == -1i32
+    assert native_input_stick_radial_deadzone(
+        255u8,
+        128u8,
+        0.2f32,
+        0.9f32,
+        nan,
+        mut xy,
+    ) == -1i32
+    assert native_input_stick_radial_deadzone(
+        255u8,
+        128u8,
+        0.2f32,
+        0.9f32,
+        inf,
+        mut xy,
+    ) == -1i32
+    assert xy[0] == 7.5f32
+    assert xy[1] == -8.5f32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: trigger analog scaling + digital hysteresis
+// ----------------------------------------------------------------------------
+
+test "pad_filter_fast trigger hysteresis press hold release and analog scale" {
+    let raw_vals: [u8; 9] = [
+        200u8,
+        100u8,
+        79u8,
+        80u8,
+        179u8,
+        180u8,
+        20u8,
+        21u8,
+        255u8,
+    ]
+    let prev_pressed: [u8; 9] = [0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let analog: [f32; 9] = [0.0f32; 9]
+    let pressed: [u8; 9] = [0xFFu8; 9]
+
+    // deadzone = 20, press = 180, release = 80.
+    assert native_input_trigger_hysteresis_batch(
+        raw_vals,
+        prev_pressed,
+        mut analog,
+        mut pressed,
+        9u32,
+        20u8,
+        180u8,
+        80u8,
+    ) == 9i32
+
+    // Analog scaling: (v - 20) / 235, zero at or below deadzone.
+    assert padf_t_approx(analog[0], 180.0f32 / 235.0f32, 1e-5f32)
+    assert padf_t_approx(analog[1], 80.0f32 / 235.0f32, 1e-5f32)
+    assert padf_t_approx(analog[2], 59.0f32 / 235.0f32, 1e-5f32)
+    assert padf_t_approx(analog[3], 60.0f32 / 235.0f32, 1e-5f32)
+    assert padf_t_approx(analog[4], 159.0f32 / 235.0f32, 1e-5f32)
+    assert padf_t_approx(analog[5], 160.0f32 / 235.0f32, 1e-5f32)
+    assert analog[6] == 0.0f32
+    assert padf_t_approx(analog[7], 1.0f32 / 235.0f32, 1e-5f32)
+    assert padf_t_approx(analog[8], 1.0f32, 1e-5f32)
+
+    // Digital hysteresis: press >= 180, hold while >= 80, release < 80.
+    assert pressed[0] == 1u8
+    assert pressed[1] == 1u8
+    assert pressed[2] == 0u8
+    assert pressed[3] == 1u8
+    assert pressed[4] == 0u8
+    assert pressed[5] == 1u8
+    assert pressed[6] == 0u8
+    assert pressed[7] == 0u8
+    assert pressed[8] == 1u8
+
+    // Equal press/release thresholds are valid and act as a simple threshold.
+    let eq_raw: [u8; 2] = [127u8, 128u8]
+    let eq_prev: [u8; 2] = [0u8, 0u8]
+    let eq_analog: [f32; 2] = [0.0f32; 2]
+    let eq_pressed: [u8; 2] = [0u8; 2]
+    assert native_input_trigger_hysteresis_batch(
+        eq_raw,
+        eq_prev,
+        mut eq_analog,
+        mut eq_pressed,
+        2u32,
+        0u8,
+        128u8,
+        128u8,
+    ) == 2i32
+    assert eq_pressed[0] == 0u8
+    assert eq_pressed[1] == 1u8
+
+    // Extra output capacity past count is preserved.
+    let trail_analog: [f32; 4] = [0.0f32, 0.0f32, 12.5f32, -3.25f32]
+    let trail_pressed: [u8; 4] = [0u8, 0u8, 0xA5u8, 0x5Au8]
+    assert native_input_trigger_hysteresis_batch(
+        eq_raw,
+        eq_prev,
+        mut trail_analog,
+        mut trail_pressed,
+        2u32,
+        0u8,
+        128u8,
+        128u8,
+    ) == 2i32
+    assert trail_analog[2] == 12.5f32
+    assert trail_analog[3] == -3.25f32
+    assert trail_pressed[2] == 0xA5u8
+    assert trail_pressed[3] == 0x5Au8
+}
+
+test "pad_filter_fast trigger hysteresis OOB and invalid rejection" {
+    let raw_ok: [u8; 2] = [200u8, 100u8]
+    let prev_ok: [u8; 2] = [0u8, 1u8]
+    let analog_guard: [f32; 2] = [7.5f32, -8.5f32]
+    let pressed_guard: [u8; 2] = [0xAAu8, 0x55u8]
+
+    // Invalid thresholds: release > press rejects without writes.
+    assert native_input_trigger_hysteresis_batch(
+        raw_ok,
+        prev_ok,
+        mut analog_guard,
+        mut pressed_guard,
+        2u32,
+        20u8,
+        100u8,
+        120u8,
+    ) == -1i32
+    assert analog_guard[0] == 7.5f32
+    assert analog_guard[1] == -8.5f32
+    assert pressed_guard[0] == 0xAAu8
+    assert pressed_guard[1] == 0x55u8
+
+    // Invalid deadzone == 255 rejects without writes.
+    assert native_input_trigger_hysteresis_batch(
+        raw_ok,
+        prev_ok,
+        mut analog_guard,
+        mut pressed_guard,
+        2u32,
+        255u8,
+        180u8,
+        80u8,
+    ) == -1i32
+    assert analog_guard[0] == 7.5f32
+    assert pressed_guard[0] == 0xAAu8
+
+    // Short raw_vals rejects without writes.
+    let raw_short: [u8; 1] = [200u8]
+    assert native_input_trigger_hysteresis_batch(
+        raw_short,
+        prev_ok,
+        mut analog_guard,
+        mut pressed_guard,
+        2u32,
+        20u8,
+        180u8,
+        80u8,
+    ) == -1i32
+    assert analog_guard[0] == 7.5f32
+    assert pressed_guard[0] == 0xAAu8
+
+    // Short prev_pressed rejects without writes.
+    let prev_short: [u8; 1] = [0u8]
+    assert native_input_trigger_hysteresis_batch(
+        raw_ok,
+        prev_short,
+        mut analog_guard,
+        mut pressed_guard,
+        2u32,
+        20u8,
+        180u8,
+        80u8,
+    ) == -1i32
+    assert analog_guard[0] == 7.5f32
+    assert pressed_guard[0] == 0xAAu8
+
+    // Short out_analog rejects without writes.
+    let analog_short: [f32; 1] = [42.0f32]
+    assert native_input_trigger_hysteresis_batch(
+        raw_ok,
+        prev_ok,
+        mut analog_short,
+        mut pressed_guard,
+        2u32,
+        20u8,
+        180u8,
+        80u8,
+    ) == -1i32
+    assert analog_short[0] == 42.0f32
+    assert pressed_guard[0] == 0xAAu8
+    assert pressed_guard[1] == 0x55u8
+
+    // Short out_pressed rejects without writes.
+    let pressed_short: [u8; 1] = [9u8]
+    assert native_input_trigger_hysteresis_batch(
+        raw_ok,
+        prev_ok,
+        mut analog_guard,
+        mut pressed_short,
+        2u32,
+        20u8,
+        180u8,
+        80u8,
+    ) == -1i32
+    assert analog_guard[0] == 7.5f32
+    assert analog_guard[1] == -8.5f32
+    assert pressed_short[0] == 9u8
+
+    // count == 0 succeeds without modifying outputs.
+    let zero_raw: [u8; 0] = []
+    let zero_prev: [u8; 0] = []
+    assert native_input_trigger_hysteresis_batch(
+        zero_raw,
+        zero_prev,
+        mut analog_guard,
+        mut pressed_guard,
+        0u32,
+        20u8,
+        180u8,
+        80u8,
+    ) == 0i32
+    assert analog_guard[0] == 7.5f32
+    assert analog_guard[1] == -8.5f32
+    assert pressed_guard[0] == 0xAAu8
+    assert pressed_guard[1] == 0x55u8
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: rumble motor mix
+// ----------------------------------------------------------------------------
+
+test "pad_filter_fast rumble mix single decay, multi clamp and skip invalid" {
+    // Single half-decayed event: env = 50 / 100 = 0.5.
+    // small: 0.5 * 0.5 = 0.25 -> floor(64.25) = 64.
+    // large: 1.0 * 0.5 = 0.5  -> floor(128.0) = 128.
+    let one: [f32; 4] = [0.5f32, 1.0f32, 50.0f32, 100.0f32]
+    let motors: [u8; 2] = [0xAAu8; 2]
+    assert native_input_rumble_mix_motors(one, 1u32, mut motors) == 1i32
+    assert motors[0] == 64u8
+    assert motors[1] == 128u8
+
+    // Multi-event sum clamps at 1.0 -> 255 on both motors.
+    let multi: [f32; 8] = [
+        0.6f32,
+        0.6f32,
+        100.0f32,
+        100.0f32,
+        0.6f32,
+        0.6f32,
+        100.0f32,
+        100.0f32,
+    ]
+    let clamped: [u8; 2] = [0u8; 2]
+    assert native_input_rumble_mix_motors(multi, 2u32, mut clamped) == 2i32
+    assert clamped[0] == 255u8
+    assert clamped[1] == 255u8
+
+    // Expired, negative and non-finite events are skipped cleanly.
+    let nan = padf_t_nan()
+    let inf = padf_t_inf(false)
+    let mixed: [f32; 24] = [
+        // Valid: contributes (0.25, 0.5).
+        0.5f32,
+        1.0f32,
+        50.0f32,
+        100.0f32,
+        // Expired: dur_ms <= 0.
+        1.0f32,
+        1.0f32,
+        50.0f32,
+        0.0f32,
+        // Expired: rem_ms <= 0.
+        1.0f32,
+        1.0f32,
+        0.0f32,
+        100.0f32,
+        // NaN amp lane.
+        nan,
+        0.5f32,
+        50.0f32,
+        100.0f32,
+        // Infinite duration.
+        0.5f32,
+        0.5f32,
+        50.0f32,
+        inf,
+        // Negative remaining time.
+        0.5f32,
+        0.5f32,
+        -10.0f32,
+        100.0f32,
+    ]
+    let skip_motors: [u8; 2] = [0u8; 2]
+    assert native_input_rumble_mix_motors(mixed, 6u32, mut skip_motors) == 6i32
+    assert skip_motors[0] == 64u8
+    assert skip_motors[1] == 128u8
+
+    // Amplitudes and envelope are clamped to [0..1].
+    let clamps: [f32; 4] = [2.0f32, -1.0f32, 200.0f32, 100.0f32]
+    let clamp_motors: [u8; 2] = [0u8; 2]
+    assert native_input_rumble_mix_motors(clamps, 1u32, mut clamp_motors) == 1i32
+    assert clamp_motors[0] == 255u8
+    assert clamp_motors[1] == 0u8
+
+    // count == 0 writes zero motors.
+    let empty_events: [f32; 0] = []
+    let zero_motors: [u8; 2] = [9u8, 9u8]
+    assert native_input_rumble_mix_motors(empty_events, 0u32, mut zero_motors) == 0i32
+    assert zero_motors[0] == 0u8
+    assert zero_motors[1] == 0u8
+
+    // Extra output capacity past the two written bytes is preserved.
+    let trail_motors: [u8; 4] = [0u8, 0u8, 0xA5u8, 0x5Au8]
+    assert native_input_rumble_mix_motors(one, 1u32, mut trail_motors) == 1i32
+    assert trail_motors[0] == 64u8
+    assert trail_motors[1] == 128u8
+    assert trail_motors[2] == 0xA5u8
+    assert trail_motors[3] == 0x5Au8
+}
+
+test "pad_filter_fast rumble mix OOB rejection" {
+    let one: [f32; 4] = [0.5f32, 1.0f32, 50.0f32, 100.0f32]
+
+    // Short output slice rejects without writes.
+    let motors_short: [u8; 1] = [42u8]
+    assert native_input_rumble_mix_motors(one, 1u32, mut motors_short) == -1i32
+    assert motors_short[0] == 42u8
+
+    let motors_empty: [u8; 0] = []
+    assert native_input_rumble_mix_motors(one, 1u32, mut motors_empty) == -1i32
+
+    let motors_guard: [u8; 2] = [0xAAu8, 0x55u8]
+
+    // events_4f shorter than count * 4 rejects without writes.
+    let events_short: [f32; 3] = [0.5f32, 1.0f32, 50.0f32]
+    assert native_input_rumble_mix_motors(events_short, 1u32, mut motors_guard) == -1i32
+    assert motors_guard[0] == 0xAAu8
+    assert motors_guard[1] == 0x55u8
+
+    let events_one: [f32; 4] = [0.5f32, 1.0f32, 50.0f32, 100.0f32]
+    assert native_input_rumble_mix_motors(events_one, 2u32, mut motors_guard) == -1i32
+    assert motors_guard[0] == 0xAAu8
+    assert motors_guard[1] == 0x55u8
+
+    let events_empty: [f32; 0] = []
+    assert native_input_rumble_mix_motors(events_empty, 1u32, mut motors_guard) == -1i32
+    assert motors_guard[0] == 0xAAu8
+    assert motors_guard[1] == 0x55u8
+
+    // Large count must not overflow count * 4 validation.
+    assert native_input_rumble_mix_motors(events_one, 0x40000000u32, mut motors_guard) == -1i32
+    assert motors_guard[0] == 0xAAu8
+    assert motors_guard[1] == 0x55u8
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "pad_filter_fast kernels zero-allocation budget" {
+    // Stick radial deadzone under zero-allocation budget.
+    let xy: [f32; 2] = [0.0f32; 2]
+    assert padf_t_stick(255u8, 128u8, 0.2f32, 0.9f32, 1.0f32, mut xy) == 1i32
+    assert padf_t_approx(xy[0], 1.0f32, 1e-3f32)
+    assert padf_t_approx(xy[1], 0.0f32, 1e-2f32)
+    let center: [f32; 2] = [0.0f32; 2]
+    assert padf_t_stick(128u8, 128u8, 0.2f32, 0.9f32, 1.0f32, mut center) == 0i32
+    assert center[0] == 0.0f32
+    assert center[1] == 0.0f32
+    let bad_xy: [f32; 1] = [3.0f32]
+    assert padf_t_stick(255u8, 128u8, 0.2f32, 0.9f32, 1.0f32, mut bad_xy) == -1i32
+    assert bad_xy[0] == 3.0f32
+
+    // Trigger hysteresis batch under zero-allocation budget.
+    let raw: [u8; 4] = [200u8, 100u8, 79u8, 180u8]
+    let prev: [u8; 4] = [0u8, 1u8, 1u8, 0u8]
+    let analog: [f32; 4] = [0.0f32; 4]
+    let pressed: [u8; 4] = [0u8; 4]
+    assert padf_t_trigger(
+        raw,
+        prev,
+        mut analog,
+        mut pressed,
+        4u32,
+        20u8,
+        180u8,
+        80u8,
+    ) == 4i32
+    assert pressed[0] == 1u8
+    assert pressed[1] == 1u8
+    assert pressed[2] == 0u8
+    assert pressed[3] == 1u8
+    assert padf_t_approx(analog[0], 180.0f32 / 235.0f32, 1e-5f32)
+    let bad_pressed: [u8; 1] = [7u8]
+    assert padf_t_trigger(
+        raw,
+        prev,
+        mut analog,
+        mut bad_pressed,
+        4u32,
+        20u8,
+        180u8,
+        80u8,
+    ) == -1i32
+    assert bad_pressed[0] == 7u8
+
+    // Rumble mix under zero-allocation budget.
+    let events: [f32; 4] = [0.5f32, 1.0f32, 50.0f32, 100.0f32]
+    let motors: [u8; 2] = [0u8; 2]
+    assert padf_t_rumble(events, 1u32, mut motors) == 1i32
+    assert motors[0] == 64u8
+    assert motors[1] == 128u8
+    let bad_motors: [u8; 1] = [9u8]
+    assert padf_t_rumble(events, 1u32, mut bad_motors) == -1i32
+    assert bad_motors[0] == 9u8
+}

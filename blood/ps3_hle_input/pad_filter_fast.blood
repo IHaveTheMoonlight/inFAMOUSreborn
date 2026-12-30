@@ -1,0 +1,214 @@
+namespace ps3_hle_input
+
+// ============================================================================
+// Portable PS3 pad input filtering kernels
+//
+// Hardware-agnostic (portable std.f32 / std.u32 only, zero allocation) kernels
+// shared by every input backend and controller type:
+//   - Radial deadzone + power response curve for raw u8 stick axes.
+//   - Batched trigger analog scaling with digital press/release hysteresis.
+//   - Multi-event rumble motor attenuation and mixing.
+//
+// Every kernel validates all slice bounds and scalar inputs before writing any
+// output, so invalid input returns -1 with outputs left untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Radial deadzone + power response curve for raw u8 stick axes.
+//
+// raw_x/raw_y use the PS3 [0..255] encoding with center 127.5 mapped to
+// [-1.0..1.0]. inner_dz in [0..1) and outer_dz in (inner_dz..1] define the
+// radial deadzone and saturation radius, and gamma in (0..8] shapes the
+// rescaled magnitude. Points with magnitude <= inner_dz write (0, 0) and
+// return 0; all other points are rescaled radially, shaped by pow(norm, gamma)
+// while preserving direction, written to out_xy2[0..2], and return 1.
+//
+// Returns -1 on OOB / non-finite / out-of-range input (out_xy2 untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_input_stick_radial_deadzone(
+    raw_x: u8,
+    raw_y: u8,
+    inner_dz: f32,
+    outer_dz: f32,
+    gamma: f32,
+    mut out_xy2: [f32],
+) -> i32 {
+    if out_xy2.len() < 2u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(inner_dz) || !std.f32.is_finite(outer_dz) {
+        return -1i32
+    }
+    if !std.f32.is_finite(gamma) {
+        return -1i32
+    }
+    if inner_dz < 0.0f32 || inner_dz >= 1.0f32 {
+        return -1i32
+    }
+    if outer_dz <= inner_dz || outer_dz > 1.0f32 {
+        return -1i32
+    }
+    if gamma <= 0.0f32 || gamma > 8.0f32 {
+        return -1i32
+    }
+
+    let nx = (raw_x.to_f32() - 127.5f32) / 127.5f32
+    let ny = (raw_y.to_f32() - 127.5f32) / 127.5f32
+    let mag = std.f32.sqrt(nx * nx + ny * ny)
+    if mag <= inner_dz {
+        out_xy2[0] = 0.0f32
+        out_xy2[1] = 0.0f32
+        return 0i32
+    }
+
+    let norm_mag = std.f32.clamp(
+        (mag - inner_dz) / (outer_dz - inner_dz),
+        0.0f32,
+        1.0f32,
+    )
+    let curved = std.f32.pow(norm_mag, gamma)
+    let scale = curved / mag
+    out_xy2[0] = nx * scale
+    out_xy2[1] = ny * scale
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Batched trigger analog scaling with digital press/release hysteresis.
+//
+// For each index i in [0..count):
+//   - Analog output scales raw_vals[i] from [deadzone..255] to [0..1], with
+//     raw values <= deadzone producing 0.
+//   - Digital output applies hysteresis: a previously pressed trigger stays
+//     pressed while raw >= release_thresh, while a previously released trigger
+//     becomes pressed when raw >= press_thresh.
+//
+// Returns count, or -1 on OOB / invalid thresholds / deadzone == 255
+// (out_analog and out_pressed are untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_input_trigger_hysteresis_batch(
+    raw_vals: [u8],
+    prev_pressed: [u8],
+    mut out_analog: [f32],
+    mut out_pressed: [u8],
+    count: u32,
+    deadzone: u8,
+    press_thresh: u8,
+    release_thresh: u8,
+) -> i32 {
+    if release_thresh > press_thresh {
+        return -1i32
+    }
+    if deadzone >= 255u8 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if raw_vals.len() < n || prev_pressed.len() < n {
+        return -1i32
+    }
+    if out_analog.len() < n || out_pressed.len() < n {
+        return -1i32
+    }
+
+    let dz_f = deadzone.to_f32()
+    let span_f = 255.0f32 - dz_f
+    let i: u32 = 0u32
+    while i < count {
+        let idx = i.to_u64()
+        let v = raw_vals[i]
+        let analog = if v <= deadzone {
+            0.0f32
+        } else {
+            (v.to_f32() - dz_f) / span_f
+        }
+        out_analog[idx] = analog
+
+        let pressed = if prev_pressed[i] != 0u8 {
+            if v >= release_thresh { 1u8 } else { 0u8 }
+        } else {
+            if v >= press_thresh { 1u8 } else { 0u8 }
+        }
+        out_pressed[idx] = pressed
+        i += 1u32
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Multi-event rumble motor attenuation and mixing.
+//
+// events_4f holds count events of 4 floats each:
+//   [amp_small, amp_large, rem_ms, dur_ms]
+// Each active event contributes clamp(amp, 0..1) * clamp(rem_ms / dur_ms,
+// 0..1) to its motor sum. Events with non-positive rem_ms/dur_ms or any
+// non-finite lane are skipped. Sums are clamped to [0..1] and quantized with
+// floor(sum * 255 + 0.5) into out_motors2[0] (small) and out_motors2[1]
+// (large).
+//
+// Returns count, or -1 on OOB (out_motors2 untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_input_rumble_mix_motors(
+    events_4f: [f32],
+    count: u32,
+    mut out_motors2: [u8],
+) -> i32 {
+    if out_motors2.len() < 2u64 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if events_4f.len() < n * 4u64 {
+        return -1i32
+    }
+
+    let sum_s = 0.0f32
+    let sum_l = 0.0f32
+    let i: u32 = 0u32
+    while i < count {
+        let base = i.to_u64() * 4u64
+        let amp_small = events_4f[base]
+        let amp_large = events_4f[base + 1u64]
+        let rem_ms = events_4f[base + 2u64]
+        let dur_ms = events_4f[base + 3u64]
+        let skip = !std.f32.is_finite(amp_small) || !std.f32.is_finite(amp_large) || !std.f32.is_finite(rem_ms) || !std.f32.is_finite(dur_ms) || dur_ms <= 0.0f32 || rem_ms <= 0.0f32
+        if !skip {
+            let env = std.f32.clamp(rem_ms / dur_ms, 0.0f32, 1.0f32)
+            let small = std.f32.clamp(amp_small, 0.0f32, 1.0f32)
+            let large = std.f32.clamp(amp_large, 0.0f32, 1.0f32)
+            sum_s = sum_s + small * env
+            sum_l = sum_l + large * env
+        }
+        i += 1u32
+    }
+
+    let clamped_s = std.f32.clamp(sum_s, 0.0f32, 1.0f32)
+    let clamped_l = std.f32.clamp(sum_l, 0.0f32, 1.0f32)
+    out_motors2[0] = padf_k_quantize_motor_u8(clamped_s)
+    out_motors2[1] = padf_k_quantize_motor_u8(clamped_l)
+    count.to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn padf_k_quantize_motor_u8(sum: f32) -> u8 {
+    if std.f32.is_nan(sum) {
+        return 0u8
+    }
+    let s = std.f32.clamp(sum, 0.0f32, 1.0f32)
+    let q = std.f32.floor(s * 255.0f32 + 0.5f32)
+    if q <= 0.0f32 {
+        return 0u8
+    }
+    if q >= 255.0f32 {
+        return 255u8
+    }
+    q.to_u8()
+}

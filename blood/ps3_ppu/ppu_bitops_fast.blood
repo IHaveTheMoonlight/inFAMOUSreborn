@@ -1,0 +1,111 @@
+namespace ps3_ppu
+
+// ============================================================================
+// Portable PPU Bit-Field Rotate-Mask & Bit-Count Batch Kernels
+//
+// Pure Blood implementations of PowerPC 64-bit PPU `rlwinm`, `rldicl`,
+// `rldicr`, `cntlzd` and `popcntd` semantics using only portable std.u32 /
+// std.u64 operations. No architecture-specific intrinsics are used, so the
+// results are identical on every host CPU.
+//
+// PowerPC bit numbering is MSB-0: bit 0 is the most significant bit and bit
+// 31 (u32) or bit 63 (u64) is the least significant bit.
+//
+// Every batch kernel validates all slice bounds before writing any output;
+// invalid ranges return -1 without modifying outputs. All public kernels are
+// zero-allocation and use wrapping overflow semantics.
+// ============================================================================
+
+// Build a 32-bit circular mask from PPC MSB-0 bit `mb` through `me`
+// inclusive. Wraparound masks (mb > me) cover bits 0..=me and mb..=31.
+@inline
+@overflow(wrap)
+priv fn pbit_mask32(mb: u32, me: u32) -> u32 {
+    let b = mb & 31u32
+    let e = me & 31u32
+    let lo = 0xFFFFFFFFu32 >> b
+    let hi = 0xFFFFFFFFu32 << (31u32 - e)
+    if b <= e { lo & hi } else { lo | hi }
+}
+
+// Exact PowerPC `rlwinm`: rotate left by sh & 31, then AND with the circular
+// mask from mb & 31 through me & 31.
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_rlwinm_u32(val: u32, sh: u32, mb: u32, me: u32) -> u32 {
+    std.u32.rotate_left(val, sh & 31u32) & pbit_mask32(mb, me)
+}
+
+// Batch `rlwinm` over `count` words. The mask is computed once and reused.
+// Returns count as i32, or -1 on out-of-bounds input without writing dst.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_rlwinm_batch(
+    src: [u32],
+    count: u32,
+    sh: u32,
+    mb: u32,
+    me: u32,
+    mut dst: [u32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > src.len() || n > dst.len() {
+        return -1i32
+    }
+    let rot = sh & 31u32
+    let mask = pbit_mask32(mb, me)
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = std.u32.rotate_left(src[i], rot) & mask
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// Exact PowerPC64 `rldicl`: rotate left by sh & 63, then AND with a mask of
+// ones from PPC bit mb & 63 through bit 63.
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_rldicl_u64(val: u64, sh: u32, mb: u32) -> u64 {
+    let rot = std.u64.rotate_left(val, (sh & 63u32).to_u64())
+    let mask = 0xFFFFFFFFFFFFFFFFu64 >> (mb & 63u32).to_u64()
+    rot & mask
+}
+
+// Exact PowerPC64 `rldicr`: rotate left by sh & 63, then AND with a mask of
+// ones from PPC bit 0 through bit me & 63.
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_rldicr_u64(val: u64, sh: u32, me: u32) -> u64 {
+    let rot = std.u64.rotate_left(val, (sh & 63u32).to_u64())
+    let mask = 0xFFFFFFFFFFFFFFFFu64 << (63u32 - (me & 63u32)).to_u64()
+    rot & mask
+}
+
+// Batch `cntlzd` / `popcntd` over `count` 64-bit words using portable
+// leading-zero and popcount primitives. Returns count as i32, or -1 on OOB
+// without writing either output slice.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_cntlzd_popcntd_batch(
+    src: [u64],
+    count: u32,
+    mut out_clz: [u8],
+    mut out_pop: [u8],
+) -> i32 {
+    let n = count.to_u64()
+    if n > src.len() || n > out_clz.len() || n > out_pop.len() {
+        return -1i32
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let w = src[i]
+        out_clz[i] = std.u64.leading_zeros(w).to_u8()
+        out_pop[i] = std.u64.popcount(w).to_u8()
+        i += 1u64
+    }
+    count.to_i32()
+}

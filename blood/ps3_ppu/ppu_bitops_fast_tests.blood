@@ -1,0 +1,308 @@
+namespace ps3_ppu
+
+// ============================================================================
+// Unit, batch, wraparound-mask, OOB and zero-allocation tests for
+// ppu_bitops_fast.blood. Every test name contains "ppu_bitops" so
+//   blood test ps3_ppu -k ppu_bitops
+// runs the complete suite.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn pbit_t_fill_u32(mut buf: [u32], value: u32) {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        buf[i] = value
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn pbit_t_fill_u8(mut buf: [u8], value: u8) {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        buf[i] = value
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn pbit_t_hash_u32(buf: [u32]) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    let i: u64 = 0u64
+    while i < buf.len() {
+        h = (h ^ buf[i].to_u64()).wrapping_mul(0x100000001B3u64)
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn pbit_t_hash_u8(buf: [u8]) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    let i: u64 = 0u64
+    while i < buf.len() {
+        h = (h ^ buf[i].to_u64()).wrapping_mul(0x100000001B3u64)
+        i += 1u64
+    }
+    h
+}
+
+// ----------------------------------------------------------------------------
+// Test 1: rlwinm mb <= me extraction, shifts and PPC bit numbering
+// ----------------------------------------------------------------------------
+test "ppu_bitops rlwinm mb <= me extract and shift" {
+    // Full 32-bit mask leaves the (unrotated) word unchanged.
+    assert native_ppu_rlwinm_u32(0x12345678u32, 0u32, 0u32, 31u32) == 0x12345678u32
+    // Extract low byte (PPC bits 24..31).
+    assert native_ppu_rlwinm_u32(0x12345678u32, 0u32, 24u32, 31u32) == 0x00000078u32
+    // Extract byte at PPC bits 8..15.
+    assert native_ppu_rlwinm_u32(0x12345678u32, 0u32, 8u32, 15u32) == 0x00340000u32
+    // Extract MSB byte (PPC bits 0..7).
+    assert native_ppu_rlwinm_u32(0x12345678u32, 0u32, 0u32, 7u32) == 0x12000000u32
+    // Single MSB and LSB bits.
+    assert native_ppu_rlwinm_u32(0xFFFFFFFFu32, 0u32, 0u32, 0u32) == 0x80000000u32
+    assert native_ppu_rlwinm_u32(0xFFFFFFFFu32, 0u32, 31u32, 31u32) == 0x00000001u32
+
+    // Shift a bitfield left by 8: 0x12 -> 0x1200 in bits 16..23.
+    assert native_ppu_rlwinm_u32(0x00000012u32, 8u32, 16u32, 23u32) == 0x00001200u32
+    // Shift a bitfield right by 4: 0x120 -> 0x12 in bits 24..31.
+    assert native_ppu_rlwinm_u32(0x00000120u32, 28u32, 24u32, 31u32) == 0x00000012u32
+    // Rotate left by 4 then extract top byte: 0xABCDEF01 -> 0xBCDEF01A.
+    assert native_ppu_rlwinm_u32(0xABCDEF01u32, 4u32, 0u32, 7u32) == 0xBC000000u32
+    // Rotate the MSB down to the LSB.
+    assert native_ppu_rlwinm_u32(0x80000000u32, 1u32, 31u32, 31u32) == 0x00000001u32
+
+    // Shift and mask fields are reduced modulo 32.
+    assert native_ppu_rlwinm_u32(0x12345678u32, 32u32, 32u32, 63u32) == 0x12345678u32
+    assert native_ppu_rlwinm_u32(0x12345678u32, 36u32, 24u32, 31u32) == 0x00000081u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 2: rlwinm mb > me wraparound masks
+// ----------------------------------------------------------------------------
+test "ppu_bitops rlwinm mb > me wraparound mask" {
+    // Mask bits 28..31 and 0..3 => 0xF000000F.
+    assert native_ppu_rlwinm_u32(0xFFFFFFFFu32, 0u32, 28u32, 3u32) == 0xF000000Fu32
+    assert native_ppu_rlwinm_u32(0xABCDEF12u32, 0u32, 28u32, 3u32) == 0xA0000002u32
+    // Rotate by 4 first: 0x12345678 -> 0x23456781, then wrap mask.
+    assert native_ppu_rlwinm_u32(0x12345678u32, 4u32, 28u32, 3u32) == 0x20000001u32
+    // Mask bits 24..31 and 0..7 => 0xFF0000FF.
+    assert native_ppu_rlwinm_u32(0xFFFFFFFFu32, 0u32, 24u32, 7u32) == 0xFF0000FFu32
+    assert native_ppu_rlwinm_u32(0x89ABCDEFu32, 0u32, 24u32, 7u32) == 0x890000EFu32
+    // Only the first and last bit: mb=31, me=0 => 0x80000001.
+    assert native_ppu_rlwinm_u32(0xFFFFFFFFu32, 0u32, 31u32, 0u32) == 0x80000001u32
+    assert native_ppu_rlwinm_u32(0x7FFFFFFEu32, 0u32, 31u32, 0u32) == 0x00000000u32
+    // Adjacent wrap boundary: mb=16, me=15 covers every bit.
+    assert native_ppu_rlwinm_u32(0xDEADBEEFu32, 0u32, 16u32, 15u32) == 0xDEADBEEFu32
+}
+
+// ----------------------------------------------------------------------------
+// Test 3: rlwinm batch success, count zero, and atomic OOB rejection
+// ----------------------------------------------------------------------------
+test "ppu_bitops rlwinm batch wraparound and OOB atomic" {
+    let src: [u32; 4] = [0x12345678u32, 0x80000000u32, 0xFFFFFFFFu32, 0x00000000u32]
+    let dst: [u32; 4] = [0xA5A5A5A5u32; 4]
+
+    assert native_ppu_rlwinm_batch(src, 4u32, 0u32, 28u32, 3u32, mut dst) == 4i32
+    assert dst[0] == 0x10000008u32
+    assert dst[1] == 0x80000000u32
+    assert dst[2] == 0xF000000Fu32
+    assert dst[3] == 0x00000000u32
+
+    // Same source with shift-left field extraction (sh=8, bits 8..15).
+    assert native_ppu_rlwinm_batch(src, 2u32, 8u32, 8u32, 15u32, mut dst) == 2i32
+    assert dst[0] == 0x00560000u32
+    assert dst[1] == 0x00000000u32
+    assert dst[2] == 0xF000000Fu32
+
+    // Count zero succeeds and leaves the output untouched.
+    let before0 = pbit_t_hash_u32(dst)
+    assert native_ppu_rlwinm_batch(src, 0u32, 4u32, 0u32, 7u32, mut dst) == 0i32
+    assert pbit_t_hash_u32(dst) == before0
+
+    // OOB rejection is atomic for short src, short dst, and huge count.
+    let before1 = pbit_t_hash_u32(dst)
+    assert native_ppu_rlwinm_batch(src[0u64..3u64], 4u32, 4u32, 0u32, 7u32, mut dst) == -1i32
+    assert native_ppu_rlwinm_batch(src, 4u32, 4u32, 0u32, 7u32, mut dst[0u64..3u64]) == -1i32
+    assert native_ppu_rlwinm_batch(src, 0xFFFFFFFFu32, 4u32, 0u32, 7u32, mut dst) == -1i32
+    assert pbit_t_hash_u32(dst) == before1
+}
+
+// ----------------------------------------------------------------------------
+// Test 4: rldicl mb=0, 32, 63 with rotation and modulo reduction
+// ----------------------------------------------------------------------------
+test "ppu_bitops rldicl mb 0 32 63" {
+    let v = 0x0123456789ABCDEFu64
+    // mb=0 keeps all 64 bits.
+    assert native_ppu_rldicl_u64(v, 0u32, 0u32) == v
+    // mb=32 keeps the low 32 bits.
+    assert native_ppu_rldicl_u64(v, 0u32, 32u32) == 0x0000000089ABCDEFu64
+    // mb=63 keeps only the LSB.
+    assert native_ppu_rldicl_u64(v, 0u32, 63u32) == 0x0000000000000001u64
+    assert native_ppu_rldicl_u64(0x8000000000000000u64, 0u32, 63u32) == 0x0000000000000000u64
+    // mb=16 keeps the low 48 bits.
+    assert native_ppu_rldicl_u64(v, 0u32, 16u32) == 0x0000456789ABCDEFu64
+
+    // Rotate left by 1 before masking.
+    assert native_ppu_rldicl_u64(0x8000000000000001u64, 1u32, 0u32) == 0x0000000000000003u64
+    assert native_ppu_rldicl_u64(0x8000000000000000u64, 1u32, 0u32) == 0x0000000000000001u64
+    // Rotate left by 32 swaps halves, then mb=32 keeps the new low half.
+    assert native_ppu_rldicl_u64(v, 32u32, 32u32) == 0x0000000001234567u64
+    // Shift and mb are reduced modulo 64.
+    assert native_ppu_rldicl_u64(v, 64u32, 64u32) == v
+    assert native_ppu_rldicl_u64(v, 33u32, 0u32) == 0x13579BDE02468ACFu64
+}
+
+// ----------------------------------------------------------------------------
+// Test 5: rldicr me=0, 31, 63 with rotation and modulo reduction
+// ----------------------------------------------------------------------------
+test "ppu_bitops rldicr me 0 31 63" {
+    let v = 0x0123456789ABCDEFu64
+    // me=63 keeps all 64 bits.
+    assert native_ppu_rldicr_u64(v, 0u32, 63u32) == v
+    // me=0 keeps only the MSB.
+    assert native_ppu_rldicr_u64(v, 0u32, 0u32) == 0x0000000000000000u64
+    assert native_ppu_rldicr_u64(0x8000000000000000u64, 0u32, 0u32) == 0x8000000000000000u64
+    // me=31 keeps the high 32 bits.
+    assert native_ppu_rldicr_u64(v, 0u32, 31u32) == 0x0123456700000000u64
+
+    // Rotate left by 1 moves the MSB into the LSB.
+    assert native_ppu_rldicr_u64(0x8000000000000000u64, 1u32, 63u32) == 0x0000000000000001u64
+    assert native_ppu_rldicr_u64(0x8000000000000001u64, 1u32, 63u32) == 0x0000000000000003u64
+    // Rotate left by 32 then me=31 keeps the new high half.
+    assert native_ppu_rldicr_u64(0x0000000000000001u64, 32u32, 31u32) == 0x0000000100000000u64
+    // Rotate left by 63 then me=0 keeps the rotated MSB (original LSB).
+    assert native_ppu_rldicr_u64(0x0000000000000001u64, 63u32, 0u32) == 0x8000000000000000u64
+    // Shift and me are reduced modulo 64.
+    assert native_ppu_rldicr_u64(v, 64u32, 63u32) == v
+    assert native_ppu_rldicr_u64(0xFFFFFFFFFFFFFFFFu64, 0u32, 64u32) == 0x8000000000000000u64
+}
+
+// ----------------------------------------------------------------------------
+// Test 6: cntlzd / popcntd batch edge patterns
+// ----------------------------------------------------------------------------
+test "ppu_bitops cntlzd popcntd batch edge values" {
+    let src: [u64; 6] = [
+        0u64,
+        1u64,
+        0x8000000000000000u64,
+        0xFFFFFFFFFFFFFFFFu64,
+        0x5555555555555555u64,
+        0xAAAAAAAAAAAAAAAAu64,
+    ]
+    let want_clz: [u8; 6] = [64u8, 63u8, 0u8, 0u8, 1u8, 0u8]
+    let want_pop: [u8; 6] = [0u8, 1u8, 1u8, 64u8, 32u8, 32u8]
+
+    let out_clz: [u8; 6] = [0xAAu8; 6]
+    let out_pop: [u8; 6] = [0xAAu8; 6]
+    assert native_ppu_cntlzd_popcntd_batch(src, 6u32, mut out_clz, mut out_pop) == 6i32
+
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert out_clz[i] == want_clz[i]
+        assert out_pop[i] == want_pop[i]
+        i += 1u64
+    }
+
+    // Extra single-bit positions across the word.
+    let more: [u64; 4] = [
+        0x0000000000000002u64,
+        0x0000000100000000u64,
+        0x0000FFFFFFFF0000u64,
+        0xFFFFFFFF00000000u64,
+    ]
+    let more_clz: [u8; 4] = [62u8, 31u8, 16u8, 0u8]
+    let more_pop: [u8; 4] = [1u8, 1u8, 32u8, 32u8]
+    assert native_ppu_cntlzd_popcntd_batch(more, 4u32, mut out_clz[0u64..4u64], mut out_pop[0u64..4u64]) == 4i32
+    let j: u64 = 0u64
+    while j < 4u64 {
+        assert out_clz[j] == more_clz[j]
+        assert out_pop[j] == more_pop[j]
+        j += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 7: cntlzd / popcntd batch count zero and atomic OOB rejection
+// ----------------------------------------------------------------------------
+test "ppu_bitops cntlzd popcntd batch OOB atomic" {
+    let src: [u64; 4] = [1u64, 2u64, 3u64, 4u64]
+    let out_clz: [u8; 4] = [0x5Au8; 4]
+    let out_pop: [u8; 4] = [0xA5u8; 4]
+
+    // Count zero validates bounds and writes nothing.
+    let before0 = pbit_t_hash_u8(out_clz) ^ pbit_t_hash_u8(out_pop)
+    assert native_ppu_cntlzd_popcntd_batch(src, 0u32, mut out_clz, mut out_pop) == 0i32
+    assert (pbit_t_hash_u8(out_clz) ^ pbit_t_hash_u8(out_pop)) == before0
+
+    // OOB rejection is atomic for short src, short out_clz, short out_pop
+    // and huge count.
+    let before1 = pbit_t_hash_u8(out_clz) ^ pbit_t_hash_u8(out_pop)
+    assert native_ppu_cntlzd_popcntd_batch(src[0u64..3u64], 4u32, mut out_clz, mut out_pop) == -1i32
+    assert native_ppu_cntlzd_popcntd_batch(src, 4u32, mut out_clz[0u64..3u64], mut out_pop) == -1i32
+    assert native_ppu_cntlzd_popcntd_batch(src, 4u32, mut out_clz, mut out_pop[0u64..3u64]) == -1i32
+    assert native_ppu_cntlzd_popcntd_batch(src, 0xFFFFFFFFu32, mut out_clz, mut out_pop) == -1i32
+    assert (pbit_t_hash_u8(out_clz) ^ pbit_t_hash_u8(out_pop)) == before1
+
+    // No partial write when the last element is out of bounds.
+    assert native_ppu_cntlzd_popcntd_batch(src, 4u32, mut out_clz[0u64..3u64], mut out_pop) == -1i32
+    assert (pbit_t_hash_u8(out_clz) ^ pbit_t_hash_u8(out_pop)) == before1
+}
+
+// ----------------------------------------------------------------------------
+// Test 8: zero-allocation budget across all kernels (success + error)
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+priv fn pbit_t_zero_alloc_rlwinm(val: u32, sh: u32, mb: u32, me: u32) -> u32 {
+    native_ppu_rlwinm_u32(val, sh, mb, me)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pbit_t_zero_alloc_rlwinm_batch(
+    src: [u32],
+    count: u32,
+    sh: u32,
+    mb: u32,
+    me: u32,
+    mut dst: [u32],
+) -> i32 {
+    native_ppu_rlwinm_batch(src, count, sh, mb, me, mut dst)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pbit_t_zero_alloc_rldicl(val: u64, sh: u32, mb: u32) -> u64 {
+    native_ppu_rldicl_u64(val, sh, mb)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pbit_t_zero_alloc_rldicr(val: u64, sh: u32, me: u32) -> u64 {
+    native_ppu_rldicr_u64(val, sh, me)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pbit_t_zero_alloc_cnt_pop(
+    src: [u64],
+    count: u32,
+    mut out_clz: [u8],
+    mut out_pop: [u8],
+) -> i32 {
+    native_ppu_cntlzd_popcntd_batch(src, count, mut out_clz, mut out_pop)
+}
+
+test "ppu_bitops kernels run under @budget(max_heap_allocs: 0)" {
+    let src32: [u32; 4] = [0x12345678u32, 0x80000000u32, 0xFFFFFFFFu32, 0u32]
+    let dst32: [u32; 4] = [0u32; 4]
+    let src64: [u64; 4] = [0u64, 1u64, 0x8000000000000000u64, 0xFFFFFFFFFFFFFFFFu64]
+    let out_clz: [u8; 4] = [0u8; 4]
+    let out_pop: [u8; 4] = [0u8; 4]
+
+    assert pbit_t_zero_alloc_rlwinm(0x12345678u32, 0u32, 28u32, 3u32) == 0x10000008u32
+    assert pbit_t_zero_alloc_rlwinm_batch(src32, 4u32, 0u32, 28u32, 3u32, mut dst32) == 4i32
+    assert pbit_t_zero_alloc_rlwinm_batch(src32, 4u32, 0u32, 28u32, 3u32, mut dst32[0u64..3u64]) == -1i32
+    assert pbit_t_zero_alloc_rldicl(0x0123456789ABCDEFu64, 0u32, 32u32) == 0x0000000089ABCDEFu64
+    assert pbit_t_zero_alloc_rldicr(0x0123456789ABCDEFu64, 0u32, 31u32) == 0x0123456700000000u64
+    assert pbit_t_zero_alloc_cnt_pop(src64, 4u32, mut out_clz, mut out_pop) == 4i32
+    assert pbit_t_zero_alloc_cnt_pop(src64, 4u32, mut out_clz[0u64..3u64], mut out_pop) == -1i32
+}

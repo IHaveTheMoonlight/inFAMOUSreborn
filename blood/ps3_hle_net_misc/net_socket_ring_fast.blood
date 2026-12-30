@@ -1,0 +1,302 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// Portable cellNet IPv4/UDP parser, datagram ring buffer and token-bucket
+// rate limiter kernels.
+//
+// 100% hardware- and OS-agnostic: pure scalar arithmetic plus standard
+// std.bytes endian loads/stores only, with no OS socket APIs and no x86 /
+// AVX2 / NEON intrinsics. Every kernel validates all slice bounds upfront,
+// returns -1 without modifying outputs on invalid input, and performs zero
+// heap allocations (@budget(max_heap_allocs: 0), @overflow(wrap)).
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Parse a big-endian IPv4/UDP datagram.
+//
+// Validates slice bounds, minimum IPv4+UDP header size, version/IHL, IPv4
+// total length, protocol == 17 (UDP), the IPv4 header one's-complement
+// checksum (must verify to zero), and UDP length. On success writes
+//   out_info6 = [src_ipv4_be, dst_ipv4_be, src_port, dst_port,
+//                udp_payload_offset, udp_payload_len]
+// and returns 1. Malformed packets, bad checksums and non-UDP packets return
+// 0 with out_info6 untouched. Out-of-bounds slice lengths or a too-small
+// out_info6 return -1.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_net_parse_ipv4_udp_be(
+    pkt: [u8],
+    pkt_len: u32,
+    mut out_info6: [u32],
+) -> i32 {
+    let plen = pkt_len.to_u64()
+    if plen > pkt.len() || out_info6.len() < 6u64 {
+        return -1i32
+    }
+    if pkt_len < 28u32 {
+        return 0i32
+    }
+
+    let ver_ihl = pkt[0]
+    if (ver_ihl >> 4u8) != 4u8 {
+        return 0i32
+    }
+    let ihl = ((ver_ihl & 0x0Fu8).to_u32()) * 4u32
+    if ihl < 20u32 {
+        return 0i32
+    }
+    let ihl64 = ihl.to_u64()
+    if ihl64 + 8u64 > plen {
+        return 0i32
+    }
+
+    let total_len = std.bytes.load_u16_be(pkt, 2u64).to_u32()
+    if total_len.to_u64() > plen || total_len < ihl + 8u32 {
+        return 0i32
+    }
+    if pkt[9] != 17u8 {
+        return 0i32
+    }
+    if native_misc_inet_checksum16(pkt, ihl) != 0u16 {
+        return 0i32
+    }
+
+    let udp_len = std.bytes.load_u16_be(pkt, ihl64 + 4u64).to_u32()
+    if udp_len < 8u32 || ihl64 + udp_len.to_u64() > total_len.to_u64() {
+        return 0i32
+    }
+
+    let src_ipv4 = std.bytes.load_u32_be(pkt, 12u64)
+    let dst_ipv4 = std.bytes.load_u32_be(pkt, 16u64)
+    let src_port = std.bytes.load_u16_be(pkt, ihl64).to_u32()
+    let dst_port = std.bytes.load_u16_be(pkt, ihl64 + 2u64).to_u32()
+
+    out_info6[0] = src_ipv4
+    out_info6[1] = dst_ipv4
+    out_info6[2] = src_port
+    out_info6[3] = dst_port
+    out_info6[4] = ihl + 8u32
+    out_info6[5] = udp_len - 8u32
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Push one length-prefixed datagram into a wrapping ring buffer.
+//
+// `meta` is [head, tail, used_bytes] with head < cap, tail < cap and
+// used_bytes <= cap. Each record is a 4-byte little-endian length prefix
+// followed by `len` payload bytes, wrapping modulo `cap`. Returns 1 on
+// success, -2 when the ring lacks 4 + len free bytes (state untouched), or
+// -1 for invalid arguments, metadata or slice bounds.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_net_dgram_ring_push(
+    mut ring: [u8],
+    cap: u32,
+    mut meta: [u32],
+    payload: [u8],
+    len: u32,
+) -> i32 {
+    let cap64 = cap.to_u64()
+    let len64 = len.to_u64()
+    if cap < 8u32 || ring.len() < cap64 || meta.len() < 3u64 {
+        return -1i32
+    }
+    if len64 > payload.len() || len > 65535u32 {
+        return -1i32
+    }
+
+    let head = meta[0].to_u64()
+    let tail = meta[1].to_u64()
+    let used = meta[2].to_u64()
+    if head >= cap64 || tail >= cap64 || used > cap64 {
+        return -1i32
+    }
+
+    let need = 4u64 + len64
+    if used + need > cap64 {
+        return -2i32
+    }
+
+    let pos = tail
+    let k: u32 = 0u32
+    while k < 4u32 {
+        ring[pos] = ((len >> (k * 8u32)) & 0xFFu32).to_u8()
+        pos += 1u64
+        if pos >= cap64 {
+            pos = 0u64
+        }
+        k += 1u32
+    }
+    let i: u64 = 0u64
+    while i < len64 {
+        ring[pos] = payload[i]
+        pos += 1u64
+        if pos >= cap64 {
+            pos = 0u64
+        }
+        i += 1u64
+    }
+
+    meta[1] = pos.to_u32()
+    meta[2] = (used + need).to_u32()
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Pop one length-prefixed datagram from a wrapping ring buffer.
+//
+// Returns the payload length on success, -2 when the ring is empty, -3 when
+// the caller's out_payload/out_cap is too small (ring state and output
+// untouched), or -1 for invalid arguments, metadata or a corrupt record
+// length prefix.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_net_dgram_ring_pop(
+    ring: [u8],
+    cap: u32,
+    mut meta: [u32],
+    mut out_payload: [u8],
+    out_cap: u32,
+) -> i32 {
+    let cap64 = cap.to_u64()
+    let out_cap64 = out_cap.to_u64()
+    if cap < 8u32 || ring.len() < cap64 || meta.len() < 3u64 {
+        return -1i32
+    }
+    if out_cap64 > out_payload.len() {
+        return -1i32
+    }
+
+    let head = meta[0].to_u64()
+    let tail = meta[1].to_u64()
+    let used = meta[2].to_u64()
+    if head >= cap64 || tail >= cap64 || used > cap64 {
+        return -1i32
+    }
+    if used == 0u64 {
+        return -2i32
+    }
+    if used < 4u64 {
+        return -1i32
+    }
+
+    let pos = head
+    let msg_len: u32 = 0u32
+    let k: u32 = 0u32
+    while k < 4u32 {
+        msg_len |= ring[pos].to_u32() << (k * 8u32)
+        pos += 1u64
+        if pos >= cap64 {
+            pos = 0u64
+        }
+        k += 1u32
+    }
+    let msg_len64 = msg_len.to_u64()
+    if 4u64 + msg_len64 > used {
+        return -1i32
+    }
+    if msg_len64 > out_cap64 {
+        return -3i32
+    }
+    if msg_len64 > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+
+    let src_pos = pos
+    let i: u64 = 0u64
+    while i < msg_len64 {
+        out_payload[i] = ring[src_pos]
+        src_pos += 1u64
+        if src_pos >= cap64 {
+            src_pos = 0u64
+        }
+        i += 1u64
+    }
+
+    meta[0] = src_pos.to_u32()
+    meta[2] = (used - 4u64 - msg_len64).to_u32()
+    msg_len.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Exact floor(rate_per_sec * elapsed_us * 65536 / 1_000_000) using wide
+// arithmetic, saturating to u64 max on overflow.
+//
+// Splits the quotient and remainder of rate * elapsed / 1_000_000 so the
+// 65536 scaling never overflows an intermediate u64.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn nring_refill_q16(rate_per_sec: u64, elapsed_us: u64) -> u64 {
+    let w = std.u64.mul_wide(rate_per_sec, elapsed_us)
+    if w.hi >= 1_000_000u64 {
+        return 0xFFFFFFFFFFFFFFFFu64
+    }
+    let res: Option<(u64, u64)> = try std.u64.div_rem_wide(w, 1_000_000u64)
+    let qr: (u64, u64) = match res {
+        .Some((q, r)) => (q, r),
+        .None => (0xFFFFFFFFFFFFFFFFu64, 0u64),
+    }
+    let q = qr.0
+    let r = qr.1
+    if q > 0x0000FFFFFFFFFFFFu64 {
+        return 0xFFFFFFFFFFFFFFFFu64
+    }
+    let frac = (r * 65536u64) / 1_000_000u64
+    let base = q << 16u64
+    if base > 0xFFFFFFFFFFFFFFFFu64 - frac {
+        return 0xFFFFFFFFFFFFFFFFu64
+    }
+    base + frac
+}
+
+// ----------------------------------------------------------------------------
+// Token-bucket consume with 16-bit fractional fixed-point balance.
+//
+// tokens_q16[0] holds available tokens as tokens << 16. Refills by
+// floor(rate_per_sec * elapsed_us * 65536 / 1_000_000), clamps the balance
+// to cap_tokens << 16, then consumes cost_tokens << 16 when affordable.
+// Returns 1 when allowed, 0 when throttled (the refilled balance is kept),
+// or -1 for an empty state slice or zero capacity.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_net_token_bucket_consume(
+    mut tokens_q16: [u64],
+    cap_tokens: u64,
+    rate_per_sec: u64,
+    elapsed_us: u64,
+    cost_tokens: u64,
+) -> i32 {
+    if tokens_q16.len() < 1u64 || cap_tokens == 0u64 {
+        return -1i32
+    }
+
+    let cap_q16 = if cap_tokens > 0x0000FFFFFFFFFFFFu64 {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        cap_tokens << 16u64
+    }
+    let add_q16 = nring_refill_q16(rate_per_sec, elapsed_us)
+    let current = tokens_q16[0]
+    let sum = if current > 0xFFFFFFFFFFFFFFFFu64 - add_q16 {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        current + add_q16
+    }
+    let refilled = if sum > cap_q16 { cap_q16 } else { sum }
+
+    if cost_tokens <= 0x0000FFFFFFFFFFFFu64 {
+        let cost_q16 = cost_tokens << 16u64
+        if refilled >= cost_q16 {
+            tokens_q16[0] = refilled - cost_q16
+            return 1i32
+        }
+    }
+    tokens_q16[0] = refilled
+    0i32
+}

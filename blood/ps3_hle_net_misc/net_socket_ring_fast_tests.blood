@@ -1,0 +1,576 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// Unit, edge-case, bounds and zero-allocation tests for
+// net_socket_ring_fast.blood.
+//
+// Every test name contains "net_socket_ring" so
+//   blood test ps3_hle_net_misc -k net_socket_ring
+// runs the complete suite. Every private helper is prefixed nring_t_ so it
+// cannot collide with helpers in other files of this namespace.
+// ============================================================================
+
+// Independent RFC 1071 16-bit one's-complement checksum reference.
+@overflow(wrap)
+priv fn nring_t_checksum16(data: [u8], len: u64) -> u16 {
+    let sum: u32 = 0u32
+    let i: u64 = 0u64
+    while i + 1u64 < len {
+        sum += (data[i].to_u32() << 8u32) | data[i + 1u64].to_u32()
+        sum = (sum & 0xFFFFu32) + (sum >> 16u32)
+        i += 2u64
+    }
+    if i < len {
+        sum += data[i].to_u32() << 8u32
+    }
+    while (sum >> 16u32) != 0u32 {
+        sum = (sum & 0xFFFFu32) + (sum >> 16u32)
+    }
+    (0xFFFFu32 ^ (sum & 0xFFFFu32)).to_u16()
+}
+
+@overflow(wrap)
+priv fn nring_t_fix_ipv4_checksum(mut pkt: [u8], ihl: u64) {
+    pkt[10] = 0u8
+    pkt[11] = 0u8
+    let csum = nring_t_checksum16(pkt, ihl)
+    std.bytes.store_u16_be_slice(mut pkt, 10u64, csum)
+}
+
+// Build a valid IPv4/UDP packet into `pkt` with a computed header checksum.
+// Header source 192.168.0.1 -> destination 192.168.0.199, UDP ports
+// 5000 -> 8080. `ihl` must be a multiple of 4 in 20..60.
+@overflow(wrap)
+priv fn nring_t_build_ipv4_udp(
+    mut pkt: [u8],
+    ihl: u32,
+    payload: [u8],
+    payload_len: u32,
+) -> u32 {
+    let ihl64 = ihl.to_u64()
+    let plen64 = payload_len.to_u64()
+    let total = ihl64 + 8u64 + plen64
+    let i: u64 = 0u64
+    while i < total {
+        pkt[i] = 0u8
+        i += 1u64
+    }
+
+    pkt[0] = (0x40u32 | (ihl / 4u32)).to_u8()
+    pkt[1] = 0u8
+    std.bytes.store_u16_be_slice(mut pkt, 2u64, total.to_u16())
+    std.bytes.store_u16_be_slice(mut pkt, 4u64, 0x1234u16)
+    std.bytes.store_u16_be_slice(mut pkt, 6u64, 0x4000u16)
+    pkt[8] = 64u8
+    pkt[9] = 17u8
+    std.bytes.store_u32_be_slice(mut pkt, 12u64, 0xC0A80001u32)
+    std.bytes.store_u32_be_slice(mut pkt, 16u64, 0xC0A800C7u32)
+
+    let o: u64 = 20u64
+    while o < ihl64 {
+        pkt[o] = 1u8
+        o += 1u64
+    }
+    nring_t_fix_ipv4_checksum(mut pkt, ihl64)
+
+    std.bytes.store_u16_be_slice(mut pkt, ihl64, 5000u16)
+    std.bytes.store_u16_be_slice(mut pkt, ihl64 + 2u64, 8080u16)
+    std.bytes.store_u16_be_slice(mut pkt, ihl64 + 4u64, (8u64 + plen64).to_u16())
+    std.bytes.store_u16_be_slice(mut pkt, ihl64 + 6u64, 0u16)
+
+    let p: u64 = 0u64
+    while p < plen64 {
+        pkt[ihl64 + 8u64 + p] = payload[p]
+        p += 1u64
+    }
+    total.to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn nring_t_zero_alloc_parse(
+    pkt: [u8],
+    pkt_len: u32,
+    mut out_info6: [u32],
+) -> i32 {
+    native_net_parse_ipv4_udp_be(pkt, pkt_len, mut out_info6)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn nring_t_zero_alloc_push(
+    mut ring: [u8],
+    cap: u32,
+    mut meta: [u32],
+    payload: [u8],
+    len: u32,
+) -> i32 {
+    native_net_dgram_ring_push(mut ring, cap, mut meta, payload, len)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn nring_t_zero_alloc_pop(
+    ring: [u8],
+    cap: u32,
+    mut meta: [u32],
+    mut out_payload: [u8],
+    out_cap: u32,
+) -> i32 {
+    native_net_dgram_ring_pop(ring, cap, mut meta, mut out_payload, out_cap)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn nring_t_zero_alloc_token(
+    mut tokens_q16: [u64],
+    cap_tokens: u64,
+    rate_per_sec: u64,
+    elapsed_us: u64,
+    cost_tokens: u64,
+) -> i32 {
+    native_net_token_bucket_consume(
+        mut tokens_q16,
+        cap_tokens,
+        rate_per_sec,
+        elapsed_us,
+        cost_tokens,
+    )
+}
+
+// ============================================================================
+// 1. IPv4/UDP parser: valid packets, IHL options, checksum and payload sizes
+// ============================================================================
+
+test "net_socket_ring parse ipv4 udp valid packets" {
+    let payload: [u8] = "hello"
+    let pkt: [u8; 128] = [0u8; 128]
+    let total = nring_t_build_ipv4_udp(mut pkt, 20u32, payload, 5u32)
+    assert total == 33u32
+    assert nring_t_checksum16(pkt, 20u64) == 0u16
+
+    let out: [u32; 6] = [0u32; 6]
+    assert native_net_parse_ipv4_udp_be(pkt, total, mut out) == 1i32
+    assert out[0] == 0xC0A80001u32
+    assert out[1] == 0xC0A800C7u32
+    assert out[2] == 5000u32
+    assert out[3] == 8080u32
+    assert out[4] == 28u32
+    assert out[5] == 5u32
+
+    // Trailing bytes past total_len are allowed as long as pkt_len covers them.
+    let out_trail: [u32; 6] = [0u32; 6]
+    assert native_net_parse_ipv4_udp_be(pkt, total + 16u32, mut out_trail) == 1i32
+    assert out_trail[0] == 0xC0A80001u32
+    assert out_trail[4] == 28u32
+    assert out_trail[5] == 5u32
+
+    // IHL with options (24 bytes) shifts the UDP header to offset 24.
+    let payload_opt: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let pkt_opt: [u8; 128] = [0u8; 128]
+    let total_opt = nring_t_build_ipv4_udp(mut pkt_opt, 24u32, payload_opt, 4u32)
+    assert total_opt == 36u32
+    assert nring_t_checksum16(pkt_opt, 24u64) == 0u16
+    let out_opt: [u32; 6] = [0u32; 6]
+    assert native_net_parse_ipv4_udp_be(pkt_opt, total_opt, mut out_opt) == 1i32
+    assert out_opt[0] == 0xC0A80001u32
+    assert out_opt[1] == 0xC0A800C7u32
+    assert out_opt[2] == 5000u32
+    assert out_opt[3] == 8080u32
+    assert out_opt[4] == 32u32
+    assert out_opt[5] == 4u32
+
+    // Zero-length UDP payload (28-byte minimum packet) is valid.
+    let empty_payload: [u8] = []
+    let pkt_empty: [u8; 64] = [0u8; 64]
+    let total_empty = nring_t_build_ipv4_udp(mut pkt_empty, 20u32, empty_payload, 0u32)
+    assert total_empty == 28u32
+    let out_empty: [u32; 6] = [0u32; 6]
+    assert native_net_parse_ipv4_udp_be(pkt_empty, total_empty, mut out_empty) == 1i32
+    assert out_empty[4] == 28u32
+    assert out_empty[5] == 0u32
+}
+
+// ============================================================================
+// 2. IPv4/UDP parser: malformed, bad checksum, non-UDP and truncated packets
+// ============================================================================
+
+test "net_socket_ring parse rejects malformed packets" {
+    let payload: [u8] = "hello"
+    let pkt: [u8; 128] = [0u8; 128]
+    let out: [u32; 6] = [0xAAu32; 6]
+
+    // Bad IPv4 header checksum.
+    let total = nring_t_build_ipv4_udp(mut pkt, 20u32, payload, 5u32)
+    pkt[10] = pkt[10] ^ 0xFFu8
+    assert native_net_parse_ipv4_udp_be(pkt, total, mut out) == 0i32
+
+    // Non-UDP protocol with a valid recomputed header checksum.
+    let _t1 = nring_t_build_ipv4_udp(mut pkt, 20u32, payload, 5u32)
+    pkt[9] = 6u8
+    nring_t_fix_ipv4_checksum(mut pkt, 20u64)
+    assert nring_t_checksum16(pkt, 20u64) == 0u16
+    assert native_net_parse_ipv4_udp_be(pkt, total, mut out) == 0i32
+
+    // Wrong IP version.
+    let _t2 = nring_t_build_ipv4_udp(mut pkt, 20u32, payload, 5u32)
+    pkt[0] = 0x65u8
+    nring_t_fix_ipv4_checksum(mut pkt, 20u64)
+    assert native_net_parse_ipv4_udp_be(pkt, total, mut out) == 0i32
+
+    // IHL below the 20-byte minimum.
+    let _t3 = nring_t_build_ipv4_udp(mut pkt, 20u32, payload, 5u32)
+    pkt[0] = 0x44u8
+    assert native_net_parse_ipv4_udp_be(pkt, total, mut out) == 0i32
+
+    // IHL so large that ihl + 8 exceeds pkt_len.
+    let _t4 = nring_t_build_ipv4_udp(mut pkt, 20u32, payload, 5u32)
+    pkt[0] = 0x4Fu8
+    assert native_net_parse_ipv4_udp_be(pkt, total, mut out) == 0i32
+
+    // Truncated below the minimum 28-byte packet length.
+    let _t5 = nring_t_build_ipv4_udp(mut pkt, 20u32, payload, 5u32)
+    assert native_net_parse_ipv4_udp_be(pkt, 27u32, mut out) == 0i32
+
+    // pkt_len shorter than IPv4 total_len.
+    let _t6 = nring_t_build_ipv4_udp(mut pkt, 20u32, payload, 5u32)
+    assert native_net_parse_ipv4_udp_be(pkt, total - 1u32, mut out) == 0i32
+
+    // IPv4 total_len smaller than IHL + 8.
+    let _t7 = nring_t_build_ipv4_udp(mut pkt, 20u32, payload, 5u32)
+    std.bytes.store_u16_be_slice(mut pkt, 2u64, 16u16)
+    nring_t_fix_ipv4_checksum(mut pkt, 20u64)
+    assert native_net_parse_ipv4_udp_be(pkt, total, mut out) == 0i32
+
+    // IPv4 total_len larger than pkt_len.
+    let _t8 = nring_t_build_ipv4_udp(mut pkt, 20u32, payload, 5u32)
+    std.bytes.store_u16_be_slice(mut pkt, 2u64, 40u16)
+    nring_t_fix_ipv4_checksum(mut pkt, 20u64)
+    assert native_net_parse_ipv4_udp_be(pkt, total, mut out) == 0i32
+
+    // UDP length below 8.
+    let _t9 = nring_t_build_ipv4_udp(mut pkt, 20u32, payload, 5u32)
+    std.bytes.store_u16_be_slice(mut pkt, 24u64, 7u16)
+    assert native_net_parse_ipv4_udp_be(pkt, total, mut out) == 0i32
+
+    // UDP length extending past IPv4 total_len.
+    let _t10 = nring_t_build_ipv4_udp(mut pkt, 20u32, payload, 5u32)
+    std.bytes.store_u16_be_slice(mut pkt, 24u64, 14u16)
+    assert native_net_parse_ipv4_udp_be(pkt, total, mut out) == 0i32
+
+    // All malformed calls must leave out_info6 untouched.
+    for i in 0u64..6u64 {
+        assert out[i] == 0xAAu32
+    }
+}
+
+// ============================================================================
+// 3. IPv4/UDP parser: out-of-bounds slice rejection
+// ============================================================================
+
+test "net_socket_ring parse rejects out of bounds slices" {
+    let payload: [u8] = "hello"
+    let pkt: [u8; 128] = [0u8; 128]
+    let total = nring_t_build_ipv4_udp(mut pkt, 20u32, payload, 5u32)
+    let out: [u32; 6] = [0x55u32; 6]
+
+    // pkt_len larger than the packet slice.
+    assert native_net_parse_ipv4_udp_be(pkt, 129u32, mut out) == -1i32
+    assert native_net_parse_ipv4_udp_be(pkt, 0xFFFFFFFFu32, mut out) == -1i32
+
+    // Output slice smaller than 6 words.
+    let small_out: [u32; 5] = [0x66u32; 5]
+    assert native_net_parse_ipv4_udp_be(pkt, total, mut small_out) == -1i32
+    for i in 0u64..5u64 {
+        assert small_out[i] == 0x66u32
+    }
+    for i in 0u64..6u64 {
+        assert out[i] == 0x55u32
+    }
+
+    // A 20-byte slice with pkt_len 20 is in-bounds but malformed, not OOB.
+    let short_pkt: [u8; 20] = [0u8; 20]
+    assert native_net_parse_ipv4_udp_be(short_pkt, 20u32, mut out) == 0i32
+    for i in 0u64..6u64 {
+        assert out[i] == 0x55u32
+    }
+}
+
+// ============================================================================
+// 4. Datagram ring buffer: wraparound, full/empty, small output, zero length
+// ============================================================================
+
+test "net_socket_ring dgram ring push pop wraparound" {
+    let ring: [u8; 16] = [0x11u8; 16]
+    let meta: [u32; 3] = [0u32, 0u32, 0u32]
+    let p1: [u8] = "hello"
+    let p2: [u8] = "world"
+    let p3: [u8] = "abcde"
+
+    assert native_net_dgram_ring_push(mut ring, 16u32, mut meta, p1, 5u32) == 1i32
+    assert meta[0] == 0u32 && meta[1] == 9u32 && meta[2] == 9u32
+
+    // Full: 9 used + 4 + 5 needed > 16, state and ring bytes untouched.
+    let snap: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        snap[i] = ring[i]
+    }
+    assert native_net_dgram_ring_push(mut ring, 16u32, mut meta, p2, 5u32) == -2i32
+    assert meta[0] == 0u32 && meta[1] == 9u32 && meta[2] == 9u32
+    for i in 0u64..16u64 {
+        assert ring[i] == snap[i]
+    }
+
+    let out1: [u8; 16] = [0xEEu8; 16]
+    assert native_net_dgram_ring_pop(ring, 16u32, mut meta, mut out1, 16u32) == 5i32
+    assert meta[0] == 9u32 && meta[1] == 9u32 && meta[2] == 0u32
+    for i in 0u64..5u64 {
+        assert out1[i] == p1[i]
+    }
+    for i in 5u64..16u64 {
+        assert out1[i] == 0xEEu8
+    }
+
+    // Push across the wrap boundary: prefix at 9..12, payload at 13..15,0..1.
+    assert native_net_dgram_ring_push(mut ring, 16u32, mut meta, p2, 5u32) == 1i32
+    assert meta[0] == 9u32 && meta[1] == 2u32 && meta[2] == 9u32
+    assert ring[9] == 5u8 && ring[10] == 0u8 && ring[11] == 0u8 && ring[12] == 0u8
+    assert ring[13] == 119u8 && ring[14] == 111u8 && ring[15] == 114u8
+    assert ring[0] == 108u8 && ring[1] == 100u8
+
+    let out2: [u8; 16] = [0xEEu8; 16]
+    assert native_net_dgram_ring_pop(ring, 16u32, mut meta, mut out2, 16u32) == 5i32
+    assert meta[0] == 2u32 && meta[1] == 2u32 && meta[2] == 0u32
+    for i in 0u64..5u64 {
+        assert out2[i] == p2[i]
+    }
+
+    // Empty pop returns -2 and leaves state untouched.
+    let out_empty: [u8; 16] = [0xCCu8; 16]
+    assert native_net_dgram_ring_pop(ring, 16u32, mut meta, mut out_empty, 16u32) == -2i32
+    assert meta[0] == 2u32 && meta[1] == 2u32 && meta[2] == 0u32
+    for i in 0u64..16u64 {
+        assert out_empty[i] == 0xCCu8
+    }
+
+    // Caller output buffer too small returns -3 and preserves the unread message.
+    assert native_net_dgram_ring_push(mut ring, 16u32, mut meta, p3, 5u32) == 1i32
+    assert meta[0] == 2u32 && meta[1] == 11u32 && meta[2] == 9u32
+    let snap3: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        snap3[i] = ring[i]
+    }
+    let out_small: [u8; 16] = [0xDDu8; 16]
+    assert native_net_dgram_ring_pop(ring, 16u32, mut meta, mut out_small, 4u32) == -3i32
+    assert meta[0] == 2u32 && meta[1] == 11u32 && meta[2] == 9u32
+    for i in 0u64..16u64 {
+        assert ring[i] == snap3[i]
+        assert out_small[i] == 0xDDu8
+    }
+
+    // Retry with enough space drains the same unread message.
+    let out3: [u8; 16] = [0xEEu8; 16]
+    assert native_net_dgram_ring_pop(ring, 16u32, mut meta, mut out3, 5u32) == 5i32
+    assert meta[0] == 11u32 && meta[1] == 11u32 && meta[2] == 0u32
+    for i in 0u64..5u64 {
+        assert out3[i] == p3[i]
+    }
+
+    // Zero-length datagram still uses its 4-byte prefix.
+    let empty_payload: [u8] = []
+    assert native_net_dgram_ring_push(mut ring, 16u32, mut meta, empty_payload, 0u32) == 1i32
+    assert meta[0] == 11u32 && meta[1] == 15u32 && meta[2] == 4u32
+    let out_zero: [u8; 1] = [0x77u8]
+    assert native_net_dgram_ring_pop(ring, 16u32, mut meta, mut out_zero, 0u32) == 0i32
+    assert meta[0] == 15u32 && meta[1] == 15u32 && meta[2] == 0u32
+    assert out_zero[0] == 0x77u8
+}
+
+// ============================================================================
+// 5. Datagram ring buffer: invalid args, metadata bounds and corrupt prefix
+// ============================================================================
+
+test "net_socket_ring dgram ring rejects invalid args and corrupt records" {
+    let ring: [u8; 16] = [0x5Au8; 16]
+    let meta: [u32; 3] = [0u32, 0u32, 0u32]
+    let payload: [u8] = "hello"
+
+    // Push invalid capacity / slices / length / metadata bounds.
+    assert native_net_dgram_ring_push(mut ring, 7u32, mut meta, payload, 5u32) == -1i32
+    assert native_net_dgram_ring_push(mut ring, 17u32, mut meta, payload, 5u32) == -1i32
+    let short_meta: [u32; 2] = [0u32, 0u32]
+    assert native_net_dgram_ring_push(mut ring, 16u32, mut short_meta, payload, 5u32) == -1i32
+    assert native_net_dgram_ring_push(mut ring, 16u32, mut meta, payload, 6u32) == -1i32
+    assert native_net_dgram_ring_push(mut ring, 16u32, mut meta, payload, 65536u32) == -1i32
+
+    let bad_head: [u32; 3] = [16u32, 0u32, 0u32]
+    assert native_net_dgram_ring_push(mut ring, 16u32, mut bad_head, payload, 5u32) == -1i32
+    let bad_tail: [u32; 3] = [0u32, 16u32, 0u32]
+    assert native_net_dgram_ring_push(mut ring, 16u32, mut bad_tail, payload, 5u32) == -1i32
+    let bad_used: [u32; 3] = [0u32, 0u32, 17u32]
+    assert native_net_dgram_ring_push(mut ring, 16u32, mut bad_used, payload, 5u32) == -1i32
+
+    // Original state and ring bytes remain untouched by all rejected pushes.
+    assert meta[0] == 0u32 && meta[1] == 0u32 && meta[2] == 0u32
+    for i in 0u64..16u64 {
+        assert ring[i] == 0x5Au8
+    }
+
+    // Pop invalid capacity / slices / out_cap / metadata bounds.
+    let out: [u8; 16] = [0xEEu8; 16]
+    assert native_net_dgram_ring_pop(ring, 7u32, mut meta, mut out, 16u32) == -1i32
+    assert native_net_dgram_ring_pop(ring, 17u32, mut meta, mut out, 16u32) == -1i32
+    let short_meta2: [u32; 2] = [0u32, 0u32]
+    assert native_net_dgram_ring_pop(ring, 16u32, mut short_meta2, mut out, 16u32) == -1i32
+    assert native_net_dgram_ring_pop(ring, 16u32, mut meta, mut out, 17u32) == -1i32
+    assert native_net_dgram_ring_pop(ring, 16u32, mut meta, mut out, 16u32) == -2i32
+
+    let bad_head2: [u32; 3] = [16u32, 0u32, 0u32]
+    assert native_net_dgram_ring_pop(ring, 16u32, mut bad_head2, mut out, 16u32) == -1i32
+    let bad_tail2: [u32; 3] = [0u32, 16u32, 0u32]
+    assert native_net_dgram_ring_pop(ring, 16u32, mut bad_tail2, mut out, 16u32) == -1i32
+    let bad_used2: [u32; 3] = [0u32, 0u32, 17u32]
+    assert native_net_dgram_ring_pop(ring, 16u32, mut bad_used2, mut out, 16u32) == -1i32
+
+    // Corrupt record: length prefix 0xFFFFFFFF does not fit in used_bytes.
+    let corrupt_ring: [u8; 16] = [0u8; 16]
+    corrupt_ring[0] = 0xFFu8
+    corrupt_ring[1] = 0xFFu8
+    corrupt_ring[2] = 0xFFu8
+    corrupt_ring[3] = 0xFFu8
+    let corrupt_meta: [u32; 3] = [0u32, 0u32, 8u32]
+    assert native_net_dgram_ring_pop(corrupt_ring, 16u32, mut corrupt_meta, mut out, 16u32) == -1i32
+    assert corrupt_meta[0] == 0u32 && corrupt_meta[1] == 0u32 && corrupt_meta[2] == 8u32
+
+    // Corrupt metadata: nonzero used_bytes smaller than the 4-byte prefix.
+    let short_used_meta: [u32; 3] = [0u32, 0u32, 3u32]
+    assert native_net_dgram_ring_pop(corrupt_ring, 16u32, mut short_used_meta, mut out, 16u32) == -1i32
+    assert short_used_meta[0] == 0u32 && short_used_meta[1] == 0u32 && short_used_meta[2] == 3u32
+
+    for i in 0u64..16u64 {
+        assert out[i] == 0xEEu8
+    }
+}
+
+// ============================================================================
+// 6. Token bucket: refill, clamp, consume, throttle and overflow safety
+// ============================================================================
+
+test "net_socket_ring token bucket refill clamp consume throttle" {
+    let tokens: [u64; 1] = [0u64]
+
+    // 100 tokens/s over 100 ms refills exactly 10 tokens, capped at 10.
+    assert native_net_token_bucket_consume(mut tokens, 10u64, 100u64, 100_000u64, 3u64)
+        == 1i32
+    assert tokens[0] == 7u64 * 65536u64
+
+    // Throttled: cost 8 > 7 available, balance is kept unchanged.
+    assert native_net_token_bucket_consume(mut tokens, 10u64, 100u64, 0u64, 8u64) == 0i32
+    assert tokens[0] == 7u64 * 65536u64
+
+    // Fractional fixed-point refill: 0.5 token per 500 ms at 1 token/s.
+    let frac: [u64; 1] = [0u64]
+    assert native_net_token_bucket_consume(mut frac, 100u64, 1u64, 500_000u64, 1u64) == 0i32
+    assert frac[0] == 32768u64
+    assert native_net_token_bucket_consume(mut frac, 100u64, 1u64, 500_000u64, 1u64) == 1i32
+    assert frac[0] == 0u64
+
+    // Huge refill clamps to cap_tokens << 16 rather than overflowing the cap.
+    let clamp: [u64; 1] = [0u64]
+    assert native_net_token_bucket_consume(mut clamp, 10u64, 1000u64, 10_000_000u64, 11u64)
+        == 0i32
+    assert clamp[0] == 10u64 * 65536u64
+    assert native_net_token_bucket_consume(mut clamp, 10u64, 1000u64, 0u64, 10u64) == 1i32
+    assert clamp[0] == 0u64
+
+    // rate * elapsed * 65536 would overflow u64; wide split saturates safely.
+    let ovf: [u64; 1] = [0u64]
+    assert native_net_token_bucket_consume(
+        mut ovf,
+        10u64,
+        0xFFFFFFFFFFFFFFFFu64,
+        0xFFFFFFFFFFFFFFFFu64,
+        10u64,
+    ) == 1i32
+    assert ovf[0] == 0u64
+
+    // Existing balance above cap is clamped down to cap on refill.
+    let over: [u64; 1] = [0xFFFFFFFFFFFFFFFFu64]
+    assert native_net_token_bucket_consume(mut over, 10u64, 0u64, 0u64, 10u64) == 1i32
+    assert over[0] == 0u64
+
+    // Cost above the representable range is never affordable; balance kept.
+    let huge_cost: [u64; 1] = [0u64]
+    assert native_net_token_bucket_consume(
+        mut huge_cost,
+        10u64,
+        100u64,
+        100_000u64,
+        0x0001000000000000u64,
+    ) == 0i32
+    assert huge_cost[0] == 10u64 * 65536u64
+
+    // Zero cost is always allowed and preserves the balance.
+    assert native_net_token_bucket_consume(mut huge_cost, 10u64, 0u64, 0u64, 0u64) == 1i32
+    assert huge_cost[0] == 10u64 * 65536u64
+
+    // Zero elapsed time performs no refill regardless of rate.
+    let zero_elapsed: [u64; 1] = [5u64 * 65536u64]
+    assert native_net_token_bucket_consume(
+        mut zero_elapsed,
+        10u64,
+        0xFFFFFFFFFFFFFFFFu64,
+        0u64,
+        1u64,
+    ) == 1i32
+    assert zero_elapsed[0] == 4u64 * 65536u64
+}
+
+// ============================================================================
+// 7. Token bucket: invalid state slice and zero capacity
+// ============================================================================
+
+test "net_socket_ring token bucket rejects invalid state" {
+    let empty: [u64; 0] = []
+    assert native_net_token_bucket_consume(mut empty, 10u64, 100u64, 100_000u64, 1u64) == -1i32
+
+    let tokens: [u64; 1] = [12345u64]
+    assert native_net_token_bucket_consume(mut tokens, 0u64, 100u64, 100_000u64, 1u64) == -1i32
+    assert tokens[0] == 12345u64
+}
+
+// ============================================================================
+// 8. Zero heap allocation budget across all four kernels
+// ============================================================================
+
+test "net_socket_ring kernels run with zero heap allocations" {
+    let payload: [u8] = "hello"
+    let pkt: [u8; 128] = [0u8; 128]
+    let total = nring_t_build_ipv4_udp(mut pkt, 20u32, payload, 5u32)
+
+    let out_info: [u32; 6] = [0u32; 6]
+    assert nring_t_zero_alloc_parse(pkt, total, mut out_info) == 1i32
+    assert out_info[0] == 0xC0A80001u32
+    assert out_info[1] == 0xC0A800C7u32
+    assert out_info[2] == 5000u32
+    assert out_info[3] == 8080u32
+    assert out_info[4] == 28u32
+    assert out_info[5] == 5u32
+
+    let ring: [u8; 32] = [0u8; 32]
+    let meta: [u32; 3] = [0u32, 0u32, 0u32]
+    let popped: [u8; 16] = [0xEEu8; 16]
+    assert nring_t_zero_alloc_push(mut ring, 32u32, mut meta, payload, 5u32) == 1i32
+    assert nring_t_zero_alloc_pop(ring, 32u32, mut meta, mut popped, 16u32) == 5i32
+    for i in 0u64..5u64 {
+        assert popped[i] == payload[i]
+    }
+    for i in 5u64..16u64 {
+        assert popped[i] == 0xEEu8
+    }
+    assert meta[0] == 9u32 && meta[1] == 9u32 && meta[2] == 0u32
+
+    let tokens: [u64; 1] = [0u64]
+    assert nring_t_zero_alloc_token(mut tokens, 10u64, 100u64, 100_000u64, 3u64) == 1i32
+    assert tokens[0] == 7u64 * 65536u64
+}

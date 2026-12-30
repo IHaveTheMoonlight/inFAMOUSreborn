@@ -77,6 +77,101 @@ typedef struct {
 
 static AdecSlot s_adec[MAX_ADEC];
 
+/* Lazy one-time switches/counters.  Hot entry points only test the cached
+ * counters; environment probing and formatted diagnostics stay out of line. */
+static int s_adec_notify_logs;
+static int s_adec_getpcm_logs;
+static int s_adec_getpcm_item_logs;
+static int s_adec_who = -1;   /* -1 unprobed, -2 disabled, else log count */
+
+static PPU_MEM_NOINLINE void adec_log_notify(CellAdecHandle handle, u32 msg_type,
+                                             s32 msg_data, const AdecSlot* a)
+{
+    s_adec_notify_logs++;
+    printf("[cellAdec] notify h=%u msg=%u data=0x%X cb=0x%08X arg=0x%08X caller=%d\n",
+           handle, msg_type, (unsigned)msg_data, a->cbFunc, a->cbArg,
+           g_ps3_guest_caller ? 1 : 0);
+}
+
+static PPU_MEM_NOINLINE void adec_log_open(u32 codec_type, u32 cb_ea, u32 handle_ea)
+{
+    printf("[cellAdec] Open(codecType=%u, cb=0x%08X, handle=0x%08X)\n",
+           codec_type, cb_ea, handle_ea);
+}
+
+static PPU_MEM_NOINLINE void adec_log_open_ok(u32 handle, u32 item_ea, u32 pcm_ea)
+{
+    printf("[cellAdec] Open -> handle=%u item=0x%08X pcm=0x%08X\n",
+           handle, item_ea, pcm_ea);
+}
+
+static PPU_MEM_NOINLINE void adec_log_close(CellAdecHandle handle)
+{
+    printf("[cellAdec] Close(handle=%u)\n", handle);
+}
+
+static PPU_MEM_NOINLINE void adec_log_startseq(CellAdecHandle handle)
+{
+    printf("[cellAdec] StartSeq(handle=%u)\n", handle);
+}
+
+static PPU_MEM_NOINLINE void adec_log_endseq(CellAdecHandle handle)
+{
+    int n = s_adec_who;
+    if (n == -1) {
+        n = getenv("ADEC_WHO") ? 0 : -2;
+        s_adec_who = n;
+    }
+    if (n >= 0 && n < 8) {
+        s_adec_who = n + 1;
+        /* The guest lr, not a host backtrace. ppu_guest_caller maps host
+         * frames to the nearest lifted function, and here it landed on
+         * func_00013040 -- a single `blr`, so plainly a mis-attribution.
+         * lr is written by the `bl` to the import stub, so it is exactly
+         * (call site + 4) for a call like this one. */
+        extern PPU_THREAD_LOCAL ppu_context* g_active_ctx;
+        printf("[cellAdec] EndSeq from guest lr=0x%08X tid=%llu\n",
+               g_active_ctx ? (u32)g_active_ctx->lr : 0u,
+               g_active_ctx ? (unsigned long long)g_active_ctx->thread_id : 0ull);
+    }
+    printf("[cellAdec] EndSeq(handle=%u)\n", handle);
+}
+
+static PPU_MEM_NOINLINE void adec_log_decode_au(CellAdecHandle handle, u32 au)
+{
+    printf("[cellAdec] DecodeAu(handle=%u, addr=0x%X, size=%u)\n",
+           handle,
+           vm_read32(au + (u32)offsetof(CellAdecAuInfo, startAddr)),
+           vm_read32(au + (u32)offsetof(CellAdecAuInfo, size)));
+}
+
+static PPU_MEM_NOINLINE void adec_log_getpcm(CellAdecHandle handle, u32 out)
+{
+    s_adec_getpcm_logs++;
+    printf("[cellAdec] GetPcm(handle=%u out=0x%08X)\n", handle, out);
+}
+
+static PPU_MEM_NOINLINE void adec_log_getpcm_item(CellAdecHandle handle, u32 item_out)
+{
+    s_adec_getpcm_item_logs++;
+    printf("[cellAdec] GetPcmItem(handle=%u out=0x%08X hasPcm=%d)\n",
+           handle, item_out,
+           handle < MAX_ADEC ? s_adec[handle].hasPcm : -1);
+}
+
+/* Bulk-zero guest memory on the common path; diagnostics, write-watch and
+ * reservations keep the exact per-word vm_write32 side effects. */
+static inline void adec_zero_guest(u32 ea, u32 n)
+{
+    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+                         vm_block_first_reserved(ea, n, NULL))) {
+        for (u32 o = 0; o < n; o += 4)
+            vm_write32(ea + o, 0);
+        return;
+    }
+    memset(vm_ptr8(ea), 0, n);
+}
+
 /* Fire one guest callback.
  *
  * The guest's cbFunc is a guest EA naming an OPD, so it goes through the
@@ -96,11 +191,8 @@ static void adec_notify(CellAdecHandle handle, u32 msg_type, s32 msg_data)
 {
     if (handle >= MAX_ADEC || !s_adec[handle].in_use) return;
     const AdecSlot* a = &s_adec[handle];
-    { static int _n = 0;
-      if ((_n < 4 && _n++ < 4))
-          printf("[cellAdec] notify h=%u msg=%u data=0x%X cb=0x%08X arg=0x%08X caller=%d\n",
-                 handle, msg_type, (unsigned)msg_data, a->cbFunc, a->cbArg,
-                 g_ps3_guest_caller ? 1 : 0); }
+    if (PPU_MEM_UNLIKELY(s_adec_notify_logs < 4))
+        adec_log_notify(handle, msg_type, msg_data, a);
     if (!a->cbFunc || !g_ps3_guest_caller) return;
     g_ps3_guest_caller(a->cbFunc, (u64)handle, (u64)msg_type,
                        (u64)(s64)msg_data, (u64)a->cbArg, 0, 0, 0, 0);
@@ -143,8 +235,7 @@ s32 cellAdecOpen(const CellAdecType* type, const CellAdecResource* res,
     u32 codec_type = type ? vm_read32(GUEST_EA(type)) : 0;   /* audioCodecType */
     u32 cb_ea      = (u32)(uintptr_t)cb;
     u32 handle_ea  = (u32)(uintptr_t)handle;
-    printf("[cellAdec] Open(codecType=%u, cb=0x%08X, handle=0x%08X)\n",
-           codec_type, cb_ea, handle_ea);
+    adec_log_open(codec_type, cb_ea, handle_ea);
 
     if (!type || !handle_ea)
         return (s32)CELL_ADEC_ERROR_ARG;
@@ -164,8 +255,7 @@ s32 cellAdecOpen(const CellAdecType* type, const CellAdecResource* res,
             s_adec[i].itemEa = ADEC_ITEM_EA(i);
             s_adec[i].pcmEa  = ADEC_PCM_EA(i);
             vm_write32(handle_ea, (u32)i);
-            printf("[cellAdec] Open -> handle=%u item=0x%08X pcm=0x%08X\n",
-                   i, s_adec[i].itemEa, s_adec[i].pcmEa);
+            adec_log_open_ok((u32)i, s_adec[i].itemEa, s_adec[i].pcmEa);
             return CELL_OK;
         }
     }
@@ -174,7 +264,7 @@ s32 cellAdecOpen(const CellAdecType* type, const CellAdecResource* res,
 
 s32 cellAdecClose(CellAdecHandle handle)
 {
-    printf("[cellAdec] Close(handle=%u)\n", handle);
+    adec_log_close(handle);
 
     if (handle >= MAX_ADEC || !s_adec[handle].in_use)
         return (s32)CELL_ADEC_ERROR_ARG;
@@ -186,7 +276,7 @@ s32 cellAdecClose(CellAdecHandle handle)
 s32 cellAdecStartSeq(CellAdecHandle handle, void* param)
 {
     (void)param;
-    printf("[cellAdec] StartSeq(handle=%u)\n", handle);
+    adec_log_startseq(handle);
 
     if (handle >= MAX_ADEC || !s_adec[handle].in_use)
         return (s32)CELL_ADEC_ERROR_ARG;
@@ -200,19 +290,7 @@ s32 cellAdecEndSeq(CellAdecHandle handle)
     /* ADEC_WHO=1: name the guest function driving this. The title calls EndSeq
      * hundreds of times against a single StartSeq, and the image has eight
      * EndSeq call sites -- the backtrace says which one. */
-    { static int _n = -1;
-      if (_n < 0) _n = getenv("ADEC_WHO") ? 0 : -2;
-      if (_n >= 0 && _n < 8) { _n++;
-          /* The guest lr, not a host backtrace. ppu_guest_caller maps host
-           * frames to the nearest lifted function, and here it landed on
-           * func_00013040 -- a single `blr`, so plainly a mis-attribution.
-           * lr is written by the `bl` to the import stub, so it is exactly
-           * (call site + 4) for a call like this one. */
-          extern PPU_THREAD_LOCAL ppu_context* g_active_ctx;
-          printf("[cellAdec] EndSeq from guest lr=0x%08X tid=%llu\n",
-                 g_active_ctx ? (u32)g_active_ctx->lr : 0u,
-                 g_active_ctx ? (unsigned long long)g_active_ctx->thread_id : 0ull); } }
-    printf("[cellAdec] EndSeq(handle=%u)\n", handle);
+    adec_log_endseq(handle);
 
     if (handle >= MAX_ADEC || !s_adec[handle].in_use)
         return (s32)CELL_ADEC_ERROR_ARG;
@@ -232,10 +310,9 @@ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
         return (s32)CELL_ADEC_ERROR_ARG;
 
     AdecSlot* a = &s_adec[handle];
+    const u32 au = GUEST_EA(auInfo);
 
-    printf("[cellAdec] DecodeAu(handle=%u, addr=0x%X, size=%u)\n",
-           handle, vm_read32(GUEST_EA(auInfo) + (u32)offsetof(CellAdecAuInfo, startAddr)),
-           vm_read32(GUEST_EA(auInfo) + (u32)offsetof(CellAdecAuInfo, size)));
+    adec_log_decode_au(handle, au);
 
     /* Step 1: report the AU consumed. msgData is the AU INFO ADDRESS, not a
      * status -- see RPCS3 Modules/cellAdec.cpp:1345. A decoder that tracks its
@@ -247,9 +324,8 @@ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
      * decode completion via callbacks will proceed correctly. */
     a->auCount++;
     {
-        const u32 au = GUEST_EA(auInfo);
         const u32 it = a->itemEa;
-        for (u32 o = 0; o < ADEC_PCM_BYTES; o += 4) vm_write32(a->pcmEa + o, 0);
+        adec_zero_guest(a->pcmEa, ADEC_PCM_BYTES);
 
         vm_write32(it + PCMITEM_PCM_HANDLE, (u32)handle);
         vm_write32(it + PCMITEM_STATUS,     0);              /* CELL_OK */
@@ -262,7 +338,7 @@ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
          * waited forever. ponytail: only that output-size word is filled; the
          * rest of the block is zero until a title reads another field. */
         const u32 bsi = ADEC_BSI_EA(handle);
-        for (u32 o = 0; o < ADEC_BSI_BYTES; o += 4) vm_write32(bsi + o, 0);
+        adec_zero_guest(bsi, ADEC_BSI_BYTES);
         vm_write32(bsi + 0x14, ADEC_PCM_BYTES);
         vm_write32(it + PCMITEM_BSI_INFO,   bsi);
         /* Echo the AU back, which is what a real decoder does -- the guest
@@ -285,9 +361,8 @@ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
 
 s32 cellAdecGetPcm(CellAdecHandle handle, void* outBuffer)
 {
-    { static int _n = 0; if ((_n < 6 && _n++ < 6))
-        printf("[cellAdec] GetPcm(handle=%u out=0x%08X)\n",
-               handle, GUEST_EA(outBuffer)); }
+    if (PPU_MEM_UNLIKELY(s_adec_getpcm_logs < 6))
+        adec_log_getpcm(handle, GUEST_EA(outBuffer));
     if (handle >= MAX_ADEC || !s_adec[handle].in_use)
         return (s32)CELL_ADEC_ERROR_ARG;
 
@@ -297,7 +372,7 @@ s32 cellAdecGetPcm(CellAdecHandle handle, void* outBuffer)
     /* outBuffer is the GUEST's buffer. Leaving it untouched hands the title
      * whatever happened to be there, which it then plays. */
     { const u32 out = GUEST_EA(outBuffer);
-      if (out) for (u32 o = 0; o < ADEC_PCM_BYTES; o += 4) vm_write32(out + o, 0); }
+      if (out) adec_zero_guest(out, ADEC_PCM_BYTES); }
 
     s_adec[handle].hasPcm = 0;
     return CELL_OK;
@@ -305,10 +380,8 @@ s32 cellAdecGetPcm(CellAdecHandle handle, void* outBuffer)
 
 s32 cellAdecGetPcmItem(CellAdecHandle handle, const CellAdecPcmItem** pcmItem)
 {
-    { static int _n = 0; if ((_n < 6 && _n++ < 6))
-        printf("[cellAdec] GetPcmItem(handle=%u out=0x%08X hasPcm=%d)\n",
-               handle, GUEST_EA(pcmItem),
-               handle < MAX_ADEC ? s_adec[handle].hasPcm : -1); }
+    if (PPU_MEM_UNLIKELY(s_adec_getpcm_item_logs < 6))
+        adec_log_getpcm_item(handle, GUEST_EA(pcmItem));
     if (handle >= MAX_ADEC || !s_adec[handle].in_use)
         return (s32)CELL_ADEC_ERROR_ARG;
 

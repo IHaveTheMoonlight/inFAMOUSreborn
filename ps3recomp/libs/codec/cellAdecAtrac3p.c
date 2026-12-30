@@ -24,6 +24,16 @@ typedef struct {
 
 static Atrac3pSlot s_slots[ATRAC3P_MAX_HANDLES];
 
+static PPU_MEM_NOINLINE void atrac3p_log_open(void)
+{
+    printf("[cellAdecAtrac3p] Open()\n");
+}
+
+static PPU_MEM_NOINLINE void atrac3p_log_close(CellAdecAtrac3pHandle handle)
+{
+    printf("[cellAdecAtrac3p] Close(%u)\n", handle);
+}
+
 static int atrac3p_alloc(void)
 {
     for (int i = 0; i < ATRAC3P_MAX_HANDLES; i++) {
@@ -36,17 +46,21 @@ static int atrac3p_alloc(void)
 
 s32 cellAdecAtrac3pOpen(const CellAdecAtrac3pConfig* config, CellAdecAtrac3pHandle* handle)
 {
-    printf("[cellAdecAtrac3p] Open()\n");
+    atrac3p_log_open();
     if (!handle) return (s32)CELL_ADEC_ATRAC3P_ERROR_INVALID_ARGUMENT;
 
     int slot = atrac3p_alloc();
     if (slot < 0) return (s32)CELL_ADEC_ATRAC3P_ERROR_OUT_OF_MEMORY;
 
     s_slots[slot].in_use = 1;
-    CellAdecAtrac3pConfig host_cfg;
-    guest_struct_load(&host_cfg, GUEST_EA(config), (u32)sizeof(host_cfg));
-    s_slots[slot].channels   = config ? host_cfg.channels   : CELL_ADEC_ATRAC3P_CHANNELS_STEREO;
-    s_slots[slot].sampleRate = config ? host_cfg.sampleRate : CELL_ADEC_ATRAC3P_SRATE_48000;
+    if (config) {
+        const u32 cfg = GUEST_EA(config);
+        s_slots[slot].channels   = vm_read32(cfg + (u32)offsetof(CellAdecAtrac3pConfig, channels));
+        s_slots[slot].sampleRate = vm_read32(cfg + (u32)offsetof(CellAdecAtrac3pConfig, sampleRate));
+    } else {
+        s_slots[slot].channels   = CELL_ADEC_ATRAC3P_CHANNELS_STEREO;
+        s_slots[slot].sampleRate = CELL_ADEC_ATRAC3P_SRATE_48000;
+    }
 
     vm_write32((u32)(uintptr_t)handle, (CellAdecAtrac3pHandle)slot);
     return CELL_OK;
@@ -54,7 +68,7 @@ s32 cellAdecAtrac3pOpen(const CellAdecAtrac3pConfig* config, CellAdecAtrac3pHand
 
 s32 cellAdecAtrac3pClose(CellAdecAtrac3pHandle handle)
 {
-    printf("[cellAdecAtrac3p] Close(%u)\n", handle);
+    atrac3p_log_close(handle);
     if (handle >= ATRAC3P_MAX_HANDLES || !s_slots[handle].in_use)
         return (s32)CELL_ADEC_ATRAC3P_ERROR_INVALID_ARGUMENT;
 
@@ -78,15 +92,16 @@ s32 cellAdecAtrac3pDecode(CellAdecAtrac3pHandle handle, const void* au, u32 auSi
         return (s32)CELL_ADEC_ATRAC3P_ERROR_INVALID_ARGUMENT;
 
     /* Output silence */
-    memset(GUEST_PTR(pcmOut, void*), 0, frameBytes);
+    memset(vm_base + (u32)(uintptr_t)pcmOut, 0, frameBytes);
 
     if (info) {
-        CellAdecAtrac3pPcmInfo host_pcm;
-        host_pcm.channels      = s->channels;
-        host_pcm.sampleRate    = s->sampleRate;
-        host_pcm.numSamples    = CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME;
-        host_pcm.bitsPerSample = 16;
-        guest_struct_store(GUEST_EA(info), &host_pcm, (u32)sizeof(host_pcm));
+        const u32 ea = GUEST_EA(info);
+        if (ea) {
+            vm_write32(ea + 0,  s->channels);
+            vm_write32(ea + 4,  s->sampleRate);
+            vm_write32(ea + 8,  CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME);
+            vm_write32(ea + 12, 16);
+        }
     }
     return CELL_OK;
 }
@@ -104,11 +119,13 @@ s32 cellAdecAtrac3pGetPcmInfo(CellAdecAtrac3pHandle handle, CellAdecAtrac3pPcmIn
         return (s32)CELL_ADEC_ATRAC3P_ERROR_INVALID_ARGUMENT;
     if (!info) return (s32)CELL_ADEC_ATRAC3P_ERROR_INVALID_ARGUMENT;
 
-    CellAdecAtrac3pPcmInfo host_pcm;
-    host_pcm.channels      = s_slots[handle].channels;
-    host_pcm.sampleRate    = s_slots[handle].sampleRate;
-    host_pcm.numSamples    = CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME;
-    host_pcm.bitsPerSample = 16;
-    guest_struct_store(GUEST_EA(info), &host_pcm, (u32)sizeof(host_pcm));
+    const u32 ea = GUEST_EA(info);
+    if (ea) {
+        const Atrac3pSlot* s = &s_slots[handle];
+        vm_write32(ea + 0,  s->channels);
+        vm_write32(ea + 4,  s->sampleRate);
+        vm_write32(ea + 8,  CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME);
+        vm_write32(ea + 12, 16);
+    }
     return CELL_OK;
 }

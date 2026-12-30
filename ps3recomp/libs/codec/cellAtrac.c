@@ -116,6 +116,26 @@ static AtracSlot* slot_of(u32 handle_ea)
 /* Puts decoder-stream frame k in s->pcm, decoding forward from wherever the
  * decoder is. The decoder overlaps adjacent frames, so a jump backwards
  * restarts one frame early and discards that frame's output. */
+static PPU_MEM_NOINLINE void atrac_log_bad_riff(u32 rc)
+{
+    fprintf(stderr, "[cellAtrac] SetData: not an ATRAC3plus file (0x%08X)\n", rc);
+}
+
+static PPU_MEM_NOINLINE void atrac_log_short_data(u32 have, u32 need)
+{
+    fprintf(stderr, "[cellAtrac] SetData: %u of %u bytes on memory -- STREAMING is "
+                    "not implemented; this track will decode garbage\n",
+            have, need);
+}
+
+static PPU_MEM_NOINLINE void atrac_log_setdata(u32 handle, u32 channels, u32 frames,
+                                               s32 first, s32 end, s32 loop_start,
+                                               s32 loop_end)
+{
+    fprintf(stderr, "[cellAtrac] SetData handle=0x%08X ch=%u frames=%u first=%d end=%d loop=[%d,%d)\n",
+            handle, channels, frames, first, end, loop_start, loop_end);
+}
+
 static int decode_frame(AtracSlot* s, s32 k)
 {
     if (s->pcm_frame == k) return 0;
@@ -123,11 +143,14 @@ static int decode_frame(AtracSlot* s, s32 k)
         at3p_flush(s->dec);
         s->next_frame = k > 0 ? k - 1 : 0;
     }
+    const u32 block_align = s->t.block_align;
+    const u32 data_off = s->t.data_off;
+    const u8* file = s->file;
     while (s->next_frame <= k) {
-        const u32 at = s->t.data_off + (u32)s->next_frame * s->t.block_align;
+        const u32 at = data_off + (u32)s->next_frame * block_align;
         int n = 0;
-        if (at3p_decode(s->dec, s->pcm[0], s->pcm[1], &n, s->file + at,
-                        (int)s->t.block_align) < 0 || n != AT3P_SAMPLES) {
+        if (at3p_decode(s->dec, s->pcm[0], s->pcm[1], &n, file + at,
+                        (int)block_align) < 0 || n != AT3P_SAMPLES) {
             /* A bad frame decodes as silence rather than ending the track. */
             memset(s->pcm, 0, sizeof(s->pcm));
         }
@@ -150,13 +173,11 @@ s32 cellAtracSetDataAndGetMemSize(u32 pHandle, u32 pucBufferAddr, u32 uiReadByte
     const u8* file = vm_base + pucBufferAddr;
     int rc = atrac_parse_riff(file, uiReadByte, &t);
     if (rc) {
-        fprintf(stderr, "[cellAtrac] SetData: not an ATRAC3plus file (0x%08X)\n", (u32)rc);
+        atrac_log_bad_riff((u32)rc);
         return rc;
     }
     if (uiReadByte < t.data_off + t.data_bytes)
-        fprintf(stderr, "[cellAtrac] SetData: %u of %u bytes on memory -- STREAMING is "
-                        "not implemented; this track will decode garbage\n",
-                uiReadByte, t.data_off + t.data_bytes);
+        atrac_log_short_data(uiReadByte, t.data_off + t.data_bytes);
     if (s->dec) at3p_close(s->dec);
     memset(s, 0, sizeof(*s));
     s->handle_ea = pHandle;
@@ -167,9 +188,8 @@ s32 cellAtracSetDataAndGetMemSize(u32 pHandle, u32 pucBufferAddr, u32 uiReadByte
     s->pcm_frame = -1;
     (void)uiBufferByte;
     if (puiWorkMemByte) vm_write32(puiWorkMemByte, 0x1000);
-    fprintf(stderr, "[cellAtrac] SetData handle=0x%08X ch=%u frames=%u first=%d end=%d loop=[%d,%d)\n",
-            pHandle, t.channels, t.data_bytes / t.block_align, t.first, t.end,
-            t.loop_start, t.loop_end);
+    atrac_log_setdata(pHandle, t.channels, t.data_bytes / t.block_align,
+                      t.first, t.end, t.loop_start, t.loop_end);
     return CELL_OK;
 }
 
@@ -201,6 +221,12 @@ s32 cellAtracDeleteDecoder(u32 pHandle)
     return CELL_OK;
 }
 
+static inline void atrac_store_be32(u8* dst, u32 bits)
+{
+    const u32 raw = ps3_bswap32(bits);
+    memcpy(dst, &raw, 4);
+}
+
 /* One call returns at most one frame's worth of samples per channel,
  * interleaved big-endian floats. */
 s32 cellAtracDecode(u32 pHandle, u32 pfOutAddr, u32 puiSamples, u32 puiFinishflag,
@@ -210,29 +236,57 @@ s32 cellAtracDecode(u32 pHandle, u32 pfOutAddr, u32 puiSamples, u32 puiFinishfla
     if (!s) return (s32)CELL_ATRAC_ERROR_UNSET_DATA;
     if (!s->dec) return (s32)CELL_ATRAC_ERROR_NO_DECODER;
     if (puiSamples) vm_write32(puiSamples, 0);
-    if (s->pos >= (looping(s) ? s->t.loop_end : s->t.end)) {
-        if (!looping(s)) {
+    int is_loop = looping(s);
+    if (s->pos >= (is_loop ? s->t.loop_end : s->t.end)) {
+        if (!is_loop) {
             if (puiFinishflag) vm_write32(puiFinishflag, 1);
             return (s32)CELL_ATRAC_ERROR_ALLDATA_WAS_DECODED;
         }
         s->pos = s->t.loop_start;
         if (s->loop_num > 0) s->loop_num--;
+        is_loop = looping(s);
     }
-    const s32 limit = looping(s) ? s->t.loop_end : s->t.end;
-    const s32 k = s->pos / AT3P_SAMPLES, at = s->pos - k * AT3P_SAMPLES;
+    const s32 limit = is_loop ? s->t.loop_end : s->t.end;
+    const s32 pos = s->pos;
+    const s32 k = pos / AT3P_SAMPLES, at = pos - k * AT3P_SAMPLES;
     s32 n = AT3P_SAMPLES - at;
-    if (n > limit - s->pos) n = limit - s->pos;
+    if (n > limit - pos) n = limit - pos;
     decode_frame(s, k);
     const u32 ch = s->t.channels;
-    for (s32 i = 0; i < n; i++)
-        for (u32 c = 0; c < ch; c++) {
-            u32 bits;
-            memcpy(&bits, &s->pcm[c][at + i], 4);
-            vm_write32(pfOutAddr + ((u32)i * ch + c) * 4, bits);
+    const u32 total_bytes = (u32)n * ch * 4u;
+    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+                         vm_block_first_reserved(pfOutAddr, total_bytes, NULL))) {
+        for (s32 i = 0; i < n; i++)
+            for (u32 c = 0; c < ch; c++) {
+                u32 bits;
+                memcpy(&bits, &s->pcm[c][at + i], 4);
+                vm_write32(pfOutAddr + ((u32)i * ch + c) * 4, bits);
+            }
+    } else if (ch == 2) {
+        u8* dst = vm_ptr8(pfOutAddr);
+        const float* p0 = s->pcm[0] + at;
+        const float* p1 = s->pcm[1] + at;
+        for (s32 i = 0; i < n; i++) {
+            u32 b0, b1;
+            memcpy(&b0, &p0[i], 4);
+            memcpy(&b1, &p1[i], 4);
+            atrac_store_be32(dst, b0);
+            atrac_store_be32(dst + 4, b1);
+            dst += 8;
         }
-    s->pos += n;
+    } else {
+        u8* dst = vm_ptr8(pfOutAddr);
+        const float* p0 = s->pcm[0] + at;
+        for (s32 i = 0; i < n; i++) {
+            u32 b0;
+            memcpy(&b0, &p0[i], 4);
+            atrac_store_be32(dst, b0);
+            dst += 4;
+        }
+    }
+    s->pos = pos + n;
     if (puiSamples) vm_write32(puiSamples, (u32)n);
-    if (puiFinishflag) vm_write32(puiFinishflag, !looping(s) && s->pos >= s->t.end);
+    if (puiFinishflag) vm_write32(puiFinishflag, !is_loop && s->pos >= s->t.end);
     if (piRemainFrame) vm_write32(piRemainFrame, (u32)CELL_ATRAC_ALLDATA_IS_ON_MEMORY);
     return CELL_OK;
 }

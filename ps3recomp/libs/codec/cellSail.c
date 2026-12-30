@@ -35,6 +35,18 @@ static struct { u32 self_ea, allocator_ea, callback_ea, arg_ea; int in_use; int 
     s_sail_players[CELL_SAIL_PLAYER_MAX];
 static u32 s_sail_in_use_mask = 0;
 
+/* PS3_NO_SAIL is a startup switch: probe it once and keep the result. */
+static int s_sail_no_sail = -1;
+static inline int sail_no_sail(void)
+{
+    int v = s_sail_no_sail;
+    if (PPU_MEM_UNLIKELY(v < 0)) {
+        v = getenv("PS3_NO_SAIL") ? 1 : 0;
+        s_sail_no_sail = v;
+    }
+    return v != 0;
+}
+
 /* Copy a NUL-terminated guest string using libc vectorized memchr + memcpy. */
 static size_t sail_read_guest_str(u32 ea, char* dst, size_t cap)
 {
@@ -46,6 +58,112 @@ static size_t sail_read_guest_str(u32 ea, char* dst, size_t cap)
     memcpy(dst, src, n);
     dst[n] = '\0';
     return n;
+}
+
+/* Cold diagnostic/trace helpers (kept out of the hot entry points). */
+static PPU_MEM_NOINLINE void sail_log_init(void)
+{
+    printf("[cellSail] Init()\n");
+}
+
+static PPU_MEM_NOINLINE void sail_log_term(void)
+{
+    printf("[cellSail] Term()\n");
+}
+
+static PPU_MEM_NOINLINE void sail_log_player_create(void)
+{
+    printf("[cellSail] PlayerCreate()\n");
+}
+
+static PPU_MEM_NOINLINE void sail_log_player_destroy(CellSailPlayerHandle handle)
+{
+    printf("[cellSail] PlayerDestroy(%u)\n", handle);
+}
+
+static PPU_MEM_NOINLINE void sail_log_player_boot(CellSailPlayerHandle handle)
+{
+    printf("[cellSail] PlayerBoot(%u)\n", handle);
+}
+
+static PPU_MEM_NOINLINE void sail_log_open_stream(CellSailPlayerHandle handle, u32 path_ea,
+                                                  int has_path)
+{
+    char path_host[512];
+    sail_read_guest_str(path_ea, path_host, sizeof(path_host));
+    printf("[cellSail] PlayerOpenStream(%u, \"%s\") - stub\n", handle,
+           has_path ? path_host : "null");
+}
+
+static PPU_MEM_NOINLINE void sail_log_player_start(CellSailPlayerHandle handle)
+{
+    printf("[cellSail] PlayerStart(%u)\n", handle);
+}
+
+static PPU_MEM_NOINLINE void sail_log_player_stop(CellSailPlayerHandle handle)
+{
+    printf("[cellSail] PlayerStop(%u)\n", handle);
+}
+
+static PPU_MEM_NOINLINE void sail_log_repeat_mode(CellSailPlayerHandle handle, s32 repeatMode)
+{
+    printf("[cellSail] SetRepeatMode(%u, %d)\n", handle, repeatMode);
+}
+
+static PPU_MEM_NOINLINE void sail_log_create_descriptor(CellSailPlayerHandle handle,
+                                                        s32 streamType, u32 uri_ea,
+                                                        int has_uri)
+{
+    char uri_host[512];
+    sail_read_guest_str(uri_ea, uri_host, sizeof(uri_host));
+    printf("[cellSail] CreateDescriptor(player=%u, type=%d, uri=\"%s\")\n", handle,
+           streamType, has_uri ? uri_host : "null");
+}
+
+static PPU_MEM_NOINLINE void sail_log_add_descriptor(CellSailPlayerHandle handle,
+                                                     CellSailDescriptorHandle desc)
+{
+    printf("[cellSail] AddDescriptor(player=%u, desc=%u)\n", handle, desc);
+}
+
+static PPU_MEM_NOINLINE void sail_log_create_database(CellSailDescriptorHandle desc)
+{
+    printf("[cellSail] DescriptorCreateDatabase(desc=%u)\n", desc);
+}
+
+static PPU_MEM_NOINLINE void sail_log_player_init2(u32 self_ea, u32 alloc_ea, u32 cb_ea)
+{
+    printf("[cellSail] PlayerInitialize2(self=0x%08X alloc=0x%08X cb=0x%08X)\n",
+           self_ea, alloc_ea, cb_ea);
+}
+
+static PPU_MEM_NOINLINE void sail_log_no_sail(void)
+{
+    printf("[cellSail] PS3_NO_SAIL -- reporting player creation failure\n");
+}
+
+static PPU_MEM_NOINLINE void sail_log_sound_adapter_init(u32 self_ea, u32 funcs_ea)
+{
+    printf("[cellSail] SoundAdapterInitialize(self=0x%08X funcs=0x%08X)\n",
+           self_ea, funcs_ea);
+}
+
+static PPU_MEM_NOINLINE void sail_log_graphics_adapter_init(u32 self_ea, u32 funcs_ea)
+{
+    printf("[cellSail] GraphicsAdapterInitialize(self=0x%08X funcs=0x%08X)\n",
+           self_ea, funcs_ea);
+}
+
+static PPU_MEM_NOINLINE void sail_log_graphics_format(u32 self_ea, u32 format)
+{
+    printf("[cellSail] GraphicsAdapterSetPreferredFormat(self=0x%08X fmt=0x%08X)\n",
+           self_ea, format);
+}
+
+static PPU_MEM_NOINLINE void sail_log_mem_allocator_init(u32 alloc_ea, u32 funcs_ea)
+{
+    printf("[cellSail] MemAllocatorInitialize(allocator=0x%08X funcs=0x%08X)\n",
+           alloc_ea, funcs_ea);
 }
 
 /* A CellSailPlayer is a GUEST POINTER, not a small integer handle.
@@ -77,7 +195,7 @@ static inline int sail_player_slot(u32 self_ea)
 
 s32 cellSailInit(void)
 {
-    printf("[cellSail] Init()\n");
+    sail_log_init();
     if (s_initialized)
         return (s32)CELL_SAIL_ERROR_ALREADY_INITIALIZED;
     memset(s_players, 0, sizeof(s_players));
@@ -87,7 +205,7 @@ s32 cellSailInit(void)
 
 s32 cellSailTerm(void)
 {
-    printf("[cellSail] Term()\n");
+    sail_log_term();
     s_initialized = 0;
     return CELL_OK;
 }
@@ -101,7 +219,7 @@ s32 cellSailPlayerCreate(const CellSailPlayerAttribute* attr,
                            CellSailPlayerHandle* handle)
 {
     (void)attr; (void)resource;
-    printf("[cellSail] PlayerCreate()\n");
+    sail_log_player_create();
 
     if (!s_initialized) return (s32)CELL_SAIL_ERROR_NOT_INITIALIZED;
     if (!handle) return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
@@ -122,7 +240,7 @@ s32 cellSailPlayerCreate(const CellSailPlayerAttribute* attr,
 
 s32 cellSailPlayerDestroy(CellSailPlayerHandle handle)
 {
-    printf("[cellSail] PlayerDestroy(%u)\n", handle);
+    sail_log_player_destroy(handle);
     const int _sp = sail_player_slot((u32)handle);
     if (_sp < 0)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
@@ -141,7 +259,7 @@ s32 cellSailPlayerDestroy(CellSailPlayerHandle handle)
 enum { SAIL_CALL_BOOT = 1, SAIL_CALL_OPEN_STREAM = 2, SAIL_CALL_CLOSE_STREAM = 3,
        SAIL_CALL_START = 10, SAIL_CALL_STOP = 11 };
 
-static void sail_notify(int slot, u32 major, u32 minor, u64 arg0)
+static inline void sail_notify(int slot, u32 major, u32 minor, u64 arg0)
 {
     if (slot < 0 || !g_ps3_guest_caller) return;
     const u32 cb = s_sail_players[slot].callback_ea;
@@ -173,7 +291,7 @@ static void sail_call(int slot, u32 call, u32 via, u32 to)
 s32 cellSailPlayerBoot(CellSailPlayerHandle handle, u64 userParam)
 {
     (void)userParam;
-    printf("[cellSail] PlayerBoot(%u)\n", handle);
+    sail_log_player_boot(handle);
     const int _sp = sail_player_slot((u32)handle);
     if (_sp < 0)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
@@ -186,10 +304,7 @@ s32 cellSailPlayerOpenStream(CellSailPlayerHandle handle, const char* path)
 {
     /* path is a GUEST address; printing it as a host char* faulted here the
      * same way it did in CreateDescriptor. Copy it out of guest memory. */
-    char path_host[512];
-    sail_read_guest_str((u32)(uintptr_t)path, path_host, sizeof(path_host));
-    printf("[cellSail] PlayerOpenStream(%u, \"%s\") - stub\n", handle,
-           path ? path_host : "null");
+    sail_log_open_stream(handle, (u32)(uintptr_t)path, path != NULL);
     const int _sp = sail_player_slot((u32)handle);
     if (_sp < 0)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
@@ -209,7 +324,7 @@ s32 cellSailPlayerCloseStream(CellSailPlayerHandle handle)
 
 s32 cellSailPlayerStart(CellSailPlayerHandle handle)
 {
-    printf("[cellSail] PlayerStart(%u)\n", handle);
+    sail_log_player_start(handle);
     const int _sp = sail_player_slot((u32)handle);
     if (_sp < 0)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
@@ -227,7 +342,7 @@ s32 cellSailPlayerStart(CellSailPlayerHandle handle)
 
 s32 cellSailPlayerStop(CellSailPlayerHandle handle)
 {
-    printf("[cellSail] PlayerStop(%u)\n", handle);
+    sail_log_player_stop(handle);
     const int _sp = sail_player_slot((u32)handle);
     if (_sp < 0)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
@@ -328,7 +443,7 @@ s32 cellSailPlayerIsPaused(CellSailPlayerHandle handle)
 s32 cellSailPlayerSetRepeatMode(CellSailPlayerHandle handle, s32 repeatMode, void* command)
 {
     (void)command;
-    printf("[cellSail] SetRepeatMode(%u, %d)\n", handle, repeatMode);
+    sail_log_repeat_mode(handle, repeatMode);
     const int _sp = sail_player_slot((u32)handle);
     if (_sp < 0)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
@@ -363,11 +478,8 @@ s32 cellSailPlayerCreateDescriptor(CellSailPlayerHandle handle,
      * 'uri="' and the process died with 0xC0000005. Copy it out of guest
      * memory first. The descriptor has always had a uri[512] field; nothing
      * ever filled it, so the URI was discarded even when it did not crash. */
-    char uri_host[512];
-    size_t uri_len = sail_read_guest_str((u32)(uintptr_t)uri, uri_host, sizeof(uri_host));
-
-    printf("[cellSail] CreateDescriptor(player=%u, type=%d, uri=\"%s\")\n", handle,
-           streamType, uri ? uri_host : "null");
+    const u32 uri_ea = (u32)(uintptr_t)uri;
+    sail_log_create_descriptor(handle, streamType, uri_ea, uri != NULL);
     if (!desc) return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
 
     for (int i = 0; i < MAX_DESCRIPTORS; i++) {
@@ -375,7 +487,7 @@ s32 cellSailPlayerCreateDescriptor(CellSailPlayerHandle handle,
             s_descs[i].in_use = 1;
             s_descs[i].streamType = streamType;
             s_descs[i].player = handle;
-            memcpy(s_descs[i].uri, uri_host, uri_len + 1);
+            sail_read_guest_str(uri_ea, s_descs[i].uri, sizeof(s_descs[i].uri));
             vm_write32((u32)(uintptr_t)desc, (u32)i);   /* guest out-param */
             return CELL_OK;
         }
@@ -397,7 +509,7 @@ s32 cellSailPlayerAddDescriptor(CellSailPlayerHandle handle,
                                   CellSailDescriptorHandle desc)
 {
     (void)handle;
-    printf("[cellSail] AddDescriptor(player=%u, desc=%u)\n", handle, desc);
+    sail_log_add_descriptor(handle, desc);
     if (desc >= MAX_DESCRIPTORS || !s_descs[desc].in_use)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     return CELL_OK;
@@ -416,7 +528,7 @@ s32 cellSailDescriptorCreateDatabase(CellSailDescriptorHandle desc,
                                        void* dbAddr, u32 dbSize, u64 arg)
 {
     (void)dbAddr; (void)dbSize; (void)arg;
-    printf("[cellSail] DescriptorCreateDatabase(desc=%u)\n", desc);
+    sail_log_create_database(desc);
     if (desc >= MAX_DESCRIPTORS || !s_descs[desc].in_use)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     return CELL_OK;
@@ -493,8 +605,7 @@ s32 cellSailPlayerInitialize2(u32 pSelf, u32 pAllocator, u32 pCallback,
                               u32 pUserParam, u32 pAttribute, u32 pResource)
 {
     (void)pAttribute; (void)pResource;
-    printf("[cellSail] PlayerInitialize2(self=0x%08X alloc=0x%08X cb=0x%08X)\n",
-           pSelf, pAllocator, pCallback);
+    sail_log_player_init2(pSelf, pAllocator, pCallback);
     if (!pSelf) return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
 
     /* PS3_NO_SAIL=1: report that the player cannot be created. On hardware
@@ -502,8 +613,8 @@ s32 cellSailPlayerInitialize2(u32 pSelf, u32 pAllocator, u32 pCallback,
      * then waits for one of them to signal readiness will wait forever against
      * a stub that spawns nothing. Failing cleanly lets a title take its
      * "no video" path instead of deadlocking during setup. */
-    if (getenv("PS3_NO_SAIL")) {
-        printf("[cellSail] PS3_NO_SAIL -- reporting player creation failure\n");
+    if (sail_no_sail()) {
+        sail_log_no_sail();
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     }
 
@@ -528,8 +639,7 @@ s32 cellSailPlayerInitialize2(u32 pSelf, u32 pAllocator, u32 pCallback,
 s32 cellSailSoundAdapterInitialize(u32 pSelf, u32 pCallbacks, u32 pArg)
 {
     (void)pArg;
-    printf("[cellSail] SoundAdapterInitialize(self=0x%08X funcs=0x%08X)\n",
-           pSelf, pCallbacks);
+    sail_log_sound_adapter_init(pSelf, pCallbacks);
     if (!pSelf) return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     sail_zero_guest(pSelf, SAIL_ADAPTER_CLEAR);
     return CELL_OK;
@@ -545,8 +655,7 @@ s32 cellSailSoundAdapterInitialize(u32 pSelf, u32 pCallbacks, u32 pArg)
 s32 cellSailGraphicsAdapterInitialize(u32 pSelf, u32 pCallbacks, u32 pArg)
 {
     (void)pArg;
-    printf("[cellSail] GraphicsAdapterInitialize(self=0x%08X funcs=0x%08X)\n",
-           pSelf, pCallbacks);
+    sail_log_graphics_adapter_init(pSelf, pCallbacks);
     if (!pSelf) return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     sail_zero_guest(pSelf, SAIL_ADAPTER_CLEAR);
     return CELL_OK;
@@ -559,8 +668,7 @@ s32 cellSailGraphicsAdapterInitialize(u32 pSelf, u32 pCallbacks, u32 pArg)
  * an error here concludes its graphics adapter is unusable. */
 s32 cellSailGraphicsAdapterSetPreferredFormat(u32 pSelf, u32 pFormat)
 {
-    printf("[cellSail] GraphicsAdapterSetPreferredFormat(self=0x%08X fmt=0x%08X)\n",
-           pSelf, pFormat);
+    sail_log_graphics_format(pSelf, pFormat);
     if (!pSelf) return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     return CELL_OK;
 }
@@ -575,8 +683,7 @@ s32 cellSailMemAllocatorInitialize(CellSailMemAllocator* allocator,
      * values stored here are guest OPD addresses that SAIL calls back into. */
     u32 alloc_ea = (u32)(uintptr_t)allocator;
     u32 funcs_ea = (u32)(uintptr_t)pFuncs;
-    printf("[cellSail] MemAllocatorInitialize(allocator=0x%08X funcs=0x%08X)\n",
-           alloc_ea, funcs_ea);
+    sail_log_mem_allocator_init(alloc_ea, funcs_ea);
     if (!alloc_ea) return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     if (funcs_ea) {
         u8 raw8[8];

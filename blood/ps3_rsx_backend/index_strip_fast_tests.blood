@@ -1,0 +1,667 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Winding, OOB & Zero-Alloc Budget Tests for
+// index_strip_fast.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn idx_st_t_zero_alloc_quads(
+    src_idx: [u16],
+    idx_count: u32,
+    mut dst_idx: [u16],
+) -> i32 {
+    native_rsx_quads_to_trilist_u16(src_idx, idx_count, mut dst_idx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn idx_st_t_zero_alloc_quad_strip(
+    src_idx: [u16],
+    idx_count: u32,
+    mut dst_idx: [u16],
+) -> i32 {
+    native_rsx_quad_strip_to_trilist_u16(src_idx, idx_count, mut dst_idx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn idx_st_t_zero_alloc_trifan(
+    src_idx: [u16],
+    idx_count: u32,
+    restart_en: u32,
+    restart_idx: u16,
+    mut dst_idx: [u16],
+) -> i32 {
+    native_rsx_trifan_to_trilist_u16(
+        src_idx,
+        idx_count,
+        restart_en,
+        restart_idx,
+        mut dst_idx,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn idx_st_t_zero_alloc_tristrip(
+    src_idx: [u16],
+    idx_count: u32,
+    restart_en: u32,
+    restart_idx: u16,
+    mut dst_idx: [u16],
+) -> i32 {
+    native_rsx_tristrip_to_trilist_u16(
+        src_idx,
+        idx_count,
+        restart_en,
+        restart_idx,
+        mut dst_idx,
+    )
+}
+
+// Zigzag strip coordinates for vertex id `v`: (v >> 1, v & 1).
+// Returns the sign of the 2D cross product for (i0, i1, i2).
+priv fn idx_st_t_cross_sign(i0: u16, i1: u16, i2: u16) -> i32 {
+    let x0 = (i0 >> 1u16).to_i32()
+    let y0 = (i0 & 1u16).to_i32()
+    let x1 = (i1 >> 1u16).to_i32()
+    let y1 = (i1 & 1u16).to_i32()
+    let x2 = (i2 >> 1u16).to_i32()
+    let y2 = (i2 & 1u16).to_i32()
+    let cross = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    if cross > 0i32 {
+        1i32
+    } else if cross < 0i32 {
+        -1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn idx_st_t_all_eq(dst: [u16], value: u16) -> bool {
+    let i: u64 = 0u64
+    while i < dst.len() {
+        if dst[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: GL_QUADS -> triangle list
+// ----------------------------------------------------------------------------
+
+test "index_strip quads exact output across 0/1/2/3/4/7/8/16 vertices" {
+    let src: [u16; 16] = [0u16; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        src[i] = (100u16 + i.to_u16())
+        i += 1u64
+    }
+
+    let counts: [u32; 10] = [
+        0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 8u32, 12u32, 16u32,
+    ]
+    let c: u64 = 0u64
+    while c < counts.len() {
+        let count = counts[c]
+        let quads = count / 4u32
+        let expected = quads * 6u32
+        let dst: [u16; 48] = [0xBEEFu16; 48]
+        let rc = native_rsx_quads_to_trilist_u16(src, count, mut dst)
+        assert rc == expected.to_i32()
+        let q: u32 = 0u32
+        let o: u32 = 0u32
+        while q < quads {
+            let b = q * 4u32
+            let q0 = 100u16 + b.to_u16()
+            let q1 = 100u16 + (b + 1u32).to_u16()
+            let q2 = 100u16 + (b + 2u32).to_u16()
+            let q3 = 100u16 + (b + 3u32).to_u16()
+            assert dst[o.to_u64()] == q0
+            assert dst[(o + 1u32).to_u64()] == q1
+            assert dst[(o + 2u32).to_u64()] == q2
+            assert dst[(o + 3u32).to_u64()] == q0
+            assert dst[(o + 4u32).to_u64()] == q2
+            assert dst[(o + 5u32).to_u64()] == q3
+            o += 6u32
+            q += 1u32
+        }
+        // Tail vertices of a partial quad are ignored and output beyond the
+        // emitted count is untouched.
+        let k = expected.to_u64()
+        while k < 48u64 {
+            assert dst[k] == 0xBEEFu16
+            k += 1u64
+        }
+        c += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: GL_QUAD_STRIP -> triangle list
+// ----------------------------------------------------------------------------
+
+test "index_strip quad strip exact output and consistent winding" {
+    let src: [u16; 16] = [0u16; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        src[i] = i.to_u16()
+        i += 1u64
+    }
+
+    // Counts below 4 produce no triangles.
+    let small: [u32; 4] = [0u32, 1u32, 2u32, 3u32]
+    let s: u64 = 0u64
+    while s < small.len() {
+        let dst_small: [u16; 4] = [0xAAAAu16; 4]
+        assert native_rsx_quad_strip_to_trilist_u16(src, small[s], mut dst_small) == 0i32
+        assert idx_st_t_all_eq(dst_small, 0xAAAAu16)
+        s += 1u64
+    }
+
+    // 4, 5 and 6 vertices -> 1, 1 and 2 quads.
+    let dst5: [u16; 6] = [0xBEEFu16; 6]
+    assert native_rsx_quad_strip_to_trilist_u16(src, 5u32, mut dst5) == 6i32
+    assert dst5[0] == 0u16
+    assert dst5[1] == 1u16
+    assert dst5[2] == 2u16
+    assert dst5[3] == 1u16
+    assert dst5[4] == 3u16
+    assert dst5[5] == 2u16
+
+    let dst6: [u16; 12] = [0xBEEFu16; 12]
+    assert native_rsx_quad_strip_to_trilist_u16(src, 6u32, mut dst6) == 12i32
+    assert dst6[0] == 0u16
+    assert dst6[1] == 1u16
+    assert dst6[2] == 2u16
+    assert dst6[3] == 1u16
+    assert dst6[4] == 3u16
+    assert dst6[5] == 2u16
+    assert dst6[6] == 2u16
+    assert dst6[7] == 3u16
+    assert dst6[8] == 4u16
+    assert dst6[9] == 3u16
+    assert dst6[10] == 5u16
+    assert dst6[11] == 4u16
+
+    // Full 16-vertex strip -> 7 quads = 42 indices, all same winding.
+    let dst16: [u16; 48] = [0xBEEFu16; 48]
+    let rc = native_rsx_quad_strip_to_trilist_u16(src, 16u32, mut dst16)
+    assert rc == 42i32
+    let t: u64 = 0u64
+    let first_sign = idx_st_t_cross_sign(dst16[0], dst16[1], dst16[2])
+    assert first_sign != 0i32
+    while t < 7u64 {
+        let o = t * 6u64
+        assert idx_st_t_cross_sign(dst16[o], dst16[o + 1u64], dst16[o + 2u64]) == first_sign
+        assert idx_st_t_cross_sign(dst16[o + 3u64], dst16[o + 4u64], dst16[o + 5u64]) == first_sign
+        t += 1u64
+    }
+    let k: u64 = 42u64
+    while k < 48u64 {
+        assert dst16[k] == 0xBEEFu16
+        k += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: GL_TRIANGLE_FAN -> triangle list
+// ----------------------------------------------------------------------------
+
+test "index_strip trifan anchor reset and restart splits" {
+    // 0/1/2 vertices emit nothing; 3 emits one triangle; 16 emits 14.
+    let src16: [u16; 16] = [0u16; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        src16[i] = i.to_u16()
+        i += 1u64
+    }
+    let counts: [u32; 6] = [0u32, 1u32, 2u32, 3u32, 4u32, 16u32]
+    let expected: [i32; 6] = [0i32, 0i32, 0i32, 3i32, 6i32, 42i32]
+    let c: u64 = 0u64
+    while c < counts.len() {
+        let dst: [u16; 48] = [0xBEEFu16; 48]
+        let rc = native_rsx_trifan_to_trilist_u16(src16, counts[c], 0u32, 0xFFFFu16, mut dst)
+        assert rc == expected[c]
+        let k = expected[c].to_u64()
+        while k < 48u64 {
+            assert dst[k] == 0xBEEFu16
+            k += 1u64
+        }
+        c += 1u64
+    }
+
+    // Plain fan: (10,11,12), (10,12,13), (10,13,14).
+    let fan: [u16; 5] = [10u16, 11u16, 12u16, 13u16, 14u16]
+    let dst_fan: [u16; 9] = [0u16; 9]
+    assert native_rsx_trifan_to_trilist_u16(fan, 5u32, 0u32, 0xFFFFu16, mut dst_fan) == 9i32
+    assert dst_fan[0] == 10u16
+    assert dst_fan[1] == 11u16
+    assert dst_fan[2] == 12u16
+    assert dst_fan[3] == 10u16
+    assert dst_fan[4] == 12u16
+    assert dst_fan[5] == 13u16
+    assert dst_fan[6] == 10u16
+    assert dst_fan[7] == 13u16
+    assert dst_fan[8] == 14u16
+
+    // Restart splits: [0,1,2] -> 1 tri, [5,6,7,8] -> 2 tris, empty restart
+    // pair collapses, [9,10,11] -> 1 tri, trailing single vertex ignored.
+    let split: [u16; 14] = [
+        0u16, 1u16, 2u16, 0xFFFFu16, 5u16, 6u16, 7u16, 8u16,
+        0xFFFFu16, 0xFFFFu16, 9u16, 10u16, 11u16, 0xFFFFu16,
+    ]
+    let dst_split: [u16; 15] = [0xBEEFu16; 15]
+    assert native_rsx_trifan_to_trilist_u16(
+        split,
+        14u32,
+        1u32,
+        0xFFFFu16,
+        mut dst_split,
+    ) == 12i32
+    assert dst_split[0] == 0u16
+    assert dst_split[1] == 1u16
+    assert dst_split[2] == 2u16
+    assert dst_split[3] == 5u16
+    assert dst_split[4] == 6u16
+    assert dst_split[5] == 7u16
+    assert dst_split[6] == 5u16
+    assert dst_split[7] == 7u16
+    assert dst_split[8] == 8u16
+    assert dst_split[9] == 9u16
+    assert dst_split[10] == 10u16
+    assert dst_split[11] == 11u16
+    assert dst_split[12] == 0xBEEFu16
+    assert dst_split[13] == 0xBEEFu16
+    assert dst_split[14] == 0xBEEFu16
+
+    // Leading restart is skipped and anchor starts on the next vertex.
+    let lead: [u16; 4] = [0xFFFFu16, 1u16, 2u16, 3u16]
+    let dst_lead: [u16; 3] = [0u16; 3]
+    assert native_rsx_trifan_to_trilist_u16(
+        lead,
+        4u32,
+        1u32,
+        0xFFFFu16,
+        mut dst_lead,
+    ) == 3i32
+    assert dst_lead[0] == 1u16
+    assert dst_lead[1] == 2u16
+    assert dst_lead[2] == 3u16
+
+    // Restart disabled: sentinel is an ordinary vertex index.
+    let plain_restart: [u16; 4] = [1u16, 2u16, 0xFFFFu16, 4u16]
+    let dst_pr: [u16; 6] = [0u16; 6]
+    assert native_rsx_trifan_to_trilist_u16(
+        plain_restart,
+        4u32,
+        0u32,
+        0xFFFFu16,
+        mut dst_pr,
+    ) == 6i32
+    assert dst_pr[0] == 1u16
+    assert dst_pr[1] == 2u16
+    assert dst_pr[2] == 0xFFFFu16
+    assert dst_pr[3] == 1u16
+    assert dst_pr[4] == 0xFFFFu16
+    assert dst_pr[5] == 4u16
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: GL_TRIANGLE_STRIP -> triangle list
+// ----------------------------------------------------------------------------
+
+test "index_strip tristrip winding parity and degenerate elimination" {
+    // 0/1/2 vertices emit nothing; 3 emits one; 16 emits 14.
+    let src16: [u16; 16] = [0u16; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        src16[i] = i.to_u16()
+        i += 1u64
+    }
+    let counts: [u32; 6] = [0u32, 1u32, 2u32, 3u32, 4u32, 16u32]
+    let expected: [i32; 6] = [0i32, 0i32, 0i32, 3i32, 6i32, 42i32]
+    let c: u64 = 0u64
+    while c < counts.len() {
+        let dst: [u16; 48] = [0xBEEFu16; 48]
+        let rc = native_rsx_tristrip_to_trilist_u16(
+            src16,
+            counts[c],
+            0u32,
+            0xFFFFu16,
+            mut dst,
+        )
+        assert rc == expected[c]
+        c += 1u64
+    }
+
+    // 5-vertex zigzag strip: alternating winding.
+    // t0 even -> (0,1,2), t1 odd -> (2,1,3), t2 even -> (2,3,4).
+    let strip: [u16; 5] = [0u16, 1u16, 2u16, 3u16, 4u16]
+    let dst: [u16; 9] = [0u16; 9]
+    assert native_rsx_tristrip_to_trilist_u16(
+        strip,
+        5u32,
+        0u32,
+        0xFFFFu16,
+        mut dst,
+    ) == 9i32
+    assert dst[0] == 0u16
+    assert dst[1] == 1u16
+    assert dst[2] == 2u16
+    assert dst[3] == 2u16
+    assert dst[4] == 1u16
+    assert dst[5] == 3u16
+    assert dst[6] == 2u16
+    assert dst[7] == 3u16
+    assert dst[8] == 4u16
+    let sign = idx_st_t_cross_sign(dst[0], dst[1], dst[2])
+    assert sign == -1i32
+    assert idx_st_t_cross_sign(dst[3], dst[4], dst[5]) == sign
+    assert idx_st_t_cross_sign(dst[6], dst[7], dst[8]) == sign
+
+    // Full 16-vertex strip: all 14 triangles share the same winding.
+    let dst16: [u16; 48] = [0u16; 48]
+    assert native_rsx_tristrip_to_trilist_u16(
+        src16,
+        16u32,
+        0u32,
+        0xFFFFu16,
+        mut dst16,
+    ) == 42i32
+    let t: u64 = 0u64
+    while t < 14u64 {
+        let o = t * 3u64
+        assert idx_st_t_cross_sign(dst16[o], dst16[o + 1u64], dst16[o + 2u64]) == -1i32
+        t += 1u64
+    }
+
+    // Degenerate b==c and a==b are skipped; parity follows source position.
+    let deg1: [u16; 5] = [0u16, 1u16, 1u16, 2u16, 3u16]
+    let dst_deg1: [u16; 6] = [0xBEEFu16; 6]
+    assert native_rsx_tristrip_to_trilist_u16(
+        deg1,
+        5u32,
+        0u32,
+        0xFFFFu16,
+        mut dst_deg1,
+    ) == 3i32
+    assert dst_deg1[0] == 1u16
+    assert dst_deg1[1] == 2u16
+    assert dst_deg1[2] == 3u16
+    assert dst_deg1[3] == 0xBEEFu16
+
+    // Degenerate a==c is skipped.
+    let deg2: [u16; 4] = [0u16, 1u16, 0u16, 2u16]
+    let dst_deg2: [u16; 3] = [0u16; 3]
+    assert native_rsx_tristrip_to_trilist_u16(
+        deg2,
+        4u32,
+        0u32,
+        0xFFFFu16,
+        mut dst_deg2,
+    ) == 3i32
+    assert dst_deg2[0] == 0u16
+    assert dst_deg2[1] == 1u16
+    assert dst_deg2[2] == 2u16
+
+    // A skipped middle triangle does not flip the parity of later triangles:
+    // t0=(0,1,2) valid, t1=(1,2,1) deg, t2=(2,1,3) even valid,
+    // t3=(3,1,4) odd valid.
+    let parity: [u16; 6] = [0u16, 1u16, 2u16, 1u16, 3u16, 4u16]
+    let dst_par: [u16; 9] = [0u16; 9]
+    assert native_rsx_tristrip_to_trilist_u16(
+        parity,
+        6u32,
+        0u32,
+        0xFFFFu16,
+        mut dst_par,
+    ) == 9i32
+    assert dst_par[0] == 0u16
+    assert dst_par[1] == 1u16
+    assert dst_par[2] == 2u16
+    assert dst_par[3] == 2u16
+    assert dst_par[4] == 1u16
+    assert dst_par[5] == 3u16
+    assert dst_par[6] == 3u16
+    assert dst_par[7] == 1u16
+    assert dst_par[8] == 4u16
+
+    // Restart cuts the strip and resets winding parity: new segment starts
+    // even with (4,5,6), not odd.
+    let split: [u16; 8] = [
+        0u16, 1u16, 2u16, 3u16, 0xFFFFu16, 4u16, 5u16, 6u16,
+    ]
+    let dst_split: [u16; 9] = [0u16; 9]
+    assert native_rsx_tristrip_to_trilist_u16(
+        split,
+        8u32,
+        1u32,
+        0xFFFFu16,
+        mut dst_split,
+    ) == 9i32
+    assert dst_split[0] == 0u16
+    assert dst_split[1] == 1u16
+    assert dst_split[2] == 2u16
+    assert dst_split[3] == 2u16
+    assert dst_split[4] == 1u16
+    assert dst_split[5] == 3u16
+    assert dst_split[6] == 4u16
+    assert dst_split[7] == 5u16
+    assert dst_split[8] == 6u16
+
+    // Restart disabled: sentinel participates in the strip normally.
+    let plain_restart: [u16; 4] = [0u16, 1u16, 0xFFFFu16, 2u16]
+    let dst_pr: [u16; 6] = [0u16; 6]
+    assert native_rsx_tristrip_to_trilist_u16(
+        plain_restart,
+        4u32,
+        0u32,
+        0xFFFFu16,
+        mut dst_pr,
+    ) == 6i32
+    assert dst_pr[0] == 0u16
+    assert dst_pr[1] == 1u16
+    assert dst_pr[2] == 0xFFFFu16
+    assert dst_pr[3] == 0xFFFFu16
+    assert dst_pr[4] == 1u16
+    assert dst_pr[5] == 2u16
+
+    // All-degenerate strip emits nothing even with an empty destination.
+    let all_deg: [u16; 4] = [5u16, 5u16, 5u16, 5u16]
+    let dst_empty: [u16; 0] = []
+    assert native_rsx_tristrip_to_trilist_u16(
+        all_deg,
+        4u32,
+        0u32,
+        0xFFFFu16,
+        mut dst_empty,
+    ) == 0i32
+}
+
+// ----------------------------------------------------------------------------
+// OOB rejection (source and destination, no partial writes)
+// ----------------------------------------------------------------------------
+
+test "index_strip OOB rejection leaves destination untouched" {
+    let src: [u16; 8] = [0u16, 1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16]
+
+    // Source count exceeds slice length, including huge wrap-prone counts.
+    let dst_q: [u16; 16] = [0xBEEFu16; 16]
+    assert native_rsx_quads_to_trilist_u16(src, 9u32, mut dst_q) == -1i32
+    assert native_rsx_quads_to_trilist_u16(src, 0xFFFFFFFFu32, mut dst_q) == -1i32
+    assert idx_st_t_all_eq(dst_q, 0xBEEFu16)
+
+    let dst_qs: [u16; 24] = [0xBEEFu16; 24]
+    assert native_rsx_quad_strip_to_trilist_u16(src, 9u32, mut dst_qs) == -1i32
+    assert native_rsx_quad_strip_to_trilist_u16(src, 0xFFFFFFFFu32, mut dst_qs) == -1i32
+    assert idx_st_t_all_eq(dst_qs, 0xBEEFu16)
+
+    let dst_f: [u16; 24] = [0xBEEFu16; 24]
+    assert native_rsx_trifan_to_trilist_u16(src, 9u32, 0u32, 0xFFFFu16, mut dst_f) == -1i32
+    assert native_rsx_trifan_to_trilist_u16(
+        src,
+        0xFFFFFFFFu32,
+        1u32,
+        0xFFFFu16,
+        mut dst_f,
+    ) == -1i32
+    assert idx_st_t_all_eq(dst_f, 0xBEEFu16)
+
+    let dst_s: [u16; 24] = [0xBEEFu16; 24]
+    assert native_rsx_tristrip_to_trilist_u16(
+        src,
+        9u32,
+        0u32,
+        0xFFFFu16,
+        mut dst_s,
+    ) == -1i32
+    assert native_rsx_tristrip_to_trilist_u16(
+        src,
+        0xFFFFFFFFu32,
+        1u32,
+        0xFFFFu16,
+        mut dst_s,
+    ) == -1i32
+    assert idx_st_t_all_eq(dst_s, 0xBEEFu16)
+
+    // Destination one element too small.
+    let small_q: [u16; 11] = [0xAAAAu16; 11]
+    assert native_rsx_quads_to_trilist_u16(src, 8u32, mut small_q) == -1i32
+    assert idx_st_t_all_eq(small_q, 0xAAAAu16)
+
+    let small_qs: [u16; 17] = [0xAAAAu16; 17]
+    assert native_rsx_quad_strip_to_trilist_u16(src, 8u32, mut small_qs) == -1i32
+    assert idx_st_t_all_eq(small_qs, 0xAAAAu16)
+
+    let fan_src: [u16; 5] = [10u16, 11u16, 12u16, 13u16, 14u16]
+    let small_f: [u16; 8] = [0xAAAAu16; 8]
+    assert native_rsx_trifan_to_trilist_u16(
+        fan_src,
+        5u32,
+        0u32,
+        0xFFFFu16,
+        mut small_f,
+    ) == -1i32
+    assert idx_st_t_all_eq(small_f, 0xAAAAu16)
+
+    let strip_src: [u16; 5] = [0u16, 1u16, 2u16, 3u16, 4u16]
+    let small_s: [u16; 8] = [0xAAAAu16; 8]
+    assert native_rsx_tristrip_to_trilist_u16(
+        strip_src,
+        5u32,
+        0u32,
+        0xFFFFu16,
+        mut small_s,
+    ) == -1i32
+    assert idx_st_t_all_eq(small_s, 0xAAAAu16)
+
+    // Restart-aware capacity uses the exact emitted count: 3 + 3 = 6.
+    let split_fan: [u16; 7] = [
+        1u16, 2u16, 3u16, 0xFFFFu16, 4u16, 5u16, 6u16,
+    ]
+    let too_small_fan: [u16; 5] = [0xCCCCu16; 5]
+    assert native_rsx_trifan_to_trilist_u16(
+        split_fan,
+        7u32,
+        1u32,
+        0xFFFFu16,
+        mut too_small_fan,
+    ) == -1i32
+    assert idx_st_t_all_eq(too_small_fan, 0xCCCCu16)
+    let exact_fan: [u16; 6] = [0u16; 6]
+    assert native_rsx_trifan_to_trilist_u16(
+        split_fan,
+        7u32,
+        1u32,
+        0xFFFFu16,
+        mut exact_fan,
+    ) == 6i32
+
+    // Degenerate elimination also uses the exact emitted count: 2 valid
+    // triangles out of 3 positions -> 6 indices.
+    let deg_strip: [u16; 5] = [0u16, 1u16, 2u16, 1u16, 3u16]
+    let too_small_strip: [u16; 5] = [0xCCCCu16; 5]
+    assert native_rsx_tristrip_to_trilist_u16(
+        deg_strip,
+        5u32,
+        0u32,
+        0xFFFFu16,
+        mut too_small_strip,
+    ) == -1i32
+    assert idx_st_t_all_eq(too_small_strip, 0xCCCCu16)
+    let exact_strip: [u16; 6] = [0u16; 6]
+    assert native_rsx_tristrip_to_trilist_u16(
+        deg_strip,
+        5u32,
+        0u32,
+        0xFFFFu16,
+        mut exact_strip,
+    ) == 6i32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "index_strip kernels run under @budget(max_heap_allocs: 0)" {
+    let quad_src: [u16; 8] = [0u16, 1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16]
+    let quad_dst: [u16; 12] = [0u16; 12]
+    assert idx_st_t_zero_alloc_quads(quad_src, 8u32, mut quad_dst) == 12i32
+    assert quad_dst[0] == 0u16
+    assert quad_dst[11] == 7u16
+
+    let qs_dst: [u16; 18] = [0u16; 18]
+    assert idx_st_t_zero_alloc_quad_strip(quad_src, 8u32, mut qs_dst) == 18i32
+    assert qs_dst[0] == 0u16
+    assert qs_dst[16] == 7u16
+    assert qs_dst[17] == 6u16
+
+    let split_fan: [u16; 7] = [
+        1u16, 2u16, 3u16, 0xFFFFu16, 4u16, 5u16, 6u16,
+    ]
+    let fan_dst: [u16; 6] = [0u16; 6]
+    assert idx_st_t_zero_alloc_trifan(
+        split_fan,
+        7u32,
+        1u32,
+        0xFFFFu16,
+        mut fan_dst,
+    ) == 6i32
+    assert fan_dst[0] == 1u16
+    assert fan_dst[5] == 6u16
+
+    let split_strip: [u16; 8] = [
+        0u16, 1u16, 2u16, 3u16, 0xFFFFu16, 4u16, 5u16, 6u16,
+    ]
+    let strip_dst: [u16; 9] = [0u16; 9]
+    assert idx_st_t_zero_alloc_tristrip(
+        split_strip,
+        8u32,
+        1u32,
+        0xFFFFu16,
+        mut strip_dst,
+    ) == 9i32
+    assert strip_dst[0] == 0u16
+    assert strip_dst[8] == 6u16
+
+    // Error paths also stay within the zero-allocation budget.
+    let bad_dst: [u16; 2] = [0u16; 2]
+    assert idx_st_t_zero_alloc_quads(quad_src, 8u32, mut bad_dst) == -1i32
+    assert idx_st_t_zero_alloc_quad_strip(quad_src, 8u32, mut bad_dst) == -1i32
+    assert idx_st_t_zero_alloc_trifan(
+        split_fan,
+        7u32,
+        1u32,
+        0xFFFFu16,
+        mut bad_dst,
+    ) == -1i32
+    assert idx_st_t_zero_alloc_tristrip(
+        split_strip,
+        8u32,
+        1u32,
+        0xFFFFu16,
+        mut bad_dst,
+    ) == -1i32
+}

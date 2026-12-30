@@ -1,0 +1,700 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Portable Blood 0.0.28 rewrites of three native SPU eDF40 helper kernels:
+//
+//   * native_edf40_9450  (reference: spu_nk_eDF40_9450)
+//       0x9450 -> 0x94F0 / 0x9510
+//       Loads three aligned LS quadwords, derives the 0x94F0 branch state,
+//       and either returns directly (fast early-out), jumps to 0x94F0, or
+//       jumps to 0x9510.
+//       Return codes: 0 = fallback, 1 = SPU_RET directly,
+//                     2 = jump to 0x9510, 3 = jump to 0x94F0.
+//
+//   * native_edf40_5de8  (reference: spu_nk_eDF40_5DE8)
+//       0x5DE8 -> 0x6154 / 0x63B8 / 0x5EA0
+//       Material-dirty check comparing unaligned words around r3+21680 with
+//       cached words at r5+0x30/0x40 while saving ten stack quadwords.
+//       Return codes: 0 = fallback, 1 = jump to 0x6154,
+//                     2 = jump to 0x63B8, 3 = jump to 0x5EA0.
+//
+//   * native_edf40_63d8  (reference: spu_nk_eDF40_63D8)
+//       0x63D8 -> 0x661C / 0x6510
+//       Saves 33 stack quadwords, loads unaligned words around r3+348/360/
+//       0x160, and prepares the 0x6510 jump-table dispatch state.
+//       Return codes: 0 = fallback, 1 = jump to 0x661C, 2 = jump to 0x6510.
+//
+// All three kernels:
+//   - operate directly on the 256 KiB SPU Local Store (`ls: [u8]`, addresses
+//     masked with 0x3FFF0) and a flat 128 x 4 GPR file (`gpr: [u32]`, where
+//     register r lane i lives at gpr[r * 4 + i]),
+//   - use portable std.bytes / std.simd only (no host-endianness or
+//     architecture assumptions),
+//   - preserve the exact SPU big-endian word layout and byte-rotate semantics,
+//   - preserve SPU single-precision round-toward-zero / unfused semantics,
+//   - allocate nothing (`@budget(max_heap_allocs: 0)`, `@overflow(wrap)`),
+//   - return 0 (fallback) without mutating state if `ls` is shorter than
+//     256 KiB or `gpr` has fewer than 512 words.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Return codes
+// ----------------------------------------------------------------------------
+
+pub const EDF40K_FALLBACK: i32 = 0i32
+
+pub const EDF40K_9450_SPU_RET: i32 = 1i32
+pub const EDF40K_9450_9510: i32 = 2i32
+pub const EDF40K_9450_94F0: i32 = 3i32
+
+pub const EDF40K_5DE8_6154: i32 = 1i32
+pub const EDF40K_5DE8_63B8: i32 = 2i32
+pub const EDF40K_5DE8_5EA0: i32 = 3i32
+
+pub const EDF40K_63D8_661C: i32 = 1i32
+pub const EDF40K_63D8_6510: i32 = 2i32
+
+// ----------------------------------------------------------------------------
+// Local Store / GPR layout helpers
+// ----------------------------------------------------------------------------
+
+priv const EDF40K_LS_SIZE: u64 = 0x40000u64
+priv const EDF40K_LS_ALIGN16: u32 = 0x3FFF0u32
+priv const EDF40K_GPR_WORDS: u64 = 512u64
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_state_ok(ls: [u8], gpr: [u32]) -> bool {
+    ls.len() >= EDF40K_LS_SIZE && gpr.len() >= EDF40K_GPR_WORDS
+}
+
+// Load the 16-byte aligned LS quadword at (addr & 0x3FFF0) into four
+// big-endian 32-bit lanes (lane i = BE u32 at base + 4*i).
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_ld128(ls: [u8], addr: u32) -> simd<u32, 4> {
+    let base = (addr & EDF40K_LS_ALIGN16).to_u64()
+    std.simd.u32x4.from_array([
+        std.bytes.load_u32_be(ls, base),
+        std.bytes.load_u32_be(ls, base + 4u64),
+        std.bytes.load_u32_be(ls, base + 8u64),
+        std.bytes.load_u32_be(ls, base + 12u64),
+    ])
+}
+
+// Store four big-endian 32-bit lanes into the 16-byte aligned LS quadword at
+// (addr & 0x3FFF0).
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_st128(mut ls: [u8], addr: u32, v: simd<u32, 4>) {
+    let base = (addr & EDF40K_LS_ALIGN16).to_u64()
+    let w = std.simd.u32x4.to_array(v)
+    std.bytes.store_u32_be_slice(mut ls, base, w[0])
+    std.bytes.store_u32_be_slice(mut ls, base + 4u64, w[1])
+    std.bytes.store_u32_be_slice(mut ls, base + 8u64, w[2])
+    std.bytes.store_u32_be_slice(mut ls, base + 12u64, w[3])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_gpr_load(gpr: [u32], reg: u64) -> simd<u32, 4> {
+    std.simd.u32x4.load_slice(gpr, reg * 4u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_gpr_store(mut gpr: [u32], reg: u64, v: simd<u32, 4>) {
+    std.simd.u32x4.store_slice(v, mut gpr, reg * 4u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_gpr_lane0(gpr: [u32], reg: u64) -> u32 {
+    gpr[reg * 4u64]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_lane0(v: simd<u32, 4>) -> u32 {
+    std.simd.u32x4.lane(v, 0u64)
+}
+
+// ----------------------------------------------------------------------------
+// SPU quadword byte rotations
+// ----------------------------------------------------------------------------
+
+// Logical SPU byte order of a quadword is the big-endian byte stream of its
+// four 32-bit lanes.
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_to_be_u8x16(v: simd<u32, 4>) -> simd<u8, 16> {
+    let w = std.simd.u32x4.to_array(v)
+    let b: [u8; 16] = [0u8; 16]
+    for i in 0u64..4u64 {
+        let x = w[i]
+        b[i * 4u64] = (x >> 24u32).to_u8()
+        b[i * 4u64 + 1u64] = (x >> 16u32).to_u8()
+        b[i * 4u64 + 2u64] = (x >> 8u32).to_u8()
+        b[i * 4u64 + 3u64] = x.to_u8()
+    }
+    std.simd.u8x16.from_array(b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_from_be_u8x16(b: simd<u8, 16>) -> simd<u32, 4> {
+    let x = std.simd.u8x16.to_array(b)
+    let w: [u32; 4] = [0u32; 4]
+    for i in 0u64..4u64 {
+        w[i] = (x[i * 4u64].to_u32() << 24u32)
+            | (x[i * 4u64 + 1u64].to_u32() << 16u32)
+            | (x[i * 4u64 + 2u64].to_u32() << 8u32)
+            | x[i * 4u64 + 3u64].to_u32()
+    }
+    std.simd.u32x4.from_array(w)
+}
+
+// Exact SPU rotqbyi(..., 8): rotate the 16-byte quadword left by 8 bytes.
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_rotqbyi8(v: simd<u32, 4>) -> simd<u32, 4> {
+    let a = std.simd.u32x4.to_array(v)
+    std.simd.u32x4.from_array([a[2], a[3], a[0], a[1]])
+}
+
+// Exact SPU rotqbyi(..., 4): rotate the 16-byte quadword left by 4 bytes.
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_rotqbyi4(v: simd<u32, 4>) -> simd<u32, 4> {
+    let a = std.simd.u32x4.to_array(v)
+    std.simd.u32x4.from_array([a[1], a[2], a[3], a[0]])
+}
+
+// Exact SPU rotqby: rotate the big-endian 16-byte quadword left by (sh & 15)
+// bytes, matching spu__t_rot[sh & 0xF] bit-for-bit.
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_rotqby(v: simd<u32, 4>, sh: u32) -> simd<u32, 4> {
+    let bytes = edf40k_to_be_u8x16(v)
+    let s = sh & 15u32
+    let idx: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        idx[i] = ((i.to_u32().wrapping_add(s)) & 15u32).to_u8()
+    }
+    edf40k_from_be_u8x16(std.simd.u8x16.swizzle(bytes, std.simd.u8x16.from_array(idx)))
+}
+
+// ----------------------------------------------------------------------------
+// SPU floating-point helpers (round-toward-zero, unfused)
+// ----------------------------------------------------------------------------
+
+// Convert an exact f64 value to f32 bits with round-toward-zero semantics,
+// independent of the host's current floating-point rounding mode.
+// `p` is exact (a f32*f32 product or a u32 integer) so the nearest/current
+// rounding result is either floor or ceil in magnitude; if it rounded away
+// from zero, step one ULP toward zero.
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_f64_to_f32_rtz_bits(p: f64) -> u32 {
+    if std.f64.is_nan(p) {
+        return std.f32.to_bits(p.to_f32())
+    }
+    let c = p.to_f32()
+    let c_bits = std.f32.to_bits(c)
+    let p_mag = std.f64.to_bits(p) & 0x7FFFFFFFFFFFFFFFu64
+    let c_mag = std.f64.to_bits(c.to_f64()) & 0x7FFFFFFFFFFFFFFFu64
+    if c_mag > p_mag {
+        let mag = (c_bits & 0x7FFFFFFFu32).wrapping_sub(1u32)
+        return (c_bits & 0x80000000u32) | mag
+    }
+    c_bits
+}
+
+// SPU cuflt with i8 = 155: scale is 2^(155 - 155) = 1.0, so this is an exact
+// unsigned 32-bit integer -> single conversion under round-toward-zero.
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_cuflt_155_lane(v: u32) -> u32 {
+    edf40k_f64_to_f32_rtz_bits(v.to_f64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_cuflt_155(v: simd<u32, 4>) -> simd<u32, 4> {
+    let a = std.simd.u32x4.to_array(v)
+    std.simd.u32x4.from_array([
+        edf40k_cuflt_155_lane(a[0]),
+        edf40k_cuflt_155_lane(a[1]),
+        edf40k_cuflt_155_lane(a[2]),
+        edf40k_cuflt_155_lane(a[3]),
+    ])
+}
+
+// SPU single-precision multiply (unfused, round-toward-zero). The product of
+// two f32 significands has at most 48 bits, so the f64 product is exact.
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_fm_rtz_bits(a_bits: u32, b_bits: u32) -> u32 {
+    let p = std.f32.from_bits(a_bits).to_f64() * std.f32.from_bits(b_bits).to_f64()
+    edf40k_f64_to_f32_rtz_bits(p)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_fm_rtz(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
+    let x = std.simd.u32x4.to_array(a)
+    let y = std.simd.u32x4.to_array(b)
+    std.simd.u32x4.from_array([
+        edf40k_fm_rtz_bits(x[0], y[0]),
+        edf40k_fm_rtz_bits(x[1], y[1]),
+        edf40k_fm_rtz_bits(x[2], y[2]),
+        edf40k_fm_rtz_bits(x[3], y[3]),
+    ])
+}
+
+// ============================================================================
+// Kernel 1: eDF40::00009450 -> 000094F0 / 00009510
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_9450_alias(i: u32) -> bool {
+    i <= 0x70u32 && ((0xBDu32 >> (i >> 4u32)) & 1u32) != 0u32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_9450_save_stack(
+    mut ls: [u8],
+    base: u32,
+    r0_in: simd<u32, 4>,
+    r1_in: simd<u32, 4>,
+    r80_in: simd<u32, 4>,
+    r81_in: simd<u32, 4>,
+    r82_in: simd<u32, 4>,
+    r83_in: simd<u32, 4>,
+) {
+    edf40k_st128(mut ls, base.wrapping_add(0x3FFD0u32), r82_in) // r1 - 0x30
+    edf40k_st128(mut ls, base.wrapping_add(0x00010u32), r0_in) // r1 + 0x10
+    edf40k_st128(mut ls, base.wrapping_add(0x3FFF0u32), r80_in) // r1 - 0x10
+    edf40k_st128(mut ls, base.wrapping_add(0x3FFE0u32), r81_in) // r1 - 0x20
+    edf40k_st128(mut ls, base.wrapping_add(0x3FFC0u32), r83_in) // r1 - 0x40
+    edf40k_st128(mut ls, base.wrapping_add(0x3FFA0u32), r1_in) // r1 - 0x60
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_edf40_9450(mut ls: [u8], mut gpr: [u32]) -> i32 {
+    if !edf40k_state_ok(ls, gpr) {
+        return EDF40K_FALLBACK
+    }
+
+    let r0_in = edf40k_gpr_load(gpr, 0u64)
+    let r1_in = edf40k_gpr_load(gpr, 1u64)
+    let r3_in = edf40k_gpr_load(gpr, 3u64)
+    let r4_in = edf40k_gpr_load(gpr, 4u64)
+    let r5_in = edf40k_gpr_load(gpr, 5u64)
+    let r8_in = edf40k_gpr_load(gpr, 8u64)
+    let r9_in = edf40k_gpr_load(gpr, 9u64)
+    let r10_in = edf40k_gpr_load(gpr, 10u64)
+    let r80_in = edf40k_gpr_load(gpr, 80u64)
+    let r81_in = edf40k_gpr_load(gpr, 81u64)
+    let r82_in = edf40k_gpr_load(gpr, 82u64)
+    let r83_in = edf40k_gpr_load(gpr, 83u64)
+
+    let r1 = edf40k_gpr_lane0(gpr, 1u64)
+    let r5 = edf40k_gpr_lane0(gpr, 5u64)
+    let r6 = edf40k_gpr_lane0(gpr, 6u64)
+    let r7 = edf40k_gpr_lane0(gpr, 7u64)
+
+    let base = r1 & EDF40K_LS_ALIGN16
+    let d0 = r6 & EDF40K_LS_ALIGN16
+    let d1 = r7.wrapping_add(0x10u32) & EDF40K_LS_ALIGN16
+    let d2 = r5.wrapping_add(0x60u32) & EDF40K_LS_ALIGN16
+
+    // If any data read aliases a stack write, fall back to the lifted body
+    // (the fast path must not touch the stack before the reads).
+    let i0 = d0.wrapping_sub(base).wrapping_sub(0x3FFA0u32) & 0x3FFFFu32
+    let i1 = d1.wrapping_sub(base).wrapping_sub(0x3FFA0u32) & 0x3FFFFu32
+    let i2 = d2.wrapping_sub(base).wrapping_sub(0x3FFA0u32) & 0x3FFFFu32
+    if edf40k_9450_alias(i0) || edf40k_9450_alias(i1) || edf40k_9450_alias(i2) {
+        return EDF40K_FALLBACK
+    }
+
+    let r11 = edf40k_ld128(ls, d0)
+    let r13 = edf40k_ld128(ls, d1)
+    let r3_loaded = edf40k_ld128(ls, d2)
+    let r4 = r11 >> 24u32
+    let r6_rot = edf40k_rotqbyi8(r13)
+    let r44 = r3_loaded & r6_rot
+    let r2 = r4 & std.simd.u32x4.splat(16u32)
+
+    let r2_w0 = edf40k_lane0(r2)
+    let b0 = edf40k_lane0(r4) & 0xFFu32
+    let eq_mask = std.simd.boolx4.bitmask(r3_loaded == r44) & 3u32
+    let branch_94f0 = r2_w0 == 0u32 || eq_mask == 3u32
+
+    if branch_94f0 {
+        if (b0 & 8u32) == 0u32 {
+            // Fast early-out: 000094F0 restores r0/r1/r80..r83 and returns
+            // r3 = 0; the six stack quadwords are never written.
+            edf40k_gpr_store(mut gpr, 2u64, r2)
+            edf40k_gpr_store(mut gpr, 3u64, std.simd.u32x4.splat(0u32))
+            edf40k_gpr_store(mut gpr, 4u64, r4)
+            edf40k_gpr_store(mut gpr, 12u64, r4_in)
+            edf40k_gpr_store(mut gpr, 40u64, r3_in)
+            edf40k_gpr_store(mut gpr, 41u64, r5_in)
+            edf40k_gpr_store(mut gpr, 43u64, r8_in)
+            edf40k_gpr_store(mut gpr, 44u64, r44)
+            edf40k_gpr_store(mut gpr, 45u64, r10_in)
+            return EDF40K_9450_SPU_RET
+        }
+
+        // Transfer to 0x94F0 with the exact 00009450 branch state.
+        edf40k_9450_save_stack(mut ls, base, r0_in, r1_in, r80_in, r81_in, r82_in, r83_in)
+        let r1_new = std.simd.u32x4.wrapping_sub(r1_in, std.simd.u32x4.splat(96u32))
+        let r3_out = if r2_w0 == 0u32 { r3_loaded } else { std.simd.u32x4.splat(2u32) }
+        edf40k_gpr_store(mut gpr, 1u64, r1_new)
+        edf40k_gpr_store(mut gpr, 2u64, r2)
+        edf40k_gpr_store(mut gpr, 3u64, r3_out)
+        edf40k_gpr_store(mut gpr, 4u64, r4)
+        edf40k_gpr_store(mut gpr, 12u64, r4_in)
+        edf40k_gpr_store(mut gpr, 40u64, r3_in)
+        edf40k_gpr_store(mut gpr, 41u64, r5_in)
+        edf40k_gpr_store(mut gpr, 43u64, r8_in)
+        edf40k_gpr_store(mut gpr, 44u64, r44)
+        edf40k_gpr_store(mut gpr, 45u64, r10_in)
+        edf40k_gpr_store(mut gpr, 82u64, r9_in)
+        return EDF40K_9450_94F0
+    }
+
+    // Neither 0x94F0 branch taken: compute the 0x9510 branch state.
+    let r15 = r4 >> 3u32
+    let r14 = r15 & std.simd.u32x4.splat(1u32)
+    let r42 = std.simd.u32x4.splat(2u32) | r14
+
+    // Structural port of the C r9 epilogue guard:
+    //   r10 = cmpeq_epi8(r42, 0)
+    //   r9  = srai_epi16(slli_epi16(r10, 8), 8)
+    //   if ((uint16_t)lane0(r9) != 0) return 0;
+    // r42 lanes are 2 or 3, so this guard is provably unreachable; it is
+    // still evaluated faithfully for lane 0.
+    let r42_l0 = edf40k_lane0(r42)
+    let byte0_eq = if (r42_l0 & 0xFFu32) == 0u32 { 0xFFu32 } else { 0u32 }
+    let byte1_eq = if ((r42_l0 >> 8u32) & 0xFFu32) == 0u32 { 0xFFu32 } else { 0u32 }
+    let half0 = byte0_eq | (byte1_eq << 8u32)
+    let x16 = (half0 << 8u32) & 0xFFFFu32
+    let y16 = (x16 >> 8u32) | (if (x16 & 0x8000u32) != 0u32 { 0xFF00u32 } else { 0u32 })
+    if y16 != 0u32 {
+        return EDF40K_FALLBACK
+    }
+
+    edf40k_9450_save_stack(mut ls, base, r0_in, r1_in, r80_in, r81_in, r82_in, r83_in)
+    let r1_new = std.simd.u32x4.wrapping_sub(r1_in, std.simd.u32x4.splat(96u32))
+    edf40k_gpr_store(mut gpr, 1u64, r1_new)
+    edf40k_gpr_store(mut gpr, 2u64, r2)
+    edf40k_gpr_store(mut gpr, 3u64, std.simd.u32x4.splat(2u32))
+    edf40k_gpr_store(mut gpr, 12u64, r4_in)
+    edf40k_gpr_store(mut gpr, 40u64, r3_in)
+    edf40k_gpr_store(mut gpr, 41u64, r5_in)
+    edf40k_gpr_store(mut gpr, 42u64, r42)
+    edf40k_gpr_store(mut gpr, 43u64, r8_in)
+    edf40k_gpr_store(mut gpr, 44u64, r44)
+    edf40k_gpr_store(mut gpr, 45u64, r10_in)
+    edf40k_gpr_store(mut gpr, 82u64, r9_in)
+    EDF40K_9450_9510
+}
+
+// ============================================================================
+// Kernel 2: eDF40::00005DE8 -> 00006154 / 000063B8 / 00005EA0
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_edf40_5de8(mut ls: [u8], mut gpr: [u32]) -> i32 {
+    if !edf40k_state_ok(ls, gpr) {
+        return EDF40K_FALLBACK
+    }
+
+    let r0_in = edf40k_gpr_load(gpr, 0u64)
+    let r1_in = edf40k_gpr_load(gpr, 1u64)
+    let r3_in = edf40k_gpr_load(gpr, 3u64)
+    let r4_in = edf40k_gpr_load(gpr, 4u64)
+    let r5_in = edf40k_gpr_load(gpr, 5u64)
+    let r6_in = edf40k_gpr_load(gpr, 6u64)
+    let r7_in = edf40k_gpr_load(gpr, 7u64)
+    let r80_in = edf40k_gpr_load(gpr, 80u64)
+    let r81_in = edf40k_gpr_load(gpr, 81u64)
+    let r82_in = edf40k_gpr_load(gpr, 82u64)
+    let r83_in = edf40k_gpr_load(gpr, 83u64)
+    let r84_in = edf40k_gpr_load(gpr, 84u64)
+    let r85_in = edf40k_gpr_load(gpr, 85u64)
+    let r86_in = edf40k_gpr_load(gpr, 86u64)
+    let r87_in = edf40k_gpr_load(gpr, 87u64)
+
+    let r1 = edf40k_gpr_lane0(gpr, 1u64)
+    let r3 = edf40k_gpr_lane0(gpr, 3u64)
+    let r5 = edf40k_gpr_lane0(gpr, 5u64)
+    let r6 = edf40k_gpr_lane0(gpr, 6u64)
+
+    // Stack saves 1-3 (before the data reads).
+    edf40k_st128(mut ls, r1.wrapping_sub(0x50u32), r84_in)
+    edf40k_st128(mut ls, r1.wrapping_sub(0x70u32), r86_in)
+    edf40k_st128(mut ls, r1.wrapping_sub(0x80u32), r87_in)
+
+    // Data reads (exact lifted order).
+    let r22 = edf40k_ld128(ls, r5.wrapping_add(0x30u32))
+    let r19 = edf40k_ld128(ls, r3.wrapping_add(21680u32))
+    let r16 = edf40k_ld128(ls, r3.wrapping_add(21684u32))
+    let r21 = edf40k_ld128(ls, r5.wrapping_add(0x40u32))
+    let r14 = edf40k_ld128(ls, r3.wrapping_add(21688u32))
+
+    // Stack saves 4-10.
+    edf40k_st128(mut ls, r1.wrapping_sub(0x10u32), r80_in)
+    edf40k_st128(mut ls, r1.wrapping_sub(0x20u32), r81_in)
+    edf40k_st128(mut ls, r1.wrapping_sub(0x30u32), r82_in)
+    edf40k_st128(mut ls, r1.wrapping_sub(0x40u32), r83_in)
+    edf40k_st128(mut ls, r1.wrapping_sub(0x60u32), r85_in)
+    edf40k_st128(mut ls, r1.wrapping_add(0x10u32), r0_in)
+    edf40k_st128(mut ls, r1.wrapping_sub(0xA0u32), r1_in)
+
+    let r18 = edf40k_rotqbyi8(r22)
+    let r17 = edf40k_rotqby(r19, r3)
+    let r15 = edf40k_rotqby(r16, r3.wrapping_add(4u32))
+    let r9 = edf40k_rotqbyi8(r21)
+    let r8 = edf40k_rotqby(r14, r3.wrapping_add(8u32))
+
+    let r11 = std.simd.u32x4.wrapping_sub(r17, r18)
+    let r3_new = std.simd.u32x4.wrapping_sub(r15, r21)
+    let r5_new = std.simd.u32x4.wrapping_sub(r8, r9)
+    let r4_new = r11 | r3_new
+    let r2 = r4_new | r5_new
+
+    let r10 = std.simd.u32x4.wrapping_add(r3_in, std.simd.u32x4.splat(21688u32))
+    let r1_new = std.simd.u32x4.wrapping_sub(r1_in, std.simd.u32x4.splat(160u32))
+    let r86_out = std.simd.u32x4.splat(21684u32)
+    let r87_out = std.simd.u32x4.splat(21688u32)
+    let r84_out = std.simd.u32x4.splat(21680u32)
+    let r80_out = r3_in
+    let r81_out = r5_in
+    let r82_out = r4_in
+    let r83_out = r6_in
+    let r85_out = r7_in
+
+    if edf40k_lane0(r2) == 0u32 {
+        edf40k_gpr_store(mut gpr, 1u64, r1_new)
+        edf40k_gpr_store(mut gpr, 2u64, r2)
+        edf40k_gpr_store(mut gpr, 3u64, r3_new)
+        edf40k_gpr_store(mut gpr, 8u64, r8)
+        edf40k_gpr_store(mut gpr, 9u64, r9)
+        edf40k_gpr_store(mut gpr, 10u64, r10)
+        edf40k_gpr_store(mut gpr, 81u64, r81_out)
+        edf40k_gpr_store(mut gpr, 83u64, r83_out)
+        edf40k_gpr_store(mut gpr, 85u64, r85_out)
+        edf40k_gpr_store(mut gpr, 86u64, r86_out)
+        edf40k_gpr_store(mut gpr, 87u64, r87_out)
+        return EDF40K_5DE8_6154
+    }
+
+    let r25 = edf40k_ld128(ls, r6)
+    let r38 = edf40k_rotqbyi8(r25)
+    let r23 = edf40k_rotqbyi4(r25)
+    let r7_new = std.simd.u32x4.wrapping_add(r38, std.simd.u32x4.splat(48u32))
+    let r6_new = std.simd.u32x4.select(
+        r7_new > r23,
+        std.simd.u32x4.splat(0xFFFFFFFFu32),
+        std.simd.u32x4.splat(0u32),
+    )
+
+    if edf40k_lane0(r6_new) != 0u32 {
+        edf40k_gpr_store(mut gpr, 1u64, r1_new)
+        edf40k_gpr_store(mut gpr, 2u64, r2)
+        edf40k_gpr_store(mut gpr, 3u64, r3_new)
+        edf40k_gpr_store(mut gpr, 6u64, r6_new)
+        edf40k_gpr_store(mut gpr, 7u64, r7_new)
+        edf40k_gpr_store(mut gpr, 8u64, r8)
+        edf40k_gpr_store(mut gpr, 9u64, r9)
+        edf40k_gpr_store(mut gpr, 10u64, r10)
+        edf40k_gpr_store(mut gpr, 80u64, r80_out)
+        edf40k_gpr_store(mut gpr, 81u64, r81_out)
+        edf40k_gpr_store(mut gpr, 82u64, r82_out)
+        edf40k_gpr_store(mut gpr, 83u64, r83_out)
+        edf40k_gpr_store(mut gpr, 84u64, r84_out)
+        edf40k_gpr_store(mut gpr, 85u64, r85_out)
+        edf40k_gpr_store(mut gpr, 86u64, r86_out)
+        edf40k_gpr_store(mut gpr, 87u64, r87_out)
+        return EDF40K_5DE8_63B8
+    }
+
+    edf40k_gpr_store(mut gpr, 1u64, r1_new)
+    edf40k_gpr_store(mut gpr, 2u64, r2)
+    edf40k_gpr_store(mut gpr, 3u64, r3_new)
+    edf40k_gpr_store(mut gpr, 38u64, r38)
+    edf40k_gpr_store(mut gpr, 80u64, r80_out)
+    edf40k_gpr_store(mut gpr, 81u64, r81_out)
+    edf40k_gpr_store(mut gpr, 82u64, r82_out)
+    edf40k_gpr_store(mut gpr, 83u64, r83_out)
+    edf40k_gpr_store(mut gpr, 84u64, r84_out)
+    edf40k_gpr_store(mut gpr, 85u64, r85_out)
+    edf40k_gpr_store(mut gpr, 86u64, r86_out)
+    edf40k_gpr_store(mut gpr, 87u64, r87_out)
+    EDF40K_5DE8_5EA0
+}
+
+// ============================================================================
+// Kernel 3: eDF40::000063D8 -> 0000661C / 00006510
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_edf40_63d8(mut ls: [u8], mut gpr: [u32]) -> i32 {
+    if !edf40k_state_ok(ls, gpr) {
+        return EDF40K_FALLBACK
+    }
+
+    let r1_in = edf40k_gpr_load(gpr, 1u64)
+    let r3_in = edf40k_gpr_load(gpr, 3u64)
+    let r4_in = edf40k_gpr_load(gpr, 4u64)
+    let r5_in = edf40k_gpr_load(gpr, 5u64)
+    let r6_in = edf40k_gpr_load(gpr, 6u64)
+    let r7_in = edf40k_gpr_load(gpr, 7u64)
+    let r8_in = edf40k_gpr_load(gpr, 8u64)
+    let r9_in = edf40k_gpr_load(gpr, 9u64)
+    let r10_in = edf40k_gpr_load(gpr, 10u64)
+
+    let r1 = edf40k_gpr_lane0(gpr, 1u64)
+    let r3 = edf40k_gpr_lane0(gpr, 3u64)
+
+    // LS reads/writes in the exact lifted order.
+    let r17 = edf40k_ld128(ls, r3.wrapping_add(0x160u32))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x30u32), edf40k_gpr_load(gpr, 82u64))
+    let r11 = edf40k_ld128(ls, r3.wrapping_add(360u32))
+    let r12 = edf40k_ld128(ls, r3.wrapping_add(348u32))
+
+    let r16 = edf40k_rotqby(r17, r3)
+    let r15 = edf40k_rotqby(r11, r3.wrapping_add(8u32))
+    let r3_new = edf40k_rotqby(r12, r3.wrapping_add(12u32))
+    let sign = std.simd.u32x4.splat(0x80000000u32)
+    let r2 = std.simd.u32x4.select(
+        (r15 ^ sign) > sign,
+        std.simd.u32x4.splat(0xFFFFFFFFu32),
+        std.simd.u32x4.splat(0u32),
+    )
+
+    // Remaining 32 stack saves (all after the r3-based reads).
+    edf40k_st128(mut ls, r1.wrapping_sub(0x40u32), edf40k_gpr_load(gpr, 83u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0xF0u32), edf40k_gpr_load(gpr, 94u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x160u32), edf40k_gpr_load(gpr, 101u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x170u32), edf40k_gpr_load(gpr, 102u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x180u32), edf40k_gpr_load(gpr, 103u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x190u32), edf40k_gpr_load(gpr, 104u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x1A0u32), edf40k_gpr_load(gpr, 105u64))
+    edf40k_st128(mut ls, r1.wrapping_add(0x10u32), edf40k_gpr_load(gpr, 0u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x10u32), edf40k_gpr_load(gpr, 80u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x20u32), edf40k_gpr_load(gpr, 81u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x50u32), edf40k_gpr_load(gpr, 84u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x60u32), edf40k_gpr_load(gpr, 85u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x70u32), edf40k_gpr_load(gpr, 86u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x80u32), edf40k_gpr_load(gpr, 87u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x90u32), edf40k_gpr_load(gpr, 88u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0xA0u32), edf40k_gpr_load(gpr, 89u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0xB0u32), edf40k_gpr_load(gpr, 90u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0xC0u32), edf40k_gpr_load(gpr, 91u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0xD0u32), edf40k_gpr_load(gpr, 92u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0xE0u32), edf40k_gpr_load(gpr, 93u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x100u32), edf40k_gpr_load(gpr, 95u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x110u32), edf40k_gpr_load(gpr, 96u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x120u32), edf40k_gpr_load(gpr, 97u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x130u32), edf40k_gpr_load(gpr, 98u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x140u32), edf40k_gpr_load(gpr, 99u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x150u32), edf40k_gpr_load(gpr, 100u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x1B0u32), edf40k_gpr_load(gpr, 106u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x1C0u32), edf40k_gpr_load(gpr, 107u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x1D0u32), edf40k_gpr_load(gpr, 108u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x1E0u32), edf40k_gpr_load(gpr, 109u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x1F0u32), edf40k_gpr_load(gpr, 110u64))
+    edf40k_st128(mut ls, r1.wrapping_sub(0x300u32), r1_in)
+
+    let r1_new = std.simd.u32x4.wrapping_sub(r1_in, std.simd.u32x4.splat(768u32))
+    let r18 = std.simd.u32x4.splat(348u32)
+
+    if edf40k_lane0(r2) == 0u32 {
+        edf40k_gpr_store(mut gpr, 1u64, r1_new)
+        edf40k_gpr_store(mut gpr, 2u64, r2)
+        edf40k_gpr_store(mut gpr, 3u64, r3_new)
+        edf40k_gpr_store(mut gpr, 18u64, r18)
+        return EDF40K_63D8_661C
+    }
+
+    let r106 = edf40k_ld128(ls, 0x121F0u32)
+    let r107 = edf40k_ld128(ls, 0x12200u32)
+    let r100 = r5_in & std.simd.u32x4.splat(255u32)
+    let r22 = std.simd.u32x4.splat(44u32)
+
+    // r21 = mullo_epi32(r3_new & 0xFFFF, 44)
+    // r10 = slli_epi32(mullo_epi16(srli_epi32(r3_new, 16), 44), 16)
+    let r3n = std.simd.u32x4.to_array(r3_new)
+    let r21_lanes: [u32; 4] = [0u32; 4]
+    let r10_lanes: [u32; 4] = [0u32; 4]
+    for i in 0u64..4u64 {
+        let lane = r3n[i]
+        r21_lanes[i] = (lane & 0xFFFFu32).wrapping_mul(44u32)
+        let hi = (lane >> 16u32).wrapping_mul(44u32)
+        r10_lanes[i] = (hi & 0xFFFFu32) << 16u32
+    }
+    let r21 = std.simd.u32x4.from_array(r21_lanes)
+    let r10 = std.simd.u32x4.from_array(r10_lanes)
+
+    let r89 = std.simd.u32x4.splat(0u32)
+    let r8 = edf40k_cuflt_155(r100)
+    let r7 = std.simd.u32x4.splat(0x3B808080u32)
+    let r5 = r16 << 2u32
+    let r97 = std.simd.u32x4.splat(0x6544u32)
+    let r9 = std.simd.u32x4.wrapping_add(r10, r21)
+    let r110 = edf40k_fm_rtz(r8, r7)
+    let r6 = std.simd.u32x4.wrapping_add(r4_in, r9)
+    let r4 = std.simd.u32x4.wrapping_add(r6, std.simd.u32x4.splat(4u32))
+    let r13 = std.simd.u32x4.wrapping_add(r4, r5)
+    let r14 = std.simd.u32x4.wrapping_add(r3_in, std.simd.u32x4.splat(348u32))
+    let r19 = std.simd.u32x4.splat(360u32)
+    let r20 = std.simd.u32x4.splat(0xFFFFFD00u32) // -768
+
+    edf40k_gpr_store(mut gpr, 1u64, r1_new)
+    edf40k_gpr_store(mut gpr, 2u64, r2)
+    edf40k_gpr_store(mut gpr, 3u64, r3_new)
+    edf40k_gpr_store(mut gpr, 4u64, r4)
+    edf40k_gpr_store(mut gpr, 5u64, r5)
+    edf40k_gpr_store(mut gpr, 6u64, r6)
+    edf40k_gpr_store(mut gpr, 7u64, r7)
+    edf40k_gpr_store(mut gpr, 13u64, r13)
+    edf40k_gpr_store(mut gpr, 14u64, r14)
+    edf40k_gpr_store(mut gpr, 15u64, r15)
+    edf40k_gpr_store(mut gpr, 16u64, r16)
+    edf40k_gpr_store(mut gpr, 17u64, r17)
+    edf40k_gpr_store(mut gpr, 18u64, r18)
+    edf40k_gpr_store(mut gpr, 19u64, r19)
+    edf40k_gpr_store(mut gpr, 20u64, r20)
+    edf40k_gpr_store(mut gpr, 21u64, r21)
+    edf40k_gpr_store(mut gpr, 22u64, r22)
+    edf40k_gpr_store(mut gpr, 82u64, r3_in)
+    edf40k_gpr_store(mut gpr, 83u64, r10_in)
+    edf40k_gpr_store(mut gpr, 84u64, r3_in)
+    edf40k_gpr_store(mut gpr, 89u64, r89)
+    edf40k_gpr_store(mut gpr, 94u64, r8_in)
+    edf40k_gpr_store(mut gpr, 97u64, r97)
+    edf40k_gpr_store(mut gpr, 100u64, r100)
+    edf40k_gpr_store(mut gpr, 101u64, r4_in)
+    edf40k_gpr_store(mut gpr, 102u64, r5_in)
+    edf40k_gpr_store(mut gpr, 103u64, r6_in)
+    edf40k_gpr_store(mut gpr, 104u64, r9_in)
+    edf40k_gpr_store(mut gpr, 105u64, r7_in)
+    edf40k_gpr_store(mut gpr, 106u64, r106)
+    edf40k_gpr_store(mut gpr, 107u64, r107)
+    edf40k_gpr_store(mut gpr, 108u64, r106)
+    edf40k_gpr_store(mut gpr, 109u64, r107)
+    edf40k_gpr_store(mut gpr, 110u64, r110)
+    EDF40K_63D8_6510
+}

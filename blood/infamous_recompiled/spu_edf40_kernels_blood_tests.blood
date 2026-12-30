@@ -1,0 +1,1208 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, branch, bounds-safety, golden-vector and zero-allocation tests for
+// spu_edf40_kernels_blood.blood (native_edf40_9450, native_edf40_5de8,
+// native_edf40_63d8).
+//
+// Every test name contains "edf40_k" so
+//   blood test infamous_recompiled -k edf40_k
+// runs the complete suite.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn edf40k_t_9450(mut ls: [u8], mut gpr: [u32]) -> i32 {
+    native_edf40_9450(mut ls, mut gpr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn edf40k_t_5de8(mut ls: [u8], mut gpr: [u32]) -> i32 {
+    native_edf40_5de8(mut ls, mut gpr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn edf40k_t_63d8(mut ls: [u8], mut gpr: [u32]) -> i32 {
+    native_edf40_63d8(mut ls, mut gpr)
+}
+
+// ----------------------------------------------------------------------------
+// Test helpers
+// ----------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_t_put32(mut ls: [u8], off: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut ls, off.to_u64(), value)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_t_get32(ls: [u8], off: u32) -> u32 {
+    std.bytes.load_u32_be(ls, off.to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_t_set_gpr(
+    mut gpr: [u32],
+    reg: u64,
+    v0: u32,
+    v1: u32,
+    v2: u32,
+    v3: u32,
+) {
+    let base = reg * 4u64
+    gpr[base] = v0
+    gpr[base + 1u64] = v1
+    gpr[base + 2u64] = v2
+    gpr[base + 3u64] = v3
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_t_set_gpr_splat(mut gpr: [u32], reg: u64, v: u32) {
+    edf40k_t_set_gpr(mut gpr, reg, v, v, v, v)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_t_get_gpr(gpr: [u32], reg: u64, lane: u64) -> u32 {
+    gpr[reg * 4u64 + lane]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_t_expect_gpr(
+    gpr: [u32],
+    reg: u64,
+    v0: u32,
+    v1: u32,
+    v2: u32,
+    v3: u32,
+) {
+    assert edf40k_t_get_gpr(gpr, reg, 0u64) == v0
+    assert edf40k_t_get_gpr(gpr, reg, 1u64) == v1
+    assert edf40k_t_get_gpr(gpr, reg, 2u64) == v2
+    assert edf40k_t_get_gpr(gpr, reg, 3u64) == v3
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_t_expect128(
+    ls: [u8],
+    off: u32,
+    v0: u32,
+    v1: u32,
+    v2: u32,
+    v3: u32,
+) {
+    let base = (off & 0x3FFF0u32).to_u64()
+    assert std.bytes.load_u32_be(ls, base) == v0
+    assert std.bytes.load_u32_be(ls, base + 4u64) == v1
+    assert std.bytes.load_u32_be(ls, base + 8u64) == v2
+    assert std.bytes.load_u32_be(ls, base + 12u64) == v3
+}
+
+// Deterministic per-register/lane pattern used by the explicit branch tests.
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_t_gpr_word(reg: u64, lane: u64) -> u32 {
+    0x5A000000u32
+        .wrapping_add(reg.to_u32().wrapping_mul(0x00010001u32))
+        .wrapping_add(lane.to_u32().wrapping_mul(0x01020304u32))
+}
+
+@overflow(wrap)
+priv fn edf40k_t_fill_pattern_gpr(mut gpr: [u32]) {
+    let r: u64 = 0u64
+    while r < 128u64 {
+        edf40k_t_set_gpr(
+            mut gpr,
+            r,
+            edf40k_t_gpr_word(r, 0u64),
+            edf40k_t_gpr_word(r, 1u64),
+            edf40k_t_gpr_word(r, 2u64),
+            edf40k_t_gpr_word(r, 3u64),
+        )
+        r += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_t_expect_saved_pattern(ls: [u8], addr: u32, reg: u64) {
+    edf40k_t_expect128(
+        ls,
+        addr,
+        edf40k_t_gpr_word(reg, 0u64),
+        edf40k_t_gpr_word(reg, 1u64),
+        edf40k_t_gpr_word(reg, 2u64),
+        edf40k_t_gpr_word(reg, 3u64),
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_t_expect_9450_stack(
+    ls: [u8],
+    r1_base: u32,
+    r1_0: u32,
+    r1_1: u32,
+    r1_2: u32,
+    r1_3: u32,
+) {
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_add(0x3FFD0u32), 82u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_add(0x00010u32), 0u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_add(0x3FFF0u32), 80u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_add(0x3FFE0u32), 81u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_add(0x3FFC0u32), 83u64)
+    edf40k_t_expect128(ls, r1_base.wrapping_add(0x3FFA0u32), r1_0, r1_1, r1_2, r1_3)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_t_expect_5de8_stack(
+    ls: [u8],
+    r1_base: u32,
+    r1_0: u32,
+    r1_1: u32,
+    r1_2: u32,
+    r1_3: u32,
+) {
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x50u32), 84u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x70u32), 86u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x80u32), 87u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x10u32), 80u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x20u32), 81u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x30u32), 82u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x40u32), 83u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x60u32), 85u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_add(0x10u32), 0u64)
+    edf40k_t_expect128(ls, r1_base.wrapping_sub(0xA0u32), r1_0, r1_1, r1_2, r1_3)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn edf40k_t_expect_63d8_stack(
+    ls: [u8],
+    r1_base: u32,
+    r1_0: u32,
+    r1_1: u32,
+    r1_2: u32,
+    r1_3: u32,
+) {
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x30u32), 82u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x40u32), 83u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0xF0u32), 94u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x160u32), 101u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x170u32), 102u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x180u32), 103u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x190u32), 104u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x1A0u32), 105u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_add(0x10u32), 0u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x10u32), 80u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x20u32), 81u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x50u32), 84u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x60u32), 85u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x70u32), 86u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x80u32), 87u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x90u32), 88u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0xA0u32), 89u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0xB0u32), 90u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0xC0u32), 91u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0xD0u32), 92u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0xE0u32), 93u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x100u32), 95u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x110u32), 96u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x120u32), 97u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x130u32), 98u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x140u32), 99u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x150u32), 100u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x1B0u32), 106u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x1C0u32), 107u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x1D0u32), 108u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x1E0u32), 109u64)
+    edf40k_t_expect_saved_pattern(ls, r1_base.wrapping_sub(0x1F0u32), 110u64)
+    edf40k_t_expect128(ls, r1_base.wrapping_sub(0x300u32), r1_0, r1_1, r1_2, r1_3)
+}
+
+// Golden-vector helpers matching the independent C reference harness.
+@overflow(wrap)
+priv fn edf40k_t_fill_default_ls(mut ls: [u8]) {
+    let i: u64 = 0u64
+    while i < ls.len() {
+        ls[i] = ((i * 37u64 + 11u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn edf40k_t_fill_default_gpr(mut gpr: [u32]) {
+    let i: u64 = 0u64
+    while i < 512u64 {
+        gpr[i] = 0x13579BDFu32
+            .wrapping_add(i.to_u32().wrapping_mul(0x01010101u32))
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn edf40k_t_hash_state(ls: [u8], gpr: [u32]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < 0x40000u64 {
+        h = (h ^ ls[i].to_u64()).wrapping_mul(1099511628211u64)
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 512u64 {
+        let w = gpr[j]
+        let b: u64 = 0u64
+        while b < 4u64 {
+            h = (h ^ ((w >> (b * 8u64).to_u32()) & 0xFFu32).to_u64())
+                .wrapping_mul(1099511628211u64)
+            b += 1u64
+        }
+        j += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn edf40k_t_hash_ls(ls: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < ls.len() {
+        h = (h ^ ls[i].to_u64()).wrapping_mul(1099511628211u64)
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn edf40k_t_hash_gpr(gpr: [u32]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let j: u64 = 0u64
+    while j < gpr.len() {
+        let w = gpr[j]
+        let b: u64 = 0u64
+        while b < 4u64 {
+            h = (h ^ ((w >> (b * 8u64).to_u32()) & 0xFFu32).to_u64())
+                .wrapping_mul(1099511628211u64)
+            b += 1u64
+        }
+        j += 1u64
+    }
+    h
+}
+
+// ============================================================================
+// Kernel 1: 9450 tests
+// ============================================================================
+
+test "edf40_k 9450 return 1 early-out (r2_w0 zero and equality paths)" {
+    // Subcase A: r2_w0 == 0, b0 bit 3 clear -> return 1 with no stack writes.
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    edf40k_t_fill_pattern_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x1000u32, 0x2000u32, 0x3000u32, 0x4000u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x1234u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x2000u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x30000001u32, 0x30000002u32, 0x30000003u32, 0x30000004u32)
+    edf40k_t_set_gpr(mut gpr, 4u64, 0x40000001u32, 0x40000002u32, 0x40000003u32, 0x40000004u32)
+    edf40k_t_set_gpr(mut gpr, 8u64, 0x80000001u32, 0x80000002u32, 0x80000003u32, 0x80000004u32)
+    edf40k_t_set_gpr(mut gpr, 9u64, 0x90000001u32, 0x90000002u32, 0x90000003u32, 0x90000004u32)
+    edf40k_t_set_gpr(mut gpr, 10u64, 0xA0000001u32, 0xA0000002u32, 0xA0000003u32, 0xA0000004u32)
+
+    // d0 = 0x1230: top bytes 0x00,0x20,0x30,0x40 -> r4=[0,0x20,0x30,0x40], r2=[0,0,0x10,0].
+    edf40k_t_put32(mut ls, 0x1230u32, 0x00000000u32)
+    edf40k_t_put32(mut ls, 0x1234u32, 0x20000000u32)
+    edf40k_t_put32(mut ls, 0x1238u32, 0x30000000u32)
+    edf40k_t_put32(mut ls, 0x123Cu32, 0x40000000u32)
+    // d1 = 0x2010: rotqbyi8 swaps 64-bit halves.
+    edf40k_t_put32(mut ls, 0x2010u32, 0x11111111u32)
+    edf40k_t_put32(mut ls, 0x2014u32, 0x22222222u32)
+    edf40k_t_put32(mut ls, 0x2018u32, 0xFFFFFFFFu32)
+    edf40k_t_put32(mut ls, 0x201Cu32, 0xFFFFFFFFu32)
+    // d2 = 0x5060: r3_loaded; r44 = r3_loaded & r6_rot.
+    edf40k_t_put32(mut ls, 0x5060u32, 0x0F0F0F0Fu32)
+    edf40k_t_put32(mut ls, 0x5064u32, 0x00FF00FFu32)
+    edf40k_t_put32(mut ls, 0x5068u32, 0xF0F0F0F0u32)
+    edf40k_t_put32(mut ls, 0x506Cu32, 0x12345678u32)
+    let ls_hash_before = edf40k_t_hash_ls(ls)
+    assert edf40k_t_9450(mut ls, mut gpr) == EDF40K_9450_SPU_RET
+    assert edf40k_t_hash_ls(ls) == ls_hash_before
+    edf40k_t_expect_gpr(gpr, 2u64, 0u32, 0u32, 0x10u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 3u64, 0u32, 0u32, 0u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 4u64, 0x00u32, 0x20u32, 0x30u32, 0x40u32)
+    edf40k_t_expect_gpr(gpr, 12u64, 0x40000001u32, 0x40000002u32, 0x40000003u32, 0x40000004u32)
+    edf40k_t_expect_gpr(gpr, 40u64, 0x30000001u32, 0x30000002u32, 0x30000003u32, 0x30000004u32)
+    edf40k_t_expect_gpr(gpr, 41u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_expect_gpr(gpr, 43u64, 0x80000001u32, 0x80000002u32, 0x80000003u32, 0x80000004u32)
+    edf40k_t_expect_gpr(gpr, 44u64, 0x0F0F0F0Fu32, 0x00FF00FFu32, 0x10101010u32, 0x02200220u32)
+    edf40k_t_expect_gpr(gpr, 45u64, 0xA0000001u32, 0xA0000002u32, 0xA0000003u32, 0xA0000004u32)
+    // Untouched registers retain their inputs.
+    edf40k_t_expect_gpr(gpr, 1u64, 0x1000u32, 0x2000u32, 0x3000u32, 0x4000u32)
+    edf40k_t_expect_gpr(gpr, 5u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_expect_gpr(gpr, 9u64, 0x90000001u32, 0x90000002u32, 0x90000003u32, 0x90000004u32)
+
+    // Subcase B: r2_w0 != 0, lanes 0/1 equal -> equality path; b0 bit 3 clear.
+    edf40k_t_fill_pattern_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x1000u32, 0x2000u32, 0x3000u32, 0x4000u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x1234u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x2000u32, 0u32, 0u32, 0u32)
+    edf40k_t_put32(mut ls, 0x1230u32, 0x10000000u32)
+    let ls_hash_before_b = edf40k_t_hash_ls(ls)
+    assert edf40k_t_9450(mut ls, mut gpr) == EDF40K_9450_SPU_RET
+    assert edf40k_t_hash_ls(ls) == ls_hash_before_b
+    edf40k_t_expect_gpr(gpr, 2u64, 0x10u32, 0u32, 0x10u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 3u64, 0u32, 0u32, 0u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 4u64, 0x10u32, 0x20u32, 0x30u32, 0x40u32)
+    edf40k_t_expect_gpr(gpr, 44u64, 0x0F0F0F0Fu32, 0x00FF00FFu32, 0x10101010u32, 0x02200220u32)
+}
+
+test "edf40_k 9450 return 3 jump 94F0 (r3_loaded and constant-2 paths)" {
+    // Subcase A: r2_w0 == 0, b0 bit 3 set -> return 3, r3 = r3_loaded.
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    edf40k_t_fill_pattern_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x1000u32, 0x2000u32, 0x3000u32, 0x4000u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x1234u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x2000u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x30000001u32, 0x30000002u32, 0x30000003u32, 0x30000004u32)
+    edf40k_t_set_gpr(mut gpr, 4u64, 0x40000001u32, 0x40000002u32, 0x40000003u32, 0x40000004u32)
+    edf40k_t_set_gpr(mut gpr, 8u64, 0x80000001u32, 0x80000002u32, 0x80000003u32, 0x80000004u32)
+    edf40k_t_set_gpr(mut gpr, 9u64, 0x90000001u32, 0x90000002u32, 0x90000003u32, 0x90000004u32)
+    edf40k_t_set_gpr(mut gpr, 10u64, 0xA0000001u32, 0xA0000002u32, 0xA0000003u32, 0xA0000004u32)
+
+    edf40k_t_put32(mut ls, 0x1230u32, 0x08000000u32) // b0 = 0x08, r2_w0 = 0
+    edf40k_t_put32(mut ls, 0x5060u32, 0x0F0F0F0Fu32)
+    edf40k_t_put32(mut ls, 0x5064u32, 0x00FF00FFu32)
+    edf40k_t_put32(mut ls, 0x5068u32, 0xF0F0F0F0u32)
+    edf40k_t_put32(mut ls, 0x506Cu32, 0x12345678u32)
+
+    assert edf40k_t_9450(mut ls, mut gpr) == EDF40K_9450_94F0
+    edf40k_t_expect_9450_stack(ls, 0x1000u32, 0x1000u32, 0x2000u32, 0x3000u32, 0x4000u32)
+    edf40k_t_expect_gpr(gpr, 1u64, 0x0FA0u32, 0x1FA0u32, 0x2FA0u32, 0x3FA0u32)
+    edf40k_t_expect_gpr(gpr, 2u64, 0u32, 0u32, 0u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 3u64, 0x0F0F0F0Fu32, 0x00FF00FFu32, 0xF0F0F0F0u32, 0x12345678u32)
+    edf40k_t_expect_gpr(gpr, 4u64, 0x08u32, 0u32, 0u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 12u64, 0x40000001u32, 0x40000002u32, 0x40000003u32, 0x40000004u32)
+    edf40k_t_expect_gpr(gpr, 40u64, 0x30000001u32, 0x30000002u32, 0x30000003u32, 0x30000004u32)
+    edf40k_t_expect_gpr(gpr, 41u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_expect_gpr(gpr, 43u64, 0x80000001u32, 0x80000002u32, 0x80000003u32, 0x80000004u32)
+    edf40k_t_expect_gpr(gpr, 45u64, 0xA0000001u32, 0xA0000002u32, 0xA0000003u32, 0xA0000004u32)
+    edf40k_t_expect_gpr(gpr, 82u64, 0x90000001u32, 0x90000002u32, 0x90000003u32, 0x90000004u32)
+
+    // Subcase B: r2_w0 != 0, equality true, b0 bit 3 set -> return 3, r3 = 2.
+    edf40k_t_put32(mut ls, 0x1230u32, 0x18000000u32) // b0 = 0x18, r2_w0 = 0x10
+    edf40k_t_put32(mut ls, 0x2010u32, 0x11111111u32)
+    edf40k_t_put32(mut ls, 0x2014u32, 0x22222222u32)
+    edf40k_t_put32(mut ls, 0x2018u32, 0xFFFFFFFFu32)
+    edf40k_t_put32(mut ls, 0x201Cu32, 0xFFFFFFFFu32)
+    // Re-seed gpr because the first call overwrote several registers.
+    edf40k_t_fill_pattern_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x1000u32, 0x2000u32, 0x3000u32, 0x4000u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x1234u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x2000u32, 0u32, 0u32, 0u32)
+    assert edf40k_t_9450(mut ls, mut gpr) == EDF40K_9450_94F0
+    edf40k_t_expect_gpr(gpr, 2u64, 0x10u32, 0u32, 0u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 3u64, 2u32, 2u32, 2u32, 2u32)
+    edf40k_t_expect_gpr(gpr, 4u64, 0x18u32, 0u32, 0u32, 0u32)
+}
+
+test "edf40_k 9450 return 2 jump 9510 computes r42 and preserves r4" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    edf40k_t_fill_pattern_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x1000u32, 0x2000u32, 0x3000u32, 0x4000u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x1234u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x2000u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x30000001u32, 0x30000002u32, 0x30000003u32, 0x30000004u32)
+    edf40k_t_set_gpr(mut gpr, 4u64, 0x40000001u32, 0x40000002u32, 0x40000003u32, 0x40000004u32)
+    edf40k_t_set_gpr(mut gpr, 8u64, 0x80000001u32, 0x80000002u32, 0x80000003u32, 0x80000004u32)
+    edf40k_t_set_gpr(mut gpr, 9u64, 0x90000001u32, 0x90000002u32, 0x90000003u32, 0x90000004u32)
+    edf40k_t_set_gpr(mut gpr, 10u64, 0xA0000001u32, 0xA0000002u32, 0xA0000003u32, 0xA0000004u32)
+
+    // d0 = 0x1230: r4 lanes [0x10,0x08,0x18,0x20], r2 [0x10,0,0x10,0].
+    edf40k_t_put32(mut ls, 0x1230u32, 0x10000000u32)
+    edf40k_t_put32(mut ls, 0x1234u32, 0x08000000u32)
+    edf40k_t_put32(mut ls, 0x1238u32, 0x18000000u32)
+    edf40k_t_put32(mut ls, 0x123Cu32, 0x20000000u32)
+    // d1 = 0x2010: r6_rot lanes 0/1 zero, so r44 lane 0 is zero.
+    edf40k_t_put32(mut ls, 0x2010u32, 0x11111111u32)
+    edf40k_t_put32(mut ls, 0x2014u32, 0x22222222u32)
+    edf40k_t_put32(mut ls, 0x2018u32, 0x00000000u32)
+    edf40k_t_put32(mut ls, 0x201Cu32, 0x00000000u32)
+    // d2 = 0x5060: lane 0 nonzero -> equality test fails.
+    edf40k_t_put32(mut ls, 0x5060u32, 0x11223344u32)
+    edf40k_t_put32(mut ls, 0x5064u32, 0x55667788u32)
+    edf40k_t_put32(mut ls, 0x5068u32, 0x99AABBCCu32)
+    edf40k_t_put32(mut ls, 0x506Cu32, 0xDDEEFF00u32)
+
+    assert edf40k_t_9450(mut ls, mut gpr) == EDF40K_9450_9510
+    edf40k_t_expect_9450_stack(ls, 0x1000u32, 0x1000u32, 0x2000u32, 0x3000u32, 0x4000u32)
+    edf40k_t_expect_gpr(gpr, 1u64, 0x0FA0u32, 0x1FA0u32, 0x2FA0u32, 0x3FA0u32)
+    edf40k_t_expect_gpr(gpr, 2u64, 0x10u32, 0u32, 0x10u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 3u64, 2u32, 2u32, 2u32, 2u32)
+    // r4 is not written on the 0x9510 path; it stays the input r4.
+    edf40k_t_expect_gpr(gpr, 4u64, 0x40000001u32, 0x40000002u32, 0x40000003u32, 0x40000004u32)
+    edf40k_t_expect_gpr(gpr, 12u64, 0x40000001u32, 0x40000002u32, 0x40000003u32, 0x40000004u32)
+    edf40k_t_expect_gpr(gpr, 40u64, 0x30000001u32, 0x30000002u32, 0x30000003u32, 0x30000004u32)
+    edf40k_t_expect_gpr(gpr, 41u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_expect_gpr(gpr, 42u64, 2u32, 3u32, 3u32, 2u32)
+    edf40k_t_expect_gpr(gpr, 43u64, 0x80000001u32, 0x80000002u32, 0x80000003u32, 0x80000004u32)
+    edf40k_t_expect_gpr(gpr, 44u64, 0u32, 0u32, 0x11001100u32, 0x00222200u32)
+    edf40k_t_expect_gpr(gpr, 45u64, 0xA0000001u32, 0xA0000002u32, 0xA0000003u32, 0xA0000004u32)
+    edf40k_t_expect_gpr(gpr, 82u64, 0x90000001u32, 0x90000002u32, 0x90000003u32, 0x90000004u32)
+}
+
+test "edf40_k 9450 return 0 on all stack-alias offsets and non-alias holes proceed" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    edf40k_t_fill_pattern_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x1000u32, 0x2000u32, 0x3000u32, 0x4000u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x2000u32, 0u32, 0u32, 0u32)
+
+    // All six stack-write offsets relative to base = 0x1000 alias through d0.
+    let alias_offsets: [u32; 6] = [
+        0x0FA0u32, // base - 0x60 (i = 0x00)
+        0x0FC0u32, // base - 0x40 (i = 0x20)
+        0x0FD0u32, // base - 0x30 (i = 0x30)
+        0x0FE0u32, // base - 0x20 (i = 0x40)
+        0x0FF0u32, // base - 0x10 (i = 0x50)
+        0x1010u32, // base + 0x10 (i = 0x70)
+    ]
+    for idx in 0u64..6u64 {
+        edf40k_t_set_gpr(mut gpr, 6u64, alias_offsets[idx], 0u32, 0u32, 0u32)
+        let gpr_before = edf40k_t_hash_gpr(gpr)
+        let ls_before = edf40k_t_hash_ls(ls)
+        assert edf40k_t_9450(mut ls, mut gpr) == EDF40K_FALLBACK
+        assert edf40k_t_hash_gpr(gpr) == gpr_before
+        assert edf40k_t_hash_ls(ls) == ls_before
+    }
+
+    // d1 alias: r7 + 0x10 = 0x0FC0 -> r7 = 0x0FB0.
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x1234u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x0FB0u32, 0u32, 0u32, 0u32)
+    let gpr_before_d1 = edf40k_t_hash_gpr(gpr)
+    let ls_before_d1 = edf40k_t_hash_ls(ls)
+    assert edf40k_t_9450(mut ls, mut gpr) == EDF40K_FALLBACK
+    assert edf40k_t_hash_gpr(gpr) == gpr_before_d1
+    assert edf40k_t_hash_ls(ls) == ls_before_d1
+
+    // d2 alias: r5 + 0x60 = 0x1010 -> r5 = 0x0FB0.
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x2000u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x0FB0u32, 0u32, 0u32, 0u32)
+    let gpr_before_d2 = edf40k_t_hash_gpr(gpr)
+    let ls_before_d2 = edf40k_t_hash_ls(ls)
+    assert edf40k_t_9450(mut ls, mut gpr) == EDF40K_FALLBACK
+    assert edf40k_t_hash_gpr(gpr) == gpr_before_d2
+    assert edf40k_t_hash_ls(ls) == ls_before_d2
+
+    // Non-alias hole i = 0x10 (bit 1 clear): d0 = base - 0x50 = 0x0FB0.
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x0FB0u32, 0u32, 0u32, 0u32)
+    edf40k_t_put32(mut ls, 0x0FB0u32, 0x00000000u32) // b0 = 0, r2_w0 = 0
+    assert edf40k_t_9450(mut ls, mut gpr) == EDF40K_9450_SPU_RET
+
+    // Non-alias d0 = base + 0x20 = 0x1020 (i = 0x80 > 0x70).
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x1020u32, 0u32, 0u32, 0u32)
+    edf40k_t_put32(mut ls, 0x1020u32, 0x00000000u32)
+    assert edf40k_t_9450(mut ls, mut gpr) == EDF40K_9450_SPU_RET
+
+    // Non-alias hole i = 0x60 (bit 6 clear): d0 = base = 0x1000.
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x1000u32, 0u32, 0u32, 0u32)
+    edf40k_t_put32(mut ls, 0x1000u32, 0x00000000u32)
+    assert edf40k_t_9450(mut ls, mut gpr) == EDF40K_9450_SPU_RET
+
+    // Non-alias d0 = base - 0x70 = 0x0F90 (i = 0x3FFF0 > 0x70).
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x0F90u32, 0u32, 0u32, 0u32)
+    edf40k_t_put32(mut ls, 0x0F90u32, 0x00000000u32)
+    assert edf40k_t_9450(mut ls, mut gpr) == EDF40K_9450_SPU_RET
+}
+
+test "edf40_k 9450 bounds safety on short Local Store and GPR slices" {
+    // Short LS (0x3FFFF) and empty LS return 0 without mutation.
+    let backing = std.bytes.Bytes.zeroed(0x40000u64)
+    let short_ls = backing.slice_mut(0u64, 0x3FFFFu64)
+    edf40k_t_fill_default_ls(mut short_ls)
+    let gpr: [u32; 512] = [0u32; 512]
+    edf40k_t_fill_default_gpr(mut gpr)
+    let gpr_before = edf40k_t_hash_gpr(gpr)
+    let ls_before = edf40k_t_hash_ls(short_ls)
+    assert edf40k_t_9450(mut short_ls, mut gpr) == EDF40K_FALLBACK
+    assert edf40k_t_hash_gpr(gpr) == gpr_before
+    assert edf40k_t_hash_ls(short_ls) == ls_before
+
+    let empty_ls = backing.slice_mut(0u64, 0u64)
+    assert edf40k_t_9450(mut empty_ls, mut gpr) == EDF40K_FALLBACK
+    assert edf40k_t_hash_gpr(gpr) == gpr_before
+
+    // Short GPR (511 words) and empty GPR return 0 without mutation.
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    edf40k_t_fill_default_ls(mut ls)
+    let short_gpr: [u32; 511] = [0u32; 511]
+    let i: u64 = 0u64
+    while i < 511u64 {
+        short_gpr[i] = 0xA5A50000u32.wrapping_add(i.to_u32())
+        i += 1u64
+    }
+    let short_gpr_before = edf40k_t_hash_gpr(short_gpr)
+    let ls_before_g = edf40k_t_hash_ls(ls)
+    assert edf40k_t_9450(mut ls, mut short_gpr) == EDF40K_FALLBACK
+    assert edf40k_t_hash_gpr(short_gpr) == short_gpr_before
+    assert edf40k_t_hash_ls(ls) == ls_before_g
+
+    let empty_gpr: [u32; 0] = []
+    assert edf40k_t_9450(mut ls, mut empty_gpr) == EDF40K_FALLBACK
+    assert edf40k_t_hash_ls(ls) == ls_before_g
+}
+
+test "edf40_k 9450 golden vectors match native C reference" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+
+    // Case A: early-out return 1.
+    edf40k_t_fill_default_ls(mut ls)
+    edf40k_t_fill_default_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x1000u32, 0x2000u32, 0x3000u32, 0x4000u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x6000u32, 0x7000u32, 0x8000u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x1234u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x2000u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 82u64, 0xAAAA0001u32, 0xAAAA0002u32, 0xAAAA0003u32, 0xAAAA0004u32)
+    edf40k_t_put32(mut ls, 0x1230u32, 0x00000000u32)
+    assert edf40k_t_9450(mut ls, mut gpr) == 1i32
+    assert edf40k_t_hash_state(ls, gpr) == 0x7F82C0EC44C3AC91u64
+
+    // Case B: return 3 via r2_w0 == 0, b0 = 0x08.
+    edf40k_t_fill_default_ls(mut ls)
+    edf40k_t_fill_default_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x1000u32, 0x2000u32, 0x3000u32, 0x4000u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x6000u32, 0x7000u32, 0x8000u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x1234u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x2000u32, 0u32, 0u32, 0u32)
+    edf40k_t_put32(mut ls, 0x1230u32, 0x08000000u32)
+    assert edf40k_t_9450(mut ls, mut gpr) == 3i32
+    assert edf40k_t_hash_state(ls, gpr) == 0xFBA025B4586A1D61u64
+
+    // Case C: return 2 (9510), distinct r4 lanes.
+    edf40k_t_fill_default_ls(mut ls)
+    edf40k_t_fill_default_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x1000u32, 0x2000u32, 0x3000u32, 0x4000u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x6000u32, 0x7000u32, 0x8000u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x1234u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x2000u32, 0u32, 0u32, 0u32)
+    edf40k_t_put32(mut ls, 0x1230u32, 0x10000000u32)
+    edf40k_t_put32(mut ls, 0x1234u32, 0x08000000u32)
+    edf40k_t_put32(mut ls, 0x1238u32, 0x18000000u32)
+    edf40k_t_put32(mut ls, 0x123Cu32, 0x20000000u32)
+    edf40k_t_put32(mut ls, 0x2018u32, 0x00000000u32)
+    edf40k_t_put32(mut ls, 0x201Cu32, 0x00000000u32)
+    edf40k_t_put32(mut ls, 0x5010u32, 0x11223344u32)
+    edf40k_t_put32(mut ls, 0x5060u32, 0x11223344u32)
+    assert edf40k_t_9450(mut ls, mut gpr) == 2i32
+    assert edf40k_t_hash_state(ls, gpr) == 0xFD0C93D8D59BB892u64
+
+    // Case D: return 3 via equality with r3_out = 2.
+    edf40k_t_fill_default_ls(mut ls)
+    edf40k_t_fill_default_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x1000u32, 0x2000u32, 0x3000u32, 0x4000u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x6000u32, 0x7000u32, 0x8000u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x1234u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x2000u32, 0u32, 0u32, 0u32)
+    edf40k_t_put32(mut ls, 0x1230u32, 0x18000000u32)
+    edf40k_t_put32(mut ls, 0x2018u32, 0xFFFFFFFFu32)
+    edf40k_t_put32(mut ls, 0x201Cu32, 0xFFFFFFFFu32)
+    assert edf40k_t_9450(mut ls, mut gpr) == 3i32
+    assert edf40k_t_hash_state(ls, gpr) == 0x85A300D098CA80E1u64
+}
+
+// ============================================================================
+// Kernel 2: 5DE8 tests
+// ============================================================================
+
+test "edf40_k 5de8 return 1 unchanged path with nonzero upper r2 lanes" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    edf40k_t_fill_pattern_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x3000u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x6000u32, 0x6100u32, 0x6200u32, 0x6300u32)
+
+    // All read regions are zero except one word at 0x84BC, which only makes
+    // r2 lane 1 nonzero; lane 0 stays zero and takes the 0x6154 path.
+    edf40k_t_put32(mut ls, 0x84BCu32, 0xDEADBEEFu32)
+
+    assert edf40k_t_5de8(mut ls, mut gpr) == EDF40K_5DE8_6154
+    edf40k_t_expect_5de8_stack(ls, 0x8000u32, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_expect_gpr(gpr, 1u64, 0x7F60u32, 0x8060u32, 0x8160u32, 0x8260u32)
+    edf40k_t_expect_gpr(gpr, 2u64, 0u32, 0xDEADBEEFu32, 0xDEADBEEFu32, 0xDEADBEEFu32)
+    edf40k_t_expect_gpr(gpr, 3u64, 0u32, 0u32, 0xDEADBEEFu32, 0u32)
+    edf40k_t_expect_gpr(gpr, 8u64, 0u32, 0xDEADBEEFu32, 0u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 9u64, 0u32, 0u32, 0u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 10u64, 0x84B8u32, 0x85B8u32, 0x86B8u32, 0x87B8u32)
+    edf40k_t_expect_gpr(gpr, 81u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_expect_gpr(gpr, 83u64, 0x6000u32, 0x6100u32, 0x6200u32, 0x6300u32)
+    edf40k_t_expect_gpr(
+        gpr,
+        85u64,
+        edf40k_t_gpr_word(7u64, 0u64),
+        edf40k_t_gpr_word(7u64, 1u64),
+        edf40k_t_gpr_word(7u64, 2u64),
+        edf40k_t_gpr_word(7u64, 3u64),
+    )
+    edf40k_t_expect_gpr(gpr, 86u64, 21684u32, 21684u32, 21684u32, 21684u32)
+    edf40k_t_expect_gpr(gpr, 87u64, 21688u32, 21688u32, 21688u32, 21688u32)
+    // Registers not written on this path retain their inputs.
+    edf40k_t_expect_gpr(gpr, 4u64, edf40k_t_gpr_word(4u64, 0u64), edf40k_t_gpr_word(4u64, 1u64), edf40k_t_gpr_word(4u64, 2u64), edf40k_t_gpr_word(4u64, 3u64))
+    edf40k_t_expect_gpr(gpr, 80u64, edf40k_t_gpr_word(80u64, 0u64), edf40k_t_gpr_word(80u64, 1u64), edf40k_t_gpr_word(80u64, 2u64), edf40k_t_gpr_word(80u64, 3u64))
+    edf40k_t_expect_gpr(gpr, 82u64, edf40k_t_gpr_word(82u64, 0u64), edf40k_t_gpr_word(82u64, 1u64), edf40k_t_gpr_word(82u64, 2u64), edf40k_t_gpr_word(82u64, 3u64))
+    edf40k_t_expect_gpr(gpr, 84u64, edf40k_t_gpr_word(84u64, 0u64), edf40k_t_gpr_word(84u64, 1u64), edf40k_t_gpr_word(84u64, 2u64), edf40k_t_gpr_word(84u64, 3u64))
+}
+
+test "edf40_k 5de8 return 2 dirty overflow path and unsigned compare wrap" {
+    // Subcase A: lane0 r7_new > r23 unsigned, with mask lanes [F,F,0,0].
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    edf40k_t_fill_pattern_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x3000u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    edf40k_t_set_gpr(mut gpr, 4u64, 0x40000001u32, 0x40000002u32, 0x40000003u32, 0x40000004u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x6000u32, 0x6100u32, 0x6200u32, 0x6300u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x7000u32, 0x7100u32, 0x7200u32, 0x7300u32)
+
+    // Break lane0 r2: word at 0x84B0 != word at 0x5038.
+    edf40k_t_put32(mut ls, 0x84B0u32, 0x11111111u32)
+    edf40k_t_put32(mut ls, 0x5038u32, 0x00000000u32)
+    // r25 = [0x11111111, 0x10, 0, 0x22222222].
+    edf40k_t_put32(mut ls, 0x6000u32, 0x11111111u32)
+    edf40k_t_put32(mut ls, 0x6004u32, 0x00000010u32)
+    edf40k_t_put32(mut ls, 0x6008u32, 0x00000000u32)
+    edf40k_t_put32(mut ls, 0x600Cu32, 0x22222222u32)
+
+    assert edf40k_t_5de8(mut ls, mut gpr) == EDF40K_5DE8_63B8
+    edf40k_t_expect_5de8_stack(ls, 0x8000u32, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_expect_gpr(gpr, 1u64, 0x7F60u32, 0x8060u32, 0x8160u32, 0x8260u32)
+    edf40k_t_expect_gpr(gpr, 2u64, 0x11111111u32, 0u32, 0x11111111u32, 0x11111111u32)
+    edf40k_t_expect_gpr(gpr, 3u64, 0u32, 0u32, 0u32, 0x11111111u32)
+    edf40k_t_expect_gpr(gpr, 6u64, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 7u64, 0x30u32, 0x22222252u32, 0x11111141u32, 0x40u32)
+    edf40k_t_expect_gpr(gpr, 80u64, 0x3000u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    edf40k_t_expect_gpr(gpr, 81u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_expect_gpr(gpr, 82u64, 0x40000001u32, 0x40000002u32, 0x40000003u32, 0x40000004u32)
+    edf40k_t_expect_gpr(gpr, 83u64, 0x6000u32, 0x6100u32, 0x6200u32, 0x6300u32)
+    edf40k_t_expect_gpr(gpr, 84u64, 21680u32, 21680u32, 21680u32, 21680u32)
+    edf40k_t_expect_gpr(gpr, 85u64, 0x7000u32, 0x7100u32, 0x7200u32, 0x7300u32)
+    edf40k_t_expect_gpr(gpr, 86u64, 21684u32, 21684u32, 21684u32, 21684u32)
+    edf40k_t_expect_gpr(gpr, 87u64, 21688u32, 21688u32, 21688u32, 21688u32)
+
+    // Subcase B: w2 + 48 wraps to 0x20, still unsigned-greater than w1 = 0x10.
+    edf40k_t_put32(mut ls, 0x6000u32, 0x11111111u32)
+    edf40k_t_put32(mut ls, 0x6004u32, 0x00000010u32)
+    edf40k_t_put32(mut ls, 0x6008u32, 0xFFFFFFF0u32)
+    edf40k_t_put32(mut ls, 0x600Cu32, 0x22222222u32)
+    edf40k_t_fill_pattern_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x3000u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x6000u32, 0x6100u32, 0x6200u32, 0x6300u32)
+    assert edf40k_t_5de8(mut ls, mut gpr) == EDF40K_5DE8_63B8
+    assert edf40k_t_get_gpr(gpr, 6u64, 0u64) == 0xFFFFFFFFu32
+    assert edf40k_t_get_gpr(gpr, 7u64, 0u64) == 0x20u32
+}
+
+test "edf40_k 5de8 return 3 path checks only lane0 of r6_new" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    edf40k_t_fill_pattern_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x3000u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    edf40k_t_set_gpr(mut gpr, 4u64, 0x40000001u32, 0x40000002u32, 0x40000003u32, 0x40000004u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x6000u32, 0x6100u32, 0x6200u32, 0x6300u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x7000u32, 0x7100u32, 0x7200u32, 0x7300u32)
+    edf40k_t_set_gpr(mut gpr, 8u64, 0x80000001u32, 0x80000002u32, 0x80000003u32, 0x80000004u32)
+    edf40k_t_set_gpr(mut gpr, 9u64, 0x90000001u32, 0x90000002u32, 0x90000003u32, 0x90000004u32)
+    edf40k_t_set_gpr(mut gpr, 10u64, 0xA0000001u32, 0xA0000002u32, 0xA0000003u32, 0xA0000004u32)
+
+    // Break lane0 r2.
+    edf40k_t_put32(mut ls, 0x84B0u32, 0x11111111u32)
+    edf40k_t_put32(mut ls, 0x5038u32, 0x00000000u32)
+    // r25 = [0x11111111, 0x64, 0, 0x100] -> r6_new = [0,F,F,0].
+    edf40k_t_put32(mut ls, 0x6000u32, 0x11111111u32)
+    edf40k_t_put32(mut ls, 0x6004u32, 0x00000064u32)
+    edf40k_t_put32(mut ls, 0x6008u32, 0x00000000u32)
+    edf40k_t_put32(mut ls, 0x600Cu32, 0x00000100u32)
+
+    assert edf40k_t_5de8(mut ls, mut gpr) == EDF40K_5DE8_5EA0
+    edf40k_t_expect_5de8_stack(ls, 0x8000u32, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_expect_gpr(gpr, 1u64, 0x7F60u32, 0x8060u32, 0x8160u32, 0x8260u32)
+    edf40k_t_expect_gpr(gpr, 2u64, 0x11111111u32, 0u32, 0x11111111u32, 0x11111111u32)
+    edf40k_t_expect_gpr(gpr, 3u64, 0u32, 0u32, 0u32, 0x11111111u32)
+    edf40k_t_expect_gpr(gpr, 38u64, 0u32, 0x100u32, 0x11111111u32, 0x64u32)
+    edf40k_t_expect_gpr(gpr, 80u64, 0x3000u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    edf40k_t_expect_gpr(gpr, 81u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_expect_gpr(gpr, 82u64, 0x40000001u32, 0x40000002u32, 0x40000003u32, 0x40000004u32)
+    edf40k_t_expect_gpr(gpr, 83u64, 0x6000u32, 0x6100u32, 0x6200u32, 0x6300u32)
+    edf40k_t_expect_gpr(gpr, 84u64, 21680u32, 21680u32, 21680u32, 21680u32)
+    edf40k_t_expect_gpr(gpr, 85u64, 0x7000u32, 0x7100u32, 0x7200u32, 0x7300u32)
+    edf40k_t_expect_gpr(gpr, 86u64, 21684u32, 21684u32, 21684u32, 21684u32)
+    edf40k_t_expect_gpr(gpr, 87u64, 21688u32, 21688u32, 21688u32, 21688u32)
+    // r6/r7/r8/r9/r10 are not written on the 0x5EA0 path.
+    edf40k_t_expect_gpr(gpr, 6u64, 0x6000u32, 0x6100u32, 0x6200u32, 0x6300u32)
+    edf40k_t_expect_gpr(gpr, 7u64, 0x7000u32, 0x7100u32, 0x7200u32, 0x7300u32)
+    edf40k_t_expect_gpr(gpr, 8u64, 0x80000001u32, 0x80000002u32, 0x80000003u32, 0x80000004u32)
+    edf40k_t_expect_gpr(gpr, 9u64, 0x90000001u32, 0x90000002u32, 0x90000003u32, 0x90000004u32)
+    edf40k_t_expect_gpr(gpr, 10u64, 0xA0000001u32, 0xA0000002u32, 0xA0000003u32, 0xA0000004u32)
+}
+
+test "edf40_k 5de8 stack save order affects early reads and not late reads" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    edf40k_t_fill_pattern_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x5080u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x3FB90u32, 0x3FC90u32, 0x3FD90u32, 0x3FE90u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x6000u32, 0x6100u32, 0x6200u32, 0x6300u32)
+    edf40k_t_set_gpr(mut gpr, 84u64, 0xA1A1A1A1u32, 0xA2A2A2A2u32, 0x00000000u32, 0xA4A4A4A4u32)
+
+    // r1 - 0x50 = 0x5030 == r5 + 0x30: early save is visible to r22.
+    // r1 - 0x40 = 0x5040 == r3 + 21680 base: later save is NOT visible to
+    // the earlier r19/r16/r21/r14 reads.
+    assert edf40k_t_5de8(mut ls, mut gpr) == EDF40K_5DE8_6154
+    edf40k_t_expect_gpr(gpr, 2u64, 0u32, 0x5B5B5B5Cu32, 0x5E5E5E5Fu32, 0x5D5D5D5Eu32)
+    edf40k_t_expect_gpr(gpr, 3u64, 0u32, 0u32, 0u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 8u64, 0u32, 0u32, 0u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 9u64, 0u32, 0u32, 0u32, 0u32)
+    // Early save at 0x5030 contains r84_in; later save at 0x5040 contains r83_in.
+    edf40k_t_expect128(ls, 0x5030u32, 0xA1A1A1A1u32, 0xA2A2A2A2u32, 0u32, 0xA4A4A4A4u32)
+    edf40k_t_expect_saved_pattern(ls, 0x5040u32, 83u64)
+    edf40k_t_expect_saved_pattern(ls, 0x5010u32, 86u64)
+    edf40k_t_expect_saved_pattern(ls, 0x5000u32, 87u64)
+    edf40k_t_expect_saved_pattern(ls, 0x5070u32, 80u64)
+    edf40k_t_expect_saved_pattern(ls, 0x5060u32, 81u64)
+    edf40k_t_expect_saved_pattern(ls, 0x5050u32, 82u64)
+    edf40k_t_expect_saved_pattern(ls, 0x5020u32, 85u64)
+    edf40k_t_expect_saved_pattern(ls, 0x5090u32, 0u64)
+    edf40k_t_expect128(ls, 0x4FE0u32, 0x5080u32, 0x5100u32, 0x5200u32, 0x5300u32)
+}
+
+test "edf40_k 5de8 bounds safety on short Local Store and GPR slices" {
+    let backing = std.bytes.Bytes.zeroed(0x40000u64)
+    let short_ls = backing.slice_mut(0u64, 0x3FFFFu64)
+    edf40k_t_fill_default_ls(mut short_ls)
+    let gpr: [u32; 512] = [0u32; 512]
+    edf40k_t_fill_default_gpr(mut gpr)
+    let gpr_before = edf40k_t_hash_gpr(gpr)
+    let ls_before = edf40k_t_hash_ls(short_ls)
+    assert edf40k_t_5de8(mut short_ls, mut gpr) == EDF40K_FALLBACK
+    assert edf40k_t_hash_gpr(gpr) == gpr_before
+    assert edf40k_t_hash_ls(short_ls) == ls_before
+
+    let empty_ls = backing.slice_mut(0u64, 0u64)
+    assert edf40k_t_5de8(mut empty_ls, mut gpr) == EDF40K_FALLBACK
+    assert edf40k_t_hash_gpr(gpr) == gpr_before
+
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    edf40k_t_fill_default_ls(mut ls)
+    let short_gpr: [u32; 511] = [0u32; 511]
+    let i: u64 = 0u64
+    while i < 511u64 {
+        short_gpr[i] = 0x5A5A0000u32.wrapping_add(i.to_u32())
+        i += 1u64
+    }
+    let short_gpr_before = edf40k_t_hash_gpr(short_gpr)
+    let ls_before_g = edf40k_t_hash_ls(ls)
+    assert edf40k_t_5de8(mut ls, mut short_gpr) == EDF40K_FALLBACK
+    assert edf40k_t_hash_gpr(short_gpr) == short_gpr_before
+    assert edf40k_t_hash_ls(ls) == ls_before_g
+
+    let empty_gpr: [u32; 0] = []
+    assert edf40k_t_5de8(mut ls, mut empty_gpr) == EDF40K_FALLBACK
+    assert edf40k_t_hash_ls(ls) == ls_before_g
+}
+
+test "edf40_k 5de8 golden vectors match native C reference" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+
+    // Case A: return 1 (lane0 zero, lane1 nonzero).
+    edf40k_t_fill_default_ls(mut ls)
+    edf40k_t_fill_default_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x3000u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    edf40k_t_set_gpr(mut gpr, 4u64, 0x4000u32, 0x4100u32, 0x4200u32, 0x4300u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x6000u32, 0x6100u32, 0x6200u32, 0x6300u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x7000u32, 0x7100u32, 0x7200u32, 0x7300u32)
+    edf40k_t_put32(mut ls, 0x84B0u32, 0x11111111u32)
+    edf40k_t_put32(mut ls, 0x5038u32, 0x11111111u32)
+    edf40k_t_put32(mut ls, 0x84B4u32, 0x22222222u32)
+    edf40k_t_put32(mut ls, 0x5040u32, 0x22222222u32)
+    edf40k_t_put32(mut ls, 0x84B8u32, 0x33333333u32)
+    edf40k_t_put32(mut ls, 0x5048u32, 0x33333333u32)
+    edf40k_t_put32(mut ls, 0x84BCu32, 0xDEADBEEFu32)
+    assert edf40k_t_5de8(mut ls, mut gpr) == 1i32
+    assert edf40k_t_hash_state(ls, gpr) == 0x4E528A9B3E9EB981u64
+
+    // Case B: return 2 (unaligned r3 = 0x3004).
+    edf40k_t_fill_default_ls(mut ls)
+    edf40k_t_fill_default_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x3004u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    edf40k_t_set_gpr(mut gpr, 4u64, 0x4000u32, 0x4100u32, 0x4200u32, 0x4300u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x6000u32, 0x6100u32, 0x6200u32, 0x6300u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x7000u32, 0x7100u32, 0x7200u32, 0x7300u32)
+    edf40k_t_put32(mut ls, 0x6000u32, 0x11111111u32)
+    edf40k_t_put32(mut ls, 0x6004u32, 0x00000010u32)
+    edf40k_t_put32(mut ls, 0x6008u32, 0x00000000u32)
+    edf40k_t_put32(mut ls, 0x600Cu32, 0x22222222u32)
+    assert edf40k_t_5de8(mut ls, mut gpr) == 2i32
+    assert edf40k_t_hash_state(ls, gpr) == 0x0E9949491E7FC4BEu64
+
+    // Case C: return 3 (r6_new lane0 false, lane1 true; unaligned r3 = 0x3005).
+    edf40k_t_fill_default_ls(mut ls)
+    edf40k_t_fill_default_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x3005u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    edf40k_t_set_gpr(mut gpr, 4u64, 0x4000u32, 0x4100u32, 0x4200u32, 0x4300u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x6000u32, 0x6100u32, 0x6200u32, 0x6300u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x7000u32, 0x7100u32, 0x7200u32, 0x7300u32)
+    edf40k_t_put32(mut ls, 0x6000u32, 0x11111111u32)
+    edf40k_t_put32(mut ls, 0x6004u32, 0x00000064u32)
+    edf40k_t_put32(mut ls, 0x6008u32, 0x00000000u32)
+    edf40k_t_put32(mut ls, 0x600Cu32, 0x00000100u32)
+    assert edf40k_t_5de8(mut ls, mut gpr) == 3i32
+    assert edf40k_t_hash_state(ls, gpr) == 0x98054A9BA23E5FDFu64
+}
+
+// ============================================================================
+// Kernel 3: 63D8 tests
+// ============================================================================
+
+test "edf40_k 63d8 return 1 on zero and negative lane0 branch word" {
+    // Subcase A: zero word at r3 + 360 -> return 1, with upper r2 lanes set.
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    edf40k_t_fill_pattern_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x3000u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    edf40k_t_set_gpr(mut gpr, 4u64, 0x40000001u32, 0x40000002u32, 0x40000003u32, 0x40000004u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x50000001u32, 0x50000002u32, 0x50000003u32, 0x50000004u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x60000001u32, 0x60000002u32, 0x60000003u32, 0x60000004u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x70000001u32, 0x70000002u32, 0x70000003u32, 0x70000004u32)
+    edf40k_t_set_gpr(mut gpr, 8u64, 0x80000001u32, 0x80000002u32, 0x80000003u32, 0x80000004u32)
+    edf40k_t_set_gpr(mut gpr, 9u64, 0x90000001u32, 0x90000002u32, 0x90000003u32, 0x90000004u32)
+    edf40k_t_set_gpr(mut gpr, 10u64, 0xA0000001u32, 0xA0000002u32, 0xA0000003u32, 0xA0000004u32)
+
+    // r15 = words at r3+360 = 0x3168..0x3174.
+    edf40k_t_put32(mut ls, 0x3168u32, 0x00000000u32)
+    edf40k_t_put32(mut ls, 0x316Cu32, 0x00000001u32)
+    edf40k_t_put32(mut ls, 0x3170u32, 0x00000000u32)
+    edf40k_t_put32(mut ls, 0x3174u32, 0x7FFFFFFFu32)
+    // r3_new = words at r3+348 = 0x315C..0x3168.
+    edf40k_t_put32(mut ls, 0x315Cu32, 0x11111111u32)
+    edf40k_t_put32(mut ls, 0x3160u32, 0x22222222u32)
+    edf40k_t_put32(mut ls, 0x3164u32, 0x33333333u32)
+
+    assert edf40k_t_63d8(mut ls, mut gpr) == EDF40K_63D8_661C
+    edf40k_t_expect_63d8_stack(ls, 0x8000u32, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_expect_gpr(gpr, 1u64, 0x7D00u32, 0x7E00u32, 0x7F00u32, 0x8000u32)
+    edf40k_t_expect_gpr(gpr, 2u64, 0u32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32)
+    edf40k_t_expect_gpr(gpr, 3u64, 0x11111111u32, 0u32, 0u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 18u64, 348u32, 348u32, 348u32, 348u32)
+    // Untouched registers retain their inputs.
+    edf40k_t_expect_gpr(gpr, 4u64, 0x40000001u32, 0x40000002u32, 0x40000003u32, 0x40000004u32)
+    edf40k_t_expect_gpr(gpr, 82u64, edf40k_t_gpr_word(82u64, 0u64), edf40k_t_gpr_word(82u64, 1u64), edf40k_t_gpr_word(82u64, 2u64), edf40k_t_gpr_word(82u64, 3u64))
+    edf40k_t_expect_gpr(gpr, 110u64, edf40k_t_gpr_word(110u64, 0u64), edf40k_t_gpr_word(110u64, 1u64), edf40k_t_gpr_word(110u64, 2u64), edf40k_t_gpr_word(110u64, 3u64))
+
+    // Subcase B: negative signed word (0x80000000) also returns 1.
+    edf40k_t_put32(mut ls, 0x3168u32, 0x80000000u32)
+    edf40k_t_fill_pattern_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x3000u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    assert edf40k_t_63d8(mut ls, mut gpr) == EDF40K_63D8_661C
+    assert edf40k_t_get_gpr(gpr, 2u64, 0u64) == 0u32
+    assert edf40k_t_get_gpr(gpr, 2u64, 1u64) == 0xFFFFFFFFu32
+    assert edf40k_t_get_gpr(gpr, 3u64, 0u64) == 0x11111111u32
+    assert edf40k_t_get_gpr(gpr, 3u64, 1u64) == 0u32
+}
+
+test "edf40_k 63d8 return 2 prepares full jump-table state" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    edf40k_t_fill_pattern_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x2000u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    edf40k_t_set_gpr(mut gpr, 4u64, 0x10000000u32, 0x20000000u32, 0x30000000u32, 0x40000000u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x00000000u32, 0x000000FFu32, 0x12345678u32, 0xFFFFFF80u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x60000001u32, 0x60000002u32, 0x60000003u32, 0x60000004u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x70000001u32, 0x70000002u32, 0x70000003u32, 0x70000004u32)
+    edf40k_t_set_gpr(mut gpr, 8u64, 0x80000001u32, 0x80000002u32, 0x80000003u32, 0x80000004u32)
+    edf40k_t_set_gpr(mut gpr, 9u64, 0x90000001u32, 0x90000002u32, 0x90000003u32, 0x90000004u32)
+    edf40k_t_set_gpr(mut gpr, 10u64, 0xA0000001u32, 0xA0000002u32, 0xA0000003u32, 0xA0000004u32)
+
+    // r15 = rotqby(ld128(r3+360), 8) wraps inside the aligned block at
+    // 0x2160: words [w2168, w216C, w2160, w2164].
+    edf40k_t_put32(mut ls, 0x2160u32, 0x00080009u32)
+    edf40k_t_put32(mut ls, 0x2164u32, 0x000A000Bu32)
+    edf40k_t_put32(mut ls, 0x2168u32, 0x00000001u32)
+    edf40k_t_put32(mut ls, 0x216Cu32, 0x00000000u32)
+    // r3_new = rotqby(ld128(r3+348), 12) wraps inside the aligned block at
+    // 0x2150: words [w215C, w2150, w2154, w2158].
+    edf40k_t_put32(mut ls, 0x2150u32, 0x00040005u32)
+    edf40k_t_put32(mut ls, 0x2154u32, 0x00060007u32)
+    edf40k_t_put32(mut ls, 0x2158u32, 0x00000001u32)
+    edf40k_t_put32(mut ls, 0x215Cu32, 0x00000003u32)
+    // r106/r107 fixed tables.
+    edf40k_t_put32(mut ls, 0x121F0u32, 0x01020304u32)
+    edf40k_t_put32(mut ls, 0x121F4u32, 0x05060708u32)
+    edf40k_t_put32(mut ls, 0x121F8u32, 0x090A0B0Cu32)
+    edf40k_t_put32(mut ls, 0x121FCu32, 0x0D0E0F10u32)
+    edf40k_t_put32(mut ls, 0x12200u32, 0x11121314u32)
+    edf40k_t_put32(mut ls, 0x12204u32, 0x15161718u32)
+    edf40k_t_put32(mut ls, 0x12208u32, 0x191A1B1Cu32)
+    edf40k_t_put32(mut ls, 0x1220Cu32, 0x1D1E1F20u32)
+
+    assert edf40k_t_63d8(mut ls, mut gpr) == EDF40K_63D8_6510
+    edf40k_t_expect_63d8_stack(ls, 0x8000u32, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_expect_gpr(gpr, 1u64, 0x7D00u32, 0x7E00u32, 0x7F00u32, 0x8000u32)
+    edf40k_t_expect_gpr(gpr, 2u64, 0xFFFFFFFFu32, 0u32, 0xFFFFFFFFu32, 0xFFFFFFFFu32)
+    edf40k_t_expect_gpr(gpr, 3u64, 0x00000003u32, 0x00040005u32, 0x00060007u32, 0x00000001u32)
+    edf40k_t_expect_gpr(gpr, 4u64, 0x10000088u32, 0x20B000E0u32, 0x31080138u32, 0x40000030u32)
+    edf40k_t_expect_gpr(gpr, 5u64, 0x00200024u32, 0x0028002Cu32, 0x00000004u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 6u64, 0x10000084u32, 0x20B000DCu32, 0x31080134u32, 0x4000002Cu32)
+    edf40k_t_expect_gpr(gpr, 7u64, 0x3B808080u32, 0x3B808080u32, 0x3B808080u32, 0x3B808080u32)
+    edf40k_t_expect_gpr(gpr, 13u64, 0x102000ACu32, 0x20D8010Cu32, 0x3108013Cu32, 0x40000030u32)
+    edf40k_t_expect_gpr(gpr, 14u64, 0x215Cu32, 0x325Cu32, 0x335Cu32, 0x345Cu32)
+    edf40k_t_expect_gpr(gpr, 15u64, 0x00000001u32, 0u32, 0x00080009u32, 0x000A000Bu32)
+    edf40k_t_expect_gpr(gpr, 16u64, 0x00080009u32, 0x000A000Bu32, 0x00000001u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 17u64, 0x00080009u32, 0x000A000Bu32, 0x00000001u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 18u64, 348u32, 348u32, 348u32, 348u32)
+    edf40k_t_expect_gpr(gpr, 19u64, 360u32, 360u32, 360u32, 360u32)
+    edf40k_t_expect_gpr(gpr, 20u64, 0xFFFFFD00u32, 0xFFFFFD00u32, 0xFFFFFD00u32, 0xFFFFFD00u32)
+    edf40k_t_expect_gpr(gpr, 21u64, 0x84u32, 0xDCu32, 0x134u32, 0x2Cu32)
+    edf40k_t_expect_gpr(gpr, 22u64, 44u32, 44u32, 44u32, 44u32)
+    edf40k_t_expect_gpr(gpr, 82u64, 0x2000u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    edf40k_t_expect_gpr(gpr, 83u64, 0xA0000001u32, 0xA0000002u32, 0xA0000003u32, 0xA0000004u32)
+    edf40k_t_expect_gpr(gpr, 84u64, 0x2000u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    edf40k_t_expect_gpr(gpr, 89u64, 0u32, 0u32, 0u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 94u64, 0x80000001u32, 0x80000002u32, 0x80000003u32, 0x80000004u32)
+    edf40k_t_expect_gpr(gpr, 97u64, 0x6544u32, 0x6544u32, 0x6544u32, 0x6544u32)
+    edf40k_t_expect_gpr(gpr, 100u64, 0u32, 0xFFu32, 0x78u32, 0x80u32)
+    edf40k_t_expect_gpr(gpr, 101u64, 0x10000000u32, 0x20000000u32, 0x30000000u32, 0x40000000u32)
+    edf40k_t_expect_gpr(gpr, 102u64, 0u32, 0xFFu32, 0x12345678u32, 0xFFFFFF80u32)
+    edf40k_t_expect_gpr(gpr, 103u64, 0x60000001u32, 0x60000002u32, 0x60000003u32, 0x60000004u32)
+    edf40k_t_expect_gpr(gpr, 104u64, 0x90000001u32, 0x90000002u32, 0x90000003u32, 0x90000004u32)
+    edf40k_t_expect_gpr(gpr, 105u64, 0x70000001u32, 0x70000002u32, 0x70000003u32, 0x70000004u32)
+    edf40k_t_expect_gpr(gpr, 106u64, 0x01020304u32, 0x05060708u32, 0x090A0B0Cu32, 0x0D0E0F10u32)
+    edf40k_t_expect_gpr(gpr, 107u64, 0x11121314u32, 0x15161718u32, 0x191A1B1Cu32, 0x1D1E1F20u32)
+    edf40k_t_expect_gpr(gpr, 108u64, 0x01020304u32, 0x05060708u32, 0x090A0B0Cu32, 0x0D0E0F10u32)
+    edf40k_t_expect_gpr(gpr, 109u64, 0x11121314u32, 0x15161718u32, 0x191A1B1Cu32, 0x1D1E1F20u32)
+    edf40k_t_expect_gpr(gpr, 110u64, 0x00000000u32, 0x3F7FFFFFu32, 0x3EF0F0F0u32, 0x3F008080u32)
+}
+
+test "edf40_k 63d8 stack store order is visible to r11/r12 but not r17" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    edf40k_t_fill_pattern_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x2190u32, 0x2200u32, 0x2300u32, 0x2400u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x2000u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    edf40k_t_set_gpr(mut gpr, 82u64, 0xAAAA0000u32, 0xBBBB1111u32, 0x00000001u32, 0xDDDD3333u32)
+
+    // Original data read by r17 before the r1 - 0x30 = 0x2160 store.
+    edf40k_t_put32(mut ls, 0x215Cu32, 0x33333333u32)
+    edf40k_t_put32(mut ls, 0x2160u32, 0x11111111u32)
+    edf40k_t_put32(mut ls, 0x2164u32, 0x22222222u32)
+    edf40k_t_put32(mut ls, 0x2168u32, 0xFFFFFFFFu32)
+    edf40k_t_put32(mut ls, 0x216Cu32, 0x44444444u32)
+
+    assert edf40k_t_63d8(mut ls, mut gpr) == EDF40K_63D8_6510
+    // r17/r16 captured the pre-store bytes.
+    edf40k_t_expect_gpr(gpr, 17u64, 0x11111111u32, 0x22222222u32, 0xFFFFFFFFu32, 0x44444444u32)
+    edf40k_t_expect_gpr(gpr, 16u64, 0x11111111u32, 0x22222222u32, 0xFFFFFFFFu32, 0x44444444u32)
+    // r11 read after the store: r15 lane0 becomes gpr82 lane2 = 1 (positive).
+    edf40k_t_expect_gpr(gpr, 15u64, 0x00000001u32, 0xDDDD3333u32, 0xAAAA0000u32, 0xBBBB1111u32)
+    edf40k_t_expect_gpr(gpr, 2u64, 0xFFFFFFFFu32, 0u32, 0u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 3u64, 0x33333333u32, 0u32, 0u32, 0u32)
+    edf40k_t_expect_gpr(gpr, 1u64, 0x1E90u32, 0x1F00u32, 0x2000u32, 0x2100u32)
+    edf40k_t_expect128(ls, 0x2160u32, 0xAAAA0000u32, 0xBBBB1111u32, 0x00000001u32, 0xDDDD3333u32)
+    // The later save at r1 - 0x40 = 0x2150 overwrites the r12 read base.
+    edf40k_t_expect_saved_pattern(ls, 0x2150u32, 83u64)
+}
+
+test "edf40_k 63d8 bounds safety on short Local Store and GPR slices" {
+    let backing = std.bytes.Bytes.zeroed(0x40000u64)
+    let short_ls = backing.slice_mut(0u64, 0x3FFFFu64)
+    edf40k_t_fill_default_ls(mut short_ls)
+    let gpr: [u32; 512] = [0u32; 512]
+    edf40k_t_fill_default_gpr(mut gpr)
+    let gpr_before = edf40k_t_hash_gpr(gpr)
+    let ls_before = edf40k_t_hash_ls(short_ls)
+    assert edf40k_t_63d8(mut short_ls, mut gpr) == EDF40K_FALLBACK
+    assert edf40k_t_hash_gpr(gpr) == gpr_before
+    assert edf40k_t_hash_ls(short_ls) == ls_before
+
+    let empty_ls = backing.slice_mut(0u64, 0u64)
+    assert edf40k_t_63d8(mut empty_ls, mut gpr) == EDF40K_FALLBACK
+    assert edf40k_t_hash_gpr(gpr) == gpr_before
+
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    edf40k_t_fill_default_ls(mut ls)
+    let short_gpr: [u32; 511] = [0u32; 511]
+    let i: u64 = 0u64
+    while i < 511u64 {
+        short_gpr[i] = 0x63630000u32.wrapping_add(i.to_u32())
+        i += 1u64
+    }
+    let short_gpr_before = edf40k_t_hash_gpr(short_gpr)
+    let ls_before_g = edf40k_t_hash_ls(ls)
+    assert edf40k_t_63d8(mut ls, mut short_gpr) == EDF40K_FALLBACK
+    assert edf40k_t_hash_gpr(short_gpr) == short_gpr_before
+    assert edf40k_t_hash_ls(ls) == ls_before_g
+
+    let empty_gpr: [u32; 0] = []
+    assert edf40k_t_63d8(mut ls, mut empty_gpr) == EDF40K_FALLBACK
+    assert edf40k_t_hash_ls(ls) == ls_before_g
+}
+
+test "edf40_k 63d8 golden vectors match native C reference" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+
+    // Case A: return 1 (negative lane0).
+    edf40k_t_fill_default_ls(mut ls)
+    edf40k_t_fill_default_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x3000u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    edf40k_t_set_gpr(mut gpr, 4u64, 0x4000u32, 0x4100u32, 0x4200u32, 0x4300u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x6000u32, 0x6100u32, 0x6200u32, 0x6300u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x7000u32, 0x7100u32, 0x7200u32, 0x7300u32)
+    edf40k_t_put32(mut ls, 0x3168u32, 0x80000000u32)
+    assert edf40k_t_63d8(mut ls, mut gpr) == 1i32
+    assert edf40k_t_hash_state(ls, gpr) == 0xEA55378BC141E2F3u64
+
+    // Case B: return 2 (unaligned r3 = 0x3003).
+    edf40k_t_fill_default_ls(mut ls)
+    edf40k_t_fill_default_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x3003u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    edf40k_t_set_gpr(mut gpr, 4u64, 0x4000u32, 0x4100u32, 0x4200u32, 0x4300u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x6000u32, 0x6100u32, 0x6200u32, 0x6300u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x7000u32, 0x7100u32, 0x7200u32, 0x7300u32)
+    edf40k_t_put32(mut ls, 0x3003u32 + 360u32, 0x00000001u32)
+    assert edf40k_t_63d8(mut ls, mut gpr) == 2i32
+    assert edf40k_t_hash_state(ls, gpr) == 0x0754B7BD80773C69u64
+
+    // Case C: return 2 (aligned, varied r5 lanes).
+    edf40k_t_fill_default_ls(mut ls)
+    edf40k_t_fill_default_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x2000u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    edf40k_t_set_gpr(mut gpr, 4u64, 0x4000u32, 0x4100u32, 0x4200u32, 0x4300u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x51FFu32, 0x5201u32, 0x53FEu32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x6000u32, 0x6100u32, 0x6200u32, 0x6300u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x7000u32, 0x7100u32, 0x7200u32, 0x7300u32)
+    edf40k_t_put32(mut ls, 0x2000u32 + 360u32, 0x00000001u32)
+    assert edf40k_t_63d8(mut ls, mut gpr) == 2i32
+    assert edf40k_t_hash_state(ls, gpr) == 0x58C2BAA26A029619u64
+}
+
+test "edf40_k SPU float RTZ helpers match hardware rounding" {
+    // cuflt with scale 155 rounds toward zero (u32 0xFFFFFFFF -> FLT_MAX).
+    assert edf40k_cuflt_155_lane(0x00000000u32) == 0x00000000u32
+    assert edf40k_cuflt_155_lane(0x00000001u32) == 0x3F800000u32
+    assert edf40k_cuflt_155_lane(0x000000FFu32) == 0x437F0000u32
+    assert edf40k_cuflt_155_lane(0x80000001u32) == 0x4F000000u32
+    assert edf40k_cuflt_155_lane(0xFFFFFFFFu32) == 0x4F7FFFFFu32
+    assert edf40k_cuflt_155_lane(0xFFFFFF80u32) == 0x4F7FFFFFu32
+    assert edf40k_cuflt_155_lane(0x12345678u32) == 0x4D91A2B3u32
+
+    // Unfused f32 multiply rounds toward zero (differs from RNE for these).
+    assert edf40k_fm_rtz_bits(0x3FC00000u32, 0x3DCCCCCDu32) == 0x3E199999u32
+    assert edf40k_fm_rtz_bits(0x3FC00000u32, 0x3F800001u32) == 0x3FC00001u32
+    assert edf40k_fm_rtz_bits(0x3F800001u32, 0x40490FDBu32) == 0x40490FDCu32
+    assert edf40k_fm_rtz_bits(0x40490FDBu32, 0x40490FDBu32) == 0x411DE9E6u32
+    assert edf40k_fm_rtz_bits(0x3DCCCCCDu32, 0x3DCCCCCDu32) == 0x3C23D70Au32
+    assert edf40k_fm_rtz_bits(0x00000000u32, 0x3F800000u32) == 0x00000000u32
+}
+
+test "edf40_k rotqby matches scalar SPU byte rotation for all 16 shifts" {
+    let v = std.simd.u32x4.from_array([
+        0x01020304u32,
+        0x05060708u32,
+        0x090A0B0Cu32,
+        0x0D0E0F10u32,
+    ])
+    let src: [u8; 16] = [
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+    ]
+    let sh: u32 = 0u32
+    while sh < 16u32 {
+        let b: [u8; 16] = [0u8; 16]
+        let i: u64 = 0u64
+        while i < 16u64 {
+            b[i] = src[((i.to_u32().wrapping_add(sh)) & 15u32).to_u64()]
+            i += 1u64
+        }
+        let exp = std.simd.u32x4.from_array([
+            (b[0].to_u32() << 24u32) | (b[1].to_u32() << 16u32) | (b[2].to_u32() << 8u32) | b[3].to_u32(),
+            (b[4].to_u32() << 24u32) | (b[5].to_u32() << 16u32) | (b[6].to_u32() << 8u32) | b[7].to_u32(),
+            (b[8].to_u32() << 24u32) | (b[9].to_u32() << 16u32) | (b[10].to_u32() << 8u32) | b[11].to_u32(),
+            (b[12].to_u32() << 24u32) | (b[13].to_u32() << 16u32) | (b[14].to_u32() << 8u32) | b[15].to_u32(),
+        ])
+        let got = std.simd.u32x4.to_array(edf40k_rotqby(v, sh))
+        let want = std.simd.u32x4.to_array(exp)
+        assert got[0] == want[0]
+        assert got[1] == want[1]
+        assert got[2] == want[2]
+        assert got[3] == want[3]
+        sh += 1u32
+    }
+}
+
+test "edf40_k zero-allocation budget wrappers exercise all kernels" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    edf40k_t_fill_pattern_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x1000u32, 0x2000u32, 0x3000u32, 0x4000u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x1234u32, 0u32, 0u32, 0u32)
+    edf40k_t_set_gpr(mut gpr, 7u64, 0x2000u32, 0u32, 0u32, 0u32)
+    edf40k_t_put32(mut ls, 0x1230u32, 0x00000000u32)
+    assert edf40k_t_9450(mut ls, mut gpr) == EDF40K_9450_SPU_RET
+
+    edf40k_t_fill_pattern_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x3000u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    edf40k_t_set_gpr(mut gpr, 5u64, 0x5000u32, 0x5100u32, 0x5200u32, 0x5300u32)
+    edf40k_t_set_gpr(mut gpr, 6u64, 0x6000u32, 0x6100u32, 0x6200u32, 0x6300u32)
+    assert edf40k_t_5de8(mut ls, mut gpr) == EDF40K_5DE8_6154
+
+    edf40k_t_fill_pattern_gpr(mut gpr)
+    edf40k_t_set_gpr(mut gpr, 1u64, 0x8000u32, 0x8100u32, 0x8200u32, 0x8300u32)
+    edf40k_t_set_gpr(mut gpr, 3u64, 0x3000u32, 0x3100u32, 0x3200u32, 0x3300u32)
+    edf40k_t_put32(mut ls, 0x3168u32, 0x80000000u32)
+    assert edf40k_t_63d8(mut ls, mut gpr) == EDF40K_63D8_661C
+}

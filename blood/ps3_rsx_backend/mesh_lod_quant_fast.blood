@@ -1,0 +1,310 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX mesh LOD position quantization, dequantization and triangle
+// area / degeneracy analysis kernels.
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.f32`, `std.u32` and `std.u16` scalar operations. No architecture- or
+// vendor-specific intrinsics are used, so the same code runs on every CPU and
+// every GPU:
+//
+//   1. Batch quantization of tightly packed XYZ f32 positions to u16 UNORM
+//      within a caller-supplied AABB6 = [min_x, min_y, min_z, max_x, max_y,
+//      max_z]. Zero-extent axes map to 0u16; NaN coordinates map to 0u16.
+//   2. Batch dequantization of u16 positions back to f32 XYZ using the same
+//      AABB6 layout.
+//   3. Triangle area statistics (total/min/max) and degenerate-triangle count
+//      for a u16 triangle-list index buffer, with full index pre-validation.
+//
+// Every kernel validates all slice bounds and numeric parameters before any
+// output is written and returns -1 on invalid arguments / OOB / NaN
+// (leaving caller buffers untouched).
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Validate an AABB6 slice: length >= 6, every bound finite, and max >= min on
+// each axis.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn mlod_k_aabb_valid(aabb6: [f32]) -> bool {
+    if aabb6.len() < 6u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 6u64 {
+        if !std.f32.is_finite(aabb6[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    if !(aabb6[3] >= aabb6[0]) {
+        return false
+    }
+    if !(aabb6[4] >= aabb6[1]) {
+        return false
+    }
+    if !(aabb6[5] >= aabb6[2]) {
+        return false
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// Quantize one axis component into u16 UNORM.
+//
+// A zero-extent (<= 1e-12f32) axis always produces 0u16. NaN inputs also
+// produce 0u16. Otherwise the normalized value is clamped to [0, 1] and
+// rounded to nearest via floor(u * 65535 + 0.5).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn mlod_k_quant_axis(val: f32, min_v: f32, extent: f32) -> u16 {
+    if extent <= 1e-12f32 {
+        return 0u16
+    }
+    let u = if std.f32.is_nan(val) {
+        0.0f32
+    } else {
+        (val - min_v) / extent
+    }
+    let clamped = std.f32.clamp(u, 0.0f32, 1.0f32)
+    std.f32.to_u32_sat(std.f32.floor(clamped * 65535.0f32 + 0.5f32)).to_u16()
+}
+
+// ----------------------------------------------------------------------------
+// Dequantize one u16 UNORM axis component to f32.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn mlod_k_dequant_axis(q: u16, min_v: f32, extent: f32) -> f32 {
+    min_v + (q.to_f32() / 65535.0f32) * extent
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: quantize XYZ f32 positions to u16 UNORM within an AABB6.
+//
+// `aabb6 = [min_x, min_y, min_z, max_x, max_y, max_z]` must have length >= 6,
+// all finite entries, and max >= min on every axis.
+//
+// For each vertex and axis:
+//   extent = max - min
+//   if extent <= 1e-12f32: q = 0u16
+//   else: u = clamp((val - min) / extent, 0, 1) (NaN val -> 0.0)
+//         q = floor(u * 65535.0 + 0.5) as u16
+//
+// Returns `count` on success, or -1 on invalid AABB / OOB slice / count
+// overflow (out_q16 untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_quantize_pos_u16_batch(
+    pos_xyz: [f32],
+    aabb6: [f32],
+    mut out_q16: [u16],
+    count: u32,
+) -> i32 {
+    if !mlod_k_aabb_valid(aabb6) {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let needed = n * 3u64
+    if pos_xyz.len() < needed || out_q16.len() < needed {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let min_x = aabb6[0]
+    let min_y = aabb6[1]
+    let min_z = aabb6[2]
+    let ext_x = aabb6[3] - min_x
+    let ext_y = aabb6[4] - min_y
+    let ext_z = aabb6[5] - min_z
+
+    let v: u64 = 0u64
+    while v < n {
+        let base = v * 3u64
+        out_q16[base] = mlod_k_quant_axis(pos_xyz[base], min_x, ext_x)
+        out_q16[base + 1u64] = mlod_k_quant_axis(pos_xyz[base + 1u64], min_y, ext_y)
+        out_q16[base + 2u64] = mlod_k_quant_axis(pos_xyz[base + 2u64], min_z, ext_z)
+        v += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: dequantize u16 UNORM positions to XYZ f32 within an AABB6.
+//
+// For each vertex and axis:
+//   out = min + ((q as f32) / 65535.0) * (max - min)
+//
+// Returns `count` on success, or -1 on invalid AABB / OOB slice / count
+// overflow (out_xyz untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_dequantize_pos_u16_batch(
+    q16: [u16],
+    aabb6: [f32],
+    mut out_xyz: [f32],
+    count: u32,
+) -> i32 {
+    if !mlod_k_aabb_valid(aabb6) {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let needed = n * 3u64
+    if q16.len() < needed || out_xyz.len() < needed {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let min_x = aabb6[0]
+    let min_y = aabb6[1]
+    let min_z = aabb6[2]
+    let ext_x = aabb6[3] - min_x
+    let ext_y = aabb6[4] - min_y
+    let ext_z = aabb6[5] - min_z
+
+    let v: u64 = 0u64
+    while v < n {
+        let base = v * 3u64
+        out_xyz[base] = mlod_k_dequant_axis(q16[base], min_x, ext_x)
+        out_xyz[base + 1u64] = mlod_k_dequant_axis(q16[base + 1u64], min_y, ext_y)
+        out_xyz[base + 2u64] = mlod_k_dequant_axis(q16[base + 2u64], min_z, ext_z)
+        v += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: triangle area statistics and degenerate-triangle count.
+//
+// `pos_xyz` holds `vert_count` tightly packed XYZ f32 vertices; `indices`
+// holds `tri_count` triangles (3 u16 indices each). All indices are validated
+// against `vert_count` before any output is written.
+//
+// For each triangle (i0, i1, i2):
+//   area = 0.5 * |cross(p1 - p0, p2 - p0)|
+// NaN areas are treated as 0.0. Triangles with area <= min_area_eps count as
+// degenerate. `min_area_eps` must be finite and >= 0.
+//
+// Writes [total_area, min_area, max_area] to out_stats3 (all zeros when
+// tri_count == 0) and returns the degenerate count, or -1 on invalid
+// parameters / OOB slice / OOB index / count overflow (out_stats3 untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_tri_area_and_degen_u16(
+    pos_xyz: [f32],
+    vert_count: u32,
+    indices: [u16],
+    tri_count: u32,
+    min_area_eps: f32,
+    mut out_stats3: [f32],
+) -> i32 {
+    if !std.f32.is_finite(min_area_eps) || !(min_area_eps >= 0.0f32) {
+        return -1i32
+    }
+    let vn = vert_count.to_u64()
+    let tn = tri_count.to_u64()
+    if tn > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if pos_xyz.len() < vn * 3u64 {
+        return -1i32
+    }
+    let idx_needed = tn * 3u64
+    if indices.len() < idx_needed {
+        return -1i32
+    }
+    if out_stats3.len() < 3u64 {
+        return -1i32
+    }
+
+    // Pass 1: validate every index before any output is written.
+    let k: u64 = 0u64
+    while k < idx_needed {
+        if indices[k].to_u64() >= vn {
+            return -1i32
+        }
+        k += 1u64
+    }
+
+    if tn == 0u64 {
+        out_stats3[0] = 0.0f32
+        out_stats3[1] = 0.0f32
+        out_stats3[2] = 0.0f32
+        return 0i32
+    }
+
+    let total_area: f32 = 0.0f32
+    let min_area: f32 = std.f32.INFINITY
+    let max_area: f32 = 0.0f32
+    let degen: u64 = 0u64
+
+    let t: u64 = 0u64
+    while t < tn {
+        let ib = t * 3u64
+        let i0 = indices[ib].to_u64() * 3u64
+        let i1 = indices[ib + 1u64].to_u64() * 3u64
+        let i2 = indices[ib + 2u64].to_u64() * 3u64
+
+        let p0x = pos_xyz[i0]
+        let p0y = pos_xyz[i0 + 1u64]
+        let p0z = pos_xyz[i0 + 2u64]
+        let p1x = pos_xyz[i1]
+        let p1y = pos_xyz[i1 + 1u64]
+        let p1z = pos_xyz[i1 + 2u64]
+        let p2x = pos_xyz[i2]
+        let p2y = pos_xyz[i2 + 1u64]
+        let p2z = pos_xyz[i2 + 2u64]
+
+        let e1x = p1x - p0x
+        let e1y = p1y - p0y
+        let e1z = p1z - p0z
+        let e2x = p2x - p0x
+        let e2y = p2y - p0y
+        let e2z = p2z - p0z
+
+        let cx = e1y * e2z - e1z * e2y
+        let cy = e1z * e2x - e1x * e2z
+        let cz = e1x * e2y - e1y * e2x
+        let area_raw = 0.5f32 * std.f32.sqrt(cx * cx + cy * cy + cz * cz)
+        let area = if std.f32.is_nan(area_raw) { 0.0f32 } else { area_raw }
+
+        total_area += area
+        if area < min_area {
+            min_area = area
+        }
+        if area > max_area {
+            max_area = area
+        }
+        if area <= min_area_eps {
+            degen += 1u64
+        }
+        t += 1u64
+    }
+
+    out_stats3[0] = total_area
+    out_stats3[1] = min_area
+    out_stats3[2] = max_area
+    degen.to_i32()
+}

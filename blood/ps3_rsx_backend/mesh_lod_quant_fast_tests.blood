@@ -1,0 +1,561 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for mesh_lod_quant_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn mlod_t_nan() -> f32 {
+    std.f32.from_bits(0x7FC00000u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn mlod_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) {
+        return false
+    }
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn mlod_t_all_u16_eq(buf: [u16], expected: u16) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != expected {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn mlod_t_all_f32_eq(buf: [f32], expected: f32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != expected {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mlod_t_zero_alloc_quantize(
+    pos: [f32],
+    aabb: [f32],
+    mut out: [u16],
+    count: u32,
+) -> i32 {
+    native_rsx_quantize_pos_u16_batch(pos, aabb, mut out, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mlod_t_zero_alloc_dequantize(
+    q16: [u16],
+    aabb: [f32],
+    mut out: [f32],
+    count: u32,
+) -> i32 {
+    native_rsx_dequantize_pos_u16_batch(q16, aabb, mut out, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mlod_t_zero_alloc_tri_area(
+    pos: [f32],
+    vert_count: u32,
+    indices: [u16],
+    tri_count: u32,
+    eps: f32,
+    mut out_stats3: [f32],
+) -> i32 {
+    native_rsx_tri_area_and_degen_u16(
+        pos, vert_count, indices, tri_count, eps, mut out_stats3,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1 & 2: position quantization / dequantization
+// ----------------------------------------------------------------------------
+
+test "mesh_lod_quant quantize/dequantize round-trip, endpoints and flat axis" {
+    // AABB6: x in [-2, 6] (extent 8), y in [0, 4] (extent 4), z flat at 5.
+    let aabb: [f32; 6] = [-2.0f32, 0.0f32, 5.0f32, 6.0f32, 4.0f32, 5.0f32]
+    let pos: [f32; 21] = [
+        -2.0f32, 0.0f32, 5.0f32,       // v0: min corner -> (0, 0, 0)
+        6.0f32, 4.0f32, 5.0f32,        // v1: max corner -> (65535, 65535, 0)
+        2.0f32, 2.0f32, 999.0f32,      // v2: mid -> (32768, 32768, 0)
+        -100.0f32, -100.0f32, -100.0f32, // v3: below min -> (0, 0, 0)
+        100.0f32, 100.0f32, 100.0f32,  // v4: above max -> (65535, 65535, 0)
+        mlod_t_nan(), 1.0f32, 5.0f32,  // v5: NaN x -> (0, 16384, 0)
+        6.0f32, 4.0f32, 12345.0f32,    // v6: flat z -> (65535, 65535, 0)
+    ]
+    let q: [u16; 24] = [0xDEADu16; 24]
+    let rc = native_rsx_quantize_pos_u16_batch(pos, aabb, mut q, 7u32)
+    assert rc == 7i32
+
+    // Endpoints.
+    assert q[0] == 0u16
+    assert q[1] == 0u16
+    assert q[2] == 0u16
+    assert q[3] == 65535u16
+    assert q[4] == 65535u16
+    assert q[5] == 0u16
+    // Midpoint.
+    assert q[6] == 32768u16
+    assert q[7] == 32768u16
+    assert q[8] == 0u16
+    // Out-of-bounds clamping.
+    assert q[9] == 0u16
+    assert q[10] == 0u16
+    assert q[11] == 0u16
+    assert q[12] == 65535u16
+    assert q[13] == 65535u16
+    assert q[14] == 0u16
+    // NaN safety.
+    assert q[15] == 0u16
+    assert q[16] == 16384u16
+    assert q[17] == 0u16
+    // Zero-extent flat axis always quantizes to 0 regardless of value.
+    assert q[18] == 65535u16
+    assert q[19] == 65535u16
+    assert q[20] == 0u16
+    // Slots beyond count * 3 stay untouched.
+    assert q[21] == 0xDEADu16
+    assert q[22] == 0xDEADu16
+    assert q[23] == 0xDEADu16
+
+    // Dequantize back to f32.
+    let out: [f32; 24] = [-77.0f32; 24]
+    let rc2 = native_rsx_dequantize_pos_u16_batch(q, aabb, mut out, 7u32)
+    assert rc2 == 7i32
+
+    // Exact endpoints and flat axis.
+    assert out[0] == -2.0f32
+    assert out[1] == 0.0f32
+    assert out[2] == 5.0f32
+    assert out[3] == 6.0f32
+    assert out[4] == 4.0f32
+    assert out[5] == 5.0f32
+
+    // Round-trip tolerance: extent / 65535 per axis for clamped inputs.
+    let tol_x = 8.0f32 / 65535.0f32
+    let tol_y = 4.0f32 / 65535.0f32
+    let tol_z = 0.0f32
+    let slack = 1e-6f32
+
+    // v0..v6 expected clamped coordinates (NaN maps to min via u = 0).
+    let exp_x: [f32; 7] = [
+        -2.0f32, 6.0f32, 2.0f32, -2.0f32, 6.0f32, -2.0f32, 6.0f32,
+    ]
+    let exp_y: [f32; 7] = [
+        0.0f32, 4.0f32, 2.0f32, 0.0f32, 4.0f32, 1.0f32, 4.0f32,
+    ]
+    let v: u64 = 0u64
+    while v < 7u64 {
+        let b = v * 3u64
+        assert mlod_t_approx(out[b], exp_x[v], tol_x + slack)
+        assert mlod_t_approx(out[b + 1u64], exp_y[v], tol_y + slack)
+        assert mlod_t_approx(out[b + 2u64], 5.0f32, tol_z + slack)
+        v += 1u64
+    }
+
+    // Tail sentinels beyond count * 3 stay untouched.
+    assert out[21] == -77.0f32
+    assert out[22] == -77.0f32
+    assert out[23] == -77.0f32
+}
+
+test "mesh_lod_quant quantize/dequantize empty, invalid AABB, OOB and untouched" {
+    let pos: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let aabb: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 10.0f32, 10.0f32, 10.0f32]
+
+    // count == 0 returns 0 and writes nothing.
+    let q0: [u16; 3] = [0xBEEFu16; 3]
+    assert native_rsx_quantize_pos_u16_batch(pos, aabb, mut q0, 0u32) == 0i32
+    assert mlod_t_all_u16_eq(q0, 0xBEEFu16)
+
+    let f0: [f32; 3] = [12.5f32; 3]
+    assert native_rsx_dequantize_pos_u16_batch(q0, aabb, mut f0, 0u32) == 0i32
+    assert mlod_t_all_f32_eq(f0, 12.5f32)
+
+    // Invalid AABBs: max < min on each axis.
+    let q_guard: [u16; 3] = [0xCAFEu16; 3]
+    let f_guard: [f32; 3] = [99.0f32; 3]
+
+    let bad_x: [f32; 6] = [5.0f32, 0.0f32, 0.0f32, 4.0f32, 10.0f32, 10.0f32]
+    let bad_y: [f32; 6] = [0.0f32, 5.0f32, 0.0f32, 10.0f32, 4.0f32, 10.0f32]
+    let bad_z: [f32; 6] = [0.0f32, 0.0f32, 5.0f32, 10.0f32, 10.0f32, 4.0f32]
+    assert native_rsx_quantize_pos_u16_batch(pos, bad_x, mut q_guard, 1u32) == -1i32
+    assert native_rsx_quantize_pos_u16_batch(pos, bad_y, mut q_guard, 1u32) == -1i32
+    assert native_rsx_quantize_pos_u16_batch(pos, bad_z, mut q_guard, 1u32) == -1i32
+    assert native_rsx_dequantize_pos_u16_batch(q_guard, bad_x, mut f_guard, 1u32) == -1i32
+    assert native_rsx_dequantize_pos_u16_batch(q_guard, bad_y, mut f_guard, 1u32) == -1i32
+    assert native_rsx_dequantize_pos_u16_batch(q_guard, bad_z, mut f_guard, 1u32) == -1i32
+
+    // Invalid AABBs: NaN or infinite bounds.
+    let nan_min_x: [f32; 6] = [mlod_t_nan(), 0.0f32, 0.0f32, 10.0f32, 10.0f32, 10.0f32]
+    let nan_max_z: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 10.0f32, 10.0f32, mlod_t_nan()]
+    let inf_max_x: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, std.f32.INFINITY, 10.0f32, 10.0f32]
+    let neg_inf_min_y: [f32; 6] = [
+        0.0f32, std.f32.NEG_INFINITY, 0.0f32, 10.0f32, 10.0f32, 10.0f32,
+    ]
+    assert native_rsx_quantize_pos_u16_batch(pos, nan_min_x, mut q_guard, 1u32) == -1i32
+    assert native_rsx_quantize_pos_u16_batch(pos, nan_max_z, mut q_guard, 1u32) == -1i32
+    assert native_rsx_quantize_pos_u16_batch(pos, inf_max_x, mut q_guard, 1u32) == -1i32
+    assert native_rsx_quantize_pos_u16_batch(pos, neg_inf_min_y, mut q_guard, 1u32) == -1i32
+    assert native_rsx_dequantize_pos_u16_batch(q_guard, nan_min_x, mut f_guard, 1u32) == -1i32
+    assert native_rsx_dequantize_pos_u16_batch(q_guard, nan_max_z, mut f_guard, 1u32) == -1i32
+    assert native_rsx_dequantize_pos_u16_batch(q_guard, inf_max_x, mut f_guard, 1u32) == -1i32
+    assert native_rsx_dequantize_pos_u16_batch(q_guard, neg_inf_min_y, mut f_guard, 1u32) == -1i32
+
+    // Short AABB (< 6).
+    let short_aabb: [f32; 5] = [0.0f32, 0.0f32, 0.0f32, 10.0f32, 10.0f32]
+    assert native_rsx_quantize_pos_u16_batch(pos, short_aabb, mut q_guard, 1u32) == -1i32
+    assert native_rsx_dequantize_pos_u16_batch(q_guard, short_aabb, mut f_guard, 1u32) == -1i32
+
+    // count == 0 still validates the AABB.
+    assert native_rsx_quantize_pos_u16_batch(pos, bad_x, mut q_guard, 0u32) == -1i32
+    assert native_rsx_dequantize_pos_u16_batch(q_guard, bad_x, mut f_guard, 0u32) == -1i32
+
+    // OOB slices and count overflow.
+    let short_pos: [f32; 2] = [0.0f32, 0.0f32]
+    let short_q: [u16; 2] = [0x1234u16; 2]
+    let short_f: [f32; 2] = [-5.0f32; 2]
+    assert native_rsx_quantize_pos_u16_batch(short_pos, aabb, mut q_guard, 1u32) == -1i32
+    assert native_rsx_quantize_pos_u16_batch(pos, aabb, mut short_q, 1u32) == -1i32
+    assert native_rsx_quantize_pos_u16_batch(pos, aabb, mut q_guard, 2u32) == -1i32
+    assert native_rsx_quantize_pos_u16_batch(pos, aabb, mut q_guard, 0x80000000u32) == -1i32
+    assert native_rsx_dequantize_pos_u16_batch(short_q, aabb, mut f_guard, 1u32) == -1i32
+    assert native_rsx_dequantize_pos_u16_batch(q_guard, aabb, mut short_f, 1u32) == -1i32
+    assert native_rsx_dequantize_pos_u16_batch(q_guard, aabb, mut f_guard, 2u32) == -1i32
+    assert native_rsx_dequantize_pos_u16_batch(q_guard, aabb, mut f_guard, 0x80000000u32) == -1i32
+
+    // Every rejected call left outputs untouched.
+    assert mlod_t_all_u16_eq(q_guard, 0xCAFEu16)
+    assert mlod_t_all_f32_eq(f_guard, 99.0f32)
+    assert short_q[0] == 0x1234u16
+    assert short_q[1] == 0x1234u16
+    assert short_f[0] == -5.0f32
+    assert short_f[1] == -5.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: triangle area statistics and degenerate detection
+// ----------------------------------------------------------------------------
+
+test "mesh_lod_quant triangle area unit triangle, quad and mixed areas" {
+    // Unit right triangle: area = 0.5.
+    let tri_pos: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    let tri_idx: [u16; 3] = [0u16, 1u16, 2u16]
+    let stats: [f32; 4] = [9.0f32; 4]
+    let rc = native_rsx_tri_area_and_degen_u16(
+        tri_pos, 3u32, tri_idx, 1u32, 0.0f32, mut stats,
+    )
+    assert rc == 0i32
+    assert mlod_t_approx(stats[0], 0.5f32, 1e-6f32)
+    assert mlod_t_approx(stats[1], 0.5f32, 1e-6f32)
+    assert mlod_t_approx(stats[2], 0.5f32, 1e-6f32)
+    assert stats[3] == 9.0f32
+
+    // Unit quad: two triangles, total area = 1.0.
+    let quad_pos: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    let quad_idx: [u16; 6] = [0u16, 1u16, 2u16, 0u16, 2u16, 3u16]
+    let qstats: [f32; 3] = [9.0f32; 3]
+    let rc_quad = native_rsx_tri_area_and_degen_u16(
+        quad_pos, 4u32, quad_idx, 2u32, 0.0f32, mut qstats,
+    )
+    assert rc_quad == 0i32
+    assert mlod_t_approx(qstats[0], 1.0f32, 1e-6f32)
+    assert mlod_t_approx(qstats[1], 0.5f32, 1e-6f32)
+    assert mlod_t_approx(qstats[2], 0.5f32, 1e-6f32)
+
+    // Mixed areas: 0.5 and 1.0 -> total 1.5, min 0.5, max 1.0.
+    let mix_pos: [f32; 15] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        2.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+    ]
+    let mix_idx: [u16; 6] = [0u16, 1u16, 2u16, 0u16, 3u16, 2u16]
+    let mstats: [f32; 3] = [9.0f32; 3]
+    let rc_mix = native_rsx_tri_area_and_degen_u16(
+        mix_pos, 4u32, mix_idx, 2u32, 0.0f32, mut mstats,
+    )
+    assert rc_mix == 0i32
+    assert mlod_t_approx(mstats[0], 1.5f32, 1e-6f32)
+    assert mlod_t_approx(mstats[1], 0.5f32, 1e-6f32)
+    assert mlod_t_approx(mstats[2], 1.0f32, 1e-6f32)
+
+    // Triangle in the YZ plane (cross along X): area = 0.5.
+    let yz_pos: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+    ]
+    let yz_stats: [f32; 3] = [9.0f32; 3]
+    let rc_yz = native_rsx_tri_area_and_degen_u16(
+        yz_pos, 3u32, tri_idx, 1u32, 0.0f32, mut yz_stats,
+    )
+    assert rc_yz == 0i32
+    assert mlod_t_approx(yz_stats[0], 0.5f32, 1e-6f32)
+    assert mlod_t_approx(yz_stats[1], 0.5f32, 1e-6f32)
+    assert mlod_t_approx(yz_stats[2], 0.5f32, 1e-6f32)
+}
+
+test "mesh_lod_quant triangle degenerate detection, NaN and zero triangles" {
+    // Collinear vertices -> zero area, degenerate at eps == 0.
+    let col_pos: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        2.0f32, 0.0f32, 0.0f32,
+    ]
+    let idx3: [u16; 3] = [0u16, 1u16, 2u16]
+    let stats: [f32; 3] = [9.0f32; 3]
+    let rc = native_rsx_tri_area_and_degen_u16(
+        col_pos, 3u32, idx3, 1u32, 0.0f32, mut stats,
+    )
+    assert rc == 1i32
+    assert stats[0] == 0.0f32
+    assert stats[1] == 0.0f32
+    assert stats[2] == 0.0f32
+
+    // Repeated indices -> zero area, degenerate.
+    let tri_pos: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    let dup_idx: [u16; 3] = [0u16, 1u16, 1u16]
+    let dstats: [f32; 3] = [9.0f32; 3]
+    assert native_rsx_tri_area_and_degen_u16(
+        tri_pos, 3u32, dup_idx, 1u32, 0.0f32, mut dstats,
+    ) == 1i32
+    assert dstats[0] == 0.0f32
+    assert dstats[1] == 0.0f32
+    assert dstats[2] == 0.0f32
+
+    // NaN vertex coordinate -> area treated as 0.0.
+    let nan_pos: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        mlod_t_nan(), 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    let nstats: [f32; 3] = [9.0f32; 3]
+    assert native_rsx_tri_area_and_degen_u16(
+        nan_pos, 3u32, idx3, 1u32, 0.0f32, mut nstats,
+    ) == 1i32
+    assert nstats[0] == 0.0f32
+    assert nstats[1] == 0.0f32
+    assert nstats[2] == 0.0f32
+
+    // Mixed valid + degenerate triangle: total 0.5, min 0, max 0.5.
+    let mix_pos: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        2.0f32, 0.0f32, 0.0f32,
+    ]
+    let mix_idx: [u16; 6] = [0u16, 1u16, 2u16, 0u16, 1u16, 3u16]
+    let mstats: [f32; 3] = [9.0f32; 3]
+    let rc_mix = native_rsx_tri_area_and_degen_u16(
+        mix_pos, 4u32, mix_idx, 2u32, 0.0f32, mut mstats,
+    )
+    assert rc_mix == 1i32
+    assert mlod_t_approx(mstats[0], 0.5f32, 1e-6f32)
+    assert mstats[1] == 0.0f32
+    assert mlod_t_approx(mstats[2], 0.5f32, 1e-6f32)
+
+    // min_area_eps threshold is inclusive (area <= eps).
+    let estats_a: [f32; 3] = [9.0f32; 3]
+    assert native_rsx_tri_area_and_degen_u16(
+        tri_pos, 3u32, idx3, 1u32, 0.5f32, mut estats_a,
+    ) == 1i32
+    assert mlod_t_approx(estats_a[0], 0.5f32, 1e-6f32)
+
+    let estats_b: [f32; 3] = [9.0f32; 3]
+    assert native_rsx_tri_area_and_degen_u16(
+        tri_pos, 3u32, idx3, 1u32, 0.4999f32, mut estats_b,
+    ) == 0i32
+
+    // Small triangle area 0.125 threshold behavior.
+    let small_pos: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        0.25f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    let sstats_a: [f32; 3] = [9.0f32; 3]
+    assert native_rsx_tri_area_and_degen_u16(
+        small_pos, 3u32, idx3, 1u32, 0.1f32, mut sstats_a,
+    ) == 0i32
+    assert mlod_t_approx(sstats_a[0], 0.125f32, 1e-6f32)
+    let sstats_b: [f32; 3] = [9.0f32; 3]
+    assert native_rsx_tri_area_and_degen_u16(
+        small_pos, 3u32, idx3, 1u32, 0.125f32, mut sstats_b,
+    ) == 1i32
+
+    // tri_count == 0 writes all zeros and returns 0.
+    let zero_stats: [f32; 3] = [9.0f32; 3]
+    assert native_rsx_tri_area_and_degen_u16(
+        tri_pos, 3u32, idx3, 0u32, 0.0f32, mut zero_stats,
+    ) == 0i32
+    assert zero_stats[0] == 0.0f32
+    assert zero_stats[1] == 0.0f32
+    assert zero_stats[2] == 0.0f32
+
+    // Empty geometry with tri_count == 0 is valid.
+    let empty_pos: [f32; 0] = []
+    let empty_idx: [u16; 0] = []
+    let empty_stats: [f32; 3] = [9.0f32; 3]
+    assert native_rsx_tri_area_and_degen_u16(
+        empty_pos, 0u32, empty_idx, 0u32, 0.0f32, mut empty_stats,
+    ) == 0i32
+    assert empty_stats[0] == 0.0f32
+    assert empty_stats[1] == 0.0f32
+    assert empty_stats[2] == 0.0f32
+}
+
+test "mesh_lod_quant triangle rejects OOB indices and invalid params untouched" {
+    let tri_pos: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    let guard: [f32; 3] = [42.0f32, 43.0f32, 44.0f32]
+
+    // Index == vert_count in first / second / third slot.
+    let idx_oob0: [u16; 3] = [3u16, 1u16, 2u16]
+    let idx_oob1: [u16; 3] = [0u16, 3u16, 2u16]
+    let idx_oob2: [u16; 3] = [0u16, 1u16, 3u16]
+    let idx_ffff: [u16; 3] = [0u16, 0xFFFFu16, 2u16]
+    assert native_rsx_tri_area_and_degen_u16(
+        tri_pos, 3u32, idx_oob0, 1u32, 0.0f32, mut guard,
+    ) == -1i32
+    assert native_rsx_tri_area_and_degen_u16(
+        tri_pos, 3u32, idx_oob1, 1u32, 0.0f32, mut guard,
+    ) == -1i32
+    assert native_rsx_tri_area_and_degen_u16(
+        tri_pos, 3u32, idx_oob2, 1u32, 0.0f32, mut guard,
+    ) == -1i32
+    assert native_rsx_tri_area_and_degen_u16(
+        tri_pos, 3u32, idx_ffff, 1u32, 0.0f32, mut guard,
+    ) == -1i32
+
+    // OOB index only in the second triangle: whole call rejects, no stats.
+    let two_idx: [u16; 6] = [0u16, 1u16, 2u16, 0u16, 1u16, 9u16]
+    assert native_rsx_tri_area_and_degen_u16(
+        tri_pos, 3u32, two_idx, 2u32, 0.0f32, mut guard,
+    ) == -1i32
+
+    // vert_count == 0 with a triangle rejects index 0 as OOB.
+    let idx_zero: [u16; 3] = [0u16, 0u16, 0u16]
+    assert native_rsx_tri_area_and_degen_u16(
+        tri_pos, 0u32, idx_zero, 1u32, 0.0f32, mut guard,
+    ) == -1i32
+
+    // Invalid min_area_eps: negative, NaN, infinite.
+    let ok_idx: [u16; 3] = [0u16, 1u16, 2u16]
+    assert native_rsx_tri_area_and_degen_u16(
+        tri_pos, 3u32, ok_idx, 1u32, -0.0001f32, mut guard,
+    ) == -1i32
+    assert native_rsx_tri_area_and_degen_u16(
+        tri_pos, 3u32, ok_idx, 1u32, -1.0f32, mut guard,
+    ) == -1i32
+    assert native_rsx_tri_area_and_degen_u16(
+        tri_pos, 3u32, ok_idx, 1u32, mlod_t_nan(), mut guard,
+    ) == -1i32
+    assert native_rsx_tri_area_and_degen_u16(
+        tri_pos, 3u32, ok_idx, 1u32, std.f32.INFINITY, mut guard,
+    ) == -1i32
+
+    // OOB slices: short positions, short indices, short out_stats3.
+    let short_pos: [f32; 8] = [0.0f32; 8]
+    assert native_rsx_tri_area_and_degen_u16(
+        short_pos, 3u32, ok_idx, 1u32, 0.0f32, mut guard,
+    ) == -1i32
+
+    let short_idx: [u16; 2] = [0u16, 1u16]
+    assert native_rsx_tri_area_and_degen_u16(
+        tri_pos, 3u32, short_idx, 1u32, 0.0f32, mut guard,
+    ) == -1i32
+
+    let short_stats: [f32; 2] = [42.0f32, 43.0f32]
+    assert native_rsx_tri_area_and_degen_u16(
+        tri_pos, 3u32, ok_idx, 1u32, 0.0f32, mut short_stats,
+    ) == -1i32
+    assert short_stats[0] == 42.0f32
+    assert short_stats[1] == 43.0f32
+
+    // tri_count beyond i32 return range.
+    assert native_rsx_tri_area_and_degen_u16(
+        tri_pos, 3u32, ok_idx, 0x80000000u32, 0.0f32, mut guard,
+    ) == -1i32
+
+    // Every rejected call left the stats output untouched.
+    assert guard[0] == 42.0f32
+    assert guard[1] == 43.0f32
+    assert guard[2] == 44.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "mesh_lod_quant kernels run under @budget(max_heap_allocs: 0)" {
+    let aabb: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 2.0f32, 4.0f32, 6.0f32]
+    let pos: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        2.0f32, 4.0f32, 6.0f32,
+        1.0f32, 2.0f32, 3.0f32,
+    ]
+    let q: [u16; 9] = [0u16; 9]
+    assert mlod_t_zero_alloc_quantize(pos, aabb, mut q, 3u32) == 3i32
+    assert q[0] == 0u16
+    assert q[2] == 0u16
+    assert q[3] == 65535u16
+    assert q[4] == 65535u16
+    assert q[5] == 65535u16
+
+    let back: [f32; 9] = [0.0f32; 9]
+    assert mlod_t_zero_alloc_dequantize(q, aabb, mut back, 3u32) == 3i32
+    assert mlod_t_approx(back[0], 0.0f32, 1e-6f32)
+    assert mlod_t_approx(back[3], 2.0f32, 1e-6f32)
+    assert mlod_t_approx(back[4], 4.0f32, 1e-6f32)
+    assert mlod_t_approx(back[5], 6.0f32, 1e-6f32)
+    assert mlod_t_approx(back[6], 1.0f32, 2.0f32 / 65535.0f32 + 1e-6f32)
+
+    let tri_idx: [u16; 3] = [0u16, 2u16, 1u16]
+    let stats: [f32; 3] = [0.0f32; 3]
+    // Triangle (0,0,0), (1,2,3), (2,4,6) is collinear -> degenerate.
+    assert mlod_t_zero_alloc_tri_area(
+        pos, 3u32, tri_idx, 1u32, 0.0f32, mut stats,
+    ) == 1i32
+    assert stats[0] == 0.0f32
+
+    let unit_pos: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    let unit_idx: [u16; 3] = [0u16, 1u16, 2u16]
+    let ustats: [f32; 3] = [0.0f32; 3]
+    assert mlod_t_zero_alloc_tri_area(
+        unit_pos, 3u32, unit_idx, 1u32, 0.0f32, mut ustats,
+    ) == 0i32
+    assert mlod_t_approx(ustats[0], 0.5f32, 1e-6f32)
+}

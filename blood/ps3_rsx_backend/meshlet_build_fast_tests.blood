@@ -1,0 +1,598 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for meshlet_build_fast.blood
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn mlt_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mlt_t_make_strip_indices(mut idx: [u16], tri_count: u32) {
+    let t: u64 = 0u64
+    let n = tri_count.to_u64()
+    while t < n {
+        let b = t * 3u64
+        let v = t.to_u16()
+        idx[b] = v
+        idx[b + 1u64] = v + 1u16
+        idx[b + 2u64] = v + 2u16
+        t += 1u64
+    }
+}
+
+// Verify that every meshlet descriptor reconstructs the original global
+// triangle indices exactly, with contiguous tri_offset coverage and local
+// indices in [0, vert_count).
+@inline(always)
+@overflow(wrap)
+priv fn mlt_t_verify_reconstruction(
+    indices: [u16],
+    tri_count: u32,
+    meshlets4: [u32],
+    meshlet_count: i32,
+    unique_verts: [u16],
+    local_tris: [u8],
+) -> bool {
+    if meshlet_count < 0i32 {
+        return false
+    }
+    let expected_tri: u64 = 0u64
+    let m: u64 = 0u64
+    while m < meshlet_count.to_u64() {
+        let m4 = m * 4u64
+        let vo = meshlets4[m4].to_u64()
+        let vcount = meshlets4[m4 + 1u64].to_u64()
+        let to = meshlets4[m4 + 2u64].to_u64()
+        let tcount = meshlets4[m4 + 3u64].to_u64()
+        if to != expected_tri {
+            return false
+        }
+        if vcount == 0u64 || vcount > 64u64 || tcount == 0u64 {
+            return false
+        }
+        if vo + vcount > unique_verts.len() {
+            return false
+        }
+        let t: u64 = 0u64
+        while t < tcount {
+            let base = (to + t) * 3u64
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let li = local_tris[base + k].to_u64()
+                if li >= vcount {
+                    return false
+                }
+                let gv = unique_verts[vo + li]
+                if gv != indices[base + k] {
+                    return false
+                }
+                k += 1u64
+            }
+            t += 1u64
+        }
+        expected_tri += tcount
+        m += 1u64
+    }
+    expected_tri == tri_count.to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mlt_t_zero_alloc_build(
+    indices: [u16],
+    tri_count: u32,
+    max_verts: u32,
+    max_tris: u32,
+    mut out_meshlets4: [u32],
+    max_meshlets: u32,
+    mut out_unique_verts: [u16],
+    mut out_local_tris: [u8],
+) -> i32 {
+    native_rsx_build_meshlets_u16(
+        indices,
+        tri_count,
+        max_verts,
+        max_tris,
+        mut out_meshlets4,
+        max_meshlets,
+        mut out_unique_verts,
+        mut out_local_tris,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mlt_t_zero_alloc_bounds(
+    positions_xyz: [f32],
+    vertex_count: u32,
+    meshlets4: [u32],
+    meshlet_count: u32,
+    unique_verts: [u16],
+    local_tris: [u8],
+    mut out_bounds8: [f32],
+) -> i32 {
+    native_rsx_compute_meshlet_bounds(
+        positions_xyz,
+        vertex_count,
+        meshlets4,
+        meshlet_count,
+        unique_verts,
+        local_tris,
+        mut out_bounds8,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Builder: single triangle, shared-vertex quad, 200-triangle strip
+// ----------------------------------------------------------------------------
+
+test "meshlet_build single triangle" {
+    let idx: [u16; 3] = [10u16, 20u16, 30u16]
+    let meshlets: [u32; 4] = [0xDEADBEEFu32; 4]
+    let uniq: [u16; 3] = [0xFFFFu16; 3]
+    let ltris: [u8; 3] = [0xFFu8; 3]
+    let rc = native_rsx_build_meshlets_u16(
+        idx, 1u32, 3u32, 1u32, mut meshlets, 1u32, mut uniq, mut ltris,
+    )
+    assert rc == 1i32
+    assert meshlets[0] == 0u32
+    assert meshlets[1] == 3u32
+    assert meshlets[2] == 0u32
+    assert meshlets[3] == 1u32
+    assert uniq[0] == 10u16
+    assert uniq[1] == 20u16
+    assert uniq[2] == 30u16
+    assert ltris[0] == 0u8
+    assert ltris[1] == 1u8
+    assert ltris[2] == 2u8
+    assert mlt_t_verify_reconstruction(idx, 1u32, meshlets, rc, uniq, ltris)
+
+    // Bounds for the same single triangle.
+    let positions: [f32; 93] = [0.0f32; 93]
+    positions[60] = 1.0f32   // vertex 20 = (1, 0, 0)
+    positions[91] = 1.0f32   // vertex 30 = (0, 1, 0)
+    let bounds: [f32; 8] = [-9.0f32; 8]
+    let brc = native_rsx_compute_meshlet_bounds(
+        positions, 31u32, meshlets, 1u32, uniq, ltris, mut bounds,
+    )
+    assert brc == 1i32
+    assert mlt_t_approx(bounds[0], 0.5f32, 1.0e-5f32)
+    assert mlt_t_approx(bounds[1], 0.5f32, 1.0e-5f32)
+    assert mlt_t_approx(bounds[2], 0.0f32, 1.0e-5f32)
+    assert mlt_t_approx(bounds[3], std.f32.sqrt(0.5f32), 1.0e-5f32)
+    assert mlt_t_approx(bounds[4], 0.0f32, 1.0e-5f32)
+    assert mlt_t_approx(bounds[5], 0.0f32, 1.0e-5f32)
+    assert mlt_t_approx(bounds[6], 1.0f32, 1.0e-5f32)
+    assert mlt_t_approx(bounds[7], 0.0f32, 1.0e-5f32)
+
+    // Sphere encloses all three vertices.
+    let k: u64 = 0u64
+    while k < 3u64 {
+        let g = idx[k].to_u64() * 3u64
+        let dx = positions[g] - bounds[0]
+        let dy = positions[g + 1u64] - bounds[1]
+        let dz = positions[g + 2u64] - bounds[2]
+        let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        assert dist <= bounds[3] + 1.0e-4f32
+        k += 1u64
+    }
+}
+
+test "meshlet_build shared-vertex quad deduplicates 4 unique vertices" {
+    let idx: [u16; 6] = [
+        7u16, 9u16, 11u16,
+        11u16, 9u16, 13u16,
+    ]
+    let meshlets: [u32; 8] = [0xFFFFFFFFu32; 8]
+    let uniq: [u16; 4] = [0u16; 4]
+    let ltris: [u8; 6] = [0xFFu8; 6]
+    let rc = native_rsx_build_meshlets_u16(
+        idx, 2u32, 4u32, 4u32, mut meshlets, 2u32, mut uniq, mut ltris,
+    )
+    assert rc == 1i32
+    assert meshlets[0] == 0u32
+    assert meshlets[1] == 4u32
+    assert meshlets[2] == 0u32
+    assert meshlets[3] == 2u32
+    assert uniq[0] == 7u16
+    assert uniq[1] == 9u16
+    assert uniq[2] == 11u16
+    assert uniq[3] == 13u16
+    assert ltris[0] == 0u8 && ltris[1] == 1u8 && ltris[2] == 2u8
+    assert ltris[3] == 2u8 && ltris[4] == 1u8 && ltris[5] == 3u8
+    assert mlt_t_verify_reconstruction(idx, 2u32, meshlets, rc, uniq, ltris)
+    assert meshlets[4] == 0xFFFFFFFFu32
+}
+
+test "meshlet_build 200-triangle strip splits cleanly with exact reconstruction" {
+    let idx: [u16; 600] = [0u16; 600]
+    mlt_t_make_strip_indices(mut idx, 200u32)
+
+    // max_verts=8 caps each strip meshlet at 6 triangles (8 unique verts).
+    let meshlets: [u32; 800] = [0xFFFFFFFFu32; 800]
+    let uniq: [u16; 600] = [0xFFFFu16; 600]
+    let ltris: [u8; 600] = [0xFFu8; 600]
+    let rc = native_rsx_build_meshlets_u16(
+        idx, 200u32, 8u32, 6u32, mut meshlets, 200u32, mut uniq, mut ltris,
+    )
+    assert rc == 34i32
+    assert mlt_t_verify_reconstruction(idx, 200u32, meshlets, rc, uniq, ltris)
+    assert meshlets[0] == 0u32
+    assert meshlets[1] == 8u32
+    assert meshlets[2] == 0u32
+    assert meshlets[3] == 6u32
+    // 33 full meshlets (198 tris, 264 unique verts), then a 2-tri tail.
+    let last4 = 33u64 * 4u64
+    assert meshlets[last4] == 264u32
+    assert meshlets[last4 + 1u64] == 4u32
+    assert meshlets[last4 + 2u64] == 198u32
+    assert meshlets[last4 + 3u64] == 2u32
+    assert meshlets[34u64 * 4u64] == 0xFFFFFFFFu32
+
+    // max_tris=4 with plenty of vertex headroom yields 50 meshlets.
+    let meshlets2: [u32; 800] = [0xFFFFFFFFu32; 800]
+    let uniq2: [u16; 600] = [0xFFFFu16; 600]
+    let ltris2: [u8; 600] = [0xFFu8; 600]
+    let rc2 = native_rsx_build_meshlets_u16(
+        idx, 200u32, 64u32, 4u32, mut meshlets2, 200u32, mut uniq2, mut ltris2,
+    )
+    assert rc2 == 50i32
+    assert mlt_t_verify_reconstruction(idx, 200u32, meshlets2, rc2, uniq2, ltris2)
+    assert meshlets2[0] == 0u32
+    assert meshlets2[1] == 6u32
+    assert meshlets2[2] == 0u32
+    assert meshlets2[3] == 4u32
+}
+
+// ----------------------------------------------------------------------------
+// Bounds: bounding sphere + normal cone
+// ----------------------------------------------------------------------------
+
+test "meshlet_bounds planar meshlet has tight cullable normal cone" {
+    let positions: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32,
+        2.0f32, 0.0f32, 0.0f32,
+        2.0f32, 2.0f32, 0.0f32,
+        0.0f32, 2.0f32, 0.0f32,
+    ]
+    let idx: [u16; 6] = [0u16, 1u16, 2u16, 0u16, 2u16, 3u16]
+    let meshlets: [u32; 4] = [0u32; 4]
+    let uniq: [u16; 4] = [0u16; 4]
+    let ltris: [u8; 6] = [0u8; 6]
+    assert native_rsx_build_meshlets_u16(
+        idx, 2u32, 4u32, 2u32, mut meshlets, 1u32, mut uniq, mut ltris,
+    ) == 1i32
+    let bounds: [f32; 8] = [0.0f32; 8]
+    assert native_rsx_compute_meshlet_bounds(
+        positions, 4u32, meshlets, 1u32, uniq, ltris, mut bounds,
+    ) == 1i32
+    assert mlt_t_approx(bounds[0], 1.0f32, 1.0e-5f32)
+    assert mlt_t_approx(bounds[1], 1.0f32, 1.0e-5f32)
+    assert mlt_t_approx(bounds[2], 0.0f32, 1.0e-5f32)
+    assert mlt_t_approx(bounds[3], std.f32.sqrt(2.0f32), 1.0e-5f32)
+    assert mlt_t_approx(bounds[4], 0.0f32, 1.0e-5f32)
+    assert mlt_t_approx(bounds[5], 0.0f32, 1.0e-5f32)
+    assert mlt_t_approx(bounds[6], 1.0f32, 1.0e-5f32)
+    assert mlt_t_approx(bounds[7], 0.0f32, 1.0e-5f32)
+    assert bounds[7] >= -1.0e-4f32 && bounds[7] <= 1.0e-4f32
+}
+
+test "meshlet_bounds opposing faces meshlet is uncullable" {
+    let positions: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32,
+        2.0f32, 0.0f32, 0.0f32,
+        2.0f32, 2.0f32, 0.0f32,
+        0.0f32, 2.0f32, 0.0f32,
+    ]
+    // First triangle +Z, second triangle -Z.
+    let idx: [u16; 6] = [0u16, 1u16, 2u16, 0u16, 3u16, 2u16]
+    let meshlets: [u32; 4] = [0u32; 4]
+    let uniq: [u16; 4] = [0u16; 4]
+    let ltris: [u8; 6] = [0u8; 6]
+    assert native_rsx_build_meshlets_u16(
+        idx, 2u32, 4u32, 2u32, mut meshlets, 1u32, mut uniq, mut ltris,
+    ) == 1i32
+    let bounds: [f32; 8] = [0.0f32; 8]
+    assert native_rsx_compute_meshlet_bounds(
+        positions, 4u32, meshlets, 1u32, uniq, ltris, mut bounds,
+    ) == 1i32
+    assert bounds[7] == 1.0f32
+    assert bounds[4] == 0.0f32
+    assert bounds[5] == 0.0f32
+    assert bounds[6] == 0.0f32
+    assert mlt_t_approx(bounds[0], 1.0f32, 1.0e-5f32)
+    assert mlt_t_approx(bounds[1], 1.0f32, 1.0e-5f32)
+    assert mlt_t_approx(bounds[2], 0.0f32, 1.0e-5f32)
+    assert mlt_t_approx(bounds[3], std.f32.sqrt(2.0f32), 1.0e-5f32)
+}
+
+test "meshlet_bounds bounding sphere encloses every meshlet vertex" {
+    let positions: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32,
+        4.0f32, 0.0f32, 0.0f32,
+        0.0f32, 2.0f32, 0.0f32,
+        0.0f32, 0.0f32, 6.0f32,
+    ]
+    let idx: [u16; 12] = [
+        0u16, 1u16, 2u16,
+        0u16, 1u16, 3u16,
+        1u16, 2u16, 3u16,
+        0u16, 2u16, 3u16,
+    ]
+    let meshlets: [u32; 4] = [0u32; 4]
+    let uniq: [u16; 4] = [0u16; 4]
+    let ltris: [u8; 12] = [0u8; 12]
+    assert native_rsx_build_meshlets_u16(
+        idx, 4u32, 4u32, 4u32, mut meshlets, 1u32, mut uniq, mut ltris,
+    ) == 1i32
+    let bounds: [f32; 8] = [0.0f32; 8]
+    assert native_rsx_compute_meshlet_bounds(
+        positions, 4u32, meshlets, 1u32, uniq, ltris, mut bounds,
+    ) == 1i32
+    // AABB midpoint is (2, 1, 3); all four vertices sit at sqrt(14) from it.
+    assert mlt_t_approx(bounds[0], 2.0f32, 1.0e-5f32)
+    assert mlt_t_approx(bounds[1], 1.0f32, 1.0e-5f32)
+    assert mlt_t_approx(bounds[2], 3.0f32, 1.0e-5f32)
+    assert mlt_t_approx(bounds[3], std.f32.sqrt(14.0f32), 1.0e-4f32)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let off = i * 3u64
+        let dx = positions[off] - bounds[0]
+        let dy = positions[off + 1u64] - bounds[1]
+        let dz = positions[off + 2u64] - bounds[2]
+        let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        assert dist <= bounds[3] + 1.0e-4f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Capacity overflow (-2), OOB (-1) and untouched-output guarantees
+// ----------------------------------------------------------------------------
+
+test "meshlet_build capacity overflow returns -2 and leaves outputs untouched" {
+    let idx: [u16; 3] = [0u16, 1u16, 2u16]
+
+    // max_meshlets == 0 cannot hold the single meshlet.
+    let m0: [u32; 4] = [0xDEADBEEFu32; 4]
+    let u0: [u16; 3] = [0xFFFFu16; 3]
+    let l0: [u8; 3] = [0xEEu8; 3]
+    assert native_rsx_build_meshlets_u16(
+        idx, 1u32, 3u32, 1u32, mut m0, 0u32, mut u0, mut l0,
+    ) == -2i32
+    assert m0[0] == 0xDEADBEEFu32 && m0[3] == 0xDEADBEEFu32
+    assert u0[0] == 0xFFFFu16 && u0[2] == 0xFFFFu16
+    assert l0[0] == 0xEEu8 && l0[2] == 0xEEu8
+
+    // Unique-vertex capacity too small (needs 3, provides 2).
+    let m1: [u32; 4] = [0xDEADBEEFu32; 4]
+    let u1: [u16; 2] = [0xFFFFu16; 2]
+    let l1: [u8; 3] = [0xEEu8; 3]
+    assert native_rsx_build_meshlets_u16(
+        idx, 1u32, 3u32, 1u32, mut m1, 1u32, mut u1, mut l1,
+    ) == -2i32
+    assert m1[0] == 0xDEADBEEFu32 && m1[3] == 0xDEADBEEFu32
+    assert u1[0] == 0xFFFFu16 && u1[1] == 0xFFFFu16
+    assert l1[0] == 0xEEu8 && l1[2] == 0xEEu8
+
+    // Two disjoint triangles need two meshlets but max_meshlets == 1.
+    let idx2: [u16; 6] = [0u16, 1u16, 2u16, 3u16, 4u16, 5u16]
+    let m2: [u32; 4] = [0xDEADBEEFu32; 4]
+    let u2: [u16; 6] = [0xFFFFu16; 6]
+    let l2: [u8; 6] = [0xEEu8; 6]
+    assert native_rsx_build_meshlets_u16(
+        idx2, 2u32, 3u32, 1u32, mut m2, 1u32, mut u2, mut l2,
+    ) == -2i32
+    assert m2[0] == 0xDEADBEEFu32
+    assert u2[0] == 0xFFFFu16 && u2[5] == 0xFFFFu16
+    assert l2[0] == 0xEEu8 && l2[5] == 0xEEu8
+}
+
+test "meshlet_build rejects invalid parameters and OOB slices with -1" {
+    let idx: [u16; 6] = [0u16, 1u16, 2u16, 3u16, 4u16, 5u16]
+    let meshlets: [u32; 8] = [0xDEADBEEFu32; 8]
+    let uniq: [u16; 8] = [0xFFFFu16; 8]
+    let ltris: [u8; 6] = [0xEEu8; 6]
+
+    // max_verts must be in [3, 64].
+    assert native_rsx_build_meshlets_u16(
+        idx, 1u32, 2u32, 1u32, mut meshlets, 2u32, mut uniq, mut ltris,
+    ) == -1i32
+    assert native_rsx_build_meshlets_u16(
+        idx, 1u32, 65u32, 1u32, mut meshlets, 2u32, mut uniq, mut ltris,
+    ) == -1i32
+    // max_tris must be in [1, 126].
+    assert native_rsx_build_meshlets_u16(
+        idx, 1u32, 3u32, 0u32, mut meshlets, 2u32, mut uniq, mut ltris,
+    ) == -1i32
+    assert native_rsx_build_meshlets_u16(
+        idx, 1u32, 3u32, 127u32, mut meshlets, 2u32, mut uniq, mut ltris,
+    ) == -1i32
+    // Index buffer too short for tri_count * 3.
+    assert native_rsx_build_meshlets_u16(
+        idx, 3u32, 3u32, 1u32, mut meshlets, 2u32, mut uniq, mut ltris,
+    ) == -1i32
+    // out_meshlets4 too short for max_meshlets * 4 (8 < 12).
+    assert native_rsx_build_meshlets_u16(
+        idx, 1u32, 3u32, 1u32, mut meshlets, 3u32, mut uniq, mut ltris,
+    ) == -1i32
+    // out_local_tris too short for tri_count * 3 (5 < 6).
+    let ltris_short: [u8; 5] = [0xEEu8; 5]
+    assert native_rsx_build_meshlets_u16(
+        idx, 2u32, 3u32, 1u32, mut meshlets, 2u32, mut uniq, mut ltris_short,
+    ) == -1i32
+    // tri_count above non-negative i32 return range.
+    assert native_rsx_build_meshlets_u16(
+        idx, 0x80000000u32, 3u32, 1u32, mut meshlets, 2u32, mut uniq, mut ltris,
+    ) == -1i32
+
+    // Every rejected call left all outputs untouched.
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert meshlets[i] == 0xDEADBEEFu32
+        assert uniq[i] == 0xFFFFu16
+        i += 1u64
+    }
+    i = 0u64
+    while i < 6u64 {
+        assert ltris[i] == 0xEEu8
+        i += 1u64
+    }
+    i = 0u64
+    while i < 5u64 {
+        assert ltris_short[i] == 0xEEu8
+        i += 1u64
+    }
+}
+
+test "meshlet_bounds rejects invalid metadata and OOB without writes" {
+    let positions: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+    ]
+    let meshlets: [u32; 4] = [0u32, 3u32, 0u32, 1u32]
+    let uniq: [u16; 3] = [0u16, 1u16, 2u16]
+    let ltris: [u8; 3] = [0u8, 1u8, 2u8]
+    let out: [f32; 8] = [-77.0f32; 8]
+
+    // meshlet_count above non-negative i32 return range.
+    assert native_rsx_compute_meshlet_bounds(
+        positions, 4u32, meshlets, 0x80000000u32, uniq, ltris, mut out,
+    ) == -1i32
+    // positions_xyz too short for vertex_count * 3.
+    let positions_short: [f32; 11] = [0.0f32; 11]
+    assert native_rsx_compute_meshlet_bounds(
+        positions_short, 4u32, meshlets, 1u32, uniq, ltris, mut out,
+    ) == -1i32
+    assert native_rsx_compute_meshlet_bounds(
+        positions, 5u32, meshlets, 1u32, uniq, ltris, mut out,
+    ) == -1i32
+    // meshlets4 too short for meshlet_count * 4.
+    let meshlets_short: [u32; 3] = [0u32, 3u32, 0u32]
+    assert native_rsx_compute_meshlet_bounds(
+        positions, 4u32, meshlets_short, 1u32, uniq, ltris, mut out,
+    ) == -1i32
+    // out_bounds8 too short for meshlet_count * 8.
+    let out_short: [f32; 7] = [-77.0f32; 7]
+    assert native_rsx_compute_meshlet_bounds(
+        positions, 4u32, meshlets, 1u32, uniq, ltris, mut out_short,
+    ) == -1i32
+    // unique_verts too short for vert_offset + vert_count.
+    let uniq_short: [u16; 2] = [0u16, 1u16]
+    assert native_rsx_compute_meshlet_bounds(
+        positions, 4u32, meshlets, 1u32, uniq_short, ltris, mut out,
+    ) == -1i32
+    // local_tris too short for tri_offset * 3 + tri_count * 3.
+    let ltris_short: [u8; 2] = [0u8, 1u8]
+    assert native_rsx_compute_meshlet_bounds(
+        positions, 4u32, meshlets, 1u32, uniq, ltris_short, mut out,
+    ) == -1i32
+    // Local triangle index >= vert_count.
+    let bad_local: [u8; 3] = [0u8, 1u8, 3u8]
+    assert native_rsx_compute_meshlet_bounds(
+        positions, 4u32, meshlets, 1u32, uniq, bad_local, mut out,
+    ) == -1i32
+    // Global vertex index >= vertex_count.
+    let bad_uniq: [u16; 3] = [0u16, 1u16, 4u16]
+    assert native_rsx_compute_meshlet_bounds(
+        positions, 4u32, meshlets, 1u32, bad_uniq, ltris, mut out,
+    ) == -1i32
+    // Zero vert_count / zero tri_count descriptors are invalid.
+    let zero_vc: [u32; 4] = [0u32, 0u32, 0u32, 1u32]
+    assert native_rsx_compute_meshlet_bounds(
+        positions, 4u32, zero_vc, 1u32, uniq, ltris, mut out,
+    ) == -1i32
+    let zero_tc: [u32; 4] = [0u32, 3u32, 0u32, 0u32]
+    assert native_rsx_compute_meshlet_bounds(
+        positions, 4u32, zero_tc, 1u32, uniq, ltris, mut out,
+    ) == -1i32
+
+    // All rejected calls left out untouched.
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert out[i] == -77.0f32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 7u64 {
+        assert out_short[i] == -77.0f32
+        i += 1u64
+    }
+
+    // Two meshlets: first is valid, second points past unique_verts. Upfront
+    // validation must reject the call before writing even meshlet 0's bounds.
+    let meshlets_two: [u32; 8] = [
+        0u32, 3u32, 0u32, 1u32,
+        3u32, 3u32, 3u32, 1u32,
+    ]
+    let out_two: [f32; 16] = [-77.0f32; 16]
+    assert native_rsx_compute_meshlet_bounds(
+        positions, 4u32, meshlets_two, 2u32, uniq, ltris, mut out_two,
+    ) == -1i32
+    i = 0u64
+    while i < 16u64 {
+        assert out_two[i] == -77.0f32
+        i += 1u64
+    }
+
+    // meshlet_count == 0 succeeds without writing anything.
+    let empty_out: [f32; 1] = [-77.0f32; 1]
+    assert native_rsx_compute_meshlet_bounds(
+        positions, 4u32, meshlets, 0u32, uniq, ltris, mut empty_out,
+    ) == 0i32
+    assert empty_out[0] == -77.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "meshlet_build kernels run under @budget(max_heap_allocs: 0)" {
+    // Shared-vertex quad: build then compute bounds under zero heap allocs.
+    let positions: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32,
+        2.0f32, 0.0f32, 0.0f32,
+        2.0f32, 2.0f32, 0.0f32,
+        0.0f32, 2.0f32, 0.0f32,
+    ]
+    let idx: [u16; 6] = [0u16, 1u16, 2u16, 0u16, 2u16, 3u16]
+    let meshlets: [u32; 4] = [0u32; 4]
+    let uniq: [u16; 4] = [0u16; 4]
+    let ltris: [u8; 6] = [0u8; 6]
+    assert mlt_t_zero_alloc_build(
+        idx, 2u32, 4u32, 2u32, mut meshlets, 1u32, mut uniq, mut ltris,
+    ) == 1i32
+    assert meshlets[1] == 4u32
+    let bounds: [f32; 8] = [0.0f32; 8]
+    assert mlt_t_zero_alloc_bounds(
+        positions, 4u32, meshlets, 1u32, uniq, ltris, mut bounds,
+    ) == 1i32
+    assert mlt_t_approx(bounds[3], std.f32.sqrt(2.0f32), 1.0e-5f32)
+    assert mlt_t_approx(bounds[6], 1.0f32, 1.0e-5f32)
+    assert mlt_t_approx(bounds[7], 0.0f32, 1.0e-5f32)
+
+    // 20-triangle strip exercising multiple meshlet flushes under budget.
+    let strip_idx: [u16; 60] = [0u16; 60]
+    mlt_t_make_strip_indices(mut strip_idx, 20u32)
+    let strip_meshlets: [u32; 80] = [0u32; 80]
+    let strip_uniq: [u16; 60] = [0u16; 60]
+    let strip_ltris: [u8; 60] = [0u8; 60]
+    assert mlt_t_zero_alloc_build(
+        strip_idx,
+        20u32,
+        8u32,
+        6u32,
+        mut strip_meshlets,
+        20u32,
+        mut strip_uniq,
+        mut strip_ltris,
+    ) == 4i32
+    assert mlt_t_verify_reconstruction(
+        strip_idx, 20u32, strip_meshlets, 4i32, strip_uniq, strip_ltris,
+    )
+}

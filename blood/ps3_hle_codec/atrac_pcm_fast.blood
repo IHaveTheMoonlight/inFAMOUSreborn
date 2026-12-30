@@ -1,0 +1,191 @@
+namespace ps3_hle_codec
+
+// ============================================================================
+// Portable Audio Codec DSP Kernels (ATRAC3/ATRAC3+/MP3 Synthesis & PSX VAG)
+//
+// 100% hardware-agnostic: portable std.simd.f32x4 vector operations only, no
+// x86 / AVX2 / NEON intrinsics. Every kernel validates all slice bounds before
+// touching memory, returns -1i32 on OOB and the processed element/frame count
+// on success, and performs zero heap allocations (@budget(max_heap_allocs: 0),
+// @overflow(wrap)).
+// ============================================================================
+
+// Standard PlayStation VAG/ADPCM predictor coefficients (numerator over 64).
+priv const CODEC_VAG_FILTER_F0: [i32; 5] = [0i32, 60i32, 115i32, 98i32, 122i32]
+priv const CODEC_VAG_FILTER_F1: [i32; 5] = [0i32, 0i32, -52i32, -55i32, -60i32]
+
+@inline
+@overflow(wrap)
+priv fn codec_vag_hist_to_i32(h: f32) -> i32 {
+    if !std.f32.is_finite(h) {
+        return 0i32
+    }
+    let scaled = std.f32.round_ties_even(h * 32768.0f32)
+    if scaled >= 32767.0f32 {
+        32767i32
+    } else if scaled <= -32768.0f32 {
+        -32768i32
+    } else {
+        scaled.to_i32()
+    }
+}
+
+/// Portable f32x4 MDCT/IMDCT windowing + overlap-add used by ATRAC3/ATRAC3+/
+/// MP3 frame synthesis: out[i] = cur[i] * win[i] + prev[i].
+/// Returns the processed sample count, or -1i32 if any slice is too short.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_codec_imdct_overlap_add_f32x4(
+    cur: [f32],
+    prev: [f32],
+    win: [f32],
+    mut out: [f32],
+    count: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if cur.len() < n || prev.len() < n || win.len() < n || out.len() < n {
+        return -1i32
+    }
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let vcur = std.simd.f32x4.load_slice(cur, i)
+        let vwin = std.simd.f32x4.load_slice(win, i)
+        let vprev = std.simd.f32x4.load_slice(prev, i)
+        let mixed = std.simd.f32x4.fma(vcur, vwin, vprev)
+        std.simd.f32x4.store_slice(mixed, mut out, i)
+        i = i + 4u64
+    }
+    while i < n {
+        out[i] = std.f32.fma(cur[i], win[i], prev[i])
+        i = i + 1u64
+    }
+    count.to_i32()
+}
+
+/// Decodes one 16-byte PlayStation VAG/ADPCM block into 28 normalized f32
+/// samples in [-1.0, 1.0]. Header nibble bits 0..3 select the shift, bits 4..7
+/// select one of the 5 standard PSX/PS3 VAG filters (invalid modes fall back
+/// to filter 0). hist[0] is the most recent decoded sample and hist[1] the
+/// previous one; both are updated in place in normalized sample units.
+/// Returns 28 on success, or -1i32 if any slice is too short.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_codec_vag_decode_block(
+    block16: [u8],
+    mut hist: [f32],
+    mut out28: [f32],
+) -> i32 {
+    if block16.len() < 16u64 || hist.len() < 2u64 || out28.len() < 28u64 {
+        return -1i32
+    }
+
+    let header = block16[0]
+    let shift = (header & 0x0Fu8).to_i32()
+    let raw_filter = (header >> 4u8) & 0x0Fu8
+    let filter = if raw_filter <= 4u8 { raw_filter.to_u64() } else { 0u64 }
+    let f0 = CODEC_VAG_FILTER_F0[filter]
+    let f1 = CODEC_VAG_FILTER_F1[filter]
+
+    // Reconstruct the exact integer sample history from normalized f32 state.
+    // s16 values are exact in f32 after /32768.0 and *32768.0 (power of two).
+    let h1 = codec_vag_hist_to_i32(hist[0])
+    let h2 = codec_vag_hist_to_i32(hist[1])
+
+    for i in 0u64..28u64 {
+        let byte = block16[2u64 + (i >> 1u64)]
+        let nibble = if (i & 1u64) == 0u64 {
+            ((byte >> 4u8) & 0x0Fu8).to_i32()
+        } else {
+            (byte & 0x0Fu8).to_i32()
+        }
+        let signed_nibble = if nibble >= 8i32 { nibble - 16i32 } else { nibble }
+        let predicted = (h1 * f0 + h2 * f1 + 32i32) >> 6i32
+        let raw_sample = (signed_nibble << shift) + predicted
+        let sample = if raw_sample > 32767i32 {
+            32767i32
+        } else if raw_sample < -32768i32 {
+            -32768i32
+        } else {
+            raw_sample
+        }
+        h2 = h1
+        h1 = sample
+        out28[i] = sample.to_f32() / 32768.0f32
+    }
+
+    hist[0] = h1.to_f32() / 32768.0f32
+    hist[1] = h2.to_f32() / 32768.0f32
+    28i32
+}
+
+/// Portable f32x4 planar-to-interleaved stereo pack:
+/// dst_interleaved[2*i] = left[i], dst_interleaved[2*i+1] = right[i].
+/// Returns the processed frame count, or -1i32 if any slice is too short.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_codec_interleave_stereo_f32x4(
+    left: [f32],
+    right: [f32],
+    mut dst_interleaved: [f32],
+    frames: u32,
+) -> i32 {
+    let n = frames.to_u64()
+    let total = n * 2u64
+    if left.len() < n || right.len() < n || dst_interleaved.len() < total {
+        return -1i32
+    }
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let l = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(left, i))
+        let r = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(right, i))
+        let lo = std.simd.f32x4.from_array([l[0], r[0], l[1], r[1]])
+        let hi = std.simd.f32x4.from_array([l[2], r[2], l[3], r[3]])
+        let out_off = i * 2u64
+        std.simd.f32x4.store_slice(lo, mut dst_interleaved, out_off)
+        std.simd.f32x4.store_slice(hi, mut dst_interleaved, out_off + 4u64)
+        i = i + 4u64
+    }
+    while i < n {
+        dst_interleaved[i * 2u64] = left[i]
+        dst_interleaved[i * 2u64 + 1u64] = right[i]
+        i = i + 1u64
+    }
+    frames.to_i32()
+}
+
+/// Portable f32x4 interleaved-to-planar stereo unpack:
+/// left[i] = src_interleaved[2*i], right[i] = src_interleaved[2*i+1].
+/// Returns the processed frame count, or -1i32 if any slice is too short.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_codec_deinterleave_stereo_f32x4(
+    src_interleaved: [f32],
+    mut left: [f32],
+    mut right: [f32],
+    frames: u32,
+) -> i32 {
+    let n = frames.to_u64()
+    let total = n * 2u64
+    if src_interleaved.len() < total || left.len() < n || right.len() < n {
+        return -1i32
+    }
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let s0 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(src_interleaved, i * 2u64))
+        let s1 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(src_interleaved, i * 2u64 + 4u64))
+        let l = std.simd.f32x4.from_array([s0[0], s0[2], s1[0], s1[2]])
+        let r = std.simd.f32x4.from_array([s0[1], s0[3], s1[1], s1[3]])
+        std.simd.f32x4.store_slice(l, mut left, i)
+        std.simd.f32x4.store_slice(r, mut right, i)
+        i = i + 4u64
+    }
+    while i < n {
+        left[i] = src_interleaved[i * 2u64]
+        right[i] = src_interleaved[i * 2u64 + 1u64]
+        i = i + 1u64
+    }
+    frames.to_i32()
+}

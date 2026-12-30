@@ -1,0 +1,321 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX ASC-CDL color grade, 2D vignette & film-grain kernels
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.f32` and `std.u32` operations. No architecture- or vendor-specific
+// intrinsics are used, so the same kernels run on every CPU and GPU backend:
+//   1. ASC-CDL grade batch (slope / offset / power + BT.709 saturation)
+//   2. 2D RGB32F vignette with smoothstep falloff
+//   3. Deterministic SplitMix32 triangular film grain
+//
+// Every public kernel validates all slice lengths and scalar parameters up
+// front; rejected calls return -1i32 and leave outputs untouched. NaN input
+// channels are sanitized to 0.0 so no NaN leaks into any destination.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Sanitize a channel: NaN maps to 0.0, every other value passes through.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn cdl_k_sanitize(v: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        0.0f32
+    } else {
+        v
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Clamp a channel from below at 0.0; NaN also maps to 0.0.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn cdl_k_clamp_nonneg(v: f32) -> f32 {
+    if v > 0.0f32 {
+        v
+    } else {
+        0.0f32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Clamp to the inclusive [0.0, 1.0] range; NaN maps to 0.0.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn cdl_k_clamp01(v: f32) -> f32 {
+    if !(v > 0.0f32) {
+        0.0f32
+    } else if v >= 1.0f32 {
+        1.0f32
+    } else {
+        v
+    }
+}
+
+// ----------------------------------------------------------------------------
+// SplitMix32 / Wang-style 32-bit integer avalanche mixer.
+//
+// Every operation wraps modulo 2^32 (the caller is annotated @overflow(wrap)).
+// The finalizer produces a well-distributed u32 from adjacent inputs.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn cdl_k_mix32(x: u32) -> u32 {
+    let z0 = x + 0x9E3779B9u32
+    let z1 = (z0 ^ (z0 >> 16u32)) * 0x85EBCA6Bu32
+    let z2 = (z1 ^ (z1 >> 13u32)) * 0xC2B2AE35u32
+    z2 ^ (z2 >> 16u32)
+}
+
+// ----------------------------------------------------------------------------
+// Map a u32 hash to a uniform f32 in [0.0, 1.0).
+//
+// The top 24 bits are used so the conversion is exact in f32 and can never
+// round up to 1.0 (max value is (2^24 - 1) / 2^24).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn cdl_k_unit_f32(h: u32) -> f32 {
+    let top = (h >> 8u32).to_f32()
+    top * (1.0f32 / 16777216.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: ASC-CDL grade batch.
+//
+// For each pixel i in 0..count, reading RGB at i*3 and sanitizing NaN input
+// channels to 0.0:
+//   v_c  = max(src_c * slope3[c] + offset3[c], 0.0)
+//   g_c  = pow(v_c, power3[c])
+//   lum  = 0.2126*gr + 0.7152*gg + 0.0722*gb
+//   out_c = max(lum + saturation * (g_c - lum), 0.0)
+//
+// Validates slope3/offset3/power3 lengths >= 3, all 9 grade parameters plus
+// saturation finite, power3[c] > 0.0, saturation >= 0.0, count within the
+// non-negative i32 range, and both RGB slices at least count * 3 floats.
+// Returns count on success, or -1 with destination untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_asc_cdl_grade_batch(
+    src_rgb: [f32],
+    mut dst_rgb: [f32],
+    count: u32,
+    slope3: [f32],
+    offset3: [f32],
+    power3: [f32],
+    saturation: f32,
+) -> i32 {
+    if slope3.len() < 3u64 || offset3.len() < 3u64 || power3.len() < 3u64 {
+        return -1i32
+    }
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(saturation) || saturation < 0.0f32 {
+        return -1i32
+    }
+
+    let s0 = slope3[0]
+    let s1 = slope3[1]
+    let s2 = slope3[2]
+    let o0 = offset3[0]
+    let o1 = offset3[1]
+    let o2 = offset3[2]
+    let p0 = power3[0]
+    let p1 = power3[1]
+    let p2 = power3[2]
+    if !std.f32.is_finite(s0) || !std.f32.is_finite(s1) || !std.f32.is_finite(s2) {
+        return -1i32
+    }
+    if !std.f32.is_finite(o0) || !std.f32.is_finite(o1) || !std.f32.is_finite(o2) {
+        return -1i32
+    }
+    if !std.f32.is_finite(p0) || !std.f32.is_finite(p1) || !std.f32.is_finite(p2) {
+        return -1i32
+    }
+    if !(p0 > 0.0f32) || !(p1 > 0.0f32) || !(p2 > 0.0f32) {
+        return -1i32
+    }
+
+    let n = count.to_u64()
+    let need = n * 3u64
+    if src_rgb.len() < need || dst_rgb.len() < need {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 3u64
+        let sr = cdl_k_sanitize(src_rgb[base])
+        let sg = cdl_k_sanitize(src_rgb[base + 1u64])
+        let sb = cdl_k_sanitize(src_rgb[base + 2u64])
+
+        let vr = cdl_k_clamp_nonneg(sr * s0 + o0)
+        let vg = cdl_k_clamp_nonneg(sg * s1 + o1)
+        let vb = cdl_k_clamp_nonneg(sb * s2 + o2)
+        let gr = std.f32.pow(vr, p0)
+        let gg = std.f32.pow(vg, p1)
+        let gb = std.f32.pow(vb, p2)
+
+        let lum = 0.2126f32 * gr + 0.7152f32 * gg + 0.0722f32 * gb
+        let or_ = cdl_k_clamp_nonneg(lum + saturation * (gr - lum))
+        let og = cdl_k_clamp_nonneg(lum + saturation * (gg - lum))
+        let ob = cdl_k_clamp_nonneg(lum + saturation * (gb - lum))
+
+        dst_rgb[base] = or_
+        dst_rgb[base + 1u64] = og
+        dst_rgb[base + 2u64] = ob
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 2D RGB32F vignette.
+//
+// For each pixel (x, y) of a w x h RGB32F image:
+//   nx = ((x + 0.5) / w) * 2 - 1
+//   ny = ((y + 0.5) / h) * 2 - 1
+//   r  = sqrt(nx*nx + ny*ny)
+//   t  = clamp((r - inner_r) / (outer_r - inner_r), 0.0, 1.0)
+//   s  = t*t*(3.0 - 2.0*t)
+//   atten = 1.0 - strength * s
+//   rgb_c *= atten
+// NaN channels (including NaN produced by 0 * Inf) become 0.0.
+//
+// Validates w >= 1, h >= 1, w * h within the non-negative i32 range,
+// rgb.len() >= w * h * 3, all scalars finite, inner_r >= 0.0,
+// outer_r > inner_r and strength in [0.0, 1.0]. Returns w * h on success, or
+// -1 with rgb untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_vignette_apply_2d_rgb32f(
+    mut rgb: [f32],
+    w: u32,
+    h: u32,
+    inner_r: f32,
+    outer_r: f32,
+    strength: f32,
+) -> i32 {
+    if w < 1u32 || h < 1u32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(inner_r) || !std.f32.is_finite(outer_r) ||
+        !std.f32.is_finite(strength) {
+        return -1i32
+    }
+    if inner_r < 0.0f32 || !(outer_r > inner_r) {
+        return -1i32
+    }
+    if strength < 0.0f32 || strength > 1.0f32 {
+        return -1i32
+    }
+
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let pixels = w64 * h64
+    if pixels > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let need = pixels * 3u64
+    if rgb.len() < need {
+        return -1i32
+    }
+
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let range = outer_r - inner_r
+    let y: u32 = 0u32
+    while y < h {
+        let ny = ((y.to_f32() + 0.5f32) / hf) * 2.0f32 - 1.0f32
+        let row = y.to_u64() * w64
+        let x: u32 = 0u32
+        while x < w {
+            let nx = ((x.to_f32() + 0.5f32) / wf) * 2.0f32 - 1.0f32
+            let r = std.f32.sqrt(nx * nx + ny * ny)
+            let t = cdl_k_clamp01((r - inner_r) / range)
+            let s = t * t * (3.0f32 - 2.0f32 * t)
+            let atten = 1.0f32 - strength * s
+            let off = (row + x.to_u64()) * 3u64
+            rgb[off] = cdl_k_sanitize(rgb[off] * atten)
+            rgb[off + 1u64] = cdl_k_sanitize(rgb[off + 1u64] * atten)
+            rgb[off + 2u64] = cdl_k_sanitize(rgb[off + 2u64] * atten)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    pixels.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: deterministic film grain over RGB32F.
+//
+// For each pixel (x, y) two SplitMix32 hashes of (x, y, frame_seed) give
+// uniform u1, u2 in [0.0, 1.0); the zero-mean triangular noise is
+// tri = u1 - u2 in (-1.0, 1.0). Each channel receives:
+//   out_c = max(rgb_c + tri * amount, 0.0)
+// NaN channels map to 0.0 (clamped with the same non-negative rule).
+//
+// Validates w >= 1, h >= 1, w * h within the non-negative i32 range,
+// rgb.len() >= w * h * 3, and amount finite in [0.0, 1.0]. Returns w * h on
+// success, or -1 with rgb untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_film_grain_apply_rgb32f(
+    mut rgb: [f32],
+    w: u32,
+    h: u32,
+    frame_seed: u32,
+    amount: f32,
+) -> i32 {
+    if w < 1u32 || h < 1u32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(amount) || amount < 0.0f32 || amount > 1.0f32 {
+        return -1i32
+    }
+
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let pixels = w64 * h64
+    if pixels > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let need = pixels * 3u64
+    if rgb.len() < need {
+        return -1i32
+    }
+
+    let seed_mix = cdl_k_mix32(frame_seed)
+    let y: u32 = 0u32
+    while y < h {
+        let row = y.to_u64() * w64
+        let y_term = y * 0x85EBCA77u32
+        let x: u32 = 0u32
+        while x < w {
+            let base = cdl_k_mix32(
+                (x * 0x9E3779B1u32) ^ y_term ^ seed_mix,
+            )
+            let u1 = cdl_k_unit_f32(cdl_k_mix32(base ^ 0x68E31DA4u32))
+            let u2 = cdl_k_unit_f32(cdl_k_mix32(base ^ 0xB5297A4Du32))
+            let noise = (u1 - u2) * amount
+            let off = (row + x.to_u64()) * 3u64
+            rgb[off] = cdl_k_clamp_nonneg(rgb[off] + noise)
+            rgb[off + 1u64] = cdl_k_clamp_nonneg(rgb[off + 1u64] + noise)
+            rgb[off + 2u64] = cdl_k_clamp_nonneg(rgb[off + 2u64] + noise)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    pixels.to_i32()
+}

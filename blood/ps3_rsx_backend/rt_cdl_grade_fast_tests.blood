@@ -1,0 +1,820 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds, NaN & Zero-Alloc Budget Tests for
+// rt_cdl_grade_fast.blood
+//
+// Every test title contains "rt_cdl_grade" so
+//   blood test ps3_rsx_backend -k rt_cdl_grade
+// runs the complete suite.
+//
+// Every private helper in this file is prefixed with `cdl_t_`.
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn cdl_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) {
+        return false
+    }
+    std.f32.abs(a - b) <= eps
+}
+
+@overflow(wrap)
+priv fn cdl_t_all_eq_f32(buf: [f32], value: f32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cdl_t_sanitize(v: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        0.0f32
+    } else {
+        v
+    }
+}
+
+// Reference ASC-CDL channel matching the documented formula exactly.
+@inline(always)
+@overflow(wrap)
+priv fn cdl_t_ref_cdl_channel(
+    r: f32,
+    g: f32,
+    b: f32,
+    slope: f32,
+    offset: f32,
+    power: f32,
+    saturation: f32,
+    channel: u32,
+) -> f32 {
+    let sr = cdl_t_sanitize(r)
+    let sg = cdl_t_sanitize(g)
+    let sb = cdl_t_sanitize(b)
+
+    let vr_raw = sr * slope + offset
+    let vg_raw = sg * slope + offset
+    let vb_raw = sb * slope + offset
+    let vr = if vr_raw > 0.0f32 { vr_raw } else { 0.0f32 }
+    let vg = if vg_raw > 0.0f32 { vg_raw } else { 0.0f32 }
+    let vb = if vb_raw > 0.0f32 { vb_raw } else { 0.0f32 }
+
+    let gr = std.f32.pow(vr, power)
+    let gg = std.f32.pow(vg, power)
+    let gb = std.f32.pow(vb, power)
+
+    let lum = 0.2126f32 * gr + 0.7152f32 * gg + 0.0722f32 * gb
+    let gc = if channel == 0u32 {
+        gr
+    } else if channel == 1u32 {
+        gg
+    } else {
+        gb
+    }
+    let out = lum + saturation * (gc - lum)
+    if out > 0.0f32 {
+        out
+    } else {
+        0.0f32
+    }
+}
+
+// Reference vignette attenuation matching the documented formula exactly.
+@inline(always)
+@overflow(wrap)
+priv fn cdl_t_ref_vignette_atten(
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    inner_r: f32,
+    outer_r: f32,
+    strength: f32,
+) -> f32 {
+    let nx = ((x.to_f32() + 0.5f32) / w.to_f32()) * 2.0f32 - 1.0f32
+    let ny = ((y.to_f32() + 0.5f32) / h.to_f32()) * 2.0f32 - 1.0f32
+    let r = std.f32.sqrt(nx * nx + ny * ny)
+    let raw = (r - inner_r) / (outer_r - inner_r)
+    let t = if raw < 0.0f32 {
+        0.0f32
+    } else if raw > 1.0f32 {
+        1.0f32
+    } else {
+        raw
+    }
+    let s = t * t * (3.0f32 - 2.0f32 * t)
+    1.0f32 - strength * s
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: ASC-CDL grade batch
+// ----------------------------------------------------------------------------
+
+test "rt_cdl_grade asc cdl identity, greyscale, formula and NaN inputs" {
+    let slope_id: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let offset_id: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let power_id: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+
+    let src: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32,
+        0.25f32, 0.5f32, 0.75f32,
+        1.0f32, 0.125f32, 0.5f32,
+        2.0f32, 0.5f32, 0.25f32,
+    ]
+
+    // Identity: slope=1, offset=0, power=1, saturation=1 preserves input.
+    let dst_id: [f32; 15] = [-7.0f32; 15]
+    assert native_rsx_asc_cdl_grade_batch(
+        src,
+        mut dst_id,
+        4u32,
+        slope_id,
+        offset_id,
+        power_id,
+        1.0f32,
+    ) == 4i32
+    let i: u64 = 0u64
+    while i < 12u64 {
+        assert cdl_t_approx(dst_id[i], src[i], 1.0e-5f32)
+        i += 1u64
+    }
+    assert dst_id[12] == -7.0f32
+    assert dst_id[13] == -7.0f32
+    assert dst_id[14] == -7.0f32
+
+    // sat=0 produces exact BT.709 greyscale (all three channels identical).
+    let dst_gray: [f32; 12] = [-7.0f32; 12]
+    assert native_rsx_asc_cdl_grade_batch(
+        src,
+        mut dst_gray,
+        4u32,
+        slope_id,
+        offset_id,
+        power_id,
+        0.0f32,
+    ) == 4i32
+    let p: u64 = 0u64
+    while p < 4u64 {
+        let off = p * 3u64
+        let r = src[off]
+        let g = src[off + 1u64]
+        let b = src[off + 2u64]
+        let lum = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+        assert dst_gray[off] == dst_gray[off + 1u64]
+        assert dst_gray[off + 1u64] == dst_gray[off + 2u64]
+        assert dst_gray[off] == lum
+        assert cdl_t_approx(dst_gray[off], lum, 1.0e-6f32)
+        p += 1u64
+    }
+
+    // slope=2, power=2, offset=0, sat=1 matches the exact formula.
+    let slope2: [f32; 3] = [2.0f32, 2.0f32, 2.0f32]
+    let offset0: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let power2: [f32; 3] = [2.0f32, 2.0f32, 2.0f32]
+    let src2: [f32; 6] = [
+        0.25f32, 0.5f32, 0.75f32,
+        -0.5f32, 0.1f32, 0.2f32,
+    ]
+    let dst2: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_asc_cdl_grade_batch(
+        src2,
+        mut dst2,
+        2u32,
+        slope2,
+        offset0,
+        power2,
+        1.0f32,
+    ) == 2i32
+    let q: u64 = 0u64
+    while q < 2u64 {
+        let off = q * 3u64
+        let r = src2[off]
+        let g = src2[off + 1u64]
+        let b = src2[off + 2u64]
+        let want_r = cdl_t_ref_cdl_channel(r, g, b, 2.0f32, 0.0f32, 2.0f32, 1.0f32, 0u32)
+        let want_g = cdl_t_ref_cdl_channel(r, g, b, 2.0f32, 0.0f32, 2.0f32, 1.0f32, 1u32)
+        let want_b = cdl_t_ref_cdl_channel(r, g, b, 2.0f32, 0.0f32, 2.0f32, 1.0f32, 2u32)
+        assert cdl_t_approx(dst2[off], want_r, 1.0e-5f32)
+        assert cdl_t_approx(dst2[off + 1u64], want_g, 1.0e-5f32)
+        assert cdl_t_approx(dst2[off + 2u64], want_b, 1.0e-5f32)
+        // Negative input clamps to v=0 -> g=0; with sat=1 output is 0.
+        if q == 1u64 {
+            assert dst2[off] == 0.0f32
+        }
+        q += 1u64
+    }
+    // Explicit spot check: 0.25 -> v=0.5 -> g=0.25; 0.5 -> v=1 -> g=1;
+    // 0.75 -> v=1.5 -> g=2.25.
+    assert cdl_t_approx(dst2[0], 0.25f32, 1.0e-5f32)
+    assert cdl_t_approx(dst2[1], 1.0f32, 1.0e-5f32)
+    assert cdl_t_approx(dst2[2], 2.25f32, 1.0e-5f32)
+
+    // Mixed per-channel slope/offset/power and non-unit saturation.
+    let slope_m: [f32; 3] = [1.25f32, 0.8f32, 1.1f32]
+    let offset_m: [f32; 3] = [0.05f32, -0.02f32, 0.1f32]
+    let power_m: [f32; 3] = [1.5f32, 2.0f32, 0.75f32]
+    let src_m: [f32; 3] = [0.35f32, 0.6f32, 0.2f32]
+    let dst_m: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_asc_cdl_grade_batch(
+        src_m,
+        mut dst_m,
+        1u32,
+        slope_m,
+        offset_m,
+        power_m,
+        0.6f32,
+    ) == 1i32
+    // Per-channel parameters differ, so compute each channel's reference
+    // using its own slope/offset/power.
+    let vmr = 0.35f32 * 1.25f32 + 0.05f32
+    let vmg = 0.6f32 * 0.8f32 - 0.02f32
+    let vmb = 0.2f32 * 1.1f32 + 0.1f32
+    let gmr = std.f32.pow(vmr, 1.5f32)
+    let gmg = std.f32.pow(vmg, 2.0f32)
+    let gmb = std.f32.pow(vmb, 0.75f32)
+    let lumm = 0.2126f32 * gmr + 0.7152f32 * gmg + 0.0722f32 * gmb
+    assert cdl_t_approx(dst_m[0], lumm + 0.6f32 * (gmr - lumm), 1.0e-5f32)
+    assert cdl_t_approx(dst_m[1], lumm + 0.6f32 * (gmg - lumm), 1.0e-5f32)
+    assert cdl_t_approx(dst_m[2], lumm + 0.6f32 * (gmb - lumm), 1.0e-5f32)
+
+    // NaN input channels are sanitized to 0.0.
+    let src_nan: [f32; 6] = [
+        std.f32.NAN, 0.5f32, 0.25f32,
+        0.25f32, std.f32.NAN, std.f32.NAN,
+    ]
+    let dst_nan: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_asc_cdl_grade_batch(
+        src_nan,
+        mut dst_nan,
+        2u32,
+        slope_id,
+        offset_id,
+        power_id,
+        0.5f32,
+    ) == 2i32
+    let z: u64 = 0u64
+    while z < 6u64 {
+        assert !std.f32.is_nan(dst_nan[z])
+        assert std.f32.is_finite(dst_nan[z])
+        z += 1u64
+    }
+    let n0r = cdl_t_ref_cdl_channel(
+        std.f32.NAN, 0.5f32, 0.25f32, 1.0f32, 0.0f32, 1.0f32, 0.5f32, 0u32,
+    )
+    let n0g = cdl_t_ref_cdl_channel(
+        std.f32.NAN, 0.5f32, 0.25f32, 1.0f32, 0.0f32, 1.0f32, 0.5f32, 1u32,
+    )
+    let n0b = cdl_t_ref_cdl_channel(
+        std.f32.NAN, 0.5f32, 0.25f32, 1.0f32, 0.0f32, 1.0f32, 0.5f32, 2u32,
+    )
+    assert cdl_t_approx(dst_nan[0], n0r, 1.0e-5f32)
+    assert cdl_t_approx(dst_nan[1], n0g, 1.0e-5f32)
+    assert cdl_t_approx(dst_nan[2], n0b, 1.0e-5f32)
+    // Second pixel has only one valid channel (0.25 red): blue is NaN -> 0.
+    assert dst_nan[5] >= 0.0f32 && std.f32.is_finite(dst_nan[5])
+}
+
+test "rt_cdl_grade asc cdl invalid params and OOB leave output untouched" {
+    let src: [f32; 6] = [0.2f32, 0.4f32, 0.6f32, 0.8f32, 0.3f32, 0.1f32]
+    let slope: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let offset: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let power: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let guard: [f32; 6] = [-7.0f32; 6]
+
+    // power <= 0.
+    let power_zero: [f32; 3] = [1.0f32, 0.0f32, 1.0f32]
+    assert native_rsx_asc_cdl_grade_batch(
+        src, mut guard, 2u32, slope, offset, power_zero, 1.0f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+
+    let power_neg: [f32; 3] = [1.0f32, 1.0f32, -0.5f32]
+    assert native_rsx_asc_cdl_grade_batch(
+        src, mut guard, 2u32, slope, offset, power_neg, 1.0f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+
+    // Non-finite power / slope / offset / saturation.
+    let power_nan: [f32; 3] = [std.f32.NAN, 1.0f32, 1.0f32]
+    assert native_rsx_asc_cdl_grade_batch(
+        src, mut guard, 2u32, slope, offset, power_nan, 1.0f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+
+    let power_inf: [f32; 3] = [std.f32.INFINITY, 1.0f32, 1.0f32]
+    assert native_rsx_asc_cdl_grade_batch(
+        src, mut guard, 2u32, slope, offset, power_inf, 1.0f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+
+    let slope_nan: [f32; 3] = [1.0f32, std.f32.NAN, 1.0f32]
+    assert native_rsx_asc_cdl_grade_batch(
+        src, mut guard, 2u32, slope_nan, offset, power, 1.0f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+
+    let offset_inf: [f32; 3] = [0.0f32, std.f32.NEG_INFINITY, 0.0f32]
+    assert native_rsx_asc_cdl_grade_batch(
+        src, mut guard, 2u32, slope, offset_inf, power, 1.0f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+
+    // Invalid saturation: negative, NaN, +/-Inf.
+    assert native_rsx_asc_cdl_grade_batch(
+        src, mut guard, 2u32, slope, offset, power, -0.1f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_asc_cdl_grade_batch(
+        src, mut guard, 2u32, slope, offset, power, std.f32.NAN,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_asc_cdl_grade_batch(
+        src, mut guard, 2u32, slope, offset, power, std.f32.INFINITY,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+
+    // Short parameter slices (< 3).
+    let short3: [f32; 2] = [1.0f32, 1.0f32]
+    assert native_rsx_asc_cdl_grade_batch(
+        src, mut guard, 2u32, short3, offset, power, 1.0f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_asc_cdl_grade_batch(
+        src, mut guard, 2u32, slope, short3, power, 1.0f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_asc_cdl_grade_batch(
+        src, mut guard, 2u32, slope, offset, short3, 1.0f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+
+    // Short source / destination slices.
+    let short_src: [f32; 5] = [0.5f32; 5]
+    assert native_rsx_asc_cdl_grade_batch(
+        short_src, mut guard, 2u32, slope, offset, power, 1.0f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+
+    let short_dst: [f32; 5] = [-7.0f32; 5]
+    assert native_rsx_asc_cdl_grade_batch(
+        src, mut short_dst, 2u32, slope, offset, power, 1.0f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(short_dst, -7.0f32)
+
+    // Count beyond non-negative i32 range.
+    assert native_rsx_asc_cdl_grade_batch(
+        src, mut guard, 0x80000000u32, slope, offset, power, 1.0f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_asc_cdl_grade_batch(
+        src, mut guard, 0xFFFFFFFFu32, slope, offset, power, 1.0f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+
+    // count == 0 succeeds and writes nothing.
+    assert native_rsx_asc_cdl_grade_batch(
+        src, mut guard, 0u32, slope, offset, power, 1.0f32,
+    ) == 0i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 2D RGB32F vignette
+// ----------------------------------------------------------------------------
+
+test "rt_cdl_grade vignette center, corners, strength zero and reference" {
+    // 5x5 uniform image; inner_r=0.5 leaves the center 3x3 cross unattenuated.
+    let img: [f32; 75] = [0.25f32; 75]
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut img, 5u32, 5u32, 0.5f32, 1.2f32, 0.8f32,
+    ) == 25i32
+
+    // Center pixel r == 0 and axis neighbors r == 0.4 < inner_r stay exact.
+    let center_off = (2u64 * 5u64 + 2u64) * 3u64
+    assert img[center_off] == 0.25f32
+    assert img[center_off + 1u64] == 0.25f32
+    assert img[center_off + 2u64] == 0.25f32
+    let up_off = (1u64 * 5u64 + 2u64) * 3u64
+    let left_off = (2u64 * 5u64 + 1u64) * 3u64
+    assert img[up_off] == 0.25f32
+    assert img[left_off] == 0.25f32
+
+    // Every pixel matches the documented attenuation reference.
+    let y: u32 = 0u32
+    while y < 5u32 {
+        let x: u32 = 0u32
+        while x < 5u32 {
+            let atten = cdl_t_ref_vignette_atten(
+                x, y, 5u32, 5u32, 0.5f32, 1.2f32, 0.8f32,
+            )
+            let off = (y.to_u64() * 5u64 + x.to_u64()) * 3u64
+            assert cdl_t_approx(img[off], 0.25f32 * atten, 1.0e-5f32)
+            assert cdl_t_approx(img[off + 1u64], 0.25f32 * atten, 1.0e-5f32)
+            assert cdl_t_approx(img[off + 2u64], 0.25f32 * atten, 1.0e-5f32)
+            x += 1u32
+        }
+        y += 1u32
+    }
+
+    // 4x4 corners are beyond outer_r=0.5, so atten = 1 - strength = 0.25.
+    let corner_img: [f32; 48] = [4.0f32; 48]
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut corner_img, 4u32, 4u32, 0.0f32, 0.5f32, 0.75f32,
+    ) == 16i32
+    let corners: [u64; 4] = [0u64, 3u64, 12u64, 15u64]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let off = corners[ci] * 3u64
+        assert corner_img[off] == 1.0f32
+        assert corner_img[off + 1u64] == 1.0f32
+        assert corner_img[off + 2u64] == 1.0f32
+        ci += 1u64
+    }
+    // Center pixels of the 4x4 grid have r ~= 0.3536 < outer_r and are
+    // partially attenuated between 0 and 1.
+    let inner_off = (1u64 * 4u64 + 1u64) * 3u64
+    assert corner_img[inner_off] > 1.0f32 && corner_img[inner_off] < 4.0f32
+
+    // strength = 0 is the identity for varied finite input.
+    let varied: [f32; 12] = [
+        0.1f32, 0.2f32, 0.3f32,
+        0.4f32, 0.5f32, 0.6f32,
+        0.7f32, 0.8f32, 0.9f32,
+        1.0f32, 1.5f32, 2.0f32,
+    ]
+    let id_img: [f32; 12] = [
+        0.1f32, 0.2f32, 0.3f32,
+        0.4f32, 0.5f32, 0.6f32,
+        0.7f32, 0.8f32, 0.9f32,
+        1.0f32, 1.5f32, 2.0f32,
+    ]
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut id_img, 2u32, 2u32, 0.2f32, 0.9f32, 0.0f32,
+    ) == 4i32
+    let k: u64 = 0u64
+    while k < 12u64 {
+        assert id_img[k] == varied[k]
+        k += 1u64
+    }
+
+    // NaN input channels become 0.0; extra capacity stays untouched.
+    let nan_img: [f32; 8] = [
+        std.f32.NAN, 0.5f32, 0.25f32,
+        0.25f32, std.f32.NAN, std.f32.INFINITY,
+        -7.0f32, -7.0f32,
+    ]
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut nan_img, 2u32, 1u32, 0.1f32, 1.0f32, 0.5f32,
+    ) == 2i32
+    assert nan_img[0] == 0.0f32
+    assert !std.f32.is_nan(nan_img[1]) && nan_img[1] >= 0.0f32
+    assert !std.f32.is_nan(nan_img[2]) && nan_img[2] >= 0.0f32
+    assert nan_img[3] >= 0.0f32
+    assert nan_img[4] == 0.0f32
+    assert nan_img[6] == -7.0f32
+    assert nan_img[7] == -7.0f32
+}
+
+test "rt_cdl_grade vignette invalid params and OOB leave buffer untouched" {
+    let guard: [f32; 12] = [-7.0f32; 12]
+
+    // Zero dimensions.
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut guard, 0u32, 2u32, 0.0f32, 1.0f32, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut guard, 2u32, 0u32, 0.0f32, 1.0f32, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut guard, 0u32, 0u32, 0.0f32, 1.0f32, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+
+    // Short buffer (2x2 needs 12 floats).
+    let short: [f32; 11] = [0.5f32; 11]
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut short, 2u32, 2u32, 0.0f32, 1.0f32, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(short, 0.5f32)
+
+    // Huge dimensions rejected overflow-safely.
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut guard, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0.0f32, 1.0f32, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut guard, 0x80000000u32, 1u32, 0.0f32, 1.0f32, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut guard, 1u32, 0x80000000u32, 0.0f32, 1.0f32, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+
+    // Invalid radii and strength.
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut guard, 2u32, 2u32, -0.1f32, 1.0f32, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut guard, 2u32, 2u32, 0.5f32, 0.5f32, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut guard, 2u32, 2u32, 0.6f32, 0.5f32, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut guard, 2u32, 2u32, std.f32.NAN, 1.0f32, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut guard, 2u32, 2u32, 0.0f32, std.f32.INFINITY, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut guard, 2u32, 2u32, 0.0f32, std.f32.NAN, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut guard, 2u32, 2u32, 0.0f32, 1.0f32, -0.01f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut guard, 2u32, 2u32, 0.0f32, 1.0f32, 1.01f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut guard, 2u32, 2u32, 0.0f32, 1.0f32, std.f32.NAN,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut guard, 2u32, 2u32, 0.0f32, 1.0f32, std.f32.INFINITY,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+
+    // Boundary strength values are accepted.
+    assert native_rsx_vignette_apply_2d_rgb32f(
+        mut guard, 2u32, 2u32, 0.0f32, 1.0f32, 1.0f32,
+    ) == 4i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: deterministic film grain
+// ----------------------------------------------------------------------------
+
+test "rt_cdl_grade film grain identity, determinism, frame variation and non-negative" {
+    let base: [f32; 24] = [
+        0.0f32, 0.25f32, 0.5f32,
+        0.75f32, 1.0f32, 2.5f32,
+        0.125f32, 0.375f32, 0.625f32,
+        0.875f32, 1.25f32, 1.75f32,
+        0.0f32, 0.0f32, 0.0f32,
+        3.0f32, 0.1f32, 0.9f32,
+        0.5f32, 0.5f32, 0.5f32,
+        2.0f32, 0.3f32, 1.1f32,
+    ]
+
+    // amount = 0 is the identity for non-negative input.
+    let img_zero: [f32; 24] = [
+        0.0f32, 0.25f32, 0.5f32,
+        0.75f32, 1.0f32, 2.5f32,
+        0.125f32, 0.375f32, 0.625f32,
+        0.875f32, 1.25f32, 1.75f32,
+        0.0f32, 0.0f32, 0.0f32,
+        3.0f32, 0.1f32, 0.9f32,
+        0.5f32, 0.5f32, 0.5f32,
+        2.0f32, 0.3f32, 1.1f32,
+    ]
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut img_zero, 2u32, 4u32, 7u32, 0.0f32,
+    ) == 8i32
+    let i: u64 = 0u64
+    while i < 24u64 {
+        assert img_zero[i] == base[i]
+        i += 1u64
+    }
+
+    // Deterministic for the same frame_seed.
+    let a: [f32; 24] = [0.5f32; 24]
+    let b: [f32; 24] = [0.5f32; 24]
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut a, 2u32, 4u32, 42u32, 0.5f32,
+    ) == 8i32
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut b, 2u32, 4u32, 42u32, 0.5f32,
+    ) == 8i32
+    let d: u64 = 0u64
+    while d < 24u64 {
+        assert a[d] == b[d]
+        d += 1u64
+    }
+
+    // Different frames produce different grain.
+    let f0: [f32; 24] = [0.5f32; 24]
+    let f1: [f32; 24] = [0.5f32; 24]
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut f0, 2u32, 4u32, 0u32, 0.5f32,
+    ) == 8i32
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut f1, 2u32, 4u32, 1u32, 0.5f32,
+    ) == 8i32
+    let diff: u64 = 0u64
+    let j: u64 = 0u64
+    while j < 24u64 {
+        if f0[j] != f1[j] {
+            diff += 1u64
+        }
+        j += 1u64
+    }
+    assert diff > 0u64
+
+    // Zero input with full amount stays non-negative and finite; negative
+    // input clamps to zero; NaN input becomes zero.
+    let zeros: [f32; 24] = [0.0f32; 24]
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut zeros, 2u32, 4u32, 123u32, 1.0f32,
+    ) == 8i32
+    let z: u64 = 0u64
+    while z < 24u64 {
+        assert !std.f32.is_nan(zeros[z])
+        assert std.f32.is_finite(zeros[z])
+        assert zeros[z] >= 0.0f32
+        assert zeros[z] < 1.0f32
+        z += 1u64
+    }
+
+    let neg: [f32; 6] = [-5.0f32, -1.0f32, -2.0f32, -3.0f32, -4.0f32, -0.75f32]
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut neg, 2u32, 1u32, 9u32, 0.5f32,
+    ) == 2i32
+    let n: u64 = 0u64
+    while n < 6u64 {
+        assert neg[n] == 0.0f32
+        n += 1u64
+    }
+
+    let nan_img: [f32; 4] = [std.f32.NAN, 0.5f32, 0.25f32, -7.0f32]
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut nan_img, 1u32, 1u32, 5u32, 0.0f32,
+    ) == 1i32
+    assert nan_img[0] == 0.0f32
+    assert nan_img[1] == 0.5f32
+    assert nan_img[2] == 0.25f32
+    assert nan_img[3] == -7.0f32
+}
+
+test "rt_cdl_grade film grain invalid params and OOB leave buffer untouched" {
+    let guard: [f32; 12] = [-7.0f32; 12]
+
+    // Zero dimensions.
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut guard, 0u32, 2u32, 1u32, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut guard, 2u32, 0u32, 1u32, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut guard, 0u32, 0u32, 1u32, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+
+    // Short buffer (2x2 needs 12 floats).
+    let short: [f32; 11] = [0.5f32; 11]
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut short, 2u32, 2u32, 1u32, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(short, 0.5f32)
+
+    // Huge dimensions rejected overflow-safely.
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut guard, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 1u32, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut guard, 0x80000000u32, 1u32, 1u32, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut guard, 1u32, 0x80000000u32, 1u32, 0.5f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+
+    // Invalid amount.
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut guard, 2u32, 2u32, 1u32, -0.01f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut guard, 2u32, 2u32, 1u32, 1.01f32,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut guard, 2u32, 2u32, 1u32, std.f32.NAN,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut guard, 2u32, 2u32, 1u32, std.f32.INFINITY,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut guard, 2u32, 2u32, 1u32, std.f32.NEG_INFINITY,
+    ) == -1i32
+    assert cdl_t_all_eq_f32(guard, -7.0f32)
+
+    // Boundary amount values are accepted.
+    assert native_rsx_film_grain_apply_rgb32f(
+        mut guard, 2u32, 2u32, 1u32, 1.0f32,
+    ) == 4i32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn cdl_t_zero_alloc_grade(
+    src_rgb: [f32],
+    mut dst_rgb: [f32],
+    count: u32,
+    slope3: [f32],
+    offset3: [f32],
+    power3: [f32],
+    saturation: f32,
+) -> i32 {
+    native_rsx_asc_cdl_grade_batch(
+        src_rgb, mut dst_rgb, count, slope3, offset3, power3, saturation,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cdl_t_zero_alloc_vignette(
+    mut rgb: [f32],
+    w: u32,
+    h: u32,
+    inner_r: f32,
+    outer_r: f32,
+    strength: f32,
+) -> i32 {
+    native_rsx_vignette_apply_2d_rgb32f(
+        mut rgb, w, h, inner_r, outer_r, strength,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cdl_t_zero_alloc_grain(
+    mut rgb: [f32],
+    w: u32,
+    h: u32,
+    frame_seed: u32,
+    amount: f32,
+) -> i32 {
+    native_rsx_film_grain_apply_rgb32f(mut rgb, w, h, frame_seed, amount)
+}
+
+test "rt_cdl_grade kernels run under @budget(max_heap_allocs: 0)" {
+    let slope: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let offset: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let power: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let src: [f32; 6] = [0.25f32, 0.5f32, 0.75f32, 0.1f32, 0.2f32, 0.3f32]
+    let dst: [f32; 6] = [-7.0f32; 6]
+    assert cdl_t_zero_alloc_grade(
+        src, mut dst, 2u32, slope, offset, power, 1.0f32,
+    ) == 2i32
+    assert cdl_t_approx(dst[0], 0.25f32, 1.0e-5f32)
+    assert cdl_t_approx(dst[1], 0.5f32, 1.0e-5f32)
+    assert cdl_t_approx(dst[2], 0.75f32, 1.0e-5f32)
+
+    let vig: [f32; 12] = [0.5f32; 12]
+    assert cdl_t_zero_alloc_vignette(
+        mut vig, 2u32, 2u32, 0.0f32, 1.0f32, 0.5f32,
+    ) == 4i32
+    let i: u64 = 0u64
+    while i < 12u64 {
+        assert !std.f32.is_nan(vig[i])
+        assert vig[i] >= 0.0f32
+        i += 1u64
+    }
+
+    let grain: [f32; 12] = [0.5f32; 12]
+    assert cdl_t_zero_alloc_grain(
+        mut grain, 2u32, 2u32, 3u32, 0.25f32,
+    ) == 4i32
+    let g: u64 = 0u64
+    while g < 12u64 {
+        assert !std.f32.is_nan(grain[g])
+        assert grain[g] >= 0.0f32
+        g += 1u64
+    }
+}

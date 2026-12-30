@@ -29,6 +29,18 @@
  *   3. Cache am0..am2 + mat_fin in each e3_mat_frame on push; pop restores directly.
  *   4. Bounded prefetch of the next command line and draw output slots.
  *
+ * Follow-up bit-exact tuning:
+ *   1. e3_load_cache: paired 16B vector LOD-threshold loads (wrapped scalar fallback),
+ *      16B-aligned lod_th_sq placement, and branchless vectorized cache_safe overlap
+ *      validation (empty cur range when rem==0, no per-plane branch chain).
+ *   2. QAABB paths: axis-sequential shuffles in unpack/frustum cut XMM live ranges and
+ *      register spills; BSP deep-loop child prefetches are branchless.
+ *   3. e3_ea_ok_cached: single-page xor test subsumes end>=ea and calls the committed
+ *      check directly (no duplicate fast-path predicates).
+ *   4. op 7 draw fast/generic paths load the 16-bit control word once and reuse it for
+ *      both mask and index; e3D90_4210 uses a pointer-driven stride-16 histogram walk
+ *      and AVX2 widened off[] stores; 7E84 uses a vector zero test and splat store.
+ *
  * Preserves the exact 1-slot double-buffer prefetch visitation order and exact SPU
  * floating-point / rounding semantics (bit-exact under FZ+DAZ+RTZ, RN, RU, and RD).
  */
@@ -39,7 +51,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <smmintrin.h>
-#if defined(__FMA__)
+#if defined(__FMA__) || defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
@@ -53,12 +65,18 @@ static inline __attribute__((always_inline)) int e3_ea_ok(uint32_t ea, uint32_t 
 static inline __attribute__((always_inline)) int e3_ea_ok_fast(uint32_t ea, uint32_t sz) {
     return sz > 0u && sz <= 0x4000u && (ea & 15u) == 0u;
 }
+static inline __attribute__((always_inline)) int e3_ea_ok_slow(uint32_t ea, uint32_t sz) {
+    return mfc_ea_range_committed((uint64_t)ea, sz);
+}
 #else
 static inline int e3_ea_ok(uint32_t ea, uint32_t sz) {
     (void)ea; return vm_base != NULL && sz > 0u;
 }
 static inline __attribute__((always_inline)) int e3_ea_ok_fast(uint32_t ea, uint32_t sz) {
     (void)ea; return sz > 0u;
+}
+static inline __attribute__((always_inline)) int e3_ea_ok_slow(uint32_t ea, uint32_t sz) {
+    (void)ea; (void)sz; return vm_base != NULL;
 }
 #endif
 
@@ -70,12 +88,15 @@ static inline __attribute__((always_inline)) int e3_ea_ok_cached(
     uint32_t ea, uint32_t sz, uint32_t* cached_pg)
 {
     if (!e3_ea_ok_fast(ea, sz)) return 0;
-    const uint32_t pg = ea >> 16;
+    /* sz <= 0x4000 by e3_ea_ok_fast: a 32-bit end wrap also flips the page
+     * bits in (ea ^ end), so the single-page test subsumes end >= ea. */
     const uint32_t end = ea + sz - 1u;
-    if (__builtin_expect(end >= ea && (end >> 16) == pg && pg == *cached_pg, 1))
+    const uint32_t same_pg = ((ea ^ end) >> 16) == 0u;
+    const uint32_t pg = ea >> 16;
+    if (__builtin_expect(same_pg && pg == *cached_pg, 1))
         return 1;
-    if (!e3_ea_ok(ea, sz)) return 0;
-    if (end >= ea && (end >> 16) == pg) *cached_pg = pg;
+    if (!e3_ea_ok_slow(ea, sz)) return 0;
+    if (same_pg) *cached_pg = pg;
     return 1;
 }
 
@@ -164,15 +185,17 @@ static inline __attribute__((always_inline)) int e3_unpack_xform_qaabb(
     const __m128 cx = _mm_shuffle_ps(c, c, 0x00);
     const __m128 cy = _mm_shuffle_ps(c, c, 0x55);
     const __m128 cz = _mm_shuffle_ps(c, c, 0xAA);
+#if defined(__FMA__)
+    const __m128 tc = _mm_add_ps(_mm_fmadd_ps(m2, cz, _mm_fmadd_ps(m1, cy, _mm_mul_ps(m0, cx))), m3);
+#else
+    const __m128 tc = _mm_add_ps(_mm_add_ps(_mm_mul_ps(m2, cz), _mm_add_ps(_mm_mul_ps(m1, cy), _mm_mul_ps(m0, cx))), m3);
+#endif
     const __m128 ex = _mm_shuffle_ps(e, e, 0x00);
     const __m128 ey = _mm_shuffle_ps(e, e, 0x55);
     const __m128 ez = _mm_shuffle_ps(e, e, 0xAA);
-
 #if defined(__FMA__)
-    const __m128 tc = _mm_add_ps(_mm_fmadd_ps(m2, cz, _mm_fmadd_ps(m1, cy, _mm_mul_ps(m0, cx))), m3);
     const __m128 te = _mm_fmadd_ps(ez, am2, _mm_fmadd_ps(ex, am0, _mm_mul_ps(ey, am1)));
 #else
-    const __m128 tc = _mm_add_ps(_mm_add_ps(_mm_mul_ps(m2, cz), _mm_add_ps(_mm_mul_ps(m1, cy), _mm_mul_ps(m0, cx))), m3);
     const __m128 te = _mm_add_ps(_mm_mul_ps(ez, am2), _mm_add_ps(_mm_mul_ps(ex, am0), _mm_mul_ps(ey, am1)));
 #endif
     *out_min = _mm_sub_ps(tc, te);
@@ -184,19 +207,13 @@ static inline __attribute__((always_inline)) int e3_unpack_xform_qaabb(
 typedef struct {
     __m128 fp_x, fp_y, fp_z, fp_d;
     __m128 bsp_p0;
+    float lod_th_sq[8];
     uint32_t bsp_entry;
     uint32_t bsp_p0_neg_off, bsp_p0_pos_off;
     uint32_t plane_qw[6];
-    float lod_th_sq[8];
     uint8_t bsp_aligned;
     uint8_t cache_safe;
 } e3_walk_cache;
-
-static inline __attribute__((always_inline)) int e3_qw_overlaps(
-    uint32_t lo, uint32_t hi, uint32_t qw)
-{
-    return (qw + 16u > lo) && (qw < hi);
-}
 
 static __attribute__((noinline)) void e3_load_cache(
     const uint8_t* __restrict ls, uint32_t bsp_root, uint32_t r87_72,
@@ -230,35 +247,42 @@ static __attribute__((noinline)) void e3_load_cache(
         wc->bsp_p0_pos_off = 0u;
     }
 
-    for (uint32_t i = 0u; i < 8u; i++) {
-        const float th = e3_rdf32(ls, (r87_72 + (i << 2)) & SPU_LS_MASK);
-        wc->lod_th_sq[i] = th * th;
+    const uint32_t lod_lo = r87_72 & SPU_LS_MASK;
+    if (__builtin_expect(lod_lo <= SPU_LS_SIZE - 32u, 1)) {
+        const __m128i bs = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m128 t0 = _mm_castsi128_ps(_mm_shuffle_epi8(
+            _mm_loadu_si128((const __m128i*)(ls + lod_lo)), bs));
+        const __m128 t1 = _mm_castsi128_ps(_mm_shuffle_epi8(
+            _mm_loadu_si128((const __m128i*)(ls + lod_lo + 16u)), bs));
+        _mm_storeu_ps(&wc->lod_th_sq[0], _mm_mul_ps(t0, t0));
+        _mm_storeu_ps(&wc->lod_th_sq[4], _mm_mul_ps(t1, t1));
+    } else {
+        for (uint32_t i = 0u; i < 8u; i++) {
+            const float th = e3_rdf32(ls, (r87_72 + (i << 2)) & SPU_LS_MASK);
+            wc->lod_th_sq[i] = th * th;
+        }
     }
 
     const uint32_t out_lo = r104 & SPU_LS_MASK;
     const uint32_t out_hi = out_lo + 1792u * 16u;
     int safe = (out_hi <= SPU_LS_SIZE);
     if (safe) {
-        const uint32_t cur_lo = init_out_ptr & SPU_LS_MASK;
         const uint32_t rem = (init_out_cnt < 1792u) ? (1792u - init_out_cnt) : 0u;
+        /* Empty current range ([0,0)) when rem == 0 makes both overlap tests
+         * fold to false without branching on rem. */
+        const uint32_t cur_lo = rem ? (init_out_ptr & SPU_LS_MASK) : 0u;
         const uint32_t cur_hi = cur_lo + rem * 16u;
         safe = (cur_hi <= SPU_LS_SIZE);
-        for (int i = 0; i < 6 && safe; i++) {
+        const uint32_t lod_hi = lod_lo + 32u;
+        uint32_t bad = (uint32_t)(lod_hi > SPU_LS_SIZE);
+        bad |= (uint32_t)((lod_hi > out_lo) & (lod_lo < out_hi));
+        bad |= (uint32_t)((lod_hi > cur_lo) & (lod_lo < cur_hi));
+        for (int i = 0; i < 6; i++) {
             const uint32_t q = wc->plane_qw[i];
-            if (e3_qw_overlaps(out_lo, out_hi, q) ||
-                (rem != 0u && e3_qw_overlaps(cur_lo, cur_hi, q))) {
-                safe = 0;
-            }
+            bad |= (uint32_t)((q + 16u > out_lo) & (q < out_hi));
+            bad |= (uint32_t)((q + 16u > cur_lo) & (q < cur_hi));
         }
-        if (safe) {
-            const uint32_t lod_lo = r87_72 & SPU_LS_MASK;
-            const uint32_t lod_hi = lod_lo + 32u;
-            if (lod_hi > SPU_LS_SIZE ||
-                (lod_hi > out_lo && lod_lo < out_hi) ||
-                (rem != 0u && lod_hi > cur_lo && lod_lo < cur_hi)) {
-                safe = 0;
-            }
-        }
+        safe = safe && (bad == 0u);
     }
     wc->cache_safe = (uint8_t)safe;
 }
@@ -328,10 +352,10 @@ static inline __attribute__((always_inline)) int e3_test_bsp_deep_body(
         const uint32_t neg_raw = (uint32_t)np;
         const uint32_t pos_off = __builtin_bswap32(pos_raw) << 5;
         const uint32_t neg_off = __builtin_bswap32(neg_raw) << 5;
-        if (pos_raw != 0u)
-            _mm_prefetch((const char*)(ls + ((node + pos_off) & (SPU_LS_MASK & ~0xFu))), _MM_HINT_T0);
-        if (neg_raw != 0u)
-            _mm_prefetch((const char*)(ls + ((node + neg_off) & (SPU_LS_MASK & ~0xFu))), _MM_HINT_T0);
+        /* Branchless child prefetch: offset 0 just re-prefetches the current
+         * (L1-hot) node, while removing two branches from the hot BSP loop. */
+        _mm_prefetch((const char*)(ls + ((node + pos_off) & (SPU_LS_MASK & ~0xFu))), _MM_HINT_T0);
+        _mm_prefetch((const char*)(ls + ((node + neg_off) & (SPU_LS_MASK & ~0xFu))), _MM_HINT_T0);
 
         const __m128 pd = _mm_shuffle_ps(pl, pl, 0xFF);
         __m128 lo;
@@ -425,16 +449,12 @@ static inline __attribute__((always_inline)) int e3_test_frustum_bsp_cached(
         return e3_test_frustum_bsp_unordered(ls, wc, bmin, bmax);
     }
 
-    const __m128 bmin_x = _mm_shuffle_ps(bmin, bmin, 0x00);
-    const __m128 bmin_y = _mm_shuffle_ps(bmin, bmin, 0x55);
-    const __m128 bmin_z = _mm_shuffle_ps(bmin, bmin, 0xAA);
-    const __m128 bmax_x = _mm_shuffle_ps(bmax, bmax, 0x00);
-    const __m128 bmax_y = _mm_shuffle_ps(bmax, bmax, 0x55);
-    const __m128 bmax_z = _mm_shuffle_ps(bmax, bmax, 0xAA);
-
-    const __m128 hx = _mm_mul_ps(wc->fp_x, _mm_blendv_ps(bmax_x, bmin_x, wc->fp_x));
-    const __m128 hy = _mm_mul_ps(wc->fp_y, _mm_blendv_ps(bmax_y, bmin_y, wc->fp_y));
-    const __m128 hz = _mm_mul_ps(wc->fp_z, _mm_blendv_ps(bmax_z, bmin_z, wc->fp_z));
+    const __m128 hx = _mm_mul_ps(wc->fp_x, _mm_blendv_ps(
+        _mm_shuffle_ps(bmax, bmax, 0x00), _mm_shuffle_ps(bmin, bmin, 0x00), wc->fp_x));
+    const __m128 hy = _mm_mul_ps(wc->fp_y, _mm_blendv_ps(
+        _mm_shuffle_ps(bmax, bmax, 0x55), _mm_shuffle_ps(bmin, bmin, 0x55), wc->fp_y));
+    const __m128 hz = _mm_mul_ps(wc->fp_z, _mm_blendv_ps(
+        _mm_shuffle_ps(bmax, bmax, 0xAA), _mm_shuffle_ps(bmin, bmin, 0xAA), wc->fp_z));
     const __m128 fmax_dot = _mm_add_ps(_mm_add_ps(hx, hy), hz);
     if (_mm_movemask_ps(_mm_cmpgt_ps(wc->fp_d, fmax_dot)) != 0) return 0;
 
@@ -875,9 +895,11 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
                     for (;;) {
                         if (end - cur > 64) _mm_prefetch((const char*)(cur + 64), _MM_HINT_T0);
                         if (rem > 4u) _mm_prefetch((const char*)(out_p + 64), _MM_HINT_T0);
-                        if (((uint32_t)(cur[2] >> 5) & draw_mask) != 0u) {
-                            const uint32_t d2 = __builtin_bswap32(
-                                w1 + (uint32_t)(e3_rd16(cur, 2) & 0x1FFFu) * draw_stride);
+                        uint16_t raw2;
+                        memcpy(&raw2, cur + 2, 2);
+                        if ((((uint32_t)raw2 >> 5) & draw_mask) != 0u) {
+                            const uint32_t idx = (uint32_t)__builtin_bswap16(raw2) & 0x1FFFu;
+                            const uint32_t d2 = __builtin_bswap32(w1 + idx * draw_stride);
                             const uint64_t tail = (uint64_t)d2 | ((uint64_t)w2_be << 32);
                             out_p[0] = cur[1];
                             memcpy(out_p + 4u, cur + 4u, 4u);
@@ -895,7 +917,9 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
                     out_ptr += (out_cnt - start_cnt) << 4;
                     break;
                 }
-                if (((uint32_t)(cur[2] >> 5) & draw_mask) != 0u) {
+                uint16_t raw2;
+                memcpy(&raw2, cur + 2, 2);
+                if ((((uint32_t)raw2 >> 5) & draw_mask) != 0u) {
                     if (__builtin_expect(out_cnt >= 1792u, 0)) {
                         flush_fn(ctx, out_cnt);
                         ls = ctx->ls;
@@ -911,8 +935,8 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
                     }
                     const uint32_t dst = out_ptr & SPU_LS_MASK;
                     _mm_prefetch((const char*)(ls + dst), _MM_HINT_T0);
-                    const uint32_t d2 = __builtin_bswap32(
-                        w1 + (uint32_t)(e3_rd16(cur, 2) & 0x1FFFu) * draw_stride);
+                    const uint32_t idx = (uint32_t)__builtin_bswap16(raw2) & 0x1FFFu;
+                    const uint32_t d2 = __builtin_bswap32(w1 + idx * draw_stride);
                     if (__builtin_expect(out_aligned, 1)) {
                         const uint64_t tail = (uint64_t)d2 | ((uint64_t)w2_be << 32);
                         ls[dst] = cur[1];
@@ -1172,28 +1196,32 @@ static __attribute__((noinline, unused)) int spu_nk_e3D90_4210(spu_context* __re
         return 1;
     }
 
-    uint32_t __attribute__((aligned(16))) off[120];
+    uint32_t __attribute__((aligned(32))) off[120];
     uint16_t __attribute__((aligned(32))) cnt[128];
     const uint8_t* __restrict in_p = ls + in;
+    const uint8_t* const in_end_p = in_p + count * 16u;
     if (count >= 64u) {
         /* 4-way branchless uint32 histogram (Pass 1 / 4270): 32B-aligned rows eliminate
          * 16-bit operand-size prefixes and partial-word STLF stalls on Zen 2; single-branch
-         * key bounds check; AVX2/SSE4.1 packus reduction into uint16 cnt[]. */
+         * key bounds check; AVX2/SSE4.1 packus reduction into uint16 cnt[].
+         * Pointer-driven 16-byte-stride walk keeps [p+0/16/32/48] addressing clean. */
         uint32_t __attribute__((aligned(32))) c[4][128];
         memset(c, 0, sizeof(c));
-        uint32_t i = 0u;
-        for (; i + 3u < count; i += 4u) {
-            const uint32_t k0 = in_p[i * 16u];
-            const uint32_t k1 = in_p[(i + 1u) * 16u];
-            const uint32_t k2 = in_p[(i + 2u) * 16u];
-            const uint32_t k3 = in_p[(i + 3u) * 16u];
+        const uint8_t* p = in_p;
+        const uint8_t* const p_end4 = in_p + ((count & ~3u) << 4);
+        do {
+            const uint32_t k0 = p[0];
+            const uint32_t k1 = p[16];
+            const uint32_t k2 = p[32];
+            const uint32_t k3 = p[48];
             const uint32_t bad = ((k0 + 136u) | (k1 + 136u) | (k2 + 136u) | (k3 + 136u)) & 256u;
             if (__builtin_expect(bad != 0u, 0))
                 return 0;
             c[0][k0]++; c[1][k1]++; c[2][k2]++; c[3][k3]++;
-        }
-        for (; i < count; i++) {
-            const uint32_t k = in_p[i * 16u];
+            p += 64;
+        } while (p < p_end4);
+        for (; p < in_end_p; p += 16) {
+            const uint32_t k = p[0];
             if (__builtin_expect(k >= 120u, 0)) return 0;
             c[0][k]++;
         }
@@ -1229,8 +1257,8 @@ static __attribute__((noinline, unused)) int spu_nk_e3D90_4210(spu_context* __re
 #endif
     } else {
         memset(cnt, 0, sizeof(cnt));
-        for (uint32_t i = 0u; i < count; i++) {
-            const uint32_t k = in_p[i * 16u];
+        for (const uint8_t* p = in_p; p < in_end_p; p += 16) {
+            const uint32_t k = p[0];
             if (__builtin_expect(k >= 120u, 0)) return 0;
             cnt[k]++;
         }
@@ -1252,8 +1280,12 @@ static __attribute__((noinline, unused)) int spu_nk_e3D90_4210(spu_context* __re
         v = _mm_add_epi16(v, carry);
         carry = _mm_shuffle_epi8(v, last16);
         const __m128i ex = _mm_mullo_epi16(_mm_sub_epi16(v, orig), k12);
+#if defined(__AVX2__)
+        _mm256_store_si256((__m256i*)(off + b), _mm256_cvtepu16_epi32(ex));
+#else
         _mm_store_si128((__m128i*)(off + b), _mm_cvtepu16_epi32(ex));
         _mm_store_si128((__m128i*)(off + b + 4u), _mm_cvtepu16_epi32(_mm_srli_si128(ex, 8)));
+#endif
         _mm_storeu_si128((__m128i*)(hdr_p + b * 2u), _mm_shuffle_epi8(v, bswap16));
     }
 
@@ -1262,7 +1294,7 @@ static __attribute__((noinline, unused)) int spu_nk_e3D90_4210(spu_context* __re
      * k0 == k1 (zero off[] STLF stalls on clustered/mixed runs). */
     uint8_t* __restrict out_p = ls + out;
     const uint8_t* src = in_p;
-    const uint8_t* const end_ptr = in_p + count * 16u;
+    const uint8_t* const end_ptr = in_end_p;
     const uint8_t* const end_m1  = end_ptr - 16u;
     while (src < end_m1) {
         const uint32_t k0 = src[0];
@@ -1330,15 +1362,13 @@ static inline __attribute__((always_inline)) int spu_nk_e3D90_7E84_zero(spu_cont
     const uint32_t s = ctx->gpr[3]._u32[0];
     const uint32_t e = ctx->gpr[4]._u32[0];
     const uint32_t b = ctx->gpr[126]._u32[0];
+    const __m128i r5 = _mm_loadu_si128((const __m128i*)ctx->gpr[5]._u8);
     if (__builtin_expect(
             e > s && ((s | e | b) & 15u) == 0u &&
             (((s + b) & SPU_LS_MASK) + (e - s)) <= SPU_LS_SIZE &&
-            (ctx->gpr[5]._u64[0] | ctx->gpr[5]._u64[1]) == 0ull, 1)) {
+            _mm_testz_si128(r5, r5), 1)) {
         memset(ctx->ls + ((s + b) & SPU_LS_MASK), 0, (size_t)(e - s));
-        ctx->gpr[3]._u32[0] = e;
-        ctx->gpr[3]._u32[1] = e;
-        ctx->gpr[3]._u32[2] = e;
-        ctx->gpr[3]._u32[3] = e;
+        _mm_storeu_si128((__m128i*)ctx->gpr[3]._u8, _mm_set1_epi32((int)e));
         return 1;
     }
     return 0;

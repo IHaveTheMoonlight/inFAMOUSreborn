@@ -259,10 +259,11 @@ void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, 
  * on every glyph, and 58 draws a frame reached an all-black screen. Fold each
  * variant into the 4F slots rsx_dsp_vertex_default reads. Offsets and packing
  * from the SDK (gcm_implementation_sub.h; x is the LOW byte/half). */
-static void vtx_const_set(rsx_dispatch* rsx, u32 attr, u32 c, float v)
+static inline u32 vtx_f32_bits(float v)
 {
-    u32 w; memcpy(&w, &v, 4);
-    rsx->regs[(M_VTX_ATTR_4F + attr * 0x10 + c * 4) >> 2] = w;
+    u32 w;
+    memcpy(&w, &v, 4);
+    return w;
 }
 
 #if (defined(_M_X64) || defined(__x86_64__)) && (defined(__SSE4_1__) || defined(__SSE2__))
@@ -290,49 +291,79 @@ static inline u32 rsx_dsp_bswap32(u32 v)
 #endif
 }
 
+/* Caller has already routed only the SET_VERTEX_DATA windows here. Split them
+ * as a small range tree and write each contiguous vec4 block directly instead
+ * of recomputing the attribute slot through a helper for every lane. */
 static void vtx_const_fold(rsx_dispatch* rsx, u32 m, u32 arg)
 {
-    float f;
-    u32 attr, word;
-    if (m >= 0x1E40 && m < 0x1E80) {                  /* DATA1F: (x,0,0,1) */
-        attr = (m - 0x1E40) >> 2; memcpy(&f, &arg, 4);
-        vtx_const_set(rsx, attr, 0, f); vtx_const_set(rsx, attr, 1, 0.0f);
-        vtx_const_set(rsx, attr, 2, 0.0f); vtx_const_set(rsx, attr, 3, 1.0f);
-    } else if (m >= 0x1880 && m < 0x1900) {           /* DATA2F: (x,y,0,1) */
-        attr = (m - 0x1880) >> 3; word = ((m - 0x1880) >> 2) & 1; memcpy(&f, &arg, 4);
-        vtx_const_set(rsx, attr, word, f);
-        if (word == 0) { vtx_const_set(rsx, attr, 2, 0.0f); vtx_const_set(rsx, attr, 3, 1.0f); }
-    } else if (m >= 0x1500 && m < 0x1600) {           /* DATA3F: (x,y,z,1) */
-        attr = (m - 0x1500) >> 4; word = ((m - 0x1500) >> 2) & 3; memcpy(&f, &arg, 4);
-        if (word < 3) vtx_const_set(rsx, attr, word, f);
-        if (word == 0) vtx_const_set(rsx, attr, 3, 1.0f);
-    } else if (m >= 0x1900 && m < 0x1940) {           /* DATA2S: (x,y,0,1), unnormalised */
-        attr = (m - 0x1900) >> 2;
-        vtx_const_set(rsx, attr, 0, (float)(int16_t)(arg & 0xFFFF));
-        vtx_const_set(rsx, attr, 1, (float)(int16_t)(arg >> 16));
-        vtx_const_set(rsx, attr, 2, 0.0f); vtx_const_set(rsx, attr, 3, 1.0f);
-    } else if (m >= 0x1940 && m < 0x1980) {           /* DATA4UB: normalised bytes */
-        attr = (m - 0x1940) >> 2;
+    const u32 one = vtx_f32_bits(1.0f);
+    if (m < 0x1600u) {
+        if (m < 0x0B00u) {                            /* DATA_SCALED4S: 0x0A80..0x0AFC */
+            const u32 rel = m - 0x0A80u;
+            const u32 attr = rel >> 3;
+            const u32 word = (rel >> 2) & 1u;
+            const float k = 1.0f / 32767.0f;
+            u32* dst = &rsx->regs[(M_VTX_ATTR_4F + attr * 0x10) >> 2];
+            dst[word * 2u + 0u] = vtx_f32_bits((float)(int16_t)(arg & 0xFFFF) * k);
+            dst[word * 2u + 1u] = vtx_f32_bits((float)(int16_t)(arg >> 16) * k);
+        } else {                                      /* DATA3F: 0x1500..0x15FC */
+            const u32 rel = m - 0x1500u;
+            const u32 attr = rel >> 4;
+            const u32 word = (rel >> 2) & 3u;
+            u32* dst = &rsx->regs[(M_VTX_ATTR_4F + attr * 0x10) >> 2];
+            if (word < 3u) dst[word] = arg;
+            if (word == 0u) dst[3] = one;
+        }
+        return;
+    }
+    if (m < 0x1A00u) {
+        if (m < 0x1900u) {                            /* DATA2F: 0x1880..0x18FC */
+            const u32 rel = m - 0x1880u;
+            const u32 attr = rel >> 3;
+            const u32 word = (rel >> 2) & 1u;
+            u32* dst = &rsx->regs[(M_VTX_ATTR_4F + attr * 0x10) >> 2];
+            dst[word] = arg;
+            if (word == 0u) { dst[2] = 0u; dst[3] = one; }
+        } else if (m < 0x1940u) {                     /* DATA2S: 0x1900..0x193C */
+            const u32 attr = (m - 0x1900u) >> 2;
+            u32* dst = &rsx->regs[(M_VTX_ATTR_4F + attr * 0x10) >> 2];
+            dst[0] = vtx_f32_bits((float)(int16_t)(arg & 0xFFFF));
+            dst[1] = vtx_f32_bits((float)(int16_t)(arg >> 16));
+            dst[2] = 0u;
+            dst[3] = one;
+        } else if (m < 0x1980u) {                     /* DATA4UB: 0x1940..0x197C */
+            const u32 attr = (m - 0x1940u) >> 2;
+            u32* dst = &rsx->regs[(M_VTX_ATTR_4F + attr * 0x10) >> 2];
 #ifdef RSX_DSP_SSE2
-        /* Bit-exact IEEE 754 division across all 4 lanes simultaneously. */
-        const __m128i iv = _mm_setr_epi32(
-            (int)( arg        & 0xFFu),
-            (int)((arg >>  8) & 0xFFu),
-            (int)((arg >> 16) & 0xFFu),
-            (int)((arg >> 24) & 0xFFu));
-        const __m128 fv = _mm_div_ps(_mm_cvtepi32_ps(iv), _mm_set1_ps(255.0f));
-        _mm_storeu_ps((float*)&rsx->regs[(M_VTX_ATTR_4F + attr * 0x10) >> 2], fv);
+            /* Bit-exact IEEE 754 division across all 4 lanes simultaneously. */
+            const __m128i iv = _mm_setr_epi32(
+                (int)( arg        & 0xFFu),
+                (int)((arg >>  8) & 0xFFu),
+                (int)((arg >> 16) & 0xFFu),
+                (int)((arg >> 24) & 0xFFu));
+            const __m128 fv = _mm_div_ps(_mm_cvtepi32_ps(iv), _mm_set1_ps(255.0f));
+            _mm_storeu_ps((float*)dst, fv);
 #else
-        for (u32 c = 0; c < 4; c++)
-            vtx_const_set(rsx, attr, c, (float)((arg >> (8 * c)) & 0xFF) / 255.0f);
+            for (u32 c = 0; c < 4; c++)
+                dst[c] = vtx_f32_bits((float)((arg >> (8 * c)) & 0xFF) / 255.0f);
 #endif
-    } else if ((m >= 0x1980 && m < 0x1A00) ||         /* DATA4S: unnormalised */
-               (m >= 0x0A80 && m < 0x0B00)) {         /* DATA_SCALED4S: normalised */
-        const u32 base = m >= 0x1980 ? 0x1980u : 0x0A80u;
-        const float k = m >= 0x1980 ? 1.0f : 1.0f / 32767.0f;
-        attr = (m - base) >> 3; word = ((m - base) >> 2) & 1;
-        vtx_const_set(rsx, attr, word * 2 + 0, (float)(int16_t)(arg & 0xFFFF) * k);
-        vtx_const_set(rsx, attr, word * 2 + 1, (float)(int16_t)(arg >> 16) * k);
+        } else {                                      /* DATA4S: 0x1980..0x19FC */
+            const u32 rel = m - 0x1980u;
+            const u32 attr = rel >> 3;
+            const u32 word = (rel >> 2) & 1u;
+            u32* dst = &rsx->regs[(M_VTX_ATTR_4F + attr * 0x10) >> 2];
+            dst[word * 2u + 0u] = vtx_f32_bits((float)(int16_t)(arg & 0xFFFF));
+            dst[word * 2u + 1u] = vtx_f32_bits((float)(int16_t)(arg >> 16));
+        }
+        return;
+    }
+    {                                                 /* DATA1F: 0x1E40..0x1E7C */
+        const u32 attr = (m - 0x1E40u) >> 2;
+        u32* dst = &rsx->regs[(M_VTX_ATTR_4F + attr * 0x10) >> 2];
+        dst[0] = arg;
+        dst[1] = 0u;
+        dst[2] = 0u;
+        dst[3] = one;
     }
 }
 
@@ -363,7 +394,7 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
      * vp[] and constants[]: Tornado Outbreak's c[461] held two copies of a
      * "load constant 461" command header, i.e. FIFO words stored as shader
      * constants. Drop it, and say what it was. */
-    if (__builtin_expect(idx >= RSX_DSP_NUM_REGS, 0)) {
+    if (RSX_DSP_UNLIKELY(idx >= RSX_DSP_NUM_REGS)) {
         static int n = 0;
         if ((n < 8 && n++ < 8))
             fprintf(stderr, "[rsx-dispatch] method 0x%05X (arg 0x%08X) out of range -- dropped\n",
@@ -455,27 +486,38 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
         break;
     }
 
-    /* Vertex-constant folding (excludes the empty 0x1600..0x187F hole where
-     * VTXBUF_OFFSET, VTXFMT, IDXBUF, and TEX_SIZE1 live). */
-    if ((method - 0x1880u) < 0x180u || (method - 0x1500u) < 0x100u ||
-        (method - 0x1E40u) < 0x40u  || (method - 0x0A80u) < 0x80u) {
+    /* Remaining special write windows as a range tree. Everything else is a
+     * plain register store (already recorded above): the 0x1600..0x187F hole
+     * where VTXBUF_OFFSET/VTXFMT/IDXBUF/TEX_SIZE1 and 0x1A00..0x1E3F texture /
+     * 4F attribute state live fall out in three compares. */
+    if (method >= 0x1880u) {
+        if (method < 0x1A00u ||
+            (method >= 0x1E40u && method < 0x1E80u))
+            vtx_const_fold(rsx, method, arg);
+        return;
+    }
+    if (method >= 0x1500u) {
+        if (method < 0x1600u)
+            vtx_const_fold(rsx, method, arg);
+        return;
+    }
+    if (method >= M_VP_UPLOAD_INST) {
+        /* Transform program upload window: word goes to instruction slot
+         * VP_UPLOAD_FROM_ID; the load pointer advances after every completed
+         * vec4 (hardware auto-increment, confirmed against the RPCS3 oracle). */
+        if (method < M_VP_UPLOAD_INST + 32u * 4u) {
+            const u32 lane = ((method - M_VP_UPLOAD_INST) >> 2) & 3;
+            u32* load = &rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
+            const u32 pos = *load * 4 + lane;
+            if (RSX_DSP_LIKELY(pos < RSX_DSP_VP_WORDS))
+                rsx->vp[pos] = arg;
+            if (lane == 3)
+                (*load)++;
+        }
+        return;
+    }
+    if (method >= 0x0A80u && method < 0x0B00u)
         vtx_const_fold(rsx, method, arg);
-        return;
-    }
-
-    /* Transform program upload window: word goes to instruction slot
-     * VP_UPLOAD_FROM_ID; the load pointer advances after every completed
-     * vec4 (hardware auto-increment, confirmed against the RPCS3 oracle). */
-    if ((method - M_VP_UPLOAD_INST) < 32u * 4u) {
-        const u32 lane = ((method - M_VP_UPLOAD_INST) >> 2) & 3;
-        u32* load = &rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
-        const u32 pos = *load * 4 + lane;
-        if (RSX_DSP_LIKELY(pos < RSX_DSP_VP_WORDS))
-            rsx->vp[pos] = arg;
-        if (lane == 3)
-            (*load)++;
-        return;
-    }
 }
 
 /* ---- getters ----------------------------------------------------------- */
@@ -530,19 +572,17 @@ void rsx_dsp_get_viewport(const rsx_dispatch* rsx, rsx_dsp_viewport* out)
     out->w = h >> 16;
     out->y = v & 0xFFFF;
     out->h = v >> 16;
-    for (u32 i = 0; i < 4; i++) {
-        const u32 t = rsx_dsp_reg(rsx, M_VIEWPORT_TRANSLATE + i * 4);
-        const u32 s = rsx_dsp_reg(rsx, M_VIEWPORT_SCALE + i * 4);
-        memcpy(&out->translate[i], &t, 4);
-        memcpy(&out->scale[i], &s, 4);
-    }
+    /* Both 4-float blocks are contiguous register runs. */
+    memcpy(out->translate, &rsx->regs[M_VIEWPORT_TRANSLATE >> 2], 16);
+    memcpy(out->scale, &rsx->regs[M_VIEWPORT_SCALE >> 2], 16);
 }
 
 void rsx_dsp_get_vertex_attr(const rsx_dispatch* rsx, u32 index, rsx_dsp_vertex_attr* out)
 {
-    memset(out, 0, sizeof(*out));
-    if (index >= RSX_DSP_NUM_VERTEX_ATTR)
+    if (index >= RSX_DSP_NUM_VERTEX_ATTR) {
+        memset(out, 0, sizeof(*out));
         return;
+    }
     const u32 fmt = rsx_dsp_reg(rsx, M_VTXFMT + index * 4);
     const u32 off = rsx_dsp_reg(rsx, M_VTXBUF_OFFSET + index * 4);
     out->type      = fmt & 7;
@@ -555,9 +595,10 @@ void rsx_dsp_get_vertex_attr(const rsx_dispatch* rsx, u32 index, rsx_dsp_vertex_
 
 void rsx_dsp_get_texture(const rsx_dispatch* rsx, u32 unit, rsx_dsp_texture* out)
 {
-    memset(out, 0, sizeof(*out));
-    if (unit >= RSX_DSP_NUM_TEXTURES)
+    if (unit >= RSX_DSP_NUM_TEXTURES) {
+        memset(out, 0, sizeof(*out));
         return;
+    }
     const u32 base = M_TEX_OFFSET + unit * 0x20;
     const u32 fmt  = rsx_dsp_reg(rsx, base + 0x04);
     out->offset    = rsx_dsp_reg(rsx, base);
@@ -583,9 +624,10 @@ void rsx_dsp_get_texture(const rsx_dispatch* rsx, u32 unit, rsx_dsp_texture* out
 void rsx_dsp_get_vertex_texture(const rsx_dispatch* rsx, u32 unit,
                                 rsx_dsp_vertex_texture* out)
 {
-    memset(out, 0, sizeof(*out));
-    if (unit >= RSX_DSP_NUM_VERTEX_TEXTURES)
+    if (unit >= RSX_DSP_NUM_VERTEX_TEXTURES) {
+        memset(out, 0, sizeof(*out));
         return;
+    }
     const u32 base = M_VERTEX_TEXTURE + unit * 0x20;
     const u32 fmt  = rsx_dsp_reg(rsx, base + 0x04);
     out->offset    = rsx_dsp_reg(rsx, base + 0x00);
@@ -654,19 +696,16 @@ u32 rsx_dsp_restart_index(const rsx_dispatch* rsx)
 
 void rsx_dsp_vertex_default(const rsx_dispatch* rsx, u32 index, float out[4])
 {
+    if (index < RSX_DSP_NUM_VERTEX_ATTR) {
+        const u32 base = (M_VTX_ATTR_4F + index * 0x10) >> 2;
+        const u32* w = &rsx->regs[base];
+        if (w[0] | w[1] | w[2] | w[3]) {
+            memcpy(out, w, 16);
+            return;
+        }
+    }
     out[0] = out[1] = out[2] = 0.0f;
     out[3] = 1.0f;
-    if (index >= RSX_DSP_NUM_VERTEX_ATTR)
-        return;
-    u32 w[4];
-    u32 any = 0;
-    for (u32 i = 0; i < 4; i++) {
-        w[i] = rsx_dsp_reg(rsx, M_VTX_ATTR_4F + index * 0x10 + i * 4);
-        any |= w[i];
-    }
-    if (!any)
-        return;   /* never written: hardware default (0,0,0,1) */
-    memcpy(out, w, 16);
 }
 
 void rsx_dsp_get_index_array(const rsx_dispatch* rsx, rsx_dsp_index_array* out)

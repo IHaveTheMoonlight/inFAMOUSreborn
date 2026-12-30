@@ -1,0 +1,276 @@
+namespace ps3_spu
+
+// ============================================================================
+// Portable Cell SPU 128-bit Vector Batch Kernels
+//
+// Pure-memory, zero-allocation kernels for SPU quadword byte shuffles, byte
+// rotates, gather-bit reductions and SAD accumulation.  Everything is built
+// from portable `std.simd.u8x16` / `std.simd.u32x4` operations; no host-specific
+// layout or hardware feature is assumed.
+//
+// Buffer conventions match the Cell SPU big-endian byte order used by
+// `helpers.blood`: a quadword is 16 consecutive bytes in SPU byte order, and
+// byte 0 is the preferred-slot byte (most significant byte of word 0).
+//
+// Return value: the number of quadwords processed (`quad_count`) on success,
+// or -1 when any slice bound is exceeded or an argument is invalid.  On error
+// no output is written.
+// ============================================================================
+
+// Per-quadword selector weights for the gather-bit kernels.
+// `gb`:  bit 3 <- byte 3 LSB, bit 2 <- byte 7, bit 1 <- byte 11, bit 0 <- byte 15.
+priv const SPU_SHUF_GB_LO: [u8; 16] = [
+    0u8, 0u8, 0u8, 8u8,
+    0u8, 0u8, 0u8, 4u8,
+    0u8, 0u8, 0u8, 2u8,
+    0u8, 0u8, 0u8, 1u8,
+]
+
+// `gbh`: byte 1 LSB -> bit 7, byte 3 -> bit 6, ..., byte 15 -> bit 0.
+priv const SPU_SHUF_GBH_LO: [u8; 16] = [
+    0u8, 128u8, 0u8, 64u8,
+    0u8, 32u8, 0u8, 16u8,
+    0u8, 8u8, 0u8, 4u8,
+    0u8, 2u8, 0u8, 1u8,
+]
+
+// `gbb`: byte 0 LSB -> bit 15, ..., byte 15 -> bit 0.
+priv const SPU_SHUF_GBB_HI: [u8; 16] = [
+    128u8, 64u8, 32u8, 16u8,
+    8u8, 4u8, 2u8, 1u8,
+    0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8,
+]
+
+priv const SPU_SHUF_GBB_LO: [u8; 16] = [
+    0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8,
+    128u8, 64u8, 32u8, 16u8,
+    8u8, 4u8, 2u8, 1u8,
+]
+
+// Identity byte-index table used to build per-shift rotqby index vectors.
+priv const SPU_SHUF_INDEX: [u8; 16] = [
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+    8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+]
+
+// ----------------------------------------------------------------------------
+// 1. shufb batch kernel
+//
+// Exact Cell SPU `shufb` selector semantics per byte t of each quadword:
+//   0x00..0x0F -> a_buf[t], 0x10..0x1F -> b_buf[t]
+//   0x20..0x7F -> alias a/b via selector & 0x1F (bit 5 ignored)
+//   0x80..0xBF -> 0x00
+//   0xC0..0xDF -> 0xFF
+//   0xE0..0xFF -> 0x80
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spu_shufb_batch(
+    a_buf: [u8],
+    b_buf: [u8],
+    pat_buf: [u8],
+    mut out_buf: [u8],
+    quad_count: u32,
+) -> i32 {
+    let n = quad_count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let byte_len = n * 16u64
+    if byte_len > a_buf.len()
+        || byte_len > b_buf.len()
+        || byte_len > pat_buf.len()
+        || byte_len > out_buf.len() {
+        return -1i32
+    }
+
+    let mask_0f = std.simd.u8x16.splat(0x0Fu8)
+    let bit_10 = std.simd.u8x16.splat(0x10u8)
+    let mask_c0 = std.simd.u8x16.splat(0xC0u8)
+    let sel_80 = std.simd.u8x16.splat(0x80u8)
+    let mask_e0 = std.simd.u8x16.splat(0xE0u8)
+    let sel_c0 = std.simd.u8x16.splat(0xC0u8)
+    let sel_e0 = std.simd.u8x16.splat(0xE0u8)
+    let zero = std.simd.u8x16.splat(0x00u8)
+    let ones = std.simd.u8x16.splat(0xFFu8)
+    let sign80 = std.simd.u8x16.splat(0x80u8)
+
+    let i: u64 = 0u64
+    while i < n {
+        let off = i * 16u64
+        let av = std.simd.u8x16.load(a_buf, off)
+        let bv = std.simd.u8x16.load(b_buf, off)
+        let cv = std.simd.u8x16.load(pat_buf, off)
+
+        let idx = cv & mask_0f
+        let from_a = std.simd.u8x16.swizzle(av, idx)
+        let from_b = std.simd.u8x16.swizzle(bv, idx)
+        let picked = std.simd.u8x16.select((cv & bit_10) != zero, from_b, from_a)
+
+        let r0 = std.simd.u8x16.select((cv & mask_c0) == sel_80, zero, picked)
+        let r1 = std.simd.u8x16.select((cv & mask_e0) == sel_c0, ones, r0)
+        let r2 = std.simd.u8x16.select((cv & mask_e0) == sel_e0, sign80, r1)
+        std.simd.u8x16.store(r2, mut out_buf, off)
+        i += 1u64
+    }
+
+    quad_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. rotqby batch kernel
+//
+// Rotates each 16-byte quadword left by `shift_bytes & 15` bytes, i.e.
+// out[t] = in[(t + (shift_bytes & 15)) & 15] (Cell SPU `rotqby`).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spu_rotqby_batch(
+    in_buf: [u8],
+    shift_bytes: u32,
+    mut out_buf: [u8],
+    quad_count: u32,
+) -> i32 {
+    let n = quad_count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let byte_len = n * 16u64
+    if byte_len > in_buf.len() || byte_len > out_buf.len() {
+        return -1i32
+    }
+
+    let sh = shift_bytes & 15u32
+    let i: u64 = 0u64
+    if sh == 0u32 {
+        while i < n {
+            let off = i * 16u64
+            let v = std.simd.u8x16.load(in_buf, off)
+            std.simd.u8x16.store(v, mut out_buf, off)
+            i += 1u64
+        }
+        return quad_count.to_i32()
+    }
+
+    let mask_0f = std.simd.u8x16.splat(0x0Fu8)
+    let base = std.simd.u8x16.from_array(SPU_SHUF_INDEX)
+    let idx = (base + std.simd.u8x16.splat(sh.to_u8())) & mask_0f
+    while i < n {
+        let off = i * 16u64
+        let v = std.simd.u8x16.load(in_buf, off)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(v, idx), mut out_buf, off)
+        i += 1u64
+    }
+
+    quad_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. gb / gbh / gbb gather-bits batch kernel
+//
+// Writes one mask per quadword to `out_masks`:
+//   mode 0 (`gb`):  4 bits  from the four word LSBs (bytes 3, 7, 11, 15)
+//   mode 1 (`gbh`): 8 bits  from the eight halfword LSBs (odd bytes)
+//   mode 2 (`gbb`): 16 bits from all sixteen byte LSBs
+// Bit ordering matches helpers.blood `spu_gb` / `spu_gbh` / `spu_gbb`:
+// the earliest SPU byte/halfword/word supplies the most significant bit.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spu_gather_bits_batch(
+    in_buf: [u8],
+    mut out_masks: [u32],
+    quad_count: u32,
+    mode: u32,
+) -> i32 {
+    if mode > 2u32 {
+        return -1i32
+    }
+    let n = quad_count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n * 16u64 > in_buf.len() || n > out_masks.len() {
+        return -1i32
+    }
+
+    let zero16 = std.simd.u8x16.splat(0u8)
+    let one16 = std.simd.u8x16.splat(1u8)
+    let w_hi = if mode == 2u32 {
+        std.simd.u8x16.from_array(SPU_SHUF_GBB_HI)
+    } else {
+        zero16
+    }
+    let w_lo = if mode == 2u32 {
+        std.simd.u8x16.from_array(SPU_SHUF_GBB_LO)
+    } else if mode == 1u32 {
+        std.simd.u8x16.from_array(SPU_SHUF_GBH_LO)
+    } else {
+        std.simd.u8x16.from_array(SPU_SHUF_GB_LO)
+    }
+    let zero32 = std.simd.u32x4.splat(0u32)
+
+    let i: u64 = 0u64
+    while i < n {
+        let v = std.simd.u8x16.load(in_buf, i * 16u64)
+        let lsb = v & one16
+        let hi = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, lsb, w_hi))
+        let lo = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, lsb, w_lo))
+        out_masks[i] = (hi << 8u32) | lo
+        i += 1u64
+    }
+
+    quad_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 4. absdb + sumb SAD batch kernel
+//
+// For each quadword computes `absdb` (unsigned byte absolute differences)
+// followed by `sumb`-style horizontal 4-byte sums (four halfwords, one per
+// big-endian word) and stores their 32-bit sum in `out_sad[q]`.  This is the
+// standard SPU video/motion/occlusion block SAD (0..4080 per quadword).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spu_absdb_sum2i_batch(
+    a_buf: [u8],
+    b_buf: [u8],
+    mut out_sad: [u32],
+    quad_count: u32,
+) -> i32 {
+    let n = quad_count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let byte_len = n * 16u64
+    if byte_len > a_buf.len() || byte_len > b_buf.len() || n > out_sad.len() {
+        return -1i32
+    }
+
+    let ones = std.simd.u8x16.splat(1u8)
+    let zero32 = std.simd.u32x4.splat(0u32)
+
+    let i: u64 = 0u64
+    while i < n {
+        let off = i * 16u64
+        let av = std.simd.u8x16.load(a_buf, off)
+        let bv = std.simd.u8x16.load(b_buf, off)
+        let diff = std.simd.u8x16.wrapping_sub(
+            std.simd.u8x16.max(av, bv),
+            std.simd.u8x16.min(av, bv),
+        )
+        // `sumb` horizontal 4-byte sums into four halfwords, then sum them.
+        let word_sums = std.simd.u8x16.udot(zero32, diff, ones)
+        out_sad[i] = std.simd.u32x4.reduce_add(word_sums)
+        i += 1u64
+    }
+
+    quad_count.to_i32()
+}

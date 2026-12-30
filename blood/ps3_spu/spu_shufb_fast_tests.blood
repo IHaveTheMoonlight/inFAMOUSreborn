@@ -1,0 +1,609 @@
+namespace ps3_spu
+
+// ============================================================================
+// Unit, Parity, Bounds and Zero-Alloc Tests for spu_shufb_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn spu_shuf_t_byte(seed: u64, i: u64) -> u8 {
+    (((seed * 131u64) + (i * 37u64) + ((i >> 4u64) * 17u64)) ^ 0xA5u64).to_u8()
+}
+
+@overflow(wrap)
+priv fn spu_shuf_t_fill(mut buf: [u8], count: u64, seed: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        buf[i] = spu_shuf_t_byte(seed, i)
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn spu_shuf_t_all_u8(buf: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn spu_shuf_t_all_u32(buf: [u32], value: u32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn spu_shuf_t_u128_be(buf: [u8], off: u64) -> ps3_core.U128 {
+    let tmp: [u8; 16] = [0u8; 16]
+    let k: u64 = 0u64
+    while k < 16u64 {
+        tmp[k] = buf[off + k]
+        k += 1u64
+    }
+    ps3_core.U128.from_be_bytes(tmp)
+}
+
+// Zero-allocation budget wrappers for the four public kernels.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_shuf_t_za_shufb(
+    a_buf: [u8],
+    b_buf: [u8],
+    pat_buf: [u8],
+    mut out_buf: [u8],
+    quad_count: u32,
+) -> i32 {
+    native_spu_shufb_batch(a_buf, b_buf, pat_buf, mut out_buf, quad_count)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_shuf_t_za_rotqby(
+    in_buf: [u8],
+    shift_bytes: u32,
+    mut out_buf: [u8],
+    quad_count: u32,
+) -> i32 {
+    native_spu_rotqby_batch(in_buf, shift_bytes, mut out_buf, quad_count)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_shuf_t_za_gather(
+    in_buf: [u8],
+    mut out_masks: [u32],
+    quad_count: u32,
+    mode: u32,
+) -> i32 {
+    native_spu_gather_bits_batch(in_buf, mut out_masks, quad_count, mode)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_shuf_t_za_sad(
+    a_buf: [u8],
+    b_buf: [u8],
+    mut out_sad: [u32],
+    quad_count: u32,
+) -> i32 {
+    native_spu_absdb_sum2i_batch(a_buf, b_buf, mut out_sad, quad_count)
+}
+
+// ----------------------------------------------------------------------------
+// Test 1: shufb special selector bands and exhaustive 0..255 parity
+// ----------------------------------------------------------------------------
+
+test "spu_shufb_batch special ranges and exhaustive parity" {
+    let a: [u8; 16] = [
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+    ]
+    let b: [u8; 16] = [
+        0x20u8, 0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8, 0x27u8,
+        0x28u8, 0x29u8, 0x2Au8, 0x2Bu8, 0x2Cu8, 0x2Du8, 0x2Eu8, 0x2Fu8,
+    ]
+    let pat: [u8; 16] = [
+        0x00u8, 0x0Fu8, 0x10u8, 0x1Fu8,
+        0x80u8, 0xBFu8, 0xC0u8, 0xDFu8,
+        0xE0u8, 0xFFu8, 0x20u8, 0x3Fu8,
+        0x40u8, 0x7Fu8, 0x9Au8, 0xCEu8,
+    ]
+    let out: [u8; 16] = [0u8; 16]
+    assert native_spu_shufb_batch(a, b, pat, mut out, 1u32) == 1i32
+    assert out[0] == 0x10u8 && out[1] == 0x1Fu8 && out[2] == 0x20u8 && out[3] == 0x2Fu8
+    assert out[4] == 0x00u8 && out[5] == 0x00u8
+    assert out[6] == 0xFFu8 && out[7] == 0xFFu8
+    assert out[8] == 0x80u8 && out[9] == 0x80u8
+    assert out[10] == 0x10u8 && out[11] == 0x2Fu8
+    assert out[12] == 0x10u8 && out[13] == 0x2Fu8
+    assert out[14] == 0x00u8 && out[15] == 0xFFu8
+
+    // Every boundary value in the three special bands.
+    let band_pat: [u8; 16] = [
+        0x7Fu8, 0x80u8, 0x9Fu8, 0xBFu8,
+        0xC0u8, 0xCFu8, 0xDFu8, 0xE0u8,
+        0xE1u8, 0xEFu8, 0xF0u8, 0xFFu8,
+        0x00u8, 0x1Fu8, 0x2Au8, 0x35u8,
+    ]
+    let band_out: [u8; 16] = [0u8; 16]
+    assert native_spu_shufb_batch(a, b, band_pat, mut band_out, 1u32) == 1i32
+    assert band_out[0] == 0x2Fu8
+    assert band_out[1] == 0x00u8 && band_out[2] == 0x00u8 && band_out[3] == 0x00u8
+    assert band_out[4] == 0xFFu8 && band_out[5] == 0xFFu8 && band_out[6] == 0xFFu8
+    assert band_out[7] == 0x80u8 && band_out[8] == 0x80u8 && band_out[9] == 0x80u8
+    assert band_out[10] == 0x80u8 && band_out[11] == 0x80u8
+    assert band_out[12] == 0x10u8 && band_out[13] == 0x2Fu8
+    assert band_out[14] == 0x1Au8 && band_out[15] == 0x25u8
+
+    // Exhaustive selector coverage: 16 quadwords x 16 bytes = all 256 values.
+    let a_big: [u8; 256] = [0u8; 256]
+    let b_big: [u8; 256] = [0u8; 256]
+    let pat_big: [u8; 256] = [0u8; 256]
+    let out_big: [u8; 256] = [0u8; 256]
+    let q: u64 = 0u64
+    while q < 16u64 {
+        let j: u64 = 0u64
+        while j < 16u64 {
+            let off = q * 16u64 + j
+            a_big[off] = spu_shuf_t_byte(11u64 + q, j)
+            b_big[off] = spu_shuf_t_byte(71u64 + q, j)
+            pat_big[off] = (q * 16u64 + j).to_u8()
+            j += 1u64
+        }
+        q += 1u64
+    }
+    assert native_spu_shufb_batch(a_big, b_big, pat_big, mut out_big, 16u32) == 16i32
+    q = 0u64
+    while q < 16u64 {
+        let ua = spu_shuf_t_u128_be(a_big, q * 16u64)
+        let ub = spu_shuf_t_u128_be(b_big, q * 16u64)
+        let up = spu_shuf_t_u128_be(pat_big, q * 16u64)
+        let want = spu_shufb_ref(ua, ub, up).to_be_bytes()
+        let j: u64 = 0u64
+        while j < 16u64 {
+            assert out_big[q * 16u64 + j] == want[j]
+            j += 1u64
+        }
+        q += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 2: shufb zero-count, guard bytes and out-of-bounds rejection
+// ----------------------------------------------------------------------------
+
+test "spu_shufb_batch zero count and oob safety" {
+    let a: [u8; 48] = [0u8; 48]
+    let b: [u8; 48] = [0u8; 48]
+    let pat: [u8; 48] = [0u8; 48]
+    let out: [u8; 48] = [0xEEu8; 48]
+    spu_shuf_t_fill(mut a, 48u64, 3u64)
+    spu_shuf_t_fill(mut b, 48u64, 9u64)
+    spu_shuf_t_fill(mut pat, 48u64, 17u64)
+
+    assert native_spu_shufb_batch(a, b, pat, mut out, 2u32) == 2i32
+    // Bytes past the 2 processed quadwords must stay untouched.
+    let g: u64 = 32u64
+    while g < 48u64 {
+        assert out[g] == 0xEEu8
+        g += 1u64
+    }
+
+    // Zero count succeeds and writes nothing.
+    let zero_out: [u8; 16] = [0xEEu8; 16]
+    assert native_spu_shufb_batch(a, b, pat, mut zero_out, 0u32) == 0i32
+    assert spu_shuf_t_all_u8(zero_out, 0xEEu8)
+
+    // Short input/output slices reject without touching output.
+    let short: [u8; 31] = [0u8; 31]
+    let full: [u8; 32] = [0u8; 32]
+    let oob_out: [u8; 32] = [0xEEu8; 32]
+    assert native_spu_shufb_batch(short, full, full, mut oob_out, 2u32) == -1i32
+    assert spu_shuf_t_all_u8(oob_out, 0xEEu8)
+    assert native_spu_shufb_batch(full, short, full, mut oob_out, 2u32) == -1i32
+    assert spu_shuf_t_all_u8(oob_out, 0xEEu8)
+    assert native_spu_shufb_batch(full, full, short, mut oob_out, 2u32) == -1i32
+    assert spu_shuf_t_all_u8(oob_out, 0xEEu8)
+    assert native_spu_shufb_batch(full, full, full, mut short, 2u32) == -1i32
+
+    // Counts that cannot be represented in the i32 return value are rejected.
+    assert native_spu_shufb_batch(a, b, pat, mut out, 0x80000000u32) == -1i32
+    assert native_spu_shufb_batch(a, b, pat, mut out, 0xFFFFFFFFu32) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Test 3: rotqby all 16 shifts, high-bit masking and helpers.blood parity
+// ----------------------------------------------------------------------------
+
+test "spu_shufb rotqby batch all shifts 0..15 parity" {
+    // Explicit byte-level check: left rotate by 1 and 15.
+    let seq: [u8; 16] = [
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8,
+        0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8, 0x10u8,
+    ]
+    let seq_out: [u8; 16] = [0u8; 16]
+    assert native_spu_rotqby_batch(seq, 1u32, mut seq_out, 1u32) == 1i32
+    assert seq_out[0] == 0x02u8 && seq_out[14] == 0x10u8 && seq_out[15] == 0x01u8
+    assert native_spu_rotqby_batch(seq, 15u32, mut seq_out, 1u32) == 1i32
+    assert seq_out[0] == 0x10u8 && seq_out[1] == 0x01u8 && seq_out[15] == 0x0Fu8
+    // Shift count is masked to 4 bits.
+    assert native_spu_rotqby_batch(seq, 17u32, mut seq_out, 1u32) == 1i32
+    assert seq_out[0] == 0x02u8 && seq_out[15] == 0x01u8
+    assert native_spu_rotqby_batch(seq, 0xFFFFFFFFu32, mut seq_out, 1u32) == 1i32
+    assert seq_out[0] == 0x10u8 && seq_out[15] == 0x0Fu8
+
+    // All 16 shifts across 3 independent quadwords vs helpers.blood.
+    let in_buf: [u8; 48] = [0u8; 48]
+    let out_buf: [u8; 48] = [0u8; 48]
+    let i: u64 = 0u64
+    while i < 48u64 {
+        in_buf[i] = spu_shuf_t_byte(23u64, i)
+        i += 1u64
+    }
+    let sh: u32 = 0u32
+    while sh < 16u32 {
+        assert native_spu_rotqby_batch(in_buf, sh, mut out_buf, 3u32) == 3i32
+        let q: u64 = 0u64
+        while q < 3u64 {
+            let u = spu_shuf_t_u128_be(in_buf, q * 16u64)
+            let want = spu_rotqbyi(u, sh.to_i32()).to_be_bytes()
+            let j: u64 = 0u64
+            while j < 16u64 {
+                assert out_buf[q * 16u64 + j] == want[j]
+                j += 1u64
+            }
+            q += 1u64
+        }
+        // High bits above the low nibble do not change the rotation.
+        assert native_spu_rotqby_batch(in_buf, sh + 0x100u32, mut out_buf, 3u32) == 3i32
+        q = 0u64
+        while q < 3u64 {
+            let u = spu_shuf_t_u128_be(in_buf, q * 16u64)
+            let want = spu_rotqbyi(u, sh.to_i32()).to_be_bytes()
+            let j: u64 = 0u64
+            while j < 16u64 {
+                assert out_buf[q * 16u64 + j] == want[j]
+                j += 1u64
+            }
+            q += 1u64
+        }
+        sh += 1u32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 4: rotqby zero-count, guard bytes and out-of-bounds rejection
+// ----------------------------------------------------------------------------
+
+test "spu_shufb rotqby batch zero count and oob safety" {
+    let in_buf: [u8; 48] = [0u8; 48]
+    let out_buf: [u8; 48] = [0xEEu8; 48]
+    spu_shuf_t_fill(mut in_buf, 48u64, 29u64)
+
+    assert native_spu_rotqby_batch(in_buf, 7u32, mut out_buf, 2u32) == 2i32
+    let g: u64 = 32u64
+    while g < 48u64 {
+        assert out_buf[g] == 0xEEu8
+        g += 1u64
+    }
+
+    let zero_out: [u8; 16] = [0xEEu8; 16]
+    assert native_spu_rotqby_batch(in_buf, 3u32, mut zero_out, 0u32) == 0i32
+    assert spu_shuf_t_all_u8(zero_out, 0xEEu8)
+
+    let short: [u8; 31] = [0u8; 31]
+    let full: [u8; 32] = [0u8; 32]
+    let oob_out: [u8; 32] = [0xEEu8; 32]
+    assert native_spu_rotqby_batch(short, 1u32, mut oob_out, 2u32) == -1i32
+    assert spu_shuf_t_all_u8(oob_out, 0xEEu8)
+    assert native_spu_rotqby_batch(full, 1u32, mut short, 2u32) == -1i32
+    assert native_spu_rotqby_batch(in_buf, 1u32, mut out_buf, 0x80000000u32) == -1i32
+    assert native_spu_rotqby_batch(in_buf, 1u32, mut out_buf, 0xFFFFFFFFu32) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Test 5: gather-bits gb/gbh/gbb bit ordering and helpers.blood parity
+// ----------------------------------------------------------------------------
+
+test "spu_shufb gather_bits batch gb gbh gbb ordering and parity" {
+    let m1: [u32; 1] = [0u32]
+
+    // gb: word LSBs at bytes 3, 7, 11, 15 -> bits 3, 2, 1, 0.
+    let gb_all: [u8; 16] = [
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+    ]
+    assert native_spu_gather_bits_batch(gb_all, mut m1, 1u32, 0u32) == 1i32
+    assert m1[0] == 0xFu32
+    let gb_b3: [u8; 16] = [
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert native_spu_gather_bits_batch(gb_b3, mut m1, 1u32, 0u32) == 1i32
+    assert m1[0] == 0x8u32
+    let gb_b7: [u8; 16] = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert native_spu_gather_bits_batch(gb_b7, mut m1, 1u32, 0u32) == 1i32
+    assert m1[0] == 0x4u32
+    let gb_b11: [u8; 16] = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert native_spu_gather_bits_batch(gb_b11, mut m1, 1u32, 0u32) == 1i32
+    assert m1[0] == 0x2u32
+    let gb_b15: [u8; 16] = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+    ]
+    assert native_spu_gather_bits_batch(gb_b15, mut m1, 1u32, 0u32) == 1i32
+    assert m1[0] == 0x1u32
+
+    // gbh: odd byte LSBs, byte 1 -> bit 7 ... byte 15 -> bit 0.
+    let gbh_all: [u8; 16] = [
+        0x01u8, 0x01u8, 0x01u8, 0x01u8,
+        0x01u8, 0x01u8, 0x01u8, 0x01u8,
+        0x01u8, 0x01u8, 0x01u8, 0x01u8,
+        0x01u8, 0x01u8, 0x01u8, 0x01u8,
+    ]
+    assert native_spu_gather_bits_batch(gbh_all, mut m1, 1u32, 1u32) == 1i32
+    assert m1[0] == 0xFFu32
+    let gbh_b1: [u8; 16] = [
+        0x00u8, 0x01u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert native_spu_gather_bits_batch(gbh_b1, mut m1, 1u32, 1u32) == 1i32
+    assert m1[0] == 0x80u32
+    let gbh_b15: [u8; 16] = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+    ]
+    assert native_spu_gather_bits_batch(gbh_b15, mut m1, 1u32, 1u32) == 1i32
+    assert m1[0] == 0x01u32
+
+    // gbb: all sixteen byte LSBs, byte 0 -> bit 15 ... byte 15 -> bit 0.
+    let gbb_all: [u8; 16] = [0xFFu8; 16]
+    assert native_spu_gather_bits_batch(gbb_all, mut m1, 1u32, 2u32) == 1i32
+    assert m1[0] == 0xFFFFu32
+    let gbb_none: [u8; 16] = [0xFEu8; 16]
+    assert native_spu_gather_bits_batch(gbb_none, mut m1, 1u32, 2u32) == 1i32
+    assert m1[0] == 0x0000u32
+    let gbb_b0: [u8; 16] = [
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert native_spu_gather_bits_batch(gbb_b0, mut m1, 1u32, 2u32) == 1i32
+    assert m1[0] == 0x8000u32
+    let gbb_b7: [u8; 16] = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert native_spu_gather_bits_batch(gbb_b7, mut m1, 1u32, 2u32) == 1i32
+    assert m1[0] == 0x0100u32
+    let gbb_b8: [u8; 16] = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    assert native_spu_gather_bits_batch(gbb_b8, mut m1, 1u32, 2u32) == 1i32
+    assert m1[0] == 0x0080u32
+    let gbb_b15: [u8; 16] = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+    ]
+    assert native_spu_gather_bits_batch(gbb_b15, mut m1, 1u32, 2u32) == 1i32
+    assert m1[0] == 0x0001u32
+
+    // Multi-quadword parity with helpers.blood spu_gb/spu_gbh/spu_gbb.
+    let in_buf: [u8; 64] = [0u8; 64]
+    spu_shuf_t_fill(mut in_buf, 64u64, 37u64)
+    let out_masks: [u32; 4] = [0u32; 4]
+    let mode: u32 = 0u32
+    while mode < 3u32 {
+        assert native_spu_gather_bits_batch(in_buf, mut out_masks, 4u32, mode) == 4i32
+        let q: u64 = 0u64
+        while q < 4u64 {
+            let u = spu_shuf_t_u128_be(in_buf, q * 16u64)
+            let want = if mode == 0u32 {
+                spu_gb(u).w0
+            } else if mode == 1u32 {
+                spu_gbh(u).w0
+            } else {
+                spu_gbb(u).w0
+            }
+            assert out_masks[q] == want
+            q += 1u64
+        }
+        mode += 1u32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 6: gather-bits invalid mode, zero-count and out-of-bounds rejection
+// ----------------------------------------------------------------------------
+
+test "spu_shufb gather_bits batch invalid mode and oob safety" {
+    let in_buf: [u8; 48] = [0u8; 48]
+    spu_shuf_t_fill(mut in_buf, 48u64, 41u64)
+    let out_masks: [u32; 3] = [0xDEADBEEFu32; 3]
+
+    assert native_spu_gather_bits_batch(in_buf, mut out_masks, 2u32, 3u32) == -1i32
+    assert spu_shuf_t_all_u32(out_masks, 0xDEADBEEFu32)
+    assert native_spu_gather_bits_batch(in_buf, mut out_masks, 2u32, 0xFFFFFFFFu32) == -1i32
+    assert spu_shuf_t_all_u32(out_masks, 0xDEADBEEFu32)
+
+    // Valid modes with zero count succeed without writing.
+    let mode: u32 = 0u32
+    while mode < 3u32 {
+        assert native_spu_gather_bits_batch(in_buf, mut out_masks, 0u32, mode) == 0i32
+        assert spu_shuf_t_all_u32(out_masks, 0xDEADBEEFu32)
+        mode += 1u32
+    }
+
+    // Short input or output slices reject without writing.
+    let short_in: [u8; 31] = [0u8; 31]
+    assert native_spu_gather_bits_batch(short_in, mut out_masks, 2u32, 0u32) == -1i32
+    assert spu_shuf_t_all_u32(out_masks, 0xDEADBEEFu32)
+    let short_out: [u32; 1] = [0xDEADBEEFu32]
+    assert native_spu_gather_bits_batch(in_buf, mut short_out, 2u32, 0u32) == -1i32
+    assert short_out[0] == 0xDEADBEEFu32
+    assert native_spu_gather_bits_batch(in_buf, mut out_masks, 0x80000000u32, 0u32) == -1i32
+    assert native_spu_gather_bits_batch(in_buf, mut out_masks, 0xFFFFFFFFu32, 2u32) == -1i32
+    assert spu_shuf_t_all_u32(out_masks, 0xDEADBEEFu32)
+}
+
+// ----------------------------------------------------------------------------
+// Test 7: absdb + sumb SAD parity and bounds
+// ----------------------------------------------------------------------------
+
+test "spu_shufb absdb sum2i batch absdb sumb parity and oob safety" {
+    let a_const: [u8; 16] = [10u8; 16]
+    let b_const: [u8; 16] = [25u8; 16]
+    let sad1: [u32; 1] = [0u32]
+    assert native_spu_absdb_sum2i_batch(a_const, b_const, mut sad1, 1u32) == 1i32
+    assert sad1[0] == 240u32
+
+    let a_zero: [u8; 16] = [0x00u8; 16]
+    let b_ff: [u8; 16] = [0xFFu8; 16]
+    assert native_spu_absdb_sum2i_batch(a_zero, b_ff, mut sad1, 1u32) == 1i32
+    assert sad1[0] == 4080u32
+
+    assert native_spu_absdb_sum2i_batch(b_ff, b_ff, mut sad1, 1u32) == 1i32
+    assert sad1[0] == 0u32
+
+    // Multi-quadword parity vs helpers.blood spu_absdb + spu_sumb.
+    let a_buf: [u8; 64] = [0u8; 64]
+    let b_buf: [u8; 64] = [0u8; 64]
+    let out_sad: [u32; 5] = [0xDEADBEEFu32; 5]
+    spu_shuf_t_fill(mut a_buf, 64u64, 53u64)
+    spu_shuf_t_fill(mut b_buf, 64u64, 97u64)
+    assert native_spu_absdb_sum2i_batch(a_buf, b_buf, mut out_sad, 4u32) == 4i32
+    assert out_sad[4] == 0xDEADBEEFu32
+
+    let q: u64 = 0u64
+    while q < 4u64 {
+        let ua = spu_shuf_t_u128_be(a_buf, q * 16u64)
+        let ub = spu_shuf_t_u128_be(b_buf, q * 16u64)
+        let diff = spu_absdb(ua, ub)
+        let sums = spu_sumb(diff, spu_zero())
+        let want = (sums.w0 & 0xFFFFu32)
+            + (sums.w1 & 0xFFFFu32)
+            + (sums.w2 & 0xFFFFu32)
+            + (sums.w3 & 0xFFFFu32)
+        assert out_sad[q] == want
+        // sumb(diff, diff) duplicates each 4-byte sum in both halfwords.
+        let sums2 = spu_sumb(diff, diff)
+        let want2 = (sums2.w0 >> 16u32)
+            + (sums2.w1 >> 16u32)
+            + (sums2.w2 >> 16u32)
+            + (sums2.w3 >> 16u32)
+        assert want2 == want
+        q += 1u64
+    }
+
+    // Zero count succeeds and writes nothing.
+    let zero_sad: [u32; 1] = [0xDEADBEEFu32]
+    assert native_spu_absdb_sum2i_batch(a_buf, b_buf, mut zero_sad, 0u32) == 0i32
+    assert zero_sad[0] == 0xDEADBEEFu32
+
+    // Short input/output slices reject without writing.
+    let short_buf: [u8; 63] = [0u8; 63]
+    let oob_sad: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_spu_absdb_sum2i_batch(short_buf, b_buf, mut oob_sad, 4u32) == -1i32
+    assert spu_shuf_t_all_u32(oob_sad, 0xDEADBEEFu32)
+    assert native_spu_absdb_sum2i_batch(a_buf, short_buf, mut oob_sad, 4u32) == -1i32
+    assert spu_shuf_t_all_u32(oob_sad, 0xDEADBEEFu32)
+    assert native_spu_absdb_sum2i_batch(a_buf, b_buf, mut oob_sad, 5u32) == -1i32
+    assert spu_shuf_t_all_u32(oob_sad, 0xDEADBEEFu32)
+    assert native_spu_absdb_sum2i_batch(a_buf, b_buf, mut oob_sad, 0x80000000u32) == -1i32
+    assert spu_shuf_t_all_u32(oob_sad, 0xDEADBEEFu32)
+}
+
+// ----------------------------------------------------------------------------
+// Test 8: zero-allocation budget wrappers for all four kernels
+// ----------------------------------------------------------------------------
+
+test "spu_shufb_fast zero alloc budget wrappers" {
+    let a: [u8; 32] = [0u8; 32]
+    let b: [u8; 32] = [0u8; 32]
+    let pat: [u8; 32] = [0u8; 32]
+    spu_shuf_t_fill(mut a, 32u64, 61u64)
+    spu_shuf_t_fill(mut b, 32u64, 67u64)
+    let j: u64 = 0u64
+    while j < 32u64 {
+        pat[j] = (j % 16u64).to_u8()
+        j += 1u64
+    }
+
+    let out: [u8; 32] = [0u8; 32]
+    assert spu_shuf_t_za_shufb(a, b, pat, mut out, 2u32) == 2i32
+    let q0 = spu_shuf_t_u128_be(a, 0u64)
+    let q1 = spu_shuf_t_u128_be(b, 0u64)
+    let qp = spu_shuf_t_u128_be(pat, 0u64)
+    let want_shuf = spu_shufb_ref(q0, q1, qp).to_be_bytes()
+    j = 0u64
+    while j < 16u64 {
+        assert out[j] == want_shuf[j]
+        j += 1u64
+    }
+
+    assert spu_shuf_t_za_rotqby(a, 5u32, mut out, 2u32) == 2i32
+    let want_rot = spu_rotqbyi(q0, 5i32).to_be_bytes()
+    j = 0u64
+    while j < 16u64 {
+        assert out[j] == want_rot[j]
+        j += 1u64
+    }
+
+    let masks: [u32; 2] = [0u32; 2]
+    assert spu_shuf_t_za_gather(a, mut masks, 2u32, 0u32) == 2i32
+    assert masks[0] == spu_gb(q0).w0
+    assert masks[1] == spu_gb(spu_shuf_t_u128_be(a, 16u64)).w0
+    assert spu_shuf_t_za_gather(a, mut masks, 2u32, 1u32) == 2i32
+    assert masks[0] == spu_gbh(q0).w0
+    assert spu_shuf_t_za_gather(a, mut masks, 2u32, 2u32) == 2i32
+    assert masks[0] == spu_gbb(q0).w0
+
+    let sad: [u32; 2] = [0u32; 2]
+    assert spu_shuf_t_za_sad(a, b, mut sad, 2u32) == 2i32
+    let diff0 = spu_absdb(q0, q1)
+    let sums0 = spu_sumb(diff0, spu_zero())
+    let want_sad = (sums0.w0 & 0xFFFFu32)
+        + (sums0.w1 & 0xFFFFu32)
+        + (sums0.w2 & 0xFFFFu32)
+        + (sums0.w3 & 0xFFFFu32)
+    assert sad[0] == want_sad
+}

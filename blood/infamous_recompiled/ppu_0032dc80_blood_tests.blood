@@ -1,0 +1,1622 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, edge-case, OOB-safety, ordering & zero-allocation tests for
+// ppu_0032dc80_blood.blood:
+//   - native_ppu_00361a30_vtable_call
+//   - native_ppu_00361b78_vtable_call
+//   - native_ppu_0032db80_atomic_alloc
+//   - native_ppu_0032dc80_atomic_alloc
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn z0032_00361a30(
+    mut vm: [u8],
+    r1: u32,
+    r3: u32,
+    r4: u32,
+    lr: u32,
+    input_cr: u32,
+    call_out: Ppu0032CallOut,
+) -> Ppu00361A30Result {
+    native_ppu_00361a30_vtable_call(mut vm, r1, r3, r4, lr, input_cr, call_out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn z0032_00361b78(
+    mut vm: [u8],
+    r1: u32,
+    r3: u32,
+    r4: u32,
+    lr: u32,
+    input_cr: u32,
+    call_out: Ppu0032CallOut,
+) -> Ppu00361B78Result {
+    native_ppu_00361b78_vtable_call(mut vm, r1, r3, r4, lr, input_cr, call_out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn z0032_0032db80(
+    mut vm: [u8],
+    r1: u32,
+    r3: u32,
+    r5: u32,
+    r6: u32,
+    r7: u32,
+    r8: u32,
+    r9: u32,
+    lr: u64,
+    cr_after_pre_call: u32,
+    callback_out: Ppu0032CallOut,
+) -> Ppu0032DB80Result {
+    native_ppu_0032db80_atomic_alloc(
+        mut vm,
+        r1,
+        r3,
+        r5,
+        r6,
+        r7,
+        r8,
+        r9,
+        lr,
+        cr_after_pre_call,
+        callback_out,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn z0032_0032dc80(
+    mut vm: [u8],
+    stack_ea: u32,
+    out_ptr_ea: u32,
+    obj_ea: u32,
+    size_r5: u32,
+    callback_arg_r6: u32,
+    saved_r29: u32,
+    lr: u32,
+    cr_after_pre_call: u32,
+    callback_out: Ppu0032CallOut,
+) -> Ppu0032DC80Result {
+    native_ppu_0032dc80_atomic_alloc(
+        mut vm,
+        stack_ea,
+        out_ptr_ea,
+        obj_ea,
+        size_r5,
+        callback_arg_r6,
+        saved_r29,
+        lr,
+        cr_after_pre_call,
+        callback_out,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Test helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn t0032_put_u8(mut vm: [u8], ea: u32, value: u8) {
+    vm[ea.to_u64()] = value
+}
+
+@inline
+@overflow(wrap)
+priv fn t0032_put_u32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn t0032_put_u64(mut vm: [u8], ea: u32, value: u64) {
+    std.bytes.store_u64_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn t0032_get_u32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn t0032_get_u64(vm: [u8], ea: u32) -> u64 {
+    std.bytes.load_u64_be(vm, ea.to_u64())
+}
+
+@overflow(wrap)
+priv fn t0032_fill(mut vm: [u8], value: u8) {
+    let i: u64 = 0u64
+    while i < vm.len() {
+        vm[i] = value
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn t0032_copy(mut dst: [u8], src: [u8]) {
+    assert dst.len() == src.len()
+    let i: u64 = 0u64
+    while i < src.len() {
+        dst[i] = src[i]
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn t0032_assert_bytes_equal(a: [u8], b: [u8]) {
+    assert a.len() == b.len()
+    let i: u64 = 0u64
+    while i + 16u64 <= a.len() {
+        let va = std.simd.u8x16.to_array(std.simd.u8x16.load(a, i))
+        let vb = std.simd.u8x16.to_array(std.simd.u8x16.load(b, i))
+        let j: u64 = 0u64
+        while j < 16u64 {
+            assert va[j] == vb[j]
+            j += 1u64
+        }
+        i += 16u64
+    }
+    while i < a.len() {
+        assert a[i] == b[i]
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn t0032_cr0_zero(value: u32) -> u32 {
+    if (value & 0x80000000u32) != 0u32 {
+        8u32
+    } else if value == 0u32 {
+        2u32
+    } else {
+        4u32
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn t0032_cr_u32(a: u32, b: u32) -> u32 {
+    if a < b {
+        8u32
+    } else if a > b {
+        4u32
+    } else {
+        2u32
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn t0032_merge_cr0(cr: u32, cr0: u32) -> u32 {
+    (cr & 0xFFFFFFF0u32) | (cr0 & 0xFu32)
+}
+
+@inline
+@overflow(wrap)
+priv fn t0032_expected_db80_nocall_cr(
+    cr_in: u32,
+    limit: u32,
+    new32: u32,
+    combined: u32,
+    r6: u32,
+    result: u32,
+) -> u32 {
+    let cr_after_loop = (cr_in & 0x0FFFFFF0u32) | 0x20000004u32
+    let cr_limit = t0032_merge_cr0(cr_after_loop, t0032_cr_u32(limit, new32))
+    let cr_combined = t0032_merge_cr0(cr_limit, t0032_cr0_zero(combined))
+    let cr_r6 = t0032_merge_cr0(cr_combined, t0032_cr0_zero(r6))
+    if r6 == 0u32 {
+        cr_r6
+    } else {
+        t0032_merge_cr0(cr_r6, t0032_cr0_zero(result))
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn t0032_expected_db80_call_cr(
+    cr_in: u32,
+    limit: u32,
+    new32: u32,
+    combined: u32,
+    r6: u32,
+    result: u32,
+) -> u32 {
+    let cr_nocall = t0032_expected_db80_nocall_cr(
+        cr_in,
+        limit,
+        new32,
+        combined,
+        r6,
+        result,
+    )
+    t0032_merge_cr0(cr_nocall, t0032_cr0_zero(result))
+}
+
+@inline
+@overflow(wrap)
+priv fn t0032_call_out_zero() -> Ppu0032CallOut {
+    Ppu0032CallOut {
+        gpr1: 0u64,
+        gpr3: 0u64,
+        gpr4: 0u64,
+        gpr5: 0u64,
+        gpr7: 0u64,
+        gpr8: 0u64,
+        gpr9: 0u64,
+        gpr10: 0u64,
+        gpr11: 0u64,
+        gpr27: 0u64,
+        cr: 0u32,
+    }
+}
+
+// ============================================================================
+// 00361A30 tests
+// ============================================================================
+
+test "ppu_0032 00361a30 null descriptor path is exact" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t0032_fill(mut vm, 0x5Au8)
+
+    let r1: u32 = 0x1000u32
+    let r3: u32 = 0x0800u32
+    let r4: u32 = 0x0A00u32
+    let lr: u32 = 0xDEADBEEFu32
+    let input_cr: u32 = 0x1234567Fu32
+    let call_out = t0032_call_out_zero()
+
+    t0032_put_u32(mut vm, r4, 0u32)
+    t0032_put_u32(mut vm, r4.wrapping_add(4u32), 0x11223344u32)
+
+    let res = native_ppu_00361a30_vtable_call(
+        mut vm,
+        r1,
+        r3,
+        r4,
+        lr,
+        input_cr,
+        call_out,
+    )
+    assert res.ok
+    assert !res.did_call
+    assert res.cr0 == 2u32
+    assert res.descriptor_arg0 == 0u32
+    assert res.descriptor_arg1 == 0u32
+    assert res.vtable_ea == 0u32
+    assert res.method_desc_ea == 0u32
+    assert res.call_ctr == 0u32
+    assert res.call_toc == 0u32
+    assert res.call_r3 == 0u32
+    assert res.call_r4 == 0u32
+    assert res.call_r5 == 0u32
+    assert res.call_r9 == 0u32
+    assert res.call_r11 == 0u32
+    assert res.call_cr == 0u32
+    assert res.call_lr == 0u32
+
+    let stack_ea = r1.wrapping_sub(0x80u32)
+    assert res.stack_save_ea == stack_ea
+    assert res.stack_save_value == r1.to_u64()
+    assert t0032_get_u64(vm, stack_ea) == r1.to_u64()
+    assert vm[stack_ea.to_u64().wrapping_sub(1u64)] == 0x5Au8
+    assert vm[stack_ea.to_u64().wrapping_add(8u64)] == 0x5Au8
+    assert t0032_get_u32(vm, r4) == 0u32
+    assert t0032_get_u32(vm, r4.wrapping_add(4u32)) == 0x11223344u32
+
+    assert res.out_gpr0 == lr
+    assert res.out_gpr1 == r1
+    assert res.out_gpr3 == 0u32
+    assert res.out_gpr4 == 0u32
+    assert res.out_gpr9 == r3
+    assert res.out_gpr10 == 0u32
+    assert res.out_gpr11 == r4
+    assert res.out_cr == t0032_merge_cr0(input_cr, 2u32)
+    assert res.out_cr == 0x12345672u32
+    assert res.out_lr == lr
+}
+
+test "ppu_0032 00361a30 call path resolves vtable and epilogue" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t0032_fill(mut vm, 0x5Au8)
+
+    let r1: u32 = 0x1000u32
+    let r3: u32 = 0x0800u32
+    let r4: u32 = 0x0A00u32
+    let vtable: u32 = 0x0900u32
+    let method: u32 = 0x0B00u32
+    let lr: u32 = 0xCAFEBABEu32
+    let input_cr: u32 = 0xFFFFFFF5u32
+
+    t0032_put_u32(mut vm, r4, 0x00000040u32)
+    t0032_put_u32(mut vm, r4.wrapping_add(4u32), 0x000000A5u32)
+    t0032_put_u32(mut vm, r3, vtable)
+    t0032_put_u32(mut vm, vtable.wrapping_add(0x0Cu32), method)
+    t0032_put_u32(mut vm, method, 0x00361B78u32)
+    t0032_put_u32(mut vm, method.wrapping_add(4u32), 0x00ABCDEFu32)
+
+    let call_out = t0032_call_out_zero()
+    call_out.gpr1 = 0xF80u64
+    call_out.gpr3 = 0x00000077u64
+    call_out.gpr4 = 0x44444444u64
+    call_out.gpr5 = 0x55555555u64
+    call_out.gpr9 = 0x99999999u64
+    call_out.gpr11 = 0xBBBBBBBBu64
+    call_out.cr = 0x7654321Au32
+
+    let res = native_ppu_00361a30_vtable_call(
+        mut vm,
+        r1,
+        r3,
+        r4,
+        lr,
+        input_cr,
+        call_out,
+    )
+    assert res.ok
+    assert res.did_call
+    assert res.cr0 == 4u32
+    assert res.descriptor_arg0 == 0x40u32
+    assert res.descriptor_arg1 == 0xA5u32
+    assert res.vtable_ea == vtable
+    assert res.method_desc_ea == method
+    assert res.call_ctr == 0x00361B78u32
+    assert res.call_toc == 0x00ABCDEFu32
+    assert res.call_r3 == r3
+    assert res.call_r4 == 0x40u32
+    assert res.call_r5 == 0xA5u32
+    assert res.call_r9 == vtable
+    assert res.call_r11 == method
+    assert res.call_cr == t0032_merge_cr0(input_cr, 4u32)
+    assert res.call_cr == 0xFFFFFFF4u32
+    assert res.call_lr == lr
+
+    let stack_ea = r1.wrapping_sub(0x80u32)
+    assert t0032_get_u64(vm, stack_ea) == r1.to_u64()
+    assert vm[stack_ea.to_u64().wrapping_sub(1u64)] == 0x5Au8
+    assert vm[stack_ea.to_u64().wrapping_add(8u64)] == 0x5Au8
+    assert t0032_get_u32(vm, r4) == 0x40u32
+    assert t0032_get_u32(vm, r4.wrapping_add(4u32)) == 0xA5u32
+
+    assert res.out_gpr0 == lr
+    assert res.out_gpr1 == r1
+    assert res.out_gpr2 == 0x0078BFC0u32
+    assert res.out_gpr3 == 0x77u32
+    assert res.out_gpr4 == 0x44444444u32
+    assert res.out_gpr9 == 0x99999999u32
+    assert res.out_gpr10 == 0x77u32
+    assert res.out_gpr11 == 0xBBBBBBBBu32
+    assert res.out_cr == 0x7654321Au32
+    assert res.out_lr == lr
+}
+
+test "ppu_0032 00361a30 negative arg0 and post-call truncation/wrap" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t0032_fill(mut vm, 0x5Au8)
+
+    let r1: u32 = 0x1000u32
+    let r3: u32 = 0x0800u32
+    let r4: u32 = 0x0A00u32
+    let vtable: u32 = 0x0900u32
+    let method: u32 = 0x0B00u32
+    let lr: u32 = 0x01020304u32
+
+    t0032_put_u32(mut vm, r4, 0x80000000u32)
+    t0032_put_u32(mut vm, r4.wrapping_add(4u32), 0u32)
+    t0032_put_u32(mut vm, r3, vtable)
+    t0032_put_u32(mut vm, vtable.wrapping_add(0x0Cu32), method)
+    t0032_put_u32(mut vm, method, 0x11111111u32)
+    t0032_put_u32(mut vm, method.wrapping_add(4u32), 0x22222222u32)
+
+    let call_out = t0032_call_out_zero()
+    call_out.gpr1 = 0xFFFFFFF0u64
+    call_out.gpr3 = 0x123456789ABCDEF0u64
+    call_out.gpr4 = 0x1_00000044u64
+    call_out.gpr9 = 0x2_00000099u64
+    call_out.gpr11 = 0x3_000000BBu64
+    call_out.cr = 0x0000000Au32
+
+    let res = native_ppu_00361a30_vtable_call(
+        mut vm,
+        r1,
+        r3,
+        r4,
+        lr,
+        0u32,
+        call_out,
+    )
+    assert res.ok
+    assert res.did_call
+    assert res.cr0 == 8u32
+    assert res.call_cr == 8u32
+    assert res.call_r4 == 0x80000000u32
+    assert res.out_gpr1 == 0x70u32
+    assert res.out_gpr3 == 0x9ABCDEF0u32
+    assert res.out_gpr10 == 0x9ABCDEF0u32
+    assert res.out_gpr4 == 0x44u32
+    assert res.out_gpr9 == 0x99u32
+    assert res.out_gpr11 == 0xBBu32
+    assert res.out_cr == 0x0000000Au32
+}
+
+test "ppu_0032 00361a30 OOB never mutates vm and null path skips word1" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    let snap: [u8; 0x2000] = [0u8; 0x2000]
+    let call_out = t0032_call_out_zero()
+
+    // (a) Descriptor word 0 out of bounds.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_copy(mut snap, vm)
+    let r_a = native_ppu_00361a30_vtable_call(
+        mut vm, 0x1000u32, 0x0800u32, 0x1FFEu32, 1u32, 0u32, call_out,
+    )
+    assert !r_a.ok
+    t0032_assert_bytes_equal(vm, snap)
+
+    // (b) Stack save out of bounds through 32-bit address wrap.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x0A00u32, 0u32)
+    t0032_copy(mut snap, vm)
+    let r_b = native_ppu_00361a30_vtable_call(
+        mut vm, 0x40u32, 0x0800u32, 0x0A00u32, 1u32, 0u32, call_out,
+    )
+    assert !r_b.ok
+    t0032_assert_bytes_equal(vm, snap)
+
+    // (c) Null path does not read descriptor word 1 even when OOB.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x1FFCu32, 0u32)
+    let r_c = native_ppu_00361a30_vtable_call(
+        mut vm, 0x1000u32, 0x1FFEu32, 0x1FFCu32, 0x55u32, 0x0Fu32, call_out,
+    )
+    assert r_c.ok
+    assert !r_c.did_call
+    assert r_c.out_gpr3 == 0u32
+    assert t0032_get_u64(vm, 0x0F80u32) == 0x1000u64
+
+    // (d) Non-null descriptor with word 1 OOB: no stack write.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x1FFCu32, 1u32)
+    t0032_copy(mut snap, vm)
+    let r_d = native_ppu_00361a30_vtable_call(
+        mut vm, 0x1000u32, 0x0800u32, 0x1FFCu32, 1u32, 0u32, call_out,
+    )
+    assert !r_d.ok
+    t0032_assert_bytes_equal(vm, snap)
+
+    // (e) Non-null descriptor, object pointer OOB.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x0A00u32, 1u32)
+    t0032_put_u32(mut vm, 0x0A04u32, 2u32)
+    t0032_copy(mut snap, vm)
+    let r_e = native_ppu_00361a30_vtable_call(
+        mut vm, 0x1000u32, 0x1FFEu32, 0x0A00u32, 1u32, 0u32, call_out,
+    )
+    assert !r_e.ok
+    t0032_assert_bytes_equal(vm, snap)
+
+    // (f) vtable+0x0C out of bounds.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x0A00u32, 1u32)
+    t0032_put_u32(mut vm, 0x0A04u32, 2u32)
+    t0032_put_u32(mut vm, 0x0800u32, 0x1FF4u32)
+    t0032_copy(mut snap, vm)
+    let r_f = native_ppu_00361a30_vtable_call(
+        mut vm, 0x1000u32, 0x0800u32, 0x0A00u32, 1u32, 0u32, call_out,
+    )
+    assert !r_f.ok
+    t0032_assert_bytes_equal(vm, snap)
+
+    // (g) Method descriptor straddles end of vm (ctr valid, toc OOB).
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x0A00u32, 1u32)
+    t0032_put_u32(mut vm, 0x0A04u32, 2u32)
+    t0032_put_u32(mut vm, 0x0800u32, 0x0900u32)
+    t0032_put_u32(mut vm, 0x090Cu32, 0x1FFCu32)
+    t0032_copy(mut snap, vm)
+    let r_g = native_ppu_00361a30_vtable_call(
+        mut vm, 0x1000u32, 0x0800u32, 0x0A00u32, 1u32, 0u32, call_out,
+    )
+    assert !r_g.ok
+    t0032_assert_bytes_equal(vm, snap)
+
+    // (h) Method descriptor pointer completely out of bounds.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x0A00u32, 1u32)
+    t0032_put_u32(mut vm, 0x0A04u32, 2u32)
+    t0032_put_u32(mut vm, 0x0800u32, 0x0900u32)
+    t0032_put_u32(mut vm, 0x090Cu32, 0xFFFF0000u32)
+    t0032_copy(mut snap, vm)
+    let r_h = native_ppu_00361a30_vtable_call(
+        mut vm, 0x1000u32, 0x0800u32, 0x0A00u32, 1u32, 0u32, call_out,
+    )
+    assert !r_h.ok
+    t0032_assert_bytes_equal(vm, snap)
+}
+
+// ============================================================================
+// 00361B78 tests
+// ============================================================================
+
+test "ppu_0032 00361b78 null path is exact and skips vtable" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t0032_fill(mut vm, 0x5Au8)
+
+    let r1: u32 = 0x1000u32
+    let r3: u32 = 0x1FFEu32 // deliberately OOB: must not be read when r4 == 0
+    let lr: u32 = 0x13579BDFu32
+    let input_cr: u32 = 0xAAAAAAAFu32
+    let call_out = t0032_call_out_zero()
+
+    let res = native_ppu_00361b78_vtable_call(
+        mut vm,
+        r1,
+        r3,
+        0u32,
+        lr,
+        input_cr,
+        call_out,
+    )
+    assert res.ok
+    assert !res.did_call
+    assert res.cr0 == 2u32
+    assert res.vtable_ea == 0u32
+    assert res.method_desc_ea == 0u32
+    assert res.call_ctr == 0u32
+    assert res.call_toc == 0u32
+    assert res.call_r3 == 0u32
+    assert res.call_r4 == 0u32
+    assert res.call_r9 == 0u32
+    assert res.call_cr == 0u32
+    assert res.call_lr == 0u32
+
+    let stack_ea = r1.wrapping_sub(0x80u32)
+    assert res.stack_save_ea == stack_ea
+    assert res.stack_save_value == r1.to_u64()
+    assert t0032_get_u64(vm, stack_ea) == r1.to_u64()
+    assert vm[stack_ea.to_u64().wrapping_sub(1u64)] == 0x5Au8
+    assert vm[stack_ea.to_u64().wrapping_add(8u64)] == 0x5Au8
+
+    assert res.out_gpr0 == lr
+    assert res.out_gpr1 == r1
+    assert res.out_gpr2 == 0u32
+    assert res.out_gpr3 == r3
+    assert res.out_gpr4 == 0u32
+    assert res.out_gpr9 == r3
+    assert res.out_cr == t0032_merge_cr0(input_cr, 2u32)
+    assert res.out_cr == 0xAAAAAAA2u32
+    assert res.out_lr == lr
+}
+
+test "ppu_0032 00361b78 call path resolves +0x14 method descriptor" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t0032_fill(mut vm, 0x5Au8)
+
+    let r1: u32 = 0x1000u32
+    let r3: u32 = 0x0800u32
+    let r4: u32 = 0x00000020u32
+    let vtable: u32 = 0x0900u32
+    let method: u32 = 0x0C00u32
+    let lr: u32 = 0x2468ACE0u32
+    let input_cr: u32 = 0xFFFFFFF1u32
+
+    t0032_put_u32(mut vm, r3, vtable)
+    // Sentinel at +0x0C proves the +0x14 offset is used.
+    t0032_put_u32(mut vm, vtable.wrapping_add(0x0Cu32), 0xDEADBEEFu32)
+    t0032_put_u32(mut vm, vtable.wrapping_add(0x14u32), method)
+    t0032_put_u32(mut vm, method, 0x0032DB80u32)
+    t0032_put_u32(mut vm, method.wrapping_add(4u32), 0x0078BFC4u32)
+
+    let call_out = t0032_call_out_zero()
+    call_out.gpr1 = 0xF80u64
+    call_out.gpr3 = 0x42u64
+    call_out.gpr4 = 0x1234u64
+    call_out.gpr9 = 0x5678u64
+    call_out.cr = 0x0F0F0F0Au32
+
+    let res = native_ppu_00361b78_vtable_call(
+        mut vm,
+        r1,
+        r3,
+        r4,
+        lr,
+        input_cr,
+        call_out,
+    )
+    assert res.ok
+    assert res.did_call
+    assert res.cr0 == 4u32
+    assert res.vtable_ea == vtable
+    assert res.method_desc_ea == method
+    assert res.call_ctr == 0x0032DB80u32
+    assert res.call_toc == 0x0078BFC4u32
+    assert res.call_r3 == r3
+    assert res.call_r4 == r4
+    assert res.call_r9 == vtable
+    assert res.call_cr == t0032_merge_cr0(input_cr, 4u32)
+    assert res.call_cr == 0xFFFFFFF4u32
+    assert res.call_lr == lr
+
+    assert t0032_get_u64(vm, r1.wrapping_sub(0x80u32)) == r1.to_u64()
+    assert res.out_gpr0 == lr
+    assert res.out_gpr1 == r1
+    assert res.out_gpr2 == 0x0078BFC0u32
+    assert res.out_gpr3 == 0x42u32
+    assert res.out_gpr4 == 0x1234u32
+    assert res.out_gpr9 == 0x5678u32
+    assert res.out_cr == 0x0F0F0F0Au32
+    assert res.out_lr == lr
+}
+
+test "ppu_0032 00361b78 negative r4, truncation, wrap and boundary fit" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t0032_fill(mut vm, 0x5Au8)
+
+    let r1: u32 = 0x1000u32
+    let r3: u32 = 0x0800u32
+    let r4: u32 = 0x80000001u32
+    let vtable: u32 = 0x0900u32
+    let method: u32 = 0x1FF8u32 // 8-byte method descriptor ends exactly at vm end
+    let lr: u32 = 0x33334444u32
+
+    t0032_put_u32(mut vm, r3, vtable)
+    t0032_put_u32(mut vm, vtable.wrapping_add(0x14u32), method)
+    t0032_put_u32(mut vm, method, 0x11112222u32)
+    t0032_put_u32(mut vm, method.wrapping_add(4u32), 0x33334444u32)
+
+    let call_out = t0032_call_out_zero()
+    call_out.gpr1 = 0xFFFFFFF8u64
+    call_out.gpr3 = 0x100000042u64
+    call_out.gpr4 = 0x200000044u64
+    call_out.gpr9 = 0x300000099u64
+    call_out.cr = 0x00000008u32
+
+    let res = native_ppu_00361b78_vtable_call(
+        mut vm,
+        r1,
+        r3,
+        r4,
+        lr,
+        0u32,
+        call_out,
+    )
+    assert res.ok
+    assert res.did_call
+    assert res.cr0 == 8u32
+    assert res.call_cr == 8u32
+    assert res.method_desc_ea == method
+    assert res.call_ctr == 0x11112222u32
+    assert res.call_toc == 0x33334444u32
+    assert res.out_gpr1 == 0x78u32
+    assert res.out_gpr3 == 0x42u32
+    assert res.out_gpr4 == 0x44u32
+    assert res.out_gpr9 == 0x99u32
+    assert res.out_cr == 0x00000008u32
+}
+
+test "ppu_0032 00361b78 OOB never mutates vm" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    let snap: [u8; 0x2000] = [0u8; 0x2000]
+    let call_out = t0032_call_out_zero()
+
+    // (a) Stack save out of bounds via wrap.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_copy(mut snap, vm)
+    let r_a = native_ppu_00361b78_vtable_call(
+        mut vm, 0x10u32, 0x0800u32, 0u32, 1u32, 0u32, call_out,
+    )
+    assert !r_a.ok
+    t0032_assert_bytes_equal(vm, snap)
+
+    // (b) r4 != 0 and object pointer out of bounds.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_copy(mut snap, vm)
+    let r_b = native_ppu_00361b78_vtable_call(
+        mut vm, 0x1000u32, 0x1FFEu32, 1u32, 1u32, 0u32, call_out,
+    )
+    assert !r_b.ok
+    t0032_assert_bytes_equal(vm, snap)
+
+    // (c) vtable+0x14 out of bounds.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x0800u32, 0x1FF0u32)
+    t0032_copy(mut snap, vm)
+    let r_c = native_ppu_00361b78_vtable_call(
+        mut vm, 0x1000u32, 0x0800u32, 1u32, 1u32, 0u32, call_out,
+    )
+    assert !r_c.ok
+    t0032_assert_bytes_equal(vm, snap)
+
+    // (d) Method descriptor straddles end of vm.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x0800u32, 0x0900u32)
+    t0032_put_u32(mut vm, 0x0914u32, 0x1FFCu32)
+    t0032_copy(mut snap, vm)
+    let r_d = native_ppu_00361b78_vtable_call(
+        mut vm, 0x1000u32, 0x0800u32, 1u32, 1u32, 0u32, call_out,
+    )
+    assert !r_d.ok
+    t0032_assert_bytes_equal(vm, snap)
+
+    // (e) Method descriptor completely out of bounds.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x0800u32, 0x0900u32)
+    t0032_put_u32(mut vm, 0x0914u32, 0xFFFF0000u32)
+    t0032_copy(mut snap, vm)
+    let r_e = native_ppu_00361b78_vtable_call(
+        mut vm, 0x1000u32, 0x0800u32, 1u32, 1u32, 0u32, call_out,
+    )
+    assert !r_e.ok
+    t0032_assert_bytes_equal(vm, snap)
+}
+
+// ============================================================================
+// 0032DB80 tests
+// ============================================================================
+
+test "ppu_0032 0032db80 success no callback exact memory and fields" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t0032_fill(mut vm, 0x5Au8)
+
+    let r1: u32 = 0x1000u32
+    let r3: u32 = 0x1800u32
+    let r5: u32 = 0x81u32
+    let r7: u32 = 0x1400u32
+    let r8: u32 = 0x1000u32
+    let r9: u32 = 0x80u32
+    let lr: u64 = 0x0032DCB4u64
+    let cr_in: u32 = 0xABCDEF01u32
+    let call_out = t0032_call_out_zero()
+
+    t0032_put_u32(mut vm, r7, 0x20u32)
+
+    let res = native_ppu_0032db80_atomic_alloc(
+        mut vm,
+        r1,
+        r3,
+        r5,
+        0u32,
+        r7,
+        r8,
+        r9,
+        lr,
+        cr_in,
+        call_out,
+    )
+    assert res.ok
+    assert res.stack_save_ea == 0x0F50u32
+    assert res.stack_save_value == 0x1000u64
+    assert res.pre_call_r1 == r1
+    assert res.pre_call_r3 == r3
+    assert res.pre_call_lr == 0x0032DBC4u32
+    assert res.atomic_ea == r7
+    assert res.old_value == 0x20u32
+    assert res.delta_u64 == 0x100u64
+    assert res.new_value == 0x120u32
+    assert res.new_value_u64 == 0x120u64
+    assert !res.size_zero
+    assert !res.limit_lt_new
+    assert res.result == 0x20u32
+    assert res.branchless_r9 == 0x80u64
+    assert res.xer_ca == 0u32
+    assert !res.did_call
+    assert res.call_r0 == 0u32
+    assert res.call_r1 == 0u64
+    assert res.call_r3 == 0u32
+    assert res.call_r4 == 0u32
+    assert res.call_r5 == 0u32
+    assert res.call_r8 == 0u64
+    assert res.call_r9 == 0u64
+    assert res.call_r11 == 0u32
+    assert res.call_cr == 0u32
+    assert res.call_lr == 0u32
+    assert res.out_gpr0 == lr
+    assert res.out_gpr1 == 0x1000u64
+    assert res.out_gpr3 == 0x1800u64
+    assert res.out_gpr8 == 0x120u64
+    assert res.out_gpr9 == 0x80u64
+    assert res.out_gpr10 == 0u64
+    assert res.out_gpr11 == 0x20u64
+    assert res.out_lr == lr
+    assert res.out_cr == 0x2BCDEF02u32
+    assert res.out_cr == t0032_expected_db80_nocall_cr(
+        cr_in, r8, 0x120u32, 0u32, 0u32, 0x20u32,
+    )
+
+    assert t0032_get_u64(vm, 0x0F50u32) == 0x1000u64
+    assert vm[0x0F4Fu64] == 0x5Au8
+    assert vm[0x0F58u64] == 0x5Au8
+    assert t0032_get_u32(vm, r7) == 0x120u32
+    assert t0032_get_u32(vm, r3) == 0x20u32
+    assert vm[r7.to_u64().wrapping_sub(1u64)] == 0x5Au8
+    assert vm[r7.to_u64().wrapping_add(4u64)] == 0x5Au8
+    assert vm[r3.to_u64().wrapping_sub(1u64)] == 0x5Au8
+    assert vm[r3.to_u64().wrapping_add(4u64)] == 0x5Au8
+}
+
+test "ppu_0032 0032db80 limit boundary, zero size and failure result" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    let call_out = t0032_call_out_zero()
+
+    // (a) limit == new -> success, returns old value.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x1400u32, 0x10u32)
+    let a = native_ppu_0032db80_atomic_alloc(
+        mut vm, 0x1000u32, 0x1800u32, 0x81u32, 0u32, 0x1400u32,
+        0x110u32, 0x80u32, 0u64, 0u32, call_out,
+    )
+    assert a.ok
+    assert !a.limit_lt_new
+    assert a.result == 0x10u32
+    assert a.out_gpr11 == 0x10u64
+    assert a.out_gpr10 == 0u64
+    assert t0032_get_u32(vm, 0x1800u32) == 0x10u32
+    assert t0032_get_u32(vm, 0x1400u32) == 0x110u32
+
+    // (b) limit == new - 1 -> failure result 0, atomic add still commits.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x1400u32, 0x10u32)
+    let b = native_ppu_0032db80_atomic_alloc(
+        mut vm, 0x1000u32, 0x1800u32, 0x81u32, 0u32, 0x1400u32,
+        0x10Fu32, 0x80u32, 0u64, 0u32, call_out,
+    )
+    assert b.ok
+    assert b.limit_lt_new
+    assert b.result == 0u32
+    assert b.out_gpr11 == 0x10u64
+    assert b.out_gpr10 == 1u64
+    assert b.out_gpr8 == 0x110u64
+    assert t0032_get_u32(vm, 0x1800u32) == 0u32
+    assert t0032_get_u32(vm, 0x1400u32) == 0x110u32
+    assert b.out_cr == t0032_expected_db80_nocall_cr(
+        0u32, 0x10Fu32, 0x110u32, 1u32, 0u32, 0u32,
+    )
+
+    // (c) size 0 -> result 0, delta 0, branchless r9 = all ones.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x1400u32, 0x55u32)
+    let c = native_ppu_0032db80_atomic_alloc(
+        mut vm, 0x1000u32, 0x1800u32, 0u32, 0u32, 0x1400u32,
+        0x1000u32, 0x80u32, 0u64, 0u32, call_out,
+    )
+    assert c.ok
+    assert c.size_zero
+    assert c.delta_u64 == 0u64
+    assert c.new_value_u64 == 0x55u64
+    assert c.result == 0u32
+    assert c.branchless_r9 == 0xFFFFFFFFFFFFFFFFu64
+    assert c.xer_ca == 0u32
+    assert c.out_gpr9 == 0xFFFFFFFFFFFFFFFFu64
+    assert c.out_gpr11 == 0x55u64
+    assert !c.did_call
+    assert t0032_get_u32(vm, 0x1800u32) == 0u32
+    assert t0032_get_u32(vm, 0x1400u32) == 0x55u32
+}
+
+test "ppu_0032 0032db80 64-bit alignment and branchless edge cases" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    let call_out = t0032_call_out_zero()
+
+    // (a) size 0xFFFFFFFF: 64-bit align_up overflows 32 bits (delta = 1<<32),
+    // while the stwcx/limit comparison truncate to the low 32-bit word.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x1400u32, 0x12345678u32)
+    let a = native_ppu_0032db80_atomic_alloc(
+        mut vm, 0x1000u32, 0x1800u32, 0xFFFFFFFFu32, 0u32, 0x1400u32,
+        0xFFFFFFFFu32, 0x80u32, 0u64, 0u32, call_out,
+    )
+    assert a.ok
+    assert a.delta_u64 == 0x100000000u64
+    assert a.new_value_u64 == 0x112345678u64
+    assert a.new_value == 0x12345678u32
+    assert !a.limit_lt_new
+    assert a.result == 0x12345678u32
+    assert a.branchless_r9 == 0xFFFFFFFF00000000u64
+    assert a.xer_ca == 1u32
+    assert a.out_gpr8 == 0x112345678u64
+    assert a.out_gpr9 == 0xFFFFFFFF00000000u64
+    assert a.out_gpr11 == 0x12345678u64
+    assert t0032_get_u32(vm, 0x1400u32) == 0x12345678u32
+    assert t0032_get_u32(vm, 0x1800u32) == 0x12345678u32
+
+    // (b) size 0x80000000: negative with low 31 bits zero -> XER CA = 0.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x1400u32, 0x10u32)
+    let b = native_ppu_0032db80_atomic_alloc(
+        mut vm, 0x1000u32, 0x1800u32, 0x80000000u32, 0u32, 0x1400u32,
+        0x80000010u32, 0x80u32, 0u64, 0u32, call_out,
+    )
+    assert b.ok
+    assert b.delta_u64 == 0x80000000u64
+    assert b.new_value_u64 == 0x80000010u64
+    assert !b.limit_lt_new
+    assert b.result == 0x10u32
+    assert b.branchless_r9 == 0xFFFFFFFF7FFFFFFFu64
+    assert b.xer_ca == 0u32
+    assert b.out_gpr9 == 0xFFFFFFFF7FFFFFFFu64
+
+    // (c) size 0x80000001: negative with low 31 bits nonzero -> XER CA = 1.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x1400u32, 0x10u32)
+    let c = native_ppu_0032db80_atomic_alloc(
+        mut vm, 0x1000u32, 0x1800u32, 0x80000001u32, 0u32, 0x1400u32,
+        0xFFFFFFFFu32, 0x80u32, 0u64, 0u32, call_out,
+    )
+    assert c.ok
+    assert c.delta_u64 == 0x80000080u64
+    assert c.new_value_u64 == 0x80000090u64
+    assert c.result == 0x10u32
+    assert c.branchless_r9 == 0xFFFFFFFF7FFFFFFEu64
+    assert c.xer_ca == 1u32
+
+    // (d) alignment 0: delta is always 0.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x1400u32, 0x77u32)
+    let d = native_ppu_0032db80_atomic_alloc(
+        mut vm, 0x1000u32, 0x1800u32, 0x81u32, 0u32, 0x1400u32,
+        0x1000u32, 0u32, 0u64, 0u32, call_out,
+    )
+    assert d.ok
+    assert d.delta_u64 == 0u64
+    assert d.new_value == 0x77u32
+    assert d.result == 0x77u32
+    assert t0032_get_u32(vm, 0x1400u32) == 0x77u32
+    assert t0032_get_u32(vm, 0x1800u32) == 0x77u32
+}
+
+test "ppu_0032 0032db80 callback plan, signed CR and post-call state" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t0032_fill(mut vm, 0x5Au8)
+
+    let r1: u32 = 0x1000u32
+    let r3: u32 = 0x1800u32
+    let r5: u32 = 0x81u32
+    let r6: u32 = 0x1234u32
+    let r7: u32 = 0x1400u32
+    let r8: u32 = 0x1000u32
+    let r9: u32 = 0x80u32
+    let lr: u64 = 0x0032DCB4u64
+    let cr_in: u32 = 0x0000000Fu32
+
+    t0032_put_u32(mut vm, r7, 0x20u32)
+
+    let callback_out = t0032_call_out_zero()
+    callback_out.gpr1 = 0x0F50u64
+    callback_out.gpr4 = 0x77777777u64
+    callback_out.gpr5 = 0x88888888u64
+    callback_out.gpr7 = 0x99999999u64
+    callback_out.gpr8 = 0x1111111122222222u64
+    callback_out.gpr9 = 0x3333333344444444u64
+    callback_out.gpr10 = 0x6666666677777777u64
+    callback_out.gpr11 = 0x5555555566666666u64
+    callback_out.gpr27 = 0x1800u64
+    callback_out.cr = 0x76543210u32
+
+    let res = native_ppu_0032db80_atomic_alloc(
+        mut vm, r1, r3, r5, r6, r7, r8, r9, lr, cr_in, callback_out,
+    )
+    assert res.ok
+    assert res.did_call
+    assert res.old_value == 0x20u32
+    assert res.new_value == 0x120u32
+    assert res.result == 0x20u32
+    assert res.call_r0 == 0u32
+    assert res.call_r1 == 0x0F50u64
+    assert res.call_r3 == 0x20u32
+    assert res.call_r4 == r6
+    assert res.call_r5 == r5
+    assert res.call_r8 == 0x120u64
+    assert res.call_r9 == 0x80u64
+    assert res.call_r11 == 0x20u32
+    assert res.call_lr == 0x0032DC50u32
+    assert res.call_cr == 0x20000004u32
+    assert res.call_cr == t0032_expected_db80_call_cr(
+        cr_in, r8, 0x120u32, 0u32, r6, 0x20u32,
+    )
+    assert res.out_gpr0 == lr
+    assert res.out_gpr1 == 0x1000u64
+    assert res.out_gpr3 == 0x1800u64
+    assert res.out_gpr8 == 0x1111111122222222u64
+    assert res.out_gpr9 == 0x3333333344444444u64
+    assert res.out_gpr10 == 0x6666666677777777u64
+    assert res.out_gpr11 == 0x5555555566666666u64
+    assert res.out_cr == 0x76543210u32
+    assert res.out_lr == lr
+
+    // Negative r6 still calls when result != 0; call_cr uses result sign.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, r7, 0x80000000u32)
+    let neg = native_ppu_0032db80_atomic_alloc(
+        mut vm, r1, r3, r5, 0x80000001u32, r7, 0xFFFFFFFFu32, r9, lr, 0u32,
+        callback_out,
+    )
+    assert neg.ok
+    assert neg.did_call
+    assert neg.result == 0x80000000u32
+    assert neg.call_r4 == 0x80000001u32
+    assert neg.call_r3 == 0x80000000u32
+    assert neg.call_cr == 0x20000008u32
+    assert neg.out_cr == 0x76543210u32
+
+    // r6 != 0 but result == 0 -> no callback; CR low nibble is EQ from result.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, r7, 0x20u32)
+    let fail = native_ppu_0032db80_atomic_alloc(
+        mut vm, r1, r3, r5, r6, r7, 0x100u32, r9, lr, 0u32, callback_out,
+    )
+    assert fail.ok
+    assert !fail.did_call
+    assert fail.result == 0u32
+    assert fail.limit_lt_new
+    assert fail.out_gpr1 == 0x1000u64
+    assert fail.out_gpr3 == 0x1800u64
+    assert fail.out_gpr8 == 0x120u64
+    assert fail.out_gpr9 == 0x80u64
+    assert fail.out_gpr10 == 1u64
+    assert fail.out_gpr11 == 0x20u64
+    assert fail.out_cr == 0x20000002u32
+    assert fail.out_cr == t0032_expected_db80_nocall_cr(
+        0u32, 0x100u32, 0x120u32, 1u32, r6, 0u32,
+    )
+}
+
+test "ppu_0032 0032db80 OOB safety and atomic/output write order" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    let snap: [u8; 0x2000] = [0u8; 0x2000]
+    let call_out = t0032_call_out_zero()
+
+    // (a) Stack save OOB through wrap.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_copy(mut snap, vm)
+    let r_a = native_ppu_0032db80_atomic_alloc(
+        mut vm, 0x40u32, 0x1800u32, 0x81u32, 0u32, 0x1400u32,
+        0x1000u32, 0x80u32, 0u64, 0u32, call_out,
+    )
+    assert !r_a.ok
+    t0032_assert_bytes_equal(vm, snap)
+
+    // (b) Atomic word OOB.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_copy(mut snap, vm)
+    let r_b = native_ppu_0032db80_atomic_alloc(
+        mut vm, 0x1000u32, 0x1800u32, 0x81u32, 0u32, 0x1FFEu32,
+        0x1000u32, 0x80u32, 0u64, 0u32, call_out,
+    )
+    assert !r_b.ok
+    t0032_assert_bytes_equal(vm, snap)
+
+    // (c) Output word OOB.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_copy(mut snap, vm)
+    let r_c = native_ppu_0032db80_atomic_alloc(
+        mut vm, 0x1000u32, 0x1FFEu32, 0x81u32, 0u32, 0x1400u32,
+        0x1000u32, 0x80u32, 0u64, 0u32, call_out,
+    )
+    assert !r_c.ok
+    t0032_assert_bytes_equal(vm, snap)
+
+    // (d) Output overlaps atomic: atomic store happens first, then output
+    // store overwrites it with the old value.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x1400u32, 0x10u32)
+    let d = native_ppu_0032db80_atomic_alloc(
+        mut vm, 0x1000u32, 0x1400u32, 0x81u32, 0u32, 0x1400u32,
+        0x1000u32, 0x80u32, 0u64, 0u32, call_out,
+    )
+    assert d.ok
+    assert d.result == 0x10u32
+    assert d.new_value == 0x110u32
+    assert t0032_get_u32(vm, 0x1400u32) == 0x10u32
+}
+
+// ============================================================================
+// 0032DC80 tests
+// ============================================================================
+
+test "ppu_0032 0032dc80 success no callback exact stack and memory" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    t0032_fill(mut vm, 0x5Au8)
+
+    let stack_ea: u32 = 0x1000u32
+    let out_ptr: u32 = 0x0800u32
+    let obj: u32 = 0x4000u32
+    let size_r5: u32 = 0x81u32
+    let saved_r29: u32 = 0xDEADBEEFu32
+    let lr: u32 = 0x12345678u32
+    let cr_in: u32 = 0x0000000Fu32
+    let call_out = t0032_call_out_zero()
+
+    let atomic_ea = obj.wrapping_add(0x202Cu32)
+    let limit_ea = obj.wrapping_add(0x2030u32)
+    t0032_put_u32(mut vm, atomic_ea, 0x20u32)
+    t0032_put_u32(mut vm, limit_ea, 0x1000u32)
+
+    let res = native_ppu_0032dc80_atomic_alloc(
+        mut vm,
+        stack_ea,
+        out_ptr,
+        obj,
+        size_r5,
+        0u32,
+        saved_r29,
+        lr,
+        cr_in,
+        call_out,
+    )
+    assert res.ok
+    assert res.result == 0x20u32
+    assert res.old_value == 0x20u32
+    assert res.new_value == 0x120u32
+    assert res.new_value_u64 == 0x120u64
+    assert res.delta_u64 == 0x100u64
+    assert res.limit == 0x1000u32
+    assert !res.size_zero
+    assert !res.limit_lt_new
+    assert res.branchless_r9 == 0x80u64
+    assert res.xer_ca == 0u32
+    assert !res.did_call
+    assert res.pre_call_r1 == 0x0F60u32
+    assert res.pre_call_r3 == 0x0FD0u32
+    assert res.pre_call_lr == 0x0032DBC4u32
+    assert res.call_r0 == 0u32
+    assert res.call_r1 == 0u64
+    assert res.call_r3 == 0u32
+    assert res.call_r4 == 0u32
+    assert res.call_r5 == 0u32
+    assert res.call_r8 == 0u64
+    assert res.call_r9 == 0u64
+    assert res.call_r11 == 0u32
+    assert res.call_cr == 0u32
+    assert res.call_lr == 0u32
+    assert res.out_gpr0 == lr
+    assert res.out_gpr1 == stack_ea
+    assert res.out_gpr3 == out_ptr
+    assert res.out_gpr7 == atomic_ea
+    assert res.out_gpr8 == 0x120u64
+    assert res.out_gpr9 == 0x80u64
+    assert res.out_gpr10 == 0u64
+    assert res.out_gpr11 == 0x20u64
+    assert res.out_gpr29 == saved_r29
+    assert res.out_cr == 0x20000002u32
+    assert res.out_cr == t0032_expected_db80_nocall_cr(
+        cr_in, 0x1000u32, 0x120u32, 0u32, 0u32, 0x20u32,
+    )
+    assert res.out_lr == lr
+
+    // Outer frame: backchain at stack-0xA0, lr at stack+0x10, r29 at stack-0x18.
+    assert t0032_get_u64(vm, 0x0F60u32) == 0x1000u64
+    assert t0032_get_u64(vm, 0x1010u32) == 0x12345678u64
+    assert t0032_get_u64(vm, 0x0FE8u32) == 0xDEADBEEFu64
+    // Inner 0032DB80 frame backchain at stack-0x150, value = outer frame base.
+    assert t0032_get_u64(vm, 0x0EB0u32) == 0x0F60u64
+    // Stack result slot at stack-0x30.
+    assert t0032_get_u32(vm, 0x0FD0u32) == 0x20u32
+    // Atomic word and output pointer.
+    assert t0032_get_u32(vm, atomic_ea) == 0x120u32
+    assert t0032_get_u32(vm, out_ptr) == 0x20u32
+
+    assert vm[0x0F5Fu64] == 0x5Au8
+    assert vm[0x0F68u64] == 0x5Au8
+    assert vm[0x0FE7u64] == 0x5Au8
+    assert vm[0x0FF0u64] == 0x5Au8
+    assert vm[0x100Fu64] == 0x5Au8
+    assert vm[0x1018u64] == 0x5Au8
+    assert vm[0x0EAEu64] == 0x5Au8
+    assert vm[0x0EB8u64] == 0x5Au8
+    assert vm[0x0FCFu64] == 0x5Au8
+    assert vm[0x0FD4u64] == 0x5Au8
+    assert vm[0x07FFu64] == 0x5Au8
+    assert vm[0x0804u64] == 0x5Au8
+}
+
+test "ppu_0032 0032dc80 limit failure, zero size and 64-bit wrap" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    let call_out = t0032_call_out_zero()
+    let stack_ea: u32 = 0x1000u32
+    let out_ptr: u32 = 0x0800u32
+    let obj: u32 = 0x4000u32
+    let atomic_ea = obj.wrapping_add(0x202Cu32)
+    let limit_ea = obj.wrapping_add(0x2030u32)
+
+    // (a) limit < new -> result 0 stored in slot and out_ptr; atomic commits.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, atomic_ea, 0x20u32)
+    t0032_put_u32(mut vm, limit_ea, 0x100u32)
+    let a = native_ppu_0032dc80_atomic_alloc(
+        mut vm, stack_ea, out_ptr, obj, 0x81u32, 0u32, 0xA5A5A5A5u32,
+        0x11223344u32, 0u32, call_out,
+    )
+    assert a.ok
+    assert a.limit == 0x100u32
+    assert a.limit_lt_new
+    assert a.result == 0u32
+    assert a.new_value == 0x120u32
+    assert a.out_gpr8 == 0x120u64
+    assert a.out_gpr10 == 1u64
+    assert a.out_gpr11 == 0x20u64
+    assert !a.did_call
+    assert t0032_get_u32(vm, atomic_ea) == 0x120u32
+    assert t0032_get_u32(vm, out_ptr) == 0u32
+    assert t0032_get_u32(vm, 0x0FD0u32) == 0u32
+    assert a.out_cr == t0032_expected_db80_nocall_cr(
+        0u32, 0x100u32, 0x120u32, 1u32, 0u32, 0u32,
+    )
+
+    // (b) size 0 -> delta 0, result 0, branchless r9 = all ones.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, atomic_ea, 0x44u32)
+    t0032_put_u32(mut vm, limit_ea, 0x1000u32)
+    let b = native_ppu_0032dc80_atomic_alloc(
+        mut vm, stack_ea, out_ptr, obj, 0u32, 0u32, 0x01020304u32,
+        0x55667788u32, 0u32, call_out,
+    )
+    assert b.ok
+    assert b.size_zero
+    assert b.delta_u64 == 0u64
+    assert b.new_value == 0x44u32
+    assert b.result == 0u32
+    assert b.branchless_r9 == 0xFFFFFFFFFFFFFFFFu64
+    assert b.xer_ca == 0u32
+    assert b.out_gpr9 == 0xFFFFFFFFFFFFFFFFu64
+    assert b.out_gpr11 == 0x44u64
+    assert t0032_get_u32(vm, atomic_ea) == 0x44u32
+    assert t0032_get_u32(vm, out_ptr) == 0u32
+
+    // (c) size 0xFFFFFFFF -> 64-bit aligned delta crosses 2^32.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, atomic_ea, 0x12345678u32)
+    t0032_put_u32(mut vm, limit_ea, 0xFFFFFFFFu32)
+    let c = native_ppu_0032dc80_atomic_alloc(
+        mut vm, stack_ea, out_ptr, obj, 0xFFFFFFFFu32, 0u32, 0u32,
+        0u32, 0u32, call_out,
+    )
+    assert c.ok
+    assert c.delta_u64 == 0x100000000u64
+    assert c.new_value_u64 == 0x112345678u64
+    assert c.new_value == 0x12345678u32
+    assert !c.limit_lt_new
+    assert c.result == 0x12345678u32
+    assert c.branchless_r9 == 0xFFFFFFFF00000000u64
+    assert c.xer_ca == 1u32
+    assert c.out_gpr8 == 0x112345678u64
+    assert c.out_gpr9 == 0xFFFFFFFF00000000u64
+    assert c.out_gpr10 == 0u64
+    assert t0032_get_u32(vm, atomic_ea) == 0x12345678u32
+    assert t0032_get_u32(vm, out_ptr) == 0x12345678u32
+}
+
+test "ppu_0032 0032dc80 callback path, stack pointer propagation and signed CR" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    t0032_fill(mut vm, 0x5Au8)
+
+    let stack_ea: u32 = 0x1000u32
+    let out_ptr: u32 = 0x0800u32
+    let obj: u32 = 0x4000u32
+    let size_r5: u32 = 0x81u32
+    let r6: u32 = 0x1234u32
+    let saved_r29: u32 = 0xCAFEBABEu32
+    let lr: u32 = 0x11112222u32
+    let cr_in: u32 = 0x0000000Fu32
+    let atomic_ea = obj.wrapping_add(0x202Cu32)
+    let limit_ea = obj.wrapping_add(0x2030u32)
+
+    t0032_put_u32(mut vm, atomic_ea, 0x20u32)
+    t0032_put_u32(mut vm, limit_ea, 0x1000u32)
+
+    let call_out = t0032_call_out_zero()
+    // Normal ABI: callback sees 0032DB80's local frame pointer stack-0x150.
+    call_out.gpr1 = 0x0EB0u64
+    call_out.gpr7 = 0xDDDDDDDDu64
+    call_out.gpr8 = 0xAAAAAAAAAAAAAAAAu64
+    call_out.gpr9 = 0xBBBBBBBBBBBBBBBBu64
+    call_out.gpr10 = 0xEEEEEEEEEEEEEEEEu64
+    call_out.gpr11 = 0xCCCCCCCCCCCCCCCCu64
+    call_out.gpr27 = 0x0FD0u64
+    call_out.cr = 0x76543210u32
+
+    let res = native_ppu_0032dc80_atomic_alloc(
+        mut vm, stack_ea, out_ptr, obj, size_r5, r6, saved_r29, lr, cr_in,
+        call_out,
+    )
+    assert res.ok
+    assert res.did_call
+    assert res.result == 0x20u32
+    assert res.old_value == 0x20u32
+    assert res.new_value == 0x120u32
+    assert res.call_r0 == 0u32
+    assert res.call_r1 == 0x0EB0u64
+    assert res.call_r3 == 0x20u32
+    assert res.call_r4 == r6
+    assert res.call_r5 == size_r5
+    assert res.call_r8 == 0x120u64
+    assert res.call_r9 == 0x80u64
+    assert res.call_r11 == 0x20u32
+    assert res.call_lr == 0x0032DC50u32
+    assert res.call_cr == 0x20000004u32
+    assert res.call_cr == t0032_expected_db80_call_cr(
+        cr_in, 0x1000u32, 0x120u32, 0u32, r6, 0x20u32,
+    )
+    assert res.out_gpr0 == lr
+    assert res.out_gpr1 == stack_ea
+    assert res.out_gpr3 == out_ptr
+    assert res.out_gpr7 == 0xDDDDDDDDu32
+    assert res.out_gpr8 == 0xAAAAAAAAAAAAAAAAu64
+    assert res.out_gpr9 == 0xBBBBBBBBBBBBBBBBu64
+    assert res.out_gpr10 == 0xEEEEEEEEEEEEEEEEu64
+    assert res.out_gpr11 == 0xCCCCCCCCCCCCCCCCu64
+    assert res.out_gpr29 == saved_r29
+    assert res.out_cr == 0x76543210u32
+    assert res.out_lr == lr
+    assert t0032_get_u32(vm, out_ptr) == 0x20u32
+    assert t0032_get_u32(vm, atomic_ea) == 0x120u32
+
+    // Callback moves its stack pointer by -0x10: 0032DC80 reads the result
+    // slot and saved LR from r1b+0x70 / r1b+0xB0 using that new pointer.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, atomic_ea, 0x20u32)
+    t0032_put_u32(mut vm, limit_ea, 0x1000u32)
+    t0032_put_u32(mut vm, 0x0FC0u32, 0x13579BDFu32)
+    t0032_put_u64(mut vm, 0x1000u32, 0x2468ACE0u64)
+    call_out.gpr1 = 0x0EA0u64 // inner out_gpr1 = 0x0EA0+0xB0 = 0x0F50
+    call_out.gpr27 = 0x0FD0u64
+    call_out.cr = 0x01020304u32
+
+    let shifted = native_ppu_0032dc80_atomic_alloc(
+        mut vm, stack_ea, out_ptr, obj, size_r5, r6, saved_r29, lr, cr_in,
+        call_out,
+    )
+    assert shifted.ok
+    assert shifted.did_call
+    assert shifted.result == 0x13579BDFu32
+    assert shifted.out_gpr0 == 0x2468ACE0u32
+    assert shifted.out_gpr1 == 0x0FF0u32
+    assert shifted.out_lr == 0x2468ACE0u32
+    assert shifted.out_cr == 0x01020304u32
+    assert t0032_get_u32(vm, out_ptr) == 0x13579BDFu32
+
+    // Negative result (old = 0x80000000) makes the callback CR0 LT (8).
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, atomic_ea, 0x80000000u32)
+    t0032_put_u32(mut vm, limit_ea, 0xFFFFFFFFu32)
+    call_out.gpr1 = 0x0EB0u64
+    call_out.gpr27 = 0x0FD0u64
+    call_out.cr = 0x0000000Bu32
+    let neg = native_ppu_0032dc80_atomic_alloc(
+        mut vm, stack_ea, out_ptr, obj, size_r5, 0x55u32, saved_r29, lr,
+        0u32, call_out,
+    )
+    assert neg.ok
+    assert neg.did_call
+    assert neg.result == 0x80000000u32
+    assert neg.new_value == 0x80000100u32
+    assert neg.call_r3 == 0x80000000u32
+    assert neg.call_cr == 0x20000008u32
+    assert neg.out_cr == 0x0000000Bu32
+    assert t0032_get_u32(vm, out_ptr) == 0x80000000u32
+}
+
+test "ppu_0032 0032dc80 OOB never mutates vm" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    let snap: [u8; 0x8000] = [0u8; 0x8000]
+    let call_out = t0032_call_out_zero()
+
+    // (a) Outer stack backchain OOB through wrap (stack_ea < 0xA0).
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x6030u32, 0x1000u32)
+    t0032_copy(mut snap, vm)
+    let r_a = native_ppu_0032dc80_atomic_alloc(
+        mut vm, 0x80u32, 0x0800u32, 0x4000u32, 0x81u32, 0u32, 0u32,
+        0u32, 0u32, call_out,
+    )
+    assert !r_a.ok
+    t0032_assert_bytes_equal(vm, snap)
+
+    // (b) Saved LR at stack+0x10 runs past vm end.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x6030u32, 0x1000u32)
+    t0032_copy(mut snap, vm)
+    let r_b = native_ppu_0032dc80_atomic_alloc(
+        mut vm, 0x7FF8u32, 0x0800u32, 0x4000u32, 0x81u32, 0u32, 0u32,
+        0u32, 0u32, call_out,
+    )
+    assert !r_b.ok
+    t0032_assert_bytes_equal(vm, snap)
+
+    // (c) Inner 0032DB80 stack backchain OOB (outer stack fields fit).
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x6030u32, 0x1000u32)
+    t0032_copy(mut snap, vm)
+    let r_c = native_ppu_0032dc80_atomic_alloc(
+        mut vm, 0x120u32, 0x0800u32, 0x4000u32, 0x81u32, 0u32, 0u32,
+        0u32, 0u32, call_out,
+    )
+    assert !r_c.ok
+    t0032_assert_bytes_equal(vm, snap)
+
+    // (d) Limit word obj+0x2030 OOB while atomic word still fits.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_copy(mut snap, vm)
+    let r_d = native_ppu_0032dc80_atomic_alloc(
+        mut vm, 0x1000u32, 0x0800u32, 0x5FD0u32, 0x81u32, 0u32, 0u32,
+        0u32, 0u32, call_out,
+    )
+    assert !r_d.ok
+    t0032_assert_bytes_equal(vm, snap)
+
+    // (e) Output pointer OOB.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x6030u32, 0x1000u32)
+    t0032_copy(mut snap, vm)
+    let r_e = native_ppu_0032dc80_atomic_alloc(
+        mut vm, 0x1000u32, 0x7FFEu32, 0x4000u32, 0x81u32, 0u32, 0u32,
+        0u32, 0u32, call_out,
+    )
+    assert !r_e.ok
+    t0032_assert_bytes_equal(vm, snap)
+
+    // (f) Callback-derived r1b read OOB.
+    t0032_fill(mut vm, 0x5Au8)
+    t0032_put_u32(mut vm, 0x6030u32, 0x1000u32)
+    t0032_put_u32(mut vm, 0x602Cu32, 0x20u32)
+    let bad_call = t0032_call_out_zero()
+    bad_call.gpr1 = 0x7F00u64 // r1b_call = 0x7FB0, +0xB0 = 0x8060 > len
+    t0032_copy(mut snap, vm)
+    let r_f = native_ppu_0032dc80_atomic_alloc(
+        mut vm, 0x1000u32, 0x0800u32, 0x4000u32, 0x81u32, 0x1234u32,
+        0u32, 0u32, 0u32, bad_call,
+    )
+    assert !r_f.ok
+    t0032_assert_bytes_equal(vm, snap)
+}
+
+test "ppu_0032 0032dc80 exact boundary fits at vm edges" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    t0032_fill(mut vm, 0x5Au8)
+
+    let stack_ea: u32 = 0x150u32 // inner backchain at address 0 exact start
+    let out_ptr: u32 = 0x7FFCu32 // 4-byte output ends exactly at vm end
+    let obj: u32 = 0x4000u32
+    let atomic_ea = obj.wrapping_add(0x202Cu32)
+    let limit_ea = obj.wrapping_add(0x2030u32)
+    t0032_put_u32(mut vm, atomic_ea, 0x20u32)
+    t0032_put_u32(mut vm, limit_ea, 0x1000u32)
+    let call_out = t0032_call_out_zero()
+
+    let res = native_ppu_0032dc80_atomic_alloc(
+        mut vm, stack_ea, out_ptr, obj, 0x81u32, 0u32, 0xA5A5A5A5u32,
+        0x12345678u32, 0u32, call_out,
+    )
+    assert res.ok
+    assert res.result == 0x20u32
+    assert res.out_gpr1 == stack_ea
+    assert res.out_lr == 0x12345678u32
+    assert res.out_gpr29 == 0xA5A5A5A5u32
+    assert t0032_get_u64(vm, 0u32) == 0xB0u64
+    assert t0032_get_u64(vm, 0x0B0u32) == 0x150u64
+    assert t0032_get_u64(vm, 0x160u32) == 0x12345678u64
+    assert t0032_get_u32(vm, 0x7FFCu32) == 0x20u32
+    assert vm[0x7FFBu64] == 0x5Au8
+}
+
+// ============================================================================
+// Zero-allocation budget tests
+// ============================================================================
+
+test "ppu_0032 all four kernels run under @budget(max_heap_allocs: 0)" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    t0032_fill(mut vm, 0x5Au8)
+    let call_out = t0032_call_out_zero()
+
+    // 00361A30 null and call paths.
+    t0032_put_u32(mut vm, 0x0A00u32, 0u32)
+    let a_null = z0032_00361a30(
+        mut vm, 0x1000u32, 0x0800u32, 0x0A00u32, 0x11111111u32, 0u32,
+        call_out,
+    )
+    assert a_null.ok
+    assert !a_null.did_call
+
+    t0032_put_u32(mut vm, 0x0A00u32, 0x40u32)
+    t0032_put_u32(mut vm, 0x0A04u32, 0xA5u32)
+    t0032_put_u32(mut vm, 0x0800u32, 0x0900u32)
+    t0032_put_u32(mut vm, 0x090Cu32, 0x0B00u32)
+    t0032_put_u32(mut vm, 0x0B00u32, 0x00361B78u32)
+    t0032_put_u32(mut vm, 0x0B04u32, 0x00ABCDEFu32)
+    let call_out_a = t0032_call_out_zero()
+    call_out_a.gpr1 = 0x0F80u64
+    call_out_a.gpr3 = 0x77u64
+    let a_call = z0032_00361a30(
+        mut vm, 0x1000u32, 0x0800u32, 0x0A00u32, 0x11111111u32, 0u32,
+        call_out_a,
+    )
+    assert a_call.ok
+    assert a_call.did_call
+
+    // 00361B78 null and call paths.
+    let b_null = z0032_00361b78(
+        mut vm, 0x1000u32, 0x0800u32, 0u32, 0x22222222u32, 0u32, call_out,
+    )
+    assert b_null.ok
+    assert !b_null.did_call
+
+    t0032_put_u32(mut vm, 0x0900u32, 0x0C00u32)
+    t0032_put_u32(mut vm, 0x0914u32, 0x0D00u32)
+    t0032_put_u32(mut vm, 0x0D00u32, 0x0032DB80u32)
+    t0032_put_u32(mut vm, 0x0D04u32, 0x0078BFC4u32)
+    let call_out_b = t0032_call_out_zero()
+    call_out_b.gpr1 = 0x0F80u64
+    call_out_b.gpr3 = 0x42u64
+    let b_call = z0032_00361b78(
+        mut vm, 0x1000u32, 0x0800u32, 0x20u32, 0x22222222u32, 0u32,
+        call_out_b,
+    )
+    assert b_call.ok
+    assert b_call.did_call
+
+    // 0032DB80 no-callback and callback paths.
+    t0032_put_u32(mut vm, 0x1400u32, 0x20u32)
+    let c_nocall = z0032_0032db80(
+        mut vm, 0x1000u32, 0x1800u32, 0x81u32, 0u32, 0x1400u32,
+        0x1000u32, 0x80u32, 0x0032DCB4u64, 0u32, call_out,
+    )
+    assert c_nocall.ok
+    assert !c_nocall.did_call
+
+    t0032_put_u32(mut vm, 0x1400u32, 0x20u32)
+    let call_out_c = t0032_call_out_zero()
+    call_out_c.gpr1 = 0x0F50u64
+    call_out_c.gpr27 = 0x1800u64
+    call_out_c.cr = 0x12345678u32
+    let c_call = z0032_0032db80(
+        mut vm, 0x1000u32, 0x1800u32, 0x81u32, 0x1234u32, 0x1400u32,
+        0x1000u32, 0x80u32, 0x0032DCB4u64, 0u32, call_out_c,
+    )
+    assert c_call.ok
+    assert c_call.did_call
+
+    // 0032DC80 no-callback and callback paths.
+    t0032_put_u32(mut vm, 0x602Cu32, 0x20u32)
+    t0032_put_u32(mut vm, 0x6030u32, 0x1000u32)
+    let d_nocall = z0032_0032dc80(
+        mut vm, 0x1000u32, 0x0800u32, 0x4000u32, 0x81u32, 0u32,
+        0xDEADBEEFu32, 0x12345678u32, 0u32, call_out,
+    )
+    assert d_nocall.ok
+    assert !d_nocall.did_call
+
+    t0032_put_u32(mut vm, 0x602Cu32, 0x20u32)
+    t0032_put_u32(mut vm, 0x6030u32, 0x1000u32)
+    let call_out_d = t0032_call_out_zero()
+    call_out_d.gpr1 = 0x0EB0u64
+    call_out_d.gpr27 = 0x0FD0u64
+    call_out_d.cr = 0x87654321u32
+    let d_call = z0032_0032dc80(
+        mut vm, 0x1000u32, 0x0800u32, 0x4000u32, 0x81u32, 0x1234u32,
+        0xDEADBEEFu32, 0x12345678u32, 0u32, call_out_d,
+    )
+    assert d_call.ok
+    assert d_call.did_call
+
+    // Failure paths also stay inside the zero-allocation budget.
+    let f_a = z0032_00361a30(
+        mut vm, 0x40u32, 0x0800u32, 0x0A00u32, 0u32, 0u32, call_out,
+    )
+    assert !f_a.ok
+    let f_b = z0032_00361b78(
+        mut vm, 0x10u32, 0x0800u32, 0u32, 0u32, 0u32, call_out,
+    )
+    assert !f_b.ok
+    let f_c = z0032_0032db80(
+        mut vm, 0x40u32, 0x1800u32, 0x81u32, 0u32, 0x1400u32,
+        0x1000u32, 0x80u32, 0u64, 0u32, call_out,
+    )
+    assert !f_c.ok
+    let f_d = z0032_0032dc80(
+        mut vm, 0x80u32, 0x0800u32, 0x4000u32, 0x81u32, 0u32, 0u32,
+        0u32, 0u32, call_out,
+    )
+    assert !f_d.ok
+}

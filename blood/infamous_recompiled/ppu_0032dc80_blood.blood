@@ -1,0 +1,894 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Portable Blood 0.0.28 rewrites of the pure-memory / algorithmic logic from
+// infamous-recomp/ppu_native_hot.h (inFamous BCES00220):
+//
+//   1. ppu_native_00361A30 (lines 1735-1792)
+//        Vtable indirect-call wrapper:
+//          - reads the 8-byte call descriptor at r4 (fn_off @+0, arg @+4),
+//          - saves the caller stack backchain at r1 - 0x80,
+//          - when descriptor word 0 is zero, returns the null-path register
+//            state (r3 = 0, r9 = object, r11 = descriptor, r0 = lr),
+//          - otherwise resolves obj -> vtable -> method descriptor (+0x0C)
+//            -> { ctr, toc } and reports the exact indirect-call plan plus
+//            the post-call epilogue state (r2 reset to 0x0078BFC0, result in
+//            r3/r10, stack restored).
+//
+//   2. ppu_native_00361B78 (lines 1999-2031)
+//        Small vtable-call wrapper:
+//          - saves the caller stack backchain at r1 - 0x80,
+//          - when r4 == 0 returns immediately with r9 = r3,
+//          - otherwise resolves obj -> vtable -> method descriptor (+0x14)
+//            -> { ctr, toc } and reports the exact indirect-call plan plus
+//            the post-call epilogue state.
+//
+//   3. ppu_native_0032DB80 (lines 8840-8927)
+//        Atomic bump-allocator add + conditional callback:
+//          - saves the caller stack backchain at r1 - 0xB0,
+//          - calls func_0032D528(r3) (modeled as the pre-call plan fields),
+//          - atomically adds align_up_u64(r5, r9) to *(u32*)r7 using the
+//            lifted lwarx/stwcx. 64-bit alignment + 32-bit store semantics,
+//          - returns the old value when r5 != 0 and the new low word does not
+//            exceed the limit r8 (unsigned), otherwise 0; stores it at *r3,
+//          - computes the lifted branchless sign/zero expression and XER CA,
+//          - calls func_00447DAC(r3 = result, r4 = r6, r5 = r5) only when
+//            r6 != 0 and result != 0 (modeled as the exact callback plan and
+//            post-call register state).
+//
+//   4. ppu_native_0032DC80 (lines 2032-2065)
+//        Wrapper around 0032DB80:
+//          - builds a 0xA0-byte stack frame (backchain, saved lr at r1+0xB0,
+//            saved r29 at r1+0x88),
+//          - reads the limit *(u32*)(r4+0x2030),
+//          - calls 0032DB80 with r3 = frame+0x70, r7 = r4+0x202C,
+//            r8 = limit, r9 = 0x80, lr = 0x0032DCB4,
+//          - reads the 0032DB80 result back from frame+0x70 and stores it at
+//            *(u32*)r3, restores lr from frame+0xB0, and returns the caller's
+//            r3/r29 with the restored stack.
+//
+// All kernels:
+//   - operate directly on a flat guest-memory byte slice (`vm: [u8]`),
+//   - read/write guest words as big-endian through portable `std.bytes`,
+//   - use wrapping PPC 32-bit/64-bit arithmetic semantics,
+//   - allocate zero heap memory (`@budget(max_heap_allocs: 0)`,
+//     `@overflow(wrap)`),
+//   - validate every guest range before the first store and return ok = false
+//     without trapping or mutating vm on an out-of-bounds address.
+//
+// External calls (indirect vtable calls, func_0032D528, func_00447DAC) are not
+// executed here. Their exact targets/arguments are returned as plan fields,
+// and their post-call volatile register results are supplied by the caller
+// through `Ppu0032CallOut` so the epilogue can be reproduced bit-exactly.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Shared guest-memory, CR and PPC arithmetic helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn ppu0032_in_range(vm: [u8], ea: u32, width: u64) -> bool {
+    ea.to_u64() + width <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0032_ld32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0032_st32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0032_ld64(vm: [u8], ea: u32) -> u64 {
+    std.bytes.load_u64_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0032_st64(mut vm: [u8], ea: u32, value: u64) {
+    std.bytes.store_u64_be_slice(mut vm, ea.to_u64(), value)
+}
+
+// PPC CR0 encoding for cmpwi value, 0 (LT = 8, GT = 4, EQ = 2).
+@inline
+@overflow(wrap)
+priv fn ppu0032_cr0_s32_zero(value: u32) -> u32 {
+    if (value & 0x80000000u32) != 0u32 {
+        8u32
+    } else if value == 0u32 {
+        2u32
+    } else {
+        4u32
+    }
+}
+
+// PPC CR0 encoding for cmplwi a, b (unsigned: LT = 8, GT = 4, EQ = 2).
+@inline
+@overflow(wrap)
+priv fn ppu0032_cr_u32(a: u32, b: u32) -> u32 {
+    if a < b {
+        8u32
+    } else if a > b {
+        4u32
+    } else {
+        2u32
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0032_merge_cr0(cr: u32, cr0: u32) -> u32 {
+    (cr & 0xFFFFFFF0u32) | (cr0 & 0xFu32)
+}
+
+// Lifted alignment expression:
+//   r9  = size + align
+//   r29 = 0 - align
+//   r9  = (r9 - 1) & r29            (all 64-bit wrapping)
+@inline
+@overflow(wrap)
+priv fn ppu0032_align_up_u64(size: u32, align: u32) -> u64 {
+    let s = size.to_u64()
+    let a = align.to_u64()
+    s.wrapping_add(a).wrapping_sub(1u64) & a.wrapping_neg()
+}
+
+// Lifted branchless expression around ppc_sraw(r5, 31):
+//   r0 = (uint64_t)ppc_sraw((int32_t)size, 31)
+//   r9 = ((r0 ^ size) - r0) - 1
+// Also returns the XER CA bit written by sraw.
+@inline
+@overflow(wrap)
+priv fn ppu0032_sraw31_bits(size: u32) -> (u64, u32) {
+    let negative = (size & 0x80000000u32) != 0u32
+    let low31_nonzero = (size & 0x7FFFFFFFu32) != 0u32
+    let ca: u32 = if negative && low31_nonzero { 1u32 } else { 0u32 }
+    let r0: u64 = if negative { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
+    let r9 = (r0 ^ size.to_u64()).wrapping_sub(r0).wrapping_sub(1u64)
+    (r9, ca)
+}
+
+// ----------------------------------------------------------------------------
+// Post-call volatile register state for external/indirect calls
+// ----------------------------------------------------------------------------
+//
+// Fields are u64 to mirror ppu_context.gpr[]. Wrappers that cast to uint32_t
+// after the call truncate them explicitly, matching the lifted C.
+// ----------------------------------------------------------------------------
+
+pub struct Ppu0032CallOut {
+    pub gpr1: u64
+    pub gpr3: u64
+    pub gpr4: u64
+    pub gpr5: u64
+    pub gpr7: u64
+    pub gpr8: u64
+    pub gpr9: u64
+    pub gpr10: u64
+    pub gpr11: u64
+    pub gpr27: u64
+    pub cr: u32
+}
+
+// ============================================================================
+// 1. func_00361A30 -- vtable indirect-call wrapper
+// ============================================================================
+
+pub struct Ppu00361A30Result {
+    pub ok: bool
+    pub did_call: bool
+    pub stack_save_ea: u32
+    pub stack_save_value: u64
+    pub cr0: u32
+    pub descriptor_arg0: u32
+    pub descriptor_arg1: u32
+    pub vtable_ea: u32
+    pub method_desc_ea: u32
+    pub call_ctr: u32
+    pub call_toc: u32
+    pub call_r3: u32
+    pub call_r4: u32
+    pub call_r5: u32
+    pub call_r9: u32
+    pub call_r11: u32
+    pub call_cr: u32
+    pub call_lr: u32
+    pub out_gpr0: u32
+    pub out_gpr1: u32
+    pub out_gpr2: u32
+    pub out_gpr3: u32
+    pub out_gpr4: u32
+    pub out_gpr9: u32
+    pub out_gpr10: u32
+    pub out_gpr11: u32
+    pub out_cr: u32
+    pub out_lr: u32
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0032_empty_00361a30() -> Ppu00361A30Result {
+    Ppu00361A30Result {
+        ok: false,
+        did_call: false,
+        stack_save_ea: 0u32,
+        stack_save_value: 0u64,
+        cr0: 0u32,
+        descriptor_arg0: 0u32,
+        descriptor_arg1: 0u32,
+        vtable_ea: 0u32,
+        method_desc_ea: 0u32,
+        call_ctr: 0u32,
+        call_toc: 0u32,
+        call_r3: 0u32,
+        call_r4: 0u32,
+        call_r5: 0u32,
+        call_r9: 0u32,
+        call_r11: 0u32,
+        call_cr: 0u32,
+        call_lr: 0u32,
+        out_gpr0: 0u32,
+        out_gpr1: 0u32,
+        out_gpr2: 0u32,
+        out_gpr3: 0u32,
+        out_gpr4: 0u32,
+        out_gpr9: 0u32,
+        out_gpr10: 0u32,
+        out_gpr11: 0u32,
+        out_cr: 0u32,
+        out_lr: 0u32,
+    }
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00361a30_vtable_call(
+    mut vm: [u8],
+    r1: u32,
+    r3: u32,
+    r4: u32,
+    lr: u32,
+    input_cr: u32,
+    call_out: Ppu0032CallOut,
+) -> Ppu00361A30Result {
+    let res = ppu0032_empty_00361a30()
+    let stack_save_ea = r1.wrapping_sub(0x80u32)
+    res.stack_save_ea = stack_save_ea
+    res.stack_save_value = r1.to_u64()
+
+    // r0 = *(u32*)r4, then CR0 = cmpwi r0, 0.
+    if !ppu0032_in_range(vm, r4, 4u64)
+        || !ppu0032_in_range(vm, stack_save_ea, 8u64) {
+        return res
+    }
+    let r0 = ppu0032_ld32(vm, r4)
+    let cr0 = ppu0032_cr0_s32_zero(r0)
+    let merged_cr = ppu0032_merge_cr0(input_cr, cr0)
+    res.cr0 = cr0
+    res.descriptor_arg0 = r0
+
+    if r0 == 0u32 {
+        ppu0032_st64(mut vm, stack_save_ea, r1.to_u64())
+        res.ok = true
+        res.out_gpr0 = lr
+        res.out_gpr1 = r1
+        res.out_gpr3 = 0u32
+        res.out_gpr4 = 0u32
+        res.out_gpr9 = r3
+        res.out_gpr10 = 0u32
+        res.out_gpr11 = r4
+        res.out_cr = merged_cr
+        res.out_lr = lr
+        return res
+    }
+
+    // Non-null descriptor: r5 = *(r4+4), vtable = *(r3),
+    // method = *(vtable+0x0C), ctr = *(method), toc = *(method+4).
+    let r5_ea = r4.wrapping_add(4u32)
+    if !ppu0032_in_range(vm, r5_ea, 4u64)
+        || !ppu0032_in_range(vm, r3, 4u64) {
+        return res
+    }
+    let r9 = ppu0032_ld32(vm, r3)
+    let r5 = ppu0032_ld32(vm, r5_ea)
+    let method_ea = r9.wrapping_add(0xCu32)
+    if !ppu0032_in_range(vm, method_ea, 4u64) {
+        return res
+    }
+    let r11 = ppu0032_ld32(vm, method_ea)
+    if !ppu0032_in_range(vm, r11, 8u64) {
+        return res
+    }
+    let ctr = ppu0032_ld32(vm, r11)
+    let toc = ppu0032_ld32(vm, r11.wrapping_add(4u32))
+
+    ppu0032_st64(mut vm, stack_save_ea, r1.to_u64())
+
+    res.ok = true
+    res.did_call = true
+    res.descriptor_arg1 = r5
+    res.vtable_ea = r9
+    res.method_desc_ea = r11
+    res.call_ctr = ctr
+    res.call_toc = toc
+    res.call_r3 = r3
+    res.call_r4 = r0
+    res.call_r5 = r5
+    res.call_r9 = r9
+    res.call_r11 = r11
+    res.call_cr = merged_cr
+    res.call_lr = lr
+
+    // Post-call epilogue.
+    let result = call_out.gpr3.to_u32()
+    res.out_gpr0 = lr
+    res.out_gpr1 = call_out.gpr1.to_u32().wrapping_add(0x80u32)
+    res.out_gpr2 = 0x0078BFC0u32
+    res.out_gpr3 = result
+    res.out_gpr4 = call_out.gpr4.to_u32()
+    res.out_gpr9 = call_out.gpr9.to_u32()
+    res.out_gpr10 = result
+    res.out_gpr11 = call_out.gpr11.to_u32()
+    res.out_cr = call_out.cr
+    res.out_lr = lr
+    res
+}
+
+// ============================================================================
+// 2. func_00361B78 -- vtable-call wrapper (method descriptor +0x14)
+// ============================================================================
+
+pub struct Ppu00361B78Result {
+    pub ok: bool
+    pub did_call: bool
+    pub stack_save_ea: u32
+    pub stack_save_value: u64
+    pub cr0: u32
+    pub vtable_ea: u32
+    pub method_desc_ea: u32
+    pub call_ctr: u32
+    pub call_toc: u32
+    pub call_r3: u32
+    pub call_r4: u32
+    pub call_r9: u32
+    pub call_cr: u32
+    pub call_lr: u32
+    pub out_gpr0: u32
+    pub out_gpr1: u32
+    pub out_gpr2: u32
+    pub out_gpr3: u32
+    pub out_gpr4: u32
+    pub out_gpr9: u32
+    pub out_cr: u32
+    pub out_lr: u32
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0032_empty_00361b78() -> Ppu00361B78Result {
+    Ppu00361B78Result {
+        ok: false,
+        did_call: false,
+        stack_save_ea: 0u32,
+        stack_save_value: 0u64,
+        cr0: 0u32,
+        vtable_ea: 0u32,
+        method_desc_ea: 0u32,
+        call_ctr: 0u32,
+        call_toc: 0u32,
+        call_r3: 0u32,
+        call_r4: 0u32,
+        call_r9: 0u32,
+        call_cr: 0u32,
+        call_lr: 0u32,
+        out_gpr0: 0u32,
+        out_gpr1: 0u32,
+        out_gpr2: 0u32,
+        out_gpr3: 0u32,
+        out_gpr4: 0u32,
+        out_gpr9: 0u32,
+        out_cr: 0u32,
+        out_lr: 0u32,
+    }
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00361b78_vtable_call(
+    mut vm: [u8],
+    r1: u32,
+    r3: u32,
+    r4: u32,
+    lr: u32,
+    input_cr: u32,
+    call_out: Ppu0032CallOut,
+) -> Ppu00361B78Result {
+    let res = ppu0032_empty_00361b78()
+    let stack_save_ea = r1.wrapping_sub(0x80u32)
+    res.stack_save_ea = stack_save_ea
+    res.stack_save_value = r1.to_u64()
+
+    if !ppu0032_in_range(vm, stack_save_ea, 8u64) {
+        return res
+    }
+    let cr0 = ppu0032_cr0_s32_zero(r4)
+    let merged_cr = ppu0032_merge_cr0(input_cr, cr0)
+    res.cr0 = cr0
+
+    if r4 == 0u32 {
+        ppu0032_st64(mut vm, stack_save_ea, r1.to_u64())
+        res.ok = true
+        res.out_gpr0 = lr
+        res.out_gpr1 = r1
+        res.out_gpr2 = 0u32
+        res.out_gpr3 = r3
+        res.out_gpr4 = r4
+        res.out_gpr9 = r3
+        res.out_cr = merged_cr
+        res.out_lr = lr
+        return res
+    }
+
+    // Non-null r4: vtable = *(r3), method = *(vtable+0x14),
+    // ctr = *(method), toc = *(method+4).
+    if !ppu0032_in_range(vm, r3, 4u64) {
+        return res
+    }
+    let r9 = ppu0032_ld32(vm, r3)
+    let method_ea = r9.wrapping_add(0x14u32)
+    if !ppu0032_in_range(vm, method_ea, 4u64) {
+        return res
+    }
+    let r11 = ppu0032_ld32(vm, method_ea)
+    if !ppu0032_in_range(vm, r11, 8u64) {
+        return res
+    }
+    let ctr = ppu0032_ld32(vm, r11)
+    let toc = ppu0032_ld32(vm, r11.wrapping_add(4u32))
+
+    ppu0032_st64(mut vm, stack_save_ea, r1.to_u64())
+
+    res.ok = true
+    res.did_call = true
+    res.vtable_ea = r9
+    res.method_desc_ea = r11
+    res.call_ctr = ctr
+    res.call_toc = toc
+    res.call_r3 = r3
+    res.call_r4 = r4
+    res.call_r9 = r9
+    res.call_cr = merged_cr
+    res.call_lr = lr
+
+    res.out_gpr0 = lr
+    res.out_gpr1 = call_out.gpr1.to_u32().wrapping_add(0x80u32)
+    res.out_gpr2 = 0x0078BFC0u32
+    res.out_gpr3 = call_out.gpr3.to_u32()
+    res.out_gpr4 = call_out.gpr4.to_u32()
+    res.out_gpr9 = call_out.gpr9.to_u32()
+    res.out_cr = call_out.cr
+    res.out_lr = lr
+    res
+}
+
+// ============================================================================
+// 3. func_0032DB80 -- atomic bump add + conditional callback
+// ============================================================================
+
+pub struct Ppu0032DB80Result {
+    pub ok: bool
+    pub stack_save_ea: u32
+    pub stack_save_value: u64
+    pub pre_call_r1: u32
+    pub pre_call_r3: u32
+    pub pre_call_lr: u32
+    pub atomic_ea: u32
+    pub old_value: u32
+    pub new_value: u32
+    pub new_value_u64: u64
+    pub delta_u64: u64
+    pub size_zero: bool
+    pub limit_lt_new: bool
+    pub result: u32
+    pub branchless_r9: u64
+    pub xer_ca: u32
+    pub did_call: bool
+    pub call_r0: u32
+    pub call_r1: u64
+    pub call_r3: u32
+    pub call_r4: u32
+    pub call_r5: u32
+    pub call_r8: u64
+    pub call_r9: u64
+    pub call_r11: u32
+    pub call_cr: u32
+    pub call_lr: u32
+    pub out_gpr0: u64
+    pub out_gpr1: u64
+    pub out_gpr3: u64
+    pub out_gpr8: u64
+    pub out_gpr9: u64
+    pub out_gpr10: u64
+    pub out_gpr11: u64
+    pub out_cr: u32
+    pub out_lr: u64
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0032_empty_0032db80() -> Ppu0032DB80Result {
+    Ppu0032DB80Result {
+        ok: false,
+        stack_save_ea: 0u32,
+        stack_save_value: 0u64,
+        pre_call_r1: 0u32,
+        pre_call_r3: 0u32,
+        pre_call_lr: 0u32,
+        atomic_ea: 0u32,
+        old_value: 0u32,
+        new_value: 0u32,
+        new_value_u64: 0u64,
+        delta_u64: 0u64,
+        size_zero: false,
+        limit_lt_new: false,
+        result: 0u32,
+        branchless_r9: 0u64,
+        xer_ca: 0u32,
+        did_call: false,
+        call_r0: 0u32,
+        call_r1: 0u64,
+        call_r3: 0u32,
+        call_r4: 0u32,
+        call_r5: 0u32,
+        call_r8: 0u64,
+        call_r9: 0u64,
+        call_r11: 0u32,
+        call_cr: 0u32,
+        call_lr: 0u32,
+        out_gpr0: 0u64,
+        out_gpr1: 0u64,
+        out_gpr3: 0u64,
+        out_gpr8: 0u64,
+        out_gpr9: 0u64,
+        out_gpr10: 0u64,
+        out_gpr11: 0u64,
+        out_cr: 0u32,
+        out_lr: 0u64,
+    }
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_0032db80_atomic_alloc(
+    mut vm: [u8],
+    r1: u32,
+    r3: u32,
+    r5: u32,
+    r6: u32,
+    r7: u32,
+    r8: u32,
+    r9: u32,
+    lr: u64,
+    cr_after_pre_call: u32,
+    callback_out: Ppu0032CallOut,
+) -> Ppu0032DB80Result {
+    let res = ppu0032_empty_0032db80()
+    let r1_u64 = r1.to_u64()
+    let r1_local_u64 = r1_u64.wrapping_sub(0xB0u64)
+    let r1_local_ea = r1_local_u64.to_u32()
+    res.stack_save_ea = r1_local_ea
+    res.stack_save_value = r1_u64
+    res.pre_call_r1 = r1
+    res.pre_call_r3 = r3
+    res.pre_call_lr = 0x0032DBC4u32
+    res.atomic_ea = r7
+
+    // Preflight every guest access before the first store.
+    if !ppu0032_in_range(vm, r1_local_ea, 8u64)
+        || !ppu0032_in_range(vm, r7, 4u64)
+        || !ppu0032_in_range(vm, r3, 4u64) {
+        return res
+    }
+
+    // Stack backchain write (first lifted store).
+    ppu0032_st64(mut vm, r1_local_ea, r1_u64)
+
+    // Atomic add loop: lwarx/stwcx. retries until success. With a flat vm the
+    // load-compare-store succeeds on the first attempt, storing the low 32
+    // bits of the 64-bit aligned delta + old value.
+    let old_value = ppu0032_ld32(vm, r7)
+    let delta = ppu0032_align_up_u64(r5, r9)
+    let new_u64 = delta.wrapping_add(old_value.to_u64())
+    let new32 = new_u64.to_u32()
+    ppu0032_st32(mut vm, r7, new32)
+
+    // Result predicate and lifted branchless expression.
+    let (branchless_r9, xer_ca) = ppu0032_sraw31_bits(r5)
+    let limit_lt = r8 < new32
+    let size_zero = r5 == 0u32
+    let bit = (branchless_r9.to_u32() >> 31u32) & 1u32
+    let combined = bit | (if limit_lt { 1u32 } else { 0u32 })
+    let result: u32 = if combined == 0u32 { old_value } else { 0u32 }
+    ppu0032_st32(mut vm, r3, result)
+
+    // CR bookkeeping exactly as the lifted instruction sequence.
+    let cr_after_loop = (cr_after_pre_call & 0x0FFFFFF0u32) | 0x20000004u32
+    let cr_limit = ppu0032_merge_cr0(cr_after_loop, ppu0032_cr_u32(r8, new32))
+    let cr_combined = ppu0032_merge_cr0(
+        cr_limit,
+        ppu0032_cr0_s32_zero(combined),
+    )
+    let cr_r6 = ppu0032_merge_cr0(cr_combined, ppu0032_cr0_s32_zero(r6))
+    let cr_pre_call = ppu0032_merge_cr0(cr_r6, ppu0032_cr0_s32_zero(result))
+    let out_cr_nocall = if r6 == 0u32 { cr_r6 } else { cr_pre_call }
+
+    let did_call = (r6 != 0u32) && (result != 0u32)
+
+    res.ok = true
+    res.old_value = old_value
+    res.new_value = new32
+    res.new_value_u64 = new_u64
+    res.delta_u64 = delta
+    res.size_zero = size_zero
+    res.limit_lt_new = limit_lt
+    res.result = result
+    res.branchless_r9 = branchless_r9
+    res.xer_ca = xer_ca
+    res.did_call = did_call
+    res.out_gpr0 = lr
+    res.out_lr = lr
+    res.out_gpr10 = if limit_lt { 1u64 } else { 0u64 }
+
+    if did_call {
+        res.call_r0 = combined
+        res.call_r1 = r1_local_u64
+        res.call_r3 = result
+        res.call_r4 = r6
+        res.call_r5 = r5
+        res.call_r8 = new_u64
+        res.call_r9 = branchless_r9
+        res.call_r11 = old_value
+        res.call_cr = cr_pre_call
+        res.call_lr = 0x0032DC50u32
+        res.out_gpr1 = callback_out.gpr1.wrapping_add(0xB0u64)
+        res.out_gpr3 = callback_out.gpr27
+        res.out_gpr8 = callback_out.gpr8
+        res.out_gpr9 = callback_out.gpr9
+        res.out_gpr10 = callback_out.gpr10
+        res.out_gpr11 = callback_out.gpr11
+        res.out_cr = callback_out.cr
+    } else {
+        res.out_gpr1 = r1_local_u64.wrapping_add(0xB0u64)
+        res.out_gpr3 = r3.to_u64()
+        res.out_gpr8 = new_u64
+        res.out_gpr9 = branchless_r9
+        res.out_gpr11 = old_value.to_u64()
+        res.out_cr = out_cr_nocall
+    }
+    res
+}
+
+// ============================================================================
+// 4. func_0032DC80 -- frame setup + 0032DB80 atomic allocation wrapper
+// ============================================================================
+
+pub struct Ppu0032DC80Result {
+    pub ok: bool
+    pub result: u32
+    pub old_value: u32
+    pub new_value: u32
+    pub new_value_u64: u64
+    pub delta_u64: u64
+    pub limit: u32
+    pub size_zero: bool
+    pub limit_lt_new: bool
+    pub branchless_r9: u64
+    pub xer_ca: u32
+    pub did_call: bool
+    pub pre_call_r1: u32
+    pub pre_call_r3: u32
+    pub pre_call_lr: u32
+    pub call_r0: u32
+    pub call_r1: u64
+    pub call_r3: u32
+    pub call_r4: u32
+    pub call_r5: u32
+    pub call_r8: u64
+    pub call_r9: u64
+    pub call_r11: u32
+    pub call_cr: u32
+    pub call_lr: u32
+    pub out_gpr0: u32
+    pub out_gpr1: u32
+    pub out_gpr3: u32
+    pub out_gpr7: u32
+    pub out_gpr8: u64
+    pub out_gpr9: u64
+    pub out_gpr10: u64
+    pub out_gpr11: u64
+    pub out_gpr29: u32
+    pub out_cr: u32
+    pub out_lr: u32
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0032_empty_0032dc80() -> Ppu0032DC80Result {
+    Ppu0032DC80Result {
+        ok: false,
+        result: 0u32,
+        old_value: 0u32,
+        new_value: 0u32,
+        new_value_u64: 0u64,
+        delta_u64: 0u64,
+        limit: 0u32,
+        size_zero: false,
+        limit_lt_new: false,
+        branchless_r9: 0u64,
+        xer_ca: 0u32,
+        did_call: false,
+        pre_call_r1: 0u32,
+        pre_call_r3: 0u32,
+        pre_call_lr: 0u32,
+        call_r0: 0u32,
+        call_r1: 0u64,
+        call_r3: 0u32,
+        call_r4: 0u32,
+        call_r5: 0u32,
+        call_r8: 0u64,
+        call_r9: 0u64,
+        call_r11: 0u32,
+        call_cr: 0u32,
+        call_lr: 0u32,
+        out_gpr0: 0u32,
+        out_gpr1: 0u32,
+        out_gpr3: 0u32,
+        out_gpr7: 0u32,
+        out_gpr8: 0u64,
+        out_gpr9: 0u64,
+        out_gpr10: 0u64,
+        out_gpr11: 0u64,
+        out_gpr29: 0u32,
+        out_cr: 0u32,
+        out_lr: 0u32,
+    }
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_0032dc80_atomic_alloc(
+    mut vm: [u8],
+    stack_ea: u32,
+    out_ptr_ea: u32,
+    obj_ea: u32,
+    size_r5: u32,
+    callback_arg_r6: u32,
+    saved_r29: u32,
+    lr: u32,
+    cr_after_pre_call: u32,
+    callback_out: Ppu0032CallOut,
+) -> Ppu0032DC80Result {
+    let res = ppu0032_empty_0032dc80()
+    let r1_ea = stack_ea.wrapping_sub(0xA0u32)
+    let lr_save_ea = r1_ea.wrapping_add(0xB0u32)
+    let r29_save_ea = r1_ea.wrapping_add(0x88u32)
+    let slot_ea = r1_ea.wrapping_add(0x70u32)
+    let inner_stack_ea = r1_ea.wrapping_sub(0xB0u32)
+    let limit_ea = obj_ea.wrapping_add(0x2030u32)
+    let atomic_ea = obj_ea.wrapping_add(0x202Cu32)
+
+    // Preflight every fixed guest range before mutating vm.
+    if !ppu0032_in_range(vm, r1_ea, 8u64)
+        || !ppu0032_in_range(vm, lr_save_ea, 8u64)
+        || !ppu0032_in_range(vm, r29_save_ea, 8u64)
+        || !ppu0032_in_range(vm, limit_ea, 4u64)
+        || !ppu0032_in_range(vm, inner_stack_ea, 8u64)
+        || !ppu0032_in_range(vm, atomic_ea, 4u64)
+        || !ppu0032_in_range(vm, slot_ea, 4u64)
+        || !ppu0032_in_range(vm, out_ptr_ea, 4u64) {
+        return res
+    }
+
+    // 0032DC80 reads the result slot and saved LR from the stack pointer
+    // returned by 0032DB80. Validate both possible paths (no callback and
+    // post-callback) before any store.
+    let r1b_nocall = r1_ea
+    if !ppu0032_in_range(vm, r1b_nocall.wrapping_add(0x70u32), 4u64)
+        || !ppu0032_in_range(vm, r1b_nocall.wrapping_add(0xB0u32), 8u64) {
+        return res
+    }
+    if callback_arg_r6 != 0u32 {
+        let r1b_call = callback_out.gpr1.wrapping_add(0xB0u64).to_u32()
+        if !ppu0032_in_range(vm, r1b_call.wrapping_add(0x70u32), 4u64)
+            || !ppu0032_in_range(vm, r1b_call.wrapping_add(0xB0u32), 8u64) {
+            return res
+        }
+    }
+
+    // Outer stack frame stores in lifted order.
+    ppu0032_st64(mut vm, r1_ea, stack_ea.to_u64())
+    ppu0032_st64(mut vm, lr_save_ea, lr.to_u64())
+    ppu0032_st64(mut vm, r29_save_ea, saved_r29.to_u64())
+
+    // r8 = *(u32*)(r4 + 0x2030).
+    let limit = ppu0032_ld32(vm, limit_ea)
+
+    // Call 0032DB80 with r1 = r1_ea, r3 = slot_ea, r7 = atomic_ea,
+    // r8 = limit, r9 = 0x80, lr = 0x0032DCB4.
+    let inner = native_ppu_0032db80_atomic_alloc(
+        mut vm,
+        r1_ea,
+        slot_ea,
+        size_r5,
+        callback_arg_r6,
+        atomic_ea,
+        limit,
+        0x80u32,
+        0x0032DCB4u64,
+        cr_after_pre_call,
+        callback_out,
+    )
+    if !inner.ok {
+        return res
+    }
+
+    // Read the result back from frame+0x70 and store it at *r3; then restore
+    // LR from frame+0xB0 and the caller stack pointer.
+    let r1b = inner.out_gpr1.to_u32()
+    let slot_result = ppu0032_ld32(vm, r1b.wrapping_add(0x70u32))
+    ppu0032_st32(mut vm, out_ptr_ea, slot_result)
+    let lr_loaded = ppu0032_ld64(vm, r1b.wrapping_add(0xB0u32)).to_u32()
+
+    res.ok = true
+    res.result = slot_result
+    res.old_value = inner.old_value
+    res.new_value = inner.new_value
+    res.new_value_u64 = inner.new_value_u64
+    res.delta_u64 = inner.delta_u64
+    res.limit = limit
+    res.size_zero = inner.size_zero
+    res.limit_lt_new = inner.limit_lt_new
+    res.branchless_r9 = inner.branchless_r9
+    res.xer_ca = inner.xer_ca
+    res.did_call = inner.did_call
+    res.pre_call_r1 = r1_ea
+    res.pre_call_r3 = slot_ea
+    res.pre_call_lr = 0x0032DBC4u32
+    res.call_r0 = inner.call_r0
+    res.call_r1 = inner.call_r1
+    res.call_r3 = inner.call_r3
+    res.call_r4 = inner.call_r4
+    res.call_r5 = inner.call_r5
+    res.call_r8 = inner.call_r8
+    res.call_r9 = inner.call_r9
+    res.call_r11 = inner.call_r11
+    res.call_cr = inner.call_cr
+    res.call_lr = inner.call_lr
+    res.out_gpr0 = lr_loaded
+    res.out_gpr1 = r1b.wrapping_add(0xA0u32)
+    res.out_gpr3 = out_ptr_ea
+    res.out_gpr7 = if inner.did_call {
+        callback_out.gpr7.to_u32()
+    } else {
+        atomic_ea
+    }
+    res.out_gpr8 = inner.out_gpr8
+    res.out_gpr9 = inner.out_gpr9
+    res.out_gpr10 = inner.out_gpr10
+    res.out_gpr11 = inner.out_gpr11
+    res.out_gpr29 = saved_r29
+    res.out_cr = inner.out_cr
+    res.out_lr = lr_loaded
+    res
+}

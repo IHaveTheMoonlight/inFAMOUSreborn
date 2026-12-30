@@ -44,6 +44,17 @@ _Static_assert(sizeof(ucontext_t) > 64,
 #endif
 #endif
 
+#if defined(_MSC_VER)
+#  define FIBER_UNLIKELY(x) (x)
+#  define FIBER_COLD __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#  define FIBER_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define FIBER_COLD __attribute__((noinline, cold))
+#else
+#  define FIBER_UNLIKELY(x) (x)
+#  define FIBER_COLD
+#endif
+
 /* ---------------------------------------------------------------------------
  * Internal state
  * -----------------------------------------------------------------------*/
@@ -73,6 +84,44 @@ static LPVOID s_scheduler_fiber = NULL;
 #else
 static ucontext_t s_scheduler_context;
 #endif
+
+/* Keep diagnostic formatting out of the fiber lifecycle/switch frames. */
+static FIBER_COLD void fiber_log_init(void)
+{
+    printf("[cellFiber] Initialize()\n");
+}
+
+static FIBER_COLD void fiber_log_finalize(void)
+{
+    printf("[cellFiber] Finalize()\n");
+}
+
+static FIBER_COLD void fiber_log_create(int idx, const FiberSlot* f)
+{
+    printf("[cellFiber] CreateFiber(id=%d, name=%s, stack=%u)\n",
+           idx, f->name[0] ? f->name : "(unnamed)", f->stack_size);
+}
+
+static FIBER_COLD void fiber_log_delete(u32 idx)
+{
+    printf("[cellFiber] DeleteFiber(id=%u)\n", idx);
+}
+
+static FIBER_COLD void fiber_log_sleep(s32 fiber)
+{
+    printf("[cellFiber] Sleep(fiber=%d)\n", fiber);
+}
+
+static FIBER_COLD void fiber_log_wakeup(u32 idx)
+{
+    printf("[cellFiber] Wakeup(fiber=%u)\n", idx);
+}
+
+static FIBER_COLD s32 fiber_wakeup_bad_state(u32 idx, u32 state)
+{
+    printf("[cellFiber] Wakeup(fiber=%u): not suspended (state=%u)\n", idx, state);
+    return (s32)CELL_FIBER_ERROR_STAT;
+}
 
 /* ---------------------------------------------------------------------------
  * Fiber trampoline
@@ -110,9 +159,9 @@ static void fiber_trampoline(int idx_lo, int idx_hi)
 
 s32 cellFiberPpuInitialize(void)
 {
-    printf("[cellFiber] Initialize()\n");
+    fiber_log_init();
 
-    if (s_initialized)
+    if (FIBER_UNLIKELY(s_initialized))
         return (s32)CELL_FIBER_ERROR_STAT;
 
     memset(s_fibers, 0, sizeof(s_fibers));
@@ -121,7 +170,7 @@ s32 cellFiberPpuInitialize(void)
 #ifdef _WIN32
     /* Convert the current thread to a fiber so we can switch */
     s_scheduler_fiber = ConvertThreadToFiber(NULL);
-    if (!s_scheduler_fiber) {
+    if (FIBER_UNLIKELY(!s_scheduler_fiber)) {
         /* Already a fiber (e.g., re-init) */
         s_scheduler_fiber = GetCurrentFiber();
     }
@@ -135,9 +184,9 @@ s32 cellFiberPpuInitialize(void)
 
 s32 cellFiberPpuFinalize(void)
 {
-    printf("[cellFiber] Finalize()\n");
+    fiber_log_finalize();
 
-    if (!s_initialized)
+    if (FIBER_UNLIKELY(!s_initialized))
         return (s32)CELL_FIBER_ERROR_STAT;
 
     for (int i = 0; i < CELL_FIBER_MAX_FIBERS; i++) {
@@ -164,10 +213,10 @@ s32 cellFiberPpuFinalize(void)
 s32 cellFiberPpuCreateFiber(CellFiber* fiber, CellFiberEntry entry,
                               u64 arg, const CellFiberAttribute* attr)
 {
-    if (!s_initialized)
+    if (FIBER_UNLIKELY(!s_initialized))
         return (s32)CELL_FIBER_ERROR_STAT;
 
-    if (!fiber || !entry)
+    if (FIBER_UNLIKELY(!fiber || !entry))
         return (s32)CELL_FIBER_ERROR_NULL_POINTER;
 
     /* Find a free slot */
@@ -178,7 +227,7 @@ s32 cellFiberPpuCreateFiber(CellFiber* fiber, CellFiberEntry entry,
             break;
         }
     }
-    if (idx < 0)
+    if (FIBER_UNLIKELY(idx < 0))
         return (s32)CELL_FIBER_ERROR_NOMEM;
 
     FiberSlot* f = &s_fibers[idx];
@@ -205,19 +254,18 @@ s32 cellFiberPpuCreateFiber(CellFiber* fiber, CellFiberEntry entry,
         f->priority = priority;
     }
 
-    printf("[cellFiber] CreateFiber(id=%d, name=%s, stack=%u)\n",
-           idx, f->name[0] ? f->name : "(unnamed)", f->stack_size);
+    fiber_log_create(idx, f);
 
 #ifdef _WIN32
     f->native_fiber = CreateFiber(f->stack_size, fiber_trampoline,
                                    (LPVOID)(uintptr_t)idx);
-    if (!f->native_fiber) {
+    if (FIBER_UNLIKELY(!f->native_fiber)) {
         f->in_use = 0;
         return (s32)CELL_FIBER_ERROR_NOMEM;
     }
 #else
     f->stack = (u8*)malloc(f->stack_size);
-    if (!f->stack) {
+    if (FIBER_UNLIKELY(!f->stack)) {
         f->in_use = 0;
         return (s32)CELL_FIBER_ERROR_NOMEM;
     }
@@ -235,17 +283,17 @@ s32 cellFiberPpuCreateFiber(CellFiber* fiber, CellFiberEntry entry,
 
 s32 cellFiberPpuDeleteFiber(CellFiber fiber)
 {
-    if (!s_initialized)
+    if (FIBER_UNLIKELY(!s_initialized))
         return (s32)CELL_FIBER_ERROR_STAT;
 
     u32 idx = fiber;
-    if (idx >= CELL_FIBER_MAX_FIBERS || !s_fibers[idx].in_use)
+    if (FIBER_UNLIKELY(idx >= CELL_FIBER_MAX_FIBERS || !s_fibers[idx].in_use))
         return (s32)CELL_FIBER_ERROR_INVAL;
 
-    if (s_fibers[idx].state == CELL_FIBER_STATE_RUNNING)
+    if (FIBER_UNLIKELY(s_fibers[idx].state == CELL_FIBER_STATE_RUNNING))
         return (s32)CELL_FIBER_ERROR_BUSY;
 
-    printf("[cellFiber] DeleteFiber(id=%u)\n", idx);
+    fiber_log_delete(idx);
 
 #ifdef _WIN32
     if (s_fibers[idx].native_fiber)
@@ -260,30 +308,34 @@ s32 cellFiberPpuDeleteFiber(CellFiber fiber)
 
 s32 cellFiberPpuSwitchFiber(CellFiber fiber)
 {
-    if (!s_initialized)
+    if (FIBER_UNLIKELY(!s_initialized))
         return (s32)CELL_FIBER_ERROR_STAT;
 
     u32 idx = fiber;
-    if (idx >= CELL_FIBER_MAX_FIBERS || !s_fibers[idx].in_use)
+    if (FIBER_UNLIKELY(idx >= CELL_FIBER_MAX_FIBERS))
+        return (s32)CELL_FIBER_ERROR_INVAL;
+    FiberSlot* target = &s_fibers[idx];
+    if (FIBER_UNLIKELY(!target->in_use))
         return (s32)CELL_FIBER_ERROR_INVAL;
 
-    if (s_fibers[idx].state == CELL_FIBER_STATE_TERMINATED)
+    if (FIBER_UNLIKELY(target->state == CELL_FIBER_STATE_TERMINATED))
         return (s32)CELL_FIBER_ERROR_STAT;
 
     /* Who is being switched away from, decided before s_current_fiber moves.
      * Both branches below need it and one of them used to read it after the
      * assignment, by which point it always said "the target". */
     s32 prev = s_current_fiber;
+    int from_fiber = (prev >= 0 && prev != (s32)idx);
 
     /* Suspend current fiber if one is running */
-    if (prev >= 0 && prev != (s32)idx)
+    if (from_fiber)
         s_fibers[prev].state = CELL_FIBER_STATE_SUSPENDED;
 
     s_current_fiber = (s32)idx;
-    s_fibers[idx].state = CELL_FIBER_STATE_RUNNING;
+    target->state = CELL_FIBER_STATE_RUNNING;
 
 #ifdef _WIN32
-    SwitchToFiber(s_fibers[idx].native_fiber);
+    SwitchToFiber(target->native_fiber);
 #else
     /* SwitchToFiber saves the running fiber's state into the running fiber,
      * whichever one that is; swapcontext has to be told. A switch issued from
@@ -297,10 +349,10 @@ s32 cellFiberPpuSwitchFiber(CellFiber fiber)
      * the scheduler resumed a fiber's stack instead of main's; and the
      * calling fiber's context was never updated, so switching back to it
      * restarted it from its entry point on the stack it was already using. */
-    ucontext_t* from = (prev >= 0 && prev != (s32)idx)
+    ucontext_t* from = from_fiber
                        ? &s_fibers[prev].context
                        : &s_scheduler_context;
-    swapcontext(from, &s_fibers[idx].context);
+    swapcontext(from, &target->context);
 #endif
 
     return CELL_OK;
@@ -308,26 +360,26 @@ s32 cellFiberPpuSwitchFiber(CellFiber fiber)
 
 s32 cellFiberPpuYieldFiber(void)
 {
-    if (!s_initialized || s_current_fiber < 0)
+    if (FIBER_UNLIKELY(!s_initialized || s_current_fiber < 0))
         return (s32)CELL_FIBER_ERROR_PERM;
 
-    s_fibers[s_current_fiber].state = CELL_FIBER_STATE_SUSPENDED;
     s32 prev = s_current_fiber;
+    FiberSlot* f = &s_fibers[prev];
+    f->state = CELL_FIBER_STATE_SUSPENDED;
     s_current_fiber = -1;
 
 #ifdef _WIN32
     SwitchToFiber(s_scheduler_fiber);
 #else
-    swapcontext(&s_fibers[prev].context, &s_scheduler_context);
+    swapcontext(&f->context, &s_scheduler_context);
 #endif
-    (void)prev;
 
     return CELL_OK;
 }
 
 s32 cellFiberPpuExitFiber(void)
 {
-    if (!s_initialized || s_current_fiber < 0)
+    if (FIBER_UNLIKELY(!s_initialized || s_current_fiber < 0))
         return (s32)CELL_FIBER_ERROR_PERM;
 
     s_fibers[s_current_fiber].state = CELL_FIBER_STATE_TERMINATED;
@@ -344,10 +396,10 @@ s32 cellFiberPpuExitFiber(void)
 
 s32 cellFiberPpuGetCurrentFiber(CellFiber* fiber)
 {
-    if (!fiber)
+    if (FIBER_UNLIKELY(!fiber))
         return (s32)CELL_FIBER_ERROR_NULL_POINTER;
 
-    if (s_current_fiber < 0)
+    if (FIBER_UNLIKELY(s_current_fiber < 0))
         return (s32)CELL_FIBER_ERROR_PERM;
 
     vm_write32((u32)(uintptr_t)fiber, (u32)s_current_fiber);
@@ -357,10 +409,10 @@ s32 cellFiberPpuGetCurrentFiber(CellFiber* fiber)
 s32 cellFiberPpuGetFiberState(CellFiber fiber, u32* state)
 {
     u32 idx = fiber;
-    if (idx >= CELL_FIBER_MAX_FIBERS || !s_fibers[idx].in_use)
+    if (FIBER_UNLIKELY(idx >= CELL_FIBER_MAX_FIBERS || !s_fibers[idx].in_use))
         return (s32)CELL_FIBER_ERROR_INVAL;
 
-    if (!state)
+    if (FIBER_UNLIKELY(!state))
         return (s32)CELL_FIBER_ERROR_NULL_POINTER;
 
     vm_write32((u32)(uintptr_t)state, s_fibers[idx].state);
@@ -369,7 +421,7 @@ s32 cellFiberPpuGetFiberState(CellFiber fiber, u32* state)
 
 s32 cellFiberPpuAttributeInitialize(CellFiberAttribute* attr)
 {
-    if (!attr)
+    if (FIBER_UNLIKELY(!attr))
         return (s32)CELL_FIBER_ERROR_NULL_POINTER;
 
     u32 attr_ea = (u32)(uintptr_t)attr;
@@ -381,20 +433,20 @@ s32 cellFiberPpuAttributeInitialize(CellFiberAttribute* attr)
 
 s32 cellFiberPpuSleep(void)
 {
-    if (!s_initialized || s_current_fiber < 0)
+    if (FIBER_UNLIKELY(!s_initialized || s_current_fiber < 0))
         return (s32)CELL_FIBER_ERROR_PERM;
 
-    printf("[cellFiber] Sleep(fiber=%d)\n", s_current_fiber);
-    s_fibers[s_current_fiber].state = CELL_FIBER_STATE_SUSPENDED;
     s32 prev = s_current_fiber;
+    fiber_log_sleep(prev);
+    FiberSlot* f = &s_fibers[prev];
+    f->state = CELL_FIBER_STATE_SUSPENDED;
     s_current_fiber = -1;
 
 #ifdef _WIN32
     SwitchToFiber(s_scheduler_fiber);
 #else
-    swapcontext(&s_fibers[prev].context, &s_scheduler_context);
+    swapcontext(&f->context, &s_scheduler_context);
 #endif
-    (void)prev;
 
     return CELL_OK;
 }
@@ -402,16 +454,14 @@ s32 cellFiberPpuSleep(void)
 s32 cellFiberPpuWakeup(CellFiber fiber)
 {
     u32 idx = fiber;
-    if (idx >= CELL_FIBER_MAX_FIBERS || !s_fibers[idx].in_use)
+    if (FIBER_UNLIKELY(idx >= CELL_FIBER_MAX_FIBERS || !s_fibers[idx].in_use))
         return (s32)CELL_FIBER_ERROR_INVAL;
 
-    if (s_fibers[idx].state != CELL_FIBER_STATE_SUSPENDED) {
-        printf("[cellFiber] Wakeup(fiber=%u): not suspended (state=%u)\n",
-               idx, s_fibers[idx].state);
-        return (s32)CELL_FIBER_ERROR_STAT;
-    }
+    u32 state = s_fibers[idx].state;
+    if (FIBER_UNLIKELY(state != CELL_FIBER_STATE_SUSPENDED))
+        return fiber_wakeup_bad_state(idx, state);
 
-    printf("[cellFiber] Wakeup(fiber=%u)\n", idx);
+    fiber_log_wakeup(idx);
     s_fibers[idx].state = CELL_FIBER_STATE_INITIALIZED; /* ready to run */
     return CELL_OK;
 }

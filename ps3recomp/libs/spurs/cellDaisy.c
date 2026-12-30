@@ -12,6 +12,17 @@
 #include <string.h>
 #include <stdlib.h>
 
+#if defined(_MSC_VER)
+#  define DAISY_UNLIKELY(x) (x)
+#  define DAISY_COLD __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#  define DAISY_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define DAISY_COLD __attribute__((noinline, cold))
+#else
+#  define DAISY_UNLIKELY(x) (x)
+#  define DAISY_COLD
+#endif
+
 /* Internal state */
 
 typedef struct {
@@ -27,6 +38,24 @@ typedef struct {
 
 static DaisyPipeSlot s_pipes[CELL_DAISY_MAX_PIPES];
 
+static inline DaisyPipeSlot* daisy_lookup(u32 slot)
+{
+    if (DAISY_UNLIKELY(slot >= CELL_DAISY_MAX_PIPES))
+        return NULL;
+    DaisyPipeSlot* p = &s_pipes[slot];
+    if (DAISY_UNLIKELY(!p->in_use))
+        return NULL;
+    return p;
+}
+
+/* Handle fields live in big-endian guest memory. */
+static inline DaisyPipeSlot* daisy_from_handle(const CellDaisyPipe* handle_ea)
+{
+    if (DAISY_UNLIKELY(!handle_ea))
+        return NULL;
+    return daisy_lookup(vm_read32((u32)(uintptr_t)handle_ea));
+}
+
 static int daisy_alloc(void)
 {
     for (int i = 0; i < CELL_DAISY_MAX_PIPES; i++) {
@@ -35,20 +64,33 @@ static int daisy_alloc(void)
     return -1;
 }
 
+/* Diagnostics are off the queue hot path. */
+static DAISY_COLD void daisy_log_create(u32 entrySize, u32 depth)
+{
+    printf("[cellDaisy] CreatePipe(entrySize=%u, depth=%u)\n",
+           entrySize, depth);
+}
+
+static DAISY_COLD void daisy_log_destroy(u32 slot)
+{
+    printf("[cellDaisy] DestroyPipe(%u)\n", slot);
+}
+
 /* API */
 
 s32 cellDaisyPipeAttributeInitialize(CellDaisyPipeAttribute* attr,
                                      u32 direction, u32 entrySize, u32 depth)
 {
-    attr = GUEST_PTR(attr, CellDaisyPipeAttribute*);
-    if (!attr) return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
-    if (entrySize == 0 || depth == 0 || depth > CELL_DAISY_MAX_DEPTH)
+    CellDaisyPipeAttribute* host_attr = GUEST_PTR(attr, CellDaisyPipeAttribute*);
+    if (DAISY_UNLIKELY(!host_attr)) return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
+    if (DAISY_UNLIKELY(entrySize == 0 || depth == 0 || depth > CELL_DAISY_MAX_DEPTH))
         return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
 
-    memset(attr, 0, sizeof(*attr));
-    attr->direction = direction;
-    attr->entrySize = entrySize;
-    attr->depth = depth;
+    u32 attr_ea = (u32)(uintptr_t)attr;
+    memset(host_attr, 0, sizeof(CellDaisyPipeAttribute));
+    vm_write32(attr_ea + 0, direction);
+    vm_write32(attr_ea + 4, entrySize);
+    vm_write32(attr_ea + 8, depth);
     return CELL_OK;
 }
 
@@ -56,33 +98,38 @@ s32 cellDaisyCreatePipe(void* spurs, CellDaisyPipe* pipe,
                         const CellDaisyPipeAttribute* attr,
                         void* buffer, u32 bufferSize)
 {
-    attr = GUEST_PTR(attr, const CellDaisyPipeAttribute*);
-    pipe = GUEST_PTR(pipe, CellDaisyPipe*);
     (void)spurs; (void)buffer; (void)bufferSize;
-    printf("[cellDaisy] CreatePipe(entrySize=%u, depth=%u)\n",
-           attr ? attr->entrySize : 0, attr ? attr->depth : 0);
 
-    if (!pipe || !attr) return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
+    u32 direction = 0, entry_size = 0, depth = 0;
+    if (attr) {
+        u32 attr_ea = (u32)(uintptr_t)attr;
+        direction  = vm_read32(attr_ea + 0);
+        entry_size = vm_read32(attr_ea + 4);
+        depth      = vm_read32(attr_ea + 8);
+    }
+    daisy_log_create(entry_size, depth);
+
+    if (DAISY_UNLIKELY(!pipe || !attr)) return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
 
     int slot = daisy_alloc();
-    if (slot < 0) return (s32)CELL_DAISY_ERROR_OUT_OF_MEMORY;
+    if (DAISY_UNLIKELY(slot < 0)) return (s32)CELL_DAISY_ERROR_OUT_OF_MEMORY;
 
     DaisyPipeSlot* p = &s_pipes[slot];
     p->in_use = 1;
-    p->direction = attr->direction;
-    p->entrySize = attr->entrySize;
-    p->depth = attr->depth;
+    p->direction = direction;
+    p->entrySize = entry_size;
+    p->depth = depth;
     p->head = 0;
     p->tail = 0;
     p->count = 0;
 
     /* Allocate ring buffer */
-    p->ring = (u8*)malloc(attr->entrySize * attr->depth);
-    if (!p->ring) {
+    p->ring = (u8*)malloc(entry_size * depth);
+    if (DAISY_UNLIKELY(!p->ring)) {
         p->in_use = 0;
         return (s32)CELL_DAISY_ERROR_OUT_OF_MEMORY;
     }
-    memset(p->ring, 0, attr->entrySize * attr->depth);
+    memset(p->ring, 0, entry_size * depth);
 
     vm_write32((u32)(uintptr_t)pipe, (u32)slot);
     return CELL_OK;
@@ -90,91 +137,103 @@ s32 cellDaisyCreatePipe(void* spurs, CellDaisyPipe* pipe,
 
 s32 cellDaisyDestroyPipe(CellDaisyPipe* pipe)
 {
-    pipe = GUEST_PTR(pipe, CellDaisyPipe*);
-    if (!pipe) return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
+    DaisyPipeSlot* p = daisy_from_handle(pipe);
+    if (DAISY_UNLIKELY(!p)) return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
 
-    u32 slot = *pipe;
-    if (slot >= CELL_DAISY_MAX_PIPES || !s_pipes[slot].in_use)
+    u32 slot = (u32)(p - s_pipes);
+    daisy_log_destroy(slot);
+    free(p->ring);
+    memset(p, 0, sizeof(DaisyPipeSlot));
+    return CELL_OK;
+}
+
+static inline s32 daisy_push_core(CellDaisyPipe* pipe, const void* data)
+{
+    data = GUEST_PTR(data, const void*);
+    if (DAISY_UNLIKELY(!pipe || !data))
         return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
 
-    printf("[cellDaisy] DestroyPipe(%u)\n", slot);
-    free(s_pipes[slot].ring);
-    memset(&s_pipes[slot], 0, sizeof(DaisyPipeSlot));
+    DaisyPipeSlot* p = daisy_from_handle(pipe);
+    if (DAISY_UNLIKELY(!p))
+        return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
+
+    u32 count = p->count;
+    u32 depth = p->depth;
+    if (DAISY_UNLIKELY(count >= depth))
+        return (s32)CELL_DAISY_ERROR_QUEUE_FULL;
+
+    u32 entry_size = p->entrySize;
+    u32 tail = p->tail;
+    memcpy(p->ring + (tail * entry_size), data, entry_size);
+    tail++;
+    if (DAISY_UNLIKELY(tail == depth)) tail = 0;
+    p->tail = tail;
+    p->count = count + 1;
     return CELL_OK;
 }
 
 s32 cellDaisyPipePush(CellDaisyPipe* pipe, const void* data)
 {
-    data = GUEST_PTR(data, const void*);
-    pipe = GUEST_PTR(pipe, CellDaisyPipe*);
-    if (!pipe || !data) return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
-
-    u32 slot = *pipe;
-    if (slot >= CELL_DAISY_MAX_PIPES || !s_pipes[slot].in_use)
-        return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
-
-    DaisyPipeSlot* p = &s_pipes[slot];
-    if (p->count >= p->depth)
-        return (s32)CELL_DAISY_ERROR_QUEUE_FULL;
-
-    memcpy(p->ring + (p->tail * p->entrySize), data, p->entrySize);
-    p->tail = (p->tail + 1) % p->depth;
-    p->count++;
-    return CELL_OK;
+    return daisy_push_core(pipe, data);
 }
 
 s32 cellDaisyPipeTryPush(CellDaisyPipe* pipe, const void* data)
 {
-    return cellDaisyPipePush(pipe, data);
+    return daisy_push_core(pipe, data);
+}
+
+static inline s32 daisy_pop_core(CellDaisyPipe* pipe, void* data)
+{
+    data = GUEST_PTR(data, void*);
+    if (DAISY_UNLIKELY(!pipe || !data))
+        return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
+
+    DaisyPipeSlot* p = daisy_from_handle(pipe);
+    if (DAISY_UNLIKELY(!p))
+        return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
+
+    u32 count = p->count;
+    if (DAISY_UNLIKELY(count == 0))
+        return (s32)CELL_DAISY_ERROR_QUEUE_EMPTY;
+
+    u32 entry_size = p->entrySize;
+    u32 head = p->head;
+    memcpy(data, p->ring + (head * entry_size), entry_size);
+    head++;
+    if (DAISY_UNLIKELY(head == p->depth)) head = 0;
+    p->head = head;
+    p->count = count - 1;
+    return CELL_OK;
 }
 
 s32 cellDaisyPipePop(CellDaisyPipe* pipe, void* data)
 {
-    data = GUEST_PTR(data, void*);
-    pipe = GUEST_PTR(pipe, CellDaisyPipe*);
-    if (!pipe || !data) return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
-
-    u32 slot = *pipe;
-    if (slot >= CELL_DAISY_MAX_PIPES || !s_pipes[slot].in_use)
-        return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
-
-    DaisyPipeSlot* p = &s_pipes[slot];
-    if (p->count == 0)
-        return (s32)CELL_DAISY_ERROR_QUEUE_EMPTY;
-
-    memcpy(data, p->ring + (p->head * p->entrySize), p->entrySize);
-    p->head = (p->head + 1) % p->depth;
-    p->count--;
-    return CELL_OK;
+    return daisy_pop_core(pipe, data);
 }
 
 s32 cellDaisyPipeTryPop(CellDaisyPipe* pipe, void* data)
 {
-    return cellDaisyPipePop(pipe, data);
+    return daisy_pop_core(pipe, data);
 }
 
 s32 cellDaisyPipeGetCount(CellDaisyPipe* pipe, u32* count)
 {
-    pipe = GUEST_PTR(pipe, CellDaisyPipe*);
-    if (!pipe || !count) return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
+    if (DAISY_UNLIKELY(!pipe || !count)) return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
 
-    u32 slot = *pipe;
-    if (slot >= CELL_DAISY_MAX_PIPES || !s_pipes[slot].in_use)
-        return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
+    DaisyPipeSlot* p = daisy_from_handle(pipe);
+    if (DAISY_UNLIKELY(!p)) return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
 
-    vm_write32((u32)(uintptr_t)count, s_pipes[slot].count);
+    vm_write32((u32)(uintptr_t)count, p->count);
     return CELL_OK;
 }
 
 s32 cellDaisyPipeGetFreeCount(CellDaisyPipe* pipe, u32* count)
 {
-    pipe = GUEST_PTR(pipe, CellDaisyPipe*);
-    if (!pipe || !count) return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
+    if (DAISY_UNLIKELY(!pipe || !count)) return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
 
-    u32 slot = *pipe;
-    if (slot >= CELL_DAISY_MAX_PIPES || !s_pipes[slot].in_use)
-        return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
+    DaisyPipeSlot* p = daisy_from_handle(pipe);
+    if (DAISY_UNLIKELY(!p)) return (s32)CELL_DAISY_ERROR_INVALID_ARGUMENT;
 
-    vm_write32((u32)(uintptr_t)count, s_pipes[slot].depth - s_pipes[slot].count);
+    vm_write32((u32)(uintptr_t)count, p->depth - p->count);
     return CELL_OK;
 }

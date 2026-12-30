@@ -7,10 +7,67 @@
 
 #include "sceNp.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write*: guest EA -> host, byte-swapped */
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define NP_LOAD_RLX32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define NP_STORE_RLX32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#else
+#  define NP_LOAD_RLX32(p)    (*(const volatile int*)(p))
+#  define NP_STORE_RLX32(p,v) (*(volatile int*)(p) = (int)(v))
+#endif
+
+/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
+static int s_np_trace = -1;
+static inline int np_trace_on(void)
+{
+    int v = NP_LOAD_RLX32(&s_np_trace);
+    if (PPU_MEM_UNLIKELY(v < 0)) {
+        const char* e = getenv("PS3_VERBOSE");
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
+        NP_STORE_RLX32(&s_np_trace, v);
+    }
+    return v;
+}
+
+/* Cold trace helpers keep formatting/code size out of the hot frames. */
+static PPU_MEM_NOINLINE void np_trace_init(u32 poolSize, const char* username)
+{
+    printf("[sceNp] Init(poolSize=%u, username=\"%s\")\n",
+           poolSize, username);
+}
+static PPU_MEM_NOINLINE void np_trace_term(void)
+{
+    printf("[sceNp] Term()\n");
+}
+static PPU_MEM_NOINLINE void np_trace_identity(const char* op, s32 userId,
+                                               const char* username)
+{
+    printf("[sceNp] %s(user=%d) -> \"%s\"\n", op, userId, username);
+}
+static PPU_MEM_NOINLINE void np_trace_account_region(s32 userId)
+{
+    printf("[sceNp] GetAccountRegion(user=%d) -> US\n", userId);
+}
+static PPU_MEM_NOINLINE void np_trace_account_age(s32 userId)
+{
+    printf("[sceNp] GetAccountAge(user=%d) -> 25\n", userId);
+}
+static PPU_MEM_NOINLINE void np_trace_my_languages(void)
+{
+    printf("[sceNp] GetMyLanguages() -> English\n");
+}
+static PPU_MEM_NOINLINE void np_trace_manager_status(void)
+{
+    printf("[sceNp] ManagerGetStatus() -> OFFLINE\n");
+}
+static PPU_MEM_NOINLINE void np_trace_manager_register_callback(void)
+{
+    printf("[sceNp] ManagerRegisterCallback()\n");
+}
 
 /* ---------------------------------------------------------------------------
  * Internal state
@@ -27,17 +84,28 @@ static char s_fake_username[SCE_NP_ONLINEID_MAX_LENGTH + 1] = "PS3Player";
 void sceNpSetFakeUsername(const char* username)
 {
     if (username) {
-        strncpy(s_fake_username, GUEST_PTR(username, const char*),
-            SCE_NP_ONLINEID_MAX_LENGTH);
-        s_fake_username[SCE_NP_ONLINEID_MAX_LENGTH] = '\0';
+        const char* src = GUEST_PTR(username, const char*);
+        if (src) {
+            size_t n = strnlen(src, SCE_NP_ONLINEID_MAX_LENGTH);
+            memset(s_fake_username, 0, sizeof(s_fake_username));
+            memcpy(s_fake_username, src, n);
+        }
     }
+}
+
+/* Copy the configured username into an already zeroed fixed-size field. */
+static void np_copy_username(char* dst, size_t cap)
+{
+    size_t n = strnlen(s_fake_username, sizeof(s_fake_username) - 1);
+    if (n > cap) n = cap;
+    memcpy(dst, s_fake_username, n);
 }
 
 /* Build a fake NP ID from the current username */
 static void np_build_fake_id(SceNpId* npId)
 {
     memset(npId, 0, sizeof(SceNpId));
-    strncpy(npId->handle.data, s_fake_username, SCE_NP_ONLINEID_MAX_LENGTH);
+    np_copy_username(npId->handle.data, SCE_NP_ONLINEID_MAX_LENGTH);
     npId->handle.term = '\0';
 }
 
@@ -50,24 +118,25 @@ s32 sceNpInit(u32 poolSize, void* poolPtr)
     (void)poolSize;
     (void)poolPtr;
 
-    printf("[sceNp] Init(poolSize=%u, username=\"%s\")\n",
-           poolSize, s_fake_username);
+    if (PPU_MEM_UNLIKELY(np_trace_on()))
+        np_trace_init(poolSize, s_fake_username);
 
-    if (s_np_initialized)
+    if (NP_LOAD_RLX32(&s_np_initialized))
         return SCE_NP_ERROR_ALREADY_INITIALIZED;
 
-    s_np_initialized = 1;
+    NP_STORE_RLX32(&s_np_initialized, 1);
     return CELL_OK;
 }
 
 s32 sceNpTerm(void)
 {
-    printf("[sceNp] Term()\n");
+    if (PPU_MEM_UNLIKELY(np_trace_on()))
+        np_trace_term();
 
-    if (!s_np_initialized)
+    if (!NP_LOAD_RLX32(&s_np_initialized))
         return SCE_NP_ERROR_NOT_INITIALIZED;
 
-    s_np_initialized = 0;
+    NP_STORE_RLX32(&s_np_initialized, 0);
     return CELL_OK;
 }
 
@@ -75,14 +144,15 @@ s32 sceNpGetNpId(s32 userId, SceNpId* npId)
 {
     (void)userId;
 
-    if (!s_np_initialized)
+    if (!NP_LOAD_RLX32(&s_np_initialized))
         return SCE_NP_ERROR_NOT_INITIALIZED;
 
     if (!npId)
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
     np_build_fake_id(npId);
-    printf("[sceNp] GetNpId(user=%d) -> \"%s\"\n", userId, s_fake_username);
+    if (PPU_MEM_UNLIKELY(np_trace_on()))
+        np_trace_identity("GetNpId", userId, s_fake_username);
     return CELL_OK;
 }
 
@@ -91,17 +161,18 @@ s32 sceNpGetOnlineId(s32 userId, SceNpOnlineId* onlineId)
     onlineId = GUEST_PTR(onlineId, SceNpOnlineId*);
     (void)userId;
 
-    if (!s_np_initialized)
+    if (!NP_LOAD_RLX32(&s_np_initialized))
         return SCE_NP_ERROR_NOT_INITIALIZED;
 
     if (!onlineId)
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
     memset(onlineId, 0, sizeof(SceNpOnlineId));
-    strncpy(onlineId->data, s_fake_username, SCE_NP_ONLINEID_MAX_LENGTH);
+    np_copy_username(onlineId->data, SCE_NP_ONLINEID_MAX_LENGTH);
     onlineId->term = '\0';
 
-    printf("[sceNp] GetOnlineId(user=%d) -> \"%s\"\n", userId, s_fake_username);
+    if (PPU_MEM_UNLIKELY(np_trace_on()))
+        np_trace_identity("GetOnlineId", userId, s_fake_username);
     return CELL_OK;
 }
 
@@ -110,18 +181,17 @@ s32 sceNpGetOnlineName(s32 userId, SceNpOnlineName* onlineName)
     onlineName = GUEST_PTR(onlineName, SceNpOnlineName*);
     (void)userId;
 
-    if (!s_np_initialized)
+    if (!NP_LOAD_RLX32(&s_np_initialized))
         return SCE_NP_ERROR_NOT_INITIALIZED;
 
     if (!onlineName)
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
     memset(onlineName, 0, sizeof(SceNpOnlineName));
-    strncpy(onlineName->data, s_fake_username,
-            SCE_NP_ONLINENAME_MAX_LENGTH - 1);
+    np_copy_username(onlineName->data, SCE_NP_ONLINENAME_MAX_LENGTH - 1);
 
-    printf("[sceNp] GetOnlineName(user=%d) -> \"%s\"\n",
-           userId, s_fake_username);
+    if (PPU_MEM_UNLIKELY(np_trace_on()))
+        np_trace_identity("GetOnlineName", userId, s_fake_username);
     return CELL_OK;
 }
 
@@ -130,7 +200,7 @@ s32 sceNpGetUserProfile(s32 userId, SceNpUserInfo* userInfo)
     userInfo = GUEST_PTR(userInfo, SceNpUserInfo*);
     (void)userId;
 
-    if (!s_np_initialized)
+    if (!NP_LOAD_RLX32(&s_np_initialized))
         return SCE_NP_ERROR_NOT_INITIALIZED;
 
     if (!userInfo)
@@ -138,12 +208,12 @@ s32 sceNpGetUserProfile(s32 userId, SceNpUserInfo* userInfo)
 
     memset(userInfo, 0, sizeof(SceNpUserInfo));
     np_build_fake_id(&userInfo->npId);
-    strncpy(userInfo->onlineName.data, s_fake_username,
-            SCE_NP_ONLINENAME_MAX_LENGTH - 1);
+    np_copy_username(userInfo->onlineName.data,
+                     SCE_NP_ONLINENAME_MAX_LENGTH - 1);
     /* Leave avatar URL empty */
 
-    printf("[sceNp] GetUserProfile(user=%d) -> \"%s\"\n",
-           userId, s_fake_username);
+    if (PPU_MEM_UNLIKELY(np_trace_on()))
+        np_trace_identity("GetUserProfile", userId, s_fake_username);
     return CELL_OK;
 }
 
@@ -151,7 +221,7 @@ s32 sceNpGetAccountRegion(s32 userId, u32* region)
 {
     (void)userId;
 
-    if (!s_np_initialized)
+    if (!NP_LOAD_RLX32(&s_np_initialized))
         return SCE_NP_ERROR_NOT_INITIALIZED;
 
     if (!region)
@@ -160,7 +230,8 @@ s32 sceNpGetAccountRegion(s32 userId, u32* region)
     /* Region: US (SCEA) = 0x5553 ('US') */
     vm_write32((u32)(uintptr_t)region, (u32)0x5553);
 
-    printf("[sceNp] GetAccountRegion(user=%d) -> US\n", userId);
+    if (PPU_MEM_UNLIKELY(np_trace_on()))
+        np_trace_account_region(userId);
     return CELL_OK;
 }
 
@@ -168,20 +239,21 @@ s32 sceNpGetAccountAge(s32 userId, s32* age)
 {
     (void)userId;
 
-    if (!s_np_initialized)
+    if (!NP_LOAD_RLX32(&s_np_initialized))
         return SCE_NP_ERROR_NOT_INITIALIZED;
 
     if (!age)
         return SCE_NP_ERROR_INVALID_ARGUMENT;
 
     vm_write32((u32)(uintptr_t)age, 25); /* default adult age */
-    printf("[sceNp] GetAccountAge(user=%d) -> 25\n", userId);
+    if (PPU_MEM_UNLIKELY(np_trace_on()))
+        np_trace_account_age(userId);
     return CELL_OK;
 }
 
 s32 sceNpGetMyLanguages(SceNpMyLanguages* langs)
 {
-    if (!s_np_initialized)
+    if (!NP_LOAD_RLX32(&s_np_initialized))
         return SCE_NP_ERROR_NOT_INITIALIZED;
 
     if (!langs)
@@ -192,7 +264,8 @@ s32 sceNpGetMyLanguages(SceNpMyLanguages* langs)
     vm_write32(langs_ea + 4, 0);
     vm_write32(langs_ea + 8, 0);
 
-    printf("[sceNp] GetMyLanguages() -> English\n");
+    if (PPU_MEM_UNLIKELY(np_trace_on()))
+        np_trace_my_languages();
     return CELL_OK;
 }
 
@@ -211,27 +284,29 @@ static void*                s_npmgr_cb_arg = NULL;
 
 s32 sceNpManagerGetStatus(s32* status)
 {
-    if (!s_np_initialized)
+    if (PPU_MEM_UNLIKELY(!NP_LOAD_RLX32(&s_np_initialized)))
         return SCE_NP_ERROR_NOT_INITIALIZED;
-    if (!status)
+    if (PPU_MEM_UNLIKELY(!status))
         return SCE_NP_ERROR_INVALID_ARGUMENT;
     /* `status` is a GUEST address -- the HLE ABI adapter passes pointer
      * parameters straight through as guest values, so dereferencing one
      * writes to whatever host address shares that number. Same trap as
      * cellGcmSys had. Tokyo Jungle calls this during its online init. */
     vm_write32((uint32_t)(uintptr_t)status, (uint32_t)SCE_NP_MANAGER_STATUS_OFFLINE);
-    printf("[sceNp] ManagerGetStatus() -> OFFLINE\n");
+    if (PPU_MEM_UNLIKELY(np_trace_on()))
+        np_trace_manager_status();
     return CELL_OK;
 }
 
 s32 sceNpManagerRegisterCallback(SceNpManagerCallback callback, void* arg)
 {
-    if (!s_np_initialized)
+    if (!NP_LOAD_RLX32(&s_np_initialized))
         return SCE_NP_ERROR_NOT_INITIALIZED;
     /* Stored for bookkeeping; we never transition online so never fire it. */
     s_npmgr_cb     = callback;
     s_npmgr_cb_arg = arg;
-    printf("[sceNp] ManagerRegisterCallback()\n");
+    if (PPU_MEM_UNLIKELY(np_trace_on()))
+        np_trace_manager_register_callback();
     return CELL_OK;
 }
 
@@ -252,20 +327,20 @@ s32 sceNpManagerGetAccountAge(s32* age)              { return sceNpGetAccountAge
  * initialize it before starting the worker that decides whether to use PSN. */
 s32 sceNpScoreInit(void)
 {
-    if (s_score_initialized)
+    if (NP_LOAD_RLX32(&s_score_initialized))
         return SCE_NP_COMMUNITY_ERROR_ALREADY_INITIALIZED;
-    if (!s_np_initialized)
+    if (!NP_LOAD_RLX32(&s_np_initialized))
         return SCE_NP_ERROR_NOT_INITIALIZED;
-    s_score_initialized = 1;
+    NP_STORE_RLX32(&s_score_initialized, 1);
     return CELL_OK;
 }
 
 s32 sceNpScoreTerm(void)
 {
-    if (!s_score_initialized)
+    if (!NP_LOAD_RLX32(&s_score_initialized))
         return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED;
-    if (!s_np_initialized)
+    if (!NP_LOAD_RLX32(&s_np_initialized))
         return SCE_NP_ERROR_NOT_INITIALIZED;
-    s_score_initialized = 0;
+    NP_STORE_RLX32(&s_score_initialized, 0);
     return CELL_OK;
 }

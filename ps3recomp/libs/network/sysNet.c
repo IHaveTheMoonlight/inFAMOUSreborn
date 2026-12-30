@@ -93,6 +93,27 @@ typedef struct {
     }
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define SYSNET_LOAD_RLX32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define SYSNET_STORE_RLX32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#else
+#  define SYSNET_LOAD_RLX32(p)    (*(const volatile int*)(p))
+#  define SYSNET_STORE_RLX32(p,v) (*(volatile int*)(p) = (int)(v))
+#endif
+
+/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
+static int s_sysnet_trace = -1;
+static inline int sysnet_trace_on(void)
+{
+    int v = SYSNET_LOAD_RLX32(&s_sysnet_trace);
+    if (PPU_MEM_UNLIKELY(v < 0)) {
+        const char* e = getenv("PS3_VERBOSE");
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
+        SYSNET_STORE_RLX32(&s_sysnet_trace, v);
+    }
+    return v;
+}
+
 static net_socket_slot s_sockets[SYS_NET_MAX_SOCKETS];
 static int s_net_initialized = 0;
 static int s_alloc_hint = 1;
@@ -155,7 +176,7 @@ static int32_t host_fail(void)
 
 static void net_startup(void)
 {
-    if (s_net_initialized) return;
+    if (SYSNET_LOAD_RLX32(&s_net_initialized)) return;
 #ifdef _WIN32
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -165,7 +186,7 @@ static void net_startup(void)
         s_sockets[i].in_use = 0;
     }
     s_alloc_hint = 1;
-    s_net_initialized = 1;
+    SYSNET_STORE_RLX32(&s_net_initialized, 1);
 }
 
 /* fd 0 is never handed out: titles use 0 as "no socket" in their own tables. */
@@ -248,6 +269,50 @@ static const char* ip_str(const struct in_addr* a, char* buf)
     const uint8_t* b = (const uint8_t*)a;
     fmt_ipv4_octets(buf, b[0], b[1], b[2], b[3]);
     return buf;
+}
+
+/* Cold trace helpers keep formatting/code size out of the hot frames. */
+static PPU_MEM_NOINLINE void sysnet_trace_socket(int32_t domain, int32_t type,
+                                                 int32_t protocol, int slot)
+{
+    printf("[sys_net] socket(%d, %d, %d) -> %d\n", domain, type, protocol, slot);
+}
+static PPU_MEM_NOINLINE void sysnet_trace_bind(int32_t s, uint16_t port)
+{
+    printf("[sys_net] bind(%d, port %u)\n", s, port);
+}
+static PPU_MEM_NOINLINE void sysnet_trace_connect(int32_t s,
+                                                  const struct in_addr* addr,
+                                                  uint16_t port)
+{
+    char ip[16];
+    printf("[sys_net] connect(%d, %s:%u)\n", s, ip_str(addr, ip), port);
+}
+static PPU_MEM_NOINLINE void sysnet_trace_setsockopt_sol(int32_t s, int32_t optname)
+{
+    printf("[sys_net] setsockopt(%d, SOL_SOCKET, 0x%X) ignored\n",
+           s, (unsigned)optname);
+}
+static PPU_MEM_NOINLINE void sysnet_trace_setsockopt_level(int32_t s, int32_t level,
+                                                           int32_t optname)
+{
+    printf("[sys_net] setsockopt(%d, level %d, 0x%X) ignored\n",
+           s, level, (unsigned)optname);
+}
+static PPU_MEM_NOINLINE void sysnet_trace_gethostbyname_failed(const char* host)
+{
+    printf("[sys_net] gethostbyname('%s') failed\n", host);
+}
+static PPU_MEM_NOINLINE void sysnet_trace_gethostbyname_ok(const char* host,
+                                                           const struct in_addr* addr)
+{
+    char ip[16];
+    printf("[sys_net] gethostbyname('%s') -> %s\n", host, ip_str(addr, ip));
+}
+static PPU_MEM_NOINLINE void sysnet_trace_registered(unsigned count)
+{
+    printf("[sys_net] PS3_NET_ONLINE: host sockets registered (%u exports)\n",
+           count);
 }
 
 /* Strict canonical dotted-quad parser matching POSIX/Winsock inet_pton(AF_INET). */
@@ -368,7 +433,8 @@ int32_t sys_net_bnet_socket(int32_t domain, int32_t type, int32_t protocol)
         host_closesocket(fd);
         return fail(SYS_NET_ENOMEM);
     }
-    printf("[sys_net] socket(%d, %d, %d) -> %d\n", domain, type, protocol, slot);
+    if (PPU_MEM_UNLIKELY(sysnet_trace_on()))
+        sysnet_trace_socket(domain, type, protocol, slot);
     return slot;
 }
 
@@ -389,7 +455,8 @@ int32_t sys_net_bnet_bind(int32_t s, const sys_net_sockaddr* addr, uint32_t addr
     if (read_sockaddr(EA(addr), &a)) return fail(SYS_NET_EINVAL);
     if (bind(s_sockets[s].host_fd, (struct sockaddr*)&a, sizeof(a)) == HOST_SOCKET_ERROR)
         return host_fail();
-    printf("[sys_net] bind(%d, port %u)\n", s, ntohs(a.sin_port));
+    if (PPU_MEM_UNLIKELY(sysnet_trace_on()))
+        sysnet_trace_bind(s, (uint16_t)ntohs(a.sin_port));
     return 0;
 }
 
@@ -425,8 +492,8 @@ int32_t sys_net_bnet_connect(int32_t s, const sys_net_sockaddr* addr, uint32_t a
     if (!valid_socket(s)) return fail(SYS_NET_EBADF);
     if (read_sockaddr(EA(addr), &a)) return fail(SYS_NET_EINVAL);
 
-    char ip[16];
-    printf("[sys_net] connect(%d, %s:%u)\n", s, ip_str(&a.sin_addr, ip), ntohs(a.sin_port));
+    if (PPU_MEM_UNLIKELY(sysnet_trace_on()))
+        sysnet_trace_connect(s, &a.sin_addr, (uint16_t)ntohs(a.sin_port));
     if (connect(s_sockets[s].host_fd, (struct sockaddr*)&a, sizeof(a)) == HOST_SOCKET_ERROR) {
 #ifdef _WIN32
         if (WSAGetLastError() == WSAEWOULDBLOCK) return fail(SYS_NET_EINPROGRESS);
@@ -559,7 +626,8 @@ int32_t sys_net_bnet_setsockopt(int32_t s, int32_t level, int32_t optname,
             case SYS_NET_SO_USESIGNATURE:
                 break;
             default:
-                printf("[sys_net] setsockopt(%d, SOL_SOCKET, 0x%X) ignored\n", s, (unsigned)optname);
+                if (PPU_MEM_UNLIKELY(sysnet_trace_on()))
+                    sysnet_trace_setsockopt_sol(s, optname);
                 break;
         }
     } else if (level == SYS_NET_IPPROTO_TCP && optname == SYS_NET_TCP_NODELAY) {
@@ -567,7 +635,8 @@ int32_t sys_net_bnet_setsockopt(int32_t s, int32_t level, int32_t optname,
     } else {
         /* ponytail: IP-level options (TTL, TOS, multicast) are accepted and
          * dropped; map them when a title's traffic depends on one. */
-        printf("[sys_net] setsockopt(%d, level %d, 0x%X) ignored\n", s, level, (unsigned)optname);
+        if (PPU_MEM_UNLIKELY(sysnet_trace_on()))
+            sysnet_trace_setsockopt_level(s, level, optname);
     }
     return ret == HOST_SOCKET_ERROR ? host_fail() : 0;
 }
@@ -689,8 +758,12 @@ int32_t sys_net_bnet_poll(sys_net_pollfd* fds, uint32_t nfds, int32_t timeout_ms
     int32_t gfd[NET_POLL_MAX];
     short gev[NET_POLL_MAX], grev[NET_POLL_MAX];
     uint32_t base = EA(fds);
-    if (nfds > NET_POLL_MAX) return fail(SYS_NET_EINVAL);
-    if (!base && nfds) return fail(SYS_NET_EINVAL);
+    if (PPU_MEM_UNLIKELY(nfds > NET_POLL_MAX)) return fail(SYS_NET_EINVAL);
+    if (PPU_MEM_UNLIKELY(!base && nfds)) return fail(SYS_NET_EINVAL);
+    if (nfds == 0) {
+        sleep_ms(timeout_ms);
+        return 0;
+    }
 
     for (uint32_t i = 0; i < nfds; i++) {
         gfd[i] = (int32_t)vm_read32(base + i * 8);
@@ -702,17 +775,17 @@ int32_t sys_net_bnet_poll(sys_net_pollfd* fds, uint32_t nfds, int32_t timeout_ms
     return r;
 }
 
-static void write_fdset(uint32_t ea, const uint32_t words[32], int any_set)
+static void write_fdset(uint32_t ea, const uint32_t* words, int any_set)
 {
     if (PPU_MEM_UNLIKELY(g_ww_hi || g_resv_store_active > 0 ||
                          spu_coh_is_reserved(ea) || spu_coh_is_reserved(ea + 127))) {
         for (uint32_t w = 0; w < 32; w++)
-            vm_write32(ea + w * 4, any_set ? words[w] : 0u);
+            vm_write32(ea + w * 4, (any_set && words) ? words[w] : 0u);
         return;
     }
     uint8_t* dst = vm_ptr8(ea);
     memset(dst, 0, 128);
-    if (any_set) {
+    if (any_set && words) {
         for (uint32_t w = 0; w < 32; w++) {
             if (words[w]) {
                 uint32_t be = ps3_bswap32(words[w]);
@@ -758,6 +831,18 @@ int32_t sys_net_bnet_select(int32_t nfds, void* readfds, void* writefds,
     if (tv) {
         uint64_t us = vm_read64(tv) * 1000000ull + vm_read64(tv + 8);
         timeout_ms = (int)((us + 999) / 1000);
+    }
+    if (n == 0) {
+        sleep_ms(timeout_ms);
+        /* Rewrite the sets to hold only what is ready; nothing can be. */
+        if (ex) write_fdset(ex, NULL, 0);
+        if (rd && rd == wr) {
+            write_fdset(rd, NULL, 0);
+        } else {
+            if (rd) write_fdset(rd, NULL, 0);
+            if (wr) write_fdset(wr, NULL, 0);
+        }
+        return 0;
     }
     int r = run_poll(gfd, gev, grev, n, timeout_ms);
     if (r < 0) return r;
@@ -833,7 +918,7 @@ uint32_t sys_net_bnet_gethostbyname(const char* name)
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) {
-        printf("[sys_net] gethostbyname('%s') failed\n", host);
+        sysnet_trace_gethostbyname_failed(host);
         if (scratch(&s_h_errno_ea, 4)) vm_write32(s_h_errno_ea, SYS_NET_HOST_NOT_FOUND);
         return 0;
     }
@@ -849,8 +934,8 @@ uint32_t sys_net_bnet_gethostbyname(const char* name)
     memcpy(vm_ptr8(h + 48), &sa->sin_addr, 4);
     strncpy((char*)vm_ptr8(h + 64), host, HOSTENT_SCRATCH - 65);
 
-    char ip[16];
-    printf("[sys_net] gethostbyname('%s') -> %s\n", host, ip_str(&sa->sin_addr, ip));
+    if (PPU_MEM_UNLIKELY(sysnet_trace_on()))
+        sysnet_trace_gethostbyname_ok(host, &sa->sin_addr);
     freeaddrinfo(res);
     return h;
 }
@@ -923,6 +1008,5 @@ void ps3_net_host_register(unsigned int (*guest_alloc)(unsigned int size, unsign
     net_startup();
     for (size_t i = 0; i < sizeof(tab) / sizeof(tab[0]); i++)
         ps3_hle_register_ctx(ps3_compute_nid(tab[i].name), tab[i].name, tab[i].fn);
-    printf("[sys_net] PS3_NET_ONLINE: host sockets registered (%u exports)\n",
-           (unsigned)(sizeof(tab) / sizeof(tab[0])));
+    sysnet_trace_registered((unsigned)(sizeof(tab) / sizeof(tab[0])));
 }

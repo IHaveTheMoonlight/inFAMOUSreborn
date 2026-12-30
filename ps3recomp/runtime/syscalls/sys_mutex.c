@@ -60,6 +60,7 @@ static __forceinline int32_t mtx_xchg_acq32(volatile int32_t* p, int32_t v) {
 #  define MTX_CAS_ACQ32(p, e, d) mtx_cas_acq32((volatile int32_t*)(p), (e), (d))
 #  define MTX_CAS_REL32(p, e, d) mtx_cas_rel32((volatile int32_t*)(p), (e), (d))
 #  define MTX_XCHG_ACQ32(p, v)   mtx_xchg_acq32((volatile int32_t*)(p), (int32_t)(v))
+#  define MTX_XCHG_REL32(p, v)   mtx_xchg_acq32((volatile int32_t*)(p), (int32_t)(v))
 #else
 #  if defined(__x86_64__) || defined(__i386__)
 #    define MTX_PAUSE() __builtin_ia32_pause()
@@ -81,7 +82,8 @@ static __forceinline int32_t mtx_xchg_acq32(volatile int32_t* p, int32_t v) {
 #  define MTX_STORE_REL64(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #  define MTX_CAS_ACQ32(p, e, d) __atomic_compare_exchange_n((p), (e), (d), 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)
 #  define MTX_CAS_REL32(p, e, d) __atomic_compare_exchange_n((p), (e), (d), 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)
-#  define MTX_XCHG_ACQ32(p, v)   __atomic_exchange_n((p), (v), __ATOMIC_ACQUIRE)
+#  define MTX_XCHG_ACQ32(p, v)   __atomic_exchange_n((p), (v), __ATOMIC_ACQ_REL)
+#  define MTX_XCHG_REL32(p, v)   __atomic_exchange_n((p), (v), __ATOMIC_ACQ_REL)
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -183,16 +185,17 @@ static void mtx_init_slot_sync(mtx_fast_slot* s)
     MTX_STORE_REL32(&s->initialized, 1);
 }
 
-static void mtx_unlock_slow(mtx_fast_slot* s)
+/* State was already released with XCHG (0/1/2 -> 0). Wake one parked waiter
+ * only after acquiring wait_lock so a waiter cannot miss the transition
+ * between its XCHG(state,2) and cond_wait. */
+static void mtx_wake_waiters(mtx_fast_slot* s)
 {
 #ifdef _WIN32
     AcquireSRWLockExclusive(&s->wait_lock);
-    MTX_STORE_REL32(&s->state, 0);
     if (s->waiters > 0) WakeConditionVariable(&s->wait_cv);
     ReleaseSRWLockExclusive(&s->wait_lock);
 #else
     pthread_mutex_lock(&s->wait_lock);
-    MTX_STORE_REL32(&s->state, 0);
     if (s->waiters > 0) pthread_cond_signal(&s->wait_cv);
     pthread_mutex_unlock(&s->wait_lock);
 #endif
@@ -309,9 +312,9 @@ int sys_mutex_fast_cond_prepare(uint32_t mutex_id, uint64_t caller_tid, int* out
     MTX_STORE_RLX32(&m->lock_count, 0);
     MTX_STORE_RLX32(&s->lock_count, 0);
     MTX_STORE_REL64(&s->owner_tid, 0);
-    int32_t exp = 1;
-    if (MTX_UNLIKELY(!MTX_CAS_REL32(&s->state, &exp, 0))) {
-        mtx_unlock_slow(s);
+    int32_t prev = MTX_XCHG_REL32(&s->state, 0);
+    if (MTX_UNLIKELY(prev == 2)) {
+        mtx_wake_waiters(s);
     }
     return CELL_OK;
 }
@@ -344,6 +347,17 @@ int64_t sys_mutex_create(ppu_context* ctx)
     uint32_t id_out_addr = LV2_ARG_PTR(ctx, 0);
     uint32_t attr_addr   = LV2_ARG_PTR(ctx, 1);
 
+    /* Parse guest attributes before taking the global table lock. */
+    uint32_t proto = 0;
+    int32_t  rec   = 0;
+    uint64_t name64 = 0;
+    if (attr_addr != 0) {
+        const uint8_t* attr_raw = (const uint8_t*)vm_to_host(attr_addr);
+        proto = read_be32_raw(attr_raw + 0);
+        rec   = (read_be32_raw(attr_raw + 4) == SYS_SYNC_RECURSIVE) ? 1 : 0;
+        memcpy(&name64, attr_raw + 24, 8);
+    }
+
     mtx_table_lock();
 
     int slot = mtx_find_free();
@@ -355,23 +369,11 @@ int64_t sys_mutex_create(ppu_context* ctx)
     sys_mutex_info* m = &g_sys_mutexes[slot];
     mtx_fast_slot*  s = &s_mtx_fast[slot];
 
-    uint32_t proto = 0;
-    int32_t  rec   = 0;
-    char     name[8] = {0};
-
-    /* Read attributes from guest memory */
-    if (attr_addr != 0) {
-        const uint8_t* attr_raw = (const uint8_t*)vm_to_host(attr_addr);
-        proto = read_be32_raw(attr_raw + 0);
-        rec   = (read_be32_raw(attr_raw + 4) == SYS_SYNC_RECURSIVE) ? 1 : 0;
-        memcpy(name, attr_raw + 24, 8);
-    }
-
     mtx_init_slot_sync(s);
 
     m->protocol = proto;
     m->recursive = rec;
-    memcpy(m->name, name, 8);
+    memcpy(m->name, &name64, 8);
     MTX_STORE_RLX64(&m->owner_tid, 0);
     MTX_STORE_RLX32(&m->lock_count, 0);
     MTX_STORE_REL32(&m->active, 1);
@@ -382,13 +384,13 @@ int64_t sys_mutex_create(ppu_context* ctx)
     MTX_STORE_RLX32(&s->recursive, rec);
     MTX_STORE_REL32(&s->active, 1);
 
-    /* Write mutex ID (slot + 1) to guest */
     uint32_t mutex_id = (uint32_t)(slot + 1);
+    mtx_table_unlock();
+
+    /* Guest-visible output write is not needed to order table mutation. */
     if (id_out_addr != 0) {
         write_be32(id_out_addr, mutex_id);
     }
-
-    mtx_table_unlock();
     return CELL_OK;
 }
 
@@ -411,6 +413,10 @@ int64_t sys_mutex_destroy(ppu_context* ctx)
     if (MTX_UNLIKELY(!MTX_LOAD_RLX32(&s->active))) {
         mtx_table_unlock();
         return (int64_t)(int32_t)CELL_ESRCH;
+    }
+    if (MTX_UNLIKELY(MTX_LOAD_ACQ32(&s->state) != 0)) {
+        mtx_table_unlock();
+        return (int64_t)(int32_t)CELL_EBUSY;
     }
 
     /* Native wait_lock/wait_cv stay initialized across slot recycling so a
@@ -526,9 +532,11 @@ int64_t sys_mutex_unlock(ppu_context* ctx)
     MTX_STORE_RLX32(&s->lock_count, 0);
     MTX_STORE_REL64(&s->owner_tid, 0);
 
-    int32_t exp = 1;
-    if (MTX_UNLIKELY(!MTX_CAS_REL32(&s->state, &exp, 0))) {
-        mtx_unlock_slow(s);
+    /* Single RMW replaces CAS+store slow path; old==2 means waiters parked or
+     * about to park, so wake one after releasing the word. */
+    int32_t prev = MTX_XCHG_REL32(&s->state, 0);
+    if (MTX_UNLIKELY(prev == 2)) {
+        mtx_wake_waiters(s);
     }
 
     return CELL_OK;

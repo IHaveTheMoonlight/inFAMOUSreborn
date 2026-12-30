@@ -56,6 +56,7 @@ static __forceinline int32_t cond_add_sc32(volatile int32_t* p, int32_t v) { ret
  * nodes to `struct sys_cond_waiter**`). */
 struct sys_cond_waiter {
     struct sys_cond_waiter* next;
+    struct sys_cond_waiter* prev;
     int signalled;
 };
 
@@ -74,6 +75,32 @@ typedef struct cond_fast_slot {
 
 static COND_ALIGN64 cond_fast_slot s_cond_fast[SYS_COND_MAX];
 static int s_cond_alloc_hint = 0;
+
+static inline void cond_enqueue_waiter(sys_cond_info* c, cond_fast_slot* fs,
+                                       struct sys_cond_waiter* w)
+{
+    w->next = NULL;
+    w->prev = NULL;
+    w->signalled = 0;
+    if (c->waiters) {
+        w->prev = fs->tail;
+        fs->tail->next = w;
+    } else {
+        c->waiters = w;
+    }
+    fs->tail = w;
+}
+
+static inline void cond_unlink_waiter(sys_cond_info* c, cond_fast_slot* fs,
+                                      struct sys_cond_waiter* w)
+{
+    if (w->prev) w->prev->next = w->next;
+    else         c->waiters = w->next;
+    if (w->next) w->next->prev = w->prev;
+    else         fs->tail = w->prev;
+    w->next = NULL;
+    w->prev = NULL;
+}
 
 /* Fast mutex hooks from sys_mutex.c */
 extern int  sys_mutex_fast_is_active(uint32_t mutex_id);
@@ -141,7 +168,10 @@ static sys_cond_info* acquire_cond(uint32_t id, cond_fast_slot** out_fs)
 {
     if (COND_UNLIKELY(!id || id > SYS_COND_MAX)) return NULL;
     cond_fast_slot* fs = &s_cond_fast[id - 1];
-    if (COND_UNLIKELY(!COND_LOAD_ACQ32(&fs->initialized) || !COND_LOAD_ACQ32(&fs->active)))
+    /* active is published release only after the persistent native primitives
+     * and fields are initialized, so an acquire load of active alone suffices
+     * on the hot path. */
+    if (COND_UNLIKELY(!COND_LOAD_ACQ32(&fs->active)))
         return NULL;
     sys_cond_info* c = &g_sys_conds[id - 1];
     cond_lock(c);
@@ -158,6 +188,8 @@ int64_t sys_cond_create(ppu_context* ctx)
     uint32_t out = LV2_ARG_PTR(ctx, 0);
     uint32_t mid = LV2_ARG_U32(ctx, 1);
     uint32_t attr = LV2_ARG_PTR(ctx, 2);
+    uint64_t name64 = 0;
+    if (attr) memcpy(&name64, (const uint8_t*)vm_to_host(attr) + 8, 8);
     if (!sys_mutex_fast_is_active(mid))
         return (int32_t)CELL_ESRCH;
     cond_ensure_env();
@@ -200,26 +232,25 @@ int64_t sys_cond_create(ppu_context* ctx)
         fs->mutex_id = mid;
         fs->tail = NULL;
         COND_STORE_RLX32(&fs->waiters, 0);
-        memset(c->name, 0, sizeof(c->name));
-        if (attr) memcpy(c->name, (uint8_t*)vm_to_host(attr) + 8, 8);
+        memcpy(c->name, &name64, 8);
         c->active = 1;
         COND_STORE_REL32(&fs->active, 1);
         cond_unlock(c);
 
-        g_cond_id_addr[i + 1] = out;
+        uint32_t id = (uint32_t)(i + 1);
+        g_cond_id_addr[id] = out;
+        s_cond_alloc_hint = ((int)i + 1 < SYS_COND_MAX) ? ((int)i + 1) : 0;
+        table_unlock();
         if (out) {
             uint8_t* p = vm_to_host(out);
-            uint32_t id = i + 1;
             p[0] = (uint8_t)(id >> 24); p[1] = (uint8_t)(id >> 16);
             p[2] = (uint8_t)(id >> 8); p[3] = (uint8_t)id;
         }
-        s_cond_alloc_hint = ((int)i + 1 < SYS_COND_MAX) ? ((int)i + 1) : 0;
         if (COND_UNLIKELY(s_cond_synclog)) {
-            char name[9]; memcpy(name, c->name, 8); name[8] = 0;
+            char name[9]; memcpy(name, &name64, 8); name[8] = 0;
             fprintf(stderr, "[SYNC] cond_create id=%u name='%s' mutex=%u id_at=0x%08X lr=0x%08X\n",
-                    i + 1, name, mid, out, (uint32_t)ctx->lr);
+                    id, name, mid, out, (uint32_t)ctx->lr);
         }
-        table_unlock();
         return CELL_OK;
     }
     table_unlock();
@@ -273,26 +304,15 @@ int64_t sys_cond_wait(ppu_context* ctx)
     /* Register waiter & publish fs->waiters (SEQ_CST) BEFORE releasing the
      * guest mutex so a lock-free signal_cond() running right after the mutex
      * unlock is guaranteed to see fs->waiters >= 1 and take signal_lock. */
-    struct sys_cond_waiter waiter = {NULL, 0};
-    if (!c->waiters) {
-        c->waiters = &waiter;
-        fs->tail = &waiter;
-    } else {
-        fs->tail->next = &waiter;
-        fs->tail = &waiter;
-    }
+    struct sys_cond_waiter waiter;
+    cond_enqueue_waiter(c, fs, &waiter);
     COND_ADD_SC32(&fs->waiters, 1);
 
     uint32_t mid = fs->mutex_id;
     int depth = 0;
     int prep_rc = sys_mutex_fast_cond_prepare(mid, ctx->thread_id, &depth);
     if (COND_UNLIKELY(prep_rc != CELL_OK)) {
-        struct sys_cond_waiter* prev = NULL;
-        struct sys_cond_waiter* cur = c->waiters;
-        while (cur != &waiter) { prev = cur; cur = cur->next; }
-        if (prev) prev->next = waiter.next;
-        else      c->waiters = waiter.next;
-        if (fs->tail == &waiter) fs->tail = prev;
+        cond_unlink_waiter(c, fs, &waiter);
         COND_ADD_SC32(&fs->waiters, -1);
         cond_unlock(c);
         return prep_rc;
@@ -338,12 +358,7 @@ int64_t sys_cond_wait(ppu_context* ctx)
         }
     }
 #endif
-    struct sys_cond_waiter* prev = NULL;
-    struct sys_cond_waiter* cur = c->waiters;
-    while (cur != &waiter) { prev = cur; cur = cur->next; }
-    if (prev) prev->next = waiter.next;
-    else      c->waiters = waiter.next;
-    if (fs->tail == &waiter) fs->tail = prev;
+    cond_unlink_waiter(c, fs, &waiter);
     COND_ADD_SC32(&fs->waiters, -1);
     cond_unlock(c);
 

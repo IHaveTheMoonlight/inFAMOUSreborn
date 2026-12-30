@@ -1,0 +1,419 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// Portable, hardware-agnostic, zero-allocation RFC 8439 ChaCha20 stream
+// cipher, XXH64 and SipHash-2-4 kernels.
+//
+// 100% portable across all CPUs: pure scalar u8/u32/u64 arithmetic and
+// std.bytes little-endian loads/stores only. No x86 / AVX2 / NEON / SIMD
+// intrinsics are used.
+//
+// Every public kernel validates all slice bounds upfront, returns -1 without
+// modifying outputs on invalid input, performs zero heap allocations
+// (@budget(max_heap_allocs: 0)) and uses wrapping arithmetic
+// (@overflow(wrap)).
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn cha_rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cha_rotl64(x: u64, n: u32) -> u64 {
+    (x << n) | (x >> (64u32 - n))
+}
+
+// ----------------------------------------------------------------------------
+// RFC 8439 ChaCha20 XOR stream cipher.
+//
+// State layout (16 little-endian 32-bit words):
+//   words  0..3 : "expand 32-byte k" constants
+//   words  4..11: 256-bit key
+//   word  12    : 32-bit block counter (wraps modulo 2^32)
+//   words 13..15: 96-bit nonce
+//
+// Runs 20 rounds (10 double-rounds of 4 column + 4 diagonal quarter-rounds)
+// per 64-byte block, adds the original state, serializes little-endian and
+// XORs the keystream with src[0..len] into dst[0..len]. Supports separate or
+// in-place dst (each source byte is read before its destination byte is
+// written and the keystream is independent of src).
+//
+// Returns len as i32, or -1 if key32.len() < 32, nonce12.len() < 12,
+// src.len() < len or dst.len() < len.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_chacha20_xor(
+    key32: [u8],
+    nonce12: [u8],
+    init_counter: u32,
+    src: [u8],
+    mut dst: [u8],
+    len: u32,
+) -> i32 {
+    let n = len.to_u64()
+    if key32.len() < 32u64 || nonce12.len() < 12u64 {
+        return -1i32
+    }
+    if src.len() < n || dst.len() < n {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let s0 = 0x61707865u32
+    let s1 = 0x3320646Eu32
+    let s2 = 0x79622D32u32
+    let s3 = 0x6B206574u32
+    let s4 = std.bytes.load_u32_le(key32, 0u64)
+    let s5 = std.bytes.load_u32_le(key32, 4u64)
+    let s6 = std.bytes.load_u32_le(key32, 8u64)
+    let s7 = std.bytes.load_u32_le(key32, 12u64)
+    let s8 = std.bytes.load_u32_le(key32, 16u64)
+    let s9 = std.bytes.load_u32_le(key32, 20u64)
+    let s10 = std.bytes.load_u32_le(key32, 24u64)
+    let s11 = std.bytes.load_u32_le(key32, 28u64)
+    let s13 = std.bytes.load_u32_le(nonce12, 0u64)
+    let s14 = std.bytes.load_u32_le(nonce12, 4u64)
+    let s15 = std.bytes.load_u32_le(nonce12, 8u64)
+
+    let pos: u64 = 0u64
+    let counter = init_counter
+    while pos < n {
+        let s12 = counter
+
+        let x0 = s0
+        let x1 = s1
+        let x2 = s2
+        let x3 = s3
+        let x4 = s4
+        let x5 = s5
+        let x6 = s6
+        let x7 = s7
+        let x8 = s8
+        let x9 = s9
+        let x10 = s10
+        let x11 = s11
+        let x12 = s12
+        let x13 = s13
+        let x14 = s14
+        let x15 = s15
+
+        let round: u32 = 0u32
+        while round < 10u32 {
+            // Column rounds: (0,4,8,12), (1,5,9,13), (2,6,10,14), (3,7,11,15)
+            x0 = x0 + x4
+            x12 = cha_rotl32(x12 ^ x0, 16u32)
+            x8 = x8 + x12
+            x4 = cha_rotl32(x4 ^ x8, 12u32)
+            x0 = x0 + x4
+            x12 = cha_rotl32(x12 ^ x0, 8u32)
+            x8 = x8 + x12
+            x4 = cha_rotl32(x4 ^ x8, 7u32)
+
+            x1 = x1 + x5
+            x13 = cha_rotl32(x13 ^ x1, 16u32)
+            x9 = x9 + x13
+            x5 = cha_rotl32(x5 ^ x9, 12u32)
+            x1 = x1 + x5
+            x13 = cha_rotl32(x13 ^ x1, 8u32)
+            x9 = x9 + x13
+            x5 = cha_rotl32(x5 ^ x9, 7u32)
+
+            x2 = x2 + x6
+            x14 = cha_rotl32(x14 ^ x2, 16u32)
+            x10 = x10 + x14
+            x6 = cha_rotl32(x6 ^ x10, 12u32)
+            x2 = x2 + x6
+            x14 = cha_rotl32(x14 ^ x2, 8u32)
+            x10 = x10 + x14
+            x6 = cha_rotl32(x6 ^ x10, 7u32)
+
+            x3 = x3 + x7
+            x15 = cha_rotl32(x15 ^ x3, 16u32)
+            x11 = x11 + x15
+            x7 = cha_rotl32(x7 ^ x11, 12u32)
+            x3 = x3 + x7
+            x15 = cha_rotl32(x15 ^ x3, 8u32)
+            x11 = x11 + x15
+            x7 = cha_rotl32(x7 ^ x11, 7u32)
+
+            // Diagonal rounds: (0,5,10,15), (1,6,11,12), (2,7,8,13), (3,4,9,14)
+            x0 = x0 + x5
+            x15 = cha_rotl32(x15 ^ x0, 16u32)
+            x10 = x10 + x15
+            x5 = cha_rotl32(x5 ^ x10, 12u32)
+            x0 = x0 + x5
+            x15 = cha_rotl32(x15 ^ x0, 8u32)
+            x10 = x10 + x15
+            x5 = cha_rotl32(x5 ^ x10, 7u32)
+
+            x1 = x1 + x6
+            x12 = cha_rotl32(x12 ^ x1, 16u32)
+            x11 = x11 + x12
+            x6 = cha_rotl32(x6 ^ x11, 12u32)
+            x1 = x1 + x6
+            x12 = cha_rotl32(x12 ^ x1, 8u32)
+            x11 = x11 + x12
+            x6 = cha_rotl32(x6 ^ x11, 7u32)
+
+            x2 = x2 + x7
+            x13 = cha_rotl32(x13 ^ x2, 16u32)
+            x8 = x8 + x13
+            x7 = cha_rotl32(x7 ^ x8, 12u32)
+            x2 = x2 + x7
+            x13 = cha_rotl32(x13 ^ x2, 8u32)
+            x8 = x8 + x13
+            x7 = cha_rotl32(x7 ^ x8, 7u32)
+
+            x3 = x3 + x4
+            x14 = cha_rotl32(x14 ^ x3, 16u32)
+            x9 = x9 + x14
+            x4 = cha_rotl32(x4 ^ x9, 12u32)
+            x3 = x3 + x4
+            x14 = cha_rotl32(x14 ^ x3, 8u32)
+            x9 = x9 + x14
+            x4 = cha_rotl32(x4 ^ x9, 7u32)
+
+            round += 1u32
+        }
+
+        x0 = x0 + s0
+        x1 = x1 + s1
+        x2 = x2 + s2
+        x3 = x3 + s3
+        x4 = x4 + s4
+        x5 = x5 + s5
+        x6 = x6 + s6
+        x7 = x7 + s7
+        x8 = x8 + s8
+        x9 = x9 + s9
+        x10 = x10 + s10
+        x11 = x11 + s11
+        x12 = x12 + s12
+        x13 = x13 + s13
+        x14 = x14 + s14
+        x15 = x15 + s15
+
+        let ks: [u8; 64] = [0u8; 64]
+        std.bytes.store_u32_le_slice(mut ks, 0u64, x0)
+        std.bytes.store_u32_le_slice(mut ks, 4u64, x1)
+        std.bytes.store_u32_le_slice(mut ks, 8u64, x2)
+        std.bytes.store_u32_le_slice(mut ks, 12u64, x3)
+        std.bytes.store_u32_le_slice(mut ks, 16u64, x4)
+        std.bytes.store_u32_le_slice(mut ks, 20u64, x5)
+        std.bytes.store_u32_le_slice(mut ks, 24u64, x6)
+        std.bytes.store_u32_le_slice(mut ks, 28u64, x7)
+        std.bytes.store_u32_le_slice(mut ks, 32u64, x8)
+        std.bytes.store_u32_le_slice(mut ks, 36u64, x9)
+        std.bytes.store_u32_le_slice(mut ks, 40u64, x10)
+        std.bytes.store_u32_le_slice(mut ks, 44u64, x11)
+        std.bytes.store_u32_le_slice(mut ks, 48u64, x12)
+        std.bytes.store_u32_le_slice(mut ks, 52u64, x13)
+        std.bytes.store_u32_le_slice(mut ks, 56u64, x14)
+        std.bytes.store_u32_le_slice(mut ks, 60u64, x15)
+
+        let remaining = n - pos
+        let take = if remaining < 64u64 { remaining } else { 64u64 }
+        let j: u64 = 0u64
+        while j < take {
+            dst[pos + j] = src[pos + j] ^ ks[j]
+            j += 1u64
+        }
+
+        pos += 64u64
+        counter += 1u32
+    }
+
+    len.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Canonical XXH64 hash.
+//
+// Uses the 32-byte four-lane stripe accumulator, 8-byte / 4-byte / 1-byte
+// tails, exact XXH64 primes and final avalanche. Writes the 64-bit digest to
+// out_hash[0] and returns 1, or returns -1 without writes if len exceeds
+// data.len() or out_hash is empty.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn cha_xxh64_round(acc: u64, input: u64) -> u64 {
+    let v = acc + input * 0xC2B2AE3D27D4EB4Fu64
+    cha_rotl64(v, 31u32) * 0x9E3779B185EBCA87u64
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_xxhash64(
+    data: [u8],
+    len: u32,
+    seed: u64,
+    mut out_hash: [u64],
+) -> i32 {
+    let n = len.to_u64()
+    if n > data.len() || out_hash.len() < 1u64 {
+        return -1i32
+    }
+
+    let p1 = 0x9E3779B185EBCA87u64
+    let p2 = 0xC2B2AE3D27D4EB4Fu64
+    let p3 = 0x165667B19E3779F9u64
+    let p4 = 0x85EBCA77C2B2AE63u64
+    let p5 = 0x27D4EB2F165667C5u64
+
+    let pos: u64 = 0u64
+    let h: u64 = 0u64
+    if n >= 32u64 {
+        let v1 = seed + p1 + p2
+        let v2 = seed + p2
+        let v3 = seed
+        let v4 = seed - p1
+        while pos + 32u64 <= n {
+            v1 = cha_xxh64_round(v1, std.bytes.load_u64_le(data, pos))
+            v2 = cha_xxh64_round(v2, std.bytes.load_u64_le(data, pos + 8u64))
+            v3 = cha_xxh64_round(v3, std.bytes.load_u64_le(data, pos + 16u64))
+            v4 = cha_xxh64_round(v4, std.bytes.load_u64_le(data, pos + 24u64))
+            pos += 32u64
+        }
+        h = cha_rotl64(v1, 1u32)
+            + cha_rotl64(v2, 7u32)
+            + cha_rotl64(v3, 12u32)
+            + cha_rotl64(v4, 18u32)
+        h = (h ^ cha_xxh64_round(0u64, v1)) * p1 + p4
+        h = (h ^ cha_xxh64_round(0u64, v2)) * p1 + p4
+        h = (h ^ cha_xxh64_round(0u64, v3)) * p1 + p4
+        h = (h ^ cha_xxh64_round(0u64, v4)) * p1 + p4
+    } else {
+        h = seed + p5
+    }
+
+    h = h + n
+
+    while pos + 8u64 <= n {
+        let k1 = cha_xxh64_round(0u64, std.bytes.load_u64_le(data, pos))
+        h = h ^ k1
+        h = cha_rotl64(h, 27u32) * p1 + p4
+        pos += 8u64
+    }
+    if pos + 4u64 <= n {
+        let k1 = std.bytes.load_u32_le(data, pos).to_u64()
+        h = h ^ (k1 * p1)
+        h = cha_rotl64(h, 23u32) * p2 + p3
+        pos += 4u64
+    }
+    while pos < n {
+        h = h ^ (data[pos].to_u64() * p5)
+        h = cha_rotl64(h, 11u32) * p1
+        pos += 1u64
+    }
+
+    h = h ^ (h >> 33u64)
+    h = h * p2
+    h = h ^ (h >> 29u64)
+    h = h * p3
+    h = h ^ (h >> 32u64)
+
+    out_hash[0] = h
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Canonical SipHash-2-4 keyed 64-bit MAC.
+//
+// Runs 2 compression rounds per 8-byte little-endian message block, then a
+// length-tagged final block (low byte = len mod 256, remaining bytes padded
+// with zero) with 2 compression rounds, followed by 4 finalization rounds.
+// Writes the 64-bit digest to out_hash[0] and returns 1, or returns -1
+// without writes if len exceeds data.len() or out_hash is empty.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn cha_sip_round(v0: u64, v1: u64, v2: u64, v3: u64) -> (u64, u64, u64, u64) {
+    let a = v0 + v1
+    let b = cha_rotl64(v1, 13u32) ^ a
+    let c = cha_rotl64(a, 32u32)
+    let d = v2 + v3
+    let e = cha_rotl64(v3, 16u32) ^ d
+    let f = c + e
+    let g = cha_rotl64(e, 21u32) ^ f
+    let h = d + b
+    let i = cha_rotl64(b, 17u32) ^ h
+    let j = cha_rotl64(h, 32u32)
+    (f, i, j, g)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_siphash24(
+    data: [u8],
+    len: u32,
+    k0: u64,
+    k1: u64,
+    mut out_hash: [u64],
+) -> i32 {
+    let n = len.to_u64()
+    if n > data.len() || out_hash.len() < 1u64 {
+        return -1i32
+    }
+
+    let v0: u64 = 0x736F6D6570736575u64 ^ k0
+    let v1: u64 = 0x646F72616E646F6Du64 ^ k1
+    let v2: u64 = 0x6C7967656E657261u64 ^ k0
+    let v3: u64 = 0x7465646279746573u64 ^ k1
+
+    let pos: u64 = 0u64
+    while pos + 8u64 <= n {
+        let m = std.bytes.load_u64_le(data, pos)
+        v3 = v3 ^ m
+        let r: u32 = 0u32
+        while r < 2u32 {
+            let (a0, a1, a2, a3) = cha_sip_round(v0, v1, v2, v3)
+            v0 = a0
+            v1 = a1
+            v2 = a2
+            v3 = a3
+            r += 1u32
+        }
+        v0 = v0 ^ m
+        pos += 8u64
+    }
+
+    let last: u64 = (n & 0xFFu64) << 56u64
+    let rem = n - pos
+    let j: u64 = 0u64
+    while j < rem {
+        last = last | (data[pos + j].to_u64() << (j * 8u64))
+        j += 1u64
+    }
+
+    v3 = v3 ^ last
+    let r2: u32 = 0u32
+    while r2 < 2u32 {
+        let (b0, b1, b2, b3) = cha_sip_round(v0, v1, v2, v3)
+        v0 = b0
+        v1 = b1
+        v2 = b2
+        v3 = b3
+        r2 += 1u32
+    }
+    v0 = v0 ^ last
+
+    v2 = v2 ^ 0xFFu64
+    let r4: u32 = 0u32
+    while r4 < 4u32 {
+        let (c0, c1, c2, c3) = cha_sip_round(v0, v1, v2, v3)
+        v0 = c0
+        v1 = c1
+        v2 = c2
+        v3 = c3
+        r4 += 1u32
+    }
+
+    out_hash[0] = v0 ^ v1 ^ v2 ^ v3
+    1i32
+}

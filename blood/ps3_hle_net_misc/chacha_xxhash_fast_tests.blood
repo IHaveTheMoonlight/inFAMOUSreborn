@@ -1,0 +1,627 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// Unit, edge-case, differential, bounds and zero-allocation tests for
+// chacha_xxhash_fast.blood.
+//
+// Every test name contains "chacha_xxhash" so
+//   blood test ps3_hle_net_misc -k chacha_xxhash
+// runs the complete suite. Every private helper and constant is prefixed
+// cha_t_ so it cannot collide with helpers in other files of this namespace.
+// ============================================================================
+
+@overflow(wrap)
+priv fn cha_t_fill_ramp(mut buf: [u8]) {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        buf[i] = (i & 0xFFu64).to_u8()
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn cha_t_fill_pattern(mut buf: [u8]) {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        buf[i] = ((i * 31u64 + 7u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cha_t_ref_rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cha_t_ref_rotl64(x: u64, n: u32) -> u64 {
+    (x << n) | (x >> (64u32 - n))
+}
+
+@overflow(wrap)
+priv fn cha_t_ref_qr(mut s: [u32], a: u64, b: u64, c: u64, d: u64) {
+    s[a] = s[a] + s[b]
+    s[d] = cha_t_ref_rotl32(s[d] ^ s[a], 16u32)
+    s[c] = s[c] + s[d]
+    s[b] = cha_t_ref_rotl32(s[b] ^ s[c], 12u32)
+    s[a] = s[a] + s[b]
+    s[d] = cha_t_ref_rotl32(s[d] ^ s[a], 8u32)
+    s[c] = s[c] + s[d]
+    s[b] = cha_t_ref_rotl32(s[b] ^ s[c], 7u32)
+}
+
+// Independent array-based RFC 8439 ChaCha20 reference for differential tests.
+@overflow(wrap)
+priv fn cha_t_ref_chacha20_xor(
+    key: [u8],
+    nonce: [u8],
+    init_counter: u32,
+    src: [u8],
+    mut dst: [u8],
+    len: u32,
+) -> i32 {
+    let n = len.to_u64()
+    if key.len() < 32u64 || nonce.len() < 12u64 || src.len() < n || dst.len() < n {
+        return -1i32
+    }
+    let state: [u32; 16] = [0u32; 16]
+    state[0] = 0x61707865u32
+    state[1] = 0x3320646Eu32
+    state[2] = 0x79622D32u32
+    state[3] = 0x6B206574u32
+    let i: u64 = 0u64
+    while i < 8u64 {
+        state[4u64 + i] = std.bytes.load_u32_le(key, i * 4u64)
+        i += 1u64
+    }
+    i = 0u64
+    while i < 3u64 {
+        state[13u64 + i] = std.bytes.load_u32_le(nonce, i * 4u64)
+        i += 1u64
+    }
+
+    let pos: u64 = 0u64
+    let counter = init_counter
+    while pos < n {
+        state[12] = counter
+        let w: [u32; 16] = [0u32; 16]
+        i = 0u64
+        while i < 16u64 {
+            w[i] = state[i]
+            i += 1u64
+        }
+        let r: u32 = 0u32
+        while r < 10u32 {
+            cha_t_ref_qr(mut w, 0u64, 4u64, 8u64, 12u64)
+            cha_t_ref_qr(mut w, 1u64, 5u64, 9u64, 13u64)
+            cha_t_ref_qr(mut w, 2u64, 6u64, 10u64, 14u64)
+            cha_t_ref_qr(mut w, 3u64, 7u64, 11u64, 15u64)
+            cha_t_ref_qr(mut w, 0u64, 5u64, 10u64, 15u64)
+            cha_t_ref_qr(mut w, 1u64, 6u64, 11u64, 12u64)
+            cha_t_ref_qr(mut w, 2u64, 7u64, 8u64, 13u64)
+            cha_t_ref_qr(mut w, 3u64, 4u64, 9u64, 14u64)
+            r += 1u32
+        }
+        i = 0u64
+        while i < 16u64 {
+            w[i] = w[i] + state[i]
+            i += 1u64
+        }
+        let ks: [u8; 64] = [0u8; 64]
+        i = 0u64
+        while i < 16u64 {
+            std.bytes.store_u32_le_slice(mut ks, i * 4u64, w[i])
+            i += 1u64
+        }
+        let remaining = n - pos
+        let take = if remaining < 64u64 { remaining } else { 64u64 }
+        let j: u64 = 0u64
+        while j < take {
+            dst[pos + j] = src[pos + j] ^ ks[j]
+            j += 1u64
+        }
+        pos += 64u64
+        counter += 1u32
+    }
+    len.to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cha_t_ref_xxh_round(acc: u64, input: u64) -> u64 {
+    let v = acc + input * 0xC2B2AE3D27D4EB4Fu64
+    cha_t_ref_rotl64(v, 31u32) * 0x9E3779B185EBCA87u64
+}
+
+// Independent scalar XXH64 reference for differential tests.
+@overflow(wrap)
+priv fn cha_t_ref_xxh64(data: [u8], len: u32, seed: u64) -> u64 {
+    let n = len.to_u64()
+    let p1 = 0x9E3779B185EBCA87u64
+    let p2 = 0xC2B2AE3D27D4EB4Fu64
+    let p3 = 0x165667B19E3779F9u64
+    let p4 = 0x85EBCA77C2B2AE63u64
+    let p5 = 0x27D4EB2F165667C5u64
+
+    let pos: u64 = 0u64
+    let h: u64 = 0u64
+    if n >= 32u64 {
+        let v1 = seed + p1 + p2
+        let v2 = seed + p2
+        let v3 = seed
+        let v4 = seed - p1
+        while pos + 32u64 <= n {
+            v1 = cha_t_ref_xxh_round(v1, std.bytes.load_u64_le(data, pos))
+            v2 = cha_t_ref_xxh_round(v2, std.bytes.load_u64_le(data, pos + 8u64))
+            v3 = cha_t_ref_xxh_round(v3, std.bytes.load_u64_le(data, pos + 16u64))
+            v4 = cha_t_ref_xxh_round(v4, std.bytes.load_u64_le(data, pos + 24u64))
+            pos += 32u64
+        }
+        h = cha_t_ref_rotl64(v1, 1u32)
+            + cha_t_ref_rotl64(v2, 7u32)
+            + cha_t_ref_rotl64(v3, 12u32)
+            + cha_t_ref_rotl64(v4, 18u32)
+        h = (h ^ cha_t_ref_xxh_round(0u64, v1)) * p1 + p4
+        h = (h ^ cha_t_ref_xxh_round(0u64, v2)) * p1 + p4
+        h = (h ^ cha_t_ref_xxh_round(0u64, v3)) * p1 + p4
+        h = (h ^ cha_t_ref_xxh_round(0u64, v4)) * p1 + p4
+    } else {
+        h = seed + p5
+    }
+
+    h = h + n
+    while pos + 8u64 <= n {
+        let k1 = cha_t_ref_xxh_round(0u64, std.bytes.load_u64_le(data, pos))
+        h = h ^ k1
+        h = cha_t_ref_rotl64(h, 27u32) * p1 + p4
+        pos += 8u64
+    }
+    if pos + 4u64 <= n {
+        let k1 = std.bytes.load_u32_le(data, pos).to_u64()
+        h = h ^ (k1 * p1)
+        h = cha_t_ref_rotl64(h, 23u32) * p2 + p3
+        pos += 4u64
+    }
+    while pos < n {
+        h = h ^ (data[pos].to_u64() * p5)
+        h = cha_t_ref_rotl64(h, 11u32) * p1
+        pos += 1u64
+    }
+
+    h = h ^ (h >> 33u64)
+    h = h * p2
+    h = h ^ (h >> 29u64)
+    h = h * p3
+    h = h ^ (h >> 32u64)
+    h
+}
+
+@overflow(wrap)
+priv fn cha_t_ref_sipround(mut v: [u64]) {
+    v[0] = v[0] + v[1]
+    v[1] = cha_t_ref_rotl64(v[1], 13u32)
+    v[1] = v[1] ^ v[0]
+    v[0] = cha_t_ref_rotl64(v[0], 32u32)
+    v[2] = v[2] + v[3]
+    v[3] = cha_t_ref_rotl64(v[3], 16u32)
+    v[3] = v[3] ^ v[2]
+    v[0] = v[0] + v[3]
+    v[3] = cha_t_ref_rotl64(v[3], 21u32)
+    v[3] = v[3] ^ v[0]
+    v[2] = v[2] + v[1]
+    v[1] = cha_t_ref_rotl64(v[1], 17u32)
+    v[1] = v[1] ^ v[2]
+    v[2] = cha_t_ref_rotl64(v[2], 32u32)
+}
+
+// Independent array-based SipHash-2-4 reference for differential tests.
+@overflow(wrap)
+priv fn cha_t_ref_siphash24(data: [u8], len: u32, k0: u64, k1: u64) -> u64 {
+    let n = len.to_u64()
+    let v: [u64; 4] = [0u64; 4]
+    v[0] = 0x736F6D6570736575u64 ^ k0
+    v[1] = 0x646F72616E646F6Du64 ^ k1
+    v[2] = 0x6C7967656E657261u64 ^ k0
+    v[3] = 0x7465646279746573u64 ^ k1
+
+    let pos: u64 = 0u64
+    while pos + 8u64 <= n {
+        let m = std.bytes.load_u64_le(data, pos)
+        v[3] = v[3] ^ m
+        cha_t_ref_sipround(mut v)
+        cha_t_ref_sipround(mut v)
+        v[0] = v[0] ^ m
+        pos += 8u64
+    }
+
+    let last: u64 = (n & 0xFFu64) << 56u64
+    let rem = n - pos
+    let j: u64 = 0u64
+    while j < rem {
+        last = last | (data[pos + j].to_u64() << (j * 8u64))
+        j += 1u64
+    }
+    v[3] = v[3] ^ last
+    cha_t_ref_sipround(mut v)
+    cha_t_ref_sipround(mut v)
+    v[0] = v[0] ^ last
+
+    v[2] = v[2] ^ 0xFFu64
+    let r: u32 = 0u32
+    while r < 4u32 {
+        cha_t_ref_sipround(mut v)
+        r += 1u32
+    }
+    v[0] ^ v[1] ^ v[2] ^ v[3]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cha_t_zero_alloc_all(
+    key: [u8],
+    nonce: [u8],
+    src: [u8],
+    len: u32,
+    mut dst: [u8],
+    mut out_xxh: [u64],
+    mut out_sip: [u64],
+) -> (i32, i32, i32) {
+    let r1 = native_misc_chacha20_xor(key, nonce, 1u32, src, mut dst, len)
+    let r2 = native_misc_xxhash64(src, len, 0u64, mut out_xxh)
+    let r3 = native_misc_siphash24(src, len, 0u64, 0u64, mut out_sip)
+    (r1, r2, r3)
+}
+
+// ============================================================================
+// 1. RFC 8439 Section 2.4.2 ChaCha20 test vector and round-trip
+// ============================================================================
+
+test "chacha_xxhash chacha20 RFC8439 section 2.4.2 vector and round-trip" {
+    let key: [u8; 32] = [
+        0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+        0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8,
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+    ]
+    let nonce: [u8; 12] = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x4Au8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let pt: [u8] = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    assert pt.len() == 114u64
+
+    let expected: [u8; 114] = [
+        0x6Eu8, 0x2Eu8, 0x35u8, 0x9Au8, 0x25u8, 0x68u8, 0xF9u8, 0x80u8, 0x41u8, 0xBAu8, 0x07u8, 0x28u8, 0xDDu8, 0x0Du8, 0x69u8, 0x81u8,
+        0xE9u8, 0x7Eu8, 0x7Au8, 0xECu8, 0x1Du8, 0x43u8, 0x60u8, 0xC2u8, 0x0Au8, 0x27u8, 0xAFu8, 0xCCu8, 0xFDu8, 0x9Fu8, 0xAEu8, 0x0Bu8,
+        0xF9u8, 0x1Bu8, 0x65u8, 0xC5u8, 0x52u8, 0x47u8, 0x33u8, 0xABu8, 0x8Fu8, 0x59u8, 0x3Du8, 0xABu8, 0xCDu8, 0x62u8, 0xB3u8, 0x57u8,
+        0x16u8, 0x39u8, 0xD6u8, 0x24u8, 0xE6u8, 0x51u8, 0x52u8, 0xABu8, 0x8Fu8, 0x53u8, 0x0Cu8, 0x35u8, 0x9Fu8, 0x08u8, 0x61u8, 0xD8u8,
+        0x07u8, 0xCAu8, 0x0Du8, 0xBFu8, 0x50u8, 0x0Du8, 0x6Au8, 0x61u8, 0x56u8, 0xA3u8, 0x8Eu8, 0x08u8, 0x8Au8, 0x22u8, 0xB6u8, 0x5Eu8,
+        0x52u8, 0xBCu8, 0x51u8, 0x4Du8, 0x16u8, 0xCCu8, 0xF8u8, 0x06u8, 0x81u8, 0x8Cu8, 0xE9u8, 0x1Au8, 0xB7u8, 0x79u8, 0x37u8, 0x36u8,
+        0x5Au8, 0xF9u8, 0x0Bu8, 0xBFu8, 0x74u8, 0xA3u8, 0x5Bu8, 0xE6u8, 0xB4u8, 0x0Bu8, 0x8Eu8, 0xEDu8, 0xF2u8, 0x78u8, 0x5Eu8, 0x42u8,
+        0x87u8, 0x4Du8,
+    ]
+
+    let ct: [u8; 114] = [0u8; 114]
+    assert native_misc_chacha20_xor(key, nonce, 1u32, pt, mut ct, 114u32) == 114i32
+    let i: u64 = 0u64
+    while i < 114u64 {
+        assert ct[i] == expected[i]
+        i += 1u64
+    }
+
+    // Decrypt is the same XOR keystream operation.
+    let dec: [u8; 114] = [0u8; 114]
+    assert native_misc_chacha20_xor(key, nonce, 1u32, ct, mut dec, 114u32) == 114i32
+    i = 0u64
+    while i < 114u64 {
+        assert dec[i] == pt[i]
+        i += 1u64
+    }
+
+    // Independent array-based reference matches the RFC vector too.
+    let ref_ct: [u8; 114] = [0u8; 114]
+    assert cha_t_ref_chacha20_xor(key, nonce, 1u32, pt, mut ref_ct, 114u32) == 114i32
+    i = 0u64
+    while i < 114u64 {
+        assert ref_ct[i] == expected[i]
+        i += 1u64
+    }
+}
+
+// ============================================================================
+// 2. ChaCha20 edge lengths, prefix selection and 32-bit counter wrap
+// ============================================================================
+
+test "chacha_xxhash chacha20 edge lengths and counter wrap" {
+    let key: [u8; 32] = [0u8; 32]
+    cha_t_fill_ramp(mut key)
+    let nonce: [u8; 12] = [0u8; 12]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        nonce[i] = ((i * 7u64 + 3u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    let src: [u8; 256] = [0u8; 256]
+    cha_t_fill_pattern(mut src)
+
+    let lengths: [u32; 12] = [
+        0u32, 1u32, 15u32, 16u32, 31u32, 32u32,
+        63u32, 64u32, 65u32, 114u32, 128u32, 255u32,
+    ]
+    let ci: u64 = 0u64
+    while ci < 12u64 {
+        let len = lengths[ci]
+        let n = len.to_u64()
+        let dst: [u8; 256] = [0xEEu8; 256]
+        let ref_dst: [u8; 256] = [0xEEu8; 256]
+        let rc = native_misc_chacha20_xor(key, nonce, 1u32, src, mut dst, len)
+        assert rc == len.to_i32()
+        let ref_rc = cha_t_ref_chacha20_xor(key, nonce, 1u32, src, mut ref_dst, len)
+        assert ref_rc == len.to_i32()
+
+        let j: u64 = 0u64
+        while j < n {
+            assert dst[j] == ref_dst[j]
+            j += 1u64
+        }
+        while j < 256u64 {
+            assert dst[j] == 0xEEu8
+            j += 1u64
+        }
+        ci += 1u64
+    }
+
+    // Counter 0xFFFFFFFF wraps to 0 on the second block and 1 on the third.
+    let wrap_dst: [u8; 130] = [0u8; 130]
+    let wrap_ref: [u8; 130] = [0u8; 130]
+    assert native_misc_chacha20_xor(key, nonce, 0xFFFFFFFFu32, src, mut wrap_dst, 130u32) == 130i32
+    assert cha_t_ref_chacha20_xor(key, nonce, 0xFFFFFFFFu32, src, mut wrap_ref, 130u32) == 130i32
+    i = 0u64
+    while i < 130u64 {
+        assert wrap_dst[i] == wrap_ref[i]
+        i += 1u64
+    }
+}
+
+// ============================================================================
+// 3. ChaCha20 OOB validation leaves outputs untouched
+// ============================================================================
+
+test "chacha_xxhash chacha20 rejects OOB without writes" {
+    let key: [u8; 32] = [0x11u8; 32]
+    let short_key: [u8; 31] = [0x11u8; 31]
+    let nonce: [u8; 12] = [0x22u8; 12]
+    let short_nonce: [u8; 11] = [0x22u8; 11]
+    let src: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let dst: [u8; 8] = [0xCCu8; 8]
+    let short_dst: [u8; 7] = [0xCCu8; 7]
+
+    assert native_misc_chacha20_xor(short_key, nonce, 1u32, src, mut dst, 8u32) == -1i32
+    assert native_misc_chacha20_xor(key, short_nonce, 1u32, src, mut dst, 8u32) == -1i32
+    assert native_misc_chacha20_xor(key, nonce, 1u32, src, mut dst, 9u32) == -1i32
+    assert native_misc_chacha20_xor(key, nonce, 1u32, src, mut short_dst, 8u32) == -1i32
+    assert native_misc_chacha20_xor(key, nonce, 1u32, src, mut dst, 0xFFFFFFFFu32) == -1i32
+
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert dst[i] == 0xCCu8
+        i += 1u64
+    }
+    i = 0u64
+    while i < 7u64 {
+        assert short_dst[i] == 0xCCu8
+        i += 1u64
+    }
+
+    // Zero length is valid and leaves dst untouched.
+    let empty_src: [u8] = []
+    let empty_dst: [u8; 1] = [0x55u8]
+    assert native_misc_chacha20_xor(key, nonce, 1u32, empty_src, mut empty_dst, 0u32) == 0i32
+    assert empty_dst[0] == 0x55u8
+    assert native_misc_chacha20_xor(short_key, nonce, 1u32, empty_src, mut empty_dst, 0u32) == -1i32
+    assert empty_dst[0] == 0x55u8
+}
+
+// ============================================================================
+// 4. Canonical XXH64 vectors, multi-stripe inputs and differential lengths
+// ============================================================================
+
+test "chacha_xxhash xxhash64 canonical vectors and multi-stripe inputs" {
+    let out: [u64; 2] = [0u64, 0xDEADBEEFu64]
+
+    let empty: [u8] = []
+    assert native_misc_xxhash64(empty, 0u32, 0u64, mut out) == 1i32
+    assert out[0] == 0xEF46DB3751D8E999u64
+    assert out[1] == 0xDEADBEEFu64
+
+    let abc: [u8] = "abc"
+    assert native_misc_xxhash64(abc, 3u32, 0u64, mut out) == 1i32
+    assert out[0] == 0x44BC2CF5AD770999u64
+
+    let digits: [u8] = "123456789"
+    assert native_misc_xxhash64(digits, 9u32, 0u64, mut out) == 1i32
+    assert out[0] == 0x8CB841DB40E6AE83u64
+
+    let ramp32: [u8; 32] = [0u8; 32]
+    cha_t_fill_ramp(mut ramp32)
+    assert native_misc_xxhash64(ramp32, 32u32, 0u64, mut out) == 1i32
+    assert out[0] == 0xCBF59C5116FF32B4u64
+    assert native_misc_xxhash64(ramp32, 32u32, 1u64, mut out) == 1i32
+    assert out[0] == 0xD74E6766CE9DBA94u64
+
+    let ramp64: [u8; 64] = [0u8; 64]
+    cha_t_fill_ramp(mut ramp64)
+    assert native_misc_xxhash64(ramp64, 64u32, 0u64, mut out) == 1i32
+    assert out[0] == 0xF7C67301DB6713F0u64
+
+    let pat65: [u8; 65] = [0u8; 65]
+    cha_t_fill_pattern(mut pat65)
+    assert native_misc_xxhash64(pat65, 65u32, 0u64, mut out) == 1i32
+    assert out[0] == 0xF3980C34BAE65DC1u64
+
+    let pat100: [u8; 100] = [0u8; 100]
+    cha_t_fill_pattern(mut pat100)
+    assert native_misc_xxhash64(pat100, 100u32, 0u64, mut out) == 1i32
+    assert out[0] == 0xEFA0AD2D3E70C151u64
+
+    let sunscreen: [u8] = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    assert native_misc_xxhash64(sunscreen, 114u32, 0u64, mut out) == 1i32
+    assert out[0] == 0x605A400F639697DCu64
+
+    // Differential sweep across all tail lengths and two seeds.
+    let buf: [u8; 130] = [0u8; 130]
+    cha_t_fill_pattern(mut buf)
+    let seeds: [u64; 2] = [0u64, 0x9E3779B97F4A7C15u64]
+    let si: u64 = 0u64
+    while si < 2u64 {
+        let len: u32 = 0u32
+        while len <= 130u32 {
+            assert native_misc_xxhash64(buf, len, seeds[si], mut out) == 1i32
+            assert out[0] == cha_t_ref_xxh64(buf, len, seeds[si])
+            len += 1u32
+        }
+        si += 1u64
+    }
+
+    // len selects a prefix of a longer slice.
+    let long: [u8; 64] = [0u8; 64]
+    cha_t_fill_ramp(mut long)
+    assert native_misc_xxhash64(long, 32u32, 0u64, mut out) == 1i32
+    assert out[0] == 0xCBF59C5116FF32B4u64
+    assert out[1] == 0xDEADBEEFu64
+}
+
+test "chacha_xxhash xxhash64 rejects OOB without writes" {
+    let data: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let out: [u64; 2] = [0x1122334455667788u64, 0x99AABBCCDDEEFF00u64]
+    let empty_out: [u64; 0] = []
+
+    assert native_misc_xxhash64(data, 5u32, 0u64, mut out) == -1i32
+    assert native_misc_xxhash64(data, 0xFFFFFFFFu32, 0u64, mut out) == -1i32
+    assert native_misc_xxhash64(data, 4u32, 0u64, mut empty_out) == -1i32
+    assert out[0] == 0x1122334455667788u64
+    assert out[1] == 0x99AABBCCDDEEFF00u64
+
+    // Exact fit succeeds and leaves the extra output slot untouched.
+    assert native_misc_xxhash64(data, 4u32, 0u64, mut out) == 1i32
+    assert out[1] == 0x99AABBCCDDEEFF00u64
+}
+
+// ============================================================================
+// 5. Canonical SipHash-2-4 vectors and differential lengths
+// ============================================================================
+
+test "chacha_xxhash siphash24 canonical vectors and lengths" {
+    let key: [u8; 16] = [
+        0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+        0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8,
+    ]
+    let k0 = std.bytes.load_u64_le(key, 0u64)
+    let k1 = std.bytes.load_u64_le(key, 8u64)
+    assert k0 == 0x0706050403020100u64
+    assert k1 == 0x0F0E0D0C0B0A0908u64
+
+    let msg15: [u8; 15] = [
+        0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+        0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8,
+    ]
+    let out: [u64; 2] = [0u64, 0x123456789ABCDEF0u64]
+    assert native_misc_siphash24(msg15, 15u32, k0, k1, mut out) == 1i32
+    assert out[0] == 0xA129CA6149BE45E5u64
+    assert out[1] == 0x123456789ABCDEF0u64
+
+    // Official and reference vectors over prefixes of ramp bytes 00..81.
+    let buf: [u8; 130] = [0u8; 130]
+    cha_t_fill_ramp(mut buf)
+    assert native_misc_siphash24(buf, 0u32, k0, k1, mut out) == 1i32
+    assert out[0] == 0x726FDB47DD0E0E31u64
+    assert native_misc_siphash24(buf, 1u32, k0, k1, mut out) == 1i32
+    assert out[0] == 0x74F839C593DC67FDu64
+    assert native_misc_siphash24(buf, 8u32, k0, k1, mut out) == 1i32
+    assert out[0] == 0x93F5F5799A932462u64
+    assert native_misc_siphash24(buf, 32u32, k0, k1, mut out) == 1i32
+    assert out[0] == 0x7127512F72F27CCEu64
+    assert native_misc_siphash24(buf, 63u32, k0, k1, mut out) == 1i32
+    assert out[0] == 0x958A324CEB064572u64
+    assert native_misc_siphash24(buf, 64u32, k0, k1, mut out) == 1i32
+    assert out[0] == 0xACD2C40B8502CAD8u64
+    assert native_misc_siphash24(buf, 65u32, k0, k1, mut out) == 1i32
+    assert out[0] == 0x36B6BEDB91A25924u64
+
+    let sunscreen: [u8] = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    assert native_misc_siphash24(sunscreen, 114u32, k0, k1, mut out) == 1i32
+    assert out[0] == 0x2CF658CD365E28FCu64
+
+    // Alternate key bytes 16..31 with the 15-byte message.
+    let key2: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        key2[i] = (16u64 + i).to_u8()
+        i += 1u64
+    }
+    let k20 = std.bytes.load_u64_le(key2, 0u64)
+    let k21 = std.bytes.load_u64_le(key2, 8u64)
+    assert native_misc_siphash24(msg15, 15u32, k20, k21, mut out) == 1i32
+    assert out[0] == 0xEE50BC995C95A93Fu64
+
+    // Differential sweep across every length 0..=130.
+    let len: u32 = 0u32
+    while len <= 130u32 {
+        assert native_misc_siphash24(buf, len, k0, k1, mut out) == 1i32
+        assert out[0] == cha_t_ref_siphash24(buf, len, k0, k1)
+        len += 1u32
+    }
+
+    // len selects a prefix of a longer slice.
+    assert native_misc_siphash24(buf, 15u32, k0, k1, mut out) == 1i32
+    assert out[0] == 0xA129CA6149BE45E5u64
+}
+
+test "chacha_xxhash siphash24 rejects OOB without writes" {
+    let data: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let out: [u64; 2] = [0x1122334455667788u64, 0x99AABBCCDDEEFF00u64]
+    let empty_out: [u64; 0] = []
+
+    assert native_misc_siphash24(data, 5u32, 0u64, 0u64, mut out) == -1i32
+    assert native_misc_siphash24(data, 0xFFFFFFFFu32, 0u64, 0u64, mut out) == -1i32
+    assert native_misc_siphash24(data, 4u32, 0u64, 0u64, mut empty_out) == -1i32
+    assert out[0] == 0x1122334455667788u64
+    assert out[1] == 0x99AABBCCDDEEFF00u64
+
+    // Exact fit succeeds and leaves the extra output slot untouched.
+    assert native_misc_siphash24(data, 4u32, 0u64, 0u64, mut out) == 1i32
+    assert out[1] == 0x99AABBCCDDEEFF00u64
+}
+
+// ============================================================================
+// 6. Zero heap allocation budget across all three kernels
+// ============================================================================
+
+test "chacha_xxhash kernels run with zero heap allocations" {
+    let key: [u8; 32] = [0u8; 32]
+    let nonce: [u8; 12] = [0u8; 12]
+    let src: [u8] = "0123456789abcdef"
+    let dst: [u8; 16] = [0u8; 16]
+    let out_xxh: [u64; 1] = [0u64]
+    let out_sip: [u64; 1] = [0u64]
+
+    let (r1, r2, r3) = cha_t_zero_alloc_all(
+        key, nonce, src, 16u32, mut dst, mut out_xxh, mut out_sip,
+    )
+    assert r1 == 16i32
+    assert r2 == 1i32
+    assert r3 == 1i32
+
+    let want_ct: [u8; 16] = [
+        0xAFu8, 0x36u8, 0xD5u8, 0x8Du8, 0x61u8, 0x64u8, 0x0Eu8, 0x4Du8,
+        0xA0u8, 0x83u8, 0xF6u8, 0x1Eu8, 0x10u8, 0x49u8, 0x6Du8, 0x6Bu8,
+    ]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert dst[i] == want_ct[i]
+        i += 1u64
+    }
+    assert out_xxh[0] == 0x5C5B90C34E376D0Bu64
+    assert out_sip[0] == 0x94C37404A91FA7B4u64
+}

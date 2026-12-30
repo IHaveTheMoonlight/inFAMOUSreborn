@@ -1,0 +1,1110 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Clipping, NaN-Safety, OOB & Zero-Alloc Budget Tests for
+// cull_occlusion_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn occ_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@budget(max_heap_allocs: 0)
+priv fn occ_t_zero_alloc_clear(
+    mut depth_buf: [f32],
+    width: u32,
+    height: u32,
+    clear_z: f32,
+) -> i32 {
+    native_rsx_occ_clear_depth_f32x4(mut depth_buf, width, height, clear_z)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn occ_t_zero_alloc_raster(
+    mut depth_buf: [f32],
+    width: u32,
+    height: u32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    occluder_max_z: f32,
+) -> i32 {
+    native_rsx_occ_raster_rect_min_z(
+        mut depth_buf,
+        width,
+        height,
+        x0,
+        y0,
+        x1,
+        y1,
+        occluder_max_z,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn occ_t_zero_alloc_project(
+    aabb6: [f32],
+    mvp16: [f32],
+    width: u32,
+    height: u32,
+    mut out_rect_z: [f32],
+) -> i32 {
+    native_rsx_occ_project_aabb_ndc(
+        aabb6,
+        mvp16,
+        width,
+        height,
+        mut out_rect_z,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn occ_t_zero_alloc_batch(
+    depth_buf: [f32],
+    width: u32,
+    height: u32,
+    rects5: [f32],
+    count: u32,
+    mut out_vis: [u8],
+) -> i32 {
+    native_rsx_occ_test_rects_batch(
+        depth_buf,
+        width,
+        height,
+        rects5,
+        count,
+        mut out_vis,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: depth-buffer clear across SIMD unroll, vector and scalar tails
+// ----------------------------------------------------------------------------
+
+test "cull_occlusion_clear_depth simd unroll, vector and tail sizes" {
+    // 4x4 = 16: one 4x-unrolled f32x4 block, no tail.
+    let buf16: [f32; 20] = [-9.0f32; 20]
+    assert native_rsx_occ_clear_depth_f32x4(
+        mut buf16,
+        4u32,
+        4u32,
+        0.25f32,
+    ) == 16i32
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert buf16[i] == 0.25f32
+        i += 1u64
+    }
+    while i < 20u64 {
+        assert buf16[i] == -9.0f32
+        i += 1u64
+    }
+
+    // 7x5 = 35: 32 floats via 4x-unrolled blocks + 3 scalar tail floats.
+    let buf35: [f32; 38] = [-9.0f32; 38]
+    assert native_rsx_occ_clear_depth_f32x4(
+        mut buf35,
+        7u32,
+        5u32,
+        1.0f32,
+    ) == 35i32
+    i = 0u64
+    while i < 35u64 {
+        assert buf35[i] == 1.0f32
+        i += 1u64
+    }
+    while i < 38u64 {
+        assert buf35[i] == -9.0f32
+        i += 1u64
+    }
+
+    // 3x2 = 6: one f32x4 vector + 2 scalar tail floats.
+    let buf6: [f32; 6] = [-9.0f32; 6]
+    assert native_rsx_occ_clear_depth_f32x4(
+        mut buf6,
+        3u32,
+        2u32,
+        0.5f32,
+    ) == 6i32
+    i = 0u64
+    while i < 6u64 {
+        assert buf6[i] == 0.5f32
+        i += 1u64
+    }
+
+    // 5x4 = 20: 16 via unrolled blocks + 4 via single vector, no tail.
+    let buf20: [f32; 22] = [-9.0f32; 22]
+    assert native_rsx_occ_clear_depth_f32x4(
+        mut buf20,
+        5u32,
+        4u32,
+        0.75f32,
+    ) == 20i32
+    i = 0u64
+    while i < 20u64 {
+        assert buf20[i] == 0.75f32
+        i += 1u64
+    }
+    while i < 22u64 {
+        assert buf20[i] == -9.0f32
+        i += 1u64
+    }
+
+    // 1x1 = 1: scalar-only tail.
+    let buf1: [f32; 1] = [-9.0f32; 1]
+    assert native_rsx_occ_clear_depth_f32x4(
+        mut buf1,
+        1u32,
+        1u32,
+        0.125f32,
+    ) == 1i32
+    assert buf1[0] == 0.125f32
+}
+
+test "cull_occlusion_clear_depth OOB and NaN rejection" {
+    let buf: [f32; 16] = [-7.0f32; 16]
+
+    // Zero dimensions rejected.
+    assert native_rsx_occ_clear_depth_f32x4(
+        mut buf,
+        0u32,
+        4u32,
+        0.5f32,
+    ) == -1i32
+    assert native_rsx_occ_clear_depth_f32x4(
+        mut buf,
+        4u32,
+        0u32,
+        0.5f32,
+    ) == -1i32
+
+    // NaN clear value rejected.
+    assert native_rsx_occ_clear_depth_f32x4(
+        mut buf,
+        4u32,
+        4u32,
+        std.f32.NAN,
+    ) == -1i32
+
+    // Buffer too short for 4x4 (needs 16, has 15).
+    let short_buf: [f32; 15] = [-7.0f32; 15]
+    assert native_rsx_occ_clear_depth_f32x4(
+        mut short_buf,
+        4u32,
+        4u32,
+        0.5f32,
+    ) == -1i32
+
+    // Huge dimensions overflow the i32 return range.
+    assert native_rsx_occ_clear_depth_f32x4(
+        mut buf,
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+        0.5f32,
+    ) == -1i32
+    assert native_rsx_occ_clear_depth_f32x4(
+        mut buf,
+        65536u32,
+        65536u32,
+        0.5f32,
+    ) == -1i32
+
+    // Rejected calls left both buffers untouched.
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert buf[i] == -7.0f32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 15u64 {
+        assert short_buf[i] == -7.0f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: occluder rect min-z stamping, clipping and min-z preservation
+// ----------------------------------------------------------------------------
+
+test "cull_occlusion_raster_rect stamp, clip and min-z preservation" {
+    let buf: [f32; 64] = [0.0f32; 64]
+    assert native_rsx_occ_clear_depth_f32x4(
+        mut buf,
+        8u32,
+        8u32,
+        1.0f32,
+    ) == 64i32
+
+    // Stamp [2..6) x [2..5) with z = 0.4: 4 * 3 = 12 pixels lowered.
+    assert native_rsx_occ_raster_rect_min_z(
+        mut buf,
+        8u32,
+        8u32,
+        2,
+        2,
+        6,
+        5,
+        0.4f32,
+    ) == 12i32
+    let y: u64 = 0u64
+    while y < 8u64 {
+        let x: u64 = 0u64
+        while x < 8u64 {
+            let in_rect = x >= 2u64 && x < 6u64 && y >= 2u64 && y < 5u64
+            assert buf[y * 8u64 + x] == if in_rect { 0.4f32 } else { 1.0f32 }
+            x += 1u64
+        }
+        y += 1u64
+    }
+
+    // Overlapping rect clipped at the right/bottom edge: [4..10) x [4..10)
+    // clips to [4..8) x [4..8). Of its 16 pixels, 2 overlap the existing
+    // 0.4 region and are preserved, so 14 pixels are lowered to 0.7.
+    assert native_rsx_occ_raster_rect_min_z(
+        mut buf,
+        8u32,
+        8u32,
+        4,
+        4,
+        10,
+        10,
+        0.7f32,
+    ) == 14i32
+    y = 0u64
+    while y < 8u64 {
+        let x: u64 = 0u64
+        while x < 8u64 {
+            let in_first = x >= 2u64 && x < 6u64 && y >= 2u64 && y < 5u64
+            let in_second = x >= 4u64 && x < 8u64 && y >= 4u64 && y < 8u64
+            let expected: f32 = if in_first {
+                0.4f32
+            } else if in_second {
+                0.7f32
+            } else {
+                1.0f32
+            }
+            assert buf[y * 8u64 + x] == expected
+            x += 1u64
+        }
+        y += 1u64
+    }
+
+    // Farther stamp over the same rect preserves every nearer value and
+    // reports zero updated pixels.
+    assert native_rsx_occ_raster_rect_min_z(
+        mut buf,
+        8u32,
+        8u32,
+        4,
+        4,
+        8,
+        8,
+        0.9f32,
+    ) == 0i32
+    assert buf[4u64 * 8u64 + 4u64] == 0.4f32
+    assert buf[5u64 * 8u64 + 6u64] == 0.7f32
+    assert buf[7u64 * 8u64 + 7u64] == 0.7f32
+
+    // Nearer stamp over [4..8) x [4..8) lowers all 16 pixels to 0.2.
+    assert native_rsx_occ_raster_rect_min_z(
+        mut buf,
+        8u32,
+        8u32,
+        4,
+        4,
+        8,
+        8,
+        0.2f32,
+    ) == 16i32
+    y = 4u64
+    while y < 8u64 {
+        let x: u64 = 4u64
+        while x < 8u64 {
+            assert buf[y * 8u64 + x] == 0.2f32
+            x += 1u64
+        }
+        y += 1u64
+    }
+    assert buf[2u64 * 8u64 + 2u64] == 0.4f32
+
+    // Fully clipped / inverted / empty rects report 0 and write nothing.
+    let before: [f32; 64] = [0.0f32; 64]
+    y = 0u64
+    while y < 8u64 {
+        let x: u64 = 0u64
+        while x < 8u64 {
+            before[y * 8u64 + x] = buf[y * 8u64 + x]
+            x += 1u64
+        }
+        y += 1u64
+    }
+    assert native_rsx_occ_raster_rect_min_z(
+        mut buf,
+        8u32,
+        8u32,
+        9,
+        0,
+        12,
+        4,
+        0.01f32,
+    ) == 0i32
+    assert native_rsx_occ_raster_rect_min_z(
+        mut buf,
+        8u32,
+        8u32,
+        -5,
+        -5,
+        -1,
+        -1,
+        0.01f32,
+    ) == 0i32
+    assert native_rsx_occ_raster_rect_min_z(
+        mut buf,
+        8u32,
+        8u32,
+        0,
+        8,
+        8,
+        12,
+        0.01f32,
+    ) == 0i32
+    assert native_rsx_occ_raster_rect_min_z(
+        mut buf,
+        8u32,
+        8u32,
+        6,
+        2,
+        2,
+        5,
+        0.01f32,
+    ) == 0i32
+    assert native_rsx_occ_raster_rect_min_z(
+        mut buf,
+        8u32,
+        8u32,
+        3,
+        3,
+        3,
+        5,
+        0.01f32,
+    ) == 0i32
+    y = 0u64
+    while y < 8u64 {
+        let x: u64 = 0u64
+        while x < 8u64 {
+            assert buf[y * 8u64 + x] == before[y * 8u64 + x]
+            x += 1u64
+        }
+        y += 1u64
+    }
+
+    // A full-screen rect clips to all 64 pixels; all still above 0.01.
+    assert native_rsx_occ_raster_rect_min_z(
+        mut buf,
+        8u32,
+        8u32,
+        -100,
+        -100,
+        100,
+        100,
+        0.05f32,
+    ) == 64i32
+    y = 0u64
+    while y < 8u64 {
+        let x: u64 = 0u64
+        while x < 8u64 {
+            assert buf[y * 8u64 + x] == 0.05f32
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+test "cull_occlusion_raster_rect OOB and NaN rejection" {
+    let buf: [f32; 64] = [-3.0f32; 64]
+
+    assert native_rsx_occ_raster_rect_min_z(
+        mut buf,
+        8u32,
+        8u32,
+        0,
+        0,
+        4,
+        4,
+        std.f32.NAN,
+    ) == -1i32
+    assert native_rsx_occ_raster_rect_min_z(
+        mut buf,
+        0u32,
+        8u32,
+        0,
+        0,
+        4,
+        4,
+        0.5f32,
+    ) == -1i32
+    assert native_rsx_occ_raster_rect_min_z(
+        mut buf,
+        8u32,
+        0u32,
+        0,
+        0,
+        4,
+        4,
+        0.5f32,
+    ) == -1i32
+
+    let short_buf: [f32; 63] = [-3.0f32; 63]
+    assert native_rsx_occ_raster_rect_min_z(
+        mut short_buf,
+        8u32,
+        8u32,
+        0,
+        0,
+        4,
+        4,
+        0.5f32,
+    ) == -1i32
+
+    assert native_rsx_occ_raster_rect_min_z(
+        mut buf,
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+        0,
+        0,
+        4,
+        4,
+        0.5f32,
+    ) == -1i32
+
+    let i: u64 = 0u64
+    while i < 64u64 {
+        assert buf[i] == -3.0f32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 63u64 {
+        assert short_buf[i] == -3.0f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: column-major MVP AABB projection to screen rect + min NDC z
+// ----------------------------------------------------------------------------
+
+test "cull_occlusion_project_aabb in-frustum, clipped and off-screen" {
+    // Column-major ortho: x,y in [-2,2] -> NDC [-1,1]; z stays in [0,1];
+    // clip_w = 1.
+    let ortho: [f32; 16] = [
+        0.5f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.5f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+
+    // In-frustum box: NDC x/y [-0.5, 0.5], z [0.2, 0.8].
+    // On 100x80: x -> [25, 75], y -> [20, 60].
+    let aabb_in: [f32; 6] = [
+        -1.0f32, -1.0f32, 0.2f32,
+        1.0f32, 1.0f32, 0.8f32,
+    ]
+    let out: [f32; 5] = [-1.0f32; 5]
+    assert native_rsx_occ_project_aabb_ndc(
+        aabb_in,
+        ortho,
+        100u32,
+        80u32,
+        mut out,
+    ) == 1i32
+    assert occ_t_approx(out[0], 25.0f32, 1e-4f32)
+    assert occ_t_approx(out[1], 20.0f32, 1e-4f32)
+    assert occ_t_approx(out[2], 75.0f32, 1e-4f32)
+    assert occ_t_approx(out[3], 60.0f32, 1e-4f32)
+    assert occ_t_approx(out[4], 0.2f32, 1e-6f32)
+
+    // Partially off-screen left/bottom: NDC [-2, 0] x [-2, 0] clamps to
+    // pixel rect [0, 0, 50, 40] and remains visible (rc = 1).
+    let aabb_part: [f32; 6] = [
+        -4.0f32, -4.0f32, 0.2f32,
+        0.0f32, 0.0f32, 0.8f32,
+    ]
+    let out_part: [f32; 5] = [-1.0f32; 5]
+    assert native_rsx_occ_project_aabb_ndc(
+        aabb_part,
+        ortho,
+        100u32,
+        80u32,
+        mut out_part,
+    ) == 1i32
+    assert occ_t_approx(out_part[0], 0.0f32, 1e-4f32)
+    assert occ_t_approx(out_part[1], 0.0f32, 1e-4f32)
+    assert occ_t_approx(out_part[2], 50.0f32, 1e-4f32)
+    assert occ_t_approx(out_part[3], 40.0f32, 1e-4f32)
+    assert occ_t_approx(out_part[4], 0.2f32, 1e-6f32)
+
+    // Completely off-screen right/top: NDC [2, 3] -> empty clamped rect,
+    // rc = 0, and clamped output is written as [100, 80, 100, 80, 0.2].
+    let aabb_off: [f32; 6] = [
+        4.0f32, 4.0f32, 0.2f32,
+        6.0f32, 6.0f32, 0.8f32,
+    ]
+    let out_off: [f32; 5] = [-1.0f32; 5]
+    assert native_rsx_occ_project_aabb_ndc(
+        aabb_off,
+        ortho,
+        100u32,
+        80u32,
+        mut out_off,
+    ) == 0i32
+    assert occ_t_approx(out_off[0], 100.0f32, 1e-4f32)
+    assert occ_t_approx(out_off[1], 80.0f32, 1e-4f32)
+    assert occ_t_approx(out_off[2], 100.0f32, 1e-4f32)
+    assert occ_t_approx(out_off[3], 80.0f32, 1e-4f32)
+    assert occ_t_approx(out_off[4], 0.2f32, 1e-6f32)
+
+    // Completely off-screen left/bottom: NDC [-3, -2] -> empty rect, rc = 0.
+    let aabb_off2: [f32; 6] = [
+        -6.0f32, -6.0f32, 0.2f32,
+        -4.0f32, -4.0f32, 0.8f32,
+    ]
+    let out_off2: [f32; 5] = [-1.0f32; 5]
+    assert native_rsx_occ_project_aabb_ndc(
+        aabb_off2,
+        ortho,
+        100u32,
+        80u32,
+        mut out_off2,
+    ) == 0i32
+    assert occ_t_approx(out_off2[0], 0.0f32, 1e-4f32)
+    assert occ_t_approx(out_off2[1], 0.0f32, 1e-4f32)
+    assert occ_t_approx(out_off2[2], 0.0f32, 1e-4f32)
+    assert occ_t_approx(out_off2[3], 0.0f32, 1e-4f32)
+
+    // Entirely beyond the far plane (NDC z > 1) is outside the frustum.
+    let aabb_far: [f32; 6] = [
+        -1.0f32, -1.0f32, 1.5f32,
+        1.0f32, 1.0f32, 2.0f32,
+    ]
+    let out_far: [f32; 5] = [-1.0f32; 5]
+    assert native_rsx_occ_project_aabb_ndc(
+        aabb_far,
+        ortho,
+        100u32,
+        80u32,
+        mut out_far,
+    ) == 0i32
+    assert occ_t_approx(out_far[4], 1.5f32, 1e-6f32)
+
+    // Column-major translation lives at indices 12, 13, 14.
+    // x in [-1,0] + 1 -> NDC [0,1] -> px [50,100];
+    // y in [0,1] - 1  -> NDC [-1,0] -> py [0,40].
+    let trans: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        1.0f32, -1.0f32, 0.0f32, 1.0f32,
+    ]
+    let aabb_tr: [f32; 6] = [
+        -1.0f32, 0.0f32, 0.5f32,
+        0.0f32, 1.0f32, 0.5f32,
+    ]
+    let out_tr: [f32; 5] = [-1.0f32; 5]
+    assert native_rsx_occ_project_aabb_ndc(
+        aabb_tr,
+        trans,
+        100u32,
+        80u32,
+        mut out_tr,
+    ) == 1i32
+    assert occ_t_approx(out_tr[0], 50.0f32, 1e-4f32)
+    assert occ_t_approx(out_tr[1], 0.0f32, 1e-4f32)
+    assert occ_t_approx(out_tr[2], 100.0f32, 1e-4f32)
+    assert occ_t_approx(out_tr[3], 40.0f32, 1e-4f32)
+    assert occ_t_approx(out_tr[4], 0.5f32, 1e-6f32)
+}
+
+test "cull_occlusion_project_aabb near-plane crossing" {
+    // Column-major matrix with clip_w = z (row 3, column 2 at index 11).
+    let w_is_z: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+
+    // Box spans z = -0.5 .. 0.5, so some corners have clip_w <= 1e-5.
+    // Conservative fallback: full-screen rect with min_z = 0.0, rc = 2.
+    let aabb_cross: [f32; 6] = [
+        -1.0f32, -1.0f32, -0.5f32,
+        1.0f32, 1.0f32, 0.5f32,
+    ]
+    let out: [f32; 5] = [-1.0f32; 5]
+    assert native_rsx_occ_project_aabb_ndc(
+        aabb_cross,
+        w_is_z,
+        100u32,
+        80u32,
+        mut out,
+    ) == 2i32
+    assert out[0] == 0.0f32
+    assert out[1] == 0.0f32
+    assert out[2] == 100.0f32
+    assert out[3] == 80.0f32
+    assert out[4] == 0.0f32
+
+    // Corner exactly on the w = 0 plane also triggers the conservative path.
+    let aabb_zero: [f32; 6] = [
+        -1.0f32, -1.0f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+    ]
+    let out_zero: [f32; 5] = [-1.0f32; 5]
+    assert native_rsx_occ_project_aabb_ndc(
+        aabb_zero,
+        w_is_z,
+        64u32,
+        32u32,
+        mut out_zero,
+    ) == 2i32
+    assert out_zero[0] == 0.0f32
+    assert out_zero[1] == 0.0f32
+    assert out_zero[2] == 64.0f32
+    assert out_zero[3] == 32.0f32
+    assert out_zero[4] == 0.0f32
+
+    // All corners in front of the near plane (w = z > 1e-5): normal path.
+    // ndc_z = z / z = 1.0; ndc_x/y = x/z, y/z spans [-2, 2] clamped full.
+    let aabb_front: [f32; 6] = [
+        -1.0f32, -1.0f32, 0.5f32,
+        1.0f32, 1.0f32, 1.0f32,
+    ]
+    let out_front: [f32; 5] = [-1.0f32; 5]
+    assert native_rsx_occ_project_aabb_ndc(
+        aabb_front,
+        w_is_z,
+        100u32,
+        80u32,
+        mut out_front,
+    ) == 1i32
+    assert out_front[0] == 0.0f32
+    assert out_front[1] == 0.0f32
+    assert out_front[2] == 100.0f32
+    assert out_front[3] == 80.0f32
+    assert occ_t_approx(out_front[4], 1.0f32, 1e-6f32)
+}
+
+test "cull_occlusion_project_aabb OOB and NaN rejection" {
+    let ortho: [f32; 16] = [
+        0.5f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.5f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let aabb: [f32; 6] = [
+        -1.0f32, -1.0f32, 0.2f32,
+        1.0f32, 1.0f32, 0.8f32,
+    ]
+    let out: [f32; 5] = [7.0f32; 5]
+
+    // Short slices.
+    let short_aabb: [f32; 5] = [-1.0f32; 5]
+    assert native_rsx_occ_project_aabb_ndc(
+        short_aabb,
+        ortho,
+        100u32,
+        80u32,
+        mut out,
+    ) == -1i32
+
+    let short_mvp: [f32; 15] = [0.0f32; 15]
+    assert native_rsx_occ_project_aabb_ndc(
+        aabb,
+        short_mvp,
+        100u32,
+        80u32,
+        mut out,
+    ) == -1i32
+
+    let short_out: [f32; 4] = [7.0f32; 4]
+    assert native_rsx_occ_project_aabb_ndc(
+        aabb,
+        ortho,
+        100u32,
+        80u32,
+        mut short_out,
+    ) == -1i32
+
+    // Zero dimensions.
+    assert native_rsx_occ_project_aabb_ndc(
+        aabb,
+        ortho,
+        0u32,
+        80u32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_occ_project_aabb_ndc(
+        aabb,
+        ortho,
+        100u32,
+        0u32,
+        mut out,
+    ) == -1i32
+
+    // NaN / infinite AABB entries.
+    let nan_aabb: [f32; 6] = [
+        -1.0f32, -1.0f32, 0.2f32,
+        std.f32.NAN, 1.0f32, 0.8f32,
+    ]
+    assert native_rsx_occ_project_aabb_ndc(
+        nan_aabb,
+        ortho,
+        100u32,
+        80u32,
+        mut out,
+    ) == -1i32
+
+    let inf_aabb: [f32; 6] = [
+        std.f32.INFINITY, -1.0f32, 0.2f32,
+        1.0f32, 1.0f32, 0.8f32,
+    ]
+    assert native_rsx_occ_project_aabb_ndc(
+        inf_aabb,
+        ortho,
+        100u32,
+        80u32,
+        mut out,
+    ) == -1i32
+
+    // NaN MVP entry.
+    let nan_mvp: [f32; 16] = [
+        0.5f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.5f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, std.f32.NAN,
+    ]
+    assert native_rsx_occ_project_aabb_ndc(
+        aabb,
+        nan_mvp,
+        100u32,
+        80u32,
+        mut out,
+    ) == -1i32
+
+    // All rejected calls left out_rect_z untouched.
+    let i: u64 = 0u64
+    while i < 5u64 {
+        assert out[i] == 7.0f32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        assert short_out[i] == 7.0f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: batch screen-space rect occlusion testing
+// ----------------------------------------------------------------------------
+
+test "cull_occlusion_test_rects_batch visible, occluded and peeking pixels" {
+    let depth: [f32; 256] = [0.0f32; 256]
+    assert native_rsx_occ_clear_depth_f32x4(
+        mut depth,
+        16u32,
+        16u32,
+        1.0f32,
+    ) == 256i32
+    // Occluder covers [4..12) x [4..12) at depth 0.5.
+    assert native_rsx_occ_raster_rect_min_z(
+        mut depth,
+        16u32,
+        16u32,
+        4,
+        4,
+        12,
+        12,
+        0.5f32,
+    ) == 64i32
+
+    // 11 candidates:
+    //  0 occluded behind occluder (0.5 < 0.8)
+    //  1 in front (0.5 >= 0.4)
+    //  2 exact depth boundary (0.5 >= 0.5)
+    //  3 peeks one pixel outside occluder at x = 12 (depth 1.0)
+    //  4 partial overlap with outside pixels (depth 1.0)
+    //  5 fully outside occluder on cleared background (depth 1.0)
+    //  6 empty rect -> 0
+    //  7 fully clipped off-screen -> 0
+    //  8 fractional rect conservatively inside occluder -> 0
+    //  9 fractional rect conservatively peeks at x = 12 -> 1
+    // 10 exact occluder bounds -> 0
+    let rects: [f32; 55] = [
+        5.0f32, 5.0f32, 11.0f32, 11.0f32, 0.8f32,
+        5.0f32, 5.0f32, 11.0f32, 11.0f32, 0.4f32,
+        5.0f32, 5.0f32, 11.0f32, 11.0f32, 0.5f32,
+        5.0f32, 5.0f32, 13.0f32, 11.0f32, 0.8f32,
+        0.0f32, 0.0f32, 6.0f32, 6.0f32, 0.8f32,
+        0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.8f32,
+        3.0f32, 3.0f32, 3.0f32, 5.0f32, 0.1f32,
+        -5.0f32, -5.0f32, -1.0f32, -1.0f32, 0.1f32,
+        5.2f32, 5.2f32, 10.8f32, 10.8f32, 0.8f32,
+        11.2f32, 5.2f32, 12.2f32, 10.8f32, 0.8f32,
+        4.0f32, 4.0f32, 12.0f32, 12.0f32, 0.8f32,
+    ]
+    let out: [u8; 14] = [0xAAu8; 14]
+    assert native_rsx_occ_test_rects_batch(
+        depth,
+        16u32,
+        16u32,
+        rects,
+        11u32,
+        mut out,
+    ) == 6i32
+
+    let expected: [u8; 11] = [
+        0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8,
+    ]
+    let i: u64 = 0u64
+    while i < 11u64 {
+        assert out[i] == expected[i]
+        i += 1u64
+    }
+    while i < 14u64 {
+        assert out[i] == 0xAAu8
+        i += 1u64
+    }
+
+    // A NaN depth sample inside an otherwise occluding region is treated
+    // conservatively as visible.
+    let nan_depth: [f32; 16] = [
+        0.2f32, 0.2f32, 0.2f32, 0.2f32,
+        0.2f32, std.f32.NAN, 0.2f32, 0.2f32,
+        0.2f32, 0.2f32, 0.2f32, 0.2f32,
+        0.2f32, 0.2f32, 0.2f32, 0.2f32,
+    ]
+    let nan_rect: [f32; 5] = [
+        0.0f32, 0.0f32, 4.0f32, 4.0f32, 0.8f32,
+    ]
+    let nan_out: [u8; 1] = [0xAAu8; 1]
+    assert native_rsx_occ_test_rects_batch(
+        nan_depth,
+        4u32,
+        4u32,
+        nan_rect,
+        1u32,
+        mut nan_out,
+    ) == 1i32
+    assert nan_out[0] == 1u8
+}
+
+test "cull_occlusion_test_rects_batch OOB and NaN rejection" {
+    let depth: [f32; 256] = [1.0f32; 256]
+    let rects: [f32; 10] = [
+        0.0f32, 0.0f32, 4.0f32, 4.0f32, 0.5f32,
+        4.0f32, 4.0f32, 8.0f32, 8.0f32, 0.5f32,
+    ]
+    let out: [u8; 4] = [0x5Au8; 4]
+
+    // Short depth buffer for 16x16 (255 floats supplied).
+    let short_depth: [f32; 255] = [1.0f32; 255]
+    assert native_rsx_occ_test_rects_batch(
+        short_depth,
+        16u32,
+        16u32,
+        rects,
+        1u32,
+        mut out,
+    ) == -1i32
+
+    // Zero dimensions.
+    assert native_rsx_occ_test_rects_batch(
+        depth,
+        0u32,
+        16u32,
+        rects,
+        1u32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_occ_test_rects_batch(
+        depth,
+        16u32,
+        0u32,
+        rects,
+        1u32,
+        mut out,
+    ) == -1i32
+
+    // Huge dimensions overflow the depth-buffer capacity / i32 range.
+    assert native_rsx_occ_test_rects_batch(
+        depth,
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+        rects,
+        1u32,
+        mut out,
+    ) == -1i32
+
+    // rects5 too short for 2 objects (needs 10, has 9).
+    let short_rects: [f32; 9] = [0.0f32; 9]
+    assert native_rsx_occ_test_rects_batch(
+        depth,
+        16u32,
+        16u32,
+        short_rects,
+        2u32,
+        mut out,
+    ) == -1i32
+
+    // out_vis too short for 5 objects (has 4).
+    assert native_rsx_occ_test_rects_batch(
+        depth,
+        16u32,
+        16u32,
+        rects,
+        5u32,
+        mut out,
+    ) == -1i32
+
+    // Count beyond i32 return range.
+    assert native_rsx_occ_test_rects_batch(
+        depth,
+        16u32,
+        16u32,
+        rects,
+        0x80000000u32,
+        mut out,
+    ) == -1i32
+
+    // NaN obj_min_z, NaN coordinate, and infinite coordinate rejected.
+    let nan_z: [f32; 5] = [0.0f32, 0.0f32, 4.0f32, 4.0f32, std.f32.NAN]
+    assert native_rsx_occ_test_rects_batch(
+        depth,
+        16u32,
+        16u32,
+        nan_z,
+        1u32,
+        mut out,
+    ) == -1i32
+
+    let nan_x: [f32; 5] = [std.f32.NAN, 0.0f32, 4.0f32, 4.0f32, 0.5f32]
+    assert native_rsx_occ_test_rects_batch(
+        depth,
+        16u32,
+        16u32,
+        nan_x,
+        1u32,
+        mut out,
+    ) == -1i32
+
+    let inf_y: [f32; 5] = [0.0f32, std.f32.INFINITY, 4.0f32, 4.0f32, 0.5f32]
+    assert native_rsx_occ_test_rects_batch(
+        depth,
+        16u32,
+        16u32,
+        inf_y,
+        1u32,
+        mut out,
+    ) == -1i32
+
+    // A NaN in the second rect rejects the whole batch without writing the
+    // first candidate's result.
+    let batch_nan: [f32; 10] = [
+        0.0f32, 0.0f32, 4.0f32, 4.0f32, 0.5f32,
+        4.0f32, 4.0f32, 8.0f32, 8.0f32, std.f32.NAN,
+    ]
+    assert native_rsx_occ_test_rects_batch(
+        depth,
+        16u32,
+        16u32,
+        batch_nan,
+        2u32,
+        mut out,
+    ) == -1i32
+
+    // No rejected call touched out_vis.
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert out[i] == 0x5Au8
+        i += 1u64
+    }
+
+    // Empty batch succeeds without writing.
+    let empty_rects: [f32; 1] = [0.0f32; 1]
+    assert native_rsx_occ_test_rects_batch(
+        depth,
+        16u32,
+        16u32,
+        empty_rects,
+        0u32,
+        mut out,
+    ) == 0i32
+    i = 0u64
+    while i < 4u64 {
+        assert out[i] == 0x5Au8
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "cull_occlusion_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let depth: [f32; 16] = [0.0f32; 16]
+    assert occ_t_zero_alloc_clear(mut depth, 4u32, 4u32, 1.0f32) == 16i32
+    assert depth[0] == 1.0f32
+    assert depth[15] == 1.0f32
+
+    assert occ_t_zero_alloc_raster(
+        mut depth,
+        4u32,
+        4u32,
+        1,
+        1,
+        3,
+        3,
+        0.5f32,
+    ) == 4i32
+    assert depth[1u64 * 4u64 + 1u64] == 0.5f32
+    assert depth[0] == 1.0f32
+
+    let ortho: [f32; 16] = [
+        0.5f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.5f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let aabb: [f32; 6] = [
+        -1.0f32, -1.0f32, 0.2f32,
+        1.0f32, 1.0f32, 0.8f32,
+    ]
+    let rect_z: [f32; 5] = [-1.0f32; 5]
+    assert occ_t_zero_alloc_project(
+        aabb,
+        ortho,
+        4u32,
+        4u32,
+        mut rect_z,
+    ) == 1i32
+    assert rect_z[0] == 1.0f32
+    assert rect_z[1] == 1.0f32
+    assert rect_z[2] == 3.0f32
+    assert rect_z[3] == 3.0f32
+    assert occ_t_approx(rect_z[4], 0.2f32, 1e-6f32)
+
+    let rects: [f32; 5] = [1.0f32, 1.0f32, 3.0f32, 3.0f32, 0.8f32]
+    let vis: [u8; 1] = [0xAAu8; 1]
+    assert occ_t_zero_alloc_batch(
+        depth,
+        4u32,
+        4u32,
+        rects,
+        1u32,
+        mut vis,
+    ) == 0i32
+    assert vis[0] == 0u8
+}

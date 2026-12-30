@@ -1,0 +1,467 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX software Hi-Z occlusion buffer rasterizer & batch screen-space
+// AABB occlusion tester kernels
+//
+// 100% hardware-agnostic (portable `std.simd.f32x4` / `std.f32` only, no
+// architecture- or vendor-specific intrinsics) and zero-allocation:
+//   1. Clear a [0.0, 1.0] f32 depth buffer with a portable f32x4 fill
+//   2. Conservatively stamp an occluder screen rect with a min-depth blend
+//   3. Project a world-space AABB through a column-major MVP to a pixel rect
+//   4. Batch screen-space rect occlusion test against the depth buffer
+//
+// Depth convention is standard [0.0, 1.0] (0.0 = near, 1.0 = far, cleared to
+// 1.0).  A candidate object at `min_z` is occluded only when EVERY covered
+// pixel in the depth buffer has `buf_z < min_z`; if any covered pixel has
+// `buf_z >= min_z` the object is visible (conservative early-out).
+//
+// All slice bounds and scalar parameters are validated before any output is
+// written.  Invalid calls return -1 and leave outputs untouched.  A NaN depth
+// sample is treated conservatively as visible by the occlusion test, and NaN
+// scalar/rect inputs are rejected.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Kernel 1: portable f32x4 depth-buffer clear.
+//
+// Fills `width * height` floats with `clear_z`: four unrolled f32x4 stores
+// per iteration, then single f32x4 stores, then a scalar tail.
+//
+// Returns `width * height`, or -1 on zero dimensions, NaN `clear_z`,
+// i32 return overflow, or insufficient buffer capacity (nothing is written
+// on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_occ_clear_depth_f32x4(
+    mut depth_buf: [f32],
+    width: u32,
+    height: u32,
+    clear_z: f32,
+) -> i32 {
+    if width == 0u32 || height == 0u32 {
+        return -1i32
+    }
+    if std.f32.is_nan(clear_z) {
+        return -1i32
+    }
+    let total = width.to_u64() * height.to_u64()
+    if total > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if depth_buf.len() < total {
+        return -1i32
+    }
+
+    let fill = std.simd.f32x4.splat(clear_z)
+    let i: u64 = 0u64
+    while i + 16u64 <= total {
+        std.simd.f32x4.store_slice(fill, mut depth_buf, i)
+        std.simd.f32x4.store_slice(fill, mut depth_buf, i + 4u64)
+        std.simd.f32x4.store_slice(fill, mut depth_buf, i + 8u64)
+        std.simd.f32x4.store_slice(fill, mut depth_buf, i + 12u64)
+        i += 16u64
+    }
+    while i + 4u64 <= total {
+        std.simd.f32x4.store_slice(fill, mut depth_buf, i)
+        i += 4u64
+    }
+    while i < total {
+        depth_buf[i] = clear_z
+        i += 1u64
+    }
+    total.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: conservative occluder screen-rect min-z stamp.
+//
+// Clips the half-open rectangle [x0..x1) x [y0..y1) to the depth buffer
+// [0..width) x [0..height) and blends each covered pixel with
+//     depth_buf[p] = min(depth_buf[p], occluder_max_z)
+// preserving any nearer (smaller) existing depth.  NaN existing depth samples
+// are preserved (never overwritten), so conservative visibility is retained.
+//
+// Returns the number of pixels whose stored depth was actually lowered
+// (>= 0; 0 when fully clipped or empty), or -1 on zero dimensions, NaN
+// `occluder_max_z`, i32 overflow, or insufficient buffer capacity (nothing
+// is written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_occ_raster_rect_min_z(
+    mut depth_buf: [f32],
+    width: u32,
+    height: u32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    occluder_max_z: f32,
+) -> i32 {
+    if width == 0u32 || height == 0u32 {
+        return -1i32
+    }
+    if std.f32.is_nan(occluder_max_z) {
+        return -1i32
+    }
+    let total = width.to_u64() * height.to_u64()
+    if total > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if depth_buf.len() < total {
+        return -1i32
+    }
+
+    let rx0 = x0.to_i64()
+    let ry0 = y0.to_i64()
+    let rx1 = x1.to_i64()
+    let ry1 = y1.to_i64()
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return 0i32
+    }
+
+    let w_i64 = width.to_i64()
+    let h_i64 = height.to_i64()
+    let cx0 = if rx0 < 0i64 {
+        0i64
+    } else if rx0 > w_i64 {
+        w_i64
+    } else {
+        rx0
+    }
+    let cx1 = if rx1 < 0i64 {
+        0i64
+    } else if rx1 > w_i64 {
+        w_i64
+    } else {
+        rx1
+    }
+    let cy0 = if ry0 < 0i64 {
+        0i64
+    } else if ry0 > h_i64 {
+        h_i64
+    } else {
+        ry0
+    }
+    let cy1 = if ry1 < 0i64 {
+        0i64
+    } else if ry1 > h_i64 {
+        h_i64
+    } else {
+        ry1
+    }
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return 0i32
+    }
+
+    let w = width.to_u64()
+    let ux0 = cx0.to_u64()
+    let ux1 = cx1.to_u64()
+    let uy0 = cy0.to_u64()
+    let uy1 = cy1.to_u64()
+    let updated: u64 = 0u64
+    let y: u64 = uy0
+    while y < uy1 {
+        let row = y * w
+        let x: u64 = ux0
+        while x < ux1 {
+            let p = row + x
+            let old = depth_buf[p]
+            if occluder_max_z < old {
+                depth_buf[p] = occluder_max_z
+                updated += 1u64
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    updated.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: world-space AABB -> screen-space pixel rect + min NDC z.
+//
+// `aabb6` is [minx, miny, minz, maxx, maxy, maxz]; `mvp16` is a column-major
+// 4x4 matrix (element (row r, col c) at index c * 4 + r), so for a corner
+// (x, y, z):
+//   clip_x = m[0]*x + m[4]*y + m[8]*z  + m[12]
+//   clip_y = m[1]*x + m[5]*y + m[9]*z  + m[13]
+//   clip_z = m[2]*x + m[6]*y + m[10]*z + m[14]
+//   clip_w = m[3]*x + m[7]*y + m[11]*z + m[15]
+//
+// All eight AABB corners are projected.  If any corner has clip_w <= 1e-5
+// (crosses or lies behind the near plane), the object is conservatively
+// marked always-visible: out_rect_z[0..5] = [0, 0, width, height, 0.0] and
+// the function returns 2.
+//
+// Otherwise NDC bounds are mapped from [-1, 1] to pixel space, expanded
+// conservatively (floor min, ceil max), and clamped to [0..width] x
+// [0..height].  out_rect_z[0..5] = [px0, py0, px1, py1, min_ndc_z].
+// Returns 1 on normal projection, 0 if completely outside the frustum
+// (empty clamped rect or NDC z entirely outside [0, 1]), 2 on near-plane
+// clipping, or -1 on invalid/OOB inputs (output untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_occ_project_aabb_ndc(
+    aabb6: [f32],
+    mvp16: [f32],
+    width: u32,
+    height: u32,
+    mut out_rect_z: [f32],
+) -> i32 {
+    if aabb6.len() < 6u64 || mvp16.len() < 16u64 || out_rect_z.len() < 5u64 {
+        return -1i32
+    }
+    if width == 0u32 || height == 0u32 {
+        return -1i32
+    }
+
+    let k: u64 = 0u64
+    while k < 6u64 {
+        if !std.f32.is_finite(aabb6[k]) {
+            return -1i32
+        }
+        k += 1u64
+    }
+    k = 0u64
+    while k < 16u64 {
+        if !std.f32.is_finite(mvp16[k]) {
+            return -1i32
+        }
+        k += 1u64
+    }
+
+    let min_wx = aabb6[0]
+    let min_wy = aabb6[1]
+    let min_wz = aabb6[2]
+    let max_wx = aabb6[3]
+    let max_wy = aabb6[4]
+    let max_wz = aabb6[5]
+
+    let min_nx = std.f32.MAX
+    let max_nx = std.f32.MIN
+    let min_ny = std.f32.MAX
+    let max_ny = std.f32.MIN
+    let min_nz = std.f32.MAX
+    let max_nz = std.f32.MIN
+
+    let c: u64 = 0u64
+    while c < 8u64 {
+        let wx = if (c & 1u64) != 0u64 { max_wx } else { min_wx }
+        let wy = if (c & 2u64) != 0u64 { max_wy } else { min_wy }
+        let wz = if (c & 4u64) != 0u64 { max_wz } else { min_wz }
+
+        let clip_x =
+            ((mvp16[0] * wx + mvp16[4] * wy) + mvp16[8] * wz) + mvp16[12]
+        let clip_y =
+            ((mvp16[1] * wx + mvp16[5] * wy) + mvp16[9] * wz) + mvp16[13]
+        let clip_z =
+            ((mvp16[2] * wx + mvp16[6] * wy) + mvp16[10] * wz) + mvp16[14]
+        let clip_w =
+            ((mvp16[3] * wx + mvp16[7] * wy) + mvp16[11] * wz) + mvp16[15]
+
+        if !(clip_w > 1e-5f32) {
+            out_rect_z[0] = 0.0f32
+            out_rect_z[1] = 0.0f32
+            out_rect_z[2] = width.to_f32()
+            out_rect_z[3] = height.to_f32()
+            out_rect_z[4] = 0.0f32
+            return 2i32
+        }
+
+        let ndc_x = clip_x / clip_w
+        let ndc_y = clip_y / clip_w
+        let ndc_z = clip_z / clip_w
+        if !std.f32.is_finite(ndc_x) || !std.f32.is_finite(ndc_y) ||
+            !std.f32.is_finite(ndc_z) {
+            return -1i32
+        }
+        if ndc_x < min_nx { min_nx = ndc_x }
+        if ndc_x > max_nx { max_nx = ndc_x }
+        if ndc_y < min_ny { min_ny = ndc_y }
+        if ndc_y > max_ny { max_ny = ndc_y }
+        if ndc_z < min_nz { min_nz = ndc_z }
+        if ndc_z > max_nz { max_nz = ndc_z }
+        c += 1u64
+    }
+
+    let outside = (max_nx < -1.0f32) || (min_nx > 1.0f32) ||
+        (max_ny < -1.0f32) || (min_ny > 1.0f32) ||
+        (max_nz < 0.0f32) || (min_nz > 1.0f32)
+
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+    let cl_min_x = std.f32.clamp(min_nx, -1.0f32, 1.0f32)
+    let cl_max_x = std.f32.clamp(max_nx, -1.0f32, 1.0f32)
+    let cl_min_y = std.f32.clamp(min_ny, -1.0f32, 1.0f32)
+    let cl_max_y = std.f32.clamp(max_ny, -1.0f32, 1.0f32)
+
+    let fx0 = std.f32.floor((cl_min_x * 0.5f32 + 0.5f32) * wf)
+    let fx1 = std.f32.ceil((cl_max_x * 0.5f32 + 0.5f32) * wf)
+    let fy0 = std.f32.floor((cl_min_y * 0.5f32 + 0.5f32) * hf)
+    let fy1 = std.f32.ceil((cl_max_y * 0.5f32 + 0.5f32) * hf)
+    let px0 = std.f32.clamp(fx0, 0.0f32, wf)
+    let px1 = std.f32.clamp(fx1, 0.0f32, wf)
+    let py0 = std.f32.clamp(fy0, 0.0f32, hf)
+    let py1 = std.f32.clamp(fy1, 0.0f32, hf)
+
+    out_rect_z[0] = px0
+    out_rect_z[1] = py0
+    out_rect_z[2] = px1
+    out_rect_z[3] = py1
+    out_rect_z[4] = min_nz
+
+    if outside || px1 <= px0 || py1 <= py0 {
+        return 0i32
+    }
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Shared scalar screen-rect visibility scan for kernel 4.
+//
+// A rect is visible as soon as any covered pixel satisfies
+//     !(depth_buf[p] < obj_min_z)
+// (equivalent to depth_buf[p] >= obj_min_z for ordered values, and treats a
+// NaN depth sample conservatively as visible).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn occ_scan_rect_visible(
+    depth_buf: [f32],
+    w: u64,
+    ix0: u64,
+    iy0: u64,
+    ix1: u64,
+    iy1: u64,
+    obj_min_z: f32,
+) -> bool {
+    let y: u64 = iy0
+    while y < iy1 {
+        let row = y * w
+        let x: u64 = ix0
+        while x < ix1 {
+            if !(depth_buf[row + x] < obj_min_z) {
+                return true
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    false
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: batch screen-space rect occlusion test.
+//
+// `rects5` holds `5 * count` floats `[px0, py0, px1, py1, obj_min_z]` per
+// candidate object.  Each rect is expanded conservatively to integer pixels
+// (floor min, ceil max), clamped to [0..width] x [0..height].  An empty or
+// fully clipped rect yields `out_vis[i] = 0` (never occludes).  Otherwise the
+// covered pixels are scanned and `out_vis[i] = 1` as soon as any pixel has
+// `depth_buf[p] >= obj_min_z` (early-out); if every covered pixel is nearer
+// (`< obj_min_z`) the object is occluded and `out_vis[i] = 0`.
+//
+// Returns the total visible count (`>= 0`), or -1 on invalid/OOB inputs
+// (including zero dimensions, non-finite rect values, insufficient slices,
+// or i32 count overflow).  `out_vis` is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_occ_test_rects_batch(
+    depth_buf: [f32],
+    width: u32,
+    height: u32,
+    rects5: [f32],
+    count: u32,
+    mut out_vis: [u8],
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if width == 0u32 || height == 0u32 {
+        return -1i32
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let total = w * h
+    if total > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if depth_buf.len() < total {
+        return -1i32
+    }
+    let rect_floats = n * 5u64
+    if rects5.len() < rect_floats || out_vis.len() < n {
+        return -1i32
+    }
+
+    // Validate every candidate rect upfront so invalid input never leaves a
+    // partially modified out_vis slice.
+    let k: u64 = 0u64
+    while k < rect_floats {
+        if !std.f32.is_finite(rects5[k]) {
+            return -1i32
+        }
+        k += 1u64
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+    let visible_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 5u64
+        let fx0 = std.f32.floor(rects5[base])
+        let fy0 = std.f32.floor(rects5[base + 1u64])
+        let fx1 = std.f32.ceil(rects5[base + 2u64])
+        let fy1 = std.f32.ceil(rects5[base + 3u64])
+        let obj_min_z = rects5[base + 4u64]
+
+        let cx0 = std.f32.clamp(fx0, 0.0f32, wf)
+        let cy0 = std.f32.clamp(fy0, 0.0f32, hf)
+        let cx1 = std.f32.clamp(fx1, 0.0f32, wf)
+        let cy1 = std.f32.clamp(fy1, 0.0f32, hf)
+
+        let vis: u8 = 0u8
+        if cx1 > cx0 && cy1 > cy0 {
+            let rx0 = cx0.to_u64()
+            let ry0 = cy0.to_u64()
+            let rx1 = cx1.to_u64()
+            let ry1 = cy1.to_u64()
+            let ix0 = if rx0 > w { w } else { rx0 }
+            let iy0 = if ry0 > h { h } else { ry0 }
+            let ix1 = if rx1 > w { w } else { rx1 }
+            let iy1 = if ry1 > h { h } else { ry1 }
+            if ix1 > ix0 && iy1 > iy0 &&
+                occ_scan_rect_visible(
+                    depth_buf,
+                    w,
+                    ix0,
+                    iy0,
+                    ix1,
+                    iy1,
+                    obj_min_z,
+                ) {
+                vis = 1u8
+            }
+        }
+        out_vis[i] = vis
+        if vis != 0u8 {
+            visible_count += 1u64
+        }
+        i += 1u64
+    }
+    visible_count.to_i32()
+}

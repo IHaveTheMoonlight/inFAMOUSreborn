@@ -194,6 +194,12 @@ int blood_hybrid_spu_e3d90_walk_all(u8* ls, size_t ls_len, const u8* vm, size_t 
 int blood_hybrid_rsx_vcb_mark_dirty_range(u32* hist_masks, size_t masks_len, u32 hist_count, u32 rlo, u32 rhi);
 int blood_hybrid_rsx_vcb_diff_and_copy_masked(const u8* src, size_t src_len, u8* dst, size_t dst_len, const u32 dirty_mask16[16], const u32 used_mask16[16], u32* out_changed);
 int blood_hybrid_rsx_vcb_copy_used_consts(const u8* src, size_t src_len, u8* dst, size_t dst_len, const u32 used_mask16[16], u32* out_copied);
+int blood_hybrid_rsx_gcm_bswap_u32_batch(const u8* src_be, size_t src_len, u32* dst_le, size_t dst_len, u64 count);
+int blood_hybrid_rsx_gcm_upload_transform_consts_be(const u8* src_be, size_t src_len, u32 start_slot, u32 word_count, float* dst_f32, size_t dst_len, u32* out_slots);
+int blood_hybrid_rsx_gcm_prescan_packets(const u8* fifo_be, size_t fifo_len, u32 start_off, u32 end_off, u32* out_cmds, size_t out_len, u32 max_cmds, u32* out_count);
+int blood_hybrid_ppu_scene_bucket_drain(u8* vm, size_t vm_len, u32 buckets_ea, u32 bucket_count, u32* out_ptrs, size_t out_len, u32 max_out, u32* out_drained);
+int blood_hybrid_ppu_scene_intrusive_unlink_walk(u8* vm, size_t vm_len, u32 list_head_ea, u32 next_off, u32 prev_off, u32* out_nodes, size_t out_len, u32 max_nodes, u32* out_count);
+int blood_hybrid_ppu_scene_sphere_dist_batch(const u8* vm, size_t vm_len, float ref_x, float ref_y, float ref_z, float max_dist_sq, const u32* obj_ptrs, size_t ptrs_len, u32 pos_off, u32 count, u8* out_pass_mask, size_t mask_len, u32* out_passed);
 
 /* Record a fallback when a Blood-decompiled shader fails D3DCompile. */
 void blood_hybrid_note_fallback(blood_module_id mod, const char* reason);

@@ -2044,6 +2044,78 @@ pub fn blood_rsx_vcb_copy_used_consts(
     ps3_rsx_backend.native_vcb_copy_used_consts(src, mut dst, used_mask16)
 }
 
+@export("blood_rsx_gcm_bswap_u32_batch")
+@overflow(wrap)
+pub fn blood_rsx_gcm_bswap_u32_batch(src_be: [u8], mut dst_le: [u32], count: u64) -> i32 {
+    ps3_rsx_backend.native_gcm_bswap_u32_batch(src_be, mut dst_le, count)
+}
+
+@export("blood_rsx_gcm_upload_transform_consts_be")
+@overflow(wrap)
+pub fn blood_rsx_gcm_upload_transform_consts_be(
+    src_be: [u8],
+    start_slot: u32,
+    word_count: u32,
+    mut dst_f32: [f32],
+) -> u32 {
+    ps3_rsx_backend.native_gcm_upload_transform_consts_be(src_be, start_slot, word_count, mut dst_f32)
+}
+
+@export("blood_rsx_gcm_prescan_packets")
+@overflow(wrap)
+pub fn blood_rsx_gcm_prescan_packets(
+    fifo_be: [u8],
+    start_off: u32,
+    end_off: u32,
+    mut out_cmds: [u32],
+    max_cmds: u32,
+) -> u32 {
+    ps3_rsx_backend.native_gcm_prescan_packets(fifo_be, start_off, end_off, mut out_cmds, max_cmds)
+}
+
+@export("blood_ppu_scene_bucket_drain")
+@overflow(wrap)
+pub fn blood_ppu_scene_bucket_drain(
+    mut vm: [u8],
+    buckets_ea: u32,
+    bucket_count: u32,
+    mut out_ptrs: [u32],
+    max_out: u32,
+) -> u32 {
+    infamous_recompiled.native_scene_bucket_drain_0020a930(mut vm, buckets_ea, bucket_count, mut out_ptrs, max_out)
+}
+
+@export("blood_ppu_scene_intrusive_unlink_walk")
+@overflow(wrap)
+pub fn blood_ppu_scene_intrusive_unlink_walk(
+    mut vm: [u8],
+    list_head_ea: u32,
+    next_off: u32,
+    prev_off: u32,
+    mut out_nodes: [u32],
+    max_nodes: u32,
+) -> u32 {
+    infamous_recompiled.native_scene_intrusive_unlink_walk(mut vm, list_head_ea, next_off, prev_off, mut out_nodes, max_nodes)
+}
+
+@export("blood_ppu_scene_sphere_dist_batch")
+@overflow(wrap)
+pub fn blood_ppu_scene_sphere_dist_batch(
+    vm: [u8],
+    ref_x: f32,
+    ref_y: f32,
+    ref_z: f32,
+    max_dist_sq: f32,
+    obj_ptrs: [u32],
+    pos_off: u32,
+    count: u32,
+    mut out_pass_mask: [u8],
+) -> u32 {
+    infamous_recompiled.native_scene_sphere_dist_batch_f32x4(
+        vm, ref_x, ref_y, ref_z, max_dist_sq, obj_ptrs, pos_off, count, mut out_pass_mask,
+    )
+}
+
 test "native blood cdylib v6 exports cover 18/18 modules incl rsx_renderer and ppu_spu_cpu" {
     assert blood_bridge_version() == 6u32
     assert blood_bridge_module_count() == 18u32

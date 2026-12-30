@@ -22,12 +22,22 @@
 #include <windows.h>
 #endif
 
+/* Alignment keeps the read-only snapshot and the cross-thread a010/proof
+ * flags off shared cache lines with unrelated globals. */
+#if defined(_MSC_VER)
+#define YZ_CFG_ALIGN __declspec(align(64))
+#elif defined(__GNUC__) || defined(__clang__)
+#define YZ_CFG_ALIGN __attribute__((aligned(64)))
+#else
+#define YZ_CFG_ALIGN
+#endif
+
 /* All-zero: every optional behaviour and repair disabled. */
-const yz_runtime_config g_yz_runtime_config;
+YZ_CFG_ALIGN const yz_runtime_config g_yz_runtime_config = {0};
 
 #ifdef _WIN32
-volatile LONG               g_yz_a010_reference_camera_active = 0;
-volatile LONG               g_yz_a010_root_active             = 0;
-volatile LONG               g_yz_movement_proof_phase         = 0;
-volatile unsigned long long g_yz_auto_start_tick              = 0;
+YZ_CFG_ALIGN volatile LONG               g_yz_a010_reference_camera_active = 0;
+YZ_CFG_ALIGN volatile LONG               g_yz_a010_root_active             = 0;
+YZ_CFG_ALIGN volatile LONG               g_yz_movement_proof_phase         = 0;
+YZ_CFG_ALIGN volatile unsigned long long g_yz_auto_start_tick              = 0;
 #endif

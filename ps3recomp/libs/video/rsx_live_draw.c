@@ -22,6 +22,7 @@
 #include "rsx_live_draw.h"
 #include "ps3emu/yz_runtime_config.h"
 #include "ps3emu/yz_frontier_trace.h"
+#include "rsx_primitives.h"
 
 #if !defined(_WIN32)
 
@@ -84,6 +85,7 @@ static volatile long g_ld_ps1_vram_ready = 0;
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "rsx_getenv_cache.h"   /* cached getenv() for per-draw/per-method paths */
 
 #if defined(YZ_PERF_CLEAN)
 #define LD_DIAG_ENABLED(name) 0
@@ -111,6 +113,17 @@ static volatile long g_ld_ps1_vram_ready = 0;
 #define LD_UNLIKELY(x) (x)
 #endif
 
+#if defined(_MSC_VER)
+#define LD_ALWAYS_INLINE __forceinline
+#define LD_NOINLINE      __declspec(noinline)
+#elif defined(__clang__) || defined(__GNUC__)
+#define LD_ALWAYS_INLINE __attribute__((always_inline)) inline
+#define LD_NOINLINE      __attribute__((noinline))
+#else
+#define LD_ALWAYS_INLINE inline
+#define LD_NOINLINE
+#endif
+
 static inline u16 ld_bswap16(u16 v)
 {
 #if defined(_MSC_VER)
@@ -131,6 +144,36 @@ static inline u32 ld_bswap32(u32 v)
 #else
     return ((v & 0x000000FFu) << 24) | ((v & 0x0000FF00u) << 8) |
            ((v & 0x00FF0000u) >> 8)  | ((v & 0xFF000000u) >> 24);
+#endif
+}
+
+/* Guest data is big-endian. On little-endian hosts a pair of byte loads plus
+ * one bswap is shorter than four shifts/ors and avoids alignment assumptions
+ * via memcpy; big-endian hosts retain the portable byte assembly. */
+static LD_ALWAYS_INLINE u32 ld_read_be16(const u8* p)
+{
+#if defined(_MSC_VER) || \
+    (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+     __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    u16 v;
+    memcpy(&v, p, sizeof v);
+    return (u32)ld_bswap16(v);
+#else
+    return ((u32)p[0] << 8) | (u32)p[1];
+#endif
+}
+
+static LD_ALWAYS_INLINE u32 ld_read_be32(const u8* p)
+{
+#if defined(_MSC_VER) || \
+    (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+     __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    u32 v;
+    memcpy(&v, p, sizeof v);
+    return ld_bswap32(v);
+#else
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) |
+           ((u32)p[2] << 8)  | (u32)p[3];
 #endif
 }
 
@@ -520,17 +563,17 @@ static ld_state g;
 #define LD_VERTEX_MASK_SIGNATURE    (1u << 1)
 #define LD_VERTEX_COMPACT_PAYLOAD   (1u << 2)
 
-static int ld_vertex_hoist_fetch(void)
+static LD_ALWAYS_INLINE int ld_vertex_hoist_fetch(void)
 {
     return (g.vertex_features & LD_VERTEX_HOIST_FETCH) != 0;
 }
 
-static int ld_vertex_mask_signature(void)
+static LD_ALWAYS_INLINE int ld_vertex_mask_signature(void)
 {
     return (g.vertex_features & LD_VERTEX_MASK_SIGNATURE) != 0;
 }
 
-static int ld_vertex_compact_payload(void)
+static LD_ALWAYS_INLINE int ld_vertex_compact_payload(void)
 {
     return (g.vertex_features & LD_VERTEX_COMPACT_PAYLOAD) != 0;
 }
@@ -545,7 +588,7 @@ static const char* ld_vertex_mode_name(void)
     }
 }
 
-static int ld_fp_constants_buffered(void)
+static LD_ALWAYS_INLINE int ld_fp_constants_buffered(void)
 {
     return g.fp_constant_mode == 'B';
 }
@@ -1421,6 +1464,16 @@ int rsx_live_draw_enabled(void)
 #define M_SCISSOR_HORIZONTAL  0x08C0
 #define M_SCISSOR_VERTICAL    0x08C4
 #define M_ZSTENCIL_CLEAR      0x1D8C
+/* Raw surface registers needed by the render-state key. Reading these two
+ * directly avoids decoding all nineteen fields of rsx_dsp_surface on every
+ * draw just to obtain the colour format and target count. */
+#define M_RT_FORMAT           0x0208
+#define M_RT_ENABLE           0x0220
+/* Fragment texture unit block: +0x0C control0, enable = bit31. Used to skip
+ * decoding the other seven words of a disabled unit on hot draw paths. */
+#define M_TEX_OFFSET          0x1A00
+#define M_VERTEX_TEXTURE      0x0900
+#define M_TEX_CONTROL0        0x0C
 
 static D3D12_COMPARISON_FUNC gcm_cmp(u32 f)
 {
@@ -1501,7 +1554,7 @@ typedef struct {
     u32 bs_func, bs_fail, bs_zfail, bs_zpass;
 } render_state_t;
 
-static int ld_no_depth_enabled(void)
+static LD_ALWAYS_INLINE int ld_no_depth_enabled(void)
 {
     static int nd = -1;
     if (LD_UNLIKELY(nd < 0)) nd = getenv("LD_NO_DEPTH") ? 1 : 0;
@@ -1510,15 +1563,17 @@ static int ld_no_depth_enabled(void)
 
 static void decode_render_state(render_state_t* rs)
 {
-    memset(rs, 0, sizeof(*rs));
+    /* Every field below is assigned, so the struct can be hashed whole
+     * without a zero-fill first. The colour format/target are the only
+     * surface fields the PSO key needs; decode them straight from the two
+     * registers instead of calling the full 19-field surface getter. */
+    const u32 color_format = rsx_dsp_reg(&g.rsx, M_RT_FORMAT) & 0x1Fu;
     rs->alpha_test_enable = rsx_dsp_reg(&g.rsx, M_ALPHA_TEST_ENABLE) & 1;
     rs->alpha_func = rsx_dsp_reg(&g.rsx, M_ALPHA_FUNC);
     rs->alpha_ref_raw = rsx_dsp_reg(&g.rsx, M_ALPHA_REF);
-    rsx_dsp_surface alpha_surface;
-    rsx_dsp_get_surface(&g.rsx, &alpha_surface);
-    rs->alpha_ref_format = alpha_surface.color_format;
-    rs->rt_fp16 = alpha_surface.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16;
-    rs->rt_count = ld_rt_count(alpha_surface.color_target);
+    rs->alpha_ref_format = color_format;
+    rs->rt_fp16 = color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16;
+    rs->rt_count = ld_rt_count(rsx_dsp_reg(&g.rsx, M_RT_ENABLE));
     rs->blend_enable = rsx_dsp_reg(&g.rsx, M_BLEND_ENABLE) & 1;
     const u32 sf = rsx_dsp_reg(&g.rsx, M_BLEND_SFACTOR);
     const u32 df = rsx_dsp_reg(&g.rsx, M_BLEND_DFACTOR);
@@ -1995,7 +2050,7 @@ static inline u32 morton_index(u32 x, u32 y, u32 lw, u32 lh)
     return lo | (((lw > lh) ? (x >> mn) : (y >> mn)) << (mn * 2u));
 }
 
-static int ld_force_a1_opaque(void)
+static LD_ALWAYS_INLINE int ld_force_a1_opaque(void)
 {
     static int fo = -1;
     if (LD_UNLIKELY(fo < 0)) fo = getenv("LD_FORCE_A1_OPAQUE") ? 1 : 0;
@@ -3088,6 +3143,9 @@ static u32 vertex_texture_mask(void)
 {
     u32 mask = 0;
     for (u32 u = 0; u < RSX_DSP_NUM_VERTEX_TEXTURES; u++) {
+        if (!(rsx_dsp_reg(&g.rsx, M_VERTEX_TEXTURE + u * 0x20u +
+                          M_TEX_CONTROL0) >> 31))
+            continue;
         rsx_dsp_vertex_texture vt;
         rsx_dsp_get_vertex_texture(&g.rsx, u, &vt);
         if (!vt.enabled) continue;
@@ -4740,6 +4798,9 @@ static ID3D12PipelineState* get_pso(
     u32 unnorm_dim[16][2] = {{0}};
     /* Single pass over texture units (fused cube_mask + unnorm_mask). */
     for (u32 unit = 0; unit < RSX_DSP_NUM_TEXTURES; unit++) {
+        if (!(rsx_dsp_reg(&g.rsx, M_TEX_OFFSET + unit * 0x20u +
+                          M_TEX_CONTROL0) >> 31))
+            continue;
         rsx_dsp_texture texture;
         rsx_dsp_get_texture(&g.rsx, unit, &texture);
         if (!texture.enabled) continue;
@@ -5123,19 +5184,33 @@ static void push_vert(const vtx_t* v)
     dc.verts[dc.n_verts++] = *v;
 }
 
-static void push_compact_ref(u32 vertex_id, u32 base_index)
+static int reserve_compact_refs(u64 count)
 {
-    if (dc.n_refs >= dc.cap_refs) {
-        const u32 next_capacity = dc.cap_refs ? dc.cap_refs * 2u : 4096u;
-        rsx_vertex_ref* refs = (rsx_vertex_ref*)realloc(
-            dc.refs, (size_t)next_capacity * sizeof(*refs));
-        if (!refs) {
-            dc.fetch_ok = 0;
-            return;
+    if (count > UINT32_MAX)
+        return 0;
+    const u32 needed = (u32)count;
+    if (needed <= dc.cap_refs)
+        return 1;
+    u32 next_capacity = dc.cap_refs ? dc.cap_refs : 4096u;
+    while (next_capacity < needed) {
+        if (next_capacity > UINT32_MAX / 2u) {
+            next_capacity = needed;
+            break;
         }
-        dc.refs = refs;
-        dc.cap_refs = next_capacity;
+        next_capacity *= 2u;
     }
+    rsx_vertex_ref* refs = (rsx_vertex_ref*)realloc(
+        dc.refs, (size_t)next_capacity * sizeof(*refs));
+    if (!refs)
+        return 0;
+    dc.refs = refs;
+    dc.cap_refs = next_capacity;
+    return 1;
+}
+
+/* Store after the caller has reserved capacity for the whole draw. */
+static LD_ALWAYS_INLINE void append_compact_ref(u32 vertex_id, u32 base_index)
+{
     dc.refs[dc.n_refs].vertex_id = vertex_id;
     dc.refs[dc.n_refs].base_index = base_index;
     dc.n_refs++;
@@ -5181,10 +5256,9 @@ static int reserve_legacy_vertices(u32 count)
     return 1;
 }
 
-static float ld_be_f32(const u8* p)
+static LD_ALWAYS_INLINE float ld_be_f32(const u8* p)
 {
-    const u32 v = ((u32)p[0] << 24) | ((u32)p[1] << 16) |
-                  ((u32)p[2] << 8) | (u32)p[3];
+    const u32 v = ld_read_be32(p);
     float f;
     memcpy(&f, &v, 4);
     return f;
@@ -5192,7 +5266,7 @@ static float ld_be_f32(const u8* p)
 
 static float ld_be_f16(const u8* p)
 {
-    const u16 h = (u16)((p[0] << 8) | p[1]);
+    const u16 h = (u16)ld_read_be16(p);
     const u32 sign = (u32)(h >> 15) << 31;
     const u32 exp = (h >> 10) & 0x1F;
     const u32 man = h & 0x3FF;
@@ -5208,21 +5282,19 @@ static float ld_be_f16(const u8* p)
     return f;
 }
 
-static int fetch_attr(u32 i, u32 base, u32 vertex_id, u32 base_index,
-                      float out[4])
+static int fetch_attr_desc(const rsx_dsp_vertex_attr* a, u32 i,
+                           u32 divider_mask, u32 base, u32 vertex_id,
+                           u32 base_index, float out[4])
 {
-    rsx_dsp_vertex_attr a;
-    rsx_dsp_get_vertex_attr(&g.rsx, i, &a);
-    if (!a.type || !a.size) return 0;
+    if (!a->type || !a->size) return 0;
     out[0] = out[1] = out[2] = 0.0f;
     out[3] = 1.0f;
-    const u32 elem_size = rsx_vertex_attrib_size(a.type, a.size);
-    const u32 stride = a.stride ? a.stride : elem_size;
-    const u32 divider_mask = rsx_dsp_reg(&g.rsx, 0x1FC0);
-    if (a.frequency >= 2)
+    const u32 elem_size = rsx_vertex_attrib_size(a->type, a->size);
+    const u32 stride = a->stride ? a->stride : elem_size;
+    if (a->frequency >= 2)
         g_ld_divider_fetches++;
     const u32 source_element = rsx_vertex_element_index(
-        vertex_id, base_index, a.frequency,
+        vertex_id, base_index, a->frequency,
         (divider_mask >> i) & 1u);
     const u8* p;
     if (dc.inl) {
@@ -5233,11 +5305,11 @@ static int fetch_attr(u32 i, u32 base, u32 vertex_id, u32 base_index,
         p = dc.inl + at;
     } else {
         p = guest_ptr(
-            a.location, base + a.offset + source_element * stride, elem_size);
+            a->location, base + a->offset + source_element * stride, elem_size);
     }
     if (!p) return 0;
-    for (u32 c = 0; c < a.size && c < 4; c++) {
-        switch (a.type) {
+    for (u32 c = 0; c < a->size && c < 4; c++) {
+        switch (a->type) {
         case RSX_VTX_TYPE_FLOAT:
             out[c] = ld_be_f32(p + c * 4);
             break;
@@ -5261,8 +5333,7 @@ static int fetch_attr(u32 i, u32 base, u32 vertex_id, u32 base_index,
             break;
         }
         case RSX_VTX_TYPE_CMP32: {
-            const u32 w = ((u32)p[0] << 24) | ((u32)p[1] << 16) |
-                          ((u32)p[2] << 8) | (u32)p[3];
+            const u32 w = ld_read_be32(p);
             s32 x = (s32)(w & 0x7FF);          if (x & 0x400) x -= 0x800;
             s32 y = (s32)((w >> 11) & 0x7FF); if (y & 0x400) y -= 0x800;
             s32 z = (s32)((w >> 22) & 0x3FF); if (z & 0x200) z -= 0x400;
@@ -5279,20 +5350,134 @@ static int fetch_attr(u32 i, u32 base, u32 vertex_id, u32 base_index,
     return 1;
 }
 
+static int fetch_attr(u32 i, u32 base, u32 vertex_id, u32 base_index,
+                      float out[4])
+{
+    rsx_dsp_vertex_attr a;
+    rsx_dsp_get_vertex_attr(&g.rsx, i, &a);
+    return fetch_attr_desc(
+        &a, i, rsx_dsp_reg(&g.rsx, 0x1FC0), base, vertex_id, base_index, out);
+}
+
 static void fetch_one(u32 base, u32 vertex_id, u32 base_index)
 {
     vtx_t v;
+    const u32 divider_mask = rsx_dsp_reg(&g.rsx, 0x1FC0);
     for (u32 i = 0; i < 16; i++) {
         rsx_dsp_vertex_attr a;
         rsx_dsp_get_vertex_attr(&g.rsx, i, &a);
         if (a.type && a.size &&
-            fetch_attr(i, base, vertex_id, base_index, v.a[i])) continue;
+            fetch_attr_desc(&a, i, divider_mask, base, vertex_id, base_index,
+                            v.a[i])) continue;
         if (i == 0) { dc.fetch_ok = 0; return; }
         rsx_dsp_vertex_default(&g.rsx, i, v.a[i]);
         if (i == 3 && v.a[3][0] == 0 && v.a[3][1] == 0 && v.a[3][2] == 0 && v.a[3][3] == 1)
             v.a[3][0] = v.a[3][1] = v.a[3][2] = 1.0f;
     }
     push_vert(&v);
+}
+
+static int ld_no_restart_enabled(void)
+{
+    static int no_restart = -1;
+    if (LD_UNLIKELY(no_restart < 0))
+        no_restart = getenv("RSX_NO_RESTART") ? 1 : 0;
+    return no_restart;
+}
+
+/* Contiguous index-array fast path for the legacy per-vertex fetch. The
+ * batch is resolved once instead of once per index; the common no-restart
+ * case skips the sentinel branch entirely. */
+static void fetch_index_span_legacy(
+    const u8* source, u32 count, int is_u32, int restart_enabled,
+    u32 restart_value, u32 base, u32 base_index)
+{
+    if (!restart_enabled) {
+        if (is_u32) {
+            for (u32 i = 0; i < count && dc.fetch_ok; i++)
+                fetch_one(base, ld_read_be32(source + (size_t)i * 4u),
+                          base_index);
+        } else {
+            for (u32 i = 0; i < count && dc.fetch_ok; i++)
+                fetch_one(base, ld_read_be16(source + (size_t)i * 2u),
+                          base_index);
+        }
+        return;
+    }
+    if (is_u32) {
+        for (u32 i = 0; i < count && dc.fetch_ok; i++) {
+            const u32 index = ld_read_be32(source + (size_t)i * 4u);
+            if (LD_UNLIKELY(index == restart_value)) {
+                if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts,
+                                          dc.n_verts)) {
+                    dc.fetch_ok = 0;
+                    return;
+                }
+                continue;
+            }
+            fetch_one(base, index, base_index);
+        }
+    } else {
+        for (u32 i = 0; i < count && dc.fetch_ok; i++) {
+            const u32 index = ld_read_be16(source + (size_t)i * 2u);
+            if (LD_UNLIKELY(index == restart_value)) {
+                if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts,
+                                          dc.n_verts)) {
+                    dc.fetch_ok = 0;
+                    return;
+                }
+                continue;
+            }
+            fetch_one(base, index, base_index);
+        }
+    }
+}
+
+/* Same scan for the hoisted path, storing compact references directly after
+ * the caller has reserved capacity for the whole draw. */
+static void push_index_span_hoisted(
+    const u8* source, u32 count, int is_u32, int restart_enabled,
+    u32 restart_value, u32 base_index)
+{
+    if (!restart_enabled) {
+        if (is_u32) {
+            for (u32 i = 0; i < count; i++)
+                append_compact_ref(ld_read_be32(source + (size_t)i * 4u),
+                                   base_index);
+        } else {
+            for (u32 i = 0; i < count; i++)
+                append_compact_ref(ld_read_be16(source + (size_t)i * 2u),
+                                   base_index);
+        }
+        return;
+    }
+    if (is_u32) {
+        for (u32 i = 0; i < count && dc.fetch_ok; i++) {
+            const u32 index = ld_read_be32(source + (size_t)i * 4u);
+            if (LD_UNLIKELY(index == restart_value)) {
+                if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts,
+                                          dc.n_refs)) {
+                    dc.fetch_ok = 0;
+                    return;
+                }
+                continue;
+            }
+            append_compact_ref(index, base_index);
+        }
+    } else {
+        for (u32 i = 0; i < count && dc.fetch_ok; i++) {
+            const u32 index = ld_read_be16(source + (size_t)i * 2u);
+            if (LD_UNLIKELY(index == restart_value)) {
+                if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts,
+                                          dc.n_refs)) {
+                    dc.fetch_ok = 0;
+                    return;
+                }
+                continue;
+            }
+            append_compact_ref(index, base_index);
+        }
+    }
 }
 
 static void fetch_batches(void)
@@ -5309,18 +5494,33 @@ static void fetch_batches(void)
      * restart_index_enabled()/restart_index()): record a cut, never fetch
      * the phantom vertex. Kill-switch RSX_NO_RESTART shared with the
      * harness for byte-exact A/B. */
-    static int s_no_restart = -1;
-    if (s_no_restart < 0) s_no_restart = getenv("RSX_NO_RESTART") ? 1 : 0;
-    const int restart_en = !s_no_restart && rsx_dsp_restart_index_enabled(&g.rsx, ia.is_u32);
+    const int restart_en =
+        !ld_no_restart_enabled() &&
+        rsx_dsp_restart_index_enabled(&g.rsx, ia.is_u32);
     const u32 restart_val = rsx_dsp_restart_index(&g.rsx);
-    for (u32 r = 0; r < dc.n_idx && dc.fetch_ok; r++)
-        for (u32 i = 0; i < dc.idx[r].count && dc.fetch_ok; i++) {
-            const u32 esz = ia.is_u32 ? 4 : 2;
-            const u8* ip = guest_ptr(ia.location, ia.offset + (dc.idx[r].first + i) * esz, esz);
+    const u32 esz = ia.is_u32 ? 4u : 2u;
+    for (u32 r = 0; r < dc.n_idx && dc.fetch_ok; r++) {
+        const u32 first = dc.idx[r].first;
+        const u32 count = dc.idx[r].count;
+        const u64 start64 = (u64)ia.offset + (u64)first * esz;
+        const u64 bytes64 = (u64)count * esz;
+        const u8* contiguous = NULL;
+        if (count && start64 <= UINT32_MAX && bytes64 <= UINT32_MAX &&
+            start64 + bytes64 <= 0x100000000ull) {
+            contiguous = guest_ptr(ia.location, (u32)start64, (u32)bytes64);
+        }
+        if (contiguous) {
+            fetch_index_span_legacy(
+                contiguous, count, ia.is_u32, restart_en, restart_val,
+                base, base_index);
+            continue;
+        }
+        for (u32 i = 0; i < count && dc.fetch_ok; i++) {
+            const u8* ip = guest_ptr(
+                ia.location, ia.offset + (first + i) * esz, esz);
             if (!ip) { dc.fetch_ok = 0; return; }
             const u32 index = ia.is_u32
-                ? (((u32)ip[0] << 24) | ((u32)ip[1] << 16) | ((u32)ip[2] << 8) | ip[3])
-                : (u32)((ip[0] << 8) | ip[1]);
+                ? ld_read_be32(ip) : ld_read_be16(ip);
             if (restart_en && index == restart_val) {
                 if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts,
                                           dc.n_verts)) {
@@ -5331,25 +5531,37 @@ static void fetch_batches(void)
             }
             fetch_one(base, index, base_index);
         }
+    }
 }
 
 static void fetch_batches_hoisted(
     const rsx_vertex_layout_plan* layout, int packed_payload)
 {
-    for (u32 batch = 0; batch < dc.n_arr && dc.fetch_ok; batch++)
-        for (u32 i = 0; i < dc.arr[batch].count && dc.fetch_ok; i++)
-            push_compact_ref(dc.arr[batch].first + i, 0);
+    if (!dc.fetch_ok)
+        return;
+    /* Reserve the worst-case reference count once per draw so the batch and
+     * index scans never test/reallocate the reference array per element. */
+    u64 total_refs = dc.n_refs;
+    for (u32 batch = 0; batch < dc.n_arr; batch++)
+        total_refs += dc.arr[batch].count;
+    for (u32 batch = 0; batch < dc.n_idx; batch++)
+        total_refs += dc.idx[batch].count;
+    if (!reserve_compact_refs(total_refs)) {
+        dc.fetch_ok = 0;
+        return;
+    }
 
-    if (dc.n_idx && dc.fetch_ok) {
+    for (u32 batch = 0; batch < dc.n_arr; batch++)
+        for (u32 i = 0; i < dc.arr[batch].count; i++)
+            append_compact_ref(dc.arr[batch].first + i, 0);
+
+    if (dc.n_idx) {
         const u32 base_index = rsx_dsp_vertex_data_base_index(&g.rsx);
         rsx_dsp_index_array index_array;
         rsx_dsp_get_index_array(&g.rsx, &index_array);
         const u32 element_size = index_array.is_u32 ? 4u : 2u;
-        static int no_restart = -1;
-        if (no_restart < 0)
-            no_restart = getenv("RSX_NO_RESTART") ? 1 : 0;
         const int restart_enabled =
-            !no_restart &&
+            !ld_no_restart_enabled() &&
             rsx_dsp_restart_index_enabled(&g.rsx, index_array.is_u32);
         const u32 restart_value = rsx_dsp_restart_index(&g.rsx);
 
@@ -5366,22 +5578,23 @@ static void fetch_batches_hoisted(
                 contiguous = guest_ptr(
                     index_array.location, (u32)start64, (u32)bytes64);
             }
+            if (contiguous) {
+                push_index_span_hoisted(
+                    contiguous, count, index_array.is_u32, restart_enabled,
+                    restart_value, base_index);
+                continue;
+            }
             for (u32 i = 0; i < count && dc.fetch_ok; i++) {
                 const u32 source_offset =
                     index_array.offset + (first + i) * element_size;
-                const u8* source = contiguous
-                    ? contiguous + (size_t)i * element_size
-                    : guest_ptr(
-                        index_array.location, source_offset, element_size);
+                const u8* source = guest_ptr(
+                    index_array.location, source_offset, element_size);
                 if (!source) {
                     dc.fetch_ok = 0;
                     break;
                 }
                 const u32 index = index_array.is_u32
-                    ? (((u32)source[0] << 24) |
-                       ((u32)source[1] << 16) |
-                       ((u32)source[2] << 8) | source[3])
-                    : (u32)((source[0] << 8) | source[1]);
+                    ? ld_read_be32(source) : ld_read_be16(source);
                 if (restart_enabled && index == restart_value) {
                     if (!rsx_restart_cut_push(
                             &dc.cuts, &dc.n_cuts, &dc.cap_cuts,
@@ -5391,7 +5604,7 @@ static void fetch_batches_hoisted(
                     }
                     continue;
                 }
-                push_compact_ref(index, base_index);
+                append_compact_ref(index, base_index);
             }
         }
     }
@@ -5561,8 +5774,15 @@ static ld_stats g_ld_stats;
 
 void rsx_live_draw_a010_probe_begin(void)
 {
-    if ((!getenv("RSX_A010_PROBE") &&
-         !getenv("RSX_A010_SURFACE_DUMP")) || !g.ready)
+    static int probe_cfg = -1;
+    static int probe_explicit;
+    static int probe_surface;
+    if (LD_UNLIKELY(probe_cfg < 0)) {
+        probe_explicit = getenv("RSX_A010_PROBE") != NULL;
+        probe_surface = getenv("RSX_A010_SURFACE_DUMP") != NULL;
+        probe_cfg = 1;
+    }
+    if ((!probe_explicit && !probe_surface) || !g.ready)
         return;
     /*
      * Targeted surface readbacks submit and fence the open D3D12 list. When
@@ -5570,7 +5790,7 @@ void rsx_live_draw_a010_probe_begin(void)
      * that both the character palette and verified camera are synchronized.
      * Explicit RSX_A010_PROBE retains its scene-open diagnostic behavior.
      */
-    if (!getenv("RSX_A010_PROBE") &&
+    if (!probe_explicit &&
         InterlockedCompareExchange(
             &g_yz_a010_reference_camera_active, 0, 0) == 0)
         return;
@@ -6062,11 +6282,18 @@ static void ld_profile_note_rejected_pso(void)
 }
 #endif
 
-static int ld_movie_composite_ui_enabled(void)
+static LD_ALWAYS_INLINE int ld_movie_composite_ui_enabled(void)
 {
-    if (g_ld_movie_composite_ui < 0)
+    if (LD_UNLIKELY(g_ld_movie_composite_ui < 0))
         g_ld_movie_composite_ui = getenv("RSX_MOVIE_COMPOSITE_UI") ? 1 : 0;
     return g_ld_movie_composite_ui;
+}
+
+static LD_ALWAYS_INLINE int ld_movie_track_rsx_enabled(void)
+{
+    if (LD_UNLIKELY(g_ld_movie_track_rsx < 0))
+        g_ld_movie_track_rsx = getenv("RSX_MOVIE_TRACK") ? 1 : 0;
+    return g_ld_movie_track_rsx;
 }
 
 static void ld_movie_reset_rings(void)
@@ -6390,7 +6617,7 @@ static void sink_begin(void* u, const rsx_dispatch* r, u32 prim) { (void)u; (voi
 static void sink_draw_arrays(void* u, const rsx_dispatch* r, u32 first, u32 count)
 {
     (void)u; (void)r; g_ld_stats.packets_seen++;
-    if (g_ld_movie_mode && !ld_movie_composite_ui_enabled()) {
+    if (LD_UNLIKELY(g_ld_movie_mode) && !ld_movie_composite_ui_enabled()) {
         g_ld_stats.packets_movie++;
         return;
     }
@@ -6409,7 +6636,7 @@ static void sink_inline_array(void* u, const rsx_dispatch* r,
 {
     (void)u; (void)r;
     g_ld_stats.packets_seen++;
-    if (g_ld_movie_mode && !ld_movie_composite_ui_enabled()) {
+    if (LD_UNLIKELY(g_ld_movie_mode) && !ld_movie_composite_ui_enabled()) {
         g_ld_stats.packets_movie++;
         return;
     }
@@ -6428,7 +6655,7 @@ static void sink_inline_array(void* u, const rsx_dispatch* r,
 static void sink_draw_index(void* u, const rsx_dispatch* r, u32 first, u32 count)
 {
     (void)u; (void)r; g_ld_stats.packets_seen++;
-    if (g_ld_movie_mode && !ld_movie_composite_ui_enabled()) {
+    if (LD_UNLIKELY(g_ld_movie_mode) && !ld_movie_composite_ui_enabled()) {
         g_ld_stats.packets_movie++;
         return;
     }
@@ -6519,13 +6746,20 @@ static u64 live_decoded_vertex_hash(u64 attr_hash[16])
 static FILE* s_csv_file;
 static int   s_csv_gate_open = 1;
 
+#if defined(YZ_PERF_CLEAN) && !defined(YZ_PERF_PROFILE)
 static void live_draw_csv_emit(u32 prim, u32 n_tri, const char* outcome)
 {
-#if defined(YZ_PERF_CLEAN) && !defined(YZ_PERF_PROFILE)
     (void)prim;
     (void)n_tri;
     (void)outcome;
+}
 #else
+/* Cached once; the default-off path is one pointer test per draw. */
+static const char* s_csv_path = (const char*)-1;
+
+static LD_NOINLINE void live_draw_csv_emit_slow(
+    u32 prim, u32 n_tri, const char* outcome)
+{
     static int inited = 0;
     static FILE* file = NULL;
     static u64 draw = 0;
@@ -6553,7 +6787,7 @@ static void live_draw_csv_emit(u32 prim, u32 n_tri, const char* outcome)
     }
     if (!inited) {
         inited = 1;
-        const char* path = getenv("RSX_DRAW_CSV");
+        const char* path = s_csv_path;
         if (path && path[0]) {
             file = fopen(path, "w");
             s_csv_file = file;
@@ -6693,8 +6927,17 @@ static void live_draw_csv_emit(u32 prim, u32 n_tri, const char* outcome)
             sf.color_location[3], sf.color_offset[3]);
     fputc('\n', file);
     fflush(file);
-#endif
 }
+
+static void live_draw_csv_emit(u32 prim, u32 n_tri, const char* outcome)
+{
+    if (LD_UNLIKELY(s_csv_path == (const char*)-1))
+        s_csv_path = getenv("RSX_DRAW_CSV");
+    if (!s_csv_path || !s_csv_path[0])
+        return;
+    live_draw_csv_emit_slow(prim, n_tri, outcome);
+}
+#endif
 
 /* RSX_A010_GEOM: trace one stable orphanage mesh.  This is draw 520 from
  * the healthy a010 reference: a 270-vertex triangle strip on the main world
@@ -7057,12 +7300,14 @@ static ld_compact_expand_result expand_compact_topology(
 
 static u32 topology_index_count(u32 prim)
 {
-    const u32 segment_count = dc.n_cuts + 1;
     switch (prim) {
     case PRIM_TRIANGLES:
         return dc.n_source_refs - dc.n_source_refs % 3u;
     case PRIM_TRIANGLE_STRIP:
     case PRIM_TRIANGLE_FAN: {
+        if (dc.n_cuts == 0u)
+            return rsx_primitive_strip_index_count(dc.n_source_refs);
+        const u32 segment_count = dc.n_cuts + 1;
         u32 total = 0;
         for (u32 segment = 0; segment < segment_count; segment++) {
             u32 begin, count;
@@ -7070,12 +7315,12 @@ static u32 topology_index_count(u32 prim)
                 dc.cuts, dc.n_cuts, dc.n_source_refs,
                 segment, &begin, &count);
             (void)begin;
-            if (count >= 3) total += (count - 2) * 3;
+            total += rsx_primitive_strip_index_count(count);
         }
         return total;
     }
     case PRIM_QUADS:
-        return (dc.n_source_refs / 4) * 6;
+        return rsx_primitive_quad_index_count(dc.n_source_refs);
     default:
         return 0;
     }
@@ -7088,10 +7333,82 @@ static u32 topology_vertex_index(u32 occurrence)
         : occurrence;
 }
 
+/* Direct occurrence->unique table when it covers the full draw. Avoids a
+ * per-index pointer/capacity test inside the remapped topology emitters. */
+static LD_ALWAYS_INLINE const u32* topology_direct_remap(void)
+{
+    if (!dc.refs_remapped)
+        return NULL;
+    const u32* map = dc.ref_remap.occurrence_to_unique;
+    return (map && dc.ref_remap.occurrence_capacity >= dc.n_source_refs)
+        ? map : NULL;
+}
+
+static LD_ALWAYS_INLINE u32 topology_emit_strip_remapped(
+    u32* out, u32 first, u32 count, const u32* map)
+{
+    if (count < 3u)
+        return 0u;
+    const u32 triangles = count - 2u;
+    u32* p = out;
+    u32 i = 0u;
+    for (; i + 1u < triangles; i += 2u) {
+        const u32 v = first + i;
+        p[0] = map[v];      p[1] = map[v + 1u]; p[2] = map[v + 2u];
+        p[3] = map[v + 2u]; p[4] = map[v + 1u]; p[5] = map[v + 3u];
+        p += 6;
+    }
+    if (i < triangles) {
+        const u32 v = first + i;
+        p[0] = map[v]; p[1] = map[v + 1u]; p[2] = map[v + 2u];
+    }
+    return triangles * 3u;
+}
+
+static LD_ALWAYS_INLINE u32 topology_emit_fan_remapped(
+    u32* out, u32 first, u32 count, const u32* map)
+{
+    if (count < 3u)
+        return 0u;
+    const u32 triangles = count - 2u;
+    const u32 center = map[first];
+    u32* p = out;
+    u32 i = 1u;
+    for (; i < count - 2u; i += 2u) {
+        const u32 v = first + i;
+        p[0] = center; p[1] = map[v];      p[2] = map[v + 1u];
+        p[3] = center; p[4] = map[v + 1u]; p[5] = map[v + 2u];
+        p += 6;
+    }
+    if (i + 1u < count) {
+        const u32 v = first + i;
+        p[0] = center; p[1] = map[v]; p[2] = map[v + 1u];
+    }
+    return triangles * 3u;
+}
+
+static LD_ALWAYS_INLINE u32 topology_emit_quad_remapped(
+    u32* out, u32 first_vertex, u32 vertex_count, const u32* map)
+{
+    const u32 quads = vertex_count >> 2;
+    u32* p = out;
+    u32 base = first_vertex;
+    for (u32 q = 0; q < quads; q++, base += 4u, p += 6) {
+        const u32 a = map[base];
+        const u32 b = map[base + 1u];
+        const u32 c = map[base + 2u];
+        const u32 d = map[base + 3u];
+        p[0] = a; p[1] = b; p[2] = c;
+        p[3] = c; p[4] = d; p[5] = a;
+    }
+    return quads * 6u;
+}
+
 static void write_topology_indices(u32 prim, u32* indices)
 {
     u32 write = 0;
     const u32 segment_count = dc.n_cuts + 1;
+    const u32* remap = topology_direct_remap();
     switch (prim) {
     case PRIM_TRIANGLES: {
         const u32 count =
@@ -7115,15 +7432,18 @@ static void write_topology_indices(u32 prim, u32* indices)
 #endif
             for (; i < count; i++)
                 indices[i] = i;
+        } else if (remap) {
+            for (u32 occurrence = 0; occurrence < count; occurrence++)
+                indices[occurrence] = remap[occurrence];
         } else {
             for (u32 occurrence = 0; occurrence < count; occurrence++)
                 indices[write++] = rsx_vertex_remap_index(&dc.ref_remap, occurrence);
         }
         break;
     }
-    case PRIM_TRIANGLE_STRIP:
+    case PRIM_TRIANGLE_STRIP: {
+        const u32 count = dc.n_source_refs;
         if (!dc.refs_remapped && dc.n_cuts == 0u) {
-            const u32 count = dc.n_source_refs;
             if (count < 3u) break;
             u32 i = 0;
 #if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
@@ -7160,35 +7480,78 @@ static void write_topology_indices(u32 prim, u32* indices)
             }
             break;
         }
+        if (dc.n_cuts == 0u) {
+            if (remap) {
+                write = topology_emit_strip_remapped(
+                    indices, 0u, count, remap);
+                break;
+            }
+            if (!dc.refs_remapped) {
+                write = rsx_primitive_emit_strip_indices(
+                    indices, 0u, count);
+                break;
+            }
+        }
         for (u32 segment = 0; segment < segment_count; segment++) {
-            u32 begin, count;
+            u32 begin, count_seg;
             rsx_restart_segment_bounds(
                 dc.cuts, dc.n_cuts, dc.n_source_refs,
-                segment, &begin, &count);
-            if (count < 3) continue;
-            for (u32 i = 0; i + 2 < count; i++) {
-                indices[write++] = topology_vertex_index(
-                    begin + i + (i & 1u));
-                indices[write++] = topology_vertex_index(
-                    begin + i + 1u - (i & 1u));
-                indices[write++] = topology_vertex_index(begin + i + 2u);
+                segment, &begin, &count_seg);
+            if (count_seg < 3) continue;
+            if (remap) {
+                write += topology_emit_strip_remapped(
+                    indices + write, begin, count_seg, remap);
+            } else if (!dc.refs_remapped) {
+                write += rsx_primitive_emit_strip_indices(
+                    indices + write, begin, count_seg);
+            } else {
+                for (u32 i = 0; i + 2 < count_seg; i++) {
+                    indices[write++] = topology_vertex_index(
+                        begin + i + (i & 1u));
+                    indices[write++] = topology_vertex_index(
+                        begin + i + 1u - (i & 1u));
+                    indices[write++] = topology_vertex_index(begin + i + 2u);
+                }
             }
         }
         break;
-    case PRIM_TRIANGLE_FAN:
+    }
+    case PRIM_TRIANGLE_FAN: {
+        const u32 count = dc.n_source_refs;
+        if (dc.n_cuts == 0u) {
+            if (remap) {
+                write = topology_emit_fan_remapped(
+                    indices, 0u, count, remap);
+                break;
+            }
+            if (!dc.refs_remapped) {
+                write = rsx_primitive_emit_fan_indices(
+                    indices, 0u, count);
+                break;
+            }
+        }
         for (u32 segment = 0; segment < segment_count; segment++) {
-            u32 begin, count;
+            u32 begin, count_seg;
             rsx_restart_segment_bounds(
                 dc.cuts, dc.n_cuts, dc.n_source_refs,
-                segment, &begin, &count);
-            if (count < 3) continue;
-            for (u32 i = 1; i + 1 < count; i++) {
-                indices[write++] = topology_vertex_index(begin);
-                indices[write++] = topology_vertex_index(begin + i);
-                indices[write++] = topology_vertex_index(begin + i + 1u);
+                segment, &begin, &count_seg);
+            if (count_seg < 3) continue;
+            if (remap) {
+                write += topology_emit_fan_remapped(
+                    indices + write, begin, count_seg, remap);
+            } else if (!dc.refs_remapped) {
+                write += rsx_primitive_emit_fan_indices(
+                    indices + write, begin, count_seg);
+            } else {
+                for (u32 i = 1; i + 1 < count_seg; i++) {
+                    indices[write++] = topology_vertex_index(begin);
+                    indices[write++] = topology_vertex_index(begin + i);
+                    indices[write++] = topology_vertex_index(begin + i + 1u);
+                }
             }
         }
         break;
+    }
     case PRIM_QUADS: {
         const u32 quads = dc.n_source_refs >> 2;
         if (!dc.refs_remapped) {
@@ -7231,6 +7594,11 @@ static void write_topology_indices(u32 prim, u32* indices)
             }
             break;
         }
+        if (remap) {
+            write = topology_emit_quad_remapped(
+                indices, 0u, dc.n_source_refs, remap);
+            break;
+        }
         for (u32 quad = 0; quad < quads; quad++) {
             const u32 base = quad * 4u;
             indices[write++] = topology_vertex_index(base);
@@ -7245,10 +7613,326 @@ static void write_topology_indices(u32 prim, u32* indices)
     }
 }
 
+/* ---- cold diagnostic paths, kept out of the draw-submission hot body ---- */
+
+static LD_NOINLINE void ld_a010_repair_camera_if_needed(void)
+{
+    int camera_has_nan = 0;
+    for (u32 slot = 108; slot <= 111 && !camera_has_nan; slot++)
+        for (u32 lane = 0; lane < 4; lane++) {
+            const u32 bits = g.rsx.constants[slot][lane];
+            if ((bits & 0x7F800000u) == 0x7F800000u &&
+                (bits & 0x007FFFFFu) != 0) {
+                camera_has_nan = 1;
+                break;
+            }
+        }
+    if (camera_has_nan || g_yz_runtime_config.a010_start_reference ||
+        InterlockedCompareExchange(
+            &g_yz_a010_reference_camera_active, 0, 0) != 0) {
+        for (u32 i = 0; i < 16; i++)
+            g.rsx.constants[108 + i / 4][i % 4] =
+                g_ld_a010_camera_bits[i];
+        static u64 repairs = 0;
+        repairs++;
+        if (repairs <= 16 || (repairs & (repairs - 1)) == 0) {
+            fprintf(stderr,
+                    "[a010-rsx-camera-repair] n=%llu frame=%u "
+                    "c108=%08X/%08X/%08X/%08X\n",
+                    (unsigned long long)repairs, g_ld_frames,
+                    g.rsx.constants[108][0], g.rsx.constants[108][1],
+                    g.rsx.constants[108][2], g.rsx.constants[108][3]);
+            fflush(stderr);
+        }
+    }
+}
+
+static s64 g_ld_skip_sampling = -2;
+
+static LD_ALWAYS_INLINE int ld_skip_sampling_active(void)
+{
+    if (LD_UNLIKELY(g_ld_skip_sampling == -2)) {
+        const char* e = getenv("LD_SKIP_SAMPLING");
+        g_ld_skip_sampling = e ? (s64)strtoul(e, 0, 16) : -1;
+    }
+    return g_ld_skip_sampling >= 0;
+}
+
+static LD_NOINLINE int ld_skip_sampling_drops_draw(void)
+{
+    const u32 skip = (u32)g_ld_skip_sampling;
+    for (u32 u = 0; u < 16; u++) {
+        rsx_dsp_texture st;
+        rsx_dsp_get_texture(&g.rsx, u, &st);
+        if (st.enabled && st.offset == skip)
+            return 1;
+    }
+    return 0;
+}
+
+static int g_ld_trace_pso_state = -1;
+static u64 g_ld_trace_pso_key = 0;
+static long g_ld_trace_pso_from = 0;
+
+static LD_ALWAYS_INLINE int ld_trace_pso_active(void)
+{
+    if (LD_UNLIKELY(g_ld_trace_pso_state < 0)) {
+        const char* e = getenv("LD_TRACE_PSO");
+        g_ld_trace_pso_key = e ? _strtoui64(e, 0, 16) : 0;
+        const char* f = getenv("LD_TRACE_PSO_FROM");
+        g_ld_trace_pso_from = f ? atol(f) : 0;
+        g_ld_trace_pso_state = g_ld_trace_pso_key != 0;
+    }
+    return g_ld_trace_pso_state;
+}
+
+static LD_NOINLINE void ld_trace_pso_draw(void)
+{
+    static int tn;
+    static u32 every;
+    if (g_ld_trace_pso_key && live_legacy_pso_key() == g_ld_trace_pso_key &&
+        tn >= 3) {
+        if (dc.inl && (++every % 60) == 0)
+            fprintf(stderr, "[pso-trace] frame=%u col=%02X%02X%02X%02X\n",
+                    g_ld_frames, dc.inl[16], dc.inl[17], dc.inl[18],
+                    dc.inl[19]);
+    }
+    if (g_ld_trace_pso_key && tn < 3 &&
+        live_legacy_pso_key() == g_ld_trace_pso_key &&
+        (long)g_ld_frames >= g_ld_trace_pso_from) {
+        tn++;
+        if (dc.inl) {
+            fprintf(stderr, "[pso-trace] inline stride=%u bytes=%u:",
+                    dc.inl_stride, dc.inl_bytes);
+            for (u32 k = 0; k < dc.inl_bytes && k < 6 * dc.inl_stride; k++)
+                fprintf(stderr, "%s%02X",
+                        (k % dc.inl_stride) ? "" : " |", dc.inl[k]);
+            fprintf(stderr, "\n");
+        }
+        for (u32 ai = 0; ai < 16; ai++) {
+            rsx_dsp_vertex_attr va;
+            rsx_dsp_get_vertex_attr(&g.rsx, ai, &va);
+            if (!va.type) continue;
+            fprintf(stderr,
+                    "[pso-trace] attr%u type=%u size=%u stride=%u loc=%u "
+                    "off=0x%X:", ai, va.type, va.size, va.stride,
+                    va.location, va.offset);
+            for (u32 vi = 0; vi < 6; vi++) {
+                const u8* p = guest_ptr(
+                    va.location, va.offset + vi * va.stride, 16);
+                if (!p) break;
+                fprintf(stderr, " |");
+                for (u32 k = 0;
+                     k < (va.type == RSX_VTX_TYPE_FLOAT ? 4u * va.size : 4u) &&
+                     k < 16; k++)
+                    fprintf(stderr, "%02X", p[k]);
+            }
+            fprintf(stderr, "\n");
+        }
+        fprintf(stderr,
+                "[pso-trace] vdata base_offset=0x%X base_index=%u "
+                "raw attr0 off=0x%08X fmt=0x%08X\n",
+                rsx_dsp_vertex_data_base_offset(&g.rsx),
+                rsx_dsp_vertex_data_base_index(&g.rsx),
+                rsx_dsp_reg(&g.rsx, 0x1680), rsx_dsp_reg(&g.rsx, 0x1740));
+        { float d3[4]; rsx_dsp_vertex_default(&g.rsx, 3, d3);
+          fprintf(stderr, "[pso-trace] attr3 const=%g %g %g %g\n",
+                  d3[0], d3[1], d3[2], d3[3]); }
+        for (u32 q = 0; q < 512; q++) {
+            const u32* w = g.rsx.constants[q];
+            if (!(w[0] | w[1] | w[2] | w[3])) continue;
+            fprintf(stderr, "[pso-const] %u %08X %08X %08X %08X\n",
+                    q, w[0], w[1], w[2], w[3]);
+        }
+        for (u32 ai = 0; ai < 16; ai++) {
+            float d[4];
+            rsx_dsp_vertex_default(&g.rsx, ai, d);
+            fprintf(stderr, "[pso-vdef] %u %g %g %g %g\n",
+                    ai, d[0], d[1], d[2], d[3]);
+        }
+        { u32 fl = 0;
+          const u32 fo = rsx_dsp_fragment_program(&g.rsx, &fl);
+          const u8* fp = guest_ptr(fl, fo, 16 * 16);
+          if (fp) {
+              fprintf(stderr, "[pso-trace] fp %u:0x%X:", fl, fo);
+              for (u32 k = 0; k < 16 * 16; k++)
+                  fprintf(stderr, "%s%02X", (k & 15) ? "" : " ", fp[k]);
+              fprintf(stderr, "\n");
+          } }
+        rsx_dsp_texture t0;
+        rsx_dsp_get_texture(&g.rsx, 0, &t0);
+        const u8* tp = guest_ptr(t0.location, t0.offset, 32);
+        if (tp) {
+            rsx_dsp_texture t1;
+            rsx_dsp_get_texture(&g.rsx, 1, &t1);
+            fprintf(stderr,
+                    "[pso-trace] outmask=0x%X inmask=0x%X tex0 "
+                    "fmt=0x%X remap=0x%X wrap=0x%X border=0x%08X "
+                    "filter=0x%X tex1 remap=0x%X wrap=0x%X:",
+                    rsx_dsp_reg(&g.rsx, 0x1FF4),
+                    rsx_dsp_reg(&g.rsx, 0x1FF0),
+                    t0.format, t0.remap, t0.wrap,
+                    rsx_dsp_reg(&g.rsx, 0x1A1C), t0.filter,
+                    t1.remap, t1.wrap);
+            for (u32 k = 0; k < 32; k++) fprintf(stderr, "%02X", tp[k]);
+            fprintf(stderr, "\n");
+        }
+    }
+}
+
+static int g_ld_force_va = -1;
+
+static LD_ALWAYS_INLINE int ld_force_va_enabled(void)
+{
+    if (LD_UNLIKELY(g_ld_force_va < 0))
+        g_ld_force_va = getenv("LD_FORCE_VA") ? 1 : 0;
+    return g_ld_force_va;
+}
+
+static LD_NOINLINE void ld_force_va_patch_inline(void)
+{
+    if (!dc.inl || !dc.inl_stride)
+        return;
+    rsx_dsp_vertex_attr va;
+    rsx_dsp_get_vertex_attr(&g.rsx, 3, &va);
+    if (va.type != RSX_VTX_TYPE_UNORM8 || va.size != 4)
+        return;
+    u32 amax = 0;
+    for (u32 o = dc.inl_off[3] + 3; o < dc.inl_bytes; o += dc.inl_stride)
+        if (dc.inl[o] > amax) amax = dc.inl[o];
+    if (!amax)
+        for (u32 o = dc.inl_off[3] + 3; o < dc.inl_bytes;
+             o += dc.inl_stride)
+            ((u8*)dc.inl)[o] = 255;
+}
+
+static int g_ld_units_enabled = -1;
+
+static LD_ALWAYS_INLINE int ld_units_enabled(void)
+{
+    if (LD_UNLIKELY(g_ld_units_enabled < 0))
+        g_ld_units_enabled = getenv("LD_UNITS") ? 1 : 0;
+    return g_ld_units_enabled;
+}
+
+static LD_NOINLINE void ld_units_trace_draw(void)
+{
+    static u32 seen[8];
+    static int ns;
+    u32 key = 0;
+    int ps1 = 0;
+    for (u32 q = 0; q < SRV_TABLE_SIZE; q++) {
+        rsx_dsp_texture tq;
+        rsx_dsp_get_texture(&g.rsx, q, &tq);
+        if (!tq.enabled) continue;
+        key = key * 31u + (tq.offset ^ (tq.format << 8) ^ (q << 24));
+        if (tq.location == 1u && tq.offset >= 0x400000u &&
+            tq.offset < 0x480000u) ps1 = 1;
+    }
+    if (!ps1)
+        return;
+    int fresh = 1;
+    for (int z = 0; z < ns; z++)
+        if (seen[z] == key) fresh = 0;
+    if (fresh && ns < 8) {
+        seen[ns++] = key;
+        fprintf(stderr, "[units] draw sampling PS1 VRAM:");
+        for (u32 q = 0; q < SRV_TABLE_SIZE; q++) {
+            rsx_dsp_texture tq;
+            rsx_dsp_get_texture(&g.rsx, q, &tq);
+            if (!tq.enabled) continue;
+            fprintf(stderr, " u%u[%u:0x%08X fmt=0x%02X %ux%u p=%u]",
+                    q, tq.location, tq.offset, tq.format,
+                    tq.width, tq.height, tq.pitch);
+        }
+        fprintf(stderr, "\n");
+    }
+}
+
+static int g_ld_ps1_buf0 = -1;
+static int g_ld_uvdbg = -1;
+static int g_ld_alias_dbg = -1;
+
+static LD_ALWAYS_INLINE int ld_ps1_buf0_enabled(void)
+{
+    if (LD_UNLIKELY(g_ld_ps1_buf0 < 0))
+        g_ld_ps1_buf0 = getenv("LD_PS1_BUF0") ? 1 : 0;
+    return g_ld_ps1_buf0;
+}
+
+static LD_ALWAYS_INLINE int ld_uvdbg_enabled(void)
+{
+    if (LD_UNLIKELY(g_ld_uvdbg < 0))
+        g_ld_uvdbg = getenv("LD_UVDBG") ? 1 : 0;
+    return g_ld_uvdbg;
+}
+
+static LD_ALWAYS_INLINE int ld_alias_dbg_enabled(void)
+{
+    if (LD_UNLIKELY(g_ld_alias_dbg < 0))
+        g_ld_alias_dbg = getenv("LD_ALIAS_DBG") ? 1 : 0;
+    return g_ld_alias_dbg;
+}
+
+static LD_NOINLINE void ld_uvdbg_emit(
+    u32 unit, const rsx_dsp_texture* t, u32 target,
+    const rsx_dsp_viewport* vp, const rsx_dsp_surface* sf)
+{
+    static unsigned long n = 0;
+    if (!(n < 4 && n++ < 4))
+        return;
+    const u32 vbase = rsx_dsp_vertex_data_base_offset(&g.rsx);
+    fprintf(stderr, "[uvdbg] unit=%u ps1fb %ux%u pitch=%u fmt=0x%02X"
+                    " base=0x%X target=%u\n",
+            unit, t->width, t->height, t->pitch, t->format,
+            vbase, target);
+    {
+        const u32 sch = rsx_dsp_reg(&g.rsx, M_SCISSOR_HORIZONTAL);
+        const u32 scv = rsx_dsp_reg(&g.rsx, M_SCISSOR_VERTICAL);
+        fprintf(stderr, "[uvdbg]   vp=(%u,%u %ux%u) scale=(%.2f %.2f)"
+                        " xlate=(%.2f %.2f) scissor=(%u+%u, %u+%u)"
+                        " depth_test=%u zwrite=%u zfunc=0x%X"
+                        " colmask=0x%08X blend=%u cull=%u/%u"
+                        " surf=%ux%u\n",
+                vp->x, vp->y, vp->w, vp->h,
+                vp->scale[0], vp->scale[1],
+                vp->translate[0], vp->translate[1],
+                sch & 0xFFFFu, sch >> 16, scv & 0xFFFFu, scv >> 16,
+                rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u,
+                rsx_dsp_reg(&g.rsx, 0x0A78) & 1u,
+                rsx_dsp_reg(&g.rsx, 0x0A7C),
+                rsx_dsp_reg(&g.rsx, M_COLOR_MASK),
+                rsx_dsp_reg(&g.rsx, M_BLEND_ENABLE) & 1u,
+                rsx_dsp_reg(&g.rsx, 0x1918) & 1u,
+                rsx_dsp_reg(&g.rsx, 0x090C),
+                sf->clip_w, sf->clip_h);
+        fprintf(stderr, "[uvdbg]   fp_const count=%u mode=%c"
+                        " c0=(%.6f %.6f %.6f %.6f)"
+                        " c1=(%.6f %.6f %.6f %.6f)\n",
+                g.fp_constants.count, g.fp_constant_mode,
+                ld_c2f(g.fp_constants.count > 0u ? g.fp_constants.values[0][0] : 0u),
+                ld_c2f(g.fp_constants.count > 0u ? g.fp_constants.values[0][1] : 0u),
+                ld_c2f(g.fp_constants.count > 0u ? g.fp_constants.values[0][2] : 0u),
+                ld_c2f(g.fp_constants.count > 0u ? g.fp_constants.values[0][3] : 0u),
+                ld_c2f(g.fp_constants.count > 1u ? g.fp_constants.values[1][0] : 0u),
+                ld_c2f(g.fp_constants.count > 1u ? g.fp_constants.values[1][1] : 0u),
+                ld_c2f(g.fp_constants.count > 1u ? g.fp_constants.values[1][2] : 0u),
+                ld_c2f(g.fp_constants.count > 1u ? g.fp_constants.values[1][3] : 0u));
+    }
+    for (u32 vi = 0; vi < 4; vi++) {
+        float pos[4] = {0, 0, 0, 1}, tc[4] = {0, 0, 0, 1};
+        const int okp = fetch_attr(0, vbase, vi, 0, pos);
+        const int okt = fetch_attr(8, vbase, vi, 0, tc);
+        fprintf(stderr, "[uvdbg]   v%u pos%s(%.1f %.1f) tc%s(%.4f %.4f)\n",
+                vi, okp ? "" : "!", pos[0], pos[1],
+                okt ? "" : "!", tc[0], tc[1]);
+    }
+}
+
 static void sink_end_impl(void* user, const rsx_dispatch* r)
 {
     (void)user; (void)r;
-    if (g_ld_movie_mode && !ld_movie_composite_ui_enabled()) return;
+    if (LD_UNLIKELY(g_ld_movie_mode) && !ld_movie_composite_ui_enabled()) return;
     if (!dc.n_packets) { g_ld_stats.groups_empty++; return; }
     g_ld_stats.groups_seen++;
     /*
@@ -7259,36 +7943,9 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
      * replace finite-but-wrong native uploads too: the measured failure
      * matrix is finite, yet projects the model thousands of pixels offscreen.
      */
-    if (InterlockedCompareExchange(&g_ld_a010_camera_ready, 0, 0) != 0) {
-        int camera_has_nan = 0;
-        for (u32 slot = 108; slot <= 111 && !camera_has_nan; slot++)
-            for (u32 lane = 0; lane < 4; lane++) {
-                const u32 bits = g.rsx.constants[slot][lane];
-                if ((bits & 0x7F800000u) == 0x7F800000u &&
-                    (bits & 0x007FFFFFu) != 0) {
-                    camera_has_nan = 1;
-                    break;
-                }
-            }
-        if (camera_has_nan || g_yz_runtime_config.a010_start_reference ||
-            InterlockedCompareExchange(
-                &g_yz_a010_reference_camera_active, 0, 0) != 0) {
-            for (u32 i = 0; i < 16; i++)
-                g.rsx.constants[108 + i / 4][i % 4] =
-                    g_ld_a010_camera_bits[i];
-            static u64 repairs = 0;
-            repairs++;
-            if (repairs <= 16 || (repairs & (repairs - 1)) == 0) {
-                fprintf(stderr,
-                        "[a010-rsx-camera-repair] n=%llu frame=%u "
-                        "c108=%08X/%08X/%08X/%08X\n",
-                        (unsigned long long)repairs, g_ld_frames,
-                        g.rsx.constants[108][0], g.rsx.constants[108][1],
-                        g.rsx.constants[108][2], g.rsx.constants[108][3]);
-                fflush(stderr);
-            }
-        }
-    }
+    if (LD_UNLIKELY(InterlockedCompareExchange(
+            &g_ld_a010_camera_ready, 0, 0) != 0))
+        ld_a010_repair_camera_if_needed();
     const u32 prim = g.rsx.current_primitive;
     rsx_vertex_layout_plan used_layout;
     ld_current_vertex_layout(&used_layout);
@@ -7334,7 +7991,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
         return;
     }
 
-    live_a010_geom_trace(prim, n_tri);
+    if (LD_UNLIKELY(prim == PRIM_TRIANGLE_STRIP && n_tri == 270))
+        live_a010_geom_trace(prim, n_tri);
 
     const u32 vertex_stride =
         ld_vertex_compact_payload() ? used_layout.stride : VERT_STRIDE;
@@ -7428,108 +8086,35 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     /* LD_SKIP_SAMPLING=<hex offset>: drop draws that sample a texture at that
      * offset. Debug only -- removing a post-process pass shows whether the
      * scene under it has any colour at all. */
-    { static int64_t skip = -2;
-      if (skip == -2) { const char* e = getenv("LD_SKIP_SAMPLING"); skip = e ? (int64_t)strtoul(e, 0, 16) : -1; }
-      if (skip >= 0)
-          for (u32 u = 0; u < 16; u++) {
-              rsx_dsp_texture st; rsx_dsp_get_texture(&g.rsx, u, &st);
-              if (st.enabled && st.offset == (u32)skip) return;
-          } }
-    /* LD_TRACE_PSO=<hex key>: raw vertex attributes + unit-0 texels of the
-     * first three draws with that CSV pso_key. */
-    { static u64 tk = 1; static int tn;
-      if (tk == 1) { const char* e = getenv("LD_TRACE_PSO"); tk = e ? _strtoui64(e, 0, 16) : 0; }
-      if (tk && live_legacy_pso_key() == tk && tn >= 3) {
-          static u32 every;
-          if (dc.inl && (++every % 60) == 0)
-              fprintf(stderr, "[pso-trace] frame=%u col=%02X%02X%02X%02X\n", g_ld_frames,
-                      dc.inl[16], dc.inl[17], dc.inl[18], dc.inl[19]);
-      }
-      /* LD_TRACE_PSO_FROM=<frame>: the first three draws at or after that
-       * frame -- a PSO's first uses can predate the data it later draws. */
-      static long tfrom = -1;
-      if (tfrom < 0) { const char* e = getenv("LD_TRACE_PSO_FROM"); tfrom = e ? atol(e) : 0; }
-      if (tk && tn < 3 && live_legacy_pso_key() == tk && (long)g_ld_frames >= tfrom) {
-          tn++;
-          if (dc.inl) {
-              fprintf(stderr, "[pso-trace] inline stride=%u bytes=%u:", dc.inl_stride, dc.inl_bytes);
-              for (u32 k = 0; k < dc.inl_bytes && k < 6 * dc.inl_stride; k++)
-                  fprintf(stderr, "%s%02X", (k % dc.inl_stride) ? "" : " |", dc.inl[k]);
-              fprintf(stderr, "\n");
-          }
-          for (u32 ai = 0; ai < 16; ai++) {
-              rsx_dsp_vertex_attr va; rsx_dsp_get_vertex_attr(&g.rsx, ai, &va);
-              if (!va.type) continue;
-              fprintf(stderr, "[pso-trace] attr%u type=%u size=%u stride=%u loc=%u off=0x%X:",
-                      ai, va.type, va.size, va.stride, va.location, va.offset);
-              for (u32 vi = 0; vi < 6; vi++) {
-                  const u8* p = guest_ptr(va.location, va.offset + vi * va.stride, 16);
-                  if (!p) break;
-                  fprintf(stderr, " |");
-                  for (u32 k = 0; k < (va.type == RSX_VTX_TYPE_FLOAT ? 4u * va.size : 4u) && k < 16; k++)
-                      fprintf(stderr, "%02X", p[k]);
-              }
-              fprintf(stderr, "\n");
-          }
-          /* The raw array registers and base (the attrN lines above print the
-           * decoded offset only), and the constant colour a disabled attr3
-           * feeds -- the two things a draw that vanishes is usually missing. */
-          fprintf(stderr, "[pso-trace] vdata base_offset=0x%X base_index=%u raw attr0 off=0x%08X fmt=0x%08X\n",
-                  rsx_dsp_vertex_data_base_offset(&g.rsx), rsx_dsp_vertex_data_base_index(&g.rsx),
-                  rsx_dsp_reg(&g.rsx, 0x1680), rsx_dsp_reg(&g.rsx, 0x1740));
-          { float d3[4]; rsx_dsp_vertex_default(&g.rsx, 3, d3);
-            fprintf(stderr, "[pso-trace] attr3 const=%g %g %g %g\n", d3[0], d3[1], d3[2], d3[3]); }
-          /* Every non-zero transform constant (raw words), so the VS can be
-           * evaluated offline against exactly what this draw saw. */
-          for (u32 q = 0; q < 512; q++) {
-              const u32* w = g.rsx.constants[q];
-              if (!(w[0] | w[1] | w[2] | w[3])) continue;
-              fprintf(stderr, "[pso-const] %u %08X %08X %08X %08X\n", q, w[0], w[1], w[2], w[3]);
-          }
-          for (u32 ai = 0; ai < 16; ai++) {   /* the constant value each attribute falls back to */
-              float d[4]; rsx_dsp_vertex_default(&g.rsx, ai, d);
-              fprintf(stderr, "[pso-vdef] %u %g %g %g %g\n", ai, d[0], d[1], d[2], d[3]);
-          }
-          { u32 fl = 0; const u32 fo = rsx_dsp_fragment_program(&g.rsx, &fl);
-            const u8* fp = guest_ptr(fl, fo, 16 * 16);
-            if (fp) { fprintf(stderr, "[pso-trace] fp %u:0x%X:", fl, fo);
-                      for (u32 k = 0; k < 16 * 16; k++) fprintf(stderr, "%s%02X", (k & 15) ? "" : " ", fp[k]);
-                      fprintf(stderr, "\n"); } }
-          rsx_dsp_texture t0; rsx_dsp_get_texture(&g.rsx, 0, &t0);
-          const u8* tp = guest_ptr(t0.location, t0.offset, 32);
-          if (tp) { { rsx_dsp_texture t1; rsx_dsp_get_texture(&g.rsx, 1, &t1); fprintf(stderr, "[pso-trace] outmask=0x%X inmask=0x%X tex0 fmt=0x%X remap=0x%X wrap=0x%X border=0x%08X filter=0x%X tex1 remap=0x%X wrap=0x%X:", rsx_dsp_reg(&g.rsx, 0x1FF4), rsx_dsp_reg(&g.rsx, 0x1FF0), t0.format, t0.remap, t0.wrap, rsx_dsp_reg(&g.rsx, 0x1A1C), t0.filter, t1.remap, t1.wrap); }
-                    for (u32 k = 0; k < 32; k++) fprintf(stderr, "%02X", tp[k]);
-                    fprintf(stderr, "\n"); }
-      } }
+    if (LD_UNLIKELY(ld_skip_sampling_active()) &&
+        ld_skip_sampling_drops_draw())
+        return;
+    if (LD_UNLIKELY(ld_trace_pso_active()))
+        ld_trace_pso_draw();
     /* LD_FORCE_VA=1: debug -- inline draws whose UB4 vertex colour (attr 3)
      * has alpha 0 everywhere get alpha 255, to see what a faded-out element is. */
-    { static int fva = -1; if (fva < 0) fva = getenv("LD_FORCE_VA") ? 1 : 0;
-      if (fva && dc.inl && dc.inl_stride) {
-          rsx_dsp_vertex_attr va; rsx_dsp_get_vertex_attr(&g.rsx, 3, &va);
-          if (va.type == RSX_VTX_TYPE_UNORM8 && va.size == 4) {
-              u32 amax = 0;
-              for (u32 o = dc.inl_off[3] + 3; o < dc.inl_bytes; o += dc.inl_stride)
-                  if (dc.inl[o] > amax) amax = dc.inl[o];
-              if (!amax)
-                  for (u32 o = dc.inl_off[3] + 3; o < dc.inl_bytes; o += dc.inl_stride)
-                      ((u8*)dc.inl)[o] = 255;
-          } } }
+    if (LD_UNLIKELY(ld_force_va_enabled()))
+        ld_force_va_patch_inline();
     /* LD_SKIP_PSO=<hex key>: drop draws with that CSV pso_key. Debug only. */
     { static u64 skipk = 1;
       if (skipk == 1) { const char* e = getenv("LD_SKIP_PSO"); skipk = e ? _strtoui64(e, 0, 16) : 0; }
       if (skipk && live_legacy_pso_key() == skipk) return; }
+    /* Decode the surface/viewport once per draw: the MRT setup, depth lookup
+     * and viewport transform below all read this same snapshot. */
+    rsx_dsp_surface sf;
+    rsx_dsp_viewport vp;
+    rsx_dsp_get_surface(&g.rsx, &sf);
+    rsx_dsp_get_viewport(&g.rsx, &vp);
     /* MRT: colour targets B..D, resolved (and created) here, before any of
      * this draw's commands are recorded. They share A's format and clip. */
     u32 mrt[4] = { target, 0, 0, 0 };
     u32 n_mrt = 1;
     {
-        rsx_dsp_surface msf;
-        rsx_dsp_get_surface(&g.rsx, &msf);
-        const u32 want = ld_rt_count(msf.color_target);
+        const u32 want = ld_rt_count(sf.color_target);
         for (u32 r = 1; r < want; r++) {
-            const u32 s = surface_get(msf.color_location[r], msf.color_offset[r],
-                                      msf.clip_w, msf.clip_h,
-                                      msf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
+            const u32 s = surface_get(sf.color_location[r], sf.color_offset[r],
+                                      sf.clip_w, sf.clip_h,
+                                      sf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
                                           ? DXGI_FORMAT_R16G16B16A16_FLOAT
                                           : DXGI_FORMAT_R8G8B8A8_UNORM);
             if (s == LD_INVALID_SURFACE || s == target) break;
@@ -7541,10 +8126,6 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
         g_ld_a010_probe_touched |= 1ull << target;
     { static u32 last_target = LD_INVALID_SURFACE;
       if (target != last_target) { ld_trace_target("draw", target, 0); last_target = target; } }
-    rsx_dsp_surface sf;
-    rsx_dsp_viewport vp;
-    rsx_dsp_get_surface(&g.rsx, &sf);
-    rsx_dsp_get_viewport(&g.rsx, &vp);
     const u32 current_zslot = g.depth
         ? zdepth_get(sf.zeta_location, sf.zeta_offset, sf.clip_w, sf.clip_h)
         : 0;
@@ -7554,44 +8135,20 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     u32 texture_mask = 0;
     for (u32 u = 0; u < SRV_TABLE_SIZE; u++) slots[u] = SRV_WHITE;
     for (u32 u = 0; u < SMP_TABLE_SIZE; u++) smp_slots[u] = SMP_DEFAULT;
-    /* LD_UNITS=1: every enabled texture unit of every draw that samples PS1
-     * VRAM, once per distinct combination.
-     *
-     * ps1_netemu's display composite is a Cg program picked from seven
-     * (CG_fp_gradient / orientation / mofix / smart / upscale / upscale_smart /
-     * sharpen) and its uniforms are texture0, texture1 and hwidth -- TWO
-     * textures. Every probe here so far has looked at unit 0 only, so "the
-     * renderer reads the right bytes" was never actually tested for the second
-     * one. This lists them. */
-    { static int lu = -1; static u32 seen[8]; static int ns;
-      if (lu < 0) lu = getenv("LD_UNITS") ? 1 : 0;
-      if (lu) {
-          u32 key = 0; int ps1 = 0;
-          for (u32 q = 0; q < SRV_TABLE_SIZE; q++) {
-              rsx_dsp_texture tq; rsx_dsp_get_texture(&g.rsx, q, &tq);
-              if (!tq.enabled) continue;
-              key = key * 31u + (tq.offset ^ (tq.format << 8) ^ (q << 24));
-              if (tq.location == 1u && tq.offset >= 0x400000u &&
-                  tq.offset < 0x480000u) ps1 = 1;
-          }
-          if (ps1) {
-              int fresh = 1;
-              for (int z = 0; z < ns; z++) if (seen[z] == key) fresh = 0;
-              if (fresh && ns < 8) {
-                  seen[ns++] = key;
-                  fprintf(stderr, "[units] draw sampling PS1 VRAM:");
-                  for (u32 q = 0; q < SRV_TABLE_SIZE; q++) {
-                      rsx_dsp_texture tq; rsx_dsp_get_texture(&g.rsx, q, &tq);
-                      if (!tq.enabled) continue;
-                      fprintf(stderr, " u%u[%u:0x%08X fmt=0x%02X %ux%u p=%u]",
-                              q, tq.location, tq.offset, tq.format,
-                              tq.width, tq.height, tq.pitch);
-                  }
-                  fprintf(stderr, "\n");
-              }
-          }
-      } }
+    if (LD_UNLIKELY(ld_units_enabled()))
+        ld_units_trace_draw();
+    const int ps1_buf0 = ld_ps1_buf0_enabled();
+    const int uvdbg = ld_uvdbg_enabled();
+    const int alias_dbg_hit = ld_alias_dbg_enabled();
+#if defined(YZ_PERF_CLEAN)
+    const int alias_dbg_miss = 0;
+#else
+    const int alias_dbg_miss = alias_dbg_hit;
+#endif
     for (u32 u = 0; u < SRV_TABLE_SIZE; u++) {
+        if (!(rsx_dsp_reg(&g.rsx, M_TEX_OFFSET + u * 0x20u +
+                          M_TEX_CONTROL0) >> 31))
+            continue;
         rsx_dsp_texture t; rsx_dsp_get_texture(&g.rsx, u, &t);
         /* LD_PS1_BUF0=1 -- DIAGNOSTIC, not a fix. Force a 24-bit PS1 VRAM
          * bind at buffer 1 (offset 0x4003C0) to sample buffer 0 (0x400000).
@@ -7603,10 +8160,9 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
          * If forcing buffer 0 puts a picture back on screen the flip is the bug;
          * if the screen stays blank it is not. Nothing else distinguishes those
          * two, and the override is one line. */
-        { static int fb0 = -1;
-          if (fb0 < 0) fb0 = getenv("LD_PS1_BUF0") ? 1 : 0;
-          if (fb0 && t.location == 1u && t.offset == 0x4003C0u)
-              t.offset = 0x400000u; }
+        if (LD_UNLIKELY(ps1_buf0) && t.location == 1u &&
+            t.offset == 0x4003C0u)
+            t.offset = 0x400000u;
         if (!t.enabled) continue;
         texture_mask |= 1u << u;
         smp_slots[u] = sampler_slot(&t, sampler_key(&t));
@@ -7638,82 +8194,11 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
               }
           } }
         /* LD_UVDBG=1: the texture coordinates of the draw that samples the PS1
-         * framebuffer. Placed here rather than in fetch_batches because that
-         * function is not on this draw's path -- probing it printed nothing at
-         * all, which is how that was established.
-         *
-         * This is the last unmeasured link: the PS3 side binds all 1024x512 of
-         * PS1 VRAM as ONE texture, so which part reaches the screen is decided
-         * entirely by these UVs, and every pixel the PS1 draws lives at
-         * x >= 640 while columns 0..639 are black. */
-        { static int uvd = -1;
-          if (uvd < 0) uvd = getenv("LD_UVDBG") ? 1 : 0;
-          if (uvd && t.location == 1u && t.offset == 0x400000u) {
-              static unsigned long n = 0;
-              if ((n < 4 && n++ < 4)) {
-                  const u32 vbase = rsx_dsp_vertex_data_base_offset(&g.rsx);
-                  fprintf(stderr, "[uvdbg] unit=%u ps1fb %ux%u pitch=%u fmt=0x%02X"
-                                  " base=0x%X target=%u\n",
-                          u, t.width, t.height, t.pitch, t.format,
-                          vbase, target);
-                  /* The GPU state that can silently discard a draw. Clears are
-                   * visible on these surfaces and the draws are not, so one of
-                   * these is throwing the fragments away. */
-                  { const u32 sch = rsx_dsp_reg(&g.rsx, M_SCISSOR_HORIZONTAL);
-                    const u32 scv = rsx_dsp_reg(&g.rsx, M_SCISSOR_VERTICAL);
-                    fprintf(stderr, "[uvdbg]   vp=(%u,%u %ux%u) scale=(%.2f %.2f)"
-                                    " xlate=(%.2f %.2f) scissor=(%u+%u, %u+%u)"
-                                    " depth_test=%u zwrite=%u zfunc=0x%X"
-                                    " colmask=0x%08X blend=%u cull=%u/%u"
-                                    " surf=%ux%u\n",
-                            vp.x, vp.y, vp.w, vp.h,
-                            vp.scale[0], vp.scale[1],
-                            vp.translate[0], vp.translate[1],
-                            sch & 0xFFFFu, sch >> 16, scv & 0xFFFFu, scv >> 16,
-                            rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u,
-                            rsx_dsp_reg(&g.rsx, 0x0A78) & 1u,
-                            rsx_dsp_reg(&g.rsx, 0x0A7C),
-                            rsx_dsp_reg(&g.rsx, M_COLOR_MASK),
-                            rsx_dsp_reg(&g.rsx, M_BLEND_ENABLE) & 1u,
-                            rsx_dsp_reg(&g.rsx, 0x1918) & 1u,
-                            rsx_dsp_reg(&g.rsx, 0x090C),
-                            sf.clip_w, sf.clip_h);
-                    /* The PS1 framebuffer's fragment program unpacks the
-                     * sampled value arithmetically (NV40 has no integer ops):
-                     *
-                     *   r0 = sample(tex0, tc0 * (1/1024, 1/512))
-                     *   r0 = r0 * fp_constants[0].x + fp_constants[0].y
-                     *   r0 = floor(r0) / 8.0
-                     *   r0 = sign-preserving truncate
-                     *   r0 = r0 * fp_constants[1].x + fp_constants[1].y
-                     *
-                     * So the output depends entirely on those two constants.
-                     * Wrong or absent, it produces exactly the repeating stripe
-                     * pattern the composite currently shows. */
-                    fprintf(stderr, "[uvdbg]   fp_const count=%u mode=%c"
-                                    " c0=(%.6f %.6f %.6f %.6f)"
-                                    " c1=(%.6f %.6f %.6f %.6f)\n",
-                            g.fp_constants.count, g.fp_constant_mode,
-                            ld_c2f(g.fp_constants.count > 0u ? g.fp_constants.values[0][0] : 0u),
-                            ld_c2f(g.fp_constants.count > 0u ? g.fp_constants.values[0][1] : 0u),
-                            ld_c2f(g.fp_constants.count > 0u ? g.fp_constants.values[0][2] : 0u),
-                            ld_c2f(g.fp_constants.count > 0u ? g.fp_constants.values[0][3] : 0u),
-                            ld_c2f(g.fp_constants.count > 1u ? g.fp_constants.values[1][0] : 0u),
-                            ld_c2f(g.fp_constants.count > 1u ? g.fp_constants.values[1][1] : 0u),
-                            ld_c2f(g.fp_constants.count > 1u ? g.fp_constants.values[1][2] : 0u),
-                            ld_c2f(g.fp_constants.count > 1u ? g.fp_constants.values[1][3] : 0u));
-                  }
-                  for (u32 vi = 0; vi < 4; vi++) {
-                      float pos[4] = {0,0,0,1}, tc[4] = {0,0,0,1};
-                      const int okp = fetch_attr(0, vbase, vi, 0, pos);
-                      const int okt = fetch_attr(8, vbase, vi, 0, tc);
-                      fprintf(stderr, "[uvdbg]   v%u pos%s(%.1f %.1f) tc%s(%.4f %.4f)\n",
-                              vi, okp ? "" : "!", pos[0], pos[1],
-                              okt ? "" : "!", tc[0], tc[1]);
-                  }
-              }
-          } }
-        if (sampled < 0 && LD_DIAG_ENABLED("LD_ALIAS_DBG")) {
+         * framebuffer. Kept out of line so the per-unit loop stays compact. */
+        if (LD_UNLIKELY(uvdbg) && t.location == 1u &&
+            t.offset == 0x400000u)
+            ld_uvdbg_emit(u, &t, target, &vp, &sf);
+        if (sampled < 0 && alias_dbg_miss) {
             static u32 n_dbg = 0;
             if ((n_dbg < 24 && n_dbg++ < 24)) {
                 fprintf(stderr, "[alias-miss] tex %u:0x%08X fmt=0x%02X %ux%u target=%u surf:",
@@ -7737,9 +8222,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
              * surf=N] in the frame stats) had no way to show WHY. Guitar Hero
              * III does that: every bind lands on a surface and not one real
              * texture is ever created, so the screen stays black. */
-            static int alias_dbg = -1;
-            if (alias_dbg < 0) alias_dbg = getenv("LD_ALIAS_DBG") != NULL;
-            if (alias_dbg) {
+            if (alias_dbg_hit) {
                 static u32 n_hit = 0;
                 if ((n_hit < 24 && n_hit++ < 24))
                     fprintf(stderr, "[alias-hit] tex %u:0x%08X fmt=0x%02X %ux%u "
@@ -8101,7 +8584,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
 static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
 {
     (void)user; (void)r;
-    if (g_ld_movie_mode && !ld_movie_composite_ui_enabled()) return;
+    if (LD_UNLIKELY(g_ld_movie_mode) && !ld_movie_composite_ui_enabled()) return;
     g_ld_stats.clears++;
     const u32 target = current_surface();
     if (target == LD_INVALID_SURFACE) { g_ld_stats.clear_drop_surface++; return; }
@@ -8681,6 +9164,71 @@ void rsx_live_draw_set_display_buffer(
             buffer_id, location, offset, pitch, width, height);
 }
 
+static int g_ld_state_trace = -1;
+
+static LD_ALWAYS_INLINE int ld_state_trace_enabled(void)
+{
+    if (LD_UNLIKELY(g_ld_state_trace < 0))
+        g_ld_state_trace = getenv("RSX_VERTEX_STATE_TRACE") ? 1 : 0;
+    return g_ld_state_trace;
+}
+
+static LD_NOINLINE void ld_method_state_trace(u32 method, u32 arg)
+{
+    static u32 state_trace_lines = 0;
+    if (state_trace_lines >= 512)
+        return;
+    const u32 canonical = method & 0x1FFCu;
+    const int vertex_texture =
+        canonical >= 0x0900u && canonical < 0x0980u;
+    const int vertex_format =
+        canonical >= 0x1740u && canonical < 0x1780u;
+    const int frequency_divider = canonical == 0x1FC0u;
+    if (vertex_texture || vertex_format || frequency_divider) {
+        fprintf(stderr,
+                "[rsx-vstate] frame=%u raw=0x%04X sub=%u canonical=0x%04X "
+                "arg=0x%08X\n",
+                g_ld_frames, method & 0xFFFFu, (method >> 13) & 7u,
+                canonical, arg);
+        fflush(stderr);
+        state_trace_lines++;
+    }
+}
+
+static LD_NOINLINE void ld_method_serialized(
+    u32 method, u32 arg, int composite)
+{
+    for (;;) {
+        if (g_ld_movie_mode || g_ld_host_waiting) {
+            while (g_ld_host_waiting)
+                SwitchToThread();
+            AcquireSRWLockExclusive(&g_ld_access_lock);
+            if (!g.ready) {
+                ReleaseSRWLockExclusive(&g_ld_access_lock);
+                return;
+            }
+            if (g_ld_movie_mode && !composite) {
+                if (!ld_movie_track_rsx_enabled()) {
+                    ReleaseSRWLockExclusive(&g_ld_access_lock);
+                    return;
+                }
+            }
+            rsx_dispatch_method(&g.rsx, method, arg);
+            ReleaseSRWLockExclusive(&g_ld_access_lock);
+            return;
+        }
+        InterlockedIncrement(&g_ld_guest_active);
+        MemoryBarrier();
+        if (!g_ld_movie_mode && !g_ld_host_waiting) {
+            if (g.ready)
+                rsx_dispatch_method(&g.rsx, method, arg);
+            InterlockedDecrement(&g_ld_guest_active);
+            return;
+        }
+        InterlockedDecrement(&g_ld_guest_active);
+    }
+}
+
 void rsx_live_draw_method(u32 method, u32 arg)
 {
     /* Bounded ingress trace for the a010 live-vs-capture comparison.  Keep the
@@ -8688,70 +9236,18 @@ void rsx_live_draw_method(u32 method, u32 arg)
      * command list binds NV4097 on a different subchannel, feeding the raw
      * 0x2xxx-shifted method into the canonical dispatcher silently stores the
      * state in the wrong register bank. */
-    static int state_trace = -1;
-    static u32 state_trace_lines = 0;
-    if (state_trace < 0)
-        state_trace = getenv("RSX_VERTEX_STATE_TRACE") ? 1 : 0;
-    if (state_trace && state_trace_lines < 512) {
-        const u32 canonical = method & 0x1FFCu;
-        const int vertex_texture =
-            canonical >= 0x0900u && canonical < 0x0980u;
-        const int vertex_format =
-            canonical >= 0x1740u && canonical < 0x1780u;
-        const int frequency_divider = canonical == 0x1FC0u;
-        if (vertex_texture || vertex_format || frequency_divider) {
-            fprintf(stderr,
-                    "[rsx-vstate] frame=%u raw=0x%04X sub=%u canonical=0x%04X "
-                    "arg=0x%08X\n",
-                    g_ld_frames, method & 0xFFFFu, (method >> 13) & 7u,
-                    canonical, arg);
-            fflush(stderr);
-            state_trace_lines++;
-        }
-    }
+    if (LD_UNLIKELY(ld_state_trace_enabled()))
+        ld_method_state_trace(method, arg);
 
     const int composite = ld_movie_composite_ui_enabled();
-    const int serialized = composite || g_ld_debug_layer_enabled;
-    if (serialized) {
-        for (;;) {
-            if (g_ld_movie_mode || g_ld_host_waiting) {
-                while (g_ld_host_waiting)
-                    SwitchToThread();
-                AcquireSRWLockExclusive(&g_ld_access_lock);
-                if (!g.ready) {
-                    ReleaseSRWLockExclusive(&g_ld_access_lock);
-                    return;
-                }
-                if (g_ld_movie_mode && !composite) {
-                    if (g_ld_movie_track_rsx < 0)
-                        g_ld_movie_track_rsx =
-                            getenv("RSX_MOVIE_TRACK") ? 1 : 0;
-                    if (!g_ld_movie_track_rsx) {
-                        ReleaseSRWLockExclusive(&g_ld_access_lock);
-                        return;
-                    }
-                }
-                rsx_dispatch_method(&g.rsx, method, arg);
-                ReleaseSRWLockExclusive(&g_ld_access_lock);
-                return;
-            }
-            InterlockedIncrement(&g_ld_guest_active);
-            MemoryBarrier();
-            if (!g_ld_movie_mode && !g_ld_host_waiting) {
-                if (g.ready)
-                    rsx_dispatch_method(&g.rsx, method, arg);
-                InterlockedDecrement(&g_ld_guest_active);
-                return;
-            }
-            InterlockedDecrement(&g_ld_guest_active);
-        }
+    if (LD_UNLIKELY(composite || g_ld_debug_layer_enabled)) {
+        ld_method_serialized(method, arg, composite);
+        return;
     }
 
-    if (!g.ready) return;
-    if (g_ld_movie_mode) {
-        if (g_ld_movie_track_rsx < 0)
-            g_ld_movie_track_rsx = getenv("RSX_MOVIE_TRACK") ? 1 : 0;
-        if (!g_ld_movie_track_rsx) return;
+    if (LD_UNLIKELY(!g.ready)) return;
+    if (LD_UNLIKELY(g_ld_movie_mode)) {
+        if (!ld_movie_track_rsx_enabled()) return;
     }
     rsx_dispatch_method(&g.rsx, method, arg);
 }
@@ -9405,37 +9901,45 @@ void rsx_live_draw_present(u32 buffer_id)
      * pixels stop. ps1_netemu composites PS1 VRAM into a 720x512 surface and
      * then upscales into the presented 1280x720 one, so the interesting
      * question is which of those is already empty. */
-    { static int done = 0; const char* sd = getenv("LD_SURF_DUMP");
-      u32 at = 1200; { const char* fe = getenv("LD_SURF_DUMP_FRAME");
-                       if (fe) at = (u32)strtoul(fe, 0, 0); }
-      /* LD_SURF_DUMP_ON_VRAM=1 waits for PS1 VRAM to hold a drawn frame instead
-       * of firing at a frame number. Needs PS1_PC=1, which is what samples it. */
-      int gate;
-      { static int onv = -1;
-        if (onv < 0) onv = getenv("LD_SURF_DUMP_ON_VRAM") ? 1 : 0;
-        gate = onv ? (g_ld_ps1_vram_ready != 0) : (g_ld_frames >= at);
-        /* LD_SURF_DUMP_GATE=<file>: fire when <file> appears instead. */
-        static const char* gf = (const char*)-1;
-        if (gf == (const char*)-1) gf = getenv("LD_SURF_DUMP_GATE");
-        /* Re-arms when the file goes away, so each appearance dumps once. */
-        if (gf && sd) { FILE* f = fopen(gf, "rb"); gate = f != NULL; if (f) fclose(f);
-                        if (!gate) done = 0; } }
-      if (sd && sd[0] && !done && gate) {
-          done = 1;
-          for (u32 i = 0; i < g.n_surfaces; i++) {
-              char path[MAX_PATH * 2];
-              snprintf(path, sizeof(path), "%s\\f%06u_surf_%02u_%08X_%ux%u.ppm",
-                       sd, g_ld_frames, i, g.surfaces[i].offset,
-                       g.surfaces[i].w, g.surfaces[i].h);
-              const u64 nb = ld_dump_surface_ppm(path, &g.surfaces[i]);
-              fprintf(stderr, "[surf-dump] slot=%u %u:0x%08X %ux%u nonblack=%llu"
-                              " draw_gen=%u clear_gen=%u\n",
-                      i, g.surfaces[i].location, g.surfaces[i].offset,
-                      g.surfaces[i].w, g.surfaces[i].h,
-                      (unsigned long long)(nb == UINT64_MAX ? 0 : nb),
-                      g.surfaces[i].last_draw_generation,
-                      g.surfaces[i].last_clear_generation);
-          }
+    { static int inited = 0;
+      static const char* sd;
+      static const char* gf;
+      static u32 at = 1200;
+      static int onv;
+      static int done = 0;
+      if (LD_UNLIKELY(!inited)) {
+          inited = 1;
+          sd = getenv("LD_SURF_DUMP");
+          const char* fe = getenv("LD_SURF_DUMP_FRAME");
+          if (fe) at = (u32)strtoul(fe, 0, 0);
+          onv = getenv("LD_SURF_DUMP_ON_VRAM") ? 1 : 0;
+          gf = getenv("LD_SURF_DUMP_GATE");
+      }
+      if (LD_UNLIKELY(sd != NULL)) {
+        /* LD_SURF_DUMP_ON_VRAM=1 waits for PS1 VRAM to hold a drawn frame instead
+         * of firing at a frame number. Needs PS1_PC=1, which is what samples it. */
+        int gate = onv ? (g_ld_ps1_vram_ready != 0) : (g_ld_frames >= at);
+        /* LD_SURF_DUMP_GATE=<file>: fire when <file> appears instead.
+         * Re-arms when the file goes away, so each appearance dumps once. */
+        if (gf) { FILE* f = fopen(gf, "rb"); gate = f != NULL; if (f) fclose(f);
+                  if (!gate) done = 0; }
+        if (sd[0] && !done && gate) {
+            done = 1;
+            for (u32 i = 0; i < g.n_surfaces; i++) {
+                char path[MAX_PATH * 2];
+                snprintf(path, sizeof(path), "%s\\f%06u_surf_%02u_%08X_%ux%u.ppm",
+                         sd, g_ld_frames, i, g.surfaces[i].offset,
+                         g.surfaces[i].w, g.surfaces[i].h);
+                const u64 nb = ld_dump_surface_ppm(path, &g.surfaces[i]);
+                fprintf(stderr, "[surf-dump] slot=%u %u:0x%08X %ux%u nonblack=%llu"
+                                " draw_gen=%u clear_gen=%u\n",
+                        i, g.surfaces[i].location, g.surfaces[i].offset,
+                        g.surfaces[i].w, g.surfaces[i].h,
+                        (unsigned long long)(nb == UINT64_MAX ? 0 : nb),
+                        g.surfaces[i].last_draw_generation,
+                        g.surfaces[i].last_clear_generation);
+            }
+        }
       } }
     /* LD_FRAME_DUMP=<dir> [+ LD_FRAME_DUMP_EVERY=<n>, default 300]: write the
      * PRESENTED surface to a .ppm every n flips. The engine could already dump

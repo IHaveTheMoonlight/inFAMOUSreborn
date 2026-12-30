@@ -1,0 +1,426 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Unit, edge-case, OOB and zero-allocation tests for
+// resampler_sinc_fast.blood. Every test name contains "resampler_sinc" so
+//   blood test ps3_hle_audio -k resampler_sinc
+// runs the complete suite.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn lsnc_t_abs(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 - x } else { x }
+}
+
+@inline
+@overflow(wrap)
+priv fn lsnc_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    lsnc_t_abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn lsnc_t_all_equal(buf: [f32], n: u64, expected: f32) -> bool {
+    let ok: bool = true
+    let i: u64 = 0u64
+    while i < n {
+        if buf[i] != expected {
+            ok = false
+        }
+        i = i + 1u64
+    }
+    ok
+}
+
+// Zero-allocation budget wrappers (the public kernels also carry @budget).
+@budget(max_heap_allocs: 0)
+priv fn lsnc_t_z_lanczos(
+    src: [f32],
+    src_len: u32,
+    mut dst: [f32],
+    dst_len: u32,
+    start_pos: f32,
+    step: f32,
+) -> i32 {
+    native_audio_resample_lanczos2_mono(
+        src, src_len, mut dst, dst_len, start_pos, step,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lsnc_t_z_lr_to_ms(
+    left: [f32],
+    right: [f32],
+    mut mid: [f32],
+    mut side: [f32],
+    count: u32,
+) -> i32 {
+    native_audio_lr_to_ms_f32x4(left, right, mut mid, mut side, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lsnc_t_z_ms_to_lr(
+    mid: [f32],
+    side: [f32],
+    mut left: [f32],
+    mut right: [f32],
+    count: u32,
+) -> i32 {
+    native_audio_ms_to_lr_f32x4(mid, side, mut left, mut right, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lsnc_t_z_all(
+    src: [f32],
+    mut dst: [f32],
+    left: [f32],
+    right: [f32],
+    mut mid: [f32],
+    mut side: [f32],
+    mut left_out: [f32],
+    mut right_out: [f32],
+) -> (i32, i32, i32) {
+    let a = native_audio_resample_lanczos2_mono(
+        src, 4u32, mut dst, 4u32, 0.0f32, 0.5f32,
+    )
+    let b = native_audio_lr_to_ms_f32x4(left, right, mut mid, mut side, 4u32)
+    let c = native_audio_ms_to_lr_f32x4(mid, side, mut left_out, mut right_out, 4u32)
+    (a, b, c)
+}
+
+// ============================================================================
+// Lanczos-2 mono resampler: DC preservation, integer step, 2x upsampling
+// ============================================================================
+
+test "resampler_sinc_fast lanczos2 preserves constant DC signal" {
+    let src: [f32; 9] = [0.75f32; 9]
+    let dst: [f32; 17] = [-1.0f32; 17]
+    let rc = lsnc_t_z_lanczos(src, 9u32, mut dst, 17u32, 0.0f32, 0.5f32)
+    assert rc == 17i32
+    for i in 0u64..17u64 {
+        assert lsnc_t_approx(dst[i], 0.75f32, 0.00001f32)
+    }
+
+    // Fractional start and non-unit step still preserve DC exactly.
+    let dst2: [f32; 12] = [0.0f32; 12]
+    let rc2 = lsnc_t_z_lanczos(src, 9u32, mut dst2, 12u32, 1.25f32, 0.73f32)
+    assert rc2 == 12i32
+    for i in 0u64..12u64 {
+        assert lsnc_t_approx(dst2[i], 0.75f32, 0.00001f32)
+    }
+
+    // Negative DC level is preserved too.
+    let neg_src: [f32; 6] = [-0.5f32; 6]
+    let neg_dst: [f32; 10] = [0.0f32; 10]
+    let rc3 = lsnc_t_z_lanczos(neg_src, 6u32, mut neg_dst, 10u32, 0.0f32, 0.5f32)
+    assert rc3 == 10i32
+    for i in 0u64..10u64 {
+        assert lsnc_t_approx(neg_dst[i], -0.5f32, 0.00001f32)
+    }
+}
+
+test "resampler_sinc_fast lanczos2 integer step reproduces input samples" {
+    let src: [f32; 8] = [
+        0.0f32, 0.25f32, -0.5f32, 0.75f32,
+        -1.0f32, 0.125f32, -0.375f32, 0.625f32,
+    ]
+    let dst: [f32; 8] = [9.0f32; 8]
+    let rc = lsnc_t_z_lanczos(src, 8u32, mut dst, 8u32, 0.0f32, 1.0f32)
+    assert rc == 8i32
+    for i in 0u64..8u64 {
+        assert lsnc_t_approx(dst[i], src[i], 0.00001f32)
+    }
+
+    // Non-zero integer start position and trailing dst slots untouched.
+    let dst2: [f32; 10] = [7.0f32; 10]
+    let rc2 = lsnc_t_z_lanczos(src, 8u32, mut dst2, 6u32, 1.0f32, 1.0f32)
+    assert rc2 == 6i32
+    for i in 0u64..6u64 {
+        assert lsnc_t_approx(dst2[i], src[i + 1u64], 0.00001f32)
+    }
+    assert dst2[6u64] == 7.0f32 && dst2[7u64] == 7.0f32
+    assert dst2[8u64] == 7.0f32 && dst2[9u64] == 7.0f32
+
+    // Positions at or past the final sample clamp to the last source sample.
+    let edge_dst: [f32; 4] = [0.0f32; 4]
+    let rc3 = lsnc_t_z_lanczos(src, 8u32, mut edge_dst, 4u32, 6.0f32, 1.0f32)
+    assert rc3 == 4i32
+    assert lsnc_t_approx(edge_dst[0u64], src[6u64], 0.00001f32)
+    for i in 1u64..4u64 {
+        assert lsnc_t_approx(edge_dst[i], src[7u64], 0.00001f32)
+    }
+}
+
+test "resampler_sinc_fast lanczos2 2x upsample interpolates ramp and sine" {
+    // Linear ramp: interior Lanczos-2 output reproduces the exact position,
+    // including midpoints between samples.
+    let ramp: [f32; 12] = [0.0f32; 12]
+    for i in 0u64..12u64 {
+        ramp[i] = i.to_f32()
+    }
+    let out: [f32; 22] = [-99.0f32; 22]
+    let rc = lsnc_t_z_lanczos(ramp, 12u32, mut out, 22u32, 0.0f32, 0.5f32)
+    assert rc == 22i32
+    // Positions 1.0 .. 9.5 have all four taps in bounds.
+    for j in 2u64..20u64 {
+        let pos = j.to_f32() * 0.5f32
+        assert lsnc_t_approx(out[j], pos, 0.0001f32)
+    }
+    // Midpoints on the ramp lie strictly between neighboring samples.
+    for j in 1u64..10u64 {
+        let mid = out[j * 2u64 + 1u64]
+        assert mid > ramp[j] && mid < ramp[j + 1u64]
+    }
+
+    // Sine wave: 2x upsampled outputs closely track the continuous signal.
+    let sine: [f32; 16] = [0.0f32; 16]
+    for i in 0u64..16u64 {
+        sine[i] = std.f32.sin(i.to_f32() * 0.3f32)
+    }
+    let out_s: [f32; 30] = [0.0f32; 30]
+    let rc2 = lsnc_t_z_lanczos(sine, 16u32, mut out_s, 30u32, 0.0f32, 0.5f32)
+    assert rc2 == 30i32
+    // Interior positions 2.0 .. 12.0 avoid edge clamping.
+    for j in 4u64..25u64 {
+        let pos = j.to_f32() * 0.5f32
+        let expected = std.f32.sin(pos * 0.3f32)
+        assert lsnc_t_approx(out_s[j], expected, 0.001f32)
+    }
+    // Integer positions reproduce source samples within float precision.
+    for j in 0u64..15u64 {
+        assert lsnc_t_approx(out_s[j * 2u64], sine[j], 0.00001f32)
+    }
+    // Interpolated midpoints are finite and bounded by signal amplitude.
+    for j in 0u64..29u64 {
+        assert std.f32.is_finite(out_s[j])
+        assert lsnc_t_abs(out_s[j]) <= 1.01f32
+    }
+}
+
+// ============================================================================
+// Stereo LR <-> MS conversion: round-trip, mono and opposite phase
+// ============================================================================
+
+test "resampler_sinc_fast lr ms round trip across odd counts" {
+    let counts: [u32; 6] = [0u32, 1u32, 3u32, 4u32, 7u32, 13u32]
+    let left: [f32; 16] = [0.0f32; 16]
+    let right: [f32; 16] = [0.0f32; 16]
+    for i in 0u64..16u64 {
+        left[i] = ((i * 5u64 + 3u64) % 13u64).to_f32() * 0.25f32 - 1.5f32
+        right[i] = ((i * 7u64 + 1u64) % 11u64).to_f32() * 0.25f32 - 1.25f32
+    }
+    for ci in 0u64..6u64 {
+        let count = counts[ci]
+        let n = count.to_u64()
+        let mid: [f32; 16] = [7.0f32; 16]
+        let side: [f32; 16] = [-7.0f32; 16]
+        let left_rt: [f32; 16] = [9.0f32; 16]
+        let right_rt: [f32; 16] = [-9.0f32; 16]
+        assert lsnc_t_z_lr_to_ms(left, right, mut mid, mut side, count) == count.to_i32()
+        assert lsnc_t_z_ms_to_lr(mid, side, mut left_rt, mut right_rt, count) == count.to_i32()
+        for i in 0u64..n {
+            let l = left[i]
+            let r = right[i]
+            assert mid[i] == 0.5f32 * (l + r)
+            assert side[i] == 0.5f32 * (l - r)
+            assert left_rt[i] == l
+            assert right_rt[i] == r
+        }
+        for i in n..16u64 {
+            assert mid[i] == 7.0f32 && side[i] == -7.0f32
+            assert left_rt[i] == 9.0f32 && right_rt[i] == -9.0f32
+        }
+    }
+
+    // General non-dyadic signals round-trip within float precision.
+    let lsin: [f32; 13] = [0.0f32; 13]
+    let rsin: [f32; 13] = [0.0f32; 13]
+    for i in 0u64..13u64 {
+        lsin[i] = std.f32.sin(i.to_f32() * 0.37f32) * 0.8f32
+        rsin[i] = std.f32.cos(i.to_f32() * 0.23f32) * 0.6f32
+    }
+    let mid2: [f32; 13] = [0.0f32; 13]
+    let side2: [f32; 13] = [0.0f32; 13]
+    let left2: [f32; 13] = [0.0f32; 13]
+    let right2: [f32; 13] = [0.0f32; 13]
+    assert lsnc_t_z_lr_to_ms(lsin, rsin, mut mid2, mut side2, 13u32) == 13i32
+    assert lsnc_t_z_ms_to_lr(mid2, side2, mut left2, mut right2, 13u32) == 13i32
+    for i in 0u64..13u64 {
+        assert lsnc_t_approx(left2[i], lsin[i], 0.00001f32)
+        assert lsnc_t_approx(right2[i], rsin[i], 0.00001f32)
+    }
+}
+
+test "resampler_sinc_fast lr ms mono and opposite phase cancellation" {
+    let vals: [f32; 9] = [
+        0.0f32, 0.25f32, -0.5f32, 0.75f32, -1.0f32,
+        0.125f32, -0.875f32, 0.375f32, -0.625f32,
+    ]
+    // Mono (L == R): side cancels to zero, mid equals input.
+    let mid: [f32; 9] = [7.0f32; 9]
+    let side: [f32; 9] = [7.0f32; 9]
+    assert lsnc_t_z_lr_to_ms(vals, vals, mut mid, mut side, 9u32) == 9i32
+    for i in 0u64..9u64 {
+        assert mid[i] == vals[i]
+        assert side[i] == 0.0f32
+    }
+
+    // Opposite phase (R == -L): mid cancels to zero, side equals left.
+    let neg: [f32; 9] = [0.0f32; 9]
+    for i in 0u64..9u64 {
+        neg[i] = 0.0f32 - vals[i]
+    }
+    let mid_opp: [f32; 9] = [7.0f32; 9]
+    let side_opp: [f32; 9] = [7.0f32; 9]
+    assert lsnc_t_z_lr_to_ms(vals, neg, mut mid_opp, mut side_opp, 9u32) == 9i32
+    for i in 0u64..9u64 {
+        assert mid_opp[i] == 0.0f32
+        assert side_opp[i] == vals[i]
+    }
+}
+
+// ============================================================================
+// OOB / invalid parameter rejection leaving outputs untouched
+// ============================================================================
+
+test "resampler_sinc_fast rejects invalid lanczos params without modifying outputs" {
+    let src: [f32; 8] = [0.25f32; 8]
+    let dst: [f32; 8] = [7.0f32; 8]
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let ninf = std.f32.from_bits(0xFF800000u32)
+
+    // Zero source length, including with zero destination length.
+    assert lsnc_t_z_lanczos(src, 0u32, mut dst, 4u32, 0.0f32, 1.0f32) == -1i32
+    assert lsnc_t_all_equal(dst, 8u64, 7.0f32)
+    assert lsnc_t_z_lanczos(src, 0u32, mut dst, 0u32, 0.0f32, 1.0f32) == -1i32
+    assert lsnc_t_all_equal(dst, 8u64, 7.0f32)
+
+    // Source / destination slice shorter than requested length.
+    assert lsnc_t_z_lanczos(src, 9u32, mut dst, 4u32, 0.0f32, 1.0f32) == -1i32
+    assert lsnc_t_all_equal(dst, 8u64, 7.0f32)
+    assert lsnc_t_z_lanczos(src, 8u32, mut dst, 9u32, 0.0f32, 1.0f32) == -1i32
+    assert lsnc_t_all_equal(dst, 8u64, 7.0f32)
+
+    // Non-positive / non-finite step.
+    assert lsnc_t_z_lanczos(src, 8u32, mut dst, 4u32, 0.0f32, 0.0f32) == -1i32
+    assert lsnc_t_all_equal(dst, 8u64, 7.0f32)
+    assert lsnc_t_z_lanczos(src, 8u32, mut dst, 4u32, 0.0f32, -0.5f32) == -1i32
+    assert lsnc_t_all_equal(dst, 8u64, 7.0f32)
+    assert lsnc_t_z_lanczos(src, 8u32, mut dst, 4u32, 0.0f32, std.f32.NAN) == -1i32
+    assert lsnc_t_all_equal(dst, 8u64, 7.0f32)
+    assert lsnc_t_z_lanczos(src, 8u32, mut dst, 4u32, 0.0f32, inf) == -1i32
+    assert lsnc_t_all_equal(dst, 8u64, 7.0f32)
+
+    // Negative / non-finite start position.
+    assert lsnc_t_z_lanczos(src, 8u32, mut dst, 4u32, -0.1f32, 1.0f32) == -1i32
+    assert lsnc_t_all_equal(dst, 8u64, 7.0f32)
+    assert lsnc_t_z_lanczos(src, 8u32, mut dst, 4u32, std.f32.NAN, 1.0f32) == -1i32
+    assert lsnc_t_all_equal(dst, 8u64, 7.0f32)
+    assert lsnc_t_z_lanczos(src, 8u32, mut dst, 4u32, inf, 1.0f32) == -1i32
+    assert lsnc_t_all_equal(dst, 8u64, 7.0f32)
+    assert lsnc_t_z_lanczos(src, 8u32, mut dst, 4u32, ninf, 1.0f32) == -1i32
+    assert lsnc_t_all_equal(dst, 8u64, 7.0f32)
+
+    // Zero destination length with otherwise valid params returns 0 untouched.
+    assert lsnc_t_z_lanczos(src, 8u32, mut dst, 0u32, 0.0f32, 1.0f32) == 0i32
+    assert lsnc_t_all_equal(dst, 8u64, 7.0f32)
+
+    // NaN source samples sanitize to 0 without corrupting output.
+    let nan_src: [f32; 4] = [std.f32.NAN, 1.0f32, 2.0f32, 3.0f32]
+    let nan_dst: [f32; 1] = [9.0f32]
+    assert lsnc_t_z_lanczos(nan_src, 4u32, mut nan_dst, 1u32, 0.0f32, 1.0f32) == 1i32
+    assert lsnc_t_approx(nan_dst[0u64], 0.0f32, 0.00001f32)
+}
+
+test "resampler_sinc_fast rejects invalid lr ms params without modifying outputs" {
+    let a: [f32; 8] = [1.0f32; 8]
+    let b: [f32; 8] = [2.0f32; 8]
+    let short: [f32; 3] = [3.0f32; 3]
+    let m: [f32; 8] = [7.0f32; 8]
+    let s: [f32; 8] = [7.0f32; 8]
+
+    // Each input slice shorter than count.
+    assert lsnc_t_z_lr_to_ms(short, b, mut m, mut s, 4u32) == -1i32
+    assert lsnc_t_all_equal(m, 8u64, 7.0f32) && lsnc_t_all_equal(s, 8u64, 7.0f32)
+    assert lsnc_t_z_lr_to_ms(a, short, mut m, mut s, 4u32) == -1i32
+    assert lsnc_t_all_equal(m, 8u64, 7.0f32) && lsnc_t_all_equal(s, 8u64, 7.0f32)
+
+    // Each output slice shorter than count.
+    let mshort: [f32; 3] = [7.0f32; 3]
+    let sshort: [f32; 3] = [7.0f32; 3]
+    assert lsnc_t_z_lr_to_ms(a, b, mut mshort, mut s, 4u32) == -1i32
+    assert lsnc_t_all_equal(mshort, 3u64, 7.0f32) && lsnc_t_all_equal(s, 8u64, 7.0f32)
+    assert lsnc_t_z_lr_to_ms(a, b, mut m, mut sshort, 4u32) == -1i32
+    assert lsnc_t_all_equal(m, 8u64, 7.0f32) && lsnc_t_all_equal(sshort, 3u64, 7.0f32)
+
+    // Count exceeding i32 return range is rejected.
+    assert lsnc_t_z_lr_to_ms(a, b, mut m, mut s, 0x80000000u32) == -1i32
+    assert lsnc_t_all_equal(m, 8u64, 7.0f32) && lsnc_t_all_equal(s, 8u64, 7.0f32)
+
+    // Each ms_to_lr input/output slice shorter than count.
+    let l: [f32; 8] = [9.0f32; 8]
+    let r: [f32; 8] = [9.0f32; 8]
+    assert lsnc_t_z_ms_to_lr(short, s, mut l, mut r, 4u32) == -1i32
+    assert lsnc_t_all_equal(l, 8u64, 9.0f32) && lsnc_t_all_equal(r, 8u64, 9.0f32)
+    assert lsnc_t_z_ms_to_lr(m, short, mut l, mut r, 4u32) == -1i32
+    assert lsnc_t_all_equal(l, 8u64, 9.0f32) && lsnc_t_all_equal(r, 8u64, 9.0f32)
+
+    let lshort: [f32; 3] = [9.0f32; 3]
+    let rshort: [f32; 3] = [9.0f32; 3]
+    assert lsnc_t_z_ms_to_lr(m, s, mut lshort, mut r, 4u32) == -1i32
+    assert lsnc_t_all_equal(lshort, 3u64, 9.0f32) && lsnc_t_all_equal(r, 8u64, 9.0f32)
+    assert lsnc_t_z_ms_to_lr(m, s, mut l, mut rshort, 4u32) == -1i32
+    assert lsnc_t_all_equal(l, 8u64, 9.0f32) && lsnc_t_all_equal(rshort, 3u64, 9.0f32)
+
+    assert lsnc_t_z_ms_to_lr(m, s, mut l, mut r, 0x80000000u32) == -1i32
+    assert lsnc_t_all_equal(l, 8u64, 9.0f32) && lsnc_t_all_equal(r, 8u64, 9.0f32)
+
+    // Count zero leaves outputs untouched; empty slices are accepted.
+    assert lsnc_t_z_lr_to_ms(a, b, mut m, mut s, 0u32) == 0i32
+    assert lsnc_t_all_equal(m, 8u64, 7.0f32) && lsnc_t_all_equal(s, 8u64, 7.0f32)
+    assert lsnc_t_z_ms_to_lr(m, s, mut l, mut r, 0u32) == 0i32
+    assert lsnc_t_all_equal(l, 8u64, 9.0f32) && lsnc_t_all_equal(r, 8u64, 9.0f32)
+
+    let empty_l: [f32; 0] = []
+    let empty_r: [f32; 0] = []
+    let empty_m: [f32; 0] = []
+    let empty_s: [f32; 0] = []
+    assert lsnc_t_z_lr_to_ms(empty_l, empty_r, mut empty_m, mut empty_s, 0u32) == 0i32
+    let empty_m2: [f32; 0] = []
+    let empty_s2: [f32; 0] = []
+    let empty_l2: [f32; 0] = []
+    let empty_r2: [f32; 0] = []
+    assert lsnc_t_z_ms_to_lr(empty_m2, empty_s2, mut empty_l2, mut empty_r2, 0u32) == 0i32
+}
+
+// ============================================================================
+// Zero heap allocation budget check across all three kernels
+// ============================================================================
+
+test "resampler_sinc_fast kernels run with zero heap allocations" {
+    let src: [f32; 8] = [0.5f32; 8]
+    let dst: [f32; 8] = [0.0f32; 8]
+    let left: [f32; 8] = [0.5f32, 0.25f32, -0.5f32, -0.25f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let right: [f32; 8] = [0.5f32, 0.75f32, 0.5f32, 0.75f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let mid: [f32; 8] = [0.0f32; 8]
+    let side: [f32; 8] = [0.0f32; 8]
+    let left_out: [f32; 8] = [0.0f32; 8]
+    let right_out: [f32; 8] = [0.0f32; 8]
+
+    let (a, b, c) = lsnc_t_z_all(
+        src, mut dst, left, right, mut mid, mut side, mut left_out, mut right_out,
+    )
+    assert a == 4i32 && b == 4i32 && c == 4i32
+    for i in 0u64..4u64 {
+        assert lsnc_t_approx(dst[i], 0.5f32, 0.00001f32)
+    }
+    assert mid[0u64] == 0.5f32 && mid[1u64] == 0.5f32
+    assert mid[2u64] == 0.0f32 && mid[3u64] == 0.25f32
+    assert side[0u64] == 0.0f32 && side[1u64] == -0.25f32
+    assert side[2u64] == -0.5f32 && side[3u64] == -0.5f32
+    for i in 0u64..4u64 {
+        assert left_out[i] == left[i]
+        assert right_out[i] == right[i]
+    }
+}

@@ -1,0 +1,180 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Portable Lanczos-2 Mono Resampler and f32x4 Stereo Mid/Side Kernels
+//
+// 100% hardware-agnostic: uses only portable `std.simd.f32x4` and scalar
+// `std.f32` operations, with zero vendor or ISA intrinsics. Every kernel
+// validates slice bounds and numeric parameters before writing, returns -1i32
+// without modifying outputs on invalid/OOB/NaN input, and performs zero heap
+// allocations (`@budget(max_heap_allocs: 0)`, `@overflow(wrap)`).
+// ============================================================================
+
+priv const lsnc_k_I32_MAX: u64 = 2147483647u64
+priv const lsnc_k_PI: f32 = 3.141592653589793f32
+priv const lsnc_k_EPS: f32 = 1.0e-6f32
+priv const lsnc_k_TWO: f32 = 2.0f32
+
+// Lanczos-2 windowed-sinc kernel: 1 at x == 0, 0 for |x| >= 2, and
+// sinc(x) * sinc(x / 2) elsewhere.
+@inline
+@overflow(wrap)
+priv fn lsnc_k_lanczos2_weight(x: f32) -> f32 {
+    let ax = std.f32.abs(x)
+    if ax < lsnc_k_EPS {
+        return 1.0f32
+    }
+    if ax >= lsnc_k_TWO {
+        return 0.0f32
+    }
+    let px = lsnc_k_PI * x
+    let px_half = px * 0.5f32
+    let sinc = std.f32.sin(px) / px
+    let sinc_half = std.f32.sin(px_half) / px_half
+    sinc * sinc_half
+}
+
+// ============================================================================
+// Public Kernels
+// ============================================================================
+
+/// Resample mono f32 audio with a normalized 4-tap Lanczos-2 kernel.
+/// Output sample `i` samples the source at `pos = start_pos + i * step` using
+/// taps `base + k` for `k in -1..=2` with `base = floor(pos)`, clamping tap
+/// indices to `[0, src_len - 1]`. NaN source samples are treated as 0. For
+/// `dst_len == 0` returns 0 without writing. Returns `dst_len as i32` on
+/// success, or -1i32 without writing on OOB or invalid/NaN/non-positive
+/// arguments.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_resample_lanczos2_mono(
+    src: [f32],
+    src_len: u32,
+    mut dst: [f32],
+    dst_len: u32,
+    start_pos: f32,
+    step: f32,
+) -> i32 {
+    let sf = src_len.to_u64()
+    let df = dst_len.to_u64()
+    if sf == 0u64 || df > lsnc_k_I32_MAX || src.len() < sf || dst.len() < df {
+        return -1i32
+    }
+    if !std.f32.is_finite(start_pos) || start_pos < 0.0f32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(step) || step <= 0.0f32 {
+        return -1i32
+    }
+    if df == 0u64 {
+        return 0i32
+    }
+
+    let last_idx = (sf - 1u64).to_i64()
+    let i: u64 = 0u64
+    while i < df {
+        let pos = start_pos + i.to_f32() * step
+        let base = std.f32.to_i32_sat(std.f32.floor(pos))
+        let base64 = base.to_i64()
+        let sum: f32 = 0.0f32
+        let wsum: f32 = 0.0f32
+        for k in -1i32..=2i32 {
+            let tap = base64 + k.to_i64()
+            let x = pos - tap.to_f32()
+            let w = lsnc_k_lanczos2_weight(x)
+            let clamped = if tap < 0i64 {
+                0i64
+            } else if tap > last_idx {
+                last_idx
+            } else {
+                tap
+            }
+            let s = src[clamped.to_u64()]
+            let sample = if std.f32.is_nan(s) { 0.0f32 } else { s }
+            sum = sum + sample * w
+            wsum = wsum + w
+        }
+        dst[i] = if wsum != 0.0f32 { sum / wsum } else { 0.0f32 }
+        i = i + 1u64
+    }
+    df.to_i32()
+}
+
+/// Convert stereo `left`/`right` into `mid = 0.5 * (left + right)` and
+/// `side = 0.5 * (left - right)` using portable f32x4 with a scalar tail.
+/// Returns `count as i32` on success, or -1i32 without writing on OOB or
+/// invalid arguments.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_lr_to_ms_f32x4(
+    left: [f32],
+    right: [f32],
+    mut mid: [f32],
+    mut side: [f32],
+    count: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > lsnc_k_I32_MAX || left.len() < n || right.len() < n ||
+        mid.len() < n || side.len() < n {
+        return -1i32
+    }
+    let vhalf = std.simd.f32x4.splat(0.5f32)
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let vl = std.simd.f32x4.load_slice(left, i)
+        let vr = std.simd.f32x4.load_slice(right, i)
+        let vm = std.simd.f32x4.mul(std.simd.f32x4.add(vl, vr), vhalf)
+        let vs = std.simd.f32x4.mul(std.simd.f32x4.sub(vl, vr), vhalf)
+        std.simd.f32x4.store_slice(vm, mut mid, i)
+        std.simd.f32x4.store_slice(vs, mut side, i)
+        i = i + 4u64
+    }
+    while i < n {
+        let l = left[i]
+        let r = right[i]
+        mid[i] = 0.5f32 * (l + r)
+        side[i] = 0.5f32 * (l - r)
+        i = i + 1u64
+    }
+    count.to_i32()
+}
+
+/// Convert stereo `mid`/`side` back into `left = mid + side` and
+/// `right = mid - side` using portable f32x4 with a scalar tail.
+/// Returns `count as i32` on success, or -1i32 without writing on OOB or
+/// invalid arguments.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_ms_to_lr_f32x4(
+    mid: [f32],
+    side: [f32],
+    mut left: [f32],
+    mut right: [f32],
+    count: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > lsnc_k_I32_MAX || mid.len() < n || side.len() < n ||
+        left.len() < n || right.len() < n {
+        return -1i32
+    }
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let vm = std.simd.f32x4.load_slice(mid, i)
+        let vs = std.simd.f32x4.load_slice(side, i)
+        let vl = std.simd.f32x4.add(vm, vs)
+        let vr = std.simd.f32x4.sub(vm, vs)
+        std.simd.f32x4.store_slice(vl, mut left, i)
+        std.simd.f32x4.store_slice(vr, mut right, i)
+        i = i + 4u64
+    }
+    while i < n {
+        let m = mid[i]
+        let s = side[i]
+        left[i] = m + s
+        right[i] = m - s
+        i = i + 1u64
+    }
+    count.to_i32()
+}

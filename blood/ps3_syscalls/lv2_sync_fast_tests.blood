@@ -1,0 +1,405 @@
+namespace ps3_syscalls
+
+// ============================================================================
+// Unit, edge-case, bounds and zero-allocation tests for
+// lv2_sync_fast.blood (portable LV2 semaphore, rwlock and 64-bit event-flag
+// state-machine kernels).
+//
+// Every test title contains "lv2_sync" so
+//   blood test ps3_syscalls -k lv2_sync
+// runs the complete suite.
+// Every private helper and constant in this file is prefixed with lv2s_t_.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn lv2s_t_sem_step(mut state2: [i32], op: u32, post_val: i32) -> i32 {
+    native_lv2_sem_step(mut state2, op, post_val)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lv2s_t_rwlock_step(mut state2: [u64], op: u32, tid: u64) -> i32 {
+    native_lv2_rwlock_step(mut state2, op, tid)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lv2s_t_evflag(
+    mut flags_io: [u64],
+    bitptn: u64,
+    wait_mode: u32,
+    clear_mode: u32,
+    mut out_result: [u64],
+) -> i32 {
+    native_lv2_evflag_eval64(mut flags_io, bitptn, wait_mode, clear_mode, mut out_result)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn lv2s_t_zero_alloc_sweep(
+    mut sem: [i32],
+    mut rw: [u64],
+    mut flags: [u64],
+    mut out: [u64],
+) -> i32 {
+    let s0 = native_lv2_sem_step(mut sem, LV2_SEM_OP_TRYWAIT, 0i32)
+    let s1 = native_lv2_sem_step(mut sem, LV2_SEM_OP_POST, 2i32)
+    let s2 = native_lv2_sem_step(mut sem, LV2_SEM_OP_POST, 9i32)
+    let r0 = native_lv2_rwlock_step(mut rw, LV2_RWLOCK_OP_RLOCK, 3u64)
+    let r1 = native_lv2_rwlock_step(mut rw, LV2_RWLOCK_OP_RLOCK, 4u64)
+    let r2 = native_lv2_rwlock_step(mut rw, LV2_RWLOCK_OP_WLOCK, 5u64)
+    let r3 = native_lv2_rwlock_step(mut rw, LV2_RWLOCK_OP_RUNLOCK, 3u64)
+    let r4 = native_lv2_rwlock_step(mut rw, LV2_RWLOCK_OP_RUNLOCK, 4u64)
+    let r5 = native_lv2_rwlock_step(mut rw, LV2_RWLOCK_OP_WLOCK, 5u64)
+    let e0 = native_lv2_evflag_eval64(
+        mut flags,
+        0x8000000000000001u64,
+        LV2_EVFLAG_WAIT_AND,
+        LV2_EVFLAG_CLEAR_MATCHED,
+        mut out,
+    )
+    let e1 = native_lv2_evflag_eval64(
+        mut flags,
+        0x8000000000000001u64,
+        LV2_EVFLAG_WAIT_AND,
+        LV2_EVFLAG_CLEAR_NONE,
+        mut out,
+    )
+    let ok = (s0 == LV2_SYNC_OK)
+        && (s1 == LV2_SYNC_OK)
+        && (s2 == LV2_SYNC_EOVERFLOW)
+        && (r0 == LV2_SYNC_OK)
+        && (r1 == LV2_SYNC_OK)
+        && (r2 == LV2_SYNC_EBUSY)
+        && (r3 == LV2_SYNC_OK)
+        && (r4 == LV2_SYNC_OK)
+        && (r5 == LV2_SYNC_OK)
+        && (e0 == LV2_SYNC_OK)
+        && (e1 == LV2_SYNC_EBUSY)
+    if ok && sem[0] == 4i32 && rw[1] == 5u64 && flags[0] == 0x0000000000000002u64 && out[0] == 0x8000000000000003u64 {
+        LV2_SYNC_OK
+    } else {
+        LV2_SYNC_EINVAL
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1. sys_semaphore state step
+// ----------------------------------------------------------------------------
+
+test "lv2_sync semaphore trywait post overflow empty corrupt" {
+    let state: [i32; 2] = [2i32, 5i32]
+
+    // trywait consumes count until empty.
+    assert(lv2s_t_sem_step(mut state, LV2_SEM_OP_TRYWAIT, 0i32) == LV2_SYNC_OK)
+    assert(state[0] == 1i32 && state[1] == 5i32)
+    assert(lv2s_t_sem_step(mut state, LV2_SEM_OP_TRYWAIT, 0i32) == LV2_SYNC_OK)
+    assert(state[0] == 0i32 && state[1] == 5i32)
+
+    // Empty trywait returns EBUSY and leaves state untouched.
+    assert(lv2s_t_sem_step(mut state, LV2_SEM_OP_TRYWAIT, 0i32) == LV2_SYNC_EBUSY)
+    assert(state[0] == 0i32 && state[1] == 5i32)
+
+    // post adds to count up to max_count.
+    assert(lv2s_t_sem_step(mut state, LV2_SEM_OP_POST, 3i32) == LV2_SYNC_OK)
+    assert(state[0] == 3i32 && state[1] == 5i32)
+    assert(lv2s_t_sem_step(mut state, LV2_SEM_OP_POST, 2i32) == LV2_SYNC_OK)
+    assert(state[0] == 5i32 && state[1] == 5i32)
+
+    // Overflow beyond max_count returns EOVERFLOW without mutating.
+    assert(lv2s_t_sem_step(mut state, LV2_SEM_OP_POST, 1i32) == LV2_SYNC_EOVERFLOW)
+    assert(state[0] == 5i32 && state[1] == 5i32)
+    assert(lv2s_t_sem_step(mut state, LV2_SEM_OP_POST, 0x7FFFFFFFi32) == LV2_SYNC_EOVERFLOW)
+    assert(state[0] == 5i32 && state[1] == 5i32)
+
+    // Non-positive post values are invalid and leave state untouched.
+    assert(lv2s_t_sem_step(mut state, LV2_SEM_OP_POST, 0i32) == LV2_SYNC_EINVAL)
+    assert(lv2s_t_sem_step(mut state, LV2_SEM_OP_POST, -1i32) == LV2_SYNC_EINVAL)
+    assert(lv2s_t_sem_step(mut state, LV2_SEM_OP_POST, -2147483648i32) == LV2_SYNC_EINVAL)
+    assert(state[0] == 5i32 && state[1] == 5i32)
+
+    // Invalid op is rejected without mutation.
+    assert(lv2s_t_sem_step(mut state, 2u32, 1i32) == LV2_SYNC_EINVAL)
+    assert(lv2s_t_sem_step(mut state, 0xFFFFFFFFu32, 1i32) == LV2_SYNC_EINVAL)
+    assert(state[0] == 5i32 && state[1] == 5i32)
+
+    // Full-range post must not overflow i32 arithmetic.
+    let wide: [i32; 2] = [0i32, 0x7FFFFFFFi32]
+    assert(lv2s_t_sem_step(mut wide, LV2_SEM_OP_POST, 0x7FFFFFFFi32) == LV2_SYNC_OK)
+    assert(wide[0] == 0x7FFFFFFFi32 && wide[1] == 0x7FFFFFFFi32)
+    assert(lv2s_t_sem_step(mut wide, LV2_SEM_OP_POST, 1i32) == LV2_SYNC_EOVERFLOW)
+    assert(wide[0] == 0x7FFFFFFFi32)
+
+    // Corrupt state is rejected with EINVAL and left untouched.
+    let bad_max0: [i32; 2] = [0i32, 0i32]
+    assert(lv2s_t_sem_step(mut bad_max0, LV2_SEM_OP_POST, 1i32) == LV2_SYNC_EINVAL)
+    assert(bad_max0[0] == 0i32 && bad_max0[1] == 0i32)
+
+    let bad_max_neg: [i32; 2] = [0i32, -3i32]
+    assert(lv2s_t_sem_step(mut bad_max_neg, LV2_SEM_OP_TRYWAIT, 0i32) == LV2_SYNC_EINVAL)
+    assert(bad_max_neg[0] == 0i32 && bad_max_neg[1] == -3i32)
+
+    let bad_count_neg: [i32; 2] = [-1i32, 4i32]
+    assert(lv2s_t_sem_step(mut bad_count_neg, LV2_SEM_OP_TRYWAIT, 0i32) == LV2_SYNC_EINVAL)
+    assert(bad_count_neg[0] == -1i32 && bad_count_neg[1] == 4i32)
+
+    let bad_count_high: [i32; 2] = [5i32, 4i32]
+    assert(lv2s_t_sem_step(mut bad_count_high, LV2_SEM_OP_POST, 1i32) == LV2_SYNC_EINVAL)
+    assert(bad_count_high[0] == 5i32 && bad_count_high[1] == 4i32)
+
+    // Out-of-bounds slices are rejected without touching elements.
+    let short1: [i32; 1] = [3i32]
+    assert(lv2s_t_sem_step(mut short1, LV2_SEM_OP_TRYWAIT, 0i32) == LV2_SYNC_EINVAL)
+    assert(short1[0] == 3i32)
+    let empty: [i32; 0] = []
+    assert(lv2s_t_sem_step(mut empty, LV2_SEM_OP_TRYWAIT, 0i32) == LV2_SYNC_EINVAL)
+}
+
+// ----------------------------------------------------------------------------
+// 2. sys_rwlock state step
+// ----------------------------------------------------------------------------
+
+test "lv2_sync rwlock readers writer exclusion deadlock ownership lifecycle" {
+    let state: [u64; 2] = [0u64, 0u64]
+
+    // Multiple concurrent readers are allowed.
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_RLOCK, 10u64) == LV2_SYNC_OK)
+    assert(state[0] == 1u64 && state[1] == 0u64)
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_RLOCK, 11u64) == LV2_SYNC_OK)
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_RLOCK, 12u64) == LV2_SYNC_OK)
+    assert(state[0] == 3u64 && state[1] == 0u64)
+
+    // Writer is excluded while readers hold the lock.
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_WLOCK, 10u64) == LV2_SYNC_EBUSY)
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_WLOCK, 99u64) == LV2_SYNC_EBUSY)
+    assert(state[0] == 3u64 && state[1] == 0u64)
+
+    // Reader unlock lifecycle.
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_RUNLOCK, 10u64) == LV2_SYNC_OK)
+    assert(state[0] == 2u64 && state[1] == 0u64)
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_RUNLOCK, 11u64) == LV2_SYNC_OK)
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_RUNLOCK, 12u64) == LV2_SYNC_OK)
+    assert(state[0] == 0u64 && state[1] == 0u64)
+
+    // Unlocking with no readers is a protocol violation.
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_RUNLOCK, 10u64) == LV2_SYNC_EPERM)
+    assert(state[0] == 0u64 && state[1] == 0u64)
+
+    // Writer acquisition succeeds when idle.
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_WLOCK, 20u64) == LV2_SYNC_OK)
+    assert(state[0] == 0u64 && state[1] == 20u64)
+
+    // Self-deadlock on both rlock and wlock is rejected.
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_RLOCK, 20u64) == LV2_SYNC_EPERM)
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_WLOCK, 20u64) == LV2_SYNC_EPERM)
+    assert(state[0] == 0u64 && state[1] == 20u64)
+
+    // Other readers and writers are excluded by the writer.
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_RLOCK, 21u64) == LV2_SYNC_EBUSY)
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_WLOCK, 21u64) == LV2_SYNC_EBUSY)
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_RUNLOCK, 21u64) == LV2_SYNC_EPERM)
+    assert(state[0] == 0u64 && state[1] == 20u64)
+
+    // Wrong-owner writer unlock is rejected; owner unlock releases.
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_WUNLOCK, 21u64) == LV2_SYNC_EPERM)
+    assert(state[0] == 0u64 && state[1] == 20u64)
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_WUNLOCK, 20u64) == LV2_SYNC_OK)
+    assert(state[0] == 0u64 && state[1] == 0u64)
+
+    // Unlock on an already-free lock is rejected.
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_WUNLOCK, 20u64) == LV2_SYNC_EPERM)
+    assert(state[0] == 0u64 && state[1] == 0u64)
+
+    // Lock can be reacquired by another writer after release.
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_WLOCK, 33u64) == LV2_SYNC_OK)
+    assert(state[1] == 33u64)
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_WUNLOCK, 33u64) == LV2_SYNC_OK)
+    assert(state[0] == 0u64 && state[1] == 0u64)
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_RLOCK, 33u64) == LV2_SYNC_OK)
+    assert(state[0] == 1u64 && state[1] == 0u64)
+}
+
+test "lv2_sync rwlock invalid tid op corrupt state and bounds" {
+    let state: [u64; 2] = [0u64, 0u64]
+
+    // tid 0 is invalid for every op.
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_RLOCK, 0u64) == LV2_SYNC_EINVAL)
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_RUNLOCK, 0u64) == LV2_SYNC_EINVAL)
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_WLOCK, 0u64) == LV2_SYNC_EINVAL)
+    assert(lv2s_t_rwlock_step(mut state, LV2_RWLOCK_OP_WUNLOCK, 0u64) == LV2_SYNC_EINVAL)
+    assert(state[0] == 0u64 && state[1] == 0u64)
+
+    // Invalid ops are rejected.
+    assert(lv2s_t_rwlock_step(mut state, 4u32, 7u64) == LV2_SYNC_EINVAL)
+    assert(lv2s_t_rwlock_step(mut state, 0xFFFFFFFFu32, 7u64) == LV2_SYNC_EINVAL)
+    assert(state[0] == 0u64 && state[1] == 0u64)
+
+    // Corrupt state: readers > 0 while a writer is recorded.
+    let corrupt: [u64; 2] = [2u64, 7u64]
+    assert(lv2s_t_rwlock_step(mut corrupt, LV2_RWLOCK_OP_RLOCK, 8u64) == LV2_SYNC_EINVAL)
+    assert(lv2s_t_rwlock_step(mut corrupt, LV2_RWLOCK_OP_RUNLOCK, 8u64) == LV2_SYNC_EINVAL)
+    assert(lv2s_t_rwlock_step(mut corrupt, LV2_RWLOCK_OP_WLOCK, 8u64) == LV2_SYNC_EINVAL)
+    assert(lv2s_t_rwlock_step(mut corrupt, LV2_RWLOCK_OP_WUNLOCK, 7u64) == LV2_SYNC_EINVAL)
+    assert(corrupt[0] == 2u64 && corrupt[1] == 7u64)
+
+    // Out-of-bounds slices are rejected without touching elements.
+    let short1: [u64; 1] = [5u64]
+    assert(lv2s_t_rwlock_step(mut short1, LV2_RWLOCK_OP_RLOCK, 1u64) == LV2_SYNC_EINVAL)
+    assert(short1[0] == 5u64)
+    let empty: [u64; 0] = []
+    assert(lv2s_t_rwlock_step(mut empty, LV2_RWLOCK_OP_RLOCK, 1u64) == LV2_SYNC_EINVAL)
+}
+
+// ----------------------------------------------------------------------------
+// 3. 64-bit sys_event_flag evaluation
+// ----------------------------------------------------------------------------
+
+test "lv2_sync event flag OR AND clear modes across 64-bit patterns" {
+    // OR with low bit, NO_CLEAR.
+    let f_or_low: [u64; 1] = [0x0000000000000005u64]
+    let out: [u64; 1] = [0u64]
+    assert(lv2s_t_evflag(mut f_or_low, 0x0000000000000001u64, LV2_EVFLAG_WAIT_OR, LV2_EVFLAG_CLEAR_NONE, mut out) == LV2_SYNC_OK)
+    assert(out[0] == 0x0000000000000005u64 && f_or_low[0] == 0x0000000000000005u64)
+
+    // OR with high bit, CLEAR_MATCHED only clears the requested bit.
+    let f_or_high: [u64; 1] = [0x8000000000000005u64]
+    let out_high: [u64; 1] = [0u64]
+    assert(lv2s_t_evflag(mut f_or_high, 0x8000000000000000u64, LV2_EVFLAG_WAIT_OR, LV2_EVFLAG_CLEAR_MATCHED, mut out_high) == LV2_SYNC_OK)
+    assert(out_high[0] == 0x8000000000000005u64)
+    assert(f_or_high[0] == 0x0000000000000005u64)
+
+    // OR with high bit, CLEAR_ALL zeroes the whole 64-bit pattern.
+    let f_or_all: [u64; 1] = [0xFFFFFFFFFFFFFFFFu64]
+    let out_all: [u64; 1] = [0u64]
+    assert(lv2s_t_evflag(mut f_or_all, 0x8000000000000000u64, LV2_EVFLAG_WAIT_OR, LV2_EVFLAG_CLEAR_ALL, mut out_all) == LV2_SYNC_OK)
+    assert(out_all[0] == 0xFFFFFFFFFFFFFFFFu64)
+    assert(f_or_all[0] == 0u64)
+
+    // OR misses when no requested bit is set; state and out untouched.
+    let f_miss: [u64; 1] = [0x000000000000000Fu64]
+    let out_miss: [u64; 1] = [0x123456789ABCDEF0u64]
+    assert(lv2s_t_evflag(mut f_miss, 0x8000000000000010u64, LV2_EVFLAG_WAIT_OR, LV2_EVFLAG_CLEAR_ALL, mut out_miss) == LV2_SYNC_EBUSY)
+    assert(f_miss[0] == 0x000000000000000Fu64)
+    assert(out_miss[0] == 0x123456789ABCDEF0u64)
+
+    // AND requires every bit (high and low); partial match misses.
+    let f_and_partial: [u64; 1] = [0x80000000000000E0u64]
+    let out_partial: [u64; 1] = [0u64]
+    assert(lv2s_t_evflag(mut f_and_partial, 0x8000000000000010u64, LV2_EVFLAG_WAIT_AND, LV2_EVFLAG_CLEAR_NONE, mut out_partial) == LV2_SYNC_EBUSY)
+    assert(f_and_partial[0] == 0x80000000000000E0u64)
+    assert(out_partial[0] == 0u64)
+
+    // AND with zero bitptn never matches, even against all-ones flags.
+    let f_zero_ptn: [u64; 1] = [0xFFFFFFFFFFFFFFFFu64]
+    let out_zero_ptn: [u64; 1] = [0u64]
+    assert(lv2s_t_evflag(mut f_zero_ptn, 0u64, LV2_EVFLAG_WAIT_AND, LV2_EVFLAG_CLEAR_NONE, mut out_zero_ptn) == LV2_SYNC_EBUSY)
+    assert(f_zero_ptn[0] == 0xFFFFFFFFFFFFFFFFu64 && out_zero_ptn[0] == 0u64)
+
+    // OR with zero bitptn never matches either.
+    assert(lv2s_t_evflag(mut f_zero_ptn, 0u64, LV2_EVFLAG_WAIT_OR, LV2_EVFLAG_CLEAR_ALL, mut out_zero_ptn) == LV2_SYNC_EBUSY)
+    assert(f_zero_ptn[0] == 0xFFFFFFFFFFFFFFFFu64 && out_zero_ptn[0] == 0u64)
+
+    // AND match spanning high and low bits, CLEAR_MATCHED preserves the rest.
+    let f_and_match: [u64; 1] = [0xF00000000000000Fu64]
+    let out_and: [u64; 1] = [0u64]
+    assert(lv2s_t_evflag(mut f_and_match, 0x8000000000000001u64, LV2_EVFLAG_WAIT_AND, LV2_EVFLAG_CLEAR_MATCHED, mut out_and) == LV2_SYNC_OK)
+    assert(out_and[0] == 0xF00000000000000Fu64)
+    assert(f_and_match[0] == 0x700000000000000Eu64)
+
+    // AND match with NO_CLEAR keeps all bits.
+    let f_and_none: [u64; 1] = [0x8000000000000001u64]
+    let out_and_none: [u64; 1] = [0u64]
+    assert(lv2s_t_evflag(mut f_and_none, 0x8000000000000001u64, LV2_EVFLAG_WAIT_AND, LV2_EVFLAG_CLEAR_NONE, mut out_and_none) == LV2_SYNC_OK)
+    assert(out_and_none[0] == 0x8000000000000001u64)
+    assert(f_and_none[0] == 0x8000000000000001u64)
+
+    // AND match with CLEAR_ALL zeroes the full pattern.
+    let f_and_all: [u64; 1] = [0x8000000000000001u64]
+    let out_and_all: [u64; 1] = [0u64]
+    assert(lv2s_t_evflag(mut f_and_all, 0x8000000000000001u64, LV2_EVFLAG_WAIT_AND, LV2_EVFLAG_CLEAR_ALL, mut out_and_all) == LV2_SYNC_OK)
+    assert(out_and_all[0] == 0x8000000000000001u64)
+    assert(f_and_all[0] == 0u64)
+
+    // Only flags_io[0] / out_result[0] are touched on larger slices.
+    let f_multi: [u64; 3] = [0x0000000000000003u64, 0x1111111111111111u64, 0x2222222222222222u64]
+    let out_multi: [u64; 2] = [0u64, 0x9999999999999999u64]
+    assert(lv2s_t_evflag(mut f_multi, 0x1u64, LV2_EVFLAG_WAIT_OR, LV2_EVFLAG_CLEAR_MATCHED, mut out_multi) == LV2_SYNC_OK)
+    assert(out_multi[0] == 3u64 && out_multi[1] == 0x9999999999999999u64)
+    assert(f_multi[0] == 2u64 && f_multi[1] == 0x1111111111111111u64 && f_multi[2] == 0x2222222222222222u64)
+}
+
+test "lv2_sync event flag invalid modes and bounds" {
+    let flags: [u64; 1] = [0x8000000000000003u64]
+    let out: [u64; 1] = [0x5555555555555555u64]
+
+    // Invalid wait_mode / clear_mode rejected without mutating either slice.
+    assert(lv2s_t_evflag(mut flags, 0x1u64, 2u32, LV2_EVFLAG_CLEAR_NONE, mut out) == LV2_SYNC_EINVAL)
+    assert(lv2s_t_evflag(mut flags, 0x1u64, 0xFFFFFFFFu32, LV2_EVFLAG_CLEAR_ALL, mut out) == LV2_SYNC_EINVAL)
+    assert(lv2s_t_evflag(mut flags, 0x1u64, LV2_EVFLAG_WAIT_OR, 3u32, mut out) == LV2_SYNC_EINVAL)
+    assert(lv2s_t_evflag(mut flags, 0x1u64, LV2_EVFLAG_WAIT_AND, 0xFFFFFFFFu32, mut out) == LV2_SYNC_EINVAL)
+    assert(flags[0] == 0x8000000000000003u64 && out[0] == 0x5555555555555555u64)
+
+    // Out-of-bounds flags slice rejected without mutating out_result.
+    let empty_flags: [u64; 0] = []
+    assert(lv2s_t_evflag(mut empty_flags, 0x1u64, LV2_EVFLAG_WAIT_OR, LV2_EVFLAG_CLEAR_ALL, mut out) == LV2_SYNC_EINVAL)
+    assert(out[0] == 0x5555555555555555u64)
+
+    // Out-of-bounds out_result slice rejected without mutating flags.
+    let empty_out: [u64; 0] = []
+    assert(lv2s_t_evflag(mut flags, 0x1u64, LV2_EVFLAG_WAIT_OR, LV2_EVFLAG_CLEAR_ALL, mut empty_out) == LV2_SYNC_EINVAL)
+    assert(flags[0] == 0x8000000000000003u64)
+}
+
+// ----------------------------------------------------------------------------
+// 4. Zero-allocation budget coverage
+// ----------------------------------------------------------------------------
+
+test "lv2_sync zero allocation budgets across all kernels" {
+    let sem: [i32; 2] = [3i32, 4i32]
+    let rw: [u64; 2] = [0u64, 0u64]
+    let flags: [u64; 1] = [0x8000000000000003u64]
+    let out: [u64; 1] = [0u64]
+
+    // Exercise every public kernel through its budgeted wrapper on success,
+    // would-block, overflow, ownership violation and OOB paths.
+    assert(lv2s_t_sem_step(mut sem, LV2_SEM_OP_TRYWAIT, 0i32) == LV2_SYNC_OK)
+    assert(sem[0] == 2i32)
+    assert(lv2s_t_sem_step(mut sem, LV2_SEM_OP_POST, 2i32) == LV2_SYNC_OK)
+    assert(sem[0] == 4i32)
+    assert(lv2s_t_sem_step(mut sem, LV2_SEM_OP_POST, 1i32) == LV2_SYNC_EOVERFLOW)
+    assert(lv2s_t_sem_step(mut sem, LV2_SEM_OP_POST, 0i32) == LV2_SYNC_EINVAL)
+
+    assert(lv2s_t_rwlock_step(mut rw, LV2_RWLOCK_OP_RLOCK, 7u64) == LV2_SYNC_OK)
+    assert(lv2s_t_rwlock_step(mut rw, LV2_RWLOCK_OP_WLOCK, 8u64) == LV2_SYNC_EBUSY)
+    assert(lv2s_t_rwlock_step(mut rw, LV2_RWLOCK_OP_RUNLOCK, 7u64) == LV2_SYNC_OK)
+    assert(lv2s_t_rwlock_step(mut rw, LV2_RWLOCK_OP_WLOCK, 8u64) == LV2_SYNC_OK)
+    assert(lv2s_t_rwlock_step(mut rw, LV2_RWLOCK_OP_RLOCK, 8u64) == LV2_SYNC_EPERM)
+    assert(lv2s_t_rwlock_step(mut rw, LV2_RWLOCK_OP_WUNLOCK, 9u64) == LV2_SYNC_EPERM)
+    assert(lv2s_t_rwlock_step(mut rw, LV2_RWLOCK_OP_WUNLOCK, 8u64) == LV2_SYNC_OK)
+
+    assert(lv2s_t_evflag(mut flags, 0x8000000000000003u64, LV2_EVFLAG_WAIT_AND, LV2_EVFLAG_CLEAR_NONE, mut out) == LV2_SYNC_OK)
+    assert(out[0] == 0x8000000000000003u64 && flags[0] == 0x8000000000000003u64)
+    assert(lv2s_t_evflag(mut flags, 0x1u64, LV2_EVFLAG_WAIT_OR, LV2_EVFLAG_CLEAR_MATCHED, mut out) == LV2_SYNC_OK)
+    assert(flags[0] == 0x8000000000000002u64)
+    assert(lv2s_t_evflag(mut flags, 0x1u64, LV2_EVFLAG_WAIT_OR, LV2_EVFLAG_CLEAR_ALL, mut out) == LV2_SYNC_EBUSY)
+
+    // OOB paths also stay inside zero-allocation budgets.
+    let empty_i32: [i32; 0] = []
+    let empty_u64: [u64; 0] = []
+    let empty_flags: [u64; 0] = []
+    let empty_out: [u64; 0] = []
+    assert(lv2s_t_sem_step(mut empty_i32, LV2_SEM_OP_TRYWAIT, 0i32) == LV2_SYNC_EINVAL)
+    assert(lv2s_t_rwlock_step(mut empty_u64, LV2_RWLOCK_OP_RLOCK, 1u64) == LV2_SYNC_EINVAL)
+    assert(lv2s_t_evflag(mut empty_flags, 0x1u64, LV2_EVFLAG_WAIT_OR, LV2_EVFLAG_CLEAR_NONE, mut empty_out) == LV2_SYNC_EINVAL)
+
+    // Combined sweep runs all kernels under a single zero-allocation budget.
+    let sweep_sem: [i32; 2] = [3i32, 5i32]
+    let sweep_rw: [u64; 2] = [0u64, 0u64]
+    let sweep_flags: [u64; 1] = [0x8000000000000003u64]
+    let sweep_out: [u64; 1] = [0u64]
+    assert(lv2s_t_zero_alloc_sweep(mut sweep_sem, mut sweep_rw, mut sweep_flags, mut sweep_out) == LV2_SYNC_OK)
+    assert(sweep_sem[0] == 4i32 && sweep_rw[1] == 5u64)
+    assert(sweep_flags[0] == 0x0000000000000002u64 && sweep_out[0] == 0x8000000000000003u64)
+}

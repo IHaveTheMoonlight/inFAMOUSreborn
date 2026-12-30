@@ -1,0 +1,205 @@
+namespace ps3_syscalls
+
+// ============================================================================
+// Portable LV2 synchronization fast-path kernels (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation state-machine kernels for the hottest
+// CellOS LV2 synchronization primitives:
+//   - sys_semaphore step (trywait / post with overflow guard)
+//   - sys_rwlock step (reader/writer ownership transitions)
+//   - 64-bit sys_event_flag condition evaluation with clear modes
+//
+// Return codes:
+//   0  = CELL_OK
+//  -1  = EINVAL / corrupt state / out-of-bounds
+//  -2  = EBUSY (would block, state untouched)
+//  -3  = EPERM / EDEADLK (ownership or protocol violation, state untouched)
+//  -4  = EOVERFLOW (semaphore max_count exceeded, state untouched)
+//
+// Every public kernel is @budget(max_heap_allocs: 0) and @overflow(wrap).
+// Only portable Blood scalar types (std.u32 / std.u64 / std.i32 / std.i64)
+// and slice bounds checks are used: no OS threading primitives.
+// ============================================================================
+
+pub const LV2_SYNC_OK: i32 = 0i32
+pub const LV2_SYNC_EINVAL: i32 = -1i32
+pub const LV2_SYNC_EBUSY: i32 = -2i32
+pub const LV2_SYNC_EPERM: i32 = -3i32
+pub const LV2_SYNC_EOVERFLOW: i32 = -4i32
+
+// ----------------------------------------------------------------------------
+// 1. sys_semaphore state step
+//
+// state2 layout: [count, max_count] with max_count >= 1 and
+// 0 <= count <= max_count.
+//   op == 0: trywait  -> decrement count, or -2 (EBUSY) when count == 0
+//   op == 1: post     -> post_val must be >= 1; count + post_val must not
+//                        exceed max_count, otherwise -4 (EOVERFLOW)
+// ----------------------------------------------------------------------------
+
+pub const LV2_SEM_STATE_COUNT: u64 = 0u64
+pub const LV2_SEM_STATE_MAX_COUNT: u64 = 1u64
+pub const LV2_SEM_STATE_WORDS: u64 = 2u64
+
+pub const LV2_SEM_OP_TRYWAIT: u32 = 0u32
+pub const LV2_SEM_OP_POST: u32 = 1u32
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_lv2_sem_step(mut state2: [i32], op: u32, post_val: i32) -> i32 {
+    if state2.len() < LV2_SEM_STATE_WORDS {
+        return LV2_SYNC_EINVAL
+    }
+    if op != LV2_SEM_OP_TRYWAIT && op != LV2_SEM_OP_POST {
+        return LV2_SYNC_EINVAL
+    }
+    let count = state2[LV2_SEM_STATE_COUNT]
+    let max_count = state2[LV2_SEM_STATE_MAX_COUNT]
+    if max_count < 1i32 || count < 0i32 || count > max_count {
+        return LV2_SYNC_EINVAL
+    }
+    if op == LV2_SEM_OP_TRYWAIT {
+        if count > 0i32 {
+            state2[LV2_SEM_STATE_COUNT] = count - 1i32
+            return LV2_SYNC_OK
+        }
+        return LV2_SYNC_EBUSY
+    }
+    if post_val <= 0i32 {
+        return LV2_SYNC_EINVAL
+    }
+    let sum = count.to_i64() + post_val.to_i64()
+    if sum > max_count.to_i64() {
+        return LV2_SYNC_EOVERFLOW
+    }
+    state2[LV2_SEM_STATE_COUNT] = sum.to_i32()
+    LV2_SYNC_OK
+}
+
+// ----------------------------------------------------------------------------
+// 2. sys_rwlock state step
+//
+// state2 layout: [readers_count, writer_tid] with writer_tid == 0 meaning no
+// writer and tid required to be non-zero.
+//   op == 0: try rlock  -> EDEADLK on self, EBUSY when writer held, else +1
+//   op == 1: runlock    -> EPERM when no readers, else -1
+//   op == 2: try wlock  -> EDEADLK on self, EBUSY when busy, else own write
+//   op == 3: wunlock    -> EPERM unless caller is the writer, else release
+// Corrupt state is readers_count > 0 && writer_tid != 0.
+// ----------------------------------------------------------------------------
+
+pub const LV2_RWLOCK_STATE_READERS: u64 = 0u64
+pub const LV2_RWLOCK_STATE_WRITER: u64 = 1u64
+pub const LV2_RWLOCK_STATE_WORDS: u64 = 2u64
+
+pub const LV2_RWLOCK_OP_RLOCK: u32 = 0u32
+pub const LV2_RWLOCK_OP_RUNLOCK: u32 = 1u32
+pub const LV2_RWLOCK_OP_WLOCK: u32 = 2u32
+pub const LV2_RWLOCK_OP_WUNLOCK: u32 = 3u32
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_lv2_rwlock_step(mut state2: [u64], op: u32, tid: u64) -> i32 {
+    if state2.len() < LV2_RWLOCK_STATE_WORDS {
+        return LV2_SYNC_EINVAL
+    }
+    if tid == 0u64 || op > LV2_RWLOCK_OP_WUNLOCK {
+        return LV2_SYNC_EINVAL
+    }
+    let readers = state2[LV2_RWLOCK_STATE_READERS]
+    let writer = state2[LV2_RWLOCK_STATE_WRITER]
+    if readers > 0u64 && writer != 0u64 {
+        return LV2_SYNC_EINVAL
+    }
+    if op == LV2_RWLOCK_OP_RLOCK {
+        if writer == tid {
+            return LV2_SYNC_EPERM
+        }
+        if writer != 0u64 {
+            return LV2_SYNC_EBUSY
+        }
+        state2[LV2_RWLOCK_STATE_READERS] = readers + 1u64
+        return LV2_SYNC_OK
+    }
+    if op == LV2_RWLOCK_OP_RUNLOCK {
+        if readers == 0u64 {
+            return LV2_SYNC_EPERM
+        }
+        state2[LV2_RWLOCK_STATE_READERS] = readers - 1u64
+        return LV2_SYNC_OK
+    }
+    if op == LV2_RWLOCK_OP_WLOCK {
+        if writer == tid {
+            return LV2_SYNC_EPERM
+        }
+        if writer != 0u64 || readers != 0u64 {
+            return LV2_SYNC_EBUSY
+        }
+        state2[LV2_RWLOCK_STATE_WRITER] = tid
+        return LV2_SYNC_OK
+    }
+    if writer != tid {
+        return LV2_SYNC_EPERM
+    }
+    state2[LV2_RWLOCK_STATE_WRITER] = 0u64
+    LV2_SYNC_OK
+}
+
+// ----------------------------------------------------------------------------
+// 3. 64-bit sys_event_flag condition evaluation
+//
+// flags_io[0] is the current 64-bit flag pattern.
+//   wait_mode 0: OR  -> (flags & bitptn) != 0
+//   wait_mode 1: AND -> (flags & bitptn) == bitptn && bitptn != 0
+//   clear_mode 0: NO_CLEAR
+//   clear_mode 1: CLEAR_ALL     -> flags = 0
+//   clear_mode 2: CLEAR_MATCHED -> flags &= ~bitptn
+// On match, writes the pre-clear pattern to out_result[0], applies the clear
+// mode to flags_io[0] and returns 0. On mismatch, returns -2 with all state
+// untouched. Invalid inputs return -1 without touching any slice element.
+// ----------------------------------------------------------------------------
+
+pub const LV2_EVFLAG_WAIT_OR: u32 = 0u32
+pub const LV2_EVFLAG_WAIT_AND: u32 = 1u32
+
+pub const LV2_EVFLAG_CLEAR_NONE: u32 = 0u32
+pub const LV2_EVFLAG_CLEAR_ALL: u32 = 1u32
+pub const LV2_EVFLAG_CLEAR_MATCHED: u32 = 2u32
+
+pub const LV2_EVFLAG_FLAGS_INDEX: u64 = 0u64
+pub const LV2_EVFLAG_RESULT_INDEX: u64 = 0u64
+pub const LV2_EVFLAG_MIN_WORDS: u64 = 1u64
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_lv2_evflag_eval64(
+    mut flags_io: [u64],
+    bitptn: u64,
+    wait_mode: u32,
+    clear_mode: u32,
+    mut out_result: [u64],
+) -> i32 {
+    if flags_io.len() < LV2_EVFLAG_MIN_WORDS || out_result.len() < LV2_EVFLAG_MIN_WORDS {
+        return LV2_SYNC_EINVAL
+    }
+    if wait_mode > LV2_EVFLAG_WAIT_AND || clear_mode > LV2_EVFLAG_CLEAR_MATCHED {
+        return LV2_SYNC_EINVAL
+    }
+    let flags = flags_io[LV2_EVFLAG_FLAGS_INDEX]
+    let matched = if wait_mode == LV2_EVFLAG_WAIT_AND {
+        bitptn != 0u64 && (flags & bitptn) == bitptn
+    } else {
+        (flags & bitptn) != 0u64
+    }
+    if !matched {
+        return LV2_SYNC_EBUSY
+    }
+    out_result[LV2_EVFLAG_RESULT_INDEX] = flags
+    if clear_mode == LV2_EVFLAG_CLEAR_ALL {
+        flags_io[LV2_EVFLAG_FLAGS_INDEX] = 0u64
+    } else if clear_mode == LV2_EVFLAG_CLEAR_MATCHED {
+        // flags & ~bitptn == flags - (flags & bitptn), no borrow possible.
+        flags_io[LV2_EVFLAG_FLAGS_INDEX] = flags - (flags & bitptn)
+    }
+    LV2_SYNC_OK
+}

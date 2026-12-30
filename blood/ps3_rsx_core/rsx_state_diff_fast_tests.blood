@@ -1,0 +1,878 @@
+namespace ps3_rsx_core
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for rsx_state_diff_fast.blood
+// ============================================================================
+
+@overflow(wrap)
+priv fn rsx_sd_t_near(a: f32, b: f32) -> bool {
+    let d = a - b
+    let ad = if d < 0.0f32 { 0.0f32 - d } else { d }
+    ad <= 0.0001f32
+}
+
+@overflow(wrap)
+priv fn rsx_sd_t_clip_xy(x: u32, y: u32) -> u32 {
+    (x & 0xFFFFu32) | ((y & 0xFFFFu32) << 16u32)
+}
+
+@overflow(wrap)
+priv fn rsx_sd_t_clip_wh(w: u32, h: u32) -> u32 {
+    (w & 0xFFFFu32) | ((h & 0xFFFFu32) << 16u32)
+}
+
+@overflow(wrap)
+priv fn rsx_sd_t_fill_words(mut buf: [u32], seed: u32) {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        buf[i] = seed.wrapping_add((i.to_u32() * 2654435761u32) ^ (i.to_u32() << 7u32))
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn rsx_sd_t_copy_words(mut dst: [u32], src: [u32], count: u64) {
+    let i: u64 = 0u64
+    while i < count && i < dst.len() && i < src.len() {
+        dst[i] = src[i]
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn rsx_sd_t_all_u32_eq(buf: [u32], expected: u32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != expected {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rsx_sd_t_zero_alloc_viewport(
+    scale4: [f32],
+    offset4: [f32],
+    clip_xy: u32,
+    clip_wh: u32,
+    mut out_vp6: [f32],
+) -> i32 {
+    native_rsx_compute_viewport_rect(scale4, offset4, clip_xy, clip_wh, mut out_vp6)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rsx_sd_t_zero_alloc_surface(
+    color_fmt: u32,
+    width: u32,
+    raw_pitch: u32,
+    mut out_info: [u32],
+) -> i32 {
+    native_rsx_surface_bpp_and_pitch(color_fmt, width, raw_pitch, mut out_info)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rsx_sd_t_zero_alloc_tex_diff(prev_words: [u32], cur_words: [u32]) -> u32 {
+    native_rsx_diff_tex_units_16(prev_words, cur_words)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rsx_sd_t_zero_alloc_blend_key(
+    blend_en: u32,
+    sfactor_rgb: u32,
+    dfactor_rgb: u32,
+    sfactor_a: u32,
+    dfactor_a: u32,
+    eq_rgb: u32,
+    eq_a: u32,
+    color_mask: u32,
+) -> u64 {
+    native_rsx_pack_blend_state_key(
+        blend_en,
+        sfactor_rgb,
+        dfactor_rgb,
+        sfactor_a,
+        dfactor_a,
+        eq_rgb,
+        eq_a,
+        color_mask,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: viewport rectangle
+// ----------------------------------------------------------------------------
+
+test "rsx_state_diff viewport rect standard, flipped-Y and clip intersection" {
+    // Standard 1280x720 full viewport, depth [0, 1].
+    let scale: [f32; 4] = [640.0f32, 360.0f32, 0.5f32, 0.0f32]
+    let offset: [f32; 4] = [640.0f32, 360.0f32, 0.5f32, 0.0f32]
+    let out: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_viewport_rect(
+        scale,
+        offset,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(1280u32, 720u32),
+        mut out,
+    ) == 0i32
+    assert rsx_sd_t_near(out[0], 0.0f32)
+    assert rsx_sd_t_near(out[1], 0.0f32)
+    assert rsx_sd_t_near(out[2], 1280.0f32)
+    assert rsx_sd_t_near(out[3], 720.0f32)
+    assert rsx_sd_t_near(out[4], 0.0f32)
+    assert rsx_sd_t_near(out[5], 1.0f32)
+
+    // Flipped-Y (scale[1] < 0) yields the same top-left positive-extent rect.
+    let flip_scale: [f32; 4] = [640.0f32, -360.0f32, 0.5f32, 0.0f32]
+    let out_flip: [f32; 6] = [-1.0f32; 6]
+    assert native_rsx_compute_viewport_rect(
+        flip_scale,
+        offset,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(1280u32, 720u32),
+        mut out_flip,
+    ) == 0i32
+    assert rsx_sd_t_near(out_flip[0], 0.0f32)
+    assert rsx_sd_t_near(out_flip[1], 0.0f32)
+    assert rsx_sd_t_near(out_flip[2], 1280.0f32)
+    assert rsx_sd_t_near(out_flip[3], 720.0f32)
+    assert rsx_sd_t_near(out_flip[4], 0.0f32)
+    assert rsx_sd_t_near(out_flip[5], 1.0f32)
+
+    // Flipped-X is normalized the same way.
+    let flipx_scale: [f32; 4] = [-320.0f32, 180.0f32, 0.5f32, 0.0f32]
+    let flipx_offset: [f32; 4] = [500.0f32, 400.0f32, 0.5f32, 0.0f32]
+    let out_flipx: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_viewport_rect(
+        flipx_scale,
+        flipx_offset,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(1280u32, 720u32),
+        mut out_flipx,
+    ) == 0i32
+    assert rsx_sd_t_near(out_flipx[0], 180.0f32)
+    assert rsx_sd_t_near(out_flipx[1], 220.0f32)
+    assert rsx_sd_t_near(out_flipx[2], 640.0f32)
+    assert rsx_sd_t_near(out_flipx[3], 360.0f32)
+
+    // Viewport partially outside the clip rectangle is intersected.
+    let part_scale: [f32; 4] = [640.0f32, 360.0f32, 0.5f32, 0.0f32]
+    let part_offset: [f32; 4] = [500.0f32, 400.0f32, 0.5f32, 0.0f32]
+    let out_part: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_viewport_rect(
+        part_scale,
+        part_offset,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(1280u32, 720u32),
+        mut out_part,
+    ) == 0i32
+    assert rsx_sd_t_near(out_part[0], 0.0f32)
+    assert rsx_sd_t_near(out_part[1], 40.0f32)
+    assert rsx_sd_t_near(out_part[2], 1140.0f32)
+    assert rsx_sd_t_near(out_part[3], 680.0f32)
+
+    // Non-zero clip origin bounds the viewport to the clip region.
+    let out_origin: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_viewport_rect(
+        scale,
+        offset,
+        rsx_sd_t_clip_xy(100u32, 50u32),
+        rsx_sd_t_clip_wh(400u32, 300u32),
+        mut out_origin,
+    ) == 0i32
+    assert rsx_sd_t_near(out_origin[0], 100.0f32)
+    assert rsx_sd_t_near(out_origin[1], 50.0f32)
+    assert rsx_sd_t_near(out_origin[2], 400.0f32)
+    assert rsx_sd_t_near(out_origin[3], 300.0f32)
+
+    // Viewport wholly inside the clip rectangle keeps its own extents.
+    let in_scale: [f32; 4] = [50.0f32, 25.0f32, 0.5f32, 0.0f32]
+    let in_offset: [f32; 4] = [200.0f32, 150.0f32, 0.5f32, 0.0f32]
+    let out_in: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_viewport_rect(
+        in_scale,
+        in_offset,
+        rsx_sd_t_clip_xy(100u32, 50u32),
+        rsx_sd_t_clip_wh(400u32, 300u32),
+        mut out_in,
+    ) == 0i32
+    assert rsx_sd_t_near(out_in[0], 150.0f32)
+    assert rsx_sd_t_near(out_in[1], 125.0f32)
+    assert rsx_sd_t_near(out_in[2], 100.0f32)
+    assert rsx_sd_t_near(out_in[3], 50.0f32)
+
+    // Viewport completely outside the clip rectangle collapses to zero size.
+    let off_scale: [f32; 4] = [10.0f32, 10.0f32, 0.5f32, 0.0f32]
+    let off_offset: [f32; 4] = [0.0f32, 0.0f32, 0.5f32, 0.0f32]
+    let out_off: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_viewport_rect(
+        off_scale,
+        off_offset,
+        rsx_sd_t_clip_xy(100u32, 50u32),
+        rsx_sd_t_clip_wh(400u32, 300u32),
+        mut out_off,
+    ) == 0i32
+    assert rsx_sd_t_near(out_off[0], 100.0f32)
+    assert rsx_sd_t_near(out_off[1], 50.0f32)
+    assert rsx_sd_t_near(out_off[2], 0.0f32)
+    assert rsx_sd_t_near(out_off[3], 0.0f32)
+
+    // Zero-sized clip rectangle yields an empty viewport.
+    let out_zero_clip: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_viewport_rect(
+        scale,
+        offset,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(0u32, 0u32),
+        mut out_zero_clip,
+    ) == 0i32
+    assert rsx_sd_t_near(out_zero_clip[2], 0.0f32)
+    assert rsx_sd_t_near(out_zero_clip[3], 0.0f32)
+
+    // Zero scale collapses the rect at the offset (clamped to the clip).
+    let zero_scale: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let zero_offset: [f32; 4] = [100.0f32, 200.0f32, 0.25f32, 0.0f32]
+    let out_zero_scale: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_viewport_rect(
+        zero_scale,
+        zero_offset,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(1280u32, 720u32),
+        mut out_zero_scale,
+    ) == 0i32
+    assert rsx_sd_t_near(out_zero_scale[0], 100.0f32)
+    assert rsx_sd_t_near(out_zero_scale[1], 200.0f32)
+    assert rsx_sd_t_near(out_zero_scale[2], 0.0f32)
+    assert rsx_sd_t_near(out_zero_scale[3], 0.0f32)
+    assert rsx_sd_t_near(out_zero_scale[4], 0.25f32)
+    assert rsx_sd_t_near(out_zero_scale[5], 0.25f32)
+
+    // Non-finite scale/offset inputs are sanitized to finite zeros.
+    let bad_scale: [f32; 4] = [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, 0.0f32]
+    let bad_offset: [f32; 4] = [std.f32.INFINITY, std.f32.NAN, std.f32.NAN, 0.0f32]
+    let out_bad: [f32; 6] = [-9.0f32; 6]
+    assert native_rsx_compute_viewport_rect(
+        bad_scale,
+        bad_offset,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(1280u32, 720u32),
+        mut out_bad,
+    ) == 0i32
+    let k: u64 = 0u64
+    while k < 6u64 {
+        assert std.f32.is_finite(out_bad[k])
+        k = k + 1u64
+    }
+}
+
+test "rsx_state_diff viewport rect inverted-depth and depth clamping" {
+    let scale: [f32; 4] = [640.0f32, 360.0f32, -0.5f32, 0.0f32]
+    let offset: [f32; 4] = [640.0f32, 360.0f32, 0.75f32, 0.0f32]
+    let out: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_viewport_rect(
+        scale,
+        offset,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(1280u32, 720u32),
+        mut out,
+    ) == 0i32
+    // Inverted depth: [0.25, 1.25] clamped to [0.25, 1.0], min <= max.
+    assert rsx_sd_t_near(out[4], 0.25f32)
+    assert rsx_sd_t_near(out[5], 1.0f32)
+
+    // Inverted depth crossing below zero clamps the lower end and sorts.
+    let offset_lo: [f32; 4] = [640.0f32, 360.0f32, 0.25f32, 0.0f32]
+    let out_lo: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_viewport_rect(
+        scale,
+        offset_lo,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(1280u32, 720u32),
+        mut out_lo,
+    ) == 0i32
+    assert rsx_sd_t_near(out_lo[4], 0.0f32)
+    assert rsx_sd_t_near(out_lo[5], 0.75f32)
+
+    // Large positive scale clamps both depth ends to [0, 1].
+    let wide_scale: [f32; 4] = [640.0f32, 360.0f32, 2.0f32, 0.0f32]
+    let mid_offset: [f32; 4] = [640.0f32, 360.0f32, 0.5f32, 0.0f32]
+    let out_wide: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_viewport_rect(
+        wide_scale,
+        mid_offset,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(1280u32, 720u32),
+        mut out_wide,
+    ) == 0i32
+    assert rsx_sd_t_near(out_wide[4], 0.0f32)
+    assert rsx_sd_t_near(out_wide[5], 1.0f32)
+
+    // Large negative scale also clamps and sorts to [0, 1].
+    let neg_wide: [f32; 4] = [640.0f32, 360.0f32, -2.0f32, 0.0f32]
+    let out_neg_wide: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_viewport_rect(
+        neg_wide,
+        mid_offset,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(1280u32, 720u32),
+        mut out_neg_wide,
+    ) == 0i32
+    assert rsx_sd_t_near(out_neg_wide[4], 0.0f32)
+    assert rsx_sd_t_near(out_neg_wide[5], 1.0f32)
+
+    // Ordinary sub-range depth.
+    let sub_scale: [f32; 4] = [640.0f32, 360.0f32, 0.25f32, 0.0f32]
+    let out_sub: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_viewport_rect(
+        sub_scale,
+        mid_offset,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(1280u32, 720u32),
+        mut out_sub,
+    ) == 0i32
+    assert rsx_sd_t_near(out_sub[4], 0.25f32)
+    assert rsx_sd_t_near(out_sub[5], 0.75f32)
+
+    // Flat depth (scale z == 0) collapses min_depth == max_depth.
+    let flat_scale: [f32; 4] = [640.0f32, 360.0f32, 0.0f32, 0.0f32]
+    let flat_offset: [f32; 4] = [640.0f32, 360.0f32, 0.3f32, 0.0f32]
+    let out_flat: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_viewport_rect(
+        flat_scale,
+        flat_offset,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(1280u32, 720u32),
+        mut out_flat,
+    ) == 0i32
+    assert rsx_sd_t_near(out_flat[4], 0.3f32)
+    assert rsx_sd_t_near(out_flat[5], 0.3f32)
+
+    // Lower and upper clamps.
+    let low_scale: [f32; 4] = [640.0f32, 360.0f32, 0.1f32, 0.0f32]
+    let low_offset: [f32; 4] = [640.0f32, 360.0f32, -0.05f32, 0.0f32]
+    let out_low: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_viewport_rect(
+        low_scale,
+        low_offset,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(1280u32, 720u32),
+        mut out_low,
+    ) == 0i32
+    assert rsx_sd_t_near(out_low[4], 0.0f32)
+    assert rsx_sd_t_near(out_low[5], 0.05f32)
+
+    let high_offset: [f32; 4] = [640.0f32, 360.0f32, 1.05f32, 0.0f32]
+    let out_high: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_viewport_rect(
+        low_scale,
+        high_offset,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(1280u32, 720u32),
+        mut out_high,
+    ) == 0i32
+    assert rsx_sd_t_near(out_high[4], 0.95f32)
+    assert rsx_sd_t_near(out_high[5], 1.0f32)
+}
+
+test "rsx_state_diff viewport rect slice bounds and partial writes" {
+    let short_scale: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let scale: [f32; 4] = [640.0f32, 360.0f32, 0.5f32, 0.0f32]
+    let short_offset: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let offset: [f32; 4] = [640.0f32, 360.0f32, 0.5f32, 0.0f32]
+    let out: [f32; 6] = [7.5f32; 6]
+    let short_out: [f32; 5] = [8.5f32; 5]
+
+    assert native_rsx_compute_viewport_rect(
+        short_scale,
+        offset,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(1280u32, 720u32),
+        mut out,
+    ) == -1i32
+    assert rsx_sd_t_near(out[0], 7.5f32)
+    assert rsx_sd_t_near(out[5], 7.5f32)
+
+    assert native_rsx_compute_viewport_rect(
+        scale,
+        short_offset,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(1280u32, 720u32),
+        mut out,
+    ) == -1i32
+    assert rsx_sd_t_near(out[0], 7.5f32)
+
+    assert native_rsx_compute_viewport_rect(
+        scale,
+        offset,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(1280u32, 720u32),
+        mut short_out,
+    ) == -1i32
+    assert rsx_sd_t_near(short_out[0], 8.5f32)
+    assert rsx_sd_t_near(short_out[4], 8.5f32)
+
+    // Oversized inputs/outputs are accepted; only the first 6 outputs written.
+    let long_scale: [f32; 8] = [640.0f32, 360.0f32, 0.5f32, 0.0f32, 9.0f32, 9.0f32, 9.0f32, 9.0f32]
+    let long_offset: [f32; 6] = [640.0f32, 360.0f32, 0.5f32, 0.0f32, 9.0f32, 9.0f32]
+    let long_out: [f32; 8] = [4.0f32; 8]
+    assert native_rsx_compute_viewport_rect(
+        long_scale,
+        long_offset,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(1280u32, 720u32),
+        mut long_out,
+    ) == 0i32
+    assert rsx_sd_t_near(long_out[2], 1280.0f32)
+    assert rsx_sd_t_near(long_out[6], 4.0f32)
+    assert rsx_sd_t_near(long_out[7], 4.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: surface format classifier
+// ----------------------------------------------------------------------------
+
+test "rsx_state_diff surface formats bpp, float, srgb and pitch" {
+    let formats: [u32; 14] = [
+        1u32, 2u32, 3u32, 4u32, 5u32, 8u32, 9u32,
+        10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32,
+    ]
+    let expect_bpp: [u32; 14] = [
+        2u32, 2u32, 2u32, 4u32, 4u32, 4u32, 1u32,
+        2u32, 8u32, 16u32, 4u32, 4u32, 4u32, 4u32,
+    ]
+    let expect_float: [u32; 14] = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        0u32, 1u32, 1u32, 1u32, 0u32, 0u32, 0u32,
+    ]
+
+    let idx: u64 = 0u64
+    while idx < 14u64 {
+        let fmt = formats[idx]
+        let bpp = expect_bpp[idx]
+        let info: [u32; 4] = [0u32; 4]
+        assert native_rsx_surface_bpp_and_pitch(fmt, 100u32, 0u32, mut info) == 0i32
+        assert info[0] == bpp
+        assert info[1] == 100u32 * bpp
+        assert info[2] == expect_float[idx]
+        assert info[3] == 0u32
+
+        // Explicit raw pitch larger than packed row size is preserved.
+        let raw = 100u32 * bpp + 64u32
+        let info_raw: [u32; 4] = [0u32; 4]
+        assert native_rsx_surface_bpp_and_pitch(fmt, 100u32, raw, mut info_raw) == 0i32
+        assert info_raw[0] == bpp
+        assert info_raw[1] == raw
+        assert info_raw[2] == expect_float[idx]
+        assert info_raw[3] == 0u32
+
+        // Undersized raw pitch is raised to the packed row size.
+        let info_small: [u32; 4] = [0u32; 4]
+        assert native_rsx_surface_bpp_and_pitch(fmt, 100u32, 1u32, mut info_small) == 0i32
+        assert info_small[1] == 100u32 * bpp
+        idx = idx + 1u64
+    }
+
+    // Named gcm_sys constants match the expected classes.
+    let info_a8r8g8b8: [u32; 4] = [0u32; 4]
+    assert native_rsx_surface_bpp_and_pitch(
+        CELL_GCM_SURFACE_A8R8G8B8,
+        1280u32,
+        5120u32,
+        mut info_a8r8g8b8,
+    ) == 0i32
+    assert info_a8r8g8b8[0] == 4u32
+    assert info_a8r8g8b8[1] == 5120u32
+    assert info_a8r8g8b8[2] == 0u32
+    assert info_a8r8g8b8[3] == 0u32
+
+    let info_fp16: [u32; 4] = [0u32; 4]
+    assert native_rsx_surface_bpp_and_pitch(
+        CELL_GCM_SURFACE_F_W16Z16Y16X16,
+        640u32,
+        0u32,
+        mut info_fp16,
+    ) == 0i32
+    assert info_fp16[0] == 8u32
+    assert info_fp16[1] == 5120u32
+    assert info_fp16[2] == 1u32
+
+    let info_fp32: [u32; 4] = [0u32; 4]
+    assert native_rsx_surface_bpp_and_pitch(
+        CELL_GCM_SURFACE_F_W32Z32Y32X32,
+        320u32,
+        0u32,
+        mut info_fp32,
+    ) == 0i32
+    assert info_fp32[0] == 16u32
+    assert info_fp32[1] == 5120u32
+    assert info_fp32[2] == 1u32
+
+    // Higher SET_SURFACE_FORMAT bits (depth/raster type) are masked off.
+    let raw_fmt = (2u32 << 5u32) | (2u32 << 8u32) | CELL_GCM_SURFACE_F_W16Z16Y16X16
+    let info_rawfmt: [u32; 4] = [0u32; 4]
+    assert native_rsx_surface_bpp_and_pitch(raw_fmt, 64u32, 0u32, mut info_rawfmt) == 0i32
+    assert info_rawfmt[0] == 8u32
+    assert info_rawfmt[1] == 512u32
+    assert info_rawfmt[2] == 1u32
+    assert info_rawfmt[3] == 0u32
+
+    // Unknown/reserved format codes fall back to 4 bytes/pixel, linear.
+    let unknown: [u32; 4] = [0u32; 4]
+    assert native_rsx_surface_bpp_and_pitch(0u32, 10u32, 0u32, mut unknown) == 0i32
+    assert unknown[0] == 4u32
+    assert unknown[1] == 40u32
+    assert unknown[2] == 0u32
+    assert unknown[3] == 0u32
+    let reserved: [u32; 4] = [0u32; 4]
+    assert native_rsx_surface_bpp_and_pitch(6u32, 10u32, 0u32, mut reserved) == 0i32
+    assert reserved[0] == 4u32
+    assert reserved[2] == 0u32
+    assert native_rsx_surface_bpp_and_pitch(0xFFFFFFFFu32, 10u32, 0u32, mut reserved) == 0i32
+    assert reserved[0] == 4u32
+    assert reserved[2] == 0u32
+    assert reserved[3] == 0u32
+
+    // Zero width: effective pitch falls back to raw pitch (0 stays 0).
+    let zero_w: [u32; 4] = [0u32; 4]
+    assert native_rsx_surface_bpp_and_pitch(CELL_GCM_SURFACE_A8R8G8B8, 0u32, 0u32, mut zero_w) == 0i32
+    assert zero_w[1] == 0u32
+    assert native_rsx_surface_bpp_and_pitch(CELL_GCM_SURFACE_A8R8G8B8, 0u32, 512u32, mut zero_w) == 0i32
+    assert zero_w[1] == 512u32
+}
+
+test "rsx_state_diff surface classifier bounds and overflow" {
+    let short_info: [u32; 3] = [0xAAu32, 0xBBu32, 0xCCu32]
+    let empty_info: [u32; 0] = []
+    assert native_rsx_surface_bpp_and_pitch(CELL_GCM_SURFACE_A8R8G8B8, 64u32, 0u32, mut short_info) == -1i32
+    assert rsx_sd_t_all_u32_eq(short_info, 0u32) == false
+    assert short_info[0] == 0xAAu32
+    assert short_info[1] == 0xBBu32
+    assert short_info[2] == 0xCCu32
+    assert native_rsx_surface_bpp_and_pitch(CELL_GCM_SURFACE_A8R8G8B8, 64u32, 0u32, mut empty_info) == -1i32
+
+    // Row byte product that overflows 32 bits is rejected without writes.
+    let info: [u32; 4] = [0x11u32, 0x22u32, 0x33u32, 0x44u32]
+    assert native_rsx_surface_bpp_and_pitch(
+        CELL_GCM_SURFACE_F_W32Z32Y32X32,
+        0xFFFFFFFFu32,
+        0u32,
+        mut info,
+    ) == -1i32
+    assert info[0] == 0x11u32
+    assert info[1] == 0x22u32
+    assert info[2] == 0x33u32
+    assert info[3] == 0x44u32
+    assert native_rsx_surface_bpp_and_pitch(
+        CELL_GCM_SURFACE_A8R8G8B8,
+        0x40000000u32,
+        0u32,
+        mut info,
+    ) == -1i32
+    assert info[0] == 0x11u32
+
+    // Extra output capacity is accepted and untouched past index 3.
+    let long_info: [u32; 6] = [9u32, 9u32, 9u32, 9u32, 9u32, 9u32]
+    assert native_rsx_surface_bpp_and_pitch(CELL_GCM_SURFACE_R5G6B5, 320u32, 0u32, mut long_info) == 0i32
+    assert long_info[0] == 2u32
+    assert long_info[1] == 640u32
+    assert long_info[2] == 0u32
+    assert long_info[3] == 0u32
+    assert long_info[4] == 9u32
+    assert long_info[5] == 9u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: SIMD texture-unit diff
+// ----------------------------------------------------------------------------
+
+test "rsx_state_diff texture unit dirty masks zero, single, alternating and all" {
+    let prev: [u32; 132] = [0u32; 132]
+    let cur: [u32; 132] = [0u32; 132]
+    rsx_sd_t_fill_words(mut prev, 0x12345678u32)
+    rsx_sd_t_copy_words(mut cur, prev, 132u64)
+
+    // Identical snapshots produce no dirty units.
+    assert native_rsx_diff_tex_units_16(prev, cur) == 0u32
+
+    // Every word position of every unit marks exactly that unit dirty.
+    let unit: u64 = 0u64
+    while unit < 16u64 {
+        let w: u64 = 0u64
+        while w < 8u64 {
+            let idx = unit * 8u64 + w
+            let orig = cur[idx]
+            cur[idx] = orig ^ 0x80000001u32
+            assert native_rsx_diff_tex_units_16(prev, cur) == (1u32 << unit.to_u32())
+            // Also verify a change in prev alone is detected.
+            cur[idx] = orig
+            prev[idx] = prev[idx] ^ 0x00000001u32
+            assert native_rsx_diff_tex_units_16(prev, cur) == (1u32 << unit.to_u32())
+            prev[idx] = prev[idx] ^ 0x00000001u32
+            assert native_rsx_diff_tex_units_16(prev, cur) == 0u32
+            w = w + 1u64
+        }
+        unit = unit + 1u64
+    }
+
+    // Alternating odd units -> 0xAAAA, alternating even units -> 0x5555.
+    rsx_sd_t_copy_words(mut cur, prev, 132u64)
+    let odd: u64 = 1u64
+    while odd < 16u64 {
+        cur[odd * 8u64 + 5u64] = cur[odd * 8u64 + 5u64] ^ 0xDEADBEEFu32
+        odd = odd + 2u64
+    }
+    assert native_rsx_diff_tex_units_16(prev, cur) == 0xAAAAu32
+
+    rsx_sd_t_copy_words(mut cur, prev, 132u64)
+    let even: u64 = 0u64
+    while even < 16u64 {
+        cur[even * 8u64] = cur[even * 8u64] ^ 0x11111111u32
+        even = even + 2u64
+    }
+    assert native_rsx_diff_tex_units_16(prev, cur) == 0x5555u32
+
+    // All 16 units dirty -> 0xFFFF.
+    rsx_sd_t_copy_words(mut cur, prev, 132u64)
+    let all: u64 = 0u64
+    while all < 16u64 {
+        cur[all * 8u64 + 7u64] = cur[all * 8u64 + 7u64] ^ 0xFFFFFFFFu32
+        all = all + 1u64
+    }
+    assert native_rsx_diff_tex_units_16(prev, cur) == 0xFFFFu32
+
+    // Words past the 128-word window are ignored.
+    rsx_sd_t_copy_words(mut cur, prev, 132u64)
+    cur[128u64] = cur[128u64] ^ 0x55AA55AAu32
+    cur[131u64] = cur[131u64] ^ 0xFFFFFFFFu32
+    assert native_rsx_diff_tex_units_16(prev, cur) == 0u32
+    assert native_rsx_diff_tex_units_16(prev[0u64..128u64], cur[0u64..128u64]) == 0u32
+}
+
+test "rsx_state_diff texture unit diff slice bounds" {
+    let full_a: [u32; 128] = [0u32; 128]
+    let full_b: [u32; 128] = [0u32; 128]
+    let short_a: [u32; 127] = [0u32; 127]
+    let short_b: [u32; 127] = [0u32; 127]
+    let empty_a: [u32; 0] = []
+    let empty_b: [u32; 0] = []
+
+    assert native_rsx_diff_tex_units_16(full_a, full_b) == 0u32
+    assert native_rsx_diff_tex_units_16(short_a, full_b) == 0xFFFFu32
+    assert native_rsx_diff_tex_units_16(full_a, short_b) == 0xFFFFu32
+    assert native_rsx_diff_tex_units_16(short_a, short_b) == 0xFFFFu32
+    assert native_rsx_diff_tex_units_16(empty_a, full_b) == 0xFFFFu32
+    assert native_rsx_diff_tex_units_16(full_a, empty_b) == 0xFFFFu32
+    assert native_rsx_diff_tex_units_16(empty_a, empty_b) == 0xFFFFu32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: canonical blend-state key
+// ----------------------------------------------------------------------------
+
+test "rsx_state_diff blend key canonical disabled normalization" {
+    let factors: [u32; 15] = [
+        0x0000u32, 0x0001u32,
+        0x0300u32, 0x0301u32, 0x0302u32, 0x0303u32, 0x0304u32,
+        0x0305u32, 0x0306u32, 0x0307u32, 0x0308u32,
+        0x8001u32, 0x8002u32, 0x8003u32, 0x8004u32,
+    ]
+    let equations: [u32; 8] = [
+        0x8006u32, 0x8007u32, 0x8008u32, 0x800Au32,
+        0x800Bu32, 0xF005u32, 0xF006u32, 0xF007u32,
+    ]
+    let masks: [u32; 4] = [0u32, 0xFFFFFFFFu32, 0x01010101u32, 0x12345678u32]
+
+    let m: u64 = 0u64
+    while m < 4u64 {
+        let mask = masks[m]
+        let expected = mask.to_u64()
+        assert native_rsx_pack_blend_state_key(
+            0u32, 0x0302u32, 0x0303u32, 0x0001u32, 0x0000u32, 0x8006u32, 0x8006u32, mask,
+        ) == expected
+
+        let f: u64 = 0u64
+        while f < 15u64 {
+            let factor = factors[f]
+            let eq = equations[f % 8u64]
+            assert native_rsx_pack_blend_state_key(
+                0u32, factor, factor, factor, factor, eq, eq, mask,
+            ) == expected
+            f = f + 1u64
+        }
+        m = m + 1u64
+    }
+
+    // Zero color mask + disabled blend canonicalizes to key 0.
+    assert native_rsx_pack_blend_state_key(
+        0u32, 0x0302u32, 0x0303u32, 0x0302u32, 0x0303u32, 0x8006u32, 0x8006u32, 0u32,
+    ) == 0u64
+}
+
+test "rsx_state_diff blend key enabled fields and enable normalization" {
+    let base = native_rsx_pack_blend_state_key(
+        1u32,
+        0x0302u32,
+        0x0303u32,
+        0x0001u32,
+        0x0000u32,
+        0x8006u32,
+        0x8006u32,
+        0x01010101u32,
+    )
+    // Low 32 bits hold color_mask; high bits carry the enabled state.
+    assert (base & 0xFFFFFFFFu64) == 0x01010101u64
+    assert (base >> 32u64) != 0u64
+
+    // Any non-zero enable value normalizes to the same key.
+    let enables: [u32; 6] = [1u32, 2u32, 3u32, 0xFFu32, 0x80000000u32, 0xFFFFFFFFu32]
+    let e: u64 = 0u64
+    while e < 6u64 {
+        assert native_rsx_pack_blend_state_key(
+            enables[e],
+            0x0302u32,
+            0x0303u32,
+            0x0001u32,
+            0x0000u32,
+            0x8006u32,
+            0x8006u32,
+            0x01010101u32,
+        ) == base
+        e = e + 1u64
+    }
+
+    // Changing any blend field or color_mask changes the key.
+    assert native_rsx_pack_blend_state_key(
+        1u32, 0x0303u32, 0x0303u32, 0x0001u32, 0x0000u32, 0x8006u32, 0x8006u32, 0x01010101u32,
+    ) != base
+    assert native_rsx_pack_blend_state_key(
+        1u32, 0x0302u32, 0x0302u32, 0x0001u32, 0x0000u32, 0x8006u32, 0x8006u32, 0x01010101u32,
+    ) != base
+    assert native_rsx_pack_blend_state_key(
+        1u32, 0x0302u32, 0x0303u32, 0x0302u32, 0x0000u32, 0x8006u32, 0x8006u32, 0x01010101u32,
+    ) != base
+    assert native_rsx_pack_blend_state_key(
+        1u32, 0x0302u32, 0x0303u32, 0x0001u32, 0x0001u32, 0x8006u32, 0x8006u32, 0x01010101u32,
+    ) != base
+    assert native_rsx_pack_blend_state_key(
+        1u32, 0x0302u32, 0x0303u32, 0x0001u32, 0x0000u32, 0x800Au32, 0x8006u32, 0x01010101u32,
+    ) != base
+    assert native_rsx_pack_blend_state_key(
+        1u32, 0x0302u32, 0x0303u32, 0x0001u32, 0x0000u32, 0x8006u32, 0x800Bu32, 0x01010101u32,
+    ) != base
+    assert native_rsx_pack_blend_state_key(
+        1u32, 0x0302u32, 0x0303u32, 0x0001u32, 0x0000u32, 0x8006u32, 0x8006u32, 0x00FF0000u32,
+    ) != base
+
+    // Signed equations stay distinct from their unsigned counterparts.
+    assert native_rsx_pack_blend_state_key(
+        1u32, 0x0302u32, 0x0303u32, 0x0001u32, 0x0000u32, 0xF006u32, 0x8006u32, 0x01010101u32,
+    ) != base
+    assert native_rsx_pack_blend_state_key(
+        1u32, 0x0302u32, 0x0303u32, 0x0001u32, 0x0000u32, 0x8006u32, 0xF005u32, 0x01010101u32,
+    ) != base
+
+    // All valid blend factors are distinguishable in each factor field.
+    let factors: [u32; 15] = [
+        0x0000u32, 0x0001u32,
+        0x0300u32, 0x0301u32, 0x0302u32, 0x0303u32, 0x0304u32,
+        0x0305u32, 0x0306u32, 0x0307u32, 0x0308u32,
+        0x8001u32, 0x8002u32, 0x8003u32, 0x8004u32,
+    ]
+    let factor_keys: [u64; 15] = [0u64; 15]
+    let fi: u64 = 0u64
+    while fi < 15u64 {
+        factor_keys[fi] = native_rsx_pack_blend_state_key(
+            1u32,
+            factors[fi],
+            0x0000u32,
+            0x0001u32,
+            0x0000u32,
+            0x8006u32,
+            0x8006u32,
+            0xFFFFFFFFu32,
+        )
+        let fj: u64 = 0u64
+        while fj < fi {
+            assert factor_keys[fi] != factor_keys[fj]
+            fj = fj + 1u64
+        }
+        fi = fi + 1u64
+    }
+
+    // All standard and signed equations are distinguishable in each field.
+    let equations: [u32; 8] = [
+        0x8006u32, 0x8007u32, 0x8008u32, 0x800Au32,
+        0x800Bu32, 0xF005u32, 0xF006u32, 0xF007u32,
+    ]
+    let eq_keys: [u64; 8] = [0u64; 8]
+    let ei: u64 = 0u64
+    while ei < 8u64 {
+        eq_keys[ei] = native_rsx_pack_blend_state_key(
+            1u32,
+            0x0000u32,
+            0x0001u32,
+            0x0001u32,
+            0x0000u32,
+            equations[ei],
+            0x8006u32,
+            0x00FF00FFu32,
+        )
+        let ej: u64 = 0u64
+        while ej < ei {
+            assert eq_keys[ei] != eq_keys[ej]
+            ej = ej + 1u64
+        }
+        ei = ei + 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "rsx_state_diff kernels run under @budget(max_heap_allocs: 0)" {
+    let scale: [f32; 4] = [640.0f32, -360.0f32, 0.5f32, 0.0f32]
+    let offset: [f32; 4] = [640.0f32, 360.0f32, 0.5f32, 0.0f32]
+    let vp: [f32; 6] = [0.0f32; 6]
+    assert rsx_sd_t_zero_alloc_viewport(
+        scale,
+        offset,
+        rsx_sd_t_clip_xy(0u32, 0u32),
+        rsx_sd_t_clip_wh(1280u32, 720u32),
+        mut vp,
+    ) == 0i32
+    assert rsx_sd_t_near(vp[2], 1280.0f32)
+    assert rsx_sd_t_near(vp[3], 720.0f32)
+
+    let info: [u32; 4] = [0u32; 4]
+    assert rsx_sd_t_zero_alloc_surface(
+        CELL_GCM_SURFACE_F_W16Z16Y16X16,
+        640u32,
+        0u32,
+        mut info,
+    ) == 0i32
+    assert info[0] == 8u32
+    assert info[1] == 5120u32
+    assert info[2] == 1u32
+    assert info[3] == 0u32
+
+    let prev: [u32; 128] = [0u32; 128]
+    let cur: [u32; 128] = [0u32; 128]
+    rsx_sd_t_fill_words(mut prev, 0xCAFEBABEu32)
+    rsx_sd_t_copy_words(mut cur, prev, 128u64)
+    assert rsx_sd_t_zero_alloc_tex_diff(prev, cur) == 0u32
+    cur[3u64 * 8u64 + 2u64] = cur[3u64 * 8u64 + 2u64] ^ 0x10u32
+    cur[11u64 * 8u64 + 6u64] = cur[11u64 * 8u64 + 6u64] ^ 0x20u32
+    assert rsx_sd_t_zero_alloc_tex_diff(prev, cur) == ((1u32 << 3u32) | (1u32 << 11u32))
+
+    let disabled = rsx_sd_t_zero_alloc_blend_key(
+        0u32, 0x0302u32, 0x0303u32, 0x0302u32, 0x0303u32, 0x8006u32, 0x8006u32, 0x01010101u32,
+    )
+    assert disabled == 0x01010101u64
+    let enabled = rsx_sd_t_zero_alloc_blend_key(
+        1u32, 0x0302u32, 0x0303u32, 0x0302u32, 0x0303u32, 0x8006u32, 0x8006u32, 0x01010101u32,
+    )
+    assert enabled != disabled
+    assert (enabled & 0xFFFFFFFFu64) == 0x01010101u64
+}

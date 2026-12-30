@@ -1,0 +1,305 @@
+namespace ps3_rsx_core
+
+// ============================================================================
+// Portable RSX state & surface calculation kernels
+//
+// Hardware-agnostic, zero-allocation implementations built only on portable
+// Blood scalar, `std.bytes` and `std.simd` operations. No architecture- or
+// vendor-specific code is used, so every CPU and GPU backend can share the
+// exact same results.
+//
+// Kernels:
+//   1. Viewport rectangle from PS3 RSX viewport scale/offset + surface clip.
+//   2. O(1) RSX surface format classifier (bpp, effective pitch, float/sRGB).
+//   3. Portable SIMD diff of 16 RSX texture units (8 u32 words per unit).
+//   4. Branchless canonical 64-bit blend-state key.
+// ============================================================================
+
+// 16 fragment texture units, 8 NV4097 texture registers per unit.
+priv const RSX_SD_TEX_UNITS: u64 = 16u64
+priv const RSX_SD_TEX_UNIT_WORDS: u64 = 8u64
+priv const RSX_SD_TEX_TOTAL_WORDS: u64 = 128u64
+
+// ----------------------------------------------------------------------------
+// Small portable float helpers
+// ----------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn rsx_sd_finite_or_zero(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0f32 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rsx_sd_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rsx_sd_clamp01(x: f32) -> f32 {
+    if x < 0.0f32 {
+        0.0f32
+    } else if x > 1.0f32 {
+        1.0f32
+    } else {
+        x
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1. GPU-agnostic viewport rectangle
+//
+// PS3 RSX viewport transform (NV4097_SET_VIEWPORT_SCALE / _OFFSET):
+//   window = ndc * scale + offset
+// NDC x/y span [-1, 1], so the unclipped viewport spans
+//   [offset - |scale|, offset + |scale|]
+// on each axis. Taking |scale| normalizes flipped-Y (scale[1] < 0) and any
+// other mirrored axis into a top-left origin with positive width/height.
+//
+// `clip_xy` packs clip x (low 16) and clip y (high 16); `clip_wh` packs clip
+// width (low 16) and clip height (high 16), matching the NV4097 surface clip
+// register convention. The viewport is intersected with that rectangle.
+//
+// Depth uses the same symmetric transform on the z axis, then endpoints are
+// clamped to [0, 1] and sorted so inverted-depth ranges (scale[2] < 0) still
+// produce a valid GPU viewport with min_depth <= max_depth.
+//
+// Writes out_vp6 = {x, y, width, height, min_depth, max_depth}. Returns 0 on
+// success, or -1 when an input/output slice is too short (out untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_compute_viewport_rect(
+    scale4: [f32],
+    offset4: [f32],
+    clip_xy: u32,
+    clip_wh: u32,
+    mut out_vp6: [f32],
+) -> i32 {
+    if scale4.len() < 4u64 || offset4.len() < 4u64 || out_vp6.len() < 6u64 {
+        return -1i32
+    }
+
+    let sx = std.f32.abs(rsx_sd_finite_or_zero(scale4[0]))
+    let sy = std.f32.abs(rsx_sd_finite_or_zero(scale4[1]))
+    let sz = std.f32.abs(rsx_sd_finite_or_zero(scale4[2]))
+    let ox = rsx_sd_finite_or_zero(offset4[0])
+    let oy = rsx_sd_finite_or_zero(offset4[1])
+    let oz = rsx_sd_finite_or_zero(offset4[2])
+
+    let vx0 = ox - sx
+    let vx1 = ox + sx
+    let vy0 = oy - sy
+    let vy1 = oy + sy
+
+    let cx = (clip_xy & 0xFFFFu32).to_f32()
+    let cy = (clip_xy >> 16u32).to_f32()
+    let cw = (clip_wh & 0xFFFFu32).to_f32()
+    let ch = (clip_wh >> 16u32).to_f32()
+    let cx1 = cx + cw
+    let cy1 = cy + ch
+
+    let x0 = rsx_sd_clamp_f32(vx0, cx, cx1)
+    let x1 = rsx_sd_clamp_f32(vx1, cx, cx1)
+    let y0 = rsx_sd_clamp_f32(vy0, cy, cy1)
+    let y1 = rsx_sd_clamp_f32(vy1, cy, cy1)
+
+    let width = if x1 > x0 { x1 - x0 } else { 0.0f32 }
+    let height = if y1 > y0 { y1 - y0 } else { 0.0f32 }
+
+    let za = rsx_sd_clamp01(oz - sz)
+    let zb = rsx_sd_clamp01(oz + sz)
+    let min_depth = if za <= zb { za } else { zb }
+    let max_depth = if za <= zb { zb } else { za }
+
+    out_vp6[0] = x0
+    out_vp6[1] = y0
+    out_vp6[2] = width
+    out_vp6[3] = height
+    out_vp6[4] = min_depth
+    out_vp6[5] = max_depth
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// 2. O(1) RSX surface format classifier
+//
+// `color_fmt` is the NV4097 surface color format (bits [4:0] of
+// SET_SURFACE_FORMAT; higher bits are ignored). Returns:
+//   out_info[0] = bytes per pixel (1, 2, 4, 8 or 16)
+//   out_info[1] = effective row pitch in bytes:
+//                 max(raw_pitch, width * bpp), with raw_pitch == 0 selecting
+//                 the tightly packed width * bpp pitch
+//   out_info[2] = is_float (0/1): F_W16Z16Y16X16, F_W32Z32Y32X32, F_X32
+//   out_info[3] = is_srgb (0/1): RSX surface color formats are linear, so
+//                 this is 0 for every hardware RSX format
+//
+// Returns 0 on success, or -1 when out_info has fewer than 4 entries or the
+// computed row size overflows 32 bits (out_info is untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_surface_bpp_and_pitch(
+    color_fmt: u32,
+    width: u32,
+    raw_pitch: u32,
+    mut out_info: [u32],
+) -> i32 {
+    if out_info.len() < 4u64 {
+        return -1i32
+    }
+
+    let fmt = color_fmt & 0x1Fu32
+    let bpp: u32 = match fmt {
+        CELL_GCM_SURFACE_B8 => 1u32,
+        CELL_GCM_SURFACE_X1R5G5B5_Z1R5G5B5 |
+        CELL_GCM_SURFACE_X1R5G5B5_O1R5G5B5 |
+        CELL_GCM_SURFACE_R5G6B5 |
+        CELL_GCM_SURFACE_G8B8 => 2u32,
+        CELL_GCM_SURFACE_F_W16Z16Y16X16 => 8u32,
+        CELL_GCM_SURFACE_F_W32Z32Y32X32 => 16u32,
+        _ => 4u32,
+    }
+
+    let is_float: u32 = match fmt {
+        CELL_GCM_SURFACE_F_W16Z16Y16X16 |
+        CELL_GCM_SURFACE_F_W32Z32Y32X32 |
+        CELL_GCM_SURFACE_F_X32 => 1u32,
+        _ => 0u32,
+    }
+
+    let min_pitch_u64 = width.to_u64() * bpp.to_u64()
+    if min_pitch_u64 > 0xFFFFFFFFu64 {
+        return -1i32
+    }
+    let min_pitch = min_pitch_u64.to_u32()
+    let effective_pitch = if raw_pitch >= min_pitch { raw_pitch } else { min_pitch }
+
+    out_info[0] = bpp
+    out_info[1] = effective_pitch
+    out_info[2] = is_float
+    out_info[3] = 0u32
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Portable SIMD diff of 16 RSX texture units
+//
+// Each unit is 8 consecutive u32 words (the 8 NV4097 texture registers
+// OFFSET/FORMAT/ADDRESS/CONTROL0/CONTROL1/FILTER/IMAGE_RECT/BORDER_COLOR =
+// 32 bytes), so all 16 units are 128 u32 words. Every unit is compared with
+// two portable u32x4 SIMD loads per buffer. Bit i of the result is set when
+// any word of unit i changed.
+//
+// Returns 0xFFFF (all units dirty, conservative rebind) when either input has
+// fewer than 128 words. Words beyond the first 128 are ignored.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_diff_tex_units_16(prev_words: [u32], cur_words: [u32]) -> u32 {
+    if prev_words.len() < RSX_SD_TEX_TOTAL_WORDS || cur_words.len() < RSX_SD_TEX_TOTAL_WORDS {
+        return 0xFFFFu32
+    }
+
+    let dirty: u32 = 0u32
+    let unit: u64 = 0u64
+    while unit < RSX_SD_TEX_UNITS {
+        let base = unit * RSX_SD_TEX_UNIT_WORDS
+        let p0 = std.simd.u32x4.load_slice(prev_words, base)
+        let c0 = std.simd.u32x4.load_slice(cur_words, base)
+        let p1 = std.simd.u32x4.load_slice(prev_words, base + 4u64)
+        let c1 = std.simd.u32x4.load_slice(cur_words, base + 4u64)
+        let m0 = std.simd.boolx4.bitmask(p0 != c0)
+        let m1 = std.simd.boolx4.bitmask(p1 != c1)
+        if (m0 | m1) != 0u32 {
+            dirty = dirty | (1u32 << unit.to_u32())
+        }
+        unit = unit + 1u64
+    }
+    dirty
+}
+
+// ----------------------------------------------------------------------------
+// 4. Branchless canonical 64-bit blend-state key
+//
+// Key layout (low to high):
+//   bits  0..31 : color_mask (full 32-bit RSX color write mask)
+//   bit  32     : blend enable (normalized to 0/1)
+//   bits 33..37 : sfactor_rgb compact factor code
+//   bits 38..42 : dfactor_rgb compact factor code
+//   bits 43..47 : sfactor_a compact factor code
+//   bits 48..52 : dfactor_a compact factor code
+//   bits 53..57 : eq_rgb compact equation code
+//   bits 58..62 : eq_a compact equation code
+//   bit  63     : reserved (0)
+//
+// When blend is disabled every blend field is gated off, so the key is
+// exactly `color_mask` (high 32 bits zero). Changing factors/equations while
+// blending is off therefore never changes the key and never triggers PSO
+// churn.
+//
+// Factor codes are a canonical 4-bit remap of the 15 PS3/GL blend factor
+// enums (ZERO/ONE, 0x0300..0x0308, 0x8001..0x8004), injective over all valid
+// values. Equation codes keep the low nibble and a signed-family bit so the
+// standard (0x8006..0x800B) and signed (0xF005..0xF007) equations stay
+// distinct.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn rsx_sd_bool_bit(value: u32) -> u32 {
+    (value | (0u32 - value)) >> 31u32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rsx_sd_blend_factor_code(factor: u32) -> u32 {
+    let lo = factor & 0xFu32
+    let is_const = (factor >> 15u32) & 1u32
+    let is_func = (factor >> 8u32) & 1u32
+    lo + is_const + (is_func * 6u32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rsx_sd_blend_eq_code(eq: u32) -> u32 {
+    let lo = eq & 0xFu32
+    let is_signed = (eq >> 12u32) & 1u32
+    lo | (is_signed << 4u32)
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pack_blend_state_key(
+    blend_en: u32,
+    sfactor_rgb: u32,
+    dfactor_rgb: u32,
+    sfactor_a: u32,
+    dfactor_a: u32,
+    eq_rgb: u32,
+    eq_a: u32,
+    color_mask: u32,
+) -> u64 {
+    let en = rsx_sd_bool_bit(blend_en)
+    let blend_bits =
+        (en.to_u64() << 32u64)
+        | (rsx_sd_blend_factor_code(sfactor_rgb).to_u64() << 33u64)
+        | (rsx_sd_blend_factor_code(dfactor_rgb).to_u64() << 38u64)
+        | (rsx_sd_blend_factor_code(sfactor_a).to_u64() << 43u64)
+        | (rsx_sd_blend_factor_code(dfactor_a).to_u64() << 48u64)
+        | (rsx_sd_blend_eq_code(eq_rgb).to_u64() << 53u64)
+        | (rsx_sd_blend_eq_code(eq_a).to_u64() << 58u64)
+    let gate = 0u64 - en.to_u64()
+    color_mask.to_u64() | (blend_bits & gate)
+}

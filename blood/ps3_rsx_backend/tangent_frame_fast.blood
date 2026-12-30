@@ -1,0 +1,432 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX smooth-normal, tangent-space frame & SNORM 10_10_10_2 packing
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.f32` and `std.u32` operations. No architecture- or vendor-specific
+// intrinsics are used, and every public kernel is annotated with
+// `@overflow(wrap)` and `@budget(max_heap_allocs: 0)`.
+//
+//   1. Area-weighted smooth vertex normals from a u16 triangle list:
+//      accumulates the unnormalized face cross product (p1 - p0) x (p2 - p0)
+//      onto all three vertices (magnitude = 2 * triangle area), then
+//      normalizes each vertex normal with a (0, 0, 1) fallback when the
+//      accumulated length is below 1e-12.
+//   2. Per-vertex UV tangent frames (xyz + handedness w) from a u16 triangle
+//      list: accumulates per-triangle tangent T and bitangent B from the UV
+//      derivatives (skipping degenerate triangles with |det| < 1e-12),
+//      Gram-Schmidt orthogonalizes T against the supplied normal N with a
+//      deterministic orthogonal fallback, and stores handedness as
+//      sign(dot(cross(N, T'), B)) in w (+1 or -1).
+//   3. Batch SNORM 10_10_10_2 packing:
+//      x/y/z clamped to [-1, 1] (NaN -> 0), quantized to signed 10-bit
+//      [-511, 511] and masked to 10 bits; w clamped to [-1, 1] (NaN -> 0),
+//      quantized to signed 2-bit [-1, 1] and masked to 2 bits. Word layout:
+//      (w2 << 30) | (z10 << 20) | (y10 << 10) | x10.
+//
+// All slice bounds and all triangle indices are validated before any output
+// is written. Kernels return -1 on invalid arguments / OOB and leave caller
+// buffers untouched on error.
+// ============================================================================
+
+priv const TNG_EPSILON: f32 = 1e-12f32
+priv const TNG_SNORM10_MAX: f32 = 511.0f32
+
+// ----------------------------------------------------------------------------
+// Clamp a component to [-1, 1], mapping NaN to 0.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn tng_sanitize_snorm(v: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        0.0f32
+    } else {
+        std.f32.clamp(v, -1.0f32, 1.0f32)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Quantize a component to signed 10-bit SNORM (two's-complement bits, 0..1023).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn tng_quantize_snorm10(v: f32) -> u32 {
+    let s = tng_sanitize_snorm(v)
+    let q = std.f32.round(s * TNG_SNORM10_MAX).to_i32()
+    let c: i32 = if q < -511i32 {
+        -511i32
+    } else if q > 511i32 {
+        511i32
+    } else {
+        q
+    }
+    (c & 0x3FFi32).to_u32()
+}
+
+// ----------------------------------------------------------------------------
+// Quantize a component to signed 2-bit SNORM (two's-complement bits, 0..3).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn tng_quantize_snorm2(v: f32) -> u32 {
+    let s = tng_sanitize_snorm(v)
+    let q = std.f32.round(s).to_i32()
+    let c: i32 = if q < -1i32 {
+        -1i32
+    } else if q > 1i32 {
+        1i32
+    } else {
+        q
+    }
+    (c & 0x3i32).to_u32()
+}
+
+// ----------------------------------------------------------------------------
+// Deterministic unit tangent perpendicular to N.
+//
+// Picks the coordinate axis least aligned with N, projects it onto the plane
+// perpendicular to N, and normalizes the result. Falls back to (1, 0, 0) if
+// N is non-finite or the projection is degenerate.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn tng_orthogonal_fallback(nx: f32, ny: f32, nz: f32) -> (f32, f32, f32) {
+    let ax = std.f32.abs(nx)
+    let ay = std.f32.abs(ny)
+    let az = std.f32.abs(nz)
+    let use_x = ax <= ay && ax <= az
+    let use_y = !use_x && ay <= az
+    let ex: f32 = if use_x { 1.0f32 } else { 0.0f32 }
+    let ey: f32 = if use_y { 1.0f32 } else { 0.0f32 }
+    let ez: f32 = if !use_x && !use_y { 1.0f32 } else { 0.0f32 }
+    let d = nx * ex + ny * ey + nz * ez
+    let fx = ex - nx * d
+    let fy = ey - ny * d
+    let fz = ez - nz * d
+    let len = std.f32.sqrt(fx * fx + fy * fy + fz * fz)
+    if len >= TNG_EPSILON {
+        (fx / len, fy / len, fz / len)
+    } else {
+        (1.0f32, 0.0f32, 0.0f32)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Area-weighted smooth vertex normals from a u16 triangle list.
+//
+// `pos3` is tightly packed xyz (`vertex_count * 3` floats). For each triangle
+// the unnormalized cross product (p1 - p0) x (p2 - p0) is accumulated onto all
+// three vertices, so each face contributes in proportion to its area. Every
+// vertex normal is then normalized; when the accumulated length is < 1e-12
+// (or non-finite) the normal falls back to (0, 0, 1).
+//
+// Returns `vertex_count as i32` on success, or -1 when `vertex_count`
+// exceeds the i32 range, any slice is too short, or any index in
+// `indices[0..tri_count * 3]` is >= `vertex_count` (nothing written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_compute_smooth_normals_u16(
+    pos3: [f32],
+    vertex_count: u32,
+    indices: [u16],
+    tri_count: u32,
+    mut out_norm3: [f32],
+) -> i32 {
+    let n = vertex_count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let n3 = n * 3u64
+    if pos3.len() < n3 || out_norm3.len() < n3 {
+        return -1i32
+    }
+    let t = tri_count.to_u64()
+    if t > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let idx_need = t * 3u64
+    if indices.len() < idx_need {
+        return -1i32
+    }
+
+    // Validate every index before mutating any output.
+    let i: u64 = 0u64
+    while i < idx_need {
+        if indices[i].to_u64() >= n {
+            return -1i32
+        }
+        i += 1u64
+    }
+
+    // Zero the accumulation buffer.
+    i = 0u64
+    while i < n3 {
+        out_norm3[i] = 0.0f32
+        i += 1u64
+    }
+
+    // Accumulate area-weighted face normals onto all three vertices.
+    let k: u64 = 0u64
+    while k < t {
+        let ib = k * 3u64
+        let a = indices[ib].to_u64()
+        let b = indices[ib + 1u64].to_u64()
+        let c = indices[ib + 2u64].to_u64()
+        let oa = a * 3u64
+        let ob = b * 3u64
+        let oc = c * 3u64
+        let e1x = pos3[ob] - pos3[oa]
+        let e1y = pos3[ob + 1u64] - pos3[oa + 1u64]
+        let e1z = pos3[ob + 2u64] - pos3[oa + 2u64]
+        let e2x = pos3[oc] - pos3[oa]
+        let e2y = pos3[oc + 1u64] - pos3[oa + 1u64]
+        let e2z = pos3[oc + 2u64] - pos3[oa + 2u64]
+        let nx = e1y * e2z - e1z * e2y
+        let ny = e1z * e2x - e1x * e2z
+        let nz = e1x * e2y - e1y * e2x
+        out_norm3[oa] += nx
+        out_norm3[oa + 1u64] += ny
+        out_norm3[oa + 2u64] += nz
+        out_norm3[ob] += nx
+        out_norm3[ob + 1u64] += ny
+        out_norm3[ob + 2u64] += nz
+        out_norm3[oc] += nx
+        out_norm3[oc + 1u64] += ny
+        out_norm3[oc + 2u64] += nz
+        k += 1u64
+    }
+
+    // Normalize each accumulated vertex normal.
+    let v: u64 = 0u64
+    while v < n {
+        let o = v * 3u64
+        let nx = out_norm3[o]
+        let ny = out_norm3[o + 1u64]
+        let nz = out_norm3[o + 2u64]
+        let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+        if len >= TNG_EPSILON {
+            out_norm3[o] = nx / len
+            out_norm3[o + 1u64] = ny / len
+            out_norm3[o + 2u64] = nz / len
+        } else {
+            out_norm3[o] = 0.0f32
+            out_norm3[o + 1u64] = 0.0f32
+            out_norm3[o + 2u64] = 1.0f32
+        }
+        v += 1u64
+    }
+
+    n.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Per-vertex UV tangent frames (xyz tangent + handedness w) from a u16 list.
+//
+// `pos3` is tightly packed xyz, `norm3` tightly packed xyz vertex normals,
+// and `uv2` tightly packed uv pairs. Per triangle the UV derivatives build
+// tangent T and bitangent B, accumulated over the mesh; triangles with
+// |det| < 1e-12 are skipped. `scratch_b3` holds the accumulated bitangents.
+// Each vertex tangent is Gram-Schmidt orthogonalized against its normal N,
+// normalized (with a deterministic orthogonal fallback when degenerate), and
+// its handedness is stored as w = -1 when dot(cross(N, T'), B) < 0 else +1.
+//
+// Returns `vertex_count as i32` on success, or -1 when `vertex_count`
+// exceeds the i32 range, any slice is too short (`pos3`/`norm3` need
+// `vertex_count * 3`, `uv2` needs `vertex_count * 2`, `scratch_b3` needs
+// `vertex_count * 3`, `out_tan4` needs `vertex_count * 4`), or any index in
+// `indices[0..tri_count * 3]` is >= `vertex_count` (nothing written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_compute_tangents_u16(
+    pos3: [f32],
+    norm3: [f32],
+    uv2: [f32],
+    vertex_count: u32,
+    indices: [u16],
+    tri_count: u32,
+    mut scratch_b3: [f32],
+    mut out_tan4: [f32],
+) -> i32 {
+    let n = vertex_count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let n2 = n * 2u64
+    let n3 = n * 3u64
+    let n4 = n * 4u64
+    if pos3.len() < n3 || norm3.len() < n3 || uv2.len() < n2 {
+        return -1i32
+    }
+    if scratch_b3.len() < n3 || out_tan4.len() < n4 {
+        return -1i32
+    }
+    let t = tri_count.to_u64()
+    if t > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let idx_need = t * 3u64
+    if indices.len() < idx_need {
+        return -1i32
+    }
+
+    // Validate every index before mutating any output.
+    let i: u64 = 0u64
+    while i < idx_need {
+        if indices[i].to_u64() >= n {
+            return -1i32
+        }
+        i += 1u64
+    }
+
+    // Zero tangent and bitangent accumulators.
+    i = 0u64
+    while i < n4 {
+        out_tan4[i] = 0.0f32
+        i += 1u64
+    }
+    i = 0u64
+    while i < n3 {
+        scratch_b3[i] = 0.0f32
+        i += 1u64
+    }
+
+    // Accumulate per-triangle tangent / bitangent.
+    let k: u64 = 0u64
+    while k < t {
+        let ib = k * 3u64
+        let a = indices[ib].to_u64()
+        let b = indices[ib + 1u64].to_u64()
+        let c = indices[ib + 2u64].to_u64()
+        let oa = a * 3u64
+        let ob = b * 3u64
+        let oc = c * 3u64
+        let ua = a * 2u64
+        let ub = b * 2u64
+        let uc = c * 2u64
+        let du1 = uv2[ub] - uv2[ua]
+        let dv1 = uv2[ub + 1u64] - uv2[ua + 1u64]
+        let du2 = uv2[uc] - uv2[ua]
+        let dv2 = uv2[uc + 1u64] - uv2[ua + 1u64]
+        let det = du1 * dv2 - du2 * dv1
+        if std.f32.abs(det) >= TNG_EPSILON {
+            let e1x = pos3[ob] - pos3[oa]
+            let e1y = pos3[ob + 1u64] - pos3[oa + 1u64]
+            let e1z = pos3[ob + 2u64] - pos3[oa + 2u64]
+            let e2x = pos3[oc] - pos3[oa]
+            let e2y = pos3[oc + 1u64] - pos3[oa + 1u64]
+            let e2z = pos3[oc + 2u64] - pos3[oa + 2u64]
+            let inv_det = 1.0f32 / det
+            let tx = (e1x * dv2 - e2x * dv1) * inv_det
+            let ty = (e1y * dv2 - e2y * dv1) * inv_det
+            let tz = (e1z * dv2 - e2z * dv1) * inv_det
+            let bx = (e2x * du1 - e1x * du2) * inv_det
+            let by = (e2y * du1 - e1y * du2) * inv_det
+            let bz = (e2z * du1 - e1z * du2) * inv_det
+
+            let ta = a * 4u64
+            let tb = b * 4u64
+            let tc = c * 4u64
+            out_tan4[ta] += tx
+            out_tan4[ta + 1u64] += ty
+            out_tan4[ta + 2u64] += tz
+            out_tan4[tb] += tx
+            out_tan4[tb + 1u64] += ty
+            out_tan4[tb + 2u64] += tz
+            out_tan4[tc] += tx
+            out_tan4[tc + 1u64] += ty
+            out_tan4[tc + 2u64] += tz
+            scratch_b3[oa] += bx
+            scratch_b3[oa + 1u64] += by
+            scratch_b3[oa + 2u64] += bz
+            scratch_b3[ob] += bx
+            scratch_b3[ob + 1u64] += by
+            scratch_b3[ob + 2u64] += bz
+            scratch_b3[oc] += bx
+            scratch_b3[oc + 1u64] += by
+            scratch_b3[oc + 2u64] += bz
+        }
+        k += 1u64
+    }
+
+    // Gram-Schmidt orthogonalize, normalize and compute handedness per vertex.
+    let v: u64 = 0u64
+    while v < n {
+        let po = v * 3u64
+        let to = v * 4u64
+        let nx = norm3[po]
+        let ny = norm3[po + 1u64]
+        let nz = norm3[po + 2u64]
+        let tx0 = out_tan4[to]
+        let ty0 = out_tan4[to + 1u64]
+        let tz0 = out_tan4[to + 2u64]
+        let ndt = nx * tx0 + ny * ty0 + nz * tz0
+        let px = tx0 - nx * ndt
+        let py = ty0 - ny * ndt
+        let pz = tz0 - nz * ndt
+        let plen = std.f32.sqrt(px * px + py * py + pz * pz)
+        let (fbx, fby, fbz) = tng_orthogonal_fallback(nx, ny, nz)
+        let tx: f32 = if plen >= TNG_EPSILON { px / plen } else { fbx }
+        let ty: f32 = if plen >= TNG_EPSILON { py / plen } else { fby }
+        let tz: f32 = if plen >= TNG_EPSILON { pz / plen } else { fbz }
+        out_tan4[to] = tx
+        out_tan4[to + 1u64] = ty
+        out_tan4[to + 2u64] = tz
+
+        let bx = scratch_b3[po]
+        let by = scratch_b3[po + 1u64]
+        let bz = scratch_b3[po + 2u64]
+        let cx = ny * tz - nz * ty
+        let cy = nz * tx - nx * tz
+        let cz = nx * ty - ny * tx
+        let bdot = cx * bx + cy * by + cz * bz
+        out_tan4[to + 3u64] = if bdot < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        v += 1u64
+    }
+
+    n.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Batch-pack `count` xyzw f32 vertices into SNORM 10_10_10_2 u32 words.
+//
+// Each word is `(w2 << 30) | (z10 << 20) | (y10 << 10) | x10`. x/y/z are
+// clamped to [-1, 1] (NaN -> 0) and rounded to signed 10-bit [-511, 511]
+// (two's complement, masked to 0x3FF). w is clamped to [-1, 1] (NaN -> 0),
+// rounded to signed 2-bit [-1, 1] and masked to 0x3.
+//
+// Returns `count as i32` on success, or -1 when `count` exceeds the i32
+// range, `xyzw.len() < count * 4`, or `out_packed.len() < count` (nothing
+// written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pack_snorm_10_10_10_2_batch(
+    xyzw: [f32],
+    count: u32,
+    mut out_packed: [u32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n * 4u64 > xyzw.len() || n > out_packed.len() {
+        return -1i32
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 4u64
+        let x10 = tng_quantize_snorm10(xyzw[base])
+        let y10 = tng_quantize_snorm10(xyzw[base + 1u64])
+        let z10 = tng_quantize_snorm10(xyzw[base + 2u64])
+        let w2 = tng_quantize_snorm2(xyzw[base + 3u64])
+        out_packed[i] = (w2 << 30u32) | (z10 << 20u32) | (y10 << 10u32) | x10
+        i += 1u64
+    }
+    n.to_i32()
+}

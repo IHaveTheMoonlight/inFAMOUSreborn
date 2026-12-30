@@ -1,0 +1,550 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for tangent_frame_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn tng_t_approx(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) <= 1e-5f32
+}
+
+@inline
+@overflow(wrap)
+priv fn tng_t_dot3(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32) -> f32 {
+    ax * bx + ay * by + az * bz
+}
+
+@inline
+@overflow(wrap)
+priv fn tng_t_len3(x: f32, y: f32, z: f32) -> f32 {
+    std.f32.sqrt(x * x + y * y + z * z)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tng_t_zero_alloc_normals(
+    pos3: [f32],
+    vertex_count: u32,
+    indices: [u16],
+    tri_count: u32,
+    mut out_norm3: [f32],
+) -> i32 {
+    native_rsx_compute_smooth_normals_u16(
+        pos3, vertex_count, indices, tri_count, mut out_norm3,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tng_t_zero_alloc_tangents(
+    pos3: [f32],
+    norm3: [f32],
+    uv2: [f32],
+    vertex_count: u32,
+    indices: [u16],
+    tri_count: u32,
+    mut scratch_b3: [f32],
+    mut out_tan4: [f32],
+) -> i32 {
+    native_rsx_compute_tangents_u16(
+        pos3, norm3, uv2, vertex_count, indices, tri_count,
+        mut scratch_b3, mut out_tan4,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tng_t_zero_alloc_pack(
+    xyzw: [f32],
+    count: u32,
+    mut out_packed: [u32],
+) -> i32 {
+    native_rsx_pack_snorm_10_10_10_2_batch(xyzw, count, mut out_packed)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: area-weighted smooth normals
+// ----------------------------------------------------------------------------
+
+test "tangent_frame smooth normals single XY quad +Z" {
+    // Unit XY quad, CCW winding seen from +Z.
+    let pos: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    let idx: [u16; 6] = [0u16, 1u16, 2u16, 0u16, 2u16, 3u16]
+    let out: [f32; 12] = [9.0f32; 12]
+    assert native_rsx_compute_smooth_normals_u16(pos, 4u32, idx, 2u32, mut out) == 4i32
+    let v: u64 = 0u64
+    while v < 4u64 {
+        let o = v * 3u64
+        assert tng_t_approx(out[o], 0.0f32)
+        assert tng_t_approx(out[o + 1u64], 0.0f32)
+        assert tng_t_approx(out[o + 2u64], 1.0f32)
+        assert tng_t_approx(tng_t_len3(out[o], out[o + 1u64], out[o + 2u64]), 1.0f32)
+        v += 1u64
+    }
+}
+
+test "tangent_frame smooth normals folded cube corner" {
+    // Three orthogonal unit-square faces of cube [0,1]^3 meeting at (1,1,1)
+    // (vertex 0). Outward face normals are +X, +Y, +Z, each contributing two
+    // equal-area triangles.
+    let pos: [f32; 21] = [
+        // v0 (1, 1, 1)
+        1.0f32, 1.0f32, 1.0f32,
+        // v1 (1, 0, 1)
+        1.0f32, 0.0f32, 1.0f32,
+        // v2 (1, 0, 0)
+        1.0f32, 0.0f32, 0.0f32,
+        // v3 (1, 1, 0)
+        1.0f32, 1.0f32, 0.0f32,
+        // v4 (0, 1, 0)
+        0.0f32, 1.0f32, 0.0f32,
+        // v5 (0, 1, 1)
+        0.0f32, 1.0f32, 1.0f32,
+        // v6 (0, 0, 1)
+        0.0f32, 0.0f32, 1.0f32,
+    ]
+    let idx: [u16; 18] = [
+        // +X face
+        0u16, 1u16, 2u16,
+        0u16, 2u16, 3u16,
+        // +Y face
+        0u16, 3u16, 4u16,
+        0u16, 4u16, 5u16,
+        // +Z face
+        0u16, 5u16, 6u16,
+        0u16, 6u16, 1u16,
+    ]
+    let out: [f32; 21] = [0.0f32; 21]
+    assert native_rsx_compute_smooth_normals_u16(pos, 7u32, idx, 6u32, mut out) == 7i32
+
+    // Shared corner normal is (1, 1, 1) / sqrt(3).
+    let inv_sqrt3 = 1.0f32 / std.f32.sqrt(3.0f32)
+    assert tng_t_approx(out[0], inv_sqrt3)
+    assert tng_t_approx(out[1], inv_sqrt3)
+    assert tng_t_approx(out[2], inv_sqrt3)
+    assert tng_t_approx(tng_t_len3(out[0], out[1], out[2]), 1.0f32)
+
+    // Vertex 1 shared by +X and +Z faces -> (1, 0, 1) / sqrt(2).
+    let inv_sqrt2 = 1.0f32 / std.f32.sqrt(2.0f32)
+    assert tng_t_approx(out[3], inv_sqrt2)
+    assert tng_t_approx(out[4], 0.0f32)
+    assert tng_t_approx(out[5], inv_sqrt2)
+
+    // Vertex 2 only on the +X face -> (1, 0, 0).
+    assert tng_t_approx(out[6], 1.0f32)
+    assert tng_t_approx(out[7], 0.0f32)
+    assert tng_t_approx(out[8], 0.0f32)
+}
+
+test "tangent_frame smooth normals degenerate and unreferenced fallback" {
+    // Triangle 0,1,2 is collinear (zero area); vertex 3 is unreferenced.
+    let pos: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        2.0f32, 0.0f32, 0.0f32,
+        5.0f32, 5.0f32, 5.0f32,
+    ]
+    let idx: [u16; 3] = [0u16, 1u16, 2u16]
+    let out: [f32; 12] = [9.0f32; 12]
+    assert native_rsx_compute_smooth_normals_u16(pos, 4u32, idx, 1u32, mut out) == 4i32
+    let v: u64 = 0u64
+    while v < 4u64 {
+        let o = v * 3u64
+        assert out[o] == 0.0f32
+        assert out[o + 1u64] == 0.0f32
+        assert out[o + 2u64] == 1.0f32
+        v += 1u64
+    }
+
+    // Single zero-area triangle with all vertices coincident.
+    let dup: [f32; 9] = [
+        1.0f32, 2.0f32, 3.0f32,
+        1.0f32, 2.0f32, 3.0f32,
+        1.0f32, 2.0f32, 3.0f32,
+    ]
+    let dup_idx: [u16; 3] = [0u16, 1u16, 2u16]
+    let dup_out: [f32; 9] = [0.0f32; 9]
+    assert native_rsx_compute_smooth_normals_u16(
+        dup, 3u32, dup_idx, 1u32, mut dup_out,
+    ) == 3i32
+    let d: u64 = 0u64
+    while d < 3u64 {
+        let o = d * 3u64
+        assert dup_out[o] == 0.0f32
+        assert dup_out[o + 1u64] == 0.0f32
+        assert dup_out[o + 2u64] == 1.0f32
+        d += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: UV tangent frames + handedness
+// ----------------------------------------------------------------------------
+
+test "tangent_frame XY quad standard UV gives T=+X and w=+1" {
+    let pos: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    let norm: [f32; 12] = [
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+    ]
+    let uv: [f32; 8] = [
+        0.0f32, 0.0f32,
+        1.0f32, 0.0f32,
+        1.0f32, 1.0f32,
+        0.0f32, 1.0f32,
+    ]
+    let idx: [u16; 6] = [0u16, 1u16, 2u16, 0u16, 2u16, 3u16]
+    let scratch: [f32; 12] = [0.0f32; 12]
+    let out: [f32; 16] = [0.0f32; 16]
+    assert native_rsx_compute_tangents_u16(
+        pos, norm, uv, 4u32, idx, 2u32, mut scratch, mut out,
+    ) == 4i32
+    let v: u64 = 0u64
+    while v < 4u64 {
+        let p = v * 3u64
+        let t = v * 4u64
+        assert tng_t_approx(out[t], 1.0f32)
+        assert tng_t_approx(out[t + 1u64], 0.0f32)
+        assert tng_t_approx(out[t + 2u64], 0.0f32)
+        assert out[t + 3u64] == 1.0f32
+        let ndot = tng_t_dot3(
+            norm[p], norm[p + 1u64], norm[p + 2u64],
+            out[t], out[t + 1u64], out[t + 2u64],
+        )
+        assert tng_t_approx(ndot, 0.0f32)
+        assert tng_t_approx(
+            tng_t_len3(out[t], out[t + 1u64], out[t + 2u64]), 1.0f32,
+        )
+        v += 1u64
+    }
+}
+
+test "tangent_frame XY quad mirrored UV gives w=-1 and unit orthogonal T" {
+    // Mirror U: u' = 1 - u. This flips tangent X and flips handedness.
+    let pos: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    let norm: [f32; 12] = [
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+    ]
+    let uv: [f32; 8] = [
+        1.0f32, 0.0f32,
+        0.0f32, 0.0f32,
+        0.0f32, 1.0f32,
+        1.0f32, 1.0f32,
+    ]
+    let idx: [u16; 6] = [0u16, 1u16, 2u16, 0u16, 2u16, 3u16]
+    let scratch: [f32; 12] = [0.0f32; 12]
+    let out: [f32; 16] = [0.0f32; 16]
+    assert native_rsx_compute_tangents_u16(
+        pos, norm, uv, 4u32, idx, 2u32, mut scratch, mut out,
+    ) == 4i32
+    let v: u64 = 0u64
+    while v < 4u64 {
+        let p = v * 3u64
+        let t = v * 4u64
+        assert tng_t_approx(out[t], -1.0f32)
+        assert tng_t_approx(out[t + 1u64], 0.0f32)
+        assert tng_t_approx(out[t + 2u64], 0.0f32)
+        assert out[t + 3u64] == -1.0f32
+        let ndot = tng_t_dot3(
+            norm[p], norm[p + 1u64], norm[p + 2u64],
+            out[t], out[t + 1u64], out[t + 2u64],
+        )
+        assert tng_t_approx(ndot, 0.0f32)
+        assert tng_t_approx(
+            tng_t_len3(out[t], out[t + 1u64], out[t + 2u64]), 1.0f32,
+        )
+        v += 1u64
+    }
+}
+
+test "tangent_frame degenerate UV triangle uses deterministic orthogonal fallback" {
+    let pos: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    let norm: [f32; 9] = [
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+    ]
+    // Zero UV area -> det == 0, triangle skipped.
+    let uv: [f32; 6] = [
+        0.5f32, 0.5f32,
+        0.5f32, 0.5f32,
+        0.5f32, 0.5f32,
+    ]
+    let idx: [u16; 3] = [0u16, 1u16, 2u16]
+    let scratch: [f32; 9] = [0.0f32; 9]
+    let out: [f32; 12] = [0.0f32; 12]
+    assert native_rsx_compute_tangents_u16(
+        pos, norm, uv, 3u32, idx, 1u32, mut scratch, mut out,
+    ) == 3i32
+    let v: u64 = 0u64
+    while v < 3u64 {
+        let p = v * 3u64
+        let t = v * 4u64
+        assert tng_t_approx(out[t], 1.0f32)
+        assert tng_t_approx(out[t + 1u64], 0.0f32)
+        assert tng_t_approx(out[t + 2u64], 0.0f32)
+        assert out[t + 3u64] == 1.0f32
+        let ndot = tng_t_dot3(
+            norm[p], norm[p + 1u64], norm[p + 2u64],
+            out[t], out[t + 1u64], out[t + 2u64],
+        )
+        assert tng_t_approx(ndot, 0.0f32)
+        assert tng_t_approx(
+            tng_t_len3(out[t], out[t + 1u64], out[t + 2u64]), 1.0f32,
+        )
+        v += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: SNORM 10_10_10_2 packing
+// ----------------------------------------------------------------------------
+
+test "tangent_frame pack snorm 10_10_10_2 extremes, NaN and clamping" {
+    let src: [f32; 20] = [
+        // +1, +1, +1, +1 -> all fields full positive.
+        1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        // -1, -1, -1, -1 -> all fields full negative two's complement.
+        -1.0f32, -1.0f32, -1.0f32, -1.0f32,
+        // 0, 0, 0, 0 -> zero word.
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        // NaN in every lane -> all fields zero.
+        std.f32.NAN, std.f32.NAN, std.f32.NAN, std.f32.NAN,
+        // Out-of-range clamping: x=+1, y=-1, z=round(0.25*511)=128, w=+1.
+        2.0f32, -2.0f32, 0.25f32, 2.0f32,
+    ]
+    let out: [u32; 5] = [0xDEADBEEFu32; 5]
+    assert native_rsx_pack_snorm_10_10_10_2_batch(src, 5u32, mut out) == 5i32
+    assert out[0] == 0x5FF7FDFFu32
+    assert out[1] == 0xE0180601u32
+    assert out[2] == 0x00000000u32
+    assert out[3] == 0x00000000u32
+    assert out[4] == 0x480805FFu32
+}
+
+// ----------------------------------------------------------------------------
+// Bounds and invalid-index rejection (outputs must remain untouched)
+// ----------------------------------------------------------------------------
+
+test "tangent_frame smooth normals rejects OOB and bad indices" {
+    let pos: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    let idx: [u16; 3] = [0u16, 1u16, 2u16]
+    let out: [f32; 9] = [-7.0f32; 9]
+
+    // Bad index >= vertex_count: rejected without writing.
+    let bad_idx: [u16; 3] = [0u16, 1u16, 3u16]
+    assert native_rsx_compute_smooth_normals_u16(
+        pos, 3u32, bad_idx, 1u32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    assert out[8] == -7.0f32
+
+    // Short index buffer for tri_count.
+    assert native_rsx_compute_smooth_normals_u16(
+        pos, 3u32, idx, 2u32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Short position buffer.
+    let short_pos: [f32; 8] = [0.0f32; 8]
+    assert native_rsx_compute_smooth_normals_u16(
+        short_pos, 3u32, idx, 1u32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Short output buffer.
+    let short_out: [f32; 8] = [-7.0f32; 8]
+    assert native_rsx_compute_smooth_normals_u16(
+        pos, 3u32, idx, 1u32, mut short_out,
+    ) == -1i32
+    assert short_out[0] == -7.0f32
+
+    // vertex_count beyond i32 return range.
+    assert native_rsx_compute_smooth_normals_u16(
+        pos, 0x80000000u32, idx, 0u32, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+}
+
+test "tangent_frame tangents rejects OOB and bad indices" {
+    let pos: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    let norm: [f32; 9] = [
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+    ]
+    let uv: [f32; 6] = [
+        0.0f32, 0.0f32,
+        1.0f32, 0.0f32,
+        0.0f32, 1.0f32,
+    ]
+    let idx: [u16; 3] = [0u16, 1u16, 2u16]
+    let scratch: [f32; 9] = [-3.0f32; 9]
+    let out: [f32; 12] = [-7.0f32; 12]
+
+    // Bad index >= vertex_count.
+    let bad_idx: [u16; 3] = [0u16, 1u16, 3u16]
+    assert native_rsx_compute_tangents_u16(
+        pos, norm, uv, 3u32, bad_idx, 1u32, mut scratch, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    assert scratch[0] == -3.0f32
+
+    // Short index buffer.
+    assert native_rsx_compute_tangents_u16(
+        pos, norm, uv, 3u32, idx, 2u32, mut scratch, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    assert scratch[0] == -3.0f32
+
+    // Short pos buffer.
+    let short_pos: [f32; 8] = [0.0f32; 8]
+    assert native_rsx_compute_tangents_u16(
+        short_pos, norm, uv, 3u32, idx, 1u32, mut scratch, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Short norm buffer.
+    let short_norm: [f32; 8] = [0.0f32; 8]
+    assert native_rsx_compute_tangents_u16(
+        pos, short_norm, uv, 3u32, idx, 1u32, mut scratch, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Short uv buffer.
+    let short_uv: [f32; 5] = [0.0f32; 5]
+    assert native_rsx_compute_tangents_u16(
+        pos, norm, short_uv, 3u32, idx, 1u32, mut scratch, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Short scratch buffer.
+    let short_scratch: [f32; 8] = [-3.0f32; 8]
+    assert native_rsx_compute_tangents_u16(
+        pos, norm, uv, 3u32, idx, 1u32, mut short_scratch, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    assert short_scratch[0] == -3.0f32
+
+    // Short output buffer.
+    let short_out: [f32; 11] = [-7.0f32; 11]
+    assert native_rsx_compute_tangents_u16(
+        pos, norm, uv, 3u32, idx, 1u32, mut scratch, mut short_out,
+    ) == -1i32
+    assert scratch[0] == -3.0f32
+    assert short_out[0] == -7.0f32
+
+    // vertex_count beyond i32 return range.
+    assert native_rsx_compute_tangents_u16(
+        pos, norm, uv, 0x80000000u32, idx, 0u32, mut scratch, mut out,
+    ) == -1i32
+    assert out[0] == -7.0f32
+}
+
+test "tangent_frame pack snorm 10_10_10_2 rejects OOB" {
+    let src: [f32; 8] = [
+        1.0f32, 0.0f32, -1.0f32, 1.0f32,
+        0.0f32, 1.0f32, 0.0f32, -1.0f32,
+    ]
+    let out: [u32; 2] = [0xDEADBEEFu32; 2]
+    assert native_rsx_pack_snorm_10_10_10_2_batch(src, 2u32, mut out) == 2i32
+
+    // Short source (needs 3 * 4 = 12 floats, only 8 present).
+    let guard: [u32; 3] = [0xDEADBEEFu32; 3]
+    assert native_rsx_pack_snorm_10_10_10_2_batch(src, 3u32, mut guard) == -1i32
+    assert guard[0] == 0xDEADBEEFu32
+    assert guard[2] == 0xDEADBEEFu32
+
+    // Short output (needs 3 words, only 2 present).
+    let short_out: [u32; 2] = [0xDEADBEEFu32; 2]
+    assert native_rsx_pack_snorm_10_10_10_2_batch(
+        src, 3u32, mut short_out,
+    ) == -1i32
+    assert short_out[0] == 0xDEADBEEFu32
+    assert short_out[1] == 0xDEADBEEFu32
+
+    // count beyond i32 return range.
+    assert native_rsx_pack_snorm_10_10_10_2_batch(
+        src, 0x80000000u32, mut guard,
+    ) == -1i32
+    assert guard[0] == 0xDEADBEEFu32
+
+    // count == 0 succeeds and writes nothing.
+    let zero_out: [u32; 1] = [0xDEADBEEFu32; 1]
+    assert native_rsx_pack_snorm_10_10_10_2_batch(
+        src, 0u32, mut zero_out,
+    ) == 0i32
+    assert zero_out[0] == 0xDEADBEEFu32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "tangent_frame kernels run under @budget(max_heap_allocs: 0)" {
+    // Smooth normals on a single triangle.
+    let pos: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    let idx: [u16; 3] = [0u16, 1u16, 2u16]
+    let norm_out: [f32; 9] = [0.0f32; 9]
+    assert tng_t_zero_alloc_normals(
+        pos, 3u32, idx, 1u32, mut norm_out,
+    ) == 3i32
+    assert tng_t_approx(norm_out[0], 0.0f32)
+    assert tng_t_approx(norm_out[1], 0.0f32)
+    assert tng_t_approx(norm_out[2], 1.0f32)
+
+    // Tangents on the same triangle with standard UV.
+    let uv: [f32; 6] = [
+        0.0f32, 0.0f32,
+        1.0f32, 0.0f32,
+        0.0f32, 1.0f32,
+    ]
+    let scratch: [f32; 9] = [0.0f32; 9]
+    let tan_out: [f32; 12] = [0.0f32; 12]
+    assert tng_t_zero_alloc_tangents(
+        pos, norm_out, uv, 3u32, idx, 1u32, mut scratch, mut tan_out,
+    ) == 3i32
+    assert tng_t_approx(tan_out[0], 1.0f32)
+    assert tan_out[3] == 1.0f32
+
+    // SNORM 10_10_10_2 packing.
+    let xyzw: [f32; 4] = [1.0f32, -1.0f32, 0.0f32, -1.0f32]
+    let packed: [u32; 1] = [0u32; 1]
+    assert tng_t_zero_alloc_pack(xyzw, 1u32, mut packed) == 1i32
+    assert packed[0] == 0xC00805FFu32
+}

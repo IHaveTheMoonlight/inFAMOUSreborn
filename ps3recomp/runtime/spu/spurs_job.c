@@ -46,33 +46,102 @@
 extern uint8_t* vm_base;
 extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
 
-/* ---- guest reads (big-endian) ------------------------------------------ */
+/* ---- guest reads (big-endian, word-wide) -------------------------------- */
+static inline uint32_t rd_be32p(const uint8_t* p)
+{
+    uint32_t v;
+    memcpy(&v, p, 4);
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    return v;
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_bswap32(v);
+#elif defined(_MSC_VER)
+    return _byteswap_ulong(v);
+#else
+    return (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
+#endif
+}
+static inline uint16_t rd_be16p(const uint8_t* p)
+{
+    uint16_t v;
+    memcpy(&v, p, 2);
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    return v;
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_bswap16(v);
+#elif defined(_MSC_VER)
+    return _byteswap_ushort(v);
+#else
+    return (uint16_t)(((uint32_t)v >> 8) | ((uint32_t)v << 8));
+#endif
+}
+static inline uint64_t rd_be64p(const uint8_t* p)
+{
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+#elif defined(__GNUC__) || defined(__clang__)
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return __builtin_bswap64(v);
+#elif defined(_MSC_VER)
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return _byteswap_uint64(v);
+#else
+    return ((uint64_t)rd_be32p(p) << 32) | (uint64_t)rd_be32p(p + 4);
+#endif
+}
+static inline uint32_t va32(const uint8_t* vm, uint32_t ea) { return rd_be32p(vm + ea); }
+static inline uint16_t va16(const uint8_t* vm, uint32_t ea) { return rd_be16p(vm + ea); }
+static inline uint64_t va64(const uint8_t* vm, uint32_t ea) { return rd_be64p(vm + ea); }
+
 static uint32_t g32(uint32_t ea)
 {
-    const uint8_t* p = vm_base + ea;
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-           ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
-}
-static uint16_t g16(uint32_t ea)
-{
-    const uint8_t* p = vm_base + ea;
-    return (uint16_t)(((uint32_t)p[0] << 8) | (uint32_t)p[1]);
-}
-static uint64_t g64(uint32_t ea)
-{
-    return ((uint64_t)g32(ea) << 32) | (uint64_t)g32(ea + 4);
+    return rd_be32p(vm_base + ea);
 }
 
 /* ---- local-store writes (big-endian) ----------------------------------- */
-static void ls32(uint8_t* ls, uint32_t o, uint32_t v)
+static inline void wr_be32p(uint8_t* p, uint32_t v)
 {
-    ls[o] = (uint8_t)(v >> 24); ls[o+1] = (uint8_t)(v >> 16);
-    ls[o+2] = (uint8_t)(v >> 8); ls[o+3] = (uint8_t)v;
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    memcpy(p, &v, 4);
+#else
+    uint32_t be;
+#if defined(__GNUC__) || defined(__clang__)
+    be = __builtin_bswap32(v);
+#elif defined(_MSC_VER)
+    be = _byteswap_ulong(v);
+#else
+    be = (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
+#endif
+    memcpy(p, &be, 4);
+#endif
 }
-static void ls16(uint8_t* ls, uint32_t o, uint16_t v)
+static inline void wr_be16p(uint8_t* p, uint16_t v)
 {
-    ls[o] = (uint8_t)(v >> 8); ls[o+1] = (uint8_t)v;
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    memcpy(p, &v, 2);
+#else
+    uint16_t be;
+#if defined(__GNUC__) || defined(__clang__)
+    be = __builtin_bswap16(v);
+#elif defined(_MSC_VER)
+    be = _byteswap_ushort(v);
+#else
+    be = (uint16_t)((v >> 8) | (v << 8));
+#endif
+    memcpy(p, &be, 2);
+#endif
 }
+static inline void ls32(uint8_t* ls, uint32_t o, uint32_t v) { wr_be32p(ls + o, v); }
+static inline void ls16(uint8_t* ls, uint32_t o, uint16_t v) { wr_be16p(ls + o, v); }
 
 /* CellSpursJobHeader, 48 B — job_descriptor.h */
 enum {
@@ -146,35 +215,191 @@ SPURS_JOB_TLS uint32_t g_spurs_job_mbox, g_spurs_job_mbox_intr;
 SPURS_JOB_TLS uint32_t g_spurs_job_cmd;
 SPURS_JOB_TLS int g_spurs_job_mbox_valid;
 
+/* Diagnostic / trace flags, resolved once into one bitmask. */
+enum {
+    JOB_CFG_DESCDUMP  = 1u << 0,   /* SPURS_JOB_DESCDUMP=true */
+    JOB_CFG_DESCDUMP2 = 1u << 1,   /* SPURS_JOB_DESCDUMP>=2   */
+    JOB_CFG_DUMP      = 1u << 2,   /* SPURS_JOB_DUMP          */
+    JOB_CFG_MBOX      = 1u << 3,   /* SPURS_JOB_MBOX          */
+    JOB_CFG_INITED    = 1u << 31,
+};
+static unsigned s_job_cfg;
+static __attribute__((noinline, cold)) unsigned job_cfg_init(void)
+{
+    unsigned f = JOB_CFG_INITED;
+    const char* e = getenv("SPURS_JOB_DESCDUMP");
+    if (e) {
+        f |= JOB_CFG_DESCDUMP;
+        if (atoi(e) >= 2) f |= JOB_CFG_DESCDUMP2;
+    }
+    if (getenv("SPURS_JOB_DUMP")) f |= JOB_CFG_DUMP;
+    if (getenv("SPURS_JOB_MBOX")) f |= JOB_CFG_MBOX;
+    __atomic_store_n(&s_job_cfg, f, __ATOMIC_RELEASE);
+    return f;
+}
+static inline unsigned job_cfg(void)
+{
+    unsigned f = __atomic_load_n(&s_job_cfg, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!(f & JOB_CFG_INITED), 0)) f = job_cfg_init();
+    return f;
+}
+
+static __attribute__((noinline, cold)) void job_log_bad_binary(uint32_t job_ea, uint32_t size_bin)
+{
+    fprintf(stderr, "[spurs-job] job 0x%08X: bad sizeBinary=%u -- not run\n",
+            job_ea, size_bin);
+}
+static __attribute__((noinline, cold)) void job_log_regions_warn(uint32_t job_ea,
+                                                                 uint32_t p, uint32_t ctx_ls)
+{
+    fprintf(stderr, "[spurs-job] job 0x%08X: WARNING regions reach 0x%X, "
+                    "past the context at 0x%X\n", job_ea, p, ctx_ls);
+}
+static __attribute__((noinline, cold)) void job_log_layout(
+    uint32_t job_ea, uint32_t ea_bin, uint32_t size_bin,
+    uint32_t io_ls, uint32_t size_io, uint32_t n_dma, uint32_t io_used,
+    uint32_t out_ls, uint32_t size_out, uint32_t s_ls, uint32_t size_scr,
+    uint32_t stack_top, uint32_t size_stk, uint32_t n_cache,
+    uint32_t ctx_ls, uint32_t desc_ls, uint32_t dsz)
+{
+    fprintf(stderr,
+        "[spurs-job] job 0x%08X: bin 0x%08X+%u -> LS 0 | io=0x%05X(%u, %u dma, %u used)"
+        " out=0x%05X(%u) scratch=0x%05X(%u) stack_top=0x%05X(%u) cache=%u"
+        " ctx=0x%05X desc=0x%05X(%u)\n",
+        job_ea, ea_bin, size_bin, io_ls, size_io, n_dma, io_used,
+        out_ls, size_out, s_ls, size_scr, stack_top, size_stk, n_cache,
+        ctx_ls, desc_ls, dsz);
+}
+static __attribute__((noinline, cold)) void job_log_enter(const spu_context* ctx, int image_id)
+{
+    fprintf(stderr, "[spurs-job] ENTER r3=%08X r4=%08X r1=%08X entry-fn image=%d\n",
+            ctx->gpr[3]._u32[0], ctx->gpr[4]._u32[0], ctx->gpr[1]._u32[0],
+            image_id);
+}
+
+/* SPURS_JOB_DESCDUMP: hexdump the guest job descriptor (level 2 also follows
+ * plausible guest EAs in the user data). Cold and out of line. */
+static __attribute__((noinline, cold)) void job_dump_descriptor(uint32_t job_ea,
+                                                                uint32_t dsz,
+                                                                unsigned cfg)
+{
+    static int _d = 0;
+    if (!(_d < 4 && _d++ < 4)) return;
+    const uint8_t* const vm = vm_base;
+    fprintf(stderr, "[spurs-job] desc @0x%08X (%u bytes):", job_ea, dsz);
+    for (uint32_t o = 0; o < dsz && o < 128; o += 4) {
+        if ((o & 31) == 0) fprintf(stderr, "\n    +%02X:", o);
+        fprintf(stderr, " %08X", g32(job_ea + o));
+    }
+    fprintf(stderr, "\n");
+    if (cfg & JOB_CFG_DESCDUMP2) {
+        for (uint32_t o = JH_SIZE; o < dsz && o < 128; o += 4) {
+            uint32_t v = g32(job_ea + o);
+            if (v < 0x10000u || v >= 0xD0000000u) continue;
+            fprintf(stderr, "[spurs-job]   user+0x%02X -> 0x%08X:", o, v);
+            for (uint32_t q = 0; q < 8; q++)
+                fprintf(stderr, " %08X", rd_be32p(vm + (uint32_t)(v + q * 4)));
+            fprintf(stderr, "\n");
+        }
+    }
+}
+
+/* SPURS_JOB_DUMP pre-run probe: user data and the command block/worktable.
+ * Returns the command-block EA if one was dumped, for the post-run diff. */
+static __attribute__((noinline, cold)) uint32_t job_dump_pre(uint32_t job_ea)
+{
+    const uint8_t* const vm = vm_base;
+    uint64_t ud  = va64(vm, job_ea + JH_SIZE);          /* desc+0x30 */
+    uint32_t cmd = (uint32_t)ud;                        /* low word = EA */
+    fprintf(stderr, "[spurs-job] job 0x%08X userdata: %016llX %016llX %016llX %016llX\n",
+            job_ea, (unsigned long long)ud,
+            (unsigned long long)va64(vm, job_ea + JH_SIZE + 8),
+            (unsigned long long)va64(vm, job_ea + JH_SIZE + 16),
+            (unsigned long long)va64(vm, job_ea + JH_SIZE + 24));
+    uint32_t dump_cmd = 0;
+    if (cmd && cmd < 0x50000000u) {
+        dump_cmd = cmd;
+        fprintf(stderr, "[spurs-job]   cmdblock @0x%08X:", cmd);
+        for (int o = 0; o < 64; o += 4) {
+            if ((o & 15) == 0) fprintf(stderr, "\n      +%02X:", o);
+            fprintf(stderr, " %08X", g32(cmd + (uint32_t)o));
+        }
+        fprintf(stderr, "\n");
+        uint32_t tbl = g32(cmd + 0x1C);
+        if (tbl && tbl < 0x50000000u) {
+            fprintf(stderr, "[spurs-job]   worktable @0x%08X (n=%u):", tbl, g32(cmd + 0x24));
+            for (int o = 0; o < 96; o += 4) {
+                if ((o & 15) == 0) fprintf(stderr, "\n      +%02X:", o);
+                fprintf(stderr, " %08X", g32(tbl + (uint32_t)o));
+            }
+            fprintf(stderr, "\n");
+        }
+    }
+    fflush(stderr);
+    return dump_cmd;
+}
+
+static __attribute__((noinline, cold)) void job_log_mbox(uint32_t job_ea)
+{
+    static int n = 0;
+    if ((n < 16 && n++ < 16) && g_spurs_job_mbox_valid)
+        fprintf(stderr, "[spurs-job] job 0x%08X posted mbox=0x%08X intr=0x%08X\n",
+                job_ea, g_spurs_job_mbox, g_spurs_job_mbox_intr);
+}
+
+static __attribute__((noinline, cold)) void job_dump_exit(uint32_t job_ea,
+                                                          const spu_context* ctx,
+                                                          uint32_t dump_cmd)
+{
+    fprintf(stderr, "[spurs-job] job 0x%08X exit: status=0x%X stop=0x%X pc=0x%05X\n",
+            job_ea, ctx->status, ctx->stop_code, ctx->pc);
+    if (dump_cmd) {
+        fprintf(stderr, "[spurs-job]   cmdblock @0x%08X AFTER:", dump_cmd);
+        for (int o = 0; o < 64; o += 4) {
+            if ((o & 15) == 0) fprintf(stderr, "\n      +%02X:", o);
+            fprintf(stderr, " %08X", g32(dump_cmd + (uint32_t)o));
+        }
+        fprintf(stderr, "\n");
+    }
+    fflush(stderr);
+}
+
 int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
                       uint32_t job_ea, uint32_t job_desc_size)
 {
-    if (!entry || !job_ea) return -1;
+    if (!entry || !job_ea || !vm_base) return -1;
+
+    const uint8_t* const vm = vm_base;
+    const unsigned cfg = job_cfg();
 
     /* ---- descriptor ---------------------------------------------------- */
-    uint32_t ea_bin   = (uint32_t)(g64(job_ea + JH_EA_BINARY) & ~1ull);
-    uint32_t size_bin = (uint32_t)g16(job_ea + JH_SIZE_BINARY) << 4;
-    uint32_t n_dma    = (uint32_t)g16(job_ea + JH_SIZE_DMA_LIST) / 8u;
-    uint32_t use_io   = g32(job_ea + JH_USE_INOUT_BUFFER);
-    uint32_t size_io  = g32(job_ea + JH_SIZE_IN_OR_INOUT);
-    uint32_t size_out = g32(job_ea + JH_SIZE_OUT);
-    uint32_t size_stk = (uint32_t)g16(job_ea + JH_SIZE_STACK) << 4;
-    uint32_t size_scr = (uint32_t)g16(job_ea + JH_SIZE_SCRATCH) << 4;
-    uint32_t n_cache  = g32(job_ea + JH_SIZE_CACHE_DMA_LIST) / 8u;
+    uint32_t ea_bin   = (uint32_t)(va64(vm, job_ea + JH_EA_BINARY) & ~1ull);
+    uint32_t size_bin = (uint32_t)va16(vm, job_ea + JH_SIZE_BINARY) << 4;
+    uint32_t n_dma    = (uint32_t)va16(vm, job_ea + JH_SIZE_DMA_LIST) >> 3;
+    uint32_t use_io   = va32(vm, job_ea + JH_USE_INOUT_BUFFER);
+    uint32_t size_io  = va32(vm, job_ea + JH_SIZE_IN_OR_INOUT);
+    uint32_t size_out = va32(vm, job_ea + JH_SIZE_OUT);
+    uint32_t size_stk = (uint32_t)va16(vm, job_ea + JH_SIZE_STACK) << 4;
+    uint32_t size_scr = (uint32_t)va16(vm, job_ea + JH_SIZE_SCRATCH) << 4;
+    uint32_t n_cache  = va32(vm, job_ea + JH_SIZE_CACHE_DMA_LIST) >> 3;
 
     if (n_cache > 4) n_cache = 4;                    /* jm2 caps at 4 */
     if (!size_stk) size_stk = JOB_STACK_DEFAULT;
     if (!size_bin || size_bin > SPU_LS_SIZE) {
-        fprintf(stderr, "[spurs-job] job 0x%08X: bad sizeBinary=%u -- not run\n",
-                job_ea, size_bin);
+        job_log_bad_binary(job_ea, size_bin);
         return -1;
     }
 
-    uint8_t* ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
-    if (!ls) return -1;
+    /* Build the job directly in its execution context's local store: the
+     * context init zero-fills LS once, then regions are staged in place. This
+     * replaces the old calloc'd staging buffer (a second full LS clear, a
+     * 256 KB copy into ctx and a free) without changing any final LS byte. */
+    spu_context ctx;
+    spu_context_init(&ctx, 0);
+    uint8_t* const ls = ctx.ls;
 
     /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
-    memcpy(ls, vm_base + ea_bin, size_bin);
+    memcpy(ls, vm + ea_bin, size_bin);
 
     /* ---- regions, following _cellSpursCheckJob's own arithmetic --------- */
     uint32_t p         = ALIGN1024(size_bin);
@@ -203,26 +428,28 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     uint32_t dma_base   = job_ea + JH_SIZE;          /* input list ... */
     uint32_t cache_base = dma_base + n_dma * 8u;     /* ... then cache list */
     uint32_t cache_ls[4] = { 0, 0, 0, 0 };
-    for (uint32_t i = 0; i < n_cache; i++) {
-        uint64_t e   = g64(cache_base + i * 8u);
+    uint32_t cea = cache_base;
+    for (uint32_t i = 0; i < n_cache; i++, cea += 8u) {
+        uint64_t e   = va64(vm, cea);
         uint32_t sz  = (uint32_t)(e >> 32);
         uint32_t eal = (uint32_t)e;
         if (!sz || !eal) continue;
-        if (p + sz > SPU_LS_SIZE) break;
+        if (p > SPU_LS_SIZE || sz > SPU_LS_SIZE - p) break;
         cache_ls[i] = p;
-        memcpy(ls + p, vm_base + eal, sz);
+        memcpy(ls + p, vm + eal, sz);
         p += ALIGN1024(sz);
     }
 
     /* ---- input DMA list -> ioBuffer, each entry 16-byte aligned ---------- */
     uint32_t io_cur = io_ls, io_used = 0;
-    for (uint32_t i = 0; i < n_dma; i++) {
-        uint64_t e   = g64(dma_base + i * 8u);
+    uint32_t dea = dma_base;
+    for (uint32_t i = 0; i < n_dma; i++, dea += 8u) {
+        uint64_t e   = va64(vm, dea);
         uint32_t sz  = (uint32_t)((e >> 32) & 0x7FFFu);
         uint32_t eal = (uint32_t)e;
         if (!sz || !eal) continue;
-        if (!io_ls || io_cur + sz > SPU_LS_SIZE) break;
-        memcpy(ls + io_cur, vm_base + eal, sz);
+        if (!io_ls || io_cur > SPU_LS_SIZE || sz > SPU_LS_SIZE - io_cur) break;
+        memcpy(ls + io_cur, vm + eal, sz);
         io_cur  += (sz + 15u) & ~15u;
         io_used += (sz + 15u) & ~15u;
     }
@@ -235,9 +462,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     uint32_t dsz     = job_desc_size ? job_desc_size : 256u;
     if (dsz > 0x400) dsz = 0x400;
     if (p > ctx_ls)
-        fprintf(stderr, "[spurs-job] job 0x%08X: WARNING regions reach 0x%X, "
-                        "past the context at 0x%X\n", job_ea, p, ctx_ls);
-    memcpy(ls + desc_ls, vm_base + job_ea, dsz);
+        job_log_regions_warn(job_ea, p, ctx_ls);
+    memcpy(ls + desc_ls, vm + job_ea, dsz);
 
     ls32(ls, ctx_ls + JC_IO_BUFFER, io_ls);
     for (int i = 0; i < 4; i++)
@@ -255,41 +481,13 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     ls32(ls, ctx_ls + JC_EA_JOB_DESCRIPTOR + 4, job_ea);
 
     { static int _n = 0;
-      if ((_n < 4 && _n++ < 4))
-          fprintf(stderr,
-              "[spurs-job] job 0x%08X: bin 0x%08X+%u -> LS 0 | io=0x%05X(%u, %u dma, %u used)"
-              " out=0x%05X(%u) scratch=0x%05X(%u) stack_top=0x%05X(%u) cache=%u"
-              " ctx=0x%05X desc=0x%05X(%u)\n",
-              job_ea, ea_bin, size_bin, io_ls, size_io, n_dma, io_used,
-              out_ls, size_out, s_ls, size_scr, stack_top, size_stk, n_cache,
-              ctx_ls, desc_ls, dsz); }
+      if (__builtin_expect(_n < 4, 0) && _n++ < 4)
+          job_log_layout(job_ea, ea_bin, size_bin, io_ls, size_io, n_dma, io_used,
+                         out_ls, size_out, s_ls, size_scr, stack_top, size_stk,
+                         n_cache, ctx_ls, desc_ls, dsz); }
 
-    /* SPURS_JOB_DESCDUMP=1: hexdump the guest job descriptor. The SPU derives
-     * its DMA and atomic EAs from these words, so when a job spins on a
-     * lock-line address that is not backed, this is what to read first. */
-    { static int _d = 0;
-      if (getenv("SPURS_JOB_DESCDUMP") && (_d < 4 && _d++ < 4)) {
-          fprintf(stderr, "[spurs-job] desc @0x%08X (%u bytes):", job_ea, dsz);
-          for (uint32_t o = 0; o < dsz && o < 128; o += 4) {
-              if ((o & 31) == 0) fprintf(stderr, "\n    +%02X:", o);
-              fprintf(stderr, " %08X", g32(job_ea + o));
-          }
-          fprintf(stderr, "\n");
-          /* SPURS_JOB_DESCDUMP=2: follow plausible guest EAs in the job user
-           * data (past JH_SIZE) and dump what they point at. The job reads its
-           * parameters from there, so a wild DMA/atomic address usually
-           * originates in one of these blocks. */
-          if (atoi(getenv("SPURS_JOB_DESCDUMP")) >= 2) {
-              for (uint32_t o = JH_SIZE; o < dsz && o < 128; o += 4) {
-                  uint32_t v = g32(job_ea + o);
-                  if (v < 0x10000u || v >= 0xD0000000u) continue;
-                  fprintf(stderr, "[spurs-job]   user+0x%02X -> 0x%08X:", o, v);
-                  for (uint32_t q = 0; q < 8; q++)
-                      fprintf(stderr, " %08X", g32(v + q * 4));
-                  fprintf(stderr, "\n");
-              }
-          }
-      } }
+    if (__builtin_expect((cfg & JOB_CFG_DESCDUMP) != 0, 0))
+        job_dump_descriptor(job_ea, dsz, cfg);
 
     /* LBP job protocol probe (SPURS_JOB_DUMP): the game's one shared job binary
      * ("JOBCRT Ver13" crt + main @0x1570) reads a be u64 EA out of the
@@ -298,45 +496,11 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      * The header's input-DMA-list/io fields are legitimately zero for it. Dump
      * the user data + that command block so the bail path is attributable. */
     uint32_t dump_cmd = 0;
-    if (getenv("SPURS_JOB_DUMP")) {
-        uint64_t ud  = g64(job_ea + JH_SIZE);        /* desc+0x30 */
-        uint32_t cmd = (uint32_t)ud;                 /* low word = EA */
-        fprintf(stderr, "[spurs-job] job 0x%08X userdata: %016llX %016llX %016llX %016llX\n",
-                job_ea, (unsigned long long)ud,
-                (unsigned long long)g64(job_ea + JH_SIZE + 8),
-                (unsigned long long)g64(job_ea + JH_SIZE + 16),
-                (unsigned long long)g64(job_ea + JH_SIZE + 24));
-        if (cmd && cmd < 0x50000000u) {
-            dump_cmd = cmd;
-            fprintf(stderr, "[spurs-job]   cmdblock @0x%08X:", cmd);
-            for (int o = 0; o < 64; o += 4) {
-                if ((o & 15) == 0) fprintf(stderr, "\n      +%02X:", o);
-                fprintf(stderr, " %08X", g32(cmd + o));
-            }
-            fprintf(stderr, "\n");
-            /* cmdblock+0x1C points at a 2048-byte WORK-ITEM table the type-0/1
-             * handler GETs (pc=0x1A78) before entering its per-item worker with
-             * count = cmdblock+0x24. Dump its head: all-zero means the game
-             * never filled the items (upstream/ordering); real entries mean the
-             * SPU worker mishandles them. */
-            uint32_t tbl = g32(cmd + 0x1C);
-            if (tbl && tbl < 0x50000000u) {
-                fprintf(stderr, "[spurs-job]   worktable @0x%08X (n=%u):", tbl, g32(cmd + 0x24));
-                for (int o = 0; o < 96; o += 4) {
-                    if ((o & 15) == 0) fprintf(stderr, "\n      +%02X:", o);
-                    fprintf(stderr, " %08X", g32(tbl + o));
-                }
-                fprintf(stderr, "\n");
-            }
-        }
-        fflush(stderr);
-    }
+    if (__builtin_expect((cfg & JOB_CFG_DUMP) != 0, 0))
+        dump_cmd = job_dump_pre(job_ea);
 
     /* ---- enter the job -------------------------------------------------- */
-    spu_context ctx;
-    spu_context_init(&ctx, 0);
     ctx.image_id = image_id;
-    memcpy(ctx.ls, ls, SPU_LS_SIZE);
     ctx.gpr[1]._u32[0] = (stack_top - 16u) & ~15u;   /* SPU stack grows down */
     /* Link register: where the job returns when it is done. The job manager
      * would pass an address inside itself; 0 makes the job re-enter its own
@@ -346,10 +510,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     ctx.gpr[4]._u32[0] = desc_ls;                    /* CellSpursJob256*      */
 
     { static int _n = 0;
-      if ((_n < 4 && _n++ < 4))
-          fprintf(stderr, "[spurs-job] ENTER r3=%08X r4=%08X r1=%08X entry-fn image=%d\n",
-                  ctx.gpr[3]._u32[0], ctx.gpr[4]._u32[0], ctx.gpr[1]._u32[0],
-                  image_id); }
+      if (__builtin_expect(_n < 4, 0) && _n++ < 4)
+          job_log_enter(&ctx, image_id); }
     /* NOTE: after its work the job's runtime jumps to LS 0 ("return to the
      * jm2 kernel" -- real layout has the kernel at 0, jobs above; we load the
      * job at 0). That second lap re-enters the job's crt with dead registers
@@ -372,32 +534,14 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     g_spurs_job_mbox_intr = spu_channel_has_data(&ctx.ch_out_intr_mbox)
                           ? ctx.ch_out_intr_mbox.value : 0;
     g_spurs_job_mbox_valid = g_spurs_job_mbox || g_spurs_job_mbox_intr;
-    { uint32_t _cb = g32(job_ea + 0x4C);
-      g_spurs_job_cmd = _cb ? (g32(_cb) >> 16) : 0; }
-    { static int s_t = -1; if (s_t < 0) s_t = getenv("SPURS_JOB_MBOX") ? 1 : 0;
-      static int n = 0;
-      if (s_t && (n < 16 && n++ < 16) && g_spurs_job_mbox_valid)
-          fprintf(stderr, "[spurs-job] job 0x%08X posted mbox=0x%08X intr=0x%08X\n",
-                  job_ea, g_spurs_job_mbox, g_spurs_job_mbox_intr); }
+    { uint32_t _cb = va32(vm, job_ea + 0x4C);
+      g_spurs_job_cmd = _cb ? (va32(vm, _cb) >> 16) : 0; }
+    if (__builtin_expect((cfg & JOB_CFG_MBOX) != 0, 0))
+        job_log_mbox(job_ea);
 
-    if (getenv("SPURS_JOB_DUMP")) {
-        fprintf(stderr, "[spurs-job] job 0x%08X exit: status=0x%X stop=0x%X pc=0x%05X\n",
-                job_ea, ctx.status, ctx.stop_code, ctx.pc);
-        /* Post-run view of the same command block: the game polls result/status
-         * fields the job writes back -- a before/after diff shows whether the
-         * handler delivered its completion or the PPU waits on stale state. */
-        if (dump_cmd) {
-            fprintf(stderr, "[spurs-job]   cmdblock @0x%08X AFTER:", dump_cmd);
-            for (int o = 0; o < 64; o += 4) {
-                if ((o & 15) == 0) fprintf(stderr, "\n      +%02X:", o);
-                fprintf(stderr, " %08X", g32(dump_cmd + o));
-            }
-            fprintf(stderr, "\n");
-        }
-        fflush(stderr);
-    }
+    if (__builtin_expect((cfg & JOB_CFG_DUMP) != 0, 0))
+        job_dump_exit(job_ea, &ctx, dump_cmd);
 
     spu_coh_unregister(&ctx);   /* stack local: out of the reserver set */
-    free(ls);
     return 0;
 }

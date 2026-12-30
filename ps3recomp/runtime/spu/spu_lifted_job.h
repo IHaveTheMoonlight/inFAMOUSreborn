@@ -16,6 +16,7 @@
 #include "spu_context.h"
 #include "spu_interp.h"
 #include "spu_coherency.h"        /* spu_interp_run — un-lifted SPU images */
+#include <stddef.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,7 +25,119 @@ typedef void (*spu_lifted_entry_fn)(spu_context*);
 /* Guest RAM base, for decoding a raw SPU thread's argument block. */
 extern uint8_t* vm_base;
 
+/* Fast big-endian word load from guest memory (memcpy avoids unaligned UB and
+ * lowers to one load + bswap on little-endian hosts). */
+static inline uint32_t spu_job_be32(const uint8_t* p)
+{
+    uint32_t v;
+    memcpy(&v, p, 4);
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    return v;
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_bswap32(v);
+#elif defined(_MSC_VER)
+    return _byteswap_ulong(v);
+#else
+    return (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
+#endif
+}
 
+/* Per-TU diagnostic/A-B switches, resolved once. Keeping the getenv calls in a
+ * cold out-of-line initializer leaves the job dispatchers with one cached load. */
+enum {
+    SPU_JOB_CFG_CTX_LOG       = 1u << 0,   /* SPU_CTX_LOG             */
+    SPU_JOB_CFG_TASKSET_TRACE = 1u << 1,   /* SPURS_TASKSET_TRACE     */
+    SPU_JOB_CFG_WORKER_TRACE  = 1u << 2,   /* SPU_WORKER_TRACE        */
+    SPU_JOB_CFG_INITED        = 1u << 31,
+};
+static unsigned s_spu_job_cfg;
+static __attribute__((noinline, cold, unused)) unsigned spu_job_cfg_init(void)
+{
+    unsigned f = SPU_JOB_CFG_INITED;
+    if ((getenv)("SPU_CTX_LOG")) f |= SPU_JOB_CFG_CTX_LOG;
+    if ((getenv)("SPURS_TASKSET_TRACE")) f |= SPU_JOB_CFG_TASKSET_TRACE;
+    if ((getenv)("SPU_WORKER_TRACE")) f |= SPU_JOB_CFG_WORKER_TRACE;
+    __atomic_store_n(&s_spu_job_cfg, f, __ATOMIC_RELEASE);
+    return f;
+}
+static inline unsigned spu_job_cfg(void)
+{
+    unsigned f = __atomic_load_n(&s_spu_job_cfg, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!(f & SPU_JOB_CFG_INITED), 0))
+        f = spu_job_cfg_init();
+    return f;
+}
+
+/* spu_context_init() memsets the whole 260 KB struct including the local store.
+ * A job that brings its own 256 KB local store immediately overwrites every LS
+ * byte with memcpy anyway, so skip that redundant clear; when local_store is
+ * NULL the LS is still zeroed exactly as before. */
+static inline void spu_job_context_init_ls(spu_context* ctx,
+                                           const uint8_t* local_store,
+                                           uint32_t spu_id)
+{
+    const size_t ls_off = offsetof(spu_context, ls_store);
+    memset(ctx, 0, ls_off);
+    memset((uint8_t*)ctx + ls_off + SPU_LS_SIZE, 0,
+           sizeof(*ctx) - ls_off - SPU_LS_SIZE);
+    ctx->ls     = ctx->ls_store;
+    ctx->spu_id = spu_id;
+    ctx->status = SPU_STATUS_STOPPED;
+    if (local_store) memcpy(ctx->ls_store, local_store, SPU_LS_SIZE);
+    else             memset(ctx->ls_store, 0, SPU_LS_SIZE);
+}
+
+/* A fresh context's channel is private until publish, so its first mailbox value
+ * can be installed without the producer/consumer spinlock spu_channel_write
+ * takes (state is identical to the empty-channel push). */
+static inline void spu_job_channel_seed(spu_channel* ch, uint32_t val)
+{
+    ch->q[0]  = val;
+    ch->value = val;
+    ch->head  = 0;
+    ch->count = 1;
+}
+
+static __attribute__((noinline, cold, unused)) void spu_job_log_interp_ctx(
+    const void* ctx, int image_id, uint32_t entry_pc)
+{
+    fprintf(stderr, "[spu-ctx] new job context %p image=%d entry=0x%05X\n",
+            ctx, image_id, entry_pc);
+    fflush(stderr);
+}
+
+static __attribute__((noinline, cold, unused)) void spu_job_log_lifted_ctx(
+    const void* ctx, int image_id)
+{
+    fprintf(stderr, "[spu-ctx] new job context %p image=%d\n", ctx, image_id);
+    fflush(stderr);
+}
+
+static __attribute__((noinline, cold, unused)) void spu_job_log_taskset(
+    const spu_context* ctx)
+{
+    fprintf(stderr, "[taskset] run image=%d r3=%08X %08X %08X %08X "
+            "r4=%08X %08X %08X %08X\n", ctx->image_id,
+            ctx->gpr[3]._u32[0], ctx->gpr[3]._u32[1],
+            ctx->gpr[3]._u32[2], ctx->gpr[3]._u32[3],
+            ctx->gpr[4]._u32[0], ctx->gpr[4]._u32[1],
+            ctx->gpr[4]._u32[2], ctx->gpr[4]._u32[3]);
+    fflush(stderr);
+}
+
+static __attribute__((noinline, cold, unused)) void spu_job_log_worker(
+    const spu_context* ctx, int halted)
+{
+    fprintf(stderr, "[worker] spu=0x%X halted=%d steps=%llu status=0x%X pc=0x%05X "
+            "inmbox(n=%u) outmbox(n=%u v=0x%08X) outintr(n=%u v=0x%08X)\n",
+            ctx->spu_id, halted, (unsigned long long)ctx->steps,
+            (unsigned)ctx->status, (unsigned)(ctx->pc & SPU_LS_MASK),
+            (unsigned)ctx->ch_in_mbox.count,
+            (unsigned)ctx->ch_out_mbox.count, ctx->ch_out_mbox.value,
+            (unsigned)ctx->ch_out_intr_mbox.count, ctx->ch_out_intr_mbox.value);
+    fflush(stderr);
+}
 
 /* Run an UN-LIFTED SPU image via the interpreter. Same context/LS/ABI bring-up
  * as spu_run_lifted_job (r1 = LS top, LS in/out, raw-thread arg EA in r3), but
@@ -41,10 +154,9 @@ static inline int32_t spu_run_interp_job(uint8_t* local_store, uint32_t entry_pc
                                          uint32_t spu_id, uint32_t group_id,
                                          uint32_t inmbox_val)
 {
-    extern uint8_t* vm_base;
     spu_context ctx;
-    spu_context_init(&ctx, 0);
-    if (inmbox_val) spu_channel_write(&ctx.ch_in_mbox, inmbox_val);
+    spu_job_context_init_ls(&ctx, local_store, 0);
+    if (inmbox_val) spu_job_channel_seed(&ctx.ch_in_mbox, inmbox_val);
     /* Identify the context as the real thread so a WrOutMbox/WrOutIntrMbox the
      * SPU issues reaches the RIGHT connected event queue: g_spu_out_mbox_hook ->
      * ydkj_spu_out_mbox_deliver looks the thread up by spu_id. Left at 0 (the
@@ -56,13 +168,10 @@ static inline int32_t spu_run_interp_job(uint8_t* local_store, uint32_t entry_pc
     /* SPU_CTX_LOG=1: one line per job context, with its address. "Three
      * contexts for one dispatch" is otherwise unanswerable -- every other
      * probe sees contexts only once they reserve. */
-    { static int s_cl = -1;
-      if (s_cl < 0) s_cl = getenv("SPU_CTX_LOG") ? 1 : 0;
-      if (s_cl) { fprintf(stderr, "[spu-ctx] new job context %p image=%d entry=0x%05X\n",
-                          (void*)&ctx, image_id, entry_pc); fflush(stderr); } }
+    if (__builtin_expect((spu_job_cfg() & SPU_JOB_CFG_CTX_LOG) != 0, 0))
+        spu_job_log_interp_ctx((const void*)&ctx, image_id, entry_pc);
     ctx.image_id = image_id;
     ctx.gpr[1]._u32[0] = SPU_LS_SIZE - 0x10;       /* SPU stack top, 16B aligned */
-    if (local_store) memcpy(ctx.ls, local_store, SPU_LS_SIZE);
     /* Raw-SPU-thread ABI: sys_spu_thread_argument is 4 u64s (arg1..arg4) passed
      * in r3..r6. Each is a 64-bit effective address the SPU treats as the pair
      * {word0 = EA-low, word1 = EA-high}: DMA code writes MFC_EAL from word0 and
@@ -71,10 +180,11 @@ static inline int32_t spu_run_interp_job(uint8_t* local_store, uint32_t entry_pc
      * word1 -- NOT the plain big-endian doubleword order (which would put the EA
      * in word1 and trip the assert on any real pointer arg). */
     if (args_ea && vm_base) {
+        const uint8_t* const vm = vm_base;
         for (int i = 0; i < 4; i++) {
-            const uint8_t* p = vm_base + args_ea + i * 8;
-            uint32_t hi = ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3];
-            uint32_t lo = ((uint32_t)p[4]<<24)|((uint32_t)p[5]<<16)|((uint32_t)p[6]<<8)|p[7];
+            const uint8_t* p = vm + args_ea + i * 8;
+            uint32_t hi = spu_job_be32(p);
+            uint32_t lo = spu_job_be32(p + 4);
             ctx.gpr[3 + i]._u32[0] = lo;
             ctx.gpr[3 + i]._u32[1] = hi;
         }
@@ -164,18 +274,17 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
                                              const spu_run_opts* opts)
 {
     if (!entry) return -1;
+    const unsigned jcfg = spu_job_cfg();
     spu_context ctx;
-    spu_context_init(&ctx, 0);
-    { static int s_cl = -1;
-      if (s_cl < 0) s_cl = getenv("SPU_CTX_LOG") ? 1 : 0;
-      if (s_cl) { fprintf(stderr, "[spu-ctx] new job context %p image=%d\n",
-                          (void*)&ctx, image_id); fflush(stderr); } }
+    spu_job_context_init_ls(&ctx, local_store, 0);
+    if (__builtin_expect((jcfg & SPU_JOB_CFG_CTX_LOG) != 0, 0))
+        spu_job_log_lifted_ctx((const void*)&ctx, image_id);
     ctx.image_id = image_id;     /* select this image's indirect-branch table */
     if (opts) {
         ctx.spu_id              = opts->spu_id;
         ctx.spu_group_id        = opts->group_id;
         ctx.park_on_empty_inmbox = opts->park_on_empty;
-        if (opts->inmbox_val) spu_channel_write(&ctx.ch_in_mbox, opts->inmbox_val);
+        if (opts->inmbox_val) spu_job_channel_seed(&ctx.ch_in_mbox, opts->inmbox_val);
         /* Publish the LIVE context for the duration of the run so the PPU side
          * (sys_spu_thread_write_spu_mb) can poke this worker's mailbox and wake
          * it where it stands, instead of restarting it from its entry.
@@ -194,13 +303,12 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
      * this it is 0 from spu_context_init, so the first `r1 -= frame` wraps
      * negative -> garbage stack -> null function pointers -> branch to LS 0. */
     ctx.gpr[1]._u32[0] = SPU_LS_SIZE - 0x10;   /* 0x3FFF0 for a 256KB LS */
-    if (local_store) memcpy(ctx.ls, local_store, SPU_LS_SIZE);  /* job's LS in */
+    const uint8_t* const L = ctx.ls;
     /* A SpursTasksetContext at LS 0x2700 (built by spurs_pm_build_context) writes
      * syscallAddr=0xA70 at STC_SYSCALL_ADDR (0x27C4). That sentinel means "this is
      * a generic SPURS taskset task" (LBP's audio SPEEX/MultiStream tasks) -- flOw
      * jobs never plant it, so keying off it cannot change their behaviour. */
-    #define _LB(o) (((uint32_t)ctx.ls[(o)]<<24)|((uint32_t)ctx.ls[(o)+1]<<16)| \
-                    ((uint32_t)ctx.ls[(o)+2]<<8)|ctx.ls[(o)+3])
+    #define _LB(o) spu_job_be32(L + (o))
     int taskset_ctx = (_LB(0x27C4) == 0xA70u);
     if (spurs_task_abi) {
         if (r3_override) {
@@ -263,10 +371,11 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
          * mixer ran ~12 hops of CRT, touched no channels at all, and returned
          * (branch to LS 0) without ever reaching its service loop. */
         if (opts && args_ea && vm_base) {
+            const uint8_t* const vm = vm_base;
             for (int i = 0; i < 4; i++) {
-                const uint8_t* p_ = vm_base + args_ea + i * 8;
-                uint32_t hi = ((uint32_t)p_[0]<<24)|((uint32_t)p_[1]<<16)|((uint32_t)p_[2]<<8)|p_[3];
-                uint32_t lo = ((uint32_t)p_[4]<<24)|((uint32_t)p_[5]<<16)|((uint32_t)p_[6]<<8)|p_[7];
+                const uint8_t* p_ = vm + args_ea + i * 8;
+                uint32_t hi = spu_job_be32(p_);
+                uint32_t lo = spu_job_be32(p_ + 4);
                 ctx.gpr[3 + i]._u32[0] = lo;
                 ctx.gpr[3 + i]._u32[1] = hi;
             }
@@ -293,13 +402,9 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
         }
     }
     #undef _LB
-    if (taskset_ctx && getenv("SPURS_TASKSET_TRACE")) {
-        fprintf(stderr, "[taskset] run image=%d r3=%08X %08X %08X %08X "
-                "r4=%08X %08X %08X %08X\n", image_id,
-                ctx.gpr[3]._u32[0], ctx.gpr[3]._u32[1], ctx.gpr[3]._u32[2], ctx.gpr[3]._u32[3],
-                ctx.gpr[4]._u32[0], ctx.gpr[4]._u32[1], ctx.gpr[4]._u32[2], ctx.gpr[4]._u32[3]);
-        fflush(stderr);
-    }
+    if (__builtin_expect(taskset_ctx &&
+                         (jcfg & SPU_JOB_CFG_TASKSET_TRACE) != 0, 0))
+        spu_job_log_taskset(&ctx);
     int _halted = 0;
     { extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
       _halted = spu_run_with_halt(entry, &ctx); }               /* run with halt pad   */
@@ -307,16 +412,8 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
      * outbound word leaves the PPU blocked in sys_event_queue_receive forever,
      * and the difference between "parked at its idle poll" and "fell over after
      * three instructions" is invisible without this. */
-    if (opts && getenv("SPU_WORKER_TRACE")) {
-        fprintf(stderr, "[worker] spu=0x%X halted=%d steps=%llu status=0x%X pc=0x%05X "
-                "inmbox(n=%u) outmbox(n=%u v=0x%08X) outintr(n=%u v=0x%08X)\n",
-                ctx.spu_id, _halted, (unsigned long long)ctx.steps, (unsigned)ctx.status,
-                (unsigned)(ctx.pc & SPU_LS_MASK),
-                (unsigned)ctx.ch_in_mbox.count,
-                (unsigned)ctx.ch_out_mbox.count, ctx.ch_out_mbox.value,
-                (unsigned)ctx.ch_out_intr_mbox.count, ctx.ch_out_intr_mbox.value);
-        fflush(stderr);
-    }
+    if (__builtin_expect(opts && (jcfg & SPU_JOB_CFG_WORKER_TRACE) != 0, 0))
+        spu_job_log_worker(&ctx, _halted);
 
     /* Raw-thread completion signal. Hardware raises a PPU event only from
      * WrOutIntrMbox; the plain mailbox is PPU-polled. A worker that reports

@@ -20,12 +20,14 @@ void spu_mfc_release(struct spu_context* ctx);
 /* Guest memory is big-endian and this file reads descriptors out of it. lv2 has
  * its own copy of this helper; duplicating four lines is cheaper than exporting
  * one from a translation unit full of syscall handlers. */
-static inline uint32_t rd_be32(uint32_t ea)
+static inline uint32_t rd_be32_at(const uint8_t* p)
 {
-    if (__builtin_expect(!vm_base, 0)) return 0;
     uint32_t v;
-    memcpy(&v, vm_base + ea, 4);
-#if defined(__GNUC__) || defined(__clang__)
+    memcpy(&v, p, 4);
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    return v;
+#elif defined(__GNUC__) || defined(__clang__)
     return __builtin_bswap32(v);
 #elif defined(_MSC_VER)
     return _byteswap_ulong(v);
@@ -49,23 +51,28 @@ static inline uint32_t rd_be32(uint32_t ea)
  * keeps this working for images built by either convention. */
 static void spu_deploy_image(spu_context* ctx, uint32_t img_ea)
 {
-    if (!img_ea || !vm_base) return;
-    uint32_t segs_ea = rd_be32(img_ea + 0x08);
-    int32_t  nsegs   = (int32_t)rd_be32(img_ea + 0x0C);
+    const uint8_t* const vm = vm_base;
+    if (!img_ea || !vm) return;
+    uint32_t segs_ea = rd_be32_at(vm + img_ea + 0x08);
+    int32_t  nsegs   = (int32_t)rd_be32_at(vm + img_ea + 0x0C);
     if (!segs_ea) return;
 
-    for (int32_t i = 0; i < nsegs; i++) {
-        uint32_t s    = segs_ea + (uint32_t)i * 0x18u;
-        uint32_t type = rd_be32(s + 0x00);
-        uint32_t ls   = rd_be32(s + 0x04) & SPU_LS_MASK;
-        uint32_t size = rd_be32(s + 0x08);
-        uint32_t src  = rd_be32(s + 0x10);
-        if (!src) src = rd_be32(s + 0x14);
-        if (size > SPU_LS_SIZE - ls) size = SPU_LS_SIZE - ls;
+    uint8_t* const ls = ctx->ls;
+    uint32_t s = segs_ea;
+    for (int32_t i = 0; i < nsegs; i++, s += 0x18u) {
+        const uint8_t* const sp = vm + s;
+        uint32_t type = rd_be32_at(sp + 0x00);
+        if (type != 1 && type != 2) continue;   /* INFO and unknown are metadata */
+        uint32_t ls_off = rd_be32_at(sp + 0x04) & SPU_LS_MASK;
+        uint32_t size   = rd_be32_at(sp + 0x08);
+        uint32_t src    = rd_be32_at(sp + 0x10);
+        if (!src) src = rd_be32_at(sp + 0x14);
+        if (size > SPU_LS_SIZE - ls_off) size = SPU_LS_SIZE - ls_off;
+        if (!size) continue;
         if (type == 1) {
-            if (src && size) memcpy(&ctx->ls[ls], vm_base + src, size);
-        } else if (type == 2) {
-            if (size) memset(&ctx->ls[ls], (int)(src & 0xFFu), size);
+            if (src) memcpy(ls + ls_off, vm + src, size);
+        } else {
+            memset(ls + ls_off, (int)(src & 0xFFu), size);
         }
     }
 }
@@ -78,6 +85,52 @@ __declspec(thread) int g_spu_fast_tail = 0;
 #else
 __thread int g_spu_fast_tail = 0;
 #endif
+
+/* Diagnostic / A-B env switches, resolved once into one bitmask. The start and
+ * stop loggers are out-of-line and only called when the trace bit is set, so a
+ * normal lifted thread start/stop is just one cached load and no stdio lock. */
+enum {
+    LIFTED_CFG_FAST_TAIL = 1u << 0,
+    LIFTED_CFG_TRACE     = 1u << 1,
+    LIFTED_CFG_INITED    = 1u << 31,
+};
+static unsigned s_lifted_cfg;
+static __attribute__((noinline, cold)) unsigned spu_lifted_cfg_init(void)
+{
+    unsigned f = LIFTED_CFG_INITED;
+    const char* e = getenv("SPU_FAST_TAIL");
+    if (e && *e && *e != '0') f |= LIFTED_CFG_FAST_TAIL;
+    if (getenv("SPU_LIFTED_TRACE") || getenv("SPU_CTX_LOG") || getenv("SPU_TRACE"))
+        f |= LIFTED_CFG_TRACE;
+    __atomic_store_n(&s_lifted_cfg, f, __ATOMIC_RELEASE);
+    return f;
+}
+static inline unsigned spu_lifted_cfg(void)
+{
+    unsigned f = __atomic_load_n(&s_lifted_cfg, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!(f & LIFTED_CFG_INITED), 0))
+        f = spu_lifted_cfg_init();
+    return f;
+}
+
+static __attribute__((noinline, cold)) void spu_lifted_log_start(const spu_context* ctx)
+{
+    fprintf(stderr, "[SPU] tid=0x%X RUNNING lifted image entry=0x%05X (image %d)\n",
+            ctx->spu_id, ctx->pc, ctx->image_id);
+    fflush(stderr);
+}
+
+static __attribute__((noinline, cold)) void spu_lifted_log_stop(const spu_context* ctx,
+                                                                 int32_t exit_status,
+                                                                 int group_exit,
+                                                                 int faulted)
+{
+    fprintf(stderr, "[SPU] tid=0x%X stopped (status=0x%X pc=0x%05X code=0x%X) "
+            "-> status=%d%s%s\n",
+            ctx->spu_id, ctx->status, ctx->pc, ctx->stop_code, exit_status,
+            group_exit ? " group-exit" : "", faulted ? " FAULT" : "");
+    fflush(stderr);
+}
 
 int spu_lifted_thread_available(uint32_t entry)
 {
@@ -126,9 +179,9 @@ void spu_lifted_thread_run(spu_context* ctx, spu_lifted_thread_result* out)
     memset(&r, 0, sizeof(r));
     if (!ctx) { if (out) *out = r; return; }
 
-    fprintf(stderr, "[SPU] tid=0x%X RUNNING lifted image entry=0x%05X (image %d)\n",
-            ctx->spu_id, ctx->pc, ctx->image_id);
-    fflush(stderr);
+    const unsigned cfg = spu_lifted_cfg();
+    if (__builtin_expect((cfg & LIFTED_CFG_TRACE) != 0, 0))
+        spu_lifted_log_start(ctx);
 
     __atomic_store_n(&ctx->status, SPU_STATUS_RUNNING, __ATOMIC_RELEASE);
     /* The dispatcher resolves ctx->pc in ctx->image_id and runs it; the halt
@@ -142,14 +195,7 @@ void spu_lifted_thread_run(spu_context* ctx, spu_lifted_thread_result* out)
 #endif
       int g_spu_in_lifted_raw_thread;
       g_spu_in_lifted_raw_thread = 1;
-      { static int ft = -1;
-        int cur = __atomic_load_n(&ft, __ATOMIC_RELAXED);
-        if (__builtin_expect(cur < 0, 0)) {
-            const char* e = getenv("SPU_FAST_TAIL");
-            cur = (e && *e && *e != '0') ? 1 : 0;
-            __atomic_store_n(&ft, cur, __ATOMIC_RELAXED);
-        }
-        g_spu_fast_tail = cur; }
+      g_spu_fast_tail = (cfg & LIFTED_CFG_FAST_TAIL) ? 1 : 0;
       spu_run_with_halt(spu_indirect_branch, ctx);
       g_spu_fast_tail = 0;
       g_spu_in_lifted_raw_thread = 0; }
@@ -176,11 +222,8 @@ void spu_lifted_thread_run(spu_context* ctx, spu_lifted_thread_result* out)
         r.faulted = 1;
     }
 
-    fprintf(stderr, "[SPU] tid=0x%X stopped (status=0x%X pc=0x%05X code=0x%X) "
-            "-> status=%d%s%s\n",
-            ctx->spu_id, ctx->status, ctx->pc, ctx->stop_code, r.exit_status,
-            r.group_exit ? " group-exit" : "", r.faulted ? " FAULT" : "");
-    fflush(stderr);
+    if (__builtin_expect((cfg & LIFTED_CFG_TRACE) != 0, 0))
+        spu_lifted_log_stop(ctx, r.exit_status, r.group_exit, r.faulted);
 
     /* The SPU has stopped, so its MFC engine is idle and the slot it holds in
      * the per-context table can go back. There are eight of those and they used

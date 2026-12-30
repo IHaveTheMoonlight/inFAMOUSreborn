@@ -72,12 +72,82 @@ static inline unsigned sp_ctz32(uint32_t x)
     return n;
 #endif
 }
+/* Environment / diagnostic switches for the policy-module dispatcher, resolved
+ * once into a single bitmask. The hot dispatch reads one cached word instead of
+ * retesting separate statics (and the env cache) per run; the parser and every
+ * trace/log formatter are out-of-line cold code. */
+enum {
+    PM_CFG_FRESH     = 1u << 0,    /* SPURS_PM_FRESH      */
+    PM_CFG_STACK     = 1u << 1,    /* SPURS_PM_STACK=0 off */
+    PM_CFG_R4_LEGACY = 1u << 2,    /* SPURS_PM_R4_LEGACY=1 */
+    PM_CFG_TRACE     = 1u << 3,    /* SPURS_PM_TRACE      */
+    PM_CFG_FLOW      = 1u << 4,    /* SPURS_PM_FLOW       */
+    PM_CFG_FLOW_ALL  = 1u << 5,    /* SPURS_PM_FLOW_ALL   */
+    PM_CFG_PIPE      = 1u << 6,    /* SPURS_PM_PIPE       */
+    PM_CFG_CLAIMLOG  = 1u << 7,    /* SPURS_PM_CLAIMLOG   */
+    PM_CFG_LATE      = 1u << 8,    /* WWS_LATE            */
+    PM_CFG_CTX_LOG   = 1u << 9,    /* SPU_CTX_LOG         */
+    PM_CFG_LANEPROF  = 1u << 10,   /* LANEPROF=1          */
+    PM_CFG_RUNWATCH  = 1u << 11,   /* WWS_RUNWATCH>0      */
+    PM_CFG_DIAG_MASK = PM_CFG_TRACE | PM_CFG_FLOW | PM_CFG_PIPE |
+                       PM_CFG_CLAIMLOG | PM_CFG_LATE,
+};
+static uint32_t s_pm_cfg = 0xFFFFFFFFu;
+static unsigned s_pm_cfg_state;
+static long long s_late = -1;
+static int s_late_wid = -1;
+static unsigned long long s_late_t0 = 0;
+static __attribute__((noinline, cold)) uint32_t pm_cfg_init_slow(void)
+{
+    unsigned expected = 0;
+    if (!__atomic_compare_exchange_n(&s_pm_cfg_state, &expected, 1u, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&s_pm_cfg_state, __ATOMIC_ACQUIRE) != 2u) { }
+        return __atomic_load_n(&s_pm_cfg, __ATOMIC_ACQUIRE);
+    }
+    extern unsigned long long ps3_ms_now(void);
+    uint32_t f = 0;
+    const char* e;
+    if (getenv("SPURS_PM_FRESH")) f |= PM_CFG_FRESH;
+    e = getenv("SPURS_PM_STACK"); if (!(e && *e == '0')) f |= PM_CFG_STACK;
+    e = getenv("SPURS_PM_R4_LEGACY");
+    if (e && *e == '1') f |= PM_CFG_R4_LEGACY;
+    fprintf(stderr, "[spurs-pm] r4 layout: %s\n",
+            (f & PM_CFG_R4_LEGACY) ? "LEGACY {lo,lo,hi,hi}" : "real {hi,lo} (u64 in preferred dword)");
+    if (getenv("SPURS_PM_TRACE")) f |= PM_CFG_TRACE;
+    if (getenv("SPURS_PM_FLOW")) f |= PM_CFG_FLOW;
+    if (getenv("SPURS_PM_FLOW_ALL")) f |= PM_CFG_FLOW_ALL;
+    if (getenv("SPURS_PM_PIPE")) f |= PM_CFG_PIPE;
+    if (getenv("SPURS_PM_CLAIMLOG")) f |= PM_CFG_CLAIMLOG;
+    if (getenv("SPU_CTX_LOG")) f |= PM_CFG_CTX_LOG;
+    e = getenv("LANEPROF");
+    if (e && *e == '1') f |= PM_CFG_LANEPROF;
+    fprintf(stderr, "[LANEPROF] v96a lane-time profiler %s (LANEPROF=1 on)\n",
+            (f & PM_CFG_LANEPROF) ? "ON" : "off");
+    e = getenv("WWS_RUNWATCH");
+    if (e && strtoull(e, 0, 0) != 0) f |= PM_CFG_RUNWATCH;
+    e = getenv("WWS_LATE");
+    if (e) {
+        s_late = atoll(e);
+        if (s_late >= 0) {
+            f |= PM_CFG_LATE;
+            if (strchr(e, ':')) s_late_wid = atoi(strchr(e, ':') + 1);
+            s_late_t0 = ps3_ms_now();
+        }
+    }
+    __atomic_store_n(&s_pm_cfg, f, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_pm_cfg_state, 2u, __ATOMIC_RELEASE);
+    return f;
+}
+static inline uint32_t pm_cfg_get(void)
+{
+    uint32_t f = __atomic_load_n(&s_pm_cfg, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(f == 0xFFFFFFFFu, 0)) f = pm_cfg_init_slow();
+    return f;
+}
 int spu_laneprof_on(void)
 {
-    static int on = -1;
-    if (on < 0) { const char* e = getenv("LANEPROF"); on = (e && *e == '1') ? 1 : 0;
-        fprintf(stderr, "[LANEPROF] v96a lane-time profiler %s (LANEPROF=1 on)\n", on ? "ON" : "off"); }
-    return on;
+    return (pm_cfg_get() & PM_CFG_LANEPROF) != 0;
 }
 static unsigned long long lp_now_ns(void)
 {
@@ -320,6 +390,283 @@ void spurs_pm_lane_brief(uint32_t wid, char* b, int cap)
     }
 }
 
+extern uint8_t* vm_base;
+extern unsigned long long ps3_ms_now(void);
+extern volatile unsigned g_spu_putllc_sync_hit;
+extern uint32_t g_barrier_sync_watch;
+extern uint32_t g_pm_flow_buf[];
+extern volatile unsigned g_pm_flow_n;
+extern void* volatile g_pm_flow_ctx;
+extern void spurs_pm_flow_watchdog_start(void);
+extern int spurs_runwatch_begin(void* ctx, unsigned wid, unsigned sn);
+extern void spurs_runwatch_end(void* ctx);
+extern unsigned spu_recent_pcs(uint32_t*, unsigned);
+extern int w6tl_wid;
+extern void w6tl_run(int lane, unsigned long long t0, int busy);
+
+static __attribute__((noinline, cold)) void pm_log_new_policy_ctx(const void* ctx,
+                                                                  uint32_t wid,
+                                                                  uint32_t spu_num)
+{
+    fprintf(stderr, "[spu-ctx] new POLICY context %p wid=%u spu_num=%u\n",
+            ctx, wid, spu_num);
+}
+
+static __attribute__((noinline, cold)) void pm_log_data_change(uint32_t wid,
+                                                               uint32_t spu_num,
+                                                               uint64_t old_data,
+                                                               uint64_t new_data)
+{
+    static int _n = 0;
+    if ((_n < 400 && _n++ < 400))
+        fprintf(stderr, "[spurs-pm] wid=%u spu=%u workload data changed "
+                "0x%llX -> 0x%llX: fresh PM context\n", wid, spu_num,
+                (unsigned long long)old_data, (unsigned long long)new_data);
+}
+
+static __attribute__((noinline, cold)) void pm_log_stack(uint32_t slot, uint32_t sp,
+                                                         uint32_t r1, uint32_t prologue)
+{
+    fprintf(stderr, "[spurs-pm] PM stack from LS 0x%05X: r1=0x%05X (reg %08X) "
+            "(prologue at 0x%05X)\n", slot, sp, r1, prologue);
+}
+
+static __attribute__((noinline, cold)) void pm_log_run(unsigned long runno,
+                                                       uint32_t wid,
+                                                       uint64_t wkl_data,
+                                                       uint32_t spurs_ea,
+                                                       int image_id,
+                                                       uint32_t pm_size)
+{
+    fprintf(stderr, "[spurs-pm] RUN#%lu wid=%u data=0x%llX spurs=0x%08X image=%d "
+            "entry=0xA00 size=%u\n", runno, wid, (unsigned long long)wkl_data,
+            spurs_ea, image_id, pm_size);
+    fflush(stderr);
+}
+
+static __attribute__((noinline, cold)) void pm_flow_arm(spu_context* ctx,
+                                                        uint32_t wid, uint32_t spu_num)
+{
+    g_pm_flow_n = 0; g_pm_flow_ctx = ctx;
+    (void)ps3_ms_now();
+    { static int _a = 0; if ((_a < 8 && _a++ < 8)) {
+        fprintf(stderr, "[pm-flow] ARM wid=%u spu=%u (watch=0x%08X)\n",
+                wid, spu_num, g_barrier_sync_watch); fflush(stderr); } }
+    /* Watchdog: the traced run has been observed to HANG the jobmanager
+     * kernel thread (the claim run never returns -> no later dispatch can
+     * report). A detached thread dumps the partial trail after 5s; the
+     * trail's LAST pc names the looping lifted function. */
+    { static int s_wd_started = 0;
+      if (!s_wd_started) { s_wd_started = 1;
+        spurs_pm_flow_watchdog_start(); } }
+}
+
+static __attribute__((noinline, cold)) uint32_t pm_pipe_before(const spu_context* ctx)
+{
+    const uint8_t* L = ctx->ls;
+    return ((uint32_t)L[0x12A2] << 8) | (uint32_t)L[0x12A3];
+}
+
+static __attribute__((noinline, cold)) int pm_late_begin(uint32_t wid,
+                                                         uint64_t wkl_data,
+                                                         uint8_t row[32])
+{
+    if (s_late_wid < 0 || (int)wid == s_late_wid) {
+        if (ps3_ms_now() - s_late_t0 >= (unsigned long long)s_late * 1000ull) {
+            memcpy(row, vm_base + (uint32_t)wkl_data + 0x40, 32);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static __attribute__((noinline, cold)) void pm_late_post(const spu_context* ctx,
+                                                         uint64_t wkl_data,
+                                                         const uint8_t row_before[32],
+                                                         int first, int pm_halted,
+                                                         uint32_t wid, uint32_t spu_num,
+                                                         uint32_t claim_before,
+                                                         uint32_t batch_before)
+{
+    const uint8_t* a = vm_base + (uint32_t)wkl_data + 0x40;
+    const uint8_t* b = row_before;
+    const uint8_t* L = ctx->ls;
+    /* Only log INTERESTING runs (row changed, row non-idle, pipeline busy,
+     * claimed/staged something, or didn't exit to kernel) + a heartbeat
+     * every 4096 idle runs; cap 300 lines. */
+    static const uint8_t idle_row[16] = {0,0,0,0,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};
+    static volatile long s_late_idle, s_late_log;
+    int interesting = memcmp(a, b, 32) != 0 || (first && memcmp(a, idle_row, 16) != 0) ||
+        L[0x12E0] != 0xFF || L[0x12D0] != 0xFF || L[0x12F0] != 0xFF ||
+        g_spu_putllc_sync_hit != claim_before || g_wws_batch_gets != batch_before ||
+        ((uint32_t)ctx->pc & SPU_LS_MASK) != SPURS_PM_EXIT_TO_KERNEL_LS || ctx->list_stall_stat;
+    if (!interesting && (__atomic_add_fetch(&s_late_idle, 1, __ATOMIC_RELAXED) & 4095) != 1)
+        return;
+    if (__atomic_add_fetch(&s_late_log, 1, __ATOMIC_RELAXED) > 300)
+        return;
+    #define W(p,o) (((uint32_t)(p)[(o)]<<24)|((uint32_t)(p)[(o)+1]<<16)|((uint32_t)(p)[(o)+2]<<8)|(p)[(o)+3])
+    fprintf(stderr, "[wws-late] t=%llu wid=%u spu=%u first=%d halted=%d pc=0x%05X status=0x%X ev=0x%X/0x%X ie=%d "
+            "stallmask=0x%X stallstat=0x%X | row0 %08X %08X %08X %08X -> %08X %08X %08X %08X"
+            " | row1 %08X %08X -> %08X %08X | loadState=%08X nextLoad=%08X loadJob=%08X runJob=%08X storeJob=%08X\n",
+            (unsigned long long)(ps3_ms_now() - s_late_t0), wid, spu_num, first, pm_halted, (uint32_t)ctx->pc & SPU_LS_MASK, ctx->status,
+            ctx->event_status, ctx->event_mask, ctx->int_enable,
+            ctx->list_stall_mask, ctx->list_stall_stat,
+            W(b,0), W(b,4), W(b,8), W(b,12), W(a,0), W(a,4), W(a,8), W(a,12),
+            W(b,16), W(b,20), W(a,16), W(a,20),
+            W(L,0x12A0), W(L,0x12C0), W(L,0x12D0), W(L,0x12E0), W(L,0x12F0));
+    #undef W
+    fflush(stderr);
+}
+
+static __attribute__((noinline, cold)) void pm_diag_bad_end(const spu_context* ctx,
+                                                            int pm_halted,
+                                                            uint32_t spu_num)
+{
+    uint32_t r[32]; unsigned n = spu_recent_pcs(r, 32);
+    static volatile long s_pe;
+    if (__atomic_add_fetch(&s_pe, 1, __ATOMIC_RELAXED) <= 64) {
+        fprintf(stderr, "[pm-end] lane %u ctx=%p halted=%d status=0x%X pc=0x%05X lr=0x%05X r3=0x%08X depth=%u recent:",
+                spu_num, (const void*)ctx, pm_halted, ctx->status, (uint32_t)ctx->pc & SPU_LS_MASK,
+                ctx->gpr[0]._u32[0] & SPU_LS_MASK, ctx->gpr[3]._u32[0], ctx->host_depth);
+        for (unsigned k = 0; k < n; k++) fprintf(stderr, " %05X", r[k]);
+        fprintf(stderr, "\n"); fflush(stderr);
+    }
+}
+
+static __attribute__((noinline, cold)) void pm_log_claim(const spu_context* ctx,
+                                                         uint32_t wid, uint32_t spu_num,
+                                                         int first, uint32_t claim_before,
+                                                         uint32_t batch_before)
+{
+    unsigned claims = g_spu_putllc_sync_hit - claim_before;
+    unsigned stages = g_wws_batch_gets - batch_before;
+    if (!(claims || stages)) return;
+    static unsigned s_cl = 0;
+    if (!(s_cl < 64 && s_cl++ < 64)) return;
+    const uint8_t* L = ctx->ls;
+    #define W(o)  ((L[(o)]<<24)|(L[(o)+1]<<16)|(L[(o)+2]<<8)|L[(o)+3])
+    fprintf(stderr, "[pm-claim] wid=%u spu=%u first=%d claims=%u stages=%u%s halt_pc=0x%05X "
+            "nextLoad=0x%X loadJob=0x%X runJob=0x%X storeJob=0x%X q13F0=%08X q14E0=%08X\n",
+            wid, spu_num, first, claims, stages,
+            (claims && !stages) ? " <-- CLAIM EATEN" : "",
+            ctx->pc & SPU_LS_MASK,
+            W(0x12C0), W(0x12D0), W(0x12E0), W(0x12F0),
+            W(0x13F0), W(0x14E0));
+    fflush(stderr);
+    #undef W
+}
+
+static __attribute__((noinline, cold)) void pm_log_pipe(const spu_context* ctx,
+                                                        uint32_t wid, int first,
+                                                        uint32_t st_before)
+{
+    /* PER-WID cap: a shared cap gets exhausted by idle wid=0/1 before the
+     * jobmanager (wid=12) ever runs in a long/good run. Give each wid its
+     * own budget so wid=12's pipeline is always captured. */
+    static unsigned long s_pn_wid[16] = {0};
+    unsigned long s_pn = ++s_pn_wid[wid & 15];
+    if (s_pn >= 300) return;
+    const uint8_t* L = ctx->ls;
+    #define HW(o) ((L[(o)+2]<<8)|L[(o)+3])
+    #define W(o)  ((L[(o)]<<24)|(L[(o)+1]<<16)|(L[(o)+2]<<8)|L[(o)+3])
+    fprintf(stderr, "[pm-pipe] wid=%u run#%lu first=%d halt_pc=0x%05X "
+            "loadState=%u->%u nextLoad=0x%X loadJob=0x%X runJob=0x%X storeJob=0x%X "
+            "lastStore=0x%X\n",
+            wid, s_pn, first, ctx->pc & SPU_LS_MASK,
+            st_before, HW(0x12A0), W(0x12C0), W(0x12D0), W(0x12E0),
+            W(0x12F0), W(0x1300));
+    /* WHY-NO-JOB1 probe: AllocateJob (via TryChangeFreeToLoadJob) stores
+     * its result at g_WwsJob_jobHeader(0x1420) + g_WwsJob_jobIndex(0x1410).
+     * jobHeader low-hword: 0=none(PPU hasn't published)/1=exists/3=nop.
+     * Also dump the joblist header in RAM (eaWorkLoad@0x13F0) to see the
+     * PPU-published numJobs + claimed jobIndex -- decides whether the PM
+     * stops because the header is unpublished (PPU-side) or because our
+     * load path bails after claiming. */
+    {
+        uint32_t eaWL = W(0x13F0);
+        fprintf(stderr, "         jobIndex=0x%X jobHeader=0x%08X(cmd=%u) eaWL=0x%08X\n",
+                W(0x1410), W(0x1420), HW(0x1420), eaWL);
+        /* Dump the joblist header region eaWL+0x00..0x9F so we can see the
+         * ticket/counter rows AND where the PPU actually wrote the job
+         * headers (ref AllocateJob reads eaWL+0x20; oracle layout puts
+         * jobHeaders at +0x80). If +0x20 is 0 but +0x80 has 0x00xx0001
+         * entries, our AllocateJob reads the WRONG offset. */
+        if (vm_base && eaWL) {
+            for (uint32_t o = 0; o < 0xA0; o += 0x10) {
+                const uint8_t* r = vm_base + eaWL + o;
+                #define RW(i) ((r[i]<<24)|(r[i+1]<<16)|(r[i+2]<<8)|r[i+3])
+                fprintf(stderr, "         jl+%02X: %08X %08X %08X %08X\n",
+                        o, RW(0), RW(4), RW(8), RW(12));
+                #undef RW
+            }
+        }
+    }
+    fflush(stderr);
+    #undef HW
+    #undef W
+}
+
+static __attribute__((noinline, cold)) void pm_flow_dump(const spu_context* ctx,
+                                                         uint32_t wid,
+                                                         unsigned putllc_before)
+{
+    g_pm_flow_ctx = 0;
+    static int s_dumps = 0;
+    /* Only dump once the PPU is actually spinning on a job barrier
+     * (g_barrier_sync_watch armed by the barrier probe): boot-time idle
+     * runs also PUTLLC (queue-check protocol) and would burn the cap. */
+    /* Only dump runs that actually had a JOB STAGED. A boot-time idle run
+     * has empty loadCommands(0xC00)/bufferSetArray(0xDF0) and its trail says
+     * nothing about the Load->Run gate -- with SPURS_PM_FLOW_ALL tracing
+     * every run, the dump budget was being spent entirely on idle runs. */
+    int has_job = 0;
+    for (uint32_t _i = 0xDF0; _i < 0xE10 && !has_job; _i++)
+        if (ctx->ls[_i]) has_job = 1;
+    for (uint32_t _i = 0xC00; _i < 0xC60 && !has_job; _i++)
+        if (ctx->ls[_i]) has_job = 1;
+    if (!has_job || s_dumps >= 6) return;
+    s_dumps++;
+    unsigned n = g_pm_flow_n; if (n > 8192) n = 8192;
+    fprintf(stderr, "[pm-flow] dump#%d wid=%u %u transfers (sync-PUTLLC delta %u):",
+            s_dumps, wid, n, g_spu_putllc_sync_hit - putllc_before);
+    uint32_t last = 0xFFFFFFFFu; unsigned rep = 0;
+    for (unsigned i = 0; i < n; i++) {
+        uint32_t pc = g_pm_flow_buf[i] & SPU_LS_MASK;
+        if (pc == last) { rep++; continue; }
+        if (rep) { fprintf(stderr, "*%u", rep + 1); rep = 0; }
+        fprintf(stderr, "%s%05X", (i % 16) ? " " : "\n  ", pc);
+        last = pc;
+    }
+    if (rep) fprintf(stderr, "*%u", rep + 1);
+    fprintf(stderr, "\n");
+    /* Pipeline LS state right after this traced run: same regions the
+     * hung-run watchdog dumps -- shows what the 5 type-1 passes built
+     * (records/ring) and why the type-2 loads never dispatch. */
+    { static const struct { uint32_t a, len; const char* tag; } R[] = {
+          { 0xC00, 0x60, "cmds" }, { 0xDF0, 0x40, "rec" },
+          { 0xEB0, 0x60, "ring" }, { 0x11B0, 0x20, "mark" },
+          { 0x1270, 0x20, "busy" }, { 0x12A0, 0x10, "st12A0" },
+          { 0x12C0, 0x40, "state" } };
+      for (unsigned r = 0; r < sizeof R / sizeof R[0]; r++) {
+          fprintf(stderr, "[pm-ls] %-6s 0x%04X:", R[r].tag, R[r].a);
+          for (uint32_t o = 0; o < R[r].len; o += 4) {
+              if (o && (o & 15) == 0) fprintf(stderr, " |");
+              fprintf(stderr, " %02X%02X%02X%02X",
+                      ctx->ls[R[r].a+o], ctx->ls[R[r].a+o+1],
+                      ctx->ls[R[r].a+o+2], ctx->ls[R[r].a+o+3]);
+          }
+          fprintf(stderr, "\n");
+      } }
+    fflush(stderr);
+}
+
+static __attribute__((noinline, cold)) void pm_log_end(const spu_context* ctx, uint32_t wid)
+{
+    fprintf(stderr, "[spurs-pm] END wid=%u status=0x%X pc=0x%05X polls=%u exited=%u\n",
+            wid, ctx->status, ctx->pc, g_spurs_pm_polls, g_spurs_pm_exited);
+    fflush(stderr);
+}
+
 int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
                           const uint8_t* pm_host, uint32_t pm_size,
                           uint64_t wkl_data, uint32_t wid, uint32_t spurs_ea,
@@ -328,10 +675,6 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
     if (!entry || !pm_host || !pm_size || pm_size > SPU_LS_SIZE - 0xA00)
         return -1;
 
-    /* Reuse one context per thread: this runs per policy dispatch (thousands
-     * per second with the SPURS workload churn live), and a fresh 260KB
-     * calloc/free each time was allocator + page-zeroing churn. The explicit
-     * memset preserves the exact fresh-zero semantics calloc provided. */
     /* PERSISTENT context per (workload, virtual SPU): a real policy module
      * stays RESIDENT on its SPU -- its LS carries continuation state between
      * scheduling quanta (the wwsjob PM caches the last-seen queue line at LS
@@ -345,99 +688,44 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
     SpursPmLaneSlot* pms = &s_pm_lanes[wid][spu_num];
     spu_context* ctx = pms->ctx;
     int first = 0;
-    enum {
-        PM_CFG_FRESH     = 1u << 0,
-        PM_CFG_STACK     = 1u << 1,
-        PM_CFG_R4_LEGACY = 1u << 2,
-        PM_CFG_TRACE     = 1u << 3,
-        PM_CFG_FLOW      = 1u << 4,
-        PM_CFG_FLOW_ALL  = 1u << 5,
-        PM_CFG_PIPE      = 1u << 6,
-        PM_CFG_CLAIMLOG  = 1u << 7,
-        PM_CFG_LATE      = 1u << 8,
-        PM_CFG_DIAG_MASK = PM_CFG_TRACE | PM_CFG_FLOW | PM_CFG_PIPE | PM_CFG_CLAIMLOG | PM_CFG_LATE,
-    };
-    _Alignas(64) static uint32_t s_pm_cfg = 0xFFFFFFFFu;
-    static long long s_late = -1;
-    static int s_late_wid = -1;
-    static unsigned long long s_late_t0 = 0;
-    uint32_t pm_cfg = __atomic_load_n(&s_pm_cfg, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(pm_cfg == 0xFFFFFFFFu, 0)) {
-        extern unsigned long long ps3_ms_now(void);
-        uint32_t f = 0;
-        const char* e;
-        if (getenv("SPURS_PM_FRESH")) f |= PM_CFG_FRESH;
-        e = getenv("SPURS_PM_STACK"); if (!(e && *e == '0')) f |= PM_CFG_STACK;
-        e = getenv("SPURS_PM_R4_LEGACY");
-        if (e && *e == '1') f |= PM_CFG_R4_LEGACY;
-        fprintf(stderr, "[spurs-pm] r4 layout: %s\n",
-                (f & PM_CFG_R4_LEGACY) ? "LEGACY {lo,lo,hi,hi}" : "real {hi,lo} (u64 in preferred dword)");
-        if (getenv("SPURS_PM_TRACE")) f |= PM_CFG_TRACE;
-        if (getenv("SPURS_PM_FLOW")) f |= PM_CFG_FLOW;
-        if (getenv("SPURS_PM_FLOW_ALL")) f |= PM_CFG_FLOW_ALL;
-        if (getenv("SPURS_PM_PIPE")) f |= PM_CFG_PIPE;
-        if (getenv("SPURS_PM_CLAIMLOG")) f |= PM_CFG_CLAIMLOG;
-        e = getenv("WWS_LATE");
-        if (e) {
-            s_late = atoll(e);
-            if (s_late >= 0) {
-                f |= PM_CFG_LATE;
-                if (strchr(e, ':')) s_late_wid = atoi(strchr(e, ':') + 1);
-                s_late_t0 = ps3_ms_now();
-            }
-        }
-        __atomic_store_n(&s_pm_cfg, f, __ATOMIC_RELEASE);
-        pm_cfg = f;
-    }
+    const uint32_t pm_cfg = pm_cfg_get();
     const int s_fresh = (pm_cfg & PM_CFG_FRESH) != 0;
     if (__builtin_expect(!ctx, 0)) {
         ctx = (spu_context*)malloc(sizeof(spu_context));
         if (!ctx) return -1;
         first = 1;
         __atomic_store_n(&pms->force_fresh, 0, __ATOMIC_RELEASE);   /* v102: a brand-new context is fresh; a pending request (AddWorkload) must not reset it again on the next run */
-        /* SPU_CTX_LOG=1: policy-module contexts are PERSISTENT and there is one
-         * per (workload, spu_num) -- a workload with readyCount 8 legitimately
-         * runs on several simulated SPUs, which then contend its lock lines
-         * exactly as real SPUs would. Counting only the job contexts in
-         * spu_lifted_job.h reports "two contexts" for a run that has five, and
-         * makes correct multi-SPU execution look like duplicated state. */
-        { static int s_cl = -1;
-          if (s_cl < 0) s_cl = getenv("SPU_CTX_LOG") ? 1 : 0;
-          if (s_cl) fprintf(stderr, "[spu-ctx] new POLICY context %p wid=%u spu_num=%u\n",
-                            (void*)ctx, wid, spu_num); }
-        memset(ctx, 0, sizeof(*ctx));
+        if (__builtin_expect((pm_cfg & PM_CFG_CTX_LOG) != 0, 0))
+            pm_log_new_policy_ctx(ctx, wid, spu_num);
         spu_context_init(ctx, 0);
         __atomic_store_n(&pms->ctx, ctx, __ATOMIC_RELEASE);
-    } else if (__builtin_expect(__atomic_load_n(&pms->force_fresh, __ATOMIC_ACQUIRE) != 0, 0)) {
-        __atomic_store_n(&pms->force_fresh, 0, __ATOMIC_RELEASE);
-        first = 1;
-        memset(ctx, 0, sizeof(*ctx));
-        spu_context_init(ctx, 0);
-    } else if (__builtin_expect(s_fresh || pms->data != wkl_data, 0)) {
-        if (!s_fresh) {
-            static int _n = 0;
-            if ((_n < 400 && _n++ < 400))   /* v31c: was 8 -- need every list switch near a freeze */
-                fprintf(stderr, "[spurs-pm] wid=%u spu=%u workload data changed "
-                        "0x%llX -> 0x%llX: fresh PM context\n", wid, spu_num,
-                        (unsigned long long)pms->data,
-                        (unsigned long long)wkl_data);
+        if (pms->data != wkl_data) pms->data = wkl_data;
+    } else {
+        const uint64_t old_data = pms->data;
+        const int data_changed = old_data != wkl_data;
+        if (__builtin_expect(__atomic_load_n(&pms->force_fresh, __ATOMIC_ACQUIRE) != 0, 0)) {
+            __atomic_store_n(&pms->force_fresh, 0, __ATOMIC_RELEASE);
+            first = 1;
+            spu_context_init(ctx, 0);
+        } else if (__builtin_expect(s_fresh || data_changed, 0)) {
+            if (!s_fresh)
+                pm_log_data_change(wid, spu_num, old_data, wkl_data);
+            first = 1;
+            spu_context_init(ctx, 0);
         }
-        first = 1;
-        memset(ctx, 0, sizeof(*ctx));
-        spu_context_init(ctx, 0);
+        if (__builtin_expect(data_changed, 0)) pms->data = wkl_data;
     }
-    if (__builtin_expect(pms->data != wkl_data, 0)) pms->data = wkl_data;
     ctx->image_id    = image_id;
     ctx->policy_mode = 1;
 
     /* PM image at its load base (first entry only -- LS persists). */
+    uint8_t* const ls = ctx->ls;
     if (__builtin_expect(first, 0)) {
-        memcpy(ctx->ls + 0xA00, pm_host, pm_size);
+        memcpy(ls + 0xA00, pm_host, pm_size);
         /* Cache the entry prologue's `lqa $1, <slot>` stack slot once per PM load. */
         uint32_t slot = 0xFFFFFFFFu, prologue = 0;
-        const uint8_t* ils = ctx->ls;
         for (uint32_t a = 0xA00; a < 0xA20; a += 4) {
-            uint32_t w = ((uint32_t)ils[a] << 24) | ((uint32_t)ils[a+1] << 16) | ((uint32_t)ils[a+2] << 8) | ils[a+3];
+            uint32_t w = spu__ls_rd32(ls + a);
             if ((w >> 23) == 0x061 && (w & 0x7F) == 1) {   /* lqa $1, i16<<2 */
                 slot = (((w >> 7) & 0xFFFF) << 2) & 0x3FFF0;
                 prologue = a;
@@ -449,9 +737,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
     }
 
     /* SpursKernelContext at LS 0x100 (fields big-endian, like all guest data). */
-    uint8_t* ls = ctx->ls;
-#define KBE32(off, v) do { uint32_t _be = __builtin_bswap32((uint32_t)(v)); \
-        memcpy(ls + (off), &_be, 4); } while (0)
+#define KBE32(off, v) spu__ls_wr32(ls + (off), (uint32_t)(v))
     /* wklCurrentAddr is a 64-BIT pointer (vm::bcptr<void,u64>), so it occupies
      * 0x1D0..0x1D7 and everything after it sits 4 bytes higher than a u32 would
      * put it. Writing it as a u32 shifted the whole tail of the struct:
@@ -491,19 +777,17 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
     {   const uint32_t slot = pms->stack_slot;
         const uint32_t prologue = pms->stack_prologue;
         if ((pm_cfg & PM_CFG_STACK) && slot != 0xFFFFFFFFu) {
-            uint32_t w0; memcpy(&w0, ls + slot, 4);
-            uint32_t sp = __builtin_bswap32(w0) & 0x3FFF0u;
+            const u128 quad = spu_ls_read128(ctx, slot);
+            const uint32_t sp = quad._u32[0] & 0x3FFF0u;
             if (sp >= 0x10000u && sp < 0x3FFF0u) {
-                ctx->gpr[1] = spu_ls_read128(ctx, slot);   /* BE LS quad -> host register layout */
+                ctx->gpr[1] = quad;                     /* BE LS quad -> host register layout */
                 /* the backchain stores the prologue makes (bytes 0..15 overwritten below) */
                 memset(ls + sp + 16, 0, 32);
-                for (int k = 0; k < 4; k++) {               /* stqd ($1 + 32) */
-                    uint32_t wk; memcpy(&wk, ls + slot + 4 * k, 4);
-                    uint32_t be = __builtin_bswap32(__builtin_bswap32(wk) + 32u);
-                    memcpy(ls + sp + 4 * k, &be, 4);
-                }
-                static int _n = 0;
-                if ((_n < 2 && _n++ < 2)) fprintf(stderr, "[spurs-pm] PM stack from LS 0x%05X: r1=0x%05X (reg %08X) (prologue at 0x%05X)\n", slot, sp, ctx->gpr[1]._u32[0], prologue);
+                for (int k = 0; k < 4; k++)             /* stqd ($1 + 32) */
+                    spu__ls_wr32(ls + sp + 4u * (uint32_t)k, quad._u32[k] + 32u);
+                static int s_stack_log_n = 0;
+                if (__builtin_expect(s_stack_log_n < 2, 0) && s_stack_log_n++ < 2)
+                    pm_log_stack(slot, sp, ctx->gpr[1]._u32[0], prologue);
             }
         }
     }
@@ -558,25 +842,16 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
     static unsigned long s_runs = 0;
     unsigned long runno = __builtin_expect(s_trace, 0) ? ++s_runs : 0;
     int log_this = s_trace && (runno <= 64 || (runno & 0xFFF) == 0);
-    if (__builtin_expect(log_this, 0)) {
-        fprintf(stderr, "[spurs-pm] RUN#%lu wid=%u data=0x%llX spurs=0x%08X image=%d entry=0xA00 size=%u\n",
-                runno, wid, (unsigned long long)wkl_data, spurs_ea, image_id, pm_size);
-        fflush(stderr);
-    }
+    if (__builtin_expect(log_this, 0))
+        pm_log_run(runno, wid, wkl_data, spurs_ea, image_id, pm_size);
 
     /* SPURS_PM_FLOW=1: capture this run's cross-function transfer trail (drain
      * hook in spu_drain.c) and dump it IF the run performed a PUTLLC (= a queue
      * claim) -- reconstructs the post-claim decision path that ends in a bare
      * exit-to-kernel instead of job staging. Only spu_num 0 is traced (the
      * concurrent lanes would interleave the buffer). */
-    extern uint32_t g_pm_flow_buf[]; extern volatile unsigned g_pm_flow_n;
-    extern void* volatile g_pm_flow_ctx;
-    extern volatile unsigned g_spu_putllc_count;
-    extern volatile unsigned g_spu_putllc_sync_hit;
-    extern uint32_t g_barrier_sync_watch;
     const int s_flow = (pm_cfg & PM_CFG_FLOW) != 0;
     unsigned putllc_before = __builtin_expect(s_flow, 0) ? g_spu_putllc_sync_hit : 0;
-    (void)g_spu_putllc_count;
     /* Trace ONLY the stalled queue's own runs: wkl_data == the sync EA the PPU
      * barrier/ticket probes armed (ticket-pub arms it at first publish, before
      * the PM's first work pass). Idle re-runs of this wid matter as much as the
@@ -593,23 +868,8 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
                    (s_flow_all ||
                     (g_barrier_sync_watch &&
                      (uint32_t)wkl_data == g_barrier_sync_watch)));
-    static volatile unsigned long long s_flow_arm_ms;
-    extern unsigned long long ps3_ms_now(void);
-    if (__builtin_expect(tracing, 0)) {
-        g_pm_flow_n = 0; g_pm_flow_ctx = ctx;
-        s_flow_arm_ms = ps3_ms_now();
-        { static int _a = 0; if ((_a < 8 && _a++ < 8)) {
-            fprintf(stderr, "[pm-flow] ARM wid=%u spu=%u (watch=0x%08X)\n",
-                    wid, spu_num, g_barrier_sync_watch); fflush(stderr); } }
-        /* Watchdog: the traced run has been observed to HANG the jobmanager
-         * kernel thread (the claim run never returns -> no later dispatch can
-         * report). A detached thread dumps the partial trail after 5s; the
-         * trail's LAST pc names the looping lifted function. */
-        { static int s_wd_started = 0;
-          if (!s_wd_started) { s_wd_started = 1;
-            extern void spurs_pm_flow_watchdog_start(void);
-            spurs_pm_flow_watchdog_start(); } }
-    }
+    if (__builtin_expect(tracing, 0))
+        pm_flow_arm(ctx, wid, spu_num);
 
     /* SPURS_PM_PIPE=1: trace how the WWS job PIPELINE state evolves across
      * kernel dispatches. Prints the pipeline counters (loadJobState@0x12A0
@@ -621,13 +881,8 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
     /* trace ALL workloads (the jobmanager is wid=12, not <=1); 4000-run cap bounds volume */
     int pipe_this = s_pipe && spu_num == 0;
     uint32_t st_before = 0;
-    if (__builtin_expect(pipe_this, 0)) {
-        const uint8_t* L = ctx->ls;
-        #define HW(o) ((L[(o)+2]<<8)|L[(o)+3])   /* preferred hword (bytes 2-3) */
-        st_before = HW(0x12A0);
-        (void)st_before;
-        #undef HW
-    }
+    if (__builtin_expect(pipe_this, 0))
+        st_before = pm_pipe_before(ctx);
 
     /* SPURS_PM_CLAIMLOG=1: per-run claim-vs-stage summary for BOTH lanes.
      * The loading freeze's signature is a dispatch that CLAIMS a ticket
@@ -637,37 +892,31 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
      * and 0xC00-GET counters across each run names that dispatch and shows the
      * LS pipeline state it left behind. */
     const int s_claimlog = (pm_cfg & PM_CFG_CLAIMLOG) != 0;
-    unsigned batch_before = __builtin_expect((pm_cfg & PM_CFG_DIAG_MASK) != 0, 0) ? g_wws_batch_gets : 0;
-    unsigned claim_before = __builtin_expect((pm_cfg & PM_CFG_DIAG_MASK) != 0, 0) ? g_spu_putllc_sync_hit : 0;
+    const int s_diag = (pm_cfg & PM_CFG_DIAG_MASK) != 0;
+    unsigned batch_before = __builtin_expect(s_diag, 0) ? g_wws_batch_gets : 0;
+    unsigned claim_before = __builtin_expect(s_diag, 0) ? g_spu_putllc_sync_hit : 0;
 
     /* WWS_LATE=<sec>[:<wid>]: after <sec> seconds, log the first 80 PM runs
      * (of <wid>, default any) with the job-list sync row 0..1 of the workload's
      * data before/after, the LS pipeline state and the stall/interrupt state.
      * For hangs that only start late (inFamous' BatchJobList, ~30 s in). */
     int late_this = 0; uint8_t late_row_before[32];
-    if (__builtin_expect((pm_cfg & PM_CFG_LATE) != 0 && (s_late_wid < 0 || (int)wid == s_late_wid), 0)) {
-        extern unsigned long long ps3_ms_now(void);
-        static volatile long s_late_n;
-        (void)s_late_n;
-        if (ps3_ms_now() - s_late_t0 >= (unsigned long long)s_late * 1000ull) {
-            late_this = 1;
-            extern uint8_t* vm_base;
-            memcpy(late_row_before, vm_base + (uint32_t)wkl_data + 0x40, 32);
-        }
-    }
+    if (__builtin_expect((pm_cfg & PM_CFG_LATE) != 0, 0))
+        late_this = pm_late_begin(wid, wkl_data, late_row_before);
+
     /* WWS_RUNWATCH=<ms>: a PM run that has not returned after <ms> is sampled
      * once a second by a watchdog thread (pc, link, depth, status, events,
      * interrupt/stall state, pipeline words) -- names the loop a stuck SPURS
      * kernel quantum is spinning in. */
-    extern int spurs_runwatch_begin(void* ctx, unsigned wid, unsigned sn);
-    extern void spurs_runwatch_end(void* ctx);
-    int runwatched = spurs_runwatch_begin(ctx, wid, spu_num);
+    int runwatched = 0;
+    if (__builtin_expect((pm_cfg & PM_CFG_RUNWATCH) != 0, 0))
+        runwatched = spurs_runwatch_begin(ctx, wid, spu_num);
     { extern spu_lifted_entry_fn spu_rc_select(spu_lifted_entry_fn f);   /* v95: register-cached twin */
       entry = spu_rc_select(entry); }
     /* v96a [LANEPROF]: time this run and the helpers inside it (nest-safe).
      * Only save/restore the ~432B TLS struct when nested, and only zero it on sampled runs. */
     spu_laneprof_tls lp_saved; unsigned long long lp_t0 = 0; int lp_w = 0, lp_nested = 0;
-    const int lp_on = spu_laneprof_on();
+    const int lp_on = (pm_cfg & PM_CFG_LANEPROF) != 0;
     extern volatile long g_spurs_ppu_tw;   /* cellSpurs.c: > 0 while the PPU spins in a CTaskMgr wait */
     const int lp_tw = lp_on && g_spurs_ppu_tw > 0;
     if (lp_on) {
@@ -702,7 +951,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
     { void (*ph)(int) = g_prof_spu_wid_hook; if (ph) ph((int)wid); }                  /* v147 PS3_PROF_WID */
     unsigned long long lcpu_c0 = 0, lcpu_t0 = 0; int lcpu_cpu0 = -1;                  /* v221A [LANECPU] */
     if (lp_on && lcpu_on()) lcpu_begin(&lcpu_c0, &lcpu_t0, &lcpu_cpu0);
-    extern int w6tl_wid; extern void w6tl_run(int lane, unsigned long long t0, int busy);   /* v246 W6TL diagnostic */
+    /* v246 W6TL diagnostic */
     const unsigned long long w6tl_t0 = ((int)wid == w6tl_wid) ? w6tl_qpc() : 0;
     const int pm_halted = spu_run_with_halt(entry, ctx);
     if (w6tl_t0) w6tl_run((int)spu_num, w6tl_t0, g_spurs_pm_polls != 0);
@@ -716,178 +965,21 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
         if (__builtin_expect(lp_nested, 0)) g_spu_lp = lp_saved;
     }
     if (runwatched) spurs_runwatch_end(ctx);
-    if (late_this) {
-        extern uint8_t* vm_base;
-        const uint8_t* a = vm_base + (uint32_t)wkl_data + 0x40; const uint8_t* b = late_row_before;
-        const uint8_t* L = ctx->ls;
-        /* Only log INTERESTING runs (row changed, row non-idle, pipeline busy,
-         * claimed/staged something, or didn't exit to kernel) + a heartbeat
-         * every 4096 idle runs; cap 300 lines. */
-        static const uint8_t idle_row[16] = {0,0,0,0,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};
-        static volatile long s_late_idle, s_late_log;
-        int interesting = memcmp(a, b, 32) != 0 || (first && memcmp(a, idle_row, 16) != 0) ||
-            L[0x12E0] != 0xFF || L[0x12D0] != 0xFF || L[0x12F0] != 0xFF ||
-            g_spu_putllc_sync_hit != claim_before || g_wws_batch_gets != batch_before ||
-            ((uint32_t)ctx->pc & SPU_LS_MASK) != SPURS_PM_EXIT_TO_KERNEL_LS || ctx->list_stall_stat;
-        if (!interesting && (__atomic_add_fetch(&s_late_idle, 1, __ATOMIC_RELAXED) & 4095) != 1) late_this = 0;
-        if (late_this && __atomic_add_fetch(&s_late_log, 1, __ATOMIC_RELAXED) > 300) late_this = 0;
-    }
-    if (late_this) {
-        extern uint8_t* vm_base;
-        const uint8_t* a = vm_base + (uint32_t)wkl_data + 0x40; const uint8_t* b = late_row_before;
-        const uint8_t* L = ctx->ls;
-        #define W(p,o) (((uint32_t)(p)[(o)]<<24)|((uint32_t)(p)[(o)+1]<<16)|((uint32_t)(p)[(o)+2]<<8)|(p)[(o)+3])
-        fprintf(stderr, "[wws-late] t=%llu wid=%u spu=%u first=%d halted=%d pc=0x%05X status=0x%X ev=0x%X/0x%X ie=%d "
-                "stallmask=0x%X stallstat=0x%X | row0 %08X %08X %08X %08X -> %08X %08X %08X %08X"
-                " | row1 %08X %08X -> %08X %08X | loadState=%08X nextLoad=%08X loadJob=%08X runJob=%08X storeJob=%08X\n",
-                (unsigned long long)(ps3_ms_now() - s_late_t0), wid, spu_num, first, pm_halted, (uint32_t)ctx->pc & SPU_LS_MASK, ctx->status,
-                ctx->event_status, ctx->event_mask, ctx->int_enable,
-                ctx->list_stall_mask, ctx->list_stall_stat,
-                W(b,0), W(b,4), W(b,8), W(b,12), W(a,0), W(a,4), W(a,8), W(a,12),
-                W(b,16), W(b,20), W(a,16), W(a,20),
-                W(L,0x12A0), W(L,0x12C0), W(L,0x12D0), W(L,0x12E0), W(L,0x12F0));
-        #undef W
-        fflush(stderr);
-    }
+    if (__builtin_expect(late_this, 0))
+        pm_late_post(ctx, wkl_data, late_row_before, first, pm_halted, wid, spu_num,
+                     claim_before, batch_before);
     /* A lane's run should only end through exitToKernel. Anything else strands
      * the jobs it had claimed (GH3's once-per-~10-songs freeze): say how. */
-    if (((uint32_t)ctx->pc & SPU_LS_MASK) != SPURS_PM_EXIT_TO_KERNEL_LS) {
-        extern unsigned spu_recent_pcs(uint32_t*, unsigned);
-        uint32_t r[32]; unsigned n = spu_recent_pcs(r, 32);
-        static volatile long s_pe; if (__atomic_add_fetch(&s_pe, 1, __ATOMIC_RELAXED) <= 64) {
-            fprintf(stderr, "[pm-end] lane %u ctx=%p halted=%d status=0x%X pc=0x%05X lr=0x%05X r3=0x%08X depth=%u recent:",
-                    spu_num, (void*)ctx, pm_halted, ctx->status, (uint32_t)ctx->pc & SPU_LS_MASK,
-                    ctx->gpr[0]._u32[0] & SPU_LS_MASK, ctx->gpr[3]._u32[0], ctx->host_depth);
-            for (unsigned k = 0; k < n; k++) fprintf(stderr, " %05X", r[k]);
-            fprintf(stderr, "\n"); fflush(stderr); } }
-
-    if (s_claimlog) {
-        unsigned claims = g_spu_putllc_sync_hit - claim_before;
-        unsigned stages = g_wws_batch_gets - batch_before;
-        if (claims || stages) {
-            static unsigned s_cl = 0;
-            if ((s_cl < 64 && s_cl++ < 64)) {
-                const uint8_t* L = ctx->ls;
-                #define W(o)  ((L[(o)]<<24)|(L[(o)+1]<<16)|(L[(o)+2]<<8)|L[(o)+3])
-                fprintf(stderr, "[pm-claim] wid=%u spu=%u first=%d claims=%u stages=%u%s halt_pc=0x%05X "
-                        "nextLoad=0x%X loadJob=0x%X runJob=0x%X storeJob=0x%X q13F0=%08X q14E0=%08X\n",
-                        wid, spu_num, first, claims, stages,
-                        (claims && !stages) ? " <-- CLAIM EATEN" : "",
-                        ctx->pc & SPU_LS_MASK,
-                        W(0x12C0), W(0x12D0), W(0x12E0), W(0x12F0),
-                        W(0x13F0), W(0x14E0));
-                fflush(stderr);
-                #undef W
-            }
-        }
-    }
-
-    if (pipe_this) {
-        /* PER-WID cap: a shared cap gets exhausted by idle wid=0/1 before the
-         * jobmanager (wid=12) ever runs in a long/good run. Give each wid its
-         * own budget so wid=12's pipeline is always captured. */
-        static unsigned long s_pn_wid[16] = {0};
-        unsigned long s_pn = ++s_pn_wid[wid & 15];
-        if (s_pn < 300) {
-            const uint8_t* L = ctx->ls;
-            #define HW(o) ((L[(o)+2]<<8)|L[(o)+3])
-            #define W(o)  ((L[(o)]<<24)|(L[(o)+1]<<16)|(L[(o)+2]<<8)|L[(o)+3])
-            fprintf(stderr, "[pm-pipe] wid=%u run#%lu first=%d halt_pc=0x%05X "
-                    "loadState=%u->%u nextLoad=0x%X loadJob=0x%X runJob=0x%X storeJob=0x%X "
-                    "lastStore=0x%X\n",
-                    wid, s_pn, first, ctx->pc & SPU_LS_MASK,
-                    st_before, HW(0x12A0), W(0x12C0), W(0x12D0), W(0x12E0),
-                    W(0x12F0), W(0x1300));
-            /* WHY-NO-JOB1 probe: AllocateJob (via TryChangeFreeToLoadJob) stores
-             * its result at g_WwsJob_jobHeader(0x1420) + g_WwsJob_jobIndex(0x1410).
-             * jobHeader low-hword: 0=none(PPU hasn't published)/1=exists/3=nop.
-             * Also dump the joblist header in RAM (eaWorkLoad@0x13F0) to see the
-             * PPU-published numJobs + claimed jobIndex -- decides whether the PM
-             * stops because the header is unpublished (PPU-side) or because our
-             * load path bails after claiming. */
-            {
-                extern uint8_t* vm_base;
-                uint32_t eaWL = W(0x13F0);
-                fprintf(stderr, "         jobIndex=0x%X jobHeader=0x%08X(cmd=%u) eaWL=0x%08X\n",
-                        W(0x1410), W(0x1420), HW(0x1420), eaWL);
-                /* Dump the joblist header region eaWL+0x00..0x9F so we can see the
-                 * ticket/counter rows AND where the PPU actually wrote the job
-                 * headers (ref AllocateJob reads eaWL+0x20; oracle layout puts
-                 * jobHeaders at +0x80). If +0x20 is 0 but +0x80 has 0x00xx0001
-                 * entries, our AllocateJob reads the WRONG offset. */
-                if (vm_base && eaWL) {
-                    for (uint32_t o = 0; o < 0xA0; o += 0x10) {
-                        const uint8_t* r = vm_base + eaWL + o;
-                        #define RW(i) ((r[i]<<24)|(r[i+1]<<16)|(r[i+2]<<8)|r[i+3])
-                        fprintf(stderr, "         jl+%02X: %08X %08X %08X %08X\n",
-                                o, RW(0), RW(4), RW(8), RW(12));
-                        #undef RW
-                    }
-                }
-            }
-            fflush(stderr);
-            #undef HW
-            #undef W
-        }
-    }
-
-    if (tracing) {
-        g_pm_flow_ctx = 0;
-        static int s_dumps = 0;
-        /* Only dump once the PPU is actually spinning on a job barrier
-         * (g_barrier_sync_watch armed by the barrier probe): boot-time idle
-         * runs also PUTLLC (queue-check protocol) and would burn the cap. */
-        /* Only dump runs that actually had a JOB STAGED. A boot-time idle run
-         * has empty loadCommands(0xC00)/bufferSetArray(0xDF0) and its trail says
-         * nothing about the Load->Run gate -- with SPURS_PM_FLOW_ALL tracing
-         * every run, the dump budget was being spent entirely on idle runs. */
-        int has_job = 0;
-        for (uint32_t _i = 0xDF0; _i < 0xE10 && !has_job; _i++)
-            if (ctx->ls[_i]) has_job = 1;
-        for (uint32_t _i = 0xC00; _i < 0xC60 && !has_job; _i++)
-            if (ctx->ls[_i]) has_job = 1;
-        if (has_job && s_dumps < 6) {
-            s_dumps++;
-            unsigned n = g_pm_flow_n; if (n > 8192) n = 8192;
-            fprintf(stderr, "[pm-flow] dump#%d wid=%u %u transfers (sync-PUTLLC delta %u):",
-                    s_dumps, wid, n, g_spu_putllc_sync_hit - putllc_before);
-            uint32_t last = 0xFFFFFFFFu; unsigned rep = 0;
-            for (unsigned i = 0; i < n; i++) {
-                uint32_t pc = g_pm_flow_buf[i] & SPU_LS_MASK;
-                if (pc == last) { rep++; continue; }
-                if (rep) { fprintf(stderr, "*%u", rep + 1); rep = 0; }
-                fprintf(stderr, "%s%05X", (i % 16) ? " " : "\n  ", pc);
-                last = pc;
-            }
-            if (rep) fprintf(stderr, "*%u", rep + 1);
-            fprintf(stderr, "\n");
-            /* Pipeline LS state right after this traced run: same regions the
-             * hung-run watchdog dumps -- shows what the 5 type-1 passes built
-             * (records/ring) and why the type-2 loads never dispatch. */
-            { static const struct { uint32_t a, len; const char* tag; } R[] = {
-                  { 0xC00, 0x60, "cmds" }, { 0xDF0, 0x40, "rec" },
-                  { 0xEB0, 0x60, "ring" }, { 0x11B0, 0x20, "mark" },
-                  { 0x1270, 0x20, "busy" }, { 0x12A0, 0x10, "st12A0" },
-                  { 0x12C0, 0x40, "state" } };
-              for (unsigned r = 0; r < sizeof R / sizeof R[0]; r++) {
-                  fprintf(stderr, "[pm-ls] %-6s 0x%04X:", R[r].tag, R[r].a);
-                  for (uint32_t o = 0; o < R[r].len; o += 4) {
-                      if (o && (o & 15) == 0) fprintf(stderr, " |");
-                      fprintf(stderr, " %02X%02X%02X%02X",
-                              ctx->ls[R[r].a+o], ctx->ls[R[r].a+o+1],
-                              ctx->ls[R[r].a+o+2], ctx->ls[R[r].a+o+3]);
-                  }
-                  fprintf(stderr, "\n");
-              } }
-            fflush(stderr);
-        }
-    }
-
-    if (log_this) {
-        fprintf(stderr, "[spurs-pm] END wid=%u status=0x%X pc=0x%05X polls=%u exited=%u\n",
-                wid, ctx->status, ctx->pc, g_spurs_pm_polls, g_spurs_pm_exited);
-        fflush(stderr);
-    }
+    if (__builtin_expect(((uint32_t)ctx->pc & SPU_LS_MASK) != SPURS_PM_EXIT_TO_KERNEL_LS, 0))
+        pm_diag_bad_end(ctx, pm_halted, spu_num);
+    if (__builtin_expect(s_claimlog, 0))
+        pm_log_claim(ctx, wid, spu_num, first, claim_before, batch_before);
+    if (__builtin_expect(pipe_this, 0))
+        pm_log_pipe(ctx, wid, first, st_before);
+    if (__builtin_expect(tracing, 0))
+        pm_flow_dump(ctx, wid, putllc_before);
+    if (__builtin_expect(log_this, 0))
+        pm_log_end(ctx, wid);
 
     return g_spurs_pm_exited ? 0 : -2;
 }
@@ -1115,9 +1207,8 @@ static DWORD WINAPI lc_thread(LPVOID p)
     }
     return 0;
 }
-static void lc_start(void)
+static __attribute__((noinline, cold)) void lc_start_slow(void)
 {
-    if (__builtin_expect(__atomic_load_n(&s_lc_on, __ATOMIC_ACQUIRE) >= 0, 1)) return;
     static volatile long s_once = 0;
     if (__atomic_exchange_n(&s_once, 1, __ATOMIC_ACQ_REL)) return;
     const char* e = getenv("LANECONC");
@@ -1126,6 +1217,11 @@ static void lc_start(void)
     if (h) CloseHandle(h);
     __atomic_store_n(&s_lc_on, 1, __ATOMIC_RELEASE);
     fprintf(stderr, "[LANECONC] v147 lane concurrency sampler on (1 ms; LANECONC=0 off)\n");
+}
+static void lc_start(void)
+{
+    if (__builtin_expect(__atomic_load_n(&s_lc_on, __ATOMIC_ACQUIRE) >= 0, 1)) return;
+    lc_start_slow();
 }
 static void lc_report(void)
 {
@@ -1153,16 +1249,18 @@ static void lc_report(void)
 
 /* ---- v221A [LANECPU] (see the declarations above lp_report) ---- */
 static struct { _Alignas(64) volatile long long v[6]; } s_lcpu[16];   /* sampled busy runs, wall ticks, own cycles, runs started on an E-core, their wall, migrated */
+#ifdef _WIN32
 static unsigned char s_lcpu_cls[1024];     /* EfficiencyClass per (group * 64 + logical index) */
 static unsigned char s_lcpu_pcls;          /* the P-core class (max); 0 everywhere on a non-hybrid CPU */
 static SPU_THREAD_LOCAL unsigned t_lcpu_ctr;
+#endif
 static int lcpu_on(void)
 {
+#ifdef _WIN32
     static volatile long s_on = -1;
     if (__builtin_expect(s_on >= 0, 1)) return (int)s_on;
     const char* e = getenv("LANECPU");
     int on = (e && *e == '1') ? 1 : 0;
-#ifdef _WIN32
     if (on) {
         typedef BOOL (WINAPI *GSCSI)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
         HMODULE k = GetModuleHandleA("kernel32.dll");
@@ -1183,12 +1281,12 @@ static int lcpu_on(void)
         }
         free(buf);
     }
-#else
-    on = 0;
-#endif
     if (__atomic_exchange_n(&s_on, on, __ATOMIC_ACQ_REL) < 0 && on)
         fprintf(stderr, "[LANECPU] v221A lane CPU placement sampler ON (1 of 16 runs; P-core efficiency class %u)\n", s_lcpu_pcls);
     return on;
+#else
+    return 0;
+#endif
 }
 static void lcpu_begin(unsigned long long* c0, unsigned long long* t0, int* cpu0)
 {
@@ -1288,21 +1386,25 @@ static void w6tl_report(void)
             const unsigned long long x = a + (unsigned long long)(((double)(b - a)) * ((t * 64 + s) + 0.5) / 192.0);
             int busy = 0; unsigned lanes = 0;
             for (long i = rs; i < r1; i++) { const struct w6tl_run_ev* e = &s_w6tl_r[i & (W6TL_RN - 1)];
-                if (e->t0 > b + m) break; if (e->t0 > b) continue;
+                if (e->t0 > b + m) break;
+                if (e->t0 > b) continue;
                 if (e->busy && e->t0 <= x && e->t1 >= x && !((lanes >> (e->lane & 31)) & 1)) { lanes |= 1u << (e->lane & 31); busy++; } }
             if (busy > 7) busy = 7;
             third[t][busy] += wus / 192.0;
         }
         for (long i = rs; i < r1; i++) { const struct w6tl_run_ev* e = &s_w6tl_r[i & (W6TL_RN - 1)];
-            if (e->t0 > b + m) break; if (e->t0 > b) continue;
+            if (e->t0 > b + m) break;
+            if (e->t0 > b) continue;
             if (!e->busy || e->t1 < a) continue;
-            if (!fb || e->t0 < fb) fb = e->t0; if (e->t1 > lb) lb = e->t1;
+            if (!fb || e->t0 < fb) fb = e->t0;
+            if (e->t1 > lb) lb = e->t1;
             busy_us += (double)(e->t1 - e->t0) * k; nbusy++; }
         if (fb) { first_sum += fb > a ? (double)(fb - a) * k : 0; tail_sum += b > lb ? (double)(b - lb) * k : 0; nfirst++; }
         if (shown < 3 && wus >= 1500.0) {
             char line[2048]; int lp = snprintf(line, sizeof line, "[W6TL] example wait %.0f us:", wus);
             for (long i = rs; i < r1 && lp < (int)sizeof line - 48; i++) { const struct w6tl_run_ev* e = &s_w6tl_r[i & (W6TL_RN - 1)];
-                if (e->t0 > b + m) break; if (e->t0 > b) continue;
+                if (e->t0 > b + m) break;
+                if (e->t0 > b) continue;
                 if (!e->busy || e->t1 < a) continue;
                 lp += snprintf(line + lp, sizeof line - lp, " L%d %.0f..%.0f", e->lane, ((double)e->t0 - (double)a) * k, ((double)e->t1 - (double)a) * k); }
             fprintf(stderr, "%s\n", line); shown++;

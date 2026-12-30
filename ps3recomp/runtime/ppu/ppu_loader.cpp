@@ -2416,10 +2416,10 @@ static PpuFnSlot g_fn_tab[PPU_HASH_SIZE];
 static uint32_t  g_fn_count = 0;
 
 /* v221B ICALL_FC front cache (see ps3_indirect_call): 2-way set-associative in
- * 16-byte aligned pairs (4096 sets x 2 ways = 8192 slots = 64 KB) so colliding
- * targets hit within the same 64-byte cache line with zero extra line fetches.
+ * 16-byte aligned pairs (1024 sets x 2 ways = 2048 slots = 16 KB, fits in half
+ * of 32 KB L1D cache) so colliding targets hit within L1D with zero L1 misses.
  * Entry layout: signed 32-bit delta in hi32 | guest addr in lo32 (0 = empty). */
-#define ICF_SET_BITS 12
+#define ICF_SET_BITS 10
 #define ICF_SETS     (1u << ICF_SET_BITS)
 #define ICF_N        (ICF_SETS * 2u)
 alignas(64) static uint64_t s_icf[ICF_N];
@@ -3297,7 +3297,7 @@ extern "C" void ps3_indirect_call(ppu_context* ctx)
             }
         }
     }
-    if (__builtin_expect(g_active_ctx != ctx, 0)) g_active_ctx = ctx;
+    if (__builtin_expect(depth == 0 && g_active_ctx != ctx, 0)) g_active_ctx = ctx;
     *p_depth = depth + 1;
     fn(ctx);
     while (__builtin_expect(g_trampoline_fn != nullptr, 0)) {
@@ -4830,7 +4830,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
     static int s_sc_u1_fast = -1;
     if (__builtin_expect(s_sc_u1_fast > 0 && ctx->gpr[11] == 141ULL &&
                          ctx->gpr[3] >= 1ULL && ctx->gpr[3] <= 10ULL, 0)) {
-        _mm_pause(); _mm_pause(); _mm_pause(); _mm_pause();
+        _mm_pause();
         ctx->gpr[3] = 0;
         return;
     }
@@ -4848,7 +4848,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
         s_sc_u1_fast = ((!e || *e != '0') && !has_diag && ps3_spurs_kick_us() < 0) ? 1 : 0;
         if (s_sc_u1_fast && ctx->gpr[11] == 141ULL &&
             ctx->gpr[3] >= 1ULL && ctx->gpr[3] <= 10ULL) {
-            _mm_pause(); _mm_pause(); _mm_pause(); _mm_pause();
+            _mm_pause();
             ctx->gpr[3] = 0;
             return;
         }

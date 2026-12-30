@@ -1807,7 +1807,8 @@ void cellGcm_ref_on_poll(void)
         s_fast_dry_where[g_fifo_where & 7]++;
 #endif
         HANDLE ev = (HANDLE)GCM_ATOMIC_LOAD_ACQ_PTR(&s_gcm_kick_ev);
-        if (ev && !InterlockedExchange(&s_gcm_kick_pending, 1))
+        if (ev && !GCM_ATOMIC_LOAD_RELX_U32(&s_gcm_kick_pending) &&
+            !InterlockedExchange(&s_gcm_kick_pending, 1))
             SetEvent(ev);
         return;
     }

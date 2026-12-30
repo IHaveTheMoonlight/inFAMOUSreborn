@@ -1,0 +1,588 @@
+namespace infamous_game
+
+// ============================================================================
+// Portable Game Math SIMD Kernels (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation physics and animation kernels built only
+// from portable std.simd.f32x4 operations and scalar f32 helpers. No x86,
+// AVX2, or vendor-specific intrinsics are used: the same code runs on every
+// CPU and GPU backend Blood targets.
+//
+//   - Kay-Kajiya slab ray/AABB intersection batch (4 boxes per f32x4 step)
+//   - Ray/sphere intersection batch (4 spheres per f32x4 step)
+//   - 4-bone linear-blend vertex skinning (row-major row-vector matrices,
+//     row 3 holds translation, matching inFAMOUS character bone palettes)
+//   - Uniform Catmull-Rom cubic spline evaluation for xyzw vectors
+//
+// Every public kernel is @budget(max_heap_allocs: 0) and @overflow(wrap),
+// validates all slice bounds up front, and returns -1i32 on out-of-bounds
+// input (except the count-based kernels, which return the processed count).
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn gm_simd_transpose_f32x4(
+    r0: simd<f32, 4>,
+    r1: simd<f32, 4>,
+    r2: simd<f32, 4>,
+    r3: simd<f32, 4>,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let a = std.simd.f32x4.to_array(r0)
+    let b = std.simd.f32x4.to_array(r1)
+    let c = std.simd.f32x4.to_array(r2)
+    let d = std.simd.f32x4.to_array(r3)
+    (
+        std.simd.f32x4.from_array([a[0], b[0], c[0], d[0]]),
+        std.simd.f32x4.from_array([a[1], b[1], c[1], d[1]]),
+        std.simd.f32x4.from_array([a[2], b[2], c[2], d[2]]),
+        std.simd.f32x4.from_array([a[3], b[3], c[3], d[3]]),
+    )
+}
+
+// ----------------------------------------------------------------------------
+// 1. Kay-Kajiya slab ray/AABB intersection batch
+//
+// Each box stores xyz contiguously (3 floats) in aabb_min_xyz/aabb_max_xyz.
+// For each axis, a parallel ray lying exactly on a slab boundary produces
+// 0 * inf = NaN; that axis is treated as an unbounded slab interval instead of
+// poisoning the whole intersection. On a hit, out_hit_t receives the nearest
+// non-negative entry distance (or the exit distance when the ray origin is
+// inside the box), clamped by max_t. Misses write -1.0f32.
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn gm_simd_slab_axis4(
+    dmin: simd<f32, 4>,
+    dmax: simd<f32, 4>,
+    inv: simd<f32, 4>,
+) -> (simd<f32, 4>, simd<f32, 4>) {
+    let t1 = std.simd.f32x4.mul(dmin, inv)
+    let t2 = std.simd.f32x4.mul(dmax, inv)
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let ninf = std.simd.f32x4.splat(std.f32.from_bits(0xFF800000u32))
+    let pinf = std.simd.f32x4.splat(std.f32.from_bits(0x7F800000u32))
+    let nan_mask = (t1 != t1) | (t2 != t2)
+    let inv_zero = inv == zero
+    let inside = (dmin <= zero) & (dmax >= zero)
+    let lo_finite = std.simd.f32x4.select(nan_mask, ninf, std.simd.f32x4.min(t1, t2))
+    let hi_finite = std.simd.f32x4.select(nan_mask, pinf, std.simd.f32x4.max(t1, t2))
+    (
+        std.simd.f32x4.select(inv_zero, std.simd.f32x4.select(inside, ninf, pinf), lo_finite),
+        std.simd.f32x4.select(inv_zero, std.simd.f32x4.select(inside, pinf, ninf), hi_finite),
+    )
+}
+
+@inline
+@overflow(wrap)
+priv fn gm_simd_slab_axis1(dmin: f32, dmax: f32, inv: f32) -> (f32, f32) {
+    let t1 = dmin * inv
+    let t2 = dmax * inv
+    if inv == 0.0f32 {
+        // A zero reciprocal behaves like a parallel ray: the origin must
+        // already lie within this slab, otherwise the interval is empty.
+        if dmin <= 0.0f32 && dmax >= 0.0f32 {
+            (
+                std.f32.from_bits(0xFF800000u32),
+                std.f32.from_bits(0x7F800000u32),
+            )
+        } else {
+            (
+                std.f32.from_bits(0x7F800000u32),
+                std.f32.from_bits(0xFF800000u32),
+            )
+        }
+    } else if t1 != t1 || t2 != t2 {
+        (
+            std.f32.from_bits(0xFF800000u32),
+            std.f32.from_bits(0x7F800000u32),
+        )
+    } else if t1 < t2 {
+        (t1, t2)
+    } else {
+        (t2, t1)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn gm_simd_ray_aabb_one(
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    ix: f32,
+    iy: f32,
+    iz: f32,
+    max_t: f32,
+    mnx: f32,
+    mny: f32,
+    mnz: f32,
+    mxx: f32,
+    mxy: f32,
+    mxz: f32,
+) -> f32 {
+    let (lox, hix) = gm_simd_slab_axis1(mnx - ox, mxx - ox, ix)
+    let (loy, hiy) = gm_simd_slab_axis1(mny - oy, mxy - oy, iy)
+    let (loz, hiz) = gm_simd_slab_axis1(mnz - oz, mxz - oz, iz)
+
+    let near_x = if lox > loy { lox } else { loy }
+    let t_near = if near_x > loz { near_x } else { loz }
+    let far_x = if hix < hiy { hix } else { hiy }
+    let t_far = if far_x < hiz { far_x } else { hiz }
+
+    if t_near <= t_far && t_far >= 0.0f32 {
+        let hit_t = if t_near >= 0.0f32 { t_near } else { t_far }
+        if hit_t <= max_t {
+            return hit_t
+        }
+    }
+    -1.0f32
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_ray_aabb_batch_f32x4(
+    origin_3: [f32],
+    inv_dir_3: [f32],
+    max_t: f32,
+    aabb_min_xyz: [f32],
+    aabb_max_xyz: [f32],
+    count: u32,
+    mut out_hit_t: [f32],
+) -> i32 {
+    if origin_3.len() < 3u64 || inv_dir_3.len() < 3u64 {
+        return -1i32
+    }
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    let need_xyz = n * 3u64
+    if aabb_min_xyz.len() < need_xyz || aabb_max_xyz.len() < need_xyz || out_hit_t.len() < n {
+        return -1i32
+    }
+    if count == 0u32 {
+        return 0i32
+    }
+
+    let ox = origin_3[0u64]
+    let oy = origin_3[1u64]
+    let oz = origin_3[2u64]
+    let ix = inv_dir_3[0u64]
+    let iy = inv_dir_3[1u64]
+    let iz = inv_dir_3[2u64]
+
+    let oxv = std.simd.f32x4.splat(ox)
+    let oyv = std.simd.f32x4.splat(oy)
+    let ozv = std.simd.f32x4.splat(oz)
+    let ixv = std.simd.f32x4.splat(ix)
+    let iyv = std.simd.f32x4.splat(iy)
+    let izv = std.simd.f32x4.splat(iz)
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let max_tv = std.simd.f32x4.splat(max_t)
+    let miss = std.simd.f32x4.splat(-1.0f32)
+
+    let hits: u32 = 0u32
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let b = i * 3u64
+        let mnx = std.simd.f32x4.from_array([
+            aabb_min_xyz[b],
+            aabb_min_xyz[b + 3u64],
+            aabb_min_xyz[b + 6u64],
+            aabb_min_xyz[b + 9u64],
+        ])
+        let mny = std.simd.f32x4.from_array([
+            aabb_min_xyz[b + 1u64],
+            aabb_min_xyz[b + 4u64],
+            aabb_min_xyz[b + 7u64],
+            aabb_min_xyz[b + 10u64],
+        ])
+        let mnz = std.simd.f32x4.from_array([
+            aabb_min_xyz[b + 2u64],
+            aabb_min_xyz[b + 5u64],
+            aabb_min_xyz[b + 8u64],
+            aabb_min_xyz[b + 11u64],
+        ])
+        let mxx = std.simd.f32x4.from_array([
+            aabb_max_xyz[b],
+            aabb_max_xyz[b + 3u64],
+            aabb_max_xyz[b + 6u64],
+            aabb_max_xyz[b + 9u64],
+        ])
+        let mxy = std.simd.f32x4.from_array([
+            aabb_max_xyz[b + 1u64],
+            aabb_max_xyz[b + 4u64],
+            aabb_max_xyz[b + 7u64],
+            aabb_max_xyz[b + 10u64],
+        ])
+        let mxz = std.simd.f32x4.from_array([
+            aabb_max_xyz[b + 2u64],
+            aabb_max_xyz[b + 5u64],
+            aabb_max_xyz[b + 8u64],
+            aabb_max_xyz[b + 11u64],
+        ])
+
+        let (lox, hix) = gm_simd_slab_axis4(std.simd.f32x4.sub(mnx, oxv), std.simd.f32x4.sub(mxx, oxv), ixv)
+        let (loy, hiy) = gm_simd_slab_axis4(std.simd.f32x4.sub(mny, oyv), std.simd.f32x4.sub(mxy, oyv), iyv)
+        let (loz, hiz) = gm_simd_slab_axis4(std.simd.f32x4.sub(mnz, ozv), std.simd.f32x4.sub(mxz, ozv), izv)
+
+        let t_near = std.simd.f32x4.max(std.simd.f32x4.max(lox, loy), loz)
+        let t_far = std.simd.f32x4.min(std.simd.f32x4.min(hix, hiy), hiz)
+        let hit_v = std.simd.f32x4.select(t_near >= zero, t_near, t_far)
+        let valid = (t_near <= t_far)
+            & (t_far >= zero)
+            & (t_near <= max_tv)
+            & (hit_v <= max_tv)
+        let res = std.simd.f32x4.select(valid, hit_v, miss)
+        std.simd.f32x4.store_slice(res, mut out_hit_t, i)
+        hits += std.u32.popcount(std.simd.boolx4.bitmask(valid))
+        i += 4u64
+    }
+
+    while i < n {
+        let b = i * 3u64
+        let hit = gm_simd_ray_aabb_one(
+            ox, oy, oz,
+            ix, iy, iz,
+            max_t,
+            aabb_min_xyz[b], aabb_min_xyz[b + 1u64], aabb_min_xyz[b + 2u64],
+            aabb_max_xyz[b], aabb_max_xyz[b + 1u64], aabb_max_xyz[b + 2u64],
+        )
+        out_hit_t[i] = hit
+        if hit >= 0.0f32 {
+            hits += 1u32
+        }
+        i += 1u64
+    }
+    hits.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. Ray/sphere intersection batch
+//
+// spheres_xyzw stores {cx, cy, cz, r} per sphere. Solves the quadratic
+// a*t^2 + 2*b*t + c = 0 with half-b (b = oc . dir) and picks the nearest
+// strictly positive root, rejecting anything behind the origin or beyond
+// max_t. Misses write -1.0f32.
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn gm_simd_ray_sphere_one(
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    a: f32,
+    max_t: f32,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    r: f32,
+) -> f32 {
+    if !(a > 0.0f32) {
+        return -1.0f32
+    }
+    let ocx = ox - cx
+    let ocy = oy - cy
+    let ocz = oz - cz
+    let b = ocx * dx + ocy * dy + ocz * dz
+    let c = ocx * ocx + ocy * ocy + ocz * ocz - r * r
+    let disc = b * b - a * c
+    if !(disc >= 0.0f32) {
+        return -1.0f32
+    }
+    let sq = std.f32.sqrt(disc)
+    let t0 = (-b - sq) / a
+    let t1 = (-b + sq) / a
+    let hit_t = if t0 > 0.0f32 { t0 } else { t1 }
+    if hit_t > 0.0f32 && hit_t <= max_t {
+        return hit_t
+    }
+    -1.0f32
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_ray_sphere_batch_f32x4(
+    origin_3: [f32],
+    dir_3: [f32],
+    max_t: f32,
+    spheres_xyzw: [f32],
+    count: u32,
+    mut out_hit_t: [f32],
+) -> i32 {
+    if origin_3.len() < 3u64 || dir_3.len() < 3u64 {
+        return -1i32
+    }
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    let need_xyzw = n * 4u64
+    if spheres_xyzw.len() < need_xyzw || out_hit_t.len() < n {
+        return -1i32
+    }
+    if count == 0u32 {
+        return 0i32
+    }
+
+    let ox = origin_3[0u64]
+    let oy = origin_3[1u64]
+    let oz = origin_3[2u64]
+    let dx = dir_3[0u64]
+    let dy = dir_3[1u64]
+    let dz = dir_3[2u64]
+    let a_s = dx * dx + dy * dy + dz * dz
+
+    let oxv = std.simd.f32x4.splat(ox)
+    let oyv = std.simd.f32x4.splat(oy)
+    let ozv = std.simd.f32x4.splat(oz)
+    let dxv = std.simd.f32x4.splat(dx)
+    let dyv = std.simd.f32x4.splat(dy)
+    let dzv = std.simd.f32x4.splat(dz)
+    let av = std.simd.f32x4.splat(a_s)
+    let a_pos = av > std.simd.f32x4.splat(0.0f32)
+    let safe_a = std.simd.f32x4.select(a_pos, av, std.simd.f32x4.splat(1.0f32))
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let max_tv = std.simd.f32x4.splat(max_t)
+    let miss = std.simd.f32x4.splat(-1.0f32)
+
+    let hits: u32 = 0u32
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let base = i * 4u64
+        let s0 = std.simd.f32x4.load_slice(spheres_xyzw, base)
+        let s1 = std.simd.f32x4.load_slice(spheres_xyzw, base + 4u64)
+        let s2 = std.simd.f32x4.load_slice(spheres_xyzw, base + 8u64)
+        let s3 = std.simd.f32x4.load_slice(spheres_xyzw, base + 12u64)
+        let (cx, cy, cz, r) = gm_simd_transpose_f32x4(s0, s1, s2, s3)
+
+        let ocx = std.simd.f32x4.sub(oxv, cx)
+        let ocy = std.simd.f32x4.sub(oyv, cy)
+        let ocz = std.simd.f32x4.sub(ozv, cz)
+        let b_v = std.simd.f32x4.add(
+            std.simd.f32x4.add(std.simd.f32x4.mul(ocx, dxv), std.simd.f32x4.mul(ocy, dyv)),
+            std.simd.f32x4.mul(ocz, dzv),
+        )
+        let oc_sq = std.simd.f32x4.add(
+            std.simd.f32x4.add(std.simd.f32x4.mul(ocx, ocx), std.simd.f32x4.mul(ocy, ocy)),
+            std.simd.f32x4.mul(ocz, ocz),
+        )
+        let c_v = std.simd.f32x4.sub(oc_sq, std.simd.f32x4.mul(r, r))
+        let disc = std.simd.f32x4.sub(std.simd.f32x4.mul(b_v, b_v), std.simd.f32x4.mul(av, c_v))
+        let disc_ok = disc >= zero
+        let safe_disc = std.simd.f32x4.select(disc_ok, disc, zero)
+        let sq = std.simd.f32x4.sqrt(safe_disc)
+        let neg_b = std.simd.f32x4.neg(b_v)
+        let t0 = std.simd.f32x4.div(std.simd.f32x4.sub(neg_b, sq), safe_a)
+        let t1 = std.simd.f32x4.div(std.simd.f32x4.add(neg_b, sq), safe_a)
+        let hit_v = std.simd.f32x4.select(t0 > zero, t0, t1)
+        let valid = disc_ok & a_pos & (hit_v > zero) & (hit_v <= max_tv)
+        let res = std.simd.f32x4.select(valid, hit_v, miss)
+        std.simd.f32x4.store_slice(res, mut out_hit_t, i)
+        hits += std.u32.popcount(std.simd.boolx4.bitmask(valid))
+        i += 4u64
+    }
+
+    while i < n {
+        let base = i * 4u64
+        let hit = gm_simd_ray_sphere_one(
+            ox, oy, oz,
+            dx, dy, dz,
+            a_s,
+            max_t,
+            spheres_xyzw[base],
+            spheres_xyzw[base + 1u64],
+            spheres_xyzw[base + 2u64],
+            spheres_xyzw[base + 3u64],
+        )
+        out_hit_t[i] = hit
+        if hit >= 0.0f32 {
+            hits += 1u32
+        }
+        i += 1u64
+    }
+    hits.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. 4-bone linear-blend vertex skinning
+//
+// bone_mats holds 16 f32 per 4x4 matrix in row-major order with the row-vector
+// convention used by inFAMOUS bone palettes (row 3 = translation):
+//   p' = p.x * row0 + p.y * row1 + p.z * row2 + row3
+// bone_idx4 holds 4 u8 bone indices and bone_w4 holds 4 f32 weights per
+// vertex. All bone indices are bounds-checked against bone_count before any
+// output is written; an invalid index returns -1i32.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_skin_4bone_batch(
+    pos_xyz: [f32],
+    bone_idx4: [u8],
+    bone_w4: [f32],
+    bone_mats: [f32],
+    bone_count: u32,
+    vtx_count: u32,
+    mut out_xyz: [f32],
+) -> i32 {
+    if vtx_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let nv = vtx_count.to_u64()
+    let nb = bone_count.to_u64()
+    let need_xyz = nv * 3u64
+    let need_w = nv * 4u64
+    if pos_xyz.len() < need_xyz
+        || bone_idx4.len() < need_w
+        || bone_w4.len() < need_w
+        || out_xyz.len() < need_xyz
+    {
+        return -1i32
+    }
+    if bone_mats.len() < nb * 16u64 {
+        return -1i32
+    }
+    if vtx_count == 0u32 {
+        return 0i32
+    }
+    if bone_count == 0u32 {
+        return -1i32
+    }
+
+    let k: u64 = 0u64
+    while k < need_w {
+        if bone_idx4[k].to_u64() >= nb {
+            return -1i32
+        }
+        k += 1u64
+    }
+
+    let v: u64 = 0u64
+    while v < nv {
+        let po = v * 3u64
+        let wo = v * 4u64
+        let px = std.simd.f32x4.splat(pos_xyz[po])
+        let py = std.simd.f32x4.splat(pos_xyz[po + 1u64])
+        let pz = std.simd.f32x4.splat(pos_xyz[po + 2u64])
+        let acc = std.simd.f32x4.splat(0.0f32)
+        let j: u64 = 0u64
+        while j < 4u64 {
+            let bi = bone_idx4[wo + j].to_u64()
+            let mbase = bi * 16u64
+            let r0 = std.simd.f32x4.load_slice(bone_mats, mbase)
+            let r1 = std.simd.f32x4.load_slice(bone_mats, mbase + 4u64)
+            let r2 = std.simd.f32x4.load_slice(bone_mats, mbase + 8u64)
+            let r3 = std.simd.f32x4.load_slice(bone_mats, mbase + 12u64)
+            let xform = std.simd.f32x4.fma(
+                pz,
+                r2,
+                std.simd.f32x4.fma(
+                    py,
+                    r1,
+                    std.simd.f32x4.fma(px, r0, r3),
+                ),
+            )
+            let w = std.simd.f32x4.splat(bone_w4[wo + j])
+            acc = std.simd.f32x4.fma(xform, w, acc)
+            j += 1u64
+        }
+        let out = std.simd.f32x4.to_array(acc)
+        out_xyz[po] = out[0]
+        out_xyz[po + 1u64] = out[1]
+        out_xyz[po + 2u64] = out[2]
+        v += 1u64
+    }
+    vtx_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 4. Uniform Catmull-Rom cubic spline batch evaluation
+//
+// Each control point is an xyzw vector (first 4 floats of its slice). For
+// each t in ts, writes the interpolated xyzw vector to out_4[i * 4 .. i * 4 + 4].
+// Exact endpoints are returned verbatim: t = 0 -> p1 and t = 1 -> p2.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_catmull_rom_batch_f32x4(
+    p0_4: [f32],
+    p1_4: [f32],
+    p2_4: [f32],
+    p3_4: [f32],
+    ts: [f32],
+    count: u32,
+    mut out_4: [f32],
+) -> i32 {
+    if p0_4.len() < 4u64 || p1_4.len() < 4u64 || p2_4.len() < 4u64 || p3_4.len() < 4u64 {
+        return -1i32
+    }
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if ts.len() < n || out_4.len() < n * 4u64 {
+        return -1i32
+    }
+    if count == 0u32 {
+        return 0i32
+    }
+
+    let p0 = std.simd.f32x4.load_slice(p0_4, 0u64)
+    let p1 = std.simd.f32x4.load_slice(p1_4, 0u64)
+    let p2 = std.simd.f32x4.load_slice(p2_4, 0u64)
+    let p3 = std.simd.f32x4.load_slice(p3_4, 0u64)
+
+    let two = std.simd.f32x4.splat(2.0f32)
+    let three = std.simd.f32x4.splat(3.0f32)
+    let four = std.simd.f32x4.splat(4.0f32)
+    let five = std.simd.f32x4.splat(5.0f32)
+    let half = std.simd.f32x4.splat(0.5f32)
+
+    // q(t) = 0.5 * (a + b*t + c*t^2 + d*t^3)
+    let a = std.simd.f32x4.add(p1, p1)
+    let b = std.simd.f32x4.sub(p2, p0)
+    let c = std.simd.f32x4.sub(
+        std.simd.f32x4.add(
+            std.simd.f32x4.sub(std.simd.f32x4.mul(p0, two), std.simd.f32x4.mul(p1, five)),
+            std.simd.f32x4.mul(p2, four),
+        ),
+        p3,
+    )
+    let d = std.simd.f32x4.sub(
+        std.simd.f32x4.add(std.simd.f32x4.sub(p3, p0), std.simd.f32x4.mul(p1, three)),
+        std.simd.f32x4.mul(p2, three),
+    )
+
+    let i: u64 = 0u64
+    while i < n {
+        let t = ts[i]
+        let off = i * 4u64
+        if t == 0.0f32 {
+            std.simd.f32x4.store_slice(p1, mut out_4, off)
+        } else if t == 1.0f32 {
+            std.simd.f32x4.store_slice(p2, mut out_4, off)
+        } else {
+            let tv = std.simd.f32x4.splat(t)
+            let poly = std.simd.f32x4.fma(
+                std.simd.f32x4.fma(
+                    std.simd.f32x4.fma(d, tv, c),
+                    tv,
+                    b,
+                ),
+                tv,
+                a,
+            )
+            let res = std.simd.f32x4.mul(poly, half)
+            std.simd.f32x4.store_slice(res, mut out_4, off)
+        }
+        i += 1u64
+    }
+    count.to_i32()
+}

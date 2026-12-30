@@ -1,0 +1,696 @@
+namespace infamous_game
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// game_math_simd_fast.blood
+//
+// Every test title contains "game_math" so
+//   blood test infamous_game -k game_math
+// runs the complete suite.
+//
+// Every private helper in this file is prefixed with gm_simd_t_.
+// ============================================================================
+
+@overflow(wrap)
+priv fn gm_simd_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+@overflow(wrap)
+priv fn gm_simd_t_mat_set_row(
+    mut m: [f32],
+    bone: u64,
+    row: u64,
+    c0: f32,
+    c1: f32,
+    c2: f32,
+    c3: f32,
+) {
+    let base = bone * 16u64 + row * 4u64
+    m[base] = c0
+    m[base + 1u64] = c1
+    m[base + 2u64] = c2
+    m[base + 3u64] = c3
+}
+
+@overflow(wrap)
+priv fn gm_simd_t_mat_identity(mut m: [f32], bone: u64) {
+    gm_simd_t_mat_set_row(mut m, bone, 0u64, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    gm_simd_t_mat_set_row(mut m, bone, 1u64, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    gm_simd_t_mat_set_row(mut m, bone, 2u64, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    gm_simd_t_mat_set_row(mut m, bone, 3u64, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+}
+
+@overflow(wrap)
+priv fn gm_simd_t_mat_translation(mut m: [f32], bone: u64, tx: f32, ty: f32, tz: f32) {
+    gm_simd_t_mat_identity(mut m, bone)
+    gm_simd_t_mat_set_row(mut m, bone, 3u64, tx, ty, tz, 1.0f32)
+}
+
+@overflow(wrap)
+priv fn gm_simd_t_mat_scale(mut m: [f32], bone: u64, s: f32) {
+    gm_simd_t_mat_set_row(mut m, bone, 0u64, s, 0.0f32, 0.0f32, 0.0f32)
+    gm_simd_t_mat_set_row(mut m, bone, 1u64, 0.0f32, s, 0.0f32, 0.0f32)
+    gm_simd_t_mat_set_row(mut m, bone, 2u64, 0.0f32, 0.0f32, s, 0.0f32)
+    gm_simd_t_mat_set_row(mut m, bone, 3u64, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+}
+
+@overflow(wrap)
+priv fn gm_simd_t_catmull_ref(
+    p0: [f32],
+    p1: [f32],
+    p2: [f32],
+    p3: [f32],
+    lane: u64,
+    t: f32,
+) -> f32 {
+    let a = p0[lane]
+    let b = p1[lane]
+    let c = p2[lane]
+    let d = p3[lane]
+    let t2 = t * t
+    let t3 = t2 * t
+    0.5f32 * (2.0f32 * b + (c - a) * t + (2.0f32 * a - 5.0f32 * b + 4.0f32 * c - d) * t2
+        + (3.0f32 * b - a - 3.0f32 * c + d) * t3)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn gm_simd_t_zero_aabb(
+    origin_3: [f32],
+    inv_dir_3: [f32],
+    max_t: f32,
+    aabb_min_xyz: [f32],
+    aabb_max_xyz: [f32],
+    count: u32,
+    mut out_hit_t: [f32],
+) -> i32 {
+    native_game_ray_aabb_batch_f32x4(
+        origin_3,
+        inv_dir_3,
+        max_t,
+        aabb_min_xyz,
+        aabb_max_xyz,
+        count,
+        mut out_hit_t,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn gm_simd_t_zero_sphere(
+    origin_3: [f32],
+    dir_3: [f32],
+    max_t: f32,
+    spheres_xyzw: [f32],
+    count: u32,
+    mut out_hit_t: [f32],
+) -> i32 {
+    native_game_ray_sphere_batch_f32x4(
+        origin_3,
+        dir_3,
+        max_t,
+        spheres_xyzw,
+        count,
+        mut out_hit_t,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn gm_simd_t_zero_skin(
+    pos_xyz: [f32],
+    bone_idx4: [u8],
+    bone_w4: [f32],
+    bone_mats: [f32],
+    bone_count: u32,
+    vtx_count: u32,
+    mut out_xyz: [f32],
+) -> i32 {
+    native_game_skin_4bone_batch(
+        pos_xyz,
+        bone_idx4,
+        bone_w4,
+        bone_mats,
+        bone_count,
+        vtx_count,
+        mut out_xyz,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn gm_simd_t_zero_catmull(
+    p0_4: [f32],
+    p1_4: [f32],
+    p2_4: [f32],
+    p3_4: [f32],
+    ts: [f32],
+    count: u32,
+    mut out_4: [f32],
+) -> i32 {
+    native_game_catmull_rom_batch_f32x4(
+        p0_4,
+        p1_4,
+        p2_4,
+        p3_4,
+        ts,
+        count,
+        mut out_4,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// 1. Ray/AABB slab intersection
+// ----------------------------------------------------------------------------
+
+test "game_math_simd_fast ray_aabb batch hits misses behind origin and max_t" {
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let inv: [f32; 3] = [1.0f32, inf, inf]
+
+    // 7 boxes: 4-wide SIMD chunk + 3-box scalar tail.
+    //  0: [2,-1,-1]..[4,1,1]   hit t=2
+    //  1: [-4,-1,-1]..[-2,1,1] behind origin -> miss
+    //  2: [10,-1,-1]..[12,1,1] hit t=10 > max_t=5 -> miss
+    //  3: [1,0,0]..[3,1,1]     origin on y/z slab planes (NaN guard) -> t=1
+    //  4: [3,1,0]..[5,2,1]     parallel ray outside y slab -> miss
+    //  5: [-1,-1,-1]..[1,1,1]  origin inside -> exit t=1
+    //  6: [2,-2,-2]..[4,2,2]   hit t=2
+    let mins: [f32; 21] = [
+        2.0f32, -1.0f32, -1.0f32,
+        -4.0f32, -1.0f32, -1.0f32,
+        10.0f32, -1.0f32, -1.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        3.0f32, 1.0f32, 0.0f32,
+        -1.0f32, -1.0f32, -1.0f32,
+        2.0f32, -2.0f32, -2.0f32,
+    ]
+    let maxs: [f32; 21] = [
+        4.0f32, 1.0f32, 1.0f32,
+        -2.0f32, 1.0f32, 1.0f32,
+        12.0f32, 1.0f32, 1.0f32,
+        3.0f32, 1.0f32, 1.0f32,
+        5.0f32, 2.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        4.0f32, 2.0f32, 2.0f32,
+    ]
+    let out: [f32; 7] = [123.0f32; 7]
+    let hits = native_game_ray_aabb_batch_f32x4(
+        origin,
+        inv,
+        5.0f32,
+        mins,
+        maxs,
+        7u32,
+        mut out,
+    )
+    assert hits == 4i32
+    assert out[0] == 2.0f32
+    assert out[1] == -1.0f32
+    assert out[2] == -1.0f32
+    assert out[3] == 1.0f32
+    assert out[4] == -1.0f32
+    assert out[5] == 1.0f32
+    assert out[6] == 2.0f32
+
+    // Exactly one SIMD chunk (4 boxes, no tail).
+    let out4: [f32; 4] = [123.0f32; 4]
+    let hits4 = native_game_ray_aabb_batch_f32x4(
+        origin,
+        inv,
+        5.0f32,
+        mins,
+        maxs,
+        4u32,
+        mut out4,
+    )
+    assert hits4 == 2i32
+    assert out4[0] == 2.0f32
+    assert out4[1] == -1.0f32
+    assert out4[2] == -1.0f32
+    assert out4[3] == 1.0f32
+
+    // max_t boundary: hit at t == max_t counts, just below does not.
+    let edge_min: [f32; 3] = [5.0f32, -1.0f32, -1.0f32]
+    let edge_max: [f32; 3] = [6.0f32, 1.0f32, 1.0f32]
+    let edge_out: [f32; 1] = [123.0f32]
+    assert native_game_ray_aabb_batch_f32x4(
+        origin,
+        inv,
+        5.0f32,
+        edge_min,
+        edge_max,
+        1u32,
+        mut edge_out,
+    ) == 1i32
+    assert edge_out[0] == 5.0f32
+    let edge_out2: [f32; 1] = [123.0f32]
+    assert native_game_ray_aabb_batch_f32x4(
+        origin,
+        inv,
+        4.999f32,
+        edge_min,
+        edge_max,
+        1u32,
+        mut edge_out2,
+    ) == 0i32
+    assert edge_out2[0] == -1.0f32
+
+    // Diagonal ray (1,1,0): box 0 spans the line at t=1, box 1 does not.
+    let diag_inv: [f32; 3] = [1.0f32, 1.0f32, inf]
+    let diag_min: [f32; 6] = [
+        1.0f32, 1.0f32, -1.0f32,
+        1.0f32, 0.0f32, -1.0f32,
+    ]
+    let diag_max: [f32; 6] = [
+        2.0f32, 2.0f32, 1.0f32,
+        2.0f32, 0.5f32, 1.0f32,
+    ]
+    let diag_out: [f32; 2] = [123.0f32; 2]
+    let diag_hits = native_game_ray_aabb_batch_f32x4(
+        origin,
+        diag_inv,
+        10.0f32,
+        diag_min,
+        diag_max,
+        2u32,
+        mut diag_out,
+    )
+    assert diag_hits == 1i32
+    assert gm_simd_t_approx(diag_out[0], 1.0f32, 1.0e-5f32)
+    assert diag_out[1] == -1.0f32
+
+    // Zero reciprocal on parallel axes behaves like an unbounded slab only
+    // when the origin already lies inside it. 4-box SIMD chunk + 1-box tail.
+    let zero_inv: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let z_min: [f32; 15] = [
+        2.0f32, -1.0f32, -1.0f32,
+        2.0f32, 1.0f32, 0.0f32,
+        3.0f32, -1.0f32, -1.0f32,
+        6.0f32, -1.0f32, -1.0f32,
+        -1.0f32, -1.0f32, -1.0f32,
+    ]
+    let z_max: [f32; 15] = [
+        4.0f32, 1.0f32, 1.0f32,
+        4.0f32, 2.0f32, 1.0f32,
+        5.0f32, 1.0f32, 1.0f32,
+        8.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+    ]
+    let z_out: [f32; 5] = [123.0f32; 5]
+    let z_hits = native_game_ray_aabb_batch_f32x4(
+        origin,
+        zero_inv,
+        10.0f32,
+        z_min,
+        z_max,
+        5u32,
+        mut z_out,
+    )
+    assert z_hits == 4i32
+    assert z_out[0] == 2.0f32
+    assert z_out[1] == -1.0f32
+    assert z_out[2] == 3.0f32
+    assert z_out[3] == 6.0f32
+    assert z_out[4] == 1.0f32
+}
+
+test "game_math_simd_fast ray_aabb rejects OOB and handles zero count" {
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let inv: [f32; 3] = [1.0f32, inf, inf]
+    let mins: [f32; 3] = [1.0f32, -1.0f32, -1.0f32]
+    let maxs: [f32; 3] = [2.0f32, 1.0f32, 1.0f32]
+    let out: [f32; 1] = [0.0f32]
+
+    let short2: [f32; 2] = [0.0f32, 0.0f32]
+    let short_min: [f32; 2] = [1.0f32, -1.0f32]
+    assert native_game_ray_aabb_batch_f32x4(short2, inv, 5.0f32, mins, maxs, 1u32, mut out) == -1i32
+    assert native_game_ray_aabb_batch_f32x4(origin, short2, 5.0f32, mins, maxs, 1u32, mut out) == -1i32
+    assert native_game_ray_aabb_batch_f32x4(origin, inv, 5.0f32, short_min, maxs, 1u32, mut out) == -1i32
+    assert native_game_ray_aabb_batch_f32x4(origin, inv, 5.0f32, mins, short_min, 1u32, mut out) == -1i32
+    let two_mins: [f32; 6] = [
+        1.0f32, -1.0f32, -1.0f32,
+        1.0f32, -1.0f32, -1.0f32,
+    ]
+    let two_maxs: [f32; 6] = [
+        2.0f32, 1.0f32, 1.0f32,
+        2.0f32, 1.0f32, 1.0f32,
+    ]
+    assert native_game_ray_aabb_batch_f32x4(origin, inv, 5.0f32, two_mins, two_maxs, 2u32, mut out) == -1i32
+    assert native_game_ray_aabb_batch_f32x4(origin, inv, 5.0f32, mins, maxs, 0xFFFFFFFFu32, mut out) == -1i32
+
+    // Zero count succeeds without touching the output slice.
+    let zero_out: [f32; 1] = [7.0f32]
+    assert native_game_ray_aabb_batch_f32x4(origin, inv, 5.0f32, mins, maxs, 0u32, mut zero_out) == 0i32
+    assert zero_out[0] == 7.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Ray/sphere intersection
+// ----------------------------------------------------------------------------
+
+test "game_math_simd_fast ray_sphere batch hits misses behind origin and max_t" {
+    let origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let dir: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+
+    // 7 spheres: 4-wide SIMD chunk + 3-sphere scalar tail.
+    //  0: (5,0,0,r=1)  -> t=4
+    //  1: (-5,0,0,r=1) -> behind origin -> miss
+    //  2: (3,2,0,r=1)  -> miss (ray passes 2 away from center)
+    //  3: (2,0,0,r=1)  -> t=1
+    //  4: (1,0,0,r=2)  -> origin inside -> exit t=3
+    //  5: (10,0,0,r=1) -> t=9 > max_t=6 -> miss
+    //  6: (7,0,0,r=1)  -> t=6 == max_t -> hit
+    let spheres: [f32; 28] = [
+        5.0f32, 0.0f32, 0.0f32, 1.0f32,
+        -5.0f32, 0.0f32, 0.0f32, 1.0f32,
+        3.0f32, 2.0f32, 0.0f32, 1.0f32,
+        2.0f32, 0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 0.0f32, 0.0f32, 2.0f32,
+        10.0f32, 0.0f32, 0.0f32, 1.0f32,
+        7.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let out: [f32; 7] = [123.0f32; 7]
+    let hits = native_game_ray_sphere_batch_f32x4(
+        origin,
+        dir,
+        6.0f32,
+        spheres,
+        7u32,
+        mut out,
+    )
+    assert hits == 4i32
+    assert out[0] == 4.0f32
+    assert out[1] == -1.0f32
+    assert out[2] == -1.0f32
+    assert out[3] == 1.0f32
+    assert out[4] == 3.0f32
+    assert out[5] == -1.0f32
+    assert out[6] == 6.0f32
+
+    // Exactly one SIMD chunk (4 spheres, no tail).
+    let out4: [f32; 4] = [123.0f32; 4]
+    let hits4 = native_game_ray_sphere_batch_f32x4(
+        origin,
+        dir,
+        6.0f32,
+        spheres,
+        4u32,
+        mut out4,
+    )
+    assert hits4 == 2i32
+    assert out4[0] == 4.0f32
+    assert out4[1] == -1.0f32
+    assert out4[2] == -1.0f32
+    assert out4[3] == 1.0f32
+
+    // Non-unit direction (2,0,0): ray reaches x=4 at t=2, entry at t=1.5.
+    let dir2: [f32; 3] = [2.0f32, 0.0f32, 0.0f32]
+    let one: [f32; 4] = [4.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let one_out: [f32; 1] = [123.0f32]
+    assert native_game_ray_sphere_batch_f32x4(origin, dir2, 10.0f32, one, 1u32, mut one_out) == 1i32
+    assert gm_simd_t_approx(one_out[0], 1.5f32, 1.0e-5f32)
+
+    // Tangent sphere: discriminant is zero, hit at t=5.
+    let tangent: [f32; 4] = [5.0f32, 1.0f32, 0.0f32, 1.0f32]
+    let tangent_out: [f32; 1] = [123.0f32]
+    assert native_game_ray_sphere_batch_f32x4(origin, dir, 10.0f32, tangent, 1u32, mut tangent_out) == 1i32
+    assert gm_simd_t_approx(tangent_out[0], 5.0f32, 1.0e-5f32)
+
+    // max_t boundary just below the hit distance misses.
+    let edge: [f32; 4] = [7.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let edge_out: [f32; 1] = [123.0f32]
+    assert native_game_ray_sphere_batch_f32x4(origin, dir, 5.999f32, edge, 1u32, mut edge_out) == 0i32
+    assert edge_out[0] == -1.0f32
+
+    // Zero direction always misses, even when the origin is inside.
+    let zero_dir: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let around: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let zero_out: [f32; 1] = [123.0f32]
+    assert native_game_ray_sphere_batch_f32x4(origin, zero_dir, 10.0f32, around, 1u32, mut zero_out) == 0i32
+    assert zero_out[0] == -1.0f32
+}
+
+test "game_math_simd_fast ray_sphere rejects OOB and handles zero count" {
+    let origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let dir: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let spheres: [f32; 4] = [5.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let out: [f32; 1] = [0.0f32]
+
+    let short2: [f32; 2] = [0.0f32, 0.0f32]
+    let short_sphere: [f32; 3] = [5.0f32, 0.0f32, 0.0f32]
+    assert native_game_ray_sphere_batch_f32x4(short2, dir, 10.0f32, spheres, 1u32, mut out) == -1i32
+    assert native_game_ray_sphere_batch_f32x4(origin, short2, 10.0f32, spheres, 1u32, mut out) == -1i32
+    assert native_game_ray_sphere_batch_f32x4(origin, dir, 10.0f32, short_sphere, 1u32, mut out) == -1i32
+    let two_spheres: [f32; 8] = [
+        5.0f32, 0.0f32, 0.0f32, 1.0f32,
+        8.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    assert native_game_ray_sphere_batch_f32x4(origin, dir, 10.0f32, two_spheres, 2u32, mut out) == -1i32
+    assert native_game_ray_sphere_batch_f32x4(origin, dir, 10.0f32, spheres, 0xFFFFFFFFu32, mut out) == -1i32
+
+    let zero_out: [f32; 1] = [7.0f32]
+    assert native_game_ray_sphere_batch_f32x4(origin, dir, 10.0f32, spheres, 0u32, mut zero_out) == 0i32
+    assert zero_out[0] == 7.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 3. 4-bone linear-blend skinning
+// ----------------------------------------------------------------------------
+
+test "game_math_simd_fast skin_4bone identity translation and blended weights" {
+    let mats: [f32; 64] = [0.0f32; 64]
+    gm_simd_t_mat_identity(mut mats, 0u64)
+    gm_simd_t_mat_translation(mut mats, 1u64, 10.0f32, 0.0f32, 0.0f32)
+    gm_simd_t_mat_scale(mut mats, 2u64, 2.0f32)
+    gm_simd_t_mat_translation(mut mats, 3u64, 0.0f32, 20.0f32, 0.0f32)
+
+    let pos: [f32; 15] = [
+        1.0f32, 2.0f32, 3.0f32,
+        1.0f32, 2.0f32, 3.0f32,
+        2.0f32, 3.0f32, 4.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        2.0f32, 0.0f32, -1.0f32,
+    ]
+    let idx: [u8; 20] = [
+        0u8, 0u8, 0u8, 0u8,
+        1u8, 1u8, 1u8, 1u8,
+        0u8, 1u8, 2u8, 3u8,
+        0u8, 1u8, 2u8, 3u8,
+        3u8, 2u8, 1u8, 0u8,
+    ]
+    let wts: [f32; 20] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.5f32, 0.25f32, 0.25f32, 0.0f32,
+        0.25f32, 0.25f32, 0.25f32, 0.25f32,
+        0.1f32, 0.2f32, 0.3f32, 0.4f32,
+    ]
+    let out: [f32; 15] = [123.0f32; 15]
+    let n = native_game_skin_4bone_batch(pos, idx, wts, mats, 4u32, 5u32, mut out)
+    assert n == 5i32
+
+    // v0: identity bone.
+    assert out[0] == 1.0f32 && out[1] == 2.0f32 && out[2] == 3.0f32
+    // v1: bone 1 translates by (10,0,0).
+    assert out[3] == 11.0f32 && out[4] == 2.0f32 && out[5] == 3.0f32
+    // v2: 0.5*(2,3,4) + 0.25*(12,3,4) + 0.25*(4,6,8) = (5, 3.75, 5).
+    assert gm_simd_t_approx(out[6], 5.0f32, 1.0e-5f32)
+    assert gm_simd_t_approx(out[7], 3.75f32, 1.0e-5f32)
+    assert gm_simd_t_approx(out[8], 5.0f32, 1.0e-5f32)
+    // v3: equal blend of all four bones on (1,1,1) -> (3.75, 6.25, 1.25).
+    assert gm_simd_t_approx(out[9], 3.75f32, 1.0e-5f32)
+    assert gm_simd_t_approx(out[10], 6.25f32, 1.0e-5f32)
+    assert gm_simd_t_approx(out[11], 1.25f32, 1.0e-5f32)
+    // v4: indices [3,2,1,0] with weights [0.1,0.2,0.3,0.4] on (2,0,-1):
+    // 0.1*T3 + 0.2*T2 + 0.3*T1 + 0.4*T0 = (5.4, 2.0, -1.2).
+    assert gm_simd_t_approx(out[12], 5.4f32, 1.0e-5f32)
+    assert gm_simd_t_approx(out[13], 2.0f32, 1.0e-5f32)
+    assert gm_simd_t_approx(out[14], -1.2f32, 1.0e-5f32)
+
+    // General row-major row-vector matrix (row 3 holds translation):
+    // rows [0,1,0,0], [-1,0,0,0], [0,0,1,0], [5,6,7,1] maps (1,2,3) -> (3,7,10).
+    let rot: [f32; 16] = [0.0f32; 16]
+    gm_simd_t_mat_set_row(mut rot, 0u64, 0u64, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    gm_simd_t_mat_set_row(mut rot, 0u64, 1u64, -1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    gm_simd_t_mat_set_row(mut rot, 0u64, 2u64, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    gm_simd_t_mat_set_row(mut rot, 0u64, 3u64, 5.0f32, 6.0f32, 7.0f32, 1.0f32)
+    let p1: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let i1: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let w1: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let o1: [f32; 3] = [0.0f32; 3]
+    assert native_game_skin_4bone_batch(p1, i1, w1, rot, 1u32, 1u32, mut o1) == 1i32
+    assert gm_simd_t_approx(o1[0], 3.0f32, 1.0e-5f32)
+    assert gm_simd_t_approx(o1[1], 7.0f32, 1.0e-5f32)
+    assert gm_simd_t_approx(o1[2], 10.0f32, 1.0e-5f32)
+}
+
+test "game_math_simd_fast skin_4bone rejects OOB bone indices and slices" {
+    let mats: [f32; 64] = [0.0f32; 64]
+    gm_simd_t_mat_identity(mut mats, 0u64)
+    gm_simd_t_mat_identity(mut mats, 1u64)
+    gm_simd_t_mat_identity(mut mats, 2u64)
+    gm_simd_t_mat_identity(mut mats, 3u64)
+
+    let pos: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let w1: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+
+    // Index 4 is out of range for bone_count=4; output stays untouched.
+    let bad_idx: [u8; 4] = [0u8, 1u8, 4u8, 2u8]
+    let out: [f32; 3] = [9.0f32, 9.0f32, 9.0f32]
+    assert native_game_skin_4bone_batch(pos, bad_idx, w1, mats, 4u32, 1u32, mut out) == -1i32
+    assert out[0] == 9.0f32 && out[1] == 9.0f32 && out[2] == 9.0f32
+
+    let max_idx: [u8; 4] = [255u8, 0u8, 0u8, 0u8]
+    assert native_game_skin_4bone_batch(pos, max_idx, w1, mats, 4u32, 1u32, mut out) == -1i32
+
+    // Zero bones cannot skin a non-zero vertex count.
+    let ok_idx: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    assert native_game_skin_4bone_batch(pos, ok_idx, w1, mats, 0u32, 1u32, mut out) == -1i32
+
+    // Short input slices are rejected.
+    let short_pos: [f32; 2] = [1.0f32, 2.0f32]
+    let short_idx: [u8; 3] = [0u8, 0u8, 0u8]
+    let short_w: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let short_mats: [f32; 15] = [0.0f32; 15]
+    assert native_game_skin_4bone_batch(short_pos, ok_idx, w1, mats, 4u32, 1u32, mut out) == -1i32
+    assert native_game_skin_4bone_batch(pos, short_idx, w1, mats, 4u32, 1u32, mut out) == -1i32
+    assert native_game_skin_4bone_batch(pos, ok_idx, short_w, mats, 4u32, 1u32, mut out) == -1i32
+    assert native_game_skin_4bone_batch(pos, ok_idx, w1, mats, 4u32, 1u32, mut short_pos) == -1i32
+    assert native_game_skin_4bone_batch(pos, ok_idx, w1, short_mats, 1u32, 1u32, mut out) == -1i32
+
+    // Zero vertices succeeds without touching output.
+    let zero_out: [f32; 3] = [7.0f32, 8.0f32, 9.0f32]
+    assert native_game_skin_4bone_batch(pos, ok_idx, w1, mats, 4u32, 0u32, mut zero_out) == 0i32
+    assert zero_out[0] == 7.0f32 && zero_out[1] == 8.0f32 && zero_out[2] == 9.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 4. Catmull-Rom cubic spline
+// ----------------------------------------------------------------------------
+
+test "game_math_simd_fast catmull_rom endpoints and intermediate values" {
+    let p0: [f32; 4] = [0.0f32, 1.0f32, 2.0f32, 3.0f32]
+    let p1: [f32; 4] = [1.0f32, 3.0f32, 5.0f32, 7.0f32]
+    let p2: [f32; 4] = [4.0f32, 8.0f32, 12.0f32, 16.0f32]
+    let p3: [f32; 4] = [10.0f32, 20.0f32, 30.0f32, 40.0f32]
+    let ts: [f32; 5] = [0.0f32, 1.0f32, 0.5f32, 0.25f32, 1.5f32]
+    let out: [f32; 20] = [123.0f32; 20]
+
+    let n = native_game_catmull_rom_batch_f32x4(p0, p1, p2, p3, ts, 5u32, mut out)
+    assert n == 5i32
+
+    // Exact endpoint interpolation: t=0 -> p1, t=1 -> p2.
+    assert out[0] == p1[0] && out[1] == p1[1] && out[2] == p1[2] && out[3] == p1[3]
+    assert out[4] == p2[0] && out[5] == p2[1] && out[6] == p2[2] && out[7] == p2[3]
+
+    let k: u64 = 2u64
+    while k < 5u64 {
+        let t = ts[k]
+        let base = k * 4u64
+        let lane: u64 = 0u64
+        while lane < 4u64 {
+            let want = gm_simd_t_catmull_ref(p0, p1, p2, p3, lane, t)
+            assert gm_simd_t_approx(out[base + lane], want, 1.0e-4f32)
+            lane += 1u64
+        }
+        k += 1u64
+    }
+
+    // Collinear evenly spaced points produce a straight line: 1 + t.
+    let l0: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let l1: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let l2: [f32; 4] = [2.0f32, 2.0f32, 2.0f32, 2.0f32]
+    let l3: [f32; 4] = [3.0f32, 3.0f32, 3.0f32, 3.0f32]
+    let mid_t: [f32; 1] = [0.5f32]
+    let mid_out: [f32; 4] = [0.0f32; 4]
+    assert native_game_catmull_rom_batch_f32x4(l0, l1, l2, l3, mid_t, 1u32, mut mid_out) == 1i32
+    let lane2: u64 = 0u64
+    while lane2 < 4u64 {
+        assert gm_simd_t_approx(mid_out[lane2], 1.5f32, 1.0e-5f32)
+        lane2 += 1u64
+    }
+
+    // Extra floats beyond the first 4 in each control point are ignored.
+    let long_p1: [f32; 6] = [1.0f32, 3.0f32, 5.0f32, 7.0f32, 999.0f32, -999.0f32]
+    let end_out: [f32; 4] = [0.0f32; 4]
+    assert native_game_catmull_rom_batch_f32x4(p0, long_p1, p2, p3, ts, 1u32, mut end_out) == 1i32
+    assert end_out[0] == p1[0] && end_out[1] == p1[1] && end_out[2] == p1[2] && end_out[3] == p1[3]
+}
+
+test "game_math_simd_fast catmull_rom rejects OOB and handles zero count" {
+    let p: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let short_p: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let ts: [f32; 2] = [0.0f32, 1.0f32]
+    let one_t: [f32; 1] = [0.5f32]
+    let out: [f32; 8] = [0.0f32; 8]
+
+    assert native_game_catmull_rom_batch_f32x4(short_p, p, p, p, ts, 2u32, mut out) == -1i32
+    assert native_game_catmull_rom_batch_f32x4(p, short_p, p, p, ts, 2u32, mut out) == -1i32
+    assert native_game_catmull_rom_batch_f32x4(p, p, short_p, p, ts, 2u32, mut out) == -1i32
+    assert native_game_catmull_rom_batch_f32x4(p, p, p, short_p, ts, 2u32, mut out) == -1i32
+    assert native_game_catmull_rom_batch_f32x4(p, p, p, p, one_t, 2u32, mut out) == -1i32
+    let short_out: [f32; 7] = [0.0f32; 7]
+    assert native_game_catmull_rom_batch_f32x4(p, p, p, p, ts, 2u32, mut short_out) == -1i32
+    assert native_game_catmull_rom_batch_f32x4(p, p, p, p, ts, 0xFFFFFFFFu32, mut out) == -1i32
+
+    let zero_out: [f32; 4] = [7.0f32, 8.0f32, 9.0f32, 10.0f32]
+    assert native_game_catmull_rom_batch_f32x4(p, p, p, p, ts, 0u32, mut zero_out) == 0i32
+    assert zero_out[0] == 7.0f32 && zero_out[1] == 8.0f32 && zero_out[2] == 9.0f32 && zero_out[3] == 10.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "game_math_simd_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let inf = std.f32.from_bits(0x7F800000u32)
+
+    // Ray/AABB.
+    let origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let inv: [f32; 3] = [1.0f32, inf, inf]
+    let bmin: [f32; 3] = [2.0f32, -1.0f32, -1.0f32]
+    let bmax: [f32; 3] = [4.0f32, 1.0f32, 1.0f32]
+    let aabb_out: [f32; 1] = [0.0f32]
+    assert gm_simd_t_zero_aabb(origin, inv, 5.0f32, bmin, bmax, 1u32, mut aabb_out) == 1i32
+    assert aabb_out[0] == 2.0f32
+
+    // Ray/sphere.
+    let dir: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let sphere: [f32; 4] = [5.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let sphere_out: [f32; 1] = [0.0f32]
+    assert gm_simd_t_zero_sphere(origin, dir, 10.0f32, sphere, 1u32, mut sphere_out) == 1i32
+    assert sphere_out[0] == 4.0f32
+
+    // 4-bone skinning.
+    let mats: [f32; 16] = [0.0f32; 16]
+    gm_simd_t_mat_translation(mut mats, 0u64, 5.0f32, 6.0f32, 7.0f32)
+    let pos: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let idx: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let wts: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let skin_out: [f32; 3] = [0.0f32; 3]
+    assert gm_simd_t_zero_skin(pos, idx, wts, mats, 1u32, 1u32, mut skin_out) == 1i32
+    assert skin_out[0] == 6.0f32 && skin_out[1] == 8.0f32 && skin_out[2] == 10.0f32
+
+    // Catmull-Rom.
+    let p0: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let p1: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let p2: [f32; 4] = [5.0f32, 6.0f32, 7.0f32, 8.0f32]
+    let p3: [f32; 4] = [9.0f32, 10.0f32, 11.0f32, 12.0f32]
+    let ts: [f32; 2] = [0.0f32, 1.0f32]
+    let spline_out: [f32; 8] = [0.0f32; 8]
+    assert gm_simd_t_zero_catmull(p0, p1, p2, p3, ts, 2u32, mut spline_out) == 2i32
+    assert spline_out[0] == 1.0f32 && spline_out[1] == 2.0f32 && spline_out[2] == 3.0f32 && spline_out[3] == 4.0f32
+    assert spline_out[4] == 5.0f32 && spline_out[5] == 6.0f32 && spline_out[6] == 7.0f32 && spline_out[7] == 8.0f32
+}

@@ -1,0 +1,240 @@
+namespace ps3_hle_fs
+
+// ============================================================================
+// Portable PS3 PSARC index parsing kernels
+//
+// 100% hardware-agnostic, zero-allocation Blood 0.0.28 kernels built only from
+// portable scalar integer operations. No architecture-, vendor- or ISA-specific
+// intrinsics are used.
+//
+// All multi-byte fields are big-endian, matching the PSARC on-disc layout:
+//
+//   Header (32 bytes):
+//     +0x00 magic[4]          "PSAR" (0x50534152)
+//     +0x04 version           u32 (e.g. 0x00010004 for v1.4)
+//     +0x08 compression[4]    "zlib" or "lzma"
+//     +0x0C toc_length        u32
+//     +0x10 toc_entry_size    u32 (>= 30)
+//     +0x14 toc_entries       u32
+//     +0x18 block_size        u32 (power of two, >= 1024)
+//     +0x1C archive_flags     u32
+//
+//   TOC entry (30 bytes minimum):
+//     +0x00 md5[16]           16-byte MD5 key
+//     +0x10 first_block_idx   u32 big-endian
+//     +0x14 uncompressed_size u40 big-endian
+//     +0x19 data_offset       u40 big-endian
+//
+// Every public kernel validates all slice bounds and numeric parameters before
+// reading or writing, returns -1i32 on invalid/OOB arguments (and -2i32 where
+// documented for semantic validation failures), leaves output slices untouched
+// on failure, performs zero heap allocations (@budget(max_heap_allocs: 0)) and
+// uses wrapping arithmetic (@overflow(wrap)).
+// ============================================================================
+
+priv const psrc_k_magic_psar: u32 = 0x50534152u32
+priv const psrc_k_toc_min_length: u32 = 32u32
+priv const psrc_k_toc_min_entry_size: u32 = 30u32
+priv const psrc_k_min_block_size: u32 = 1024u32
+priv const psrc_k_md5_len: u64 = 16u64
+priv const psrc_k_i32_max_u64: u64 = 0x7FFFFFFFu64
+
+@inline
+@overflow(wrap)
+priv fn psrc_k_load_u32_be(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24u32)
+        | (buf[off + 1u64].to_u32() << 16u32)
+        | (buf[off + 2u64].to_u32() << 8u32)
+        | buf[off + 3u64].to_u32()
+}
+
+@inline
+@overflow(wrap)
+priv fn psrc_k_load_u64_be(buf: [u8], off: u64) -> u64 {
+    let hi = psrc_k_load_u32_be(buf, off).to_u64()
+    let lo = psrc_k_load_u32_be(buf, off + 4u64).to_u64()
+    (hi << 32u64) | lo
+}
+
+@inline
+@overflow(wrap)
+priv fn psrc_k_load_u40_be(buf: [u8], off: u64) -> u64 {
+    let hi = psrc_k_load_u32_be(buf, off).to_u64()
+    (hi << 8u64) | buf[off + 4u64].to_u64()
+}
+
+// ----------------------------------------------------------------------------
+// Parse and validate a 32-byte big-endian PSARC header.
+//
+// Requires hdr32.len() >= 32 and out_fields8.len() >= 8; otherwise returns
+// -1i32 with out_fields8 untouched. The magic must equal "PSAR", toc_length
+// must be >= 32, toc_entry_size must be >= 30, and block_size must be a power
+// of two >= 1024; otherwise returns -2i32 with out_fields8 untouched.
+//
+// On success writes the eight header fields to out_fields8[0..8]:
+//   [0] magic, [1] version, [2] compression tag, [3] toc_length,
+//   [4] toc_entry_size, [5] toc_entries, [6] block_size, [7] archive_flags
+// and returns 0i32.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_fs_psarc_parse_header_be(hdr32: [u8], mut out_fields8: [u32]) -> i32 {
+    if hdr32.len() < 32u64 || out_fields8.len() < 8u64 {
+        return -1i32
+    }
+
+    let magic = psrc_k_load_u32_be(hdr32, 0u64)
+    let version = psrc_k_load_u32_be(hdr32, 4u64)
+    let comp_tag = psrc_k_load_u32_be(hdr32, 8u64)
+    let toc_length = psrc_k_load_u32_be(hdr32, 12u64)
+    let toc_entry_size = psrc_k_load_u32_be(hdr32, 16u64)
+    let toc_entries = psrc_k_load_u32_be(hdr32, 20u64)
+    let block_size = psrc_k_load_u32_be(hdr32, 24u64)
+    let archive_flags = psrc_k_load_u32_be(hdr32, 28u64)
+
+    if magic != psrc_k_magic_psar {
+        return -2i32
+    }
+    if toc_length < psrc_k_toc_min_length {
+        return -2i32
+    }
+    if toc_entry_size < psrc_k_toc_min_entry_size {
+        return -2i32
+    }
+    if block_size < psrc_k_min_block_size {
+        return -2i32
+    }
+    if (block_size & (block_size - 1u32)) != 0u32 {
+        return -2i32
+    }
+
+    out_fields8[0u64] = magic
+    out_fields8[1u64] = version
+    out_fields8[2u64] = comp_tag
+    out_fields8[3u64] = toc_length
+    out_fields8[4u64] = toc_entry_size
+    out_fields8[5u64] = toc_entries
+    out_fields8[6u64] = block_size
+    out_fields8[7u64] = archive_flags
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// Read one big-endian PSARC TOC entry.
+//
+// Requires entry_size >= 30, out_md5_16.len() >= 16, out_meta3.len() >= 3 and
+// that the entry at `entry_idx` lies fully inside toc_bytes; otherwise returns
+// -1i32 with both outputs untouched. The bounds check is performed with
+// division so it cannot overflow for any u32 inputs.
+//
+// On success writes:
+//   out_md5_16[0..16] = 16-byte MD5 name digest
+//   out_meta3[0]      = first_block_idx (u32 zero-extended to u64)
+//   out_meta3[1]      = uncompressed_size (40-bit unsigned)
+//   out_meta3[2]      = data_offset (40-bit unsigned)
+// and returns 0i32.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_fs_psarc_read_entry_be(
+    toc_bytes: [u8],
+    entry_idx: u32,
+    entry_size: u32,
+    mut out_md5_16: [u8],
+    mut out_meta3: [u64],
+) -> i32 {
+    if entry_size < psrc_k_toc_min_entry_size {
+        return -1i32
+    }
+    if out_md5_16.len() < psrc_k_md5_len || out_meta3.len() < 3u64 {
+        return -1i32
+    }
+
+    let es = entry_size.to_u64()
+    let end_idx = entry_idx.to_u64() + 1u64
+    if end_idx > toc_bytes.len() / es {
+        return -1i32
+    }
+
+    let base = entry_idx.to_u64() * es
+    let first_block_idx = psrc_k_load_u32_be(toc_bytes, base + 16u64).to_u64()
+    let uncompressed_size = psrc_k_load_u40_be(toc_bytes, base + 20u64)
+    let data_offset = psrc_k_load_u40_be(toc_bytes, base + 25u64)
+
+    let i: u64 = 0u64
+    while i < psrc_k_md5_len {
+        out_md5_16[i] = toc_bytes[base + i]
+        i += 1u64
+    }
+    out_meta3[0u64] = first_block_idx
+    out_meta3[1u64] = uncompressed_size
+    out_meta3[2u64] = data_offset
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// Binary search for a 16-byte MD5 key in a sorted PSARC TOC.
+//
+// Requires entry_size >= 16, needle_md5_16.len() >= 16, entry_count within i32
+// index range, and entry_count * entry_size <= toc_bytes.len(); otherwise
+// returns -1i32. The bounds check uses division so it cannot overflow for any
+// u32 inputs.
+//
+// Entries are ordered lexicographically by their 16-byte MD5 prefix, compared
+// as two big-endian u64 words. Returns the matching entry index as i32, or
+// -2i32 when the table is empty or the key is absent.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_fs_psarc_find_md5_sorted(
+    toc_bytes: [u8],
+    entry_count: u32,
+    entry_size: u32,
+    needle_md5_16: [u8],
+) -> i32 {
+    if entry_size < psrc_k_md5_len.to_u32() {
+        return -1i32
+    }
+    if needle_md5_16.len() < psrc_k_md5_len {
+        return -1i32
+    }
+
+    let es = entry_size.to_u64()
+    let count = entry_count.to_u64()
+    if count > psrc_k_i32_max_u64 {
+        return -1i32
+    }
+    if count > toc_bytes.len() / es {
+        return -1i32
+    }
+    if count == 0u64 {
+        return -2i32
+    }
+
+    let needle_lo = psrc_k_load_u64_be(needle_md5_16, 0u64)
+    let needle_hi = psrc_k_load_u64_be(needle_md5_16, 8u64)
+
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let base = mid * es
+        let entry_lo = psrc_k_load_u64_be(toc_bytes, base)
+        if entry_lo < needle_lo {
+            lo = mid + 1u64
+        } else if entry_lo > needle_lo {
+            hi = mid
+        } else {
+            let entry_hi = psrc_k_load_u64_be(toc_bytes, base + 8u64)
+            if entry_hi == needle_hi {
+                return mid.to_i32()
+            }
+            if entry_hi < needle_hi {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+    }
+    -2i32
+}

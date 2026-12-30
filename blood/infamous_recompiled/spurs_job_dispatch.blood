@@ -281,3 +281,90 @@ pub fn native_spurs_topo_pack_chain(
 
     packed.to_i32()
 }
+
+// ----------------------------------------------------------------------------
+// 4. Poll-rescan ready-job finder (func_00287058 inner loop).
+//
+// Scans `done[start_idx .. end_idx]` for the first entry whose job is ready to
+// dispatch.  `done[]` is one byte per entry (0 = unfinished, nonzero = done).
+// `ids[]` is big-endian signed i32 per entry: `< 0` means no dependency, `>= 0`
+// is a dependency index into `done[]`.
+//
+// Entries whose `done` byte is nonzero are skipped with 16-byte SIMD compares
+// (`u8x16` equality against zero + bitmask + trailing_zeros).  A zero `done`
+// entry is READY when:
+//   - its dependency id is negative, OR
+//   - its dependency index is out of range (caller handles safely), OR
+//   - its dependency's `done` byte is nonzero.
+// Otherwise it is dependency-blocked; `r28` advances to `max(r28, idx + 1)`
+// and the scan continues.
+//
+// Returns a packed u64: high 32 bits = r28, low 32 bits = the ready index, or
+// `end_idx` if no ready entry was found in the window.  On invalid bounds the
+// range is treated as having nothing ready (r28 unchanged, low = end_idx).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spurs_find_next_ready(
+    vm: [u8],
+    done_ea: u32,
+    ids_ea: u32,
+    start_idx: i32,
+    end_idx: i32,
+    active_count: u32,
+    cur_r28: i32,
+) -> u64 {
+    if start_idx < 0i32
+        || start_idx >= end_idx
+        || end_idx.to_u32() > active_count
+        || done_ea.to_u64() + active_count.to_u64() > vm.len()
+        || ids_ea.to_u64() + active_count.to_u64() * 4u64 > vm.len() {
+        return ((cur_r28.to_u32().to_u64()) << 32u64)
+            | (end_idx.to_u32().to_u64())
+    }
+
+    let done_off = done_ea.to_u64()
+    let ids_off = ids_ea.to_u64()
+    let zero16 = std.simd.u8x16.splat(0u8)
+    let r28 = cur_r28
+    let idx = start_idx
+
+    while idx < end_idx {
+        // SIMD fast-skip nonzero done[] bytes while a full 16-byte block fits.
+        while end_idx - idx >= 16i32 {
+            let v = std.simd.u8x16.load(vm, done_off + idx.to_u64())
+            let mask = std.simd.boolx16.bitmask(v == zero16)
+            if mask == 0u32 {
+                idx += 16i32
+                continue
+            }
+            idx += std.u32.trailing_zeros(mask).to_i32()
+            break
+        }
+        if idx >= end_idx { break }
+
+        if vm[done_off + idx.to_u64()] != 0u8 {
+            idx += 1i32
+            continue
+        }
+
+        let dep = std.bytes.load_u32_be(vm, ids_off + idx.to_u64() * 4u64).to_i32()
+        if dep < 0i32 {
+            return ((r28.to_u32().to_u64()) << 32u64)
+                | (idx.to_u32().to_u64())
+        }
+        let dep_idx = dep.to_u32()
+        if dep_idx >= active_count
+            || vm[done_off + dep_idx.to_u64()] != 0u8 {
+            return ((r28.to_u32().to_u64()) << 32u64)
+                | (idx.to_u32().to_u64())
+        }
+
+        let cand = idx + 1i32
+        if cand > r28 { r28 = cand }
+        idx += 1i32
+    }
+
+    ((r28.to_u32().to_u64()) << 32u64) | (end_idx.to_u32().to_u64())
+}

@@ -313,3 +313,198 @@ test "native_spurs_topo_pack_chain orders dependencies and handles edge cases" {
         mut vm_small, 0u32, 0u32, 0u32, 0u32, 0u32, 16u32,
     ) == (-1i32)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_find_ready(
+    vm: [u8],
+    done_ea: u32,
+    ids_ea: u32,
+    start_idx: i32,
+    end_idx: i32,
+    active_count: u32,
+    cur_r28: i32,
+) -> u64 {
+    native_spurs_find_next_ready(
+        vm, done_ea, ids_ea, start_idx, end_idx, active_count, cur_r28,
+    )
+}
+
+test "native_spurs_find_next_ready all-done windows return end_idx unchanged r28" {
+    let counts: [u32; 5] = [0u32, 1u32, 16u32, 64u32, 100u32]
+    let done_off: u32 = 0x0100u32
+    let ids_off: u32 = 0x0400u32
+
+    for ci in 0u64..5u64 {
+        let count = counts[ci]
+        let n = count.to_u64()
+        let vm: [u8; 4096] = [0u8; 4096]
+        let i: u64 = 0u64
+        while i < n {
+            vm[done_off.to_u64() + i] = 1u8
+            std.bytes.store_u32_be_slice(mut vm, ids_off.to_u64() + i * 4u64, 0xFFFFFFFFu32)
+            i += 1u64
+        }
+        let r28: i32 = 7i32
+        let got = zero_alloc_find_ready(vm, done_off, ids_off, 0i32, count.to_i32(), count, r28)
+        assert (got & 0xFFFFFFFFu64) == count.to_u64()
+        assert (got >> 32u64) == 7u64
+
+        if count >= 4u32 {
+            let got2 = zero_alloc_find_ready(
+                vm, done_off, ids_off, 3i32, count.to_i32(), count, r28,
+            )
+            assert (got2 & 0xFFFFFFFFu64) == count.to_u64()
+            assert (got2 >> 32u64) == 7u64
+        }
+    }
+}
+
+test "native_spurs_find_next_ready skips >16 done bytes with SIMD to dep-free entry" {
+    let count: u32 = 100u32
+    let n = count.to_u64()
+    let done_off: u32 = 0x0100u32
+    let ids_off: u32 = 0x0400u32
+    let vm: [u8; 4096] = [0u8; 4096]
+
+    let i: u64 = 0u64
+    while i < n {
+        vm[done_off.to_u64() + i] = 1u8
+        std.bytes.store_u32_be_slice(mut vm, ids_off.to_u64() + i * 4u64, 0xFFFFFFFFu32)
+        i += 1u64
+    }
+    // Ready entry at 23, well past two SIMD blocks.
+    vm[done_off.to_u64() + 23u64] = 0u8
+
+    let got = zero_alloc_find_ready(vm, done_off, ids_off, 0i32, 100i32, count, 5i32)
+    assert (got & 0xFFFFFFFFu64) == 23u64
+    assert (got >> 32u64) == 5u64
+
+    // Unaligned start still lands on the same zero via bitmask+ctz.
+    let got2 = zero_alloc_find_ready(vm, done_off, ids_off, 17i32, 100i32, count, 5i32)
+    assert (got2 & 0xFFFFFFFFu64) == 23u64
+    assert (got2 >> 32u64) == 5u64
+}
+
+test "native_spurs_find_next_ready resolves dependency-done and out-of-range deps" {
+    let count: u32 = 64u32
+    let n = count.to_u64()
+    let done_off: u32 = 0x0100u32
+    let ids_off: u32 = 0x0400u32
+    let vm: [u8; 4096] = [0u8; 4096]
+
+    let i: u64 = 0u64
+    while i < n {
+        vm[done_off.to_u64() + i] = 1u8
+        std.bytes.store_u32_be_slice(mut vm, ids_off.to_u64() + i * 4u64, 0xFFFFFFFFu32)
+        i += 1u64
+    }
+    // Unfinished at 10 whose dependency (3) is done.
+    vm[done_off.to_u64() + 10u64] = 0u8
+    std.bytes.store_u32_be_slice(mut vm, ids_off.to_u64() + 40u64, 3u32)
+    let got = zero_alloc_find_ready(vm, done_off, ids_off, 0i32, 64i32, count, 0i32)
+    assert (got & 0xFFFFFFFFu64) == 10u64
+    assert (got >> 32u64) == 0u64
+
+    // Out-of-range dependency index is treated as ready (no OOB read).
+    let vm2: [u8; 4096] = [0u8; 4096]
+    vm2[done_off.to_u64()] = 0u8
+    std.bytes.store_u32_be_slice(mut vm2, ids_off.to_u64(), 999u32)
+    let got2 = zero_alloc_find_ready(vm2, done_off, ids_off, 0i32, 1i32, count, 0i32)
+    assert (got2 & 0xFFFFFFFFu64) == 0u64
+    assert (got2 >> 32u64) == 0u64
+}
+
+test "native_spurs_find_next_ready advances r28 across blocked chain to ready entry" {
+    let count: u32 = 32u32
+    let done_off: u32 = 0x0100u32
+    let ids_off: u32 = 0x0400u32
+    let vm: [u8; 4096] = [0u8; 4096]
+
+    // Entries 5,6 blocked on 6,7; entry 7 has no dependency.
+    vm[done_off.to_u64() + 5u64] = 0u8
+    std.bytes.store_u32_be_slice(mut vm, ids_off.to_u64() + 20u64, 6u32)
+    vm[done_off.to_u64() + 6u64] = 0u8
+    std.bytes.store_u32_be_slice(mut vm, ids_off.to_u64() + 24u64, 7u32)
+    vm[done_off.to_u64() + 7u64] = 0u8
+    std.bytes.store_u32_be_slice(mut vm, ids_off.to_u64() + 28u64, 0xFFFFFFFFu32)
+
+    let got = zero_alloc_find_ready(vm, done_off, ids_off, 0i32, 32i32, count, 0i32)
+    assert (got & 0xFFFFFFFFu64) == 7u64
+    assert (got >> 32u64) == 7u64
+
+    // Existing higher r28 is preserved (max semantics).
+    let got2 = zero_alloc_find_ready(vm, done_off, ids_off, 0i32, 32i32, count, 10i32)
+    assert (got2 & 0xFFFFFFFFu64) == 7u64
+    assert (got2 >> 32u64) == 10u64
+}
+
+test "native_spurs_find_next_ready all blocked returns end_idx with r28=last+1" {
+    let count: u32 = 20u32
+    let n = count.to_u64()
+    let done_off: u32 = 0x0100u32
+    let ids_off: u32 = 0x0400u32
+    let vm: [u8; 4096] = [0u8; 4096]
+
+    let i: u64 = 0u64
+    while i < n {
+        std.bytes.store_u32_be_slice(mut vm, ids_off.to_u64() + i * 4u64, 0u32)
+        i += 1u64
+    }
+    let got = zero_alloc_find_ready(vm, done_off, ids_off, 0i32, 20i32, count, 0i32)
+    assert (got & 0xFFFFFFFFu64) == 20u64
+    assert (got >> 32u64) == 20u64
+
+    let got2 = zero_alloc_find_ready(vm, done_off, ids_off, 0i32, 20i32, count, 50i32)
+    assert (got2 & 0xFFFFFFFFu64) == 20u64
+    assert (got2 >> 32u64) == 50u64
+}
+
+test "native_spurs_find_next_ready preserves negative r28 when no blocked entries" {
+    let count: u32 = 16u32
+    let done_off: u32 = 0x0100u32
+    let ids_off: u32 = 0x0400u32
+    let vm: [u8; 4096] = [0u8; 4096]
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        vm[done_off.to_u64() + i] = 1u8
+        std.bytes.store_u32_be_slice(mut vm, ids_off.to_u64() + i * 4u64, 0xFFFFFFFFu32)
+        i += 1u64
+    }
+    // Ready entry at 9.
+    vm[done_off.to_u64() + 9u64] = 0u8
+    let got = zero_alloc_find_ready(vm, done_off, ids_off, 0i32, 16i32, count, -1i32)
+    assert (got & 0xFFFFFFFFu64) == 9u64
+    assert (got >> 32u64) == 0xFFFFFFFFu64
+}
+
+test "native_spurs_find_next_ready rejects invalid ranges and bounds safely" {
+    let count: u32 = 10u32
+    let done_off: u32 = 0x0100u32
+    let ids_off: u32 = 0x0400u32
+    let vm: [u8; 4096] = [0u8; 4096]
+
+    // start_idx < 0.
+    let got = zero_alloc_find_ready(vm, done_off, ids_off, -1i32, 5i32, count, 3i32)
+    assert (got & 0xFFFFFFFFu64) == 5u64
+    assert (got >> 32u64) == 3u64
+
+    // start_idx >= end_idx.
+    let got2 = zero_alloc_find_ready(vm, done_off, ids_off, 5i32, 5i32, count, 3i32)
+    assert (got2 & 0xFFFFFFFFu64) == 5u64
+    assert (got2 >> 32u64) == 3u64
+
+    // end_idx > active_count.
+    let got3 = zero_alloc_find_ready(vm, done_off, ids_off, 0i32, 20i32, count, 3i32)
+    assert (got3 & 0xFFFFFFFFu64) == 20u64
+    assert (got3 >> 32u64) == 3u64
+
+    // done[] out of bounds.
+    let got4 = zero_alloc_find_ready(vm, 4090u32, ids_off, 0i32, 5i32, count, 3i32)
+    assert (got4 & 0xFFFFFFFFu64) == 5u64
+    assert (got4 >> 32u64) == 3u64
+
+    // ids[] out of bounds.
+    let got5 = zero_alloc_find_ready(vm, done_off, 4090u32, 0i32, 5i32, count, 3i32)
+    assert (got5 & 0xFFFFFFFFu64) == 5u64
+    assert (got5 >> 32u64) == 3u64
+}

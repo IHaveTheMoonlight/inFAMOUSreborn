@@ -1,0 +1,524 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds, NaN-Safety & Zero-Alloc Budget Tests for
+// water_gerstner_fast.blood
+//
+// Every test title contains "water_gerstner" so
+//   blood test ps3_rsx_backend -k water_gerstner
+// runs the complete suite.
+//
+// Every private helper and constant in this file is prefixed with `wat_t_`.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn wat_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) {
+        return false
+    }
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn wat_t_all_eq_f32(buf: [f32], value: f32) -> bool {
+    let i: u64 = 0u64
+    let n = buf.len()
+    while i < n {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn wat_t_vec3_len(v: [f32; 3]) -> f32 {
+    std.f32.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+}
+
+// Independent scalar reference for the Gerstner wave sum and analytical
+// derivatives.
+@overflow(wrap)
+priv fn wat_t_ref_gerstner(
+    px: f32,
+    pz: f32,
+    waves5: [f32],
+    wave_count: u32,
+    time_sec: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let pos: [f32; 3] = [px, 0.0f32, pz]
+    let t: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let b: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let w: u64 = 0u64
+    let wn = wave_count.to_u64()
+    while w < wn {
+        let o = w * 5u64
+        let dx = waves5[o]
+        let dz = waves5[o + 1u64]
+        let steep = waves5[o + 2u64]
+        let wl = waves5[o + 3u64]
+        let spd = waves5[o + 4u64]
+        let k = 6.283185307179586f32 / wl
+        let a = steep / k
+        let f = k * ((dx * px + dz * pz) - spd * time_sec)
+        let c = std.f32.cos(f)
+        let s = std.f32.sin(f)
+        pos[0] += dx * a * c
+        pos[1] += a * s
+        pos[2] += dz * a * c
+        t[0] += dx * a * (-s * k * dx)
+        t[1] += a * (c * k * dx)
+        t[2] += dz * a * (-s * k * dx)
+        b[0] += dx * a * (-s * k * dz)
+        b[1] += a * (c * k * dz)
+        b[2] += dz * a * (-s * k * dz)
+        w += 1u64
+    }
+    let cx = b[1] * t[2] - b[2] * t[1]
+    let cy = b[2] * t[0] - b[0] * t[2]
+    let cz = b[0] * t[1] - b[1] * t[0]
+    let inv = 1.0f32 / std.f32.sqrt(cx * cx + cy * cy + cz * cz)
+    let n: [f32; 3] = [cx * inv, cy * inv, cz * inv]
+    if n[1] < 0.0f32 {
+        n[0] = -n[0]
+        n[1] = -n[1]
+        n[2] = -n[2]
+    }
+    (pos, n)
+}
+
+// Apply a column-major 4x4 matrix to a point (x, y, z, 1).
+@inline
+@overflow(wrap)
+priv fn wat_t_apply_col_major(
+    m: [f32],
+    x: f32,
+    y: f32,
+    z: f32,
+) -> ([f32; 3], f32) {
+    let rx = m[0] * x + m[4] * y + m[8] * z + m[12]
+    let ry = m[1] * x + m[5] * y + m[9] * z + m[13]
+    let rz = m[2] * x + m[6] * y + m[10] * z + m[14]
+    let rw = m[3] * x + m[7] * y + m[11] * z + m[15]
+    ([rx, ry, rz], rw)
+}
+
+// Multiply two column-major 4x4 matrices: c = a * b.
+@overflow(wrap)
+priv fn wat_t_mul_col_major(a: [f32], b: [f32]) -> [f32; 16] {
+    let c: [f32; 16] = [0.0f32; 16]
+    let col: u64 = 0u64
+    while col < 4u64 {
+        let row: u64 = 0u64
+        while row < 4u64 {
+            let sum = 0.0f32
+            let k: u64 = 0u64
+            while k < 4u64 {
+                sum += a[k * 4u64 + row] * b[col * 4u64 + k]
+                k += 1u64
+            }
+            c[col * 4u64 + row] = sum
+            row += 1u64
+        }
+        col += 1u64
+    }
+    c
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: Gerstner wave batch
+// ----------------------------------------------------------------------------
+
+test "water_gerstner zero waves and zero steepness stay flat" {
+    let xz: [f32; 6] = [1.0f32, 2.0f32, -3.5f32, 4.25f32, 0.0f32, 0.0f32]
+    let no_waves: [f32; 5] = [0.0f32; 5]
+    let pos: [f32; 9] = [-99.0f32; 9]
+    let nrm: [f32; 9] = [-99.0f32; 9]
+
+    // wave_count == 0: identity flat surface, up normals.
+    assert native_rsx_gerstner_wave_batch(
+        xz, 3u32, no_waves, 0u32, 1.25f32, mut pos, mut nrm,
+    ) == 3i32
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let io = i * 3u64
+        assert pos[io] == xz[i * 2u64]
+        assert pos[io + 1u64] == 0.0f32
+        assert pos[io + 2u64] == xz[i * 2u64 + 1u64]
+        assert nrm[io] == 0.0f32
+        assert nrm[io + 1u64] == 1.0f32
+        assert nrm[io + 2u64] == 0.0f32
+        i += 1u64
+    }
+
+    // Active wave with steepness == 0 also yields a flat surface.
+    let zero_steep: [f32; 5] = [1.0f32, 0.0f32, 0.0f32, 6.2831853f32, 2.0f32]
+    let pos2: [f32; 9] = [-99.0f32; 9]
+    let nrm2: [f32; 9] = [-99.0f32; 9]
+    assert native_rsx_gerstner_wave_batch(
+        xz, 3u32, zero_steep, 1u32, 0.75f32, mut pos2, mut nrm2,
+    ) == 3i32
+    let j: u64 = 0u64
+    while j < 3u64 {
+        let jo = j * 3u64
+        assert pos2[jo] == xz[j * 2u64]
+        assert pos2[jo + 1u64] == 0.0f32
+        assert pos2[jo + 2u64] == xz[j * 2u64 + 1u64]
+        assert nrm2[jo] == 0.0f32
+        assert nrm2[jo + 1u64] == 1.0f32
+        assert nrm2[jo + 2u64] == 0.0f32
+        j += 1u64
+    }
+
+    // Zero points is valid and returns 0.
+    assert native_rsx_gerstner_wave_batch(
+        xz, 0u32, zero_steep, 1u32, 0.0f32, mut pos2, mut nrm2,
+    ) == 0i32
+}
+
+test "water_gerstner single active wave displacement and unit normal" {
+    // dir=(1,0), steepness=0.5, wavelength=2*pi -> k=1, amplitude=0.5,
+    // speed=1, time=0.5, point (1, 2) -> phase = 1 - 0.5 = 0.5.
+    let waves: [f32; 5] = [1.0f32, 0.0f32, 0.5f32, 6.283185307179586f32, 1.0f32]
+    let xz: [f32; 2] = [1.0f32, 2.0f32]
+    let pos: [f32; 3] = [-99.0f32; 3]
+    let nrm: [f32; 3] = [-99.0f32; 3]
+    assert native_rsx_gerstner_wave_batch(
+        xz, 1u32, waves, 1u32, 0.5f32, mut pos, mut nrm,
+    ) == 1i32
+
+    let c = std.f32.cos(0.5f32)
+    let s = std.f32.sin(0.5f32)
+    assert wat_t_approx(pos[0], 1.0f32 + 0.5f32 * c, 1.0e-5f32)
+    assert wat_t_approx(pos[1], 0.5f32 * s, 1.0e-5f32)
+    assert wat_t_approx(pos[2], 2.0f32, 1.0e-6f32)
+    assert pos[1] > 0.0f32
+
+    // Expected normal: normalize(cross((0,0,1), (1-0.5*s, 0.5*c, 0))).
+    let tx = 1.0f32 - 0.5f32 * s
+    let ty = 0.5f32 * c
+    let inv = 1.0f32 / std.f32.sqrt(ty * ty + tx * tx)
+    assert wat_t_approx(nrm[0], -ty * inv, 1.0e-5f32)
+    assert wat_t_approx(nrm[1], tx * inv, 1.0e-5f32)
+    assert wat_t_approx(nrm[2], 0.0f32, 1.0e-6f32)
+    assert wat_t_approx(wat_t_vec3_len(nrm), 1.0f32, 1.0e-5f32)
+    assert nrm[1] > 0.0f32
+
+    // Time evolution moves the height: at t=-pi/2 the wave peaks at amp 0.5.
+    let xz0: [f32; 2] = [0.0f32, 0.0f32]
+    let pos_t: [f32; 3] = [-99.0f32; 3]
+    let nrm_t: [f32; 3] = [-99.0f32; 3]
+    assert native_rsx_gerstner_wave_batch(
+        xz0, 1u32, waves, 1u32, -1.5707964f32, mut pos_t, mut nrm_t,
+    ) == 1i32
+    assert wat_t_approx(pos_t[1], 0.5f32, 1.0e-4f32)
+    assert wat_t_approx(wat_t_vec3_len(nrm_t), 1.0f32, 1.0e-5f32)
+    assert nrm_t[1] > 0.0f32
+}
+
+test "water_gerstner multi-wave sum matches reference and normals are unit" {
+    let waves: [f32; 15] = [
+        0.6f32, 0.8f32, 0.35f32, 4.0f32, 1.2f32,
+        -0.8f32, 0.6f32, 0.25f32, 7.5f32, 0.9f32,
+        0.0f32, 1.0f32, 0.4f32, 11.0f32, 1.7f32,
+    ]
+    let xz: [f32; 8] = [
+        0.0f32, 0.0f32,
+        3.25f32, -1.5f32,
+        -7.0f32, 4.75f32,
+        12.5f32, 9.0f32,
+    ]
+    let pos: [f32; 12] = [-99.0f32; 12]
+    let nrm: [f32; 12] = [-99.0f32; 12]
+    assert native_rsx_gerstner_wave_batch(
+        xz, 4u32, waves, 3u32, 2.3f32, mut pos, mut nrm,
+    ) == 4i32
+
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let px = xz[i * 2u64]
+        let pz = xz[i * 2u64 + 1u64]
+        let ref = wat_t_ref_gerstner(px, pz, waves, 3u32, 2.3f32)
+        let rp = ref.0
+        let rn = ref.1
+        let o = i * 3u64
+        assert wat_t_approx(pos[o], rp[0], 1.0e-4f32)
+        assert wat_t_approx(pos[o + 1u64], rp[1], 1.0e-4f32)
+        assert wat_t_approx(pos[o + 2u64], rp[2], 1.0e-4f32)
+        assert wat_t_approx(nrm[o], rn[0], 1.0e-4f32)
+        assert wat_t_approx(nrm[o + 1u64], rn[1], 1.0e-4f32)
+        assert wat_t_approx(nrm[o + 2u64], rn[2], 1.0e-4f32)
+        let len = wat_t_vec3_len([nrm[o], nrm[o + 1u64], nrm[o + 2u64]])
+        assert wat_t_approx(len, 1.0f32, 1.0e-5f32)
+        assert nrm[o + 1u64] >= 0.0f32
+        i += 1u64
+    }
+}
+
+test "water_gerstner rejects OOB non-finite and invalid wave parameters" {
+    let xz: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let waves: [f32; 5] = [1.0f32, 0.0f32, 0.5f32, 6.2831853f32, 1.0f32]
+    let pos: [f32; 6] = [-7.0f32; 6]
+    let nrm: [f32; 6] = [-7.0f32; 6]
+    let xz_short: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let waves_short: [f32; 4] = [1.0f32, 0.0f32, 0.5f32, 6.0f32]
+    let pos_short: [f32; 5] = [-7.0f32; 5]
+    let nrm_short: [f32; 5] = [-7.0f32; 5]
+
+    // Slice bounds.
+    assert native_rsx_gerstner_wave_batch(
+        xz_short, 2u32, waves, 1u32, 0.0f32, mut pos, mut nrm,
+    ) == -1i32
+    assert native_rsx_gerstner_wave_batch(
+        xz, 2u32, waves_short, 1u32, 0.0f32, mut pos, mut nrm,
+    ) == -1i32
+    assert native_rsx_gerstner_wave_batch(
+        xz, 2u32, waves, 1u32, 0.0f32, mut pos_short, mut nrm,
+    ) == -1i32
+    assert native_rsx_gerstner_wave_batch(
+        xz, 2u32, waves, 1u32, 0.0f32, mut pos, mut nrm_short,
+    ) == -1i32
+    assert wat_t_all_eq_f32(pos, -7.0f32)
+    assert wat_t_all_eq_f32(nrm, -7.0f32)
+
+    // pt_count overflow of i32.
+    assert native_rsx_gerstner_wave_batch(
+        xz, 0x80000000u32, waves, 1u32, 0.0f32, mut pos, mut nrm,
+    ) == -1i32
+
+    // Non-finite time.
+    assert native_rsx_gerstner_wave_batch(
+        xz, 2u32, waves, 1u32, std.f32.NAN, mut pos, mut nrm,
+    ) == -1i32
+    assert native_rsx_gerstner_wave_batch(
+        xz, 2u32, waves, 1u32, std.f32.INFINITY, mut pos, mut nrm,
+    ) == -1i32
+
+    // Invalid wavelength / steepness / non-finite wave fields.
+    let bad_wl0: [f32; 5] = [1.0f32, 0.0f32, 0.5f32, 0.0f32, 1.0f32]
+    let bad_wl_eps: [f32; 5] = [1.0f32, 0.0f32, 0.5f32, 1.0e-4f32, 1.0f32]
+    let bad_wl_neg: [f32; 5] = [1.0f32, 0.0f32, 0.5f32, -3.0f32, 1.0f32]
+    let bad_wl_nan: [f32; 5] = [1.0f32, 0.0f32, 0.5f32, std.f32.NAN, 1.0f32]
+    let bad_steep: [f32; 5] = [1.0f32, 0.0f32, -0.1f32, 6.2831853f32, 1.0f32]
+    let bad_steep_nan: [f32; 5] = [1.0f32, 0.0f32, std.f32.NAN, 6.2831853f32, 1.0f32]
+    let bad_dir: [f32; 5] = [std.f32.NAN, 0.0f32, 0.5f32, 6.2831853f32, 1.0f32]
+    let bad_speed: [f32; 5] = [1.0f32, 0.0f32, 0.5f32, 6.2831853f32, std.f32.INFINITY]
+
+    assert native_rsx_gerstner_wave_batch(
+        xz, 2u32, bad_wl0, 1u32, 0.0f32, mut pos, mut nrm,
+    ) == -1i32
+    assert native_rsx_gerstner_wave_batch(
+        xz, 2u32, bad_wl_eps, 1u32, 0.0f32, mut pos, mut nrm,
+    ) == -1i32
+    assert native_rsx_gerstner_wave_batch(
+        xz, 2u32, bad_wl_neg, 1u32, 0.0f32, mut pos, mut nrm,
+    ) == -1i32
+    assert native_rsx_gerstner_wave_batch(
+        xz, 2u32, bad_wl_nan, 1u32, 0.0f32, mut pos, mut nrm,
+    ) == -1i32
+    assert native_rsx_gerstner_wave_batch(
+        xz, 2u32, bad_steep, 1u32, 0.0f32, mut pos, mut nrm,
+    ) == -1i32
+    assert native_rsx_gerstner_wave_batch(
+        xz, 2u32, bad_steep_nan, 1u32, 0.0f32, mut pos, mut nrm,
+    ) == -1i32
+    assert native_rsx_gerstner_wave_batch(
+        xz, 2u32, bad_dir, 1u32, 0.0f32, mut pos, mut nrm,
+    ) == -1i32
+    assert native_rsx_gerstner_wave_batch(
+        xz, 2u32, bad_speed, 1u32, 0.0f32, mut pos, mut nrm,
+    ) == -1i32
+
+    // Non-finite point input (second point is NaN).
+    let bad_xz: [f32; 4] = [1.0f32, 2.0f32, std.f32.NAN, 4.0f32]
+    assert native_rsx_gerstner_wave_batch(
+        bad_xz, 2u32, waves, 1u32, 0.0f32, mut pos, mut nrm,
+    ) == -1i32
+
+    // Every rejection left both outputs untouched.
+    assert wat_t_all_eq_f32(pos, -7.0f32)
+    assert wat_t_all_eq_f32(nrm, -7.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: Householder planar reflection matrix
+// ----------------------------------------------------------------------------
+
+test "water_gerstner planar reflection across y equals 3" {
+    let plane: [f32; 4] = [0.0f32, 1.0f32, 0.0f32, -3.0f32]
+    let m: [f32; 16] = [-99.0f32; 16]
+    assert native_rsx_planar_reflection_mat4(plane, mut m) == 1i32
+
+    // Column-major layout: diagonal 1, -1, 1, 1 and translation +6 in y.
+    assert wat_t_approx(m[0], 1.0f32, 1.0e-6f32)
+    assert wat_t_approx(m[5], -1.0f32, 1.0e-6f32)
+    assert wat_t_approx(m[10], 1.0f32, 1.0e-6f32)
+    assert wat_t_approx(m[15], 1.0f32, 1.0e-6f32)
+    assert wat_t_approx(m[12], 0.0f32, 1.0e-6f32)
+    assert wat_t_approx(m[13], 6.0f32, 1.0e-6f32)
+    assert wat_t_approx(m[14], 0.0f32, 1.0e-6f32)
+
+    // (1, 5, 2) reflects to (1, 1, 2).
+    let r = wat_t_apply_col_major(m, 1.0f32, 5.0f32, 2.0f32)
+    let p = r.0
+    assert wat_t_approx(p[0], 1.0f32, 1.0e-5f32)
+    assert wat_t_approx(p[1], 1.0f32, 1.0e-5f32)
+    assert wat_t_approx(p[2], 2.0f32, 1.0e-5f32)
+    assert wat_t_approx(r.1, 1.0f32, 1.0e-6f32)
+
+    // A point on the plane is fixed.
+    let on = wat_t_apply_col_major(m, -4.0f32, 3.0f32, 7.0f32)
+    assert wat_t_approx(on.0[0], -4.0f32, 1.0e-5f32)
+    assert wat_t_approx(on.0[1], 3.0f32, 1.0e-5f32)
+    assert wat_t_approx(on.0[2], 7.0f32, 1.0e-5f32)
+
+    // Scaling the plane equation by 4 yields the identical matrix.
+    let plane_scaled: [f32; 4] = [0.0f32, 4.0f32, 0.0f32, -12.0f32]
+    let m2: [f32; 16] = [-99.0f32; 16]
+    assert native_rsx_planar_reflection_mat4(plane_scaled, mut m2) == 1i32
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert wat_t_approx(m[i], m2[i], 1.0e-5f32)
+        i += 1u64
+    }
+}
+
+test "water_gerstner tilted planar reflection is involutive" {
+    let plane: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, -4.0f32]
+    let m: [f32; 16] = [-99.0f32; 16]
+    assert native_rsx_planar_reflection_mat4(plane, mut m) == 1i32
+
+    // M * M == I for any reflection matrix.
+    let mm = wat_t_mul_col_major(m, m)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let expected = if (i % 5u64) == 0u64 { 1.0f32 } else { 0.0f32 }
+        assert wat_t_approx(mm[i], expected, 1.0e-5f32)
+        i += 1u64
+    }
+
+    // Matches p - 2 * (n.p + d) * n with normalized plane.
+    let len = std.f32.sqrt(1.0f32 + 4.0f32 + 9.0f32)
+    let nx = 1.0f32 / len
+    let ny = 2.0f32 / len
+    let nz = 3.0f32 / len
+    let nd = -4.0f32 / len
+    let px = 0.5f32
+    let py = -1.5f32
+    let pz = 2.25f32
+    let dist = nx * px + ny * py + nz * pz + nd
+    let expected = [
+        px - 2.0f32 * dist * nx,
+        py - 2.0f32 * dist * ny,
+        pz - 2.0f32 * dist * nz,
+    ]
+    let r = wat_t_apply_col_major(m, px, py, pz)
+    assert wat_t_approx(r.0[0], expected[0], 1.0e-5f32)
+    assert wat_t_approx(r.0[1], expected[1], 1.0e-5f32)
+    assert wat_t_approx(r.0[2], expected[2], 1.0e-5f32)
+    assert wat_t_approx(r.1, 1.0f32, 1.0e-6f32)
+
+    // A point on the plane maps to itself: p = -d*n / |n|^2.
+    let inv_len2 = 1.0f32 / 14.0f32
+    let qx = 4.0f32 * 1.0f32 * inv_len2
+    let qy = 4.0f32 * 2.0f32 * inv_len2
+    let qz = 4.0f32 * 3.0f32 * inv_len2
+    let q = wat_t_apply_col_major(m, qx, qy, qz)
+    assert wat_t_approx(q.0[0], qx, 1.0e-5f32)
+    assert wat_t_approx(q.0[1], qy, 1.0e-5f32)
+    assert wat_t_approx(q.0[2], qz, 1.0e-5f32)
+}
+
+test "water_gerstner planar reflection rejects OOB non-finite and degenerate" {
+    let m: [f32; 16] = [-7.0f32; 16]
+    let m_short: [f32; 15] = [-7.0f32; 15]
+    let plane_short: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let good: [f32; 4] = [0.0f32, 1.0f32, 0.0f32, -3.0f32]
+
+    assert native_rsx_planar_reflection_mat4(plane_short, mut m) == -1i32
+    assert native_rsx_planar_reflection_mat4(good, mut m_short) == -1i32
+    assert wat_t_all_eq_f32(m, -7.0f32)
+    assert wat_t_all_eq_f32(m_short, -7.0f32)
+
+    let nan_plane: [f32; 4] = [0.0f32, std.f32.NAN, 0.0f32, -3.0f32]
+    let inf_plane: [f32; 4] = [0.0f32, 1.0f32, std.f32.INFINITY, -3.0f32]
+    let nan_d: [f32; 4] = [0.0f32, 1.0f32, 0.0f32, std.f32.NAN]
+    let zero_normal: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let tiny_normal: [f32; 4] = [1.0e-15f32, 0.0f32, 0.0f32, 1.0f32]
+
+    assert native_rsx_planar_reflection_mat4(nan_plane, mut m) == -1i32
+    assert native_rsx_planar_reflection_mat4(inf_plane, mut m) == -1i32
+    assert native_rsx_planar_reflection_mat4(nan_d, mut m) == -1i32
+    assert native_rsx_planar_reflection_mat4(zero_normal, mut m) == -1i32
+    assert native_rsx_planar_reflection_mat4(tiny_normal, mut m) == -1i32
+    assert wat_t_all_eq_f32(m, -7.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn wat_t_zero_alloc_gerstner(
+    xz2: [f32],
+    pt_count: u32,
+    waves5: [f32],
+    wave_count: u32,
+    time_sec: f32,
+    mut out_pos3: [f32],
+    mut out_norm3: [f32],
+) -> i32 {
+    native_rsx_gerstner_wave_batch(
+        xz2,
+        pt_count,
+        waves5,
+        wave_count,
+        time_sec,
+        mut out_pos3,
+        mut out_norm3,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wat_t_zero_alloc_planar(
+    plane4: [f32],
+    mut out_mat16: [f32],
+) -> i32 {
+    native_rsx_planar_reflection_mat4(plane4, mut out_mat16)
+}
+
+test "water_gerstner_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let xz: [f32; 4] = [1.0f32, 2.0f32, -3.0f32, 0.5f32]
+    let waves: [f32; 10] = [
+        0.6f32, 0.8f32, 0.4f32, 5.0f32, 1.1f32,
+        -0.8f32, 0.6f32, 0.3f32, 9.0f32, 0.7f32,
+    ]
+    let pos: [f32; 6] = [-99.0f32; 6]
+    let nrm: [f32; 6] = [-99.0f32; 6]
+    assert wat_t_zero_alloc_gerstner(
+        xz, 2u32, waves, 2u32, 1.5f32, mut pos, mut nrm,
+    ) == 2i32
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let o = i * 3u64
+        assert std.f32.is_finite(pos[o])
+        assert std.f32.is_finite(pos[o + 1u64])
+        assert std.f32.is_finite(pos[o + 2u64])
+        let len = wat_t_vec3_len([nrm[o], nrm[o + 1u64], nrm[o + 2u64]])
+        assert wat_t_approx(len, 1.0f32, 1.0e-5f32)
+        assert nrm[o + 1u64] >= 0.0f32
+        i += 1u64
+    }
+
+    let plane: [f32; 4] = [0.0f32, 1.0f32, 0.0f32, -3.0f32]
+    let m: [f32; 16] = [-99.0f32; 16]
+    assert wat_t_zero_alloc_planar(plane, mut m) == 1i32
+    let r = wat_t_apply_col_major(m, 1.0f32, 5.0f32, 2.0f32)
+    assert wat_t_approx(r.0[0], 1.0f32, 1.0e-5f32)
+    assert wat_t_approx(r.0[1], 1.0f32, 1.0e-5f32)
+    assert wat_t_approx(r.0[2], 2.0f32, 1.0e-5f32)
+}

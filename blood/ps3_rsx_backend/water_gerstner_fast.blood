@@ -1,0 +1,264 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX Blood 0.0.28 Gerstner ocean wave height/normal evaluator and
+// Householder planar reflection matrix kernels
+//
+// 100% hardware-agnostic: only portable `std.f32` and `std.u32` scalar
+// operations are used, with no architecture- or vendor-specific intrinsics,
+// so the same code runs on every CPU and GPU backend (D3D12 / Vulkan / Metal).
+//
+// All kernels are zero-allocation and validate every slice bound and scalar
+// parameter before writing any output. Invalid calls return -1 and leave
+// outputs untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Kernel 1: GPU Gems Gerstner wave batch evaluator.
+//
+// `waves5` holds `wave_count` packed waves of 5 floats each:
+//   [dir_x, dir_z, steepness, wavelength, speed]
+// with `wavelength > 1e-4` and `steepness >= 0`. For each point `(px, pz)`
+// in `xz2`, starting from:
+//   pos = (px, 0, pz),  T = (1, 0, 0),  B = (0, 0, 1)
+// each wave accumulates:
+//   k = 2*pi / wavelength
+//   a = steepness / k
+//   f = k * (dir_x*px + dir_z*pz - speed*time_sec)
+//   c = cos(f), s = sin(f)
+//   pos += (dir_x*a*c, a*s, dir_z*a*c)
+// along with the analytical partial derivatives into T = dP/dpx and
+// B = dP/dpz. The output normal is `normalize(cross(B, T))` with `n.y >= 0`
+// (negated if needed) and fallback `(0, 1, 0)` when the cross product is
+// degenerate or non-finite.
+//
+// Returns `pt_count` (>= 0), or -1 on invalid/OOB/non-finite input.
+// `out_pos3` and `out_norm3` are untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_gerstner_wave_batch(
+    xz2: [f32],
+    pt_count: u32,
+    waves5: [f32],
+    wave_count: u32,
+    time_sec: f32,
+    mut out_pos3: [f32],
+    mut out_norm3: [f32],
+) -> i32 {
+    if pt_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = pt_count.to_u64()
+    let wn = wave_count.to_u64()
+    if xz2.len() < n * 2u64 ||
+        waves5.len() < wn * 5u64 ||
+        out_pos3.len() < n * 3u64 ||
+        out_norm3.len() < n * 3u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(time_sec) {
+        return -1i32
+    }
+
+    // Validate every wave parameter upfront before touching any output.
+    let w: u64 = 0u64
+    while w < wn {
+        let wo = w * 5u64
+        let dx = waves5[wo]
+        let dz = waves5[wo + 1u64]
+        let steepness = waves5[wo + 2u64]
+        let wavelength = waves5[wo + 3u64]
+        let speed = waves5[wo + 4u64]
+        if !std.f32.is_finite(dx) ||
+            !std.f32.is_finite(dz) ||
+            !std.f32.is_finite(steepness) ||
+            !std.f32.is_finite(wavelength) ||
+            !std.f32.is_finite(speed) {
+            return -1i32
+        }
+        if !(wavelength > 1.0e-4f32) || steepness < 0.0f32 {
+            return -1i32
+        }
+        w += 1u64
+    }
+
+    // Validate every input point upfront before touching any output.
+    let vi: u64 = 0u64
+    while vi < n {
+        let vo = vi * 2u64
+        if !std.f32.is_finite(xz2[vo]) ||
+            !std.f32.is_finite(xz2[vo + 1u64]) {
+            return -1i32
+        }
+        vi += 1u64
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let io = i * 2u64
+        let px = xz2[io]
+        let pz = xz2[io + 1u64]
+
+        let pos_x = px
+        let pos_y = 0.0f32
+        let pos_z = pz
+        // T = dP/dpx, B = dP/dpz.
+        let t_x = 1.0f32
+        let t_y = 0.0f32
+        let t_z = 0.0f32
+        let b_x = 0.0f32
+        let b_y = 0.0f32
+        let b_z = 1.0f32
+
+        let wi: u64 = 0u64
+        while wi < wn {
+            let wo = wi * 5u64
+            let dx = waves5[wo]
+            let dz = waves5[wo + 1u64]
+            let steepness = waves5[wo + 2u64]
+            let wavelength = waves5[wo + 3u64]
+            let speed = waves5[wo + 4u64]
+
+            let k = 6.283185307179586f32 / wavelength
+            let a = steepness / k
+            let f = k * ((dx * px + dz * pz) - speed * time_sec)
+            let c = std.f32.cos(f)
+            let s = std.f32.sin(f)
+
+            pos_x += dx * a * c
+            pos_y += a * s
+            pos_z += dz * a * c
+
+            // Analytical partial derivatives (a * k == steepness).
+            t_x -= dx * dx * steepness * s
+            t_y += dx * steepness * c
+            t_z -= dx * dz * steepness * s
+            b_x -= dx * dz * steepness * s
+            b_y += dz * steepness * c
+            b_z -= dz * dz * steepness * s
+
+            wi += 1u64
+        }
+
+        // norm = normalize(cross(B, T)), ensuring norm.y >= 0.
+        let cx = b_y * t_z - b_z * t_y
+        let cy = b_z * t_x - b_x * t_z
+        let cz = b_x * t_y - b_y * t_x
+        let len2 = cx * cx + cy * cy + cz * cz
+
+        let n_x = 0.0f32
+        let n_y = 1.0f32
+        let n_z = 0.0f32
+        if std.f32.is_finite(len2) && len2 > 0.0f32 {
+            let inv_len = 1.0f32 / std.f32.sqrt(len2)
+            let ux = cx * inv_len
+            let uy = cy * inv_len
+            let uz = cz * inv_len
+            if std.f32.is_finite(ux) &&
+                std.f32.is_finite(uy) &&
+                std.f32.is_finite(uz) {
+                if uy < 0.0f32 {
+                    n_x = -ux
+                    n_y = -uy
+                    n_z = -uz
+                } else {
+                    n_x = ux
+                    n_y = uy
+                    n_z = uz
+                }
+            }
+        }
+
+        let oo = i * 3u64
+        out_pos3[oo] = pos_x
+        out_pos3[oo + 1u64] = pos_y
+        out_pos3[oo + 2u64] = pos_z
+        out_norm3[oo] = n_x
+        out_norm3[oo + 1u64] = n_y
+        out_norm3[oo + 2u64] = n_z
+        i += 1u64
+    }
+    pt_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: Householder planar reflection matrix.
+//
+// `plane4` is `[a, b, c, d]` defining the plane `a*x + b*y + c*z + d = 0`
+// with non-zero normal `n = (a, b, c)`. The plane is normalized by `|n|` to
+// `(nx, ny, nz, nd)`. The output is the column-major 4x4 homogeneous
+// reflection matrix:
+//
+//   M = [ I - 2*n*n^T   -2*nd*n ]
+//       [     0             1    ]
+//
+// stored as `out_mat16[col*4 + row]`, so any point `p` maps to
+// `p - 2 * (n.p + nd) * n`, points on the plane stay fixed, and `M * M == I`.
+//
+// Returns 1 on success, or -1 on invalid/OOB/non-finite/degenerate input.
+// `out_mat16` is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_planar_reflection_mat4(
+    plane4: [f32],
+    mut out_mat16: [f32],
+) -> i32 {
+    if plane4.len() < 4u64 || out_mat16.len() < 16u64 {
+        return -1i32
+    }
+    let a = plane4[0]
+    let b = plane4[1]
+    let c = plane4[2]
+    let d = plane4[3]
+    if !std.f32.is_finite(a) ||
+        !std.f32.is_finite(b) ||
+        !std.f32.is_finite(c) ||
+        !std.f32.is_finite(d) {
+        return -1i32
+    }
+    let len2 = a * a + b * b + c * c
+    if !std.f32.is_finite(len2) || !(len2 > 1.0e-20f32) {
+        return -1i32
+    }
+    let inv_len = 1.0f32 / std.f32.sqrt(len2)
+    if !std.f32.is_finite(inv_len) {
+        return -1i32
+    }
+    let nx = a * inv_len
+    let ny = b * inv_len
+    let nz = c * inv_len
+    let nd = d * inv_len
+    if !std.f32.is_finite(nx) ||
+        !std.f32.is_finite(ny) ||
+        !std.f32.is_finite(nz) ||
+        !std.f32.is_finite(nd) {
+        return -1i32
+    }
+
+    // Upper-left 3x3: I - 2 * n * n^T.
+    out_mat16[0] = 1.0f32 - 2.0f32 * nx * nx
+    out_mat16[1] = -2.0f32 * ny * nx
+    out_mat16[2] = -2.0f32 * nz * nx
+    out_mat16[3] = 0.0f32
+
+    out_mat16[4] = -2.0f32 * nx * ny
+    out_mat16[5] = 1.0f32 - 2.0f32 * ny * ny
+    out_mat16[6] = -2.0f32 * nz * ny
+    out_mat16[7] = 0.0f32
+
+    out_mat16[8] = -2.0f32 * nx * nz
+    out_mat16[9] = -2.0f32 * ny * nz
+    out_mat16[10] = 1.0f32 - 2.0f32 * nz * nz
+    out_mat16[11] = 0.0f32
+
+    // Translation column: -2 * nd * n.
+    out_mat16[12] = -2.0f32 * nd * nx
+    out_mat16[13] = -2.0f32 * nd * ny
+    out_mat16[14] = -2.0f32 * nd * nz
+    out_mat16[15] = 1.0f32
+    1i32
+}

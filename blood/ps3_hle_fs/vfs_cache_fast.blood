@@ -1,0 +1,300 @@
+namespace ps3_hle_fs
+
+// ============================================================================
+// Portable PS3 cellFs VFS fast-path kernels
+//
+// Hardware-agnostic, zero-allocation kernels for normalized case-insensitive
+// path hashing, 4-way set-associative block LRU cache lookup/insertion, and
+// sorted read-span coalescing. All kernels validate slice bounds before any
+// read or write, use only portable scalar integer operations, and never
+// allocate heap memory.
+// ============================================================================
+
+priv const VFSC_FNV64_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const VFSC_FNV64_PRIME: u64 = 0x100000001b3u64
+priv const VFSC_U64_MAX: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const VFSC_I32_MAX_U64: u64 = 0x7FFFFFFFu64
+priv const VFSC_U32_MAX_U64: u64 = 0xFFFFFFFFu64
+
+@inline
+@overflow(wrap)
+priv fn vfsc_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@inline
+@overflow(wrap)
+priv fn vfsc_sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > VFSC_U64_MAX - b { VFSC_U64_MAX } else { a + b }
+}
+
+// ----------------------------------------------------------------------------
+// Normalized case-insensitive FNV-1a 64-bit path hash
+//
+// Hashes path[0..min(len, path.len())]. Normalizes '\' to '/', folds ASCII
+// A..Z to a..z, collapses consecutive '/' into a single '/', and strips
+// trailing '/' unless the entire path is just '/'. The returned hash is
+// guaranteed non-zero (a zero FNV result is mapped to 1).
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_fs_path_hash64_ci(path: [u8], len: u32) -> u64 {
+    let avail = path.len()
+    let requested = len.to_u64()
+    let n = if requested > avail { avail } else { requested }
+    let h: u64 = VFSC_FNV64_OFFSET
+    let pending_sep = false
+    let emitted = false
+    let i: u64 = 0u64
+    while i < n {
+        let raw = path[i]
+        let folded = if raw == 92u8 { 47u8 } else { vfsc_ascii_lower(raw) }
+        if folded == 47u8 {
+            pending_sep = true
+        } else {
+            if pending_sep {
+                h = (h ^ 47u64) * VFSC_FNV64_PRIME
+                pending_sep = false
+            }
+            h = (h ^ folded.to_u64()) * VFSC_FNV64_PRIME
+            emitted = true
+        }
+        i += 1u64
+    }
+    if pending_sep && !emitted {
+        h = (h ^ 47u64) * VFSC_FNV64_PRIME
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+// ----------------------------------------------------------------------------
+// 4-way set-associative block LRU cache lookup
+//
+// Layout: `num_sets` power-of-two sets of 4 slots each, total_slots =
+// num_sets * 4. Tag 0 marks an empty slot; callers must pass tag != 0.
+// Set index is `(tag as u32) & (num_sets - 1)` and the base slot is
+// `set * 4`. On hit the slot's stamp is refreshed to `tick` and the slot
+// index is returned. Returns -2 on miss and -1 on invalid arguments/OOB
+// slices (leaving `stamps` untouched on error).
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_fs_lru4_lookup(
+    tags: [u64],
+    mut stamps: [u32],
+    num_sets: u32,
+    tag: u64,
+    tick: u32,
+) -> i32 {
+    if num_sets == 0u32 {
+        return -1i32
+    }
+    if (num_sets & (num_sets - 1u32)) != 0u32 {
+        return -1i32
+    }
+    if tag == 0u64 {
+        return -1i32
+    }
+    let total = num_sets.to_u64() * 4u64
+    if total > VFSC_I32_MAX_U64 {
+        return -1i32
+    }
+    if tags.len() < total || stamps.len() < total {
+        return -1i32
+    }
+    let set_idx = tag.to_u32() & (num_sets - 1u32)
+    let base = set_idx.to_u64() * 4u64
+    let way: u64 = 0u64
+    while way < 4u64 {
+        let slot = base + way
+        if tags[slot] == tag {
+            stamps[slot] = tick
+            return slot.to_i32()
+        }
+        way += 1u64
+    }
+    -2i32
+}
+
+// ----------------------------------------------------------------------------
+// 4-way set-associative block LRU cache insert
+//
+// Validates the same layout invariants as native_fs_lru4_lookup. If `tag` is
+// already present its stamp is refreshed to `tick` and the existing slot is
+// returned. Otherwise the first empty way (tag == 0) is filled; if the set is
+// full, the LRU victim with the largest `tick.wrapping_sub(stamps[slot])` is
+// replaced. Returns the slot index, or -1 on invalid arguments/OOB slices
+// (leaving `tags` and `stamps` untouched on error).
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_fs_lru4_insert(
+    mut tags: [u64],
+    mut stamps: [u32],
+    num_sets: u32,
+    tag: u64,
+    tick: u32,
+) -> i32 {
+    if num_sets == 0u32 {
+        return -1i32
+    }
+    if (num_sets & (num_sets - 1u32)) != 0u32 {
+        return -1i32
+    }
+    if tag == 0u64 {
+        return -1i32
+    }
+    let total = num_sets.to_u64() * 4u64
+    if total > VFSC_I32_MAX_U64 {
+        return -1i32
+    }
+    if tags.len() < total || stamps.len() < total {
+        return -1i32
+    }
+    let set_idx = tag.to_u32() & (num_sets - 1u32)
+    let base = set_idx.to_u64() * 4u64
+
+    let empty_slot: u64 = 0u64
+    let has_empty = false
+    let way: u64 = 0u64
+    while way < 4u64 {
+        let slot = base + way
+        let cur_tag = tags[slot]
+        if cur_tag == tag {
+            stamps[slot] = tick
+            return slot.to_i32()
+        }
+        if cur_tag == 0u64 && !has_empty {
+            has_empty = true
+            empty_slot = slot
+        }
+        way += 1u64
+    }
+
+    let victim: u64 = if has_empty { empty_slot } else { base }
+    if !has_empty {
+        let max_age = tick.wrapping_sub(stamps[base])
+        let w: u64 = 1u64
+        while w < 4u64 {
+            let slot = base + w
+            let age = tick.wrapping_sub(stamps[slot])
+            if age > max_age {
+                max_age = age
+                victim = slot
+            }
+            w += 1u64
+        }
+    }
+    tags[victim] = tag
+    stamps[victim] = tick
+    victim.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Coalesce sorted read spans
+//
+// Input spans are `count` {in_offsets[i], in_lens[i]} pairs with non-decreasing
+// offsets. A span (off, len) merges into the current merged span
+// (cur_off, cur_end) when `off <= cur_end + max_gap_bytes` (saturating) and
+// `max(cur_end, off + len) - cur_off <= max_merged_bytes`. Merged spans are
+// written to out_offsets/out_lens. Returns the merged span count (>= 0), -2
+// if the input offsets are unsorted, or -1 on invalid/OOB inputs, arithmetic
+// overflow, output capacity overflow, or unrepresentable u32 span length.
+// On any error both output slices are left untouched.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_fs_coalesce_read_spans(
+    in_offsets: [u64],
+    in_lens: [u32],
+    count: u32,
+    max_gap_bytes: u64,
+    max_merged_bytes: u64,
+    mut out_offsets: [u64],
+    mut out_lens: [u32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > in_offsets.len() || n > in_lens.len() {
+        return -1i32
+    }
+    if n > VFSC_I32_MAX_U64 {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    // Sortedness is validated before any span arithmetic or output write.
+    let si: u64 = 1u64
+    while si < n {
+        if in_offsets[si] < in_offsets[si - 1u64] {
+            return -2i32
+        }
+        si += 1u64
+    }
+
+    // Pass 1: validate arithmetic and count merged spans before writing.
+    let cur_off = in_offsets[0u64]
+    let first_len = in_lens[0u64].to_u64()
+    if first_len > VFSC_U64_MAX - cur_off {
+        return -1i32
+    }
+    let cur_end = cur_off + first_len
+    let spans: u64 = 1u64
+    let i: u64 = 1u64
+    while i < n {
+        let off = in_offsets[i]
+        let len = in_lens[i].to_u64()
+        if len > VFSC_U64_MAX - off {
+            return -1i32
+        }
+        let end = off + len
+        let gap_limit = vfsc_sat_add_u64(cur_end, max_gap_bytes)
+        let cand_end = if end > cur_end { end } else { cur_end }
+        let merged_len = cand_end - cur_off
+        if off <= gap_limit && merged_len <= max_merged_bytes {
+            if merged_len > VFSC_U32_MAX_U64 {
+                return -1i32
+            }
+            cur_end = cand_end
+        } else {
+            spans += 1u64
+            if spans > VFSC_I32_MAX_U64 {
+                return -1i32
+            }
+            cur_off = off
+            cur_end = end
+        }
+        i += 1u64
+    }
+    if spans > out_offsets.len() || spans > out_lens.len() {
+        return -1i32
+    }
+
+    // Pass 2: emit the validated merged spans.
+    let out_idx: u64 = 0u64
+    let w_off = in_offsets[0u64]
+    let w_end = in_offsets[0u64] + in_lens[0u64].to_u64()
+    let j: u64 = 1u64
+    while j < n {
+        let off = in_offsets[j]
+        let end = off + in_lens[j].to_u64()
+        let gap_limit = vfsc_sat_add_u64(w_end, max_gap_bytes)
+        let cand_end = if end > w_end { end } else { w_end }
+        let merged_len = cand_end - w_off
+        if off <= gap_limit && merged_len <= max_merged_bytes {
+            w_end = cand_end
+        } else {
+            out_offsets[out_idx] = w_off
+            out_lens[out_idx] = (w_end - w_off).to_u32()
+            out_idx += 1u64
+            w_off = off
+            w_end = end
+        }
+        j += 1u64
+    }
+    out_offsets[out_idx] = w_off
+    out_lens[out_idx] = (w_end - w_off).to_u32()
+    out_idx += 1u64
+    out_idx.to_i32()
+}

@@ -1,0 +1,299 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX GPU instancing & indirect-draw compaction kernels
+//
+// 100% hardware-agnostic implementations using only portable
+// `std.simd.f32x4` operations. No architecture- or vendor-specific intrinsics
+// are used, every kernel is zero-allocation with `@overflow(wrap)`, and the
+// emitted indirect command layout is shared by D3D12 ExecuteIndirect, Vulkan
+// vkCmdDrawIndexedIndirect and Metal indirect command buffers.
+//
+//   1. Filter visible instances and pack 4x4 affine world matrices (16 f32)
+//      into tight 4x3 instance records (12 f32, 25% less GPU bandwidth).
+//   2. O(N) counting-scatter grouping of visible instances by mesh id into
+//      contiguous instanced-draw ranges.
+//   3. Emit non-empty 5-word DrawIndexedIndirect records
+//      {index_count, instance_count, first_index, base_vertex=0,
+//       first_instance}, skipping zero-instance meshes.
+//
+// All slice bounds are validated before any output is written. Kernels
+// return -1 on invalid arguments / OOB and leave caller buffers untouched
+// on error.
+// ============================================================================
+
+// DrawIndexedIndirect record layout in [u32]: five words per command.
+priv const INST_B_INDIRECT_WORDS: u64 = 5u64
+
+// ----------------------------------------------------------------------------
+// Kernel 1: compact visible 4x4 affine world matrices into 4x3 records.
+//
+// Instance i owns the 16 floats at `mats16[i * 16]` in row-major order. Only
+// instances with `vis_mask[i] != 0` are packed, in increasing source order.
+// Each visible 4x4 affine matrix has its implicit last column [0, 0, 0, 1]
+// dropped, producing 12 floats:
+//   [m0, m1, m2, m4, m5, m6, m8, m9, m10, m12, m13, m14]
+// Rows are loaded as four f32x4 vectors and repacked into three f32x4 stores
+// per instance. Output capacity is bounded by both `out_mats12.len() / 12`
+// and `max_out` instances.
+//
+// Returns the number of packed visible instances, 0 when no instance is
+// visible (or `count == 0`), or -1 on OOB / capacity failure (output
+// untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pack_instances_4x3_filtered(
+    mats16: [f32],
+    vis_mask: [u8],
+    count: u32,
+    mut out_mats12: [f32],
+    max_out: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n > vis_mask.len() {
+        return -1i32
+    }
+    if n * 16u64 > mats16.len() {
+        return -1i32
+    }
+
+    // Pass 1: count visible instances before validating output capacity so
+    // the caller's output buffer is never partially written on rejection.
+    let visible: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if vis_mask[i] != 0u8 {
+            visible = visible + 1u64
+        }
+        i = i + 1u64
+    }
+    let out_cap = out_mats12.len() / 12u64
+    let max_cap = max_out.to_u64()
+    let capacity = if out_cap < max_cap { out_cap } else { max_cap }
+    if visible > capacity {
+        return -1i32
+    }
+    if visible == 0u64 {
+        return 0i32
+    }
+
+    // Pass 2: pack each visible matrix as three f32x4 stores (12 floats).
+    let dst: u64 = 0u64
+    i = 0u64
+    while i < n {
+        if vis_mask[i] != 0u8 {
+            let src = i * 16u64
+            let r0 = std.simd.f32x4.load_slice(mats16, src)
+            let r1 = std.simd.f32x4.load_slice(mats16, src + 4u64)
+            let r2 = std.simd.f32x4.load_slice(mats16, src + 8u64)
+            let r3 = std.simd.f32x4.load_slice(mats16, src + 12u64)
+            let p0 = std.simd.f32x4.from_array([
+                std.simd.f32x4.lane(r0, 0u64),
+                std.simd.f32x4.lane(r0, 1u64),
+                std.simd.f32x4.lane(r0, 2u64),
+                std.simd.f32x4.lane(r1, 0u64),
+            ])
+            let p1 = std.simd.f32x4.from_array([
+                std.simd.f32x4.lane(r1, 1u64),
+                std.simd.f32x4.lane(r1, 2u64),
+                std.simd.f32x4.lane(r2, 0u64),
+                std.simd.f32x4.lane(r2, 1u64),
+            ])
+            let p2 = std.simd.f32x4.from_array([
+                std.simd.f32x4.lane(r2, 2u64),
+                std.simd.f32x4.lane(r3, 0u64),
+                std.simd.f32x4.lane(r3, 1u64),
+                std.simd.f32x4.lane(r3, 2u64),
+            ])
+            let out_at = dst * 12u64
+            std.simd.f32x4.store_slice(p0, mut out_mats12, out_at)
+            std.simd.f32x4.store_slice(p1, mut out_mats12, out_at + 4u64)
+            std.simd.f32x4.store_slice(p2, mut out_mats12, out_at + 8u64)
+            dst = dst + 1u64
+        }
+        i = i + 1u64
+    }
+    visible.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: O(N) counting-scatter grouping of visible instances by mesh id.
+//
+// For every visible instance (`vis_mask[i] != 0`), its `mesh_ids[i]` must be
+// in 0..max_meshes. Produces:
+//   mesh_counts[m]  = number of visible instances assigned to mesh m
+//   mesh_offsets[m] = start index of mesh m's contiguous range in out_order
+//   out_order[mesh_offsets[m] .. +mesh_counts[m]] = original instance indices
+//                     in ascending (stable) order
+//
+// Zero-instance meshes get count 0 and the prefix-sum offset where their
+// (empty) range would start. The scatter temporarily advances `mesh_offsets`
+// as write cursors and restores the starting offsets in a final O(M) pass, so
+// no auxiliary allocation is required.
+//
+// Returns the number of grouped visible instances, 0 when none are visible
+// (counts and offsets are still zeroed / prefix-filled), or -1 on OOB /
+// invalid mesh id (all outputs untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_group_instances_by_mesh(
+    mesh_ids: [u32],
+    vis_mask: [u8],
+    count: u32,
+    max_meshes: u32,
+    mut mesh_counts: [u32],
+    mut mesh_offsets: [u32],
+    mut out_order: [u32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n > mesh_ids.len() || n > vis_mask.len() {
+        return -1i32
+    }
+    let nm = max_meshes.to_u64()
+    if nm > mesh_counts.len() || nm > mesh_offsets.len() {
+        return -1i32
+    }
+
+    // Pass 1: validate visible mesh ids and count visible instances before
+    // touching any output buffer.
+    let visible: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if vis_mask[i] != 0u8 {
+            if mesh_ids[i].to_u64() >= nm {
+                return -1i32
+            }
+            visible = visible + 1u64
+        }
+        i = i + 1u64
+    }
+    if visible > out_order.len() {
+        return -1i32
+    }
+
+    // Pass 2: clear per-mesh counts.
+    let m: u64 = 0u64
+    while m < nm {
+        mesh_counts[m] = 0u32
+        m = m + 1u64
+    }
+
+    // Pass 3: histogram visible instances per mesh.
+    i = 0u64
+    while i < n {
+        if vis_mask[i] != 0u8 {
+            let mid = mesh_ids[i].to_u64()
+            mesh_counts[mid] = mesh_counts[mid] + 1u32
+        }
+        i = i + 1u64
+    }
+
+    // Pass 4: exclusive prefix sum -> starting offsets.
+    let running: u32 = 0u32
+    m = 0u64
+    while m < nm {
+        mesh_offsets[m] = running
+        running = running + mesh_counts[m]
+        m = m + 1u64
+    }
+
+    // Pass 5: stable scatter using offsets as advancing cursors.
+    i = 0u64
+    while i < n {
+        if vis_mask[i] != 0u8 {
+            let mid = mesh_ids[i].to_u64()
+            let pos = mesh_offsets[mid].to_u64()
+            out_order[pos] = i.to_u32()
+            mesh_offsets[mid] = mesh_offsets[mid] + 1u32
+        }
+        i = i + 1u64
+    }
+
+    // Pass 6: rewind cursors back to each mesh's range start.
+    m = 0u64
+    while m < nm {
+        mesh_offsets[m] = mesh_offsets[m] - mesh_counts[m]
+        m = m + 1u64
+    }
+    visible.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: emit non-empty 5-word DrawIndexedIndirect commands.
+//
+// For each mesh m in 0..mesh_count with `mesh_counts[m] != 0`, emits one
+// record into out_args5:
+//   {mesh_index_counts[m], mesh_counts[m], mesh_first_idx[m], 0,
+//    mesh_offsets[m]}
+// i.e. {index_count, instance_count, first_index, base_vertex=0,
+//       first_instance}. Meshes with zero visible instances are skipped.
+// Output capacity is bounded by both `out_args5.len() / 5` and `max_cmds`.
+//
+// Returns the number of emitted commands, 0 when every mesh is empty (or
+// `mesh_count == 0`), or -1 on OOB / capacity failure (output untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_build_instanced_indirect_cmds(
+    mesh_index_counts: [u32],
+    mesh_first_idx: [u32],
+    mesh_counts: [u32],
+    mesh_offsets: [u32],
+    mesh_count: u32,
+    mut out_args5: [u32],
+    max_cmds: u32,
+) -> i32 {
+    let n = mesh_count.to_u64()
+    if n > mesh_index_counts.len() || n > mesh_first_idx.len() ||
+        n > mesh_counts.len() || n > mesh_offsets.len() {
+        return -1i32
+    }
+
+    // Pass 1: count non-empty meshes before writing any output.
+    let nonempty: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if mesh_counts[i] != 0u32 {
+            nonempty = nonempty + 1u64
+        }
+        i = i + 1u64
+    }
+    let out_cap = out_args5.len() / INST_B_INDIRECT_WORDS
+    let max_cap = max_cmds.to_u64()
+    let capacity = if out_cap < max_cap { out_cap } else { max_cap }
+    if nonempty > capacity || nonempty > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if nonempty == 0u64 {
+        return 0i32
+    }
+
+    // Pass 2: emit one DrawIndexedIndirect record per non-empty mesh.
+    let dst: u64 = 0u64
+    i = 0u64
+    while i < n {
+        let instance_count = mesh_counts[i]
+        if instance_count != 0u32 {
+            let at = dst * INST_B_INDIRECT_WORDS
+            out_args5[at] = mesh_index_counts[i]
+            out_args5[at + 1u64] = instance_count
+            out_args5[at + 2u64] = mesh_first_idx[i]
+            out_args5[at + 3u64] = 0u32
+            out_args5[at + 4u64] = mesh_offsets[i]
+            dst = dst + 1u64
+        }
+        i = i + 1u64
+    }
+    nonempty.to_i32()
+}

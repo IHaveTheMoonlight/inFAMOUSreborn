@@ -1,0 +1,638 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for instance_batch_fast.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn inst_b_t_zero_alloc_pack(
+    mats16: [f32],
+    vis_mask: [u8],
+    count: u32,
+    mut out_mats12: [f32],
+    max_out: u32,
+) -> i32 {
+    native_rsx_pack_instances_4x3_filtered(
+        mats16, vis_mask, count, mut out_mats12, max_out,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn inst_b_t_zero_alloc_group(
+    mesh_ids: [u32],
+    vis_mask: [u8],
+    count: u32,
+    max_meshes: u32,
+    mut mesh_counts: [u32],
+    mut mesh_offsets: [u32],
+    mut out_order: [u32],
+) -> i32 {
+    native_rsx_group_instances_by_mesh(
+        mesh_ids, vis_mask, count, max_meshes,
+        mut mesh_counts, mut mesh_offsets, mut out_order,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn inst_b_t_zero_alloc_indirect(
+    mesh_index_counts: [u32],
+    mesh_first_idx: [u32],
+    mesh_counts: [u32],
+    mesh_offsets: [u32],
+    mesh_count: u32,
+    mut out_args5: [u32],
+    max_cmds: u32,
+) -> i32 {
+    native_rsx_build_instanced_indirect_cmds(
+        mesh_index_counts, mesh_first_idx, mesh_counts, mesh_offsets,
+        mesh_count, mut out_args5, max_cmds,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: visible 4x4 -> 4x3 instance packing
+// ----------------------------------------------------------------------------
+
+test "instance_batch pack 4x3 all-visible" {
+    // 3 matrices, each 16 floats: element k of instance i is i*100 + k.
+    let mats: [f32; 48] = [0.0f32; 48]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let k: u64 = 0u64
+        while k < 16u64 {
+            mats[i * 16u64 + k] = (i * 100u64 + k).to_f32()
+            k += 1u64
+        }
+        i += 1u64
+    }
+    let vis: [u8; 3] = [1u8, 1u8, 1u8]
+    let out: [f32; 48] = [-99.0f32; 48]
+    let rc = native_rsx_pack_instances_4x3_filtered(
+        mats, vis, 3u32, mut out, 4u32,
+    )
+    assert rc == 3i32
+    i = 0u64
+    while i < 3u64 {
+        let p: u64 = 0u64
+        while p < 12u64 {
+            let row = p / 3u64
+            let col = p % 3u64
+            let src_k = row * 4u64 + col
+            assert out[i * 12u64 + p] == (i * 100u64 + src_k).to_f32()
+            p += 1u64
+        }
+        i += 1u64
+    }
+    // Capacity beyond the packed count stays untouched.
+    i = 36u64
+    while i < 48u64 {
+        assert out[i] == -99.0f32
+        i += 1u64
+    }
+}
+
+test "instance_batch pack 4x3 half-visible and non-one mask values" {
+    // 5 matrices; mask values 1 and 2 are both visible, 0 is hidden.
+    let mats: [f32; 80] = [0.0f32; 80]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let k: u64 = 0u64
+        while k < 16u64 {
+            mats[i * 16u64 + k] = (i * 100u64 + k).to_f32()
+            k += 1u64
+        }
+        i += 1u64
+    }
+    let vis: [u8; 5] = [1u8, 0u8, 2u8, 0u8, 1u8]
+    let out: [f32; 48] = [-99.0f32; 48]
+    let rc = native_rsx_pack_instances_4x3_filtered(
+        mats, vis, 5u32, mut out, 3u32,
+    )
+    assert rc == 3i32
+    // Visible source instances are 0, 2, 4 packed in order.
+    let src_ids: [u64; 3] = [0u64, 2u64, 4u64]
+    let j: u64 = 0u64
+    while j < 3u64 {
+        let src_inst = src_ids[j]
+        let p: u64 = 0u64
+        while p < 12u64 {
+            let row = p / 3u64
+            let col = p % 3u64
+            let src_k = row * 4u64 + col
+            assert out[j * 12u64 + p] == (src_inst * 100u64 + src_k).to_f32()
+            p += 1u64
+        }
+        j += 1u64
+    }
+    i = 36u64
+    while i < 48u64 {
+        assert out[i] == -99.0f32
+        i += 1u64
+    }
+
+    // Exact output capacity (3 instances -> 36 floats) succeeds.
+    let tight: [f32; 36] = [0.0f32; 36]
+    assert native_rsx_pack_instances_4x3_filtered(
+        mats, vis, 5u32, mut tight, 3u32,
+    ) == 3i32
+    assert tight[0] == 0.0f32
+    assert tight[11] == 14.0f32
+    assert tight[12] == 200.0f32
+    assert tight[35] == 414.0f32
+}
+
+test "instance_batch pack 4x3 none-visible and zero count" {
+    let mats: [f32; 64] = [0.0f32; 64]
+    let vis_none: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let out: [f32; 24] = [-7.0f32; 24]
+    // max_out == 0 is fine when nothing is visible.
+    assert native_rsx_pack_instances_4x3_filtered(
+        mats, vis_none, 4u32, mut out, 0u32,
+    ) == 0i32
+    let k: u64 = 0u64
+    while k < 24u64 {
+        assert out[k] == -7.0f32
+        k += 1u64
+    }
+
+    // count == 0 writes nothing and returns 0.
+    let vis_two: [u8; 2] = [1u8, 1u8]
+    assert native_rsx_pack_instances_4x3_filtered(
+        mats, vis_two, 0u32, mut out, 4u32,
+    ) == 0i32
+    k = 0u64
+    while k < 24u64 {
+        assert out[k] == -7.0f32
+        k += 1u64
+    }
+}
+
+test "instance_batch pack 4x3 rejects OOB and capacity failures" {
+    let mats32: [f32; 32] = [0.0f32; 32]
+    let mats48: [f32; 48] = [0.0f32; 48]
+    let vis2: [u8; 2] = [1u8, 1u8]
+    let vis3: [u8; 3] = [1u8, 1u8, 1u8]
+    let out: [f32; 24] = [-123.0f32; 24]
+
+    // Source mats16 too short for count (needs 32 floats, has 31).
+    let short_mats: [f32; 31] = [0.0f32; 31]
+    assert native_rsx_pack_instances_4x3_filtered(
+        short_mats, vis2, 2u32, mut out, 4u32,
+    ) == -1i32
+    assert out[0] == -123.0f32
+    assert out[23] == -123.0f32
+
+    // vis_mask too short for count.
+    assert native_rsx_pack_instances_4x3_filtered(
+        mats48, vis2, 3u32, mut out, 4u32,
+    ) == -1i32
+    assert out[0] == -123.0f32
+    assert out[23] == -123.0f32
+
+    // Output slice holds only 1 full 12-float record, 2 visible.
+    let short_out: [f32; 23] = [-123.0f32; 23]
+    assert native_rsx_pack_instances_4x3_filtered(
+        mats32, vis2, 2u32, mut short_out, 4u32,
+    ) == -1i32
+    assert short_out[0] == -123.0f32
+    assert short_out[22] == -123.0f32
+
+    // max_out smaller than visible count.
+    assert native_rsx_pack_instances_4x3_filtered(
+        mats32, vis2, 2u32, mut out, 1u32,
+    ) == -1i32
+    assert out[0] == -123.0f32
+    assert out[23] == -123.0f32
+
+    // max_out == 0 with one visible instance.
+    let one_vis: [u8; 1] = [1u8]
+    assert native_rsx_pack_instances_4x3_filtered(
+        mats32, one_vis, 1u32, mut out, 0u32,
+    ) == -1i32
+    assert out[0] == -123.0f32
+
+    // count > i32 range rejected before any offset math.
+    assert native_rsx_pack_instances_4x3_filtered(
+        mats32, vis2, 0x80000000u32, mut out, 4u32,
+    ) == -1i32
+    assert out[0] == -123.0f32
+    assert out[23] == -123.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: counting-scatter grouping by mesh id
+// ----------------------------------------------------------------------------
+
+test "instance_batch group multi-mesh counting-scatter" {
+    let mesh_ids: [u32; 8] = [2u32, 0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 1u32]
+    let vis: [u8; 8] = [1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8]
+    // Extra slots past max_meshes / visible count must stay untouched.
+    let counts: [u32; 6] = [0xAAu32; 6]
+    let offsets: [u32; 6] = [0xBBu32; 6]
+    let order: [u32; 10] = [0xCCu32; 10]
+    let rc = native_rsx_group_instances_by_mesh(
+        mesh_ids, vis, 8u32, 4u32, mut counts, mut offsets, mut order,
+    )
+    assert rc == 8i32
+    assert counts[0] == 2u32
+    assert counts[1] == 2u32
+    assert counts[2] == 3u32
+    assert counts[3] == 1u32
+    assert counts[4] == 0xAAu32
+    assert counts[5] == 0xAAu32
+    assert offsets[0] == 0u32
+    assert offsets[1] == 2u32
+    assert offsets[2] == 4u32
+    assert offsets[3] == 7u32
+    assert offsets[4] == 0xBBu32
+    assert offsets[5] == 0xBBu32
+    let expected: [u32; 8] = [1u32, 4u32, 2u32, 7u32, 0u32, 3u32, 5u32, 6u32]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert order[i] == expected[i]
+        i += 1u64
+    }
+    assert order[8] == 0xCCu32
+    assert order[9] == 0xCCu32
+}
+
+test "instance_batch group half-visible and empty meshes" {
+    let mesh_ids: [u32; 8] = [2u32, 0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 1u32]
+    let vis: [u8; 8] = [1u8, 0u8, 1u8, 0u8, 1u8, 1u8, 0u8, 1u8]
+    let counts: [u32; 4] = [9u32; 4]
+    let offsets: [u32; 4] = [9u32; 4]
+    let order: [u32; 8] = [9u32; 8]
+    let rc = native_rsx_group_instances_by_mesh(
+        mesh_ids, vis, 8u32, 4u32, mut counts, mut offsets, mut order,
+    )
+    // Visible source indices: 0(mesh2), 2(mesh1), 4(mesh0), 5(mesh2), 7(mesh1).
+    assert rc == 5i32
+    assert counts[0] == 1u32
+    assert counts[1] == 2u32
+    assert counts[2] == 2u32
+    assert counts[3] == 0u32
+    assert offsets[0] == 0u32
+    assert offsets[1] == 1u32
+    assert offsets[2] == 3u32
+    assert offsets[3] == 5u32
+    let expected: [u32; 5] = [4u32, 2u32, 7u32, 0u32, 5u32]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        assert order[i] == expected[i]
+        i += 1u64
+    }
+    while i < 8u64 {
+        assert order[i] == 9u32
+        i += 1u64
+    }
+}
+
+test "instance_batch group none-visible and zero count" {
+    let mesh_ids: [u32; 4] = [0u32, 1u32, 0u32, 1u32]
+    let vis_none: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let counts: [u32; 2] = [9u32; 2]
+    let offsets: [u32; 2] = [9u32; 2]
+    let order: [u32; 4] = [9u32; 4]
+    assert native_rsx_group_instances_by_mesh(
+        mesh_ids, vis_none, 4u32, 2u32, mut counts, mut offsets, mut order,
+    ) == 0i32
+    assert counts[0] == 0u32
+    assert counts[1] == 0u32
+    assert offsets[0] == 0u32
+    assert offsets[1] == 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert order[i] == 9u32
+        i += 1u64
+    }
+
+    // count == 0: counts/offsets are cleared/prefix-filled, order untouched.
+    let vis_two: [u8; 2] = [1u8, 1u8]
+    let counts2: [u32; 2] = [9u32; 2]
+    let offsets2: [u32; 2] = [9u32; 2]
+    assert native_rsx_group_instances_by_mesh(
+        mesh_ids, vis_two, 0u32, 2u32, mut counts2, mut offsets2, mut order,
+    ) == 0i32
+    assert counts2[0] == 0u32
+    assert counts2[1] == 0u32
+    assert offsets2[0] == 0u32
+    assert offsets2[1] == 0u32
+    i = 0u64
+    while i < 4u64 {
+        assert order[i] == 9u32
+        i += 1u64
+    }
+}
+
+test "instance_batch group rejects OOB and invalid mesh ids untouched" {
+    let counts: [u32; 2] = [0x55u32; 2]
+    let offsets: [u32; 2] = [0x66u32; 2]
+    let order: [u32; 4] = [0x77u32; 4]
+
+    // mesh_ids too short for count.
+    let ids_short: [u32; 2] = [0u32, 1u32]
+    let vis3: [u8; 3] = [1u8, 1u8, 1u8]
+    assert native_rsx_group_instances_by_mesh(
+        ids_short, vis3, 3u32, 2u32, mut counts, mut offsets, mut order,
+    ) == -1i32
+    assert counts[0] == 0x55u32
+    assert offsets[0] == 0x66u32
+    assert order[0] == 0x77u32
+
+    // vis_mask too short for count.
+    let ids3: [u32; 3] = [0u32, 1u32, 0u32]
+    let vis_short: [u8; 2] = [1u8, 1u8]
+    assert native_rsx_group_instances_by_mesh(
+        ids3, vis_short, 3u32, 2u32, mut counts, mut offsets, mut order,
+    ) == -1i32
+    assert counts[0] == 0x55u32
+    assert offsets[0] == 0x66u32
+    assert order[0] == 0x77u32
+
+    // Visible mesh_id >= max_meshes fails before any output mutation.
+    let ids_bad: [u32; 3] = [0u32, 1u32, 2u32]
+    assert native_rsx_group_instances_by_mesh(
+        ids_bad, vis3, 3u32, 2u32, mut counts, mut offsets, mut order,
+    ) == -1i32
+    assert counts[0] == 0x55u32
+    assert counts[1] == 0x55u32
+    assert offsets[0] == 0x66u32
+    assert offsets[1] == 0x66u32
+    assert order[0] == 0x77u32
+
+    // max_meshes exceeds mesh_counts slice length.
+    let counts3: [u32; 3] = [0x55u32; 3]
+    let offsets3: [u32; 3] = [0x66u32; 3]
+    assert native_rsx_group_instances_by_mesh(
+        ids_bad, vis3, 3u32, 3u32, mut counts, mut offsets3, mut order,
+    ) == -1i32
+    assert counts[0] == 0x55u32
+    assert offsets3[0] == 0x66u32
+    assert order[0] == 0x77u32
+
+    // max_meshes exceeds mesh_offsets slice length.
+    assert native_rsx_group_instances_by_mesh(
+        ids_bad, vis3, 3u32, 3u32, mut counts3, mut offsets, mut order,
+    ) == -1i32
+    assert counts3[0] == 0x55u32
+    assert offsets[0] == 0x66u32
+    assert order[0] == 0x77u32
+
+    // out_order shorter than visible count.
+    let order_short: [u32; 2] = [0x77u32; 2]
+    assert native_rsx_group_instances_by_mesh(
+        ids3, vis3, 3u32, 2u32, mut counts, mut offsets, mut order_short,
+    ) == -1i32
+    assert counts[0] == 0x55u32
+    assert counts[1] == 0x55u32
+    assert offsets[0] == 0x66u32
+    assert offsets[1] == 0x66u32
+    assert order_short[0] == 0x77u32
+    assert order_short[1] == 0x77u32
+
+    // count > i32 range rejected before any offset math.
+    assert native_rsx_group_instances_by_mesh(
+        ids3, vis3, 0x80000000u32, 2u32,
+        mut counts, mut offsets, mut order,
+    ) == -1i32
+    assert counts[0] == 0x55u32
+    assert order[0] == 0x77u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: non-empty DrawIndexedIndirect command emission
+// ----------------------------------------------------------------------------
+
+test "instance_batch indirect skips empty meshes" {
+    let idx_counts: [u32; 5] = [36u32, 24u32, 18u32, 12u32, 6u32]
+    let first_idx: [u32; 5] = [100u32, 200u32, 300u32, 400u32, 500u32]
+    let counts: [u32; 5] = [3u32, 0u32, 2u32, 0u32, 1u32]
+    let offsets: [u32; 5] = [0u32, 3u32, 3u32, 5u32, 5u32]
+    let out: [u32; 20] = [0xEEu32; 20]
+    let rc = native_rsx_build_instanced_indirect_cmds(
+        idx_counts, first_idx, counts, offsets, 5u32, mut out, 4u32,
+    )
+    assert rc == 3i32
+    // Mesh 0 -> record 0.
+    assert out[0] == 36u32
+    assert out[1] == 3u32
+    assert out[2] == 100u32
+    assert out[3] == 0u32
+    assert out[4] == 0u32
+    // Mesh 2 -> record 1 (mesh 1 skipped).
+    assert out[5] == 18u32
+    assert out[6] == 2u32
+    assert out[7] == 300u32
+    assert out[8] == 0u32
+    assert out[9] == 3u32
+    // Mesh 4 -> record 2 (mesh 3 skipped).
+    assert out[10] == 6u32
+    assert out[11] == 1u32
+    assert out[12] == 500u32
+    assert out[13] == 0u32
+    assert out[14] == 5u32
+    let i: u64 = 15u64
+    while i < 20u64 {
+        assert out[i] == 0xEEu32
+        i += 1u64
+    }
+}
+
+test "instance_batch indirect all-empty and zero mesh count" {
+    let idx_counts: [u32; 3] = [12u32, 24u32, 36u32]
+    let first_idx: [u32; 3] = [0u32, 12u32, 36u32]
+    let counts: [u32; 3] = [0u32, 0u32, 0u32]
+    let offsets: [u32; 3] = [0u32, 0u32, 0u32]
+    let out: [u32; 10] = [0xEEu32; 10]
+    assert native_rsx_build_instanced_indirect_cmds(
+        idx_counts, first_idx, counts, offsets, 3u32, mut out, 1u32,
+    ) == 0i32
+    let i: u64 = 0u64
+    while i < 10u64 {
+        assert out[i] == 0xEEu32
+        i += 1u64
+    }
+
+    // mesh_count == 0 emits nothing.
+    assert native_rsx_build_instanced_indirect_cmds(
+        idx_counts, first_idx, counts, offsets, 0u32, mut out, 2u32,
+    ) == 0i32
+    i = 0u64
+    while i < 10u64 {
+        assert out[i] == 0xEEu32
+        i += 1u64
+    }
+}
+
+test "instance_batch indirect rejects OOB and capacity failures" {
+    let idx_counts: [u32; 3] = [6u32, 9u32, 12u32]
+    let first_idx: [u32; 3] = [10u32, 20u32, 30u32]
+    let counts: [u32; 3] = [1u32, 1u32, 0u32]
+    let offsets: [u32; 3] = [0u32, 1u32, 2u32]
+    let out: [u32; 10] = [0x77u32; 10]
+
+    // Each input slice too short for mesh_count = 3.
+    let idx_short: [u32; 2] = [6u32, 9u32]
+    assert native_rsx_build_instanced_indirect_cmds(
+        idx_short, first_idx, counts, offsets, 3u32, mut out, 2u32,
+    ) == -1i32
+    assert out[0] == 0x77u32
+
+    let first_short: [u32; 2] = [10u32, 20u32]
+    assert native_rsx_build_instanced_indirect_cmds(
+        idx_counts, first_short, counts, offsets, 3u32, mut out, 2u32,
+    ) == -1i32
+    assert out[0] == 0x77u32
+
+    let counts_short: [u32; 2] = [1u32, 1u32]
+    assert native_rsx_build_instanced_indirect_cmds(
+        idx_counts, first_idx, counts_short, offsets, 3u32, mut out, 2u32,
+    ) == -1i32
+    assert out[0] == 0x77u32
+
+    let offsets_short: [u32; 2] = [0u32, 1u32]
+    assert native_rsx_build_instanced_indirect_cmds(
+        idx_counts, first_idx, counts, offsets_short, 3u32, mut out, 2u32,
+    ) == -1i32
+    assert out[0] == 0x77u32
+
+    // 2 non-empty meshes but out_args5 holds only 1 record (9 words).
+    let out_short: [u32; 9] = [0x77u32; 9]
+    assert native_rsx_build_instanced_indirect_cmds(
+        idx_counts, first_idx, counts, offsets, 3u32, mut out_short, 2u32,
+    ) == -1i32
+    let i: u64 = 0u64
+    while i < 9u64 {
+        assert out_short[i] == 0x77u32
+        i += 1u64
+    }
+
+    // max_cmds smaller than non-empty mesh count.
+    assert native_rsx_build_instanced_indirect_cmds(
+        idx_counts, first_idx, counts, offsets, 3u32, mut out, 1u32,
+    ) == -1i32
+    i = 0u64
+    while i < 10u64 {
+        assert out[i] == 0x77u32
+        i += 1u64
+    }
+
+    // max_cmds == 0 with a non-empty mesh.
+    assert native_rsx_build_instanced_indirect_cmds(
+        idx_counts, first_idx, counts, offsets, 3u32, mut out, 0u32,
+    ) == -1i32
+    assert out[0] == 0x77u32
+}
+
+test "instance_batch group then indirect end-to-end" {
+    let mesh_ids: [u32; 6] = [1u32, 0u32, 1u32, 2u32, 0u32, 1u32]
+    let vis: [u8; 6] = [1u8, 1u8, 1u8, 1u8, 0u8, 1u8]
+    let counts: [u32; 4] = [0u32; 4]
+    let offsets: [u32; 4] = [0u32; 4]
+    let order: [u32; 6] = [0u32; 6]
+    assert native_rsx_group_instances_by_mesh(
+        mesh_ids, vis, 6u32, 4u32, mut counts, mut offsets, mut order,
+    ) == 5i32
+    // Mesh 0: {1}; mesh 1: {0, 2, 5}; mesh 2: {3}; mesh 3: {}.
+    assert counts[0] == 1u32
+    assert counts[1] == 3u32
+    assert counts[2] == 1u32
+    assert counts[3] == 0u32
+    assert offsets[0] == 0u32
+    assert offsets[1] == 1u32
+    assert offsets[2] == 4u32
+    assert offsets[3] == 5u32
+    assert order[0] == 1u32
+    assert order[1] == 0u32
+    assert order[2] == 2u32
+    assert order[3] == 5u32
+    assert order[4] == 3u32
+
+    let idx_counts: [u32; 4] = [12u32, 24u32, 6u32, 99u32]
+    let first_idx: [u32; 4] = [100u32, 200u32, 300u32, 400u32]
+    let out: [u32; 15] = [0u32; 15]
+    assert native_rsx_build_instanced_indirect_cmds(
+        idx_counts, first_idx, counts, offsets, 4u32, mut out, 4u32,
+    ) == 3i32
+    // Command 0: mesh 0.
+    assert out[0] == 12u32
+    assert out[1] == 1u32
+    assert out[2] == 100u32
+    assert out[3] == 0u32
+    assert out[4] == 0u32
+    // Command 1: mesh 1.
+    assert out[5] == 24u32
+    assert out[6] == 3u32
+    assert out[7] == 200u32
+    assert out[8] == 0u32
+    assert out[9] == 1u32
+    // Command 2: mesh 2.
+    assert out[10] == 6u32
+    assert out[11] == 1u32
+    assert out[12] == 300u32
+    assert out[13] == 0u32
+    assert out[14] == 4u32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "instance_batch kernels run under @budget(max_heap_allocs: 0)" {
+    // Pack 2 visible matrices out of 3.
+    let mats: [f32; 48] = [0.0f32; 48]
+    let i: u64 = 0u64
+    while i < 48u64 {
+        mats[i] = i.to_f32()
+        i += 1u64
+    }
+    let vis: [u8; 3] = [1u8, 0u8, 1u8]
+    let packed: [f32; 24] = [0.0f32; 24]
+    assert inst_b_t_zero_alloc_pack(
+        mats, vis, 3u32, mut packed, 2u32,
+    ) == 2i32
+    assert packed[0] == 0.0f32
+    assert packed[2] == 2.0f32
+    assert packed[3] == 4.0f32
+    assert packed[11] == 14.0f32
+    assert packed[12] == 32.0f32
+    assert packed[14] == 34.0f32
+    assert packed[15] == 36.0f32
+    assert packed[23] == 46.0f32
+
+    // Group 4 visible instances across 2 meshes.
+    let mesh_ids: [u32; 4] = [1u32, 0u32, 1u32, 1u32]
+    let vis4: [u8; 4] = [1u8, 1u8, 1u8, 1u8]
+    let counts: [u32; 2] = [0u32; 2]
+    let offsets: [u32; 2] = [0u32; 2]
+    let order: [u32; 4] = [0u32; 4]
+    assert inst_b_t_zero_alloc_group(
+        mesh_ids, vis4, 4u32, 2u32, mut counts, mut offsets, mut order,
+    ) == 4i32
+    assert counts[0] == 1u32
+    assert counts[1] == 3u32
+    assert offsets[0] == 0u32
+    assert offsets[1] == 1u32
+    assert order[0] == 1u32
+    assert order[1] == 0u32
+    assert order[2] == 2u32
+    assert order[3] == 3u32
+
+    // Emit indirect commands from the grouped output.
+    let idx_counts: [u32; 2] = [18u32, 30u32]
+    let first_idx: [u32; 2] = [0u32, 18u32]
+    let cmds: [u32; 10] = [0u32; 10]
+    assert inst_b_t_zero_alloc_indirect(
+        idx_counts, first_idx, counts, offsets, 2u32, mut cmds, 2u32,
+    ) == 2i32
+    assert cmds[0] == 18u32
+    assert cmds[1] == 1u32
+    assert cmds[2] == 0u32
+    assert cmds[3] == 0u32
+    assert cmds[4] == 0u32
+    assert cmds[5] == 30u32
+    assert cmds[6] == 3u32
+    assert cmds[7] == 18u32
+    assert cmds[8] == 0u32
+    assert cmds[9] == 1u32
+}

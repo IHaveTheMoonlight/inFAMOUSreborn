@@ -1,0 +1,285 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX screen-space velocity reduction & dilation kernels
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.f32` and `std.u32` operations. No architecture- or vendor-specific
+// intrinsics are used:
+//   1. Clip-space position pairs -> screen-space pixel velocity batch
+//   2. 16x16 tile max-velocity reduction (partial edge tiles supported)
+//   3. 3x3 clamped-neighborhood tile max-velocity dilation
+//
+// Every kernel validates all parameters and slice bounds before writing;
+// rejected calls return -1 and leave the destination untouched. Invalid clip
+// samples and NaN velocity samples fail closed to (0, 0).
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Kernel 1: clip-space position pairs -> screen-space pixel velocity batch.
+//
+// `cur_clip4` and `prev_clip4` hold `count` clip-space positions laid out as
+// (x, y, z, w). For each sample:
+//   cur_ndc  = (cx / cw, cy / cw)
+//   prev_ndc = (px / pw, py / pw)
+//   vx = (cur_ndc.x  - prev_ndc.x) * 0.5 * vp_w
+//   vy = (prev_ndc.y - cur_ndc.y ) * 0.5 * vp_h   (Y-down screen pixels)
+// The vector is radially clamped so sqrt(vx^2 + vy^2) <= max_vel_px.
+//
+// Samples with any NaN component, or with |cur_w| or |prev_w| below 1e-6,
+// emit (0, 0). Non-finite derived velocities also emit (0, 0).
+//
+// Returns count, or -1 on invalid parameters, oversized count, or short
+// slices (output untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_vel_from_clip_batch(
+    cur_clip4: [f32],
+    prev_clip4: [f32],
+    count: u32,
+    vp_w: f32,
+    vp_h: f32,
+    max_vel_px: f32,
+    mut out_vel2: [f32],
+) -> i32 {
+    if !std.f32.is_finite(vp_w) || !std.f32.is_finite(vp_h) ||
+        !std.f32.is_finite(max_vel_px) {
+        return -1i32
+    }
+    if vp_w <= 0.0f32 || vp_h <= 0.0f32 || max_vel_px < 0.0f32 {
+        return -1i32
+    }
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+
+    let n = count.to_u64()
+    if cur_clip4.len() < n * 4u64 ||
+        prev_clip4.len() < n * 4u64 ||
+        out_vel2.len() < n * 2u64 {
+        return -1i32
+    }
+
+    let half_w = 0.5f32 * vp_w
+    let half_h = 0.5f32 * vp_h
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 4u64
+        let cx = cur_clip4[base]
+        let cy = cur_clip4[base + 1u64]
+        let cz = cur_clip4[base + 2u64]
+        let cw = cur_clip4[base + 3u64]
+        let px = prev_clip4[base]
+        let py = prev_clip4[base + 1u64]
+        let pz = prev_clip4[base + 2u64]
+        let pw = prev_clip4[base + 3u64]
+
+        let invalid = std.f32.is_nan(cx) || std.f32.is_nan(cy) ||
+            std.f32.is_nan(cz) || std.f32.is_nan(cw) ||
+            std.f32.is_nan(px) || std.f32.is_nan(py) ||
+            std.f32.is_nan(pz) || std.f32.is_nan(pw) ||
+            std.f32.abs(cw) < 1e-6f32 || std.f32.abs(pw) < 1e-6f32
+
+        let o = i * 2u64
+        if invalid {
+            out_vel2[o] = 0.0f32
+            out_vel2[o + 1u64] = 0.0f32
+        } else {
+            let cur_x = cx / cw
+            let cur_y = cy / cw
+            let prev_x = px / pw
+            let prev_y = py / pw
+            let vx = (cur_x - prev_x) * half_w
+            let vy = (prev_y - cur_y) * half_h
+
+            if !std.f32.is_finite(vx) || !std.f32.is_finite(vy) {
+                out_vel2[o] = 0.0f32
+                out_vel2[o + 1u64] = 0.0f32
+            } else {
+                let speed = std.f32.sqrt(vx * vx + vy * vy)
+                if speed > max_vel_px {
+                    let scale = max_vel_px / speed
+                    out_vel2[o] = vx * scale
+                    out_vel2[o + 1u64] = vy * scale
+                } else {
+                    out_vel2[o] = vx
+                    out_vel2[o + 1u64] = vy
+                }
+            }
+        }
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 16x16 tile max-velocity reduction.
+//
+// `vel2` holds width * height pixel velocities as interleaved (vx, vy) pairs.
+// The image is partitioned into ceil(width / 16) x ceil(height / 16) tiles;
+// tiles on the right/bottom edge are clipped to the image bounds. For each
+// tile the pixel velocity with the largest squared magnitude vx^2 + vy^2 is
+// written to `out_tile_vel2` in row-major tile order. NaN velocity samples
+// are ignored; a tile with no valid samples emits (0, 0).
+//
+// Returns the total tile count, or -1 on invalid dimensions, oversized tile
+// count, or short slices (output untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_vel_tile_max_16x16(
+    vel2: [f32],
+    width: u32,
+    height: u32,
+    mut out_tile_vel2: [f32],
+) -> i32 {
+    if width == 0u32 || height == 0u32 {
+        return -1i32
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let pixels = w * h
+    if pixels > 0x7FFFFFFFFFFFFFFFu64 {
+        return -1i32
+    }
+    let tiles_x = (w + 15u64) / 16u64
+    let tiles_y = (h + 15u64) / 16u64
+    let total_tiles = tiles_x * tiles_y
+    if total_tiles > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if vel2.len() < pixels * 2u64 ||
+        out_tile_vel2.len() < total_tiles * 2u64 {
+        return -1i32
+    }
+
+    let ty: u64 = 0u64
+    while ty < tiles_y {
+        let y0 = ty * 16u64
+        let y1 = if y0 + 16u64 < h { y0 + 16u64 } else { h }
+        let tx: u64 = 0u64
+        while tx < tiles_x {
+            let x0 = tx * 16u64
+            let x1 = if x0 + 16u64 < w { x0 + 16u64 } else { w }
+            let best_vx = 0.0f32
+            let best_vy = 0.0f32
+            let best_mag = -1.0f32
+            let y = y0
+            while y < y1 {
+                let row = y * w
+                let x = x0
+                while x < x1 {
+                    let off = (row + x) * 2u64
+                    let vx = vel2[off]
+                    let vy = vel2[off + 1u64]
+                    if !std.f32.is_nan(vx) && !std.f32.is_nan(vy) {
+                        let mag = vx * vx + vy * vy
+                        if mag > best_mag {
+                            best_mag = mag
+                            best_vx = vx
+                            best_vy = vy
+                        }
+                    }
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            let tile = ty * tiles_x + tx
+            let o = tile * 2u64
+            out_tile_vel2[o] = best_vx
+            out_tile_vel2[o + 1u64] = best_vy
+            tx += 1u64
+        }
+        ty += 1u64
+    }
+    total_tiles.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: 3x3 clamped-neighborhood tile max-velocity dilation.
+//
+// For every tile (tx, ty) in a tiles_x x tiles_y grid, scans the 3x3
+// neighborhood with coordinates clamped to [0..tiles_x-1] x [0..tiles_y-1]
+// and writes the velocity vector with the largest squared magnitude to
+// `out_dilated2` in row-major tile order. NaN tile samples are ignored; a
+// neighborhood with no valid samples emits (0, 0). Reads only `tile_vel2`, so
+// the result is a single-pass dilation.
+//
+// Returns tiles_x * tiles_y, or -1 on invalid dimensions, oversized tile
+// count, or short slices (output untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_vel_tile_neighbor_max_3x3(
+    tile_vel2: [f32],
+    tiles_x: u32,
+    tiles_y: u32,
+    mut out_dilated2: [f32],
+) -> i32 {
+    if tiles_x == 0u32 || tiles_y == 0u32 {
+        return -1i32
+    }
+    let tx_count = tiles_x.to_u64()
+    let ty_count = tiles_y.to_u64()
+    let total = tx_count * ty_count
+    if total > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if tile_vel2.len() < total * 2u64 ||
+        out_dilated2.len() < total * 2u64 {
+        return -1i32
+    }
+
+    let ty: u64 = 0u64
+    while ty < ty_count {
+        let tx: u64 = 0u64
+        while tx < tx_count {
+            let best_vx = 0.0f32
+            let best_vy = 0.0f32
+            let best_mag = -1.0f32
+            let dy: u32 = 0u32
+            while dy < 3u32 {
+                let ny = if ty == 0u64 && dy == 0u32 {
+                    0u64
+                } else if ty + 1u64 >= ty_count && dy == 2u32 {
+                    ty_count - 1u64
+                } else {
+                    ty + dy.to_u64() - 1u64
+                }
+                let dx: u32 = 0u32
+                while dx < 3u32 {
+                    let nx = if tx == 0u64 && dx == 0u32 {
+                        0u64
+                    } else if tx + 1u64 >= tx_count && dx == 2u32 {
+                        tx_count - 1u64
+                    } else {
+                        tx + dx.to_u64() - 1u64
+                    }
+                    let off = (ny * tx_count + nx) * 2u64
+                    let vx = tile_vel2[off]
+                    let vy = tile_vel2[off + 1u64]
+                    if !std.f32.is_nan(vx) && !std.f32.is_nan(vy) {
+                        let mag = vx * vx + vy * vy
+                        if mag > best_mag {
+                            best_mag = mag
+                            best_vx = vx
+                            best_vy = vy
+                        }
+                    }
+                    dx += 1u32
+                }
+                dy += 1u32
+            }
+            let o = (ty * tx_count + tx) * 2u64
+            out_dilated2[o] = best_vx
+            out_dilated2[o + 1u64] = best_vy
+            tx += 1u64
+        }
+        ty += 1u64
+    }
+    total.to_i32()
+}

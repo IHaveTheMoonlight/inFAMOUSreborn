@@ -1,0 +1,510 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for motion_blur_vel_fast
+// ============================================================================
+
+priv const mbl_t_EPS: f32 = 1.0e-4f32
+
+@inline
+@overflow(wrap)
+priv fn mbl_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn mbl_t_put_vel(
+    mut vel2: [f32],
+    width: u32,
+    x: u32,
+    y: u32,
+    vx: f32,
+    vy: f32,
+) {
+    let off = (y.to_u64() * width.to_u64() + x.to_u64()) * 2u64
+    vel2[off] = vx
+    vel2[off + 1u64] = vy
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: clip-space -> screen-space pixel velocity
+// ----------------------------------------------------------------------------
+
+test "motion_blur_vel clip batch stationary, axis motion and Y-down sign" {
+    let cur: [f32; 20] = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 0.0f32, 0.0f32, 2.0f32,
+        0.0f32, -1.0f32, 0.0f32, 2.0f32,
+        0.0f32, 1.0f32, 0.0f32, 2.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 2.0f32,
+    ]
+    let prev: [f32; 20] = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let out: [f32; 10] = [123.0f32; 10]
+
+    let rc = native_rsx_vel_from_clip_batch(
+        cur,
+        prev,
+        5u32,
+        1920.0f32,
+        1080.0f32,
+        10000.0f32,
+        mut out,
+    )
+    assert rc == 5i32
+
+    // Stationary.
+    assert mbl_t_approx(out[0], 0.0f32, mbl_t_EPS)
+    assert mbl_t_approx(out[1], 0.0f32, mbl_t_EPS)
+    // Horizontal +480 px (NDC +0.5 across 1920 px).
+    assert mbl_t_approx(out[2], 480.0f32, mbl_t_EPS)
+    assert mbl_t_approx(out[3], 0.0f32, mbl_t_EPS)
+    // Vertical: NDC y -0.5 maps to +270 screen-down pixels.
+    assert mbl_t_approx(out[4], 0.0f32, mbl_t_EPS)
+    assert mbl_t_approx(out[5], 270.0f32, mbl_t_EPS)
+    // Vertical: NDC y +0.5 maps to -270 screen-down pixels.
+    assert mbl_t_approx(out[6], 0.0f32, mbl_t_EPS)
+    assert mbl_t_approx(out[7], -270.0f32, mbl_t_EPS)
+    // Negative horizontal.
+    assert mbl_t_approx(out[8], -480.0f32, mbl_t_EPS)
+    assert mbl_t_approx(out[9], 0.0f32, mbl_t_EPS)
+}
+
+test "motion_blur_vel clip batch radial max_vel_px clamping" {
+    let cur: [f32; 12] = [
+        1.0f32, 1.0f32, 0.0f32, 1.0f32,
+        0.1f32, 0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let prev: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let out: [f32; 6] = [123.0f32; 6]
+    let rc = native_rsx_vel_from_clip_batch(
+        cur,
+        prev,
+        3u32,
+        100.0f32,
+        100.0f32,
+        10.0f32,
+        mut out,
+    )
+    assert rc == 3i32
+
+    // Diagonal raw velocity is (50, -50); clamped radially to length 10.
+    let diag = 10.0f32 / std.f32.sqrt(2.0f32)
+    assert mbl_t_approx(out[0], diag, 1.0e-3f32)
+    assert mbl_t_approx(out[1], -diag, 1.0e-3f32)
+    let mag0 = std.f32.sqrt(out[0] * out[0] + out[1] * out[1])
+    assert mag0 <= 10.0f32 + mbl_t_EPS
+
+    // Under-limit vector is untouched: (5, 0).
+    assert mbl_t_approx(out[2], 5.0f32, mbl_t_EPS)
+    assert mbl_t_approx(out[3], 0.0f32, mbl_t_EPS)
+
+    // Axis-aligned raw (100, 0) clamps to (10, 0).
+    assert mbl_t_approx(out[4], 10.0f32, mbl_t_EPS)
+    assert mbl_t_approx(out[5], 0.0f32, mbl_t_EPS)
+
+    // max_vel_px == 0 forces every non-zero velocity to (0, 0).
+    let cur1: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let prev1: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let out1: [f32; 2] = [123.0f32; 2]
+    assert native_rsx_vel_from_clip_batch(
+        cur1,
+        prev1,
+        1u32,
+        100.0f32,
+        100.0f32,
+        0.0f32,
+        mut out1,
+    ) == 1i32
+    assert mbl_t_approx(out1[0], 0.0f32, mbl_t_EPS)
+    assert mbl_t_approx(out1[1], 0.0f32, mbl_t_EPS)
+}
+
+test "motion_blur_vel clip batch near-zero w and NaN safety" {
+    let cur: [f32; 28] = [
+        // 0: |cur_w| == 0
+        1.0f32, 1.0f32, 0.0f32, 0.0f32,
+        // 1: |prev_w| below 1e-6
+        1.0f32, 1.0f32, 0.0f32, 1.0f32,
+        // 2: negative tiny cur_w
+        1.0f32, 1.0f32, 0.0f32, -1.0e-7f32,
+        // 3: NaN in cur x
+        std.f32.NAN, 0.0f32, 0.0f32, 1.0f32,
+        // 4: NaN in prev y
+        1.0f32, 0.0f32, 0.0f32, 1.0f32,
+        // 5: NaN in cur z
+        1.0f32, 0.0f32, std.f32.NAN, 1.0f32,
+        // 6: valid control sample
+        1.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let prev: [f32; 28] = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0e-7f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.0f32, std.f32.NAN, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let out: [f32; 14] = [123.0f32; 14]
+    let rc = native_rsx_vel_from_clip_batch(
+        cur,
+        prev,
+        7u32,
+        100.0f32,
+        100.0f32,
+        1000.0f32,
+        mut out,
+    )
+    assert rc == 7i32
+
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert out[i * 2u64] == 0.0f32
+        assert out[i * 2u64 + 1u64] == 0.0f32
+        i += 1u64
+    }
+    // Control sample: NDC x +1.0 -> +50 px.
+    assert mbl_t_approx(out[12], 50.0f32, mbl_t_EPS)
+    assert mbl_t_approx(out[13], 0.0f32, mbl_t_EPS)
+}
+
+test "motion_blur_vel clip batch validation and bounds rejection" {
+    let cur: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let prev: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let out: [f32; 4] = [77.0f32; 4]
+
+    // Invalid viewport and clamp parameters.
+    assert native_rsx_vel_from_clip_batch(cur, prev, 1u32, 0.0f32, 100.0f32, 10.0f32, mut out) == -1i32
+    assert native_rsx_vel_from_clip_batch(cur, prev, 1u32, -1.0f32, 100.0f32, 10.0f32, mut out) == -1i32
+    assert native_rsx_vel_from_clip_batch(cur, prev, 1u32, std.f32.NAN, 100.0f32, 10.0f32, mut out) == -1i32
+    assert native_rsx_vel_from_clip_batch(cur, prev, 1u32, std.f32.INFINITY, 100.0f32, 10.0f32, mut out) == -1i32
+    assert native_rsx_vel_from_clip_batch(cur, prev, 1u32, 100.0f32, 0.0f32, 10.0f32, mut out) == -1i32
+    assert native_rsx_vel_from_clip_batch(cur, prev, 1u32, 100.0f32, std.f32.NAN, 10.0f32, mut out) == -1i32
+    assert native_rsx_vel_from_clip_batch(cur, prev, 1u32, 100.0f32, 100.0f32, -0.5f32, mut out) == -1i32
+    assert native_rsx_vel_from_clip_batch(cur, prev, 1u32, 100.0f32, 100.0f32, std.f32.NAN, mut out) == -1i32
+    assert native_rsx_vel_from_clip_batch(cur, prev, 1u32, 100.0f32, 100.0f32, std.f32.INFINITY, mut out) == -1i32
+
+    // Short input/output slices.
+    let cur_short: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let prev_short: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let out_short: [f32; 1] = [77.0f32]
+    assert native_rsx_vel_from_clip_batch(cur_short, prev, 1u32, 100.0f32, 100.0f32, 10.0f32, mut out) == -1i32
+    assert native_rsx_vel_from_clip_batch(cur, prev_short, 1u32, 100.0f32, 100.0f32, 10.0f32, mut out) == -1i32
+    assert native_rsx_vel_from_clip_batch(cur, prev, 1u32, 100.0f32, 100.0f32, 10.0f32, mut out_short) == -1i32
+
+    // Oversized count is rejected.
+    assert native_rsx_vel_from_clip_batch(cur, prev, 0x80000000u32, 100.0f32, 100.0f32, 10.0f32, mut out) == -1i32
+
+    // Empty batch succeeds without touching outputs.
+    assert native_rsx_vel_from_clip_batch(cur, prev, 0u32, 100.0f32, 100.0f32, 10.0f32, mut out) == 0i32
+
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert out[i] == 77.0f32
+        i += 1u64
+    }
+    assert out_short[0] == 77.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 16x16 tile max-velocity reduction
+// ----------------------------------------------------------------------------
+
+test "motion_blur_vel tile max 16x16 partial edge 20x18" {
+    let width: u32 = 20u32
+    let height: u32 = 18u32
+    let vel: [f32; 720] = [0.0f32; 720]
+
+    // Tile (0, 0): x 0..15, y 0..15. Fast vector sits on the last row of
+    // this tile; a NaN sample must be ignored.
+    mbl_t_put_vel(mut vel, width, 0u32, 0u32, std.f32.NAN, 0.0f32)
+    mbl_t_put_vel(mut vel, width, 3u32, 5u32, 10.0f32, 0.0f32)
+    mbl_t_put_vel(mut vel, width, 4u32, 4u32, -3.0f32, -4.0f32)
+    mbl_t_put_vel(mut vel, width, 2u32, 15u32, 100.0f32, 0.0f32)
+
+    // Tile (1, 0): x 16..19, y 0..15.
+    mbl_t_put_vel(mut vel, width, 16u32, 15u32, 5.0f32, 0.0f32)
+    mbl_t_put_vel(mut vel, width, 18u32, 2u32, 0.0f32, -12.0f32)
+
+    // Tile (0, 1): x 0..15, y 16..17. Must not see the fast row-15 sample.
+    mbl_t_put_vel(mut vel, width, 0u32, 16u32, -3.0f32, 0.0f32)
+    mbl_t_put_vel(mut vel, width, 15u32, 17u32, 7.0f32, 0.0f32)
+
+    // Tile (1, 1): x 16..19, y 16..17.
+    mbl_t_put_vel(mut vel, width, 16u32, 16u32, 3.0f32, 0.0f32)
+    mbl_t_put_vel(mut vel, width, 19u32, 17u32, 0.0f32, 4.0f32)
+
+    let out: [f32; 10] = [999.0f32; 10]
+    let rc = native_rsx_vel_tile_max_16x16(vel, width, height, mut out)
+    assert rc == 4i32
+
+    assert out[0] == 100.0f32 && out[1] == 0.0f32
+    assert out[2] == 0.0f32 && out[3] == -12.0f32
+    assert out[4] == 7.0f32 && out[5] == 0.0f32
+    assert out[6] == 0.0f32 && out[7] == 4.0f32
+    assert out[8] == 999.0f32 && out[9] == 999.0f32
+}
+
+test "motion_blur_vel tile max ignores NaN and handles single tile" {
+    // 2x1 image: one NaN pixel and one valid pixel -> valid wins.
+    let vel: [f32; 4] = [std.f32.NAN, 3.0f32, 4.0f32, 0.0f32]
+    let out: [f32; 2] = [999.0f32; 2]
+    assert native_rsx_vel_tile_max_16x16(vel, 2u32, 1u32, mut out) == 1i32
+    assert out[0] == 4.0f32 && out[1] == 0.0f32
+
+    // 1x1 all-NaN image -> (0, 0).
+    let vel_nan: [f32; 2] = [std.f32.NAN, std.f32.NAN]
+    let out_nan: [f32; 2] = [999.0f32; 2]
+    assert native_rsx_vel_tile_max_16x16(vel_nan, 1u32, 1u32, mut out_nan) == 1i32
+    assert out_nan[0] == 0.0f32 && out_nan[1] == 0.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: 3x3 neighborhood dilation
+// ----------------------------------------------------------------------------
+
+test "motion_blur_vel tile neighbor max 3x3 spreads without 2-tile leak" {
+    // 5x5 tile grid, every tile (1, 0) except the center tile (10, 0).
+    let tiles_x: u32 = 5u32
+    let tiles_y: u32 = 5u32
+    let tile_vel: [f32; 50] = [0.0f32; 50]
+    let t: u64 = 0u64
+    while t < 25u64 {
+        tile_vel[t * 2u64] = 1.0f32
+        tile_vel[t * 2u64 + 1u64] = 0.0f32
+        t += 1u64
+    }
+    let center = (2u64 * 5u64 + 2u64) * 2u64
+    tile_vel[center] = 10.0f32
+    tile_vel[center + 1u64] = 0.0f32
+
+    let out: [f32; 50] = [999.0f32; 50]
+    let rc = native_rsx_vel_tile_neighbor_max_3x3(tile_vel, tiles_x, tiles_y, mut out)
+    assert rc == 25i32
+
+    let ty: u32 = 0u32
+    while ty < tiles_y {
+        let tx: u32 = 0u32
+        while tx < tiles_x {
+            let o = (ty.to_u64() * 5u64 + tx.to_u64()) * 2u64
+            let near = tx >= 1u32 && tx <= 3u32 && ty >= 1u32 && ty <= 3u32
+            if near {
+                assert out[o] == 10.0f32
+                assert out[o + 1u64] == 0.0f32
+            } else {
+                assert out[o] == 1.0f32
+                assert out[o + 1u64] == 0.0f32
+            }
+            tx += 1u32
+        }
+        ty += 1u32
+    }
+}
+
+test "motion_blur_vel tile neighbor max 3x3 clamps corner neighborhood" {
+    let tiles_x: u32 = 3u32
+    let tiles_y: u32 = 3u32
+    let tile_vel: [f32; 18] = [0.0f32; 18]
+    let t: u64 = 0u64
+    while t < 9u64 {
+        tile_vel[t * 2u64] = 1.0f32
+        tile_vel[t * 2u64 + 1u64] = 0.0f32
+        t += 1u64
+    }
+    // Fast tile in the top-left corner.
+    tile_vel[0] = 0.0f32
+    tile_vel[1] = 20.0f32
+
+    let out: [f32; 18] = [999.0f32; 18]
+    let rc = native_rsx_vel_tile_neighbor_max_3x3(tile_vel, tiles_x, tiles_y, mut out)
+    assert rc == 9i32
+
+    let ty: u32 = 0u32
+    while ty < tiles_y {
+        let tx: u32 = 0u32
+        while tx < tiles_x {
+            let o = (ty.to_u64() * 3u64 + tx.to_u64()) * 2u64
+            let near = tx <= 1u32 && ty <= 1u32
+            if near {
+                assert out[o] == 0.0f32
+                assert out[o + 1u64] == 20.0f32
+            } else {
+                assert out[o] == 1.0f32
+                assert out[o + 1u64] == 0.0f32
+            }
+            tx += 1u32
+        }
+        ty += 1u32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Bounds rejection and NaN handling for kernels 2 and 3
+// ----------------------------------------------------------------------------
+
+test "motion_blur_vel tile kernels reject invalid bounds and ignore NaN" {
+    // Kernel 2 bounds rejection.
+    let vel: [f32; 8] = [0.0f32; 8]
+    let vel_short: [f32; 7] = [0.0f32; 7]
+    let out: [f32; 4] = [77.0f32; 4]
+    let out_short: [f32; 1] = [77.0f32]
+    assert native_rsx_vel_tile_max_16x16(vel, 0u32, 2u32, mut out) == -1i32
+    assert native_rsx_vel_tile_max_16x16(vel, 2u32, 0u32, mut out) == -1i32
+    assert native_rsx_vel_tile_max_16x16(vel_short, 2u32, 2u32, mut out) == -1i32
+    assert native_rsx_vel_tile_max_16x16(vel, 2u32, 2u32, mut out_short) == -1i32
+    assert native_rsx_vel_tile_max_16x16(
+        vel,
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+        mut out,
+    ) == -1i32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert out[i] == 77.0f32
+        i += 1u64
+    }
+    assert out_short[0] == 77.0f32
+
+    // Kernel 3 bounds rejection.
+    let tile_vel: [f32; 8] = [0.0f32; 8]
+    let tile_short: [f32; 7] = [0.0f32; 7]
+    let dil: [f32; 8] = [77.0f32; 8]
+    let dil_short: [f32; 7] = [77.0f32; 7]
+    assert native_rsx_vel_tile_neighbor_max_3x3(tile_vel, 0u32, 2u32, mut dil) == -1i32
+    assert native_rsx_vel_tile_neighbor_max_3x3(tile_vel, 2u32, 0u32, mut dil) == -1i32
+    assert native_rsx_vel_tile_neighbor_max_3x3(tile_short, 2u32, 2u32, mut dil) == -1i32
+    assert native_rsx_vel_tile_neighbor_max_3x3(tile_vel, 2u32, 2u32, mut dil_short) == -1i32
+    assert native_rsx_vel_tile_neighbor_max_3x3(
+        tile_vel,
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+        mut dil,
+    ) == -1i32
+    i = 0u64
+    while i < 8u64 {
+        assert dil[i] == 77.0f32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 7u64 {
+        assert dil_short[i] == 77.0f32
+        i += 1u64
+    }
+
+    // Kernel 3 ignores NaN tile entries; 1x3 grid has one valid fast tile.
+    let row: [f32; 6] = [
+        std.f32.NAN, 5.0f32,
+        2.0f32, 0.0f32,
+        0.0f32, 1.0f32,
+    ]
+    let row_out: [f32; 6] = [999.0f32; 6]
+    assert native_rsx_vel_tile_neighbor_max_3x3(row, 3u32, 1u32, mut row_out) == 3i32
+    let k: u64 = 0u64
+    while k < 3u64 {
+        assert row_out[k * 2u64] == 2.0f32
+        assert row_out[k * 2u64 + 1u64] == 0.0f32
+        k += 1u64
+    }
+
+    // Kernel 3 all-NaN neighborhood emits (0, 0).
+    let row_nan: [f32; 2] = [std.f32.NAN, std.f32.NAN]
+    let row_nan_out: [f32; 2] = [999.0f32; 2]
+    assert native_rsx_vel_tile_neighbor_max_3x3(row_nan, 1u32, 1u32, mut row_nan_out) == 1i32
+    assert row_nan_out[0] == 0.0f32 && row_nan_out[1] == 0.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn mbl_t_zero_alloc_clip(
+    cur: [f32],
+    prev: [f32],
+    count: u32,
+    vp_w: f32,
+    vp_h: f32,
+    max_vel_px: f32,
+    mut out: [f32],
+) -> i32 {
+    native_rsx_vel_from_clip_batch(
+        cur,
+        prev,
+        count,
+        vp_w,
+        vp_h,
+        max_vel_px,
+        mut out,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbl_t_zero_alloc_tile_max(
+    vel2: [f32],
+    width: u32,
+    height: u32,
+    mut out: [f32],
+) -> i32 {
+    native_rsx_vel_tile_max_16x16(vel2, width, height, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbl_t_zero_alloc_dilate(
+    tile_vel2: [f32],
+    tiles_x: u32,
+    tiles_y: u32,
+    mut out: [f32],
+) -> i32 {
+    native_rsx_vel_tile_neighbor_max_3x3(tile_vel2, tiles_x, tiles_y, mut out)
+}
+
+test "motion_blur_vel kernels run under @budget(max_heap_allocs: 0)" {
+    // Clip -> pixel velocity for one moving sample.
+    let cur: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let prev: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let clip_out: [f32; 2] = [0.0f32; 2]
+    assert mbl_t_zero_alloc_clip(
+        cur,
+        prev,
+        1u32,
+        100.0f32,
+        100.0f32,
+        1000.0f32,
+        mut clip_out,
+    ) == 1i32
+    assert mbl_t_approx(clip_out[0], 50.0f32, mbl_t_EPS)
+    assert mbl_t_approx(clip_out[1], 0.0f32, mbl_t_EPS)
+
+    // 2x2 tile reduction.
+    let vel: [f32; 8] = [
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 1.0f32, 3.0f32, 4.0f32,
+    ]
+    let tile_out: [f32; 2] = [0.0f32; 2]
+    assert mbl_t_zero_alloc_tile_max(vel, 2u32, 2u32, mut tile_out) == 1i32
+    assert tile_out[0] == 3.0f32 && tile_out[1] == 4.0f32
+
+    // 3x3 tile dilation spreads the center tile to all neighbors.
+    let tiles: [f32; 18] = [0.0f32; 18]
+    tiles[(1u64 * 3u64 + 1u64) * 2u64] = 5.0f32
+    let dil_out: [f32; 18] = [0.0f32; 18]
+    assert mbl_t_zero_alloc_dilate(tiles, 3u32, 3u32, mut dil_out) == 9i32
+    let k: u64 = 0u64
+    while k < 9u64 {
+        assert dil_out[k * 2u64] == 5.0f32
+        assert dil_out[k * 2u64 + 1u64] == 0.0f32
+        k += 1u64
+    }
+}

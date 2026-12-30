@@ -1,0 +1,235 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Portable cellAudio Dynamics, Crossfade & Stereo (De)interleave Kernels
+//
+// 100% hardware-agnostic: portable `std.simd.f32x4` and scalar `std` math
+// only, with no architecture or vendor intrinsics. Every kernel validates all
+// slice bounds and scalar arguments before touching memory, returns -1i32 on
+// invalid/OOB input without modifying outputs, flushes denormals
+// (`|x| < 1e-20`) and non-finite values to +0.0, and performs zero heap
+// allocations (`@budget(max_heap_allocs: 0)`, `@overflow(wrap)`).
+// ============================================================================
+
+priv const DYN_COMP_I32_MAX: u64 = 2147483647u64
+// Magnitude below which values are flushed to +0.0.
+priv const DYN_COMP_DENORMAL_EPS: f32 = 1.0e-20f32
+
+// Flush NaN, +/-Inf and tiny (denormal-risk) values to +0.0.
+@inline
+@overflow(wrap)
+priv fn dyn_comp_flush_f32(x: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        return 0.0f32
+    }
+    if std.f32.abs(x) < DYN_COMP_DENORMAL_EPS {
+        return 0.0f32
+    }
+    x
+}
+
+// Portable f32x4 version of the finite + denormal flush.
+@inline
+@overflow(wrap)
+priv fn dyn_comp_flush_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let veps = std.simd.f32x4.splat(DYN_COMP_DENORMAL_EPS)
+    let finite = std.simd.f32x4.sub(v, v) == vzero
+    let clean = std.simd.f32x4.select(finite, v, vzero)
+    let small = std.simd.f32x4.abs(clean) < veps
+    std.simd.f32x4.select(small, vzero, clean)
+}
+
+// ============================================================================
+// Public Kernels
+// ============================================================================
+
+/// Mono envelope follower over `src[0..count]`.
+/// For each sample `x = abs(src[i])` (NaN/non-finite -> 0, denormals -> 0):
+/// `coeff = if x > env { attack_coeff } else { release_coeff }`,
+/// `env = coeff * env + (1 - coeff) * x`, then `out_env[i] = env`.
+/// `state[0]` holds the running envelope, is read as the initial state and
+/// updated with the final envelope. Both coefficients must lie in [0, 1].
+/// Returns `count` on success, or -1i32 without writing on OOB/invalid input.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_envelope_follow_f32(
+    src: [f32],
+    mut out_env: [f32],
+    count: u32,
+    attack_coeff: f32,
+    release_coeff: f32,
+    mut state: [f32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > DYN_COMP_I32_MAX || src.len() < n || out_env.len() < n || state.len() < 1u64 {
+        return -1i32
+    }
+    if attack_coeff < 0.0f32 || attack_coeff > 1.0f32 || !std.f32.is_finite(attack_coeff) ||
+        release_coeff < 0.0f32 || release_coeff > 1.0f32 || !std.f32.is_finite(release_coeff) {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+    let one = 1.0f32
+    let env: f32 = dyn_comp_flush_f32(state[0u64])
+    let i: u64 = 0u64
+    while i < n {
+        let x = dyn_comp_flush_f32(std.f32.abs(src[i]))
+        let coeff = if x > env { attack_coeff } else { release_coeff }
+        let next_env = dyn_comp_flush_f32(std.f32.fma(coeff, env, (one - coeff) * x))
+        env = next_env
+        out_env[i] = env
+        i = i + 1u64
+    }
+    state[0u64] = env
+    count.to_i32()
+}
+
+/// Stereo-linked dynamic-range compressor over `frames` interleaved stereo
+/// frames (`interleaved_lr[0..frames * 2]`).
+/// Per frame the detector takes `peak = max(|L|, |R|)` (non-finite and
+/// denormal samples flushed to 0), smooths it into `env` with attack/release,
+/// and applies one common gain to both channels:
+/// if `env > threshold_lin` then
+/// `target_env = threshold_lin + (env - threshold_lin) / ratio` and
+/// `gain = (target_env / env) * makeup_gain`; otherwise `gain = makeup_gain`.
+/// `state[0]` holds the running envelope and is updated with the final value.
+/// Returns `frames` on success, or -1i32 without writing on OOB/invalid input.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_compressor_stereo_f32(
+    mut interleaved_lr: [f32],
+    frames: u32,
+    threshold_lin: f32,
+    ratio: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+    makeup_gain: f32,
+    mut state: [f32],
+) -> i32 {
+    let n = frames.to_u64()
+    if n > DYN_COMP_I32_MAX || interleaved_lr.len() < n * 2u64 || state.len() < 1u64 {
+        return -1i32
+    }
+    if threshold_lin <= 0.0f32 || !std.f32.is_finite(threshold_lin) {
+        return -1i32
+    }
+    if ratio < 1.0f32 || !std.f32.is_finite(ratio) {
+        return -1i32
+    }
+    if attack_coeff < 0.0f32 || attack_coeff > 1.0f32 || !std.f32.is_finite(attack_coeff) ||
+        release_coeff < 0.0f32 || release_coeff > 1.0f32 || !std.f32.is_finite(release_coeff) {
+        return -1i32
+    }
+    if makeup_gain < 0.0f32 || !std.f32.is_finite(makeup_gain) {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+    let one = 1.0f32
+    let env: f32 = dyn_comp_flush_f32(state[0u64])
+    let f: u64 = 0u64
+    while f < n {
+        let o = f * 2u64
+        let l = dyn_comp_flush_f32(interleaved_lr[o])
+        let r = dyn_comp_flush_f32(interleaved_lr[o + 1u64])
+        let al = std.f32.abs(l)
+        let ar = std.f32.abs(r)
+        let peak = if al > ar { al } else { ar }
+        let coeff = if peak > env { attack_coeff } else { release_coeff }
+        let next_env = dyn_comp_flush_f32(std.f32.fma(coeff, env, (one - coeff) * peak))
+        env = next_env
+        let gain: f32 = makeup_gain
+        if env > threshold_lin {
+            let target_env = threshold_lin + (env - threshold_lin) / ratio
+            gain = (target_env / env) * makeup_gain
+        }
+        interleaved_lr[o] = dyn_comp_flush_f32(l * gain)
+        interleaved_lr[o + 1u64] = dyn_comp_flush_f32(r * gain)
+        f = f + 1u64
+    }
+    state[0u64] = env
+    frames.to_i32()
+}
+
+/// Equal-power crossfade over `count` samples with portable f32x4 and a
+/// scalar tail: `out[i] = a[i] * sqrt(1 - t) + b[i] * sqrt(t)`.
+/// `t` is clamped to [0, 1] so `ga^2 + gb^2 == 1`; NaN `t` is rejected.
+/// Returns `count` on success, or -1i32 without writing on OOB/invalid input.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_crossfade_eq_power_f32x4(
+    a: [f32],
+    b: [f32],
+    mut out: [f32],
+    count: u32,
+    t: f32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > DYN_COMP_I32_MAX || a.len() < n || b.len() < n || out.len() < n {
+        return -1i32
+    }
+    if std.f32.is_nan(t) {
+        return -1i32
+    }
+    let tc = std.f32.clamp(t, 0.0f32, 1.0f32)
+    let ga = std.f32.sqrt(1.0f32 - tc)
+    let gb = std.f32.sqrt(tc)
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let vga = std.simd.f32x4.splat(ga)
+    let vgb = std.simd.f32x4.splat(gb)
+    let i: u64 = 0u64
+    while i < end4 {
+        let va = std.simd.f32x4.load_slice(a, i)
+        let vb = std.simd.f32x4.load_slice(b, i)
+        let mixed = std.simd.f32x4.fma(va, vga, std.simd.f32x4.mul(vb, vgb))
+        std.simd.f32x4.store_slice(dyn_comp_flush_f32x4(mixed), mut out, i)
+        i = i + 4u64
+    }
+    while i < n {
+        let mixed = std.f32.fma(a[i], ga, b[i] * gb)
+        out[i] = dyn_comp_flush_f32(mixed)
+        i = i + 1u64
+    }
+    count.to_i32()
+}
+
+/// Portable unrolled 4-frame stereo deinterleaver:
+/// `out_l[i] = interleaved_lr[2*i]`, `out_r[i] = interleaved_lr[2*i+1]`.
+/// Returns `frames` on success, or -1i32 without writing on OOB/invalid input.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_deinterleave_stereo_f32x4(
+    interleaved_lr: [f32],
+    mut out_l: [f32],
+    mut out_r: [f32],
+    frames: u32,
+) -> i32 {
+    let n = frames.to_u64()
+    let total = n * 2u64
+    if n > DYN_COMP_I32_MAX || interleaved_lr.len() < total || out_l.len() < n || out_r.len() < n {
+        return -1i32
+    }
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let s0 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(interleaved_lr, i * 2u64))
+        let s1 = std.simd.f32x4.to_array(
+            std.simd.f32x4.load_slice(interleaved_lr, i * 2u64 + 4u64),
+        )
+        let l = std.simd.f32x4.from_array([s0[0], s0[2], s1[0], s1[2]])
+        let r = std.simd.f32x4.from_array([s0[1], s0[3], s1[1], s1[3]])
+        std.simd.f32x4.store_slice(dyn_comp_flush_f32x4(l), mut out_l, i)
+        std.simd.f32x4.store_slice(dyn_comp_flush_f32x4(r), mut out_r, i)
+        i = i + 4u64
+    }
+    while i < n {
+        out_l[i] = dyn_comp_flush_f32(interleaved_lr[i * 2u64])
+        out_r[i] = dyn_comp_flush_f32(interleaved_lr[i * 2u64 + 1u64])
+        i = i + 1u64
+    }
+    frames.to_i32()
+}

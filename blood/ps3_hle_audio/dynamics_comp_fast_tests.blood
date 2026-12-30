@@ -1,0 +1,563 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Tests for portable cellAudio dynamics, crossfade and stereo deinterleave
+// kernels in dynamics_comp_fast.blood. Every test name contains
+// "dynamics_comp" so
+//   blood test ps3_hle_audio -k dynamics_comp
+// runs the complete suite.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn dyn_t_abs(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 - x } else { x }
+}
+
+@inline
+@overflow(wrap)
+priv fn dyn_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    dyn_t_abs(a - b) <= eps
+}
+
+// Zero-allocation budget wrappers (the public kernels also carry @budget).
+@budget(max_heap_allocs: 0)
+priv fn dyn_t_z_env(
+    src: [f32],
+    mut out_env: [f32],
+    count: u32,
+    attack_coeff: f32,
+    release_coeff: f32,
+    mut state: [f32],
+) -> i32 {
+    native_audio_envelope_follow_f32(src, mut out_env, count, attack_coeff, release_coeff, mut state)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dyn_t_z_comp(
+    mut interleaved_lr: [f32],
+    frames: u32,
+    threshold_lin: f32,
+    ratio: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+    makeup_gain: f32,
+    mut state: [f32],
+) -> i32 {
+    native_audio_compressor_stereo_f32(
+        mut interleaved_lr,
+        frames,
+        threshold_lin,
+        ratio,
+        attack_coeff,
+        release_coeff,
+        makeup_gain,
+        mut state,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dyn_t_z_xfade(
+    a: [f32],
+    b: [f32],
+    mut out: [f32],
+    count: u32,
+    t: f32,
+) -> i32 {
+    native_audio_crossfade_eq_power_f32x4(a, b, mut out, count, t)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dyn_t_z_deint(
+    interleaved_lr: [f32],
+    mut out_l: [f32],
+    mut out_r: [f32],
+    frames: u32,
+) -> i32 {
+    native_audio_deinterleave_stereo_f32x4(interleaved_lr, mut out_l, mut out_r, frames)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dyn_t_z_all(
+    env_src: [f32],
+    mut env_out: [f32],
+    mut env_state: [f32],
+    mut comp_buf: [f32],
+    mut comp_state: [f32],
+    xfade_a: [f32],
+    xfade_b: [f32],
+    mut xfade_out: [f32],
+    interleaved: [f32],
+    mut de_l: [f32],
+    mut de_r: [f32],
+) -> (i32, i32, i32, i32) {
+    let a = native_audio_envelope_follow_f32(
+        env_src,
+        mut env_out,
+        4u32,
+        0.5f32,
+        0.5f32,
+        mut env_state,
+    )
+    let b = native_audio_compressor_stereo_f32(
+        mut comp_buf,
+        2u32,
+        0.25f32,
+        2.0f32,
+        0.5f32,
+        0.5f32,
+        1.0f32,
+        mut comp_state,
+    )
+    let c = native_audio_crossfade_eq_power_f32x4(xfade_a, xfade_b, mut xfade_out, 4u32, 0.5f32)
+    let d = native_audio_deinterleave_stereo_f32x4(interleaved, mut de_l, mut de_r, 4u32)
+    (a, b, c, d)
+}
+
+// ============================================================================
+// Envelope follower
+// ============================================================================
+
+test "dynamics_comp envelope follower attacks rises and releases decays" {
+    let src: [f32; 4] = [1.0f32, 1.0f32, 0.0f32, 0.0f32]
+    let out: [f32; 4] = [0.0f32; 4]
+    let state: [f32; 1] = [0.0f32]
+    let rc = dyn_t_z_env(src, mut out, 4u32, 0.5f32, 0.75f32, mut state)
+    assert rc == 4i32
+    // i=0: attack  -> env = 0.5 * 0 + 0.5 * 1 = 0.5
+    // i=1: attack  -> env = 0.5 * 0.5 + 0.5 * 1 = 0.75
+    // i=2: release -> env = 0.75 * 0.75 + 0.25 * 0 = 0.5625
+    // i=3: release -> env = 0.75 * 0.5625 = 0.421875
+    assert dyn_t_approx(out[0u64], 0.5f32, 0.000001f32)
+    assert dyn_t_approx(out[1u64], 0.75f32, 0.000001f32)
+    assert dyn_t_approx(out[2u64], 0.5625f32, 0.000001f32)
+    assert dyn_t_approx(out[3u64], 0.421875f32, 0.000001f32)
+    assert dyn_t_approx(state[0u64], 0.421875f32, 0.000001f32)
+
+    // Continuation from stored state decays toward zero.
+    let src_zero: [f32; 1] = [0.0f32]
+    let out_next: [f32; 1] = [0.0f32]
+    let rc2 = dyn_t_z_env(src_zero, mut out_next, 1u32, 0.5f32, 0.75f32, mut state)
+    assert rc2 == 1i32
+    assert dyn_t_approx(out_next[0u64], 0.31640625f32, 0.000001f32)
+    assert dyn_t_approx(state[0u64], 0.31640625f32, 0.000001f32)
+
+    // Explicit initial state is honoured on release.
+    let src_hold: [f32; 1] = [0.0f32]
+    let out_hold: [f32; 1] = [0.0f32]
+    let state_init: [f32; 1] = [0.25f32]
+    let rc3 = dyn_t_z_env(src_hold, mut out_hold, 1u32, 0.5f32, 0.5f32, mut state_init)
+    assert rc3 == 1i32
+    assert dyn_t_approx(out_hold[0u64], 0.125f32, 0.000001f32)
+    assert dyn_t_approx(state_init[0u64], 0.125f32, 0.000001f32)
+}
+
+test "dynamics_comp envelope follower uses absolute value and flushes denormals" {
+    // attack/release coeff 0 => env tracks x exactly (instant response).
+    let src: [f32; 4] = [
+        -0.75f32,
+        std.f32.from_bits(0x7FC00000u32), // qNaN -> 0
+        0.25f32,
+        std.f32.from_bits(0x00000001u32), // +denormal -> 0
+    ]
+    let out: [f32; 4] = [9.0f32; 4]
+    let state: [f32; 1] = [0.0f32]
+    let rc = dyn_t_z_env(src, mut out, 4u32, 0.0f32, 0.0f32, mut state)
+    assert rc == 4i32
+    assert dyn_t_approx(out[0u64], 0.75f32, 0.000001f32)
+    assert out[1u64] == 0.0f32
+    assert dyn_t_approx(out[2u64], 0.25f32, 0.000001f32)
+    assert out[3u64] == 0.0f32
+    assert state[0u64] == 0.0f32
+
+    // Tiny input below 1e-20 is flushed to zero.
+    let src_tiny: [f32; 1] = [1.0e-25f32]
+    let out_tiny: [f32; 1] = [5.0f32]
+    let state_tiny: [f32; 1] = [0.0f32]
+    let rc_tiny = dyn_t_z_env(src_tiny, mut out_tiny, 1u32, 0.0f32, 0.0f32, mut state_tiny)
+    assert rc_tiny == 1i32
+    assert out_tiny[0u64] == 0.0f32
+    assert state_tiny[0u64] == 0.0f32
+
+    // Denormal state is flushed on entry.
+    let src_norm: [f32; 1] = [0.5f32]
+    let out_norm: [f32; 1] = [0.0f32]
+    let state_denorm: [f32; 1] = [1.0e-25f32]
+    let rc_norm = dyn_t_z_env(src_norm, mut out_norm, 1u32, 0.0f32, 0.0f32, mut state_denorm)
+    assert rc_norm == 1i32
+    assert dyn_t_approx(out_norm[0u64], 0.5f32, 0.000001f32)
+    assert dyn_t_approx(state_denorm[0u64], 0.5f32, 0.000001f32)
+
+    // Decay that lands below 1e-20 is flushed to zero.
+    let src_zero: [f32; 1] = [0.0f32]
+    let out_zero: [f32; 1] = [7.0f32]
+    let state_small: [f32; 1] = [1.5e-20f32]
+    let rc_zero = dyn_t_z_env(src_zero, mut out_zero, 1u32, 0.5f32, 0.5f32, mut state_small)
+    assert rc_zero == 1i32
+    assert out_zero[0u64] == 0.0f32
+    assert state_small[0u64] == 0.0f32
+}
+
+// ============================================================================
+// Stereo-linked compressor
+// ============================================================================
+
+test "dynamics_comp compressor is unity below threshold" {
+    let buf: [f32; 8] = [0.25f32, -0.125f32, 0.5f32, -0.5f32, -0.1f32, 0.2f32, 0.0f32, 0.0f32]
+    let state: [f32; 1] = [0.0f32]
+    let rc = dyn_t_z_comp(mut buf, 4u32, 0.5f32, 4.0f32, 0.0f32, 0.0f32, 1.0f32, mut state)
+    assert rc == 4i32
+    assert buf[0u64] == 0.25f32 && buf[1u64] == -0.125f32
+    assert buf[2u64] == 0.5f32 && buf[3u64] == -0.5f32
+    assert buf[4u64] == -0.1f32 && buf[5u64] == 0.2f32
+    assert buf[6u64] == 0.0f32 && buf[7u64] == 0.0f32
+    assert state[0u64] == 0.0f32
+}
+
+test "dynamics_comp compressor applies exact gain reduction above threshold" {
+    // env = 0.5 > 0.25 => target = 0.25 + 0.25/2 = 0.375
+    // gain = 0.375 / 0.5 = 0.75
+    let buf: [f32; 2] = [0.5f32, -0.25f32]
+    let state: [f32; 1] = [0.0f32]
+    let rc = dyn_t_z_comp(mut buf, 1u32, 0.25f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32, mut state)
+    assert rc == 1i32
+    assert dyn_t_approx(buf[0u64], 0.375f32, 0.000001f32)
+    assert dyn_t_approx(buf[1u64], -0.1875f32, 0.000001f32)
+    assert dyn_t_approx(state[0u64], 0.5f32, 0.000001f32)
+
+    // Makeup gain scales the reduced signal.
+    let buf_makeup: [f32; 2] = [0.5f32, -0.25f32]
+    let state_makeup: [f32; 1] = [0.0f32]
+    let rc_makeup = dyn_t_z_comp(
+        mut buf_makeup,
+        1u32,
+        0.25f32,
+        2.0f32,
+        0.0f32,
+        0.0f32,
+        2.0f32,
+        mut state_makeup,
+    )
+    assert rc_makeup == 1i32
+    assert dyn_t_approx(buf_makeup[0u64], 0.75f32, 0.000001f32)
+    assert dyn_t_approx(buf_makeup[1u64], -0.375f32, 0.000001f32)
+    assert dyn_t_approx(state_makeup[0u64], 0.5f32, 0.000001f32)
+}
+
+test "dynamics_comp compressor stereo-links both channels and smooths envelope" {
+    // Stereo link: quiet left is reduced by the same gain as loud right.
+    // peak = 0.8, threshold = 0.4, ratio = 3 => target = 0.5333333
+    // gain = 0.5333333 / 0.8 = 0.6666667
+    let buf_link: [f32; 2] = [0.1f32, 0.8f32]
+    let state_link: [f32; 1] = [0.0f32]
+    let rc_link = dyn_t_z_comp(mut buf_link, 1u32, 0.4f32, 3.0f32, 0.0f32, 0.0f32, 1.0f32, mut state_link)
+    assert rc_link == 1i32
+    assert dyn_t_approx(buf_link[0u64], 0.06666667f32, 0.000001f32)
+    assert dyn_t_approx(buf_link[1u64], 0.5333333f32, 0.000001f32)
+    // Both channels scaled by the same gain: L/R ratio preserved.
+    assert dyn_t_approx(buf_link[0u64] / 0.1f32, buf_link[1u64] / 0.8f32, 0.00001f32)
+
+    // Attack on loud frame, release on quieter frame.
+    // frame0: peak 0.8 -> env = 0.5*0 + 0.5*0.8 = 0.4
+    //         target = 0.1 + 0.3/2 = 0.25, gain = 0.25/0.4 = 0.625
+    // frame1: peak 0.2 <= 0.4 -> env = 0.5*0.4 + 0.5*0.2 = 0.3
+    //         target = 0.1 + 0.2/2 = 0.2, gain = 0.2/0.3 = 0.6666667
+    let buf_smooth: [f32; 4] = [0.8f32, -0.8f32, 0.2f32, -0.2f32]
+    let state_smooth: [f32; 1] = [0.0f32]
+    let rc_smooth = dyn_t_z_comp(
+        mut buf_smooth,
+        2u32,
+        0.1f32,
+        2.0f32,
+        0.5f32,
+        0.5f32,
+        1.0f32,
+        mut state_smooth,
+    )
+    assert rc_smooth == 2i32
+    assert dyn_t_approx(buf_smooth[0u64], 0.5f32, 0.000001f32)
+    assert dyn_t_approx(buf_smooth[1u64], -0.5f32, 0.000001f32)
+    assert dyn_t_approx(buf_smooth[2u64], 0.13333333f32, 0.000001f32)
+    assert dyn_t_approx(buf_smooth[3u64], -0.13333333f32, 0.000001f32)
+    assert dyn_t_approx(state_smooth[0u64], 0.3f32, 0.000001f32)
+}
+
+test "dynamics_comp compressor sanitizes NaN and denormal inputs" {
+    let buf: [f32; 4] = [
+        std.f32.from_bits(0x7FC00000u32), // NaN left
+        0.25f32,
+        0.0f32,
+        1.0e-25f32,
+    ]
+    let state: [f32; 1] = [1.0e-25f32]
+    let rc = dyn_t_z_comp(mut buf, 2u32, 0.5f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32, mut state)
+    assert rc == 2i32
+    assert buf[0u64] == 0.0f32
+    assert dyn_t_approx(buf[1u64], 0.25f32, 0.000001f32)
+    assert buf[2u64] == 0.0f32
+    assert buf[3u64] == 0.0f32
+    assert state[0u64] == 0.0f32
+}
+
+// ============================================================================
+// Equal-power crossfade
+// ============================================================================
+
+test "dynamics_comp crossfade equal-power conserves energy for t 0 0.5 1" {
+    let ts: [f32; 3] = [0.0f32, 0.5f32, 1.0f32]
+    let counts: [u32; 8] = [0u32, 1u32, 3u32, 4u32, 5u32, 7u32, 8u32, 9u32]
+    let a: [f32; 9] = [1.0f32; 9]
+    let b: [f32; 9] = [0.0f32; 9]
+    let a0: [f32; 9] = [0.0f32; 9]
+    let b1: [f32; 9] = [1.0f32; 9]
+    for ti in 0u64..3u64 {
+        let t = ts[ti]
+        let ga = std.f32.sqrt(1.0f32 - t)
+        let gb = std.f32.sqrt(t)
+        assert dyn_t_approx(ga * ga + gb * gb, 1.0f32, 0.000001f32)
+        for ci in 0u64..8u64 {
+            let count = counts[ci]
+            let n = count.to_u64()
+            let out_a: [f32; 9] = [0.0f32; 9]
+            let out_b: [f32; 9] = [0.0f32; 9]
+            assert dyn_t_z_xfade(a, b, mut out_a, count, t) == count.to_i32()
+            assert dyn_t_z_xfade(a0, b1, mut out_b, count, t) == count.to_i32()
+            for i in 0u64..n {
+                assert dyn_t_approx(out_a[i], ga, 0.000001f32)
+                assert dyn_t_approx(out_b[i], gb, 0.000001f32)
+                // Orthogonal basis inputs conserve energy: ga^2 + gb^2 == 1.
+                assert dyn_t_approx(out_a[i] * out_a[i] + out_b[i] * out_b[i], 1.0f32, 0.000002f32)
+            }
+        }
+    }
+}
+
+test "dynamics_comp crossfade matches formula across SIMD and tail counts" {
+    let ts: [f32; 3] = [0.0f32, 0.5f32, 1.0f32]
+    let counts: [u32; 5] = [0u32, 1u32, 4u32, 5u32, 9u32]
+    let a: [f32; 16] = [0.0f32; 16]
+    let b: [f32; 16] = [0.0f32; 16]
+    for i in 0u64..16u64 {
+        a[i] = (i.to_f32() - 8.0f32) * 0.0625f32
+        b[i] = 0.5f32 - i.to_f32() * 0.03125f32
+    }
+    for ti in 0u64..3u64 {
+        let t = ts[ti]
+        let tc = std.f32.clamp(t, 0.0f32, 1.0f32)
+        let ga = std.f32.sqrt(1.0f32 - tc)
+        let gb = std.f32.sqrt(tc)
+        for ci in 0u64..5u64 {
+            let count = counts[ci]
+            let n = count.to_u64()
+            let out: [f32; 16] = [999.0f32; 16]
+            let rc = dyn_t_z_xfade(a, b, mut out, count, t)
+            assert rc == count.to_i32()
+            for i in 0u64..n {
+                let expected = a[i] * ga + b[i] * gb
+                assert dyn_t_approx(out[i], expected, 0.000001f32)
+            }
+            if n < 16u64 {
+                assert out[n] == 999.0f32
+            }
+        }
+    }
+}
+
+test "dynamics_comp crossfade clamps t and rejects NaN t" {
+    let a: [f32; 5] = [0.25f32, -0.5f32, 0.75f32, 0.0f32, -1.0f32]
+    let b: [f32; 5] = [0.5f32, 0.125f32, -0.25f32, 1.0f32, 0.0f32]
+    let out_lo: [f32; 5] = [0.0f32; 5]
+    let out_hi: [f32; 5] = [0.0f32; 5]
+    assert dyn_t_z_xfade(a, b, mut out_lo, 5u32, -2.0f32) == 5i32
+    assert dyn_t_z_xfade(a, b, mut out_hi, 5u32, 2.0f32) == 5i32
+    for i in 0u64..5u64 {
+        assert out_lo[i] == a[i]
+        assert out_hi[i] == b[i]
+    }
+
+    let out_nan: [f32; 5] = [42.0f32; 5]
+    assert dyn_t_z_xfade(a, b, mut out_nan, 5u32, std.f32.NAN) == -1i32
+    for i in 0u64..5u64 {
+        assert out_nan[i] == 42.0f32
+    }
+}
+
+// ============================================================================
+// Stereo deinterleave
+// ============================================================================
+
+test "dynamics_comp deinterleave round-trips 0 1 3 4 9 frames" {
+    let counts: [u32; 5] = [0u32, 1u32, 3u32, 4u32, 9u32]
+    for ci in 0u64..5u64 {
+        let frames = counts[ci]
+        let n = frames.to_u64()
+        let interleaved: [f32; 20] = [555.0f32; 20]
+        for i in 0u64..n {
+            interleaved[i * 2u64] = (i.to_f32() + 1.0f32) * 0.25f32
+            interleaved[i * 2u64 + 1u64] = 0.0f32 - (i.to_f32() + 1.0f32) * 0.125f32
+        }
+        let out_l: [f32; 10] = [777.0f32; 10]
+        let out_r: [f32; 10] = [777.0f32; 10]
+        let rc = dyn_t_z_deint(interleaved, mut out_l, mut out_r, frames)
+        assert rc == frames.to_i32()
+        for i in 0u64..n {
+            assert out_l[i] == interleaved[i * 2u64]
+            assert out_r[i] == interleaved[i * 2u64 + 1u64]
+        }
+        for i in n..10u64 {
+            assert out_l[i] == 777.0f32
+            assert out_r[i] == 777.0f32
+        }
+
+        // Round-trip: re-interleaving the planar outputs reproduces the source.
+        let re_lr: [f32; 20] = [0.0f32; 20]
+        for i in 0u64..n {
+            re_lr[i * 2u64] = out_l[i]
+            re_lr[i * 2u64 + 1u64] = out_r[i]
+        }
+        for i in 0u64..n * 2u64 {
+            assert re_lr[i] == interleaved[i]
+        }
+    }
+}
+
+// ============================================================================
+// OOB / invalid argument rejection (no writes on error)
+// ============================================================================
+
+test "dynamics_comp kernels reject OOB and invalid input without writing" {
+    // Envelope follower
+    let env_src1: [f32; 1] = [0.5f32]
+    let env_src2: [f32; 2] = [0.5f32, -0.5f32]
+    let env_out1: [f32; 1] = [7.0f32]
+    let env_out2: [f32; 2] = [7.0f32, 8.0f32]
+    let env_state0: [f32; 0] = []
+    let env_state1: [f32; 1] = [0.25f32]
+    assert dyn_t_z_env(env_src1, mut env_out2, 2u32, 0.5f32, 0.5f32, mut env_state1) == -1i32
+    assert dyn_t_z_env(env_src2, mut env_out1, 2u32, 0.5f32, 0.5f32, mut env_state1) == -1i32
+    assert dyn_t_z_env(env_src2, mut env_out2, 2u32, 0.5f32, 0.5f32, mut env_state0) == -1i32
+    assert dyn_t_z_env(env_src2, mut env_out2, 2u32, -0.1f32, 0.5f32, mut env_state1) == -1i32
+    assert dyn_t_z_env(env_src2, mut env_out2, 2u32, 1.1f32, 0.5f32, mut env_state1) == -1i32
+    assert dyn_t_z_env(env_src2, mut env_out2, 2u32, std.f32.NAN, 0.5f32, mut env_state1) == -1i32
+    assert dyn_t_z_env(env_src2, mut env_out2, 2u32, 0.5f32, -0.1f32, mut env_state1) == -1i32
+    assert dyn_t_z_env(env_src2, mut env_out2, 2u32, 0.5f32, 1.1f32, mut env_state1) == -1i32
+    assert dyn_t_z_env(env_src2, mut env_out2, 2u32, 0.5f32, std.f32.NAN, mut env_state1) == -1i32
+    assert dyn_t_z_env(env_src2, mut env_out2, 0xFFFFFFFFu32, 0.5f32, 0.5f32, mut env_state1) == -1i32
+    assert env_out2[0u64] == 7.0f32 && env_out2[1u64] == 8.0f32
+    assert env_state1[0u64] == 0.25f32
+    assert dyn_t_z_env(env_src2, mut env_out2, 0u32, 0.5f32, 0.5f32, mut env_state1) == 0i32
+    assert env_out2[0u64] == 7.0f32 && env_out2[1u64] == 8.0f32
+
+    // Stereo compressor
+    let comp_buf: [f32; 8] = [0.1f32, -0.1f32, 0.2f32, -0.2f32, 0.3f32, -0.3f32, 0.4f32, -0.4f32]
+    let comp_state0: [f32; 0] = []
+    let comp_state1: [f32; 1] = [0.125f32]
+    assert dyn_t_z_comp(mut comp_buf, 5u32, 0.5f32, 2.0f32, 0.5f32, 0.5f32, 1.0f32, mut comp_state1) == -1i32
+    assert dyn_t_z_comp(mut comp_buf, 2u32, 0.5f32, 2.0f32, 0.5f32, 0.5f32, 1.0f32, mut comp_state0) == -1i32
+    assert dyn_t_z_comp(mut comp_buf, 2u32, 0.0f32, 2.0f32, 0.5f32, 0.5f32, 1.0f32, mut comp_state1) == -1i32
+    assert dyn_t_z_comp(mut comp_buf, 2u32, -0.5f32, 2.0f32, 0.5f32, 0.5f32, 1.0f32, mut comp_state1) == -1i32
+    assert dyn_t_z_comp(mut comp_buf, 2u32, std.f32.NAN, 2.0f32, 0.5f32, 0.5f32, 1.0f32, mut comp_state1) == -1i32
+    assert dyn_t_z_comp(mut comp_buf, 2u32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 1.0f32, mut comp_state1) == -1i32
+    assert dyn_t_z_comp(mut comp_buf, 2u32, 0.5f32, std.f32.NAN, 0.5f32, 0.5f32, 1.0f32, mut comp_state1) == -1i32
+    assert dyn_t_z_comp(mut comp_buf, 2u32, 0.5f32, 2.0f32, -0.1f32, 0.5f32, 1.0f32, mut comp_state1) == -1i32
+    assert dyn_t_z_comp(mut comp_buf, 2u32, 0.5f32, 2.0f32, 1.1f32, 0.5f32, 1.0f32, mut comp_state1) == -1i32
+    assert dyn_t_z_comp(mut comp_buf, 2u32, 0.5f32, 2.0f32, std.f32.NAN, 0.5f32, 1.0f32, mut comp_state1) == -1i32
+    assert dyn_t_z_comp(mut comp_buf, 2u32, 0.5f32, 2.0f32, 0.5f32, -0.1f32, 1.0f32, mut comp_state1) == -1i32
+    assert dyn_t_z_comp(mut comp_buf, 2u32, 0.5f32, 2.0f32, 0.5f32, 1.1f32, 1.0f32, mut comp_state1) == -1i32
+    assert dyn_t_z_comp(mut comp_buf, 2u32, 0.5f32, 2.0f32, 0.5f32, std.f32.NAN, 1.0f32, mut comp_state1) == -1i32
+    assert dyn_t_z_comp(mut comp_buf, 2u32, 0.5f32, 2.0f32, 0.5f32, 0.5f32, -0.1f32, mut comp_state1) == -1i32
+    assert dyn_t_z_comp(mut comp_buf, 2u32, 0.5f32, 2.0f32, 0.5f32, 0.5f32, std.f32.NAN, mut comp_state1) == -1i32
+    assert dyn_t_z_comp(mut comp_buf, 0xFFFFFFFFu32, 0.5f32, 2.0f32, 0.5f32, 0.5f32, 1.0f32, mut comp_state1) == -1i32
+    assert comp_buf[0u64] == 0.1f32 && comp_buf[7u64] == -0.4f32
+    assert comp_state1[0u64] == 0.125f32
+    assert dyn_t_z_comp(mut comp_buf, 0u32, 0.5f32, 2.0f32, 0.5f32, 0.5f32, 1.0f32, mut comp_state1) == 0i32
+
+    // Equal-power crossfade
+    let xf_a3: [f32; 3] = [0.1f32, 0.2f32, 0.3f32]
+    let xf_b4: [f32; 4] = [0.4f32, 0.5f32, 0.6f32, 0.7f32]
+    let xf_a4: [f32; 4] = [0.1f32, 0.2f32, 0.3f32, 0.4f32]
+    let xf_out3: [f32; 3] = [55.0f32; 3]
+    let xf_out4: [f32; 4] = [55.0f32; 4]
+    assert dyn_t_z_xfade(xf_a3, xf_b4, mut xf_out4, 4u32, 0.5f32) == -1i32
+    assert dyn_t_z_xfade(xf_a4, xf_a3, mut xf_out4, 4u32, 0.5f32) == -1i32
+    assert dyn_t_z_xfade(xf_a4, xf_b4, mut xf_out3, 4u32, 0.5f32) == -1i32
+    assert dyn_t_z_xfade(xf_a4, xf_b4, mut xf_out4, 0xFFFFFFFFu32, 0.5f32) == -1i32
+    assert dyn_t_z_xfade(xf_a4, xf_b4, mut xf_out4, 4u32, std.f32.NAN) == -1i32
+    for i in 0u64..4u64 {
+        assert xf_out4[i] == 55.0f32
+    }
+    for i in 0u64..3u64 {
+        assert xf_out3[i] == 55.0f32
+    }
+    assert dyn_t_z_xfade(xf_a4, xf_b4, mut xf_out4, 0u32, 0.5f32) == 0i32
+
+    // Stereo deinterleave
+    let de_src8: [f32; 8] = [1.0f32, -1.0f32, 2.0f32, -2.0f32, 3.0f32, -3.0f32, 4.0f32, -4.0f32]
+    let de_src7: [f32; 7] = [1.0f32, -1.0f32, 2.0f32, -2.0f32, 3.0f32, -3.0f32, 4.0f32]
+    let de_l3: [f32; 3] = [88.0f32; 3]
+    let de_r3: [f32; 3] = [88.0f32; 3]
+    let de_l4: [f32; 4] = [88.0f32; 4]
+    let de_r4: [f32; 4] = [88.0f32; 4]
+    assert dyn_t_z_deint(de_src7, mut de_l4, mut de_r4, 4u32) == -1i32
+    assert dyn_t_z_deint(de_src8, mut de_l3, mut de_r4, 4u32) == -1i32
+    assert dyn_t_z_deint(de_src8, mut de_l4, mut de_r3, 4u32) == -1i32
+    assert dyn_t_z_deint(de_src8, mut de_l4, mut de_r4, 0xFFFFFFFFu32) == -1i32
+    for i in 0u64..4u64 {
+        assert de_l4[i] == 88.0f32
+        assert de_r4[i] == 88.0f32
+    }
+    for i in 0u64..3u64 {
+        assert de_l3[i] == 88.0f32
+        assert de_r3[i] == 88.0f32
+    }
+    assert dyn_t_z_deint(de_src8, mut de_l4, mut de_r4, 0u32) == 0i32
+}
+
+// ============================================================================
+// Zero heap allocation budget across all four kernels
+// ============================================================================
+
+test "dynamics_comp SIMD fast kernels run with zero heap allocations" {
+    let env_src: [f32; 4] = [0.5f32, -0.25f32, 0.75f32, 0.0f32]
+    let env_out: [f32; 4] = [0.0f32; 4]
+    let env_state: [f32; 1] = [0.0f32]
+    let comp_buf: [f32; 4] = [0.5f32, -0.25f32, 0.125f32, -0.125f32]
+    let comp_state: [f32; 1] = [0.0f32]
+    let xfade_a: [f32; 4] = [0.25f32, -0.5f32, 0.75f32, 0.0f32]
+    let xfade_b: [f32; 4] = [0.5f32, 0.125f32, -0.25f32, 1.0f32]
+    let xfade_out: [f32; 4] = [0.0f32; 4]
+    let interleaved: [f32; 8] = [1.0f32, -1.0f32, 2.0f32, -2.0f32, 3.0f32, -3.0f32, 4.0f32, -4.0f32]
+    let de_l: [f32; 4] = [0.0f32; 4]
+    let de_r: [f32; 4] = [0.0f32; 4]
+
+    let (a, b, c, d) = dyn_t_z_all(
+        env_src,
+        mut env_out,
+        mut env_state,
+        mut comp_buf,
+        mut comp_state,
+        xfade_a,
+        xfade_b,
+        mut xfade_out,
+        interleaved,
+        mut de_l,
+        mut de_r,
+    )
+    assert a == 4i32 && b == 2i32 && c == 4i32 && d == 4i32
+    // envelope: 0.25 -> release 0.25 -> attack 0.5 -> release 0.25
+    assert dyn_t_approx(env_out[0u64], 0.25f32, 0.000001f32)
+    assert dyn_t_approx(env_out[1u64], 0.25f32, 0.000001f32)
+    assert dyn_t_approx(env_out[2u64], 0.5f32, 0.000001f32)
+    assert dyn_t_approx(env_out[3u64], 0.25f32, 0.000001f32)
+    assert dyn_t_approx(env_state[0u64], 0.25f32, 0.000001f32)
+    // compressor: frame0 peak 0.5 -> env 0.25 <= 0.25 => unity
+    assert dyn_t_approx(comp_buf[0u64], 0.5f32, 0.000001f32)
+    assert dyn_t_approx(comp_buf[1u64], -0.25f32, 0.000001f32)
+    // crossfade at t=0.5: (a + b) * sqrt(0.5)
+    let g = std.f32.sqrt(0.5f32)
+    for i in 0u64..4u64 {
+        assert dyn_t_approx(xfade_out[i], (xfade_a[i] + xfade_b[i]) * g, 0.000001f32)
+    }
+    assert de_l[0u64] == 1.0f32 && de_r[0u64] == -1.0f32
+    assert de_l[3u64] == 4.0f32 && de_r[3u64] == -4.0f32
+}

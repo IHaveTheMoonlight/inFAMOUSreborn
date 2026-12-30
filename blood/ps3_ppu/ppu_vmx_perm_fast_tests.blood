@@ -1,0 +1,388 @@
+namespace ps3_ppu
+
+// ============================================================================
+// Unit, batch, saturation, OOB and zero-allocation tests for
+// ppu_vmx_perm_fast.blood.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn vmxp_t_put_i32_be(mut buf: [u8], off: u64, v: i32) {
+    std.bytes.store_u32_be_slice(mut buf, off, v.to_u32())
+}
+
+@inline
+@overflow(wrap)
+priv fn vmxp_t_put_i16_be(mut buf: [u8], off: u64, v: i16) {
+    std.bytes.store_u16_be_slice(mut buf, off, v.to_u16())
+}
+
+@inline
+@overflow(wrap)
+priv fn vmxp_t_get_i16_be(buf: [u8], off: u64) -> i16 {
+    std.bytes.load_i16_be(buf, off)
+}
+
+@overflow(wrap)
+priv fn vmxp_t_fill_seq(mut buf: [u8], start: u8, step: u8) {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        buf[i] = start + step * i.to_u8()
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn vmxp_t_checksum(buf: [u8]) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    let i: u64 = 0u64
+    while i < buf.len() {
+        h = (h ^ buf[i].to_u64()).wrapping_mul(0x100000001B3u64)
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn vmxp_t_assert_vec16(buf: [u8], off: u64, want: [u8; 16]) {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert buf[off + i] == want[i]
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 1: vperm high-bit mask ignore, cross-vector gather, byte reversal
+// ----------------------------------------------------------------------------
+test "ppu_vmx_perm vperm batch high bits cross-vector gather and byte reversal" {
+    let va: [u8; 32] = [0u8; 32]
+    let vb: [u8; 32] = [0u8; 32]
+    vmxp_t_fill_seq(mut va, 0x00u8, 1u8)
+    vmxp_t_fill_seq(mut vb, 0x80u8, 1u8)
+
+    // Vector 0 selectors exercise 0xE0 high-bit masking, bit 0x10 source
+    // selection, and low-nibble lane selection. Vector 1 reverses va bytes.
+    let vc: [u8; 32] = [
+        0xE0u8, 0xFFu8, 0x10u8, 0x0Fu8, 0xE5u8, 0xF1u8, 0x0Eu8, 0x1Eu8,
+        0x21u8, 0x3Fu8, 0x4Au8, 0x5Bu8, 0x6Cu8, 0x7Du8, 0x8Eu8, 0x9Fu8,
+        0x0Fu8, 0x0Eu8, 0x0Du8, 0x0Cu8, 0x0Bu8, 0x0Au8, 0x09u8, 0x08u8,
+        0x07u8, 0x06u8, 0x05u8, 0x04u8, 0x03u8, 0x02u8, 0x01u8, 0x00u8,
+    ]
+
+    let vd: [u8; 32] = [0xA5u8; 32]
+    assert native_ppu_vperm_batch(va, vb, vc, mut vd, 2u32) == 2i32
+    vmxp_t_assert_vec16(
+        vd,
+        0u64,
+        [
+            0x00u8, 0x8Fu8, 0x80u8, 0x0Fu8, 0x05u8, 0x81u8, 0x0Eu8, 0x8Eu8,
+            0x01u8, 0x8Fu8, 0x0Au8, 0x8Bu8, 0x0Cu8, 0x8Du8, 0x0Eu8, 0x8Fu8,
+        ],
+    )
+    vmxp_t_assert_vec16(
+        vd,
+        16u64,
+        [
+            0x1Fu8, 0x1Eu8, 0x1Du8, 0x1Cu8, 0x1Bu8, 0x1Au8, 0x19u8, 0x18u8,
+            0x17u8, 0x16u8, 0x15u8, 0x14u8, 0x13u8, 0x12u8, 0x11u8, 0x10u8,
+        ],
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Test 2: vpkswss signed word saturation to halfword
+// ----------------------------------------------------------------------------
+test "ppu_vmx_perm vpkswss batch saturating signed word to halfword" {
+    let va: [u8; 32] = [0u8; 32]
+    let vb: [u8; 32] = [0u8; 32]
+
+    // Vector 0: extrema, exact boundaries, and just-outside saturation.
+    vmxp_t_put_i32_be(mut va, 0u64, -2147483648i32)
+    vmxp_t_put_i32_be(mut va, 4u64, 2147483647i32)
+    vmxp_t_put_i32_be(mut va, 8u64, -32768i32)
+    vmxp_t_put_i32_be(mut va, 12u64, 32767i32)
+    vmxp_t_put_i32_be(mut vb, 0u64, -32769i32)
+    vmxp_t_put_i32_be(mut vb, 4u64, 32768i32)
+    vmxp_t_put_i32_be(mut vb, 8u64, -1i32)
+    vmxp_t_put_i32_be(mut vb, 12u64, 123456i32)
+
+    // Vector 1: in-range exact values and another saturated positive.
+    vmxp_t_put_i32_be(mut va, 16u64, 0i32)
+    vmxp_t_put_i32_be(mut va, 20u64, 100i32)
+    vmxp_t_put_i32_be(mut va, 24u64, -100i32)
+    vmxp_t_put_i32_be(mut va, 28u64, 1000i32)
+    vmxp_t_put_i32_be(mut vb, 16u64, -1000i32)
+    vmxp_t_put_i32_be(mut vb, 20u64, 42i32)
+    vmxp_t_put_i32_be(mut vb, 24u64, -42i32)
+    vmxp_t_put_i32_be(mut vb, 28u64, 65536i32)
+
+    let vd: [u8; 32] = [0xA5u8; 32]
+    assert native_ppu_vpkswss_be_batch(va, vb, mut vd, 2u32) == 2i32
+
+    let want0: [i16; 8] = [
+        -32768i16, 32767i16, -32768i16, 32767i16,
+        -32768i16, 32767i16, -1i16, 32767i16,
+    ]
+    let want1: [i16; 8] = [
+        0i16, 100i16, -100i16, 1000i16,
+        -1000i16, 42i16, -42i16, 32767i16,
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert vmxp_t_get_i16_be(vd, i * 2u64) == want0[i]
+        assert vmxp_t_get_i16_be(vd, 16u64 + i * 2u64) == want1[i]
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 3: vpkshus signed halfword saturation to unsigned byte
+// ----------------------------------------------------------------------------
+test "ppu_vmx_perm vpkshus batch saturating signed halfword to unsigned byte" {
+    let va: [u8; 32] = [0u8; 32]
+    let vb: [u8; 32] = [0u8; 32]
+
+    let va0: [i16; 8] = [
+        -32768i16, -1i16, 0i16, 1i16, 127i16, 255i16, 256i16, 32767i16,
+    ]
+    let vb0: [i16; 8] = [
+        -2i16, 128i16, 254i16, 255i16, 300i16, 1000i16, -100i16, 42i16,
+    ]
+    let va1: [i16; 8] = [
+        0i16, 10i16, 20i16, 30i16, 40i16, 50i16, 60i16, 70i16,
+    ]
+    let vb1: [i16; 8] = [
+        255i16, 254i16, 1i16, -32768i16, 32767i16, 256i16, -1i16, 128i16,
+    ]
+
+    let i: u64 = 0u64
+    while i < 8u64 {
+        vmxp_t_put_i16_be(mut va, i * 2u64, va0[i])
+        vmxp_t_put_i16_be(mut vb, i * 2u64, vb0[i])
+        vmxp_t_put_i16_be(mut va, 16u64 + i * 2u64, va1[i])
+        vmxp_t_put_i16_be(mut vb, 16u64 + i * 2u64, vb1[i])
+        i += 1u64
+    }
+
+    let vd: [u8; 32] = [0xA5u8; 32]
+    assert native_ppu_vpkshus_be_batch(va, vb, mut vd, 2u32) == 2i32
+    vmxp_t_assert_vec16(
+        vd,
+        0u64,
+        [
+            0u8, 0u8, 0u8, 1u8, 127u8, 255u8, 255u8, 255u8,
+            0u8, 128u8, 254u8, 255u8, 255u8, 255u8, 0u8, 42u8,
+        ],
+    )
+    vmxp_t_assert_vec16(
+        vd,
+        16u64,
+        [
+            0u8, 10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8,
+            255u8, 254u8, 1u8, 0u8, 255u8, 255u8, 0u8, 128u8,
+        ],
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Test 4: vsldoi across shifts 0, 1, 4, 15, 16
+// ----------------------------------------------------------------------------
+test "ppu_vmx_perm vsldoi batch shifts 0 1 4 15 16" {
+    let va: [u8; 32] = [0u8; 32]
+    let vb: [u8; 32] = [0u8; 32]
+    vmxp_t_fill_seq(mut va, 0x00u8, 1u8)
+    vmxp_t_fill_seq(mut vb, 0x80u8, 1u8)
+
+    let vd: [u8; 32] = [0xA5u8; 32]
+
+    // Shift 0: pure va.
+    assert native_ppu_vsldoi_batch(va, vb, mut vd, 0u32, 2u32) == 2i32
+    vmxp_t_assert_vec16(
+        vd,
+        0u64,
+        [
+            0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+            0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8,
+        ],
+    )
+    vmxp_t_assert_vec16(
+        vd,
+        16u64,
+        [
+            0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+            0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+        ],
+    )
+
+    // Shift 1: va[1..16] followed by vb[0].
+    assert native_ppu_vsldoi_batch(va, vb, mut vd, 1u32, 2u32) == 2i32
+    vmxp_t_assert_vec16(
+        vd,
+        0u64,
+        [
+            0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8,
+            0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8, 0x80u8,
+        ],
+    )
+    assert vd[16] == 0x11u8 && vd[30] == 0x1Fu8 && vd[31] == 0x90u8
+
+    // Shift 4: va[4..16] followed by vb[0..4].
+    assert native_ppu_vsldoi_batch(va, vb, mut vd, 4u32, 2u32) == 2i32
+    vmxp_t_assert_vec16(
+        vd,
+        0u64,
+        [
+            0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x0Au8, 0x0Bu8,
+            0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8, 0x80u8, 0x81u8, 0x82u8, 0x83u8,
+        ],
+    )
+    assert vd[16] == 0x14u8 && vd[27] == 0x1Fu8 && vd[28] == 0x90u8 && vd[31] == 0x93u8
+
+    // Shift 15: va[15] followed by vb[0..15].
+    assert native_ppu_vsldoi_batch(va, vb, mut vd, 15u32, 2u32) == 2i32
+    vmxp_t_assert_vec16(
+        vd,
+        0u64,
+        [
+            0x0Fu8, 0x80u8, 0x81u8, 0x82u8, 0x83u8, 0x84u8, 0x85u8, 0x86u8,
+            0x87u8, 0x88u8, 0x89u8, 0x8Au8, 0x8Bu8, 0x8Cu8, 0x8Du8, 0x8Eu8,
+        ],
+    )
+    assert vd[16] == 0x1Fu8 && vd[17] == 0x90u8 && vd[31] == 0x9Eu8
+
+    // Shift 16 masks to 0, matching shift 0.
+    assert native_ppu_vsldoi_batch(va, vb, mut vd, 16u32, 2u32) == 2i32
+    vmxp_t_assert_vec16(
+        vd,
+        0u64,
+        [
+            0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+            0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8,
+        ],
+    )
+    vmxp_t_assert_vec16(
+        vd,
+        16u64,
+        [
+            0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+            0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+        ],
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Test 5: zero counts, OOB rejection, and atomic no-write behavior
+// ----------------------------------------------------------------------------
+test "ppu_vmx_perm batch counts and OOB rejection are atomic" {
+    let va: [u8; 32] = [0u8; 32]
+    let vb: [u8; 32] = [0u8; 32]
+    let vc: [u8; 32] = [0u8; 32]
+    vmxp_t_fill_seq(mut va, 0x10u8, 1u8)
+    vmxp_t_fill_seq(mut vb, 0x40u8, 1u8)
+    vmxp_t_fill_seq(mut vc, 0x00u8, 1u8)
+
+    let out: [u8; 32] = [0xA5u8; 32]
+
+    // Count 0 validates bounds and writes nothing.
+    let before0 = vmxp_t_checksum(out)
+    assert native_ppu_vperm_batch(va, vb, vc, mut out, 0u32) == 0i32
+    assert native_ppu_vpkswss_be_batch(va, vb, mut out, 0u32) == 0i32
+    assert native_ppu_vpkshus_be_batch(va, vb, mut out, 0u32) == 0i32
+    assert native_ppu_vsldoi_batch(va, vb, mut out, 4u32, 0u32) == 0i32
+    assert vmxp_t_checksum(out) == before0
+
+    // vperm OOB: short va, vb, vc, short output (partial fit), and huge count.
+    let before1 = vmxp_t_checksum(out)
+    assert native_ppu_vperm_batch(va[0u64..31u64], vb, vc, mut out, 2u32) == -1i32
+    assert native_ppu_vperm_batch(va, vb[0u64..31u64], vc, mut out, 2u32) == -1i32
+    assert native_ppu_vperm_batch(va, vb, vc[0u64..31u64], mut out, 2u32) == -1i32
+    assert native_ppu_vperm_batch(va, vb, vc, mut out[0u64..31u64], 2u32) == -1i32
+    assert native_ppu_vperm_batch(va, vb, vc, mut out, 0xFFFFFFFFu32) == -1i32
+    assert vmxp_t_checksum(out) == before1
+
+    // vpkswss OOB.
+    let before2 = vmxp_t_checksum(out)
+    assert native_ppu_vpkswss_be_batch(va[0u64..31u64], vb, mut out, 2u32) == -1i32
+    assert native_ppu_vpkswss_be_batch(va, vb[0u64..31u64], mut out, 2u32) == -1i32
+    assert native_ppu_vpkswss_be_batch(va, vb, mut out[0u64..31u64], 2u32) == -1i32
+    assert native_ppu_vpkswss_be_batch(va, vb, mut out, 0xFFFFFFFFu32) == -1i32
+    assert vmxp_t_checksum(out) == before2
+
+    // vpkshus OOB.
+    let before3 = vmxp_t_checksum(out)
+    assert native_ppu_vpkshus_be_batch(va[0u64..31u64], vb, mut out, 2u32) == -1i32
+    assert native_ppu_vpkshus_be_batch(va, vb[0u64..31u64], mut out, 2u32) == -1i32
+    assert native_ppu_vpkshus_be_batch(va, vb, mut out[0u64..31u64], 2u32) == -1i32
+    assert native_ppu_vpkshus_be_batch(va, vb, mut out, 0xFFFFFFFFu32) == -1i32
+    assert vmxp_t_checksum(out) == before3
+
+    // vsldoi OOB.
+    let before4 = vmxp_t_checksum(out)
+    assert native_ppu_vsldoi_batch(va[0u64..31u64], vb, mut out, 4u32, 2u32) == -1i32
+    assert native_ppu_vsldoi_batch(va, vb[0u64..31u64], mut out, 4u32, 2u32) == -1i32
+    assert native_ppu_vsldoi_batch(va, vb, mut out[0u64..31u64], 4u32, 2u32) == -1i32
+    assert native_ppu_vsldoi_batch(va, vb, mut out, 4u32, 0xFFFFFFFFu32) == -1i32
+    assert vmxp_t_checksum(out) == before4
+}
+
+// ----------------------------------------------------------------------------
+// Test 6: zero-allocation budget across all four kernels (success + error)
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+priv fn vmxp_t_zero_alloc_vperm(
+    va: [u8],
+    vb: [u8],
+    vc: [u8],
+    mut vd: [u8],
+    qword_count: u32,
+) -> i32 {
+    native_ppu_vperm_batch(va, vb, vc, mut vd, qword_count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vmxp_t_zero_alloc_vpkswss(
+    va_be: [u8],
+    vb_be: [u8],
+    mut vd_be: [u8],
+    qword_count: u32,
+) -> i32 {
+    native_ppu_vpkswss_be_batch(va_be, vb_be, mut vd_be, qword_count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vmxp_t_zero_alloc_vpkshus(
+    va_be: [u8],
+    vb_be: [u8],
+    mut vd_be: [u8],
+    qword_count: u32,
+) -> i32 {
+    native_ppu_vpkshus_be_batch(va_be, vb_be, mut vd_be, qword_count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vmxp_t_zero_alloc_vsldoi(
+    va: [u8],
+    vb: [u8],
+    mut vd: [u8],
+    shb: u32,
+    qword_count: u32,
+) -> i32 {
+    native_ppu_vsldoi_batch(va, vb, mut vd, shb, qword_count)
+}
+
+test "ppu_vmx_perm kernels run under @budget(max_heap_allocs: 0)" {
+    let va: [u8; 32] = [0u8; 32]
+    let vb: [u8; 32] = [0u8; 32]
+    let vc: [u8; 32] = [0u8; 32]
+    let out: [u8; 32] = [0u8; 32]
+
+    assert vmxp_t_zero_alloc_vperm(va, vb, vc, mut out, 2u32) == 2i32
+    assert vmxp_t_zero_alloc_vperm(va, vb, vc, mut out[0u64..31u64], 2u32) == -1i32
+    assert vmxp_t_zero_alloc_vpkswss(va, vb, mut out, 2u32) == 2i32
+    assert vmxp_t_zero_alloc_vpkswss(va[0u64..31u64], vb, mut out, 2u32) == -1i32
+    assert vmxp_t_zero_alloc_vpkshus(va, vb, mut out, 2u32) == 2i32
+    assert vmxp_t_zero_alloc_vpkshus(va, vb[0u64..31u64], mut out, 2u32) == -1i32
+    assert vmxp_t_zero_alloc_vsldoi(va, vb, mut out, 4u32, 2u32) == 2i32
+    assert vmxp_t_zero_alloc_vsldoi(va, vb, mut out[0u64..31u64], 4u32, 2u32) == -1i32
+}

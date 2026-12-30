@@ -1,0 +1,14 @@
+Package {
+    name: "infamous_installer_cli"
+    version: "1.2.10"
+    entry: "infamous_installer_cli.main"
+    deps: [
+        Dep { name: "infamous_installer" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["*"]
+        windows: Link {
+            libs: ["libvcruntime"]
+        }
+    } }
+}

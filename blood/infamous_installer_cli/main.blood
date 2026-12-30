@@ -1,0 +1,5 @@
+namespace infamous_installer_cli
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    infamous_installer.entry_main()
+}

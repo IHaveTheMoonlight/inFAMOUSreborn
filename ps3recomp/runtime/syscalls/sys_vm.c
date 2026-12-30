@@ -24,7 +24,9 @@
  */
 
 #include "sys_vm.h"
+#include "../ps3_log.h"
 #include <stdio.h>
+#include <stdlib.h>   /* getenv */
 #include <string.h>
 #include <limits.h>
 
@@ -32,10 +34,28 @@
 #  include <intrin.h>
 #  define VM_ALIGN64 __declspec(align(64))
 #  define VM_BSWAP32(x) _byteswap_ulong((unsigned long)(x))
+#  define VM_LOAD_RLX32(p)      (*(const volatile int32_t*)(p))
+#  define VM_STORE_RLX32(p, v)  (*(volatile int32_t*)(p) = (int32_t)(v))
 #else
 #  define VM_ALIGN64 __attribute__((aligned(64)))
 #  define VM_BSWAP32(x) __builtin_bswap32((uint32_t)(x))
+#  define VM_LOAD_RLX32(p)      __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define VM_STORE_RLX32(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELAXED)
 #endif
+
+/* Cached mirror of ps3_log_verbose() (one-time env resolution, TSan-clean). */
+static int s_vm_verbose = -1;
+static inline int vm_log_verbose(void)
+{
+    int v = VM_LOAD_RLX32(&s_vm_verbose);
+    if (VM_UNLIKELY(v < 0)) {
+        const char* e = getenv("PS3_VERBOSE");
+        if (e) v = (e[0] && e[0] != '0') ? 1 : 0;
+        else   v = !PS3_ISATTY_STDERR();
+        VM_STORE_RLX32(&s_vm_verbose, v);
+    }
+    return v;
+}
 
 /* ---------------------------------------------------------------------------
  * Globals
@@ -70,9 +90,9 @@ static inline sys_vm_map_info* find_map_locked(uint32_t addr)
 {
     if (s_vm_active_count == 0) return NULL;
     sys_vm_map_info* mru = &g_sys_vm_maps[s_vm_mru];
-    if (mru->active && mru->addr == addr) return mru;
+    if (mru->active == 1 && mru->addr == addr) return mru;
     for (int i = 0; i < SYS_VM_MAX; i++) {
-        if (g_sys_vm_maps[i].active && g_sys_vm_maps[i].addr == addr) {
+        if (g_sys_vm_maps[i].active == 1 && g_sys_vm_maps[i].addr == addr) {
             s_vm_mru = i;
             return &g_sys_vm_maps[i];
         }
@@ -115,28 +135,41 @@ int64_t sys_vm_memory_map(ppu_context* ctx)
     }
 
     uint32_t base = s_vm_bump_ptr;
+    s_vm_bump_ptr += vsize;
+    g_sys_vm_maps[slot].active = 2;   /* reserve slot + range while committing */
+
+    vm_unlock();
+
+    /* mprotect/VirtualAlloc can be slow on large mappings; keep it outside
+     * the global VM lock so unrelated unmap/append/return calls do not stall. */
     if (vm_commit(base, vsize) != CELL_OK) {
+        vm_lock();
+        if (g_sys_vm_maps[slot].active == 2)
+            g_sys_vm_maps[slot].active = 0;
+        /* Shrink the bump cursor only if no later mapping raced past us. */
+        if (s_vm_bump_ptr == base + vsize)
+            s_vm_bump_ptr = base;
         vm_unlock();
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
     /* freshly committed pages are already zeroed by the OS */
-    s_vm_bump_ptr += vsize;
 
+    vm_lock();
     sys_vm_map_info* m = &g_sys_vm_maps[slot];
-    m->active = 1;
     m->addr   = base;
     m->vsize  = vsize;
     m->psize  = psize;
+    m->active = 1;
     s_vm_active_count++;
     s_vm_mru = slot;
-
     vm_unlock();
 
     if (addr_out != 0)
         write_be32(addr_out, base);
 
-    fprintf(stderr, "[sys_vm] memory_map(vsize=0x%X, psize=0x%X) -> 0x%08X\n",
-            vsize, psize, base);
+    if (VM_UNLIKELY(vm_log_verbose()))
+        fprintf(stderr, "[sys_vm] memory_map(vsize=0x%X, psize=0x%X) -> 0x%08X\n",
+                vsize, psize, base);
     return CELL_OK;
 }
 
@@ -163,7 +196,8 @@ int64_t sys_vm_unmap(ppu_context* ctx)
     s_vm_active_count--;
     vm_unlock();
 
-    fprintf(stderr, "[sys_vm] unmap(0x%08X)\n", addr);
+    if (VM_UNLIKELY(vm_log_verbose()))
+        fprintf(stderr, "[sys_vm] unmap(0x%08X)\n", addr);
     return CELL_OK;
 }
 

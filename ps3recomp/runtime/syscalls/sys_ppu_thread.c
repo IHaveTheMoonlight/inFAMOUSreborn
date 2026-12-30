@@ -20,6 +20,7 @@ static PPU_TLS int     s_exit_armed = 0;
 #include <stddef.h>
 #include "sys_ppu_thread.h"
 #include "../platform/win32_compat.h"   /* GetCurrentThreadId on POSIX */
+#include "../ps3_log.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>   /* getenv (else return value truncated to int on x64) */
@@ -30,6 +31,7 @@ static PPU_TLS int     s_exit_armed = 0;
 #if defined(_MSC_VER)
 #  include <intrin.h>
 #  define THR_ALIGN64 __declspec(align(64))
+#  define THR_NOINLINE __declspec(noinline)
 #  define THR_LIKELY(x)   (x)
 #  define THR_UNLIKELY(x) (x)
 #  define THR_BSWAP32(x)  _byteswap_ulong((unsigned long)(x))
@@ -48,6 +50,7 @@ static __forceinline void thr_store_rlx64(volatile uint64_t* p, uint64_t v) { *p
 #  define THR_STORE_RLX64(p, v)  thr_store_rlx64((volatile uint64_t*)(p), (uint64_t)(v))
 #else
 #  define THR_ALIGN64 __attribute__((aligned(64)))
+#  define THR_NOINLINE __attribute__((noinline))
 #  define THR_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define THR_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define THR_BSWAP32(x)  __builtin_bswap32((uint32_t)(x))
@@ -70,6 +73,66 @@ static inline void thr_write_be32(uint32_t addr, int32_t val)
 #endif
     memcpy(vm_to_host(addr), &u, 4);
 }
+
+/* One-time cached environment / trace helpers. All caches start at -1 and are
+ * read/written atomically so concurrent guest host-threads stay TSan-clean. */
+static int s_thr_verbose = -1;
+static inline int thr_log_verbose(void)
+{
+    int v = THR_LOAD_RLX32(&s_thr_verbose);
+    if (THR_UNLIKELY(v < 0)) {
+        const char* e = getenv("PS3_VERBOSE");
+        if (e) v = (e[0] && e[0] != '0') ? 1 : 0;
+        else   v = !PS3_ISATTY_STDERR();
+        THR_STORE_RLX32(&s_thr_verbose, v);
+    }
+    return v;
+}
+
+static inline int thr_env_flag(int* cache, const char* name)
+{
+    int v = THR_LOAD_RLX32(cache);
+    if (THR_UNLIKELY(v < 0)) {
+        v = getenv(name) ? 1 : 0;
+        THR_STORE_RLX32(cache, v);
+    }
+    return v;
+}
+
+static inline int thr_env_absent(int* cache, const char* name)
+{
+    int v = THR_LOAD_RLX32(cache);
+    if (THR_UNLIKELY(v < 0)) {
+        v = getenv(name) ? 0 : 1;
+        THR_STORE_RLX32(cache, v);
+    }
+    return v;
+}
+
+#ifdef _WIN32
+static inline int thr_env_default_on(int* cache, const char* name)
+{
+    int v = THR_LOAD_RLX32(cache);
+    if (THR_UNLIKELY(v < 0)) {
+        const char* e = getenv(name);
+        v = (e && *e == '0') ? 0 : 1;
+        THR_STORE_RLX32(cache, v);
+    }
+    return v;
+}
+#endif
+
+static int s_env_threadarg      = -1;
+static int s_env_nohdlr         = -1;
+static int s_env_exit_unwind    = -1;
+static int s_env_hole_dumps     = -1;
+#ifdef _WIN32
+static int s_env_audio_boost    = -1;
+static int s_env_audio_pcore    = -1;
+static int s_env_gate           = -1;
+static int s_env_freeze_tickclock = -1;
+static uint64_t s_fz_qpc_freq   = 0;
+#endif
 
 /* Host stack reserved per guest thread, for pthread_attr_setstacksize. The
  * same 256 MB the Win32 branch hands _beginthreadex a few hundred lines
@@ -175,29 +238,31 @@ static void* ppu_host_thread_proc(void* param)
      * the time, so on a hybrid CPU Windows tends to park them on E-cores; their short bursts of PPU work (building
      * the next mix pass) then run ~2x slower, which is on the mixer's critical path in heavy scenes. Same CPU-set
      * restriction the main and SPU threads already use; priority stays HIGHEST (v144). */
-    { static int s_ap = -1; if (s_ap < 0) { const char* e = getenv("AUDIO_THREAD_PCORE"); s_ap = (e && *e == '0') ? 0 : 1; }
-      if (s_ap && (strstr(info->name, "brb") || strstr(info->name, "snd_stream") || strstr(info->name, "Audio"))) {
-          extern void ps3_thread_prefer_pcores(const char* who, int prio);
-          ps3_thread_prefer_pcores(info->name, THREAD_PRIORITY_HIGHEST);
-      } }
+    {   int ap = thr_env_default_on(&s_env_audio_pcore, "AUDIO_THREAD_PCORE");
+        if (ap && (strstr(info->name, "brb") || strstr(info->name, "snd_stream") || strstr(info->name, "Audio"))) {
+            extern void ps3_thread_prefer_pcores(const char* who, int prio);
+            ps3_thread_prefer_pcores(info->name, THREAD_PRIORITY_HIGHEST);
+        } }
 #endif
 
-    fprintf(stderr, "[THREAD %llu] host thread started, entry=0x%08llX hosttid=%lu\n",
-            (unsigned long long)info->ctx.thread_id,
-            (unsigned long long)info->entry_addr, (unsigned long)GetCurrentThreadId());
+    if (THR_UNLIKELY(thr_log_verbose()))
+        fprintf(stderr, "[THREAD %llu] host thread started, entry=0x%08llX hosttid=%lu\n",
+                (unsigned long long)info->ctx.thread_id,
+                (unsigned long long)info->entry_addr, (unsigned long)GetCurrentThreadId());
 
     /* Invoke the recompiled entry point */
     if (g_ppu_thread_entry_trampoline) {
         s_exit_armed = 1;
         if (setjmp(s_exit_jmp) == 0)
             g_ppu_thread_entry_trampoline(&info->ctx);
-        else
+        else if (THR_UNLIKELY(thr_log_verbose()))
             fprintf(stderr, "[THREAD %llu] unwound out of sys_ppu_thread_exit\n",
                     (unsigned long long)info->ctx.thread_id);
         s_exit_armed = 0;
-        fprintf(stderr, "[THREAD %llu] entry RETURNED (r3=0x%llX) -- thread finished\n",
-                (unsigned long long)info->ctx.thread_id,
-                (unsigned long long)info->ctx.gpr[3]);
+        if (THR_UNLIKELY(thr_log_verbose()))
+            fprintf(stderr, "[THREAD %llu] entry RETURNED (r3=0x%llX) -- thread finished\n",
+                    (unsigned long long)info->ctx.thread_id,
+                    (unsigned long long)info->ctx.gpr[3]);
 
         /* An established interrupt handler does not finish when its body
          * returns. lv2 re-enters such a thread at its ENTRY on the next
@@ -209,8 +274,9 @@ static void* ppu_host_thread_proc(void* param)
         { extern int ps3_intr_is_handler(unsigned long long);
           extern int ps3_intr_wait(unsigned long long);
           if (ps3_intr_is_handler(info->ctx.thread_id)) {
-              fprintf(stderr, "[intr] thread %llu is an interrupt handler -- \n",
-                      (unsigned long long)info->ctx.thread_id);
+              if (THR_UNLIKELY(thr_log_verbose()))
+                  fprintf(stderr, "[intr] thread %llu is an interrupt handler -- \n",
+                          (unsigned long long)info->ctx.thread_id);
               while (ps3_intr_wait(info->ctx.thread_id)) {
                   s_exit_armed = 1;
                   if (setjmp(s_exit_jmp) == 0)
@@ -258,10 +324,9 @@ static void* ppu_host_thread_proc(void* param)
 #ifdef _WIN32
 static HANDLE g_gate_pending[256];
 static int    g_gate_n = 0;
-static int    g_gate_on = -1;
 void ydkj_release_pending_threads(void)
 {
-    if (g_gate_on <= 0) return;
+    if (!thr_env_flag(&s_env_gate, "PPU_THREADGATE")) return;
     table_lock();
     int n = g_gate_n; g_gate_n = 0;
     for (int i = 0; i < n; i++) if (g_gate_pending[i]) ResumeThread(g_gate_pending[i]);
@@ -470,14 +535,15 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
         *out = be_id;
     }
 
-    fprintf(stderr, "[SYS] sys_ppu_thread_create tid=%llu name=\"%s\" entry=0x%08llX arg=0x%llX stack=0x%X prio=%d\n",
-            (unsigned long long)thread_id, t->name, (unsigned long long)entry, (unsigned long long)arg,
-            stack_size, priority);
+    if (THR_UNLIKELY(thr_log_verbose()))
+        fprintf(stderr, "[SYS] sys_ppu_thread_create tid=%llu name=\"%s\" entry=0x%08llX arg=0x%llX stack=0x%X prio=%d\n",
+                (unsigned long long)thread_id, t->name, (unsigned long long)entry, (unsigned long long)arg,
+                stack_size, priority);
     /* YDKJ: dump the worker arg-object: func_000750A8 (thread body) does
      * this=[arg+0x8], vtable=[arg+0xC], method=[vtable+0]. If this(+0x8) is null
      * the worker dispatches its job on a null object -> construction never runs. */
     { extern uint8_t* vm_base; uint32_t a=(uint32_t)arg;
-      if(a && a<0x50000000u && getenv("PPU_THREADARG")){
+      if(a && a<0x50000000u && thr_env_flag(&s_env_threadarg, "PPU_THREADARG")){
         #define RB(o) (((uint32_t)vm_base[(a+(o))&0x0FFFFFFFu]<<24)|((uint32_t)vm_base[(a+(o)+1)&0x0FFFFFFFu]<<16)|((uint32_t)vm_base[(a+(o)+2)&0x0FFFFFFFu]<<8)|vm_base[(a+(o)+3)&0x0FFFFFFFu])
         uint32_t self=RB(0x0), thisp=RB(0x8), vtbl=RB(0xC);
         fprintf(stderr,"[THREADARG] arg=0x%08X [+0]=0x%08X this[+8]=0x%08X vtbl[+C]=0x%08X\n", a, self, thisp, vtbl);
@@ -489,7 +555,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
      * and crash. Skipping them lets the main thread (already past
      * cellSpursInitialize) keep running, to see how far it gets. The thread is
      * "created" (tid returned) but never spawned. */
-    if (getenv("YDKJ_NOHDLR") && entry >= 0x30000000 && entry < 0x30040000) {
+    if (thr_env_flag(&s_env_nohdlr, "YDKJ_NOHDLR") && entry >= 0x30000000 && entry < 0x30040000) {
         fprintf(stderr, "[SYS]   (suppressed libsre handler thread entry=0x%08llX)\n",
                 (unsigned long long)entry);
         t->state = PPU_THREAD_STATE_RUNNING; /* leave it parked */
@@ -502,10 +568,10 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
      * the host stack and overflow the 1 MB default. Reserve 256 MB (committed
      * lazily by the OS via STACK_SIZE_PARAM_IS_A_RESERVATION). */
 #ifdef _WIN32
-    if (g_gate_on < 0) g_gate_on = getenv("PPU_THREADGATE") ? 1 : 0;
     /* Gate only guest worker threads (game .text entry), never libsre/system threads. */
     unsigned _initflag = STACK_SIZE_PARAM_IS_A_RESERVATION;
-    int _gate_this = (g_gate_on > 0 && entry >= 0x10000 && entry < 0x10000000);
+    int _gate_this = (thr_env_flag(&s_env_gate, "PPU_THREADGATE") &&
+                      entry >= 0x10000 && entry < 0x10000000);
     if (_gate_this) _initflag |= CREATE_SUSPENDED;
     t->host_thread = (HANDLE)_beginthreadex(NULL, 256u * 1024 * 1024,
                                   (unsigned (__stdcall*)(void*))ppu_host_thread_proc, t,
@@ -531,11 +597,12 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
      * "Bink Audio Thread") run at HIGHEST so the ~20 busy ABOVE_NORMAL SPU lane threads cannot delay them.
      * play139-143: the game's mixer output arrives in bursts with stalls of tens of ms (holes) while the SPU
      * mixer itself (w3) has its own core and is not always saturated. */
-    { static int s_ab = -1; if (s_ab < 0) { const char* e = getenv("AUDIO_THREAD_BOOST"); s_ab = (e && *e == '0') ? 0 : 1; }
-      if (s_ab && (strstr(t->name, "brb") || strstr(t->name, "snd_stream") || strstr(t->name, "Audio"))) {
-          SetThreadPriority(t->host_thread, THREAD_PRIORITY_HIGHEST);
-          fprintf(stderr, "[SYS] v144 audio thread \"%s\" (guest prio %d) -> host HIGHEST\n", t->name, priority);
-      } }
+    {   int ab = thr_env_default_on(&s_env_audio_boost, "AUDIO_THREAD_BOOST");
+        if (ab && (strstr(t->name, "brb") || strstr(t->name, "snd_stream") || strstr(t->name, "Audio"))) {
+            SetThreadPriority(t->host_thread, THREAD_PRIORITY_HIGHEST);
+            if (THR_UNLIKELY(thr_log_verbose()))
+                fprintf(stderr, "[SYS] v144 audio thread \"%s\" (guest prio %d) -> host HIGHEST\n", t->name, priority);
+        } }
 #else
     /* Same reservation, for the same reason. This is the HOST stack the
      * recompiled C frames run on, not the guest stack (allocated above out of
@@ -587,8 +654,9 @@ int64_t sys_ppu_thread_exit(ppu_context* ctx)
 {
     uint64_t status = LV2_ARG_U64(ctx, 0);
     uint64_t tid = ctx->thread_id;
-    fprintf(stderr, "[SYS] sys_ppu_thread_exit(tid=%llu status=%llu)\n",
-            (unsigned long long)tid, (unsigned long long)status);
+    if (THR_UNLIKELY(thr_log_verbose()))
+        fprintf(stderr, "[SYS] sys_ppu_thread_exit(tid=%llu status=%llu)\n",
+                (unsigned long long)tid, (unsigned long long)status);
 
     table_lock();
     ppu_thread_info* t = find_thread(tid);
@@ -613,10 +681,9 @@ int64_t sys_ppu_thread_exit(ppu_context* ctx)
 
     /* Hardware never returns from this. Unwind to the thread proc so the guest
      * cannot keep running past its own exit. */
-    {
-        static int allow = -1;
-        if (allow < 0) allow = getenv("PS3_NO_THREAD_EXIT_UNWIND") ? 0 : 1;
-        if (allow && s_exit_armed) { s_exit_armed = 0; longjmp(s_exit_jmp, 1); }
+    if (thr_env_absent(&s_env_exit_unwind, "PS3_NO_THREAD_EXIT_UNWIND") && s_exit_armed) {
+        s_exit_armed = 0;
+        longjmp(s_exit_jmp, 1);
     }
     return CELL_OK;
 }
@@ -631,7 +698,14 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
 {
     uint64_t tid          = LV2_ARG_U64(ctx, 0);
     uint32_t status_addr  = LV2_ARG_PTR(ctx, 1);
-    { static int n=0; if(n < 30 && n++<30) fprintf(stderr,"[WAIT] ppu_thread_join(tid=%llu)\n", (unsigned long long)tid); }
+    if (THR_UNLIKELY(thr_log_verbose())) {
+        static int n = 0;
+        int k = THR_LOAD_RLX32(&n);
+        if (k < 30 && k++ < 30) {
+            THR_STORE_RLX32(&n, k);
+            fprintf(stderr, "[WAIT] ppu_thread_join(tid=%llu)\n", (unsigned long long)tid);
+        }
+    }
 
     table_lock();
     ppu_thread_info* t = find_thread(tid);
@@ -760,7 +834,29 @@ static unsigned long g_cdl_hits;
 static uint32_t g_yield_ctr;
 static uint32_t g_cdl_v0, g_cdl_s0, g_cdl_s1, g_cdl_s6;
 
-int64_t sys_ppu_thread_yield(ppu_context* ctx)
+/* Combined one-time cache of the PS1 yield-diagnostic env knobs:
+ * bit0 PS1_SPINWAIT, bit1 PS1_R3000_PC, bit2 PS1_LOOPWATCH,
+ * bit3 PS1_PC_CENSUS. Resolved together on the first yield. */
+static int s_yield_diag = -1;
+static uint32_t s_yield_lw_base = 0;
+
+static THR_NOINLINE int ppu_yield_diag_init(void)
+{
+    int v = 0;
+    if (getenv("PS1_SPINWAIT")) v |= 1;
+    if (getenv("PS1_R3000_PC")) {
+        v |= 2;
+        const char* lw = getenv("PS1_LOOPWATCH");
+        if (lw) { v |= 4; s_yield_lw_base = (uint32_t)strtoul(lw, 0, 16); }
+        if (getenv("PS1_PC_CENSUS")) v |= 8;
+    }
+    THR_STORE_RLX32(&s_yield_diag, v);
+    return v;
+}
+
+/* Cold diagnostic path, outlined so the common yield path carries neither the
+ * stack frame nor the instruction-cache footprint of the PS1 instrumentation. */
+static THR_NOINLINE void ppu_yield_diag(ppu_context* ctx, int diag)
 {
     /* PS1_SPINWAIT=1: who is yielding, and what is it waiting for?
      *
@@ -780,10 +876,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
      * derivation is wrong or the struct is never initialised. Read r30 out of
      * the live context instead of deriving it: no TOC arithmetic, no
      * assumption about which callback is running. */
-    { static int sw = -1;
-      int swv = THR_LOAD_RLX32(&sw);
-      if (THR_UNLIKELY(swv < 0)) { swv = getenv("PS1_SPINWAIT") ? 1 : 0; THR_STORE_RLX32(&sw, swv); }
-      if (THR_UNLIKELY(swv)) {
+    if (diag & 1) {
           static unsigned long n;
           extern uint32_t vm_read32(uint64_t);
           const uint32_t r30 = (uint32_t)ctx->gpr[30];
@@ -794,7 +887,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
                       (uint32_t)ctx->gpr[2], r30,
                       vm_read32(r30), vm_read32(r30 + 0x88u),
                       (uint32_t)ctx->gpr[31]);
-      } }
+    }
 
     /* PS1_R3000_PC=1: the R3000's LIVE program counter.
      *
@@ -811,10 +904,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
      * emulator retires over a billion R3000 instructions while emitting no GP0
      * drawing commands, and nothing else distinguishes "running the game" from
      * "spinning in a wait loop". */
-    { static int pc_on = -1;
-      int pcv = THR_LOAD_RLX32(&pc_on);
-      if (THR_UNLIKELY(pcv < 0)) { pcv = getenv("PS1_R3000_PC") ? 1 : 0; THR_STORE_RLX32(&pc_on, pcv); }
-      if (THR_UNLIKELY(pcv)) {
+    if (diag & 2) {
           const uint32_t lr = (uint32_t)ctx->lr;
           if (lr >= 0x001066A8u && lr < 0x00108348u) {
               /* Bucket by 4 KB so a tight loop shows as one hot bucket rather
@@ -953,11 +1043,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
                  * forever; if it changes, the input is moving and the fault is
                  * in the extraction or the table lookup. Sampling at yields is
                  * enough because this window already takes 15,213 of them. */
-                { static int lw = -2; static uint32_t lwb;
-                  if (lw == -2) { const char* e = getenv("PS1_LOOPWATCH");
-                                  lw = e ? 1 : 0;
-                                  lwb = e ? (uint32_t)strtoul(e, 0, 16) : 0u; }
-                  if (lw && (pc & ~0xFFu) == (lwb & ~0xFFu)) {
+                { if ((diag & 4) && (pc & ~0xFFu) == (s_yield_lw_base & ~0xFFu)) {
                       static unsigned long ln;
                       static uint32_t seen_a0[8], seen_a1[8]; static int n0, n1;
                       const uint32_t sb = 0x0076C080u;
@@ -992,9 +1078,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
                * This measures it instead: a flag per 64-byte bucket across the
                * BIOS, reported once, so "CdInit was entered" becomes an
                * observation rather than a deduction. */
-              { static int cen = -1;
-                if (cen < 0) cen = getenv("PS1_PC_CENSUS") ? 1 : 0;
-                if (cen) {
+              { if (diag & 8) {
                     /* 0xBFC00000..0xBFC80000 in 64-byte buckets = 8192 flags */
                     static unsigned char seen[8192];
                     static unsigned long cn = 0;
@@ -1153,8 +1237,16 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
                   for (int q = 0; q < NB; q++) { cnt[q] = 0; key[q] = 0; }
               }
           }
-      } }
-    (void)ctx;
+    }
+}
+
+int64_t sys_ppu_thread_yield(ppu_context* ctx)
+{
+    int diag = THR_LOAD_RLX32(&s_yield_diag);
+    if (THR_UNLIKELY(diag != 0)) {
+        if (diag < 0) diag = ppu_yield_diag_init();
+        if (diag) ppu_yield_diag(ctx, diag);
+    }
 #ifdef _WIN32
     SwitchToThread();
 #else
@@ -1198,16 +1290,17 @@ int64_t sys_ppu_thread_set_priority(ppu_context* ctx)
     uint64_t tid      = LV2_ARG_U64(ctx, 0);
     int32_t  priority = LV2_ARG_S32(ctx, 1);
 
-    table_lock();
-    ppu_thread_info* t = find_thread(tid);
-    if (!t) {
-        table_unlock();
-        return (int64_t)(int32_t)CELL_ESRCH;
+    /* Lock-free fast path mirroring get_priority: the slot state is acquired
+     * before writing the atomic priority field, avoiding s_table_lock on this
+     * hot SPU/audio lane priority update path. */
+    if (THR_LIKELY(tid >= 1 && tid <= PPU_THREAD_MAX)) {
+        ppu_thread_info* t = &g_ppu_threads[tid - 1];
+        if (THR_LOAD_ACQ32(&t->state) != PPU_THREAD_STATE_FREE) {
+            THR_STORE_RLX32(&t->priority, priority);
+            return CELL_OK;
+        }
     }
-
-    THR_STORE_RLX32(&t->priority, priority);
-    table_unlock();
-    return CELL_OK;
+    return (int64_t)(int32_t)CELL_ESRCH;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1402,12 +1495,21 @@ static inline uint64_t fz_now_ms(void)
 #ifdef _WIN32
     /* v103B: QPC instead of GetTickCount64 (15.6 ms ticks made every 16 ms timed wait read as 31-32 ms in
      * [FREEZE-SLOW]; FREEZE_TICKCLOCK=1 = old clock). */
-    static LONGLONG s_f = 0; static int s_tick = -1;
-    if (s_tick < 0) { const char* e = getenv("FREEZE_TICKCLOCK"); s_tick = (e && *e == '1') ? 1 : 0; }
-    if (s_tick) return (uint64_t)GetTickCount64();
-    if (!s_f) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_f = f.QuadPart; }
+    int tick = THR_LOAD_RLX32(&s_env_freeze_tickclock);
+    if (THR_UNLIKELY(tick < 0)) {
+        const char* e = getenv("FREEZE_TICKCLOCK");
+        tick = (e && *e == '1') ? 1 : 0;
+        THR_STORE_RLX32(&s_env_freeze_tickclock, tick);
+    }
+    if (tick) return (uint64_t)GetTickCount64();
+    uint64_t f = THR_LOAD_RLX64(&s_fz_qpc_freq);
+    if (THR_UNLIKELY(!f)) {
+        LARGE_INTEGER fq; QueryPerformanceFrequency(&fq); f = (uint64_t)fq.QuadPart;
+        THR_STORE_RLX64(&s_fz_qpc_freq, f);
+    }
     LARGE_INTEGER q; QueryPerformanceCounter(&q);
-    return (uint64_t)(q.QuadPart / s_f) * 1000u + (uint64_t)((q.QuadPart % s_f) * 1000 / s_f);
+    return (uint64_t)(q.QuadPart / (LONGLONG)f) * 1000u
+         + (uint64_t)((q.QuadPart % (LONGLONG)f) * 1000 / (LONGLONG)f);
 #elif defined(CLOCK_MONOTONIC_COARSE)
     /* Coarse monotonic clock (~1-4 ms ticks) reads the vDSO page in ~4.5 ns
      * vs ~1200 ns on HPET systems — plenty for 30 ms slow-call & 2 s freeze checks. */
@@ -1859,10 +1961,15 @@ static void fz_dump(const char* why)
 void ps3_freeze_dump_now(const char* why)
 {
     if (!fz_on()) return;
-    static int s_max = -1; if (s_max < 0) { const char* e = getenv("AUDIO_HOLE_DUMPS"); s_max = e ? atoi(e) : 12; }
+    int max = THR_LOAD_RLX32(&s_env_hole_dumps);
+    if (THR_UNLIKELY(max < 0)) {
+        const char* e = getenv("AUDIO_HOLE_DUMPS");
+        max = e ? atoi(e) : 12;
+        THR_STORE_RLX32(&s_env_hole_dumps, max);
+    }
     static volatile long s_n = 0; static uint64_t s_last = 0;
     uint64_t now = fz_now_ms();
-    if (s_n >= s_max || (s_last && now - s_last < 3000)) return;
+    if (s_n >= max || (s_last && now - s_last < 3000)) return;
     s_last = now; InterlockedIncrement(&s_n);
     fz_dump(why);
 }
@@ -1938,7 +2045,7 @@ static void* fz_watch_thread(void* p)
                         extern void ps3_prof_hitch_timeline(void); ps3_prof_hitch_timeline();
                         extern void ps3_icalltl_dump(void); ps3_icalltl_dump(); }   /* v121 ICALLTL */   /* v120 */   /* main-thread profile, last 3 s */
                     {   static int nf8 = 0; uint64_t u = fz_now_us();
-                        if (s_tr_on > 0 && nf8 < 8) fz_tr_dump("f8", ++nf8, u - 3000000u, u); }
+                        if (THR_LOAD_RLX32(&s_tr_on) > 0 && nf8 < 8) fz_tr_dump("f8", ++nf8, u - 3000000u, u); }
                 }
             }
             key_was = down; }

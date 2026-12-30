@@ -1,0 +1,191 @@
+namespace ps3_spu
+
+// ============================================================================
+// Portable Cell SPU 128-bit Integer / Multimedia SIMD Batch Kernels
+//
+// Hardware-agnostic, zero-allocation implementations of Cell SPU `mpya`,
+// `avgb`, `cntb` and `sumb` over big-endian 16-byte quadwords.  Only portable
+// `std.simd`, `std.bytes` and `std.u32` operations are used; no host-specific
+// intrinsics, endianness assumptions or heap allocation are involved.
+//
+// Buffer conventions match the Cell SPU big-endian byte order used by
+// `helpers.blood`: a quadword is 16 consecutive bytes in SPU byte order, and
+// byte 0 is the preferred-slot byte (most significant byte of word 0).
+//
+// Return value: the number of quadwords processed (`qword_count`) on success,
+// or -1 when any slice bound is exceeded or the count cannot be represented
+// as an i32.  On error no output byte is modified.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 1. mpya batch kernel
+//
+// Cell SPU `mpya rt, ra, rb, rc`: for each big-endian 32-bit word slot w of
+// each quadword, extracts the low 16 bits of ra[w] and rb[w] as signed i16,
+// multiplies them, adds rc[w] with wrapping 32-bit arithmetic, and writes the
+// big-endian u32 result to rt[w].  The upper 16 bits of ra[w]/rb[w] are
+// ignored.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_spu_mpya_be_batch(
+    a_be: [u8],
+    b_be: [u8],
+    c_be: [u8],
+    mut out_be: [u8],
+    qword_count: u32,
+) -> i32 {
+    let n = qword_count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let byte_len = n * 16u64
+    if byte_len > a_be.len()
+        || byte_len > b_be.len()
+        || byte_len > c_be.len()
+        || byte_len > out_be.len() {
+        return -1i32
+    }
+
+    let q: u64 = 0u64
+    while q < n {
+        let base = q * 16u64
+        let w: u64 = 0u64
+        while w < 4u64 {
+            let off = base + w * 4u64
+            let aw = std.bytes.load_u32_be(a_be, off)
+            let bw = std.bytes.load_u32_be(b_be, off)
+            let cw = std.bytes.load_u32_be(c_be, off)
+            let sa = (aw & 0xFFFFu32).to_u16().to_i16().to_i32()
+            let sb = (bw & 0xFFFFu32).to_u16().to_i16().to_i32()
+            let prod = std.u32.wrapping_add((sa * sb).to_u32(), cw)
+            std.bytes.store_u32_be_slice(mut out_be, off, prod)
+            w += 1u64
+        }
+        q += 1u64
+    }
+
+    qword_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. avgb batch kernel
+//
+// Cell SPU `avgb rt, ra, rb`: exact rounded unsigned byte average
+// `((a + b + 1) >> 1)` for every byte of each quadword.  The portable u8x16
+// identity `(a | b) - ((a ^ b) >> 1)` equals `(a + b + 1) >> 1` for all u8
+// inputs and never widens, so there is no 16-bit overflow.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_spu_avgb_batch(
+    a: [u8],
+    b: [u8],
+    mut out: [u8],
+    qword_count: u32,
+) -> i32 {
+    let n = qword_count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let byte_len = n * 16u64
+    if byte_len > a.len() || byte_len > b.len() || byte_len > out.len() {
+        return -1i32
+    }
+
+    let shift1 = std.simd.u8x16.splat(1u8)
+    let q: u64 = 0u64
+    while q < n {
+        let off = q * 16u64
+        let av = std.simd.u8x16.load(a, off)
+        let bv = std.simd.u8x16.load(b, off)
+        let half_diff = (av ^ bv) >> shift1
+        let avg = std.simd.u8x16.wrapping_sub(av | bv, half_diff)
+        std.simd.u8x16.store(avg, mut out, off)
+        q += 1u64
+    }
+
+    qword_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. cntb batch kernel
+//
+// Cell SPU `cntb rt, ra`: exact 8-bit population count of every byte of each
+// quadword using the portable `std.simd.u8x16.popcount` intrinsic.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_spu_cntb_batch(
+    a: [u8],
+    mut out: [u8],
+    qword_count: u32,
+) -> i32 {
+    let n = qword_count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let byte_len = n * 16u64
+    if byte_len > a.len() || byte_len > out.len() {
+        return -1i32
+    }
+
+    let q: u64 = 0u64
+    while q < n {
+        let off = q * 16u64
+        let v = std.simd.u8x16.load(a, off)
+        std.simd.u8x16.store(std.simd.u8x16.popcount(v), mut out, off)
+        q += 1u64
+    }
+
+    qword_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 4. sumb batch kernel
+//
+// Cell SPU `sumb rt, ra, rb`: for each big-endian 32-bit word slot w, the
+// upper halfword of rt[w] is the sum of the four bytes of rb[w] and the lower
+// halfword of rt[w] is the sum of the four bytes of ra[w], each as a
+// big-endian u16 (0..1020).  `udot` with a ones vector computes all four
+// 4-byte sums per quadword, and the two halfword sums are packed into each
+// output word before big-endian storage.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_spu_sumb_be_batch(
+    a_be: [u8],
+    b_be: [u8],
+    mut out_be: [u8],
+    qword_count: u32,
+) -> i32 {
+    let n = qword_count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let byte_len = n * 16u64
+    if byte_len > a_be.len() || byte_len > b_be.len() || byte_len > out_be.len() {
+        return -1i32
+    }
+
+    let ones = std.simd.u8x16.splat(1u8)
+    let zero32 = std.simd.u32x4.splat(0u32)
+    let shift16 = std.simd.u32x4.splat(16u32)
+    let q: u64 = 0u64
+    while q < n {
+        let off = q * 16u64
+        let av = std.simd.u8x16.load(a_be, off)
+        let bv = std.simd.u8x16.load(b_be, off)
+        let sum_a = std.simd.u8x16.udot(zero32, av, ones)
+        let sum_b = std.simd.u8x16.udot(zero32, bv, ones)
+        let packed = (sum_b << shift16) | sum_a
+        let words = std.simd.u32x4.to_array(packed)
+        std.bytes.store_u32_be_slice(mut out_be, off, words[0])
+        std.bytes.store_u32_be_slice(mut out_be, off + 4u64, words[1])
+        std.bytes.store_u32_be_slice(mut out_be, off + 8u64, words[2])
+        std.bytes.store_u32_be_slice(mut out_be, off + 12u64, words[3])
+        q += 1u64
+    }
+
+    qword_count.to_i32()
+}

@@ -1,0 +1,449 @@
+namespace ps3_spu
+
+// ============================================================================
+// Unit, Edge-Case, Parity, Bounds and Zero-Allocation Tests for
+// spu_simd_arith_fast.blood
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Shared test helpers (all prefixed spua_t_)
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn spua_t_byte(seed: u64, i: u64) -> u8 {
+    (((seed * 131u64) + (i * 37u64) + ((i >> 4u64) * 17u64)) ^ 0xA5u64).to_u8()
+}
+
+@overflow(wrap)
+priv fn spua_t_fill(mut buf: [u8], count: u64, seed: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        buf[i] = spua_t_byte(seed, i)
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn spua_t_all_u8(buf: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn spua_t_put_be_u32(mut buf: [u8], off: u64, value: u32) {
+    std.bytes.store_u32_be_slice(mut buf, off, value)
+}
+
+@overflow(wrap)
+priv fn spua_t_u128_be(buf: [u8], off: u64) -> ps3_core.U128 {
+    let tmp: [u8; 16] = [0u8; 16]
+    let k: u64 = 0u64
+    while k < 16u64 {
+        tmp[k] = buf[off + k]
+        k += 1u64
+    }
+    ps3_core.U128.from_be_bytes(tmp)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers for the four public kernels.
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spua_t_za_mpya(
+    a_be: [u8],
+    b_be: [u8],
+    c_be: [u8],
+    mut out_be: [u8],
+    qword_count: u32,
+) -> i32 {
+    native_spu_mpya_be_batch(a_be, b_be, c_be, mut out_be, qword_count)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spua_t_za_avgb(
+    a: [u8],
+    b: [u8],
+    mut out: [u8],
+    qword_count: u32,
+) -> i32 {
+    native_spu_avgb_batch(a, b, mut out, qword_count)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spua_t_za_cntb(
+    a: [u8],
+    mut out: [u8],
+    qword_count: u32,
+) -> i32 {
+    native_spu_cntb_batch(a, mut out, qword_count)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spua_t_za_sumb(
+    a_be: [u8],
+    b_be: [u8],
+    mut out_be: [u8],
+    qword_count: u32,
+) -> i32 {
+    native_spu_sumb_be_batch(a_be, b_be, mut out_be, qword_count)
+}
+
+// ----------------------------------------------------------------------------
+// Test 1: mpya signed lanes, wrapping adds, guards and helpers.blood parity
+// ----------------------------------------------------------------------------
+
+test "spu_simd_arith mpya batch signed lanes wrapping and parity" {
+    let a: [u8; 32] = [0u8; 32]
+    let b: [u8; 32] = [0u8; 32]
+    let c: [u8; 32] = [0u8; 32]
+    let out: [u8; 48] = [0xEEu8; 48]
+
+    // Qword 0: negative * negative, positive * negative, and two wrapping adds.
+    spua_t_put_be_u32(mut a, 0u64, 0x1234FFFEu32)  // low s16 = -2
+    spua_t_put_be_u32(mut a, 4u64, 0xDEAD0007u32)  // low s16 = +7
+    spua_t_put_be_u32(mut a, 8u64, 0xBEEF7FFFu32)  // low s16 = +32767
+    spua_t_put_be_u32(mut a, 12u64, 0xCAFE8000u32) // low s16 = -32768
+
+    spua_t_put_be_u32(mut b, 0u64, 0x5678FFFDu32)  // low s16 = -3
+    spua_t_put_be_u32(mut b, 4u64, 0xBEEFFFFBu32)  // low s16 = -5
+    spua_t_put_be_u32(mut b, 8u64, 0x0BAD7FFFu32)  // low s16 = +32767
+    spua_t_put_be_u32(mut b, 12u64, 0xF00D7FFFu32) // low s16 = +32767
+
+    spua_t_put_be_u32(mut c, 0u64, 0x0000000Au32)
+    spua_t_put_be_u32(mut c, 4u64, 0x00000064u32)
+    spua_t_put_be_u32(mut c, 8u64, 0xFFFFFFFFu32)
+    spua_t_put_be_u32(mut c, 12u64, 0x40000000u32)
+
+    // Qword 1: (-32768)*(-32768) + -1 wraps, (-1)*(-1) + -2 wraps to -1.
+    spua_t_put_be_u32(mut a, 16u64, 0x00008000u32)
+    spua_t_put_be_u32(mut a, 20u64, 0x0000FFFFu32)
+    spua_t_put_be_u32(mut a, 24u64, 0x00000000u32)
+    spua_t_put_be_u32(mut a, 28u64, 0x00000001u32)
+
+    spua_t_put_be_u32(mut b, 16u64, 0x00008000u32)
+    spua_t_put_be_u32(mut b, 20u64, 0x0000FFFFu32)
+    spua_t_put_be_u32(mut b, 24u64, 0x0000FFFEu32)
+    spua_t_put_be_u32(mut b, 28u64, 0x00000001u32)
+
+    spua_t_put_be_u32(mut c, 16u64, 0xFFFFFFFFu32)
+    spua_t_put_be_u32(mut c, 20u64, 0xFFFFFFFEu32)
+    spua_t_put_be_u32(mut c, 24u64, 0x00000000u32)
+    spua_t_put_be_u32(mut c, 28u64, 0x00000000u32)
+
+    assert native_spu_mpya_be_batch(a, b, c, mut out, 2u32) == 2i32
+    assert std.bytes.load_u32_be(out, 0u64) == 0x00000010u32
+    assert std.bytes.load_u32_be(out, 4u64) == 0x00000041u32
+    assert std.bytes.load_u32_be(out, 8u64) == 0x3FFF0000u32
+    assert std.bytes.load_u32_be(out, 12u64) == 0x00008000u32
+    assert std.bytes.load_u32_be(out, 16u64) == 0x3FFFFFFFu32
+    assert std.bytes.load_u32_be(out, 20u64) == 0xFFFFFFFFu32
+    assert std.bytes.load_u32_be(out, 24u64) == 0u32
+    assert std.bytes.load_u32_be(out, 28u64) == 1u32
+
+    // Bytes past the processed quadwords must stay untouched.
+    let g: u64 = 32u64
+    while g < 48u64 {
+        assert out[g] == 0xEEu8
+        g += 1u64
+    }
+
+    // Multi-quadword parity vs helpers.blood spu_mpya.
+    let pa: [u8; 64] = [0u8; 64]
+    let pb: [u8; 64] = [0u8; 64]
+    let pc: [u8; 64] = [0u8; 64]
+    let pout: [u8; 64] = [0u8; 64]
+    spua_t_fill(mut pa, 64u64, 13u64)
+    spua_t_fill(mut pb, 64u64, 29u64)
+    spua_t_fill(mut pc, 64u64, 53u64)
+    assert native_spu_mpya_be_batch(pa, pb, pc, mut pout, 4u32) == 4i32
+    let q: u64 = 0u64
+    while q < 4u64 {
+        let want = spu_mpya(
+            spua_t_u128_be(pa, q * 16u64),
+            spua_t_u128_be(pb, q * 16u64),
+            spua_t_u128_be(pc, q * 16u64),
+        ).to_be_bytes()
+        let j: u64 = 0u64
+        while j < 16u64 {
+            assert pout[q * 16u64 + j] == want[j]
+            j += 1u64
+        }
+        q += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 2: avgb edge cases and exhaustive 256x256 parity with (a+b+1)>>1
+// ----------------------------------------------------------------------------
+
+test "spu_simd_arith avgb batch edge cases and exhaustive parity" {
+    let a: [u8; 16] = [
+        0u8, 0u8, 255u8, 254u8,
+        255u8, 0u8, 1u8, 1u8,
+        1u8, 2u8, 100u8, 127u8,
+        128u8, 10u8, 253u8, 128u8,
+    ]
+    let b: [u8; 16] = [
+        0u8, 1u8, 255u8, 255u8,
+        254u8, 255u8, 0u8, 1u8,
+        2u8, 3u8, 200u8, 128u8,
+        127u8, 11u8, 254u8, 128u8,
+    ]
+    let want: [u8; 16] = [
+        0u8, 1u8, 255u8, 255u8,
+        255u8, 128u8, 1u8, 1u8,
+        2u8, 3u8, 150u8, 128u8,
+        128u8, 11u8, 254u8, 128u8,
+    ]
+    let out: [u8; 16] = [0u8; 16]
+    assert native_spu_avgb_batch(a, b, mut out, 1u32) == 1i32
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert out[i] == want[i]
+        assert out[i] == ((a[i].to_u32() + b[i].to_u32() + 1u32) >> 1u32).to_u8()
+        i += 1u64
+    }
+
+    // Exhaustive all 256x256 byte pairs, 16 quadwords per a value.
+    let ea: [u8; 256] = [0u8; 256]
+    let eb: [u8; 256] = [0u8; 256]
+    let eo: [u8; 256] = [0u8; 256]
+    let av: u32 = 0u32
+    while av < 256u32 {
+        let k: u64 = 0u64
+        while k < 256u64 {
+            ea[k] = av.to_u8()
+            eb[k] = k.to_u8()
+            k += 1u64
+        }
+        assert native_spu_avgb_batch(ea, eb, mut eo, 16u32) == 16i32
+        k = 0u64
+        while k < 256u64 {
+            let ref_v = ((av + k.to_u32() + 1u32) >> 1u32).to_u8()
+            assert eo[k] == ref_v
+            k += 1u64
+        }
+        av += 1u32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 3: cntb all 256 byte values and guard bytes
+// ----------------------------------------------------------------------------
+
+test "spu_simd_arith cntb batch all byte values and parity" {
+    let a: [u8; 256] = [0u8; 256]
+    let out: [u8; 272] = [0xEEu8; 272]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        a[i] = i.to_u8()
+        i += 1u64
+    }
+    assert native_spu_cntb_batch(a, mut out, 16u32) == 16i32
+    i = 0u64
+    while i < 256u64 {
+        assert out[i] == std.u32.popcount(i.to_u32()).to_u8()
+        i += 1u64
+    }
+    // Explicit well-known bit patterns.
+    assert out[0x00u64] == 0u8
+    assert out[0x01u64] == 1u8
+    assert out[0x0Fu64] == 4u8
+    assert out[0x7Fu64] == 7u8
+    assert out[0x80u64] == 1u8
+    assert out[0xA5u64] == 4u8
+    assert out[0xF0u64] == 4u8
+    assert out[0xFFu64] == 8u8
+    // Bytes past the processed 16 quadwords must stay untouched.
+    let g: u64 = 256u64
+    while g < 272u64 {
+        assert out[g] == 0xEEu8
+        g += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 4: sumb big-endian halfword placement, max sum and helpers parity
+// ----------------------------------------------------------------------------
+
+test "spu_simd_arith sumb batch halfword placement max sum and parity" {
+    let a: [u8; 16] = [0u8; 16]
+    let b: [u8; 16] = [0u8; 16]
+    let out: [u8; 16] = [0u8; 16]
+    spua_t_put_be_u32(mut a, 0u64, 0x01020304u32)  // sum 10 = 0x000A
+    spua_t_put_be_u32(mut b, 0u64, 0x0A0B0C0Du32)  // sum 46 = 0x002E
+    spua_t_put_be_u32(mut a, 4u64, 0xFFFFFFFFu32)  // sum 1020 = 0x03FC
+    spua_t_put_be_u32(mut b, 4u64, 0x00000000u32)  // sum 0
+    spua_t_put_be_u32(mut a, 8u64, 0x00000000u32)  // sum 0
+    spua_t_put_be_u32(mut b, 8u64, 0xFFFFFFFFu32)  // sum 1020 = 0x03FC
+    spua_t_put_be_u32(mut a, 12u64, 0x01020304u32) // sum 10 = 0x000A
+    spua_t_put_be_u32(mut b, 12u64, 0x10203040u32) // sum 160 = 0x00A0
+
+    assert native_spu_sumb_be_batch(a, b, mut out, 1u32) == 1i32
+    // Word 0: upper halfword from rb (0x002E), lower halfword from ra (0x000A).
+    assert std.bytes.load_u32_be(out, 0u64) == 0x002E000Au32
+    assert out[0] == 0x00u8 && out[1] == 0x2Eu8
+    assert out[2] == 0x00u8 && out[3] == 0x0Au8
+    // Max 4*255 = 1020 = 0x03FC appears in the lower halfword for word 1 and
+    // in the upper halfword for word 2.
+    assert std.bytes.load_u32_be(out, 4u64) == 0x000003FCu32
+    assert std.bytes.load_u32_be(out, 8u64) == 0x03FC0000u32
+    assert std.bytes.load_u32_be(out, 12u64) == 0x00A0000Au32
+
+    // Multi-quadword parity vs helpers.blood spu_sumb.
+    let pa: [u8; 64] = [0u8; 64]
+    let pb: [u8; 64] = [0u8; 64]
+    let pout: [u8; 64] = [0u8; 64]
+    spua_t_fill(mut pa, 64u64, 31u64)
+    spua_t_fill(mut pb, 64u64, 47u64)
+    assert native_spu_sumb_be_batch(pa, pb, mut pout, 4u32) == 4i32
+    let q: u64 = 0u64
+    while q < 4u64 {
+        let want = spu_sumb(
+            spua_t_u128_be(pa, q * 16u64),
+            spua_t_u128_be(pb, q * 16u64),
+        ).to_be_bytes()
+        let j: u64 = 0u64
+        while j < 16u64 {
+            assert pout[q * 16u64 + j] == want[j]
+            j += 1u64
+        }
+        q += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 5: OOB rejection, zero count and zero-allocation budget wrappers
+// ----------------------------------------------------------------------------
+
+test "spu_simd_arith oob rejection zero count and zero alloc budgets" {
+    let a16: [u8; 16] = [0u8; 16]
+    let b16: [u8; 16] = [0u8; 16]
+    let c16: [u8; 16] = [0u8; 16]
+    let short15: [u8; 15] = [0u8; 15]
+    let out16: [u8; 16] = [0xEEu8; 16]
+
+    // Zero count succeeds and leaves outputs untouched.
+    assert native_spu_mpya_be_batch(a16, b16, c16, mut out16, 0u32) == 0i32
+    assert spua_t_all_u8(out16, 0xEEu8)
+    assert native_spu_avgb_batch(a16, b16, mut out16, 0u32) == 0i32
+    assert spua_t_all_u8(out16, 0xEEu8)
+    assert native_spu_cntb_batch(a16, mut out16, 0u32) == 0i32
+    assert spua_t_all_u8(out16, 0xEEu8)
+    assert native_spu_sumb_be_batch(a16, b16, mut out16, 0u32) == 0i32
+    assert spua_t_all_u8(out16, 0xEEu8)
+
+    // Short inputs/outputs reject without modifying the output.
+    assert native_spu_mpya_be_batch(short15, b16, c16, mut out16, 1u32) == -1i32
+    assert spua_t_all_u8(out16, 0xEEu8)
+    assert native_spu_mpya_be_batch(a16, short15, c16, mut out16, 1u32) == -1i32
+    assert spua_t_all_u8(out16, 0xEEu8)
+    assert native_spu_mpya_be_batch(a16, b16, short15, mut out16, 1u32) == -1i32
+    assert spua_t_all_u8(out16, 0xEEu8)
+    assert native_spu_mpya_be_batch(a16, b16, c16, mut short15, 1u32) == -1i32
+
+    assert native_spu_avgb_batch(short15, b16, mut out16, 1u32) == -1i32
+    assert spua_t_all_u8(out16, 0xEEu8)
+    assert native_spu_avgb_batch(a16, short15, mut out16, 1u32) == -1i32
+    assert spua_t_all_u8(out16, 0xEEu8)
+    assert native_spu_avgb_batch(a16, b16, mut short15, 1u32) == -1i32
+
+    assert native_spu_cntb_batch(short15, mut out16, 1u32) == -1i32
+    assert spua_t_all_u8(out16, 0xEEu8)
+    assert native_spu_cntb_batch(a16, mut short15, 1u32) == -1i32
+
+    assert native_spu_sumb_be_batch(short15, b16, mut out16, 1u32) == -1i32
+    assert spua_t_all_u8(out16, 0xEEu8)
+    assert native_spu_sumb_be_batch(a16, short15, mut out16, 1u32) == -1i32
+    assert spua_t_all_u8(out16, 0xEEu8)
+    assert native_spu_sumb_be_batch(a16, b16, mut short15, 1u32) == -1i32
+
+    // Counts that cannot fit the i32 return reject atomically.
+    assert native_spu_mpya_be_batch(a16, b16, c16, mut out16, 0x80000000u32) == -1i32
+    assert spua_t_all_u8(out16, 0xEEu8)
+    assert native_spu_avgb_batch(a16, b16, mut out16, 0xFFFFFFFFu32) == -1i32
+    assert spua_t_all_u8(out16, 0xEEu8)
+    assert native_spu_cntb_batch(a16, mut out16, 0x80000000u32) == -1i32
+    assert spua_t_all_u8(out16, 0xEEu8)
+    assert native_spu_sumb_be_batch(a16, b16, mut out16, 0xFFFFFFFFu32) == -1i32
+    assert spua_t_all_u8(out16, 0xEEu8)
+
+    // Zero-allocation budget wrappers.
+    let a: [u8; 32] = [0u8; 32]
+    let b: [u8; 32] = [0u8; 32]
+    let c: [u8; 32] = [0u8; 32]
+    spua_t_fill(mut a, 32u64, 5u64)
+    spua_t_fill(mut b, 32u64, 19u64)
+    spua_t_fill(mut c, 32u64, 73u64)
+    let out: [u8; 32] = [0u8; 32]
+
+    assert spua_t_za_mpya(a, b, c, mut out, 2u32) == 2i32
+    let q: u64 = 0u64
+    while q < 2u64 {
+        let want = spu_mpya(
+            spua_t_u128_be(a, q * 16u64),
+            spua_t_u128_be(b, q * 16u64),
+            spua_t_u128_be(c, q * 16u64),
+        ).to_be_bytes()
+        let j: u64 = 0u64
+        while j < 16u64 {
+            assert out[q * 16u64 + j] == want[j]
+            j += 1u64
+        }
+        q += 1u64
+    }
+
+    assert spua_t_za_avgb(a, b, mut out, 2u32) == 2i32
+    q = 0u64
+    while q < 2u64 {
+        let want = spu_avgb(
+            spua_t_u128_be(a, q * 16u64),
+            spua_t_u128_be(b, q * 16u64),
+        ).to_be_bytes()
+        let j: u64 = 0u64
+        while j < 16u64 {
+            assert out[q * 16u64 + j] == want[j]
+            j += 1u64
+        }
+        q += 1u64
+    }
+
+    assert spua_t_za_cntb(a, mut out, 2u32) == 2i32
+    q = 0u64
+    while q < 2u64 {
+        let want = spu_cntb(spua_t_u128_be(a, q * 16u64)).to_be_bytes()
+        let j: u64 = 0u64
+        while j < 16u64 {
+            assert out[q * 16u64 + j] == want[j]
+            j += 1u64
+        }
+        q += 1u64
+    }
+
+    assert spua_t_za_sumb(a, b, mut out, 2u32) == 2i32
+    q = 0u64
+    while q < 2u64 {
+        let want = spu_sumb(
+            spua_t_u128_be(a, q * 16u64),
+            spua_t_u128_be(b, q * 16u64),
+        ).to_be_bytes()
+        let j: u64 = 0u64
+        while j < 16u64 {
+            assert out[q * 16u64 + j] == want[j]
+            j += 1u64
+        }
+        q += 1u64
+    }
+}

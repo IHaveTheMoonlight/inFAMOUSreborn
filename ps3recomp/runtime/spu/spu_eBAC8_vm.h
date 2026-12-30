@@ -32,13 +32,71 @@ static inline __attribute__((always_inline)) float eB_rd_f32_raw(const uint8_t* 
     return f;
 }
 
+/* Load two adjacent big-endian f32 (x,y vertex) with a single 64-bit bswap. */
+static inline __attribute__((always_inline)) void eB_rd_f32x2_raw(
+    const uint8_t* p, float* out0, float* out1) {
+    uint64_t v; memcpy(&v, p, 8);
+    v = __builtin_bswap64(v);
+    const uint32_t hi = (uint32_t)(v >> 32);
+    const uint32_t lo = (uint32_t)v;
+    memcpy(out0, &hi, 4);
+    memcpy(out1, &lo, 4);
+}
+
+static inline __attribute__((always_inline)) void eB_prefetch_ls(
+    const uint8_t* ls, uint32_t off) {
+    _mm_prefetch((const char*)(ls + (off & SPU_LS_MASK)), _MM_HINT_T0);
+}
+
 /* Pure-XMM SSE4.1 xfloat clamp (zero GPR<->XMM domain-crossing stalls; bit-exact with spu__xfq). */
-static inline __attribute__((always_inline)) float eB_xfq1(float f) {
-    __m128i x = _mm_castps_si128(_mm_set_ss(f));
+static inline __attribute__((always_inline)) __m128 eB_xfq_v(__m128 v) {
+    __m128i x = _mm_castps_si128(v);
     x = _mm_min_epu32(x, _mm_set1_epi32((int)0xFF7FFFFFu));
     x = _mm_min_epi32(x, _mm_set1_epi32(0x7F7FFFFF));
-    return _mm_cvtss_f32(_mm_castsi128_ps(x));
+    return _mm_castsi128_ps(x);
 }
+
+static inline __attribute__((always_inline)) float eB_xfq1(float f) {
+    return _mm_cvtss_f32(eB_xfq_v(_mm_set_ss(f)));
+}
+
+/* Unfused scalar mul/sub used where the lifted SPU sequence does separate fm/fi ops. */
+static inline __attribute__((always_inline)) float eB_mulsub_unfused(float a, float b, float c) {
+    __m128 prod = _mm_mul_ss(_mm_set_ss(a), _mm_set_ss(b));
+#if defined(__GNUC__)
+    __asm__("" : "+x"(prod));
+#endif
+    return _mm_cvtss_f32(_mm_sub_ss(_mm_set_ss(c), prod));
+}
+
+/* Unfused d2 = dx*dx + dy*dy (each product rounded before the add). */
+static inline __attribute__((always_inline)) float eB_d2_unfused(float dx, float dy) {
+    __m128 x2 = _mm_mul_ss(_mm_set_ss(dx), _mm_set_ss(dx));
+    __m128 y2 = _mm_mul_ss(_mm_set_ss(dy), _mm_set_ss(dy));
+#if defined(__GNUC__)
+    __asm__("" : "+x"(x2));
+    __asm__("" : "+x"(y2));
+#endif
+    return _mm_cvtss_f32(_mm_add_ss(x2, y2));
+}
+
+static inline __attribute__((always_inline)) __m128 eB_mul4_unfused(__m128 a, __m128 b) {
+    __m128 r = _mm_mul_ps(a, b);
+#if defined(__GNUC__)
+    __asm__("" : "+x"(r));
+#endif
+    return r;
+}
+
+#if defined(__AVX2__)
+static inline __attribute__((always_inline)) __m256 eB_mul8_unfused(__m256 a, __m256 b) {
+    __m256 r = _mm256_mul_ps(a, b);
+#if defined(__GNUC__)
+    __asm__("" : "+x"(r));
+#endif
+    return r;
+}
+#endif
 
 static inline __attribute__((always_inline)) float eB_fma1(float a, float b, float c) {
 #if defined(__FMA__)
@@ -56,8 +114,14 @@ static inline __attribute__((always_inline)) float eB_fnms1(float a, float b, fl
 #endif
 }
 
-static inline __attribute__((always_inline)) float eB_rcp_exact(float a) {
-    uint32_t bits; memcpy(&bits, &a, 4);
+/* Outlined cold fi path (est exponent outside the [33,244] fast range). */
+static __attribute__((noinline)) float eB_rcp_fi_slow(uint32_t bits, uint32_t est_u) {
+    return eB_xfq1(spu_nk_fi_exact(bits, est_u));
+}
+
+/* Exact 1-lane SPU frest + fi + 1 NR step for 1.0f / a.
+ * `bits` are the raw input bits used by frest/fi; `ax` is the xfq-clamped a. */
+static inline __attribute__((always_inline)) float eB_rcp_core(uint32_t bits, float ax) {
     uint32_t sign = bits & 0x80000000u;
     uint32_t exp  = (bits >> 23) & 0xFFu;
     uint32_t est_u;
@@ -67,26 +131,71 @@ static inline __attribute__((always_inline)) float eB_rcp_exact(float a) {
         uint32_t rexp = (exp >= 253u) ? 0u : (253u - exp);
         est_u = sign | (rexp << 23) | (spu_frest_fraction_lut[(bits >> 18) & 0x1Fu] & 0x7FFFFFu);
     }
-    float y = eB_xfq1(spu_nk_fi_exact(bits, est_u));
-    float ax = eB_xfq1(a);
+    const uint32_t est_exp = (est_u >> 23) & 0xFFu;
+    float y;
+    if (__builtin_expect(est_exp >= 33u && est_exp <= 244u, 1)) {
+        /* Exact fast-path spu_nk_fi_exact: base/step finite, y never needs xfq. */
+        const uint32_t base_bits = est_u & 0xFFFFFC00u;
+        float base; memcpy(&base, &base_bits, 4);
+        const uint32_t sb = (est_exp - 32u) << 23;
+        float scale; memcpy(&scale, &sb, 4);
+        float step = (float)(est_u & 0x3FFu) * scale;
+        const float fy = (float)(bits & 0x7FFFFu);
+        if (base < 0.0f) step = -step;
+        y = eB_mulsub_unfused(step, fy, base);
+    } else {
+        y = eB_rcp_fi_slow(bits, est_u);
+    }
     float err = eB_fnms1(y, ax, 1.0f);
     return eB_fma1(err, y, y);
 }
 
-static inline __attribute__((always_inline)) float eB_sqrt_exact(float a) {
+static inline __attribute__((always_inline)) float eB_rcp_exact(float a) {
+    uint32_t bits; memcpy(&bits, &a, 4);
+    return eB_rcp_core(bits, eB_xfq1(a));
+}
+
+/* Variant for callers whose input is already xfq-clamped (bits == clamped bits). */
+static inline __attribute__((always_inline)) float eB_rcp_exact_clamped(float a) {
+    uint32_t bits; memcpy(&bits, &a, 4);
+    return eB_rcp_core(bits, a);
+}
+
+/* Core exact sqrt for an already xfq-clamped input ax. */
+static inline __attribute__((always_inline)) float eB_sqrt_ax(float ax) {
     uint32_t k_min = 0x00800000u;
     float f_min; memcpy(&f_min, &k_min, 4);
-    float ax = eB_xfq1(a);
     if (__builtin_expect(!(ax > f_min), 0)) return 0.0f;
     uint32_t bits; memcpy(&bits, &ax, 4);
     uint32_t exp = (bits >> 23) & 0xFFu;
     uint32_t rexp = (exp == 0u) ? 0xFFu : (190u - (exp + 1u) / 2u);
     uint32_t est_u = (rexp << 23) | (spu_frsqest_fraction_lut[(bits >> 18) & 0x3Fu] & 0x7FFFFFu);
-    float y = eB_xfq1(spu_nk_fi_exact(bits, est_u));
+    /* For 1 <= exp <= 254, rexp is in [63,189] so spu_nk_fi_exact always takes
+     * its [33,244] fast path (no branch/slow path, y is finite, no xfq needed). */
+    const uint32_t base_bits = est_u & 0xFFFFFC00u;
+    float base; memcpy(&base, &base_bits, 4);
+    const uint32_t sb = (rexp - 32u) << 23;
+    float scale; memcpy(&scale, &sb, 4);
+    const float step = (float)(est_u & 0x3FFu) * scale;
+    const float fy = (float)(bits & 0x7FFFFu);
+    float y = eB_mulsub_unfused(step, fy, base);
     float y2 = y * y;
     float hy = y * 0.5f;
     float err = eB_fnms1(ax, y2, 1.0f);
     return eB_fma1(err, hy, y) * ax;
+}
+
+static inline __attribute__((always_inline)) float eB_sqrt_exact(float a) {
+    return eB_sqrt_ax(eB_xfq1(a));
+}
+
+/* For d2 = unfused dx*dx + dy*dy with clamped finite dx/dy: d2 is in
+ * [+0, +inf] (never NaN), so clamping is a single signed min against FLT_MAX. */
+static inline __attribute__((always_inline)) float eB_sqrt_d2_exact(float d2) {
+    uint32_t k_max = 0x7F7FFFFFu;
+    float fmax; memcpy(&fmax, &k_max, 4);
+    const float ax = _mm_cvtss_f32(_mm_min_ss(_mm_set_ss(d2), _mm_set_ss(fmax)));
+    return eB_sqrt_ax(ax);
 }
 
 #if defined(__AVX2__)
@@ -124,8 +233,7 @@ static inline __attribute__((always_inline)) __m256i eB_frsqest_lut8(__m256i idx
 }
 
 /* Branchless 8-lane exact SPU sqrt(d2) matching eB_sqrt_exact for ALL float32 values. */
-static inline __attribute__((always_inline)) __m256 eB_sqrt8_exact(__m256 d2) {
-    const __m256 ax   = eB_xfq8(d2);
+static inline __attribute__((always_inline)) __m256 eB_sqrt8_ax(__m256 ax) {
     const __m256 fmin = _mm256_castsi256_ps(_mm256_set1_epi32(0x00800000));
     const __m256 gt   = _mm256_cmp_ps(ax, fmin, _CMP_GT_OQ);
     const __m256i bits = _mm256_castps_si256(ax);
@@ -139,17 +247,24 @@ static inline __attribute__((always_inline)) __m256 eB_sqrt8_exact(__m256 d2) {
     const __m256 p2   = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_sub_epi32(rexp, _mm256_set1_epi32(32)), 23));
     const __m256 step = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(est, _mm256_set1_epi32(0x3FF))), p2);
     const __m256 fy   = _mm256_cvtepi32_ps(_mm256_and_si256(bits, _mm256_set1_epi32(0x7FFFF)));
-    const __m256 y    = eB_xfq8(_mm256_sub_ps(base, _mm256_mul_ps(step, fy)));
+    const __m256 y    = _mm256_sub_ps(base, _mm256_mul_ps(step, fy));
     const __m256 y2   = _mm256_mul_ps(y, y);
     const __m256 hy   = _mm256_mul_ps(y, _mm256_set1_ps(0.5f));
     const __m256 err  = _mm256_fnmadd_ps(ax, y2, _mm256_set1_ps(1.0f));
     const __m256 out  = _mm256_mul_ps(_mm256_fmadd_ps(err, hy, y), ax);
     return _mm256_and_ps(gt, out);
 }
+static inline __attribute__((always_inline)) __m256 eB_sqrt8_exact(__m256 d2) {
+    return eB_sqrt8_ax(eB_xfq8(d2));
+}
+static inline __attribute__((always_inline)) __m256 eB_sqrt8_d2_exact(__m256 d2) {
+    const __m256 ax = _mm256_castsi256_ps(
+        _mm256_min_epi32(_mm256_castps_si256(d2), _mm256_set1_epi32(0x7F7FFFFF)));
+    return eB_sqrt8_ax(ax);
+}
 #endif
 
-static inline __attribute__((always_inline)) __m128 eB_sqrt4_exact(__m128 d2) {
-    const __m128 ax    = spu__xfq(d2);
+static inline __attribute__((always_inline)) __m128 eB_sqrt4_ax(__m128 ax) {
     const __m128 fmin  = _mm_castsi128_ps(_mm_set1_epi32(0x00800000));
     const __m128 gt    = _mm_cmpgt_ps(ax, fmin);
     const __m128i bits = _mm_castps_si128(ax);
@@ -167,7 +282,7 @@ static inline __attribute__((always_inline)) __m128 eB_sqrt4_exact(__m128 d2) {
     const __m128 p2    = _mm_castsi128_ps(_mm_slli_epi32(_mm_sub_epi32(rexp, _mm_set1_epi32(32)), 23));
     const __m128 step  = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(est, _mm_set1_epi32(0x3FF))), p2);
     const __m128 fy    = _mm_cvtepi32_ps(_mm_and_si128(bits, _mm_set1_epi32(0x7FFFF)));
-    const __m128 y     = spu__xfq(_mm_sub_ps(base, _mm_mul_ps(step, fy)));
+    const __m128 y     = _mm_sub_ps(base, _mm_mul_ps(step, fy));
     const __m128 y2    = _mm_mul_ps(y, y);
     const __m128 hy    = _mm_mul_ps(y, _mm_set1_ps(0.5f));
 #if defined(__FMA__)
@@ -183,6 +298,14 @@ static inline __attribute__((always_inline)) __m128 eB_sqrt4_exact(__m128 d2) {
     const __m128 out = _mm_loadu_ps(fout);
 #endif
     return _mm_and_ps(gt, out);
+}
+static inline __attribute__((always_inline)) __m128 eB_sqrt4_exact(__m128 d2) {
+    return eB_sqrt4_ax(spu__xfq(d2));
+}
+static inline __attribute__((always_inline)) __m128 eB_sqrt4_d2_exact(__m128 d2) {
+    const __m128 ax = _mm_castsi128_ps(
+        _mm_min_epi32(_mm_castps_si128(d2), _mm_set1_epi32(0x7F7FFFFF)));
+    return eB_sqrt4_ax(ax);
 }
 
 static inline __attribute__((always_inline)) int32_t eB_cflts_i(float a) {
@@ -239,49 +362,57 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F650(spu_context* ctx) {
             return 1;
         }
         if (__builtin_expect(idx < 0, 0)) return 0;
-        const uint8_t* p = ls + p_poly + 4u + (uint32_t)idx * 8u;
-        float px_x = eB_xfq1(eB_rd_f32_raw(p));
-        float py_x = eB_xfq1(eB_rd_f32_raw(p + 4u));
-        p += 8u;
+        uint32_t off = p_poly + 4u + (uint32_t)idx * 8u;
+        float fx, fy;
+        eB_rd_f32x2_raw(ls + off, &fx, &fy);
+        float px_x = eB_xfq1(fx);
+        float py_x = eB_xfq1(fy);
+        off += 8u;
 
         /* Iteration 0 (may have non-zero frac). */
-        float frac = t_sx - eB_xfq1(floor_f);
+        const float frac = t_sx - eB_xfq1(floor_f);
+        const float frac_x = eB_xfq1(frac);
         float rem  = dist;
         {
-            const float nx_x = eB_xfq1(eB_rd_f32_raw(p));
-            const float ny_x = eB_xfq1(eB_rd_f32_raw(p + 4u));
-            p += 8u;
+            eB_rd_f32x2_raw(ls + off, &fx, &fy);
+            off += 8u;
+            const float nx_x = eB_xfq1(fx);
+            const float ny_x = eB_xfq1(fy);
             const float dx = eB_xfq1(px_x - nx_x);
             const float dy = eB_xfq1(py_x - ny_x);
             px_x = nx_x; py_x = ny_x;
-            const float d2 = eB_xfq1(dx * dx) + eB_xfq1(dy * dy);
-            const float seg_len = eB_xfq1(eB_sqrt_exact(d2));
-            const float seg_left = eB_xfq1(1.0f - eB_xfq1(frac)) * seg_len;
+            const float d2 = eB_d2_unfused(dx, dy);
+            const float seg_len = eB_sqrt_d2_exact(d2);
+            const float seg_left = eB_xfq1(1.0f - frac_x) * seg_len;
             const float rem_old = eB_xfq1(rem);
-            const float inv_len = eB_rcp_exact(seg_len);
+            const float inv_len = eB_rcp_exact_clamped(seg_len);
             rem = rem_old - eB_xfq1(seg_left);
-            const float pos = eB_fma1(eB_xfq1(inv_len), rem_old, eB_xfq1(frac));
-            if (1.0f > eB_xfq1(pos)) {
-                ctx->gpr[3] = spu__fst(_mm_set1_ps(eB_xfq1(pos) + (float)idx));
+            const float pos = eB_fma1(eB_xfq1(inv_len), rem_old, frac_x);
+            const float pos_x = eB_xfq1(pos);
+            if (1.0f > pos_x) {
+                ctx->gpr[3] = spu__fst(_mm_set1_ps(pos_x + (float)idx));
                 return 1;
             }
             idx++;
         }
         /* Steady-state iterations (frac == 0.0f -> seg_left = seg_len). */
-        for (; idx < max_seg; idx++, p += 8u) {
-            const float nx_x = eB_xfq1(eB_rd_f32_raw(p));
-            const float ny_x = eB_xfq1(eB_rd_f32_raw(p + 4u));
+        for (; idx < max_seg; idx++, off += 8u) {
+            eB_prefetch_ls(ls, off + 64u);
+            eB_rd_f32x2_raw(ls + off, &fx, &fy);
+            const float nx_x = eB_xfq1(fx);
+            const float ny_x = eB_xfq1(fy);
             const float dx = eB_xfq1(px_x - nx_x);
             const float dy = eB_xfq1(py_x - ny_x);
             px_x = nx_x; py_x = ny_x;
-            const float d2 = eB_xfq1(dx * dx) + eB_xfq1(dy * dy);
-            const float seg_len = eB_xfq1(eB_sqrt_exact(d2));
+            const float d2 = eB_d2_unfused(dx, dy);
+            const float seg_len = eB_sqrt_d2_exact(d2);
             const float rem_old = eB_xfq1(rem);
-            const float inv_len = eB_rcp_exact(seg_len);
+            const float inv_len = eB_rcp_exact_clamped(seg_len);
             rem = rem_old - seg_len;
             const float pos = eB_fma1(eB_xfq1(inv_len), rem_old, 0.0f);
-            if (1.0f > eB_xfq1(pos)) {
-                ctx->gpr[3] = spu__fst(_mm_set1_ps(eB_xfq1(pos) + (float)idx));
+            const float pos_x = eB_xfq1(pos);
+            if (1.0f > pos_x) {
+                ctx->gpr[3] = spu__fst(_mm_set1_ps(pos_x + (float)idx));
                 return 1;
             }
         }
@@ -301,54 +432,89 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F650(spu_context* ctx) {
             return 1;
         }
         if (__builtin_expect(idx >= max_seg, 0)) return 0;
-        const uint8_t* p = ls + p_poly + 4u + (uint32_t)(idx + 1) * 8u;
-        float px_x = eB_xfq1(eB_rd_f32_raw(p));
-        float py_x = eB_xfq1(eB_rd_f32_raw(p + 4u));
-        p -= 8u;
+        uint32_t off = p_poly + 4u + (uint32_t)(idx + 1) * 8u;
+        float fx, fy;
+        eB_rd_f32x2_raw(ls + off, &fx, &fy);
+        float px_x = eB_xfq1(fx);
+        float py_x = eB_xfq1(fy);
+        off -= 8u;
         float rem = dist;
 
         /* Iteration 0 (may have frac != 1.0f). */
         {
-            const float nx_x = eB_xfq1(eB_rd_f32_raw(p));
-            const float ny_x = eB_xfq1(eB_rd_f32_raw(p + 4u));
-            p -= 8u;
+            const float frac_x = eB_xfq1(frac);
+            eB_rd_f32x2_raw(ls + off, &fx, &fy);
+            off -= 8u;
+            const float nx_x = eB_xfq1(fx);
+            const float ny_x = eB_xfq1(fy);
             const float dx = eB_xfq1(px_x - nx_x);
             const float dy = eB_xfq1(py_x - ny_x);
             px_x = nx_x; py_x = ny_x;
-            const float d2 = eB_xfq1(dx * dx) + eB_xfq1(dy * dy);
-            const float seg_len = eB_xfq1(eB_sqrt_exact(d2));
+            const float d2 = eB_d2_unfused(dx, dy);
+            const float seg_len = eB_sqrt_d2_exact(d2);
             const float rem_old = eB_xfq1(rem);
-            const float inv_len = eB_rcp_exact(seg_len);
-            const float seg_used = eB_xfq1(frac) * seg_len;
+            const float inv_len = eB_rcp_exact_clamped(seg_len);
+            const float seg_used = frac_x * seg_len;
             rem = rem_old - eB_xfq1(seg_used);
-            const float pos = eB_fma1(eB_xfq1(inv_len), rem_old, eB_xfq1(frac));
-            if (!(0.0f > eB_xfq1(pos))) {
-                ctx->gpr[3] = spu__fst(_mm_set1_ps(eB_xfq1(pos) + (float)idx));
+            const float pos = eB_fma1(eB_xfq1(inv_len), rem_old, frac_x);
+            const float pos_x = eB_xfq1(pos);
+            if (!(0.0f > pos_x)) {
+                ctx->gpr[3] = spu__fst(_mm_set1_ps(pos_x + (float)idx));
                 return 1;
             }
             idx--;
         }
         /* Steady-state iterations (frac == 1.0f -> seg_used = seg_len). */
-        for (; idx >= 0; idx--, p -= 8u) {
-            const float nx_x = eB_xfq1(eB_rd_f32_raw(p));
-            const float ny_x = eB_xfq1(eB_rd_f32_raw(p + 4u));
+        for (; idx >= 0; idx--, off -= 8u) {
+            eB_prefetch_ls(ls, off - 64u);
+            eB_rd_f32x2_raw(ls + off, &fx, &fy);
+            const float nx_x = eB_xfq1(fx);
+            const float ny_x = eB_xfq1(fy);
             const float dx = eB_xfq1(px_x - nx_x);
             const float dy = eB_xfq1(py_x - ny_x);
             px_x = nx_x; py_x = ny_x;
-            const float d2 = eB_xfq1(dx * dx) + eB_xfq1(dy * dy);
-            const float seg_len = eB_xfq1(eB_sqrt_exact(d2));
+            const float d2 = eB_d2_unfused(dx, dy);
+            const float seg_len = eB_sqrt_d2_exact(d2);
             const float rem_old = eB_xfq1(rem);
-            const float inv_len = eB_rcp_exact(seg_len);
+            const float inv_len = eB_rcp_exact_clamped(seg_len);
             rem = rem_old - seg_len;
             const float pos = eB_fma1(eB_xfq1(inv_len), rem_old, 1.0f);
-            if (!(0.0f > eB_xfq1(pos))) {
-                ctx->gpr[3] = spu__fst(_mm_set1_ps(eB_xfq1(pos) + (float)idx));
+            const float pos_x = eB_xfq1(pos);
+            if (!(0.0f > pos_x)) {
+                ctx->gpr[3] = spu__fst(_mm_set1_ps(pos_x + (float)idx));
                 return 1;
             }
         }
         ctx->gpr[3] = spu_il(0);
         return 1;
     }
+}
+
+/* Slow-path boundary-aware accumulation for the rare chunks containing i_start/i_end. */
+static __attribute__((noinline)) float eB_accum_slow(
+    float acc, const float* la, int n, int i, int i_start, int i_end,
+    float w_sta_x, float w_end_x) {
+    for (int k = 0; k < n; k++) {
+        const int32_t cur = i + k;
+        const float acc_x = eB_xfq1(acc);
+        if (cur == i_start)      acc = eB_fma1(la[k], w_sta_x, acc_x);
+        else if (cur == i_end)   acc = eB_fma1(la[k], w_end_x, acc_x);
+        else                     acc = acc_x + la[k];
+    }
+    return acc;
+}
+
+static inline __attribute__((always_inline)) __m128 eB_acc_lane0(__m128 accv, __m128 lanes) {
+    return _mm_add_ss(eB_xfq_v(accv), lanes);
+}
+static inline __attribute__((always_inline)) __m128 eB_acc_lane1(__m128 accv, __m128 lanes) {
+    return _mm_add_ss(eB_xfq_v(accv), _mm_shuffle_ps(lanes, lanes, 0x55));
+}
+static inline __attribute__((always_inline)) __m128 eB_acc_lane2(__m128 accv, __m128 lanes) {
+    return _mm_add_ss(eB_xfq_v(accv), _mm_shuffle_ps(lanes, lanes, 0xAA));
+}
+static inline __attribute__((always_inline)) __m128 eB_acc_lane3(__m128 accv, __m128 lanes) {
+    return _mm_add_ss(eB_xfq_v(accv), _mm_shuffle_ps(lanes, lanes, 0xFF));
 }
 
 /* Kernel 2: eBAC8::0000F570 (2D polyline segment arc-length sum loop). */
@@ -374,7 +540,9 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F570(spu_context* ctx) {
     const __m256i v_bswap = _mm256_setr_epi8(
         3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
         3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
-    for (; i + 8 <= i_end + 1; i += 8, p += 64u) {
+    uint32_t pf_off = ptr + 128u;
+    for (; i + 8 <= i_end + 1; i += 8, p += 64u, pf_off += 64u) {
+        eB_prefetch_ls(ls, pf_off);
         /* Paired 128b half loads (0,32)/(16,48) eliminate 2 vpermpds; vpalignr replaces vpermps. */
         const __m256i v0 = _mm256_shuffle_epi8(
             _mm256_inserti128_si256(
@@ -397,28 +565,35 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F570(spu_context* ctx) {
         const __m256 v_py = _mm256_castsi256_ps(_mm256_alignr_epi8(v_ny_i, v_py_hi, 12));
         const __m256 dx   = eB_xfq8(_mm256_sub_ps(v_px, v_nx));
         const __m256 dy   = eB_xfq8(_mm256_sub_ps(v_py, v_ny));
-        const __m256 d2   = _mm256_add_ps(eB_xfq8(_mm256_mul_ps(dx, dx)), eB_xfq8(_mm256_mul_ps(dy, dy)));
-        const __m256 lens = eB_xfq8(eB_sqrt8_exact(d2));
+        const __m256 d2   = _mm256_add_ps(eB_mul8_unfused(dx, dx), eB_mul8_unfused(dy, dy));
+        const __m256 lens = eB_sqrt8_d2_exact(d2);
 
-        __attribute__((aligned(32))) float la[8];
-        _mm256_store_ps(la, lens);
         if (__builtin_expect((i_start < i || i_start >= i + 8) && (i_end >= i + 8), 1)) {
-            for (int k = 0; k < 8; k++) acc = eB_xfq1(acc) + la[k];
+            const __m128 lo = _mm256_castps256_ps128(lens);
+            const __m128 hi = _mm256_extractf128_ps(lens, 1);
+            __m128 accv = _mm_set_ss(acc);
+            accv = eB_acc_lane0(accv, lo);
+            accv = eB_acc_lane1(accv, lo);
+            accv = eB_acc_lane2(accv, lo);
+            accv = eB_acc_lane3(accv, lo);
+            accv = eB_acc_lane0(accv, hi);
+            accv = eB_acc_lane1(accv, hi);
+            accv = eB_acc_lane2(accv, hi);
+            accv = eB_acc_lane3(accv, hi);
+            acc = _mm_cvtss_f32(accv);
         } else {
-            for (int k = 0; k < 8; k++) {
-                const int32_t cur = i + k;
-                const float acc_x = eB_xfq1(acc);
-                if (cur == i_start)      acc = eB_fma1(la[k], w_sta_x, acc_x);
-                else if (cur == i_end)   acc = eB_fma1(la[k], w_end_x, acc_x);
-                else                     acc = acc_x + la[k];
-            }
+            __attribute__((aligned(32))) float la[8];
+            _mm256_store_ps(la, lens);
+            acc = eB_accum_slow(acc, la, 8, i, i_start, i_end, w_sta_x, w_end_x);
         }
         px_x = _mm_cvtss_f32(_mm_shuffle_ps(_mm256_extractf128_ps(v_nx, 1), _mm256_extractf128_ps(v_nx, 1), 0xFF));
         py_x = _mm_cvtss_f32(_mm_shuffle_ps(_mm256_extractf128_ps(v_ny, 1), _mm256_extractf128_ps(v_ny, 1), 0xFF));
     }
 #else
     const __m128i v_bswap = spu_nk_bswap32_mask();
-    for (; i + 4 <= i_end + 1; i += 4, p += 32u) {
+    uint32_t pf_off = ptr + 128u;
+    for (; i + 4 <= i_end + 1; i += 4, p += 32u, pf_off += 32u) {
+        eB_prefetch_ls(ls, pf_off);
         const __m128 v0 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(p + 0)), v_bswap));
         const __m128 v1 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(p + 16)), v_bswap));
         const __m128 v_nx = spu__xfq(_mm_shuffle_ps(v0, v1, _MM_SHUFFLE(2, 0, 2, 0)));
@@ -427,39 +602,43 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F570(spu_context* ctx) {
         const __m128 v_py = _mm_castsi128_ps(_mm_alignr_epi8(_mm_castps_si128(v_ny), _mm_castps_si128(_mm_set1_ps(py_x)), 12));
         const __m128 dx   = spu__xfq(_mm_sub_ps(v_px, v_nx));
         const __m128 dy   = spu__xfq(_mm_sub_ps(v_py, v_ny));
-        const __m128 d2   = _mm_add_ps(spu__xfq(_mm_mul_ps(dx, dx)), spu__xfq(_mm_mul_ps(dy, dy)));
-        const __m128 lens = spu__xfq(eB_sqrt4_exact(d2));
+        const __m128 d2   = _mm_add_ps(eB_mul4_unfused(dx, dx), eB_mul4_unfused(dy, dy));
+        const __m128 lens = eB_sqrt4_d2_exact(d2);
 
-        float la[4];
-        _mm_storeu_ps(la, lens);
         if (__builtin_expect((i_start < i || i_start >= i + 4) && (i_end >= i + 4), 1)) {
-            for (int k = 0; k < 4; k++) acc = eB_xfq1(acc) + la[k];
+            __m128 accv = _mm_set_ss(acc);
+            accv = eB_acc_lane0(accv, lens);
+            accv = eB_acc_lane1(accv, lens);
+            accv = eB_acc_lane2(accv, lens);
+            accv = eB_acc_lane3(accv, lens);
+            acc = _mm_cvtss_f32(accv);
         } else {
-            for (int k = 0; k < 4; k++) {
-                const int32_t cur = i + k;
-                const float acc_x = eB_xfq1(acc);
-                if (cur == i_start)      acc = eB_fma1(la[k], w_sta_x, acc_x);
-                else if (cur == i_end)   acc = eB_fma1(la[k], w_end_x, acc_x);
-                else                     acc = acc_x + la[k];
-            }
+            float la[4];
+            _mm_storeu_ps(la, lens);
+            acc = eB_accum_slow(acc, la, 4, i, i_start, i_end, w_sta_x, w_end_x);
         }
         px_x = _mm_cvtss_f32(_mm_shuffle_ps(v_nx, v_nx, 0xFF));
         py_x = _mm_cvtss_f32(_mm_shuffle_ps(v_ny, v_ny, 0xFF));
     }
 #endif
 
-    for (; i <= i_end; i++, p += 8u) {
-        const float nx_x = eB_xfq1(eB_rd_f32_raw(p));
-        const float ny_x = eB_xfq1(eB_rd_f32_raw(p + 4u));
-        const float dx   = eB_xfq1(px_x - nx_x);
-        const float dy   = eB_xfq1(py_x - ny_x);
-        px_x = nx_x; py_x = ny_x;
-        const float d2   = eB_xfq1(dx * dx) + eB_xfq1(dy * dy);
-        const float len_x = eB_xfq1(eB_sqrt_exact(d2));
-        const float acc_x = eB_xfq1(acc);
-        if (i == i_start)    acc = eB_fma1(len_x, w_sta_x, acc_x);
-        else if (i == i_end) acc = eB_fma1(len_x, w_end_x, acc_x);
-        else                 acc = acc_x + len_x;
+    {
+        uint32_t off = (uint32_t)(p - ls);
+        float fx, fy;
+        for (; i <= i_end; i++, off += 8u) {
+            eB_rd_f32x2_raw(ls + off, &fx, &fy);
+            const float nx_x = eB_xfq1(fx);
+            const float ny_x = eB_xfq1(fy);
+            const float dx   = eB_xfq1(px_x - nx_x);
+            const float dy   = eB_xfq1(py_x - ny_x);
+            px_x = nx_x; py_x = ny_x;
+            const float d2   = eB_d2_unfused(dx, dy);
+            const float len_x = eB_sqrt_d2_exact(d2);
+            const float acc_x = eB_xfq1(acc);
+            if (i == i_start)    acc = eB_fma1(len_x, w_sta_x, acc_x);
+            else if (i == i_end) acc = eB_fma1(len_x, w_end_x, acc_x);
+            else                 acc = acc_x + len_x;
+        }
     }
 
     ctx->gpr[3] = spu__fst(_mm_set1_ps(acc));
@@ -494,7 +673,9 @@ static __attribute__((noinline)) int spu_nk_eBAC8_EDA0(spu_context* ctx) {
     const __m256 v_qy = _mm256_set1_ps(qy);
     __m256 v_bmax = _mm256_set1_ps(orig_best_x);
     __m256 v_ovf  = _mm256_setzero_ps();
-    for (; i + 8 <= cnt; i += 8, p += 64u) {
+    uint32_t pf_off = ptr0 + 4u + 128u;
+    for (; i + 8 <= cnt; i += 8, p += 64u, pf_off += 64u) {
+        eB_prefetch_ls(ls, pf_off);
         const __m256 v0 = _mm256_castsi256_ps(_mm256_shuffle_epi8(
             _mm256_loadu_si256((const __m256i*)(p + 0)), v_bswap));
         const __m256 v1 = _mm256_castsi256_ps(_mm256_shuffle_epi8(
@@ -524,7 +705,9 @@ static __attribute__((noinline)) int spu_nk_eBAC8_EDA0(spu_context* ctx) {
     const __m128 v_qy = _mm_set1_ps(qy);
     __m128 v_bmax = _mm_set1_ps(orig_best_x);
     __m128 v_ovf  = _mm_setzero_ps();
-    for (; i + 4 <= cnt; i += 4, p += 32u) {
+    uint32_t pf_off = ptr0 + 4u + 128u;
+    for (; i + 4 <= cnt; i += 4, p += 32u, pf_off += 32u) {
+        eB_prefetch_ls(ls, pf_off);
         const __m128 v0 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(p + 0)), v_bswap));
         const __m128 v1 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(p + 16)), v_bswap));
         const __m128 v_px = spu__xfq(_mm_shuffle_ps(v0, v1, _MM_SHUFFLE(2, 0, 2, 0)));
@@ -547,13 +730,20 @@ static __attribute__((noinline)) int spu_nk_eBAC8_EDA0(spu_context* ctx) {
     }
 #endif
 
-    for (; i < cnt; i++, p += 8u) {
-        const float px = eB_xfq1(eB_rd_f32_raw(p));
-        const float py = eB_xfq1(eB_rd_f32_raw(p + 4u));
-        const float dx = eB_xfq1(px - qx);
-        const float dy = eB_xfq1(py - qy);
-        const float d2 = eB_xfq1(dx * dx) + eB_xfq1(dy * dy);
-        if (!(eB_xfq1(best) > eB_xfq1(d2))) best = d2;
+    {
+        uint32_t off = (uint32_t)(p - ls);
+        float best_x = eB_xfq1(best);
+        float fx, fy;
+        for (; i < cnt; i++, off += 8u) {
+            eB_rd_f32x2_raw(ls + off, &fx, &fy);
+            const float px = eB_xfq1(fx);
+            const float py = eB_xfq1(fy);
+            const float dx = eB_xfq1(px - qx);
+            const float dy = eB_xfq1(py - qy);
+            const float d2 = eB_xfq1(dx * dx) + eB_xfq1(dy * dy);
+            const float d2_x = eB_xfq1(d2);
+            if (!(best_x > d2_x)) { best = d2; best_x = d2_x; }
+        }
     }
 
     ctx->gpr[80] = spu__fst(_mm_set1_ps(best));

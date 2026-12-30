@@ -184,8 +184,12 @@ static inline __attribute__((always_inline)) __m256i e4_frest_lut8(__m256i idx) 
 }
 
 /* Exact branchless 8-lane LUT lookup for spu_frsqest_fraction_lut (64 entries, idx in 0..63).
- * 61 of 64 entries share even-odd pairs; only indices 1, 33, 35 differ from 0, 32, 34. */
+ * Clang's memory-folded broadcasts make the 4-table even-lookup + 3 deltas
+ * cheaper; GCC rematerializes each scalar delta broadcast (3 uops each), so
+ * the 8-table full lookup (7 blends, no corrections/constant broadcasts) is
+ * faster there.  Both produce the identical 64-entry table. */
 static inline __attribute__((always_inline)) __m256i e4_frsqest_lut8(__m256i idx) {
+#if defined(__clang__)
     static const __attribute__((aligned(32))) uint32_t k_even[32] = {
         0x350160, 0x2F993D, 0x2AA523, 0x26190D, 0x21E4F9, 0x1E00E9, 0x1A5CD9, 0x16F8CB,
         0x13CCC0, 0x10CCB3, 0x0E00AA, 0x0B58A1, 0x08D498, 0x067491, 0x043089, 0x020C83,
@@ -210,6 +214,36 @@ static inline __attribute__((always_inline)) __m256i e4_frsqest_lut8(__m256i idx
     res = _mm256_xor_si256(res, _mm256_and_si256(m33, _mm256_set1_epi32(0x7FFDF4 ^ 0x7FD1DE)));
     res = _mm256_xor_si256(res, _mm256_and_si256(m35, _mm256_set1_epi32(0x7859C8 ^ 0x783DBA)));
     return res;
+#else
+    static const __attribute__((aligned(32))) uint32_t k_lut[64] = {
+        0x350160, 0x34E954, 0x2F993D, 0x2F993D, 0x2AA523, 0x2AA523, 0x26190D, 0x26190D,
+        0x21E4F9, 0x21E4F9, 0x1E00E9, 0x1E00E9, 0x1A5CD9, 0x1A5CD9, 0x16F8CB, 0x16F8CB,
+        0x13CCC0, 0x13CCC0, 0x10CCB3, 0x10CCB3, 0x0E00AA, 0x0E00AA, 0x0B58A1, 0x0B58A1,
+        0x08D498, 0x08D498, 0x067491, 0x067491, 0x043089, 0x043089, 0x020C83, 0x020C83,
+        0x7FFDF4, 0x7FD1DE, 0x7859C8, 0x783DBA, 0x71559C, 0x71559C, 0x6AE57C, 0x6AE57C,
+        0x64F561, 0x64F561, 0x5F7149, 0x5F7149, 0x5A4D33, 0x5A4D33, 0x55811F, 0x55811F,
+        0x51050F, 0x51050F, 0x4CC8FE, 0x4CC8FE, 0x48D0F0, 0x48D0F0, 0x4510E4, 0x4510E4,
+        0x4180D7, 0x4180D7, 0x3E24CC, 0x3E24CC, 0x3AF4C3, 0x3AF4C3, 0x37E8BA, 0x37E8BA
+    };
+    const __m256 r0 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[0]),  idx);
+    const __m256 r1 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[8]),  idx);
+    const __m256 r2 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[16]), idx);
+    const __m256 r3 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[24]), idx);
+    const __m256 r4 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[32]), idx);
+    const __m256 r5 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[40]), idx);
+    const __m256 r6 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[48]), idx);
+    const __m256 r7 = _mm256_permutevar8x32_ps(_mm256_load_ps((const float*)&k_lut[56]), idx);
+    const __m256 m3 = _mm256_castsi256_ps(_mm256_slli_epi32(idx, 28));
+    const __m256 m4 = _mm256_castsi256_ps(_mm256_slli_epi32(idx, 27));
+    const __m256 m5 = _mm256_castsi256_ps(_mm256_slli_epi32(idx, 26));
+    const __m256 a0 = _mm256_blendv_ps(r0, r1, m3);
+    const __m256 a1 = _mm256_blendv_ps(r2, r3, m3);
+    const __m256 a2 = _mm256_blendv_ps(r4, r5, m3);
+    const __m256 a3 = _mm256_blendv_ps(r6, r7, m3);
+    const __m256 b0 = _mm256_blendv_ps(a0, a1, m4);
+    const __m256 b1 = _mm256_blendv_ps(a2, a3, m4);
+    return _mm256_castps_si256(_mm256_blendv_ps(b0, b1, m5));
+#endif
 }
 
 /* Unchecked 8-lane spu_fi for guaranteed exp in [32, 244] (4810 fast path: len2 >= 1.0f). */
@@ -333,7 +367,6 @@ static __attribute__((noinline)) int spu_nk_e4E10_4498(spu_context* ctx) {
 #if defined(__AVX2__) && defined(__FMA__)
     const __m256 v_dt    = _mm256_set1_ps(dt);
     const __m256 v_pi    = _mm256_set1_ps(k_pi);
-    const __m256 v_npi   = _mm256_set1_ps(k_npi);
     const __m256 v_2_pi  = _mm256_set1_ps(k_2_pi);
     const __m256 v_half  = _mm256_set1_ps(0.5f);
     const __m256 v_nhalf = _mm256_set1_ps(-0.5f);
@@ -353,7 +386,6 @@ static __attribute__((noinline)) int spu_nk_e4E10_4498(spu_context* ctx) {
 #elif defined(__SSE4_1__)
     const __m128 v_dt    = _mm_set1_ps(dt);
     const __m128 v_pi    = _mm_set1_ps(k_pi);
-    const __m128 v_npi   = _mm_set1_ps(k_npi);
     const __m128 v_2_pi  = _mm_set1_ps(k_2_pi);
     const __m128 v_half  = _mm_set1_ps(0.5f);
     const __m128 v_nhalf = _mm_set1_ps(-0.5f);
@@ -372,8 +404,10 @@ static __attribute__((noinline)) int spu_nk_e4E10_4498(spu_context* ctx) {
 
     for (uint32_t row = 0; row < 64u; row++) {
         const float ky = s_e4_ky[row];
-        const uint32_t ptr_x = spu_nk_rd32_be(ls, r88 + (row << 2)) & SPU_LS_MASK;
-        const uint32_t ptr_y = spu_nk_rd32_be(ls, r88 + 0x100u + (row << 2)) & SPU_LS_MASK;
+        /* r88+0x200 <= SPU_LS_SIZE and r88 is 4-aligned, so both pointer
+         * tables are in-bounds and 4-aligned: skip the LS mask on the read. */
+        const uint32_t ptr_x = spu_nk_rd32_be_raw(ls, r88 + (row << 2)) & SPU_LS_MASK;
+        const uint32_t ptr_y = spu_nk_rd32_be_raw(ls, r88 + 0x100u + (row << 2)) & SPU_LS_MASK;
         const uint32_t phase_row = r94 + (row << 7);
         const uint32_t amp_row   = phase_row + 0x2000u;
 
@@ -397,8 +431,10 @@ static __attribute__((noinline)) int spu_nk_e4E10_4498(spu_context* ctx) {
                 const __m256 v_amp = _mm256_castsi256_ps(_mm256_shuffle_epi8(
                     _mm256_loadu_si256((const __m256i*)(ls + a_off)), v_bswap));
                 __m256 v_ph = _mm256_fmadd_ps(v_dt, v_om, v_old);
-                const __m256 v_oob = _mm256_or_ps(_mm256_cmp_ps(v_ph, v_npi, _CMP_LT_OQ),
-                                                  _mm256_cmp_ps(v_ph, v_pi,  _CMP_GT_OQ));
+                /* |ph| > pi is exactly (ph < -pi || ph > pi) for every
+                 * float pattern (NaN compares false in both forms). */
+                const __m256 v_oob = _mm256_cmp_ps(
+                    _mm256_andnot_ps(v_sign, v_ph), v_pi, _CMP_GT_OQ);
                 const int oob_m = _mm256_movemask_ps(v_oob);
                 if (__builtin_expect(oob_m != 0, 0)) {
                     float phs[8];
@@ -472,7 +508,8 @@ static __attribute__((noinline)) int spu_nk_e4E10_4498(spu_context* ctx) {
                 const __m128 v_amp = _mm_castsi128_ps(_mm_shuffle_epi8(
                     _mm_loadu_si128((const __m128i*)(ls + a_off)), v_bswap));
                 __m128 v_ph = e4_fma4(v_dt, v_om, v_old);
-                const __m128 v_oob = _mm_or_ps(_mm_cmplt_ps(v_ph, v_npi), _mm_cmpgt_ps(v_ph, v_pi));
+                const __m128 v_oob = _mm_cmpgt_ps(
+                    _mm_andnot_ps(v_sign, v_ph), v_pi);
                 const int oob_m = _mm_movemask_ps(v_oob);
                 if (__builtin_expect(oob_m != 0, 0)) {
                     float phs[4];
@@ -1168,16 +1205,22 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
     }
 
 #if defined(__AVX2__) && defined(__FMA__)
-    __attribute__((aligned(32))) float re[64][32];
-    __attribute__((aligned(32))) float im[64][32];
+    /* Batched 8-column layout: bre[b][row]/bim[b][row] hold the 8 complex
+     * bins 8*b..8*b+7 for one row, stored directly at the bit-reversed row
+     * index during the LS load.  The column FFT then runs in place, so the
+     * old re/im -> ar/ai copy pass and the separate bit-reversal scatter both
+     * disappear.  The row stage reads bre[b][r+k] contiguously across k. */
+    __attribute__((aligned(32))) __m256 bre[4][64];
+    __attribute__((aligned(32))) __m256 bim[4][64];
     const __m256i bswap8 = _mm256_setr_epi8(
         3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
         3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
 
-    /* Load + byte-swap + deinterleave straight into split SoA re[64][32] / im[64][32].
-     * Paired 128-bit half loads (0,32)/(16,48) eliminate all 64 load vpermpds on Zen 2. */
+    /* Load + byte-swap + deinterleave straight into bit-reversed column
+     * batches.  Paired 128-bit half loads (0,32)/(16,48) avoid all vpermpd. */
     for (int r = 0; r < 64; r++) {
         const uint8_t* p = ls + row_off[r];
+        const int rb = e4_k_rev6[r];
         for (int c = 0; c < 32; c += 8) {
             const uint8_t* pc = p + c * 8;
             const __m256i v0 = _mm256_shuffle_epi8(
@@ -1188,42 +1231,43 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
                 _mm256_inserti128_si256(
                     _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)(pc + 16))),
                     _mm_loadu_si128((const __m128i*)(pc + 48)), 1), bswap8);
-            const __m256 rep = _mm256_shuffle_ps(_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1), _MM_SHUFFLE(2, 0, 2, 0));
-            const __m256 imp = _mm256_shuffle_ps(_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1), _MM_SHUFFLE(3, 1, 3, 1));
-            _mm256_store_ps(&re[r][c], rep);
-            _mm256_store_ps(&im[r][c], imp);
+            bre[c >> 3][rb] = _mm256_shuffle_ps(_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1), _MM_SHUFFLE(2, 0, 2, 0));
+            bim[c >> 3][rb] = _mm256_shuffle_ps(_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1), _MM_SHUFFLE(3, 1, 3, 1));
         }
     }
 
-    /* 1. Conjugate-symmetry pre-pass on complex column 0 */
+    /* 1. Conjugate-symmetry pre-pass on complex column 0 (lane 0 only). */
     for (int j = 1; j < 32; j++) {
         const int jr = 64 - j;
-        float xr = re[j][0] + re[jr][0], xi = re[j][0] - re[jr][0];
-        re[j][0] = xr; re[jr][0] = xi;
-        xr = im[jr][0] + im[j][0]; xi = im[jr][0] - im[j][0];
-        im[j][0] = xr; im[jr][0] = xi;
+        const int ij = e4_k_rev6[j], ijr = e4_k_rev6[jr];
+        float rej, rejr, imj, imjr;
+        memcpy(&rej,  &bre[0][ij],  4);
+        memcpy(&rejr, &bre[0][ijr], 4);
+        memcpy(&imj,  &bim[0][ij],  4);
+        memcpy(&imjr, &bim[0][ijr], 4);
+        const float xr = rej + rejr, xi = rej - rejr;
+        rej = xr; rejr = xi;
+        memcpy(&bre[0][ij],  &rej,  4);
+        memcpy(&bre[0][ijr], &rejr, 4);
+        const float yr = imjr + imj, yi = imjr - imj;
+        memcpy(&bim[0][ij],  &yr, 4);
+        memcpy(&bim[0][ijr], &yi, 4);
     }
 
-    /* 2. 32 column 64-pt complex FFTs in 4 batches of 8 (zero transpose!) */
-    __m256 ar[64], ai[64];
-    for (int c = 0; c < 32; c += 8) {
-        for (int j = 0; j < 64; j++) {
-            const int jb = e4_k_rev6[j];
-            ar[jb] = _mm256_load_ps(&re[j][c]);
-            ai[jb] = _mm256_load_ps(&im[j][c]);
-        }
-        e4_cftbsub_soa_avx(64, ar, ai, w);
-        for (int j = 0; j < 64; j++) {
-            _mm256_store_ps(&re[j][c], ar[j]);
-            _mm256_store_ps(&im[j][c], ai[j]);
-        }
+    /* 2. 32 column 64-pt complex FFTs in 4 batches of 8 (in place). */
+    for (int b = 0; b < 4; b++) {
+        e4_cftbsub_soa_avx(64, bre[b], bim[b], w);
     }
 
-    /* 3. Complex column 0 half-scale */
+    /* 3. Complex column 0 half-scale (lane 0 only). */
     for (int j = 0; j < 64; j++) {
-        const float xr = 0.5f * (re[j][0] - im[j][0]);
-        re[j][0] -= xr;
-        im[j][0] = xr;
+        float rej, imj;
+        memcpy(&rej, &bre[0][j], 4);
+        memcpy(&imj, &bim[0][j], 4);
+        const float xr = 0.5f * (rej - imj);
+        rej -= xr;
+        memcpy(&bre[0][j], &rej, 4);
+        memcpy(&bim[0][j], &xr,  4);
     }
 
     /* 4. 64 row rftbsub + 32-pt complex FFTs in 8 batches of 8 + direct BE LS store */
@@ -1232,10 +1276,11 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
     for (int r = 0; r < 64; r += 8) {
         __m256 rr[32], ri[32];
         for (int cb = 0; cb < 32; cb += 8) {
+            const int b = cb >> 3;
             __m256 tr[8], ti[8];
             for (int k = 0; k < 8; k++) {
-                tr[k] = _mm256_load_ps(&re[r + k][cb]);
-                ti[k] = _mm256_load_ps(&im[r + k][cb]);
+                tr[k] = bre[b][r + k];
+                ti[k] = bim[b][r + k];
             }
             e4_transpose8x8_avx(tr);
             e4_transpose8x8_avx(ti);
@@ -1289,55 +1334,62 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
     }
     return 1;
 #elif defined(__SSE4_1__)
-    __attribute__((aligned(16))) float re[64][32];
-    __attribute__((aligned(16))) float im[64][32];
+    /* Batched 4-column layout; same direct bit-reversed store + in-place
+     * column FFT as the AVX2 path, with 4x4 transposes in the row stage. */
+    __attribute__((aligned(16))) __m128 bre[8][64];
+    __attribute__((aligned(16))) __m128 bim[8][64];
     const __m128i bswap4 = spu_nk_bswap32_mask();
 
     for (int r = 0; r < 64; r++) {
         const uint8_t* p = ls + row_off[r];
+        const int rb = e4_k_rev6[r];
         for (int c = 0; c < 32; c += 4) {
             const __m128 v0 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(p + c * 8)), bswap4));
             const __m128 v1 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(p + c * 8 + 16)), bswap4));
-            _mm_store_ps(&re[r][c], _mm_shuffle_ps(v0, v1, _MM_SHUFFLE(2, 0, 2, 0)));
-            _mm_store_ps(&im[r][c], _mm_shuffle_ps(v0, v1, _MM_SHUFFLE(3, 1, 3, 1)));
+            bre[c >> 2][rb] = _mm_shuffle_ps(v0, v1, _MM_SHUFFLE(2, 0, 2, 0));
+            bim[c >> 2][rb] = _mm_shuffle_ps(v0, v1, _MM_SHUFFLE(3, 1, 3, 1));
         }
     }
     for (int j = 1; j < 32; j++) {
         const int jr = 64 - j;
-        float xr = re[j][0] + re[jr][0], xi = re[j][0] - re[jr][0];
-        re[j][0] = xr; re[jr][0] = xi;
-        xr = im[jr][0] + im[j][0]; xi = im[jr][0] - im[j][0];
-        im[j][0] = xr; im[jr][0] = xi;
+        const int ij = e4_k_rev6[j], ijr = e4_k_rev6[jr];
+        float rej, rejr, imj, imjr;
+        memcpy(&rej,  &bre[0][ij],  4);
+        memcpy(&rejr, &bre[0][ijr], 4);
+        memcpy(&imj,  &bim[0][ij],  4);
+        memcpy(&imjr, &bim[0][ijr], 4);
+        const float xr = rej + rejr, xi = rej - rejr;
+        rej = xr; rejr = xi;
+        memcpy(&bre[0][ij],  &rej,  4);
+        memcpy(&bre[0][ijr], &rejr, 4);
+        const float yr = imjr + imj, yi = imjr - imj;
+        memcpy(&bim[0][ij],  &yr, 4);
+        memcpy(&bim[0][ijr], &yi, 4);
     }
-    __m128 ar[64], ai[64];
-    for (int c = 0; c < 32; c += 4) {
-        for (int j = 0; j < 64; j++) {
-            const int jb = e4_k_rev6[j];
-            ar[jb] = _mm_load_ps(&re[j][c]);
-            ai[jb] = _mm_load_ps(&im[j][c]);
-        }
-        e4_cftbsub_soa_sse(64, ar, ai, w);
-        for (int j = 0; j < 64; j++) {
-            _mm_store_ps(&re[j][c], ar[j]);
-            _mm_store_ps(&im[j][c], ai[j]);
-        }
+    for (int b = 0; b < 8; b++) {
+        e4_cftbsub_soa_sse(64, bre[b], bim[b], w);
     }
     for (int j = 0; j < 64; j++) {
-        const float xr = 0.5f * (re[j][0] - im[j][0]);
-        re[j][0] -= xr;
-        im[j][0] = xr;
+        float rej, imj;
+        memcpy(&rej, &bre[0][j], 4);
+        memcpy(&imj, &bim[0][j], 4);
+        const float xr = 0.5f * (rej - imj);
+        rej -= xr;
+        memcpy(&bre[0][j], &rej, 4);
+        memcpy(&bim[0][j], &xr,  4);
     }
     const float* wc = w + nw;
     const int ks = (nc << 2) >> 6;
     for (int r = 0; r < 64; r += 4) {
         __m128 rr[32], ri[32];
         for (int cb = 0; cb < 32; cb += 4) {
-            __m128 r0 = _mm_load_ps(&re[r + 0][cb]), r1 = _mm_load_ps(&re[r + 1][cb]);
-            __m128 r2 = _mm_load_ps(&re[r + 2][cb]), r3 = _mm_load_ps(&re[r + 3][cb]);
+            const int b = cb >> 2;
+            __m128 r0 = bre[b][r + 0], r1 = bre[b][r + 1];
+            __m128 r2 = bre[b][r + 2], r3 = bre[b][r + 3];
             _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
             rr[cb + 0] = r0; rr[cb + 1] = r1; rr[cb + 2] = r2; rr[cb + 3] = r3;
-            __m128 i0 = _mm_load_ps(&im[r + 0][cb]), i1 = _mm_load_ps(&im[r + 1][cb]);
-            __m128 i2 = _mm_load_ps(&im[r + 2][cb]), i3 = _mm_load_ps(&im[r + 3][cb]);
+            __m128 i0 = bim[b][r + 0], i1 = bim[b][r + 1];
+            __m128 i2 = bim[b][r + 2], i3 = bim[b][r + 3];
             _MM_TRANSPOSE4_PS(i0, i1, i2, i3);
             ri[cb + 0] = i0; ri[cb + 1] = i1; ri[cb + 2] = i2; ri[cb + 3] = i3;
         }

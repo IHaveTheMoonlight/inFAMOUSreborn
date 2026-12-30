@@ -161,12 +161,11 @@ static inline __attribute__((always_inline)) void ec_ls_write(
                      _mm_shuffle_epi8(val, bswap));
 }
 
-static __attribute__((noinline)) int spu_nk_eC2C0_F8C0(spu_context* ctx) {
-    uint8_t* __restrict ls = ctx->ls;
+static inline __attribute__((always_inline)) int ec_f8c0_run(
+    spu_context* ctx, uint8_t* __restrict ls, const int has_special) {
     const __m128i bswap = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
     const __m128i zero = _mm_setzero_si128();
     const __m128i ones = _mm_set1_epi32(-1);
-
     /* Loop-invariant scalar words. */
     const uint32_t r3_w0  = (uint32_t)_mm_cvtsi128_si32(
         _mm_loadu_si128((const __m128i*)&ctx->gpr[3]));
@@ -179,10 +178,8 @@ static __attribute__((noinline)) int spu_nk_eC2C0_F8C0(spu_context* ctx) {
     const uint32_t r45_w0 = (uint32_t)_mm_cvtsi128_si32(
         _mm_loadu_si128((const __m128i*)&ctx->gpr[45]));
 
-    /* Loop-invariant integer vectors. */
+    /* Loop-invariant integer vectors (r13 mask was validated by caller). */
     const __m128i r13 = _mm_loadu_si128((const __m128i*)&ctx->gpr[13]);
-    if (__builtin_expect(_mm_movemask_epi8(_mm_xor_si128(
-            r13, _mm_cmpeq_epi8(r13, zero))) != 0xFFFF, 0)) return 0;
     const __m128i r22 = _mm_loadu_si128((const __m128i*)&ctx->gpr[22]);
     const __m128i r25 = _mm_loadu_si128((const __m128i*)&ctx->gpr[25]);
     const __m128i r29 = _mm_loadu_si128((const __m128i*)&ctx->gpr[29]);
@@ -216,18 +213,6 @@ static __attribute__((noinline)) int spu_nk_eC2C0_F8C0(spu_context* ctx) {
     const ec_shufb_pre p40 = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[40]));
     const ec_shufb_pre p57 = ec_make_pre(_mm_loadu_si128((const __m128i*)&ctx->gpr[57]));
     const ec_shufb_pre p29 = ec_make_pre(r29);
-    const int has_special =
-        (_mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[6]))  |
-         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[7]))  |
-         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[14])) |
-         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[15])) |
-         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[17])) |
-         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[18])) |
-         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[28])) |
-         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[32])) |
-         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[40])) |
-         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[57])) |
-         _mm_movemask_epi8(r29)) != 0;
 
     /* Precompute the invariant spu_shlqby mask from r33.word0 & 0x1F. */
     const uint32_t shl_sh = r33_w0 & 0x1Fu;
@@ -536,6 +521,41 @@ static __attribute__((noinline)) int spu_nk_eC2C0_F8C0(spu_context* ctx) {
     _mm_storeu_si128((__m128i*)&ctx->gpr[96], r96);
     _mm_storeu_si128((__m128i*)&ctx->gpr[97], r97);
     return 1;
+}
+
+static __attribute__((noinline)) int spu_nk_eC2C0_F8C0(spu_context* ctx) {
+    uint8_t* __restrict ls = ctx->ls;
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i r13 = _mm_loadu_si128((const __m128i*)&ctx->gpr[13]);
+    if (__builtin_expect(_mm_movemask_epi8(_mm_xor_si128(
+            r13, _mm_cmpeq_epi8(r13, zero))) != 0xFFFF, 0)) return 0;
+    /* Constant-fold the has_special branch out of the hot loop: every shufb
+     * control is loop-invariant, so the two versions differ only by the rare
+     * special-byte OR.  Clang does not unswitch this automatically. */
+    const __m128i r29 = _mm_loadu_si128((const __m128i*)&ctx->gpr[29]);
+    const int has_special =
+        (_mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[6]))  |
+         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[7]))  |
+         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[14])) |
+         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[15])) |
+         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[17])) |
+         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[18])) |
+         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[28])) |
+         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[32])) |
+         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[40])) |
+         _mm_movemask_epi8(_mm_loadu_si128((const __m128i*)&ctx->gpr[57])) |
+         _mm_movemask_epi8(r29)) != 0;
+#if defined(__clang__)
+    /* Clang does not unswitch the loop on has_special; instantiate the
+     * constant-folded no-special and rare-special loops explicitly. */
+    if (__builtin_expect(!has_special, 1))
+        return ec_f8c0_run(ctx, ls, 0);
+    return ec_f8c0_run(ctx, ls, 1);
+#else
+    /* GCC already loop-unswitches on has_special; a single inlined call
+     * keeps the code size compact and the register allocation unchanged. */
+    return ec_f8c0_run(ctx, ls, has_special);
+#endif
 }
 
 #else /* !(__SSE4_1__ && __FMA__ && SPU__FSIMD) */

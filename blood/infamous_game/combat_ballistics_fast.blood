@@ -1,0 +1,283 @@
+namespace infamous_game
+
+// ============================================================================
+// Portable Radial Shockwave Impulse, Aim-Cone Lock-On Scorer & Parabolic
+// Ballistic Arc Sampler Kernels (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation combat ballistics built only from
+// portable scalar std.f32 / std.u32 operations. No x86, AVX, NEON, GPU-vendor,
+// or backend-specific intrinsics are used: the same code runs on every CPU and
+// GPU backend Blood targets.
+//
+//   - Radial shockwave impulse batch with quadratic falloff and +Y lift
+//   - Aim-cone lock-on target scorer preferring centered, closer targets
+//   - Parabolic ballistic arc sampler under constant Y gravity
+//
+// Every public kernel is @budget(max_heap_allocs: 0) and @overflow(wrap),
+// validates all slice bounds and input values up front, and returns -1i32
+// without modifying outputs on out-of-bounds, non-finite, or invalid input.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 1. Radial shockwave impulse batch.
+//
+// For each entity i:
+//   d = ent_pos3[i] - blast_pos3
+//   dist = |d|
+//   if dist >= radius or NaN:
+//       out_imp3[i] = (0, 0, 0), out_falloff[i] = 0
+//   else:
+//       f = 1 - dist / radius
+//       w = f * f
+//       dir = dist > 1e-5 ? d / dist : (0, 1, 0)
+//       out_imp3[i] = (dir + (0, up_lift, 0)) * (peak_impulse * w)
+//       out_falloff[i] = w
+//
+// Returns the number of affected entities (dist < radius), or -1i32 on
+// invalid/OOB input.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_blast_radial_impulse_batch(
+    ent_pos3: [f32],
+    count: u32,
+    blast_pos3: [f32],
+    radius: f32,
+    peak_impulse: f32,
+    up_lift: f32,
+    mut out_imp3: [f32],
+    mut out_falloff: [f32],
+) -> i32 {
+    let n = count.to_u64()
+    let n3 = n * 3u64
+    if ent_pos3.len() < n3
+        || blast_pos3.len() < 3u64
+        || out_imp3.len() < n3
+        || out_falloff.len() < n
+    {
+        return -1i32
+    }
+    if !std.f32.is_finite(radius)
+        || !std.f32.is_finite(peak_impulse)
+        || !std.f32.is_finite(up_lift)
+        || radius <= 1.0e-5f32
+        || peak_impulse < 0.0f32
+    {
+        return -1i32
+    }
+    let bx = blast_pos3[0u64]
+    let by = blast_pos3[1u64]
+    let bz = blast_pos3[2u64]
+    if !std.f32.is_finite(bx)
+        || !std.f32.is_finite(by)
+        || !std.f32.is_finite(bz)
+    {
+        return -1i32
+    }
+
+    let affected: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let p = i * 3u64
+        let dx = ent_pos3[p] - bx
+        let dy = ent_pos3[p + 1u64] - by
+        let dz = ent_pos3[p + 2u64] - bz
+        let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        if std.f32.is_nan(dist) || dist >= radius {
+            out_imp3[p] = 0.0f32
+            out_imp3[p + 1u64] = 0.0f32
+            out_imp3[p + 2u64] = 0.0f32
+            out_falloff[i] = 0.0f32
+        } else {
+            let f = 1.0f32 - dist / radius
+            let w = f * f
+            let ux = 0.0f32
+            let uy = 0.0f32
+            let uz = 0.0f32
+            if dist > 1.0e-5f32 {
+                let inv = 1.0f32 / dist
+                ux = dx * inv
+                uy = dy * inv
+                uz = dz * inv
+            } else {
+                uy = 1.0f32
+            }
+            let mag = peak_impulse * w
+            out_imp3[p] = ux * mag
+            out_imp3[p + 1u64] = (uy + up_lift) * mag
+            out_imp3[p + 2u64] = uz * mag
+            out_falloff[i] = w
+            affected += 1u32
+        }
+        i += 1u64
+    }
+
+    affected.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. Aim-cone lock-on target scorer.
+//
+// Normalizes fwd3. For each target i:
+//   d = tgt_pos3[i] - origin3
+//   dist = |d|
+//   qualifies when 1e-5 < dist <= max_dist and
+//       cos_a = dot(d / dist, fwd) >= cos_half_angle
+//   score = cos_a - 0.25 * (dist / max_dist)   (higher is better)
+//
+// Picks the highest-scoring target (earliest on ties). If any target
+// qualifies, writes out_best_dist[0] = best_dist and returns best_idx as i32.
+// Returns -2i32 when no target qualifies, or -1i32 on invalid/OOB input.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_cone_best_target(
+    tgt_pos3: [f32],
+    count: u32,
+    origin3: [f32],
+    fwd3: [f32],
+    max_dist: f32,
+    cos_half_angle: f32,
+    mut out_best_dist: [f32],
+) -> i32 {
+    let n = count.to_u64()
+    let n3 = n * 3u64
+    if tgt_pos3.len() < n3
+        || origin3.len() < 3u64
+        || fwd3.len() < 3u64
+        || out_best_dist.len() < 1u64
+    {
+        return -1i32
+    }
+    if !std.f32.is_finite(max_dist)
+        || !std.f32.is_finite(cos_half_angle)
+        || max_dist <= 0.0f32
+        || cos_half_angle < -1.0f32
+        || cos_half_angle > 1.0f32
+    {
+        return -1i32
+    }
+    let ox = origin3[0u64]
+    let oy = origin3[1u64]
+    let oz = origin3[2u64]
+    let fx = fwd3[0u64]
+    let fy = fwd3[1u64]
+    let fz = fwd3[2u64]
+    if !std.f32.is_finite(ox)
+        || !std.f32.is_finite(oy)
+        || !std.f32.is_finite(oz)
+        || !std.f32.is_finite(fx)
+        || !std.f32.is_finite(fy)
+        || !std.f32.is_finite(fz)
+    {
+        return -1i32
+    }
+    let f_len2 = fx * fx + fy * fy + fz * fz
+    if !std.f32.is_finite(f_len2) || f_len2 <= 1.0e-12f32 {
+        return -1i32
+    }
+    let f_inv = 1.0f32 / std.f32.sqrt(f_len2)
+    let nfx = fx * f_inv
+    let nfy = fy * f_inv
+    let nfz = fz * f_inv
+    if !std.f32.is_finite(nfx)
+        || !std.f32.is_finite(nfy)
+        || !std.f32.is_finite(nfz)
+    {
+        return -1i32
+    }
+
+    let found = false
+    let best_idx: u64 = 0u64
+    let best_dist = 0.0f32
+    let best_score = 0.0f32
+    let i: u64 = 0u64
+    while i < n {
+        let p = i * 3u64
+        let dx = tgt_pos3[p] - ox
+        let dy = tgt_pos3[p + 1u64] - oy
+        let dz = tgt_pos3[p + 2u64] - oz
+        let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist > 1.0e-5f32 && dist <= max_dist {
+            let inv = 1.0f32 / dist
+            let cos_a = (dx * inv) * nfx + (dy * inv) * nfy + (dz * inv) * nfz
+            if cos_a >= cos_half_angle {
+                let score = cos_a - 0.25f32 * (dist / max_dist)
+                if !found || score > best_score {
+                    found = true
+                    best_idx = i
+                    best_dist = dist
+                    best_score = score
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    if !found {
+        return -2i32
+    }
+    out_best_dist[0u64] = best_dist
+    best_idx.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. Parabolic ballistic arc sampler.
+//
+// For s in 0..step_count with t = s * dt_step:
+//   x = p0.x + v0.x * t
+//   y = p0.y + v0.y * t + 0.5 * g_y * t * t
+//   z = p0.z + v0.z * t
+//
+// Writes 3 f32 per sample into out_pts3 and returns step_count as i32, or
+// -1i32 on invalid/OOB input.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_ballistic_arc_sample(
+    p0_3: [f32],
+    v0_3: [f32],
+    g_y: f32,
+    dt_step: f32,
+    step_count: u32,
+    mut out_pts3: [f32],
+) -> i32 {
+    let steps = step_count.to_u64()
+    let need = steps * 3u64
+    if p0_3.len() < 3u64 || v0_3.len() < 3u64 || out_pts3.len() < need {
+        return -1i32
+    }
+    if !std.f32.is_finite(g_y)
+        || !std.f32.is_finite(dt_step)
+        || dt_step <= 0.0f32
+    {
+        return -1i32
+    }
+    let px = p0_3[0u64]
+    let py = p0_3[1u64]
+    let pz = p0_3[2u64]
+    let vx = v0_3[0u64]
+    let vy = v0_3[1u64]
+    let vz = v0_3[2u64]
+    if !std.f32.is_finite(px)
+        || !std.f32.is_finite(py)
+        || !std.f32.is_finite(pz)
+        || !std.f32.is_finite(vx)
+        || !std.f32.is_finite(vy)
+        || !std.f32.is_finite(vz)
+    {
+        return -1i32
+    }
+
+    let s: u64 = 0u64
+    while s < steps {
+        let t = s.to_f32() * dt_step
+        let q = s * 3u64
+        out_pts3[q] = px + vx * t
+        out_pts3[q + 1u64] = py + vy * t + 0.5f32 * g_y * t * t
+        out_pts3[q + 2u64] = pz + vz * t
+        s += 1u64
+    }
+
+    step_count.to_i32()
+}

@@ -1,0 +1,641 @@
+namespace infamous_game
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// combat_ballistics_fast.blood
+//
+// Every test title contains "combat_ballistics" so
+//   blood test infamous_game -k combat_ballistics
+// runs the complete suite.
+//
+// Every private helper and constant in this file is prefixed with blst_t_.
+// ============================================================================
+
+@overflow(wrap)
+priv fn blst_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+@overflow(wrap)
+priv fn blst_t_nan() -> f32 {
+    std.f32.from_bits(0x7FC00000u32)
+}
+
+@overflow(wrap)
+priv fn blst_t_inf() -> f32 {
+    std.f32.from_bits(0x7F800000u32)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn blst_t_zero_blast(
+    ent_pos3: [f32],
+    count: u32,
+    blast_pos3: [f32],
+    radius: f32,
+    peak_impulse: f32,
+    up_lift: f32,
+    mut out_imp3: [f32],
+    mut out_falloff: [f32],
+) -> i32 {
+    native_game_blast_radial_impulse_batch(
+        ent_pos3,
+        count,
+        blast_pos3,
+        radius,
+        peak_impulse,
+        up_lift,
+        mut out_imp3,
+        mut out_falloff,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn blst_t_zero_cone(
+    tgt_pos3: [f32],
+    count: u32,
+    origin3: [f32],
+    fwd3: [f32],
+    max_dist: f32,
+    cos_half_angle: f32,
+    mut out_best_dist: [f32],
+) -> i32 {
+    native_game_cone_best_target(
+        tgt_pos3,
+        count,
+        origin3,
+        fwd3,
+        max_dist,
+        cos_half_angle,
+        mut out_best_dist,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn blst_t_zero_arc(
+    p0_3: [f32],
+    v0_3: [f32],
+    g_y: f32,
+    dt_step: f32,
+    step_count: u32,
+    mut out_pts3: [f32],
+) -> i32 {
+    native_game_ballistic_arc_sample(
+        p0_3,
+        v0_3,
+        g_y,
+        dt_step,
+        step_count,
+        mut out_pts3,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// 1. Radial shockwave impulse batch
+// ----------------------------------------------------------------------------
+
+test "combat_ballistics_fast radial blast epicenter lift half-radius falloff and outside zero" {
+    // Entity 0: epicenter (degenerate direction -> +Y lift).
+    // Entity 1: half radius on +X -> w = 0.25, outward +X.
+    // Entity 2: exactly at radius -> unaffected, zero output.
+    // Entity 3: beyond radius -> unaffected, zero output.
+    // Entity 4: dist 5 along (3, 4, 0) -> w = 0.25, dir (0.6, 0.8, 0).
+    let ent: [f32; 15] = [
+        0.0f32, 0.0f32, 0.0f32,
+        5.0f32, 0.0f32, 0.0f32,
+        10.0f32, 0.0f32, 0.0f32,
+        15.0f32, 0.0f32, 0.0f32,
+        3.0f32, 4.0f32, 0.0f32,
+    ]
+    let blast: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let out_imp: [f32; 15] = [99.0f32; 15]
+    let out_falloff: [f32; 5] = [99.0f32; 5]
+
+    let rc = native_game_blast_radial_impulse_batch(
+        ent,
+        5u32,
+        blast,
+        10.0f32,
+        100.0f32,
+        0.5f32,
+        mut out_imp,
+        mut out_falloff,
+    )
+    assert rc == 3i32
+
+    // Epicenter: dir = (0, 1, 0), w = 1, imp = (0, 1.5, 0) * 100.
+    assert out_falloff[0u64] == 1.0f32
+    assert out_imp[0u64] == 0.0f32
+    assert blst_t_approx(out_imp[1u64], 150.0f32, 1.0e-4f32)
+    assert out_imp[2u64] == 0.0f32
+
+    // Half radius on +X: f = 0.5, w = 0.25, mag = 25.
+    assert blst_t_approx(out_falloff[1u64], 0.25f32, 1.0e-6f32)
+    assert blst_t_approx(out_imp[3u64], 25.0f32, 1.0e-4f32)
+    assert blst_t_approx(out_imp[4u64], 12.5f32, 1.0e-4f32)
+    assert out_imp[5u64] == 0.0f32
+
+    // Boundary and outside entities: zero impulse and zero falloff.
+    assert out_falloff[2u64] == 0.0f32
+    assert out_imp[6u64] == 0.0f32
+    assert out_imp[7u64] == 0.0f32
+    assert out_imp[8u64] == 0.0f32
+    assert out_falloff[3u64] == 0.0f32
+    assert out_imp[9u64] == 0.0f32
+    assert out_imp[10u64] == 0.0f32
+    assert out_imp[11u64] == 0.0f32
+
+    // Diagonal entity: dir (0.6, 0.8, 0), y = (0.8 + 0.5) * 25 = 32.5.
+    assert blst_t_approx(out_falloff[4u64], 0.25f32, 1.0e-6f32)
+    assert blst_t_approx(out_imp[12u64], 15.0f32, 1.0e-4f32)
+    assert blst_t_approx(out_imp[13u64], 32.5f32, 1.0e-4f32)
+    assert out_imp[14u64] == 0.0f32
+
+    // NaN entity position is treated as unaffected (zero output), not fatal.
+    let nan = blst_t_nan()
+    let ent_nan: [f32; 3] = [nan, 0.0f32, 0.0f32]
+    let imp_nan: [f32; 3] = [9.0f32; 3]
+    let fall_nan: [f32; 1] = [9.0f32]
+    assert native_game_blast_radial_impulse_batch(
+        ent_nan,
+        1u32,
+        blast,
+        10.0f32,
+        100.0f32,
+        0.5f32,
+        mut imp_nan,
+        mut fall_nan,
+    ) == 0i32
+    assert imp_nan[0u64] == 0.0f32 && imp_nan[1u64] == 0.0f32
+    assert imp_nan[2u64] == 0.0f32 && fall_nan[0u64] == 0.0f32
+}
+
+test "combat_ballistics_fast radial blast rejects invalid params OOB and NaN without modifying outputs" {
+    let nan = blst_t_nan()
+    let inf = blst_t_inf()
+    let ent: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let blast: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let out_imp: [f32; 3] = [7.0f32, 8.0f32, 9.0f32]
+    let out_fall: [f32; 1] = [5.0f32]
+
+    // OOB slices.
+    assert native_game_blast_radial_impulse_batch(
+        ent, 2u32, blast, 10.0f32, 100.0f32, 0.5f32, mut out_imp, mut out_fall,
+    ) == -1i32
+    let short2: [f32; 2] = [0.0f32, 0.0f32]
+    assert native_game_blast_radial_impulse_batch(
+        ent, 1u32, short2, 10.0f32, 100.0f32, 0.5f32, mut out_imp, mut out_fall,
+    ) == -1i32
+    let short_imp: [f32; 2] = [7.0f32, 8.0f32]
+    assert native_game_blast_radial_impulse_batch(
+        ent, 1u32, blast, 10.0f32, 100.0f32, 0.5f32, mut short_imp, mut out_fall,
+    ) == -1i32
+    let short_fall: [f32; 0] = []
+    assert native_game_blast_radial_impulse_batch(
+        ent, 1u32, blast, 10.0f32, 100.0f32, 0.5f32, mut out_imp, mut short_fall,
+    ) == -1i32
+
+    // Invalid radius.
+    assert native_game_blast_radial_impulse_batch(
+        ent, 1u32, blast, 0.0f32, 100.0f32, 0.5f32, mut out_imp, mut out_fall,
+    ) == -1i32
+    assert native_game_blast_radial_impulse_batch(
+        ent, 1u32, blast, 1.0e-5f32, 100.0f32, 0.5f32, mut out_imp, mut out_fall,
+    ) == -1i32
+    assert native_game_blast_radial_impulse_batch(
+        ent, 1u32, blast, nan, 100.0f32, 0.5f32, mut out_imp, mut out_fall,
+    ) == -1i32
+    assert native_game_blast_radial_impulse_batch(
+        ent, 1u32, blast, inf, 100.0f32, 0.5f32, mut out_imp, mut out_fall,
+    ) == -1i32
+
+    // Invalid peak_impulse / up_lift.
+    assert native_game_blast_radial_impulse_batch(
+        ent, 1u32, blast, 10.0f32, -1.0f32, 0.5f32, mut out_imp, mut out_fall,
+    ) == -1i32
+    assert native_game_blast_radial_impulse_batch(
+        ent, 1u32, blast, 10.0f32, nan, 0.5f32, mut out_imp, mut out_fall,
+    ) == -1i32
+    assert native_game_blast_radial_impulse_batch(
+        ent, 1u32, blast, 10.0f32, inf, 0.5f32, mut out_imp, mut out_fall,
+    ) == -1i32
+    assert native_game_blast_radial_impulse_batch(
+        ent, 1u32, blast, 10.0f32, 100.0f32, nan, mut out_imp, mut out_fall,
+    ) == -1i32
+    assert native_game_blast_radial_impulse_batch(
+        ent, 1u32, blast, 10.0f32, 100.0f32, inf, mut out_imp, mut out_fall,
+    ) == -1i32
+
+    // Non-finite blast position.
+    let blast_nan: [f32; 3] = [0.0f32, nan, 0.0f32]
+    assert native_game_blast_radial_impulse_batch(
+        ent, 1u32, blast_nan, 10.0f32, 100.0f32, 0.5f32, mut out_imp, mut out_fall,
+    ) == -1i32
+    let blast_inf: [f32; 3] = [0.0f32, 0.0f32, inf]
+    assert native_game_blast_radial_impulse_batch(
+        ent, 1u32, blast_inf, 10.0f32, 100.0f32, 0.5f32, mut out_imp, mut out_fall,
+    ) == -1i32
+
+    // Rejection paths left outputs untouched.
+    assert out_imp[0u64] == 7.0f32
+    assert out_imp[1u64] == 8.0f32
+    assert out_imp[2u64] == 9.0f32
+    assert out_fall[0u64] == 5.0f32
+    assert short_imp[0u64] == 7.0f32 && short_imp[1u64] == 8.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Aim-cone lock-on target scorer
+// ----------------------------------------------------------------------------
+
+test "combat_ballistics_fast cone lock-on prefers dead-center target over closer wide-angle target" {
+    let origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let fwd: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let out: [f32; 1] = [7.0f32]
+
+    // Target 0 dead-center at dist 10: score = 1 - 0.025 = 0.975.
+    // Target 1 wide-angle (cos 0.6) at dist 5: score = 0.6 - 0.0125 = 0.5875.
+    // Target 2 out of range, target 3 behind, target 4 degenerate at origin.
+    let targets: [f32; 15] = [
+        0.0f32, 0.0f32, 10.0f32,
+        4.0f32, 0.0f32, 3.0f32,
+        0.0f32, 0.0f32, 150.0f32,
+        0.0f32, 0.0f32, -10.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+    ]
+    let rc = native_game_cone_best_target(
+        targets,
+        5u32,
+        origin,
+        fwd,
+        100.0f32,
+        0.5f32,
+        mut out,
+    )
+    assert rc == 0i32
+    assert blst_t_approx(out[0u64], 10.0f32, 1.0e-5f32)
+
+    // Non-normalized fwd3 still yields the same normalized lock-on result.
+    let fwd_scaled: [f32; 3] = [0.0f32, 0.0f32, 2.0f32]
+    let out2: [f32; 1] = [0.0f32]
+    assert native_game_cone_best_target(
+        targets,
+        5u32,
+        origin,
+        fwd_scaled,
+        100.0f32,
+        0.5f32,
+        mut out2,
+    ) == 0i32
+    assert blst_t_approx(out2[0u64], 10.0f32, 1.0e-5f32)
+
+    // Between two centered targets, the closer one scores higher.
+    let on_axis: [f32; 6] = [
+        0.0f32, 0.0f32, 20.0f32,
+        0.0f32, 0.0f32, 10.0f32,
+    ]
+    let out3: [f32; 1] = [0.0f32]
+    assert native_game_cone_best_target(
+        on_axis,
+        2u32,
+        origin,
+        fwd,
+        100.0f32,
+        0.5f32,
+        mut out3,
+    ) == 1i32
+    assert blst_t_approx(out3[0u64], 10.0f32, 1.0e-5f32)
+
+    // A NaN target position is skipped; the valid target still wins.
+    let nan = blst_t_nan()
+    let with_nan: [f32; 6] = [
+        nan, 0.0f32, 10.0f32,
+        0.0f32, 0.0f32, 5.0f32,
+    ]
+    let out4: [f32; 1] = [0.0f32]
+    assert native_game_cone_best_target(
+        with_nan,
+        2u32,
+        origin,
+        fwd,
+        100.0f32,
+        0.5f32,
+        mut out4,
+    ) == 1i32
+    assert blst_t_approx(out4[0u64], 5.0f32, 1.0e-5f32)
+}
+
+test "combat_ballistics_fast cone lock-on rejects out-of-range behind and outside-cone targets" {
+    let origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let fwd: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let out: [f32; 1] = [7.0f32]
+
+    // Out of range, behind, degenerate origin, and outside the 60-degree cone.
+    let targets: [f32; 12] = [
+        0.0f32, 0.0f32, 150.0f32,
+        0.0f32, 0.0f32, -10.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+        10.0f32, 0.0f32, 1.0f32,
+    ]
+    assert native_game_cone_best_target(
+        targets,
+        4u32,
+        origin,
+        fwd,
+        100.0f32,
+        0.5f32,
+        mut out,
+    ) == -2i32
+    assert out[0u64] == 7.0f32
+
+    // Zero targets returns -2 without touching the output.
+    let empty: [f32; 0] = []
+    assert native_game_cone_best_target(
+        empty,
+        0u32,
+        origin,
+        fwd,
+        100.0f32,
+        0.5f32,
+        mut out,
+    ) == -2i32
+    assert out[0u64] == 7.0f32
+}
+
+test "combat_ballistics_fast cone lock-on rejects invalid params OOB and NaN without modifying outputs" {
+    let nan = blst_t_nan()
+    let inf = blst_t_inf()
+    let target: [f32; 3] = [0.0f32, 0.0f32, 10.0f32]
+    let origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let fwd: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let out: [f32; 1] = [7.0f32]
+
+    // OOB slices.
+    assert native_game_cone_best_target(
+        target, 2u32, origin, fwd, 100.0f32, 0.5f32, mut out,
+    ) == -1i32
+    let short2: [f32; 2] = [0.0f32, 0.0f32]
+    assert native_game_cone_best_target(
+        target, 1u32, short2, fwd, 100.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_cone_best_target(
+        target, 1u32, origin, short2, 100.0f32, 0.5f32, mut out,
+    ) == -1i32
+    let short_out: [f32; 0] = []
+    assert native_game_cone_best_target(
+        target, 1u32, origin, fwd, 100.0f32, 0.5f32, mut short_out,
+    ) == -1i32
+
+    // Invalid max_dist.
+    assert native_game_cone_best_target(
+        target, 1u32, origin, fwd, 0.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_cone_best_target(
+        target, 1u32, origin, fwd, -1.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_cone_best_target(
+        target, 1u32, origin, fwd, nan, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_cone_best_target(
+        target, 1u32, origin, fwd, inf, 0.5f32, mut out,
+    ) == -1i32
+
+    // Invalid cos_half_angle.
+    assert native_game_cone_best_target(
+        target, 1u32, origin, fwd, 100.0f32, -1.1f32, mut out,
+    ) == -1i32
+    assert native_game_cone_best_target(
+        target, 1u32, origin, fwd, 100.0f32, 1.1f32, mut out,
+    ) == -1i32
+    assert native_game_cone_best_target(
+        target, 1u32, origin, fwd, 100.0f32, nan, mut out,
+    ) == -1i32
+
+    // Zero / non-finite forward vector.
+    let zero3: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    assert native_game_cone_best_target(
+        target, 1u32, origin, zero3, 100.0f32, 0.5f32, mut out,
+    ) == -1i32
+    let fwd_nan: [f32; 3] = [0.0f32, nan, 1.0f32]
+    assert native_game_cone_best_target(
+        target, 1u32, origin, fwd_nan, 100.0f32, 0.5f32, mut out,
+    ) == -1i32
+    let fwd_inf: [f32; 3] = [inf, 0.0f32, 1.0f32]
+    assert native_game_cone_best_target(
+        target, 1u32, origin, fwd_inf, 100.0f32, 0.5f32, mut out,
+    ) == -1i32
+
+    // Non-finite origin.
+    let origin_nan: [f32; 3] = [0.0f32, nan, 0.0f32]
+    assert native_game_cone_best_target(
+        target, 1u32, origin_nan, fwd, 100.0f32, 0.5f32, mut out,
+    ) == -1i32
+    let origin_inf: [f32; 3] = [0.0f32, 0.0f32, inf]
+    assert native_game_cone_best_target(
+        target, 1u32, origin_inf, fwd, 100.0f32, 0.5f32, mut out,
+    ) == -1i32
+
+    // Rejection paths left the output untouched.
+    assert out[0u64] == 7.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Parabolic ballistic arc sampler
+// ----------------------------------------------------------------------------
+
+test "combat_ballistics_fast ballistic arc apex and landing exact match" {
+    // p0 = (0, 0, 0), v0 = (2, 10, -1), g_y = -10, dt = 0.5.
+    // Apex at t = 1.0: (2, 5, -1). Landing at t = 2.0: (4, 0, -2).
+    let p0: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let v0: [f32; 3] = [2.0f32, 10.0f32, -1.0f32]
+    let out: [f32; 15] = [99.0f32; 15]
+
+    let rc = native_game_ballistic_arc_sample(
+        p0,
+        v0,
+        -10.0f32,
+        0.5f32,
+        5u32,
+        mut out,
+    )
+    assert rc == 5i32
+
+    // s = 0, t = 0.
+    assert out[0u64] == 0.0f32 && out[1u64] == 0.0f32 && out[2u64] == 0.0f32
+    // s = 1, t = 0.5: (1, 3.75, -0.5).
+    assert out[3u64] == 1.0f32
+    assert out[4u64] == 3.75f32
+    assert out[5u64] == -0.5f32
+    // s = 2, t = 1.0 (apex): (2, 5, -1).
+    assert out[6u64] == 2.0f32
+    assert out[7u64] == 5.0f32
+    assert out[8u64] == -1.0f32
+    // s = 3, t = 1.5: (3, 3.75, -1.5).
+    assert out[9u64] == 3.0f32
+    assert out[10u64] == 3.75f32
+    assert out[11u64] == -1.5f32
+    // s = 4, t = 2.0 (landing): (4, 0, -2).
+    assert out[12u64] == 4.0f32
+    assert out[13u64] == 0.0f32
+    assert out[14u64] == -2.0f32
+
+    // Zero-gravity linear sampling and nonzero start position.
+    let p0_lin: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let v0_lin: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let out_lin: [f32; 9] = [0.0f32; 9]
+    assert native_game_ballistic_arc_sample(
+        p0_lin,
+        v0_lin,
+        0.0f32,
+        1.0f32,
+        3u32,
+        mut out_lin,
+    ) == 3i32
+    assert out_lin[0u64] == 1.0f32 && out_lin[1u64] == 2.0f32
+    assert out_lin[2u64] == 3.0f32
+    assert out_lin[3u64] == 2.0f32 && out_lin[4u64] == 2.0f32
+    assert out_lin[5u64] == 3.0f32
+    assert out_lin[6u64] == 3.0f32 && out_lin[7u64] == 2.0f32
+    assert out_lin[8u64] == 3.0f32
+
+    // step_count 0 returns 0 and writes nothing.
+    let out_zero: [f32; 3] = [5.0f32; 3]
+    assert native_game_ballistic_arc_sample(
+        p0,
+        v0,
+        -10.0f32,
+        0.5f32,
+        0u32,
+        mut out_zero,
+    ) == 0i32
+    assert out_zero[0u64] == 5.0f32 && out_zero[1u64] == 5.0f32
+    assert out_zero[2u64] == 5.0f32
+}
+
+test "combat_ballistics_fast ballistic arc rejects invalid params OOB and NaN without modifying outputs" {
+    let nan = blst_t_nan()
+    let inf = blst_t_inf()
+    let p0: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let v0: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let out: [f32; 6] = [9.0f32; 6]
+
+    // OOB slices.
+    let short2: [f32; 2] = [0.0f32, 0.0f32]
+    assert native_game_ballistic_arc_sample(
+        short2, v0, -10.0f32, 0.5f32, 2u32, mut out,
+    ) == -1i32
+    assert native_game_ballistic_arc_sample(
+        p0, short2, -10.0f32, 0.5f32, 2u32, mut out,
+    ) == -1i32
+    let short_out: [f32; 5] = [9.0f32; 5]
+    assert native_game_ballistic_arc_sample(
+        p0, v0, -10.0f32, 0.5f32, 2u32, mut short_out,
+    ) == -1i32
+
+    // Invalid dt_step.
+    assert native_game_ballistic_arc_sample(
+        p0, v0, -10.0f32, 0.0f32, 2u32, mut out,
+    ) == -1i32
+    assert native_game_ballistic_arc_sample(
+        p0, v0, -10.0f32, -0.5f32, 2u32, mut out,
+    ) == -1i32
+    assert native_game_ballistic_arc_sample(
+        p0, v0, -10.0f32, nan, 2u32, mut out,
+    ) == -1i32
+    assert native_game_ballistic_arc_sample(
+        p0, v0, -10.0f32, inf, 2u32, mut out,
+    ) == -1i32
+
+    // Invalid g_y.
+    assert native_game_ballistic_arc_sample(
+        p0, v0, nan, 0.5f32, 2u32, mut out,
+    ) == -1i32
+    assert native_game_ballistic_arc_sample(
+        p0, v0, inf, 0.5f32, 2u32, mut out,
+    ) == -1i32
+
+    // Non-finite p0 / v0.
+    let p0_nan: [f32; 3] = [nan, 0.0f32, 0.0f32]
+    assert native_game_ballistic_arc_sample(
+        p0_nan, v0, -10.0f32, 0.5f32, 2u32, mut out,
+    ) == -1i32
+    let p0_inf: [f32; 3] = [0.0f32, inf, 0.0f32]
+    assert native_game_ballistic_arc_sample(
+        p0_inf, v0, -10.0f32, 0.5f32, 2u32, mut out,
+    ) == -1i32
+    let v0_nan: [f32; 3] = [1.0f32, nan, 1.0f32]
+    assert native_game_ballistic_arc_sample(
+        p0, v0_nan, -10.0f32, 0.5f32, 2u32, mut out,
+    ) == -1i32
+    let v0_inf: [f32; 3] = [1.0f32, 1.0f32, inf]
+    assert native_game_ballistic_arc_sample(
+        p0, v0_inf, -10.0f32, 0.5f32, 2u32, mut out,
+    ) == -1i32
+
+    // Rejection paths left the output untouched.
+    assert out[0u64] == 9.0f32 && out[1u64] == 9.0f32
+    assert out[2u64] == 9.0f32 && out[3u64] == 9.0f32
+    assert out[4u64] == 9.0f32 && out[5u64] == 9.0f32
+    assert short_out[0u64] == 9.0f32 && short_out[4u64] == 9.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 4. Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "combat_ballistics_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // Radial shockwave impulse.
+    let ent: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 5.0f32, 0.0f32, 0.0f32]
+    let blast: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let imp: [f32; 6] = [0.0f32; 6]
+    let fall: [f32; 2] = [0.0f32; 2]
+    assert blst_t_zero_blast(
+        ent, 2u32, blast, 10.0f32, 100.0f32, 0.5f32, mut imp, mut fall,
+    ) == 2i32
+    assert blst_t_approx(imp[1u64], 150.0f32, 1.0e-4f32)
+    assert blst_t_approx(fall[1u64], 0.25f32, 1.0e-6f32)
+
+    // Aim-cone lock-on scorer.
+    let tgt: [f32; 6] = [0.0f32, 0.0f32, 10.0f32, 4.0f32, 0.0f32, 3.0f32]
+    let origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let fwd: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let best: [f32; 1] = [0.0f32]
+    assert blst_t_zero_cone(
+        tgt, 2u32, origin, fwd, 100.0f32, 0.5f32, mut best,
+    ) == 0i32
+    assert blst_t_approx(best[0u64], 10.0f32, 1.0e-5f32)
+
+    // Parabolic ballistic arc sampler.
+    let p0: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let v0: [f32; 3] = [2.0f32, 10.0f32, -1.0f32]
+    let pts: [f32; 9] = [0.0f32; 9]
+    assert blst_t_zero_arc(
+        p0, v0, -10.0f32, 0.5f32, 3u32, mut pts,
+    ) == 3i32
+    assert pts[7u64] == 5.0f32
+
+    // Rejection paths also stay allocation-free.
+    let bad_imp: [f32; 3] = [0.0f32; 3]
+    let bad_fall: [f32; 1] = [0.0f32]
+    assert blst_t_zero_blast(
+        ent, 1u32, blast, 0.0f32, 100.0f32, 0.5f32, mut bad_imp, mut bad_fall,
+    ) == -1i32
+    assert blst_t_zero_cone(
+        tgt, 2u32, origin, fwd, 0.0f32, 0.5f32, mut best,
+    ) == -1i32
+    let bad_pts: [f32; 5] = [0.0f32; 5]
+    assert blst_t_zero_arc(
+        p0, v0, -10.0f32, 0.5f32, 2u32, mut bad_pts,
+    ) == -1i32
+}

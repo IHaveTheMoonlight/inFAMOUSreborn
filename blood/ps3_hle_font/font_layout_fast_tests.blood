@@ -1,0 +1,555 @@
+namespace ps3_hle_font
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for font_layout_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn flay_t_check_line(
+    out_lines3: [u32],
+    idx: u64,
+    start: u32,
+    byte_len: u32,
+    width_px: u32,
+) -> bool {
+    let base = idx * 3u64
+    out_lines3[base] == start
+        && out_lines3[base + 1u64] == byte_len
+        && out_lines3[base + 2u64] == width_px
+}
+
+// ----------------------------------------------------------------------------
+// 1. ASCII word-wrap
+// ----------------------------------------------------------------------------
+
+test "font_layout wrap spaces and explicit newline" {
+    let adv: [u16; 128] = [10u16; 128]
+    adv[0x20u64] = 4u16
+    adv[63u64] = 7u16
+
+    // Whole string fits on one line, including the internal space width.
+    let out: [u32; 12] = [0xDEADu32; 12]
+    let text: [u8] = "hello world"
+    assert text.len() == 11u64
+    let rc = native_font_wrap_ascii_lines(
+        text, 11u32, adv, 200u32, mut out, 4u32,
+    )
+    assert rc == 1i32
+    assert flay_t_check_line(out, 0u64, 0u32, 11u32, 104u32)
+    assert out[3] == 0xDEADu32
+
+    // Soft wrap at a space: "aa bb cc" -> "aa bb" / "cc".
+    let out2: [u32; 12] = [0xDEADu32; 12]
+    let text2: [u8] = "aa bb cc"
+    let rc2 = native_font_wrap_ascii_lines(
+        text2, 8u32, adv, 50u32, mut out2, 4u32,
+    )
+    assert rc2 == 2i32
+    assert flay_t_check_line(out2, 0u64, 0u32, 5u32, 44u32)
+    assert flay_t_check_line(out2, 1u64, 6u32, 2u32, 20u32)
+
+    // Explicit newline: "ab\ncd" produces two contiguous line ranges.
+    let out3: [u32; 12] = [0xDEADu32; 12]
+    let text3: [u8] = "ab\ncd"
+    assert text3.len() == 5u64
+    let rc3 = native_font_wrap_ascii_lines(
+        text3, 5u32, adv, 200u32, mut out3, 4u32,
+    )
+    assert rc3 == 2i32
+    assert flay_t_check_line(out3, 0u64, 0u32, 2u32, 20u32)
+    assert flay_t_check_line(out3, 1u64, 3u32, 2u32, 20u32)
+
+    // Consecutive newlines preserve an empty middle line: "a\n\nb".
+    let out4: [u32; 12] = [0xDEADu32; 12]
+    let text4: [u8] = "a\n\nb"
+    assert text4.len() == 4u64
+    let rc4 = native_font_wrap_ascii_lines(
+        text4, 4u32, adv, 200u32, mut out4, 4u32,
+    )
+    assert rc4 == 3i32
+    assert flay_t_check_line(out4, 0u64, 0u32, 1u32, 10u32)
+    assert flay_t_check_line(out4, 1u64, 2u32, 0u32, 0u32)
+    assert flay_t_check_line(out4, 2u64, 3u32, 1u32, 10u32)
+
+    // Non-ASCII bytes use ascii_adv_px[63] ('?') = 7.
+    let nonascii: [u8; 3] = [0x41u8, 0x80u8, 0x41u8]
+    let out5: [u32; 6] = [0xDEADu32; 6]
+    let rc5 = native_font_wrap_ascii_lines(
+        nonascii, 3u32, adv, 100u32, mut out5, 2u32,
+    )
+    assert rc5 == 1i32
+    assert flay_t_check_line(out5, 0u64, 0u32, 3u32, 27u32)
+}
+
+test "font_layout wrap long unbroken word forced split" {
+    let adv: [u16; 128] = [10u16; 128]
+    adv[0x20u64] = 4u16
+
+    // "abcdef" with max_width 25 -> "ab" / "cd" / "ef".
+    let out: [u32; 18] = [0xDEADu32; 18]
+    let text: [u8] = "abcdef"
+    let rc = native_font_wrap_ascii_lines(
+        text, 6u32, adv, 25u32, mut out, 6u32,
+    )
+    assert rc == 3i32
+    assert flay_t_check_line(out, 0u64, 0u32, 2u32, 20u32)
+    assert flay_t_check_line(out, 1u64, 2u32, 2u32, 20u32)
+    assert flay_t_check_line(out, 2u64, 4u32, 2u32, 20u32)
+
+    // max_width equal to one glyph advance: one character per line.
+    let out2: [u32; 18] = [0xDEADu32; 18]
+    let rc2 = native_font_wrap_ascii_lines(
+        text, 6u32, adv, 10u32, mut out2, 6u32,
+    )
+    assert rc2 == 6i32
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert flay_t_check_line(out2, i, i.to_u32(), 1u32, 10u32)
+        i += 1u64
+    }
+
+    // max_width smaller than a single glyph advance still makes progress.
+    let out3: [u32; 18] = [0xDEADu32; 18]
+    let rc3 = native_font_wrap_ascii_lines(
+        text, 6u32, adv, 5u32, mut out3, 6u32,
+    )
+    assert rc3 == 6i32
+    assert flay_t_check_line(out3, 0u64, 0u32, 1u32, 10u32)
+    assert flay_t_check_line(out3, 5u64, 5u32, 1u32, 10u32)
+
+    // Wrapped line followed by an overlong word: "ab cdefgh".
+    let out4: [u32; 18] = [0xDEADu32; 18]
+    let text2: [u8] = "ab cdefgh"
+    assert text2.len() == 9u64
+    let rc4 = native_font_wrap_ascii_lines(
+        text2, 9u32, adv, 25u32, mut out4, 6u32,
+    )
+    assert rc4 == 4i32
+    assert flay_t_check_line(out4, 0u64, 0u32, 2u32, 20u32)
+    assert flay_t_check_line(out4, 1u64, 3u32, 2u32, 20u32)
+    assert flay_t_check_line(out4, 2u64, 5u32, 2u32, 20u32)
+    assert flay_t_check_line(out4, 3u64, 7u32, 2u32, 20u32)
+}
+
+test "font_layout wrap empty text and max_lines overflow" {
+    let adv: [u16; 128] = [10u16; 128]
+    adv[0x20u64] = 4u16
+
+    // Empty input emits zero lines and writes nothing.
+    let empty: [u8; 0] = []
+    let out: [u32; 6] = [0xDEADu32; 6]
+    assert native_font_wrap_ascii_lines(
+        empty, 0u32, adv, 100u32, mut out, 2u32,
+    ) == 0i32
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert out[i] == 0xDEADu32
+        i += 1u64
+    }
+
+    // len 0 with a non-empty backing slice also returns 0.
+    let text: [u8] = "aa bb cc"
+    let out_empty: [u32; 6] = [0xDEADu32; 6]
+    assert native_font_wrap_ascii_lines(
+        text, 0u32, adv, 50u32, mut out_empty, 2u32,
+    ) == 0i32
+    assert out_empty[0] == 0xDEADu32
+
+    // Needs two lines but max_lines is 1 -> -2.
+    let out_ov: [u32; 3] = [0xDEADu32; 3]
+    assert native_font_wrap_ascii_lines(
+        text, 8u32, adv, 50u32, mut out_ov, 1u32,
+    ) == -2i32
+    // max_lines 0 with non-empty text -> -2.
+    assert native_font_wrap_ascii_lines(
+        text, 8u32, adv, 50u32, mut out_ov, 0u32,
+    ) == -2i32
+
+    // Exact capacity succeeds.
+    let out_exact: [u32; 6] = [0xDEADu32; 6]
+    let rc = native_font_wrap_ascii_lines(
+        text, 8u32, adv, 50u32, mut out_exact, 2u32,
+    )
+    assert rc == 2i32
+    assert flay_t_check_line(out_exact, 0u64, 0u32, 5u32, 44u32)
+    assert flay_t_check_line(out_exact, 1u64, 6u32, 2u32, 20u32)
+}
+
+test "font_layout wrap OOB and invalid input rejection" {
+    let adv: [u16; 128] = [10u16; 128]
+    adv[0x20u64] = 4u16
+    let text: [u8] = "abc def"
+    let out: [u32; 6] = [0xDEADu32; 6]
+
+    // len exceeds the text slice.
+    assert native_font_wrap_ascii_lines(
+        text, 8u32, adv, 100u32, mut out, 2u32,
+    ) == -1i32
+    // Advance table shorter than 128 entries.
+    let short_adv: [u16; 127] = [10u16; 127]
+    assert native_font_wrap_ascii_lines(
+        text, 7u32, short_adv, 100u32, mut out, 2u32,
+    ) == -1i32
+    // max_width_px == 0.
+    assert native_font_wrap_ascii_lines(
+        text, 7u32, adv, 0u32, mut out, 2u32,
+    ) == -1i32
+    // out_lines3 shorter than max_lines * 3 (needs 6, has 5).
+    let short_out: [u32; 5] = [0xDEADu32; 5]
+    assert native_font_wrap_ascii_lines(
+        text, 7u32, adv, 100u32, mut short_out, 2u32,
+    ) == -1i32
+    // Huge max_lines is rejected without overflow.
+    assert native_font_wrap_ascii_lines(
+        text, 7u32, adv, 100u32, mut out, 0xFFFFFFFFu32,
+    ) == -1i32
+
+    // Outputs remain untouched after every rejected call.
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert out[i] == 0xDEADu32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 5u64 {
+        assert short_out[i] == 0xDEADu32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2. Glyph-quad batch generator
+// ----------------------------------------------------------------------------
+
+test "font_layout glyph quads layout and scaling" {
+    let metrics: [f32; 18] = [
+        1.0f32, 2.0f32, 8.0f32, 10.0f32, 9.0f32,
+        0.0f32, 0.25f32, 0.5f32, 0.75f32,
+        -0.5f32, 1.5f32, 6.0f32, 8.0f32, 7.0f32,
+        0.5f32, 0.25f32, 1.0f32, 0.75f32,
+    ]
+    let out: [f32; 16] = [-999.0f32; 16]
+    let rc = native_font_emit_glyph_quads_f32(
+        metrics, 2u32, 100.0f32, 50.0f32, 2.0f32, mut out,
+    )
+    assert rc == 2i32
+    assert out[0] == 102.0f32
+    assert out[1] == 46.0f32
+    assert out[2] == 118.0f32
+    assert out[3] == 66.0f32
+    assert out[4] == 0.0f32
+    assert out[5] == 0.25f32
+    assert out[6] == 0.5f32
+    assert out[7] == 0.75f32
+    assert out[8] == 117.0f32
+    assert out[9] == 47.0f32
+    assert out[10] == 129.0f32
+    assert out[11] == 63.0f32
+    assert out[12] == 0.5f32
+    assert out[13] == 0.25f32
+    assert out[14] == 1.0f32
+    assert out[15] == 0.75f32
+
+    // Zero glyphs is valid and writes nothing.
+    let empty_metrics: [f32; 0] = []
+    let empty_out: [f32; 0] = []
+    assert native_font_emit_glyph_quads_f32(
+        empty_metrics, 0u32, 0.0f32, 0.0f32, 1.0f32, mut empty_out,
+    ) == 0i32
+}
+
+test "font_layout glyph quads OOB and invalid input rejection" {
+    let metrics: [f32; 18] = [0.0f32; 18]
+    let out: [f32; 16] = [-999.0f32; 16]
+    let short_metrics: [f32; 17] = [0.0f32; 17]
+    let short_out: [f32; 15] = [-999.0f32; 15]
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+
+    // Metrics slice too short for 2 glyphs.
+    assert native_font_emit_glyph_quads_f32(
+        short_metrics, 2u32, 0.0f32, 0.0f32, 1.0f32, mut out,
+    ) == -1i32
+    // Output slice too short for 2 glyphs.
+    assert native_font_emit_glyph_quads_f32(
+        metrics, 2u32, 0.0f32, 0.0f32, 1.0f32, mut short_out,
+    ) == -1i32
+    // Invalid scale.
+    assert native_font_emit_glyph_quads_f32(
+        metrics, 2u32, 0.0f32, 0.0f32, 0.0f32, mut out,
+    ) == -1i32
+    assert native_font_emit_glyph_quads_f32(
+        metrics, 2u32, 0.0f32, 0.0f32, -1.0f32, mut out,
+    ) == -1i32
+    assert native_font_emit_glyph_quads_f32(
+        metrics, 2u32, 0.0f32, 0.0f32, nan, mut out,
+    ) == -1i32
+    assert native_font_emit_glyph_quads_f32(
+        metrics, 2u32, 0.0f32, 0.0f32, inf, mut out,
+    ) == -1i32
+    // Invalid pen origin.
+    assert native_font_emit_glyph_quads_f32(
+        metrics, 2u32, nan, 0.0f32, 1.0f32, mut out,
+    ) == -1i32
+    assert native_font_emit_glyph_quads_f32(
+        metrics, 2u32, 0.0f32, inf, 1.0f32, mut out,
+    ) == -1i32
+    // Validation still rejects bad scalars when glyph_count is 0.
+    let empty_metrics: [f32; 0] = []
+    let empty_out: [f32; 0] = []
+    assert native_font_emit_glyph_quads_f32(
+        empty_metrics, 0u32, 0.0f32, 0.0f32, 0.0f32, mut empty_out,
+    ) == -1i32
+
+    // Outputs remain untouched after every rejected call.
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert out[i] == -999.0f32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 15u64 {
+        assert short_out[i] == -999.0f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. RGBA f32 -> ABGR8 packing
+// ----------------------------------------------------------------------------
+
+test "font_layout pack ABGR8 clamping rounding and NaN safety" {
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let ninf = std.f32.from_bits(0xFF800000u32)
+    let rgba: [f32; 20] = [
+        1.0f32, 0.5f32, 0.25f32, 1.0f32,
+        2.0f32, -1.0f32, 1.5f32, -0.5f32,
+        nan, nan, nan, nan,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        inf, ninf, 0.5f32, 1.0f32,
+    ]
+    let out: [u32; 5] = [0xDEADBEEFu32; 5]
+    let rc = native_font_pack_rgba_f32_to_abgr8(rgba, 5u32, mut out)
+    assert rc == 5i32
+    assert out[0] == 0xFF4080FFu32
+    assert out[1] == 0x00FF00FFu32
+    assert out[2] == 0x00000000u32
+    assert out[3] == 0x00000000u32
+    assert out[4] == 0xFF8000FFu32
+}
+
+test "font_layout pack ABGR8 OOB rejection" {
+    let rgba: [f32; 8] = [0.0f32; 8]
+    let out: [u32; 2] = [0xDEADBEEFu32; 2]
+    let short_rgba: [f32; 7] = [0.0f32; 7]
+    let short_out: [u32; 1] = [0xDEADBEEFu32; 1]
+
+    assert native_font_pack_rgba_f32_to_abgr8(
+        short_rgba, 2u32, mut out,
+    ) == -1i32
+    assert native_font_pack_rgba_f32_to_abgr8(
+        rgba, 2u32, mut short_out,
+    ) == -1i32
+    assert native_font_pack_rgba_f32_to_abgr8(
+        rgba, 0xFFFFFFFFu32, mut out,
+    ) == -1i32
+    assert out[0] == 0xDEADBEEFu32 && out[1] == 0xDEADBEEFu32
+    assert short_out[0] == 0xDEADBEEFu32
+
+    // Count 0 is valid with empty slices.
+    let empty_rgba: [f32; 0] = []
+    let empty_out: [u32; 0] = []
+    assert native_font_pack_rgba_f32_to_abgr8(
+        empty_rgba, 0u32, mut empty_out,
+    ) == 0i32
+}
+
+// ----------------------------------------------------------------------------
+// 4. SDF smoothstep anti-aliasing
+// ----------------------------------------------------------------------------
+
+test "font_layout sdf smoothstep edges monotonic and midpoint" {
+    let sdf: [u8; 256] = [0u8; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        sdf[i] = i.to_u8()
+        i += 1u64
+    }
+
+    let alpha: [u8; 256] = [0xEEu8; 256]
+    let rc = native_font_sdf_smoothstep_u8(
+        sdf, mut alpha, 256u32, 0.0f32, 1.0f32,
+    )
+    assert rc == 256i32
+    assert alpha[0] == 0u8
+    assert alpha[128] == 128u8
+    assert alpha[255] == 255u8
+    i = 1u64
+    while i < 256u64 {
+        assert alpha[i] >= alpha[i - 1u64]
+        i += 1u64
+    }
+
+    // Shifted edge window: values at/below edge0 map to 0, values at/above
+    // edge1 map to 255, and the ramp remains monotonic.
+    let alpha2: [u8; 256] = [0xEEu8; 256]
+    assert native_font_sdf_smoothstep_u8(
+        sdf, mut alpha2, 256u32, 0.25f32, 0.75f32,
+    ) == 256i32
+    assert alpha2[0] == 0u8
+    assert alpha2[50] == 0u8
+    assert alpha2[192] == 255u8
+    assert alpha2[255] == 255u8
+    i = 1u64
+    while i < 256u64 {
+        assert alpha2[i] >= alpha2[i - 1u64]
+        i += 1u64
+    }
+
+    // count 0 writes nothing.
+    let out0: [u8; 2] = [0xEEu8; 2]
+    assert native_font_sdf_smoothstep_u8(
+        sdf, mut out0, 0u32, 0.0f32, 1.0f32,
+    ) == 0i32
+    assert out0[0] == 0xEEu8 && out0[1] == 0xEEu8
+}
+
+test "font_layout sdf smoothstep OOB and invalid edge rejection" {
+    let sdf: [u8; 4] = [0u8, 64u8, 128u8, 255u8]
+    let out: [u8; 4] = [0xEEu8; 4]
+    let short_sdf: [u8; 3] = [0u8; 3]
+    let short_out: [u8; 3] = [0xEEu8; 3]
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+
+    assert native_font_sdf_smoothstep_u8(
+        short_sdf, mut out, 4u32, 0.0f32, 1.0f32,
+    ) == -1i32
+    assert native_font_sdf_smoothstep_u8(
+        sdf, mut short_out, 4u32, 0.0f32, 1.0f32,
+    ) == -1i32
+    assert native_font_sdf_smoothstep_u8(
+        sdf, mut out, 4u32, -0.1f32, 1.0f32,
+    ) == -1i32
+    assert native_font_sdf_smoothstep_u8(
+        sdf, mut out, 4u32, 0.0f32, 1.1f32,
+    ) == -1i32
+    assert native_font_sdf_smoothstep_u8(
+        sdf, mut out, 4u32, 0.5f32, 0.5f32,
+    ) == -1i32
+    assert native_font_sdf_smoothstep_u8(
+        sdf, mut out, 4u32, 0.75f32, 0.25f32,
+    ) == -1i32
+    assert native_font_sdf_smoothstep_u8(
+        sdf, mut out, 4u32, nan, 1.0f32,
+    ) == -1i32
+    assert native_font_sdf_smoothstep_u8(
+        sdf, mut out, 4u32, 0.0f32, nan,
+    ) == -1i32
+    assert native_font_sdf_smoothstep_u8(
+        sdf, mut out, 4u32, 0.0f32, inf,
+    ) == -1i32
+
+    // Outputs remain untouched after every rejected call.
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert out[i] == 0xEEu8
+        i += 1u64
+    }
+    i = 0u64
+    while i < 3u64 {
+        assert short_out[i] == 0xEEu8
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn flay_t_zero_alloc_wrap(
+    text: [u8],
+    len: u32,
+    ascii_adv_px: [u16],
+    max_width_px: u32,
+    mut out_lines3: [u32],
+    max_lines: u32,
+) -> i32 {
+    native_font_wrap_ascii_lines(
+        text, len, ascii_adv_px, max_width_px, mut out_lines3, max_lines,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn flay_t_zero_alloc_quads(
+    glyph_metrics9: [f32],
+    glyph_count: u32,
+    start_x: f32,
+    baseline_y: f32,
+    scale: f32,
+    mut out_quads8: [f32],
+) -> i32 {
+    native_font_emit_glyph_quads_f32(
+        glyph_metrics9, glyph_count, start_x, baseline_y, scale, mut out_quads8,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn flay_t_zero_alloc_pack(
+    rgba_f32: [f32],
+    count: u32,
+    mut out_abgr8: [u32],
+) -> i32 {
+    native_font_pack_rgba_f32_to_abgr8(rgba_f32, count, mut out_abgr8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn flay_t_zero_alloc_sdf(
+    sdf_in: [u8],
+    mut alpha_out: [u8],
+    count: u32,
+    edge0: f32,
+    edge1: f32,
+) -> i32 {
+    native_font_sdf_smoothstep_u8(sdf_in, mut alpha_out, count, edge0, edge1)
+}
+
+test "font_layout kernels run under @budget(max_heap_allocs: 0)" {
+    let adv: [u16; 128] = [10u16; 128]
+    adv[0x20u64] = 4u16
+    let text: [u8] = "aa bb cc"
+    let lines: [u32; 6] = [0u32; 6]
+    assert flay_t_zero_alloc_wrap(
+        text, 8u32, adv, 50u32, mut lines, 2u32,
+    ) == 2i32
+    assert flay_t_check_line(lines, 0u64, 0u32, 5u32, 44u32)
+    assert flay_t_check_line(lines, 1u64, 6u32, 2u32, 20u32)
+
+    let metrics: [f32; 9] = [
+        1.0f32, 2.0f32, 8.0f32, 10.0f32, 9.0f32,
+        0.0f32, 0.0f32, 1.0f32, 1.0f32,
+    ]
+    let quads: [f32; 8] = [0.0f32; 8]
+    assert flay_t_zero_alloc_quads(
+        metrics, 1u32, 10.0f32, 20.0f32, 1.0f32, mut quads,
+    ) == 1i32
+    assert quads[0] == 11.0f32 && quads[1] == 18.0f32
+    assert quads[2] == 19.0f32 && quads[3] == 28.0f32
+
+    let rgba: [f32; 4] = [0.25f32, 0.5f32, 0.75f32, 1.0f32]
+    let packed: [u32; 1] = [0u32; 1]
+    assert flay_t_zero_alloc_pack(rgba, 1u32, mut packed) == 1i32
+    assert packed[0] == 0xFFBF8040u32
+
+    let sdf: [u8; 3] = [0u8, 128u8, 255u8]
+    let alpha: [u8; 3] = [0xEEu8; 3]
+    assert flay_t_zero_alloc_sdf(
+        sdf, mut alpha, 3u32, 0.0f32, 1.0f32,
+    ) == 3i32
+    assert alpha[0] == 0u8
+    assert alpha[1] == 128u8
+    assert alpha[2] == 255u8
+}

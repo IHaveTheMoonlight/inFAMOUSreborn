@@ -1,0 +1,419 @@
+// Kernel: PS3 cellFont portable word-wrap, glyph-quad batch, ABGR8 pack & SDF AA.
+// Reference: blood/ps3_hle_font/cell_font.blood
+// Test: blood/ps3_hle_font/font_layout_fast_tests.blood
+namespace ps3_hle_font
+
+// ============================================================================
+// Portable PS3 cellFont text layout kernels
+//
+// Hardware-agnostic, zero-allocation kernels implemented with portable scalar
+// `std.f32`, `std.u32` and `std.u64` operations.  No architecture- or vendor-
+// specific APIs are used.  Every kernel validates all slice bounds and scalar
+// preconditions upfront, returns -1 without modifying outputs on invalid
+// input, and runs with `@budget(max_heap_allocs: 0)` / `@overflow(wrap)`.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Internal helpers (prefixed flay_ to stay unique within namespace).
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn flay_adv_px(ascii_adv_px: [u16], b: u8) -> u64 {
+    if b < 128u8 {
+        ascii_adv_px[b.to_u64()].to_u64()
+    } else {
+        ascii_adv_px[63u64].to_u64()
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn flay_emit_line(
+    mut out_lines3: [u32],
+    max_lines: u64,
+    line_index: u64,
+    start: u64,
+    byte_len: u64,
+    width_px: u64,
+) -> bool {
+    if line_index >= max_lines {
+        return false
+    }
+    let base = line_index * 3u64
+    out_lines3[base] = start.to_u32()
+    out_lines3[base + 1u64] = byte_len.to_u32()
+    out_lines3[base + 2u64] = width_px.to_u32()
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn flay_pack_unit_channel(v: f32) -> u32 {
+    if std.f32.is_nan(v) {
+        return 0u32
+    }
+    let clamped = std.f32.clamp(v, 0.0f32, 1.0f32)
+    std.f32.to_u32_sat(std.f32.round(clamped * 255.0f32))
+}
+
+// ----------------------------------------------------------------------------
+// 1. Greedy ASCII word-wrap into [start_idx, byte_len, width_px] line records.
+//
+// `text[0..len]` is wrapped on ASCII space (0x20) and explicit newline
+// (0x0A).  Words are separated by spaces; spaces between words on the same
+// line are counted in the line width and included in its byte range, while
+// the separator at a soft wrap is excluded from both lines.  A single word
+// wider than `max_width_px` is force-split at character boundaries (always
+// advancing at least one character per line, even if one glyph advance alone
+// exceeds the limit).  Explicit newlines terminate the current line (the
+// newline byte itself is excluded); an empty line is emitted for consecutive
+// newlines, and a trailing newline does not add an extra empty line.  Bytes
+// >= 128 use `ascii_adv_px[63]` ('?').
+//
+// Returns the number of lines emitted, -2 when more than `max_lines` lines
+// are required, or -1 on invalid/OOB input (outputs are untouched on -1).
+// Empty input returns 0 lines.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_font_wrap_ascii_lines(
+    text: [u8],
+    len: u32,
+    ascii_adv_px: [u16],
+    max_width_px: u32,
+    mut out_lines3: [u32],
+    max_lines: u32,
+) -> i32 {
+    let n = len.to_u64()
+    if n > text.len() {
+        return -1i32
+    }
+    if ascii_adv_px.len() < 128u64 {
+        return -1i32
+    }
+    if max_width_px < 1u32 {
+        return -1i32
+    }
+    if max_lines > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let max_lines64 = max_lines.to_u64()
+    if out_lines3.len() < max_lines64 * 3u64 {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let max_w = max_width_px.to_u64()
+    let space_adv = ascii_adv_px[32u64].to_u64()
+    let line_count: u64 = 0u64
+    let line_start: u64 = 0u64
+    let line_end: u64 = 0u64
+    let line_w: u64 = 0u64
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let b = text[pos]
+        if b == 0x0Au8 {
+            if !flay_emit_line(
+                mut out_lines3, max_lines64, line_count,
+                line_start, line_end - line_start, line_w,
+            ) {
+                return -2i32
+            }
+            line_count += 1u64
+            pos += 1u64
+            line_start = pos
+            line_end = pos
+            line_w = 0u64
+            continue
+        }
+
+        let sep_start = pos
+        let sep_w: u64 = 0u64
+        while pos < n && text[pos] == 0x20u8 {
+            sep_w += space_adv
+            pos += 1u64
+        }
+        let sep_end = pos
+
+        // Trailing spaces before a newline are dropped; at end of text they
+        // are kept when they fit in the line (or as a standalone line).
+        if pos >= n || text[pos] == 0x0Au8 {
+            if pos >= n {
+                if line_end > line_start {
+                    if line_w + sep_w <= max_w {
+                        line_end = sep_end
+                        line_w += sep_w
+                    }
+                } else if sep_end > sep_start && sep_w <= max_w {
+                    line_start = sep_start
+                    line_end = sep_end
+                    line_w = sep_w
+                }
+            }
+            continue
+        }
+
+        let word_start = pos
+        let word_w: u64 = 0u64
+        while pos < n && text[pos] != 0x20u8 && text[pos] != 0x0Au8 {
+            word_w += flay_adv_px(ascii_adv_px, text[pos])
+            pos += 1u64
+        }
+        let word_end = pos
+
+        let has_line = line_end > line_start
+        let fits_with_sep = line_w + sep_w + word_w <= max_w
+
+        if has_line && fits_with_sep {
+            line_end = word_end
+            line_w += sep_w + word_w
+            continue
+        }
+
+        if has_line {
+            // Soft wrap before the word: emit the line without trailing spaces.
+            if !flay_emit_line(
+                mut out_lines3, max_lines64, line_count,
+                line_start, line_end - line_start, line_w,
+            ) {
+                return -2i32
+            }
+            line_count += 1u64
+            line_start = word_start
+            line_end = word_start
+            line_w = 0u64
+        } else if sep_w > 0u64 && fits_with_sep {
+            // Leading spaces at the start of a paragraph fit with the word.
+            line_start = sep_start
+            line_end = word_end
+            line_w = sep_w + word_w
+            continue
+        } else {
+            // Drop leading spaces when the word does not fit with them.
+            line_start = word_start
+            line_end = word_start
+            line_w = 0u64
+        }
+
+        // Place the word on an empty line; force-split if it exceeds max_w.
+        if word_w <= max_w {
+            line_end = word_end
+            line_w = word_w
+            continue
+        }
+
+        let chunk_start = word_start
+        let chunk_w: u64 = 0u64
+        let k = word_start
+        while k < word_end {
+            let cw = flay_adv_px(ascii_adv_px, text[k])
+            if chunk_w > 0u64 && chunk_w + cw > max_w {
+                if !flay_emit_line(
+                    mut out_lines3, max_lines64, line_count,
+                    line_start, k - line_start, chunk_w,
+                ) {
+                    return -2i32
+                }
+                line_count += 1u64
+                line_start = k
+                line_end = k
+                line_w = 0u64
+                chunk_start = k
+                chunk_w = 0u64
+            }
+            chunk_w += cw
+            k += 1u64
+        }
+        line_start = chunk_start
+        line_end = word_end
+        line_w = chunk_w
+    }
+
+    if line_end > line_start {
+        if !flay_emit_line(
+            mut out_lines3, max_lines64, line_count,
+            line_start, line_end - line_start, line_w,
+        ) {
+            return -2i32
+        }
+        line_count += 1u64
+    }
+
+    line_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. Glyph-quad batch generator from 9-float glyph metrics.
+//
+// `glyph_metrics9` holds `glyph_count` records of 9 floats:
+//   [bearing_x, bearing_y, width, height, advance_x, u0, v0, u1, v1]
+// For each glyph the pen starts at `start_x` and advances by
+// `advance_x * scale`; the emitted quad is
+//   x0 = pen_x + bearing_x * scale
+//   y0 = baseline_y - bearing_y * scale
+//   x1 = x0 + width * scale
+//   y1 = y0 + height * scale
+// and `out_quads8` receives `[x0, y0, x1, y1, u0, v0, u1, v1]` per glyph.
+//
+// Validates slice bounds, finite `start_x`/`baseline_y`, and finite
+// `scale > 0.0` before writing.  Returns `glyph_count`, or -1 on invalid/OOB
+// input (outputs untouched on -1).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_font_emit_glyph_quads_f32(
+    glyph_metrics9: [f32],
+    glyph_count: u32,
+    start_x: f32,
+    baseline_y: f32,
+    scale: f32,
+    mut out_quads8: [f32],
+) -> i32 {
+    if glyph_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(start_x) || !std.f32.is_finite(baseline_y) {
+        return -1i32
+    }
+    if !std.f32.is_finite(scale) || scale <= 0.0f32 {
+        return -1i32
+    }
+    let count = glyph_count.to_u64()
+    if glyph_metrics9.len() < count * 9u64 {
+        return -1i32
+    }
+    if out_quads8.len() < count * 8u64 {
+        return -1i32
+    }
+
+    let pen_x = start_x
+    let i: u64 = 0u64
+    while i < count {
+        let mb = i * 9u64
+        let bearing_x = glyph_metrics9[mb]
+        let bearing_y = glyph_metrics9[mb + 1u64]
+        let width = glyph_metrics9[mb + 2u64]
+        let height = glyph_metrics9[mb + 3u64]
+        let advance_x = glyph_metrics9[mb + 4u64]
+        let u0 = glyph_metrics9[mb + 5u64]
+        let v0 = glyph_metrics9[mb + 6u64]
+        let u1 = glyph_metrics9[mb + 7u64]
+        let v1 = glyph_metrics9[mb + 8u64]
+
+        let x0 = pen_x + bearing_x * scale
+        let y0 = baseline_y - bearing_y * scale
+        let x1 = x0 + width * scale
+        let y1 = y0 + height * scale
+
+        let ob = i * 8u64
+        out_quads8[ob] = x0
+        out_quads8[ob + 1u64] = y0
+        out_quads8[ob + 2u64] = x1
+        out_quads8[ob + 3u64] = y1
+        out_quads8[ob + 4u64] = u0
+        out_quads8[ob + 5u64] = v0
+        out_quads8[ob + 6u64] = u1
+        out_quads8[ob + 7u64] = v1
+
+        pen_x += advance_x * scale
+        i += 1u64
+    }
+    glyph_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. RGBA f32 -> ABGR8 packed u32 batch converter.
+//
+// Each input pixel is `[r, g, b, a]` in [0, 1].  NaN channels map to 0;
+// other values are clamped to [0, 1], rounded with round-to-nearest, and
+// packed as `(a << 24) | (b << 16) | (g << 8) | r`.
+//
+// Validates slice bounds before writing.  Returns `count`, or -1 on OOB
+// input (outputs untouched on -1).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_font_pack_rgba_f32_to_abgr8(
+    rgba_f32: [f32],
+    count: u32,
+    mut out_abgr8: [u32],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if rgba_f32.len() < n * 4u64 {
+        return -1i32
+    }
+    if out_abgr8.len() < n {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 4u64
+        let r = flay_pack_unit_channel(rgba_f32[base])
+        let g = flay_pack_unit_channel(rgba_f32[base + 1u64])
+        let b = flay_pack_unit_channel(rgba_f32[base + 2u64])
+        let a = flay_pack_unit_channel(rgba_f32[base + 3u64])
+        out_abgr8[i] = (a << 24u32) | (b << 16u32) | (g << 8u32) | r
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 4. SDF byte coverage -> smoothstep anti-aliased alpha.
+//
+// Interprets each `sdf_in[i]` byte as d = sdf_in[i] / 255.0 in [0, 1] and
+// evaluates the Hermite smoothstep
+//   t = clamp((d - edge0) / (edge1 - edge0), 0, 1)
+//   a = t * t * (3 - 2 * t)
+//   alpha_out[i] = round(a * 255.0)
+// Valid edges satisfy 0 <= edge0 < edge1 <= 1 and are finite.
+//
+// Validates edges and slice bounds before writing.  Returns `count`, or -1
+// on invalid/OOB input (outputs untouched on -1).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_font_sdf_smoothstep_u8(
+    sdf_in: [u8],
+    mut alpha_out: [u8],
+    count: u32,
+    edge0: f32,
+    edge1: f32,
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(edge0) || !std.f32.is_finite(edge1) {
+        return -1i32
+    }
+    if edge0 < 0.0f32 || edge1 > 1.0f32 || edge0 >= edge1 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if sdf_in.len() < n || alpha_out.len() < n {
+        return -1i32
+    }
+
+    let inv_range = edge1 - edge0
+    let i: u64 = 0u64
+    while i < n {
+        let d = sdf_in[i].to_f32() / 255.0f32
+        let t = std.f32.clamp((d - edge0) / inv_range, 0.0f32, 1.0f32)
+        let a = t * t * (3.0f32 - 2.0f32 * t)
+        alpha_out[i] = std.f32.to_u32_sat(std.f32.round(a * 255.0f32)).to_u8()
+        i += 1u64
+    }
+    count.to_i32()
+}

@@ -427,29 +427,56 @@ static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
 /* ---------------------------------------------------------------------------
  * Local store access helpers
  * -----------------------------------------------------------------------*/
-static inline uint8_t* spu_ls_ptr(spu_context* ctx, uint32_t lsa)
+#if defined(_MSC_VER)
+#include <stdlib.h>
+#define SPU_BSWAP32(x) _byteswap_ulong(x)
+#define SPU_LS_FAST 1
+#elif defined(__GNUC__) || defined(__clang__)
+#define SPU_BSWAP32(x) __builtin_bswap32(x)
+#define SPU_LS_FAST 1
+#endif
+
+/* v30b: whole-quadword BE<->host swizzle as one pshufb when SSSE3 is on (the
+ * lifted SPU TUs and the runtime build with -msse4.1 or better). */
+#if defined(__SSSE3__) || defined(__SSE4_1__) || defined(__AVX__) || defined(__AVX2__)
+#include <tmmintrin.h>
+#define SPU_LS_SIMD 1
+#else
+#define SPU_LS_SIMD 0
+#endif
+
+/* Always-inline raw LS word/quadword access. Diagnostics live out of line in
+ * the *_diag helpers below; keeping these primitives call-free is what lets a
+ * lifted function's hot path stay in registers instead of spilling around a
+ * probe call in every load/store. */
+#if SPU_LS_FAST
+static inline __attribute__((always_inline)) uint32_t spu__ls_rd32(const uint8_t* p)
 {
-    return &ctx->ls[lsa & SPU_LS_MASK];
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return SPU_BSWAP32(v);
 }
 
-static inline uint32_t spu_ls_read32(const spu_context* ctx, uint32_t lsa)
+static inline __attribute__((always_inline)) void spu__ls_wr32(uint8_t* p, uint32_t v)
 {
-    lsa &= SPU_LS_MASK;
-    const uint8_t* p = &ctx->ls[lsa];
-    /* SPU local store is big-endian */
+    v = SPU_BSWAP32(v);
+    memcpy(p, &v, 4);
+}
+#else
+static inline __attribute__((always_inline)) uint32_t spu__ls_rd32(const uint8_t* p)
+{
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
 }
 
-static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+static inline __attribute__((always_inline)) void spu__ls_wr32(uint8_t* p, uint32_t v)
 {
-    lsa &= SPU_LS_MASK;
-    uint8_t* p = &ctx->ls[lsa];
-    p[0] = (uint8_t)(val >> 24);
-    p[1] = (uint8_t)(val >> 16);
-    p[2] = (uint8_t)(val >> 8);
-    p[3] = (uint8_t)(val);
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
 }
+#endif
 
 /* Local-store quadword access.
  *
@@ -466,23 +493,72 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
  * runs through here). On x86 the whole BE<->LE quadword swizzle is one
  * SSSE3 byte-shuffle instead of 16 scalar byte ops -- measured against the
  * scalar path with the same per-lane _u32 semantics. */
-#if defined(_MSC_VER)
-#include <stdlib.h>
-#define SPU_BSWAP32(x) _byteswap_ulong(x)
-#define SPU_LS_FAST 1
-#elif defined(__GNUC__) || defined(__clang__)
-#define SPU_BSWAP32(x) __builtin_bswap32(x)
-#define SPU_LS_FAST 1
-#endif
-
-/* v30b: whole-quadword BE<->host swizzle as one pshufb when SSSE3 is on (the
- * lifted SPU TUs and the runtime build with -msse4.1 or better). */
-#if defined(__SSSE3__) || defined(__SSE4_1__) || defined(__AVX__)
-#include <tmmintrin.h>
-#define SPU_LS_SIMD 1
+static inline __attribute__((always_inline)) u128 spu__ls_ld128(const uint8_t* p)
+{
+#if SPU_LS_SIMD
+    __m128i x = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)p),
+                                 _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12));
+    u128 v;
+    memcpy(&v, &x, 16);
+    return v;
+#elif SPU_LS_FAST
+    u128 v;
+    v._u32[0] = spu__ls_rd32(p);
+    v._u32[1] = spu__ls_rd32(p + 4);
+    v._u32[2] = spu__ls_rd32(p + 8);
+    v._u32[3] = spu__ls_rd32(p + 12);
+    return v;
 #else
-#define SPU_LS_SIMD 0
+    u128 v;
+    for (int i = 0; i < 4; i++) {
+        v._u32[i] = ((uint32_t)p[i*4]     << 24) |
+                    ((uint32_t)p[i*4 + 1] << 16) |
+                    ((uint32_t)p[i*4 + 2] <<  8) |
+                    (uint32_t)p[i*4 + 3];
+    }
+    return v;
 #endif
+}
+
+static inline __attribute__((always_inline)) void spu__ls_st128(uint8_t* p, u128 val)
+{
+#if SPU_LS_SIMD
+    __m128i x;
+    memcpy(&x, &val, 16);
+    _mm_storeu_si128((__m128i*)p, _mm_shuffle_epi8(x,
+                     _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12)));
+#elif SPU_LS_FAST
+    spu__ls_wr32(p,      val._u32[0]);
+    spu__ls_wr32(p + 4,  val._u32[1]);
+    spu__ls_wr32(p + 8,  val._u32[2]);
+    spu__ls_wr32(p + 12, val._u32[3]);
+#else
+    for (int i = 0; i < 4; i++) {
+        uint32_t w = val._u32[i];
+        p[i*4]     = (uint8_t)(w >> 24);
+        p[i*4 + 1] = (uint8_t)(w >> 16);
+        p[i*4 + 2] = (uint8_t)(w >>  8);
+        p[i*4 + 3] = (uint8_t)w;
+    }
+#endif
+}
+
+static inline __attribute__((always_inline)) uint8_t* spu_ls_ptr(spu_context* ctx, uint32_t lsa)
+{
+    return &ctx->ls[lsa & SPU_LS_MASK];
+}
+
+static inline __attribute__((always_inline)) uint32_t spu_ls_read32(const spu_context* ctx, uint32_t lsa)
+{
+    lsa &= SPU_LS_MASK;
+    return spu__ls_rd32(&ctx->ls[lsa]);
+}
+
+static inline __attribute__((always_inline)) void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+{
+    lsa &= SPU_LS_MASK;
+    spu__ls_wr32(&ctx->ls[lsa], val);
+}
 
 /* Debug probes of spu_ls_read128, out of line: inlined they kept every LS
  * load a real call (~10% of GH3's FMOD mixer task). g_spu_ls_probe is -1
@@ -501,6 +577,12 @@ SPU_GATE int g_spu_ls_probe   = -1;  /* spu_ls_read_probe (SPU_LS_LOWREAD)      
 SPU_GATE int g_spu_smc_watch  = -1;  /* spu_ls_write_probe_smc (SPU_SMC_WATCH)  */
 SPU_GATE int g_wws_code_probe = 0;   /* WWS code-buffer resolution, capped      */
 SPU_GATE int g_wws_read_probe = 0;
+/* One-load fast gates derived from the probe globals above once the lazy
+ * environment init has run (1 = probes not yet initialised, so the first
+ * access falls through to the cold path). Reads only inspect probe/watch,
+ * writes only watch/SMC. */
+SPU_GATE int g_spu_ls_rd_diag = 1;
+SPU_GATE int g_spu_ls_wr_diag = 1;
 static __attribute__((noinline, cold)) void spu_ls_read_probe(const spu_context* ctx, uint32_t lsa)
 {
     if (g_spu_ls_probe < 0) g_spu_ls_probe = getenv("SPU_LS_LOWREAD") ? 1 : 0;
@@ -539,36 +621,32 @@ static __attribute__((noinline, cold)) void spu_ls_read_probe(const spu_context*
     }
 }
 
-static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
+/* Slow path for an LS quadword read. All diagnostic probes live here, out of
+ * line, so the inline fast path below has no calls (and no register spills or
+ * caller-save stack frame in lifted functions) when probes are disabled.
+ * Preserves the original order: low-read probe takes the raw lsa, watch probe
+ * takes the 16-byte-aligned lsa and reads the line. */
+static __attribute__((noinline, cold)) u128 spu_ls_read128_diag(const spu_context* ctx, uint32_t lsa)
 {
-    u128 v;
     /* v30b: the image-2/policy WWS probe (LBP) is now behind SPU_LS_LOWREAD too --
      * it put two extra loads + a compare on every LS read of every job. */
     if (__builtin_expect(g_spu_ls_probe != 0, 0))
         spu_ls_read_probe(ctx, lsa);
     lsa &= SPU_LS_MASK & ~0xFu;
     const uint8_t* p = &ctx->ls[lsa];
-    spu_ls_watch_hit2(lsa, 0, p, (uint32_t)ctx->pc & SPU_LS_MASK,
-                      ctx->gpr[0]._u32[0] & SPU_LS_MASK);
-#if SPU_LS_SIMD
-    {   __m128i x = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)p),
-                                     _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12));
-        memcpy(&v, &x, 16); }
-#elif SPU_LS_FAST
-    uint32_t w0, w1, w2, w3;
-    memcpy(&w0, p,      4); memcpy(&w1, p + 4,  4);
-    memcpy(&w2, p + 8,  4); memcpy(&w3, p + 12, 4);
-    v._u32[0] = SPU_BSWAP32(w0); v._u32[1] = SPU_BSWAP32(w1);
-    v._u32[2] = SPU_BSWAP32(w2); v._u32[3] = SPU_BSWAP32(w3);
-#else
-    for (int i = 0; i < 4; i++) {
-        v._u32[i] = ((uint32_t)p[i*4]     << 24) |
-                    ((uint32_t)p[i*4 + 1] << 16) |
-                    ((uint32_t)p[i*4 + 2] <<  8) |
-                    (uint32_t)p[i*4 + 3];
-    }
-#endif
-    return v;
+    if (__builtin_expect(g_spu_ls_watch_n != 0, 0))
+        spu_ls_watch_hit2(lsa, 0, p, (uint32_t)ctx->pc & SPU_LS_MASK,
+                          ctx->gpr[0]._u32[0] & SPU_LS_MASK);
+    g_spu_ls_rd_diag = ((g_spu_ls_probe | g_spu_ls_watch_n) != 0);
+    return spu__ls_ld128(p);
+}
+
+static inline __attribute__((always_inline)) u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
+{
+    if (__builtin_expect(g_spu_ls_rd_diag != 0, 0))
+        return spu_ls_read128_diag(ctx, lsa);
+    lsa &= SPU_LS_MASK & ~0xFu;
+    return spu__ls_ld128(&ctx->ls[lsa]);
 }
 
 static __attribute__((noinline, cold)) void spu_ls_write_probe_pre(spu_context* ctx, uint32_t lsa, u128 val)
@@ -624,9 +702,10 @@ static __attribute__((noinline, cold)) void spu_ls_write_probe_smc(spu_context* 
       } }
 }
 
-static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
+/* Slow path for an LS quadword write. Preserves the original probe order:
+ * code-buffer probe before the store, watch probe after it, SMC watch last. */
+static __attribute__((noinline, cold)) void spu_ls_write128_diag(spu_context* ctx, uint32_t lsa, u128 val)
 {
-    lsa &= SPU_LS_MASK & ~0xFu;
     uint8_t* p = &ctx->ls[lsa];
     /* WWS code-buffer probe: LBP's ChangeLoadToRunJob dispatches to LS[0x1320]
      * (= lsaJobCodeBuffer in LBP's layout) + entryOffset. When TecRunJob writes
@@ -636,28 +715,25 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
      * command (commandNum==5) names the code buffer set. */
     if (lsa == 0x1320 && ctx->image_id == 2 && ctx->policy_mode)
         spu_ls_write_probe_pre(ctx, lsa, val);
-#if SPU_LS_SIMD
-    {   __m128i x; memcpy(&x, &val, 16);
-        _mm_storeu_si128((__m128i*)p, _mm_shuffle_epi8(x,
-                         _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12))); }
-#elif SPU_LS_FAST
-    uint32_t w0 = SPU_BSWAP32(val._u32[0]), w1 = SPU_BSWAP32(val._u32[1]);
-    uint32_t w2 = SPU_BSWAP32(val._u32[2]), w3 = SPU_BSWAP32(val._u32[3]);
-    memcpy(p,      &w0, 4); memcpy(p + 4,  &w1, 4);
-    memcpy(p + 8,  &w2, 4); memcpy(p + 12, &w3, 4);
-#else
-    for (int i = 0; i < 4; i++) {
-        uint32_t w = val._u32[i];
-        p[i*4]     = (uint8_t)(w >> 24);
-        p[i*4 + 1] = (uint8_t)(w >> 16);
-        p[i*4 + 2] = (uint8_t)(w >>  8);
-        p[i*4 + 3] = (uint8_t)w;
-    }
-#endif
-    spu_ls_watch_hit2(lsa, 1, p, (uint32_t)ctx->pc & SPU_LS_MASK,
-                      ctx->gpr[0]._u32[0] & SPU_LS_MASK);
+    spu__ls_st128(p, val);
+    if (__builtin_expect(g_spu_ls_watch_n != 0, 0))
+        spu_ls_watch_hit2(lsa, 1, p, (uint32_t)ctx->pc & SPU_LS_MASK,
+                          ctx->gpr[0]._u32[0] & SPU_LS_MASK);
     if (__builtin_expect(g_spu_smc_watch != 0, 0))
         spu_ls_write_probe_smc(ctx, lsa, p);
+    g_spu_ls_wr_diag = ((g_spu_ls_watch_n | g_spu_smc_watch) != 0);
+}
+
+static inline __attribute__((always_inline)) void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
+{
+    lsa &= SPU_LS_MASK & ~0xFu;
+    uint8_t* p = &ctx->ls[lsa];
+    const int diag = g_spu_ls_wr_diag | (lsa == 0x1320);
+    if (__builtin_expect(diag != 0, 0)) {
+        spu_ls_write128_diag(ctx, lsa, val);
+        return;
+    }
+    spu__ls_st128(p, val);
 }
 
 /* ---------------------------------------------------------------------------
@@ -689,12 +765,21 @@ static inline uint64_t spu_preferred_u64(const u128* reg)
 }
 
 /* Create a register with a value splatted to the preferred word slot */
-static inline u128 spu_make_preferred_u32(uint32_t val)
+static inline __attribute__((always_inline)) u128 spu_make_preferred_u32(uint32_t val)
 {
+#if SPU_LS_SIMD
+    __m128i x = _mm_cvtsi32_si128((int)val);
     u128 r;
-    memset(&r, 0, sizeof(r));
-    r._u32[0] = val;
+    memcpy(&r, &x, sizeof(r));
     return r;
+#else
+    u128 r;
+    r._u32[0] = val;
+    r._u32[1] = 0;
+    r._u32[2] = 0;
+    r._u32[3] = 0;
+    return r;
+#endif
 }
 
 /* ---------------------------------------------------------------------------
@@ -990,36 +1075,41 @@ static inline __attribute__((always_inline)) void spu_drain_call_inl(spu_context
  * 0x171100), so they are exact rather than guessed. */
 static inline void spu_pchist_tick(const spu_context* ctx)
 {
+    /* Single test per hop when disabled: en stays 0 after the first call, and
+     * only the cold initialiser (-1) or the enabled path (1) enters. */
     static int en = -1;
-    if (en < 0) en = getenv("SPU_PCHIST") ? 1 : 0;
-    if (!en) return;
-    static unsigned long long b[8][8], n;
-    const unsigned sp = (unsigned)(ctx->spu_id & 7u);
-    const uint32_t pc = (uint32_t)ctx->pc & SPU_LS_MASK;
-    const int k = pc < 0x00188u ? 0
-                : pc < 0x00350u ? 1     /* BlockClear */
-                : pc < 0x00758u ? 2     /* Host2Local_Body */
-                : pc < 0x00928u ? 3     /* Host2Local */
-                : pc < 0x010F8u ? 4     /* Local2Local */
-                : pc < 0x051E8u ? 5     /* main */
-                : pc < 0x08700u ? 6     /* DrawRect */
-                : pc < 0x1493Cu ? 7     /* DrawEdge */
-                : 0;
-    b[sp][k]++;
-    if ((++n % 4000000ull) == 0) {
-        static const char* nm[8] = { "other", "BlockClear", "H2L_Body",
-            "Host2Local", "Local2Local", "main", "DrawRect", "DrawEdge" };
-        fprintf(stderr, "[pchist] %llu hops\n", n);
-        for (unsigned q = 0; q < 8; q++) {
-            int any = 0;
-            for (int j = 0; j < 8; j++) if (b[q][j]) any = 1;
-            if (!any) continue;
-            fprintf(stderr, "   spu%u", q);
-            for (int j = 0; j < 8; j++)
-                if (b[q][j]) fprintf(stderr, " %s=%llu", nm[j], b[q][j]);
-            fprintf(stderr, "\n");
+    if (__builtin_expect(en != 0, 0)) {
+        if (en < 0) en = getenv("SPU_PCHIST") ? 1 : 0;
+        if (en > 0) {
+            static unsigned long long b[8][8], n;
+            const unsigned sp = (unsigned)(ctx->spu_id & 7u);
+            const uint32_t pc = (uint32_t)ctx->pc & SPU_LS_MASK;
+            const int k = pc < 0x00188u ? 0
+                        : pc < 0x00350u ? 1     /* BlockClear */
+                        : pc < 0x00758u ? 2     /* Host2Local_Body */
+                        : pc < 0x00928u ? 3     /* Host2Local */
+                        : pc < 0x010F8u ? 4     /* Local2Local */
+                        : pc < 0x051E8u ? 5     /* main */
+                        : pc < 0x08700u ? 6     /* DrawRect */
+                        : pc < 0x1493Cu ? 7     /* DrawEdge */
+                        : 0;
+            b[sp][k]++;
+            if ((++n % 4000000ull) == 0) {
+                static const char* nm[8] = { "other", "BlockClear", "H2L_Body",
+                    "Host2Local", "Local2Local", "main", "DrawRect", "DrawEdge" };
+                fprintf(stderr, "[pchist] %llu hops\n", n);
+                for (unsigned q = 0; q < 8; q++) {
+                    int any = 0;
+                    for (int j = 0; j < 8; j++) if (b[q][j]) any = 1;
+                    if (!any) continue;
+                    fprintf(stderr, "   spu%u", q);
+                    for (int j = 0; j < 8; j++)
+                        if (b[q][j]) fprintf(stderr, " %s=%llu", nm[j], b[q][j]);
+                    fprintf(stderr, "\n");
+                }
+                fflush(stderr);
+            }
         }
-        fflush(stderr);
     }
 }
 
@@ -1035,7 +1125,7 @@ static inline void spu_pchist_tick(const spu_context* ctx)
              * matching brsl/bisl never pops and a poll loop nests a frame \
              * per iteration until the host stack dies. Off by default --  \
              * this changes core dispatch for every title. */              \
-            if (spu_tailret_on() && (ctx)->host_depth > 0 &&               \
+            if ((ctx)->host_depth > 0 && spu_tailret_on() &&               \
                 (((uint32_t)(ctx)->pc & SPU_LS_MASK) ==                    \
                  ((ctx)->gpr[0]._u32[0] & SPU_LS_MASK))) {                 \
                 g_spu_trampoline_fn = 0;                                   \

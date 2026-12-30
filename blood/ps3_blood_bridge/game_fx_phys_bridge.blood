@@ -1,0 +1,560 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable game FX and
+// physics kernels in infamous_game: cloth/Verlet simulation, particle SoA
+// simulation/billboards/color fade, lightning/ribbon/PRNG, crowd flow and
+// vehicle/rigid-body integration.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_game_fx_fast_kernel_addr(slot) and call them directly on the hot
+// path.
+//
+// Slot map (blood_game_fx_fast_kernel_count() == 16):
+//   0  blood_gfxp_verlet_step_fast              infamous_game.native_game_verlet_step_f32x4
+//   1  blood_gfxp_solve_distance_constraints_fast infamous_game.native_game_solve_distance_constraints
+//   2  blood_gfxp_collide_spheres_batch_fast    infamous_game.native_game_collide_spheres_batch
+//   3  blood_gfxp_collide_capsules_batch_fast   infamous_game.native_game_collide_capsules_batch
+//   4  blood_gfxp_particle_integrate_soa_fast   infamous_game.native_game_particle_integrate_soa_f32x4
+//   5  blood_gfxp_particle_compact_alive_fast   infamous_game.native_game_particle_compact_alive
+//   6  blood_gfxp_billboard_quads_batch_fast    infamous_game.native_game_billboard_quads_batch
+//   7  blood_gfxp_color_fade_pack_rgba8_fast    infamous_game.native_game_color_fade_pack_rgba8
+//   8  blood_gfxp_lightning_subdivide_3d_fast   infamous_game.native_game_lightning_subdivide_3d
+//   9  blood_gfxp_ribbon_trail_mesh_fast        infamous_game.native_game_ribbon_trail_mesh_f32
+//  10  blood_gfxp_prng_uniform_f32_batch_fast   infamous_game.native_game_prng_uniform_f32_batch
+//  11  blood_gfxp_crowd_flow_sample_2d_fast     infamous_game.native_game_crowd_flow_sample_2d
+//  12  blood_gfxp_crowd_avoid_circles_2d_fast   infamous_game.native_game_crowd_avoid_circles_2d
+//  13  blood_gfxp_crowd_integrate_2d_fast       infamous_game.native_game_crowd_integrate_2d_f32x4
+//  14  blood_gfxp_wheel_suspension_batch_fast   infamous_game.native_game_wheel_suspension_batch
+//  15  blood_gfxp_rigid_integrate_batch_fast    infamous_game.native_game_rigid_integrate_batch
+// ============================================================================
+
+extern service GameFxPhysFastKernels {
+    @c_symbol("blood_gfxp_verlet_step_fast")
+    fn verlet_step_fast() -> std.ffi.CFn<fn(mut [f32], mut [f32], mut [f32], mut [f32], mut [f32], mut [f32], [f32], u32, f32, f32, f32, f32, f32) -> i32>
+    @c_symbol("blood_gfxp_solve_distance_constraints_fast")
+    fn solve_distance_constraints_fast() -> std.ffi.CFn<fn(mut [f32], mut [f32], mut [f32], [f32], u32, [u32], [u32], [f32], u32, f32, u32) -> i32>
+    @c_symbol("blood_gfxp_collide_spheres_batch_fast")
+    fn collide_spheres_batch_fast() -> std.ffi.CFn<fn(mut [f32], mut [f32], mut [f32], [f32], u32, [f32], u32) -> i32>
+    @c_symbol("blood_gfxp_collide_capsules_batch_fast")
+    fn collide_capsules_batch_fast() -> std.ffi.CFn<fn(mut [f32], mut [f32], mut [f32], [f32], u32, [f32], u32) -> i32>
+    @c_symbol("blood_gfxp_particle_integrate_soa_fast")
+    fn particle_integrate_soa_fast() -> std.ffi.CFn<fn(mut [f32], mut [f32], mut [f32], mut [f32], mut [f32], mut [f32], mut [f32], u32, f32, f32, f32, f32, f32) -> i32>
+    @c_symbol("blood_gfxp_particle_compact_alive_fast")
+    fn particle_compact_alive_fast() -> std.ffi.CFn<fn(mut [f32], mut [f32], mut [f32], mut [f32], mut [f32], mut [f32], mut [f32], u32) -> i32>
+    @c_symbol("blood_gfxp_billboard_quads_batch_fast")
+    fn billboard_quads_batch_fast() -> std.ffi.CFn<fn([f32], [f32], [f32], [f32], u32, [f32], [f32], mut [f32]) -> i32>
+    @c_symbol("blood_gfxp_color_fade_pack_rgba8_fast")
+    fn color_fade_pack_rgba8_fast() -> std.ffi.CFn<fn([f32], [f32], u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_gfxp_lightning_subdivide_3d_fast")
+    fn lightning_subdivide_3d_fast() -> std.ffi.CFn<fn([f32], [f32], u32, f32, u64, mut [f32]) -> i32>
+    @c_symbol("blood_gfxp_ribbon_trail_mesh_fast")
+    fn ribbon_trail_mesh_fast() -> std.ffi.CFn<fn([f32], [f32], u32, [f32], mut [f32], mut [u16]) -> i32>
+    @c_symbol("blood_gfxp_prng_uniform_f32_batch_fast")
+    fn prng_uniform_f32_batch_fast() -> std.ffi.CFn<fn(mut [u64], u32, mut [f32]) -> i32>
+    @c_symbol("blood_gfxp_crowd_flow_sample_2d_fast")
+    fn crowd_flow_sample_2d_fast() -> std.ffi.CFn<fn([f32], [f32], u32, [f32], [f32], u32, u32, f32, f32, f32, mut [f32], mut [f32]) -> i32>
+    @c_symbol("blood_gfxp_crowd_avoid_circles_2d_fast")
+    fn crowd_avoid_circles_2d_fast() -> std.ffi.CFn<fn([f32], [f32], f32, u32, [f32], u32, f32, mut [f32], mut [f32]) -> i32>
+    @c_symbol("blood_gfxp_crowd_integrate_2d_fast")
+    fn crowd_integrate_2d_fast() -> std.ffi.CFn<fn(mut [f32], mut [f32], mut [f32], mut [f32], [f32], [f32], u32, f32, f32) -> i32>
+    @c_symbol("blood_gfxp_wheel_suspension_batch_fast")
+    fn wheel_suspension_batch_fast() -> std.ffi.CFn<fn([f32], mut [f32], u32, f32, f32, f32, f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_gfxp_rigid_integrate_batch_fast")
+    fn rigid_integrate_batch_fast() -> std.ffi.CFn<fn(mut [f32], mut [f32], mut [f32], mut [f32], [f32], u32, f32, f32, f32, f32, f32, f32) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// infamous_game: cloth Verlet simulation and collision
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_gfxp_verlet_step_fast", signal_safe: true)
+pub fn gfxp_br_verlet_step_f32x4(
+    mut pos_x: [f32],
+    mut pos_y: [f32],
+    mut pos_z: [f32],
+    mut prev_x: [f32],
+    mut prev_y: [f32],
+    mut prev_z: [f32],
+    inv_mass: [f32],
+    count: u32,
+    gx: f32,
+    gy: f32,
+    gz: f32,
+    damping: f32,
+    dt: f32,
+) -> i32 {
+    infamous_game.native_game_verlet_step_f32x4(
+        mut pos_x,
+        mut pos_y,
+        mut pos_z,
+        mut prev_x,
+        mut prev_y,
+        mut prev_z,
+        inv_mass,
+        count,
+        gx,
+        gy,
+        gz,
+        damping,
+        dt,
+    )
+}
+
+@c_fn("blood_gfxp_solve_distance_constraints_fast", signal_safe: true)
+pub fn gfxp_br_solve_distance_constraints(
+    mut pos_x: [f32],
+    mut pos_y: [f32],
+    mut pos_z: [f32],
+    inv_mass: [f32],
+    particle_count: u32,
+    edge_a: [u32],
+    edge_b: [u32],
+    rest_len: [f32],
+    edge_count: u32,
+    stiffness: f32,
+    iterations: u32,
+) -> i32 {
+    infamous_game.native_game_solve_distance_constraints(
+        mut pos_x,
+        mut pos_y,
+        mut pos_z,
+        inv_mass,
+        particle_count,
+        edge_a,
+        edge_b,
+        rest_len,
+        edge_count,
+        stiffness,
+        iterations,
+    )
+}
+
+@c_fn("blood_gfxp_collide_spheres_batch_fast", signal_safe: true)
+pub fn gfxp_br_collide_spheres_batch(
+    mut pos_x: [f32],
+    mut pos_y: [f32],
+    mut pos_z: [f32],
+    inv_mass: [f32],
+    particle_count: u32,
+    spheres: [f32],
+    sphere_count: u32,
+) -> i32 {
+    infamous_game.native_game_collide_spheres_batch(
+        mut pos_x,
+        mut pos_y,
+        mut pos_z,
+        inv_mass,
+        particle_count,
+        spheres,
+        sphere_count,
+    )
+}
+
+@c_fn("blood_gfxp_collide_capsules_batch_fast", signal_safe: true)
+pub fn gfxp_br_collide_capsules_batch(
+    mut pos_x: [f32],
+    mut pos_y: [f32],
+    mut pos_z: [f32],
+    inv_mass: [f32],
+    particle_count: u32,
+    capsules: [f32],
+    capsule_count: u32,
+) -> i32 {
+    infamous_game.native_game_collide_capsules_batch(
+        mut pos_x,
+        mut pos_y,
+        mut pos_z,
+        inv_mass,
+        particle_count,
+        capsules,
+        capsule_count,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// infamous_game: particle simulation, billboards and color fade
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_gfxp_particle_integrate_soa_fast", signal_safe: true)
+pub fn gfxp_br_particle_integrate_soa_f32x4(
+    mut px: [f32],
+    mut py: [f32],
+    mut pz: [f32],
+    mut vx: [f32],
+    mut vy: [f32],
+    mut vz: [f32],
+    mut life: [f32],
+    count: u32,
+    dt: f32,
+    gx: f32,
+    gy: f32,
+    gz: f32,
+    drag: f32,
+) -> i32 {
+    infamous_game.native_game_particle_integrate_soa_f32x4(
+        mut px,
+        mut py,
+        mut pz,
+        mut vx,
+        mut vy,
+        mut vz,
+        mut life,
+        count,
+        dt,
+        gx,
+        gy,
+        gz,
+        drag,
+    )
+}
+
+@c_fn("blood_gfxp_particle_compact_alive_fast", signal_safe: true)
+pub fn gfxp_br_particle_compact_alive(
+    mut px: [f32],
+    mut py: [f32],
+    mut pz: [f32],
+    mut vx: [f32],
+    mut vy: [f32],
+    mut vz: [f32],
+    mut life: [f32],
+    count: u32,
+) -> i32 {
+    infamous_game.native_game_particle_compact_alive(
+        mut px,
+        mut py,
+        mut pz,
+        mut vx,
+        mut vy,
+        mut vz,
+        mut life,
+        count,
+    )
+}
+
+@c_fn("blood_gfxp_billboard_quads_batch_fast", signal_safe: true)
+pub fn gfxp_br_billboard_quads_batch(
+    px: [f32],
+    py: [f32],
+    pz: [f32],
+    sizes: [f32],
+    count: u32,
+    cam_right_3: [f32],
+    cam_up_3: [f32],
+    mut out_vtx_xyz: [f32],
+) -> i32 {
+    infamous_game.native_game_billboard_quads_batch(
+        px,
+        py,
+        pz,
+        sizes,
+        count,
+        cam_right_3,
+        cam_up_3,
+        mut out_vtx_xyz,
+    )
+}
+
+@c_fn("blood_gfxp_color_fade_pack_rgba8_fast", signal_safe: true)
+pub fn gfxp_br_color_fade_pack_rgba8(
+    life: [f32],
+    inv_max_life: [f32],
+    count: u32,
+    rgb_u32: u32,
+    mut out_rgba: [u32],
+) -> i32 {
+    infamous_game.native_game_color_fade_pack_rgba8(
+        life,
+        inv_max_life,
+        count,
+        rgb_u32,
+        mut out_rgba,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// infamous_game: lightning, ribbon trails and deterministic PRNG
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_gfxp_lightning_subdivide_3d_fast", signal_safe: true)
+pub fn gfxp_br_lightning_subdivide_3d(
+    start3: [f32],
+    end3: [f32],
+    levels: u32,
+    jitter_amp: f32,
+    seed: u64,
+    mut out_pts3: [f32],
+) -> i32 {
+    infamous_game.native_game_lightning_subdivide_3d(
+        start3,
+        end3,
+        levels,
+        jitter_amp,
+        seed,
+        mut out_pts3,
+    )
+}
+
+@c_fn("blood_gfxp_ribbon_trail_mesh_fast", signal_safe: true)
+pub fn gfxp_br_ribbon_trail_mesh_f32(
+    pts3: [f32],
+    widths: [f32],
+    pt_count: u32,
+    eye3: [f32],
+    mut out_verts5: [f32],
+    mut out_indices: [u16],
+) -> i32 {
+    infamous_game.native_game_ribbon_trail_mesh_f32(
+        pts3,
+        widths,
+        pt_count,
+        eye3,
+        mut out_verts5,
+        mut out_indices,
+    )
+}
+
+@c_fn("blood_gfxp_prng_uniform_f32_batch_fast", signal_safe: true)
+pub fn gfxp_br_prng_uniform_f32_batch(
+    mut state2: [u64],
+    count: u32,
+    mut out_f32: [f32],
+) -> i32 {
+    infamous_game.native_game_prng_uniform_f32_batch(
+        mut state2,
+        count,
+        mut out_f32,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// infamous_game: crowd flow field, avoidance and integration
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_gfxp_crowd_flow_sample_2d_fast", signal_safe: true)
+pub fn gfxp_br_crowd_flow_sample_2d(
+    pos_x: [f32],
+    pos_z: [f32],
+    agent_count: u32,
+    grid_vx: [f32],
+    grid_vz: [f32],
+    grid_w: u32,
+    grid_h: u32,
+    origin_x: f32,
+    origin_z: f32,
+    inv_cell_size: f32,
+    mut out_vx: [f32],
+    mut out_vz: [f32],
+) -> i32 {
+    infamous_game.native_game_crowd_flow_sample_2d(
+        pos_x,
+        pos_z,
+        agent_count,
+        grid_vx,
+        grid_vz,
+        grid_w,
+        grid_h,
+        origin_x,
+        origin_z,
+        inv_cell_size,
+        mut out_vx,
+        mut out_vz,
+    )
+}
+
+@c_fn("blood_gfxp_crowd_avoid_circles_2d_fast", signal_safe: true)
+pub fn gfxp_br_crowd_avoid_circles_2d(
+    pos_x: [f32],
+    pos_z: [f32],
+    agent_radius: f32,
+    agent_count: u32,
+    obs3: [f32],
+    obs_count: u32,
+    avoid_weight: f32,
+    mut steer_x: [f32],
+    mut steer_z: [f32],
+) -> i32 {
+    infamous_game.native_game_crowd_avoid_circles_2d(
+        pos_x,
+        pos_z,
+        agent_radius,
+        agent_count,
+        obs3,
+        obs_count,
+        avoid_weight,
+        mut steer_x,
+        mut steer_z,
+    )
+}
+
+@c_fn("blood_gfxp_crowd_integrate_2d_fast", signal_safe: true)
+pub fn gfxp_br_crowd_integrate_2d_f32x4(
+    mut pos_x: [f32],
+    mut pos_z: [f32],
+    mut vel_x: [f32],
+    mut vel_z: [f32],
+    steer_x: [f32],
+    steer_z: [f32],
+    agent_count: u32,
+    max_speed: f32,
+    dt: f32,
+) -> i32 {
+    infamous_game.native_game_crowd_integrate_2d_f32x4(
+        mut pos_x,
+        mut pos_z,
+        mut vel_x,
+        mut vel_z,
+        steer_x,
+        steer_z,
+        agent_count,
+        max_speed,
+        dt,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// infamous_game: vehicle suspension and rigid-body integration
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_gfxp_wheel_suspension_batch_fast", signal_safe: true)
+pub fn gfxp_br_wheel_suspension_batch(
+    hit_dist: [f32],
+    mut prev_comp: [f32],
+    wheel_count: u32,
+    rest_len: f32,
+    stiffness: f32,
+    damping: f32,
+    max_force: f32,
+    dt: f32,
+    mut out_force: [f32],
+) -> i32 {
+    infamous_game.native_game_wheel_suspension_batch(
+        hit_dist,
+        mut prev_comp,
+        wheel_count,
+        rest_len,
+        stiffness,
+        damping,
+        max_force,
+        dt,
+        mut out_force,
+    )
+}
+
+@c_fn("blood_gfxp_rigid_integrate_batch_fast", signal_safe: true)
+pub fn gfxp_br_rigid_integrate_batch(
+    mut pos3: [f32],
+    mut quat4: [f32],
+    mut lin_vel3: [f32],
+    mut ang_vel3: [f32],
+    inv_mass: [f32],
+    body_count: u32,
+    gx: f32,
+    gy: f32,
+    gz: f32,
+    lin_damp: f32,
+    ang_damp: f32,
+    dt: f32,
+) -> i32 {
+    infamous_game.native_game_rigid_integrate_batch(
+        mut pos3,
+        mut quat4,
+        mut lin_vel3,
+        mut ang_vel3,
+        inv_mass,
+        body_count,
+        gx,
+        gy,
+        gz,
+        lin_damp,
+        ang_damp,
+        dt,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Raw C function pointer lookup for C/C++ callers (fetch once at init).
+// ----------------------------------------------------------------------------
+
+@export("blood_game_fx_fast_kernel_addr")
+pub fn blood_game_fx_fast_kernel_addr(
+    slot: u32,
+) -> u64 needs { GameFxPhysFastKernels } {
+    match slot {
+        0u32 => GameFxPhysFastKernels.verlet_step_fast().raw(),
+        1u32 => GameFxPhysFastKernels.solve_distance_constraints_fast().raw(),
+        2u32 => GameFxPhysFastKernels.collide_spheres_batch_fast().raw(),
+        3u32 => GameFxPhysFastKernels.collide_capsules_batch_fast().raw(),
+        4u32 => GameFxPhysFastKernels.particle_integrate_soa_fast().raw(),
+        5u32 => GameFxPhysFastKernels.particle_compact_alive_fast().raw(),
+        6u32 => GameFxPhysFastKernels.billboard_quads_batch_fast().raw(),
+        7u32 => GameFxPhysFastKernels.color_fade_pack_rgba8_fast().raw(),
+        8u32 => GameFxPhysFastKernels.lightning_subdivide_3d_fast().raw(),
+        9u32 => GameFxPhysFastKernels.ribbon_trail_mesh_fast().raw(),
+        10u32 => GameFxPhysFastKernels.prng_uniform_f32_batch_fast().raw(),
+        11u32 => GameFxPhysFastKernels.crowd_flow_sample_2d_fast().raw(),
+        12u32 => GameFxPhysFastKernels.crowd_avoid_circles_2d_fast().raw(),
+        13u32 => GameFxPhysFastKernels.crowd_integrate_2d_fast().raw(),
+        14u32 => GameFxPhysFastKernels.wheel_suspension_batch_fast().raw(),
+        15u32 => GameFxPhysFastKernels.rigid_integrate_batch_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_game_fx_fast_kernel_count")
+pub fn blood_game_fx_fast_kernel_count() -> u32 {
+    16u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "game_fx_phys_bridge kernel count and addr table" {
+    assert blood_game_fx_fast_kernel_count() == 16u32
+    provide { GameFxPhysFastKernels } {
+        let s: u32 = 0u32
+        while s < 16u32 {
+            assert blood_game_fx_fast_kernel_addr(s) != 0u64
+            s += 1u32
+        }
+        let i: u32 = 0u32
+        while i < 16u32 {
+            let j: u32 = i + 1u32
+            while j < 16u32 {
+                assert blood_game_fx_fast_kernel_addr(i) != blood_game_fx_fast_kernel_addr(j)
+                j += 1u32
+            }
+            i += 1u32
+        }
+        assert blood_game_fx_fast_kernel_addr(16u32) == 0u64
+        assert blood_game_fx_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "game_fx_phys_bridge smoke prng and color fade" {
+    let state: [u64; 1] = [0x123456789ABCDEF0u64]
+    let rnd: [f32; 4] = [0.0f32; 4]
+    assert gfxp_br_prng_uniform_f32_batch(mut state, 4u32, mut rnd) == 4i32
+    assert state[0] != 0x123456789ABCDEF0u64
+    assert rnd[0] >= 0.0f32 && rnd[0] < 1.0f32
+    assert rnd[1] >= 0.0f32 && rnd[1] < 1.0f32
+    assert rnd[2] >= 0.0f32 && rnd[2] < 1.0f32
+    assert rnd[3] >= 0.0f32 && rnd[3] < 1.0f32
+
+    let life: [f32; 4] = [1.0f32, 0.5f32, 0.0f32, 2.0f32]
+    let inv_max_life: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let out_rgba: [u32; 4] = [0u32; 4]
+    assert gfxp_br_color_fade_pack_rgba8(
+        life,
+        inv_max_life,
+        4u32,
+        0x00A1B2C3u32,
+        mut out_rgba,
+    ) == 4i32
+    assert out_rgba[0] == 0xFFA1B2C3u32
+    assert out_rgba[1] == 0x7FA1B2C3u32
+    assert out_rgba[2] == 0x00A1B2C3u32
+    assert out_rgba[3] == 0xFFA1B2C3u32
+}

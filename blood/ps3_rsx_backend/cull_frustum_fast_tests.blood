@@ -1,0 +1,1112 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, NaN-Safety & Zero-Alloc Budget Tests for
+// cull_frustum_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn cull_fr_t_ref_aabb_visible(
+    planes_24: [f32],
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    ex: f32,
+    ey: f32,
+    ez: f32,
+) -> bool {
+    let p: u64 = 0u64
+    while p < 6u64 {
+        let o = p * 4u64
+        let nx = planes_24[o]
+        let ny = planes_24[o + 1u64]
+        let nz = planes_24[o + 2u64]
+        let d = planes_24[o + 3u64]
+        let dot_c = (nx * cx + ny * cy) + nz * cz
+        let dot_e = (std.f32.abs(nx) * ex + std.f32.abs(ny) * ey) +
+            std.f32.abs(nz) * ez
+        let sd = (dot_c + dot_e) + d
+        if !(sd >= 0.0f32) {
+            return false
+        }
+        p += 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn cull_fr_t_ref_sphere_visible(
+    planes_24: [f32],
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    rad: f32,
+) -> bool {
+    let p: u64 = 0u64
+    while p < 6u64 {
+        let o = p * 4u64
+        let nx = planes_24[o]
+        let ny = planes_24[o + 1u64]
+        let nz = planes_24[o + 2u64]
+        let d = planes_24[o + 3u64]
+        let dot_c = (nx * cx + ny * cy) + nz * cz
+        let sd = (dot_c + d) + rad
+        if !(sd >= 0.0f32) {
+            return false
+        }
+        p += 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn cull_fr_t_max4(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    let ab = if a >= b { a } else { b }
+    let cd = if c >= d { c } else { d }
+    if ab >= cd { ab } else { cd }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cull_fr_t_zero_alloc_aabb(
+    planes_24: [f32],
+    centers_xyz: [f32],
+    extents_xyz: [f32],
+    count: u32,
+    mut out_vis_mask: [u8],
+) -> i32 {
+    native_rsx_frustum_cull_aabb_batch(
+        planes_24,
+        centers_xyz,
+        extents_xyz,
+        count,
+        mut out_vis_mask,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cull_fr_t_zero_alloc_sphere(
+    planes_24: [f32],
+    spheres_xyzw: [f32],
+    count: u32,
+    mut out_vis_mask: [u8],
+) -> i32 {
+    native_rsx_frustum_cull_sphere_batch(
+        planes_24,
+        spheres_xyzw,
+        count,
+        mut out_vis_mask,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cull_fr_t_zero_alloc_hiz(
+    src_d32f: [f32],
+    src_w: u32,
+    src_h: u32,
+    mut dst_d32f: [f32],
+) -> i32 {
+    native_rsx_hiz_downsample_max_2x2(src_d32f, src_w, src_h, mut dst_d32f)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cull_fr_t_zero_alloc_lod(
+    cam_xyz: [f32],
+    obj_xyz: [f32],
+    thresh_sq_4: [f32],
+    count: u32,
+    mut out_lod: [u8],
+) -> i32 {
+    native_rsx_select_lod_batch(
+        cam_xyz,
+        obj_xyz,
+        thresh_sq_4,
+        count,
+        mut out_lod,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: 6-plane AABB frustum culling
+// ----------------------------------------------------------------------------
+
+test "cull_frustum_aabb_batch inside, intersecting, outside and boundary boxes" {
+    // Frustum box: -10 <= x,y <= 10, 0 <= z <= 100.
+    let planes: [f32; 24] = [
+        1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        0.0f32, 1.0f32, 0.0f32, 10.0f32,
+        0.0f32, -1.0f32, 0.0f32, 10.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, -1.0f32, 100.0f32,
+    ]
+    let centers: [f32; 27] = [
+        0.0f32, 0.0f32, 50.0f32,     // 0 inside
+        10.0f32, 0.0f32, 50.0f32,    // 1 intersect right
+        20.0f32, 0.0f32, 50.0f32,    // 2 outside right
+        11.0f32, 0.0f32, 50.0f32,    // 3 touching right
+        0.0f32, 20.0f32, 50.0f32,    // 4 outside top
+        0.0f32, 0.0f32, -5.0f32,     // 5 outside near
+        0.0f32, 0.0f32, 200.0f32,    // 6 outside far
+        0.0f32, 0.0f32, 100.0f32,    // 7 intersect far
+        -9.0f32, -9.0f32, -1.0f32,   // 8 inside, touching three planes
+    ]
+    let extents: [f32; 27] = [
+        1.0f32, 1.0f32, 1.0f32,
+        2.0f32, 2.0f32, 2.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        2.0f32, 2.0f32, 2.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+    ]
+    let out: [u8; 12] = [0xAAu8; 12]
+    let rc = native_rsx_frustum_cull_aabb_batch(
+        planes,
+        centers,
+        extents,
+        9u32,
+        mut out,
+    )
+    assert rc == 5i32
+    let expected: [u8; 9] = [
+        1u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 1u8,
+    ]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        assert out[i] == expected[i]
+        let off = i * 3u64
+        let ref_vis = cull_fr_t_ref_aabb_visible(
+            planes,
+            centers[off],
+            centers[off + 1u64],
+            centers[off + 2u64],
+            extents[off],
+            extents[off + 1u64],
+            extents[off + 2u64],
+        )
+        assert out[i] == if ref_vis { 1u8 } else { 0u8 }
+        i += 1u64
+    }
+    // Slots past `count` stay untouched.
+    while i < 12u64 {
+        assert out[i] == 0xAAu8
+        i += 1u64
+    }
+
+    // All-inside batch exercises a full SIMD block with no culled lanes.
+    let inside_centers: [f32; 12] = [
+        0.0f32, 0.0f32, 10.0f32,
+        0.0f32, 0.0f32, 30.0f32,
+        0.0f32, 0.0f32, 50.0f32,
+        0.0f32, 0.0f32, 70.0f32,
+    ]
+    let inside_extents: [f32; 12] = [
+        1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+    ]
+    let out_in: [u8; 4] = [0u8; 4]
+    assert native_rsx_frustum_cull_aabb_batch(
+        planes,
+        inside_centers,
+        inside_extents,
+        4u32,
+        mut out_in,
+    ) == 4i32
+    assert out_in[0] == 1u8
+    assert out_in[1] == 1u8
+    assert out_in[2] == 1u8
+    assert out_in[3] == 1u8
+}
+
+test "cull_frustum_aabb_batch NaN-safe and SIMD lane isolation" {
+    let planes: [f32; 24] = [
+        1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        0.0f32, 1.0f32, 0.0f32, 10.0f32,
+        0.0f32, -1.0f32, 0.0f32, 10.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, -1.0f32, 100.0f32,
+    ]
+    // Lane 1 has a NaN center; the other three lanes remain unaffected.
+    let centers: [f32; 12] = [
+        0.0f32, 0.0f32, 50.0f32,
+        std.f32.NAN, 0.0f32, 50.0f32,
+        0.0f32, 0.0f32, 50.0f32,
+        0.0f32, 0.0f32, 50.0f32,
+    ]
+    let extents: [f32; 12] = [
+        1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+    ]
+    let out: [u8; 4] = [0xAAu8; 4]
+    assert native_rsx_frustum_cull_aabb_batch(
+        planes,
+        centers,
+        extents,
+        4u32,
+        mut out,
+    ) == 3i32
+    assert out[0] == 1u8
+    assert out[1] == 0u8
+    assert out[2] == 1u8
+    assert out[3] == 1u8
+
+    // NaN extent fails closed (culled) in both SIMD and tail paths.
+    let centers2: [f32; 15] = [
+        0.0f32, 0.0f32, 50.0f32,
+        0.0f32, 0.0f32, 50.0f32,
+        0.0f32, 0.0f32, 50.0f32,
+        0.0f32, 0.0f32, 50.0f32,
+        0.0f32, 0.0f32, 50.0f32,
+    ]
+    let extents2: [f32; 15] = [
+        1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        std.f32.NAN, 1.0f32, 1.0f32,
+    ]
+    let out2: [u8; 5] = [0xAAu8; 5]
+    assert native_rsx_frustum_cull_aabb_batch(
+        planes,
+        centers2,
+        extents2,
+        5u32,
+        mut out2,
+    ) == 4i32
+    assert out2[0] == 1u8
+    assert out2[1] == 1u8
+    assert out2[2] == 1u8
+    assert out2[3] == 1u8
+    assert out2[4] == 0u8
+
+    // A NaN plane constant culls every box, including the SIMD block.
+    let bad_planes: [f32; 24] = [
+        1.0f32, 0.0f32, 0.0f32, std.f32.NAN,
+        -1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        0.0f32, 1.0f32, 0.0f32, 10.0f32,
+        0.0f32, -1.0f32, 0.0f32, 10.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, -1.0f32, 100.0f32,
+    ]
+    let out3: [u8; 4] = [0xAAu8; 4]
+    assert native_rsx_frustum_cull_aabb_batch(
+        bad_planes,
+        centers,
+        extents,
+        4u32,
+        mut out3,
+    ) == 0i32
+    assert out3[0] == 0u8
+    assert out3[1] == 0u8
+    assert out3[2] == 0u8
+    assert out3[3] == 0u8
+}
+
+test "cull_frustum_aabb_batch OOB rejection and empty batch" {
+    let planes: [f32; 24] = [
+        1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        0.0f32, 1.0f32, 0.0f32, 10.0f32,
+        0.0f32, -1.0f32, 0.0f32, 10.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, -1.0f32, 100.0f32,
+    ]
+    let centers: [f32; 15] = [0.0f32; 15]
+    let extents: [f32; 15] = [1.0f32; 15]
+    let out: [u8; 4] = [0x5Au8; 4]
+
+    // Planes slice too short.
+    let short_planes: [f32; 23] = [0.0f32; 23]
+    assert native_rsx_frustum_cull_aabb_batch(
+        short_planes,
+        centers,
+        extents,
+        2u32,
+        mut out,
+    ) == -1i32
+
+    // Centers slice too short for 3 boxes (needs 9, only 8 supplied).
+    let short_centers: [f32; 8] = [0.0f32; 8]
+    assert native_rsx_frustum_cull_aabb_batch(
+        planes,
+        short_centers,
+        extents,
+        3u32,
+        mut out,
+    ) == -1i32
+
+    // Extents slice too short for 2 boxes.
+    let short_extents: [f32; 5] = [1.0f32; 5]
+    assert native_rsx_frustum_cull_aabb_batch(
+        planes,
+        centers,
+        short_extents,
+        2u32,
+        mut out,
+    ) == -1i32
+
+    // Output slice too short for 5 boxes (has 4).
+    assert native_rsx_frustum_cull_aabb_batch(
+        planes,
+        centers,
+        extents,
+        5u32,
+        mut out,
+    ) == -1i32
+
+    // Count beyond i32 return range.
+    assert native_rsx_frustum_cull_aabb_batch(
+        planes,
+        centers,
+        extents,
+        0x80000000u32,
+        mut out,
+    ) == -1i32
+
+    // No rejected call touched the output slice.
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert out[i] == 0x5Au8
+        i += 1u64
+    }
+
+    // Empty batch succeeds without writing.
+    assert native_rsx_frustum_cull_aabb_batch(
+        planes,
+        centers,
+        extents,
+        0u32,
+        mut out,
+    ) == 0i32
+    i = 0u64
+    while i < 4u64 {
+        assert out[i] == 0x5Au8
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 6-plane bounding-sphere frustum culling
+// ----------------------------------------------------------------------------
+
+test "cull_frustum_sphere_batch inside, intersecting, outside and boundary spheres" {
+    let planes: [f32; 24] = [
+        1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        0.0f32, 1.0f32, 0.0f32, 10.0f32,
+        0.0f32, -1.0f32, 0.0f32, 10.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, -1.0f32, 100.0f32,
+    ]
+    let spheres: [f32; 36] = [
+        0.0f32, 0.0f32, 50.0f32, 1.0f32,    // 0 inside
+        10.5f32, 0.0f32, 50.0f32, 1.0f32,   // 1 intersect right
+        12.0f32, 0.0f32, 50.0f32, 1.0f32,   // 2 outside right
+        11.0f32, 0.0f32, 50.0f32, 1.0f32,   // 3 touching right
+        0.0f32, 20.0f32, 50.0f32, 1.0f32,   // 4 outside top
+        0.0f32, 0.0f32, -2.0f32, 1.0f32,    // 5 outside near
+        0.0f32, 0.0f32, -1.0f32, 1.0f32,    // 6 touching near
+        0.0f32, 0.0f32, 102.0f32, 1.0f32,   // 7 outside far
+        0.0f32, 0.0f32, 100.0f32, 1.0f32,   // 8 inside far boundary
+    ]
+    let out: [u8; 12] = [0xAAu8; 12]
+    let rc = native_rsx_frustum_cull_sphere_batch(
+        planes,
+        spheres,
+        9u32,
+        mut out,
+    )
+    assert rc == 5i32
+    let expected: [u8; 9] = [
+        1u8, 1u8, 0u8, 1u8, 0u8, 0u8, 1u8, 0u8, 1u8,
+    ]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        assert out[i] == expected[i]
+        let off = i * 4u64
+        let ref_vis = cull_fr_t_ref_sphere_visible(
+            planes,
+            spheres[off],
+            spheres[off + 1u64],
+            spheres[off + 2u64],
+            spheres[off + 3u64],
+        )
+        assert out[i] == if ref_vis { 1u8 } else { 0u8 }
+        i += 1u64
+    }
+    while i < 12u64 {
+        assert out[i] == 0xAAu8
+        i += 1u64
+    }
+}
+
+test "cull_frustum_sphere_batch NaN-safe and SIMD lane isolation" {
+    let planes: [f32; 24] = [
+        1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        0.0f32, 1.0f32, 0.0f32, 10.0f32,
+        0.0f32, -1.0f32, 0.0f32, 10.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, -1.0f32, 100.0f32,
+    ]
+    // Lane 1 center is NaN; the other lanes still classify normally.
+    let spheres: [f32; 16] = [
+        0.0f32, 0.0f32, 50.0f32, 1.0f32,
+        std.f32.NAN, 0.0f32, 50.0f32, 1.0f32,
+        0.0f32, 0.0f32, 50.0f32, 1.0f32,
+        0.0f32, 0.0f32, 50.0f32, 1.0f32,
+    ]
+    let out: [u8; 4] = [0xAAu8; 4]
+    assert native_rsx_frustum_cull_sphere_batch(
+        planes,
+        spheres,
+        4u32,
+        mut out,
+    ) == 3i32
+    assert out[0] == 1u8
+    assert out[1] == 0u8
+    assert out[2] == 1u8
+    assert out[3] == 1u8
+
+    // NaN radius fails closed in both SIMD and tail paths.
+    let spheres2: [f32; 20] = [
+        0.0f32, 0.0f32, 50.0f32, 1.0f32,
+        0.0f32, 0.0f32, 50.0f32, 1.0f32,
+        0.0f32, 0.0f32, 50.0f32, 1.0f32,
+        0.0f32, 0.0f32, 50.0f32, 1.0f32,
+        0.0f32, 0.0f32, 50.0f32, std.f32.NAN,
+    ]
+    let out2: [u8; 5] = [0xAAu8; 5]
+    assert native_rsx_frustum_cull_sphere_batch(
+        planes,
+        spheres2,
+        5u32,
+        mut out2,
+    ) == 4i32
+    assert out2[0] == 1u8
+    assert out2[1] == 1u8
+    assert out2[2] == 1u8
+    assert out2[3] == 1u8
+    assert out2[4] == 0u8
+
+    // NaN plane normal culls every sphere.
+    let bad_planes: [f32; 24] = [
+        std.f32.NAN, 0.0f32, 0.0f32, 10.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        0.0f32, 1.0f32, 0.0f32, 10.0f32,
+        0.0f32, -1.0f32, 0.0f32, 10.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, -1.0f32, 100.0f32,
+    ]
+    let out3: [u8; 4] = [0xAAu8; 4]
+    assert native_rsx_frustum_cull_sphere_batch(
+        bad_planes,
+        spheres,
+        4u32,
+        mut out3,
+    ) == 0i32
+    assert out3[0] == 0u8
+    assert out3[1] == 0u8
+    assert out3[2] == 0u8
+    assert out3[3] == 0u8
+}
+
+test "cull_frustum_sphere_batch OOB rejection and empty batch" {
+    let planes: [f32; 24] = [
+        1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        0.0f32, 1.0f32, 0.0f32, 10.0f32,
+        0.0f32, -1.0f32, 0.0f32, 10.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, -1.0f32, 100.0f32,
+    ]
+    let spheres: [f32; 20] = [0.0f32; 20]
+    let out: [u8; 4] = [0x5Au8; 4]
+
+    let short_planes: [f32; 23] = [0.0f32; 23]
+    assert native_rsx_frustum_cull_sphere_batch(
+        short_planes,
+        spheres,
+        2u32,
+        mut out,
+    ) == -1i32
+
+    // Spheres slice too short for 3 spheres (needs 12, only 11 supplied).
+    let short_spheres: [f32; 11] = [0.0f32; 11]
+    assert native_rsx_frustum_cull_sphere_batch(
+        planes,
+        short_spheres,
+        3u32,
+        mut out,
+    ) == -1i32
+
+    // Output slice too short for 5 spheres (has 4).
+    assert native_rsx_frustum_cull_sphere_batch(
+        planes,
+        spheres,
+        5u32,
+        mut out,
+    ) == -1i32
+
+    assert native_rsx_frustum_cull_sphere_batch(
+        planes,
+        spheres,
+        0x80000000u32,
+        mut out,
+    ) == -1i32
+
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert out[i] == 0x5Au8
+        i += 1u64
+    }
+
+    assert native_rsx_frustum_cull_sphere_batch(
+        planes,
+        spheres,
+        0u32,
+        mut out,
+    ) == 0i32
+    i = 0u64
+    while i < 4u64 {
+        assert out[i] == 0x5Au8
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: 2x2 conservative max-depth Hi-Z downsample
+// ----------------------------------------------------------------------------
+
+test "cull_frustum_hiz_downsample 4x4 and 8x6 max mip" {
+    let src4: [f32; 16] = [
+        1.0f32, 2.0f32, 3.0f32, 4.0f32,
+        5.0f32, 6.0f32, 7.0f32, 8.0f32,
+        9.0f32, 10.0f32, 11.0f32, 12.0f32,
+        13.0f32, 14.0f32, 15.0f32, 16.0f32,
+    ]
+    let dst4: [f32; 6] = [-999.0f32; 6]
+    let rc4 = native_rsx_hiz_downsample_max_2x2(
+        src4,
+        4u32,
+        4u32,
+        mut dst4,
+    )
+    assert rc4 == 4i32
+    assert dst4[0] == 6.0f32
+    assert dst4[1] == 8.0f32
+    assert dst4[2] == 14.0f32
+    assert dst4[3] == 16.0f32
+    assert dst4[4] == -999.0f32
+    assert dst4[5] == -999.0f32
+
+    // 8x6 -> 4x3, non-monotonic pattern with a top-left spike.
+    let src8: [f32; 48] = [0.0f32; 48]
+    let y: u64 = 0u64
+    while y < 6u64 {
+        let x: u64 = 0u64
+        while x < 8u64 {
+            let idx = y * 8u64 + x
+            src8[idx] = ((idx * 17u64 + 3u64) % 29u64).to_f32()
+            x += 1u64
+        }
+        y += 1u64
+    }
+    src8[0] = 100.0f32
+    src8[47] = -50.0f32
+    let dst8: [f32; 14] = [-999.0f32; 14]
+    let rc8 = native_rsx_hiz_downsample_max_2x2(
+        src8,
+        8u32,
+        6u32,
+        mut dst8,
+    )
+    assert rc8 == 12i32
+    let dy: u64 = 0u64
+    while dy < 3u64 {
+        let dx: u64 = 0u64
+        while dx < 4u64 {
+            let r0 = dy * 2u64 * 8u64 + dx * 2u64
+            let r1 = r0 + 8u64
+            let expected = cull_fr_t_max4(
+                src8[r0],
+                src8[r0 + 1u64],
+                src8[r1],
+                src8[r1 + 1u64],
+            )
+            assert dst8[dy * 4u64 + dx] == expected
+            dx += 1u64
+        }
+        dy += 1u64
+    }
+    assert dst8[12] == -999.0f32
+    assert dst8[13] == -999.0f32
+}
+
+test "cull_frustum_hiz_downsample odd, tiny and NaN-safe handling" {
+    // 5x3 -> 2x1: column 4 and row 2 are outside the floor-sized mip.
+    let src5x3: [f32; 15] = [
+        1.0f32, 2.0f32, 3.0f32, 4.0f32, 99.0f32,
+        5.0f32, 6.0f32, 7.0f32, 8.0f32, 99.0f32,
+        100.0f32, 101.0f32, 102.0f32, 103.0f32, 999.0f32,
+    ]
+    let dst5x3: [f32; 4] = [-999.0f32; 4]
+    assert native_rsx_hiz_downsample_max_2x2(
+        src5x3,
+        5u32,
+        3u32,
+        mut dst5x3,
+    ) == 2i32
+    assert dst5x3[0] == 6.0f32
+    assert dst5x3[1] == 8.0f32
+    assert dst5x3[2] == -999.0f32
+
+    // 1x1 clamps both source coordinates to zero.
+    let src1x1: [f32; 1] = [42.5f32]
+    let dst1x1: [f32; 1] = [-999.0f32; 1]
+    assert native_rsx_hiz_downsample_max_2x2(
+        src1x1,
+        1u32,
+        1u32,
+        mut dst1x1,
+    ) == 1i32
+    assert dst1x1[0] == 42.5f32
+
+    // 2x2 -> 1x1 takes the maximum of all four samples.
+    let src2x2: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let dst2x2: [f32; 1] = [-999.0f32; 1]
+    assert native_rsx_hiz_downsample_max_2x2(
+        src2x2,
+        2u32,
+        2u32,
+        mut dst2x2,
+    ) == 1i32
+    assert dst2x2[0] == 4.0f32
+
+    // 3x3 -> 1x1 ignores the odd trailing column and row.
+    let src3x3: [f32; 9] = [
+        1.0f32, 2.0f32, 50.0f32,
+        3.0f32, 4.0f32, 60.0f32,
+        70.0f32, 80.0f32, 90.0f32,
+    ]
+    let dst3x3: [f32; 1] = [-999.0f32; 1]
+    assert native_rsx_hiz_downsample_max_2x2(
+        src3x3,
+        3u32,
+        3u32,
+        mut dst3x3,
+    ) == 1i32
+    assert dst3x3[0] == 4.0f32
+
+    // 1x4 -> 1x2 exercises column clamping with vertical pairing.
+    let src1x4: [f32; 4] = [1.0f32, 5.0f32, 2.0f32, 8.0f32]
+    let dst1x4: [f32; 2] = [-999.0f32; 2]
+    assert native_rsx_hiz_downsample_max_2x2(
+        src1x4,
+        1u32,
+        4u32,
+        mut dst1x4,
+    ) == 2i32
+    assert dst1x4[0] == 5.0f32
+    assert dst1x4[1] == 8.0f32
+
+    // 4x1 -> 2x1 exercises row clamping in the SIMD pair path.
+    let src4x1: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let dst4x1: [f32; 2] = [-999.0f32; 2]
+    assert native_rsx_hiz_downsample_max_2x2(
+        src4x1,
+        4u32,
+        1u32,
+        mut dst4x1,
+    ) == 2i32
+    assert dst4x1[0] == 2.0f32
+    assert dst4x1[1] == 4.0f32
+
+    // NaN propagates only into the affected 2x2 block.
+    let src_nan: [f32; 16] = [
+        1.0f32, 2.0f32, 3.0f32, 4.0f32,
+        5.0f32, std.f32.NAN, 7.0f32, 8.0f32,
+        9.0f32, 10.0f32, 11.0f32, 12.0f32,
+        13.0f32, 14.0f32, 15.0f32, 16.0f32,
+    ]
+    let dst_nan: [f32; 4] = [-999.0f32; 4]
+    assert native_rsx_hiz_downsample_max_2x2(
+        src_nan,
+        4u32,
+        4u32,
+        mut dst_nan,
+    ) == 4i32
+    assert std.f32.is_nan(dst_nan[0])
+    assert dst_nan[1] == 8.0f32
+    assert dst_nan[2] == 14.0f32
+    assert dst_nan[3] == 16.0f32
+
+    // NaN in the scalar tail path also propagates.
+    let src_nan_tail: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, std.f32.NAN]
+    let dst_nan_tail: [f32; 1] = [-999.0f32; 1]
+    assert native_rsx_hiz_downsample_max_2x2(
+        src_nan_tail,
+        2u32,
+        2u32,
+        mut dst_nan_tail,
+    ) == 1i32
+    assert std.f32.is_nan(dst_nan_tail[0])
+}
+
+test "cull_frustum_hiz_downsample OOB rejection" {
+    let src: [f32; 16] = [1.0f32; 16]
+    let dst: [f32; 6] = [-7.0f32; 6]
+
+    // Zero dimensions are rejected.
+    assert native_rsx_hiz_downsample_max_2x2(
+        src,
+        0u32,
+        4u32,
+        mut dst,
+    ) == -1i32
+    assert native_rsx_hiz_downsample_max_2x2(
+        src,
+        4u32,
+        0u32,
+        mut dst,
+    ) == -1i32
+
+    // Source slice too short for 4x4 (15 floats).
+    let src_short: [f32; 15] = [1.0f32; 15]
+    assert native_rsx_hiz_downsample_max_2x2(
+        src_short,
+        4u32,
+        4u32,
+        mut dst,
+    ) == -1i32
+
+    // Destination slice too short for 4x4 -> 2x2 (3 floats).
+    let dst_short: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_hiz_downsample_max_2x2(
+        src,
+        4u32,
+        4u32,
+        mut dst_short,
+    ) == -1i32
+
+    // Huge dimensions / output count beyond i32 range.
+    assert native_rsx_hiz_downsample_max_2x2(
+        src,
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+        mut dst,
+    ) == -1i32
+    assert native_rsx_hiz_downsample_max_2x2(
+        src,
+        65536u32,
+        131072u32,
+        mut dst,
+    ) == -1i32
+
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert dst[i] == -7.0f32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 3u64 {
+        assert dst_short[i] == -7.0f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: squared-distance LOD tier selection
+// ----------------------------------------------------------------------------
+
+test "cull_frustum_select_lod_batch tier boundaries and 3D distance" {
+    let cam: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let thresh: [f32; 4] = [4.0f32, 16.0f32, 36.0f32, 64.0f32]
+    let objs: [f32; 39] = [
+        0.0f32, 0.0f32, 0.0f32,        // 0: d2 = 0
+        2.0f32, 0.0f32, 0.0f32,        // 1: d2 = 4 boundary
+        2.01f32, 0.0f32, 0.0f32,       // 2: d2 = 4.0401
+        4.0f32, 0.0f32, 0.0f32,        // 3: d2 = 16 boundary
+        4.1f32, 0.0f32, 0.0f32,        // 4: d2 = 16.81
+        6.0f32, 0.0f32, 0.0f32,        // 5: d2 = 36 boundary
+        6.1f32, 0.0f32, 0.0f32,        // 6: d2 = 37.21
+        8.0f32, 0.0f32, 0.0f32,        // 7: d2 = 64 boundary
+        8.1f32, 0.0f32, 0.0f32,        // 8: d2 = 65.61
+        0.0f32, 3.0f32, 4.0f32,        // 9: d2 = 25
+        3.0f32, 4.0f32, 12.0f32,       // 10: d2 = 169
+        1.0f32, 2.0f32, 2.0f32,        // 11: d2 = 9
+        1.0f32, 1.0f32, 1.0f32,        // 12: d2 = 3
+    ]
+    let out: [u8; 16] = [0xEEu8; 16]
+    let rc = native_rsx_select_lod_batch(
+        cam,
+        objs,
+        thresh,
+        13u32,
+        mut out,
+    )
+    assert rc == 13i32
+    let expected: [u8; 13] = [
+        0u8, 0u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8, 4u8, 2u8, 4u8, 1u8, 0u8,
+    ]
+    let i: u64 = 0u64
+    while i < 13u64 {
+        assert out[i] == expected[i]
+        i += 1u64
+    }
+    while i < 16u64 {
+        assert out[i] == 0xEEu8
+        i += 1u64
+    }
+
+    // Non-origin camera checks subtraction on all three axes.
+    let cam2: [f32; 3] = [10.0f32, -5.0f32, 2.5f32]
+    let objs2: [f32; 15] = [
+        10.0f32, -5.0f32, 2.5f32,      // d2 = 0
+        12.0f32, -5.0f32, 2.5f32,      // d2 = 4
+        14.0f32, -5.0f32, 2.5f32,      // d2 = 16
+        10.0f32, -5.0f32, 10.6f32,     // d2 = 65.61
+        10.0f32, -5.0f32, 10.5f32,     // d2 = 64
+    ]
+    let out2: [u8; 8] = [0xEEu8; 8]
+    assert native_rsx_select_lod_batch(
+        cam2,
+        objs2,
+        thresh,
+        5u32,
+        mut out2,
+    ) == 5i32
+    let expected2: [u8; 5] = [0u8, 0u8, 1u8, 4u8, 3u8]
+    let j: u64 = 0u64
+    while j < 5u64 {
+        assert out2[j] == expected2[j]
+        j += 1u64
+    }
+    while j < 8u64 {
+        assert out2[j] == 0xEEu8
+        j += 1u64
+    }
+}
+
+test "cull_frustum_select_lod_batch NaN-safe handling" {
+    let cam: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let thresh: [f32; 4] = [4.0f32, 16.0f32, 36.0f32, 64.0f32]
+    // Lane 1 NaN coordinate plus a NaN tail object both select tier 4.
+    let objs: [f32; 15] = [
+        0.0f32, 0.0f32, 0.0f32,
+        std.f32.NAN, 0.0f32, 0.0f32,
+        4.0f32, 0.0f32, 0.0f32,
+        8.1f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, std.f32.NAN,
+    ]
+    let out: [u8; 5] = [0xEEu8; 5]
+    assert native_rsx_select_lod_batch(
+        cam,
+        objs,
+        thresh,
+        5u32,
+        mut out,
+    ) == 5i32
+    let expected: [u8; 5] = [0u8, 4u8, 1u8, 4u8, 4u8]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        assert out[i] == expected[i]
+        i += 1u64
+    }
+
+    // A NaN threshold is skipped; later finite tiers still match.
+    let nan_thresh: [f32; 4] = [4.0f32, std.f32.NAN, 36.0f32, 64.0f32]
+    let objs2: [f32; 12] = [
+        3.0f32, 0.0f32, 0.0f32,    // d2 = 9 -> tier 2 via t2
+        0.0f32, 0.0f32, 0.0f32,    // d2 = 0 -> tier 0
+        5.0f32, 0.0f32, 0.0f32,    // d2 = 25 -> tier 2 via t2
+        7.0f32, 0.0f32, 0.0f32,    // d2 = 49 -> tier 3 via t3
+    ]
+    let out2: [u8; 4] = [0xEEu8; 4]
+    assert native_rsx_select_lod_batch(
+        cam,
+        objs2,
+        nan_thresh,
+        4u32,
+        mut out2,
+    ) == 4i32
+    assert out2[0] == 2u8
+    assert out2[1] == 0u8
+    assert out2[2] == 2u8
+    assert out2[3] == 3u8
+
+    // All-NaN thresholds map every object to tier 4.
+    let all_nan: [f32; 4] = [
+        std.f32.NAN, std.f32.NAN, std.f32.NAN, std.f32.NAN,
+    ]
+    let out3: [u8; 4] = [0xEEu8; 4]
+    assert native_rsx_select_lod_batch(
+        cam,
+        objs2,
+        all_nan,
+        4u32,
+        mut out3,
+    ) == 4i32
+    assert out3[0] == 4u8
+    assert out3[1] == 4u8
+    assert out3[2] == 4u8
+    assert out3[3] == 4u8
+}
+
+test "cull_frustum_select_lod_batch OOB rejection and empty batch" {
+    let cam: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let thresh: [f32; 4] = [4.0f32, 16.0f32, 36.0f32, 64.0f32]
+    let objs: [f32; 15] = [0.0f32; 15]
+    let out: [u8; 4] = [0x5Au8; 4]
+
+    // Camera slice too short.
+    let short_cam: [f32; 2] = [0.0f32; 2]
+    assert native_rsx_select_lod_batch(
+        short_cam,
+        objs,
+        thresh,
+        2u32,
+        mut out,
+    ) == -1i32
+
+    // Threshold slice too short.
+    let short_thresh: [f32; 3] = [4.0f32, 16.0f32, 36.0f32]
+    assert native_rsx_select_lod_batch(
+        cam,
+        objs,
+        short_thresh,
+        2u32,
+        mut out,
+    ) == -1i32
+
+    // Object slice too short for 2 objects (needs 6, only 5 supplied).
+    let short_objs: [f32; 5] = [0.0f32; 5]
+    assert native_rsx_select_lod_batch(
+        cam,
+        short_objs,
+        thresh,
+        2u32,
+        mut out,
+    ) == -1i32
+
+    // Output slice too short for 5 objects (has 4).
+    assert native_rsx_select_lod_batch(
+        cam,
+        objs,
+        thresh,
+        5u32,
+        mut out,
+    ) == -1i32
+
+    assert native_rsx_select_lod_batch(
+        cam,
+        objs,
+        thresh,
+        0x80000000u32,
+        mut out,
+    ) == -1i32
+
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert out[i] == 0x5Au8
+        i += 1u64
+    }
+
+    // Empty batch succeeds without writing.
+    assert native_rsx_select_lod_batch(
+        cam,
+        objs,
+        thresh,
+        0u32,
+        mut out,
+    ) == 0i32
+    i = 0u64
+    while i < 4u64 {
+        assert out[i] == 0x5Au8
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "cull_frustum_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let planes: [f32; 24] = [
+        1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        0.0f32, 1.0f32, 0.0f32, 10.0f32,
+        0.0f32, -1.0f32, 0.0f32, 10.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, -1.0f32, 100.0f32,
+    ]
+
+    // AABB batch.
+    let centers: [f32; 3] = [0.0f32, 0.0f32, 50.0f32]
+    let extents: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let vis_a: [u8; 1] = [0u8; 1]
+    assert cull_fr_t_zero_alloc_aabb(
+        planes,
+        centers,
+        extents,
+        1u32,
+        mut vis_a,
+    ) == 1i32
+    assert vis_a[0] == 1u8
+
+    // Sphere batch.
+    let spheres: [f32; 4] = [0.0f32, 0.0f32, 50.0f32, 1.0f32]
+    let vis_s: [u8; 1] = [0u8; 1]
+    assert cull_fr_t_zero_alloc_sphere(
+        planes,
+        spheres,
+        1u32,
+        mut vis_s,
+    ) == 1i32
+    assert vis_s[0] == 1u8
+
+    // Hi-Z 4x4 -> 2x2.
+    let src: [f32; 16] = [
+        1.0f32, 2.0f32, 3.0f32, 4.0f32,
+        5.0f32, 6.0f32, 7.0f32, 8.0f32,
+        9.0f32, 10.0f32, 11.0f32, 12.0f32,
+        13.0f32, 14.0f32, 15.0f32, 16.0f32,
+    ]
+    let dst: [f32; 4] = [0.0f32; 4]
+    assert cull_fr_t_zero_alloc_hiz(
+        src,
+        4u32,
+        4u32,
+        mut dst,
+    ) == 4i32
+    assert dst[0] == 6.0f32
+    assert dst[3] == 16.0f32
+
+    // LOD selection.
+    let cam: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let thresh: [f32; 4] = [4.0f32, 16.0f32, 36.0f32, 64.0f32]
+    let objs: [f32; 6] = [
+        2.0f32, 0.0f32, 0.0f32,
+        6.1f32, 0.0f32, 0.0f32,
+    ]
+    let lods: [u8; 2] = [0xFFu8; 2]
+    assert cull_fr_t_zero_alloc_lod(
+        cam,
+        objs,
+        thresh,
+        2u32,
+        mut lods,
+    ) == 2i32
+    assert lods[0] == 0u8
+    assert lods[1] == 3u8
+}

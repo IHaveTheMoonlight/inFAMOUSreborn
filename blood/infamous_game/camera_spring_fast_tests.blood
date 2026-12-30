@@ -1,0 +1,569 @@
+namespace infamous_game
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// camera_spring_fast.blood
+//
+// Every test title contains "camera_spring" so
+//   blood test infamous_game -k camera_spring
+// runs the complete suite.
+//
+// Every private helper and constant in this file is prefixed with cam_t_.
+// ============================================================================
+
+@overflow(wrap)
+priv fn cam_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+@overflow(wrap)
+priv fn cam_t_mat4_mul_vec4(m: [f32], x: f32, y: f32, z: f32, w: f32) -> (f32, f32, f32, f32) {
+    let ox = m[0u64] * x + m[4u64] * y + m[8u64] * z + m[12u64] * w
+    let oy = m[1u64] * x + m[5u64] * y + m[9u64] * z + m[13u64] * w
+    let oz = m[2u64] * x + m[6u64] * y + m[10u64] * z + m[14u64] * w
+    let ow = m[3u64] * x + m[7u64] * y + m[11u64] * z + m[15u64] * w
+    (ox, oy, oz, ow)
+}
+
+// Column-major 4x4 multiply: out = a * b.
+@overflow(wrap)
+priv fn cam_t_mat4_mul(a: [f32], b: [f32], mut out: [f32]) {
+    let col: u64 = 0u64
+    while col < 4u64 {
+        let row: u64 = 0u64
+        while row < 4u64 {
+            let sum = 0.0f32
+            let k: u64 = 0u64
+            while k < 4u64 {
+                sum = sum + a[k * 4u64 + row] * b[col * 4u64 + k]
+                k += 1u64
+            }
+            out[col * 4u64 + row] = sum
+            row += 1u64
+        }
+        col += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn cam_t_plane_eval(planes: [f32], plane: u64, x: f32, y: f32, z: f32) -> f32 {
+    let base = plane * 4u64
+    planes[base] * x + planes[base + 1u64] * y + planes[base + 2u64] * z + planes[base + 3u64]
+}
+
+@overflow(wrap)
+priv fn cam_t_in_frustum(planes: [f32], x: f32, y: f32, z: f32) -> bool {
+    let p: u64 = 0u64
+    while p < 6u64 {
+        if cam_t_plane_eval(planes, p, x, y, z) < -1.0e-5f32 {
+            return false
+        }
+        p += 1u64
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn cam_t_zero_spring(
+    mut state_pv: [f32],
+    target: f32,
+    smooth_time: f32,
+    dt: f32,
+) -> i32 {
+    native_game_crit_damped_spring_step(mut state_pv, target, smooth_time, dt)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn cam_t_zero_look_at(
+    eye3: [f32],
+    target3: [f32],
+    up3: [f32],
+    mut out_mat16: [f32],
+) -> i32 {
+    native_game_look_at_rh_mat4(eye3, target3, up3, mut out_mat16)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn cam_t_zero_perspective(
+    fov_y_rad: f32,
+    aspect: f32,
+    near_z: f32,
+    far_z: f32,
+    reversed_z: u32,
+    mut out_mat16: [f32],
+) -> i32 {
+    native_game_perspective_rh_zo_mat4(
+        fov_y_rad,
+        aspect,
+        near_z,
+        far_z,
+        reversed_z,
+        mut out_mat16,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn cam_t_zero_frustum(vp16: [f32], mut out_planes24: [f32]) -> i32 {
+    native_game_extract_frustum_planes_zo(vp16, mut out_planes24)
+}
+
+// ----------------------------------------------------------------------------
+// 1. Critically-damped spring
+// ----------------------------------------------------------------------------
+
+test "camera_spring_fast spring is frame-rate invariant and non-overshooting" {
+    // One 0.1s step matches ten 0.01s steps for a moving state.
+    let one: [f32; 2] = [5.0f32, -3.0f32]
+    assert native_game_crit_damped_spring_step(mut one, 2.0f32, 0.4f32, 0.1f32) == 1i32
+
+    let many: [f32; 2] = [5.0f32, -3.0f32]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        assert native_game_crit_damped_spring_step(mut many, 2.0f32, 0.4f32, 0.01f32) == 1i32
+        i += 1u64
+    }
+    assert cam_t_approx(one[0u64], many[0u64], 1.0e-4f32)
+    assert cam_t_approx(one[1u64], many[1u64], 1.0e-4f32)
+
+    // Single large step vs 100 tiny steps on a larger time span.
+    let big: [f32; 2] = [0.0f32, 0.0f32]
+    assert native_game_crit_damped_spring_step(mut big, 1.0f32, 0.25f32, 0.5f32) == 1i32
+    let small: [f32; 2] = [0.0f32, 0.0f32]
+    let j: u64 = 0u64
+    while j < 100u64 {
+        assert native_game_crit_damped_spring_step(mut small, 1.0f32, 0.25f32, 0.005f32) == 1i32
+        j += 1u64
+    }
+    assert cam_t_approx(big[0u64], small[0u64], 1.0e-4f32)
+    assert cam_t_approx(big[1u64], small[1u64], 1.0e-4f32)
+
+    // Convergence without overshoot for a step target.
+    let s: [f32; 2] = [0.0f32, 0.0f32]
+    let prev = 0.0f32
+    let step: u64 = 0u64
+    while step < 240u64 {
+        let before = s[0u64]
+        assert native_game_crit_damped_spring_step(mut s, 10.0f32, 0.2f32, 1.0f32 / 60.0f32) == 1i32
+        assert s[0u64] <= 10.0f32 + 1.0e-4f32
+        assert s[0u64] >= before - 1.0e-5f32
+        prev = s[0u64]
+        step += 1u64
+    }
+    assert prev <= 10.0f32 + 1.0e-4f32
+    assert cam_t_approx(s[0u64], 10.0f32, 1.0e-3f32)
+    assert cam_t_approx(s[1u64], 0.0f32, 1.0e-3f32)
+
+    // Zero dt is the identity.
+    let zero_dt: [f32; 2] = [3.5f32, -1.25f32]
+    assert native_game_crit_damped_spring_step(mut zero_dt, 9.0f32, 0.3f32, 0.0f32) == 1i32
+    assert zero_dt[0u64] == 3.5f32 && zero_dt[1u64] == -1.25f32
+}
+
+test "camera_spring_fast spring rejects invalid inputs without modifying state" {
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+
+    let short: [f32; 1] = [1.0f32]
+    assert native_game_crit_damped_spring_step(mut short, 0.0f32, 0.2f32, 0.1f32) == -1i32
+    assert short[0u64] == 1.0f32
+
+    let s: [f32; 2] = [4.0f32, 2.0f32]
+    assert native_game_crit_damped_spring_step(mut s, 0.0f32, 1.0e-5f32, 0.1f32) == -1i32
+    assert native_game_crit_damped_spring_step(mut s, 0.0f32, 0.0f32, 0.1f32) == -1i32
+    assert native_game_crit_damped_spring_step(mut s, 0.0f32, -0.2f32, 0.1f32) == -1i32
+    assert native_game_crit_damped_spring_step(mut s, 0.0f32, 0.2f32, -0.01f32) == -1i32
+    assert native_game_crit_damped_spring_step(mut s, nan, 0.2f32, 0.1f32) == -1i32
+    assert native_game_crit_damped_spring_step(mut s, inf, 0.2f32, 0.1f32) == -1i32
+    assert native_game_crit_damped_spring_step(mut s, 0.0f32, nan, 0.1f32) == -1i32
+    assert native_game_crit_damped_spring_step(mut s, 0.0f32, 0.2f32, nan) == -1i32
+    assert native_game_crit_damped_spring_step(mut s, 0.0f32, 0.2f32, inf) == -1i32
+    assert s[0u64] == 4.0f32 && s[1u64] == 2.0f32
+
+    let bad_state: [f32; 2] = [nan, 0.0f32]
+    assert native_game_crit_damped_spring_step(mut bad_state, 0.0f32, 0.2f32, 0.1f32) == -1i32
+    assert std.f32.is_nan(bad_state[0u64]) && bad_state[1u64] == 0.0f32
+
+    let bad_vel: [f32; 2] = [0.0f32, inf]
+    assert native_game_crit_damped_spring_step(mut bad_vel, 0.0f32, 0.2f32, 0.1f32) == -1i32
+    assert bad_vel[0u64] == 0.0f32 && !std.f32.is_finite(bad_vel[1u64])
+}
+
+// ----------------------------------------------------------------------------
+// 2. Right-handed look-at matrix
+// ----------------------------------------------------------------------------
+
+test "camera_spring_fast look_at maps eye to origin and target to -Z" {
+    let eye: [f32; 3] = [0.0f32, 0.0f32, 5.0f32]
+    let target: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let up: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let m: [f32; 16] = [0.0f32; 16]
+    assert native_game_look_at_rh_mat4(eye, target, up, mut m) == 1i32
+
+    let (ex, ey, ez, ew) = cam_t_mat4_mul_vec4(m, 0.0f32, 0.0f32, 5.0f32, 1.0f32)
+    assert cam_t_approx(ex, 0.0f32, 1.0e-5f32)
+    assert cam_t_approx(ey, 0.0f32, 1.0e-5f32)
+    assert cam_t_approx(ez, 0.0f32, 1.0e-5f32)
+    assert cam_t_approx(ew, 1.0f32, 1.0e-5f32)
+
+    let (tx, ty, tz, tw) = cam_t_mat4_mul_vec4(m, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert cam_t_approx(tx, 0.0f32, 1.0e-5f32)
+    assert cam_t_approx(ty, 0.0f32, 1.0e-5f32)
+    assert cam_t_approx(tz, -5.0f32, 1.0e-5f32)
+    assert cam_t_approx(tw, 1.0f32, 1.0e-5f32)
+
+    // Arbitrary eye/target/up: eye -> 0, target -> (0, 0, -dist).
+    let eye2: [f32; 3] = [3.0f32, -2.0f32, 7.0f32]
+    let target2: [f32; 3] = [4.0f32, 1.0f32, 3.0f32]
+    let up2: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let m2: [f32; 16] = [0.0f32; 16]
+    assert native_game_look_at_rh_mat4(eye2, target2, up2, mut m2) == 1i32
+    let dist = std.f32.sqrt(1.0f32 + 9.0f32 + 16.0f32)
+
+    let (e2x, e2y, e2z, e2w) = cam_t_mat4_mul_vec4(m2, 3.0f32, -2.0f32, 7.0f32, 1.0f32)
+    assert cam_t_approx(e2x, 0.0f32, 1.0e-4f32)
+    assert cam_t_approx(e2y, 0.0f32, 1.0e-4f32)
+    assert cam_t_approx(e2z, 0.0f32, 1.0e-4f32)
+    assert cam_t_approx(e2w, 1.0f32, 1.0e-4f32)
+
+    let (t2x, t2y, t2z, t2w) = cam_t_mat4_mul_vec4(m2, 4.0f32, 1.0f32, 3.0f32, 1.0f32)
+    assert cam_t_approx(t2x, 0.0f32, 1.0e-4f32)
+    assert cam_t_approx(t2y, 0.0f32, 1.0e-4f32)
+    assert cam_t_approx(t2z, -dist, 1.0e-4f32)
+    assert cam_t_approx(t2w, 1.0f32, 1.0e-4f32)
+
+    // Translation column matches -dot(basis, eye).
+    assert cam_t_approx(m2[15u64], 1.0f32, 1.0e-6f32)
+}
+
+test "camera_spring_fast look_at rejects invalid and degenerate inputs" {
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let eye: [f32; 3] = [0.0f32, 0.0f32, 5.0f32]
+    let target: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let up: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let short2: [f32; 2] = [0.0f32, 0.0f32]
+    let out: [f32; 16] = [7.0f32; 16]
+
+    assert native_game_look_at_rh_mat4(short2, target, up, mut out) == -1i32
+    assert native_game_look_at_rh_mat4(eye, short2, up, mut out) == -1i32
+    assert native_game_look_at_rh_mat4(eye, target, short2, mut out) == -1i32
+    let short_out: [f32; 15] = [7.0f32; 15]
+    assert native_game_look_at_rh_mat4(eye, target, up, mut short_out) == -1i32
+    assert short_out[0u64] == 7.0f32
+
+    let eye_nan: [f32; 3] = [nan, 0.0f32, 5.0f32]
+    let target_inf: [f32; 3] = [0.0f32, inf, 0.0f32]
+    let up_nan: [f32; 3] = [0.0f32, nan, 0.0f32]
+    assert native_game_look_at_rh_mat4(eye_nan, target, up, mut out) == -1i32
+    assert native_game_look_at_rh_mat4(eye, target_inf, up, mut out) == -1i32
+    assert native_game_look_at_rh_mat4(eye, target, up_nan, mut out) == -1i32
+
+    // target == eye: degenerate forward vector.
+    let same: [f32; 3] = [0.0f32, 0.0f32, 5.0f32]
+    assert native_game_look_at_rh_mat4(eye, same, up, mut out) == -1i32
+
+    // up parallel to forward: degenerate side vector.
+    let target_z: [f32; 3] = [0.0f32, 0.0f32, 4.0f32]
+    let up_z: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    assert native_game_look_at_rh_mat4(eye, target_z, up_z, mut out) == -1i32
+
+    // Zero up vector.
+    let up_zero: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    assert native_game_look_at_rh_mat4(eye, target, up_zero, mut out) == -1i32
+
+    // Every rejection must leave the output untouched.
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert out[i] == 7.0f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. Perspective matrices ([0, 1] and reversed-Z)
+// ----------------------------------------------------------------------------
+
+test "camera_spring_fast perspective maps near/far for standard and reversed Z" {
+    let fov = 1.5707964f32 // pi / 2, tan(fov / 2) = 1
+    let aspect = 16.0f32 / 9.0f32
+    let near_z = 0.5f32
+    let far_z = 50.0f32
+
+    let m: [f32; 16] = [0.0f32; 16]
+    assert native_game_perspective_rh_zo_mat4(fov, aspect, near_z, far_z, 0u32, mut m) == 1i32
+    assert cam_t_approx(m[0u64], 1.0f32 / aspect, 1.0e-5f32)
+    assert cam_t_approx(m[5u64], 1.0f32, 1.0e-5f32)
+    assert m[11u64] == -1.0f32
+    assert cam_t_approx(m[10u64], far_z / (near_z - far_z), 1.0e-5f32)
+    assert cam_t_approx(m[14u64], (far_z * near_z) / (near_z - far_z), 1.0e-5f32)
+
+    // -near -> 0.0, -far -> 1.0.
+    let (nx, ny, nz, nw) = cam_t_mat4_mul_vec4(m, 0.0f32, 0.0f32, -near_z, 1.0f32)
+    assert cam_t_approx(nx / nw, 0.0f32, 1.0e-5f32)
+    assert cam_t_approx(ny / nw, 0.0f32, 1.0e-5f32)
+    assert cam_t_approx(nz / nw, 0.0f32, 1.0e-5f32)
+    assert cam_t_approx(nw, near_z, 1.0e-5f32)
+
+    let (fx, fy, fz, fw) = cam_t_mat4_mul_vec4(m, 0.0f32, 0.0f32, -far_z, 1.0f32)
+    assert cam_t_approx(fx / fw, 0.0f32, 1.0e-5f32)
+    assert cam_t_approx(fy / fw, 0.0f32, 1.0e-5f32)
+    assert cam_t_approx(fz / fw, 1.0f32, 1.0e-5f32)
+    assert cam_t_approx(fw, far_z, 1.0e-5f32)
+
+    // A point at the top-right near corner maps to NDC (1, 1, 0).
+    let (cx, cy, cz, cw) = cam_t_mat4_mul_vec4(
+        m,
+        aspect * near_z,
+        near_z,
+        -near_z,
+        1.0f32,
+    )
+    assert cam_t_approx(cx / cw, 1.0f32, 1.0e-5f32)
+    assert cam_t_approx(cy / cw, 1.0f32, 1.0e-5f32)
+    assert cam_t_approx(cz / cw, 0.0f32, 1.0e-5f32)
+
+    // Reversed-Z: -near -> 1.0, -far -> 0.0.
+    let mr: [f32; 16] = [0.0f32; 16]
+    assert native_game_perspective_rh_zo_mat4(fov, aspect, near_z, far_z, 1u32, mut mr) == 1i32
+    assert cam_t_approx(mr[10u64], near_z / (far_z - near_z), 1.0e-5f32)
+    assert cam_t_approx(mr[14u64], (far_z * near_z) / (far_z - near_z), 1.0e-5f32)
+    assert mr[11u64] == -1.0f32
+
+    let (rnx, rny, rnz, rnw) = cam_t_mat4_mul_vec4(mr, 0.0f32, 0.0f32, -near_z, 1.0f32)
+    assert cam_t_approx(rnx / rnw, 0.0f32, 1.0e-5f32)
+    assert cam_t_approx(rny / rnw, 0.0f32, 1.0e-5f32)
+    assert cam_t_approx(rnz / rnw, 1.0f32, 1.0e-5f32)
+    assert cam_t_approx(rnw, near_z, 1.0e-5f32)
+
+    let (rfx, rfy, rfz, rfw) = cam_t_mat4_mul_vec4(mr, 0.0f32, 0.0f32, -far_z, 1.0f32)
+    assert cam_t_approx(rfx / rfw, 0.0f32, 1.0e-5f32)
+    assert cam_t_approx(rfy / rfw, 0.0f32, 1.0e-5f32)
+    assert cam_t_approx(rfz / rfw, 0.0f32, 1.0e-5f32)
+    assert cam_t_approx(rfw, far_z, 1.0e-5f32)
+}
+
+test "camera_spring_fast perspective rejects invalid parameters and OOB" {
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let out: [f32; 16] = [7.0f32; 16]
+
+    assert native_game_perspective_rh_zo_mat4(0.01f32, 1.0f32, 0.1f32, 10.0f32, 0u32, mut out) == -1i32
+    assert native_game_perspective_rh_zo_mat4(3.13f32, 1.0f32, 0.1f32, 10.0f32, 0u32, mut out) == -1i32
+    assert native_game_perspective_rh_zo_mat4(0.0f32, 1.0f32, 0.1f32, 10.0f32, 0u32, mut out) == -1i32
+    assert native_game_perspective_rh_zo_mat4(4.0f32, 1.0f32, 0.1f32, 10.0f32, 0u32, mut out) == -1i32
+    assert native_game_perspective_rh_zo_mat4(1.0f32, 1.0e-4f32, 0.1f32, 10.0f32, 0u32, mut out) == -1i32
+    assert native_game_perspective_rh_zo_mat4(1.0f32, 0.0f32, 0.1f32, 10.0f32, 0u32, mut out) == -1i32
+    assert native_game_perspective_rh_zo_mat4(1.0f32, -1.0f32, 0.1f32, 10.0f32, 0u32, mut out) == -1i32
+    assert native_game_perspective_rh_zo_mat4(1.0f32, 1.0f32, 0.0f32, 10.0f32, 0u32, mut out) == -1i32
+    assert native_game_perspective_rh_zo_mat4(1.0f32, 1.0f32, -0.1f32, 10.0f32, 0u32, mut out) == -1i32
+    assert native_game_perspective_rh_zo_mat4(1.0f32, 1.0f32, 10.0f32, 10.0f32, 0u32, mut out) == -1i32
+    assert native_game_perspective_rh_zo_mat4(1.0f32, 1.0f32, 10.0f32, 9.0f32, 0u32, mut out) == -1i32
+    assert native_game_perspective_rh_zo_mat4(nan, 1.0f32, 0.1f32, 10.0f32, 0u32, mut out) == -1i32
+    assert native_game_perspective_rh_zo_mat4(1.0f32, inf, 0.1f32, 10.0f32, 0u32, mut out) == -1i32
+    assert native_game_perspective_rh_zo_mat4(1.0f32, 1.0f32, nan, 10.0f32, 0u32, mut out) == -1i32
+    assert native_game_perspective_rh_zo_mat4(1.0f32, 1.0f32, 0.1f32, inf, 0u32, mut out) == -1i32
+
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert out[i] == 7.0f32
+        i += 1u64
+    }
+
+    let short_out: [f32; 15] = [7.0f32; 15]
+    assert native_game_perspective_rh_zo_mat4(1.0f32, 1.0f32, 0.1f32, 10.0f32, 0u32, mut short_out) == -1i32
+    assert short_out[0u64] == 7.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 4. Gribb-Hartmann frustum planes ([0, 1] clip depth)
+// ----------------------------------------------------------------------------
+
+test "camera_spring_fast frustum planes classify inside and outside points" {
+    let eye: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let target: [f32; 3] = [0.0f32, 0.0f32, -1.0f32]
+    let up: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let view: [f32; 16] = [0.0f32; 16]
+    assert native_game_look_at_rh_mat4(eye, target, up, mut view) == 1i32
+
+    let proj: [f32; 16] = [0.0f32; 16]
+    assert native_game_perspective_rh_zo_mat4(
+        1.5707964f32,
+        1.0f32,
+        1.0f32,
+        10.0f32,
+        0u32,
+        mut proj,
+    ) == 1i32
+
+    let vp: [f32; 16] = [0.0f32; 16]
+    cam_t_mat4_mul(proj, view, mut vp)
+
+    let planes: [f32; 24] = [0.0f32; 24]
+    assert native_game_extract_frustum_planes_zo(vp, mut planes) == 1i32
+
+    // Every plane must be finite and unit-length.
+    let p: u64 = 0u64
+    while p < 6u64 {
+        let base = p * 4u64
+        let a = planes[base]
+        let b = planes[base + 1u64]
+        let c = planes[base + 2u64]
+        let d = planes[base + 3u64]
+        assert std.f32.is_finite(a) && std.f32.is_finite(b)
+        assert std.f32.is_finite(c) && std.f32.is_finite(d)
+        let len = std.f32.sqrt(a * a + b * b + c * c)
+        assert cam_t_approx(len, 1.0f32, 1.0e-5f32)
+        p += 1u64
+    }
+
+    // Points inside the frustum.
+    assert cam_t_in_frustum(planes, 0.0f32, 0.0f32, -5.0f32)
+    assert cam_t_in_frustum(planes, 4.0f32, 4.0f32, -5.0f32)
+    assert cam_t_in_frustum(planes, -4.0f32, -4.0f32, -5.0f32)
+    assert cam_t_in_frustum(planes, 0.0f32, 0.0f32, -1.0f32)
+    assert cam_t_in_frustum(planes, 0.0f32, 0.0f32, -10.0f32)
+
+    // Points outside each individual plane.
+    assert !cam_t_in_frustum(planes, -6.0f32, 0.0f32, -5.0f32) // left
+    assert !cam_t_in_frustum(planes, 6.0f32, 0.0f32, -5.0f32) // right
+    assert !cam_t_in_frustum(planes, 0.0f32, -6.0f32, -5.0f32) // bottom
+    assert !cam_t_in_frustum(planes, 0.0f32, 6.0f32, -5.0f32) // top
+    assert !cam_t_in_frustum(planes, 0.0f32, 0.0f32, 0.5f32) // behind near
+    assert !cam_t_in_frustum(planes, 0.0f32, 0.0f32, -11.0f32) // beyond far
+
+    // Specific plane signs at the expected boundary points.
+    assert cam_t_plane_eval(planes, 0u64, -6.0f32, 0.0f32, -5.0f32) < 0.0f32
+    assert cam_t_plane_eval(planes, 1u64, 6.0f32, 0.0f32, -5.0f32) < 0.0f32
+    assert cam_t_plane_eval(planes, 2u64, 0.0f32, -6.0f32, -5.0f32) < 0.0f32
+    assert cam_t_plane_eval(planes, 3u64, 0.0f32, 6.0f32, -5.0f32) < 0.0f32
+    assert cam_t_plane_eval(planes, 4u64, 0.0f32, 0.0f32, 0.5f32) < 0.0f32
+    assert cam_t_plane_eval(planes, 5u64, 0.0f32, 0.0f32, -11.0f32) < 0.0f32
+
+    // Reversed-Z VP produces the same frustum classification.
+    let proj_r: [f32; 16] = [0.0f32; 16]
+    assert native_game_perspective_rh_zo_mat4(
+        1.5707964f32,
+        1.0f32,
+        1.0f32,
+        10.0f32,
+        1u32,
+        mut proj_r,
+    ) == 1i32
+    let vp_r: [f32; 16] = [0.0f32; 16]
+    cam_t_mat4_mul(proj_r, view, mut vp_r)
+    let planes_r: [f32; 24] = [0.0f32; 24]
+    assert native_game_extract_frustum_planes_zo(vp_r, mut planes_r) == 1i32
+    assert cam_t_in_frustum(planes_r, 0.0f32, 0.0f32, -5.0f32)
+    assert cam_t_in_frustum(planes_r, 4.0f32, 4.0f32, -5.0f32)
+    assert !cam_t_in_frustum(planes_r, 6.0f32, 0.0f32, -5.0f32)
+    assert !cam_t_in_frustum(planes_r, 0.0f32, 0.0f32, -11.0f32)
+}
+
+test "camera_spring_fast frustum extractor rejects OOB NaN and degenerate input" {
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let identity: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let out: [f32; 24] = [7.0f32; 24]
+
+    let short_vp: [f32; 15] = [0.0f32; 15]
+    assert native_game_extract_frustum_planes_zo(short_vp, mut out) == -1i32
+    let short_out: [f32; 23] = [7.0f32; 23]
+    assert native_game_extract_frustum_planes_zo(identity, mut short_out) == -1i32
+    assert short_out[0u64] == 7.0f32
+
+    let nan_vp: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, nan, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    assert native_game_extract_frustum_planes_zo(nan_vp, mut out) == -1i32
+
+    let inf_vp: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, inf,
+    ]
+    assert native_game_extract_frustum_planes_zo(inf_vp, mut out) == -1i32
+
+    // All-zero matrix: every plane normal is degenerate.
+    let zero_vp: [f32; 16] = [0.0f32; 16]
+    assert native_game_extract_frustum_planes_zo(zero_vp, mut out) == -1i32
+
+    // Every rejection must leave the output untouched.
+    let i: u64 = 0u64
+    while i < 24u64 {
+        assert out[i] == 7.0f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5. Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "camera_spring_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // Spring.
+    let s: [f32; 2] = [0.0f32, 0.0f32]
+    assert cam_t_zero_spring(mut s, 1.0f32, 0.2f32, 0.1f32) == 1i32
+    assert std.f32.is_finite(s[0u64]) && std.f32.is_finite(s[1u64])
+
+    // Look-at.
+    let eye: [f32; 3] = [0.0f32, 0.0f32, 5.0f32]
+    let target: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let up: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let view: [f32; 16] = [0.0f32; 16]
+    assert cam_t_zero_look_at(eye, target, up, mut view) == 1i32
+    let (vx, vy, vz, vw) = cam_t_mat4_mul_vec4(view, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert cam_t_approx(vx, 0.0f32, 1.0e-5f32)
+    assert cam_t_approx(vy, 0.0f32, 1.0e-5f32)
+    assert cam_t_approx(vz, -5.0f32, 1.0e-5f32)
+    assert cam_t_approx(vw, 1.0f32, 1.0e-5f32)
+
+    // Perspective.
+    let proj: [f32; 16] = [0.0f32; 16]
+    assert cam_t_zero_perspective(1.5707964f32, 1.0f32, 1.0f32, 10.0f32, 0u32, mut proj) == 1i32
+    let (px, py, pz, pw) = cam_t_mat4_mul_vec4(proj, 0.0f32, 0.0f32, -1.0f32, 1.0f32)
+    assert cam_t_approx(px / pw, 0.0f32, 1.0e-5f32)
+    assert cam_t_approx(py / pw, 0.0f32, 1.0e-5f32)
+    assert cam_t_approx(pz / pw, 0.0f32, 1.0e-5f32)
+
+    // Frustum.
+    let vp: [f32; 16] = [0.0f32; 16]
+    cam_t_mat4_mul(proj, view, mut vp)
+    let planes: [f32; 24] = [0.0f32; 24]
+    assert cam_t_zero_frustum(vp, mut planes) == 1i32
+    assert cam_t_in_frustum(planes, 0.0f32, 0.0f32, -5.0f32)
+    assert !cam_t_in_frustum(planes, 11.0f32, 0.0f32, -5.0f32)
+
+    // Rejection paths also stay allocation-free.
+    let bad_spring: [f32; 2] = [0.0f32, 0.0f32]
+    assert cam_t_zero_spring(mut bad_spring, 1.0f32, 0.0f32, 0.1f32) == -1i32
+    let bad_view: [f32; 16] = [0.0f32; 16]
+    let same: [f32; 3] = [0.0f32, 0.0f32, 5.0f32]
+    assert cam_t_zero_look_at(eye, same, up, mut bad_view) == -1i32
+    let bad_proj: [f32; 16] = [0.0f32; 16]
+    assert cam_t_zero_perspective(1.0f32, 1.0f32, 10.0f32, 10.0f32, 0u32, mut bad_proj) == -1i32
+    let zero_vp: [f32; 16] = [0.0f32; 16]
+    let bad_planes: [f32; 24] = [0.0f32; 24]
+    assert cam_t_zero_frustum(zero_vp, mut bad_planes) == -1i32
+}

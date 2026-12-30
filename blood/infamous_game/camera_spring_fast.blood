@@ -1,0 +1,337 @@
+namespace infamous_game
+
+// ============================================================================
+// Portable Camera & Frame-Rate-Independent Spring Kernels (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation camera math built only from portable
+// scalar std.f32 / std.u32 operations. No x86, AVX, GPU-vendor, or backend
+// specific intrinsics are used: the same code runs on every CPU and GPU
+// backend Blood targets.
+//
+//   - Analytical critically-damped spring step (frame-rate independent)
+//   - Right-handed look-at view matrix (column-major)
+//   - Right-handed [0, 1] and reversed-Z perspective matrices (column-major)
+//   - Gribb-Hartmann 6-plane frustum extractor for [0, 1] clip depth
+//
+// Every public kernel is @budget(max_heap_allocs: 0) and @overflow(wrap),
+// validates all slice bounds and input values up front, and returns -1i32
+// without modifying outputs on out-of-bounds, non-finite, or degenerate input.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn cam_fast_plane_len(a: f32, b: f32, c: f32) -> f32 {
+    std.f32.sqrt(a * a + b * b + c * c)
+}
+
+// Raw (unnormalized) Gribb-Hartmann plane for [0, 1] clip depth from a
+// column-major view-projection matrix. Planes are ordered:
+//   0 left, 1 right, 2 bottom, 3 top, 4 near, 5 far.
+// Rows of a column-major matrix are r_i = [m[0*4+i], m[1*4+i], m[2*4+i], m[3*4+i]].
+@inline
+@overflow(wrap)
+priv fn cam_fast_raw_plane(vp16: [f32], plane: u32) -> (f32, f32, f32, f32) {
+    let r0a = vp16[0u64]
+    let r0b = vp16[4u64]
+    let r0c = vp16[8u64]
+    let r0d = vp16[12u64]
+
+    let r1a = vp16[1u64]
+    let r1b = vp16[5u64]
+    let r1c = vp16[9u64]
+    let r1d = vp16[13u64]
+
+    let r2a = vp16[2u64]
+    let r2b = vp16[6u64]
+    let r2c = vp16[10u64]
+    let r2d = vp16[14u64]
+
+    let r3a = vp16[3u64]
+    let r3b = vp16[7u64]
+    let r3c = vp16[11u64]
+    let r3d = vp16[15u64]
+
+    if plane == 0u32 {
+        // left = r3 + r0
+        (r3a + r0a, r3b + r0b, r3c + r0c, r3d + r0d)
+    } else if plane == 1u32 {
+        // right = r3 - r0
+        (r3a - r0a, r3b - r0b, r3c - r0c, r3d - r0d)
+    } else if plane == 2u32 {
+        // bottom = r3 + r1
+        (r3a + r1a, r3b + r1b, r3c + r1c, r3d + r1d)
+    } else if plane == 3u32 {
+        // top = r3 - r1
+        (r3a - r1a, r3b - r1b, r3c - r1c, r3d - r1d)
+    } else if plane == 4u32 {
+        // near = r2 (z >= 0 in [0, 1] clip space)
+        (r2a, r2b, r2c, r2d)
+    } else {
+        // far = r3 - r2 (z <= w in [0, 1] clip space)
+        (r3a - r2a, r3b - r2b, r3c - r2c, r3d - r2d)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1. Analytical critically-damped spring step.
+//
+// state_pv[0..2] holds [position, velocity]. Uses the exact closed-form
+// solution for a critically-damped spring (omega = 2 / smooth_time), so the
+// trajectory is independent of how the elapsed time is subdivided into steps.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_crit_damped_spring_step(
+    mut state_pv: [f32],
+    target: f32,
+    smooth_time: f32,
+    dt: f32,
+) -> i32 {
+    if state_pv.len() < 2u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(target)
+        || !std.f32.is_finite(smooth_time)
+        || !std.f32.is_finite(dt)
+        || smooth_time <= 1.0e-5f32
+        || dt < 0.0f32
+    {
+        return -1i32
+    }
+    let pos = state_pv[0u64]
+    let vel = state_pv[1u64]
+    if !std.f32.is_finite(pos) || !std.f32.is_finite(vel) {
+        return -1i32
+    }
+
+    let omega = 2.0f32 / smooth_time
+    let x = omega * dt
+    let exp_term = std.f32.exp(-x)
+    let delta = pos - target
+    let temp = (vel + omega * delta) * dt
+    let new_vel = (vel - omega * temp) * exp_term
+    let new_pos = target + (delta + temp) * exp_term
+
+    if !std.f32.is_finite(new_pos) || !std.f32.is_finite(new_vel) {
+        return -1i32
+    }
+    state_pv[0u64] = new_pos
+    state_pv[1u64] = new_vel
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Right-handed look-at view matrix (column-major).
+//
+//   f = normalize(target - eye)
+//   s = normalize(cross(f, up))
+//   u = cross(s, f)
+//
+// Maps eye to (0, 0, 0) and target to (0, 0, -|target - eye|).
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_look_at_rh_mat4(
+    eye3: [f32],
+    target3: [f32],
+    up3: [f32],
+    mut out_mat16: [f32],
+) -> i32 {
+    if eye3.len() < 3u64 || target3.len() < 3u64 || up3.len() < 3u64 || out_mat16.len() < 16u64 {
+        return -1i32
+    }
+
+    let ex = eye3[0u64]
+    let ey = eye3[1u64]
+    let ez = eye3[2u64]
+    let tx = target3[0u64]
+    let ty = target3[1u64]
+    let tz = target3[2u64]
+    let ux = up3[0u64]
+    let uy = up3[1u64]
+    let uz = up3[2u64]
+
+    if !std.f32.is_finite(ex) || !std.f32.is_finite(ey) || !std.f32.is_finite(ez)
+        || !std.f32.is_finite(tx) || !std.f32.is_finite(ty) || !std.f32.is_finite(tz)
+        || !std.f32.is_finite(ux) || !std.f32.is_finite(uy) || !std.f32.is_finite(uz)
+    {
+        return -1i32
+    }
+
+    let fx0 = tx - ex
+    let fy0 = ty - ey
+    let fz0 = tz - ez
+    let f_len = cam_fast_plane_len(fx0, fy0, fz0)
+    if !std.f32.is_finite(f_len) || f_len <= 1.0e-6f32 {
+        return -1i32
+    }
+    let inv_f = 1.0f32 / f_len
+    let fx = fx0 * inv_f
+    let fy = fy0 * inv_f
+    let fz = fz0 * inv_f
+
+    // s = normalize(cross(f, up))
+    let sx0 = fy * uz - fz * uy
+    let sy0 = fz * ux - fx * uz
+    let sz0 = fx * uy - fy * ux
+    let s_len = cam_fast_plane_len(sx0, sy0, sz0)
+    if !std.f32.is_finite(s_len) || s_len <= 1.0e-6f32 {
+        return -1i32
+    }
+    let inv_s = 1.0f32 / s_len
+    let sx = sx0 * inv_s
+    let sy = sy0 * inv_s
+    let sz = sz0 * inv_s
+
+    // u = cross(s, f)
+    let ux0 = sy * fz - sz * fy
+    let uy0 = sz * fx - sx * fz
+    let uz0 = sx * fy - sy * fx
+
+    let txv = -(sx * ex + sy * ey + sz * ez)
+    let tyv = -(ux0 * ex + uy0 * ey + uz0 * ez)
+    let tzv = fx * ex + fy * ey + fz * ez
+
+    // Column 0.
+    out_mat16[0u64] = sx
+    out_mat16[1u64] = ux0
+    out_mat16[2u64] = -fx
+    out_mat16[3u64] = 0.0f32
+    // Column 1.
+    out_mat16[4u64] = sy
+    out_mat16[5u64] = uy0
+    out_mat16[6u64] = -fy
+    out_mat16[7u64] = 0.0f32
+    // Column 2.
+    out_mat16[8u64] = sz
+    out_mat16[9u64] = uz0
+    out_mat16[10u64] = -fz
+    out_mat16[11u64] = 0.0f32
+    // Column 3 (translation).
+    out_mat16[12u64] = txv
+    out_mat16[13u64] = tyv
+    out_mat16[14u64] = tzv
+    out_mat16[15u64] = 1.0f32
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Right-handed perspective matrix (column-major) for [0, 1] clip depth.
+//
+// reversed_z == 0 maps -near -> 0.0 and -far -> 1.0.
+// reversed_z != 0 maps -near -> 1.0 and -far -> 0.0.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_perspective_rh_zo_mat4(
+    fov_y_rad: f32,
+    aspect: f32,
+    near_z: f32,
+    far_z: f32,
+    reversed_z: u32,
+    mut out_mat16: [f32],
+) -> i32 {
+    if out_mat16.len() < 16u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(fov_y_rad)
+        || !std.f32.is_finite(aspect)
+        || !std.f32.is_finite(near_z)
+        || !std.f32.is_finite(far_z)
+        || fov_y_rad <= 0.01f32
+        || fov_y_rad >= 3.13f32
+        || aspect <= 1.0e-4f32
+        || near_z <= 0.0f32
+        || far_z <= near_z
+    {
+        return -1i32
+    }
+
+    let f = 1.0f32 / std.f32.tan(fov_y_rad * 0.5f32)
+    let m0 = f / aspect
+    let m5 = f
+
+    let m10: f32 = if reversed_z == 0u32 {
+        far_z / (near_z - far_z)
+    } else {
+        near_z / (far_z - near_z)
+    }
+    let m14: f32 = if reversed_z == 0u32 {
+        (far_z * near_z) / (near_z - far_z)
+    } else {
+        (far_z * near_z) / (far_z - near_z)
+    }
+
+    if !std.f32.is_finite(f) || !std.f32.is_finite(m0)
+        || !std.f32.is_finite(m10) || !std.f32.is_finite(m14)
+    {
+        return -1i32
+    }
+
+    // Zero the matrix, then fill the non-zero entries.
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out_mat16[i] = 0.0f32
+        i += 1u64
+    }
+    out_mat16[0u64] = m0
+    out_mat16[5u64] = m5
+    out_mat16[10u64] = m10
+    out_mat16[11u64] = -1.0f32
+    out_mat16[14u64] = m14
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 4. Gribb-Hartmann 6-plane frustum extractor for [0, 1] clip depth.
+//
+// Extracts inward-pointing normalized planes [left, right, bottom, top, near,
+// far], each stored as (a, b, c, d) so that a*x + b*y + c*z + d >= 0 for points
+// inside the frustum.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_extract_frustum_planes_zo(
+    vp16: [f32],
+    mut out_planes24: [f32],
+) -> i32 {
+    if vp16.len() < 16u64 || out_planes24.len() < 24u64 {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if !std.f32.is_finite(vp16[i]) {
+            return -1i32
+        }
+        i += 1u64
+    }
+
+    // First pass: validate every plane normal before touching the output.
+    let p: u32 = 0u32
+    while p < 6u32 {
+        let (a, b, c, d) = cam_fast_raw_plane(vp16, p)
+        let len = cam_fast_plane_len(a, b, c)
+        if !std.f32.is_finite(a) || !std.f32.is_finite(b)
+            || !std.f32.is_finite(c) || !std.f32.is_finite(d)
+            || !std.f32.is_finite(len) || len <= 1.0e-8f32
+        {
+            return -1i32
+        }
+        p += 1u32
+    }
+
+    // Second pass: normalize and store.
+    let q: u32 = 0u32
+    while q < 6u32 {
+        let (a, b, c, d) = cam_fast_raw_plane(vp16, q)
+        let inv_len = 1.0f32 / cam_fast_plane_len(a, b, c)
+        let base = q.to_u64() * 4u64
+        out_planes24[base] = a * inv_len
+        out_planes24[base + 1u64] = b * inv_len
+        out_planes24[base + 2u64] = c * inv_len
+        out_planes24[base + 3u64] = d * inv_len
+        q += 1u32
+    }
+    1i32
+}

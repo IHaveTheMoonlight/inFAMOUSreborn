@@ -1,0 +1,245 @@
+namespace ps3_core
+
+// ============================================================================
+// Portable Deterministic UTF-8 <-> UTF-16 Conversion & Validation Kernels
+//
+// Hardware-agnostic, zero-allocation implementations using only portable
+// `std.u16`, `std.u32` and `std.u64` operations. Strict RFC 3629 UTF-8
+// validation (rejects overlong forms, UTF-16 surrogates and values above
+// U+10FFFF) and strict UTF-16 surrogate-pair validation. Every public kernel
+// validates all slice bounds upfront, returns -1 without touching outputs on
+// OOB input, and runs with `@budget(max_heap_allocs: 0)` / `@overflow(wrap)`.
+// ============================================================================
+
+// Decode and strictly validate one RFC 3629 UTF-8 scalar value starting at
+// `pos` within `src[0..n]`. Returns (codepoint, next_pos) on success, or
+// (-1i32, pos) when the sequence is malformed, overlong, a surrogate, above
+// U+10FFFF, or truncated at `n`.
+@inline
+@overflow(wrap)
+priv fn utf_k_decode_utf8(src: [u8], n: u64, pos: u64) -> (i32, u64) {
+    let b0 = src[pos]
+    if b0 <= 0x7Fu8 {
+        return (b0.to_i32(), pos + 1u64)
+    }
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        if pos + 2u64 > n {
+            return (-1i32, pos)
+        }
+        let b1 = src[pos + 1u64]
+        if (b1 & 0xC0u8) != 0x80u8 {
+            return (-1i32, pos)
+        }
+        let cp: u32 = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+        return (cp.to_i32(), pos + 2u64)
+    }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        if pos + 3u64 > n {
+            return (-1i32, pos)
+        }
+        let b1 = src[pos + 1u64]
+        let b2 = src[pos + 2u64]
+        if (b2 & 0xC0u8) != 0x80u8 {
+            return (-1i32, pos)
+        }
+        if b0 == 0xE0u8 {
+            if b1 < 0xA0u8 || b1 > 0xBFu8 {
+                return (-1i32, pos)
+            }
+        } else if b0 == 0xEDu8 {
+            if b1 < 0x80u8 || b1 > 0x9Fu8 {
+                return (-1i32, pos)
+            }
+        } else if (b1 & 0xC0u8) != 0x80u8 {
+            return (-1i32, pos)
+        }
+        let cp: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32) | ((b1 & 0x3Fu8).to_u32() << 6u32) | (b2 & 0x3Fu8).to_u32()
+        return (cp.to_i32(), pos + 3u64)
+    }
+    if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        if pos + 4u64 > n {
+            return (-1i32, pos)
+        }
+        let b1 = src[pos + 1u64]
+        let b2 = src[pos + 2u64]
+        let b3 = src[pos + 3u64]
+        if (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+            return (-1i32, pos)
+        }
+        if b0 == 0xF0u8 {
+            if b1 < 0x90u8 || b1 > 0xBFu8 {
+                return (-1i32, pos)
+            }
+        } else if b0 == 0xF4u8 {
+            if b1 < 0x80u8 || b1 > 0x8Fu8 {
+                return (-1i32, pos)
+            }
+        } else if (b1 & 0xC0u8) != 0x80u8 {
+            return (-1i32, pos)
+        }
+        let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32) | ((b1 & 0x3Fu8).to_u32() << 12u32) | ((b2 & 0x3Fu8).to_u32() << 6u32) | (b3 & 0x3Fu8).to_u32()
+        return (cp.to_i32(), pos + 4u64)
+    }
+    (-1i32, pos)
+}
+
+// Strictly validate UTF-8 in `src[0..len]` and return the codepoint count.
+// Returns -1 if len exceeds the slice, -2 on any malformed, overlong,
+// surrogate, out-of-range or truncated sequence.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_core_utf8_validate(src: [u8], len: u32) -> i32 {
+    let n = len.to_u64()
+    if n > src.len() {
+        return -1i32
+    }
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let pos: u64 = 0u64
+    let count: u32 = 0u32
+    while pos < n {
+        let (cp, next) = utf_k_decode_utf8(src, n, pos)
+        if cp < 0i32 {
+            return -2i32
+        }
+        pos = next
+        count += 1u32
+    }
+    count.to_i32()
+}
+
+// Convert UTF-8 in `src[0..len]` to UTF-16 in `dst[0..dst_cap]`.
+// Pass 1 strictly validates and counts exact required u16 units, so `dst` is
+// untouched on any error. Returns units written, -1 on OOB slices, -2 on
+// malformed UTF-8, or -3 if the required units exceed dst_cap.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_core_utf8_to_utf16(src: [u8], len: u32, mut dst: [u16], dst_cap: u32) -> i32 {
+    let n = len.to_u64()
+    let cap = dst_cap.to_u64()
+    if n > src.len() || cap > dst.len() {
+        return -1i32
+    }
+    if n > 0x7FFFFFFFu64 || cap > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+
+    let scan: u64 = 0u64
+    let required: u64 = 0u64
+    while scan < n {
+        let (cp, next) = utf_k_decode_utf8(src, n, scan)
+        if cp < 0i32 {
+            return -2i32
+        }
+        if cp <= 0xFFFFi32 {
+            required += 1u64
+        } else {
+            required += 2u64
+        }
+        scan = next
+    }
+    if required > cap || required > 0x7FFFFFFFu64 {
+        return -3i32
+    }
+
+    let pos: u64 = 0u64
+    let out_pos: u64 = 0u64
+    while pos < n {
+        let (cp, next) = utf_k_decode_utf8(src, n, pos)
+        if cp < 0i32 {
+            return -2i32
+        }
+        if cp <= 0xFFFFi32 {
+            dst[out_pos] = cp.to_u16()
+            out_pos += 1u64
+        } else {
+            let cp_u: u32 = cp.to_u32() - 0x10000u32
+            dst[out_pos] = (0xD800u32 + (cp_u >> 10u32)).to_u16()
+            dst[out_pos + 1u64] = (0xDC00u32 + (cp_u & 0x3FFu32)).to_u16()
+            out_pos += 2u64
+        }
+        pos = next
+    }
+    out_pos.to_i32()
+}
+
+// Convert UTF-16 in `src[0..len]` to UTF-8 in `dst[0..dst_cap]`.
+// Pass 1 strictly validates surrogate pairs and counts exact required bytes,
+// so `dst` is untouched on any error. Returns bytes written, -1 on OOB slices,
+// -2 on lone or unpaired surrogates, or -3 if the required bytes exceed dst_cap.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_core_utf16_to_utf8(src: [u16], len: u32, mut dst: [u8], dst_cap: u32) -> i32 {
+    let n = len.to_u64()
+    let cap = dst_cap.to_u64()
+    if n > src.len() || cap > dst.len() {
+        return -1i32
+    }
+    if n > 0x7FFFFFFFu64 || cap > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+
+    let scan: u64 = 0u64
+    let required: u64 = 0u64
+    while scan < n {
+        let w = src[scan]
+        if w >= 0xD800u16 && w <= 0xDBFFu16 {
+            if scan + 1u64 >= n {
+                return -2i32
+            }
+            let w2 = src[scan + 1u64]
+            if w2 < 0xDC00u16 || w2 > 0xDFFFu16 {
+                return -2i32
+            }
+            required += 4u64
+            scan += 2u64
+        } else if w >= 0xDC00u16 && w <= 0xDFFFu16 {
+            return -2i32
+        } else if w <= 0x7Fu16 {
+            required += 1u64
+            scan += 1u64
+        } else if w <= 0x7FFu16 {
+            required += 2u64
+            scan += 1u64
+        } else {
+            required += 3u64
+            scan += 1u64
+        }
+    }
+    if required > cap || required > 0x7FFFFFFFu64 {
+        return -3i32
+    }
+
+    let i: u64 = 0u64
+    let out_pos: u64 = 0u64
+    while i < n {
+        let w = src[i]
+        if w <= 0x7Fu16 {
+            dst[out_pos] = w.to_u8()
+            out_pos += 1u64
+            i += 1u64
+        } else if w <= 0x7FFu16 {
+            dst[out_pos] = (0xC0u16 | (w >> 6u16)).to_u8()
+            dst[out_pos + 1u64] = (0x80u16 | (w & 0x3Fu16)).to_u8()
+            out_pos += 2u64
+            i += 1u64
+        } else if w >= 0xD800u16 && w <= 0xDBFFu16 {
+            let w2 = src[i + 1u64]
+            let cp: u32 = 0x10000u32 + ((w - 0xD800u16).to_u32() << 10u32) + (w2 - 0xDC00u16).to_u32()
+            dst[out_pos] = (0xF0u32 | (cp >> 18u32)).to_u8()
+            dst[out_pos + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8()
+            dst[out_pos + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+            dst[out_pos + 3u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+            out_pos += 4u64
+            i += 2u64
+        } else {
+            dst[out_pos] = (0xE0u16 | (w >> 12u16)).to_u8()
+            dst[out_pos + 1u64] = (0x80u16 | ((w >> 6u16) & 0x3Fu16)).to_u8()
+            dst[out_pos + 2u64] = (0x80u16 | (w & 0x3Fu16)).to_u8()
+            out_pos += 3u64
+            i += 1u64
+        }
+    }
+    out_pos.to_i32()
+}

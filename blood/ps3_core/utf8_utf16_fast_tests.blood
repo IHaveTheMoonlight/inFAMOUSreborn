@@ -1,0 +1,379 @@
+namespace ps3_core
+
+// ============================================================================
+// Unit, edge-case, rejection, OOB and zero-allocation tests for
+// utf8_utf16_fast.blood. Every test name contains "utf8_utf16" so
+//   blood test ps3_core -k utf8_utf16
+// runs the complete suite. All private helpers are prefixed with `utf_t_` to
+// avoid collisions with other test files in ps3_core.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn utf_t_fill_u8(mut buf: [u8], value: u8) {
+    for i in 0u64..buf.len() {
+        buf[i] = value
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn utf_t_fill_u16(mut buf: [u16], value: u16) {
+    for i in 0u64..buf.len() {
+        buf[i] = value
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn utf_t_all_eq_u8(buf: [u8], value: u8) -> bool {
+    for i in 0u64..buf.len() {
+        if buf[i] != value {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn utf_t_all_eq_u16(buf: [u16], value: u16) -> bool {
+    for i in 0u64..buf.len() {
+        if buf[i] != value {
+            return false
+        }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn utf_t_z_all_kernels(
+    utf8_in: [u8],
+    mut utf16_buf: [u16],
+    mut utf8_out: [u8],
+) -> (i32, i32, i32, i32) {
+    let v = native_core_utf8_validate(utf8_in, 10u32)
+    let to16 = native_core_utf8_to_utf16(utf8_in, 10u32, mut utf16_buf, 5u32)
+    let to8 = native_core_utf16_to_utf8(utf16_buf, 5u32, mut utf8_out, 10u32)
+    let v2 = native_core_utf8_validate(utf8_out, 10u32)
+    (v, to16, to8, v2)
+}
+
+// ============================================================================
+// 1. Full round-trip UTF-8 -> UTF-16 -> UTF-8 for ASCII, 2, 3 and 4 bytes
+// ============================================================================
+
+test "utf8_utf16 full round-trip ascii 2 3 and 4 byte" {
+    // "A", "é" U+00E9, "日" U+65E5, "🚀" U+1F680.
+    let src: [u8; 10] = [
+        0x41u8,
+        0xC3u8, 0xA9u8,
+        0xE6u8, 0x97u8, 0xA5u8,
+        0xF0u8, 0x9Fu8, 0x9Au8, 0x80u8,
+    ]
+
+    assert native_core_utf8_validate(src, 10u32) == 4i32
+
+    let utf16: [u16; 5] = [0u16; 5]
+    assert native_core_utf8_to_utf16(src, 10u32, mut utf16, 5u32) == 5i32
+    assert utf16[0] == 0x0041u16
+    assert utf16[1] == 0x00E9u16
+    assert utf16[2] == 0x65E5u16
+    assert utf16[3] == 0xD83Du16
+    assert utf16[4] == 0xDE80u16
+
+    let back: [u8; 10] = [0u8; 10]
+    assert native_core_utf16_to_utf8(utf16, 5u32, mut back, 10u32) == 10i32
+    for i in 0u64..10u64 {
+        assert back[i] == src[i]
+    }
+}
+
+test "utf8_utf16 boundary scalar values round-trip" {
+    // U+0000, U+007F, U+0080, U+07FF, U+0800, U+D7FF, U+E000, U+FFFF,
+    // U+10000 and U+10FFFF.
+    let src: [u8; 26] = [
+        0x00u8,
+        0x7Fu8,
+        0xC2u8, 0x80u8,
+        0xDFu8, 0xBFu8,
+        0xE0u8, 0xA0u8, 0x80u8,
+        0xEDu8, 0x9Fu8, 0xBFu8,
+        0xEEu8, 0x80u8, 0x80u8,
+        0xEFu8, 0xBFu8, 0xBFu8,
+        0xF0u8, 0x90u8, 0x80u8, 0x80u8,
+        0xF4u8, 0x8Fu8, 0xBFu8, 0xBFu8,
+    ]
+    assert native_core_utf8_validate(src, 26u32) == 10i32
+
+    let utf16: [u16; 12] = [0u16; 12]
+    assert native_core_utf8_to_utf16(src, 26u32, mut utf16, 12u32) == 12i32
+    assert utf16[0] == 0x0000u16
+    assert utf16[1] == 0x007Fu16
+    assert utf16[2] == 0x0080u16
+    assert utf16[3] == 0x07FFu16
+    assert utf16[4] == 0x0800u16
+    assert utf16[5] == 0xD7FFu16
+    assert utf16[6] == 0xE000u16
+    assert utf16[7] == 0xFFFFu16
+    assert utf16[8] == 0xD800u16 && utf16[9] == 0xDC00u16
+    assert utf16[10] == 0xDBFFu16 && utf16[11] == 0xDFFFu16
+
+    let back: [u8; 26] = [0u8; 26]
+    assert native_core_utf16_to_utf8(utf16, 12u32, mut back, 26u32) == 26i32
+    for i in 0u64..26u64 {
+        assert back[i] == src[i]
+    }
+}
+
+// ============================================================================
+// 2. Rejection of malformed UTF-8
+// ============================================================================
+
+test "utf8_utf16 rejects malformed utf8 sequences" {
+    let overlong2: [u8; 2] = [0xC0u8, 0xAFu8]
+    assert native_core_utf8_validate(overlong2, 2u32) == -2i32
+
+    let overlong2b: [u8; 2] = [0xC1u8, 0xBFu8]
+    assert native_core_utf8_validate(overlong2b, 2u32) == -2i32
+
+    let overlong3: [u8; 3] = [0xE0u8, 0x80u8, 0xAFu8]
+    assert native_core_utf8_validate(overlong3, 3u32) == -2i32
+
+    let overlong4: [u8; 4] = [0xF0u8, 0x80u8, 0x80u8, 0xAFu8]
+    assert native_core_utf8_validate(overlong4, 4u32) == -2i32
+
+    let surrogate: [u8; 3] = [0xEDu8, 0xA0u8, 0x80u8]
+    assert native_core_utf8_validate(surrogate, 3u32) == -2i32
+
+    let surrogate_hi: [u8; 3] = [0xEDu8, 0xBFu8, 0xBFu8]
+    assert native_core_utf8_validate(surrogate_hi, 3u32) == -2i32
+
+    let too_high: [u8; 4] = [0xF4u8, 0x90u8, 0x80u8, 0x80u8]
+    assert native_core_utf8_validate(too_high, 4u32) == -2i32
+
+    let invalid_cont: [u8; 1] = [0x80u8]
+    assert native_core_utf8_validate(invalid_cont, 1u32) == -2i32
+    let invalid_ff: [u8; 1] = [0xFFu8]
+    assert native_core_utf8_validate(invalid_ff, 1u32) == -2i32
+    let invalid_f5: [u8; 4] = [0xF5u8, 0x80u8, 0x80u8, 0x80u8]
+    assert native_core_utf8_validate(invalid_f5, 4u32) == -2i32
+
+    let bad_cont2: [u8; 2] = [0xC3u8, 0x28u8]
+    assert native_core_utf8_validate(bad_cont2, 2u32) == -2i32
+    let bad_cont3: [u8; 3] = [0xE6u8, 0x28u8, 0xA5u8]
+    assert native_core_utf8_validate(bad_cont3, 3u32) == -2i32
+    let bad_cont4: [u8; 4] = [0xF0u8, 0x9Fu8, 0x28u8, 0x80u8]
+    assert native_core_utf8_validate(bad_cont4, 4u32) == -2i32
+
+    // Truncated multi-byte sequences at end of slice.
+    let trunc2: [u8; 1] = [0xC3u8]
+    assert native_core_utf8_validate(trunc2, 1u32) == -2i32
+    let trunc3a: [u8; 1] = [0xE6u8]
+    assert native_core_utf8_validate(trunc3a, 1u32) == -2i32
+    let trunc3b: [u8; 2] = [0xE6u8, 0x97u8]
+    assert native_core_utf8_validate(trunc3b, 2u32) == -2i32
+    let trunc4a: [u8; 1] = [0xF0u8]
+    assert native_core_utf8_validate(trunc4a, 1u32) == -2i32
+    let trunc4b: [u8; 2] = [0xF0u8, 0x9Fu8]
+    assert native_core_utf8_validate(trunc4b, 2u32) == -2i32
+    let trunc4c: [u8; 3] = [0xF0u8, 0x9Fu8, 0x9Au8]
+    assert native_core_utf8_validate(trunc4c, 3u32) == -2i32
+
+    // Malformed sequence embedded after valid ASCII prefix.
+    let mixed_bad: [u8; 4] = [0x41u8, 0x42u8, 0xEDu8, 0xA0u8]
+    assert native_core_utf8_validate(mixed_bad, 4u32) == -2i32
+
+    // UTF-8 -> UTF-16 rejects malformed input and leaves dst untouched.
+    let dst: [u16; 8] = [0xBEEFu16; 8]
+    assert native_core_utf8_to_utf16(overlong2, 2u32, mut dst, 8u32) == -2i32
+    assert utf_t_all_eq_u16(dst, 0xBEEFu16)
+    assert native_core_utf8_to_utf16(surrogate, 3u32, mut dst, 8u32) == -2i32
+    assert utf_t_all_eq_u16(dst, 0xBEEFu16)
+    assert native_core_utf8_to_utf16(too_high, 4u32, mut dst, 8u32) == -2i32
+    assert utf_t_all_eq_u16(dst, 0xBEEFu16)
+    assert native_core_utf8_to_utf16(trunc4c, 3u32, mut dst, 8u32) == -2i32
+    assert utf_t_all_eq_u16(dst, 0xBEEFu16)
+
+    // Malformed input reports -2 even when dst_cap is zero.
+    let cap0_dst: [u16; 1] = [0x1111u16]
+    assert native_core_utf8_to_utf16(overlong2, 2u32, mut cap0_dst, 0u32) == -2i32
+    assert cap0_dst[0] == 0x1111u16
+}
+
+// ============================================================================
+// 3. Rejection of lone UTF-16 surrogates
+// ============================================================================
+
+test "utf8_utf16 rejects lone utf16 surrogates without writes" {
+    let lone_high: [u16; 1] = [0xD800u16]
+    let dst: [u8; 8] = [0xAAu8; 8]
+    assert native_core_utf16_to_utf8(lone_high, 1u32, mut dst, 8u32) == -2i32
+    assert utf_t_all_eq_u8(dst, 0xAAu8)
+
+    let lone_low: [u16; 1] = [0xDC00u16]
+    assert native_core_utf16_to_utf8(lone_low, 1u32, mut dst, 8u32) == -2i32
+    assert utf_t_all_eq_u8(dst, 0xAAu8)
+
+    let high_then_ascii: [u16; 2] = [0xD83Du16, 0x0041u16]
+    assert native_core_utf16_to_utf8(high_then_ascii, 2u32, mut dst, 8u32) == -2i32
+    assert utf_t_all_eq_u8(dst, 0xAAu8)
+
+    let ascii_then_low: [u16; 2] = [0x0041u16, 0xDE80u16]
+    assert native_core_utf16_to_utf8(ascii_then_low, 2u32, mut dst, 8u32) == -2i32
+    assert utf_t_all_eq_u8(dst, 0xAAu8)
+
+    let high_then_high: [u16; 2] = [0xD800u16, 0xD800u16]
+    assert native_core_utf16_to_utf8(high_then_high, 2u32, mut dst, 8u32) == -2i32
+    assert utf_t_all_eq_u8(dst, 0xAAu8)
+
+    let high_at_end: [u16; 3] = [0x0041u16, 0x00E9u16, 0xD83Du16]
+    assert native_core_utf16_to_utf8(high_at_end, 3u32, mut dst, 8u32) == -2i32
+    assert utf_t_all_eq_u8(dst, 0xAAu8)
+
+    // Malformed UTF-16 reports -2 even when dst_cap is zero.
+    let cap0_dst: [u8; 1] = [0x55u8]
+    assert native_core_utf16_to_utf8(lone_high, 1u32, mut cap0_dst, 0u32) == -2i32
+    assert cap0_dst[0] == 0x55u8
+
+    // Valid surrogate pair emits U+1F680.
+    let pair: [u16; 2] = [0xD83Du16, 0xDE80u16]
+    let out: [u8; 4] = [0u8; 4]
+    assert native_core_utf16_to_utf8(pair, 2u32, mut out, 4u32) == 4i32
+    assert out[0] == 0xF0u8 && out[1] == 0x9Fu8 && out[2] == 0x9Au8 && out[3] == 0x80u8
+}
+
+// ============================================================================
+// 4. Capacity overflow returns -3 atomically
+// ============================================================================
+
+test "utf8_utf16 capacity overflow returns -3 and leaves dst untouched" {
+    let rocket8: [u8; 4] = [0xF0u8, 0x9Fu8, 0x9Au8, 0x80u8]
+    let dst16: [u16; 4] = [0x7777u16; 4]
+    assert native_core_utf8_to_utf16(rocket8, 4u32, mut dst16, 1u32) == -3i32
+    assert utf_t_all_eq_u16(dst16, 0x7777u16)
+    assert native_core_utf8_to_utf16(rocket8, 4u32, mut dst16, 0u32) == -3i32
+    assert utf_t_all_eq_u16(dst16, 0x7777u16)
+
+    let ascii3: [u8; 3] = [0x41u8, 0x42u8, 0x43u8]
+    assert native_core_utf8_to_utf16(ascii3, 3u32, mut dst16, 2u32) == -3i32
+    assert utf_t_all_eq_u16(dst16, 0x7777u16)
+
+    let pair: [u16; 2] = [0xD83Du16, 0xDE80u16]
+    let dst8: [u8; 8] = [0xCCu8; 8]
+    assert native_core_utf16_to_utf8(pair, 2u32, mut dst8, 3u32) == -3i32
+    assert utf_t_all_eq_u8(dst8, 0xCCu8)
+    assert native_core_utf16_to_utf8(pair, 2u32, mut dst8, 0u32) == -3i32
+    assert utf_t_all_eq_u8(dst8, 0xCCu8)
+
+    let eacute: [u16; 1] = [0x00E9u16]
+    assert native_core_utf16_to_utf8(eacute, 1u32, mut dst8, 1u32) == -3i32
+    assert utf_t_all_eq_u8(dst8, 0xCCu8)
+
+    let cjk: [u16; 1] = [0x65E5u16]
+    assert native_core_utf16_to_utf8(cjk, 1u32, mut dst8, 2u32) == -3i32
+    assert utf_t_all_eq_u8(dst8, 0xCCu8)
+
+    let mixed16: [u16; 3] = [0x0041u16, 0x00E9u16, 0x65E5u16]
+    assert native_core_utf16_to_utf8(mixed16, 3u32, mut dst8, 5u32) == -3i32
+    assert utf_t_all_eq_u8(dst8, 0xCCu8)
+}
+
+// ============================================================================
+// 5. Out-of-bounds returns -1 atomically; exact-fit leaves suffixes untouched
+// ============================================================================
+
+test "utf8_utf16 rejects out-of-bounds slices without writes" {
+    let src8: [u8; 3] = [0x41u8, 0x42u8, 0x43u8]
+    let src16: [u16; 2] = [0x0041u16, 0x00E9u16]
+    let dst16: [u16; 3] = [0x4242u16; 3]
+    let dst8: [u8; 4] = [0x99u8; 4]
+
+    assert native_core_utf8_validate(src8, 4u32) == -1i32
+    assert native_core_utf8_validate(src8, 0x80000000u32) == -1i32
+    assert native_core_utf8_validate(src8, 0xFFFFFFFFu32) == -1i32
+
+    assert native_core_utf8_to_utf16(src8, 4u32, mut dst16, 3u32) == -1i32
+    assert utf_t_all_eq_u16(dst16, 0x4242u16)
+    assert native_core_utf8_to_utf16(src8, 3u32, mut dst16, 4u32) == -1i32
+    assert utf_t_all_eq_u16(dst16, 0x4242u16)
+    assert native_core_utf8_to_utf16(src8, 0xFFFFFFFFu32, mut dst16, 3u32) == -1i32
+    assert utf_t_all_eq_u16(dst16, 0x4242u16)
+    assert native_core_utf8_to_utf16(src8, 3u32, mut dst16, 0x80000000u32) == -1i32
+    assert utf_t_all_eq_u16(dst16, 0x4242u16)
+    assert native_core_utf8_to_utf16(src8, 3u32, mut dst16, 0xFFFFFFFFu32) == -1i32
+    assert utf_t_all_eq_u16(dst16, 0x4242u16)
+
+    assert native_core_utf16_to_utf8(src16, 3u32, mut dst8, 4u32) == -1i32
+    assert utf_t_all_eq_u8(dst8, 0x99u8)
+    assert native_core_utf16_to_utf8(src16, 2u32, mut dst8, 5u32) == -1i32
+    assert utf_t_all_eq_u8(dst8, 0x99u8)
+    assert native_core_utf16_to_utf8(src16, 0xFFFFFFFFu32, mut dst8, 4u32) == -1i32
+    assert utf_t_all_eq_u8(dst8, 0x99u8)
+    assert native_core_utf16_to_utf8(src16, 2u32, mut dst8, 0xFFFFFFFFu32) == -1i32
+    assert utf_t_all_eq_u8(dst8, 0x99u8)
+
+    // OOB is reported as -1 even when the input payload is malformed.
+    let bad: [u8; 2] = [0xC0u8, 0xAFu8]
+    assert native_core_utf8_validate(bad, 3u32) == -1i32
+    assert native_core_utf8_to_utf16(bad, 2u32, mut dst16, 4u32) == -1i32
+    assert utf_t_all_eq_u16(dst16, 0x4242u16)
+    let bad16: [u16; 1] = [0xD800u16]
+    assert native_core_utf16_to_utf8(bad16, 1u32, mut dst8, 5u32) == -1i32
+    assert utf_t_all_eq_u8(dst8, 0x99u8)
+
+    // Zero-length inputs succeed without touching outputs.
+    let empty8: [u8; 0] = []
+    let empty16: [u16; 0] = []
+    assert native_core_utf8_validate(empty8, 0u32) == 0i32
+    assert native_core_utf8_to_utf16(empty8, 0u32, mut empty16, 0u32) == 0i32
+    assert native_core_utf16_to_utf8(empty16, 0u32, mut empty8, 0u32) == 0i32
+    assert native_core_utf8_to_utf16(empty8, 0u32, mut dst16, 3u32) == 0i32
+    assert utf_t_all_eq_u16(dst16, 0x4242u16)
+    assert native_core_utf16_to_utf8(empty16, 0u32, mut dst8, 4u32) == 0i32
+    assert utf_t_all_eq_u8(dst8, 0x99u8)
+
+    // Exact-fit conversion writes only the required prefix.
+    let fit16: [u16; 4] = [0xABCDu16; 4]
+    assert native_core_utf8_to_utf16(src8, 3u32, mut fit16, 4u32) == 3i32
+    assert fit16[0] == 0x0041u16 && fit16[1] == 0x0042u16 && fit16[2] == 0x0043u16
+    assert fit16[3] == 0xABCDu16
+
+    let fit8: [u8; 4] = [0x77u8; 4]
+    assert native_core_utf16_to_utf8(src16, 2u32, mut fit8, 4u32) == 3i32
+    assert fit8[0] == 0x41u8 && fit8[1] == 0xC3u8 && fit8[2] == 0xA9u8
+    assert fit8[3] == 0x77u8
+}
+
+// ============================================================================
+// 6. Zero heap allocation budget across all kernels
+// ============================================================================
+
+test "utf8_utf16 kernels run with zero heap allocations" {
+    let src: [u8; 10] = [
+        0x41u8,
+        0xC3u8, 0xA9u8,
+        0xE6u8, 0x97u8, 0xA5u8,
+        0xF0u8, 0x9Fu8, 0x9Au8, 0x80u8,
+    ]
+    let mid: [u16; 5] = [0u16; 5]
+    let out: [u8; 10] = [0u8; 10]
+
+    let a0 = std.perf.heap_allocs()
+    let sink: u64 = 0u64
+    for _k in 0u64..8u64 {
+        let (v, to16, to8, v2) = utf_t_z_all_kernels(src, mut mid, mut out)
+        assert v == 4i32
+        assert to16 == 5i32
+        assert to8 == 10i32
+        assert v2 == 4i32
+        sink = sink.wrapping_add(v.to_u64() + to16.to_u64() + to8.to_u64() + v2.to_u64())
+    }
+    assert std.perf.heap_allocs() - a0 == 0u64
+    assert sink > 0u64
+    assert mid[3] == 0xD83Du16
+    assert mid[4] == 0xDE80u16
+    assert out[0] == 0x41u8
+    assert out[9] == 0x80u8
+}

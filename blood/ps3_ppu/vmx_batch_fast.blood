@@ -1,0 +1,242 @@
+namespace ps3_ppu
+
+// ============================================================================
+// Portable PPU VMX/AltiVec Batch Math Kernels (Big-Endian Guest Memory)
+//
+// All kernels operate directly on guest byte slices with portable
+// std.simd.f32x4 arithmetic and std.bytes big-endian load/store helpers.
+// No host-endianness assumptions or hardware-specific intrinsics are used.
+// Matrices are row-major 4x4 f32 in the PS3 PPU layout
+// (translation in row 3); vectors use the matching row-vector convention:
+//   out = v * M = v.x * row0 + v.y * row1 + v.z * row2 + v.w * row3
+// ============================================================================
+
+@derive(Copy)
+priv struct VmxBatchMat4 {
+    r0: simd<f32, 4>
+    r1: simd<f32, 4>
+    r2: simd<f32, 4>
+    r3: simd<f32, 4>
+}
+
+@inline
+@overflow(wrap)
+priv fn vmx_batch_range_ok(vm: [u8], ea: u32, bytes: u64) -> bool {
+    let start = ea.to_u64()
+    let len = vm.len()
+    if start > len { return false }
+    bytes <= len - start
+}
+
+@inline
+@overflow(wrap)
+priv fn vmx_batch_load_f32x4_be(vm: [u8], off: u64) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off)),
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 4u64)),
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 8u64)),
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 12u64)),
+    ])
+}
+
+@inline
+@overflow(wrap)
+priv fn vmx_batch_store_f32x4_be(mut vm: [u8], off: u64, v: simd<f32, 4>) {
+    let a = std.simd.f32x4.to_array(v)
+    std.bytes.store_u32_be_slice(mut vm, off, std.f32.to_bits(a[0]))
+    std.bytes.store_u32_be_slice(mut vm, off + 4u64, std.f32.to_bits(a[1]))
+    std.bytes.store_u32_be_slice(mut vm, off + 8u64, std.f32.to_bits(a[2]))
+    std.bytes.store_u32_be_slice(mut vm, off + 12u64, std.f32.to_bits(a[3]))
+}
+
+@inline
+@overflow(wrap)
+priv fn vmx_batch_load_mat4_be(vm: [u8], off: u64) -> VmxBatchMat4 {
+    VmxBatchMat4 {
+        r0: vmx_batch_load_f32x4_be(vm, off),
+        r1: vmx_batch_load_f32x4_be(vm, off + 16u64),
+        r2: vmx_batch_load_f32x4_be(vm, off + 32u64),
+        r3: vmx_batch_load_f32x4_be(vm, off + 48u64),
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn vmx_batch_store_mat4_be(mut vm: [u8], off: u64, m: VmxBatchMat4) {
+    vmx_batch_store_f32x4_be(mut vm, off, m.r0)
+    vmx_batch_store_f32x4_be(mut vm, off + 16u64, m.r1)
+    vmx_batch_store_f32x4_be(mut vm, off + 32u64, m.r2)
+    vmx_batch_store_f32x4_be(mut vm, off + 48u64, m.r3)
+}
+
+// Row-vector multiply: row * mat = sum_k row[k] * mat.row_k.
+// Also computes a matrix product row and a vec4 transform through a mat4.
+@inline
+@overflow(wrap)
+priv fn vmx_batch_mul_row(row: simd<f32, 4>, m: VmxBatchMat4) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(row)
+    std.simd.f32x4.fma(
+        std.simd.f32x4.splat(a[3]), m.r3,
+        std.simd.f32x4.fma(
+            std.simd.f32x4.splat(a[2]), m.r2,
+            std.simd.f32x4.fma(
+                std.simd.f32x4.splat(a[1]), m.r1,
+                std.simd.f32x4.mul(std.simd.f32x4.splat(a[0]), m.r0),
+            ),
+        ),
+    )
+}
+
+@inline
+@overflow(wrap)
+priv fn vmx_batch_mat4_mul(a: VmxBatchMat4, b: VmxBatchMat4) -> VmxBatchMat4 {
+    VmxBatchMat4 {
+        r0: vmx_batch_mul_row(a.r0, b),
+        r1: vmx_batch_mul_row(a.r1, b),
+        r2: vmx_batch_mul_row(a.r2, b),
+        r3: vmx_batch_mul_row(a.r3, b),
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn vmx_batch_mat4_mul_at(vm: [u8], a_off: u64, b_off: u64) -> VmxBatchMat4 {
+    let a = vmx_batch_load_mat4_be(vm, a_off)
+    let b = vmx_batch_load_mat4_be(vm, b_off)
+    vmx_batch_mat4_mul(a, b)
+}
+
+// 4x4 big-endian matrix multiply: out = a * b.
+// Both inputs are loaded into local accumulators before any store, so
+// out_ea may alias a_ea or b_ea safely.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_mat4_mul_be(
+    vm: [u8],
+    a_ea: u32,
+    b_ea: u32,
+    mut out_vm: [u8],
+    out_ea: u32,
+) -> i32 {
+    if !vmx_batch_range_ok(vm, a_ea, 64u64)
+        || !vmx_batch_range_ok(vm, b_ea, 64u64)
+        || !vmx_batch_range_ok(out_vm, out_ea, 64u64) {
+        return -1i32
+    }
+    let out = vmx_batch_mat4_mul_at(vm, a_ea.to_u64(), b_ea.to_u64())
+    vmx_batch_store_mat4_be(mut out_vm, out_ea.to_u64(), out)
+    1i32
+}
+
+// Batch 4x4 matrix multiply: worlds[i] = parent * locals[i] for 0..count,
+// with 64-byte stride. All ranges are validated before the first write.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_mat4_batch_mul_be(
+    mut vm: [u8],
+    parent_ea: u32,
+    locals_ea: u32,
+    worlds_ea: u32,
+    count: u32,
+) -> i32 {
+    if !vmx_batch_range_ok(vm, parent_ea, 64u64) {
+        return -1i32
+    }
+    let bytes = count.to_u64() * 64u64
+    if !vmx_batch_range_ok(vm, locals_ea, bytes)
+        || !vmx_batch_range_ok(vm, worlds_ea, bytes) {
+        return -1i32
+    }
+    let parent = vmx_batch_load_mat4_be(vm, parent_ea.to_u64())
+    let locals_base = locals_ea.to_u64()
+    let worlds_base = worlds_ea.to_u64()
+    let i: u32 = 0u32
+    while i < count {
+        let off = i.to_u64() * 64u64
+        let local = vmx_batch_load_mat4_be(vm, locals_base + off)
+        let world = vmx_batch_mat4_mul(parent, local)
+        vmx_batch_store_mat4_be(mut vm, worlds_base + off, world)
+        i += 1u32
+    }
+    count.to_i32()
+}
+
+// Batch vec4 transform through a 4x4 matrix, 16-byte stride:
+// out[i] = in[i] * mat in PS3 row-vector layout (translation in row 3).
+// All ranges are validated before the first write.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_vec4_batch_transform_be(
+    vm: [u8],
+    mat_ea: u32,
+    in_ea: u32,
+    mut out_vm: [u8],
+    out_ea: u32,
+    count: u32,
+) -> i32 {
+    if !vmx_batch_range_ok(vm, mat_ea, 64u64) {
+        return -1i32
+    }
+    let bytes = count.to_u64() * 16u64
+    if !vmx_batch_range_ok(vm, in_ea, bytes)
+        || !vmx_batch_range_ok(out_vm, out_ea, bytes) {
+        return -1i32
+    }
+    let m = vmx_batch_load_mat4_be(vm, mat_ea.to_u64())
+    let in_base = in_ea.to_u64()
+    let out_base = out_ea.to_u64()
+    let i: u32 = 0u32
+    while i < count {
+        let off = i.to_u64() * 16u64
+        let v = vmx_batch_load_f32x4_be(vm, in_base + off)
+        let out = vmx_batch_mul_row(v, m)
+        vmx_batch_store_f32x4_be(mut out_vm, out_base + off, out)
+        i += 1u32
+    }
+    count.to_i32()
+}
+
+// Batch normalized quaternion blend (nlerp with shortest-arc hemisphere flip)
+// over big-endian quaternions, 16-byte stride. Each output is normalized to
+// unit length; a zero-length blend is left as zero rather than producing NaN.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_quat_slerp_batch_be(
+    vm: [u8],
+    qa_ea: u32,
+    qb_ea: u32,
+    t: f32,
+    mut out_vm: [u8],
+    out_ea: u32,
+    count: u32,
+) -> i32 {
+    let bytes = count.to_u64() * 16u64
+    if !vmx_batch_range_ok(vm, qa_ea, bytes)
+        || !vmx_batch_range_ok(vm, qb_ea, bytes)
+        || !vmx_batch_range_ok(out_vm, out_ea, bytes) {
+        return -1i32
+    }
+    let wa = std.simd.f32x4.splat(1.0f32 - t)
+    let wb = std.simd.f32x4.splat(t)
+    let qa_base = qa_ea.to_u64()
+    let qb_base = qb_ea.to_u64()
+    let out_base = out_ea.to_u64()
+    let i: u32 = 0u32
+    while i < count {
+        let off = i.to_u64() * 16u64
+        let qa = vmx_batch_load_f32x4_be(vm, qa_base + off)
+        let qb_raw = vmx_batch_load_f32x4_be(vm, qb_base + off)
+        let dot = std.simd.f32x4.reduce_add(std.simd.f32x4.mul(qa, qb_raw))
+        let qb = if dot < 0.0f32 { std.simd.f32x4.neg(qb_raw) } else { qb_raw }
+        let blended = std.simd.f32x4.fma(qb, wb, std.simd.f32x4.mul(qa, wa))
+        let len_sq = std.simd.f32x4.reduce_add(std.simd.f32x4.mul(blended, blended))
+        let out = if len_sq > 0.0f32 {
+            std.simd.f32x4.div(blended, std.simd.f32x4.splat(std.f32.sqrt(len_sq)))
+        } else {
+            blended
+        }
+        vmx_batch_store_f32x4_be(mut out_vm, out_base + off, out)
+        i += 1u32
+    }
+    count.to_i32()
+}

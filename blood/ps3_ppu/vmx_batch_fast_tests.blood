@@ -1,0 +1,899 @@
+namespace ps3_ppu
+
+// ============================================================================
+// Unit, big-endian, aliasing, batch-count, quaternion, OOB and zero-alloc
+// tests for vmx_batch_fast.blood.
+// ============================================================================
+
+priv const VBT_VM_SIZE: u64 = 0x2000u64
+
+@inline
+@overflow(wrap)
+priv fn vbt_put_f32(mut vm: [u8], off: u64, value: f32) {
+    std.bytes.store_u32_be_slice(mut vm, off, std.f32.to_bits(value))
+}
+
+@inline
+@overflow(wrap)
+priv fn vbt_get_f32(vm: [u8], off: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_be(vm, off))
+}
+
+@inline
+@overflow(wrap)
+priv fn vbt_f32_near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@overflow(wrap)
+priv fn vbt_put_vec4(mut vm: [u8], off: u64, x: f32, y: f32, z: f32, w: f32) {
+    vbt_put_f32(mut vm, off, x)
+    vbt_put_f32(mut vm, off + 4u64, y)
+    vbt_put_f32(mut vm, off + 8u64, z)
+    vbt_put_f32(mut vm, off + 12u64, w)
+}
+
+@overflow(wrap)
+priv fn vbt_assert_vec4_near(vm: [u8], off: u64, want: [f32; 4], eps: f32) {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert vbt_f32_near(vbt_get_f32(vm, off + i * 4u64), want[i], eps)
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn vbt_put_mat4(
+    mut vm: [u8],
+    off: u64,
+    r0: [f32; 4],
+    r1: [f32; 4],
+    r2: [f32; 4],
+    r3: [f32; 4],
+) {
+    vbt_put_vec4(mut vm, off, r0[0], r0[1], r0[2], r0[3])
+    vbt_put_vec4(mut vm, off + 16u64, r1[0], r1[1], r1[2], r1[3])
+    vbt_put_vec4(mut vm, off + 32u64, r2[0], r2[1], r2[2], r2[3])
+    vbt_put_vec4(mut vm, off + 48u64, r3[0], r3[1], r3[2], r3[3])
+}
+
+@overflow(wrap)
+priv fn vbt_put_identity(mut vm: [u8], off: u64) {
+    vbt_put_mat4(
+        mut vm,
+        off,
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    )
+}
+
+@overflow(wrap)
+priv fn vbt_put_scale_translation(
+    mut vm: [u8],
+    off: u64,
+    sx: f32,
+    sy: f32,
+    sz: f32,
+    tx: f32,
+    ty: f32,
+    tz: f32,
+) {
+    vbt_put_mat4(
+        mut vm,
+        off,
+        [sx, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, sy, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, sz, 0.0f32],
+        [tx, ty, tz, 1.0f32],
+    )
+}
+
+@overflow(wrap)
+priv fn vbt_put_translation(mut vm: [u8], off: u64, tx: f32, ty: f32, tz: f32) {
+    vbt_put_scale_translation(mut vm, off, 1.0f32, 1.0f32, 1.0f32, tx, ty, tz)
+}
+
+@overflow(wrap)
+priv fn vbt_put_rotation_z90(mut vm: [u8], off: u64) {
+    vbt_put_mat4(
+        mut vm,
+        off,
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        [-1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    )
+}
+
+@overflow(wrap)
+priv fn vbt_assert_mat4_near(vm: [u8], off: u64, want: [f32; 16], eps: f32) {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert vbt_f32_near(vbt_get_f32(vm, off + i * 4u64), want[i], eps)
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn vbt_assert_unit_quat(vm: [u8], off: u64) {
+    let x = vbt_get_f32(vm, off)
+    let y = vbt_get_f32(vm, off + 4u64)
+    let z = vbt_get_f32(vm, off + 8u64)
+    let w = vbt_get_f32(vm, off + 12u64)
+    let len = std.f32.sqrt(x * x + y * y + z * z + w * w)
+    assert vbt_f32_near(len, 1.0f32, 1.0e-5f32)
+}
+
+@overflow(wrap)
+priv fn vbt_fill(mut vm: [u8], value: u8) {
+    let i: u64 = 0u64
+    while i < vm.len() {
+        vm[i] = value
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn vbt_checksum(vm: [u8]) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    let i: u64 = 0u64
+    while i < vm.len() {
+        h = (h ^ vm[i].to_u64()).wrapping_mul(0x100000001B3u64)
+        i += 1u64
+    }
+    h
+}
+
+// Mirrors the public kernel's load/compute/store order on one slice so the
+// out_ea == a_ea / b_ea aliasing path can be exercised under Blood's
+// non-aliasing borrow rules (the public signature takes separate vm/out_vm).
+@overflow(wrap)
+priv fn vbt_mat4_mul_in_place(
+    mut vm: [u8],
+    a_ea: u32,
+    b_ea: u32,
+    out_ea: u32,
+) -> i32 {
+    if !vmx_batch_range_ok(vm, a_ea, 64u64)
+        || !vmx_batch_range_ok(vm, b_ea, 64u64)
+        || !vmx_batch_range_ok(vm, out_ea, 64u64) {
+        return -1i32
+    }
+    let out = vmx_batch_mat4_mul_at(vm, a_ea.to_u64(), b_ea.to_u64())
+    vmx_batch_store_mat4_be(mut vm, out_ea.to_u64(), out)
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Test 1: identity / rotation / translation matrix multiply + BE layout
+// ----------------------------------------------------------------------------
+test "vmx_batch mat4_mul_be identity rotation translation and big-endian layout" {
+    let in_backing = std.bytes.Bytes.zeroed(VBT_VM_SIZE)
+    let in_vm = in_backing.slice_mut(0u64, VBT_VM_SIZE)
+    let out_backing = std.bytes.Bytes.zeroed(VBT_VM_SIZE)
+    let out_vm = out_backing.slice_mut(0u64, VBT_VM_SIZE)
+
+    let id_ea: u32 = 0x100u32
+    let trans_ea: u32 = 0x200u32
+    let rot_ea: u32 = 0x300u32
+    let out_ea: u32 = 0x400u32
+
+    vbt_put_identity(mut in_vm, id_ea.to_u64())
+    vbt_put_translation(mut in_vm, trans_ea.to_u64(), 10.0f32, 20.0f32, 30.0f32)
+    vbt_put_rotation_z90(mut in_vm, rot_ea.to_u64())
+
+    // 1.0f32 is 0x3F800000 in big-endian guest memory.
+    assert in_vm[id_ea.to_u64()] == 0x3Fu8
+    assert in_vm[id_ea.to_u64() + 1u64] == 0x80u8
+    assert in_vm[id_ea.to_u64() + 2u64] == 0x00u8
+    assert in_vm[id_ea.to_u64() + 3u64] == 0x00u8
+
+    // I * translation == translation.
+    assert native_ppu_mat4_mul_be(in_vm, id_ea, trans_ea, mut out_vm, out_ea) == 1i32
+    vbt_assert_mat4_near(
+        out_vm,
+        out_ea.to_u64(),
+        [
+            1.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32, 0.0f32,
+            10.0f32, 20.0f32, 30.0f32, 1.0f32,
+        ],
+        1.0e-6f32,
+    )
+
+    // translation * I == translation.
+    let out2_ea: u32 = 0x500u32
+    assert native_ppu_mat4_mul_be(in_vm, trans_ea, id_ea, mut out_vm, out2_ea) == 1i32
+    vbt_assert_mat4_near(
+        out_vm,
+        out2_ea.to_u64(),
+        [
+            1.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32, 0.0f32,
+            10.0f32, 20.0f32, 30.0f32, 1.0f32,
+        ],
+        1.0e-6f32,
+    )
+
+    // Rotation Z90 * translation keeps the translation row (rotate then translate
+    // under row-vector convention: v * (R * T) == (v * R) * T).
+    let out3_ea: u32 = 0x600u32
+    assert native_ppu_mat4_mul_be(in_vm, rot_ea, trans_ea, mut out_vm, out3_ea) == 1i32
+    vbt_assert_mat4_near(
+        out_vm,
+        out3_ea.to_u64(),
+        [
+            0.0f32, 1.0f32, 0.0f32, 0.0f32,
+            -1.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32, 0.0f32,
+            10.0f32, 20.0f32, 30.0f32, 1.0f32,
+        ],
+        1.0e-6f32,
+    )
+
+    // translation * rotation moves the translation row through the rotation.
+    let out4_ea: u32 = 0x700u32
+    assert native_ppu_mat4_mul_be(in_vm, trans_ea, rot_ea, mut out_vm, out4_ea) == 1i32
+    vbt_assert_mat4_near(
+        out_vm,
+        out4_ea.to_u64(),
+        [
+            0.0f32, 1.0f32, 0.0f32, 0.0f32,
+            -1.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32, 0.0f32,
+            -20.0f32, 10.0f32, 30.0f32, 1.0f32,
+        ],
+        1.0e-6f32,
+    )
+
+    // Rotation * rotation = 180-degree rotation (sanity check non-identity).
+    let out5_ea: u32 = 0x800u32
+    assert native_ppu_mat4_mul_be(in_vm, rot_ea, rot_ea, mut out_vm, out5_ea) == 1i32
+    vbt_assert_mat4_near(
+        out_vm,
+        out5_ea.to_u64(),
+        [
+            -1.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, -1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        ],
+        1.0e-6f32,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Test 2: aliased output (out_ea == a_ea and out_ea == b_ea)
+// ----------------------------------------------------------------------------
+test "vmx_batch mat4_mul_be aliased output matches separate-output result" {
+    let in_backing = std.bytes.Bytes.zeroed(VBT_VM_SIZE)
+    let in_vm = in_backing.slice_mut(0u64, VBT_VM_SIZE)
+    let out_backing = std.bytes.Bytes.zeroed(VBT_VM_SIZE)
+    let out_vm = out_backing.slice_mut(0u64, VBT_VM_SIZE)
+
+    let a_ea: u32 = 0x100u32
+    let b_ea: u32 = 0x200u32
+    let ref_ea: u32 = 0x300u32
+
+    // A = scale+translation, B = rotation Z90 (non-commutative).
+    vbt_put_scale_translation(mut in_vm, a_ea.to_u64(), 2.0f32, 3.0f32, 4.0f32, 10.0f32, 20.0f32, 30.0f32)
+    vbt_put_rotation_z90(mut in_vm, b_ea.to_u64())
+
+    assert native_ppu_mat4_mul_be(in_vm, a_ea, b_ea, mut out_vm, ref_ea) == 1i32
+    let want: [f32; 16] = [
+        0.0f32, 2.0f32, 0.0f32, 0.0f32,
+        -3.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 4.0f32, 0.0f32,
+        -20.0f32, 10.0f32, 30.0f32, 1.0f32,
+    ]
+    vbt_assert_mat4_near(out_vm, ref_ea.to_u64(), want, 1.0e-6f32)
+
+    // out_ea == a_ea in a single backing buffer.
+    let alias_backing = std.bytes.Bytes.zeroed(VBT_VM_SIZE)
+    let alias_vm = alias_backing.slice_mut(0u64, VBT_VM_SIZE)
+    vbt_put_scale_translation(mut alias_vm, a_ea.to_u64(), 2.0f32, 3.0f32, 4.0f32, 10.0f32, 20.0f32, 30.0f32)
+    vbt_put_rotation_z90(mut alias_vm, b_ea.to_u64())
+    assert vbt_mat4_mul_in_place(mut alias_vm, a_ea, b_ea, a_ea) == 1i32
+    vbt_assert_mat4_near(alias_vm, a_ea.to_u64(), want, 1.0e-6f32)
+
+    // out_ea == b_ea.
+    vbt_put_scale_translation(mut alias_vm, a_ea.to_u64(), 2.0f32, 3.0f32, 4.0f32, 10.0f32, 20.0f32, 30.0f32)
+    vbt_put_rotation_z90(mut alias_vm, b_ea.to_u64())
+    assert vbt_mat4_mul_in_place(mut alias_vm, a_ea, b_ea, b_ea) == 1i32
+    vbt_assert_mat4_near(alias_vm, b_ea.to_u64(), want, 1.0e-6f32)
+    // A must remain untouched when B is overwritten.
+    vbt_assert_mat4_near(
+        alias_vm,
+        a_ea.to_u64(),
+        [
+            2.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 3.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 4.0f32, 0.0f32,
+            10.0f32, 20.0f32, 30.0f32, 1.0f32,
+        ],
+        1.0e-6f32,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Test 3: matrix batch counts 0 / 1 / 4 / 16
+// ----------------------------------------------------------------------------
+test "vmx_batch mat4_batch_mul_be counts 0 1 4 16" {
+    let backing = std.bytes.Bytes.zeroed(VBT_VM_SIZE)
+    let vm = backing.slice_mut(0u64, VBT_VM_SIZE)
+    vbt_fill(mut vm, 0xA5u8)
+
+    let parent_ea: u32 = 0x100u32
+    let locals_ea: u32 = 0x200u32
+    let worlds_ea: u32 = 0x800u32
+    vbt_put_scale_translation(mut vm, parent_ea.to_u64(), 2.0f32, 3.0f32, 4.0f32, 10.0f32, 20.0f32, 30.0f32)
+
+    // count = 0 leaves memory untouched and returns 0.
+    let before_zero = vbt_checksum(vm)
+    assert native_ppu_mat4_batch_mul_be(mut vm, parent_ea, locals_ea, worlds_ea, 0u32) == 0i32
+    assert vbt_checksum(vm) == before_zero
+
+    // count = 1.
+    vbt_put_translation(mut vm, locals_ea.to_u64(), 1.0f32, 2.0f32, 3.0f32)
+    assert native_ppu_mat4_batch_mul_be(mut vm, parent_ea, locals_ea, worlds_ea, 1u32) == 1i32
+    vbt_assert_mat4_near(
+        vm,
+        worlds_ea.to_u64(),
+        [
+            2.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 3.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 4.0f32, 0.0f32,
+            11.0f32, 22.0f32, 33.0f32, 1.0f32,
+        ],
+        1.0e-6f32,
+    )
+
+    // count = 4 and count = 16, each with distinct translation locals.
+    let counts: [u32; 2] = [4u32, 16u32]
+    let ci: u64 = 0u64
+    while ci < 2u64 {
+        let count = counts[ci]
+        let base_ea: u32 = if ci == 0u64 { 0x400u32 } else { 0x1000u32 }
+        let i: u32 = 0u32
+        while i < count {
+            let tx = i.to_f32()
+            let ty = i.to_f32() * 2.0f32
+            let tz = i.to_f32() * 3.0f32
+            vbt_put_translation(mut vm, locals_ea.to_u64() + i.to_u64() * 64u64, tx, ty, tz)
+            i += 1u32
+        }
+        let worlds_batch = base_ea
+        assert native_ppu_mat4_batch_mul_be(mut vm, parent_ea, locals_ea, worlds_batch, count) == count.to_i32()
+        let j: u32 = 0u32
+        while j < count {
+            let off = worlds_batch.to_u64() + j.to_u64() * 64u64
+            let t = j.to_f32()
+            vbt_assert_mat4_near(
+                vm,
+                off,
+                [
+                    2.0f32, 0.0f32, 0.0f32, 0.0f32,
+                    0.0f32, 3.0f32, 0.0f32, 0.0f32,
+                    0.0f32, 0.0f32, 4.0f32, 0.0f32,
+                    10.0f32 + t, 20.0f32 + 2.0f32 * t, 30.0f32 + 3.0f32 * t, 1.0f32,
+                ],
+                1.0e-5f32,
+            )
+            j += 1u32
+        }
+        ci += 1u64
+    }
+
+    // Parent matrix is never overwritten.
+    vbt_assert_mat4_near(
+        vm,
+        parent_ea.to_u64(),
+        [
+            2.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 3.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 4.0f32, 0.0f32,
+            10.0f32, 20.0f32, 30.0f32, 1.0f32,
+        ],
+        1.0e-6f32,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Test 4: matrix batch OOB validation is atomic
+// ----------------------------------------------------------------------------
+test "vmx_batch mat4_batch_mul_be OOB rejects atomically" {
+    let backing = std.bytes.Bytes.zeroed(VBT_VM_SIZE)
+    let vm = backing.slice_mut(0u64, VBT_VM_SIZE)
+    vbt_fill(mut vm, 0x5Au8)
+    let parent_ea: u32 = 0x100u32
+    let locals_ea: u32 = 0x200u32
+    let worlds_ea: u32 = 0x800u32
+    vbt_put_identity(mut vm, parent_ea.to_u64())
+
+    // parent matrix OOB.
+    let sum0 = vbt_checksum(vm)
+    assert native_ppu_mat4_batch_mul_be(
+        mut vm,
+        (VBT_VM_SIZE - 63u64).to_u32(),
+        locals_ea,
+        worlds_ea,
+        1u32,
+    ) == -1i32
+    assert vbt_checksum(vm) == sum0
+
+    // locals range OOB for count = 4 (last matrix would exceed len).
+    let sum1 = vbt_checksum(vm)
+    assert native_ppu_mat4_batch_mul_be(
+        mut vm,
+        parent_ea,
+        (VBT_VM_SIZE - 64u64 * 4u64 + 1u64).to_u32(),
+        worlds_ea,
+        4u32,
+    ) == -1i32
+    assert vbt_checksum(vm) == sum1
+
+    // worlds range OOB for count = 4: validation precedes all writes.
+    let sum2 = vbt_checksum(vm)
+    assert native_ppu_mat4_batch_mul_be(
+        mut vm,
+        parent_ea,
+        locals_ea,
+        (VBT_VM_SIZE - 64u64 * 4u64 + 1u64).to_u32(),
+        4u32,
+    ) == -1i32
+    assert vbt_checksum(vm) == sum2
+
+    // Wrapping u32 base address is rejected, not wrapped into range.
+    let sum3 = vbt_checksum(vm)
+    assert native_ppu_mat4_batch_mul_be(
+        mut vm,
+        parent_ea,
+        0xFFFFFFF0u32,
+        worlds_ea,
+        1u32,
+    ) == -1i32
+    assert vbt_checksum(vm) == sum3
+}
+
+// ----------------------------------------------------------------------------
+// Test 5: vec4 batch transform (identity / rotation / translation + counts)
+// ----------------------------------------------------------------------------
+test "vmx_batch vec4_batch_transform_be identity rotation translation counts" {
+    let in_backing = std.bytes.Bytes.zeroed(VBT_VM_SIZE)
+    let in_vm = in_backing.slice_mut(0u64, VBT_VM_SIZE)
+    let out_backing = std.bytes.Bytes.zeroed(VBT_VM_SIZE)
+    let out_vm = out_backing.slice_mut(0u64, VBT_VM_SIZE)
+
+    let mat_ea: u32 = 0x100u32
+    let in_ea: u32 = 0x200u32
+    let out_ea: u32 = 0x300u32
+
+    // Identity.
+    vbt_put_identity(mut in_vm, mat_ea.to_u64())
+    vbt_put_vec4(mut in_vm, in_ea.to_u64(), 1.0f32, 2.0f32, 3.0f32, 1.0f32)
+    assert native_ppu_vec4_batch_transform_be(in_vm, mat_ea, in_ea, mut out_vm, out_ea, 1u32) == 1i32
+    vbt_assert_vec4_near(out_vm, out_ea.to_u64(), [1.0f32, 2.0f32, 3.0f32, 1.0f32], 1.0e-6f32)
+
+    // Translation (row 3 holds translation in PS3 layout).
+    vbt_put_translation(mut in_vm, mat_ea.to_u64(), 10.0f32, 20.0f32, 30.0f32)
+    vbt_put_vec4(mut in_vm, in_ea.to_u64(), 1.0f32, 2.0f32, 3.0f32, 1.0f32)
+    assert native_ppu_vec4_batch_transform_be(in_vm, mat_ea, in_ea, mut out_vm, out_ea, 1u32) == 1i32
+    vbt_assert_vec4_near(out_vm, out_ea.to_u64(), [11.0f32, 22.0f32, 33.0f32, 1.0f32], 1.0e-6f32)
+
+    // Translation also scales by w when w != 1.
+    vbt_put_vec4(mut in_vm, in_ea.to_u64(), 1.0f32, 2.0f32, 3.0f32, 2.0f32)
+    assert native_ppu_vec4_batch_transform_be(in_vm, mat_ea, in_ea, mut out_vm, out_ea, 1u32) == 1i32
+    vbt_assert_vec4_near(out_vm, out_ea.to_u64(), [21.0f32, 42.0f32, 63.0f32, 2.0f32], 1.0e-6f32)
+
+    // Rotation Z90: (x, y, z, 1) -> (-y, x, z, 1).
+    vbt_put_rotation_z90(mut in_vm, mat_ea.to_u64())
+    vbt_put_vec4(mut in_vm, in_ea.to_u64(), 0.0f32, 2.0f32, 3.0f32, 1.0f32)
+    assert native_ppu_vec4_batch_transform_be(in_vm, mat_ea, in_ea, mut out_vm, out_ea, 1u32) == 1i32
+    vbt_assert_vec4_near(out_vm, out_ea.to_u64(), [-2.0f32, 0.0f32, 3.0f32, 1.0f32], 1.0e-6f32)
+
+    // count = 0 writes nothing.
+    vbt_fill(mut out_vm, 0xA5u8)
+    let before_zero = vbt_checksum(out_vm)
+    assert native_ppu_vec4_batch_transform_be(in_vm, mat_ea, in_ea, mut out_vm, out_ea, 0u32) == 0i32
+    assert vbt_checksum(out_vm) == before_zero
+
+    // count = 1, 4, 16 with translation matrix.
+    vbt_put_translation(mut in_vm, mat_ea.to_u64(), 10.0f32, 20.0f32, 30.0f32)
+    let counts: [u32; 3] = [1u32, 4u32, 16u32]
+    let ci: u64 = 0u64
+    while ci < 3u64 {
+        let count = counts[ci]
+        let i: u32 = 0u32
+        while i < count {
+            let t = i.to_f32()
+            vbt_put_vec4(
+                mut in_vm,
+                in_ea.to_u64() + i.to_u64() * 16u64,
+                t,
+                2.0f32 * t,
+                3.0f32 * t,
+                1.0f32,
+            )
+            i += 1u32
+        }
+        let dst_ea: u32 = if ci == 0u64 { 0x300u32 } else if ci == 1u64 { 0x400u32 } else { 0x1000u32 }
+        vbt_fill(mut out_vm, 0xA5u8)
+        assert native_ppu_vec4_batch_transform_be(in_vm, mat_ea, in_ea, mut out_vm, dst_ea, count) == count.to_i32()
+        let j: u32 = 0u32
+        while j < count {
+            let t = j.to_f32()
+            vbt_assert_vec4_near(
+                out_vm,
+                dst_ea.to_u64() + j.to_u64() * 16u64,
+                [t + 10.0f32, 2.0f32 * t + 20.0f32, 3.0f32 * t + 30.0f32, 1.0f32],
+                1.0e-5f32,
+            )
+            j += 1u32
+        }
+        // Bytes immediately after the output range stay untouched.
+        let after = dst_ea.to_u64() + count.to_u64() * 16u64
+        assert out_vm[after] == 0xA5u8
+        ci += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 6: vec4 batch OOB validation is atomic
+// ----------------------------------------------------------------------------
+test "vmx_batch vec4_batch_transform_be OOB rejects atomically" {
+    let in_backing = std.bytes.Bytes.zeroed(VBT_VM_SIZE)
+    let in_vm = in_backing.slice_mut(0u64, VBT_VM_SIZE)
+    let out_backing = std.bytes.Bytes.zeroed(VBT_VM_SIZE)
+    let out_vm = out_backing.slice_mut(0u64, VBT_VM_SIZE)
+    vbt_fill(mut in_vm, 0x5Au8)
+    vbt_fill(mut out_vm, 0x5Au8)
+
+    let mat_ea: u32 = 0x100u32
+    let in_ea: u32 = 0x200u32
+    let out_ea: u32 = 0x300u32
+    vbt_put_identity(mut in_vm, mat_ea.to_u64())
+
+    // mat OOB.
+    let sum_in0 = vbt_checksum(in_vm)
+    let sum_out0 = vbt_checksum(out_vm)
+    assert native_ppu_vec4_batch_transform_be(
+        in_vm,
+        (VBT_VM_SIZE - 63u64).to_u32(),
+        in_ea,
+        mut out_vm,
+        out_ea,
+        1u32,
+    ) == -1i32
+    assert vbt_checksum(in_vm) == sum_in0
+    assert vbt_checksum(out_vm) == sum_out0
+
+    // input range OOB for count = 4.
+    let sum_in1 = vbt_checksum(in_vm)
+    let sum_out1 = vbt_checksum(out_vm)
+    assert native_ppu_vec4_batch_transform_be(
+        in_vm,
+        mat_ea,
+        (VBT_VM_SIZE - 16u64 * 4u64 + 1u64).to_u32(),
+        mut out_vm,
+        out_ea,
+        4u32,
+    ) == -1i32
+    assert vbt_checksum(in_vm) == sum_in1
+    assert vbt_checksum(out_vm) == sum_out1
+
+    // output range OOB for count = 4 (partial fit must still write nothing).
+    let sum_in2 = vbt_checksum(in_vm)
+    let sum_out2 = vbt_checksum(out_vm)
+    assert native_ppu_vec4_batch_transform_be(
+        in_vm,
+        mat_ea,
+        in_ea,
+        mut out_vm,
+        (VBT_VM_SIZE - 16u64 * 4u64 + 1u64).to_u32(),
+        4u32,
+    ) == -1i32
+    assert vbt_checksum(in_vm) == sum_in2
+    assert vbt_checksum(out_vm) == sum_out2
+
+    // Wrapping address rejected.
+    assert native_ppu_vec4_batch_transform_be(
+        in_vm,
+        mat_ea,
+        in_ea,
+        mut out_vm,
+        0xFFFFFFF0u32,
+        1u32,
+    ) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Test 7: quaternion shortest-arc hemisphere flip and unit-length output
+// ----------------------------------------------------------------------------
+test "vmx_batch quat_slerp_batch_be hemisphere flip and unit length" {
+    let in_backing = std.bytes.Bytes.zeroed(VBT_VM_SIZE)
+    let in_vm = in_backing.slice_mut(0u64, VBT_VM_SIZE)
+    let out_backing = std.bytes.Bytes.zeroed(VBT_VM_SIZE)
+    let out_vm = out_backing.slice_mut(0u64, VBT_VM_SIZE)
+
+    let qa_ea: u32 = 0x100u32
+    let qb_ea: u32 = 0x200u32
+    let out_ea: u32 = 0x300u32
+    let s = 0.70710678f32
+    let half_sin = 0.38268343f32
+    let half_cos = 0.92387953f32
+
+    // Positive hemisphere: identity -> +90deg Z at t = 0.5.
+    vbt_put_vec4(mut in_vm, qa_ea.to_u64(), 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    vbt_put_vec4(mut in_vm, qb_ea.to_u64(), 0.0f32, 0.0f32, s, s)
+    assert native_ppu_quat_slerp_batch_be(in_vm, qa_ea, qb_ea, 0.5f32, mut out_vm, out_ea, 1u32) == 1i32
+    vbt_assert_vec4_near(out_vm, out_ea.to_u64(), [0.0f32, 0.0f32, half_sin, half_cos], 1.0e-5f32)
+    vbt_assert_unit_quat(out_vm, out_ea.to_u64())
+
+    // Negative hemisphere: qb = -(+90deg Z). dot < 0 must flip qb, giving the
+    // same +45deg midpoint instead of collapsing toward identity.
+    vbt_put_vec4(mut in_vm, qb_ea.to_u64(), 0.0f32, 0.0f32, -s, -s)
+    assert native_ppu_quat_slerp_batch_be(in_vm, qa_ea, qb_ea, 0.5f32, mut out_vm, out_ea, 1u32) == 1i32
+    vbt_assert_vec4_near(out_vm, out_ea.to_u64(), [0.0f32, 0.0f32, half_sin, half_cos], 1.0e-5f32)
+    vbt_assert_unit_quat(out_vm, out_ea.to_u64())
+
+    // t = 1 with a negative-hemisphere qb returns the flipped +90deg quat.
+    assert native_ppu_quat_slerp_batch_be(in_vm, qa_ea, qb_ea, 1.0f32, mut out_vm, out_ea, 1u32) == 1i32
+    vbt_assert_vec4_near(out_vm, out_ea.to_u64(), [0.0f32, 0.0f32, s, s], 1.0e-5f32)
+    vbt_assert_unit_quat(out_vm, out_ea.to_u64())
+
+    // t = 0 returns qa.
+    assert native_ppu_quat_slerp_batch_be(in_vm, qa_ea, qb_ea, 0.0f32, mut out_vm, out_ea, 1u32) == 1i32
+    vbt_assert_vec4_near(out_vm, out_ea.to_u64(), [0.0f32, 0.0f32, 0.0f32, 1.0f32], 1.0e-5f32)
+
+    // Non-unit inputs are normalized.
+    vbt_put_vec4(mut in_vm, qa_ea.to_u64(), 0.0f32, 0.0f32, 0.0f32, 2.0f32)
+    vbt_put_vec4(mut in_vm, qb_ea.to_u64(), 0.0f32, 0.0f32, 0.0f32, 4.0f32)
+    assert native_ppu_quat_slerp_batch_be(in_vm, qa_ea, qb_ea, 0.5f32, mut out_vm, out_ea, 1u32) == 1i32
+    vbt_assert_vec4_near(out_vm, out_ea.to_u64(), [0.0f32, 0.0f32, 0.0f32, 1.0f32], 1.0e-5f32)
+    vbt_assert_unit_quat(out_vm, out_ea.to_u64())
+
+    // Orthogonal quats (dot == 0) do not flip and normalize to [sqrt(0.5), sqrt(0.5), 0, 0].
+    vbt_put_vec4(mut in_vm, qa_ea.to_u64(), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    vbt_put_vec4(mut in_vm, qb_ea.to_u64(), 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    assert native_ppu_quat_slerp_batch_be(in_vm, qa_ea, qb_ea, 0.5f32, mut out_vm, out_ea, 1u32) == 1i32
+    vbt_assert_vec4_near(out_vm, out_ea.to_u64(), [s, s, 0.0f32, 0.0f32], 1.0e-5f32)
+    vbt_assert_unit_quat(out_vm, out_ea.to_u64())
+
+    // Unit length across a sweep of t values.
+    vbt_put_vec4(mut in_vm, qa_ea.to_u64(), 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    vbt_put_vec4(mut in_vm, qb_ea.to_u64(), 0.0f32, 0.0f32, s, s)
+    let ts: [f32; 7] = [-0.5f32, 0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32, 1.5f32]
+    let ti: u64 = 0u64
+    while ti < 7u64 {
+        assert native_ppu_quat_slerp_batch_be(in_vm, qa_ea, qb_ea, ts[ti], mut out_vm, out_ea, 1u32) == 1i32
+        vbt_assert_unit_quat(out_vm, out_ea.to_u64())
+        ti += 1u64
+    }
+
+    // Zero-length blend stays zero rather than producing NaN.
+    vbt_put_vec4(mut in_vm, qa_ea.to_u64(), 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    vbt_put_vec4(mut in_vm, qb_ea.to_u64(), 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert native_ppu_quat_slerp_batch_be(in_vm, qa_ea, qb_ea, 0.5f32, mut out_vm, out_ea, 1u32) == 1i32
+    vbt_assert_vec4_near(out_vm, out_ea.to_u64(), [0.0f32, 0.0f32, 0.0f32, 0.0f32], 1.0e-6f32)
+}
+
+// ----------------------------------------------------------------------------
+// Test 8: quaternion batch counts 0 / 1 / 4 / 16 with mixed hemispheres
+// ----------------------------------------------------------------------------
+test "vmx_batch quat_slerp_batch_be counts 0 1 4 16" {
+    let in_backing = std.bytes.Bytes.zeroed(VBT_VM_SIZE)
+    let in_vm = in_backing.slice_mut(0u64, VBT_VM_SIZE)
+    let out_backing = std.bytes.Bytes.zeroed(VBT_VM_SIZE)
+    let out_vm = out_backing.slice_mut(0u64, VBT_VM_SIZE)
+
+    let qa_ea: u32 = 0x100u32
+    let qb_ea: u32 = 0x400u32
+    let out_ea: u32 = 0x700u32
+    let s = 0.70710678f32
+    let half_sin = 0.38268343f32
+    let half_cos = 0.92387953f32
+
+    // Prepare 16 quaternions, alternating +90 and -90 degrees (negative hemisphere).
+    let i: u32 = 0u32
+    while i < 16u32 {
+        vbt_put_vec4(mut in_vm, qa_ea.to_u64() + i.to_u64() * 16u64, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        let sign = if (i & 1u32) == 0u32 { 1.0f32 } else { -1.0f32 }
+        vbt_put_vec4(mut in_vm, qb_ea.to_u64() + i.to_u64() * 16u64, 0.0f32, 0.0f32, sign * s, sign * s)
+        i += 1u32
+    }
+
+    // count = 0 writes nothing.
+    vbt_fill(mut out_vm, 0xA5u8)
+    let before_zero = vbt_checksum(out_vm)
+    assert native_ppu_quat_slerp_batch_be(in_vm, qa_ea, qb_ea, 0.5f32, mut out_vm, out_ea, 0u32) == 0i32
+    assert vbt_checksum(out_vm) == before_zero
+
+    let counts: [u32; 3] = [1u32, 4u32, 16u32]
+    let ci: u64 = 0u64
+    while ci < 3u64 {
+        let count = counts[ci]
+        vbt_fill(mut out_vm, 0xA5u8)
+        assert native_ppu_quat_slerp_batch_be(
+            in_vm,
+            qa_ea,
+            qb_ea,
+            0.5f32,
+            mut out_vm,
+            out_ea,
+            count,
+        ) == count.to_i32()
+        let j: u32 = 0u32
+        while j < count {
+            let off = out_ea.to_u64() + j.to_u64() * 16u64
+            vbt_assert_vec4_near(
+                out_vm,
+                off,
+                [0.0f32, 0.0f32, half_sin, half_cos],
+                1.0e-5f32,
+            )
+            vbt_assert_unit_quat(out_vm, off)
+            j += 1u32
+        }
+        let after = out_ea.to_u64() + count.to_u64() * 16u64
+        assert out_vm[after] == 0xA5u8
+        ci += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 9: quaternion batch OOB validation is atomic
+// ----------------------------------------------------------------------------
+test "vmx_batch quat_slerp_batch_be OOB rejects atomically" {
+    let in_backing = std.bytes.Bytes.zeroed(VBT_VM_SIZE)
+    let in_vm = in_backing.slice_mut(0u64, VBT_VM_SIZE)
+    let out_backing = std.bytes.Bytes.zeroed(VBT_VM_SIZE)
+    let out_vm = out_backing.slice_mut(0u64, VBT_VM_SIZE)
+    vbt_fill(mut in_vm, 0x5Au8)
+    vbt_fill(mut out_vm, 0x5Au8)
+
+    let qa_ea: u32 = 0x100u32
+    let qb_ea: u32 = 0x400u32
+    let out_ea: u32 = 0x700u32
+    vbt_put_vec4(mut in_vm, qa_ea.to_u64(), 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    vbt_put_vec4(mut in_vm, qb_ea.to_u64(), 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+
+    // qa range OOB for count = 4.
+    let sum_in0 = vbt_checksum(in_vm)
+    let sum_out0 = vbt_checksum(out_vm)
+    assert native_ppu_quat_slerp_batch_be(
+        in_vm,
+        (VBT_VM_SIZE - 16u64 * 4u64 + 1u64).to_u32(),
+        qb_ea,
+        0.5f32,
+        mut out_vm,
+        out_ea,
+        4u32,
+    ) == -1i32
+    assert vbt_checksum(in_vm) == sum_in0
+    assert vbt_checksum(out_vm) == sum_out0
+
+    // qb range OOB for count = 4.
+    let sum_in1 = vbt_checksum(in_vm)
+    let sum_out1 = vbt_checksum(out_vm)
+    assert native_ppu_quat_slerp_batch_be(
+        in_vm,
+        qa_ea,
+        (VBT_VM_SIZE - 16u64 * 4u64 + 1u64).to_u32(),
+        0.5f32,
+        mut out_vm,
+        out_ea,
+        4u32,
+    ) == -1i32
+    assert vbt_checksum(in_vm) == sum_in1
+    assert vbt_checksum(out_vm) == sum_out1
+
+    // out range OOB for count = 4 (partial fit must write nothing).
+    let sum_in2 = vbt_checksum(in_vm)
+    let sum_out2 = vbt_checksum(out_vm)
+    assert native_ppu_quat_slerp_batch_be(
+        in_vm,
+        qa_ea,
+        qb_ea,
+        0.5f32,
+        mut out_vm,
+        (VBT_VM_SIZE - 16u64 * 4u64 + 1u64).to_u32(),
+        4u32,
+    ) == -1i32
+    assert vbt_checksum(in_vm) == sum_in2
+    assert vbt_checksum(out_vm) == sum_out2
+
+    // Wrapping address rejected.
+    assert native_ppu_quat_slerp_batch_be(
+        in_vm,
+        qa_ea,
+        qb_ea,
+        0.5f32,
+        mut out_vm,
+        0xFFFFFFF0u32,
+        1u32,
+    ) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Test 10: zero-allocation budget across all four kernels
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+priv fn vbt_zero_alloc_mat4_mul(
+    vm: [u8],
+    a_ea: u32,
+    b_ea: u32,
+    mut out_vm: [u8],
+    out_ea: u32,
+) -> i32 {
+    native_ppu_mat4_mul_be(vm, a_ea, b_ea, mut out_vm, out_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vbt_zero_alloc_mat4_batch(
+    mut vm: [u8],
+    parent_ea: u32,
+    locals_ea: u32,
+    worlds_ea: u32,
+    count: u32,
+) -> i32 {
+    native_ppu_mat4_batch_mul_be(mut vm, parent_ea, locals_ea, worlds_ea, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vbt_zero_alloc_vec4_batch(
+    vm: [u8],
+    mat_ea: u32,
+    in_ea: u32,
+    mut out_vm: [u8],
+    out_ea: u32,
+    count: u32,
+) -> i32 {
+    native_ppu_vec4_batch_transform_be(vm, mat_ea, in_ea, mut out_vm, out_ea, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vbt_zero_alloc_quat_batch(
+    vm: [u8],
+    qa_ea: u32,
+    qb_ea: u32,
+    t: f32,
+    mut out_vm: [u8],
+    out_ea: u32,
+    count: u32,
+) -> i32 {
+    native_ppu_quat_slerp_batch_be(vm, qa_ea, qb_ea, t, mut out_vm, out_ea, count)
+}
+
+test "vmx_batch zero-allocation budget across all kernels" {
+    let in_backing = std.bytes.Bytes.zeroed(VBT_VM_SIZE)
+    let in_vm = in_backing.slice_mut(0u64, VBT_VM_SIZE)
+    let out_backing = std.bytes.Bytes.zeroed(VBT_VM_SIZE)
+    let out_vm = out_backing.slice_mut(0u64, VBT_VM_SIZE)
+
+    let a_ea: u32 = 0x100u32
+    let b_ea: u32 = 0x200u32
+    let parent_ea: u32 = 0x300u32
+    let locals_ea: u32 = 0x400u32
+    let worlds_ea: u32 = 0x800u32
+    let mat_ea: u32 = 0x100u32
+    let in_ea: u32 = 0x200u32
+    let out_ea: u32 = 0x300u32
+
+    vbt_put_identity(mut in_vm, a_ea.to_u64())
+    vbt_put_translation(mut in_vm, b_ea.to_u64(), 1.0f32, 2.0f32, 3.0f32)
+    vbt_put_translation(mut in_vm, parent_ea.to_u64(), 10.0f32, 20.0f32, 30.0f32)
+    vbt_put_translation(mut in_vm, locals_ea.to_u64(), 1.0f32, 2.0f32, 3.0f32)
+    vbt_put_vec4(mut in_vm, in_ea.to_u64(), 1.0f32, 2.0f32, 3.0f32, 1.0f32)
+    vbt_put_vec4(mut in_vm, a_ea.to_u64(), 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    vbt_put_vec4(mut in_vm, b_ea.to_u64(), 0.0f32, 0.0f32, 0.70710678f32, 0.70710678f32)
+    vbt_put_translation(mut in_vm, mat_ea.to_u64(), 10.0f32, 20.0f32, 30.0f32)
+
+    assert vbt_zero_alloc_mat4_mul(in_vm, a_ea, b_ea, mut out_vm, out_ea) == 1i32
+    assert vbt_zero_alloc_mat4_batch(mut in_vm, parent_ea, locals_ea, worlds_ea, 1u32) == 1i32
+    assert vbt_zero_alloc_vec4_batch(in_vm, mat_ea, in_ea, mut out_vm, out_ea, 1u32) == 1i32
+    assert vbt_zero_alloc_quat_batch(in_vm, a_ea, b_ea, 0.5f32, mut out_vm, out_ea, 1u32) == 1i32
+}

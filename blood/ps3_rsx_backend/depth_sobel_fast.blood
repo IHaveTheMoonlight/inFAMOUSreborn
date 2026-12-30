@@ -1,0 +1,264 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX depth-to-view-normal reconstruction, 3x3 Sobel gradient
+// magnitude and 3x3 min-depth dilation kernels
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.f32`, `std.u32` and `std.u64` operations. No architecture- or
+// vendor-specific intrinsics are used, so the same kernels run identically on
+// every CPU and on D3D12 / Vulkan / Metal GPUs:
+//   1. Linear depth -> view-space normal via clamped central finite
+//      differences with per-axis scale factors and unit-length normalization
+//   2. 3x3 Sobel gradient magnitude with clamp-to-edge boundaries
+//   3. 3x3 min-depth dilation with clamp-to-edge boundaries
+//
+// Every kernel validates all slice bounds before writing; rejected calls
+// return -1 and leave the destination untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Private helpers: NaN sanitization and clamped neighbor indexing.
+// ----------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn ssnr_nan_to_zero(v: f32) -> f32 {
+    if std.f32.is_nan(v) { 0.0f32 } else { v }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ssnr_idx_minus(v: u64) -> u64 {
+    if v == 0u64 { 0u64 } else { v - 1u64 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ssnr_idx_plus(v: u64, last: u64) -> u64 {
+    if v < last { v + 1u64 } else { last }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: linear depth -> view-space normals.
+//
+// For each pixel (x, y) the clamped central finite differences are
+//   dzdx = (d(x+1, y) - d(x-1, y)) * 0.5
+//   dzdy = (d(x, y+1) - d(x, y-1)) * 0.5
+// with x+1/x-1 and y+1/y-1 clamped to the image bounds. NaN samples and NaN
+// differences contribute 0.0. The view-space normal is the unit vector
+// normalize((-dzdx * scale_x, -dzdy * scale_y, 1.0)), stored as three
+// interleaved f32 components per pixel (nz > 0 by construction).
+//
+// Requires width >= 1, height >= 1, finite scale_x > 0 and finite scale_y > 0,
+// and slices long enough for `width * height` depth values and
+// `width * height * 3` normal components. Returns `width * height`, or -1 on
+// invalid/OOB input (destination untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_depth_to_normals_2d(
+    lin_depth: [f32],
+    width: u32,
+    height: u32,
+    scale_x: f32,
+    scale_y: f32,
+    mut out_norm3: [f32],
+) -> i32 {
+    if width == 0u32 || height == 0u32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(scale_x) || !(scale_x > 0.0f32) {
+        return -1i32
+    }
+    if !std.f32.is_finite(scale_y) || !(scale_y > 0.0f32) {
+        return -1i32
+    }
+
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let total = w * h
+    if total > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if lin_depth.len() < total || out_norm3.len() < total * 3u64 {
+        return -1i32
+    }
+
+    let y: u64 = 0u64
+    while y < h {
+        let ym = ssnr_idx_minus(y)
+        let yp = ssnr_idx_plus(y, h - 1u64)
+        let row = y * w
+        let row_m = ym * w
+        let row_p = yp * w
+        let x: u64 = 0u64
+        while x < w {
+            let xm = ssnr_idx_minus(x)
+            let xp = ssnr_idx_plus(x, w - 1u64)
+
+            let dl = ssnr_nan_to_zero(lin_depth[row + xm])
+            let dr = ssnr_nan_to_zero(lin_depth[row + xp])
+            let du = ssnr_nan_to_zero(lin_depth[row_m + x])
+            let dd = ssnr_nan_to_zero(lin_depth[row_p + x])
+
+            let dzdx = ssnr_nan_to_zero((dr - dl) * 0.5f32)
+            let dzdy = ssnr_nan_to_zero((dd - du) * 0.5f32)
+
+            let nx = -dzdx * scale_x
+            let ny = -dzdy * scale_y
+            let inv_len = 1.0f32 / std.f32.sqrt(nx * nx + ny * ny + 1.0f32)
+
+            let o = (row + x) * 3u64
+            out_norm3[o] = nx * inv_len
+            out_norm3[o + 1u64] = ny * inv_len
+            out_norm3[o + 2u64] = inv_len
+            x += 1u64
+        }
+        y += 1u64
+    }
+    total.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 3x3 Sobel gradient magnitude.
+//
+// Applies the standard Sobel kernels
+//   gx = [-1, 0, 1; -2, 0, 2; -1, 0, 1]
+//   gy = [-1, -2, -1; 0, 0, 0; 1, 2, 1]
+// with clamp-to-edge boundaries. NaN samples are treated as 0.0. Each output
+// pixel receives sqrt(gx * gx + gy * gy).
+//
+// Requires width >= 1, height >= 1, and both slices at least
+// `width * height` elements long. Returns `width * height`, or -1 on
+// invalid/OOB input (destination untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_sobel_mag_2d_f32(
+    src: [f32],
+    width: u32,
+    height: u32,
+    mut out_mag: [f32],
+) -> i32 {
+    if width == 0u32 || height == 0u32 {
+        return -1i32
+    }
+
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let total = w * h
+    if total > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if src.len() < total || out_mag.len() < total {
+        return -1i32
+    }
+
+    let y: u64 = 0u64
+    while y < h {
+        let ym = ssnr_idx_minus(y)
+        let yp = ssnr_idx_plus(y, h - 1u64)
+        let row = y * w
+        let row_m = ym * w
+        let row_p = yp * w
+        let x: u64 = 0u64
+        while x < w {
+            let xm = ssnr_idx_minus(x)
+            let xp = ssnr_idx_plus(x, w - 1u64)
+
+            let tl = ssnr_nan_to_zero(src[row_m + xm])
+            let tm = ssnr_nan_to_zero(src[row_m + x])
+            let tr = ssnr_nan_to_zero(src[row_m + xp])
+            let ml = ssnr_nan_to_zero(src[row + xm])
+            let mr = ssnr_nan_to_zero(src[row + xp])
+            let bl = ssnr_nan_to_zero(src[row_p + xm])
+            let bm = ssnr_nan_to_zero(src[row_p + x])
+            let br = ssnr_nan_to_zero(src[row_p + xp])
+
+            let gx = (tr - tl) + 2.0f32 * (mr - ml) + (br - bl)
+            let gy = (bl - tl) + 2.0f32 * (bm - tm) + (br - tr)
+            out_mag[row + x] = std.f32.sqrt(gx * gx + gy * gy)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    total.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: 3x3 min-depth dilation.
+//
+// Each output pixel is the minimum finite depth across its clamped 3x3
+// neighborhood. NaN and infinite samples are ignored; when no finite sample is
+// present the pixel falls back to 1.0 (far depth).
+//
+// Requires width >= 1, height >= 1, and both slices at least
+// `width * height` elements long. Returns `width * height`, or -1 on
+// invalid/OOB input (destination untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_depth_dilate_min_3x3(
+    src: [f32],
+    width: u32,
+    height: u32,
+    mut dst: [f32],
+) -> i32 {
+    if width == 0u32 || height == 0u32 {
+        return -1i32
+    }
+
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let total = w * h
+    if total > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if src.len() < total || dst.len() < total {
+        return -1i32
+    }
+
+    let y: u64 = 0u64
+    while y < h {
+        let ym = ssnr_idx_minus(y)
+        let yp = ssnr_idx_plus(y, h - 1u64)
+        let row = y * w
+        let row_m = ym * w
+        let row_p = yp * w
+        let x: u64 = 0u64
+        while x < w {
+            let xm = ssnr_idx_minus(x)
+            let xp = ssnr_idx_plus(x, w - 1u64)
+
+            let mn = std.f32.INFINITY
+            let v00 = src[row_m + xm]
+            let v01 = src[row_m + x]
+            let v02 = src[row_m + xp]
+            let v10 = src[row + xm]
+            let v11 = src[row + x]
+            let v12 = src[row + xp]
+            let v20 = src[row_p + xm]
+            let v21 = src[row_p + x]
+            let v22 = src[row_p + xp]
+
+            if std.f32.is_finite(v00) && v00 < mn { mn = v00 }
+            if std.f32.is_finite(v01) && v01 < mn { mn = v01 }
+            if std.f32.is_finite(v02) && v02 < mn { mn = v02 }
+            if std.f32.is_finite(v10) && v10 < mn { mn = v10 }
+            if std.f32.is_finite(v11) && v11 < mn { mn = v11 }
+            if std.f32.is_finite(v12) && v12 < mn { mn = v12 }
+            if std.f32.is_finite(v20) && v20 < mn { mn = v20 }
+            if std.f32.is_finite(v21) && v21 < mn { mn = v21 }
+            if std.f32.is_finite(v22) && v22 < mn { mn = v22 }
+
+            dst[row + x] = if std.f32.is_finite(mn) { mn } else { 1.0f32 }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    total.to_i32()
+}

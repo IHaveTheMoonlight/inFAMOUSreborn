@@ -1,0 +1,687 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB, NaN & Zero-Alloc Budget Tests for depth_sobel_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn ssnr_t_bits_eq(a: f32, b: f32) -> bool {
+    std.f32.to_bits(a) == std.f32.to_bits(b)
+}
+
+@inline
+@overflow(wrap)
+priv fn ssnr_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) {
+        return false
+    }
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn ssnr_t_norm_ok(nx: f32, ny: f32, nz: f32) -> bool {
+    if !std.f32.is_finite(nx) || !std.f32.is_finite(ny) || !std.f32.is_finite(nz) {
+        return false
+    }
+    if !(nz > 0.0f32) {
+        return false
+    }
+    let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+    ssnr_t_approx(len, 1.0f32, 1.0e-5f32)
+}
+
+@inline
+@overflow(wrap)
+priv fn ssnr_t_sanitize(v: f32) -> f32 {
+    if std.f32.is_nan(v) { 0.0f32 } else { v }
+}
+
+@inline
+@overflow(wrap)
+priv fn ssnr_t_clamp_minus(v: u64) -> u64 {
+    if v == 0u64 { 0u64 } else { v - 1u64 }
+}
+
+@inline
+@overflow(wrap)
+priv fn ssnr_t_clamp_plus(v: u64, last: u64) -> u64 {
+    if v < last { v + 1u64 } else { last }
+}
+
+priv fn ssnr_t_all_f32_eq(buf: [f32], expected: f32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if !ssnr_t_bits_eq(buf[i], expected) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn ssnr_t_sobel_ref_pixel(
+    src: [f32],
+    w: u64,
+    h: u64,
+    x: u64,
+    y: u64,
+) -> f32 {
+    let xm = ssnr_t_clamp_minus(x)
+    let xp = ssnr_t_clamp_plus(x, w - 1u64)
+    let ym = ssnr_t_clamp_minus(y)
+    let yp = ssnr_t_clamp_plus(y, h - 1u64)
+    let tl = ssnr_t_sanitize(src[ym * w + xm])
+    let tm = ssnr_t_sanitize(src[ym * w + x])
+    let tr = ssnr_t_sanitize(src[ym * w + xp])
+    let ml = ssnr_t_sanitize(src[y * w + xm])
+    let mr = ssnr_t_sanitize(src[y * w + xp])
+    let bl = ssnr_t_sanitize(src[yp * w + xm])
+    let bm = ssnr_t_sanitize(src[yp * w + x])
+    let br = ssnr_t_sanitize(src[yp * w + xp])
+    let gx = (tr - tl) + 2.0f32 * (mr - ml) + (br - bl)
+    let gy = (bl - tl) + 2.0f32 * (bm - tm) + (br - tr)
+    std.f32.sqrt(gx * gx + gy * gy)
+}
+
+// ----------------------------------------------------------------------------
+// Depth -> view-space normals
+// ----------------------------------------------------------------------------
+
+test "depth_sobel normals flat plane exact 0 0 1" {
+    let depth: [f32; 12] = [0.5f32; 12]
+    let out: [f32; 36] = [9.0f32; 36]
+    let rc = native_rsx_depth_to_normals_2d(
+        depth,
+        4u32,
+        3u32,
+        2.0f32,
+        3.0f32,
+        mut out,
+    )
+    assert rc == 12i32
+
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let o = i * 3u64
+        assert ssnr_t_approx(out[o], 0.0f32, 1.0e-6f32)
+        assert ssnr_t_approx(out[o + 1u64], 0.0f32, 1.0e-6f32)
+        assert ssnr_t_approx(out[o + 2u64], 1.0f32, 1.0e-6f32)
+        assert ssnr_t_norm_ok(out[o], out[o + 1u64], out[o + 2u64])
+        i += 1u64
+    }
+
+    // Single-pixel image is also a flat plane: (0, 0, 1).
+    let one: [f32; 1] = [0.25f32; 1]
+    let one_out: [f32; 3] = [5.0f32; 3]
+    assert native_rsx_depth_to_normals_2d(
+        one,
+        1u32,
+        1u32,
+        1.0f32,
+        1.0f32,
+        mut one_out,
+    ) == 1i32
+    assert ssnr_t_approx(one_out[0], 0.0f32, 1.0e-6f32)
+    assert ssnr_t_approx(one_out[1], 0.0f32, 1.0e-6f32)
+    assert ssnr_t_approx(one_out[2], 1.0f32, 1.0e-6f32)
+}
+
+test "depth_sobel normals tilted X ramp unit length nz positive" {
+    let w: u32 = 5u32
+    let h: u32 = 3u32
+    let depth: [f32; 15] = [0.0f32; 15]
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            depth[y.to_u64() * 5u64 + x.to_u64()] = 0.25f32 + 0.1f32 * x.to_f32()
+            x += 1u32
+        }
+        y += 1u32
+    }
+
+    let out: [f32; 45] = [7.0f32; 45]
+    let rc = native_rsx_depth_to_normals_2d(
+        depth,
+        w,
+        h,
+        2.0f32,
+        3.0f32,
+        mut out,
+    )
+    assert rc == 15i32
+
+    // Every pixel: unit length, positive nz, and no Y tilt on a pure X ramp.
+    let yi: u64 = 0u64
+    while yi < 3u64 {
+        let xi: u64 = 0u64
+        while xi < 5u64 {
+            let o = (yi * 5u64 + xi) * 3u64
+            assert ssnr_t_norm_ok(out[o], out[o + 1u64], out[o + 2u64])
+            assert ssnr_t_approx(out[o + 1u64], 0.0f32, 1.0e-6f32)
+            assert out[o] < 0.0f32
+            xi += 1u64
+        }
+        yi += 1u64
+    }
+
+    // Interior pixels: central difference spans x-1..x+1.
+    let expected_dzdx = (depth[1u64 * 5u64 + 3u64] - depth[1u64 * 5u64 + 1u64]) * 0.5f32
+    let expected_nx = -expected_dzdx * 2.0f32
+    let expected_inv = 1.0f32 / std.f32.sqrt(expected_nx * expected_nx + 1.0f32)
+    let expected_x = expected_nx * expected_inv
+    let expected_z = expected_inv
+
+    let yc: u64 = 0u64
+    while yc < 3u64 {
+        let xc: u64 = 1u64
+        while xc <= 3u64 {
+            let o = (yc * 5u64 + xc) * 3u64
+            assert ssnr_t_approx(out[o], expected_x, 1.0e-5f32)
+            assert ssnr_t_approx(out[o + 1u64], 0.0f32, 1.0e-6f32)
+            assert ssnr_t_approx(out[o + 2u64], expected_z, 1.0e-5f32)
+            xc += 1u64
+        }
+        yc += 1u64
+    }
+
+    // Boundary column x=0 clamps x-1 to x=0: one-sided half difference.
+    let edge_dzdx = (depth[0u64 * 5u64 + 1u64] - depth[0u64 * 5u64 + 0u64]) * 0.5f32
+    let edge_nx = -edge_dzdx * 2.0f32
+    let edge_inv = 1.0f32 / std.f32.sqrt(edge_nx * edge_nx + 1.0f32)
+    assert ssnr_t_approx(out[0], edge_nx * edge_inv, 1.0e-5f32)
+    assert ssnr_t_approx(out[2], edge_inv, 1.0e-5f32)
+
+    // X and Y scale factors change the tilt magnitude independently.
+    let out_y: [f32; 45] = [0.0f32; 45]
+    assert native_rsx_depth_to_normals_2d(
+        depth,
+        w,
+        h,
+        2.0f32,
+        5.0f32,
+        mut out_y,
+    ) == 15i32
+    let oi = (1u64 * 5u64 + 2u64) * 3u64
+    assert ssnr_t_approx(out_y[oi], out[oi], 1.0e-6f32)
+    assert ssnr_t_approx(out_y[oi + 1u64], out[oi + 1u64], 1.0e-6f32)
+    assert ssnr_t_approx(out_y[oi + 2u64], out[oi + 2u64], 1.0e-6f32)
+
+    // Tilted Y ramp mirrors the X behavior with the Y scale.
+    let depth_y: [f32; 15] = [0.0f32; 15]
+    let yy: u64 = 0u64
+    while yy < 3u64 {
+        let xx: u64 = 0u64
+        while xx < 5u64 {
+            depth_y[yy * 5u64 + xx] = 0.25f32 + 0.1f32 * yy.to_f32()
+            xx += 1u64
+        }
+        yy += 1u64
+    }
+    let out_yr: [f32; 45] = [0.0f32; 45]
+    assert native_rsx_depth_to_normals_2d(
+        depth_y,
+        w,
+        h,
+        2.0f32,
+        3.0f32,
+        mut out_yr,
+    ) == 15i32
+    let oy = (1u64 * 5u64 + 2u64) * 3u64
+    assert ssnr_t_norm_ok(out_yr[oy], out_yr[oy + 1u64], out_yr[oy + 2u64])
+    assert ssnr_t_approx(out_yr[oy], 0.0f32, 1.0e-6f32)
+    assert out_yr[oy + 1u64] < 0.0f32
+}
+
+test "depth_sobel normals sanitize NaN depth and reject invalid input" {
+    // NaN samples become 0.0; every resulting normal is finite and unit length.
+    let depth: [f32; 9] = [
+        0.2f32, 0.3f32, 0.4f32,
+        0.5f32, std.f32.NAN, 0.7f32,
+        0.8f32, 0.9f32, 1.0f32,
+    ]
+    let out: [f32; 27] = [3.5f32; 27]
+    assert native_rsx_depth_to_normals_2d(
+        depth,
+        3u32,
+        3u32,
+        1.5f32,
+        2.5f32,
+        mut out,
+    ) == 9i32
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let o = i * 3u64
+        assert ssnr_t_norm_ok(out[o], out[o + 1u64], out[o + 2u64])
+        i += 1u64
+    }
+
+    // All-NaN depth collapses to the flat (0, 0, 1) normal.
+    let nans: [f32; 4] = [std.f32.NAN; 4]
+    let nan_out: [f32; 12] = [0.0f32; 12]
+    assert native_rsx_depth_to_normals_2d(
+        nans,
+        2u32,
+        2u32,
+        1.0f32,
+        1.0f32,
+        mut nan_out,
+    ) == 4i32
+    let j: u64 = 0u64
+    while j < 4u64 {
+        let o = j * 3u64
+        assert ssnr_t_approx(nan_out[o], 0.0f32, 1.0e-6f32)
+        assert ssnr_t_approx(nan_out[o + 1u64], 0.0f32, 1.0e-6f32)
+        assert ssnr_t_approx(nan_out[o + 2u64], 1.0f32, 1.0e-6f32)
+        j += 1u64
+    }
+
+    // Invalid dimensions, scales and slice lengths reject without writes.
+    let guard: [f32; 12] = [11.0f32; 12]
+    let small_depth: [f32; 11] = [0.5f32; 11]
+    assert native_rsx_depth_to_normals_2d(
+        small_depth, 4u32, 3u32, 1.0f32, 1.0f32, mut guard,
+    ) == -1i32
+    assert ssnr_t_all_f32_eq(guard, 11.0f32)
+
+    // Output slice one component short for a 4x3 image (needs 36).
+    let full_depth: [f32; 12] = [0.5f32; 12]
+    let guard_short: [f32; 35] = [11.0f32; 35]
+    assert native_rsx_depth_to_normals_2d(
+        full_depth, 4u32, 3u32, 1.0f32, 1.0f32, mut guard_short,
+    ) == -1i32
+    assert ssnr_t_all_f32_eq(guard_short, 11.0f32)
+
+    let guard_dims: [f32; 12] = [11.0f32; 12]
+    assert native_rsx_depth_to_normals_2d(
+        full_depth, 0u32, 3u32, 1.0f32, 1.0f32, mut guard_dims,
+    ) == -1i32
+    assert native_rsx_depth_to_normals_2d(
+        full_depth, 4u32, 0u32, 1.0f32, 1.0f32, mut guard_dims,
+    ) == -1i32
+    assert native_rsx_depth_to_normals_2d(
+        full_depth, 4u32, 3u32, 0.0f32, 1.0f32, mut guard_dims,
+    ) == -1i32
+    assert native_rsx_depth_to_normals_2d(
+        full_depth, 4u32, 3u32, -1.0f32, 1.0f32, mut guard_dims,
+    ) == -1i32
+    assert native_rsx_depth_to_normals_2d(
+        full_depth, 4u32, 3u32, std.f32.NAN, 1.0f32, mut guard_dims,
+    ) == -1i32
+    assert native_rsx_depth_to_normals_2d(
+        full_depth, 4u32, 3u32, std.f32.INFINITY, 1.0f32, mut guard_dims,
+    ) == -1i32
+    assert native_rsx_depth_to_normals_2d(
+        full_depth, 4u32, 3u32, 1.0f32, 0.0f32, mut guard_dims,
+    ) == -1i32
+    assert native_rsx_depth_to_normals_2d(
+        full_depth, 4u32, 3u32, 1.0f32, -2.0f32, mut guard_dims,
+    ) == -1i32
+    assert native_rsx_depth_to_normals_2d(
+        full_depth, 4u32, 3u32, 1.0f32, std.f32.NAN, mut guard_dims,
+    ) == -1i32
+    assert native_rsx_depth_to_normals_2d(
+        full_depth, 4u32, 3u32, 1.0f32, std.f32.INFINITY, mut guard_dims,
+    ) == -1i32
+    // Huge dimensions reject before width * height * 3 can overflow.
+    assert native_rsx_depth_to_normals_2d(
+        full_depth, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 1.0f32, 1.0f32, mut guard_dims,
+    ) == -1i32
+    assert ssnr_t_all_f32_eq(guard_dims, 11.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// 3x3 Sobel gradient magnitude
+// ----------------------------------------------------------------------------
+
+test "depth_sobel sobel flat field zero and sharp steps exact 4x" {
+    // Flat field -> 0.0 everywhere.
+    let flat: [f32; 16] = [0.75f32; 16]
+    let out: [f32; 16] = [5.0f32; 16]
+    assert native_rsx_sobel_mag_2d_f32(flat, 4u32, 4u32, mut out) == 16i32
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert ssnr_t_approx(out[i], 0.0f32, 1.0e-6f32)
+        i += 1u64
+    }
+
+    // 1x1 image has no gradient.
+    let one: [f32; 1] = [0.5f32; 1]
+    let one_out: [f32; 1] = [5.0f32; 1]
+    assert native_rsx_sobel_mag_2d_f32(one, 1u32, 1u32, mut one_out) == 1i32
+    assert ssnr_t_approx(one_out[0], 0.0f32, 1.0e-6f32)
+
+    // Vertical step: columns 0..1 = 0, columns 2..4 = 1.
+    // The two columns adjacent to the edge see the full 3x3 Sobel response
+    // 4.0 * step = 4.0; all other columns see 0.0.
+    let vstep: [f32; 25] = [0.0f32; 25]
+    let y: u64 = 0u64
+    while y < 5u64 {
+        let x: u64 = 0u64
+        while x < 5u64 {
+            vstep[y * 5u64 + x] = if x >= 2u64 { 1.0f32 } else { 0.0f32 }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let vout: [f32; 25] = [5.0f32; 25]
+    assert native_rsx_sobel_mag_2d_f32(vstep, 5u32, 5u32, mut vout) == 25i32
+    y = 0u64
+    while y < 5u64 {
+        let x: u64 = 0u64
+        while x < 5u64 {
+            let mag = vout[y * 5u64 + x]
+            if x == 1u64 || x == 2u64 {
+                assert ssnr_t_bits_eq(mag, 4.0f32)
+            } else {
+                assert ssnr_t_approx(mag, 0.0f32, 1.0e-6f32)
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+
+    // Horizontal step: rows 0..1 = 0, rows 2..4 = 1 -> rows 1 and 2 = 4.0.
+    let hstep: [f32; 25] = [0.0f32; 25]
+    y = 0u64
+    while y < 5u64 {
+        let x: u64 = 0u64
+        while x < 5u64 {
+            hstep[y * 5u64 + x] = if y >= 2u64 { 1.0f32 } else { 0.0f32 }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let hout: [f32; 25] = [5.0f32; 25]
+    assert native_rsx_sobel_mag_2d_f32(hstep, 5u32, 5u32, mut hout) == 25i32
+    y = 0u64
+    while y < 5u64 {
+        let x: u64 = 0u64
+        while x < 5u64 {
+            let mag = hout[y * 5u64 + x]
+            if y == 1u64 || y == 2u64 {
+                assert ssnr_t_bits_eq(mag, 4.0f32)
+            } else {
+                assert ssnr_t_approx(mag, 0.0f32, 1.0e-6f32)
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+
+    // Step amplitude scales linearly: step 0.25 -> 1.0 exact.
+    let qstep: [f32; 25] = [0.0f32; 25]
+    y = 0u64
+    while y < 5u64 {
+        let x: u64 = 0u64
+        while x < 5u64 {
+            qstep[y * 5u64 + x] = if x >= 2u64 { 0.25f32 } else { 0.0f32 }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let qout: [f32; 25] = [5.0f32; 25]
+    assert native_rsx_sobel_mag_2d_f32(qstep, 5u32, 5u32, mut qout) == 25i32
+    assert ssnr_t_bits_eq(qout[1u64 * 5u64 + 1u64], 1.0f32)
+    assert ssnr_t_bits_eq(qout[1u64 * 5u64 + 2u64], 1.0f32)
+
+    // Clamp-to-edge on a small 2x2 image matches the reference formula.
+    let small: [f32; 4] = [0.1f32, 0.9f32, 0.3f32, 0.7f32]
+    let sout: [f32; 4] = [0.0f32; 4]
+    assert native_rsx_sobel_mag_2d_f32(small, 2u32, 2u32, mut sout) == 4i32
+    let si: u64 = 0u64
+    while si < 4u64 {
+        let sx = si % 2u64
+        let sy = si / 2u64
+        assert ssnr_t_approx(
+            sout[si],
+            ssnr_t_sobel_ref_pixel(small, 2u64, 2u64, sx, sy),
+            1.0e-5f32,
+        )
+        si += 1u64
+    }
+}
+
+test "depth_sobel sobel sanitizes NaN and rejects invalid input" {
+    // Compare every pixel against a NaN-sanitizing reference on a 4x3 grid.
+    let src: [f32; 12] = [
+        0.1f32, 0.2f32, std.f32.NAN, 0.4f32,
+        0.5f32, 0.6f32, 0.7f32, std.f32.NAN,
+        0.9f32, 1.0f32, 0.2f32, 0.3f32,
+    ]
+    let out: [f32; 12] = [8.0f32; 12]
+    assert native_rsx_sobel_mag_2d_f32(src, 4u32, 3u32, mut out) == 12i32
+    let i: u64 = 0u64
+    while i < 12u64 {
+        assert std.f32.is_finite(out[i])
+        assert ssnr_t_approx(
+            out[i],
+            ssnr_t_sobel_ref_pixel(src, 4u64, 3u64, i % 4u64, i / 4u64),
+            1.0e-5f32,
+        )
+        i += 1u64
+    }
+
+    // All-NaN input is treated as all zeros -> zero magnitude.
+    let nans: [f32; 9] = [std.f32.NAN; 9]
+    let nout: [f32; 9] = [8.0f32; 9]
+    assert native_rsx_sobel_mag_2d_f32(nans, 3u32, 3u32, mut nout) == 9i32
+    let ni: u64 = 0u64
+    while ni < 9u64 {
+        assert ssnr_t_approx(nout[ni], 0.0f32, 1.0e-6f32)
+        ni += 1u64
+    }
+
+    // Invalid dimensions and slice bounds reject without writes.
+    let guard: [f32; 9] = [13.0f32; 9]
+    let short_src: [f32; 8] = [0.5f32; 8]
+    assert native_rsx_sobel_mag_2d_f32(short_src, 3u32, 3u32, mut guard) == -1i32
+    assert ssnr_t_all_f32_eq(guard, 13.0f32)
+
+    // Output slice one element short for a 3x3 image (needs 9).
+    let full_src: [f32; 9] = [0.5f32; 9]
+    let guard_short: [f32; 8] = [13.0f32; 8]
+    assert native_rsx_sobel_mag_2d_f32(full_src, 3u32, 3u32, mut guard_short) == -1i32
+    assert ssnr_t_all_f32_eq(guard_short, 13.0f32)
+
+    let guard_dims: [f32; 9] = [13.0f32; 9]
+    assert native_rsx_sobel_mag_2d_f32(full_src, 0u32, 3u32, mut guard_dims) == -1i32
+    assert native_rsx_sobel_mag_2d_f32(full_src, 3u32, 0u32, mut guard_dims) == -1i32
+    assert native_rsx_sobel_mag_2d_f32(
+        full_src, 0xFFFFFFFFu32, 0xFFFFFFFFu32, mut guard_dims,
+    ) == -1i32
+    assert ssnr_t_all_f32_eq(guard_dims, 13.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// 3x3 min-depth dilation
+// ----------------------------------------------------------------------------
+
+test "depth_sobel min dilation expands single near pixel into 3x3" {
+    let src: [f32; 25] = [1.0f32; 25]
+    src[2u64 * 5u64 + 2u64] = 0.1f32
+    let dst: [f32; 25] = [7.0f32; 25]
+    assert native_rsx_depth_dilate_min_3x3(src, 5u32, 5u32, mut dst) == 25i32
+
+    let y: u64 = 0u64
+    while y < 5u64 {
+        let x: u64 = 0u64
+        while x < 5u64 {
+            let in_3x3 = y >= 1u64 && y <= 3u64 && x >= 1u64 && x <= 3u64
+            if in_3x3 {
+                assert ssnr_t_approx(dst[y * 5u64 + x], 0.1f32, 1.0e-6f32)
+            } else {
+                assert ssnr_t_approx(dst[y * 5u64 + x], 1.0f32, 1.0e-6f32)
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+
+    // Single-pixel image passes its finite depth through unchanged.
+    let one: [f32; 1] = [0.3f32; 1]
+    let one_out: [f32; 1] = [7.0f32; 1]
+    assert native_rsx_depth_dilate_min_3x3(one, 1u32, 1u32, mut one_out) == 1i32
+    assert ssnr_t_approx(one_out[0], 0.3f32, 1.0e-6f32)
+}
+
+test "depth_sobel min dilation sanitizes NaN Inf and rejects invalid input" {
+    // All-NaN neighborhood falls back to 1.0.
+    let nans: [f32; 9] = [std.f32.NAN; 9]
+    let nout: [f32; 9] = [7.0f32; 9]
+    assert native_rsx_depth_dilate_min_3x3(nans, 3u32, 3u32, mut nout) == 9i32
+    let ni: u64 = 0u64
+    while ni < 9u64 {
+        assert ssnr_t_approx(nout[ni], 1.0f32, 1.0e-6f32)
+        ni += 1u64
+    }
+
+    // NaN and +Inf neighbors are ignored; the finite 0.4 at the center wins
+    // for every pixel of the 3x3 grid.
+    let mixed: [f32; 9] = [
+        std.f32.NAN, std.f32.INFINITY, std.f32.NAN,
+        std.f32.NAN, 0.4f32, std.f32.NAN,
+        std.f32.NAN, std.f32.INFINITY, std.f32.NAN,
+    ]
+    let mout: [f32; 9] = [7.0f32; 9]
+    assert native_rsx_depth_dilate_min_3x3(mixed, 3u32, 3u32, mut mout) == 9i32
+    let mi: u64 = 0u64
+    while mi < 9u64 {
+        assert ssnr_t_approx(mout[mi], 0.4f32, 1.0e-6f32)
+        mi += 1u64
+    }
+
+    // Finite depths above 1.0 are preserved (not clamped to the fallback).
+    let high: [f32; 4] = [2.0f32, 3.0f32, 4.0f32, 5.0f32]
+    let hout: [f32; 4] = [7.0f32; 4]
+    assert native_rsx_depth_dilate_min_3x3(high, 2u32, 2u32, mut hout) == 4i32
+    let hi: u64 = 0u64
+    while hi < 4u64 {
+        assert ssnr_t_approx(hout[hi], 2.0f32, 1.0e-6f32)
+        hi += 1u64
+    }
+
+    // Invalid dimensions and slice bounds reject without writes.
+    let guard: [f32; 9] = [17.0f32; 9]
+    let short_src: [f32; 8] = [0.5f32; 8]
+    assert native_rsx_depth_dilate_min_3x3(short_src, 3u32, 3u32, mut guard) == -1i32
+    assert ssnr_t_all_f32_eq(guard, 17.0f32)
+
+    // Destination slice one element short for a 3x3 image (needs 9).
+    let full_src: [f32; 9] = [0.5f32; 9]
+    let guard_short: [f32; 8] = [17.0f32; 8]
+    assert native_rsx_depth_dilate_min_3x3(full_src, 3u32, 3u32, mut guard_short) == -1i32
+    assert ssnr_t_all_f32_eq(guard_short, 17.0f32)
+
+    let guard_dims: [f32; 9] = [17.0f32; 9]
+    assert native_rsx_depth_dilate_min_3x3(full_src, 0u32, 3u32, mut guard_dims) == -1i32
+    assert native_rsx_depth_dilate_min_3x3(full_src, 3u32, 0u32, mut guard_dims) == -1i32
+    assert native_rsx_depth_dilate_min_3x3(
+        full_src, 0xFFFFFFFFu32, 0xFFFFFFFFu32, mut guard_dims,
+    ) == -1i32
+    assert ssnr_t_all_f32_eq(guard_dims, 17.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn ssnr_t_zero_alloc_normals(
+    lin_depth: [f32],
+    width: u32,
+    height: u32,
+    scale_x: f32,
+    scale_y: f32,
+    mut out_norm3: [f32],
+) -> i32 {
+    native_rsx_depth_to_normals_2d(
+        lin_depth,
+        width,
+        height,
+        scale_x,
+        scale_y,
+        mut out_norm3,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ssnr_t_zero_alloc_sobel(
+    src: [f32],
+    width: u32,
+    height: u32,
+    mut out_mag: [f32],
+) -> i32 {
+    native_rsx_sobel_mag_2d_f32(src, width, height, mut out_mag)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ssnr_t_zero_alloc_dilate(
+    src: [f32],
+    width: u32,
+    height: u32,
+    mut dst: [f32],
+) -> i32 {
+    native_rsx_depth_dilate_min_3x3(src, width, height, mut dst)
+}
+
+test "depth_sobel kernels run under @budget(max_heap_allocs: 0)" {
+    // Depth-to-normals: tilted X ramp under zero-alloc budget.
+    let depth: [f32; 9] = [0.0f32; 9]
+    let y: u64 = 0u64
+    while y < 3u64 {
+        let x: u64 = 0u64
+        while x < 3u64 {
+            depth[y * 3u64 + x] = 0.2f32 * x.to_f32()
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let normals: [f32; 27] = [0.0f32; 27]
+    assert ssnr_t_zero_alloc_normals(
+        depth,
+        3u32,
+        3u32,
+        1.0f32,
+        1.0f32,
+        mut normals,
+    ) == 9i32
+    let center = (1u64 * 3u64 + 1u64) * 3u64
+    assert ssnr_t_norm_ok(
+        normals[center],
+        normals[center + 1u64],
+        normals[center + 2u64],
+    )
+    assert normals[center] < 0.0f32
+
+    // Sobel: vertical step under zero-alloc budget.
+    let step: [f32; 9] = [0.0f32; 9]
+    y = 0u64
+    while y < 3u64 {
+        let x: u64 = 0u64
+        while x < 3u64 {
+            step[y * 3u64 + x] = if x >= 2u64 { 1.0f32 } else { 0.0f32 }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let mag: [f32; 9] = [0.0f32; 9]
+    assert ssnr_t_zero_alloc_sobel(step, 3u32, 3u32, mut mag) == 9i32
+    assert ssnr_t_bits_eq(mag[1u64 * 3u64 + 1u64], 4.0f32)
+    assert ssnr_t_approx(mag[0u64], 0.0f32, 1.0e-6f32)
+
+    // Min-depth dilation: single near pixel under zero-alloc budget.
+    let dil_src: [f32; 9] = [1.0f32; 9]
+    dil_src[1u64 * 3u64 + 1u64] = 0.1f32
+    let dil_dst: [f32; 9] = [0.0f32; 9]
+    assert ssnr_t_zero_alloc_dilate(dil_src, 3u32, 3u32, mut dil_dst) == 9i32
+    let di: u64 = 0u64
+    while di < 9u64 {
+        assert ssnr_t_approx(dil_dst[di], 0.1f32, 1.0e-6f32)
+        di += 1u64
+    }
+}

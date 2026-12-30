@@ -1,0 +1,571 @@
+namespace ps3_rsx_core
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// rsx_tex_format_fast.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn txf_t_zero_alloc_classify(raw_fmt: u32, mut out_info4: [u32]) -> i32 {
+    native_rsx_classify_tex_format(raw_fmt, mut out_info4)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn txf_t_zero_alloc_unpack_sampler(
+    addr_reg: u32,
+    filter_reg: u32,
+    ctrl0_reg: u32,
+    mut out_fields8: [u32],
+) -> i32 {
+    native_rsx_unpack_sampler_regs(addr_reg, filter_reg, ctrl0_reg, mut out_fields8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn txf_t_zero_alloc_mip_total(
+    raw_fmt: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    mip_levels: u32,
+    is_cubemap: u32,
+    mut out_bytes: [u64],
+) -> i32 {
+    native_rsx_calc_tex_mip_total_bytes(
+        raw_fmt,
+        width,
+        height,
+        depth,
+        mip_levels,
+        is_cubemap,
+        mut out_bytes,
+    )
+}
+
+@overflow(wrap)
+priv fn txf_t_pack_addr(wrap_s: u32, wrap_t: u32, wrap_r: u32) -> u32 {
+    (wrap_s & 0xFu32)
+        | ((wrap_t & 0xFu32) << 8u32)
+        | ((wrap_r & 0xFu32) << 16u32)
+}
+
+@overflow(wrap)
+priv fn txf_t_pack_filter(min_filter: u32, mag_filter: u32) -> u32 {
+    ((min_filter & 0x7u32) << 16u32)
+        | ((mag_filter & 0x7u32) << 24u32)
+}
+
+@overflow(wrap)
+priv fn txf_t_pack_ctrl0(max_aniso: u32, min_lod_q8: u32, max_lod_q8: u32) -> u32 {
+    ((max_aniso & 0x7u32) << 4u32)
+        | ((min_lod_q8 & 0xFFFu32) << 19u32)
+        | ((max_lod_q8 & 0xFFFu32) << 7u32)
+}
+
+// ----------------------------------------------------------------------------
+// 1. Texture format classification
+// ----------------------------------------------------------------------------
+
+test "rsx_tex_format classify core PS3 base formats" {
+    let out: [u32; 4] = [0u32; 4]
+
+    // A8R8G8B8 (0x85): 4 bytes, 1x1, uncompressed.
+    assert native_rsx_classify_tex_format(0x85u32, mut out) == 1i32
+    assert out[0] == 4u32
+    assert out[1] == 1u32
+    assert out[2] == 1u32
+    assert out[3] == 0u32
+
+    // COMPRESSED_DXT1 (0x86): 8 bytes per 4x4 block, compressed.
+    assert native_rsx_classify_tex_format(0x86u32, mut out) == 1i32
+    assert out[0] == 8u32
+    assert out[1] == 4u32
+    assert out[2] == 4u32
+    assert out[3] == 1u32
+
+    // COMPRESSED_DXT23 (0x87) and COMPRESSED_DXT45 (0x88): 16 bytes/4x4.
+    assert native_rsx_classify_tex_format(0x87u32, mut out) == 1i32
+    assert out[0] == 16u32
+    assert out[1] == 4u32
+    assert out[2] == 4u32
+    assert out[3] == 1u32
+    assert native_rsx_classify_tex_format(0x88u32, mut out) == 1i32
+    assert out[0] == 16u32
+    assert out[1] == 4u32
+    assert out[2] == 4u32
+    assert out[3] == 1u32
+
+    // W16_Z16_Y16_X16_FLOAT (RGBA16F, 0x9A): 8 bytes, 1x1.
+    assert native_rsx_classify_tex_format(0x9Au32, mut out) == 1i32
+    assert out[0] == 8u32
+    assert out[1] == 1u32
+    assert out[2] == 1u32
+    assert out[3] == 0u32
+
+    // W32_Z32_Y32_X32_FLOAT (RGBA32F, 0x9B): 16 bytes, 1x1.
+    assert native_rsx_classify_tex_format(0x9Bu32, mut out) == 1i32
+    assert out[0] == 16u32
+    assert out[1] == 1u32
+    assert out[2] == 1u32
+    assert out[3] == 0u32
+
+    // D24S8 (0x93): 4 bytes, 1x1.
+    assert native_rsx_classify_tex_format(0x93u32, mut out) == 1i32
+    assert out[0] == 4u32
+    assert out[1] == 1u32
+    assert out[2] == 1u32
+    assert out[3] == 0u32
+
+    // Remaining 1-byte, 2-byte and 4-byte uncompressed formats.
+    assert native_rsx_classify_tex_format(0x81u32, mut out) == 1i32
+    assert out[0] == 1u32 && out[1] == 1u32 && out[2] == 1u32 && out[3] == 0u32
+
+    assert native_rsx_classify_tex_format(0x82u32, mut out) == 1i32
+    assert out[0] == 2u32 && out[1] == 1u32 && out[2] == 1u32 && out[3] == 0u32
+    assert native_rsx_classify_tex_format(0x83u32, mut out) == 1i32
+    assert out[0] == 2u32 && out[1] == 1u32 && out[2] == 1u32 && out[3] == 0u32
+    assert native_rsx_classify_tex_format(0x84u32, mut out) == 1i32
+    assert out[0] == 2u32 && out[1] == 1u32 && out[2] == 1u32 && out[3] == 0u32
+    assert native_rsx_classify_tex_format(0x8Bu32, mut out) == 1i32
+    assert out[0] == 2u32 && out[1] == 1u32 && out[2] == 1u32 && out[3] == 0u32
+    assert native_rsx_classify_tex_format(0x8Fu32, mut out) == 1i32
+    assert out[0] == 2u32 && out[1] == 1u32 && out[2] == 1u32 && out[3] == 0u32
+    assert native_rsx_classify_tex_format(0x94u32, mut out) == 1i32
+    assert out[0] == 2u32 && out[1] == 1u32 && out[2] == 1u32 && out[3] == 0u32
+    assert native_rsx_classify_tex_format(0x9Du32, mut out) == 1i32
+    assert out[0] == 2u32 && out[1] == 1u32 && out[2] == 1u32 && out[3] == 0u32
+
+    assert native_rsx_classify_tex_format(0x8Du32, mut out) == 1i32
+    assert out[0] == 4u32 && out[1] == 1u32 && out[2] == 1u32 && out[3] == 0u32
+    assert native_rsx_classify_tex_format(0x98u32, mut out) == 1i32
+    assert out[0] == 4u32 && out[1] == 1u32 && out[2] == 1u32 && out[3] == 0u32
+    assert native_rsx_classify_tex_format(0x9Eu32, mut out) == 1i32
+    assert out[0] == 4u32 && out[1] == 1u32 && out[2] == 1u32 && out[3] == 0u32
+}
+
+test "rsx_tex_format classify linear/unnorm flag bits and unknown formats" {
+    let out: [u32; 4] = [0xDEADBEEFu32; 4]
+
+    // Linear bit only.
+    assert native_rsx_classify_tex_format(0x85u32 | 0x20u32, mut out) == 1i32
+    assert out[0] == 4u32 && out[1] == 1u32 && out[2] == 1u32 && out[3] == 2u32
+
+    // Unnormalized bit only.
+    assert native_rsx_classify_tex_format(0x85u32 | 0x40u32, mut out) == 1i32
+    assert out[0] == 4u32 && out[1] == 1u32 && out[2] == 1u32 && out[3] == 4u32
+
+    // Both flags on an uncompressed format.
+    assert native_rsx_classify_tex_format(0x85u32 | 0x20u32 | 0x40u32, mut out) == 1i32
+    assert out[0] == 4u32 && out[1] == 1u32 && out[2] == 1u32 && out[3] == 6u32
+
+    // Compressed + linear + unnormalized: flags combine to 0b111.
+    assert native_rsx_classify_tex_format(0x86u32 | 0x20u32 | 0x40u32, mut out) == 1i32
+    assert out[0] == 8u32 && out[1] == 4u32 && out[2] == 4u32 && out[3] == 7u32
+
+    // Unused high bits are ignored when deriving the base format.
+    assert native_rsx_classify_tex_format(0xFFFF009Au32, mut out) == 1i32
+    assert out[0] == 8u32 && out[1] == 1u32 && out[2] == 1u32 && out[3] == 0u32
+
+    // Unknown format 0x00 returns 0 and leaves the output untouched.
+    out[0] = 0x11111111u32
+    out[1] = 0x22222222u32
+    out[2] = 0x33333333u32
+    out[3] = 0x44444444u32
+    assert native_rsx_classify_tex_format(0x00u32, mut out) == 0i32
+    assert out[0] == 0x11111111u32
+    assert out[1] == 0x22222222u32
+    assert out[2] == 0x33333333u32
+    assert out[3] == 0x44444444u32
+
+    // Unknown bases with flag bits set still return 0 and do not write.
+    assert native_rsx_classify_tex_format(0x80u32 | 0x20u32 | 0x40u32, mut out) == 0i32
+    assert out[0] == 0x11111111u32
+    assert native_rsx_classify_tex_format(0x89u32, mut out) == 0i32
+    assert native_rsx_classify_tex_format(0xFFu32, mut out) == 0i32
+    assert out[3] == 0x44444444u32
+
+    // Short output slices are rejected with -1 and no writes.
+    let short3: [u32; 3] = [0xAAAA5555u32; 3]
+    assert native_rsx_classify_tex_format(0x85u32, mut short3) == -1i32
+    assert short3[0] == 0xAAAA5555u32
+    assert short3[1] == 0xAAAA5555u32
+    assert short3[2] == 0xAAAA5555u32
+
+    let empty0: [u32; 0] = []
+    assert native_rsx_classify_tex_format(0x85u32, mut empty0) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Sampler register unpacking
+// ----------------------------------------------------------------------------
+
+test "rsx_tex_format unpack_sampler_regs exact round-trip" {
+    let out: [u32; 8] = [0u32; 8]
+
+    // Pack a known set of fields and verify each unpacks exactly.
+    let addr = txf_t_pack_addr(3u32, 7u32, 11u32)
+    let filter = txf_t_pack_filter(2u32, 5u32)
+    let ctrl0 = txf_t_pack_ctrl0(6u32, 0xABCu32, 0x123u32)
+
+    assert native_rsx_unpack_sampler_regs(addr, filter, ctrl0, mut out) == 1i32
+    assert out[0] == 3u32
+    assert out[1] == 7u32
+    assert out[2] == 11u32
+    assert out[3] == 2u32
+    assert out[4] == 5u32
+    assert out[5] == 6u32
+    assert out[6] == 0xABCu32
+    assert out[7] == 0x123u32
+
+    // Extreme values for every field.
+    let addr_max = txf_t_pack_addr(0xFu32, 0xFu32, 0xFu32)
+    let filter_max = txf_t_pack_filter(7u32, 7u32)
+    let ctrl0_max = txf_t_pack_ctrl0(7u32, 0xFFFu32, 0xFFFu32)
+    assert native_rsx_unpack_sampler_regs(addr_max, filter_max, ctrl0_max, mut out) == 1i32
+    assert out[0] == 0xFu32
+    assert out[1] == 0xFu32
+    assert out[2] == 0xFu32
+    assert out[3] == 7u32
+    assert out[4] == 7u32
+    assert out[5] == 7u32
+    assert out[6] == 0xFFFu32
+    assert out[7] == 0xFFFu32
+
+    // Unrelated bits in the registers are masked out.
+    let junk_addr = addr | 0xFFF0F0F0u32
+    let junk_filter = filter | 0xF8F8FFFFu32
+    let junk_ctrl0 = ctrl0 | 0x8000000Fu32
+    assert native_rsx_unpack_sampler_regs(junk_addr, junk_filter, junk_ctrl0, mut out) == 1i32
+    assert out[0] == 3u32
+    assert out[1] == 7u32
+    assert out[2] == 11u32
+    assert out[3] == 2u32
+    assert out[4] == 5u32
+    assert out[5] == 6u32
+    assert out[6] == 0xABCu32
+    assert out[7] == 0x123u32
+
+    // All-zero registers unpack to all-zero fields.
+    assert native_rsx_unpack_sampler_regs(0u32, 0u32, 0u32, mut out) == 1i32
+    let k: u64 = 0u64
+    while k < 8u64 {
+        assert out[k] == 0u32
+        k = k + 1u64
+    }
+}
+
+test "rsx_tex_format unpack_sampler_regs rejects OOB slices" {
+    let short7: [u32; 7] = [0xCAFEBABEu32; 7]
+    assert native_rsx_unpack_sampler_regs(0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, mut short7) == -1i32
+    let i: u64 = 0u64
+    while i < 7u64 {
+        assert short7[i] == 0xCAFEBABEu32
+        i = i + 1u64
+    }
+
+    let empty0: [u32; 0] = []
+    assert native_rsx_unpack_sampler_regs(0u32, 0u32, 0u32, mut empty0) == -1i32
+
+    // Exactly 8 slots succeeds.
+    let exact8: [u32; 8] = [0u32; 8]
+    assert native_rsx_unpack_sampler_regs(
+        txf_t_pack_addr(1u32, 2u32, 3u32),
+        txf_t_pack_filter(4u32, 5u32),
+        txf_t_pack_ctrl0(6u32, 0x111u32, 0x222u32),
+        mut exact8,
+    ) == 1i32
+    assert exact8[0] == 1u32
+    assert exact8[7] == 0x222u32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Multi-mip surface footprint
+// ----------------------------------------------------------------------------
+
+test "rsx_tex_format mip_total 256x256 RGBA8 single vs full mip chain" {
+    let out: [u64; 1] = [0u64]
+
+    // 256 * 256 * 4 = 262144 bytes for mip 0 only.
+    assert native_rsx_calc_tex_mip_total_bytes(
+        0x85u32,
+        256u32,
+        256u32,
+        1u32,
+        1u32,
+        0u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 262144u64
+
+    // Full 9-level chain: (256^2 + 128^2 + ... + 1^2) * 4 = 87381 * 4.
+    assert native_rsx_calc_tex_mip_total_bytes(
+        0x85u32,
+        256u32,
+        256u32,
+        1u32,
+        9u32,
+        0u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 349524u64
+
+    // Linear/unnormalized flag bits do not change the footprint.
+    assert native_rsx_calc_tex_mip_total_bytes(
+        0x85u32 | 0x20u32 | 0x40u32,
+        256u32,
+        256u32,
+        1u32,
+        9u32,
+        0u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 349524u64
+
+    // Partial chain (4 levels: 256, 128, 64, 32).
+    // (65536 + 16384 + 4096 + 1024) * 4 = 87040 * 4 = 348160.
+    assert native_rsx_calc_tex_mip_total_bytes(
+        0x85u32,
+        256u32,
+        256u32,
+        1u32,
+        4u32,
+        0u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 348160u64
+}
+
+test "rsx_tex_format mip_total 128x128 DXT1 cubemap" {
+    let out: [u64; 1] = [0u64]
+
+    // Single mip: 32x32 blocks * 8 bytes = 8192 per face, * 6 = 49152.
+    assert native_rsx_calc_tex_mip_total_bytes(
+        0x86u32,
+        128u32,
+        128u32,
+        1u32,
+        1u32,
+        1u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 49152u64
+
+    // 8-level chain: (32^2+16^2+8^2+4^2+2^2+1+1+1) * 8 = 1367 * 8 = 10936
+    // per face, * 6 = 65616.
+    assert native_rsx_calc_tex_mip_total_bytes(
+        0x86u32,
+        128u32,
+        128u32,
+        1u32,
+        8u32,
+        1u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 65616u64
+
+    // Same chain without cubemap scaling is 10936 bytes.
+    assert native_rsx_calc_tex_mip_total_bytes(
+        0x86u32,
+        128u32,
+        128u32,
+        1u32,
+        8u32,
+        0u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 10936u64
+
+    // DXT5 cubemap single mip: 32x32 blocks * 16 bytes * 6 = 98304.
+    assert native_rsx_calc_tex_mip_total_bytes(
+        0x88u32,
+        128u32,
+        128u32,
+        1u32,
+        1u32,
+        2u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 98304u64
+}
+
+test "rsx_tex_format mip_total 3D volume textures and block rounding" {
+    let out: [u64; 1] = [0u64]
+
+    // 16x8x4 RGBA8, 3 levels: 2048 + 256 + 32 = 2336 bytes.
+    assert native_rsx_calc_tex_mip_total_bytes(
+        0x85u32,
+        16u32,
+        8u32,
+        4u32,
+        3u32,
+        0u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 2336u64
+
+    // 4x4x4 RGBA8, 4 levels: 256 + 32 + 4 + 4 = 296 bytes (depth clamps at 1).
+    assert native_rsx_calc_tex_mip_total_bytes(
+        0x85u32,
+        4u32,
+        4u32,
+        4u32,
+        4u32,
+        0u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 296u64
+
+    // 3D cubemap flag still applies the 6-face multiplier.
+    assert native_rsx_calc_tex_mip_total_bytes(
+        0x85u32,
+        16u32,
+        8u32,
+        4u32,
+        3u32,
+        1u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 14016u64
+
+    // Non-power-of-two compressed dimensions round up to whole 4x4 blocks.
+    // 5x3 DXT1: ceil(5/4)=2, ceil(3/4)=1 -> 2 blocks * 8 = 16 bytes.
+    assert native_rsx_calc_tex_mip_total_bytes(
+        0x86u32,
+        5u32,
+        3u32,
+        1u32,
+        1u32,
+        0u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 16u64
+
+    // 5x5 DXT5: 2x2 blocks * 16 bytes = 64 bytes.
+    assert native_rsx_calc_tex_mip_total_bytes(
+        0x88u32,
+        5u32,
+        5u32,
+        1u32,
+        1u32,
+        0u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 64u64
+
+    // 1x1 DXT1 over the maximum 16 mip levels: 16 * 8 = 128 bytes.
+    assert native_rsx_calc_tex_mip_total_bytes(
+        0x86u32,
+        1u32,
+        1u32,
+        1u32,
+        16u32,
+        0u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 128u64
+
+    // Uncompressed 16-bit depth texture (D16, 0x94): 32x16x2 = 1024 bytes.
+    assert native_rsx_calc_tex_mip_total_bytes(
+        0x94u32,
+        32u32,
+        16u32,
+        1u32,
+        1u32,
+        0u32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 1024u64
+}
+
+test "rsx_tex_format mip_total rejects invalid inputs and OOB" {
+    let out: [u64; 1] = [0x1122334455667788u64]
+
+    // Zero dimensions.
+    assert native_rsx_calc_tex_mip_total_bytes(0x85u32, 0u32, 16u32, 1u32, 1u32, 0u32, mut out) == -1i32
+    assert out[0] == 0x1122334455667788u64
+    assert native_rsx_calc_tex_mip_total_bytes(0x85u32, 16u32, 0u32, 1u32, 1u32, 0u32, mut out) == -1i32
+    assert out[0] == 0x1122334455667788u64
+    assert native_rsx_calc_tex_mip_total_bytes(0x85u32, 16u32, 16u32, 0u32, 1u32, 0u32, mut out) == -1i32
+    assert out[0] == 0x1122334455667788u64
+
+    // Zero and out-of-range mip counts.
+    assert native_rsx_calc_tex_mip_total_bytes(0x85u32, 16u32, 16u32, 1u32, 0u32, 0u32, mut out) == -1i32
+    assert out[0] == 0x1122334455667788u64
+    assert native_rsx_calc_tex_mip_total_bytes(0x85u32, 16u32, 16u32, 1u32, 17u32, 0u32, mut out) == -1i32
+    assert out[0] == 0x1122334455667788u64
+    assert native_rsx_calc_tex_mip_total_bytes(0x85u32, 16u32, 16u32, 1u32, 0xFFFFFFFFu32, 0u32, mut out) == -1i32
+    assert out[0] == 0x1122334455667788u64
+
+    // Unknown format.
+    assert native_rsx_calc_tex_mip_total_bytes(0x00u32, 16u32, 16u32, 1u32, 1u32, 0u32, mut out) == -1i32
+    assert out[0] == 0x1122334455667788u64
+    assert native_rsx_calc_tex_mip_total_bytes(0x89u32, 16u32, 16u32, 1u32, 1u32, 0u32, mut out) == -1i32
+    assert out[0] == 0x1122334455667788u64
+
+    // Empty output slice.
+    let empty0: [u64; 0] = []
+    assert native_rsx_calc_tex_mip_total_bytes(0x85u32, 16u32, 16u32, 1u32, 1u32, 0u32, mut empty0) == -1i32
+
+    // Extra output slots are untouched beyond out_bytes[0].
+    let out3: [u64; 3] = [0u64, 0xAAAAu64, 0xBBBBu64]
+    assert native_rsx_calc_tex_mip_total_bytes(0x85u32, 4u32, 4u32, 1u32, 1u32, 0u32, mut out3) == 1i32
+    assert out3[0] == 64u64
+    assert out3[1] == 0xAAAAu64
+    assert out3[2] == 0xBBBBu64
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "rsx_tex_format kernels run under @budget(max_heap_allocs: 0)" {
+    let info: [u32; 4] = [0u32; 4]
+    assert txf_t_zero_alloc_classify(0x88u32 | 0x20u32, mut info) == 1i32
+    assert info[0] == 16u32
+    assert info[1] == 4u32
+    assert info[2] == 4u32
+    assert info[3] == 3u32
+    assert txf_t_zero_alloc_classify(0x00u32, mut info) == 0i32
+
+    let fields: [u32; 8] = [0u32; 8]
+    let addr = txf_t_pack_addr(4u32, 5u32, 6u32)
+    let filter = txf_t_pack_filter(1u32, 3u32)
+    let ctrl0 = txf_t_pack_ctrl0(2u32, 0x777u32, 0x444u32)
+    assert txf_t_zero_alloc_unpack_sampler(addr, filter, ctrl0, mut fields) == 1i32
+    assert fields[0] == 4u32
+    assert fields[1] == 5u32
+    assert fields[2] == 6u32
+    assert fields[3] == 1u32
+    assert fields[4] == 3u32
+    assert fields[5] == 2u32
+    assert fields[6] == 0x777u32
+    assert fields[7] == 0x444u32
+
+    let bytes: [u64; 1] = [0u64]
+    assert txf_t_zero_alloc_mip_total(
+        0x9Au32,
+        32u32,
+        32u32,
+        1u32,
+        6u32,
+        0u32,
+        mut bytes,
+    ) == 1i32
+    // 32x32 RGBA16F 6-level chain: (1024+256+64+16+4+1) * 8 = 1365 * 8.
+    assert bytes[0] == 10920u64
+
+    // Error paths are also allocation-free.
+    let short3: [u32; 3] = [0u32; 3]
+    assert txf_t_zero_alloc_classify(0x85u32, mut short3) == -1i32
+    let short7: [u32; 7] = [0u32; 7]
+    assert txf_t_zero_alloc_unpack_sampler(0u32, 0u32, 0u32, mut short7) == -1i32
+    let empty0: [u64; 0] = []
+    assert txf_t_zero_alloc_mip_total(
+        0x85u32,
+        16u32,
+        16u32,
+        1u32,
+        1u32,
+        0u32,
+        mut empty0,
+    ) == -1i32
+}

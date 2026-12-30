@@ -1,0 +1,215 @@
+// Kernel: PS3 RSX texture format classification, sampler register unpacking
+//         and multi-mip surface footprint calculation.
+// Reference: blood/ps3_rsx_core/texture.blood
+// Test: blood/ps3_rsx_core/rsx_tex_format_fast_tests.blood
+namespace ps3_rsx_core
+
+// ============================================================================
+// Portable PS3 RSX texture-format kernels (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation kernels built exclusively from portable
+// scalar `std.u32` / `std.u64` operations over plain slices. No architecture-,
+// SIMD- or GPU-vendor-specific code is used, so every CPU and GPU backend
+// (D3D12/Vulkan/Metal) shares the exact same results. Every kernel validates
+// slice bounds and inputs before writing any output.
+//
+// PS3 RSX texture format word layout:
+//   bits [7:0]   base format (0x9F mask covers the 0x80..0x9F range)
+//   bit  0x20    linear storage (0 = swizzled, 1 = linear)
+//   bit  0x40    unnormalized coordinates
+// ============================================================================
+
+priv const RSX_TXF_BASE_MASK: u32 = 0x9Fu32
+priv const RSX_TXF_LINEAR_BIT: u32 = 0x20u32
+priv const RSX_TXF_UNNORM_BIT: u32 = 0x40u32
+priv const RSX_TXF_MIN_LOD_SHIFT: u32 = 19u32
+priv const RSX_TXF_MAX_LOD_SHIFT: u32 = 7u32
+priv const RSX_TXF_LOD_MASK: u32 = 0xFFFu32
+priv const RSX_TXF_MAX_MIP_LEVELS: u32 = 16u32
+priv const RSX_TXF_CUBEMAP_FACES: u64 = 6u64
+
+// ----------------------------------------------------------------------------
+// Base-format lookup: (bytes_per_unit, block_w, block_h, compressed)
+//
+// Returns (0, 0, 0, 0) for unrecognized base formats.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn rsx_txf_lookup_base(base: u32) -> (u32, u32, u32, u32) {
+    match base {
+        // B8
+        0x81u32 => (1u32, 1u32, 1u32, 0u32),
+        // A1R5G5B5, A4R4G4B4, R5G6B5, G8B8, R6G5B5, D16, R5G5B5A1
+        0x82u32 | 0x83u32 | 0x84u32 | 0x8Bu32 | 0x8Fu32 | 0x94u32 | 0x9Du32 => {
+            (2u32, 1u32, 1u32, 0u32)
+        }
+        // A8R8G8B8, D8R8G8B8, D24S8, Y16_X16_FLOAT, X32_FLOAT
+        0x85u32 | 0x8Du32 | 0x93u32 | 0x98u32 | 0x9Eu32 => {
+            (4u32, 1u32, 1u32, 0u32)
+        }
+        // COMPRESSED_DXT1
+        0x86u32 => (8u32, 4u32, 4u32, 1u32),
+        // COMPRESSED_DXT23, COMPRESSED_DXT45
+        0x87u32 | 0x88u32 => (16u32, 4u32, 4u32, 1u32),
+        // W16_Z16_Y16_X16_FLOAT
+        0x9Au32 => (8u32, 1u32, 1u32, 0u32),
+        // W32_Z32_Y32_X32_FLOAT
+        0x9Bu32 => (16u32, 1u32, 1u32, 0u32),
+        _ => (0u32, 0u32, 0u32, 0u32),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1. PS3 RSX texture format classifier
+//
+// Extracts the base format `raw_fmt & 0x9F`, the linear flag (bit 0x20) and
+// the unnormalized flag (bit 0x40), then writes:
+//   out_info4[0] = bytes per texel (or per compressed block)
+//   out_info4[1] = block width in texels
+//   out_info4[2] = block height in texels
+//   out_info4[3] = flags: bit 0 compressed, bit 1 linear, bit 2 unnormalized
+//
+// Returns 1 when recognized, 0 for an unknown base format, or -1 when
+// `out_info4` has fewer than 4 slots. `out_info4` is untouched on 0 or -1.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_classify_tex_format(raw_fmt: u32, mut out_info4: [u32]) -> i32 {
+    if out_info4.len() < 4u64 {
+        return -1i32
+    }
+
+    let base = raw_fmt & RSX_TXF_BASE_MASK
+    let (bytes_per_unit, block_w, block_h, compressed): (u32, u32, u32, u32) =
+        rsx_txf_lookup_base(base)
+    if bytes_per_unit == 0u32 {
+        return 0i32
+    }
+
+    let is_linear: u32 = if (raw_fmt & RSX_TXF_LINEAR_BIT) != 0u32 { 1u32 } else { 0u32 }
+    let is_unnorm: u32 = if (raw_fmt & RSX_TXF_UNNORM_BIT) != 0u32 { 1u32 } else { 0u32 }
+    let flags = compressed | (is_linear << 1u32) | (is_unnorm << 2u32)
+
+    out_info4[0u64] = bytes_per_unit
+    out_info4[1u64] = block_w
+    out_info4[2u64] = block_h
+    out_info4[3u64] = flags
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 2. PS3 NV4097 sampler register unpacker
+//
+// Unpacks wrap/filter/anisotropy/LOD fields from the NV4097 texture ADDRESS,
+// FILTER and CONTROL0 registers into:
+//   out_fields8[0] = wrap_s      (addr_reg   bits 0..3)
+//   out_fields8[1] = wrap_t      (addr_reg   bits 8..11)
+//   out_fields8[2] = wrap_r      (addr_reg   bits 16..19)
+//   out_fields8[3] = min_filter  (filter_reg bits 16..18)
+//   out_fields8[4] = mag_filter  (filter_reg bits 24..26)
+//   out_fields8[5] = max_aniso   (ctrl0_reg  bits 4..6)
+//   out_fields8[6] = min_lod_q8  (ctrl0_reg  bits 19..30)
+//   out_fields8[7] = max_lod_q8  (ctrl0_reg  bits 7..18)
+//
+// Returns 1 on success, or -1 without writing when `out_fields8` has fewer
+// than 8 slots.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_unpack_sampler_regs(
+    addr_reg: u32,
+    filter_reg: u32,
+    ctrl0_reg: u32,
+    mut out_fields8: [u32],
+) -> i32 {
+    if out_fields8.len() < 8u64 {
+        return -1i32
+    }
+
+    out_fields8[0u64] = addr_reg & 0xFu32
+    out_fields8[1u64] = (addr_reg >> 8u32) & 0xFu32
+    out_fields8[2u64] = (addr_reg >> 16u32) & 0xFu32
+    out_fields8[3u64] = (filter_reg >> 16u32) & 0x7u32
+    out_fields8[4u64] = (filter_reg >> 24u32) & 0x7u32
+    out_fields8[5u64] = (ctrl0_reg >> 4u32) & 0x7u32
+    out_fields8[6u64] = (ctrl0_reg >> RSX_TXF_MIN_LOD_SHIFT) & RSX_TXF_LOD_MASK
+    out_fields8[7u64] = (ctrl0_reg >> RSX_TXF_MAX_LOD_SHIFT) & RSX_TXF_LOD_MASK
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Multi-mip surface footprint calculator
+//
+// Sums the byte footprint of every mip level:
+//   level_bytes = ceil(w / block_w) * ceil(h / block_h) * d * bytes_per_unit
+// with `(w, h, d)` halved (clamped to at least 1) after each level. The total
+// is multiplied by 6 when `is_cubemap != 0`.
+//
+// Requires width/height/depth >= 1, 1 <= mip_levels <= 16, a recognized
+// `raw_fmt`, and at least one output slot. Writes the total into
+// `out_bytes[0]` and returns 1, or returns -1 without writing on invalid
+// input, unknown format or OOB.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_calc_tex_mip_total_bytes(
+    raw_fmt: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    mip_levels: u32,
+    is_cubemap: u32,
+    mut out_bytes: [u64],
+) -> i32 {
+    if out_bytes.len() < 1u64 {
+        return -1i32
+    }
+    if width == 0u32 || height == 0u32 || depth == 0u32 {
+        return -1i32
+    }
+    if mip_levels == 0u32 || mip_levels > RSX_TXF_MAX_MIP_LEVELS {
+        return -1i32
+    }
+
+    let base = raw_fmt & RSX_TXF_BASE_MASK
+    let (bytes_per_unit, block_w, block_h, _compressed): (u32, u32, u32, u32) =
+        rsx_txf_lookup_base(base)
+    if bytes_per_unit == 0u32 {
+        return -1i32
+    }
+
+    let bw = block_w.to_u64()
+    let bh = block_h.to_u64()
+    let bpu = bytes_per_unit.to_u64()
+    let levels = mip_levels.to_u64()
+
+    let cur_w = width.to_u64()
+    let cur_h = height.to_u64()
+    let cur_d = depth.to_u64()
+    let total: u64 = 0u64
+    let level: u64 = 0u64
+    while level < levels {
+        let blocks_x = (cur_w + bw - 1u64) / bw
+        let blocks_y = (cur_h + bh - 1u64) / bh
+        total = total + blocks_x * blocks_y * cur_d * bpu
+        if cur_w > 1u64 {
+            cur_w = cur_w >> 1u64
+        }
+        if cur_h > 1u64 {
+            cur_h = cur_h >> 1u64
+        }
+        if cur_d > 1u64 {
+            cur_d = cur_d >> 1u64
+        }
+        level = level + 1u64
+    }
+
+    if is_cubemap != 0u32 {
+        total = total * RSX_TXF_CUBEMAP_FACES
+    }
+    out_bytes[0u64] = total
+    1i32
+}

@@ -74,14 +74,17 @@ _Static_assert(sizeof(((rsx_state*)0)->vertex_data4f[0]) == 16, "vdata4f vec4");
 #define RSX_FORCEINLINE __attribute__((always_inline)) inline
 #define RSX_LIKELY(x)   __builtin_expect(!!(x), 1)
 #define RSX_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define RSX_INLINE_MEMCPY __builtin_memcpy
 #elif defined(_MSC_VER)
 #define RSX_FORCEINLINE __forceinline
 #define RSX_LIKELY(x)   (x)
 #define RSX_UNLIKELY(x) (x)
+#define RSX_INLINE_MEMCPY memcpy
 #else
 #define RSX_FORCEINLINE inline
 #define RSX_LIKELY(x)   (x)
 #define RSX_UNLIKELY(x) (x)
+#define RSX_INLINE_MEMCPY memcpy
 #endif
 /* v33: set by the D3D12 backend when async vertex conversion is on; called before any
  * RSX-side write the guest can observe (labels, semaphores, reference, 2D transfers). */
@@ -245,13 +248,15 @@ static int process_surface_method(rsx_state* state, u32 method, u32 data)
         }
         return 0;
     }
-    case NV4097_SET_SURFACE_COLOR_AOFFSET:
-        if (state->surface_color_offset[0] != data) {
+    case NV4097_SET_SURFACE_COLOR_AOFFSET: {
+        const int chg = (state->surface_color_offset[0] != data);
+        if (chg) {
             state->surface_color_offset[0] = data;
             state->surface_dirty = 1;
         }
-        if (RSX_UNLIKELY(s_surfdbg_on != 0)) rsx_log_surf_aoff(data);
+        if (RSX_UNLIKELY(s_surfdbg_on != 0 && (s_surfdbg_on < 0 || chg))) rsx_log_surf_aoff(data);
         return 0;
+    }
     case NV4097_SET_SURFACE_COLOR_BOFFSET:
         if (state->surface_color_offset[1] != data) {
             state->surface_color_offset[1] = data;
@@ -284,19 +289,19 @@ static int process_surface_method(rsx_state* state, u32 method, u32 data)
         }
         return 0;
     case NV4097_SET_SURFACE_PITCH_A:
-        state->surface_color_pitch[0] = data;
+        if (state->surface_color_pitch[0] != data) state->surface_color_pitch[0] = data;
         return 0;
     case NV4097_SET_SURFACE_PITCH_B:
-        state->surface_color_pitch[1] = data;
+        if (state->surface_color_pitch[1] != data) state->surface_color_pitch[1] = data;
         return 0;
     case NV4097_SET_SURFACE_PITCH_C:
-        state->surface_color_pitch[2] = data;
+        if (state->surface_color_pitch[2] != data) state->surface_color_pitch[2] = data;
         return 0;
     case NV4097_SET_SURFACE_PITCH_D:
-        state->surface_color_pitch[3] = data;
+        if (state->surface_color_pitch[3] != data) state->surface_color_pitch[3] = data;
         return 0;
     case NV4097_SET_SURFACE_PITCH_Z:
-        state->surface_zeta_pitch = data;
+        if (state->surface_zeta_pitch != data) state->surface_zeta_pitch = data;
         return 0;
     default:
         return -1;
@@ -309,7 +314,48 @@ static int process_surface_method(rsx_state* state, u32 method, u32 data)
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
 #define RSX_CMD_NOAVX_VEC 1
+#define RSX_CMD_NOAVX __attribute__((target("sse4.1,no-avx")))
+#else
+#define RSX_CMD_NOAVX
 #endif
+
+#ifdef RSX_CMD_SSE41
+static const u8 s_rsx_pop4[16] = { 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4 };
+static RSX_FORCEINLINE RSX_CMD_NOAVX u32 rsx_popcount4(u32 x)
+{
+    return s_rsx_pop4[x & 0xFu];
+}
+#endif
+
+static RSX_FORCEINLINE RSX_CMD_NOAVX int rsx_store_f32_bits_if_changed(float* dst, u32 data)
+{
+    u32 old_bits;
+    RSX_INLINE_MEMCPY(&old_bits, dst, 4u);
+    if (old_bits == data)
+        return 0;
+    RSX_INLINE_MEMCPY(dst, &data, 4u);
+    return 1;
+}
+
+/* Write one vertex constant word with exact raw-bit compare semantics and
+ * widen the pending dirty slot span only when the stored bits changed. */
+static RSX_FORCEINLINE RSX_CMD_NOAVX void rsx_tconst_store_word(rsx_state* state, u32 slot, u32 lane, u32 data)
+{
+    u8* const dst = (u8*)state->vertex_constants + ((size_t)slot * 16u) + (size_t)lane * 4u;
+    u32 old_bits;
+    RSX_INLINE_MEMCPY(&old_bits, dst, 4u);
+    if (old_bits == data)
+        return;
+    RSX_INLINE_MEMCPY(dst, &data, 4u);
+    if (!state->vertex_constants_dirty) {
+        state->vertex_constants_lo = slot;
+        state->vertex_constants_hi = slot;
+        state->vertex_constants_dirty = 1;
+    } else {
+        if (slot < state->vertex_constants_lo) state->vertex_constants_lo = slot;
+        if (slot > state->vertex_constants_hi) state->vertex_constants_hi = slot;
+    }
+}
 
 #ifndef RSX_CMD_NOAVX_VEC
 static RSX_FORCEINLINE int rsx_diff_copy_bytes_u32(u8* dst, const u32* src, u32 n)
@@ -322,8 +368,9 @@ static RSX_FORCEINLINE int rsx_diff_copy_bytes_u32(u8* dst, const u32* src, u32 
         const __m256i ov = _mm256_loadu_si256((const __m256i*)(dst + k * 4u));
         const __m256i diff = _mm256_xor_si256(nv, ov);
         if (!_mm256_testz_si256(diff, diff)) {
+            const u32 eqm = (u32)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(nv, ov)));
             _mm256_storeu_si256((__m256i*)(dst + k * 4u), nv);
-            chg = 1;
+            chg += (int)(8u - rsx_popcount4(eqm) - rsx_popcount4(eqm >> 4));
         }
     }
 #endif
@@ -333,8 +380,9 @@ static RSX_FORCEINLINE int rsx_diff_copy_bytes_u32(u8* dst, const u32* src, u32 
         const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k * 4u));
         const __m128i diff = _mm_xor_si128(nv, ov);
         if (!_mm_testz_si128(diff, diff)) {
+            const u32 eqm = (u32)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(nv, ov)));
             _mm_storeu_si128((__m128i*)(dst + k * 4u), nv);
-            chg = 1;
+            chg += (int)(4u - rsx_popcount4(eqm));
         }
     }
 #endif
@@ -343,7 +391,7 @@ static RSX_FORCEINLINE int rsx_diff_copy_bytes_u32(u8* dst, const u32* src, u32 
         memcpy(&old_bits, dst + k * 4u, 4);
         if (old_bits != src[k]) {
             memcpy(dst + k * 4u, &src[k], 4);
-            chg = 1;
+            chg++;
         }
     }
     return chg;
@@ -541,7 +589,7 @@ static inline int rsx_diff_copy_vtx4ub(float dst[4], u32 data)
  *   Unit N: 0x1A00 + N*0x20 .. 0x1A1C + N*0x20
  * -----------------------------------------------------------------------*/
 
-static inline int process_texture_method(rsx_state* state, u32 method, u32 data)
+static RSX_FORCEINLINE RSX_CMD_NOAVX int process_texture_method(rsx_state* state, u32 method, u32 data)
 {
     /* Compute texture unit index and register offset within the unit */
     const u32 base = method - NV4097_SET_TEXTURE_OFFSET; /* 0x1A00 */
@@ -575,7 +623,7 @@ static inline int process_texture_method(rsx_state* state, u32 method, u32 data)
 /* Vertex texture unit block: 0x0900 + unit*0x20, eight words. Same order as a
  * fragment unit's except at +0x10, which is CONTROL3 (the row pitch) rather
  * than CONTROL1 (the component crossbar) -- a vertex unit has no crossbar. */
-static inline int process_vertex_texture_method(rsx_state* state, u32 method, u32 data)
+static RSX_FORCEINLINE RSX_CMD_NOAVX int process_vertex_texture_method(rsx_state* state, u32 method, u32 data)
 {
     const u32 base = method - NV4097_SET_VERTEX_TEXTURE_OFFSET;
     const u32 unit = base >> 5;
@@ -598,7 +646,7 @@ static inline int process_vertex_texture_method(rsx_state* state, u32 method, u3
 
 /* SET_TEXTURE_CONTROL3: 0x1840 + unit*4, one word per unit rather than a slot
  * in the 0x20-byte unit block. */
-static inline int process_texture_control3(rsx_state* state, u32 method, u32 data)
+static RSX_FORCEINLINE RSX_CMD_NOAVX int process_texture_control3(rsx_state* state, u32 method, u32 data)
 {
     const u32 unit = (method - NV4097_SET_TEXTURE_CONTROL3) >> 2;
     if (RSX_UNLIKELY(unit >= RSX_MAX_TEXTURES))
@@ -619,7 +667,7 @@ static inline int process_texture_control3(rsx_state* state, u32 method, u32 dat
  * OFFSET registers: 0x1680 + attrib*4  (16 attributes)
  * -----------------------------------------------------------------------*/
 
-static inline void process_vertex_attrib_format(rsx_state* state, u32 index, u32 data)
+static RSX_FORCEINLINE RSX_CMD_NOAVX void process_vertex_attrib_format(rsx_state* state, u32 index, u32 data)
 {
     rsx_vertex_attrib* const attr = &state->vertex_attribs[index];
 
@@ -633,18 +681,19 @@ static inline void process_vertex_attrib_format(rsx_state* state, u32 index, u32
      * size == 0 to mean "this array is off".
      */
     if (attr->format != data) {
+        const u32 size = (data >> 4) & 0xFu;
         attr->type      = data & 0xFu;
-        attr->size      = (data >> 4) & 0xFu;
+        attr->size      = size;
         attr->stride    = (data >> 8) & 0xFFu;
         attr->frequency = (data >> 16) & 0xFFFFu;
-        attr->enabled   = (attr->size != 0);
+        attr->enabled   = (size != 0);
         attr->format    = data;
         state->vertex_dirty = 1;
         g_rsx_vattr_gen++;
     }
 }
 
-static inline void process_vertex_attrib_offset(rsx_state* state, u32 index, u32 data)
+static RSX_FORCEINLINE RSX_CMD_NOAVX void process_vertex_attrib_offset(rsx_state* state, u32 index, u32 data)
 {
     rsx_vertex_attrib* const attr = &state->vertex_attribs[index];
     if (attr->offset != data) {
@@ -687,7 +736,7 @@ static RSX_COLD_NOINLINE void frame_vert_account_slow(const rsx_state* st, u32 c
     g_rsx_frame_pbytes += (unsigned long long)x * 16u * (unsigned)(hi + 1);
 }
 
-static inline void frame_vert_account(const rsx_state* st, u32 count)
+static RSX_FORCEINLINE RSX_CMD_NOAVX void frame_vert_account(const rsx_state* st, u32 count)
 {
     if (__builtin_expect(s_frame_draws_on == 0, 1)) return;
     frame_vert_account_slow(st, count);
@@ -722,7 +771,7 @@ static RSX_COLD_NOINLINE void rsx_stencil_log_slow(const rsx_state* st)
             st->bstencil_func, st->bstencil_ref, st->bstencil_op_fail, st->bstencil_op_zfail, st->bstencil_op_zpass);
 }
 
-static inline void rsx_stencil_log(const rsx_state* st)
+static RSX_FORCEINLINE RSX_CMD_NOAVX void rsx_stencil_log(const rsx_state* st)
 {
     if (RSX_LIKELY(s_stencil_log_cap == 0)) return;
     if (RSX_LIKELY(s_stencil_log_cap > 0 && s_stencil_log_n >= s_stencil_log_cap)) return;
@@ -1170,10 +1219,10 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     /* Fast switch for single-address NV4097/NV406E methods. */
     switch (method) {
     case NV4097_SET_INDEX_ARRAY_ADDRESS:
-        state->index_array_offset = data;
+        if (state->index_array_offset != data) state->index_array_offset = data;
         return 0;
     case NV4097_SET_INDEX_ARRAY_DMA:
-        state->index_array_dma = data;
+        if (state->index_array_dma != data) state->index_array_dma = data;
         return 0;
     case NV4097_SET_BEGIN_END:
         if (data != 0) {
@@ -1199,7 +1248,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         if (RSX_UNLIKELY(s_draw_arr_log_n < 32 || s_seq_dbg_on != 0 || s_mvp_dbg_on != 0))
             rsx_log_draw_arrays(state, first, count);
         frame_vert_account(state, count);
-        ps3_ms("rsx:draw_arrays");
+        ps3_ms_fast("rsx:draw_arrays");
         rsx_backend* const bk = s_backend;
         if (RSX_LIKELY(bk != NULL && bk->draw_arrays != NULL)) {
             rsx_stencil_log(state);
@@ -1214,7 +1263,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         }
         return 0;
     case 0x1D6C:
-        s_sem_off = data;
+        if (s_sem_off != data) s_sem_off = data;
         return 0;
     case 0x1D70: {
         extern void vm_write32(uint32_t a, uint32_t v);
@@ -1253,26 +1302,34 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     }
     case 0x1D7C: {
         extern u32 g_rsx_aa_control;
-        g_rsx_aa_control = data;
-        if (RSX_UNLIKELY(s_aa_ns < 32)) rsx_log_aa_control(data, state->shader_program);
+        const int chg = (g_rsx_aa_control != data);
+        if (chg) g_rsx_aa_control = data;
+        if (RSX_UNLIKELY(s_aa_ns < 32 && (chg || s_aa_ns == 0)))
+            rsx_log_aa_control(data, state->shader_program);
         return 0;
     }
-    case 0x0370:
-        if (state->color_mask_mrt != data || !(state->mrt_seen & 1)) {
+    case 0x0370: {
+        const int chg = (state->color_mask_mrt != data || !(state->mrt_seen & 1));
+        if (chg) {
             state->color_mask_mrt = data;
             state->mrt_seen |= 1;
             state->color_mask_dirty = 1;
         }
-        if (RSX_UNLIKELY(s_mrt_mask_ns < 16)) rsx_log_mrt_mask(data, state->shader_program);
+        if (RSX_UNLIKELY(s_mrt_mask_ns < 16 && (chg || s_mrt_mask_ns == 0)))
+            rsx_log_mrt_mask(data, state->shader_program);
         return 0;
-    case 0x036C:
-        if (state->blend_enable_mrt != data || !(state->mrt_seen & 2)) {
+    }
+    case 0x036C: {
+        const int chg = (state->blend_enable_mrt != data || !(state->mrt_seen & 2));
+        if (chg) {
             state->blend_enable_mrt = data;
             state->mrt_seen |= 2;
             state->blend_dirty = 1;
         }
-        if (RSX_UNLIKELY(s_mrt_blend_ns < 16)) rsx_log_mrt_blend(data, state->blend_enable, state->shader_program);
+        if (RSX_UNLIKELY(s_mrt_blend_ns < 16 && (chg || s_mrt_blend_ns == 0)))
+            rsx_log_mrt_blend(data, state->blend_enable, state->shader_program);
         return 0;
+    }
     case NV4097_SET_COLOR_MASK:
         if (state->color_mask != data) {
             state->color_mask = data;
@@ -1300,10 +1357,10 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         }
         return 0;
     case NV4097_SET_COLOR_CLEAR_VALUE:
-        state->color_clear_value = data;
+        if (state->color_clear_value != data) state->color_clear_value = data;
         return 0;
     case NV4097_SET_ZSTENCIL_CLEAR_VALUE:
-        state->zstencil_clear_value = data;
+        if (state->zstencil_clear_value != data) state->zstencil_clear_value = data;
         return 0;
     case NV4097_CLEAR_SURFACE:
         if (RSX_UNLIKELY(s_clear_n < 12 || s_clear_log_on != 0)) rsx_log_clear(state, data);
@@ -1363,42 +1420,36 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         return 0;
     }
     case 0x0394:
-        memcpy(&state->clip_min, &data, 4);
+        rsx_store_f32_bits_if_changed(&state->clip_min, data);
         return 0;
-    case 0x0398:
-        memcpy(&state->clip_max, &data, 4);
-        if (RSX_UNLIKELY(s_drange_ns < 16))
+    case 0x0398: {
+        const int chg = rsx_store_f32_bits_if_changed(&state->clip_max, data);
+        if (RSX_UNLIKELY(s_drange_ns < 16 && (chg || s_drange_ns == 0)))
             rsx_log_depth_range(state->clip_min, state->clip_max, state->shader_program);
         return 0;
+    }
     case 0x0380: {
         const int v = data ? 1 : 0;
-        if (state->depth_bounds_enable != v) {
+        const int chg = (state->depth_bounds_enable != v);
+        if (chg) {
             state->depth_bounds_enable = v;
             state->depth_dirty = 1;
         }
-        if (RSX_UNLIKELY(s_dbounds_ns < 16))
+        if (RSX_UNLIKELY(s_dbounds_ns < 16 && (chg || s_dbounds_ns == 0)))
             rsx_log_depth_bounds(state->depth_bounds_enable, state->depth_bounds_min, state->depth_bounds_max, state->shader_program);
         return 0;
     }
     case 0x0384: {
-        u32 old_bits;
-        memcpy(&old_bits, &state->depth_bounds_min, 4);
-        if (old_bits != data) {
-            memcpy(&state->depth_bounds_min, &data, 4);
-            state->depth_dirty = 1;
-        }
-        if (RSX_UNLIKELY(s_dbounds_ns < 16))
+        const int chg = rsx_store_f32_bits_if_changed(&state->depth_bounds_min, data);
+        if (chg) state->depth_dirty = 1;
+        if (RSX_UNLIKELY(s_dbounds_ns < 16 && (chg || s_dbounds_ns == 0)))
             rsx_log_depth_bounds(state->depth_bounds_enable, state->depth_bounds_min, state->depth_bounds_max, state->shader_program);
         return 0;
     }
     case 0x0388: {
-        u32 old_bits;
-        memcpy(&old_bits, &state->depth_bounds_max, 4);
-        if (old_bits != data) {
-            memcpy(&state->depth_bounds_max, &data, 4);
-            state->depth_dirty = 1;
-        }
-        if (RSX_UNLIKELY(s_dbounds_ns < 16))
+        const int chg = rsx_store_f32_bits_if_changed(&state->depth_bounds_max, data);
+        if (chg) state->depth_dirty = 1;
+        if (RSX_UNLIKELY(s_dbounds_ns < 16 && (chg || s_dbounds_ns == 0)))
             rsx_log_depth_bounds(state->depth_bounds_enable, state->depth_bounds_min, state->depth_bounds_max, state->shader_program);
         return 0;
     }
@@ -1455,14 +1506,16 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
             state->stencil_dirty = 1;
         }
         return 0;
-    case NV4097_SET_CULL_FACE_ENABLE:
-        state->cull_face_enable = data ? 1 : 0;
+    case NV4097_SET_CULL_FACE_ENABLE: {
+        const int v = data ? 1 : 0;
+        if (state->cull_face_enable != v) state->cull_face_enable = v;
         return 0;
+    }
     case NV4097_SET_CULL_FACE:
-        state->cull_face = data;
+        if (state->cull_face != data) state->cull_face = data;
         return 0;
     case NV4097_SET_FRONT_FACE:
-        state->front_face = data;
+        if (state->front_face != data) state->front_face = data;
         return 0;
     case NV4097_SET_SHADER_PROGRAM:
         if (state->shader_program != data) {
@@ -1471,13 +1524,15 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
             state->shader_dirty = 1;
         }
         return 0;
-    case NV4097_SET_TRANSFORM_PROGRAM_LOAD:
-        state->vp_ucode_write = data * 16;
+    case NV4097_SET_TRANSFORM_PROGRAM_LOAD: {
+        const u32 w = data * 16u;
+        if (state->vp_ucode_write != w) state->vp_ucode_write = w;
         if (state->transform_program_load != data) {
             state->transform_program_load = data;
             state->shader_dirty = 1;
         }
         return 0;
+    }
     case NV4097_SET_TRANSFORM_PROGRAM_START:
         if (state->transform_program_start != data) {
             state->transform_program_start = data;
@@ -1486,35 +1541,50 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         }
         return 0;
     case NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK:
-        state->vertex_attrib_output_mask = data;
+        if (state->vertex_attrib_output_mask != data) state->vertex_attrib_output_mask = data;
         return 0;
     case NV4097_SET_TRANSFORM_CONSTANT_LOAD:
         if (RSX_UNLIKELY(s_load_dbg_on != 0)) rsx_log_tc_load(data);
-        state->transform_constant_load = data;
+        if (state->transform_constant_load != data) state->transform_constant_load = data;
         return 0;
-    case 0x08CC:
-        state->fog_mode = data;
-        if (RSX_UNLIKELY(s_fog_ns < 24)) rsx_log_fog(state->fog_mode, state->fog_param[0], state->fog_param[1]);
+    case 0x08CC: {
+        const int chg = (state->fog_mode != data);
+        if (chg) state->fog_mode = data;
+        if (RSX_UNLIKELY(s_fog_ns < 24 && (chg || s_fog_ns == 0)))
+            rsx_log_fog(state->fog_mode, state->fog_param[0], state->fog_param[1]);
         return 0;
+    }
     case 0x08D0:
-    case 0x08D4:
-        memcpy(&state->fog_param[(method - 0x08D0) >> 2], &data, 4);
-        if (RSX_UNLIKELY(s_fog_ns < 24)) rsx_log_fog(state->fog_mode, state->fog_param[0], state->fog_param[1]);
+    case 0x08D4: {
+        const int chg = rsx_store_f32_bits_if_changed(&state->fog_param[(method - 0x08D0) >> 2], data);
+        if (RSX_UNLIKELY(s_fog_ns < 24 && (chg || s_fog_ns == 0)))
+            rsx_log_fog(state->fog_mode, state->fog_param[0], state->fog_param[1]);
         return 0;
+    }
     case NV4097_SET_SHADER_CONTROL:
         if (state->shader_control != data) {
             state->shader_control = data;
             state->shader_dirty = 1;
         }
         return 0;
-    case NV4097_SET_SCISSOR_HORIZONTAL:
-        state->scissor_x = data & 0xFFFFu;
-        state->scissor_w = (data >> 16) & 0xFFFFu;
+    case NV4097_SET_SCISSOR_HORIZONTAL: {
+        const u32 sx = data & 0xFFFFu;
+        const u32 sw = (data >> 16) & 0xFFFFu;
+        if (state->scissor_x != sx || state->scissor_w != sw) {
+            state->scissor_x = sx;
+            state->scissor_w = sw;
+        }
         return 0;
-    case NV4097_SET_SCISSOR_VERTICAL:
-        state->scissor_y = data & 0xFFFFu;
-        state->scissor_h = (data >> 16) & 0xFFFFu;
+    }
+    case NV4097_SET_SCISSOR_VERTICAL: {
+        const u32 sy = data & 0xFFFFu;
+        const u32 sh = (data >> 16) & 0xFFFFu;
+        if (state->scissor_y != sy || state->scissor_h != sh) {
+            state->scissor_y = sy;
+            state->scissor_h = sh;
+        }
         return 0;
+    }
     case 0x0050:
         if (g_rsx_vtx_sync) g_rsx_vtx_sync();
         g_rsx_last_reference = data;
@@ -1594,11 +1664,11 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         return 0;
     case 0x28: /* 0x0A00..0x0A3C */
         if ((method - 0x0A20u) < 0x10u) {
-            memcpy(&state->viewport_offset[(method - 0x0A20u) >> 2], &data, 4);
+            rsx_store_f32_bits_if_changed(&state->viewport_offset[(method - 0x0A20u) >> 2], data);
             return 0;
         }
         if ((method - 0x0A30u) < 0x10u) {
-            memcpy(&state->viewport_scale[(method - 0x0A30u) >> 2], &data, 4);
+            rsx_store_f32_bits_if_changed(&state->viewport_scale[(method - 0x0A30u) >> 2], data);
             return 0;
         }
         break;
@@ -1677,7 +1747,6 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
  * keeping all diff-copy helpers force-inlined via 128-bit vector extensions.
  * MSVC, clang-cl, -msse4.1, and non-x86 builds use the portable helpers above. */
 #ifdef RSX_CMD_NOAVX_VEC
-#define RSX_CMD_NOAVX __attribute__((target("sse4.1,no-avx")))
 typedef char      rsx_v16b __attribute__((vector_size(16)));
 typedef int       rsx_v4i  __attribute__((vector_size(16)));
 typedef float     rsx_v4f  __attribute__((vector_size(16)));
@@ -1703,8 +1772,9 @@ static RSX_FORCEINLINE RSX_CMD_NOAVX int rsx_diff_copy_bytes_u32_sse(u8* dst, co
         const rsx_v16b nv = rsx_ld16(src + k);
         const rsx_v16b ov = rsx_ld16(dst + k * 4u);
         if (!rsx_diff_zero16(nv ^ ov)) {
+            const u32 eqm = rsx_cmpeq_mask4(nv, ov);
             rsx_st16(dst + k * 4u, nv);
-            chg = 1;
+            chg += (int)(4u - rsx_popcount4(eqm));
         }
     }
     for (; k < n; k++) {
@@ -1712,7 +1782,7 @@ static RSX_FORCEINLINE RSX_CMD_NOAVX int rsx_diff_copy_bytes_u32_sse(u8* dst, co
         __builtin_memcpy(&ob, dst + k * 4u, 4);
         if (ob != src[k]) {
             __builtin_memcpy(dst + k * 4u, &src[k], 4);
-            chg = 1;
+            chg++;
         }
     }
     return chg;
@@ -1828,7 +1898,6 @@ static RSX_FORCEINLINE RSX_CMD_NOAVX void rsx_stencil_log_cmd(const rsx_state* s
 #define RSX_FVA_CMD      frame_vert_account_cmd
 #define RSX_SLOG_CMD     rsx_stencil_log_cmd
 #else
-#define RSX_CMD_NOAVX
 #define RSX_CMD_MEMCPY   memcpy
 #define RSX_DCB_U32      rsx_diff_copy_bytes_u32
 #define RSX_DC_TEX8      rsx_diff_copy_tex8
@@ -1837,6 +1906,181 @@ static RSX_FORCEINLINE RSX_CMD_NOAVX void rsx_stencil_log_cmd(const rsx_state* s
 #define RSX_FVA_CMD      frame_vert_account
 #define RSX_SLOG_CMD     rsx_stencil_log
 #endif
+
+/* Pure single-word state setters shared by the command-buffer fast path.
+ * Mirrors rsx_process_method's handlers (including no-op suppression) without
+ * walking its trace/transform/texture guards and bucket switch. Returns 1 if
+ * the method was consumed, 0 for anything else (left to rsx_process_method). */
+static RSX_FORCEINLINE RSX_CMD_NOAVX int rsx_state1_fast(rsx_state* state, u32 method, u32 data)
+{
+    switch (method) {
+    case NV4097_SET_VIEWPORT_HORIZONTAL: {
+        const u32 vx = data & 0xFFFFu, vw = (data >> 16) & 0xFFFFu;
+        if (state->viewport_x != vx || state->viewport_w != vw) {
+            state->viewport_x = vx; state->viewport_w = vw; state->viewport_dirty = 1;
+        }
+        return 1;
+    }
+    case NV4097_SET_VIEWPORT_VERTICAL: {
+        const u32 vy = data & 0xFFFFu, vh = (data >> 16) & 0xFFFFu;
+        if (state->viewport_y != vy || state->viewport_h != vh) {
+            state->viewport_y = vy; state->viewport_h = vh; state->viewport_dirty = 1;
+        }
+        return 1;
+    }
+    case NV4097_SET_SCISSOR_HORIZONTAL: {
+        const u32 sx = data & 0xFFFFu, sw = (data >> 16) & 0xFFFFu;
+        if (state->scissor_x != sx || state->scissor_w != sw) {
+            state->scissor_x = sx; state->scissor_w = sw;
+        }
+        return 1;
+    }
+    case NV4097_SET_SCISSOR_VERTICAL: {
+        const u32 sy = data & 0xFFFFu, sh = (data >> 16) & 0xFFFFu;
+        if (state->scissor_y != sy || state->scissor_h != sh) {
+            state->scissor_y = sy; state->scissor_h = sh;
+        }
+        return 1;
+    }
+    case NV4097_SET_COLOR_MASK:
+        if (state->color_mask != data) { state->color_mask = data; state->color_mask_dirty = 1; }
+        return 1;
+    case NV4097_SET_ALPHA_TEST_ENABLE: {
+        const int v = data ? 1 : 0;
+        if (state->alpha_test_enable != v) { state->alpha_test_enable = v; state->alpha_dirty = 1; }
+        return 1;
+    }
+    case NV4097_SET_ALPHA_FUNC:
+        if (state->alpha_func != data) { state->alpha_func = data; state->alpha_dirty = 1; }
+        return 1;
+    case NV4097_SET_ALPHA_REF:
+        if (state->alpha_ref != data) { state->alpha_ref = data; state->alpha_dirty = 1; }
+        return 1;
+    case NV4097_SET_BLEND_ENABLE: {
+        const int v = data ? 1 : 0;
+        if (state->blend_enable != v) { state->blend_enable = v; state->blend_dirty = 1; }
+        return 1;
+    }
+    case NV4097_SET_BLEND_FUNC_SFACTOR:
+        if (state->blend_sfactor != data) { state->blend_sfactor = data; state->blend_dirty = 1; }
+        return 1;
+    case NV4097_SET_BLEND_FUNC_DFACTOR:
+        if (state->blend_dfactor != data) { state->blend_dfactor = data; state->blend_dirty = 1; }
+        return 1;
+    case NV4097_SET_BLEND_EQUATION:
+        if (state->blend_equation != data) { state->blend_equation = data; state->blend_dirty = 1; }
+        return 1;
+    case NV4097_SET_DEPTH_FUNC:
+        if (state->depth_func != data) { state->depth_func = data; state->depth_dirty = 1; }
+        return 1;
+    case NV4097_SET_DEPTH_MASK: {
+        const int v = data ? 1 : 0;
+        if (state->depth_mask != v) { state->depth_mask = v; state->depth_dirty = 1; }
+        return 1;
+    }
+    case NV4097_SET_DEPTH_TEST_ENABLE: {
+        const int v = data ? 1 : 0;
+        if (state->depth_test_enable != v) { state->depth_test_enable = v; state->depth_dirty = 1; }
+        return 1;
+    }
+    case NV4097_SET_STENCIL_TEST_ENABLE: {
+        const int v = data ? 1 : 0;
+        if (state->stencil_test_enable != v) { state->stencil_test_enable = v; state->stencil_dirty = 1; }
+        return 1;
+    }
+    case 0x032Cu:
+        if (state->stencil_wmask != data) { state->stencil_wmask = data; state->stencil_dirty = 1; }
+        return 1;
+    case NV4097_SET_STENCIL_FUNC:
+        if (state->stencil_func != data) { state->stencil_func = data; state->stencil_dirty = 1; }
+        return 1;
+    case NV4097_SET_STENCIL_FUNC_REF:
+        if (state->stencil_ref != data) { state->stencil_ref = data; state->stencil_dirty = 1; }
+        return 1;
+    case NV4097_SET_STENCIL_FUNC_MASK:
+        if (state->stencil_mask != data) { state->stencil_mask = data; state->stencil_dirty = 1; }
+        return 1;
+    case NV4097_SET_STENCIL_OP_FAIL:
+        if (state->stencil_op_fail != data) { state->stencil_op_fail = data; state->stencil_dirty = 1; }
+        return 1;
+    case NV4097_SET_STENCIL_OP_ZFAIL:
+        if (state->stencil_op_zfail != data) { state->stencil_op_zfail = data; state->stencil_dirty = 1; }
+        return 1;
+    case NV4097_SET_STENCIL_OP_ZPASS:
+        if (state->stencil_op_zpass != data) { state->stencil_op_zpass = data; state->stencil_dirty = 1; }
+        return 1;
+    case 0x0348u: {
+        const int v = data ? 1 : 0;
+        if (state->stencil2_enable != v) { state->stencil2_enable = v; state->stencil_dirty = 1; }
+        return 1;
+    }
+    case 0x034Cu:
+        if (state->bstencil_wmask != data) { state->bstencil_wmask = data; state->stencil_dirty = 1; }
+        return 1;
+    case 0x0350u:
+        if (state->bstencil_func != data) { state->bstencil_func = data; state->stencil_dirty = 1; }
+        return 1;
+    case 0x0354u:
+        if (state->bstencil_ref != data) { state->bstencil_ref = data; state->stencil_dirty = 1; }
+        return 1;
+    case 0x0358u:
+        if (state->bstencil_mask != data) { state->bstencil_mask = data; state->stencil_dirty = 1; }
+        return 1;
+    case 0x035Cu:
+        if (state->bstencil_op_fail != data) { state->bstencil_op_fail = data; state->stencil_dirty = 1; }
+        return 1;
+    case 0x0360u:
+        if (state->bstencil_op_zfail != data) { state->bstencil_op_zfail = data; state->stencil_dirty = 1; }
+        return 1;
+    case 0x0364u:
+        if (state->bstencil_op_zpass != data) { state->bstencil_op_zpass = data; state->stencil_dirty = 1; }
+        return 1;
+    case NV4097_SET_CULL_FACE_ENABLE: {
+        const int v = data ? 1 : 0;
+        if (state->cull_face_enable != v) state->cull_face_enable = v;
+        return 1;
+    }
+    case NV4097_SET_CULL_FACE:
+        if (state->cull_face != data) state->cull_face = data;
+        return 1;
+    case NV4097_SET_FRONT_FACE:
+        if (state->front_face != data) state->front_face = data;
+        return 1;
+    case NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK:
+        if (state->vertex_attrib_output_mask != data) state->vertex_attrib_output_mask = data;
+        return 1;
+    case 0x1FC0u:
+        if (state->frequency_divider_op != data) {
+            state->frequency_divider_op = data;
+            g_rsx_vattr_gen++;
+        }
+        return 1;
+    case NV4097_SET_COLOR_CLEAR_VALUE:
+        if (state->color_clear_value != data) state->color_clear_value = data;
+        return 1;
+    case NV4097_SET_ZSTENCIL_CLEAR_VALUE:
+        if (state->zstencil_clear_value != data) state->zstencil_clear_value = data;
+        return 1;
+    case NV4097_SET_TRANSFORM_PROGRAM_START:
+        if (state->transform_program_start != data) {
+            state->transform_program_start = data;
+            state->vp_dirty = 1;
+            state->shader_dirty = 1;
+        }
+        return 1;
+    default:
+        break;
+    }
+    if ((method - 0x0A20u) < 0x10u) {
+        rsx_store_f32_bits_if_changed(&state->viewport_offset[(method - 0x0A20u) >> 2], data);
+        return 1;
+    }
+    if ((method - 0x0A30u) < 0x10u) {
+        rsx_store_f32_bits_if_changed(&state->viewport_scale[(method - 0x0A30u) >> 2], data);
+        return 1;
+    }
+    return 0;
+}
 
 static int s_cmdbuf_log_n = 0;
 static RSX_COLD_NOINLINE void rsx_log_cmdbuf(u32 count, u32 first_hdr)
@@ -1901,7 +2145,7 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                             if (RSX_UNLIKELY(s_draw_arr_log_n < 32 || s_seq_dbg_on != 0 || s_mvp_dbg_on != 0))
                                 rsx_log_draw_arrays(state, first, count_v);
                             RSX_FVA_CMD(state, count_v);
-                            ps3_ms("rsx:draw_arrays");
+                            ps3_ms_fast("rsx:draw_arrays");
                             if (RSX_LIKELY(bk != NULL && bk->draw_arrays != NULL)) {
                                 RSX_SLOG_CMD(state);
                                 bk->draw_arrays(bk->userdata, state->primitive_type, first, count_v);
@@ -1934,8 +2178,22 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                         rsx_draw_index_run(state, first, count_v);
                         continue;
                     }
-                    if (method == NV4097_SET_INDEX_ARRAY_ADDRESS) { state->index_array_offset = d; continue; }
-                    if (method == NV4097_SET_INDEX_ARRAY_DMA)     { state->index_array_dma = d;    continue; }
+                    if (method == NV4097_DRAW_ARRAYS) {
+                        const u32 first = d & 0xFFFFFFu;
+                        const u32 count_v = (d >> 24) + 1u;
+                        if (RSX_UNLIKELY(s_draw_arr_log_n < 32 || s_seq_dbg_on != 0 || s_mvp_dbg_on != 0))
+                            rsx_log_draw_arrays(state, first, count_v);
+                        frame_vert_account(state, count_v);
+                        ps3_ms_fast("rsx:draw_arrays");
+                        rsx_backend* const bk = s_backend;
+                        if (RSX_LIKELY(bk != NULL && bk->draw_arrays != NULL)) {
+                            rsx_stencil_log(state);
+                            bk->draw_arrays(bk->userdata, state->primitive_type, first, count_v);
+                        }
+                        continue;
+                    }
+                    if (method == NV4097_SET_INDEX_ARRAY_ADDRESS) { if (state->index_array_offset != d) state->index_array_offset = d; continue; }
+                    if (method == NV4097_SET_INDEX_ARRAY_DMA)     { if (state->index_array_dma != d) state->index_array_dma = d;       continue; }
                     if (method == NV4097_SET_SHADER_PROGRAM) {
                         if (state->shader_program != d) {
                             state->shader_program = d;
@@ -1949,15 +2207,119 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                         continue;
                     }
                     if (method == NV4097_SET_TRANSFORM_CONSTANT_LOAD && RSX_LIKELY(s_load_dbg_on == 0)) {
-                        state->transform_constant_load = d;
+                        if (state->transform_constant_load != d) state->transform_constant_load = d;
                         continue;
                     }
+                    if (method == NV4097_SET_TRANSFORM_PROGRAM_LOAD) {
+                        const u32 w = d * 16u;
+                        if (state->vp_ucode_write != w) state->vp_ucode_write = w;
+                        if (state->transform_program_load != d) {
+                            state->transform_program_load = d;
+                            state->shader_dirty = 1;
+                        }
+                        continue;
+                    }
+                    if (method >= NV4097_SET_TRANSFORM_CONSTANT &&
+                        method < NV4097_SET_TRANSFORM_CONSTANT + 64u * 4u &&
+                        method != 0x1FC0u && method != NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK) {
+                        if (RSX_UNLIKELY((s_tconst_dbg_on | s_seq_dbg_on) != 0)) {
+                            if (s_tconst_dbg_on < 0 || s_seq_dbg_on < 0)
+                                rsx_init_tconst_dbg();
+                            if ((s_tconst_dbg_on | s_seq_dbg_on) != 0)
+                                goto slow_increasing;
+                        }
+                        const u32 reg_offset = (method - NV4097_SET_TRANSFORM_CONSTANT) >> 2;
+                        const u32 slot = state->transform_constant_load + (reg_offset >> 2);
+                        const u32 lane = reg_offset & 3u;
+                        if (RSX_LIKELY(slot < RSX_MAX_VERTEX_CONSTANTS))
+                            rsx_tconst_store_word(state, slot, lane, d);
+                        continue;
+                    }
+                    if ((method - NV4097_SET_TEXTURE_OFFSET) < RSX_MAX_TEXTURES * 0x20u) {
+                        process_texture_method(state, method, d);
+                        continue;
+                    }
+                    if (method >= NV4097_SET_TEXTURE_CONTROL3 &&
+                        method < NV4097_SET_TEXTURE_CONTROL3 + RSX_MAX_TEXTURES * 4u) {
+                        process_texture_control3(state, method, d);
+                        continue;
+                    }
+                    if ((method - NV4097_SET_VERTEX_TEXTURE_OFFSET) < RSX_MAX_VERTEX_TEXTURES * 0x20u) {
+                        process_vertex_texture_method(state, method, d);
+                        continue;
+                    }
+                    if (method >= NV4097_SET_VERTEX_DATA_ARRAY_OFFSET &&
+                        method < NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + RSX_MAX_VERTEX_ATTRIBS * 4u) {
+                        process_vertex_attrib_offset(state, (method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2, d);
+                        continue;
+                    }
+                    if (method >= NV4097_SET_VERTEX_DATA_ARRAY_FORMAT &&
+                        method < NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + RSX_MAX_VERTEX_ATTRIBS * 4u) {
+                        process_vertex_attrib_format(state, (method - NV4097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 2, d);
+                        continue;
+                    }
+                    if (method >= 0x1880u && method < 0x1880u + RSX_MAX_VERTEX_ATTRIBS * 8u) {
+                        const u32 idx  = (method - 0x1880u) >> 3;
+                        const u32 lane = ((method - 0x1880u) >> 2) & 1u;
+                        u32 old_bits;
+                        RSX_CMD_MEMCPY(&old_bits, &state->vertex_data4f[idx][lane], 4u);
+                        int chg = (old_bits != d);
+                        if (chg) RSX_CMD_MEMCPY(&state->vertex_data4f[idx][lane], &d, 4u);
+                        if (lane == 1u) {
+                            u32 z, w;
+                            RSX_CMD_MEMCPY(&z, &state->vertex_data4f[idx][2], 4u);
+                            RSX_CMD_MEMCPY(&w, &state->vertex_data4f[idx][3], 4u);
+                            if (z != 0u || w != 0x3F800000u) {
+                                z = 0u; w = 0x3F800000u;
+                                RSX_CMD_MEMCPY(&state->vertex_data4f[idx][2], &z, 4u);
+                                RSX_CMD_MEMCPY(&state->vertex_data4f[idx][3], &w, 4u);
+                                chg = 1;
+                            }
+                        }
+                        if (chg) g_rsx_vattr_gen++;
+                        if (idx == 0u && lane == 1u && state->in_begin_end &&
+                            state->imm_count < RSX_IMM_MAX_VERTS)
+                            RSX_CMD_MEMCPY(state->imm_verts[state->imm_count++], state->vertex_data4f,
+                                           sizeof(state->vertex_data4f));
+                        continue;
+                    }
+                    if (method >= 0x1C00u && method < 0x1C00u + RSX_MAX_VERTEX_ATTRIBS * 16u &&
+                        !state->in_begin_end) {
+                        if (RSX_UNLIKELY(s_vdata_dbg_on != 0)) {
+                            if (s_vdata_dbg_on < 0) rsx_init_vdata_dbg();
+                            if (s_vdata_dbg_on != 0) goto slow_increasing;
+                        }
+                        const u32 idx  = (method - 0x1C00u) >> 4;
+                        const u32 lane = ((method - 0x1C00u) >> 2) & 3u;
+                        if (rsx_store_f32_bits_if_changed(&state->vertex_data4f[idx][lane], d))
+                            g_rsx_vattr_gen++;
+                        continue;
+                    }
+                    if (method >= NV4097_SET_TRANSFORM_PROGRAM &&
+                        method < NV4097_SET_TRANSFORM_PROGRAM + 32u * 4u) {
+                        const u32 w = state->vp_ucode_write;
+                        if (RSX_LIKELY(w <= sizeof(state->vp_ucode) - 4u)) {
+                            u32 old;
+                            RSX_CMD_MEMCPY(&old, &state->vp_ucode[w], 4u);
+                            const int grew = (w + 4u > state->vp_ucode_bytes);
+                            if (old != d || grew) {
+                                RSX_CMD_MEMCPY(&state->vp_ucode[w], &d, 4u);
+                                if (grew) state->vp_ucode_bytes = w + 4u;
+                                g_rsx_vp_gen++;
+                                state->vp_dirty = 1;
+                            }
+                            state->vp_ucode_write = w + 4u;
+                        }
+                        continue;
+                    }
+                    if (rsx_state1_fast(state, method, d))
+                        continue;
                     goto slow_increasing;
                 }
 
                 if (n == 2u && method == NV4097_SET_INDEX_ARRAY_ADDRESS) {
-                    state->index_array_offset = args[0];
-                    state->index_array_dma = args[1];
+                    if (state->index_array_offset != args[0]) state->index_array_offset = args[0];
+                    if (state->index_array_dma != args[1]) state->index_array_dma = args[1];
                     continue;
                 }
 
@@ -1977,7 +2339,7 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                     if (method == NV4097_SET_TRANSFORM_CONSTANT_LOAD) {
                         ld = args[0];
                         i0 = 1u;
-                        state->transform_constant_load = ld;
+                        if (state->transform_constant_load != ld) state->transform_constant_load = ld;
                     }
                     if (RSX_LIKELY(ld < RSX_MAX_VERTEX_CONSTANTS)) {
                         const u32 r0 = (method + i0 * 4u - NV4097_SET_TRANSFORM_CONSTANT) >> 2;
@@ -1996,6 +2358,21 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                 /* 2. Fragment texture register blocks (0x1A00..0x1BFC). */
                 if ((method - NV4097_SET_TEXTURE_OFFSET) < RSX_MAX_TEXTURES * 0x20u &&
                     last_method < NV4097_SET_TEXTURE_OFFSET + RSX_MAX_TEXTURES * 0x20u) {
+                    if (n == 8u && ((method - NV4097_SET_TEXTURE_OFFSET) & 0x1Fu) == 0u) {
+                        const u32 unit = (method - NV4097_SET_TEXTURE_OFFSET) >> 5;
+                        const u32 umask = 1u << unit;
+                        rsx_texture_state* const tex = &state->textures[unit];
+                        if (state->texture_dirty_mask & umask) {
+                            RSX_ST_TEX8(tex, args);
+                        } else if (RSX_DC_TEX8(tex, args) ||
+                                   RSX_UNLIKELY(g_rsx_tex_b8_maybe ||
+                                                ((tex->format >> 8) & 0x9Fu) == 0x81u)) {
+                            tex->dirty = 1;
+                            state->texture_dirty_mask |= umask;
+                            state->texture_dirty = 1;
+                        }
+                        continue;
+                    }
                     u32 dmask = 0u;
                     u32 i = 0u;
                     while (i < n) {
@@ -2013,8 +2390,7 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                             if (take == 8u && reg == 0u) {
                                 RSX_ST_TEX8(tex, args + i);
                             } else {
-                                u32* const pd = &tex->offset + (reg >> 2);
-                                for (u32 k = 0; k < take; k++) pd[k] = args[i + k];
+                                RSX_CMD_MEMCPY(&tex->offset + (reg >> 2), args + i, take * 4u);
                             }
                             i += take;
                             continue;
@@ -2042,17 +2418,17 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                 if (method >= NV4097_SET_VERTEX_DATA_ARRAY_OFFSET &&
                     last_method < NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + RSX_MAX_VERTEX_ATTRIBS * 4u) {
                     const u32 index0 = (method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2;
-                    int chg = 0;
+                    u32 chg = 0u;
                     for (u32 i = 0; i < n; i++) {
                         rsx_vertex_attrib* const attr = &state->vertex_attribs[index0 + i];
                         if (attr->offset != args[i]) {
                             attr->offset = args[i];
-                            chg = 1;
+                            chg++;
                         }
                     }
-                    if (chg) {
+                    if (chg != 0u) {
                         state->vertex_dirty = 1;
-                        g_rsx_vattr_gen++;
+                        g_rsx_vattr_gen += chg;
                     }
                     continue;
                 }
@@ -2061,23 +2437,24 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                 if (method >= NV4097_SET_VERTEX_DATA_ARRAY_FORMAT &&
                     last_method < NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + RSX_MAX_VERTEX_ATTRIBS * 4u) {
                     const u32 index0 = (method - NV4097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 2;
-                    int chg = 0;
+                    u32 chg = 0u;
                     for (u32 i = 0; i < n; i++) {
                         const u32 d = args[i];
                         rsx_vertex_attrib* const attr = &state->vertex_attribs[index0 + i];
                         if (attr->format != d) {
+                            const u32 size = (d >> 4) & 0xFu;
                             attr->type      = d & 0xFu;
-                            attr->size      = (d >> 4) & 0xFu;
+                            attr->size      = size;
                             attr->stride    = (d >> 8) & 0xFFu;
                             attr->frequency = (d >> 16) & 0xFFFFu;
-                            attr->enabled   = (attr->size != 0);
+                            attr->enabled   = (size != 0);
                             attr->format    = d;
-                            chg = 1;
+                            chg++;
                         }
                     }
-                    if (chg) {
+                    if (chg != 0u) {
                         state->vertex_dirty = 1;
-                        g_rsx_vattr_gen++;
+                        g_rsx_vattr_gen += chg;
                     }
                     continue;
                 }
@@ -2145,8 +2522,9 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                         if (s_vdata_dbg_on != 0) goto slow_increasing;
                     }
                     u8* const dst = (u8*)state->vertex_data4f + (method - 0x1C00u);
-                    if (RSX_DCB_U32(dst, args, n))
-                        g_rsx_vattr_gen++;
+                    const u32 chg = (u32)RSX_DCB_U32(dst, args, n);
+                    if (chg != 0u)
+                        g_rsx_vattr_gen += chg;
                     continue;
                 }
 
@@ -2156,18 +2534,25 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                     const u32 wp = state->vp_ucode_write;
                     const u32 bytes = n * 4u;
                     if (RSX_LIKELY(wp <= sizeof(state->vp_ucode) - bytes)) {
-                        const int grew = (wp + bytes > state->vp_ucode_bytes);
-                        int changed;
-                        if (!grew) {
-                            changed = RSX_DCB_U32(&state->vp_ucode[wp], args, n);
-                        } else {
-                            RSX_CMD_MEMCPY(&state->vp_ucode[wp], args, bytes);
-                            state->vp_ucode_bytes = wp + bytes;
-                            changed = 1;
+                        const u32 old_bytes = state->vp_ucode_bytes;
+                        const u32 end = wp + bytes;
+                        u32 changed = 0u;
+                        u32 n_old = 0u;
+                        if (old_bytes > wp) {
+                            const u32 avail = (old_bytes - wp) >> 2;
+                            n_old = (avail < n) ? avail : n;
+                            if (n_old != 0u)
+                                changed += (u32)RSX_DCB_U32(&state->vp_ucode[wp], args, n_old);
                         }
-                        state->vp_ucode_write = wp + bytes;
-                        if (changed) {
-                            g_rsx_vp_gen++;
+                        if (n_old < n) {
+                            const u32 extra = n - n_old;
+                            RSX_CMD_MEMCPY(&state->vp_ucode[wp + n_old * 4u], args + n_old, extra * 4u);
+                            changed += extra;
+                            state->vp_ucode_bytes = end;
+                        }
+                        state->vp_ucode_write = end;
+                        if (changed != 0u) {
+                            g_rsx_vp_gen += changed;
                             state->vp_dirty = 1;
                         }
                         continue;
@@ -2175,21 +2560,16 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                 }
 
                 /* 9. Viewport H/V, Depth, Alpha, Blend, Scissor register bursts. */
-                if (method >= NV4097_SET_VIEWPORT_HORIZONTAL && last_method <= NV4097_SET_VIEWPORT_VERTICAL) {
+                if (method == NV4097_SET_VIEWPORT_HORIZONTAL && last_method == NV4097_SET_VIEWPORT_VERTICAL) {
+                    const u32 d0 = args[0], d1 = args[1];
+                    const u32 vx = d0 & 0xFFFFu, vw = d0 >> 16;
+                    const u32 vy = d1 & 0xFFFFu, vh = d1 >> 16;
                     int chg = 0;
-                    for (u32 i = 0; i < n; i++) {
-                        const u32 m = method + i * 4u, d = args[i];
-                        if (m == NV4097_SET_VIEWPORT_HORIZONTAL) {
-                            const u32 vx = d & 0xFFFFu, vw = d >> 16;
-                            if (state->viewport_x != vx || state->viewport_w != vw) {
-                                state->viewport_x = vx; state->viewport_w = vw; chg = 1;
-                            }
-                        } else {
-                            const u32 vy = d & 0xFFFFu, vh = d >> 16;
-                            if (state->viewport_y != vy || state->viewport_h != vh) {
-                                state->viewport_y = vy; state->viewport_h = vh; chg = 1;
-                            }
-                        }
+                    if (state->viewport_x != vx || state->viewport_w != vw) {
+                        state->viewport_x = vx; state->viewport_w = vw; chg = 1;
+                    }
+                    if (state->viewport_y != vy || state->viewport_h != vh) {
+                        state->viewport_y = vy; state->viewport_h = vh; chg = 1;
                     }
                     if (chg) state->viewport_dirty = 1;
                     continue;
@@ -2227,22 +2607,53 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                     if (chg) state->blend_dirty = 1;
                     continue;
                 }
-                if (method >= NV4097_SET_SCISSOR_HORIZONTAL && last_method <= NV4097_SET_SCISSOR_VERTICAL) {
+                if (method >= NV4097_SET_STENCIL_TEST_ENABLE && last_method <= 0x0364u) {
+                    int chg = 0;
                     for (u32 i = 0; i < n; i++) {
                         const u32 m = method + i * 4u, d = args[i];
-                        if (m == NV4097_SET_SCISSOR_HORIZONTAL) { state->scissor_x = d & 0xFFFFu; state->scissor_w = d >> 16; }
-                        else { state->scissor_y = d & 0xFFFFu; state->scissor_h = d >> 16; }
+                        switch (m) {
+                        case NV4097_SET_STENCIL_TEST_ENABLE: { const int v = d ? 1 : 0; if (state->stencil_test_enable != v) { state->stencil_test_enable = v; chg = 1; } break; }
+                        case 0x032Cu: if (state->stencil_wmask != d) { state->stencil_wmask = d; chg = 1; } break;
+                        case NV4097_SET_STENCIL_FUNC: if (state->stencil_func != d) { state->stencil_func = d; chg = 1; } break;
+                        case NV4097_SET_STENCIL_FUNC_REF: if (state->stencil_ref != d) { state->stencil_ref = d; chg = 1; } break;
+                        case NV4097_SET_STENCIL_FUNC_MASK: if (state->stencil_mask != d) { state->stencil_mask = d; chg = 1; } break;
+                        case NV4097_SET_STENCIL_OP_FAIL: if (state->stencil_op_fail != d) { state->stencil_op_fail = d; chg = 1; } break;
+                        case NV4097_SET_STENCIL_OP_ZFAIL: if (state->stencil_op_zfail != d) { state->stencil_op_zfail = d; chg = 1; } break;
+                        case NV4097_SET_STENCIL_OP_ZPASS: if (state->stencil_op_zpass != d) { state->stencil_op_zpass = d; chg = 1; } break;
+                        case 0x0348u: { const int v = d ? 1 : 0; if (state->stencil2_enable != v) { state->stencil2_enable = v; chg = 1; } break; }
+                        case 0x034Cu: if (state->bstencil_wmask != d) { state->bstencil_wmask = d; chg = 1; } break;
+                        case 0x0350u: if (state->bstencil_func != d) { state->bstencil_func = d; chg = 1; } break;
+                        case 0x0354u: if (state->bstencil_ref != d) { state->bstencil_ref = d; chg = 1; } break;
+                        case 0x0358u: if (state->bstencil_mask != d) { state->bstencil_mask = d; chg = 1; } break;
+                        case 0x035Cu: if (state->bstencil_op_fail != d) { state->bstencil_op_fail = d; chg = 1; } break;
+                        case 0x0360u: if (state->bstencil_op_zfail != d) { state->bstencil_op_zfail = d; chg = 1; } break;
+                        case 0x0364u: if (state->bstencil_op_zpass != d) { state->bstencil_op_zpass = d; chg = 1; } break;
+                        default: break;
+                        }
+                    }
+                    if (chg) state->stencil_dirty = 1;
+                    continue;
+                }
+                if (method == NV4097_SET_SCISSOR_HORIZONTAL && last_method == NV4097_SET_SCISSOR_VERTICAL) {
+                    const u32 d0 = args[0], d1 = args[1];
+                    const u32 sx = d0 & 0xFFFFu, sw = d0 >> 16;
+                    const u32 sy = d1 & 0xFFFFu, sh = d1 >> 16;
+                    if (state->scissor_x != sx || state->scissor_w != sw) {
+                        state->scissor_x = sx; state->scissor_w = sw;
+                    }
+                    if (state->scissor_y != sy || state->scissor_h != sh) {
+                        state->scissor_y = sy; state->scissor_h = sh;
                     }
                     continue;
                 }
 
                 /* 10. Viewport offset / scale (0x0A20..0x0A2C, 0x0A30..0x0A3C). */
                 if (method >= 0x0A20u && last_method < 0x0A30u) {
-                    RSX_CMD_MEMCPY((u8*)&state->viewport_offset[0] + (method - 0x0A20u), args, n * 4u);
+                    RSX_DCB_U32((u8*)&state->viewport_offset[0] + (method - 0x0A20u), args, n);
                     continue;
                 }
                 if (method >= 0x0A30u && last_method < 0x0A40u) {
-                    RSX_CMD_MEMCPY((u8*)&state->viewport_scale[0] + (method - 0x0A30u), args, n * 4u);
+                    RSX_DCB_U32((u8*)&state->viewport_scale[0] + (method - 0x0A30u), args, n);
                     continue;
                 }
             }

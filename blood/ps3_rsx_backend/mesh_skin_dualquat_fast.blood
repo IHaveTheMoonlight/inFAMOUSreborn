@@ -34,7 +34,7 @@ priv const dqs_k_SLERP_DOT_THRESHOLD: f32 = 0.9995f32
 // ----------------------------------------------------------------------------
 // Euclidean length of a quaternion (x, y, z, w).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn dqs_k_quat_len(x: f32, y: f32, z: f32, w: f32) -> f32 {
@@ -179,13 +179,24 @@ pub fn native_rsx_skin_dualquat_4bone_batch(
         return -1i32
     }
 
-    // Pre-validate every bone index before any output is written.
-    let k: u64 = 0u64
-    while k < v4 {
-        if bone_idx4[k].to_u64() >= bn {
-            return -1i32
+    // Pre-validate every bone index before any output is written. Any u16
+    // index is in range when bone_count >= 65536.
+    if bn < 65536u64 {
+        let bn_v = std.simd.u16x16.splat(bn.to_u16())
+        let k: u64 = 0u64
+        while k + 16u64 <= v4 {
+            let vi = std.simd.u16x16.load_slice(bone_idx4, k)
+            if std.simd.boolx16.bitmask(vi >= bn_v) != 0u32 {
+                return -1i32
+            }
+            k += 16u64
         }
-        k += 1u64
+        while k < v4 {
+            if bone_idx4[k].to_u64() >= bn {
+                return -1i32
+            }
+            k += 1u64
+        }
     }
     if vn == 0u64 {
         return 0i32
@@ -204,64 +215,75 @@ pub fn native_rsx_skin_dualquat_4bone_batch(
         let w2 = bone_w4[wb + 2u64]
         let w3 = bone_w4[wb + 3u64]
 
+        let br0 = std.simd.f32x4.load_slice(bone_dq8, b0)
+        let bd0 = std.simd.f32x4.load_slice(bone_dq8, b0 + 4u64)
+        let br1 = std.simd.f32x4.load_slice(bone_dq8, b1)
+        let bd1 = std.simd.f32x4.load_slice(bone_dq8, b1 + 4u64)
+        let br2 = std.simd.f32x4.load_slice(bone_dq8, b2)
+        let bd2 = std.simd.f32x4.load_slice(bone_dq8, b2 + 4u64)
+        let br3 = std.simd.f32x4.load_slice(bone_dq8, b3)
+        let bd3 = std.simd.f32x4.load_slice(bone_dq8, b3 + 4u64)
+
         // Reference real part from bone 0.
-        let r0x = bone_dq8[b0]
-        let r0y = bone_dq8[b0 + 1u64]
-        let r0z = bone_dq8[b0 + 2u64]
-        let r0w = bone_dq8[b0 + 3u64]
+        let r0x = std.simd.f32x4.lane(br0, 0u64)
+        let r0y = std.simd.f32x4.lane(br0, 1u64)
+        let r0z = std.simd.f32x4.lane(br0, 2u64)
+        let r0w = std.simd.f32x4.lane(br0, 3u64)
 
         // Antipodal sign correction against the reference bone.
-        let dot1 = r0x * bone_dq8[b1]
-            + r0y * bone_dq8[b1 + 1u64]
-            + r0z * bone_dq8[b1 + 2u64]
-            + r0w * bone_dq8[b1 + 3u64]
-        let dot2 = r0x * bone_dq8[b2]
-            + r0y * bone_dq8[b2 + 1u64]
-            + r0z * bone_dq8[b2 + 2u64]
-            + r0w * bone_dq8[b2 + 3u64]
-        let dot3 = r0x * bone_dq8[b3]
-            + r0y * bone_dq8[b3 + 1u64]
-            + r0z * bone_dq8[b3 + 2u64]
-            + r0w * bone_dq8[b3 + 3u64]
+        let dot1 = r0x * std.simd.f32x4.lane(br1, 0u64)
+            + r0y * std.simd.f32x4.lane(br1, 1u64)
+            + r0z * std.simd.f32x4.lane(br1, 2u64)
+            + r0w * std.simd.f32x4.lane(br1, 3u64)
+        let dot2 = r0x * std.simd.f32x4.lane(br2, 0u64)
+            + r0y * std.simd.f32x4.lane(br2, 1u64)
+            + r0z * std.simd.f32x4.lane(br2, 2u64)
+            + r0w * std.simd.f32x4.lane(br2, 3u64)
+        let dot3 = r0x * std.simd.f32x4.lane(br3, 0u64)
+            + r0y * std.simd.f32x4.lane(br3, 1u64)
+            + r0z * std.simd.f32x4.lane(br3, 2u64)
+            + r0w * std.simd.f32x4.lane(br3, 3u64)
 
         let sw0 = w0
         let sw1 = if dot1 < 0.0f32 { -w1 } else { w1 }
         let sw2 = if dot2 < 0.0f32 { -w2 } else { w2 }
         let sw3 = if dot3 < 0.0f32 { -w3 } else { w3 }
 
-        // Blend real and dual parts.
-        let qr_x = sw0 * bone_dq8[b0]
-            + sw1 * bone_dq8[b1]
-            + sw2 * bone_dq8[b2]
-            + sw3 * bone_dq8[b3]
-        let qr_y = sw0 * bone_dq8[b0 + 1u64]
-            + sw1 * bone_dq8[b1 + 1u64]
-            + sw2 * bone_dq8[b2 + 1u64]
-            + sw3 * bone_dq8[b3 + 1u64]
-        let qr_z = sw0 * bone_dq8[b0 + 2u64]
-            + sw1 * bone_dq8[b1 + 2u64]
-            + sw2 * bone_dq8[b2 + 2u64]
-            + sw3 * bone_dq8[b3 + 2u64]
-        let qr_w = sw0 * bone_dq8[b0 + 3u64]
-            + sw1 * bone_dq8[b1 + 3u64]
-            + sw2 * bone_dq8[b2 + 3u64]
-            + sw3 * bone_dq8[b3 + 3u64]
-        let qd_x = sw0 * bone_dq8[b0 + 4u64]
-            + sw1 * bone_dq8[b1 + 4u64]
-            + sw2 * bone_dq8[b2 + 4u64]
-            + sw3 * bone_dq8[b3 + 4u64]
-        let qd_y = sw0 * bone_dq8[b0 + 5u64]
-            + sw1 * bone_dq8[b1 + 5u64]
-            + sw2 * bone_dq8[b2 + 5u64]
-            + sw3 * bone_dq8[b3 + 5u64]
-        let qd_z = sw0 * bone_dq8[b0 + 6u64]
-            + sw1 * bone_dq8[b1 + 6u64]
-            + sw2 * bone_dq8[b2 + 6u64]
-            + sw3 * bone_dq8[b3 + 6u64]
-        let qd_w = sw0 * bone_dq8[b0 + 7u64]
-            + sw1 * bone_dq8[b1 + 7u64]
-            + sw2 * bone_dq8[b2 + 7u64]
-            + sw3 * bone_dq8[b3 + 7u64]
+        // Blend real and dual parts four components at a time.
+        let sv0 = std.simd.f32x4.splat(sw0)
+        let sv1 = std.simd.f32x4.splat(sw1)
+        let sv2 = std.simd.f32x4.splat(sw2)
+        let sv3 = std.simd.f32x4.splat(sw3)
+        let qr_v = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(sv0, br0),
+                    std.simd.f32x4.mul(sv1, br1),
+                ),
+                std.simd.f32x4.mul(sv2, br2),
+            ),
+            std.simd.f32x4.mul(sv3, br3),
+        )
+        let qd_v = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(sv0, bd0),
+                    std.simd.f32x4.mul(sv1, bd1),
+                ),
+                std.simd.f32x4.mul(sv2, bd2),
+            ),
+            std.simd.f32x4.mul(sv3, bd3),
+        )
+        let qr_arr = std.simd.f32x4.to_array(qr_v)
+        let qd_arr = std.simd.f32x4.to_array(qd_v)
+        let qr_x = qr_arr[0]
+        let qr_y = qr_arr[1]
+        let qr_z = qr_arr[2]
+        let qr_w = qr_arr[3]
+        let qd_x = qd_arr[0]
+        let qd_y = qd_arr[1]
+        let qd_z = qd_arr[2]
+        let qd_w = qd_arr[3]
 
         // Normalize the blended dual quaternion by |qr|, falling back to
         // identity when the real part is degenerate or non-finite.

@@ -106,12 +106,137 @@ priv fn bc_dec_alpha_palette(a0: u32, a1: u32) -> [u32; 8] {
     pal
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn bc_dec_pick4(p0: u32, p1: u32, p2: u32, p3: u32, idx: u32) -> u32 {
+    if idx == 0u32 {
+        p0
+    } else if idx == 1u32 {
+        p1
+    } else if idx == 2u32 {
+        p2
+    } else {
+        p3
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bc_dec_bc1_row(
+    byte_bits: u32,
+    p0: u32,
+    p1: u32,
+    p2: u32,
+    p3: u32,
+) -> simd<u32, 4> {
+    std.simd.u32x4.from_array([
+        bc_dec_pick4(p0, p1, p2, p3, byte_bits & 3u32),
+        bc_dec_pick4(p0, p1, p2, p3, (byte_bits >> 2u32) & 3u32),
+        bc_dec_pick4(p0, p1, p2, p3, (byte_bits >> 4u32) & 3u32),
+        bc_dec_pick4(p0, p1, p2, p3, (byte_bits >> 6u32) & 3u32),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bc_dec_bc1_write_rows(
+    bits: u32,
+    p0: u32,
+    p1: u32,
+    p2: u32,
+    p3: u32,
+    mut dst: [u8],
+    d0: u64,
+    dp: u64,
+) {
+    let dp2 = dp << 1u64
+    std.simd.u32x4.store(
+        bc_dec_bc1_row(bits, p0, p1, p2, p3),
+        mut dst,
+        d0,
+    )
+    std.simd.u32x4.store(
+        bc_dec_bc1_row(bits >> 8u32, p0, p1, p2, p3),
+        mut dst,
+        d0 + dp,
+    )
+    std.simd.u32x4.store(
+        bc_dec_bc1_row(bits >> 16u32, p0, p1, p2, p3),
+        mut dst,
+        d0 + dp2,
+    )
+    std.simd.u32x4.store(
+        bc_dec_bc1_row(bits >> 24u32, p0, p1, p2, p3),
+        mut dst,
+        d0 + dp2 + dp,
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bc_dec_bc3_row(
+    cbits: u32,
+    abits: u64,
+    c0: u32,
+    c1: u32,
+    c2: u32,
+    c3: u32,
+    apal: [u32; 8],
+) -> simd<u32, 4> {
+    let px0 = (bc_dec_pick4(c0, c1, c2, c3, cbits & 3u32) & 0x00FFFFFFu32) |
+        (apal[abits & 7u64] << 24u32)
+    let px1 = (bc_dec_pick4(c0, c1, c2, c3, (cbits >> 2u32) & 3u32) & 0x00FFFFFFu32) |
+        (apal[(abits >> 3u64) & 7u64] << 24u32)
+    let px2 = (bc_dec_pick4(c0, c1, c2, c3, (cbits >> 4u32) & 3u32) & 0x00FFFFFFu32) |
+        (apal[(abits >> 6u64) & 7u64] << 24u32)
+    let px3 = (bc_dec_pick4(c0, c1, c2, c3, (cbits >> 6u32) & 3u32) & 0x00FFFFFFu32) |
+        (apal[(abits >> 9u64) & 7u64] << 24u32)
+    std.simd.u32x4.from_array([px0, px1, px2, px3])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bc_dec_bc3_write_rows(
+    cbits: u32,
+    abits: u64,
+    c0: u32,
+    c1: u32,
+    c2: u32,
+    c3: u32,
+    apal: [u32; 8],
+    mut dst: [u8],
+    d0: u64,
+    dp: u64,
+) {
+    let dp2 = dp << 1u64
+    std.simd.u32x4.store(
+        bc_dec_bc3_row(cbits, abits, c0, c1, c2, c3, apal),
+        mut dst,
+        d0,
+    )
+    std.simd.u32x4.store(
+        bc_dec_bc3_row(cbits >> 8u32, abits >> 12u64, c0, c1, c2, c3, apal),
+        mut dst,
+        d0 + dp,
+    )
+    std.simd.u32x4.store(
+        bc_dec_bc3_row(cbits >> 16u32, abits >> 24u64, c0, c1, c2, c3, apal),
+        mut dst,
+        d0 + dp2,
+    )
+    std.simd.u32x4.store(
+        bc_dec_bc3_row(cbits >> 24u32, abits >> 36u64, c0, c1, c2, c3, apal),
+        mut dst,
+        d0 + dp2 + dp,
+    )
+}
+
 // ----------------------------------------------------------------------------
 // Core BC1 block decode into 64 contiguous RGBA8 bytes. Caller guarantees
 // `blk8` has 8 readable bytes at `blk_off` and `out_rgba64` has 64 writable
 // bytes at `out_off`.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn bc_dec_bc1_block_core(
     blk8: [u8],
@@ -123,12 +248,16 @@ priv fn bc_dec_bc1_block_core(
     let c1 = std.bytes.load_u16_le(blk8, blk_off + 2u64)
     let bits = std.bytes.load_u32_le(blk8, blk_off + 4u64)
     let pal = bc_dec_color_palette(c0, c1, true)
-    let i: u64 = 0u64
-    while i < 16u64 {
-        let idx = ((bits >> (i.to_u32() * 2u32)) & 3u32).to_u64()
-        std.bytes.store_u32_le_slice(mut out_rgba64, out_off + i * 4u64, pal[idx])
-        i += 1u64
-    }
+    bc_dec_bc1_write_rows(
+        bits,
+        pal[0],
+        pal[1],
+        pal[2],
+        pal[3],
+        mut out_rgba64,
+        out_off,
+        16u64,
+    )
 }
 
 // ----------------------------------------------------------------------------
@@ -136,7 +265,7 @@ priv fn bc_dec_bc1_block_core(
 // `blk16` has 16 readable bytes at `blk_off` and `out_rgba64` has 64 writable
 // bytes at `out_off`.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn bc_dec_bc3_block_core(
     blk16: [u8],
@@ -153,14 +282,65 @@ priv fn bc_dec_bc3_block_core(
     let cbits = std.bytes.load_u32_le(blk16, blk_off + 12u64)
     // BC3 color blocks always use 4-color interpolation (no punchthrough).
     let cpal = bc_dec_color_palette(c0, c1, false)
-    let i: u64 = 0u64
-    while i < 16u64 {
-        let ci = ((cbits >> (i.to_u32() * 2u32)) & 3u32).to_u64()
-        let ai = (a_bits >> (i * 3u64)) & 7u64
-        let px = (cpal[ci] & 0x00FFFFFFu32) | (apal[ai] << 24u32)
-        std.bytes.store_u32_le_slice(mut out_rgba64, out_off + i * 4u64, px)
-        i += 1u64
-    }
+    bc_dec_bc3_write_rows(
+        cbits,
+        a_bits,
+        cpal[0],
+        cpal[1],
+        cpal[2],
+        cpal[3],
+        apal,
+        mut out_rgba64,
+        out_off,
+        16u64,
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bc_dec_bc1_block_pitched(
+    blk8: [u8],
+    blk_off: u64,
+    mut dst: [u8],
+    d0: u64,
+    dp: u64,
+) {
+    let c0 = std.bytes.load_u16_le(blk8, blk_off)
+    let c1 = std.bytes.load_u16_le(blk8, blk_off + 2u64)
+    let bits = std.bytes.load_u32_le(blk8, blk_off + 4u64)
+    let pal = bc_dec_color_palette(c0, c1, true)
+    bc_dec_bc1_write_rows(bits, pal[0], pal[1], pal[2], pal[3], mut dst, d0, dp)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bc_dec_bc3_block_pitched(
+    blk16: [u8],
+    blk_off: u64,
+    mut dst: [u8],
+    d0: u64,
+    dp: u64,
+) {
+    let a0 = blk16[blk_off].to_u32()
+    let a1 = blk16[blk_off + 1u64].to_u32()
+    let a_bits = std.bytes.load_u64_le(blk16, blk_off + 2u64) & 0xFFFFFFFFFFFFu64
+    let apal = bc_dec_alpha_palette(a0, a1)
+    let c0 = std.bytes.load_u16_le(blk16, blk_off + 8u64)
+    let c1 = std.bytes.load_u16_le(blk16, blk_off + 10u64)
+    let cbits = std.bytes.load_u32_le(blk16, blk_off + 12u64)
+    let cpal = bc_dec_color_palette(c0, c1, false)
+    bc_dec_bc3_write_rows(
+        cbits,
+        a_bits,
+        cpal[0],
+        cpal[1],
+        cpal[2],
+        cpal[3],
+        apal,
+        mut dst,
+        d0,
+        dp,
+    )
 }
 
 // ----------------------------------------------------------------------------
@@ -277,10 +457,8 @@ priv fn bc_dec_blit_clipped(
         let srow = py.to_u64() * 16u64
         let drow = dst_off + py.to_u64() * dst_pitch
         if cols == 4u32 {
-            let lo = std.bytes.load_u64_le(px, srow)
-            let hi = std.bytes.load_u64_le(px, srow + 8u64)
-            std.bytes.store_u64_le_slice(mut dst_rgba, drow, lo)
-            std.bytes.store_u64_le_slice(mut dst_rgba, drow + 8u64, hi)
+            let row = std.simd.u8x16.load(px, srow)
+            std.simd.u8x16.store(row, mut dst_rgba, drow)
         } else {
             let x: u32 = 0u32
             while x < cols {
@@ -341,11 +519,15 @@ pub fn native_rsx_decode_bc1_surface(
         let bx: u64 = 0u64
         while bx < bw {
             let s_off = sy0 + bx * 8u64
-            bc_dec_bc1_block_core(src, s_off, mut scratch, 0u64)
             let x0 = bx << 2u64
             let cols = if w - x0 < 4u64 { (w - x0).to_u32() } else { 4u32 }
             let d_off = y0 * dp + x0 * 4u64
-            bc_dec_blit_clipped(scratch, mut dst_rgba, d_off, dp, rows, cols)
+            if rows == 4u32 && cols == 4u32 {
+                bc_dec_bc1_block_pitched(src, s_off, mut dst_rgba, d_off, dp)
+            } else {
+                bc_dec_bc1_block_core(src, s_off, mut scratch, 0u64)
+                bc_dec_blit_clipped(scratch, mut dst_rgba, d_off, dp, rows, cols)
+            }
             bx += 1u64
         }
         by += 1u64
@@ -401,11 +583,15 @@ pub fn native_rsx_decode_bc3_surface(
         let bx: u64 = 0u64
         while bx < bw {
             let s_off = sy0 + bx * 16u64
-            bc_dec_bc3_block_core(src, s_off, mut scratch, 0u64)
             let x0 = bx << 2u64
             let cols = if w - x0 < 4u64 { (w - x0).to_u32() } else { 4u32 }
             let d_off = y0 * dp + x0 * 4u64
-            bc_dec_blit_clipped(scratch, mut dst_rgba, d_off, dp, rows, cols)
+            if rows == 4u32 && cols == 4u32 {
+                bc_dec_bc3_block_pitched(src, s_off, mut dst_rgba, d_off, dp)
+            } else {
+                bc_dec_bc3_block_core(src, s_off, mut scratch, 0u64)
+                bc_dec_blit_clipped(scratch, mut dst_rgba, d_off, dp, rows, cols)
+            }
             bx += 1u64
         }
         by += 1u64

@@ -37,27 +37,24 @@ priv const GCM_HDR_NON_INCR: u32 = 0x40000000u32
 // ----------------------------------------------------------------------------
 // Scalar big-endian 32-bit load (used only for sub-vector tails).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn gcm_read_be32(bytes: [u8], at: u64) -> u32 {
-    (bytes[at].to_u32() << 24u32) |
-    (bytes[at + 1u64].to_u32() << 16u32) |
-    (bytes[at + 2u64].to_u32() << 8u32) |
-    bytes[at + 3u64].to_u32()
+    std.bytes.load_u32_be(bytes, at)
 }
 
 // ----------------------------------------------------------------------------
 // 256-bit / 128-bit big-endian <-> little-endian u32 lane byte swaps.
 // Two rotates/masks keep the whole swap in registers (no stack traffic).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn gcm_bswap_u32x8(v: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8> {
     let r = std.simd.u32x8.rotate_left(v, 16u32)
     ((r & mask) << 8u32) | ((r >> 8u32) & mask)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn gcm_bswap_u32x4(v: simd<u32, 4>, mask: simd<u32, 4>) -> simd<u32, 4> {
     let r = std.simd.u32x4.rotate_left(v, 16u32)
@@ -160,10 +157,23 @@ pub fn native_gcm_upload_transform_consts_be(
 
     let mask8 = std.simd.u32x8.splat(0x00FF00FFu32)
     let mask4 = std.simd.u32x4.splat(0x00FF00FFu32)
-    let scratch: [u8; 32] = [0u8; 32]
+    let scratch: [u8; 64] = [0u8; 64]
 
     let i: u64 = 0u64
-    while i + 8u64 <= n {
+    while i + 16u64 <= n {
+        let raw0 = std.simd.u32x8.load(src_be, i * 4u64)
+        let raw1 = std.simd.u32x8.load(src_be, (i + 8u64) * 4u64)
+        let sw0 = gcm_bswap_u32x8(raw0, mask8)
+        let sw1 = gcm_bswap_u32x8(raw1, mask8)
+        std.simd.u32x8.store(sw0, mut scratch, 0u64)
+        std.simd.u32x8.store(sw1, mut scratch, 32u64)
+        let f0 = std.simd.f32x8.load(scratch, 0u64)
+        let f1 = std.simd.f32x8.load(scratch, 32u64)
+        std.simd.f32x8.store_slice(f0, mut dst_f32, base + i)
+        std.simd.f32x8.store_slice(f1, mut dst_f32, base + i + 8u64)
+        i += 16u64
+    }
+    if i + 8u64 <= n {
         let raw = std.simd.u32x8.load(src_be, i * 4u64)
         let sw = gcm_bswap_u32x8(raw, mask8)
         std.simd.u32x8.store(sw, mut scratch, 0u64)
@@ -228,19 +238,52 @@ pub fn native_gcm_prescan_packets(
     }
 
     let zero4 = std.simd.u32x4.splat(0u32)
+    let zero8 = std.simd.u32x8.splat(0u32)
     let off = start
     let emitted: u64 = 0u64
     while off + 4u64 <= end && emitted < cap {
-        // Bulk NOP skip: 4 big-endian zero words (16 bytes) per u32x4 load.
-        while off + 16u64 <= end {
-            let v = std.simd.u32x4.load(fifo_be, off)
-            let nz = std.simd.boolx4.bitmask(v != zero4)
+        // Bulk NOP skip: 8 zero words (32 bytes) per u32x8 load, then a
+        // 16-byte u32x4 tail when the range ends before a full 32 bytes.
+        let skipping = true
+        while off + 64u64 <= end {
+            let va = std.simd.u32x8.load(fifo_be, off)
+            let nza = std.simd.boolx8.bitmask(va != zero8)
+            if nza != 0u32 {
+                off += std.u32.trailing_zeros(nza).to_u64() * 4u64
+                skipping = false
+                break
+            }
+            let vb = std.simd.u32x8.load(fifo_be, off + 32u64)
+            let nzb = std.simd.boolx8.bitmask(vb != zero8)
+            if nzb != 0u32 {
+                off += 32u64 + std.u32.trailing_zeros(nzb).to_u64() * 4u64
+                skipping = false
+                break
+            }
+            off += 64u64
+        }
+        while skipping && off + 32u64 <= end {
+            let v = std.simd.u32x8.load(fifo_be, off)
+            let nz = std.simd.boolx8.bitmask(v != zero8)
             if nz == 0u32 {
-                off += 16u64
+                off += 32u64
                 continue
             }
             off += std.u32.trailing_zeros(nz).to_u64() * 4u64
+            skipping = false
             break
+        }
+        if skipping {
+            while off + 16u64 <= end {
+                let v = std.simd.u32x4.load(fifo_be, off)
+                let nz = std.simd.boolx4.bitmask(v != zero4)
+                if nz == 0u32 {
+                    off += 16u64
+                    continue
+                }
+                off += std.u32.trailing_zeros(nz).to_u64() * 4u64
+                break
+            }
         }
         if off + 4u64 > end {
             break

@@ -21,37 +21,41 @@ priv const VERTEX_UNPACK_BSWAP16_SWIZZLE: [u8; 16] = [
 // ----------------------------------------------------------------------------
 // Scalar big-endian loads used for scalar tails and scalar lane gathering.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn vertex_unpack_read_be_u16(bytes: [u8], at: u64) -> u16 {
-    ((bytes[at].to_u32() << 8u32) | bytes[at + 1u64].to_u32()).to_u16()
+    std.bytes.load_u16_be(bytes, at)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn vertex_unpack_read_be_u32(bytes: [u8], at: u64) -> u32 {
-    (bytes[at].to_u32() << 24u32) |
-    (bytes[at + 1u64].to_u32() << 16u32) |
-    (bytes[at + 2u64].to_u32() << 8u32) |
-    bytes[at + 3u64].to_u32()
+    std.bytes.load_u32_be(bytes, at)
 }
 
-// Portable 128-bit byte swap for four 32-bit lanes (two rotate/mask steps).
-@inline
+// Portable byte swap for four 32-bit lanes (two rotate/mask steps).
+@inline(always)
 @overflow(wrap)
 priv fn vertex_unpack_bswap_u32x4(v: simd<u32, 4>, mask: simd<u32, 4>) -> simd<u32, 4> {
     let r = std.simd.u32x4.rotate_left(v, 16u32)
     ((r & mask) << 8u32) | ((r >> 8u32) & mask)
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn vertex_unpack_bswap_u32x8(v: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8> {
+    let r = std.simd.u32x8.rotate_left(v, 16u32)
+    ((r & mask) << 8u32) | ((r >> 8u32) & mask)
+}
+
 // Branchless sign extension for RSX CMP packed 11-bit and 10-bit components.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn vertex_unpack_s11(v: u32) -> i32 {
     (((v & 0x7FFu32) ^ 0x400u32) - 0x400u32).to_i32()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn vertex_unpack_s10(v: u32) -> i32 {
     (((v & 0x3FFu32) ^ 0x200u32) - 0x200u32).to_i32()
@@ -60,8 +64,8 @@ priv fn vertex_unpack_s10(v: u32) -> i32 {
 // ----------------------------------------------------------------------------
 // 16-bit big-endian index unpack + min/max.
 //
-// Processes eight indices per 16-bit SIMD vector. Unsigned ordering is done
-// with a sign-bit flip so signed `min`/`max` match unsigned u16 comparisons.
+// Processes sixteen indices per 16-bit SIMD vector with a vector store and
+// branchless unsigned lane min/max accumulation.
 // ----------------------------------------------------------------------------
 @inline
 @overflow(wrap)
@@ -96,57 +100,52 @@ priv fn vertex_unpack_bswap_indices_u16_impl(
         return 0i32
     }
 
-    let swizzle = std.simd.u8x16.from_array(VERTEX_UNPACK_BSWAP16_SWIZZLE)
-    let sign_bit = std.simd.i16x8.splat(-32768i16)
-    let restart_lane = std.simd.i16x8.splat(-1i16)
-    let min_sentinel = std.simd.i16x8.splat(0x7FFFi16)
-    let max_sentinel = std.simd.i16x8.splat(-32768i16)
-    let acc_min = min_sentinel
-    let acc_max = max_sentinel
+    let lo_mask = std.simd.u16x16.splat(0x00FFu16)
+    let sh8 = std.simd.u16x16.splat(8u16)
+    let restart_vec = std.simd.u16x16.splat(0xFFFFu16)
+    let all_ones16 = std.simd.u16x16.splat(0xFFFFu16)
+    let zeros16 = std.simd.u16x16.splat(0u16)
+    let acc_min = all_ones16
+    let acc_max = zeros16
 
     let i: u64 = 0u64
-    while i + 8u64 <= n {
-        let raw = std.simd.u8x16.load(src_be, i * 2u64)
-        let bytes = std.simd.u8x16.to_array(std.simd.u8x16.swizzle(raw, swizzle))
-        let vec = std.simd.i16x8.load(bytes, 0u64)
-        let lanes = std.simd.i16x8.to_array(vec)
-        dst_le[i] = lanes[0].to_u16()
-        dst_le[i + 1u64] = lanes[1].to_u16()
-        dst_le[i + 2u64] = lanes[2].to_u16()
-        dst_le[i + 3u64] = lanes[3].to_u16()
-        dst_le[i + 4u64] = lanes[4].to_u16()
-        dst_le[i + 5u64] = lanes[5].to_u16()
-        dst_le[i + 6u64] = lanes[6].to_u16()
-        dst_le[i + 7u64] = lanes[7].to_u16()
-
-        let ord = vec ^ sign_bit
-        if restart_en != 0u32 {
-            let is_restart = vec == restart_lane
-            if std.simd.boolx8.bitmask(is_restart) != 0xFFu32 {
+    if restart_en != 0u32 {
+        while i + 16u64 <= n {
+            let raw = std.simd.u16x16.load(src_be, i * 2u64)
+            let v = ((raw & lo_mask) << sh8) | (raw >> sh8)
+            std.simd.u16x16.store_slice(v, mut dst_le, i)
+            let is_restart = v == restart_vec
+            if std.simd.boolx16.bitmask(is_restart) != 0xFFFFu32 {
                 seen = true
             }
-            let cand_min = std.simd.i16x8.select(is_restart, min_sentinel, ord)
-            let cand_max = std.simd.i16x8.select(is_restart, max_sentinel, ord)
-            acc_min = std.simd.i16x8.min(acc_min, cand_min)
-            acc_max = std.simd.i16x8.max(acc_max, cand_max)
-        } else {
-            seen = true
-            acc_min = std.simd.i16x8.min(acc_min, ord)
-            acc_max = std.simd.i16x8.max(acc_max, ord)
+            let cand_min = std.simd.u16x16.select(is_restart, all_ones16, v)
+            let cand_max = std.simd.u16x16.select(is_restart, zeros16, v)
+            acc_min = std.simd.u16x16.select(cand_min < acc_min, cand_min, acc_min)
+            acc_max = std.simd.u16x16.select(cand_max > acc_max, cand_max, acc_max)
+            i += 16u64
         }
-        i += 8u64
+    } else {
+        while i + 16u64 <= n {
+            let raw = std.simd.u16x16.load(src_be, i * 2u64)
+            let v = ((raw & lo_mask) << sh8) | (raw >> sh8)
+            std.simd.u16x16.store_slice(v, mut dst_le, i)
+            seen = true
+            acc_min = std.simd.u16x16.select(v < acc_min, v, acc_min)
+            acc_max = std.simd.u16x16.select(v > acc_max, v, acc_max)
+            i += 16u64
+        }
     }
 
     if i > 0u64 {
-        let min_lanes = std.simd.i16x8.to_array(acc_min ^ sign_bit)
-        let max_lanes = std.simd.i16x8.to_array(acc_max ^ sign_bit)
+        let min_lanes = std.simd.u16x16.to_array(acc_min)
+        let max_lanes = std.simd.u16x16.to_array(acc_max)
         let k: u64 = 0u64
-        while k < 8u64 {
-            let mn = min_lanes[k].to_u16().to_u32()
+        while k < 16u64 {
+            let mn = min_lanes[k].to_u32()
             if mn < min_v {
                 min_v = mn
             }
-            let mx = max_lanes[k].to_u16().to_u32()
+            let mx = max_lanes[k].to_u32()
             if mx > max_v {
                 max_v = mx
             }
@@ -215,7 +214,7 @@ pub fn native_rsx_bswap_indices_u16_batch_restart(
 // ----------------------------------------------------------------------------
 // 32-bit big-endian index unpack + min/max.
 //
-// Processes four indices per u32x4 vector. When `restart_en != 0`, entries
+// Processes eight indices per u32x8 vector. When `restart_en != 0`, entries
 // equal to `restart_idx` are written to `dst_le` but skipped for min/max.
 // ----------------------------------------------------------------------------
 @inline
@@ -252,42 +251,47 @@ pub fn native_rsx_bswap_indices_u32_batch(
         return 0i32
     }
 
-    let mask = std.simd.u32x4.splat(0x00FF00FFu32)
-    let all_ones = std.simd.u32x4.splat(0xFFFFFFFFu32)
-    let zeros = std.simd.u32x4.splat(0u32)
-    let restart_vec = std.simd.u32x4.splat(restart_idx)
+    let mask = std.simd.u32x8.splat(0x00FF00FFu32)
+    let all_ones = std.simd.u32x8.splat(0xFFFFFFFFu32)
+    let zeros = std.simd.u32x8.splat(0u32)
+    let restart_vec = std.simd.u32x8.splat(restart_idx)
     let acc_min = all_ones
     let acc_max = zeros
 
     let i: u64 = 0u64
-    while i + 4u64 <= n {
-        let raw = std.simd.u32x4.load(src_be, i * 4u64)
-        let v = vertex_unpack_bswap_u32x4(raw, mask)
-        std.simd.u32x4.store_slice(v, mut dst_le, i)
-
-        if restart_en != 0u32 {
+    if restart_en != 0u32 {
+        while i + 8u64 <= n {
+            let raw = std.simd.u32x8.load(src_be, i * 4u64)
+            let v = vertex_unpack_bswap_u32x8(raw, mask)
+            std.simd.u32x8.store_slice(v, mut dst_le, i)
             let is_restart = v == restart_vec
-            if std.simd.boolx4.bitmask(is_restart) != 0xFu32 {
+            if std.simd.boolx8.bitmask(is_restart) != 0xFFu32 {
                 seen = true
             }
-            let cand_min = std.simd.u32x4.select(is_restart, all_ones, v)
-            let cand_max = std.simd.u32x4.select(is_restart, zeros, v)
-            acc_min = std.simd.u32x4.min(acc_min, cand_min)
-            acc_max = std.simd.u32x4.max(acc_max, cand_max)
-        } else {
-            seen = true
-            acc_min = std.simd.u32x4.min(acc_min, v)
-            acc_max = std.simd.u32x4.max(acc_max, v)
+            let cand_min = std.simd.u32x8.select(is_restart, all_ones, v)
+            let cand_max = std.simd.u32x8.select(is_restart, zeros, v)
+            acc_min = std.simd.u32x8.min(acc_min, cand_min)
+            acc_max = std.simd.u32x8.max(acc_max, cand_max)
+            i += 8u64
         }
-        i += 4u64
+    } else {
+        while i + 8u64 <= n {
+            let raw = std.simd.u32x8.load(src_be, i * 4u64)
+            let v = vertex_unpack_bswap_u32x8(raw, mask)
+            std.simd.u32x8.store_slice(v, mut dst_le, i)
+            seen = true
+            acc_min = std.simd.u32x8.min(acc_min, v)
+            acc_max = std.simd.u32x8.max(acc_max, v)
+            i += 8u64
+        }
     }
 
     if i > 0u64 {
-        let mn = std.simd.u32x4.reduce_min(acc_min)
+        let mn = std.simd.u32x8.reduce_min(acc_min)
         if mn < min_v {
             min_v = mn
         }
-        let mx = std.simd.u32x4.reduce_max(acc_max)
+        let mx = std.simd.u32x8.reduce_max(acc_max)
         if mx > max_v {
             max_v = mx
         }
@@ -321,7 +325,7 @@ pub fn native_rsx_bswap_indices_u32_batch(
 // ----------------------------------------------------------------------------
 // SNORM16 (big-endian signed 16-bit normalized) -> host f32.
 //
-// value = max(-1.0, i16 / 32767.0).  Four values are converted per f32x4
+// value = max(-1.0, i16 / 32767.0).  Eight values are converted per f32x8
 // vector; the scalar tail matches the same clamp and division.
 // ----------------------------------------------------------------------------
 @inline
@@ -346,21 +350,20 @@ pub fn native_rsx_unpack_s16n_to_f32_batch(
         return 0i32
     }
 
-    let denom = std.simd.f32x4.splat(32767.0f32)
-    let neg_one = std.simd.f32x4.splat(-1.0f32)
+    let swizzle = std.simd.u8x16.from_array(VERTEX_UNPACK_BSWAP16_SWIZZLE)
+    let denom = std.simd.f32x8.splat(32767.0f32)
+    let neg_one = std.simd.f32x8.splat(-1.0f32)
     let i: u64 = 0u64
-    while i + 4u64 <= n {
-        let off = i * 2u64
-        let v0 = vertex_unpack_read_be_u16(src_be, off).to_i16().to_i32()
-        let v1 = vertex_unpack_read_be_u16(src_be, off + 2u64).to_i16().to_i32()
-        let v2 = vertex_unpack_read_be_u16(src_be, off + 4u64).to_i16().to_i32()
-        let v3 = vertex_unpack_read_be_u16(src_be, off + 6u64).to_i16().to_i32()
-        let iv = std.simd.i32x4.from_array([v0, v1, v2, v3])
-        let fv = std.simd.i32x4.to_f32(iv)
-        let scaled = std.simd.f32x4.div(fv, denom)
-        let clamped = std.simd.f32x4.max(scaled, neg_one)
-        std.simd.f32x4.store_slice(clamped, mut dst_f32, i)
-        i += 4u64
+    while i + 8u64 <= n {
+        let raw = std.simd.u8x16.load(src_be, i * 2u64)
+        let bytes = std.simd.u8x16.to_array(std.simd.u8x16.swizzle(raw, swizzle))
+        let v16 = std.simd.i16x8.load(bytes, 0u64)
+        let v32 = std.simd.i32x8.widen_i16(v16)
+        let fv = std.simd.i32x8.to_f32(v32)
+        let scaled = std.simd.f32x8.div(fv, denom)
+        let clamped = std.simd.f32x8.max(scaled, neg_one)
+        std.simd.f32x8.store_slice(clamped, mut dst_f32, i)
+        i += 8u64
     }
     while i < n {
         let v = vertex_unpack_read_be_u16(src_be, i * 2u64).to_i16().to_f32()
@@ -373,7 +376,7 @@ pub fn native_rsx_unpack_s16n_to_f32_batch(
 // ----------------------------------------------------------------------------
 // UNORM8 (unsigned 8-bit normalized) -> host f32.
 //
-// value = u8 / 255.0. Four values are converted per f32x4 vector.
+// value = u8 / 255.0. Sixteen values are converted per two f32x8 vectors.
 // ----------------------------------------------------------------------------
 @inline
 @overflow(wrap)
@@ -397,19 +400,23 @@ pub fn native_rsx_unpack_u8n_to_f32_batch(
         return 0i32
     }
 
-    let denom = std.simd.f32x4.splat(255.0f32)
+    let denom = std.simd.f32x8.splat(255.0f32)
     let i: u64 = 0u64
-    while i + 4u64 <= n {
-        let iv = std.simd.i32x4.from_array([
-            src[i].to_i32(),
-            src[i + 1u64].to_i32(),
-            src[i + 2u64].to_i32(),
-            src[i + 3u64].to_i32(),
+    while i + 16u64 <= n {
+        let b = std.simd.u8x16.to_array(std.simd.u8x16.load(src, i))
+        let lo = std.simd.i32x8.from_array([
+            b[0].to_i32(), b[1].to_i32(), b[2].to_i32(), b[3].to_i32(),
+            b[4].to_i32(), b[5].to_i32(), b[6].to_i32(), b[7].to_i32(),
         ])
-        let fv = std.simd.i32x4.to_f32(iv)
-        let scaled = std.simd.f32x4.div(fv, denom)
-        std.simd.f32x4.store_slice(scaled, mut dst_f32, i)
-        i += 4u64
+        let hi = std.simd.i32x8.from_array([
+            b[8].to_i32(), b[9].to_i32(), b[10].to_i32(), b[11].to_i32(),
+            b[12].to_i32(), b[13].to_i32(), b[14].to_i32(), b[15].to_i32(),
+        ])
+        let flo = std.simd.f32x8.div(std.simd.i32x8.to_f32(lo), denom)
+        let fhi = std.simd.f32x8.div(std.simd.i32x8.to_f32(hi), denom)
+        std.simd.f32x8.store_slice(flo, mut dst_f32, i)
+        std.simd.f32x8.store_slice(fhi, mut dst_f32, i + 8u64)
+        i += 16u64
     }
     while i < n {
         dst_f32[i] = src[i].to_f32() / 255.0f32
@@ -425,7 +432,8 @@ pub fn native_rsx_unpack_u8n_to_f32_batch(
 //   x = sign_extend_11(w & 0x7FF)        / 1023.0
 //   y = sign_extend_11((w >> 11) & 0x7FF) / 1023.0
 //   z = sign_extend_10((w >> 22) & 0x3FF) / 511.0
-// Four vertices are decoded per iteration with f32x4 vectors.
+// Four vertices are decoded per iteration with a u32x4 big-endian load and
+// f32x4 component conversion.
 // ----------------------------------------------------------------------------
 @inline
 @overflow(wrap)
@@ -451,13 +459,16 @@ pub fn native_rsx_unpack_cmp11_11_10_batch(
 
     let denom_xy = std.simd.f32x4.splat(1023.0f32)
     let denom_z = std.simd.f32x4.splat(511.0f32)
+    let mask4 = std.simd.u32x4.splat(0x00FF00FFu32)
     let i: u64 = 0u64
     while i + 4u64 <= n {
         let off = i * 4u64
-        let w0 = vertex_unpack_read_be_u32(src_be, off)
-        let w1 = vertex_unpack_read_be_u32(src_be, off + 4u64)
-        let w2 = vertex_unpack_read_be_u32(src_be, off + 8u64)
-        let w3 = vertex_unpack_read_be_u32(src_be, off + 12u64)
+        let raw = std.simd.u32x4.load(src_be, off)
+        let ws = std.simd.u32x4.to_array(vertex_unpack_bswap_u32x4(raw, mask4))
+        let w0 = ws[0]
+        let w1 = ws[1]
+        let w2 = ws[2]
+        let w3 = ws[3]
 
         let xv = std.simd.f32x4.div(
             std.simd.i32x4.to_f32(std.simd.i32x4.from_array([

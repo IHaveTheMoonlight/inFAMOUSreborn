@@ -1,0 +1,337 @@
+namespace infamous_game
+
+// ============================================================================
+// Portable AI Perception Kernels (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation vision-cone, alertness-hysteresis and
+// tactical cover-scoring kernels built only from portable std.f32 / std.u32
+// scalar operations. No architecture-specific or vendor intrinsics are used:
+// the same code runs on every CPU backend Blood targets.
+//
+//   - Batched 2D vision-cone + peripheral awareness evaluator
+//   - Alertness integration with IDLE / SUSPICIOUS / ALERT hysteresis
+//   - 2D tactical cover-point scorer
+//
+// Every public kernel is @budget(max_heap_allocs: 0) and @overflow(wrap),
+// validates all parameters and slice bounds up front, and returns -1i32
+// without modifying any output on invalid or out-of-bounds input.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 1. Vision cone + peripheral awareness batch
+//
+// agents4 stores 4 f32 per agent: [px, pz, fwd_x, fwd_z].
+// out_vis receives one u8 per agent:
+//   0 = not visible
+//   1 = peripheral / close only
+//   2 = direct sight (inside primary cone; takes precedence over peripheral)
+// Returns the number of visible agents (out_vis[i] > 0), or -1 on invalid/OOB.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_ai_vision_cone_batch(
+    agents4: [f32],
+    agent_count: u32,
+    target_x: f32,
+    target_z: f32,
+    max_range: f32,
+    periph_range: f32,
+    cos_half_fov: f32,
+    mut out_vis: [u8],
+) -> i32 {
+    if agent_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(target_x)
+        || !std.f32.is_finite(target_z)
+        || !std.f32.is_finite(max_range)
+        || !std.f32.is_finite(periph_range)
+        || !std.f32.is_finite(cos_half_fov)
+    {
+        return -1i32
+    }
+    if !(max_range > 0.0f32) {
+        return -1i32
+    }
+    if periph_range < 0.0f32 {
+        return -1i32
+    }
+    if cos_half_fov < -1.0f32 || cos_half_fov > 1.0f32 {
+        return -1i32
+    }
+
+    let n = agent_count.to_u64()
+    if agents4.len() < n * 4u64 || out_vis.len() < n {
+        return -1i32
+    }
+
+    // Validate every agent input before touching out_vis.
+    let vi: u64 = 0u64
+    while vi < n * 4u64 {
+        if !std.f32.is_finite(agents4[vi]) {
+            return -1i32
+        }
+        vi += 1u64
+    }
+
+    let max_r2 = max_range * max_range
+    let periph_r2 = periph_range * periph_range
+    let visible: u32 = 0u32
+
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 4u64
+        let px = agents4[base]
+        let pz = agents4[base + 1u64]
+        let fx = agents4[base + 2u64]
+        let fz = agents4[base + 3u64]
+
+        let dx = target_x - px
+        let dz = target_z - pz
+        let d2 = dx * dx + dz * dz
+
+        if !(d2 <= max_r2) {
+            out_vis[i] = 0u8
+        } else {
+            // Determine whether the target lies inside the primary cone.
+            let in_cone: bool = false
+            let flen = std.f32.sqrt(fx * fx + fz * fz)
+            if d2 == 0.0f32 {
+                // Target exactly at the agent: treat as inside the cone.
+                in_cone = true
+            } else if flen > 0.0f32 {
+                let dist = std.f32.sqrt(d2)
+                let dot = (dx * fx + dz * fz) / (dist * flen)
+                if dot >= cos_half_fov {
+                    in_cone = true
+                }
+            }
+
+            if in_cone {
+                out_vis[i] = 2u8
+                visible = visible + 1u32
+            } else if d2 <= periph_r2 {
+                out_vis[i] = 1u8
+                visible = visible + 1u32
+            } else {
+                out_vis[i] = 0u8
+            }
+        }
+        i += 1u64
+    }
+
+    visible.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. Alertness hysteresis stepper batch
+//
+// vis[i] == 2 rises at rise_rate * dt, vis[i] == 1 at half that rate, and any
+// other value decays at decay_rate * dt. alert[i] is clamped to [0, 1].
+// state[i]: 0 = IDLE, 1 = SUSPICIOUS, 2 = ALERT.
+//   - Up:   IDLE/SUSPICIOUS -> ALERT at >= 0.85, IDLE -> SUSPICIOUS at >= 0.35
+//   - Down: ALERT -> SUSPICIOUS at < 0.60, SUSPICIOUS/ALERT -> IDLE at < 0.15
+// Returns the number of agents in ALERT, or -1 on invalid/OOB.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_ai_alertness_step_batch(
+    mut alert: [f32],
+    mut state: [u8],
+    vis: [u8],
+    count: u32,
+    rise_rate: f32,
+    decay_rate: f32,
+    dt: f32,
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(rise_rate)
+        || !std.f32.is_finite(decay_rate)
+        || !std.f32.is_finite(dt)
+    {
+        return -1i32
+    }
+    if rise_rate < 0.0f32 || decay_rate < 0.0f32 || dt < 0.0f32 {
+        return -1i32
+    }
+
+    let n = count.to_u64()
+    if alert.len() < n || state.len() < n || vis.len() < n {
+        return -1i32
+    }
+
+    // Validate all mutable inputs before modifying anything.
+    let vi: u64 = 0u64
+    while vi < n {
+        if !std.f32.is_finite(alert[vi]) {
+            return -1i32
+        }
+        if state[vi] > 2u8 {
+            return -1i32
+        }
+        vi += 1u64
+    }
+
+    let rise_step = rise_rate * dt
+    let half_rise_step = 0.5f32 * rise_step
+    let decay_step = decay_rate * dt
+    let alert_count: u32 = 0u32
+
+    let i: u64 = 0u64
+    while i < n {
+        let a = alert[i]
+        let v = vis[i]
+        let next: f32 = if v == 2u8 {
+            a + rise_step
+        } else if v == 1u8 {
+            a + half_rise_step
+        } else {
+            a - decay_step
+        }
+
+        let clamped: f32 = if next < 0.0f32 {
+            0.0f32
+        } else if next > 1.0f32 {
+            1.0f32
+        } else {
+            next
+        }
+        alert[i] = clamped
+
+        let cur = state[i]
+        let new_state: u8 = if cur == 2u8 {
+            if clamped < 0.15f32 {
+                0u8
+            } else if clamped < 0.60f32 {
+                1u8
+            } else {
+                2u8
+            }
+        } else if cur == 1u8 {
+            if clamped >= 0.85f32 {
+                2u8
+            } else if clamped < 0.15f32 {
+                0u8
+            } else {
+                1u8
+            }
+        } else {
+            if clamped >= 0.85f32 {
+                2u8
+            } else if clamped >= 0.35f32 {
+                1u8
+            } else {
+                0u8
+            }
+        }
+        state[i] = new_state
+        if new_state == 2u8 {
+            alert_count = alert_count + 1u32
+        }
+        i += 1u64
+    }
+
+    alert_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. Best cover point scorer (2D)
+//
+// cover4 stores 4 f32 per cover point: [cx, cz, norm_x, norm_z], where norm
+// is the outward normal facing away from the cover wall toward the threat.
+// A cover point is valid when it is within max_run_dist of the agent and
+// dot(norm, normalize(threat - cover)) >= 0.3 (it actually shields).
+// Score = shield_dot * 2.0 - (dist_to_agent / max_run_dist).
+// Writes the best score to out_best_score[0] and returns the best cover index,
+// -2 when no cover point is valid, or -1 on invalid/OOB (output untouched).
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_ai_best_cover_2d(
+    cover4: [f32],
+    cover_count: u32,
+    agent_x: f32,
+    agent_z: f32,
+    threat_x: f32,
+    threat_z: f32,
+    max_run_dist: f32,
+    mut out_best_score: [f32],
+) -> i32 {
+    if cover_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(agent_x)
+        || !std.f32.is_finite(agent_z)
+        || !std.f32.is_finite(threat_x)
+        || !std.f32.is_finite(threat_z)
+        || !std.f32.is_finite(max_run_dist)
+    {
+        return -1i32
+    }
+    if !(max_run_dist > 0.0f32) {
+        return -1i32
+    }
+
+    let n = cover_count.to_u64()
+    if cover4.len() < n * 4u64 || out_best_score.len() < 1u64 {
+        return -1i32
+    }
+
+    // Validate all cover inputs before touching the output.
+    let vi: u64 = 0u64
+    while vi < n * 4u64 {
+        if !std.f32.is_finite(cover4[vi]) {
+            return -1i32
+        }
+        vi += 1u64
+    }
+
+    let max_run2 = max_run_dist * max_run_dist
+    let has_best: bool = false
+    let best_idx: u32 = 0u32
+    let best_score: f32 = 0.0f32
+
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 4u64
+        let cx = cover4[base]
+        let cz = cover4[base + 1u64]
+        let nx = cover4[base + 2u64]
+        let nz = cover4[base + 3u64]
+
+        let adx = cx - agent_x
+        let adz = cz - agent_z
+        let ad2 = adx * adx + adz * adz
+
+        if ad2 <= max_run2 {
+            let tdx = threat_x - cx
+            let tdz = threat_z - cz
+            let td2 = tdx * tdx + tdz * tdz
+            if td2 > 0.0f32 {
+                let tlen = std.f32.sqrt(td2)
+                let shield_dot = (nx * tdx + nz * tdz) / tlen
+                if shield_dot >= 0.3f32 {
+                    let dist = std.f32.sqrt(ad2)
+                    let score = shield_dot * 2.0f32 - (dist / max_run_dist)
+                    if !has_best || score > best_score {
+                        best_score = score
+                        best_idx = i.to_u32()
+                        has_best = true
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    if !has_best {
+        return -2i32
+    }
+    out_best_score[0u64] = best_score
+    best_idx.to_i32()
+}

@@ -1,0 +1,486 @@
+namespace infamous_game
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// ai_perception_fast.blood
+//
+// Every test title contains "ai_perception" so
+//   blood test infamous_game -k ai_perception
+// runs the complete suite.
+//
+// Every private helper/constant in this file is prefixed with aip_t_.
+// ============================================================================
+
+@overflow(wrap)
+priv fn aip_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn aip_t_zero_vision_cone(
+    agents4: [f32],
+    agent_count: u32,
+    target_x: f32,
+    target_z: f32,
+    max_range: f32,
+    periph_range: f32,
+    cos_half_fov: f32,
+    mut out_vis: [u8],
+) -> i32 {
+    native_game_ai_vision_cone_batch(
+        agents4,
+        agent_count,
+        target_x,
+        target_z,
+        max_range,
+        periph_range,
+        cos_half_fov,
+        mut out_vis,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn aip_t_zero_alertness(
+    mut alert: [f32],
+    mut state: [u8],
+    vis: [u8],
+    count: u32,
+    rise_rate: f32,
+    decay_rate: f32,
+    dt: f32,
+) -> i32 {
+    native_game_ai_alertness_step_batch(
+        mut alert,
+        mut state,
+        vis,
+        count,
+        rise_rate,
+        decay_rate,
+        dt,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn aip_t_zero_best_cover(
+    cover4: [f32],
+    cover_count: u32,
+    agent_x: f32,
+    agent_z: f32,
+    threat_x: f32,
+    threat_z: f32,
+    max_run_dist: f32,
+    mut out_best_score: [f32],
+) -> i32 {
+    native_game_ai_best_cover_2d(
+        cover4,
+        cover_count,
+        agent_x,
+        agent_z,
+        threat_x,
+        threat_z,
+        max_run_dist,
+        mut out_best_score,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// 1. Vision cone + peripheral awareness
+// ----------------------------------------------------------------------------
+
+test "ai_perception_fast vision cone classifies direct peripheral and behind" {
+    // Target is at (5, 0). max_range = 10, periph_range = 2, cos_half_fov = 0.5
+    // (i.e. a +/-60 degree primary cone).
+    let agents: [f32; 20] = [
+        // 0: at origin facing +x -> dead ahead, direct sight (2).
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        // 1: at origin facing -x -> behind and far -> not visible (0).
+        0.0f32, 0.0f32, -1.0f32, 0.0f32,
+        // 2: close (1.5 away) facing -x -> behind but in peripheral (1).
+        3.5f32, 0.0f32, -1.0f32, 0.0f32,
+        // 3: far away (95 away) -> out of range (0).
+        100.0f32, 0.0f32, -1.0f32, 0.0f32,
+        // 4: close and facing +x -> inside primary cone beats peripheral (2).
+        3.5f32, 0.0f32, 1.0f32, 0.0f32,
+    ]
+    let out: [u8; 5] = [9u8; 5]
+    let visible = native_game_ai_vision_cone_batch(
+        agents,
+        5u32,
+        5.0f32,
+        0.0f32,
+        10.0f32,
+        2.0f32,
+        0.5f32,
+        mut out,
+    )
+    assert visible == 3i32
+    assert out[0] == 2u8
+    assert out[1] == 0u8
+    assert out[2] == 1u8
+    assert out[3] == 0u8
+    assert out[4] == 2u8
+
+    // Target at the agent's own position counts as direct sight.
+    let here: [f32; 4] = [5.0f32, 0.0f32, 1.0f32, 0.0f32]
+    let out_here: [u8; 1] = [9u8]
+    assert native_game_ai_vision_cone_batch(
+        here, 1u32, 5.0f32, 0.0f32, 10.0f32, 2.0f32, 0.5f32, mut out_here,
+    ) == 1i32
+    assert out_here[0] == 2u8
+
+    // Zero-length forward vector cannot be inside the primary cone but can
+    // still be peripheral when close.
+    let zero_fwd: [f32; 4] = [3.5f32, 0.0f32, 0.0f32, 0.0f32]
+    let out_zero: [u8; 1] = [9u8]
+    assert native_game_ai_vision_cone_batch(
+        zero_fwd, 1u32, 5.0f32, 0.0f32, 10.0f32, 2.0f32, 0.5f32, mut out_zero,
+    ) == 1i32
+    assert out_zero[0] == 1u8
+
+    // Empty batch succeeds with zero visible agents.
+    let no_agents: [f32; 0] = []
+    let no_out: [u8; 0] = []
+    assert native_game_ai_vision_cone_batch(
+        no_agents, 0u32, 0.0f32, 0.0f32, 10.0f32, 2.0f32, 0.5f32, mut no_out,
+    ) == 0i32
+}
+
+test "ai_perception_fast vision cone rejects OOB and invalid input" {
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let agents: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    let out: [u8; 1] = [77u8]
+
+    // Invalid parameters leave output untouched.
+    assert native_game_ai_vision_cone_batch(
+        agents, 1u32, 5.0f32, 0.0f32, 0.0f32, 2.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_ai_vision_cone_batch(
+        agents, 1u32, 5.0f32, 0.0f32, -1.0f32, 2.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_ai_vision_cone_batch(
+        agents, 1u32, 5.0f32, 0.0f32, 10.0f32, -0.1f32, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_ai_vision_cone_batch(
+        agents, 1u32, 5.0f32, 0.0f32, 10.0f32, 2.0f32, 1.5f32, mut out,
+    ) == -1i32
+    assert native_game_ai_vision_cone_batch(
+        agents, 1u32, 5.0f32, 0.0f32, 10.0f32, 2.0f32, -1.5f32, mut out,
+    ) == -1i32
+    assert native_game_ai_vision_cone_batch(
+        agents, 1u32, nan, 0.0f32, 10.0f32, 2.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_ai_vision_cone_batch(
+        agents, 1u32, 5.0f32, inf, 10.0f32, 2.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_ai_vision_cone_batch(
+        agents, 1u32, 5.0f32, 0.0f32, inf, 2.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_ai_vision_cone_batch(
+        agents, 1u32, 5.0f32, 0.0f32, 10.0f32, nan, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_ai_vision_cone_batch(
+        agents, 1u32, 5.0f32, 0.0f32, 10.0f32, 2.0f32, nan, mut out,
+    ) == -1i32
+
+    // Slice bounds and agent NaN rejection.
+    let short_agents: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let short_out: [u8; 0] = []
+    assert native_game_ai_vision_cone_batch(
+        short_agents, 1u32, 5.0f32, 0.0f32, 10.0f32, 2.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_ai_vision_cone_batch(
+        agents, 1u32, 5.0f32, 0.0f32, 10.0f32, 2.0f32, 0.5f32, mut short_out,
+    ) == -1i32
+    assert native_game_ai_vision_cone_batch(
+        agents, 2u32, 5.0f32, 0.0f32, 10.0f32, 2.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_ai_vision_cone_batch(
+        agents, 0xFFFFFFFFu32, 5.0f32, 0.0f32, 10.0f32, 2.0f32, 0.5f32, mut out,
+    ) == -1i32
+    let nan_agents: [f32; 4] = [0.0f32, 0.0f32, nan, 0.0f32]
+    assert native_game_ai_vision_cone_batch(
+        nan_agents, 1u32, 5.0f32, 0.0f32, 10.0f32, 2.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert out[0] == 77u8
+}
+
+// ----------------------------------------------------------------------------
+// 2. Alertness hysteresis stepper
+// ----------------------------------------------------------------------------
+
+test "ai_perception_fast alertness rises to ALERT and holds at 0.70" {
+    let alert: [f32; 1] = [0.0f32]
+    let state: [u8; 1] = [0u8]
+    let vis_direct: [u8; 1] = [2u8]
+
+    // 0.0 + 1.0*0.5 = 0.50 -> SUSPICIOUS (>= 0.35, < 0.85)
+    assert native_game_ai_alertness_step_batch(
+        mut alert, mut state, vis_direct, 1u32, 1.0f32, 0.3f32, 0.5f32,
+    ) == 0i32
+    assert aip_t_approx(alert[0], 0.50f32, 1.0e-5f32)
+    assert state[0] == 1u8
+
+    // 0.50 + 0.5 = 1.00 -> ALERT (>= 0.85)
+    assert native_game_ai_alertness_step_batch(
+        mut alert, mut state, vis_direct, 1u32, 1.0f32, 0.3f32, 0.5f32,
+    ) == 1i32
+    assert aip_t_approx(alert[0], 1.0f32, 1.0e-5f32)
+    assert state[0] == 2u8
+
+    // 1.00 - 0.3 = 0.70 -> stays ALERT (>= 0.60)
+    let vis_none: [u8; 1] = [0u8]
+    assert native_game_ai_alertness_step_batch(
+        mut alert, mut state, vis_none, 1u32, 1.0f32, 0.3f32, 1.0f32,
+    ) == 1i32
+    assert aip_t_approx(alert[0], 0.70f32, 1.0e-5f32)
+    assert state[0] == 2u8
+
+    // 0.70 - 0.3 = 0.40 -> drops below 0.60 to SUSPICIOUS
+    assert native_game_ai_alertness_step_batch(
+        mut alert, mut state, vis_none, 1u32, 1.0f32, 0.3f32, 1.0f32,
+    ) == 0i32
+    assert aip_t_approx(alert[0], 0.40f32, 1.0e-5f32)
+    assert state[0] == 1u8
+
+    // 0.40 - 0.3 = 0.10 -> drops below 0.15 to IDLE
+    assert native_game_ai_alertness_step_batch(
+        mut alert, mut state, vis_none, 1u32, 1.0f32, 0.3f32, 1.0f32,
+    ) == 0i32
+    assert aip_t_approx(alert[0], 0.10f32, 1.0e-5f32)
+    assert state[0] == 0u8
+}
+
+test "ai_perception_fast alertness peripheral half rise clamps and resets" {
+    // Peripheral vision adds half of rise_rate * dt.
+    let alert: [f32; 2] = [0.0f32, 0.0f32]
+    let state: [u8; 2] = [0u8, 0u8]
+    let vis: [u8; 2] = [1u8, 1u8]
+    assert native_game_ai_alertness_step_batch(
+        mut alert, mut state, vis, 2u32, 1.0f32, 1.0f32, 0.8f32,
+    ) == 0i32
+    assert aip_t_approx(alert[0], 0.40f32, 1.0e-5f32)
+    assert state[0] == 1u8
+
+    // Direct sight clamps to 1.0 and promotes directly to ALERT.
+    let direct: [u8; 2] = [2u8, 2u8]
+    assert native_game_ai_alertness_step_batch(
+        mut alert, mut state, direct, 2u32, 10.0f32, 1.0f32, 1.0f32,
+    ) == 2i32
+    assert alert[0] == 1.0f32 && alert[1] == 1.0f32
+    assert state[0] == 2u8 && state[1] == 2u8
+
+    // Large decay clamps to 0.0 and drops ALERT all the way to IDLE.
+    let none: [u8; 2] = [0u8, 0u8]
+    assert native_game_ai_alertness_step_batch(
+        mut alert, mut state, none, 2u32, 1.0f32, 5.0f32, 1.0f32,
+    ) == 0i32
+    assert alert[0] == 0.0f32 && alert[1] == 0.0f32
+    assert state[0] == 0u8 && state[1] == 0u8
+
+    // Zero dt leaves alertness unchanged.
+    let idle_alert: [f32; 1] = [0.5f32]
+    let idle_state: [u8; 1] = [1u8]
+    let one_vis: [u8; 1] = [2u8]
+    assert native_game_ai_alertness_step_batch(
+        mut idle_alert, mut idle_state, one_vis, 1u32, 1.0f32, 1.0f32, 0.0f32,
+    ) == 0i32
+    assert idle_alert[0] == 0.5f32 && idle_state[0] == 1u8
+}
+
+test "ai_perception_fast alertness rejects OOB NaN and bad state" {
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let alert: [f32; 2] = [0.5f32, 0.25f32]
+    let state: [u8; 2] = [1u8, 0u8]
+    let vis: [u8; 2] = [2u8, 0u8]
+
+    assert native_game_ai_alertness_step_batch(
+        mut alert, mut state, vis, 2u32, -1.0f32, 1.0f32, 0.1f32,
+    ) == -1i32
+    assert native_game_ai_alertness_step_batch(
+        mut alert, mut state, vis, 2u32, 1.0f32, -1.0f32, 0.1f32,
+    ) == -1i32
+    assert native_game_ai_alertness_step_batch(
+        mut alert, mut state, vis, 2u32, 1.0f32, 1.0f32, -0.1f32,
+    ) == -1i32
+    assert native_game_ai_alertness_step_batch(
+        mut alert, mut state, vis, 2u32, nan, 1.0f32, 0.1f32,
+    ) == -1i32
+    assert native_game_ai_alertness_step_batch(
+        mut alert, mut state, vis, 2u32, 1.0f32, nan, 0.1f32,
+    ) == -1i32
+    assert native_game_ai_alertness_step_batch(
+        mut alert, mut state, vis, 2u32, 1.0f32, 1.0f32, nan,
+    ) == -1i32
+    assert native_game_ai_alertness_step_batch(
+        mut alert, mut state, vis, 0xFFFFFFFFu32, 1.0f32, 1.0f32, 0.1f32,
+    ) == -1i32
+    assert alert[0] == 0.5f32 && alert[1] == 0.25f32
+    assert state[0] == 1u8 && state[1] == 0u8
+
+    // Short slices.
+    let short_alert: [f32; 1] = [0.5f32]
+    let short_state: [u8; 1] = [1u8]
+    let short_vis: [u8; 1] = [2u8]
+    assert native_game_ai_alertness_step_batch(
+        mut short_alert, mut state, vis, 2u32, 1.0f32, 1.0f32, 0.1f32,
+    ) == -1i32
+    assert native_game_ai_alertness_step_batch(
+        mut alert, mut short_state, vis, 2u32, 1.0f32, 1.0f32, 0.1f32,
+    ) == -1i32
+    assert native_game_ai_alertness_step_batch(
+        mut alert, mut state, short_vis, 2u32, 1.0f32, 1.0f32, 0.1f32,
+    ) == -1i32
+    assert alert[0] == 0.5f32 && state[0] == 1u8
+
+    // NaN alertness or out-of-range state rejected before any writes.
+    let nan_alert: [f32; 2] = [0.5f32, nan]
+    assert native_game_ai_alertness_step_batch(
+        mut nan_alert, mut state, vis, 2u32, 1.0f32, 1.0f32, 0.1f32,
+    ) == -1i32
+    assert nan_alert[0] == 0.5f32 && state[0] == 1u8
+    let bad_state: [u8; 2] = [1u8, 7u8]
+    assert native_game_ai_alertness_step_batch(
+        mut alert, mut bad_state, vis, 2u32, 1.0f32, 1.0f32, 0.1f32,
+    ) == -1i32
+    assert alert[0] == 0.5f32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Best cover point scorer
+// ----------------------------------------------------------------------------
+
+test "ai_perception_fast cover scorer rejects exposed and prefers near shielded" {
+    // Agent at (0, 0), threat at (10, 0), max run distance 5.
+    let covers: [f32; 16] = [
+        // 0: normal perpendicular to threat direction -> shield_dot 0, rejected.
+        2.0f32, 0.0f32, 0.0f32, 1.0f32,
+        // 1: normal facing away from threat (dot -1) -> exposed, rejected.
+        1.0f32, 0.0f32, -1.0f32, 0.0f32,
+        // 2: shielded, 3.0 away.
+        3.0f32, 0.0f32, 1.0f32, 0.0f32,
+        // 3: shielded, 1.0 away -> best score.
+        1.0f32, 0.0f32, 1.0f32, 0.0f32,
+    ]
+    let out: [f32; 1] = [-999.0f32]
+    let best = native_game_ai_best_cover_2d(
+        covers, 4u32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 5.0f32, mut out,
+    )
+    assert best == 3i32
+    // shield_dot = 1, dist = 1, max_run = 5 -> 2 - 0.2 = 1.8.
+    assert aip_t_approx(out[0], 1.8f32, 1.0e-5f32)
+
+    // A cover point beyond max_run_dist is ignored even if shielded.
+    let far_only: [f32; 4] = [6.0f32, 0.0f32, 1.0f32, 0.0f32]
+    let out_far: [f32; 1] = [-999.0f32]
+    assert native_game_ai_best_cover_2d(
+        far_only, 1u32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 5.0f32, mut out_far,
+    ) == -2i32
+    assert out_far[0] == -999.0f32
+
+    // No shielded cover at all returns -2 and leaves output untouched.
+    let exposed: [f32; 8] = [
+        1.0f32, 0.0f32, -1.0f32, 0.0f32,
+        2.0f32, 0.0f32, 0.0f32, -1.0f32,
+    ]
+    let out_none: [f32; 1] = [42.0f32]
+    assert native_game_ai_best_cover_2d(
+        exposed, 2u32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 5.0f32, mut out_none,
+    ) == -2i32
+    assert out_none[0] == 42.0f32
+
+    // Empty cover list returns -2.
+    let empty_covers: [f32; 0] = []
+    let out_empty: [f32; 1] = [42.0f32]
+    assert native_game_ai_best_cover_2d(
+        empty_covers, 0u32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 5.0f32, mut out_empty,
+    ) == -2i32
+    assert out_empty[0] == 42.0f32
+}
+
+test "ai_perception_fast cover scorer rejects OOB and NaN input" {
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let covers: [f32; 4] = [1.0f32, 0.0f32, 1.0f32, 0.0f32]
+    let out: [f32; 1] = [77.0f32]
+
+    assert native_game_ai_best_cover_2d(
+        covers, 1u32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 0.0f32, mut out,
+    ) == -1i32
+    assert native_game_ai_best_cover_2d(
+        covers, 1u32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, -5.0f32, mut out,
+    ) == -1i32
+    assert native_game_ai_best_cover_2d(
+        covers, 1u32, nan, 0.0f32, 10.0f32, 0.0f32, 5.0f32, mut out,
+    ) == -1i32
+    assert native_game_ai_best_cover_2d(
+        covers, 1u32, 0.0f32, nan, 10.0f32, 0.0f32, 5.0f32, mut out,
+    ) == -1i32
+    assert native_game_ai_best_cover_2d(
+        covers, 1u32, 0.0f32, 0.0f32, nan, 0.0f32, 5.0f32, mut out,
+    ) == -1i32
+    assert native_game_ai_best_cover_2d(
+        covers, 1u32, 0.0f32, 0.0f32, 10.0f32, nan, 5.0f32, mut out,
+    ) == -1i32
+    assert native_game_ai_best_cover_2d(
+        covers, 1u32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, nan, mut out,
+    ) == -1i32
+    let short_covers: [f32; 3] = [1.0f32, 0.0f32, 1.0f32]
+    let short_out: [f32; 0] = []
+    assert native_game_ai_best_cover_2d(
+        short_covers, 1u32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 5.0f32, mut out,
+    ) == -1i32
+    assert native_game_ai_best_cover_2d(
+        covers, 2u32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 5.0f32, mut out,
+    ) == -1i32
+    assert native_game_ai_best_cover_2d(
+        covers, 0xFFFFFFFFu32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 5.0f32, mut out,
+    ) == -1i32
+    assert native_game_ai_best_cover_2d(
+        covers, 1u32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 5.0f32, mut short_out,
+    ) == -1i32
+    let nan_covers: [f32; 4] = [1.0f32, 0.0f32, nan, 0.0f32]
+    assert native_game_ai_best_cover_2d(
+        nan_covers, 1u32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 5.0f32, mut out,
+    ) == -1i32
+    assert out[0] == 77.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "ai_perception_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let agents: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    let out_vis: [u8; 1] = [0u8]
+    assert aip_t_zero_vision_cone(
+        agents, 1u32, 5.0f32, 0.0f32, 10.0f32, 2.0f32, 0.5f32, mut out_vis,
+    ) == 1i32
+    assert out_vis[0] == 2u8
+
+    let alert: [f32; 1] = [0.0f32]
+    let state: [u8; 1] = [0u8]
+    let vis: [u8; 1] = [2u8]
+    assert aip_t_zero_alertness(
+        mut alert, mut state, vis, 1u32, 2.0f32, 0.5f32, 0.5f32,
+    ) == 1i32
+    assert alert[0] == 1.0f32 && state[0] == 2u8
+
+    let covers: [f32; 4] = [1.0f32, 0.0f32, 1.0f32, 0.0f32]
+    let out_score: [f32; 1] = [0.0f32]
+    assert aip_t_zero_best_cover(
+        covers, 1u32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 5.0f32, mut out_score,
+    ) == 0i32
+    assert aip_t_approx(out_score[0], 1.8f32, 1.0e-5f32)
+}

@@ -42,6 +42,14 @@
   #define EDAT_FSEEK(f, o)     fseek((f), (long)(o), SEEK_SET)
 #endif
 
+#if defined(_MSC_VER)
+  #define EDAT_FORCEINLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+  #define EDAT_FORCEINLINE inline __attribute__((always_inline))
+#else
+  #define EDAT_FORCEINLINE inline
+#endif
+
 #if defined(__x86_64__) || defined(_M_X64)
   #define EDAT_X86_64 1
   #include <immintrin.h>
@@ -298,12 +306,13 @@ static void aes128_prepare_dec_sw(const uint8_t rk[176], uint32_t dw[44])
     for (int i = 0; i < 4; i++) dw[40 + i] = be32(rk + i * 4);
 }
 
-static void aes128_encrypt_words_sw(const uint32_t w[44], const uint8_t in[16], uint8_t out[16])
+/* Round loop and final SubBytes/ShiftRows/AddRoundKey in host-endian words.
+ * The initial AddRoundKey is folded into the caller so block/CMAC/CBC loops
+ * can keep their state and chaining words in registers across blocks. */
+static EDAT_FORCEINLINE void aes128_encrypt_rounds_sw(const uint32_t w[44],
+    uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3,
+    uint32_t* o0, uint32_t* o1, uint32_t* o2, uint32_t* o3)
 {
-    uint32_t s0 = be32(in +  0) ^ w[0];
-    uint32_t s1 = be32(in +  4) ^ w[1];
-    uint32_t s2 = be32(in +  8) ^ w[2];
-    uint32_t s3 = be32(in + 12) ^ w[3];
     for (int r = 1; r <= 9; r++) {
         const uint32_t* k = w + r * 4;
         uint32_t t0 = AES_TE0[(s0 >> 24) & 0xFF] ^ ror32(AES_TE0[(s1 >> 16) & 0xFF], 8) ^
@@ -317,22 +326,20 @@ static void aes128_encrypt_words_sw(const uint32_t w[44], const uint8_t in[16], 
         s0 = t0; s1 = t1; s2 = t2; s3 = t3;
     }
     const uint32_t* kf = w + 40;
-    put_be32(out +  0, (((uint32_t)AES_SBOX[(s0 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(s1 >> 16) & 0xFF] << 16) |
-                        ((uint32_t)AES_SBOX[(s2 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_SBOX[ s3        & 0xFF]) ^ kf[0]);
-    put_be32(out +  4, (((uint32_t)AES_SBOX[(s1 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(s2 >> 16) & 0xFF] << 16) |
-                        ((uint32_t)AES_SBOX[(s3 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_SBOX[ s0        & 0xFF]) ^ kf[1]);
-    put_be32(out +  8, (((uint32_t)AES_SBOX[(s2 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(s3 >> 16) & 0xFF] << 16) |
-                        ((uint32_t)AES_SBOX[(s0 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_SBOX[ s1        & 0xFF]) ^ kf[2]);
-    put_be32(out + 12, (((uint32_t)AES_SBOX[(s3 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(s0 >> 16) & 0xFF] << 16) |
-                        ((uint32_t)AES_SBOX[(s1 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_SBOX[ s2        & 0xFF]) ^ kf[3]);
+    *o0 = (((uint32_t)AES_SBOX[(s0 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(s1 >> 16) & 0xFF] << 16) |
+           ((uint32_t)AES_SBOX[(s2 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_SBOX[ s3        & 0xFF]) ^ kf[0];
+    *o1 = (((uint32_t)AES_SBOX[(s1 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(s2 >> 16) & 0xFF] << 16) |
+           ((uint32_t)AES_SBOX[(s3 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_SBOX[ s0        & 0xFF]) ^ kf[1];
+    *o2 = (((uint32_t)AES_SBOX[(s2 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(s3 >> 16) & 0xFF] << 16) |
+           ((uint32_t)AES_SBOX[(s0 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_SBOX[ s1        & 0xFF]) ^ kf[2];
+    *o3 = (((uint32_t)AES_SBOX[(s3 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(s0 >> 16) & 0xFF] << 16) |
+           ((uint32_t)AES_SBOX[(s1 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_SBOX[ s2        & 0xFF]) ^ kf[3];
 }
 
-static void aes128_decrypt_words_sw(const uint32_t dw[44], const uint8_t in[16], uint8_t out[16])
+static EDAT_FORCEINLINE void aes128_decrypt_rounds_sw(const uint32_t dw[44],
+    uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3,
+    uint32_t* o0, uint32_t* o1, uint32_t* o2, uint32_t* o3)
 {
-    uint32_t s0 = be32(in +  0) ^ dw[0];
-    uint32_t s1 = be32(in +  4) ^ dw[1];
-    uint32_t s2 = be32(in +  8) ^ dw[2];
-    uint32_t s3 = be32(in + 12) ^ dw[3];
     for (int r = 1; r <= 9; r++) {
         const uint32_t* k = dw + r * 4;
         uint32_t t0 = AES_TD0[(s0 >> 24) & 0xFF] ^ ror32(AES_TD0[(s3 >> 16) & 0xFF], 8) ^
@@ -346,14 +353,40 @@ static void aes128_decrypt_words_sw(const uint32_t dw[44], const uint8_t in[16],
         s0 = t0; s1 = t1; s2 = t2; s3 = t3;
     }
     const uint32_t* kf = dw + 40;
-    put_be32(out +  0, (((uint32_t)AES_ISBOX[(s0 >> 24) & 0xFF] << 24) | ((uint32_t)AES_ISBOX[(s3 >> 16) & 0xFF] << 16) |
-                        ((uint32_t)AES_ISBOX[(s2 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_ISBOX[ s1        & 0xFF]) ^ kf[0]);
-    put_be32(out +  4, (((uint32_t)AES_ISBOX[(s1 >> 24) & 0xFF] << 24) | ((uint32_t)AES_ISBOX[(s0 >> 16) & 0xFF] << 16) |
-                        ((uint32_t)AES_ISBOX[(s3 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_ISBOX[ s2        & 0xFF]) ^ kf[1]);
-    put_be32(out +  8, (((uint32_t)AES_ISBOX[(s2 >> 24) & 0xFF] << 24) | ((uint32_t)AES_ISBOX[(s1 >> 16) & 0xFF] << 16) |
-                        ((uint32_t)AES_ISBOX[(s0 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_ISBOX[ s3        & 0xFF]) ^ kf[2]);
-    put_be32(out + 12, (((uint32_t)AES_ISBOX[(s3 >> 24) & 0xFF] << 24) | ((uint32_t)AES_ISBOX[(s2 >> 16) & 0xFF] << 16) |
-                        ((uint32_t)AES_ISBOX[(s1 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_ISBOX[ s0        & 0xFF]) ^ kf[3]);
+    *o0 = (((uint32_t)AES_ISBOX[(s0 >> 24) & 0xFF] << 24) | ((uint32_t)AES_ISBOX[(s3 >> 16) & 0xFF] << 16) |
+           ((uint32_t)AES_ISBOX[(s2 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_ISBOX[ s1        & 0xFF]) ^ kf[0];
+    *o1 = (((uint32_t)AES_ISBOX[(s1 >> 24) & 0xFF] << 24) | ((uint32_t)AES_ISBOX[(s0 >> 16) & 0xFF] << 16) |
+           ((uint32_t)AES_ISBOX[(s3 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_ISBOX[ s2        & 0xFF]) ^ kf[1];
+    *o2 = (((uint32_t)AES_ISBOX[(s2 >> 24) & 0xFF] << 24) | ((uint32_t)AES_ISBOX[(s1 >> 16) & 0xFF] << 16) |
+           ((uint32_t)AES_ISBOX[(s0 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_ISBOX[ s3        & 0xFF]) ^ kf[2];
+    *o3 = (((uint32_t)AES_ISBOX[(s3 >> 24) & 0xFF] << 24) | ((uint32_t)AES_ISBOX[(s2 >> 16) & 0xFF] << 16) |
+           ((uint32_t)AES_ISBOX[(s1 >>  8) & 0xFF] <<  8) |  (uint32_t)AES_ISBOX[ s0        & 0xFF]) ^ kf[3];
+}
+
+static void aes128_encrypt_words_sw(const uint32_t w[44], const uint8_t in[16], uint8_t out[16])
+{
+    uint32_t o0, o1, o2, o3;
+    aes128_encrypt_rounds_sw(w,
+        be32(in +  0) ^ w[0], be32(in +  4) ^ w[1],
+        be32(in +  8) ^ w[2], be32(in + 12) ^ w[3],
+        &o0, &o1, &o2, &o3);
+    put_be32(out +  0, o0);
+    put_be32(out +  4, o1);
+    put_be32(out +  8, o2);
+    put_be32(out + 12, o3);
+}
+
+static void aes128_decrypt_words_sw(const uint32_t dw[44], const uint8_t in[16], uint8_t out[16])
+{
+    uint32_t o0, o1, o2, o3;
+    aes128_decrypt_rounds_sw(dw,
+        be32(in +  0) ^ dw[0], be32(in +  4) ^ dw[1],
+        be32(in +  8) ^ dw[2], be32(in + 12) ^ dw[3],
+        &o0, &o1, &o2, &o3);
+    put_be32(out +  0, o0);
+    put_be32(out +  4, o1);
+    put_be32(out +  8, o2);
+    put_be32(out + 12, o3);
 }
 
 static void aes128_encrypt_block_sw(const uint8_t rk[176], const uint8_t in[16], uint8_t out[16])
@@ -384,13 +417,20 @@ static void aes128_cbc_decrypt_rk_sw(const uint8_t rk[176], const uint8_t iv[16]
 {
     uint32_t dw[44];
     aes128_prepare_dec_sw(rk, dw);
-    uint8_t prev[16], cur[16];
-    memcpy(prev, iv, 16);
+    uint32_t p0 = be32(iv +  0), p1 = be32(iv +  4);
+    uint32_t p2 = be32(iv +  8), p3 = be32(iv + 12);
     for (size_t off = 0; off + 16 <= len; off += 16) {
-        memcpy(cur, in + off, 16);
-        aes128_decrypt_words_sw(dw, cur, out + off);
-        xor16(out + off, out + off, prev);
-        memcpy(prev, cur, 16);
+        const uint32_t c0 = be32(in + off +  0), c1 = be32(in + off +  4);
+        const uint32_t c2 = be32(in + off +  8), c3 = be32(in + off + 12);
+        uint32_t o0, o1, o2, o3;
+        aes128_decrypt_rounds_sw(dw,
+            c0 ^ dw[0], c1 ^ dw[1], c2 ^ dw[2], c3 ^ dw[3],
+            &o0, &o1, &o2, &o3);
+        put_be32(out + off +  0, o0 ^ p0);
+        put_be32(out + off +  4, o1 ^ p1);
+        put_be32(out + off +  8, o2 ^ p2);
+        put_be32(out + off + 12, o3 ^ p3);
+        p0 = c0; p1 = c1; p2 = c2; p3 = c3;
     }
 }
 
@@ -409,7 +449,7 @@ static void aes128_cmac_rk_sw(const uint8_t rk[176], const uint8_t* msg, size_t 
 {
     uint32_t w[44];
     aes128_load_rk_words(rk, w);
-    uint8_t zero[16] = {0}, L[16], K1[16], K2[16], X[16] = {0}, blk[16];
+    uint8_t zero[16] = {0}, L[16], K1[16], K2[16], blk[16];
     aes128_encrypt_words_sw(w, zero, L);
     cmac_shift_left(L, K1);  if (L[0]  & 0x80) K1[15] ^= 0x87;
     cmac_shift_left(K1, K2); if (K1[0] & 0x80) K2[15] ^= 0x87;
@@ -418,21 +458,41 @@ static void aes128_cmac_rk_sw(const uint8_t rk[176], const uint8_t* msg, size_t 
     int complete = (n != 0) && ((len & 15) == 0);
     if (n == 0) n = 1;
 
-    for (size_t i = 0; i < n - 1; i++) {
-        xor16(X, X, msg + i * 16);
-        aes128_encrypt_words_sw(w, X, X);
+    uint32_t x0 = 0, x1 = 0, x2 = 0, x3 = 0;
+    const uint8_t* p = msg;
+    for (size_t i = 0; i + 1 < n; i++, p += 16) {
+        uint32_t o0, o1, o2, o3;
+        aes128_encrypt_rounds_sw(w,
+            (x0 ^ be32(p +  0)) ^ w[0], (x1 ^ be32(p +  4)) ^ w[1],
+            (x2 ^ be32(p +  8)) ^ w[2], (x3 ^ be32(p + 12)) ^ w[3],
+            &o0, &o1, &o2, &o3);
+        x0 = o0; x1 = o1; x2 = o2; x3 = o3;
     }
+    uint32_t b0, b1, b2, b3;
     if (complete) {
-        xor16(blk, msg + (n - 1) * 16, K1);
+        b0 = be32(p +  0) ^ be32(K1 +  0);
+        b1 = be32(p +  4) ^ be32(K1 +  4);
+        b2 = be32(p +  8) ^ be32(K1 +  8);
+        b3 = be32(p + 12) ^ be32(K1 + 12);
     } else {
         size_t rem = len & 15;
         memset(blk, 0, 16);
-        if (rem) memcpy(blk, msg + (n - 1) * 16, rem);
+        if (rem) memcpy(blk, p, rem);
         blk[rem] = 0x80;
-        xor16(blk, blk, K2);
+        b0 = be32(blk +  0) ^ be32(K2 +  0);
+        b1 = be32(blk +  4) ^ be32(K2 +  4);
+        b2 = be32(blk +  8) ^ be32(K2 +  8);
+        b3 = be32(blk + 12) ^ be32(K2 + 12);
     }
-    xor16(X, X, blk);
-    aes128_encrypt_words_sw(w, X, mac);
+    uint32_t o0, o1, o2, o3;
+    aes128_encrypt_rounds_sw(w,
+        (x0 ^ b0) ^ w[0], (x1 ^ b1) ^ w[1],
+        (x2 ^ b2) ^ w[2], (x3 ^ b3) ^ w[3],
+        &o0, &o1, &o2, &o3);
+    put_be32(mac +  0, o0);
+    put_be32(mac +  4, o1);
+    put_be32(mac +  8, o2);
+    put_be32(mac + 12, o3);
 }
 
 /* ---------------------------------------------------------------------------
@@ -659,15 +719,6 @@ static void aes128_decrypt_block(const uint8_t rk[176], const uint8_t in[16], ui
     aes128_decrypt_block_sw(rk, in, out);
 }
 
-static void aes128_cbc_decrypt_rk(const uint8_t rk[176], const uint8_t iv[16],
-                                  const uint8_t* in, uint8_t* out, size_t len)
-{
-#if EDAT_X86_64
-    if (edat_cpu_features() & EDAT_CPU_AESNI) { aes128_cbc_decrypt_rk_hw(rk, iv, in, out, len); return; }
-#endif
-    aes128_cbc_decrypt_rk_sw(rk, iv, in, out, len);
-}
-
 static void aes128_cmac_rk(const uint8_t rk[176], const uint8_t* msg, size_t len, uint8_t mac[16])
 {
 #if EDAT_X86_64
@@ -683,6 +734,52 @@ static void aes128_cmac(const uint8_t key[16], const uint8_t* msg, size_t len, u
     aes128_cmac_rk(rk, msg, len, mac);
 }
 
+/* Dispatch-free entry points for the per-block EDAT loop: the CPU capability
+ * decision is made once per file and the wrapper calls disappear. */
+static EDAT_FORCEINLINE void aes128_expand_fast(int use_aesni, const uint8_t key[16], uint8_t rk[176])
+{
+#if EDAT_X86_64
+    if (use_aesni) { aes128_expand_hw(key, rk); return; }
+#else
+    (void)use_aesni;
+#endif
+    aes128_expand_sw(key, rk);
+}
+
+static EDAT_FORCEINLINE void aes128_encrypt_block_fast(int use_aesni, const uint8_t rk[176],
+                                                       const uint8_t in[16], uint8_t out[16])
+{
+#if EDAT_X86_64
+    if (use_aesni) { aes128_encrypt_block_hw(rk, in, out); return; }
+#else
+    (void)use_aesni;
+#endif
+    aes128_encrypt_block_sw(rk, in, out);
+}
+
+static EDAT_FORCEINLINE void aes128_cmac_rk_fast(int use_aesni, const uint8_t rk[176],
+                                                 const uint8_t* msg, size_t len, uint8_t mac[16])
+{
+#if EDAT_X86_64
+    if (use_aesni) { aes128_cmac_rk_hw(rk, msg, len, mac); return; }
+#else
+    (void)use_aesni;
+#endif
+    aes128_cmac_rk_sw(rk, msg, len, mac);
+}
+
+static EDAT_FORCEINLINE void aes128_cbc_decrypt_rk_fast(int use_aesni, const uint8_t rk[176],
+                                                        const uint8_t iv[16], const uint8_t* in,
+                                                        uint8_t* out, size_t len)
+{
+#if EDAT_X86_64
+    if (use_aesni) { aes128_cbc_decrypt_rk_hw(rk, iv, in, out, len); return; }
+#else
+    (void)use_aesni;
+#endif
+    aes128_cbc_decrypt_rk_sw(rk, iv, in, out, len);
+}
+
 /* ---------------------------------------------------------------------------
  * SHA-1 / HMAC-SHA1 (runtime-dispatched SHA-NI + fast unrolled portable)
  * -----------------------------------------------------------------------*/
@@ -692,6 +789,26 @@ typedef struct { uint32_t h[5]; uint64_t len; uint8_t buf[64]; size_t n; } sha1_
 #define SHA1_R(w, s) ((w)[(s) & 15] = rol32((w)[((s) + 13) & 15] ^ (w)[((s) + 8) & 15] ^ \
                                             (w)[((s) +  2) & 15] ^ (w)[(s) & 15], 1))
 
+/* Fully unrolled 5-round groups keep the 16-word schedule in constant-index
+ * slots and rotate the a..e argument mapping instead of copying 5 words each
+ * round. Groups align with the SHA-1 phase boundaries (20/40/60). */
+#define SHA1_F1(b, c, d) (((b) & (c)) | (~(b) & (d)))
+#define SHA1_F2(b, c, d) ((b) ^ (c) ^ (d))
+#define SHA1_F3(b, c, d) (((b) & (c)) | ((b) & (d)) | ((c) & (d)))
+#define SHA1_F4(b, c, d) ((b) ^ (c) ^ (d))
+#define SHA1_WORD(w, i) ((((i) < 16) ? (w)[(i) & 15] : SHA1_R(w, (i))))
+#define SHA1_STEP(a, b, c, d, e, F, k, wv) do { \
+        (e) += rol32((a), 5) + F((b), (c), (d)) + (k) + (wv); \
+        (b) = rol32((b), 30); \
+    } while (0)
+#define SHA1_FIVE(a, b, c, d, e, F, k, i) do { \
+        SHA1_STEP(a, b, c, d, e, F, k, SHA1_WORD(w, (i) + 0)); \
+        SHA1_STEP(e, a, b, c, d, F, k, SHA1_WORD(w, (i) + 1)); \
+        SHA1_STEP(d, e, a, b, c, F, k, SHA1_WORD(w, (i) + 2)); \
+        SHA1_STEP(c, d, e, a, b, F, k, SHA1_WORD(w, (i) + 3)); \
+        SHA1_STEP(b, c, d, e, a, F, k, SHA1_WORD(w, (i) + 4)); \
+    } while (0)
+
 static void sha1_blocks_sw(uint32_t h[5], const uint8_t* p, size_t nblocks)
 {
     while (nblocks--) {
@@ -700,29 +817,33 @@ static void sha1_blocks_sw(uint32_t h[5], const uint8_t* p, size_t nblocks)
         p += 64;
 
         uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
-        for (int i = 0; i < 16; i++) {
-            uint32_t t = rol32(a, 5) + ((b & c) | (~b & d)) + e + 0x5A827999u + w[i];
-            e = d; d = c; c = rol32(b, 30); b = a; a = t;
-        }
-        for (int i = 16; i < 20; i++) {
-            uint32_t t = rol32(a, 5) + ((b & c) | (~b & d)) + e + 0x5A827999u + SHA1_R(w, i);
-            e = d; d = c; c = rol32(b, 30); b = a; a = t;
-        }
-        for (int i = 20; i < 40; i++) {
-            uint32_t t = rol32(a, 5) + (b ^ c ^ d) + e + 0x6ED9EBA1u + SHA1_R(w, i);
-            e = d; d = c; c = rol32(b, 30); b = a; a = t;
-        }
-        for (int i = 40; i < 60; i++) {
-            uint32_t t = rol32(a, 5) + ((b & c) | (b & d) | (c & d)) + e + 0x8F1BBCDCu + SHA1_R(w, i);
-            e = d; d = c; c = rol32(b, 30); b = a; a = t;
-        }
-        for (int i = 60; i < 80; i++) {
-            uint32_t t = rol32(a, 5) + (b ^ c ^ d) + e + 0xCA62C1D6u + SHA1_R(w, i);
-            e = d; d = c; c = rol32(b, 30); b = a; a = t;
-        }
+        SHA1_FIVE(a, b, c, d, e, SHA1_F1, 0x5A827999u,  0);
+        SHA1_FIVE(a, b, c, d, e, SHA1_F1, 0x5A827999u,  5);
+        SHA1_FIVE(a, b, c, d, e, SHA1_F1, 0x5A827999u, 10);
+        SHA1_FIVE(a, b, c, d, e, SHA1_F1, 0x5A827999u, 15);
+        SHA1_FIVE(a, b, c, d, e, SHA1_F2, 0x6ED9EBA1u, 20);
+        SHA1_FIVE(a, b, c, d, e, SHA1_F2, 0x6ED9EBA1u, 25);
+        SHA1_FIVE(a, b, c, d, e, SHA1_F2, 0x6ED9EBA1u, 30);
+        SHA1_FIVE(a, b, c, d, e, SHA1_F2, 0x6ED9EBA1u, 35);
+        SHA1_FIVE(a, b, c, d, e, SHA1_F3, 0x8F1BBCDCu, 40);
+        SHA1_FIVE(a, b, c, d, e, SHA1_F3, 0x8F1BBCDCu, 45);
+        SHA1_FIVE(a, b, c, d, e, SHA1_F3, 0x8F1BBCDCu, 50);
+        SHA1_FIVE(a, b, c, d, e, SHA1_F3, 0x8F1BBCDCu, 55);
+        SHA1_FIVE(a, b, c, d, e, SHA1_F4, 0xCA62C1D6u, 60);
+        SHA1_FIVE(a, b, c, d, e, SHA1_F4, 0xCA62C1D6u, 65);
+        SHA1_FIVE(a, b, c, d, e, SHA1_F4, 0xCA62C1D6u, 70);
+        SHA1_FIVE(a, b, c, d, e, SHA1_F4, 0xCA62C1D6u, 75);
         h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
     }
 }
+
+#undef SHA1_FIVE
+#undef SHA1_STEP
+#undef SHA1_WORD
+#undef SHA1_F4
+#undef SHA1_F3
+#undef SHA1_F2
+#undef SHA1_F1
 
 #if EDAT_X86_64
 
@@ -1251,10 +1372,12 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
 #if EDAT_X86_64
     const int use_aesni = (cpu_caps & EDAT_CPU_AESNI) != 0;
     const int use_shani = (cpu_caps & EDAT_CPU_SHANI) != 0;
+#else
+    const int use_aesni = 0;
 #endif
 
     uint8_t rk_file[176];
-    aes128_expand(key, rk_file);
+    aes128_expand_fast(use_aesni, key, rk_file);
 
     /* Expand the constant ERK wrapper key once outside the block loop. */
     uint8_t rk_erk[176];
@@ -1263,7 +1386,7 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
 #endif
     uint32_t dw_erk_sw[44];
     if (enc_key) {
-        aes128_expand(erk, rk_erk);
+        aes128_expand_fast(use_aesni, erk, rk_erk);
 #if EDAT_X86_64
         if (use_aesni) aes128_prepare_dec_hw(rk_erk, drk_erk_hw);
         else
@@ -1333,9 +1456,9 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
 
         /* Derive block key and hash seed. */
         put_be32(bk + 12, b);
-        uint8_t kres[16], hseed[16], ckey[16], hkey[20] = {0};
-        aes128_encrypt_block(rk_file, bk, kres);
-        if (flag_0x10) aes128_encrypt_block(rk_file, kres, hseed);
+        uint8_t kres[16], hseed[16], ckey[16], hkey[20];
+        aes128_encrypt_block_fast(use_aesni, rk_file, bk, kres);
+        if (flag_0x10) aes128_encrypt_block_fast(use_aesni, rk_file, kres, hseed);
         else           memcpy(hseed, kres, 16);
 
         if (enc_key) {
@@ -1353,6 +1476,7 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
             memcpy(ckey, kres, 16);
             memcpy(hkey, hseed, 16);
         }
+        if (hmac_key_len > 16u) memset(hkey + 16, 0, 4);
 
         uint8_t mac[20];
         uint8_t rk_c[176];
@@ -1361,11 +1485,12 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
         if (hash_alg == 2) {
             if (!flag_0x10) {
                 /* ckey == hkey: expand once and reuse for both CMAC and CBC. */
-                aes128_expand(ckey, rk_c);
+                aes128_expand_fast(use_aesni, ckey, rk_c);
                 have_rk_c = 1;
-                aes128_cmac_rk(rk_c, enc, (size_t)padded, mac);
+                aes128_cmac_rk_fast(use_aesni, rk_c, enc, (size_t)padded, mac);
             } else {
-                aes128_cmac(hkey, enc, (size_t)padded, mac);
+                aes128_expand_fast(use_aesni, hkey, rk_c);
+                aes128_cmac_rk_fast(use_aesni, rk_c, enc, (size_t)padded, mac);
             }
         } else {
 #if EDAT_X86_64
@@ -1380,8 +1505,8 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
             rc = -11; break;
         }
 
-        if (!have_rk_c) aes128_expand(ckey, rk_c);
-        aes128_cbc_decrypt_rk(rk_c, cbc_iv, enc, dec, (size_t)padded);
+        if (!have_rk_c) aes128_expand_fast(use_aesni, ckey, rk_c);
+        aes128_cbc_decrypt_rk_fast(use_aesni, rk_c, cbc_iv, enc, dec, (size_t)padded);
         if (fwrite(dec, 1, (size_t)len, out) != len) { rc = -12; break; }
         written += len;
     }

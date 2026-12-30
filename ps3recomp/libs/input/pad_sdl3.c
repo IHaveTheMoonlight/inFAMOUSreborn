@@ -9,7 +9,7 @@
  * All SDL calls happen on cellPad's host poll thread (pad_sdl3_update); the guest side only reads a snapshot and
  * leaves rumble requests, which that thread applies. */
 /* v243K (from PR #25). Built only when ps3recomp/CMakeLists.txt finds ../sdl3, which adds the SDL3 headers and defines PS3RECOMP_SDL3. The port's
- * CMakeLists globs libs/input/*.c, so after an update that restores the upstream CMakeLists (hook gone) this file
+ * CMakeLists globs libs/input C sources, so after an update that restores the upstream CMakeLists (hook gone) this file
  * is still compiled: it then compiles to nothing and the game builds without PlayStation / Steam controllers. */
 #ifdef PS3RECOMP_SDL3
 #ifndef WIN32_LEAN_AND_MEAN
@@ -43,12 +43,22 @@ SDLFN(SDL_DECL)
 static __typeof__(SDL_GetGamepadVendor)* p_SDL_GetGamepadVendor;
 static __typeof__(SDL_GetGamepadProduct)* p_SDL_GetGamepadProduct;
 
+#if defined(_MSC_VER)
+#define PAD_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define PAD_NOINLINE __attribute__((noinline))
+#else
+#define PAD_NOINLINE
+#endif
+
 #define MAXPADS 4
 
 typedef struct {
     SDL_Gamepad* gp;
     SDL_JoystickID id;
     uint16_t rumble_sent;        /* small << 8 | large last sent */
+    uint16_t vendor_id;          /* constant for the lifetime of the open pad */
+    uint16_t product_id;
     unsigned long long rumble_at;
     uint32_t led_sent;
 } OpenPad;
@@ -62,6 +72,8 @@ static int s_nsnap = 0;
 static volatile LONG s_rumble_req[MAXPADS];   /* small << 8 | large */
 static float s_deadzone = 0.10f;
 static int s_touchpad = 1, s_rumble = 1, s_steam = 1;
+static int s_logged_input = 0;
+static unsigned long long s_next_scan = 0;
 
 int pad_rumble_enabled(void)
 {
@@ -162,6 +174,11 @@ static uint8_t axis8(float v)
 /* radial deadzone, rescaled so the stick still reaches full deflection */
 static void stick(Sint16 x, Sint16 y, uint8_t* ox, uint8_t* oy)
 {
+    if (x == 0 && y == 0) {          /* centred sticks are the steady-state common case */
+        *ox = 128;
+        *oy = 128;
+        return;
+    }
     float fx = x / 32767.0f, fy = y / 32767.0f;
     const float m = sqrtf(fx * fx + fy * fy);
     if (m <= s_deadzone) fx = fy = 0.0f;
@@ -174,10 +191,20 @@ static void stick(Sint16 x, Sint16 y, uint8_t* ox, uint8_t* oy)
     *oy = axis8(fy);   /* SDL: down is positive, as on the PS3 */
 }
 
-static void read_pad(SDL_Gamepad* g, PadSdlPad* o)
+static PAD_NOINLINE void log_live_input(SDL_Gamepad* g, uint16_t b, const PadSdlPad* o)
 {
+    const char* nm = p_SDL_GetGamepadName(g);
+    printf("[cellPad] SDL3: live input active on %s (btn=0x%04X L=(%u,%u) R=(%u,%u))\n",
+           nm ? nm : "gamepad", (unsigned)b, o->lx, o->ly, o->rx, o->ry);
+    fflush(stdout);
+}
+
+static void read_pad(SDL_Gamepad* g, const OpenPad* op, PadSdlPad* o)
+{
+    __typeof__(SDL_GetGamepadButton)* const get_btn = p_SDL_GetGamepadButton;
+    __typeof__(SDL_GetGamepadAxis)* const get_axis = p_SDL_GetGamepadAxis;
     uint16_t b = 0;
-#define B(sdl, ps3) if (p_SDL_GetGamepadButton(g, sdl)) b |= ps3;
+#define B(sdl, ps3) if (get_btn(g, sdl)) b |= ps3;
     B(SDL_GAMEPAD_BUTTON_SOUTH, CELL_PAD_CTRL_CROSS)  B(SDL_GAMEPAD_BUTTON_EAST, CELL_PAD_CTRL_CIRCLE)
     B(SDL_GAMEPAD_BUTTON_WEST, CELL_PAD_CTRL_SQUARE)  B(SDL_GAMEPAD_BUTTON_NORTH, CELL_PAD_CTRL_TRIANGLE)
     B(SDL_GAMEPAD_BUTTON_BACK, CELL_PAD_CTRL_SELECT)  B(SDL_GAMEPAD_BUTTON_START, CELL_PAD_CTRL_START)
@@ -188,36 +215,43 @@ static void read_pad(SDL_Gamepad* g, PadSdlPad* o)
     /* back paddles / grips (DualSense Edge, Steam Controller): the stick clicks, which are awkward there */
     B(SDL_GAMEPAD_BUTTON_LEFT_PADDLE1, CELL_PAD_CTRL_L3) B(SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1, CELL_PAD_CTRL_R3)
 #undef B
-    const int tp = s_touchpad && p_SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_TOUCHPAD);
+    const int tp = s_touchpad && get_btn(g, SDL_GAMEPAD_BUTTON_TOUCHPAD);
     if (tp) b |= CELL_PAD_CTRL_SELECT;
     o->touchpad_pressed = (uint8_t)(tp ? 1 : 0);
-    o->vendor_id = p_SDL_GetGamepadVendor ? (uint16_t)p_SDL_GetGamepadVendor(g) : 0;
-    o->product_id = p_SDL_GetGamepadProduct ? (uint16_t)p_SDL_GetGamepadProduct(g) : 0;
-    const Sint16 lt = p_SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER), rt = p_SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+    o->vendor_id = op->vendor_id;
+    o->product_id = op->product_id;
+    const Sint16 lt = get_axis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER), rt = get_axis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
     o->l2 = (uint8_t)(lt <= 0 ? 0 : (lt * 255 + 16383) / 32767);
     o->r2 = (uint8_t)(rt <= 0 ? 0 : (rt * 255 + 16383) / 32767);
     if (o->l2 > 30) b |= CELL_PAD_CTRL_L2;   /* the XInput path's trigger threshold */
     if (o->r2 > 30) b |= CELL_PAD_CTRL_R2;
-    stick(p_SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTX), p_SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTY), &o->lx, &o->ly);
-    stick(p_SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTX), p_SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTY), &o->rx, &o->ry);
+    stick(get_axis(g, SDL_GAMEPAD_AXIS_LEFTX), get_axis(g, SDL_GAMEPAD_AXIS_LEFTY), &o->lx, &o->ly);
+    stick(get_axis(g, SDL_GAMEPAD_AXIS_RIGHTX), get_axis(g, SDL_GAMEPAD_AXIS_RIGHTY), &o->rx, &o->ry);
     o->buttons = b;
     o->connected = 1;
-    {
-        static int s_logged_input = 0;
-        if (!s_logged_input && (b || o->lx < 80 || o->lx > 176 || o->ly < 80 || o->ly > 176)) {
-            s_logged_input = 1;
-            const char* nm = p_SDL_GetGamepadName(g);
-            printf("[cellPad] SDL3: live input active on %s (btn=0x%04X L=(%u,%u) R=(%u,%u))\n",
-                   nm ? nm : "gamepad", (unsigned)b, o->lx, o->ly, o->rx, o->ry);
-            fflush(stdout);
-        }
+    if (!s_logged_input && (b || o->lx < 80 || o->lx > 176 || o->ly < 80 || o->ly > 176)) {
+        s_logged_input = 1;
+        log_live_input(g, b, o);
     }
+}
+
+static PAD_NOINLINE void log_disconnected(const char* name)
+{
+    printf("[cellPad] SDL3: %s disconnected\n", name ? name : "gamepad");
+    fflush(stdout);
+}
+
+static PAD_NOINLINE void log_connected(const char* name, SDL_GamepadType type, SDL_JoystickConnectionState c)
+{
+    printf("[cellPad] SDL3: %s (%s, %s) connected\n", name ? name : "gamepad", type_name(type),
+           c == SDL_JOYSTICK_CONNECTION_WIRELESS ? "wireless" : c == SDL_JOYSTICK_CONNECTION_WIRED ? "USB" : "connection unknown");
+    fflush(stdout);
 }
 
 static void close_pad(int i)
 {
     const char* n = p_SDL_GetGamepadName(s_open[i].gp);
-    printf("[cellPad] SDL3: %s disconnected\n", n ? n : "gamepad"); fflush(stdout);
+    log_disconnected(n);
     p_SDL_CloseGamepad(s_open[i].gp);
     memmove(&s_open[i], &s_open[i + 1], sizeof(OpenPad) * (size_t)(s_nopen - i - 1));
     s_nopen--;
@@ -231,29 +265,28 @@ static void rescan(void)
     SDL_JoystickID* ids = p_SDL_GetGamepads(&n);
     if (!ids) return;
     for (int k = 0; k < n && s_nopen < MAXPADS; k++) {
+        const SDL_JoystickID id = ids[k];
         int open = 0;
-        for (int i = 0; i < s_nopen; i++) if (s_open[i].id == ids[k]) open = 1;
+        for (int i = 0; i < s_nopen; i++) if (s_open[i].id == id) open = 1;
         if (open) continue;
-        const SDL_GamepadType t = p_SDL_GetGamepadTypeForID(ids[k]);
+        const SDL_GamepadType t = p_SDL_GetGamepadTypeForID(id);
         if (t == SDL_GAMEPAD_TYPE_XBOX360 || t == SDL_GAMEPAD_TYPE_XBOXONE) continue;   /* XInput has those */
-        SDL_Gamepad* g = p_SDL_OpenGamepad(ids[k]);
+        SDL_Gamepad* g = p_SDL_OpenGamepad(id);
         if (!g) continue;
         OpenPad* o = &s_open[s_nopen++];
         memset(o, 0, sizeof *o);
-        o->gp = g; o->id = ids[k];
+        o->gp = g; o->id = id;
+        o->vendor_id = p_SDL_GetGamepadVendor ? (uint16_t)p_SDL_GetGamepadVendor(g) : 0;
+        o->product_id = p_SDL_GetGamepadProduct ? (uint16_t)p_SDL_GetGamepadProduct(g) : 0;
         p_SDL_SetGamepadPlayerIndex(g, s_nopen - 1);
         const SDL_JoystickConnectionState c = p_SDL_GetGamepadConnectionState(g);
-        const char* name = p_SDL_GetGamepadName(g);
-        printf("[cellPad] SDL3: %s (%s, %s) connected\n", name ? name : "gamepad", type_name(p_SDL_GetGamepadType(g)),
-               c == SDL_JOYSTICK_CONNECTION_WIRELESS ? "wireless" : c == SDL_JOYSTICK_CONNECTION_WIRED ? "USB" : "connection unknown");
-        fflush(stdout);
+        log_connected(p_SDL_GetGamepadName(g), p_SDL_GetGamepadType(g), c);
     }
     p_SDL_free(ids);
 }
 
 void pad_sdl3_update(void)
 {
-    static unsigned long long next_scan = 0;
     if (s_state == 0) {
         InitializeCriticalSection(&s_lock);
         s_state = start() ? 1 : -1;
@@ -261,17 +294,29 @@ void pad_sdl3_update(void)
     if (s_state < 0) return;
     p_SDL_UpdateGamepads();
     const unsigned long long now = GetTickCount64();
-    for (int i = s_nopen - 1; i >= 0; i--) if (!p_SDL_GamepadConnected(s_open[i].gp)) close_pad(i);
-    if (now >= next_scan) { next_scan = now + 500; rescan(); }
+    __typeof__(SDL_GamepadConnected)* const connected = p_SDL_GamepadConnected;
+    for (int i = s_nopen - 1; i >= 0; i--) if (!connected(s_open[i].gp)) close_pad(i);
+    if (now >= s_next_scan) {
+        s_next_scan = now + 500;
+        if (s_nopen < MAXPADS) rescan();
+    }
+
+    if (s_nopen == 0) {
+        EnterCriticalSection(&s_lock);
+        s_nsnap = 0;
+        LeaveCriticalSection(&s_lock);
+        return;
+    }
 
     PadSdlPad snap[MAXPADS];
     memset(snap, 0, sizeof snap);
     const uint32_t led = g_pad_lightbar_rgb;
+    const int rumble_on = s_rumble;
     for (int i = 0; i < s_nopen; i++) {
         OpenPad* o = &s_open[i];
-        read_pad(o->gp, &snap[i]);
+        read_pad(o->gp, o, &snap[i]);
         /* PS3 motors hold their setting until the next SetActDirect; SDL rumble runs for a duration -> refresh it */
-        const uint16_t r = s_rumble ? (uint16_t)s_rumble_req[i] : 0;
+        const uint16_t r = rumble_on ? (uint16_t)s_rumble_req[i] : 0;
         if (r != o->rumble_sent || (r && now >= o->rumble_at)) {
             p_SDL_RumbleGamepad(o->gp, (Uint16)((r & 0xFF) * 257), (Uint16)((r >> 8) * 257), r ? 600 : 0);
             o->rumble_sent = r; o->rumble_at = now + 400;
@@ -282,7 +327,7 @@ void pad_sdl3_update(void)
         }
     }
     EnterCriticalSection(&s_lock);
-    memcpy(s_snap, snap, sizeof snap);
+    memcpy(s_snap, snap, sizeof(PadSdlPad) * (size_t)s_nopen);
     s_nsnap = s_nopen;
     LeaveCriticalSection(&s_lock);
 }

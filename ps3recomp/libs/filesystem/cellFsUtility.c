@@ -99,7 +99,7 @@ s32 cellFsUtilCopyFile(const char* srcPath, const char* dstPath)
     FILE* dst = fopen(dstPath, "wb");
     if (!dst) { fclose(src); return (s32)CELL_FS_UTIL_ERROR_IO; }
 
-    char buf[8192];
+    char buf[65536];
     size_t n;
     while ((n = fread(buf, 1, sizeof(buf), src)) > 0) {
         if (fwrite(buf, 1, n, dst) != n) {

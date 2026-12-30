@@ -34,6 +34,7 @@ typedef struct {
     u32  mkey;          /* Current modifier flags */
     u32  led;           /* Current LED flags */
     u8   key_state[KB_MAX_TRACKED_KEYS]; /* 1 = pressed */
+    s32  key_count;     /* Number of set entries in key_state (idle fast path) */
     /* Ring buffer for key events (PACKET mode) */
     u16  event_buf[CELL_KB_MAX_KEYCODES];
     s32  event_count;
@@ -42,6 +43,34 @@ typedef struct {
 static int         s_kb_initialized = 0;
 static u32         s_kb_max_connect = 0;
 static KbPortState s_kb_ports[CELL_KB_MAX_KEYBOARDS];
+
+#if defined(_MSC_VER)
+#define KB_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define KB_NOINLINE __attribute__((noinline))
+#else
+#define KB_NOINLINE
+#endif
+
+static KB_NOINLINE void log_kb_init(u32 max_connect)
+{
+    printf("[cellKb] Init(max_connect=%u)\n", max_connect);
+}
+
+static KB_NOINLINE void log_kb_end(void)
+{
+    printf("[cellKb] End()\n");
+}
+
+static KB_NOINLINE void log_kb_rmode(u32 port_no, u32 rmode)
+{
+    printf("[cellKb] SetReadMode(port=%u, rmode=%u)\n", port_no, rmode);
+}
+
+static KB_NOINLINE void log_kb_codetype(u32 port_no, u32 codetype)
+{
+    printf("[cellKb] SetCodeType(port=%u, codetype=%u)\n", port_no, codetype);
+}
 
 /* ---------------------------------------------------------------------------
  * Host key event injection
@@ -56,8 +85,14 @@ void cellKb_keyEvent(u32 port, u16 keycode, int pressed)
     if (!kb->connected)
         kb->connected = 1;
 
-    if (keycode < KB_MAX_TRACKED_KEYS)
-        kb->key_state[keycode] = pressed ? 1 : 0;
+    if (keycode < KB_MAX_TRACKED_KEYS) {
+        const u8 new_state = pressed ? 1 : 0;
+        const u8 old_state = kb->key_state[keycode];
+        if (old_state != new_state) {
+            kb->key_state[keycode] = new_state;
+            kb->key_count += new_state ? 1 : -1;
+        }
+    }
 
     /* Update modifier flags */
     u32 mflag = 0;
@@ -122,7 +157,7 @@ static u16 kb_raw_to_ascii(u16 raw, u32 mkey)
 
 s32 cellKbInit(u32 max_connect)
 {
-    printf("[cellKb] Init(max_connect=%u)\n", max_connect);
+    log_kb_init(max_connect);
 
     if (s_kb_initialized)
         return CELL_KB_ERROR_ALREADY_INITIALIZED;
@@ -144,7 +179,7 @@ s32 cellKbInit(u32 max_connect)
 
 s32 cellKbEnd(void)
 {
-    printf("[cellKb] End()\n");
+    log_kb_end();
 
     if (!s_kb_initialized)
         return CELL_KB_ERROR_UNINITIALIZED;
@@ -177,30 +212,40 @@ s32 cellKbGetData(u32 port_no, CellKbData* data)
     vm_write32(ea + 0x00, kb->led);
     vm_write32(ea + 0x04, kb->mkey);
 
+    const int ascii = (kb->codetype == CELL_KB_CODETYPE_ASCII);
+    const u32 mkey = kb->mkey;
+
     if (kb->rmode == CELL_KB_RMODE_PACKET) {
         /* Return buffered key events */
-        vm_write32(ea + 0x08, (u32)kb->event_count);
-        for (s32 i = 0; i < kb->event_count && i < CELL_KB_MAX_KEYCODES; i++) {
-            u16 code = kb->event_buf[i];
-            if (kb->codetype == CELL_KB_CODETYPE_ASCII)
-                code = kb_raw_to_ascii(code, kb->mkey);
-            vm_write16(ea + 0x0C + (u32)i * 2, code);
+        const s32 n = kb->event_count;
+        vm_write32(ea + 0x08, (u32)n);
+        if (n > 0) {
+            const u32 key_base = ea + 0x0C;
+            for (s32 i = 0; i < n && i < CELL_KB_MAX_KEYCODES; i++) {
+                u16 code = kb->event_buf[i];
+                if (ascii) code = kb_raw_to_ascii(code, mkey);
+                vm_write16(key_base + (u32)i * 2, code);
+            }
+            /* Clear event buffer after reading */
+            kb->event_count = 0;
         }
-        /* Clear event buffer after reading */
-        kb->event_count = 0;
     } else {
         /* INPUTCHAR mode: report currently held keys */
-        s32 count = 0;
-        for (int i = 0; i < KB_MAX_TRACKED_KEYS && count < CELL_KB_MAX_KEYCODES; i++) {
-            if (kb->key_state[i]) {
-                u16 code = (u16)i;
-                if (kb->codetype == CELL_KB_CODETYPE_ASCII)
-                    code = kb_raw_to_ascii(code, kb->mkey);
-                vm_write16(ea + 0x0C + (u32)count * 2, code);
-                count++;
+        if (kb->key_count == 0) {
+            vm_write32(ea + 0x08, 0);
+        } else {
+            const u32 key_base = ea + 0x0C;
+            s32 count = 0;
+            for (int i = 0; i < KB_MAX_TRACKED_KEYS && count < CELL_KB_MAX_KEYCODES; i++) {
+                if (kb->key_state[i]) {
+                    u16 code = (u16)i;
+                    if (ascii) code = kb_raw_to_ascii(code, mkey);
+                    vm_write16(key_base + (u32)count * 2, code);
+                    count++;
+                }
             }
+            vm_write32(ea + 0x08, (u32)count);
         }
-        vm_write32(ea + 0x08, (u32)count);
     }
 
     return CELL_OK;
@@ -235,7 +280,7 @@ s32 cellKbGetInfo(CellKbInfo* info)
 
 s32 cellKbSetReadMode(u32 port_no, u32 rmode)
 {
-    printf("[cellKb] SetReadMode(port=%u, rmode=%u)\n", port_no, rmode);
+    log_kb_rmode(port_no, rmode);
 
     if (!s_kb_initialized)
         return CELL_KB_ERROR_UNINITIALIZED;
@@ -252,7 +297,7 @@ s32 cellKbSetReadMode(u32 port_no, u32 rmode)
 
 s32 cellKbSetCodeType(u32 port_no, u32 codetype)
 {
-    printf("[cellKb] SetCodeType(port=%u, codetype=%u)\n", port_no, codetype);
+    log_kb_codetype(port_no, codetype);
 
     if (!s_kb_initialized)
         return CELL_KB_ERROR_UNINITIALIZED;
@@ -276,6 +321,7 @@ s32 cellKbClearBuf(u32 port_no)
         return CELL_KB_ERROR_INVALID_PARAMETER;
 
     memset(s_kb_ports[port_no].key_state, 0, sizeof(s_kb_ports[port_no].key_state));
+    s_kb_ports[port_no].key_count = 0;
     s_kb_ports[port_no].event_count = 0;
     return CELL_OK;
 }

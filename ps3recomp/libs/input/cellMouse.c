@@ -42,6 +42,36 @@ static int            s_mouse_initialized = 0;
 static u32            s_mouse_max_connect = 0;
 static MousePortState s_mouse_ports[CELL_MOUSE_MAX_MICE];
 
+#if defined(_MSC_VER)
+#define MOUSE_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define MOUSE_NOINLINE __attribute__((noinline))
+#else
+#define MOUSE_NOINLINE
+#endif
+
+static MOUSE_NOINLINE void log_mouse_init(u32 max_connect)
+{
+    printf("[cellMouse] Init(max_connect=%u)\n", max_connect);
+}
+
+static MOUSE_NOINLINE void log_mouse_end(void)
+{
+    printf("[cellMouse] End()\n");
+}
+
+static MOUSE_NOINLINE void log_mouse_tablet(u32 port_no, u32 mode)
+{
+    printf("[cellMouse] SetTabletMode(port=%u, mode=%u)\n", port_no, mode);
+}
+
+static inline s32 mouse_clamp_s8(s32 v)
+{
+    if (v > 127) return 127;
+    if (v < -128) return -128;
+    return v;
+}
+
 /* ---------------------------------------------------------------------------
  * Host event injection
  * -----------------------------------------------------------------------*/
@@ -94,19 +124,12 @@ static void mouse_push_ring(MousePortState* ms)
     d.buttons = ms->buttons;
 
     /* Clamp accumulated deltas to s8 range */
-    s32 dx = ms->acc_dx;
-    s32 dy = ms->acc_dy;
-    s32 wh = ms->acc_wheel;
-    if (dx > 127) dx = 127; if (dx < -128) dx = -128;
-    if (dy > 127) dy = 127; if (dy < -128) dy = -128;
-    if (wh > 127) wh = 127; if (wh < -128) wh = -128;
-
-    d.x_axis = (s8)dx;
-    d.y_axis = (s8)dy;
-    d.wheel  = (s8)wh;
+    d.x_axis = (s8)mouse_clamp_s8(ms->acc_dx);
+    d.y_axis = (s8)mouse_clamp_s8(ms->acc_dy);
+    d.wheel  = (s8)mouse_clamp_s8(ms->acc_wheel);
     d.tilt   = 0;
 
-    u32 idx = ms->ring_write % CELL_MOUSE_MAX_DATA_LIST_NUM;
+    u32 idx = ms->ring_write & (CELL_MOUSE_MAX_DATA_LIST_NUM - 1);
     ms->ring[idx] = d;
     ms->ring_write++;
     if (ms->ring_count < CELL_MOUSE_MAX_DATA_LIST_NUM)
@@ -119,7 +142,7 @@ static void mouse_push_ring(MousePortState* ms)
 
 s32 cellMouseInit(u32 max_connect)
 {
-    printf("[cellMouse] Init(max_connect=%u)\n", max_connect);
+    log_mouse_init(max_connect);
 
     if (s_mouse_initialized)
         return CELL_MOUSE_ERROR_ALREADY_INITIALIZED;
@@ -143,7 +166,7 @@ s32 cellMouseInit(u32 max_connect)
 
 s32 cellMouseEnd(void)
 {
-    printf("[cellMouse] End()\n");
+    log_mouse_end();
 
     if (!s_mouse_initialized)
         return CELL_MOUSE_ERROR_UNINITIALIZED;
@@ -159,14 +182,9 @@ s32 cellMouseEnd(void)
 static void mouse_write_data(unsigned long long ea, u8 update, u8 buttons,
                              s8 x, s8 y, s8 wheel)
 {
-    vm_write8(ea + 0, update);
-    vm_write8(ea + 1, buttons);
-    vm_write8(ea + 2, (u8)x);
-    vm_write8(ea + 3, (u8)y);
-    vm_write8(ea + 4, (u8)wheel);
-    vm_write8(ea + 5, 0);           /* tilt */
-    vm_write8(ea + 6, 0);
-    vm_write8(ea + 7, 0);
+    /* Pack the 8 big-endian bytes into two word stores (tilt and pad stay zero). */
+    vm_write32(ea, ((u32)update << 24) | ((u32)buttons << 16) | ((u32)(u8)x << 8) | (u32)(u8)y);
+    vm_write32(ea + 4, (u32)(u8)wheel << 24);
 }
 
 s32 cellMouseGetData(u32 port_no, CellMouseData* data)
@@ -186,16 +204,18 @@ s32 cellMouseGetData(u32 port_no, CellMouseData* data)
         return CELL_MOUSE_ERROR_NO_DEVICE;
     }
 
-    /* Clamp accumulated deltas to s8 range */
-    s32 dx = ms->acc_dx;
-    s32 dy = ms->acc_dy;
-    s32 wh = ms->acc_wheel;
-    if (dx > 127) dx = 127; if (dx < -128) dx = -128;
-    if (dy > 127) dy = 127; if (dy < -128) dy = -128;
-    if (wh > 127) wh = 127; if (wh < -128) wh = -128;
+    if (!ms->updated) {
+        /* Idle poll: no accumulated motion, only the retained button state. */
+        mouse_write_data(ea, 0, ms->buttons, 0, 0, 0);
+        return CELL_OK;
+    }
 
-    mouse_write_data(ea, ms->updated ? 1 : 0, ms->buttons,
-                     (s8)dx, (s8)dy, (s8)wh);
+    /* Clamp accumulated deltas to s8 range */
+    const s8 dx = (s8)mouse_clamp_s8(ms->acc_dx);
+    const s8 dy = (s8)mouse_clamp_s8(ms->acc_dy);
+    const s8 wh = (s8)mouse_clamp_s8(ms->acc_wheel);
+
+    mouse_write_data(ea, 1, ms->buttons, dx, dy, wh);
 
     /* Reset accumulated state */
     ms->acc_dx = 0;
@@ -234,12 +254,17 @@ s32 cellMouseGetDataList(u32 port_no, CellMouseDataList* data)
     }
 
     vm_write32(ea + 0x00, ms->ring_count);
+    if (ms->ring_count == 0) {
+        ms->ring_write = 0;
+        return CELL_OK;   /* idle poll: empty queue already written */
+    }
+
     u32 start = 0;
     if (ms->ring_write > CELL_MOUSE_MAX_DATA_LIST_NUM)
         start = ms->ring_write - CELL_MOUSE_MAX_DATA_LIST_NUM;
 
     for (u32 i = 0; i < ms->ring_count; i++) {
-        u32 idx = (start + i) % CELL_MOUSE_MAX_DATA_LIST_NUM;
+        u32 idx = (start + i) & (CELL_MOUSE_MAX_DATA_LIST_NUM - 1);
         CellMouseData* d = &ms->ring[idx];
         mouse_write_data(ea + 0x04 + i * 8, d->update, d->buttons,
                          d->x_axis, d->y_axis, d->wheel);
@@ -288,29 +313,33 @@ s32 cellMouseGetInfo(u32 info_ea)
     if (!info_ea)
         return CELL_MOUSE_ERROR_INVALID_PARAMETER;
 
-    for (u32 i = 0; i < MOUSE_INFO_SIZE; i++)
-        vm_write8((unsigned long long)info_ea + i, 0);
+    const unsigned long long base = (unsigned long long)info_ea;
+    u32 off = 0;
+    for (; off + 4 <= MOUSE_INFO_SIZE; off += 4)
+        vm_write32(base + off, 0);
+    for (; off < MOUSE_INFO_SIZE; off++)
+        vm_write8(base + off, 0);
 
-    vm_write32((unsigned long long)info_ea + 0, s_mouse_max_connect);
+    vm_write32(base + 0, s_mouse_max_connect);
 
     u32 connected = 0;
     for (u32 i = 0; i < s_mouse_max_connect && i < MOUSE_INFO_MAX_MICE
                     && i < CELL_MOUSE_MAX_MICE; i++) {
         if (!s_mouse_ports[i].connected)
             continue;
-        vm_write8 ((unsigned long long)info_ea + MOUSE_INFO_STATUS  + i,     CELL_MOUSE_STATUS_CONNECTED);
-        vm_write16((unsigned long long)info_ea + MOUSE_INFO_VENDOR  + i * 2, 0x054C); /* Sony */
-        vm_write16((unsigned long long)info_ea + MOUSE_INFO_PRODUCT + i * 2, 0x0001);
+        vm_write8 (base + MOUSE_INFO_STATUS  + i,     CELL_MOUSE_STATUS_CONNECTED);
+        vm_write16(base + MOUSE_INFO_VENDOR  + i * 2, 0x054C); /* Sony */
+        vm_write16(base + MOUSE_INFO_PRODUCT + i * 2, 0x0001);
         connected++;
     }
-    vm_write32((unsigned long long)info_ea + 4, connected);
+    vm_write32(base + 4, connected);
 
     return CELL_OK;
 }
 
 s32 cellMouseSetTabletMode(u32 port_no, u32 mode)
 {
-    printf("[cellMouse] SetTabletMode(port=%u, mode=%u)\n", port_no, mode);
+    log_mouse_tablet(port_no, mode);
 
     if (!s_mouse_initialized)
         return CELL_MOUSE_ERROR_UNINITIALIZED;

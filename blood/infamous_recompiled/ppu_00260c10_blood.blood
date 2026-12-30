@@ -1,0 +1,780 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Portable Blood rewrite of PPU func_00260C10
+//   (ppu_native_00260C10, ppu_native_hot.h lines 4391-4829)
+//
+// The lifted function is an orchestrator around several external lifted
+// callees.  This module ports its pure-memory and pure-compute phases 1:1,
+// bit-exactly, into kernels that operate on a flat guest-memory byte slice
+// (`vm`, big-endian guest words) and perform zero heap allocations.
+//
+// Phases:
+//   1. SIMD 4x4 matrix update (loc_00260CEC..loc_00260E28):
+//      Reads the selected 64-byte view matrix, compares the object vector at
+//      object+0x30 against zero with VMX vcmpeqfp semantics, and either copies
+//      the matrix unchanged (all four lanes compare equal to +0.0) or applies
+//      the exact unfused VMX multiply/add transform.  Writes the 64-byte result
+//      to the aligned destination (the lifted function's stack buffer at
+//      r1+0x80) and returns the CR6 encoding.
+//
+//   2. Entry probe (loc_00260CAC..loc_00260CEC):
+//      Pure-memory reads of the object fields used to select the view matrix
+//      offset and to drive the external calls.
+//
+//   3. Linked-list walk / queue append (loc_00260E40..loc_00261068):
+//      Pure-memory phases factored at the external-call boundaries:
+//        - list_begin / list_next       : cursor/list splice setup and advance
+//        - node_precheck                : node+0x14 / node+0x00 branch test and
+//                                         active-node slot write
+//        - queue_prepare                : unsigned cursor+4 < limit test
+//        - queue_append                 : negative-index queue slot arithmetic
+//        - queue_post_flag              : object+0x29 flag test
+//        - node_finish                  : node+0x50/+0x40 writes and advance
+//        - clear_pre_marker / clear_post_marker : r15+0x7D8 / r15+0x8FC zeros
+//
+// Guest layout / ABI notes:
+//   - All 32-bit guest words are big-endian; all guest EAs are 32-bit and
+//     wrap modulo 2^32, matching the lifted PPC address arithmetic.
+//   - VMX loads/stores in the lifted code mask EAs to 16-byte boundaries
+//     (`ea & ~0xF`).  The SIMD kernel preserves that mask for matrix, vector,
+//     and destination.
+//   - Output slices are ordinary Blood `[u32]` slices.  The exact word layouts
+//     are documented at each kernel and via the `PPU00260C10_*` constants.
+//   - Guest-memory regions passed to a kernel must not overlap each other or
+//     the kernel's output slice (the same non-aliasing contract used by the
+//     other native Blood kernels).
+//   - Every kernel validates all guest ranges before mutating memory and
+//     returns `PPU00260C10_STATUS_OOB` (-1) on an out-of-bounds access.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Status and CR6 encodings
+// ----------------------------------------------------------------------------
+
+pub const PPU00260C10_STATUS_OK: i32 = 0i32
+pub const PPU00260C10_STATUS_OOB: i32 = -1i32
+
+// VMX vcmpeqfp -> CR6 encoding used by the lifter:
+//   bit 3 (8) = all four lanes compared equal
+//   bit 1 (2) = no lane compared equal
+//   otherwise  = partial equality
+pub const PPU00260C10_CR6_ALL_EQ: i32 = 8i32
+pub const PPU00260C10_CR6_NONE_EQ: i32 = 2i32
+pub const PPU00260C10_CR6_PARTIAL_EQ: i32 = 0i32
+
+// ----------------------------------------------------------------------------
+// Guest offsets and ABI constants
+// ----------------------------------------------------------------------------
+
+pub const PPU00260C10_VIEW_MATRIX_OFF_130: u32 = 0x130u32
+pub const PPU00260C10_VIEW_MATRIX_OFF_180: u32 = 0x180u32
+pub const PPU00260C10_OBJ_VECTOR_OFF: u32 = 0x30u32
+
+pub const PPU00260C10_OBJ_NEXT_PTR_OFF: u32 = 0x08u32
+pub const PPU00260C10_OBJ_FIELD_14: u32 = 0x14u32
+pub const PPU00260C10_OBJ_FLAG_29: u32 = 0x29u32
+pub const PPU00260C10_OBJ_MODE_2B4: u32 = 0x2B4u32
+pub const PPU00260C10_OBJ_CTRL_304: u32 = 0x304u32
+
+pub const PPU00260C10_NODE_NEXT_OFF: u32 = 0x08u32
+pub const PPU00260C10_NODE_FIELD_14: u32 = 0x14u32
+pub const PPU00260C10_NODE_OUT_40: u32 = 0x40u32
+pub const PPU00260C10_NODE_OUT_50: u32 = 0x50u32
+
+pub const PPU00260C10_MGR_LIMIT_858: u32 = 0x858u32
+pub const PPU00260C10_MGR_CURSOR_85C: u32 = 0x85Cu32
+pub const PPU00260C10_TABLE_QUEUE_700: u32 = 0x700u32
+pub const PPU00260C10_QUEUE_ENTRY_38: u32 = 0x38u32
+
+pub const PPU00260C10_MARKER_PRE_7D8: u32 = 0x7D8u32
+pub const PPU00260C10_MARKER_POST_8FC: u32 = 0x8FCu32
+
+// Entry probe output slice layout (`out: [u32]`, minimum 6 words):
+pub const PPU00260C10_ENTRY_PTR: u64 = 0u64
+pub const PPU00260C10_ENTRY_FIELD40: u64 = 1u64
+pub const PPU00260C10_ENTRY_BIT0: u64 = 2u64
+pub const PPU00260C10_ENTRY_FLAG29: u64 = 3u64
+pub const PPU00260C10_ENTRY_MODE2B4: u64 = 4u64
+pub const PPU00260C10_ENTRY_CTRL304: u64 = 5u64
+pub const PPU00260C10_ENTRY_WORDS: u64 = 6u64
+
+// List begin output slice layout (`out: [u32]`, minimum 3 words):
+pub const PPU00260C10_LIST_OUT_NODE: u64 = 0u64
+pub const PPU00260C10_LIST_OUT_SAVED_HEAD: u64 = 1u64
+pub const PPU00260C10_LIST_OUT_FIRST_SLOT: u64 = 2u64
+pub const PPU00260C10_LIST_OUT_WORDS: u64 = 3u64
+
+// List next / node_finish output slice layout (`out: [u32]`, minimum 1 word):
+pub const PPU00260C10_NEXT_OUT_NODE: u64 = 0u64
+pub const PPU00260C10_NEXT_OUT_WORDS: u64 = 1u64
+
+// Node precheck output slice layout (`out: [u32]`, minimum 2 words):
+pub const PPU00260C10_PRECHECK_OUT_KIND: u64 = 0u64
+pub const PPU00260C10_PRECHECK_OUT_FIELD0: u64 = 1u64
+pub const PPU00260C10_PRECHECK_OUT_WORDS: u64 = 2u64
+
+// Node precheck kinds:
+//   0 = node+0x14 == 0: caller invokes func_000B0720, then advances with
+//       list_next (no node_finish writes)
+//   1 = node+0x14 != 0 and node->field0 >= 0: active slot written, caller
+//       invokes the indirect vtable call, then node_finish
+//   2 = node+0x14 != 0 and node->field0 < 0: caller invokes func_0025B920,
+//       then queue_prepare / optional func_003AA4C0 / queue_append /
+//       queue_post_flag / optional func_004198F0 + clear_post_marker, then
+//       node_finish
+pub const PPU00260C10_KIND_SKIP: u32 = 0u32
+pub const PPU00260C10_KIND_NONNEG: u32 = 1u32
+pub const PPU00260C10_KIND_NEGATIVE: u32 = 2u32
+
+// Queue prepare output slice layout (`out: [u32]`, minimum 4 words):
+pub const PPU00260C10_QPREP_OUT_TABLE_BASE: u64 = 0u64
+pub const PPU00260C10_QPREP_OUT_CURSOR: u64 = 1u64
+pub const PPU00260C10_QPREP_OUT_LIMIT: u64 = 2u64
+pub const PPU00260C10_QPREP_OUT_NEXT_CURSOR: u64 = 3u64
+pub const PPU00260C10_QPREP_OUT_WORDS: u64 = 4u64
+
+// ----------------------------------------------------------------------------
+// Private byte / SIMD helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn ppu00260c10_range_ok(vm: [u8], ea: u32, len: u64) -> bool {
+    ea.to_u64() + len <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00260c10_load_be32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00260c10_store_be32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00260c10_load_be_f32x4(vm: [u8], ea: u32) -> simd<f32, 4> {
+    let off = ea.to_u64()
+    std.simd.f32x4.from_array([
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off)),
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 4u64)),
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 8u64)),
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 12u64)),
+    ])
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00260c10_store_be_f32x4(mut vm: [u8], ea: u32, value: simd<f32, 4>) {
+    let lanes = std.simd.f32x4.to_array(value)
+    let off = ea.to_u64()
+    std.bytes.store_u32_be_slice(mut vm, off, std.f32.to_bits(lanes[0]))
+    std.bytes.store_u32_be_slice(mut vm, off + 4u64, std.f32.to_bits(lanes[1]))
+    std.bytes.store_u32_be_slice(mut vm, off + 8u64, std.f32.to_bits(lanes[2]))
+    std.bytes.store_u32_be_slice(mut vm, off + 12u64, std.f32.to_bits(lanes[3]))
+}
+
+@inline
+priv fn ppu00260c10_splat_lane(v: simd<f32, 4>, lane: u64) -> simd<f32, 4> {
+    std.simd.f32x4.splat(std.simd.f32x4.lane(v, lane))
+}
+
+// Exact VMX multiply-add used throughout the lifted block:
+//   add(mul(a, b), c)   (never fused)
+@inline
+priv fn ppu00260c10_madd(
+    a: simd<f32, 4>,
+    b: simd<f32, 4>,
+    c: simd<f32, 4>,
+) -> simd<f32, 4> {
+    std.simd.f32x4.add(std.simd.f32x4.mul(a, b), c)
+}
+
+// Exact reproduction of the lifted VMX identity-basis construction + matrix
+// update (ppu_native_hot.h lines 4517-4602).  `m0..m3` are the four 16-byte
+// matrix vectors in guest order; `vec` is the object vector at object+0x30.
+// The operation order and unfused multiply/add sequence are preserved so that
+// signed-zero, subnormal, infinity, and NaN behavior is bit-exact.
+@inline
+priv fn ppu00260c10_transform_matrix(
+    m0: simd<f32, 4>,
+    m1: simd<f32, 4>,
+    m2: simd<f32, 4>,
+    m3: simd<f32, 4>,
+    vec: simd<f32, 4>,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let zero = std.simd.f32x4.splat(0.0f32)
+
+    // Identity basis produced by the lifter's bswap + cvtepi32_ps sequence.
+    let e0 = std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let e1 = std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.0f32])
+    let e2 = std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 0.0f32])
+    let e3 = std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+
+    // Lines 4535-4553: splat lane 0 of each matrix vector, then multiply by e0.
+    let s0_m2 = ppu00260c10_splat_lane(m2, 0u64)
+    let s0_m0 = ppu00260c10_splat_lane(m0, 0u64)
+    let s0_m1 = ppu00260c10_splat_lane(m1, 0u64)
+    let s0_m3 = ppu00260c10_splat_lane(m3, 0u64)
+    let v7_0 = ppu00260c10_madd(e0, s0_m0, zero)
+    let v10_0 = ppu00260c10_madd(e0, s0_m3, zero)
+    let v5_0 = ppu00260c10_madd(e0, s0_m1, zero)
+    let v1_0 = ppu00260c10_madd(e0, s0_m2, zero)
+
+    // Lines 4540-4571: accumulate lane 1 into the x/y lanes.
+    let s1_m0 = ppu00260c10_splat_lane(m0, 1u64)
+    let s1_m1 = ppu00260c10_splat_lane(m1, 1u64)
+    let s1_m2 = ppu00260c10_splat_lane(m2, 1u64)
+    let s1_m3 = ppu00260c10_splat_lane(m3, 1u64)
+    let vr4 = ppu00260c10_madd(e1, s1_m0, v7_0)
+    let v6_1 = ppu00260c10_madd(e1, s1_m3, v10_0)
+    let vr3 = ppu00260c10_madd(e1, s1_m1, v5_0)
+    let v13_1 = ppu00260c10_madd(e1, s1_m2, v1_0)
+
+    // Lines 4561-4592: accumulate lane 2 into the z lane.
+    let s2_m0 = ppu00260c10_splat_lane(m0, 2u64)
+    let s2_m1 = ppu00260c10_splat_lane(m1, 2u64)
+    let s2_m2 = ppu00260c10_splat_lane(m2, 2u64)
+    let s2_m3 = ppu00260c10_splat_lane(m3, 2u64)
+    let v7_2 = ppu00260c10_madd(e2, s2_m0, vr4)
+    let v10_2 = ppu00260c10_madd(e2, s2_m3, v6_1)
+    let v5_2 = ppu00260c10_madd(e2, s2_m1, vr3)
+    let v12_2 = ppu00260c10_madd(e2, s2_m2, v13_1)
+
+    // Lines 4573-4594: build the lane-2/3 mask from the object vector and
+    // blend it over the e3 lane-3 basis vector: [0, 0, vec.z, vec.w].
+    let s3_m0 = ppu00260c10_splat_lane(m0, 3u64)
+    let s3_m1 = ppu00260c10_splat_lane(m1, 3u64)
+    let s3_m2 = ppu00260c10_splat_lane(m2, 3u64)
+    let s3_m3 = ppu00260c10_splat_lane(m3, 3u64)
+    let hi_mask = std.simd.boolx4.from_array([false, false, true, true])
+    let v0_blend = std.simd.f32x4.select(hi_mask, vec, e3)
+
+    // Lines 4595-4598: final multiply-add for all four lanes.
+    let out0 = ppu00260c10_madd(v0_blend, s3_m0, v7_2)
+    let out3 = ppu00260c10_madd(v0_blend, s3_m3, v10_2)
+    let out1 = ppu00260c10_madd(v0_blend, s3_m1, v5_2)
+    let out2 = ppu00260c10_madd(v0_blend, s3_m2, v12_2)
+    (out0, out1, out2, out3)
+}
+
+// ----------------------------------------------------------------------------
+// 1. SIMD 4x4 matrix update (loc_00260CEC..loc_00260E28)
+//
+// `matrix_ea` selects the 64-byte view matrix; the actual 16-byte-vector
+// loads use the aligned base `matrix_ea & ~0xF` (and +0x10/+0x20/+0x30).
+// `object_ea` selects the 16-byte object vector at `(object_ea + 0x30) & ~0xF`.
+// The 64-byte result is written to the aligned base `out_ea & ~0xF`.
+//
+// Returns the CR6 encoding:
+//   8  (PPU00260C10_CR6_ALL_EQ)     all four vector lanes == 0.0 -> matrix
+//                                   copied unchanged, no transform applied
+//   2  (PPU00260C10_CR6_NONE_EQ)    no lane == 0.0 -> transformed
+//   0  (PPU00260C10_CR6_PARTIAL_EQ) some lane == 0.0 -> transformed
+//   -1 (PPU00260C10_STATUS_OOB)     any guest range out of bounds
+//
+// Floating-point equality follows VMX vcmpeqfp: +0.0 == -0.0 is true and NaN
+// compares unequal to zero.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00260c10_simd_update(
+    mut vm: [u8],
+    matrix_ea: u32,
+    object_ea: u32,
+    out_ea: u32,
+) -> i32 {
+    let matrix_base = matrix_ea & 0xFFFFFFF0u32
+    let vector_base = object_ea.wrapping_add(PPU00260C10_OBJ_VECTOR_OFF) & 0xFFFFFFF0u32
+    let out_base = out_ea & 0xFFFFFFF0u32
+
+    if !ppu00260c10_range_ok(vm, matrix_base, 64u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    if !ppu00260c10_range_ok(vm, vector_base, 16u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    if !ppu00260c10_range_ok(vm, out_base, 64u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+
+    let m0 = ppu00260c10_load_be_f32x4(vm, matrix_base)
+    let m1 = ppu00260c10_load_be_f32x4(vm, matrix_base.wrapping_add(0x10u32))
+    let m2 = ppu00260c10_load_be_f32x4(vm, matrix_base.wrapping_add(0x20u32))
+    let m3 = ppu00260c10_load_be_f32x4(vm, matrix_base.wrapping_add(0x30u32))
+    let vec = ppu00260c10_load_be_f32x4(vm, vector_base)
+
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let eq_mask = std.simd.boolx4.bitmask(vec == zero) & 0xFu32
+    let eq_count = std.u32.popcount(eq_mask)
+    let cr6: i32 = if eq_count == 4u32 {
+        PPU00260C10_CR6_ALL_EQ
+    } else if eq_count == 0u32 {
+        PPU00260C10_CR6_NONE_EQ
+    } else {
+        PPU00260C10_CR6_PARTIAL_EQ
+    }
+
+    if cr6 == PPU00260C10_CR6_ALL_EQ {
+        // The lifted code copies the matrix to the stack buffer before the
+        // zero test; the all-equal path leaves that copy untouched.
+        ppu00260c10_store_be_f32x4(mut vm, out_base, m0)
+        ppu00260c10_store_be_f32x4(mut vm, out_base.wrapping_add(0x10u32), m1)
+        ppu00260c10_store_be_f32x4(mut vm, out_base.wrapping_add(0x20u32), m2)
+        ppu00260c10_store_be_f32x4(mut vm, out_base.wrapping_add(0x30u32), m3)
+        return cr6
+    }
+
+    let (out0, out1, out2, out3) = ppu00260c10_transform_matrix(m0, m1, m2, m3, vec)
+    ppu00260c10_store_be_f32x4(mut vm, out_base, out0)
+    ppu00260c10_store_be_f32x4(mut vm, out_base.wrapping_add(0x10u32), out1)
+    ppu00260c10_store_be_f32x4(mut vm, out_base.wrapping_add(0x20u32), out2)
+    ppu00260c10_store_be_f32x4(mut vm, out_base.wrapping_add(0x30u32), out3)
+    cr6
+}
+
+// Convenience wrapper for loc_00260CEC's matrix selection:
+//   view_base = be32(vm, view_slot_ea)
+//   matrix_ea = view_base + (byte(object+0x2B4) != 0 ? 0x180 : 0x130)
+// Then performs the SIMD update into `out_ea & ~0xF`.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00260c10_simd_update_for_object(
+    mut vm: [u8],
+    object_ea: u32,
+    view_slot_ea: u32,
+    out_ea: u32,
+) -> i32 {
+    if !ppu00260c10_range_ok(vm, view_slot_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    let mode_ea = object_ea.wrapping_add(PPU00260C10_OBJ_MODE_2B4)
+    if !ppu00260c10_range_ok(vm, mode_ea, 1u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    let view_base = ppu00260c10_load_be32(vm, view_slot_ea)
+    let mode = vm[mode_ea.to_u64()]
+    let matrix_ea = if mode != 0u8 {
+        view_base.wrapping_add(PPU00260C10_VIEW_MATRIX_OFF_180)
+    } else {
+        view_base.wrapping_add(PPU00260C10_VIEW_MATRIX_OFF_130)
+    }
+    native_ppu_00260c10_simd_update(mut vm, matrix_ea, object_ea, out_ea)
+}
+
+// ----------------------------------------------------------------------------
+// 2. Entry probe (pure-memory reads from loc_00260CAC..loc_00260CEC)
+//
+// `object_ea` is the lifted r26/r25 object.  Reads:
+//   out[ENTRY_PTR]     = be32(object+0x08)            (r9 / r11)
+//   out[ENTRY_FIELD40] = be32(ptr+0x40)               (nonzero -> call 0014BA50)
+//   out[ENTRY_BIT0]    = be32(ptr+0x04) & 1           (r16)
+//   out[ENTRY_FLAG29]  = vm[object+0x29]              (byte, 0/1 test)
+//   out[ENTRY_MODE2B4] = vm[object+0x2B4]             (view matrix select)
+//   out[ENTRY_CTRL304] = be32(object+0x304) raw bits  (signed < 0 skips SIMD)
+//
+// Call again after func_0014BA50 if that callee can update object+0x08; the
+// lifted code reloads r11 from object+0x08 and re-reads the bit from r9+0x04.
+// Returns 0 on success or -1 on out-of-bounds / short output slice.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00260c10_entry_probe(
+    vm: [u8],
+    object_ea: u32,
+    mut out: [u32],
+) -> i32 {
+    if out.len() < PPU00260C10_ENTRY_WORDS {
+        return PPU00260C10_STATUS_OOB
+    }
+    if !ppu00260c10_range_ok(vm, object_ea, 0x308u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    let ptr = ppu00260c10_load_be32(vm, object_ea.wrapping_add(PPU00260C10_OBJ_NEXT_PTR_OFF))
+    if !ppu00260c10_range_ok(vm, ptr, 0x44u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    let field40 = ppu00260c10_load_be32(vm, ptr.wrapping_add(0x40u32))
+    let bit0 = ppu00260c10_load_be32(vm, ptr.wrapping_add(4u32)) & 1u32
+    out[PPU00260C10_ENTRY_PTR] = ptr
+    out[PPU00260C10_ENTRY_FIELD40] = field40
+    out[PPU00260C10_ENTRY_BIT0] = bit0
+    out[PPU00260C10_ENTRY_FLAG29] = vm[object_ea.wrapping_add(PPU00260C10_OBJ_FLAG_29).to_u64()].to_u32()
+    out[PPU00260C10_ENTRY_MODE2B4] = vm[object_ea.wrapping_add(PPU00260C10_OBJ_MODE_2B4).to_u64()].to_u32()
+    out[PPU00260C10_ENTRY_CTRL304] = ppu00260c10_load_be32(vm, object_ea.wrapping_add(PPU00260C10_OBJ_CTRL_304))
+    PPU00260C10_STATUS_OK
+}
+
+// ----------------------------------------------------------------------------
+// 3. Pure-memory marker clears
+// ----------------------------------------------------------------------------
+
+// Lifted: r15 = ld32(r30 - 0x7FF8); st32(r15 + 0x7D8, 0)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00260c10_clear_pre_marker(mut vm: [u8], base_ea: u32) -> i32 {
+    let target = base_ea.wrapping_add(PPU00260C10_MARKER_PRE_7D8)
+    if !ppu00260c10_range_ok(vm, target, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    ppu00260c10_store_be32(mut vm, target, 0u32)
+    PPU00260C10_STATUS_OK
+}
+
+// Lifted: st8(r15 + 0x8FC, 0) after func_004198F0.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00260c10_clear_post_marker(mut vm: [u8], base_ea: u32) -> i32 {
+    let target = base_ea.wrapping_add(PPU00260C10_MARKER_POST_8FC)
+    if !ppu00260c10_range_ok(vm, target, 1u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    vm[target.to_u64()] = 0u8
+    PPU00260C10_STATUS_OK
+}
+
+// ----------------------------------------------------------------------------
+// 4. List walk setup (loc_00260E40 + first loc_00260E78 advance)
+//
+// Guest state:
+//   owner_slot_ea : BE u32 slot holding owner_ea
+//   owner_ea + 8  : first cursor slot holding the first node EA
+//   head_slot_ea  : BE u32 slot whose old value is saved and replaced by
+//                   `pair_ea` (the lifted `st32(r9, r1+0x70)`)
+//   pair_ea       : 8-byte guest pair at r1+0x70:
+//                     pair+0 = cursor slot EA (updated to node+8 as nodes are
+//                              consumed)
+//                     pair+4 = saved old head-slot value
+//
+// Output slice (`out`, minimum 3 words):
+//   out[LIST_OUT_NODE]       = first node EA (0 = empty list)
+//   out[LIST_OUT_SAVED_HEAD] = old be32(head_slot_ea)
+//   out[LIST_OUT_FIRST_SLOT] = owner_ea + 8
+//
+// Performs the first loc_00260E78 advance, so on return pair[0] is
+// `first_node + 8` (wrapping).  Returns 0 or -1 on OOB/short output.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00260c10_list_begin(
+    mut vm: [u8],
+    owner_slot_ea: u32,
+    head_slot_ea: u32,
+    pair_ea: u32,
+    mut out: [u32],
+) -> i32 {
+    if out.len() < PPU00260C10_LIST_OUT_WORDS {
+        return PPU00260C10_STATUS_OOB
+    }
+    if !ppu00260c10_range_ok(vm, owner_slot_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    if !ppu00260c10_range_ok(vm, head_slot_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    if !ppu00260c10_range_ok(vm, pair_ea, 8u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+
+    let owner_ea = ppu00260c10_load_be32(vm, owner_slot_ea)
+    let first_slot = owner_ea.wrapping_add(PPU00260C10_NODE_NEXT_OFF)
+    if !ppu00260c10_range_ok(vm, first_slot, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    let old_head = ppu00260c10_load_be32(vm, head_slot_ea)
+    let first_node = ppu00260c10_load_be32(vm, first_slot)
+
+    // Original order: pair[0]=first_slot, pair[1]=old_head, *head_slot=pair,
+    // then loc_00260E78 reads *first_slot and stores first_node+8 in pair[0].
+    ppu00260c10_store_be32(mut vm, pair_ea, first_slot)
+    ppu00260c10_store_be32(mut vm, pair_ea.wrapping_add(4u32), old_head)
+    ppu00260c10_store_be32(mut vm, head_slot_ea, pair_ea)
+    ppu00260c10_store_be32(mut vm, pair_ea, first_node.wrapping_add(8u32))
+
+    out[PPU00260C10_LIST_OUT_NODE] = first_node
+    out[PPU00260C10_LIST_OUT_SAVED_HEAD] = old_head
+    out[PPU00260C10_LIST_OUT_FIRST_SLOT] = first_slot
+    PPU00260C10_STATUS_OK
+}
+
+// ----------------------------------------------------------------------------
+// 5. List advance (loc_00260E78)
+//
+// Reads the cursor slot EA from be32(pair_ea), reads the node EA stored there,
+// advances pair[0] to node+8 (wrapping), and writes node to out[0].
+// Used after the node+0x14 == 0 branch (which skips node_finish writes) and
+// for any other pure loc_00260E78 advance.
+// Returns 0 or -1 on OOB/short output.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00260c10_list_next(
+    mut vm: [u8],
+    pair_ea: u32,
+    mut out: [u32],
+) -> i32 {
+    if out.len() < PPU00260C10_NEXT_OUT_WORDS {
+        return PPU00260C10_STATUS_OOB
+    }
+    if !ppu00260c10_range_ok(vm, pair_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    let cursor_ea = ppu00260c10_load_be32(vm, pair_ea)
+    if !ppu00260c10_range_ok(vm, cursor_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    let node = ppu00260c10_load_be32(vm, cursor_ea)
+    ppu00260c10_store_be32(mut vm, pair_ea, node.wrapping_add(8u32))
+    out[PPU00260C10_NEXT_OUT_NODE] = node
+    PPU00260C10_STATUS_OK
+}
+
+// ----------------------------------------------------------------------------
+// 6. Per-node branch precheck (loc_00260E98)
+//
+// Reads node+0x14 and node+0x00:
+//   - node+0x14 == 0             -> kind 0 (SKIP), no memory writes
+//   - node+0x14 != 0, field0 < 0 -> kind 2 (NEGATIVE), no memory writes
+//   - node+0x14 != 0, field0 >= 0 -> writes be32(active_slot_ea, node_ea) and
+//                                    returns kind 1 (NONNEG)
+//
+// Output slice (`out`, minimum 2 words):
+//   out[PRECHECK_OUT_KIND]   = kind (0/1/2)
+//   out[PRECHECK_OUT_FIELD0] = raw be32(node+0x00) bits
+// Returns 0 or -1 on OOB/short output.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00260c10_node_precheck(
+    mut vm: [u8],
+    node_ea: u32,
+    active_slot_ea: u32,
+    mut out: [u32],
+) -> i32 {
+    if out.len() < PPU00260C10_PRECHECK_OUT_WORDS {
+        return PPU00260C10_STATUS_OOB
+    }
+    let field14_ea = node_ea.wrapping_add(PPU00260C10_NODE_FIELD_14)
+    if !ppu00260c10_range_ok(vm, field14_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    if !ppu00260c10_range_ok(vm, node_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+
+    let field14 = ppu00260c10_load_be32(vm, field14_ea)
+    let field0 = ppu00260c10_load_be32(vm, node_ea)
+    if field14 == 0u32 {
+        out[PPU00260C10_PRECHECK_OUT_KIND] = PPU00260C10_KIND_SKIP
+        out[PPU00260C10_PRECHECK_OUT_FIELD0] = field0
+        return PPU00260C10_STATUS_OK
+    }
+    if (field0 & 0x80000000u32) != 0u32 {
+        out[PPU00260C10_PRECHECK_OUT_KIND] = PPU00260C10_KIND_NEGATIVE
+        out[PPU00260C10_PRECHECK_OUT_FIELD0] = field0
+        return PPU00260C10_STATUS_OK
+    }
+    if !ppu00260c10_range_ok(vm, active_slot_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    ppu00260c10_store_be32(mut vm, active_slot_ea, node_ea)
+    out[PPU00260C10_PRECHECK_OUT_KIND] = PPU00260C10_KIND_NONNEG
+    out[PPU00260C10_PRECHECK_OUT_FIELD0] = field0
+    PPU00260C10_STATUS_OK
+}
+
+// ----------------------------------------------------------------------------
+// 7. Queue capacity precheck (loc_00260FD0..loc_00260FF0)
+//
+// Reads:
+//   table_base = be32(table_slot_ea)       (r28, loaded before optional call)
+//   cursor     = be32(mgr_ea + 0x85C)      (r8)
+//   limit      = be32(mgr_ea + 0x858)      (r0)
+//   next       = cursor + 4 (wrapping)     (r9)
+//
+// Returns 1 when the lifted unsigned compare `next < limit` holds (caller
+// must invoke func_003AA4C0 and then reload r8 from mgr+0x85C before
+// queue_append), 0 when the compare is false, or -1 on OOB/short output.
+//
+// Output slice (`out`, minimum 4 words):
+//   out[QPREP_OUT_TABLE_BASE]  = table_base
+//   out[QPREP_OUT_CURSOR]      = pre-call cursor
+//   out[QPREP_OUT_LIMIT]       = limit
+//   out[QPREP_OUT_NEXT_CURSOR] = cursor + 4 (wrapping)
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00260c10_queue_prepare(
+    vm: [u8],
+    mgr_ea: u32,
+    table_slot_ea: u32,
+    mut out: [u32],
+) -> i32 {
+    if out.len() < PPU00260C10_QPREP_OUT_WORDS {
+        return PPU00260C10_STATUS_OOB
+    }
+    let limit_ea = mgr_ea.wrapping_add(PPU00260C10_MGR_LIMIT_858)
+    let cursor_ea = mgr_ea.wrapping_add(PPU00260C10_MGR_CURSOR_85C)
+    if !ppu00260c10_range_ok(vm, table_slot_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    if !ppu00260c10_range_ok(vm, limit_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    if !ppu00260c10_range_ok(vm, cursor_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+
+    let table_base = ppu00260c10_load_be32(vm, table_slot_ea)
+    let cursor = ppu00260c10_load_be32(vm, cursor_ea)
+    let limit = ppu00260c10_load_be32(vm, limit_ea)
+    let next = cursor.wrapping_add(4u32)
+    out[PPU00260C10_QPREP_OUT_TABLE_BASE] = table_base
+    out[PPU00260C10_QPREP_OUT_CURSOR] = cursor
+    out[PPU00260C10_QPREP_OUT_LIMIT] = limit
+    out[PPU00260C10_QPREP_OUT_NEXT_CURSOR] = next
+    if next < limit {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 8. Queue append arithmetic (loc_00260FF0)
+//
+// Pure writes for a node with signed field0 < 0:
+//   inv      = ~field0
+//   off6     = (inv & 0x03FFFFFF) << 6     == rlwinm(inv, 6, 0, 25)
+//   off4     = (inv & 0x0FFFFFFF) << 4     == rlwinm(inv, 4, 0, 27)
+//   entry    = array_base + off4 + off6    (wrapping 32-bit)
+//   be32(entry + 0x38, cursor)
+//   be32(mgr + 0x85C, cursor + 4)          (wrapping)
+//   be32(cursor, 0)
+// where array_base = be32(table_base + 0x700), cursor = be32(mgr + 0x85C)
+// at entry (after any caller-side func_003AA4C0 reload).
+//
+// `table_base` is the pre-call r28 value returned by queue_prepare.
+// Returns 0 or -1 on OOB.  All write targets are validated before mutation.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00260c10_queue_append(
+    mut vm: [u8],
+    node_ea: u32,
+    table_base: u32,
+    mgr_ea: u32,
+) -> i32 {
+    if !ppu00260c10_range_ok(vm, node_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    let array_slot_ea = table_base.wrapping_add(PPU00260C10_TABLE_QUEUE_700)
+    if !ppu00260c10_range_ok(vm, array_slot_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    let mgr_cursor_ea = mgr_ea.wrapping_add(PPU00260C10_MGR_CURSOR_85C)
+    if !ppu00260c10_range_ok(vm, mgr_cursor_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+
+    let field0 = ppu00260c10_load_be32(vm, node_ea)
+    let array_base = ppu00260c10_load_be32(vm, array_slot_ea)
+    let cursor = ppu00260c10_load_be32(vm, mgr_cursor_ea)
+
+    let inv = field0 ^ 0xFFFFFFFFu32
+    let off6 = (inv & 0x03FFFFFFu32) << 6u32
+    let off4 = (inv & 0x0FFFFFFFu32) << 4u32
+    let entry_ea = array_base.wrapping_add(off4).wrapping_add(off6)
+    let entry_field_ea = entry_ea.wrapping_add(PPU00260C10_QUEUE_ENTRY_38)
+    let next_cursor = cursor.wrapping_add(4u32)
+
+    // Validate all write destinations before mutating guest memory.
+    if !ppu00260c10_range_ok(vm, entry_field_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    if !ppu00260c10_range_ok(vm, mgr_cursor_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    if !ppu00260c10_range_ok(vm, cursor, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+
+    ppu00260c10_store_be32(mut vm, entry_field_ea, cursor)
+    ppu00260c10_store_be32(mut vm, mgr_cursor_ea, next_cursor)
+    ppu00260c10_store_be32(mut vm, cursor, 0u32)
+    PPU00260C10_STATUS_OK
+}
+
+// ----------------------------------------------------------------------------
+// 9. Queue post-flag test (after loc_00260FF0)
+//
+// Returns 1 if byte(object+0x29) != 0 (caller invokes func_004198F0 and then
+// clear_post_marker), 0 if the byte is zero, or -1 on OOB.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00260c10_queue_post_flag(vm: [u8], object_ea: u32) -> i32 {
+    let flag_ea = object_ea.wrapping_add(PPU00260C10_OBJ_FLAG_29)
+    if !ppu00260c10_range_ok(vm, flag_ea, 1u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    if vm[flag_ea.to_u64()] != 0u8 {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 10. Node finish (loc_00260EE0 after func_004841C0(node+0x10))
+//
+// Performs the pure-memory bookkeeping after the external call:
+//   cursor = be32(pair_ea)
+//   be32(node+0x50, node+0x10)
+//   be32(node+0x40, 0)
+//   next = be32(cursor)
+//   be32(pair_ea, next + 8)     (wrapping)
+//   out[0] = next
+//
+// Returns 0 or -1 on OOB/short output.  All targets are validated first.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00260c10_node_finish(
+    mut vm: [u8],
+    node_ea: u32,
+    pair_ea: u32,
+    mut out: [u32],
+) -> i32 {
+    if out.len() < PPU00260C10_NEXT_OUT_WORDS {
+        return PPU00260C10_STATUS_OOB
+    }
+    if !ppu00260c10_range_ok(vm, pair_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    let cursor_ea = ppu00260c10_load_be32(vm, pair_ea)
+    if !ppu00260c10_range_ok(vm, cursor_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    let out50_ea = node_ea.wrapping_add(PPU00260C10_NODE_OUT_50)
+    let out40_ea = node_ea.wrapping_add(PPU00260C10_NODE_OUT_40)
+    if !ppu00260c10_range_ok(vm, out50_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+    if !ppu00260c10_range_ok(vm, out40_ea, 4u64) {
+        return PPU00260C10_STATUS_OOB
+    }
+
+    let next = ppu00260c10_load_be32(vm, cursor_ea)
+    let node_child = node_ea.wrapping_add(0x10u32)
+    ppu00260c10_store_be32(mut vm, out50_ea, node_child)
+    ppu00260c10_store_be32(mut vm, out40_ea, 0u32)
+    ppu00260c10_store_be32(mut vm, pair_ea, next.wrapping_add(8u32))
+    out[PPU00260C10_NEXT_OUT_NODE] = next
+    PPU00260C10_STATUS_OK
+}

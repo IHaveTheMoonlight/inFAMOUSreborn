@@ -1,0 +1,947 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, branch, bounds & zero-allocation tests for ppu_00260c10_blood.blood
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn t00260c10_simd(
+    mut vm: [u8],
+    matrix_ea: u32,
+    object_ea: u32,
+    out_ea: u32,
+) -> i32 {
+    native_ppu_00260c10_simd_update(mut vm, matrix_ea, object_ea, out_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00260c10_simd_for_object(
+    mut vm: [u8],
+    object_ea: u32,
+    view_slot_ea: u32,
+    out_ea: u32,
+) -> i32 {
+    native_ppu_00260c10_simd_update_for_object(mut vm, object_ea, view_slot_ea, out_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00260c10_probe(vm: [u8], object_ea: u32, mut out: [u32]) -> i32 {
+    native_ppu_00260c10_entry_probe(vm, object_ea, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00260c10_clear_pre(mut vm: [u8], base_ea: u32) -> i32 {
+    native_ppu_00260c10_clear_pre_marker(mut vm, base_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00260c10_clear_post(mut vm: [u8], base_ea: u32) -> i32 {
+    native_ppu_00260c10_clear_post_marker(mut vm, base_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00260c10_list_begin(
+    mut vm: [u8],
+    owner_slot_ea: u32,
+    head_slot_ea: u32,
+    pair_ea: u32,
+    mut out: [u32],
+) -> i32 {
+    native_ppu_00260c10_list_begin(
+        mut vm,
+        owner_slot_ea,
+        head_slot_ea,
+        pair_ea,
+        mut out,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00260c10_list_next(mut vm: [u8], pair_ea: u32, mut out: [u32]) -> i32 {
+    native_ppu_00260c10_list_next(mut vm, pair_ea, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00260c10_precheck(
+    mut vm: [u8],
+    node_ea: u32,
+    active_slot_ea: u32,
+    mut out: [u32],
+) -> i32 {
+    native_ppu_00260c10_node_precheck(mut vm, node_ea, active_slot_ea, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00260c10_queue_prepare(
+    vm: [u8],
+    mgr_ea: u32,
+    table_slot_ea: u32,
+    mut out: [u32],
+) -> i32 {
+    native_ppu_00260c10_queue_prepare(vm, mgr_ea, table_slot_ea, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00260c10_queue_append(
+    mut vm: [u8],
+    node_ea: u32,
+    table_base: u32,
+    mgr_ea: u32,
+) -> i32 {
+    native_ppu_00260c10_queue_append(mut vm, node_ea, table_base, mgr_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00260c10_queue_post_flag(vm: [u8], object_ea: u32) -> i32 {
+    native_ppu_00260c10_queue_post_flag(vm, object_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00260c10_node_finish(
+    mut vm: [u8],
+    node_ea: u32,
+    pair_ea: u32,
+    mut out: [u32],
+) -> i32 {
+    native_ppu_00260c10_node_finish(mut vm, node_ea, pair_ea, mut out)
+}
+
+// ----------------------------------------------------------------------------
+// Guest-memory test helpers (all words are big-endian)
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn t00260c10_put_be32(mut vm: [u8], off: u64, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, off, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn t00260c10_get_be32(vm: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_be(vm, off)
+}
+
+@inline
+@overflow(wrap)
+priv fn t00260c10_put_bits4(mut vm: [u8], off: u64, w0: u32, w1: u32, w2: u32, w3: u32) {
+    std.bytes.store_u32_be_slice(mut vm, off, w0)
+    std.bytes.store_u32_be_slice(mut vm, off + 4u64, w1)
+    std.bytes.store_u32_be_slice(mut vm, off + 8u64, w2)
+    std.bytes.store_u32_be_slice(mut vm, off + 12u64, w3)
+}
+
+@inline
+@overflow(wrap)
+priv fn t00260c10_put_f32x4(mut vm: [u8], off: u64, x: f32, y: f32, z: f32, w: f32) {
+    t00260c10_put_bits4(
+        mut vm,
+        off,
+        std.f32.to_bits(x),
+        std.f32.to_bits(y),
+        std.f32.to_bits(z),
+        std.f32.to_bits(w),
+    )
+}
+
+@inline
+@overflow(wrap)
+priv fn t00260c10_get_bits4(vm: [u8], off: u64) -> (u32, u32, u32, u32) {
+    (
+        std.bytes.load_u32_be(vm, off),
+        std.bytes.load_u32_be(vm, off + 4u64),
+        std.bytes.load_u32_be(vm, off + 8u64),
+        std.bytes.load_u32_be(vm, off + 12u64),
+    )
+}
+
+@inline
+@overflow(wrap)
+priv fn t00260c10_get_f32x4(vm: [u8], off: u64) -> (f32, f32, f32, f32) {
+    let (a, b, c, d) = t00260c10_get_bits4(vm, off)
+    (
+        std.f32.from_bits(a),
+        std.f32.from_bits(b),
+        std.f32.from_bits(c),
+        std.f32.from_bits(d),
+    )
+}
+
+@inline
+@overflow(wrap)
+priv fn t00260c10_fill(mut vm: [u8], value: u8) {
+    let i: u64 = 0u64
+    while i < vm.len() {
+        vm[i] = value
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn t00260c10_is_nan_bits(bits: u32) -> bool {
+    (bits & 0x7F800000u32) == 0x7F800000u32 && (bits & 0x007FFFFFu32) != 0u32
+}
+
+// ----------------------------------------------------------------------------
+// 1. SIMD update: all-zero early-out, alignment masking, bit-exact copy
+// ----------------------------------------------------------------------------
+
+test "00260c10 simd_update all-zero vector copies matrix unchanged with alignment mask" {
+    let vm: [u8; 0x500] = [0u8; 0x500]
+    t00260c10_fill(mut vm, 0xA5u8)
+
+    // Unaligned EAs exercise the lifted & ~0xF masks.
+    let matrix_ea: u32 = 0x104u32
+    let object_ea: u32 = 0x20Cu32
+    let out_ea: u32 = 0x308u32
+    let matrix_base = matrix_ea & 0xFFFFFFF0u32
+    let vector_base = (object_ea + 0x30u32) & 0xFFFFFFF0u32
+    let out_base = out_ea & 0xFFFFFFF0u32
+
+    // Matrix includes NaN/Inf bit patterns to prove it is copied bit-exactly.
+    t00260c10_put_bits4(
+        mut vm,
+        matrix_base.to_u64(),
+        0x7FC12345u32,
+        0x80000000u32,
+        0x3F800000u32,
+        0xFF800000u32,
+    )
+    t00260c10_put_bits4(
+        mut vm,
+        matrix_base.to_u64() + 0x10u64,
+        0x00000001u32,
+        0x40000000u32,
+        0xC0000000u32,
+        0x7F7FFFFFu32,
+    )
+    t00260c10_put_bits4(
+        mut vm,
+        matrix_base.to_u64() + 0x20u64,
+        0x11111111u32,
+        0x22222222u32,
+        0x33333333u32,
+        0x44444444u32,
+    )
+    t00260c10_put_bits4(
+        mut vm,
+        matrix_base.to_u64() + 0x30u64,
+        0x55555555u32,
+        0x66666666u32,
+        0x77777777u32,
+        0x88888888u32,
+    )
+
+    // +0.0 and -0.0 both compare equal to zero under VMX vcmpeqfp.
+    t00260c10_put_f32x4(mut vm, vector_base.to_u64(), 0.0f32, -0.0f32, 0.0f32, -0.0f32)
+
+    let rc = t00260c10_simd(mut vm, matrix_ea, object_ea, out_ea)
+    assert rc == PPU00260C10_CR6_ALL_EQ
+
+    // Output is the bit-exact matrix copy at the aligned destination.
+    let i: u64 = 0u64
+    while i < 64u64 {
+        assert vm[out_base.to_u64() + i] == vm[matrix_base.to_u64() + i]
+        i += 1u64
+    }
+    // Neighboring bytes remain untouched (unaligned out_ea did not write at 0x308).
+    assert vm[out_base.to_u64() - 1u64] == 0xA5u8
+    assert vm[out_base.to_u64() + 64u64] == 0xA5u8
+
+    // All-NaN vector: no lane compares equal -> CR6 none-equal, transform runs.
+    t00260c10_put_bits4(
+        mut vm,
+        vector_base.to_u64(),
+        0x7FC00001u32,
+        0x7FC00002u32,
+        0x7FC00003u32,
+        0x7FC00004u32,
+    )
+    let rc_nan = t00260c10_simd(mut vm, matrix_ea, object_ea, out_ea)
+    assert rc_nan == PPU00260C10_CR6_NONE_EQ
+    let (o0, o1, o2, o3) = t00260c10_get_bits4(vm, out_base.to_u64())
+    // The matrix was non-finite, so at least one transformed lane is non-finite;
+    // importantly the result is no longer the untouched input matrix.
+    let (i0, i1, i2, i3) = t00260c10_get_bits4(vm, matrix_base.to_u64())
+    assert !(o0 == i0 && o1 == i1 && o2 == i2 && o3 == i3)
+}
+
+// ----------------------------------------------------------------------------
+// 2. SIMD update: exact unfused transform, partial equality, Inf/NaN lanes
+// ----------------------------------------------------------------------------
+
+test "00260c10 simd_update transforms all four vectors and CR6 partial" {
+    let vm: [u8; 0x500] = [0u8; 0x500]
+    let matrix_base: u64 = 0x100u64
+    let vector_base: u64 = 0x230u64
+    let out_base: u64 = 0x300u64
+
+    // Matrix vectors [x,y,z,w].
+    t00260c10_put_f32x4(mut vm, matrix_base, 1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    t00260c10_put_f32x4(mut vm, matrix_base + 0x10u64, 5.0f32, 6.0f32, 7.0f32, 8.0f32)
+    t00260c10_put_f32x4(mut vm, matrix_base + 0x20u64, 9.0f32, 10.0f32, 11.0f32, 12.0f32)
+    t00260c10_put_f32x4(mut vm, matrix_base + 0x30u64, 13.0f32, 14.0f32, 15.0f32, 16.0f32)
+
+    // None of the lanes is zero: vec.x/y are ignored by the lane 2/3 blend,
+    // vec.z = 0.5, vec.w = 2.0.
+    t00260c10_put_f32x4(mut vm, vector_base, 100.0f32, 200.0f32, 0.5f32, 2.0f32)
+    let object_ea: u32 = 0x200u32 // 0x200 + 0x30 = 0x230
+    let rc = t00260c10_simd(mut vm, 0x100u32, object_ea, 0x300u32)
+    assert rc == PPU00260C10_CR6_NONE_EQ
+
+    // z' = z + vec.z * w, w' = vec.w * w + 0.0; x/y unchanged (finite w).
+    assert t00260c10_get_f32x4(vm, out_base) == (1.0f32, 2.0f32, 5.0f32, 8.0f32)
+    assert t00260c10_get_f32x4(vm, out_base + 0x10u64) == (5.0f32, 6.0f32, 11.0f32, 16.0f32)
+    assert t00260c10_get_f32x4(vm, out_base + 0x20u64) == (9.0f32, 10.0f32, 17.0f32, 24.0f32)
+    assert t00260c10_get_f32x4(vm, out_base + 0x30u64) == (13.0f32, 14.0f32, 23.0f32, 32.0f32)
+
+    // Partial zero lanes -> CR6 partial, same transform (vec.x/vec.y ignored).
+    t00260c10_put_f32x4(mut vm, vector_base, 0.0f32, 0.0f32, 0.5f32, 0.0f32)
+    let rc_partial = t00260c10_simd(mut vm, 0x100u32, object_ea, 0x300u32)
+    assert rc_partial == PPU00260C10_CR6_PARTIAL_EQ
+    assert t00260c10_get_f32x4(vm, out_base) == (1.0f32, 2.0f32, 5.0f32, 0.0f32)
+    assert t00260c10_get_f32x4(vm, out_base + 0x30u64) == (13.0f32, 14.0f32, 23.0f32, 0.0f32)
+
+    // Inf in w exercises the full-vector formula: 0 * inf = NaN in lanes 0/1.
+    t00260c10_put_f32x4(
+        mut vm,
+        matrix_base,
+        1.0f32,
+        2.0f32,
+        3.0f32,
+        std.f32.from_bits(0x7F800000u32),
+    )
+    t00260c10_put_f32x4(mut vm, vector_base, 0.0f32, 0.0f32, 3.0f32, 2.0f32)
+    let rc_inf = t00260c10_simd(mut vm, 0x100u32, object_ea, 0x300u32)
+    assert rc_inf == PPU00260C10_CR6_PARTIAL_EQ
+    let (b0, b1, b2, b3) = t00260c10_get_bits4(vm, out_base)
+    assert t00260c10_is_nan_bits(b0)
+    assert t00260c10_is_nan_bits(b1)
+    assert b2 == 0x7F800000u32
+    assert b3 == 0x7F800000u32
+
+    // All-NaN input: CR6 none-equal; lanes 2/3 become NaN while lanes 0/1
+    // remain finite because the blend only injects vec.z/vec.w.
+    t00260c10_put_f32x4(mut vm, matrix_base, 1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    t00260c10_put_bits4(
+        mut vm,
+        vector_base,
+        0x7FC00000u32,
+        0x7FC00000u32,
+        0x7FC00000u32,
+        0x7FC00000u32,
+    )
+    let rc_all_nan = t00260c10_simd(mut vm, 0x100u32, object_ea, 0x300u32)
+    assert rc_all_nan == PPU00260C10_CR6_NONE_EQ
+    let (n0, n1, n2, n3) = t00260c10_get_bits4(vm, out_base)
+    assert n0 == 0x3F800000u32
+    assert n1 == 0x40000000u32
+    assert t00260c10_is_nan_bits(n2)
+    assert t00260c10_is_nan_bits(n3)
+}
+
+// ----------------------------------------------------------------------------
+// 3. SIMD view-offset selection wrapper
+// ----------------------------------------------------------------------------
+
+test "00260c10 simd_update_for_object selects 0x130 vs 0x180 view matrix" {
+    let vm: [u8; 0x1200] = [0u8; 0x1200]
+    let view_slot: u32 = 0x100u32
+    let view_base: u32 = 0x800u32
+    let object_ea: u32 = 0x200u32
+    let out_ea: u32 = 0x400u32
+    t00260c10_put_be32(mut vm, view_slot.to_u64(), view_base)
+    t00260c10_put_f32x4(mut vm, 0x230u64, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    t00260c10_put_f32x4(mut vm, 0x230u64, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+
+    // Mode byte 0 -> matrix at view_base + 0x130.
+    let m130 = (view_base + 0x130u32).to_u64()
+    let m180 = (view_base + 0x180u32).to_u64()
+    t00260c10_put_f32x4(mut vm, m130, 1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    t00260c10_put_f32x4(mut vm, m180, 10.0f32, 20.0f32, 30.0f32, 40.0f32)
+    vm[(object_ea + 0x2B4u32).to_u64()] = 0u8
+    t00260c10_put_f32x4(mut vm, 0x230u64, 9.0f32, 8.0f32, 2.0f32, 3.0f32)
+
+    let rc0 = t00260c10_simd_for_object(mut vm, object_ea, view_slot, out_ea)
+    assert rc0 == PPU00260C10_CR6_NONE_EQ
+    // m130: z'=3+2*4=11, w'=3*4=12.
+    assert t00260c10_get_f32x4(vm, out_ea.to_u64()) == (1.0f32, 2.0f32, 11.0f32, 12.0f32)
+
+    // Mode byte nonzero -> matrix at view_base + 0x180.
+    vm[(object_ea + 0x2B4u32).to_u64()] = 1u8
+    let rc1 = t00260c10_simd_for_object(mut vm, object_ea, view_slot, out_ea)
+    assert rc1 == PPU00260C10_CR6_NONE_EQ
+    // m180: z'=30+2*40=110, w'=3*40=120.
+    assert t00260c10_get_f32x4(vm, out_ea.to_u64()) == (10.0f32, 20.0f32, 110.0f32, 120.0f32)
+
+    // Zero object vector skips and copies the selected matrix unchanged.
+    t00260c10_put_f32x4(mut vm, 0x230u64, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let rc_skip = t00260c10_simd_for_object(mut vm, object_ea, view_slot, out_ea)
+    assert rc_skip == PPU00260C10_CR6_ALL_EQ
+    assert t00260c10_get_f32x4(vm, out_ea.to_u64()) == (10.0f32, 20.0f32, 30.0f32, 40.0f32)
+
+    // OOB view slot / mode byte fail cleanly.
+    assert t00260c10_simd_for_object(mut vm, object_ea, 0x1200u32, out_ea) == -1i32
+    assert t00260c10_simd_for_object(mut vm, 0x1200u32, view_slot, out_ea) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// 4. SIMD update OOB safety (atomic: no writes on failure)
+// ----------------------------------------------------------------------------
+
+test "00260c10 simd_update OOB checks are clean and leave output untouched" {
+    // Matrix OOB: matrix base 0x150 needs 64 bytes but vm ends at 0x180.
+    let vm1: [u8; 0x180] = [0u8; 0x180]
+    t00260c10_fill(mut vm1, 0xCCu8)
+    t00260c10_put_f32x4(mut vm1, 0x40u64, 1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    let rc1 = t00260c10_simd(mut vm1, 0x150u32, 0x10u32, 0x80u32)
+    assert rc1 == PPU00260C10_STATUS_OOB
+    // Output region untouched.
+    let i: u64 = 0u64
+    while i < 64u64 {
+        assert vm1[0x80u64 + i] == 0xCCu8
+        i += 1u64
+    }
+
+    // Vector OOB: matrix fits, object+0x30 aligned base 0x200 is past end.
+    let vm2: [u8; 0x200] = [0u8; 0x200]
+    t00260c10_fill(mut vm2, 0xCCu8)
+    t00260c10_put_f32x4(mut vm2, 0x0u64, 1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    let rc2 = t00260c10_simd(mut vm2, 0x0u32, 0x1D0u32, 0x40u32)
+    assert rc2 == PPU00260C10_STATUS_OOB
+    assert vm2[0x40u64] == 0xCCu8
+
+    // Output OOB: matrix and vector fit, out base 0x1D0 needs 64 bytes.
+    let vm3: [u8; 0x200] = [0u8; 0x200]
+    t00260c10_fill(mut vm3, 0xCCu8)
+    t00260c10_put_f32x4(mut vm3, 0x0u64, 1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    t00260c10_put_f32x4(mut vm3, 0x100u64, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let rc3 = t00260c10_simd(mut vm3, 0x0u32, 0xD0u32, 0x1D0u32)
+    assert rc3 == PPU00260C10_STATUS_OOB
+    assert vm3[0x1D0u64] == 0xCCu8
+
+    // Exact boundary succeeds: out base 0x1C0 ends exactly at 0x200.
+    t00260c10_put_f32x4(mut vm3, 0x0u64, 1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    let rc_ok = t00260c10_simd(mut vm3, 0x0u32, 0xD0u32, 0x1C0u32)
+    assert rc_ok == PPU00260C10_CR6_PARTIAL_EQ
+}
+
+// ----------------------------------------------------------------------------
+// 5. Entry probe and marker clears
+// ----------------------------------------------------------------------------
+
+test "00260c10 entry_probe and marker clears cover branches and bounds" {
+    let vm: [u8; 0x1000] = [0u8; 0x1000]
+    let object_ea: u32 = 0x100u32
+    let ptr: u32 = 0x200u32
+    t00260c10_put_be32(mut vm, (object_ea + 8u32).to_u64(), ptr)
+    t00260c10_put_be32(mut vm, (ptr + 0x40u32).to_u64(), 0x1234u32)
+    t00260c10_put_be32(mut vm, (ptr + 4u32).to_u64(), 3u32) // bit0 = 1
+    vm[(object_ea + 0x29u32).to_u64()] = 1u8
+    vm[(object_ea + 0x2B4u32).to_u64()] = 1u8
+    t00260c10_put_be32(mut vm, (object_ea + 0x304u32).to_u64(), 0x80000000u32)
+
+    let out: [u32; 8] = [0u32; 8]
+    let rc = t00260c10_probe(vm, object_ea, mut out)
+    assert rc == 0i32
+    assert out[PPU00260C10_ENTRY_PTR] == ptr
+    assert out[PPU00260C10_ENTRY_FIELD40] == 0x1234u32
+    assert out[PPU00260C10_ENTRY_BIT0] == 1u32
+    assert out[PPU00260C10_ENTRY_FLAG29] == 1u32
+    assert out[PPU00260C10_ENTRY_MODE2B4] == 1u32
+    assert out[PPU00260C10_ENTRY_CTRL304] == 0x80000000u32
+
+    // Simulate func_0014BA50 updating object+8: a second probe sees the new
+    // pointer, zero field40, even bit0, zero flags, positive control word.
+    let ptr2: u32 = 0x300u32
+    t00260c10_put_be32(mut vm, (object_ea + 8u32).to_u64(), ptr2)
+    t00260c10_put_be32(mut vm, (ptr2 + 0x40u32).to_u64(), 0u32)
+    t00260c10_put_be32(mut vm, (ptr2 + 4u32).to_u64(), 2u32)
+    vm[(object_ea + 0x29u32).to_u64()] = 0u8
+    vm[(object_ea + 0x2B4u32).to_u64()] = 0u8
+    t00260c10_put_be32(mut vm, (object_ea + 0x304u32).to_u64(), 7u32)
+    let out2: [u32; 8] = [0u32; 8]
+    assert t00260c10_probe(vm, object_ea, mut out2) == 0i32
+    assert out2[PPU00260C10_ENTRY_PTR] == ptr2
+    assert out2[PPU00260C10_ENTRY_FIELD40] == 0u32
+    assert out2[PPU00260C10_ENTRY_BIT0] == 0u32
+    assert out2[PPU00260C10_ENTRY_FLAG29] == 0u32
+    assert out2[PPU00260C10_ENTRY_MODE2B4] == 0u32
+    assert out2[PPU00260C10_ENTRY_CTRL304] == 7u32
+
+    // OOB object, OOB pointed-to structure, short output slice.
+    let small_out: [u32; 5] = [0u32; 5]
+    assert t00260c10_probe(vm, object_ea, mut small_out) == -1i32
+    assert t00260c10_probe(vm, 0x0E00u32, mut out2) == -1i32
+    let ptr_bad: u32 = 0x0FF0u32
+    t00260c10_put_be32(mut vm, (object_ea + 8u32).to_u64(), ptr_bad)
+    assert t00260c10_probe(vm, object_ea, mut out2) == -1i32
+
+    // Marker clears: zero the exact field, preserve neighbors, reject OOB.
+    let base: u32 = 0x100u32
+    t00260c10_put_be32(mut vm, (base + 0x7D8u32).to_u64(), 0xFFFFFFFFu32)
+    vm[(base + 0x7D8u32).to_u64() - 1u64] = 0x5Au8
+    vm[(base + 0x7D8u32).to_u64() + 4u64] = 0x5Au8
+    assert t00260c10_clear_pre(mut vm, base) == 0i32
+    assert t00260c10_get_be32(vm, (base + 0x7D8u32).to_u64()) == 0u32
+    assert vm[(base + 0x7D8u32).to_u64() - 1u64] == 0x5Au8
+    assert vm[(base + 0x7D8u32).to_u64() + 4u64] == 0x5Au8
+
+    vm[(base + 0x8FCu32).to_u64()] = 0xFFu8
+    vm[(base + 0x8FCu32).to_u64() - 1u64] = 0x33u8
+    vm[(base + 0x8FCu32).to_u64() + 1u64] = 0x44u8
+    assert t00260c10_clear_post(mut vm, base) == 0i32
+    assert vm[(base + 0x8FCu32).to_u64()] == 0u8
+    assert vm[(base + 0x8FCu32).to_u64() - 1u64] == 0x33u8
+    assert vm[(base + 0x8FCu32).to_u64() + 1u64] == 0x44u8
+
+    assert t00260c10_clear_pre(mut vm, 0x0900u32) == -1i32
+    assert t00260c10_clear_post(mut vm, 0x0900u32) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// 6. List begin / list next
+// ----------------------------------------------------------------------------
+
+test "00260c10 list_begin and list_next walk nodes and handle empty list" {
+    let vm: [u8; 0x1000] = [0u8; 0x1000]
+    let owner_slot: u32 = 0x100u32
+    let owner_ea: u32 = 0x200u32
+    let head_slot: u32 = 0x110u32
+    let pair: u32 = 0x180u32
+    let n1: u32 = 0x300u32
+    let n2: u32 = 0x340u32
+    let n3: u32 = 0x380u32
+
+    t00260c10_put_be32(mut vm, owner_slot.to_u64(), owner_ea)
+    t00260c10_put_be32(mut vm, (owner_ea + 8u32).to_u64(), n1)
+    t00260c10_put_be32(mut vm, (n1 + 8u32).to_u64(), n2)
+    t00260c10_put_be32(mut vm, (n2 + 8u32).to_u64(), n3)
+    t00260c10_put_be32(mut vm, (n3 + 8u32).to_u64(), 0u32)
+    t00260c10_put_be32(mut vm, head_slot.to_u64(), 0x999u32)
+
+    let out: [u32; 4] = [0u32; 4]
+    assert t00260c10_list_begin(mut vm, owner_slot, head_slot, pair, mut out) == 0i32
+    assert out[PPU00260C10_LIST_OUT_NODE] == n1
+    assert out[PPU00260C10_LIST_OUT_SAVED_HEAD] == 0x999u32
+    assert out[PPU00260C10_LIST_OUT_FIRST_SLOT] == owner_ea + 8u32
+    assert t00260c10_get_be32(vm, pair.to_u64()) == n1 + 8u32
+    assert t00260c10_get_be32(vm, pair.to_u64() + 4u64) == 0x999u32
+    assert t00260c10_get_be32(vm, head_slot.to_u64()) == pair
+
+    let next_out: [u32; 2] = [0u32; 2]
+    assert t00260c10_list_next(mut vm, pair, mut next_out) == 0i32
+    assert next_out[0] == n2
+    assert t00260c10_get_be32(vm, pair.to_u64()) == n2 + 8u32
+    assert t00260c10_list_next(mut vm, pair, mut next_out) == 0i32
+    assert next_out[0] == n3
+    assert t00260c10_get_be32(vm, pair.to_u64()) == n3 + 8u32
+    assert t00260c10_list_next(mut vm, pair, mut next_out) == 0i32
+    assert next_out[0] == 0u32
+    assert t00260c10_get_be32(vm, pair.to_u64()) == 8u32
+
+    // Empty list: first cursor slot contains 0; pair[0] becomes 0+8.
+    t00260c10_put_be32(mut vm, (owner_ea + 8u32).to_u64(), 0u32)
+    t00260c10_put_be32(mut vm, head_slot.to_u64(), 0x777u32)
+    let empty_out: [u32; 4] = [0u32; 4]
+    assert t00260c10_list_begin(mut vm, owner_slot, head_slot, pair, mut empty_out) == 0i32
+    assert empty_out[PPU00260C10_LIST_OUT_NODE] == 0u32
+    assert empty_out[PPU00260C10_LIST_OUT_SAVED_HEAD] == 0x777u32
+    assert t00260c10_get_be32(vm, pair.to_u64()) == 8u32
+    assert t00260c10_get_be32(vm, head_slot.to_u64()) == pair
+
+    // OOB cases.
+    let tiny: [u8; 0x200] = [0u8; 0x200]
+    assert t00260c10_list_begin(mut tiny, 0x1FEu32, 0x10u32, 0x20u32, mut out) == -1i32
+    assert t00260c10_list_begin(mut tiny, 0x10u32, 0x1FEu32, 0x20u32, mut out) == -1i32
+    assert t00260c10_list_begin(mut tiny, 0x10u32, 0x14u32, 0x1FCu32, mut out) == -1i32
+    let short_out: [u32; 2] = [0u32; 2]
+    assert t00260c10_list_begin(mut tiny, 0x10u32, 0x14u32, 0x20u32, mut short_out) == -1i32
+    // owner_ea + 8 points past the end.
+    t00260c10_put_be32(mut tiny, 0x10u64, 0x1F8u32)
+    assert t00260c10_list_begin(mut tiny, 0x10u32, 0x14u32, 0x20u32, mut out) == -1i32
+
+    // list_next OOB: cursor slot OOB and output slice too short.
+    t00260c10_put_be32(mut tiny, 0x20u64, 0x1000u32)
+    assert t00260c10_list_next(mut tiny, 0x20u32, mut next_out) == -1i32
+    assert t00260c10_list_next(mut tiny, 0x1FEu32, mut next_out) == -1i32
+    let no_out: [u32; 0] = []
+    assert t00260c10_list_next(mut tiny, 0x20u32, mut no_out) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// 7. Node precheck branches
+// ----------------------------------------------------------------------------
+
+test "00260c10 node_precheck classifies skip/nonneg/negative and writes active slot" {
+    let vm: [u8; 0x800] = [0u8; 0x800]
+    let node: u32 = 0x300u32
+    let active: u32 = 0x100u32
+    let out: [u32; 4] = [0u32; 4]
+    t00260c10_put_be32(mut vm, active.to_u64(), 0xAAAAu32)
+
+    // node+0x14 == 0 -> SKIP, no active slot write.
+    t00260c10_put_be32(mut vm, (node + 0x14u32).to_u64(), 0u32)
+    t00260c10_put_be32(mut vm, node.to_u64(), 0xDEADBEEFu32)
+    assert t00260c10_precheck(mut vm, node, active, mut out) == 0i32
+    assert out[PPU00260C10_PRECHECK_OUT_KIND] == PPU00260C10_KIND_SKIP
+    assert out[PPU00260C10_PRECHECK_OUT_FIELD0] == 0xDEADBEEFu32
+    assert t00260c10_get_be32(vm, active.to_u64()) == 0xAAAAu32
+
+    // node+0x14 != 0 and field0 == 0 -> NONNEG, active slot written.
+    t00260c10_put_be32(mut vm, (node + 0x14u32).to_u64(), 1u32)
+    t00260c10_put_be32(mut vm, node.to_u64(), 0u32)
+    assert t00260c10_precheck(mut vm, node, active, mut out) == 0i32
+    assert out[PPU00260C10_PRECHECK_OUT_KIND] == PPU00260C10_KIND_NONNEG
+    assert out[PPU00260C10_PRECHECK_OUT_FIELD0] == 0u32
+    assert t00260c10_get_be32(vm, active.to_u64()) == node
+
+    // Positive field0 -> NONNEG.
+    t00260c10_put_be32(mut vm, node.to_u64(), 0x7FFFFFFFu32)
+    assert t00260c10_precheck(mut vm, node, active, mut out) == 0i32
+    assert out[PPU00260C10_PRECHECK_OUT_KIND] == PPU00260C10_KIND_NONNEG
+    assert out[PPU00260C10_PRECHECK_OUT_FIELD0] == 0x7FFFFFFFu32
+    assert t00260c10_get_be32(vm, active.to_u64()) == node
+
+    // Negative field0 (sign bit set) -> NEGATIVE, active slot unchanged.
+    t00260c10_put_be32(mut vm, active.to_u64(), 0x5555u32)
+    t00260c10_put_be32(mut vm, node.to_u64(), 0x80000000u32)
+    assert t00260c10_precheck(mut vm, node, active, mut out) == 0i32
+    assert out[PPU00260C10_PRECHECK_OUT_KIND] == PPU00260C10_KIND_NEGATIVE
+    assert out[PPU00260C10_PRECHECK_OUT_FIELD0] == 0x80000000u32
+    assert t00260c10_get_be32(vm, active.to_u64()) == 0x5555u32
+
+    t00260c10_put_be32(mut vm, node.to_u64(), 0xFFFFFFFFu32)
+    assert t00260c10_precheck(mut vm, node, active, mut out) == 0i32
+    assert out[PPU00260C10_PRECHECK_OUT_KIND] == PPU00260C10_KIND_NEGATIVE
+    assert out[PPU00260C10_PRECHECK_OUT_FIELD0] == 0xFFFFFFFFu32
+
+    // OOB node fields, OOB active slot, short output slice.
+    let small: [u8; 0x100] = [0u8; 0x100]
+    assert t00260c10_precheck(mut small, 0x0FCu32, 0x10u32, mut out) == -1i32
+    let short_out: [u32; 1] = [0u32; 1]
+    assert t00260c10_precheck(mut vm, node, active, mut short_out) == -1i32
+    // Valid node but active slot write OOB (only reached for nonnegative).
+    let edge_vm: [u8; 0x100] = [0u8; 0x100]
+    t00260c10_put_be32(mut edge_vm, 0x10u64, 0u32)
+    t00260c10_put_be32(mut edge_vm, 0x24u64, 1u32) // node 0x10 + 0x14 = 0x24
+    let edge_out: [u32; 2] = [0u32; 2]
+    assert t00260c10_precheck(mut edge_vm, 0x10u32, 0x0FEu32, mut edge_out) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// 8. Queue prepare / append arithmetic and bounds
+// ----------------------------------------------------------------------------
+
+test "00260c10 queue_prepare compares cursor+4 unsigned and queue_append writes slots" {
+    let vm: [u8; 0x4000] = [0u8; 0x4000]
+    let mgr: u32 = 0x200u32
+    let table_slot: u32 = 0x100u32
+    let table_base: u32 = 0x1000u32
+    let array_base: u32 = 0x2000u32
+    let limit_off = (mgr + 0x858u32).to_u64()
+    let cursor_off = (mgr + 0x85Cu32).to_u64()
+    t00260c10_put_be32(mut vm, table_slot.to_u64(), table_base)
+    t00260c10_put_be32(mut vm, (table_base + 0x700u32).to_u64(), array_base)
+
+    let qout: [u32; 4] = [0u32; 4]
+    // cursor + 4 == limit -> not less than -> 0.
+    t00260c10_put_be32(mut vm, cursor_off, 0x2100u32)
+    t00260c10_put_be32(mut vm, limit_off, 0x2104u32)
+    assert t00260c10_queue_prepare(vm, mgr, table_slot, mut qout) == 0i32
+    assert qout[PPU00260C10_QPREP_OUT_TABLE_BASE] == table_base
+    assert qout[PPU00260C10_QPREP_OUT_CURSOR] == 0x2100u32
+    assert qout[PPU00260C10_QPREP_OUT_LIMIT] == 0x2104u32
+    assert qout[PPU00260C10_QPREP_OUT_NEXT_CURSOR] == 0x2104u32
+
+    // cursor + 4 < limit -> 1.
+    t00260c10_put_be32(mut vm, limit_off, 0x2105u32)
+    assert t00260c10_queue_prepare(vm, mgr, table_slot, mut qout) == 1i32
+    // cursor + 4 > limit -> 0.
+    t00260c10_put_be32(mut vm, limit_off, 0x2103u32)
+    assert t00260c10_queue_prepare(vm, mgr, table_slot, mut qout) == 0i32
+    // Wrapping cursor+4: 0xFFFFFFFC + 4 == 0.
+    t00260c10_put_be32(mut vm, cursor_off, 0xFFFFFFFCu32)
+    t00260c10_put_be32(mut vm, limit_off, 0x00000001u32)
+    assert t00260c10_queue_prepare(vm, mgr, table_slot, mut qout) == 1i32
+    assert qout[PPU00260C10_QPREP_OUT_NEXT_CURSOR] == 0u32
+    t00260c10_put_be32(mut vm, limit_off, 0u32)
+    assert t00260c10_queue_prepare(vm, mgr, table_slot, mut qout) == 0i32
+
+    // queue_append with field0 = 0xFFFFFFFF -> ~ = 0 -> entry 0x2000.
+    let node: u32 = 0x300u32
+    t00260c10_put_be32(mut vm, node.to_u64(), 0xFFFFFFFFu32)
+    t00260c10_put_be32(mut vm, cursor_off, 0x2100u32)
+    t00260c10_put_be32(mut vm, 0x2100u64, 0xDEADBEEFu32)
+    t00260c10_put_be32(mut vm, 0x2038u64, 0x11111111u32)
+    assert t00260c10_queue_append(mut vm, node, table_base, mgr) == 0i32
+    assert t00260c10_get_be32(vm, 0x2038u64) == 0x2100u32
+    assert t00260c10_get_be32(vm, cursor_off) == 0x2104u32
+    assert t00260c10_get_be32(vm, 0x2100u64) == 0u32
+    // Neighbor slot untouched.
+    assert t00260c10_get_be32(vm, 0x203Cu64) == 0u32
+
+    // field0 = 0xFFFFFFFE -> inv = 1 -> off4=0x10, off6=0x40 -> entry 0x2050,
+    // slot at entry+0x38 = 0x2088.
+    t00260c10_put_be32(mut vm, node.to_u64(), 0xFFFFFFFEu32)
+    t00260c10_put_be32(mut vm, cursor_off, 0x2200u32)
+    t00260c10_put_be32(mut vm, 0x2200u64, 0xCAFEBABEu32)
+    t00260c10_put_be32(mut vm, 0x2088u64, 0x22222222u32)
+    assert t00260c10_queue_append(mut vm, node, table_base, mgr) == 0i32
+    assert t00260c10_get_be32(vm, 0x2088u64) == 0x2200u32
+    assert t00260c10_get_be32(vm, cursor_off) == 0x2204u32
+    assert t00260c10_get_be32(vm, 0x2200u64) == 0u32
+
+    // field0 = 0xFFFFFFF0 -> inv = 0xF -> off4=0xF0, off6=0x3C0,
+    // sum=0x4B0 -> entry 0x24B0, slot at 0x24E8.
+    t00260c10_put_be32(mut vm, node.to_u64(), 0xFFFFFFF0u32)
+    t00260c10_put_be32(mut vm, cursor_off, 0x2300u32)
+    t00260c10_put_be32(mut vm, 0x2300u64, 0x33333333u32)
+    t00260c10_put_be32(mut vm, 0x24E8u64, 0x44444444u32)
+    assert t00260c10_queue_append(mut vm, node, table_base, mgr) == 0i32
+    assert t00260c10_get_be32(vm, 0x24E8u64) == 0x2300u32
+    assert t00260c10_get_be32(vm, cursor_off) == 0x2304u32
+    assert t00260c10_get_be32(vm, 0x2300u64) == 0u32
+
+    // field0 = 0x80000000 -> inv = 0x7FFFFFFF:
+    // off4=0xFFFFFFF0, off6=0xFFFFFFC0, sum wraps to 0xFFFFFFB0;
+    // entry = 0x2000 + 0xFFFFFFB0 wraps to 0x1FB0, slot at 0x1FE8.
+    t00260c10_put_be32(mut vm, node.to_u64(), 0x80000000u32)
+    t00260c10_put_be32(mut vm, cursor_off, 0x2340u32)
+    t00260c10_put_be32(mut vm, 0x2340u64, 0x66666666u32)
+    t00260c10_put_be32(mut vm, 0x1FE8u64, 0x55555555u32)
+    assert t00260c10_queue_append(mut vm, node, table_base, mgr) == 0i32
+    assert t00260c10_get_be32(vm, 0x1FE8u64) == 0x2340u32
+    assert t00260c10_get_be32(vm, cursor_off) == 0x2344u32
+    assert t00260c10_get_be32(vm, 0x2340u64) == 0u32
+
+    // Cursor advances across the last valid word of vm.
+    t00260c10_put_be32(mut vm, node.to_u64(), 0xFFFFFFFFu32)
+    t00260c10_put_be32(mut vm, cursor_off, 0x3FFCu32)
+    t00260c10_put_be32(mut vm, 0x3FFCu64, 0x55555555u32)
+    assert t00260c10_queue_append(mut vm, node, table_base, mgr) == 0i32
+    assert t00260c10_get_be32(vm, cursor_off) == 0x4000u32
+    assert t00260c10_get_be32(vm, 0x3FFCu64) == 0u32
+
+    // queue_prepare OOB checks.
+    let short_q: [u32; 3] = [0u32; 3]
+    assert t00260c10_queue_prepare(vm, mgr, table_slot, mut short_q) == -1i32
+    assert t00260c10_queue_prepare(vm, 0x3800u32, table_slot, mut qout) == -1i32
+    assert t00260c10_queue_prepare(vm, mgr, 0x3FFEu32, mut qout) == -1i32
+
+    // queue_append OOB checks must not partially mutate.
+    let sentinel_cursor: u32 = 0x2400u32
+    t00260c10_put_be32(mut vm, node.to_u64(), 0xFFFFFFFEu32)
+    t00260c10_put_be32(mut vm, cursor_off, sentinel_cursor)
+    t00260c10_put_be32(mut vm, sentinel_cursor.to_u64(), 0xABCDEF01u32)
+    // node OOB.
+    assert t00260c10_queue_append(mut vm, 0x3FFEu32, table_base, mgr) == -1i32
+    // table_base+0x700 OOB.
+    assert t00260c10_queue_append(mut vm, node, 0x3FFCu32, mgr) == -1i32
+    // mgr+0x85C OOB.
+    assert t00260c10_queue_append(mut vm, node, table_base, 0x37F0u32) == -1i32
+    // entry target OOB (array_base near end).
+    t00260c10_put_be32(mut vm, (table_base + 0x700u32).to_u64(), 0x3F80u32)
+    assert t00260c10_queue_append(mut vm, node, table_base, mgr) == -1i32
+    assert t00260c10_get_be32(vm, cursor_off) == sentinel_cursor
+    assert t00260c10_get_be32(vm, sentinel_cursor.to_u64()) == 0xABCDEF01u32
+    // old cursor target OOB (entry valid, cursor outside vm).
+    t00260c10_put_be32(mut vm, (table_base + 0x700u32).to_u64(), array_base)
+    t00260c10_put_be32(mut vm, cursor_off, 0x9000u32)
+    t00260c10_put_be32(mut vm, 0x2088u64, 0x77777777u32)
+    assert t00260c10_queue_append(mut vm, node, table_base, mgr) == -1i32
+    assert t00260c10_get_be32(vm, 0x2088u64) == 0x77777777u32
+    assert t00260c10_get_be32(vm, cursor_off) == 0x9000u32
+}
+
+// ----------------------------------------------------------------------------
+// 9. Queue post flag, node finish, and OOB behavior
+// ----------------------------------------------------------------------------
+
+test "00260c10 queue_post_flag and node_finish cover writes and bounds" {
+    let vm: [u8; 0x1000] = [0u8; 0x1000]
+    let object: u32 = 0x100u32
+    let node: u32 = 0x300u32
+    let pair: u32 = 0x180u32
+    let next_node: u32 = 0x340u32
+
+    // queue_post_flag reads byte object+0x29.
+    vm[(object + 0x29u32).to_u64()] = 0u8
+    assert t00260c10_queue_post_flag(vm, object) == 0i32
+    vm[(object + 0x29u32).to_u64()] = 0xFFu8
+    assert t00260c10_queue_post_flag(vm, object) == 1i32
+    assert t00260c10_queue_post_flag(vm, 0x0FF0u32) == -1i32
+
+    // node_finish: pair[0] is the cursor slot (node+8) holding next_node.
+    t00260c10_put_be32(mut vm, pair.to_u64(), node + 8u32)
+    t00260c10_put_be32(mut vm, (node + 8u32).to_u64(), next_node)
+    t00260c10_put_be32(mut vm, (node + 0x40u32).to_u64(), 0xAAAAAAAAu32)
+    t00260c10_put_be32(mut vm, (node + 0x50u32).to_u64(), 0xBBBBBBBBu32)
+    let out: [u32; 2] = [0u32; 2]
+    assert t00260c10_node_finish(mut vm, node, pair, mut out) == 0i32
+    assert out[PPU00260C10_NEXT_OUT_NODE] == next_node
+    assert t00260c10_get_be32(vm, (node + 0x50u32).to_u64()) == node + 0x10u32
+    assert t00260c10_get_be32(vm, (node + 0x40u32).to_u64()) == 0u32
+    assert t00260c10_get_be32(vm, pair.to_u64()) == next_node + 8u32
+
+    // next == 0 terminates the walk (pair[0] = 8).
+    t00260c10_put_be32(mut vm, pair.to_u64(), node + 8u32)
+    t00260c10_put_be32(mut vm, (node + 8u32).to_u64(), 0u32)
+    assert t00260c10_node_finish(mut vm, node, pair, mut out) == 0i32
+    assert out[0] == 0u32
+    assert t00260c10_get_be32(vm, pair.to_u64()) == 8u32
+
+    // OOB checks are clean and do not write node fields.
+    let short_out: [u32; 0] = []
+    assert t00260c10_node_finish(mut vm, node, pair, mut short_out) == -1i32
+    assert t00260c10_node_finish(mut vm, node, 0x0FFEu32, mut out) == -1i32
+    // Cursor slot EA out of bounds.
+    t00260c10_put_be32(mut vm, pair.to_u64(), 0x2000u32)
+    t00260c10_put_be32(mut vm, (node + 0x50u32).to_u64(), 0x12345678u32)
+    assert t00260c10_node_finish(mut vm, node, pair, mut out) == -1i32
+    assert t00260c10_get_be32(vm, (node + 0x50u32).to_u64()) == 0x12345678u32
+    // node+0x50 out of bounds (node near end of vm).
+    t00260c10_put_be32(mut vm, pair.to_u64(), node + 8u32)
+    t00260c10_put_be32(mut vm, (node + 8u32).to_u64(), next_node)
+    assert t00260c10_node_finish(mut vm, 0x0FBCu32, pair, mut out) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// 10. Full simulated mixed-kind list walk (C orchestration contract)
+// ----------------------------------------------------------------------------
+
+test "00260c10 full mixed-kind list walk exercises all pure phases" {
+    let vm: [u8; 0x4000] = [0u8; 0x4000]
+    let owner_slot: u32 = 0x100u32
+    let owner_ea: u32 = 0x200u32
+    let head_slot: u32 = 0x110u32
+    let active_slot: u32 = 0x120u32
+    let table_slot: u32 = 0x130u32
+    let marker_base: u32 = 0x140u32
+    let pair: u32 = 0x180u32
+    let mgr: u32 = 0x300u32
+    let table_base: u32 = 0x1000u32
+    let array_base: u32 = 0x2000u32
+    let object: u32 = 0x700u32
+
+    let node_a: u32 = 0x400u32
+    let node_b: u32 = 0x480u32
+    let node_c: u32 = 0x500u32
+    let node_d: u32 = 0x580u32
+    let node_e: u32 = 0x600u32
+
+    t00260c10_put_be32(mut vm, owner_slot.to_u64(), owner_ea)
+    t00260c10_put_be32(mut vm, (owner_ea + 8u32).to_u64(), node_a)
+    t00260c10_put_be32(mut vm, head_slot.to_u64(), 0x777u32)
+    t00260c10_put_be32(mut vm, active_slot.to_u64(), 0xAAAAu32)
+    t00260c10_put_be32(mut vm, table_slot.to_u64(), table_base)
+    t00260c10_put_be32(mut vm, (table_base + 0x700u32).to_u64(), array_base)
+    t00260c10_put_be32(mut vm, (mgr + 0x858u32).to_u64(), 0x2900u32)
+    t00260c10_put_be32(mut vm, (mgr + 0x85Cu32).to_u64(), 0x2800u32)
+    vm[(object + 0x29u32).to_u64()] = 1u8
+    vm[(marker_base + 0x8FCu32).to_u64()] = 0x99u8
+
+    // Chain A -> B -> C -> D -> E -> 0.
+    t00260c10_put_be32(mut vm, (node_a + 8u32).to_u64(), node_b)
+    t00260c10_put_be32(mut vm, (node_b + 8u32).to_u64(), node_c)
+    t00260c10_put_be32(mut vm, (node_c + 8u32).to_u64(), node_d)
+    t00260c10_put_be32(mut vm, (node_d + 8u32).to_u64(), node_e)
+    t00260c10_put_be32(mut vm, (node_e + 8u32).to_u64(), 0u32)
+
+    // A: skip branch (node+0x14 == 0).
+    t00260c10_put_be32(mut vm, (node_a + 0x14u32).to_u64(), 0u32)
+    t00260c10_put_be32(mut vm, node_a.to_u64(), 1u32)
+    // B: nonnegative indirect branch, field0 = 5.
+    t00260c10_put_be32(mut vm, (node_b + 0x14u32).to_u64(), 1u32)
+    t00260c10_put_be32(mut vm, node_b.to_u64(), 5u32)
+    // C: negative queue branch, field0 = 0xFFFFFFFF -> entry slot 0x2038.
+    t00260c10_put_be32(mut vm, (node_c + 0x14u32).to_u64(), 1u32)
+    t00260c10_put_be32(mut vm, node_c.to_u64(), 0xFFFFFFFFu32)
+    // D: negative queue branch, field0 = 0xFFFFFFFE -> entry slot 0x2088.
+    t00260c10_put_be32(mut vm, (node_d + 0x14u32).to_u64(), 1u32)
+    t00260c10_put_be32(mut vm, node_d.to_u64(), 0xFFFFFFFEu32)
+    // E: nonnegative indirect branch, field0 = 0.
+    t00260c10_put_be32(mut vm, (node_e + 0x14u32).to_u64(), 1u32)
+    t00260c10_put_be32(mut vm, node_e.to_u64(), 0u32)
+
+    let list_out: [u32; 4] = [0u32; 4]
+    assert t00260c10_list_begin(mut vm, owner_slot, head_slot, pair, mut list_out) == 0i32
+    let current: u32 = list_out[PPU00260C10_LIST_OUT_NODE]
+    assert current == node_a
+
+    let pre_out: [u32; 4] = [0u32; 4]
+    let next_out: [u32; 2] = [0u32; 2]
+    let qprep_out: [u32; 4] = [0u32; 4]
+    let node = current
+    let running: bool = true
+
+    while running {
+        assert t00260c10_precheck(mut vm, node, active_slot, mut pre_out) == 0i32
+        let kind = pre_out[PPU00260C10_PRECHECK_OUT_KIND]
+        if kind == PPU00260C10_KIND_SKIP {
+            // Caller would invoke func_000B0720 here, then loc_00260E78.
+            assert t00260c10_list_next(mut vm, pair, mut next_out) == 0i32
+            node = next_out[0]
+            if node == 0u32 { running = false }
+        } else if kind == PPU00260C10_KIND_NONNEG {
+            // Active slot was written by precheck; caller invokes indirect call.
+            assert t00260c10_get_be32(vm, active_slot.to_u64()) == node
+            assert t00260c10_node_finish(mut vm, node, pair, mut next_out) == 0i32
+            node = next_out[0]
+            if node == 0u32 { running = false }
+        } else {
+            assert kind == PPU00260C10_KIND_NEGATIVE
+            let prep_rc = t00260c10_queue_prepare(vm, mgr, table_slot, mut qprep_out)
+            assert prep_rc == 1i32
+            assert qprep_out[PPU00260C10_QPREP_OUT_TABLE_BASE] == table_base
+            // Simulate func_003AA4C0 bumping the queue cursor on the first
+            // negative node only (C's reload path).
+            if node == node_c {
+                t00260c10_put_be32(mut vm, (mgr + 0x85Cu32).to_u64(), 0x2820u32)
+            }
+            let tb = qprep_out[PPU00260C10_QPREP_OUT_TABLE_BASE]
+            assert t00260c10_queue_append(mut vm, node, tb, mgr) == 0i32
+            let post = t00260c10_queue_post_flag(vm, object)
+            if post == 1i32 {
+                // Caller would invoke func_004198F0 here, then clear r15+0x8FC.
+                assert t00260c10_clear_post(mut vm, marker_base) == 0i32
+            }
+            assert t00260c10_node_finish(mut vm, node, pair, mut next_out) == 0i32
+            node = next_out[0]
+            if node == 0u32 { running = false }
+        }
+    }
+
+    // A was skipped: its finish fields stay zero.
+    assert t00260c10_get_be32(vm, (node_a + 0x50u32).to_u64()) == 0u32
+    assert t00260c10_get_be32(vm, (node_a + 0x40u32).to_u64()) == 0u32
+    // B, C, D, E all received finish bookkeeping.
+    assert t00260c10_get_be32(vm, (node_b + 0x50u32).to_u64()) == node_b + 0x10u32
+    assert t00260c10_get_be32(vm, (node_b + 0x40u32).to_u64()) == 0u32
+    assert t00260c10_get_be32(vm, (node_c + 0x50u32).to_u64()) == node_c + 0x10u32
+    assert t00260c10_get_be32(vm, (node_c + 0x40u32).to_u64()) == 0u32
+    assert t00260c10_get_be32(vm, (node_d + 0x50u32).to_u64()) == node_d + 0x10u32
+    assert t00260c10_get_be32(vm, (node_d + 0x40u32).to_u64()) == 0u32
+    assert t00260c10_get_be32(vm, (node_e + 0x50u32).to_u64()) == node_e + 0x10u32
+    assert t00260c10_get_be32(vm, (node_e + 0x40u32).to_u64()) == 0u32
+    // Last nonnegative node was E.
+    assert t00260c10_get_be32(vm, active_slot.to_u64()) == node_e
+    // C used slot 0x2038 with reloaded cursor 0x2820; D used 0x2088 with 0x2824.
+    assert t00260c10_get_be32(vm, 0x2038u64) == 0x2820u32
+    assert t00260c10_get_be32(vm, 0x2088u64) == 0x2824u32
+    assert t00260c10_get_be32(vm, (mgr + 0x85Cu32).to_u64()) == 0x2828u32
+    assert t00260c10_get_be32(vm, 0x2820u64) == 0u32
+    assert t00260c10_get_be32(vm, 0x2824u64) == 0u32
+    // Both negative nodes saw object+0x29 != 0, so the post marker was cleared.
+    assert vm[(marker_base + 0x8FCu32).to_u64()] == 0u8
+    // Walk termination state.
+    assert node == 0u32
+    assert t00260c10_get_be32(vm, pair.to_u64()) == 8u32
+    assert t00260c10_get_be32(vm, pair.to_u64() + 4u64) == 0x777u32
+    assert t00260c10_get_be32(vm, head_slot.to_u64()) == pair
+}

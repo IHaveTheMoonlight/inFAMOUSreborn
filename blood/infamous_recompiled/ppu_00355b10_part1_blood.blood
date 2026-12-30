@@ -1,0 +1,1041 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Portable Blood 0.0.28 rewrite of PPU func_00355B10
+//   (ppu_native_00355B10, infamous-recomp/ppu_native_hot.h lines 9920-10120)
+//
+// The lifted function is a vector-math helper with two indirect calls.  It
+// takes r3 (64-byte destination matrix), r4 (object base), r2 (TOC), and r1
+// (stack pointer).  It copies/zeros a 64-byte local stack buffer, resolves up
+// to two vtable/OPD targets, and runs a four-vector float32 add/mask phase
+// after the second call.
+//
+// All pure-memory, setup, bounds-check and SIMD phases are ported 1:1 into
+// hardware-agnostic kernels operating on a flat guest-memory byte slice
+// (`vm`).  Every kernel:
+//   - uses portable `std.bytes` big-endian u32/u64 loads and stores,
+//   - uses portable `std.simd.f32x4` for the exact unfused float32 lane adds,
+//   - reproduces 32-bit guest EA wrapping and `ea & ~0xF` VMX alignment masks,
+//   - validates every guest range before mutating `vm` (atomic on OOB),
+//   - allocates nothing (`@budget(max_heap_allocs: 0)`).
+//
+// External call boundaries:
+//   The two `ps3_indirect_call(ctx)` sites are factored into explicit call
+//   plans.  A driver performs the guest call and then continues with the next
+//   phase kernel:
+//
+//     setup (path == ZERO):
+//       zero_matrix -> second_call_plan -> [if should_call: call] ->
+//       post_second_call_simd -> epilogue
+//
+//     setup (path == CALL):
+//       first_call_plan -> [call] -> post_first_call ->
+//       second_call_plan -> [if should_call: call] ->
+//       post_second_call_simd -> epilogue
+//
+//   `post_second_call_simd` is skipped when `second_call_plan.should_call` is
+//   false; the buffer produced by the zero/first-call phase then flows directly
+//   into the epilogue, exactly as in the lifted control flow.
+//
+// Stack frame layout (relative to frame = sp - 0x150):
+//   +0x00 : saved backchain (original sp, BE u64)
+//   +0x28 : saved TOC argument slot before each indirect call (BE u64)
+//   +0x70 : 4x16B vectors consumed by the post-second-call SIMD phase
+//   +0xB0 : 4x16B argument buffer passed as r3 to the first indirect call
+//   +0xF0 : 4x16B local matrix buffer (r31)
+//   +0x130..+0x148 : saved cs28..cs31 (BE u64)
+//   +0x160 : saved LR (BE u64)
+//
+// Object layout (big-endian):
+//   object + 0x1C : pointer used for the second indirect-call target
+//   object + 0x60 : signed 32-bit value sign-extended into call r5
+//   object + 0xF4 : pointer used for the first indirect-call target
+//
+// Indirect call target chains:
+//   first : r10 = be32[obj+0xF4]
+//           r9  = be32[r10+0x00]
+//           r11 = be32[r9+0x10]
+//           ctr = be32[r11+0x00], callee TOC = be32[r11+0x04]
+//   second: r9b = be32[obj+0x1C]
+//           r11 = be32[r9b+0x00]
+//           p   = be32[r11+0x50]
+//           ctr = be32[p+0x00], callee TOC = be32[p+0x04]
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Status, paths, offsets and ABI constants
+// ----------------------------------------------------------------------------
+
+pub const PPU00355B10_STATUS_OK: i32 = 0i32
+pub const PPU00355B10_STATUS_OOB: i32 = -1i32
+
+pub const PPU00355B10_PATH_ZERO: u32 = 0u32
+pub const PPU00355B10_PATH_CALL: u32 = 1u32
+
+pub const PPU00355B10_FRAME_SIZE: u32 = 0x150u32
+pub const PPU00355B10_FRAME_TOC_SAVE_OFF: u32 = 0x28u32
+pub const PPU00355B10_FRAME_VEC_70_OFF: u32 = 0x70u32
+pub const PPU00355B10_FRAME_ARG_BUF_OFF: u32 = 0xB0u32
+pub const PPU00355B10_FRAME_MATRIX_OFF: u32 = 0xF0u32
+pub const PPU00355B10_FRAME_CS28_OFF: u32 = 0x130u32
+pub const PPU00355B10_FRAME_CS29_OFF: u32 = 0x138u32
+pub const PPU00355B10_FRAME_CS30_OFF: u32 = 0x140u32
+pub const PPU00355B10_FRAME_CS31_OFF: u32 = 0x148u32
+pub const PPU00355B10_FRAME_LR_SAVE_OFF: u32 = 0x160u32
+
+pub const PPU00355B10_OBJ_FIELD_1C: u32 = 0x1Cu32
+pub const PPU00355B10_OBJ_FIELD_60: u32 = 0x60u32
+pub const PPU00355B10_OBJ_FIELD_F4: u32 = 0xF4u32
+
+pub const PPU00355B10_TOC_GLOBAL_OFF: u32 = 0x7AF0u32
+pub const PPU00355B10_CONST_PTR_OFF: u32 = 0x7F7Cu32
+
+pub const PPU00355B10_CALL1_VTABLE_SLOT: u32 = 0x10u32
+pub const PPU00355B10_CALL2_VTABLE_SLOT: u32 = 0x50u32
+
+pub const PPU00355B10_LIVE_TOC: u32 = 0x0078BFC0u32
+pub const PPU00355B10_CONST_OPD_TOC: u64 = 0x0078BFC0u64
+
+pub const PPU00355B10_CR0_LT: u32 = 8u32
+pub const PPU00355B10_CR0_GT: u32 = 4u32
+pub const PPU00355B10_CR0_EQ: u32 = 2u32
+
+// ----------------------------------------------------------------------------
+// Result / boundary state records
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Ppu00355b10Setup {
+    pub ok: bool
+    pub path: u32
+    pub frame_u64: u64
+    pub frame_ea: u32
+    pub r31_ea: u32
+    pub r28_ea: u32
+    pub r29_ea: u32
+    pub r10: u32
+    pub r30: u32
+    pub cr0: u32
+    pub cr_out: u32
+}
+
+pub struct Ppu00355b10FirstCallPlan {
+    pub ok: bool
+    pub ctr: u32
+    pub callee_toc: u32
+    pub call_r3: u64
+    pub call_r3_ea: u32
+    pub call_r4: u64
+    pub call_r9: u64
+    pub call_r10: u64
+    pub call_r11: u64
+    pub call_cr: u32
+    pub toc_save_ea: u32
+    pub toc_saved: u64
+}
+
+pub struct Ppu00355b10SecondCallPlan {
+    pub ok: bool
+    pub should_call: bool
+    pub field_1c: u32
+    pub cr_out: u32
+    pub ctr: u32
+    pub callee_toc: u32
+    pub call_r3: u64
+    pub call_r3_ea: u32
+    pub call_r4: u64
+    pub call_r5: u64
+    pub call_r9: u64
+    pub call_r10: u64
+    pub call_r11: u64
+    pub call_cr: u32
+    pub gpr5_raw: u32
+    pub toc_save_ea: u32
+    pub toc_saved: u64
+}
+
+pub struct Ppu00355b10PostFirstCall {
+    pub ok: bool
+    pub v0: ps3_core.U128
+    pub v1: ps3_core.U128
+    pub v12: ps3_core.U128
+    pub v13: ps3_core.U128
+    pub live_toc: u32
+}
+
+// Vector locals after the post-second-call SIMD block.  The mapping to the
+// lifted VMX registers is exact:
+//   v0  = result stored at r31+0x30   v1  = result stored at r31+0x00
+//   v4  = zero                        v5  = loaded from r1+0x90
+//   v6  = loaded from r1+0x80         v7  = const word splatted x4
+//   v8  = lane-3 mask (0,0,0,~0)      v9  = lanes-0..2 mask (~0,~0,~0,0)
+//   v10 = loaded from r1+0x70         v11 = r1+0xA0 vector with lane3 = const word
+//   v12 = result stored at r31+0x20   v13 = result stored at r31+0x10
+pub struct Ppu00355b10VecState {
+    pub v0: ps3_core.U128
+    pub v1: ps3_core.U128
+    pub v4: ps3_core.U128
+    pub v5: ps3_core.U128
+    pub v6: ps3_core.U128
+    pub v7: ps3_core.U128
+    pub v8: ps3_core.U128
+    pub v9: ps3_core.U128
+    pub v10: ps3_core.U128
+    pub v11: ps3_core.U128
+    pub v12: ps3_core.U128
+    pub v13: ps3_core.U128
+}
+
+pub struct Ppu00355b10SimdResult {
+    pub ok: bool
+    pub state: Ppu00355b10VecState
+    pub const_word: u32
+}
+
+pub struct Ppu00355b10Epilogue {
+    pub ok: bool
+    pub saved_lr: u64
+    pub out_gpr0: u64
+    pub out_gpr1: u64
+    pub out_gpr3: u64
+    pub out_gpr8: u64
+    pub out_gpr9: u64
+    pub out_gpr10: u64
+    pub out_gpr11: u64
+    pub out_gpr28: u64
+    pub out_gpr29: u64
+    pub out_gpr30: u64
+    pub out_gpr31: u64
+    pub out_lr: u64
+    pub out_cr: u32
+    pub out_v0: ps3_core.U128
+    pub out_v1: ps3_core.U128
+    pub out_v13: ps3_core.U128
+    pub dest_r28_ea: u32
+}
+
+// ----------------------------------------------------------------------------
+// Private portable guest-memory / vector / PPC helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn ppu00355_range_ok(vm: [u8], ea: u32, width: u64) -> bool {
+    ea.to_u64() + width <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00355_ld32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00355_st32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00355_ld64(vm: [u8], ea: u32) -> u64 {
+    std.bytes.load_u64_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00355_st64(mut vm: [u8], ea: u32, value: u64) {
+    std.bytes.store_u64_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00355_align16(ea: u32) -> u32 {
+    ea & 0xFFFFFFF0u32
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00355_load_vec16(vm: [u8], ea: u32) -> ps3_core.U128 {
+    let aligned = ppu00355_align16(ea)
+    let off = aligned.to_u64()
+    ps3_core.U128 {
+        w0: std.bytes.load_u32_be(vm, off),
+        w1: std.bytes.load_u32_be(vm, off + 4u64),
+        w2: std.bytes.load_u32_be(vm, off + 8u64),
+        w3: std.bytes.load_u32_be(vm, off + 12u64),
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00355_store_vec16(mut vm: [u8], ea: u32, value: ps3_core.U128) {
+    let aligned = ppu00355_align16(ea)
+    let off = aligned.to_u64()
+    std.bytes.store_u32_be_slice(mut vm, off, value.w0)
+    std.bytes.store_u32_be_slice(mut vm, off + 4u64, value.w1)
+    std.bytes.store_u32_be_slice(mut vm, off + 8u64, value.w2)
+    std.bytes.store_u32_be_slice(mut vm, off + 12u64, value.w3)
+}
+
+@inline
+priv fn ppu00355_u128_to_f32x4(v: ps3_core.U128) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([
+        std.f32.from_bits(v.w0),
+        std.f32.from_bits(v.w1),
+        std.f32.from_bits(v.w2),
+        std.f32.from_bits(v.w3),
+    ])
+}
+
+@inline
+priv fn ppu00355_f32x4_to_u128(v: simd<f32, 4>) -> ps3_core.U128 {
+    let lanes = std.simd.f32x4.to_array(v)
+    ps3_core.U128 {
+        w0: std.f32.to_bits(lanes[0]),
+        w1: std.f32.to_bits(lanes[1]),
+        w2: std.f32.to_bits(lanes[2]),
+        w3: std.f32.to_bits(lanes[3]),
+    }
+}
+
+// Exact unfused lane-wise float32 add (`_mm_add_ps` on raw big-endian lanes).
+@inline
+@overflow(wrap)
+priv fn ppu00355_add_f32_lanes(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let fa = ppu00355_u128_to_f32x4(a)
+    let fb = ppu00355_u128_to_f32x4(b)
+    ppu00355_f32x4_to_u128(std.simd.f32x4.add(fa, fb))
+}
+
+// `_mm_shuffle_epi32(v, 0x00)`: splat the raw big-endian word at lane 0.
+@inline
+priv fn ppu00355_splat_lane0(v: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: v.w0,
+        w1: v.w0,
+        w2: v.w0,
+        w3: v.w0,
+    }
+}
+
+// `(v & ~mask_lane3) | (splat_w & mask_lane3)`.
+@inline
+priv fn ppu00355_blend_lane3(v: ps3_core.U128, word: u32) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: v.w0,
+        w1: v.w1,
+        w2: v.w2,
+        w3: word,
+    }
+}
+
+// `v & mask_lanes012`: zero lane 3 bits while keeping lanes 0..2 exact.
+@inline
+priv fn ppu00355_mask_lanes012(v: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: v.w0,
+        w1: v.w1,
+        w2: v.w2,
+        w3: 0u32,
+    }
+}
+
+@inline
+priv fn ppu00355_zero_vec() -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: 0u32,
+        w1: 0u32,
+        w2: 0u32,
+        w3: 0u32,
+    }
+}
+
+@inline
+priv fn ppu00355_lane3_mask() -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: 0u32,
+        w1: 0u32,
+        w2: 0u32,
+        w3: 0xFFFFFFFFu32,
+    }
+}
+
+@inline
+priv fn ppu00355_lanes012_mask() -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: 0xFFFFFFFFu32,
+        w1: 0xFFFFFFFFu32,
+        w2: 0xFFFFFFFFu32,
+        w3: 0u32,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00355_cr0_s32(value: u32) -> u32 {
+    if (value & 0x80000000u32) != 0u32 {
+        PPU00355B10_CR0_LT
+    } else if value == 0u32 {
+        PPU00355B10_CR0_EQ
+    } else {
+        PPU00355B10_CR0_GT
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00355_sign_extend_32(value: u32) -> u64 {
+    if (value & 0x80000000u32) != 0u32 {
+        0xFFFFFFFF00000000u64 | value.to_u64()
+    } else {
+        value.to_u64()
+    }
+}
+
+@inline
+priv fn ppu00355_empty_vec_state() -> Ppu00355b10VecState {
+    let z = ppu00355_zero_vec()
+    Ppu00355b10VecState {
+        v0: z,
+        v1: z,
+        v4: z,
+        v5: z,
+        v6: z,
+        v7: z,
+        v8: z,
+        v9: z,
+        v10: z,
+        v11: z,
+        v12: z,
+        v13: z,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1. Prologue / setup (ppu_native_00355B10 lines 9925-9955)
+//
+// Saves the incoming backchain, cs28..cs31 and LR into the -0x150 stack frame,
+// loads r10 = be32[obj+0xF4] and r30 = be32[TOC-0x7AF0], and encodes CR0 for
+// `cmpwi r10, 0`.  `path` is ZERO when r10 == 0 (loc_00355CD8) and CALL when
+// r10 != 0 (first indirect-call path).
+//
+// The lifted store/load order is preserved, including when an input field
+// aliases a saved frame slot.  All ranges are prevalidated; OOB returns
+// ok=false without touching `vm`.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00355b10_setup(
+    mut vm: [u8],
+    sp: u64,
+    toc: u64,
+    r3: u64,
+    r4: u64,
+    cs28: u64,
+    cs29: u64,
+    cs30: u64,
+    cs31: u64,
+    lr: u64,
+    cr_in: u32,
+) -> Ppu00355b10Setup {
+    let res = Ppu00355b10Setup {
+        ok: false,
+        path: PPU00355B10_PATH_ZERO,
+        frame_u64: 0u64,
+        frame_ea: 0u32,
+        r31_ea: 0u32,
+        r28_ea: 0u32,
+        r29_ea: 0u32,
+        r10: 0u32,
+        r30: 0u32,
+        cr0: 0u32,
+        cr_out: 0u32,
+    }
+
+    let frame_u64 = sp.wrapping_sub(PPU00355B10_FRAME_SIZE.to_u64())
+    let frame_ea = frame_u64.to_u32()
+    let r4_ea = r4.to_u32()
+    let toc_ea = toc.to_u32()
+    let field_f4_ea = r4_ea.wrapping_add(PPU00355B10_OBJ_FIELD_F4)
+    let toc_global_ea = toc_ea.wrapping_sub(PPU00355B10_TOC_GLOBAL_OFF)
+
+    let cs28_ea = frame_ea.wrapping_add(PPU00355B10_FRAME_CS28_OFF)
+    let cs29_ea = frame_ea.wrapping_add(PPU00355B10_FRAME_CS29_OFF)
+    let cs30_ea = frame_ea.wrapping_add(PPU00355B10_FRAME_CS30_OFF)
+    let cs31_ea = frame_ea.wrapping_add(PPU00355B10_FRAME_CS31_OFF)
+    let lr_ea = frame_ea.wrapping_add(PPU00355B10_FRAME_LR_SAVE_OFF)
+
+    if !ppu00355_range_ok(vm, field_f4_ea, 4u64)
+        || !ppu00355_range_ok(vm, toc_global_ea, 4u64)
+        || !ppu00355_range_ok(vm, frame_ea, 8u64)
+        || !ppu00355_range_ok(vm, cs28_ea, 8u64)
+        || !ppu00355_range_ok(vm, cs29_ea, 8u64)
+        || !ppu00355_range_ok(vm, cs30_ea, 8u64)
+        || !ppu00355_range_ok(vm, cs31_ea, 8u64)
+        || !ppu00355_range_ok(vm, lr_ea, 8u64) {
+        return res
+    }
+
+    // Exact lifted order: saves, r10 load, remaining saves, r30 load.
+    ppu00355_st64(mut vm, frame_ea, sp)
+    ppu00355_st64(mut vm, cs28_ea, cs28)
+    ppu00355_st64(mut vm, lr_ea, lr)
+    let r10 = ppu00355_ld32(vm, field_f4_ea)
+    ppu00355_st64(mut vm, cs29_ea, cs29)
+    let cr0 = ppu00355_cr0_s32(r10)
+    let cr_out = (cr_in & 0xFFFFFFF0u32) | cr0
+    ppu00355_st64(mut vm, cs30_ea, cs30)
+    ppu00355_st64(mut vm, cs31_ea, cs31)
+    let r30 = ppu00355_ld32(vm, toc_global_ea)
+
+    let path = if r10 == 0u32 {
+        PPU00355B10_PATH_ZERO
+    } else {
+        PPU00355B10_PATH_CALL
+    }
+    let r31_u64 = frame_u64.wrapping_add(PPU00355B10_FRAME_MATRIX_OFF.to_u64())
+
+    Ppu00355b10Setup {
+        ok: true,
+        path,
+        frame_u64,
+        frame_ea,
+        r31_ea: r31_u64.to_u32(),
+        r28_ea: r3.to_u32(),
+        r29_ea: r4_ea,
+        r10,
+        r30,
+        cr0,
+        cr_out,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2. First indirect-call target resolution (lines 9956-9978)
+//
+// Resolves the first vtable/OPD target from r10 = be32[obj+0xF4], saves the
+// caller TOC at frame+0x28, and returns the exact call ABI:
+//   ctr = code, gpr0 = code, gpr1 = frame_u64, gpr2 = callee_toc,
+//   gpr3 = frame+0xB0, gpr4 = r10, gpr9 = r9, gpr10 = r10, gpr11 = r11,
+//   CR = cr_in (already contains CR0 from setup).
+// Returns ok=false without writing on OOB.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00355b10_first_call_plan(
+    mut vm: [u8],
+    frame_u64: u64,
+    toc: u64,
+    r10: u32,
+    cr_in: u32,
+) -> Ppu00355b10FirstCallPlan {
+    let res = Ppu00355b10FirstCallPlan {
+        ok: false,
+        ctr: 0u32,
+        callee_toc: 0u32,
+        call_r3: 0u64,
+        call_r3_ea: 0u32,
+        call_r4: 0u64,
+        call_r9: 0u64,
+        call_r10: 0u64,
+        call_r11: 0u64,
+        call_cr: 0u32,
+        toc_save_ea: 0u32,
+        toc_saved: 0u64,
+    }
+
+    let frame_ea = frame_u64.to_u32()
+    let toc_save_ea = frame_ea.wrapping_add(PPU00355B10_FRAME_TOC_SAVE_OFF)
+    let r9_ea = r10
+
+    // First-stage bounds: target pointer chain and the TOC stack slot.
+    if !ppu00355_range_ok(vm, r9_ea, 4u64)
+        || !ppu00355_range_ok(vm, toc_save_ea, 8u64) {
+        return res
+    }
+    let r9 = ppu00355_ld32(vm, r9_ea)
+    let r11_ea = r9.wrapping_add(PPU00355B10_CALL1_VTABLE_SLOT)
+    if !ppu00355_range_ok(vm, r11_ea, 4u64) {
+        return res
+    }
+    let r11 = ppu00355_ld32(vm, r11_ea)
+    if !ppu00355_range_ok(vm, r11, 8u64) {
+        return res
+    }
+
+    // Exact lifted order: code load, TOC stack save, callee TOC load.
+    let code = ppu00355_ld32(vm, r11)
+    ppu00355_st64(mut vm, toc_save_ea, toc)
+    let callee_toc = ppu00355_ld32(vm, r11.wrapping_add(4u32))
+
+    let call_r3 = frame_u64.wrapping_add(PPU00355B10_FRAME_ARG_BUF_OFF.to_u64())
+
+    Ppu00355b10FirstCallPlan {
+        ok: true,
+        ctr: code,
+        callee_toc,
+        call_r3,
+        call_r3_ea: call_r3.to_u32(),
+        call_r4: r10.to_u64(),
+        call_r9: r9.to_u64(),
+        call_r10: r10.to_u64(),
+        call_r11: r11.to_u64(),
+        call_cr: cr_in,
+        toc_save_ea,
+        toc_saved: toc,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. Post-first-call stack copy (lines 9980-10009)
+//
+// After the first indirect call returns, the lifted code reloads v4..v11 from
+// ctx->vr, sets gpr[2] = 0x0078BFC0, and copies four aligned 16-byte vectors:
+//   r31+0x00 <- [r1+0xB0]   r31+0x10 <- [r1+0xC0]
+//   r31+0x20 <- [r1+0xD0]   r31+0x30 <- [r1+0xE0]
+// (all addresses masked with & ~0xF).  All four source loads happen before
+// any destination store, preserving overlap behavior.
+//
+// Returns the loaded vectors (v0/v1/v12/v13) and live TOC for the next phase.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00355b10_post_first_call(
+    mut vm: [u8],
+    r31_ea: u32,
+    post_r1: u64,
+) -> Ppu00355b10PostFirstCall {
+    let z = ppu00355_zero_vec()
+    let res = Ppu00355b10PostFirstCall {
+        ok: false,
+        v0: z,
+        v1: z,
+        v12: z,
+        v13: z,
+        live_toc: PPU00355B10_LIVE_TOC,
+    }
+
+    let r1_ea = post_r1.to_u32()
+    let src_e0 = ppu00355_align16(r1_ea.wrapping_add(0xE0u32))
+    let src_d0 = ppu00355_align16(r1_ea.wrapping_add(0xD0u32))
+    let src_c0 = ppu00355_align16(r1_ea.wrapping_add(0xC0u32))
+    let src_b0 = ppu00355_align16(r1_ea.wrapping_add(0xB0u32))
+    let dst_00 = ppu00355_align16(r31_ea)
+    let dst_10 = ppu00355_align16(r31_ea.wrapping_add(0x10u32))
+    let dst_20 = ppu00355_align16(r31_ea.wrapping_add(0x20u32))
+    let dst_30 = ppu00355_align16(r31_ea.wrapping_add(0x30u32))
+
+    if !ppu00355_range_ok(vm, src_e0, 16u64)
+        || !ppu00355_range_ok(vm, src_d0, 16u64)
+        || !ppu00355_range_ok(vm, src_c0, 16u64)
+        || !ppu00355_range_ok(vm, src_b0, 16u64)
+        || !ppu00355_range_ok(vm, dst_00, 16u64)
+        || !ppu00355_range_ok(vm, dst_10, 16u64)
+        || !ppu00355_range_ok(vm, dst_20, 16u64)
+        || !ppu00355_range_ok(vm, dst_30, 16u64) {
+        return res
+    }
+
+    let v12 = ppu00355_load_vec16(vm, src_e0)
+    let v13 = ppu00355_load_vec16(vm, src_d0)
+    let v0 = ppu00355_load_vec16(vm, src_c0)
+    let v1 = ppu00355_load_vec16(vm, src_b0)
+
+    ppu00355_store_vec16(mut vm, dst_10, v0)
+    ppu00355_store_vec16(mut vm, dst_20, v13)
+    ppu00355_store_vec16(mut vm, dst_30, v12)
+    ppu00355_store_vec16(mut vm, dst_00, v1)
+
+    Ppu00355b10PostFirstCall {
+        ok: true,
+        v0,
+        v1,
+        v12,
+        v13,
+        live_toc: PPU00355B10_LIVE_TOC,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 4. Zero-matrix path (loc_00355CD8, lines 10092-10103)
+//
+// r10 == 0 zeroes the four aligned 16-byte blocks of the r31 matrix buffer
+// (and in the lifted register state sets v0 = zero, leaving v1/v12/v13 as
+// they were).  Returns STATUS_OK or STATUS_OOB; OOB leaves `vm` untouched.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00355b10_zero_matrix(
+    mut vm: [u8],
+    r31_ea: u32,
+) -> i32 {
+    let dst_00 = ppu00355_align16(r31_ea)
+    let dst_10 = ppu00355_align16(r31_ea.wrapping_add(0x10u32))
+    let dst_20 = ppu00355_align16(r31_ea.wrapping_add(0x20u32))
+    let dst_30 = ppu00355_align16(r31_ea.wrapping_add(0x30u32))
+
+    if !ppu00355_range_ok(vm, dst_00, 16u64)
+        || !ppu00355_range_ok(vm, dst_10, 16u64)
+        || !ppu00355_range_ok(vm, dst_20, 16u64)
+        || !ppu00355_range_ok(vm, dst_30, 16u64) {
+        return PPU00355B10_STATUS_OOB
+    }
+
+    let zero = ppu00355_zero_vec()
+    ppu00355_store_vec16(mut vm, dst_10, zero)
+    ppu00355_store_vec16(mut vm, dst_20, zero)
+    ppu00355_store_vec16(mut vm, dst_30, zero)
+    ppu00355_store_vec16(mut vm, dst_00, zero)
+    PPU00355B10_STATUS_OK
+}
+
+// ----------------------------------------------------------------------------
+// 5. Second indirect-call target resolution (lines 10035-10078)
+//
+// Always evaluates CR0 from `cmpwi be32[obj+0x1C], 0` and returns it in
+// `cr_out`, including the skip path (`field_1c == 0`).  On the call path it
+// also:
+//   - loads be32[obj+0x60] and sign-extends it to 64 bits for call r5,
+//   - resolves the target chain r9b -> [r9b+0] -> +0x50 -> code/toc,
+//   - saves `current_toc` at frame+0x28,
+//   - returns call r3 = frame+0x70, r4 = field_1c, r9 = resolved pointer,
+//     r10 = caller-supplied r10, r11 = vtable pointer.
+// Returns ok=false without writing on OOB.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00355b10_second_call_plan(
+    mut vm: [u8],
+    frame_u64: u64,
+    current_toc: u64,
+    r29_ea: u32,
+    r10: u32,
+    cr_in: u32,
+) -> Ppu00355b10SecondCallPlan {
+    let res = Ppu00355b10SecondCallPlan {
+        ok: false,
+        should_call: false,
+        field_1c: 0u32,
+        cr_out: 0u32,
+        ctr: 0u32,
+        callee_toc: 0u32,
+        call_r3: 0u64,
+        call_r3_ea: 0u32,
+        call_r4: 0u64,
+        call_r5: 0u64,
+        call_r9: 0u64,
+        call_r10: 0u64,
+        call_r11: 0u64,
+        call_cr: 0u32,
+        gpr5_raw: 0u32,
+        toc_save_ea: 0u32,
+        toc_saved: 0u64,
+    }
+
+    let field_1c_ea = r29_ea.wrapping_add(PPU00355B10_OBJ_FIELD_1C)
+    if !ppu00355_range_ok(vm, field_1c_ea, 4u64) {
+        return res
+    }
+    let field_1c = ppu00355_ld32(vm, field_1c_ea)
+    let cr_out = (cr_in & 0xFFFFFFF0u32) | ppu00355_cr0_s32(field_1c)
+
+    if field_1c == 0u32 {
+        return Ppu00355b10SecondCallPlan {
+            ok: true,
+            should_call: false,
+            field_1c,
+            cr_out,
+            ctr: 0u32,
+            callee_toc: 0u32,
+            call_r3: 0u64,
+            call_r3_ea: 0u32,
+            call_r4: 0u64,
+            call_r5: 0u64,
+            call_r9: 0u64,
+            call_r10: 0u64,
+            call_r11: 0u64,
+            call_cr: cr_out,
+            gpr5_raw: 0u32,
+            toc_save_ea: 0u32,
+            toc_saved: 0u64,
+        }
+    }
+
+    let frame_ea = frame_u64.to_u32()
+    let toc_save_ea = frame_ea.wrapping_add(PPU00355B10_FRAME_TOC_SAVE_OFF)
+    let gpr5_ea = r29_ea.wrapping_add(PPU00355B10_OBJ_FIELD_60)
+    let r11_ea = field_1c
+
+    if !ppu00355_range_ok(vm, gpr5_ea, 4u64)
+        || !ppu00355_range_ok(vm, r11_ea, 4u64)
+        || !ppu00355_range_ok(vm, toc_save_ea, 8u64) {
+        return res
+    }
+
+    let r11 = ppu00355_ld32(vm, r11_ea)
+    let vtable_slot_ea = r11.wrapping_add(PPU00355B10_CALL2_VTABLE_SLOT)
+    if !ppu00355_range_ok(vm, vtable_slot_ea, 4u64) {
+        return res
+    }
+    let target_opd = ppu00355_ld32(vm, vtable_slot_ea)
+    if !ppu00355_range_ok(vm, target_opd, 8u64) {
+        return res
+    }
+
+    // Exact lifted order: gpr5 load, code load, TOC save, callee TOC load.
+    let gpr5_raw = ppu00355_ld32(vm, gpr5_ea)
+    let code = ppu00355_ld32(vm, target_opd)
+    ppu00355_st64(mut vm, toc_save_ea, current_toc)
+    let callee_toc = ppu00355_ld32(vm, target_opd.wrapping_add(4u32))
+
+    let call_r3 = frame_u64.wrapping_add(PPU00355B10_FRAME_VEC_70_OFF.to_u64())
+
+    Ppu00355b10SecondCallPlan {
+        ok: true,
+        should_call: true,
+        field_1c,
+        cr_out,
+        ctr: code,
+        callee_toc,
+        call_r3,
+        call_r3_ea: call_r3.to_u32(),
+        call_r4: field_1c.to_u64(),
+        call_r5: ppu00355_sign_extend_32(gpr5_raw),
+        call_r9: target_opd.to_u64(),
+        call_r10: r10.to_u64(),
+        call_r11: r11.to_u64(),
+        call_cr: cr_out,
+        gpr5_raw,
+        toc_save_ea,
+        toc_saved: current_toc,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 6. Post-second-call SIMD math (lines 10079-10091)
+//
+// Loads four vectors from the local matrix buffer (r31+0x00..0x30) and four
+// vectors from the frame (r1+0x70..0xA0), plus the constant word at
+// be32[be32[r30-0x7F7C] & ~0xF].  It computes, lane-wise and unfused:
+//   out+0x00 lanes0..2 = a0 + b0, lane3 = 0 bits
+//   out+0x10 lanes0..2 = a1 + b1, lane3 = 0 bits
+//   out+0x20 lanes0..2 = a2 + b2, lane3 = 0 bits
+//   out+0x30 lanes0..2 = a3 + b3, lane3 = const word (bit-exact)
+// All loads happen before the four stores.  Returns the exact post-block
+// vector locals plus the splatted constant word.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00355b10_post_second_call_simd(
+    mut vm: [u8],
+    r31_ea: u32,
+    r1_ea: u32,
+    r30_ea: u32,
+) -> Ppu00355b10SimdResult {
+    let res = Ppu00355b10SimdResult {
+        ok: false,
+        state: ppu00355_empty_vec_state(),
+        const_word: 0u32,
+    }
+
+    let const_slot_ea = r30_ea.wrapping_sub(PPU00355B10_CONST_PTR_OFF)
+    if !ppu00355_range_ok(vm, const_slot_ea, 4u64) {
+        return res
+    }
+    let const_ptr = ppu00355_ld32(vm, const_slot_ea)
+
+    let buf_00 = ppu00355_align16(r31_ea)
+    let buf_10 = ppu00355_align16(r31_ea.wrapping_add(0x10u32))
+    let buf_20 = ppu00355_align16(r31_ea.wrapping_add(0x20u32))
+    let buf_30 = ppu00355_align16(r31_ea.wrapping_add(0x30u32))
+    let const_base = ppu00355_align16(const_ptr)
+    let vec_70 = ppu00355_align16(r1_ea.wrapping_add(0x70u32))
+    let vec_80 = ppu00355_align16(r1_ea.wrapping_add(0x80u32))
+    let vec_90 = ppu00355_align16(r1_ea.wrapping_add(0x90u32))
+    let vec_a0 = ppu00355_align16(r1_ea.wrapping_add(0xA0u32))
+
+    if !ppu00355_range_ok(vm, const_base, 16u64)
+        || !ppu00355_range_ok(vm, buf_00, 16u64)
+        || !ppu00355_range_ok(vm, buf_10, 16u64)
+        || !ppu00355_range_ok(vm, buf_20, 16u64)
+        || !ppu00355_range_ok(vm, buf_30, 16u64)
+        || !ppu00355_range_ok(vm, vec_70, 16u64)
+        || !ppu00355_range_ok(vm, vec_80, 16u64)
+        || !ppu00355_range_ok(vm, vec_90, 16u64)
+        || !ppu00355_range_ok(vm, vec_a0, 16u64) {
+        return res
+    }
+
+    // Exact lifted load order.
+    let v1_in = ppu00355_load_vec16(vm, buf_00)
+    let v11_in = ppu00355_load_vec16(vm, vec_a0)
+    let const_vec = ppu00355_load_vec16(vm, const_base)
+    let v13_in = ppu00355_load_vec16(vm, buf_10)
+    let v7 = ppu00355_splat_lane0(const_vec)
+    let v5 = ppu00355_load_vec16(vm, vec_90)
+    let v0_in = ppu00355_load_vec16(vm, buf_30)
+    let v6 = ppu00355_load_vec16(vm, vec_80)
+
+    let v8 = ppu00355_lane3_mask()
+    let v11 = ppu00355_blend_lane3(v11_in, v7.w0)
+    let v0_blend = ppu00355_blend_lane3(v0_in, v7.w0)
+    let v13_sum = ppu00355_add_f32_lanes(v13_in, v6)
+    let v10 = ppu00355_load_vec16(vm, vec_70)
+    let v12_in = ppu00355_load_vec16(vm, buf_20)
+    let v1_sum = ppu00355_add_f32_lanes(v1_in, v10)
+    let v9 = ppu00355_lanes012_mask()
+    let v12_sum = ppu00355_add_f32_lanes(v12_in, v5)
+    let v0_sum = ppu00355_add_f32_lanes(v0_blend, v11)
+
+    let v13_out = ppu00355_mask_lanes012(v13_sum)
+    let v1_out = ppu00355_mask_lanes012(v1_sum)
+    let v12_out = ppu00355_mask_lanes012(v12_sum)
+    let v0_out = ppu00355_blend_lane3(v0_sum, v7.w0)
+
+    ppu00355_store_vec16(mut vm, buf_00, v1_out)
+    ppu00355_store_vec16(mut vm, buf_10, v13_out)
+    ppu00355_store_vec16(mut vm, buf_20, v12_out)
+    ppu00355_store_vec16(mut vm, buf_30, v0_out)
+
+    Ppu00355b10SimdResult {
+        ok: true,
+        state: Ppu00355b10VecState {
+            v0: v0_out,
+            v1: v1_out,
+            v4: ppu00355_zero_vec(),
+            v5,
+            v6,
+            v7,
+            v8,
+            v9,
+            v10,
+            v11,
+            v12: v12_out,
+            v13: v13_out,
+        },
+        const_word: v7.w0,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 7. Epilogue (loc_00355C84, lines 10097-10119)
+//
+// Copies the four aligned 16-byte blocks of the r31 matrix buffer to the
+// r28 destination buffer and reloads the saved LR from frame+0x160.  The
+// lifted interleaved load/store order is preserved, so overlapping source and
+// destination buffers produce the same result as the reference.
+//
+// Returns the exact live-out GPR/LR/CR/vector values:
+//   gpr0 = saved_lr, gpr1 = post_r1 + 0x150, gpr3 = low32(r28),
+//   gpr8 = 0x20, gpr9 = low32(r28), gpr10 = 0x10, gpr11 = 0x30,
+//   gpr28..31 = cs28..31, lr = saved_lr, cr = cr_in,
+//   vr0 = buffer+0x30, vr1 = buffer+0x10, vr13 = buffer+0x20.
+// The remaining vector registers (vr4..vr12) are carried unchanged from the
+// pre-epilogue state (see Ppu00355b10SimdResult.state / post-first-call state).
+// Returns ok=false without writing on OOB.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00355b10_epilogue(
+    mut vm: [u8],
+    post_r1: u64,
+    r31_ea: u32,
+    r28_ea: u32,
+    cs28: u64,
+    cs29: u64,
+    cs30: u64,
+    cs31: u64,
+    cr_in: u32,
+) -> Ppu00355b10Epilogue {
+    let z = ppu00355_zero_vec()
+    let res = Ppu00355b10Epilogue {
+        ok: false,
+        saved_lr: 0u64,
+        out_gpr0: 0u64,
+        out_gpr1: 0u64,
+        out_gpr3: 0u64,
+        out_gpr8: 0u64,
+        out_gpr9: 0u64,
+        out_gpr10: 0u64,
+        out_gpr11: 0u64,
+        out_gpr28: 0u64,
+        out_gpr29: 0u64,
+        out_gpr30: 0u64,
+        out_gpr31: 0u64,
+        out_lr: 0u64,
+        out_cr: 0u32,
+        out_v0: z,
+        out_v1: z,
+        out_v13: z,
+        dest_r28_ea: r28_ea,
+    }
+
+    let frame_ea = post_r1.to_u32()
+    let lr_ea = frame_ea.wrapping_add(PPU00355B10_FRAME_LR_SAVE_OFF)
+    let src_00 = ppu00355_align16(r31_ea)
+    let src_10 = ppu00355_align16(r31_ea.wrapping_add(0x10u32))
+    let src_20 = ppu00355_align16(r31_ea.wrapping_add(0x20u32))
+    let src_30 = ppu00355_align16(r31_ea.wrapping_add(0x30u32))
+    let dst_00 = ppu00355_align16(r28_ea)
+    let dst_10 = ppu00355_align16(r28_ea.wrapping_add(0x10u32))
+    let dst_20 = ppu00355_align16(r28_ea.wrapping_add(0x20u32))
+    let dst_30 = ppu00355_align16(r28_ea.wrapping_add(0x30u32))
+
+    if !ppu00355_range_ok(vm, lr_ea, 8u64)
+        || !ppu00355_range_ok(vm, src_00, 16u64)
+        || !ppu00355_range_ok(vm, src_10, 16u64)
+        || !ppu00355_range_ok(vm, src_20, 16u64)
+        || !ppu00355_range_ok(vm, src_30, 16u64)
+        || !ppu00355_range_ok(vm, dst_00, 16u64)
+        || !ppu00355_range_ok(vm, dst_10, 16u64)
+        || !ppu00355_range_ok(vm, dst_20, 16u64)
+        || !ppu00355_range_ok(vm, dst_30, 16u64) {
+        return res
+    }
+
+    // Exact interleaved lifted order:
+    //   load src+0x00; load LR; store dst+0x00;
+    //   load src+0x10; store dst+0x10;
+    //   load src+0x20; store dst+0x20;
+    //   load src+0x30; store dst+0x30.
+    let v0_first = ppu00355_load_vec16(vm, src_00)
+    let saved_lr = ppu00355_ld64(vm, lr_ea)
+    ppu00355_store_vec16(mut vm, dst_00, v0_first)
+    let v1 = ppu00355_load_vec16(vm, src_10)
+    ppu00355_store_vec16(mut vm, dst_10, v1)
+    let v13 = ppu00355_load_vec16(vm, src_20)
+    ppu00355_store_vec16(mut vm, dst_20, v13)
+    let v0 = ppu00355_load_vec16(vm, src_30)
+    ppu00355_store_vec16(mut vm, dst_30, v0)
+
+    let r28_u64 = r28_ea.to_u64()
+    Ppu00355b10Epilogue {
+        ok: true,
+        saved_lr,
+        out_gpr0: saved_lr,
+        out_gpr1: post_r1.wrapping_add(PPU00355B10_FRAME_SIZE.to_u64()),
+        out_gpr3: r28_u64,
+        out_gpr8: 0x20u64,
+        out_gpr9: r28_u64,
+        out_gpr10: 0x10u64,
+        out_gpr11: 0x30u64,
+        out_gpr28: cs28,
+        out_gpr29: cs29,
+        out_gpr30: cs30,
+        out_gpr31: cs31,
+        out_lr: saved_lr,
+        out_cr: cr_in,
+        out_v0: v0,
+        out_v1: v1,
+        out_v13: v13,
+        dest_r28_ea: r28_ea,
+    }
+}

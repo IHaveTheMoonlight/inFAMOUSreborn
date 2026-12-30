@@ -1,0 +1,1523 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, branch, edge-case, OOB and zero-allocation tests for
+// ppu_00355b10_part1_blood.blood (func_00355B10).
+// ============================================================================
+
+priv const T355_VM_LEN: u64 = 0x8000u64
+
+priv const T355_SP: u32 = 0x6000u32
+priv const T355_FRAME: u32 = 0x5EB0u32
+priv const T355_R31: u32 = 0x5FA0u32
+priv const T355_OBJ: u32 = 0x2000u32
+priv const T355_TOC: u32 = 0x9000u32
+priv const T355_R30_SLOT: u32 = 0x1510u32
+priv const T355_R30: u32 = 0xA000u32
+priv const T355_CONST_SLOT: u32 = 0x2084u32
+priv const T355_CONST_PTR: u32 = 0x2408u32 // unaligned; VMX masks to 0x2400
+priv const T355_DEST: u32 = 0x7000u32
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn t00355b10_setup(
+    mut vm: [u8],
+    sp: u64,
+    toc: u64,
+    r3: u64,
+    r4: u64,
+    cs28: u64,
+    cs29: u64,
+    cs30: u64,
+    cs31: u64,
+    lr: u64,
+    cr_in: u32,
+) -> Ppu00355b10Setup {
+    native_ppu_00355b10_setup(
+        mut vm,
+        sp,
+        toc,
+        r3,
+        r4,
+        cs28,
+        cs29,
+        cs30,
+        cs31,
+        lr,
+        cr_in,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00355b10_first_plan(
+    mut vm: [u8],
+    frame_u64: u64,
+    toc: u64,
+    r10: u32,
+    cr_in: u32,
+) -> Ppu00355b10FirstCallPlan {
+    native_ppu_00355b10_first_call_plan(mut vm, frame_u64, toc, r10, cr_in)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00355b10_post_first(
+    mut vm: [u8],
+    r31_ea: u32,
+    post_r1: u64,
+) -> Ppu00355b10PostFirstCall {
+    native_ppu_00355b10_post_first_call(mut vm, r31_ea, post_r1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00355b10_zero(mut vm: [u8], r31_ea: u32) -> i32 {
+    native_ppu_00355b10_zero_matrix(mut vm, r31_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00355b10_second_plan(
+    mut vm: [u8],
+    frame_u64: u64,
+    current_toc: u64,
+    r29_ea: u32,
+    r10: u32,
+    cr_in: u32,
+) -> Ppu00355b10SecondCallPlan {
+    native_ppu_00355b10_second_call_plan(
+        mut vm,
+        frame_u64,
+        current_toc,
+        r29_ea,
+        r10,
+        cr_in,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00355b10_simd(
+    mut vm: [u8],
+    r31_ea: u32,
+    r1_ea: u32,
+    r30_ea: u32,
+) -> Ppu00355b10SimdResult {
+    native_ppu_00355b10_post_second_call_simd(mut vm, r31_ea, r1_ea, r30_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00355b10_epilogue(
+    mut vm: [u8],
+    post_r1: u64,
+    r31_ea: u32,
+    r28_ea: u32,
+    cs28: u64,
+    cs29: u64,
+    cs30: u64,
+    cs31: u64,
+    cr_in: u32,
+) -> Ppu00355b10Epilogue {
+    native_ppu_00355b10_epilogue(
+        mut vm,
+        post_r1,
+        r31_ea,
+        r28_ea,
+        cs28,
+        cs29,
+        cs30,
+        cs31,
+        cr_in,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Guest-memory / vector test helpers (all words are big-endian)
+// ----------------------------------------------------------------------------
+
+@inline
+priv fn t00355b10_u128(w0: u32, w1: u32, w2: u32, w3: u32) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: w0,
+        w1: w1,
+        w2: w2,
+        w3: w3,
+    }
+}
+
+@inline
+priv fn t00355b10_fvec(a: f32, b: f32, c: f32, d: f32) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: std.f32.to_bits(a),
+        w1: std.f32.to_bits(b),
+        w2: std.f32.to_bits(c),
+        w3: std.f32.to_bits(d),
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn t00355b10_put32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn t00355b10_get32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn t00355b10_put64(mut vm: [u8], ea: u32, value: u64) {
+    std.bytes.store_u64_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn t00355b10_get64(vm: [u8], ea: u32) -> u64 {
+    std.bytes.load_u64_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn t00355b10_put_vec(mut vm: [u8], ea: u32, value: ps3_core.U128) {
+    let off = (ea & 0xFFFFFFF0u32).to_u64()
+    std.bytes.store_u32_be_slice(mut vm, off, value.w0)
+    std.bytes.store_u32_be_slice(mut vm, off + 4u64, value.w1)
+    std.bytes.store_u32_be_slice(mut vm, off + 8u64, value.w2)
+    std.bytes.store_u32_be_slice(mut vm, off + 12u64, value.w3)
+}
+
+@inline
+@overflow(wrap)
+priv fn t00355b10_get_vec(vm: [u8], ea: u32) -> ps3_core.U128 {
+    let off = (ea & 0xFFFFFFF0u32).to_u64()
+    ps3_core.U128 {
+        w0: std.bytes.load_u32_be(vm, off),
+        w1: std.bytes.load_u32_be(vm, off + 4u64),
+        w2: std.bytes.load_u32_be(vm, off + 8u64),
+        w3: std.bytes.load_u32_be(vm, off + 12u64),
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn t00355b10_fill(mut vm: [u8], value: u8) {
+    let i: u64 = 0u64
+    while i < vm.len() {
+        vm[i] = value
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn t00355b10_all_bytes(vm: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < vm.len() {
+        if vm[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn t00355b10_is_nan_bits(bits: u32) -> bool {
+    (bits & 0x7F800000u32) == 0x7F800000u32 && (bits & 0x007FFFFFu32) != 0u32
+}
+
+@overflow(wrap)
+priv fn t00355b10_copy_into(src: [u8], mut dst: [u8]) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        dst[i] = src[i]
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn t00355b10_same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// 1. Setup / prologue
+// ----------------------------------------------------------------------------
+
+test "00355b10_p1 setup zero path stores frame and reads fields" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    t00355b10_fill(mut vm, 0xA5u8)
+    t00355b10_put32(mut vm, T355_OBJ + PPU00355B10_OBJ_FIELD_F4, 0u32)
+    t00355b10_put32(mut vm, T355_R30_SLOT, T355_R30)
+
+    let sp = 0x0000000100006000u64
+    let toc = 0x0000000200009000u64
+    let r3 = 0x0000000300007000u64
+    let r4 = 0x0000000400002000u64
+    let cs28 = 0x1111222233334444u64
+    let cs29 = 0x5555666677778888u64
+    let cs30 = 0x9999AAAABBBBCCCCu64
+    let cs31 = 0xDDDDEEEEFFFF0001u64
+    let lr = 0xCAFEBABE12345678u64
+    let cr_in = 0xABCDE123u32
+
+    let res = t00355b10_setup(
+        mut vm,
+        sp,
+        toc,
+        r3,
+        r4,
+        cs28,
+        cs29,
+        cs30,
+        cs31,
+        lr,
+        cr_in,
+    )
+    assert res.ok
+    assert res.path == PPU00355B10_PATH_ZERO
+    assert res.frame_u64 == 0x0000000100005EB0u64
+    assert res.frame_ea == T355_FRAME
+    assert res.r31_ea == T355_R31
+    assert res.r28_ea == 0x7000u32
+    assert res.r29_ea == 0x2000u32
+    assert res.r10 == 0u32
+    assert res.r30 == T355_R30
+    assert res.cr0 == PPU00355B10_CR0_EQ
+    assert res.cr_out == 0xABCDE122u32
+
+    assert t00355b10_get64(vm, T355_FRAME) == sp
+    assert t00355b10_get64(vm, T355_FRAME + 0x130u32) == cs28
+    assert t00355b10_get64(vm, T355_FRAME + 0x138u32) == cs29
+    assert t00355b10_get64(vm, T355_FRAME + 0x140u32) == cs30
+    assert t00355b10_get64(vm, T355_FRAME + 0x148u32) == cs31
+    assert t00355b10_get64(vm, T355_FRAME + 0x160u32) == lr
+
+    // Neighboring bytes were not touched.
+    assert vm[(T355_FRAME - 1u32).to_u64()] == 0xA5u8
+    assert vm[(T355_FRAME + 8u32).to_u64()] == 0xA5u8
+    assert vm[(T355_FRAME + 0x168u32).to_u64()] == 0xA5u8
+}
+
+test "00355b10_p1 setup call path CR0 signs and lifted store/load order" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    t00355b10_put32(mut vm, T355_R30_SLOT, T355_R30)
+
+    // Negative r10 -> CR0 LT (8), path CALL.
+    t00355b10_put32(mut vm, T355_OBJ + PPU00355B10_OBJ_FIELD_F4, 0x80000001u32)
+    let res_lt = t00355b10_setup(
+        mut vm,
+        0x6000u64,
+        T355_TOC.to_u64(),
+        0x7000u64,
+        T355_OBJ.to_u64(),
+        1u64,
+        2u64,
+        3u64,
+        4u64,
+        0x99u64,
+        0xF0u32,
+    )
+    assert res_lt.ok
+    assert res_lt.path == PPU00355B10_PATH_CALL
+    assert res_lt.cr0 == PPU00355B10_CR0_LT
+    assert res_lt.cr_out == 0xF8u32
+
+    // Positive r10 -> CR0 GT (4).
+    t00355b10_put32(mut vm, T355_OBJ + PPU00355B10_OBJ_FIELD_F4, 0x7FFFFFFFu32)
+    let res_gt = t00355b10_setup(
+        mut vm,
+        0x6000u64,
+        T355_TOC.to_u64(),
+        0x7000u64,
+        T355_OBJ.to_u64(),
+        1u64,
+        2u64,
+        3u64,
+        4u64,
+        0x99u64,
+        0xF0u32,
+    )
+    assert res_gt.ok
+    assert res_gt.path == PPU00355B10_PATH_CALL
+    assert res_gt.cr0 == PPU00355B10_CR0_GT
+    assert res_gt.cr_out == 0xF4u32
+
+    // Store-before-load order: obj+0xF4 aliases the LR save slot (+0x160),
+    // so r10 is the high 32 bits of the just-saved LR.
+    let alias_obj_ea = T355_FRAME
+        .wrapping_add(PPU00355B10_FRAME_LR_SAVE_OFF)
+        .wrapping_sub(PPU00355B10_OBJ_FIELD_F4)
+    let res_alias_lr = t00355b10_setup(
+        mut vm,
+        0x6000u64,
+        T355_TOC.to_u64(),
+        0x7000u64,
+        alias_obj_ea.to_u64(),
+        1u64,
+        2u64,
+        3u64,
+        4u64,
+        0x8000000012345678u64,
+        0u32,
+    )
+    assert res_alias_lr.ok
+    assert res_alias_lr.r10 == 0x80000000u32
+    assert res_alias_lr.cr0 == PPU00355B10_CR0_LT
+    assert res_alias_lr.path == PPU00355B10_PATH_CALL
+
+    // TOC global slot aliases the cs31 save slot (+0x148), so r30 is the high
+    // 32 bits of cs31 (saved before the r30 load).
+    t00355b10_put32(mut vm, T355_OBJ + PPU00355B10_OBJ_FIELD_F4, 0u32)
+    let alias_toc_slot = T355_FRAME + PPU00355B10_FRAME_CS31_OFF
+    let toc_alias = alias_toc_slot.wrapping_add(PPU00355B10_TOC_GLOBAL_OFF)
+    let res_alias_toc = t00355b10_setup(
+        mut vm,
+        0x6000u64,
+        toc_alias.to_u64(),
+        0x7000u64,
+        T355_OBJ.to_u64(),
+        1u64,
+        2u64,
+        3u64,
+        0xCAFE1234A5A55A5Au64,
+        0u64,
+        0u32,
+    )
+    assert res_alias_toc.ok
+    assert res_alias_toc.r30 == 0xCAFE1234u32
+}
+
+test "00355b10_p1 setup OOB safety is atomic and exact-boundary checked" {
+    let vm: [u8; 0x100] = [0u8; 0x100]
+    t00355b10_fill(mut vm, 0x5Au8)
+    // frame+0x160 is past the end of vm.
+    let res_oob = t00355b10_setup(
+        mut vm,
+        0x200u64,
+        0x7B00u64,
+        0u64,
+        0u64,
+        1u64,
+        2u64,
+        3u64,
+        4u64,
+        5u64,
+        0u32,
+    )
+    assert !res_oob.ok
+    assert t00355b10_all_bytes(vm, 0x5Au8)
+
+    // Wrapped TOC-relative load is OOB.
+    let vm2: [u8; 0x300] = [0u8; 0x300]
+    t00355b10_fill(mut vm2, 0x5Au8)
+    let res_wrap = t00355b10_setup(
+        mut vm2,
+        0x150u64,
+        0x10u64,
+        0u64,
+        0u64,
+        1u64,
+        2u64,
+        3u64,
+        4u64,
+        5u64,
+        0u32,
+    )
+    assert !res_wrap.ok
+    assert t00355b10_all_bytes(vm2, 0x5Au8)
+
+    // Exact boundary: len 0x168, frame 0, LR slot ends at 0x168 exactly.
+    let vm3: [u8; 0x168] = [0u8; 0x168]
+    t00355b10_fill(mut vm3, 0x5Au8)
+    let obj_ea: u32 = 0x20u32
+    let toc_ea: u32 = 0x7B00u32 // toc - 0x7AF0 == 0x10
+    t00355b10_put32(mut vm3, obj_ea + 0xF4u32, 0u32)
+    t00355b10_put32(mut vm3, 0x10u32, 0x1234u32)
+    let res_exact = t00355b10_setup(
+        mut vm3,
+        0x150u64,
+        toc_ea.to_u64(),
+        0u64,
+        obj_ea.to_u64(),
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0x7777u64,
+        0u32,
+    )
+    assert res_exact.ok
+    assert res_exact.frame_ea == 0u32
+    assert res_exact.r30 == 0x1234u32
+    assert t00355b10_get64(vm3, 0x160u32) == 0x7777u64
+
+    // One byte short on the LR slot fails without writing.
+    let vm4: [u8; 0x167] = [0u8; 0x167]
+    t00355b10_fill(mut vm4, 0x5Au8)
+    t00355b10_put32(mut vm4, obj_ea + 0xF4u32, 0u32)
+    t00355b10_put32(mut vm4, 0x10u32, 0x1234u32)
+    let before4: [u8; 0x167] = [0u8; 0x167]
+    t00355b10_copy_into(vm4, mut before4)
+    let res_short = t00355b10_setup(
+        mut vm4,
+        0x150u64,
+        toc_ea.to_u64(),
+        0u64,
+        obj_ea.to_u64(),
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0x7777u64,
+        0u32,
+    )
+    assert !res_short.ok
+    assert t00355b10_same(vm4, before4)
+}
+
+// ----------------------------------------------------------------------------
+// 2. First indirect-call target plan
+// ----------------------------------------------------------------------------
+
+test "00355b10_p1 first_call_plan resolves chain and saves TOC" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    t00355b10_fill(mut vm, 0xCCu8)
+    let r10_ptr: u32 = 0x2800u32
+    let r9: u32 = 0x2900u32
+    let r11: u32 = 0x2A00u32
+    t00355b10_put32(mut vm, r10_ptr, r9)
+    t00355b10_put32(mut vm, r9 + PPU00355B10_CALL1_VTABLE_SLOT, r11)
+    t00355b10_put32(mut vm, r11, 0xDEADBEEFu32)
+    t00355b10_put32(mut vm, r11 + 4u32, 0x12345678u32)
+
+    let frame_u64 = 0x0000000100005EB0u64
+    let toc = 0x1122334455667788u64
+    let cr_in = 0x13579BDFu32
+    let plan = t00355b10_first_plan(mut vm, frame_u64, toc, r10_ptr, cr_in)
+    assert plan.ok
+    assert plan.ctr == 0xDEADBEEFu32
+    assert plan.callee_toc == 0x12345678u32
+    assert plan.call_r3 == 0x0000000100005F60u64
+    assert plan.call_r3_ea == 0x5F60u32
+    assert plan.call_r4 == r10_ptr.to_u64()
+    assert plan.call_r9 == r9.to_u64()
+    assert plan.call_r10 == r10_ptr.to_u64()
+    assert plan.call_r11 == r11.to_u64()
+    assert plan.call_cr == cr_in
+    assert plan.toc_save_ea == T355_FRAME + PPU00355B10_FRAME_TOC_SAVE_OFF
+    assert plan.toc_saved == toc
+    assert t00355b10_get64(vm, plan.toc_save_ea) == toc
+    // Adjacent bytes untouched.
+    assert vm[(plan.toc_save_ea - 1u32).to_u64()] == 0xCCu8
+    assert vm[(plan.toc_save_ea + 8u32).to_u64()] == 0xCCu8
+}
+
+test "00355b10_p1 first_call_plan preserves store-before-callee-toc order" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    let frame_u64 = 0x5EB0u64
+    let toc_save_ea = 0x5ED8u32 // frame + 0x28
+    let r10_ptr: u32 = 0x2800u32
+    let r9: u32 = 0x2900u32
+    // Make r11+4 alias the TOC save slot so the callee TOC load observes the
+    // stored TOC (low 32 bits).
+    let r11 = toc_save_ea.wrapping_sub(4u32)
+    t00355b10_put32(mut vm, r10_ptr, r9)
+    t00355b10_put32(mut vm, r9 + 0x10u32, r11)
+    t00355b10_put32(mut vm, r11, 0xABCDEF01u32)
+    t00355b10_put32(mut vm, r11 + 4u32, 0x00000000u32)
+
+    let toc = 0x1122334455667788u64
+    let plan = t00355b10_first_plan(mut vm, frame_u64, toc, r10_ptr, 0x12345670u32)
+    assert plan.ok
+    assert plan.ctr == 0xABCDEF01u32
+    // The big-endian u64 TOC store puts its high 32 bits at r11+4.
+    assert plan.callee_toc == 0x11223344u32
+    assert t00355b10_get64(vm, toc_save_ea) == toc
+}
+
+test "00355b10_p1 first_call_plan OOB safety is atomic" {
+    // r10 pointer out of bounds.
+    let vm1: [u8; 0x100] = [0u8; 0x100]
+    t00355b10_fill(mut vm1, 0x5Au8)
+    let p1 = t00355b10_first_plan(mut vm1, 0x10u64, 0x99u64, 0xF0u32, 0u32)
+    assert !p1.ok
+    assert t00355b10_all_bytes(vm1, 0x5Au8)
+
+    // r9 target out of bounds.
+    let vm2: [u8; 0x200] = [0u8; 0x200]
+    t00355b10_fill(mut vm2, 0x5Au8)
+    t00355b10_put32(mut vm2, 0x20u32, 0x1F0u32)
+    let before2: [u8; 0x200] = [0u8; 0x200]
+    t00355b10_copy_into(vm2, mut before2)
+    let p2 = t00355b10_first_plan(mut vm2, 0x10u64, 0x99u64, 0x20u32, 0u32)
+    assert !p2.ok
+    assert t00355b10_same(vm2, before2)
+
+    // r11+4 OOB (r11 itself has 4 valid bytes, but code+callee TOC need 8).
+    let vm3: [u8; 0x200] = [0u8; 0x200]
+    t00355b10_fill(mut vm3, 0x5Au8)
+    t00355b10_put32(mut vm3, 0x20u32, 0x40u32)
+    t00355b10_put32(mut vm3, 0x50u32, 0x1FCu32)
+    let before3: [u8; 0x200] = [0u8; 0x200]
+    t00355b10_copy_into(vm3, mut before3)
+    let p3 = t00355b10_first_plan(mut vm3, 0x10u64, 0x99u64, 0x20u32, 0u32)
+    assert !p3.ok
+    assert t00355b10_same(vm3, before3)
+
+    // TOC save slot OOB: frame+0x28 past end.
+    let vm4: [u8; 0x100] = [0u8; 0x100]
+    t00355b10_fill(mut vm4, 0x5Au8)
+    t00355b10_put32(mut vm4, 0x20u32, 0x40u32)
+    t00355b10_put32(mut vm4, 0x50u32, 0x60u32)
+    t00355b10_put32(mut vm4, 0x60u32, 0x11111111u32)
+    t00355b10_put32(mut vm4, 0x64u32, 0x22222222u32)
+    let before4: [u8; 0x100] = [0u8; 0x100]
+    t00355b10_copy_into(vm4, mut before4)
+    // frame = 0x100 - 0x28 = 0xD8 would make toc_save_ea = 0x100 (OOB).
+    let p4 = t00355b10_first_plan(mut vm4, 0xD8u64, 0x99u64, 0x20u32, 0u32)
+    assert !p4.ok
+    assert t00355b10_same(vm4, before4)
+}
+
+// ----------------------------------------------------------------------------
+// 3. Post-first-call copy
+// ----------------------------------------------------------------------------
+
+test "00355b10_p1 post_first_call copies aligned vectors and reloads state" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    t00355b10_fill(mut vm, 0xCCu8)
+    let post_r1: u64 = 0x6008u64 // unaligned
+    let r1_ea = 0x6008u32
+    let r31_ea: u32 = 0x5FA8u32 // unaligned
+
+    let src_b0 = t00355b10_u128(0x11111111u32, 0x22222222u32, 0x33333333u32, 0x44444444u32)
+    let src_c0 = t00355b10_u128(0x55555555u32, 0x66666666u32, 0x77777777u32, 0x88888888u32)
+    let src_d0 = t00355b10_u128(0x99999999u32, 0xAAAAAAAAu32, 0xBBBBBBBBu32, 0xCCCCCCCCu32)
+    let src_e0 = t00355b10_u128(0xDDDDDDDDu32, 0xEEEEEEEEu32, 0xFFFFFFFFu32, 0x7FC12345u32)
+
+    t00355b10_put_vec(mut vm, r1_ea + 0xB0u32, src_b0)
+    t00355b10_put_vec(mut vm, r1_ea + 0xC0u32, src_c0)
+    t00355b10_put_vec(mut vm, r1_ea + 0xD0u32, src_d0)
+    t00355b10_put_vec(mut vm, r1_ea + 0xE0u32, src_e0)
+
+    let res = t00355b10_post_first(mut vm, r31_ea, post_r1)
+    assert res.ok
+    assert res.live_toc == PPU00355B10_LIVE_TOC
+    assert res.v1 == src_b0
+    assert res.v0 == src_c0
+    assert res.v13 == src_d0
+    assert res.v12 == src_e0
+
+    assert t00355b10_get_vec(vm, r31_ea) == src_b0
+    assert t00355b10_get_vec(vm, r31_ea + 0x10u32) == src_c0
+    assert t00355b10_get_vec(vm, r31_ea + 0x20u32) == src_d0
+    assert t00355b10_get_vec(vm, r31_ea + 0x30u32) == src_e0
+
+    // Alignment mask: bytes before/after the four 16B blocks stay 0xCC.
+    assert vm[0x5F9Fu64] == 0xCCu8
+    assert vm[0x5FE0u64] == 0xCCu8
+}
+
+test "00355b10_p1 post_first_call loads all sources before stores on overlap" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    let post_r1: u64 = 0x6000u64
+    let r1_ea = 0x6000u32
+    let r31_ea: u32 = 0x60C0u32
+
+    let b = t00355b10_u128(0x0B0B0B0Bu32, 0x0B0B0B0Bu32, 0x0B0B0B0Bu32, 0x0B0B0B0Bu32)
+    let c = t00355b10_u128(0x0C0C0C0Cu32, 0x0C0C0C0Cu32, 0x0C0C0C0Cu32, 0x0C0C0C0Cu32)
+    let d = t00355b10_u128(0x0D0D0D0Du32, 0x0D0D0D0Du32, 0x0D0D0D0Du32, 0x0D0D0D0Du32)
+    let e = t00355b10_u128(0x0E0E0E0Eu32, 0x0E0E0E0Eu32, 0x0E0E0E0Eu32, 0x0E0E0E0Eu32)
+    t00355b10_put_vec(mut vm, r1_ea + 0xB0u32, b)
+    t00355b10_put_vec(mut vm, r1_ea + 0xC0u32, c)
+    t00355b10_put_vec(mut vm, r1_ea + 0xD0u32, d)
+    t00355b10_put_vec(mut vm, r1_ea + 0xE0u32, e)
+
+    let res = t00355b10_post_first(mut vm, r31_ea, post_r1)
+    assert res.ok
+    // Sources snapshot: B0=B, C0=C, D0=D, E0=E.
+    // Stores: dst+0x10(0x60D0)=C, dst+0x20(0x60E0)=D, dst+0x30(0x60F0)=E,
+    //         dst+0x00(0x60C0)=B.
+    assert t00355b10_get_vec(vm, 0x60C0u32) == b
+    assert t00355b10_get_vec(vm, 0x60D0u32) == c
+    assert t00355b10_get_vec(vm, 0x60E0u32) == d
+    assert t00355b10_get_vec(vm, 0x60F0u32) == e
+}
+
+test "00355b10_p1 post_first_call OOB safety is atomic" {
+    let vm1: [u8; 0x100] = [0u8; 0x100]
+    t00355b10_fill(mut vm1, 0x5Au8)
+    // Source block (r1+0xE0) past end.
+    let res1 = t00355b10_post_first(mut vm1, 0x20u32, 0x20u64)
+    assert !res1.ok
+    assert t00355b10_all_bytes(vm1, 0x5Au8)
+
+    let vm2: [u8; 0x200] = [0u8; 0x200]
+    t00355b10_fill(mut vm2, 0x5Au8)
+    // Source valid, destination r31+0x30 past end.
+    let res2 = t00355b10_post_first(mut vm2, 0x1D0u32, 0x20u64)
+    assert !res2.ok
+    assert t00355b10_all_bytes(vm2, 0x5Au8)
+}
+
+// ----------------------------------------------------------------------------
+// 4. Zero matrix path
+// ----------------------------------------------------------------------------
+
+test "00355b10_p1 zero_matrix aligns and is atomic on OOB" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    t00355b10_fill(mut vm, 0xCCu8)
+    let r31_ea: u32 = 0x4FA8u32
+    assert t00355b10_zero(mut vm, r31_ea) == PPU00355B10_STATUS_OK
+    let i: u64 = 0u64
+    while i < 64u64 {
+        assert vm[0x4FA0u64 + i] == 0u8
+        i += 1u64
+    }
+    assert vm[0x4F9Fu64] == 0xCCu8
+    assert vm[0x4FE0u64] == 0xCCu8
+
+    let small: [u8; 0x40] = [0u8; 0x40]
+    t00355b10_fill(mut small, 0xCCu8)
+    assert t00355b10_zero(mut small, 0x20u32) == PPU00355B10_STATUS_OOB
+    assert t00355b10_all_bytes(small, 0xCCu8)
+
+    let exact: [u8; 0x40] = [0u8; 0x40]
+    t00355b10_fill(mut exact, 0xCCu8)
+    assert t00355b10_zero(mut exact, 0x0u32) == PPU00355B10_STATUS_OK
+    assert t00355b10_all_bytes(exact, 0u8)
+}
+
+// ----------------------------------------------------------------------------
+// 5. Second indirect-call target plan
+// ----------------------------------------------------------------------------
+
+test "00355b10_p1 second_call_plan skip and call paths" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    t00355b10_fill(mut vm, 0xAAu8)
+    // Skip path: obj+0x1C == 0.
+    t00355b10_put32(mut vm, T355_OBJ + PPU00355B10_OBJ_FIELD_1C, 0u32)
+    let skip = t00355b10_second_plan(
+        mut vm,
+        0x0000000100005EB0u64,
+        0x0000000200009000u64,
+        T355_OBJ,
+        0x11111111u32,
+        0x1234567Fu32,
+    )
+    assert skip.ok
+    assert !skip.should_call
+    assert skip.field_1c == 0u32
+    assert skip.cr_out == 0x12345672u32
+    assert skip.call_cr == skip.cr_out
+    // No write on skip path.
+    assert vm[(T355_FRAME + 0x28u32).to_u64()] == 0xAAu8
+
+    // Call path with negative obj+0x60 (sign-extension check).
+    let ptr_1c: u32 = 0x2800u32
+    let r11: u32 = 0x2A00u32
+    let target_opd: u32 = 0x2B00u32
+    t00355b10_put32(mut vm, T355_OBJ + PPU00355B10_OBJ_FIELD_1C, ptr_1c)
+    t00355b10_put32(mut vm, T355_OBJ + PPU00355B10_OBJ_FIELD_60, 0x80000001u32)
+    t00355b10_put32(mut vm, ptr_1c, r11)
+    t00355b10_put32(mut vm, r11 + PPU00355B10_CALL2_VTABLE_SLOT, target_opd)
+    t00355b10_put32(mut vm, target_opd, 0xCAFEBABEu32)
+    t00355b10_put32(mut vm, target_opd + 4u32, 0x0BADF00Du32)
+
+    let current_toc = 0x112233440078BFC0u64
+    let plan = t00355b10_second_plan(
+        mut vm,
+        0x0000000100005EB0u64,
+        current_toc,
+        T355_OBJ,
+        0x55667788u32,
+        0xABCDE120u32,
+    )
+    assert plan.ok
+    assert plan.should_call
+    assert plan.field_1c == ptr_1c
+    assert plan.cr_out == 0xABCDE124u32 // positive field_1c -> GT (4)
+    assert plan.ctr == 0xCAFEBABEu32
+    assert plan.callee_toc == 0x0BADF00Du32
+    assert plan.call_r3 == 0x0000000100005F20u64
+    assert plan.call_r3_ea == 0x5F20u32
+    assert plan.call_r4 == ptr_1c.to_u64()
+    assert plan.call_r5 == 0xFFFFFFFF80000001u64
+    assert plan.call_r9 == target_opd.to_u64()
+    assert plan.call_r10 == 0x55667788u64
+    assert plan.call_r11 == r11.to_u64()
+    assert plan.call_cr == plan.cr_out
+    assert plan.gpr5_raw == 0x80000001u32
+    assert plan.toc_save_ea == T355_FRAME + 0x28u32
+    assert plan.toc_saved == current_toc
+    assert t00355b10_get64(vm, plan.toc_save_ea) == current_toc
+
+    // Zero and positive obj+0x60 sign-extension.
+    t00355b10_put32(mut vm, T355_OBJ + PPU00355B10_OBJ_FIELD_60, 0u32)
+    let plan_zero = t00355b10_second_plan(
+        mut vm,
+        0x5EB0u64,
+        0x0078BFC0u64,
+        T355_OBJ,
+        0u32,
+        0u32,
+    )
+    assert plan_zero.ok
+    assert plan_zero.should_call
+    assert plan_zero.call_r5 == 0u64
+
+    t00355b10_put32(mut vm, T355_OBJ + PPU00355B10_OBJ_FIELD_60, 0x7FFFFFFFu32)
+    let plan_pos = t00355b10_second_plan(
+        mut vm,
+        0x5EB0u64,
+        0x0078BFC0u64,
+        T355_OBJ,
+        0u32,
+        0u32,
+    )
+    assert plan_pos.ok
+    assert plan_pos.call_r5 == 0x7FFFFFFFu64
+}
+
+test "00355b10_p1 second_call_plan preserves store-before-callee-toc order" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    let frame_u64 = 0x5EB0u64
+    let toc_save_ea = 0x5ED8u32
+    let ptr_1c: u32 = 0x2800u32
+    let r11: u32 = 0x2A00u32
+    let target_opd = toc_save_ea.wrapping_sub(4u32) // target+4 aliases toc_save
+    t00355b10_put32(mut vm, T355_OBJ + PPU00355B10_OBJ_FIELD_1C, ptr_1c)
+    t00355b10_put32(mut vm, T355_OBJ + PPU00355B10_OBJ_FIELD_60, 0x1u32)
+    t00355b10_put32(mut vm, ptr_1c, r11)
+    t00355b10_put32(mut vm, r11 + 0x50u32, target_opd)
+    t00355b10_put32(mut vm, target_opd, 0x01020304u32)
+    t00355b10_put32(mut vm, target_opd + 4u32, 0u32)
+
+    let current_toc = 0x1122334455667788u64
+    let plan = t00355b10_second_plan(
+        mut vm,
+        frame_u64,
+        current_toc,
+        T355_OBJ,
+        0x99u32,
+        0u32,
+    )
+    assert plan.ok
+    assert plan.should_call
+    assert plan.ctr == 0x01020304u32
+    // The big-endian u64 TOC store puts its high 32 bits at target+4.
+    assert plan.callee_toc == 0x11223344u32
+    assert t00355b10_get64(vm, toc_save_ea) == current_toc
+}
+
+test "00355b10_p1 second_call_plan OOB safety is atomic" {
+    let vm1: [u8; 0x100] = [0u8; 0x100]
+    t00355b10_fill(mut vm1, 0x5Au8)
+    // obj+0x1C past end.
+    let p1 = t00355b10_second_plan(mut vm1, 0x10u64, 0x99u64, 0xF0u32, 0u32, 0u32)
+    assert !p1.ok
+    assert t00355b10_all_bytes(vm1, 0x5Au8)
+
+    // obj+0x60 past end.
+    let vm2: [u8; 0x200] = [0u8; 0x200]
+    t00355b10_fill(mut vm2, 0x5Au8)
+    let obj2: u32 = 0x1A0u32 // +0x1C valid, +0x60 past end
+    t00355b10_put32(mut vm2, obj2 + 0x1Cu32, 0x20u32)
+    let before2: [u8; 0x200] = [0u8; 0x200]
+    t00355b10_copy_into(vm2, mut before2)
+    let p2 = t00355b10_second_plan(mut vm2, 0x10u64, 0x99u64, obj2, 0u32, 0u32)
+    assert !p2.ok
+    assert t00355b10_same(vm2, before2)
+
+    // r11+0x50 OOB.
+    let vm3: [u8; 0x200] = [0u8; 0x200]
+    t00355b10_fill(mut vm3, 0x5Au8)
+    t00355b10_put32(mut vm3, 0x20u32 + 0x1Cu32, 0x40u32)
+    t00355b10_put32(mut vm3, 0x20u32 + 0x60u32, 0x1u32)
+    t00355b10_put32(mut vm3, 0x40u32, 0x1C0u32) // +0x50 -> 0x210 OOB
+    let before3: [u8; 0x200] = [0u8; 0x200]
+    t00355b10_copy_into(vm3, mut before3)
+    let p3 = t00355b10_second_plan(mut vm3, 0x10u64, 0x99u64, 0x20u32, 0u32, 0u32)
+    assert !p3.ok
+    assert t00355b10_same(vm3, before3)
+
+    // target OPD OOB (8-byte range needed).
+    let vm4: [u8; 0x200] = [0u8; 0x200]
+    t00355b10_fill(mut vm4, 0x5Au8)
+    t00355b10_put32(mut vm4, 0x20u32 + 0x1Cu32, 0x40u32)
+    t00355b10_put32(mut vm4, 0x20u32 + 0x60u32, 0x1u32)
+    t00355b10_put32(mut vm4, 0x40u32, 0x60u32)
+    t00355b10_put32(mut vm4, 0x60u32 + 0x50u32, 0x1FCu32) // only 4 bytes left
+    let before4: [u8; 0x200] = [0u8; 0x200]
+    t00355b10_copy_into(vm4, mut before4)
+    let p4 = t00355b10_second_plan(mut vm4, 0x10u64, 0x99u64, 0x20u32, 0u32, 0u32)
+    assert !p4.ok
+    assert t00355b10_same(vm4, before4)
+
+    // TOC save slot OOB.
+    let vm5: [u8; 0x200] = [0u8; 0x200]
+    t00355b10_fill(mut vm5, 0x5Au8)
+    t00355b10_put32(mut vm5, 0x20u32 + 0x1Cu32, 0x40u32)
+    t00355b10_put32(mut vm5, 0x20u32 + 0x60u32, 0x1u32)
+    t00355b10_put32(mut vm5, 0x40u32, 0x60u32)
+    t00355b10_put32(mut vm5, 0x60u32 + 0x50u32, 0x70u32)
+    t00355b10_put32(mut vm5, 0x70u32, 0x11111111u32)
+    t00355b10_put32(mut vm5, 0x74u32, 0x22222222u32)
+    let before5: [u8; 0x200] = [0u8; 0x200]
+    t00355b10_copy_into(vm5, mut before5)
+    // frame+0x28 = 0x200 -> OOB.
+    let p5 = t00355b10_second_plan(
+        mut vm5,
+        0x1D8u64,
+        0x99u64,
+        0x20u32,
+        0u32,
+        0u32,
+    )
+    assert !p5.ok
+    assert t00355b10_same(vm5, before5)
+}
+
+// ----------------------------------------------------------------------------
+// 6. Post-second-call SIMD math
+// ----------------------------------------------------------------------------
+
+test "00355b10_p1 post_second_call_simd exact adds masks and vector state" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    t00355b10_fill(mut vm, 0xCCu8)
+    t00355b10_put32(mut vm, T355_R30_SLOT, T355_R30)
+    t00355b10_put32(mut vm, T355_CONST_SLOT, T355_CONST_PTR)
+    let const_vec = t00355b10_u128(0xDEADBEEFu32, 0x11111111u32, 0x22222222u32, 0x33333333u32)
+    t00355b10_put_vec(mut vm, T355_CONST_PTR, const_vec)
+
+    let r31_ea: u32 = 0x5FA8u32
+    let r1_ea: u32 = 0x6008u32
+    let a0 = t00355b10_fvec(1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    let a1 = t00355b10_fvec(10.0f32, -0.0f32, 0.5f32, 99.0f32)
+    let a2 = t00355b10_fvec(1.0e20f32, 1.0f32, -2.5f32, 123.0f32)
+    let a3 = t00355b10_fvec(0.0f32, -1.0f32, 2.0f32, 77.0f32)
+    let b0 = t00355b10_fvec(0.5f32, 1.0f32, -1.0f32, 55.0f32)
+    let b1 = t00355b10_fvec(0.25f32, 0.5f32, 1.5f32, 66.0f32)
+    let b2 = t00355b10_fvec(2.0f32, -3.0f32, 4.0f32, 88.0f32)
+    let b3 = t00355b10_fvec(100.0f32, 0.0f32, -0.5f32, 111.0f32)
+
+    t00355b10_put_vec(mut vm, r31_ea, a0)
+    t00355b10_put_vec(mut vm, r31_ea + 0x10u32, a1)
+    t00355b10_put_vec(mut vm, r31_ea + 0x20u32, a2)
+    t00355b10_put_vec(mut vm, r31_ea + 0x30u32, a3)
+    t00355b10_put_vec(mut vm, r1_ea + 0x70u32, b0)
+    t00355b10_put_vec(mut vm, r1_ea + 0x80u32, b1)
+    t00355b10_put_vec(mut vm, r1_ea + 0x90u32, b2)
+    t00355b10_put_vec(mut vm, r1_ea + 0xA0u32, b3)
+
+    let res = t00355b10_simd(mut vm, r31_ea, r1_ea, T355_R30)
+    assert res.ok
+    assert res.const_word == 0xDEADBEEFu32
+
+    let out00 = t00355b10_u128(
+        std.f32.to_bits(1.5f32),
+        std.f32.to_bits(3.0f32),
+        std.f32.to_bits(2.0f32),
+        0u32,
+    )
+    let out10 = t00355b10_u128(
+        std.f32.to_bits(10.25f32),
+        std.f32.to_bits(0.5f32),
+        std.f32.to_bits(2.0f32),
+        0u32,
+    )
+    let out20 = t00355b10_u128(
+        std.f32.to_bits(1.0e20f32),
+        std.f32.to_bits(-2.0f32),
+        std.f32.to_bits(1.5f32),
+        0u32,
+    )
+    let out30 = t00355b10_u128(
+        std.f32.to_bits(100.0f32),
+        std.f32.to_bits(-1.0f32),
+        std.f32.to_bits(1.5f32),
+        0xDEADBEEFu32,
+    )
+
+    assert t00355b10_get_vec(vm, r31_ea) == out00
+    assert t00355b10_get_vec(vm, r31_ea + 0x10u32) == out10
+    assert t00355b10_get_vec(vm, r31_ea + 0x20u32) == out20
+    assert t00355b10_get_vec(vm, r31_ea + 0x30u32) == out30
+
+    assert res.state.v1 == out00
+    assert res.state.v13 == out10
+    assert res.state.v12 == out20
+    assert res.state.v0 == out30
+    assert res.state.v4 == t00355b10_u128(0u32, 0u32, 0u32, 0u32)
+    assert res.state.v5 == b2
+    assert res.state.v6 == b1
+    assert res.state.v7 == t00355b10_u128(0xDEADBEEFu32, 0xDEADBEEFu32, 0xDEADBEEFu32, 0xDEADBEEFu32)
+    assert res.state.v8 == t00355b10_u128(0u32, 0u32, 0u32, 0xFFFFFFFFu32)
+    assert res.state.v9 == t00355b10_u128(0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0u32)
+    assert res.state.v10 == b0
+    assert res.state.v11 == t00355b10_u128(b3.w0, b3.w1, b3.w2, 0xDEADBEEFu32)
+}
+
+test "00355b10_p1 post_second_call_simd rounding signed-zero and special values" {
+    let vm: [u8; 0x800] = [0u8; 0x800]
+    // r30 = 0x8000 -> const slot at 0x84; const vector at 0x100.
+    let r30: u32 = 0x8000u32
+    let const_ptr: u32 = 0x100u32
+    let r31_ea: u32 = 0x200u32
+    let r1_ea: u32 = 0x300u32
+    t00355b10_put32(mut vm, 0x84u32, const_ptr)
+    t00355b10_put_vec(mut vm, const_ptr, t00355b10_u128(0x80000000u32, 0u32, 0u32, 0u32))
+
+    let tiny = std.f32.from_bits(0x33800000u32) // 2^-24: 1.0 + 2^-24 rounds to 1.0
+    let max_f = std.f32.from_bits(0x7F7FFFFFu32)
+    let a0 = t00355b10_u128(
+        std.f32.to_bits(1.0f32),
+        std.f32.to_bits(-0.0f32),
+        std.f32.to_bits(std.f32.from_bits(0x7F800000u32)),
+        std.f32.to_bits(1.0f32),
+    )
+    let b0 = t00355b10_u128(
+        std.f32.to_bits(tiny),
+        std.f32.to_bits(-0.0f32),
+        std.f32.to_bits(1.0f32),
+        std.f32.to_bits(2.0f32),
+    )
+    let a1 = t00355b10_u128(
+        std.f32.to_bits(std.f32.from_bits(0xFF800000u32)), // -Inf
+        0x7FC12345u32,                                     // qNaN payload
+        std.f32.to_bits(max_f),
+        std.f32.to_bits(2.0f32),
+    )
+    let b1 = t00355b10_u128(
+        std.f32.to_bits(std.f32.from_bits(0x7F800000u32)), // +Inf
+        std.f32.to_bits(1.0f32),
+        std.f32.to_bits(max_f),
+        std.f32.to_bits(3.0f32),
+    )
+    let a2 = t00355b10_fvec(1.0f32, 0.1f32, 0.2f32, 0.3f32)
+    let b2 = t00355b10_fvec(0.2f32, 0.2f32, 0.3f32, 0.4f32)
+    let a3 = t00355b10_fvec(0.0f32, 1.0f32, 2.0f32, 3.0f32)
+    let b3 = t00355b10_fvec(0.0f32, 1.0f32, 2.0f32, 3.0f32)
+
+    t00355b10_put_vec(mut vm, r31_ea, a0)
+    t00355b10_put_vec(mut vm, r31_ea + 0x10u32, a1)
+    t00355b10_put_vec(mut vm, r31_ea + 0x20u32, a2)
+    t00355b10_put_vec(mut vm, r31_ea + 0x30u32, a3)
+    t00355b10_put_vec(mut vm, r1_ea + 0x70u32, b0)
+    t00355b10_put_vec(mut vm, r1_ea + 0x80u32, b1)
+    t00355b10_put_vec(mut vm, r1_ea + 0x90u32, b2)
+    t00355b10_put_vec(mut vm, r1_ea + 0xA0u32, b3)
+
+    let res = t00355b10_simd(mut vm, r31_ea, r1_ea, r30)
+    assert res.ok
+
+    let out00 = t00355b10_get_vec(vm, r31_ea)
+    assert out00.w0 == 0x3F800000u32 // 1.0 + 2^-24 -> 1.0
+    assert out00.w1 == 0x80000000u32 // -0.0 + -0.0 -> -0.0
+    assert out00.w2 == 0x7F800000u32 // +Inf + 1.0 -> +Inf
+    assert out00.w3 == 0u32
+
+    let out10 = t00355b10_get_vec(vm, r31_ea + 0x10u32)
+    assert t00355b10_is_nan_bits(out10.w0) // -Inf + +Inf -> NaN
+    assert t00355b10_is_nan_bits(out10.w1) // NaN + 1.0 -> NaN
+    assert out10.w2 == 0x7F800000u32 // max finite + max finite -> +Inf
+    assert out10.w3 == 0u32
+
+    let out20 = t00355b10_get_vec(vm, r31_ea + 0x20u32)
+    assert out20.w0 == std.f32.to_bits(1.0f32 + 0.2f32)
+    assert out20.w1 == std.f32.to_bits(0.1f32 + 0.2f32)
+    assert out20.w2 == std.f32.to_bits(0.2f32 + 0.3f32)
+    assert out20.w3 == 0u32
+
+    let out30 = t00355b10_get_vec(vm, r31_ea + 0x30u32)
+    assert out30.w0 == std.f32.to_bits(0.0f32)
+    assert out30.w1 == std.f32.to_bits(2.0f32)
+    assert out30.w2 == std.f32.to_bits(4.0f32)
+    // Lane 3 is the raw constant word (0x80000000), not 3.0 + 3.0.
+    assert out30.w3 == 0x80000000u32
+}
+
+test "00355b10_p1 post_second_call_simd OOB safety is atomic" {
+    let vm: [u8; 0x200] = [0u8; 0x200]
+    t00355b10_fill(mut vm, 0xCCu8)
+    // r30 = 0x7F8C -> const slot at 0x10; const ptr 0x40.
+    let r30: u32 = 0x7F8Cu32
+    t00355b10_put32(mut vm, 0x10u32, 0x40u32)
+    // Valid layout would use buf 0x80..0xBF and r1=0x100..0x1AF.
+    // Make the r1+0xA0 block OOB by moving r1 to 0x160.
+    let res1 = t00355b10_simd(mut vm, 0x80u32, 0x160u32, r30)
+    assert !res1.ok
+    // Output blocks untouched.
+    let i: u64 = 0u64
+    while i < 64u64 {
+        assert vm[0x80u64 + i] == 0xCCu8
+        i += 1u64
+    }
+
+    // Const pointer slot OOB: r30 - 0x7F7C past end.
+    let vm2: [u8; 0x200] = [0u8; 0x200]
+    t00355b10_fill(mut vm2, 0xCCu8)
+    let res2 = t00355b10_simd(mut vm2, 0x80u32, 0x100u32, 0x200u32)
+    assert !res2.ok
+    assert t00355b10_all_bytes(vm2, 0xCCu8)
+
+    // Const vector OOB: const_ptr aligned base is past the end.
+    let vm3: [u8; 0x200] = [0u8; 0x200]
+    t00355b10_fill(mut vm3, 0xCCu8)
+    t00355b10_put32(mut vm3, 0x10u32, 0x200u32)
+    let before3: [u8; 0x200] = [0u8; 0x200]
+    t00355b10_copy_into(vm3, mut before3)
+    let res3 = t00355b10_simd(mut vm3, 0x80u32, 0x100u32, r30)
+    assert !res3.ok
+    assert t00355b10_same(vm3, before3)
+
+    // Buffer block OOB.
+    let vm4: [u8; 0x200] = [0u8; 0x200]
+    t00355b10_fill(mut vm4, 0xCCu8)
+    t00355b10_put32(mut vm4, 0x10u32, 0x40u32)
+    let before4: [u8; 0x200] = [0u8; 0x200]
+    t00355b10_copy_into(vm4, mut before4)
+    let res4 = t00355b10_simd(mut vm4, 0x1D0u32, 0x100u32, r30)
+    assert !res4.ok
+    assert t00355b10_same(vm4, before4)
+}
+
+// ----------------------------------------------------------------------------
+// 7. Epilogue
+// ----------------------------------------------------------------------------
+
+test "00355b10_p1 epilogue copies vectors and returns live-out state" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    t00355b10_fill(mut vm, 0xCCu8)
+    let post_r1: u64 = 0x5EB8u64
+    let frame_ea = 0x5EB8u32
+    let lr_ea = frame_ea + 0x160u32
+    let saved_lr = 0xFEDCBA9876543210u64
+    t00355b10_put64(mut vm, lr_ea, saved_lr)
+
+    let r31_ea: u32 = 0x5FA8u32
+    let r28_ea: u32 = 0x6FA8u32
+    let s0 = t00355b10_u128(0x01010101u32, 0x02020202u32, 0x03030303u32, 0x04040404u32)
+    let s1 = t00355b10_u128(0x11111111u32, 0x12121212u32, 0x13131313u32, 0x14141414u32)
+    let s2 = t00355b10_u128(0x21212121u32, 0x22222222u32, 0x23232323u32, 0x24242424u32)
+    let s3 = t00355b10_u128(0x31313131u32, 0x32323232u32, 0x33333333u32, 0x34343434u32)
+    t00355b10_put_vec(mut vm, r31_ea, s0)
+    t00355b10_put_vec(mut vm, r31_ea + 0x10u32, s1)
+    t00355b10_put_vec(mut vm, r31_ea + 0x20u32, s2)
+    t00355b10_put_vec(mut vm, r31_ea + 0x30u32, s3)
+
+    let cs28 = 0x1111111122222222u64
+    let cs29 = 0x3333333344444444u64
+    let cs30 = 0x5555555566666666u64
+    let cs31 = 0x7777777788888888u64
+    let cr_in = 0x1234567Bu32
+    let res = t00355b10_epilogue(
+        mut vm,
+        post_r1,
+        r31_ea,
+        r28_ea,
+        cs28,
+        cs29,
+        cs30,
+        cs31,
+        cr_in,
+    )
+    assert res.ok
+    assert res.saved_lr == saved_lr
+    assert res.out_gpr0 == saved_lr
+    assert res.out_lr == saved_lr
+    assert res.out_gpr1 == post_r1 + 0x150u64
+    assert res.out_gpr3 == r28_ea.to_u64()
+    assert res.out_gpr8 == 0x20u64
+    assert res.out_gpr9 == r28_ea.to_u64()
+    assert res.out_gpr10 == 0x10u64
+    assert res.out_gpr11 == 0x30u64
+    assert res.out_gpr28 == cs28
+    assert res.out_gpr29 == cs29
+    assert res.out_gpr30 == cs30
+    assert res.out_gpr31 == cs31
+    assert res.out_cr == cr_in
+    assert res.dest_r28_ea == r28_ea
+    assert res.out_v0 == s3
+    assert res.out_v1 == s1
+    assert res.out_v13 == s2
+
+    assert t00355b10_get_vec(vm, r28_ea) == s0
+    assert t00355b10_get_vec(vm, r28_ea + 0x10u32) == s1
+    assert t00355b10_get_vec(vm, r28_ea + 0x20u32) == s2
+    assert t00355b10_get_vec(vm, r28_ea + 0x30u32) == s3
+    assert vm[0x6F9Fu64] == 0xCCu8
+    assert vm[0x6FE0u64] == 0xCCu8
+}
+
+test "00355b10_p1 epilogue preserves interleaved load/store order on overlap" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    let post_r1: u64 = 0x5EB0u64
+    let lr_ea = 0x6010u32
+    t00355b10_put64(mut vm, lr_ea, 0x1234u64)
+    let r31_ea: u32 = 0x5000u32
+    let r28_ea: u32 = 0x5010u32
+    let s0 = t00355b10_u128(0xAAAA0001u32, 0xAAAA0002u32, 0xAAAA0003u32, 0xAAAA0004u32)
+    let s1 = t00355b10_u128(0xBBBB0001u32, 0xBBBB0002u32, 0xBBBB0003u32, 0xBBBB0004u32)
+    let s2 = t00355b10_u128(0xCCCC0001u32, 0xCCCC0002u32, 0xCCCC0003u32, 0xCCCC0004u32)
+    let s3 = t00355b10_u128(0xDDDD0001u32, 0xDDDD0002u32, 0xDDDD0003u32, 0xDDDD0004u32)
+    t00355b10_put_vec(mut vm, r31_ea, s0)
+    t00355b10_put_vec(mut vm, r31_ea + 0x10u32, s1)
+    t00355b10_put_vec(mut vm, r31_ea + 0x20u32, s2)
+    t00355b10_put_vec(mut vm, r31_ea + 0x30u32, s3)
+
+    let res = t00355b10_epilogue(
+        mut vm,
+        post_r1,
+        r31_ea,
+        r28_ea,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u32,
+    )
+    assert res.ok
+    // src0 overwrites dst0 (old src10); subsequent loads observe src0.
+    assert res.out_v0 == s0
+    assert res.out_v1 == s0
+    assert res.out_v13 == s0
+    assert t00355b10_get_vec(vm, 0x5010u32) == s0
+    assert t00355b10_get_vec(vm, 0x5020u32) == s0
+    assert t00355b10_get_vec(vm, 0x5030u32) == s0
+    assert t00355b10_get_vec(vm, 0x5040u32) == s0
+}
+
+test "00355b10_p1 epilogue OOB safety is atomic" {
+    let vm1: [u8; 0x100] = [0u8; 0x100]
+    t00355b10_fill(mut vm1, 0xCCu8)
+    // Destination block past end.
+    let res1 = t00355b10_epilogue(
+        mut vm1,
+        0x10u64,
+        0x20u32,
+        0xD0u32,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u32,
+    )
+    assert !res1.ok
+    assert t00355b10_all_bytes(vm1, 0xCCu8)
+
+    // LR save slot past end.
+    let vm2: [u8; 0x100] = [0u8; 0x100]
+    t00355b10_fill(mut vm2, 0xCCu8)
+    let res2 = t00355b10_epilogue(
+        mut vm2,
+        0x100u64,
+        0x20u32,
+        0x80u32,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u32,
+    )
+    assert !res2.ok
+    assert t00355b10_all_bytes(vm2, 0xCCu8)
+}
+
+// ----------------------------------------------------------------------------
+// 8. Full phase composition (zero path, first-call path, both-call path)
+// ----------------------------------------------------------------------------
+
+test "00355b10_p1 composition zero path skips both calls" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    t00355b10_fill(mut vm, 0xCCu8)
+    t00355b10_put32(mut vm, T355_OBJ + PPU00355B10_OBJ_FIELD_F4, 0u32)
+    t00355b10_put32(mut vm, T355_OBJ + PPU00355B10_OBJ_FIELD_1C, 0u32)
+    t00355b10_put32(mut vm, T355_R30_SLOT, T355_R30)
+
+    let lr = 0x0123456789ABCDEFu64
+    let setup = t00355b10_setup(
+        mut vm,
+        T355_SP.to_u64(),
+        T355_TOC.to_u64(),
+        T355_DEST.to_u64(),
+        T355_OBJ.to_u64(),
+        1u64,
+        2u64,
+        3u64,
+        4u64,
+        lr,
+        0xABCDE120u32,
+    )
+    assert setup.ok
+    assert setup.path == PPU00355B10_PATH_ZERO
+    assert t00355b10_zero(mut vm, setup.r31_ea) == PPU00355B10_STATUS_OK
+    let plan = t00355b10_second_plan(
+        mut vm,
+        setup.frame_u64,
+        T355_TOC.to_u64(),
+        setup.r29_ea,
+        setup.r10,
+        setup.cr_out,
+    )
+    assert plan.ok
+    assert !plan.should_call
+    let epi = t00355b10_epilogue(
+        mut vm,
+        setup.frame_u64,
+        setup.r31_ea,
+        setup.r28_ea,
+        1u64,
+        2u64,
+        3u64,
+        4u64,
+        plan.cr_out,
+    )
+    assert epi.ok
+    assert epi.out_gpr1 == T355_SP.to_u64()
+    assert epi.saved_lr == lr
+    assert epi.out_v0 == t00355b10_u128(0u32, 0u32, 0u32, 0u32)
+    assert epi.out_v1 == t00355b10_u128(0u32, 0u32, 0u32, 0u32)
+    assert epi.out_v13 == t00355b10_u128(0u32, 0u32, 0u32, 0u32)
+    let i: u64 = 0u64
+    while i < 64u64 {
+        assert vm[(T355_DEST.to_u64()) + i] == 0u8
+        i += 1u64
+    }
+}
+
+test "00355b10_p1 composition first-call path with second call skipped" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    t00355b10_fill(mut vm, 0xCCu8)
+    let ptr_f4: u32 = 0x2800u32
+    let r9: u32 = 0x2900u32
+    let r11: u32 = 0x2A00u32
+    t00355b10_put32(mut vm, T355_OBJ + PPU00355B10_OBJ_FIELD_F4, ptr_f4)
+    t00355b10_put32(mut vm, T355_OBJ + PPU00355B10_OBJ_FIELD_1C, 0u32)
+    t00355b10_put32(mut vm, T355_R30_SLOT, T355_R30)
+    t00355b10_put32(mut vm, ptr_f4, r9)
+    t00355b10_put32(mut vm, r9 + 0x10u32, r11)
+    t00355b10_put32(mut vm, r11, 0x11111111u32)
+    t00355b10_put32(mut vm, r11 + 4u32, 0x22222222u32)
+
+    let lr = 0xAAAABBBBCCCCDDDDu64
+    let setup = t00355b10_setup(
+        mut vm,
+        T355_SP.to_u64(),
+        T355_TOC.to_u64(),
+        T355_DEST.to_u64(),
+        T355_OBJ.to_u64(),
+        1u64,
+        2u64,
+        3u64,
+        4u64,
+        lr,
+        0x00000010u32,
+    )
+    assert setup.ok
+    assert setup.path == PPU00355B10_PATH_CALL
+
+    let p1 = t00355b10_first_plan(
+        mut vm,
+        setup.frame_u64,
+        T355_TOC.to_u64(),
+        setup.r10,
+        setup.cr_out,
+    )
+    assert p1.ok
+    assert p1.call_r3_ea == setup.frame_ea + 0xB0u32
+
+    // Simulate the first callee writing four vectors into the r3 buffer.
+    let v_b0 = t00355b10_fvec(1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    let v_c0 = t00355b10_fvec(5.0f32, 6.0f32, 7.0f32, 8.0f32)
+    let v_d0 = t00355b10_fvec(9.0f32, 10.0f32, 11.0f32, 12.0f32)
+    let v_e0 = t00355b10_fvec(13.0f32, 14.0f32, 15.0f32, 16.0f32)
+    t00355b10_put_vec(mut vm, setup.frame_ea + 0xB0u32, v_b0)
+    t00355b10_put_vec(mut vm, setup.frame_ea + 0xC0u32, v_c0)
+    t00355b10_put_vec(mut vm, setup.frame_ea + 0xD0u32, v_d0)
+    t00355b10_put_vec(mut vm, setup.frame_ea + 0xE0u32, v_e0)
+
+    let post = t00355b10_post_first(mut vm, setup.r31_ea, setup.frame_u64)
+    assert post.ok
+    assert post.live_toc == PPU00355B10_LIVE_TOC
+    assert post.v1 == v_b0
+    assert post.v0 == v_c0
+    assert post.v13 == v_d0
+    assert post.v12 == v_e0
+
+    let p2 = t00355b10_second_plan(
+        mut vm,
+        setup.frame_u64,
+        PPU00355B10_CONST_OPD_TOC,
+        setup.r29_ea,
+        p1.call_r10.to_u32(),
+        p1.call_cr,
+    )
+    assert p2.ok
+    assert !p2.should_call
+
+    let epi = t00355b10_epilogue(
+        mut vm,
+        setup.frame_u64,
+        setup.r31_ea,
+        setup.r28_ea,
+        1u64,
+        2u64,
+        3u64,
+        4u64,
+        p2.cr_out,
+    )
+    assert epi.ok
+    assert epi.out_v0 == v_e0
+    assert epi.out_v1 == v_c0
+    assert epi.out_v13 == v_d0
+    assert t00355b10_get_vec(vm, T355_DEST) == v_b0
+    assert t00355b10_get_vec(vm, T355_DEST + 0x10u32) == v_c0
+    assert t00355b10_get_vec(vm, T355_DEST + 0x20u32) == v_d0
+    assert t00355b10_get_vec(vm, T355_DEST + 0x30u32) == v_e0
+}
+
+test "00355b10_p1 composition both calls runs SIMD transform" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    t00355b10_fill(mut vm, 0xCCu8)
+    let ptr_f4: u32 = 0x2800u32
+    let r9: u32 = 0x2900u32
+    let r11: u32 = 0x2A00u32
+    let ptr_1c: u32 = 0x2C00u32
+    let r11_2: u32 = 0x2D00u32
+    let target_opd: u32 = 0x2E00u32
+
+    t00355b10_put32(mut vm, T355_OBJ + PPU00355B10_OBJ_FIELD_F4, ptr_f4)
+    t00355b10_put32(mut vm, T355_OBJ + PPU00355B10_OBJ_FIELD_1C, ptr_1c)
+    t00355b10_put32(mut vm, T355_OBJ + PPU00355B10_OBJ_FIELD_60, 0xFFFFFFFFu32)
+    t00355b10_put32(mut vm, T355_R30_SLOT, T355_R30)
+    t00355b10_put32(mut vm, T355_CONST_SLOT, T355_CONST_PTR)
+    t00355b10_put_vec(mut vm, T355_CONST_PTR, t00355b10_u128(0x3F800000u32, 0u32, 0u32, 0u32))
+
+    t00355b10_put32(mut vm, ptr_f4, r9)
+    t00355b10_put32(mut vm, r9 + 0x10u32, r11)
+    t00355b10_put32(mut vm, r11, 0x33333333u32)
+    t00355b10_put32(mut vm, r11 + 4u32, 0x44444444u32)
+    t00355b10_put32(mut vm, ptr_1c, r11_2)
+    t00355b10_put32(mut vm, r11_2 + 0x50u32, target_opd)
+    t00355b10_put32(mut vm, target_opd, 0x55555555u32)
+    t00355b10_put32(mut vm, target_opd + 4u32, 0x66666666u32)
+
+    let lr = 0x9988776655443322u64
+    let setup = t00355b10_setup(
+        mut vm,
+        T355_SP.to_u64(),
+        T355_TOC.to_u64(),
+        T355_DEST.to_u64(),
+        T355_OBJ.to_u64(),
+        10u64,
+        20u64,
+        30u64,
+        40u64,
+        lr,
+        0u32,
+    )
+    assert setup.ok
+    assert setup.path == PPU00355B10_PATH_CALL
+
+    let p1 = t00355b10_first_plan(
+        mut vm,
+        setup.frame_u64,
+        T355_TOC.to_u64(),
+        setup.r10,
+        setup.cr_out,
+    )
+    assert p1.ok
+    // First callee returns four vectors into frame+0xB0..0xEF.
+    t00355b10_put_vec(mut vm, setup.frame_ea + 0xB0u32, t00355b10_fvec(1.0f32, 2.0f32, 3.0f32, 4.0f32))
+    t00355b10_put_vec(mut vm, setup.frame_ea + 0xC0u32, t00355b10_fvec(5.0f32, 6.0f32, 7.0f32, 8.0f32))
+    t00355b10_put_vec(mut vm, setup.frame_ea + 0xD0u32, t00355b10_fvec(9.0f32, 10.0f32, 11.0f32, 12.0f32))
+    t00355b10_put_vec(mut vm, setup.frame_ea + 0xE0u32, t00355b10_fvec(13.0f32, 14.0f32, 15.0f32, 16.0f32))
+    let post = t00355b10_post_first(mut vm, setup.r31_ea, setup.frame_u64)
+    assert post.ok
+
+    let p2 = t00355b10_second_plan(
+        mut vm,
+        setup.frame_u64,
+        PPU00355B10_CONST_OPD_TOC,
+        setup.r29_ea,
+        0x7777u32,
+        p1.call_cr,
+    )
+    assert p2.ok
+    assert p2.should_call
+    assert p2.call_r3_ea == setup.frame_ea + 0x70u32
+    assert p2.call_r5 == 0xFFFFFFFFFFFFFFFFu64
+
+    // Second callee writes four vectors into frame+0x70..0xAF.
+    t00355b10_put_vec(mut vm, setup.frame_ea + 0x70u32, t00355b10_fvec(0.5f32, 1.0f32, 1.5f32, 2.0f32))
+    t00355b10_put_vec(mut vm, setup.frame_ea + 0x80u32, t00355b10_fvec(2.0f32, 2.0f32, 2.0f32, 2.0f32))
+    t00355b10_put_vec(mut vm, setup.frame_ea + 0x90u32, t00355b10_fvec(3.0f32, 3.0f32, 3.0f32, 3.0f32))
+    t00355b10_put_vec(mut vm, setup.frame_ea + 0xA0u32, t00355b10_fvec(4.0f32, 4.0f32, 4.0f32, 4.0f32))
+
+    let simd = t00355b10_simd(mut vm, setup.r31_ea, setup.frame_ea, setup.r30)
+    assert simd.ok
+    assert simd.const_word == 0x3F800000u32
+
+    let epi = t00355b10_epilogue(
+        mut vm,
+        setup.frame_u64,
+        setup.r31_ea,
+        setup.r28_ea,
+        10u64,
+        20u64,
+        30u64,
+        40u64,
+        p2.cr_out,
+    )
+    assert epi.ok
+    assert epi.saved_lr == lr
+    assert epi.out_gpr1 == T355_SP.to_u64()
+
+    // Final destination matrix:
+    //   +0x00 = [1.5, 3.0, 4.5, 0]
+    //   +0x10 = [7.0, 8.0, 9.0, 0]
+    //   +0x20 = [12.0, 13.0, 14.0, 0]
+    //   +0x30 = [17.0, 18.0, 19.0, 1.0f bits]
+    assert t00355b10_get_vec(vm, T355_DEST) == t00355b10_u128(
+        std.f32.to_bits(1.5f32),
+        std.f32.to_bits(3.0f32),
+        std.f32.to_bits(4.5f32),
+        0u32,
+    )
+    assert t00355b10_get_vec(vm, T355_DEST + 0x10u32) == t00355b10_u128(
+        std.f32.to_bits(7.0f32),
+        std.f32.to_bits(8.0f32),
+        std.f32.to_bits(9.0f32),
+        0u32,
+    )
+    assert t00355b10_get_vec(vm, T355_DEST + 0x20u32) == t00355b10_u128(
+        std.f32.to_bits(12.0f32),
+        std.f32.to_bits(13.0f32),
+        std.f32.to_bits(14.0f32),
+        0u32,
+    )
+    assert t00355b10_get_vec(vm, T355_DEST + 0x30u32) == t00355b10_u128(
+        std.f32.to_bits(17.0f32),
+        std.f32.to_bits(18.0f32),
+        std.f32.to_bits(19.0f32),
+        0x3F800000u32,
+    )
+    assert epi.out_v0 == t00355b10_get_vec(vm, T355_DEST + 0x30u32)
+    assert epi.out_v1 == t00355b10_get_vec(vm, T355_DEST + 0x10u32)
+    assert epi.out_v13 == t00355b10_get_vec(vm, T355_DEST + 0x20u32)
+}

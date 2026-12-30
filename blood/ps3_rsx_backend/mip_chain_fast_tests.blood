@@ -1,0 +1,1057 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for mip_chain_fast.blood
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn mip_t_ref_box4_u8(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() + b.to_u32() + c.to_u32() + d.to_u32() + 2u32) >> 2u32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mip_t_pack_px(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32) | (a.to_u32() << 24u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn mip_t_ref_box_pixel(p00: u32, p01: u32, p10: u32, p11: u32) -> u32 {
+    let r = mip_t_ref_box4_u8(
+        (p00 & 0xFFu32).to_u8(),
+        (p01 & 0xFFu32).to_u8(),
+        (p10 & 0xFFu32).to_u8(),
+        (p11 & 0xFFu32).to_u8(),
+    )
+    let g = mip_t_ref_box4_u8(
+        ((p00 >> 8u32) & 0xFFu32).to_u8(),
+        ((p01 >> 8u32) & 0xFFu32).to_u8(),
+        ((p10 >> 8u32) & 0xFFu32).to_u8(),
+        ((p11 >> 8u32) & 0xFFu32).to_u8(),
+    )
+    let b = mip_t_ref_box4_u8(
+        ((p00 >> 16u32) & 0xFFu32).to_u8(),
+        ((p01 >> 16u32) & 0xFFu32).to_u8(),
+        ((p10 >> 16u32) & 0xFFu32).to_u8(),
+        ((p11 >> 16u32) & 0xFFu32).to_u8(),
+    )
+    let a = mip_t_ref_box4_u8(
+        ((p00 >> 24u32) & 0xFFu32).to_u8(),
+        ((p01 >> 24u32) & 0xFFu32).to_u8(),
+        ((p10 >> 24u32) & 0xFFu32).to_u8(),
+        ((p11 >> 24u32) & 0xFFu32).to_u8(),
+    )
+    mip_t_pack_px(r.to_u8(), g.to_u8(), b.to_u8(), a.to_u8())
+}
+
+@inline
+@overflow(wrap)
+priv fn mip_t_put_px_pitched(
+    mut buf: [u8],
+    pitch: u32,
+    x: u32,
+    y: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let off = y.to_u64() * pitch.to_u64() + x.to_u64() * 4u64
+    buf[off] = r
+    buf[off + 1u64] = g
+    buf[off + 2u64] = b
+    buf[off + 3u64] = a
+}
+
+@inline
+@overflow(wrap)
+priv fn mip_t_put_px(mut buf: [u8], off: u64, r: u8, g: u8, b: u8, a: u8) {
+    buf[off] = r
+    buf[off + 1u64] = g
+    buf[off + 2u64] = b
+    buf[off + 3u64] = a
+}
+
+@overflow(wrap)
+priv fn mip_t_all_eq(buf: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn mip_t_range_eq(buf: [u8], from: u64, to: u64, value: u8) -> bool {
+    let i = from
+    while i < to {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn mip_t_padding_eq(
+    buf: [u8],
+    row_bytes: u64,
+    height: u64,
+    pitch: u64,
+    value: u8,
+) -> bool {
+    let y: u64 = 0u64
+    while y < height {
+        let start = y * pitch + row_bytes
+        let end = (y + 1u64) * pitch
+        if !mip_t_range_eq(buf, start, end, value) {
+            return false
+        }
+        y += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn mip_t_all_u32_eq(buf: [u32], value: u32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// Reference helpers for sRGB and normal-map kernels.
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn mip_t_srgb_ref_decode(c: u8) -> f32 {
+    let x = c.to_f32() / 255.0f32
+    if x <= 0.04045f32 {
+        x / 12.92f32
+    } else {
+        std.f32.pow((x + 0.055f32) / 1.055f32, 2.4f32)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn mip_t_srgb_ref_encode(lin: f32) -> u32 {
+    let v = if lin <= 0.0031308f32 {
+        12.92f32 * lin
+    } else {
+        1.055f32 * std.f32.pow(lin, 1.0f32 / 2.4f32) - 0.055f32
+    }
+    let clamped = std.f32.clamp(v, 0.0f32, 1.0f32)
+    std.f32.to_u32_sat(std.f32.round(clamped * 255.0f32))
+}
+
+@inline
+@overflow(wrap)
+priv fn mip_t_srgb_ref_channel(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    let avg = (mip_t_srgb_ref_decode(a) +
+        mip_t_srgb_ref_decode(b) +
+        mip_t_srgb_ref_decode(c) +
+        mip_t_srgb_ref_decode(d)) * 0.25f32
+    mip_t_srgb_ref_encode(avg)
+}
+
+@inline
+@overflow(wrap)
+priv fn mip_t_unpack_n(c: u8) -> f32 {
+    (c.to_f32() / 255.0f32) * 2.0f32 - 1.0f32
+}
+
+@inline
+@overflow(wrap)
+priv fn mip_t_pack_n(v: f32) -> u32 {
+    let clamped = std.f32.clamp(v * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
+    std.f32.to_u32_sat(std.f32.round(clamped * 255.0f32))
+}
+
+@inline
+@overflow(wrap)
+priv fn mip_t_normal_ref_pixel(p00: u32, p01: u32, p10: u32, p11: u32) -> u32 {
+    let px: [u32; 4] = [p00, p01, p10, p11]
+    let sx: f32 = 0.0f32
+    let sy: f32 = 0.0f32
+    let sz: f32 = 0.0f32
+    let asum: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let p = px[i]
+        sx += mip_t_unpack_n((p & 0xFFu32).to_u8())
+        sy += mip_t_unpack_n(((p >> 8u32) & 0xFFu32).to_u8())
+        sz += mip_t_unpack_n(((p >> 16u32) & 0xFFu32).to_u8())
+        asum += (p >> 24u32) & 0xFFu32
+        i += 1u64
+    }
+    let len2 = sx * sx + sy * sy + sz * sz
+    let nx: f32 = 0.0f32
+    let ny: f32 = 0.0f32
+    let nz: f32 = 1.0f32
+    if len2 >= 1.0e-12f32 {
+        let inv = 1.0f32 / std.f32.sqrt(len2)
+        nx = sx * inv
+        ny = sy * inv
+        nz = sz * inv
+    }
+    let r = mip_t_pack_n(nx).to_u8()
+    let g = mip_t_pack_n(ny).to_u8()
+    let b = mip_t_pack_n(nz).to_u8()
+    let a = ((asum + 2u32) >> 2u32).to_u8()
+    mip_t_pack_px(r, g, b, a)
+}
+
+@inline
+@overflow(wrap)
+priv fn mip_t_src_px(src: [u8], pitch: u32, x: u32, y: u32) -> u32 {
+    let off = y.to_u64() * pitch.to_u64() + x.to_u64() * 4u64
+    std.bytes.load_u32_le(src, off)
+}
+
+@inline
+@overflow(wrap)
+priv fn mip_t_clamp_u32(v: u32, hi: u32) -> u32 {
+    if v < hi { v } else { hi }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: RGBA8 box downsample
+// ----------------------------------------------------------------------------
+
+test "mip_chain rgba8 box downsample even sizes and exact rounding" {
+    // 2x2 exact rounding check: channels are 0,1,2,3 -> (sum+2)>>2 = 2/3/4.
+    let src2: [u8; 16] = [0u8; 16]
+    mip_t_put_px(mut src2, 0u64, 0u8, 1u8, 2u8, 255u8)
+    mip_t_put_px(mut src2, 4u64, 1u8, 2u8, 3u8, 255u8)
+    mip_t_put_px(mut src2, 8u64, 2u8, 3u8, 4u8, 255u8)
+    mip_t_put_px(mut src2, 12u64, 3u8, 4u8, 5u8, 255u8)
+    let dst2: [u8; 4] = [0xA5u8; 4]
+    assert native_rsx_rgba8_mip_downsample_box(src2, 2u32, 2u32, 8u32, mut dst2, 4u32) == 1i32
+    assert std.bytes.load_u32_le(dst2, 0u64) == mip_t_pack_px(2u8, 3u8, 4u8, 255u8)
+
+    // Rounding tie cases per channel: (0+0+0+1+2)>>2=0, (0+0+1+1+2)>>2=1.
+    let src_tie: [u8; 16] = [0u8; 16]
+    mip_t_put_px(mut src_tie, 0u64, 0u8, 0u8, 0u8, 0u8)
+    mip_t_put_px(mut src_tie, 4u64, 0u8, 0u8, 1u8, 1u8)
+    mip_t_put_px(mut src_tie, 8u64, 0u8, 1u8, 0u8, 1u8)
+    mip_t_put_px(mut src_tie, 12u64, 1u8, 1u8, 1u8, 1u8)
+    let dst_tie: [u8; 4] = [0xA5u8; 4]
+    assert native_rsx_rgba8_mip_downsample_box(
+        src_tie, 2u32, 2u32, 8u32, mut dst_tie, 4u32,
+    ) == 1i32
+    assert std.bytes.load_u32_le(dst_tie, 0u64) == mip_t_pack_px(0u8, 1u8, 1u8, 1u8)
+
+    // 8x4 and 16x16 with padded pitches against the reference formula.
+    let widths: [u32; 2] = [8u32, 16u32]
+    let heights: [u32; 2] = [4u32, 16u32]
+    let s: u64 = 0u64
+    while s < 2u64 {
+        let w = widths[s]
+        let h = heights[s]
+        let sp = w * 4u32 + 12u32
+        let dw = w >> 1u32
+        let dh = h >> 1u32
+        let dp = dw * 4u32 + 8u32
+        let src: [u8; 2048] = [0x5Au8; 2048]
+        let dst: [u8; 1024] = [0xA5u8; 1024]
+        let y: u32 = 0u32
+        while y < h {
+            let x: u32 = 0u32
+            while x < w {
+                let r = ((x * 17u32 + y * 31u32 + s.to_u32() * 7u32) & 0xFFu32).to_u8()
+                let g = ((x * 13u32 + y * 29u32 + 19u32) & 0xFFu32).to_u8()
+                let b = ((x * 11u32 + y * 23u32 + 37u32) & 0xFFu32).to_u8()
+                let a = ((x * 5u32 + y * 3u32 + 200u32) & 0xFFu32).to_u8()
+                mip_t_put_px_pitched(mut src, sp, x, y, r, g, b, a)
+                x += 1u32
+            }
+            y += 1u32
+        }
+        assert native_rsx_rgba8_mip_downsample_box(src, w, h, sp, mut dst, dp) == 1i32
+        let oy: u32 = 0u32
+        while oy < dh {
+            let y0 = oy << 1u32
+            let y1 = y0 + 1u32
+            let ox: u32 = 0u32
+            while ox < dw {
+                let x0 = ox << 1u32
+                let x1 = x0 + 1u32
+                let expected = mip_t_ref_box_pixel(
+                    mip_t_src_px(src, sp, x0, y0),
+                    mip_t_src_px(src, sp, x1, y0),
+                    mip_t_src_px(src, sp, x0, y1),
+                    mip_t_src_px(src, sp, x1, y1),
+                )
+                let doff = oy.to_u64() * dp.to_u64() + ox.to_u64() * 4u64
+                assert std.bytes.load_u32_le(dst, doff) == expected
+                ox += 1u32
+            }
+            oy += 1u32
+        }
+        assert mip_t_padding_eq(dst, dw.to_u64() * 4u64, dh.to_u64(), dp.to_u64(), 0xA5u8)
+        s += 1u64
+    }
+}
+
+test "mip_chain rgba8 box downsample odd NPOT clamping" {
+    // 1x1 -> 1x1 duplicates the single texel.
+    let one: [u8; 4] = [0u8; 4]
+    mip_t_put_px(mut one, 0u64, 10u8, 20u8, 30u8, 40u8)
+    let one_dst: [u8; 4] = [0xA5u8; 4]
+    assert native_rsx_rgba8_mip_downsample_box(one, 1u32, 1u32, 4u32, mut one_dst, 4u32) == 1i32
+    assert std.bytes.load_u32_le(one_dst, 0u64) == mip_t_pack_px(10u8, 20u8, 30u8, 40u8)
+
+    // 1x3, 3x1 and 3x5 / 5x3 NPOT dimensions with pitch padding.
+    let widths: [u32; 4] = [1u32, 3u32, 3u32, 5u32]
+    let heights: [u32; 4] = [3u32, 1u32, 5u32, 3u32]
+    let s: u64 = 0u64
+    while s < 4u64 {
+        let w = widths[s]
+        let h = heights[s]
+        let dw = if w > 1u32 { w >> 1u32 } else { 1u32 }
+        let dh = if h > 1u32 { h >> 1u32 } else { 1u32 }
+        let sp = w * 4u32 + 8u32
+        let dp = dw * 4u32 + 8u32
+        let src: [u8; 256] = [0x33u8; 256]
+        let dst: [u8; 128] = [0xA5u8; 128]
+        let y: u32 = 0u32
+        while y < h {
+            let x: u32 = 0u32
+            while x < w {
+                let r = ((x * 41u32 + y * 19u32 + s.to_u32() * 13u32 + 1u32) & 0xFFu32).to_u8()
+                let g = ((x * 7u32 + y * 53u32 + 5u32) & 0xFFu32).to_u8()
+                let b = ((x * 29u32 + y * 11u32 + 71u32) & 0xFFu32).to_u8()
+                let a = ((x * 3u32 + y * 5u32 + 99u32) & 0xFFu32).to_u8()
+                mip_t_put_px_pitched(mut src, sp, x, y, r, g, b, a)
+                x += 1u32
+            }
+            y += 1u32
+        }
+        assert native_rsx_rgba8_mip_downsample_box(src, w, h, sp, mut dst, dp) == 1i32
+        let oy: u32 = 0u32
+        while oy < dh {
+            let y0 = oy << 1u32
+            let y1 = mip_t_clamp_u32(y0 + 1u32, h - 1u32)
+            let ox: u32 = 0u32
+            while ox < dw {
+                let x0 = ox << 1u32
+                let x1 = mip_t_clamp_u32(x0 + 1u32, w - 1u32)
+                let expected = mip_t_ref_box_pixel(
+                    mip_t_src_px(src, sp, x0, y0),
+                    mip_t_src_px(src, sp, x1, y0),
+                    mip_t_src_px(src, sp, x0, y1),
+                    mip_t_src_px(src, sp, x1, y1),
+                )
+                let doff = oy.to_u64() * dp.to_u64() + ox.to_u64() * 4u64
+                assert std.bytes.load_u32_le(dst, doff) == expected
+                ox += 1u32
+            }
+            oy += 1u32
+        }
+        assert mip_t_padding_eq(dst, dw.to_u64() * 4u64, dh.to_u64(), dp.to_u64(), 0xA5u8)
+        s += 1u64
+    }
+
+    // Explicit 3x5 check: dst is 1x2; row 4 and column 2 are outside the
+    // floor-halved 2x2 footprint and must not be sampled.
+    let src35: [u8; 96] = [0u8; 96]
+    mip_t_put_px_pitched(mut src35, 20u32, 0u32, 0u32, 0u8, 10u8, 20u8, 30u8)
+    mip_t_put_px_pitched(mut src35, 20u32, 1u32, 0u32, 100u8, 110u8, 120u8, 130u8)
+    mip_t_put_px_pitched(mut src35, 20u32, 2u32, 0u32, 255u8, 255u8, 255u8, 255u8)
+    mip_t_put_px_pitched(mut src35, 20u32, 0u32, 1u32, 200u8, 210u8, 220u8, 230u8)
+    mip_t_put_px_pitched(mut src35, 20u32, 1u32, 1u32, 0u8, 0u8, 0u8, 0u8)
+    mip_t_put_px_pitched(mut src35, 20u32, 0u32, 2u32, 40u8, 50u8, 60u8, 70u8)
+    mip_t_put_px_pitched(mut src35, 20u32, 1u32, 2u32, 80u8, 90u8, 100u8, 110u8)
+    mip_t_put_px_pitched(mut src35, 20u32, 0u32, 3u32, 1u8, 2u8, 3u8, 4u8)
+    mip_t_put_px_pitched(mut src35, 20u32, 1u32, 3u32, 5u8, 6u8, 7u8, 8u8)
+    let dst35: [u8; 16] = [0xA5u8; 16]
+    assert native_rsx_rgba8_mip_downsample_box(
+        src35, 3u32, 5u32, 20u32, mut dst35, 12u32,
+    ) == 1i32
+    let e0 = mip_t_ref_box_pixel(
+        mip_t_src_px(src35, 20u32, 0u32, 0u32),
+        mip_t_src_px(src35, 20u32, 1u32, 0u32),
+        mip_t_src_px(src35, 20u32, 0u32, 1u32),
+        mip_t_src_px(src35, 20u32, 1u32, 1u32),
+    )
+    let e1 = mip_t_ref_box_pixel(
+        mip_t_src_px(src35, 20u32, 0u32, 2u32),
+        mip_t_src_px(src35, 20u32, 1u32, 2u32),
+        mip_t_src_px(src35, 20u32, 0u32, 3u32),
+        mip_t_src_px(src35, 20u32, 1u32, 3u32),
+    )
+    assert std.bytes.load_u32_le(dst35, 0u64) == e0
+    assert std.bytes.load_u32_le(dst35, 12u64) == e1
+}
+
+test "mip_chain rgba8 box rejects invalid bounds without partial writes" {
+    let src: [u8; 64] = [0x11u8; 64]
+    let dst: [u8; 32] = [0xA5u8; 32]
+
+    assert native_rsx_rgba8_mip_downsample_box(src, 0u32, 4u32, 16u32, mut dst, 8u32) == -1i32
+    assert mip_t_all_eq(dst, 0xA5u8)
+    assert native_rsx_rgba8_mip_downsample_box(src, 4u32, 0u32, 16u32, mut dst, 8u32) == -1i32
+    assert mip_t_all_eq(dst, 0xA5u8)
+
+    // Pitch smaller than width*4.
+    assert native_rsx_rgba8_mip_downsample_box(src, 4u32, 4u32, 15u32, mut dst, 8u32) == -1i32
+    assert mip_t_all_eq(dst, 0xA5u8)
+    assert native_rsx_rgba8_mip_downsample_box(src, 4u32, 4u32, 16u32, mut dst, 7u32) == -1i32
+    assert mip_t_all_eq(dst, 0xA5u8)
+
+    // Short source slice: 4x4 needs 64 bytes, provide 63.
+    let src_short: [u8; 63] = [0x11u8; 63]
+    assert native_rsx_rgba8_mip_downsample_box(
+        src_short, 4u32, 4u32, 16u32, mut dst, 8u32,
+    ) == -1i32
+    assert mip_t_all_eq(dst, 0xA5u8)
+
+    // Short destination slice: 2x2 output needs 16 bytes, provide 15.
+    let dst_short: [u8; 15] = [0xA5u8; 15]
+    assert native_rsx_rgba8_mip_downsample_box(
+        src, 4u32, 4u32, 16u32, mut dst_short, 8u32,
+    ) == -1i32
+    assert mip_t_all_eq(dst_short, 0xA5u8)
+
+    // Huge dimensions/pitches must be rejected by the upfront bound checks.
+    let tiny: [u8; 16] = [0x11u8; 16]
+    assert native_rsx_rgba8_mip_downsample_box(
+        tiny, 4u32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, mut dst, 8u32,
+    ) == -1i32
+    assert mip_t_all_eq(dst, 0xA5u8)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: sRGB gamma-correct downsample
+// ----------------------------------------------------------------------------
+
+test "mip_chain srgb downsample gamma correctness and alpha" {
+    // Half black / half white in sRGB: linear average 0.5 encodes to 188, not
+    // the linear average 128.
+    let bw: [u8; 16] = [0u8; 16]
+    mip_t_put_px(mut bw, 0u64, 0u8, 0u8, 0u8, 0u8)
+    mip_t_put_px(mut bw, 4u64, 255u8, 255u8, 255u8, 255u8)
+    mip_t_put_px(mut bw, 8u64, 0u8, 0u8, 0u8, 255u8)
+    mip_t_put_px(mut bw, 12u64, 255u8, 255u8, 255u8, 0u8)
+    let bw_dst: [u8; 4] = [0xA5u8; 4]
+    assert native_rsx_rgba8_srgb_mip_downsample(bw, 2u32, 2u32, 8u32, mut bw_dst, 4u32) == 1i32
+    assert std.bytes.load_u32_le(bw_dst, 0u64) == mip_t_pack_px(188u8, 188u8, 188u8, 128u8)
+    assert bw_dst[0] != 128u8
+
+    // Constant sRGB inputs must round-trip through the LUT + encoder.
+    let vals: [u8; 6] = [0u8, 10u8, 64u8, 128u8, 188u8, 255u8]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let v = vals[i]
+        let src: [u8; 16] = [0u8; 16]
+        mip_t_put_px(mut src, 0u64, v, v, v, v)
+        mip_t_put_px(mut src, 4u64, v, v, v, v)
+        mip_t_put_px(mut src, 8u64, v, v, v, v)
+        mip_t_put_px(mut src, 12u64, v, v, v, v)
+        let dst: [u8; 4] = [0xA5u8; 4]
+        assert native_rsx_rgba8_srgb_mip_downsample(src, 2u32, 2u32, 8u32, mut dst, 4u32) == 1i32
+        assert std.bytes.load_u32_le(dst, 0u64) == mip_t_pack_px(v, v, v, v)
+        i += 1u64
+    }
+
+    // 128 and 255 mix: linear average ~0.647 -> sRGB 205.
+    let mix: [u8; 16] = [0u8; 16]
+    mip_t_put_px(mut mix, 0u64, 128u8, 128u8, 128u8, 255u8)
+    mip_t_put_px(mut mix, 4u64, 255u8, 255u8, 255u8, 255u8)
+    mip_t_put_px(mut mix, 8u64, 128u8, 128u8, 128u8, 255u8)
+    mip_t_put_px(mut mix, 12u64, 255u8, 255u8, 255u8, 255u8)
+    let mix_dst: [u8; 4] = [0xA5u8; 4]
+    assert native_rsx_rgba8_srgb_mip_downsample(mix, 2u32, 2u32, 8u32, mut mix_dst, 4u32) == 1i32
+    assert std.bytes.load_u32_le(mix_dst, 0u64) == mip_t_pack_px(205u8, 205u8, 205u8, 255u8)
+}
+
+test "mip_chain srgb downsample NPOT sizes and reference accuracy" {
+    let widths: [u32; 4] = [1u32, 3u32, 8u32, 16u32]
+    let heights: [u32; 4] = [1u32, 5u32, 4u32, 16u32]
+    let s: u64 = 0u64
+    while s < 4u64 {
+        let w = widths[s]
+        let h = heights[s]
+        let dw = if w > 1u32 { w >> 1u32 } else { 1u32 }
+        let dh = if h > 1u32 { h >> 1u32 } else { 1u32 }
+        let sp = w * 4u32 + 12u32
+        let dp = dw * 4u32 + 8u32
+        let src: [u8; 2048] = [0u8; 2048]
+        let dst: [u8; 1024] = [0xA5u8; 1024]
+        let y: u32 = 0u32
+        while y < h {
+            let x: u32 = 0u32
+            while x < w {
+                let r = ((x * 53u32 + y * 17u32 + s.to_u32() * 29u32 + 3u32) & 0xFFu32).to_u8()
+                let g = ((x * 23u32 + y * 47u32 + 61u32) & 0xFFu32).to_u8()
+                let b = ((x * 37u32 + y * 13u32 + 131u32) & 0xFFu32).to_u8()
+                let a = ((x * 9u32 + y * 7u32 + 41u32) & 0xFFu32).to_u8()
+                mip_t_put_px_pitched(mut src, sp, x, y, r, g, b, a)
+                x += 1u32
+            }
+            y += 1u32
+        }
+        assert native_rsx_rgba8_srgb_mip_downsample(src, w, h, sp, mut dst, dp) == 1i32
+        let oy: u32 = 0u32
+        while oy < dh {
+            let y0 = oy << 1u32
+            let y1 = mip_t_clamp_u32(y0 + 1u32, h - 1u32)
+            let ox: u32 = 0u32
+            while ox < dw {
+                let x0 = ox << 1u32
+                let x1 = mip_t_clamp_u32(x0 + 1u32, w - 1u32)
+                let p00 = mip_t_src_px(src, sp, x0, y0)
+                let p01 = mip_t_src_px(src, sp, x1, y0)
+                let p10 = mip_t_src_px(src, sp, x0, y1)
+                let p11 = mip_t_src_px(src, sp, x1, y1)
+                let rr = mip_t_srgb_ref_channel(
+                    (p00 & 0xFFu32).to_u8(),
+                    (p01 & 0xFFu32).to_u8(),
+                    (p10 & 0xFFu32).to_u8(),
+                    (p11 & 0xFFu32).to_u8(),
+                )
+                let rg = mip_t_srgb_ref_channel(
+                    ((p00 >> 8u32) & 0xFFu32).to_u8(),
+                    ((p01 >> 8u32) & 0xFFu32).to_u8(),
+                    ((p10 >> 8u32) & 0xFFu32).to_u8(),
+                    ((p11 >> 8u32) & 0xFFu32).to_u8(),
+                )
+                let rb = mip_t_srgb_ref_channel(
+                    ((p00 >> 16u32) & 0xFFu32).to_u8(),
+                    ((p01 >> 16u32) & 0xFFu32).to_u8(),
+                    ((p10 >> 16u32) & 0xFFu32).to_u8(),
+                    ((p11 >> 16u32) & 0xFFu32).to_u8(),
+                )
+                let ra = mip_t_ref_box4_u8(
+                    ((p00 >> 24u32) & 0xFFu32).to_u8(),
+                    ((p01 >> 24u32) & 0xFFu32).to_u8(),
+                    ((p10 >> 24u32) & 0xFFu32).to_u8(),
+                    ((p11 >> 24u32) & 0xFFu32).to_u8(),
+                )
+                let doff = oy.to_u64() * dp.to_u64() + ox.to_u64() * 4u64
+                let got = std.bytes.load_u32_le(dst, doff)
+                let gr = (got & 0xFFu32).to_i32()
+                let gg = ((got >> 8u32) & 0xFFu32).to_i32()
+                let gb = ((got >> 16u32) & 0xFFu32).to_i32()
+                let ga = ((got >> 24u32) & 0xFFu32).to_i32()
+                assert std.f32.abs((gr - rr.to_i32()).to_f32()) <= 1.0f32
+                assert std.f32.abs((gg - rg.to_i32()).to_f32()) <= 1.0f32
+                assert std.f32.abs((gb - rb.to_i32()).to_f32()) <= 1.0f32
+                assert ga == ra.to_i32()
+                ox += 1u32
+            }
+            oy += 1u32
+        }
+        assert mip_t_padding_eq(dst, dw.to_u64() * 4u64, dh.to_u64(), dp.to_u64(), 0xA5u8)
+        s += 1u64
+    }
+}
+
+test "mip_chain srgb downsample rejects invalid bounds without partial writes" {
+    let src: [u8; 64] = [0x22u8; 64]
+    let dst: [u8; 32] = [0xA5u8; 32]
+    assert native_rsx_rgba8_srgb_mip_downsample(src, 0u32, 4u32, 16u32, mut dst, 8u32) == -1i32
+    assert mip_t_all_eq(dst, 0xA5u8)
+    assert native_rsx_rgba8_srgb_mip_downsample(src, 4u32, 0u32, 16u32, mut dst, 8u32) == -1i32
+    assert mip_t_all_eq(dst, 0xA5u8)
+    assert native_rsx_rgba8_srgb_mip_downsample(src, 4u32, 4u32, 15u32, mut dst, 8u32) == -1i32
+    assert mip_t_all_eq(dst, 0xA5u8)
+    assert native_rsx_rgba8_srgb_mip_downsample(src, 4u32, 4u32, 16u32, mut dst, 7u32) == -1i32
+    assert mip_t_all_eq(dst, 0xA5u8)
+
+    let src_short: [u8; 63] = [0x22u8; 63]
+    assert native_rsx_rgba8_srgb_mip_downsample(
+        src_short, 4u32, 4u32, 16u32, mut dst, 8u32,
+    ) == -1i32
+    assert mip_t_all_eq(dst, 0xA5u8)
+
+    let dst_short: [u8; 15] = [0xA5u8; 15]
+    assert native_rsx_rgba8_srgb_mip_downsample(
+        src, 4u32, 4u32, 16u32, mut dst_short, 8u32,
+    ) == -1i32
+    assert mip_t_all_eq(dst_short, 0xA5u8)
+
+    let tiny: [u8; 16] = [0x22u8; 16]
+    assert native_rsx_rgba8_srgb_mip_downsample(
+        tiny, 4u32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, mut dst, 8u32,
+    ) == -1i32
+    assert mip_t_all_eq(dst, 0xA5u8)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: normal-map downsample
+// ----------------------------------------------------------------------------
+
+test "mip_chain normal map renormalization and alpha" {
+    // Flat normal (128,128,255) must stay flat.
+    let flat: [u8; 16] = [0u8; 16]
+    mip_t_put_px(mut flat, 0u64, 128u8, 128u8, 255u8, 255u8)
+    mip_t_put_px(mut flat, 4u64, 128u8, 128u8, 255u8, 255u8)
+    mip_t_put_px(mut flat, 8u64, 128u8, 128u8, 255u8, 255u8)
+    mip_t_put_px(mut flat, 12u64, 128u8, 128u8, 255u8, 255u8)
+    let flat_dst: [u8; 4] = [0xA5u8; 4]
+    assert native_rsx_normal_map_mip_downsample(
+        flat, 2u32, 2u32, 8u32, mut flat_dst, 4u32,
+    ) == 1i32
+    assert std.bytes.load_u32_le(flat_dst, 0u64) == mip_t_pack_px(128u8, 128u8, 255u8, 255u8)
+
+    // Two +x and two +y normals renormalize to ~ (0.707, 0.707, 0).
+    let mix: [u8; 16] = [0u8; 16]
+    mip_t_put_px(mut mix, 0u64, 255u8, 128u8, 128u8, 255u8)
+    mip_t_put_px(mut mix, 4u64, 128u8, 255u8, 128u8, 255u8)
+    mip_t_put_px(mut mix, 8u64, 255u8, 128u8, 128u8, 255u8)
+    mip_t_put_px(mut mix, 12u64, 128u8, 255u8, 128u8, 255u8)
+    let mix_dst: [u8; 4] = [0xA5u8; 4]
+    assert native_rsx_normal_map_mip_downsample(mix, 2u32, 2u32, 8u32, mut mix_dst, 4u32) == 1i32
+    assert std.bytes.load_u32_le(mix_dst, 0u64) == mip_t_pack_px(218u8, 218u8, 128u8, 255u8)
+
+    // Constant tilted normal with linear alpha average.
+    let tilt: [u8; 16] = [0u8; 16]
+    mip_t_put_px(mut tilt, 0u64, 200u8, 100u8, 200u8, 128u8)
+    mip_t_put_px(mut tilt, 4u64, 200u8, 100u8, 200u8, 128u8)
+    mip_t_put_px(mut tilt, 8u64, 200u8, 100u8, 200u8, 128u8)
+    mip_t_put_px(mut tilt, 12u64, 200u8, 100u8, 200u8, 128u8)
+    let tilt_dst: [u8; 4] = [0xA5u8; 4]
+    assert native_rsx_normal_map_mip_downsample(tilt, 2u32, 2u32, 8u32, mut tilt_dst, 4u32) == 1i32
+    assert std.bytes.load_u32_le(tilt_dst, 0u64) == mip_t_pack_px(215u8, 94u8, 215u8, 128u8)
+}
+
+test "mip_chain normal map degenerate zero fallback" {
+    // Four +/-1 vectors that cancel exactly in x, y and z; fallback is (0,0,1).
+    let deg: [u8; 16] = [0u8; 16]
+    mip_t_put_px(mut deg, 0u64, 255u8, 255u8, 0u8, 0u8)
+    mip_t_put_px(mut deg, 4u64, 0u8, 0u8, 255u8, 255u8)
+    mip_t_put_px(mut deg, 8u64, 255u8, 0u8, 255u8, 128u8)
+    mip_t_put_px(mut deg, 12u64, 0u8, 255u8, 0u8, 64u8)
+    let deg_dst: [u8; 4] = [0xA5u8; 4]
+    assert native_rsx_normal_map_mip_downsample(deg, 2u32, 2u32, 8u32, mut deg_dst, 4u32) == 1i32
+    // Alpha average: (0 + 255 + 128 + 64 + 2) >> 2 = 112.
+    assert std.bytes.load_u32_le(deg_dst, 0u64) == mip_t_pack_px(128u8, 128u8, 255u8, 112u8)
+}
+
+test "mip_chain normal map NPOT sizes and reference parity" {
+    let widths: [u32; 4] = [1u32, 3u32, 8u32, 16u32]
+    let heights: [u32; 4] = [1u32, 5u32, 4u32, 16u32]
+    let s: u64 = 0u64
+    while s < 4u64 {
+        let w = widths[s]
+        let h = heights[s]
+        let dw = if w > 1u32 { w >> 1u32 } else { 1u32 }
+        let dh = if h > 1u32 { h >> 1u32 } else { 1u32 }
+        let sp = w * 4u32 + 12u32
+        let dp = dw * 4u32 + 8u32
+        let src: [u8; 2048] = [0u8; 2048]
+        let dst: [u8; 1024] = [0xA5u8; 1024]
+        let y: u32 = 0u32
+        while y < h {
+            let x: u32 = 0u32
+            while x < w {
+                let r = ((x * 43u32 + y * 19u32 + s.to_u32() * 31u32 + 7u32) & 0xFFu32).to_u8()
+                let g = ((x * 17u32 + y * 59u32 + 83u32) & 0xFFu32).to_u8()
+                let b = ((x * 61u32 + y * 11u32 + 149u32) & 0xFFu32).to_u8()
+                let a = ((x * 5u32 + y * 13u32 + 29u32) & 0xFFu32).to_u8()
+                mip_t_put_px_pitched(mut src, sp, x, y, r, g, b, a)
+                x += 1u32
+            }
+            y += 1u32
+        }
+        assert native_rsx_normal_map_mip_downsample(src, w, h, sp, mut dst, dp) == 1i32
+        let oy: u32 = 0u32
+        while oy < dh {
+            let y0 = oy << 1u32
+            let y1 = mip_t_clamp_u32(y0 + 1u32, h - 1u32)
+            let ox: u32 = 0u32
+            while ox < dw {
+                let x0 = ox << 1u32
+                let x1 = mip_t_clamp_u32(x0 + 1u32, w - 1u32)
+                let expected = mip_t_normal_ref_pixel(
+                    mip_t_src_px(src, sp, x0, y0),
+                    mip_t_src_px(src, sp, x1, y0),
+                    mip_t_src_px(src, sp, x0, y1),
+                    mip_t_src_px(src, sp, x1, y1),
+                )
+                let doff = oy.to_u64() * dp.to_u64() + ox.to_u64() * 4u64
+                assert std.bytes.load_u32_le(dst, doff) == expected
+                ox += 1u32
+            }
+            oy += 1u32
+        }
+        assert mip_t_padding_eq(dst, dw.to_u64() * 4u64, dh.to_u64(), dp.to_u64(), 0xA5u8)
+        s += 1u64
+    }
+}
+
+test "mip_chain normal map rejects invalid bounds without partial writes" {
+    let src: [u8; 64] = [0x33u8; 64]
+    let dst: [u8; 32] = [0xA5u8; 32]
+    assert native_rsx_normal_map_mip_downsample(src, 0u32, 4u32, 16u32, mut dst, 8u32) == -1i32
+    assert mip_t_all_eq(dst, 0xA5u8)
+    assert native_rsx_normal_map_mip_downsample(src, 4u32, 0u32, 16u32, mut dst, 8u32) == -1i32
+    assert mip_t_all_eq(dst, 0xA5u8)
+    assert native_rsx_normal_map_mip_downsample(src, 4u32, 4u32, 15u32, mut dst, 8u32) == -1i32
+    assert mip_t_all_eq(dst, 0xA5u8)
+    assert native_rsx_normal_map_mip_downsample(src, 4u32, 4u32, 16u32, mut dst, 7u32) == -1i32
+    assert mip_t_all_eq(dst, 0xA5u8)
+
+    let src_short: [u8; 63] = [0x33u8; 63]
+    assert native_rsx_normal_map_mip_downsample(
+        src_short, 4u32, 4u32, 16u32, mut dst, 8u32,
+    ) == -1i32
+    assert mip_t_all_eq(dst, 0xA5u8)
+
+    let dst_short: [u8; 15] = [0xA5u8; 15]
+    assert native_rsx_normal_map_mip_downsample(
+        src, 4u32, 4u32, 16u32, mut dst_short, 8u32,
+    ) == -1i32
+    assert mip_t_all_eq(dst_short, 0xA5u8)
+
+    let tiny: [u8; 16] = [0x33u8; 16]
+    assert native_rsx_normal_map_mip_downsample(
+        tiny, 4u32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, mut dst, 8u32,
+    ) == -1i32
+    assert mip_t_all_eq(dst, 0xA5u8)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: mip layout
+// ----------------------------------------------------------------------------
+
+test "mip_chain layout RGBA8 and row alignment" {
+    let offsets: [u32; 4] = [0xDEADBEEFu32; 4]
+    let pitches: [u32; 4] = [0xDEADBEEFu32; 4]
+    let dims: [u32; 8] = [0xDEADBEEFu32; 8]
+    assert native_rsx_compute_mip_layout(
+        8u32, 8u32, 4u32, 0u32, 1u32, mut offsets, mut pitches, mut dims,
+    ) == 340i32
+    let want_off: [u32; 4] = [0u32, 256u32, 320u32, 336u32]
+    let want_pitch: [u32; 4] = [32u32, 16u32, 8u32, 4u32]
+    let want_dims: [u32; 8] = [8u32, 8u32, 4u32, 4u32, 2u32, 2u32, 1u32, 1u32]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert offsets[i] == want_off[i]
+        assert pitches[i] == want_pitch[i]
+        i += 1u64
+    }
+    i = 0u64
+    while i < 8u64 {
+        assert dims[i] == want_dims[i]
+        i += 1u64
+    }
+
+    // row_align 64 aligns every row pitch to 64 bytes.
+    let off64: [u32; 4] = [0xDEADBEEFu32; 4]
+    let pit64: [u32; 4] = [0xDEADBEEFu32; 4]
+    let dim64: [u32; 8] = [0xDEADBEEFu32; 8]
+    assert native_rsx_compute_mip_layout(
+        8u32, 8u32, 4u32, 0u32, 64u32, mut off64, mut pit64, mut dim64,
+    ) == 960i32
+    let want_off64: [u32; 4] = [0u32, 512u32, 768u32, 896u32]
+    i = 0u64
+    while i < 4u64 {
+        assert off64[i] == want_off64[i]
+        assert pit64[i] == 64u32
+        i += 1u64
+    }
+
+    // row_align 0 is treated as 1.
+    let off0: [u32; 4] = [0u32; 4]
+    let pit0: [u32; 4] = [0u32; 4]
+    let dim0: [u32; 8] = [0u32; 8]
+    assert native_rsx_compute_mip_layout(
+        8u32, 8u32, 4u32, 0u32, 0u32, mut off0, mut pit0, mut dim0,
+    ) == 340i32
+    assert pit0[0] == 32u32 && pit0[1] == 16u32 && pit0[2] == 8u32 && pit0[3] == 4u32
+    assert off0[1] == 256u32 && off0[2] == 320u32 && off0[3] == 336u32
+
+    // Maximum supported alignment (4096).
+    let off_max: [u32; 1] = [0u32; 1]
+    let pit_max: [u32; 1] = [0u32; 1]
+    let dim_max: [u32; 2] = [0u32; 2]
+    assert native_rsx_compute_mip_layout(
+        1u32, 1u32, 1u32, 0u32, 4096u32, mut off_max, mut pit_max, mut dim_max,
+    ) == 4096i32
+    assert off_max[0] == 0u32 && pit_max[0] == 4096u32
+    assert dim_max[0] == 1u32 && dim_max[1] == 1u32
+}
+
+test "mip_chain layout formats compressed and odd base" {
+    // RGBA16F (8 Bpp), 4x2, 3 mips.
+    let off1: [u32; 3] = [0xDEADBEEFu32; 3]
+    let pit1: [u32; 3] = [0xDEADBEEFu32; 3]
+    let dim1: [u32; 6] = [0xDEADBEEFu32; 6]
+    assert native_rsx_compute_mip_layout(
+        4u32, 2u32, 3u32, 1u32, 1u32, mut off1, mut pit1, mut dim1,
+    ) == 88i32
+    let want_off1: [u32; 3] = [0u32, 64u32, 80u32]
+    let want_pit1: [u32; 3] = [32u32, 16u32, 8u32]
+    let want_dim1: [u32; 6] = [4u32, 2u32, 2u32, 1u32, 1u32, 1u32]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        assert off1[i] == want_off1[i]
+        assert pit1[i] == want_pit1[i]
+        i += 1u64
+    }
+    i = 0u64
+    while i < 6u64 {
+        assert dim1[i] == want_dim1[i]
+        i += 1u64
+    }
+
+    // BC1 (8 B per 4x4 block), 8x8, 4 mips, align 1 and align 16.
+    let off2: [u32; 4] = [0xDEADBEEFu32; 4]
+    let pit2: [u32; 4] = [0xDEADBEEFu32; 4]
+    let dim2: [u32; 8] = [0xDEADBEEFu32; 8]
+    assert native_rsx_compute_mip_layout(
+        8u32, 8u32, 4u32, 2u32, 1u32, mut off2, mut pit2, mut dim2,
+    ) == 56i32
+    let want_off2: [u32; 4] = [0u32, 32u32, 40u32, 48u32]
+    let want_pit2: [u32; 4] = [16u32, 8u32, 8u32, 8u32]
+    i = 0u64
+    while i < 4u64 {
+        assert off2[i] == want_off2[i]
+        assert pit2[i] == want_pit2[i]
+        i += 1u64
+    }
+    assert dim2[0] == 8u32 && dim2[1] == 8u32
+    assert dim2[2] == 4u32 && dim2[3] == 4u32
+    assert dim2[4] == 2u32 && dim2[5] == 2u32
+    assert dim2[6] == 1u32 && dim2[7] == 1u32
+
+    let off2a: [u32; 4] = [0xDEADBEEFu32; 4]
+    let pit2a: [u32; 4] = [0xDEADBEEFu32; 4]
+    let dim2a: [u32; 8] = [0xDEADBEEFu32; 8]
+    assert native_rsx_compute_mip_layout(
+        8u32, 8u32, 4u32, 2u32, 16u32, mut off2a, mut pit2a, mut dim2a,
+    ) == 80i32
+    let want_off2a: [u32; 4] = [0u32, 32u32, 48u32, 64u32]
+    i = 0u64
+    while i < 4u64 {
+        assert off2a[i] == want_off2a[i]
+        assert pit2a[i] == 16u32
+        i += 1u64
+    }
+
+    // BC3/BC5 (16 B per block), 8x4, 3 mips.
+    let off3: [u32; 3] = [0xDEADBEEFu32; 3]
+    let pit3: [u32; 3] = [0xDEADBEEFu32; 3]
+    let dim3: [u32; 6] = [0xDEADBEEFu32; 6]
+    assert native_rsx_compute_mip_layout(
+        8u32, 4u32, 3u32, 3u32, 1u32, mut off3, mut pit3, mut dim3,
+    ) == 64i32
+    assert off3[0] == 0u32 && off3[1] == 32u32 && off3[2] == 48u32
+    assert pit3[0] == 32u32 && pit3[1] == 16u32 && pit3[2] == 16u32
+    assert dim3[0] == 8u32 && dim3[1] == 4u32
+    assert dim3[2] == 4u32 && dim3[3] == 2u32
+    assert dim3[4] == 2u32 && dim3[5] == 1u32
+
+    // R8 (1 Bpp), odd 5x3 base, 3 mips, align 4.
+    let off4: [u32; 3] = [0xDEADBEEFu32; 3]
+    let pit4: [u32; 3] = [0xDEADBEEFu32; 3]
+    let dim4: [u32; 6] = [0xDEADBEEFu32; 6]
+    assert native_rsx_compute_mip_layout(
+        5u32, 3u32, 3u32, 4u32, 4u32, mut off4, mut pit4, mut dim4,
+    ) == 32i32
+    let want_off4: [u32; 3] = [0u32, 24u32, 28u32]
+    let want_pit4: [u32; 3] = [8u32, 4u32, 4u32]
+    let want_dim4: [u32; 6] = [5u32, 3u32, 2u32, 1u32, 1u32, 1u32]
+    i = 0u64
+    while i < 3u64 {
+        assert off4[i] == want_off4[i]
+        assert pit4[i] == want_pit4[i]
+        i += 1u64
+    }
+    i = 0u64
+    while i < 6u64 {
+        assert dim4[i] == want_dim4[i]
+        i += 1u64
+    }
+
+    // BC1 odd 5x3 base rounds blocks up: 2x1 blocks = 16 B, then 1x1 = 8 B.
+    let off5: [u32; 3] = [0xDEADBEEFu32; 3]
+    let pit5: [u32; 3] = [0xDEADBEEFu32; 3]
+    let dim5: [u32; 6] = [0xDEADBEEFu32; 6]
+    assert native_rsx_compute_mip_layout(
+        5u32, 3u32, 3u32, 2u32, 1u32, mut off5, mut pit5, mut dim5,
+    ) == 32i32
+    assert off5[0] == 0u32 && off5[1] == 16u32 && off5[2] == 24u32
+    assert pit5[0] == 16u32 && pit5[1] == 8u32 && pit5[2] == 8u32
+}
+
+test "mip_chain layout rejects invalid args and short slices" {
+    let sentinel: u32 = 0xDEADBEEFu32
+    let off: [u32; 8] = [sentinel; 8]
+    let pit: [u32; 8] = [sentinel; 8]
+    let dim: [u32; 16] = [sentinel; 16]
+
+    assert native_rsx_compute_mip_layout(
+        0u32, 8u32, 1u32, 0u32, 1u32, mut off, mut pit, mut dim,
+    ) == -1i32
+    assert mip_t_all_u32_eq(off, sentinel) && mip_t_all_u32_eq(pit, sentinel) &&
+        mip_t_all_u32_eq(dim, sentinel)
+    assert native_rsx_compute_mip_layout(
+        8u32, 0u32, 1u32, 0u32, 1u32, mut off, mut pit, mut dim,
+    ) == -1i32
+    assert mip_t_all_u32_eq(off, sentinel) && mip_t_all_u32_eq(pit, sentinel) &&
+        mip_t_all_u32_eq(dim, sentinel)
+    assert native_rsx_compute_mip_layout(
+        8u32, 8u32, 0u32, 0u32, 1u32, mut off, mut pit, mut dim,
+    ) == -1i32
+    assert mip_t_all_u32_eq(off, sentinel) && mip_t_all_u32_eq(pit, sentinel) &&
+        mip_t_all_u32_eq(dim, sentinel)
+    assert native_rsx_compute_mip_layout(
+        8u32, 8u32, 1u32, 5u32, 1u32, mut off, mut pit, mut dim,
+    ) == -1i32
+    assert mip_t_all_u32_eq(off, sentinel) && mip_t_all_u32_eq(pit, sentinel) &&
+        mip_t_all_u32_eq(dim, sentinel)
+
+    // Non-power-of-two and out-of-range alignments.
+    assert native_rsx_compute_mip_layout(
+        8u32, 8u32, 1u32, 0u32, 3u32, mut off, mut pit, mut dim,
+    ) == -1i32
+    assert native_rsx_compute_mip_layout(
+        8u32, 8u32, 1u32, 0u32, 4097u32, mut off, mut pit, mut dim,
+    ) == -1i32
+    assert mip_t_all_u32_eq(off, sentinel) && mip_t_all_u32_eq(pit, sentinel) &&
+        mip_t_all_u32_eq(dim, sentinel)
+
+    // More mips than the full chain length.
+    assert native_rsx_compute_mip_layout(
+        4u32, 4u32, 4u32, 0u32, 1u32, mut off, mut pit, mut dim,
+    ) == -1i32
+    assert mip_t_all_u32_eq(off, sentinel) && mip_t_all_u32_eq(pit, sentinel) &&
+        mip_t_all_u32_eq(dim, sentinel)
+    assert native_rsx_compute_mip_layout(
+        1u32, 1u32, 2u32, 0u32, 1u32, mut off, mut pit, mut dim,
+    ) == -1i32
+    assert mip_t_all_u32_eq(off, sentinel) && mip_t_all_u32_eq(pit, sentinel) &&
+        mip_t_all_u32_eq(dim, sentinel)
+
+    // Total size exceeds i32 / offset range.
+    assert native_rsx_compute_mip_layout(
+        0xFFFFFFFFu32, 0xFFFFFFFFu32, 1u32, 3u32, 4096u32,
+        mut off, mut pit, mut dim,
+    ) == -1i32
+    assert mip_t_all_u32_eq(off, sentinel) && mip_t_all_u32_eq(pit, sentinel) &&
+        mip_t_all_u32_eq(dim, sentinel)
+
+    // Short output slices: no partial writes to any output array.
+    let off_short: [u32; 3] = [sentinel; 3]
+    let pit_ok: [u32; 4] = [sentinel; 4]
+    let dim_ok: [u32; 8] = [sentinel; 8]
+    assert native_rsx_compute_mip_layout(
+        8u32, 8u32, 4u32, 0u32, 1u32, mut off_short, mut pit_ok, mut dim_ok,
+    ) == -1i32
+    assert mip_t_all_u32_eq(off_short, sentinel) &&
+        mip_t_all_u32_eq(pit_ok, sentinel) && mip_t_all_u32_eq(dim_ok, sentinel)
+
+    let off_ok: [u32; 4] = [sentinel; 4]
+    let pit_short: [u32; 3] = [sentinel; 3]
+    assert native_rsx_compute_mip_layout(
+        8u32, 8u32, 4u32, 0u32, 1u32, mut off_ok, mut pit_short, mut dim_ok,
+    ) == -1i32
+    assert mip_t_all_u32_eq(off_ok, sentinel) &&
+        mip_t_all_u32_eq(pit_short, sentinel) && mip_t_all_u32_eq(dim_ok, sentinel)
+
+    let off_ok2: [u32; 4] = [sentinel; 4]
+    let pit_ok2: [u32; 4] = [sentinel; 4]
+    let dim_short: [u32; 7] = [sentinel; 7]
+    assert native_rsx_compute_mip_layout(
+        8u32, 8u32, 4u32, 0u32, 1u32, mut off_ok2, mut pit_ok2, mut dim_short,
+    ) == -1i32
+    assert mip_t_all_u32_eq(off_ok2, sentinel) &&
+        mip_t_all_u32_eq(pit_ok2, sentinel) && mip_t_all_u32_eq(dim_short, sentinel)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn mip_t_zero_alloc_box(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    src_pitch: u32,
+    mut dst: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    native_rsx_rgba8_mip_downsample_box(src, src_w, src_h, src_pitch, mut dst, dst_pitch)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mip_t_zero_alloc_srgb(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    src_pitch: u32,
+    mut dst: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    native_rsx_rgba8_srgb_mip_downsample(src, src_w, src_h, src_pitch, mut dst, dst_pitch)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mip_t_zero_alloc_normal(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    src_pitch: u32,
+    mut dst: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    native_rsx_normal_map_mip_downsample(src, src_w, src_h, src_pitch, mut dst, dst_pitch)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mip_t_zero_alloc_layout(
+    base_w: u32,
+    base_h: u32,
+    mip_count: u32,
+    fmt: u32,
+    row_align: u32,
+    mut out_offsets: [u32],
+    mut out_pitches: [u32],
+    mut out_dims: [u32],
+) -> i32 {
+    native_rsx_compute_mip_layout(
+        base_w, base_h, mip_count, fmt, row_align,
+        mut out_offsets, mut out_pitches, mut out_dims,
+    )
+}
+
+test "mip_chain kernels run under @budget(max_heap_allocs: 0)" {
+    let src: [u8; 64] = [0xFFu8; 64]
+    let box_dst: [u8; 16] = [0u8; 16]
+    assert mip_t_zero_alloc_box(src, 4u32, 4u32, 16u32, mut box_dst, 8u32) == 1i32
+    assert mip_t_all_eq(box_dst, 0xFFu8)
+
+    let srgb_dst: [u8; 16] = [0u8; 16]
+    assert mip_t_zero_alloc_srgb(src, 4u32, 4u32, 16u32, mut srgb_dst, 8u32) == 1i32
+    assert mip_t_all_eq(srgb_dst, 0xFFu8)
+
+    let normal_dst: [u8; 16] = [0u8; 16]
+    assert mip_t_zero_alloc_normal(src, 4u32, 4u32, 16u32, mut normal_dst, 8u32) == 1i32
+    // All (255,255,255) normals renormalize to (1,1,1)/sqrt(3) -> ~(201,201,201).
+    assert std.bytes.load_u32_le(normal_dst, 0u64) == mip_t_pack_px(201u8, 201u8, 201u8, 255u8)
+
+    let off: [u32; 3] = [0u32; 3]
+    let pit: [u32; 3] = [0u32; 3]
+    let dim: [u32; 6] = [0u32; 6]
+    assert mip_t_zero_alloc_layout(
+        4u32, 4u32, 3u32, 0u32, 16u32, mut off, mut pit, mut dim,
+    ) == 112i32
+    assert off[2] == 96u32 && pit[2] == 16u32
+}

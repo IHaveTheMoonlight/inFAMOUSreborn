@@ -1,0 +1,559 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX mipmap & normal-map chain generation kernels
+//
+// Hardware-agnostic, zero-allocation implementations using only portable
+// `std.bytes` and `std.f32` operations. No architecture or vendor intrinsics
+// are used:
+//   - RGBA8 2x2 box-filter mip downsample with exact rounding and NPOT edge
+//     clamping (dst = max(1, src >> 1)).
+//   - Gamma-correct sRGB RGBA8 mip downsample: RGB is decoded through a compact
+//     256-entry sRGB -> linear u16 LUT, averaged in linear light, and encoded
+//     with a portable piecewise sqrt-domain sRGB approximation (within +/-1 LSB
+//     of IEC 61966-2-1); alpha is averaged linearly.
+//   - Tangent-space normal-map mip downsample: RGBA8 normals are unpacked,
+//     summed across the 2x2 footprint, renormalized (falling back to (0,0,1)
+//     for degenerate sums), and repacked; alpha is averaged linearly.
+//   - Mip-chain layout calculator for RGBA8, RGBA16F, BC1, BC3/BC5 and R8 with
+//     power-of-two row pitch alignment.
+//
+// Every kernel validates all dimensions, pitches and slice bounds before any
+// write; rejected calls return -1 and leave destinations untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Compact sRGB -> linear u16 LUT (0..65535) and piecewise sqrt-domain
+// linear -> sRGB encode tables.  Encoding uses t = sqrt(linear), on which the
+// IEC 61966-2-1 power segment is 1.055 * t^(5/6) - 0.055, split into 32
+// linear segments over t in [T0, 1].  The linear segment (lin <= 0.0031308)
+// is evaluated directly.  Worst-case error over all 65536 linear codes is
+// <= 1 LSB of the exact IEC 61966-2-1 curve.
+// ----------------------------------------------------------------------------
+priv const MIP_SRGB_TO_LINEAR: [u16; 256] = [
+    0u16, 20u16, 40u16, 60u16, 80u16, 99u16, 119u16, 139u16, 159u16, 179u16, 199u16, 219u16,
+    241u16, 264u16, 288u16, 313u16, 340u16, 367u16, 396u16, 427u16, 458u16, 491u16, 526u16, 562u16,
+    599u16, 637u16, 677u16, 718u16, 761u16, 805u16, 851u16, 898u16, 947u16, 997u16, 1048u16, 1101u16,
+    1156u16, 1212u16, 1270u16, 1330u16, 1391u16, 1453u16, 1517u16, 1583u16, 1651u16, 1720u16, 1790u16, 1863u16,
+    1937u16, 2013u16, 2090u16, 2170u16, 2250u16, 2333u16, 2418u16, 2504u16, 2592u16, 2681u16, 2773u16, 2866u16,
+    2961u16, 3058u16, 3157u16, 3258u16, 3360u16, 3464u16, 3570u16, 3678u16, 3788u16, 3900u16, 4014u16, 4129u16,
+    4247u16, 4366u16, 4488u16, 4611u16, 4736u16, 4864u16, 4993u16, 5124u16, 5257u16, 5392u16, 5530u16, 5669u16,
+    5810u16, 5953u16, 6099u16, 6246u16, 6395u16, 6547u16, 6700u16, 6856u16, 7014u16, 7174u16, 7335u16, 7500u16,
+    7666u16, 7834u16, 8004u16, 8177u16, 8352u16, 8528u16, 8708u16, 8889u16, 9072u16, 9258u16, 9445u16, 9635u16,
+    9828u16, 10022u16, 10219u16, 10417u16, 10619u16, 10822u16, 11028u16, 11235u16, 11446u16, 11658u16, 11873u16, 12090u16,
+    12309u16, 12530u16, 12754u16, 12980u16, 13209u16, 13440u16, 13673u16, 13909u16, 14146u16, 14387u16, 14629u16, 14874u16,
+    15122u16, 15371u16, 15623u16, 15878u16, 16135u16, 16394u16, 16656u16, 16920u16, 17187u16, 17456u16, 17727u16, 18001u16,
+    18277u16, 18556u16, 18837u16, 19121u16, 19407u16, 19696u16, 19987u16, 20281u16, 20577u16, 20876u16, 21177u16, 21481u16,
+    21787u16, 22096u16, 22407u16, 22721u16, 23038u16, 23357u16, 23678u16, 24002u16, 24329u16, 24658u16, 24990u16, 25325u16,
+    25662u16, 26001u16, 26344u16, 26688u16, 27036u16, 27386u16, 27739u16, 28094u16, 28452u16, 28813u16, 29176u16, 29542u16,
+    29911u16, 30282u16, 30656u16, 31033u16, 31412u16, 31794u16, 32179u16, 32567u16, 32957u16, 33350u16, 33745u16, 34143u16,
+    34544u16, 34948u16, 35355u16, 35764u16, 36176u16, 36591u16, 37008u16, 37429u16, 37852u16, 38278u16, 38706u16, 39138u16,
+    39572u16, 40009u16, 40449u16, 40891u16, 41337u16, 41785u16, 42236u16, 42690u16, 43147u16, 43606u16, 44069u16, 44534u16,
+    45002u16, 45473u16, 45947u16, 46423u16, 46903u16, 47385u16, 47871u16, 48359u16, 48850u16, 49344u16, 49841u16, 50341u16,
+    50844u16, 51349u16, 51858u16, 52369u16, 52884u16, 53401u16, 53921u16, 54445u16, 54971u16, 55500u16, 56032u16, 56567u16,
+    57105u16, 57646u16, 58190u16, 58737u16, 59287u16, 59840u16, 60396u16, 60955u16, 61517u16, 62082u16, 62650u16, 63221u16,
+    63795u16, 64372u16, 64952u16, 65535u16,
+]
+
+priv const MIP_SRGB_ENC_SLOPE: [f32; 32] = [
+    1.36878943f32, 1.29068005f32, 1.2360481f32, 1.19440699f32,
+    1.16097045f32, 1.13316107f32, 1.10943913f32, 1.08881211f32,
+    1.07060194f32, 1.05433297f32, 1.03965187f32, 1.02629256f32,
+    1.01404953f32, 1.0027622f32, 0.992297351f32, 0.98255384f32,
+    0.97344476f32, 0.964891493f32, 0.956843197f32, 0.949237585f32,
+    0.942040026f32, 0.935208321f32, 0.928703785f32, 0.922510505f32,
+    0.916590214f32, 0.910926223f32, 0.905500948f32, 0.900293589f32,
+    0.895286679f32, 0.89047128f32, 0.885830104f32, 0.881354153f32,
+]
+
+priv const MIP_SRGB_ENC_INTERCEPT: [f32; 32] = [
+    -0.0361328349f32, -0.0294495076f32, -0.0231634676f32, -0.0171438605f32,
+    -0.0113239735f32, -0.00566323102f32, -0.000134766102f32, 0.00528091192f32,
+    0.0105991662f32, 0.0158303976f32, 0.020984143f32, 0.0260679424f32,
+    0.031088084f32, 0.0360493064f32, 0.0409576893f32, 0.0458151698f32,
+    0.0506250858f32, 0.0553937554f32, 0.0601183772f32, 0.064807415f32,
+    0.069457233f32, 0.0740721822f32, 0.0786580443f32, 0.0832071304f32,
+    0.0877302885f32, 0.0922247767f32, 0.0966898203f32, 0.101129174f32,
+    0.105545282f32, 0.109934568f32, 0.11430192f32, 0.118645847f32,
+]
+
+priv const MIP_SRGB_T0: f32 = 0.0560656637f32
+priv const MIP_SRGB_INV_STEP: f32 = 33.9006653f32
+
+// ----------------------------------------------------------------------------
+// Shared RGBA8 2x2 mip validation.  Returns (dst_w, dst_h) on success, or
+// (0, 0) when dimensions, pitches, slice bounds or overflow checks fail.
+// Both destination dimensions are at least 1 so valid results never contain 0.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn mip_chain_rgba8_dims(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    src_pitch: u32,
+    dst: [u8],
+    dst_pitch: u32,
+) -> (u32, u32) {
+    if src_w == 0u32 || src_h == 0u32 {
+        return (0u32, 0u32)
+    }
+    let dst_w = if src_w > 1u32 { src_w >> 1u32 } else { 1u32 }
+    let dst_h = if src_h > 1u32 { src_h >> 1u32 } else { 1u32 }
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let src_row_bytes = sw * 4u64
+    let dst_row_bytes = dw * 4u64
+    let sp = src_pitch.to_u64()
+    let dp = dst_pitch.to_u64()
+    if sp < src_row_bytes || dp < dst_row_bytes {
+        return (0u32, 0u32)
+    }
+    let src_rows = sh - 1u64
+    let dst_rows = dh - 1u64
+    if src_rows > (std.u64.MAX - src_row_bytes) / sp ||
+        dst_rows > (std.u64.MAX - dst_row_bytes) / dp {
+        return (0u32, 0u32)
+    }
+    let src_need = src_rows * sp + src_row_bytes
+    let dst_need = dst_rows * dp + dst_row_bytes
+    if src.len() < src_need || dst.len() < dst_need {
+        return (0u32, 0u32)
+    }
+    (dst_w, dst_h)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mip_chain_box4_u8(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() + b.to_u32() + c.to_u32() + d.to_u32() + 2u32) >> 2u32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mip_chain_box4_u16(a: u16, b: u16, c: u16, d: u16) -> u32 {
+    (a.to_u32() + b.to_u32() + c.to_u32() + d.to_u32() + 2u32) >> 2u32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mip_chain_srgb_to_lin16(c: u8) -> u16 {
+    MIP_SRGB_TO_LINEAR[c.to_u64()]
+}
+
+// Portable linear u16 -> sRGB8 encode: linear segment for dark values, then
+// piecewise-linear interpolation in sqrt(linear) for the IEC power segment.
+@inline(always)
+@overflow(wrap)
+priv fn mip_chain_srgb_encode_u16(lin16: u32) -> u32 {
+    let lin = lin16.to_f32() / 65535.0f32
+    let encoded: f32 = if lin16 <= 205u32 {
+        12.92f32 * lin
+    } else {
+        let t = std.f32.sqrt(lin)
+        let pos = (t - MIP_SRGB_T0) * MIP_SRGB_INV_STEP
+        let idx = if pos <= 0.0f32 {
+            0u32
+        } else {
+            let raw = std.f32.to_u32_sat(pos)
+            if raw > 31u32 { 31u32 } else { raw }
+        }
+        let seg = idx.to_u64()
+        MIP_SRGB_ENC_SLOPE[seg] * t + MIP_SRGB_ENC_INTERCEPT[seg]
+    }
+    let clamped = std.f32.clamp(encoded, 0.0f32, 1.0f32)
+    std.f32.to_u32_sat(std.f32.round(clamped * 255.0f32))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mip_chain_unpack_normal(c: u8) -> f32 {
+    (c.to_f32() / 255.0f32) * 2.0f32 - 1.0f32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mip_chain_pack_normal_channel(n: f32) -> u32 {
+    let v = std.f32.clamp(n * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
+    std.f32.to_u32_sat(std.f32.round(v * 255.0f32))
+}
+
+// ----------------------------------------------------------------------------
+// RGBA8 2x2 box-filter mipmap downsample.
+//
+// dst_w = max(1, src_w >> 1), dst_h = max(1, src_h >> 1).  Odd/NPOT source
+// dimensions clamp the right/bottom sample to src_w-1 / src_h-1.  Each channel
+// is the exact rounded average (c00 + c10 + c01 + c11 + 2) >> 2.
+//
+// Returns 1 on success, -1 on zero dimensions, bad pitch, OOB slice or
+// arithmetic overflow.  Nothing is written on failure.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_rgba8_mip_downsample_box(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    src_pitch: u32,
+    mut dst: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    let (dst_w, dst_h) = mip_chain_rgba8_dims(
+        src, src_w, src_h, src_pitch, dst, dst_pitch,
+    )
+    if dst_w == 0u32 {
+        return -1i32
+    }
+    let sp = src_pitch.to_u64()
+    let dp = dst_pitch.to_u64()
+    let y: u32 = 0u32
+    while y < dst_h {
+        let y0 = y << 1u32
+        let y1_raw = y0 + 1u32
+        let y1 = if y1_raw < src_h { y1_raw } else { src_h - 1u32 }
+        let r0 = y0.to_u64() * sp
+        let r1 = y1.to_u64() * sp
+        let drow = y.to_u64() * dp
+        let x: u32 = 0u32
+        while x < dst_w {
+            let x0 = x << 1u32
+            let x1_raw = x0 + 1u32
+            let x1 = if x1_raw < src_w { x1_raw } else { src_w - 1u32 }
+            let sx0 = x0.to_u64() * 4u64
+            let sx1 = x1.to_u64() * 4u64
+            let o00 = r0 + sx0
+            let o01 = r0 + sx1
+            let o10 = r1 + sx0
+            let o11 = r1 + sx1
+            let r = mip_chain_box4_u8(src[o00], src[o01], src[o10], src[o11])
+            let g = mip_chain_box4_u8(
+                src[o00 + 1u64],
+                src[o01 + 1u64],
+                src[o10 + 1u64],
+                src[o11 + 1u64],
+            )
+            let b = mip_chain_box4_u8(
+                src[o00 + 2u64],
+                src[o01 + 2u64],
+                src[o10 + 2u64],
+                src[o11 + 2u64],
+            )
+            let a = mip_chain_box4_u8(
+                src[o00 + 3u64],
+                src[o01 + 3u64],
+                src[o10 + 3u64],
+                src[o11 + 3u64],
+            )
+            let packed = r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+            std.bytes.store_u32_le_slice(mut dst, drow + x.to_u64() * 4u64, packed)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Gamma-correct sRGB RGBA8 2x2 mipmap downsample.
+//
+// RGB channels are decoded from sRGB to linear via the 256-entry u16 LUT,
+// averaged as (l00 + l01 + l10 + l11 + 2) >> 2, then re-encoded to sRGB8.
+// Alpha is linear and averaged with (a00 + a01 + a10 + a11 + 2) >> 2.
+// Odd/NPOT dimensions use the same edge clamping as the box kernel.
+//
+// Returns 1 on success, -1 on invalid/OOB inputs.  Nothing is written on
+// failure.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_rgba8_srgb_mip_downsample(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    src_pitch: u32,
+    mut dst: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    let (dst_w, dst_h) = mip_chain_rgba8_dims(
+        src, src_w, src_h, src_pitch, dst, dst_pitch,
+    )
+    if dst_w == 0u32 {
+        return -1i32
+    }
+    let sp = src_pitch.to_u64()
+    let dp = dst_pitch.to_u64()
+    let y: u32 = 0u32
+    while y < dst_h {
+        let y0 = y << 1u32
+        let y1_raw = y0 + 1u32
+        let y1 = if y1_raw < src_h { y1_raw } else { src_h - 1u32 }
+        let r0 = y0.to_u64() * sp
+        let r1 = y1.to_u64() * sp
+        let drow = y.to_u64() * dp
+        let x: u32 = 0u32
+        while x < dst_w {
+            let x0 = x << 1u32
+            let x1_raw = x0 + 1u32
+            let x1 = if x1_raw < src_w { x1_raw } else { src_w - 1u32 }
+            let sx0 = x0.to_u64() * 4u64
+            let sx1 = x1.to_u64() * 4u64
+            let o00 = r0 + sx0
+            let o01 = r0 + sx1
+            let o10 = r1 + sx0
+            let o11 = r1 + sx1
+            let r = mip_chain_srgb_encode_u16(mip_chain_box4_u16(
+                mip_chain_srgb_to_lin16(src[o00]),
+                mip_chain_srgb_to_lin16(src[o01]),
+                mip_chain_srgb_to_lin16(src[o10]),
+                mip_chain_srgb_to_lin16(src[o11]),
+            ))
+            let g = mip_chain_srgb_encode_u16(mip_chain_box4_u16(
+                mip_chain_srgb_to_lin16(src[o00 + 1u64]),
+                mip_chain_srgb_to_lin16(src[o01 + 1u64]),
+                mip_chain_srgb_to_lin16(src[o10 + 1u64]),
+                mip_chain_srgb_to_lin16(src[o11 + 1u64]),
+            ))
+            let b = mip_chain_srgb_encode_u16(mip_chain_box4_u16(
+                mip_chain_srgb_to_lin16(src[o00 + 2u64]),
+                mip_chain_srgb_to_lin16(src[o01 + 2u64]),
+                mip_chain_srgb_to_lin16(src[o10 + 2u64]),
+                mip_chain_srgb_to_lin16(src[o11 + 2u64]),
+            ))
+            let a = mip_chain_box4_u8(
+                src[o00 + 3u64],
+                src[o01 + 3u64],
+                src[o10 + 3u64],
+                src[o11 + 3u64],
+            )
+            let packed = r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+            std.bytes.store_u32_le_slice(mut dst, drow + x.to_u64() * 4u64, packed)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Tangent-space normal-map RGBA8 2x2 mipmap downsample.
+//
+// Each texel is unpacked as n = (c / 255.0) * 2.0 - 1.0 for (x, y, z).  The
+// four vectors are summed, renormalized (falling back to (0, 0, 1) when the
+// squared length is < 1e-12), and repacked with round((n * 0.5 + 0.5) * 255)
+// clamped to [0, 255].  Alpha is averaged linearly.
+//
+// Returns 1 on success, -1 on invalid/OOB inputs.  Nothing is written on
+// failure.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_normal_map_mip_downsample(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    src_pitch: u32,
+    mut dst: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    let (dst_w, dst_h) = mip_chain_rgba8_dims(
+        src, src_w, src_h, src_pitch, dst, dst_pitch,
+    )
+    if dst_w == 0u32 {
+        return -1i32
+    }
+    let sp = src_pitch.to_u64()
+    let dp = dst_pitch.to_u64()
+    let y: u32 = 0u32
+    while y < dst_h {
+        let y0 = y << 1u32
+        let y1_raw = y0 + 1u32
+        let y1 = if y1_raw < src_h { y1_raw } else { src_h - 1u32 }
+        let r0 = y0.to_u64() * sp
+        let r1 = y1.to_u64() * sp
+        let drow = y.to_u64() * dp
+        let x: u32 = 0u32
+        while x < dst_w {
+            let x0 = x << 1u32
+            let x1_raw = x0 + 1u32
+            let x1 = if x1_raw < src_w { x1_raw } else { src_w - 1u32 }
+            let sx0 = x0.to_u64() * 4u64
+            let sx1 = x1.to_u64() * 4u64
+            let o00 = r0 + sx0
+            let o01 = r0 + sx1
+            let o10 = r1 + sx0
+            let o11 = r1 + sx1
+
+            let sx = mip_chain_unpack_normal(src[o00]) +
+                mip_chain_unpack_normal(src[o01]) +
+                mip_chain_unpack_normal(src[o10]) +
+                mip_chain_unpack_normal(src[o11])
+            let sy = mip_chain_unpack_normal(src[o00 + 1u64]) +
+                mip_chain_unpack_normal(src[o01 + 1u64]) +
+                mip_chain_unpack_normal(src[o10 + 1u64]) +
+                mip_chain_unpack_normal(src[o11 + 1u64])
+            let sz = mip_chain_unpack_normal(src[o00 + 2u64]) +
+                mip_chain_unpack_normal(src[o01 + 2u64]) +
+                mip_chain_unpack_normal(src[o10 + 2u64]) +
+                mip_chain_unpack_normal(src[o11 + 2u64])
+            let len2 = sx * sx + sy * sy + sz * sz
+            let nx: f32 = 0.0f32
+            let ny: f32 = 0.0f32
+            let nz: f32 = 1.0f32
+            if len2 >= 1.0e-12f32 {
+                let inv = 1.0f32 / std.f32.sqrt(len2)
+                nx = sx * inv
+                ny = sy * inv
+                nz = sz * inv
+            }
+            let r = mip_chain_pack_normal_channel(nx)
+            let g = mip_chain_pack_normal_channel(ny)
+            let b = mip_chain_pack_normal_channel(nz)
+            let a = mip_chain_box4_u8(
+                src[o00 + 3u64],
+                src[o01 + 3u64],
+                src[o10 + 3u64],
+                src[o11 + 3u64],
+            )
+            let packed = r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+            std.bytes.store_u32_le_slice(mut dst, drow + x.to_u64() * 4u64, packed)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Mip-chain layout calculator.
+//
+// fmt:
+//   0 = RGBA8 (4 Bpp), 1 = RGBA16F (8 Bpp),
+//   2 = BC1/DXT1 (8 B per 4x4 block), 3 = BC3/BC5/DXT5 (16 B per 4x4 block),
+//   4 = R8 (1 Bpp).
+// row_align is a power-of-two byte pitch alignment in 1..4096; 0 means 1.
+// Each mip's pitch is align_up(row_bytes, row_align); level size is
+// pitch * rows (rows = ceil(h/4) for block-compressed formats).  Offsets
+// accumulate from 0, so every offset is naturally aligned to row_align.
+//
+// Writes out_offsets[m], out_pitches[m], out_dims[2*m] = w and
+// out_dims[2*m+1] = h for m in 0..mip_count-1.  Mip dimensions are
+// max(1, base >> m) and mip_count may not exceed the full chain length.
+//
+// Returns total byte size (<= 0x7FFFFFFF) on success, or -1 on invalid args,
+// overflow, or too-short output slices.  Nothing is written on failure.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_compute_mip_layout(
+    base_w: u32,
+    base_h: u32,
+    mip_count: u32,
+    fmt: u32,
+    row_align: u32,
+    mut out_offsets: [u32],
+    mut out_pitches: [u32],
+    mut out_dims: [u32],
+) -> i32 {
+    if base_w == 0u32 || base_h == 0u32 || mip_count == 0u32 || fmt > 4u32 {
+        return -1i32
+    }
+    let align = if row_align == 0u32 { 1u32 } else { row_align }
+    if align > 4096u32 || (align & (align - 1u32)) != 0u32 {
+        return -1i32
+    }
+    let max_dim = if base_w > base_h { base_w } else { base_h }
+    let max_levels = 32u32 - std.u32.leading_zeros(max_dim)
+    if mip_count > max_levels {
+        return -1i32
+    }
+    let mips = mip_count.to_u64()
+    if out_offsets.len() < mips ||
+        out_pitches.len() < mips ||
+        out_dims.len() < mips * 2u64 {
+        return -1i32
+    }
+
+    let align64 = align.to_u64()
+    let mask = align64 - 1u64
+    let compressed = fmt == 2u32 || fmt == 3u32
+    let block_bytes: u64 = if fmt == 2u32 {
+        8u64
+    } else if fmt == 3u32 {
+        16u64
+    } else {
+        0u64
+    }
+    let bpp: u64 = if fmt == 0u32 {
+        4u64
+    } else if fmt == 1u32 {
+        8u64
+    } else if fmt == 4u32 {
+        1u64
+    } else {
+        0u64
+    }
+
+    // Pass 1: validate every level and total size before touching outputs.
+    let total: u64 = 0u64
+    let w = base_w
+    let h = base_h
+    let m: u32 = 0u32
+    while m < mip_count {
+        let wu = w.to_u64()
+        let hu = h.to_u64()
+        let row_bytes: u64 = if compressed {
+            ((wu + 3u64) / 4u64) * block_bytes
+        } else {
+            wu * bpp
+        }
+        let pitch = (row_bytes + mask) & (0u64 - align64)
+        let rows: u64 = if compressed { (hu + 3u64) / 4u64 } else { hu }
+        if pitch > 0x7FFFFFFFu64 || rows > 0x7FFFFFFFu64 {
+            return -1i32
+        }
+        if rows > 0x7FFFFFFFu64 / pitch {
+            return -1i32
+        }
+        let level_bytes = pitch * rows
+        if total > 0x7FFFFFFFu64 - level_bytes {
+            return -1i32
+        }
+        total += level_bytes
+        w = if w > 1u32 { w >> 1u32 } else { 1u32 }
+        h = if h > 1u32 { h >> 1u32 } else { 1u32 }
+        m += 1u32
+    }
+
+    // Pass 2: all validation passed, emit offsets/pitches/dims.
+    let offset: u64 = 0u64
+    w = base_w
+    h = base_h
+    m = 0u32
+    while m < mip_count {
+        let wu = w.to_u64()
+        let hu = h.to_u64()
+        let row_bytes: u64 = if compressed {
+            ((wu + 3u64) / 4u64) * block_bytes
+        } else {
+            wu * bpp
+        }
+        let pitch = (row_bytes + mask) & (0u64 - align64)
+        let rows: u64 = if compressed { (hu + 3u64) / 4u64 } else { hu }
+        let mu = m.to_u64()
+        out_offsets[mu] = offset.to_u32()
+        out_pitches[mu] = pitch.to_u32()
+        out_dims[mu * 2u64] = w
+        out_dims[mu * 2u64 + 1u64] = h
+        offset += pitch * rows
+        w = if w > 1u32 { w >> 1u32 } else { 1u32 }
+        h = if h > 1u32 { h >> 1u32 } else { 1u32 }
+        m += 1u32
+    }
+    total.to_i32()
+}

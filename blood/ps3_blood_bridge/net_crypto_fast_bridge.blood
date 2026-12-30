@@ -1,0 +1,420 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable zero-alloc
+// net/misc compression, cipher, hash and checksum kernels in ps3_hle_net_misc.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_net_crypto_fast_kernel_addr(slot) and call them directly on the
+// hot path.
+//
+// Slot map (blood_net_crypto_fast_kernel_count() == 16):
+//   0  blood_ncry_zlib_inflate_raw_deflate_fast  ps3_hle_net_misc.native_zlib_inflate_raw_deflate
+//   1  blood_ncry_zlib_inflate_stream_fast       ps3_hle_net_misc.native_zlib_inflate_stream
+//   2  blood_ncry_lz4_decompress_block_fast      ps3_hle_net_misc.native_misc_lz4_decompress_block
+//   3  blood_ncry_lz4_compress_block_fast        ps3_hle_net_misc.native_misc_lz4_compress_block
+//   4  blood_ncry_chacha20_xor_fast              ps3_hle_net_misc.native_misc_chacha20_xor
+//   5  blood_ncry_xxhash64_fast                  ps3_hle_net_misc.native_misc_xxhash64
+//   6  blood_ncry_siphash24_fast                 ps3_hle_net_misc.native_misc_siphash24
+//   7  blood_ncry_aes128_expand_key_fast         ps3_hle_net_misc.native_misc_aes128_expand_key
+//   8  blood_ncry_aes128_ctr_xor_fast            ps3_hle_net_misc.native_misc_aes128_ctr_xor
+//   9  blood_ncry_aes128_cbc_decrypt_fast        ps3_hle_net_misc.native_misc_aes128_cbc_decrypt
+//  10  blood_ncry_hmac_sha256_fast               ps3_hle_net_misc.native_misc_hmac_sha256
+//  11  blood_ncry_hkdf_sha256_extract_fast       ps3_hle_net_misc.native_misc_hkdf_sha256_extract
+//  12  blood_ncry_ct_memeq_fast                  ps3_hle_net_misc.native_misc_ct_memeq
+//  13  blood_ncry_md5_hash_fast                  ps3_hle_net_misc.native_misc_md5_hash
+//  14  blood_ncry_sha1_hash_fast                 ps3_hle_net_misc.native_misc_sha1_hash
+//  15  blood_ncry_adler32_fast                   ps3_hle_net_misc.native_misc_adler32
+// ============================================================================
+
+extern service NetCryptoFastKernels {
+    @c_symbol("blood_ncry_zlib_inflate_raw_deflate_fast")
+    fn zlib_inflate_raw_deflate_fast() -> std.ffi.CFn<fn([u8], u32, mut [u8], u32, mut [u32]) -> i32>
+    @c_symbol("blood_ncry_zlib_inflate_stream_fast")
+    fn zlib_inflate_stream_fast() -> std.ffi.CFn<fn([u8], u32, mut [u8], u32, mut [u32]) -> i32>
+    @c_symbol("blood_ncry_lz4_decompress_block_fast")
+    fn lz4_decompress_block_fast() -> std.ffi.CFn<fn([u8], u32, mut [u8], u32, mut [u32]) -> i32>
+    @c_symbol("blood_ncry_lz4_compress_block_fast")
+    fn lz4_compress_block_fast() -> std.ffi.CFn<fn([u8], u32, mut [u8], u32, mut [u32]) -> i32>
+    @c_symbol("blood_ncry_chacha20_xor_fast")
+    fn chacha20_xor_fast() -> std.ffi.CFn<fn([u8], [u8], u32, [u8], mut [u8], u32) -> i32>
+    @c_symbol("blood_ncry_xxhash64_fast")
+    fn xxhash64_fast() -> std.ffi.CFn<fn([u8], u32, u64, mut [u64]) -> i32>
+    @c_symbol("blood_ncry_siphash24_fast")
+    fn siphash24_fast() -> std.ffi.CFn<fn([u8], u32, u64, u64, mut [u64]) -> i32>
+    @c_symbol("blood_ncry_aes128_expand_key_fast")
+    fn aes128_expand_key_fast() -> std.ffi.CFn<fn([u8], mut [u32]) -> i32>
+    @c_symbol("blood_ncry_aes128_ctr_xor_fast")
+    fn aes128_ctr_xor_fast() -> std.ffi.CFn<fn([u32], [u8], [u8], mut [u8], u32) -> i32>
+    @c_symbol("blood_ncry_aes128_cbc_decrypt_fast")
+    fn aes128_cbc_decrypt_fast() -> std.ffi.CFn<fn([u32], [u8], [u8], mut [u8], u32) -> i32>
+    @c_symbol("blood_ncry_hmac_sha256_fast")
+    fn hmac_sha256_fast() -> std.ffi.CFn<fn([u8], u32, [u8], u32, mut [u8]) -> i32>
+    @c_symbol("blood_ncry_hkdf_sha256_extract_fast")
+    fn hkdf_sha256_extract_fast() -> std.ffi.CFn<fn([u8], u32, [u8], u32, mut [u8]) -> i32>
+    @c_symbol("blood_ncry_ct_memeq_fast")
+    fn ct_memeq_fast() -> std.ffi.CFn<fn([u8], [u8], u32) -> i32>
+    @c_symbol("blood_ncry_md5_hash_fast")
+    fn md5_hash_fast() -> std.ffi.CFn<fn([u8], u32, mut [u8]) -> i32>
+    @c_symbol("blood_ncry_sha1_hash_fast")
+    fn sha1_hash_fast() -> std.ffi.CFn<fn([u8], u32, mut [u8]) -> i32>
+    @c_symbol("blood_ncry_adler32_fast")
+    fn adler32_fast() -> std.ffi.CFn<fn([u8], u32, u32) -> u32>
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_net_misc: zlib / DEFLATE inflate
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_ncry_zlib_inflate_raw_deflate_fast", signal_safe: true)
+pub fn ncry_br_zlib_inflate_raw_deflate(
+    src: [u8],
+    src_len: u32,
+    mut dst: [u8],
+    dst_cap: u32,
+    mut out_written: [u32],
+) -> i32 {
+    if out_written.len() < 1u64 {
+        return -1i32
+    }
+    ps3_hle_net_misc.native_zlib_inflate_raw_deflate(
+        src,
+        src_len,
+        mut dst,
+        dst_cap,
+        mut out_written,
+    )
+}
+
+@c_fn("blood_ncry_zlib_inflate_stream_fast", signal_safe: true)
+pub fn ncry_br_zlib_inflate_stream(
+    src: [u8],
+    src_len: u32,
+    mut dst: [u8],
+    dst_cap: u32,
+    mut out_written: [u32],
+) -> i32 {
+    if out_written.len() < 1u64 {
+        return -1i32
+    }
+    ps3_hle_net_misc.native_zlib_inflate_stream(
+        src,
+        src_len,
+        mut dst,
+        dst_cap,
+        mut out_written,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_net_misc: LZ4 block codec
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_ncry_lz4_decompress_block_fast", signal_safe: true)
+pub fn ncry_br_lz4_decompress_block(
+    src: [u8],
+    src_len: u32,
+    mut dst: [u8],
+    dst_cap: u32,
+    mut out_written: [u32],
+) -> i32 {
+    if out_written.len() < 1u64 {
+        return -1i32
+    }
+    ps3_hle_net_misc.native_misc_lz4_decompress_block(
+        src,
+        src_len,
+        mut dst,
+        dst_cap,
+        mut out_written,
+    )
+}
+
+@c_fn("blood_ncry_lz4_compress_block_fast", signal_safe: true)
+pub fn ncry_br_lz4_compress_block(
+    src: [u8],
+    src_len: u32,
+    mut dst: [u8],
+    dst_cap: u32,
+    mut out_written: [u32],
+) -> i32 {
+    if out_written.len() < 1u64 {
+        return -1i32
+    }
+    ps3_hle_net_misc.native_misc_lz4_compress_block(
+        src,
+        src_len,
+        mut dst,
+        dst_cap,
+        mut out_written,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_net_misc: ChaCha20 stream cipher, XXH64 and SipHash-2-4
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_ncry_chacha20_xor_fast", signal_safe: true)
+pub fn ncry_br_chacha20_xor(
+    key32: [u8],
+    nonce12: [u8],
+    init_counter: u32,
+    src: [u8],
+    mut dst: [u8],
+    len: u32,
+) -> i32 {
+    if key32.len() < 32u64 || nonce12.len() < 12u64 {
+        return -1i32
+    }
+    ps3_hle_net_misc.native_misc_chacha20_xor(
+        key32,
+        nonce12,
+        init_counter,
+        src,
+        mut dst,
+        len,
+    )
+}
+
+@c_fn("blood_ncry_xxhash64_fast", signal_safe: true)
+pub fn ncry_br_xxhash64(
+    data: [u8],
+    len: u32,
+    seed: u64,
+    mut out_hash: [u64],
+) -> i32 {
+    if out_hash.len() < 1u64 {
+        return -1i32
+    }
+    ps3_hle_net_misc.native_misc_xxhash64(data, len, seed, mut out_hash)
+}
+
+@c_fn("blood_ncry_siphash24_fast", signal_safe: true)
+pub fn ncry_br_siphash24(
+    data: [u8],
+    len: u32,
+    k0: u64,
+    k1: u64,
+    mut out_hash: [u64],
+) -> i32 {
+    if out_hash.len() < 1u64 {
+        return -1i32
+    }
+    ps3_hle_net_misc.native_misc_siphash24(data, len, k0, k1, mut out_hash)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_net_misc: AES-128 key schedule, CTR and CBC decryption
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_ncry_aes128_expand_key_fast", signal_safe: true)
+pub fn ncry_br_aes128_expand_key(
+    key16: [u8],
+    mut rk44: [u32],
+) -> i32 {
+    if key16.len() < 16u64 || rk44.len() < 44u64 {
+        return -1i32
+    }
+    ps3_hle_net_misc.native_misc_aes128_expand_key(key16, mut rk44)
+}
+
+@c_fn("blood_ncry_aes128_ctr_xor_fast", signal_safe: true)
+pub fn ncry_br_aes128_ctr_xor(
+    rk44: [u32],
+    iv16: [u8],
+    src: [u8],
+    mut dst: [u8],
+    len: u32,
+) -> i32 {
+    if rk44.len() < 44u64 || iv16.len() < 16u64 {
+        return -1i32
+    }
+    ps3_hle_net_misc.native_misc_aes128_ctr_xor(
+        rk44,
+        iv16,
+        src,
+        mut dst,
+        len,
+    )
+}
+
+@c_fn("blood_ncry_aes128_cbc_decrypt_fast", signal_safe: true)
+pub fn ncry_br_aes128_cbc_decrypt(
+    rk44: [u32],
+    iv16: [u8],
+    src: [u8],
+    mut dst: [u8],
+    block_count: u32,
+) -> i32 {
+    if rk44.len() < 44u64 || iv16.len() < 16u64 {
+        return -1i32
+    }
+    ps3_hle_net_misc.native_misc_aes128_cbc_decrypt(
+        rk44,
+        iv16,
+        src,
+        mut dst,
+        block_count,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_net_misc: HMAC-SHA256, HKDF-SHA256 extract and ct_memeq
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_ncry_hmac_sha256_fast", signal_safe: true)
+pub fn ncry_br_hmac_sha256(
+    key: [u8],
+    key_len: u32,
+    msg: [u8],
+    msg_len: u32,
+    mut out_mac32: [u8],
+) -> i32 {
+    if out_mac32.len() < 32u64 {
+        return -1i32
+    }
+    ps3_hle_net_misc.native_misc_hmac_sha256(
+        key,
+        key_len,
+        msg,
+        msg_len,
+        mut out_mac32,
+    )
+}
+
+@c_fn("blood_ncry_hkdf_sha256_extract_fast", signal_safe: true)
+pub fn ncry_br_hkdf_sha256_extract(
+    salt: [u8],
+    salt_len: u32,
+    ikm: [u8],
+    ikm_len: u32,
+    mut out_prk32: [u8],
+) -> i32 {
+    if out_prk32.len() < 32u64 {
+        return -1i32
+    }
+    ps3_hle_net_misc.native_misc_hkdf_sha256_extract(
+        salt,
+        salt_len,
+        ikm,
+        ikm_len,
+        mut out_prk32,
+    )
+}
+
+@c_fn("blood_ncry_ct_memeq_fast", signal_safe: true)
+pub fn ncry_br_ct_memeq(a: [u8], b: [u8], len: u32) -> i32 {
+    ps3_hle_net_misc.native_misc_ct_memeq(a, b, len)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_net_misc: MD5 and SHA-1
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_ncry_md5_hash_fast", signal_safe: true)
+pub fn ncry_br_md5_hash(
+    data: [u8],
+    len: u32,
+    mut out_digest16: [u8],
+) -> i32 {
+    if out_digest16.len() < 16u64 {
+        return -1i32
+    }
+    ps3_hle_net_misc.native_misc_md5_hash(data, len, mut out_digest16)
+}
+
+@c_fn("blood_ncry_sha1_hash_fast", signal_safe: true)
+pub fn ncry_br_sha1_hash(
+    data: [u8],
+    len: u32,
+    mut out_digest20: [u8],
+) -> i32 {
+    if out_digest20.len() < 20u64 {
+        return -1i32
+    }
+    ps3_hle_net_misc.native_misc_sha1_hash(data, len, mut out_digest20)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_net_misc: Adler-32
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_ncry_adler32_fast", signal_safe: true)
+pub fn ncry_br_adler32(data: [u8], len: u32, seed: u32) -> u32 {
+    ps3_hle_net_misc.native_misc_adler32(data, len, seed)
+}
+
+// ----------------------------------------------------------------------------
+// Raw C function pointer lookup for C/C++ callers (fetch once at init).
+// ----------------------------------------------------------------------------
+
+@export("blood_net_crypto_fast_kernel_addr")
+pub fn blood_net_crypto_fast_kernel_addr(
+    slot: u32,
+) -> u64 needs { NetCryptoFastKernels } {
+    match slot {
+        0u32 => NetCryptoFastKernels.zlib_inflate_raw_deflate_fast().raw(),
+        1u32 => NetCryptoFastKernels.zlib_inflate_stream_fast().raw(),
+        2u32 => NetCryptoFastKernels.lz4_decompress_block_fast().raw(),
+        3u32 => NetCryptoFastKernels.lz4_compress_block_fast().raw(),
+        4u32 => NetCryptoFastKernels.chacha20_xor_fast().raw(),
+        5u32 => NetCryptoFastKernels.xxhash64_fast().raw(),
+        6u32 => NetCryptoFastKernels.siphash24_fast().raw(),
+        7u32 => NetCryptoFastKernels.aes128_expand_key_fast().raw(),
+        8u32 => NetCryptoFastKernels.aes128_ctr_xor_fast().raw(),
+        9u32 => NetCryptoFastKernels.aes128_cbc_decrypt_fast().raw(),
+        10u32 => NetCryptoFastKernels.hmac_sha256_fast().raw(),
+        11u32 => NetCryptoFastKernels.hkdf_sha256_extract_fast().raw(),
+        12u32 => NetCryptoFastKernels.ct_memeq_fast().raw(),
+        13u32 => NetCryptoFastKernels.md5_hash_fast().raw(),
+        14u32 => NetCryptoFastKernels.sha1_hash_fast().raw(),
+        15u32 => NetCryptoFastKernels.adler32_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_net_crypto_fast_kernel_count")
+pub fn blood_net_crypto_fast_kernel_count() -> u32 {
+    16u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "net_crypto_fast_bridge kernel count and addr table" {
+    assert blood_net_crypto_fast_kernel_count() == 16u32
+    provide { NetCryptoFastKernels } {
+        let addrs: [u64; 16] = [0u64; 16]
+        let s: u32 = 0u32
+        while s < 16u32 {
+            let addr = blood_net_crypto_fast_kernel_addr(s)
+            assert addr != 0u64
+            let p: u32 = 0u32
+            while p < s {
+                assert addr != addrs[p.to_u64()]
+                p += 1u32
+            }
+            addrs[s.to_u64()] = addr
+            s += 1u32
+        }
+        assert blood_net_crypto_fast_kernel_addr(16u32) == 0u64
+        assert blood_net_crypto_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "net_crypto_fast_bridge smoke xxhash64 and ct_memeq" {
+    let abc: [u8] = "abc"
+    let hash_out: [u64; 1] = [0u64; 1]
+    assert ncry_br_xxhash64(abc, 3u32, 0u64, mut hash_out) == 1i32
+    assert hash_out[0] == 0x44BC2CF5AD770999u64
+
+    let a: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let b: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let c: [u8; 4] = [1u8, 2u8, 3u8, 5u8]
+    assert ncry_br_ct_memeq(a, b, 4u32) == 1i32
+    assert ncry_br_ct_memeq(a, c, 4u32) == 0i32
+    assert ncry_br_ct_memeq(a, c, 3u32) == 1i32
+    assert ncry_br_ct_memeq(a, c, 5u32) == -1i32
+}

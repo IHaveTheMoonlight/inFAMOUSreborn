@@ -1,0 +1,374 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable GPU-agnostic
+// RSX Bayer/IGN dither + Reinhard tonemap kernels (ps3_rsx_backend), the
+// one-pole/chorus/noise-gate audio kernels (ps3_hle_audio) and the acoustic
+// occlusion/reverb/voice-priority + AI perception kernels (infamous_game).
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_dither_aud_fast_kernel_addr(slot) and call them directly on the
+// hot path.
+//
+// Slot map (blood_dither_aud_fast_kernel_count() == 12):
+//   0  blood_daud_bayer4x4_threshold_fast            ps3_rsx_backend.native_rsx_bayer4x4_threshold
+//   1  blood_daud_ign_noise_2d_fast                  ps3_rsx_backend.native_rsx_ign_noise_2d
+//   2  blood_daud_reinhard_luma_tonemap_batch_fast   ps3_rsx_backend.native_rsx_reinhard_luma_tonemap_batch
+//   3  blood_daud_quantize_dither_rgba8_2d_fast      ps3_rsx_backend.native_rsx_quantize_dither_rgba8_2d
+//   4  blood_daud_audio_onepole_filter_fast          ps3_hle_audio.native_audio_onepole_filter_f32
+//   5  blood_daud_audio_lfo_chorus_mono_fast         ps3_hle_audio.native_audio_lfo_chorus_mono_f32
+//   6  blood_daud_audio_noise_gate_fast              ps3_hle_audio.native_audio_noise_gate_f32
+//   7  blood_daud_game_acoustic_occl_params_fast     infamous_game.native_game_acoustic_occl_params
+//   8  blood_daud_game_reverb_zone_weights_fast      infamous_game.native_game_reverb_zone_weights
+//   9  blood_daud_game_voice_priority_select_fast    infamous_game.native_game_voice_priority_select
+//  10  blood_daud_game_ai_vision_cone_batch_fast     infamous_game.native_game_ai_vision_cone_batch
+//  11  blood_daud_game_ai_alertness_step_batch_fast  infamous_game.native_game_ai_alertness_step_batch
+// ============================================================================
+
+extern service DitherAudFastKernels {
+    @c_symbol("blood_daud_bayer4x4_threshold_fast")
+    fn bayer4x4_threshold_fast() -> std.ffi.CFn<fn(u32, u32) -> f32>
+    @c_symbol("blood_daud_ign_noise_2d_fast")
+    fn ign_noise_2d_fast() -> std.ffi.CFn<fn(u32, u32, u32) -> f32>
+    @c_symbol("blood_daud_reinhard_luma_tonemap_batch_fast")
+    fn reinhard_luma_tonemap_batch_fast() -> std.ffi.CFn<fn([f32], u32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_daud_quantize_dither_rgba8_2d_fast")
+    fn quantize_dither_rgba8_2d_fast() -> std.ffi.CFn<fn([f32], u32, u32, u32, u32, mut [u8]) -> i32>
+    @c_symbol("blood_daud_audio_onepole_filter_fast")
+    fn audio_onepole_filter_fast() -> std.ffi.CFn<fn([f32], mut [f32], u32, f32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_daud_audio_lfo_chorus_mono_fast")
+    fn audio_lfo_chorus_mono_fast() -> std.ffi.CFn<fn([f32], mut [f32], u32, mut [f32], u32, mut [f32], f32, f32, f32, f32) -> i32>
+    @c_symbol("blood_daud_audio_noise_gate_fast")
+    fn audio_noise_gate_fast() -> std.ffi.CFn<fn([f32], mut [f32], u32, f32, f32, f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_daud_game_acoustic_occl_params_fast")
+    fn game_acoustic_occl_params_fast() -> std.ffi.CFn<fn(u32, f32, f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_daud_game_reverb_zone_weights_fast")
+    fn game_reverb_zone_weights_fast() -> std.ffi.CFn<fn([f32], [f32], u32, mut [f32]) -> i32>
+    @c_symbol("blood_daud_game_voice_priority_select_fast")
+    fn game_voice_priority_select_fast() -> std.ffi.CFn<fn([f32], u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_daud_game_ai_vision_cone_batch_fast")
+    fn game_ai_vision_cone_batch_fast() -> std.ffi.CFn<fn([f32], u32, f32, f32, f32, f32, f32, mut [u8]) -> i32>
+    @c_symbol("blood_daud_game_ai_alertness_step_batch_fast")
+    fn game_ai_alertness_step_batch_fast() -> std.ffi.CFn<fn(mut [f32], mut [u8], [u8], u32, f32, f32, f32) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: Bayer/IGN dither and Reinhard tonemap
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_daud_bayer4x4_threshold_fast", signal_safe: true)
+pub fn daud_br_bayer4x4_threshold_fast(x: u32, y: u32) -> f32 {
+    ps3_rsx_backend.native_rsx_bayer4x4_threshold(x, y)
+}
+
+@c_fn("blood_daud_ign_noise_2d_fast", signal_safe: true)
+pub fn daud_br_ign_noise_2d_fast(x: u32, y: u32, frame_idx: u32) -> f32 {
+    ps3_rsx_backend.native_rsx_ign_noise_2d(x, y, frame_idx)
+}
+
+@c_fn("blood_daud_reinhard_luma_tonemap_batch_fast", signal_safe: true)
+pub fn daud_br_reinhard_luma_tonemap_batch_fast(
+    hdr_rgb: [f32],
+    count: u32,
+    white_point: f32,
+    mut ldr_rgb: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_reinhard_luma_tonemap_batch(
+        hdr_rgb,
+        count,
+        white_point,
+        mut ldr_rgb,
+    )
+}
+
+@c_fn("blood_daud_quantize_dither_rgba8_2d_fast", signal_safe: true)
+pub fn daud_br_quantize_dither_rgba8_2d_fast(
+    src_rgb32f: [f32],
+    width: u32,
+    height: u32,
+    use_ign: u32,
+    frame_idx: u32,
+    mut dst_rgba8: [u8],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_quantize_dither_rgba8_2d(
+        src_rgb32f,
+        width,
+        height,
+        use_ign,
+        frame_idx,
+        mut dst_rgba8,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_audio: one-pole filter, LFO chorus and hysteresis noise gate
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_daud_audio_onepole_filter_fast", signal_safe: true)
+pub fn daud_br_audio_onepole_filter_fast(
+    src: [f32],
+    mut dst: [f32],
+    count: u32,
+    alpha: f32,
+    is_highpass: u32,
+    mut state: [f32],
+) -> i32 {
+    ps3_hle_audio.native_audio_onepole_filter_f32(
+        src,
+        mut dst,
+        count,
+        alpha,
+        is_highpass,
+        mut state,
+    )
+}
+
+@c_fn("blood_daud_audio_lfo_chorus_mono_fast", signal_safe: true)
+pub fn daud_br_audio_lfo_chorus_mono_fast(
+    src: [f32],
+    mut dst: [f32],
+    count: u32,
+    mut delay_ring: [f32],
+    ring_len: u32,
+    mut state_pos_phase: [f32],
+    base_delay: f32,
+    depth: f32,
+    lfo_inc_rad: f32,
+    wet: f32,
+) -> i32 {
+    ps3_hle_audio.native_audio_lfo_chorus_mono_f32(
+        src,
+        mut dst,
+        count,
+        mut delay_ring,
+        ring_len,
+        mut state_pos_phase,
+        base_delay,
+        depth,
+        lfo_inc_rad,
+        wet,
+    )
+}
+
+@c_fn("blood_daud_audio_noise_gate_fast", signal_safe: true)
+pub fn daud_br_audio_noise_gate_fast(
+    src: [f32],
+    mut dst: [f32],
+    count: u32,
+    open_thresh: f32,
+    close_thresh: f32,
+    attack_step: f32,
+    release_step: f32,
+    mut state2: [f32],
+) -> i32 {
+    ps3_hle_audio.native_audio_noise_gate_f32(
+        src,
+        mut dst,
+        count,
+        open_thresh,
+        close_thresh,
+        attack_step,
+        release_step,
+        mut state2,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// infamous_game: acoustic occlusion, reverb zones and voice priority
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_daud_game_acoustic_occl_params_fast", signal_safe: true)
+pub fn daud_br_game_acoustic_occl_params_fast(
+    hit_count: u32,
+    thickness_m: f32,
+    max_lpf_hz: f32,
+    min_lpf_hz: f32,
+    mut out_gain_lpf2: [f32],
+) -> i32 {
+    infamous_game.native_game_acoustic_occl_params(
+        hit_count,
+        thickness_m,
+        max_lpf_hz,
+        min_lpf_hz,
+        mut out_gain_lpf2,
+    )
+}
+
+@c_fn("blood_daud_game_reverb_zone_weights_fast", signal_safe: true)
+pub fn daud_br_game_reverb_zone_weights_fast(
+    listener3: [f32],
+    zones7: [f32],
+    zone_count: u32,
+    mut out_weights: [f32],
+) -> i32 {
+    infamous_game.native_game_reverb_zone_weights(
+        listener3,
+        zones7,
+        zone_count,
+        mut out_weights,
+    )
+}
+
+@c_fn("blood_daud_game_voice_priority_select_fast", signal_safe: true)
+pub fn daud_br_game_voice_priority_select_fast(
+    scores: [f32],
+    voice_count: u32,
+    max_active: u32,
+    mut out_selected: [u32],
+) -> i32 {
+    infamous_game.native_game_voice_priority_select(
+        scores,
+        voice_count,
+        max_active,
+        mut out_selected,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// infamous_game: AI perception (vision cone and alertness hysteresis)
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_daud_game_ai_vision_cone_batch_fast", signal_safe: true)
+pub fn daud_br_game_ai_vision_cone_batch_fast(
+    agents4: [f32],
+    agent_count: u32,
+    target_x: f32,
+    target_z: f32,
+    max_range: f32,
+    periph_range: f32,
+    cos_half_fov: f32,
+    mut out_vis: [u8],
+) -> i32 {
+    infamous_game.native_game_ai_vision_cone_batch(
+        agents4,
+        agent_count,
+        target_x,
+        target_z,
+        max_range,
+        periph_range,
+        cos_half_fov,
+        mut out_vis,
+    )
+}
+
+@c_fn("blood_daud_game_ai_alertness_step_batch_fast", signal_safe: true)
+pub fn daud_br_game_ai_alertness_step_batch_fast(
+    mut alert: [f32],
+    mut state: [u8],
+    vis: [u8],
+    count: u32,
+    rise_rate: f32,
+    decay_rate: f32,
+    dt: f32,
+) -> i32 {
+    infamous_game.native_game_ai_alertness_step_batch(
+        mut alert,
+        mut state,
+        vis,
+        count,
+        rise_rate,
+        decay_rate,
+        dt,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Raw C function pointer lookup for C/C++ callers (fetch once at init).
+// ----------------------------------------------------------------------------
+
+@export("blood_dither_aud_fast_kernel_addr")
+pub fn blood_dither_aud_fast_kernel_addr(
+    slot: u32,
+) -> u64 needs { DitherAudFastKernels } {
+    match slot {
+        0u32 => DitherAudFastKernels.bayer4x4_threshold_fast().raw(),
+        1u32 => DitherAudFastKernels.ign_noise_2d_fast().raw(),
+        2u32 => DitherAudFastKernels.reinhard_luma_tonemap_batch_fast().raw(),
+        3u32 => DitherAudFastKernels.quantize_dither_rgba8_2d_fast().raw(),
+        4u32 => DitherAudFastKernels.audio_onepole_filter_fast().raw(),
+        5u32 => DitherAudFastKernels.audio_lfo_chorus_mono_fast().raw(),
+        6u32 => DitherAudFastKernels.audio_noise_gate_fast().raw(),
+        7u32 => DitherAudFastKernels.game_acoustic_occl_params_fast().raw(),
+        8u32 => DitherAudFastKernels.game_reverb_zone_weights_fast().raw(),
+        9u32 => DitherAudFastKernels.game_voice_priority_select_fast().raw(),
+        10u32 => DitherAudFastKernels.game_ai_vision_cone_batch_fast().raw(),
+        11u32 => DitherAudFastKernels.game_ai_alertness_step_batch_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_dither_aud_fast_kernel_count")
+pub fn blood_dither_aud_fast_kernel_count() -> u32 {
+    12u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "rsx_dither_aud_bridge kernel count and addr table" {
+    assert blood_dither_aud_fast_kernel_count() == 12u32
+    provide { DitherAudFastKernels } {
+        let s: u32 = 0u32
+        while s < 12u32 {
+            assert blood_dither_aud_fast_kernel_addr(s) != 0u64
+            s += 1u32
+        }
+        assert blood_dither_aud_fast_kernel_addr(12u32) == 0u64
+        assert blood_dither_aud_fast_kernel_addr(999u32) == 0u64
+
+        let a: u32 = 0u32
+        while a < 12u32 {
+            let b: u32 = a + 1u32
+            while b < 12u32 {
+                assert blood_dither_aud_fast_kernel_addr(a) != blood_dither_aud_fast_kernel_addr(b)
+                b += 1u32
+            }
+            a += 1u32
+        }
+    }
+}
+
+test "rsx_dither_aud_bridge smoke bayer onepole and occlusion" {
+    // Bayer 4x4 threshold matrix corners and spacing.
+    let b00 = daud_br_bayer4x4_threshold_fast(0u32, 0u32)
+    let b10 = daud_br_bayer4x4_threshold_fast(1u32, 0u32)
+    assert b00 == 0.03125f32
+    assert b10 == 0.53125f32
+    assert b00 > 0.0f32 && b00 < 1.0f32
+    assert b10 > 0.0f32 && b10 < 1.0f32
+
+    // IGN at the origin with frame 0 has zero inner phase.
+    assert daud_br_ign_noise_2d_fast(0u32, 0u32, 0u32) == 0.0f32
+
+    // One-pole lowpass convergence from zero state.
+    let src: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let dst: [f32; 4] = [0.0f32; 4]
+    let state: [f32; 1] = [0.0f32]
+    assert daud_br_audio_onepole_filter_fast(
+        src,
+        mut dst,
+        4u32,
+        0.5f32,
+        0u32,
+        mut state,
+    ) == 4i32
+    assert dst[0] == 0.5f32
+    assert dst[1] == 0.75f32
+    assert dst[2] == 0.875f32
+    assert dst[3] == 0.9375f32
+    assert state[0] == 0.9375f32
+
+    // Acoustic occlusion parameters with zero hit count / thickness.
+    let occ: [f32; 2] = [0.0f32; 2]
+    assert daud_br_game_acoustic_occl_params_fast(
+        0u32,
+        0.0f32,
+        8000.0f32,
+        500.0f32,
+        mut occ,
+    ) == 1i32
+    assert occ[0] == 1.0f32
+    assert occ[1] == 8000.0f32
+}

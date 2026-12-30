@@ -46,7 +46,7 @@ pub const EXIT_101E8: i32 = 0x101E8i32
 //   word 10: r85  (in/out) tag-slot byte offset (old r88 << 2)
 //   word 11: r86  (in/out) record byte offset (old r88 << 5)
 //   word 12: r87  (in)     DMA destination buffer base in LS
-//   word 13: r88  (in/out) countdown counter (r90 - 1 after FC70)
+//   word 13: r88  (in/out) ping-pong slot index (1 - r90 after FC70)
 //   word 14: r89  (in/out) record index (r94 from previous record)
 //   word 15: r90  (in/out) previous r88 / stream pointer staging
 //   word 16: r91  (in/out) 12-byte command-stream cursor (+12 at FC50)
@@ -273,7 +273,7 @@ pub fn native_edf40_stream_loop(
         // ----------------------------------------------------------------
         // 0xFC70 induction setup.
         //   r96 = r3 + 1; r94 = r89; r86 = r88 << 5; r92 = r93;
-        //   r85 = r88 << 2; r88 = r90 - 1; r90 = r91;
+        //   r85 = r88 << 2; r88 = 1 - r90 (sfi); r90 = r91;
         //   r34 = cgt(r95, r96)  (signed)
         // If r34 == 0 the lifted path jumps straight to 0xFBA8 (tag wait)
         // without the FCA0/FD68/FDD8 DMA GETs.
@@ -283,7 +283,7 @@ pub fn native_edf40_stream_loop(
         s.r86 = s.r88 << 5u32
         s.r92 = s.r93
         s.r85 = s.r88 << 2u32
-        s.r88 = s.r90.wrapping_sub(1u32)
+        s.r88 = 1u32.wrapping_sub(s.r90)
         s.r90 = s.r91
         let do_dma = s.r95.to_i32() > s.r96.to_i32()
 

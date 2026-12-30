@@ -2416,10 +2416,10 @@ static PpuFnSlot g_fn_tab[PPU_HASH_SIZE];
 static uint32_t  g_fn_count = 0;
 
 /* v221B ICALL_FC front cache (see ps3_indirect_call): 2-way set-associative in
- * 16-byte aligned pairs (1024 sets x 2 ways = 2048 slots = 16 KB, fits in half
- * of 32 KB L1D cache) so colliding targets hit within L1D with zero L1 misses.
+ * 16-byte aligned pairs (4096 sets x 2 ways = 8192 slots = 64 KB) so colliding
+ * targets hit within the same 64-byte cache line with zero extra line fetches.
  * Entry layout: signed 32-bit delta in hi32 | guest addr in lo32 (0 = empty). */
-#define ICF_SET_BITS 10
+#define ICF_SET_BITS 12
 #define ICF_SETS     (1u << ICF_SET_BITS)
 #define ICF_N        (ICF_SETS * 2u)
 alignas(64) static uint64_t s_icf[ICF_N];

@@ -1,0 +1,585 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// Unit, RFC vector, error-path, bounds and zero-allocation tests for
+// zlib_inflate_fast.blood.
+//
+// Every test name contains "zlib_inflate" so
+//   blood test ps3_hle_net_misc -k zlib_inflate
+// runs the complete suite. Every private helper and constant is prefixed
+// zinf_t_ so it cannot collide with helpers in other files of this namespace.
+// ============================================================================
+
+@overflow(wrap)
+priv fn zinf_t_expect_bytes(actual: [u8], written: u32, expected: [u8]) {
+    assert written.to_u64() == expected.len()
+    let i: u64 = 0u64
+    while i < expected.len() {
+        assert actual[i] == expected[i]
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn zinf_t_copy(mut dst: [u8], src: [u8]) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        dst[i] = src[i]
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zinf_t_zero_alloc_run(
+    raw_src: [u8],
+    raw_len: u32,
+    zlib_src: [u8],
+    zlib_len: u32,
+    mut dst_raw: [u8],
+    mut dst_zlib: [u8],
+    cap: u32,
+) -> (i32, i32, u32, u32) {
+    let out_raw: [u32; 1] = [0u32]
+    let out_zlib: [u32; 1] = [0u32]
+    let rc_raw = native_zlib_inflate_raw_deflate(
+        raw_src,
+        raw_len,
+        mut dst_raw,
+        cap,
+        mut out_raw,
+    )
+    let rc_zlib = native_zlib_inflate_stream(
+        zlib_src,
+        zlib_len,
+        mut dst_zlib,
+        cap,
+        mut out_zlib,
+    )
+    (rc_raw, rc_zlib, out_raw[0], out_zlib[0])
+}
+
+// ============================================================================
+// 1. Stored (BTYPE == 0) raw and zlib-wrapped blocks
+// ============================================================================
+
+test "zlib_inflate stored block raw and zlib wrapped" {
+    // BFINAL=1 BTYPE=00, LEN=5, NLEN=0xFFFA, payload "hello".
+    let raw: [u8; 10] = [
+        0x01u8, 0x05u8, 0x00u8, 0xFAu8, 0xFFu8,
+        0x68u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8,
+    ]
+    let dst: [u8; 16] = [0xEEu8; 16]
+    let out: [u32; 1] = [0u32]
+    assert native_zlib_inflate_raw_deflate(raw, 10u32, mut dst, 16u32, mut out) == 1i32
+    assert out[0] == 5u32
+    let expected: [u8] = "hello"
+    zinf_t_expect_bytes(dst, out[0], expected)
+    let i: u64 = 5u64
+    while i < 16u64 {
+        assert dst[i] == 0xEEu8
+        i += 1u64
+    }
+
+    // Same payload wrapped in RFC 1950 zlib header + Adler-32 trailer.
+    let zlib_src: [u8; 16] = [
+        0x78u8, 0x01u8, 0x01u8, 0x05u8, 0x00u8, 0xFAu8, 0xFFu8, 0x68u8,
+        0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0x06u8, 0x2Cu8, 0x02u8, 0x15u8,
+    ]
+    let dst2: [u8; 16] = [0xAAu8; 16]
+    let out2: [u32; 1] = [0u32]
+    assert native_zlib_inflate_stream(zlib_src, 16u32, mut dst2, 16u32, mut out2) == 1i32
+    assert out2[0] == 5u32
+    zinf_t_expect_bytes(dst2, out2[0], expected)
+    i = 5u64
+    while i < 16u64 {
+        assert dst2[i] == 0xAAu8
+        i += 1u64
+    }
+
+    // Zero-length stored block still consumes its header and succeeds.
+    let empty_stored: [u8; 5] = [0x01u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8]
+    let dst3: [u8; 4] = [0x55u8; 4]
+    let out3: [u32; 1] = [7u32]
+    assert native_zlib_inflate_raw_deflate(empty_stored, 5u32, mut dst3, 4u32, mut out3) == 1i32
+    assert out3[0] == 0u32
+    i = 0u64
+    while i < 4u64 {
+        assert dst3[i] == 0x55u8
+        i += 1u64
+    }
+}
+
+// ============================================================================
+// 2. Fixed Huffman (BTYPE == 1) literals, high bytes and overlapping RLE
+// ============================================================================
+
+test "zlib_inflate fixed Huffman literals and overlapping RLE" {
+    // zlib raw-deflate Z_FIXED of "Hello, inFAMOUS Blood!".
+    let raw_msg: [u8; 24] = [
+        0xF3u8, 0x48u8, 0xCDu8, 0xC9u8, 0xC9u8, 0xD7u8, 0x51u8, 0xC8u8,
+        0xCCu8, 0x73u8, 0x73u8, 0xF4u8, 0xF5u8, 0x0Fu8, 0x0Du8, 0x56u8,
+        0x70u8, 0xCAu8, 0xC9u8, 0xCFu8, 0x4Fu8, 0x51u8, 0x04u8, 0x00u8,
+    ]
+    let zlib_msg: [u8; 30] = [
+        0x78u8, 0x01u8, 0xF3u8, 0x48u8, 0xCDu8, 0xC9u8, 0xC9u8, 0xD7u8,
+        0x51u8, 0xC8u8, 0xCCu8, 0x73u8, 0x73u8, 0xF4u8, 0xF5u8, 0x0Fu8,
+        0x0Du8, 0x56u8, 0x70u8, 0xCAu8, 0xC9u8, 0xCFu8, 0x4Fu8, 0x51u8,
+        0x04u8, 0x00u8, 0x52u8, 0xF6u8, 0x07u8, 0x14u8,
+    ]
+    let expected_msg: [u8] = "Hello, inFAMOUS Blood!"
+    let dst: [u8; 32] = [0xEEu8; 32]
+    let out: [u32; 1] = [0u32]
+    assert native_zlib_inflate_raw_deflate(raw_msg, 24u32, mut dst, 32u32, mut out) == 1i32
+    assert out[0] == 22u32
+    zinf_t_expect_bytes(dst, out[0], expected_msg)
+    let i: u64 = 22u64
+    while i < 32u64 {
+        assert dst[i] == 0xEEu8
+        i += 1u64
+    }
+
+    let dst2: [u8; 32] = [0xDDu8; 32]
+    let out2: [u32; 1] = [0u32]
+    assert native_zlib_inflate_stream(zlib_msg, 30u32, mut dst2, 32u32, mut out2) == 1i32
+    assert out2[0] == 22u32
+    zinf_t_expect_bytes(dst2, out2[0], expected_msg)
+
+    // 20 'A' bytes: literal 'A' followed by an overlapping dist=1 match.
+    let raw_a: [u8; 5] = [0x73u8, 0x74u8, 0xC4u8, 0x04u8, 0x00u8]
+    let zlib_a: [u8; 11] = [
+        0x78u8, 0x01u8, 0x73u8, 0x74u8, 0xC4u8, 0x04u8, 0x00u8,
+        0x35u8, 0x66u8, 0x05u8, 0x15u8,
+    ]
+    let dst3: [u8; 32] = [0xCCu8; 32]
+    let out3: [u32; 1] = [0u32]
+    assert native_zlib_inflate_raw_deflate(raw_a, 5u32, mut dst3, 32u32, mut out3) == 1i32
+    assert out3[0] == 20u32
+    i = 0u64
+    while i < 20u64 {
+        assert dst3[i] == 65u8
+        i += 1u64
+    }
+    while i < 32u64 {
+        assert dst3[i] == 0xCCu8
+        i += 1u64
+    }
+
+    let dst4: [u8; 32] = [0xBBu8; 32]
+    let out4: [u32; 1] = [0u32]
+    assert native_zlib_inflate_stream(zlib_a, 11u32, mut dst4, 32u32, mut out4) == 1i32
+    assert out4[0] == 20u32
+    i = 0u64
+    while i < 20u64 {
+        assert dst4[i] == 65u8
+        i += 1u64
+    }
+
+    // High-byte literals exercise 9-bit fixed literal/length codes 144..255.
+    let raw_hi: [u8; 10] = [
+        0x63u8, 0xA8u8, 0x6Fu8, 0x38u8, 0xFCu8,
+        0x7Fu8, 0x02u8, 0xE3u8, 0x3Fu8, 0x00u8,
+    ]
+    let zlib_hi: [u8; 16] = [
+        0x78u8, 0x01u8, 0x63u8, 0xA8u8, 0x6Fu8, 0x38u8, 0xFCu8, 0x7Fu8,
+        0x02u8, 0xE3u8, 0x3Fu8, 0x00u8, 0x10u8, 0xFCu8, 0x04u8, 0x51u8,
+    ]
+    let expected_hi: [u8; 8] = [
+        0x00u8, 0x7Fu8, 0x80u8, 0xC3u8, 0xFFu8, 0x90u8, 0x01u8, 0xFEu8,
+    ]
+    let dst5: [u8; 16] = [0x99u8; 16]
+    let out5: [u32; 1] = [0u32]
+    assert native_zlib_inflate_raw_deflate(raw_hi, 10u32, mut dst5, 16u32, mut out5) == 1i32
+    assert out5[0] == 8u32
+    zinf_t_expect_bytes(dst5, out5[0], expected_hi)
+
+    let dst6: [u8; 16] = [0x99u8; 16]
+    let out6: [u32; 1] = [0u32]
+    assert native_zlib_inflate_stream(zlib_hi, 16u32, mut dst6, 16u32, mut out6) == 1i32
+    assert out6[0] == 8u32
+    zinf_t_expect_bytes(dst6, out6[0], expected_hi)
+}
+
+// ============================================================================
+// 3. Dynamic Huffman (BTYPE == 2) real zlib vector
+// ============================================================================
+
+test "zlib_inflate dynamic Huffman real zlib stream" {
+    // zlib level-9 raw deflate of the 124-byte Lorem phrase repeated 20x
+    // (2480 bytes); first block is dynamic Huffman (BTYPE == 2).
+    let raw_dyn: [u8; 112] = [
+        0xEDu8, 0xCDu8, 0xC1u8, 0x0Du8, 0x03u8, 0x31u8, 0x08u8, 0x44u8,
+        0xD1u8, 0x56u8, 0xA6u8, 0x80u8, 0x28u8, 0x95u8, 0x6Cu8, 0x13u8,
+        0xC4u8, 0xA0u8, 0x15u8, 0x92u8, 0xB1u8, 0xBDu8, 0x06u8, 0xFAu8,
+        0x8Fu8, 0xA5u8, 0x14u8, 0x90u8, 0x06u8, 0x38u8, 0x8Fu8, 0xFEu8,
+        0xBCu8, 0x6Bu8, 0x6Eu8, 0x31u8, 0xE8u8, 0xF2u8, 0x34u8, 0xF0u8,
+        0xECu8, 0x73u8, 0xC3u8, 0x35u8, 0x40u8, 0x26u8, 0xF1u8, 0x42u8,
+        0x9Bu8, 0xC3u8, 0xA5u8, 0x85u8, 0x44u8, 0x6Eu8, 0x10u8, 0xEBu8,
+        0x52u8, 0x6Fu8, 0x3Au8, 0x6Eu8, 0x48u8, 0xD7u8, 0x33u8, 0xBAu8,
+        0xF0u8, 0x09u8, 0x20u8, 0x9Au8, 0x6Eu8, 0x93u8, 0x11u8, 0x62u8,
+        0xEBu8, 0xC4u8, 0x3Au8, 0x9Au8, 0xB2u8, 0x72u8, 0x8Eu8, 0x40u8,
+        0x06u8, 0x3Au8, 0x7Du8, 0xCEu8, 0x3Du8, 0x24u8, 0x7Eu8, 0xD7u8,
+        0x02u8, 0xA3u8, 0x7Bu8, 0x10u8, 0xA8u8, 0xEBu8, 0x93u8, 0xF4u8,
+        0xC6u8, 0x55u8, 0x76u8, 0xD9u8, 0x65u8, 0x97u8, 0x5Du8, 0x76u8,
+        0xD9u8, 0x65u8, 0x97u8, 0x5Du8, 0xF6u8, 0x5Fu8, 0xFBu8, 0x0Bu8,
+    ]
+    let zlib_dyn: [u8; 118] = [
+        0x78u8, 0x01u8, 0xEDu8, 0xCDu8, 0xC1u8, 0x0Du8, 0x03u8, 0x31u8,
+        0x08u8, 0x44u8, 0xD1u8, 0x56u8, 0xA6u8, 0x80u8, 0x28u8, 0x95u8,
+        0x6Cu8, 0x13u8, 0xC4u8, 0xA0u8, 0x15u8, 0x92u8, 0xB1u8, 0xBDu8,
+        0x06u8, 0xFAu8, 0x8Fu8, 0xA5u8, 0x14u8, 0x90u8, 0x06u8, 0x38u8,
+        0x8Fu8, 0xFEu8, 0xBCu8, 0x6Bu8, 0x6Eu8, 0x31u8, 0xE8u8, 0xF2u8,
+        0x34u8, 0xF0u8, 0xECu8, 0x73u8, 0xC3u8, 0x35u8, 0x40u8, 0x26u8,
+        0xF1u8, 0x42u8, 0x9Bu8, 0xC3u8, 0xA5u8, 0x85u8, 0x44u8, 0x6Eu8,
+        0x10u8, 0xEBu8, 0x52u8, 0x6Fu8, 0x3Au8, 0x6Eu8, 0x48u8, 0xD7u8,
+        0x33u8, 0xBAu8, 0xF0u8, 0x09u8, 0x20u8, 0x9Au8, 0x6Eu8, 0x93u8,
+        0x11u8, 0x62u8, 0xEBu8, 0xC4u8, 0x3Au8, 0x9Au8, 0xB2u8, 0x72u8,
+        0x8Eu8, 0x40u8, 0x06u8, 0x3Au8, 0x7Du8, 0xCEu8, 0x3Du8, 0x24u8,
+        0x7Eu8, 0xD7u8, 0x02u8, 0xA3u8, 0x7Bu8, 0x10u8, 0xA8u8, 0xEBu8,
+        0x93u8, 0xF4u8, 0xC6u8, 0x55u8, 0x76u8, 0xD9u8, 0x65u8, 0x97u8,
+        0x5Du8, 0x76u8, 0xD9u8, 0x65u8, 0x97u8, 0x5Du8, 0xF6u8, 0x5Fu8,
+        0xFBu8, 0x0Bu8, 0x0Cu8, 0x01u8, 0x91u8, 0x26u8,
+    ]
+    let phrase: [u8] = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. "
+    assert phrase.len() == 124u64
+
+    let dst_raw: [u8; 2490] = [0xEEu8; 2490]
+    let out_raw: [u32; 1] = [0u32]
+    assert native_zlib_inflate_raw_deflate(raw_dyn, 112u32, mut dst_raw, 2490u32, mut out_raw) == 1i32
+    assert out_raw[0] == 2480u32
+
+    let dst_zlib: [u8; 2490] = [0xDDu8; 2490]
+    let out_zlib: [u32; 1] = [0u32]
+    assert native_zlib_inflate_stream(zlib_dyn, 118u32, mut dst_zlib, 2490u32, mut out_zlib) == 1i32
+    assert out_zlib[0] == 2480u32
+
+    let k: u64 = 0u64
+    while k < 20u64 {
+        let j: u64 = 0u64
+        while j < phrase.len() {
+            let pos = k * phrase.len() + j
+            assert dst_raw[pos] == phrase[j]
+            assert dst_zlib[pos] == phrase[j]
+            j += 1u64
+        }
+        k += 1u64
+    }
+
+    let t: u64 = 2480u64
+    while t < 2490u64 {
+        assert dst_raw[t] == 0xEEu8
+        assert dst_zlib[t] == 0xDDu8
+        t += 1u64
+    }
+}
+
+// ============================================================================
+// 4. Multi-block stream (non-final stored + final fixed)
+// ============================================================================
+
+test "zlib_inflate multi-block stored plus fixed stream" {
+    // Block 1: BFINAL=0 BTYPE=00 stored "AB".
+    // Block 2: BFINAL=1 BTYPE=01 fixed literals "CD" + EOB.
+    let raw_multi: [u8; 11] = [
+        0x00u8, 0x02u8, 0x00u8, 0xFDu8, 0xFFu8, 0x41u8,
+        0x42u8, 0x73u8, 0x76u8, 0x01u8, 0x00u8,
+    ]
+    let zlib_multi: [u8; 17] = [
+        0x78u8, 0x01u8, 0x00u8, 0x02u8, 0x00u8, 0xFDu8, 0xFFu8, 0x41u8,
+        0x42u8, 0x73u8, 0x76u8, 0x01u8, 0x00u8, 0x02u8, 0x98u8, 0x01u8,
+        0x0Bu8,
+    ]
+    let expected: [u8] = "ABCD"
+
+    let dst: [u8; 16] = [0xEEu8; 16]
+    let out: [u32; 1] = [0u32]
+    assert native_zlib_inflate_raw_deflate(raw_multi, 11u32, mut dst, 16u32, mut out) == 1i32
+    assert out[0] == 4u32
+    zinf_t_expect_bytes(dst, out[0], expected)
+    let i: u64 = 4u64
+    while i < 16u64 {
+        assert dst[i] == 0xEEu8
+        i += 1u64
+    }
+
+    let dst2: [u8; 16] = [0xAAu8; 16]
+    let out2: [u32; 1] = [0u32]
+    assert native_zlib_inflate_stream(zlib_multi, 17u32, mut dst2, 16u32, mut out2) == 1i32
+    assert out2[0] == 4u32
+    zinf_t_expect_bytes(dst2, out2[0], expected)
+}
+
+test "zlib_inflate empty fixed block raw and zlib" {
+    // BFINAL=1 BTYPE=01 + fixed end-of-block symbol 256.
+    let raw_empty: [u8; 2] = [0x03u8, 0x00u8]
+    let zlib_empty: [u8; 8] = [
+        0x78u8, 0x01u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+    ]
+    let dst: [u8; 4] = [0x77u8; 4]
+    let out: [u32; 1] = [99u32]
+    assert native_zlib_inflate_raw_deflate(raw_empty, 2u32, mut dst, 0u32, mut out) == 1i32
+    assert out[0] == 0u32
+    assert dst[0] == 0x77u8
+
+    let dst2: [u8; 4] = [0x66u8; 4]
+    let out2: [u32; 1] = [99u32]
+    assert native_zlib_inflate_stream(zlib_empty, 8u32, mut dst2, 0u32, mut out2) == 1i32
+    assert out2[0] == 0u32
+    assert dst2[0] == 0x66u8
+}
+
+// ============================================================================
+// 5. Corrupt headers, invalid blocks, bad checksum and truncation
+// ============================================================================
+
+test "zlib_inflate rejects corrupt headers blocks checksum and truncation" {
+    let zlib_stored: [u8; 16] = [
+        0x78u8, 0x01u8, 0x01u8, 0x05u8, 0x00u8, 0xFAu8, 0xFFu8, 0x68u8,
+        0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0x06u8, 0x2Cu8, 0x02u8, 0x15u8,
+    ]
+    let dst: [u8; 32] = [0xEEu8; 32]
+    let out: [u32; 1] = [0u32]
+
+    // Bad FCHECK (0x7800 % 31 != 0).
+    let bad_fcheck: [u8; 16] = [0u8; 16]
+    zinf_t_copy(mut bad_fcheck, zlib_stored)
+    bad_fcheck[1] = 0x00u8
+    assert native_zlib_inflate_stream(bad_fcheck, 16u32, mut dst, 32u32, mut out) == -2i32
+
+    // Bad CM (low nibble != 8).
+    let bad_cm: [u8; 16] = [0u8; 16]
+    zinf_t_copy(mut bad_cm, zlib_stored)
+    bad_cm[0] = 0x79u8
+    assert native_zlib_inflate_stream(bad_cm, 16u32, mut dst, 32u32, mut out) == -2i32
+
+    // Bad CINFO (window > 32 KiB).
+    let bad_cinfo: [u8; 16] = [0u8; 16]
+    zinf_t_copy(mut bad_cinfo, zlib_stored)
+    bad_cinfo[0] = 0x88u8
+    assert native_zlib_inflate_stream(bad_cinfo, 16u32, mut dst, 32u32, mut out) == -2i32
+
+    // FDICT set with a valid FCHECK (0x7820 % 31 == 0).
+    let bad_fdict: [u8; 16] = [0u8; 16]
+    zinf_t_copy(mut bad_fdict, zlib_stored)
+    bad_fdict[1] = 0x20u8
+    assert native_zlib_inflate_stream(bad_fdict, 16u32, mut dst, 32u32, mut out) == -2i32
+
+    // Header shorter than 6 bytes (header + Adler-32 trailer).
+    assert native_zlib_inflate_stream(zlib_stored, 5u32, mut dst, 32u32, mut out) == -2i32
+    assert native_zlib_inflate_stream(zlib_stored, 0u32, mut dst, 32u32, mut out) == -2i32
+
+    // Bad Adler-32 trailer on an otherwise valid stream.
+    let zlib_msg: [u8; 30] = [
+        0x78u8, 0x01u8, 0xF3u8, 0x48u8, 0xCDu8, 0xC9u8, 0xC9u8, 0xD7u8,
+        0x51u8, 0xC8u8, 0xCCu8, 0x73u8, 0x73u8, 0xF4u8, 0xF5u8, 0x0Fu8,
+        0x0Du8, 0x56u8, 0x70u8, 0xCAu8, 0xC9u8, 0xCFu8, 0x4Fu8, 0x51u8,
+        0x04u8, 0x00u8, 0x52u8, 0xF6u8, 0x07u8, 0x14u8,
+    ]
+    let bad_adler: [u8; 30] = [0u8; 30]
+    zinf_t_copy(mut bad_adler, zlib_msg)
+    bad_adler[29] = bad_adler[29] ^ 1u8
+    assert native_zlib_inflate_stream(bad_adler, 30u32, mut dst, 32u32, mut out) == -4i32
+
+    // Reserved BTYPE == 3 (final and non-final).
+    let bad_btype_final: [u8; 1] = [0x07u8]
+    let bad_btype_more: [u8; 1] = [0x06u8]
+    assert native_zlib_inflate_raw_deflate(bad_btype_final, 1u32, mut dst, 32u32, mut out) == -2i32
+    assert native_zlib_inflate_raw_deflate(bad_btype_more, 1u32, mut dst, 32u32, mut out) == -2i32
+
+    // Stored block with LEN != ~NLEN.
+    let bad_nlen: [u8; 10] = [
+        0x01u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8,
+        0x68u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8,
+    ]
+    assert native_zlib_inflate_raw_deflate(bad_nlen, 10u32, mut dst, 32u32, mut out) == -2i32
+
+    // Truncated stored payload (LEN=5 but only 3 payload bytes present).
+    let stored_trunc: [u8; 8] = [
+        0x01u8, 0x05u8, 0x00u8, 0xFAu8, 0xFFu8, 0x68u8, 0x65u8, 0x6Cu8,
+    ]
+    assert native_zlib_inflate_raw_deflate(stored_trunc, 8u32, mut dst, 32u32, mut out) == -2i32
+
+    // Truncated fixed and zlib streams.
+    let raw_msg: [u8; 24] = [
+        0xF3u8, 0x48u8, 0xCDu8, 0xC9u8, 0xC9u8, 0xD7u8, 0x51u8, 0xC8u8,
+        0xCCu8, 0x73u8, 0x73u8, 0xF4u8, 0xF5u8, 0x0Fu8, 0x0Du8, 0x56u8,
+        0x70u8, 0xCAu8, 0xC9u8, 0xCFu8, 0x4Fu8, 0x51u8, 0x04u8, 0x00u8,
+    ]
+    assert native_zlib_inflate_raw_deflate(raw_msg, 5u32, mut dst, 32u32, mut out) == -2i32
+    assert native_zlib_inflate_stream(zlib_msg, 20u32, mut dst, 32u32, mut out) == -2i32
+
+    // Fixed block with invalid literal/length symbol 286.
+    let bad_sym286: [u8; 2] = [0x1Bu8, 0x03u8]
+    assert native_zlib_inflate_raw_deflate(bad_sym286, 2u32, mut dst, 32u32, mut out) == -2i32
+
+    // Fixed block with reserved distance symbol 30.
+    let bad_dist30: [u8; 3] = [0x73u8, 0x04u8, 0x3Eu8]
+    assert native_zlib_inflate_raw_deflate(bad_dist30, 3u32, mut dst, 32u32, mut out) == -2i32
+
+    // Fixed block back-reference before any output exists (dist > dpos).
+    let bad_dist_oob: [u8; 2] = [0x03u8, 0x42u8]
+    assert native_zlib_inflate_raw_deflate(bad_dist_oob, 2u32, mut dst, 32u32, mut out) == -2i32
+
+    // Dynamic header with HLIT=31 -> 288 literal/length symbols (> 286).
+    let bad_hlit: [u8; 1] = [0xFDu8]
+    assert native_zlib_inflate_raw_deflate(bad_hlit, 1u32, mut dst, 32u32, mut out) == -2i32
+
+    // Dynamic code lengths starting with repeat code 16 at index 0.
+    let bad_rep16: [u8; 4] = [0x05u8, 0x00u8, 0x02u8, 0x24u8]
+    assert native_zlib_inflate_raw_deflate(bad_rep16, 4u32, mut dst, 32u32, mut out) == -2i32
+
+    // Truncated dynamic stream.
+    let raw_dyn: [u8; 112] = [
+        0xEDu8, 0xCDu8, 0xC1u8, 0x0Du8, 0x03u8, 0x31u8, 0x08u8, 0x44u8,
+        0xD1u8, 0x56u8, 0xA6u8, 0x80u8, 0x28u8, 0x95u8, 0x6Cu8, 0x13u8,
+        0xC4u8, 0xA0u8, 0x15u8, 0x92u8, 0xB1u8, 0xBDu8, 0x06u8, 0xFAu8,
+        0x8Fu8, 0xA5u8, 0x14u8, 0x90u8, 0x06u8, 0x38u8, 0x8Fu8, 0xFEu8,
+        0xBCu8, 0x6Bu8, 0x6Eu8, 0x31u8, 0xE8u8, 0xF2u8, 0x34u8, 0xF0u8,
+        0xECu8, 0x73u8, 0xC3u8, 0x35u8, 0x40u8, 0x26u8, 0xF1u8, 0x42u8,
+        0x9Bu8, 0xC3u8, 0xA5u8, 0x85u8, 0x44u8, 0x6Eu8, 0x10u8, 0xEBu8,
+        0x52u8, 0x6Fu8, 0x3Au8, 0x6Eu8, 0x48u8, 0xD7u8, 0x33u8, 0xBAu8,
+        0xF0u8, 0x09u8, 0x20u8, 0x9Au8, 0x6Eu8, 0x93u8, 0x11u8, 0x62u8,
+        0xEBu8, 0xC4u8, 0x3Au8, 0x9Au8, 0xB2u8, 0x72u8, 0x8Eu8, 0x40u8,
+        0x06u8, 0x3Au8, 0x7Du8, 0xCEu8, 0x3Du8, 0x24u8, 0x7Eu8, 0xD7u8,
+        0x02u8, 0xA3u8, 0x7Bu8, 0x10u8, 0xA8u8, 0xEBu8, 0x93u8, 0xF4u8,
+        0xC6u8, 0x55u8, 0x76u8, 0xD9u8, 0x65u8, 0x97u8, 0x5Du8, 0x76u8,
+        0xD9u8, 0x65u8, 0x97u8, 0x5Du8, 0xF6u8, 0x5Fu8, 0xFBu8, 0x0Bu8,
+    ]
+    assert native_zlib_inflate_raw_deflate(raw_dyn, 20u32, mut dst, 32u32, mut out) == -2i32
+}
+
+// ============================================================================
+// 6. Output overflow and out-of-bounds slice validation
+// ============================================================================
+
+test "zlib_inflate rejects output overflow and OOB slices" {
+    let stored_raw: [u8; 10] = [
+        0x01u8, 0x05u8, 0x00u8, 0xFAu8, 0xFFu8,
+        0x68u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8,
+    ]
+    let stored_zlib: [u8; 16] = [
+        0x78u8, 0x01u8, 0x01u8, 0x05u8, 0x00u8, 0xFAu8, 0xFFu8, 0x68u8,
+        0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0x06u8, 0x2Cu8, 0x02u8, 0x15u8,
+    ]
+    let raw_a: [u8; 5] = [0x73u8, 0x74u8, 0xC4u8, 0x04u8, 0x00u8]
+    let raw_msg: [u8; 24] = [
+        0xF3u8, 0x48u8, 0xCDu8, 0xC9u8, 0xC9u8, 0xD7u8, 0x51u8, 0xC8u8,
+        0xCCu8, 0x73u8, 0x73u8, 0xF4u8, 0xF5u8, 0x0Fu8, 0x0Du8, 0x56u8,
+        0x70u8, 0xCAu8, 0xC9u8, 0xCFu8, 0x4Fu8, 0x51u8, 0x04u8, 0x00u8,
+    ]
+    let dst: [u8; 16] = [0xEEu8; 16]
+    let dst_big: [u8; 32] = [0xEEu8; 32]
+    let out: [u32; 1] = [0u32]
+
+    // Output buffer too small: stored, fixed literal/match, and zlib paths.
+    assert native_zlib_inflate_raw_deflate(stored_raw, 10u32, mut dst, 4u32, mut out) == -3i32
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert dst[i] == 0xEEu8
+        i += 1u64
+    }
+    assert native_zlib_inflate_stream(stored_zlib, 16u32, mut dst, 4u32, mut out) == -3i32
+    assert native_zlib_inflate_raw_deflate(raw_a, 5u32, mut dst, 10u32, mut out) == -3i32
+    assert native_zlib_inflate_raw_deflate(raw_msg, 24u32, mut dst_big, 21u32, mut out) == -3i32
+    assert native_zlib_inflate_stream(stored_zlib, 16u32, mut dst, 5u32, mut out) == 1i32
+    assert out[0] == 5u32
+
+    // src_len / dst_cap past the slices and missing out_written slot -> -1.
+    assert native_zlib_inflate_raw_deflate(stored_raw, 11u32, mut dst, 16u32, mut out) == -1i32
+    assert native_zlib_inflate_raw_deflate(stored_raw, 10u32, mut dst, 17u32, mut out) == -1i32
+    assert native_zlib_inflate_raw_deflate(stored_raw, 0xFFFFFFFFu32, mut dst, 16u32, mut out) == -1i32
+    assert native_zlib_inflate_raw_deflate(stored_raw, 10u32, mut dst, 0xFFFFFFFFu32, mut out) == -1i32
+    let no_out: [u32; 0] = []
+    assert native_zlib_inflate_raw_deflate(stored_raw, 10u32, mut dst, 16u32, mut no_out) == -1i32
+
+    assert native_zlib_inflate_stream(stored_zlib, 17u32, mut dst, 16u32, mut out) == -1i32
+    assert native_zlib_inflate_stream(stored_zlib, 16u32, mut dst, 17u32, mut out) == -1i32
+    assert native_zlib_inflate_stream(stored_zlib, 0xFFFFFFFFu32, mut dst, 16u32, mut out) == -1i32
+    assert native_zlib_inflate_stream(stored_zlib, 16u32, mut dst, 0xFFFFFFFFu32, mut out) == -1i32
+    assert native_zlib_inflate_stream(stored_zlib, 16u32, mut dst, 16u32, mut no_out) == -1i32
+}
+
+// ============================================================================
+// 7. Zero heap allocation budget across both public kernels
+// ============================================================================
+
+test "zlib_inflate kernels run with zero heap allocations" {
+    let raw_msg: [u8; 24] = [
+        0xF3u8, 0x48u8, 0xCDu8, 0xC9u8, 0xC9u8, 0xD7u8, 0x51u8, 0xC8u8,
+        0xCCu8, 0x73u8, 0x73u8, 0xF4u8, 0xF5u8, 0x0Fu8, 0x0Du8, 0x56u8,
+        0x70u8, 0xCAu8, 0xC9u8, 0xCFu8, 0x4Fu8, 0x51u8, 0x04u8, 0x00u8,
+    ]
+    let zlib_msg: [u8; 30] = [
+        0x78u8, 0x01u8, 0xF3u8, 0x48u8, 0xCDu8, 0xC9u8, 0xC9u8, 0xD7u8,
+        0x51u8, 0xC8u8, 0xCCu8, 0x73u8, 0x73u8, 0xF4u8, 0xF5u8, 0x0Fu8,
+        0x0Du8, 0x56u8, 0x70u8, 0xCAu8, 0xC9u8, 0xCFu8, 0x4Fu8, 0x51u8,
+        0x04u8, 0x00u8, 0x52u8, 0xF6u8, 0x07u8, 0x14u8,
+    ]
+    let dst_raw: [u8; 64] = [0xEEu8; 64]
+    let dst_zlib: [u8; 64] = [0xDDu8; 64]
+    let (r1, r2, w1, w2) = zinf_t_zero_alloc_run(
+        raw_msg,
+        24u32,
+        zlib_msg,
+        30u32,
+        mut dst_raw,
+        mut dst_zlib,
+        64u32,
+    )
+    assert r1 == 1i32 && r2 == 1i32
+    assert w1 == 22u32 && w2 == 22u32
+    let expected: [u8] = "Hello, inFAMOUS Blood!"
+    zinf_t_expect_bytes(dst_raw, w1, expected)
+    zinf_t_expect_bytes(dst_zlib, w2, expected)
+
+    // Dynamic Huffman path under the same zero-allocation budget.
+    let raw_dyn: [u8; 112] = [
+        0xEDu8, 0xCDu8, 0xC1u8, 0x0Du8, 0x03u8, 0x31u8, 0x08u8, 0x44u8,
+        0xD1u8, 0x56u8, 0xA6u8, 0x80u8, 0x28u8, 0x95u8, 0x6Cu8, 0x13u8,
+        0xC4u8, 0xA0u8, 0x15u8, 0x92u8, 0xB1u8, 0xBDu8, 0x06u8, 0xFAu8,
+        0x8Fu8, 0xA5u8, 0x14u8, 0x90u8, 0x06u8, 0x38u8, 0x8Fu8, 0xFEu8,
+        0xBCu8, 0x6Bu8, 0x6Eu8, 0x31u8, 0xE8u8, 0xF2u8, 0x34u8, 0xF0u8,
+        0xECu8, 0x73u8, 0xC3u8, 0x35u8, 0x40u8, 0x26u8, 0xF1u8, 0x42u8,
+        0x9Bu8, 0xC3u8, 0xA5u8, 0x85u8, 0x44u8, 0x6Eu8, 0x10u8, 0xEBu8,
+        0x52u8, 0x6Fu8, 0x3Au8, 0x6Eu8, 0x48u8, 0xD7u8, 0x33u8, 0xBAu8,
+        0xF0u8, 0x09u8, 0x20u8, 0x9Au8, 0x6Eu8, 0x93u8, 0x11u8, 0x62u8,
+        0xEBu8, 0xC4u8, 0x3Au8, 0x9Au8, 0xB2u8, 0x72u8, 0x8Eu8, 0x40u8,
+        0x06u8, 0x3Au8, 0x7Du8, 0xCEu8, 0x3Du8, 0x24u8, 0x7Eu8, 0xD7u8,
+        0x02u8, 0xA3u8, 0x7Bu8, 0x10u8, 0xA8u8, 0xEBu8, 0x93u8, 0xF4u8,
+        0xC6u8, 0x55u8, 0x76u8, 0xD9u8, 0x65u8, 0x97u8, 0x5Du8, 0x76u8,
+        0xD9u8, 0x65u8, 0x97u8, 0x5Du8, 0xF6u8, 0x5Fu8, 0xFBu8, 0x0Bu8,
+    ]
+    let zlib_dyn: [u8; 118] = [
+        0x78u8, 0x01u8, 0xEDu8, 0xCDu8, 0xC1u8, 0x0Du8, 0x03u8, 0x31u8,
+        0x08u8, 0x44u8, 0xD1u8, 0x56u8, 0xA6u8, 0x80u8, 0x28u8, 0x95u8,
+        0x6Cu8, 0x13u8, 0xC4u8, 0xA0u8, 0x15u8, 0x92u8, 0xB1u8, 0xBDu8,
+        0x06u8, 0xFAu8, 0x8Fu8, 0xA5u8, 0x14u8, 0x90u8, 0x06u8, 0x38u8,
+        0x8Fu8, 0xFEu8, 0xBCu8, 0x6Bu8, 0x6Eu8, 0x31u8, 0xE8u8, 0xF2u8,
+        0x34u8, 0xF0u8, 0xECu8, 0x73u8, 0xC3u8, 0x35u8, 0x40u8, 0x26u8,
+        0xF1u8, 0x42u8, 0x9Bu8, 0xC3u8, 0xA5u8, 0x85u8, 0x44u8, 0x6Eu8,
+        0x10u8, 0xEBu8, 0x52u8, 0x6Fu8, 0x3Au8, 0x6Eu8, 0x48u8, 0xD7u8,
+        0x33u8, 0xBAu8, 0xF0u8, 0x09u8, 0x20u8, 0x9Au8, 0x6Eu8, 0x93u8,
+        0x11u8, 0x62u8, 0xEBu8, 0xC4u8, 0x3Au8, 0x9Au8, 0xB2u8, 0x72u8,
+        0x8Eu8, 0x40u8, 0x06u8, 0x3Au8, 0x7Du8, 0xCEu8, 0x3Du8, 0x24u8,
+        0x7Eu8, 0xD7u8, 0x02u8, 0xA3u8, 0x7Bu8, 0x10u8, 0xA8u8, 0xEBu8,
+        0x93u8, 0xF4u8, 0xC6u8, 0x55u8, 0x76u8, 0xD9u8, 0x65u8, 0x97u8,
+        0x5Du8, 0x76u8, 0xD9u8, 0x65u8, 0x97u8, 0x5Du8, 0xF6u8, 0x5Fu8,
+        0xFBu8, 0x0Bu8, 0x0Cu8, 0x01u8, 0x91u8, 0x26u8,
+    ]
+    let dyn_raw: [u8; 2490] = [0x11u8; 2490]
+    let dyn_zlib: [u8; 2490] = [0x22u8; 2490]
+    let (dr1, dr2, dw1, dw2) = zinf_t_zero_alloc_run(
+        raw_dyn,
+        112u32,
+        zlib_dyn,
+        118u32,
+        mut dyn_raw,
+        mut dyn_zlib,
+        2490u32,
+    )
+    assert dr1 == 1i32 && dr2 == 1i32
+    assert dw1 == 2480u32 && dw2 == 2480u32
+    assert dyn_raw[0] == 76u8 && dyn_raw[2479] == 32u8
+    assert dyn_zlib[0] == 76u8 && dyn_zlib[2479] == 32u8
+    assert dyn_raw[2480] == 0x11u8 && dyn_zlib[2480] == 0x22u8
+}

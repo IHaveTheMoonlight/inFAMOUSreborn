@@ -1,0 +1,924 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// Portable RFC 1950 (zlib) / RFC 1951 (DEFLATE) complete stream decompressor.
+//
+// 100% hardware-agnostic: pure scalar u8/u16/u32/u64 arithmetic plus
+// std.bytes little/big-endian loads only, with no x86 / AVX2 / NEON
+// intrinsics. Every public kernel validates all slice bounds upfront,
+// performs zero heap allocations (@budget(max_heap_allocs: 0)) using only
+// fixed-size stack tables, and uses wrapping arithmetic (@overflow(wrap)).
+//
+// Error codes:
+//   -1  invalid arguments or out-of-bounds slice lengths
+//   -2  corrupt / invalid DEFLATE or zlib stream, or truncated EOF
+//   -3  output buffer overflow (dst_cap too small)
+//   -4  zlib Adler-32 checksum mismatch
+// ============================================================================
+
+// RFC 1951 length code bases and extra-bit counts for symbols 257..285.
+priv const ZINF_LEN_BASE: [u16; 29] = [
+    3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16,
+    11u16, 13u16, 15u16, 17u16, 19u16, 23u16, 27u16, 31u16,
+    35u16, 43u16, 51u16, 59u16, 67u16, 83u16, 99u16, 115u16,
+    131u16, 163u16, 195u16, 227u16, 258u16,
+]
+
+priv const ZINF_LEN_EXTRA: [u8; 29] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 2u8,
+    3u8, 3u8, 3u8, 3u8, 4u8, 4u8, 4u8, 4u8,
+    5u8, 5u8, 5u8, 5u8, 0u8,
+]
+
+// RFC 1951 distance code bases and extra-bit counts for symbols 0..29.
+priv const ZINF_DIST_BASE: [u16; 30] = [
+    1u16, 2u16, 3u16, 4u16, 5u16, 7u16, 9u16, 13u16,
+    17u16, 25u16, 33u16, 49u16, 65u16, 97u16, 129u16, 193u16,
+    257u16, 385u16, 513u16, 769u16, 1025u16, 1537u16, 2049u16, 3073u16,
+    4097u16, 6145u16, 8193u16, 12289u16, 16385u16, 24577u16,
+]
+
+priv const ZINF_DIST_EXTRA: [u8; 30] = [
+    0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 2u8, 2u8,
+    3u8, 3u8, 4u8, 4u8, 5u8, 5u8, 6u8, 6u8,
+    7u8, 7u8, 8u8, 8u8, 9u8, 9u8, 10u8, 10u8,
+    11u8, 11u8, 12u8, 12u8, 13u8, 13u8,
+]
+
+// RFC 1951 code-length alphabet transmission order.
+priv const ZINF_CL_ORDER: [u8; 19] = [
+    16u8, 17u8, 18u8, 0u8, 8u8, 7u8, 9u8, 6u8,
+    10u8, 5u8, 11u8, 4u8, 12u8, 3u8, 13u8, 2u8,
+    14u8, 1u8, 15u8,
+]
+
+// ----------------------------------------------------------------------------
+// LSB-first bit reader over a bounded byte slice.
+//
+// `state` is [byte_pos, bit_buf, bit_cnt] where byte_pos is the next unread
+// source byte, bit_buf holds bit_cnt valid bits in its low positions, and
+// bit_cnt is always 0..=7 after a completed call. Reads nbits (0..=24) bits
+// and writes the value to out_val[0]. Returns 1 on success, -2 on EOF (state
+// and out_val untouched), or -1 on invalid arguments / corrupt state.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zinf_read_bits(
+    src: [u8],
+    src_len: u64,
+    mut state: [u64],
+    nbits: u32,
+    mut out_val: [u32],
+) -> i32 {
+    if state.len() < 3u64 || out_val.len() < 1u64 {
+        return -1i32
+    }
+    if nbits > 24u32 || src_len > src.len() {
+        return -1i32
+    }
+
+    let pos = state[0]
+    let raw_buf = state[1]
+    let cnt = state[2]
+    if pos > src_len || cnt > 64u64 {
+        return -1i32
+    }
+    let buf = if cnt < 64u64 {
+        raw_buf & ((1u64 << cnt) - 1u64)
+    } else {
+        raw_buf
+    }
+
+    let need = nbits.to_u64()
+    let work_pos = pos
+    let work_buf = buf
+    let work_cnt = cnt
+    while work_cnt < need && work_pos < src_len {
+        work_buf |= src[work_pos].to_u64() << work_cnt
+        work_pos += 1u64
+        work_cnt += 8u64
+    }
+    if work_cnt < need {
+        return -2i32
+    }
+
+    let mask = if need == 0u64 {
+        0u64
+    } else {
+        (1u64 << need) - 1u64
+    }
+    let value = (work_buf & mask).to_u32()
+
+    state[0] = work_pos
+    state[1] = work_buf >> need
+    state[2] = work_cnt - need
+    out_val[0] = value
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// RFC 1951 canonical Huffman table builder over code_lens[base..base+num_syms].
+//
+// Builds counts[len] (len 0..=15) and syms ordered by (code_len, symbol).
+// Returns the number of assigned symbols (>= 0), -2 for code length > 15 or
+// an oversubscribed tree, or -1 for invalid slice bounds / num_syms.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zinf_build_huff(
+    code_lens: [u8],
+    base: u64,
+    num_syms: u64,
+    mut counts: [u16],
+    mut syms: [u16],
+) -> i32 {
+    if num_syms == 0u64 || num_syms > 288u64 {
+        return -1i32
+    }
+    if counts.len() < 16u64 || syms.len() < num_syms {
+        return -1i32
+    }
+    if base > code_lens.len() || code_lens.len() - base < num_syms {
+        return -1i32
+    }
+
+    let local_counts: [u16; 16] = [0u16; 16]
+    let i: u64 = 0u64
+    while i < num_syms {
+        let cl = code_lens[base + i]
+        if cl > 15u8 {
+            return -2i32
+        }
+        if cl != 0u8 {
+            let cl_u64 = cl.to_u64()
+            local_counts[cl_u64] = local_counts[cl_u64] + 1u16
+        }
+        i += 1u64
+    }
+
+    // RFC 1951 Kraft check: reject oversubscribed trees.
+    let left: i32 = 1i32
+    let len_i: u64 = 1u64
+    while len_i <= 15u64 {
+        left = left << 1i32
+        left = left - local_counts[len_i].to_u32().to_i32()
+        if left < 0i32 {
+            return -2i32
+        }
+        len_i += 1u64
+    }
+
+    let offsets: [u16; 16] = [0u16; 16]
+    let total: u32 = 0u32
+    len_i = 1u64
+    while len_i <= 15u64 {
+        offsets[len_i] = total.to_u16()
+        total += local_counts[len_i].to_u32()
+        len_i += 1u64
+    }
+
+    i = 0u64
+    while i < num_syms {
+        let cl = code_lens[base + i]
+        if cl != 0u8 {
+            let cl_u64 = cl.to_u64()
+            let idx = offsets[cl_u64].to_u64()
+            syms[idx] = i.to_u16()
+            offsets[cl_u64] = offsets[cl_u64] + 1u16
+        }
+        i += 1u64
+    }
+
+    let c: u64 = 0u64
+    while c < 16u64 {
+        counts[c] = local_counts[c]
+        c += 1u64
+    }
+    total.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Canonical Huffman symbol decoder over the LSB-first bitstream.
+//
+// Uses a (counts, syms) table from zinf_build_huff. Returns 1 on success
+// writing out_sym[0], -2 on EOF / invalid code / corrupt table, or -1 on
+// invalid slices / state. State and out_sym are untouched on errors.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zinf_decode_huff(
+    src: [u8],
+    src_len: u64,
+    mut state: [u64],
+    counts: [u16],
+    syms: [u16],
+    mut out_sym: [u16],
+) -> i32 {
+    if state.len() < 3u64 || counts.len() < 16u64 || out_sym.len() < 1u64 {
+        return -1i32
+    }
+    if src_len > src.len() {
+        return -1i32
+    }
+
+    let pos = state[0]
+    let raw_buf = state[1]
+    let cnt = state[2]
+    if pos > src_len || cnt > 64u64 {
+        return -1i32
+    }
+    let buf = if cnt < 64u64 {
+        raw_buf & ((1u64 << cnt) - 1u64)
+    } else {
+        raw_buf
+    }
+
+    let work_pos = pos
+    let work_buf = buf
+    let work_cnt = cnt
+    let code: i64 = 0i64
+    let first: i64 = 0i64
+    let index: u64 = 0u64
+    let len: u64 = 1u64
+    while len <= 15u64 {
+        if work_cnt == 0u64 {
+            if work_pos >= src_len {
+                return -2i32
+            }
+            work_buf = src[work_pos].to_u64()
+            work_pos += 1u64
+            work_cnt = 8u64
+        }
+        let bit = (work_buf & 1u64).to_i64()
+        work_buf >>= 1u64
+        work_cnt -= 1u64
+        code = code | bit
+
+        let count_u64 = counts[len].to_u32().to_u64()
+        let count = count_u64.to_i64()
+        if code >= first && code < first + count {
+            let offset = (code - first).to_u64()
+            let idx = index + offset
+            if idx >= syms.len() {
+                return -2i32
+            }
+            out_sym[0] = syms[idx]
+            state[0] = work_pos
+            state[1] = work_buf
+            state[2] = work_cnt
+            return 1i32
+        }
+        index += count_u64
+        first = (first + count) << 1i64
+        code = code << 1i64
+        len += 1u64
+    }
+    -2i32
+}
+
+// ----------------------------------------------------------------------------
+// RFC 1950 Adler-32 checksum over data[0..len] (len clamped to slice length).
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zinf_adler32(data: [u8], len: u64) -> u32 {
+    let avail = data.len()
+    let n = if len > avail { avail } else { len }
+    let s1: u32 = 1u32
+    let s2: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let block_end = if n - i > 5552u64 {
+            i + 5552u64
+        } else {
+            n
+        }
+        while i < block_end {
+            s1 += data[i].to_u32()
+            s2 += s1
+            i += 1u64
+        }
+        s1 %= 65521u32
+        s2 %= 65521u32
+    }
+    (s2 << 16u32) | s1
+}
+
+// ----------------------------------------------------------------------------
+// RFC 1951 stored (BTYPE == 0) block decoder.
+//
+// Byte-aligns the bitstream, validates LEN == ~NLEN, source payload bounds
+// and destination capacity upfront, then copies LEN raw bytes. Returns 1 on
+// success, -2 on corrupt/truncated input, or -3 when dst_cap is too small.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zinf_block_stored(
+    src: [u8],
+    src_len: u64,
+    mut state: [u64],
+    mut dst: [u8],
+    dst_cap: u64,
+    mut dpos_box: [u64],
+) -> i32 {
+    if state.len() < 3u64 || dpos_box.len() < 1u64 || dst_cap > dst.len() {
+        return -1i32
+    }
+
+    let pos = state[0]
+    let cnt = state[2]
+    if pos > src_len || cnt > 64u64 {
+        return -2i32
+    }
+
+    // Discard residual bits to the next byte boundary and rewind any whole
+    // bytes prefetched into bit_buf (the reader keeps cnt <= 7 in practice).
+    let residual = cnt & 7u64
+    let whole_bytes = (cnt - residual) >> 3u64
+    if whole_bytes > pos {
+        return -2i32
+    }
+    let aligned_pos = pos - whole_bytes
+    if src_len - aligned_pos < 4u64 {
+        return -2i32
+    }
+
+    let len_u32 = std.bytes.load_u16_le(src, aligned_pos).to_u32()
+    let nlen_u32 = std.bytes.load_u16_le(src, aligned_pos + 2u64).to_u32()
+    if (len_u32 ^ nlen_u32) != 0xFFFFu32 {
+        return -2i32
+    }
+
+    let len = len_u32.to_u64()
+    let payload_pos = aligned_pos + 4u64
+    if src_len - payload_pos < len {
+        return -2i32
+    }
+
+    let dpos = dpos_box[0]
+    if dpos > dst_cap || dst_cap - dpos < len {
+        return -3i32
+    }
+
+    let i: u64 = 0u64
+    while i < len {
+        dst[dpos + i] = src[payload_pos + i]
+        i += 1u64
+    }
+
+    state[0] = payload_pos + len
+    state[1] = 0u64
+    state[2] = 0u64
+    dpos_box[0] = dpos + len
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Shared Huffman-coded block decoder for BTYPE == 1 and BTYPE == 2.
+//
+// Decodes literal/length symbols until the end-of-block symbol (256),
+// expands length/distance pairs with full overlap-safe LZ77 copies, and
+// returns 1 on success, -2 on invalid codes / truncated input, or -3 on
+// destination overflow.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zinf_decode_huff_block(
+    src: [u8],
+    src_len: u64,
+    mut state: [u64],
+    mut dst: [u8],
+    dst_cap: u64,
+    mut dpos_box: [u64],
+    lit_counts: [u16],
+    lit_syms: [u16],
+    dist_counts: [u16],
+    dist_syms: [u16],
+) -> i32 {
+    if dst_cap > dst.len() || dpos_box.len() < 1u64 {
+        return -1i32
+    }
+
+    let sym_box: [u16; 1] = [0u16]
+    let bits_box: [u32; 1] = [0u32]
+    loop {
+        if zinf_decode_huff(
+            src,
+            src_len,
+            mut state,
+            lit_counts,
+            lit_syms,
+            mut sym_box,
+        ) != 1i32 {
+            return -2i32
+        }
+        let sym = sym_box[0].to_u32()
+
+        if sym < 256u32 {
+            let dpos = dpos_box[0]
+            if dpos >= dst_cap {
+                return -3i32
+            }
+            dst[dpos] = sym.to_u8()
+            dpos_box[0] = dpos + 1u64
+            continue
+        }
+        if sym == 256u32 {
+            return 1i32
+        }
+        if sym > 285u32 {
+            return -2i32
+        }
+
+        // Length code 257..285.
+        let li = (sym - 257u32).to_u64()
+        let len_base = ZINF_LEN_BASE[li].to_u64()
+        let len_extra = ZINF_LEN_EXTRA[li].to_u32()
+        let match_len = if len_extra == 0u32 {
+            len_base
+        } else {
+            if zinf_read_bits(
+                src,
+                src_len,
+                mut state,
+                len_extra,
+                mut bits_box,
+            ) != 1i32 {
+                return -2i32
+            }
+            len_base + bits_box[0].to_u64()
+        }
+
+        // Distance code 0..29 (30 and 31 are reserved/invalid).
+        if zinf_decode_huff(
+            src,
+            src_len,
+            mut state,
+            dist_counts,
+            dist_syms,
+            mut sym_box,
+        ) != 1i32 {
+            return -2i32
+        }
+        let dsym = sym_box[0].to_u32()
+        if dsym > 29u32 {
+            return -2i32
+        }
+        let di = dsym.to_u64()
+        let dist_base = ZINF_DIST_BASE[di].to_u64()
+        let dist_extra = ZINF_DIST_EXTRA[di].to_u32()
+        let dist = if dist_extra == 0u32 {
+            dist_base
+        } else {
+            if zinf_read_bits(
+                src,
+                src_len,
+                mut state,
+                dist_extra,
+                mut bits_box,
+            ) != 1i32 {
+                return -2i32
+            }
+            dist_base + bits_box[0].to_u64()
+        }
+
+        let dpos = dpos_box[0]
+        if dist == 0u64 || dist > dpos {
+            return -2i32
+        }
+        if dpos > dst_cap || dst_cap - dpos < match_len {
+            return -3i32
+        }
+
+        // Byte-by-byte copy naturally implements LZ77 overlap semantics
+        // (dist == 1 repeats the previous byte across the whole match).
+        let src_pos = dpos - dist
+        let i: u64 = 0u64
+        while i < match_len {
+            dst[dpos + i] = dst[src_pos + i]
+            i += 1u64
+        }
+        dpos_box[0] = dpos + match_len
+    }
+}
+
+// ----------------------------------------------------------------------------
+// RFC 1951 fixed Huffman (BTYPE == 1) block decoder.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zinf_block_fixed(
+    src: [u8],
+    src_len: u64,
+    mut state: [u64],
+    mut dst: [u8],
+    dst_cap: u64,
+    mut dpos_box: [u64],
+) -> i32 {
+    let lit_lens: [u8; 288] = [0u8; 288]
+    let i: u64 = 0u64
+    while i < 144u64 {
+        lit_lens[i] = 8u8
+        i += 1u64
+    }
+    while i < 256u64 {
+        lit_lens[i] = 9u8
+        i += 1u64
+    }
+    while i < 280u64 {
+        lit_lens[i] = 7u8
+        i += 1u64
+    }
+    while i < 288u64 {
+        lit_lens[i] = 8u8
+        i += 1u64
+    }
+    let dist_lens: [u8; 32] = [5u8; 32]
+
+    let lit_counts: [u16; 16] = [0u16; 16]
+    let lit_syms: [u16; 288] = [0u16; 288]
+    let dist_counts: [u16; 16] = [0u16; 16]
+    let dist_syms: [u16; 32] = [0u16; 32]
+
+    if zinf_build_huff(
+        lit_lens,
+        0u64,
+        288u64,
+        mut lit_counts,
+        mut lit_syms,
+    ) != 288i32 {
+        return -2i32
+    }
+    if zinf_build_huff(
+        dist_lens,
+        0u64,
+        32u64,
+        mut dist_counts,
+        mut dist_syms,
+    ) != 32i32 {
+        return -2i32
+    }
+
+    zinf_decode_huff_block(
+        src,
+        src_len,
+        mut state,
+        mut dst,
+        dst_cap,
+        mut dpos_box,
+        lit_counts,
+        lit_syms,
+        dist_counts,
+        dist_syms,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// RFC 1951 dynamic Huffman (BTYPE == 2) block decoder.
+//
+// Reads HLIT/HDIST/HCLEN, the permuted code-length code lengths, decodes the
+// RLE-compressed literal/length and distance code lengths (symbols 16/17/18),
+// builds both canonical tables, and decodes the block payload.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zinf_block_dynamic(
+    src: [u8],
+    src_len: u64,
+    mut state: [u64],
+    mut dst: [u8],
+    dst_cap: u64,
+    mut dpos_box: [u64],
+) -> i32 {
+    let bits_box: [u32; 1] = [0u32]
+
+    if zinf_read_bits(src, src_len, mut state, 5u32, mut bits_box) != 1i32 {
+        return -2i32
+    }
+    let nlit = bits_box[0].to_u64() + 257u64
+    if nlit > 286u64 {
+        return -2i32
+    }
+
+    if zinf_read_bits(src, src_len, mut state, 5u32, mut bits_box) != 1i32 {
+        return -2i32
+    }
+    let ndist = bits_box[0].to_u64() + 1u64
+    if ndist > 32u64 {
+        return -2i32
+    }
+
+    if zinf_read_bits(src, src_len, mut state, 4u32, mut bits_box) != 1i32 {
+        return -2i32
+    }
+    let nclen = bits_box[0].to_u64() + 4u64
+    if nclen > 19u64 {
+        return -2i32
+    }
+
+    let cl_lens: [u8; 19] = [0u8; 19]
+    let i: u64 = 0u64
+    while i < nclen {
+        if zinf_read_bits(src, src_len, mut state, 3u32, mut bits_box) != 1i32 {
+            return -2i32
+        }
+        cl_lens[ZINF_CL_ORDER[i].to_u64()] = bits_box[0].to_u8()
+        i += 1u64
+    }
+
+    let cl_counts: [u16; 16] = [0u16; 16]
+    let cl_syms: [u16; 32] = [0u16; 32]
+    if zinf_build_huff(
+        cl_lens,
+        0u64,
+        19u64,
+        mut cl_counts,
+        mut cl_syms,
+    ) < 0i32 {
+        return -2i32
+    }
+
+    let code_lens: [u8; 320] = [0u8; 320]
+    let total = nlit + ndist
+    let idx: u64 = 0u64
+    let sym_box: [u16; 1] = [0u16]
+    while idx < total {
+        if zinf_decode_huff(
+            src,
+            src_len,
+            mut state,
+            cl_counts,
+            cl_syms,
+            mut sym_box,
+        ) != 1i32 {
+            return -2i32
+        }
+        let sym = sym_box[0].to_u32()
+        if sym < 16u32 {
+            code_lens[idx] = sym.to_u8()
+            idx += 1u64
+        } else if sym == 16u32 {
+            if idx == 0u64 {
+                return -2i32
+            }
+            if zinf_read_bits(src, src_len, mut state, 2u32, mut bits_box) != 1i32 {
+                return -2i32
+            }
+            let rep = bits_box[0].to_u64() + 3u64
+            if total - idx < rep {
+                return -2i32
+            }
+            let prev = code_lens[idx - 1u64]
+            let j: u64 = 0u64
+            while j < rep {
+                code_lens[idx] = prev
+                idx += 1u64
+                j += 1u64
+            }
+        } else if sym == 17u32 {
+            if zinf_read_bits(src, src_len, mut state, 3u32, mut bits_box) != 1i32 {
+                return -2i32
+            }
+            let rep = bits_box[0].to_u64() + 3u64
+            if total - idx < rep {
+                return -2i32
+            }
+            let j: u64 = 0u64
+            while j < rep {
+                code_lens[idx] = 0u8
+                idx += 1u64
+                j += 1u64
+            }
+        } else if sym == 18u32 {
+            if zinf_read_bits(src, src_len, mut state, 7u32, mut bits_box) != 1i32 {
+                return -2i32
+            }
+            let rep = bits_box[0].to_u64() + 11u64
+            if total - idx < rep {
+                return -2i32
+            }
+            let j: u64 = 0u64
+            while j < rep {
+                code_lens[idx] = 0u8
+                idx += 1u64
+                j += 1u64
+            }
+        } else {
+            return -2i32
+        }
+    }
+
+    let lit_counts: [u16; 16] = [0u16; 16]
+    let lit_syms: [u16; 288] = [0u16; 288]
+    let dist_counts: [u16; 16] = [0u16; 16]
+    let dist_syms: [u16; 32] = [0u16; 32]
+
+    if zinf_build_huff(
+        code_lens,
+        0u64,
+        nlit,
+        mut lit_counts,
+        mut lit_syms,
+    ) < 0i32 {
+        return -2i32
+    }
+    if zinf_build_huff(
+        code_lens,
+        nlit,
+        ndist,
+        mut dist_counts,
+        mut dist_syms,
+    ) < 0i32 {
+        return -2i32
+    }
+
+    zinf_decode_huff_block(
+        src,
+        src_len,
+        mut state,
+        mut dst,
+        dst_cap,
+        mut dpos_box,
+        lit_counts,
+        lit_syms,
+        dist_counts,
+        dist_syms,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Core RFC 1951 DEFLATE block loop over src[0..src_len].
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zinf_inflate_deflate(
+    src: [u8],
+    src_len: u64,
+    mut dst: [u8],
+    dst_cap: u64,
+    mut out_written: [u32],
+) -> i32 {
+    let state: [u64; 3] = [0u64, 0u64, 0u64]
+    let dpos_box: [u64; 1] = [0u64]
+    let hdr: [u32; 1] = [0u32]
+
+    loop {
+        if zinf_read_bits(src, src_len, mut state, 3u32, mut hdr) != 1i32 {
+            return -2i32
+        }
+        let hbits = hdr[0]
+        let bfinal = hbits & 1u32
+        let btype = (hbits >> 1u32) & 3u32
+        if btype == 3u32 {
+            return -2i32
+        }
+
+        if btype == 0u32 {
+            let rc = zinf_block_stored(
+                src,
+                src_len,
+                mut state,
+                mut dst,
+                dst_cap,
+                mut dpos_box,
+            )
+            if rc != 1i32 {
+                return rc
+            }
+        } else if btype == 1u32 {
+            let rc = zinf_block_fixed(
+                src,
+                src_len,
+                mut state,
+                mut dst,
+                dst_cap,
+                mut dpos_box,
+            )
+            if rc != 1i32 {
+                return rc
+            }
+        } else {
+            let rc = zinf_block_dynamic(
+                src,
+                src_len,
+                mut state,
+                mut dst,
+                dst_cap,
+                mut dpos_box,
+            )
+            if rc != 1i32 {
+                return rc
+            }
+        }
+
+        if bfinal != 0u32 {
+            break
+        }
+    }
+
+    out_written[0] = dpos_box[0].to_u32()
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Public: full RFC 1951 raw DEFLATE stream decompressor.
+//
+// Supports stored (BTYPE 0), fixed Huffman (BTYPE 1) and dynamic Huffman
+// (BTYPE 2) blocks; stops cleanly once the BFINAL == 1 block completes.
+// Writes the decompressed byte count to out_written[0] and returns 1 on
+// success, -2 on corrupt/invalid DEFLATE or EOF, -3 when dst_cap is too
+// small, or -1 on invalid slice bounds / missing output slot.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_zlib_inflate_raw_deflate(
+    src: [u8],
+    src_len: u32,
+    mut dst: [u8],
+    dst_cap: u32,
+    mut out_written: [u32],
+) -> i32 {
+    if out_written.len() < 1u64 {
+        return -1i32
+    }
+    let n = src_len.to_u64()
+    let cap = dst_cap.to_u64()
+    // Wrapping subtraction turns an oversized length into a huge slack value.
+    let src_slack = src.len() - n
+    if src_slack > src.len() {
+        return -1i32
+    }
+    let dst_slack = dst.len() - cap
+    if dst_slack > dst.len() {
+        return -1i32
+    }
+    zinf_inflate_deflate(src, n, mut dst, cap, mut out_written)
+}
+
+// ----------------------------------------------------------------------------
+// Public: full RFC 1950 zlib stream decompressor.
+//
+// Validates the 2-byte zlib header (CM == 8, CINFO <= 7, FCHECK modulo 31,
+// no preset dictionary), inflates the inner RFC 1951 DEFLATE stream, and
+// verifies the trailing big-endian Adler-32 over the decompressed output.
+// Returns 1 on success, -2 on invalid header / corrupt or truncated stream,
+// -3 on destination overflow, -4 on Adler-32 mismatch, or -1 on OOB slices.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_zlib_inflate_stream(
+    src: [u8],
+    src_len: u32,
+    mut dst: [u8],
+    dst_cap: u32,
+    mut out_written: [u32],
+) -> i32 {
+    if out_written.len() < 1u64 {
+        return -1i32
+    }
+    let n = src_len.to_u64()
+    let cap = dst_cap.to_u64()
+    if n > src.len() || cap > dst.len() {
+        return -1i32
+    }
+    if n < 6u64 {
+        return -2i32
+    }
+
+    let cmf = src[0].to_u32()
+    let flg = src[1].to_u32()
+    if (cmf & 0x0Fu32) != 8u32 {
+        return -2i32
+    }
+    if (cmf >> 4u32) > 7u32 {
+        return -2i32
+    }
+    if ((cmf * 256u32 + flg) % 31u32) != 0u32 {
+        return -2i32
+    }
+    if (flg & 0x20u32) != 0u32 {
+        return -2i32
+    }
+
+    let inner = src[2u64..(n - 4u64)]
+    let inner_len = (n - 6u64).to_u32()
+    let rc = native_zlib_inflate_raw_deflate(
+        inner,
+        inner_len,
+        mut dst,
+        dst_cap,
+        mut out_written,
+    )
+    if rc != 1i32 {
+        return rc
+    }
+
+    let written = out_written[0].to_u64()
+    let computed = zinf_adler32(dst, written)
+    let expected = std.bytes.load_u32_be(src, n - 4u64)
+    if computed != expected {
+        return -4i32
+    }
+    1i32
+}

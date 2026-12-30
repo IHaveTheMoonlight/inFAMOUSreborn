@@ -1,0 +1,349 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable VFS/LRU cache,
+// glob/bsearch/aligned-I/O, LV2 sync, work-stealing scheduler and font layout
+// kernels across ps3_hle_fs, ps3_syscalls, ps3_platform and ps3_hle_font.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_fs_sys_plat_fast_kernel_addr(slot) and call them directly on the
+// hot path.
+//
+// Slot map (blood_fs_sys_plat_fast_kernel_count() == 16):
+//   0  blood_fsys_path_hash64_ci_fast            ps3_hle_fs.native_fs_path_hash64_ci
+//   1  blood_fsys_lru4_lookup_fast               ps3_hle_fs.native_fs_lru4_lookup
+//   2  blood_fsys_lru4_insert_fast               ps3_hle_fs.native_fs_lru4_insert
+//   3  blood_fsys_coalesce_read_spans_fast       ps3_hle_fs.native_fs_coalesce_read_spans
+//   4  blood_fsys_glob_match_ci_fast             ps3_hle_fs.native_fs_glob_match_ci
+//   5  blood_fsys_bsearch_u64_sorted_fast        ps3_hle_fs.native_fs_bsearch_u64_sorted
+//   6  blood_fsys_plan_aligned_io_fast           ps3_hle_fs.native_fs_plan_aligned_io
+//   7  blood_fsys_lv2_sem_step_fast              ps3_syscalls.native_lv2_sem_step
+//   8  blood_fsys_lv2_rwlock_step_fast           ps3_syscalls.native_lv2_rwlock_step
+//   9  blood_fsys_lv2_evflag_eval64_fast         ps3_syscalls.native_lv2_evflag_eval64
+//  10  blood_fsys_plat_wsdeque_push_step_fast    ps3_platform.native_plat_wsdeque_push_step
+//  11  blood_fsys_plat_wsdeque_pop_or_steal_fast ps3_platform.native_plat_wsdeque_pop_or_steal
+//  12  blood_fsys_plat_adaptive_backoff_plan_fast ps3_platform.native_plat_adaptive_backoff_plan
+//  13  blood_fsys_plat_affinity_distribute_fast  ps3_platform.native_plat_affinity_distribute
+//  14  blood_fsys_font_wrap_ascii_lines_fast     ps3_hle_font.native_font_wrap_ascii_lines
+//  15  blood_fsys_font_emit_glyph_quads_f32_fast ps3_hle_font.native_font_emit_glyph_quads_f32
+// ============================================================================
+
+extern service FsSysPlatFastKernels {
+    @c_symbol("blood_fsys_path_hash64_ci_fast")
+    fn path_hash64_ci_fast() -> std.ffi.CFn<fn([u8], u32) -> u64>
+    @c_symbol("blood_fsys_lru4_lookup_fast")
+    fn lru4_lookup_fast() -> std.ffi.CFn<fn([u64], mut [u32], u32, u64, u32) -> i32>
+    @c_symbol("blood_fsys_lru4_insert_fast")
+    fn lru4_insert_fast() -> std.ffi.CFn<fn(mut [u64], mut [u32], u32, u64, u32) -> i32>
+    @c_symbol("blood_fsys_coalesce_read_spans_fast")
+    fn coalesce_read_spans_fast() -> std.ffi.CFn<fn([u64], [u32], u32, u64, u64, mut [u64], mut [u32]) -> i32>
+    @c_symbol("blood_fsys_glob_match_ci_fast")
+    fn glob_match_ci_fast() -> std.ffi.CFn<fn([u8], u32, [u8], u32) -> i32>
+    @c_symbol("blood_fsys_bsearch_u64_sorted_fast")
+    fn bsearch_u64_sorted_fast() -> std.ffi.CFn<fn([u64], u32, u64) -> i32>
+    @c_symbol("blood_fsys_plan_aligned_io_fast")
+    fn plan_aligned_io_fast() -> std.ffi.CFn<fn(u64, u64, u32, mut [u64]) -> i32>
+    @c_symbol("blood_fsys_lv2_sem_step_fast")
+    fn lv2_sem_step_fast() -> std.ffi.CFn<fn(mut [i32], u32, i32) -> i32>
+    @c_symbol("blood_fsys_lv2_rwlock_step_fast")
+    fn lv2_rwlock_step_fast() -> std.ffi.CFn<fn(mut [u64], u32, u64) -> i32>
+    @c_symbol("blood_fsys_lv2_evflag_eval64_fast")
+    fn lv2_evflag_eval64_fast() -> std.ffi.CFn<fn(mut [u64], u64, u32, u32, mut [u64]) -> i32>
+    @c_symbol("blood_fsys_plat_wsdeque_push_step_fast")
+    fn plat_wsdeque_push_step_fast() -> std.ffi.CFn<fn(mut [u64], u32, mut [u32]) -> i32>
+    @c_symbol("blood_fsys_plat_wsdeque_pop_or_steal_fast")
+    fn plat_wsdeque_pop_or_steal_fast() -> std.ffi.CFn<fn(mut [u64], u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_fsys_plat_adaptive_backoff_plan_fast")
+    fn plat_adaptive_backoff_plan_fast() -> std.ffi.CFn<fn(u32, u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_fsys_plat_affinity_distribute_fast")
+    fn plat_affinity_distribute_fast() -> std.ffi.CFn<fn(u64, u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_fsys_font_wrap_ascii_lines_fast")
+    fn font_wrap_ascii_lines_fast() -> std.ffi.CFn<fn([u8], u32, [u16], u32, mut [u32], u32) -> i32>
+    @c_symbol("blood_fsys_font_emit_glyph_quads_f32_fast")
+    fn font_emit_glyph_quads_f32_fast() -> std.ffi.CFn<fn([f32], u32, f32, f32, f32, mut [f32]) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_fs: VFS cache and read-span coalescing
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_fsys_path_hash64_ci_fast", signal_safe: true)
+pub fn fsys_br_path_hash64_ci(path: [u8], len: u32) -> u64 {
+    ps3_hle_fs.native_fs_path_hash64_ci(path, len)
+}
+
+@c_fn("blood_fsys_lru4_lookup_fast", signal_safe: true)
+pub fn fsys_br_lru4_lookup(
+    tags: [u64],
+    mut stamps: [u32],
+    num_sets: u32,
+    tag: u64,
+    tick: u32,
+) -> i32 {
+    ps3_hle_fs.native_fs_lru4_lookup(tags, mut stamps, num_sets, tag, tick)
+}
+
+@c_fn("blood_fsys_lru4_insert_fast", signal_safe: true)
+pub fn fsys_br_lru4_insert(
+    mut tags: [u64],
+    mut stamps: [u32],
+    num_sets: u32,
+    tag: u64,
+    tick: u32,
+) -> i32 {
+    ps3_hle_fs.native_fs_lru4_insert(mut tags, mut stamps, num_sets, tag, tick)
+}
+
+@c_fn("blood_fsys_coalesce_read_spans_fast", signal_safe: true)
+pub fn fsys_br_coalesce_read_spans(
+    in_offsets: [u64],
+    in_lens: [u32],
+    count: u32,
+    max_gap_bytes: u64,
+    max_merged_bytes: u64,
+    mut out_offsets: [u64],
+    mut out_lens: [u32],
+) -> i32 {
+    ps3_hle_fs.native_fs_coalesce_read_spans(
+        in_offsets,
+        in_lens,
+        count,
+        max_gap_bytes,
+        max_merged_bytes,
+        mut out_offsets,
+        mut out_lens,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_fs: glob matching, binary search and aligned I/O planning
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_fsys_glob_match_ci_fast", signal_safe: true)
+pub fn fsys_br_glob_match_ci(
+    pattern: [u8],
+    pat_len: u32,
+    text: [u8],
+    text_len: u32,
+) -> i32 {
+    ps3_hle_fs.native_fs_glob_match_ci(pattern, pat_len, text, text_len)
+}
+
+@c_fn("blood_fsys_bsearch_u64_sorted_fast", signal_safe: true)
+pub fn fsys_br_bsearch_u64_sorted(table: [u64], count: u32, needle: u64) -> i32 {
+    ps3_hle_fs.native_fs_bsearch_u64_sorted(table, count, needle)
+}
+
+@c_fn("blood_fsys_plan_aligned_io_fast", signal_safe: true)
+pub fn fsys_br_plan_aligned_io(
+    offset: u64,
+    byte_len: u64,
+    sector_size: u32,
+    mut out_plan3: [u64],
+) -> i32 {
+    ps3_hle_fs.native_fs_plan_aligned_io(offset, byte_len, sector_size, mut out_plan3)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_syscalls: LV2 semaphore, rwlock and event-flag fast steps
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_fsys_lv2_sem_step_fast", signal_safe: true)
+pub fn fsys_br_lv2_sem_step(mut state2: [i32], op: u32, post_val: i32) -> i32 {
+    ps3_syscalls.native_lv2_sem_step(mut state2, op, post_val)
+}
+
+@c_fn("blood_fsys_lv2_rwlock_step_fast", signal_safe: true)
+pub fn fsys_br_lv2_rwlock_step(mut state2: [u64], op: u32, tid: u64) -> i32 {
+    ps3_syscalls.native_lv2_rwlock_step(mut state2, op, tid)
+}
+
+@c_fn("blood_fsys_lv2_evflag_eval64_fast", signal_safe: true)
+pub fn fsys_br_lv2_evflag_eval64(
+    mut flags_io: [u64],
+    bitptn: u64,
+    wait_mode: u32,
+    clear_mode: u32,
+    mut out_result: [u64],
+) -> i32 {
+    ps3_syscalls.native_lv2_evflag_eval64(
+        mut flags_io,
+        bitptn,
+        wait_mode,
+        clear_mode,
+        mut out_result,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_platform: work-stealing deque, adaptive backoff and affinity
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_fsys_plat_wsdeque_push_step_fast", signal_safe: true)
+pub fn fsys_br_plat_wsdeque_push_step(
+    mut state: [u64],
+    cap: u32,
+    mut out_slot: [u32],
+) -> i32 {
+    ps3_platform.native_plat_wsdeque_push_step(mut state, cap, mut out_slot)
+}
+
+@c_fn("blood_fsys_plat_wsdeque_pop_or_steal_fast", signal_safe: true)
+pub fn fsys_br_plat_wsdeque_pop_or_steal(
+    mut state: [u64],
+    cap: u32,
+    is_steal: u32,
+    mut out_slot: [u32],
+) -> i32 {
+    ps3_platform.native_plat_wsdeque_pop_or_steal(mut state, cap, is_steal, mut out_slot)
+}
+
+@c_fn("blood_fsys_plat_adaptive_backoff_plan_fast", signal_safe: true)
+pub fn fsys_br_plat_adaptive_backoff_plan(
+    spin_iter: u32,
+    contended_waiters: u32,
+    latency_sensitive: u32,
+    mut out_plan: [u32],
+) -> i32 {
+    ps3_platform.native_plat_adaptive_backoff_plan(
+        spin_iter,
+        contended_waiters,
+        latency_sensitive,
+        mut out_plan,
+    )
+}
+
+@c_fn("blood_fsys_plat_affinity_distribute_fast", signal_safe: true)
+pub fn fsys_br_plat_affinity_distribute(
+    avail_mask: u64,
+    worker_count: u32,
+    reserve_lowest_core: u32,
+    mut out_cores: [u32],
+) -> i32 {
+    ps3_platform.native_plat_affinity_distribute(
+        avail_mask,
+        worker_count,
+        reserve_lowest_core,
+        mut out_cores,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_font: ASCII word-wrap and glyph-quad batch layout
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_fsys_font_wrap_ascii_lines_fast", signal_safe: true)
+pub fn fsys_br_font_wrap_ascii_lines(
+    text: [u8],
+    len: u32,
+    ascii_adv_px: [u16],
+    max_width_px: u32,
+    mut out_lines3: [u32],
+    max_lines: u32,
+) -> i32 {
+    ps3_hle_font.native_font_wrap_ascii_lines(
+        text,
+        len,
+        ascii_adv_px,
+        max_width_px,
+        mut out_lines3,
+        max_lines,
+    )
+}
+
+@c_fn("blood_fsys_font_emit_glyph_quads_f32_fast", signal_safe: true)
+pub fn fsys_br_font_emit_glyph_quads_f32(
+    glyph_metrics9: [f32],
+    glyph_count: u32,
+    start_x: f32,
+    baseline_y: f32,
+    scale: f32,
+    mut out_quads8: [f32],
+) -> i32 {
+    ps3_hle_font.native_font_emit_glyph_quads_f32(
+        glyph_metrics9,
+        glyph_count,
+        start_x,
+        baseline_y,
+        scale,
+        mut out_quads8,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Raw C function pointer lookup for C/C++ callers (fetch once at init).
+// ----------------------------------------------------------------------------
+
+@export("blood_fs_sys_plat_fast_kernel_addr")
+pub fn blood_fs_sys_plat_fast_kernel_addr(
+    slot: u32,
+) -> u64 needs { FsSysPlatFastKernels } {
+    match slot {
+        0u32 => FsSysPlatFastKernels.path_hash64_ci_fast().raw(),
+        1u32 => FsSysPlatFastKernels.lru4_lookup_fast().raw(),
+        2u32 => FsSysPlatFastKernels.lru4_insert_fast().raw(),
+        3u32 => FsSysPlatFastKernels.coalesce_read_spans_fast().raw(),
+        4u32 => FsSysPlatFastKernels.glob_match_ci_fast().raw(),
+        5u32 => FsSysPlatFastKernels.bsearch_u64_sorted_fast().raw(),
+        6u32 => FsSysPlatFastKernels.plan_aligned_io_fast().raw(),
+        7u32 => FsSysPlatFastKernels.lv2_sem_step_fast().raw(),
+        8u32 => FsSysPlatFastKernels.lv2_rwlock_step_fast().raw(),
+        9u32 => FsSysPlatFastKernels.lv2_evflag_eval64_fast().raw(),
+        10u32 => FsSysPlatFastKernels.plat_wsdeque_push_step_fast().raw(),
+        11u32 => FsSysPlatFastKernels.plat_wsdeque_pop_or_steal_fast().raw(),
+        12u32 => FsSysPlatFastKernels.plat_adaptive_backoff_plan_fast().raw(),
+        13u32 => FsSysPlatFastKernels.plat_affinity_distribute_fast().raw(),
+        14u32 => FsSysPlatFastKernels.font_wrap_ascii_lines_fast().raw(),
+        15u32 => FsSysPlatFastKernels.font_emit_glyph_quads_f32_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_fs_sys_plat_fast_kernel_count")
+pub fn blood_fs_sys_plat_fast_kernel_count() -> u32 {
+    16u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "fs_sys_plat_bridge kernel count and addr table" {
+    assert blood_fs_sys_plat_fast_kernel_count() == 16u32
+    let addrs: [u64; 16] = [0u64; 16]
+    provide { FsSysPlatFastKernels } {
+        let s: u32 = 0u32
+        while s < 16u32 {
+            let a = blood_fs_sys_plat_fast_kernel_addr(s)
+            assert a != 0u64
+            let p: u32 = 0u32
+            while p < s {
+                assert addrs[p.to_u64()] != a
+                p += 1u32
+            }
+            addrs[s.to_u64()] = a
+            s += 1u32
+        }
+        assert blood_fs_sys_plat_fast_kernel_addr(16u32) == 0u64
+        assert blood_fs_sys_plat_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "fs_sys_plat_bridge smoke glob and sem" {
+    let pat: [u8; 5] = [42u8, 46u8, 66u8, 76u8, 68u8]
+    let text: [u8; 7] = [102u8, 111u8, 111u8, 46u8, 98u8, 108u8, 100u8]
+    assert fsys_br_glob_match_ci(pat, 5u32, text, 7u32) == 1i32
+    assert fsys_br_glob_match_ci(pat, 5u32, text, 6u32) == 0i32
+    assert fsys_br_glob_match_ci(pat, 6u32, text, 7u32) == -1i32
+
+    let state: [i32; 2] = [2i32, 4i32]
+    assert fsys_br_lv2_sem_step(mut state, 0u32, 0i32) == 0i32
+    assert state[0] == 1i32
+    assert fsys_br_lv2_sem_step(mut state, 1u32, 2i32) == 0i32
+    assert state[0] == 3i32
+    assert fsys_br_lv2_sem_step(mut state, 1u32, 5i32) == -4i32
+    assert state[0] == 3i32
+    assert fsys_br_lv2_sem_step(mut state, 2u32, 1i32) == -1i32
+    assert state[0] == 3i32
+}

@@ -1,0 +1,949 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Unit, edge-case, OOB and zero-allocation tests for biquad_reverb_fast.blood.
+// Every test name contains "biquad_reverb" so
+//   blood test ps3_hle_audio -k biquad_reverb
+// runs the complete suite.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn aud_bq_t_abs(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 - x } else { x }
+}
+
+@inline
+@overflow(wrap)
+priv fn aud_bq_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    aud_bq_t_abs(a - b) <= eps
+}
+
+// RBJ lowpass, 4.8 kHz cutoff at 48 kHz, Q = 0.7071:
+// DC gain = 1, Nyquist gain = 0.
+@inline
+@overflow(wrap)
+priv fn aud_bq_t_lowpass5() -> [f32; 5] {
+    [
+        0.06745527f32,
+        0.13491055f32,
+        0.06745527f32,
+        -1.14298050f32,
+        0.41280160f32,
+    ]
+}
+
+// Zero-allocation budget wrappers (the public kernels also carry @budget).
+@budget(max_heap_allocs: 0)
+priv fn aud_bq_t_z_mono(
+    mut buf: [f32],
+    count: u32,
+    coeffs5: [f32],
+    mut z_state2: [f32],
+) -> i32 {
+    native_audio_biquad_process_mono(mut buf, count, coeffs5, mut z_state2)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aud_bq_t_z_stereo(
+    mut buf: [f32],
+    frames: u32,
+    coeffs5: [f32],
+    mut z_state4: [f32],
+) -> i32 {
+    native_audio_biquad_process_stereo(mut buf, frames, coeffs5, mut z_state4)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aud_bq_t_z_pan(
+    listener_pos3: [f32],
+    listener_right3: [f32],
+    src_pos3: [f32],
+    min_dist: f32,
+    max_dist: f32,
+    mut out_lr: [f32],
+) -> i32 {
+    native_audio_spatial_pan_gains(
+        listener_pos3,
+        listener_right3,
+        src_pos3,
+        min_dist,
+        max_dist,
+        mut out_lr,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aud_bq_t_z_dc(
+    mut buf: [f32],
+    count: u32,
+    mut state2: [f32],
+    r_coeff: f32,
+) -> i32 {
+    native_audio_dc_block_f32(mut buf, count, mut state2, r_coeff)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aud_bq_t_z_all(
+    mut mono_buf: [f32],
+    mut mono_z: [f32],
+    mut stereo_buf: [f32],
+    mut stereo_z: [f32],
+    mut pan_out: [f32],
+    mut dc_buf: [f32],
+    mut dc_state: [f32],
+) -> (i32, i32, i32, i32) {
+    let unity: [f32; 5] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let listener: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let right: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let src: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let a = native_audio_biquad_process_mono(mut mono_buf, 4u32, unity, mut mono_z)
+    let b = native_audio_biquad_process_stereo(mut stereo_buf, 2u32, unity, mut stereo_z)
+    let c = native_audio_spatial_pan_gains(listener, right, src, 1.0f32, 10.0f32, mut pan_out)
+    let d = native_audio_dc_block_f32(mut dc_buf, 4u32, mut dc_state, 0.5f32)
+    (a, b, c, d)
+}
+
+// ============================================================================
+// Biquad mono: unity passthrough, lowpass response and reference match
+// ============================================================================
+
+test "biquad_reverb_fast biquad mono unity passthrough and zero state" {
+    let unity: [f32; 5] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let input: [f32; 18] = [
+        0.0f32, 0.25f32, -0.25f32, 0.5f32, -0.5f32, 1.0f32,
+        -1.0f32, 0.125f32, -0.125f32, 0.75f32, -0.75f32, 0.33f32,
+        -0.33f32, 0.01f32, -0.01f32, 0.9f32, -0.9f32, 0.0f32,
+    ]
+    let buf: [f32; 20] = [7.0f32; 20]
+    for i in 0u64..18u64 {
+        buf[i] = input[i]
+    }
+    let z: [f32; 4] = [0.0f32, 0.0f32, 5.0f32, -5.0f32]
+    let rc = aud_bq_t_z_mono(mut buf, 18u32, unity, mut z)
+    assert rc == 18i32
+    for i in 0u64..18u64 {
+        assert buf[i] == input[i]
+    }
+    assert buf[18u64] == 7.0f32 && buf[19u64] == 7.0f32
+    assert z[0u64] == 0.0f32 && z[1u64] == 0.0f32
+    assert z[2u64] == 5.0f32 && z[3u64] == -5.0f32
+}
+
+test "biquad_reverb_fast biquad mono lowpass passes DC and attenuates Nyquist" {
+    let lp = aud_bq_t_lowpass5()
+    let dc: [f32; 256] = [1.0f32; 256]
+    let z_dc: [f32; 2] = [0.0f32, 0.0f32]
+    assert aud_bq_t_z_mono(mut dc, 256u32, lp, mut z_dc) == 256i32
+    assert aud_bq_t_approx(dc[0u64], lp[0u64], 0.000001f32)
+    assert dc[0u64] > 0.0f32 && dc[0u64] < 1.0f32
+    assert aud_bq_t_approx(dc[255u64], 1.0f32, 0.0001f32)
+    for i in 0u64..256u64 {
+        assert std.f32.is_finite(dc[i])
+        assert dc[i] >= 0.0f32 && dc[i] <= 1.05f32
+    }
+
+    // Alternating +/-1 sits at Nyquist and is strongly attenuated by lowpass.
+    let nyq: [f32; 128] = [0.0f32; 128]
+    for i in 0u64..128u64 {
+        if i % 2u64 == 0u64 {
+            nyq[i] = 1.0f32
+        } else {
+            nyq[i] = -1.0f32
+        }
+    }
+    let z_nyq: [f32; 2] = [0.0f32, 0.0f32]
+    assert aud_bq_t_z_mono(mut nyq, 128u32, lp, mut z_nyq) == 128i32
+    let peak: f32 = 0.0f32
+    for i in 64u64..128u64 {
+        let a = aud_bq_t_abs(nyq[i])
+        if a > peak {
+            peak = a
+        }
+        assert a < 0.0001f32
+    }
+    assert peak < 0.0001f32
+    assert std.f32.is_finite(z_nyq[0u64]) && std.f32.is_finite(z_nyq[1u64])
+    assert aud_bq_t_abs(z_nyq[0u64]) < 1.0f32
+    assert aud_bq_t_abs(z_nyq[1u64]) < 1.0f32
+}
+
+test "biquad_reverb_fast biquad mono matches DF2T reference across counts" {
+    let lp = aud_bq_t_lowpass5()
+    let counts: [u32; 9] = [1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 8u32, 9u32, 33u32]
+    for ci in 0u64..9u64 {
+        let count = counts[ci]
+        let n = count.to_u64()
+        let input: [f32; 36] = [0.0f32; 36]
+        for i in 0u64..36u64 {
+            input[i] = ((i * 37u64 + 11u64) % 101u64).to_f32() / 50.5f32 - 1.0f32
+        }
+        let buf: [f32; 40] = [9.0f32; 40]
+        for i in 0u64..36u64 {
+            buf[i] = input[i]
+        }
+        let z: [f32; 2] = [0.0f32, 0.0f32]
+        let rc = aud_bq_t_z_mono(mut buf, count, lp, mut z)
+        assert rc == count.to_i32()
+
+        let rz0: f32 = 0.0f32
+        let rz1: f32 = 0.0f32
+        for i in 0u64..n {
+            let x = input[i]
+            let ry = lp[0u64] * x + rz0
+            let rnz0 = lp[1u64] * x - lp[3u64] * ry + rz1
+            let rnz1 = lp[2u64] * x - lp[4u64] * ry
+            assert aud_bq_t_approx(buf[i], ry, 0.00001f32)
+            rz0 = rnz0
+            rz1 = rnz1
+        }
+        assert aud_bq_t_approx(z[0u64], rz0, 0.00001f32)
+        assert aud_bq_t_approx(z[1u64], rz1, 0.00001f32)
+        if n < 40u64 {
+            assert buf[n] == input[n]
+        }
+        if n + 1u64 < 40u64 {
+            assert buf[n + 1u64] == input[n + 1u64]
+        }
+    }
+}
+
+test "biquad_reverb_fast biquad mono streaming split matches single call" {
+    let lp = aud_bq_t_lowpass5()
+    let input: [f32; 32] = [0.0f32; 32]
+    for i in 0u64..32u64 {
+        input[i] = std.f32.sin(i.to_f32() * 0.37f32) * 0.75f32
+    }
+    let whole: [f32; 32] = [0.0f32; 32]
+    for i in 0u64..32u64 {
+        whole[i] = input[i]
+    }
+    let z_whole: [f32; 2] = [0.0f32, 0.0f32]
+    assert aud_bq_t_z_mono(mut whole, 32u32, lp, mut z_whole) == 32i32
+
+    let part_a: [f32; 13] = [0.0f32; 13]
+    let part_b: [f32; 19] = [0.0f32; 19]
+    for i in 0u64..13u64 {
+        part_a[i] = input[i]
+    }
+    for i in 0u64..19u64 {
+        part_b[i] = input[13u64 + i]
+    }
+    let z_split: [f32; 2] = [0.0f32, 0.0f32]
+    assert aud_bq_t_z_mono(mut part_a, 13u32, lp, mut z_split) == 13i32
+    assert aud_bq_t_z_mono(mut part_b, 19u32, lp, mut z_split) == 19i32
+    for i in 0u64..13u64 {
+        assert part_a[i] == whole[i]
+    }
+    for i in 0u64..19u64 {
+        assert part_b[i] == whole[13u64 + i]
+    }
+    assert z_split[0u64] == z_whole[0u64]
+    assert z_split[1u64] == z_whole[1u64]
+}
+
+// ============================================================================
+// Biquad stereo: channel independence, layout, reference and streaming
+// ============================================================================
+
+test "biquad_reverb_fast biquad stereo channels stay independent and match mono" {
+    let lp = aud_bq_t_lowpass5()
+    let frames: [u32; 5] = [1u32, 2u32, 3u32, 7u32, 16u32]
+    for fi in 0u64..5u64 {
+        let fcount = frames[fi]
+        let nf = fcount.to_u64()
+        let left: [f32; 16] = [0.0f32; 16]
+        let right: [f32; 16] = [0.0f32; 16]
+        for i in 0u64..16u64 {
+            left[i] = std.f32.sin(i.to_f32() * 0.41f32) * 0.8f32
+            right[i] = std.f32.cos(i.to_f32() * 0.23f32) * 0.5f32
+        }
+        let stereo: [f32; 32] = [0.0f32; 32]
+        for f in 0u64..16u64 {
+            stereo[f * 2u64] = left[f]
+            stereo[f * 2u64 + 1u64] = right[f]
+        }
+        let z4: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 3.0f32, -3.0f32]
+        let rc = aud_bq_t_z_stereo(mut stereo, fcount, lp, mut z4)
+        assert rc == fcount.to_i32()
+
+        let mono_l: [f32; 16] = [0.0f32; 16]
+        let mono_r: [f32; 16] = [0.0f32; 16]
+        for i in 0u64..16u64 {
+            mono_l[i] = left[i]
+            mono_r[i] = right[i]
+        }
+        let zl: [f32; 2] = [0.0f32, 0.0f32]
+        let zr: [f32; 2] = [0.0f32, 0.0f32]
+        assert aud_bq_t_z_mono(mut mono_l, fcount, lp, mut zl) == fcount.to_i32()
+        assert aud_bq_t_z_mono(mut mono_r, fcount, lp, mut zr) == fcount.to_i32()
+        for f in 0u64..nf {
+            assert aud_bq_t_approx(stereo[f * 2u64], mono_l[f], 0.000001f32)
+            assert aud_bq_t_approx(stereo[f * 2u64 + 1u64], mono_r[f], 0.000001f32)
+        }
+        if nf < 16u64 {
+            assert stereo[nf * 2u64] == left[nf]
+            assert stereo[nf * 2u64 + 1u64] == right[nf]
+        }
+        // z_state4 layout: [zL0, zL1, zR0, zR1].
+        assert aud_bq_t_approx(z4[0u64], zl[0u64], 0.000001f32)
+        assert aud_bq_t_approx(z4[1u64], zl[1u64], 0.000001f32)
+        assert aud_bq_t_approx(z4[2u64], zr[0u64], 0.000001f32)
+        assert aud_bq_t_approx(z4[3u64], zr[1u64], 0.000001f32)
+        assert z4[4u64] == 3.0f32 && z4[5u64] == -3.0f32
+    }
+}
+
+test "biquad_reverb_fast biquad stereo one channel does not leak into the other" {
+    let lp = aud_bq_t_lowpass5()
+    let stereo: [f32; 16] = [0.0f32; 16]
+    for f in 0u64..8u64 {
+        stereo[f * 2u64] = if f == 0u64 { 1.0f32 } else { 0.0f32 }
+        stereo[f * 2u64 + 1u64] = 0.0f32
+    }
+    let z4: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert aud_bq_t_z_stereo(mut stereo, 8u32, lp, mut z4) == 8i32
+    for f in 0u64..8u64 {
+        assert stereo[f * 2u64 + 1u64] == 0.0f32
+        assert aud_bq_t_abs(stereo[f * 2u64]) >= 0.0f32
+    }
+    assert stereo[0u64] == lp[0u64]
+    assert z4[2u64] == 0.0f32 && z4[3u64] == 0.0f32
+
+    // Same impulse in the right channel only.
+    let stereo_r: [f32; 16] = [0.0f32; 16]
+    for f in 0u64..8u64 {
+        stereo_r[f * 2u64] = 0.0f32
+        stereo_r[f * 2u64 + 1u64] = if f == 0u64 { 1.0f32 } else { 0.0f32 }
+    }
+    let z4r: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert aud_bq_t_z_stereo(mut stereo_r, 8u32, lp, mut z4r) == 8i32
+    for f in 0u64..8u64 {
+        assert stereo_r[f * 2u64] == 0.0f32
+    }
+    assert stereo_r[1u64] == lp[0u64]
+    assert z4r[0u64] == 0.0f32 && z4r[1u64] == 0.0f32
+}
+
+test "biquad_reverb_fast biquad stereo streaming split matches single call" {
+    let lp = aud_bq_t_lowpass5()
+    let whole: [f32; 24] = [0.0f32; 24]
+    for f in 0u64..12u64 {
+        whole[f * 2u64] = std.f32.sin(f.to_f32() * 0.5f32) * 0.6f32
+        whole[f * 2u64 + 1u64] = std.f32.cos(f.to_f32() * 0.31f32) * 0.4f32
+    }
+    let z_whole: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert aud_bq_t_z_stereo(mut whole, 12u32, lp, mut z_whole) == 12i32
+
+    let a: [f32; 10] = [0.0f32; 10]
+    let b: [f32; 14] = [0.0f32; 14]
+    for f in 0u64..5u64 {
+        a[f * 2u64] = std.f32.sin(f.to_f32() * 0.5f32) * 0.6f32
+        a[f * 2u64 + 1u64] = std.f32.cos(f.to_f32() * 0.31f32) * 0.4f32
+    }
+    for f in 0u64..7u64 {
+        let g = 5u64 + f
+        b[f * 2u64] = std.f32.sin(g.to_f32() * 0.5f32) * 0.6f32
+        b[f * 2u64 + 1u64] = std.f32.cos(g.to_f32() * 0.31f32) * 0.4f32
+    }
+    let z_split: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert aud_bq_t_z_stereo(mut a, 5u32, lp, mut z_split) == 5i32
+    assert aud_bq_t_z_stereo(mut b, 7u32, lp, mut z_split) == 7i32
+    for f in 0u64..5u64 {
+        assert a[f * 2u64] == whole[f * 2u64]
+        assert a[f * 2u64 + 1u64] == whole[f * 2u64 + 1u64]
+    }
+    for f in 0u64..7u64 {
+        let o = (5u64 + f) * 2u64
+        assert b[f * 2u64] == whole[o]
+        assert b[f * 2u64 + 1u64] == whole[o + 1u64]
+    }
+    for k in 0u64..4u64 {
+        assert z_split[k] == z_whole[k]
+    }
+}
+
+// ============================================================================
+// Biquad denormal flushing, NaN/Inf safety and OOB rejection
+// ============================================================================
+
+test "biquad_reverb_fast biquad mono and stereo flush denormals and sanitize NaN Inf" {
+    // Decaying state: y = z0, z0' = 0.5*y. Flushes to exact zero once < 1e-20.
+    let decay: [f32; 5] = [0.0f32, 0.0f32, 0.0f32, -0.5f32, 0.0f32]
+    let zero_buf: [f32; 100] = [0.0f32; 100]
+    let z_decay: [f32; 2] = [1.0f32, 0.0f32]
+    assert aud_bq_t_z_mono(mut zero_buf, 100u32, decay, mut z_decay) == 100i32
+    assert zero_buf[0u64] == 1.0f32
+    assert aud_bq_t_approx(zero_buf[1u64], 0.5f32, 0.000001f32)
+    assert z_decay[0u64] == 0.0f32 && z_decay[1u64] == 0.0f32
+    assert zero_buf[99u64] == 0.0f32
+    for i in 0u64..100u64 {
+        assert std.f32.is_finite(zero_buf[i])
+    }
+
+    // Tiny denormal-risk inputs and NaN/Inf inputs are flushed to zero.
+    let unity: [f32; 5] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let tiny: [f32; 4] = [
+        1.0e-30f32,
+        std.f32.from_bits(1u32),
+        -1.0e-25f32,
+        1.0e-21f32,
+    ]
+    let z_tiny: [f32; 2] = [0.0f32, 0.0f32]
+    assert aud_bq_t_z_mono(mut tiny, 4u32, unity, mut z_tiny) == 4i32
+    for i in 0u64..4u64 {
+        assert tiny[i] == 0.0f32
+    }
+    assert z_tiny[0u64] == 0.0f32 && z_tiny[1u64] == 0.0f32
+
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let ninf = std.f32.from_bits(0xFF800000u32)
+    let lp = aud_bq_t_lowpass5()
+    let bad: [f32; 8] = [
+        std.f32.NAN,
+        inf,
+        ninf,
+        0.5f32,
+        std.f32.NAN,
+        -0.5f32,
+        inf,
+        0.25f32,
+    ]
+    let z_bad: [f32; 2] = [std.f32.NAN, inf]
+    assert aud_bq_t_z_mono(mut bad, 8u32, lp, mut z_bad) == 8i32
+    for i in 0u64..8u64 {
+        assert std.f32.is_finite(bad[i])
+    }
+    assert std.f32.is_finite(z_bad[0u64]) && std.f32.is_finite(z_bad[1u64])
+
+    // Non-finite coefficients sanitize to zero, yielding finite output.
+    let bad_coeffs: [f32; 5] = [std.f32.NAN, inf, ninf, std.f32.NAN, inf]
+    let buf_nc: [f32; 4] = [0.5f32, -0.5f32, 1.0f32, -1.0f32]
+    let z_nc: [f32; 2] = [0.0f32, 0.0f32]
+    assert aud_bq_t_z_mono(mut buf_nc, 4u32, bad_coeffs, mut z_nc) == 4i32
+    for i in 0u64..4u64 {
+        assert buf_nc[i] == 0.0f32
+    }
+    assert z_nc[0u64] == 0.0f32 && z_nc[1u64] == 0.0f32
+
+    // Stereo decay flush on both channels.
+    let stereo_decay: [f32; 200] = [0.0f32; 200]
+    let z4_decay: [f32; 4] = [1.0f32, 0.0f32, -1.0f32, 0.0f32]
+    assert aud_bq_t_z_stereo(mut stereo_decay, 100u32, decay, mut z4_decay) == 100i32
+    for k in 0u64..4u64 {
+        assert z4_decay[k] == 0.0f32
+    }
+    for i in 0u64..200u64 {
+        assert std.f32.is_finite(stereo_decay[i])
+    }
+    assert stereo_decay[0u64] == 1.0f32
+    assert stereo_decay[1u64] == -1.0f32
+    assert stereo_decay[198u64] == 0.0f32 && stereo_decay[199u64] == 0.0f32
+
+    // Stereo NaN/Inf samples and states sanitize to finite values.
+    let stereo_bad: [f32; 10] = [
+        std.f32.NAN, inf, ninf, std.f32.NAN, 0.5f32, -0.5f32,
+        inf, -1.0f32, 0.25f32, std.f32.NAN,
+    ]
+    let z4_bad: [f32; 4] = [std.f32.NAN, inf, ninf, std.f32.NAN]
+    assert aud_bq_t_z_stereo(mut stereo_bad, 5u32, lp, mut z4_bad) == 5i32
+    for i in 0u64..10u64 {
+        assert std.f32.is_finite(stereo_bad[i])
+    }
+    for k in 0u64..4u64 {
+        assert std.f32.is_finite(z4_bad[k])
+    }
+}
+
+test "biquad_reverb_fast biquad kernels reject OOB without writing" {
+    let unity: [f32; 5] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let coeffs4: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let buf: [f32; 4] = [0.25f32, -0.25f32, 0.5f32, -0.5f32]
+    let z2: [f32; 2] = [0.0f32, 0.0f32]
+    let z1: [f32; 1] = [0.0f32]
+
+    assert aud_bq_t_z_mono(mut buf, 4u32, coeffs4, mut z2) == -1i32
+    assert buf[0u64] == 0.25f32 && buf[3u64] == -0.5f32
+    assert z2[0u64] == 0.0f32 && z2[1u64] == 0.0f32
+
+    assert aud_bq_t_z_mono(mut buf, 4u32, unity, mut z1) == -1i32
+    assert buf[0u64] == 0.25f32 && buf[3u64] == -0.5f32
+
+    assert aud_bq_t_z_mono(mut buf, 5u32, unity, mut z2) == -1i32
+    assert buf[0u64] == 0.25f32 && buf[3u64] == -0.5f32
+
+    assert aud_bq_t_z_mono(mut buf, 0x80000000u32, unity, mut z2) == -1i32
+    assert buf[0u64] == 0.25f32 && buf[3u64] == -0.5f32
+
+    // Zero count succeeds without touching buffer or state.
+    assert aud_bq_t_z_mono(mut buf, 0u32, unity, mut z2) == 0i32
+    assert buf[0u64] == 0.25f32 && buf[3u64] == -0.5f32
+    assert z2[0u64] == 0.0f32 && z2[1u64] == 0.0f32
+
+    // Stereo validation: frames need frames * 2 floats, state needs 4.
+    let sbuf: [f32; 5] = [0.1f32, -0.1f32, 0.2f32, -0.2f32, 7.0f32]
+    let z4: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let z3: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+
+    assert aud_bq_t_z_stereo(mut sbuf, 2u32, coeffs4, mut z4) == -1i32
+    assert sbuf[0u64] == 0.1f32 && sbuf[4u64] == 7.0f32
+
+    assert aud_bq_t_z_stereo(mut sbuf, 2u32, unity, mut z3) == -1i32
+    assert sbuf[0u64] == 0.1f32 && sbuf[4u64] == 7.0f32
+
+    assert aud_bq_t_z_stereo(mut sbuf, 3u32, unity, mut z4) == -1i32
+    assert sbuf[0u64] == 0.1f32 && sbuf[4u64] == 7.0f32
+
+    assert aud_bq_t_z_stereo(mut sbuf, 0x80000000u32, unity, mut z4) == -1i32
+    assert sbuf[0u64] == 0.1f32 && sbuf[4u64] == 7.0f32
+
+    // Zero frames succeeds without touching buffer or state.
+    assert aud_bq_t_z_stereo(mut sbuf, 0u32, unity, mut z4) == 0i32
+    assert sbuf[0u64] == 0.1f32 && sbuf[4u64] == 7.0f32
+    assert z4[0u64] == 0.0f32 && z4[3u64] == 0.0f32
+
+    // Valid stereo call writes 2 frames and leaves the extra float untouched.
+    assert aud_bq_t_z_stereo(mut sbuf, 2u32, unity, mut z4) == 2i32
+    assert sbuf[0u64] == 0.1f32 && sbuf[1u64] == -0.1f32
+    assert sbuf[2u64] == 0.2f32 && sbuf[3u64] == -0.2f32
+    assert sbuf[4u64] == 7.0f32
+}
+
+// ============================================================================
+// Spatial panning: equal-power left/center/right, orientation and rolloff
+// ============================================================================
+
+test "biquad_reverb_fast spatial pan left center right and equal power" {
+    let listener: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let right: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let out: [f32; 3] = [9.0f32, 9.0f32, 9.0f32]
+    let src_left: [f32; 3] = [-1.0f32, 0.0f32, 0.0f32]
+    let src_right: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let src_center: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let src_front: [f32; 3] = [0.0f32, 0.0f32, -1.0f32]
+
+    // Full left: left gain 1, right gain 0.
+    assert aud_bq_t_z_pan(listener, right, src_left, 1.0f32, 10.0f32, mut out) == 0i32
+    assert aud_bq_t_approx(out[0u64], 1.0f32, 0.00001f32)
+    assert aud_bq_t_approx(out[1u64], 0.0f32, 0.00001f32)
+    assert out[2u64] == 9.0f32
+
+    // Full right: left gain 0, right gain 1.
+    assert aud_bq_t_z_pan(listener, right, src_right, 1.0f32, 10.0f32, mut out) == 0i32
+    assert aud_bq_t_approx(out[0u64], 0.0f32, 0.00001f32)
+    assert aud_bq_t_approx(out[1u64], 1.0f32, 0.00001f32)
+
+    // Center (on the perpendicular axis): both gains sqrt(1/2), power = 1.
+    let half_sqrt = std.f32.sqrt(0.5f32)
+    assert aud_bq_t_z_pan(listener, right, src_center, 1.0f32, 10.0f32, mut out) == 0i32
+    assert aud_bq_t_approx(out[0u64], half_sqrt, 0.00001f32)
+    assert aud_bq_t_approx(out[1u64], half_sqrt, 0.00001f32)
+    assert aud_bq_t_approx(out[0u64] * out[0u64] + out[1u64] * out[1u64], 1.0f32, 0.00001f32)
+
+    // Front is also centered when right is +X.
+    assert aud_bq_t_z_pan(listener, right, src_front, 1.0f32, 10.0f32, mut out) == 0i32
+    assert aud_bq_t_approx(out[0u64], half_sqrt, 0.00001f32)
+    assert aud_bq_t_approx(out[1u64], half_sqrt, 0.00001f32)
+
+    // Non-unit right vector is normalized: (0, 0, -5) points right along -Z.
+    let right_z: [f32; 3] = [0.0f32, 0.0f32, -5.0f32]
+    let src_z: [f32; 3] = [0.0f32, 0.0f32, -2.0f32]
+    assert aud_bq_t_z_pan(listener, right_z, src_z, 1.0f32, 10.0f32, mut out) == 0i32
+    assert aud_bq_t_approx(out[0u64], 0.0f32, 0.00001f32)
+    assert aud_bq_t_approx(out[1u64], 0.5f32, 0.00001f32)
+
+    // Zero right vector falls back to center panning.
+    let right_zero: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    assert aud_bq_t_z_pan(listener, right_zero, src_center, 1.0f32, 10.0f32, mut out) == 0i32
+    assert aud_bq_t_approx(out[0u64], half_sqrt, 0.00001f32)
+    assert aud_bq_t_approx(out[1u64], half_sqrt, 0.00001f32)
+
+    // Non-origin listener: source 3 units to the left, attenuation 1/3.
+    let listener2: [f32; 3] = [10.0f32, 0.0f32, 0.0f32]
+    let src2: [f32; 3] = [7.0f32, 0.0f32, 0.0f32]
+    assert aud_bq_t_z_pan(listener2, right, src2, 1.0f32, 10.0f32, mut out) == 0i32
+    assert aud_bq_t_approx(out[0u64], 1.0f32 / 3.0f32, 0.00001f32)
+    assert aud_bq_t_approx(out[1u64], 0.0f32, 0.00001f32)
+}
+
+test "biquad_reverb_fast spatial distance rolloff min max and equal-power grid" {
+    let listener: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let right: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let out: [f32; 2] = [0.0f32, 0.0f32]
+
+    // Inside min_dist: unity gain, pan still tracks direction.
+    let src_zero: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    assert aud_bq_t_z_pan(listener, right, src_zero, 2.0f32, 8.0f32, mut out) == 0i32
+    let half_sqrt = std.f32.sqrt(0.5f32)
+    assert aud_bq_t_approx(out[0u64], half_sqrt, 0.00001f32)
+    assert aud_bq_t_approx(out[1u64], half_sqrt, 0.00001f32)
+
+    let src_one: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    assert aud_bq_t_z_pan(listener, right, src_one, 2.0f32, 8.0f32, mut out) == 0i32
+    assert aud_bq_t_approx(out[0u64], 0.0f32, 0.00001f32)
+    assert aud_bq_t_approx(out[1u64], 1.0f32, 0.00001f32)
+
+    // At 2x min_dist: attenuation = min / dist = 0.5.
+    let src_four: [f32; 3] = [4.0f32, 0.0f32, 0.0f32]
+    assert aud_bq_t_z_pan(listener, right, src_four, 2.0f32, 8.0f32, mut out) == 0i32
+    assert aud_bq_t_approx(out[0u64], 0.0f32, 0.00001f32)
+    assert aud_bq_t_approx(out[1u64], 0.5f32, 0.00001f32)
+
+    // At max_dist: attenuation floor = min / max = 0.25.
+    let src_eight: [f32; 3] = [8.0f32, 0.0f32, 0.0f32]
+    assert aud_bq_t_z_pan(listener, right, src_eight, 2.0f32, 8.0f32, mut out) == 0i32
+    assert aud_bq_t_approx(out[0u64], 0.0f32, 0.00001f32)
+    assert aud_bq_t_approx(out[1u64], 0.25f32, 0.00001f32)
+
+    // Beyond max_dist: distance clamps, gain stays at the floor.
+    let src_far: [f32; 3] = [100.0f32, 0.0f32, 0.0f32]
+    assert aud_bq_t_z_pan(listener, right, src_far, 2.0f32, 8.0f32, mut out) == 0i32
+    assert aud_bq_t_approx(out[0u64], 0.0f32, 0.00001f32)
+    assert aud_bq_t_approx(out[1u64], 0.25f32, 0.00001f32)
+
+    // Monotonic rolloff and constant power across a grid of directions/distances.
+    let prev: f32 = 2.0f32
+    for d in 1u64..21u64 {
+        let src: [f32; 3] = [d.to_f32(), 0.0f32, 0.0f32]
+        assert aud_bq_t_z_pan(listener, right, src, 2.0f32, 8.0f32, mut out) == 0i32
+        let g = out[1u64]
+        assert g <= prev + 0.000001f32
+        assert g >= 0.249999f32 && g <= 1.000001f32
+        assert aud_bq_t_approx(out[0u64], 0.0f32, 0.00001f32)
+        prev = g
+    }
+    let grid_dist: [f32; 5] = [0.5f32, 1.0f32, 2.0f32, 5.0f32, 12.0f32]
+    let grid_side: [f32; 5] = [-2.0f32, -1.0f32, 0.0f32, 1.0f32, 2.0f32]
+    for di in 0u64..5u64 {
+        for si in 0u64..5u64 {
+            let sx = grid_side[si]
+            let sy = grid_dist[di]
+            let sz: f32 = 0.5f32
+            let src: [f32; 3] = [sx, sy, sz]
+            assert aud_bq_t_z_pan(listener, right, src, 1.0f32, 6.0f32, mut out) == 0i32
+            let gl = out[0u64]
+            let gr = out[1u64]
+            assert std.f32.is_finite(gl) && std.f32.is_finite(gr)
+            assert gl >= 0.0f32 && gl <= 1.0f32
+            assert gr >= 0.0f32 && gr <= 1.0f32
+            let power = gl * gl + gr * gr
+            let d = std.f32.sqrt(sx * sx + sy * sy + sz * sz)
+            let expected_atten = if d < 1.0f32 {
+                1.0f32
+            } else if d > 6.0f32 {
+                1.0f32 / 6.0f32
+            } else {
+                1.0f32 / d
+            }
+            let expected_power = expected_atten * expected_atten
+            assert aud_bq_t_approx(power, expected_power, 0.00001f32)
+        }
+    }
+
+    // Non-positive min_dist disables rolloff; inverted/NaN max_dist floors at min.
+    let src_five: [f32; 3] = [5.0f32, 0.0f32, 0.0f32]
+    assert aud_bq_t_z_pan(listener, right, src_five, 0.0f32, 10.0f32, mut out) == 0i32
+    assert aud_bq_t_approx(out[0u64], 0.0f32, 0.00001f32)
+    assert aud_bq_t_approx(out[1u64], 1.0f32, 0.00001f32)
+
+    assert aud_bq_t_z_pan(listener, right, src_five, 3.0f32, 1.0f32, mut out) == 0i32
+    assert aud_bq_t_approx(out[0u64], 0.0f32, 0.00001f32)
+    assert aud_bq_t_approx(out[1u64], 1.0f32, 0.00001f32)
+
+    assert aud_bq_t_z_pan(listener, right, src_five, 3.0f32, std.f32.NAN, mut out) == 0i32
+    assert aud_bq_t_approx(out[1u64], 1.0f32, 0.00001f32)
+}
+
+test "biquad_reverb_fast spatial rejects OOB and sanitizes NaN Inf" {
+    let listener: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let right: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let src: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let l2: [f32; 2] = [0.0f32, 0.0f32]
+    let r2: [f32; 2] = [1.0f32, 0.0f32]
+    let s2: [f32; 2] = [1.0f32, 0.0f32]
+    let out2: [f32; 2] = [9.0f32, -9.0f32]
+    let out1: [f32; 1] = [9.0f32]
+    let out0: [f32; 0] = []
+
+    assert aud_bq_t_z_pan(l2, right, src, 1.0f32, 10.0f32, mut out2) == -1i32
+    assert out2[0u64] == 9.0f32 && out2[1u64] == -9.0f32
+    assert aud_bq_t_z_pan(listener, r2, src, 1.0f32, 10.0f32, mut out2) == -1i32
+    assert out2[0u64] == 9.0f32 && out2[1u64] == -9.0f32
+    assert aud_bq_t_z_pan(listener, right, s2, 1.0f32, 10.0f32, mut out2) == -1i32
+    assert out2[0u64] == 9.0f32 && out2[1u64] == -9.0f32
+    assert aud_bq_t_z_pan(listener, right, src, 1.0f32, 10.0f32, mut out1) == -1i32
+    assert out1[0u64] == 9.0f32
+    assert aud_bq_t_z_pan(listener, right, src, 1.0f32, 10.0f32, mut out0) == -1i32
+
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let ninf = std.f32.from_bits(0xFF800000u32)
+    let nan_pos: [f32; 3] = [std.f32.NAN, inf, ninf]
+    let nan_right: [f32; 3] = [std.f32.NAN, inf, std.f32.NAN]
+    assert aud_bq_t_z_pan(listener, right, nan_pos, 1.0f32, 10.0f32, mut out2) == 0i32
+    let half_sqrt = std.f32.sqrt(0.5f32)
+    assert aud_bq_t_approx(out2[0u64], half_sqrt, 0.00001f32)
+    assert aud_bq_t_approx(out2[1u64], half_sqrt, 0.00001f32)
+
+    assert aud_bq_t_z_pan(listener, nan_right, src, std.f32.NAN, inf, mut out2) == 0i32
+    for k in 0u64..2u64 {
+        assert std.f32.is_finite(out2[k])
+        assert out2[k] >= 0.0f32 && out2[k] <= 1.0f32
+    }
+    assert aud_bq_t_approx(out2[0u64], half_sqrt, 0.00001f32)
+    assert aud_bq_t_approx(out2[1u64], half_sqrt, 0.00001f32)
+
+    // Extreme finite coordinates overflow distance to Inf; gains stay finite.
+    let huge_l: [f32; 3] = [-3.0e38f32, 0.0f32, 0.0f32]
+    let huge_s: [f32; 3] = [3.0e38f32, 0.0f32, 0.0f32]
+    assert aud_bq_t_z_pan(huge_l, right, huge_s, 1.0f32, 10.0f32, mut out2) == 0i32
+    for k in 0u64..2u64 {
+        assert std.f32.is_finite(out2[k])
+        assert out2[k] >= 0.0f32 && out2[k] <= 1.0f32
+    }
+}
+
+// ============================================================================
+// DC blocker: offset removal, reference match, streaming, clamp and OOB
+// ============================================================================
+
+test "biquad_reverb_fast dc blocker removes constant offset and matches reference" {
+    let buf: [f32; 2000] = [0.25f32; 2000]
+    let state: [f32; 2] = [0.0f32, 0.0f32]
+    assert aud_bq_t_z_dc(mut buf, 2000u32, mut state, 0.995f32) == 2000i32
+    assert buf[0u64] == 0.25f32
+    assert aud_bq_t_approx(buf[1u64], 0.25f32 * 0.995f32, 0.000001f32)
+    assert aud_bq_t_abs(buf[1999u64]) < 0.0001f32
+    assert state[0u64] == 0.25f32
+    assert aud_bq_t_approx(state[1u64], buf[1999u64], 0.000001f32)
+    for i in 0u64..2000u64 {
+        assert std.f32.is_finite(buf[i])
+        assert aud_bq_t_abs(buf[i]) <= 0.250001f32
+    }
+
+    // Exact recurrence reference over the first 32 samples.
+    let small: [f32; 32] = [0.25f32; 32]
+    let st_small: [f32; 2] = [0.0f32, 0.0f32]
+    assert aud_bq_t_z_dc(mut small, 32u32, mut st_small, 0.995f32) == 32i32
+    let rx1: f32 = 0.0f32
+    let ry1: f32 = 0.0f32
+    for i in 0u64..32u64 {
+        let x = 0.25f32
+        let ry = x - rx1 + 0.995f32 * ry1
+        assert aud_bq_t_approx(small[i], ry, 0.000001f32)
+        rx1 = x
+        ry1 = ry
+    }
+    assert st_small[0u64] == 0.25f32
+    assert aud_bq_t_approx(st_small[1u64], ry1, 0.000001f32)
+
+    // Negative offset decays symmetrically.
+    let neg: [f32; 256] = [-0.5f32; 256]
+    let st_neg: [f32; 2] = [0.0f32, 0.0f32]
+    assert aud_bq_t_z_dc(mut neg, 256u32, mut st_neg, 0.5f32) == 256i32
+    assert neg[0u64] == -0.5f32
+    assert aud_bq_t_approx(neg[1u64], -0.25f32, 0.000001f32)
+    assert aud_bq_t_abs(neg[255u64]) < 0.000001f32
+}
+
+test "biquad_reverb_fast dc blocker streaming split and coefficient clamps" {
+    let input: [f32; 16] = [
+        0.5f32, 0.25f32, -0.25f32, 0.75f32, -0.75f32, 0.125f32, -0.125f32, 0.0f32,
+        0.3f32, -0.6f32, 0.9f32, -0.2f32, 0.4f32, -0.8f32, 0.1f32, -0.1f32,
+    ]
+    let whole: [f32; 16] = [0.0f32; 16]
+    let a: [f32; 7] = [0.0f32; 7]
+    let b: [f32; 9] = [0.0f32; 9]
+    for i in 0u64..16u64 {
+        whole[i] = input[i]
+    }
+    for i in 0u64..7u64 {
+        a[i] = input[i]
+    }
+    for i in 0u64..9u64 {
+        b[i] = input[7u64 + i]
+    }
+    let z_whole: [f32; 2] = [0.0f32, 0.0f32]
+    assert aud_bq_t_z_dc(mut whole, 16u32, mut z_whole, 0.9f32) == 16i32
+    let z_split: [f32; 2] = [0.0f32, 0.0f32]
+    assert aud_bq_t_z_dc(mut a, 7u32, mut z_split, 0.9f32) == 7i32
+    assert aud_bq_t_z_dc(mut b, 9u32, mut z_split, 0.9f32) == 9i32
+    for i in 0u64..7u64 {
+        assert a[i] == whole[i]
+    }
+    for i in 0u64..9u64 {
+        assert b[i] == whole[7u64 + i]
+    }
+    assert z_split[0u64] == z_whole[0u64]
+    assert z_split[1u64] == z_whole[1u64]
+
+    // R = 0.5 gives exact geometric decay for a constant input.
+    let geom: [f32; 12] = [1.0f32; 12]
+    let z_geom: [f32; 2] = [0.0f32, 0.0f32]
+    assert aud_bq_t_z_dc(mut geom, 12u32, mut z_geom, 0.5f32) == 12i32
+    let expected: f32 = 1.0f32
+    for i in 0u64..12u64 {
+        assert aud_bq_t_approx(geom[i], expected, 0.000001f32)
+        expected = expected * 0.5f32
+    }
+
+    // R = 0 removes the offset immediately after the first sample.
+    let r0: [f32; 6] = [0.5f32; 6]
+    let z_r0: [f32; 2] = [0.0f32, 0.0f32]
+    assert aud_bq_t_z_dc(mut r0, 6u32, mut z_r0, 0.0f32) == 6i32
+    assert r0[0u64] == 0.5f32
+    for i in 1u64..6u64 {
+        assert r0[i] == 0.0f32
+    }
+
+    // R is clamped to [0, 1]: 1.5 matches 1.0, -2.0 matches 0.0.
+    let hi: [f32; 8] = [0.5f32; 8]
+    let hi_ref: [f32; 8] = [0.5f32; 8]
+    let z_hi: [f32; 2] = [0.0f32, 0.0f32]
+    let z_hi_ref: [f32; 2] = [0.0f32, 0.0f32]
+    assert aud_bq_t_z_dc(mut hi, 8u32, mut z_hi, 1.5f32) == 8i32
+    assert aud_bq_t_z_dc(mut hi_ref, 8u32, mut z_hi_ref, 1.0f32) == 8i32
+    for i in 0u64..8u64 {
+        assert hi[i] == hi_ref[i]
+    }
+
+    let lo: [f32; 8] = [0.5f32; 8]
+    let lo_ref: [f32; 8] = [0.5f32; 8]
+    let z_lo: [f32; 2] = [0.0f32, 0.0f32]
+    let z_lo_ref: [f32; 2] = [0.0f32, 0.0f32]
+    assert aud_bq_t_z_dc(mut lo, 8u32, mut z_lo, -2.0f32) == 8i32
+    assert aud_bq_t_z_dc(mut lo_ref, 8u32, mut z_lo_ref, 0.0f32) == 8i32
+    for i in 0u64..8u64 {
+        assert lo[i] == lo_ref[i]
+    }
+
+    // Non-finite R sanitizes to 0.
+    let nan_r: [f32; 4] = [0.5f32, 0.5f32, 0.5f32, 0.5f32]
+    let z_nan_r: [f32; 2] = [0.0f32, 0.0f32]
+    assert aud_bq_t_z_dc(mut nan_r, 4u32, mut z_nan_r, std.f32.NAN) == 4i32
+    assert nan_r[0u64] == 0.5f32
+    for i in 1u64..4u64 {
+        assert nan_r[i] == 0.0f32
+    }
+}
+
+test "biquad_reverb_fast dc blocker flushes denormals and sanitizes NaN Inf" {
+    // R = 0.5 decays 1.0 below 1e-20 within 100 samples, then state flushes.
+    let decay: [f32; 100] = [1.0f32; 100]
+    let st_decay: [f32; 2] = [0.0f32, 0.0f32]
+    assert aud_bq_t_z_dc(mut decay, 100u32, mut st_decay, 0.5f32) == 100i32
+    assert st_decay[0u64] == 1.0f32
+    assert st_decay[1u64] == 0.0f32
+    assert decay[99u64] == 0.0f32
+    for i in 0u64..100u64 {
+        assert std.f32.is_finite(decay[i])
+    }
+
+    // Tiny input and denormal state are flushed to zero.
+    let tiny: [f32; 4] = [
+        1.0e-30f32,
+        std.f32.from_bits(1u32),
+        -1.0e-25f32,
+        0.0f32,
+    ]
+    let st_tiny: [f32; 2] = [1.0e-30f32, 1.0e-30f32]
+    assert aud_bq_t_z_dc(mut tiny, 4u32, mut st_tiny, 0.995f32) == 4i32
+    for i in 0u64..4u64 {
+        assert tiny[i] == 0.0f32
+    }
+    assert st_tiny[0u64] == 0.0f32 && st_tiny[1u64] == 0.0f32
+
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let ninf = std.f32.from_bits(0xFF800000u32)
+    let bad: [f32; 8] = [
+        std.f32.NAN,
+        inf,
+        ninf,
+        0.5f32,
+        std.f32.NAN,
+        -0.5f32,
+        1.0f32,
+        std.f32.NAN,
+    ]
+    let st_bad: [f32; 2] = [std.f32.NAN, inf]
+    assert aud_bq_t_z_dc(mut bad, 8u32, mut st_bad, 0.9f32) == 8i32
+    for i in 0u64..8u64 {
+        assert std.f32.is_finite(bad[i])
+    }
+    assert std.f32.is_finite(st_bad[0u64]) && std.f32.is_finite(st_bad[1u64])
+
+    // Zero input leaves zero output and state.
+    let zero: [f32; 8] = [0.0f32; 8]
+    let st_zero: [f32; 2] = [0.0f32, 0.0f32]
+    assert aud_bq_t_z_dc(mut zero, 8u32, mut st_zero, 0.995f32) == 8i32
+    for i in 0u64..8u64 {
+        assert zero[i] == 0.0f32
+    }
+    assert st_zero[0u64] == 0.0f32 && st_zero[1u64] == 0.0f32
+}
+
+test "biquad_reverb_fast dc blocker rejects OOB without writing" {
+    let buf: [f32; 4] = [0.25f32, -0.25f32, 0.5f32, -0.5f32]
+    let st2: [f32; 2] = [0.0f32, 0.0f32]
+    let st1: [f32; 1] = [0.0f32]
+
+    assert aud_bq_t_z_dc(mut buf, 4u32, mut st1, 0.995f32) == -1i32
+    assert buf[0u64] == 0.25f32 && buf[3u64] == -0.5f32
+    assert st1[0u64] == 0.0f32
+
+    assert aud_bq_t_z_dc(mut buf, 5u32, mut st2, 0.995f32) == -1i32
+    assert buf[0u64] == 0.25f32 && buf[3u64] == -0.5f32
+    assert st2[0u64] == 0.0f32 && st2[1u64] == 0.0f32
+
+    assert aud_bq_t_z_dc(mut buf, 0x80000000u32, mut st2, 0.995f32) == -1i32
+    assert buf[0u64] == 0.25f32 && buf[3u64] == -0.5f32
+    assert st2[0u64] == 0.0f32 && st2[1u64] == 0.0f32
+
+    // Zero count succeeds without touching buffer or state.
+    assert aud_bq_t_z_dc(mut buf, 0u32, mut st2, 0.995f32) == 0i32
+    assert buf[0u64] == 0.25f32 && buf[3u64] == -0.5f32
+    assert st2[0u64] == 0.0f32 && st2[1u64] == 0.0f32
+
+    // Valid call still works.
+    assert aud_bq_t_z_dc(mut buf, 4u32, mut st2, 0.5f32) == 4i32
+    assert buf[0u64] == 0.25f32
+    assert aud_bq_t_approx(buf[1u64], -0.25f32 - 0.25f32 + 0.5f32 * 0.25f32, 0.000001f32)
+    assert st2[0u64] == -0.5f32
+    assert aud_bq_t_approx(st2[1u64], buf[3u64], 0.000001f32)
+}
+
+// ============================================================================
+// Zero heap allocation budget check across all four kernels
+// ============================================================================
+
+test "biquad_reverb_fast kernels run with zero heap allocations" {
+    let mono_buf: [f32; 4] = [0.25f32, -0.25f32, 0.5f32, -0.5f32]
+    let mono_z: [f32; 2] = [0.0f32, 0.0f32]
+    let stereo_buf: [f32; 4] = [0.1f32, -0.1f32, 0.2f32, -0.2f32]
+    let stereo_z: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let pan_out: [f32; 2] = [0.0f32, 0.0f32]
+    let dc_buf: [f32; 4] = [0.5f32, 0.5f32, 0.5f32, 0.5f32]
+    let dc_state: [f32; 2] = [0.0f32, 0.0f32]
+
+    let (a, b, c, d) = aud_bq_t_z_all(
+        mut mono_buf,
+        mut mono_z,
+        mut stereo_buf,
+        mut stereo_z,
+        mut pan_out,
+        mut dc_buf,
+        mut dc_state,
+    )
+    assert a == 4i32 && b == 2i32 && c == 0i32 && d == 4i32
+    assert mono_buf[0u64] == 0.25f32 && mono_buf[3u64] == -0.5f32
+    assert mono_z[0u64] == 0.0f32 && mono_z[1u64] == 0.0f32
+    assert stereo_buf[0u64] == 0.1f32 && stereo_buf[1u64] == -0.1f32
+    assert stereo_buf[2u64] == 0.2f32 && stereo_buf[3u64] == -0.2f32
+    assert stereo_z[0u64] == 0.0f32 && stereo_z[3u64] == 0.0f32
+    assert pan_out[0u64] == 0.0f32 && pan_out[1u64] == 1.0f32
+    assert dc_buf[0u64] == 0.5f32
+    assert aud_bq_t_approx(dc_buf[1u64], 0.25f32, 0.000001f32)
+    assert aud_bq_t_approx(dc_buf[2u64], 0.125f32, 0.000001f32)
+    assert aud_bq_t_approx(dc_buf[3u64], 0.0625f32, 0.000001f32)
+    assert dc_state[0u64] == 0.5f32
+    assert aud_bq_t_approx(dc_state[1u64], 0.0625f32, 0.000001f32)
+}

@@ -1,0 +1,279 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Portable f32x4 cellAudio Biquad, Spatial Panning & DC-Blocker Kernels
+//
+// All kernels are 100% hardware-agnostic: they use portable `std.simd.f32x4`
+// and scalar `std` math only, with no architecture or vendor intrinsics.
+// Every kernel validates slice bounds before writing, returns -1i32 on OOB,
+// leaves inputs untouched on error, flushes denormals (`|z| < 1e-20 -> 0`) and
+// non-finite values so state never sticks or poisons downstream audio, and
+// performs zero heap allocations (`@budget(max_heap_allocs: 0)`,
+// `@overflow(wrap)`).
+// ============================================================================
+
+priv const AUD_BQ_I32_MAX: u64 = 2147483647u64
+// State/sample magnitude below which values are flushed to +0.0.
+priv const AUD_BQ_DENORMAL_EPS: f32 = 1.0e-20f32
+// pi / 4: maps pan in [-1, 1] to an angle in [0, pi / 2] for equal-power pan.
+priv const AUD_BQ_PI_OVER_4: f32 = 0.7853981633974483f32
+
+// Replace non-finite values with +0.0 while preserving finite values.
+@inline
+@overflow(wrap)
+priv fn aud_bq_sanitize_finite(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0f32 }
+}
+
+// Flush NaN, +/-Inf and tiny (denormal-risk) values to +0.0.
+@inline
+@overflow(wrap)
+priv fn aud_bq_flush_f32(x: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        return 0.0f32
+    }
+    if std.f32.abs(x) < AUD_BQ_DENORMAL_EPS {
+        return 0.0f32
+    }
+    x
+}
+
+// Portable f32x4 version of the finite + denormal flush.
+@inline
+@overflow(wrap)
+priv fn aud_bq_flush_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let veps = std.simd.f32x4.splat(AUD_BQ_DENORMAL_EPS)
+    let finite = std.simd.f32x4.sub(v, v) == vzero
+    let clean = std.simd.f32x4.select(finite, v, vzero)
+    let small = std.simd.f32x4.abs(clean) < veps
+    std.simd.f32x4.select(small, vzero, clean)
+}
+
+// ============================================================================
+// Public Kernels
+// ============================================================================
+
+/// Direct Form II Transposed mono biquad filter over `buf[0..count]`.
+/// `coeffs5` holds `[b0, b1, b2, a1, a2]` using the subtractive convention
+/// `y[n] = b0*x[n] + b1*x[n-1] + b2*x[n-2] - a1*y[n-1] - a2*y[n-2]`.
+/// `z_state2` holds `[z0, z1]` and is updated in place; denormal and
+/// non-finite states/samples are flushed to 0. Returns `count` on success, or
+/// -1i32 without writing on OOB or invalid arguments.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_biquad_process_mono(
+    mut buf: [f32],
+    count: u32,
+    coeffs5: [f32],
+    mut z_state2: [f32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > AUD_BQ_I32_MAX || coeffs5.len() < 5u64 || z_state2.len() < 2u64 || buf.len() < n {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+    let b0 = aud_bq_sanitize_finite(coeffs5[0u64])
+    let b1 = aud_bq_sanitize_finite(coeffs5[1u64])
+    let b2 = aud_bq_sanitize_finite(coeffs5[2u64])
+    let na1 = 0.0f32 - aud_bq_sanitize_finite(coeffs5[3u64])
+    let na2 = 0.0f32 - aud_bq_sanitize_finite(coeffs5[4u64])
+    let z0 = aud_bq_flush_f32(z_state2[0u64])
+    let z1 = aud_bq_flush_f32(z_state2[1u64])
+    let i: u64 = 0u64
+    while i < n {
+        let x = aud_bq_flush_f32(buf[i])
+        let y = aud_bq_flush_f32(std.f32.fma(b0, x, z0))
+        let nz0 = aud_bq_flush_f32(std.f32.fma(na1, y, std.f32.fma(b1, x, z1)))
+        let nz1 = aud_bq_flush_f32(std.f32.fma(na2, y, b2 * x))
+        buf[i] = y
+        z0 = nz0
+        z1 = nz1
+        i = i + 1u64
+    }
+    z_state2[0u64] = z0
+    z_state2[1u64] = z1
+    count.to_i32()
+}
+
+/// Direct Form II Transposed interleaved stereo biquad filter over
+/// `buf[0..frames * 2]`. Left and right channels keep independent states in
+/// `z_state4 = [zL0, zL1, zR0, zR1]`, updated together with portable f32x4.
+/// `coeffs5` holds `[b0, b1, b2, a1, a2]` with the same subtractive
+/// convention as the mono kernel. Denormal and non-finite states/samples are
+/// flushed to 0. Returns `frames` on success, or -1i32 without writing on OOB
+/// or invalid arguments.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_biquad_process_stereo(
+    mut buf: [f32],
+    frames: u32,
+    coeffs5: [f32],
+    mut z_state4: [f32],
+) -> i32 {
+    let n = frames.to_u64()
+    if n > AUD_BQ_I32_MAX || coeffs5.len() < 5u64 || z_state4.len() < 4u64 || buf.len() < n * 2u64 {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+    let vb0 = std.simd.f32x4.splat(aud_bq_sanitize_finite(coeffs5[0u64]))
+    let vb1 = std.simd.f32x4.splat(aud_bq_sanitize_finite(coeffs5[1u64]))
+    let vb2 = std.simd.f32x4.splat(aud_bq_sanitize_finite(coeffs5[2u64]))
+    let vna1 = std.simd.f32x4.splat(0.0f32 - aud_bq_sanitize_finite(coeffs5[3u64]))
+    let vna2 = std.simd.f32x4.splat(0.0f32 - aud_bq_sanitize_finite(coeffs5[4u64]))
+    // Lanes 0 and 1 hold left and right; lanes 2 and 3 stay zero.
+    let vz0 = std.simd.f32x4.from_array([
+        aud_bq_flush_f32(z_state4[0u64]),
+        aud_bq_flush_f32(z_state4[2u64]),
+        0.0f32,
+        0.0f32,
+    ])
+    let vz1 = std.simd.f32x4.from_array([
+        aud_bq_flush_f32(z_state4[1u64]),
+        aud_bq_flush_f32(z_state4[3u64]),
+        0.0f32,
+        0.0f32,
+    ])
+    let f: u64 = 0u64
+    while f < n {
+        let o = f * 2u64
+        let vx = std.simd.f32x4.from_array([
+            aud_bq_flush_f32(buf[o]),
+            aud_bq_flush_f32(buf[o + 1u64]),
+            0.0f32,
+            0.0f32,
+        ])
+        let vy = aud_bq_flush_f32x4(std.simd.f32x4.fma(vb0, vx, vz0))
+        let y = std.simd.f32x4.to_array(vy)
+        buf[o] = y[0]
+        buf[o + 1u64] = y[1]
+        let nz0 = aud_bq_flush_f32x4(
+            std.simd.f32x4.fma(vna1, vy, std.simd.f32x4.fma(vb1, vx, vz1)),
+        )
+        let nz1 = aud_bq_flush_f32x4(
+            std.simd.f32x4.fma(vna2, vy, std.simd.f32x4.mul(vb2, vx)),
+        )
+        vz0 = nz0
+        vz1 = nz1
+        f = f + 1u64
+    }
+    let s0 = std.simd.f32x4.to_array(vz0)
+    let s1 = std.simd.f32x4.to_array(vz1)
+    z_state4[0u64] = s0[0]
+    z_state4[1u64] = s1[0]
+    z_state4[2u64] = s0[1]
+    z_state4[3u64] = s1[1]
+    frames.to_i32()
+}
+
+/// Compute equal-power stereo pan gains with inverse-distance rolloff.
+/// `listener_right3` is normalized internally (a zero/non-finite vector falls
+/// back to centered panning). `pan = dot(src - listener, right) / distance`
+/// clamped to [-1, 1] maps to `theta = (pan + 1) * pi / 4`, with
+/// `left = cos(theta)`, `right = sin(theta)` so `left^2 + right^2 == 1`.
+/// Distance is clamped to `[min_dist, max_dist]` and attenuated by
+/// `min_dist / clamped_distance` (unity at/below `min_dist`, floor
+/// `min_dist / max_dist` at/beyond `max_dist`; a non-positive `min_dist`
+/// disables rolloff). Writes `out_lr[0] = left_gain`, `out_lr[1] = right_gain`.
+/// Returns 0 on success, or -1i32 without writing on OOB or invalid arguments.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_spatial_pan_gains(
+    listener_pos3: [f32],
+    listener_right3: [f32],
+    src_pos3: [f32],
+    min_dist: f32,
+    max_dist: f32,
+    mut out_lr: [f32],
+) -> i32 {
+    if listener_pos3.len() < 3u64 || listener_right3.len() < 3u64 || src_pos3.len() < 3u64 ||
+        out_lr.len() < 2u64 {
+        return -1i32
+    }
+    let lx = aud_bq_sanitize_finite(listener_pos3[0u64])
+    let ly = aud_bq_sanitize_finite(listener_pos3[1u64])
+    let lz = aud_bq_sanitize_finite(listener_pos3[2u64])
+    let rx = aud_bq_sanitize_finite(listener_right3[0u64])
+    let ry = aud_bq_sanitize_finite(listener_right3[1u64])
+    let rz = aud_bq_sanitize_finite(listener_right3[2u64])
+    let dx = aud_bq_sanitize_finite(src_pos3[0u64]) - lx
+    let dy = aud_bq_sanitize_finite(src_pos3[1u64]) - ly
+    let dz = aud_bq_sanitize_finite(src_pos3[2u64]) - lz
+
+    let dist_sq = std.f32.fma(dx, dx, std.f32.fma(dy, dy, dz * dz))
+    let dist = if dist_sq > 0.0f32 { std.f32.sqrt(dist_sq) } else { 0.0f32 }
+    let rlen_sq = std.f32.fma(rx, rx, std.f32.fma(ry, ry, rz * rz))
+    let rlen = if rlen_sq > 0.0f32 { std.f32.sqrt(rlen_sq) } else { 0.0f32 }
+
+    let pan: f32 = 0.0f32
+    if std.f32.is_finite(dist) && dist > AUD_BQ_DENORMAL_EPS && std.f32.is_finite(rlen) &&
+        rlen > AUD_BQ_DENORMAL_EPS {
+        let dot = dx * rx + dy * ry + dz * rz
+        let p = (dot / rlen) / dist
+        if std.f32.is_finite(p) {
+            pan = std.f32.clamp(p, -1.0f32, 1.0f32)
+        }
+    }
+
+    let min_d = if std.f32.is_finite(min_dist) && min_dist > 0.0f32 { min_dist } else { 0.0f32 }
+    let max_d = if std.f32.is_finite(max_dist) && max_dist > min_d { max_dist } else { min_d }
+    let clamped_dist = std.f32.clamp(dist, min_d, max_d)
+    let atten: f32 = 1.0f32
+    if min_d > 0.0f32 && clamped_dist > 0.0f32 {
+        let a = min_d / clamped_dist
+        atten = if std.f32.is_finite(a) { std.f32.clamp(a, 0.0f32, 1.0f32) } else { 0.0f32 }
+    }
+
+    let theta = (pan + 1.0f32) * AUD_BQ_PI_OVER_4
+    let gl = std.f32.clamp(std.f32.cos(theta), 0.0f32, 1.0f32)
+    let gr = std.f32.clamp(std.f32.sin(theta), 0.0f32, 1.0f32)
+    out_lr[0u64] = gl * atten
+    out_lr[1u64] = gr * atten
+    0i32
+}
+
+/// Single-pole DC-offset blocker over `buf[0..count]`:
+/// `y[n] = x[n] - x[n-1] + R * y[n-1]`.
+/// `state2` holds `[x[n-1], y[n-1]]` and is updated in place. `r_coeff` is
+/// clamped to [0, 1]; non-finite values become 0. Denormal and non-finite
+/// samples/states are flushed to 0. Returns `count` on success, or -1i32
+/// without writing on OOB or invalid arguments.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_dc_block_f32(
+    mut buf: [f32],
+    count: u32,
+    mut state2: [f32],
+    r_coeff: f32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > AUD_BQ_I32_MAX || state2.len() < 2u64 || buf.len() < n {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+    let r = if std.f32.is_finite(r_coeff) {
+        std.f32.clamp(r_coeff, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let x1 = aud_bq_flush_f32(state2[0u64])
+    let y1 = aud_bq_flush_f32(state2[1u64])
+    let i: u64 = 0u64
+    while i < n {
+        let x = aud_bq_flush_f32(buf[i])
+        let y = aud_bq_flush_f32(std.f32.fma(r, y1, x - x1))
+        buf[i] = y
+        x1 = x
+        y1 = y
+        i = i + 1u64
+    }
+    state2[0u64] = x1
+    state2[1u64] = y1
+    count.to_i32()
+}

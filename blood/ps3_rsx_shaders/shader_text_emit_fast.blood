@@ -1,0 +1,227 @@
+namespace ps3_rsx_shaders
+
+// ============================================================================
+// Fast Portable Shader Text-Buffer Formatter & Binding-Table Packer
+//
+// Hardware-agnostic pure-Blood kernels over caller-provided byte/u32 buffers:
+//   - Bounded byte-range append into a shader text buffer
+//   - Zero-allocation base-10 u32 decimal formatting
+//   - RSX swizzle / writemask text emission (".xyzw", ".zw", ...)
+//   - Deterministic cross-API shader resource binding-table compaction
+//     (CBVs, texture/sampler pairs, MRT count) for D3D12/Vulkan/Metal
+//
+// All kernels use only portable std.u32 / std.u64 helpers, validate every
+// slice bound before writing, return -1 on invalid input without modifying
+// outputs, perform zero heap allocation (`@budget(max_heap_allocs: 0)`) and
+// use wrapping arithmetic (`@overflow(wrap)`).
+// ============================================================================
+
+priv const SHBUF_ERR_OOB: i32 = -1i32
+priv const SHBUF_BINDING_SLOTS: u64 = 20u64
+priv const SHBUF_TEXTURE_UNITS: u32 = 16u32
+priv const SHBUF_BINDING_INACTIVE: u32 = 0xFFFFFFFFu32
+priv const SHBUF_MAX_CURSOR: u64 = 0x7FFFFFFFu64
+
+priv const SHBUF_DOT: u8 = 46u8
+priv const SHBUF_CHAR_X: u8 = 120u8
+priv const SHBUF_CHAR_Y: u8 = 121u8
+priv const SHBUF_CHAR_Z: u8 = 122u8
+priv const SHBUF_CHAR_W: u8 = 119u8
+
+// ----------------------------------------------------------------------------
+// Map a 2-bit RSX swizzle lane selector to its GLSL/HLSL/WGSL component char:
+//   0 -> 'x', 1 -> 'y', 2 -> 'z', 3 -> 'w'
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn shbuf_swizzle_char(selector: u32) -> u8 {
+    if selector == 0u32 {
+        SHBUF_CHAR_X
+    } else if selector == 1u32 {
+        SHBUF_CHAR_Y
+    } else if selector == 2u32 {
+        SHBUF_CHAR_Z
+    } else {
+        SHBUF_CHAR_W
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Append `len` bytes from `src[0..len]` at `buf[cursor..]`.
+//
+// Validates len <= src.len(), the full output range fits inside buf, and the
+// resulting cursor fits in a non-negative i32 before copying any byte.
+// Returns the new cursor (cursor + len) as i32, or -1 on OOB with buf
+// untouched.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_shbuf_append_bytes(
+    mut buf: [u8],
+    cursor: u32,
+    src: [u8],
+    len: u32,
+) -> i32 {
+    let count: u64 = len.to_u64()
+    let start: u64 = cursor.to_u64()
+    let end: u64 = start + count
+    if count > src.len() || end > buf.len() || end > SHBUF_MAX_CURSOR {
+        return SHBUF_ERR_OOB
+    }
+
+    let i: u64 = 0u64
+    while i < count {
+        buf[start + i] = src[i]
+        i += 1u64
+    }
+    end.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Format `val` in base-10 ASCII directly into buf[cursor..].
+//
+// The exact digit count is computed first so OOB is rejected before any byte
+// is written (including for 4294967295, the 10-digit u32 maximum). Returns the
+// new cursor, or -1 on OOB with buf untouched.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_shbuf_append_u32_dec(
+    mut buf: [u8],
+    cursor: u32,
+    val: u32,
+) -> i32 {
+    let start: u64 = cursor.to_u64()
+
+    let digits: u64 = 1u64
+    let probe: u32 = val
+    while probe >= 10u32 {
+        probe = probe / 10u32
+        digits += 1u64
+    }
+
+    let end: u64 = start + digits
+    if end > buf.len() || end > SHBUF_MAX_CURSOR {
+        return SHBUF_ERR_OOB
+    }
+
+    let pos: u64 = end
+    let v: u32 = val
+    let written: u64 = 0u64
+    while written < digits {
+        pos -= 1u64
+        let digit: u32 = v % 10u32
+        buf[pos] = (48u32 + digit).to_u8()
+        v = v / 10u32
+        written += 1u64
+    }
+    end.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Append an RSX swizzle suffix at buf[cursor..].
+//
+// `swizzle8` packs four 2-bit lane selectors: x = bits 0..1, y = bits 2..3,
+// z = bits 4..5, w = bits 6..7. `writemask4` uses bit0=x..bit3=w; only its low
+// nibble is considered. An empty mask writes nothing and returns cursor as i32.
+// Otherwise emits '.' followed by one selected component letter for each set
+// bit in ascending lane order (1..4 letters).
+//
+// Returns the new cursor, or -1 on OOB with buf untouched.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_shbuf_append_swizzle(
+    mut buf: [u8],
+    cursor: u32,
+    swizzle8: u32,
+    writemask4: u32,
+) -> i32 {
+    let mask: u32 = writemask4 & 0xFu32
+    if mask == 0u32 {
+        return cursor.to_i32()
+    }
+
+    let start: u64 = cursor.to_u64()
+    let count: u64 = 1u64 + std.u32.popcount(mask).to_u64()
+    let end: u64 = start + count
+    if end > buf.len() || end > SHBUF_MAX_CURSOR {
+        return SHBUF_ERR_OOB
+    }
+
+    buf[start] = SHBUF_DOT
+    let pos: u64 = start + 1u64
+    let lane: u32 = 0u32
+    while lane < 4u32 {
+        if ((mask >> lane) & 1u32) != 0u32 {
+            let selector: u32 = (swizzle8 >> (lane * 2u32)) & 3u32
+            buf[pos] = shbuf_swizzle_char(selector)
+            pos += 1u64
+        }
+        lane += 1u32
+    }
+    end.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Pack a deterministic cross-API shader resource binding layout into
+// out_slots[0..20]:
+//   out_slots[0]     = num_cbvs (1 if vp_const_count > 0, plus 1 if
+//                      fp_const_count > 0)
+//   out_slots[1]     = num_textures (popcount of tex_mask16 & 0xFFFF)
+//   out_slots[2]     = num_mrt (popcount of mrt_mask4 & 0xF)
+//   out_slots[3]     = total_bindings (num_cbvs + num_textures * 2)
+//   out_slots[4..20] = compacted binding index 0..num_textures-1 for each
+//                      active RSX texture unit 0..15, or 0xFFFFFFFF if inactive
+//
+// Validates out_slots.len() >= 20 before writing anything. Returns 1 on
+// success, or -1 when out_slots is too short.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_shader_pack_bindings(
+    tex_mask16: u32,
+    vp_const_count: u32,
+    fp_const_count: u32,
+    mrt_mask4: u32,
+    mut out_slots: [u32],
+) -> i32 {
+    if out_slots.len() < SHBUF_BINDING_SLOTS {
+        return SHBUF_ERR_OOB
+    }
+
+    let num_cbvs: u32 = 0u32
+    if vp_const_count > 0u32 {
+        num_cbvs += 1u32
+    }
+    if fp_const_count > 0u32 {
+        num_cbvs += 1u32
+    }
+
+    let tex_bits: u32 = tex_mask16 & 0xFFFFu32
+    let num_textures: u32 = std.u32.popcount(tex_bits)
+    let num_mrt: u32 = std.u32.popcount(mrt_mask4 & 0xFu32)
+    let total_bindings: u32 = num_cbvs + num_textures * 2u32
+
+    out_slots[0] = num_cbvs
+    out_slots[1] = num_textures
+    out_slots[2] = num_mrt
+    out_slots[3] = total_bindings
+
+    let next_binding: u32 = 0u32
+    let unit: u32 = 0u32
+    while unit < SHBUF_TEXTURE_UNITS {
+        if ((tex_bits >> unit) & 1u32) != 0u32 {
+            out_slots[4u64 + unit.to_u64()] = next_binding
+            next_binding += 1u32
+        } else {
+            out_slots[4u64 + unit.to_u64()] = SHBUF_BINDING_INACTIVE
+        }
+        unit += 1u32
+    }
+    1i32
+}

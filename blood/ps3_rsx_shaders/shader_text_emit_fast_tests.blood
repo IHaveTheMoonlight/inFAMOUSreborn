@@ -1,0 +1,569 @@
+namespace ps3_rsx_shaders
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for shader_text_emit_fast.blood
+//
+// Every test name contains "shader_text_emit" so
+//   blood test ps3_rsx_shaders -k shader_text_emit
+// runs the complete suite. All private test helpers are prefixed `shbuf_t_` to
+// avoid collisions with other files in `ps3_rsx_shaders`.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn shbuf_t_bytes_eq(buf: [u8], offset: u64, expected: [u8]) -> bool {
+    if offset > buf.len() {
+        return false
+    }
+    if expected.len() > buf.len() - offset {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < expected.len() {
+        if buf[offset + i] != expected[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn shbuf_t_all_eq(buf: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn shbuf_t_z_append_bytes(
+    mut buf: [u8],
+    cursor: u32,
+    src: [u8],
+    len: u32,
+) -> i32 {
+    native_rsx_shbuf_append_bytes(mut buf, cursor, src, len)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn shbuf_t_z_append_u32_dec(mut buf: [u8], cursor: u32, val: u32) -> i32 {
+    native_rsx_shbuf_append_u32_dec(mut buf, cursor, val)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn shbuf_t_z_append_swizzle(
+    mut buf: [u8],
+    cursor: u32,
+    swizzle8: u32,
+    writemask4: u32,
+) -> i32 {
+    native_rsx_shbuf_append_swizzle(mut buf, cursor, swizzle8, writemask4)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn shbuf_t_z_pack_bindings(
+    tex_mask16: u32,
+    vp_const_count: u32,
+    fp_const_count: u32,
+    mrt_mask4: u32,
+    mut out_slots: [u32],
+) -> i32 {
+    native_rsx_shader_pack_bindings(
+        tex_mask16,
+        vp_const_count,
+        fp_const_count,
+        mrt_mask4,
+        mut out_slots,
+    )
+}
+
+// ============================================================================
+// 1. Byte append
+// ============================================================================
+
+test "shader_text_emit_fast append_bytes basic and prefix copy" {
+    let buf: [u8; 8] = [0xAAu8; 8]
+    let src: [u8; 5] = [65u8, 66u8, 67u8, 68u8, 69u8] // "ABCDE"
+
+    // Full copy at cursor 0.
+    assert native_rsx_shbuf_append_bytes(mut buf, 0u32, src, 5u32) == 5i32
+    assert shbuf_t_bytes_eq(buf, 0u64, src)
+    assert buf[5] == 0xAAu8 && buf[6] == 0xAAu8 && buf[7] == 0xAAu8
+
+    // Prefix copy at a nonzero cursor leaves surrounding bytes untouched.
+    let buf2: [u8; 8] = [0x55u8; 8]
+    assert native_rsx_shbuf_append_bytes(mut buf2, 2u32, src, 3u32) == 5i32
+    let expected: [u8; 3] = [65u8, 66u8, 67u8]
+    assert shbuf_t_bytes_eq(buf2, 2u64, expected)
+    assert buf2[0] == 0x55u8 && buf2[1] == 0x55u8
+    assert buf2[5] == 0x55u8 && buf2[7] == 0x55u8
+
+    // Zero-length append succeeds at any in-range cursor (including end).
+    let buf3: [u8; 4] = [0x77u8; 4]
+    assert native_rsx_shbuf_append_bytes(mut buf3, 0u32, src, 0u32) == 0i32
+    assert native_rsx_shbuf_append_bytes(mut buf3, 4u32, src, 0u32) == 4i32
+    assert shbuf_t_all_eq(buf3, 0x77u8)
+    let empty: [u8; 0] = []
+    assert native_rsx_shbuf_append_bytes(mut buf3, 1u32, empty, 0u32) == 1i32
+    assert shbuf_t_all_eq(buf3, 0x77u8)
+}
+
+test "shader_text_emit_fast append_bytes OOB rejection leaves buffer untouched" {
+    let src: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+
+    // len exceeds src.len().
+    let b1: [u8; 8] = [0xCCu8; 8]
+    assert native_rsx_shbuf_append_bytes(mut b1, 0u32, src, 5u32) == -1i32
+    assert shbuf_t_all_eq(b1, 0xCCu8)
+
+    // cursor + len exceeds buf.len() (including partial fit).
+    let b2: [u8; 5] = [0xDDu8; 5]
+    assert native_rsx_shbuf_append_bytes(mut b2, 2u32, src, 4u32) == -1i32
+    assert shbuf_t_all_eq(b2, 0xDDu8)
+
+    // Exact overflow at the very end.
+    let b3: [u8; 3] = [0xEEu8; 3]
+    assert native_rsx_shbuf_append_bytes(mut b3, 1u32, src, 3u32) == -1i32
+    assert shbuf_t_all_eq(b3, 0xEEu8)
+
+    // Zero-length append past the end is still OOB.
+    let b4: [u8; 4] = [0x99u8; 4]
+    assert native_rsx_shbuf_append_bytes(mut b4, 5u32, src, 0u32) == -1i32
+    assert shbuf_t_all_eq(b4, 0x99u8)
+
+    // Huge cursor rejected without wrapping arithmetic.
+    let b5: [u8; 4] = [0x11u8; 4]
+    assert native_rsx_shbuf_append_bytes(
+        mut b5, 0xFFFFFFFFu32, src, 1u32,
+    ) == -1i32
+    assert shbuf_t_all_eq(b5, 0x11u8)
+}
+
+// ============================================================================
+// 2. Base-10 u32 decimal formatting
+// ============================================================================
+
+test "shader_text_emit_fast append_u32_dec exact values" {
+    let buf: [u8; 16] = [0xAAu8; 16]
+
+    assert native_rsx_shbuf_append_u32_dec(mut buf, 0u32, 0u32) == 1i32
+    let e0: [u8; 1] = [48u8] // "0"
+    assert shbuf_t_bytes_eq(buf, 0u64, e0)
+
+    assert native_rsx_shbuf_append_u32_dec(mut buf, 1u32, 1u32) == 2i32
+    let e1: [u8; 1] = [49u8] // "1"
+    assert shbuf_t_bytes_eq(buf, 1u64, e1)
+
+    assert native_rsx_shbuf_append_u32_dec(mut buf, 2u32, 9u32) == 3i32
+    let e9: [u8; 1] = [57u8] // "9"
+    assert shbuf_t_bytes_eq(buf, 2u64, e9)
+
+    assert native_rsx_shbuf_append_u32_dec(mut buf, 3u32, 10u32) == 5i32
+    let e10: [u8; 2] = [49u8, 48u8] // "10"
+    assert shbuf_t_bytes_eq(buf, 3u64, e10)
+
+    assert native_rsx_shbuf_append_u32_dec(mut buf, 5u32, 123456u32) == 11i32
+    let e123456: [u8; 6] = [49u8, 50u8, 51u8, 52u8, 53u8, 54u8]
+    assert shbuf_t_bytes_eq(buf, 5u64, e123456)
+
+    // 10-digit u32 max fills bytes 11..21 in a larger buffer.
+    let big: [u8; 24] = [0xBBu8; 24]
+    assert native_rsx_shbuf_append_u32_dec(
+        mut big, 11u32, 4294967295u32,
+    ) == 21i32
+    let emax: [u8; 10] = [
+        52u8, 50u8, 57u8, 52u8, 57u8, 54u8, 55u8, 50u8, 57u8, 53u8,
+    ] // "4294967295"
+    assert shbuf_t_bytes_eq(big, 11u64, emax)
+    assert big[0] == 0xBBu8 && big[10] == 0xBBu8
+    assert big[21] == 0xBBu8 && big[23] == 0xBBu8
+
+    // Additional digit-width boundaries.
+    let b2: [u8; 12] = [0xCCu8; 12]
+    assert native_rsx_shbuf_append_u32_dec(mut b2, 0u32, 99u32) == 2i32
+    let e99: [u8; 2] = [57u8, 57u8]
+    assert shbuf_t_bytes_eq(b2, 0u64, e99)
+    assert native_rsx_shbuf_append_u32_dec(mut b2, 2u32, 100u32) == 5i32
+    let e100: [u8; 3] = [49u8, 48u8, 48u8]
+    assert shbuf_t_bytes_eq(b2, 2u64, e100)
+    assert native_rsx_shbuf_append_u32_dec(mut b2, 5u32, 999u32) == 8i32
+    let e999: [u8; 3] = [57u8, 57u8, 57u8]
+    assert shbuf_t_bytes_eq(b2, 5u64, e999)
+    assert native_rsx_shbuf_append_u32_dec(mut b2, 8u32, 1000u32) == 12i32
+    let e1000: [u8; 4] = [49u8, 48u8, 48u8, 48u8]
+    assert shbuf_t_bytes_eq(b2, 8u64, e1000)
+}
+
+test "shader_text_emit_fast append_u32_dec OOB leaves buffer untouched" {
+    // 4294967295 needs 10 bytes; 9-byte buffer is rejected atomically.
+    let short: [u8; 9] = [0xAAu8; 9]
+    assert native_rsx_shbuf_append_u32_dec(
+        mut short, 0u32, 4294967295u32,
+    ) == -1i32
+    assert shbuf_t_all_eq(short, 0xAAu8)
+
+    // Nonzero cursor overflows tail even though value fits from 0.
+    let short2: [u8; 10] = [0xBBu8; 10]
+    assert native_rsx_shbuf_append_u32_dec(mut short2, 1u32, 4294967295u32) == -1i32
+    assert shbuf_t_all_eq(short2, 0xBBu8)
+
+    // Single-digit value at exact end is OOB.
+    let short3: [u8; 3] = [0xCCu8; 3]
+    assert native_rsx_shbuf_append_u32_dec(mut short3, 3u32, 0u32) == -1i32
+    assert shbuf_t_all_eq(short3, 0xCCu8)
+
+    // Huge cursor rejected.
+    let short4: [u8; 4] = [0xDDu8; 4]
+    assert native_rsx_shbuf_append_u32_dec(
+        mut short4, 0xFFFFFFFFu32, 0u32,
+    ) == -1i32
+    assert shbuf_t_all_eq(short4, 0xDDu8)
+
+    // Exact-fit boundary succeeds.
+    let exact: [u8; 10] = [0u8; 10]
+    assert native_rsx_shbuf_append_u32_dec(
+        mut exact, 0u32, 4294967295u32,
+    ) == 10i32
+    let emax: [u8; 10] = [
+        52u8, 50u8, 57u8, 52u8, 57u8, 54u8, 55u8, 50u8, 57u8, 53u8,
+    ]
+    assert shbuf_t_bytes_eq(exact, 0u64, emax)
+}
+
+// ============================================================================
+// 3. Swizzle text formatting
+// ============================================================================
+
+test "shader_text_emit_fast append_swizzle identity, splat, masked and empty" {
+    let buf: [u8; 16] = [0xAAu8; 16]
+
+    // Identity swizzle (x->x, y->y, z->z, w->w = 0xE4), full mask -> ".xyzw".
+    assert native_rsx_shbuf_append_swizzle(
+        mut buf, 0u32, 0xE4u32, 0xFu32,
+    ) == 5i32
+    let exyzw: [u8; 5] = [46u8, 120u8, 121u8, 122u8, 119u8]
+    assert shbuf_t_bytes_eq(buf, 0u64, exyzw)
+
+    // Splat-x swizzle (0x00), full mask -> ".xxxx".
+    assert native_rsx_shbuf_append_swizzle(
+        mut buf, 5u32, 0x00u32, 0xFu32,
+    ) == 10i32
+    let exxxx: [u8; 5] = [46u8, 120u8, 120u8, 120u8, 120u8]
+    assert shbuf_t_bytes_eq(buf, 5u64, exxxx)
+
+    // Masked .zw with identity swizzle (mask bit2=z, bit3=w).
+    assert native_rsx_shbuf_append_swizzle(
+        mut buf, 10u32, 0xE4u32, 0xCu32,
+    ) == 13i32
+    let ezw: [u8; 3] = [46u8, 122u8, 119u8]
+    assert shbuf_t_bytes_eq(buf, 10u64, ezw)
+
+    // Empty mask writes nothing and returns the cursor unchanged.
+    let buf_empty: [u8; 4] = [0xBBu8; 4]
+    assert native_rsx_shbuf_append_swizzle(
+        mut buf_empty, 2u32, 0xE4u32, 0x0u32,
+    ) == 2i32
+    assert shbuf_t_all_eq(buf_empty, 0xBBu8)
+
+    // High writemask bits are ignored: 0xF0 & 0xF == 0.
+    assert native_rsx_shbuf_append_swizzle(
+        mut buf_empty, 4u32, 0xE4u32, 0xF0u32,
+    ) == 4i32
+    assert shbuf_t_all_eq(buf_empty, 0xBBu8)
+}
+
+test "shader_text_emit_fast append_swizzle all masks, lanes and high-bit masking" {
+    // Reversed swizzle (w,z,y,x) = 0x1B, full mask -> ".wzyx".
+    let rev: [u8; 16] = [0xAAu8; 16]
+    assert native_rsx_shbuf_append_swizzle(
+        mut rev, 1u32, 0x1Bu32, 0xFu32,
+    ) == 6i32
+    let ewzyx: [u8; 5] = [46u8, 119u8, 122u8, 121u8, 120u8]
+    assert shbuf_t_bytes_eq(rev, 1u64, ewzyx)
+    assert rev[0] == 0xAAu8 && rev[6] == 0xAAu8
+
+    // Splat-w swizzle (0xFF), full mask -> ".wwww".
+    let wbuf: [u8; 8] = [0u8; 8]
+    assert native_rsx_shbuf_append_swizzle(
+        mut wbuf, 0u32, 0xFFu32, 0xFu32,
+    ) == 5i32
+    let ewwww: [u8; 5] = [46u8, 119u8, 119u8, 119u8, 119u8]
+    assert shbuf_t_bytes_eq(wbuf, 0u64, ewwww)
+
+    // Each single-bit mask emits "." plus its lane letter.
+    let sbuf: [u8; 8] = [0x55u8; 8]
+    assert native_rsx_shbuf_append_swizzle(
+        mut sbuf, 0u32, 0xE4u32, 0x1u32,
+    ) == 2i32
+    let ex: [u8; 2] = [46u8, 120u8]
+    assert shbuf_t_bytes_eq(sbuf, 0u64, ex)
+    assert native_rsx_shbuf_append_swizzle(
+        mut sbuf, 2u32, 0xE4u32, 0x2u32,
+    ) == 4i32
+    let ey: [u8; 2] = [46u8, 121u8]
+    assert shbuf_t_bytes_eq(sbuf, 2u64, ey)
+    assert native_rsx_shbuf_append_swizzle(
+        mut sbuf, 4u32, 0xE4u32, 0x4u32,
+    ) == 6i32
+    let ez: [u8; 2] = [46u8, 122u8]
+    assert shbuf_t_bytes_eq(sbuf, 4u64, ez)
+    assert native_rsx_shbuf_append_swizzle(
+        mut sbuf, 6u32, 0xE4u32, 0x8u32,
+    ) == 8i32
+    let ew: [u8; 2] = [46u8, 119u8]
+    assert shbuf_t_bytes_eq(sbuf, 6u64, ew)
+
+    // High writemask bits are ignored when low nibble is non-zero.
+    let hbuf: [u8; 8] = [0x66u8; 8]
+    assert native_rsx_shbuf_append_swizzle(
+        mut hbuf, 0u32, 0xE4u32, 0xFFu32,
+    ) == 5i32
+    let exyzw: [u8; 5] = [46u8, 120u8, 121u8, 122u8, 119u8]
+    assert shbuf_t_bytes_eq(hbuf, 0u64, exyzw)
+
+    // Low nibble 0xA selects y and w in ascending lane order -> ".yw".
+    let abuf: [u8; 8] = [0x77u8; 8]
+    assert native_rsx_shbuf_append_swizzle(
+        mut abuf, 1u32, 0xE4u32, 0xFAu32,
+    ) == 4i32
+    let eyw: [u8; 3] = [46u8, 121u8, 119u8]
+    assert shbuf_t_bytes_eq(abuf, 1u64, eyw)
+}
+
+test "shader_text_emit_fast append_swizzle OOB leaves buffer untouched" {
+    // Full ".xyzw" needs 5 bytes; 4-byte buffer rejected.
+    let short: [u8; 4] = [0xAAu8; 4]
+    assert native_rsx_shbuf_append_swizzle(
+        mut short, 0u32, 0xE4u32, 0xFu32,
+    ) == -1i32
+    assert shbuf_t_all_eq(short, 0xAAu8)
+
+    // Nonzero cursor with partial room rejected atomically.
+    let short2: [u8; 6] = [0xBBu8; 6]
+    assert native_rsx_shbuf_append_swizzle(
+        mut short2, 2u32, 0xE4u32, 0xFu32,
+    ) == -1i32
+    assert shbuf_t_all_eq(short2, 0xBBu8)
+
+    // Single-letter ".x" needs 2 bytes; 1-byte buffer rejected.
+    let short3: [u8; 1] = [0xCCu8; 1]
+    assert native_rsx_shbuf_append_swizzle(
+        mut short3, 0u32, 0xE4u32, 0x1u32,
+    ) == -1i32
+    assert shbuf_t_all_eq(short3, 0xCCu8)
+
+    // Huge cursor rejected.
+    let short4: [u8; 8] = [0xDDu8; 8]
+    assert native_rsx_shbuf_append_swizzle(
+        mut short4, 0xFFFFFFFFu32, 0xE4u32, 0xFu32,
+    ) == -1i32
+    assert shbuf_t_all_eq(short4, 0xDDu8)
+
+    // Exact-fit 5-byte buffer succeeds.
+    let exact: [u8; 5] = [0u8; 5]
+    assert native_rsx_shbuf_append_swizzle(
+        mut exact, 0u32, 0xE4u32, 0xFu32,
+    ) == 5i32
+    let exyzw: [u8; 5] = [46u8, 120u8, 121u8, 122u8, 119u8]
+    assert shbuf_t_bytes_eq(exact, 0u64, exyzw)
+}
+
+// ============================================================================
+// 4. Cross-API binding-table packing
+// ============================================================================
+
+test "shader_text_emit_fast pack_bindings empty and sparse masks" {
+    // Empty everything: zero counts and every texture unit inactive.
+    let empty: [u32; 20] = [0xAAAAAAAAu32; 20]
+    assert native_rsx_shader_pack_bindings(
+        0u32, 0u32, 0u32, 0u32, mut empty,
+    ) == 1i32
+    assert empty[0] == 0u32
+    assert empty[1] == 0u32
+    assert empty[2] == 0u32
+    assert empty[3] == 0u32
+    let i: u64 = 4u64
+    while i < 20u64 {
+        assert empty[i] == 0xFFFFFFFFu32
+        i += 1u64
+    }
+
+    // Sparse texture units 1, 4, 15; VP only; MRT bits 0 and 3.
+    let sparse: [u32; 20] = [0xBBBBBBBBu32; 20]
+    let tex_sparse: u32 = (1u32 << 1u32) | (1u32 << 4u32) | (1u32 << 15u32)
+    assert native_rsx_shader_pack_bindings(
+        tex_sparse, 4u32, 0u32, 0x9u32, mut sparse,
+    ) == 1i32
+    assert sparse[0] == 1u32
+    assert sparse[1] == 3u32
+    assert sparse[2] == 2u32
+    assert sparse[3] == 7u32 // 1 + 3 * 2
+    let unit: u32 = 0u32
+    while unit < 16u32 {
+        let slot = sparse[4u64 + unit.to_u64()]
+        if unit == 1u32 {
+            assert slot == 0u32
+        } else if unit == 4u32 {
+            assert slot == 1u32
+        } else if unit == 15u32 {
+            assert slot == 2u32
+        } else {
+            assert slot == 0xFFFFFFFFu32
+        }
+        unit += 1u32
+    }
+}
+
+test "shader_text_emit_fast pack_bindings full mask, high bits and cbv counts" {
+    // Full low 16 texture mask and all MRT bits, both constant banks present.
+    let full: [u32; 20] = [0xCCCCCCCCu32; 20]
+    assert native_rsx_shader_pack_bindings(
+        0xFFFFu32, 1u32, 1u32, 0xFu32, mut full,
+    ) == 1i32
+    assert full[0] == 2u32
+    assert full[1] == 16u32
+    assert full[2] == 4u32
+    assert full[3] == 34u32 // 2 + 16 * 2
+    let unit: u32 = 0u32
+    while unit < 16u32 {
+        assert full[4u64 + unit.to_u64()] == unit
+        unit += 1u32
+    }
+
+    // High tex/mrt mask bits outside 16/4 are ignored; FP-only CBV count is 1.
+    let hi: [u32; 20] = [0xDDDDDDDDu32; 20]
+    assert native_rsx_shader_pack_bindings(
+        0xFFFF0005u32, 0u32, 7u32, 0xFFFFFFF3u32, mut hi,
+    ) == 1i32
+    assert hi[0] == 1u32
+    assert hi[1] == 2u32
+    assert hi[2] == 2u32
+    assert hi[3] == 5u32 // 1 + 2 * 2
+    assert hi[4] == 0u32 // unit 0 active -> binding 0
+    assert hi[5] == 0xFFFFFFFFu32
+    assert hi[6] == 1u32 // unit 2 active -> binding 1
+    assert hi[7] == 0xFFFFFFFFu32
+    assert hi[8] == 0xFFFFFFFFu32
+    let k: u64 = 9u64
+    while k < 20u64 {
+        assert hi[k] == 0xFFFFFFFFu32
+        k += 1u64
+    }
+
+    // VP-only is 1 CBV; zero constant counts is 0.
+    let vp: [u32; 20] = [0u32; 20]
+    assert native_rsx_shader_pack_bindings(
+        0u32, 2u32, 0u32, 0u32, mut vp,
+    ) == 1i32
+    assert vp[0] == 1u32 && vp[1] == 0u32
+    assert vp[2] == 0u32 && vp[3] == 1u32
+    let none: [u32; 20] = [0u32; 20]
+    assert native_rsx_shader_pack_bindings(
+        0u32, 0u32, 0u32, 0u32, mut none,
+    ) == 1i32
+    assert none[0] == 0u32 && none[3] == 0u32
+
+    // Extra capacity past 20 is left untouched.
+    let extra: [u32; 24] = [0xEEEEEEEEu32; 24]
+    assert native_rsx_shader_pack_bindings(
+        0x1u32, 1u32, 1u32, 0x1u32, mut extra,
+    ) == 1i32
+    assert extra[0] == 2u32
+    assert extra[1] == 1u32
+    assert extra[2] == 1u32
+    assert extra[3] == 4u32
+    assert extra[4] == 0u32
+    assert extra[5] == 0xFFFFFFFFu32
+    let j: u64 = 20u64
+    while j < 24u64 {
+        assert extra[j] == 0xEEEEEEEEu32
+        j += 1u64
+    }
+}
+
+test "shader_text_emit_fast pack_bindings OOB leaves output untouched" {
+    let short: [u32; 19] = [0xAAAAAAAAu32; 19]
+    assert native_rsx_shader_pack_bindings(
+        0xFFFFu32, 1u32, 1u32, 0xFu32, mut short,
+    ) == -1i32
+    let i: u64 = 0u64
+    while i < 19u64 {
+        assert short[i] == 0xAAAAAAAAu32
+        i += 1u64
+    }
+
+    let empty: [u32; 0] = []
+    assert native_rsx_shader_pack_bindings(
+        0u32, 0u32, 0u32, 0u32, mut empty,
+    ) == -1i32
+
+    let one: [u32; 1] = [0xBBBBBBBBu32]
+    assert native_rsx_shader_pack_bindings(
+        0u32, 0u32, 0u32, 0u32, mut one,
+    ) == -1i32
+    assert one[0] == 0xBBBBBBBBu32
+}
+
+// ============================================================================
+// 5. Zero heap allocation budget across all four kernels
+// ============================================================================
+
+test "shader_text_emit_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let buf: [u8; 32] = [0u8; 32]
+    let short: [u8; 4] = [0u8; 4]
+    let src: [u8; 4] = [109u8, 97u8, 105u8, 110u8] // "main"
+    let slots: [u32; 20] = [0u32; 20]
+    let short_slots: [u32; 19] = [0u32; 19]
+
+    let base_allocs = std.perf.heap_allocs()
+    let sink: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 8u64 {
+        let brc = shbuf_t_z_append_bytes(mut buf, 0u32, src, 4u32)
+        assert brc == 4i32
+
+        let drc = shbuf_t_z_append_u32_dec(mut buf, 4u32, 4294967295u32)
+        assert drc == 14i32
+
+        let src_rc = shbuf_t_z_append_swizzle(mut buf, 14u32, 0xE4u32, 0xFu32)
+        assert src_rc == 19i32
+
+        let prc = shbuf_t_z_pack_bindings(
+            0x8001u32, 1u32, 1u32, 0x5u32, mut slots,
+        )
+        assert prc == 1i32
+        assert slots[0] == 2u32
+        assert slots[1] == 2u32
+        assert slots[2] == 2u32
+        assert slots[3] == 6u32
+        assert slots[4] == 0u32
+        assert slots[19] == 1u32
+
+        // Error paths also stay within zero heap allocation.
+        let ebrc = shbuf_t_z_append_bytes(mut short, 2u32, src, 4u32)
+        assert ebrc == -1i32
+        let edrc = shbuf_t_z_append_u32_dec(mut short, 0u32, 12345u32)
+        assert edrc == -1i32
+        let esrc = shbuf_t_z_append_swizzle(mut short, 0u32, 0xE4u32, 0xFu32)
+        assert esrc == -1i32
+        let eprc = shbuf_t_z_pack_bindings(
+            0xFFFFu32, 1u32, 1u32, 0xFu32, mut short_slots,
+        )
+        assert eprc == -1i32
+
+        sink = sink.wrapping_add(brc.to_u64())
+        sink = sink.wrapping_add(drc.to_u64())
+        sink = sink.wrapping_add(src_rc.to_u64())
+        sink = sink.wrapping_add(prc.to_u64())
+        sink = sink.wrapping_add(slots[3].to_u64())
+        k += 1u64
+    }
+    assert std.perf.heap_allocs() - base_allocs == 0u64
+    assert sink > 0u64
+}

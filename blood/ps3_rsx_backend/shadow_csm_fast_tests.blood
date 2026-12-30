@@ -1,0 +1,1188 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, NaN-Safety, OOB & Zero-Alloc Budget Tests for
+// shadow_csm_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn csm_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn csm_t_mat4_mul_vec4(m: [f32], v: [f32]) -> [f32; 4] {
+    [
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2] + m[3] * v[3],
+        m[4] * v[0] + m[5] * v[1] + m[6] * v[2] + m[7] * v[3],
+        m[8] * v[0] + m[9] * v[1] + m[10] * v[2] + m[11] * v[3],
+        m[12] * v[0] + m[13] * v[1] + m[14] * v[2] + m[15] * v[3],
+    ]
+}
+
+// Brute-force reference: transform all 8 AABB corners and take min/max.
+@overflow(wrap)
+priv fn csm_t_ref_transform_aabb(
+    mat16: [f32],
+    in_min3: [f32],
+    in_max3: [f32],
+) -> ([f32; 3], [f32; 3]) {
+    let lo: [f32; 3] = [1.0e30f32, 1.0e30f32, 1.0e30f32]
+    let hi: [f32; 3] = [-1.0e30f32, -1.0e30f32, -1.0e30f32]
+    let ix: u64 = 0u64
+    while ix < 2u64 {
+        let iy: u64 = 0u64
+        while iy < 2u64 {
+            let iz: u64 = 0u64
+            while iz < 2u64 {
+                let x = if ix == 0u64 { in_min3[0] } else { in_max3[0] }
+                let y = if iy == 0u64 { in_min3[1] } else { in_max3[1] }
+                let z = if iz == 0u64 { in_min3[2] } else { in_max3[2] }
+                let p = csm_t_mat4_mul_vec4(mat16, [x, y, z, 1.0f32])
+                if p[0] < lo[0] { lo[0] = p[0] }
+                if p[1] < lo[1] { lo[1] = p[1] }
+                if p[2] < lo[2] { lo[2] = p[2] }
+                if p[0] > hi[0] { hi[0] = p[0] }
+                if p[1] > hi[1] { hi[1] = p[1] }
+                if p[2] > hi[2] { hi[2] = p[2] }
+                iz += 1u64
+            }
+            iy += 1u64
+        }
+        ix += 1u64
+    }
+    (lo, hi)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn csm_t_zero_alloc_splits(
+    near_z: f32,
+    far_z: f32,
+    lambda: f32,
+    cascade_count: u32,
+    mut out_splits: [f32],
+) -> i32 {
+    native_rsx_csm_compute_splits(
+        near_z,
+        far_z,
+        lambda,
+        cascade_count,
+        mut out_splits,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn csm_t_zero_alloc_ortho(
+    min_xyz: [f32],
+    max_xyz: [f32],
+    map_res: u32,
+    mut out_mat16: [f32],
+) -> i32 {
+    native_rsx_ortho_texel_snap_mat4(
+        min_xyz,
+        max_xyz,
+        map_res,
+        mut out_mat16,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn csm_t_zero_alloc_transform(
+    mat16: [f32],
+    in_min3: [f32],
+    in_max3: [f32],
+    mut out_min3: [f32],
+    mut out_max3: [f32],
+) -> i32 {
+    native_rsx_transform_aabb_mat4_f32x4(
+        mat16,
+        in_min3,
+        in_max3,
+        mut out_min3,
+        mut out_max3,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn csm_t_zero_alloc_cull(
+    light_min3: [f32],
+    light_max3: [f32],
+    caster_min_xyz: [f32],
+    caster_max_xyz: [f32],
+    count: u32,
+    mut out_vis: [u8],
+) -> i32 {
+    native_rsx_cull_shadow_casters_batch(
+        light_min3,
+        light_max3,
+        caster_min_xyz,
+        caster_max_xyz,
+        count,
+        mut out_vis,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: Practical Split Scheme cascade splits
+// ----------------------------------------------------------------------------
+
+test "shadow_csm_compute_splits uniform, log, blended and cascade counts" {
+    // lambda = 0 => purely uniform splits over near=1..far=101.
+    let uni: [f32; 8] = [-7.0f32; 8]
+    let rc_uni = native_rsx_csm_compute_splits(
+        1.0f32,
+        101.0f32,
+        0.0f32,
+        4u32,
+        mut uni,
+    )
+    assert rc_uni == 4i32
+    assert uni[0] == 26.0f32
+    assert uni[1] == 51.0f32
+    assert uni[2] == 76.0f32
+    assert uni[3] == 101.0f32
+    let i: u64 = 4u64
+    while i < 8u64 {
+        assert uni[i] == -7.0f32
+        i += 1u64
+    }
+
+    // lambda = 1 => purely logarithmic splits.
+    let log_s: [f32; 4] = [-7.0f32; 4]
+    let rc_log = native_rsx_csm_compute_splits(
+        1.0f32,
+        101.0f32,
+        1.0f32,
+        4u32,
+        mut log_s,
+    )
+    assert rc_log == 4i32
+    assert csm_t_approx(log_s[0], 3.1701539f32, 1.0e-4f32)
+    assert csm_t_approx(log_s[1], 10.049876f32, 1.0e-4f32)
+    assert csm_t_approx(log_s[2], 31.859652f32, 1.0e-4f32)
+    assert log_s[3] == 101.0f32
+    // Log splits have a constant ratio (far/near)^(1/4).
+    let ratio = std.f32.pow(101.0f32, 0.25f32)
+    assert csm_t_approx(log_s[1] / log_s[0], ratio, 1.0e-3f32)
+    assert csm_t_approx(log_s[2] / log_s[1], ratio, 1.0e-3f32)
+
+    // lambda = 0.5 => exact blend of uniform and log.
+    let blend: [f32; 4] = [-7.0f32; 4]
+    let rc_blend = native_rsx_csm_compute_splits(
+        1.0f32,
+        101.0f32,
+        0.5f32,
+        4u32,
+        mut blend,
+    )
+    assert rc_blend == 4i32
+    assert csm_t_approx(blend[0], 14.585077f32, 1.0e-4f32)
+    assert csm_t_approx(blend[1], 30.524937f32, 1.0e-4f32)
+    assert csm_t_approx(blend[2], 53.929826f32, 1.0e-4f32)
+    assert blend[3] == 101.0f32
+
+    // Non-unit near, 3 cascades, lambda = 0.75.
+    let blend3: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_csm_compute_splits(
+        0.5f32,
+        500.0f32,
+        0.75f32,
+        3u32,
+        mut blend3,
+    ) == 3i32
+    assert csm_t_approx(blend3[0], 45.5f32, 1.0e-3f32)
+    assert csm_t_approx(blend3[1], 120.875f32, 1.0e-3f32)
+    assert blend3[2] == 500.0f32
+    assert blend3[3] == -7.0f32
+
+    // Single cascade always ends exactly at far_z.
+    let one: [f32; 1] = [-7.0f32; 1]
+    let lam: u64 = 0u64
+    while lam < 3u64 {
+        let lv = if lam == 0u64 {
+            0.0f32
+        } else if lam == 1u64 {
+            1.0f32
+        } else {
+            0.5f32
+        }
+        assert native_rsx_csm_compute_splits(
+            0.1f32,
+            500.0f32,
+            lv,
+            1u32,
+            mut one,
+        ) == 1i32
+        assert one[0] == 500.0f32
+        lam += 1u64
+    }
+
+    // Every cascade count 2..8 is monotonic, inside (near, far] and pins far.
+    let n: u32 = 2u32
+    while n <= 8u32 {
+        let splits: [f32; 8] = [-7.0f32; 8]
+        assert native_rsx_csm_compute_splits(
+            0.25f32,
+            250.0f32,
+            0.5f32,
+            n,
+            mut splits,
+        ) == n.to_i32()
+        let prev: f32 = 0.25f32
+        let k: u64 = 0u64
+        while k < n.to_u64() {
+            assert splits[k] > prev
+            assert splits[k] <= 250.0f32
+            prev = splits[k]
+            k += 1u64
+        }
+        assert splits[n.to_u64() - 1u64] == 250.0f32
+        // Slots past cascade_count stay untouched.
+        while k < 8u64 {
+            assert splits[k] == -7.0f32
+            k += 1u64
+        }
+        n += 1u32
+    }
+
+    // Out-of-range lambda clamps to [0, 1].
+    let clamped_lo: [f32; 4] = [-7.0f32; 4]
+    let clamped_hi: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_csm_compute_splits(
+        1.0f32,
+        101.0f32,
+        -3.0f32,
+        4u32,
+        mut clamped_lo,
+    ) == 4i32
+    assert native_rsx_csm_compute_splits(
+        1.0f32,
+        101.0f32,
+        2.5f32,
+        4u32,
+        mut clamped_hi,
+    ) == 4i32
+    assert clamped_lo[0] == 26.0f32
+    assert clamped_lo[3] == 101.0f32
+    assert csm_t_approx(clamped_hi[0], 3.1701539f32, 1.0e-4f32)
+    assert clamped_hi[3] == 101.0f32
+}
+
+test "shadow_csm_compute_splits OOB and invalid inputs" {
+    let out: [f32; 8] = [-7.0f32; 8]
+
+    // Cascade count out of 1..8.
+    assert native_rsx_csm_compute_splits(
+        1.0f32,
+        100.0f32,
+        0.5f32,
+        0u32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_csm_compute_splits(
+        1.0f32,
+        100.0f32,
+        0.5f32,
+        9u32,
+        mut out,
+    ) == -1i32
+
+    // Output slice too short for 4 cascades (3 slots).
+    let short_out: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_csm_compute_splits(
+        1.0f32,
+        100.0f32,
+        0.5f32,
+        4u32,
+        mut short_out,
+    ) == -1i32
+    let s: u64 = 0u64
+    while s < 3u64 {
+        assert short_out[s] == -7.0f32
+        s += 1u64
+    }
+
+    // Invalid depth ranges.
+    assert native_rsx_csm_compute_splits(
+        0.0f32,
+        100.0f32,
+        0.5f32,
+        4u32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_csm_compute_splits(
+        -1.0f32,
+        100.0f32,
+        0.5f32,
+        4u32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_csm_compute_splits(
+        100.0f32,
+        100.0f32,
+        0.5f32,
+        4u32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_csm_compute_splits(
+        100.0f32,
+        10.0f32,
+        0.5f32,
+        4u32,
+        mut out,
+    ) == -1i32
+
+    // Non-finite depth or lambda.
+    assert native_rsx_csm_compute_splits(
+        std.f32.NAN,
+        100.0f32,
+        0.5f32,
+        4u32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_csm_compute_splits(
+        1.0f32,
+        std.f32.NAN,
+        0.5f32,
+        4u32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_csm_compute_splits(
+        1.0f32,
+        100.0f32,
+        std.f32.NAN,
+        4u32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_csm_compute_splits(
+        std.f32.INFINITY,
+        100.0f32,
+        0.5f32,
+        4u32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_csm_compute_splits(
+        1.0f32,
+        std.f32.INFINITY,
+        0.5f32,
+        4u32,
+        mut out,
+    ) == -1i32
+
+    // No rejected call touched the output.
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert out[i] == -7.0f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: texel-snapped orthographic projection matrix
+// ----------------------------------------------------------------------------
+
+test "shadow_csm_ortho_texel_snap_mat4 layout and depth bounds" {
+    let min_b: [f32; 3] = [-10.0f32, -5.0f32, -3.0f32]
+    let max_b: [f32; 3] = [10.0f32, 5.0f32, 17.0f32]
+    let m: [f32; 16] = [-7.0f32; 16]
+    assert native_rsx_ortho_texel_snap_mat4(
+        min_b,
+        max_b,
+        1024u32,
+        mut m,
+    ) == 0i32
+
+    // Row-major scale/translation layout.
+    assert csm_t_approx(m[0], 0.1f32, 1.0e-6f32)    // 2 / width(20)
+    assert csm_t_approx(m[5], 0.2f32, 1.0e-6f32)    // 2 / height(10)
+    assert csm_t_approx(m[10], 0.05f32, 1.0e-6f32)  // 1 / depth(20)
+    assert csm_t_approx(m[11], 0.15f32, 1.0e-6f32)  // -min_z / depth
+    assert m[15] == 1.0f32
+    assert m[1] == 0.0f32 && m[2] == 0.0f32
+    assert m[4] == 0.0f32 && m[6] == 0.0f32
+    assert m[8] == 0.0f32 && m[9] == 0.0f32
+    assert m[12] == 0.0f32 && m[13] == 0.0f32 && m[14] == 0.0f32
+
+    // Depth maps [min_z, max_z] exactly to [0, 1].
+    let p_near = csm_t_mat4_mul_vec4(m, [0.0f32, 0.0f32, -3.0f32, 1.0f32])
+    let p_far = csm_t_mat4_mul_vec4(m, [0.0f32, 0.0f32, 17.0f32, 1.0f32])
+    assert csm_t_approx(p_near[2], 0.0f32, 1.0e-6f32)
+    assert csm_t_approx(p_far[2], 1.0f32, 1.0e-6f32)
+
+    // Centered bounds snap to exact zero clip translation and map corners
+    // to [-1, 1] in x/y.
+    assert csm_t_approx(m[3], 0.0f32, 1.0e-6f32)
+    assert csm_t_approx(m[7], 0.0f32, 1.0e-6f32)
+    let p_min = csm_t_mat4_mul_vec4(m, [-10.0f32, -5.0f32, -3.0f32, 1.0f32])
+    let p_max = csm_t_mat4_mul_vec4(m, [10.0f32, 5.0f32, 17.0f32, 1.0f32])
+    assert csm_t_approx(p_min[0], -1.0f32, 1.0e-5f32)
+    assert csm_t_approx(p_min[1], -1.0f32, 1.0e-5f32)
+    assert csm_t_approx(p_max[0], 1.0f32, 1.0e-5f32)
+    assert csm_t_approx(p_max[1], 1.0f32, 1.0e-5f32)
+
+    // Non-square, off-center bounds: bounds stay covered within one texel and
+    // the world origin lands on a whole texel boundary.
+    let min_b2: [f32; 3] = [-7.0f32, -3.0f32, -2.0f32]
+    let max_b2: [f32; 3] = [13.0f32, 9.0f32, 18.0f32]
+    let res2: u32 = 2048u32
+    let m2: [f32; 16] = [-7.0f32; 16]
+    assert native_rsx_ortho_texel_snap_mat4(
+        min_b2,
+        max_b2,
+        res2,
+        mut m2,
+    ) == 0i32
+    assert csm_t_approx(m2[0], 0.1f32, 1.0e-6f32)
+    assert csm_t_approx(m2[5], 1.0f32 / 6.0f32, 1.0e-6f32)
+    assert csm_t_approx(m2[10], 0.05f32, 1.0e-6f32)
+    assert csm_t_approx(m2[11], 0.1f32, 1.0e-6f32)  // 2 / 20
+    let p2_min = csm_t_mat4_mul_vec4(m2, [-7.0f32, -3.0f32, -2.0f32, 1.0f32])
+    let p2_max = csm_t_mat4_mul_vec4(m2, [13.0f32, 9.0f32, 18.0f32, 1.0f32])
+    let texel_clip = 2.0f32 / res2.to_f32()
+    assert csm_t_approx(p2_min[2], 0.0f32, 1.0e-6f32)
+    assert csm_t_approx(p2_max[2], 1.0f32, 1.0e-6f32)
+    assert csm_t_approx(p2_min[0], -1.0f32, texel_clip + 1.0e-5f32)
+    assert csm_t_approx(p2_max[0], 1.0f32, texel_clip + 1.0e-5f32)
+    assert csm_t_approx(p2_min[1], -1.0f32, texel_clip + 1.0e-5f32)
+    assert csm_t_approx(p2_max[1], 1.0f32, texel_clip + 1.0e-5f32)
+    // Origin pixel coordinate is an integer texel boundary.
+    let res_f = res2.to_f32()
+    let px = (m2[3] * 0.5f32 + 0.5f32) * res_f
+    let py = (m2[7] * 0.5f32 + 0.5f32) * res_f
+    assert csm_t_approx(px, std.f32.round(px), 1.0e-2f32)
+    assert csm_t_approx(py, std.f32.round(py), 1.0e-2f32)
+}
+
+test "shadow_csm_ortho_texel_snap_mat4 stable across sub-texel movement" {
+    let res: u32 = 1024u32
+    let base_min: [f32; 3] = [-10.0f32, -10.0f32, 0.0f32]
+    let base_max: [f32; 3] = [10.0f32, 10.0f32, 20.0f32]
+    let base: [f32; 16] = [0.0f32; 16]
+    assert native_rsx_ortho_texel_snap_mat4(
+        base_min,
+        base_max,
+        res,
+        mut base,
+    ) == 0i32
+    assert csm_t_approx(base[3], 0.0f32, 1.0e-6f32)
+    assert csm_t_approx(base[7], 0.0f32, 1.0e-6f32)
+
+    // Move the light-space box by 0.1 texel: snapped translation is unchanged.
+    let texel = 20.0f32 / 1024.0f32
+    let d1 = 0.1f32 * texel
+    let small_min: [f32; 3] = [-10.0f32 + d1, -10.0f32 + d1, 0.0f32]
+    let small_max: [f32; 3] = [10.0f32 + d1, 10.0f32 + d1, 20.0f32]
+    let m1: [f32; 16] = [0.0f32; 16]
+    assert native_rsx_ortho_texel_snap_mat4(
+        small_min,
+        small_max,
+        res,
+        mut m1,
+    ) == 0i32
+    assert csm_t_approx(m1[3], base[3], 1.0e-6f32)
+    assert csm_t_approx(m1[7], base[7], 1.0e-6f32)
+    // Scales are unchanged; only the snapped translation is quantized.
+    assert m1[0] == base[0]
+    assert m1[5] == base[5]
+    assert m1[10] == base[10]
+    assert m1[11] == base[11]
+
+    // Moving 0.6 texel crosses the rounding boundary by exactly one texel
+    // in clip space (2 / map_res).
+    let d2 = 0.6f32 * texel
+    let cross_min: [f32; 3] = [-10.0f32 + d2, -10.0f32 + d2, 0.0f32]
+    let cross_max: [f32; 3] = [10.0f32 + d2, 10.0f32 + d2, 20.0f32]
+    let m2: [f32; 16] = [0.0f32; 16]
+    assert native_rsx_ortho_texel_snap_mat4(
+        cross_min,
+        cross_max,
+        res,
+        mut m2,
+    ) == 0i32
+    assert csm_t_approx(m2[3], -2.0f32 / 1024.0f32, 1.0e-6f32)
+    assert csm_t_approx(m2[7], -2.0f32 / 1024.0f32, 1.0e-6f32)
+
+    // Snapping preserves the integer texel grid: the snapped translation
+    // always corresponds to a whole pixel coordinate.
+    let px = (m2[3] * 0.5f32 + 0.5f32) * res.to_f32()
+    let py = (m2[7] * 0.5f32 + 0.5f32) * res.to_f32()
+    assert csm_t_approx(px, std.f32.round(px), 1.0e-2f32)
+    assert csm_t_approx(py, std.f32.round(py), 1.0e-2f32)
+}
+
+test "shadow_csm_ortho_texel_snap_mat4 OOB and invalid inputs" {
+    let min_b: [f32; 3] = [-1.0f32, -1.0f32, -1.0f32]
+    let max_b: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let out: [f32; 16] = [-7.0f32; 16]
+
+    let short_min: [f32; 2] = [-1.0f32; 2]
+    let short_max: [f32; 2] = [1.0f32; 2]
+    let short_out: [f32; 15] = [-7.0f32; 15]
+
+    assert native_rsx_ortho_texel_snap_mat4(
+        short_min,
+        max_b,
+        512u32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_ortho_texel_snap_mat4(
+        min_b,
+        short_max,
+        512u32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_ortho_texel_snap_mat4(
+        min_b,
+        max_b,
+        512u32,
+        mut short_out,
+    ) == -1i32
+    // Zero resolution.
+    assert native_rsx_ortho_texel_snap_mat4(
+        min_b,
+        max_b,
+        0u32,
+        mut out,
+    ) == -1i32
+
+    // Degenerate / inverted bounds on each axis.
+    let eq_min: [f32; 3] = [0.0f32, -1.0f32, -1.0f32]
+    let eq_max: [f32; 3] = [0.0f32, 1.0f32, 1.0f32]
+    assert native_rsx_ortho_texel_snap_mat4(
+        eq_min,
+        eq_max,
+        512u32,
+        mut out,
+    ) == -1i32
+    let inv_y_min: [f32; 3] = [-1.0f32, 2.0f32, -1.0f32]
+    let inv_y_max: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    assert native_rsx_ortho_texel_snap_mat4(
+        inv_y_min,
+        inv_y_max,
+        512u32,
+        mut out,
+    ) == -1i32
+    let inv_z_min: [f32; 3] = [-1.0f32, -1.0f32, 3.0f32]
+    let inv_z_max: [f32; 3] = [1.0f32, 1.0f32, 2.0f32]
+    assert native_rsx_ortho_texel_snap_mat4(
+        inv_z_min,
+        inv_z_max,
+        512u32,
+        mut out,
+    ) == -1i32
+
+    // NaN and infinite bounds.
+    let nan_min: [f32; 3] = [std.f32.NAN, -1.0f32, -1.0f32]
+    let nan_max: [f32; 3] = [std.f32.NAN, 1.0f32, 1.0f32]
+    assert native_rsx_ortho_texel_snap_mat4(
+        nan_min,
+        max_b,
+        512u32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_ortho_texel_snap_mat4(
+        min_b,
+        nan_max,
+        512u32,
+        mut out,
+    ) == -1i32
+    let inf_max: [f32; 3] = [std.f32.INFINITY, 1.0f32, 1.0f32]
+    assert native_rsx_ortho_texel_snap_mat4(
+        min_b,
+        inf_max,
+        512u32,
+        mut out,
+    ) == -1i32
+
+    // Nothing was written by any rejected call.
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert out[i] == -7.0f32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 15u64 {
+        assert short_out[i] == -7.0f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: Arvo AABB transform under an arbitrary 4x4 matrix
+// ----------------------------------------------------------------------------
+
+test "shadow_csm_transform_aabb_mat4 identity, translation, rotation and mirror" {
+    let in_min: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let in_max: [f32; 3] = [4.0f32, 6.0f32, 8.0f32]
+    let out_min: [f32; 3] = [0.0f32; 3]
+    let out_max: [f32; 3] = [0.0f32; 3]
+
+    // Identity leaves the box unchanged.
+    let ident: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    assert native_rsx_transform_aabb_mat4_f32x4(
+        ident,
+        in_min,
+        in_max,
+        mut out_min,
+        mut out_max,
+    ) == 0i32
+    assert csm_t_approx(out_min[0], 1.0f32, 1.0e-6f32)
+    assert csm_t_approx(out_min[1], 2.0f32, 1.0e-6f32)
+    assert csm_t_approx(out_min[2], 3.0f32, 1.0e-6f32)
+    assert csm_t_approx(out_max[0], 4.0f32, 1.0e-6f32)
+    assert csm_t_approx(out_max[1], 6.0f32, 1.0e-6f32)
+    assert csm_t_approx(out_max[2], 8.0f32, 1.0e-6f32)
+
+    // Translation lives in column 3 (indices 3, 7, 11).
+    let trans: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 10.0f32,
+        0.0f32, 1.0f32, 0.0f32, -5.0f32,
+        0.0f32, 0.0f32, 1.0f32, 2.5f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    assert native_rsx_transform_aabb_mat4_f32x4(
+        trans,
+        in_min,
+        in_max,
+        mut out_min,
+        mut out_max,
+    ) == 0i32
+    assert csm_t_approx(out_min[0], 11.0f32, 1.0e-6f32)
+    assert csm_t_approx(out_min[1], -3.0f32, 1.0e-6f32)
+    assert csm_t_approx(out_min[2], 5.5f32, 1.0e-6f32)
+    assert csm_t_approx(out_max[0], 14.0f32, 1.0e-6f32)
+    assert csm_t_approx(out_max[1], 1.0f32, 1.0e-6f32)
+    assert csm_t_approx(out_max[2], 10.5f32, 1.0e-6f32)
+
+    // 90-degree rotation about +Z: (x, y) -> (-y, x).
+    // center (2.5, 4, 5.5) -> (-4, 2.5, 5.5); extent (1.5, 2, 2.5)
+    // -> (2, 1.5, 2.5), so min = (-6, 1, 3), max = (-2, 4, 8).
+    let rot90: [f32; 16] = [
+        0.0f32, -1.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    assert native_rsx_transform_aabb_mat4_f32x4(
+        rot90,
+        in_min,
+        in_max,
+        mut out_min,
+        mut out_max,
+    ) == 0i32
+    assert csm_t_approx(out_min[0], -6.0f32, 1.0e-5f32)
+    assert csm_t_approx(out_min[1], 1.0f32, 1.0e-5f32)
+    assert csm_t_approx(out_min[2], 3.0f32, 1.0e-5f32)
+    assert csm_t_approx(out_max[0], -2.0f32, 1.0e-5f32)
+    assert csm_t_approx(out_max[1], 4.0f32, 1.0e-5f32)
+    assert csm_t_approx(out_max[2], 8.0f32, 1.0e-5f32)
+
+    // Mirroring (-2 on X) still yields ordered min/max via |M| * e.
+    let mirror: [f32; 16] = [
+        -2.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    assert native_rsx_transform_aabb_mat4_f32x4(
+        mirror,
+        in_min,
+        in_max,
+        mut out_min,
+        mut out_max,
+    ) == 0i32
+    assert csm_t_approx(out_min[0], -8.0f32, 1.0e-5f32)
+    assert csm_t_approx(out_max[0], -2.0f32, 1.0e-5f32)
+    assert csm_t_approx(out_min[1], 2.0f32, 1.0e-5f32)
+    assert csm_t_approx(out_max[1], 6.0f32, 1.0e-5f32)
+    assert csm_t_approx(out_min[2], 3.0f32, 1.0e-5f32)
+    assert csm_t_approx(out_max[2], 8.0f32, 1.0e-5f32)
+
+    // Degenerate point AABB stays a point at the transformed location.
+    let pt_min: [f32; 3] = [2.0f32, -1.0f32, 0.5f32]
+    let pt_max: [f32; 3] = [2.0f32, -1.0f32, 0.5f32]
+    assert native_rsx_transform_aabb_mat4_f32x4(
+        trans,
+        pt_min,
+        pt_max,
+        mut out_min,
+        mut out_max,
+    ) == 0i32
+    assert csm_t_approx(out_min[0], 12.0f32, 1.0e-5f32)
+    assert csm_t_approx(out_min[1], -6.0f32, 1.0e-5f32)
+    assert csm_t_approx(out_min[2], 3.0f32, 1.0e-5f32)
+    assert csm_t_approx(out_max[0], out_min[0], 1.0e-5f32)
+    assert csm_t_approx(out_max[1], out_min[1], 1.0e-5f32)
+    assert csm_t_approx(out_max[2], out_min[2], 1.0e-5f32)
+}
+
+test "shadow_csm_transform_aabb_mat4 matches 8-corner reference under rotation+translation+scale" {
+    // 3-4-5 rotation (cos=0.8, sin=0.6), non-uniform Z scale, translation.
+    let mat: [f32; 16] = [
+        0.8f32, -0.6f32, 0.0f32, 3.0f32,
+        0.6f32, 0.8f32, 0.0f32, -2.0f32,
+        0.0f32, 0.0f32, 1.5f32, 4.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let in_min: [f32; 3] = [-2.0f32, -1.0f32, -3.0f32]
+    let in_max: [f32; 3] = [4.0f32, 5.0f32, 2.0f32]
+    let out_min: [f32; 3] = [0.0f32; 3]
+    let out_max: [f32; 3] = [0.0f32; 3]
+    assert native_rsx_transform_aabb_mat4_f32x4(
+        mat,
+        in_min,
+        in_max,
+        mut out_min,
+        mut out_max,
+    ) == 0i32
+
+    let (ref_min, ref_max) = csm_t_ref_transform_aabb(mat, in_min, in_max)
+    let a: u64 = 0u64
+    while a < 3u64 {
+        assert csm_t_approx(out_min[a], ref_min[a], 1.0e-4f32)
+        assert csm_t_approx(out_max[a], ref_max[a], 1.0e-4f32)
+        assert out_min[a] <= out_max[a]
+        a += 1u64
+    }
+}
+
+test "shadow_csm_transform_aabb_mat4 OOB safety" {
+    let mat: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let in_min: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let in_max: [f32; 3] = [4.0f32, 5.0f32, 6.0f32]
+    let out_min: [f32; 3] = [-9.0f32; 3]
+    let out_max: [f32; 3] = [-9.0f32; 3]
+
+    let short_mat: [f32; 15] = [0.0f32; 15]
+    let short_min: [f32; 2] = [1.0f32; 2]
+    let short_max: [f32; 2] = [4.0f32; 2]
+    let short_out_min: [f32; 2] = [-9.0f32; 2]
+    let short_out_max: [f32; 2] = [-9.0f32; 2]
+
+    assert native_rsx_transform_aabb_mat4_f32x4(
+        short_mat,
+        in_min,
+        in_max,
+        mut out_min,
+        mut out_max,
+    ) == -1i32
+    assert native_rsx_transform_aabb_mat4_f32x4(
+        mat,
+        short_min,
+        in_max,
+        mut out_min,
+        mut out_max,
+    ) == -1i32
+    assert native_rsx_transform_aabb_mat4_f32x4(
+        mat,
+        in_min,
+        short_max,
+        mut out_min,
+        mut out_max,
+    ) == -1i32
+    assert native_rsx_transform_aabb_mat4_f32x4(
+        mat,
+        in_min,
+        in_max,
+        mut short_out_min,
+        mut out_max,
+    ) == -1i32
+    assert native_rsx_transform_aabb_mat4_f32x4(
+        mat,
+        in_min,
+        in_max,
+        mut out_min,
+        mut short_out_max,
+    ) == -1i32
+
+    let i: u64 = 0u64
+    while i < 3u64 {
+        assert out_min[i] == -9.0f32
+        assert out_max[i] == -9.0f32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 2u64 {
+        assert short_out_min[i] == -9.0f32
+        assert short_out_max[i] == -9.0f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: shadow-caster AABB batch culling
+// ----------------------------------------------------------------------------
+
+test "shadow_csm_cull_shadow_casters_batch overlap, touching and disjoint boxes" {
+    let light_min: [f32; 3] = [-10.0f32, -10.0f32, 0.0f32]
+    let light_max: [f32; 3] = [10.0f32, 10.0f32, 20.0f32]
+
+    let caster_min: [f32; 33] = [
+        -1.0f32, -1.0f32, 1.0f32,       // 0 inside
+        -15.0f32, -2.0f32, 1.0f32,      // 1 overlaps left
+        -20.0f32, -2.0f32, 1.0f32,      // 2 disjoint left
+        -15.0f32, -2.0f32, 1.0f32,      // 3 touching left boundary
+        11.0f32, -1.0f32, 1.0f32,       // 4 disjoint right
+        9.0f32, -1.0f32, 1.0f32,        // 5 overlaps right
+        0.0f32, 11.0f32, 1.0f32,        // 6 disjoint above y
+        -1.0f32, -1.0f32, -5.0f32,      // 7 disjoint below z
+        -1.0f32, -1.0f32, 19.0f32,      // 8 touching far z
+        -1.0f32, -1.0f32, 20.5f32,      // 9 disjoint beyond far z
+        -100.0f32, -100.0f32, -100.0f32, // 10 contains light box
+    ]
+    let caster_max: [f32; 33] = [
+        1.0f32, 1.0f32, 2.0f32,         // 0
+        -5.0f32, 2.0f32, 3.0f32,        // 1
+        -11.0f32, 2.0f32, 3.0f32,       // 2
+        -10.0f32, 2.0f32, 3.0f32,       // 3
+        12.0f32, 1.0f32, 2.0f32,        // 4
+        11.0f32, 1.0f32, 2.0f32,        // 5
+        1.0f32, 12.0f32, 2.0f32,        // 6
+        1.0f32, 1.0f32, -0.5f32,        // 7
+        1.0f32, 1.0f32, 20.0f32,        // 8
+        1.0f32, 1.0f32, 21.0f32,        // 9
+        100.0f32, 100.0f32, 100.0f32,   // 10
+    ]
+    let out: [u8; 14] = [0xAAu8; 14]
+    let rc = native_rsx_cull_shadow_casters_batch(
+        light_min,
+        light_max,
+        caster_min,
+        caster_max,
+        11u32,
+        mut out,
+    )
+    assert rc == 6i32
+    let expected: [u8; 11] = [
+        1u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 1u8, 0u8, 1u8,
+    ]
+    let i: u64 = 0u64
+    while i < 11u64 {
+        assert out[i] == expected[i]
+        i += 1u64
+    }
+    while i < 14u64 {
+        assert out[i] == 0xAAu8
+        i += 1u64
+    }
+
+    // Full SIMD block with all lanes visible.
+    let all_in_min: [f32; 12] = [
+        -1.0f32, -1.0f32, 1.0f32,
+        -2.0f32, -2.0f32, 2.0f32,
+        0.0f32, 0.0f32, 3.0f32,
+        1.0f32, 1.0f32, 4.0f32,
+    ]
+    let all_in_max: [f32; 12] = [
+        1.0f32, 1.0f32, 2.0f32,
+        2.0f32, 2.0f32, 3.0f32,
+        1.0f32, 1.0f32, 4.0f32,
+        2.0f32, 2.0f32, 5.0f32,
+    ]
+    let out_in: [u8; 4] = [0xAAu8; 4]
+    assert native_rsx_cull_shadow_casters_batch(
+        light_min,
+        light_max,
+        all_in_min,
+        all_in_max,
+        4u32,
+        mut out_in,
+    ) == 4i32
+    assert out_in[0] == 1u8
+    assert out_in[1] == 1u8
+    assert out_in[2] == 1u8
+    assert out_in[3] == 1u8
+
+    // Full SIMD block with all lanes culled.
+    let all_out_min: [f32; 12] = [
+        20.0f32, 0.0f32, 1.0f32,
+        -30.0f32, 0.0f32, 1.0f32,
+        0.0f32, 20.0f32, 1.0f32,
+        0.0f32, 0.0f32, 30.0f32,
+    ]
+    let all_out_max: [f32; 12] = [
+        21.0f32, 1.0f32, 2.0f32,
+        -29.0f32, 1.0f32, 2.0f32,
+        1.0f32, 21.0f32, 2.0f32,
+        1.0f32, 1.0f32, 31.0f32,
+    ]
+    let out_out: [u8; 4] = [0xAAu8; 4]
+    assert native_rsx_cull_shadow_casters_batch(
+        light_min,
+        light_max,
+        all_out_min,
+        all_out_max,
+        4u32,
+        mut out_out,
+    ) == 0i32
+    assert out_out[0] == 0u8
+    assert out_out[1] == 0u8
+    assert out_out[2] == 0u8
+    assert out_out[3] == 0u8
+}
+
+test "shadow_csm_cull_shadow_casters_batch NaN fail-closed and lane isolation" {
+    let light_min: [f32; 3] = [-10.0f32, -10.0f32, 0.0f32]
+    let light_max: [f32; 3] = [10.0f32, 10.0f32, 20.0f32]
+
+    // Lane 1 has a NaN min-x; only that lane is culled.
+    let cmin: [f32; 12] = [
+        -1.0f32, -1.0f32, 1.0f32,
+        std.f32.NAN, -1.0f32, 1.0f32,
+        -1.0f32, -1.0f32, 1.0f32,
+        -1.0f32, -1.0f32, 1.0f32,
+    ]
+    let cmax: [f32; 12] = [
+        1.0f32, 1.0f32, 2.0f32,
+        1.0f32, 1.0f32, 2.0f32,
+        1.0f32, 1.0f32, 2.0f32,
+        1.0f32, 1.0f32, 2.0f32,
+    ]
+    let out: [u8; 4] = [0xAAu8; 4]
+    assert native_rsx_cull_shadow_casters_batch(
+        light_min,
+        light_max,
+        cmin,
+        cmax,
+        4u32,
+        mut out,
+    ) == 3i32
+    assert out[0] == 1u8
+    assert out[1] == 0u8
+    assert out[2] == 1u8
+    assert out[3] == 1u8
+
+    // NaN max-z in the scalar tail fails closed.
+    let cmin5: [f32; 15] = [
+        -1.0f32, -1.0f32, 1.0f32,
+        -1.0f32, -1.0f32, 1.0f32,
+        -1.0f32, -1.0f32, 1.0f32,
+        -1.0f32, -1.0f32, 1.0f32,
+        -1.0f32, -1.0f32, 1.0f32,
+    ]
+    let cmax5: [f32; 15] = [
+        1.0f32, 1.0f32, 2.0f32,
+        1.0f32, 1.0f32, 2.0f32,
+        1.0f32, 1.0f32, 2.0f32,
+        1.0f32, 1.0f32, 2.0f32,
+        1.0f32, 1.0f32, std.f32.NAN,
+    ]
+    let out5: [u8; 5] = [0xAAu8; 5]
+    assert native_rsx_cull_shadow_casters_batch(
+        light_min,
+        light_max,
+        cmin5,
+        cmax5,
+        5u32,
+        mut out5,
+    ) == 4i32
+    assert out5[0] == 1u8
+    assert out5[1] == 1u8
+    assert out5[2] == 1u8
+    assert out5[3] == 1u8
+    assert out5[4] == 0u8
+
+    // A NaN light bound culls every caster (including the SIMD block).
+    let bad_light_max: [f32; 3] = [std.f32.NAN, 10.0f32, 20.0f32]
+    let out_nan_light: [u8; 4] = [0xAAu8; 4]
+    assert native_rsx_cull_shadow_casters_batch(
+        light_min,
+        bad_light_max,
+        cmin,
+        cmax,
+        4u32,
+        mut out_nan_light,
+    ) == 0i32
+    assert out_nan_light[0] == 0u8
+    assert out_nan_light[1] == 0u8
+    assert out_nan_light[2] == 0u8
+    assert out_nan_light[3] == 0u8
+
+    let bad_light_min: [f32; 3] = [-10.0f32, std.f32.NAN, 0.0f32]
+    let out_nan_min: [u8; 4] = [0xAAu8; 4]
+    assert native_rsx_cull_shadow_casters_batch(
+        bad_light_min,
+        light_max,
+        cmin,
+        cmax,
+        4u32,
+        mut out_nan_min,
+    ) == 0i32
+    assert out_nan_min[0] == 0u8
+    assert out_nan_min[1] == 0u8
+    assert out_nan_min[2] == 0u8
+    assert out_nan_min[3] == 0u8
+}
+
+test "shadow_csm_cull_shadow_casters_batch OOB and empty batch" {
+    let light_min: [f32; 3] = [-10.0f32, -10.0f32, 0.0f32]
+    let light_max: [f32; 3] = [10.0f32, 10.0f32, 20.0f32]
+    let cmin: [f32; 12] = [-1.0f32; 12]
+    let cmax: [f32; 12] = [1.0f32; 12]
+    let out: [u8; 4] = [0x5Au8; 4]
+
+    let short_light_min: [f32; 2] = [-10.0f32; 2]
+    let short_light_max: [f32; 2] = [10.0f32; 2]
+    let short_cmin: [f32; 8] = [-1.0f32; 8]
+    let short_cmax: [f32; 8] = [1.0f32; 8]
+
+    assert native_rsx_cull_shadow_casters_batch(
+        short_light_min,
+        light_max,
+        cmin,
+        cmax,
+        2u32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_cull_shadow_casters_batch(
+        light_min,
+        short_light_max,
+        cmin,
+        cmax,
+        2u32,
+        mut out,
+    ) == -1i32
+    // 3 casters need 9 floats; only 8 supplied.
+    assert native_rsx_cull_shadow_casters_batch(
+        light_min,
+        light_max,
+        short_cmin,
+        cmax,
+        3u32,
+        mut out,
+    ) == -1i32
+    assert native_rsx_cull_shadow_casters_batch(
+        light_min,
+        light_max,
+        cmin,
+        short_cmax,
+        3u32,
+        mut out,
+    ) == -1i32
+    // Output slice too short for 5 casters (has 4).
+    assert native_rsx_cull_shadow_casters_batch(
+        light_min,
+        light_max,
+        cmin,
+        cmax,
+        5u32,
+        mut out,
+    ) == -1i32
+    // Count beyond i32 return range.
+    assert native_rsx_cull_shadow_casters_batch(
+        light_min,
+        light_max,
+        cmin,
+        cmax,
+        0x80000000u32,
+        mut out,
+    ) == -1i32
+
+    // No rejected call touched the output slice.
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert out[i] == 0x5Au8
+        i += 1u64
+    }
+
+    // Empty batch succeeds without writing.
+    assert native_rsx_cull_shadow_casters_batch(
+        light_min,
+        light_max,
+        cmin,
+        cmax,
+        0u32,
+        mut out,
+    ) == 0i32
+    i = 0u64
+    while i < 4u64 {
+        assert out[i] == 0x5Au8
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "shadow_csm_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // Cascade splits.
+    let splits: [f32; 4] = [-7.0f32; 4]
+    assert csm_t_zero_alloc_splits(
+        0.1f32,
+        500.0f32,
+        0.5f32,
+        4u32,
+        mut splits,
+    ) == 4i32
+    assert splits[3] == 500.0f32
+
+    // Texel-snapped ortho matrix.
+    let min_b: [f32; 3] = [-5.0f32, -5.0f32, -5.0f32]
+    let max_b: [f32; 3] = [5.0f32, 5.0f32, 5.0f32]
+    let mat: [f32; 16] = [-7.0f32; 16]
+    assert csm_t_zero_alloc_ortho(
+        min_b,
+        max_b,
+        512u32,
+        mut mat,
+    ) == 0i32
+    assert csm_t_approx(mat[10], 0.1f32, 1.0e-6f32)
+    assert csm_t_approx(mat[11], 0.5f32, 1.0e-6f32)
+
+    // Arvo AABB transform.
+    let ident: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let in_min: [f32; 3] = [-1.0f32, -2.0f32, -3.0f32]
+    let in_max: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let out_min: [f32; 3] = [0.0f32; 3]
+    let out_max: [f32; 3] = [0.0f32; 3]
+    assert csm_t_zero_alloc_transform(
+        ident,
+        in_min,
+        in_max,
+        mut out_min,
+        mut out_max,
+    ) == 0i32
+    assert csm_t_approx(out_min[0], -1.0f32, 1.0e-6f32)
+    assert csm_t_approx(out_max[2], 3.0f32, 1.0e-6f32)
+
+    // Shadow-caster batch culling.
+    let light_min: [f32; 3] = [-10.0f32, -10.0f32, 0.0f32]
+    let light_max: [f32; 3] = [10.0f32, 10.0f32, 20.0f32]
+    let cmin: [f32; 6] = [
+        -1.0f32, -1.0f32, 1.0f32,
+        20.0f32, 20.0f32, 1.0f32,
+    ]
+    let cmax: [f32; 6] = [
+        1.0f32, 1.0f32, 2.0f32,
+        21.0f32, 21.0f32, 2.0f32,
+    ]
+    let vis: [u8; 2] = [0xAAu8; 2]
+    assert csm_t_zero_alloc_cull(
+        light_min,
+        light_max,
+        cmin,
+        cmax,
+        2u32,
+        mut vis,
+    ) == 1i32
+    assert vis[0] == 1u8
+    assert vis[1] == 0u8
+}

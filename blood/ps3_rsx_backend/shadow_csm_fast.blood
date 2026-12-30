@@ -1,0 +1,420 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX cascaded shadow-map & projection math kernels
+//
+// 100% hardware-agnostic (portable `std.simd.f32x4` / `std.bytes`, zero
+// architecture- or vendor-specific intrinsics) and zero-allocation:
+//   1. Practical Split Scheme CSM cascade split computation (1..8 cascades)
+//   2. Texel-snapped orthographic projection matrix builder ([0..1] depth)
+//   3. Portable SIMD f32x4 Arvo AABB transform under an arbitrary 4x4 matrix
+//   4. Portable SIMD AABB-vs-light-frustum shadow-caster batch culling
+//
+// Matrix convention throughout is row-major storage with column vectors:
+//   clip = M * [x, y, z, 1]^T
+// so translation lives in column 3 (indices 3, 7, 11) and row i occupies
+// indices [4*i .. 4*i+3].
+//
+// All slice bounds and scalar parameters are validated before any output is
+// written. Invalid calls return -1 and leave outputs untouched. NaN inputs
+// fail closed in culling (comparison against NaN is false => culled).
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Small shared helpers.
+// ----------------------------------------------------------------------------
+
+// Pack four 0/1 visibility bits into four little-endian bytes and return the
+// visible-lane popcount. Callers guarantee out_vis has at least 4 bytes from
+// `base`.
+@inline
+@overflow(wrap)
+priv fn csm_fast_store_vis4(
+    mut out_vis: [u8],
+    base: u64,
+    mask: u32,
+) -> u32 {
+    let m = mask & 0xFu32
+    let packed = (m & 1u32) |
+        (((m >> 1u32) & 1u32) << 8u32) |
+        (((m >> 2u32) & 1u32) << 16u32) |
+        (((m >> 3u32) & 1u32) << 24u32)
+    std.bytes.store_u32_le_slice(mut out_vis, base, packed)
+    std.u32.popcount(m)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: Practical Split Scheme cascade splits.
+//
+// For cascade index k = 1..cascade_count (stored at out_splits[k - 1]):
+//   p             = k / cascade_count
+//   log_split     = near_z * (far_z / near_z)^p
+//   uniform_split = near_z + (far_z - near_z) * p
+//   split         = lambda * log_split + (1 - lambda) * uniform_split
+//
+// `lambda` is clamped to [0, 1]: 0 gives purely uniform splits, 1 gives
+// purely logarithmic splits. The final split is pinned exactly to far_z so
+// floating-point drift never leaves a gap at the far plane.
+//
+// Returns the number of splits written (`cascade_count`), or -1 on invalid
+// cascade count (must be 1..8), non-finite / non-positive / inverted depth
+// range, NaN lambda, or insufficient output capacity. Output is untouched on
+// error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_csm_compute_splits(
+    near_z: f32,
+    far_z: f32,
+    lambda: f32,
+    cascade_count: u32,
+    mut out_splits: [f32],
+) -> i32 {
+    if cascade_count == 0u32 || cascade_count > 8u32 {
+        return -1i32
+    }
+    let n = cascade_count.to_u64()
+    if out_splits.len() < n {
+        return -1i32
+    }
+    if !std.f32.is_finite(near_z) || !std.f32.is_finite(far_z) ||
+        !std.f32.is_finite(lambda) {
+        return -1i32
+    }
+    if !(near_z > 0.0f32) || !(far_z > near_z) {
+        return -1i32
+    }
+
+    let lam = std.f32.clamp(lambda, 0.0f32, 1.0f32)
+    let one_minus_lam = 1.0f32 - lam
+    let count_f = cascade_count.to_f32()
+    let inv_count = 1.0f32 / count_f
+    let ratio = far_z / near_z
+    let range = far_z - near_z
+
+    let i: u64 = 0u64
+    while i < n {
+        let p = (i + 1u64).to_f32() * inv_count
+        let log_split = near_z * std.f32.pow(ratio, p)
+        let uniform_split = near_z + range * p
+        let blended = lam * log_split + one_minus_lam * uniform_split
+        out_splits[i] = std.f32.clamp(blended, near_z, far_z)
+        i += 1u64
+    }
+    // Pin the final split exactly to far_z (removes pow/blend rounding drift).
+    out_splits[n - 1u64] = far_z
+    cascade_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: texel-snapped orthographic projection matrix ([0..1] depth).
+//
+// Maps the light-space box [min_xyz, max_xyz] to clip space with x,y in
+// [-1, 1] and z in [0, 1]:
+//   x_clip = (2 / width)  * x + tx
+//   y_clip = (2 / height) * y + ty
+//   z_clip = (1 / depth)  * z - min_z / depth
+//
+// To eliminate shadow-edge swimming, the x/y clip translations are snapped
+// to whole shadow-map texels: the world origin's texel coordinate
+//   px = (tx * 0.5 + 0.5) * map_res
+// is rounded to the nearest integer and tx is rebuilt from that integer
+// (and likewise for y). Sub-texel light movement therefore produces the same
+// projection matrix, and the matrix stays aligned to the shadow-map texel
+// grid for the life of the cascade.
+//
+// Returns 0 on success, or -1 on OOB / zero resolution / non-finite or
+// non-positive / inverted bounds. Output is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_ortho_texel_snap_mat4(
+    min_xyz: [f32],
+    max_xyz: [f32],
+    map_res: u32,
+    mut out_mat16: [f32],
+) -> i32 {
+    if min_xyz.len() < 3u64 || max_xyz.len() < 3u64 || out_mat16.len() < 16u64 {
+        return -1i32
+    }
+    if map_res == 0u32 {
+        return -1i32
+    }
+
+    let min_x = min_xyz[0]
+    let min_y = min_xyz[1]
+    let min_z = min_xyz[2]
+    let max_x = max_xyz[0]
+    let max_y = max_xyz[1]
+    let max_z = max_xyz[2]
+    if !std.f32.is_finite(min_x) || !std.f32.is_finite(min_y) ||
+        !std.f32.is_finite(min_z) || !std.f32.is_finite(max_x) ||
+        !std.f32.is_finite(max_y) || !std.f32.is_finite(max_z) {
+        return -1i32
+    }
+
+    let width = max_x - min_x
+    let height = max_y - min_y
+    let depth = max_z - min_z
+    if !std.f32.is_finite(width) || !std.f32.is_finite(height) ||
+        !std.f32.is_finite(depth) {
+        return -1i32
+    }
+    if !(width > 0.0f32) || !(height > 0.0f32) || !(depth > 0.0f32) {
+        return -1i32
+    }
+
+    let sx = 2.0f32 / width
+    let sy = 2.0f32 / height
+    let sz = 1.0f32 / depth
+    let tx_raw = -(max_x + min_x) / width
+    let ty_raw = -(max_y + min_y) / height
+    let tz = -min_z / depth
+    if !std.f32.is_finite(sx) || !std.f32.is_finite(sy) ||
+        !std.f32.is_finite(sz) || !std.f32.is_finite(tx_raw) ||
+        !std.f32.is_finite(ty_raw) || !std.f32.is_finite(tz) {
+        return -1i32
+    }
+
+    // Snap clip-space translations to whole shadow-map texels.
+    let res = map_res.to_f32()
+    let px = (tx_raw * 0.5f32 + 0.5f32) * res
+    let py = (ty_raw * 0.5f32 + 0.5f32) * res
+    let snapped_x = std.f32.floor(px + 0.5f32)
+    let snapped_y = std.f32.floor(py + 0.5f32)
+    let tx = (snapped_x * 2.0f32) / res - 1.0f32
+    let ty = (snapped_y * 2.0f32) / res - 1.0f32
+    if !std.f32.is_finite(tx) || !std.f32.is_finite(ty) {
+        return -1i32
+    }
+
+    // Row-major 4x4, column-vector convention.
+    out_mat16[0] = sx
+    out_mat16[1] = 0.0f32
+    out_mat16[2] = 0.0f32
+    out_mat16[3] = tx
+    out_mat16[4] = 0.0f32
+    out_mat16[5] = sy
+    out_mat16[6] = 0.0f32
+    out_mat16[7] = ty
+    out_mat16[8] = 0.0f32
+    out_mat16[9] = 0.0f32
+    out_mat16[10] = sz
+    out_mat16[11] = tz
+    out_mat16[12] = 0.0f32
+    out_mat16[13] = 0.0f32
+    out_mat16[14] = 0.0f32
+    out_mat16[15] = 1.0f32
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: Arvo AABB transform under an arbitrary 4x4 matrix.
+//
+// Splits the input AABB into center c and half-extent e, then computes
+//   c' = M * [c, 1]^T
+//   e' = |M| * e
+//   out_min = c' - e', out_max = c' + e'
+// where |M| is the element-wise absolute value of the matrix. The center and
+// extent vectors are computed with portable `std.simd.f32x4` FMAs over the
+// four matrix columns; the result is exact for affine transforms (including
+// rotation, non-uniform scale and mirroring) without touching the eight
+// corners individually.
+//
+// Returns 0 on success, or -1 on OOB. Outputs are untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_transform_aabb_mat4_f32x4(
+    mat16: [f32],
+    in_min3: [f32],
+    in_max3: [f32],
+    mut out_min3: [f32],
+    mut out_max3: [f32],
+) -> i32 {
+    if mat16.len() < 16u64 || in_min3.len() < 3u64 || in_max3.len() < 3u64 ||
+        out_min3.len() < 3u64 || out_max3.len() < 3u64 {
+        return -1i32
+    }
+
+    let cx = (in_min3[0] + in_max3[0]) * 0.5f32
+    let cy = (in_min3[1] + in_max3[1]) * 0.5f32
+    let cz = (in_min3[2] + in_max3[2]) * 0.5f32
+    let ex = std.f32.abs((in_max3[0] - in_min3[0]) * 0.5f32)
+    let ey = std.f32.abs((in_max3[1] - in_min3[1]) * 0.5f32)
+    let ez = std.f32.abs((in_max3[2] - in_min3[2]) * 0.5f32)
+
+    let col0 = std.simd.f32x4.from_array([
+        mat16[0], mat16[4], mat16[8], mat16[12],
+    ])
+    let col1 = std.simd.f32x4.from_array([
+        mat16[1], mat16[5], mat16[9], mat16[13],
+    ])
+    let col2 = std.simd.f32x4.from_array([
+        mat16[2], mat16[6], mat16[10], mat16[14],
+    ])
+    let col3 = std.simd.f32x4.from_array([
+        mat16[3], mat16[7], mat16[11], mat16[15],
+    ])
+
+    let vc = std.simd.f32x4.fma(
+        std.simd.f32x4.splat(cx),
+        col0,
+        std.simd.f32x4.fma(
+            std.simd.f32x4.splat(cy),
+            col1,
+            std.simd.f32x4.fma(
+                std.simd.f32x4.splat(cz),
+                col2,
+                col3,
+            ),
+        ),
+    )
+    let ve = std.simd.f32x4.fma(
+        std.simd.f32x4.splat(ex),
+        std.simd.f32x4.abs(col0),
+        std.simd.f32x4.fma(
+            std.simd.f32x4.splat(ey),
+            std.simd.f32x4.abs(col1),
+            std.simd.f32x4.mul(std.simd.f32x4.splat(ez), std.simd.f32x4.abs(col2)),
+        ),
+    )
+
+    let lo = std.simd.f32x4.to_array(std.simd.f32x4.sub(vc, ve))
+    let hi = std.simd.f32x4.to_array(std.simd.f32x4.add(vc, ve))
+
+    out_min3[0] = lo[0]
+    out_min3[1] = lo[1]
+    out_min3[2] = lo[2]
+    out_max3[0] = hi[0]
+    out_max3[1] = hi[1]
+    out_max3[2] = hi[2]
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: shadow-caster AABB batch culling against a light-space box.
+//
+// A caster AABB overlaps the light frustum box when, on every axis:
+//     caster_min <= light_max && caster_max >= light_min
+// (touching counts as visible). Casters are stored as interleaved xyz triples
+// in `caster_min_xyz` / `caster_max_xyz`. Four casters are tested per
+// `f32x4` block; the tail is scalar with the same expression order. NaN
+// bounds fail closed (culled).
+//
+// Returns the visible caster count, or -1 on OOB / i32 count overflow.
+// `out_vis` is untouched on error; count == 0 returns 0 without writing.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_cull_shadow_casters_batch(
+    light_min3: [f32],
+    light_max3: [f32],
+    caster_min_xyz: [f32],
+    caster_max_xyz: [f32],
+    count: u32,
+    mut out_vis: [u8],
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if light_min3.len() < 3u64 || light_max3.len() < 3u64 {
+        return -1i32
+    }
+    let vec_floats = n * 3u64
+    if caster_min_xyz.len() < vec_floats || caster_max_xyz.len() < vec_floats {
+        return -1i32
+    }
+    if out_vis.len() < n {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let lmin_x = light_min3[0]
+    let lmin_y = light_min3[1]
+    let lmin_z = light_min3[2]
+    let lmax_x = light_max3[0]
+    let lmax_y = light_max3[1]
+    let lmax_z = light_max3[2]
+    let vlmin_x = std.simd.f32x4.splat(lmin_x)
+    let vlmin_y = std.simd.f32x4.splat(lmin_y)
+    let vlmin_z = std.simd.f32x4.splat(lmin_z)
+    let vlmax_x = std.simd.f32x4.splat(lmax_x)
+    let vlmax_y = std.simd.f32x4.splat(lmax_y)
+    let vlmax_z = std.simd.f32x4.splat(lmax_z)
+
+    let visible: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let b = i * 3u64
+        let min_x = std.simd.f32x4.from_array([
+            caster_min_xyz[b],
+            caster_min_xyz[b + 3u64],
+            caster_min_xyz[b + 6u64],
+            caster_min_xyz[b + 9u64],
+        ])
+        let min_y = std.simd.f32x4.from_array([
+            caster_min_xyz[b + 1u64],
+            caster_min_xyz[b + 4u64],
+            caster_min_xyz[b + 7u64],
+            caster_min_xyz[b + 10u64],
+        ])
+        let min_z = std.simd.f32x4.from_array([
+            caster_min_xyz[b + 2u64],
+            caster_min_xyz[b + 5u64],
+            caster_min_xyz[b + 8u64],
+            caster_min_xyz[b + 11u64],
+        ])
+        let max_x = std.simd.f32x4.from_array([
+            caster_max_xyz[b],
+            caster_max_xyz[b + 3u64],
+            caster_max_xyz[b + 6u64],
+            caster_max_xyz[b + 9u64],
+        ])
+        let max_y = std.simd.f32x4.from_array([
+            caster_max_xyz[b + 1u64],
+            caster_max_xyz[b + 4u64],
+            caster_max_xyz[b + 7u64],
+            caster_max_xyz[b + 10u64],
+        ])
+        let max_z = std.simd.f32x4.from_array([
+            caster_max_xyz[b + 2u64],
+            caster_max_xyz[b + 5u64],
+            caster_max_xyz[b + 8u64],
+            caster_max_xyz[b + 11u64],
+        ])
+
+        let vis_x = (min_x <= vlmax_x) & (max_x >= vlmin_x)
+        let vis_y = (min_y <= vlmax_y) & (max_y >= vlmin_y)
+        let vis_z = (min_z <= vlmax_z) & (max_z >= vlmin_z)
+        let vis = vis_x & vis_y & vis_z
+        let mask = std.simd.boolx4.bitmask(vis)
+        visible += csm_fast_store_vis4(mut out_vis, i, mask).to_u64()
+        i += 4u64
+    }
+
+    while i < n {
+        let off = i * 3u64
+        let ok = (caster_min_xyz[off] <= lmax_x) &&
+            (caster_max_xyz[off] >= lmin_x) &&
+            (caster_min_xyz[off + 1u64] <= lmax_y) &&
+            (caster_max_xyz[off + 1u64] >= lmin_y) &&
+            (caster_min_xyz[off + 2u64] <= lmax_z) &&
+            (caster_max_xyz[off + 2u64] >= lmin_z)
+        if ok {
+            out_vis[i] = 1u8
+            visible += 1u64
+        } else {
+            out_vis[i] = 0u8
+        }
+        i += 1u64
+    }
+    visible.to_i32()
+}

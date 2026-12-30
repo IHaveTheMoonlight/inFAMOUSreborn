@@ -1,0 +1,712 @@
+namespace ps3_rsx_shaders
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for spirv_emit_fast.blood
+//
+// Every test name contains "spirv_emit" so
+//   blood test ps3_rsx_shaders -k spirv_emit
+// runs the complete suite. All private test helpers are prefixed `spv_t_` to
+// avoid collisions with other files in `ps3_rsx_shaders`.
+// ============================================================================
+
+@overflow(wrap)
+priv fn spv_t_copy_words(src: [u32], mut dst: [u32]) {
+    let n = if src.len() < dst.len() {
+        src.len()
+    } else {
+        dst.len()
+    }
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = src[i]
+        i += 1u64
+    }
+}
+
+// Build a 15-word sample module:
+//   header (5)
+//   OpCapability Shader           (opcode 17, operands [1])        -> 2 words
+//   OpMemoryModel Logical GLSL450 (opcode 14, operands [0, 1])     -> 3 words
+//   OpEntryPoint Vertex %4 "main" (opcode 15, prefix [0, 4] + str) -> 5 words
+// Returns the final cursor (15) or -1 if the output slice is too small.
+@overflow(wrap)
+priv fn spv_t_build_sample_module(mut words: [u32]) -> i32 {
+    if words.len() < 15u64 {
+        return -1i32
+    }
+    let hdr_rc = native_rsx_spv_write_header(
+        mut words, SPV_VERSION_1_3, 0x00010000u32, 5u32,
+    )
+    if hdr_rc < 0i32 {
+        return -1i32
+    }
+
+    let cap_ops: [u32; 1] = [1u32]
+    let cap_rc = native_rsx_spv_emit_op(mut words, hdr_rc.to_u32(), 17u32, cap_ops)
+    if cap_rc < 0i32 {
+        return -1i32
+    }
+
+    let mm_ops: [u32; 2] = [0u32, 1u32]
+    let mm_rc = native_rsx_spv_emit_op(mut words, cap_rc.to_u32(), 14u32, mm_ops)
+    if mm_rc < 0i32 {
+        return -1i32
+    }
+
+    let ep_prefix: [u32; 2] = [0u32, 4u32]
+    let name: [u8; 4] = [109u8, 97u8, 105u8, 110u8] // "main"
+    let ep_rc = native_rsx_spv_emit_string_op(
+        mut words, mm_rc.to_u32(), 15u32, ep_prefix, name,
+    )
+    if ep_rc < 0i32 {
+        return -1i32
+    }
+    ep_rc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spv_t_zero_alloc_header(
+    mut out_words: [u32],
+    version: u32,
+    generator: u32,
+    bound: u32,
+) -> i32 {
+    native_rsx_spv_write_header(mut out_words, version, generator, bound)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spv_t_zero_alloc_emit_op(
+    mut out_words: [u32],
+    cursor: u32,
+    opcode: u32,
+    operands: [u32],
+) -> i32 {
+    native_rsx_spv_emit_op(mut out_words, cursor, opcode, operands)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spv_t_zero_alloc_emit_string_op(
+    mut out_words: [u32],
+    cursor: u32,
+    opcode: u32,
+    prefix_operands: [u32],
+    text: [u8],
+) -> i32 {
+    native_rsx_spv_emit_string_op(
+        mut out_words, cursor, opcode, prefix_operands, text,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spv_t_zero_alloc_validate_and_hash(
+    words: [u32],
+    word_len: u32,
+    mut out_hash64: [u64],
+) -> i32 {
+    native_rsx_spv_validate_and_hash(words, word_len, mut out_hash64)
+}
+
+// ============================================================================
+// 1. Constants and header emission
+// ============================================================================
+
+test "spirv_emit_fast constants and header emission" {
+    assert SPV_MAGIC == 0x07230203u32
+    assert SPV_VERSION_1_3 == 0x00010300u32
+
+    let out: [u32; 8] = [0xAAAAAAAAu32; 8]
+    let rc = native_rsx_spv_write_header(
+        mut out, SPV_VERSION_1_3, 0x00010000u32, 5u32,
+    )
+    assert rc == 5i32
+    assert out[0] == 0x07230203u32
+    assert out[1] == 0x00010300u32
+    assert out[2] == 0x00010000u32
+    assert out[3] == 5u32
+    assert out[4] == 0u32
+    let k: u64 = 5u64
+    while k < 8u64 {
+        assert out[k] == 0xAAAAAAAAu32
+        k += 1u64
+    }
+
+    // Exact 5-word buffer succeeds; alternate version/generator/bound values.
+    let out5: [u32; 5] = [0xFFFFFFFFu32; 5]
+    assert native_rsx_spv_write_header(
+        mut out5, 0x00010500u32, 0xDEADBEEFu32, 0xFFFFFFFFu32,
+    ) == 5i32
+    assert out5[0] == SPV_MAGIC
+    assert out5[1] == 0x00010500u32
+    assert out5[2] == 0xDEADBEEFu32
+    assert out5[3] == 0xFFFFFFFFu32
+    assert out5[4] == 0u32
+
+    // OOB: short buffers return -1 and leave every word untouched.
+    let out4: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_rsx_spv_write_header(
+        mut out4, SPV_VERSION_1_3, 1u32, 1u32,
+    ) == -1i32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert out4[i] == 0xDEADBEEFu32
+        i += 1u64
+    }
+    let out0: [u32; 0] = []
+    assert native_rsx_spv_write_header(
+        mut out0, SPV_VERSION_1_3, 1u32, 1u32,
+    ) == -1i32
+}
+
+// ============================================================================
+// 2. Single-instruction emission and multi-op module construction
+// ============================================================================
+
+test "spirv_emit_fast emit_op and multi-op module construction" {
+    let words: [u32; 15] = [0u32; 15]
+    assert spv_t_build_sample_module(mut words) == 15i32
+
+    assert words[0] == SPV_MAGIC
+    assert words[1] == SPV_VERSION_1_3
+    assert words[2] == 0x00010000u32
+    assert words[3] == 5u32
+    assert words[4] == 0u32
+    assert words[5] == 0x00020011u32 // OpCapability, wc=2
+    assert words[6] == 1u32
+    assert words[7] == 0x0003000Eu32 // OpMemoryModel, wc=3
+    assert words[8] == 0u32
+    assert words[9] == 1u32
+    assert words[10] == 0x0005000Fu32 // OpEntryPoint, wc=5
+    assert words[11] == 0u32
+    assert words[12] == 4u32
+    assert words[13] == 0x6E69616Du32 // "main"
+    assert words[14] == 0u32
+
+    let hash: [u64; 1] = [0u64]
+    let insns = native_rsx_spv_validate_and_hash(words, 15u32, mut hash)
+    assert insns == 3i32
+    assert hash[0] == 0x2894E41B6DF2B7B9u64
+
+    // Nonzero cursor leaves words before/after the instruction untouched.
+    let buf: [u32; 10] = [0x55555555u32; 10]
+    let ops: [u32; 2] = [0x11223344u32, 0xAABBCCDDu32]
+    let rc2 = native_rsx_spv_emit_op(mut buf, 3u32, 0x00FFu32, ops)
+    assert rc2 == 6i32
+    assert buf[0] == 0x55555555u32
+    assert buf[1] == 0x55555555u32
+    assert buf[2] == 0x55555555u32
+    assert buf[3] == 0x000300FFu32
+    assert buf[4] == 0x11223344u32
+    assert buf[5] == 0xAABBCCDDu32
+    let k: u64 = 6u64
+    while k < 10u64 {
+        assert buf[k] == 0x55555555u32
+        k += 1u64
+    }
+
+    // Zero-operand instruction: word count 1.
+    let out: [u32; 4] = [0xAAAAAAAAu32; 4]
+    let empty: [u32; 0] = []
+    assert native_rsx_spv_emit_op(mut out, 0u32, 17u32, empty) == 1i32
+    assert out[0] == 0x00010011u32
+    assert out[1] == 0xAAAAAAAAu32
+
+    // Max opcode 0xFFFF is accepted.
+    assert native_rsx_spv_emit_op(mut out, 1u32, 0xFFFFu32, empty) == 2i32
+    assert out[1] == 0x0001FFFFu32
+
+    // Opcode above 16 bits is rejected and output untouched.
+    assert native_rsx_spv_emit_op(mut out, 2u32, 0x10000u32, empty) == -1i32
+    assert out[2] == 0xAAAAAAAAu32
+}
+
+// ============================================================================
+// 3. Literal string packing across word boundaries
+// ============================================================================
+
+test "spirv_emit_fast string packing lengths 0 1 3 4 5 8" {
+    let opcode: u32 = 15u32
+    let no_prefix: [u32; 0] = []
+
+    // Length 0: one zero word (just the NUL terminator/padding).
+    let out0: [u32; 12] = [0xAAAAAAAAu32; 12]
+    let t0: [u8; 0] = []
+    let rc0 = native_rsx_spv_emit_string_op(
+        mut out0, 0u32, opcode, no_prefix, t0,
+    )
+    assert rc0 == 2i32
+    assert out0[0] == 0x0002000Fu32
+    assert out0[1] == 0u32
+    assert out0[2] == 0xAAAAAAAAu32
+
+    // Length 1: "A" -> 0x00000041.
+    let out1: [u32; 12] = [0xAAAAAAAAu32; 12]
+    let t1: [u8; 1] = [65u8]
+    let rc1 = native_rsx_spv_emit_string_op(
+        mut out1, 0u32, opcode, no_prefix, t1,
+    )
+    assert rc1 == 2i32
+    assert out1[0] == 0x0002000Fu32
+    assert out1[1] == 0x00000041u32
+    assert out1[2] == 0xAAAAAAAAu32
+
+    // Length 3: "ABC" -> 0x00434241 (NUL in top byte).
+    let out3: [u32; 12] = [0xAAAAAAAAu32; 12]
+    let t3: [u8; 3] = [65u8, 66u8, 67u8]
+    let rc3 = native_rsx_spv_emit_string_op(
+        mut out3, 0u32, opcode, no_prefix, t3,
+    )
+    assert rc3 == 2i32
+    assert out3[0] == 0x0002000Fu32
+    assert out3[1] == 0x00434241u32
+    assert out3[2] == 0xAAAAAAAAu32
+
+    // Length 4: "ABCD" -> 2 words, second word is the NUL/padding word.
+    let out4: [u32; 12] = [0xAAAAAAAAu32; 12]
+    let t4: [u8; 4] = [65u8, 66u8, 67u8, 68u8]
+    let rc4 = native_rsx_spv_emit_string_op(
+        mut out4, 0u32, opcode, no_prefix, t4,
+    )
+    assert rc4 == 3i32
+    assert out4[0] == 0x0003000Fu32
+    assert out4[1] == 0x44434241u32
+    assert out4[2] == 0u32
+    assert out4[3] == 0xAAAAAAAAu32
+
+    // Length 5: "ABCDE" -> 2 words, NUL after E.
+    let out5: [u32; 12] = [0xAAAAAAAAu32; 12]
+    let t5: [u8; 5] = [65u8, 66u8, 67u8, 68u8, 69u8]
+    let rc5 = native_rsx_spv_emit_string_op(
+        mut out5, 0u32, opcode, no_prefix, t5,
+    )
+    assert rc5 == 3i32
+    assert out5[0] == 0x0003000Fu32
+    assert out5[1] == 0x44434241u32
+    assert out5[2] == 0x00000045u32
+    assert out5[3] == 0xAAAAAAAAu32
+
+    // Length 8: "ABCDEFGH" -> 3 words, third word is the NUL/padding word.
+    let out8: [u32; 12] = [0xAAAAAAAAu32; 12]
+    let t8: [u8; 8] = [65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8]
+    let rc8 = native_rsx_spv_emit_string_op(
+        mut out8, 0u32, opcode, no_prefix, t8,
+    )
+    assert rc8 == 4i32
+    assert out8[0] == 0x0004000Fu32
+    assert out8[1] == 0x44434241u32
+    assert out8[2] == 0x48474645u32
+    assert out8[3] == 0u32
+    assert out8[4] == 0xAAAAAAAAu32
+}
+
+// ============================================================================
+// 4. String op prefix operands, nonzero cursor and OOB rejection
+// ============================================================================
+
+test "spirv_emit_fast string op prefix cursor and OOB" {
+    let prefix: [u32; 2] = [7u32, 9u32]
+    let name: [u8; 4] = [109u8, 97u8, 105u8, 110u8] // "main"
+
+    let out: [u32; 12] = [0xAAAAAAAAu32; 12]
+    let rc = native_rsx_spv_emit_string_op(
+        mut out, 3u32, 15u32, prefix, name,
+    )
+    assert rc == 8i32
+    assert out[0] == 0xAAAAAAAAu32
+    assert out[1] == 0xAAAAAAAAu32
+    assert out[2] == 0xAAAAAAAAu32
+    assert out[3] == 0x0005000Fu32 // 2 prefix + 2 string words + header
+    assert out[4] == 7u32
+    assert out[5] == 9u32
+    assert out[6] == 0x6E69616Du32
+    assert out[7] == 0u32
+    assert out[8] == 0xAAAAAAAAu32
+
+    // Prefix operands with empty text: one zero string word is still emitted.
+    let out2: [u32; 8] = [0xAAAAAAAAu32; 8]
+    let empty: [u8; 0] = []
+    let rc2 = native_rsx_spv_emit_string_op(
+        mut out2, 0u32, 0x0015u32, prefix, empty,
+    )
+    assert rc2 == 4i32
+    assert out2[0] == 0x00040015u32 // 2 prefix + 1 string word + header
+    assert out2[1] == 7u32
+    assert out2[2] == 9u32
+    assert out2[3] == 0u32
+    assert out2[4] == 0xAAAAAAAAu32
+
+    // OOB: buffer holds 4 words, instruction needs 5.
+    let small: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_rsx_spv_emit_string_op(
+        mut small, 0u32, 15u32, prefix, name,
+    ) == -1i32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert small[i] == 0xDEADBEEFu32
+        i += 1u64
+    }
+
+    // Exact 5-word fit succeeds.
+    let exact: [u32; 5] = [0u32; 5]
+    assert native_rsx_spv_emit_string_op(
+        mut exact, 0u32, 15u32, prefix, name,
+    ) == 5i32
+    assert exact[0] == 0x0005000Fu32
+    assert exact[4] == 0u32
+
+    // Invalid opcode rejected with output untouched.
+    let bad_op: [u32; 12] = [0xDEADBEEFu32; 12]
+    assert native_rsx_spv_emit_string_op(
+        mut bad_op, 0u32, 0x10000u32, prefix, name,
+    ) == -1i32
+    assert bad_op[0] == 0xDEADBEEFu32
+
+    // Cursor OOB (10 + 5 > 12) rejected with output untouched.
+    let cur_oob: [u32; 12] = [0xDEADBEEFu32; 12]
+    assert native_rsx_spv_emit_string_op(
+        mut cur_oob, 10u32, 15u32, prefix, name,
+    ) == -1i32
+    assert cur_oob[10] == 0xDEADBEEFu32
+
+    // Max cursor rejected without wrapping.
+    let cur_max: [u32; 12] = [0xDEADBEEFu32; 12]
+    assert native_rsx_spv_emit_string_op(
+        mut cur_max, 0xFFFFFFFFu32, 15u32, prefix, name,
+    ) == -1i32
+    assert cur_max[0] == 0xDEADBEEFu32
+}
+
+// ============================================================================
+// 5. Validator acceptance and malformed-stream rejection
+// ============================================================================
+
+test "spirv_emit_fast validator accepts valid and rejects malformed" {
+    let words: [u32; 15] = [0u32; 15]
+    assert spv_t_build_sample_module(mut words) == 15i32
+    let hash: [u64; 1] = [0u64]
+    assert native_rsx_spv_validate_and_hash(words, 15u32, mut hash) == 3i32
+    assert hash[0] == 0x2894E41B6DF2B7B9u64
+
+    // Header-only module is valid with zero instructions.
+    let header_only: [u32; 5] = [
+        SPV_MAGIC, SPV_VERSION_1_3, 0u32, 1u32, 0u32,
+    ]
+    let h_only: [u64; 1] = [0u64]
+    assert native_rsx_spv_validate_and_hash(
+        header_only, 5u32, mut h_only,
+    ) == 0i32
+    assert h_only[0] == 0xD8BD5D0F83A1C424u64
+
+    // A single one-word instruction (word count 1) is accepted.
+    let one_word: [u32; 6] = [
+        SPV_MAGIC, SPV_VERSION_1_3, 0u32, 1u32, 0u32, 0x00010011u32,
+    ]
+    let h_one: [u64; 1] = [0u64]
+    assert native_rsx_spv_validate_and_hash(
+        one_word, 6u32, mut h_one,
+    ) == 1i32
+    assert h_one[0] != 0u64
+
+    // word_len out of range rejected with hash untouched.
+    let sentinel: [u64; 1] = [0xDEADBEEFCAFEBABEu64]
+    assert native_rsx_spv_validate_and_hash(
+        words, 4u32, mut sentinel,
+    ) == -1i32
+    assert sentinel[0] == 0xDEADBEEFCAFEBABEu64
+    assert native_rsx_spv_validate_and_hash(
+        words, 16u32, mut sentinel,
+    ) == -1i32
+    assert sentinel[0] == 0xDEADBEEFCAFEBABEu64
+    let tiny: [u32; 4] = [0u32; 4]
+    assert native_rsx_spv_validate_and_hash(
+        tiny, 5u32, mut sentinel,
+    ) == -1i32
+    assert sentinel[0] == 0xDEADBEEFCAFEBABEu64
+
+    // Empty hash output rejected.
+    let no_hash: [u64; 0] = []
+    assert native_rsx_spv_validate_and_hash(
+        words, 15u32, mut no_hash,
+    ) == -1i32
+
+    // Bad magic.
+    let bad_magic: [u32; 15] = [0u32; 15]
+    spv_t_copy_words(words, mut bad_magic)
+    bad_magic[0] = 0x07230202u32
+    assert native_rsx_spv_validate_and_hash(
+        bad_magic, 15u32, mut sentinel,
+    ) == -1i32
+    assert sentinel[0] == 0xDEADBEEFCAFEBABEu64
+
+    // Nonzero reserved schema word.
+    let bad_schema: [u32; 15] = [0u32; 15]
+    spv_t_copy_words(words, mut bad_schema)
+    bad_schema[4] = 1u32
+    assert native_rsx_spv_validate_and_hash(
+        bad_schema, 15u32, mut sentinel,
+    ) == -1i32
+    assert sentinel[0] == 0xDEADBEEFCAFEBABEu64
+
+    // Zero ID bound.
+    let zero_bound: [u32; 15] = [0u32; 15]
+    spv_t_copy_words(words, mut zero_bound)
+    zero_bound[3] = 0u32
+    assert native_rsx_spv_validate_and_hash(
+        zero_bound, 15u32, mut sentinel,
+    ) == -1i32
+    assert sentinel[0] == 0xDEADBEEFCAFEBABEu64
+
+    // Zero instruction word count.
+    let zero_wc: [u32; 15] = [0u32; 15]
+    spv_t_copy_words(words, mut zero_wc)
+    zero_wc[5] = 0x00000011u32
+    assert native_rsx_spv_validate_and_hash(
+        zero_wc, 15u32, mut sentinel,
+    ) == -1i32
+    assert sentinel[0] == 0xDEADBEEFCAFEBABEu64
+
+    // Truncated stream: OpEntryPoint (wc=5) starts at word 10, so
+    // word_len=14 leaves only 4 words.
+    assert native_rsx_spv_validate_and_hash(
+        words, 14u32, mut sentinel,
+    ) == -1i32
+    assert sentinel[0] == 0xDEADBEEFCAFEBABEu64
+
+    // Instruction word count overruns the declared length.
+    let overrun: [u32; 15] = [0u32; 15]
+    spv_t_copy_words(words, mut overrun)
+    overrun[10] = 0x0006000Fu32
+    assert native_rsx_spv_validate_and_hash(
+        overrun, 15u32, mut sentinel,
+    ) == -1i32
+    assert sentinel[0] == 0xDEADBEEFCAFEBABEu64
+}
+
+// ============================================================================
+// 6. Hash determinism and avalanche
+// ============================================================================
+
+test "spirv_emit_fast hash determinism and avalanche" {
+    let words: [u32; 15] = [0u32; 15]
+    assert spv_t_build_sample_module(mut words) == 15i32
+
+    let h1: [u64; 1] = [0u64]
+    let h2: [u64; 1] = [0u64]
+    assert native_rsx_spv_validate_and_hash(words, 15u32, mut h1) == 3i32
+    assert native_rsx_spv_validate_and_hash(words, 15u32, mut h2) == 3i32
+    assert h1[0] == h2[0]
+    assert h1[0] == 0x2894E41B6DF2B7B9u64
+
+    // Identical contents in a separate buffer hash identically.
+    let copy: [u32; 15] = [0u32; 15]
+    spv_t_copy_words(words, mut copy)
+    let hc: [u64; 1] = [0u64]
+    assert native_rsx_spv_validate_and_hash(
+        copy, 15u32, mut hc,
+    ) == 3i32
+    assert hc[0] == h1[0]
+
+    // Words past word_len do not affect the hash.
+    let extended: [u32; 20] = [0xDEADBEEFu32; 20]
+    spv_t_copy_words(words, mut extended)
+    let he: [u64; 1] = [0u64]
+    assert native_rsx_spv_validate_and_hash(
+        extended, 15u32, mut he,
+    ) == 3i32
+    assert he[0] == h1[0]
+
+    // Single-bit changes in header/instruction words avalanche the hash.
+    let gen_flip: [u32; 15] = [0u32; 15]
+    spv_t_copy_words(words, mut gen_flip)
+    gen_flip[2] = 0x00010001u32
+    let hg: [u64; 1] = [0u64]
+    assert native_rsx_spv_validate_and_hash(
+        gen_flip, 15u32, mut hg,
+    ) == 3i32
+    assert hg[0] != h1[0]
+    assert std.u64.popcount(hg[0] ^ h1[0]) >= 16u64
+
+    let bound_flip: [u32; 15] = [0u32; 15]
+    spv_t_copy_words(words, mut bound_flip)
+    bound_flip[3] = 4u32
+    let hb: [u64; 1] = [0u64]
+    assert native_rsx_spv_validate_and_hash(
+        bound_flip, 15u32, mut hb,
+    ) == 3i32
+    assert hb[0] != h1[0]
+    assert std.u64.popcount(hb[0] ^ h1[0]) >= 16u64
+
+    let cap_flip: [u32; 15] = [0u32; 15]
+    spv_t_copy_words(words, mut cap_flip)
+    cap_flip[6] = 0u32
+    let hcap: [u64; 1] = [0u64]
+    assert native_rsx_spv_validate_and_hash(
+        cap_flip, 15u32, mut hcap,
+    ) == 3i32
+    assert hcap[0] != h1[0]
+    assert std.u64.popcount(hcap[0] ^ h1[0]) >= 16u64
+
+    let id_flip: [u32; 15] = [0u32; 15]
+    spv_t_copy_words(words, mut id_flip)
+    id_flip[12] = 5u32
+    let hid: [u64; 1] = [0u64]
+    assert native_rsx_spv_validate_and_hash(
+        id_flip, 15u32, mut hid,
+    ) == 3i32
+    assert hid[0] != h1[0]
+    assert std.u64.popcount(hid[0] ^ h1[0]) >= 16u64
+
+    let name_flip: [u32; 15] = [0u32; 15]
+    spv_t_copy_words(words, mut name_flip)
+    name_flip[13] = 0x6E69616Cu32
+    let hn: [u64; 1] = [0u64]
+    assert native_rsx_spv_validate_and_hash(
+        name_flip, 15u32, mut hn,
+    ) == 3i32
+    assert hn[0] != h1[0]
+    assert std.u64.popcount(hn[0] ^ h1[0]) >= 16u64
+}
+
+// ============================================================================
+// 7. Operand-count limits and small-buffer OOB rejection
+// ============================================================================
+
+test "spirv_emit_fast operand limits and OOB rejection" {
+    // Max operands: 0xFFFE operands -> word count 0xFFFF.
+    let out_big = Vec.filled<u32>(65536u64, 0u32)
+    let out_s = out_big.items.slice_mut(0u64, 65536u64)
+    let ops_max = Vec.filled<u32>(65534u64, 0x5A5A5A5Au32)
+    let rc = native_rsx_spv_emit_op(
+        mut out_s, 0u32, 0xFFFFu32, ops_max.view_of(),
+    )
+    assert rc == 65535i32
+    assert out_s[0] == 0xFFFFFFFFu32
+    assert out_s[1] == 0x5A5A5A5Au32
+    assert out_s[65534] == 0x5A5A5A5Au32
+    assert out_s[65535] == 0u32
+
+    // One operand over the 0xFFFE limit is rejected without touching output.
+    let ops_over = Vec.filled<u32>(65535u64, 0x11111111u32)
+    let rc_over = native_rsx_spv_emit_op(
+        mut out_s, 0u32, 17u32, ops_over.view_of(),
+    )
+    assert rc_over == -1i32
+    assert out_s[0] == 0xFFFFFFFFu32
+
+    // String op total operand count (prefix + string words) must fit u16 too.
+    let prefix_over = Vec.filled<u32>(65534u64, 0u32)
+    let one_byte: [u8; 1] = [65u8]
+    let rc_str_over = native_rsx_spv_emit_string_op(
+        mut out_s, 0u32, 15u32, prefix_over.view_of(), one_byte,
+    )
+    assert rc_str_over == -1i32
+    assert out_s[0] == 0xFFFFFFFFu32
+
+    // Small-buffer OOB for emit_op leaves the buffer untouched.
+    let small: [u32; 3] = [0xDEADBEEFu32; 3]
+    let ops2: [u32; 2] = [1u32, 2u32]
+    assert native_rsx_spv_emit_op(mut small, 0u32, 14u32, ops2) == 3i32
+    assert small[0] == 0x0003000Eu32
+    assert small[1] == 1u32
+    assert small[2] == 2u32
+
+    let small2: [u32; 2] = [0xDEADBEEFu32; 2]
+    assert native_rsx_spv_emit_op(
+        mut small2, 0u32, 14u32, ops2,
+    ) == -1i32
+    assert small2[0] == 0xDEADBEEFu32
+    assert small2[1] == 0xDEADBEEFu32
+
+    let small3: [u32; 3] = [0xDEADBEEFu32; 3]
+    assert native_rsx_spv_emit_op(
+        mut small3, 1u32, 14u32, ops2,
+    ) == -1i32
+    assert small3[0] == 0xDEADBEEFu32
+    assert small3[1] == 0xDEADBEEFu32
+    assert small3[2] == 0xDEADBEEFu32
+
+    let small4: [u32; 4] = [0xDEADBEEFu32; 4]
+    let empty: [u32; 0] = []
+    assert native_rsx_spv_emit_op(
+        mut small4, 4u32, 17u32, empty,
+    ) == -1i32
+    assert small4[0] == 0xDEADBEEFu32
+    assert small4[3] == 0xDEADBEEFu32
+    assert native_rsx_spv_emit_op(
+        mut small4, 0xFFFFFFFFu32, 17u32, empty,
+    ) == -1i32
+    assert small4[0] == 0xDEADBEEFu32
+}
+
+// ============================================================================
+// 8. Zero heap allocation budget across all four kernels
+// ============================================================================
+
+test "spirv_emit_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let words: [u32; 16] = [0u32; 16]
+    let short: [u32; 2] = [0u32; 2]
+    let cap_ops: [u32; 1] = [1u32]
+    let mm_ops: [u32; 2] = [0u32, 1u32]
+    let ep_prefix: [u32; 2] = [0u32, 4u32]
+    let name: [u8; 4] = [109u8, 97u8, 105u8, 110u8]
+    let hash: [u64; 1] = [0u64]
+    let empty_hash: [u64; 0] = []
+
+    let base_allocs = std.perf.heap_allocs()
+    let sink: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let hrc = spv_t_zero_alloc_header(
+            mut words, SPV_VERSION_1_3, 0x00010000u32, 5u32,
+        )
+        assert hrc == 5i32
+        let crc = spv_t_zero_alloc_emit_op(
+            mut words, 5u32, 17u32, cap_ops,
+        )
+        assert crc == 7i32
+        let mrc = spv_t_zero_alloc_emit_op(
+            mut words, 7u32, 14u32, mm_ops,
+        )
+        assert mrc == 10i32
+        let erc = spv_t_zero_alloc_emit_string_op(
+            mut words, 10u32, 15u32, ep_prefix, name,
+        )
+        assert erc == 15i32
+        let vrc = spv_t_zero_alloc_validate_and_hash(
+            words, 15u32, mut hash,
+        )
+        assert vrc == 3i32
+        assert hash[0] == 0x2894E41B6DF2B7B9u64
+
+        // Error paths also stay within zero heap allocation.
+        let s_hrc = spv_t_zero_alloc_header(
+            mut short, SPV_VERSION_1_3, 1u32, 1u32,
+        )
+        assert s_hrc == -1i32
+        let s_orc = spv_t_zero_alloc_emit_op(
+            mut short, 0u32, 14u32, mm_ops,
+        )
+        assert s_orc == -1i32
+        let s_src = spv_t_zero_alloc_emit_string_op(
+            mut short, 0u32, 15u32, ep_prefix, name,
+        )
+        assert s_src == -1i32
+        let s_vrc = spv_t_zero_alloc_validate_and_hash(
+            short, 2u32, mut hash,
+        )
+        assert s_vrc == -1i32
+        let e_vrc = spv_t_zero_alloc_validate_and_hash(
+            words, 15u32, mut empty_hash,
+        )
+        assert e_vrc == -1i32
+
+        sink = sink.wrapping_add(hrc.to_u64())
+        sink = sink.wrapping_add(crc.to_u64())
+        sink = sink.wrapping_add(mrc.to_u64())
+        sink = sink.wrapping_add(erc.to_u64())
+        sink = sink.wrapping_add(vrc.to_u64())
+        sink = sink.wrapping_add(hash[0])
+        k += 1u64
+    }
+    assert std.perf.heap_allocs() - base_allocs == 0u64
+    assert sink > 0u64
+}

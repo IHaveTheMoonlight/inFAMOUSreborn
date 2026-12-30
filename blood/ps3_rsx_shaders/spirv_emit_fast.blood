@@ -1,0 +1,270 @@
+namespace ps3_rsx_shaders
+
+// ============================================================================
+// Fast Portable SPIR-V Bytecode Emission, Validation & Pipeline-Key Hashing
+//
+// Hardware-agnostic pure-Blood kernels over SPIR-V 32-bit word streams:
+//   - 5-word module header emission (magic, version, generator, bound, 0)
+//   - Single-instruction emission with explicit opcode/operand validation
+//   - Literal-string instruction emission (UTF-8 bytes packed little-endian
+//     into 32-bit words, NUL terminated and zero-padded to a word boundary)
+//   - Structural validation of the header and every instruction word count
+//     paired with a deterministic FNV-1a + Murmur3-64 finalizer hash over the
+//     exact validated word range
+//
+// All kernels use only portable std.u32 / std.u64 / std.bytes operations,
+// validate every slice bound before touching outputs, return -1 on invalid
+// input without modifying outputs, perform zero heap allocation and use
+// wrapping arithmetic.
+// ============================================================================
+
+// SPIR-V magic number: little-endian 0x07230203 in a 32-bit word.
+pub const SPV_MAGIC: u32 = 0x07230203u32
+
+// SPIR-V 1.3 version word: (major << 16) | (minor << 8) = 0x00010300.
+pub const SPV_VERSION_1_3: u32 = 0x00010300u32
+
+// FNV-1a 64-bit offset basis and prime (standard constants).
+priv const SPV_FNV1A_OFFSET_BASIS: u64 = 0xCBF29CE484222325u64
+priv const SPV_FNV1A_PRIME: u64 = 0x00000100000001B3u64
+
+// MurmurHash3 64-bit finalizer constants (fmix64).
+priv const SPV_FMIX_C1: u64 = 0xFF51AFD7ED558CCDu64
+priv const SPV_FMIX_C2: u64 = 0xC4CEB9FE1A85EC53u64
+
+// Feed one 32-bit SPIR-V word into the FNV-1a state as four little-endian
+// bytes (least-significant byte first), matching portable byte-stream FNV-1a.
+@inline
+@overflow(wrap)
+priv fn spv_hash_word(h: u64, w: u32) -> u64 {
+    let h0 = (h ^ (w & 0xFFu32).to_u64()).wrapping_mul(SPV_FNV1A_PRIME)
+    let h1 = (h0 ^ ((w >> 8u32) & 0xFFu32).to_u64()).wrapping_mul(SPV_FNV1A_PRIME)
+    let h2 = (h1 ^ ((w >> 16u32) & 0xFFu32).to_u64()).wrapping_mul(SPV_FNV1A_PRIME)
+    (h2 ^ ((w >> 24u32) & 0xFFu32).to_u64()).wrapping_mul(SPV_FNV1A_PRIME)
+}
+
+// ----------------------------------------------------------------------------
+// Write the 5-word SPIR-V module header:
+//   out_words[0] = SPV_MAGIC
+//   out_words[1] = version
+//   out_words[2] = generator
+//   out_words[3] = bound
+//   out_words[4] = 0 (reserved instruction schema word)
+//
+// Returns 5 (the next word cursor) on success, or -1 without writing anything
+// when out_words has fewer than 5 words.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_spv_write_header(
+    mut out_words: [u32],
+    version: u32,
+    generator: u32,
+    bound: u32,
+) -> i32 {
+    if out_words.len() < 5u64 {
+        return -1i32
+    }
+    out_words[0] = SPV_MAGIC
+    out_words[1] = version
+    out_words[2] = generator
+    out_words[3] = bound
+    out_words[4] = 0u32
+    5i32
+}
+
+// ----------------------------------------------------------------------------
+// Emit one SPIR-V instruction at `cursor`:
+//   header word = ((operands.len() + 1) << 16) | opcode
+//   followed by operands[0..operands.len()] sequentially.
+//
+// Validates opcode <= 0xFFFF, operands.len() <= 0xFFFE (so the 16-bit word
+// count including the header fits in u16), the full output range fits inside
+// out_words, and the returned cursor fits in a non-negative i32. All checks
+// happen before any word is written.
+//
+// Returns the new word cursor (cursor + 1 + operands.len()) as i32, or -1 on
+// invalid/OOB arguments with out_words untouched.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_spv_emit_op(
+    mut out_words: [u32],
+    cursor: u32,
+    opcode: u32,
+    operands: [u32],
+) -> i32 {
+    let count: u64 = operands.len()
+    let start: u64 = cursor.to_u64()
+    let end: u64 = start + 1u64 + count
+    if opcode > 0xFFFFu32 ||
+       count > 0xFFFEu64 ||
+       end > out_words.len() ||
+       end > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+
+    let word_count: u32 = count.to_u32() + 1u32
+    out_words[start] = (word_count << 16u32) | opcode
+    let i: u64 = 0u64
+    while i < count {
+        out_words[start + 1u64 + i] = operands[i]
+        i += 1u64
+    }
+    end.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Emit one SPIR-V instruction with a literal string operand:
+//   header word + prefix_operands + packed NUL-terminated `text`
+//
+// `text` is packed little-endian into 32-bit literal words: byte 4*k + j of
+// the stream lands in bits (8*j .. 8*j+7) of word k, with a trailing NUL byte
+// and zero padding through the end of the final word. The literal word count
+// is ceil((text.len() + 1) / 4) = (text.len() + 4) / 4, so an empty string
+// still occupies one zero word.
+//
+// Validates opcode <= 0xFFFF, total operand count (prefix + string words) <=
+// 0xFFFE, full output range fits inside out_words, and the returned cursor
+// fits in a non-negative i32 before writing anything.
+//
+// Returns the new word cursor, or -1 on invalid/OOB arguments with out_words
+// untouched.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_spv_emit_string_op(
+    mut out_words: [u32],
+    cursor: u32,
+    opcode: u32,
+    prefix_operands: [u32],
+    text: [u8],
+) -> i32 {
+    let str_words: u64 = (text.len() + 4u64) / 4u64
+    let prefix_len: u64 = prefix_operands.len()
+    let total_operands: u64 = prefix_len + str_words
+    let start: u64 = cursor.to_u64()
+    let end: u64 = start + 1u64 + total_operands
+    if opcode > 0xFFFFu32 ||
+       total_operands > 0xFFFEu64 ||
+       end > out_words.len() ||
+       end > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+
+    let word_count: u32 = total_operands.to_u32() + 1u32
+    out_words[start] = (word_count << 16u32) | opcode
+
+    let op_base: u64 = start + 1u64
+    let pi: u64 = 0u64
+    while pi < prefix_len {
+        out_words[op_base + pi] = prefix_operands[pi]
+        pi += 1u64
+    }
+
+    let str_base: u64 = op_base + prefix_len
+    let wi: u64 = 0u64
+    while wi < str_words {
+        let byte_base: u64 = wi * 4u64
+        let packed: u32 = 0u32
+        let bi: u64 = 0u64
+        while bi < 4u64 {
+            let byte_index: u64 = byte_base + bi
+            let b: u8 = if byte_index < text.len() {
+                text[byte_index]
+            } else {
+                0u8
+            }
+            packed |= b.to_u32() << (bi.to_u32() * 8u32)
+            bi += 1u64
+        }
+        out_words[str_base + wi] = packed
+        wi += 1u64
+    }
+    end.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Validate a SPIR-V module word stream and hash its exact word range.
+//
+// Structural checks (all performed before writing out_hash64[0]):
+//   - word_len >= 5 and word_len <= words.len()
+//   - word_len <= 0x7FFFFFFF so the instruction count fits in a positive i32
+//   - out_hash64.len() >= 1
+//   - words[0] == SPV_MAGIC
+//   - words[4] == 0 (reserved schema word)
+//   - words[3] >= 1 (non-zero ID bound)
+//   - every instruction from word 5 to word_len has 16-bit word count wc >= 1
+//     and pos + wc <= word_len
+//
+// The hash is FNV-1a 64-bit over the little-endian bytes of every word in
+// words[0..word_len], followed by the Murmur3-64 fmix64 avalanche finalizer.
+// It is computed during the single validation walk and stored to
+// out_hash64[0] only when the stream is fully valid.
+//
+// Returns the instruction count (>= 0) on success, or -1 on invalid/malformed
+// input with out_hash64 untouched.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_spv_validate_and_hash(
+    words: [u32],
+    word_len: u32,
+    mut out_hash64: [u64],
+) -> i32 {
+    if word_len < 5u32 ||
+       word_len > 0x7FFFFFFFu32 ||
+       word_len.to_u64() > words.len() ||
+       out_hash64.len() < 1u64 {
+        return -1i32
+    }
+    if words[0] != SPV_MAGIC ||
+       words[4] != 0u32 ||
+       words[3] < 1u32 {
+        return -1i32
+    }
+
+    let limit: u64 = word_len.to_u64()
+    let h: u64 = SPV_FNV1A_OFFSET_BASIS
+
+    let hi: u64 = 0u64
+    while hi < 5u64 {
+        h = spv_hash_word(h, words[hi])
+        hi += 1u64
+    }
+
+    let pos: u64 = 5u64
+    let insn_count: i32 = 0i32
+    while pos < limit {
+        let w: u32 = words[pos]
+        let wc: u32 = w >> 16u32
+        if wc == 0u32 {
+            return -1i32
+        }
+        let next: u64 = pos + wc.to_u64()
+        if next > limit {
+            return -1i32
+        }
+        let j: u64 = pos
+        while j < next {
+            h = spv_hash_word(h, words[j])
+            j += 1u64
+        }
+        insn_count += 1i32
+        pos = next
+    }
+
+    // MurmurHash3 64-bit finalizer (fmix64).
+    h = h ^ (h >> 33u64)
+    h = h.wrapping_mul(SPV_FMIX_C1)
+    h = h ^ (h >> 33u64)
+    h = h.wrapping_mul(SPV_FMIX_C2)
+    h = h ^ (h >> 33u64)
+
+    out_hash64[0] = h
+    insn_count
+}

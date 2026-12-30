@@ -449,15 +449,10 @@ pub fn decode_spu_insn(word: u32, addr: u32) -> SpuInsn {
     let rt = (word & 0x7Fu32).to_u8()
     let ra = ((word >> 7u32) & 0x7Fu32).to_u8()
     let rb = ((word >> 14u32) & 0x7Fu32).to_u8()
-    let rc_hi = ((word >> 21u32) & 0x7Fu32).to_u8()
-
-    let i10 = sign_extend((word >> 14u32) & 0x3FFu32, 10u32)
-    let i16_raw = (word >> 7u32) & 0xFFFFu32
-    let i16 = sign_extend(i16_raw, 16u32)
-    let i18 = (word >> 7u32) & 0x3FFFFu32
 
     // 1. RRR format (4-bit opcode): OP(4) RT(7) RB(7) RA(7) RC(7)
     if decode_rrr_mnemonic(op4) is .Some(mne) {
+        let rc_hi = ((word >> 21u32) & 0x7Fu32).to_u8()
         return SpuInsn {
             addr,
             raw: word,
@@ -473,6 +468,7 @@ pub fn decode_spu_insn(word: u32, addr: u32) -> SpuInsn {
 
     // 2. RI18 format (7-bit opcode): OP(7) I18(18) RT(7)
     if decode_ri18_mnemonic(op7) is .Some(mne) {
+        let i18 = (word >> 7u32) & 0x3FFFFu32
         if mne == "ila" {
             return SpuInsn {
                 addr,
@@ -521,6 +517,8 @@ pub fn decode_spu_insn(word: u32, addr: u32) -> SpuInsn {
 
     // 3. RI16 format (9-bit opcode) -- MUST precede RI10!
     if decode_ri16_mnemonic(op9) is .Some(mne) {
+        let i16_raw = (word >> 7u32) & 0xFFFFu32
+        let i16 = sign_extend(i16_raw, 16u32)
         if mne == "lqa" || mne == "stqa" {
             let lsa = (i16_raw << 2u32) & SPU_LS_ALIGN16_MASK
             return SpuInsn {
@@ -682,6 +680,7 @@ pub fn decode_spu_insn(word: u32, addr: u32) -> SpuInsn {
 
     // 5. RI10 format (8-bit opcode)
     if decode_ri10_mnemonic(op8) is .Some(mne) {
+        let i10 = sign_extend((word >> 14u32) & 0x3FFu32, 10u32)
         if mne == "lqd" || mne == "stqd" {
             let off = i10 * 16i32
             return SpuInsn {
@@ -857,30 +856,37 @@ pub fn format_spu_insn(ins: SpuInsn) -> str {
 // Instruction Classification Helpers
 // ============================================================================
 
+@inline(always)
 pub fn spu_is_cond_branch(mn: str) -> bool {
     mn == "brz" || mn == "brnz" || mn == "brhz" || mn == "brhnz"
 }
 
+@inline(always)
 pub fn spu_is_cond_indirect_branch(mn: str) -> bool {
     mn == "biz" || mn == "binz" || mn == "bihz" || mn == "bihnz"
 }
 
+@inline(always)
 pub fn spu_is_direct_branch(mn: str) -> bool {
     mn == "br" || mn == "bra" || mn == "brsl" || mn == "brasl" || spu_is_cond_branch(mn)
 }
 
+@inline(always)
 pub fn spu_is_indirect_branch(mn: str) -> bool {
     mn == "bi" || mn == "bisl" || mn == "bisled" || spu_is_cond_indirect_branch(mn)
 }
 
+@inline(always)
 pub fn spu_is_call(mn: str) -> bool {
     mn == "brsl" || mn == "brasl" || mn == "bisl" || mn == "bisled"
 }
 
+@inline(always)
 pub fn spu_is_terminator(mn: str) -> bool {
     mn == "br" || mn == "bra" || mn == "bi" || mn == "iret" || mn == "stop" || mn == "stopd"
 }
 
+@inline(always)
 pub fn spu_is_no_rt_write(mn: str) -> bool {
     mn == "stop" || mn == "stopd" || mn == "lnop" || mn == "nop"
         || mn == "sync" || mn == "syncc" || mn == "dsync"
@@ -894,15 +900,18 @@ pub fn spu_is_no_rt_write(mn: str) -> bool {
         || mn == ".word" || mn == "mtspr" || mn == "fscrwr"
 }
 
+@inline(always)
 pub fn spu_dest_reg(ins: SpuInsn) -> u8 {
     // RRR stores RT in bits 21..27, which decode_spu_insn already placed in ins.rt.
     ins.rt
 }
 
+@inline(always)
 pub fn spu_is_identity_move(ins: SpuInsn) -> bool {
     (ins.mnemonic == "ai" || ins.mnemonic == "ori") && ins.rt == ins.ra && ins.imm == 0i32
 }
 
+@inline(always)
 pub fn spu_bi_target_reg(ins: SpuInsn) -> Option<u8> {
     if ins.mnemonic == "bi" || spu_is_cond_indirect_branch(ins.mnemonic) {
         return .Some(ins.ra)
@@ -910,6 +919,7 @@ pub fn spu_bi_target_reg(ins: SpuInsn) -> Option<u8> {
     .None
 }
 
+@inline(always)
 pub fn spu_branch_target(ins: SpuInsn) -> Option<u32> {
     if ins.has_target && spu_is_direct_branch(ins.mnemonic) {
         return .Some(ins.target)
@@ -917,6 +927,7 @@ pub fn spu_branch_target(ins: SpuInsn) -> Option<u32> {
     .None
 }
 
+@inline(always)
 pub fn spu_is_return_r0(ins: SpuInsn) -> bool {
     ins.mnemonic == "bi" && ins.ra == 0u8
 }

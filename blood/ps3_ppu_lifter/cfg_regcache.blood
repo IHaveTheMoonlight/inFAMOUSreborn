@@ -154,12 +154,14 @@ pub struct InsnRegEffects {
     pub is_cond_branch: bool
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn reg_bit(r: u8) -> u32 {
     1u32 << (r & 31u8).to_u32()
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn insn_reg_effects(ins: PpuInsn) -> InsnRegEffects {
     let e = InsnRegEffects {
         read_gpr: 0u32,
@@ -361,13 +363,13 @@ pub fn insn_reg_effects(ins: PpuInsn) -> InsnRegEffects {
         .LoadMultiple => {
             if ins.ra != 0u8 { e.read_gpr = reg_bit(ins.ra) }
             let start = ins.rd.to_u32()
-            for r in start..32u32 { e.write_gpr = e.write_gpr | (1u32 << r) }
+            if start < 32u32 { e.write_gpr = 0xFFFFFFFFu32 << start }
             return e
         },
         .StoreMultiple => {
             if ins.ra != 0u8 { e.read_gpr = reg_bit(ins.ra) }
             let start = ins.rd.to_u32()
-            for r in start..32u32 { e.read_gpr = e.read_gpr | (1u32 << r) }
+            if start < 32u32 { e.read_gpr = e.read_gpr | (0xFFFFFFFFu32 << start) }
             return e
         },
         .FpLoad => {
@@ -519,6 +521,7 @@ priv fn find_jt_for_addr(jump_tables: [JumpTable], addr: u32) -> Option<u64> {
     .None
 }
 
+@inline(always)
 priv fn lookup_bb(addr_to_bb: Map<u32, u64>, addr: u32) -> i32 {
     if (try addr_to_bb.get(addr)) is .Ok(id) {
         return id.to_i32()
@@ -813,7 +816,7 @@ priv fn make_rc_name(prefix: str, idx: u8) -> str {
     b.into_str_lossy()
 }
 
-@overflow(wrap)
+@inline(always)
 priv fn count_bits_u32(mask: u32) -> u64 {
     std.u32.popcount(mask).to_u64()
 }
@@ -839,21 +842,35 @@ pub fn analyze_regcache(cfg: FuncCfg, insns: [PpuInsn], min_ref: u64, enable_vr:
     let effs: Vec<InsnRegEffects> = Vec.with_capacity<InsnRegEffects>(insns.len())
     for i in 0u64..insns.len() {
         let e = insn_reg_effects(insns[i])
-        let gmask = e.read_gpr | e.write_gpr
-        let fmask = e.read_fpr | e.write_fpr
-        let vmask = e.read_vr | e.write_vr
-        for r in 0u64..32u64 {
+        // Walk only the set bits of each register mask instead of scanning
+        // all 32 register slots for every instruction.
+        let gm = e.read_gpr | e.write_gpr
+        while gm != 0u32 {
+            let r = std.u32.trailing_zeros(gm).to_u64()
             let b = 1u32 << r.to_u32()
-            if (gmask & b) != 0u32 { gpr_refs[r] = gpr_refs[r] + 1u64 }
+            gpr_refs[r] = gpr_refs[r] + 1u64
             if (e.read_gpr & b) != 0u32 { gpr_rd[r] = true }
             if (e.write_gpr & b) != 0u32 { gpr_wr[r] = true }
-            if (fmask & b) != 0u32 { fpr_refs[r] = fpr_refs[r] + 1u64 }
+            gm = gm ^ b
+        }
+        let fm = e.read_fpr | e.write_fpr
+        while fm != 0u32 {
+            let r = std.u32.trailing_zeros(fm).to_u64()
+            let b = 1u32 << r.to_u32()
+            fpr_refs[r] = fpr_refs[r] + 1u64
             if (e.read_fpr & b) != 0u32 { fpr_rd[r] = true }
             if (e.write_fpr & b) != 0u32 { fpr_wr[r] = true }
-            if enable_vr {
-                if (vmask & b) != 0u32 { vr_refs[r] = vr_refs[r] + 1u64 }
+            fm = fm ^ b
+        }
+        if enable_vr {
+            let vm = e.read_vr | e.write_vr
+            while vm != 0u32 {
+                let r = std.u32.trailing_zeros(vm).to_u64()
+                let b = 1u32 << r.to_u32()
+                vr_refs[r] = vr_refs[r] + 1u64
                 if (e.read_vr & b) != 0u32 { vr_rd[r] = true }
                 if (e.write_vr & b) != 0u32 { vr_wr[r] = true }
+                vm = vm ^ b
             }
         }
         if e.read_cr || e.write_cr { cr_refs = cr_refs + 1u64 }
@@ -1093,47 +1110,50 @@ pub fn analyze_regcache(cfg: FuncCfg, insns: [PpuInsn], min_ref: u64, enable_vr:
         }
     }
 
-    // Build human-readable entry list
+    // Build human-readable entry list (ascending register order).
     let entries: Vec<RegCacheEntry> = []
-    for r in 0u64..32u64 {
+    let cg_bits = cg
+    while cg_bits != 0u32 {
+        let r = std.u32.trailing_zeros(cg_bits).to_u64()
         let bit = 1u32 << r.to_u32()
-        if (cg & bit) != 0u32 {
-            entries.push(RegCacheEntry {
-                reg: RegId { kind: .Gpr, index: r.to_u8() },
-                ref_count: gpr_refs[r],
-                is_eager: (eg & bit) != 0u32,
-                is_read: gpr_rd[r],
-                is_written: gpr_wr[r],
-                local_name: make_rc_name("rc_g", r.to_u8()),
-            })
-        }
+        entries.push(RegCacheEntry {
+            reg: RegId { kind: .Gpr, index: r.to_u8() },
+            ref_count: gpr_refs[r],
+            is_eager: (eg & bit) != 0u32,
+            is_read: gpr_rd[r],
+            is_written: gpr_wr[r],
+            local_name: make_rc_name("rc_g", r.to_u8()),
+        })
+        cg_bits = cg_bits ^ bit
     }
-    for r in 0u64..32u64 {
+    let cf_bits = cf
+    while cf_bits != 0u32 {
+        let r = std.u32.trailing_zeros(cf_bits).to_u64()
         let bit = 1u32 << r.to_u32()
-        if (cf & bit) != 0u32 {
-            entries.push(RegCacheEntry {
-                reg: RegId { kind: .Fpr, index: r.to_u8() },
-                ref_count: fpr_refs[r],
-                is_eager: (ef & bit) != 0u32,
-                is_read: fpr_rd[r],
-                is_written: fpr_wr[r],
-                local_name: make_rc_name("rc_f", r.to_u8()),
-            })
-        }
+        entries.push(RegCacheEntry {
+            reg: RegId { kind: .Fpr, index: r.to_u8() },
+            ref_count: fpr_refs[r],
+            is_eager: (ef & bit) != 0u32,
+            is_read: fpr_rd[r],
+            is_written: fpr_wr[r],
+            local_name: make_rc_name("rc_f", r.to_u8()),
+        })
+        cf_bits = cf_bits ^ bit
     }
     if enable_vr {
-        for r in 0u64..32u64 {
+        let cv_bits = cv
+        while cv_bits != 0u32 {
+            let r = std.u32.trailing_zeros(cv_bits).to_u64()
             let bit = 1u32 << r.to_u32()
-            if (cv & bit) != 0u32 {
-                entries.push(RegCacheEntry {
-                    reg: RegId { kind: .Vr, index: r.to_u8() },
-                    ref_count: vr_refs[r],
-                    is_eager: (ev & bit) != 0u32,
-                    is_read: vr_rd[r],
-                    is_written: vr_wr[r],
-                    local_name: make_rc_name("rc_v", r.to_u8()),
-                })
-            }
+            entries.push(RegCacheEntry {
+                reg: RegId { kind: .Vr, index: r.to_u8() },
+                ref_count: vr_refs[r],
+                is_eager: (ev & bit) != 0u32,
+                is_read: vr_rd[r],
+                is_written: vr_wr[r],
+                local_name: make_rc_name("rc_v", r.to_u8()),
+            })
+            cv_bits = cv_bits ^ bit
         }
     }
     if ccr {
@@ -1180,6 +1200,7 @@ pub fn analyze_regcache(cfg: FuncCfg, insns: [PpuInsn], min_ref: u64, enable_vr:
 // Lean Guest-Memory Accessor Planner (ppu_memacc_v243.py)
 // ============================================================================
 
+@budget(max_heap_allocs: 0)
 pub fn analyze_mem_lean(insns: [PpuInsn], hot_func: bool) -> MemLeanPlan {
     let loads: u64 = 0u64
     let stores: u64 = 0u64

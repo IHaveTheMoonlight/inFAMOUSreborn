@@ -27,7 +27,7 @@ priv const PPU_REGALLOC_MAX_HOST_GPRS: u32 = 28u32
 priv const PPU_REGALLOC_SPILL_TAG: u32 = 0x8000u32
 priv const PPU_REGALLOC_UNUSED: u32 = 0xFFFFFFFFu32
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu_regalloc_succ_valid(succ: i32, block_count_i32: i32) -> bool {
     succ >= -1i32 && succ < block_count_i32
@@ -81,7 +81,8 @@ pub fn native_ppu_cfg_rpo_order(
         b += 1u32
     }
 
-    let visited: [u8; 256] = [0u8; 256]
+    // 256-bit visited set (one bit per block) instead of a 256-byte array.
+    let visited: [u64; 4] = [0u64; 4]
     let stack_node: [u16; 256] = [0u16; 256]
     let stack_state: [u8; 256] = [0u8; 256]
     let postorder: [u16; 256] = [0u16; 256]
@@ -89,7 +90,9 @@ pub fn native_ppu_cfg_rpo_order(
     let sp: u32 = 1u32
     stack_node[0] = entry_block.to_u16()
     stack_state[0] = 0u8
-    visited[entry_block.to_u64()] = 1u8
+    visited[(entry_block >> 6u32).to_u64()] =
+        visited[(entry_block >> 6u32).to_u64()] |
+        (1u64 << (entry_block & 63u32).to_u64())
     let post_count: u32 = 0u32
 
     while sp > 0u32 {
@@ -110,9 +113,10 @@ pub fn native_ppu_cfg_rpo_order(
             }
             if child >= 0i32 {
                 let cu = child.to_u32()
-                let cu_i = cu.to_u64()
-                if visited[cu_i] == 0u8 {
-                    visited[cu_i] = 1u8
+                let cw = (cu >> 6u32).to_u64()
+                let cb = 1u64 << (cu & 63u32).to_u64()
+                if (visited[cw] & cb) == 0u64 {
+                    visited[cw] = visited[cw] | cb
                     stack_node[sp.to_u64()] = cu.to_u16()
                     stack_state[sp.to_u64()] = 0u8
                     sp += 1u32
@@ -121,11 +125,12 @@ pub fn native_ppu_cfg_rpo_order(
         }
     }
 
-    let i: u32 = 0u32
-    while i < post_count {
-        let src = (post_count - 1u32 - i).to_u64()
-        out_rpo[i.to_u64()] = postorder[src].to_u32()
-        i += 1u32
+    let out_i: u32 = 0u32
+    let src: u32 = post_count
+    while src > 0u32 {
+        src -= 1u32
+        out_rpo[out_i.to_u64()] = postorder[src.to_u64()].to_u32()
+        out_i += 1u32
     }
     post_count.to_i32()
 }
@@ -192,9 +197,10 @@ pub fn native_ppu_liveness_dataflow_gpr32(
     while changed {
         changed = false
         iterations += 1u32
-        let bi = block_count.to_i32() - 1i32
-        while bi >= 0i32 {
-            let bu = bi.to_u32().to_u64()
+        let bi: u32 = block_count
+        while bi > 0u32 {
+            bi -= 1u32
+            let bu = bi.to_u64()
             let s0 = succ0[bu]
             let s1 = succ1[bu]
             let out0 = if s0 >= 0i32 {
@@ -215,7 +221,6 @@ pub fn native_ppu_liveness_dataflow_gpr32(
                 live_in[bu] = new_in
                 changed = true
             }
-            bi -= 1i32
         }
     }
     iterations.to_i32()
@@ -258,22 +263,19 @@ pub fn native_ppu_linear_scan_gpr32(
         return -1i32
     }
 
-    let r: u32 = 0u32
-    while r < PPU_REGALLOC_PPU_GPRS {
-        out_assign32[r.to_u64()] = PPU_REGALLOC_UNUSED
-        r += 1u32
-    }
-
-    // Collect active intervals sorted by (start ascending, register ascending).
+    // Collect active intervals sorted by (start ascending, register ascending),
+    // initializing the output slots in the same pass.
     let ord_start: [i32; 32] = [0i32; 32]
     let ord_end: [i32; 32] = [0i32; 32]
     let ord_orig: [u8; 32] = [0u8; 32]
     let active_n: u32 = 0u32
+    let r: u32 = 0u32
 
-    r = 0u32
     while r < PPU_REGALLOC_PPU_GPRS {
-        let s = start32[r.to_u64()]
-        let e = end32[r.to_u64()]
+        let ru = r.to_u64()
+        out_assign32[ru] = PPU_REGALLOC_UNUSED
+        let s = start32[ru]
+        let e = end32[ru]
         if s >= 0i32 && e >= s {
             let pos = active_n
             while pos > 0u32 {
@@ -300,27 +302,31 @@ pub fn native_ppu_linear_scan_gpr32(
     let active_end: [i32; 32] = [0i32; 32]
     let active_reg: [u32; 32] = [0u32; 32]
     let active_orig: [u8; 32] = [0u8; 32]
-    let reg_used: [u8; 28] = [0u8; 28]
+    // Bit r is set while host register r is occupied by the active set.
+    let used_mask: u64 = 0u64
+    let host_mask: u64 = (1u64 << host_gpr_count.to_u64()) - 1u64
     let active_count: u32 = 0u32
     let spill_count: u32 = 0u32
 
     let idx: u32 = 0u32
     while idx < active_n {
-        let cs = ord_start[idx.to_u64()]
-        let ce = ord_end[idx.to_u64()]
-        let co = ord_orig[idx.to_u64()]
+        let idx64 = idx.to_u64()
+        let cs = ord_start[idx64]
+        let ce = ord_end[idx64]
+        let co = ord_orig[idx64]
 
         // Expire active intervals that ended before the current start.
         let k: u32 = 0u32
         while k < active_count {
-            let ke = active_end[k.to_u64()]
+            let k64 = k.to_u64()
+            let ke = active_end[k64]
             if ke < cs {
-                let kr = active_reg[k.to_u64()].to_u64()
-                reg_used[kr] = 0u8
+                let kr = active_reg[k64].to_u64()
+                used_mask = used_mask & ((1u64 << kr) ^ 0xFFFFFFFFFFFFFFFFu64)
                 let last = (active_count - 1u32).to_u64()
-                active_end[k.to_u64()] = active_end[last]
-                active_reg[k.to_u64()] = active_reg[last]
-                active_orig[k.to_u64()] = active_orig[last]
+                active_end[k64] = active_end[last]
+                active_reg[k64] = active_reg[last]
+                active_orig[k64] = active_orig[last]
                 active_count -= 1u32
             } else {
                 k += 1u32
@@ -328,19 +334,11 @@ pub fn native_ppu_linear_scan_gpr32(
         }
 
         // Find the lowest-numbered free host register, if any.
-        let free_reg = PPU_REGALLOC_UNUSED
-        let fr: u32 = 0u32
-        while fr < host_gpr_count {
-            if reg_used[fr.to_u64()] == 0u8 {
-                free_reg = fr
-                break
-            }
-            fr += 1u32
-        }
-
-        if free_reg != PPU_REGALLOC_UNUSED {
+        let free_bits = (used_mask ^ 0xFFFFFFFFFFFFFFFFu64) & host_mask
+        if free_bits != 0u64 {
+            let free_reg = std.u64.trailing_zeros(free_bits).to_u32()
             out_assign32[co.to_u64()] = free_reg
-            reg_used[free_reg.to_u64()] = 1u8
+            used_mask = used_mask | (1u64 << free_reg.to_u64())
             let slot = active_count.to_u64()
             active_end[slot] = ce
             active_reg[slot] = free_reg

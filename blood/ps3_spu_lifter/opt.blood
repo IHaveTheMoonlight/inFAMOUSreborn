@@ -17,6 +17,8 @@ pub struct SpuRegCachePlan {
     pub live_after: Vec<Vec<u8>> = []
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_is_pure_insn(ins: SpuInsn) -> bool {
     let mn = ins.mnemonic
     if mn == "rdch" || mn == "wrch" || mn == "rchcnt" { return false }
@@ -28,26 +30,49 @@ pub fn spu_is_pure_insn(ins: SpuInsn) -> bool {
     true
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn reg_mask_set(mut m: [u64; 2], r: u8) {
     let idx = (r & 127u8).to_u64()
     m[idx >> 6u64] = m[idx >> 6u64] | (1u64 << (idx & 63u64))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn reg_mask_clear(mut m: [u64; 2], r: u8) {
     let idx = (r & 127u8).to_u64()
     m[idx >> 6u64] = m[idx >> 6u64] & ((1u64 << (idx & 63u64)) ^ 0xFFFFFFFFFFFFFFFFu64)
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
+priv fn reg_mask_test_raw(m: [u64; 2], r: u8) -> bool {
+    let idx = r.to_u64()
+    ((m[idx >> 6u64] >> (idx & 63u64)) & 1u64) != 0u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn reg_mask_set_raw(mut m: [u64; 2], r: u8) {
+    let idx = r.to_u64()
+    let w = idx >> 6u64
+    m[w] = m[w] | (1u64 << (idx & 63u64))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn reg_mask_clear_raw(mut m: [u64; 2], r: u8) {
+    let idx = r.to_u64()
+    let w = idx >> 6u64
+    m[w] = m[w] & ((1u64 << (idx & 63u64)) ^ 0xFFFFFFFFFFFFFFFFu64)
+}
+
+@inline(always)
 priv fn reg_mask_or(a: [u64; 2], b: [u64; 2]) -> [u64; 2] {
     [a[0] | b[0], a[1] | b[1]]
 }
 
-@inline
+@inline(always)
 priv fn collect_insn_reads_mask(ins: SpuInsn) -> [u64; 2] {
     let m: [u64; 2] = [0u64; 2]
     let mn = ins.mnemonic
@@ -115,7 +140,7 @@ priv fn collect_insn_reads_mask(ins: SpuInsn) -> [u64; 2] {
     m
 }
 
-@inline
+@inline(always)
 priv fn collect_insn_writes(ins: SpuInsn) -> Option<u8> {
     if spu_is_no_rt_write(ins.mnemonic) {
         return .None
@@ -394,6 +419,7 @@ pub fn build_ibfast_table(entries: [u32]) -> SpuIbFastTable {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ibfast_lookup(table: SpuIbFastTable, pc: u32) -> Option<u32> {
     if table.slot_count == 0u32 || (pc & 3u32) != 0u32 || pc > SPU_LS_MASK {
         return .None
@@ -418,6 +444,8 @@ pub fn ibfast_lookup(table: SpuIbFastTable, pc: u32) -> Option<u32> {
 // 3. v200 xfloat-clamp elision & self-loopback eligibility (spu_v200.py)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn is_xfloat_op(mn: str) -> bool {
     mn == "fa" || mn == "fs" || mn == "fm" || mn == "fma" || mn == "fms" || mn == "fnms"
 }
@@ -433,33 +461,33 @@ pub struct SpuXfloatPlan {
 pub fn analyze_xfloat_elision(func_insns: [SpuInsn], block_starts: [u32]) -> SpuXfloatPlan {
     let n = func_insns.len()
     let masks = Vec.with_capacity<u8>(n)
-    let clean: [bool; 128] = [false; 128]
+    // Two-word 128-bit clean-register bitset instead of a 128-byte bool array.
+    let clean: [u64; 2] = [0u64; 2]
     let total: u64 = 0u64
     let elided: u64 = 0u64
 
     for i in 0u64..n {
         let ins = func_insns[i]
         if contains_u32(block_starts, ins.addr) {
-            clean = [false; 128]
+            clean = [0u64; 2]
         }
         let mn = ins.mnemonic
         if is_xfloat_op(mn) {
             let mask: u8 = 0u8
             let is_rrr = mn == "fma" || mn == "fms" || mn == "fnms"
-            if !clean[ins.ra.to_u64()] { mask = mask | 1u8 } else { elided = elided + 1u64 }
-            if !clean[ins.rb.to_u64()] { mask = mask | 2u8 } else { elided = elided + 1u64 }
+            if !reg_mask_test_raw(clean, ins.ra) { mask = mask | 1u8 } else { elided = elided + 1u64 }
+            if !reg_mask_test_raw(clean, ins.rb) { mask = mask | 2u8 } else { elided = elided + 1u64 }
             if is_rrr {
-                if !clean[ins.rc.to_u64()] { mask = mask | 4u8 } else { elided = elided + 1u64 }
+                if !reg_mask_test_raw(clean, ins.rc) { mask = mask | 4u8 } else { elided = elided + 1u64 }
             }
-            clean[ins.rt.to_u64()] = true
+            reg_mask_set_raw(mut clean, ins.rt)
             total = total + 1u64
             masks.push(mask)
         } else {
-            if collect_insn_writes(ins) is .Some(d) {
-                clean[d.to_u64()] = false
-            }
             if !spu_is_pure_insn(ins) {
-                clean = [false; 128]
+                clean = [0u64; 2]
+            } else if collect_insn_writes(ins) is .Some(d) {
+                reg_mask_clear_raw(mut clean, d)
             }
             masks.push(0xFFu8)
         }
@@ -468,6 +496,7 @@ pub fn analyze_xfloat_elision(func_insns: [SpuInsn], block_starts: [u32]) -> Spu
     SpuXfloatPlan { clamp_masks: masks, total_fops: total, elided_checks: elided }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn can_loopback_without_writeback(func_insns: [SpuInsn]) -> bool {
     // True iff all instructions before any indirect self-branch are pure or LS reads/writes
     // (no channels, calls, traps, or external ctx side effects).

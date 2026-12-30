@@ -31,7 +31,9 @@ priv const SPU_RA_FAST_SPILL_BIT: u32 = 0x8000u32
 // ----------------------------------------------------------------------------
 
 // Record one PC into the inclusive [start, end] interval of a valid GPR.
-@inline
+// The interval builder walks PCs in ascending order, so the first touch
+// fixes `start` and every later touch overwrites `end` with the newest PC.
+@inline(always)
 @overflow(wrap)
 priv fn spu_ra_fast_touch_interval(
     mut start128: [i32],
@@ -43,58 +45,44 @@ priv fn spu_ra_fast_touch_interval(
         let r = reg.to_u64()
         if start128[r] < 0i32 {
             start128[r] = pc_i32
-        } else if pc_i32 < start128[r] {
-            start128[r] = pc_i32
         }
-        if pc_i32 > end128[r] {
-            end128[r] = pc_i32
-        }
+        end128[r] = pc_i32
     }
 }
 
 // Test bit `reg` (0..=127) in a two-word 128-bit register mask.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn spu_ra_fast_mask_test(mask: [u64; 2], reg: u8) -> bool {
     if reg >= 128u8 {
         return false
     }
     let r = reg.to_u64()
-    if r < 64u64 {
-        ((mask[0] >> r) & 1u64) != 0u64
-    } else {
-        ((mask[1] >> (r - 64u64)) & 1u64) != 0u64
-    }
+    ((mask[r >> 6u64] >> (r & 63u64)) & 1u64) != 0u64
 }
 
 // Set bit `reg` (0..=127) in a two-word 128-bit register mask.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn spu_ra_fast_mask_set(mut mask: [u64; 2], reg: u8) {
     if reg >= 128u8 {
         return
     }
     let r = reg.to_u64()
-    if r < 64u64 {
-        mask[0] = mask[0] | (1u64 << r)
-    } else {
-        mask[1] = mask[1] | (1u64 << (r - 64u64))
-    }
+    let w = r >> 6u64
+    mask[w] = mask[w] | (1u64 << (r & 63u64))
 }
 
 // Clear bit `reg` (0..=127) in a two-word 128-bit register mask.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn spu_ra_fast_mask_clear(mut mask: [u64; 2], reg: u8) {
     if reg >= 128u8 {
         return
     }
     let r = reg.to_u64()
-    if r < 64u64 {
-        mask[0] = mask[0] & ((1u64 << r) ^ 0xFFFFFFFFFFFFFFFFu64)
-    } else {
-        mask[1] = mask[1] & ((1u64 << (r - 64u64)) ^ 0xFFFFFFFFFFFFFFFFu64)
-    }
+    let w = r >> 6u64
+    mask[w] = mask[w] & ((1u64 << (r & 63u64)) ^ 0xFFFFFFFFFFFFFFFFu64)
 }
 
 // ----------------------------------------------------------------------------
@@ -195,18 +183,14 @@ pub fn native_spu_linear_scan_alloc(
         return -1i32
     }
 
-    let r: u32 = 0u32
-    while r < SPU_RA_FAST_REG_COUNT {
-        out_assign128[r.to_u64()] = SPU_RA_FAST_UNUSED
-        r += 1u32
-    }
-
-    // Collect active interval register indices into a stack array.
+    // Collect active interval register indices into a stack array while
+    // initializing the output slots to UNUSED in the same pass.
     let order: [u8; 128] = [0u8; 128]
     let n: u32 = 0u32
     let i: u32 = 0u32
     while i < SPU_RA_FAST_REG_COUNT {
         let idx = i.to_u64()
+        out_assign128[idx] = SPU_RA_FAST_UNUSED
         let s = start128[idx]
         let e = end128[idx]
         if s >= 0i32 && e >= s {
@@ -245,6 +229,9 @@ pub fn native_spu_linear_scan_alloc(
     let active_reg: [u8; 32] = [0u8; 32]
     let active_end: [i32; 32] = [0i32; 32]
     let active_vreg: [u32; 32] = [0u32; 32]
+    // Bit hv is set while host vreg hv is held by an active interval.
+    let used_mask: u64 = 0u64
+    let host_mask: u64 = (1u64 << host_vreg_count.to_u64()) - 1u64
     let active_count: u32 = 0u32
     let spill_slots: u32 = 0u32
 
@@ -261,38 +248,27 @@ pub fn native_spu_linear_scan_alloc(
         while q < active_count {
             let q64 = q.to_u64()
             if active_end[q64] >= cur_start {
-                let w64 = w.to_u64()
-                active_reg[w64] = active_reg[q64]
-                active_end[w64] = active_end[q64]
-                active_vreg[w64] = active_vreg[q64]
+                if w != q {
+                    let w64 = w.to_u64()
+                    active_reg[w64] = active_reg[q64]
+                    active_end[w64] = active_end[q64]
+                    active_vreg[w64] = active_vreg[q64]
+                }
                 w += 1u32
+            } else {
+                let hv = active_vreg[q64].to_u64()
+                used_mask = used_mask & ((1u64 << hv) ^ 0xFFFFFFFFFFFFFFFFu64)
             }
             q += 1u32
         }
         active_count = w
 
-        // Mark host vregs occupied by the active set.
-        let used: [u8; 32] = [0u8; 32]
-        let u: u32 = 0u32
-        while u < active_count {
-            let hv = active_vreg[u.to_u64()]
-            used[hv.to_u64()] = 1u8
-            u += 1u32
-        }
-
         // Find the lowest free host vreg in 0..host_vreg_count-1.
-        let free_vreg: u32 = SPU_RA_FAST_UNUSED
-        let v: u32 = 0u32
-        while v < host_vreg_count {
-            if used[v.to_u64()] == 0u8 {
-                free_vreg = v
-                break
-            }
-            v += 1u32
-        }
-
-        if free_vreg != SPU_RA_FAST_UNUSED {
+        let free_bits = (used_mask ^ 0xFFFFFFFFFFFFFFFFu64) & host_mask
+        if free_bits != 0u64 {
+            let free_vreg = std.u64.trailing_zeros(free_bits).to_u32()
             out_assign128[cur64] = free_vreg
+            used_mask = used_mask | (1u64 << free_vreg.to_u64())
             let slot = active_count.to_u64()
             active_reg[slot] = cur_reg
             active_end[slot] = cur_end

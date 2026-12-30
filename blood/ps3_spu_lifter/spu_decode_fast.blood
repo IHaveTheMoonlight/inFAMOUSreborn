@@ -54,7 +54,7 @@ priv const SPU_DEC_FAST_LS_MASK: u32 = 0x3FFFFu32
 // ----------------------------------------------------------------------------
 
 // Sign-extend the low 16 bits of a 32-bit field.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn spu_dec_fast_sx16(v: u32) -> i32 {
     let x = v & 0xFFFFu32
@@ -66,19 +66,16 @@ priv fn spu_dec_fast_sx16(v: u32) -> i32 {
 }
 
 // Set bit `reg` (0..127) in a two-word 128-bit register mask.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn spu_dec_fast_mask_set(mut mask: [u64; 2], reg: u32) {
     let r = (reg & 127u32).to_u64()
-    if r < 64u64 {
-        mask[0] = mask[0] | (1u64 << r)
-    } else {
-        mask[1] = mask[1] | (1u64 << (r - 64u64))
-    }
+    let w = r >> 6u64
+    mask[w] = mask[w] | (1u64 << (r & 63u64))
 }
 
 // Write the final read/write masks and return success.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn spu_dec_fast_commit_masks(
     mut out_rw4: [u64],
@@ -114,17 +111,12 @@ priv fn spu_dec_fast_commit_masks(
 // Returns 0 on success (including non-branches, which yield kind NONE) and
 // -1 if out_info has fewer than 4 slots (outputs left untouched).
 // ----------------------------------------------------------------------------
+// Decode only the branch kind and resolved direct target; shared by the
+// public branch-info kernel and the superblock scanner so the hot scan loop
+// avoids both a call boundary and a temporary 4-word output array.
+@inline(always)
 @overflow(wrap)
-@budget(max_heap_allocs: 0)
-pub fn native_spu_decode_branch_info(
-    insn: u32,
-    pc: u32,
-    mut out_info: [u32],
-) -> i32 {
-    if out_info.len() < 4u64 {
-        return -1i32
-    }
-
+priv fn spu_dec_fast_branch_kind_target(insn: u32, pc: u32) -> (u32, u32) {
     let op9 = (insn >> 23u32) & 0x1FFu32
     let op11 = (insn >> 21u32) & 0x7FFu32
 
@@ -160,77 +152,43 @@ pub fn native_spu_decode_branch_info(
         } else {
             SPU_BRANCH_KIND_BRHZ
         }
-        let is_link = if kind == SPU_BRANCH_KIND_BRSL
-            || kind == SPU_BRANCH_KIND_BRASL { 1u32 } else { 0u32 }
-        out_info[0] = kind
-        out_info[1] = target
-        out_info[2] = is_link
-        out_info[3] = 0u32
-        return 0i32
+        return (kind, target)
     }
 
     // RR indirect branches and stop/stopd.
-    if op11 == 0x1A8u32 {
-        out_info[0] = SPU_BRANCH_KIND_BI
-        out_info[1] = 0u32
-        out_info[2] = 0u32
-        out_info[3] = 1u32
-        return 0i32
-    }
-    if op11 == 0x1A9u32 {
-        out_info[0] = SPU_BRANCH_KIND_BISL
-        out_info[1] = 0u32
-        out_info[2] = 1u32
-        out_info[3] = 1u32
-        return 0i32
-    }
-    if op11 == 0x128u32 {
-        out_info[0] = SPU_BRANCH_KIND_BIZ
-        out_info[1] = 0u32
-        out_info[2] = 0u32
-        out_info[3] = 1u32
-        return 0i32
-    }
-    if op11 == 0x129u32 {
-        out_info[0] = SPU_BRANCH_KIND_BINZ
-        out_info[1] = 0u32
-        out_info[2] = 0u32
-        out_info[3] = 1u32
-        return 0i32
-    }
-    if op11 == 0x12Au32 {
-        out_info[0] = SPU_BRANCH_KIND_BIHZ
-        out_info[1] = 0u32
-        out_info[2] = 0u32
-        out_info[3] = 1u32
-        return 0i32
-    }
-    if op11 == 0x12Bu32 {
-        out_info[0] = SPU_BRANCH_KIND_BIHNZ
-        out_info[1] = 0u32
-        out_info[2] = 0u32
-        out_info[3] = 1u32
-        return 0i32
-    }
-    if op11 == 0x000u32 {
-        out_info[0] = SPU_BRANCH_KIND_STOP
-        out_info[1] = 0u32
-        out_info[2] = 0u32
-        out_info[3] = 0u32
-        return 0i32
-    }
-    if op11 == 0x140u32 {
-        out_info[0] = SPU_BRANCH_KIND_STOPD
-        out_info[1] = 0u32
-        out_info[2] = 0u32
-        out_info[3] = 0u32
-        return 0i32
+    if op11 == 0x1A8u32 { return (SPU_BRANCH_KIND_BI, 0u32) }
+    if op11 == 0x1A9u32 { return (SPU_BRANCH_KIND_BISL, 0u32) }
+    if op11 == 0x128u32 { return (SPU_BRANCH_KIND_BIZ, 0u32) }
+    if op11 == 0x129u32 { return (SPU_BRANCH_KIND_BINZ, 0u32) }
+    if op11 == 0x12Au32 { return (SPU_BRANCH_KIND_BIHZ, 0u32) }
+    if op11 == 0x12Bu32 { return (SPU_BRANCH_KIND_BIHNZ, 0u32) }
+    if op11 == 0x000u32 { return (SPU_BRANCH_KIND_STOP, 0u32) }
+    if op11 == 0x140u32 { return (SPU_BRANCH_KIND_STOPD, 0u32) }
+    (SPU_BRANCH_KIND_NONE, 0u32)
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spu_decode_branch_info(
+    insn: u32,
+    pc: u32,
+    mut out_info: [u32],
+) -> i32 {
+    if out_info.len() < 4u64 {
+        return -1i32
     }
 
-    out_info[0] = SPU_BRANCH_KIND_NONE
-    out_info[1] = 0u32
-    out_info[2] = 0u32
-    out_info[3] = 0u32
+    let (kind, target) = spu_dec_fast_branch_kind_target(insn, pc)
+    let is_link: u32 = if kind == SPU_BRANCH_KIND_BRSL
+        || kind == SPU_BRANCH_KIND_BRASL
+        || kind == SPU_BRANCH_KIND_BISL { 1u32 } else { 0u32 }
+    // Kinds BI..BIHZ (indirect branches) occupy the contiguous 9..=14 range.
+    let is_indirect: u32 = if kind >= SPU_BRANCH_KIND_BI
+        && kind <= SPU_BRANCH_KIND_BIHZ { 1u32 } else { 0u32 }
+    out_info[0] = kind
+    out_info[1] = target
+    out_info[2] = is_link
+    out_info[3] = is_indirect
     0i32
 }
 
@@ -283,15 +241,13 @@ pub fn native_spu_scan_superblock_ends(
 
     // Bit i is set iff instruction i is the last instruction of a block.
     let ends: [u64; 1024] = [0u64; 1024]
-    let info: [u32; 4] = [0u32; 4]
 
     let i: u32 = 0u32
+    let off: u64 = 0u64
+    let pc: u32 = base_pc
     while i < insn_count {
-        let off = i.to_u64() * 4u64
         let insn = std.bytes.load_u32_be(ls_code_be, off)
-        let pc = base_pc + i * 4u32
-        let _ = native_spu_decode_branch_info(insn, pc, mut info)
-        let kind = info[0]
+        let (kind, target) = spu_dec_fast_branch_kind_target(insn, pc)
         let op11 = (insn >> 21u32) & 0x7FFu32
         let is_term = kind != SPU_BRANCH_KIND_NONE
             || op11 == 0x1AAu32 || op11 == 0x1ABu32
@@ -303,7 +259,7 @@ pub fn native_spu_scan_superblock_ends(
             let has_static_target = kind >= SPU_BRANCH_KIND_BR
                 && kind <= SPU_BRANCH_KIND_BRHZ
             if has_static_target {
-                let delta = (info[1] - base_pc) & SPU_DEC_FAST_LS_MASK
+                let delta = (target - base_pc) & SPU_DEC_FAST_LS_MASK
                 if (delta & 3u32) == 0u32 {
                     let t_idx = delta >> 2u32
                     if t_idx < insn_count && t_idx > 0u32 {
@@ -315,6 +271,8 @@ pub fn native_spu_scan_superblock_ends(
             }
         }
         i += 1u32
+        off += 4u64
+        pc += 4u32
     }
 
     // Close the final block even when the last instruction is not a terminator.
@@ -322,16 +280,19 @@ pub fn native_spu_scan_superblock_ends(
     let lw = (last >> 6u32).to_u64()
     ends[lw] = ends[lw] | (1u64 << (last & 63u32).to_u64())
 
+    // Emit set bits low-to-high via word-level trailing-zero extraction.
     let emitted: u64 = 0u64
-    let idx: u32 = 0u32
-    while idx < insn_count && emitted < cap {
-        let w = (idx >> 6u32).to_u64()
-        let bit = (idx & 63u32).to_u64()
-        if ((ends[w] >> bit) & 1u64) != 0u64 {
-            out_ends[emitted] = idx
+    let word_i: u32 = 0u32
+    let word_count: u32 = (insn_count + 63u32) >> 6u32
+    while word_i < word_count && emitted < cap {
+        let w = ends[word_i.to_u64()]
+        while w != 0u64 && emitted < cap {
+            let tz = std.u64.trailing_zeros(w).to_u32()
+            out_ends[emitted] = (word_i << 6u32) + tz
             emitted += 1u64
+            w = w & (w - 1u64)
         }
-        idx += 1u32
+        word_i += 1u32
     }
     emitted.to_i32()
 }
@@ -364,7 +325,7 @@ pub fn native_spu_scan_superblock_ends(
 //       conservatively so dead-load/dead-spill passes cannot misoptimize it
 //   -1  out_rw4 has fewer than 4 slots (outputs left untouched)
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn spu_dec_fast_rr_is_none(op11: u32) -> bool {
     op11 == 0x000u32 || op11 == 0x140u32
@@ -374,7 +335,7 @@ priv fn spu_dec_fast_rr_is_none(op11: u32) -> bool {
         || op11 == 0x10Cu32 || op11 == 0x3BAu32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn spu_dec_fast_rr_is_unary(op11: u32) -> bool {
     op11 == 0x1B0u32 || op11 == 0x1B1u32 || op11 == 0x1B2u32
@@ -385,7 +346,7 @@ priv fn spu_dec_fast_rr_is_unary(op11: u32) -> bool {
         || op11 == 0x3B9u32 || op11 == 0x3BFu32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn spu_dec_fast_rr_is_accum(op11: u32) -> bool {
     op11 == 0x340u32 || op11 == 0x341u32 || op11 == 0x342u32
@@ -394,13 +355,13 @@ priv fn spu_dec_fast_rr_is_accum(op11: u32) -> bool {
         || op11 == 0x35Fu32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn spu_dec_fast_rr_is_cond_halt(op11: u32) -> bool {
     op11 == 0x258u32 || op11 == 0x2D8u32 || op11 == 0x3D8u32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn spu_dec_fast_rr_is_binary(op11: u32) -> bool {
     // Integer arithmetic / logical.
@@ -642,7 +603,7 @@ pub fn native_spu_insn_gpr128_rw_masks(
 // and 0 for every other instruction/channel (including MFC_Cmd=21,
 // MFC_WrTagUpdate=23, mailbox/event channels, rdch, rchcnt, etc.).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_spu_is_pure_mfc_param_wrch(insn: u32) -> i32 {

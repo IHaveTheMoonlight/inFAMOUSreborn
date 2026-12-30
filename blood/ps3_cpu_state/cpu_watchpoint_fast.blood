@@ -43,18 +43,23 @@ pub fn native_cpu_watchpoint_match(
     let access_start = access_ea.to_u64()
     let access_end = access_start + access_len.to_u64()
     let i: u32 = 0u32
+    let base: u64 = 0u64
     while i < wp_count {
-        let base = i.to_u64() * 3u64
-        let wp_start = wp_table3[base].to_u64()
-        let wp_len = wp_table3[base + 1u64]
+        // Check the enable/flag words before loading range endpoints so
+        // disabled or non-matching entries touch only one table word.
         let wp_flags = wp_table3[base + 2u64]
-        if wp_flags != 0u32 && wp_len != 0u32 && (wp_flags & access_flags) != 0u32 {
-            let wp_end = wp_start + wp_len.to_u64()
-            if access_start < wp_end && wp_start < access_end {
-                return i.to_i32()
+        if wp_flags != 0u32 && (wp_flags & access_flags) != 0u32 {
+            let wp_len = wp_table3[base + 1u64]
+            if wp_len != 0u32 {
+                let wp_start = wp_table3[base].to_u64()
+                let wp_end = wp_start + wp_len.to_u64()
+                if access_start < wp_end && wp_start < access_end {
+                    return i.to_i32()
+                }
             }
         }
         i += 1u32
+        base += 3u64
     }
     -2i32
 }
@@ -85,11 +90,12 @@ pub fn native_cpu_pc_trace_push(
         return -1i32
     }
 
-    let slot = cursor_io[0].to_u32() & (cap - 1u32)
+    let cur = cursor_io[0]
+    let slot = cur.to_u32() & (cap - 1u32)
     let slot64 = slot.to_u64()
     ring_pc[slot64] = pc
     ring_tid[slot64] = tid
-    cursor_io[0] = cursor_io[0].wrapping_add(1u64)
+    cursor_io[0] = cur.wrapping_add(1u64)
     slot.to_i32()
 }
 
@@ -124,9 +130,9 @@ pub fn native_cpu_hot_pc_record(
     let mask = cap - 1u32
     let start = (pc ^ (pc >> 16u32)).wrapping_mul(0x45D9F3Bu32) & mask
     let probes = if max_probe < cap { max_probe } else { cap }
+    let slot: u32 = start
     let i: u32 = 0u32
     while i < probes {
-        let slot = (start + i) & mask
         let idx = slot.to_u64()
         let key = keys_pc[idx]
         if key == pc {
@@ -138,6 +144,7 @@ pub fn native_cpu_hot_pc_record(
             hits[idx] = 1u64
             return slot.to_i32()
         }
+        slot = (slot + 1u32) & mask
         i += 1u32
     }
     -2i32

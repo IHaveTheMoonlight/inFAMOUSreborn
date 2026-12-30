@@ -1,0 +1,836 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, edge-case, bounds, bit-exactness & zero-allocation tests for
+// ppu_004841f0_blood.blood (func_004841F0, func_00387640, func_0037F258).
+//
+// Every test name contains "004841f0" so
+//   blood test infamous_recompiled -k 00484
+// runs the complete suite.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn t00484_hash(k0: u32, k1: u32, k2: u32, k3: u32) -> u32 {
+    native_ppu_004841f0_hash(k0, k1, k2, k3)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00484_bucket_offset(hash: u32, bucket_count: u32) -> u32 {
+    native_ppu_004841f0_bucket_byte_offset(hash, bucket_count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00484_lookup(vm: [u8], table_ea: u32, key_ea: u32) -> Ppu004841F0Result {
+    native_ppu_004841f0_lookup(vm, table_ea, key_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00484_remap(lo: u32, hi: u32, raw: u32) -> u32 {
+    native_ppu_00387640_remap(lo, hi, raw)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00484_gram(mut vm: [u8], src_ea: u32, dst_ea: u32) -> i32 {
+    native_ppu_0037f258_gram_matrix(mut vm, src_ea, dst_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t00484_low8(r3: u32) -> u32 {
+    native_ppu_0037f258_return_low8(r3)
+}
+
+// ----------------------------------------------------------------------------
+// Shared guest-memory test helpers (all words are big-endian)
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn t00484_put32(mut vm: [u8], off: u64, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, off, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn t00484_get32(vm: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_be(vm, off)
+}
+
+@inline
+@overflow(wrap)
+priv fn t00484_put_f32(mut vm: [u8], off: u64, value: f32) {
+    std.bytes.store_u32_be_slice(mut vm, off, std.f32.to_bits(value))
+}
+
+@inline
+@overflow(wrap)
+priv fn t00484_get_f32(vm: [u8], off: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_be(vm, off))
+}
+
+@inline
+@overflow(wrap)
+priv fn t00484_put_f32x4(
+    mut vm: [u8],
+    off: u64,
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+) {
+    t00484_put_f32(mut vm, off, x)
+    t00484_put_f32(mut vm, off + 4u64, y)
+    t00484_put_f32(mut vm, off + 8u64, z)
+    t00484_put_f32(mut vm, off + 12u64, w)
+}
+
+@inline
+@overflow(wrap)
+priv fn t00484_fill(mut vm: [u8], value: u8) {
+    let i: u64 = 0u64
+    while i < vm.len() {
+        vm[i] = value
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn t00484_is_nan_bits(bits: u32) -> bool {
+    (bits & 0x7F800000u32) == 0x7F800000u32 && (bits & 0x007FFFFFu32) != 0u32
+}
+
+@overflow(wrap)
+priv fn t00484_set_table(mut vm: [u8], table_ea: u32, count: u32, buckets_ea: u32) {
+    t00484_put32(mut vm, table_ea.to_u64(), count)
+    t00484_put32(mut vm, table_ea.to_u64() + 4u64, buckets_ea)
+}
+
+@overflow(wrap)
+priv fn t00484_set_key(
+    mut vm: [u8],
+    key_ea: u32,
+    k0: u32,
+    k1: u32,
+    k2: u32,
+    k3: u32,
+) {
+    let o = key_ea.to_u64()
+    t00484_put32(mut vm, o, k0)
+    t00484_put32(mut vm, o + 4u64, k1)
+    t00484_put32(mut vm, o + 8u64, k2)
+    t00484_put32(mut vm, o + 12u64, k3)
+}
+
+@overflow(wrap)
+priv fn t00484_set_entry(
+    mut vm: [u8],
+    entry_ea: u32,
+    hash: u32,
+    k0: u32,
+    k1: u32,
+    k2: u32,
+    k3: u32,
+    value: u32,
+    next_ea: u32,
+) {
+    let o = entry_ea.to_u64()
+    t00484_put32(mut vm, o, hash)
+    t00484_put32(mut vm, o + 4u64, k0)
+    t00484_put32(mut vm, o + 8u64, k1)
+    t00484_put32(mut vm, o + 12u64, k2)
+    t00484_put32(mut vm, o + 16u64, k3)
+    t00484_put32(mut vm, o + 0x14u64, value)
+    t00484_put32(mut vm, o + 0x18u64, next_ea)
+}
+
+@overflow(wrap)
+priv fn t00484_ref_dot(vm: [u8], base_off: u64, i: u64, j: u64) -> f32 {
+    let ib = base_off + i * 16u64
+    let jb = base_off + j * 16u64
+    let p0 = t00484_get_f32(vm, ib) * t00484_get_f32(vm, jb)
+    let acc0 = p0 + 0.0f32
+    let p1 = t00484_get_f32(vm, ib + 4u64) * t00484_get_f32(vm, jb + 4u64)
+    let acc1 = p1 + acc0
+    let p2 = t00484_get_f32(vm, ib + 8u64) * t00484_get_f32(vm, jb + 8u64)
+    let acc2 = p2 + acc1
+    let p3 = t00484_get_f32(vm, ib + 12u64) * t00484_get_f32(vm, jb + 12u64)
+    p3 + acc2
+}
+
+// Expected 64-byte Gram matrix: output row j at ref_off + j*0x10 holds
+// lane r = dot(row_r, row_j), matching the lifted column-store layout.
+@overflow(wrap)
+priv fn t00484_ref_gram(mut vm: [u8], base_off: u64, ref_off: u64) {
+    let j: u64 = 0u64
+    while j < 4u64 {
+        let r: u64 = 0u64
+        while r < 4u64 {
+            let v = t00484_ref_dot(vm, base_off, r, j)
+            t00484_put_f32(mut vm, ref_off + j * 16u64 + r * 4u64, v)
+            r += 1u64
+        }
+        j += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn t00484_expect_matrix_eq(vm: [u8], got_off: u64, want_off: u64) {
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let g = t00484_get32(vm, got_off + i)
+        let w = t00484_get32(vm, want_off + i)
+        if g != w {
+            assert t00484_is_nan_bits(g) && t00484_is_nan_bits(w)
+        }
+        i += 4u64
+    }
+}
+
+@overflow(wrap)
+priv fn t00484_expect_region(vm: [u8], start: u64, count: u64, expected: u8) {
+    let i: u64 = 0u64
+    while i < count {
+        assert vm[start + i] == expected
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1. func_004841F0 hash and bucket offset
+// ----------------------------------------------------------------------------
+
+test "ppu_004841f0 hash and bucket offset match lifted arithmetic" {
+    assert t00484_hash(0u32, 0u32, 0u32, 0u32) == 0u32
+    assert t00484_hash(0x11223344u32, 0x55667788u32, 0x99AABBCCu32, 0xDDEEFF00u32)
+        == (0x11223344u32 ^ 0x55667788u32) ^ (0x99AABBCCu32 ^ 0xDDEEFF00u32)
+    assert t00484_hash(0xFFFFFFFFu32, 0u32, 0u32, 0u32) == 0xFFFFFFFFu32
+    assert t00484_hash(0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32) == 0u32
+
+    // Normal nonnegative counts: offset is (hash % count) * 4.
+    let h: u32 = 0xDEADBEEFu32
+    assert t00484_bucket_offset(h, 1u32) == 0u32
+    assert t00484_bucket_offset(h, 3u32) == (h % 3u32) * 4u32
+    assert t00484_bucket_offset(h, 5u32) == (h % 5u32) * 4u32
+    assert t00484_bucket_offset(h, 7u32) == (h % 7u32) * 4u32
+    assert t00484_bucket_offset(0u32, 13u32) == 0u32
+    assert t00484_bucket_offset(12u32, 13u32) == 48u32
+
+    // High-bit counts reproduce the lifted signed quotient/product sequence.
+    // count=0x80000001, hash=0xFFFFFFFF -> q=1,
+    // prod=0xFFFFFFFF80000001, rem low32=0x7FFFFFFE -> offset 0xFFFFFFF8.
+    assert t00484_bucket_offset(0xFFFFFFFFu32, 0x80000001u32) == 0xFFFFFFF8u32
+    // count=0x80000000, hash=0x80000000 -> q=1,
+    // prod=0xFFFFFFFF80000000, rem low32=0 -> offset 0.
+    assert t00484_bucket_offset(0x80000000u32, 0x80000000u32) == 0u32
+    // count=0x80000001, hash=0x80000001 -> rem low32=0 -> offset 0.
+    assert t00484_bucket_offset(0x80000001u32, 0x80000001u32) == 0u32
+    // count=0xFFFFFFFF, hash=0x12345678 -> q=0, offset=(hash<<2)&~3.
+    assert t00484_bucket_offset(0x12345678u32, 0xFFFFFFFFu32) == 0x48D159E0u32
+
+    // count==0 follows the lifted `_b == 0 ? 0 : ...` quotient guard.
+    assert t00484_bucket_offset(0x40000001u32, 0u32) == 4u32
+    assert t00484_bucket_offset(0xFFFFFFFFu32, 0u32) == 0xFFFFFFFCu32
+    assert t00484_bucket_offset(0x12345678u32, 0u32) == 0x48D159E0u32
+}
+
+// ----------------------------------------------------------------------------
+// 2. func_004841F0 lookup
+// ----------------------------------------------------------------------------
+
+test "ppu_004841f0 lookup handles empty table, chains, key fields, and misses" {
+    let vm: [u8; 0x4000] = [0u8; 0x4000]
+    let table: u32 = 0x100u32
+    let key_ea: u32 = 0x80u32
+    let buckets: u32 = 0x200u32
+    let k0: u32 = 0x11223344u32
+    let k1: u32 = 0x55667788u32
+    let k2: u32 = 0x99AABBCCu32
+    let k3: u32 = 0xDDEEFF00u32
+    let h = t00484_hash(k0, k1, k2, k3)
+    t00484_set_key(mut vm, key_ea, k0, k1, k2, k3)
+
+    // Empty table (bucket_count == 0) exits before reading buckets or key.
+    t00484_set_table(mut vm, table, 0u32, buckets)
+    let r_empty = t00484_lookup(vm, table, key_ea)
+    assert r_empty.status == PPU_004841F0_NOT_FOUND
+    assert r_empty.entry_ptr_ea == 0u32
+    let r_empty_oob_key = t00484_lookup(vm, table, 0xFFFFFFFFu32)
+    assert r_empty_oob_key.status == PPU_004841F0_NOT_FOUND
+    assert r_empty_oob_key.entry_ptr_ea == 0u32
+
+    // Normal chain: hash mismatch -> key mismatch -> full match.
+    let count: u32 = 5u32
+    let idx = h % count
+    t00484_set_table(mut vm, table, count, buckets)
+    t00484_put32(
+        mut vm,
+        buckets.to_u64() + idx.to_u64() * 4u64,
+        0x1000u32,
+    )
+    t00484_set_entry(
+        mut vm,
+        0x1000u32,
+        h ^ 1u32,
+        k0,
+        k1,
+        k2,
+        k3,
+        0xAAAAu32,
+        0x1040u32,
+    )
+    t00484_set_entry(
+        mut vm,
+        0x1040u32,
+        h,
+        k0,
+        k1,
+        k2,
+        k3 ^ 1u32,
+        0xBBBBu32,
+        0x1080u32,
+    )
+    t00484_set_entry(
+        mut vm,
+        0x1080u32,
+        h,
+        k0,
+        k1,
+        k2,
+        k3,
+        0xCCCCu32,
+        0u32,
+    )
+    let r_found = t00484_lookup(vm, table, key_ea)
+    assert r_found.status == PPU_004841F0_FOUND
+    assert r_found.entry_ptr_ea == 0x1080u32 + 0x14u32
+
+    // First entry match and bucket-slot-empty miss.
+    t00484_put32(
+        mut vm,
+        buckets.to_u64() + idx.to_u64() * 4u64,
+        0x1000u32,
+    )
+    t00484_set_entry(mut vm, 0x1000u32, h, k0, k1, k2, k3, 0xAAAAu32, 0u32)
+    let r_first = t00484_lookup(vm, table, key_ea)
+    assert r_first.status == PPU_004841F0_FOUND
+    assert r_first.entry_ptr_ea == 0x1000u32 + 0x14u32
+
+    t00484_put32(
+        mut vm,
+        buckets.to_u64() + idx.to_u64() * 4u64,
+        0u32,
+    )
+    let r_slot_empty = t00484_lookup(vm, table, key_ea)
+    assert r_slot_empty.status == PPU_004841F0_NOT_FOUND
+    assert r_slot_empty.entry_ptr_ea == 0u32
+
+    // Each of the four key word comparisons matters.  All entries share the
+    // correct hash but differ in one key word; none may match.
+    let base: u32 = 0x1400u32
+    t00484_put32(
+        mut vm,
+        buckets.to_u64() + idx.to_u64() * 4u64,
+        base,
+    )
+    t00484_set_entry(
+        mut vm,
+        base,
+        h,
+        k0 ^ 1u32,
+        k1,
+        k2,
+        k3,
+        1u32,
+        base + 0x40u32,
+    )
+    t00484_set_entry(
+        mut vm,
+        base + 0x40u32,
+        h,
+        k0,
+        k1 ^ 1u32,
+        k2,
+        k3,
+        2u32,
+        base + 0x80u32,
+    )
+    t00484_set_entry(
+        mut vm,
+        base + 0x80u32,
+        h,
+        k0,
+        k1,
+        k2 ^ 1u32,
+        k3,
+        3u32,
+        base + 0xC0u32,
+    )
+    t00484_set_entry(
+        mut vm,
+        base + 0xC0u32,
+        h,
+        k0,
+        k1,
+        k2,
+        k3 ^ 1u32,
+        4u32,
+        0u32,
+    )
+    let r_none = t00484_lookup(vm, table, key_ea)
+    assert r_none.status == PPU_004841F0_NOT_FOUND
+    assert r_none.entry_ptr_ea == 0u32
+
+    // Append a full match after all four mismatches.
+    t00484_set_entry(
+        mut vm,
+        base + 0xC0u32,
+        h,
+        k0,
+        k1,
+        k2,
+        k3 ^ 1u32,
+        4u32,
+        base + 0x100u32,
+    )
+    t00484_set_entry(
+        mut vm,
+        base + 0x100u32,
+        h,
+        k0,
+        k1,
+        k2,
+        k3,
+        5u32,
+        0u32,
+    )
+    let r_after = t00484_lookup(vm, table, key_ea)
+    assert r_after.status == PPU_004841F0_FOUND
+    assert r_after.entry_ptr_ea == base + 0x100u32 + 0x14u32
+}
+
+test "ppu_004841f0 lookup reproduces lifted high-bit bucket arithmetic" {
+    let vm: [u8; 0x4000] = [0u8; 0x4000]
+    let key_ea: u32 = 0x80u32
+    let table: u32 = 0x100u32
+    let buckets: u32 = 0x400u32
+
+    // count=0x80000001, hash=0xFFFFFFFF -> offset 0xFFFFFFF8 so the bucket
+    // slot wraps to buckets - 8 = 0x3F8.
+    let k0: u32 = 0xFFFFFFFFu32
+    t00484_set_key(mut vm, key_ea, k0, 0u32, 0u32, 0u32)
+    let h = t00484_hash(k0, 0u32, 0u32, 0u32)
+    assert h == 0xFFFFFFFFu32
+    assert t00484_bucket_offset(h, 0x80000001u32) == 0xFFFFFFF8u32
+    t00484_set_table(mut vm, table, 0x80000001u32, buckets)
+    let bucket_ea = buckets.wrapping_add(0xFFFFFFF8u32)
+    assert bucket_ea == 0x3F8u32
+    t00484_put32(mut vm, bucket_ea.to_u64(), 0x1C00u32)
+    t00484_set_entry(
+        mut vm,
+        0x1C00u32,
+        h,
+        k0,
+        0u32,
+        0u32,
+        0u32,
+        0x1234u32,
+        0u32,
+    )
+    let r = t00484_lookup(vm, table, key_ea)
+    assert r.status == PPU_004841F0_FOUND
+    assert r.entry_ptr_ea == 0x1C00u32 + 0x14u32
+
+    // count=0x80000000, hash=0x80000000 -> q=1, signed product is
+    // -2147483648, low32 remainder is 0 -> offset 0.
+    let k_hi: u32 = 0x80000000u32
+    t00484_set_key(mut vm, key_ea, k_hi, 0u32, 0u32, 0u32)
+    let h2 = t00484_hash(k_hi, 0u32, 0u32, 0u32)
+    assert h2 == 0x80000000u32
+    assert t00484_bucket_offset(h2, 0x80000000u32) == 0u32
+    t00484_set_table(mut vm, table, 0x80000000u32, buckets)
+    t00484_put32(mut vm, buckets.to_u64(), 0x1C40u32)
+    t00484_set_entry(
+        mut vm,
+        0x1C40u32,
+        h2,
+        k_hi,
+        0u32,
+        0u32,
+        0u32,
+        0x5678u32,
+        0u32,
+    )
+    let r2 = t00484_lookup(vm, table, key_ea)
+    assert r2.status == PPU_004841F0_FOUND
+    assert r2.entry_ptr_ea == 0x1C40u32 + 0x14u32
+}
+
+test "ppu_004841f0 lookup reports OOB safely for table, key, bucket, and entry" {
+    let vm: [u8; 0x1000] = [0u8; 0x1000]
+    let table: u32 = 0x100u32
+    let key_ea: u32 = 0x80u32
+    let buckets: u32 = 0x200u32
+    let k0: u32 = 0x01020304u32
+    let k1: u32 = 0x05060708u32
+    let k2: u32 = 0x090A0B0Cu32
+    let k3: u32 = 0x0D0E0F10u32
+    let h = t00484_hash(k0, k1, k2, k3)
+    t00484_set_key(mut vm, key_ea, k0, k1, k2, k3)
+
+    // Table header: 3 bytes left -> OOB; 4 bytes left with count 0 ->
+    // NOT_FOUND (r8==0 exits before the buckets field at +4).
+    assert t00484_lookup(vm, 0x0FFDu32, key_ea).status == PPU_004841F0_OOB
+    t00484_put32(mut vm, 0x0FFCu64, 0u32)
+    assert t00484_lookup(vm, 0x0FFCu32, key_ea).status == PPU_004841F0_NOT_FOUND
+    t00484_put32(mut vm, 0x0FFCu64, 1u32)
+    assert t00484_lookup(vm, 0x0FFCu32, key_ea).status == PPU_004841F0_OOB
+
+    // Key bounds: 16 bytes at 0xFF0 ends exactly at 0x1000; 15 bytes OOB.
+    t00484_set_table(mut vm, table, 1u32, buckets)
+    t00484_put32(mut vm, buckets.to_u64(), 0u32)
+    assert t00484_lookup(vm, table, 0x0FF0u32).status == PPU_004841F0_NOT_FOUND
+    assert t00484_lookup(vm, table, 0x0FF1u32).status == PPU_004841F0_OOB
+    assert t00484_lookup(vm, table, 0xFFFFFFFFu32).status == PPU_004841F0_OOB
+
+    // Bucket slot: 4 bytes at 0xFFC fits; 0xFFD or wrapping pointer OOB.
+    t00484_put32(mut vm, 0x0FFCu64, 0u32)
+    t00484_set_table(mut vm, table, 1u32, 0x0FFCu32)
+    assert t00484_lookup(vm, table, key_ea).status == PPU_004841F0_NOT_FOUND
+    t00484_set_table(mut vm, table, 1u32, 0x0FFDu32)
+    assert t00484_lookup(vm, table, key_ea).status == PPU_004841F0_OOB
+    t00484_set_table(mut vm, table, 1u32, 0xFFFFFFFEu32)
+    assert t00484_lookup(vm, table, key_ea).status == PPU_004841F0_OOB
+
+    // Entry bounds: 0xFE4 + 0x1C == 0x1000 fits; 0xFE5 OOB.
+    let idx = h % 1u32
+    t00484_set_table(mut vm, table, 1u32, buckets)
+    t00484_put32(
+        mut vm,
+        buckets.to_u64() + idx.to_u64() * 4u64,
+        0x0FE4u32,
+    )
+    t00484_set_entry(
+        mut vm,
+        0x0FE4u32,
+        h,
+        k0,
+        k1,
+        k2,
+        k3,
+        1u32,
+        0u32,
+    )
+    let r_fit = t00484_lookup(vm, table, key_ea)
+    assert r_fit.status == PPU_004841F0_FOUND
+    assert r_fit.entry_ptr_ea == 0x0FE4u32 + 0x14u32
+
+    t00484_put32(
+        mut vm,
+        buckets.to_u64() + idx.to_u64() * 4u64,
+        0x0FE5u32,
+    )
+    assert t00484_lookup(vm, table, key_ea).status == PPU_004841F0_OOB
+
+    // OOB next pointer in a non-matching chain.
+    t00484_set_entry(
+        mut vm,
+        0x0800u32,
+        h ^ 1u32,
+        k0,
+        k1,
+        k2,
+        k3,
+        0u32,
+        0x0FE5u32,
+    )
+    t00484_put32(
+        mut vm,
+        buckets.to_u64() + idx.to_u64() * 4u64,
+        0x0800u32,
+    )
+    assert t00484_lookup(vm, table, key_ea).status == PPU_004841F0_OOB
+}
+
+// ----------------------------------------------------------------------------
+// 3. func_00387640 range remap
+// ----------------------------------------------------------------------------
+
+test "ppu_004841f0 companion 00387640 remap matches lifted modulo sequence" {
+    // Normal ranges.
+    assert t00484_remap(10u32, 20u32, 0u32) == 10u32
+    assert t00484_remap(10u32, 20u32, 1u32) == 11u32
+    assert t00484_remap(10u32, 20u32, 10u32) == 20u32
+    assert t00484_remap(10u32, 20u32, 11u32) == 10u32
+    assert t00484_remap(10u32, 20u32, 100u32) == 11u32
+    assert t00484_remap(0u32, 0u32, 0xFFFFFFFFu32) == 0u32
+    assert t00484_remap(7u32, 7u32, 0u32) == 7u32
+    assert t00484_remap(7u32, 7u32, 0xFFFFFFFFu32) == 7u32
+
+    // Wrapping span across the u32 boundary: lo=0xFFFFFFF0, hi=0x0F ->
+    // span=0x20.
+    assert t00484_remap(0xFFFFFFF0u32, 0x0000000Fu32, 0u32) == 0xFFFFFFF0u32
+    assert t00484_remap(0xFFFFFFF0u32, 0x0000000Fu32, 0x20u32) == 0xFFFFFFF0u32
+    assert t00484_remap(0xFFFFFFF0u32, 0x0000000Fu32, 0x21u32) == 0xFFFFFFF1u32
+    assert t00484_remap(0xFFFFFFF0u32, 0x0000000Fu32, 0xFFFFFFFFu32) == 0x0000000Fu32
+
+    // span == 0 (hi == lo - 1): quotient is forced to 0, result = raw + lo.
+    assert t00484_remap(5u32, 4u32, 0u32) == 5u32
+    assert t00484_remap(5u32, 4u32, 0xFFFFFFFBu32) == 0u32
+    assert t00484_remap(5u32, 4u32, 0xFFFFFFFFu32) == 4u32
+    assert t00484_remap(0u32, 0xFFFFFFFFu32, 0x12345678u32) == 0x12345678u32
+    assert t00484_remap(0x80000000u32, 0x7FFFFFFFu32, 0x80000001u32) == 1u32
+
+    // High-bit spans exercise the signed 64-bit product path.
+    assert t00484_remap(0u32, 0x80000000u32, 0xFFFFFFFFu32) == 0x7FFFFFFEu32
+    assert t00484_remap(0u32, 0xFFFFFFFEu32, 0xFFFFFFFFu32) == 0u32
+    assert t00484_remap(0u32, 0xFFFFFFFEu32, 0xFFFFFFFEu32) == 0xFFFFFFFEu32
+    assert t00484_remap(0x80000000u32, 0x7FFFFFFEu32, 0xFFFFFFFFu32) == 0x80000000u32
+    assert t00484_remap(0x80000000u32, 0x7FFFFFFEu32, 0x80000000u32) == 0u32
+
+    // Deterministic sweep across a wrapping range.
+    let lo: u32 = 0xFFFFFF00u32
+    let hi: u32 = 0x0000007Fu32
+    let span = hi.wrapping_sub(lo).wrapping_add(1u32)
+    let raw: u32 = 0u32
+    let step: u32 = 0x9E3779B9u32
+    let i: u32 = 0u32
+    while i < 256u32 {
+        let expected = lo.wrapping_add(raw % span)
+        assert t00484_remap(lo, hi, raw) == expected
+        raw = raw.wrapping_add(step)
+        i += 1u32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 4. func_0037F258 Gram matrix
+// ----------------------------------------------------------------------------
+
+test "ppu_004841f0 companion 0037f258 gram matrix matches reference" {
+    let vm: [u8; 0x800] = [0u8; 0x800]
+    let src: u64 = 0x100u64
+    let dst: u64 = 0x300u64
+    let ref_off: u64 = 0x500u64
+
+    // Identity matrix -> identity Gram matrix.
+    t00484_put_f32x4(mut vm, src, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    t00484_put_f32x4(mut vm, src + 0x10u64, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    t00484_put_f32x4(mut vm, src + 0x20u64, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    t00484_put_f32x4(mut vm, src + 0x30u64, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert t00484_gram(mut vm, 0x100u32, 0x300u32) == PPU_0037F258_OK
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let j: u64 = 0u64
+        while j < 4u64 {
+            let expected = if i == j { 1.0f32 } else { 0.0f32 }
+            assert t00484_get_f32(vm, dst + i * 16u64 + j * 4u64) == expected
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    // General distinct matrix.
+    t00484_put_f32x4(mut vm, src, 1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    t00484_put_f32x4(mut vm, src + 0x10u64, 5.0f32, 6.0f32, 7.0f32, 8.0f32)
+    t00484_put_f32x4(mut vm, src + 0x20u64, 9.0f32, 10.0f32, 11.0f32, 12.0f32)
+    t00484_put_f32x4(mut vm, src + 0x30u64, 13.0f32, 14.0f32, 15.0f32, 16.0f32)
+    t00484_ref_gram(mut vm, src, ref_off)
+    assert t00484_gram(mut vm, 0x100u32, 0x300u32) == PPU_0037F258_OK
+    t00484_expect_matrix_eq(vm, dst, ref_off)
+    // Spot-check G[0][0] = 1+4+9+16 = 30 and G[0][1] = 5+12+21+32 = 70.
+    assert t00484_get_f32(vm, dst) == 30.0f32
+    assert t00484_get_f32(vm, dst + 4u64) == 70.0f32
+
+    // Deterministic sweep of 32 varied finite matrices.
+    let seed: u32 = 0x12345678u32
+    let t: u32 = 0u32
+    while t < 32u32 {
+        let k: u64 = 0u64
+        while k < 16u64 {
+            seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            let raw = seed >> 8u32
+            let val = (raw & 0xFFFFu32).to_f32() * 0.001f32 - 30.0f32
+            t00484_put_f32(mut vm, src + k * 4u64, val)
+            k += 1u64
+        }
+        t00484_ref_gram(mut vm, src, ref_off)
+        assert t00484_gram(mut vm, 0x100u32, 0x300u32) == PPU_0037F258_OK
+        t00484_expect_matrix_eq(vm, dst, ref_off)
+        t += 1u32
+    }
+}
+
+test "ppu_004841f0 companion 0037f258 handles special floats, alignment, and overlap" {
+    let vm: [u8; 0x800] = [0u8; 0x800]
+    let src: u64 = 0x100u64
+    let dst: u64 = 0x300u64
+    let ref_off: u64 = 0x500u64
+    let neg_zero = std.f32.from_bits(0x80000000u32)
+    let pos_zero = std.f32.from_bits(0x00000000u32)
+
+    // The first accumulation adds +0.0f: products of -0.0 and +1.0 are
+    // -0.0, but the lifted sequence yields +0.0, not -0.0.
+    t00484_put_f32x4(mut vm, src, neg_zero, neg_zero, neg_zero, neg_zero)
+    t00484_put_f32x4(mut vm, src + 0x10u64, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    t00484_put_f32x4(mut vm, src + 0x20u64, pos_zero, pos_zero, pos_zero, pos_zero)
+    t00484_put_f32x4(mut vm, src + 0x30u64, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    t00484_ref_gram(mut vm, src, ref_off)
+    assert t00484_gram(mut vm, 0x100u32, 0x300u32) == PPU_0037F258_OK
+    t00484_expect_matrix_eq(vm, dst, ref_off)
+    assert t00484_get32(vm, dst + 4u64) == 0x00000000u32
+    assert t00484_get32(vm, dst + 0x10u64) == 0x00000000u32
+
+    // Subnormal products: 1.0 * tiny keeps the smallest subnormal bits,
+    // while tiny * tiny underflows to +0.0.
+    let tiny = std.f32.from_bits(0x00000001u32)
+    t00484_put_f32x4(mut vm, src, tiny, 0.0f32, 0.0f32, 0.0f32)
+    t00484_put_f32x4(mut vm, src + 0x10u64, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    t00484_put_f32x4(mut vm, src + 0x20u64, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    t00484_put_f32x4(mut vm, src + 0x30u64, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    t00484_ref_gram(mut vm, src, ref_off)
+    assert t00484_gram(mut vm, 0x100u32, 0x300u32) == PPU_0037F258_OK
+    t00484_expect_matrix_eq(vm, dst, ref_off)
+    assert t00484_get32(vm, dst) == 0x00000000u32
+    assert t00484_get32(vm, dst + 0x10u64) == 0x00000001u32
+
+    // Inf and NaN lanes: compare all non-NaN bits exactly and require NaNs
+    // where the scalar reference produces NaNs.
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let nan = std.f32.from_bits(0x7FC00001u32)
+    t00484_put_f32x4(mut vm, src, inf, 0.0f32, 0.0f32, 1.0f32)
+    t00484_put_f32x4(mut vm, src + 0x10u64, 0.0f32, 2.0f32, nan, 0.0f32)
+    t00484_put_f32x4(mut vm, src + 0x20u64, 3.0f32, 0.0f32, 4.0f32, 0.0f32)
+    t00484_put_f32x4(mut vm, src + 0x30u64, 0.0f32, 5.0f32, 0.0f32, 6.0f32)
+    t00484_ref_gram(mut vm, src, ref_off)
+    assert t00484_gram(mut vm, 0x100u32, 0x300u32) == PPU_0037F258_OK
+    t00484_expect_matrix_eq(vm, dst, ref_off)
+    assert t00484_is_nan_bits(t00484_get32(vm, dst + 0x10u64))
+
+    // Unaligned src_ea/dst_ea are masked down to 16-byte boundaries; bytes
+    // outside the 64-byte destination remain untouched.
+    let vm2: [u8; 0x800] = [0u8; 0x800]
+    t00484_fill(mut vm2, 0xCCu8)
+    t00484_put_f32x4(mut vm2, 0x100u64, 1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    t00484_put_f32x4(mut vm2, 0x110u64, 5.0f32, 6.0f32, 7.0f32, 8.0f32)
+    t00484_put_f32x4(mut vm2, 0x120u64, 9.0f32, 10.0f32, 11.0f32, 12.0f32)
+    t00484_put_f32x4(mut vm2, 0x130u64, 13.0f32, 14.0f32, 15.0f32, 16.0f32)
+    t00484_ref_gram(mut vm2, 0x100u64, 0x500u64)
+    assert t00484_gram(mut vm2, 0x105u32, 0x307u32) == PPU_0037F258_OK
+    t00484_expect_matrix_eq(vm2, 0x300u64, 0x500u64)
+    t00484_expect_region(vm2, 0x2F0u64, 0x10u64, 0xCCu8)
+    t00484_expect_region(vm2, 0x340u64, 0x10u64, 0xCCu8)
+
+    // In-place overlap: all four source rows are loaded before any store.
+    let vm3: [u8; 0x400] = [0u8; 0x400]
+    t00484_put_f32x4(mut vm3, 0x100u64, 1.5f32, -2.0f32, 3.25f32, 4.0f32)
+    t00484_put_f32x4(mut vm3, 0x110u64, 5.0f32, 6.5f32, -7.0f32, 8.0f32)
+    t00484_put_f32x4(mut vm3, 0x120u64, 9.0f32, 10.0f32, 11.5f32, 12.0f32)
+    t00484_put_f32x4(mut vm3, 0x130u64, 13.0f32, 14.0f32, 15.0f32, 16.25f32)
+    t00484_ref_gram(mut vm3, 0x100u64, 0x300u64)
+    assert t00484_gram(mut vm3, 0x100u32, 0x100u32) == PPU_0037F258_OK
+    t00484_expect_matrix_eq(vm3, 0x100u64, 0x300u64)
+}
+
+test "ppu_004841f0 companion 0037f258 OOB checks are atomic" {
+    let vm: [u8; 0x200] = [0u8; 0x200]
+    t00484_fill(mut vm, 0xCCu8)
+    t00484_put_f32x4(mut vm, 0x40u64, 1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    t00484_put_f32x4(mut vm, 0x50u64, 5.0f32, 6.0f32, 7.0f32, 8.0f32)
+    t00484_put_f32x4(mut vm, 0x60u64, 9.0f32, 10.0f32, 11.0f32, 12.0f32)
+    t00484_put_f32x4(mut vm, 0x70u64, 13.0f32, 14.0f32, 15.0f32, 16.0f32)
+
+    // Source base 0x1D0 needs 64 bytes but vm ends at 0x200.
+    assert t00484_gram(mut vm, 0x1D0u32, 0x80u32) == PPU_0037F258_OOB
+    t00484_expect_region(vm, 0x80u64, 0x40u64, 0xCCu8)
+    // Unaligned source still masks down before the bounds check.
+    assert t00484_gram(mut vm, 0x1D5u32, 0x80u32) == PPU_0037F258_OOB
+    t00484_expect_region(vm, 0x80u64, 0x40u64, 0xCCu8)
+
+    // Destination base 0x1D0 OOB; source and destination stay untouched.
+    assert t00484_gram(mut vm, 0x40u32, 0x1D0u32) == PPU_0037F258_OOB
+    t00484_expect_region(vm, 0x1D0u64, 0x30u64, 0xCCu8)
+    assert t00484_get32(vm, 0x40u64) == std.f32.to_bits(1.0f32)
+    // Unaligned destination masks down before the bounds check.
+    assert t00484_gram(mut vm, 0x40u32, 0x1DFu32) == PPU_0037F258_OOB
+    t00484_expect_region(vm, 0x1D0u64, 0x30u64, 0xCCu8)
+
+    // Exact source boundary: 0x1C0 + 0x40 == 0x200.
+    t00484_put_f32x4(mut vm, 0x1C0u64, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    t00484_put_f32x4(mut vm, 0x1D0u64, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    t00484_put_f32x4(mut vm, 0x1E0u64, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    t00484_put_f32x4(mut vm, 0x1F0u64, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert t00484_gram(mut vm, 0x1C0u32, 0x80u32) == PPU_0037F258_OK
+    assert t00484_get32(vm, 0x1C0u64) == std.f32.to_bits(1.0f32)
+    // Identity in -> identity out.
+    assert t00484_get_f32(vm, 0x80u64) == 1.0f32
+    assert t00484_get_f32(vm, 0x94u64) == 1.0f32
+    assert t00484_get_f32(vm, 0xA8u64) == 1.0f32
+    assert t00484_get_f32(vm, 0xBCu64) == 1.0f32
+
+    // Exact destination boundary: 0x1C0 + 0x40 == 0x200.
+    t00484_ref_gram(mut vm, 0x40u64, 0x100u64)
+    assert t00484_gram(mut vm, 0x40u32, 0x1C0u32) == PPU_0037F258_OK
+    t00484_expect_matrix_eq(vm, 0x1C0u64, 0x100u64)
+}
+
+// ----------------------------------------------------------------------------
+// 5. func_0037F258 post-call return normalization and zero-alloc sweep
+// ----------------------------------------------------------------------------
+
+test "ppu_004841f0 companion 0037f258 return normalization keeps low byte" {
+    assert t00484_low8(0u32) == 0u32
+    assert t00484_low8(0xFFu32) == 0xFFu32
+    assert t00484_low8(0x100u32) == 0u32
+    assert t00484_low8(0x12345678u32) == 0x78u32
+    assert t00484_low8(0xFFFFFFFFu32) == 0xFFu32
+    assert t00484_low8(0xABCDEF05u32) == 0x05u32
+}
+
+test "ppu_004841f0 zero-allocation wrappers across repeated calls" {
+    let vm: [u8; 0x800] = [0u8; 0x800]
+    let key_ea: u32 = 0x40u32
+    let table: u32 = 0x80u32
+    let buckets: u32 = 0x100u32
+    let entry: u32 = 0x180u32
+    let matrix_src: u32 = 0x200u32
+    let matrix_dst: u32 = 0x400u32
+    let k0: u32 = 0x01020304u32
+    let k1: u32 = 0x05060708u32
+    let k2: u32 = 0x090A0B0Cu32
+    let k3: u32 = 0x0D0E0F10u32
+    let h = t00484_hash(k0, k1, k2, k3)
+    let count: u32 = 3u32
+    let idx = h % count
+
+    t00484_set_key(mut vm, key_ea, k0, k1, k2, k3)
+    t00484_set_table(mut vm, table, count, buckets)
+    t00484_put32(
+        mut vm,
+        buckets.to_u64() + idx.to_u64() * 4u64,
+        entry,
+    )
+    t00484_set_entry(mut vm, entry, h, k0, k1, k2, k3, 0x9999u32, 0u32)
+    t00484_put_f32x4(mut vm, 0x200u64, 1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    t00484_put_f32x4(mut vm, 0x210u64, 5.0f32, 6.0f32, 7.0f32, 8.0f32)
+    t00484_put_f32x4(mut vm, 0x220u64, 9.0f32, 10.0f32, 11.0f32, 12.0f32)
+    t00484_put_f32x4(mut vm, 0x230u64, 13.0f32, 14.0f32, 15.0f32, 16.0f32)
+
+    let i: u32 = 0u32
+    while i < 64u32 {
+        assert t00484_hash(1u32, 2u32, 3u32, 4u32) == 4u32
+        assert t00484_bucket_offset(0x12345678u32, 7u32)
+            == (0x12345678u32 % 7u32) * 4u32
+        let r = t00484_lookup(vm, table, key_ea)
+        assert r.status == PPU_004841F0_FOUND
+        assert r.entry_ptr_ea == entry + 0x14u32
+        assert t00484_remap(0u32, 10u32, i) == (i % 11u32)
+        assert t00484_gram(mut vm, matrix_src, matrix_dst) == PPU_0037F258_OK
+        assert t00484_get_f32(vm, matrix_dst.to_u64()) == 30.0f32
+        assert t00484_low8(i) == (i & 0xFFu32)
+        i += 1u32
+    }
+}

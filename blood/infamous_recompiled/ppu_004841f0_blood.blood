@@ -1,0 +1,353 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Portable Blood 0.0.28 kernels for three hot PPU helpers in inFamous
+// (BCES00220), ported 1:1 from infamous-recomp/ppu_native_hot.h:
+//
+//   1. ppu_native_004841F0 (lines 8029-8133)
+//        Pure leaf chained hash-table lookup:
+//          table  = { u32 bucket_count@+0 (BE), u32 buckets_ea@+4 (BE) }
+//          key    = 4 BE u32 words at key_ea
+//          hash   = (key0 ^ key1) ^ (key2 ^ key3)
+//          bucket = buckets_ea + rlwinm(hash % bucket_count, 2, 0, 29)
+//          entry  = { u32 hash@+0, u32 key[4]@+4, u32 value@+0x14,
+//                     u32 next@+0x18 }
+//        The bucket remainder reproduces the lifted signed quotient/product
+//        sequence bit-exactly, including high-bit bucket counts.  Returns
+//        entry+0x14 on a hash+key match, reports NOT_FOUND for an empty table
+//        or exhausted chain, and reports OOB separately without trapping.
+//
+//   2. ppu_native_00387640 (lines 8224-8260)
+//        Calls external generator func_003875D8 and remaps its returned r3
+//        into [lo, hi] via the lifted sequence:
+//          span = (u32)(hi - lo + 1)
+//          q    = span == 0 ? 0 : raw / span          (unsigned 32-bit)
+//          prod = (i64)(i32)q * (i64)(i32)span        (wrapping 64-bit)
+//          res  = (u32)((u64)raw - (u64)prod + lo)
+//        The lifted epilogue sign-extends res to 64-bit gpr[3].
+//
+//   3. ppu_native_0037F258 (lines 9008-9104)
+//        Loads four 16-byte vectors at aligned-down addresses
+//        (src_ea & ~0xF) + {0x00,0x10,0x20,0x30}, treats them as rows of a
+//        4x4 big-endian f32 matrix M, computes the symmetric Gram matrix
+//        G = M * M^T using the exact unfused VMX multiply/add order (first
+//        accumulation adds +0.0f), stores the four 16-byte result rows at
+//        (dst_ea & ~0xF) + {0x00,0x10,0x20,0x30}, and normalizes the
+//        post-call return value to its low 8 bits (ppc_rldicl r3,0,56).
+//
+// ppu_native_00222D30 and ppu_native_00221F90 were also inspected: both are
+// large call-graph drivers built around indirect dispatch and external lifted
+// callees (func_00387640, func_00220308, func_0021C6F8, func_0021A4E0,
+// func_00385700, func_00337030, ...), not self-contained pure-memory kernels,
+// so they are intentionally not ported here.
+//
+// All guest words are big-endian.  Every kernel validates each guest range
+// before reading or writing, uses 32-bit wrapping guest-address arithmetic,
+// uses portable std.bytes / std.simd only, and performs zero heap allocations
+// (@budget(max_heap_allocs: 0); wrapping integer arithmetic is annotated
+// @overflow(wrap)).
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Status codes, guest layout constants and shared helpers
+// ----------------------------------------------------------------------------
+
+pub const PPU_004841F0_NOT_FOUND: i32 = 0i32
+pub const PPU_004841F0_FOUND: i32 = 1i32
+pub const PPU_004841F0_OOB: i32 = -1i32
+
+pub const PPU_0037F258_OK: i32 = 0i32
+pub const PPU_0037F258_OOB: i32 = -1i32
+
+priv const PPU_004841F0_TABLE_BYTES: u64 = 8u64
+priv const PPU_004841F0_KEY_BYTES: u64 = 16u64
+priv const PPU_004841F0_ENTRY_BYTES: u64 = 0x1Cu64
+priv const PPU_004841F0_BUCKET_BYTES: u64 = 4u64
+priv const PPU_004841F0_BUCKETS_FIELD_OFF: u32 = 4u32
+priv const PPU_004841F0_ENTRY_KEY0_OFF: u32 = 0x04u32
+priv const PPU_004841F0_ENTRY_KEY1_OFF: u32 = 0x08u32
+priv const PPU_004841F0_ENTRY_KEY2_OFF: u32 = 0x0Cu32
+priv const PPU_004841F0_ENTRY_KEY3_OFF: u32 = 0x10u32
+priv const PPU_004841F0_ENTRY_VALUE_OFF: u32 = 0x14u32
+priv const PPU_004841F0_ENTRY_NEXT_OFF: u32 = 0x18u32
+
+priv const PPU_0037F258_MATRIX_BYTES: u64 = 0x40u64
+priv const PPU_0037F258_ALIGN_MASK: u32 = 0xFFFFFFF0u32
+
+@inline
+@overflow(wrap)
+priv fn ppu00484_range_ok(vm: [u8], ea: u32, width: u64) -> bool {
+    ea.to_u64() + width <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00484_ld32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0037f258_range_ok(vm: [u8], ea: u32, width: u64) -> bool {
+    ea.to_u64() + width <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0037f258_load_f32x4_be(vm: [u8], ea: u32) -> simd<f32, 4> {
+    let off = ea.to_u64()
+    std.simd.f32x4.from_array([
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off)),
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 4u64)),
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 8u64)),
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 12u64)),
+    ])
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0037f258_store_f32x4_be(mut vm: [u8], ea: u32, value: simd<f32, 4>) {
+    let lanes = std.simd.f32x4.to_array(value)
+    let off = ea.to_u64()
+    std.bytes.store_u32_be_slice(mut vm, off, std.f32.to_bits(lanes[0]))
+    std.bytes.store_u32_be_slice(mut vm, off + 4u64, std.f32.to_bits(lanes[1]))
+    std.bytes.store_u32_be_slice(mut vm, off + 8u64, std.f32.to_bits(lanes[2]))
+    std.bytes.store_u32_be_slice(mut vm, off + 12u64, std.f32.to_bits(lanes[3]))
+}
+
+@inline
+priv fn ppu0037f258_madd(
+    a: simd<f32, 4>,
+    b: simd<f32, 4>,
+    c: simd<f32, 4>,
+) -> simd<f32, 4> {
+    // Unfused multiply-then-add, matching _mm_add_ps(_mm_mul_ps(a, b), c).
+    std.simd.f32x4.add(std.simd.f32x4.mul(a, b), c)
+}
+
+@inline
+priv fn ppu0037f258_splat_lane(v: simd<f32, 4>, lane: u64) -> simd<f32, 4> {
+    std.simd.f32x4.splat(std.simd.f32x4.lane(v, lane))
+}
+
+@inline
+priv fn ppu0037f258_column(
+    r0: simd<f32, 4>,
+    r1: simd<f32, 4>,
+    r2: simd<f32, 4>,
+    r3: simd<f32, 4>,
+    lane: u64,
+) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([
+        std.simd.f32x4.lane(r0, lane),
+        std.simd.f32x4.lane(r1, lane),
+        std.simd.f32x4.lane(r2, lane),
+        std.simd.f32x4.lane(r3, lane),
+    ])
+}
+
+@inline
+priv fn ppu0037f258_gram_row(
+    col0: simd<f32, 4>,
+    col1: simd<f32, 4>,
+    col2: simd<f32, 4>,
+    col3: simd<f32, 4>,
+    row: simd<f32, 4>,
+) -> simd<f32, 4> {
+    // Exact lifted accumulation order: k = 0 product is added to +0.0f,
+    // then k = 1, 2, 3 are added one at a time with no FMA contraction.
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let acc0 = ppu0037f258_madd(col0, ppu0037f258_splat_lane(row, 0u64), zero)
+    let acc1 = ppu0037f258_madd(col1, ppu0037f258_splat_lane(row, 1u64), acc0)
+    let acc2 = ppu0037f258_madd(col2, ppu0037f258_splat_lane(row, 2u64), acc1)
+    ppu0037f258_madd(col3, ppu0037f258_splat_lane(row, 3u64), acc2)
+}
+
+// ============================================================================
+// 1. func_004841F0 -- chained hash-table lookup
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_004841f0_hash(k0: u32, k1: u32, k2: u32, k3: u32) -> u32 {
+    (k0 ^ k1) ^ (k2 ^ k3)
+}
+
+// Exact lifted bucket byte offset:
+//   q     = (u32)hash / (u32)bucket_count      (0 when bucket_count == 0)
+//   prod  = (i64)(i32)q * (i64)(i32)bucket_count   (wrapping 64-bit)
+//   rem   = (u64)hash - (u64)prod              (wrapping 64-bit)
+//   off   = (u32)rem << 2 & 0xFFFFFFFC         (ppc_rlwinm 2, 0, 29)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_004841f0_bucket_byte_offset(hash: u32, bucket_count: u32) -> u32 {
+    let q: u32 = if bucket_count == 0u32 {
+        0u32
+    } else {
+        hash / bucket_count
+    }
+    let prod: u64 = (q.to_i32().to_i64() * bucket_count.to_i32().to_i64()).to_u64()
+    let rem: u64 = hash.to_u64().wrapping_sub(prod)
+    (rem.to_u32() << 2u32) & 0xFFFFFFFCu32
+}
+
+@derive(Copy)
+pub struct Ppu004841F0Result {
+    pub status: i32
+    pub entry_ptr_ea: u32
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_004841f0_lookup(
+    vm: [u8],
+    table_ea: u32,
+    key_ea: u32,
+) -> Ppu004841F0Result {
+    // r8 = be32[table+0]; CR0 EQ returns 0 before any other guest read.
+    if !ppu00484_range_ok(vm, table_ea, 4u64) {
+        return Ppu004841F0Result {
+            status: PPU_004841F0_OOB,
+            entry_ptr_ea: 0u32,
+        }
+    }
+    let bucket_count = ppu00484_ld32(vm, table_ea)
+    if bucket_count == 0u32 {
+        return Ppu004841F0Result {
+            status: PPU_004841F0_NOT_FOUND,
+            entry_ptr_ea: 0u32,
+        }
+    }
+
+    // Read the 16-byte key and the buckets pointer.
+    if !ppu00484_range_ok(vm, table_ea, PPU_004841F0_TABLE_BYTES)
+        || !ppu00484_range_ok(vm, key_ea, PPU_004841F0_KEY_BYTES) {
+        return Ppu004841F0Result {
+            status: PPU_004841F0_OOB,
+            entry_ptr_ea: 0u32,
+        }
+    }
+    let buckets_ea = ppu00484_ld32(
+        vm,
+        table_ea.wrapping_add(PPU_004841F0_BUCKETS_FIELD_OFF),
+    )
+    let k0 = ppu00484_ld32(vm, key_ea)
+    let k1 = ppu00484_ld32(vm, key_ea.wrapping_add(4u32))
+    let k2 = ppu00484_ld32(vm, key_ea.wrapping_add(8u32))
+    let k3 = ppu00484_ld32(vm, key_ea.wrapping_add(12u32))
+
+    let hash = native_ppu_004841f0_hash(k0, k1, k2, k3)
+    let bucket_ea = buckets_ea.wrapping_add(
+        native_ppu_004841f0_bucket_byte_offset(hash, bucket_count),
+    )
+    if !ppu00484_range_ok(vm, bucket_ea, PPU_004841F0_BUCKET_BYTES) {
+        return Ppu004841F0Result {
+            status: PPU_004841F0_OOB,
+            entry_ptr_ea: 0u32,
+        }
+    }
+
+    let entry_ea = ppu00484_ld32(vm, bucket_ea)
+    while entry_ea != 0u32 {
+        if !ppu00484_range_ok(vm, entry_ea, PPU_004841F0_ENTRY_BYTES) {
+            return Ppu004841F0Result {
+                status: PPU_004841F0_OOB,
+                entry_ptr_ea: 0u32,
+            }
+        }
+        let entry_hash = ppu00484_ld32(vm, entry_ea)
+        if entry_hash == hash
+            && ppu00484_ld32(
+                vm,
+                entry_ea.wrapping_add(PPU_004841F0_ENTRY_KEY0_OFF),
+            ) == k0
+            && ppu00484_ld32(
+                vm,
+                entry_ea.wrapping_add(PPU_004841F0_ENTRY_KEY1_OFF),
+            ) == k1
+            && ppu00484_ld32(
+                vm,
+                entry_ea.wrapping_add(PPU_004841F0_ENTRY_KEY2_OFF),
+            ) == k2
+            && ppu00484_ld32(
+                vm,
+                entry_ea.wrapping_add(PPU_004841F0_ENTRY_KEY3_OFF),
+            ) == k3 {
+            return Ppu004841F0Result {
+                status: PPU_004841F0_FOUND,
+                entry_ptr_ea: entry_ea.wrapping_add(PPU_004841F0_ENTRY_VALUE_OFF),
+            }
+        }
+        entry_ea = ppu00484_ld32(
+            vm,
+            entry_ea.wrapping_add(PPU_004841F0_ENTRY_NEXT_OFF),
+        )
+    }
+    Ppu004841F0Result {
+        status: PPU_004841F0_NOT_FOUND,
+        entry_ptr_ea: 0u32,
+    }
+}
+
+// ============================================================================
+// 2. func_00387640 -- external generator result remap
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00387640_remap(lo: u32, hi: u32, raw: u32) -> u32 {
+    let span = hi.wrapping_sub(lo).wrapping_add(1u32)
+    let q: u32 = if span == 0u32 { 0u32 } else { raw / span }
+    let prod: u64 = (q.to_i32().to_i64() * span.to_i32().to_i64()).to_u64()
+    let r3c: u64 = raw
+        .to_u64()
+        .wrapping_sub(prod)
+        .wrapping_add(lo.to_u64())
+    r3c.to_u32()
+}
+
+// ============================================================================
+// 3. func_0037F258 -- 4x4 big-endian f32 Gram matrix M * M^T
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_0037f258_gram_matrix(
+    mut vm: [u8],
+    src_ea: u32,
+    dst_ea: u32,
+) -> i32 {
+    let src_base = src_ea & PPU_0037F258_ALIGN_MASK
+    let dst_base = dst_ea & PPU_0037F258_ALIGN_MASK
+    if !ppu0037f258_range_ok(vm, src_base, PPU_0037F258_MATRIX_BYTES) {
+        return PPU_0037F258_OOB
+    }
+    if !ppu0037f258_range_ok(vm, dst_base, PPU_0037F258_MATRIX_BYTES) {
+        return PPU_0037F258_OOB
+    }
+
+    let row0 = ppu0037f258_load_f32x4_be(vm, src_base)
+    let row1 = ppu0037f258_load_f32x4_be(vm, src_base.wrapping_add(0x10u32))
+    let row2 = ppu0037f258_load_f32x4_be(vm, src_base.wrapping_add(0x20u32))
+    let row3 = ppu0037f258_load_f32x4_be(vm, src_base.wrapping_add(0x30u32))
+
+    let col0 = ppu0037f258_column(row0, row1, row2, row3, 0u64)
+    let col1 = ppu0037f258_column(row0, row1, row2, row3, 1u64)
+    let col2 = ppu0037f258_column(row0, row1, row2, row3, 2u64)
+    let col3 = ppu0037f258_column(row0, row1, row2, row3, 3u64)
+
+    let out0 = ppu0037f258_gram_row(col0, col1, col2, col3, row0)
+    let out1 = ppu0037f258_gram_row(col0, col1, col2, col3, row1)
+    let out2 = ppu0037f258_gram_row(col0, col1, col2, col3, row2)
+    let out3 = ppu0037f258_gram_row(col0, col1, col2, col3, row3)
+
+    ppu0037f258_store_f32x4_be(mut vm, dst_base, out0)
+    ppu0037f258_store_f32x4_be(mut vm, dst_base.wrapping_add(0x10u32), out1)
+    ppu0037f258_store_f32x4_be(mut vm, dst_base.wrapping_add(0x20u32), out2)
+    ppu0037f258_store_f32x4_be(mut vm, dst_base.wrapping_add(0x30u32), out3)
+    PPU_0037F258_OK
+}
+
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_0037f258_return_low8(r3: u32) -> u32 {
+    r3 & 0xFFu32
+}

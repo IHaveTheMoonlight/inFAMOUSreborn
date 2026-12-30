@@ -1,0 +1,264 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX shadow PCF/VSM fast kernels
+//
+// 100% hardware-agnostic and zero-allocation: only portable
+// `std.simd.f32x4`, `std.f32` and `std.u32` operations are used, with no
+// architecture- or vendor-specific intrinsics. The same code runs on every
+// CPU and GPU backend:
+//   1. Normalized 1D Gaussian PCF weights (radius 1..15)
+//   2. Clamp-to-edge separable 1D R32F blur row convolution
+//   3. Portable f32x4 VSM depth-moment packing (m1, m2)
+//   4. Portable f32x4 slope-scaled depth-bias batch computation
+//
+// Every kernel validates all scalar parameters and slice bounds before any
+// destination element is written. Invalid calls return -1 and leave outputs
+// untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Kernel 1: normalized symmetric 1D Gaussian PCF weights.
+//
+// For radius r in 1..15 and sigma > 0, computes
+//     w(k) = exp(-0.5 * (k / sigma)^2),  k = -r .. r
+// normalized so the 2r + 1 weights sum to 1.0. The two sides are computed
+// from a single mirrored value so symmetry is exact in floating point.
+//
+// Returns the number of weights written (2 * radius + 1), or -1 when radius
+// is outside 1..15, sigma is NaN / non-finite / non-positive, or
+// `out_weights` has fewer than 2 * radius + 1 elements. Output is untouched
+// on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_gaussian_weights_1d(
+    radius: u32,
+    sigma: f32,
+    mut out_weights: [f32],
+) -> i32 {
+    if radius < 1u32 || radius > 15u32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(sigma) || !(sigma > 0.0f32) {
+        return -1i32
+    }
+    let r = radius.to_u64()
+    let n = r * 2u64 + 1u64
+    if out_weights.len() < n {
+        return -1i32
+    }
+
+    out_weights[r] = 1.0f32
+    let sum: f32 = 1.0f32
+    let d: u64 = 1u64
+    while d <= r {
+        let df = d.to_f32()
+        let t = df / sigma
+        let w = std.f32.exp(-0.5f32 * t * t)
+        out_weights[r + d] = w
+        out_weights[r - d] = w
+        sum += 2.0f32 * w
+        d += 1u64
+    }
+
+    let inv_sum = 1.0f32 / sum
+    let i: u64 = 0u64
+    while i < n {
+        out_weights[i] = out_weights[i] * inv_sum
+        i += 1u64
+    }
+    n.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: separable 1D R32F blur row with clamp-to-edge boundaries.
+//
+// For each output texel x in 0..width:
+//     dst[x] = sum_{j=0}^{2r} src[clamp(x + j - r, 0, width - 1)] * weights[j]
+// where weights[0] corresponds to offset -r and weights[2r] to offset +r.
+// Out-of-range taps replicate the first / last source texel.
+//
+// Returns width, or -1 when width is 0 / overflows i32, radius is outside
+// 1..15, or any slice is too short. Destination is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_separable_blur_r32f_row(
+    src: [f32],
+    width: u32,
+    weights: [f32],
+    radius: u32,
+    mut dst: [f32],
+) -> i32 {
+    if width < 1u32 || width > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if radius < 1u32 || radius > 15u32 {
+        return -1i32
+    }
+    let w = width.to_u64()
+    let r = radius.to_u64()
+    let kernel_len = r * 2u64 + 1u64
+    if src.len() < w || dst.len() < w || weights.len() < kernel_len {
+        return -1i32
+    }
+
+    let max_x = w - 1u64
+    let x: u64 = 0u64
+    while x < w {
+        let acc: f32 = 0.0f32
+        let j: u64 = 0u64
+        while j < kernel_len {
+            let shifted = x + j
+            let sx = if shifted < r {
+                0u64
+            } else {
+                let idx = shifted - r
+                if idx > max_x { max_x } else { idx }
+            }
+            acc += src[sx] * weights[j]
+            j += 1u64
+        }
+        dst[x] = acc
+        x += 1u64
+    }
+    width.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: portable f32x4 VSM depth-moment packing.
+//
+// For each i in 0..count:
+//     out_m1[i] = depth[i]
+//     out_m2[i] = depth[i]^2
+//               + 0.25 * (ddx[i]^2 + ddy[i]^2)
+// Four elements are processed per `std.simd.f32x4` vector and the remainder
+// with the identical scalar expression. The 0.25 * (ddx^2 + ddy^2) term is
+// the variance of a linear depth gradient across a pixel footprint.
+//
+// Returns count, or -1 when count overflows i32 or any slice has fewer than
+// `count` elements. Outputs are untouched on error; count == 0 writes nothing
+// and returns 0.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_vsm_pack_moments_f32x4(
+    depth: [f32],
+    ddx: [f32],
+    ddy: [f32],
+    count: u32,
+    mut out_m1: [f32],
+    mut out_m2: [f32],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if depth.len() < n || ddx.len() < n || ddy.len() < n ||
+        out_m1.len() < n || out_m2.len() < n {
+        return -1i32
+    }
+
+    let quarter = std.simd.f32x4.splat(0.25f32)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let d = std.simd.f32x4.load_slice(depth, i)
+        let gx = std.simd.f32x4.load_slice(ddx, i)
+        let gy = std.simd.f32x4.load_slice(ddy, i)
+        let d2 = std.simd.f32x4.mul(d, d)
+        let grad2 = std.simd.f32x4.add(
+            std.simd.f32x4.mul(gx, gx),
+            std.simd.f32x4.mul(gy, gy),
+        )
+        let m2 = std.simd.f32x4.add(
+            d2,
+            std.simd.f32x4.mul(quarter, grad2),
+        )
+        std.simd.f32x4.store_slice(d, mut out_m1, i)
+        std.simd.f32x4.store_slice(m2, mut out_m2, i)
+        i += 4u64
+    }
+
+    while i < n {
+        let dv = depth[i]
+        let gx = ddx[i]
+        let gy = ddy[i]
+        out_m1[i] = dv
+        out_m2[i] = dv * dv + 0.25f32 * (gx * gx + gy * gy)
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: portable f32x4 slope-scaled depth bias batch.
+//
+// For each i in 0..count:
+//     b = const_bias + slope_scale * max(|dz_dx[i]|, |dz_dy[i]|)
+//     out_bias[i] = clamp(b, 0.0, max_bias)
+// Four elements are processed per `std.simd.f32x4` vector, with the remainder
+// using the identical scalar expression. Negative gradients are handled by
+// the absolute value so steep slopes in either direction receive the same
+// bias. `max_bias >= 0.0` is required; a negative or NaN max_bias is rejected.
+//
+// Returns count, or -1 when max_bias is negative / NaN, count overflows i32,
+// or any slice has fewer than `count` elements. Output is untouched on error;
+// count == 0 writes nothing and returns 0.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_compute_slope_depth_bias_batch(
+    dz_dx: [f32],
+    dz_dy: [f32],
+    count: u32,
+    const_bias: f32,
+    slope_scale: f32,
+    max_bias: f32,
+    mut out_bias: [f32],
+) -> i32 {
+    if !(max_bias >= 0.0f32) {
+        return -1i32
+    }
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if dz_dx.len() < n || dz_dy.len() < n || out_bias.len() < n {
+        return -1i32
+    }
+
+    let const_v = std.simd.f32x4.splat(const_bias)
+    let scale_v = std.simd.f32x4.splat(slope_scale)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let gx = std.simd.f32x4.load_slice(dz_dx, i)
+        let gy = std.simd.f32x4.load_slice(dz_dy, i)
+        let slope = std.simd.f32x4.max(
+            std.simd.f32x4.abs(gx),
+            std.simd.f32x4.abs(gy),
+        )
+        let raw = std.simd.f32x4.add(
+            const_v,
+            std.simd.f32x4.mul(scale_v, slope),
+        )
+        let clamped = std.simd.f32x4.clamp(raw, 0.0f32, max_bias)
+        std.simd.f32x4.store_slice(clamped, mut out_bias, i)
+        i += 4u64
+    }
+
+    while i < n {
+        let slope = std.f32.max(
+            std.f32.abs(dz_dx[i]),
+            std.f32.abs(dz_dy[i]),
+        )
+        let raw = const_bias + slope_scale * slope
+        out_bias[i] = std.f32.clamp(raw, 0.0f32, max_bias)
+        i += 1u64
+    }
+    count.to_i32()
+}

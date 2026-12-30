@@ -1,0 +1,805 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, NaN-Safety, OOB & Zero-Alloc Budget Tests for
+// shadow_pcf_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn pcf_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pcf_t_zero_alloc_gaussian(
+    radius: u32,
+    sigma: f32,
+    mut out_weights: [f32],
+) -> i32 {
+    native_rsx_gaussian_weights_1d(radius, sigma, mut out_weights)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pcf_t_zero_alloc_blur(
+    src: [f32],
+    width: u32,
+    weights: [f32],
+    radius: u32,
+    mut dst: [f32],
+) -> i32 {
+    native_rsx_separable_blur_r32f_row(src, width, weights, radius, mut dst)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pcf_t_zero_alloc_vsm(
+    depth: [f32],
+    ddx: [f32],
+    ddy: [f32],
+    count: u32,
+    mut out_m1: [f32],
+    mut out_m2: [f32],
+) -> i32 {
+    native_rsx_vsm_pack_moments_f32x4(
+        depth,
+        ddx,
+        ddy,
+        count,
+        mut out_m1,
+        mut out_m2,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pcf_t_zero_alloc_slope_bias(
+    dz_dx: [f32],
+    dz_dy: [f32],
+    count: u32,
+    const_bias: f32,
+    slope_scale: f32,
+    max_bias: f32,
+    mut out_bias: [f32],
+) -> i32 {
+    native_rsx_compute_slope_depth_bias_batch(
+        dz_dx,
+        dz_dy,
+        count,
+        const_bias,
+        slope_scale,
+        max_bias,
+        mut out_bias,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: Gaussian weights symmetry, normalization and formula
+// ----------------------------------------------------------------------------
+
+test "shadow_pcf_gaussian_weights symmetry and unit sum" {
+    let radii: [u32; 4] = [1u32, 3u32, 7u32, 15u32]
+    let sigmas: [f32; 4] = [0.5f32, 1.0f32, 2.5f32, 6.0f32]
+    let ri: u64 = 0u64
+    while ri < 4u64 {
+        let radius = radii[ri]
+        let r = radius.to_u64()
+        let n = r * 2u64 + 1u64
+        let si: u64 = 0u64
+        while si < 4u64 {
+            let sigma = sigmas[si]
+            let w: [f32; 31] = [-7.0f32; 31]
+            let rc = native_rsx_gaussian_weights_1d(radius, sigma, mut w)
+            assert rc == n.to_i32()
+
+            // Exact symmetry, non-negativity and peak at the center.
+            assert w[r] > 0.0f32
+            let d: u64 = 1u64
+            while d <= r {
+                assert w[r - d] == w[r + d]
+                assert w[r - d] >= 0.0f32
+                assert w[r - d] <= w[r]
+                d += 1u64
+            }
+
+            // Unit sum and untouched trailing slots.
+            let sum: f32 = 0.0f32
+            let i: u64 = 0u64
+            while i < n {
+                assert w[i] >= 0.0f32
+                assert w[i] <= w[r] + 1.0e-6f32
+                sum += w[i]
+                i += 1u64
+            }
+            assert pcf_t_approx(sum, 1.0f32, 1.0e-5f32)
+            while i < 31u64 {
+                assert w[i] == -7.0f32
+                i += 1u64
+            }
+
+            // Compare each normalized weight against the reference formula.
+            let ref_sum: f32 = 1.0f32
+            let dd: u64 = 1u64
+            while dd <= r {
+                let t = dd.to_f32() / sigma
+                ref_sum += 2.0f32 * std.f32.exp(-0.5f32 * t * t)
+                dd += 1u64
+            }
+            assert pcf_t_approx(w[r], 1.0f32 / ref_sum, 1.0e-6f32)
+            dd = 1u64
+            while dd <= r {
+                let t = dd.to_f32() / sigma
+                let ref_w = std.f32.exp(-0.5f32 * t * t) / ref_sum
+                assert pcf_t_approx(w[r - dd], ref_w, 1.0e-6f32)
+                assert pcf_t_approx(w[r + dd], ref_w, 1.0e-6f32)
+                dd += 1u64
+            }
+            si += 1u64
+        }
+        ri += 1u64
+    }
+
+    // Huge sigma flattens to a uniform distribution.
+    let wide: [f32; 7] = [-7.0f32; 7]
+    assert native_rsx_gaussian_weights_1d(3u32, 1000.0f32, mut wide) == 7i32
+    let wi: u64 = 0u64
+    while wi < 7u64 {
+        assert pcf_t_approx(wide[wi], 1.0f32 / 7.0f32, 1.0e-5f32)
+        wi += 1u64
+    }
+
+    // Tiny sigma collapses all mass onto the center tap.
+    let narrow: [f32; 7] = [-7.0f32; 7]
+    assert native_rsx_gaussian_weights_1d(3u32, 0.01f32, mut narrow) == 7i32
+    assert pcf_t_approx(narrow[3], 1.0f32, 1.0e-6f32)
+    let ni: u64 = 0u64
+    while ni < 7u64 {
+        if ni != 3u64 {
+            assert narrow[ni] == 0.0f32
+        }
+        ni += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: separable blur constant preservation, impulse response, clamp
+// ----------------------------------------------------------------------------
+
+test "shadow_pcf_separable_blur constant field and impulse response" {
+    let weights: [f32; 7] = [-7.0f32; 7]
+    assert native_rsx_gaussian_weights_1d(3u32, 1.5f32, mut weights) == 7i32
+
+    // Constant fields are preserved everywhere, including clamped edges.
+    let src: [f32; 9] = [2.25f32; 9]
+    let dst: [f32; 9] = [-7.0f32; 9]
+    assert native_rsx_separable_blur_r32f_row(
+        src,
+        9u32,
+        weights,
+        3u32,
+        mut dst,
+    ) == 9i32
+    let ci: u64 = 0u64
+    while ci < 9u64 {
+        assert pcf_t_approx(dst[ci], 2.25f32, 1.0e-5f32)
+        ci += 1u64
+    }
+
+    // Centered impulse response matches the Gaussian weights and is zero
+    // outside the kernel support.
+    let impulse: [f32; 17] = [0.0f32; 17]
+    impulse[8] = 1.0f32
+    let out: [f32; 17] = [-7.0f32; 17]
+    assert native_rsx_separable_blur_r32f_row(
+        impulse,
+        17u32,
+        weights,
+        3u32,
+        mut out,
+    ) == 17i32
+    let oi: u64 = 0u64
+    while oi < 5u64 {
+        assert out[oi] == 0.0f32
+        oi += 1u64
+    }
+    while oi < 12u64 {
+        let off = oi - 5u64
+        assert pcf_t_approx(out[oi], weights[off], 1.0e-6f32)
+        oi += 1u64
+    }
+    while oi < 17u64 {
+        assert out[oi] == 0.0f32
+        oi += 1u64
+    }
+
+    // Asymmetric weights verify tap orientation (weights[0] = offset -r).
+    let asym_w: [f32; 3] = [0.1f32, 0.2f32, 0.7f32]
+    let imp3: [f32; 5] = [0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    let out3: [f32; 5] = [-7.0f32; 5]
+    assert native_rsx_separable_blur_r32f_row(
+        imp3,
+        5u32,
+        asym_w,
+        1u32,
+        mut out3,
+    ) == 5i32
+    assert pcf_t_approx(out3[1], 0.7f32, 1.0e-6f32)
+    assert pcf_t_approx(out3[2], 0.2f32, 1.0e-6f32)
+    assert pcf_t_approx(out3[3], 0.1f32, 1.0e-6f32)
+    assert out3[0] == 0.0f32
+    assert out3[4] == 0.0f32
+
+    // Explicit clamp-to-edge boundary replication.
+    let ramp: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let box_w: [f32; 3] = [0.25f32, 0.5f32, 0.25f32]
+    let out_ramp: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_separable_blur_r32f_row(
+        ramp,
+        3u32,
+        box_w,
+        1u32,
+        mut out_ramp,
+    ) == 3i32
+    assert pcf_t_approx(out_ramp[0], 1.25f32, 1.0e-6f32)
+    assert pcf_t_approx(out_ramp[1], 2.0f32, 1.0e-6f32)
+    assert pcf_t_approx(out_ramp[2], 2.75f32, 1.0e-6f32)
+
+    // Width 1 replicates the single texel across every tap.
+    let single: [f32; 1] = [4.0f32]
+    let dst1: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_separable_blur_r32f_row(
+        single,
+        1u32,
+        weights,
+        3u32,
+        mut dst1,
+    ) == 1i32
+    assert pcf_t_approx(dst1[0], 4.0f32, 1.0e-5f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: VSM moment packing across SIMD blocks and scalar tails
+// ----------------------------------------------------------------------------
+
+test "shadow_pcf_vsm_pack_moments simd and tail" {
+    let depth: [f32; 16] = [
+        0.5f32, 2.0f32, 3.0f32, 1.0f32,
+        0.25f32, 4.0f32, -1.5f32, 2.5f32,
+        1.0f32, 0.0f32, 3.5f32, -2.0f32,
+        0.75f32, 1.25f32, 2.25f32, 3.25f32,
+    ]
+    let ddx: [f32; 16] = [
+        4.0f32, 0.0f32, 1.0f32, 1.0f32,
+        -4.0f32, 0.0f32, 1.0f32, -0.5f32,
+        0.25f32, 2.0f32, -1.0f32, 3.0f32,
+        0.5f32, -0.75f32, 2.0f32, -1.25f32,
+    ]
+    let ddy: [f32; 16] = [
+        0.0f32, 2.0f32, 1.0f32, 2.0f32,
+        0.0f32, -2.0f32, -1.0f32, 1.5f32,
+        -0.25f32, 0.0f32, 2.0f32, -1.0f32,
+        -0.5f32, 1.25f32, -2.0f32, 0.75f32,
+    ]
+    let counts: [u32; 10] = [
+        0u32, 1u32, 2u32, 3u32, 4u32,
+        5u32, 7u32, 8u32, 9u32, 13u32,
+    ]
+    let ci: u64 = 0u64
+    while ci < 10u64 {
+        let count = counts[ci]
+        let n = count.to_u64()
+        let m1: [f32; 16] = [-7.0f32; 16]
+        let m2: [f32; 16] = [-7.0f32; 16]
+        let rc = native_rsx_vsm_pack_moments_f32x4(
+            depth,
+            ddx,
+            ddy,
+            count,
+            mut m1,
+            mut m2,
+        )
+        assert rc == count.to_i32()
+        let i: u64 = 0u64
+        while i < n {
+            let dv = depth[i]
+            let gx = ddx[i]
+            let gy = ddy[i]
+            assert m1[i] == dv
+            assert pcf_t_approx(
+                m2[i],
+                dv * dv + 0.25f32 * (gx * gx + gy * gy),
+                1.0e-5f32,
+            )
+            i += 1u64
+        }
+        while i < 16u64 {
+            assert m1[i] == -7.0f32
+            assert m2[i] == -7.0f32
+            i += 1u64
+        }
+        ci += 1u64
+    }
+
+    // Exact binary-representable expectations across 4-lane block + tail.
+    let d7: [f32; 7] = [2.0f32, 1.0f32, 3.0f32, 0.5f32, 2.0f32, 1.0f32, 3.0f32]
+    let x7: [f32; 7] = [4.0f32, 0.0f32, 1.0f32, 1.0f32, -4.0f32, 0.0f32, 1.0f32]
+    let y7: [f32; 7] = [0.0f32, 2.0f32, 1.0f32, 2.0f32, 0.0f32, -2.0f32, -1.0f32]
+    let m1_7: [f32; 7] = [-7.0f32; 7]
+    let m2_7: [f32; 7] = [-7.0f32; 7]
+    assert native_rsx_vsm_pack_moments_f32x4(
+        d7,
+        x7,
+        y7,
+        7u32,
+        mut m1_7,
+        mut m2_7,
+    ) == 7i32
+    assert m1_7[0] == 2.0f32 && m2_7[0] == 8.0f32
+    assert m1_7[1] == 1.0f32 && m2_7[1] == 2.0f32
+    assert m1_7[2] == 3.0f32 && m2_7[2] == 9.5f32
+    assert m1_7[3] == 0.5f32 && m2_7[3] == 1.5f32
+    assert m1_7[4] == 2.0f32 && m2_7[4] == 8.0f32
+    assert m1_7[5] == 1.0f32 && m2_7[5] == 2.0f32
+    assert m1_7[6] == 3.0f32 && m2_7[6] == 9.5f32
+
+    // count == 0 succeeds without writing.
+    let z1: [f32; 4] = [-7.0f32; 4]
+    let z2: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_vsm_pack_moments_f32x4(
+        depth,
+        ddx,
+        ddy,
+        0u32,
+        mut z1,
+        mut z2,
+    ) == 0i32
+    let zi: u64 = 0u64
+    while zi < 4u64 {
+        assert z1[zi] == -7.0f32
+        assert z2[zi] == -7.0f32
+        zi += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: slope-scaled depth bias clamping and absolute slopes
+// ----------------------------------------------------------------------------
+
+test "shadow_pcf_slope_depth_bias batch clamping" {
+    // Negative and positive slopes of equal magnitude receive equal bias,
+    // and large slopes saturate at max_bias.
+    let dx: [f32; 8] = [
+        -3.0f32, -4.0f32, 0.0f32, 2.0f32,
+        -100.0f32, 1.0f32, -1.0f32, 0.5f32,
+    ]
+    let dy: [f32; 8] = [
+        4.0f32, -3.0f32, 0.0f32, -2.0f32,
+        100.0f32, -1.0f32, 1.0f32, -0.5f32,
+    ]
+    let out: [f32; 8] = [-7.0f32; 8]
+    assert native_rsx_compute_slope_depth_bias_batch(
+        dx,
+        dy,
+        8u32,
+        0.1f32,
+        0.25f32,
+        2.0f32,
+        mut out,
+    ) == 8i32
+    assert pcf_t_approx(out[0], 1.1f32, 1.0e-6f32)
+    assert pcf_t_approx(out[1], 1.1f32, 1.0e-6f32)
+    assert pcf_t_approx(out[2], 0.1f32, 1.0e-6f32)
+    assert pcf_t_approx(out[3], 0.6f32, 1.0e-6f32)
+    assert out[4] == 2.0f32
+    assert pcf_t_approx(out[5], 0.35f32, 1.0e-6f32)
+    assert pcf_t_approx(out[6], 0.35f32, 1.0e-6f32)
+    assert pcf_t_approx(out[7], 0.225f32, 1.0e-6f32)
+
+    // Batch sizes covering SIMD blocks and tails match the scalar formula.
+    let gx: [f32; 16] = [
+        0.0f32, 1.0f32, -2.0f32, 3.0f32,
+        -3.0f32, -4.0f32, 0.5f32, -0.25f32,
+        2.0f32, -0.5f32, 1.5f32, -2.5f32,
+        0.0f32, 0.75f32, -1.25f32, 4.0f32,
+    ]
+    let gy: [f32; 16] = [
+        0.0f32, -1.0f32, 0.5f32, 4.0f32,
+        -3.0f32, -4.0f32, -0.5f32, 0.25f32,
+        -2.0f32, 0.5f32, -1.5f32, 2.5f32,
+        0.0f32, -0.75f32, 1.25f32, -4.0f32,
+    ]
+    let counts: [u32; 7] = [
+        0u32, 1u32, 3u32, 4u32, 5u32, 9u32, 13u32,
+    ]
+    let ci: u64 = 0u64
+    while ci < 7u64 {
+        let count = counts[ci]
+        let n = count.to_u64()
+        let bias: [f32; 16] = [-7.0f32; 16]
+        let rc = native_rsx_compute_slope_depth_bias_batch(
+            gx,
+            gy,
+            count,
+            0.05f32,
+            0.5f32,
+            1.0f32,
+            mut bias,
+        )
+        assert rc == count.to_i32()
+        let i: u64 = 0u64
+        while i < n {
+            let slope = std.f32.max(
+                std.f32.abs(gx[i]),
+                std.f32.abs(gy[i]),
+            )
+            let expected = std.f32.clamp(
+                0.05f32 + 0.5f32 * slope,
+                0.0f32,
+                1.0f32,
+            )
+            assert pcf_t_approx(bias[i], expected, 1.0e-6f32)
+            i += 1u64
+        }
+        while i < 16u64 {
+            assert bias[i] == -7.0f32
+            i += 1u64
+        }
+        ci += 1u64
+    }
+
+    // Negative const_bias clamps up to 0.0.
+    let zdx: [f32; 4] = [0.0f32, 1.0f32, -2.0f32, 3.0f32]
+    let zdy: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let out_zero: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_compute_slope_depth_bias_batch(
+        zdx,
+        zdy,
+        4u32,
+        -2.0f32,
+        0.5f32,
+        5.0f32,
+        mut out_zero,
+    ) == 4i32
+    assert out_zero[0] == 0.0f32
+    assert pcf_t_approx(out_zero[1], 0.0f32, 1.0e-6f32)
+    assert out_zero[2] == 0.0f32
+    assert pcf_t_approx(out_zero[3], 0.0f32, 1.0e-6f32)
+
+    // max_bias == 0 is valid and pins every result to 0.0.
+    let out_zeromax: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_compute_slope_depth_bias_batch(
+        zdx,
+        zdy,
+        4u32,
+        1.0f32,
+        1.0f32,
+        0.0f32,
+        mut out_zeromax,
+    ) == 4i32
+    let zi: u64 = 0u64
+    while zi < 4u64 {
+        assert out_zeromax[zi] == 0.0f32
+        zi += 1u64
+    }
+
+    // count == 0 succeeds without writing.
+    let empty_out: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_compute_slope_depth_bias_batch(
+        zdx,
+        zdy,
+        0u32,
+        0.1f32,
+        0.5f32,
+        1.0f32,
+        mut empty_out,
+    ) == 0i32
+    assert empty_out[0] == -7.0f32
+    assert empty_out[1] == -7.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Invalid scalar parameters and OOB slices leave outputs untouched
+// ----------------------------------------------------------------------------
+
+test "shadow_pcf invalid inputs and OOB rejection" {
+    // Gaussian weights: bad radius, bad sigma and short output.
+    let gw: [f32; 7] = [-7.0f32; 7]
+    assert native_rsx_gaussian_weights_1d(0u32, 1.0f32, mut gw) == -1i32
+    assert native_rsx_gaussian_weights_1d(16u32, 1.0f32, mut gw) == -1i32
+    assert native_rsx_gaussian_weights_1d(3u32, 0.0f32, mut gw) == -1i32
+    assert native_rsx_gaussian_weights_1d(3u32, -1.0f32, mut gw) == -1i32
+    assert native_rsx_gaussian_weights_1d(
+        3u32,
+        std.f32.NAN,
+        mut gw,
+    ) == -1i32
+    assert native_rsx_gaussian_weights_1d(
+        3u32,
+        std.f32.INFINITY,
+        mut gw,
+    ) == -1i32
+    assert native_rsx_gaussian_weights_1d(
+        3u32,
+        std.f32.NEG_INFINITY,
+        mut gw,
+    ) == -1i32
+    let gi: u64 = 0u64
+    while gi < 7u64 {
+        assert gw[gi] == -7.0f32
+        gi += 1u64
+    }
+    let short_gw: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_gaussian_weights_1d(
+        3u32,
+        1.0f32,
+        mut short_gw,
+    ) == -1i32
+    gi = 0u64
+    while gi < 6u64 {
+        assert short_gw[gi] == -7.0f32
+        gi += 1u64
+    }
+
+    // Separable blur: bad width / radius, short slices and untouched dst.
+    let w3: [f32; 3] = [0.25f32, 0.5f32, 0.25f32]
+    let bsrc: [f32; 5] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32]
+    let bdst: [f32; 5] = [-7.0f32; 5]
+    assert native_rsx_separable_blur_r32f_row(
+        bsrc,
+        0u32,
+        w3,
+        1u32,
+        mut bdst,
+    ) == -1i32
+    assert native_rsx_separable_blur_r32f_row(
+        bsrc,
+        0x80000000u32,
+        w3,
+        1u32,
+        mut bdst,
+    ) == -1i32
+    assert native_rsx_separable_blur_r32f_row(
+        bsrc,
+        5u32,
+        w3,
+        0u32,
+        mut bdst,
+    ) == -1i32
+    assert native_rsx_separable_blur_r32f_row(
+        bsrc,
+        5u32,
+        w3,
+        16u32,
+        mut bdst,
+    ) == -1i32
+    let short_src: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    assert native_rsx_separable_blur_r32f_row(
+        short_src,
+        5u32,
+        w3,
+        1u32,
+        mut bdst,
+    ) == -1i32
+    let short_dst: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_separable_blur_r32f_row(
+        bsrc,
+        5u32,
+        w3,
+        1u32,
+        mut short_dst,
+    ) == -1i32
+    let short_w: [f32; 2] = [0.5f32, 0.5f32]
+    assert native_rsx_separable_blur_r32f_row(
+        bsrc,
+        5u32,
+        short_w,
+        1u32,
+        mut bdst,
+    ) == -1i32
+    let bi: u64 = 0u64
+    while bi < 5u64 {
+        assert bdst[bi] == -7.0f32
+        bi += 1u64
+    }
+    bi = 0u64
+    while bi < 4u64 {
+        assert short_dst[bi] == -7.0f32
+        bi += 1u64
+    }
+
+    // VSM moments: every short slice rejects and writes nothing.
+    let d5: [f32; 5] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32]
+    let x5: [f32; 5] = [0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32]
+    let y5: [f32; 5] = [0.25f32, 0.25f32, 0.25f32, 0.25f32, 0.25f32]
+    let d4: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let m1_out: [f32; 5] = [-7.0f32; 5]
+    let m2_out: [f32; 5] = [-7.0f32; 5]
+    assert native_rsx_vsm_pack_moments_f32x4(
+        d4,
+        x5,
+        y5,
+        5u32,
+        mut m1_out,
+        mut m2_out,
+    ) == -1i32
+    assert native_rsx_vsm_pack_moments_f32x4(
+        d5,
+        d4,
+        y5,
+        5u32,
+        mut m1_out,
+        mut m2_out,
+    ) == -1i32
+    assert native_rsx_vsm_pack_moments_f32x4(
+        d5,
+        x5,
+        d4,
+        5u32,
+        mut m1_out,
+        mut m2_out,
+    ) == -1i32
+    let m1_short: [f32; 4] = [-7.0f32; 4]
+    let m2_short: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_vsm_pack_moments_f32x4(
+        d5,
+        x5,
+        y5,
+        5u32,
+        mut m1_short,
+        mut m2_out,
+    ) == -1i32
+    assert native_rsx_vsm_pack_moments_f32x4(
+        d5,
+        x5,
+        y5,
+        5u32,
+        mut m1_out,
+        mut m2_short,
+    ) == -1i32
+    assert native_rsx_vsm_pack_moments_f32x4(
+        d5,
+        x5,
+        y5,
+        0x80000000u32,
+        mut m1_out,
+        mut m2_out,
+    ) == -1i32
+    let vi: u64 = 0u64
+    while vi < 5u64 {
+        assert m1_out[vi] == -7.0f32
+        assert m2_out[vi] == -7.0f32
+        vi += 1u64
+    }
+    vi = 0u64
+    while vi < 4u64 {
+        assert m1_short[vi] == -7.0f32
+        assert m2_short[vi] == -7.0f32
+        vi += 1u64
+    }
+
+    // Slope depth bias: negative / NaN max_bias, short slices, untouched out.
+    let sdx: [f32; 5] = [1.0f32, -2.0f32, 3.0f32, -4.0f32, 5.0f32]
+    let sdy: [f32; 5] = [0.0f32, 1.0f32, -1.0f32, 2.0f32, -2.0f32]
+    let sdx4: [f32; 4] = [1.0f32, -2.0f32, 3.0f32, -4.0f32]
+    let bias_out: [f32; 5] = [-7.0f32; 5]
+    assert native_rsx_compute_slope_depth_bias_batch(
+        sdx,
+        sdy,
+        5u32,
+        0.1f32,
+        0.5f32,
+        -0.001f32,
+        mut bias_out,
+    ) == -1i32
+    assert native_rsx_compute_slope_depth_bias_batch(
+        sdx,
+        sdy,
+        5u32,
+        0.1f32,
+        0.5f32,
+        -1.0f32,
+        mut bias_out,
+    ) == -1i32
+    assert native_rsx_compute_slope_depth_bias_batch(
+        sdx,
+        sdy,
+        5u32,
+        0.1f32,
+        0.5f32,
+        std.f32.NAN,
+        mut bias_out,
+    ) == -1i32
+    assert native_rsx_compute_slope_depth_bias_batch(
+        sdx4,
+        sdy,
+        5u32,
+        0.1f32,
+        0.5f32,
+        1.0f32,
+        mut bias_out,
+    ) == -1i32
+    assert native_rsx_compute_slope_depth_bias_batch(
+        sdx,
+        sdx4,
+        5u32,
+        0.1f32,
+        0.5f32,
+        1.0f32,
+        mut bias_out,
+    ) == -1i32
+    let bias_short: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_compute_slope_depth_bias_batch(
+        sdx,
+        sdy,
+        5u32,
+        0.1f32,
+        0.5f32,
+        1.0f32,
+        mut bias_short,
+    ) == -1i32
+    assert native_rsx_compute_slope_depth_bias_batch(
+        sdx,
+        sdy,
+        0x80000000u32,
+        0.1f32,
+        0.5f32,
+        1.0f32,
+        mut bias_out,
+    ) == -1i32
+    let si: u64 = 0u64
+    while si < 5u64 {
+        assert bias_out[si] == -7.0f32
+        si += 1u64
+    }
+    si = 0u64
+    while si < 4u64 {
+        assert bias_short[si] == -7.0f32
+        si += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "shadow_pcf_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // Gaussian weights.
+    let w: [f32; 7] = [-7.0f32; 7]
+    assert pcf_t_zero_alloc_gaussian(3u32, 1.0f32, mut w) == 7i32
+    assert w[0] == w[6]
+    assert w[3] > w[0]
+
+    // Separable blur.
+    let src: [f32; 5] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32]
+    let dst: [f32; 5] = [-7.0f32; 5]
+    assert pcf_t_zero_alloc_blur(src, 5u32, w, 3u32, mut dst) == 5i32
+    assert dst[0] > 0.0f32
+
+    // VSM moments.
+    let depth: [f32; 5] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32]
+    let ddx: [f32; 5] = [0.0f32, 1.0f32, 0.0f32, -1.0f32, 2.0f32]
+    let ddy: [f32; 5] = [1.0f32, 0.0f32, -1.0f32, 0.0f32, 2.0f32]
+    let m1: [f32; 5] = [-7.0f32; 5]
+    let m2: [f32; 5] = [-7.0f32; 5]
+    assert pcf_t_zero_alloc_vsm(
+        depth,
+        ddx,
+        ddy,
+        5u32,
+        mut m1,
+        mut m2,
+    ) == 5i32
+    assert m1[4] == 5.0f32
+    assert pcf_t_approx(m2[4], 25.0f32 + 0.25f32 * 8.0f32, 1.0e-6f32)
+
+    // Slope depth bias.
+    let bias: [f32; 5] = [-7.0f32; 5]
+    assert pcf_t_zero_alloc_slope_bias(
+        ddx,
+        ddy,
+        5u32,
+        0.1f32,
+        0.25f32,
+        2.0f32,
+        mut bias,
+    ) == 5i32
+    assert pcf_t_approx(bias[4], 0.6f32, 1.0e-6f32)
+}

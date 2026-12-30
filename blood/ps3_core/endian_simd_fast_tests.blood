@@ -1,0 +1,490 @@
+namespace ps3_core
+
+// ============================================================================
+// Unit, edge-case, exhaustive half-float, OOB and zero-allocation tests for
+// endian_simd_fast.blood. Every test name contains "endian_simd" so
+//   blood test ps3_core -k endian_simd
+// runs the complete suite.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn core_es_t_put_f16_be(mut buf: [u8], index: u64, h: u16) {
+    buf[index * 2u64] = (h >> 8u16).to_u8()
+    buf[index * 2u64 + 1u64] = h.to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn core_es_t_fill_pattern(mut buf: [u8]) {
+    for i in 0u64..buf.len() {
+        buf[i] = ((i * 37u64 + 11u64) & 0xFFu64).to_u8()
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn core_es_t_fill_sentinel(mut buf: [u8], value: u8) {
+    for i in 0u64..buf.len() {
+        buf[i] = value
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn core_es_t_fill_f32_sentinel(mut buf: [f32], value: f32) {
+    for i in 0u64..buf.len() {
+        buf[i] = value
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn core_es_t_half_is_nan(h: u16) -> bool {
+    (h & 0x7C00u16) == 0x7C00u16 && (h & 0x03FFu16) != 0u16
+}
+
+// Deterministic mix of normal, subnormal, zero, infinity and NaN patterns.
+@overflow(wrap)
+priv fn core_es_t_half_pattern(i: u64) -> u16 {
+    let table: [u16; 20] = [
+        0x0000u16, 0x8000u16, 0x3C00u16, 0xBC00u16,
+        0x4000u16, 0xC000u16, 0x3800u16, 0xB800u16,
+        0x0001u16, 0x8001u16, 0x03FFu16, 0x83FFu16,
+        0x0400u16, 0x8400u16, 0x7BFFu16, 0xFBFFu16,
+        0x7C00u16, 0xFC00u16, 0x7E00u16, 0x7C01u16,
+    ]
+    if i < 20u64 {
+        return table[i]
+    }
+    // Additional normal values with varied sign/exponent/mantissa.
+    let k = (i * 73u64 + 19u64) & 0xFFFFu64
+    let exp = (k % 30u64) + 1u64
+    let frac = (k * 7u64 + 5u64) & 0x3FFu64
+    let sign = (k & 1u64) << 15u64
+    (sign | (exp << 10u64) | frac).to_u16()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn core_es_t_z_bswap_u16(src: [u8], mut dst: [u8], count: u32) -> i32 {
+    native_core_bswap_u16_slice(src, mut dst, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn core_es_t_z_bswap_u32(src: [u8], mut dst: [u8], count: u32) -> i32 {
+    native_core_bswap_u32_slice(src, mut dst, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn core_es_t_z_bswap_u64(src: [u8], mut dst: [u8], count: u32) -> i32 {
+    native_core_bswap_u64_slice(src, mut dst, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn core_es_t_z_f16_to_f32(src_be: [u8], mut dst_f32: [f32], count: u32) -> i32 {
+    native_core_f16_be_to_f32_batch(src_be, mut dst_f32, count)
+}
+
+// ============================================================================
+// 1. 16-bit byte swap across SIMD unroll, vector tail and scalar tail counts
+// ============================================================================
+
+test "endian_simd bswap_u16 handles counts 0/1/3/4/7/8/15/16/64" {
+    let counts: [u32; 9] = [0u32, 1u32, 3u32, 4u32, 7u32, 8u32, 15u32, 16u32, 64u32]
+    for ci in 0u64..9u64 {
+        let count = counts[ci]
+        let n = count.to_u64()
+        let bytes = n * 2u64
+
+        let src: [u8; 512] = [0u8; 512]
+        let dst: [u8; 512] = [0xA5u8; 512]
+        core_es_t_fill_pattern(mut src)
+        core_es_t_fill_sentinel(mut dst, 0xA5u8)
+
+        let rc = core_es_t_z_bswap_u16(src, mut dst, count)
+        assert rc == count.to_i32()
+        for i in 0u64..bytes {
+            assert dst[i] == src[i ^ 1u64]
+        }
+        for i in bytes..512u64 {
+            assert dst[i] == 0xA5u8
+        }
+
+        // Swapping the result again must restore the original bytes.
+        let back: [u8; 512] = [0x5Au8; 512]
+        core_es_t_fill_sentinel(mut back, 0x5Au8)
+        let rc2 = core_es_t_z_bswap_u16(dst, mut back, count)
+        assert rc2 == count.to_i32()
+        for i in 0u64..bytes {
+            assert back[i] == src[i]
+        }
+        for i in bytes..512u64 {
+            assert back[i] == 0x5Au8
+        }
+    }
+}
+
+// ============================================================================
+// 2. 32-bit byte swap across SIMD unroll, vector tail and scalar tail counts
+// ============================================================================
+
+test "endian_simd bswap_u32 handles counts 0/1/3/4/7/8/15/16/64" {
+    let counts: [u32; 9] = [0u32, 1u32, 3u32, 4u32, 7u32, 8u32, 15u32, 16u32, 64u32]
+    for ci in 0u64..9u64 {
+        let count = counts[ci]
+        let n = count.to_u64()
+        let bytes = n * 4u64
+
+        let src: [u8; 512] = [0u8; 512]
+        let dst: [u8; 512] = [0xA5u8; 512]
+        core_es_t_fill_pattern(mut src)
+        core_es_t_fill_sentinel(mut dst, 0xA5u8)
+
+        let rc = core_es_t_z_bswap_u32(src, mut dst, count)
+        assert rc == count.to_i32()
+        for i in 0u64..bytes {
+            assert dst[i] == src[i ^ 3u64]
+        }
+        for i in bytes..512u64 {
+            assert dst[i] == 0xA5u8
+        }
+
+        let back: [u8; 512] = [0x5Au8; 512]
+        core_es_t_fill_sentinel(mut back, 0x5Au8)
+        let rc2 = core_es_t_z_bswap_u32(dst, mut back, count)
+        assert rc2 == count.to_i32()
+        for i in 0u64..bytes {
+            assert back[i] == src[i]
+        }
+        for i in bytes..512u64 {
+            assert back[i] == 0x5Au8
+        }
+    }
+}
+
+// ============================================================================
+// 3. 64-bit byte swap across unrolled qwords and scalar tail counts
+// ============================================================================
+
+test "endian_simd bswap_u64 handles counts 0/1/3/4/7/8/15/16/64" {
+    let counts: [u32; 9] = [0u32, 1u32, 3u32, 4u32, 7u32, 8u32, 15u32, 16u32, 64u32]
+    for ci in 0u64..9u64 {
+        let count = counts[ci]
+        let n = count.to_u64()
+        let bytes = n * 8u64
+
+        let src: [u8; 512] = [0u8; 512]
+        let dst: [u8; 512] = [0xA5u8; 512]
+        core_es_t_fill_pattern(mut src)
+        core_es_t_fill_sentinel(mut dst, 0xA5u8)
+
+        let rc = core_es_t_z_bswap_u64(src, mut dst, count)
+        assert rc == count.to_i32()
+        for i in 0u64..bytes {
+            assert dst[i] == src[i ^ 7u64]
+        }
+        for i in bytes..512u64 {
+            assert dst[i] == 0xA5u8
+        }
+
+        let back: [u8; 512] = [0x5Au8; 512]
+        core_es_t_fill_sentinel(mut back, 0x5Au8)
+        let rc2 = core_es_t_z_bswap_u64(dst, mut back, count)
+        assert rc2 == count.to_i32()
+        for i in 0u64..bytes {
+            assert back[i] == src[i]
+        }
+        for i in bytes..512u64 {
+            assert back[i] == 0x5Au8
+        }
+    }
+}
+
+// ============================================================================
+// 4. Half-float big-endian -> f32 exact IEEE-754 edge cases
+// ============================================================================
+
+test "endian_simd f16_be_to_f32 exact zeros subnormals normals infinities and NaNs" {
+    let patterns: [u16; 18] = [
+        0x0000u16, // +0
+        0x8000u16, // -0
+        0x0001u16, // smallest positive subnormal 2^-24
+        0x8001u16, // smallest negative subnormal -2^-24
+        0x03FFu16, // largest positive subnormal
+        0x83FFu16, // largest negative subnormal
+        0x0400u16, // smallest positive normal 2^-14
+        0x8400u16, // smallest negative normal -2^-14
+        0x3C00u16, // +1.0
+        0xBC00u16, // -1.0
+        0x7BFFu16, // largest positive finite 65504
+        0xFBFFu16, // largest negative finite -65504
+        0x7C00u16, // +Inf
+        0xFC00u16, // -Inf
+        0x7E00u16, // quiet NaN
+        0x7C01u16, // signaling NaN
+        0xFE00u16, // negative quiet NaN
+        0x7FFFu16, // NaN with full payload
+    ]
+    let expected_bits: [u32; 14] = [
+        0x00000000u32, 0x80000000u32, 0x33800000u32, 0xB3800000u32,
+        0x387FC000u32, 0xB87FC000u32, 0x38800000u32, 0xB8800000u32,
+        0x3F800000u32, 0xBF800000u32, 0x477FE000u32, 0xC77FE000u32,
+        0x7F800000u32, 0xFF800000u32,
+    ]
+    let expected_nan_bits: [u32; 4] = [
+        0x7FC00000u32, 0x7FC02000u32, 0xFFC00000u32, 0x7FFFE000u32,
+    ]
+
+    let src: [u8; 36] = [0u8; 36]
+    for i in 0u64..18u64 {
+        core_es_t_put_f16_be(mut src, i, patterns[i])
+    }
+    let dst: [f32; 18] = [123.0f32; 18]
+    core_es_t_fill_f32_sentinel(mut dst, 123.0f32)
+
+    let rc = core_es_t_z_f16_to_f32(src, mut dst, 18u32)
+    assert rc == 18i32
+
+    for i in 0u64..14u64 {
+        assert std.f32.to_bits(dst[i]) == expected_bits[i]
+    }
+    for i in 0u64..4u64 {
+        let idx = 14u64 + i
+        assert std.f32.is_nan(dst[idx])
+        assert std.f32.to_bits(dst[idx]) == expected_nan_bits[i]
+    }
+    // Negative zero and negative NaN keep their sign bits.
+    assert std.f32.to_bits(dst[1]) == 0x80000000u32
+    assert std.f32.to_bits(dst[16]) == 0xFFC00000u32
+}
+
+// ============================================================================
+// 5. f16 batch across SIMD/tail counts, with untouched suffix verification
+// ============================================================================
+
+test "endian_simd f16_be_to_f32 handles counts 0/1/3/4/7/8/15/16/64" {
+    let counts: [u32; 9] = [0u32, 1u32, 3u32, 4u32, 7u32, 8u32, 15u32, 16u32, 64u32]
+    for ci in 0u64..9u64 {
+        let count = counts[ci]
+        let n = count.to_u64()
+
+        let src: [u8; 128] = [0u8; 128]
+        let dst: [f32; 64] = [123.0f32; 64]
+        core_es_t_fill_sentinel(mut src, 0u8)
+        core_es_t_fill_f32_sentinel(mut dst, 123.0f32)
+        for i in 0u64..n {
+            core_es_t_put_f16_be(mut src, i, core_es_t_half_pattern(i))
+        }
+
+        let rc = core_es_t_z_f16_to_f32(src, mut dst, count)
+        assert rc == count.to_i32()
+        for i in 0u64..n {
+            let h = core_es_t_half_pattern(i)
+            if core_es_t_half_is_nan(h) {
+                assert std.f32.is_nan(dst[i])
+                assert (std.f32.to_bits(dst[i]) >> 31u32) == (h >> 15u16).to_u32()
+            } else {
+                let want = std.f16.from_bits(h).to_f32()
+                assert std.f32.to_bits(dst[i]) == std.f32.to_bits(want)
+            }
+        }
+        for i in n..64u64 {
+            assert dst[i] == 123.0f32
+        }
+    }
+}
+
+// ============================================================================
+// 6. Exhaustive differential check across all 65536 half bit patterns
+// ============================================================================
+
+test "endian_simd f16_be_to_f32 matches std.f16 cast for all 65536 patterns" {
+    let src: [u8; 128] = [0u8; 128]
+    let dst: [f32; 64] = [0.0f32; 64]
+    let base: u64 = 0u64
+    while base < 65536u64 {
+        let i: u64 = 0u64
+        while i < 64u64 {
+            let h = (base + i).to_u16()
+            core_es_t_put_f16_be(mut src, i, h)
+            i += 1u64
+        }
+        let rc = core_es_t_z_f16_to_f32(src, mut dst, 64u32)
+        assert rc == 64i32
+        i = 0u64
+        while i < 64u64 {
+            let h = (base + i).to_u16()
+            if core_es_t_half_is_nan(h) {
+                assert std.f32.is_nan(dst[i])
+                assert (std.f32.to_bits(dst[i]) >> 31u32) == (h >> 15u16).to_u32()
+            } else {
+                let want = std.f16.from_bits(h).to_f32()
+                assert std.f32.to_bits(dst[i]) == std.f32.to_bits(want)
+            }
+            i += 1u64
+        }
+        base += 64u64
+    }
+}
+
+// ============================================================================
+// 7. Out-of-bounds rejection must be atomic and must not mutate dst
+// ============================================================================
+
+test "endian_simd kernels reject out-of-bounds slices without writes" {
+    let full16: [u8; 16] = [0x11u8; 16]
+    let short15: [u8; 15] = [0x11u8; 15]
+    let out16: [u8; 16] = [0xCCu8; 16]
+    let out15: [u8; 15] = [0xCCu8; 15]
+    core_es_t_fill_sentinel(mut out16, 0xCCu8)
+    core_es_t_fill_sentinel(mut out15, 0xCCu8)
+
+    // u16: 8 words need 16 bytes.
+    assert core_es_t_z_bswap_u16(short15, mut out16, 8u32) == -1i32
+    assert core_es_t_z_bswap_u16(full16, mut out15, 8u32) == -1i32
+    assert core_es_t_z_bswap_u16(full16, mut out16, 0x80000000u32) == -1i32
+    assert core_es_t_z_bswap_u16(full16, mut out16, 0xFFFFFFFFu32) == -1i32
+    for i in 0u64..16u64 {
+        assert out16[i] == 0xCCu8
+    }
+    for i in 0u64..15u64 {
+        assert out15[i] == 0xCCu8
+    }
+    // Exact-fit lengths are accepted.
+    let exact16: [u8; 16] = [0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9Au8, 0xBCu8, 0xDEu8, 0xF0u8,
+        0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8]
+    assert core_es_t_z_bswap_u16(exact16, mut out16, 8u32) == 8i32
+    assert out16[0] == 0x34u8 && out16[1] == 0x12u8
+    assert out16[14] == 0xEFu8 && out16[15] == 0xCDu8
+
+    // u32: 4 words need 16 bytes.
+    let out32: [u8; 16] = [0xCCu8; 16]
+    let out32_15: [u8; 15] = [0xCCu8; 15]
+    core_es_t_fill_sentinel(mut out32, 0xCCu8)
+    core_es_t_fill_sentinel(mut out32_15, 0xCCu8)
+    assert core_es_t_z_bswap_u32(short15, mut out32, 4u32) == -1i32
+    assert core_es_t_z_bswap_u32(full16, mut out32_15, 4u32) == -1i32
+    assert core_es_t_z_bswap_u32(full16, mut out32, 0x80000000u32) == -1i32
+    assert core_es_t_z_bswap_u32(full16, mut out32, 0xFFFFFFFFu32) == -1i32
+    for i in 0u64..16u64 {
+        assert out32[i] == 0xCCu8
+    }
+    for i in 0u64..15u64 {
+        assert out32_15[i] == 0xCCu8
+    }
+    assert core_es_t_z_bswap_u32(exact16, mut out32, 4u32) == 4i32
+    assert out32[0] == 0x78u8 && out32[1] == 0x56u8 && out32[2] == 0x34u8 && out32[3] == 0x12u8
+    assert out32[12] == 0xEFu8 && out32[13] == 0xCDu8 && out32[14] == 0xABu8 && out32[15] == 0x89u8
+
+    // u64: 2 words need 16 bytes.
+    let out64: [u8; 16] = [0xCCu8; 16]
+    let out64_15: [u8; 15] = [0xCCu8; 15]
+    core_es_t_fill_sentinel(mut out64, 0xCCu8)
+    core_es_t_fill_sentinel(mut out64_15, 0xCCu8)
+    assert core_es_t_z_bswap_u64(short15, mut out64, 2u32) == -1i32
+    assert core_es_t_z_bswap_u64(full16, mut out64_15, 2u32) == -1i32
+    assert core_es_t_z_bswap_u64(full16, mut out64, 0x80000000u32) == -1i32
+    assert core_es_t_z_bswap_u64(full16, mut out64, 0xFFFFFFFFu32) == -1i32
+    for i in 0u64..16u64 {
+        assert out64[i] == 0xCCu8
+    }
+    for i in 0u64..15u64 {
+        assert out64_15[i] == 0xCCu8
+    }
+    assert core_es_t_z_bswap_u64(exact16, mut out64, 2u32) == 2i32
+    assert out64[0] == 0xF0u8 && out64[1] == 0xDEu8 && out64[7] == 0x12u8
+    assert out64[8] == 0xEFu8 && out64[15] == 0x01u8
+
+    // f16: 8 halfs need 16 bytes of input and 8 f32 slots of output.
+    let out_f32_8: [f32; 8] = [42.0f32; 8]
+    let out_f32_7: [f32; 7] = [42.0f32; 7]
+    core_es_t_fill_f32_sentinel(mut out_f32_8, 42.0f32)
+    core_es_t_fill_f32_sentinel(mut out_f32_7, 42.0f32)
+    assert core_es_t_z_f16_to_f32(short15, mut out_f32_8, 8u32) == -1i32
+    assert core_es_t_z_f16_to_f32(full16, mut out_f32_7, 8u32) == -1i32
+    assert core_es_t_z_f16_to_f32(full16, mut out_f32_8, 0x80000000u32) == -1i32
+    assert core_es_t_z_f16_to_f32(full16, mut out_f32_8, 0xFFFFFFFFu32) == -1i32
+    for i in 0u64..8u64 {
+        assert out_f32_8[i] == 42.0f32
+    }
+    for i in 0u64..7u64 {
+        assert out_f32_7[i] == 42.0f32
+    }
+
+    // Zero count succeeds even with empty slices.
+    let empty_src: [u8; 0] = []
+    let empty_dst_u8: [u8; 0] = []
+    let empty_dst_f32: [f32; 0] = []
+    assert core_es_t_z_bswap_u16(empty_src, mut empty_dst_u8, 0u32) == 0i32
+    assert core_es_t_z_bswap_u32(empty_src, mut empty_dst_u8, 0u32) == 0i32
+    assert core_es_t_z_bswap_u64(empty_src, mut empty_dst_u8, 0u32) == 0i32
+    assert core_es_t_z_f16_to_f32(empty_src, mut empty_dst_f32, 0u32) == 0i32
+}
+
+// ============================================================================
+// 8. Zero heap allocation budget across all four kernels
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn core_es_t_z_all_kernels(
+    src: [u8],
+    mut dst_u16: [u8],
+    mut dst_u32: [u8],
+    mut dst_u64: [u8],
+    src_f16: [u8],
+    mut dst_f32: [f32],
+) -> (i32, i32, i32, i32) {
+    let a = native_core_bswap_u16_slice(src, mut dst_u16, 32u32)
+    let b = native_core_bswap_u32_slice(src, mut dst_u32, 16u32)
+    let c = native_core_bswap_u64_slice(src, mut dst_u64, 8u32)
+    let d = native_core_f16_be_to_f32_batch(src_f16, mut dst_f32, 16u32)
+    (a, b, c, d)
+}
+
+test "endian_simd kernels run with zero heap allocations" {
+    let src: [u8; 256] = [0u8; 256]
+    core_es_t_fill_pattern(mut src)
+    let src_f16: [u8; 64] = [0u8; 64]
+    core_es_t_fill_pattern(mut src_f16)
+
+    let dst_u16: [u8; 64] = [0u8; 64]
+    let dst_u32: [u8; 64] = [0u8; 64]
+    let dst_u64: [u8; 64] = [0u8; 64]
+    let dst_f32: [f32; 16] = [0.0f32; 16]
+
+    let a0 = std.perf.heap_allocs()
+    let sink: u64 = 0u64
+    for _k in 0u64..8u64 {
+        let (r1, r2, r3, r4) = core_es_t_z_all_kernels(
+            src,
+            mut dst_u16,
+            mut dst_u32,
+            mut dst_u64,
+            src_f16,
+            mut dst_f32,
+        )
+        assert r1 == 32i32
+        assert r2 == 16i32
+        assert r3 == 8i32
+        assert r4 == 16i32
+        sink = sink.wrapping_add(r1.to_u64() + r2.to_u64() + r3.to_u64() + r4.to_u64())
+        sink = sink.wrapping_add(dst_u16[0].to_u64() + dst_u32[0].to_u64())
+        sink = sink.wrapping_add(dst_u64[0].to_u64() + std.f32.to_bits(dst_f32[0]).to_u64())
+    }
+    assert std.perf.heap_allocs() - a0 == 0u64
+    assert sink > 0u64
+
+    for i in 0u64..64u64 {
+        assert dst_u16[i] == src[i ^ 1u64]
+    }
+    for i in 0u64..64u64 {
+        assert dst_u32[i] == src[i ^ 3u64]
+    }
+    for i in 0u64..64u64 {
+        assert dst_u64[i] == src[i ^ 7u64]
+    }
+    for i in 0u64..16u64 {
+        let h = std.bytes.load_u16_be(src_f16, i * 2u64)
+        assert std.f32.to_bits(dst_f32[i]) == std.f32.to_bits(std.f16.from_bits(h).to_f32())
+    }
+}

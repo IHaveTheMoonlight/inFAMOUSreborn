@@ -1,0 +1,218 @@
+namespace ps3_core
+
+// ============================================================================
+// Portable Cell BE <-> LE Bulk Conversion & Bit-Manipulation Kernels
+//
+// All kernels use portable `std.simd` / `std.bytes` helpers only, with no
+// architecture or vendor intrinsics. Every kernel validates all slice bounds
+// before writing, returns -1i32 on OOB and the converted element count on
+// success, and performs zero heap allocations
+// (`@budget(max_heap_allocs: 0)`, `@overflow(wrap)`).
+// ============================================================================
+
+// 16-bit byte-swap shuffle for eight u16 lanes in one 128-bit vector (u16x8).
+priv const CORE_ES_BSWAP16_SWIZZLE: [u8; 16] = [
+    1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
+    9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
+]
+
+// Portable 128-bit byte swap for four u32 lanes (two rotate/mask steps).
+@inline
+@overflow(wrap)
+priv fn core_es_bswap_u32x4(v: simd<u32, 4>, mask: simd<u32, 4>) -> simd<u32, 4> {
+    let r = std.simd.u32x4.rotate_left(v, 16u32)
+    ((r & mask) << 8u32) | ((r >> 8u32) & mask)
+}
+
+// Byte-swap `count` 16-bit words from `src` into `dst`.
+// Processes four 128-bit u16x8 vectors (32 words) per unrolled iteration,
+// then an 8-word vector tail and a scalar word tail.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_core_bswap_u16_slice(src: [u8], mut dst: [u8], count: u32) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let bytes = n * 2u64
+    if src.len() < bytes || dst.len() < bytes {
+        return -1i32
+    }
+
+    let swizzle = std.simd.u8x16.from_array(CORE_ES_BSWAP16_SWIZZLE)
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let off = i * 2u64
+        let v0 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, off), swizzle)
+        let v1 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, off + 16u64), swizzle)
+        let v2 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, off + 32u64), swizzle)
+        let v3 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, off + 48u64), swizzle)
+        std.simd.u8x16.store(v0, mut dst, off)
+        std.simd.u8x16.store(v1, mut dst, off + 16u64)
+        std.simd.u8x16.store(v2, mut dst, off + 32u64)
+        std.simd.u8x16.store(v3, mut dst, off + 48u64)
+        i += 32u64
+    }
+    while i + 8u64 <= n {
+        let off = i * 2u64
+        let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(src, off), swizzle)
+        std.simd.u8x16.store(v, mut dst, off)
+        i += 8u64
+    }
+    while i < n {
+        let off = i * 2u64
+        std.bytes.store_u16_le_slice(mut dst, off, std.bytes.load_u16_be(src, off))
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// Byte-swap `count` 32-bit words from `src` into `dst`.
+// Processes four 128-bit u32x4 vectors (16 words) per unrolled iteration,
+// then a 4-word vector tail and a scalar word tail.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_core_bswap_u32_slice(src: [u8], mut dst: [u8], count: u32) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let bytes = n * 4u64
+    if src.len() < bytes || dst.len() < bytes {
+        return -1i32
+    }
+
+    let mask = std.simd.u32x4.splat(0x00FF00FFu32)
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let off = i * 4u64
+        let v0 = core_es_bswap_u32x4(std.simd.u32x4.load(src, off), mask)
+        let v1 = core_es_bswap_u32x4(std.simd.u32x4.load(src, off + 16u64), mask)
+        let v2 = core_es_bswap_u32x4(std.simd.u32x4.load(src, off + 32u64), mask)
+        let v3 = core_es_bswap_u32x4(std.simd.u32x4.load(src, off + 48u64), mask)
+        std.simd.u32x4.store(v0, mut dst, off)
+        std.simd.u32x4.store(v1, mut dst, off + 16u64)
+        std.simd.u32x4.store(v2, mut dst, off + 32u64)
+        std.simd.u32x4.store(v3, mut dst, off + 48u64)
+        i += 16u64
+    }
+    while i + 4u64 <= n {
+        let off = i * 4u64
+        let v = core_es_bswap_u32x4(std.simd.u32x4.load(src, off), mask)
+        std.simd.u32x4.store(v, mut dst, off)
+        i += 4u64
+    }
+    while i < n {
+        let off = i * 4u64
+        std.bytes.store_u32_le_slice(mut dst, off, std.bytes.load_u32_be(src, off))
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// Byte-swap `count` 64-bit words from `src` into `dst`.
+// Processes four qwords per unrolled iteration, then a scalar qword tail.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_core_bswap_u64_slice(src: [u8], mut dst: [u8], count: u32) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let bytes = n * 8u64
+    if src.len() < bytes || dst.len() < bytes {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let off = i * 8u64
+        let v0 = std.bytes.load_u64_be(src, off)
+        let v1 = std.bytes.load_u64_be(src, off + 8u64)
+        let v2 = std.bytes.load_u64_be(src, off + 16u64)
+        let v3 = std.bytes.load_u64_be(src, off + 24u64)
+        std.bytes.store_u64_le_slice(mut dst, off, v0)
+        std.bytes.store_u64_le_slice(mut dst, off + 8u64, v1)
+        std.bytes.store_u64_le_slice(mut dst, off + 16u64, v2)
+        std.bytes.store_u64_le_slice(mut dst, off + 24u64, v3)
+        i += 4u64
+    }
+    while i < n {
+        let off = i * 8u64
+        std.bytes.store_u64_le_slice(mut dst, off, std.bytes.load_u64_be(src, off))
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// Exact IEEE 754 binary16 -> binary32 conversion for one half-float bit
+// pattern. Preserves the sign of zeros, infinities and NaNs; subnormals are
+// normalized exactly; NaN results are quieted while preserving the payload.
+@inline
+@overflow(wrap)
+priv fn core_es_f16_bits_to_f32_bits(h: u16) -> u32 {
+    let sign = (h & 0x8000u16).to_u32() << 16u32
+    let exp = (h >> 10u16) & 0x1Fu16
+    let frac = (h & 0x03FFu16).to_u32()
+
+    if exp == 0u16 {
+        if frac == 0u32 {
+            return sign
+        }
+        // Half subnormal: frac * 2^-24. Normalize the 10-bit mantissa.
+        let top_bit = 31u32 - std.u32.leading_zeros(frac)
+        let f32_exp = top_bit + 103u32
+        let mant = (frac << (23u32 - top_bit)) & 0x7FFFFFu32
+        return sign | (f32_exp << 23u32) | mant
+    }
+    if exp == 31u16 {
+        if frac == 0u32 {
+            return sign | 0x7F800000u32
+        }
+        return sign | 0x7FC00000u32 | (frac << 13u32)
+    }
+    let f32_exp = exp.to_u32() + 112u32
+    sign | (f32_exp << 23u32) | (frac << 13u32)
+}
+
+// Convert `count` big-endian IEEE 754 binary16 values into f32 values.
+// Handles normals, subnormals, +/-0, +/-Inf and NaN exactly.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_core_f16_be_to_f32_batch(
+    src_be: [u8],
+    mut dst_f32: [f32],
+    count: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let bytes = n * 2u64
+    if src_be.len() < bytes || dst_f32.len() < n {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let off = i * 2u64
+        let h0 = std.bytes.load_u16_be(src_be, off)
+        let h1 = std.bytes.load_u16_be(src_be, off + 2u64)
+        let h2 = std.bytes.load_u16_be(src_be, off + 4u64)
+        let h3 = std.bytes.load_u16_be(src_be, off + 6u64)
+        let v = std.simd.f32x4.from_array([
+            std.f32.from_bits(core_es_f16_bits_to_f32_bits(h0)),
+            std.f32.from_bits(core_es_f16_bits_to_f32_bits(h1)),
+            std.f32.from_bits(core_es_f16_bits_to_f32_bits(h2)),
+            std.f32.from_bits(core_es_f16_bits_to_f32_bits(h3)),
+        ])
+        std.simd.f32x4.store_slice(v, mut dst_f32, i)
+        i += 4u64
+    }
+    while i < n {
+        let h = std.bytes.load_u16_be(src_be, i * 2u64)
+        dst_f32[i] = std.f32.from_bits(core_es_f16_bits_to_f32_bits(h))
+        i += 1u64
+    }
+    count.to_i32()
+}

@@ -1,0 +1,804 @@
+namespace infamous_game
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// lightning_arc_fast.blood
+//
+// Every test title contains "lightning_arc" so
+//   blood test infamous_game -k lightning_arc
+// runs the complete suite.
+//
+// Every private helper and constant in this file is prefixed with arc_t_.
+// ============================================================================
+
+@overflow(wrap)
+priv fn arc_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+@overflow(wrap)
+priv fn arc_t_dist3(
+    ax: f32,
+    ay: f32,
+    az: f32,
+    bx: f32,
+    by: f32,
+    bz: f32,
+) -> f32 {
+    let dx = ax - bx
+    let dy = ay - by
+    let dz = az - bz
+    std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn arc_t_zero_subdivide(
+    start3: [f32],
+    end3: [f32],
+    levels: u32,
+    jitter_amp: f32,
+    seed: u64,
+    mut out_pts3: [f32],
+) -> i32 {
+    native_game_lightning_subdivide_3d(
+        start3,
+        end3,
+        levels,
+        jitter_amp,
+        seed,
+        mut out_pts3,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn arc_t_zero_ribbon(
+    pts3: [f32],
+    widths: [f32],
+    pt_count: u32,
+    eye3: [f32],
+    mut out_verts5: [f32],
+    mut out_indices: [u16],
+) -> i32 {
+    native_game_ribbon_trail_mesh_f32(
+        pts3,
+        widths,
+        pt_count,
+        eye3,
+        mut out_verts5,
+        mut out_indices,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn arc_t_zero_prng(
+    mut state2: [u64],
+    count: u32,
+    mut out_f32: [f32],
+) -> i32 {
+    native_game_prng_uniform_f32_batch(mut state2, count, mut out_f32)
+}
+
+// ----------------------------------------------------------------------------
+// 1. Procedural lightning-bolt subdivision
+// ----------------------------------------------------------------------------
+
+test "lightning_arc_fast subdivide preserves endpoints and exact linear interpolation" {
+    let start: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let end: [f32; 3] = [4.0f32, 0.0f32, 0.0f32]
+    let out: [f32; 771] = [0.0f32; 771]
+    let levels_list: [u32; 4] = [0u32, 1u32, 4u32, 8u32]
+
+    let li: u64 = 0u64
+    while li < 4u64 {
+        let lvl = levels_list[li]
+        let expected_count = (1u32 << lvl) + 1u32
+        let rc = native_game_lightning_subdivide_3d(
+            start,
+            end,
+            lvl,
+            0.0f32,
+            1234u64,
+            mut out,
+        )
+        assert rc == expected_count.to_i32()
+
+        let last = (expected_count - 1u32).to_u64()
+        assert out[0u64] == 0.0f32
+        assert out[1u64] == 0.0f32
+        assert out[2u64] == 0.0f32
+        assert out[last * 3u64] == 4.0f32
+        assert out[last * 3u64 + 1u64] == 0.0f32
+        assert out[last * 3u64 + 2u64] == 0.0f32
+
+        let pi: u64 = 0u64
+        let n = expected_count.to_u64()
+        while pi < n {
+            let base = pi * 3u64
+            let expected_x = pi.to_f32() * 4.0f32 / last.to_f32()
+            assert out[base] == expected_x
+            assert out[base + 1u64] == 0.0f32
+            assert out[base + 2u64] == 0.0f32
+            pi += 1u64
+        }
+        li += 1u64
+    }
+
+    // Arbitrary diagonal endpoints: amp == 0 is exact linear interpolation.
+    let start2: [f32; 3] = [-2.0f32, 1.0f32, 5.0f32]
+    let end2: [f32; 3] = [6.0f32, 9.0f32, -3.0f32]
+    let out2: [f32; 51] = [0.0f32; 51]
+    assert native_game_lightning_subdivide_3d(
+        start2,
+        end2,
+        4u32,
+        0.0f32,
+        77u64,
+        mut out2,
+    ) == 17i32
+    let qi: u64 = 0u64
+    while qi < 17u64 {
+        let t = qi.to_f32() / 16.0f32
+        let base = qi * 3u64
+        assert arc_t_approx(out2[base], -2.0f32 + 8.0f32 * t, 1.0e-5f32)
+        assert arc_t_approx(out2[base + 1u64], 1.0f32 + 8.0f32 * t, 1.0e-5f32)
+        assert arc_t_approx(out2[base + 2u64], 5.0f32 - 8.0f32 * t, 1.0e-5f32)
+        qi += 1u64
+    }
+}
+
+test "lightning_arc_fast subdivide is deterministic and seed divergent" {
+    let start: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let end: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let a: [f32; 51] = [0.0f32; 51]
+    let b: [f32; 51] = [0.0f32; 51]
+    let c: [f32; 51] = [0.0f32; 51]
+
+    assert native_game_lightning_subdivide_3d(
+        start,
+        end,
+        4u32,
+        0.5f32,
+        0x123456789u64,
+        mut a,
+    ) == 17i32
+    assert native_game_lightning_subdivide_3d(
+        start,
+        end,
+        4u32,
+        0.5f32,
+        0x123456789u64,
+        mut b,
+    ) == 17i32
+    assert native_game_lightning_subdivide_3d(
+        start,
+        end,
+        4u32,
+        0.5f32,
+        0x987654321u64,
+        mut c,
+    ) == 17i32
+
+    let i: u64 = 0u64
+    let mut_diff_seed = false
+    let mut_deviated = false
+    while i < 51u64 {
+        assert std.f32.is_finite(a[i])
+        assert std.f32.is_finite(b[i])
+        assert std.f32.is_finite(c[i])
+        assert a[i] == b[i]
+        if a[i] != c[i] {
+            mut_diff_seed = true
+        }
+        i += 1u64
+    }
+    assert mut_diff_seed
+
+    // Endpoints stay exact regardless of jitter/seed.
+    assert a[0u64] == 0.0f32
+    assert a[1u64] == 0.0f32
+    assert a[2u64] == 0.0f32
+    assert a[48u64] == 1.0f32
+    assert a[49u64] == 2.0f32
+    assert a[50u64] == 3.0f32
+
+    // Interior points must deviate from the straight line when amp > 0.
+    let pi: u64 = 1u64
+    while pi < 16u64 {
+        let t = pi.to_f32() / 16.0f32
+        let base = pi * 3u64
+        if !arc_t_approx(a[base], t, 1.0e-4f32)
+            || !arc_t_approx(a[base + 1u64], 2.0f32 * t, 1.0e-4f32)
+            || !arc_t_approx(a[base + 2u64], 3.0f32 * t, 1.0e-4f32)
+        {
+            mut_deviated = true
+        }
+        pi += 1u64
+    }
+    assert mut_deviated
+}
+
+test "lightning_arc_fast subdivide start equals end uses deterministic fallback" {
+    let same: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let a: [f32; 27] = [0.0f32; 27]
+    let b: [f32; 27] = [0.0f32; 27]
+
+    assert native_game_lightning_subdivide_3d(
+        same,
+        same,
+        3u32,
+        0.25f32,
+        7u64,
+        mut a,
+    ) == 9i32
+    assert native_game_lightning_subdivide_3d(
+        same,
+        same,
+        3u32,
+        0.25f32,
+        7u64,
+        mut b,
+    ) == 9i32
+
+    assert a[0u64] == 1.0f32 && a[1u64] == 2.0f32 && a[2u64] == 3.0f32
+    assert a[24u64] == 1.0f32 && a[25u64] == 2.0f32 && a[26u64] == 3.0f32
+
+    let i: u64 = 0u64
+    let mut_moved = false
+    while i < 27u64 {
+        assert std.f32.is_finite(a[i])
+        assert a[i] == b[i]
+        i += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < 9u64 {
+        let base = pi * 3u64
+        if a[base] != 1.0f32 || a[base + 1u64] != 2.0f32 || a[base + 2u64] != 3.0f32 {
+            mut_moved = true
+        }
+        pi += 1u64
+    }
+    assert mut_moved
+}
+
+test "lightning_arc_fast subdivide rejects OOB and non-finite inputs" {
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let start: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let end: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let out: [f32; 51] = [7.0f32; 51]
+
+    assert native_game_lightning_subdivide_3d(
+        start, end, 9u32, 0.1f32, 1u64, mut out,
+    ) == -1i32
+    assert native_game_lightning_subdivide_3d(
+        start, end, 4u32, -0.1f32, 1u64, mut out,
+    ) == -1i32
+    assert native_game_lightning_subdivide_3d(
+        start, end, 4u32, nan, 1u64, mut out,
+    ) == -1i32
+    assert native_game_lightning_subdivide_3d(
+        start, end, 4u32, inf, 1u64, mut out,
+    ) == -1i32
+
+    let short2: [f32; 2] = [0.0f32, 0.0f32]
+    assert native_game_lightning_subdivide_3d(
+        short2, end, 4u32, 0.1f32, 1u64, mut out,
+    ) == -1i32
+    assert native_game_lightning_subdivide_3d(
+        start, short2, 4u32, 0.1f32, 1u64, mut out,
+    ) == -1i32
+
+    let nan_start: [f32; 3] = [nan, 0.0f32, 0.0f32]
+    let inf_end: [f32; 3] = [1.0f32, inf, 0.0f32]
+    assert native_game_lightning_subdivide_3d(
+        nan_start, end, 4u32, 0.1f32, 1u64, mut out,
+    ) == -1i32
+    assert native_game_lightning_subdivide_3d(
+        start, inf_end, 4u32, 0.1f32, 1u64, mut out,
+    ) == -1i32
+
+    let short_out: [f32; 50] = [7.0f32; 50]
+    assert native_game_lightning_subdivide_3d(
+        start, end, 4u32, 0.1f32, 1u64, mut short_out,
+    ) == -1i32
+    assert short_out[0u64] == 7.0f32
+
+    let tiny_out: [f32; 5] = [7.0f32; 5]
+    assert native_game_lightning_subdivide_3d(
+        start, end, 0u32, 0.0f32, 1u64, mut tiny_out,
+    ) == -1i32
+    assert tiny_out[0u64] == 7.0f32
+
+    // Every rejection must leave the main output untouched.
+    let i: u64 = 0u64
+    while i < 51u64 {
+        assert out[i] == 7.0f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2. Camera-facing ribbon-trail mesh builder
+// ----------------------------------------------------------------------------
+
+test "lightning_arc_fast ribbon trail builds vertices UVs and valid indices" {
+    let pts: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        2.0f32, 1.0f32, 0.0f32,
+        3.0f32, 1.0f32, 0.0f32,
+    ]
+    let widths: [f32; 4] = [0.2f32, 0.4f32, 0.6f32, 0.2f32]
+    let eye: [f32; 3] = [0.0f32, 0.0f32, 5.0f32]
+    let verts: [f32; 40] = [0.0f32; 40]
+    let inds: [u16; 18] = [0u16; 18]
+
+    assert native_game_ribbon_trail_mesh_f32(
+        pts, widths, 4u32, eye, mut verts, mut inds,
+    ) == 18i32
+
+    let i: u64 = 0u64
+    let mut_prev_u = -1.0f32
+    while i < 4u64 {
+        let vb = i * 10u64
+        let pb = i * 3u64
+        let lx = verts[vb]
+        let ly = verts[vb + 1u64]
+        let lz = verts[vb + 2u64]
+        let lu = verts[vb + 3u64]
+        let lv = verts[vb + 4u64]
+        let rx = verts[vb + 5u64]
+        let ry = verts[vb + 6u64]
+        let rz = verts[vb + 7u64]
+        let ru = verts[vb + 8u64]
+        let rv = verts[vb + 9u64]
+
+        assert std.f32.is_finite(lx) && std.f32.is_finite(ly) && std.f32.is_finite(lz)
+        assert std.f32.is_finite(rx) && std.f32.is_finite(ry) && std.f32.is_finite(rz)
+        assert lv == 0.0f32 && rv == 1.0f32
+        assert lu == ru
+
+        let expected_u = i.to_f32() / 3.0f32
+        assert arc_t_approx(lu, expected_u, 1.0e-6f32)
+        assert lu > mut_prev_u
+        mut_prev_u = lu
+
+        let px = pts[pb]
+        let py = pts[pb + 1u64]
+        let pz = pts[pb + 2u64]
+
+        // Vertex pair straddles the centerline at the requested width.
+        let span = arc_t_dist3(lx, ly, lz, rx, ry, rz)
+        assert arc_t_approx(span, widths[i], 1.0e-5f32)
+        assert arc_t_approx((lx + rx) * 0.5f32, px, 1.0e-5f32)
+        assert arc_t_approx((ly + ry) * 0.5f32, py, 1.0e-5f32)
+        assert arc_t_approx((lz + rz) * 0.5f32, pz, 1.0e-5f32)
+
+        // Side vector is perpendicular to the view vector.
+        let dot_view = (rx - lx) * (eye[0u64] - px)
+            + (ry - ly) * (eye[1u64] - py)
+            + (rz - lz) * (eye[2u64] - pz)
+        assert arc_t_approx(dot_view, 0.0f32, 1.0e-5f32)
+
+        i += 1u64
+    }
+    assert verts[3u64] == 0.0f32
+    assert verts[33u64] == 1.0f32
+
+    // Indices stay in range and follow the two-triangle-per-segment pattern.
+    let ii: u64 = 0u64
+    while ii < 18u64 {
+        assert inds[ii] < 8u16
+        ii += 1u64
+    }
+    assert inds[0u64] == 0u16 && inds[1u64] == 1u16 && inds[2u64] == 2u16
+    assert inds[3u64] == 1u16 && inds[4u64] == 3u16 && inds[5u64] == 2u16
+    assert inds[12u64] == 4u16 && inds[13u64] == 5u16 && inds[14u64] == 6u16
+    assert inds[15u64] == 5u16 && inds[16u64] == 7u16 && inds[17u64] == 6u16
+
+    // Minimal two-point trail emits a single quad (6 indices).
+    let pts2: [f32; 6] = [
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+    ]
+    let widths2: [f32; 2] = [0.5f32, 0.5f32]
+    let eye2: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let verts2: [f32; 20] = [0.0f32; 20]
+    let inds2: [u16; 6] = [0u16; 6]
+    assert native_game_ribbon_trail_mesh_f32(
+        pts2, widths2, 2u32, eye2, mut verts2, mut inds2,
+    ) == 6i32
+    assert inds2[0u64] == 0u16 && inds2[1u64] == 1u16 && inds2[2u64] == 2u16
+    assert inds2[3u64] == 1u16 && inds2[4u64] == 3u16 && inds2[5u64] == 2u16
+    let vj: u64 = 0u64
+    while vj < 20u64 {
+        assert std.f32.is_finite(verts2[vj])
+        vj += 1u64
+    }
+}
+
+test "lightning_arc_fast ribbon trail collinear eye uses deterministic fallback" {
+    let pts: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        2.0f32, 0.0f32, 0.0f32,
+    ]
+    let widths: [f32; 3] = [0.4f32, 0.4f32, 0.4f32]
+    let eye: [f32; 3] = [10.0f32, 0.0f32, 0.0f32]
+    let verts_a: [f32; 30] = [0.0f32; 30]
+    let verts_b: [f32; 30] = [0.0f32; 30]
+    let inds_a: [u16; 12] = [0u16; 12]
+    let inds_b: [u16; 12] = [0u16; 12]
+
+    assert native_game_ribbon_trail_mesh_f32(
+        pts, widths, 3u32, eye, mut verts_a, mut inds_a,
+    ) == 12i32
+    assert native_game_ribbon_trail_mesh_f32(
+        pts, widths, 3u32, eye, mut verts_b, mut inds_b,
+    ) == 12i32
+
+    let i: u64 = 0u64
+    while i < 30u64 {
+        assert std.f32.is_finite(verts_a[i])
+        assert verts_a[i] == verts_b[i]
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 12u64 {
+        assert inds_a[j] == inds_b[j]
+        j += 1u64
+    }
+
+    let p: u64 = 0u64
+    while p < 3u64 {
+        let vb = p * 10u64
+        let pb = p * 3u64
+        let span = arc_t_dist3(
+            verts_a[vb],
+            verts_a[vb + 1u64],
+            verts_a[vb + 2u64],
+            verts_a[vb + 5u64],
+            verts_a[vb + 6u64],
+            verts_a[vb + 7u64],
+        )
+        assert arc_t_approx(span, 0.4f32, 1.0e-5f32)
+        assert arc_t_approx(
+            (verts_a[vb] + verts_a[vb + 5u64]) * 0.5f32,
+            pts[pb],
+            1.0e-5f32,
+        )
+        assert arc_t_approx(
+            (verts_a[vb + 1u64] + verts_a[vb + 6u64]) * 0.5f32,
+            pts[pb + 1u64],
+            1.0e-5f32,
+        )
+        assert arc_t_approx(
+            (verts_a[vb + 2u64] + verts_a[vb + 7u64]) * 0.5f32,
+            pts[pb + 2u64],
+            1.0e-5f32,
+        )
+        p += 1u64
+    }
+
+    // Eye coincident with a trail point (zero view vector).
+    let eye_mid: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let verts_c: [f32; 30] = [0.0f32; 30]
+    let inds_c: [u16; 12] = [0u16; 12]
+    assert native_game_ribbon_trail_mesh_f32(
+        pts, widths, 3u32, eye_mid, mut verts_c, mut inds_c,
+    ) == 12i32
+    let k: u64 = 0u64
+    while k < 30u64 {
+        assert std.f32.is_finite(verts_c[k])
+        k += 1u64
+    }
+
+    // Duplicate point (zero tangent) also falls back deterministically.
+    let pts_dup: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    let eye_dup: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let verts_d: [f32; 30] = [0.0f32; 30]
+    let inds_d: [u16; 12] = [0u16; 12]
+    assert native_game_ribbon_trail_mesh_f32(
+        pts_dup, widths, 3u32, eye_dup, mut verts_d, mut inds_d,
+    ) == 12i32
+    let m: u64 = 0u64
+    while m < 30u64 {
+        assert std.f32.is_finite(verts_d[m])
+        m += 1u64
+    }
+    let q: u64 = 0u64
+    while q < 3u64 {
+        let vb = q * 10u64
+        let span = arc_t_dist3(
+            verts_d[vb],
+            verts_d[vb + 1u64],
+            verts_d[vb + 2u64],
+            verts_d[vb + 5u64],
+            verts_d[vb + 6u64],
+            verts_d[vb + 7u64],
+        )
+        assert arc_t_approx(span, 0.4f32, 1.0e-5f32)
+        q += 1u64
+    }
+}
+
+test "lightning_arc_fast ribbon trail rejects OOB and non-finite inputs" {
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let pts: [f32; 6] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+    ]
+    let widths: [f32; 2] = [0.2f32, 0.2f32]
+    let eye: [f32; 3] = [0.0f32, 0.0f32, 5.0f32]
+    let verts: [f32; 20] = [7.0f32; 20]
+    let inds: [u16; 6] = [9u16; 6]
+
+    assert native_game_ribbon_trail_mesh_f32(
+        pts, widths, 0u32, eye, mut verts, mut inds,
+    ) == -1i32
+    assert native_game_ribbon_trail_mesh_f32(
+        pts, widths, 1u32, eye, mut verts, mut inds,
+    ) == -1i32
+    assert native_game_ribbon_trail_mesh_f32(
+        pts, widths, 32768u32, eye, mut verts, mut inds,
+    ) == -1i32
+
+    let short5: [f32; 5] = [0.0f32; 5]
+    let short1: [f32; 1] = [0.2f32]
+    let short_eye: [f32; 2] = [0.0f32, 0.0f32]
+    assert native_game_ribbon_trail_mesh_f32(
+        short5, widths, 2u32, eye, mut verts, mut inds,
+    ) == -1i32
+    assert native_game_ribbon_trail_mesh_f32(
+        pts, short1, 2u32, eye, mut verts, mut inds,
+    ) == -1i32
+    assert native_game_ribbon_trail_mesh_f32(
+        pts, widths, 2u32, short_eye, mut verts, mut inds,
+    ) == -1i32
+
+    let nan_pts: [f32; 6] = [
+        0.0f32, 0.0f32, 0.0f32,
+        nan, 0.0f32, 0.0f32,
+    ]
+    let inf_pts: [f32; 6] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, inf, 0.0f32,
+    ]
+    let nan_widths: [f32; 2] = [0.2f32, nan]
+    let inf_widths: [f32; 2] = [0.2f32, inf]
+    let nan_eye: [f32; 3] = [0.0f32, nan, 5.0f32]
+    let inf_eye: [f32; 3] = [0.0f32, 0.0f32, inf]
+    assert native_game_ribbon_trail_mesh_f32(
+        nan_pts, widths, 2u32, eye, mut verts, mut inds,
+    ) == -1i32
+    assert native_game_ribbon_trail_mesh_f32(
+        inf_pts, widths, 2u32, eye, mut verts, mut inds,
+    ) == -1i32
+    assert native_game_ribbon_trail_mesh_f32(
+        pts, nan_widths, 2u32, eye, mut verts, mut inds,
+    ) == -1i32
+    assert native_game_ribbon_trail_mesh_f32(
+        pts, inf_widths, 2u32, eye, mut verts, mut inds,
+    ) == -1i32
+    assert native_game_ribbon_trail_mesh_f32(
+        pts, widths, 2u32, nan_eye, mut verts, mut inds,
+    ) == -1i32
+    assert native_game_ribbon_trail_mesh_f32(
+        pts, widths, 2u32, inf_eye, mut verts, mut inds,
+    ) == -1i32
+
+    let short_verts: [f32; 19] = [7.0f32; 19]
+    let short_inds: [u16; 5] = [9u16; 5]
+    assert native_game_ribbon_trail_mesh_f32(
+        pts, widths, 2u32, eye, mut short_verts, mut inds,
+    ) == -1i32
+    assert short_verts[0u64] == 7.0f32
+    assert native_game_ribbon_trail_mesh_f32(
+        pts, widths, 2u32, eye, mut verts, mut short_inds,
+    ) == -1i32
+    assert short_inds[0u64] == 9u16
+
+    // Every rejection must leave the main outputs untouched.
+    let i: u64 = 0u64
+    while i < 20u64 {
+        assert verts[i] == 7.0f32
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 6u64 {
+        assert inds[j] == 9u16
+        j += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. Deterministic PRNG uniform batch
+// ----------------------------------------------------------------------------
+
+test "lightning_arc_fast prng uniform batch bounds determinism and mean" {
+    let init: u64 = 0x0123456789ABCDEFu64
+    let count: u32 = 2048u32
+    let n = count.to_u64()
+    let state: [u64; 1] = [init]
+    let a: [f32; 2048] = [0.0f32; 2048]
+    let b: [f32; 2048] = [0.0f32; 2048]
+    let c: [f32; 2048] = [0.0f32; 2048]
+    let d: [f32; 2048] = [0.0f32; 2048]
+
+    assert native_game_prng_uniform_f32_batch(mut state, count, mut a) == count.to_i32()
+    let state_after_a = state[0u64]
+    assert state_after_a != init
+
+    let sum = 0.0f32
+    let below_half: u32 = 0u32
+    let above_half: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let v = a[i]
+        assert std.f32.is_finite(v)
+        assert v >= 0.0f32 && v < 1.0f32
+        sum = sum + v
+        if v < 0.5f32 {
+            below_half = below_half + 1u32
+        } else {
+            above_half = above_half + 1u32
+        }
+        i += 1u64
+    }
+    let mean = sum / count.to_f32()
+    assert arc_t_approx(mean, 0.5f32, 0.05f32)
+    assert below_half > 0u32 && above_half > 0u32
+
+    // Same seed reproduces identical outputs and state.
+    state[0u64] = init
+    assert native_game_prng_uniform_f32_batch(mut state, count, mut b) == count.to_i32()
+    assert state[0u64] == state_after_a
+    let j: u64 = 0u64
+    while j < n {
+        assert b[j] == a[j]
+        j += 1u64
+    }
+
+    // Different seed diverges.
+    state[0u64] = init + 1u64
+    assert native_game_prng_uniform_f32_batch(mut state, count, mut c) == count.to_i32()
+    let mut_diff = false
+    let k: u64 = 0u64
+    while k < n {
+        if c[k] != a[k] {
+            mut_diff = true
+        }
+        k += 1u64
+    }
+    assert mut_diff
+
+    // Continuing from the updated state advances the stream.
+    state[0u64] = state_after_a
+    assert native_game_prng_uniform_f32_batch(mut state, count, mut d) == count.to_i32()
+    let mut_advanced = false
+    let m: u64 = 0u64
+    while m < n {
+        assert d[m] >= 0.0f32 && d[m] < 1.0f32
+        if d[m] != a[m] {
+            mut_advanced = true
+        }
+        m += 1u64
+    }
+    assert mut_advanced
+
+    // Zero count succeeds without changing state.
+    let zstate: [u64; 1] = [5u64]
+    let zout: [f32; 0] = []
+    assert native_game_prng_uniform_f32_batch(mut zstate, 0u32, mut zout) == 0i32
+    assert zstate[0u64] == 5u64
+
+    // Only state2[0] is consumed/updated; trailing state words are untouched.
+    let state_extra: [u64; 2] = [77u64, 88u64]
+    let out_small: [f32; 4] = [0.0f32; 4]
+    assert native_game_prng_uniform_f32_batch(
+        mut state_extra, 4u32, mut out_small,
+    ) == 4i32
+    assert state_extra[1u64] == 88u64
+}
+
+test "lightning_arc_fast prng rejects OOB inputs without modifying state or output" {
+    let out: [f32; 4] = [7.0f32; 4]
+    let empty_state: [u64; 0] = []
+    assert native_game_prng_uniform_f32_batch(
+        mut empty_state, 4u32, mut out,
+    ) == -1i32
+
+    let state: [u64; 1] = [42u64]
+    assert native_game_prng_uniform_f32_batch(
+        mut state, 5u32, mut out,
+    ) == -1i32
+    assert state[0u64] == 42u64
+
+    let big_count: u32 = 0x80000000u32
+    assert native_game_prng_uniform_f32_batch(
+        mut state, big_count, mut out,
+    ) == -1i32
+    assert state[0u64] == 42u64
+
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert out[i] == 7.0f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 4. Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "lightning_arc_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // Lightning subdivision.
+    let start: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let end: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let pts_out: [f32; 51] = [0.0f32; 51]
+    assert arc_t_zero_subdivide(
+        start, end, 4u32, 0.3f32, 11u64, mut pts_out,
+    ) == 17i32
+    assert pts_out[0u64] == 0.0f32 && pts_out[1u64] == 0.0f32 && pts_out[2u64] == 0.0f32
+    assert pts_out[48u64] == 1.0f32 && pts_out[49u64] == 2.0f32 && pts_out[50u64] == 3.0f32
+    let pi: u64 = 0u64
+    while pi < 51u64 {
+        assert std.f32.is_finite(pts_out[pi])
+        pi += 1u64
+    }
+
+    // Ribbon trail mesh.
+    let trail: [f32; 6] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+    ]
+    let widths: [f32; 2] = [0.25f32, 0.25f32]
+    let eye: [f32; 3] = [0.0f32, 0.0f32, 5.0f32]
+    let verts: [f32; 20] = [0.0f32; 20]
+    let inds: [u16; 6] = [0u16; 6]
+    assert arc_t_zero_ribbon(
+        trail, widths, 2u32, eye, mut verts, mut inds,
+    ) == 6i32
+    let vi: u64 = 0u64
+    while vi < 20u64 {
+        assert std.f32.is_finite(verts[vi])
+        vi += 1u64
+    }
+
+    // PRNG batch.
+    let state: [u64; 1] = [12345u64]
+    let rnd: [f32; 16] = [0.0f32; 16]
+    assert arc_t_zero_prng(mut state, 16u32, mut rnd) == 16i32
+    let ri: u64 = 0u64
+    while ri < 16u64 {
+        assert rnd[ri] >= 0.0f32 && rnd[ri] < 1.0f32
+        ri += 1u64
+    }
+
+    // Rejection paths also stay allocation-free.
+    assert arc_t_zero_subdivide(
+        start, end, 9u32, 0.3f32, 11u64, mut pts_out,
+    ) == -1i32
+    assert arc_t_zero_ribbon(
+        trail, widths, 1u32, eye, mut verts, mut inds,
+    ) == -1i32
+    let short_rnd: [f32; 3] = [0.0f32; 3]
+    assert arc_t_zero_prng(mut state, 4u32, mut short_rnd) == -1i32
+}

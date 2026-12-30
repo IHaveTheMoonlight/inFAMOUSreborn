@@ -1,0 +1,453 @@
+namespace infamous_game
+
+// ============================================================================
+// Portable Procedural Lightning-Arc, Ribbon-Trail & PRNG Kernels (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation geometry and deterministic random kernels
+// built only from portable scalar std.f32 / std.u32 / std.u64 operations. No
+// x86, AVX, GPU-vendor, or backend-specific intrinsics are used: the same code
+// runs on every CPU and GPU backend Blood targets.
+//
+//   - Procedural lightning-bolt midpoint subdivision in 3D (up to 257 points)
+//   - Camera-facing ribbon-trail mesh builder (positions + UVs + u16 indices)
+//   - SplitMix64 deterministic uniform [0, 1) f32 batch generator
+//
+// Every public kernel is @budget(max_heap_allocs: 0) and @overflow(wrap),
+// validates all slice bounds and input values up front, and returns -1i32
+// without modifying outputs on out-of-bounds, non-finite, or invalid input.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Private deterministic helpers (prefixed arc_fast_ to stay unique in namespace)
+// ----------------------------------------------------------------------------
+
+// SplitMix64 mixing function: full-avalanche deterministic 64-bit hash.
+@inline
+@overflow(wrap)
+priv fn arc_fast_hash_u64(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15u64
+    let z1 = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94D049BB133111EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
+// SplitMix64 state advance: returns (next_state, output_word).
+@inline
+@overflow(wrap)
+priv fn arc_fast_splitmix64_next(state: u64) -> (u64, u64) {
+    let next_state = state + 0x9E3779B97F4A7C15u64
+    let z = next_state
+    let z1 = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94D049BB133111EBu64
+    let out = z2 ^ (z2 >> 31u64)
+    (next_state, out)
+}
+
+// Map the top 24 bits of a 64-bit word to a signed scalar in [-1, 1).
+@inline
+@overflow(wrap)
+priv fn arc_fast_signed_unit(h: u64) -> f32 {
+    let u01 = (h >> 40u64).to_f32() * (1.0f32 / 16777216.0f32)
+    u01 * 2.0f32 - 1.0f32
+}
+
+// Deterministic orthonormal basis (u, v) perpendicular to a unit direction d.
+// Picks the coordinate axis least aligned with d so the cross product is well
+// conditioned, then derives v = d x u.
+@inline
+@overflow(wrap)
+priv fn arc_fast_perp_basis(
+    dx: f32,
+    dy: f32,
+    dz: f32,
+) -> (f32, f32, f32, f32, f32, f32) {
+    let adx = std.f32.abs(dx)
+    let ady = std.f32.abs(dy)
+    let adz = std.f32.abs(dz)
+
+    let (rx, ry, rz) = if adx <= ady && adx <= adz {
+        (1.0f32, 0.0f32, 0.0f32)
+    } else if ady <= adz {
+        (0.0f32, 1.0f32, 0.0f32)
+    } else {
+        (0.0f32, 0.0f32, 1.0f32)
+    }
+
+    let ux0 = dy * rz - dz * ry
+    let uy0 = dz * rx - dx * rz
+    let uz0 = dx * ry - dy * rx
+    let ulen = std.f32.sqrt(ux0 * ux0 + uy0 * uy0 + uz0 * uz0)
+    let uinv = 1.0f32 / ulen
+    let ux = ux0 * uinv
+    let uy = uy0 * uinv
+    let uz = uz0 * uinv
+
+    let vx0 = dy * uz - dz * uy
+    let vy0 = dz * ux - dx * uz
+    let vz0 = dx * uy - dy * ux
+    let vlen = std.f32.sqrt(vx0 * vx0 + vy0 * vy0 + vz0 * vz0)
+    let vinv = 1.0f32 / vlen
+
+    (ux, uy, uz, vx0 * vinv, vy0 * vinv, vz0 * vinv)
+}
+
+// Deterministic ribbon side vector: normalize(cross(T, V)) with a stable
+// fallback when T and V are collinear (or either is degenerate).
+@inline
+@overflow(wrap)
+priv fn arc_fast_ribbon_side(
+    tx: f32,
+    ty: f32,
+    tz: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+) -> (f32, f32, f32) {
+    let cx = ty * vz - tz * vy
+    let cy = tz * vx - tx * vz
+    let cz = tx * vy - ty * vx
+    let clen = std.f32.sqrt(cx * cx + cy * cy + cz * cz)
+    if std.f32.is_finite(clen) && clen > 1.0e-6f32 {
+        let cinv = 1.0f32 / clen
+        return (cx * cinv, cy * cinv, cz * cinv)
+    }
+
+    // Fallback: build a side vector perpendicular to T using the coordinate
+    // axis least aligned with T. If T itself is degenerate, use +X.
+    let tlen2 = tx * tx + ty * ty + tz * tz
+    if !std.f32.is_finite(tlen2) || tlen2 <= 1.0e-12f32 {
+        return (1.0f32, 0.0f32, 0.0f32)
+    }
+
+    let adx = std.f32.abs(tx)
+    let ady = std.f32.abs(ty)
+    let adz = std.f32.abs(tz)
+    let (rx, ry, rz) = if adx <= ady && adx <= adz {
+        (1.0f32, 0.0f32, 0.0f32)
+    } else if ady <= adz {
+        (0.0f32, 1.0f32, 0.0f32)
+    } else {
+        (0.0f32, 0.0f32, 1.0f32)
+    }
+
+    let fx = ty * rz - tz * ry
+    let fy = tz * rx - tx * rz
+    let fz = tx * ry - ty * rx
+    let flen = std.f32.sqrt(fx * fx + fy * fy + fz * fz)
+    if std.f32.is_finite(flen) && flen > 1.0e-6f32 {
+        let finv = 1.0f32 / flen
+        return (fx * finv, fy * finv, fz * finv)
+    }
+    (1.0f32, 0.0f32, 0.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// 1. Procedural lightning-bolt midpoint subdivision in 3D.
+//
+// Produces (2^levels + 1) points in out_pts3 (3 f32 per point) for
+// levels in [0, 8], i.e. up to 257 points. start3/end3 are copied verbatim to
+// the first and last points. Each subdivision level lv = 0..levels-1 splits
+// every segment of stride 2^(levels - lv) at its midpoint and displaces the
+// midpoint along a deterministic orthonormal basis (u, v) perpendicular to
+// (end - start) by independent signed offsets in [-amp, +amp], where
+// amp = jitter_amp * 0.5^lv. With jitter_amp == 0 the result is the exact
+// linear interpolation between start and end.
+//
+// Returns the point count (2^levels + 1) on success, or -1 on OOB/invalid
+// input without modifying out_pts3.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_lightning_subdivide_3d(
+    start3: [f32],
+    end3: [f32],
+    levels: u32,
+    jitter_amp: f32,
+    seed: u64,
+    mut out_pts3: [f32],
+) -> i32 {
+    if levels > 8u32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(jitter_amp) || jitter_amp < 0.0f32 {
+        return -1i32
+    }
+    if start3.len() < 3u64 || end3.len() < 3u64 {
+        return -1i32
+    }
+
+    let n_points = (1u32 << levels) + 1u32
+    let n = n_points.to_u64()
+    if out_pts3.len() < n * 3u64 {
+        return -1i32
+    }
+
+    let sx = start3[0u64]
+    let sy = start3[1u64]
+    let sz = start3[2u64]
+    let ex = end3[0u64]
+    let ey = end3[1u64]
+    let ez = end3[2u64]
+    if !std.f32.is_finite(sx) || !std.f32.is_finite(sy) || !std.f32.is_finite(sz)
+        || !std.f32.is_finite(ex) || !std.f32.is_finite(ey) || !std.f32.is_finite(ez)
+    {
+        return -1i32
+    }
+
+    // Build the perpendicular basis before touching any output.
+    let ddx = ex - sx
+    let ddy = ey - sy
+    let ddz = ez - sz
+    let dlen = std.f32.sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
+    if !std.f32.is_finite(dlen) {
+        return -1i32
+    }
+
+    let use_dir = dlen > 1.0e-6f32
+    let dinv = if use_dir { 1.0f32 / dlen } else { 0.0f32 }
+    let dirx = ddx * dinv
+    let diry = ddy * dinv
+    // Deterministic fallback direction when start == end.
+    let dirz = if use_dir { ddz * dinv } else { 1.0f32 }
+
+    let (bux, buy, buz, bvx, bvy, bvz) = arc_fast_perp_basis(dirx, diry, dirz)
+    if !std.f32.is_finite(bux) || !std.f32.is_finite(buy) || !std.f32.is_finite(buz)
+        || !std.f32.is_finite(bvx) || !std.f32.is_finite(bvy) || !std.f32.is_finite(bvz)
+    {
+        return -1i32
+    }
+
+    // Endpoints are copied verbatim.
+    out_pts3[0u64] = sx
+    out_pts3[1u64] = sy
+    out_pts3[2u64] = sz
+    let last_idx = n_points - 1u32
+    let end_base = last_idx.to_u64() * 3u64
+    out_pts3[end_base] = ex
+    out_pts3[end_base + 1u64] = ey
+    out_pts3[end_base + 2u64] = ez
+
+    let lv: u32 = 0u32
+    let amp = jitter_amp
+    while lv < levels {
+        let stride = 1u32 << (levels - lv)
+        let half = stride >> 1u32
+        let lv_key = lv.to_u64() * 0x9E3779B97F4A7C15u64
+        let i: u32 = 0u32
+        while i < last_idx {
+            let mid = i + half
+            let la = i.to_u64() * 3u64
+            let ra = (i + stride).to_u64() * 3u64
+            let ma = mid.to_u64() * 3u64
+
+            let mx = (out_pts3[la] + out_pts3[ra]) * 0.5f32
+            let my = (out_pts3[la + 1u64] + out_pts3[ra + 1u64]) * 0.5f32
+            let mz = (out_pts3[la + 2u64] + out_pts3[ra + 2u64]) * 0.5f32
+
+            if amp != 0.0f32 {
+                let key = seed ^ lv_key ^ (mid.to_u64() * 0xD1B54A32D192ED03u64)
+                let r1 = arc_fast_hash_u64(key ^ 0x94D049BB133111EBu64)
+                let r2 = arc_fast_hash_u64(key ^ 0xBF58476D1CE4E5B9u64)
+                let du = arc_fast_signed_unit(r1) * amp
+                let dv = arc_fast_signed_unit(r2) * amp
+                mx = mx + bux * du + bvx * dv
+                my = my + buy * du + bvy * dv
+                mz = mz + buz * du + bvz * dv
+            }
+
+            out_pts3[ma] = mx
+            out_pts3[ma + 1u64] = my
+            out_pts3[ma + 2u64] = mz
+
+            i += stride
+        }
+        amp = amp * 0.5f32
+        lv += 1u32
+    }
+
+    n_points.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. Camera-facing ribbon-trail mesh builder.
+//
+// pts3 holds pt_count (2..32767) contiguous 3D points (3 f32 each), widths
+// holds pt_count half-width scale factors, and eye3 is the camera position.
+// For each point i:
+//   T = forward difference (i == 0), backward difference (i == last), or
+//       central difference (otherwise)
+//   V = eye - P
+//   S = normalize(cross(T, V)), with a deterministic fallback if collinear
+//   left  vertex = [P - S * half_w, u, 0.0]
+//   right vertex = [P + S * half_w, u, 1.0]
+// where u = i / (pt_count - 1) and half_w = widths[i] * 0.5.
+//
+// out_verts5 receives pt_count * 2 vertices (5 f32 each: px, py, pz, u, v)
+// and out_indices receives (pt_count - 1) * 6 u16 indices forming two
+// triangles per quad segment. Returns the index count, or -1 on OOB/invalid
+// input without modifying outputs.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_ribbon_trail_mesh_f32(
+    pts3: [f32],
+    widths: [f32],
+    pt_count: u32,
+    eye3: [f32],
+    mut out_verts5: [f32],
+    mut out_indices: [u16],
+) -> i32 {
+    if pt_count < 2u32 || pt_count > 32767u32 {
+        return -1i32
+    }
+    let n = pt_count.to_u64()
+    let segs = (pt_count - 1u32).to_u64()
+    if pts3.len() < n * 3u64 {
+        return -1i32
+    }
+    if widths.len() < n {
+        return -1i32
+    }
+    if eye3.len() < 3u64 {
+        return -1i32
+    }
+    if out_verts5.len() < n * 10u64 {
+        return -1i32
+    }
+    if out_indices.len() < segs * 6u64 {
+        return -1i32
+    }
+
+    // Validate every input scalar before touching outputs.
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 3u64
+        if !std.f32.is_finite(pts3[base])
+            || !std.f32.is_finite(pts3[base + 1u64])
+            || !std.f32.is_finite(pts3[base + 2u64])
+            || !std.f32.is_finite(widths[i])
+        {
+            return -1i32
+        }
+        i += 1u64
+    }
+    let eye_x = eye3[0u64]
+    let eye_y = eye3[1u64]
+    let eye_z = eye3[2u64]
+    if !std.f32.is_finite(eye_x)
+        || !std.f32.is_finite(eye_y)
+        || !std.f32.is_finite(eye_z)
+    {
+        return -1i32
+    }
+
+    let inv_denom = 1.0f32 / (pt_count - 1u32).to_f32()
+    let p: u64 = 0u64
+    while p < n {
+        let base = p * 3u64
+        let px = pts3[base]
+        let py = pts3[base + 1u64]
+        let pz = pts3[base + 2u64]
+
+        let (tx, ty, tz) = if p == 0u64 {
+            // Forward difference.
+            (pts3[3u64] - px, pts3[4u64] - py, pts3[5u64] - pz)
+        } else if p + 1u64 == n {
+            // Backward difference.
+            let prev = (p - 1u64) * 3u64
+            (px - pts3[prev], py - pts3[prev + 1u64], pz - pts3[prev + 2u64])
+        } else {
+            // Central difference.
+            let next = (p + 1u64) * 3u64
+            let prev = (p - 1u64) * 3u64
+            (
+                pts3[next] - pts3[prev],
+                pts3[next + 1u64] - pts3[prev + 1u64],
+                pts3[next + 2u64] - pts3[prev + 2u64],
+            )
+        }
+
+        let vx = eye_x - px
+        let vy = eye_y - py
+        let vz = eye_z - pz
+        let (side_x, side_y, side_z) = arc_fast_ribbon_side(tx, ty, tz, vx, vy, vz)
+
+        let half_w = widths[p] * 0.5f32
+        let u = p.to_f32() * inv_denom
+        let vb = p * 10u64
+
+        // Left vertex.
+        out_verts5[vb] = px - side_x * half_w
+        out_verts5[vb + 1u64] = py - side_y * half_w
+        out_verts5[vb + 2u64] = pz - side_z * half_w
+        out_verts5[vb + 3u64] = u
+        out_verts5[vb + 4u64] = 0.0f32
+        // Right vertex.
+        out_verts5[vb + 5u64] = px + side_x * half_w
+        out_verts5[vb + 6u64] = py + side_y * half_w
+        out_verts5[vb + 7u64] = pz + side_z * half_w
+        out_verts5[vb + 8u64] = u
+        out_verts5[vb + 9u64] = 1.0f32
+
+        p += 1u64
+    }
+
+    let seg: u64 = 0u64
+    while seg < segs {
+        let ib = seg * 6u64
+        let vl = (seg * 2u64).to_u16()
+        let vr = (seg * 2u64 + 1u64).to_u16()
+        let nl = (seg * 2u64 + 2u64).to_u16()
+        let nr = (seg * 2u64 + 3u64).to_u16()
+
+        out_indices[ib] = vl
+        out_indices[ib + 1u64] = vr
+        out_indices[ib + 2u64] = nl
+        out_indices[ib + 3u64] = vr
+        out_indices[ib + 4u64] = nr
+        out_indices[ib + 5u64] = nl
+
+        seg += 1u64
+    }
+
+    (segs * 6u64).to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. Deterministic uniform [0, 1) f32 batch generator (SplitMix64).
+//
+// state2[0] holds the 64-bit generator state and is updated after the batch.
+// Each output takes the top 24 bits of a SplitMix64 word and scales by
+// 1 / 2^24, so every value is strictly in [0.0, 1.0) and exactly representable.
+// Returns count on success, or -1 on OOB input without modifying state/output.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_prng_uniform_f32_batch(
+    mut state2: [u64],
+    count: u32,
+    mut out_f32: [f32],
+) -> i32 {
+    if state2.len() < 1u64 {
+        return -1i32
+    }
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if out_f32.len() < n {
+        return -1i32
+    }
+
+    let st = state2[0u64]
+    let i: u64 = 0u64
+    while i < n {
+        let (next_state, word) = arc_fast_splitmix64_next(st)
+        st = next_state
+        out_f32[i] = (word >> 40u64).to_f32() * (1.0f32 / 16777216.0f32)
+        i += 1u64
+    }
+    state2[0u64] = st
+
+    count.to_i32()
+}

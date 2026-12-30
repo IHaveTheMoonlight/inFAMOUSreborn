@@ -1,0 +1,699 @@
+namespace infamous_game
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// vehicle_rigid_fast.blood
+//
+// Every test title contains "vehicle_rigid" so
+//   blood test infamous_game -k vehicle_rigid
+// runs the complete suite.
+//
+// Every private helper and constant in this file is prefixed with veh_t_.
+// ============================================================================
+
+@overflow(wrap)
+priv fn veh_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+@overflow(wrap)
+priv fn veh_t_nan() -> f32 {
+    std.f32.from_bits(0x7FC00000u32)
+}
+
+@overflow(wrap)
+priv fn veh_t_inf() -> f32 {
+    std.f32.from_bits(0x7F800000u32)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn veh_t_zero_suspension(
+    hit_dist: [f32],
+    mut prev_comp: [f32],
+    wheel_count: u32,
+    rest_len: f32,
+    stiffness: f32,
+    damping: f32,
+    max_force: f32,
+    dt: f32,
+    mut out_force: [f32],
+) -> i32 {
+    native_game_wheel_suspension_batch(
+        hit_dist,
+        mut prev_comp,
+        wheel_count,
+        rest_len,
+        stiffness,
+        damping,
+        max_force,
+        dt,
+        mut out_force,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn veh_t_zero_tire(
+    long_slip: f32,
+    lat_slip: f32,
+    normal_load: f32,
+    mu_long: f32,
+    mu_lat: f32,
+    corner_stiff: f32,
+    mut out_fx_fy2: [f32],
+) -> i32 {
+    native_game_tire_friction_ellipse(
+        long_slip,
+        lat_slip,
+        normal_load,
+        mu_long,
+        mu_lat,
+        corner_stiff,
+        mut out_fx_fy2,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn veh_t_zero_rigid(
+    mut pos3: [f32],
+    mut quat4: [f32],
+    mut lin_vel3: [f32],
+    mut ang_vel3: [f32],
+    inv_mass: [f32],
+    body_count: u32,
+    gx: f32,
+    gy: f32,
+    gz: f32,
+    lin_damp: f32,
+    ang_damp: f32,
+    dt: f32,
+) -> i32 {
+    native_game_rigid_integrate_batch(
+        mut pos3,
+        mut quat4,
+        mut lin_vel3,
+        mut ang_vel3,
+        inv_mass,
+        body_count,
+        gx,
+        gy,
+        gz,
+        lin_damp,
+        ang_damp,
+        dt,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// 1. Spring-damper wheel suspension batch
+// ----------------------------------------------------------------------------
+
+test "vehicle_rigid_fast suspension airborne vs compressed damping and max_force clamp" {
+    // Wheel 0: hit_dist 0.6 >= rest_len 0.5 -> airborne (comp 0, force 0).
+    // Wheel 1: hit_dist 0.45 -> comp 0.05, no compression velocity -> 5.0.
+    // Wheel 2: hit_dist 0.4 -> comp 0.1, vel 10 -> raw 110 -> clamp 60.
+    // Wheel 3: hit_dist 0.0 -> comp 0.5, vel 50 -> raw 550 -> clamp 60.
+    let hit: [f32; 4] = [0.6f32, 0.45f32, 0.4f32, 0.0f32]
+    let prev: [f32; 4] = [0.0f32, 0.05f32, 0.0f32, 0.0f32]
+    let out: [f32; 4] = [9.0f32; 4]
+    let rc = native_game_wheel_suspension_batch(
+        hit,
+        mut prev,
+        4u32,
+        0.5f32,
+        100.0f32,
+        10.0f32,
+        60.0f32,
+        0.01f32,
+        mut out,
+    )
+    assert rc == 3i32
+    assert prev[0u64] == 0.0f32
+    assert veh_t_approx(prev[1u64], 0.05f32, 1.0e-6f32)
+    assert veh_t_approx(prev[2u64], 0.1f32, 1.0e-6f32)
+    assert veh_t_approx(prev[3u64], 0.5f32, 1.0e-6f32)
+    assert out[0u64] == 0.0f32
+    assert veh_t_approx(out[1u64], 5.0f32, 1.0e-4f32)
+    assert out[2u64] == 60.0f32
+    assert out[3u64] == 60.0f32
+
+    // Negative compression velocity (rebound) clamps negative force to zero.
+    let hit_r: [f32; 2] = [0.45f32, 0.45f32]
+    let prev_r: [f32; 2] = [0.1f32, 0.05f32]
+    let out_r: [f32; 2] = [9.0f32; 2]
+    let rc_r = native_game_wheel_suspension_batch(
+        hit_r,
+        mut prev_r,
+        2u32,
+        0.5f32,
+        100.0f32,
+        10.0f32,
+        60.0f32,
+        0.01f32,
+        mut out_r,
+    )
+    assert rc_r == 2i32
+    // Wheel 0: comp 0.05, vel -5 -> 5 - 50 = -45 -> 0.
+    // Wheel 1: comp 0.05, vel 0 -> 5.
+    assert out_r[0u64] == 0.0f32
+    assert veh_t_approx(out_r[1u64], 5.0f32, 1.0e-4f32)
+
+    // NaN hit distance is treated as airborne; negative hit distance clamps to rest_len.
+    let nan = veh_t_nan()
+    let hit_n: [f32; 2] = [nan, -1.0f32]
+    let prev_n: [f32; 2] = [0.2f32, 0.5f32]
+    let out_n: [f32; 2] = [9.0f32; 2]
+    let rc_n = native_game_wheel_suspension_batch(
+        hit_n,
+        mut prev_n,
+        2u32,
+        0.5f32,
+        100.0f32,
+        0.0f32,
+        60.0f32,
+        0.01f32,
+        mut out_n,
+    )
+    assert rc_n == 1i32
+    assert prev_n[0u64] == 0.0f32 && out_n[0u64] == 0.0f32
+    assert prev_n[1u64] == 0.5f32
+    // comp_vel = 0, stiffness * 0.5 = 50.
+    assert veh_t_approx(out_n[1u64], 50.0f32, 1.0e-4f32)
+}
+
+test "vehicle_rigid_fast suspension rejects invalid parameters and OOB without modifying outputs" {
+    let nan = veh_t_nan()
+    let inf = veh_t_inf()
+    let hit: [f32; 2] = [0.4f32, 0.3f32]
+    let prev: [f32; 2] = [0.1f32, 0.2f32]
+    let out: [f32; 2] = [7.0f32, 8.0f32]
+
+    // OOB slices (wheel_count 3 with length-2 slices).
+    assert native_game_wheel_suspension_batch(
+        hit, mut prev, 3u32, 0.5f32, 100.0f32, 10.0f32, 60.0f32, 0.01f32, mut out,
+    ) == -1i32
+    let short_hit: [f32; 1] = [0.4f32]
+    assert native_game_wheel_suspension_batch(
+        short_hit, mut prev, 2u32, 0.5f32, 100.0f32, 10.0f32, 60.0f32, 0.01f32, mut out,
+    ) == -1i32
+    let short_prev: [f32; 1] = [0.1f32]
+    assert native_game_wheel_suspension_batch(
+        hit, mut short_prev, 2u32, 0.5f32, 100.0f32, 10.0f32, 60.0f32, 0.01f32, mut out,
+    ) == -1i32
+    let short_out: [f32; 1] = [7.0f32]
+    assert native_game_wheel_suspension_batch(
+        hit, mut prev, 2u32, 0.5f32, 100.0f32, 10.0f32, 60.0f32, 0.01f32, mut short_out,
+    ) == -1i32
+    assert short_out[0u64] == 7.0f32
+
+    // Invalid parameters.
+    assert native_game_wheel_suspension_batch(
+        hit, mut prev, 2u32, 1.0e-4f32, 100.0f32, 10.0f32, 60.0f32, 0.01f32, mut out,
+    ) == -1i32
+    assert native_game_wheel_suspension_batch(
+        hit, mut prev, 2u32, 0.5f32, -1.0f32, 10.0f32, 60.0f32, 0.01f32, mut out,
+    ) == -1i32
+    assert native_game_wheel_suspension_batch(
+        hit, mut prev, 2u32, 0.5f32, 100.0f32, -1.0f32, 60.0f32, 0.01f32, mut out,
+    ) == -1i32
+    assert native_game_wheel_suspension_batch(
+        hit, mut prev, 2u32, 0.5f32, 100.0f32, 10.0f32, -1.0f32, 0.01f32, mut out,
+    ) == -1i32
+    assert native_game_wheel_suspension_batch(
+        hit, mut prev, 2u32, 0.5f32, 100.0f32, 10.0f32, 60.0f32, 1.0e-6f32, mut out,
+    ) == -1i32
+    assert native_game_wheel_suspension_batch(
+        hit, mut prev, 2u32, nan, 100.0f32, 10.0f32, 60.0f32, 0.01f32, mut out,
+    ) == -1i32
+    assert native_game_wheel_suspension_batch(
+        hit, mut prev, 2u32, 0.5f32, inf, 10.0f32, 60.0f32, 0.01f32, mut out,
+    ) == -1i32
+    assert native_game_wheel_suspension_batch(
+        hit, mut prev, 2u32, 0.5f32, 100.0f32, nan, 60.0f32, 0.01f32, mut out,
+    ) == -1i32
+    assert native_game_wheel_suspension_batch(
+        hit, mut prev, 2u32, 0.5f32, 100.0f32, 10.0f32, inf, 0.01f32, mut out,
+    ) == -1i32
+    assert native_game_wheel_suspension_batch(
+        hit, mut prev, 2u32, 0.5f32, 100.0f32, 10.0f32, 60.0f32, nan, mut out,
+    ) == -1i32
+
+    // Invalid prev_comp entry rejects before touching any output.
+    let bad_prev: [f32; 2] = [0.1f32, nan]
+    assert native_game_wheel_suspension_batch(
+        hit, mut bad_prev, 2u32, 0.5f32, 100.0f32, 10.0f32, 60.0f32, 0.01f32, mut out,
+    ) == -1i32
+    assert bad_prev[0u64] == 0.1f32
+    assert prev[0u64] == 0.1f32 && prev[1u64] == 0.2f32
+    assert out[0u64] == 7.0f32 && out[1u64] == 8.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Tire friction ellipse
+// ----------------------------------------------------------------------------
+
+test "vehicle_rigid_fast tire friction ellipse combined slip scaling and zero load" {
+    let out: [f32; 2] = [7.0f32; 2]
+
+    // Zero normal load produces zero force regardless of slip.
+    assert native_game_tire_friction_ellipse(
+        1.0f32, 1.0f32, 0.0f32, 1.2f32, 1.0f32, 5000.0f32, mut out,
+    ) == 1i32
+    assert out[0u64] == 0.0f32 && out[1u64] == 0.0f32
+
+    // Combined slip inside the ellipse: raw forces pass through unscaled.
+    assert native_game_tire_friction_ellipse(
+        0.1f32, 0.1f32, 4000.0f32, 1.2f32, 1.0f32, 10000.0f32, mut out,
+    ) == 1i32
+    assert veh_t_approx(out[0u64], 1000.0f32, 1.0e-3f32)
+    assert veh_t_approx(out[1u64], 1000.0f32, 1.0e-3f32)
+
+    // Combined slip outside the ellipse: radially scaled onto the boundary.
+    assert native_game_tire_friction_ellipse(
+        1.0f32, 1.0f32, 4000.0f32, 1.2f32, 1.0f32, 10000.0f32, mut out,
+    ) == 1i32
+    let max_fx = 1.2f32 * 4000.0f32
+    let max_fy = 1.0f32 * 4000.0f32
+    let fx = out[0u64]
+    let fy = out[1u64]
+    assert fx > 0.0f32 && fy > 0.0f32
+    assert fx <= max_fx + 1.0e-2f32
+    assert fy <= max_fy + 1.0e-2f32
+    let ex = fx / max_fx
+    let ey = fy / max_fy
+    assert veh_t_approx(ex * ex + ey * ey, 1.0f32, 1.0e-4f32)
+    // Equal slip keeps equal raw forces, so the clamped force ratio is 1.
+    assert veh_t_approx(fx, fy, 1.0e-2f32)
+
+    // Asymmetric combined slip preserves the raw force ratio (fx / fy = 2).
+    assert native_game_tire_friction_ellipse(
+        2.0f32, 1.0f32, 4000.0f32, 1.2f32, 1.0f32, 5000.0f32, mut out,
+    ) == 1i32
+    let fx2 = out[0u64]
+    let fy2 = out[1u64]
+    assert veh_t_approx(fx2 / fy2, 2.0f32, 1.0e-4f32)
+    let ex2 = fx2 / max_fx
+    let ey2 = fy2 / max_fy
+    assert veh_t_approx(ex2 * ex2 + ey2 * ey2, 1.0f32, 1.0e-4f32)
+
+    // Pure longitudinal slip saturates at mu_long * N.
+    assert native_game_tire_friction_ellipse(
+        100.0f32, 0.0f32, 4000.0f32, 1.2f32, 1.0f32, 5000.0f32, mut out,
+    ) == 1i32
+    assert veh_t_approx(out[0u64], max_fx, 1.0e-2f32)
+    assert veh_t_approx(out[1u64], 0.0f32, 1.0e-6f32)
+
+    // Pure lateral slip saturates at mu_lat * N.
+    assert native_game_tire_friction_ellipse(
+        0.0f32, 100.0f32, 4000.0f32, 1.2f32, 1.0f32, 5000.0f32, mut out,
+    ) == 1i32
+    assert veh_t_approx(out[0u64], 0.0f32, 1.0e-6f32)
+    assert veh_t_approx(out[1u64], max_fy, 1.0e-2f32)
+}
+
+test "vehicle_rigid_fast tire friction ellipse rejects invalid parameters and OOB" {
+    let nan = veh_t_nan()
+    let inf = veh_t_inf()
+    let out: [f32; 2] = [7.0f32, 8.0f32]
+    let short_out: [f32; 1] = [7.0f32]
+
+    assert native_game_tire_friction_ellipse(
+        0.1f32, 0.1f32, 4000.0f32, 1.2f32, 1.0f32, 5000.0f32, mut short_out,
+    ) == -1i32
+    assert short_out[0u64] == 7.0f32
+
+    assert native_game_tire_friction_ellipse(
+        0.1f32, 0.1f32, -1.0f32, 1.2f32, 1.0f32, 5000.0f32, mut out,
+    ) == -1i32
+    assert native_game_tire_friction_ellipse(
+        0.1f32, 0.1f32, 4000.0f32, 0.0f32, 1.0f32, 5000.0f32, mut out,
+    ) == -1i32
+    assert native_game_tire_friction_ellipse(
+        0.1f32, 0.1f32, 4000.0f32, 1.2f32, -1.0f32, 5000.0f32, mut out,
+    ) == -1i32
+    assert native_game_tire_friction_ellipse(
+        0.1f32, 0.1f32, 4000.0f32, 1.2f32, 1.0f32, -1.0f32, mut out,
+    ) == -1i32
+    assert native_game_tire_friction_ellipse(
+        nan, 0.1f32, 4000.0f32, 1.2f32, 1.0f32, 5000.0f32, mut out,
+    ) == -1i32
+    assert native_game_tire_friction_ellipse(
+        0.1f32, inf, 4000.0f32, 1.2f32, 1.0f32, 5000.0f32, mut out,
+    ) == -1i32
+    assert native_game_tire_friction_ellipse(
+        0.1f32, 0.1f32, nan, 1.2f32, 1.0f32, 5000.0f32, mut out,
+    ) == -1i32
+    assert native_game_tire_friction_ellipse(
+        0.1f32, 0.1f32, 4000.0f32, nan, 1.0f32, 5000.0f32, mut out,
+    ) == -1i32
+    assert native_game_tire_friction_ellipse(
+        0.1f32, 0.1f32, 4000.0f32, 1.2f32, inf, 5000.0f32, mut out,
+    ) == -1i32
+    assert native_game_tire_friction_ellipse(
+        0.1f32, 0.1f32, 4000.0f32, 1.2f32, 1.0f32, nan, mut out,
+    ) == -1i32
+
+    assert out[0u64] == 7.0f32 && out[1u64] == 8.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Rigid-body integration batch
+// ----------------------------------------------------------------------------
+
+test "vehicle_rigid_fast rigid gravity free-fall and static body invariance" {
+    // Body 0 dynamic, body 1 static.
+    let pos: [f32; 6] = [0.0f32, 10.0f32, 0.0f32, 5.0f32, 5.0f32, 5.0f32]
+    let quat: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32]
+    let lin: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 2.0f32, 3.0f32]
+    let ang: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 4.0f32, 5.0f32, 6.0f32]
+    let inv_mass: [f32; 2] = [1.0f32, 0.0f32]
+
+    let rc = native_game_rigid_integrate_batch(
+        mut pos,
+        mut quat,
+        mut lin,
+        mut ang,
+        inv_mass,
+        2u32,
+        0.0f32,
+        -9.8f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.1f32,
+    )
+    assert rc == 2i32
+
+    // Dynamic body: v = g * dt = (0, -0.98, 0), pos += v * dt.
+    assert veh_t_approx(lin[0u64], 0.0f32, 1.0e-6f32)
+    assert veh_t_approx(lin[1u64], -0.98f32, 1.0e-5f32)
+    assert veh_t_approx(lin[2u64], 0.0f32, 1.0e-6f32)
+    assert veh_t_approx(pos[0u64], 0.0f32, 1.0e-6f32)
+    assert veh_t_approx(pos[1u64], 10.0f32 - 0.098f32, 1.0e-5f32)
+    assert veh_t_approx(pos[2u64], 0.0f32, 1.0e-6f32)
+
+    // Static body remains completely untouched.
+    assert pos[3u64] == 5.0f32 && pos[4u64] == 5.0f32 && pos[5u64] == 5.0f32
+    assert quat[4u64] == 0.5f32 && quat[5u64] == 0.5f32
+    assert quat[6u64] == 0.5f32 && quat[7u64] == 0.5f32
+    assert lin[3u64] == 1.0f32 && lin[4u64] == 2.0f32 && lin[5u64] == 3.0f32
+    assert ang[3u64] == 4.0f32 && ang[4u64] == 5.0f32 && ang[5u64] == 6.0f32
+
+    // Linear damping factor applies to (v + g * dt).
+    let pos_d: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let quat_d: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let lin_d: [f32; 3] = [10.0f32, 0.0f32, 0.0f32]
+    let ang_d: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let inv_d: [f32; 1] = [1.0f32]
+    assert native_game_rigid_integrate_batch(
+        mut pos_d,
+        mut quat_d,
+        mut lin_d,
+        mut ang_d,
+        inv_d,
+        1u32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.5f32,
+        0.5f32,
+        0.1f32,
+    ) == 1i32
+    // factor = 1 - 0.5 * 0.1 = 0.95 -> vx = 9.5, pos x = 0.95.
+    assert veh_t_approx(lin_d[0u64], 9.5f32, 1.0e-5f32)
+    assert veh_t_approx(pos_d[0u64], 0.95f32, 1.0e-5f32)
+
+    // Large dt clamps the damping factor to 0.
+    let pos_c: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let quat_c: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let lin_c: [f32; 3] = [10.0f32, 20.0f32, 30.0f32]
+    let ang_c: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let inv_c: [f32; 1] = [1.0f32]
+    assert native_game_rigid_integrate_batch(
+        mut pos_c,
+        mut quat_c,
+        mut lin_c,
+        mut ang_c,
+        inv_c,
+        1u32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        1.0f32,
+        2.0f32,
+    ) == 1i32
+    assert lin_c[0u64] == 0.0f32 && lin_c[1u64] == 0.0f32 && lin_c[2u64] == 0.0f32
+    assert ang_c[0u64] == 0.0f32 && ang_c[1u64] == 0.0f32 && ang_c[2u64] == 0.0f32
+    assert pos_c[0u64] == 1.0f32 && pos_c[1u64] == 2.0f32 && pos_c[2u64] == 3.0f32
+    assert quat_c[3u64] == 1.0f32
+}
+
+test "vehicle_rigid_fast rigid pure Z angular velocity rotates unit quaternion" {
+    let pos: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let quat: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let lin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let ang: [f32; 3] = [0.0f32, 0.0f32, 2.0f32]
+    let inv_mass: [f32; 1] = [1.0f32]
+
+    let dt = 0.01f32
+    let steps: u64 = 0u64
+    while steps < 100u64 {
+        assert native_game_rigid_integrate_batch(
+            mut pos,
+            mut quat,
+            mut lin,
+            mut ang,
+            inv_mass,
+            1u32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            dt,
+        ) == 1i32
+        let len = std.f32.sqrt(
+            quat[0u64] * quat[0u64]
+                + quat[1u64] * quat[1u64]
+                + quat[2u64] * quat[2u64]
+                + quat[3u64] * quat[3u64],
+        )
+        assert veh_t_approx(len, 1.0f32, 1.0e-5f32)
+        steps += 1u64
+    }
+
+    // After 1.0 s at omega = 2.0 rad/s about +Z, angle = 2.0 rad.
+    assert veh_t_approx(quat[0u64], 0.0f32, 1.0e-5f32)
+    assert veh_t_approx(quat[1u64], 0.0f32, 1.0e-5f32)
+    assert veh_t_approx(quat[2u64], std.f32.sin(1.0f32), 1.0e-3f32)
+    assert veh_t_approx(quat[3u64], std.f32.cos(1.0f32), 1.0e-3f32)
+    assert veh_t_approx(ang[2u64], 2.0f32, 1.0e-6f32)
+    // No gravity, no angular damping: angular velocity is unchanged.
+    assert ang[0u64] == 0.0f32 && ang[1u64] == 0.0f32
+
+    // Degenerate quaternion falls back to identity.
+    let pos_f: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let quat_f: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let lin_f: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let ang_f: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let inv_f: [f32; 1] = [1.0f32]
+    assert native_game_rigid_integrate_batch(
+        mut pos_f,
+        mut quat_f,
+        mut lin_f,
+        mut ang_f,
+        inv_f,
+        1u32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.1f32,
+    ) == 1i32
+    assert quat_f[0u64] == 0.0f32 && quat_f[1u64] == 0.0f32
+    assert quat_f[2u64] == 0.0f32 && quat_f[3u64] == 1.0f32
+}
+
+test "vehicle_rigid_fast rigid rejects invalid parameters OOB and NaN without modifying outputs" {
+    let nan = veh_t_nan()
+    let inf = veh_t_inf()
+    let pos: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let quat: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let lin: [f32; 3] = [4.0f32, 5.0f32, 6.0f32]
+    let ang: [f32; 3] = [0.1f32, 0.2f32, 0.3f32]
+    let inv_mass: [f32; 1] = [1.0f32]
+
+    // OOB slices.
+    let short3: [f32; 2] = [1.0f32, 2.0f32]
+    let short4: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let short1: [f32; 0] = []
+    assert native_game_rigid_integrate_batch(
+        mut short3, mut quat, mut lin, mut ang, inv_mass,
+        1u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.1f32,
+    ) == -1i32
+    assert native_game_rigid_integrate_batch(
+        mut pos, mut short4, mut lin, mut ang, inv_mass,
+        1u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.1f32,
+    ) == -1i32
+    assert native_game_rigid_integrate_batch(
+        mut pos, mut quat, mut short3, mut ang, inv_mass,
+        1u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.1f32,
+    ) == -1i32
+    assert native_game_rigid_integrate_batch(
+        mut pos, mut quat, mut lin, mut short3, inv_mass,
+        1u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.1f32,
+    ) == -1i32
+    assert native_game_rigid_integrate_batch(
+        mut pos, mut quat, mut lin, mut ang, short1,
+        1u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.1f32,
+    ) == -1i32
+
+    // Invalid dt / damping / non-finite gravity.
+    assert native_game_rigid_integrate_batch(
+        mut pos, mut quat, mut lin, mut ang, inv_mass,
+        1u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -0.1f32,
+    ) == -1i32
+    assert native_game_rigid_integrate_batch(
+        mut pos, mut quat, mut lin, mut ang, inv_mass,
+        1u32, 0.0f32, 0.0f32, 0.0f32, -0.1f32, 0.0f32, 0.1f32,
+    ) == -1i32
+    assert native_game_rigid_integrate_batch(
+        mut pos, mut quat, mut lin, mut ang, inv_mass,
+        1u32, 0.0f32, 0.0f32, 0.0f32, 1.1f32, 0.0f32, 0.1f32,
+    ) == -1i32
+    assert native_game_rigid_integrate_batch(
+        mut pos, mut quat, mut lin, mut ang, inv_mass,
+        1u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -0.1f32, 0.1f32,
+    ) == -1i32
+    assert native_game_rigid_integrate_batch(
+        mut pos, mut quat, mut lin, mut ang, inv_mass,
+        1u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.1f32, 0.1f32,
+    ) == -1i32
+    assert native_game_rigid_integrate_batch(
+        mut pos, mut quat, mut lin, mut ang, inv_mass,
+        1u32, nan, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.1f32,
+    ) == -1i32
+    assert native_game_rigid_integrate_batch(
+        mut pos, mut quat, mut lin, mut ang, inv_mass,
+        1u32, 0.0f32, inf, 0.0f32, 0.0f32, 0.0f32, 0.1f32,
+    ) == -1i32
+    assert native_game_rigid_integrate_batch(
+        mut pos, mut quat, mut lin, mut ang, inv_mass,
+        1u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, nan,
+    ) == -1i32
+
+    // NaN state on a later body rejects before any body is modified.
+    let pos2: [f32; 6] = [1.0f32, 2.0f32, 3.0f32, nan, 0.0f32, 0.0f32]
+    let quat2: [f32; 8] = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let lin2: [f32; 6] = [4.0f32, 5.0f32, 6.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let ang2: [f32; 6] = [0.0f32; 6]
+    let inv2: [f32; 2] = [1.0f32, 1.0f32]
+    assert native_game_rigid_integrate_batch(
+        mut pos2, mut quat2, mut lin2, mut ang2, inv2,
+        2u32, 0.0f32, -9.8f32, 0.0f32, 0.0f32, 0.0f32, 0.1f32,
+    ) == -1i32
+    assert pos2[0u64] == 1.0f32 && pos2[1u64] == 2.0f32 && pos2[2u64] == 3.0f32
+    assert lin2[0u64] == 4.0f32 && lin2[1u64] == 5.0f32 && lin2[2u64] == 6.0f32
+    assert quat2[3u64] == 1.0f32
+
+    // NaN inverse mass rejects without touching any output.
+    let bad_inv: [f32; 1] = [nan]
+    assert native_game_rigid_integrate_batch(
+        mut pos, mut quat, mut lin, mut ang, bad_inv,
+        1u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.1f32,
+    ) == -1i32
+
+    // All rejection paths left the original outputs untouched.
+    assert pos[0u64] == 1.0f32 && pos[1u64] == 2.0f32 && pos[2u64] == 3.0f32
+    assert quat[0u64] == 0.0f32 && quat[1u64] == 0.0f32
+    assert quat[2u64] == 0.0f32 && quat[3u64] == 1.0f32
+    assert lin[0u64] == 4.0f32 && lin[1u64] == 5.0f32 && lin[2u64] == 6.0f32
+    assert ang[0u64] == 0.1f32 && ang[1u64] == 0.2f32 && ang[2u64] == 0.3f32
+}
+
+// ----------------------------------------------------------------------------
+// 4. Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "vehicle_rigid_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // Suspension.
+    let hit: [f32; 2] = [0.45f32, 0.7f32]
+    let prev: [f32; 2] = [0.05f32, 0.0f32]
+    let out: [f32; 2] = [0.0f32; 2]
+    assert veh_t_zero_suspension(
+        hit, mut prev, 2u32, 0.5f32, 100.0f32, 10.0f32, 60.0f32, 0.01f32, mut out,
+    ) == 1i32
+    assert veh_t_approx(out[0u64], 5.0f32, 1.0e-4f32)
+    assert out[1u64] == 0.0f32
+
+    // Tire friction ellipse.
+    let tire: [f32; 2] = [0.0f32; 2]
+    assert veh_t_zero_tire(
+        1.0f32, 1.0f32, 4000.0f32, 1.2f32, 1.0f32, 10000.0f32, mut tire,
+    ) == 1i32
+    assert std.f32.is_finite(tire[0u64]) && std.f32.is_finite(tire[1u64])
+
+    // Rigid body integration.
+    let pos: [f32; 3] = [0.0f32, 10.0f32, 0.0f32]
+    let quat: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let lin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let ang: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let inv_mass: [f32; 1] = [1.0f32]
+    assert veh_t_zero_rigid(
+        mut pos,
+        mut quat,
+        mut lin,
+        mut ang,
+        inv_mass,
+        1u32,
+        0.0f32,
+        -9.8f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.1f32,
+    ) == 1i32
+    assert veh_t_approx(pos[1u64], 10.0f32 - 0.098f32, 1.0e-5f32)
+    assert std.f32.is_finite(quat[2u64]) && std.f32.is_finite(quat[3u64])
+
+    // Rejection paths also stay allocation-free.
+    let bad_out: [f32; 2] = [0.0f32; 2]
+    assert veh_t_zero_suspension(
+        hit, mut prev, 2u32, 0.5f32, 100.0f32, 10.0f32, 60.0f32, 0.0f32, mut bad_out,
+    ) == -1i32
+    let short_tire: [f32; 1] = [0.0f32]
+    assert veh_t_zero_tire(
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, mut short_tire,
+    ) == -1i32
+    let bad_pos: [f32; 3] = [0.0f32; 3]
+    assert veh_t_zero_rigid(
+        mut bad_pos,
+        mut quat,
+        mut lin,
+        mut ang,
+        inv_mass,
+        1u32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        1.5f32,
+        0.0f32,
+        0.1f32,
+    ) == -1i32
+}

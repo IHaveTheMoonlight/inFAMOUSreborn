@@ -1,0 +1,701 @@
+namespace ps3_hle_font
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for glyph_raster_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn font_fast_t_decode_all_fffd(src: [u8], expected: u32) -> bool {
+    let out: [u32; 32] = [0u32; 32]
+    let rc = native_font_utf8_to_utf32_batch(src, src.len().to_u32(), mut out, 32u32)
+    if rc != expected.to_i32() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < expected.to_u64() {
+        if out[i] != 0xFFFDu32 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn font_fast_t_fill_argb(mut dst: [u8], a: u8, r: u8, g: u8, b: u8) {
+    let i: u64 = 0u64
+    while i + 4u64 <= dst.len() {
+        dst[i] = a
+        dst[i + 1u64] = r
+        dst[i + 2u64] = g
+        dst[i + 3u64] = b
+        i += 4u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn font_fast_t_pixel_is(dst: [u8], pixel: u64, a: u8, r: u8, g: u8, b: u8) -> bool {
+    let o = pixel * 4u64
+    dst[o] == a && dst[o + 1u64] == r && dst[o + 2u64] == g && dst[o + 3u64] == b
+}
+
+@inline
+@overflow(wrap)
+priv fn font_fast_t_check_copy_rows(
+    gw: u32,
+    gh: u32,
+    sp_pad: u32,
+    dp_pad: u32,
+) -> bool {
+    let src: [u8; 512] = [0u8; 512]
+    let dst: [u8; 512] = [0xEEu8; 512]
+    let i: u64 = 0u64
+    while i < 512u64 {
+        src[i] = ((i.to_u32() * 37u32 + 11u32) & 0xFFu32).to_u8()
+        i += 1u64
+    }
+    let sp = gw + sp_pad
+    let dp = gw + dp_pad
+    let rc = native_font_blit_a8_copy_rows(src, gw, gh, sp, mut dst, dp)
+    if rc != (gw * gh).to_i32() {
+        return false
+    }
+    let y: u64 = 0u64
+    while y < gh.to_u64() {
+        let srow = y * sp.to_u64()
+        let drow = y * dp.to_u64()
+        let x: u64 = 0u64
+        while x < gw.to_u64() {
+            if dst[drow + x] != src[srow + x] {
+                return false
+            }
+            x += 1u64
+        }
+        while x < dp.to_u64() {
+            if dst[drow + x] != 0xEEu8 {
+                return false
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let tail = gh.to_u64() * dp.to_u64()
+    i = tail
+    while i < 512u64 {
+        if dst[i] != 0xEEu8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// 1. UTF-8 -> UTF-32 decoder
+// ----------------------------------------------------------------------------
+
+test "glyph_raster utf8_to_utf32 ASCII and 1/2/3/4-byte sequences" {
+    // Pure ASCII fast path across a longer run.
+    let ascii: [u8] = "The quick brown fox jumps over 13 lazy dogs!"
+    let ascii_out: [u32; 64] = [0xDEADu32; 64]
+    let arc = native_font_utf8_to_utf32_batch(
+        ascii,
+        ascii.len().to_u32(),
+        mut ascii_out,
+        64u32,
+    )
+    assert arc == ascii.len().to_i32()
+    let ai: u64 = 0u64
+    while ai < ascii.len() {
+        assert ascii_out[ai] == ascii[ai].to_u32()
+        ai += 1u64
+    }
+    while ai < 64u64 {
+        assert ascii_out[ai] == 0xDEADu32
+        ai += 1u64
+    }
+
+    // 1-, 2-, 3- and 4-byte boundaries plus minimum/maximum code points.
+    let mixed: [u8; 35] = [
+        0x41u8,
+        0xC3u8, 0xA9u8,
+        0xE2u8, 0x82u8, 0xACu8,
+        0xF0u8, 0x9Fu8, 0x98u8, 0x80u8,
+        0x7Fu8,
+        0xC2u8, 0x80u8,
+        0xDFu8, 0xBFu8,
+        0xE0u8, 0xA0u8, 0x80u8,
+        0xEDu8, 0x9Fu8, 0xBFu8,
+        0xEEu8, 0x80u8, 0x80u8,
+        0xEFu8, 0xBFu8, 0xBFu8,
+        0xF0u8, 0x90u8, 0x80u8, 0x80u8,
+        0xF4u8, 0x8Fu8, 0xBFu8, 0xBFu8,
+    ]
+    let out: [u32; 20] = [0xDEADu32; 20]
+    assert native_font_utf8_to_utf32_batch(mixed, 35u32, mut out, 20u32) == 13i32
+    assert out[0] == 0x41u32
+    assert out[1] == 0xE9u32
+    assert out[2] == 0x20ACu32
+    assert out[3] == 0x1F600u32
+    assert out[4] == 0x7Fu32
+    assert out[5] == 0x80u32
+    assert out[6] == 0x7FFu32
+    assert out[7] == 0x800u32
+    assert out[8] == 0xD7FFu32
+    assert out[9] == 0xE000u32
+    assert out[10] == 0xFFFFu32
+    assert out[11] == 0x10000u32
+    assert out[12] == 0x10FFFFu32
+    let k: u64 = 13u64
+    while k < 20u64 {
+        assert out[k] == 0xDEADu32
+        k += 1u64
+    }
+
+    // Prefix decode: src_len stops before the end of the slice.
+    let pre: [u32; 8] = [0xCAFEu32; 8]
+    assert native_font_utf8_to_utf32_batch(mixed, 6u32, mut pre, 8u32) == 3i32
+    assert pre[0] == 0x41u32 && pre[1] == 0xE9u32 && pre[2] == 0x20ACu32
+    assert pre[3] == 0xCAFEu32
+}
+
+test "glyph_raster utf8_to_utf32 invalid sequences emit U+FFFD" {
+    // Stray continuation bytes.
+    let stray: [u8; 2] = [0x80u8, 0xBFu8]
+    assert font_fast_t_decode_all_fffd(stray, 2u32)
+
+    // Overlong 2-byte leads (0xC0/0xC1) and their continuation bytes.
+    let over2: [u8; 4] = [0xC0u8, 0x80u8, 0xC1u8, 0xBFu8]
+    assert font_fast_t_decode_all_fffd(over2, 4u32)
+
+    // Overlong 3-byte forms: U+0000 and U+07FF encoded in 3 bytes.
+    let over3a: [u8; 3] = [0xE0u8, 0x80u8, 0x80u8]
+    assert font_fast_t_decode_all_fffd(over3a, 3u32)
+    let over3b: [u8; 3] = [0xE0u8, 0x9Fu8, 0xBFu8]
+    assert font_fast_t_decode_all_fffd(over3b, 3u32)
+
+    // UTF-16 surrogates U+D800 and U+DFFF.
+    let sur1: [u8; 3] = [0xEDu8, 0xA0u8, 0x80u8]
+    assert font_fast_t_decode_all_fffd(sur1, 3u32)
+    let sur2: [u8; 3] = [0xEDu8, 0xBFu8, 0xBFu8]
+    assert font_fast_t_decode_all_fffd(sur2, 3u32)
+
+    // Overlong 4-byte forms: U+0000 and U+FFFF.
+    let over4a: [u8; 4] = [0xF0u8, 0x80u8, 0x80u8, 0x80u8]
+    assert font_fast_t_decode_all_fffd(over4a, 4u32)
+    let over4b: [u8; 4] = [0xF0u8, 0x8Fu8, 0xBFu8, 0xBFu8]
+    assert font_fast_t_decode_all_fffd(over4b, 4u32)
+
+    // Above U+10FFFF and invalid lead bytes.
+    let high: [u8; 4] = [0xF4u8, 0x90u8, 0x80u8, 0x80u8]
+    assert font_fast_t_decode_all_fffd(high, 4u32)
+    let lead5: [u8; 4] = [0xF5u8, 0x80u8, 0x80u8, 0x80u8]
+    assert font_fast_t_decode_all_fffd(lead5, 4u32)
+    let lead_ff: [u8; 2] = [0xFEu8, 0xFFu8]
+    assert font_fast_t_decode_all_fffd(lead_ff, 2u32)
+
+    // Truncated multi-byte sequences at end of input.
+    let trunc2: [u8; 1] = [0xC3u8]
+    assert font_fast_t_decode_all_fffd(trunc2, 1u32)
+    let trunc3: [u8; 2] = [0xE2u8, 0x82u8]
+    assert font_fast_t_decode_all_fffd(trunc3, 2u32)
+    let trunc4: [u8; 3] = [0xF0u8, 0x9Fu8, 0x98u8]
+    assert font_fast_t_decode_all_fffd(trunc4, 3u32)
+
+    // Bad continuation byte: invalid sequence consumes one byte, so the
+    // trailing ASCII byte is still decoded.
+    let bad2: [u8; 2] = [0xC3u8, 0x41u8]
+    let out: [u32; 8] = [0u32; 8]
+    assert native_font_utf8_to_utf32_batch(bad2, 2u32, mut out, 8u32) == 2i32
+    assert out[0] == 0xFFFDu32 && out[1] == 0x41u32
+
+    let bad3: [u8; 3] = [0xE2u8, 0x82u8, 0x41u8]
+    assert native_font_utf8_to_utf32_batch(bad3, 3u32, mut out, 8u32) == 3i32
+    assert out[0] == 0xFFFDu32 && out[1] == 0xFFFDu32 && out[2] == 0x41u32
+
+    let bad4: [u8; 4] = [0xF0u8, 0x9Fu8, 0x98u8, 0x41u8]
+    assert native_font_utf8_to_utf32_batch(bad4, 4u32, mut out, 8u32) == 4i32
+    assert out[0] == 0xFFFDu32 && out[1] == 0xFFFDu32
+    assert out[2] == 0xFFFDu32 && out[3] == 0x41u32
+
+    // Valid and invalid sequences interleaved.
+    let mixed: [u8; 8] = [0x41u8, 0xFFu8, 0xC3u8, 0xA9u8, 0x80u8, 0xE2u8, 0x82u8, 0xACu8]
+    let out2: [u32; 8] = [0u32; 8]
+    assert native_font_utf8_to_utf32_batch(mixed, 8u32, mut out2, 8u32) == 5i32
+    assert out2[0] == 0x41u32
+    assert out2[1] == 0xFFFDu32
+    assert out2[2] == 0xE9u32
+    assert out2[3] == 0xFFFDu32
+    assert out2[4] == 0x20ACu32
+}
+
+test "glyph_raster utf8_to_utf32 OOB safety and truncation" {
+    let src: [u8; 4] = [0x41u8, 0xC3u8, 0xA9u8, 0x42u8]
+    let out: [u32; 4] = [0x1234u32; 4]
+    assert native_font_utf8_to_utf32_batch(src, 5u32, mut out, 4u32) == -1i32
+    assert out[0] == 0x1234u32
+    assert native_font_utf8_to_utf32_batch(src, 4u32, mut out, 5u32) == -1i32
+    assert out[0] == 0x1234u32
+    assert native_font_utf8_to_utf32_batch(src, 0x80000000u32, mut out, 4u32) == -1i32
+    assert out[0] == 0x1234u32
+
+    // Exact-fit bounds succeed.
+    assert native_font_utf8_to_utf32_batch(src, 4u32, mut out, 4u32) == 3i32
+    assert out[0] == 0x41u32 && out[1] == 0xE9u32 && out[2] == 0x42u32
+    assert out[3] == 0x1234u32
+
+    // Output capacity truncates cleanly at max_cp.
+    let out2: [u32; 4] = [0xCAFEu32; 4]
+    assert native_font_utf8_to_utf32_batch(src, 4u32, mut out2, 2u32) == 2i32
+    assert out2[0] == 0x41u32 && out2[1] == 0xE9u32 && out2[2] == 0xCAFEu32
+
+    // max_cp 0 writes nothing; empty slices are valid.
+    let out3: [u32; 2] = [0xBEEFu32; 2]
+    assert native_font_utf8_to_utf32_batch(src, 4u32, mut out3, 0u32) == 0i32
+    assert out3[0] == 0xBEEFu32 && out3[1] == 0xBEEFu32
+    let empty_src: [u8; 0] = []
+    let empty_out: [u32; 0] = []
+    assert native_font_utf8_to_utf32_batch(empty_src, 0u32, mut empty_out, 0u32) == 0i32
+}
+
+// ----------------------------------------------------------------------------
+// 2. A8 -> A8R8G8B8 big-endian blit
+// ----------------------------------------------------------------------------
+
+test "glyph_raster blit_a8_to_argb8_be opaque and partial alpha" {
+    // 3x2 glyph with 4-byte pitch (one padding byte per row).
+    let glyph: [u8; 8] = [
+        0u8, 128u8, 255u8, 0xAAu8,
+        64u8, 255u8, 0u8, 0xBBu8,
+    ]
+    let dst: [u8; 48] = [0u8; 48]
+    font_fast_t_fill_argb(mut dst, 0xFFu8, 0x0Au8, 0x14u8, 0x1Eu8)
+
+    let rc = native_font_blit_a8_to_argb8_be(
+        glyph, 3u32, 2u32, 4u32,
+        mut dst, 4u32, 3u32, 16u32,
+        1i32, 1i32, 0x112233u32,
+    )
+    assert rc == 4i32
+
+    // Zero-alpha pixels stay at the background color.
+    assert font_fast_t_pixel_is(dst, 5u64, 0xFFu8, 0x0Au8, 0x14u8, 0x1Eu8)
+    assert font_fast_t_pixel_is(dst, 11u64, 0xFFu8, 0x0Au8, 0x14u8, 0x1Eu8)
+    // Opaque 255 pixels take the direct store path.
+    assert font_fast_t_pixel_is(dst, 7u64, 0xFFu8, 0x11u8, 0x22u8, 0x33u8)
+    assert font_fast_t_pixel_is(dst, 10u64, 0xFFu8, 0x11u8, 0x22u8, 0x33u8)
+    // Partial alpha 128 over A=255 background.
+    assert font_fast_t_pixel_is(dst, 6u64, 0xFFu8, 0x0Eu8, 0x1Bu8, 0x29u8)
+    // Partial alpha 64 over A=255 background.
+    assert font_fast_t_pixel_is(dst, 9u64, 0xFFu8, 0x0Cu8, 0x18u8, 0x23u8)
+    // Pixels outside the glyph rectangle are untouched.
+    assert font_fast_t_pixel_is(dst, 0u64, 0xFFu8, 0x0Au8, 0x14u8, 0x1Eu8)
+    assert font_fast_t_pixel_is(dst, 4u64, 0xFFu8, 0x0Au8, 0x14u8, 0x1Eu8)
+    assert font_fast_t_pixel_is(dst, 8u64, 0xFFu8, 0x0Au8, 0x14u8, 0x1Eu8)
+
+    // Partial alpha over a transparent destination blends alpha as well.
+    let glyph1: [u8; 1] = [128u8]
+    let dst1: [u8; 4] = [0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    assert native_font_blit_a8_to_argb8_be(
+        glyph1, 1u32, 1u32, 1u32,
+        mut dst1, 1u32, 1u32, 4u32,
+        0i32, 0i32, 0xFFFFFFu32,
+    ) == 1i32
+    assert font_fast_t_pixel_is(dst1, 0u64, 0x80u8, 0x80u8, 0x80u8, 0x80u8)
+
+    // Alpha 1 nudges the destination by one rounded step.
+    let glyph_a1: [u8; 1] = [1u8]
+    let dst_a1: [u8; 4] = [0xFFu8, 0x64u8, 0x64u8, 0x64u8]
+    assert native_font_blit_a8_to_argb8_be(
+        glyph_a1, 1u32, 1u32, 1u32,
+        mut dst_a1, 1u32, 1u32, 4u32,
+        0i32, 0i32, 0xFFFFFFu32,
+    ) == 1i32
+    assert font_fast_t_pixel_is(dst_a1, 0u64, 0xFFu8, 0x65u8, 0x65u8, 0x65u8)
+}
+
+test "glyph_raster blit_a8_to_argb8_be clipping and pitch padding" {
+    // Full-coverage 4x4 glyph clipped to the top-left at (-1, -1).
+    let full: [u8; 16] = [255u8; 16]
+    let dst: [u8; 36] = [0u8; 36]
+    font_fast_t_fill_argb(mut dst, 0x00u8, 0x00u8, 0x00u8, 0x00u8)
+    let rc = native_font_blit_a8_to_argb8_be(
+        full, 4u32, 4u32, 4u32,
+        mut dst, 3u32, 3u32, 12u32,
+        -1i32, -1i32, 0x010203u32,
+    )
+    assert rc == 9i32
+    let p: u64 = 0u64
+    while p < 9u64 {
+        assert font_fast_t_pixel_is(dst, p, 0xFFu8, 0x01u8, 0x02u8, 0x03u8)
+        p += 1u64
+    }
+
+    // Right/bottom clipping at (2, 2) leaves only the single corner pixel.
+    let dst2: [u8; 36] = [0u8; 36]
+    font_fast_t_fill_argb(mut dst2, 0xFFu8, 0x44u8, 0x55u8, 0x66u8)
+    assert native_font_blit_a8_to_argb8_be(
+        full, 4u32, 4u32, 4u32,
+        mut dst2, 3u32, 3u32, 12u32,
+        2i32, 2i32, 0xAABBCCu32,
+    ) == 1i32
+    assert font_fast_t_pixel_is(dst2, 8u64, 0xFFu8, 0xAAu8, 0xBBu8, 0xCCu8)
+    assert font_fast_t_pixel_is(dst2, 7u64, 0xFFu8, 0x44u8, 0x55u8, 0x66u8)
+
+    // Negative offsets shift the source window correctly.
+    let one: [u8; 16] = [
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 255u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+    ]
+    let dst3: [u8; 36] = [0u8; 36]
+    font_fast_t_fill_argb(mut dst3, 0xFFu8, 0x10u8, 0x20u8, 0x30u8)
+    assert native_font_blit_a8_to_argb8_be(
+        one, 4u32, 4u32, 4u32,
+        mut dst3, 3u32, 3u32, 12u32,
+        -1i32, -1i32, 0x112233u32,
+    ) == 1i32
+    // Source (2,1) maps to destination (1,0).
+    assert font_fast_t_pixel_is(dst3, 1u64, 0xFFu8, 0x11u8, 0x22u8, 0x33u8)
+
+    // Completely off-screen glyphs return 0 and leave the surface untouched.
+    let dst4: [u8; 36] = [0u8; 36]
+    font_fast_t_fill_argb(mut dst4, 0xFFu8, 0x77u8, 0x88u8, 0x99u8)
+    assert native_font_blit_a8_to_argb8_be(
+        full, 4u32, 4u32, 4u32,
+        mut dst4, 3u32, 3u32, 12u32,
+        -4i32, 0i32, 0xFFFFFFu32,
+    ) == 0i32
+    assert native_font_blit_a8_to_argb8_be(
+        full, 4u32, 4u32, 4u32,
+        mut dst4, 3u32, 3u32, 12u32,
+        3i32, 0i32, 0xFFFFFFu32,
+    ) == 0i32
+    assert native_font_blit_a8_to_argb8_be(
+        full, 4u32, 4u32, 4u32,
+        mut dst4, 3u32, 3u32, 12u32,
+        0i32, -4i32, 0xFFFFFFu32,
+    ) == 0i32
+    assert native_font_blit_a8_to_argb8_be(
+        full, 4u32, 4u32, 4u32,
+        mut dst4, 3u32, 3u32, 12u32,
+        0i32, 3i32, 0xFFFFFFu32,
+    ) == 0i32
+    assert font_fast_t_pixel_is(dst4, 0u64, 0xFFu8, 0x77u8, 0x88u8, 0x99u8)
+
+    // Surface row padding is not modified.
+    let glyph_pad: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+    let dst_pad: [u8; 32] = [0xCCu8; 32]
+    font_fast_t_fill_argb(mut dst_pad, 0xFFu8, 0x00u8, 0x00u8, 0x00u8)
+    // Restore explicit padding sentinels at bytes 12..16 and 28..32.
+    let pi: u64 = 12u64
+    while pi < 16u64 {
+        dst_pad[pi] = 0xCCu8
+        dst_pad[pi + 16u64] = 0xCCu8
+        pi += 1u64
+    }
+    assert native_font_blit_a8_to_argb8_be(
+        glyph_pad, 2u32, 2u32, 2u32,
+        mut dst_pad, 3u32, 2u32, 16u32,
+        1i32, 0i32, 0x010203u32,
+    ) == 4i32
+    assert dst_pad[12u64] == 0xCCu8 && dst_pad[15u64] == 0xCCu8
+    assert dst_pad[28u64] == 0xCCu8 && dst_pad[31u64] == 0xCCu8
+}
+
+test "glyph_raster blit_a8_to_argb8_be OOB and invalid pitch safety" {
+    let glyph: [u8; 8] = [255u8; 8]
+    let dst: [u8; 32] = [0u8; 32]
+    font_fast_t_fill_argb(mut dst, 0x5Au8, 0x5Au8, 0x5Au8, 0x5Au8)
+
+    // Source pitch smaller than glyph width.
+    assert native_font_blit_a8_to_argb8_be(
+        glyph, 4u32, 1u32, 3u32,
+        mut dst, 2u32, 2u32, 8u32,
+        0i32, 0i32, 0xFFFFFFu32,
+    ) == -1i32
+    // Source slice too small for the last row.
+    let small_glyph: [u8; 7] = [255u8; 7]
+    assert native_font_blit_a8_to_argb8_be(
+        small_glyph, 4u32, 2u32, 4u32,
+        mut dst, 2u32, 2u32, 8u32,
+        0i32, 0i32, 0xFFFFFFu32,
+    ) == -1i32
+    // Destination pitch smaller than width * 4.
+    assert native_font_blit_a8_to_argb8_be(
+        glyph, 4u32, 1u32, 4u32,
+        mut dst, 2u32, 2u32, 7u32,
+        0i32, 0i32, 0xFFFFFFu32,
+    ) == -1i32
+    // Destination slice too small for the last row.
+    let dst_small: [u8; 15] = [0u8; 15]
+    assert native_font_blit_a8_to_argb8_be(
+        glyph, 4u32, 1u32, 4u32,
+        mut dst_small, 2u32, 2u32, 8u32,
+        0i32, 0i32, 0xFFFFFFu32,
+    ) == -1i32
+    // Huge dimensions are rejected without overflowing.
+    assert native_font_blit_a8_to_argb8_be(
+        glyph, 0xFFFFFFFFu32, 1u32, 0xFFFFFFFFu32,
+        mut dst, 2u32, 2u32, 8u32,
+        0i32, 0i32, 0xFFFFFFu32,
+    ) == -1i32
+    assert native_font_blit_a8_to_argb8_be(
+        glyph, 4u32, 1u32, 4u32,
+        mut dst, 0xFFFFFFFFu32, 1u32, 0xFFFFFFFFu32,
+        0i32, 0i32, 0xFFFFFFu32,
+    ) == -1i32
+
+    // Zero-sized inputs return 0 and write nothing.
+    assert native_font_blit_a8_to_argb8_be(
+        glyph, 0u32, 1u32, 4u32,
+        mut dst, 2u32, 2u32, 8u32,
+        0i32, 0i32, 0xFFFFFFu32,
+    ) == 0i32
+    assert native_font_blit_a8_to_argb8_be(
+        glyph, 4u32, 0u32, 4u32,
+        mut dst, 2u32, 2u32, 8u32,
+        0i32, 0i32, 0xFFFFFFu32,
+    ) == 0i32
+    assert native_font_blit_a8_to_argb8_be(
+        glyph, 4u32, 1u32, 4u32,
+        mut dst, 0u32, 2u32, 8u32,
+        0i32, 0i32, 0xFFFFFFu32,
+    ) == 0i32
+    assert native_font_blit_a8_to_argb8_be(
+        glyph, 4u32, 1u32, 4u32,
+        mut dst, 2u32, 0u32, 8u32,
+        0i32, 0i32, 0xFFFFFFu32,
+    ) == 0i32
+    assert font_fast_t_pixel_is(dst, 0u64, 0x5Au8, 0x5Au8, 0x5Au8, 0x5Au8)
+    assert font_fast_t_pixel_is(dst, 7u64, 0x5Au8, 0x5Au8, 0x5Au8, 0x5Au8)
+
+    // Exact-fit source and destination succeed.
+    let dst_exact: [u8; 8] = [0u8; 8]
+    assert native_font_blit_a8_to_argb8_be(
+        glyph, 4u32, 2u32, 4u32,
+        mut dst_exact, 2u32, 1u32, 8u32,
+        0i32, 0i32, 0xABCDEFu32,
+    ) == 2i32
+    assert font_fast_t_pixel_is(dst_exact, 0u64, 0xFFu8, 0xABu8, 0xCDu8, 0xEFu8)
+    assert font_fast_t_pixel_is(dst_exact, 1u64, 0xFFu8, 0xABu8, 0xCDu8, 0xEFu8)
+}
+
+// ----------------------------------------------------------------------------
+// 3. SIMD A8 row copy (atlas packing)
+// ----------------------------------------------------------------------------
+
+test "glyph_raster blit_a8_copy_rows SIMD sizes and padding" {
+    let widths: [u32; 12] = [
+        1u32, 2u32, 15u32, 16u32, 17u32, 31u32,
+        32u32, 33u32, 48u32, 63u32, 64u32, 65u32,
+    ]
+    let wi: u64 = 0u64
+    while wi < 12u64 {
+        let gw = widths[wi]
+        // Padded source and destination rows.
+        assert font_fast_t_check_copy_rows(gw, 3u32, 5u32, 9u32)
+        // Contiguous rows (no padding).
+        assert font_fast_t_check_copy_rows(gw, 3u32, 0u32, 0u32)
+        // Single row with no padding.
+        assert font_fast_t_check_copy_rows(gw, 1u32, 0u32, 0u32)
+        wi += 1u64
+    }
+
+    // Zero width or zero height copies nothing.
+    let src: [u8; 32] = [0x11u8; 32]
+    let dst: [u8; 32] = [0xEEu8; 32]
+    assert native_font_blit_a8_copy_rows(src, 0u32, 2u32, 0u32, mut dst, 0u32) == 0i32
+    assert native_font_blit_a8_copy_rows(src, 4u32, 0u32, 4u32, mut dst, 4u32) == 0i32
+    assert dst[0] == 0xEEu8 && dst[31] == 0xEEu8
+}
+
+test "glyph_raster blit_a8_copy_rows OOB safety" {
+    let src: [u8; 16] = [0x22u8; 16]
+    let dst: [u8; 16] = [0xEEu8; 16]
+
+    // Pitch smaller than row width.
+    assert native_font_blit_a8_copy_rows(src, 8u32, 1u32, 7u32, mut dst, 8u32) == -1i32
+    assert native_font_blit_a8_copy_rows(src, 8u32, 1u32, 8u32, mut dst, 7u32) == -1i32
+    // Source/destination slices too small for the last row.
+    assert native_font_blit_a8_copy_rows(src, 8u32, 3u32, 8u32, mut dst, 8u32) == -1i32
+    assert native_font_blit_a8_copy_rows(src, 8u32, 2u32, 8u32, mut dst, 9u32) == -1i32
+    // Huge byte count is rejected without overflowing i32.
+    assert native_font_blit_a8_copy_rows(
+        src, 0x80000000u32, 2u32, 0x80000000u32, mut dst, 0x80000000u32,
+    ) == -1i32
+    assert dst[0] == 0xEEu8 && dst[15] == 0xEEu8
+
+    // Exact-fit copy succeeds.
+    let dst_exact: [u8; 16] = [0u8; 16]
+    assert native_font_blit_a8_copy_rows(src, 8u32, 2u32, 8u32, mut dst_exact, 8u32) == 16i32
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert dst_exact[i] == 0x22u8
+        i += 1u64
+    }
+
+    // Empty slices with zero dimensions are valid.
+    let empty_src: [u8; 0] = []
+    let empty_dst: [u8; 0] = []
+    assert native_font_blit_a8_copy_rows(empty_src, 0u32, 0u32, 0u32, mut empty_dst, 0u32) == 0i32
+}
+
+// ----------------------------------------------------------------------------
+// 4. UTF-32 advance measurement
+// ----------------------------------------------------------------------------
+
+test "glyph_raster measure_utf32_advance table and fallback" {
+    let table: [u16; 256] = [7u16; 256]
+    table[0x20u64] = 4u16
+    table[0x41u64] = 10u16
+    table[0xE9u64] = 8u16
+    table[0xFFu64] = 12u16
+
+    let cps: [u32; 8] = [
+        0x41u32, 0x20u32, 0x00u32, 0x7Fu32,
+        0xE9u32, 0xFFu32, 0x100u32, 0x20ACu32,
+    ]
+    // 10 + 4 + 7 + 7 + 8 + 12 + 20 + 20 = 88.
+    assert native_font_measure_utf32_advance(cps, 8u32, table, 20u16) == 88u32
+    // Prefix count measures only the requested codepoints.
+    assert native_font_measure_utf32_advance(cps, 4u32, table, 20u16) == 28u32
+    // count larger than the slice clamps to the slice length.
+    assert native_font_measure_utf32_advance(cps, 100u32, table, 20u16) == 88u32
+    // count 0 and empty codepoint slices measure zero.
+    assert native_font_measure_utf32_advance(cps, 0u32, table, 20u16) == 0u32
+    let empty: [u32; 0] = []
+    assert native_font_measure_utf32_advance(empty, 10u32, table, 20u16) == 0u32
+
+    // Boundary between table entries and fallback: 0xFF uses the table,
+    // 0x100 uses fallback.
+    let edge: [u32; 2] = [0xFFu32, 0x100u32]
+    assert native_font_measure_utf32_advance(edge, 2u32, table, 20u16) == 32u32
+
+    // Short table: missing entries and codepoints >= 256 use fallback.
+    let short: [u16; 3] = [1u16, 2u16, 3u16]
+    let cps2: [u32; 4] = [0u32, 2u32, 3u32, 0x41u32]
+    // table[0]=1, table[2]=3, cp 3 -> fallback 20, cp 0x41 -> fallback 20.
+    assert native_font_measure_utf32_advance(cps2, 4u32, short, 20u16) == 44u32
+
+    // Empty table uses fallback for every codepoint.
+    let no_table: [u16; 0] = []
+    assert native_font_measure_utf32_advance(cps2, 4u32, no_table, 15u16) == 60u32
+
+    // Zero fallback advance still honors table entries.
+    let cps3: [u32; 3] = [0x41u32, 0x100u32, 0x20u32]
+    assert native_font_measure_utf32_advance(cps3, 3u32, table, 0u16) == 14u32
+}
+
+test "glyph_raster decode and measure integration" {
+    // UTF-8 for "Hi <euro>" = 'H', 'i', ' ', U+20AC.
+    let text: [u8; 6] = [0x48u8, 0x69u8, 0x20u8, 0xE2u8, 0x82u8, 0xACu8]
+    let cps: [u32; 8] = [0u32; 8]
+    assert native_font_utf8_to_utf32_batch(text, 6u32, mut cps, 8u32) == 4i32
+    assert cps[0] == 0x48u32 && cps[1] == 0x69u32
+    assert cps[2] == 0x20u32 && cps[3] == 0x20ACu32
+
+    let table: [u16; 256] = [5u16; 256]
+    table[0x48u64] = 9u16
+    table[0x69u64] = 3u16
+    table[0x20u64] = 4u16
+    // H=9, i=3, space=4, euro falls back to 12 -> 28.
+    assert native_font_measure_utf32_advance(cps, 4u32, table, 12u16) == 28u32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn font_fast_t_zero_alloc_decode(
+    src: [u8],
+    src_len: u32,
+    mut out_cp: [u32],
+    max_cp: u32,
+) -> i32 {
+    native_font_utf8_to_utf32_batch(src, src_len, mut out_cp, max_cp)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn font_fast_t_zero_alloc_blit(
+    glyph_a8: [u8],
+    gw: u32,
+    gh: u32,
+    g_pitch: u32,
+    mut dst_be: [u8],
+    dst_w: u32,
+    dst_h: u32,
+    dst_pitch: u32,
+    dst_x: i32,
+    dst_y: i32,
+    fg_rgb: u32,
+) -> i32 {
+    native_font_blit_a8_to_argb8_be(
+        glyph_a8, gw, gh, g_pitch,
+        mut dst_be, dst_w, dst_h, dst_pitch,
+        dst_x, dst_y, fg_rgb,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn font_fast_t_zero_alloc_copy_rows(
+    src_a8: [u8],
+    gw: u32,
+    gh: u32,
+    src_pitch: u32,
+    mut dst_a8: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    native_font_blit_a8_copy_rows(src_a8, gw, gh, src_pitch, mut dst_a8, dst_pitch)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn font_fast_t_zero_alloc_measure(
+    codepoints: [u32],
+    count: u32,
+    adv_table_256: [u16],
+    fallback_adv: u16,
+) -> u32 {
+    native_font_measure_utf32_advance(codepoints, count, adv_table_256, fallback_adv)
+}
+
+test "glyph_raster kernels run under @budget(max_heap_allocs: 0)" {
+    let text: [u8; 10] = [
+        0x41u8, 0xC3u8, 0xA9u8, 0xE2u8, 0x82u8, 0xACu8,
+        0xF0u8, 0x9Fu8, 0x98u8, 0x80u8,
+    ]
+    let cps: [u32; 8] = [0u32; 8]
+    assert font_fast_t_zero_alloc_decode(text, 10u32, mut cps, 8u32) == 4i32
+    assert cps[0] == 0x41u32 && cps[1] == 0xE9u32
+    assert cps[2] == 0x20ACu32 && cps[3] == 0x1F600u32
+
+    let table: [u16; 256] = [6u16; 256]
+    table[0x41u64] = 10u16
+    table[0xE9u64] = 8u16
+    assert font_fast_t_zero_alloc_measure(cps, 4u32, table, 16u16) == 50u32
+
+    let glyph: [u8; 4] = [255u8, 0u8, 128u8, 255u8]
+    let atlas: [u8; 8] = [0u8; 8]
+    assert font_fast_t_zero_alloc_copy_rows(glyph, 2u32, 2u32, 2u32, mut atlas, 4u32) == 4i32
+    assert atlas[0] == 255u8 && atlas[1] == 0u8
+    assert atlas[2] == 0u8 && atlas[3] == 0u8
+    assert atlas[4] == 128u8 && atlas[5] == 255u8
+    assert atlas[6] == 0u8 && atlas[7] == 0u8
+
+    let dst: [u8; 16] = [0u8; 16]
+    font_fast_t_fill_argb(mut dst, 0xFFu8, 0x00u8, 0x00u8, 0x00u8)
+    assert font_fast_t_zero_alloc_blit(
+        glyph, 2u32, 2u32, 2u32,
+        mut dst, 2u32, 2u32, 8u32,
+        0i32, 0i32, 0x123456u32,
+    ) == 3i32
+    assert font_fast_t_pixel_is(dst, 0u64, 0xFFu8, 0x12u8, 0x34u8, 0x56u8)
+    assert font_fast_t_pixel_is(dst, 1u64, 0xFFu8, 0x00u8, 0x00u8, 0x00u8)
+    assert font_fast_t_pixel_is(dst, 2u64, 0xFFu8, 0x09u8, 0x1Au8, 0x2Bu8)
+    assert font_fast_t_pixel_is(dst, 3u64, 0xFFu8, 0x12u8, 0x34u8, 0x56u8)
+}

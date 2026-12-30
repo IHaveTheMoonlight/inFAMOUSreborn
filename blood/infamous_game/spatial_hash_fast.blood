@@ -1,0 +1,459 @@
+namespace infamous_game
+
+// ============================================================================
+// Portable 3D Spatial Hash, Sphere-Query & BVH Morton Kernels (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation broad-phase helpers built from portable
+// scalar f32/u32 operations only (no host-specific intrinsics, no SIMD ISA
+// assumptions, no heap allocation). Every public kernel is annotated with
+// @budget(max_heap_allocs: 0) and @overflow(wrap), validates all slice bounds
+// up front, and returns -1i32 on out-of-bounds or invalid input.
+//
+//   - Prime-mixed 3D integer cell hash
+//   - O(N) linked-bucket spatial grid builder (heads/nexts)
+//   - O(1) expected-time cell-neighborhood sphere query with bucket dedup
+//   - 30-bit 3D Morton Z-order code for [0, 1]^3 normalized positions
+// ============================================================================
+
+priv const SP_HASH_VISITED_CAP: u64 = 1024u64
+
+// ----------------------------------------------------------------------------
+// 1. Fast prime-mixed 3D integer cell hash.
+//
+// Computes ((cx * 73856093) ^ (cy * 19349663) ^ (cz * 83492791)) & table_mask
+// with wrapping 32-bit arithmetic, so negative cell coordinates mix cleanly
+// and the result is always a valid bucket index below table_mask + 1.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_spatial_cell_hash(cx: i32, cy: i32, cz: i32, table_mask: u32) -> u32 {
+    let hx = cx.to_u32() * 73856093u32
+    let hy = cy.to_u32() * 19349663u32
+    let hz = cz.to_u32() * 83492791u32
+    (hx ^ hy ^ hz) & table_mask
+}
+
+// ----------------------------------------------------------------------------
+// Internal helpers (prefixed sp_hash_ to stay unique within namespace).
+// ----------------------------------------------------------------------------
+
+// A valid table mask is a power-of-two-minus-one and the bucket array must
+// cover every bucket index 0..table_mask inclusive.
+@inline
+@overflow(wrap)
+priv fn sp_hash_mask_ok(table_mask: u32, heads_len: u64) -> bool {
+    let m = table_mask.to_u64()
+    if (m & (m + 1u64)) != 0u64 {
+        return false
+    }
+    heads_len >= m + 1u64
+}
+
+// Scaled cell coordinate must be finite and safely representable as i32
+// after floor (the upper bound is exclusive so floor never reaches 2^31).
+@inline
+@overflow(wrap)
+priv fn sp_hash_scaled_ok(s: f32) -> bool {
+    if !std.f32.is_finite(s) {
+        return false
+    }
+    if s < -2147483648.0f32 || s >= 2147483648.0f32 {
+        return false
+    }
+    true
+}
+
+// Floor a validated scaled coordinate to its integer cell index.
+@inline
+@overflow(wrap)
+priv fn sp_hash_cell_of_scaled(s: f32) -> i32 {
+    std.f32.to_i32_sat(std.f32.floor(s))
+}
+
+// Fallback duplicate-bucket check used only when a query's cell neighborhood
+// exceeds the fixed on-stack visited cache. Scans cells earlier in the
+// deterministic x/y/z iteration order and compares their hash bucket.
+@overflow(wrap)
+priv fn sp_hash_bucket_seen_prior(
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    y1: i32,
+    z1: i32,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    table_mask: u32,
+    bucket: u32,
+) -> bool {
+    let cx64 = cx.to_i64()
+    let cy64 = cy.to_i64()
+    let cz64 = cz.to_i64()
+    let y1_64 = y1.to_i64()
+    let z1_64 = z1.to_i64()
+
+    // Earlier x planes (all y and z in range).
+    let px = x0.to_i64()
+    while px < cx64 {
+        let py = y0.to_i64()
+        while py <= y1_64 {
+            let pz = z0.to_i64()
+            while pz <= z1_64 {
+                let h = native_game_spatial_cell_hash(
+                    px.to_i32(), py.to_i32(), pz.to_i32(), table_mask,
+                )
+                if h == bucket {
+                    return true
+                }
+                pz += 1i64
+            }
+            py += 1i64
+        }
+        px += 1i64
+    }
+
+    // Earlier y rows on the current x plane.
+    let py = y0.to_i64()
+    while py < cy64 {
+        let pz = z0.to_i64()
+        while pz <= z1_64 {
+            let h = native_game_spatial_cell_hash(
+                cx, py.to_i32(), pz.to_i32(), table_mask,
+            )
+            if h == bucket {
+                return true
+            }
+            pz += 1i64
+        }
+        py += 1i64
+    }
+
+    // Earlier z cells on the current x/y row.
+    let pz = z0.to_i64()
+    while pz < cz64 {
+        let h = native_game_spatial_cell_hash(cx, cy, pz.to_i32(), table_mask)
+        if h == bucket {
+            return true
+        }
+        pz += 1i64
+    }
+    false
+}
+
+// ----------------------------------------------------------------------------
+// 2. O(N) zero-allocation linked-bucket spatial grid builder.
+//
+// `pos_xyz` holds `count` contiguous (x, y, z) f32 triples. Each entity is
+// assigned to the cell `floor(pos * inv_cell_size)` (so negative world
+// coordinates floor toward -infinity) and inserted at the head of that cell's
+// bucket:
+//   heads[bucket] = entity id of the first entity in the bucket (or -1)
+//   nexts[entity] = previous bucket head (or -1 at the end of the chain)
+//
+// `heads` must have at least `table_mask + 1` entries; the used prefix is
+// reset to -1 by this function. `nexts` must have at least `count` entries.
+// `table_mask` must be a power-of-two-minus-one. Validation happens before
+// `heads` is cleared, so invalid input leaves all slices untouched.
+//
+// Returns `count` on success, or -1 on OOB / invalid input.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_spatial_grid_build(
+    pos_xyz: [f32],
+    count: u32,
+    inv_cell_size: f32,
+    table_mask: u32,
+    mut heads: [i32],
+    mut nexts: [i32],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(inv_cell_size) || inv_cell_size <= 0.0f32 {
+        return -1i32
+    }
+    if !sp_hash_mask_ok(table_mask, heads.len()) {
+        return -1i32
+    }
+
+    let n = count.to_u64()
+    if n * 3u64 > pos_xyz.len() || n > nexts.len() {
+        return -1i32
+    }
+
+    // Validate every coordinate before mutating heads so error paths are
+    // side-effect free.
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 3u64
+        if !sp_hash_scaled_ok(pos_xyz[base] * inv_cell_size)
+            || !sp_hash_scaled_ok(pos_xyz[base + 1u64] * inv_cell_size)
+            || !sp_hash_scaled_ok(pos_xyz[base + 2u64] * inv_cell_size)
+        {
+            return -1i32
+        }
+        i += 1u64
+    }
+
+    let table_size = table_mask.to_u64() + 1u64
+    let b: u64 = 0u64
+    while b < table_size {
+        heads[b] = -1i32
+        b += 1u64
+    }
+
+    let e: u64 = 0u64
+    while e < n {
+        let base = e * 3u64
+        let cx = sp_hash_cell_of_scaled(pos_xyz[base] * inv_cell_size)
+        let cy = sp_hash_cell_of_scaled(pos_xyz[base + 1u64] * inv_cell_size)
+        let cz = sp_hash_cell_of_scaled(pos_xyz[base + 2u64] * inv_cell_size)
+        let bucket = native_game_spatial_cell_hash(cx, cy, cz, table_mask).to_u64()
+        nexts[e] = heads[bucket]
+        heads[bucket] = e.to_i32()
+        e += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. O(1) expected-time 3D cell-neighborhood sphere query.
+//
+// Builds the cell-space AABB of the query sphere with floor on both bounds
+// (negative coordinates handled cleanly), walks every overlapping cell bucket
+// and emits the IDs of entities whose squared distance from (qx, qy, qz) is
+// <= radius^2. Hash collisions between distinct cells are deduplicated with a
+// visited-bucket check so each entity is tested and emitted at most once.
+//
+// Output IDs are written in ascending order into out_ids (up to
+// min(max_out, out_ids.len()) entries). Invalid/OOB input returns -1 without
+// writing output. Returns the number of IDs written.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_spatial_query_sphere(
+    pos_xyz: [f32],
+    count: u32,
+    inv_cell_size: f32,
+    table_mask: u32,
+    heads: [i32],
+    nexts: [i32],
+    qx: f32,
+    qy: f32,
+    qz: f32,
+    radius: f32,
+    mut out_ids: [u32],
+    max_out: u32,
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(inv_cell_size) || inv_cell_size <= 0.0f32 {
+        return -1i32
+    }
+    if !sp_hash_mask_ok(table_mask, heads.len()) {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if n * 3u64 > pos_xyz.len() || n > nexts.len() {
+        return -1i32
+    }
+    if !std.f32.is_finite(qx) || !std.f32.is_finite(qy) || !std.f32.is_finite(qz) {
+        return -1i32
+    }
+    if !std.f32.is_finite(radius) || radius < 0.0f32 {
+        return -1i32
+    }
+    let r2 = radius * radius
+    if !std.f32.is_finite(r2) {
+        return -1i32
+    }
+
+    let minx = qx - radius
+    let maxx = qx + radius
+    let miny = qy - radius
+    let maxy = qy + radius
+    let minz = qz - radius
+    let maxz = qz + radius
+    if !std.f32.is_finite(minx) || !std.f32.is_finite(maxx)
+        || !std.f32.is_finite(miny) || !std.f32.is_finite(maxy)
+        || !std.f32.is_finite(minz) || !std.f32.is_finite(maxz)
+    {
+        return -1i32
+    }
+
+    let sx0 = minx * inv_cell_size
+    let sx1 = maxx * inv_cell_size
+    let sy0 = miny * inv_cell_size
+    let sy1 = maxy * inv_cell_size
+    let sz0 = minz * inv_cell_size
+    let sz1 = maxz * inv_cell_size
+    if !sp_hash_scaled_ok(sx0) || !sp_hash_scaled_ok(sx1)
+        || !sp_hash_scaled_ok(sy0) || !sp_hash_scaled_ok(sy1)
+        || !sp_hash_scaled_ok(sz0) || !sp_hash_scaled_ok(sz1)
+    {
+        return -1i32
+    }
+
+    let cx0 = sp_hash_cell_of_scaled(sx0)
+    let cx1 = sp_hash_cell_of_scaled(sx1)
+    let cy0 = sp_hash_cell_of_scaled(sy0)
+    let cy1 = sp_hash_cell_of_scaled(sy1)
+    let cz0 = sp_hash_cell_of_scaled(sz0)
+    let cz1 = sp_hash_cell_of_scaled(sz1)
+
+    let span_x = cx1.to_i64() - cx0.to_i64() + 1i64
+    let span_y = cy1.to_i64() - cy0.to_i64() + 1i64
+    let span_z = cz1.to_i64() - cz0.to_i64() + 1i64
+    if span_x <= 0i64 || span_y <= 0i64 || span_z <= 0i64 {
+        return -1i32
+    }
+    if span_x > 0x7FFFFFFFi64 || span_y > 0x7FFFFFFFi64 || span_z > 0x7FFFFFFFi64 {
+        return -1i32
+    }
+    let span_xy = span_x * span_y
+    if span_xy > 0x7FFFFFFFi64 || span_xy * span_z > 0x7FFFFFFFi64 {
+        return -1i32
+    }
+
+    let out_cap = out_ids.len()
+    let max_cap = max_out.to_u64()
+    let cap = if out_cap < max_cap { out_cap } else { max_cap }
+    if cap == 0u64 {
+        return 0i32
+    }
+
+    let visited: [u32; 1024] = [0u32; 1024]
+    let visited_count: u64 = 0u64
+    let written: u64 = 0u64
+
+    let ix: i64 = 0i64
+    while ix < span_x && written < cap {
+        let cx64 = cx0.to_i64() + ix
+        let cx = cx64.to_i32()
+        let iy: i64 = 0i64
+        while iy < span_y && written < cap {
+            let cy64 = cy0.to_i64() + iy
+            let cy = cy64.to_i32()
+            let iz: i64 = 0i64
+            while iz < span_z && written < cap {
+                let cz = (cz0.to_i64() + iz).to_i32()
+                let bucket = native_game_spatial_cell_hash(cx, cy, cz, table_mask)
+
+                let seen: bool = false
+                let vi: u64 = 0u64
+                while vi < visited_count {
+                    if visited[vi] == bucket {
+                        seen = true
+                        break
+                    }
+                    vi += 1u64
+                }
+                if !seen && visited_count >= SP_HASH_VISITED_CAP {
+                    if sp_hash_bucket_seen_prior(
+                        cx0, cy0, cz0, cy1, cz1, cx, cy, cz, table_mask, bucket,
+                    ) {
+                        // Already processed; skip this colliding cell.
+                        iz += 1i64
+                        continue
+                    }
+                }
+                if seen {
+                    iz += 1i64
+                    continue
+                }
+                if visited_count < SP_HASH_VISITED_CAP {
+                    visited[visited_count] = bucket
+                    visited_count += 1u64
+                }
+
+                let e = heads[bucket.to_u64()]
+                let steps: u64 = 0u64
+                while e >= 0i32 && steps < n {
+                    let ei = e.to_u64()
+                    if ei >= n {
+                        break
+                    }
+                    let base = ei * 3u64
+                    let dx = pos_xyz[base] - qx
+                    let dy = pos_xyz[base + 1u64] - qy
+                    let dz = pos_xyz[base + 2u64] - qz
+                    let d2 = dx * dx + dy * dy + dz * dz
+                    if d2 <= r2 {
+                        out_ids[written] = e.to_u32()
+                        written += 1u64
+                        if written >= cap {
+                            break
+                        }
+                    }
+                    let ne = nexts[ei]
+                    if ne == e {
+                        break
+                    }
+                    e = ne
+                    steps += 1u64
+                }
+                iz += 1i64
+            }
+            iy += 1i64
+        }
+        ix += 1i64
+    }
+
+    // Deterministic ascending output order (insertion sort, zero allocation).
+    let a: u64 = 1u64
+    while a < written {
+        let key = out_ids[a]
+        let b = a
+        while b > 0u64 && out_ids[b - 1u64] > key {
+            out_ids[b] = out_ids[b - 1u64]
+            b -= 1u64
+        }
+        out_ids[b] = key
+        a += 1u64
+    }
+
+    written.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 4. 30-bit 3D Morton Z-order code (10 bits per axis).
+//
+// Each normalized coordinate in [0, 1] is clamped and quantized to a 10-bit
+// unsigned integer with round-to-nearest; NaN maps to 0. Bits are interleaved
+// x at 3*i, y at 3*i+1, z at 3*i+2 for i in 0..9, yielding a 30-bit key
+// (0x00000000..0x3FFFFFFF) suitable for cache-friendly BVH/entity sorting on
+// any CPU.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn sp_hash_quantize_u10(v: f32) -> u32 {
+    if std.f32.is_nan(v) {
+        return 0u32
+    }
+    let clamped = std.f32.clamp(v, 0.0f32, 1.0f32)
+    std.f32.to_u32_sat(clamped * 1023.0f32 + 0.5f32)
+}
+
+// Spread the low 10 bits of v into every third bit (bits 0, 3, ..., 27).
+@inline
+@overflow(wrap)
+priv fn sp_hash_spread10(v: u32) -> u32 {
+    let x = v & 0x3FFu32
+    let a = (x | (x << 16u32)) & 0x030000FFu32
+    let b = (a | (a << 8u32)) & 0x0300F00Fu32
+    let c = (b | (b << 4u32)) & 0x030C30C3u32
+    (c | (c << 2u32)) & 0x09249249u32
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_bvh_morton3d_u30(x01: f32, y01: f32, z01: f32) -> u32 {
+    let x = sp_hash_spread10(sp_hash_quantize_u10(x01))
+    let y = sp_hash_spread10(sp_hash_quantize_u10(y01))
+    let z = sp_hash_spread10(sp_hash_quantize_u10(z01))
+    x | (y << 1u32) | (z << 2u32)
+}

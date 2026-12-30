@@ -1,0 +1,1033 @@
+namespace infamous_game
+
+// ============================================================================
+// Unit, Edge-Case, OOB, Collision, Oracle & Zero-Alloc Budget Tests for
+// spatial_hash_fast.blood
+//
+// Every test title contains "spatial_hash_fast" so
+//   blood test infamous_game -k spatial_hash
+// runs the complete suite.
+//
+// Every private helper in this file is prefixed with sp_hash_t_.
+// ============================================================================
+
+// Independent reference implementation of the prime-mixed 3D cell hash using
+// 64-bit intermediates truncated back to 32 bits.
+@overflow(wrap)
+priv fn sp_hash_t_ref_cell_hash(cx: i32, cy: i32, cz: i32, table_mask: u32) -> u32 {
+    let hx = (cx.to_i64() * 73856093i64).to_u32()
+    let hy = (cy.to_i64() * 19349663i64).to_u32()
+    let hz = (cz.to_i64() * 83492791i64).to_u32()
+    (hx ^ hy ^ hz) & table_mask
+}
+
+@inline
+@overflow(wrap)
+priv fn sp_hash_t_ref_cell_coord(world: f32, inv_cell_size: f32) -> i32 {
+    std.f32.to_i32_sat(std.f32.floor(world * inv_cell_size))
+}
+
+// Verify a query result against a brute-force O(N) distance oracle. Checks:
+//   - exact count equals the oracle count,
+//   - every emitted ID is unique, in range, and within radius,
+//   - output IDs are strictly ascending,
+//   - because the count matches and every ID is unique/valid/in-radius, every
+//     oracle entity is present.
+@overflow(wrap)
+priv fn sp_hash_t_verify_brute(
+    pos_xyz: [f32],
+    count: u32,
+    qx: f32,
+    qy: f32,
+    qz: f32,
+    radius: f32,
+    out_ids: [u32],
+    found: i32,
+) -> bool {
+    if found < 0i32 {
+        return false
+    }
+    let n = count.to_u64()
+    let r2 = radius * radius
+    let expected: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 3u64
+        let dx = pos_xyz[base] - qx
+        let dy = pos_xyz[base + 1u64] - qy
+        let dz = pos_xyz[base + 2u64] - qz
+        if dx * dx + dy * dy + dz * dz <= r2 {
+            expected += 1u64
+        }
+        i += 1u64
+    }
+    let written = found.to_u64()
+    if written != expected {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < written {
+        let id = out_ids[k]
+        let idx = id.to_u64()
+        if idx >= n {
+            return false
+        }
+        let base = idx * 3u64
+        let dx = pos_xyz[base] - qx
+        let dy = pos_xyz[base + 1u64] - qy
+        let dz = pos_xyz[base + 2u64] - qz
+        if dx * dx + dy * dy + dz * dz > r2 {
+            return false
+        }
+        if k > 0u64 && out_ids[k - 1u64] >= id {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+// Walk the linked chain rooted at bucket and report whether `id` occurs
+// exactly once. Also validates every link index is in range and terminates.
+@overflow(wrap)
+priv fn sp_hash_t_chain_has_once(
+    heads: [i32],
+    nexts: [i32],
+    bucket: u32,
+    id: u32,
+    count: u64,
+) -> bool {
+    let e = heads[bucket.to_u64()]
+    let seen: u64 = 0u64
+    let steps: u64 = 0u64
+    while e >= 0i32 && steps <= count {
+        let ei = e.to_u64()
+        if ei >= count {
+            return false
+        }
+        if e == id.to_i32() {
+            seen += 1u64
+        }
+        e = nexts[ei]
+        steps += 1u64
+    }
+    if e >= 0i32 {
+        return false
+    }
+    seen == 1u64
+}
+
+// Count total entities reachable across all buckets and validate each chain
+// terminates with -1 within `count` steps.
+@overflow(wrap)
+priv fn sp_hash_t_total_chained(
+    heads: [i32],
+    nexts: [i32],
+    table_size: u64,
+    count: u64,
+) -> u64 {
+    let total: u64 = 0u64
+    let b: u64 = 0u64
+    while b < table_size {
+        let e = heads[b]
+        let steps: u64 = 0u64
+        while e >= 0i32 && steps <= count {
+            let ei = e.to_u64()
+            if ei >= count {
+                return 0xFFFFFFFFFFFFFFFFu64
+            }
+            total += 1u64
+            e = nexts[ei]
+            steps += 1u64
+        }
+        if e >= 0i32 {
+            return 0xFFFFFFFFFFFFFFFFu64
+        }
+        b += 1u64
+    }
+    total
+}
+
+@inline
+@overflow(wrap)
+priv fn sp_hash_t_lcg(s: u32) -> u32 {
+    s * 1664525u32 + 1013904223u32
+}
+
+// Deterministic LCG position filler spanning negative and positive world
+// coordinates in [-24, 24] on all axes.
+@overflow(wrap)
+priv fn sp_hash_t_fill_positions(mut pos_xyz: [f32], count: u64) {
+    let s: u32 = 0x13579BDFu32
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * 3u64
+        s = sp_hash_t_lcg(s)
+        let x = (s >> 8u32).to_f32() / 16777215.0f32 * 48.0f32 - 24.0f32
+        s = sp_hash_t_lcg(s)
+        let y = (s >> 8u32).to_f32() / 16777215.0f32 * 48.0f32 - 24.0f32
+        s = sp_hash_t_lcg(s)
+        let z = (s >> 8u32).to_f32() / 16777215.0f32 * 48.0f32 - 24.0f32
+        pos_xyz[base] = x
+        pos_xyz[base + 1u64] = y
+        pos_xyz[base + 2u64] = z
+        i += 1u64
+    }
+}
+
+// Quantize to 10 bits with round-to-nearest, matching the kernel contract.
+@inline
+@overflow(wrap)
+priv fn sp_hash_t_quantize_u10(v: f32) -> u32 {
+    if std.f32.is_nan(v) {
+        return 0u32
+    }
+    let c = std.f32.clamp(v, 0.0f32, 1.0f32)
+    std.f32.to_u32_sat(c * 1023.0f32 + 0.5f32)
+}
+
+// Independent bit-by-bit 3D Morton reference implementation.
+@overflow(wrap)
+priv fn sp_hash_t_ref_morton3d(x01: f32, y01: f32, z01: f32) -> u32 {
+    let xi = sp_hash_t_quantize_u10(x01)
+    let yi = sp_hash_t_quantize_u10(y01)
+    let zi = sp_hash_t_quantize_u10(z01)
+    let code: u32 = 0u32
+    let bit: u32 = 0u32
+    while bit < 10u32 {
+        let sh = bit * 3u32
+        code = code | (((xi >> bit) & 1u32) << sh)
+        code = code | (((yi >> bit) & 1u32) << (sh + 1u32))
+        code = code | (((zi >> bit) & 1u32) << (sh + 2u32))
+        bit += 1u32
+    }
+    code
+}
+
+// Independent spread of one 10-bit value into every third bit.
+@overflow(wrap)
+priv fn sp_hash_t_ref_spread10(v: u32) -> u32 {
+    let out: u32 = 0u32
+    let bit: u32 = 0u32
+    while bit < 10u32 {
+        if ((v >> bit) & 1u32) != 0u32 {
+            out = out | (1u32 << (bit * 3u32))
+        }
+        bit += 1u32
+    }
+    out
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn sp_hash_t_zero_cell_hash(cx: i32, cy: i32, cz: i32, table_mask: u32) -> u32 {
+    native_game_spatial_cell_hash(cx, cy, cz, table_mask)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn sp_hash_t_zero_build(
+    pos_xyz: [f32],
+    count: u32,
+    inv_cell_size: f32,
+    table_mask: u32,
+    mut heads: [i32],
+    mut nexts: [i32],
+) -> i32 {
+    native_game_spatial_grid_build(
+        pos_xyz, count, inv_cell_size, table_mask, mut heads, mut nexts,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn sp_hash_t_zero_query(
+    pos_xyz: [f32],
+    count: u32,
+    inv_cell_size: f32,
+    table_mask: u32,
+    heads: [i32],
+    nexts: [i32],
+    qx: f32,
+    qy: f32,
+    qz: f32,
+    radius: f32,
+    mut out_ids: [u32],
+    max_out: u32,
+) -> i32 {
+    native_game_spatial_query_sphere(
+        pos_xyz,
+        count,
+        inv_cell_size,
+        table_mask,
+        heads,
+        nexts,
+        qx,
+        qy,
+        qz,
+        radius,
+        mut out_ids,
+        max_out,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn sp_hash_t_zero_morton(x01: f32, y01: f32, z01: f32) -> u32 {
+    native_game_bvh_morton3d_u30(x01, y01, z01)
+}
+
+// ----------------------------------------------------------------------------
+// 1. Cell hash
+// ----------------------------------------------------------------------------
+
+test "spatial_hash_fast cell_hash matches prime mix for signed cells and masks" {
+    let masks: [u32; 8] = [0u32, 1u32, 3u32, 7u32, 15u32, 63u32, 1023u32, 0xFFFFu32]
+    let cells: [i32; 12] = [
+        0i32,
+        1i32,
+        -1i32,
+        17i32,
+        -17i32,
+        4096i32,
+        -4096i32,
+        1234567i32,
+        -1234567i32,
+        std.i32.MIN,
+        std.i32.MAX,
+        -2147483647i32,
+    ]
+    let mi: u64 = 0u64
+    while mi < masks.len() {
+        let mask = masks[mi]
+        let ci: u64 = 0u64
+        while ci < cells.len() {
+            let cx = cells[ci]
+            let cy = cells[(ci + 3u64) % cells.len()]
+            let cz = cells[(ci + 7u64) % cells.len()]
+            let got = native_game_spatial_cell_hash(cx, cy, cz, mask)
+            let expected = sp_hash_t_ref_cell_hash(cx, cy, cz, mask)
+            assert got == expected
+            assert (got & (mask ^ 0xFFFFFFFFu32)) == 0u32
+            ci += 1u64
+        }
+        mi += 1u64
+    }
+
+    // Single-bucket mask always maps to bucket zero.
+    assert native_game_spatial_cell_hash(std.i32.MIN, std.i32.MAX, -12345i32, 0u32) == 0u32
+    // Explicit known formula check for a representative cell.
+    let cx = 3i32
+    let cy = -5i32
+    let cz = 7i32
+    let direct = (((3i64 * 73856093i64).to_u32())
+        ^ ((-5i64 * 19349663i64).to_u32())
+        ^ ((7i64 * 83492791i64).to_u32())) & 31u32
+    assert native_game_spatial_cell_hash(cx, cy, cz, 31u32) == direct
+    // Cell hashes are deterministic and order-sensitive across axes.
+    assert native_game_spatial_cell_hash(1i32, 2i32, 3i32, 255u32)
+        != native_game_spatial_cell_hash(3i32, 2i32, 1i32, 255u32)
+}
+
+// ----------------------------------------------------------------------------
+// 2. Grid build
+// ----------------------------------------------------------------------------
+
+test "spatial_hash_fast grid_build links entities with floor on negative coords" {
+    let pos: [f32; 24] = [
+        -0.01f32, 0.0f32, 0.0f32,
+        0.01f32, 0.0f32, 0.0f32,
+        -1.0f32, 0.0f32, 0.0f32,
+        -1.01f32, 0.0f32, 0.0f32,
+        -0.5f32, -0.5f32, -0.5f32,
+        1.5f32, -2.25f32, 3.75f32,
+        0.0f32, 0.0f32, 0.0f32,
+        -10.125f32, 7.5f32, -3.125f32,
+    ]
+    let count: u32 = 8u32
+    let mask: u32 = 63u32
+    let heads: [i32; 64] = [7i32; 64]
+    let nexts: [i32; 8] = [7i32; 8]
+
+    let rc = native_game_spatial_grid_build(pos, count, 1.0f32, mask, mut heads, mut nexts)
+    assert rc == count.to_i32()
+
+    let n = count.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 3u64
+        let cx = sp_hash_t_ref_cell_coord(pos[base], 1.0f32)
+        let cy = sp_hash_t_ref_cell_coord(pos[base + 1u64], 1.0f32)
+        let cz = sp_hash_t_ref_cell_coord(pos[base + 2u64], 1.0f32)
+        let bucket = sp_hash_t_ref_cell_hash(cx, cy, cz, mask)
+        assert sp_hash_t_chain_has_once(heads, nexts, bucket, i.to_u32(), n)
+        i += 1u64
+    }
+    // Every entity appears exactly once across all buckets.
+    assert sp_hash_t_total_chained(heads, nexts, 64u64, n) == n
+
+    // Negative fractional coordinates floor down: -0.01 -> cell -1, not 0.
+    assert sp_hash_t_ref_cell_coord(-0.01f32, 1.0f32) == -1i32
+    assert sp_hash_t_ref_cell_coord(-1.01f32, 1.0f32) == -2i32
+    assert sp_hash_t_ref_cell_coord(0.01f32, 1.0f32) == 0i32
+    let neg_bucket = native_game_spatial_cell_hash(-1i32, 0i32, 0i32, mask)
+    let pos_bucket = native_game_spatial_cell_hash(0i32, 0i32, 0i32, mask)
+    assert sp_hash_t_chain_has_once(heads, nexts, neg_bucket, 0u32, n)
+    assert sp_hash_t_chain_has_once(heads, nexts, pos_bucket, 1u32, n)
+
+    // Non-power-of-two inv_cell_size scales cell indices correctly.
+    let pos2: [f32; 6] = [-0.3f32, 0.3f32, 1.0f32, 0.7f32, -0.7f32, 0.0f32]
+    let heads2: [i32; 16] = [9i32; 16]
+    let nexts2: [i32; 2] = [9i32; 2]
+    let rc2 = native_game_spatial_grid_build(pos2, 2u32, 2.0f32, 15u32, mut heads2, mut nexts2)
+    assert rc2 == 2i32
+    // floor(-0.3*2)=-1, floor(0.3*2)=0, floor(1*2)=2, floor(0.7*2)=1, floor(-0.7*2)=-2
+    assert sp_hash_t_chain_has_once(
+        heads2, nexts2, sp_hash_t_ref_cell_hash(-1i32, 0i32, 2i32, 15u32), 0u32, 2u64,
+    )
+    assert sp_hash_t_chain_has_once(
+        heads2, nexts2, sp_hash_t_ref_cell_hash(1i32, -2i32, 0i32, 15u32), 1u32, 2u64,
+    )
+}
+
+test "spatial_hash_fast grid_build collisions single bucket and empty count" {
+    let pos: [f32; 18] = [
+        0.0f32, 0.0f32, 0.0f32,
+        5.0f32, 5.0f32, 5.0f32,
+        -5.0f32, -5.0f32, -5.0f32,
+        10.0f32, 0.0f32, 0.0f32,
+        0.0f32, 10.0f32, 0.0f32,
+        0.0f32, 0.0f32, 10.0f32,
+    ]
+    let heads: [i32; 1] = [99i32; 1]
+    let nexts: [i32; 6] = [99i32; 6]
+    assert native_game_spatial_grid_build(pos, 6u32, 1.0f32, 0u32, mut heads, mut nexts) == 6i32
+    assert sp_hash_t_total_chained(heads, nexts, 1u64, 6u64) == 6u64
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert sp_hash_t_chain_has_once(heads, nexts, 0u32, i.to_u32(), 6u64)
+        i += 1u64
+    }
+
+    // count == 0 resets the used bucket prefix and returns 0.
+    let heads0: [i32; 8] = [5i32; 8]
+    let nexts0: [i32; 1] = [5i32; 1]
+    assert native_game_spatial_grid_build(pos, 0u32, 1.0f32, 3u32, mut heads0, mut nexts0) == 0i32
+    let b: u64 = 0u64
+    while b < 4u64 {
+        assert heads0[b] == -1i32
+        b += 1u64
+    }
+    // Buckets beyond table_mask + 1 are not touched.
+    assert heads0[4u64] == 5i32
+}
+
+test "spatial_hash_fast grid_build rejects invalid and out of bounds inputs" {
+    let pos: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 2.0f32, 3.0f32]
+    let heads: [i32; 16] = [42i32; 16]
+    let nexts: [i32; 2] = [42i32; 2]
+
+    // pos_xyz too short for count.
+    assert native_game_spatial_grid_build(pos, 3u32, 1.0f32, 15u32, mut heads, mut nexts) == -1i32
+    // nexts too short for count.
+    let nexts_short: [i32; 1] = [42i32; 1]
+    assert native_game_spatial_grid_build(pos, 2u32, 1.0f32, 15u32, mut heads, mut nexts_short) == -1i32
+    // heads too short for mask.
+    let heads_short: [i32; 4] = [42i32; 4]
+    assert native_game_spatial_grid_build(pos, 2u32, 1.0f32, 15u32, mut heads_short, mut nexts) == -1i32
+    // Invalid non-power-of-two masks.
+    assert native_game_spatial_grid_build(pos, 2u32, 1.0f32, 2u32, mut heads, mut nexts) == -1i32
+    assert native_game_spatial_grid_build(pos, 2u32, 1.0f32, 5u32, mut heads, mut nexts) == -1i32
+    assert native_game_spatial_grid_build(pos, 2u32, 1.0f32, 6u32, mut heads, mut nexts) == -1i32
+    // Invalid inverse cell size.
+    assert native_game_spatial_grid_build(pos, 2u32, 0.0f32, 15u32, mut heads, mut nexts) == -1i32
+    assert native_game_spatial_grid_build(pos, 2u32, -1.0f32, 15u32, mut heads, mut nexts) == -1i32
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+    assert native_game_spatial_grid_build(pos, 2u32, nan, 15u32, mut heads, mut nexts) == -1i32
+    assert native_game_spatial_grid_build(pos, 2u32, inf, 15u32, mut heads, mut nexts) == -1i32
+    // Non-finite / out-of-range coordinates.
+    let bad_pos: [f32; 6] = [0.0f32, nan, 0.0f32, 1.0f32, 2.0f32, 3.0f32]
+    assert native_game_spatial_grid_build(bad_pos, 2u32, 1.0f32, 15u32, mut heads, mut nexts) == -1i32
+    let huge_pos: [f32; 6] = [1.0e20f32, 0.0f32, 0.0f32, 1.0f32, 2.0f32, 3.0f32]
+    assert native_game_spatial_grid_build(huge_pos, 2u32, 1.0f32, 15u32, mut heads, mut nexts) == -1i32
+    // count > i32.MAX rejected before returning an impossible count.
+    assert native_game_spatial_grid_build(pos, 0x80000000u32, 1.0f32, 15u32, mut heads, mut nexts) == -1i32
+
+    // Error paths left heads/nexts untouched.
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert heads[i] == 42i32
+        i += 1u64
+    }
+    assert nexts[0u64] == 42i32 && nexts[1u64] == 42i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Sphere query
+// ----------------------------------------------------------------------------
+
+test "spatial_hash_fast query_sphere matches brute force positive and negative coords" {
+    let pos: [f32; 48] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        -1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 2.0f32, 0.0f32,
+        -1.5f32, 0.0f32, 0.0f32,
+        0.25f32, -0.25f32, 0.25f32,
+        -0.75f32, 0.5f32, -0.5f32,
+        3.0f32, 3.0f32, 3.0f32,
+        -3.0f32, -3.0f32, -3.0f32,
+        -0.01f32, 0.99f32, -1.01f32,
+        10.5f32, -4.25f32, 6.75f32,
+        -10.5f32, 4.25f32, -6.75f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, -1.0f32,
+        0.5f32, 0.5f32, 0.5f32,
+        -0.5f32, -0.5f32, -0.5f32,
+    ]
+    let count: u32 = 16u32
+    let heads: [i32; 32] = [0i32; 32]
+    let nexts: [i32; 16] = [0i32; 16]
+    assert native_game_spatial_grid_build(pos, count, 1.0f32, 31u32, mut heads, mut nexts) == 16i32
+
+    let queries: [f32; 40] = [
+        // qx, qy, qz, radius
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        -0.75f32, 0.0f32, 0.0f32, 1.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 2.5f32,
+        2.5f32, 2.5f32, 2.5f32, 1.5f32,
+        0.0f32, 0.0f32, 0.0f32, 5.0f32,
+        -10.0f32, 4.0f32, -6.0f32, 2.0f32,
+        -0.01f32, 0.99f32, -1.01f32, 0.01f32,
+        0.5f32, 0.5f32, 0.5f32, 0.75f32,
+        -100.0f32, -100.0f32, -100.0f32, 3.0f32,
+    ]
+    let out: [u32; 16] = [0u32; 16]
+    let q: u64 = 0u64
+    while q < 10u64 {
+        let base = q * 4u64
+        let found = native_game_spatial_query_sphere(
+            pos,
+            count,
+            1.0f32,
+            31u32,
+            heads,
+            nexts,
+            queries[base],
+            queries[base + 1u64],
+            queries[base + 2u64],
+            queries[base + 3u64],
+            mut out,
+            16u32,
+        )
+        assert sp_hash_t_verify_brute(
+            pos,
+            count,
+            queries[base],
+            queries[base + 1u64],
+            queries[base + 2u64],
+            queries[base + 3u64],
+            out,
+            found,
+        )
+        q += 1u64
+    }
+
+    // Explicit zero-radius exact hit returns only entity 0.
+    let f0 = native_game_spatial_query_sphere(
+        pos, count, 1.0f32, 31u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, mut out, 16u32,
+    )
+    assert f0 == 1i32
+    assert out[0u64] == 0u32
+
+    // Non-unit cell sizes also match the brute-force oracle.
+    let heads2: [i32; 16] = [0i32; 16]
+    let nexts2: [i32; 16] = [0i32; 16]
+    assert native_game_spatial_grid_build(pos, count, 2.5f32, 15u32, mut heads2, mut nexts2) == 16i32
+    let f2 = native_game_spatial_query_sphere(
+        pos, count, 2.5f32, 15u32, heads2, nexts2,
+        -0.2f32, 0.1f32, 0.0f32, 3.25f32, mut out, 16u32,
+    )
+    assert sp_hash_t_verify_brute(
+        pos, count, -0.2f32, 0.1f32, 0.0f32, 3.25f32, out, f2,
+    )
+}
+
+test "spatial_hash_fast query_sphere collisions deduplicated with small tables" {
+    let pos: [f32; 120] = [0.0f32; 120]
+    let count: u32 = 40u32
+    sp_hash_t_fill_positions(mut pos, 40u64)
+
+    // Tiny tables force many distinct cells to share a bucket.
+    let masks: [u32; 3] = [0u32, 1u32, 7u32]
+    let checks: u64 = 0u64
+    let mi: u64 = 0u64
+    while mi < masks.len() {
+        let mask = masks[mi]
+        let heads: [i32; 8] = [0i32; 8]
+        let nexts: [i32; 40] = [0i32; 40]
+        assert native_game_spatial_grid_build(pos, count, 1.0f32, mask, mut heads, mut nexts)
+            == count.to_i32()
+        let out: [u32; 40] = [0u32; 40]
+        let centers: [f32; 12] = [
+            0.0f32, 0.0f32, 0.0f32,
+            -12.5f32, 7.25f32, -3.75f32,
+            10.0f32, -10.0f32, 10.0f32,
+            -0.5f32, -0.5f32, -0.5f32,
+        ]
+        let ci: u64 = 0u64
+        while ci < 4u64 {
+            let cb = ci * 3u64
+            let radii: [f32; 4] = [1.5f32, 4.5f32, 9.0f32, 30.0f32]
+            let ri: u64 = 0u64
+            while ri < 4u64 {
+                let found = native_game_spatial_query_sphere(
+                    pos,
+                    count,
+                    1.0f32,
+                    mask,
+                    heads,
+                    nexts,
+                    centers[cb],
+                    centers[cb + 1u64],
+                    centers[cb + 2u64],
+                    radii[ri],
+                    mut out,
+                    40u32,
+                )
+                assert sp_hash_t_verify_brute(
+                    pos,
+                    count,
+                    centers[cb],
+                    centers[cb + 1u64],
+                    centers[cb + 2u64],
+                    radii[ri],
+                    out,
+                    found,
+                )
+                checks += 1u64
+                ri += 1u64
+            }
+            ci += 1u64
+        }
+        mi += 1u64
+    }
+    assert checks == 48u64
+}
+
+test "spatial_hash_fast query_sphere large neighborhood fallback deduplicates" {
+    // radius 5.0 at inv 1.0 spans 11^3 = 1331 cells, exceeding the 1024-entry
+    // on-stack visited cache and exercising the prior-cell fallback scan.
+    let pos: [f32; 30] = [
+        0.0f32, 0.0f32, 0.0f32,
+        -5.0f32, 5.0f32, -5.0f32,
+        5.0f32, -5.0f32, 5.0f32,
+        -0.25f32, -0.25f32, -0.25f32,
+        1.25f32, 1.25f32, 1.25f32,
+        -4.75f32, 0.0f32, 4.75f32,
+        6.0f32, 0.0f32, 0.0f32,
+        -6.0f32, 0.0f32, 0.0f32,
+        0.0f32, 5.5f32, 0.0f32,
+        0.0f32, -5.5f32, 0.0f32,
+    ]
+    let heads: [i32; 4] = [0i32; 4]
+    let nexts: [i32; 10] = [0i32; 10]
+    // Use a tiny 4-bucket table so every cell collides heavily.
+    assert native_game_spatial_grid_build(pos, 10u32, 1.0f32, 3u32, mut heads, mut nexts) == 10i32
+    let out: [u32; 10] = [0u32; 10]
+    let found = native_game_spatial_query_sphere(
+        pos, 10u32, 1.0f32, 3u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, 5.0f32, mut out, 10u32,
+    )
+    assert sp_hash_t_verify_brute(
+        pos, 10u32, 0.0f32, 0.0f32, 0.0f32, 5.0f32, out, found,
+    )
+}
+
+test "spatial_hash_fast query_sphere output capacity bounds safety" {
+    let pos: [f32; 30] = [
+        0.0f32, 0.0f32, 0.0f32,
+        0.1f32, 0.0f32, 0.0f32,
+        -0.1f32, 0.0f32, 0.0f32,
+        0.0f32, 0.2f32, 0.0f32,
+        0.0f32, 0.0f32, -0.2f32,
+        0.3f32, 0.3f32, 0.3f32,
+        0.0f32, 0.4f32, 0.4f32,
+        0.5f32, 0.0f32, 0.0f32,
+        0.6f32, 0.0f32, 0.0f32,
+        0.7f32, 0.0f32, 0.0f32,
+    ]
+    let heads: [i32; 16] = [0i32; 16]
+    let nexts: [i32; 10] = [0i32; 10]
+    assert native_game_spatial_grid_build(pos, 10u32, 1.0f32, 15u32, mut heads, mut nexts) == 10i32
+
+    // max_out caps output and leaves trailing sentinels untouched. The capped
+    // subset is arbitrary but must be unique, sorted, in range and in sphere.
+    let out1: [u32; 8] = [0xDEADBEEFu32; 8]
+    let f1 = native_game_spatial_query_sphere(
+        pos, 10u32, 1.0f32, 15u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, mut out1, 4u32,
+    )
+    assert f1 == 4i32
+    let k1: u64 = 0u64
+    while k1 < 4u64 {
+        let id = out1[k1]
+        assert id < 10u32
+        let base = id.to_u64() * 3u64
+        let dx = pos[base]
+        let dy = pos[base + 1u64]
+        let dz = pos[base + 2u64]
+        assert dx * dx + dy * dy + dz * dz <= 1.0f32
+        if k1 > 0u64 {
+            assert out1[k1 - 1u64] < id
+        }
+        k1 += 1u64
+    }
+    assert out1[4u64] == 0xDEADBEEFu32
+    assert out1[7u64] == 0xDEADBEEFu32
+
+    // Full-capacity query returns all matches sorted ascending.
+    let out2: [u32; 8] = [0xCAFEBABEu32; 8]
+    let f2 = native_game_spatial_query_sphere(
+        pos, 10u32, 1.0f32, 15u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, 0.25f32, mut out2, 8u32,
+    )
+    assert f2 == 5i32
+    let k: u64 = 0u64
+    while k < 5u64 {
+        assert out2[k] == k.to_u32()
+        k += 1u64
+    }
+    assert out2[5u64] == 0xCAFEBABEu32
+
+    // max_out larger than out_ids length is clamped to the slice length.
+    let out_clamp: [u32; 5] = [0xCAFEBABEu32; 5]
+    let f_clamp = native_game_spatial_query_sphere(
+        pos, 10u32, 1.0f32, 15u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, mut out_clamp, 100u32,
+    )
+    assert f_clamp == 5i32
+    let k2: u64 = 0u64
+    while k2 < 5u64 {
+        assert out_clamp[k2] < 10u32
+        if k2 > 0u64 {
+            assert out_clamp[k2 - 1u64] < out_clamp[k2]
+        }
+        k2 += 1u64
+    }
+
+    // max_out == 0 returns 0 and writes nothing.
+    let out3: [u32; 4] = [0x11223344u32; 4]
+    assert native_game_spatial_query_sphere(
+        pos, 10u32, 1.0f32, 15u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, 100.0f32, mut out3, 0u32,
+    ) == 0i32
+    let j: u64 = 0u64
+    while j < 4u64 {
+        assert out3[j] == 0x11223344u32
+        j += 1u64
+    }
+
+    // Empty grid / empty output slice are safe.
+    let out_empty: [u32; 0] = []
+    assert native_game_spatial_query_sphere(
+        pos, 0u32, 1.0f32, 15u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, mut out_empty, 1u32,
+    ) == 0i32
+    assert native_game_spatial_query_sphere(
+        pos, 0u32, 1.0f32, 15u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, mut out3, 4u32,
+    ) == 0i32
+}
+
+test "spatial_hash_fast query_sphere rejects invalid inputs and survives bad chains" {
+    let pos: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    let heads: [i32; 16] = [-1i32; 16]
+    let nexts: [i32; 2] = [-1i32; 2]
+    let out: [u32; 4] = [77u32; 4]
+    assert native_game_spatial_grid_build(pos, 2u32, 1.0f32, 15u32, mut heads, mut nexts) == 2i32
+
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let npos: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    // OOB slices.
+    assert native_game_spatial_query_sphere(
+        npos, 2u32, 1.0f32, 15u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, mut out, 4u32,
+    ) == -1i32
+    assert native_game_spatial_query_sphere(
+        pos, 2u32, 1.0f32, 15u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, mut out, 4u32,
+    ) == 2i32
+    let nexts_short: [i32; 1] = [-1i32; 1]
+    assert native_game_spatial_query_sphere(
+        pos, 2u32, 1.0f32, 15u32, heads, nexts_short,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, mut out, 4u32,
+    ) == -1i32
+    let heads_short: [i32; 4] = [-1i32; 4]
+    assert native_game_spatial_query_sphere(
+        pos, 2u32, 1.0f32, 15u32, heads_short, nexts,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, mut out, 4u32,
+    ) == -1i32
+    // Invalid mask / inverse cell size / query arguments.
+    assert native_game_spatial_query_sphere(
+        pos, 2u32, 1.0f32, 5u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, mut out, 4u32,
+    ) == -1i32
+    assert native_game_spatial_query_sphere(
+        pos, 2u32, 0.0f32, 15u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, mut out, 4u32,
+    ) == -1i32
+    assert native_game_spatial_query_sphere(
+        pos, 2u32, -2.0f32, 15u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, mut out, 4u32,
+    ) == -1i32
+    assert native_game_spatial_query_sphere(
+        pos, 2u32, nan, 15u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, mut out, 4u32,
+    ) == -1i32
+    assert native_game_spatial_query_sphere(
+        pos, 2u32, 1.0f32, 15u32, heads, nexts,
+        nan, 0.0f32, 0.0f32, 1.0f32, mut out, 4u32,
+    ) == -1i32
+    assert native_game_spatial_query_sphere(
+        pos, 2u32, 1.0f32, 15u32, heads, nexts,
+        0.0f32, inf, 0.0f32, 1.0f32, mut out, 4u32,
+    ) == -1i32
+    assert native_game_spatial_query_sphere(
+        pos, 2u32, 1.0f32, 15u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, -0.1f32, mut out, 4u32,
+    ) == -1i32
+    assert native_game_spatial_query_sphere(
+        pos, 2u32, 1.0f32, 15u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, nan, mut out, 4u32,
+    ) == -1i32
+    assert native_game_spatial_query_sphere(
+        pos, 2u32, 1.0f32, 15u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, inf, mut out, 4u32,
+    ) == -1i32
+    // Huge radius whose scaled cell bounds overflow i32 is rejected.
+    assert native_game_spatial_query_sphere(
+        pos, 2u32, 1.0f32, 15u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, 1.0e20f32, mut out, 4u32,
+    ) == -1i32
+    // count > i32.MAX rejected.
+    assert native_game_spatial_query_sphere(
+        pos, 0x80000000u32, 1.0f32, 15u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, mut out, 4u32,
+    ) == -1i32
+
+    // Malformed chains: out-of-range links and self-loops must not trap/hang.
+    let bad_heads: [i32; 16] = [99i32; 16]
+    let bad_nexts: [i32; 2] = [99i32, -1i32]
+    let out_bad: [u32; 4] = [0u32; 4]
+    let fb = native_game_spatial_query_sphere(
+        pos, 2u32, 1.0f32, 15u32, bad_heads, bad_nexts,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, mut out_bad, 4u32,
+    )
+    assert fb == 0i32
+    // Entity 0 at (0,0,0) is in bucket hash(0,0,0); point that bucket at a
+    // self-looping entity 0 and make sure query terminates with one hit.
+    let loop_heads: [i32; 16] = [-1i32; 16]
+    let loop_nexts: [i32; 2] = [0i32, -1i32]
+    let b0 = native_game_spatial_cell_hash(0i32, 0i32, 0i32, 15u32)
+    loop_heads[b0.to_u64()] = 0i32
+    let fl = native_game_spatial_query_sphere(
+        pos, 2u32, 1.0f32, 15u32, loop_heads, loop_nexts,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, mut out_bad, 4u32,
+    )
+    assert fl == 1i32
+    assert out_bad[0u64] == 0u32
+}
+
+test "spatial_hash_fast query_sphere randomized differential across configs" {
+    let pos: [f32; 144] = [0.0f32; 144]
+    let count: u32 = 48u32
+    sp_hash_t_fill_positions(mut pos, 48u64)
+
+    let invs: [f32; 3] = [0.5f32, 1.0f32, 2.5f32]
+    let masks: [u32; 4] = [0u32, 3u32, 15u32, 63u32]
+    let out: [u32; 48] = [0u32; 48]
+    let heads: [i32; 64] = [0i32; 64]
+    let nexts: [i32; 48] = [0i32; 48]
+    let checks: u64 = 0u64
+
+    let ii: u64 = 0u64
+    while ii < invs.len() {
+        let inv = invs[ii]
+        let mi: u64 = 0u64
+        while mi < masks.len() {
+            let mask = masks[mi]
+            assert native_game_spatial_grid_build(pos, count, inv, mask, mut heads, mut nexts)
+                == count.to_i32()
+            let qi: u64 = 0u64
+            while qi < 8u64 {
+                let qx = (qi.to_f32() * 7.3f32) - 25.0f32
+                let qy = 18.0f32 - (qi.to_f32() * 5.1f32)
+                let qz = (qi.to_f32() * 3.7f32) - 12.0f32
+                let radii: [f32; 5] = [0.0f32, 0.75f32, 2.25f32, 5.5f32, 11.0f32]
+                let ri: u64 = 0u64
+                while ri < radii.len() {
+                    let found = native_game_spatial_query_sphere(
+                        pos,
+                        count,
+                        inv,
+                        mask,
+                        heads,
+                        nexts,
+                        qx,
+                        qy,
+                        qz,
+                        radii[ri],
+                        mut out,
+                        48u32,
+                    )
+                    assert sp_hash_t_verify_brute(
+                        pos, count, qx, qy, qz, radii[ri], out, found,
+                    )
+                    checks += 1u64
+                    ri += 1u64
+                }
+                qi += 1u64
+            }
+            mi += 1u64
+        }
+        ii += 1u64
+    }
+    assert checks == 480u64
+}
+
+// ----------------------------------------------------------------------------
+// 4. 3D Morton Z-order code
+// ----------------------------------------------------------------------------
+
+test "spatial_hash_fast morton3d corners and bit interleaving" {
+    assert native_game_bvh_morton3d_u30(0.0f32, 0.0f32, 0.0f32) == 0u32
+    assert native_game_bvh_morton3d_u30(1.0f32, 0.0f32, 0.0f32) == 0x09249249u32
+    assert native_game_bvh_morton3d_u30(0.0f32, 1.0f32, 0.0f32) == 0x12492492u32
+    assert native_game_bvh_morton3d_u30(0.0f32, 0.0f32, 1.0f32) == 0x24924924u32
+    assert native_game_bvh_morton3d_u30(1.0f32, 1.0f32, 1.0f32) == 0x3FFFFFFFu32
+    assert native_game_bvh_morton3d_u30(1.0f32, 1.0f32, 0.0f32) == 0x1B6DB6DBu32
+    assert native_game_bvh_morton3d_u30(1.0f32, 0.0f32, 1.0f32) == 0x2DB6DB6Du32
+    assert native_game_bvh_morton3d_u30(0.0f32, 1.0f32, 1.0f32) == 0x36DB6DB6u32
+
+    // Axis ordering: x is the fastest varying bit, then y, then z.
+    assert native_game_bvh_morton3d_u30(1.0f32, 0.0f32, 0.0f32)
+        < native_game_bvh_morton3d_u30(0.0f32, 1.0f32, 0.0f32)
+    assert native_game_bvh_morton3d_u30(0.0f32, 1.0f32, 0.0f32)
+        < native_game_bvh_morton3d_u30(0.0f32, 0.0f32, 1.0f32)
+
+    // Every single 10-bit axis bit lands in the expected interleaved position.
+    let bit: u32 = 0u32
+    while bit < 10u32 {
+        let k = 1u32 << bit
+        let v = k.to_f32() / 1023.0f32
+        let ex = 1u32 << (bit * 3u32)
+        let ey = 1u32 << (bit * 3u32 + 1u32)
+        let ez = 1u32 << (bit * 3u32 + 2u32)
+        assert native_game_bvh_morton3d_u30(v, 0.0f32, 0.0f32) == ex
+        assert native_game_bvh_morton3d_u30(0.0f32, v, 0.0f32) == ey
+        assert native_game_bvh_morton3d_u30(0.0f32, 0.0f32, v) == ez
+        assert native_game_bvh_morton3d_u30(v, v, v) == (ex | ey | ez)
+        bit += 1u32
+    }
+
+    // Midpoint quantizes to 512 (round-to-nearest), not 511.
+    assert native_game_bvh_morton3d_u30(0.5f32, 0.0f32, 0.0f32)
+        == sp_hash_t_ref_spread10(512u32)
+    assert native_game_bvh_morton3d_u30(0.5f32, 0.5f32, 0.5f32)
+        == (sp_hash_t_ref_spread10(512u32)
+            | (sp_hash_t_ref_spread10(512u32) << 1u32)
+            | (sp_hash_t_ref_spread10(512u32) << 2u32))
+
+    // Spread helper matches the bit-by-bit reference for all 1024 values.
+    let k: u32 = 0u32
+    while k < 1024u32 {
+        let f = k.to_f32() / 1023.0f32
+        let code = native_game_bvh_morton3d_u30(f, 0.0f32, 0.0f32)
+        assert code == sp_hash_t_ref_spread10(k)
+        assert (code & 0xC0000000u32) == 0u32
+        k += 1u32
+    }
+}
+
+test "spatial_hash_fast morton3d clamps out of range nan and matches reference" {
+    // Out-of-range values clamp to the cube bounds.
+    assert native_game_bvh_morton3d_u30(-5.0f32, 0.0f32, 0.0f32) == 0u32
+    assert native_game_bvh_morton3d_u30(-1.0f32, 2.0f32, -100.0f32) == 0x12492492u32
+    assert native_game_bvh_morton3d_u30(2.0f32, 1.0f32, 1.0f32) == 0x3FFFFFFFu32
+    assert native_game_bvh_morton3d_u30(1.5f32, 1.5f32, 1.5f32) == 0x3FFFFFFFu32
+
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let ninf = std.f32.from_bits(0xFF800000u32)
+    assert native_game_bvh_morton3d_u30(nan, 0.0f32, 0.0f32) == 0u32
+    assert native_game_bvh_morton3d_u30(1.0f32, nan, 1.0f32) == 0x2DB6DB6Du32
+    assert native_game_bvh_morton3d_u30(inf, ninf, 1.0f32) == 0x2DB6DB6Du32
+
+    // Randomized differential against independent bit-by-bit reference.
+    let s: u32 = 0x2468ACE1u32
+    let i: u64 = 0u64
+    while i < 128u64 {
+        s = sp_hash_t_lcg(s)
+        let x = (s >> 8u32).to_f32() / 16777215.0f32
+        s = sp_hash_t_lcg(s)
+        let y = (s >> 8u32).to_f32() / 16777215.0f32
+        s = sp_hash_t_lcg(s)
+        let z = (s >> 8u32).to_f32() / 16777215.0f32
+        let got = native_game_bvh_morton3d_u30(x, y, z)
+        let ref = sp_hash_t_ref_morton3d(x, y, z)
+        assert got == ref
+        assert got <= 0x3FFFFFFFu32
+        i += 1u64
+    }
+
+    // Distinct corner/axis combinations remain distinct.
+    assert native_game_bvh_morton3d_u30(1.0f32, 0.0f32, 1.0f32)
+        != native_game_bvh_morton3d_u30(1.0f32, 1.0f32, 0.0f32)
+    assert native_game_bvh_morton3d_u30(0.0f32, 1.0f32, 1.0f32)
+        != native_game_bvh_morton3d_u30(1.0f32, 1.0f32, 1.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// 5. Zero-allocation budget enforcement
+// ----------------------------------------------------------------------------
+
+test "spatial_hash_fast zero alloc budget wrappers" {
+    assert sp_hash_t_zero_cell_hash(-3i32, 7i32, -11i32, 31u32)
+        == native_game_spatial_cell_hash(-3i32, 7i32, -11i32, 31u32)
+
+    let pos: [f32; 18] = [
+        -0.5f32, 0.5f32, -0.5f32,
+        1.25f32, 0.0f32, 2.5f32,
+        -3.75f32, -1.25f32, 0.0f32,
+        0.25f32, -0.25f32, 0.25f32,
+        5.0f32, 5.0f32, 5.0f32,
+        -5.0f32, -5.0f32, -5.0f32,
+    ]
+    let heads: [i32; 32] = [0i32; 32]
+    let nexts: [i32; 6] = [0i32; 6]
+    let rc = sp_hash_t_zero_build(pos, 6u32, 1.0f32, 31u32, mut heads, mut nexts)
+    assert rc == 6i32
+
+    let out: [u32; 6] = [0u32; 6]
+    let found = sp_hash_t_zero_query(
+        pos, 6u32, 1.0f32, 31u32, heads, nexts,
+        0.0f32, 0.0f32, 0.0f32, 2.5f32, mut out, 6u32,
+    )
+    assert found >= 0i32
+    assert sp_hash_t_verify_brute(
+        pos, 6u32, 0.0f32, 0.0f32, 0.0f32, 2.5f32, out, found,
+    )
+
+    assert sp_hash_t_zero_morton(1.0f32, 0.0f32, 1.0f32)
+        == 0x2DB6DB6Du32
+    assert sp_hash_t_zero_morton(0.0f32, 0.0f32, 0.0f32) == 0u32
+}

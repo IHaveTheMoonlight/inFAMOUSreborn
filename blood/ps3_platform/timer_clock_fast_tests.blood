@@ -1,0 +1,609 @@
+namespace ps3_platform
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Allocation Budget Tests for
+// timer_clock_fast.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn tclk_t_zero_mul_div(
+    a: u64,
+    b: u64,
+    denom: u64,
+    mut out_q1: [u64],
+) -> i32 {
+    native_plat_mul_div_u64(a, b, denom, mut out_q1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tclk_t_zero_pacer(
+    target_ns: i64,
+    work_ns: i64,
+    max_debt_ns: i64,
+    mut debt_ns1: [i64],
+    mut out_sleep_ns1: [i64],
+) -> i32 {
+    native_plat_frame_pacer_step(
+        target_ns,
+        work_ns,
+        max_debt_ns,
+        mut debt_ns1,
+        mut out_sleep_ns1,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tclk_t_zero_stats(
+    samples_ms: [f32],
+    count: u32,
+    mut out_stats4: [f32],
+) -> i32 {
+    native_plat_frametime_stats_f32(samples_ms, count, mut out_stats4)
+}
+
+priv fn tclk_t_check_mul_div(
+    a: u64,
+    b: u64,
+    denom: u64,
+    expect_q: u64,
+) {
+    let out: [u64; 2] = [0xDEADBEEFDEADBEEFu64; 2]
+    assert native_plat_mul_div_u64(a, b, denom, mut out) == 0i32
+    assert out[0u64] == expect_q
+    assert out[1u64] == 0xDEADBEEFDEADBEEFu64
+}
+
+priv fn tclk_t_check_pacer(
+    target_ns: i64,
+    work_ns: i64,
+    max_debt_ns: i64,
+    debt_in: i64,
+    expect_sleep: i64,
+    expect_debt: i64,
+) {
+    let debt: [i64; 2] = [debt_in, 123456789i64]
+    let sleep: [i64; 2] = [-987654321i64, 555555555i64]
+    assert native_plat_frame_pacer_step(
+        target_ns,
+        work_ns,
+        max_debt_ns,
+        mut debt,
+        mut sleep,
+    ) == 0i32
+    assert sleep[0u64] == expect_sleep
+    assert sleep[1u64] == 555555555i64
+    assert debt[0u64] == expect_debt
+    assert debt[1u64] == 123456789i64
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: exact 64x64 -> 128 -> 64 multiply-divide
+// ----------------------------------------------------------------------------
+
+test "timer_clock_fast mul_div_u64 PS3 timebase large tick conversions" {
+    // PS3 timebase 79_800_000 Hz -> 1_000_000_000 ns:
+    // floor(10^12 * 10^9 / 79_800_000) = 12_531_328_320_802
+    // (the 128-bit product 10^21 is far larger than u64::MAX).
+    tclk_t_check_mul_div(
+        1_000_000_000_000u64,
+        1_000_000_000u64,
+        79_800_000u64,
+        12_531_328_320_802u64,
+    )
+    tclk_t_check_mul_div(
+        10_000_000_000_000u64,
+        1_000_000_000u64,
+        79_800_000u64,
+        125_313_283_208_020u64,
+    )
+
+    // One second of timebase ticks converts exactly to 1e9 ns.
+    tclk_t_check_mul_div(
+        79_800_000u64,
+        1_000_000_000u64,
+        79_800_000u64,
+        1_000_000_000u64,
+    )
+    // Fractional ticks floor toward zero (1 tick = 12.53... ns -> 12).
+    tclk_t_check_mul_div(1u64, 1_000_000_000u64, 79_800_000u64, 12u64)
+    tclk_t_check_mul_div(2u64, 1_000_000_000u64, 79_800_000u64, 25u64)
+    tclk_t_check_mul_div(0u64, 1_000_000_000u64, 79_800_000u64, 0u64)
+}
+
+test "timer_clock_fast mul_div_u64 128-bit edge cases and overflow" {
+    // max u64 * 1 / 1 = max u64.
+    tclk_t_check_mul_div(
+        0xFFFFFFFFFFFFFFFFu64,
+        1u64,
+        1u64,
+        0xFFFFFFFFFFFFFFFFu64,
+    )
+    // max u64 * 2 = 2^65 - 2; hi = 1 < denom = 2, quotient = max u64.
+    tclk_t_check_mul_div(
+        0xFFFFFFFFFFFFFFFFu64,
+        2u64,
+        2u64,
+        0xFFFFFFFFFFFFFFFFu64,
+    )
+    // max u64 * 2 / 3 = floor((2^65 - 2) / 3) = 0xAAAAAAAAAAAAAAAA.
+    tclk_t_check_mul_div(
+        0xFFFFFFFFFFFFFFFFu64,
+        2u64,
+        3u64,
+        0xAAAAAAAAAAAAAAAAu64,
+    )
+    // 2^32 * 2^32 = 2^64 -> hi = 1, lo = 0; divided by 2 = 2^63.
+    tclk_t_check_mul_div(
+        0x100000000u64,
+        0x100000000u64,
+        2u64,
+        0x8000000000000000u64,
+    )
+    // (2^64 - 1)^2 = (2^64 - 2) * 2^64 + 1; divided by (2^64 - 1) = max u64.
+    tclk_t_check_mul_div(
+        0xFFFFFFFFFFFFFFFFu64,
+        0xFFFFFFFFFFFFFFFFu64,
+        0xFFFFFFFFFFFFFFFFu64,
+        0xFFFFFFFFFFFFFFFFu64,
+    )
+    // Full-width random-looking product and divisor.
+    tclk_t_check_mul_div(
+        12345678901234567890u64,
+        9876543210987654321u64,
+        0xFFFFFFFFFFFFFFFFu64,
+        0x5BBB5EDC654C105Du64,
+    )
+
+    // hi >= denom: quotient overflows u64, return -2 and leave output intact.
+    let out: [u64; 2] = [0xDEADBEEFCAFEBABEu64; 2]
+    assert native_plat_mul_div_u64(
+        0x100000000u64,
+        0x100000000u64,
+        1u64,
+        mut out,
+    ) == -2i32
+    assert out[0u64] == 0xDEADBEEFCAFEBABEu64
+    assert out[1u64] == 0xDEADBEEFCAFEBABEu64
+
+    assert native_plat_mul_div_u64(
+        0xFFFFFFFFFFFFFFFFu64,
+        2u64,
+        1u64,
+        mut out,
+    ) == -2i32
+    assert out[0u64] == 0xDEADBEEFCAFEBABEu64
+    assert out[1u64] == 0xDEADBEEFCAFEBABEu64
+
+    assert native_plat_mul_div_u64(
+        0xFFFFFFFFFFFFFFFFu64,
+        0xFFFFFFFFFFFFFFFFu64,
+        0xFFFFFFFFFFFFFFFEu64,
+        mut out,
+    ) == -2i32
+    assert out[0u64] == 0xDEADBEEFCAFEBABEu64
+    assert out[1u64] == 0xDEADBEEFCAFEBABEu64
+}
+
+test "timer_clock_fast mul_div_u64 validation leaves output untouched" {
+    let out: [u64; 2] = [0x1122334455667788u64; 2]
+
+    // Zero denominator is rejected with -1 and no write.
+    assert native_plat_mul_div_u64(
+        10u64,
+        20u64,
+        0u64,
+        mut out,
+    ) == -1i32
+    assert out[0u64] == 0x1122334455667788u64
+    assert out[1u64] == 0x1122334455667788u64
+
+    assert native_plat_mul_div_u64(
+        0xFFFFFFFFFFFFFFFFu64,
+        0xFFFFFFFFFFFFFFFFu64,
+        0u64,
+        mut out,
+    ) == -1i32
+    assert out[0u64] == 0x1122334455667788u64
+    assert out[1u64] == 0x1122334455667788u64
+
+    // Empty output slice is rejected with -1.
+    let empty: [u64; 0] = []
+    assert native_plat_mul_div_u64(10u64, 20u64, 3u64, mut empty) == -1i32
+
+    // A single-slot output is sufficient and only slot 0 is written.
+    let one: [u64; 1] = [0xAAAAAAAAAAAAAAAAu64; 1]
+    assert native_plat_mul_div_u64(7u64, 9u64, 2u64, mut one) == 0i32
+    assert one[0u64] == 31u64
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: frame-pacer debt-carrying step
+// ----------------------------------------------------------------------------
+
+test "timer_clock_fast frame_pacer_step fast overrun and debt absorption" {
+    // 60 Hz target = 16_666_667 ns.
+    // Fast frame: work 10_000_000 ns -> sleep exact remainder, no debt.
+    tclk_t_check_pacer(
+        16_666_667i64,
+        10_000_000i64,
+        50_000_000i64,
+        0i64,
+        6_666_667i64,
+        0i64,
+    )
+    // Exactly on target (raw == 0): sleep 0 and no debt.
+    tclk_t_check_pacer(
+        16_666_667i64,
+        16_666_667i64,
+        50_000_000i64,
+        0i64,
+        0i64,
+        0i64,
+    )
+    // Overrun frame: raw = -3_333_333 -> sleep 0, bounded negative debt.
+    tclk_t_check_pacer(
+        16_666_667i64,
+        20_000_000i64,
+        50_000_000i64,
+        0i64,
+        0i64,
+        -3_333_333i64,
+    )
+    // Next fast frame absorbs the carried debt:
+    // raw = 16_666_667 - 10_000_000 - 3_333_333 = 3_333_334.
+    tclk_t_check_pacer(
+        16_666_667i64,
+        10_000_000i64,
+        50_000_000i64,
+        -3_333_333i64,
+        3_333_334i64,
+        0i64,
+    )
+    // Small overrun.
+    tclk_t_check_pacer(
+        16_666_667i64,
+        17_000_000i64,
+        50_000_000i64,
+        0i64,
+        0i64,
+        -333_333i64,
+    )
+    // Large overrun is clamped to -max_debt_ns.
+    tclk_t_check_pacer(
+        16_666_667i64,
+        100_000_000i64,
+        5_000_000i64,
+        0i64,
+        0i64,
+        -5_000_000i64,
+    )
+    // Existing debt deepens overrun but is still clamped.
+    tclk_t_check_pacer(
+        16_666_667i64,
+        20_000_000i64,
+        5_000_000i64,
+        -3_000_000i64,
+        0i64,
+        -5_000_000i64,
+    )
+    // Zero max debt clamps carried debt to zero.
+    tclk_t_check_pacer(
+        16_666_667i64,
+        20_000_000i64,
+        0i64,
+        0i64,
+        0i64,
+        0i64,
+    )
+    // Positive caller debt adds to raw and is cleared when the frame is fast.
+    tclk_t_check_pacer(
+        16_666_667i64,
+        10_000_000i64,
+        50_000_000i64,
+        2_000_000i64,
+        8_666_667i64,
+        0i64,
+    )
+    // Other frame rates: 30 Hz, 120 Hz, 144 Hz, 240 Hz.
+    tclk_t_check_pacer(
+        33_333_333i64,
+        5_000_000i64,
+        50_000_000i64,
+        0i64,
+        28_333_333i64,
+        0i64,
+    )
+    tclk_t_check_pacer(
+        8_333_333i64,
+        1_000_000i64,
+        50_000_000i64,
+        0i64,
+        7_333_333i64,
+        0i64,
+    )
+    tclk_t_check_pacer(
+        6_944_444i64,
+        2_000_000i64,
+        50_000_000i64,
+        0i64,
+        4_944_444i64,
+        0i64,
+    )
+    tclk_t_check_pacer(
+        4_166_667i64,
+        1_000_000i64,
+        50_000_000i64,
+        0i64,
+        3_166_667i64,
+        0i64,
+    )
+}
+
+test "timer_clock_fast frame_pacer_step validation leaves outputs untouched" {
+    let debt: [i64; 2] = [111i64, 222i64]
+    let sleep: [i64; 2] = [333i64, 444i64]
+
+    // target_ns <= 0 is rejected.
+    assert native_plat_frame_pacer_step(
+        0i64,
+        100i64,
+        100i64,
+        mut debt,
+        mut sleep,
+    ) == -1i32
+    assert debt[0u64] == 111i64
+    assert debt[1u64] == 222i64
+    assert sleep[0u64] == 333i64
+    assert sleep[1u64] == 444i64
+
+    assert native_plat_frame_pacer_step(
+        -1i64,
+        0i64,
+        0i64,
+        mut debt,
+        mut sleep,
+    ) == -1i32
+    assert debt[0u64] == 111i64
+    assert sleep[0u64] == 333i64
+
+    // work_ns < 0 is rejected.
+    assert native_plat_frame_pacer_step(
+        100i64,
+        -1i64,
+        100i64,
+        mut debt,
+        mut sleep,
+    ) == -1i32
+    assert debt[0u64] == 111i64
+    assert sleep[0u64] == 333i64
+
+    // max_debt_ns < 0 is rejected.
+    assert native_plat_frame_pacer_step(
+        100i64,
+        0i64,
+        -1i64,
+        mut debt,
+        mut sleep,
+    ) == -1i32
+    assert debt[0u64] == 111i64
+    assert sleep[0u64] == 333i64
+
+    // Empty debt slice is rejected.
+    let empty_debt: [i64; 0] = []
+    assert native_plat_frame_pacer_step(
+        100i64,
+        0i64,
+        10i64,
+        mut empty_debt,
+        mut sleep,
+    ) == -1i32
+    assert sleep[0u64] == 333i64
+    assert sleep[1u64] == 444i64
+
+    // Empty sleep slice is rejected and debt is untouched.
+    let empty_sleep: [i64; 0] = []
+    assert native_plat_frame_pacer_step(
+        100i64,
+        0i64,
+        10i64,
+        mut debt,
+        mut empty_sleep,
+    ) == -1i32
+    assert debt[0u64] == 111i64
+    assert debt[1u64] == 222i64
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: frame-time statistics over f32 samples
+// ----------------------------------------------------------------------------
+
+test "timer_clock_fast frametime_stats_f32 constant and known samples" {
+    // Constant single sample has stddev exactly 0.0.
+    let constant: [f32; 1] = [16.6667f32]
+    let out: [f32; 6] = [0.0f32; 6]
+    assert native_plat_frametime_stats_f32(constant, 1u32, mut out) == 1i32
+    assert out[0u64] == 16.6667f32
+    assert out[1u64] == 16.6667f32
+    assert out[2u64] == 16.6667f32
+    assert out[3u64] == 0.0f32
+    assert out[4u64] == 0.0f32
+    assert out[5u64] == 0.0f32
+
+    // Constant four-sample trace has zero variance (sum/div by 4 is exact).
+    let constant4: [f32; 4] = [
+        16.6667f32,
+        16.6667f32,
+        16.6667f32,
+        16.6667f32,
+    ]
+    let out4: [f32; 4] = [9.0f32; 4]
+    assert native_plat_frametime_stats_f32(
+        constant4,
+        4u32,
+        mut out4,
+    ) == 4i32
+    assert out4[0u64] == 16.6667f32
+    assert out4[1u64] == 16.6667f32
+    assert out4[2u64] == 16.6667f32
+    assert out4[3u64] == 0.0f32
+
+    // Known [10, 20, 30]: mean = 20, min = 10, max = 30,
+    // population stddev = sqrt(((10-20)^2 + 0 + (30-20)^2) / 3) = sqrt(200/3).
+    let known: [f32; 3] = [10.0f32, 20.0f32, 30.0f32]
+    let known_out: [f32; 4] = [0.0f32; 4]
+    assert native_plat_frametime_stats_f32(
+        known,
+        3u32,
+        mut known_out,
+    ) == 3i32
+    assert known_out[0u64] == 20.0f32
+    assert known_out[1u64] == 10.0f32
+    assert known_out[2u64] == 30.0f32
+    let expect_std = std.f32.sqrt(200.0f32 / 3.0f32)
+    assert std.f32.abs(known_out[3u64] - expect_std) < 0.0001f32
+
+    // Unsorted samples still report correct min/max and count return value.
+    let unsorted: [f32; 5] = [30.0f32, 10.0f32, 20.0f32, 40.0f32, 0.0f32]
+    let unsorted_out: [f32; 4] = [-1.0f32; 4]
+    assert native_plat_frametime_stats_f32(
+        unsorted,
+        5u32,
+        mut unsorted_out,
+    ) == 5i32
+    assert unsorted_out[0u64] == 20.0f32
+    assert unsorted_out[1u64] == 0.0f32
+    assert unsorted_out[2u64] == 40.0f32
+    let expect_unsorted_std = std.f32.sqrt(200.0f32)
+    assert std.f32.abs(unsorted_out[3u64] - expect_unsorted_std) < 0.0001f32
+}
+
+test "timer_clock_fast frametime_stats_f32 rejects invalid input untouched" {
+    let out: [f32; 4] = [123.0f32; 4]
+    let with_nan: [f32; 3] = [10.0f32, std.f32.NAN, 30.0f32]
+    assert native_plat_frametime_stats_f32(
+        with_nan,
+        3u32,
+        mut out,
+    ) == -1i32
+    assert out[0u64] == 123.0f32
+    assert out[1u64] == 123.0f32
+    assert out[2u64] == 123.0f32
+    assert out[3u64] == 123.0f32
+
+    let with_inf: [f32; 3] = [10.0f32, 20.0f32, std.f32.INFINITY]
+    assert native_plat_frametime_stats_f32(
+        with_inf,
+        3u32,
+        mut out,
+    ) == -1i32
+    assert out[0u64] == 123.0f32
+    assert out[1u64] == 123.0f32
+    assert out[2u64] == 123.0f32
+    assert out[3u64] == 123.0f32
+
+    let with_ninf: [f32; 3] = [std.f32.NEG_INFINITY, 20.0f32, 30.0f32]
+    assert native_plat_frametime_stats_f32(
+        with_ninf,
+        3u32,
+        mut out,
+    ) == -1i32
+    assert out[0u64] == 123.0f32
+    assert out[3u64] == 123.0f32
+
+    let with_negative: [f32; 3] = [10.0f32, -0.001f32, 30.0f32]
+    assert native_plat_frametime_stats_f32(
+        with_negative,
+        3u32,
+        mut out,
+    ) == -1i32
+    assert out[0u64] == 123.0f32
+    assert out[1u64] == 123.0f32
+    assert out[2u64] == 123.0f32
+    assert out[3u64] == 123.0f32
+
+    // NaN after valid samples is still rejected before any output write.
+    let late_nan: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, std.f32.NAN]
+    assert native_plat_frametime_stats_f32(
+        late_nan,
+        4u32,
+        mut out,
+    ) == -1i32
+    assert out[0u64] == 123.0f32
+    assert out[1u64] == 123.0f32
+    assert out[2u64] == 123.0f32
+    assert out[3u64] == 123.0f32
+
+    // count == 0 is invalid.
+    let valid: [f32; 3] = [10.0f32, 20.0f32, 30.0f32]
+    assert native_plat_frametime_stats_f32(
+        valid,
+        0u32,
+        mut out,
+    ) == -1i32
+    assert out[0u64] == 123.0f32
+    assert out[3u64] == 123.0f32
+
+    // count exceeds samples length.
+    assert native_plat_frametime_stats_f32(
+        valid,
+        4u32,
+        mut out,
+    ) == -1i32
+    assert out[0u64] == 123.0f32
+    assert out[3u64] == 123.0f32
+
+    // Output slice shorter than 4 slots.
+    let short: [f32; 3] = [7.0f32, 8.0f32, 9.0f32]
+    assert native_plat_frametime_stats_f32(
+        valid,
+        3u32,
+        mut short,
+    ) == -1i32
+    assert short[0u64] == 7.0f32
+    assert short[1u64] == 8.0f32
+    assert short[2u64] == 9.0f32
+
+    // Empty output slice.
+    let empty: [f32; 0] = []
+    assert native_plat_frametime_stats_f32(
+        valid,
+        3u32,
+        mut empty,
+    ) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "timer_clock_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let q: [u64; 1] = [0u64; 1]
+    assert tclk_t_zero_mul_div(
+        1_000_000_000_000u64,
+        1_000_000_000u64,
+        79_800_000u64,
+        mut q,
+    ) == 0i32
+    assert q[0u64] == 12_531_328_320_802u64
+
+    let debt: [i64; 1] = [0i64; 1]
+    let sleep: [i64; 1] = [0i64; 1]
+    assert tclk_t_zero_pacer(
+        16_666_667i64,
+        10_000_000i64,
+        50_000_000i64,
+        mut debt,
+        mut sleep,
+    ) == 0i32
+    assert sleep[0u64] == 6_666_667i64
+    assert debt[0u64] == 0i64
+
+    let samples: [f32; 3] = [10.0f32, 20.0f32, 30.0f32]
+    let stats: [f32; 4] = [0.0f32; 4]
+    assert tclk_t_zero_stats(samples, 3u32, mut stats) == 3i32
+    assert stats[0u64] == 20.0f32
+    assert stats[1u64] == 10.0f32
+    assert stats[2u64] == 30.0f32
+    let expect_std = std.f32.sqrt(200.0f32 / 3.0f32)
+    assert std.f32.abs(stats[3u64] - expect_std) < 0.0001f32
+}

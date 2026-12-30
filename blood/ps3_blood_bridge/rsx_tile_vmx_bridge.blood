@@ -1,0 +1,248 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable cellGcm
+// Tile/ZCull, PPU VMX permute/pack, and trophy/PARAM.SFO kernels in
+// ps3_rsx_core, ps3_ppu and ps3_hle_system.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_tile_vmx_fast_kernel_addr() and call them directly on the hot path.
+//
+// Slot table (blood_tile_vmx_fast_kernel_count() == 12):
+//   0  blood_tvmx_tile_find_region_fast        ps3_rsx_core.native_rsx_tile_find_region
+//   1  blood_tvmx_zcull_find_region_fast       ps3_rsx_core.native_rsx_zcull_find_region
+//   2  blood_tvmx_gcm_align_tiled_pitch_fast   ps3_rsx_core.native_rsx_gcm_align_tiled_pitch
+//   3  blood_tvmx_gcm_surface_byte_size_fast   ps3_rsx_core.native_rsx_gcm_surface_byte_size
+//   4  blood_tvmx_ppu_vperm_batch_fast         ps3_ppu.native_ppu_vperm_batch
+//   5  blood_tvmx_ppu_vpkswss_be_batch_fast    ps3_ppu.native_ppu_vpkswss_be_batch
+//   6  blood_tvmx_ppu_vpkshus_be_batch_fast    ps3_ppu.native_ppu_vpkshus_be_batch
+//   7  blood_tvmx_ppu_vsldoi_batch_fast        ps3_ppu.native_ppu_vsldoi_batch
+//   8  blood_tvmx_sys_trophy_unlock_set_fast   ps3_hle_system.native_sys_trophy_unlock_set
+//   9  blood_tvmx_sys_trophy_bitmap_stats_fast ps3_hle_system.native_sys_trophy_bitmap_stats
+//  10  blood_tvmx_sys_sfo_validate_header_fast ps3_hle_system.native_sys_sfo_validate_header
+//  11  blood_tvmx_sys_crc32_ieee_fast          ps3_hle_system.native_sys_crc32_ieee
+// ============================================================================
+
+extern service TileVmxFastKernels {
+    @c_symbol("blood_tvmx_tile_find_region_fast")
+    fn tile_find_region_fast() -> std.ffi.CFn<fn([u32], u32, mut [u32]) -> i32>
+    @c_symbol("blood_tvmx_zcull_find_region_fast")
+    fn zcull_find_region_fast() -> std.ffi.CFn<fn([u32], u32, mut [u32]) -> i32>
+    @c_symbol("blood_tvmx_gcm_align_tiled_pitch_fast")
+    fn gcm_align_tiled_pitch_fast() -> std.ffi.CFn<fn(u32) -> i32>
+    @c_symbol("blood_tvmx_gcm_surface_byte_size_fast")
+    fn gcm_surface_byte_size_fast() -> std.ffi.CFn<fn(u32, u32, u32, u32, mut [u64]) -> i32>
+    @c_symbol("blood_tvmx_ppu_vperm_batch_fast")
+    fn ppu_vperm_batch_fast() -> std.ffi.CFn<fn([u8], [u8], [u8], mut [u8], u32) -> i32>
+    @c_symbol("blood_tvmx_ppu_vpkswss_be_batch_fast")
+    fn ppu_vpkswss_be_batch_fast() -> std.ffi.CFn<fn([u8], [u8], mut [u8], u32) -> i32>
+    @c_symbol("blood_tvmx_ppu_vpkshus_be_batch_fast")
+    fn ppu_vpkshus_be_batch_fast() -> std.ffi.CFn<fn([u8], [u8], mut [u8], u32) -> i32>
+    @c_symbol("blood_tvmx_ppu_vsldoi_batch_fast")
+    fn ppu_vsldoi_batch_fast() -> std.ffi.CFn<fn([u8], [u8], mut [u8], u32, u32) -> i32>
+    @c_symbol("blood_tvmx_sys_trophy_unlock_set_fast")
+    fn sys_trophy_unlock_set_fast() -> std.ffi.CFn<fn(mut [u64], u32, u32) -> i32>
+    @c_symbol("blood_tvmx_sys_trophy_bitmap_stats_fast")
+    fn sys_trophy_bitmap_stats_fast() -> std.ffi.CFn<fn([u64], [u8], u32, mut [u32]) -> i32>
+    @c_symbol("blood_tvmx_sys_sfo_validate_header_fast")
+    fn sys_sfo_validate_header_fast() -> std.ffi.CFn<fn([u8], u32, mut [u32]) -> i32>
+    @c_symbol("blood_tvmx_sys_crc32_ieee_fast")
+    fn sys_crc32_ieee_fast() -> std.ffi.CFn<fn([u8], u32, u32) -> u32>
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_core: cellGcm Tile/ZCull region lookup, pitch alignment, surface size
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_tvmx_tile_find_region_fast", signal_safe: true)
+pub fn tvmx_br_tile_find_region_fast(
+    tile_table90: [u32],
+    vram_offset: u32,
+    mut out_info4: [u32],
+) -> i32 {
+    ps3_rsx_core.native_rsx_tile_find_region(tile_table90, vram_offset, mut out_info4)
+}
+
+@c_fn("blood_tvmx_zcull_find_region_fast", signal_safe: true)
+pub fn tvmx_br_zcull_find_region_fast(
+    zcull_table48: [u32],
+    vram_offset: u32,
+    mut out_info4: [u32],
+) -> i32 {
+    ps3_rsx_core.native_rsx_zcull_find_region(zcull_table48, vram_offset, mut out_info4)
+}
+
+@c_fn("blood_tvmx_gcm_align_tiled_pitch_fast", signal_safe: true)
+pub fn tvmx_br_gcm_align_tiled_pitch_fast(raw_pitch: u32) -> i32 {
+    ps3_rsx_core.native_rsx_gcm_align_tiled_pitch(raw_pitch)
+}
+
+@c_fn("blood_tvmx_gcm_surface_byte_size_fast", signal_safe: true)
+pub fn tvmx_br_gcm_surface_byte_size_fast(
+    width: u32,
+    height: u32,
+    bpp: u32,
+    tiled: u32,
+    mut out_pitch_size2: [u64],
+) -> i32 {
+    ps3_rsx_core.native_rsx_gcm_surface_byte_size(
+        width,
+        height,
+        bpp,
+        tiled,
+        mut out_pitch_size2,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_ppu: VMX/AltiVec vperm, vpkswss, vpkshus and vsldoi batches
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_tvmx_ppu_vperm_batch_fast", signal_safe: true)
+pub fn tvmx_br_ppu_vperm_batch_fast(
+    va: [u8],
+    vb: [u8],
+    vc: [u8],
+    mut vd: [u8],
+    qword_count: u32,
+) -> i32 {
+    ps3_ppu.native_ppu_vperm_batch(va, vb, vc, mut vd, qword_count)
+}
+
+@c_fn("blood_tvmx_ppu_vpkswss_be_batch_fast", signal_safe: true)
+pub fn tvmx_br_ppu_vpkswss_be_batch_fast(
+    va_be: [u8],
+    vb_be: [u8],
+    mut vd_be: [u8],
+    qword_count: u32,
+) -> i32 {
+    ps3_ppu.native_ppu_vpkswss_be_batch(va_be, vb_be, mut vd_be, qword_count)
+}
+
+@c_fn("blood_tvmx_ppu_vpkshus_be_batch_fast", signal_safe: true)
+pub fn tvmx_br_ppu_vpkshus_be_batch_fast(
+    va_be: [u8],
+    vb_be: [u8],
+    mut vd_be: [u8],
+    qword_count: u32,
+) -> i32 {
+    ps3_ppu.native_ppu_vpkshus_be_batch(va_be, vb_be, mut vd_be, qword_count)
+}
+
+@c_fn("blood_tvmx_ppu_vsldoi_batch_fast", signal_safe: true)
+pub fn tvmx_br_ppu_vsldoi_batch_fast(
+    va: [u8],
+    vb: [u8],
+    mut vd: [u8],
+    shb: u32,
+    qword_count: u32,
+) -> i32 {
+    ps3_ppu.native_ppu_vsldoi_batch(va, vb, mut vd, shb, qword_count)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_system: trophy unlock/bitmap stats, PARAM.SFO header, CRC32 IEEE
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_tvmx_sys_trophy_unlock_set_fast", signal_safe: true)
+pub fn tvmx_br_sys_trophy_unlock_set_fast(
+    mut bitmap2: [u64],
+    trophy_id: u32,
+    total_trophies: u32,
+) -> i32 {
+    ps3_hle_system.native_sys_trophy_unlock_set(mut bitmap2, trophy_id, total_trophies)
+}
+
+@c_fn("blood_tvmx_sys_trophy_bitmap_stats_fast", signal_safe: true)
+pub fn tvmx_br_sys_trophy_bitmap_stats_fast(
+    bitmap2: [u64],
+    grades: [u8],
+    total_trophies: u32,
+    mut out_stats: [u32],
+) -> i32 {
+    ps3_hle_system.native_sys_trophy_bitmap_stats(
+        bitmap2,
+        grades,
+        total_trophies,
+        mut out_stats,
+    )
+}
+
+@c_fn("blood_tvmx_sys_sfo_validate_header_fast", signal_safe: true)
+pub fn tvmx_br_sys_sfo_validate_header_fast(
+    buf: [u8],
+    len: u32,
+    mut out_hdr: [u32],
+) -> i32 {
+    ps3_hle_system.native_sys_sfo_validate_header(buf, len, mut out_hdr)
+}
+
+@c_fn("blood_tvmx_sys_crc32_ieee_fast", signal_safe: true)
+pub fn tvmx_br_sys_crc32_ieee_fast(data: [u8], len: u32, seed: u32) -> u32 {
+    ps3_hle_system.native_sys_crc32_ieee(data, len, seed)
+}
+
+@export("blood_tile_vmx_fast_kernel_addr")
+pub fn blood_tile_vmx_fast_kernel_addr(slot: u32) -> u64 needs { TileVmxFastKernels } {
+    match slot {
+        0u32 => TileVmxFastKernels.tile_find_region_fast().raw(),
+        1u32 => TileVmxFastKernels.zcull_find_region_fast().raw(),
+        2u32 => TileVmxFastKernels.gcm_align_tiled_pitch_fast().raw(),
+        3u32 => TileVmxFastKernels.gcm_surface_byte_size_fast().raw(),
+        4u32 => TileVmxFastKernels.ppu_vperm_batch_fast().raw(),
+        5u32 => TileVmxFastKernels.ppu_vpkswss_be_batch_fast().raw(),
+        6u32 => TileVmxFastKernels.ppu_vpkshus_be_batch_fast().raw(),
+        7u32 => TileVmxFastKernels.ppu_vsldoi_batch_fast().raw(),
+        8u32 => TileVmxFastKernels.sys_trophy_unlock_set_fast().raw(),
+        9u32 => TileVmxFastKernels.sys_trophy_bitmap_stats_fast().raw(),
+        10u32 => TileVmxFastKernels.sys_sfo_validate_header_fast().raw(),
+        11u32 => TileVmxFastKernels.sys_crc32_ieee_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_tile_vmx_fast_kernel_count")
+pub fn blood_tile_vmx_fast_kernel_count() -> u32 {
+    12u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "rsx_tile_vmx_bridge kernel count and addr table" {
+    assert blood_tile_vmx_fast_kernel_count() == 12u32
+    provide { TileVmxFastKernels } {
+        let s: u32 = 0u32
+        while s < 12u32 {
+            assert blood_tile_vmx_fast_kernel_addr(s) != 0u64
+            s += 1u32
+        }
+        assert blood_tile_vmx_fast_kernel_addr(12u32) == 0u64
+        assert blood_tile_vmx_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "rsx_tile_vmx_bridge smoke gcm align and ppu vsldoi" {
+    assert tvmx_br_gcm_align_tiled_pitch_fast(0u32) == -1i32
+    assert tvmx_br_gcm_align_tiled_pitch_fast(1u32) == 0x200i32
+    assert tvmx_br_gcm_align_tiled_pitch_fast(0x201u32) == 0x300i32
+    assert tvmx_br_gcm_align_tiled_pitch_fast(0x1401u32) == 0x1800i32
+    assert tvmx_br_gcm_align_tiled_pitch_fast(0x10001u32) == -1i32
+
+    let va: [u8; 16] = [
+        0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+        0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8,
+    ]
+    let vb: [u8; 16] = [
+        0x80u8, 0x81u8, 0x82u8, 0x83u8, 0x84u8, 0x85u8, 0x86u8, 0x87u8,
+        0x88u8, 0x89u8, 0x8Au8, 0x8Bu8, 0x8Cu8, 0x8Du8, 0x8Eu8, 0x8Fu8,
+    ]
+    let vd: [u8; 16] = [0xA5u8; 16]
+    assert tvmx_br_ppu_vsldoi_batch_fast(va, vb, mut vd, 4u32, 1u32) == 1i32
+    assert vd[0] == 0x04u8
+    assert vd[11] == 0x0Fu8
+    assert vd[12] == 0x80u8
+    assert vd[15] == 0x83u8
+}

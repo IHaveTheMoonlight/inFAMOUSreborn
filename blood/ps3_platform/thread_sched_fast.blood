@@ -1,0 +1,244 @@
+namespace ps3_platform
+
+// ============================================================================
+// Portable Zero-Allocation Work-Stealing Deque, Adaptive Backoff &
+// Core-Affinity Distribution Kernels
+//
+// Hardware-agnostic scalar kernels that operate on caller-provided slices
+// only. No SIMD, atomics, OS calls, architecture-specific intrinsics or
+// host-endianness assumptions are used, so results are identical on every
+// CPU architecture (x86-64, ARM64, RISC-V) and core count. Every public
+// kernel is annotated with `@budget(max_heap_allocs: 0)` and
+// `@overflow(wrap)`, validates all slice bounds upfront, and returns -1
+// without modifying outputs on invalid input.
+// ============================================================================
+
+// Adaptive backoff action identifiers written into out_plan[0].
+pub const PLAT_BACKOFF_PAUSE: u32 = 0u32
+pub const PLAT_BACKOFF_YIELD: u32 = 1u32
+pub const PLAT_BACKOFF_PARK_US: u32 = 2u32
+
+// ----------------------------------------------------------------------------
+// 1. Chase-Lev work-stealing deque push step.
+//
+// `state` holds two free-running wrapping u64 indices:
+//   state[0] = top     (thieves steal FIFO from here)
+//   state[1] = bottom  (owner pushes/pops LIFO at the end)
+//
+// The logical occupancy is the wrapping difference interpreted as a signed
+// 64-bit value: `bottom.wrapping_sub(top).to_i64()`. This makes wrap-around
+// across 0xFFFFFFFFFFFFFFFF seamless while still detecting full/inconsistent
+// states.
+//
+// Validates `state.len() >= 2`, `out_slot.len() >= 1`, and `cap` is a
+// power-of-two >= 2; returns -1 without writing anything otherwise.
+// Returns 0 (without writing anything) when the deque is full (`size >= cap`)
+// or inconsistent (`size < 0`). On success writes the ring slot index
+// `(bottom as u32) & (cap - 1)` into `out_slot[0]`, advances `bottom` by one
+// (wrapping), and returns 1.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_plat_wsdeque_push_step(
+    mut state: [u64],
+    cap: u32,
+    mut out_slot: [u32],
+) -> i32 {
+    if state.len() < 2u64 || out_slot.len() < 1u64 {
+        return -1i32
+    }
+    if cap < 2u32 || (cap & (cap - 1u32)) != 0u32 {
+        return -1i32
+    }
+
+    let top = state[0u64]
+    let bottom = state[1u64]
+    let size = bottom.wrapping_sub(top).to_i64()
+    if size < 0i64 || size >= cap.to_i64() {
+        return 0i32
+    }
+
+    out_slot[0u64] = bottom.to_u32() & (cap - 1u32)
+    state[1u64] = bottom.wrapping_add(1u64)
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Chase-Lev work-stealing deque pop (owner) or steal (thief) step.
+//
+// `is_steal == 0`: owner LIFO pop from `bottom - 1`. When non-empty,
+// decrements `bottom` (wrapping), writes `(new_bottom as u32) & (cap - 1)`
+// into `out_slot[0]`, and returns 1.
+//
+// `is_steal != 0`: thief FIFO steal from `top`. When non-empty, writes
+// `(top as u32) & (cap - 1)` into `out_slot[0]`, increments `top`
+// (wrapping), and returns 1.
+//
+// Validates `state.len() >= 2`, `out_slot.len() >= 1`, and `cap` is a
+// power-of-two >= 2; returns -1 without writing anything otherwise.
+// Returns 0 (without writing anything) when empty or inconsistent
+// (`size <= 0`).
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_plat_wsdeque_pop_or_steal(
+    mut state: [u64],
+    cap: u32,
+    is_steal: u32,
+    mut out_slot: [u32],
+) -> i32 {
+    if state.len() < 2u64 || out_slot.len() < 1u64 {
+        return -1i32
+    }
+    if cap < 2u32 || (cap & (cap - 1u32)) != 0u32 {
+        return -1i32
+    }
+
+    let top = state[0u64]
+    let bottom = state[1u64]
+    let size = bottom.wrapping_sub(top).to_i64()
+    if size <= 0i64 {
+        return 0i32
+    }
+
+    if is_steal == 0u32 {
+        let new_bottom = bottom.wrapping_sub(1u64)
+        out_slot[0u64] = new_bottom.to_u32() & (cap - 1u32)
+        state[1u64] = new_bottom
+        return 1i32
+    }
+
+    out_slot[0u64] = top.to_u32() & (cap - 1u32)
+    state[0u64] = top.wrapping_add(1u64)
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Portable adaptive 3-tier backoff plan.
+//
+// Writes `[action, param]` into `out_plan[0..2]`:
+//   Tier 0 (spin pause): `spin_iter < pause_limit`, where pause_limit is
+//           16 for latency-sensitive callers and 8 otherwise, halved when
+//           `contended_waiters >= 4`. Action PLAT_BACKOFF_PAUSE with
+//           `param = min(1 << min(spin_iter, 4), 16)` pause iterations.
+//   Tier 1 (OS yield): `spin_iter < pause_limit + 8`. Action
+//           PLAT_BACKOFF_YIELD with `param = 1`.
+//   Tier 2 (timed park): action PLAT_BACKOFF_PARK_US with
+//           `param = min(50 << min(spin_iter - (pause_limit + 8), 4), 1000)`
+//           microseconds, capped at 250 when latency-sensitive.
+//
+// Returns 1 on success, or -1 without writing output when `out_plan` has
+// fewer than 2 slots.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_plat_adaptive_backoff_plan(
+    spin_iter: u32,
+    contended_waiters: u32,
+    latency_sensitive: u32,
+    mut out_plan: [u32],
+) -> i32 {
+    if out_plan.len() < 2u64 {
+        return -1i32
+    }
+
+    let is_latency = latency_sensitive != 0u32
+    let base_limit: u32 = if is_latency { 16u32 } else { 8u32 }
+    let pause_limit: u32 = if contended_waiters >= 4u32 {
+        base_limit / 2u32
+    } else {
+        base_limit
+    }
+
+    if spin_iter < pause_limit {
+        let shift = if spin_iter < 4u32 { spin_iter } else { 4u32 }
+        let param = 1u32 << shift
+        if param > 16u32 {
+            param = 16u32
+        }
+        out_plan[0u64] = PLAT_BACKOFF_PAUSE
+        out_plan[1u64] = param
+        return 1i32
+    }
+
+    let yield_limit = pause_limit + 8u32
+    if spin_iter < yield_limit {
+        out_plan[0u64] = PLAT_BACKOFF_YIELD
+        out_plan[1u64] = 1u32
+        return 1i32
+    }
+
+    let over = spin_iter - yield_limit
+    let shift = if over < 4u32 { over } else { 4u32 }
+    let park = 50u32 << shift
+    if park > 1000u32 {
+        park = 1000u32
+    }
+    if is_latency && park > 250u32 {
+        park = 250u32
+    }
+    out_plan[0u64] = PLAT_BACKOFF_PARK_US
+    out_plan[1u64] = park
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 4. Core-affinity worker distribution.
+//
+// Distributes `worker_count` workers evenly (round-robin) across the set bits
+// of `avail_mask` (up to 64 cores), writing each worker's assigned core id
+// (0..63) into `out_cores[0..worker_count]`.
+//
+// When `reserve_lowest_core != 0` and `avail_mask` has at least two set bits,
+// the lowest set bit is cleared (`avail_mask & (avail_mask - 1)`) so the
+// main/PPU thread keeps a dedicated core; otherwise all set bits are used.
+//
+// Returns `worker_count` on success (0 for an empty worker list). Returns -1
+// without writing output when `worker_count > 0` and `avail_mask == 0`, or
+// when `out_cores` has fewer than `worker_count` slots.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_plat_affinity_distribute(
+    avail_mask: u64,
+    worker_count: u32,
+    reserve_lowest_core: u32,
+    mut out_cores: [u32],
+) -> i32 {
+    if out_cores.len() < worker_count.to_u64() {
+        return -1i32
+    }
+    if worker_count == 0u32 {
+        return 0i32
+    }
+    if avail_mask == 0u64 {
+        return -1i32
+    }
+
+    let mask = avail_mask
+    if reserve_lowest_core != 0u32 {
+        let remaining = mask & mask.wrapping_sub(1u64)
+        if remaining != 0u64 {
+            mask = remaining
+        }
+    }
+
+    // Collect the ascending core ids of the remaining set bits on the stack.
+    let cores: [u32; 64] = [0u32; 64]
+    let ncores: u32 = 0u32
+    let bit: u32 = 0u32
+    while bit < 64u32 {
+        if ((mask >> bit.to_u64()) & 1u64) != 0u64 {
+            cores[ncores.to_u64()] = bit
+            ncores += 1u32
+        }
+        bit += 1u32
+    }
+
+    let i: u32 = 0u32
+    while i < worker_count {
+        out_cores[i.to_u64()] = cores[(i % ncores).to_u64()]
+        i += 1u32
+    }
+    worker_count.to_i32()
+}

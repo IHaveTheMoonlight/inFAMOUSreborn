@@ -1,0 +1,610 @@
+namespace ps3_platform
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for thread_sched_fast.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn tsched_t_zero_push(mut state: [u64], cap: u32, mut out_slot: [u32]) -> i32 {
+    native_plat_wsdeque_push_step(mut state, cap, mut out_slot)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tsched_t_zero_pop_steal(
+    mut state: [u64],
+    cap: u32,
+    is_steal: u32,
+    mut out_slot: [u32],
+) -> i32 {
+    native_plat_wsdeque_pop_or_steal(mut state, cap, is_steal, mut out_slot)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tsched_t_zero_backoff(
+    spin_iter: u32,
+    contended_waiters: u32,
+    latency_sensitive: u32,
+    mut out_plan: [u32],
+) -> i32 {
+    native_plat_adaptive_backoff_plan(
+        spin_iter,
+        contended_waiters,
+        latency_sensitive,
+        mut out_plan,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tsched_t_zero_affinity(
+    avail_mask: u64,
+    worker_count: u32,
+    reserve_lowest_core: u32,
+    mut out_cores: [u32],
+) -> i32 {
+    native_plat_affinity_distribute(
+        avail_mask,
+        worker_count,
+        reserve_lowest_core,
+        mut out_cores,
+    )
+}
+
+priv fn tsched_t_expect_backoff(
+    spin_iter: u32,
+    contended_waiters: u32,
+    latency_sensitive: u32,
+    expect_action: u32,
+    expect_param: u32,
+) {
+    let plan: [u32; 4] = [0xDEADBEEFu32; 4]
+    let rc = native_plat_adaptive_backoff_plan(
+        spin_iter,
+        contended_waiters,
+        latency_sensitive,
+        mut plan,
+    )
+    assert rc == 1i32
+    assert plan[0u64] == expect_action
+    assert plan[1u64] == expect_param
+    assert plan[2u64] == 0xDEADBEEFu32
+    assert plan[3u64] == 0xDEADBEEFu32
+}
+
+priv fn tsched_t_expect_cores(
+    avail_mask: u64,
+    worker_count: u32,
+    reserve_lowest_core: u32,
+    expected: [u32],
+) {
+    let out: [u32; 8] = [0xDEADBEEFu32; 8]
+    let rc = native_plat_affinity_distribute(
+        avail_mask,
+        worker_count,
+        reserve_lowest_core,
+        mut out,
+    )
+    assert rc == worker_count.to_i32()
+    let i: u64 = 0u64
+    while i < worker_count.to_u64() {
+        assert out[i] == expected[i]
+        i += 1u64
+    }
+    if worker_count < 8u32 {
+        assert out[worker_count.to_u64()] == 0xDEADBEEFu32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1 & 2: Chase-Lev work-stealing deque push / pop / steal
+// ----------------------------------------------------------------------------
+
+test "thread_sched_fast wsdeque push pop steal ordering" {
+    let state: [u64; 2] = [0u64, 0u64]
+    let out: [u32; 1] = [0xDEADBEEFu32]
+
+    // Push three items: slots 0, 1, 2; bottom advances to 3.
+    assert native_plat_wsdeque_push_step(mut state, 8u32, mut out) == 1i32
+    assert out[0] == 0u32
+    assert state[0] == 0u64
+    assert state[1] == 1u64
+
+    assert native_plat_wsdeque_push_step(mut state, 8u32, mut out) == 1i32
+    assert out[0] == 1u32
+    assert state[1] == 2u64
+
+    assert native_plat_wsdeque_push_step(mut state, 8u32, mut out) == 1i32
+    assert out[0] == 2u32
+    assert state[1] == 3u64
+
+    // Owner LIFO pop returns the most recently pushed slot (2).
+    assert native_plat_wsdeque_pop_or_steal(mut state, 8u32, 0u32, mut out) == 1i32
+    assert out[0] == 2u32
+    assert state[0] == 0u64
+    assert state[1] == 2u64
+
+    // Thief FIFO steals take the oldest slots first (0, then 1).
+    assert native_plat_wsdeque_pop_or_steal(mut state, 8u32, 1u32, mut out) == 1i32
+    assert out[0] == 0u32
+    assert state[0] == 1u64
+    assert state[1] == 2u64
+
+    assert native_plat_wsdeque_pop_or_steal(mut state, 8u32, 1u32, mut out) == 1i32
+    assert out[0] == 1u32
+    assert state[0] == 2u64
+    assert state[1] == 2u64
+
+    // Empty: both pop and steal return 0 and leave state/output untouched.
+    out[0] = 0xCAFEBABEu32
+    assert native_plat_wsdeque_pop_or_steal(mut state, 8u32, 0u32, mut out) == 0i32
+    assert out[0] == 0xCAFEBABEu32
+    assert native_plat_wsdeque_pop_or_steal(mut state, 8u32, 1u32, mut out) == 0i32
+    assert out[0] == 0xCAFEBABEu32
+    assert state[0] == 2u64
+    assert state[1] == 2u64
+
+    // Interleaved owner pop / push on a wrapping ring of capacity 4.
+    // Indices top=3..6 map to slots 3,0,1,2.
+    let st2: [u64; 2] = [3u64, 7u64]
+    assert native_plat_wsdeque_pop_or_steal(mut st2, 4u32, 0u32, mut out) == 1i32
+    assert out[0] == 2u32
+    assert st2[0] == 3u64
+    assert st2[1] == 6u64
+    assert native_plat_wsdeque_push_step(mut st2, 4u32, mut out) == 1i32
+    assert out[0] == 2u32
+    assert st2[1] == 7u64
+    assert native_plat_wsdeque_pop_or_steal(mut st2, 4u32, 1u32, mut out) == 1i32
+    assert out[0] == 3u32
+    assert st2[0] == 4u64
+    assert native_plat_wsdeque_pop_or_steal(mut st2, 4u32, 0u32, mut out) == 1i32
+    assert out[0] == 2u32
+    assert st2[1] == 6u64
+    assert native_plat_wsdeque_pop_or_steal(mut st2, 4u32, 1u32, mut out) == 1i32
+    assert out[0] == 0u32
+    assert st2[0] == 5u64
+    assert native_plat_wsdeque_pop_or_steal(mut st2, 4u32, 1u32, mut out) == 1i32
+    assert out[0] == 1u32
+    assert st2[0] == 6u64
+    assert st2[0] == st2[1]
+}
+
+test "thread_sched_fast wsdeque full empty and inconsistent states" {
+    // Fill capacity 4 completely; the fifth push returns 0 untouched.
+    let state: [u64; 2] = [0u64, 0u64]
+    let out: [u32; 1] = [0xDEADBEEFu32]
+    let i: u32 = 0u32
+    while i < 4u32 {
+        assert native_plat_wsdeque_push_step(mut state, 4u32, mut out) == 1i32
+        assert out[0] == i
+        i += 1u32
+    }
+    assert state[1] == 4u64
+    out[0] = 0xDEADBEEFu32
+    assert native_plat_wsdeque_push_step(mut state, 4u32, mut out) == 0i32
+    assert out[0] == 0xDEADBEEFu32
+    assert state[0] == 0u64
+    assert state[1] == 4u64
+
+    // Pop all four LIFO: slots 3,2,1,0.
+    let j: u32 = 0u32
+    while j < 4u32 {
+        assert native_plat_wsdeque_pop_or_steal(mut state, 4u32, 0u32, mut out) == 1i32
+        assert out[0] == 3u32 - j
+        j += 1u32
+    }
+    assert state[0] == 0u64
+    assert state[1] == 0u64
+    out[0] = 0xDEADBEEFu32
+    assert native_plat_wsdeque_pop_or_steal(mut state, 4u32, 0u32, mut out) == 0i32
+    assert native_plat_wsdeque_pop_or_steal(mut state, 4u32, 1u32, mut out) == 0i32
+    assert out[0] == 0xDEADBEEFu32
+    assert native_plat_wsdeque_push_step(mut state, 4u32, mut out) == 1i32
+    assert out[0] == 0u32
+
+    // Inconsistent negative occupancy (top ahead of bottom): no-op for all.
+    let neg: [u64; 2] = [5u64, 3u64]
+    out[0] = 0xDEADBEEFu32
+    assert native_plat_wsdeque_push_step(mut neg, 8u32, mut out) == 0i32
+    assert native_plat_wsdeque_pop_or_steal(mut neg, 8u32, 0u32, mut out) == 0i32
+    assert native_plat_wsdeque_pop_or_steal(mut neg, 8u32, 1u32, mut out) == 0i32
+    assert neg[0] == 5u64
+    assert neg[1] == 3u64
+    assert out[0] == 0xDEADBEEFu32
+
+    // Wrapped negative occupancy: top=0, bottom=0xFFFFFFFFFFFFFFFF -> size=-1.
+    let negw: [u64; 2] = [0u64, 0xFFFFFFFFFFFFFFFFu64]
+    assert native_plat_wsdeque_push_step(mut negw, 8u32, mut out) == 0i32
+    assert native_plat_wsdeque_pop_or_steal(mut negw, 8u32, 0u32, mut out) == 0i32
+    assert native_plat_wsdeque_pop_or_steal(mut negw, 8u32, 1u32, mut out) == 0i32
+    assert negw[0] == 0u64
+    assert negw[1] == 0xFFFFFFFFFFFFFFFFu64
+    assert out[0] == 0xDEADBEEFu32
+
+    // Full wrapped deque: top=-4, bottom=0, cap=4 -> size=4.
+    let fullw: [u64; 2] = [0xFFFFFFFFFFFFFFFCu64, 0u64]
+    assert native_plat_wsdeque_push_step(mut fullw, 4u32, mut out) == 0i32
+    assert out[0] == 0xDEADBEEFu32
+    assert native_plat_wsdeque_pop_or_steal(mut fullw, 4u32, 0u32, mut out) == 1i32
+    assert out[0] == 3u32
+    assert fullw[1] == 0xFFFFFFFFFFFFFFFFu64
+    assert native_plat_wsdeque_pop_or_steal(mut fullw, 4u32, 1u32, mut out) == 1i32
+    assert out[0] == 0u32
+    assert fullw[0] == 0xFFFFFFFFFFFFFFFDu64
+}
+
+test "thread_sched_fast wsdeque u64 wraparound" {
+    // top=-2, bottom=-1 (0xFFFFFFFFFFFFFFFE / 0xFFFFFFFFFFFFFFFF): one item.
+    let state: [u64; 2] = [0xFFFFFFFFFFFFFFFEu64, 0xFFFFFFFFFFFFFFFFu64]
+    let out: [u32; 1] = [0u32]
+
+    // Push at bottom=-1 uses slot (-1 & 7)=7 and wraps bottom to 0.
+    assert native_plat_wsdeque_push_step(mut state, 8u32, mut out) == 1i32
+    assert out[0] == 7u32
+    assert state[0] == 0xFFFFFFFFFFFFFFFEu64
+    assert state[1] == 0u64
+
+    // Second push at bottom=0 uses slot 0, bottom=1.
+    assert native_plat_wsdeque_push_step(mut state, 8u32, mut out) == 1i32
+    assert out[0] == 0u32
+    assert state[1] == 1u64
+
+    // Owner pop unwraps bottom 1 -> 0 and returns slot 0.
+    assert native_plat_wsdeque_pop_or_steal(mut state, 8u32, 0u32, mut out) == 1i32
+    assert out[0] == 0u32
+    assert state[1] == 0u64
+
+    // Thief steals slot (-2 & 7)=6, then slot (-1 & 7)=7 and wraps top to 0.
+    assert native_plat_wsdeque_pop_or_steal(mut state, 8u32, 1u32, mut out) == 1i32
+    assert out[0] == 6u32
+    assert state[0] == 0xFFFFFFFFFFFFFFFFu64
+    assert native_plat_wsdeque_pop_or_steal(mut state, 8u32, 1u32, mut out) == 1i32
+    assert out[0] == 7u32
+    assert state[0] == 0u64
+    assert state[0] == state[1]
+
+    // Single item straddling the wrap point: top=-1, bottom=0.
+    let one: [u64; 2] = [0xFFFFFFFFFFFFFFFFu64, 0u64]
+    assert native_plat_wsdeque_push_step(mut one, 8u32, mut out) == 1i32
+    assert out[0] == 0u32
+    assert one[1] == 1u64
+    assert native_plat_wsdeque_pop_or_steal(mut one, 8u32, 0u32, mut out) == 1i32
+    assert out[0] == 0u32
+    assert one[1] == 0u64
+    assert native_plat_wsdeque_pop_or_steal(mut one, 8u32, 1u32, mut out) == 1i32
+    assert out[0] == 7u32
+    assert one[0] == 0u64
+    assert one[0] == one[1]
+
+    // Near-full across wrap with cap 8: top=-8, bottom=-1 -> size=7.
+    let big: [u64; 2] = [0xFFFFFFFFFFFFFFF8u64, 0xFFFFFFFFFFFFFFFFu64]
+    assert native_plat_wsdeque_push_step(mut big, 8u32, mut out) == 1i32
+    assert out[0] == 7u32
+    assert big[1] == 0u64
+    // Now size=8 == cap: full.
+    assert native_plat_wsdeque_push_step(mut big, 8u32, mut out) == 0i32
+    assert big[1] == 0u64
+    // Steal across wrap: top=-8 -> slot 0, ..., top=-1 -> slot 7, top=0.
+    let s: u32 = 0u32
+    while s < 8u32 {
+        assert native_plat_wsdeque_pop_or_steal(mut big, 8u32, 1u32, mut out) == 1i32
+        assert out[0] == s
+        s += 1u32
+    }
+    assert big[0] == 0u64
+    assert big[1] == 0u64
+}
+
+test "thread_sched_fast wsdeque invalid arguments and OOB rejection" {
+    let out: [u32; 1] = [0xDEADBEEFu32]
+
+    // State slice too short.
+    let short_state: [u64; 1] = [0x1111111111111111u64]
+    let out2: [u32; 1] = [0xDEADBEEFu32]
+    assert native_plat_wsdeque_push_step(mut short_state, 8u32, mut out2) == -1i32
+    assert native_plat_wsdeque_pop_or_steal(mut short_state, 8u32, 0u32, mut out2) == -1i32
+    assert native_plat_wsdeque_pop_or_steal(mut short_state, 8u32, 1u32, mut out2) == -1i32
+    assert short_state[0] == 0x1111111111111111u64
+    assert out2[0] == 0xDEADBEEFu32
+
+    let empty_state: [u64; 0] = []
+    let out3: [u32; 1] = [0xDEADBEEFu32]
+    assert native_plat_wsdeque_push_step(mut empty_state, 8u32, mut out3) == -1i32
+    assert native_plat_wsdeque_pop_or_steal(mut empty_state, 8u32, 0u32, mut out3) == -1i32
+    assert out3[0] == 0xDEADBEEFu32
+
+    // Output slice too short.
+    let empty_out: [u32; 0] = []
+    let st: [u64; 2] = [0u64, 1u64]
+    assert native_plat_wsdeque_push_step(mut st, 8u32, mut empty_out) == -1i32
+    assert native_plat_wsdeque_pop_or_steal(mut st, 8u32, 0u32, mut empty_out) == -1i32
+    assert native_plat_wsdeque_pop_or_steal(mut st, 8u32, 1u32, mut empty_out) == -1i32
+    assert st[0] == 0u64
+    assert st[1] == 1u64
+
+    // Invalid capacities: 0, 1, non-power-of-two, and high-bit values.
+    let bad_caps: [u32; 8] = [
+        0u32, 1u32, 3u32, 5u32, 6u32, 7u32, 9u32, 0x80000001u32,
+    ]
+    let ci: u64 = 0u64
+    while ci < 8u64 {
+        let st2: [u64; 2] = [0u64, 1u64]
+        out[0] = 0xDEADBEEFu32
+        assert native_plat_wsdeque_push_step(mut st2, bad_caps[ci], mut out) == -1i32
+        assert native_plat_wsdeque_pop_or_steal(mut st2, bad_caps[ci], 0u32, mut out) == -1i32
+        assert native_plat_wsdeque_pop_or_steal(mut st2, bad_caps[ci], 1u32, mut out) == -1i32
+        assert st2[0] == 0u64
+        assert st2[1] == 1u64
+        assert out[0] == 0xDEADBEEFu32
+        ci += 1u64
+    }
+
+    // Capacity 2 is the smallest valid ring.
+    let st3: [u64; 2] = [0u64, 0u64]
+    out[0] = 0xDEADBEEFu32
+    assert native_plat_wsdeque_push_step(mut st3, 2u32, mut out) == 1i32
+    assert out[0] == 0u32
+    assert native_plat_wsdeque_push_step(mut st3, 2u32, mut out) == 1i32
+    assert out[0] == 1u32
+    assert native_plat_wsdeque_push_step(mut st3, 2u32, mut out) == 0i32
+    assert out[0] == 1u32
+    assert native_plat_wsdeque_pop_or_steal(mut st3, 2u32, 0u32, mut out) == 1i32
+    assert out[0] == 1u32
+    assert native_plat_wsdeque_pop_or_steal(mut st3, 2u32, 1u32, mut out) == 1i32
+    assert out[0] == 0u32
+    assert native_plat_wsdeque_pop_or_steal(mut st3, 2u32, 1u32, mut out) == 0i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: adaptive 3-tier backoff plan
+// ----------------------------------------------------------------------------
+
+test "thread_sched_fast adaptive backoff default tiers" {
+    // Non-latency, uncontended: pause_limit=8, yield window 8..15, park >=16.
+    tsched_t_expect_backoff(0u32, 0u32, 0u32, PLAT_BACKOFF_PAUSE, 1u32)
+    tsched_t_expect_backoff(1u32, 0u32, 0u32, PLAT_BACKOFF_PAUSE, 2u32)
+    tsched_t_expect_backoff(2u32, 0u32, 0u32, PLAT_BACKOFF_PAUSE, 4u32)
+    tsched_t_expect_backoff(3u32, 0u32, 0u32, PLAT_BACKOFF_PAUSE, 8u32)
+    tsched_t_expect_backoff(4u32, 0u32, 0u32, PLAT_BACKOFF_PAUSE, 16u32)
+    tsched_t_expect_backoff(5u32, 0u32, 0u32, PLAT_BACKOFF_PAUSE, 16u32)
+    tsched_t_expect_backoff(7u32, 0u32, 0u32, PLAT_BACKOFF_PAUSE, 16u32)
+
+    let y: u32 = 8u32
+    while y < 16u32 {
+        tsched_t_expect_backoff(y, 0u32, 0u32, PLAT_BACKOFF_YIELD, 1u32)
+        y += 1u32
+    }
+
+    tsched_t_expect_backoff(16u32, 0u32, 0u32, PLAT_BACKOFF_PARK_US, 50u32)
+    tsched_t_expect_backoff(17u32, 0u32, 0u32, PLAT_BACKOFF_PARK_US, 100u32)
+    tsched_t_expect_backoff(18u32, 0u32, 0u32, PLAT_BACKOFF_PARK_US, 200u32)
+    tsched_t_expect_backoff(19u32, 0u32, 0u32, PLAT_BACKOFF_PARK_US, 400u32)
+    tsched_t_expect_backoff(20u32, 0u32, 0u32, PLAT_BACKOFF_PARK_US, 800u32)
+    tsched_t_expect_backoff(21u32, 0u32, 0u32, PLAT_BACKOFF_PARK_US, 800u32)
+    tsched_t_expect_backoff(100u32, 0u32, 0u32, PLAT_BACKOFF_PARK_US, 800u32)
+    tsched_t_expect_backoff(0xFFFFFFFFu32, 0u32, 0u32, PLAT_BACKOFF_PARK_US, 800u32)
+
+    // Any nonzero latency_sensitive flag is treated as true.
+    tsched_t_expect_backoff(0u32, 0u32, 7u32, PLAT_BACKOFF_PAUSE, 1u32)
+}
+
+test "thread_sched_fast adaptive backoff contention and latency caps" {
+    // Contended (waiters >= 4), non-latency: pause_limit = 8/2 = 4.
+    tsched_t_expect_backoff(0u32, 4u32, 0u32, PLAT_BACKOFF_PAUSE, 1u32)
+    tsched_t_expect_backoff(1u32, 4u32, 0u32, PLAT_BACKOFF_PAUSE, 2u32)
+    tsched_t_expect_backoff(2u32, 4u32, 0u32, PLAT_BACKOFF_PAUSE, 4u32)
+    tsched_t_expect_backoff(3u32, 4u32, 0u32, PLAT_BACKOFF_PAUSE, 8u32)
+    let cy: u32 = 4u32
+    while cy < 12u32 {
+        tsched_t_expect_backoff(cy, 4u32, 0u32, PLAT_BACKOFF_YIELD, 1u32)
+        cy += 1u32
+    }
+    tsched_t_expect_backoff(12u32, 99u32, 0u32, PLAT_BACKOFF_PARK_US, 50u32)
+    tsched_t_expect_backoff(13u32, 99u32, 0u32, PLAT_BACKOFF_PARK_US, 100u32)
+    tsched_t_expect_backoff(14u32, 99u32, 0u32, PLAT_BACKOFF_PARK_US, 200u32)
+    tsched_t_expect_backoff(15u32, 99u32, 0u32, PLAT_BACKOFF_PARK_US, 400u32)
+    tsched_t_expect_backoff(16u32, 99u32, 0u32, PLAT_BACKOFF_PARK_US, 800u32)
+
+    // Latency-sensitive, uncontended: pause_limit = 16, park capped at 250 us.
+    let p: u32 = 0u32
+    while p < 16u32 {
+        let expected_param: u32 = if p < 4u32 {
+            1u32 << p
+        } else {
+            16u32
+        }
+        tsched_t_expect_backoff(p, 0u32, 1u32, PLAT_BACKOFF_PAUSE, expected_param)
+        p += 1u32
+    }
+    let ly: u32 = 16u32
+    while ly < 24u32 {
+        tsched_t_expect_backoff(ly, 0u32, 1u32, PLAT_BACKOFF_YIELD, 1u32)
+        ly += 1u32
+    }
+    tsched_t_expect_backoff(24u32, 0u32, 1u32, PLAT_BACKOFF_PARK_US, 50u32)
+    tsched_t_expect_backoff(25u32, 0u32, 1u32, PLAT_BACKOFF_PARK_US, 100u32)
+    tsched_t_expect_backoff(26u32, 0u32, 1u32, PLAT_BACKOFF_PARK_US, 200u32)
+    tsched_t_expect_backoff(27u32, 0u32, 1u32, PLAT_BACKOFF_PARK_US, 250u32)
+    tsched_t_expect_backoff(28u32, 0u32, 1u32, PLAT_BACKOFF_PARK_US, 250u32)
+    tsched_t_expect_backoff(200u32, 0u32, 1u32, PLAT_BACKOFF_PARK_US, 250u32)
+    tsched_t_expect_backoff(0xFFFFFFFFu32, 0u32, 1u32, PLAT_BACKOFF_PARK_US, 250u32)
+
+    // Latency-sensitive + contended: pause_limit = 16/2 = 8.
+    tsched_t_expect_backoff(7u32, 4u32, 1u32, PLAT_BACKOFF_PAUSE, 16u32)
+    tsched_t_expect_backoff(8u32, 4u32, 1u32, PLAT_BACKOFF_YIELD, 1u32)
+    tsched_t_expect_backoff(15u32, 4u32, 1u32, PLAT_BACKOFF_YIELD, 1u32)
+    tsched_t_expect_backoff(16u32, 4u32, 1u32, PLAT_BACKOFF_PARK_US, 50u32)
+    tsched_t_expect_backoff(18u32, 4u32, 1u32, PLAT_BACKOFF_PARK_US, 200u32)
+    tsched_t_expect_backoff(19u32, 4u32, 1u32, PLAT_BACKOFF_PARK_US, 250u32)
+    tsched_t_expect_backoff(20u32, 4u32, 1u32, PLAT_BACKOFF_PARK_US, 250u32)
+
+    // out_plan too small returns -1 without writing.
+    let empty_plan: [u32; 0] = []
+    assert native_plat_adaptive_backoff_plan(0u32, 0u32, 0u32, mut empty_plan) == -1i32
+    let one_plan: [u32; 1] = [0xDEADBEEFu32]
+    assert native_plat_adaptive_backoff_plan(0u32, 0u32, 0u32, mut one_plan) == -1i32
+    assert one_plan[0] == 0xDEADBEEFu32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: core-affinity distribution
+// ----------------------------------------------------------------------------
+
+test "thread_sched_fast affinity distribution 1 and 4 cores" {
+    // Single core: all workers map to core 0; reserve leaves the only core.
+    let exp1: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    tsched_t_expect_cores(0x1u64, 4u32, 0u32, exp1)
+    tsched_t_expect_cores(0x1u64, 4u32, 1u32, exp1)
+    tsched_t_expect_cores(0x1u64, 1u32, 1u32, exp1)
+
+    // Four cores: round-robin.
+    let exp4: [u32; 4] = [0u32, 1u32, 2u32, 3u32]
+    tsched_t_expect_cores(0xFu64, 4u32, 0u32, exp4)
+    let exp4r: [u32; 4] = [1u32, 2u32, 3u32, 1u32]
+    tsched_t_expect_cores(0xFu64, 4u32, 1u32, exp4r)
+
+    // More workers than cores wraps round-robin.
+    let exp6: [u32; 6] = [0u32, 1u32, 2u32, 3u32, 0u32, 1u32]
+    tsched_t_expect_cores(0xFu64, 6u32, 0u32, exp6)
+    let exp6r: [u32; 6] = [1u32, 2u32, 3u32, 1u32, 2u32, 3u32]
+    tsched_t_expect_cores(0xFu64, 6u32, 1u32, exp6r)
+
+    // Fewer workers than cores.
+    let exp1w: [u32; 1] = [0u32]
+    tsched_t_expect_cores(0xFu64, 1u32, 0u32, exp1w)
+    let exp1wr: [u32; 1] = [1u32]
+    tsched_t_expect_cores(0xFu64, 1u32, 1u32, exp1wr)
+    let exp2wr: [u32; 2] = [1u32, 2u32]
+    tsched_t_expect_cores(0xFu64, 2u32, 1u32, exp2wr)
+    let exp3r: [u32; 3] = [1u32, 2u32, 3u32]
+    tsched_t_expect_cores(0xFu64, 3u32, 1u32, exp3r)
+}
+
+test "thread_sched_fast affinity distribution sparse and 64-core masks" {
+    // Sparse mask 0xAA00 = cores 9, 11, 13, 15.
+    let exp_sparse: [u32; 6] = [9u32, 11u32, 13u32, 15u32, 9u32, 11u32]
+    tsched_t_expect_cores(0xAA00u64, 6u32, 0u32, exp_sparse)
+    let exp_sparse_r: [u32; 6] = [11u32, 13u32, 15u32, 11u32, 13u32, 15u32]
+    tsched_t_expect_cores(0xAA00u64, 6u32, 1u32, exp_sparse_r)
+
+    // Highest core only (bit 63); reserve cannot clear the sole bit.
+    let exp63: [u32; 2] = [63u32, 63u32]
+    tsched_t_expect_cores(0x8000000000000000u64, 2u32, 0u32, exp63)
+    tsched_t_expect_cores(0x8000000000000000u64, 2u32, 1u32, exp63)
+
+    // Two cores at opposite ends: bit 0 and bit 32.
+    let exp032: [u32; 3] = [0u32, 32u32, 0u32]
+    tsched_t_expect_cores(0x100000001u64, 3u32, 0u32, exp032)
+    let exp032r: [u32; 3] = [32u32, 32u32, 32u32]
+    tsched_t_expect_cores(0x100000001u64, 3u32, 1u32, exp032r)
+
+    // All 64 cores, no reserve: identity distribution.
+    let out64: [u32; 64] = [0xDEADBEEFu32; 64]
+    assert native_plat_affinity_distribute(
+        0xFFFFFFFFFFFFFFFFu64,
+        64u32,
+        0u32,
+        mut out64,
+    ) == 64i32
+    let i: u64 = 0u64
+    while i < 64u64 {
+        assert out64[i] == i.to_u32()
+        i += 1u64
+    }
+
+    // All 64 cores, reserve lowest: cores 1..63 round-robin.
+    let out64r: [u32; 64] = [0xDEADBEEFu32; 64]
+    assert native_plat_affinity_distribute(
+        0xFFFFFFFFFFFFFFFFu64,
+        64u32,
+        1u32,
+        mut out64r,
+    ) == 64i32
+    i = 0u64
+    while i < 63u64 {
+        assert out64r[i] == (i + 1u64).to_u32()
+        i += 1u64
+    }
+    assert out64r[63] == 1u32
+
+    // Mask 0xFFFFFFFFFFFFFFFE (cores 1..63) with reserve clears core 1.
+    let exp_hi: [u32; 4] = [2u32, 3u32, 4u32, 5u32]
+    tsched_t_expect_cores(0xFFFFFFFFFFFFFFFEu64, 4u32, 1u32, exp_hi)
+    let exp_hi0: [u32; 4] = [1u32, 2u32, 3u32, 4u32]
+    tsched_t_expect_cores(0xFFFFFFFFFFFFFFFEu64, 4u32, 0u32, exp_hi0)
+}
+
+test "thread_sched_fast affinity invalid and OOB rejection" {
+    // Empty mask with workers returns -1 and leaves output untouched.
+    let out: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_plat_affinity_distribute(0u64, 1u32, 0u32, mut out) == -1i32
+    assert native_plat_affinity_distribute(0u64, 4u32, 1u32, mut out) == -1i32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert out[i] == 0xDEADBEEFu32
+        i += 1u64
+    }
+
+    // Zero workers succeeds (0) even with an empty mask and empty output.
+    let empty_out: [u32; 0] = []
+    assert native_plat_affinity_distribute(0u64, 0u32, 0u32, mut empty_out) == 0i32
+    assert native_plat_affinity_distribute(0xFu64, 0u32, 1u32, mut empty_out) == 0i32
+    let out2: [u32; 2] = [0xDEADBEEFu32; 2]
+    assert native_plat_affinity_distribute(0xFu64, 0u32, 1u32, mut out2) == 0i32
+    assert out2[0] == 0xDEADBEEFu32
+    assert out2[1] == 0xDEADBEEFu32
+
+    // Output slice smaller than worker_count: -1, output untouched.
+    let short: [u32; 3] = [0xDEADBEEFu32; 3]
+    assert native_plat_affinity_distribute(0xFu64, 4u32, 0u32, mut short) == -1i32
+    assert native_plat_affinity_distribute(0xFu64, 4u32, 1u32, mut short) == -1i32
+    i = 0u64
+    while i < 3u64 {
+        assert short[i] == 0xDEADBEEFu32
+        i += 1u64
+    }
+    assert native_plat_affinity_distribute(0xFu64, 0xFFFFFFFFu32, 0u32, mut short) == -1i32
+    assert short[0] == 0xDEADBEEFu32
+
+    // Exact-size output succeeds.
+    let exact: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_plat_affinity_distribute(0xFu64, 4u32, 0u32, mut exact) == 4i32
+    assert exact[0] == 0u32
+    assert exact[1] == 1u32
+    assert exact[2] == 2u32
+    assert exact[3] == 3u32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "thread_sched_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let state: [u64; 2] = [0u64, 0u64]
+    let slot: [u32; 1] = [0u32]
+    assert tsched_t_zero_push(mut state, 4u32, mut slot) == 1i32
+    assert slot[0] == 0u32
+    assert tsched_t_zero_push(mut state, 4u32, mut slot) == 1i32
+    assert slot[0] == 1u32
+    assert tsched_t_zero_pop_steal(mut state, 4u32, 0u32, mut slot) == 1i32
+    assert slot[0] == 1u32
+    assert tsched_t_zero_pop_steal(mut state, 4u32, 1u32, mut slot) == 1i32
+    assert slot[0] == 0u32
+    assert tsched_t_zero_pop_steal(mut state, 4u32, 1u32, mut slot) == 0i32
+
+    let plan: [u32; 2] = [0u32; 2]
+    assert tsched_t_zero_backoff(0u32, 0u32, 0u32, mut plan) == 1i32
+    assert plan[0] == PLAT_BACKOFF_PAUSE
+    assert plan[1] == 1u32
+    assert tsched_t_zero_backoff(9u32, 0u32, 0u32, mut plan) == 1i32
+    assert plan[0] == PLAT_BACKOFF_YIELD
+    assert plan[1] == 1u32
+    assert tsched_t_zero_backoff(16u32, 0u32, 0u32, mut plan) == 1i32
+    assert plan[0] == PLAT_BACKOFF_PARK_US
+    assert plan[1] == 50u32
+
+    let cores: [u32; 4] = [0u32; 4]
+    assert tsched_t_zero_affinity(0xAA00u64, 4u32, 0u32, mut cores) == 4i32
+    assert cores[0] == 9u32
+    assert cores[1] == 11u32
+    assert cores[2] == 13u32
+    assert cores[3] == 15u32
+}

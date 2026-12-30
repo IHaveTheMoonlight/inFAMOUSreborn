@@ -1,0 +1,300 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX Blood 0.0.28 light-probe solver, parallax box reflection and
+// 4-probe RGB SH9 blending kernels.
+//
+// 100% hardware-agnostic: only portable `std.f32` / `std.u32` scalar
+// operations are used, with no architecture- or vendor-specific intrinsics.
+// All kernels are zero-allocation and validate every slice bound and finite
+// input before writing any output. Invalid calls return -1 and leave outputs
+// untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Kernel 1: tetrahedral light-probe barycentric coordinates.
+//
+// `verts12` stores the four tetrahedron vertices [v0, v1, v2, v3] as packed
+// xyz triples. Solves
+//   p - v3 = w0*(v0 - v3) + w1*(v1 - v3) + w2*(v2 - v3)
+// via the scalar triple product `det = dot(e0, cross(e1, e2))` and writes
+// `[w0, w1, w2, w3]` with `w3 = 1 - w0 - w1 - w2` to `out_w4[0..4]`.
+//
+// Returns 1 when all four weights are >= -1e-5 (point inside), 0 when the
+// point lies outside, -2 for a degenerate (near-coplanar) tetrahedron, or -1
+// on invalid/non-finite/OOB input (outputs untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_tetra_barycentric_3d(
+    p3: [f32],
+    verts12: [f32],
+    mut out_w4: [f32],
+) -> i32 {
+    if p3.len() < 3u64 || verts12.len() < 12u64 || out_w4.len() < 4u64 {
+        return -1i32
+    }
+
+    let px = p3[0]
+    let py = p3[1]
+    let pz = p3[2]
+
+    let v0x = verts12[0]
+    let v0y = verts12[1]
+    let v0z = verts12[2]
+    let v1x = verts12[3]
+    let v1y = verts12[4]
+    let v1z = verts12[5]
+    let v2x = verts12[6]
+    let v2y = verts12[7]
+    let v2z = verts12[8]
+    let v3x = verts12[9]
+    let v3y = verts12[10]
+    let v3z = verts12[11]
+
+    if !std.f32.is_finite(px) || !std.f32.is_finite(py) ||
+        !std.f32.is_finite(pz) ||
+        !std.f32.is_finite(v0x) || !std.f32.is_finite(v0y) ||
+        !std.f32.is_finite(v0z) ||
+        !std.f32.is_finite(v1x) || !std.f32.is_finite(v1y) ||
+        !std.f32.is_finite(v1z) ||
+        !std.f32.is_finite(v2x) || !std.f32.is_finite(v2y) ||
+        !std.f32.is_finite(v2z) ||
+        !std.f32.is_finite(v3x) || !std.f32.is_finite(v3y) ||
+        !std.f32.is_finite(v3z) {
+        return -1i32
+    }
+
+    let e0x = v0x - v3x
+    let e0y = v0y - v3y
+    let e0z = v0z - v3z
+    let e1x = v1x - v3x
+    let e1y = v1y - v3y
+    let e1z = v1z - v3z
+    let e2x = v2x - v3x
+    let e2y = v2y - v3y
+    let e2z = v2z - v3z
+
+    // Cofactors of the 3x3 matrix whose columns are e0, e1, e2.
+    let c0x = e1y * e2z - e1z * e2y
+    let c0y = e1z * e2x - e1x * e2z
+    let c0z = e1x * e2y - e1y * e2x
+    let c1x = e2y * e0z - e2z * e0y
+    let c1y = e2z * e0x - e2x * e0z
+    let c1z = e2x * e0y - e2y * e0x
+    let c2x = e0y * e1z - e0z * e1y
+    let c2y = e0z * e1x - e0x * e1z
+    let c2z = e0x * e1y - e0y * e1x
+
+    let det = e0x * c0x + e0y * c0y + e0z * c0z
+    if !std.f32.is_finite(det) || std.f32.abs(det) < 1.0e-10f32 {
+        return -2i32
+    }
+
+    let rx = px - v3x
+    let ry = py - v3y
+    let rz = pz - v3z
+
+    let w0 = (rx * c0x + ry * c0y + rz * c0z) / det
+    let w1 = (rx * c1x + ry * c1y + rz * c1z) / det
+    let w2 = (rx * c2x + ry * c2y + rz * c2z) / det
+    let w3 = 1.0f32 - w0 - w1 - w2
+
+    out_w4[0] = w0
+    out_w4[1] = w1
+    out_w4[2] = w2
+    out_w4[3] = w3
+
+    if w0 >= -1.0e-5f32 && w1 >= -1.0e-5f32 &&
+        w2 >= -1.0e-5f32 && w3 >= -1.0e-5f32 {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: parallax box-projected reflection batch.
+//
+// For each sample position `pos3[i]` and reflection vector `refl3[i]`, finds
+// the positive ray-box exit distance
+//   t = min(max_t_x, max_t_y, max_t_z)
+// where each axis exit distance uses the slab exit plane matching the ray
+// component sign. Zero ray components contribute an infinite exit distance so
+// no division by zero occurs. The wall hit is `hit = pos + refl * t`, and the
+// output direction is `normalize(hit - probe_pos)`. When that vector is
+// degenerate (zero or non-finite length) or the exit distance is non-finite,
+// the raw `refl` vector is written unchanged.
+//
+// `box_min3` must be strictly less than `box_max3` on every axis. Returns
+// `count as i32` on success, 0 for an empty batch, or -1 on invalid/OOB input
+// (outputs untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_parallax_box_reflect_batch(
+    pos3: [f32],
+    refl3: [f32],
+    count: u32,
+    box_min3: [f32],
+    box_max3: [f32],
+    probe_pos3: [f32],
+    mut out_dir3: [f32],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if box_min3.len() < 3u64 || box_max3.len() < 3u64 ||
+        probe_pos3.len() < 3u64 {
+        return -1i32
+    }
+    if pos3.len() < n * 3u64 || refl3.len() < n * 3u64 ||
+        out_dir3.len() < n * 3u64 {
+        return -1i32
+    }
+
+    let min_x = box_min3[0]
+    let min_y = box_min3[1]
+    let min_z = box_min3[2]
+    let max_x = box_max3[0]
+    let max_y = box_max3[1]
+    let max_z = box_max3[2]
+    let probe_x = probe_pos3[0]
+    let probe_y = probe_pos3[1]
+    let probe_z = probe_pos3[2]
+
+    if !std.f32.is_finite(min_x) || !std.f32.is_finite(min_y) ||
+        !std.f32.is_finite(min_z) ||
+        !std.f32.is_finite(max_x) || !std.f32.is_finite(max_y) ||
+        !std.f32.is_finite(max_z) ||
+        !std.f32.is_finite(probe_x) || !std.f32.is_finite(probe_y) ||
+        !std.f32.is_finite(probe_z) {
+        return -1i32
+    }
+    if !(min_x < max_x) || !(min_y < max_y) || !(min_z < max_z) {
+        return -1i32
+    }
+
+    // Validate all per-sample inputs upfront so a bad sample never leaves a
+    // partially modified output slice.
+    let total = n * 3u64
+    let scan: u64 = 0u64
+    while scan < total {
+        if !std.f32.is_finite(pos3[scan]) ||
+            !std.f32.is_finite(refl3[scan]) {
+            return -1i32
+        }
+        scan += 1u64
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let off = i * 3u64
+        let px = pos3[off]
+        let py = pos3[off + 1u64]
+        let pz = pos3[off + 2u64]
+        let dx = refl3[off]
+        let dy = refl3[off + 1u64]
+        let dz = refl3[off + 2u64]
+
+        let tx = if dx > 0.0f32 {
+            (max_x - px) / dx
+        } else if dx < 0.0f32 {
+            (min_x - px) / dx
+        } else {
+            std.f32.INFINITY
+        }
+        let ty = if dy > 0.0f32 {
+            (max_y - py) / dy
+        } else if dy < 0.0f32 {
+            (min_y - py) / dy
+        } else {
+            std.f32.INFINITY
+        }
+        let tz = if dz > 0.0f32 {
+            (max_z - pz) / dz
+        } else if dz < 0.0f32 {
+            (min_z - pz) / dz
+        } else {
+            std.f32.INFINITY
+        }
+        let t = std.f32.min(tx, std.f32.min(ty, tz))
+
+        if !std.f32.is_finite(t) {
+            out_dir3[off] = dx
+            out_dir3[off + 1u64] = dy
+            out_dir3[off + 2u64] = dz
+        } else {
+            let hx = px + dx * t
+            let hy = py + dy * t
+            let hz = pz + dz * t
+            let vx = hx - probe_x
+            let vy = hy - probe_y
+            let vz = hz - probe_z
+            let len = std.f32.sqrt(vx * vx + vy * vy + vz * vz)
+            if std.f32.is_finite(len) && len > 1.0e-12f32 {
+                out_dir3[off] = vx / len
+                out_dir3[off + 1u64] = vy / len
+                out_dir3[off + 2u64] = vz / len
+            } else {
+                out_dir3[off] = dx
+                out_dir3[off + 1u64] = dy
+                out_dir3[off + 2u64] = dz
+            }
+        }
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: 4-probe RGB SH9 blend.
+//
+// Linearly combines four 27-float RGB SH9 probe slices using barycentric
+// weights `w4`:
+//   out_27[k] = w0*p0[k] + w1*p1[k] + w2*p2[k] + w3*p3[k]
+// for k in 0..27.
+//
+// Returns 27 on success or -1 on invalid/OOB/non-finite-weight input
+// (outputs untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_sh9_probe_blend4(
+    p0_27: [f32],
+    p1_27: [f32],
+    p2_27: [f32],
+    p3_27: [f32],
+    w4: [f32],
+    mut out_27: [f32],
+) -> i32 {
+    if p0_27.len() < 27u64 || p1_27.len() < 27u64 ||
+        p2_27.len() < 27u64 || p3_27.len() < 27u64 ||
+        w4.len() < 4u64 || out_27.len() < 27u64 {
+        return -1i32
+    }
+
+    let w0 = w4[0]
+    let w1 = w4[1]
+    let w2 = w4[2]
+    let w3 = w4[3]
+    if !std.f32.is_finite(w0) || !std.f32.is_finite(w1) ||
+        !std.f32.is_finite(w2) || !std.f32.is_finite(w3) {
+        return -1i32
+    }
+
+    let k: u64 = 0u64
+    while k < 27u64 {
+        out_27[k] = w0 * p0_27[k] + w1 * p1_27[k] +
+            w2 * p2_27[k] + w3 * p3_27[k]
+        k += 1u64
+    }
+    27i32
+}

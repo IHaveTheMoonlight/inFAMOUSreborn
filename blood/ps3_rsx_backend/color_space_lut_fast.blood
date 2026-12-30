@@ -1,0 +1,347 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX 3D LUT color-grading, gamut-matrix & HDR transfer kernels
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.f32`, `std.u32` and `std.simd.f32x4` operations. No architecture- or
+// vendor-specific intrinsics are used, so the same code runs on every CPU and
+// GPU:
+//   - Blood 0.0.28 RGBA8 3D LUT trilinear color grading (LUT dimensions 2..64)
+//   - ITU-R BT.709 -> BT.2020 3x3 gamut conversion matrix
+//   - SMPTE ST.2084 (PQ) HDR10 OETF over f32 luminance batches
+//   - 256-entry u8 gamma/brightness/contrast LUT generator
+//
+// Every kernel validates all slice bounds and scalar parameters before writing;
+// rejected calls return -1 and leave the destination untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Clamp a normalized [0, 1] color value to a rounded RGBA8 channel byte.
+// NaN maps to 0, values outside [0, 1] saturate to 0 or 255, and round-half-up
+// matches the PS3/RSX byte quantization convention.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn clut_unit_to_u8(v: f32) -> u8 {
+    let safe = if std.f32.is_nan(v) { 0.0f32 } else { v }
+    let clamped = std.f32.clamp(safe, 0.0f32, 1.0f32)
+    std.f32.to_u32_sat(clamped * 255.0f32 + 0.5f32).to_u8()
+}
+
+// ----------------------------------------------------------------------------
+// LUT lattice index for (r, g, b) with r fastest, then g, then b:
+//   idx(r, g, b) = ((b * dim + g) * dim + r) * 3
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn clut_lut_index(r: u64, g: u64, b: u64, dim: u64) -> u64 {
+    ((b * dim + g) * dim + r) * 3u64
+}
+
+// ----------------------------------------------------------------------------
+// Linear interpolation between two lattice samples.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn clut_lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+// ----------------------------------------------------------------------------
+// Exact trilinear interpolation of one LUT channel at a fractional lattice
+// position. `r0/g0/b0` are the lower lattice indices (each <= dim - 2) and
+// `fr/fg/fb` are the [0, 1] fractional offsets along each axis.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn clut_sample_trilinear(
+    lut: [f32],
+    dim: u64,
+    r0: u64,
+    g0: u64,
+    b0: u64,
+    fr: f32,
+    fg: f32,
+    fb: f32,
+    channel: u64,
+) -> f32 {
+    let r1 = r0 + 1u64
+    let g1 = g0 + 1u64
+    let b1 = b0 + 1u64
+
+    let c000 = lut[clut_lut_index(r0, g0, b0, dim) + channel]
+    let c100 = lut[clut_lut_index(r1, g0, b0, dim) + channel]
+    let c010 = lut[clut_lut_index(r0, g1, b0, dim) + channel]
+    let c110 = lut[clut_lut_index(r1, g1, b0, dim) + channel]
+    let c001 = lut[clut_lut_index(r0, g0, b1, dim) + channel]
+    let c101 = lut[clut_lut_index(r1, g0, b1, dim) + channel]
+    let c011 = lut[clut_lut_index(r0, g1, b1, dim) + channel]
+    let c111 = lut[clut_lut_index(r1, g1, b1, dim) + channel]
+
+    let cr00 = clut_lerp(c000, c100, fr)
+    let cr10 = clut_lerp(c010, c110, fr)
+    let cr01 = clut_lerp(c001, c101, fr)
+    let cr11 = clut_lerp(c011, c111, fr)
+
+    let cg0 = clut_lerp(cr00, cr10, fg)
+    let cg1 = clut_lerp(cr01, cr11, fg)
+
+    clut_lerp(cg0, cg1, fb)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: RGBA8 3D LUT trilinear color grading.
+//
+// `lut_rgb_f32` holds `lut_dim^3` tightly packed RGB triples (3 floats each)
+// with r fastest, then g, then b:
+//   idx(r, g, b) = ((b * lut_dim + g) * lut_dim + r) * 3
+// For each RGBA8 pixel the RGB bytes are normalized to [0, 1], mapped to the
+// LUT lattice, and trilinearly interpolated across the 8 surrounding lattice
+// points. Each graded channel is clamped to [0, 1], rounded to u8, and the
+// input alpha byte is copied through unchanged. `lut_dim` must be in [2, 64].
+//
+// Returns pixel_count, or -1 when lut_dim is out of range, pixel_count
+// overflows the non-negative i32 range, the LUT slice is shorter than
+// lut_dim^3 * 3 floats, or either RGBA8 slice is shorter than 4 * pixel_count
+// bytes (destination untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_apply_3dlut_trilinear_rgba8(
+    src_rgba: [u8],
+    pixel_count: u32,
+    lut_rgb_f32: [f32],
+    lut_dim: u32,
+    mut dst_rgba: [u8],
+) -> i32 {
+    if lut_dim < 2u32 || lut_dim > 64u32 {
+        return -1i32
+    }
+    if pixel_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+
+    let dim = lut_dim.to_u64()
+    let lut_need = dim * dim * dim * 3u64
+    if lut_rgb_f32.len() < lut_need {
+        return -1i32
+    }
+
+    let count = pixel_count.to_u64()
+    let bytes_need = count * 4u64
+    if src_rgba.len() < bytes_need || dst_rgba.len() < bytes_need {
+        return -1i32
+    }
+
+    let inv_255 = 1.0f32 / 255.0f32
+    let scale = (lut_dim - 1u32).to_f32()
+    let max_lower = (lut_dim - 2u32).to_u64()
+
+    let i: u64 = 0u64
+    while i < count {
+        let off = i * 4u64
+        let sr = src_rgba[off].to_f32() * inv_255
+        let sg = src_rgba[off + 1u64].to_f32() * inv_255
+        let sb = src_rgba[off + 2u64].to_f32() * inv_255
+        let alpha = src_rgba[off + 3u64]
+
+        let pr = sr * scale
+        let pg = sg * scale
+        let pb = sb * scale
+
+        let fr_floor = std.f32.floor(pr)
+        let fg_floor = std.f32.floor(pg)
+        let fb_floor = std.f32.floor(pb)
+
+        let r_base = std.f32.to_u32_sat(fr_floor).to_u64()
+        let g_base = std.f32.to_u32_sat(fg_floor).to_u64()
+        let b_base = std.f32.to_u32_sat(fb_floor).to_u64()
+
+        let r0 = if r_base > max_lower { max_lower } else { r_base }
+        let g0 = if g_base > max_lower { max_lower } else { g_base }
+        let b0 = if b_base > max_lower { max_lower } else { b_base }
+
+        let fr = pr - r0.to_f32()
+        let fg = pg - g0.to_f32()
+        let fb = pb - b0.to_f32()
+
+        let out_r = clut_unit_to_u8(clut_sample_trilinear(
+            lut_rgb_f32, dim, r0, g0, b0, fr, fg, fb, 0u64,
+        ))
+        let out_g = clut_unit_to_u8(clut_sample_trilinear(
+            lut_rgb_f32, dim, r0, g0, b0, fr, fg, fb, 1u64,
+        ))
+        let out_b = clut_unit_to_u8(clut_sample_trilinear(
+            lut_rgb_f32, dim, r0, g0, b0, fr, fg, fb, 2u64,
+        ))
+
+        dst_rgba[off] = out_r
+        dst_rgba[off + 1u64] = out_g
+        dst_rgba[off + 2u64] = out_b
+        dst_rgba[off + 3u64] = alpha
+        i += 1u64
+    }
+    pixel_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: ITU-R BT.709 -> BT.2020 gamut conversion matrix.
+//
+// Applies the standard row-normalized 3x3 matrix to `pixel_count` packed RGB
+// triples (3 floats each):
+//   R' = 0.6274040*R + 0.3292820*G + 0.0433136*B
+//   G' = 0.0690970*R + 0.9195400*G + 0.0113612*B
+//   B' = 0.0163916*R + 0.0880132*G + 0.8955950*B
+// White (1, 1, 1) maps to (1, 1, 1) up to f32 rounding.
+//
+// Returns pixel_count, or -1 when pixel_count overflows the non-negative i32
+// range or either slice is shorter than 3 * pixel_count floats (destination
+// untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_rec709_to_rec2020_batch(
+    src_rgb: [f32],
+    pixel_count: u32,
+    mut dst_rgb: [f32],
+) -> i32 {
+    if pixel_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let count = pixel_count.to_u64()
+    let need = count * 3u64
+    if src_rgb.len() < need || dst_rgb.len() < need {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < count {
+        let off = i * 3u64
+        let r = src_rgb[off]
+        let g = src_rgb[off + 1u64]
+        let b = src_rgb[off + 2u64]
+        let out_r = 0.6274040f32 * r + 0.3292820f32 * g + 0.0433136f32 * b
+        let out_g = 0.0690970f32 * r + 0.9195400f32 * g + 0.0113612f32 * b
+        let out_b = 0.0163916f32 * r + 0.0880132f32 * g + 0.8955950f32 * b
+        dst_rgb[off] = out_r
+        dst_rgb[off + 1u64] = out_g
+        dst_rgb[off + 2u64] = out_b
+        i += 1u64
+    }
+    pixel_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Scalar SMPTE ST.2084 (PQ) OETF for one absolute luminance in nits.
+//
+// Y = clamp(nits / 10000, 0, 1); NaN and non-positive luminance map to exactly
+// 0.0 (and +Inf / >10000 nits saturate to 1.0). Then
+//   Ym1 = Y^m1
+//   pq  = ((c1 + c2 * Ym1) / (1 + c3 * Ym1))^m2
+// with m1 = 2610/16384, m2 = 2523/32, c1 = 3424/4096, c2 = 2413/128 and
+// c3 = 2392/128.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn clut_pq_oetf_nits(nits: f32) -> f32 {
+    if std.f32.is_nan(nits) {
+        return 0.0f32
+    }
+    let y = std.f32.clamp(nits / 10000.0f32, 0.0f32, 1.0f32)
+    if y <= 0.0f32 {
+        return 0.0f32
+    }
+    let m1 = 2610.0f32 / 16384.0f32
+    let m2 = 2523.0f32 / 32.0f32
+    let c1 = 3424.0f32 / 4096.0f32
+    let c2 = 2413.0f32 / 128.0f32
+    let c3 = 2392.0f32 / 128.0f32
+    let ym1 = std.f32.pow(y, m1)
+    let num = c1 + c2 * ym1
+    let den = 1.0f32 + c3 * ym1
+    let base = num / den
+    std.f32.pow(base, m2)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: SMPTE ST.2084 (PQ) HDR10 OETF batch encoder.
+//
+// Encodes `count` absolute linear luminance values in nits to normalized PQ
+// signal values in `out_pq`. NaN, negative and zero luminance encode to 0.0;
+// +Inf and values above 10000 nits saturate to 1.0.
+//
+// Returns count, or -1 when count overflows the non-negative i32 range or
+// either slice is shorter than count floats (destination untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pq_st2084_encode_batch(
+    linear_nits: [f32],
+    count: u32,
+    mut out_pq: [f32],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if linear_nits.len() < n || out_pq.len() < n {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        out_pq[i] = clut_pq_oetf_nits(linear_nits[i])
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: 256-entry u8 gamma/brightness/contrast LUT generator.
+//
+// `gamma` must be finite and > 0; `brightness` and `contrast` must be finite.
+// For each i in 0..256:
+//   x = i / 255
+//   y = clamp((x - 0.5) * contrast + 0.5 + brightness, 0, 1)
+//   z = y^gamma
+//   out_lut[i] = round(clamp(z, 0, 1) * 255)
+//
+// Returns 256, or -1 when any parameter is invalid or out_lut has fewer than
+// 256 slots (destination untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_build_gamma_lut_u8(
+    gamma: f32,
+    brightness: f32,
+    contrast: f32,
+    mut out_lut: [u8],
+) -> i32 {
+    if !std.f32.is_finite(gamma) || gamma <= 0.0f32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(brightness) || !std.f32.is_finite(contrast) {
+        return -1i32
+    }
+    if out_lut.len() < 256u64 {
+        return -1i32
+    }
+
+    let inv_255 = 1.0f32 / 255.0f32
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let x = i.to_f32() * inv_255
+        let y0 = (x - 0.5f32) * contrast + 0.5f32 + brightness
+        let y = std.f32.clamp(y0, 0.0f32, 1.0f32)
+        let z = std.f32.pow(y, gamma)
+        let clamped = std.f32.clamp(z, 0.0f32, 1.0f32)
+        out_lut[i] = std.f32.to_u32_sat(clamped * 255.0f32 + 0.5f32).to_u8()
+        i += 1u64
+    }
+    256i32
+}

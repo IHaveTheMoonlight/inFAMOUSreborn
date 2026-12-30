@@ -1,0 +1,620 @@
+namespace infamous_game
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// parkour_ledge_fast.blood
+//
+// Every test title contains "parkour_ledge" so
+//   blood test infamous_game -k parkour_ledge
+// runs the complete suite.
+//
+// Every private helper in this file is prefixed with prk_t_.
+// ============================================================================
+
+@overflow(wrap)
+priv fn prk_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+@overflow(wrap)
+priv fn prk_t_vec3_approx(a: [f32], b: [f32], eps: f32) -> bool {
+    prk_t_approx(a[0u64], b[0u64], eps)
+        && prk_t_approx(a[1u64], b[1u64], eps)
+        && prk_t_approx(a[2u64], b[2u64], eps)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn prk_t_zero_ledge_select(
+    player_pos3: [f32],
+    player_fwd3: [f32],
+    ledges_6f: [f32],
+    count: u32,
+    max_reach: f32,
+    min_facing_cos: f32,
+    mut out_score1: [f32],
+) -> i32 {
+    native_game_ledge_select_best(
+        player_pos3,
+        player_fwd3,
+        ledges_6f,
+        count,
+        max_reach,
+        min_facing_cos,
+        mut out_score1,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn prk_t_zero_wall_slide(
+    vel_xyz: [f32],
+    wall_norm_xyz: [f32],
+    friction: f32,
+    mut out_vel_xyz: [f32],
+    count: u32,
+) -> i32 {
+    native_game_wall_slide_project_batch(
+        vel_xyz,
+        wall_norm_xyz,
+        friction,
+        mut out_vel_xyz,
+        count,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn prk_t_zero_mantle_arc(
+    start3: [f32],
+    end3: [f32],
+    apex_lift: f32,
+    t: f32,
+    mut out_pos3: [f32],
+) -> i32 {
+    native_game_mantle_arc_eval(start3, end3, apex_lift, t, mut out_pos3)
+}
+
+// ----------------------------------------------------------------------------
+// 1. Ledge candidate selector
+// ----------------------------------------------------------------------------
+
+test "parkour_ledge_fast ledge select prefers closer directly facing ledge" {
+    let pos: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let fwd: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let ledges: [f32; 18] = [
+        // Farther, angled wall normal: dist 8, facing 0.8 -> score 0.48.
+        0.0f32, 0.0f32, 8.0f32, 0.6f32, 0.0f32, -0.8f32,
+        // Closer, directly facing: dist 2, facing 1.0 -> score 0.88.
+        0.0f32, 0.0f32, 2.0f32, 0.0f32, 0.0f32, -1.0f32,
+        // Medium, directly facing: dist 4, facing 1.0 -> score 0.76.
+        0.0f32, 0.0f32, 4.0f32, 0.0f32, 0.0f32, -1.0f32,
+    ]
+    let out_score: [f32; 1] = [42.0f32]
+
+    let best = native_game_ledge_select_best(
+        pos,
+        fwd,
+        ledges,
+        3u32,
+        10.0f32,
+        0.0f32,
+        mut out_score,
+    )
+    assert best == 1i32
+    assert prk_t_approx(out_score[0], 0.88f32, 1.0e-4f32)
+}
+
+test "parkour_ledge_fast ledge select normalizes inputs and breaks ties low" {
+    let pos: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let fwd: [f32; 3] = [0.0f32, 0.0f32, 5.0f32]
+    let ledges: [f32; 12] = [
+        // Identical ledges with non-unit normals; lowest index must win.
+        1.0f32, 2.0f32, 5.0f32, 0.0f32, 0.0f32, -2.0f32,
+        1.0f32, 2.0f32, 5.0f32, 0.0f32, 0.0f32, -3.0f32,
+    ]
+    let out_score: [f32; 1] = [0.0f32]
+
+    let best = native_game_ledge_select_best(
+        pos,
+        fwd,
+        ledges,
+        2u32,
+        10.0f32,
+        0.5f32,
+        mut out_score,
+    )
+    assert best == 0i32
+    assert prk_t_approx(out_score[0], 0.88f32, 1.0e-4f32)
+}
+
+test "parkour_ledge_fast ledge select rejects out of reach and back facing" {
+    let pos: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let fwd: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let out_score: [f32; 1] = [42.0f32]
+
+    // Out of reach: dist 11 > max_reach 10.
+    let far: [f32; 6] = [0.0f32, 0.0f32, 11.0f32, 0.0f32, 0.0f32, -1.0f32]
+    assert native_game_ledge_select_best(
+        pos, fwd, far, 1u32, 10.0f32, 0.0f32, mut out_score,
+    ) == -2i32
+    assert out_score[0] == 0.0f32
+
+    // Back facing: outward normal +z, player faces +z -> facing -1.0.
+    let back: [f32; 6] = [0.0f32, 0.0f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32]
+    out_score[0] = 42.0f32
+    assert native_game_ledge_select_best(
+        pos, fwd, back, 1u32, 10.0f32, 0.0f32, mut out_score,
+    ) == -2i32
+    assert out_score[0] == 0.0f32
+
+    // With min_facing_cos = -1.0 the same back-facing wall qualifies.
+    assert native_game_ledge_select_best(
+        pos, fwd, back, 1u32, 10.0f32, -1.0f32, mut out_score,
+    ) == 0i32
+    assert prk_t_approx(out_score[0], 0.48f32, 1.0e-4f32)
+
+    // Zero candidates is valid and reports "none found".
+    out_score[0] = 42.0f32
+    assert native_game_ledge_select_best(
+        pos, fwd, far, 0u32, 10.0f32, 0.0f32, mut out_score,
+    ) == -2i32
+    assert out_score[0] == 0.0f32
+}
+
+test "parkour_ledge_fast ledge select skips bad ledge entries" {
+    let pos: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let fwd: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let out_score: [f32; 1] = [0.0f32]
+
+    let ledges: [f32; 30] = [
+        // NaN position: skipped.
+        nan, 0.0f32, 2.0f32, 0.0f32, 0.0f32, -1.0f32,
+        // Inf normal: skipped.
+        0.0f32, 0.0f32, 2.0f32, inf, 0.0f32, -1.0f32,
+        // Zero-length normal: skipped.
+        0.0f32, 0.0f32, 2.0f32, 0.0f32, 0.0f32, 0.0f32,
+        // Valid candidate at index 3.
+        0.0f32, 0.0f32, 5.0f32, 0.0f32, 0.0f32, -1.0f32,
+        // NaN in later candidate must not poison the best.
+        0.0f32, 0.0f32, 1.0f32, 0.0f32, nan, -1.0f32,
+    ]
+
+    let best = native_game_ledge_select_best(
+        pos, fwd, ledges, 5u32, 10.0f32, 0.0f32, mut out_score,
+    )
+    assert best == 3i32
+    // dist 5, facing 1.0 -> (1 - 0.5) * 0.6 + 0.4 = 0.7
+    assert prk_t_approx(out_score[0], 0.7f32, 1.0e-4f32)
+}
+
+test "parkour_ledge_fast ledge select rejects invalid inputs untouched" {
+    let pos: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let fwd: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let ledges: [f32; 6] = [0.0f32, 0.0f32, 2.0f32, 0.0f32, 0.0f32, -1.0f32]
+    let out_score: [f32; 1] = [99.0f32]
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+
+    let short2: [f32; 2] = [0.0f32, 0.0f32]
+    let short5: [f32; 5] = [0.0f32; 5]
+    let empty: [f32; 0] = []
+    let zero_fwd: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let tiny_fwd: [f32; 3] = [0.0f32, 0.0f32, 1.0e-7f32]
+    let nan_pos: [f32; 3] = [0.0f32, nan, 0.0f32]
+    let inf_pos: [f32; 3] = [0.0f32, 0.0f32, inf]
+    let nan_fwd: [f32; 3] = [nan, 0.0f32, 1.0f32]
+    let inf_fwd: [f32; 3] = [0.0f32, 0.0f32, inf]
+
+    // Short slices / empty output.
+    assert native_game_ledge_select_best(
+        short2, fwd, ledges, 1u32, 10.0f32, 0.0f32, mut out_score,
+    ) == -1i32
+    assert native_game_ledge_select_best(
+        pos, short2, ledges, 1u32, 10.0f32, 0.0f32, mut out_score,
+    ) == -1i32
+    assert native_game_ledge_select_best(
+        pos, fwd, short5, 1u32, 10.0f32, 0.0f32, mut out_score,
+    ) == -1i32
+    assert native_game_ledge_select_best(
+        pos, fwd, ledges, 2u32, 10.0f32, 0.0f32, mut out_score,
+    ) == -1i32
+    assert native_game_ledge_select_best(
+        pos, fwd, ledges, 1u32, 10.0f32, 0.0f32, mut empty,
+    ) == -1i32
+    assert native_game_ledge_select_best(
+        pos, fwd, ledges, 0xFFFFFFFFu32, 10.0f32, 0.0f32, mut out_score,
+    ) == -1i32
+
+    // Invalid scalar parameters.
+    assert native_game_ledge_select_best(
+        pos, fwd, ledges, 1u32, 0.0f32, 0.0f32, mut out_score,
+    ) == -1i32
+    assert native_game_ledge_select_best(
+        pos, fwd, ledges, 1u32, -1.0f32, 0.0f32, mut out_score,
+    ) == -1i32
+    assert native_game_ledge_select_best(
+        pos, fwd, ledges, 1u32, nan, 0.0f32, mut out_score,
+    ) == -1i32
+    assert native_game_ledge_select_best(
+        pos, fwd, ledges, 1u32, inf, 0.0f32, mut out_score,
+    ) == -1i32
+    assert native_game_ledge_select_best(
+        pos, fwd, ledges, 1u32, 10.0f32, -1.001f32, mut out_score,
+    ) == -1i32
+    assert native_game_ledge_select_best(
+        pos, fwd, ledges, 1u32, 10.0f32, 1.001f32, mut out_score,
+    ) == -1i32
+    assert native_game_ledge_select_best(
+        pos, fwd, ledges, 1u32, 10.0f32, nan, mut out_score,
+    ) == -1i32
+    assert native_game_ledge_select_best(
+        pos, fwd, ledges, 1u32, 10.0f32, inf, mut out_score,
+    ) == -1i32
+
+    // Non-finite player vectors and degenerate forward direction.
+    assert native_game_ledge_select_best(
+        nan_pos, fwd, ledges, 1u32, 10.0f32, 0.0f32, mut out_score,
+    ) == -1i32
+    assert native_game_ledge_select_best(
+        inf_pos, fwd, ledges, 1u32, 10.0f32, 0.0f32, mut out_score,
+    ) == -1i32
+    assert native_game_ledge_select_best(
+        pos, nan_fwd, ledges, 1u32, 10.0f32, 0.0f32, mut out_score,
+    ) == -1i32
+    assert native_game_ledge_select_best(
+        pos, inf_fwd, ledges, 1u32, 10.0f32, 0.0f32, mut out_score,
+    ) == -1i32
+    assert native_game_ledge_select_best(
+        pos, zero_fwd, ledges, 1u32, 10.0f32, 0.0f32, mut out_score,
+    ) == -1i32
+    assert native_game_ledge_select_best(
+        pos, tiny_fwd, ledges, 1u32, 10.0f32, 0.0f32, mut out_score,
+    ) == -1i32
+
+    assert out_score[0] == 99.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Wall-slide velocity projection
+// ----------------------------------------------------------------------------
+
+test "parkour_ledge_fast wall slide removes inward normal and applies friction" {
+    let vel: [f32; 3] = [1.0f32, 0.0f32, -2.0f32]
+    let norm: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let out: [f32; 3] = [9.0f32, 9.0f32, 9.0f32]
+
+    // vn = -2, slide = (1, 0, 0), friction 0.25 -> (0.75, 0, 0).
+    assert native_game_wall_slide_project_batch(
+        vel, norm, 0.25f32, mut out, 1u32,
+    ) == 1i32
+    let expected: [f32; 3] = [0.75f32, 0.0f32, 0.0f32]
+    assert prk_t_vec3_approx(out, expected, 1.0e-5f32)
+
+    // Non-unit normal must normalize to the same plane.
+    let norm5: [f32; 3] = [0.0f32, 0.0f32, 5.0f32]
+    out[0] = 9.0f32
+    out[1] = 9.0f32
+    out[2] = 9.0f32
+    assert native_game_wall_slide_project_batch(
+        vel, norm5, 0.25f32, mut out, 1u32,
+    ) == 1i32
+    assert prk_t_vec3_approx(out, expected, 1.0e-5f32)
+
+    // Friction 0 keeps full tangential speed.
+    assert native_game_wall_slide_project_batch(
+        vel, norm, 0.0f32, mut out, 1u32,
+    ) == 1i32
+    let no_fric: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    assert prk_t_vec3_approx(out, no_fric, 1.0e-5f32)
+
+    // Friction 1 removes the whole tangential component.
+    assert native_game_wall_slide_project_batch(
+        vel, norm, 1.0f32, mut out, 1u32,
+    ) == 1i32
+    let stopped: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    assert prk_t_vec3_approx(out, stopped, 1.0e-5f32)
+
+    // Angled wall: v = (0, 0, -4), n = (0, 0.6, 0.8).
+    // vn = -3.2, v - vn*n = (0, 1.92, -1.44), * 0.5 -> (0, 0.96, -0.72).
+    let vel2: [f32; 3] = [0.0f32, 0.0f32, -4.0f32]
+    let norm2: [f32; 3] = [0.0f32, 0.6f32, 0.8f32]
+    assert native_game_wall_slide_project_batch(
+        vel2, norm2, 0.5f32, mut out, 1u32,
+    ) == 1i32
+    let expected2: [f32; 3] = [0.0f32, 0.96f32, -0.72f32]
+    assert prk_t_vec3_approx(out, expected2, 1.0e-5f32)
+}
+
+test "parkour_ledge_fast wall slide leaves away and tangential velocity untouched" {
+    let norm: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+
+    let away: [f32; 3] = [0.5f32, 1.0f32, 3.0f32]
+    assert native_game_wall_slide_project_batch(
+        away, norm, 0.25f32, mut out, 1u32,
+    ) == 1i32
+    assert prk_t_vec3_approx(out, away, 0.0f32)
+
+    let tangential: [f32; 3] = [2.0f32, 0.0f32, 0.0f32]
+    assert native_game_wall_slide_project_batch(
+        tangential, norm, 1.0f32, mut out, 1u32,
+    ) == 1i32
+    assert prk_t_vec3_approx(out, tangential, 0.0f32)
+}
+
+test "parkour_ledge_fast wall slide batch handles degenerate and bad entries" {
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let vel: [f32; 18] = [
+        1.0f32, 0.0f32, -2.0f32,     // into wall
+        0.5f32, 1.0f32, 3.0f32,      // away from wall
+        2.0f32, 3.0f32, 4.0f32,      // degenerate normal
+        nan, 1.0f32, 2.0f32,         // NaN velocity
+        1.0f32, 2.0f32, 3.0f32,      // Inf normal
+        2.0f32, 0.0f32, 0.0f32,      // tangential
+    ]
+    let norm: [f32; 18] = [
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        inf, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+    ]
+    let out: [f32; 18] = [9.0f32; 18]
+
+    assert native_game_wall_slide_project_batch(
+        vel, norm, 0.25f32, mut out, 6u32,
+    ) == 6i32
+
+    let e0: [f32; 3] = [0.75f32, 0.0f32, 0.0f32]
+    let e1: [f32; 3] = [0.5f32, 1.0f32, 3.0f32]
+    let e2: [f32; 3] = [2.0f32, 3.0f32, 4.0f32]
+    let e3: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let e4: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let e5: [f32; 3] = [2.0f32, 0.0f32, 0.0f32]
+
+    let o0: [f32; 3] = [out[0], out[1], out[2]]
+    let o1: [f32; 3] = [out[3], out[4], out[5]]
+    let o2: [f32; 3] = [out[6], out[7], out[8]]
+    let o3: [f32; 3] = [out[9], out[10], out[11]]
+    let o4: [f32; 3] = [out[12], out[13], out[14]]
+    let o5: [f32; 3] = [out[15], out[16], out[17]]
+
+    assert prk_t_vec3_approx(o0, e0, 1.0e-5f32)
+    assert prk_t_vec3_approx(o1, e1, 0.0f32)
+    assert prk_t_vec3_approx(o2, e2, 0.0f32)
+    assert prk_t_vec3_approx(o3, e3, 0.0f32)
+    assert prk_t_vec3_approx(o4, e4, 0.0f32)
+    assert prk_t_vec3_approx(o5, e5, 0.0f32)
+}
+
+test "parkour_ledge_fast wall slide rejects invalid inputs untouched" {
+    let vel: [f32; 3] = [1.0f32, 0.0f32, -2.0f32]
+    let norm: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let out: [f32; 3] = [77.0f32, 77.0f32, 77.0f32]
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let short2: [f32; 2] = [0.0f32, 0.0f32]
+    let empty_in: [f32; 0] = []
+    let empty_out: [f32; 0] = []
+
+    // Invalid friction.
+    assert native_game_wall_slide_project_batch(
+        vel, norm, -0.1f32, mut out, 1u32,
+    ) == -1i32
+    assert native_game_wall_slide_project_batch(
+        vel, norm, 1.1f32, mut out, 1u32,
+    ) == -1i32
+    assert native_game_wall_slide_project_batch(
+        vel, norm, nan, mut out, 1u32,
+    ) == -1i32
+    assert native_game_wall_slide_project_batch(
+        vel, norm, inf, mut out, 1u32,
+    ) == -1i32
+
+    // Short slices / huge count.
+    assert native_game_wall_slide_project_batch(
+        short2, norm, 0.25f32, mut out, 1u32,
+    ) == -1i32
+    assert native_game_wall_slide_project_batch(
+        vel, short2, 0.25f32, mut out, 1u32,
+    ) == -1i32
+    assert native_game_wall_slide_project_batch(
+        vel, norm, 0.25f32, mut short2, 1u32,
+    ) == -1i32
+    assert native_game_wall_slide_project_batch(
+        vel, norm, 0.25f32, mut out, 2u32,
+    ) == -1i32
+    assert native_game_wall_slide_project_batch(
+        vel, norm, 0.25f32, mut out, 0xFFFFFFFFu32,
+    ) == -1i32
+    assert native_game_wall_slide_project_batch(
+        empty_in, empty_in, 0.25f32, mut empty_out, 0xFFFFFFFFu32,
+    ) == -1i32
+
+    assert out[0] == 77.0f32 && out[1] == 77.0f32 && out[2] == 77.0f32
+
+    // Zero count is valid and writes nothing.
+    assert native_game_wall_slide_project_batch(
+        vel, norm, 0.25f32, mut out, 0u32,
+    ) == 0i32
+    assert out[0] == 77.0f32 && out[1] == 77.0f32 && out[2] == 77.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Mantle arc evaluator
+// ----------------------------------------------------------------------------
+
+test "parkour_ledge_fast mantle arc hits exact endpoints and apex" {
+    let start: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let end: [f32; 3] = [5.0f32, 6.0f32, 7.0f32]
+    let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+
+    // t = 0: exact start.
+    assert native_game_mantle_arc_eval(
+        start, end, 2.0f32, 0.0f32, mut out,
+    ) == 0i32
+    assert out[0] == 1.0f32 && out[1] == 2.0f32 && out[2] == 3.0f32
+
+    // t = 1: exact end.
+    assert native_game_mantle_arc_eval(
+        start, end, 2.0f32, 1.0f32, mut out,
+    ) == 0i32
+    assert out[0] == 5.0f32 && out[1] == 6.0f32 && out[2] == 7.0f32
+
+    // t = 0.5: midpoint + apex_lift -> (3, 4 + 2, 5).
+    assert native_game_mantle_arc_eval(
+        start, end, 2.0f32, 0.5f32, mut out,
+    ) == 0i32
+    let apex: [f32; 3] = [3.0f32, 6.0f32, 5.0f32]
+    assert prk_t_vec3_approx(out, apex, 1.0e-5f32)
+
+    // t = 0.25: s = 0.15625, lift = 4 * 0.25 * 0.75 * 2 = 1.5.
+    assert native_game_mantle_arc_eval(
+        start, end, 2.0f32, 0.25f32, mut out,
+    ) == 0i32
+    let quarter: [f32; 3] = [1.625f32, 4.125f32, 3.625f32]
+    assert prk_t_vec3_approx(out, quarter, 1.0e-5f32)
+
+    // Clamping outside [0, 1].
+    assert native_game_mantle_arc_eval(
+        start, end, 2.0f32, -3.0f32, mut out,
+    ) == 0i32
+    assert out[0] == 1.0f32 && out[1] == 2.0f32 && out[2] == 3.0f32
+    assert native_game_mantle_arc_eval(
+        start, end, 2.0f32, 7.0f32, mut out,
+    ) == 0i32
+    assert out[0] == 5.0f32 && out[1] == 6.0f32 && out[2] == 7.0f32
+
+    // Zero apex lift keeps the arc on the straight segment.
+    assert native_game_mantle_arc_eval(
+        start, end, 0.0f32, 0.5f32, mut out,
+    ) == 0i32
+    let flat: [f32; 3] = [3.0f32, 4.0f32, 5.0f32]
+    assert prk_t_vec3_approx(out, flat, 1.0e-5f32)
+}
+
+test "parkour_ledge_fast mantle arc rejects invalid inputs untouched" {
+    let start: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let end: [f32; 3] = [5.0f32, 6.0f32, 7.0f32]
+    let out: [f32; 3] = [123.0f32, 123.0f32, 123.0f32]
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let short2: [f32; 2] = [0.0f32, 0.0f32]
+    let bad_start: [f32; 3] = [1.0f32, nan, 3.0f32]
+    let bad_start_inf: [f32; 3] = [1.0f32, 2.0f32, inf]
+    let bad_end: [f32; 3] = [nan, 6.0f32, 7.0f32]
+    let bad_end_inf: [f32; 3] = [5.0f32, inf, 7.0f32]
+
+    // Short slices.
+    assert native_game_mantle_arc_eval(
+        short2, end, 1.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_mantle_arc_eval(
+        start, short2, 1.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_mantle_arc_eval(
+        start, end, 1.0f32, 0.5f32, mut short2,
+    ) == -1i32
+
+    // Non-finite endpoints.
+    assert native_game_mantle_arc_eval(
+        bad_start, end, 1.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_mantle_arc_eval(
+        bad_start_inf, end, 1.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_mantle_arc_eval(
+        start, bad_end, 1.0f32, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_mantle_arc_eval(
+        start, bad_end_inf, 1.0f32, 0.5f32, mut out,
+    ) == -1i32
+
+    // Invalid apex_lift and t.
+    assert native_game_mantle_arc_eval(
+        start, end, -0.5f32, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_mantle_arc_eval(
+        start, end, nan, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_mantle_arc_eval(
+        start, end, inf, 0.5f32, mut out,
+    ) == -1i32
+    assert native_game_mantle_arc_eval(
+        start, end, 1.0f32, nan, mut out,
+    ) == -1i32
+    assert native_game_mantle_arc_eval(
+        start, end, 1.0f32, inf, mut out,
+    ) == -1i32
+    assert native_game_mantle_arc_eval(
+        start, end, 1.0f32, -inf, mut out,
+    ) == -1i32
+
+    assert out[0] == 123.0f32 && out[1] == 123.0f32 && out[2] == 123.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "parkour_ledge_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // Ledge select.
+    let pos: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let fwd: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let ledges: [f32; 12] = [
+        0.0f32, 0.0f32, 8.0f32, 0.0f32, 0.0f32, -1.0f32,
+        0.0f32, 0.0f32, 2.0f32, 0.0f32, 0.0f32, -1.0f32,
+    ]
+    let score: [f32; 1] = [0.0f32]
+    assert prk_t_zero_ledge_select(
+        pos, fwd, ledges, 2u32, 10.0f32, 0.0f32, mut score,
+    ) == 1i32
+    assert prk_t_approx(score[0], 0.88f32, 1.0e-4f32)
+
+    // Wall slide.
+    let vel: [f32; 3] = [1.0f32, 0.0f32, -2.0f32]
+    let norm: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let out_vel: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    assert prk_t_zero_wall_slide(
+        vel, norm, 0.25f32, mut out_vel, 1u32,
+    ) == 1i32
+    let expected_vel: [f32; 3] = [0.75f32, 0.0f32, 0.0f32]
+    assert prk_t_vec3_approx(out_vel, expected_vel, 1.0e-5f32)
+
+    // Mantle arc.
+    let start: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let end: [f32; 3] = [4.0f32, 0.0f32, 2.0f32]
+    let out_pos: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    assert prk_t_zero_mantle_arc(
+        start, end, 3.0f32, 0.5f32, mut out_pos,
+    ) == 0i32
+    let expected_pos: [f32; 3] = [2.0f32, 3.0f32, 1.0f32]
+    assert prk_t_vec3_approx(out_pos, expected_pos, 1.0e-5f32)
+
+    // Rejected calls under budget also stay allocation-free.
+    let untouched: [f32; 1] = [55.0f32]
+    assert prk_t_zero_ledge_select(
+        pos, fwd, ledges, 2u32, 0.0f32, 0.0f32, mut untouched,
+    ) == -1i32
+    assert untouched[0] == 55.0f32
+    assert prk_t_zero_wall_slide(
+        vel, norm, 2.0f32, mut out_vel, 1u32,
+    ) == -1i32
+    assert prk_t_zero_mantle_arc(
+        start, end, -1.0f32, 0.5f32, mut out_pos,
+    ) == -1i32
+}

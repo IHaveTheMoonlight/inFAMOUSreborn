@@ -1,0 +1,295 @@
+namespace infamous_game
+
+// ============================================================================
+// Portable Parkour Ledge, Wall-Slide and Mantle Kernels (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation traversal kernels built only from
+// portable std.f32 / std.u32 scalar operations. No architecture-specific or
+// vendor intrinsics are used: the same code runs on every CPU backend Blood
+// targets.
+//
+//   - 3D ledge candidate selector (reach + facing + combined score)
+//   - Batched velocity projection onto a wall plane with friction
+//   - Smoothstep mantle arc evaluator with a parabolic vertical lift
+//
+// Every public kernel is @budget(max_heap_allocs: 0) and @overflow(wrap),
+// validates all slice bounds and numeric parameters up front, and returns
+// -1i32 without modifying any output on invalid or out-of-bounds input.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Private helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn prk_k_vec3_finite(v: [f32], base: u64) -> bool {
+    std.f32.is_finite(v[base])
+        && std.f32.is_finite(v[base + 1u64])
+        && std.f32.is_finite(v[base + 2u64])
+}
+
+// ----------------------------------------------------------------------------
+// 1. 3D ledge candidate selector
+//
+// ledges_6f stores 6 f32 per ledge: [lx, ly, lz, nx, ny, nz], where the
+// position is the ledge anchor and the normal is the wall's outward normal.
+// player_fwd3 is normalized internally; the player must face into the wall
+// (dot(fwd, -n) >= min_facing_cos).
+//
+// Score = (1 - dist / max_reach) * 0.6 + ((dot(fwd, -n) + 1) * 0.5) * 0.4.
+// The highest score wins; ties keep the lowest index. Ledges with non-finite
+// components, a degenerate normal, out-of-reach distance or insufficient
+// facing are skipped.
+//
+// Returns the winning ledge index and writes its score to out_score1[0], or
+// writes 0.0 to out_score1[0] and returns -2i32 when no ledge qualifies.
+// Returns -1i32 without touching out_score1 on invalid/OOB input.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_ledge_select_best(
+    player_pos3: [f32],
+    player_fwd3: [f32],
+    ledges_6f: [f32],
+    count: u32,
+    max_reach: f32,
+    min_facing_cos: f32,
+    mut out_score1: [f32],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if player_pos3.len() < 3u64
+        || player_fwd3.len() < 3u64
+        || out_score1.len() < 1u64
+    {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if ledges_6f.len() < n * 6u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(max_reach) || !(max_reach > 0.0f32) {
+        return -1i32
+    }
+    if !std.f32.is_finite(min_facing_cos)
+        || min_facing_cos < -1.0f32
+        || min_facing_cos > 1.0f32
+    {
+        return -1i32
+    }
+    if !prk_k_vec3_finite(player_pos3, 0u64)
+        || !prk_k_vec3_finite(player_fwd3, 0u64)
+    {
+        return -1i32
+    }
+
+    let px = player_pos3[0u64]
+    let py = player_pos3[1u64]
+    let pz = player_pos3[2u64]
+    let fx = player_fwd3[0u64]
+    let fy = player_fwd3[1u64]
+    let fz = player_fwd3[2u64]
+    let flen = std.f32.sqrt(fx * fx + fy * fy + fz * fz)
+    if !std.f32.is_finite(flen) || flen <= 1.0e-6f32 {
+        return -1i32
+    }
+    let fnx = fx / flen
+    let fny = fy / flen
+    let fnz = fz / flen
+
+    let found: bool = false
+    let best_idx: u32 = 0u32
+    let best_score: f32 = 0.0f32
+
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 6u64
+        let ledge_ok = prk_k_vec3_finite(ledges_6f, base)
+            && prk_k_vec3_finite(ledges_6f, base + 3u64)
+        if ledge_ok {
+            let dx = ledges_6f[base] - px
+            let dy = ledges_6f[base + 1u64] - py
+            let dz = ledges_6f[base + 2u64] - pz
+            let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            if dist <= max_reach {
+                let nx = ledges_6f[base + 3u64]
+                let ny = ledges_6f[base + 4u64]
+                let nz = ledges_6f[base + 5u64]
+                let nlen = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+                if std.f32.is_finite(nlen) && nlen >= 1.0e-6f32 {
+                    let inx = nx / nlen
+                    let iny = ny / nlen
+                    let inz = nz / nlen
+                    let facing = -(fnx * inx + fny * iny + fnz * inz)
+                    if facing >= min_facing_cos {
+                        let dist_term = 1.0f32 - dist / max_reach
+                        let face_term = (facing + 1.0f32) * 0.5f32
+                        let score = dist_term * 0.6f32 + face_term * 0.4f32
+                        if !found || score > best_score {
+                            found = true
+                            best_idx = i.to_u32()
+                            best_score = score
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    if found {
+        out_score1[0u64] = best_score
+        return best_idx.to_i32()
+    }
+    out_score1[0u64] = 0.0f32
+    -2i32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Batched wall-slide velocity projection
+//
+// vel_xyz and wall_norm_xyz store 3 f32 per entry; out_vel_xyz receives 3 f32
+// per entry. Per entry:
+//   - if any of the 6 inputs is non-finite, write [0, 0, 0]
+//   - normalize the wall normal; if |n| < 1e-6, copy vel unchanged
+//   - vn = dot(v, n); when vn < 0 (moving into the wall) the inward normal
+//     component is removed and the tangential part is scaled by (1 - friction)
+//   - when vn >= 0 (moving away or parallel) vel is copied unchanged
+//
+// Returns count, or -1i32 without touching out_vel_xyz on invalid/OOB input.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_wall_slide_project_batch(
+    vel_xyz: [f32],
+    wall_norm_xyz: [f32],
+    friction: f32,
+    mut out_vel_xyz: [f32],
+    count: u32,
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(friction)
+        || friction < 0.0f32
+        || friction > 1.0f32
+    {
+        return -1i32
+    }
+    let n = count.to_u64()
+    let need = n * 3u64
+    if vel_xyz.len() < need
+        || wall_norm_xyz.len() < need
+        || out_vel_xyz.len() < need
+    {
+        return -1i32
+    }
+
+    let keep = 1.0f32 - friction
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 3u64
+        let vel_ok = prk_k_vec3_finite(vel_xyz, base)
+            && prk_k_vec3_finite(wall_norm_xyz, base)
+        if !vel_ok {
+            out_vel_xyz[base] = 0.0f32
+            out_vel_xyz[base + 1u64] = 0.0f32
+            out_vel_xyz[base + 2u64] = 0.0f32
+        } else {
+            let vx = vel_xyz[base]
+            let vy = vel_xyz[base + 1u64]
+            let vz = vel_xyz[base + 2u64]
+            let nx = wall_norm_xyz[base]
+            let ny = wall_norm_xyz[base + 1u64]
+            let nz = wall_norm_xyz[base + 2u64]
+            let nlen = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+            if !std.f32.is_finite(nlen) || nlen < 1.0e-6f32 {
+                out_vel_xyz[base] = vx
+                out_vel_xyz[base + 1u64] = vy
+                out_vel_xyz[base + 2u64] = vz
+            } else {
+                let inx = nx / nlen
+                let iny = ny / nlen
+                let inz = nz / nlen
+                let vn = vx * inx + vy * iny + vz * inz
+                if vn < 0.0f32 {
+                    out_vel_xyz[base] = (vx - vn * inx) * keep
+                    out_vel_xyz[base + 1u64] = (vy - vn * iny) * keep
+                    out_vel_xyz[base + 2u64] = (vz - vn * inz) * keep
+                } else {
+                    out_vel_xyz[base] = vx
+                    out_vel_xyz[base + 1u64] = vy
+                    out_vel_xyz[base + 2u64] = vz
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. Smoothstep mantle arc evaluator
+//
+// Clamps t to [0, 1], computes s = t * t * (3 - 2 * t) and evaluates
+//   px = lerp(sx, ex, s)
+//   pz = lerp(sz, ez, s)
+//   py = lerp(sy, ey, s) + 4 * t * (1 - t) * apex_lift
+// using the endpoint-exact lerp a * (1 - s) + b * s, so t = 0 and t = 1
+// reproduce start3 and end3 exactly.
+//
+// Returns 0 on success, or -1i32 without touching out_pos3 on invalid/OOB
+// input (short slices, non-finite start/end/apex_lift/t, apex_lift < 0).
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_mantle_arc_eval(
+    start3: [f32],
+    end3: [f32],
+    apex_lift: f32,
+    t: f32,
+    mut out_pos3: [f32],
+) -> i32 {
+    if start3.len() < 3u64 || end3.len() < 3u64 || out_pos3.len() < 3u64 {
+        return -1i32
+    }
+    if !prk_k_vec3_finite(start3, 0u64) || !prk_k_vec3_finite(end3, 0u64) {
+        return -1i32
+    }
+    if !std.f32.is_finite(apex_lift) || !std.f32.is_finite(t) {
+        return -1i32
+    }
+    if apex_lift < 0.0f32 {
+        return -1i32
+    }
+
+    let tc: f32 = if t < 0.0f32 {
+        0.0f32
+    } else if t > 1.0f32 {
+        1.0f32
+    } else {
+        t
+    }
+    let s = tc * tc * (3.0f32 - 2.0f32 * tc)
+    let inv_s = 1.0f32 - s
+    let sx = start3[0u64]
+    let sy = start3[1u64]
+    let sz = start3[2u64]
+    let ex = end3[0u64]
+    let ey = end3[1u64]
+    let ez = end3[2u64]
+    let px = sx * inv_s + ex * s
+    let pz = sz * inv_s + ez * s
+    let py = sy * inv_s + ey * s + 4.0f32 * tc * (1.0f32 - tc) * apex_lift
+
+    out_pos3[0u64] = px
+    out_pos3[1u64] = py
+    out_pos3[2u64] = pz
+    0i32
+}

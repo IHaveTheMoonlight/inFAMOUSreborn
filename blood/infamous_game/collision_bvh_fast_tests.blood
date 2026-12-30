@@ -1,0 +1,1412 @@
+namespace infamous_game
+
+// ============================================================================
+// Unit, Edge-Case, Bounds, Parity & Zero-Alloc Budget Tests for
+// collision_bvh_fast.blood
+//
+// Every test name contains "collision_bvh" so
+//   blood test infamous_game -k collision_bvh
+// runs the complete suite.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn bvh_t_zero_build(
+    prim_aabbs: [f32],
+    prim_count: u32,
+    max_leaf_prims: u32,
+    mut prim_indices: [u32],
+    mut nodes: [u32],
+) -> i32 {
+    native_game_bvh_build_flat(
+        prim_aabbs,
+        prim_count,
+        max_leaf_prims,
+        mut prim_indices,
+        mut nodes,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bvh_t_zero_query(
+    nodes: [u32],
+    node_count: u32,
+    prim_indices: [u32],
+    prim_aabbs: [f32],
+    query_aabb: [f32],
+    mut out_hits: [u32],
+    max_hits: u32,
+) -> i32 {
+    native_game_bvh_query_aabb(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        query_aabb,
+        mut out_hits,
+        max_hits,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bvh_t_zero_ray(
+    nodes: [u32],
+    node_count: u32,
+    prim_indices: [u32],
+    prim_aabbs: [f32],
+    ray_orig: [f32],
+    ray_dir: [f32],
+    t_max: f32,
+    mut out_hit_prim: [u32],
+    mut out_hit_t: [f32],
+) -> i32 {
+    native_game_bvh_raycast_first(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        ray_orig,
+        ray_dir,
+        t_max,
+        mut out_hit_prim,
+        mut out_hit_t,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bvh_t_zero_refit(
+    mut nodes: [u32],
+    node_count: u32,
+    prim_indices: [u32],
+    prim_aabbs: [f32],
+) -> i32 {
+    native_game_bvh_refit(mut nodes, node_count, prim_indices, prim_aabbs)
+}
+
+// ----------------------------------------------------------------------------
+// Shared test helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn bvh_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+@overflow(wrap)
+priv fn bvh_t_set_box(
+    mut aabbs: [f32],
+    idx: u32,
+    minx: f32,
+    miny: f32,
+    minz: f32,
+    maxx: f32,
+    maxy: f32,
+    maxz: f32,
+) {
+    let b = idx.to_u64() * 6u64
+    aabbs[b] = minx
+    aabbs[b + 1u64] = miny
+    aabbs[b + 2u64] = minz
+    aabbs[b + 3u64] = maxx
+    aabbs[b + 4u64] = maxy
+    aabbs[b + 5u64] = maxz
+}
+
+@overflow(wrap)
+priv fn bvh_t_sort_u32(mut buf: [u32], n: u32) {
+    let i: u32 = 1u32
+    while i < n {
+        let key = buf[i.to_u64()]
+        let j = i
+        while j > 0u32 {
+            let prev = buf[(j - 1u32).to_u64()]
+            if prev <= key {
+                break
+            }
+            buf[j.to_u64()] = prev
+            j -= 1u32
+        }
+        buf[j.to_u64()] = key
+        i += 1u32
+    }
+}
+
+@overflow(wrap)
+priv fn bvh_t_fill_grid_64(mut aabbs: [f32]) {
+    let i: u32 = 0u32
+    while i < 64u32 {
+        let ix = i % 4u32
+        let iy = (i / 4u32) % 4u32
+        let iz = i / 16u32
+        let cx = ix.to_f32() * 2.0f32
+        let cy = iy.to_f32() * 2.0f32
+        let cz = iz.to_f32() * 2.0f32
+        let half = 0.35f32 + (i % 3u32).to_f32() * 0.05f32
+        bvh_t_set_box(
+            mut aabbs,
+            i,
+            cx - half,
+            cy - half,
+            cz - half,
+            cx + half,
+            cy + half,
+            cz + half,
+        )
+        i += 1u32
+    }
+}
+
+@overflow(wrap)
+priv fn bvh_t_brute_aabb(
+    prim_aabbs: [f32],
+    prim_count: u32,
+    query: [f32],
+    mut out_hits: [u32],
+) -> u32 {
+    let qminx = query[0u64]
+    let qminy = query[1u64]
+    let qminz = query[2u64]
+    let qmaxx = query[3u64]
+    let qmaxy = query[4u64]
+    let qmaxz = query[5u64]
+    let hits: u32 = 0u32
+    let i: u32 = 0u32
+    while i < prim_count {
+        let b = i.to_u64() * 6u64
+        let minx = prim_aabbs[b]
+        let miny = prim_aabbs[b + 1u64]
+        let minz = prim_aabbs[b + 2u64]
+        let maxx = prim_aabbs[b + 3u64]
+        let maxy = prim_aabbs[b + 4u64]
+        let maxz = prim_aabbs[b + 5u64]
+        if minx <= qmaxx && maxx >= qminx
+            && miny <= qmaxy && maxy >= qminy
+            && minz <= qmaxz && maxz >= qminz {
+            out_hits[hits.to_u64()] = i
+            hits += 1u32
+        }
+        i += 1u32
+    }
+    hits
+}
+
+@inline
+@overflow(wrap)
+priv fn bvh_t_ray_aabb_near(
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    limit: f32,
+    mnx: f32,
+    mny: f32,
+    mnz: f32,
+    mxx: f32,
+    mxy: f32,
+    mxz: f32,
+) -> f32 {
+    if !(limit >= 0.0f32) {
+        return -1.0f32
+    }
+    let lo: f32 = 0.0f32
+    let hi: f32 = limit
+
+    if dx == 0.0f32 {
+        if ox < mnx || ox > mxx {
+            return -1.0f32
+        }
+    } else {
+        let inv = 1.0f32 / dx
+        let t1 = (mnx - ox) * inv
+        let t2 = (mxx - ox) * inv
+        if t1 != t1 || t2 != t2 {
+            return -1.0f32
+        }
+        let tlo = if t1 < t2 { t1 } else { t2 }
+        let thi = if t1 < t2 { t2 } else { t1 }
+        if tlo > lo {
+            lo = tlo
+        }
+        if thi < hi {
+            hi = thi
+        }
+        if lo > hi {
+            return -1.0f32
+        }
+    }
+
+    if dy == 0.0f32 {
+        if oy < mny || oy > mxy {
+            return -1.0f32
+        }
+    } else {
+        let inv = 1.0f32 / dy
+        let t1 = (mny - oy) * inv
+        let t2 = (mxy - oy) * inv
+        if t1 != t1 || t2 != t2 {
+            return -1.0f32
+        }
+        let tlo = if t1 < t2 { t1 } else { t2 }
+        let thi = if t1 < t2 { t2 } else { t1 }
+        if tlo > lo {
+            lo = tlo
+        }
+        if thi < hi {
+            hi = thi
+        }
+        if lo > hi {
+            return -1.0f32
+        }
+    }
+
+    if dz == 0.0f32 {
+        if oz < mnz || oz > mxz {
+            return -1.0f32
+        }
+    } else {
+        let inv = 1.0f32 / dz
+        let t1 = (mnz - oz) * inv
+        let t2 = (mxz - oz) * inv
+        if t1 != t1 || t2 != t2 {
+            return -1.0f32
+        }
+        let tlo = if t1 < t2 { t1 } else { t2 }
+        let thi = if t1 < t2 { t2 } else { t1 }
+        if tlo > lo {
+            lo = tlo
+        }
+        if thi < hi {
+            hi = thi
+        }
+        if lo > hi {
+            return -1.0f32
+        }
+    }
+
+    if lo <= hi {
+        lo
+    } else {
+        -1.0f32
+    }
+}
+
+@overflow(wrap)
+priv fn bvh_t_brute_raycast(
+    prim_aabbs: [f32],
+    prim_count: u32,
+    orig: [f32],
+    dir: [f32],
+    t_max: f32,
+    mut out_prim: [u32],
+    mut out_t: [f32],
+) -> i32 {
+    if !(t_max >= 0.0f32) {
+        return 0i32
+    }
+    let ox = orig[0u64]
+    let oy = orig[1u64]
+    let oz = orig[2u64]
+    let dx = dir[0u64]
+    let dy = dir[1u64]
+    let dz = dir[2u64]
+    let best_t = t_max
+    let best_prim: u32 = 0xFFFFFFFFu32
+    let found = false
+    let i: u32 = 0u32
+    while i < prim_count {
+        let b = i.to_u64() * 6u64
+        let t = bvh_t_ray_aabb_near(
+            ox, oy, oz, dx, dy, dz, best_t,
+            prim_aabbs[b], prim_aabbs[b + 1u64], prim_aabbs[b + 2u64],
+            prim_aabbs[b + 3u64], prim_aabbs[b + 4u64], prim_aabbs[b + 5u64],
+        )
+        if t >= 0.0f32 {
+            if !found || t < best_t {
+                best_t = t
+                best_prim = i
+                found = true
+            }
+        }
+        i += 1u32
+    }
+    if found {
+        out_prim[0] = best_prim
+        out_t[0] = best_t
+        return 1i32
+    }
+    0i32
+}
+
+@overflow(wrap)
+priv fn bvh_t_check_aabb_parity(
+    nodes: [u32],
+    node_count: u32,
+    prim_indices: [u32],
+    prim_aabbs: [f32],
+    query: [f32],
+    expected: u32,
+) {
+    let bvh_hits: [u32; 64] = [0u32; 64]
+    let brute_hits: [u32; 64] = [0u32; 64]
+    let n_bvh = native_game_bvh_query_aabb(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        query,
+        mut bvh_hits,
+        64u32,
+    )
+    let n_brute = bvh_t_brute_aabb(prim_aabbs, 64u32, query, mut brute_hits)
+    assert n_bvh >= 0i32
+    assert n_bvh.to_u32() == n_brute
+    assert n_brute == expected
+    bvh_t_sort_u32(mut bvh_hits, n_bvh.to_u32())
+    bvh_t_sort_u32(mut brute_hits, n_brute)
+    let i: u32 = 0u32
+    while i < n_brute {
+        assert bvh_hits[i.to_u64()] == brute_hits[i.to_u64()]
+        i += 1u32
+    }
+}
+
+@overflow(wrap)
+priv fn bvh_t_check_ray_parity(
+    nodes: [u32],
+    node_count: u32,
+    prim_indices: [u32],
+    prim_aabbs: [f32],
+    orig: [f32],
+    dir: [f32],
+    t_max: f32,
+    want_hit: i32,
+) {
+    let bvh_prim: [u32; 1] = [0xFFFFFFFFu32]
+    let bvh_t: [f32; 1] = [-99.0f32]
+    let brute_prim: [u32; 1] = [0xFFFFFFFFu32]
+    let brute_t: [f32; 1] = [-99.0f32]
+    let r_bvh = native_game_bvh_raycast_first(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        orig,
+        dir,
+        t_max,
+        mut bvh_prim,
+        mut bvh_t,
+    )
+    let r_brute = bvh_t_brute_raycast(
+        prim_aabbs,
+        64u32,
+        orig,
+        dir,
+        t_max,
+        mut brute_prim,
+        mut brute_t,
+    )
+    assert r_bvh == want_hit
+    assert r_brute == want_hit
+    if want_hit == 1i32 {
+        assert bvh_prim[0] == brute_prim[0]
+        assert bvh_t[0] == brute_t[0]
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Single primitive
+// ----------------------------------------------------------------------------
+
+test "collision_bvh_fast single primitive build query raycast and refit" {
+    let prim_aabbs: [f32; 6] = [2.0f32, 3.0f32, 4.0f32, 4.0f32, 5.0f32, 6.0f32]
+    let prim_indices: [u32; 1] = [0u32]
+    let nodes: [u32; 16] = [0u32; 16]
+
+    let built = native_game_bvh_build_flat(
+        prim_aabbs,
+        1u32,
+        4u32,
+        mut prim_indices,
+        mut nodes,
+    )
+    assert built == 1i32
+    assert prim_indices[0] == 0u32
+    assert nodes[6] == 0u32
+    assert nodes[7] == 1u32
+    assert std.f32.from_bits(nodes[0]) == 2.0f32
+    assert std.f32.from_bits(nodes[1]) == 3.0f32
+    assert std.f32.from_bits(nodes[2]) == 4.0f32
+    assert std.f32.from_bits(nodes[3]) == 4.0f32
+    assert std.f32.from_bits(nodes[4]) == 5.0f32
+    assert std.f32.from_bits(nodes[5]) == 6.0f32
+
+    let q_hit: [f32; 6] = [3.0f32, 3.5f32, 4.5f32, 3.5f32, 4.0f32, 5.0f32]
+    let hits: [u32; 4] = [99u32; 4]
+    assert native_game_bvh_query_aabb(
+        nodes,
+        1u32,
+        prim_indices,
+        prim_aabbs,
+        q_hit,
+        mut hits,
+        4u32,
+    ) == 1i32
+    assert hits[0] == 0u32
+
+    let q_miss: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    assert native_game_bvh_query_aabb(
+        nodes,
+        1u32,
+        prim_indices,
+        prim_aabbs,
+        q_miss,
+        mut hits,
+        4u32,
+    ) == 0i32
+
+    let orig: [f32; 3] = [0.0f32, 4.0f32, 5.0f32]
+    let dir: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let out_prim: [u32; 1] = [77u32]
+    let out_t: [f32; 1] = [0.0f32]
+    assert native_game_bvh_raycast_first(
+        nodes,
+        1u32,
+        prim_indices,
+        prim_aabbs,
+        orig,
+        dir,
+        10.0f32,
+        mut out_prim,
+        mut out_t,
+    ) == 1i32
+    assert out_prim[0] == 0u32
+    assert out_t[0] == 2.0f32
+
+    let miss_orig: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let miss_prim: [u32; 1] = [55u32]
+    let miss_t: [f32; 1] = [123.0f32]
+    assert native_game_bvh_raycast_first(
+        nodes,
+        1u32,
+        prim_indices,
+        prim_aabbs,
+        miss_orig,
+        dir,
+        10.0f32,
+        mut miss_prim,
+        mut miss_t,
+    ) == 0i32
+    assert miss_prim[0] == 55u32
+    assert miss_t[0] == 123.0f32
+
+    // Move the primitive and refit the leaf node in place.
+    bvh_t_set_box(
+        mut prim_aabbs,
+        0u32,
+        -6.0f32,
+        -5.0f32,
+        -4.0f32,
+        -4.0f32,
+        -3.0f32,
+        -2.0f32,
+    )
+    assert native_game_bvh_refit(mut nodes, 1u32, prim_indices, prim_aabbs) == 1i32
+    assert std.f32.from_bits(nodes[0]) == -6.0f32
+    assert std.f32.from_bits(nodes[1]) == -5.0f32
+    assert std.f32.from_bits(nodes[2]) == -4.0f32
+    assert std.f32.from_bits(nodes[3]) == -4.0f32
+    assert std.f32.from_bits(nodes[4]) == -3.0f32
+    assert std.f32.from_bits(nodes[5]) == -2.0f32
+    assert native_game_bvh_query_aabb(
+        nodes,
+        1u32,
+        prim_indices,
+        prim_aabbs,
+        q_hit,
+        mut hits,
+        4u32,
+    ) == 0i32
+    let q_new: [f32; 6] = [-5.5f32, -4.5f32, -3.5f32, -5.0f32, -4.0f32, -3.0f32]
+    assert native_game_bvh_query_aabb(
+        nodes,
+        1u32,
+        prim_indices,
+        prim_aabbs,
+        q_new,
+        mut hits,
+        4u32,
+    ) == 1i32
+    assert hits[0] == 0u32
+}
+
+// ----------------------------------------------------------------------------
+// Degenerate coincident centroids
+// ----------------------------------------------------------------------------
+
+test "collision_bvh_fast degenerate coincident centroids" {
+    let prim_aabbs: [f32; 48] = [0.0f32; 48]
+    let i: u32 = 0u32
+    while i < 8u32 {
+        let h = 1.0f32 + i.to_f32() * 0.5f32
+        bvh_t_set_box(mut prim_aabbs, i, -h, -h, -h, h, h, h)
+        i += 1u32
+    }
+
+    let prim_indices: [u32; 8] = [0u32; 8]
+    let nodes: [u32; 128] = [0u32; 128]
+    let built = native_game_bvh_build_flat(
+        prim_aabbs,
+        8u32,
+        2u32,
+        mut prim_indices,
+        mut nodes,
+    )
+    assert built > 0i32
+    assert built <= 15i32
+
+    let seen: [bool; 8] = [false; 8]
+    let pi: u64 = 0u64
+    while pi < 8u64 {
+        let v = prim_indices[pi].to_u64()
+        assert v < 8u64
+        assert !seen[v]
+        seen[v] = true
+        pi += 1u64
+    }
+
+    let q: [f32; 6] = [-0.1f32, -0.1f32, -0.1f32, 0.1f32, 0.1f32, 0.1f32]
+    let hits: [u32; 8] = [0u32; 8]
+    let node_count = built.to_u32()
+    assert native_game_bvh_query_aabb(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        q,
+        mut hits,
+        8u32,
+    ) == 8i32
+    bvh_t_sort_u32(mut hits, 8u32)
+    let h: u32 = 0u32
+    while h < 8u32 {
+        assert hits[h.to_u64()] == h
+        h += 1u32
+    }
+
+    // The largest box (primitive 7, half extent 4.5) is hit first from -x.
+    let orig: [f32; 3] = [-10.0f32, 0.0f32, 0.0f32]
+    let dir: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let out_prim: [u32; 1] = [0u32]
+    let out_t: [f32; 1] = [0.0f32]
+    assert native_game_bvh_raycast_first(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        orig,
+        dir,
+        20.0f32,
+        mut out_prim,
+        mut out_t,
+    ) == 1i32
+    assert out_prim[0] == 7u32
+    assert out_t[0] == 5.5f32
+
+    assert native_game_bvh_refit(
+        mut nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+    ) == 1i32
+}
+
+// ----------------------------------------------------------------------------
+// 64-primitive grid parity against brute force
+// ----------------------------------------------------------------------------
+
+test "collision_bvh_fast 64 primitive grid AABB and raycast parity" {
+    let prim_aabbs: [f32; 384] = [0.0f32; 384]
+    bvh_t_fill_grid_64(mut prim_aabbs)
+    let prim_indices: [u32; 64] = [0u32; 64]
+    let nodes: [u32; 1024] = [0u32; 1024]
+    let built = native_game_bvh_build_flat(
+        prim_aabbs,
+        64u32,
+        4u32,
+        mut prim_indices,
+        mut nodes,
+    )
+    assert built > 0i32
+    let node_count = built.to_u32()
+
+    let seen: [bool; 64] = [false; 64]
+    let pi: u64 = 0u64
+    while pi < 64u64 {
+        let v = prim_indices[pi].to_u64()
+        assert v < 64u64
+        assert !seen[v]
+        seen[v] = true
+        pi += 1u64
+    }
+
+    // AABB overlap parity.
+    let q_all: [f32; 6] = [-1.0f32, -1.0f32, -1.0f32, 7.0f32, 7.0f32, 7.0f32]
+    bvh_t_check_aabb_parity(nodes, node_count, prim_indices, prim_aabbs, q_all, 64u32)
+
+    let q_one: [f32; 6] = [1.6f32, 1.6f32, 1.6f32, 2.4f32, 2.4f32, 2.4f32]
+    bvh_t_check_aabb_parity(nodes, node_count, prim_indices, prim_aabbs, q_one, 1u32)
+
+    let q_line: [f32; 6] = [-0.5f32, -0.5f32, -0.5f32, 2.5f32, 0.5f32, 0.5f32]
+    bvh_t_check_aabb_parity(nodes, node_count, prim_indices, prim_aabbs, q_line, 2u32)
+
+    let q_miss: [f32; 6] = [10.0f32, 10.0f32, 10.0f32, 11.0f32, 11.0f32, 11.0f32]
+    bvh_t_check_aabb_parity(nodes, node_count, prim_indices, prim_aabbs, q_miss, 0u32)
+
+    let q_half: [f32; 6] = [-0.5f32, -0.5f32, -0.5f32, 3.5f32, 3.5f32, 1.5f32]
+    bvh_t_check_aabb_parity(nodes, node_count, prim_indices, prim_aabbs, q_half, 4u32)
+
+    // Raycast parity across axis-aligned, diagonal, inside, and miss rays.
+    let r1_o: [f32; 3] = [-5.0f32, 0.0f32, 0.0f32]
+    let r1_d: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    bvh_t_check_ray_parity(nodes, node_count, prim_indices, prim_aabbs, r1_o, r1_d, 50.0f32, 1i32)
+
+    let r2_o: [f32; 3] = [7.0f32, 0.0f32, 0.0f32]
+    let r2_d: [f32; 3] = [-1.0f32, 0.0f32, 0.0f32]
+    bvh_t_check_ray_parity(nodes, node_count, prim_indices, prim_aabbs, r2_o, r2_d, 50.0f32, 1i32)
+
+    let r3_o: [f32; 3] = [0.0f32, -5.0f32, 0.0f32]
+    let r3_d: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    bvh_t_check_ray_parity(nodes, node_count, prim_indices, prim_aabbs, r3_o, r3_d, 50.0f32, 1i32)
+
+    let r4_o: [f32; 3] = [0.0f32, 0.0f32, -5.0f32]
+    let r4_d: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    bvh_t_check_ray_parity(nodes, node_count, prim_indices, prim_aabbs, r4_o, r4_d, 50.0f32, 1i32)
+
+    let r5_o: [f32; 3] = [-3.0f32, -3.0f32, -3.0f32]
+    let r5_d: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    bvh_t_check_ray_parity(nodes, node_count, prim_indices, prim_aabbs, r5_o, r5_d, 50.0f32, 1i32)
+
+    let r6_o: [f32; 3] = [7.0f32, 7.0f32, 7.0f32]
+    let r6_d: [f32; 3] = [-1.0f32, -1.0f32, -1.0f32]
+    bvh_t_check_ray_parity(nodes, node_count, prim_indices, prim_aabbs, r6_o, r6_d, 50.0f32, 1i32)
+
+    let r7_o: [f32; 3] = [-5.0f32, 1.0f32, 0.0f32]
+    let r7_d: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    bvh_t_check_ray_parity(nodes, node_count, prim_indices, prim_aabbs, r7_o, r7_d, 50.0f32, 0i32)
+
+    let r8_o: [f32; 3] = [-5.0f32, 0.0f32, 0.0f32]
+    let r8_d: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    bvh_t_check_ray_parity(nodes, node_count, prim_indices, prim_aabbs, r8_o, r8_d, 1.0f32, 0i32)
+
+    let r9_o: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let r9_d: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    bvh_t_check_ray_parity(nodes, node_count, prim_indices, prim_aabbs, r9_o, r9_d, 50.0f32, 1i32)
+
+    let r10_o: [f32; 3] = [-5.0f32, -1.0f32, 0.0f32]
+    let r10_d: [f32; 3] = [1.0f32, 0.25f32, 0.0f32]
+    bvh_t_check_ray_parity(nodes, node_count, prim_indices, prim_aabbs, r10_o, r10_d, 50.0f32, 1i32)
+
+    // max_hits cap: full-grid query with max_hits 5 returns exactly 5 unique hits.
+    let cap_hits: [u32; 5] = [0u32; 5]
+    let q_all2: [f32; 6] = [-1.0f32, -1.0f32, -1.0f32, 7.0f32, 7.0f32, 7.0f32]
+    assert native_game_bvh_query_aabb(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        q_all2,
+        mut cap_hits,
+        5u32,
+    ) == 5i32
+    let cap_seen: [bool; 64] = [false; 64]
+    let ci: u32 = 0u32
+    while ci < 5u32 {
+        let id = cap_hits[ci.to_u64()].to_u64()
+        assert id < 64u64
+        assert !cap_seen[id]
+        cap_seen[id] = true
+        ci += 1u32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-direction axis-aligned rays
+// ----------------------------------------------------------------------------
+
+test "collision_bvh_fast zero direction axis-aligned rays" {
+    let prim_aabbs: [f32; 6] = [2.0f32, 2.0f32, 2.0f32, 3.0f32, 3.0f32, 3.0f32]
+    let prim_indices: [u32; 1] = [0u32]
+    let nodes: [u32; 16] = [0u32; 16]
+    assert native_game_bvh_build_flat(
+        prim_aabbs,
+        1u32,
+        1u32,
+        mut prim_indices,
+        mut nodes,
+    ) == 1i32
+
+    let out_prim: [u32; 1] = [9u32]
+    let out_t: [f32; 1] = [-9.0f32]
+
+    // +x ray with zero y/z direction components through the box center.
+    let o1: [f32; 3] = [0.0f32, 2.5f32, 2.5f32]
+    let d1: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    assert native_game_bvh_raycast_first(
+        nodes, 1u32, prim_indices, prim_aabbs, o1, d1, 10.0f32,
+        mut out_prim, mut out_t,
+    ) == 1i32
+    assert out_prim[0] == 0u32
+    assert bvh_t_approx(out_t[0], 2.0f32, 1.0e-6f32)
+
+    // -x ray.
+    let o2: [f32; 3] = [10.0f32, 2.5f32, 2.5f32]
+    let d2: [f32; 3] = [-1.0f32, 0.0f32, 0.0f32]
+    assert native_game_bvh_raycast_first(
+        nodes, 1u32, prim_indices, prim_aabbs, o2, d2, 10.0f32,
+        mut out_prim, mut out_t,
+    ) == 1i32
+    assert bvh_t_approx(out_t[0], 7.0f32, 1.0e-6f32)
+
+    // +y and +z rays with zero x/z and x/y components.
+    let o3: [f32; 3] = [2.5f32, 0.0f32, 2.5f32]
+    let d3: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    assert native_game_bvh_raycast_first(
+        nodes, 1u32, prim_indices, prim_aabbs, o3, d3, 10.0f32,
+        mut out_prim, mut out_t,
+    ) == 1i32
+    assert bvh_t_approx(out_t[0], 2.0f32, 1.0e-6f32)
+
+    let o4: [f32; 3] = [2.5f32, 2.5f32, 0.0f32]
+    let d4: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    assert native_game_bvh_raycast_first(
+        nodes, 1u32, prim_indices, prim_aabbs, o4, d4, 10.0f32,
+        mut out_prim, mut out_t,
+    ) == 1i32
+    assert bvh_t_approx(out_t[0], 2.0f32, 1.0e-6f32)
+
+    // -z ray.
+    let o5: [f32; 3] = [2.5f32, 2.5f32, 10.0f32]
+    let d5: [f32; 3] = [0.0f32, 0.0f32, -1.0f32]
+    assert native_game_bvh_raycast_first(
+        nodes, 1u32, prim_indices, prim_aabbs, o5, d5, 10.0f32,
+        mut out_prim, mut out_t,
+    ) == 1i32
+    assert bvh_t_approx(out_t[0], 7.0f32, 1.0e-6f32)
+
+    // Parallel ray outside the y slab must miss without NaN propagation.
+    let o6: [f32; 3] = [0.0f32, 1.0f32, 2.5f32]
+    let d6: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let miss_prim: [u32; 1] = [44u32]
+    let miss_t: [f32; 1] = [55.0f32]
+    assert native_game_bvh_raycast_first(
+        nodes, 1u32, prim_indices, prim_aabbs, o6, d6, 10.0f32,
+        mut miss_prim, mut miss_t,
+    ) == 0i32
+    assert miss_prim[0] == 44u32
+    assert miss_t[0] == 55.0f32
+
+    // Parallel ray exactly on the slab boundary hits.
+    let o7: [f32; 3] = [0.0f32, 2.0f32, 2.5f32]
+    let d7: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    assert native_game_bvh_raycast_first(
+        nodes, 1u32, prim_indices, prim_aabbs, o7, d7, 10.0f32,
+        mut out_prim, mut out_t,
+    ) == 1i32
+    assert bvh_t_approx(out_t[0], 2.0f32, 1.0e-6f32)
+
+    // Negative t_max misses cleanly.
+    let neg_t: [u32; 1] = [66u32]
+    let neg_t_val: [f32; 1] = [77.0f32]
+    assert native_game_bvh_raycast_first(
+        nodes, 1u32, prim_indices, prim_aabbs, o1, d1, -1.0f32,
+        mut neg_t, mut neg_t_val,
+    ) == 0i32
+    assert neg_t[0] == 66u32
+    assert neg_t_val[0] == 77.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Dynamic refit after moving primitives
+// ----------------------------------------------------------------------------
+
+test "collision_bvh_fast dynamic refit after moving primitives" {
+    let prim_aabbs: [f32; 48] = [0.0f32; 48]
+    let i: u32 = 0u32
+    while i < 8u32 {
+        let x = i.to_f32() * 3.0f32
+        bvh_t_set_box(
+            mut prim_aabbs,
+            i,
+            x - 0.5f32,
+            -0.5f32,
+            -0.5f32,
+            x + 0.5f32,
+            0.5f32,
+            0.5f32,
+        )
+        i += 1u32
+    }
+    let prim_indices: [u32; 8] = [0u32; 8]
+    let nodes: [u32; 128] = [0u32; 128]
+    let built = native_game_bvh_build_flat(
+        prim_aabbs,
+        8u32,
+        2u32,
+        mut prim_indices,
+        mut nodes,
+    )
+    assert built > 0i32
+    let node_count = built.to_u32()
+
+    let q_old: [f32; 6] = [20.6f32, -0.1f32, -0.1f32, 21.4f32, 0.1f32, 0.1f32]
+    let hits: [u32; 8] = [0u32; 8]
+    assert native_game_bvh_query_aabb(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        q_old,
+        mut hits,
+        8u32,
+    ) == 1i32
+    assert hits[0] == 7u32
+
+    // Move primitive 7 to (0, 10, 0) and primitive 3 far away.
+    bvh_t_set_box(
+        mut prim_aabbs,
+        7u32,
+        -0.5f32,
+        9.5f32,
+        -0.5f32,
+        0.5f32,
+        10.5f32,
+        0.5f32,
+    )
+    bvh_t_set_box(
+        mut prim_aabbs,
+        3u32,
+        -10.5f32,
+        -10.5f32,
+        -10.5f32,
+        -9.5f32,
+        -9.5f32,
+        -9.5f32,
+    )
+    assert native_game_bvh_refit(
+        mut nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+    ) == 1i32
+
+    assert native_game_bvh_query_aabb(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        q_old,
+        mut hits,
+        8u32,
+    ) == 0i32
+
+    let q_new7: [f32; 6] = [-0.1f32, 9.9f32, -0.1f32, 0.1f32, 10.1f32, 0.1f32]
+    assert native_game_bvh_query_aabb(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        q_new7,
+        mut hits,
+        8u32,
+    ) == 1i32
+    assert hits[0] == 7u32
+
+    let q_new3: [f32; 6] = [-10.1f32, -10.1f32, -10.1f32, -9.9f32, -9.9f32, -9.9f32]
+    assert native_game_bvh_query_aabb(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        q_new3,
+        mut hits,
+        8u32,
+    ) == 1i32
+    assert hits[0] == 3u32
+
+    let orig: [f32; 3] = [0.0f32, 10.0f32, -5.0f32]
+    let dir: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let out_prim: [u32; 1] = [99u32]
+    let out_t: [f32; 1] = [0.0f32]
+    assert native_game_bvh_raycast_first(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        orig,
+        dir,
+        10.0f32,
+        mut out_prim,
+        mut out_t,
+    ) == 1i32
+    assert out_prim[0] == 7u32
+    assert bvh_t_approx(out_t[0], 4.5f32, 1.0e-6f32)
+
+    // Root bounds must equal the brute-force union of all primitive AABBs.
+    let b0 = prim_indices[0u64].to_u64() * 6u64
+    let uminx = prim_aabbs[b0]
+    let uminy = prim_aabbs[b0 + 1u64]
+    let uminz = prim_aabbs[b0 + 2u64]
+    let umaxx = prim_aabbs[b0 + 3u64]
+    let umaxy = prim_aabbs[b0 + 4u64]
+    let umaxz = prim_aabbs[b0 + 5u64]
+    let pi: u32 = 1u32
+    while pi < 8u32 {
+        let pb = prim_indices[pi.to_u64()].to_u64() * 6u64
+        if prim_aabbs[pb] < uminx {
+            uminx = prim_aabbs[pb]
+        }
+        if prim_aabbs[pb + 1u64] < uminy {
+            uminy = prim_aabbs[pb + 1u64]
+        }
+        if prim_aabbs[pb + 2u64] < uminz {
+            uminz = prim_aabbs[pb + 2u64]
+        }
+        if prim_aabbs[pb + 3u64] > umaxx {
+            umaxx = prim_aabbs[pb + 3u64]
+        }
+        if prim_aabbs[pb + 4u64] > umaxy {
+            umaxy = prim_aabbs[pb + 4u64]
+        }
+        if prim_aabbs[pb + 5u64] > umaxz {
+            umaxz = prim_aabbs[pb + 5u64]
+        }
+        pi += 1u32
+    }
+    assert std.f32.from_bits(nodes[0]) == uminx
+    assert std.f32.from_bits(nodes[1]) == uminy
+    assert std.f32.from_bits(nodes[2]) == uminz
+    assert std.f32.from_bits(nodes[3]) == umaxx
+    assert std.f32.from_bits(nodes[4]) == umaxy
+    assert std.f32.from_bits(nodes[5]) == umaxz
+}
+
+// ----------------------------------------------------------------------------
+// OOB rejection and no output corruption
+// ----------------------------------------------------------------------------
+
+test "collision_bvh_fast rejects OOB and invalid inputs without corruption" {
+    // Build validation cases.
+    let aabbs_3: [f32; 18] = [0.0f32; 18]
+    let pi_2: [u32; 2] = [777u32, 888u32]
+    let nodes_32: [u32; 32] = [999u32; 32]
+    assert native_game_bvh_build_flat(
+        aabbs_3,
+        3u32,
+        2u32,
+        mut pi_2,
+        mut nodes_32,
+    ) == -1i32
+    assert pi_2[0] == 777u32 && pi_2[1] == 888u32
+    assert nodes_32[0] == 999u32 && nodes_32[31] == 999u32
+
+    let pi_3: [u32; 3] = [111u32, 222u32, 333u32]
+    assert native_game_bvh_build_flat(
+        aabbs_3,
+        3u32,
+        2u32,
+        mut pi_3,
+        mut nodes_32,
+    ) == -1i32
+    assert pi_3[0] == 111u32 && pi_3[2] == 333u32
+    assert nodes_32[0] == 999u32 && nodes_32[31] == 999u32
+
+    let nodes_48: [u32; 48] = [888u32; 48]
+    assert native_game_bvh_build_flat(
+        aabbs_3,
+        3u32,
+        0u32,
+        mut pi_3,
+        mut nodes_48,
+    ) == -1i32
+    assert pi_3[0] == 111u32 && nodes_48[0] == 888u32
+
+    assert native_game_bvh_build_flat(
+        aabbs_3,
+        0xFFFFFFFFu32,
+        2u32,
+        mut pi_3,
+        mut nodes_48,
+    ) == -1i32
+    assert pi_3[0] == 111u32 && nodes_48[0] == 888u32
+
+    let aabbs_12: [f32; 12] = [0.0f32; 12]
+    assert native_game_bvh_build_flat(
+        aabbs_12,
+        3u32,
+        2u32,
+        mut pi_3,
+        mut nodes_48,
+    ) == -1i32
+    assert pi_3[0] == 111u32 && nodes_48[0] == 888u32
+
+    // Zero primitive build succeeds without touching outputs.
+    let zero_pi: [u32; 2] = [444u32, 555u32]
+    let zero_nodes: [u32; 4] = [666u32; 4]
+    assert native_game_bvh_build_flat(
+        aabbs_12,
+        0u32,
+        4u32,
+        mut zero_pi,
+        mut zero_nodes,
+    ) == 0i32
+    assert zero_pi[0] == 444u32 && zero_pi[1] == 555u32
+    assert zero_nodes[0] == 666u32 && zero_nodes[3] == 666u32
+
+    // Build a small valid tree for query/raycast/refit OOB checks.
+    let prim_aabbs: [f32; 24] = [0.0f32; 24]
+    bvh_t_set_box(mut prim_aabbs, 0u32, -0.5f32, -0.5f32, -0.5f32, 0.5f32, 0.5f32, 0.5f32)
+    bvh_t_set_box(mut prim_aabbs, 1u32, 1.5f32, -0.5f32, -0.5f32, 2.5f32, 0.5f32, 0.5f32)
+    bvh_t_set_box(mut prim_aabbs, 2u32, 3.5f32, -0.5f32, -0.5f32, 4.5f32, 0.5f32, 0.5f32)
+    bvh_t_set_box(mut prim_aabbs, 3u32, 5.5f32, -0.5f32, -0.5f32, 6.5f32, 0.5f32, 0.5f32)
+    let prim_indices: [u32; 4] = [0u32; 4]
+    let nodes: [u32; 64] = [0u32; 64]
+    let built = native_game_bvh_build_flat(
+        prim_aabbs,
+        4u32,
+        2u32,
+        mut prim_indices,
+        mut nodes,
+    )
+    assert built > 0i32
+    let node_count = built.to_u32()
+
+    let query: [f32; 6] = [-0.6f32, -0.6f32, -0.6f32, 0.6f32, 0.6f32, 0.6f32]
+    let short_query: [f32; 5] = [0.0f32; 5]
+    let hits: [u32; 4] = [1234u32; 4]
+    let short_hits: [u32; 1] = [4321u32]
+    let short_nodes: [u32; 8] = [1111u32; 8]
+    let short_pi: [u32; 2] = [0u32, 1u32]
+    let short_aabbs: [f32; 12] = [0.0f32; 12]
+
+    assert native_game_bvh_query_aabb(
+        short_nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        query,
+        mut hits,
+        4u32,
+    ) == -1i32
+    assert hits[0] == 1234u32 && hits[3] == 1234u32
+
+    assert native_game_bvh_query_aabb(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        short_query,
+        mut hits,
+        4u32,
+    ) == -1i32
+    assert hits[0] == 1234u32
+
+    assert native_game_bvh_query_aabb(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        query,
+        mut short_hits,
+        2u32,
+    ) == -1i32
+    assert short_hits[0] == 4321u32
+
+    assert native_game_bvh_query_aabb(
+        nodes,
+        node_count,
+        short_pi,
+        prim_aabbs,
+        query,
+        mut hits,
+        4u32,
+    ) == -1i32
+    assert hits[0] == 1234u32
+
+    let bad_pi: [u32; 4] = [0u32, 1u32, 2u32, 99u32]
+    assert native_game_bvh_query_aabb(
+        nodes,
+        node_count,
+        bad_pi,
+        prim_aabbs,
+        query,
+        mut hits,
+        4u32,
+    ) == -1i32
+    assert hits[0] == 1234u32
+
+    assert native_game_bvh_query_aabb(
+        nodes,
+        node_count,
+        prim_indices,
+        short_aabbs,
+        query,
+        mut hits,
+        4u32,
+    ) == -1i32
+    assert hits[0] == 1234u32
+
+    assert native_game_bvh_query_aabb(
+        nodes,
+        node_count + 1u32,
+        prim_indices,
+        prim_aabbs,
+        query,
+        mut hits,
+        4u32,
+    ) == -1i32
+    assert hits[0] == 1234u32
+
+    // Raycast validation cases.
+    let orig: [f32; 3] = [-5.0f32, 0.0f32, 0.0f32]
+    let dir: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let short_vec2: [f32; 2] = [0.0f32, 0.0f32]
+    let out_prim: [u32; 1] = [2222u32]
+    let out_t: [f32; 1] = [3333.0f32]
+    let empty_u32: [u32; 0] = []
+    let empty_f32: [f32; 0] = []
+
+    assert native_game_bvh_raycast_first(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        short_vec2,
+        dir,
+        20.0f32,
+        mut out_prim,
+        mut out_t,
+    ) == -1i32
+    assert out_prim[0] == 2222u32 && out_t[0] == 3333.0f32
+
+    assert native_game_bvh_raycast_first(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        orig,
+        short_vec2,
+        20.0f32,
+        mut out_prim,
+        mut out_t,
+    ) == -1i32
+    assert out_prim[0] == 2222u32 && out_t[0] == 3333.0f32
+
+    assert native_game_bvh_raycast_first(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        orig,
+        dir,
+        20.0f32,
+        mut empty_u32,
+        mut out_t,
+    ) == -1i32
+    assert out_t[0] == 3333.0f32
+
+    assert native_game_bvh_raycast_first(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        orig,
+        dir,
+        20.0f32,
+        mut out_prim,
+        mut empty_f32,
+    ) == -1i32
+    assert out_prim[0] == 2222u32
+
+    assert native_game_bvh_raycast_first(
+        short_nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        orig,
+        dir,
+        20.0f32,
+        mut out_prim,
+        mut out_t,
+    ) == -1i32
+    assert out_prim[0] == 2222u32 && out_t[0] == 3333.0f32
+
+    assert native_game_bvh_raycast_first(
+        nodes,
+        node_count,
+        short_pi,
+        prim_aabbs,
+        orig,
+        dir,
+        20.0f32,
+        mut out_prim,
+        mut out_t,
+    ) == -1i32
+    assert out_prim[0] == 2222u32
+
+    assert native_game_bvh_raycast_first(
+        nodes,
+        node_count,
+        prim_indices,
+        short_aabbs,
+        orig,
+        dir,
+        20.0f32,
+        mut out_prim,
+        mut out_t,
+    ) == -1i32
+    assert out_prim[0] == 2222u32
+
+    // Refit validation cases.
+    let refit_short: [u32; 8] = [7777u32; 8]
+    assert native_game_bvh_refit(
+        mut refit_short,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+    ) == -1i32
+    assert refit_short[0] == 7777u32 && refit_short[7] == 7777u32
+
+    let root_word0 = nodes[0]
+    let root_word7 = nodes[7]
+    assert native_game_bvh_refit(
+        mut nodes,
+        node_count,
+        short_pi,
+        prim_aabbs,
+    ) == -1i32
+    assert nodes[0] == root_word0 && nodes[7] == root_word7
+
+    assert native_game_bvh_refit(
+        mut nodes,
+        node_count,
+        prim_indices,
+        short_aabbs,
+    ) == -1i32
+    assert nodes[0] == root_word0 && nodes[7] == root_word7
+
+    assert native_game_bvh_refit(
+        mut nodes,
+        node_count + 1u32,
+        prim_indices,
+        prim_aabbs,
+    ) == -1i32
+    assert nodes[0] == root_word0 && nodes[7] == root_word7
+
+    // Empty tree edge cases.
+    let empty_nodes_u32: [u32; 0] = []
+    let empty_nodes_refit: [u32; 0] = []
+    let empty_query: [f32; 6] = [0.0f32; 6]
+    let empty_hits: [u32; 0] = []
+    assert native_game_bvh_query_aabb(
+        empty_nodes_u32,
+        0u32,
+        empty_u32,
+        empty_f32,
+        empty_query,
+        mut empty_hits,
+        0u32,
+    ) == 0i32
+    let zero_tree_prim: [u32; 1] = [88u32]
+    let zero_tree_t: [f32; 1] = [99.0f32]
+    let ray3: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    assert native_game_bvh_raycast_first(
+        empty_nodes_u32,
+        0u32,
+        empty_u32,
+        empty_f32,
+        ray3,
+        dir,
+        10.0f32,
+        mut zero_tree_prim,
+        mut zero_tree_t,
+    ) == 0i32
+    assert zero_tree_prim[0] == 88u32 && zero_tree_t[0] == 99.0f32
+    assert native_game_bvh_refit(
+        mut empty_nodes_refit,
+        0u32,
+        empty_u32,
+        empty_f32,
+    ) == 1i32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "collision_bvh_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let prim_aabbs: [f32; 24] = [0.0f32; 24]
+    bvh_t_set_box(mut prim_aabbs, 0u32, -0.5f32, -0.5f32, -0.5f32, 0.5f32, 0.5f32, 0.5f32)
+    bvh_t_set_box(mut prim_aabbs, 1u32, 1.5f32, -0.5f32, -0.5f32, 2.5f32, 0.5f32, 0.5f32)
+    bvh_t_set_box(mut prim_aabbs, 2u32, 3.5f32, -0.5f32, -0.5f32, 4.5f32, 0.5f32, 0.5f32)
+    bvh_t_set_box(mut prim_aabbs, 3u32, 5.5f32, -0.5f32, -0.5f32, 6.5f32, 0.5f32, 0.5f32)
+    let prim_indices: [u32; 4] = [0u32; 4]
+    let nodes: [u32; 64] = [0u32; 64]
+
+    let built = bvh_t_zero_build(
+        prim_aabbs,
+        4u32,
+        2u32,
+        mut prim_indices,
+        mut nodes,
+    )
+    assert built > 0i32
+    let node_count = built.to_u32()
+
+    let query: [f32; 6] = [-0.6f32, -0.6f32, -0.6f32, 0.6f32, 0.6f32, 0.6f32]
+    let hits: [u32; 4] = [0u32; 4]
+    assert bvh_t_zero_query(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        query,
+        mut hits,
+        4u32,
+    ) == 1i32
+    assert hits[0] == 0u32
+
+    let orig: [f32; 3] = [-5.0f32, 0.0f32, 0.0f32]
+    let dir: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let out_prim: [u32; 1] = [99u32]
+    let out_t: [f32; 1] = [0.0f32]
+    assert bvh_t_zero_ray(
+        nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+        orig,
+        dir,
+        20.0f32,
+        mut out_prim,
+        mut out_t,
+    ) == 1i32
+    assert out_prim[0] == 0u32
+
+    assert bvh_t_zero_refit(
+        mut nodes,
+        node_count,
+        prim_indices,
+        prim_aabbs,
+    ) == 1i32
+}

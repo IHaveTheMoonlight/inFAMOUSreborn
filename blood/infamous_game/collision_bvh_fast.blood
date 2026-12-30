@@ -1,0 +1,931 @@
+namespace infamous_game
+
+// ============================================================================
+// Portable Zero-Allocation Flat-Array BVH Builder, Refitter, AABB Query &
+// Raycast Kernels (Blood 0.0.28)
+//
+// Hardware-agnostic scalar kernels that operate only on caller-provided slices
+// and fixed-size stack arrays. No x86/AVX/vendor intrinsics or heap allocation
+// are used: results are identical on every CPU architecture. Every public
+// kernel is annotated with `@budget(max_heap_allocs: 0)` and
+// `@overflow(wrap)`, validates all slice bounds up front, and returns -1
+// without writing outputs on invalid input.
+//
+// Flat node layout: 8 u32 words per node in `nodes`:
+//   words 0..2 : min_x, min_y, min_z (f32 bit-cast to u32)
+//   words 3..5 : max_x, max_y, max_z (f32 bit-cast to u32)
+//   word 6     : leaf  -> first primitive index in `prim_indices`
+//                inner -> right child node index (left is node_idx + 1)
+//   word 7     : primitive count (0 = internal node, > 0 = leaf node)
+// ============================================================================
+
+priv const BVH_FAST_NODE_WORDS: u64 = 8u64
+priv const BVH_FAST_MAX_STACK: u32 = 64u32
+priv const BVH_FAST_MEDIAN_DEPTH: u32 = 16u32
+priv const BVH_FAST_MAX_PRIMS: u32 = 0x40000000u32
+
+// ----------------------------------------------------------------------------
+// Portable scalar helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn bvh_aabb_overlap(
+    aminx: f32,
+    aminy: f32,
+    aminz: f32,
+    amaxx: f32,
+    amaxy: f32,
+    amaxz: f32,
+    bminx: f32,
+    bminy: f32,
+    bminz: f32,
+    bmaxx: f32,
+    bmaxy: f32,
+    bmaxz: f32,
+) -> bool {
+    aminx <= bmaxx && amaxx >= bminx
+        && aminy <= bmaxy && amaxy >= bminy
+        && aminz <= bmaxz && amaxz >= bminz
+}
+
+@inline
+@overflow(wrap)
+priv fn bvh_centroid(prim_aabbs: [f32], prim: u32, axis: u32) -> f32 {
+    let base = prim.to_u64() * 6u64
+    let off = axis.to_u64()
+    let lo = prim_aabbs[base + off]
+    let hi = prim_aabbs[base + 3u64 + off]
+    lo * 0.5f32 + hi * 0.5f32
+}
+
+// ----------------------------------------------------------------------------
+// In-place heapsort of prim_indices[start..end) by centroid on `axis`.
+// Used only for the degenerate median-split fallback; zero heap allocation.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn bvh_sift_down(
+    mut prim_indices: [u32],
+    prim_aabbs: [f32],
+    start: u32,
+    heap_len: u32,
+    root_in: u32,
+    axis: u32,
+) {
+    let root = root_in
+    while true {
+        let left = root * 2u32 + 1u32
+        if left >= heap_len {
+            break
+        }
+        let best_idx = root
+        let best_val = prim_indices[(start + root).to_u64()]
+        let best_c = bvh_centroid(prim_aabbs, best_val, axis)
+
+        let lval = prim_indices[(start + left).to_u64()]
+        let lc = bvh_centroid(prim_aabbs, lval, axis)
+        if lc > best_c {
+            best_idx = left
+            best_val = lval
+            best_c = lc
+        }
+
+        let right = left + 1u32
+        if right < heap_len {
+            let rval = prim_indices[(start + right).to_u64()]
+            let rc = bvh_centroid(prim_aabbs, rval, axis)
+            if rc > best_c {
+                best_idx = right
+                best_val = rval
+            }
+        }
+
+        if best_idx == root {
+            break
+        }
+        let root_val = prim_indices[(start + root).to_u64()]
+        prim_indices[(start + root).to_u64()] = best_val
+        prim_indices[(start + best_idx).to_u64()] = root_val
+        root = best_idx
+    }
+}
+
+@overflow(wrap)
+priv fn bvh_sort_range_by_centroid(
+    mut prim_indices: [u32],
+    prim_aabbs: [f32],
+    start: u32,
+    end: u32,
+    axis: u32,
+) {
+    let n = end - start
+    if n <= 1u32 {
+        return
+    }
+    let build_i = n / 2u32
+    while build_i > 0u32 {
+        build_i -= 1u32
+        bvh_sift_down(mut prim_indices, prim_aabbs, start, n, build_i, axis)
+    }
+    let tail = n
+    while tail > 1u32 {
+        tail -= 1u32
+        let a = prim_indices[start.to_u64()]
+        let b = prim_indices[(start + tail).to_u64()]
+        prim_indices[start.to_u64()] = b
+        prim_indices[(start + tail).to_u64()] = a
+        bvh_sift_down(mut prim_indices, prim_aabbs, start, tail, 0u32, axis)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Ray/AABB slab helper. Returns the nearest non-negative hit distance in
+// [0, limit], or -1.0f32 on miss. Zero direction components are handled as
+// unbounded slabs when the ray origin lies inside the slab, and as empty
+// slabs otherwise, so no 0 * inf NaN can propagate.
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn bvh_ray_aabb_near(
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    limit: f32,
+    mnx: f32,
+    mny: f32,
+    mnz: f32,
+    mxx: f32,
+    mxy: f32,
+    mxz: f32,
+) -> f32 {
+    if !(limit >= 0.0f32) {
+        return -1.0f32
+    }
+    let lo: f32 = 0.0f32
+    let hi: f32 = limit
+
+    if dx == 0.0f32 {
+        if ox != ox || ox < mnx || ox > mxx {
+            return -1.0f32
+        }
+    } else {
+        let inv = 1.0f32 / dx
+        let t1 = (mnx - ox) * inv
+        let t2 = (mxx - ox) * inv
+        if t1 != t1 || t2 != t2 {
+            return -1.0f32
+        }
+        let tlo = if t1 < t2 { t1 } else { t2 }
+        let thi = if t1 < t2 { t2 } else { t1 }
+        if tlo > lo {
+            lo = tlo
+        }
+        if thi < hi {
+            hi = thi
+        }
+        if lo > hi {
+            return -1.0f32
+        }
+    }
+
+    if dy == 0.0f32 {
+        if oy != oy || oy < mny || oy > mxy {
+            return -1.0f32
+        }
+    } else {
+        let inv = 1.0f32 / dy
+        let t1 = (mny - oy) * inv
+        let t2 = (mxy - oy) * inv
+        if t1 != t1 || t2 != t2 {
+            return -1.0f32
+        }
+        let tlo = if t1 < t2 { t1 } else { t2 }
+        let thi = if t1 < t2 { t2 } else { t1 }
+        if tlo > lo {
+            lo = tlo
+        }
+        if thi < hi {
+            hi = thi
+        }
+        if lo > hi {
+            return -1.0f32
+        }
+    }
+
+    if dz == 0.0f32 {
+        if oz != oz || oz < mnz || oz > mxz {
+            return -1.0f32
+        }
+    } else {
+        let inv = 1.0f32 / dz
+        let t1 = (mnz - oz) * inv
+        let t2 = (mxz - oz) * inv
+        if t1 != t1 || t2 != t2 {
+            return -1.0f32
+        }
+        let tlo = if t1 < t2 { t1 } else { t2 }
+        let thi = if t1 < t2 { t2 } else { t1 }
+        if tlo > lo {
+            lo = tlo
+        }
+        if thi < hi {
+            hi = thi
+        }
+        if lo > hi {
+            return -1.0f32
+        }
+    }
+
+    if lo <= hi {
+        lo
+    } else {
+        -1.0f32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Up-front tree validation: checks node slice length, child indices, leaf
+// primitive ranges against prim_indices/prim_aabbs, and stack depth <= 64.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn bvh_tree_valid(
+    nodes: [u32],
+    node_count: u32,
+    prim_indices: [u32],
+    prim_aabbs: [f32],
+) -> bool {
+    let nc = node_count.to_u64()
+    if nc * BVH_FAST_NODE_WORDS > nodes.len() {
+        return false
+    }
+    if node_count == 0u32 {
+        return true
+    }
+
+    let pi_len = prim_indices.len()
+    let pa_len = prim_aabbs.len()
+    let max_prim = pa_len / 6u64
+    let i: u64 = 0u64
+    while i < nc {
+        let base = i * BVH_FAST_NODE_WORDS
+        let cnt = nodes[base + 7u64]
+        if cnt == 0u32 {
+            let right = nodes[base + 6u64].to_u64()
+            if right <= i + 1u64 || right >= nc {
+                return false
+            }
+        } else {
+            let first = nodes[base + 6u64].to_u64()
+            let end = first + cnt.to_u64()
+            if end > pi_len {
+                return false
+            }
+            if end * 6u64 > pa_len {
+                return false
+            }
+            let k = first
+            while k < end {
+                if prim_indices[k].to_u64() >= max_prim {
+                    return false
+                }
+                k += 1u64
+            }
+        }
+        i += 1u64
+    }
+
+    let stack: [u32; 64] = [0u32; 64]
+    let top: u32 = 1u32
+    stack[0] = 0u32
+    let visited: u32 = 0u32
+    while top > 0u32 {
+        top -= 1u32
+        let idx = stack[top.to_u64()]
+        visited += 1u32
+        if visited > node_count {
+            return false
+        }
+        let base = idx.to_u64() * BVH_FAST_NODE_WORDS
+        let cnt = nodes[base + 7u64]
+        if cnt == 0u32 {
+            if top + 2u32 > BVH_FAST_MAX_STACK {
+                return false
+            }
+            let right = nodes[base + 6u64]
+            stack[top.to_u64()] = right
+            stack[(top + 1u32).to_u64()] = idx + 1u32
+            top += 2u32
+        }
+    }
+    visited == node_count
+}
+
+// ----------------------------------------------------------------------------
+// 1. Build a preorder flat binary BVH from caller-provided AABBs.
+//
+// `prim_aabbs` holds 6 * prim_count floats `[minx, miny, minz, maxx, maxy,
+// maxz]` per primitive. `prim_indices` receives the permutation of original
+// primitive IDs and must hold at least `prim_count` elements. `nodes` must
+// hold at least `(2 * prim_count) * 8` u32 words for prim_count > 0.
+//
+// Splits along the longest centroid extent axis at the centroid midpoint,
+// falling back to an in-place median split when all centroids coincide (or
+// when a depth bound is reached so the fixed stack can never overflow).
+// Returns the number of nodes written, 0 for prim_count == 0, or -1 without
+// modifying any output slice on invalid/OOB input.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_bvh_build_flat(
+    prim_aabbs: [f32],
+    prim_count: u32,
+    max_leaf_prims: u32,
+    mut prim_indices: [u32],
+    mut nodes: [u32],
+) -> i32 {
+    if prim_count == 0u32 {
+        return 0i32
+    }
+    if max_leaf_prims == 0u32 || prim_count > BVH_FAST_MAX_PRIMS {
+        return -1i32
+    }
+    let n = prim_count.to_u64()
+    if n * 6u64 > prim_aabbs.len() {
+        return -1i32
+    }
+    if n > prim_indices.len() {
+        return -1i32
+    }
+    if n * 16u64 > nodes.len() {
+        return -1i32
+    }
+
+    let init_i: u64 = 0u64
+    while init_i < n {
+        prim_indices[init_i] = init_i.to_u32()
+        init_i += 1u64
+    }
+
+    let st_start: [u32; 64] = [0u32; 64]
+    let st_count: [u32; 64] = [0u32; 64]
+    let st_parent: [u32; 64] = [0u32; 64]
+    let st_depth: [u32; 64] = [0u32; 64]
+
+    let next_node: u32 = 0u32
+    let cur_node: u32 = 0u32
+    let cur_start: u32 = 0u32
+    let cur_count: u32 = prim_count
+    let cur_depth: u32 = 0u32
+    let st_top: u32 = 0u32
+
+    while true {
+        next_node += 1u32
+
+        let first_prim = prim_indices[cur_start.to_u64()]
+        let first_base = first_prim.to_u64() * 6u64
+        let minx = prim_aabbs[first_base]
+        let miny = prim_aabbs[first_base + 1u64]
+        let minz = prim_aabbs[first_base + 2u64]
+        let maxx = prim_aabbs[first_base + 3u64]
+        let maxy = prim_aabbs[first_base + 4u64]
+        let maxz = prim_aabbs[first_base + 5u64]
+        let cminx = minx * 0.5f32 + maxx * 0.5f32
+        let cminy = miny * 0.5f32 + maxy * 0.5f32
+        let cminz = minz * 0.5f32 + maxz * 0.5f32
+        let cmaxx = cminx
+        let cmaxy = cminy
+        let cmaxz = cminz
+
+        let scan: u32 = 1u32
+        while scan < cur_count {
+            let prim = prim_indices[(cur_start + scan).to_u64()]
+            let pb = prim.to_u64() * 6u64
+            let px0 = prim_aabbs[pb]
+            let py0 = prim_aabbs[pb + 1u64]
+            let pz0 = prim_aabbs[pb + 2u64]
+            let px1 = prim_aabbs[pb + 3u64]
+            let py1 = prim_aabbs[pb + 4u64]
+            let pz1 = prim_aabbs[pb + 5u64]
+            if px0 < minx {
+                minx = px0
+            }
+            if py0 < miny {
+                miny = py0
+            }
+            if pz0 < minz {
+                minz = pz0
+            }
+            if px1 > maxx {
+                maxx = px1
+            }
+            if py1 > maxy {
+                maxy = py1
+            }
+            if pz1 > maxz {
+                maxz = pz1
+            }
+            let cx = px0 * 0.5f32 + px1 * 0.5f32
+            let cy = py0 * 0.5f32 + py1 * 0.5f32
+            let cz = pz0 * 0.5f32 + pz1 * 0.5f32
+            if cx < cminx {
+                cminx = cx
+            }
+            if cy < cminy {
+                cminy = cy
+            }
+            if cz < cminz {
+                cminz = cz
+            }
+            if cx > cmaxx {
+                cmaxx = cx
+            }
+            if cy > cmaxy {
+                cmaxy = cy
+            }
+            if cz > cmaxz {
+                cmaxz = cz
+            }
+            scan += 1u32
+        }
+
+        let node_base = cur_node.to_u64() * BVH_FAST_NODE_WORDS
+        nodes[node_base] = std.f32.to_bits(minx)
+        nodes[node_base + 1u64] = std.f32.to_bits(miny)
+        nodes[node_base + 2u64] = std.f32.to_bits(minz)
+        nodes[node_base + 3u64] = std.f32.to_bits(maxx)
+        nodes[node_base + 4u64] = std.f32.to_bits(maxy)
+        nodes[node_base + 5u64] = std.f32.to_bits(maxz)
+
+        if cur_count <= max_leaf_prims || cur_count <= 1u32 {
+            nodes[node_base + 6u64] = cur_start
+            nodes[node_base + 7u64] = cur_count
+        } else {
+            let ex = cmaxx - cminx
+            let ey = cmaxy - cminy
+            let ez = cmaxz - cminz
+            let axis: u32 = 0u32
+            let extent = ex
+            if ey > extent {
+                axis = 1u32
+                extent = ey
+            }
+            if ez > extent {
+                axis = 2u32
+                extent = ez
+            }
+
+            let end = cur_start + cur_count
+            let split: u32 = cur_start
+            if extent <= 0.0f32 || cur_depth >= BVH_FAST_MEDIAN_DEPTH {
+                if extent > 0.0f32 {
+                    bvh_sort_range_by_centroid(
+                        mut prim_indices,
+                        prim_aabbs,
+                        cur_start,
+                        end,
+                        axis,
+                    )
+                }
+                split = cur_start + cur_count / 2u32
+            } else {
+                let mid = if axis == 0u32 {
+                    cminx * 0.5f32 + cmaxx * 0.5f32
+                } else if axis == 1u32 {
+                    cminy * 0.5f32 + cmaxy * 0.5f32
+                } else {
+                    cminz * 0.5f32 + cmaxz * 0.5f32
+                }
+                let lo = cur_start
+                let part_scan = cur_start
+                while part_scan < end {
+                    let prim = prim_indices[part_scan.to_u64()]
+                    let c = bvh_centroid(prim_aabbs, prim, axis)
+                    if c < mid {
+                        if lo != part_scan {
+                            let tmp = prim_indices[lo.to_u64()]
+                            prim_indices[lo.to_u64()] = prim
+                            prim_indices[part_scan.to_u64()] = tmp
+                        }
+                        lo += 1u32
+                    }
+                    part_scan += 1u32
+                }
+                split = lo
+                if split == cur_start || split == end {
+                    bvh_sort_range_by_centroid(
+                        mut prim_indices,
+                        prim_aabbs,
+                        cur_start,
+                        end,
+                        axis,
+                    )
+                    split = cur_start + cur_count / 2u32
+                }
+            }
+
+            let left_count = split - cur_start
+            let right_count = cur_count - left_count
+            if left_count == 0u32 || right_count == 0u32 {
+                split = cur_start + cur_count / 2u32
+                left_count = split - cur_start
+                right_count = cur_count - left_count
+            }
+
+            if st_top < BVH_FAST_MAX_STACK {
+                nodes[node_base + 7u64] = 0u32
+                st_parent[st_top.to_u64()] = cur_node
+                st_start[st_top.to_u64()] = split
+                st_count[st_top.to_u64()] = right_count
+                st_depth[st_top.to_u64()] = cur_depth + 1u32
+                st_top += 1u32
+
+                cur_node = next_node
+                cur_count = left_count
+                cur_depth += 1u32
+                continue
+            }
+            nodes[node_base + 6u64] = cur_start
+            nodes[node_base + 7u64] = cur_count
+        }
+
+        if st_top == 0u32 {
+            break
+        }
+        st_top -= 1u32
+        let parent = st_parent[st_top.to_u64()]
+        let right_node = next_node
+        nodes[parent.to_u64() * BVH_FAST_NODE_WORDS + 6u64] = right_node
+        cur_node = right_node
+        cur_start = st_start[st_top.to_u64()]
+        cur_count = st_count[st_top.to_u64()]
+        cur_depth = st_depth[st_top.to_u64()]
+    }
+
+    next_node.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. Iterative fixed-stack AABB overlap query.
+//
+// Writes matching original primitive IDs into out_hits up to max_hits and
+// returns the number of hits written, or -1 without touching out_hits on
+// invalid/OOB input.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_bvh_query_aabb(
+    nodes: [u32],
+    node_count: u32,
+    prim_indices: [u32],
+    prim_aabbs: [f32],
+    query_aabb: [f32],
+    mut out_hits: [u32],
+    max_hits: u32,
+) -> i32 {
+    if query_aabb.len() < 6u64 {
+        return -1i32
+    }
+    if max_hits > 0x7FFFFFFFu32 || max_hits.to_u64() > out_hits.len() {
+        return -1i32
+    }
+    if !bvh_tree_valid(nodes, node_count, prim_indices, prim_aabbs) {
+        return -1i32
+    }
+    if node_count == 0u32 || max_hits == 0u32 {
+        return 0i32
+    }
+
+    let qminx = query_aabb[0u64]
+    let qminy = query_aabb[1u64]
+    let qminz = query_aabb[2u64]
+    let qmaxx = query_aabb[3u64]
+    let qmaxy = query_aabb[4u64]
+    let qmaxz = query_aabb[5u64]
+
+    let stack: [u32; 64] = [0u32; 64]
+    let top: u32 = 1u32
+    stack[0] = 0u32
+    let hits: u32 = 0u32
+
+    while top > 0u32 {
+        if hits >= max_hits {
+            return hits.to_i32()
+        }
+        top -= 1u32
+        let idx = stack[top.to_u64()]
+        let base = idx.to_u64() * BVH_FAST_NODE_WORDS
+        let nminx = std.f32.from_bits(nodes[base])
+        let nminy = std.f32.from_bits(nodes[base + 1u64])
+        let nminz = std.f32.from_bits(nodes[base + 2u64])
+        let nmaxx = std.f32.from_bits(nodes[base + 3u64])
+        let nmaxy = std.f32.from_bits(nodes[base + 4u64])
+        let nmaxz = std.f32.from_bits(nodes[base + 5u64])
+        if bvh_aabb_overlap(
+            nminx, nminy, nminz, nmaxx, nmaxy, nmaxz,
+            qminx, qminy, qminz, qmaxx, qmaxy, qmaxz,
+        ) {
+            let cnt = nodes[base + 7u64]
+            if cnt == 0u32 {
+                let right = nodes[base + 6u64]
+                if top + 2u32 <= BVH_FAST_MAX_STACK {
+                    stack[top.to_u64()] = right
+                    stack[(top + 1u32).to_u64()] = idx + 1u32
+                    top += 2u32
+                }
+            } else {
+                let first = nodes[base + 6u64].to_u64()
+                let count = cnt.to_u64()
+                let k: u64 = 0u64
+                while k < count {
+                    if hits >= max_hits {
+                        return hits.to_i32()
+                    }
+                    let prim = prim_indices[first + k]
+                    let pb = prim.to_u64() * 6u64
+                    let pminx = prim_aabbs[pb]
+                    let pminy = prim_aabbs[pb + 1u64]
+                    let pminz = prim_aabbs[pb + 2u64]
+                    let pmaxx = prim_aabbs[pb + 3u64]
+                    let pmaxy = prim_aabbs[pb + 4u64]
+                    let pmaxz = prim_aabbs[pb + 5u64]
+                    if bvh_aabb_overlap(
+                        pminx, pminy, pminz, pmaxx, pmaxy, pmaxz,
+                        qminx, qminy, qminz, qmaxx, qmaxy, qmaxz,
+                    ) {
+                        out_hits[hits.to_u64()] = prim
+                        hits += 1u32
+                    }
+                    k += 1u64
+                }
+            }
+        }
+    }
+    hits.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. Iterative fixed-stack raycast returning the nearest hit.
+//
+// Traverses children near-first and prunes nodes whose entry distance exceeds
+// the current best hit (or t_max). Equal-distance hits break ties by the
+// smaller original primitive ID for deterministic brute-force parity. Returns
+// 1 on hit (writing out_hit_prim[0] and out_hit_t[0]), 0 on miss, or -1
+// without touching outputs on invalid/OOB input.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_bvh_raycast_first(
+    nodes: [u32],
+    node_count: u32,
+    prim_indices: [u32],
+    prim_aabbs: [f32],
+    ray_orig: [f32],
+    ray_dir: [f32],
+    t_max: f32,
+    mut out_hit_prim: [u32],
+    mut out_hit_t: [f32],
+) -> i32 {
+    if ray_orig.len() < 3u64 || ray_dir.len() < 3u64 {
+        return -1i32
+    }
+    if out_hit_prim.len() < 1u64 || out_hit_t.len() < 1u64 {
+        return -1i32
+    }
+    if !bvh_tree_valid(nodes, node_count, prim_indices, prim_aabbs) {
+        return -1i32
+    }
+    if node_count == 0u32 {
+        return 0i32
+    }
+    if !(t_max >= 0.0f32) {
+        return 0i32
+    }
+
+    let ox = ray_orig[0u64]
+    let oy = ray_orig[1u64]
+    let oz = ray_orig[2u64]
+    let dx = ray_dir[0u64]
+    let dy = ray_dir[1u64]
+    let dz = ray_dir[2u64]
+
+    let stack: [u32; 64] = [0u32; 64]
+    let top: u32 = 1u32
+    stack[0] = 0u32
+    let best_t = t_max
+    let best_prim: u32 = 0xFFFFFFFFu32
+    let found = false
+
+    while top > 0u32 {
+        top -= 1u32
+        let idx = stack[top.to_u64()]
+        let base = idx.to_u64() * BVH_FAST_NODE_WORDS
+        let nminx = std.f32.from_bits(nodes[base])
+        let nminy = std.f32.from_bits(nodes[base + 1u64])
+        let nminz = std.f32.from_bits(nodes[base + 2u64])
+        let nmaxx = std.f32.from_bits(nodes[base + 3u64])
+        let nmaxy = std.f32.from_bits(nodes[base + 4u64])
+        let nmaxz = std.f32.from_bits(nodes[base + 5u64])
+        let node_t = bvh_ray_aabb_near(
+            ox, oy, oz, dx, dy, dz, best_t,
+            nminx, nminy, nminz, nmaxx, nmaxy, nmaxz,
+        )
+        if node_t >= 0.0f32 {
+            let cnt = nodes[base + 7u64]
+            if cnt == 0u32 {
+                let left = idx + 1u32
+                let right = nodes[base + 6u64]
+                let lb = left.to_u64() * BVH_FAST_NODE_WORDS
+                let lminx = std.f32.from_bits(nodes[lb])
+                let lminy = std.f32.from_bits(nodes[lb + 1u64])
+                let lminz = std.f32.from_bits(nodes[lb + 2u64])
+                let lmaxx = std.f32.from_bits(nodes[lb + 3u64])
+                let lmaxy = std.f32.from_bits(nodes[lb + 4u64])
+                let lmaxz = std.f32.from_bits(nodes[lb + 5u64])
+                let lt = bvh_ray_aabb_near(
+                    ox, oy, oz, dx, dy, dz, best_t,
+                    lminx, lminy, lminz, lmaxx, lmaxy, lmaxz,
+                )
+                let rb = right.to_u64() * BVH_FAST_NODE_WORDS
+                let rminx = std.f32.from_bits(nodes[rb])
+                let rminy = std.f32.from_bits(nodes[rb + 1u64])
+                let rminz = std.f32.from_bits(nodes[rb + 2u64])
+                let rmaxx = std.f32.from_bits(nodes[rb + 3u64])
+                let rmaxy = std.f32.from_bits(nodes[rb + 4u64])
+                let rmaxz = std.f32.from_bits(nodes[rb + 5u64])
+                let rt = bvh_ray_aabb_near(
+                    ox, oy, oz, dx, dy, dz, best_t,
+                    rminx, rminy, rminz, rmaxx, rmaxy, rmaxz,
+                )
+                let lhit = lt >= 0.0f32
+                let rhit = rt >= 0.0f32
+                if lhit && rhit {
+                    if top + 2u32 <= BVH_FAST_MAX_STACK {
+                        if lt <= rt {
+                            stack[top.to_u64()] = right
+                            stack[(top + 1u32).to_u64()] = left
+                        } else {
+                            stack[top.to_u64()] = left
+                            stack[(top + 1u32).to_u64()] = right
+                        }
+                        top += 2u32
+                    }
+                } else if lhit {
+                    if top < BVH_FAST_MAX_STACK {
+                        stack[top.to_u64()] = left
+                        top += 1u32
+                    }
+                } else if rhit {
+                    if top < BVH_FAST_MAX_STACK {
+                        stack[top.to_u64()] = right
+                        top += 1u32
+                    }
+                }
+            } else {
+                let first = nodes[base + 6u64].to_u64()
+                let count = cnt.to_u64()
+                let k: u64 = 0u64
+                while k < count {
+                    let prim = prim_indices[first + k]
+                    let pb = prim.to_u64() * 6u64
+                    let pminx = prim_aabbs[pb]
+                    let pminy = prim_aabbs[pb + 1u64]
+                    let pminz = prim_aabbs[pb + 2u64]
+                    let pmaxx = prim_aabbs[pb + 3u64]
+                    let pmaxy = prim_aabbs[pb + 4u64]
+                    let pmaxz = prim_aabbs[pb + 5u64]
+                    let t = bvh_ray_aabb_near(
+                        ox, oy, oz, dx, dy, dz, best_t,
+                        pminx, pminy, pminz, pmaxx, pmaxy, pmaxz,
+                    )
+                    if t >= 0.0f32 {
+                        if !found || t < best_t || (t == best_t && prim < best_prim) {
+                            best_t = t
+                            best_prim = prim
+                            found = true
+                        }
+                    }
+                    k += 1u64
+                }
+            }
+        }
+    }
+
+    if found {
+        out_hit_prim[0] = best_prim
+        out_hit_t[0] = best_t
+        return 1i32
+    }
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// 4. Reverse-preorder bottom-up O(N) refit.
+//
+// Recomputes every leaf's bounds from the updated prim_aabbs and every
+// internal node's bounds as the union of left = i + 1 and right =
+// nodes[i * 8 + 6]. Returns 1 on success, or -1 without modifying nodes on
+// invalid/OOB input.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_bvh_refit(
+    mut nodes: [u32],
+    node_count: u32,
+    prim_indices: [u32],
+    prim_aabbs: [f32],
+) -> i32 {
+    if !bvh_tree_valid(nodes, node_count, prim_indices, prim_aabbs) {
+        return -1i32
+    }
+    if node_count == 0u32 {
+        return 1i32
+    }
+
+    let i: u32 = node_count
+    while i > 0u32 {
+        i -= 1u32
+        let base = i.to_u64() * BVH_FAST_NODE_WORDS
+        let cnt = nodes[base + 7u64]
+        if cnt > 0u32 {
+            let first = nodes[base + 6u64].to_u64()
+            let count = cnt.to_u64()
+            let first_prim = prim_indices[first].to_u64()
+            let fb = first_prim * 6u64
+            let minx = prim_aabbs[fb]
+            let miny = prim_aabbs[fb + 1u64]
+            let minz = prim_aabbs[fb + 2u64]
+            let maxx = prim_aabbs[fb + 3u64]
+            let maxy = prim_aabbs[fb + 4u64]
+            let maxz = prim_aabbs[fb + 5u64]
+            let k: u64 = 1u64
+            while k < count {
+                let prim = prim_indices[first + k].to_u64()
+                let pb = prim * 6u64
+                let px0 = prim_aabbs[pb]
+                let py0 = prim_aabbs[pb + 1u64]
+                let pz0 = prim_aabbs[pb + 2u64]
+                let px1 = prim_aabbs[pb + 3u64]
+                let py1 = prim_aabbs[pb + 4u64]
+                let pz1 = prim_aabbs[pb + 5u64]
+                if px0 < minx {
+                    minx = px0
+                }
+                if py0 < miny {
+                    miny = py0
+                }
+                if pz0 < minz {
+                    minz = pz0
+                }
+                if px1 > maxx {
+                    maxx = px1
+                }
+                if py1 > maxy {
+                    maxy = py1
+                }
+                if pz1 > maxz {
+                    maxz = pz1
+                }
+                k += 1u64
+            }
+            nodes[base] = std.f32.to_bits(minx)
+            nodes[base + 1u64] = std.f32.to_bits(miny)
+            nodes[base + 2u64] = std.f32.to_bits(minz)
+            nodes[base + 3u64] = std.f32.to_bits(maxx)
+            nodes[base + 4u64] = std.f32.to_bits(maxy)
+            nodes[base + 5u64] = std.f32.to_bits(maxz)
+        } else {
+            let left_base = (i + 1u32).to_u64() * BVH_FAST_NODE_WORDS
+            let right = nodes[base + 6u64]
+            let right_base = right.to_u64() * BVH_FAST_NODE_WORDS
+            let lminx = std.f32.from_bits(nodes[left_base])
+            let lminy = std.f32.from_bits(nodes[left_base + 1u64])
+            let lminz = std.f32.from_bits(nodes[left_base + 2u64])
+            let lmaxx = std.f32.from_bits(nodes[left_base + 3u64])
+            let lmaxy = std.f32.from_bits(nodes[left_base + 4u64])
+            let lmaxz = std.f32.from_bits(nodes[left_base + 5u64])
+            let rminx = std.f32.from_bits(nodes[right_base])
+            let rminy = std.f32.from_bits(nodes[right_base + 1u64])
+            let rminz = std.f32.from_bits(nodes[right_base + 2u64])
+            let rmaxx = std.f32.from_bits(nodes[right_base + 3u64])
+            let rmaxy = std.f32.from_bits(nodes[right_base + 4u64])
+            let rmaxz = std.f32.from_bits(nodes[right_base + 5u64])
+            nodes[base] = std.f32.to_bits(if lminx < rminx { lminx } else { rminx })
+            nodes[base + 1u64] = std.f32.to_bits(if lminy < rminy { lminy } else { rminy })
+            nodes[base + 2u64] = std.f32.to_bits(if lminz < rminz { lminz } else { rminz })
+            nodes[base + 3u64] = std.f32.to_bits(if lmaxx > rmaxx { lmaxx } else { rmaxx })
+            nodes[base + 4u64] = std.f32.to_bits(if lmaxy > rmaxy { lmaxy } else { rmaxy })
+            nodes[base + 5u64] = std.f32.to_bits(if lmaxz > rmaxz { lmaxz } else { rmaxz })
+        }
+    }
+    1i32
+}

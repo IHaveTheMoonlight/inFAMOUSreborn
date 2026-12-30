@@ -1,0 +1,932 @@
+namespace ps3_spu_lifter
+
+// ============================================================================
+// Unit, Edge-Case, OOB, High-Register and Zero-Alloc Budget Tests for
+// spu_decode_fast.blood
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Portable SPU instruction encoders for tests (all helpers spu_dec_t_*)
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn spu_dec_t_enc_rrr(op4: u32, dest: u32, rb: u32, ra: u32, rc: u32) -> u32 {
+    ((op4 & 0xFu32) << 28u32)
+        | ((dest & 0x7Fu32) << 21u32)
+        | ((rb & 0x7Fu32) << 14u32)
+        | ((ra & 0x7Fu32) << 7u32)
+        | (rc & 0x7Fu32)
+}
+
+@inline
+@overflow(wrap)
+priv fn spu_dec_t_enc_rr(op11: u32, rb: u32, ra: u32, rt: u32) -> u32 {
+    ((op11 & 0x7FFu32) << 21u32)
+        | ((rb & 0x7Fu32) << 14u32)
+        | ((ra & 0x7Fu32) << 7u32)
+        | (rt & 0x7Fu32)
+}
+
+@inline
+@overflow(wrap)
+priv fn spu_dec_t_enc_ri18(op7: u32, i18: u32, rt: u32) -> u32 {
+    ((op7 & 0x7Fu32) << 25u32)
+        | ((i18 & 0x3FFFFu32) << 7u32)
+        | (rt & 0x7Fu32)
+}
+
+@inline
+@overflow(wrap)
+priv fn spu_dec_t_enc_ri16(op9: u32, i16: i32, rt: u32) -> u32 {
+    ((op9 & 0x1FFu32) << 23u32)
+        | ((i16.to_u32() & 0xFFFFu32) << 7u32)
+        | (rt & 0x7Fu32)
+}
+
+@inline
+@overflow(wrap)
+priv fn spu_dec_t_enc_ri10(op8: u32, i10: i32, ra: u32, rt: u32) -> u32 {
+    ((op8 & 0xFFu32) << 24u32)
+        | ((i10.to_u32() & 0x3FFu32) << 14u32)
+        | ((ra & 0x7Fu32) << 7u32)
+        | (rt & 0x7Fu32)
+}
+
+@inline
+@overflow(wrap)
+priv fn spu_dec_t_enc_ri8(op10: u32, i8: u32, ra: u32, rt: u32) -> u32 {
+    ((op10 & 0x3FFu32) << 22u32)
+        | ((i8 & 0xFFu32) << 14u32)
+        | ((ra & 0x7Fu32) << 7u32)
+        | (rt & 0x7Fu32)
+}
+
+@inline
+@overflow(wrap)
+priv fn spu_dec_t_enc_ri7(op11: u32, i7: i32, ra: u32, rt: u32) -> u32 {
+    ((op11 & 0x7FFu32) << 21u32)
+        | ((i7.to_u32() & 0x7Fu32) << 14u32)
+        | ((ra & 0x7Fu32) << 7u32)
+        | (rt & 0x7Fu32)
+}
+
+@inline
+@overflow(wrap)
+priv fn spu_dec_t_put_insn(mut code: [u8], index: u32, insn: u32) {
+    std.bytes.store_u32_be_slice(mut code, index.to_u64() * 4u64, insn)
+}
+
+@inline
+@overflow(wrap)
+priv fn spu_dec_t_mask_has(lo: u64, hi: u64, reg: u32) -> bool {
+    let r = (reg & 127u32).to_u64()
+    if r < 64u64 {
+        ((lo >> r) & 1u64) != 0u64
+    } else {
+        ((hi >> (r - 64u64)) & 1u64) != 0u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_dec_t_za_branch_info(insn: u32, pc: u32, mut out_info: [u32]) -> i32 {
+    native_spu_decode_branch_info(insn, pc, mut out_info)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_dec_t_za_scan(
+    ls_code_be: [u8],
+    base_pc: u32,
+    insn_count: u32,
+    mut out_ends: [u32],
+    max_blocks: u32,
+) -> i32 {
+    native_spu_scan_superblock_ends(
+        ls_code_be,
+        base_pc,
+        insn_count,
+        mut out_ends,
+        max_blocks,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_dec_t_za_masks(insn: u32, mut out_rw4: [u64]) -> i32 {
+    native_spu_insn_gpr128_rw_masks(insn, mut out_rw4)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_dec_t_za_pure_wrch(insn: u32) -> i32 {
+    native_spu_is_pure_mfc_param_wrch(insn)
+}
+
+// ============================================================================
+// Kernel 1: Branch / terminator decoder
+// ============================================================================
+
+test "spu_decode_fast branch info direct relative and wrap" {
+    let info: [u32; 4] = [0u32; 4]
+
+    // br +16: 0x1000 + 4*4 = 0x1010.
+    let br_pos = spu_dec_t_enc_ri16(0x064u32, 4i32, 0u32)
+    assert native_spu_decode_branch_info(br_pos, 0x1000u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_BR
+    assert info[1] == 0x1010u32
+    assert info[2] == 0u32 && info[3] == 0u32
+
+    // br -8: 0x1000 - 8 = 0x0FF8.
+    let br_neg = spu_dec_t_enc_ri16(0x064u32, -2i32, 0u32)
+    assert native_spu_decode_branch_info(br_neg, 0x1000u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_BR && info[1] == 0x0FF8u32
+
+    // br -4 at pc=0 wraps to the last instruction slot in the 256 KiB LS.
+    let br_wrap = spu_dec_t_enc_ri16(0x064u32, -1i32, 0u32)
+    assert native_spu_decode_branch_info(br_wrap, 0x0u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_BR && info[1] == 0x3FFFCu32
+
+    // Extreme signed 16-bit displacements: -32768 and +32767 instructions.
+    let br_min = spu_dec_t_enc_ri16(0x064u32, -32768i32, 0u32)
+    assert native_spu_decode_branch_info(br_min, 0x1000u32, mut info) == 0i32
+    assert info[1] == 0x21000u32
+    let br_max = spu_dec_t_enc_ri16(0x064u32, 32767i32, 0u32)
+    assert native_spu_decode_branch_info(br_max, 0x1000u32, mut info) == 0i32
+    assert info[1] == 0x20FFCu32
+
+    // Unaligned pc is masked to 4-byte LS instruction alignment.
+    let br_unaligned = spu_dec_t_enc_ri16(0x064u32, 1i32, 0u32)
+    assert native_spu_decode_branch_info(br_unaligned, 0x1003u32, mut info) == 0i32
+    assert info[1] == 0x1004u32
+
+    // bra: absolute target (does not add pc), masked with 0x3FFFC.
+    let bra = spu_dec_t_enc_ri16(0x060u32, 0x100i32, 0u32)
+    assert native_spu_decode_branch_info(bra, 0x12340u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_BRA
+    assert info[1] == 0x400u32
+    assert info[2] == 0u32 && info[3] == 0u32
+
+    // brasl: absolute target, link set, negative immediate wraps in LS.
+    let brasl = spu_dec_t_enc_ri16(0x062u32, -1i32, 78u32)
+    assert native_spu_decode_branch_info(brasl, 0x2000u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_BRASL
+    assert info[1] == 0x3FFFCu32
+    assert info[2] == 1u32 && info[3] == 0u32
+
+    // brsl: relative target + link, link=1, indirect=0.
+    let brsl = spu_dec_t_enc_ri16(0x066u32, 16i32, 0u32)
+    assert native_spu_decode_branch_info(brsl, 0x200u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_BRSL
+    assert info[1] == 0x240u32
+    assert info[2] == 1u32 && info[3] == 0u32
+
+    // Conditional direct branches: all relative, no link, not indirect.
+    let brnz = spu_dec_t_enc_ri16(0x042u32, -1i32, 3u32)
+    assert native_spu_decode_branch_info(brnz, 0x1000u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_BRNZ
+    assert info[1] == 0x0FFCu32
+    assert info[2] == 0u32 && info[3] == 0u32
+
+    let brz = spu_dec_t_enc_ri16(0x040u32, -1i32, 4u32)
+    assert native_spu_decode_branch_info(brz, 0x1000u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_BRZ && info[1] == 0x0FFCu32
+
+    let brhnz = spu_dec_t_enc_ri16(0x046u32, 3i32, 5u32)
+    assert native_spu_decode_branch_info(brhnz, 0x1000u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_BRHNZ && info[1] == 0x100Cu32
+
+    let brhz = spu_dec_t_enc_ri16(0x044u32, 3i32, 6u32)
+    assert native_spu_decode_branch_info(brhz, 0x1000u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_BRHZ && info[1] == 0x100Cu32
+}
+
+test "spu_decode_fast branch info indirect and stop" {
+    let info: [u32; 4] = [0u32; 4]
+
+    // bi: register target is not statically known -> target 0, indirect.
+    let bi = spu_dec_t_enc_rr(0x1A8u32, 0u32, 65u32, 0u32)
+    assert native_spu_decode_branch_info(bi, 0x1000u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_BI
+    assert info[1] == 0u32
+    assert info[2] == 0u32 && info[3] == 1u32
+
+    // bisl: indirect + link.
+    let bisl = spu_dec_t_enc_rr(0x1A9u32, 0u32, 66u32, 78u32)
+    assert native_spu_decode_branch_info(bisl, 0x1000u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_BISL
+    assert info[1] == 0u32
+    assert info[2] == 1u32 && info[3] == 1u32
+
+    // Conditional indirect branches.
+    let biz = spu_dec_t_enc_rr(0x128u32, 0u32, 64u32, 3u32)
+    assert native_spu_decode_branch_info(biz, 0x1000u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_BIZ
+    assert info[2] == 0u32 && info[3] == 1u32
+
+    let binz = spu_dec_t_enc_rr(0x129u32, 0u32, 65u32, 4u32)
+    assert native_spu_decode_branch_info(binz, 0x1000u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_BINZ
+    assert info[2] == 0u32 && info[3] == 1u32
+
+    let bihz = spu_dec_t_enc_rr(0x12Au32, 0u32, 66u32, 5u32)
+    assert native_spu_decode_branch_info(bihz, 0x1000u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_BIHZ
+    assert info[2] == 0u32 && info[3] == 1u32
+
+    let bihnz = spu_dec_t_enc_rr(0x12Bu32, 0u32, 67u32, 6u32)
+    assert native_spu_decode_branch_info(bihnz, 0x1000u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_BIHNZ
+    assert info[2] == 0u32 && info[3] == 1u32
+
+    // stop carries a 14-bit code in the low bits; stopd is op11=0x140.
+    let stop = 0x00000102u32
+    assert native_spu_decode_branch_info(stop, 0x1000u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_STOP
+    assert info[1] == 0u32 && info[2] == 0u32 && info[3] == 0u32
+
+    let stopd = spu_dec_t_enc_rr(0x140u32, 0u32, 0u32, 0u32) | 0x3FFFu32
+    assert native_spu_decode_branch_info(stopd, 0x1000u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_STOPD
+    assert info[1] == 0u32 && info[2] == 0u32 && info[3] == 0u32
+}
+
+test "spu_decode_fast branch info nonbranch and OOB" {
+    let info: [u32; 4] = [0xDEADBEEFu32; 4]
+
+    // Non-branch instructions decode to kind NONE with all fields cleared.
+    let nop = spu_dec_t_enc_rr(0x201u32, 0u32, 0u32, 0u32)
+    assert native_spu_decode_branch_info(nop, 0x1000u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_NONE
+    assert info[1] == 0u32 && info[2] == 0u32 && info[3] == 0u32
+
+    let ai = spu_dec_t_enc_ri10(0x1Cu32, 1i32, 3u32, 4u32)
+    assert native_spu_decode_branch_info(ai, 0x1000u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_NONE
+
+    let wrch = spu_dec_t_enc_rr(0x10Du32, 0u32, 16u32, 1u32)
+    assert native_spu_decode_branch_info(wrch, 0x1000u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_NONE
+
+    // Extra output slots are left untouched.
+    let big: [u32; 6] = [0u32; 6]
+    let br = spu_dec_t_enc_ri16(0x064u32, 1i32, 0u32)
+    assert native_spu_decode_branch_info(br, 0x100u32, mut big) == 0i32
+    assert big[0] == SPU_BRANCH_KIND_BR && big[1] == 0x104u32
+    assert big[4] == 0u32 && big[5] == 0u32
+
+    // OOB: fewer than 4 slots returns -1 and writes nothing.
+    let short: [u32; 3] = [0xCAFEBABEu32; 3]
+    assert native_spu_decode_branch_info(br, 0x100u32, mut short) == -1i32
+    assert short[0] == 0xCAFEBABEu32
+    assert short[1] == 0xCAFEBABEu32
+    assert short[2] == 0xCAFEBABEu32
+}
+
+// ============================================================================
+// Kernel 2: Superblock end scanner
+// ============================================================================
+
+test "spu_decode_fast superblock ends branches targets and stop" {
+    // base_pc = 0x1000, 8 instructions:
+    //   0: ai
+    //   1: ai                 <- target of brnz at index 2 (marks end at 0)
+    //   2: brnz -1 (-> idx 1) terminator
+    //   3: ai
+    //   4: br +2 (-> idx 6)   terminator (marks end at 5)
+    //   5: ai
+    //   6: ai                 <- target of br at index 4
+    //   7: stop               terminator
+    let code: [u8; 32] = [0u8; 32]
+    let ai = spu_dec_t_enc_ri10(0x1Cu32, 1i32, 3u32, 3u32)
+    spu_dec_t_put_insn(mut code, 0u32, ai)
+    spu_dec_t_put_insn(mut code, 1u32, ai)
+    spu_dec_t_put_insn(mut code, 2u32, spu_dec_t_enc_ri16(0x042u32, -1i32, 3u32))
+    spu_dec_t_put_insn(mut code, 3u32, ai)
+    spu_dec_t_put_insn(mut code, 4u32, spu_dec_t_enc_ri16(0x064u32, 2i32, 0u32))
+    spu_dec_t_put_insn(mut code, 5u32, ai)
+    spu_dec_t_put_insn(mut code, 6u32, ai)
+    spu_dec_t_put_insn(mut code, 7u32, 0x00000102u32)
+
+    let ends: [u32; 16] = [0xDEADBEEFu32; 16]
+    let n = native_spu_scan_superblock_ends(
+        code, 0x1000u32, 8u32, mut ends, 16u32)
+    assert n == 5i32
+    assert ends[0] == 0u32
+    assert ends[1] == 2u32
+    assert ends[2] == 4u32
+    assert ends[3] == 5u32
+    assert ends[4] == 7u32
+    assert ends[5] == 0xDEADBEEFu32
+}
+
+test "spu_decode_fast superblock ends calls indirect and stopd" {
+    // base_pc = 0x200, 6 instructions:
+    //   0: brsl +4 (-> idx 4)  terminator, marks end at 3
+    //   1: ai
+    //   2: bi $r0              indirect terminator
+    //   3: ai                  (end due to target idx 4)
+    //   4: bisl $r0, $r1       indirect link terminator
+    //   5: stopd               terminator
+    let code: [u8; 24] = [0u8; 24]
+    let ai = spu_dec_t_enc_ri10(0x1Cu32, 0i32, 1u32, 1u32)
+    spu_dec_t_put_insn(mut code, 0u32, spu_dec_t_enc_ri16(0x066u32, 4i32, 0u32))
+    spu_dec_t_put_insn(mut code, 1u32, ai)
+    spu_dec_t_put_insn(mut code, 2u32, spu_dec_t_enc_rr(0x1A8u32, 0u32, 0u32, 0u32))
+    spu_dec_t_put_insn(mut code, 3u32, ai)
+    spu_dec_t_put_insn(mut code, 4u32, spu_dec_t_enc_rr(0x1A9u32, 0u32, 1u32, 0u32))
+    spu_dec_t_put_insn(mut code, 5u32, spu_dec_t_enc_rr(0x140u32, 0u32, 0u32, 0u32))
+
+    let ends: [u32; 8] = [0u32; 8]
+    let n = native_spu_scan_superblock_ends(
+        code, 0x200u32, 6u32, mut ends, 8u32)
+    assert n == 5i32
+    assert ends[0] == 0u32
+    assert ends[1] == 2u32
+    assert ends[2] == 3u32
+    assert ends[3] == 4u32
+    assert ends[4] == 5u32
+}
+
+test "spu_decode_fast superblock ends final non-terminator and stop mid-code" {
+    // Four straight-line instructions: single block ending at index 3.
+    let code: [u8; 16] = [0u8; 16]
+    let ai = spu_dec_t_enc_ri10(0x1Cu32, 0i32, 1u32, 1u32)
+    for i in 0u32..4u32 {
+        spu_dec_t_put_insn(mut code, i, ai)
+    }
+    let ends: [u32; 4] = [0u32; 4]
+    assert native_spu_scan_superblock_ends(
+        code, 0x300u32, 4u32, mut ends, 4u32) == 1i32
+    assert ends[0] == 3u32
+
+    // stop at index 0, then two straight-line instructions: ends [0, 2].
+    spu_dec_t_put_insn(mut code, 0u32, 0u32)
+    let ends2: [u32; 4] = [0u32; 4]
+    assert native_spu_scan_superblock_ends(
+        code, 0x300u32, 3u32, mut ends2, 4u32) == 2i32
+    assert ends2[0] == 0u32
+    assert ends2[1] == 2u32
+}
+
+test "spu_decode_fast superblock ends LS wrap target and iret/bisled" {
+    // Branch at pc=0x3FFFC with +1 wraps its target to LS 0x0 (index 1).
+    let code: [u8; 8] = [0u8; 8]
+    spu_dec_t_put_insn(mut code, 0u32, spu_dec_t_enc_ri16(0x064u32, 1i32, 0u32))
+    spu_dec_t_put_insn(mut code, 1u32, spu_dec_t_enc_ri10(0x1Cu32, 0i32, 1u32, 1u32))
+    let ends: [u32; 4] = [0u32; 4]
+    assert native_spu_scan_superblock_ends(
+        code, 0x3FFFCu32, 2u32, mut ends, 4u32) == 2i32
+    assert ends[0] == 0u32
+    assert ends[1] == 1u32
+
+    // iret (op11 0x1AA) and bisled (op11 0x1AB) are terminators too.
+    let code2: [u8; 12] = [0u8; 12]
+    spu_dec_t_put_insn(mut code2, 0u32, spu_dec_t_enc_rr(0x1AAu32, 0u32, 0u32, 0u32))
+    spu_dec_t_put_insn(mut code2, 1u32, spu_dec_t_enc_rr(0x1ABu32, 0u32, 2u32, 0u32))
+    spu_dec_t_put_insn(mut code2, 2u32, spu_dec_t_enc_ri10(0x1Cu32, 0i32, 1u32, 1u32))
+    let ends2: [u32; 4] = [0u32; 4]
+    assert native_spu_scan_superblock_ends(
+        code2, 0x1000u32, 3u32, mut ends2, 4u32) == 3i32
+    assert ends2[0] == 0u32
+    assert ends2[1] == 1u32
+    assert ends2[2] == 2u32
+}
+
+test "spu_decode_fast superblock ends caps and OOB safety" {
+    let code: [u8; 16] = [0u8; 16]
+    let ai = spu_dec_t_enc_ri10(0x1Cu32, 0i32, 1u32, 1u32)
+    // 0: stop, 1: ai, 2: stop, 3: ai -> blocks [0], [1..2], [3] = ends 0,2,3.
+    spu_dec_t_put_insn(mut code, 0u32, 0u32)
+    spu_dec_t_put_insn(mut code, 1u32, ai)
+    spu_dec_t_put_insn(mut code, 2u32, 0u32)
+    spu_dec_t_put_insn(mut code, 3u32, ai)
+
+    // max_blocks caps output; remaining slots stay untouched.
+    let ends: [u32; 8] = [0xDEADBEEFu32; 8]
+    assert native_spu_scan_superblock_ends(
+        code, 0x100u32, 4u32, mut ends, 2u32) == 2i32
+    assert ends[0] == 0u32
+    assert ends[1] == 2u32
+    assert ends[2] == 0xDEADBEEFu32
+
+    // max_blocks larger than out_ends capacity clamps to the slice length.
+    let small_out: [u32; 2] = [0xDEADBEEFu32; 2]
+    assert native_spu_scan_superblock_ends(
+        code, 0x100u32, 4u32, mut small_out, 100u32) == 2i32
+    assert small_out[0] == 0u32
+    assert small_out[1] == 2u32
+
+    // Zero capacity or empty scan writes nothing and returns 0.
+    let empty_out: [u32; 0] = []
+    assert native_spu_scan_superblock_ends(
+        code, 0x100u32, 4u32, mut empty_out, 8u32) == 0i32
+    let zero_cap_out: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_spu_scan_superblock_ends(
+        code, 0x100u32, 4u32, mut zero_cap_out, 0u32) == 0i32
+    assert zero_cap_out[0] == 0xDEADBEEFu32
+    assert native_spu_scan_superblock_ends(
+        code, 0x100u32, 0u32, mut zero_cap_out, 4u32) == 0i32
+    assert zero_cap_out[0] == 0xDEADBEEFu32
+
+    // OOB: insn_count*4 > slice length returns -1, output untouched.
+    let short_code: [u8; 12] = [0u8; 12]
+    let oob_out: [u32; 4] = [0xCAFEBABEu32; 4]
+    assert native_spu_scan_superblock_ends(
+        short_code, 0x100u32, 4u32, mut oob_out, 4u32) == -1i32
+    assert oob_out[0] == 0xCAFEBABEu32
+    // insn_count above the 64K-instruction LS limit is rejected too.
+    let tiny: [u8; 4] = [0u8; 4]
+    assert native_spu_scan_superblock_ends(
+        tiny, 0x100u32, 65537u32, mut oob_out, 4u32) == -1i32
+    assert oob_out[0] == 0xCAFEBABEu32
+}
+
+// ============================================================================
+// Kernel 3: 128-bit GPR read/write masks
+// ============================================================================
+
+test "spu_decode_fast gpr masks RRR low and high registers" {
+    // High-register selb: dest=r100, RA=r65, RB=r127, RC=r64.
+    let selb_hi = spu_dec_t_enc_rrr(0x8u32, 100u32, 127u32, 65u32, 64u32)
+    let rw_hi: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(selb_hi, mut rw_hi) == 0i32
+    assert rw_hi[0] == 0u64
+    assert rw_hi[1] == ((1u64 << 0u64) | (1u64 << 1u64) | (1u64 << 63u64))
+    assert rw_hi[2] == 0u64
+    assert rw_hi[3] == (1u64 << 36u64)
+
+    // Low-register selb: dest=r5, RA=r1, RB=r2, RC=r3.
+    let selb_lo = spu_dec_t_enc_rrr(0x8u32, 5u32, 2u32, 1u32, 3u32)
+    let rw_lo: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(selb_lo, mut rw_lo) == 0i32
+    assert rw_lo[0] == ((1u64 << 1u64) | (1u64 << 2u64) | (1u64 << 3u64))
+    assert rw_lo[1] == 0u64
+    assert rw_lo[2] == (1u64 << 5u64)
+    assert rw_lo[3] == 0u64
+
+    // All six RRR opcodes share the same dest=bits27..21, srcs=ra,rb,rt layout.
+    let rrr_ops: [u32; 6] = [0x8u32, 0xBu32, 0xCu32, 0xDu32, 0xEu32, 0xFu32]
+    for i in 0u64..6u64 {
+        let insn = spu_dec_t_enc_rrr(rrr_ops[i], 10u32, 11u32, 12u32, 13u32)
+        let rw: [u64; 4] = [0u64; 4]
+        assert native_spu_insn_gpr128_rw_masks(insn, mut rw) == 0i32
+        assert rw[0] == ((1u64 << 11u64) | (1u64 << 12u64) | (1u64 << 13u64))
+        assert rw[1] == 0u64
+        assert rw[2] == (1u64 << 10u64)
+        assert rw[3] == 0u64
+    }
+}
+
+test "spu_decode_fast gpr masks RR categories" {
+    // Binary RR: a r3, r1, r2 -> read r1,r2; write r3.
+    let a_insn = spu_dec_t_enc_rr(0x0C0u32, 2u32, 1u32, 3u32)
+    let rw: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(a_insn, mut rw) == 0i32
+    assert rw[0] == ((1u64 << 1u64) | (1u64 << 2u64))
+    assert rw[1] == 0u64
+    assert rw[2] == (1u64 << 3u64)
+    assert rw[3] == 0u64
+
+    // High-register binary RR: mpy r70, r64, r127.
+    let mpy_hi = spu_dec_t_enc_rr(0x3C4u32, 127u32, 64u32, 70u32)
+    let rw_hi: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(mpy_hi, mut rw_hi) == 0i32
+    assert rw_hi[0] == 0u64
+    assert rw_hi[1] == ((1u64 << 0u64) | (1u64 << 63u64))
+    assert rw_hi[2] == 0u64
+    assert rw_hi[3] == (1u64 << 6u64)
+
+    // Accumulating RR: addx r5, r6, r7 reads r5,r6,r7 and writes r5.
+    let addx = spu_dec_t_enc_rr(0x340u32, 7u32, 6u32, 5u32)
+    let rw_acc: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(addx, mut rw_acc) == 0i32
+    assert rw_acc[0] == ((1u64 << 5u64) | (1u64 << 6u64) | (1u64 << 7u64))
+    assert rw_acc[2] == (1u64 << 5u64)
+    assert rw_acc[1] == 0u64 && rw_acc[3] == 0u64
+
+    // High-register mpyhha r100, r101, r102 (rt accumulator + dest).
+    let mpyhha_hi = spu_dec_t_enc_rr(0x346u32, 102u32, 101u32, 100u32)
+    let rw_mha: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(mpyhha_hi, mut rw_mha) == 0i32
+    assert rw_mha[0] == 0u64
+    assert rw_mha[1] == ((1u64 << 36u64) | (1u64 << 37u64) | (1u64 << 38u64))
+    assert rw_mha[2] == 0u64
+    assert rw_mha[3] == (1u64 << 36u64)
+
+    // High-register dfma r64, r65, r66.
+    let dfma_hi = spu_dec_t_enc_rr(0x35Cu32, 66u32, 65u32, 64u32)
+    let rw_dfma: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(dfma_hi, mut rw_dfma) == 0i32
+    assert rw_dfma[0] == 0u64
+    assert rw_dfma[1] == ((1u64 << 0u64) | (1u64 << 1u64) | (1u64 << 2u64))
+    assert rw_dfma[3] == (1u64 << 0u64)
+
+    // Unary RR: clz r64, r127.
+    let clz_hi = spu_dec_t_enc_rr(0x2A5u32, 0u32, 127u32, 64u32)
+    let rw_un: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(clz_hi, mut rw_un) == 0i32
+    assert rw_un[0] == 0u64
+    assert rw_un[1] == (1u64 << 63u64)
+    assert rw_un[2] == 0u64
+    assert rw_un[3] == (1u64 << 0u64)
+
+    // orx r127, r64: write r127, read r64.
+    let orx_hi = spu_dec_t_enc_rr(0x1F0u32, 0u32, 64u32, 127u32)
+    let rw_orx: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(orx_hi, mut rw_orx) == 0i32
+    assert rw_orx[1] == (1u64 << 0u64)
+    assert rw_orx[3] == (1u64 << 63u64)
+
+    // Conditional halts read RA/RB and write nothing.
+    let heq = spu_dec_t_enc_rr(0x3D8u32, 66u32, 65u32, 64u32)
+    let rw_heq: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(heq, mut rw_heq) == 0i32
+    assert rw_heq[0] == 0u64
+    assert rw_heq[1] == ((1u64 << 1u64) | (1u64 << 2u64))
+    assert rw_heq[2] == 0u64 && rw_heq[3] == 0u64
+
+    // Indexed load/store and indirect branches.
+    let lqx_hi = spu_dec_t_enc_rr(0x1C4u32, 127u32, 65u32, 64u32)
+    let rw_lqx: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(lqx_hi, mut rw_lqx) == 0i32
+    assert rw_lqx[1] == ((1u64 << 1u64) | (1u64 << 63u64))
+    assert rw_lqx[3] == (1u64 << 0u64)
+
+    let stqx_hi = spu_dec_t_enc_rr(0x144u32, 127u32, 65u32, 64u32)
+    let rw_stqx: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(stqx_hi, mut rw_stqx) == 0i32
+    assert rw_stqx[1] == ((1u64 << 0u64) | (1u64 << 1u64) | (1u64 << 63u64))
+    assert rw_stqx[2] == 0u64 && rw_stqx[3] == 0u64
+
+    let bi_hi = spu_dec_t_enc_rr(0x1A8u32, 0u32, 65u32, 3u32)
+    let rw_bi: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(bi_hi, mut rw_bi) == 0i32
+    assert rw_bi[0] == 0u64 && rw_bi[1] == (1u64 << 1u64)
+    assert rw_bi[2] == 0u64 && rw_bi[3] == 0u64
+
+    let bisl_hi = spu_dec_t_enc_rr(0x1A9u32, 0u32, 66u32, 67u32)
+    let rw_bisl: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(bisl_hi, mut rw_bisl) == 0i32
+    assert rw_bisl[1] == (1u64 << 2u64)
+    assert rw_bisl[3] == (1u64 << 3u64)
+
+    let biz_hi = spu_dec_t_enc_rr(0x128u32, 0u32, 65u32, 64u32)
+    let rw_biz: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(biz_hi, mut rw_biz) == 0i32
+    assert rw_biz[1] == ((1u64 << 0u64) | (1u64 << 1u64))
+    assert rw_biz[2] == 0u64 && rw_biz[3] == 0u64
+
+    // Control / SPR ops: mfspr and fscrrd write RT only, mtspr/fscrwr are
+    // GPR-neutral, nop/stop are neutral.
+    let mfspr = spu_dec_t_enc_rr(0x00Cu32, 0u32, 127u32, 64u32)
+    let rw_mf: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(mfspr, mut rw_mf) == 0i32
+    assert rw_mf[0] == 0u64 && rw_mf[1] == 0u64
+    assert rw_mf[2] == 0u64 && rw_mf[3] == (1u64 << 0u64)
+
+    let fscrrd = spu_dec_t_enc_rr(0x398u32, 0u32, 127u32, 65u32)
+    let rw_fr: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(fscrrd, mut rw_fr) == 0i32
+    assert rw_fr[0] == 0u64 && rw_fr[1] == 0u64
+    assert rw_fr[2] == 0u64 && rw_fr[3] == (1u64 << 1u64)
+
+    let neutral: [u32; 4] = [0x10Cu32, 0x3BAu32, 0x201u32, 0x000u32]
+    for i in 0u64..4u64 {
+        let insn = spu_dec_t_enc_rr(neutral[i], 7u32, 8u32, 9u32)
+        let rw_n: [u64; 4] = [0u64; 4]
+        assert native_spu_insn_gpr128_rw_masks(insn, mut rw_n) == 0i32
+        assert rw_n[0] == 0u64 && rw_n[1] == 0u64
+        assert rw_n[2] == 0u64 && rw_n[3] == 0u64
+    }
+}
+
+test "spu_decode_fast gpr masks RR category sweeps" {
+    // All binary RR opcodes write RT and read RA/RB.
+    let binary_ops: [u32; 68] = [
+        0x040u32, 0x041u32, 0x042u32, 0x048u32, 0x049u32, 0x053u32,
+        0x0C0u32, 0x0C1u32, 0x0C2u32, 0x0C8u32, 0x0C9u32, 0x0D3u32,
+        0x058u32, 0x059u32, 0x05Au32, 0x05Bu32, 0x05Cu32, 0x05Du32,
+        0x05Eu32, 0x05Fu32, 0x1CCu32, 0x1CDu32, 0x1CFu32, 0x1D8u32,
+        0x1D9u32, 0x1DBu32, 0x1DCu32, 0x1DDu32, 0x1DFu32,
+        0x1D4u32, 0x1D5u32, 0x1D6u32, 0x1D7u32,
+        0x241u32, 0x249u32, 0x2C1u32, 0x2C9u32,
+        0x240u32, 0x248u32, 0x250u32, 0x253u32, 0x2C0u32, 0x2C8u32,
+        0x2D0u32, 0x3C0u32, 0x3C8u32, 0x3D0u32,
+        0x3C4u32, 0x3C5u32, 0x3C6u32, 0x3C7u32, 0x3CCu32, 0x3CEu32,
+        0x2C2u32, 0x2C3u32, 0x2C4u32, 0x2C5u32, 0x2C6u32, 0x2CAu32,
+        0x2CBu32, 0x2CCu32, 0x2CDu32, 0x2CEu32, 0x3C2u32, 0x3C3u32,
+        0x3CAu32, 0x3CBu32, 0x3D4u32,
+    ]
+    for i in 0u64..binary_ops.len() {
+        let insn = spu_dec_t_enc_rr(binary_ops[i], 2u32, 1u32, 3u32)
+        let rw: [u64; 4] = [0u64; 4]
+        assert native_spu_insn_gpr128_rw_masks(insn, mut rw) == 0i32
+        assert rw[0] == ((1u64 << 1u64) | (1u64 << 2u64))
+        assert rw[1] == 0u64
+        assert rw[2] == (1u64 << 3u64)
+        assert rw[3] == 0u64
+    }
+
+    // All unary RR opcodes write RT and read RA.
+    let unary_ops: [u32; 17] = [
+        0x1B0u32, 0x1B1u32, 0x1B2u32, 0x1B4u32, 0x1B5u32, 0x1B6u32,
+        0x2A5u32, 0x2A6u32, 0x2AEu32, 0x2B4u32, 0x2B6u32, 0x1F0u32,
+        0x1B8u32, 0x1B9u32, 0x3B8u32, 0x3B9u32, 0x3BFu32,
+    ]
+    for i in 0u64..unary_ops.len() {
+        let insn = spu_dec_t_enc_rr(unary_ops[i], 0u32, 1u32, 3u32)
+        let rw: [u64; 4] = [0u64; 4]
+        assert native_spu_insn_gpr128_rw_masks(insn, mut rw) == 0i32
+        assert rw[0] == (1u64 << 1u64)
+        assert rw[1] == 0u64
+        assert rw[2] == (1u64 << 3u64)
+        assert rw[3] == 0u64
+    }
+
+    // All accumulating RR opcodes read RT as accumulator and write RT.
+    let accum_ops: [u32; 10] = [
+        0x340u32, 0x341u32, 0x342u32, 0x343u32, 0x346u32,
+        0x34Eu32, 0x35Cu32, 0x35Du32, 0x35Eu32, 0x35Fu32,
+    ]
+    for i in 0u64..accum_ops.len() {
+        let insn = spu_dec_t_enc_rr(accum_ops[i], 2u32, 1u32, 3u32)
+        let rw: [u64; 4] = [0u64; 4]
+        assert native_spu_insn_gpr128_rw_masks(insn, mut rw) == 0i32
+        assert rw[0] == ((1u64 << 1u64) | (1u64 << 2u64) | (1u64 << 3u64))
+        assert rw[1] == 0u64
+        assert rw[2] == (1u64 << 3u64)
+        assert rw[3] == 0u64
+    }
+
+    // Conditional halts read RA/RB and write nothing.
+    let halt_ops: [u32; 3] = [0x258u32, 0x2D8u32, 0x3D8u32]
+    for i in 0u64..halt_ops.len() {
+        let insn = spu_dec_t_enc_rr(halt_ops[i], 2u32, 1u32, 3u32)
+        let rw: [u64; 4] = [0u64; 4]
+        assert native_spu_insn_gpr128_rw_masks(insn, mut rw) == 0i32
+        assert rw[0] == ((1u64 << 1u64) | (1u64 << 2u64))
+        assert rw[1] == 0u64 && rw[2] == 0u64 && rw[3] == 0u64
+    }
+}
+
+test "spu_decode_fast gpr masks RI formats and channels" {
+    // RI10 high-register ai r80, r81, 5.
+    let ai_hi = spu_dec_t_enc_ri10(0x1Cu32, 5i32, 81u32, 80u32)
+    let rw: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(ai_hi, mut rw) == 0i32
+    assert rw[0] == 0u64
+    assert rw[1] == (1u64 << 17u64)
+    assert rw[2] == 0u64
+    assert rw[3] == (1u64 << 16u64)
+
+    // RI10 lqd r64, 32(r127) reads r127, writes r64.
+    let lqd_hi = spu_dec_t_enc_ri10(0x34u32, 2i32, 127u32, 64u32)
+    let rw_lqd: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(lqd_hi, mut rw_lqd) == 0i32
+    assert rw_lqd[0] == 0u64 && rw_lqd[1] == (1u64 << 63u64)
+    assert rw_lqd[2] == 0u64 && rw_lqd[3] == (1u64 << 0u64)
+
+    // RI10 stqd reads RA/RT, writes nothing.
+    let stqd_hi = spu_dec_t_enc_ri10(0x24u32, -1i32, 65u32, 66u32)
+    let rw_st: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(stqd_hi, mut rw_st) == 0i32
+    assert rw_st[0] == 0u64
+    assert rw_st[1] == ((1u64 << 1u64) | (1u64 << 2u64))
+    assert rw_st[2] == 0u64 && rw_st[3] == 0u64
+
+    // RI10 immediate halt reads RA only.
+    let heqi_hi = spu_dec_t_enc_ri10(0x7Fu32, 0i32, 66u32, 64u32)
+    let rw_h: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(heqi_hi, mut rw_h) == 0i32
+    assert rw_h[1] == (1u64 << 2u64)
+    assert rw_h[2] == 0u64 && rw_h[3] == 0u64
+
+    // RI10 rd/wr sweep.
+    let ri10_ops: [u32; 24] = [
+        0x1Cu32, 0x0Cu32, 0x1Du32, 0x0Du32, 0x14u32, 0x04u32,
+        0x05u32, 0x15u32, 0x16u32, 0x44u32, 0x06u32, 0x45u32,
+        0x46u32, 0x7Cu32, 0x7Du32, 0x7Eu32, 0x4Cu32, 0x4Du32,
+        0x4Eu32, 0x5Cu32, 0x5Du32, 0x5Eu32, 0x74u32, 0x75u32,
+    ]
+    for i in 0u64..ri10_ops.len() {
+        let insn = spu_dec_t_enc_ri10(ri10_ops[i], 1i32, 1u32, 3u32)
+        let rw_i: [u64; 4] = [0u64; 4]
+        assert native_spu_insn_gpr128_rw_masks(insn, mut rw_i) == 0i32
+        assert rw_i[0] == (1u64 << 1u64)
+        assert rw_i[1] == 0u64
+        assert rw_i[2] == (1u64 << 3u64)
+        assert rw_i[3] == 0u64
+    }
+
+    // RI16: write-only immediate/load/link group.
+    let ri16_wr: [u32; 8] = [
+        0x081u32, 0x082u32, 0x083u32, 0x065u32,
+        0x061u32, 0x067u32, 0x066u32, 0x062u32,
+    ]
+    for i in 0u64..ri16_wr.len() {
+        let insn = spu_dec_t_enc_ri16(ri16_wr[i], -5i32, 64u32)
+        let rw_i: [u64; 4] = [0u64; 4]
+        assert native_spu_insn_gpr128_rw_masks(insn, mut rw_i) == 0i32
+        assert rw_i[0] == 0u64 && rw_i[1] == 0u64
+        assert rw_i[2] == 0u64 && rw_i[3] == (1u64 << 0u64)
+    }
+
+    // iohl reads and writes RT.
+    let iohl_hi = spu_dec_t_enc_ri16(0x0C1u32, 1i32, 127u32)
+    let rw_iohl: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(iohl_hi, mut rw_iohl) == 0i32
+    assert rw_iohl[1] == (1u64 << 63u64)
+    assert rw_iohl[3] == (1u64 << 63u64)
+
+    // RI16: read-only conditional branch/store group.
+    let ri16_rd: [u32; 6] = [
+        0x040u32, 0x042u32, 0x044u32, 0x046u32, 0x041u32, 0x047u32,
+    ]
+    for i in 0u64..ri16_rd.len() {
+        let insn = spu_dec_t_enc_ri16(ri16_rd[i], 1i32, 127u32)
+        let rw_i: [u64; 4] = [0u64; 4]
+        assert native_spu_insn_gpr128_rw_masks(insn, mut rw_i) == 0i32
+        assert rw_i[0] == 0u64 && rw_i[1] == (1u64 << 63u64)
+        assert rw_i[2] == 0u64 && rw_i[3] == 0u64
+    }
+
+    // RI16: bra/br have no GPR operands.
+    let ri16_none: [u32; 2] = [0x060u32, 0x064u32]
+    for i in 0u64..2u64 {
+        let insn = spu_dec_t_enc_ri16(ri16_none[i], 1i32, 127u32)
+        let rw_i: [u64; 4] = [0u64; 4]
+        assert native_spu_insn_gpr128_rw_masks(insn, mut rw_i) == 0i32
+        assert rw_i[0] == 0u64 && rw_i[1] == 0u64
+        assert rw_i[2] == 0u64 && rw_i[3] == 0u64
+    }
+
+    // RI18: ila writes RT; hbra/hbrr are hints.
+    let ila_hi = spu_dec_t_enc_ri18(0x21u32, 0x1234u32, 64u32)
+    let rw_ila: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(ila_hi, mut rw_ila) == 0i32
+    assert rw_ila[0] == 0u64 && rw_ila[1] == 0u64
+    assert rw_ila[2] == 0u64 && rw_ila[3] == (1u64 << 0u64)
+
+    let hbra = spu_dec_t_enc_ri18(0x08u32, 0x40u32, 4u32)
+    let rw_hb: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(hbra, mut rw_hb) == 0i32
+    assert rw_hb[0] == 0u64 && rw_hb[1] == 0u64
+    assert rw_hb[2] == 0u64 && rw_hb[3] == 0u64
+    let hbrr = spu_dec_t_enc_ri18(0x09u32, 0x4u32, 4u32)
+    let rw_hr: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(hbrr, mut rw_hr) == 0i32
+    assert rw_hr[0] == 0u64 && rw_hr[1] == 0u64
+    assert rw_hr[2] == 0u64 && rw_hr[3] == 0u64
+
+    // RI8 conversions: read RA, write RT.
+    let ri8_ops: [u32; 4] = [0x1D8u32, 0x1D9u32, 0x1DAu32, 0x1DBu32]
+    for i in 0u64..4u64 {
+        let insn = spu_dec_t_enc_ri8(ri8_ops[i], 3u32, 66u32, 65u32)
+        let rw_i: [u64; 4] = [0u64; 4]
+        assert native_spu_insn_gpr128_rw_masks(insn, mut rw_i) == 0i32
+        assert rw_i[0] == 0u64 && rw_i[1] == (1u64 << 2u64)
+        assert rw_i[2] == 0u64 && rw_i[3] == (1u64 << 1u64)
+    }
+
+    // RI7 shifts/rotates and insertion controls: read RA, write RT.
+    let ri7_ops: [u32; 18] = [
+        0x078u32, 0x079u32, 0x07Au32, 0x07Bu32, 0x07Cu32, 0x07Du32,
+        0x07Eu32, 0x07Fu32, 0x1F4u32, 0x1F5u32, 0x1F6u32, 0x1F7u32,
+        0x1F8u32, 0x1F9u32, 0x1FBu32, 0x1FCu32, 0x1FDu32, 0x1FFu32,
+    ]
+    for i in 0u64..ri7_ops.len() {
+        let insn = spu_dec_t_enc_ri7(ri7_ops[i], 4i32, 127u32, 64u32)
+        let rw_i: [u64; 4] = [0u64; 4]
+        assert native_spu_insn_gpr128_rw_masks(insn, mut rw_i) == 0i32
+        assert rw_i[0] == 0u64 && rw_i[1] == (1u64 << 63u64)
+        assert rw_i[2] == 0u64 && rw_i[3] == (1u64 << 0u64)
+    }
+
+    // Channel ops: wrch reads RT (channel field is not a GPR), rdch/rchcnt
+    // write RT.  wrch must win over the RI10 shli op8 collision.
+    let wrch_hi = spu_dec_t_enc_rr(0x10Du32, 0u32, 16u32, 64u32)
+    let rw_wr: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(wrch_hi, mut rw_wr) == 0i32
+    assert rw_wr[0] == 0u64 && rw_wr[1] == (1u64 << 0u64)
+    assert rw_wr[2] == 0u64 && rw_wr[3] == 0u64
+
+    let rdch_hi = spu_dec_t_enc_rr(0x00Du32, 0u32, 29u32, 127u32)
+    let rw_rd: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(rdch_hi, mut rw_rd) == 0i32
+    assert rw_rd[0] == 0u64 && rw_rd[1] == 0u64
+    assert rw_rd[2] == 0u64 && rw_rd[3] == (1u64 << 63u64)
+
+    let rchcnt_hi = spu_dec_t_enc_rr(0x00Fu32, 0u32, 40u32, 64u32)
+    let rw_rc: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(rchcnt_hi, mut rw_rc) == 0i32
+    assert rw_rc[0] == 0u64 && rw_rc[1] == 0u64
+    assert rw_rc[2] == 0u64 && rw_rc[3] == (1u64 << 0u64)
+}
+
+test "spu_decode_fast gpr masks unknown and OOB" {
+    // 0xAAA00000 hits no RRR/RI18/RI16/RI10/RI8/RR/RI7 table entry.
+    let unknown = 0xAAA00000u32
+    let rw: [u64; 4] = [0u64; 4]
+    assert native_spu_insn_gpr128_rw_masks(unknown, mut rw) == 1i32
+    assert rw[0] == 0xFFFFFFFFFFFFFFFFu64
+    assert rw[1] == 0xFFFFFFFFFFFFFFFFu64
+    assert rw[2] == 0xFFFFFFFFFFFFFFFFu64
+    assert rw[3] == 0xFFFFFFFFFFFFFFFFu64
+
+    // Extra output slots untouched.
+    let big: [u64; 6] = [0u64; 6]
+    let a = spu_dec_t_enc_rr(0x0C0u32, 2u32, 1u32, 3u32)
+    assert native_spu_insn_gpr128_rw_masks(a, mut big) == 0i32
+    assert big[0] == 0x6u64 && big[2] == 0x8u64
+    assert big[4] == 0u64 && big[5] == 0u64
+
+    // OOB: fewer than 4 slots returns -1 and writes nothing.
+    let short: [u64; 3] = [0xDEADBEEFu64; 3]
+    assert native_spu_insn_gpr128_rw_masks(a, mut short) == -1i32
+    assert short[0] == 0xDEADBEEFu64
+    assert short[1] == 0xDEADBEEFu64
+    assert short[2] == 0xDEADBEEFu64
+}
+
+// ============================================================================
+// Kernel 4: Pure MFC parameter wrch classifier
+// ============================================================================
+
+test "spu_decode_fast pure MFC param wrch channels" {
+    let pure_channels: [u32; 6] = [16u32, 17u32, 18u32, 19u32, 20u32, 22u32]
+    for i in 0u64..pure_channels.len() {
+        let ch = pure_channels[i]
+        let insn = spu_dec_t_enc_rr(0x10Du32, 0u32, ch, 3u32)
+        assert native_spu_is_pure_mfc_param_wrch(insn) == 1i32
+        let insn_hi = spu_dec_t_enc_rr(0x10Du32, 0u32, ch, 127u32)
+        assert native_spu_is_pure_mfc_param_wrch(insn_hi) == 1i32
+    }
+
+    // MFC_Cmd (21), MFC_WrTagUpdate (23), MFC_Cmd-related and mailbox/event
+    // channels are not pure parameter writes.  Reserved high channel bits
+    // also do not match the 7-bit channel field.
+    let impure_channels: [u32; 19] = [
+        0u32, 1u32, 7u32, 12u32, 15u32, 21u32, 23u32, 24u32, 25u32,
+        26u32, 27u32, 28u32, 29u32, 30u32, 31u32, 32u32, 48u32, 64u32, 127u32,
+    ]
+    for i in 0u64..impure_channels.len() {
+        let insn = spu_dec_t_enc_rr(0x10Du32, 0u32, impure_channels[i], 3u32)
+        assert native_spu_is_pure_mfc_param_wrch(insn) == 0i32
+    }
+
+    // Non-wrch instructions are never pure MFC parameter wrch, even when the
+    // RA/channel bits happen to be 16..22.
+    let rdch = spu_dec_t_enc_rr(0x00Du32, 0u32, 16u32, 1u32)
+    assert native_spu_is_pure_mfc_param_wrch(rdch) == 0i32
+    let rchcnt = spu_dec_t_enc_rr(0x00Fu32, 0u32, 18u32, 1u32)
+    assert native_spu_is_pure_mfc_param_wrch(rchcnt) == 0i32
+    let shli = spu_dec_t_enc_ri7(0x07Bu32, 1i32, 16u32, 1u32)
+    assert native_spu_is_pure_mfc_param_wrch(shli) == 0i32
+    let nop = spu_dec_t_enc_rr(0x201u32, 0u32, 16u32, 0u32)
+    assert native_spu_is_pure_mfc_param_wrch(nop) == 0i32
+    assert native_spu_is_pure_mfc_param_wrch(0u32) == 0i32
+}
+
+// ============================================================================
+// Zero-allocation budget verification
+// ============================================================================
+
+test "spu_decode_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // Kernel 1
+    let info: [u32; 4] = [0u32; 4]
+    let br = spu_dec_t_enc_ri16(0x064u32, -2i32, 0u32)
+    assert spu_dec_t_za_branch_info(br, 0x1000u32, mut info) == 0i32
+    assert info[0] == SPU_BRANCH_KIND_BR && info[1] == 0x0FF8u32
+
+    // Kernel 2
+    let code: [u8; 16] = [0u8; 16]
+    let ai = spu_dec_t_enc_ri10(0x1Cu32, 1i32, 3u32, 4u32)
+    spu_dec_t_put_insn(mut code, 0u32, ai)
+    spu_dec_t_put_insn(mut code, 1u32, spu_dec_t_enc_ri16(0x066u32, 1i32, 0u32))
+    spu_dec_t_put_insn(mut code, 2u32, ai)
+    spu_dec_t_put_insn(mut code, 3u32, spu_dec_t_enc_rr(0x140u32, 0u32, 0u32, 0u32))
+    let ends: [u32; 8] = [0u32; 8]
+    assert spu_dec_t_za_scan(code, 0x100u32, 4u32, mut ends, 8u32) == 2i32
+    assert ends[0] == 1u32 && ends[1] == 3u32
+
+    // Kernel 3
+    let selb_hi = spu_dec_t_enc_rrr(0x8u32, 100u32, 127u32, 65u32, 64u32)
+    let rw: [u64; 4] = [0u64; 4]
+    assert spu_dec_t_za_masks(selb_hi, mut rw) == 0i32
+    assert spu_dec_t_mask_has(rw[0], rw[1], 65u32)
+    assert spu_dec_t_mask_has(rw[0], rw[1], 127u32)
+    assert spu_dec_t_mask_has(rw[0], rw[1], 64u32)
+    assert spu_dec_t_mask_has(rw[2], rw[3], 100u32)
+
+    // Kernel 4
+    let wrch_lsa = spu_dec_t_enc_rr(0x10Du32, 0u32, 16u32, 1u32)
+    assert spu_dec_t_za_pure_wrch(wrch_lsa) == 1i32
+    let wrch_cmd = spu_dec_t_enc_rr(0x10Du32, 0u32, 21u32, 1u32)
+    assert spu_dec_t_za_pure_wrch(wrch_cmd) == 0i32
+}

@@ -1,0 +1,657 @@
+namespace ps3_spu_lifter
+
+// ============================================================================
+// Portable Cell SPU Static-Analysis & Superblock-Building Fast Kernels
+//
+// Hardware-agnostic, pure-Blood kernels over 32-bit Cell SPU instruction
+// words and big-endian Local Store code bytes:
+//   1. Branch/terminator decoder with resolved LS target addresses
+//   2. Single-pass, zero-allocation basic-block end scanner
+//   3. Exact 128-bit GPR read/write masks for RR/RRR/RI7/RI8/RI10/RI16/RI18
+//   4. Pure MFC parameter wrch classifier (dead-load/dead-spill friendly)
+//
+// All kernels use only portable std.bytes/std.u32 helpers and perform zero
+// heap allocation (@budget(max_heap_allocs: 0)).
+// ============================================================================
+
+// Branch kind codes returned in out_info[0] by native_spu_decode_branch_info.
+// Kinds 1..8 are the direct branches with a statically known target address.
+pub const SPU_BRANCH_KIND_NONE: u32 = 0u32
+pub const SPU_BRANCH_KIND_BR: u32 = 1u32
+pub const SPU_BRANCH_KIND_BRA: u32 = 2u32
+pub const SPU_BRANCH_KIND_BRSL: u32 = 3u32
+pub const SPU_BRANCH_KIND_BRASL: u32 = 4u32
+pub const SPU_BRANCH_KIND_BRNZ: u32 = 5u32
+pub const SPU_BRANCH_KIND_BRZ: u32 = 6u32
+pub const SPU_BRANCH_KIND_BRHNZ: u32 = 7u32
+pub const SPU_BRANCH_KIND_BRHZ: u32 = 8u32
+pub const SPU_BRANCH_KIND_BI: u32 = 9u32
+pub const SPU_BRANCH_KIND_BISL: u32 = 10u32
+pub const SPU_BRANCH_KIND_BINZ: u32 = 11u32
+pub const SPU_BRANCH_KIND_BIZ: u32 = 12u32
+pub const SPU_BRANCH_KIND_BIHNZ: u32 = 13u32
+pub const SPU_BRANCH_KIND_BIHZ: u32 = 14u32
+pub const SPU_BRANCH_KIND_STOP: u32 = 15u32
+pub const SPU_BRANCH_KIND_STOPD: u32 = 16u32
+
+pub const SPU_BRANCH_TARGET_MASK: u32 = 0x3FFFCu32
+
+// MFC parameter channel IDs (Cell SPU ISA): MFC_LSA=16 .. MFC_TagID=20 and
+// MFC_WrTagMask=22.  Writes to these channels only update MFC parameter
+// registers, so they are GPR/LS-pure.
+pub const SPU_MFC_CH_LSA: u32 = 16u32
+pub const SPU_MFC_CH_EAH: u32 = 17u32
+pub const SPU_MFC_CH_EAL: u32 = 18u32
+pub const SPU_MFC_CH_SIZE: u32 = 19u32
+pub const SPU_MFC_CH_TAG_ID: u32 = 20u32
+pub const SPU_MFC_CH_WR_TAG_MASK: u32 = 22u32
+
+priv const SPU_DEC_FAST_MAX_INSNS: u32 = 65536u32
+priv const SPU_DEC_FAST_LS_MASK: u32 = 0x3FFFFu32
+
+// ----------------------------------------------------------------------------
+// Shared portable bit helpers
+// ----------------------------------------------------------------------------
+
+// Sign-extend the low 16 bits of a 32-bit field.
+@inline
+@overflow(wrap)
+priv fn spu_dec_fast_sx16(v: u32) -> i32 {
+    let x = v & 0xFFFFu32
+    if (x & 0x8000u32) != 0u32 {
+        (x | 0xFFFF0000u32).to_i32()
+    } else {
+        x.to_i32()
+    }
+}
+
+// Set bit `reg` (0..127) in a two-word 128-bit register mask.
+@inline
+@overflow(wrap)
+priv fn spu_dec_fast_mask_set(mut mask: [u64; 2], reg: u32) {
+    let r = (reg & 127u32).to_u64()
+    if r < 64u64 {
+        mask[0] = mask[0] | (1u64 << r)
+    } else {
+        mask[1] = mask[1] | (1u64 << (r - 64u64))
+    }
+}
+
+// Write the final read/write masks and return success.
+@inline
+@overflow(wrap)
+priv fn spu_dec_fast_commit_masks(
+    mut out_rw4: [u64],
+    reads: [u64; 2],
+    writes: [u64; 2],
+) -> i32 {
+    out_rw4[0] = reads[0]
+    out_rw4[1] = reads[1]
+    out_rw4[2] = writes[0]
+    out_rw4[3] = writes[1]
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// 1. Cell SPU branch / terminator decoder
+//
+// Decodes the SPU control-flow instructions:
+//   br, bra, brsl, brasl, brnz, brz, brhnz, brhz,
+//   bi, bisl, binz, biz, bihnz, bihz, stop, stopd
+//
+// Output slots:
+//   out_info[0] : SPU_BRANCH_KIND_* (0 = not a decoded branch/terminator)
+//   out_info[1] : target_ls_addr for direct branches, masked with 0x3FFFC
+//                 (0 for indirect branches, stop/stopd, and non-branches)
+//   out_info[2] : is_link      (1 for brsl/brasl/bisl, else 0)
+//   out_info[3] : is_indirect  (1 for bi/bisl/biz/binz/bihz/bihnz, else 0)
+//
+// Relative branches add sign_extend(i16) * 4 to `pc`; bra/brasl use the
+// signed displacement as an absolute LS address.  Both are masked to the
+// 256 KiB LS instruction boundary (0x3FFFC), so negative displacements wrap
+// correctly across LS address 0.
+//
+// Returns 0 on success (including non-branches, which yield kind NONE) and
+// -1 if out_info has fewer than 4 slots (outputs left untouched).
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spu_decode_branch_info(
+    insn: u32,
+    pc: u32,
+    mut out_info: [u32],
+) -> i32 {
+    if out_info.len() < 4u64 {
+        return -1i32
+    }
+
+    let op9 = (insn >> 23u32) & 0x1FFu32
+    let op11 = (insn >> 21u32) & 0x7FFu32
+
+    // RI16 direct branches (checked before RI10/RI8/RR per SPU decode order).
+    let is_ri16_branch = op9 == 0x060u32 || op9 == 0x062u32
+        || op9 == 0x064u32 || op9 == 0x066u32
+        || op9 == 0x040u32 || op9 == 0x042u32
+        || op9 == 0x044u32 || op9 == 0x046u32
+    if is_ri16_branch {
+        let i16_raw = (insn >> 7u32) & 0xFFFFu32
+        let disp = spu_dec_fast_sx16(i16_raw) * 4i32
+        let is_absolute = op9 == 0x060u32 || op9 == 0x062u32
+        let target_raw = if is_absolute {
+            disp.to_u32()
+        } else {
+            pc + disp.to_u32()
+        }
+        let target = target_raw & SPU_BRANCH_TARGET_MASK
+        let kind = if op9 == 0x064u32 {
+            SPU_BRANCH_KIND_BR
+        } else if op9 == 0x060u32 {
+            SPU_BRANCH_KIND_BRA
+        } else if op9 == 0x066u32 {
+            SPU_BRANCH_KIND_BRSL
+        } else if op9 == 0x062u32 {
+            SPU_BRANCH_KIND_BRASL
+        } else if op9 == 0x042u32 {
+            SPU_BRANCH_KIND_BRNZ
+        } else if op9 == 0x040u32 {
+            SPU_BRANCH_KIND_BRZ
+        } else if op9 == 0x046u32 {
+            SPU_BRANCH_KIND_BRHNZ
+        } else {
+            SPU_BRANCH_KIND_BRHZ
+        }
+        let is_link = if kind == SPU_BRANCH_KIND_BRSL
+            || kind == SPU_BRANCH_KIND_BRASL { 1u32 } else { 0u32 }
+        out_info[0] = kind
+        out_info[1] = target
+        out_info[2] = is_link
+        out_info[3] = 0u32
+        return 0i32
+    }
+
+    // RR indirect branches and stop/stopd.
+    if op11 == 0x1A8u32 {
+        out_info[0] = SPU_BRANCH_KIND_BI
+        out_info[1] = 0u32
+        out_info[2] = 0u32
+        out_info[3] = 1u32
+        return 0i32
+    }
+    if op11 == 0x1A9u32 {
+        out_info[0] = SPU_BRANCH_KIND_BISL
+        out_info[1] = 0u32
+        out_info[2] = 1u32
+        out_info[3] = 1u32
+        return 0i32
+    }
+    if op11 == 0x128u32 {
+        out_info[0] = SPU_BRANCH_KIND_BIZ
+        out_info[1] = 0u32
+        out_info[2] = 0u32
+        out_info[3] = 1u32
+        return 0i32
+    }
+    if op11 == 0x129u32 {
+        out_info[0] = SPU_BRANCH_KIND_BINZ
+        out_info[1] = 0u32
+        out_info[2] = 0u32
+        out_info[3] = 1u32
+        return 0i32
+    }
+    if op11 == 0x12Au32 {
+        out_info[0] = SPU_BRANCH_KIND_BIHZ
+        out_info[1] = 0u32
+        out_info[2] = 0u32
+        out_info[3] = 1u32
+        return 0i32
+    }
+    if op11 == 0x12Bu32 {
+        out_info[0] = SPU_BRANCH_KIND_BIHNZ
+        out_info[1] = 0u32
+        out_info[2] = 0u32
+        out_info[3] = 1u32
+        return 0i32
+    }
+    if op11 == 0x000u32 {
+        out_info[0] = SPU_BRANCH_KIND_STOP
+        out_info[1] = 0u32
+        out_info[2] = 0u32
+        out_info[3] = 0u32
+        return 0i32
+    }
+    if op11 == 0x140u32 {
+        out_info[0] = SPU_BRANCH_KIND_STOPD
+        out_info[1] = 0u32
+        out_info[2] = 0u32
+        out_info[3] = 0u32
+        return 0i32
+    }
+
+    out_info[0] = SPU_BRANCH_KIND_NONE
+    out_info[1] = 0u32
+    out_info[2] = 0u32
+    out_info[3] = 0u32
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Single-pass basic-block end scanner
+//
+// Reads `insn_count` big-endian 32-bit SPU instructions from `ls_code_be`
+// starting at `base_pc`, and emits inclusive 0-based basic-block end indices
+// (the index of the last instruction in each block) into `out_ends`.
+//
+// A block ends:
+//   - at any branch/terminator decoded by native_spu_decode_branch_info
+//     (direct/indirect branches, calls, conditional branches, stop/stopd),
+//   - at iret/bisled (additional control-flow terminators),
+//   - immediately before an in-range direct branch target, and
+//   - at the final scanned instruction.
+//
+// Direct branch targets are resolved relative to `base_pc` and matched
+// modulo the 256 KiB Local Store, so targets that wrap across LS address 0
+// still split the preceding instruction.  `max_blocks` is clamped to
+// `out_ends.len()`; the scan decodes all instructions once (no heap
+// allocation) and emits at most that many ends in ascending order.
+//
+// Returns the number of end indices written, 0 for an empty scan or zero
+// output capacity, or -1 for OOB/invalid arguments (out_ends untouched).
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spu_scan_superblock_ends(
+    ls_code_be: [u8],
+    base_pc: u32,
+    insn_count: u32,
+    mut out_ends: [u32],
+    max_blocks: u32,
+) -> i32 {
+    let count64 = insn_count.to_u64()
+    if insn_count > SPU_DEC_FAST_MAX_INSNS || count64 * 4u64 > ls_code_be.len() {
+        return -1i32
+    }
+    if insn_count == 0u32 {
+        return 0i32
+    }
+
+    let out_cap = out_ends.len()
+    let req_cap = max_blocks.to_u64()
+    let cap = if req_cap < out_cap { req_cap } else { out_cap }
+    if cap == 0u64 {
+        return 0i32
+    }
+
+    // Bit i is set iff instruction i is the last instruction of a block.
+    let ends: [u64; 1024] = [0u64; 1024]
+    let info: [u32; 4] = [0u32; 4]
+
+    let i: u32 = 0u32
+    while i < insn_count {
+        let off = i.to_u64() * 4u64
+        let insn = std.bytes.load_u32_be(ls_code_be, off)
+        let pc = base_pc + i * 4u32
+        let _ = native_spu_decode_branch_info(insn, pc, mut info)
+        let kind = info[0]
+        let op11 = (insn >> 21u32) & 0x7FFu32
+        let is_term = kind != SPU_BRANCH_KIND_NONE
+            || op11 == 0x1AAu32 || op11 == 0x1ABu32
+        if is_term {
+            let ew = (i >> 6u32).to_u64()
+            ends[ew] = ends[ew] | (1u64 << (i & 63u32).to_u64())
+
+            // Direct branch target split (kinds 1..8 have static targets).
+            let has_static_target = kind >= SPU_BRANCH_KIND_BR
+                && kind <= SPU_BRANCH_KIND_BRHZ
+            if has_static_target {
+                let delta = (info[1] - base_pc) & SPU_DEC_FAST_LS_MASK
+                if (delta & 3u32) == 0u32 {
+                    let t_idx = delta >> 2u32
+                    if t_idx < insn_count && t_idx > 0u32 {
+                        let prev = t_idx - 1u32
+                        let tw = (prev >> 6u32).to_u64()
+                        ends[tw] = ends[tw] | (1u64 << (prev & 63u32).to_u64())
+                    }
+                }
+            }
+        }
+        i += 1u32
+    }
+
+    // Close the final block even when the last instruction is not a terminator.
+    let last = insn_count - 1u32
+    let lw = (last >> 6u32).to_u64()
+    ends[lw] = ends[lw] | (1u64 << (last & 63u32).to_u64())
+
+    let emitted: u64 = 0u64
+    let idx: u32 = 0u32
+    while idx < insn_count && emitted < cap {
+        let w = (idx >> 6u32).to_u64()
+        let bit = (idx & 63u32).to_u64()
+        if ((ends[w] >> bit) & 1u64) != 0u64 {
+            out_ends[emitted] = idx
+            emitted += 1u64
+        }
+        idx += 1u32
+    }
+    emitted.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. Exact 128-bit SPU GPR read/write masks
+//
+// Decodes a raw 32-bit Cell SPU instruction with the exact ISA format
+// priority (RRR, RI18, RI16, channel, RI10, RI8, RR, RI7) and computes:
+//   out_rw4[0..2] : 128-bit GPR read  mask (bit r = GPR r, r0..r63 in [0],
+//                   r64..r127 in [1])
+//   out_rw4[2..4] : 128-bit GPR write mask (same layout)
+//
+// Semantics mirror the Blood SPU lifter/interpreter:
+//   - RR:   RT = bits 6..0, RA = bits 13..7, RB = bits 20..14
+//   - RRR:  dest = bits 27..21, RA = bits 13..7, RB = bits 20..14,
+//           third source = bits 6..0 (selb/shufb/fma/fms/fnms/mpya)
+//   - RI7/RI8/RI10: RT = bits 6..0, RA = bits 13..7
+//   - RI16/RI18: RT = bits 6..0
+//   - Channel: wrch reads RT, rdch/rchcnt write RT (channel field is not GPR)
+//   - Accumulating RR ops (addx/sfx/cgx/bgx/mpyhha/mpyhhau/dfma..dfnma)
+//     also read their RT accumulator.
+//   - iohl reads and writes RT.
+//   - Conditional halts (heq/hgt/hlgt and RI10 forms) read their operands
+//     and write no GPR.
+//
+// Returns:
+//    0  recognized instruction, exact masks written
+//    1  unrecognized encoding; both masks are set to all 128 bits (0xFFFF..)
+//       conservatively so dead-load/dead-spill passes cannot misoptimize it
+//   -1  out_rw4 has fewer than 4 slots (outputs left untouched)
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn spu_dec_fast_rr_is_none(op11: u32) -> bool {
+    op11 == 0x000u32 || op11 == 0x140u32
+        || op11 == 0x001u32 || op11 == 0x201u32
+        || op11 == 0x002u32 || op11 == 0x003u32
+        || op11 == 0x1AAu32 || op11 == 0x1ACu32
+        || op11 == 0x10Cu32 || op11 == 0x3BAu32
+}
+
+@inline
+@overflow(wrap)
+priv fn spu_dec_fast_rr_is_unary(op11: u32) -> bool {
+    op11 == 0x1B0u32 || op11 == 0x1B1u32 || op11 == 0x1B2u32
+        || op11 == 0x1B4u32 || op11 == 0x1B5u32 || op11 == 0x1B6u32
+        || op11 == 0x2A5u32 || op11 == 0x2A6u32 || op11 == 0x2AEu32
+        || op11 == 0x2B4u32 || op11 == 0x2B6u32 || op11 == 0x1F0u32
+        || op11 == 0x1B8u32 || op11 == 0x1B9u32 || op11 == 0x3B8u32
+        || op11 == 0x3B9u32 || op11 == 0x3BFu32
+}
+
+@inline
+@overflow(wrap)
+priv fn spu_dec_fast_rr_is_accum(op11: u32) -> bool {
+    op11 == 0x340u32 || op11 == 0x341u32 || op11 == 0x342u32
+        || op11 == 0x343u32 || op11 == 0x346u32 || op11 == 0x34Eu32
+        || op11 == 0x35Cu32 || op11 == 0x35Du32 || op11 == 0x35Eu32
+        || op11 == 0x35Fu32
+}
+
+@inline
+@overflow(wrap)
+priv fn spu_dec_fast_rr_is_cond_halt(op11: u32) -> bool {
+    op11 == 0x258u32 || op11 == 0x2D8u32 || op11 == 0x3D8u32
+}
+
+@inline
+@overflow(wrap)
+priv fn spu_dec_fast_rr_is_binary(op11: u32) -> bool {
+    // Integer arithmetic / logical.
+    op11 == 0x040u32 || op11 == 0x041u32 || op11 == 0x042u32
+        || op11 == 0x048u32 || op11 == 0x049u32 || op11 == 0x053u32
+        || op11 == 0x0C0u32 || op11 == 0x0C1u32 || op11 == 0x0C2u32
+        || op11 == 0x0C8u32 || op11 == 0x0C9u32 || op11 == 0x0D3u32
+        // Rotate / shift by register.
+        || op11 == 0x058u32 || op11 == 0x059u32 || op11 == 0x05Au32
+        || op11 == 0x05Bu32 || op11 == 0x05Cu32 || op11 == 0x05Du32
+        || op11 == 0x05Eu32 || op11 == 0x05Fu32
+        || op11 == 0x1CCu32 || op11 == 0x1CDu32 || op11 == 0x1CFu32
+        || op11 == 0x1D8u32 || op11 == 0x1D9u32 || op11 == 0x1DBu32
+        || op11 == 0x1DCu32 || op11 == 0x1DDu32 || op11 == 0x1DFu32
+        // Generate controls for insertion.
+        || op11 == 0x1D4u32 || op11 == 0x1D5u32 || op11 == 0x1D6u32
+        || op11 == 0x1D7u32
+        // Logical.
+        || op11 == 0x241u32 || op11 == 0x249u32 || op11 == 0x2C1u32
+        || op11 == 0x2C9u32
+        // Compares (non-halting).
+        || op11 == 0x240u32 || op11 == 0x248u32 || op11 == 0x250u32
+        || op11 == 0x253u32 || op11 == 0x2C0u32 || op11 == 0x2C8u32
+        || op11 == 0x2D0u32 || op11 == 0x3C0u32 || op11 == 0x3C8u32
+        || op11 == 0x3D0u32
+        // Multiply.
+        || op11 == 0x3C4u32 || op11 == 0x3C5u32 || op11 == 0x3C6u32
+        || op11 == 0x3C7u32 || op11 == 0x3CCu32 || op11 == 0x3CEu32
+        // Single / double precision floating point.
+        || op11 == 0x2C2u32 || op11 == 0x2C3u32 || op11 == 0x2C4u32
+        || op11 == 0x2C5u32 || op11 == 0x2C6u32 || op11 == 0x2CAu32
+        || op11 == 0x2CBu32 || op11 == 0x2CCu32 || op11 == 0x2CDu32
+        || op11 == 0x2CEu32 || op11 == 0x3C2u32 || op11 == 0x3C3u32
+        || op11 == 0x3CAu32 || op11 == 0x3CBu32 || op11 == 0x3D4u32
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spu_insn_gpr128_rw_masks(
+    insn: u32,
+    mut out_rw4: [u64],
+) -> i32 {
+    if out_rw4.len() < 4u64 {
+        return -1i32
+    }
+
+    let op4 = (insn >> 28u32) & 0xFu32
+    let op7 = (insn >> 25u32) & 0x7Fu32
+    let op8 = (insn >> 24u32) & 0xFFu32
+    let op9 = (insn >> 23u32) & 0x1FFu32
+    let op10 = (insn >> 22u32) & 0x3FFu32
+    let op11 = (insn >> 21u32) & 0x7FFu32
+
+    let rt = insn & 0x7Fu32
+    let ra = (insn >> 7u32) & 0x7Fu32
+    let rb = (insn >> 14u32) & 0x7Fu32
+    let rt_hi = (insn >> 21u32) & 0x7Fu32 // RRR destination field
+
+    let reads: [u64; 2] = [0u64; 2]
+    let writes: [u64; 2] = [0u64; 2]
+
+    // 1. RRR: dest = rt_hi, sources = ra, rb, rt.
+    if op4 == 0x8u32 || op4 == 0xBu32 || op4 == 0xCu32
+        || op4 == 0xDu32 || op4 == 0xEu32 || op4 == 0xFu32 {
+        spu_dec_fast_mask_set(mut reads, ra)
+        spu_dec_fast_mask_set(mut reads, rb)
+        spu_dec_fast_mask_set(mut reads, rt)
+        spu_dec_fast_mask_set(mut writes, rt_hi)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+
+    // 2. RI18: ila writes RT; hbra/hbrr are pure hints.
+    if op7 == 0x21u32 {
+        spu_dec_fast_mask_set(mut writes, rt)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+    if op7 == 0x08u32 || op7 == 0x09u32 {
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+
+    // 3. RI16: immediates, loads/stores, and direct branches.
+    if op9 == 0x081u32 || op9 == 0x082u32 || op9 == 0x083u32
+        || op9 == 0x065u32 || op9 == 0x061u32 || op9 == 0x067u32
+        || op9 == 0x066u32 || op9 == 0x062u32 {
+        spu_dec_fast_mask_set(mut writes, rt)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+    if op9 == 0x0C1u32 { // iohl reads and updates RT
+        spu_dec_fast_mask_set(mut reads, rt)
+        spu_dec_fast_mask_set(mut writes, rt)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+    if op9 == 0x040u32 || op9 == 0x042u32 || op9 == 0x044u32
+        || op9 == 0x046u32 || op9 == 0x041u32 || op9 == 0x047u32 {
+        spu_dec_fast_mask_set(mut reads, rt)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+    if op9 == 0x060u32 || op9 == 0x064u32 {
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+
+    // 4. Channel instructions (must precede RI10: wrch shares op8 with shli).
+    if op11 == 0x00Du32 || op11 == 0x00Fu32 { // rdch / rchcnt
+        spu_dec_fast_mask_set(mut writes, rt)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+    if op11 == 0x10Du32 { // wrch
+        spu_dec_fast_mask_set(mut reads, rt)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+
+    // 5. RI10: d-form loads/stores, immediates, and immediate halts.
+    if op8 == 0x34u32 { // lqd
+        spu_dec_fast_mask_set(mut reads, ra)
+        spu_dec_fast_mask_set(mut writes, rt)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+    if op8 == 0x24u32 { // stqd
+        spu_dec_fast_mask_set(mut reads, ra)
+        spu_dec_fast_mask_set(mut reads, rt)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+    let is_ri10_rdwr = op8 == 0x1Cu32 || op8 == 0x0Cu32 || op8 == 0x1Du32
+        || op8 == 0x0Du32 || op8 == 0x14u32 || op8 == 0x04u32
+        || op8 == 0x05u32 || op8 == 0x15u32 || op8 == 0x16u32
+        || op8 == 0x44u32 || op8 == 0x06u32 || op8 == 0x45u32
+        || op8 == 0x46u32 || op8 == 0x7Cu32 || op8 == 0x7Du32
+        || op8 == 0x7Eu32 || op8 == 0x4Cu32 || op8 == 0x4Du32
+        || op8 == 0x4Eu32 || op8 == 0x5Cu32 || op8 == 0x5Du32
+        || op8 == 0x5Eu32 || op8 == 0x74u32 || op8 == 0x75u32
+    if is_ri10_rdwr {
+        spu_dec_fast_mask_set(mut reads, ra)
+        spu_dec_fast_mask_set(mut writes, rt)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+    if op8 == 0x7Fu32 || op8 == 0x4Fu32 || op8 == 0x5Fu32 { // heqi/hgti/hlgti
+        spu_dec_fast_mask_set(mut reads, ra)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+
+    // 6. RI8: float <-> integer conversions.
+    if op10 == 0x1D8u32 || op10 == 0x1D9u32
+        || op10 == 0x1DAu32 || op10 == 0x1DBu32 {
+        spu_dec_fast_mask_set(mut reads, ra)
+        spu_dec_fast_mask_set(mut writes, rt)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+
+    // 7. RR: control, branches, indexed load/store, unary, accumulator,
+    //    binary, and conditional-halt forms.
+    if spu_dec_fast_rr_is_none(op11) {
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+    if op11 == 0x1A8u32 { // bi
+        spu_dec_fast_mask_set(mut reads, ra)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+    if op11 == 0x1A9u32 || op11 == 0x1ABu32 { // bisl / bisled
+        spu_dec_fast_mask_set(mut reads, ra)
+        spu_dec_fast_mask_set(mut writes, rt)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+    if op11 == 0x128u32 || op11 == 0x129u32
+        || op11 == 0x12Au32 || op11 == 0x12Bu32 {
+        spu_dec_fast_mask_set(mut reads, rt)
+        spu_dec_fast_mask_set(mut reads, ra)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+    if op11 == 0x1C4u32 { // lqx
+        spu_dec_fast_mask_set(mut reads, ra)
+        spu_dec_fast_mask_set(mut reads, rb)
+        spu_dec_fast_mask_set(mut writes, rt)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+    if op11 == 0x144u32 { // stqx
+        spu_dec_fast_mask_set(mut reads, ra)
+        spu_dec_fast_mask_set(mut reads, rb)
+        spu_dec_fast_mask_set(mut reads, rt)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+    if op11 == 0x00Cu32 || op11 == 0x398u32 { // mfspr / fscrrd
+        spu_dec_fast_mask_set(mut writes, rt)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+    if spu_dec_fast_rr_is_unary(op11) {
+        spu_dec_fast_mask_set(mut reads, ra)
+        spu_dec_fast_mask_set(mut writes, rt)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+    if spu_dec_fast_rr_is_accum(op11) {
+        spu_dec_fast_mask_set(mut reads, ra)
+        spu_dec_fast_mask_set(mut reads, rb)
+        spu_dec_fast_mask_set(mut reads, rt)
+        spu_dec_fast_mask_set(mut writes, rt)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+    if spu_dec_fast_rr_is_binary(op11) {
+        spu_dec_fast_mask_set(mut reads, ra)
+        spu_dec_fast_mask_set(mut reads, rb)
+        spu_dec_fast_mask_set(mut writes, rt)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+    if spu_dec_fast_rr_is_cond_halt(op11) {
+        spu_dec_fast_mask_set(mut reads, ra)
+        spu_dec_fast_mask_set(mut reads, rb)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+
+    // 8. RI7: rotate/shift and generate-controls immediates.
+    let is_ri7 = op11 == 0x078u32 || op11 == 0x079u32 || op11 == 0x07Au32
+        || op11 == 0x07Bu32 || op11 == 0x07Cu32 || op11 == 0x07Du32
+        || op11 == 0x07Eu32 || op11 == 0x07Fu32
+        || op11 == 0x1F4u32 || op11 == 0x1F5u32 || op11 == 0x1F6u32
+        || op11 == 0x1F7u32 || op11 == 0x1F8u32 || op11 == 0x1F9u32
+        || op11 == 0x1FBu32 || op11 == 0x1FCu32 || op11 == 0x1FDu32
+        || op11 == 0x1FFu32
+    if is_ri7 {
+        spu_dec_fast_mask_set(mut reads, ra)
+        spu_dec_fast_mask_set(mut writes, rt)
+        return spu_dec_fast_commit_masks(mut out_rw4, reads, writes)
+    }
+
+    // Unrecognized encoding: conservative full read/write masks.
+    let all = 0xFFFFFFFFFFFFFFFFu64
+    out_rw4[0] = all
+    out_rw4[1] = all
+    out_rw4[2] = all
+    out_rw4[3] = all
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 4. Pure MFC parameter wrch classifier
+//
+// Returns 1 when `insn` is `wrch` (op11 = 0x10D) whose 7-bit channel field
+// (bits 13..7) targets a pure MFC parameter channel:
+//   MFC_LSA(16), MFC_EAH(17), MFC_EAL(18), MFC_Size(19), MFC_TagID(20),
+//   MFC_WrTagMask(22)
+// and 0 for every other instruction/channel (including MFC_Cmd=21,
+// MFC_WrTagUpdate=23, mailbox/event channels, rdch, rchcnt, etc.).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spu_is_pure_mfc_param_wrch(insn: u32) -> i32 {
+    let op11 = (insn >> 21u32) & 0x7FFu32
+    if op11 != 0x10Du32 {
+        return 0i32
+    }
+    let channel = (insn >> 7u32) & 0x7Fu32
+    let pure = (channel >= SPU_MFC_CH_LSA && channel <= SPU_MFC_CH_TAG_ID)
+        || channel == SPU_MFC_CH_WR_TAG_MASK
+    if pure { 1i32 } else { 0i32 }
+}

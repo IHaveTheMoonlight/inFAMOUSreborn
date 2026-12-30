@@ -1,0 +1,320 @@
+// Kernel: RSX texture unswizzle walks Morton order with incremental X/Y masks.
+// Reference: blood/ps3_rsx_core/texture.blood#rsx_swizzle_offset
+// Test: blood/ps3_rsx_backend/texture_swizzle_fast_tests.blood#texture_swizzle u32 unswizzle matches reference Morton bit interleaver
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Fast portable RSX texture unswizzle & format-conversion kernels
+//
+// All kernels use portable Blood operations (`std.simd`, `std.bytes`) with no
+// architecture- or vendor-specific code and perform zero heap allocation.
+//
+// RSX Morton convention (see ps3_rsx_core.rsx_swizzle_offset):
+//   - Low min(log2(width), log2(height)) bits of x and y interleave, with x
+//     at even bit positions and y at odd bit positions.
+//   - Extra high bits of the larger dimension are placed contiguously after
+//     the interleaved low part.
+//
+// For a power-of-two surface, incrementing x in the interleaved low field is
+// just `mx = (mx + 1 + y_mask) & x_mask`, where x_mask selects the even bit
+// positions and y_mask selects the odd bit positions.  This avoids any
+// per-pixel bit-interleaving loop.
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn rsx_unswizzle_validate(
+    src: [u8],
+    dst: [u8],
+    width: u32,
+    height: u32,
+    dst_pitch: u32,
+    bpp: u32,
+) -> u64 {
+    if width == 0u32 || height == 0u32 {
+        return 0u64
+    }
+    if (width & (width - 1u32)) != 0u32 || (height & (height - 1u32)) != 0u32 {
+        return 0u64
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let texels = w * h
+    // The success value is an i32 texel count; also keeps byte products safe.
+    if texels > 0x7FFFFFFFu64 {
+        return 0u64
+    }
+    let row_bytes = w * bpp.to_u64()
+    if row_bytes > 0xFFFFFFFFu64 || dst_pitch.to_u64() < row_bytes {
+        return 0u64
+    }
+    let src_need = texels * bpp.to_u64()
+    let dst_need = (h - 1u64) * dst_pitch.to_u64() + row_bytes
+    if src.len() < src_need || dst.len() < dst_need {
+        return 0u64
+    }
+    texels
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rsx_morton_low_masks(m: u32) -> (u32, u32) {
+    if m >= 16u32 {
+        return (0x55555555u32, 0xAAAAAAAAu32)
+    }
+    let x_mask = 0x55555555u32 & ((1u32 << (m << 1u32)) - 1u32)
+    (x_mask, x_mask << 1u32)
+}
+
+// ----------------------------------------------------------------------------
+// 2D Morton unswizzle for 32-bit RGBA / ARGB / R32F textures (4 bytes/texel).
+// Returns width * height on success, or -1 on invalid dimensions / OOB.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_unswizzle_2d_u32(
+    src: [u8],
+    mut dst: [u8],
+    width: u32,
+    height: u32,
+    dst_pitch: u32,
+) -> i32 {
+    let texels = rsx_unswizzle_validate(src, dst, width, height, dst_pitch, 4u32)
+    if texels == 0u64 {
+        return -1i32
+    }
+
+    let l2w = std.u32.trailing_zeros(width)
+    let l2h = std.u32.trailing_zeros(height)
+    let m = if l2w < l2h { l2w } else { l2h }
+    let (x_mask, y_mask) = rsx_morton_low_masks(m)
+    let high_shift = m << 1u32
+    let pitch = dst_pitch.to_u64()
+
+    let my: u32 = 0u32
+    let y: u32 = 0u32
+    while y < height {
+        let row_base = my | ((y >> m) << high_shift)
+        let drow = y.to_u64() * pitch
+        let mx: u32 = 0u32
+        let x: u32 = 0u32
+        while x < width {
+            let x_high = (x >> m) << high_shift
+            let s_off = (row_base | mx | x_high).to_u64() << 2u64
+            let d_off = drow + (x.to_u64() << 2u64)
+            let pixel = std.bytes.load_u32_le(src, s_off)
+            std.bytes.store_u32_le_slice(mut dst, d_off, pixel)
+            mx = (mx + 1u32 + y_mask) & x_mask
+            x += 1u32
+        }
+        my = (my + 1u32 + x_mask) & y_mask
+        y += 1u32
+    }
+    texels.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2D Morton unswizzle for 16-bit textures (R5G6B5 / A1R5G5B5 / D16, 2 B/texel).
+// Returns width * height on success, or -1 on invalid dimensions / OOB.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_unswizzle_2d_u16(
+    src: [u8],
+    mut dst: [u8],
+    width: u32,
+    height: u32,
+    dst_pitch: u32,
+) -> i32 {
+    let texels = rsx_unswizzle_validate(src, dst, width, height, dst_pitch, 2u32)
+    if texels == 0u64 {
+        return -1i32
+    }
+
+    let l2w = std.u32.trailing_zeros(width)
+    let l2h = std.u32.trailing_zeros(height)
+    let m = if l2w < l2h { l2w } else { l2h }
+    let (x_mask, y_mask) = rsx_morton_low_masks(m)
+    let high_shift = m << 1u32
+    let pitch = dst_pitch.to_u64()
+
+    let my: u32 = 0u32
+    let y: u32 = 0u32
+    while y < height {
+        let row_base = my | ((y >> m) << high_shift)
+        let drow = y.to_u64() * pitch
+        let mx: u32 = 0u32
+        let x: u32 = 0u32
+        while x < width {
+            let x_high = (x >> m) << high_shift
+            let s_off = (row_base | mx | x_high).to_u64() << 1u64
+            let d_off = drow + (x.to_u64() << 1u64)
+            let texel = std.bytes.load_u16_le(src, s_off)
+            std.bytes.store_u16_le_slice(mut dst, d_off, texel)
+            mx = (mx + 1u32 + y_mask) & x_mask
+            x += 1u32
+        }
+        my = (my + 1u32 + x_mask) & y_mask
+        y += 1u32
+    }
+    texels.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2D Morton unswizzle for 8-bit luminance / alpha textures (1 byte/texel).
+// Returns width * height on success, or -1 on invalid dimensions / OOB.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_unswizzle_2d_u8(
+    src: [u8],
+    mut dst: [u8],
+    width: u32,
+    height: u32,
+    dst_pitch: u32,
+) -> i32 {
+    let texels = rsx_unswizzle_validate(src, dst, width, height, dst_pitch, 1u32)
+    if texels == 0u64 {
+        return -1i32
+    }
+
+    let l2w = std.u32.trailing_zeros(width)
+    let l2h = std.u32.trailing_zeros(height)
+    let m = if l2w < l2h { l2w } else { l2h }
+    let (x_mask, y_mask) = rsx_morton_low_masks(m)
+    let high_shift = m << 1u32
+    let pitch = dst_pitch.to_u64()
+
+    let my: u32 = 0u32
+    let y: u32 = 0u32
+    while y < height {
+        let row_base = my | ((y >> m) << high_shift)
+        let drow = y.to_u64() * pitch
+        let mx: u32 = 0u32
+        let x: u32 = 0u32
+        while x < width {
+            let x_high = (x >> m) << high_shift
+            let s_off = (row_base | mx | x_high).to_u64()
+            let d_off = drow + x.to_u64()
+            dst[d_off] = src[s_off]
+            mx = (mx + 1u32 + y_mask) & x_mask
+            x += 1u32
+        }
+        my = (my + 1u32 + x_mask) & y_mask
+        y += 1u32
+    }
+    texels.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Big-endian PS3 A8R8G8B8 ([A,R,G,B] bytes) -> host R8G8B8A8 ([R,G,B,A] bytes).
+//
+// Four pixels are converted per iteration with portable `u32x4` lanes: a
+// little-endian load yields 0xBGRA per lane, and rotating right by 8 bits
+// yields 0xARGB, whose little-endian bytes are R,G,B,A.  Remaining pixels use
+// the scalar tail.  Returns pixel_count, or -1 on OOB.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_argb8_be_to_rgba8(
+    src: [u8],
+    mut dst: [u8],
+    pixel_count: u32,
+) -> i32 {
+    if pixel_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let count = pixel_count.to_u64()
+    let bytes = count * 4u64
+    if bytes > src.len() || bytes > dst.len() {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i + 4u64 <= count {
+        let off = i * 4u64
+        let v = std.simd.u32x4.load(src, off)
+        let swizzled = std.simd.u32x4.rotate_right(v, 8u32)
+        std.simd.u32x4.store(swizzled, mut dst, off)
+        i += 4u64
+    }
+    while i < count {
+        let off = i * 4u64
+        dst[off] = src[off + 1u64]
+        dst[off + 1u64] = src[off + 2u64]
+        dst[off + 2u64] = src[off + 3u64]
+        dst[off + 3u64] = src[off]
+        i += 1u64
+    }
+    pixel_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// DXT block-row pitch copy for DXT1 (8-byte blocks) and DXT3/DXT5 (16-byte
+// blocks).  Each row is copied in 16-byte `u8x16` chunks, with one trailing
+// 8-byte scalar block when a DXT1 row has an odd block count.
+//
+// Returns blocks_x * blocks_y on success, 0 for an empty block grid, or -1 on
+// invalid block size / pitch / OOB.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_dxt_pitch_copy(
+    src: [u8],
+    mut dst: [u8],
+    blocks_x: u32,
+    blocks_y: u32,
+    block_bytes: u32,
+    src_pitch: u32,
+    dst_pitch: u32,
+) -> i32 {
+    if block_bytes != 8u32 && block_bytes != 16u32 {
+        return -1i32
+    }
+    let bx = blocks_x.to_u64()
+    let by = blocks_y.to_u64()
+    let row_bytes = bx * block_bytes.to_u64()
+    if row_bytes > 0xFFFFFFFFu64 {
+        return -1i32
+    }
+    if src_pitch.to_u64() < row_bytes || dst_pitch.to_u64() < row_bytes {
+        return -1i32
+    }
+    let total_blocks = bx * by
+    if total_blocks > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if bx == 0u64 || by == 0u64 {
+        return 0i32
+    }
+    let src_need = (by - 1u64) * src_pitch.to_u64() + row_bytes
+    let dst_need = (by - 1u64) * dst_pitch.to_u64() + row_bytes
+    if src.len() < src_need || dst.len() < dst_need {
+        return -1i32
+    }
+
+    let sp = src_pitch.to_u64()
+    let dp = dst_pitch.to_u64()
+    let y: u64 = 0u64
+    while y < by {
+        let srow = y * sp
+        let drow = y * dp
+        let off: u64 = 0u64
+        while off + 16u64 <= row_bytes {
+            let block = std.simd.u8x16.load(src, srow + off)
+            std.simd.u8x16.store(block, mut dst, drow + off)
+            off += 16u64
+        }
+        if off + 8u64 <= row_bytes {
+            let tail = std.bytes.load_u64_le(src, srow + off)
+            std.bytes.store_u64_le_slice(mut dst, drow + off, tail)
+        }
+        y += 1u64
+    }
+    total_blocks.to_i32()
+}

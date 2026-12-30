@@ -1,0 +1,550 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case & Zero-Alloc Budget Tests for texture_swizzle_fast.blood
+// ============================================================================
+
+@overflow(wrap)
+priv fn tswz_ref_log2(v: u32) -> u32 {
+    let l: u32 = 0u32
+    let p: u32 = 1u32
+    while p < v {
+        p = p << 1u32
+        l += 1u32
+    }
+    l
+}
+
+// Reference per-pixel bit interleaver matching ps3_rsx_core.rsx_swizzle_offset.
+@overflow(wrap)
+priv fn tswz_ref_morton_offset(x: u32, y: u32, log2w: u32, log2h: u32) -> u32 {
+    let xx = x
+    let yy = y
+    let lw = log2w
+    let lh = log2h
+    let off: u32 = 0u32
+    let shift: u32 = 0u32
+    while lw > 0u32 && lh > 0u32 {
+        off = off | ((xx & 1u32) << shift)
+        xx = xx >> 1u32
+        shift += 1u32
+        off = off | ((yy & 1u32) << shift)
+        yy = yy >> 1u32
+        shift += 1u32
+        lw -= 1u32
+        lh -= 1u32
+    }
+    off | ((xx | yy) << shift)
+}
+
+// Builds a Morton-swizzled buffer from a linear (unpitched) buffer.
+@overflow(wrap)
+priv fn tswz_swizzle_ref(
+    mut swz: [u8],
+    linear: [u8],
+    width: u32,
+    height: u32,
+    bpp: u32,
+) {
+    let lw = tswz_ref_log2(width)
+    let lh = tswz_ref_log2(height)
+    let bpu = bpp.to_u64()
+    let wu = width.to_u64()
+    let y: u32 = 0u32
+    while y < height {
+        let x: u32 = 0u32
+        while x < width {
+            let s = (y.to_u64() * wu + x.to_u64()) * bpu
+            let d = tswz_ref_morton_offset(x, y, lw, lh).to_u64() * bpu
+            let b: u64 = 0u64
+            while b < bpu {
+                swz[d + b] = linear[s + b]
+                b += 1u64
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+}
+
+// Checks linear rows against `dst` while requiring pitch padding to stay 0xA5.
+@overflow(wrap)
+priv fn tswz_check_pitched(
+    dst: [u8],
+    linear: [u8],
+    width: u32,
+    height: u32,
+    bpp: u32,
+    pitch: u32,
+) -> bool {
+    let row_bytes = width.to_u64() * bpp.to_u64()
+    let p = pitch.to_u64()
+    let y: u32 = 0u32
+    while y < height {
+        let drow = y.to_u64() * p
+        let lrow = y.to_u64() * row_bytes
+        let i: u64 = 0u64
+        while i < row_bytes {
+            if dst[drow + i] != linear[lrow + i] {
+                return false
+            }
+            i += 1u64
+        }
+        let pad = drow + row_bytes
+        let pad_end = drow + p
+        let j = pad
+        while j < pad_end {
+            if dst[j] != 0xA5u8 {
+                return false
+            }
+            j += 1u64
+        }
+        y += 1u32
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn tswz_all_equal(buf: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// 2D Morton unswizzle parity against the reference bit interleaver
+// ----------------------------------------------------------------------------
+
+test "texture_swizzle u32 unswizzle matches reference Morton bit interleaver" {
+    // 1x1, 2x2, 4x4, 8x4, 4x8, 16x16, 32x8, 8x32.
+    let widths: [u32; 10] = [1u32, 2u32, 4u32, 8u32, 4u32, 16u32, 32u32, 8u32, 1u32, 8u32]
+    let heights: [u32; 10] = [1u32, 2u32, 4u32, 4u32, 8u32, 16u32, 8u32, 32u32, 8u32, 1u32]
+    let s: u64 = 0u64
+    while s < 10u64 {
+        let w = widths[s]
+        let h = heights[s]
+        let linear: [u8; 2048] = [0u8; 2048]
+        let src: [u8; 2048] = [0u8; 2048]
+        let dst: [u8; 2048] = [0xA5u8; 2048]
+        let n = w.to_u64() * h.to_u64() * 4u64
+        let i: u64 = 0u64
+        while i < n {
+            linear[i] = ((i * 37u64 + 13u64 + s * 17u64) & 0xFFu64).to_u8()
+            i += 1u64
+        }
+        tswz_swizzle_ref(mut src, linear, w, h, 4u32)
+        let pitch = w * 4u32 + 8u32
+        let rc = native_rsx_unswizzle_2d_u32(src, mut dst, w, h, pitch)
+        assert rc == (w * h).to_i32()
+        assert tswz_check_pitched(dst, linear, w, h, 4u32, pitch)
+        s += 1u64
+    }
+
+    // Explicit RSX Morton convention check on a 4x4 surface.
+    let linear: [u8; 64] = [0u8; 64]
+    let src: [u8; 64] = [0u8; 64]
+    let dst: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 64u64 {
+        linear[i] = (i + 1u64).to_u8()
+        i += 1u64
+    }
+    tswz_swizzle_ref(mut src, linear, 4u32, 4u32, 4u32)
+    assert native_rsx_unswizzle_2d_u32(src, mut dst, 4u32, 4u32, 16u32) == 16i32
+    assert dst[0] == linear[0]
+    assert dst[63] == linear[63]
+}
+
+test "texture_swizzle u16 unswizzle matches reference Morton bit interleaver" {
+    let widths: [u32; 10] = [1u32, 2u32, 4u32, 8u32, 4u32, 16u32, 32u32, 8u32, 1u32, 8u32]
+    let heights: [u32; 10] = [1u32, 2u32, 4u32, 4u32, 8u32, 16u32, 8u32, 32u32, 8u32, 1u32]
+    let s: u64 = 0u64
+    while s < 10u64 {
+        let w = widths[s]
+        let h = heights[s]
+        let linear: [u8; 2048] = [0u8; 2048]
+        let src: [u8; 2048] = [0u8; 2048]
+        let dst: [u8; 2048] = [0xA5u8; 2048]
+        let n = w.to_u64() * h.to_u64() * 2u64
+        let i: u64 = 0u64
+        while i < n {
+            linear[i] = ((i * 53u64 + 7u64 + s * 23u64) & 0xFFu64).to_u8()
+            i += 1u64
+        }
+        tswz_swizzle_ref(mut src, linear, w, h, 2u32)
+        let pitch = w * 2u32 + 8u32
+        let rc = native_rsx_unswizzle_2d_u16(src, mut dst, w, h, pitch)
+        assert rc == (w * h).to_i32()
+        assert tswz_check_pitched(dst, linear, w, h, 2u32, pitch)
+        s += 1u64
+    }
+}
+
+test "texture_swizzle u8 unswizzle matches reference Morton bit interleaver" {
+    let widths: [u32; 10] = [1u32, 2u32, 4u32, 8u32, 4u32, 16u32, 32u32, 8u32, 1u32, 8u32]
+    let heights: [u32; 10] = [1u32, 2u32, 4u32, 4u32, 8u32, 16u32, 8u32, 32u32, 8u32, 1u32]
+    let s: u64 = 0u64
+    while s < 10u64 {
+        let w = widths[s]
+        let h = heights[s]
+        let linear: [u8; 2048] = [0u8; 2048]
+        let src: [u8; 2048] = [0u8; 2048]
+        let dst: [u8; 2048] = [0xA5u8; 2048]
+        let n = w.to_u64() * h.to_u64()
+        let i: u64 = 0u64
+        while i < n {
+            linear[i] = ((i * 71u64 + 3u64 + s * 11u64) & 0xFFu64).to_u8()
+            i += 1u64
+        }
+        tswz_swizzle_ref(mut src, linear, w, h, 1u32)
+        let pitch = w + 8u32
+        let rc = native_rsx_unswizzle_2d_u8(src, mut dst, w, h, pitch)
+        assert rc == (w * h).to_i32()
+        assert tswz_check_pitched(dst, linear, w, h, 1u32, pitch)
+        s += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// ARGB8 big-endian -> RGBA8 conversion
+// ----------------------------------------------------------------------------
+
+test "texture_swizzle argb8_be_to_rgba8 SIMD and tail pixels" {
+    let src: [u8; 128] = [0u8; 128]
+    let p: u32 = 0u32
+    while p < 32u32 {
+        let off = p.to_u64() * 4u64
+        src[off] = (0x10u32 + p).to_u8()
+        src[off + 1u64] = (0x40u32 + p * 3u32).to_u8()
+        src[off + 2u64] = (0x80u32 + p * 5u32).to_u8()
+        src[off + 3u64] = (0xC0u32 + p * 7u32).to_u8()
+        p += 1u32
+    }
+
+    let counts: [u32; 9] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 8u32, 11u32]
+    let c: u64 = 0u64
+    while c < 9u64 {
+        let count = counts[c]
+        let dst: [u8; 160] = [0x5Au8; 160]
+        let rc = native_rsx_argb8_be_to_rgba8(src, mut dst, count)
+        assert rc == count.to_i32()
+        let k: u32 = 0u32
+        while k < count {
+            let off = k.to_u64() * 4u64
+            assert dst[off] == src[off + 1u64]
+            assert dst[off + 1u64] == src[off + 2u64]
+            assert dst[off + 2u64] == src[off + 3u64]
+            assert dst[off + 3u64] == src[off]
+            k += 1u32
+        }
+        let guard = count.to_u64() * 4u64
+        while guard < 160u64 {
+            assert dst[guard] == 0x5Au8
+            guard += 1u64
+        }
+        c += 1u64
+    }
+
+    // Known single-pixel [A,R,G,B] -> [R,G,B,A].
+    let known: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+    let out: [u8; 4] = [0u8; 4]
+    assert native_rsx_argb8_be_to_rgba8(known, mut out, 1u32) == 1i32
+    assert out[0] == 0x22u8 && out[1] == 0x33u8 && out[2] == 0x44u8 && out[3] == 0x11u8
+}
+
+// ----------------------------------------------------------------------------
+// DXT block-row pitch copy
+// ----------------------------------------------------------------------------
+
+test "texture_swizzle dxt pitch copy DXT1 and DXT5 rows" {
+    // DXT1: 3x2 blocks (24-byte rows = 16-byte SIMD + trailing 8-byte block).
+    let src1: [u8; 512] = [0u8; 512]
+    let dst1: [u8; 512] = [0xEEu8; 512]
+    let i: u64 = 0u64
+    while i < 512u64 {
+        src1[i] = ((i * 29u64 + 7u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    let rc1 = native_rsx_dxt_pitch_copy(src1, mut dst1, 3u32, 2u32, 8u32, 32u32, 40u32)
+    assert rc1 == 6i32
+    let y: u32 = 0u32
+    while y < 2u32 {
+        let srow = y.to_u64() * 32u64
+        let drow = y.to_u64() * 40u64
+        let k: u64 = 0u64
+        while k < 24u64 {
+            assert dst1[drow + k] == src1[srow + k]
+            k += 1u64
+        }
+        let pad = drow + 24u64
+        while pad < drow + 40u64 {
+            assert dst1[pad] == 0xEEu8
+            pad += 1u64
+        }
+        y += 1u32
+    }
+    let beyond = 80u64
+    while beyond < 512u64 {
+        assert dst1[beyond] == 0xEEu8
+        beyond += 1u64
+    }
+
+    // DXT5: 4x3 blocks (64-byte rows), wider source pitch into packed dst.
+    let src5: [u8; 512] = [0u8; 512]
+    let dst5: [u8; 512] = [0x7Bu8; 512]
+    let j: u64 = 0u64
+    while j < 512u64 {
+        src5[j] = ((j * 41u64 + 19u64) & 0xFFu64).to_u8()
+        j += 1u64
+    }
+    let rc5 = native_rsx_dxt_pitch_copy(src5, mut dst5, 4u32, 3u32, 16u32, 80u32, 64u32)
+    assert rc5 == 12i32
+    let y5: u32 = 0u32
+    while y5 < 3u32 {
+        let srow = y5.to_u64() * 80u64
+        let drow = y5.to_u64() * 64u64
+        let k: u64 = 0u64
+        while k < 64u64 {
+            assert dst5[drow + k] == src5[srow + k]
+            k += 1u64
+        }
+        y5 += 1u32
+    }
+    let beyond5 = 192u64
+    while beyond5 < 512u64 {
+        assert dst5[beyond5] == 0x7Bu8
+        beyond5 += 1u64
+    }
+
+    // DXT1 with an even block count exercises the SIMD-only row path.
+    let src_even: [u8; 64] = [0u8; 64]
+    let dst_even: [u8; 64] = [0x33u8; 64]
+    let e: u64 = 0u64
+    while e < 64u64 {
+        src_even[e] = ((e * 13u64 + 5u64) & 0xFFu64).to_u8()
+        e += 1u64
+    }
+    assert native_rsx_dxt_pitch_copy(src_even, mut dst_even, 4u32, 1u32, 8u32, 32u32, 32u32) == 4i32
+    let m: u64 = 0u64
+    while m < 32u64 {
+        assert dst_even[m] == src_even[m]
+        m += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Bounds and invalid-argument rejection (nothing is written on failure)
+// ----------------------------------------------------------------------------
+
+test "texture_swizzle kernels reject invalid dimensions, pitches and OOB" {
+    let src: [u8; 256] = [0u8; 256]
+    let dst: [u8; 256] = [0xC3u8; 256]
+
+    // u32: zero / non-power-of-two dimensions and undersized pitch.
+    assert native_rsx_unswizzle_2d_u32(src, mut dst, 0u32, 4u32, 16u32) == -1i32
+    assert native_rsx_unswizzle_2d_u32(src, mut dst, 4u32, 0u32, 16u32) == -1i32
+    assert native_rsx_unswizzle_2d_u32(src, mut dst, 3u32, 4u32, 12u32) == -1i32
+    assert native_rsx_unswizzle_2d_u32(src, mut dst, 4u32, 3u32, 16u32) == -1i32
+    assert native_rsx_unswizzle_2d_u32(src, mut dst, 4u32, 4u32, 15u32) == -1i32
+    assert tswz_all_equal(dst, 0xC3u8)
+
+    // u32: exact source and destination bounds (pitch 20, 4 rows -> 76 bytes).
+    let src63: [u8; 63] = [0u8; 63]
+    let dst76: [u8; 76] = [0xC3u8; 76]
+    assert native_rsx_unswizzle_2d_u32(src63, mut dst76, 4u32, 4u32, 20u32) == -1i32
+    let src64: [u8; 64] = [0u8; 64]
+    let dst75: [u8; 75] = [0xC3u8; 75]
+    assert native_rsx_unswizzle_2d_u32(src64, mut dst75, 4u32, 4u32, 20u32) == -1i32
+    assert tswz_all_equal(dst75, 0xC3u8)
+    assert native_rsx_unswizzle_2d_u32(src64, mut dst76, 4u32, 4u32, 20u32) == 16i32
+
+    // u16: invalid dimensions, OOB source, short pitch, and exact success.
+    let src15: [u8; 15] = [0u8; 15]
+    let src32: [u8; 32] = [0u8; 32]
+    let dst32: [u8; 32] = [0x3Cu8; 32]
+    assert native_rsx_unswizzle_2d_u16(src32, mut dst32, 3u32, 4u32, 8u32) == -1i32
+    assert native_rsx_unswizzle_2d_u16(src32, mut dst32, 4u32, 4u32, 7u32) == -1i32
+    assert native_rsx_unswizzle_2d_u16(src15, mut dst32, 4u32, 4u32, 8u32) == -1i32
+    assert tswz_all_equal(dst32, 0x3Cu8)
+    assert native_rsx_unswizzle_2d_u16(src32, mut dst32, 4u32, 4u32, 8u32) == 16i32
+
+    // u8: invalid dimensions, OOB source, short pitch, and exact success.
+    let src15u8: [u8; 15] = [0u8; 15]
+    let src16: [u8; 16] = [0u8; 16]
+    let dst16: [u8; 16] = [0x96u8; 16]
+    assert native_rsx_unswizzle_2d_u8(src16, mut dst16, 4u32, 5u32, 4u32) == -1i32
+    assert native_rsx_unswizzle_2d_u8(src16, mut dst16, 4u32, 4u32, 3u32) == -1i32
+    assert native_rsx_unswizzle_2d_u8(src15u8, mut dst16, 4u32, 4u32, 4u32) == -1i32
+    assert tswz_all_equal(dst16, 0x96u8)
+    assert native_rsx_unswizzle_2d_u8(src16, mut dst16, 4u32, 4u32, 4u32) == 16i32
+
+    // ARGB8 -> RGBA8: source or destination too small, and no partial writes.
+    let argb_src: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let argb_dst: [u8; 16] = [0x77u8; 16]
+    assert native_rsx_argb8_be_to_rgba8(argb_src, mut argb_dst, 3u32) == -1i32
+    assert tswz_all_equal(argb_dst, 0x77u8)
+    let argb_src16: [u8; 16] = [0u8; 16]
+    let argb_dst12: [u8; 12] = [0x77u8; 12]
+    assert native_rsx_argb8_be_to_rgba8(argb_src16, mut argb_dst12, 4u32) == -1i32
+    assert tswz_all_equal(argb_dst12, 0x77u8)
+
+    // DXT copy: invalid block size, pitches, OOB, and empty grids.
+    let dxt_src: [u8; 64] = [0u8; 64]
+    let dxt_dst: [u8; 64] = [0x21u8; 64]
+    assert native_rsx_dxt_pitch_copy(dxt_src, mut dxt_dst, 2u32, 2u32, 4u32, 16u32, 16u32) == -1i32
+    assert native_rsx_dxt_pitch_copy(dxt_src, mut dxt_dst, 2u32, 2u32, 12u32, 24u32, 24u32) == -1i32
+    assert native_rsx_dxt_pitch_copy(dxt_src, mut dxt_dst, 2u32, 2u32, 32u32, 64u32, 64u32) == -1i32
+    assert native_rsx_dxt_pitch_copy(dxt_src, mut dxt_dst, 2u32, 2u32, 8u32, 15u32, 16u32) == -1i32
+    assert native_rsx_dxt_pitch_copy(dxt_src, mut dxt_dst, 2u32, 2u32, 8u32, 16u32, 15u32) == -1i32
+    assert tswz_all_equal(dxt_dst, 0x21u8)
+
+    let dxt_src31: [u8; 31] = [0u8; 31]
+    let dxt_dst32: [u8; 32] = [0x21u8; 32]
+    assert native_rsx_dxt_pitch_copy(dxt_src31, mut dxt_dst32, 2u32, 2u32, 8u32, 16u32, 16u32) == -1i32
+    let dxt_src32: [u8; 32] = [0u8; 32]
+    let dxt_dst31: [u8; 31] = [0x21u8; 31]
+    assert native_rsx_dxt_pitch_copy(dxt_src32, mut dxt_dst31, 2u32, 2u32, 8u32, 16u32, 16u32) == -1i32
+    assert tswz_all_equal(dxt_dst31, 0x21u8)
+    assert native_rsx_dxt_pitch_copy(dxt_src32, mut dxt_dst32, 2u32, 2u32, 8u32, 16u32, 16u32) == 4i32
+
+    // Empty block grids are a successful zero-block copy.
+    assert native_rsx_dxt_pitch_copy(dxt_src, mut dxt_dst, 0u32, 2u32, 8u32, 0u32, 0u32) == 0i32
+    assert native_rsx_dxt_pitch_copy(dxt_src, mut dxt_dst, 2u32, 0u32, 16u32, 32u32, 32u32) == 0i32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn tswz_zero_alloc_u32(
+    src: [u8],
+    mut dst: [u8],
+    width: u32,
+    height: u32,
+    pitch: u32,
+) -> i32 {
+    native_rsx_unswizzle_2d_u32(src, mut dst, width, height, pitch)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tswz_zero_alloc_u16(
+    src: [u8],
+    mut dst: [u8],
+    width: u32,
+    height: u32,
+    pitch: u32,
+) -> i32 {
+    native_rsx_unswizzle_2d_u16(src, mut dst, width, height, pitch)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tswz_zero_alloc_u8(
+    src: [u8],
+    mut dst: [u8],
+    width: u32,
+    height: u32,
+    pitch: u32,
+) -> i32 {
+    native_rsx_unswizzle_2d_u8(src, mut dst, width, height, pitch)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tswz_zero_alloc_argb(src: [u8], mut dst: [u8], count: u32) -> i32 {
+    native_rsx_argb8_be_to_rgba8(src, mut dst, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tswz_zero_alloc_dxt(
+    src: [u8],
+    mut dst: [u8],
+    blocks_x: u32,
+    blocks_y: u32,
+    block_bytes: u32,
+    src_pitch: u32,
+    dst_pitch: u32,
+) -> i32 {
+    native_rsx_dxt_pitch_copy(
+        src,
+        mut dst,
+        blocks_x,
+        blocks_y,
+        block_bytes,
+        src_pitch,
+        dst_pitch,
+    )
+}
+
+test "texture_swizzle kernels run under @budget(max_heap_allocs: 0)" {
+    // u32 unswizzle
+    let linear32: [u8; 128] = [0u8; 128]
+    let src32: [u8; 128] = [0u8; 128]
+    let dst32: [u8; 160] = [0xA5u8; 160]
+    let i: u64 = 0u64
+    while i < 128u64 {
+        linear32[i] = ((i * 31u64 + 9u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    tswz_swizzle_ref(mut src32, linear32, 8u32, 4u32, 4u32)
+    assert tswz_zero_alloc_u32(src32, mut dst32, 8u32, 4u32, 36u32) == 32i32
+    assert tswz_check_pitched(dst32, linear32, 8u32, 4u32, 4u32, 36u32)
+
+    // u16 unswizzle
+    let linear16: [u8; 64] = [0u8; 64]
+    let src16: [u8; 64] = [0u8; 64]
+    let dst16: [u8; 128] = [0xA5u8; 128]
+    let j: u64 = 0u64
+    while j < 64u64 {
+        linear16[j] = ((j * 17u64 + 5u64) & 0xFFu64).to_u8()
+        j += 1u64
+    }
+    tswz_swizzle_ref(mut src16, linear16, 8u32, 4u32, 2u32)
+    assert tswz_zero_alloc_u16(src16, mut dst16, 8u32, 4u32, 20u32) == 32i32
+    assert tswz_check_pitched(dst16, linear16, 8u32, 4u32, 2u32, 20u32)
+
+    // u8 unswizzle
+    let linear8: [u8; 32] = [0u8; 32]
+    let src8: [u8; 32] = [0u8; 32]
+    let dst8: [u8; 128] = [0xA5u8; 128]
+    let k: u64 = 0u64
+    while k < 32u64 {
+        linear8[k] = ((k * 23u64 + 1u64) & 0xFFu64).to_u8()
+        k += 1u64
+    }
+    tswz_swizzle_ref(mut src8, linear8, 8u32, 4u32, 1u32)
+    assert tswz_zero_alloc_u8(src8, mut dst8, 8u32, 4u32, 12u32) == 32i32
+    assert tswz_check_pitched(dst8, linear8, 8u32, 4u32, 1u32, 12u32)
+
+    // ARGB8 -> RGBA8 (4 SIMD pixels + 1 tail pixel)
+    let argb: [u8; 20] = [
+        0x11u8, 0x22u8, 0x33u8, 0x44u8,
+        0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xAAu8, 0xBBu8, 0xCCu8,
+        0xDDu8, 0xEEu8, 0xFFu8, 0x10u8,
+        0x21u8, 0x32u8, 0x43u8, 0x54u8,
+    ]
+    let rgba: [u8; 24] = [0x5Au8; 24]
+    assert tswz_zero_alloc_argb(argb, mut rgba, 5u32) == 5i32
+    assert rgba[0] == 0x22u8 && rgba[1] == 0x33u8 && rgba[2] == 0x44u8 && rgba[3] == 0x11u8
+    assert rgba[16] == 0x32u8 && rgba[17] == 0x43u8 && rgba[18] == 0x54u8 && rgba[19] == 0x21u8
+    assert rgba[20] == 0x5Au8
+
+    // DXT1 pitch copy (3x2 blocks = one 16-byte SIMD chunk + one 8-byte tail)
+    let dxt_src: [u8; 128] = [0u8; 128]
+    let dxt_dst: [u8; 128] = [0xE7u8; 128]
+    let d: u64 = 0u64
+    while d < 128u64 {
+        dxt_src[d] = ((d * 11u64 + 3u64) & 0xFFu64).to_u8()
+        d += 1u64
+    }
+    assert tswz_zero_alloc_dxt(dxt_src, mut dxt_dst, 3u32, 2u32, 8u32, 32u32, 40u32) == 6i32
+    assert dxt_dst[0] == dxt_src[0]
+    assert dxt_dst[23] == dxt_src[23]
+    assert dxt_dst[40] == dxt_src[32]
+    assert dxt_dst[63] == dxt_src[55]
+}

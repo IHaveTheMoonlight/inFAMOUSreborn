@@ -134,38 +134,38 @@ priv fn z_0021fb90_vmax(a: f32, b: f32) -> f32 {
 
 @inline
 @overflow(wrap)
-priv fn t_put32(mut vm: [u8], ea: u32, value: u32) {
+priv fn p0021b068_t_t_put32(mut vm: [u8], ea: u32, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
 }
 
 @inline
 @overflow(wrap)
-priv fn t_get32(vm: [u8], ea: u32) -> u32 {
+priv fn p0021b068_t_t_get32(vm: [u8], ea: u32) -> u32 {
     std.bytes.load_u32_be(vm, ea.to_u64())
 }
 
 @inline
 @overflow(wrap)
-priv fn t_put64(mut vm: [u8], ea: u32, value: u64) {
+priv fn p0021b068_t_t_put64(mut vm: [u8], ea: u32, value: u64) {
     std.bytes.store_u64_be_slice(mut vm, ea.to_u64(), value)
 }
 
 @inline
 @overflow(wrap)
-priv fn t_get64(vm: [u8], ea: u32) -> u64 {
+priv fn p0021b068_t_t_get64(vm: [u8], ea: u32) -> u64 {
     std.bytes.load_u64_be(vm, ea.to_u64())
 }
 
 @inline
 @overflow(wrap)
-priv fn t_put_f32(mut vm: [u8], ea: u32, value: f32) {
-    t_put32(mut vm, ea, std.f32.to_bits(value))
+priv fn p0021b068_t_t_put_f32(mut vm: [u8], ea: u32, value: f32) {
+    p0021b068_t_t_put32(mut vm, ea, std.f32.to_bits(value))
 }
 
 @inline
 @overflow(wrap)
-priv fn t_get_f32(vm: [u8], ea: u32) -> f32 {
-    std.f32.from_bits(t_get32(vm, ea))
+priv fn p0021b068_t_t_get_f32(vm: [u8], ea: u32) -> f32 {
+    std.f32.from_bits(p0021b068_t_t_get32(vm, ea))
 }
 
 @inline
@@ -196,10 +196,10 @@ priv fn cb_scripted(
 ) {
     let count = vm[0x00000010u64].to_u32()
     let log_ea = 0x00000100u32 + count * 16u32
-    t_put32(mut vm, log_ea, node)
-    t_put32(mut vm, log_ea + 4u32, mode)
-    t_put32(mut vm, log_ea + 8u32, fn_ea)
-    t_put32(mut vm, log_ea + 12u32, callee_toc)
+    p0021b068_t_t_put32(mut vm, log_ea, node)
+    p0021b068_t_t_put32(mut vm, log_ea + 4u32, mode)
+    p0021b068_t_t_put32(mut vm, log_ea + 8u32, fn_ea)
+    p0021b068_t_t_put32(mut vm, log_ea + 12u32, callee_toc)
     vm[0x00000010u64] = (count + 1u32).to_u8()
     let out0 = vm[(node + 0x60u32).to_u64()]
     let out1 = vm[(node + 0x61u32).to_u64()]
@@ -220,9 +220,9 @@ priv fn cb_record_save(
 ) {
     let count = vm[0x00000010u64].to_u32()
     if count == 0u32 {
-        let saved = t_get64(vm, 0x00002028u32)
-        t_put64(mut vm, 0x00000030u32, saved)
-        t_put32(mut vm, 0x00000038u32, fn_ea ^ callee_toc ^ node ^ mode)
+        let saved = p0021b068_t_t_get64(vm, 0x00002028u32)
+        p0021b068_t_t_put64(mut vm, 0x00000030u32, saved)
+        p0021b068_t_t_put32(mut vm, 0x00000038u32, fn_ea ^ callee_toc ^ node ^ mode)
     }
     vm[0x00000010u64] = (count + 1u32).to_u8()
     vm[out0_ea.to_u64()] = 0u8
@@ -240,10 +240,10 @@ priv fn t_setup_node(
     out0: u8,
     out1: u8,
 ) {
-    t_put32(mut vm, node, obj)
-    t_put32(mut vm, obj + 0x14u32, vt)
-    t_put32(mut vm, vt, fn_ea)
-    t_put32(mut vm, vt + 4u32, callee_toc)
+    p0021b068_t_t_put32(mut vm, node, obj)
+    p0021b068_t_t_put32(mut vm, obj + 0x14u32, vt)
+    p0021b068_t_t_put32(mut vm, vt, fn_ea)
+    p0021b068_t_t_put32(mut vm, vt + 4u32, callee_toc)
     vm[(node + 0x60u32).to_u64()] = out0
     vm[(node + 0x61u32).to_u64()] = out1
 }
@@ -260,16 +260,16 @@ priv fn t_setup_walk_env(
     let r30 = 0x00008000u32
     let global_slot = r30 - 0x8000u32
     let frame_slot = 0x00003000u32
-    t_put32(mut vm, toc_slot, r30)
-    t_put32(mut vm, global_slot, frame_slot)
-    t_put32(mut vm, frame_slot, 0xCAFEBABEu32)
-    t_put32(mut vm, sp_ea + 0x28u32, 0x11223344u32)
-    t_put32(mut vm, sp_ea + 0x2Cu32, 0x55667788u32)
+    p0021b068_t_t_put32(mut vm, toc_slot, r30)
+    p0021b068_t_t_put32(mut vm, global_slot, frame_slot)
+    p0021b068_t_t_put32(mut vm, frame_slot, 0xCAFEBABEu32)
+    p0021b068_t_t_put32(mut vm, sp_ea + 0x28u32, 0x11223344u32)
+    p0021b068_t_t_put32(mut vm, sp_ea + 0x2Cu32, 0x55667788u32)
     vm[(sp_ea + 0x70u32).to_u64()] = 0xAAu8
     vm[(sp_ea + 0x71u32).to_u64()] = 0xBBu8
-    t_put32(mut vm, sp_ea + 0x74u32, 0xDEAD0001u32)
-    t_put32(mut vm, sp_ea + 0x78u32, 0xDEAD0002u32)
-    t_put32(mut vm, self_ea + 0x170u32, head)
+    p0021b068_t_t_put32(mut vm, sp_ea + 0x74u32, 0xDEAD0001u32)
+    p0021b068_t_t_put32(mut vm, sp_ea + 0x78u32, 0xDEAD0002u32)
+    p0021b068_t_t_put32(mut vm, self_ea + 0x170u32, head)
     vm[0x00000010u64] = 0u8
     let _rc = z_0021b068_push_frame(mut vm, self_ea, sp_ea, toc_ea)
 }
@@ -308,9 +308,9 @@ priv fn t_setup_three_nodes(mut vm: [u8]) {
         9u8,
         9u8,
     )
-    t_put32(mut vm, 0x4000u32 + 0x68u32, 0x4100u32)
-    t_put32(mut vm, 0x4100u32 + 0x68u32, 0x4200u32)
-    t_put32(mut vm, 0x4200u32 + 0x68u32, 0u32)
+    p0021b068_t_t_put32(mut vm, 0x4000u32 + 0x68u32, 0x4100u32)
+    p0021b068_t_t_put32(mut vm, 0x4100u32 + 0x68u32, 0x4200u32)
+    p0021b068_t_t_put32(mut vm, 0x4200u32 + 0x68u32, 0u32)
 }
 
 // ----------------------------------------------------------------------------
@@ -332,7 +332,7 @@ test "ppu_0021b068_select_mode state and flag branches" {
     ]
     for i in 0u64..8u64 {
         let state = states[i]
-        t_put32(mut vm, self_ea + 0x1A4u32, state)
+        p0021b068_t_t_put32(mut vm, self_ea + 0x1A4u32, state)
         let expected: u32 = if state == 0u32 {
             3u32
         } else if state == 2u32 {
@@ -365,7 +365,7 @@ test "ppu_0021b068_select_mode state and flag branches" {
     // u32 address wrap: self + 0x1A4 -> 0, +0x1AC -> 8, +0x1AD -> 9.
     let vm_wrap: [u8; 0x20] = [0u8; 0x20]
     let self_wrap: u32 = 0xFFFFFE5Cu32
-    t_put32(mut vm_wrap, 0u32, 0u32) // state 0 -> selector 3
+    p0021b068_t_t_put32(mut vm_wrap, 0u32, 0u32) // state 0 -> selector 3
     vm_wrap[8u64] = 1u8
     vm_wrap[9u64] = 0u8
     let rw = z_0021b068_select_mode(vm_wrap, self_wrap)
@@ -381,13 +381,13 @@ test "ppu_0021b068_select_mode OOB safety" {
 
     // State valid, flagA missing.
     let vm1: [u8; 0x1AC] = [0u8; 0x1AC]
-    t_put32(mut vm1, 0x1A4u32, 2u32)
+    p0021b068_t_t_put32(mut vm1, 0x1A4u32, 2u32)
     let r1 = z_0021b068_select_mode(vm1, 0u32)
     assert r1.status == PPU_0021B068_OOB
 
     // flagA valid, flagA != 0, flagB missing.
     let vm2: [u8; 0x1AD] = [0u8; 0x1AD]
-    t_put32(mut vm2, 0x1A4u32, 1u32)
+    p0021b068_t_t_put32(mut vm2, 0x1A4u32, 1u32)
     vm2[0x1ACu64] = 1u8
     let r2 = z_0021b068_select_mode(vm2, 0u32)
     assert r2.status == PPU_0021B068_OOB
@@ -413,21 +413,21 @@ test "ppu_0021b068_push_frame links sentinel and preserves store order" {
     let global_slot = r30 - 0x8000u32
     let frame_slot: u32 = 0x2000u32
 
-    t_put32(mut vm, toc_slot, r30)
-    t_put32(mut vm, global_slot, frame_slot)
-    t_put32(mut vm, frame_slot, 0xCAFEBABEu32)
+    p0021b068_t_t_put32(mut vm, toc_slot, r30)
+    p0021b068_t_t_put32(mut vm, global_slot, frame_slot)
+    p0021b068_t_t_put32(mut vm, frame_slot, 0xCAFEBABEu32)
 
     assert z_0021b068_push_frame(mut vm, self_ea, sp_ea, toc_ea) == PPU_0021B068_OK
-    assert t_get32(vm, sp_ea + 0x74u32) == (self_ea + 0x170u32)
-    assert t_get32(vm, frame_slot) == (sp_ea + 0x74u32)
-    assert t_get32(vm, sp_ea + 0x78u32) == 0xCAFEBABEu32
+    assert p0021b068_t_t_get32(vm, sp_ea + 0x74u32) == (self_ea + 0x170u32)
+    assert p0021b068_t_t_get32(vm, frame_slot) == (sp_ea + 0x74u32)
+    assert p0021b068_t_t_get32(vm, sp_ea + 0x78u32) == 0xCAFEBABEu32
 
     // Alias case: global slot points at sp+0x74 itself.  Exact order is:
     //   sp+0x74 = frame; old = *r9 (= frame); *r9 = sp+0x74; sp+0x78 = old.
-    t_put32(mut vm, global_slot, sp_ea + 0x74u32)
+    p0021b068_t_t_put32(mut vm, global_slot, sp_ea + 0x74u32)
     assert z_0021b068_push_frame(mut vm, self_ea, sp_ea, toc_ea) == PPU_0021B068_OK
-    assert t_get32(vm, sp_ea + 0x74u32) == (sp_ea + 0x74u32)
-    assert t_get32(vm, sp_ea + 0x78u32) == (self_ea + 0x170u32)
+    assert p0021b068_t_t_get32(vm, sp_ea + 0x74u32) == (sp_ea + 0x74u32)
+    assert p0021b068_t_t_get32(vm, sp_ea + 0x78u32) == (self_ea + 0x170u32)
 }
 
 test "ppu_0021b068_push_frame OOB safety" {
@@ -439,20 +439,20 @@ test "ppu_0021b068_push_frame OOB safety" {
     // r30 - 0x8000 wraps out of range.
     let toc_ea: u32 = 0x9000u32
     let toc_slot = toc_ea - 0x7C90u32
-    t_put32(mut vm, toc_slot, 0x1000u32)
+    p0021b068_t_t_put32(mut vm, toc_slot, 0x1000u32)
     assert z_0021b068_push_frame(mut vm, 0x1000u32, 0x4000u32, toc_ea) == PPU_0021B068_OOB
 
     // r9 target pointer out of range; sp+0x74 must stay untouched.
-    t_put32(mut vm, toc_slot, 0x8000u32)
-    t_put32(mut vm, 0u32, 0xFFFF0000u32)
-    t_put32(mut vm, 0x4074u32, 0x5A5A5A5Au32)
+    p0021b068_t_t_put32(mut vm, toc_slot, 0x8000u32)
+    p0021b068_t_t_put32(mut vm, 0u32, 0xFFFF0000u32)
+    p0021b068_t_t_put32(mut vm, 0x4074u32, 0x5A5A5A5Au32)
     assert z_0021b068_push_frame(mut vm, 0x1000u32, 0x4000u32, toc_ea) == PPU_0021B068_OOB
-    assert t_get32(vm, 0x4074u32) == 0x5A5A5A5Au32
+    assert p0021b068_t_t_get32(vm, 0x4074u32) == 0x5A5A5A5Au32
 
     // Stack frame slots out of range.
-    t_put32(mut vm, 0u32, 0x2000u32)
+    p0021b068_t_t_put32(mut vm, 0u32, 0x2000u32)
     assert z_0021b068_push_frame(mut vm, 0x1000u32, 0x0FF90u32, toc_ea) == PPU_0021B068_OOB
-    assert t_get32(vm, 0x4074u32) == 0x5A5A5A5Au32
+    assert p0021b068_t_t_get32(vm, 0x4074u32) == 0x5A5A5A5Au32
 }
 
 // ----------------------------------------------------------------------------
@@ -474,22 +474,22 @@ test "ppu_0021b068_walk_nodes traverses list, logs dispatch, sticky flags" {
     assert w0.r29 == 7u8
     assert w0.r31 == 5u8
     assert w0.r2_after == 0x0078BFC0u32
-    assert t_get32(vm, sp_ea + 0x74u32) == 0x68u32
-    assert t_get64(vm, sp_ea + 0x28u32) == 0x000000000078BFC0u64
+    assert p0021b068_t_t_get32(vm, sp_ea + 0x74u32) == 0x68u32
+    assert p0021b068_t_t_get64(vm, sp_ea + 0x28u32) == 0x000000000078BFC0u64
     assert vm[0x10u64] == 3u8
     // Log entries
-    assert t_get32(vm, 0x100u32) == 0x4000u32
-    assert t_get32(vm, 0x104u32) == 2u32
-    assert t_get32(vm, 0x108u32) == 0x11110001u32
-    assert t_get32(vm, 0x10Cu32) == 0x22220001u32
-    assert t_get32(vm, 0x110u32) == 0x4100u32
-    assert t_get32(vm, 0x114u32) == 2u32
-    assert t_get32(vm, 0x118u32) == 0x11110002u32
-    assert t_get32(vm, 0x11Cu32) == 0x22220002u32
-    assert t_get32(vm, 0x120u32) == 0x4200u32
-    assert t_get32(vm, 0x124u32) == 2u32
-    assert t_get32(vm, 0x128u32) == 0x11110003u32
-    assert t_get32(vm, 0x12Cu32) == 0x22220003u32
+    assert p0021b068_t_t_get32(vm, 0x100u32) == 0x4000u32
+    assert p0021b068_t_t_get32(vm, 0x104u32) == 2u32
+    assert p0021b068_t_t_get32(vm, 0x108u32) == 0x11110001u32
+    assert p0021b068_t_t_get32(vm, 0x10Cu32) == 0x22220001u32
+    assert p0021b068_t_t_get32(vm, 0x110u32) == 0x4100u32
+    assert p0021b068_t_t_get32(vm, 0x114u32) == 2u32
+    assert p0021b068_t_t_get32(vm, 0x118u32) == 0x11110002u32
+    assert p0021b068_t_t_get32(vm, 0x11Cu32) == 0x22220002u32
+    assert p0021b068_t_t_get32(vm, 0x120u32) == 0x4200u32
+    assert p0021b068_t_t_get32(vm, 0x124u32) == 2u32
+    assert p0021b068_t_t_get32(vm, 0x128u32) == 0x11110003u32
+    assert p0021b068_t_t_get32(vm, 0x12Cu32) == 0x22220003u32
 
     // Scenario 2: all-zero outputs -> r29=0, r31=0.
     vm[(0x4000u32 + 0x60u32).to_u64()] = 0u8
@@ -552,7 +552,7 @@ test "ppu_0021b068_walk_nodes traverses list, logs dispatch, sticky flags" {
     assert w5.r29 == 0u8
     assert w5.r31 == 0u8
     assert w5.r2_after == toc_ea
-    assert t_get32(vm, sp_ea + 0x74u32) == 0x68u32
+    assert p0021b068_t_t_get32(vm, sp_ea + 0x74u32) == 0x68u32
     assert vm[0x10u64] == 0u8
 
     // First virtual call saves the entry r2 (0x9000) at sp+0x28.
@@ -560,8 +560,8 @@ test "ppu_0021b068_walk_nodes traverses list, logs dispatch, sticky flags" {
     let w6 = z_0021b068_walk(mut vm, 1u32, sp_ea, toc_ea, cb_record_save)
     assert w6.status == PPU_0021B068_OK
     assert w6.nodes_visited == 3u32
-    assert t_get64(vm, 0x30u32) == toc_ea.to_u64()
-    assert t_get32(vm, 0x38u32)
+    assert p0021b068_t_t_get64(vm, 0x30u32) == toc_ea.to_u64()
+    assert p0021b068_t_t_get32(vm, 0x38u32)
         == (0x11110001u32 ^ 0x22220001u32 ^ 0x4000u32 ^ 1u32)
 }
 
@@ -579,7 +579,7 @@ test "ppu_0021b068_walk_nodes OOB safety" {
     assert w0.nodes_visited == 0u32
 
     // Link slot contains an out-of-range pointer.
-    t_put32(mut vm, sp_ea + 0x74u32, 0xFFFF0000u32)
+    p0021b068_t_t_put32(mut vm, sp_ea + 0x74u32, 0xFFFF0000u32)
     let w1 = z_0021b068_walk(mut vm, 1u32, sp_ea, toc_ea, cb_scripted)
     assert w1.status == PPU_0021B068_OOB
     assert w1.nodes_visited == 0u32
@@ -587,8 +587,8 @@ test "ppu_0021b068_walk_nodes OOB safety" {
 
     // Node itself out of range.
     t_setup_walk_env(mut vm, self_ea, sp_ea, toc_ea, 0x4000u32)
-    t_put32(mut vm, 0x2000u32 + 0x74u32, 0x2500u32)
-    t_put32(mut vm, 0x2500u32, 0xFFFF0000u32)
+    p0021b068_t_t_put32(mut vm, 0x2000u32 + 0x74u32, 0x2500u32)
+    p0021b068_t_t_put32(mut vm, 0x2500u32, 0xFFFF0000u32)
     let w2 = z_0021b068_walk(mut vm, 1u32, sp_ea, toc_ea, cb_scripted)
     assert w2.status == PPU_0021B068_OOB
     assert w2.nodes_visited == 0u32
@@ -596,22 +596,22 @@ test "ppu_0021b068_walk_nodes OOB safety" {
 
     // Object pointer out of range.
     t_setup_walk_env(mut vm, self_ea, sp_ea, toc_ea, 0x4000u32)
-    t_put32(mut vm, 0x4000u32, 0xFFFF0000u32)
+    p0021b068_t_t_put32(mut vm, 0x4000u32, 0xFFFF0000u32)
     let w3 = z_0021b068_walk(mut vm, 1u32, sp_ea, toc_ea, cb_scripted)
     assert w3.status == PPU_0021B068_OOB
     assert vm[0x10u64] == 0u8
-    t_put32(mut vm, 0x4000u32, 0x5000u32)
+    p0021b068_t_t_put32(mut vm, 0x4000u32, 0x5000u32)
 
     // Vtable pointer out of range.
     t_setup_walk_env(mut vm, self_ea, sp_ea, toc_ea, 0x4000u32)
-    t_put32(mut vm, 0x5000u32 + 0x14u32, 0xFFFF0000u32)
+    p0021b068_t_t_put32(mut vm, 0x5000u32 + 0x14u32, 0xFFFF0000u32)
     let w4 = z_0021b068_walk(mut vm, 1u32, sp_ea, toc_ea, cb_scripted)
     assert w4.status == PPU_0021B068_OOB
     assert vm[0x10u64] == 0u8
 
     // Vtable+4 out of range (vtable first word still readable at 0xFFFC).
     t_setup_walk_env(mut vm, self_ea, sp_ea, toc_ea, 0x4000u32)
-    t_put32(mut vm, 0x5000u32 + 0x14u32, 0xFFFCu32)
+    p0021b068_t_t_put32(mut vm, 0x5000u32 + 0x14u32, 0xFFFCu32)
     let w5 = z_0021b068_walk(mut vm, 1u32, sp_ea, toc_ea, cb_scripted)
     assert w5.status == PPU_0021B068_OOB
     assert vm[0x10u64] == 0u8
@@ -627,7 +627,7 @@ test "ppu_0021b068_write_state and head_is_empty branches" {
     let states: [u32; 5] = [0u32, 1u32, 2u32, 3u32, 0xFFFFFFFFu32]
     for i in 0u64..5u64 {
         let old = states[i]
-        t_put32(mut vm, self_ea + 0x1A4u32, old)
+        p0021b068_t_t_put32(mut vm, self_ea + 0x1A4u32, old)
         vm[(self_ea + 0x1B0u32).to_u64()] = 0xAAu8
         let r = z_0021b068_write_state(mut vm, self_ea, 0x5Au8)
         assert r.status == PPU_0021B068_OK
@@ -635,7 +635,7 @@ test "ppu_0021b068_write_state and head_is_empty branches" {
         assert r.became_two == (old == 1u32)
         assert vm[(self_ea + 0x1B0u32).to_u64()] == 0x5Au8
         let expected_state: u32 = if old == 1u32 { 2u32 } else { old }
-        assert t_get32(vm, self_ea + 0x1A4u32) == expected_state
+        assert p0021b068_t_t_get32(vm, self_ea + 0x1A4u32) == expected_state
     }
 
     // OOB: state field missing.
@@ -645,17 +645,17 @@ test "ppu_0021b068_write_state and head_is_empty branches" {
 
     // OOB: output byte missing; state must stay untouched.
     let vm1: [u8; 0x1B0] = [0u8; 0x1B0]
-    t_put32(mut vm1, 0x1A4u32, 1u32)
+    p0021b068_t_t_put32(mut vm1, 0x1A4u32, 1u32)
     let r1 = z_0021b068_write_state(mut vm1, 0u32, 0x5Au8)
     assert r1.status == PPU_0021B068_OOB
-    assert t_get32(vm1, 0x1A4u32) == 1u32
+    assert p0021b068_t_t_get32(vm1, 0x1A4u32) == 1u32
 
     // head_is_empty: 1 for zero, 0 for non-zero, -1 on OOB.
-    t_put32(mut vm, self_ea + 0x170u32, 0u32)
+    p0021b068_t_t_put32(mut vm, self_ea + 0x170u32, 0u32)
     assert z_0021b068_head_is_empty(vm, self_ea) == 1i32
-    t_put32(mut vm, self_ea + 0x170u32, 0x4000u32)
+    p0021b068_t_t_put32(mut vm, self_ea + 0x170u32, 0x4000u32)
     assert z_0021b068_head_is_empty(vm, self_ea) == 0i32
-    t_put32(mut vm, self_ea + 0x170u32, 0x80000000u32)
+    p0021b068_t_t_put32(mut vm, self_ea + 0x170u32, 0x80000000u32)
     assert z_0021b068_head_is_empty(vm, self_ea) == 0i32
     assert z_0021b068_head_is_empty(vm0, 0x100u32) == (-1i32)
 }
@@ -671,7 +671,7 @@ test "ppu_0021b068 full flow with caller-side host calls" {
     let toc_ea: u32 = 0x9000u32
     t_setup_three_nodes(mut vm)
     t_setup_walk_env(mut vm, self_ea, sp_ea, toc_ea, 0x4000u32)
-    t_put32(mut vm, self_ea + 0x1A4u32, 1u32) // state 1 -> mode 1, becomes 2
+    p0021b068_t_t_put32(mut vm, self_ea + 0x1A4u32, 1u32) // state 1 -> mode 1, becomes 2
     vm[(self_ea + 0x1ACu32).to_u64()] = 0u8
     vm[(self_ea + 0x1B0u32).to_u64()] = 0xEEu8
 
@@ -680,8 +680,8 @@ test "ppu_0021b068 full flow with caller-side host calls" {
     assert mode.mode == 1u32
 
     // t_setup_walk_env already pushed the sentinel frame once.
-    assert t_get32(vm, 0x3000u32) == (sp_ea + 0x74u32)
-    assert t_get32(vm, sp_ea + 0x78u32) == 0xCAFEBABEu32
+    assert p0021b068_t_t_get32(vm, 0x3000u32) == (sp_ea + 0x74u32)
+    assert p0021b068_t_t_get32(vm, sp_ea + 0x78u32) == 0xCAFEBABEu32
 
     let walk = z_0021b068_walk(mut vm, mode.mode, sp_ea, toc_ea, cb_scripted)
     assert walk.status == PPU_0021B068_OK
@@ -691,14 +691,14 @@ test "ppu_0021b068 full flow with caller-side host calls" {
     assert walk.r2_after == 0x0078BFC0u32
 
     // Caller-side func_004ACCB8(r3=sp+0x74) emulation: restore global head.
-    let saved_old = t_get32(vm, sp_ea + 0x78u32)
-    t_put32(mut vm, 0x3000u32, saved_old)
+    let saved_old = p0021b068_t_t_get32(vm, sp_ea + 0x78u32)
+    p0021b068_t_t_put32(mut vm, 0x3000u32, saved_old)
 
     let sw = z_0021b068_write_state(mut vm, self_ea, walk.r29)
     assert sw.status == PPU_0021B068_OK
     assert sw.old_state == 1u32
     assert sw.became_two
-    assert t_get32(vm, self_ea + 0x1A4u32) == 2u32
+    assert p0021b068_t_t_get32(vm, self_ea + 0x1A4u32) == 2u32
     assert vm[(self_ea + 0x1B0u32).to_u64()] == 7u8
 
     // r31 != 0 -> func_00219908 is not needed.  Head is non-empty.
@@ -707,7 +707,7 @@ test "ppu_0021b068 full flow with caller-side host calls" {
 
     // Empty list with state 2 -> mode 0, r31 == 0, head empty.
     t_setup_walk_env(mut vm, self_ea, sp_ea, toc_ea, 0u32)
-    t_put32(mut vm, self_ea + 0x1A4u32, 2u32)
+    p0021b068_t_t_put32(mut vm, self_ea + 0x1A4u32, 2u32)
     let mode2 = z_0021b068_select_mode(vm, self_ea)
     assert mode2.mode == 0u32
     let walk2 = z_0021b068_walk(mut vm, mode2.mode, sp_ea, toc_ea, cb_scripted)
@@ -720,7 +720,7 @@ test "ppu_0021b068 full flow with caller-side host calls" {
     assert sw2.status == PPU_0021B068_OK
     assert sw2.old_state == 2u32
     assert !sw2.became_two
-    assert t_get32(vm, self_ea + 0x1A4u32) == 2u32
+    assert p0021b068_t_t_get32(vm, self_ea + 0x1A4u32) == 2u32
     assert vm[(self_ea + 0x1B0u32).to_u64()] == 0u8
     assert z_0021b068_head_is_empty(vm, self_ea) == 1i32
 }
@@ -733,28 +733,28 @@ test "ppu_0021b068 full flow with caller-side host calls" {
 priv fn t_setup_fb90_common(mut vm: [u8], toc_r2: u64) {
     let toc_global: u32 = 0x9000u32
     let toc_slot = toc_r2.to_u32() - 0x7C90u32
-    t_put32(mut vm, toc_slot, toc_global)
+    p0021b068_t_t_put32(mut vm, toc_slot, toc_global)
     // const vector pointer slot and 18A058 argument slot
     let const_slot = toc_global - 0x7EC8u32
     let arg_slot = toc_global - 0x7EC4u32
-    t_put32(mut vm, const_slot, 0x1200u32)
-    t_put32(mut vm, arg_slot, 0xCAFEBABEu32)
+    p0021b068_t_t_put32(mut vm, const_slot, 0x1200u32)
+    p0021b068_t_t_put32(mut vm, arg_slot, 0xCAFEBABEu32)
     // const vector at 0x1200: lane0 = 10.0f
-    t_put_f32(mut vm, 0x1200u32, 10.0f32)
-    t_put32(mut vm, 0x1204u32, 0u32)
-    t_put32(mut vm, 0x1208u32, 0u32)
-    t_put32(mut vm, 0x120Cu32, 0u32)
+    p0021b068_t_t_put_f32(mut vm, 0x1200u32, 10.0f32)
+    p0021b068_t_t_put32(mut vm, 0x1204u32, 0u32)
+    p0021b068_t_t_put32(mut vm, 0x1208u32, 0u32)
+    p0021b068_t_t_put32(mut vm, 0x120Cu32, 0u32)
     // obj at 0x1000 -> obj2 0x2000 -> vt 0x2800
-    t_put32(mut vm, 0x1000u32, 0x2000u32)
-    t_put32(mut vm, 0x2000u32 + 0x24u32, 0x2800u32)
-    t_put32(mut vm, 0x2800u32, 0x11111111u32)
-    t_put32(mut vm, 0x2804u32, 0x22222222u32)
+    p0021b068_t_t_put32(mut vm, 0x1000u32, 0x2000u32)
+    p0021b068_t_t_put32(mut vm, 0x2000u32 + 0x24u32, 0x2800u32)
+    p0021b068_t_t_put32(mut vm, 0x2800u32, 0x11111111u32)
+    p0021b068_t_t_put32(mut vm, 0x2804u32, 0x22222222u32)
     // r28 object at 0x3000
-    t_put32(mut vm, 0x3000u32 + 0x18u32, 0u32)
-    t_put_f32(mut vm, 0x3000u32 + 0x28u32, 1.0f32)
-    t_put_f32(mut vm, 0x3000u32 + 0x2Cu32, 2.0f32)
-    t_put_f32(mut vm, 0x3000u32 + 0x30u32, 3.0f32)
-    t_put32(mut vm, 0x3000u32 + 0xB0u32, 0x00000001u32)
+    p0021b068_t_t_put32(mut vm, 0x3000u32 + 0x18u32, 0u32)
+    p0021b068_t_t_put_f32(mut vm, 0x3000u32 + 0x28u32, 1.0f32)
+    p0021b068_t_t_put_f32(mut vm, 0x3000u32 + 0x2Cu32, 2.0f32)
+    p0021b068_t_t_put_f32(mut vm, 0x3000u32 + 0x30u32, 3.0f32)
+    p0021b068_t_t_put32(mut vm, 0x3000u32 + 0xB0u32, 0x00000001u32)
 }
 
 // ----------------------------------------------------------------------------
@@ -842,8 +842,8 @@ test "ppu_0021fb90_entry and probe branches, alignment, and OOB" {
 
     // Probe: zero -> FD98 path, no e880_arg read.
     let sp_ea: u32 = 0x4001u32
-    t_put32(mut vm, 0x1000u32 + 0x30u32, 0u32)
-    t_put32(mut vm, 0x1000u32 + 0x34u32, 0xDEADBEEFu32)
+    p0021b068_t_t_put32(mut vm, 0x1000u32 + 0x30u32, 0u32)
+    p0021b068_t_t_put32(mut vm, 0x1000u32 + 0x34u32, 0xDEADBEEFu32)
     let p0 = z_0021fb90_probe(vm, 0x1000u32, sp_ea)
     assert p0.status == PPU_0021FB90_OK
     assert p0.probe == 0u32
@@ -854,8 +854,8 @@ test "ppu_0021fb90_entry and probe branches, alignment, and OOB" {
     assert p0.e880_vec_src_ea == 0x40E0u32 // (0x40E1) & ~0xF
 
     // Probe: non-zero -> FC08 path, reads e880_arg at +0x34.
-    t_put32(mut vm, 0x1000u32 + 0x30u32, 0x3000u32)
-    t_put32(mut vm, 0x1000u32 + 0x34u32, 0xCAFEBABEu32)
+    p0021b068_t_t_put32(mut vm, 0x1000u32 + 0x30u32, 0x3000u32)
+    p0021b068_t_t_put32(mut vm, 0x1000u32 + 0x34u32, 0xCAFEBABEu32)
     let p1 = z_0021fb90_probe(vm, 0x1000u32, 0x4000u32)
     assert p1.status == PPU_0021FB90_OK
     assert p1.probe == 0x3000u32
@@ -867,8 +867,8 @@ test "ppu_0021fb90_entry and probe branches, alignment, and OOB" {
 
     // u32 wrap: obj + 0x30 -> 0, obj + 0x34 -> 4.
     let vm_wrap: [u8; 0x100] = [0u8; 0x100]
-    t_put32(mut vm_wrap, 0u32, 0x12345678u32)
-    t_put32(mut vm_wrap, 4u32, 0xAABBCCDDu32)
+    p0021b068_t_t_put32(mut vm_wrap, 0u32, 0x12345678u32)
+    p0021b068_t_t_put32(mut vm_wrap, 4u32, 0xAABBCCDDu32)
     let pw = z_0021fb90_probe(vm_wrap, 0xFFFFFFD0u32, 0u32)
     assert pw.status == PPU_0021FB90_OK
     assert pw.probe == 0x12345678u32
@@ -883,12 +883,12 @@ test "ppu_0021fb90_entry and probe branches, alignment, and OOB" {
 
     // Probe OOB: +0x30 valid but +0x34 missing when probe != 0.
     let vm_small2: [u8; 0x1034] = [0u8; 0x1034]
-    t_put32(mut vm_small2, 0x1030u32, 0x1u32)
+    p0021b068_t_t_put32(mut vm_small2, 0x1030u32, 0x1u32)
     let po2 = z_0021fb90_probe(vm_small2, 0x1000u32, 0x4000u32)
     assert po2.status == PPU_0021FB90_OOB
 
     // Same VM, probe == 0: +0x34 is not read, call succeeds.
-    t_put32(mut vm_small2, 0x1030u32, 0u32)
+    p0021b068_t_t_put32(mut vm_small2, 0x1030u32, 0u32)
     let po3 = z_0021fb90_probe(vm_small2, 0x1000u32, 0x4000u32)
     assert po3.status == PPU_0021FB90_OK
     assert !po3.path_fc08
@@ -920,14 +920,14 @@ test "ppu_0021fb90_dispatch_indirect FD98 and FC08 paths and OOB" {
     assert d0.fn_ea == 0x11111111u32
     assert d0.callee_toc == 0x22222222u32
     assert d0.aligned_v31_ea == 0x1020u32
-    assert t_get64(vm, sp_ea + 0x28u32) == toc_save
-    assert t_get32(vm, 0x1020u32) == 0xAAAAAAAAu32
+    assert p0021b068_t_t_get64(vm, sp_ea + 0x28u32) == toc_save
+    assert p0021b068_t_t_get32(vm, 0x1020u32) == 0xAAAAAAAAu32
 
     // FC08 path: copy 16-byte vector to (obj+0x20)&~0xF, then save r2.
-    t_put32(mut vm, sp_ea + 0xE0u32, 0xDEADBEEFu32)
-    t_put32(mut vm, sp_ea + 0xE4u32, 0xCAFEBABEu32)
-    t_put32(mut vm, sp_ea + 0xE8u32, 0x01020304u32)
-    t_put32(mut vm, sp_ea + 0xECu32, 0x05060708u32)
+    p0021b068_t_t_put32(mut vm, sp_ea + 0xE0u32, 0xDEADBEEFu32)
+    p0021b068_t_t_put32(mut vm, sp_ea + 0xE4u32, 0xCAFEBABEu32)
+    p0021b068_t_t_put32(mut vm, sp_ea + 0xE8u32, 0x01020304u32)
+    p0021b068_t_t_put32(mut vm, sp_ea + 0xECu32, 0x05060708u32)
     let d1 = z_0021fb90_dispatch(
         mut vm,
         sp_ea,
@@ -942,11 +942,11 @@ test "ppu_0021fb90_dispatch_indirect FD98 and FC08 paths and OOB" {
     assert d1.fn_ea == 0x11111111u32
     assert d1.callee_toc == 0x22222222u32
     assert d1.aligned_v31_ea == 0x1020u32
-    assert t_get32(vm, 0x1020u32) == 0xDEADBEEFu32
-    assert t_get32(vm, 0x1024u32) == 0xCAFEBABEu32
-    assert t_get32(vm, 0x1028u32) == 0x01020304u32
-    assert t_get32(vm, 0x102Cu32) == 0x05060708u32
-    assert t_get64(vm, sp_ea + 0x28u32) == 0x0102030405060708u64
+    assert p0021b068_t_t_get32(vm, 0x1020u32) == 0xDEADBEEFu32
+    assert p0021b068_t_t_get32(vm, 0x1024u32) == 0xCAFEBABEu32
+    assert p0021b068_t_t_get32(vm, 0x1028u32) == 0x01020304u32
+    assert p0021b068_t_t_get32(vm, 0x102Cu32) == 0x05060708u32
+    assert p0021b068_t_t_get64(vm, sp_ea + 0x28u32) == 0x0102030405060708u64
 
     // Unaligned obj: (0x1004 + 0x20) & ~0xF = 0x1020.
     let d2 = z_0021fb90_dispatch(
@@ -959,16 +959,16 @@ test "ppu_0021fb90_dispatch_indirect FD98 and FC08 paths and OOB" {
     )
     assert d2.status == PPU_0021FB90_OK
     assert d2.aligned_v31_ea == 0x1020u32
-    assert t_get32(vm, 0x1020u32) == 0xDEADBEEFu32
+    assert p0021b068_t_t_get32(vm, 0x1020u32) == 0xDEADBEEFu32
 
     // Read-order test: vtable overlaps the aligned v31 destination.  obj2/vt
     // are read before the vector store, while fn/callee_toc are read after it.
-    t_put32(mut vm, 0x1000u32, 0x2000u32)
-    t_put32(mut vm, 0x2000u32 + 0x24u32, 0x1020u32)
-    t_put32(mut vm, 0x1020u32, 0x11111111u32)
-    t_put32(mut vm, 0x1024u32, 0x22222222u32)
-    t_put32(mut vm, sp_ea + 0xE0u32, 0xAAAA5555u32)
-    t_put32(mut vm, sp_ea + 0xE4u32, 0xBBBB6666u32)
+    p0021b068_t_t_put32(mut vm, 0x1000u32, 0x2000u32)
+    p0021b068_t_t_put32(mut vm, 0x2000u32 + 0x24u32, 0x1020u32)
+    p0021b068_t_t_put32(mut vm, 0x1020u32, 0x11111111u32)
+    p0021b068_t_t_put32(mut vm, 0x1024u32, 0x22222222u32)
+    p0021b068_t_t_put32(mut vm, sp_ea + 0xE0u32, 0xAAAA5555u32)
+    p0021b068_t_t_put32(mut vm, sp_ea + 0xE4u32, 0xBBBB6666u32)
     let d3 = z_0021fb90_dispatch(
         mut vm,
         sp_ea,
@@ -981,8 +981,8 @@ test "ppu_0021fb90_dispatch_indirect FD98 and FC08 paths and OOB" {
     assert d3.vt_ea == 0x1020u32
     assert d3.fn_ea == 0xAAAA5555u32
     assert d3.callee_toc == 0xBBBB6666u32
-    assert t_get32(vm, 0x1020u32) == 0xAAAA5555u32
-    assert t_get32(vm, 0x1024u32) == 0xBBBB6666u32
+    assert p0021b068_t_t_get32(vm, 0x1020u32) == 0xAAAA5555u32
+    assert p0021b068_t_t_get32(vm, 0x1024u32) == 0xBBBB6666u32
 
     // OOB: obj field missing.
     let do0 = z_0021fb90_dispatch(
@@ -996,7 +996,7 @@ test "ppu_0021fb90_dispatch_indirect FD98 and FC08 paths and OOB" {
     assert do0.status == PPU_0021FB90_OOB
 
     // OOB: obj2 + 0x24 missing.
-    t_put32(mut vm, 0x1000u32, 0xFFFF0000u32)
+    p0021b068_t_t_put32(mut vm, 0x1000u32, 0xFFFF0000u32)
     let do1 = z_0021fb90_dispatch(
         mut vm,
         sp_ea,
@@ -1008,8 +1008,8 @@ test "ppu_0021fb90_dispatch_indirect FD98 and FC08 paths and OOB" {
     assert do1.status == PPU_0021FB90_OOB
 
     // OOB: vtable first word missing.
-    t_put32(mut vm, 0x1000u32, 0x2000u32)
-    t_put32(mut vm, 0x2000u32 + 0x24u32, 0xFFFF0000u32)
+    p0021b068_t_t_put32(mut vm, 0x1000u32, 0x2000u32)
+    p0021b068_t_t_put32(mut vm, 0x2000u32 + 0x24u32, 0xFFFF0000u32)
     let do2 = z_0021fb90_dispatch(
         mut vm,
         sp_ea,
@@ -1021,7 +1021,7 @@ test "ppu_0021fb90_dispatch_indirect FD98 and FC08 paths and OOB" {
     assert do2.status == PPU_0021FB90_OOB
 
     // OOB: vtable first word valid at 0xFFFC, callee TOC at 0x10000 missing.
-    t_put32(mut vm, 0x2000u32 + 0x24u32, 0xFFFCu32)
+    p0021b068_t_t_put32(mut vm, 0x2000u32 + 0x24u32, 0xFFFCu32)
     let do3 = z_0021fb90_dispatch(
         mut vm,
         sp_ea,
@@ -1033,7 +1033,7 @@ test "ppu_0021fb90_dispatch_indirect FD98 and FC08 paths and OOB" {
     assert do3.status == PPU_0021FB90_OOB
 
     // OOB: sp+0x28 save slot missing.
-    t_put32(mut vm, 0x2000u32 + 0x24u32, 0x2800u32)
+    p0021b068_t_t_put32(mut vm, 0x2000u32 + 0x24u32, 0x2800u32)
     let do4 = z_0021fb90_dispatch(
         mut vm,
         0xFFE0u32,
@@ -1056,8 +1056,8 @@ test "ppu_0021fb90_dispatch_indirect FD98 and FC08 paths and OOB" {
     assert do5.status == PPU_0021FB90_OOB
 
     // OOB: aligned v31 destination missing.
-    t_put32(mut vm, 0x1000u32, 0x2000u32)
-    t_put32(mut vm, 0x2000u32 + 0x24u32, 0x2800u32)
+    p0021b068_t_t_put32(mut vm, 0x1000u32, 0x2000u32)
+    p0021b068_t_t_put32(mut vm, 0x2000u32 + 0x24u32, 0x2800u32)
     let do6 = z_0021fb90_dispatch(
         mut vm,
         sp_ea,
@@ -1076,14 +1076,14 @@ test "ppu_0021fb90_dispatch_indirect FD98 and FC08 paths and OOB" {
 test "ppu_0021fb90_after_indirect_fc08 flag branches, load order, OOB" {
     let vm: [u8; 0x10000] = [0u8; 0x10000]
     t_setup_fb90_common(mut vm, 0x10000u64)
-    t_put32(mut vm, 0x1000u32 + 0x30u32, 0x3000u32)
-    t_put32(mut vm, 0x1020u32, 0x3F800000u32)
-    t_put32(mut vm, 0x1024u32, 0x40000000u32)
-    t_put32(mut vm, 0x1028u32, 0x40400000u32)
-    t_put32(mut vm, 0x102Cu32, 0x40800000u32)
+    p0021b068_t_t_put32(mut vm, 0x1000u32 + 0x30u32, 0x3000u32)
+    p0021b068_t_t_put32(mut vm, 0x1020u32, 0x3F800000u32)
+    p0021b068_t_t_put32(mut vm, 0x1024u32, 0x40000000u32)
+    p0021b068_t_t_put32(mut vm, 0x1028u32, 0x40400000u32)
+    p0021b068_t_t_put32(mut vm, 0x102Cu32, 0x40800000u32)
 
     // Low nibble == 1: no flag write, no 002881D0 call.
-    t_put32(mut vm, 0x3000u32 + 0xB0u32, 0xABCDEF01u32)
+    p0021b068_t_t_put32(mut vm, 0x3000u32 + 0xB0u32, 0xABCDEF01u32)
     let r0 = z_0021fb90_after_indirect_fc08(mut vm, 0x1000u32, 0x1020u32)
     assert r0.status == PPU_0021FB90_OK
     assert r0.r28_ea == 0x3000u32
@@ -1093,28 +1093,28 @@ test "ppu_0021fb90_after_indirect_fc08 flag branches, load order, OOB" {
     assert r0.v31.w1 == 0x40000000u32
     assert r0.v31.w2 == 0x40400000u32
     assert r0.v31.w3 == 0x40800000u32
-    assert t_get32(vm, 0x3000u32 + 0xB0u32) == 0xABCDEF01u32
+    assert p0021b068_t_t_get32(vm, 0x3000u32 + 0xB0u32) == 0xABCDEF01u32
 
     // Low nibble != 1: write (old & ~0xF) | 1 and request 002881D0.
-    t_put32(mut vm, 0x3000u32 + 0xB0u32, 0x1234567Fu32)
+    p0021b068_t_t_put32(mut vm, 0x3000u32 + 0xB0u32, 0x1234567Fu32)
     let r1 = z_0021fb90_after_indirect_fc08(mut vm, 0x1000u32, 0x1020u32)
     assert r1.status == PPU_0021FB90_OK
     assert r1.flag_old == 0x1234567Fu32
     assert r1.need_call_2881d0
-    assert t_get32(vm, 0x3000u32 + 0xB0u32) == 0x12345671u32
+    assert p0021b068_t_t_get32(vm, 0x3000u32 + 0xB0u32) == 0x12345671u32
 
-    t_put32(mut vm, 0x3000u32 + 0xB0u32, 0u32)
+    p0021b068_t_t_put32(mut vm, 0x3000u32 + 0xB0u32, 0u32)
     let r2 = z_0021fb90_after_indirect_fc08(mut vm, 0x1000u32, 0x1020u32)
     assert r2.status == PPU_0021FB90_OK
     assert r2.flag_old == 0u32
     assert r2.need_call_2881d0
-    assert t_get32(vm, 0x3000u32 + 0xB0u32) == 1u32
+    assert p0021b068_t_t_get32(vm, 0x3000u32 + 0xB0u32) == 1u32
 
     // v31 is loaded before the flag write: make the flag overlap v31.
     // r28 = 0x0F70 -> r28 + 0xB0 = 0x1020 (aligned_v31_ea).
-    t_put32(mut vm, 0x1000u32 + 0x30u32, 0x0F70u32)
-    t_put32(mut vm, 0x1020u32, 0x12345670u32)
-    t_put32(mut vm, 0x1024u32, 0xCAFEBABEu32)
+    p0021b068_t_t_put32(mut vm, 0x1000u32 + 0x30u32, 0x0F70u32)
+    p0021b068_t_t_put32(mut vm, 0x1020u32, 0x12345670u32)
+    p0021b068_t_t_put32(mut vm, 0x1024u32, 0xCAFEBABEu32)
     let r3 = z_0021fb90_after_indirect_fc08(mut vm, 0x1000u32, 0x1020u32)
     assert r3.status == PPU_0021FB90_OK
     assert r3.r28_ea == 0x0F70u32
@@ -1122,7 +1122,7 @@ test "ppu_0021fb90_after_indirect_fc08 flag branches, load order, OOB" {
     assert r3.need_call_2881d0
     assert r3.v31.w0 == 0x12345670u32
     assert r3.v31.w1 == 0xCAFEBABEu32
-    assert t_get32(vm, 0x1020u32) == 0x12345671u32
+    assert p0021b068_t_t_get32(vm, 0x1020u32) == 0x12345671u32
 
     // OOB: obj+0x30 missing.
     let o0 = z_0021fb90_after_indirect_fc08(mut vm, 0xFFD0u32, 0x1020u32)
@@ -1133,7 +1133,7 @@ test "ppu_0021fb90_after_indirect_fc08 flag branches, load order, OOB" {
     assert o1.status == PPU_0021FB90_OOB
 
     // OOB: r28+0xB0 missing.
-    t_put32(mut vm, 0x1000u32 + 0x30u32, 0xFFFFu32)
+    p0021b068_t_t_put32(mut vm, 0x1000u32 + 0x30u32, 0xFFFFu32)
     let o2 = z_0021fb90_after_indirect_fc08(mut vm, 0x1000u32, 0x1020u32)
     assert o2.status == PPU_0021FB90_OOB
 }
@@ -1150,11 +1150,11 @@ test "ppu_0021fb90_compare_update all-greater, sign-clear, lane3, FDC8" {
     let v31_zero = ps3_core.U128.zero()
 
     // All-greater: const 10.0 > max(1,2,3).  FDC8 is skipped.
-    t_put_f32(mut vm, 0x1200u32, 10.0f32)
-    t_put_f32(mut vm, r28_ea + 0x28u32, 1.0f32)
-    t_put_f32(mut vm, r28_ea + 0x2Cu32, 2.0f32)
-    t_put_f32(mut vm, r28_ea + 0x30u32, 3.0f32)
-    t_put32(mut vm, r28_ea + 0x18u32, 1u32)
+    p0021b068_t_t_put_f32(mut vm, 0x1200u32, 10.0f32)
+    p0021b068_t_t_put_f32(mut vm, r28_ea + 0x28u32, 1.0f32)
+    p0021b068_t_t_put_f32(mut vm, r28_ea + 0x2Cu32, 2.0f32)
+    p0021b068_t_t_put_f32(mut vm, r28_ea + 0x30u32, 3.0f32)
+    p0021b068_t_t_put32(mut vm, r28_ea + 0x18u32, 1u32)
     let c0 = z_0021fb90_compare(mut vm, r28_ea, toc_global, v31_zero)
     assert c0.status == PPU_0021FB90_OK
     assert c0.all_gt
@@ -1168,16 +1168,16 @@ test "ppu_0021fb90_compare_update all-greater, sign-clear, lane3, FDC8" {
     assert c0.call18_r3 == 0u32
     assert c0.call18_r4 == 0u32
     // Object lanes untouched and no call even though cond > 0.
-    assert t_get_f32(vm, r28_ea + 0x28u32) == 1.0f32
-    assert t_get_f32(vm, r28_ea + 0x2Cu32) == 2.0f32
-    assert t_get_f32(vm, r28_ea + 0x30u32) == 3.0f32
+    assert p0021b068_t_t_get_f32(vm, r28_ea + 0x28u32) == 1.0f32
+    assert p0021b068_t_t_get_f32(vm, r28_ea + 0x2Cu32) == 2.0f32
+    assert p0021b068_t_t_get_f32(vm, r28_ea + 0x30u32) == 3.0f32
 
     // Sign-bit clearing: (0 - 2.0) -> -2.0 -> abs 2.0.  With const 1.5 the
     // all-greater test is false and the max is +2.0 (without abs it would be 0).
-    t_put_f32(mut vm, 0x1200u32, 1.5f32)
-    t_put_f32(mut vm, r28_ea + 0x28u32, 0.0f32)
-    t_put_f32(mut vm, r28_ea + 0x2Cu32, 0.0f32)
-    t_put_f32(mut vm, r28_ea + 0x30u32, 0.0f32)
+    p0021b068_t_t_put_f32(mut vm, 0x1200u32, 1.5f32)
+    p0021b068_t_t_put_f32(mut vm, r28_ea + 0x28u32, 0.0f32)
+    p0021b068_t_t_put_f32(mut vm, r28_ea + 0x2Cu32, 0.0f32)
+    p0021b068_t_t_put_f32(mut vm, r28_ea + 0x30u32, 0.0f32)
     let v31_two = ps3_core.U128 {
         w0: std.f32.to_bits(2.0f32),
         w1: 0u32,
@@ -1191,10 +1191,10 @@ test "ppu_0021fb90_compare_update all-greater, sign-clear, lane3, FDC8" {
     assert c1.max_f32_bits == std.f32.to_bits(2.0f32)
 
     // Lane 3 is ignored by the max reduction.
-    t_put_f32(mut vm, 0x1200u32, 5.0f32)
-    t_put_f32(mut vm, r28_ea + 0x28u32, 0.0f32)
-    t_put_f32(mut vm, r28_ea + 0x2Cu32, 0.0f32)
-    t_put_f32(mut vm, r28_ea + 0x30u32, 0.0f32)
+    p0021b068_t_t_put_f32(mut vm, 0x1200u32, 5.0f32)
+    p0021b068_t_t_put_f32(mut vm, r28_ea + 0x28u32, 0.0f32)
+    p0021b068_t_t_put_f32(mut vm, r28_ea + 0x2Cu32, 0.0f32)
+    p0021b068_t_t_put_f32(mut vm, r28_ea + 0x30u32, 0.0f32)
     let v31_lane3 = ps3_core.U128 {
         w0: 0u32,
         w1: 0u32,
@@ -1207,11 +1207,11 @@ test "ppu_0021fb90_compare_update all-greater, sign-clear, lane3, FDC8" {
     assert c2.max_f32_bits == 0u32
 
     // Equal zero: 0 > 0 is false -> not-all-greater, c6 = 2.
-    t_put_f32(mut vm, 0x1200u32, 0.0f32)
-    t_put_f32(mut vm, r28_ea + 0x28u32, 0.0f32)
-    t_put_f32(mut vm, r28_ea + 0x2Cu32, 0.0f32)
-    t_put_f32(mut vm, r28_ea + 0x30u32, 0.0f32)
-    t_put32(mut vm, r28_ea + 0x18u32, 0u32)
+    p0021b068_t_t_put_f32(mut vm, 0x1200u32, 0.0f32)
+    p0021b068_t_t_put_f32(mut vm, r28_ea + 0x28u32, 0.0f32)
+    p0021b068_t_t_put_f32(mut vm, r28_ea + 0x2Cu32, 0.0f32)
+    p0021b068_t_t_put_f32(mut vm, r28_ea + 0x30u32, 0.0f32)
+    p0021b068_t_t_put32(mut vm, r28_ea + 0x18u32, 0u32)
     let c3 = z_0021fb90_compare(mut vm, r28_ea, toc_global, v31_zero)
     assert c3.status == PPU_0021FB90_OK
     assert !c3.all_gt
@@ -1221,11 +1221,11 @@ test "ppu_0021fb90_compare_update all-greater, sign-clear, lane3, FDC8" {
 
     // Not-all-greater with positive cond: writes v31 lanes 0..2 and requests
     // func_0018A058 with (r3=be32(toc-0x7EC4), r4=r28+0x14).
-    t_put_f32(mut vm, 0x1200u32, 1.0f32)
-    t_put_f32(mut vm, r28_ea + 0x28u32, 5.0f32)
-    t_put_f32(mut vm, r28_ea + 0x2Cu32, -2.0f32)
-    t_put_f32(mut vm, r28_ea + 0x30u32, 0.5f32)
-    t_put32(mut vm, r28_ea + 0x18u32, 1u32)
+    p0021b068_t_t_put_f32(mut vm, 0x1200u32, 1.0f32)
+    p0021b068_t_t_put_f32(mut vm, r28_ea + 0x28u32, 5.0f32)
+    p0021b068_t_t_put_f32(mut vm, r28_ea + 0x2Cu32, -2.0f32)
+    p0021b068_t_t_put_f32(mut vm, r28_ea + 0x30u32, 0.5f32)
+    p0021b068_t_t_put32(mut vm, r28_ea + 0x18u32, 1u32)
     let v31_vals = ps3_core.U128 {
         w0: std.f32.to_bits(1.0f32),
         w1: 0u32,
@@ -1241,32 +1241,32 @@ test "ppu_0021fb90_compare_update all-greater, sign-clear, lane3, FDC8" {
     assert c4.need_call_18a058
     assert c4.call18_r3 == 0xCAFEBABEu32
     assert c4.call18_r4 == (r28_ea + 0x14u32)
-    assert t_get32(vm, r28_ea + 0x28u32) == std.f32.to_bits(1.0f32)
-    assert t_get32(vm, r28_ea + 0x2Cu32) == 0u32
-    assert t_get32(vm, r28_ea + 0x30u32) == 0x80000000u32
+    assert p0021b068_t_t_get32(vm, r28_ea + 0x28u32) == std.f32.to_bits(1.0f32)
+    assert p0021b068_t_t_get32(vm, r28_ea + 0x2Cu32) == 0u32
+    assert p0021b068_t_t_get32(vm, r28_ea + 0x30u32) == 0x80000000u32
     // Lane3 of v31 is not written.
-    assert t_get32(vm, r28_ea + 0x34u32) != 0xDEADBEEFu32
+    assert p0021b068_t_t_get32(vm, r28_ea + 0x34u32) != 0xDEADBEEFu32
 
     // Non-positive cond values suppress func_0018A058.
     let conds: [u32; 3] = [0u32, 0xFFFFFFFFu32, 0x80000000u32]
     for i in 0u64..3u64 {
-        t_put_f32(mut vm, r28_ea + 0x28u32, 5.0f32)
-        t_put32(mut vm, r28_ea + 0x18u32, conds[i])
+        p0021b068_t_t_put_f32(mut vm, r28_ea + 0x28u32, 5.0f32)
+        p0021b068_t_t_put32(mut vm, r28_ea + 0x18u32, conds[i])
         let c5 = z_0021fb90_compare(mut vm, r28_ea, toc_global, v31_vals)
         assert c5.status == PPU_0021FB90_OK
         assert !c5.all_gt
         assert !c5.need_call_18a058
         assert c5.call18_r3 == 0u32
         assert c5.call18_r4 == 0u32
-        assert t_get32(vm, r28_ea + 0x28u32) == std.f32.to_bits(1.0f32)
+        assert p0021b068_t_t_get32(vm, r28_ea + 0x28u32) == std.f32.to_bits(1.0f32)
     }
 
     // NaN max result: comparison is false, max is a NaN.
-    t_put_f32(mut vm, 0x1200u32, 10.0f32)
-    t_put32(mut vm, r28_ea + 0x28u32, 0u32)
-    t_put32(mut vm, r28_ea + 0x2Cu32, 0x7F800001u32) // sNaN
-    t_put32(mut vm, r28_ea + 0x30u32, 0u32)
-    t_put32(mut vm, r28_ea + 0x18u32, 0u32)
+    p0021b068_t_t_put_f32(mut vm, 0x1200u32, 10.0f32)
+    p0021b068_t_t_put32(mut vm, r28_ea + 0x28u32, 0u32)
+    p0021b068_t_t_put32(mut vm, r28_ea + 0x2Cu32, 0x7F800001u32) // sNaN
+    p0021b068_t_t_put32(mut vm, r28_ea + 0x30u32, 0u32)
+    p0021b068_t_t_put32(mut vm, r28_ea + 0x18u32, 0u32)
     let c6 = z_0021fb90_compare(mut vm, r28_ea, toc_global, v31_zero)
     assert c6.status == PPU_0021FB90_OK
     assert !c6.all_gt
@@ -1275,10 +1275,10 @@ test "ppu_0021fb90_compare_update all-greater, sign-clear, lane3, FDC8" {
     assert (c6.max_f32_bits & 0x007FFFFFu32) != 0u32
 
     // NaN const: comparison is false.
-    t_put32(mut vm, 0x1200u32, 0x7FC00000u32)
-    t_put32(mut vm, r28_ea + 0x28u32, 0u32)
-    t_put32(mut vm, r28_ea + 0x2Cu32, 0u32)
-    t_put32(mut vm, r28_ea + 0x30u32, 0u32)
+    p0021b068_t_t_put32(mut vm, 0x1200u32, 0x7FC00000u32)
+    p0021b068_t_t_put32(mut vm, r28_ea + 0x28u32, 0u32)
+    p0021b068_t_t_put32(mut vm, r28_ea + 0x2Cu32, 0u32)
+    p0021b068_t_t_put32(mut vm, r28_ea + 0x30u32, 0u32)
     let c7 = z_0021fb90_compare(mut vm, r28_ea, toc_global, v31_zero)
     assert c7.status == PPU_0021FB90_OK
     assert !c7.all_gt
@@ -1297,10 +1297,10 @@ test "ppu_0021fb90_compare_update OOB safety" {
     assert o0.status == PPU_0021FB90_OOB
 
     // Constant vector pointer out of range.
-    t_put32(mut vm, toc_global - 0x7EC8u32, 0xFFFF0000u32)
+    p0021b068_t_t_put32(mut vm, toc_global - 0x7EC8u32, 0xFFFF0000u32)
     let o1 = z_0021fb90_compare(mut vm, r28_ea, toc_global, v31)
     assert o1.status == PPU_0021FB90_OOB
-    t_put32(mut vm, toc_global - 0x7EC8u32, 0x1200u32)
+    p0021b068_t_t_put32(mut vm, toc_global - 0x7EC8u32, 0x1200u32)
 
     // lane0 field out of range.
     let o2 = z_0021fb90_compare(mut vm, 0xFFFFu32, toc_global, v31)
@@ -1313,28 +1313,28 @@ test "ppu_0021fb90_compare_update OOB safety" {
     // Wrapped r28: lanes land at 0x08..0x14, but cond at 0xFFFFFFF8 is OOB.
     let vm_wrap: [u8; 0x100] = [0u8; 0x100]
     let toc_wrap: u32 = 0x7F08u32 // const slot 0x40, arg slot 0x44
-    t_put32(mut vm_wrap, 0x40u32, 0x80u32)
-    t_put_f32(mut vm_wrap, 0x80u32, 1.0f32)
-    t_put_f32(mut vm_wrap, 0x8u32, 5.0f32)
-    t_put_f32(mut vm_wrap, 0xCu32, 0.0f32)
-    t_put_f32(mut vm_wrap, 0x10u32, 0.0f32)
+    p0021b068_t_t_put32(mut vm_wrap, 0x40u32, 0x80u32)
+    p0021b068_t_t_put_f32(mut vm_wrap, 0x80u32, 1.0f32)
+    p0021b068_t_t_put_f32(mut vm_wrap, 0x8u32, 5.0f32)
+    p0021b068_t_t_put_f32(mut vm_wrap, 0xCu32, 0.0f32)
+    p0021b068_t_t_put_f32(mut vm_wrap, 0x10u32, 0.0f32)
     let o4 = z_0021fb90_compare(mut vm_wrap, 0xFFFFFFE0u32, toc_wrap, v31)
     assert o4.status == PPU_0021FB90_OOB
     // Atomicity: lanes untouched after cond OOB.
-    assert t_get32(vm_wrap, 0x8u32) == std.f32.to_bits(5.0f32)
+    assert p0021b068_t_t_get32(vm_wrap, 0x8u32) == std.f32.to_bits(5.0f32)
 
     // cond valid and positive, but toc_global-0x7EC4 slot OOB.
     let vm_arg: [u8; 0x44] = [0u8; 0x44]
     let toc_arg: u32 = 0x7F08u32 // const slot 0x40 (4 bytes valid), arg slot 0x44 OOB
-    t_put32(mut vm_arg, 0x40u32, 0x0u32) // const vector at 0x0
-    t_put_f32(mut vm_arg, 0x0u32, 1.0f32)
-    t_put_f32(mut vm_arg, 0x28u32, 5.0f32)
-    t_put_f32(mut vm_arg, 0x2Cu32, 0.0f32)
-    t_put_f32(mut vm_arg, 0x30u32, 0.0f32)
-    t_put32(mut vm_arg, 0x18u32, 1u32)
+    p0021b068_t_t_put32(mut vm_arg, 0x40u32, 0x0u32) // const vector at 0x0
+    p0021b068_t_t_put_f32(mut vm_arg, 0x0u32, 1.0f32)
+    p0021b068_t_t_put_f32(mut vm_arg, 0x28u32, 5.0f32)
+    p0021b068_t_t_put_f32(mut vm_arg, 0x2Cu32, 0.0f32)
+    p0021b068_t_t_put_f32(mut vm_arg, 0x30u32, 0.0f32)
+    p0021b068_t_t_put32(mut vm_arg, 0x18u32, 1u32)
     let o5 = z_0021fb90_compare(mut vm_arg, 0u32, toc_arg, v31)
     assert o5.status == PPU_0021FB90_OOB
-    assert t_get32(vm_arg, 0x28u32) == std.f32.to_bits(5.0f32)
+    assert p0021b068_t_t_get32(vm_arg, 0x28u32) == std.f32.to_bits(5.0f32)
 }
 
 // ----------------------------------------------------------------------------
@@ -1434,15 +1434,15 @@ test "ppu_0021fb90 full flow FC08 path with caller-side host calls" {
     t_setup_fb90_common(mut vm, toc_r2)
 
     // Probe non-zero -> FC08; E880 arg, flag word, cond, tail byte.
-    t_put32(mut vm, obj_ea + 0x30u32, 0x3000u32)
-    t_put32(mut vm, obj_ea + 0x34u32, 0x77777777u32)
+    p0021b068_t_t_put32(mut vm, obj_ea + 0x30u32, 0x3000u32)
+    p0021b068_t_t_put32(mut vm, obj_ea + 0x34u32, 0x77777777u32)
     vm[(obj_ea + 0x65u32).to_u64()] = 0u8
-    t_put32(mut vm, 0x3000u32 + 0xB0u32, 0x00000010u32)
-    t_put32(mut vm, 0x3000u32 + 0x18u32, 1u32)
-    t_put_f32(mut vm, 0x1200u32, 0.5f32) // const 0.5 -> FDC8 path
-    t_put_f32(mut vm, 0x3000u32 + 0x28u32, 1.0f32)
-    t_put_f32(mut vm, 0x3000u32 + 0x2Cu32, 2.0f32)
-    t_put_f32(mut vm, 0x3000u32 + 0x30u32, 3.0f32)
+    p0021b068_t_t_put32(mut vm, 0x3000u32 + 0xB0u32, 0x00000010u32)
+    p0021b068_t_t_put32(mut vm, 0x3000u32 + 0x18u32, 1u32)
+    p0021b068_t_t_put_f32(mut vm, 0x1200u32, 0.5f32) // const 0.5 -> FDC8 path
+    p0021b068_t_t_put_f32(mut vm, 0x3000u32 + 0x28u32, 1.0f32)
+    p0021b068_t_t_put_f32(mut vm, 0x3000u32 + 0x2Cu32, 2.0f32)
+    p0021b068_t_t_put_f32(mut vm, 0x3000u32 + 0x30u32, 3.0f32)
 
     let e = z_0021fb90_entry(vm, toc_r2, flags)
     assert e.status == PPU_0021FB90_OK
@@ -1460,10 +1460,10 @@ test "ppu_0021fb90 full flow FC08 path with caller-side host calls" {
     assert p.e880_vec_src_ea == (sp_ea + 0xE0u32)
 
     // Caller-side func_0021E880(sp+0xB0, e880_arg) writes 16 bytes at sp+0xE0.
-    t_put32(mut vm, sp_ea + 0xE0u32, 0x00000000u32)
-    t_put32(mut vm, sp_ea + 0xE4u32, 0x00000000u32)
-    t_put32(mut vm, sp_ea + 0xE8u32, 0x00000000u32)
-    t_put32(mut vm, sp_ea + 0xECu32, 0x00000000u32)
+    p0021b068_t_t_put32(mut vm, sp_ea + 0xE0u32, 0x00000000u32)
+    p0021b068_t_t_put32(mut vm, sp_ea + 0xE4u32, 0x00000000u32)
+    p0021b068_t_t_put32(mut vm, sp_ea + 0xE8u32, 0x00000000u32)
+    p0021b068_t_t_put32(mut vm, sp_ea + 0xECu32, 0x00000000u32)
 
     let d = z_0021fb90_dispatch(
         mut vm,
@@ -1477,7 +1477,7 @@ test "ppu_0021fb90 full flow FC08 path with caller-side host calls" {
     assert d.fn_ea == 0x11111111u32
     assert d.callee_toc == 0x22222222u32
     assert d.aligned_v31_ea == 0x1020u32
-    assert t_get64(vm, sp_ea + 0x28u32) == toc_r2
+    assert p0021b068_t_t_get64(vm, sp_ea + 0x28u32) == toc_r2
 
     // Caller-side indirect call through vtable[0] returns r26 = 0.
     let mut_r26: u32 = 0u32
@@ -1487,7 +1487,7 @@ test "ppu_0021fb90 full flow FC08 path with caller-side host calls" {
     assert a.r28_ea == 0x3000u32
     assert a.flag_old == 0x00000010u32
     assert a.need_call_2881d0
-    assert t_get32(vm, 0x3000u32 + 0xB0u32) == 0x00000011u32
+    assert p0021b068_t_t_get32(vm, 0x3000u32 + 0xB0u32) == 0x00000011u32
     // Caller-side func_002881D0(r3=a.r28_ea) happens here.
 
     let c = z_0021fb90_compare(mut vm, a.r28_ea, e.toc_global, a.v31)
@@ -1498,9 +1498,9 @@ test "ppu_0021fb90 full flow FC08 path with caller-side host calls" {
     assert c.call18_r3 == 0xCAFEBABEu32
     assert c.call18_r4 == 0x3014u32
     // FDC8 wrote v31 lanes (zeros) over the object floats.
-    assert t_get32(vm, 0x3000u32 + 0x28u32) == 0u32
-    assert t_get32(vm, 0x3000u32 + 0x2Cu32) == 0u32
-    assert t_get32(vm, 0x3000u32 + 0x30u32) == 0u32
+    assert p0021b068_t_t_get32(vm, 0x3000u32 + 0x28u32) == 0u32
+    assert p0021b068_t_t_get32(vm, 0x3000u32 + 0x2Cu32) == 0u32
+    assert p0021b068_t_t_get32(vm, 0x3000u32 + 0x30u32) == 0u32
     // Caller-side func_0018A058(call18_r3, call18_r4) happens here.
 
     let t = z_0021fb90_tail(vm, obj_ea, flags, mut_r22, mut_r26)
@@ -1533,23 +1533,23 @@ test "ppu_0021fb90 full flow all-greater path and FD98 path" {
     // Scenario 1: flags=1 (even bit1 clear), F4B8 returns 1, FC08 path,
     // const 10.0 > max -> all-greater, r26=0xAB, tail byte 0 -> out_a=0xAB,
     // out_b=1, no 2881D0/18A058/21AE98 calls.
-    t_put32(mut vm, obj_ea + 0x30u32, 0x3000u32)
-    t_put32(mut vm, obj_ea + 0x34u32, 0x11111111u32)
+    p0021b068_t_t_put32(mut vm, obj_ea + 0x30u32, 0x3000u32)
+    p0021b068_t_t_put32(mut vm, obj_ea + 0x34u32, 0x11111111u32)
     vm[(obj_ea + 0x65u32).to_u64()] = 0u8
-    t_put32(mut vm, 0x3000u32 + 0xB0u32, 0x00000001u32)
-    t_put32(mut vm, 0x3000u32 + 0x18u32, 1u32)
-    t_put_f32(mut vm, 0x1200u32, 10.0f32)
-    t_put_f32(mut vm, 0x3000u32 + 0x28u32, 1.0f32)
-    t_put_f32(mut vm, 0x3000u32 + 0x2Cu32, 2.0f32)
-    t_put_f32(mut vm, 0x3000u32 + 0x30u32, 3.0f32)
+    p0021b068_t_t_put32(mut vm, 0x3000u32 + 0xB0u32, 0x00000001u32)
+    p0021b068_t_t_put32(mut vm, 0x3000u32 + 0x18u32, 1u32)
+    p0021b068_t_t_put_f32(mut vm, 0x1200u32, 10.0f32)
+    p0021b068_t_t_put_f32(mut vm, 0x3000u32 + 0x28u32, 1.0f32)
+    p0021b068_t_t_put_f32(mut vm, 0x3000u32 + 0x2Cu32, 2.0f32)
+    p0021b068_t_t_put_f32(mut vm, 0x3000u32 + 0x30u32, 3.0f32)
     let e1 = z_0021fb90_entry(vm, toc_r2, 1u32)
     assert e1.need_call_f4b8
     let p1 = z_0021fb90_probe(vm, obj_ea, sp_ea)
     assert p1.path_fc08
-    t_put32(mut vm, sp_ea + 0xE0u32, 0u32)
-    t_put32(mut vm, sp_ea + 0xE4u32, 0u32)
-    t_put32(mut vm, sp_ea + 0xE8u32, 0u32)
-    t_put32(mut vm, sp_ea + 0xECu32, 0u32)
+    p0021b068_t_t_put32(mut vm, sp_ea + 0xE0u32, 0u32)
+    p0021b068_t_t_put32(mut vm, sp_ea + 0xE4u32, 0u32)
+    p0021b068_t_t_put32(mut vm, sp_ea + 0xE8u32, 0u32)
+    p0021b068_t_t_put32(mut vm, sp_ea + 0xECu32, 0u32)
     let d1 = z_0021fb90_dispatch(mut vm, sp_ea, obj_ea, toc_r2, true, p1.e880_vec_src_ea)
     assert d1.status == PPU_0021FB90_OK
     let a1 = z_0021fb90_after_indirect_fc08(mut vm, obj_ea, d1.aligned_v31_ea)
@@ -1561,9 +1561,9 @@ test "ppu_0021fb90 full flow all-greater path and FD98 path" {
     assert c1.c6 == 8u32
     assert !c1.need_call_18a058
     // Object floats were not overwritten on the all-greater path.
-    assert t_get_f32(vm, 0x3000u32 + 0x28u32) == 1.0f32
-    assert t_get_f32(vm, 0x3000u32 + 0x2Cu32) == 2.0f32
-    assert t_get_f32(vm, 0x3000u32 + 0x30u32) == 3.0f32
+    assert p0021b068_t_t_get_f32(vm, 0x3000u32 + 0x28u32) == 1.0f32
+    assert p0021b068_t_t_get_f32(vm, 0x3000u32 + 0x2Cu32) == 2.0f32
+    assert p0021b068_t_t_get_f32(vm, 0x3000u32 + 0x30u32) == 3.0f32
     let t1 = z_0021fb90_tail(vm, obj_ea, 1u32, 1u32, 0xABu32)
     assert t1.status == PPU_0021FB90_OK
     assert t1.out_a == 0xABu8
@@ -1576,7 +1576,7 @@ test "ppu_0021fb90 full flow all-greater path and FD98 path" {
 
     // Scenario 2: FD98 path (probe == 0), flags=0 (no F4B8, r22=0),
     // indirect call returns r26=0, tail needs 0021AE98 when flags bit1 set.
-    t_put32(mut vm, obj_ea + 0x30u32, 0u32)
+    p0021b068_t_t_put32(mut vm, obj_ea + 0x30u32, 0u32)
     let e2 = z_0021fb90_entry(vm, toc_r2, 2u32)
     assert !e2.need_call_f4b8
     let p2 = z_0021fb90_probe(vm, obj_ea, sp_ea)

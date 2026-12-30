@@ -21,7 +21,7 @@ priv fn zero_alloc_003d6130_emit(
 
 @inline
 @overflow(wrap)
-priv fn t_put_be32(mut vm: [u8], off: u64, value: u32) {
+priv fn p003d6130_t_t_put_be32(mut vm: [u8], off: u64, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, off, value)
 }
 
@@ -33,7 +33,7 @@ priv fn t_put_be16(mut vm: [u8], off: u64, value: u16) {
 
 @inline
 @overflow(wrap)
-priv fn t_get_be32(vm: [u8], off: u64) -> u32 {
+priv fn p003d6130_t_t_get_be32(vm: [u8], off: u64) -> u32 {
     std.bytes.load_u32_be(vm, off)
 }
 
@@ -45,7 +45,7 @@ priv fn t_get_be16(vm: [u8], off: u64) -> u16 {
 
 @inline
 @overflow(wrap)
-priv fn t_fill(mut vm: [u8], value: u8) {
+priv fn p003d6130_t_t_fill(mut vm: [u8], value: u8) {
     let i: u64 = 0u64
     while i < vm.len() {
         vm[i] = value
@@ -77,13 +77,13 @@ priv fn t_assert_bytes_equal(a: [u8], b: [u8]) {
 @inline
 @overflow(wrap)
 priv fn t_setup_cmd(mut vm: [u8], cmd_ea: u32, cursor: u32, limit: u32) {
-    t_put_be32(mut vm, cmd_ea.to_u64() + 4u64, limit)
-    t_put_be32(mut vm, cmd_ea.to_u64() + 8u64, cursor)
+    p003d6130_t_t_put_be32(mut vm, cmd_ea.to_u64() + 4u64, limit)
+    p003d6130_t_t_put_be32(mut vm, cmd_ea.to_u64() + 8u64, cursor)
 }
 
 @inline
 @overflow(wrap)
-priv fn t_set_entry(mut vm: [u8], src_ea: u32, idx: u32, selector: u16, payload: u16) {
+priv fn p003d6130_t_t_set_entry(mut vm: [u8], src_ea: u32, idx: u32, selector: u16, payload: u16) {
     let off = src_ea.to_u64() + idx.to_u64() * 4u64
     t_put_be16(mut vm, off, selector)
     t_put_be16(mut vm, off + 2u64, payload)
@@ -116,14 +116,14 @@ test "ppu_native_003d6130 counts 0, 1, 4, 16 and 32 emit exact commands" {
     for ci in 0u64..5u64 {
         let count = counts[ci]
         let vm: [u8; 4096] = [0u8; 4096]
-        t_fill(mut vm, 0x5Au8)
+        p003d6130_t_t_fill(mut vm, 0x5Au8)
         t_setup_cmd(mut vm, cmd_ea, cursor0, limit)
 
         let i: u32 = 0u32
         while i < count {
             let selector = i.to_u16()
             let payload = (0x1000u32 + i).to_u16()
-            t_set_entry(mut vm, src_ea, i, selector, payload)
+            p003d6130_t_t_set_entry(mut vm, src_ea, i, selector, payload)
             i += 1u32
         }
 
@@ -147,8 +147,8 @@ test "ppu_native_003d6130 counts 0, 1, 4, 16 and 32 emit exact commands" {
         while j < count {
             let selector = j.to_u16()
             let payload = 0x1000u32 + j
-            assert t_get_be32(vm, out) == t_sel_word0(selector)
-            assert t_get_be32(vm, out + 4u64) == payload
+            assert p003d6130_t_t_get_be32(vm, out) == t_sel_word0(selector)
+            assert p003d6130_t_t_get_be32(vm, out + 4u64) == payload
             out += 8u64
             j += 1u32
         }
@@ -156,15 +156,15 @@ test "ppu_native_003d6130 counts 0, 1, 4, 16 and 32 emit exact commands" {
         let bit: u32 = 0u32
         while bit < 16u32 {
             if (expected_mask & (1u32 << bit)) != 0u32 {
-                assert t_get_be32(vm, out) == t_mask_word0(bit)
-                assert t_get_be32(vm, out + 4u64) == 2u32
+                assert p003d6130_t_t_get_be32(vm, out) == t_mask_word0(bit)
+                assert p003d6130_t_t_get_be32(vm, out + 4u64) == 2u32
                 out += 8u64
             }
             bit += 1u32
         }
 
         assert out == cursor0.to_u64() + total_entries * 8u64
-        assert t_get_be32(vm, cmd_ea.to_u64() + 8u64) == out.to_u32()
+        assert p003d6130_t_t_get_be32(vm, cmd_ea.to_u64() + 8u64) == out.to_u32()
 
         // Surrounding command object / output sentinels stay intact.
         assert vm[cmd_ea.to_u64()] == 0x5Au8
@@ -191,7 +191,7 @@ test "ppu_native_003d6130 counts 0, 1, 4, 16 and 32 emit exact commands" {
 
 test "ppu_native_003d6130 bit-pack edge cases" {
     let vm: [u8; 2048] = [0u8; 2048]
-    t_fill(mut vm, 0x5Au8)
+    p003d6130_t_t_fill(mut vm, 0x5Au8)
 
     let cmd_ea: u32 = 0x0080u32
     let cursor0: u32 = 0x0300u32
@@ -217,7 +217,7 @@ test "ppu_native_003d6130 bit-pack edge cases" {
     let i: u32 = 0u32
     while i < count {
         let payload = (0x1000u32 + i).to_u16()
-        t_set_entry(mut vm, src_ea, i, selectors[i.to_u64()], payload)
+        p003d6130_t_t_set_entry(mut vm, src_ea, i, selectors[i.to_u64()], payload)
         i += 1u32
     }
 
@@ -230,28 +230,28 @@ test "ppu_native_003d6130 bit-pack edge cases" {
     let out: u64 = cursor0.to_u64()
     let j: u32 = 0u32
     while j < count {
-        assert t_get_be32(vm, out) == t_sel_word0(selectors[j.to_u64()])
-        assert t_get_be32(vm, out + 4u64) == 0x1000u32 + j
+        assert p003d6130_t_t_get_be32(vm, out) == t_sel_word0(selectors[j.to_u64()])
+        assert p003d6130_t_t_get_be32(vm, out + 4u64) == 0x1000u32 + j
         out += 8u64
         j += 1u32
     }
 
     // Mask loop emits set bits in ascending order: 0, 3, 5, 15.
-    assert t_get_be32(vm, out) == t_mask_word0(0u32)
-    assert t_get_be32(vm, out + 4u64) == 2u32
+    assert p003d6130_t_t_get_be32(vm, out) == t_mask_word0(0u32)
+    assert p003d6130_t_t_get_be32(vm, out + 4u64) == 2u32
     out += 8u64
-    assert t_get_be32(vm, out) == t_mask_word0(3u32)
-    assert t_get_be32(vm, out + 4u64) == 2u32
+    assert p003d6130_t_t_get_be32(vm, out) == t_mask_word0(3u32)
+    assert p003d6130_t_t_get_be32(vm, out + 4u64) == 2u32
     out += 8u64
-    assert t_get_be32(vm, out) == t_mask_word0(5u32)
-    assert t_get_be32(vm, out + 4u64) == 2u32
+    assert p003d6130_t_t_get_be32(vm, out) == t_mask_word0(5u32)
+    assert p003d6130_t_t_get_be32(vm, out + 4u64) == 2u32
     out += 8u64
-    assert t_get_be32(vm, out) == t_mask_word0(15u32)
-    assert t_get_be32(vm, out + 4u64) == 2u32
+    assert p003d6130_t_t_get_be32(vm, out) == t_mask_word0(15u32)
+    assert p003d6130_t_t_get_be32(vm, out + 4u64) == 2u32
     out += 8u64
 
     assert out == cursor0.to_u64() + total_entries * 8u64
-    assert t_get_be32(vm, cmd_ea.to_u64() + 8u64) == out.to_u32()
+    assert p003d6130_t_t_get_be32(vm, cmd_ea.to_u64() + 8u64) == out.to_u32()
     assert vm[cursor0.to_u64() - 1u64] == 0x5Au8
     assert vm[out] == 0x5Au8
 }
@@ -262,7 +262,7 @@ test "ppu_native_003d6130 bit-pack edge cases" {
 
 test "ppu_native_003d6130 emits full 16-bit mask in ascending order" {
     let vm: [u8; 2048] = [0u8; 2048]
-    t_fill(mut vm, 0x5Au8)
+    p003d6130_t_t_fill(mut vm, 0x5Au8)
 
     let cmd_ea: u32 = 0x0080u32
     let cursor0: u32 = 0x0200u32
@@ -277,7 +277,7 @@ test "ppu_native_003d6130 emits full 16-bit mask in ascending order" {
     while i < count {
         let selector = (15u32 - i).to_u16()
         let payload = (0x2000u32 + i).to_u16()
-        t_set_entry(mut vm, src_ea, i, selector, payload)
+        p003d6130_t_t_set_entry(mut vm, src_ea, i, selector, payload)
         i += 1u32
     }
 
@@ -288,23 +288,23 @@ test "ppu_native_003d6130 emits full 16-bit mask in ascending order" {
     let j: u32 = 0u32
     while j < count {
         let selector = (15u32 - j).to_u16()
-        assert t_get_be32(vm, out) == t_sel_word0(selector)
-        assert t_get_be32(vm, out + 4u64) == 0x2000u32 + j
+        assert p003d6130_t_t_get_be32(vm, out) == t_sel_word0(selector)
+        assert p003d6130_t_t_get_be32(vm, out + 4u64) == 0x2000u32 + j
         out += 8u64
         j += 1u32
     }
 
     let bit: u32 = 0u32
     while bit < 16u32 {
-        assert t_get_be32(vm, out) == t_mask_word0(bit)
-        assert t_get_be32(vm, out + 4u64) == 2u32
+        assert p003d6130_t_t_get_be32(vm, out) == t_mask_word0(bit)
+        assert p003d6130_t_t_get_be32(vm, out + 4u64) == 2u32
         out += 8u64
         bit += 1u32
     }
 
     // 16 source entries + 16 mask entries = 256 bytes.
     assert out == cursor0.to_u64() + 256u64
-    assert t_get_be32(vm, cmd_ea.to_u64() + 8u64) == cursor0 + 256u32
+    assert p003d6130_t_t_get_be32(vm, cmd_ea.to_u64() + 8u64) == cursor0 + 256u32
     assert vm[cursor0.to_u64() - 1u64] == 0x5Au8
     assert vm[out] == 0x5Au8
 }
@@ -320,55 +320,55 @@ test "ppu_native_003d6130 overflow and OOB never mutate vm" {
     let src_ea: u32 = 0x0300u32
 
     // (a) Command object header itself is out of bounds.
-    t_fill(mut vm, 0x5Au8)
+    p003d6130_t_t_fill(mut vm, 0x5Au8)
     t_copy_bytes(mut snapshot, vm)
     assert native_ppu_003d6130_emit(mut vm, 4090u32, 0u32, 0u32) == 0i32
     t_assert_bytes_equal(vm, snapshot)
 
     // (b) Hot-path guard fails: cursor + 0x80 > limit.
-    t_fill(mut vm, 0x5Au8)
+    p003d6130_t_t_fill(mut vm, 0x5Au8)
     t_setup_cmd(mut vm, cmd_ea, 0x0200u32, 0x027Fu32)
-    t_set_entry(mut vm, src_ea, 0u32, 0x0000u16, 0x1234u16)
+    p003d6130_t_t_set_entry(mut vm, src_ea, 0u32, 0x0000u16, 0x1234u16)
     t_copy_bytes(mut snapshot, vm)
     assert native_ppu_003d6130_emit(mut vm, cmd_ea, 1u32, src_ea) == 0i32
     t_assert_bytes_equal(vm, snapshot)
 
     // (c) cursor + 0x80 must not be accepted through a 32-bit wrap.
-    t_fill(mut vm, 0x5Au8)
+    p003d6130_t_t_fill(mut vm, 0x5Au8)
     t_setup_cmd(mut vm, cmd_ea, 0xFFFFFFF0u32, 0xFFFFFFFFu32)
     t_copy_bytes(mut snapshot, vm)
     assert native_ppu_003d6130_emit(mut vm, cmd_ea, 0u32, src_ea) == 0i32
     t_assert_bytes_equal(vm, snapshot)
 
     // (d) Source records run past the end of vm.
-    t_fill(mut vm, 0x5Au8)
+    p003d6130_t_t_fill(mut vm, 0x5Au8)
     t_setup_cmd(mut vm, cmd_ea, 0x0200u32, 0x03FFu32)
     t_copy_bytes(mut snapshot, vm)
     assert native_ppu_003d6130_emit(mut vm, cmd_ea, 2u32, 4092u32) == 0i32
     t_assert_bytes_equal(vm, snapshot)
 
     // (e) Destination first-loop write runs past the end of vm.
-    t_fill(mut vm, 0x5Au8)
+    p003d6130_t_t_fill(mut vm, 0x5Au8)
     t_setup_cmd(mut vm, cmd_ea, 4092u32, 0xFFFFFFFFu32)
-    t_set_entry(mut vm, src_ea, 0u32, 0x0020u16, 0x1234u16)
+    p003d6130_t_t_set_entry(mut vm, src_ea, 0u32, 0x0020u16, 0x1234u16)
     t_copy_bytes(mut snapshot, vm)
     assert native_ppu_003d6130_emit(mut vm, cmd_ea, 1u32, src_ea) == 0i32
     t_assert_bytes_equal(vm, snapshot)
 
     // (f) First-loop writes fit, but mask-loop writes run past vm.
-    t_fill(mut vm, 0x5Au8)
+    p003d6130_t_t_fill(mut vm, 0x5Au8)
     t_setup_cmd(mut vm, cmd_ea, 4088u32, 0xFFFFFFFFu32)
-    t_set_entry(mut vm, src_ea, 0u32, 0x0000u16, 0x1234u16)
+    p003d6130_t_t_set_entry(mut vm, src_ea, 0u32, 0x0000u16, 0x1234u16)
     t_copy_bytes(mut snapshot, vm)
     assert native_ppu_003d6130_emit(mut vm, cmd_ea, 1u32, src_ea) == 0i32
     t_assert_bytes_equal(vm, snapshot)
 
     // (g) Output fits in vm but exceeds the command-buffer limit.
-    t_fill(mut vm, 0x5Au8)
+    p003d6130_t_t_fill(mut vm, 0x5Au8)
     t_setup_cmd(mut vm, cmd_ea, 0x0400u32, 0x0480u32)
     let i: u32 = 0u32
     while i < 16u32 {
-        t_set_entry(mut vm, 0x0800u32, i, i.to_u16(), (0x3000u32 + i).to_u16())
+        p003d6130_t_t_set_entry(mut vm, 0x0800u32, i, i.to_u16(), (0x3000u32 + i).to_u16())
         i += 1u32
     }
     t_copy_bytes(mut snapshot, vm)
@@ -383,7 +383,7 @@ test "ppu_native_003d6130 overflow and OOB never mutate vm" {
 test "ppu_native_003d6130 accepts exact limit and vm boundary fits" {
     // (a) 16 emitted commands = 128 bytes; cursor + 0x80 == limit == vm end.
     let vm: [u8; 1024] = [0u8; 1024]
-    t_fill(mut vm, 0x5Au8)
+    p003d6130_t_t_fill(mut vm, 0x5Au8)
     let cmd_ea: u32 = 0x0040u32
     let src_ea: u32 = 0x0100u32
     let cursor0: u32 = 896u32
@@ -391,28 +391,28 @@ test "ppu_native_003d6130 accepts exact limit and vm boundary fits" {
 
     let i: u32 = 0u32
     while i < 8u32 {
-        t_set_entry(mut vm, src_ea, i, i.to_u16(), (0x4000u32 + i).to_u16())
+        p003d6130_t_t_set_entry(mut vm, src_ea, i, i.to_u16(), (0x4000u32 + i).to_u16())
         i += 1u32
     }
 
     assert native_ppu_003d6130_emit(mut vm, cmd_ea, 8u32, src_ea) == 1i32
-    assert t_get_be32(vm, cmd_ea.to_u64() + 8u64) == 1024u32
+    assert p003d6130_t_t_get_be32(vm, cmd_ea.to_u64() + 8u64) == 1024u32
     assert vm[cursor0.to_u64() - 1u64] == 0x5Au8
-    assert t_get_be32(vm, 1016u64) == t_mask_word0(7u32)
-    assert t_get_be32(vm, 1020u64) == 2u32
+    assert p003d6130_t_t_get_be32(vm, 1016u64) == t_mask_word0(7u32)
+    assert p003d6130_t_t_get_be32(vm, 1020u64) == 2u32
 
     // (b) Output ends exactly at vm.len() while limit is larger.
     let vm2: [u8; 1024] = [0u8; 1024]
-    t_fill(mut vm2, 0x5Au8)
+    p003d6130_t_t_fill(mut vm2, 0x5Au8)
     let cursor2: u32 = 1016u32
     t_setup_cmd(mut vm2, cmd_ea, cursor2, 0xFFFFFFFFu32)
-    t_set_entry(mut vm2, src_ea, 0u32, 0x0020u16, 0xBEEFu16)
+    p003d6130_t_t_set_entry(mut vm2, src_ea, 0u32, 0x0020u16, 0xBEEFu16)
 
     assert native_ppu_003d6130_emit(mut vm2, cmd_ea, 1u32, src_ea) == 1i32
-    assert t_get_be32(vm2, cmd_ea.to_u64() + 8u64) == 1024u32
+    assert p003d6130_t_t_get_be32(vm2, cmd_ea.to_u64() + 8u64) == 1024u32
     assert vm2[1015u64] == 0x5Au8
-    assert t_get_be32(vm2, 1016u64) == t_sel_word0(0x0020u16)
-    assert t_get_be32(vm2, 1020u64) == 0xBEEFu32
+    assert p003d6130_t_t_get_be32(vm2, 1016u64) == t_sel_word0(0x0020u16)
+    assert p003d6130_t_t_get_be32(vm2, 1020u64) == 0xBEEFu32
 }
 
 // ----------------------------------------------------------------------------
@@ -421,29 +421,29 @@ test "ppu_native_003d6130 accepts exact limit and vm boundary fits" {
 
 test "ppu_native_003d6130 runs under @budget(max_heap_allocs: 0)" {
     let vm: [u8; 1024] = [0u8; 1024]
-    t_fill(mut vm, 0x5Au8)
+    p003d6130_t_t_fill(mut vm, 0x5Au8)
 
     let cmd_ea: u32 = 0x0040u32
     let cursor0: u32 = 0x0200u32
     let limit: u32 = 0x03FFu32
     let src_ea: u32 = 0x0100u32
     t_setup_cmd(mut vm, cmd_ea, cursor0, limit)
-    t_set_entry(mut vm, src_ea, 0u32, 0x0000u16, 0x1234u16)
-    t_set_entry(mut vm, src_ea, 1u32, 0x0003u16, 0x5678u16)
+    p003d6130_t_t_set_entry(mut vm, src_ea, 0u32, 0x0000u16, 0x1234u16)
+    p003d6130_t_t_set_entry(mut vm, src_ea, 1u32, 0x0003u16, 0x5678u16)
 
     let rc = zero_alloc_003d6130_emit(mut vm, cmd_ea, 2u32, src_ea)
     assert rc == 1i32
-    assert t_get_be32(vm, cmd_ea.to_u64() + 8u64) == cursor0 + 32u32
-    assert t_get_be32(vm, cursor0.to_u64()) == t_sel_word0(0x0000u16)
-    assert t_get_be32(vm, cursor0.to_u64() + 4u64) == 0x1234u32
-    assert t_get_be32(vm, cursor0.to_u64() + 8u64) == t_sel_word0(0x0003u16)
-    assert t_get_be32(vm, cursor0.to_u64() + 12u64) == 0x5678u32
-    assert t_get_be32(vm, cursor0.to_u64() + 16u64) == t_mask_word0(0u32)
-    assert t_get_be32(vm, cursor0.to_u64() + 20u64) == 2u32
-    assert t_get_be32(vm, cursor0.to_u64() + 24u64) == t_mask_word0(3u32)
-    assert t_get_be32(vm, cursor0.to_u64() + 28u64) == 2u32
+    assert p003d6130_t_t_get_be32(vm, cmd_ea.to_u64() + 8u64) == cursor0 + 32u32
+    assert p003d6130_t_t_get_be32(vm, cursor0.to_u64()) == t_sel_word0(0x0000u16)
+    assert p003d6130_t_t_get_be32(vm, cursor0.to_u64() + 4u64) == 0x1234u32
+    assert p003d6130_t_t_get_be32(vm, cursor0.to_u64() + 8u64) == t_sel_word0(0x0003u16)
+    assert p003d6130_t_t_get_be32(vm, cursor0.to_u64() + 12u64) == 0x5678u32
+    assert p003d6130_t_t_get_be32(vm, cursor0.to_u64() + 16u64) == t_mask_word0(0u32)
+    assert p003d6130_t_t_get_be32(vm, cursor0.to_u64() + 20u64) == 2u32
+    assert p003d6130_t_t_get_be32(vm, cursor0.to_u64() + 24u64) == t_mask_word0(3u32)
+    assert p003d6130_t_t_get_be32(vm, cursor0.to_u64() + 28u64) == 2u32
 
     // Failure path also stays inside the zero-allocation budget.
-    t_put_be32(mut vm, cmd_ea.to_u64() + 4u64, 0x0200u32)
+    p003d6130_t_t_put_be32(mut vm, cmd_ea.to_u64() + 4u64, 0x0200u32)
     assert zero_alloc_003d6130_emit(mut vm, cmd_ea, 2u32, src_ea) == 0i32
 }

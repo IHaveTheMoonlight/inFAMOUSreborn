@@ -108,7 +108,7 @@ priv fn t_table_ea(ptr: u32, bucket_index: u32, key: u8) -> u32 {
 
 @inline
 @overflow(wrap)
-priv fn t_fill(mut vm: [u8], value: u8) {
+priv fn p00207d10_t_t_fill(mut vm: [u8], value: u8) {
     let i: u64 = 0u64
     while i < vm.len() {
         vm[i] = value
@@ -135,7 +135,7 @@ priv fn t_all_byte(vm: [u8], value: u8) -> bool {
 
 test "00207d10 sorted insertion orders entries and updates big-endian table slots" {
     let vm: [u8; 16384] = [0u8; 16384]
-    t_fill(mut vm, 0x5Au8)
+    p00207d10_t_t_fill(mut vm, 0x5Au8)
 
     let base: u32 = 0x1000u32
     let bucket: u32 = 3u32
@@ -222,7 +222,7 @@ test "00207d10 same-key insertion skips the external key-change reload path" {
 
 test "00207d10 empty single and sorted arrays are no-ops" {
     let vm: [u8; 2048] = [0u8; 2048]
-    t_fill(mut vm, 0x5Au8)
+    p00207d10_t_t_fill(mut vm, 0x5Au8)
     let base: u32 = 0x100u32
 
     // Entry 0 is only needed for its +4 f32 read; nothing should be written.
@@ -301,7 +301,7 @@ test "00207d10 handles infinities as ordered values" {
 
 test "00207d10 writes big-endian u16 indices above 255" {
     let vm: [u8; 8192] = [0u8; 8192]
-    t_fill(mut vm, 0x5Au8)
+    p00207d10_t_t_fill(mut vm, 0x5Au8)
     let base: u32 = 0x100u32
     let ptr: u32 = 0x1800u32
     let bucket: u32 = 0u32
@@ -343,7 +343,7 @@ test "00207d10 writes big-endian u16 indices above 255" {
 
 test "00207d10 wraps bucket table offsets and guest addresses modulo 2^32" {
     let vm: [u8; 4096] = [0u8; 4096]
-    t_fill(mut vm, 0x5Au8)
+    p00207d10_t_t_fill(mut vm, 0x5Au8)
     let base: u32 = 0x100u32
     let end = base + 24u32
     // ptr + 0x70 wraps to 0x30; ptr + 0x72 wraps to 0x32.
@@ -363,7 +363,7 @@ test "00207d10 wraps bucket table offsets and guest addresses modulo 2^32" {
 
     // bucket_index 0x40000000 shifts out; only key*2 + 0x70 remains.
     let vm2: [u8; 4096] = [0u8; 4096]
-    t_fill(mut vm2, 0x5Au8)
+    p00207d10_t_t_fill(mut vm2, 0x5Au8)
     t_set_entry(mut vm2, base, 5u8, 0x01u8, 0x02u8, 0x00u8, 0x40000000u32, 0x800u32)
     t_set_entry(mut vm2, base + 12u32, 6u8, 0x03u8, 0x04u8, 0x00u8, 0x3F800000u32, 0x800u32)
     assert z00207_sorted_insert(mut vm2, base, end, 0x40000000u32) == 1u32
@@ -373,7 +373,7 @@ test "00207d10 wraps bucket table offsets and guest addresses modulo 2^32" {
 
 test "00207d10 handles base address zero with 32-bit wrap arithmetic" {
     let vm: [u8; 1024] = [0u8; 1024]
-    t_fill(mut vm, 0x5Au8)
+    p00207d10_t_t_fill(mut vm, 0x5Au8)
     // Entry 0 at guest offset 0; its backward address wraps to 0xFFFFFFF4.
     t_set_entry(mut vm, 0u32, 0u8, 0x10u8, 0x11u8, 0x00u8, 0x40000000u32, 0x100u32)
     t_set_entry(mut vm, 12u32, 1u8, 0x20u8, 0x21u8, 0x00u8, 0x3F800000u32, 0x100u32)
@@ -390,7 +390,7 @@ test "00207d10 handles base address zero with 32-bit wrap arithmetic" {
 
 test "00207d10 rejects invalid base/end ranges without writes" {
     let vm: [u8; 256] = [0u8; 256]
-    t_fill(mut vm, 0x5Au8)
+    p00207d10_t_t_fill(mut vm, 0x5Au8)
 
     // Entire array outside vm.
     assert z00207_sorted_insert(mut vm, 0x1000u32, 0x1010u32, 0u32) == 0u32
@@ -407,7 +407,7 @@ test "00207d10 rejects invalid base/end ranges without writes" {
 
 test "00207d10 stops cleanly when end extends past vm" {
     let vm: [u8; 4096] = [0u8; 4096]
-    t_fill(mut vm, 0x5Au8)
+    p00207d10_t_t_fill(mut vm, 0x5Au8)
     let base: u32 = 0xFE8u32 // two entries occupy 0xFE8..0x1000 exactly.
     t_set_entry(mut vm, base, 0u8, 0x10u8, 0x11u8, 0x00u8, 0x40000000u32, 0x100u32) // 2.0
     t_set_entry(mut vm, base + 12u32, 1u8, 0x20u8, 0x21u8, 0x00u8, 0x3F800000u32, 0x110u32) // 1.0
@@ -421,7 +421,7 @@ test "00207d10 stops cleanly when end extends past vm" {
 
 test "00207d10 aborts before mutation when a table pointer is out of bounds" {
     let vm: [u8; 512] = [0u8; 512]
-    t_fill(mut vm, 0x5Au8)
+    p00207d10_t_t_fill(mut vm, 0x5Au8)
     let base: u32 = 0x100u32
     let end = base + 24u32
     // Previous entry's table pointer points outside vm.
@@ -436,7 +436,7 @@ test "00207d10 aborts before mutation when a table pointer is out of bounds" {
 
     // Table target one byte before the end of vm is also rejected atomically.
     let vm2: [u8; 512] = [0u8; 512]
-    t_fill(mut vm2, 0x5Au8)
+    p00207d10_t_t_fill(mut vm2, 0x5Au8)
     // table_ea = 0x1FF + 0x70 = 0x26F? Instead set ptr so ptr + 0x70 = 511.
     let edge_ptr: u32 = 511u32 - 0x70u32
     t_set_entry(mut vm2, base, 0u8, 0x10u8, 0x11u8, 0x00u8, 0x40000000u32, edge_ptr)
@@ -447,7 +447,7 @@ test "00207d10 aborts before mutation when a table pointer is out of bounds" {
     // A table slot whose final byte is the last byte of vm is rejected, while
     // a slot ending exactly at vm.len() is accepted.
     let vm2: [u8; 512] = [0u8; 512]
-    t_fill(mut vm2, 0x5Au8)
+    p00207d10_t_t_fill(mut vm2, 0x5Au8)
     // table_ea = 0x1FF + 0x70 = 0x26F? Instead set ptr so ptr + 0x70 = 511.
     let edge_ptr: u32 = 511u32 - 0x70u32
     t_set_entry(mut vm2, base, 0u8, 0x10u8, 0x11u8, 0x00u8, 0x40000000u32, edge_ptr)
@@ -458,7 +458,7 @@ test "00207d10 aborts before mutation when a table pointer is out of bounds" {
     assert vm2[511u64] == 0x5Au8
 
     let vm3: [u8; 512] = [0u8; 512]
-    t_fill(mut vm3, 0x5Au8)
+    p00207d10_t_t_fill(mut vm3, 0x5Au8)
     let last_valid_ptr: u32 = 510u32 - 0x70u32 // table_ea = 510, two bytes 510..512
     t_set_entry(mut vm3, base, 0u8, 0x10u8, 0x11u8, 0x00u8, 0x40000000u32, last_valid_ptr)
     t_set_entry(mut vm3, base + 12u32, 0u8, 0x20u8, 0x21u8, 0x00u8, 0x3F800000u32, last_valid_ptr)
@@ -522,7 +522,7 @@ test "00207d10 memmove handles forward, backward overlap, zero length and OOB" {
 
     // Out-of-bounds source/destination returns false without partial writes.
     let vm4: [u8; 32] = [0u8; 32]
-    t_fill(mut vm4, 0x5Au8)
+    p00207d10_t_t_fill(mut vm4, 0x5Au8)
     assert !z00207_memmove(mut vm4, 28u32, 0u32, 8u32)
     assert !z00207_memmove(mut vm4, 0u32, 28u32, 8u32)
     assert !z00207_memmove(mut vm4, 0x100u32, 0u32, 4u32)

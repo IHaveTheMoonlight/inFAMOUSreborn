@@ -6,12 +6,12 @@ namespace infamous_recompiled
 // ============================================================================
 
 priv const T_OBJ: u32 = 0x0100u32
-priv const T_STATE: u32 = 0x0800u32
+priv const p003f2ea0_t_T_STATE: u32 = 0x0800u32
 priv const T3_TOC: u32 = 0x7D74u32 // T3_TOC - 0x7974 == 0x0400
 priv const T3_TOC_FIELD: u64 = 0x0400u64
 priv const T3_GLOBAL_FIELD: u64 = 0x0600u64
 
-// --- 003F2EA0 mock state layout (relative to T_STATE) -----------------------
+// --- 003F2EA0 mock state layout (relative to p003f2ea0_t_T_STATE) -----------------------
 priv const S2_C0660: u32 = 0x00u32
 priv const S2_C04A8: u32 = 0x04u32
 priv const S2_C02F0: u32 = 0x08u32
@@ -76,13 +76,13 @@ priv const C3_PROBE_AFTER_TIMEOUT2: u32 = 1u32 << 4u32
 @inline
 @overflow(wrap)
 priv fn t_state_ld(vm: [u8], off: u32) -> u32 {
-    std.bytes.load_u32_be(vm, T_STATE.to_u64() + off.to_u64())
+    std.bytes.load_u32_be(vm, p003f2ea0_t_T_STATE.to_u64() + off.to_u64())
 }
 
 @inline
 @overflow(wrap)
 priv fn t_state_st(mut vm: [u8], off: u32, value: u32) {
-    std.bytes.store_u32_be_slice(mut vm, T_STATE.to_u64() + off.to_u64(), value)
+    std.bytes.store_u32_be_slice(mut vm, p003f2ea0_t_T_STATE.to_u64() + off.to_u64(), value)
 }
 
 @inline
@@ -222,7 +222,7 @@ priv fn t2ea0_mock_2e58(mut vm: [u8], obj_ea: u32) -> bool {
 @overflow(wrap)
 priv fn t2ea0_init(mut vm: [u8]) {
     t_zero_region(mut vm, T_OBJ, 0x80u64)
-    t_zero_region(mut vm, T_STATE, 0x100u64)
+    t_zero_region(mut vm, p003f2ea0_t_T_STATE, 0x100u64)
     t_obj_st(mut vm, 0x20u32, 0x100u32)
     t_obj_st(mut vm, 0x24u32, 0x200u32)
     t_obj_st(mut vm, 0x2Cu32, 0x1000u32)
@@ -770,7 +770,7 @@ priv fn zero_alloc_003f3890(
 @overflow(wrap)
 priv fn t3890_init(mut vm: [u8]) {
     t_zero_region(mut vm, T_OBJ, 0xD0u64)
-    t_zero_region(mut vm, T_STATE, 0x20u64)
+    t_zero_region(mut vm, p003f2ea0_t_T_STATE, 0x20u64)
     t_obj_st(mut vm, 0xBCu32, 0u32)
     t_obj_st(mut vm, 0xC0u32, 0u32)
 }
@@ -905,7 +905,7 @@ priv fn t3b28_noop_timeout(mut _vm: [u8], _r3: u32, _r4: u32, _r5: u32, _r6: u32
 @overflow(wrap)
 priv fn t3b28_init(mut vm: [u8]) {
     t_zero_region(mut vm, T_OBJ, 0xD0u64)
-    t_zero_region(mut vm, T_STATE, 0x40u64)
+    t_zero_region(mut vm, p003f2ea0_t_T_STATE, 0x40u64)
     // TOC slot at 0x400 holds global object pointer 0x85FC, whose -0x7FFC
     // field is at 0x600 and holds 0xDEADBEEF.
     std.bytes.store_u32_be_slice(mut vm, T3_TOC_FIELD, 0x85FCu32)

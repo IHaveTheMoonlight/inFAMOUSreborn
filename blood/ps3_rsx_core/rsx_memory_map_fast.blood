@@ -1,0 +1,222 @@
+// Kernel: PS3 RSX IO/VRAM address translation and tile-region lookup.
+// Reference: blood/ps3_rsx_core/gcm_sys.blood#populate_offset_table
+//            blood/ps3_rsx_core/gcm_sys.blood#io_offset_to_address
+//            blood/ps3_rsx_core/gcm_sys.blood#resolve_located
+// Test: blood/ps3_rsx_core/rsx_memory_map_fast_tests.blood
+namespace ps3_rsx_core
+
+// ============================================================================
+// Portable PS3 RSX IO/VRAM memory-map kernels (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation kernels built from portable scalar
+// operations over plain slices. No architecture-, SIMD- or GPU-vendor-specific
+// code is used; every kernel validates slice bounds before touching memory.
+//
+// PS3 RSX offset-table layout (matches gcm_sys.blood populate_offset_table):
+//   - The IO address space is divided into 1 MiB pages.
+//   - ea_table[io_page] holds the mapped EA page number (u16), or 0xFFFF when
+//     the page is unmapped.
+//   - Translating an IO offset yields:
+//         (ea_table[io >> 20] << 20) | (io & 0xFFFFF)
+//     and 0xFFFFFFFF when the page is unmapped or outside the table.
+//   - VRAM (CELL_GCM_LOCATION_LOCAL == 0) is resolved directly as
+//     vram_base + offset (the default vram_base is 0xC0000000), while main
+//     memory (CELL_GCM_LOCATION_MAIN == 1) resolves through the IO table.
+// ============================================================================
+
+priv const RSX_MM_PAGE_SHIFT: u32 = 20u32
+priv const RSX_MM_PAGE_MASK: u32 = 0xFFFFFu32
+priv const RSX_MM_TABLE_PAGES: u64 = 4096u64
+priv const RSX_MM_UNMAPPED_PAGE: u16 = 0xFFFFu16
+priv const RSX_MM_UNMAPPED_EA: u32 = 0xFFFFFFFFu32
+
+// ----------------------------------------------------------------------------
+// 1. Batch IO-offset -> EA translation
+//
+// Translates `count` RSX IO offsets through the 1 MiB page table in a single
+// pass. Unmapped pages (0xFFFF) and pages past the end of `ea_table` produce
+// 0xFFFFFFFF without aborting the batch.
+//
+// Returns the number of translated entries (`count`), or -1 when `count`
+// exceeds `io_offsets`/`out_eas` bounds or cannot fit an i32 result.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_io_to_ea_batch(
+    ea_table: [u16],
+    io_offsets: [u32],
+    count: u32,
+    mut out_eas: [u32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n > io_offsets.len() || n > out_eas.len() {
+        return -1i32
+    }
+
+    let table_len = ea_table.len()
+    let i: u64 = 0u64
+    while i < n {
+        let io = io_offsets[i]
+        let page = (io >> RSX_MM_PAGE_SHIFT).to_u64()
+        if page < table_len {
+            let ea_page = ea_table[page]
+            if ea_page != RSX_MM_UNMAPPED_PAGE {
+                out_eas[i] = (ea_page.to_u32() << RSX_MM_PAGE_SHIFT)
+                    | (io & RSX_MM_PAGE_MASK)
+                i += 1u64
+                continue
+            }
+        }
+        out_eas[i] = RSX_MM_UNMAPPED_EA
+        i += 1u64
+    }
+    n.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. Located address -> EA translation
+//
+// `location == CELL_GCM_LOCATION_LOCAL (0)` resolves `offset` directly in
+// local VRAM as `vram_base + offset` (wrapping). `location ==
+// CELL_GCM_LOCATION_MAIN (1)` treats `offset` as an IO offset and looks it up
+// in `ea_table`. Any other location, an unmapped 0xFFFF page or an out-of-range
+// page returns 0xFFFFFFFF.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_addr_to_ea(
+    location: u32,
+    offset: u32,
+    vram_base: u32,
+    ea_table: [u16],
+) -> u32 {
+    if location == CELL_GCM_LOCATION_LOCAL {
+        return vram_base + offset
+    }
+    if location != CELL_GCM_LOCATION_MAIN {
+        return RSX_MM_UNMAPPED_EA
+    }
+
+    let page = (offset >> RSX_MM_PAGE_SHIFT).to_u64()
+    if page >= ea_table.len() {
+        return RSX_MM_UNMAPPED_EA
+    }
+    let ea_page = ea_table[page]
+    if ea_page == RSX_MM_UNMAPPED_PAGE {
+        return RSX_MM_UNMAPPED_EA
+    }
+    (ea_page.to_u32() << RSX_MM_PAGE_SHIFT) | (offset & RSX_MM_PAGE_MASK)
+}
+
+// ----------------------------------------------------------------------------
+// 3. Map a contiguous 1 MiB-aligned IO range into the EA page table
+//
+// Mirrors gcm_sys.blood `populate_offset_table`: for each page `i` in the
+// range, writes `ea_table[io_page + i] = ea_page + i`. Both ends must be
+// 1 MiB aligned, `size_bytes` must be a non-zero multiple of 1 MiB, the IO page
+// range must fit inside `ea_table[0..4096]`, and the EA page range must stay
+// within the 32-bit EA page space.
+//
+// Returns the number of mapped 1 MiB pages, or -1 on misalignment or OOB
+// (without modifying the table).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_io_map_range(
+    mut ea_table: [u16],
+    io_start: u32,
+    ea_start: u32,
+    size_bytes: u32,
+) -> i32 {
+    if size_bytes == 0u32 {
+        return -1i32
+    }
+    if (size_bytes & RSX_MM_PAGE_MASK) != 0u32 {
+        return -1i32
+    }
+    if (io_start & RSX_MM_PAGE_MASK) != 0u32
+        || (ea_start & RSX_MM_PAGE_MASK) != 0u32
+    {
+        return -1i32
+    }
+
+    let pages = (size_bytes >> RSX_MM_PAGE_SHIFT).to_u64()
+    if pages == 0u64 || pages > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let io_page = (io_start >> RSX_MM_PAGE_SHIFT).to_u64()
+    let ea_page = (ea_start >> RSX_MM_PAGE_SHIFT).to_u64()
+
+    let table_len = ea_table.len()
+    let table_cap = if table_len < RSX_MM_TABLE_PAGES {
+        table_len
+    } else {
+        RSX_MM_TABLE_PAGES
+    }
+    if io_page >= table_cap || pages > table_cap - io_page {
+        return -1i32
+    }
+    if ea_page >= RSX_MM_TABLE_PAGES
+        || pages > RSX_MM_TABLE_PAGES - ea_page
+    {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < pages {
+        ea_table[io_page + i] = (ea_page + i).to_u16()
+        i += 1u64
+    }
+    pages.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 4. Find the RSX tiled memory region containing an offset
+//
+// Scans `tile_count` tile descriptors in order. A tile matches when it is
+// enabled (`tile_en[i] != 0`), has non-zero size, and
+// `tile_bases[i] <= offset < tile_bases[i] + tile_sizes[i]` (evaluated without
+// 32-bit overflow).
+//
+// Returns the matching tile index in 0..tile_count-1, or -1 when the offset
+// is linear/untiled, all matching tiles are disabled, or `tile_count` exceeds
+// any descriptor slice.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_find_tile_region(
+    tile_bases: [u32],
+    tile_sizes: [u32],
+    tile_en: [u8],
+    tile_count: u32,
+    offset: u32,
+) -> i32 {
+    let n = tile_count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n > tile_bases.len() || n > tile_sizes.len() || n > tile_en.len() {
+        return -1i32
+    }
+
+    let off = offset.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if tile_en[i] != 0u8 {
+            let base = tile_bases[i].to_u64()
+            let size = tile_sizes[i].to_u64()
+            if size != 0u64 && off >= base && off - base < size {
+                return i.to_i32()
+            }
+        }
+        i += 1u64
+    }
+    -1i32
+}

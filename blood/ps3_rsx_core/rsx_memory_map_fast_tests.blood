@@ -1,0 +1,526 @@
+namespace ps3_rsx_core
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// rsx_memory_map_fast.blood
+// ============================================================================
+
+@overflow(wrap)
+priv fn rsx_mm_t_fill_table(mut table: [u16], value: u16) {
+    let i: u64 = 0u64
+    while i < table.len() {
+        table[i] = value
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1. Batch IO-offset -> EA translation
+// ----------------------------------------------------------------------------
+
+test "rsx_memory_map io_to_ea_batch maps pages and reports unmapped" {
+    let table: [u16; 4096] = [0xFFFFu16; 4096]
+    table[0u64] = 0x123u16
+    table[1u64] = 0x001u16
+    table[5u64] = 0xFFEu16
+    table[7u64] = 0x000u16
+    table[4095u64] = 0xABCu16
+
+    let io: [u32; 10] = [
+        0x00000000u32,
+        0x000ABCDEu32,
+        0x000FFFFFu32,
+        0x001FFFFFu32,
+        0x00200000u32,
+        0x00512345u32,
+        0x00712345u32,
+        0xFFF00000u32,
+        0xFFFABCDEu32,
+        0x00300000u32,
+    ]
+    let out: [u32; 16] = [0xDEADBEEFu32; 16]
+    let rc = native_rsx_io_to_ea_batch(table, io, 10u32, mut out)
+    assert rc == 10i32
+    assert out[0u64] == 0x12300000u32
+    assert out[1u64] == 0x123ABCDEu32
+    assert out[2u64] == 0x123FFFFFu32
+    assert out[3u64] == 0x001FFFFFu32
+    assert out[4u64] == 0xFFFFFFFFu32
+    assert out[5u64] == 0xFFE12345u32
+    assert out[6u64] == 0x00012345u32
+    assert out[7u64] == 0xABC00000u32
+    assert out[8u64] == 0xABCABCDEu32
+    assert out[9u64] == 0xFFFFFFFFu32
+    let k: u64 = 10u64
+    while k < 16u64 {
+        assert out[k] == 0xDEADBEEFu32
+        k += 1u64
+    }
+
+    // Partial batch only writes the requested prefix.
+    let out2: [u32; 16] = [0xCAFEBABEu32; 16]
+    assert native_rsx_io_to_ea_batch(table, io, 3u32, mut out2) == 3i32
+    assert out2[0u64] == 0x12300000u32
+    assert out2[1u64] == 0x123ABCDEu32
+    assert out2[2u64] == 0x123FFFFFu32
+    let j: u64 = 3u64
+    while j < 16u64 {
+        assert out2[j] == 0xCAFEBABEu32
+        j += 1u64
+    }
+
+    // Zero count succeeds without touching the output.
+    let out3: [u32; 4] = [0x11112222u32; 4]
+    assert native_rsx_io_to_ea_batch(table, io, 0u32, mut out3) == 0i32
+    assert out3[0u64] == 0x11112222u32
+    assert out3[3u64] == 0x11112222u32
+}
+
+test "rsx_memory_map io_to_ea_batch handles short/empty tables as OOB" {
+    let table: [u16; 4] = [0xFFFFu16; 4]
+    table[0u64] = 0x222u16
+    table[3u64] = 0x333u16
+    let io: [u32; 4] = [
+        0x00000001u32,
+        0x00400000u32,
+        0x003FFFFFu32,
+        0xFFF00000u32,
+    ]
+    let out: [u32; 4] = [0u32; 4]
+    assert native_rsx_io_to_ea_batch(table, io, 4u32, mut out) == 4i32
+    assert out[0u64] == 0x22200001u32
+    assert out[1u64] == 0xFFFFFFFFu32
+    assert out[2u64] == 0x333FFFFFu32
+    assert out[3u64] == 0xFFFFFFFFu32
+
+    // An empty table reports every page as unmapped instead of indexing OOB.
+    let empty: [u16; 0] = []
+    let io1: [u32; 1] = [0x00000000u32]
+    let out1: [u32; 1] = [0x12345678u32]
+    assert native_rsx_io_to_ea_batch(empty, io1, 1u32, mut out1) == 1i32
+    assert out1[0u64] == 0xFFFFFFFFu32
+}
+
+test "rsx_memory_map io_to_ea_batch rejects OOB count and slices" {
+    let table: [u16; 4] = [0xFFFFu16; 4]
+    let io: [u32; 4] = [0u32; 4]
+    let out: [u32; 4] = [0xAAAA5555u32; 4]
+
+    // count larger than io_offsets.
+    assert native_rsx_io_to_ea_batch(table, io, 5u32, mut out) == -1i32
+    assert out[0u64] == 0xAAAA5555u32
+    assert out[3u64] == 0xAAAA5555u32
+
+    // count larger than out_eas.
+    let io2: [u32; 4] = [0u32; 4]
+    let out2: [u32; 2] = [0xBBBB6666u32; 2]
+    assert native_rsx_io_to_ea_batch(table, io2, 3u32, mut out2) == -1i32
+    assert out2[0u64] == 0xBBBB6666u32
+    assert out2[1u64] == 0xBBBB6666u32
+
+    // count larger than io_offsets when output is large enough.
+    let io3: [u32; 2] = [0u32; 2]
+    let out3: [u32; 4] = [0xCCCC7777u32; 4]
+    assert native_rsx_io_to_ea_batch(table, io3, 3u32, mut out3) == -1i32
+    assert out3[0u64] == 0xCCCC7777u32
+
+    // Counts above i32 range are rejected.
+    assert native_rsx_io_to_ea_batch(table, io, 0x80000000u32, mut out) == -1i32
+    assert native_rsx_io_to_ea_batch(table, io, 0x7FFFFFFFu32, mut out) == -1i32
+
+    // Empty slices with zero count succeed.
+    let empty_t: [u16; 0] = []
+    let empty_io: [u32; 0] = []
+    let empty_out: [u32; 0] = []
+    assert native_rsx_io_to_ea_batch(empty_t, empty_io, 0u32, mut empty_out) == 0i32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Located address -> EA translation
+// ----------------------------------------------------------------------------
+
+test "rsx_memory_map addr_to_ea local vs main resolution" {
+    let table: [u16; 4096] = [0xFFFFu16; 4096]
+    table[0u64] = 0x000u16
+    table[3u64] = 0x321u16
+    table[4095u64] = 0xFFEu16
+
+    // LOCAL resolves directly against VRAM base 0xC0000000.
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_LOCAL, 0u32, 0xC0000000u32, table) == 0xC0000000u32
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_LOCAL, 0x00012345u32, 0xC0000000u32, table) == 0xC0012345u32
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_LOCAL, 0x0FFFFFFFu32, 0xC0000000u32, table) == 0xCFFFFFFFu32
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_LOCAL, 0x00100000u32, 0xC0000000u32, table) == 0xC0100000u32
+
+    // LOCAL honors any caller-supplied VRAM base.
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_LOCAL, 0x12345678u32, 0x80000000u32, table) == 0x92345678u32
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_LOCAL, 0x00000010u32, 0x00000000u32, table) == 0x00000010u32
+
+    // MAIN resolves through the IO page table.
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_MAIN, 0x00000000u32, 0xC0000000u32, table) == 0x00000000u32
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_MAIN, 0x00312345u32, 0xC0000000u32, table) == 0x32112345u32
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_MAIN, 0x003FFFFFu32, 0xC0000000u32, table) == 0x321FFFFFu32
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_MAIN, 0xFFF00000u32, 0xC0000000u32, table) == 0xFFE00000u32
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_MAIN, 0xFFFABCDEu32, 0xC0000000u32, table) == 0xFFEABCDEu32
+
+    // MAIN reports unmapped 0xFFFF pages as 0xFFFFFFFF.
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_MAIN, 0x00100000u32, 0xC0000000u32, table) == 0xFFFFFFFFu32
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_MAIN, 0x002ABCDEu32, 0xC0000000u32, table) == 0xFFFFFFFFu32
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_MAIN, 0x00400000u32, 0xC0000000u32, table) == 0xFFFFFFFFu32
+}
+
+test "rsx_memory_map addr_to_ea OOB tables and invalid locations" {
+    let small: [u16; 2] = [0xFFFFu16; 2]
+    small[1u64] = 0x045u16
+
+    // Page 1 is mapped; page 0 is unmapped; pages >= 2 are OOB.
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_MAIN, 0x00112345u32, 0xC0000000u32, small) == 0x04512345u32
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_MAIN, 0x000FFFFFu32, 0xC0000000u32, small) == 0xFFFFFFFFu32
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_MAIN, 0x00200000u32, 0xC0000000u32, small) == 0xFFFFFFFFu32
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_MAIN, 0xFFF00000u32, 0xC0000000u32, small) == 0xFFFFFFFFu32
+
+    // Local resolution ignores the table, even when it is empty.
+    let empty: [u16; 0] = []
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_LOCAL, 0x00001234u32, 0xC0000000u32, empty) == 0xC0001234u32
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_MAIN, 0x00000000u32, 0xC0000000u32, empty) == 0xFFFFFFFFu32
+
+    // Unknown location values never resolve.
+    assert native_rsx_addr_to_ea(2u32, 0u32, 0xC0000000u32, small) == 0xFFFFFFFFu32
+    assert native_rsx_addr_to_ea(3u32, 0x00100000u32, 0xC0000000u32, small) == 0xFFFFFFFFu32
+    assert native_rsx_addr_to_ea(0xFFFFFFFFu32, 0u32, 0xC0000000u32, small) == 0xFFFFFFFFu32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Contiguous 1 MiB IO range mapping
+// ----------------------------------------------------------------------------
+
+test "rsx_memory_map io_map_range maps multi-MB ranges and integrates" {
+    let table: [u16; 4096] = [0xFFFFu16; 4096]
+
+    // Map 4 MiB: IO pages 4..7 -> EA pages 0x100..0x103.
+    let rc = native_rsx_io_map_range(mut table, 0x00400000u32, 0x10000000u32, 0x00400000u32)
+    assert rc == 4i32
+    assert table[3u64] == 0xFFFFu16
+    assert table[4u64] == 0x100u16
+    assert table[5u64] == 0x101u16
+    assert table[6u64] == 0x102u16
+    assert table[7u64] == 0x103u16
+    assert table[8u64] == 0xFFFFu16
+
+    // Translations agree with the mapped range.
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_MAIN, 0x00400000u32, 0xC0000000u32, table) == 0x10000000u32
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_MAIN, 0x00412345u32, 0xC0000000u32, table) == 0x10012345u32
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_MAIN, 0x007FFFFFu32, 0xC0000000u32, table) == 0x103FFFFFu32
+    let io: [u32; 4] = [0x00400000u32, 0x006ABCDEu32, 0x007FFFFFu32, 0x00800000u32]
+    let out: [u32; 4] = [0u32; 4]
+    assert native_rsx_io_to_ea_batch(table, io, 4u32, mut out) == 4i32
+    assert out[0u64] == 0x10000000u32
+    assert out[1u64] == 0x102ABCDEu32
+    assert out[2u64] == 0x103FFFFFu32
+    assert out[3u64] == 0xFFFFFFFFu32
+
+    // Map the final 4 MiB of the table at the VRAM base 0xC0000000.
+    let rc_hi = native_rsx_io_map_range(mut table, 0xFFC00000u32, 0xC0000000u32, 0x00400000u32)
+    assert rc_hi == 4i32
+    assert table[4091u64] == 0xFFFFu16
+    assert table[4092u64] == 0xC00u16
+    assert table[4093u64] == 0xC01u16
+    assert table[4094u64] == 0xC02u16
+    assert table[4095u64] == 0xC03u16
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_MAIN, 0xFFC00000u32, 0xC0000000u32, table) == 0xC0000000u32
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_MAIN, 0xFFF12345u32, 0xC0000000u32, table) == 0xC0312345u32
+
+    // A 1024 MiB range reaching the top EA page (4095) is valid.
+    let table2: [u16; 4096] = [0xFFFFu16; 4096]
+    let rc_big = native_rsx_io_map_range(mut table2, 0u32, 0xC0000000u32, 0x40000000u32)
+    assert rc_big == 1024i32
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        assert table2[i] == (0xC00u16 + i.to_u16())
+        i += 1u64
+    }
+    assert table2[1024u64] == 0xFFFFu16
+    assert table2[4095u64] == 0xFFFFu16
+
+    // Zero EA page is a valid mapped target, distinct from 0xFFFF.
+    let rc_zero = native_rsx_io_map_range(mut table2, 0u32, 0u32, 0x00100000u32)
+    assert rc_zero == 1i32
+    assert table2[0u64] == 0x0000u16
+    assert table2[1u64] == 0xC01u16
+    assert native_rsx_addr_to_ea(CELL_GCM_LOCATION_MAIN, 0x00012345u32, 0xC0000000u32, table2) == 0x00012345u32
+}
+
+test "rsx_memory_map io_map_range rejects misalignment and OOB without writes" {
+    let table: [u16; 4096] = [0xFFFFu16; 4096]
+
+    // Misaligned IO start.
+    assert native_rsx_io_map_range(mut table, 0x00000001u32, 0x10000000u32, 0x00100000u32) == -1i32
+    assert native_rsx_io_map_range(mut table, 0x004FFFFFu32, 0x10000000u32, 0x00100000u32) == -1i32
+    // Misaligned EA start.
+    assert native_rsx_io_map_range(mut table, 0x00000000u32, 0x10000001u32, 0x00100000u32) == -1i32
+    // Misaligned or zero size.
+    assert native_rsx_io_map_range(mut table, 0x00000000u32, 0x10000000u32, 0x00000000u32) == -1i32
+    assert native_rsx_io_map_range(mut table, 0x00000000u32, 0x10000000u32, 0x00000001u32) == -1i32
+    assert native_rsx_io_map_range(mut table, 0x00000000u32, 0x10000000u32, 0x000FFFFFu32) == -1i32
+    assert native_rsx_io_map_range(mut table, 0x00000000u32, 0x10000000u32, 0x00100001u32) == -1i32
+
+    // IO range past the 4096-entry table.
+    assert native_rsx_io_map_range(mut table, 0xFFF00000u32, 0xC0000000u32, 0x00200000u32) == -1i32
+    assert native_rsx_io_map_range(mut table, 0xFFC00000u32, 0xC0000000u32, 0x00500000u32) == -1i32
+    // EA range past the 32-bit EA page space.
+    assert native_rsx_io_map_range(mut table, 0x00000000u32, 0xFFFF0000u32, 0x00200000u32) == -1i32
+    assert native_rsx_io_map_range(mut table, 0x00000000u32, 0xC0000000u32, 0x40100000u32) == -1i32
+
+    // Failed calls must not leave partial writes behind.
+    assert table[0u64] == 0xFFFFu16
+    assert table[4u64] == 0xFFFFu16
+    assert table[4092u64] == 0xFFFFu16
+    assert table[4095u64] == 0xFFFFu16
+}
+
+test "rsx_memory_map io_map_range enforces table bounds and 4096 cap" {
+    // Short table: range must fit inside its actual length.
+    let table8: [u16; 8] = [0xFFFFu16; 8]
+    let rc = native_rsx_io_map_range(mut table8, 0x00400000u32, 0x10000000u32, 0x00400000u32)
+    assert rc == 4i32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert table8[i] == 0xFFFFu16
+        i += 1u64
+    }
+    assert table8[4u64] == 0x100u16
+    assert table8[5u64] == 0x101u16
+    assert table8[6u64] == 0x102u16
+    assert table8[7u64] == 0x103u16
+
+    // Extending past the end of the short table fails with no partial write.
+    assert native_rsx_io_map_range(mut table8, 0x00400000u32, 0x20000000u32, 0x00800000u32) == -1i32
+    assert table8[4u64] == 0x100u16
+    assert table8[7u64] == 0x103u16
+    assert native_rsx_io_map_range(mut table8, 0x00800000u32, 0x10000000u32, 0x00100000u32) == -1i32
+
+    // Exactly filling the short table works.
+    assert native_rsx_io_map_range(mut table8, 0x00000000u32, 0x10000000u32, 0x00800000u32) == 8i32
+    assert table8[0u64] == 0x100u16
+    assert table8[7u64] == 0x107u16
+
+    // Oversized table is still capped at ea_table[0..4096].
+    let table_big: [u16; 4100] = [0xFFFFu16; 4100]
+    assert native_rsx_io_map_range(mut table_big, 0xFFF00000u32, 0xC0000000u32, 0x00100000u32) == 1i32
+    assert table_big[4095u64] == 0xC00u16
+    assert table_big[4096u64] == 0xFFFFu16
+    assert native_rsx_io_map_range(mut table_big, 0xFFF00000u32, 0xC1000000u32, 0x00200000u32) == -1i32
+    assert table_big[4095u64] == 0xC00u16
+    assert table_big[4096u64] == 0xFFFFu16
+}
+
+// ----------------------------------------------------------------------------
+// 4. Tile-region lookup
+// ----------------------------------------------------------------------------
+
+test "rsx_memory_map find_tile_region hits, misses and disabled tiles" {
+    let bases: [u32; 6] = [
+        0x00000000u32,
+        0x00100000u32,
+        0x00200000u32,
+        0x00300000u32,
+        0xFFFFFFF0u32,
+        0x00000000u32,
+    ]
+    let sizes: [u32; 6] = [
+        0x00080000u32,
+        0x00100000u32,
+        0x00040000u32,
+        0x00000000u32,
+        0x00000100u32,
+        0x00010000u32,
+    ]
+    let en: [u8; 6] = [1u8, 2u8, 0u8, 1u8, 1u8, 0u8]
+
+    // Region 0: [0x00000000, 0x00080000).
+    assert native_rsx_find_tile_region(bases, sizes, en, 6u32, 0x00000000u32) == 0i32
+    assert native_rsx_find_tile_region(bases, sizes, en, 6u32, 0x0007FFFFu32) == 0i32
+    // End of region 0 is exclusive; the gap before region 1 is linear.
+    assert native_rsx_find_tile_region(bases, sizes, en, 6u32, 0x00080000u32) == -1i32
+    // Region 1 (en = 2 is still enabled): [0x00100000, 0x00200000).
+    assert native_rsx_find_tile_region(bases, sizes, en, 6u32, 0x00100000u32) == 1i32
+    assert native_rsx_find_tile_region(bases, sizes, en, 6u32, 0x001FFFFFu32) == 1i32
+    // Region 2 is disabled, even though the offset lies inside it.
+    assert native_rsx_find_tile_region(bases, sizes, en, 6u32, 0x00200000u32) == -1i32
+    assert native_rsx_find_tile_region(bases, sizes, en, 6u32, 0x00210000u32) == -1i32
+    // Region 3 has zero size and never matches.
+    assert native_rsx_find_tile_region(bases, sizes, en, 6u32, 0x00300000u32) == -1i32
+    // Gaps and far offsets are linear/untiled.
+    assert native_rsx_find_tile_region(bases, sizes, en, 6u32, 0x000FFFFFu32) == -1i32
+    assert native_rsx_find_tile_region(bases, sizes, en, 6u32, 0x01000000u32) == -1i32
+    // Region 4 wraps the 32-bit boundary without arithmetic overflow.
+    assert native_rsx_find_tile_region(bases, sizes, en, 6u32, 0xFFFFFFEFu32) == -1i32
+    assert native_rsx_find_tile_region(bases, sizes, en, 6u32, 0xFFFFFFF0u32) == 4i32
+    assert native_rsx_find_tile_region(bases, sizes, en, 6u32, 0xFFFFFFFFu32) == 4i32
+
+    // count = 0 means no regions.
+    assert native_rsx_find_tile_region(bases, sizes, en, 0u32, 0u32) == -1i32
+
+    // Disabled earlier region is skipped in favor of an enabled overlap.
+    let ov_bases: [u32; 2] = [0x00001000u32, 0x00001000u32]
+    let ov_sizes: [u32; 2] = [0x00001000u32, 0x00001000u32]
+    let ov_en: [u8; 2] = [0u8, 1u8]
+    assert native_rsx_find_tile_region(ov_bases, ov_sizes, ov_en, 2u32, 0x00001234u32) == 1i32
+
+    // First enabled match wins when regions overlap.
+    let both_en: [u8; 2] = [1u8, 1u8]
+    assert native_rsx_find_tile_region(ov_bases, ov_sizes, both_en, 2u32, 0x00001234u32) == 0i32
+
+    // All disabled tiles resolve to linear.
+    let none_en: [u8; 2] = [0u8, 0u8]
+    assert native_rsx_find_tile_region(ov_bases, ov_sizes, none_en, 2u32, 0x00001234u32) == -1i32
+}
+
+test "rsx_memory_map find_tile_region rejects OOB counts and slices" {
+    let bases: [u32; 3] = [0u32, 0x1000u32, 0x2000u32]
+    let sizes: [u32; 3] = [0x1000u32, 0x1000u32, 0x1000u32]
+    let en: [u8; 3] = [1u8, 1u8, 1u8]
+
+    // count larger than any descriptor slice.
+    assert native_rsx_find_tile_region(bases, sizes, en, 4u32, 0u32) == -1i32
+    assert native_rsx_find_tile_region(bases, sizes, en, 0x80000000u32, 0u32) == -1i32
+
+    let bases2: [u32; 2] = [0u32, 0x1000u32]
+    let sizes3: [u32; 3] = [0x1000u32, 0x1000u32, 0x1000u32]
+    let en3: [u8; 3] = [1u8, 1u8, 1u8]
+    assert native_rsx_find_tile_region(bases2, sizes3, en3, 3u32, 0u32) == -1i32
+
+    let bases3: [u32; 3] = [0u32, 0x1000u32, 0x2000u32]
+    let sizes2: [u32; 2] = [0x1000u32, 0x1000u32]
+    assert native_rsx_find_tile_region(bases3, sizes2, en3, 3u32, 0u32) == -1i32
+
+    let en2: [u8; 2] = [1u8, 1u8]
+    assert native_rsx_find_tile_region(bases3, sizes3, en2, 3u32, 0u32) == -1i32
+
+    // Exact count still works.
+    assert native_rsx_find_tile_region(bases, sizes, en, 3u32, 0x2000u32) == 2i32
+
+    // Empty slices.
+    let eb: [u32; 0] = []
+    let es: [u32; 0] = []
+    let ee: [u8; 0] = []
+    assert native_rsx_find_tile_region(eb, es, ee, 0u32, 0u32) == -1i32
+    assert native_rsx_find_tile_region(eb, es, ee, 1u32, 0u32) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn rsx_mm_t_zero_alloc_io_to_ea(
+    ea_table: [u16],
+    io_offsets: [u32],
+    count: u32,
+    mut out_eas: [u32],
+) -> i32 {
+    native_rsx_io_to_ea_batch(ea_table, io_offsets, count, mut out_eas)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rsx_mm_t_zero_alloc_addr_to_ea(
+    location: u32,
+    offset: u32,
+    vram_base: u32,
+    ea_table: [u16],
+) -> u32 {
+    native_rsx_addr_to_ea(location, offset, vram_base, ea_table)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rsx_mm_t_zero_alloc_io_map_range(
+    mut ea_table: [u16],
+    io_start: u32,
+    ea_start: u32,
+    size_bytes: u32,
+) -> i32 {
+    native_rsx_io_map_range(mut ea_table, io_start, ea_start, size_bytes)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rsx_mm_t_zero_alloc_find_tile(
+    tile_bases: [u32],
+    tile_sizes: [u32],
+    tile_en: [u8],
+    tile_count: u32,
+    offset: u32,
+) -> i32 {
+    native_rsx_find_tile_region(tile_bases, tile_sizes, tile_en, tile_count, offset)
+}
+
+test "rsx_memory_map kernels run under @budget(max_heap_allocs: 0)" {
+    let table: [u16; 4096] = [0xFFFFu16; 4096]
+    let rc = rsx_mm_t_zero_alloc_io_map_range(
+        mut table,
+        0x00200000u32,
+        0x10000000u32,
+        0x00200000u32,
+    )
+    assert rc == 2i32
+    assert table[2u64] == 0x100u16
+    assert table[3u64] == 0x101u16
+
+    let io: [u32; 3] = [0x00212345u32, 0x00400000u32, 0x003FFFFFu32]
+    let out: [u32; 3] = [0u32; 3]
+    assert rsx_mm_t_zero_alloc_io_to_ea(table, io, 3u32, mut out) == 3i32
+    assert out[0u64] == 0x10012345u32
+    assert out[1u64] == 0xFFFFFFFFu32
+    assert out[2u64] == 0x101FFFFFu32
+
+    assert rsx_mm_t_zero_alloc_addr_to_ea(
+        CELL_GCM_LOCATION_LOCAL,
+        0x00012345u32,
+        0xC0000000u32,
+        table,
+    ) == 0xC0012345u32
+    assert rsx_mm_t_zero_alloc_addr_to_ea(
+        CELL_GCM_LOCATION_MAIN,
+        0x00212345u32,
+        0xC0000000u32,
+        table,
+    ) == 0x10012345u32
+    assert rsx_mm_t_zero_alloc_addr_to_ea(
+        CELL_GCM_LOCATION_MAIN,
+        0x00400000u32,
+        0xC0000000u32,
+        table,
+    ) == 0xFFFFFFFFu32
+
+    let bases: [u32; 2] = [0u32, 0x00100000u32]
+    let sizes: [u32; 2] = [0x00080000u32, 0x00080000u32]
+    let en: [u8; 2] = [1u8, 1u8]
+    assert rsx_mm_t_zero_alloc_find_tile(
+        bases,
+        sizes,
+        en,
+        2u32,
+        0x00100100u32,
+    ) == 1i32
+    assert rsx_mm_t_zero_alloc_find_tile(
+        bases,
+        sizes,
+        en,
+        2u32,
+        0x00400000u32,
+    ) == -1i32
+
+    // Error and OOB paths are also allocation-free.
+    assert rsx_mm_t_zero_alloc_io_map_range(
+        mut table,
+        0x00000001u32,
+        0x10000000u32,
+        0x00100000u32,
+    ) == -1i32
+    assert rsx_mm_t_zero_alloc_io_to_ea(table, io, 4u32, mut out) == -1i32
+    assert rsx_mm_t_zero_alloc_find_tile(bases, sizes, en, 3u32, 0u32) == -1i32
+    assert rsx_mm_t_zero_alloc_addr_to_ea(
+        9u32,
+        0u32,
+        0xC0000000u32,
+        table,
+    ) == 0xFFFFFFFFu32
+}

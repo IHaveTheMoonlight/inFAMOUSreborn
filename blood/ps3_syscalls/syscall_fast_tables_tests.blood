@@ -1,0 +1,597 @@
+namespace ps3_syscalls
+
+// ============================================================================
+// Unit, edge-case, bounds and zero-allocation tests for
+// syscall_fast_tables.blood (portable LV2 syscall fast-path kernels).
+//
+// Every test title contains "syscall_fast" so
+//   blood test ps3_syscalls -k syscall_fast
+// runs the complete suite.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// Every private helper in this file is prefixed with sc_fast_t_.
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn sc_fast_t_classify(sc_num: u32) -> u32 {
+    native_lv2_classify_syscall(sc_num)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_fast_t_push(
+    mut ring: [u64],
+    cap: u32,
+    mut htc: [u32],
+    src: u64,
+    d1: u64,
+    d2: u64,
+    d3: u64,
+) -> i32 {
+    native_lv2_equeue_ring_push(mut ring, cap, mut htc, src, d1, d2, d3)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_fast_t_pop(ring: [u64], cap: u32, mut htc: [u32], mut out4: [u64]) -> i32 {
+    native_lv2_equeue_ring_pop(ring, cap, mut htc, mut out4)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_fast_t_lwstep(
+    owner_tid: u32,
+    caller_tid: u32,
+    recursive_en: u32,
+    rec_count: u32,
+    mut out_state: [u32],
+) -> i32 {
+    native_lv2_lwmutex_state_step(owner_tid, caller_tid, recursive_en, rec_count, mut out_state)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_fast_t_timebase(tb_ticks: u64, tb_freq_hz: u64) -> u64 {
+    native_lv2_timebase_to_usec(tb_ticks, tb_freq_hz)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn sc_fast_t_zero_alloc_sweep(
+    mut ring: [u64],
+    mut htc: [u32],
+    mut out4: [u64],
+    mut out_state: [u32],
+) -> u64 {
+    let cat = native_lv2_classify_syscall(SYS_LWMUTEX_LOCK.to_u32())
+    let p0 = native_lv2_equeue_ring_push(mut ring, 2u32, mut htc, 11u64, 22u64, 33u64, 44u64)
+    let p1 = native_lv2_equeue_ring_push(mut ring, 2u32, mut htc, 55u64, 66u64, 77u64, 88u64)
+    let p2 = native_lv2_equeue_ring_push(mut ring, 2u32, mut htc, 99u64, 0u64, 0u64, 0u64)
+    let popped = native_lv2_equeue_ring_pop(ring, 2u32, mut htc, mut out4)
+    let s0 = native_lv2_lwmutex_state_step(0u32, 5u32, 1u32, 0u32, mut out_state)
+    let s1 = native_lv2_lwmutex_state_step(5u32, 5u32, 1u32, 1u32, mut out_state)
+    let s2 = native_lv2_lwmutex_state_step(5u32, 8u32, 1u32, 2u32, mut out_state)
+    let usec = native_lv2_timebase_to_usec(0xFFFFFFFFFFFFFFFFu64, PS3_TIMEBASE_FREQ)
+    let ok = (p0 == 0i32) && (p1 == 0i32) && (p2 == -1i32) && (popped == 1i32)
+    let ok_lw = (s0 == ps3_core.CELL_OK) && (s1 == ps3_core.CELL_OK) && (s2 == ps3_core.CELL_EBUSY)
+    if ok && ok_lw {
+        usec + (cat & LV2_SC_CAT_MASK).to_u64()
+    } else {
+        0u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1. Syscall classifier
+// ----------------------------------------------------------------------------
+
+test "syscall_fast classifier categories and fast-path flag" {
+    // TIMER (timer + time subsystem)
+    for n in 70u32..=76u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_TIMER | LV2_SC_FAST_FLAG))
+    }
+    assert(sc_fast_t_classify(SYS_TIMER_USLEEP.to_u32()) == (LV2_SC_CAT_TIMER | LV2_SC_FAST_FLAG))
+    assert(sc_fast_t_classify(SYS_TIMER_SLEEP.to_u32()) == (LV2_SC_CAT_TIMER | LV2_SC_FAST_FLAG))
+    for n in 144u32..=147u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_TIMER | LV2_SC_FAST_FLAG))
+    }
+
+    // MUTEX (lwmutex 95..99 + mutex 100..104)
+    for n in 95u32..=104u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_MUTEX | LV2_SC_FAST_FLAG))
+    }
+
+    // COND (cond 105..110 + lwcond 111..113, 115..117)
+    for n in 105u32..=110u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_COND | LV2_SC_FAST_FLAG))
+    }
+    for n in 111u32..=113u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_COND | LV2_SC_FAST_FLAG))
+    }
+    for n in 115u32..=117u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_COND | LV2_SC_FAST_FLAG))
+    }
+
+    // SEMAPHORE (90..94, 114)
+    for n in 90u32..=94u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_SEMAPHORE | LV2_SC_FAST_FLAG))
+    }
+    assert(sc_fast_t_classify(SYS_SEMAPHORE_GET_VALUE.to_u32()) == (LV2_SC_CAT_SEMAPHORE | LV2_SC_FAST_FLAG))
+
+    // RWLOCK (120..125, 127, 148)
+    for n in 120u32..=125u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_RWLOCK | LV2_SC_FAST_FLAG))
+    }
+    assert(sc_fast_t_classify(SYS_RWLOCK_WUNLOCK.to_u32()) == (LV2_SC_CAT_RWLOCK | LV2_SC_FAST_FLAG))
+    assert(sc_fast_t_classify(SYS_RWLOCK_TRYWLOCK.to_u32()) == (LV2_SC_CAT_RWLOCK | LV2_SC_FAST_FLAG))
+
+    // PPU_THREAD (41..49, 52, 56)
+    for n in 41u32..=49u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_PPU_THREAD | LV2_SC_FAST_FLAG))
+    }
+    assert(sc_fast_t_classify(SYS_PPU_THREAD_START.to_u32()) == (LV2_SC_CAT_PPU_THREAD | LV2_SC_FAST_FLAG))
+    assert(sc_fast_t_classify(SYS_PPU_THREAD_RENAME.to_u32()) == (LV2_SC_CAT_PPU_THREAD | LV2_SC_FAST_FLAG))
+
+    // EVENT_QUEUE (event flags + queues + ports)
+    assert(sc_fast_t_classify(SYS_EVENT_FLAG_CREATE.to_u32()) == (LV2_SC_CAT_EVENT_QUEUE | LV2_SC_FAST_FLAG))
+    assert(sc_fast_t_classify(SYS_EVENT_FLAG_DESTROY.to_u32()) == (LV2_SC_CAT_EVENT_QUEUE | LV2_SC_FAST_FLAG))
+    for n in 85u32..=87u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_EVENT_QUEUE | LV2_SC_FAST_FLAG))
+    }
+    assert(sc_fast_t_classify(SYS_EVENT_FLAG_CLEAR.to_u32()) == (LV2_SC_CAT_EVENT_QUEUE | LV2_SC_FAST_FLAG))
+    for n in 128u32..=139u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_EVENT_QUEUE | LV2_SC_FAST_FLAG))
+    }
+
+    // SPU (raw SPU + SPU image/thread/group)
+    for n in 150u32..=154u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_SPU | LV2_SC_FAST_FLAG))
+    }
+    for n in 156u32..=161u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_SPU | LV2_SC_FAST_FLAG))
+    }
+    assert(sc_fast_t_classify(SYS_RAW_SPU_READ_PUINT_MB.to_u32()) == (LV2_SC_CAT_SPU | LV2_SC_FAST_FLAG))
+    assert(sc_fast_t_classify(SYS_SPU_THREAD_GET_EXIT_STATUS.to_u32()) == (LV2_SC_CAT_SPU | LV2_SC_FAST_FLAG))
+    assert(sc_fast_t_classify(SYS_SPU_THREAD_SET_ARGUMENT.to_u32()) == (LV2_SC_CAT_SPU | LV2_SC_FAST_FLAG))
+    for n in 169u32..=182u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_SPU | LV2_SC_FAST_FLAG))
+    }
+    for n in 184u32..=188u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_SPU | LV2_SC_FAST_FLAG))
+    }
+    for n in 190u32..=194u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_SPU | LV2_SC_FAST_FLAG))
+    }
+    assert(sc_fast_t_classify(SYS_SPU_THREAD_GROUP_EXIT.to_u32()) == (LV2_SC_CAT_SPU | LV2_SC_FAST_FLAG))
+    assert(sc_fast_t_classify(SYS_SPU_THREAD_GROUP_CONNECT_EVENT_ALL_THREADS.to_u32()) == (LV2_SC_CAT_SPU | LV2_SC_FAST_FLAG))
+
+    // MEMORY (VM + memory + mmapper)
+    for n in 300u32..=313u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_MEMORY | LV2_SC_FAST_FLAG))
+    }
+    assert(sc_fast_t_classify(SYS_MEMORY_CONTAINER_CREATE.to_u32()) == (LV2_SC_CAT_MEMORY | LV2_SC_FAST_FLAG))
+    assert(sc_fast_t_classify(SYS_MEMORY_CONTAINER_DESTROY.to_u32()) == (LV2_SC_CAT_MEMORY | LV2_SC_FAST_FLAG))
+    for n in 330u32..=335u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_MEMORY | LV2_SC_FAST_FLAG))
+    }
+    assert(sc_fast_t_classify(SYS_MMAPPER_SEARCH_AND_MAP.to_u32()) == (LV2_SC_CAT_MEMORY | LV2_SC_FAST_FLAG))
+    for n in 341u32..=343u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_MEMORY | LV2_SC_FAST_FLAG))
+    }
+    for n in 348u32..=352u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_MEMORY | LV2_SC_FAST_FLAG))
+    }
+
+    // FS (801..809, 811..814, 818, 820, 840, 841)
+    for n in 801u32..=809u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_FS | LV2_SC_FAST_FLAG))
+    }
+    for n in 811u32..=814u32 {
+        assert(sc_fast_t_classify(n) == (LV2_SC_CAT_FS | LV2_SC_FAST_FLAG))
+    }
+    assert(sc_fast_t_classify(SYS_FS_LSEEK.to_u32()) == (LV2_SC_CAT_FS | LV2_SC_FAST_FLAG))
+    assert(sc_fast_t_classify(SYS_FS_FTRUNCATE.to_u32()) == (LV2_SC_CAT_FS | LV2_SC_FAST_FLAG))
+    assert(sc_fast_t_classify(SYS_FS_FGET_BLOCK_SIZE.to_u32()) == (LV2_SC_CAT_FS | LV2_SC_FAST_FLAG))
+    assert(sc_fast_t_classify(SYS_FS_GET_BLOCK_SIZE.to_u32()) == (LV2_SC_CAT_FS | LV2_SC_FAST_FLAG))
+
+    // Mask / fast flag layout
+    let r = sc_fast_t_classify(SYS_MUTEX_LOCK.to_u32())
+    assert((r & LV2_SC_CAT_MASK) == LV2_SC_CAT_MUTEX)
+    assert((r & LV2_SC_FAST_FLAG) != 0u32)
+    assert(r != LV2_SC_CAT_MUTEX)
+}
+
+test "syscall_fast classifier OTHER and out-of-range handling" {
+    // Process/unclassified/unknown low numbers are OTHER with no fast bit.
+    for n in 0u32..=40u32 {
+        assert(sc_fast_t_classify(n) == LV2_SC_CAT_OTHER)
+    }
+    for n in 50u32..=51u32 {
+        assert(sc_fast_t_classify(n) == LV2_SC_CAT_OTHER)
+    }
+    for n in 53u32..=55u32 {
+        assert(sc_fast_t_classify(n) == LV2_SC_CAT_OTHER)
+    }
+    for n in 60u32..=69u32 {
+        assert(sc_fast_t_classify(n) == LV2_SC_CAT_OTHER)
+    }
+    for n in 77u32..=81u32 {
+        assert(sc_fast_t_classify(n) == LV2_SC_CAT_OTHER)
+    }
+    assert(sc_fast_t_classify(84u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(88u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(89u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(149u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(155u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(162u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(164u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(167u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(168u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(183u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(189u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(252u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(299u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(314u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(323u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(326u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(329u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(336u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(340u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(347u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(353u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(500u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(800u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(850u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(SYS_TTY_READ.to_u32()) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(SYS_TTY_WRITE.to_u32()) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(SYS_TTY_WRITE_ALT.to_u32()) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(SYS_PRX_LOAD_MODULE.to_u32()) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(SYS_PRX_GET_MODULE_ID_BY_NAME.to_u32()) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(SYS_USBD_RECEIVE_EVENT.to_u32()) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(SYS_DBG_GET_THREAD_LIST.to_u32()) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(SYS_SS_GET_OPEN_PSID.to_u32()) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(1023u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(1024u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(4096u32) == LV2_SC_CAT_OTHER)
+    assert(sc_fast_t_classify(0xFFFFFFFFu32) == LV2_SC_CAT_OTHER)
+    assert((sc_fast_t_classify(0xFFFFFFFFu32) & LV2_SC_FAST_FLAG) == 0u32)
+}
+
+// ----------------------------------------------------------------------------
+// 2. Event-queue ring push/pop
+// ----------------------------------------------------------------------------
+
+test "syscall_fast event queue ring push pop basic and full" {
+    let ring: [u64; 16] = [0u64; 16]
+    let htc: [u32; 3] = [0u32, 0u32, 0u32]
+    let out4: [u64; 4] = [0u64; 4]
+
+    assert(sc_fast_t_push(mut ring, 4u32, mut htc, 0x100u64, 0x101u64, 0x102u64, 0x103u64) == 0i32)
+    assert(htc[0] == 0u32 && htc[1] == 1u32 && htc[2] == 1u32)
+    assert(sc_fast_t_push(mut ring, 4u32, mut htc, 0x200u64, 0x201u64, 0x202u64, 0x203u64) == 0i32)
+    assert(sc_fast_t_push(mut ring, 4u32, mut htc, 0x300u64, 0x301u64, 0x302u64, 0x303u64) == 0i32)
+    assert(sc_fast_t_push(mut ring, 4u32, mut htc, 0x400u64, 0x401u64, 0x402u64, 0x403u64) == 0i32)
+    assert(htc[0] == 0u32 && htc[1] == 0u32 && htc[2] == 4u32)
+    assert(ring[0] == 0x100u64 && ring[1] == 0x101u64 && ring[2] == 0x102u64 && ring[3] == 0x103u64)
+    assert(ring[12] == 0x400u64 && ring[13] == 0x401u64 && ring[14] == 0x402u64 && ring[15] == 0x403u64)
+
+    // Full push must fail without touching the ring or head/tail/count.
+    assert(sc_fast_t_push(mut ring, 4u32, mut htc, 0x500u64, 0x501u64, 0x502u64, 0x503u64) == -1i32)
+    assert(htc[0] == 0u32 && htc[1] == 0u32 && htc[2] == 4u32)
+    assert(ring[0] == 0x100u64 && ring[1] == 0x101u64 && ring[2] == 0x102u64 && ring[3] == 0x103u64)
+
+    // FIFO pop order and head wrap.
+    assert(sc_fast_t_pop(ring, 4u32, mut htc, mut out4) == 1i32)
+    assert(out4[0] == 0x100u64 && out4[1] == 0x101u64 && out4[2] == 0x102u64 && out4[3] == 0x103u64)
+    assert(htc[0] == 1u32 && htc[1] == 0u32 && htc[2] == 3u32)
+
+    assert(sc_fast_t_pop(ring, 4u32, mut htc, mut out4) == 1i32)
+    assert(out4[0] == 0x200u64 && out4[1] == 0x201u64 && out4[2] == 0x202u64 && out4[3] == 0x203u64)
+    assert(htc[0] == 2u32 && htc[1] == 0u32 && htc[2] == 2u32)
+
+    assert(sc_fast_t_pop(ring, 4u32, mut htc, mut out4) == 1i32)
+    assert(out4[0] == 0x300u64 && out4[1] == 0x301u64 && out4[2] == 0x302u64 && out4[3] == 0x303u64)
+
+    assert(sc_fast_t_pop(ring, 4u32, mut htc, mut out4) == 1i32)
+    assert(out4[0] == 0x400u64 && out4[1] == 0x401u64 && out4[2] == 0x402u64 && out4[3] == 0x403u64)
+    assert(htc[0] == 0u32 && htc[1] == 0u32 && htc[2] == 0u32)
+
+    // Empty pop returns 0 and leaves out4 untouched.
+    out4[0] = 0xDEADBEEFu64
+    out4[1] = 0xCAFEBABEu64
+    out4[2] = 0x12345678u64
+    out4[3] = 0x87654321u64
+    assert(sc_fast_t_pop(ring, 4u32, mut htc, mut out4) == 0i32)
+    assert(out4[0] == 0xDEADBEEFu64 && out4[1] == 0xCAFEBABEu64)
+    assert(out4[2] == 0x12345678u64 && out4[3] == 0x87654321u64)
+    assert(htc[0] == 0u32 && htc[1] == 0u32 && htc[2] == 0u32)
+
+    // Reuse after draining.
+    assert(sc_fast_t_push(mut ring, 4u32, mut htc, 0x900u64, 0x901u64, 0x902u64, 0x903u64) == 0i32)
+    assert(sc_fast_t_pop(ring, 4u32, mut htc, mut out4) == 1i32)
+    assert(out4[0] == 0x900u64 && out4[3] == 0x903u64)
+}
+
+test "syscall_fast event queue ring wrap-around and cap one" {
+    // cap = 3 events = 12 u64 words
+    let ring: [u64; 12] = [0u64; 12]
+    let htc: [u32; 3] = [0u32, 0u32, 0u32]
+    let out4: [u64; 4] = [0u64; 4]
+
+    // A, B -> tail advances 0,1,2
+    assert(sc_fast_t_push(mut ring, 3u32, mut htc, 1u64, 10u64, 100u64, 1000u64) == 0i32)
+    assert(sc_fast_t_push(mut ring, 3u32, mut htc, 2u64, 20u64, 200u64, 2000u64) == 0i32)
+    assert(htc[0] == 0u32 && htc[1] == 2u32 && htc[2] == 2u32)
+
+    // Pop A -> head=1, tail=2, count=1
+    assert(sc_fast_t_pop(ring, 3u32, mut htc, mut out4) == 1i32)
+    assert(out4[0] == 1u64 && out4[1] == 10u64 && out4[2] == 100u64 && out4[3] == 1000u64)
+    assert(htc[0] == 1u32 && htc[1] == 2u32 && htc[2] == 1u32)
+
+    // Push C at tail=2 -> tail wraps to 0; push D at tail=0 overwrites old A slot.
+    assert(sc_fast_t_push(mut ring, 3u32, mut htc, 3u64, 30u64, 300u64, 3000u64) == 0i32)
+    assert(htc[0] == 1u32 && htc[1] == 0u32 && htc[2] == 2u32)
+    assert(sc_fast_t_push(mut ring, 3u32, mut htc, 4u64, 40u64, 400u64, 4000u64) == 0i32)
+    assert(htc[0] == 1u32 && htc[1] == 1u32 && htc[2] == 3u32)
+    assert(ring[0] == 4u64 && ring[1] == 40u64 && ring[2] == 400u64 && ring[3] == 4000u64)
+    assert(sc_fast_t_push(mut ring, 3u32, mut htc, 5u64, 50u64, 500u64, 5000u64) == -1i32)
+    assert(htc[0] == 1u32 && htc[1] == 1u32 && htc[2] == 3u32)
+
+    // Drain B, C, D across the wrap.
+    assert(sc_fast_t_pop(ring, 3u32, mut htc, mut out4) == 1i32)
+    assert(out4[0] == 2u64 && out4[3] == 2000u64)
+    assert(htc[0] == 2u32 && htc[1] == 1u32 && htc[2] == 2u32)
+    assert(sc_fast_t_pop(ring, 3u32, mut htc, mut out4) == 1i32)
+    assert(out4[0] == 3u64 && out4[3] == 3000u64)
+    assert(htc[0] == 0u32 && htc[1] == 1u32 && htc[2] == 1u32)
+    assert(sc_fast_t_pop(ring, 3u32, mut htc, mut out4) == 1i32)
+    assert(out4[0] == 4u64 && out4[3] == 4000u64)
+    assert(htc[0] == 1u32 && htc[1] == 1u32 && htc[2] == 0u32)
+    assert(sc_fast_t_pop(ring, 3u32, mut htc, mut out4) == 0i32)
+
+    // cap = 1 edge case: head and tail both stay at 0.
+    let r1: [u64; 4] = [0u64; 4]
+    let h1: [u32; 3] = [0u32, 0u32, 0u32]
+    assert(sc_fast_t_push(mut r1, 1u32, mut h1, 7u64, 70u64, 700u64, 7000u64) == 0i32)
+    assert(h1[0] == 0u32 && h1[1] == 0u32 && h1[2] == 1u32)
+    assert(sc_fast_t_push(mut r1, 1u32, mut h1, 8u64, 80u64, 800u64, 8000u64) == -1i32)
+    assert(sc_fast_t_pop(r1, 1u32, mut h1, mut out4) == 1i32)
+    assert(out4[0] == 7u64 && out4[1] == 70u64 && out4[2] == 700u64 && out4[3] == 7000u64)
+    assert(h1[0] == 0u32 && h1[1] == 0u32 && h1[2] == 0u32)
+    assert(sc_fast_t_pop(r1, 1u32, mut h1, mut out4) == 0i32)
+    assert(sc_fast_t_push(mut r1, 1u32, mut h1, 9u64, 90u64, 900u64, 9000u64) == 0i32)
+    assert(sc_fast_t_pop(r1, 1u32, mut h1, mut out4) == 1i32)
+    assert(out4[0] == 9u64 && out4[3] == 9000u64)
+}
+
+test "syscall_fast event queue ring OOB safety and invalid state" {
+    let out4: [u64; 4] = [0u64; 4]
+
+    // Ring too short for cap * 4 words.
+    let short_ring: [u64; 11] = [0xAAu64; 11]
+    let htc_short: [u32; 3] = [0u32, 0u32, 0u32]
+    assert(sc_fast_t_push(mut short_ring, 3u32, mut htc_short, 1u64, 2u64, 3u64, 4u64) == -1i32)
+    assert(sc_fast_t_pop(short_ring, 3u32, mut htc_short, mut out4) == -1i32)
+    assert(htc_short[0] == 0u32 && htc_short[1] == 0u32 && htc_short[2] == 0u32)
+    assert(short_ring[0] == 0xAAu64 && short_ring[10] == 0xAAu64)
+
+    // cap = 0 is invalid.
+    let tiny_ring: [u64; 4] = [0u64; 4]
+    let htc_zero: [u32; 3] = [0u32, 0u32, 0u32]
+    assert(sc_fast_t_push(mut tiny_ring, 0u32, mut htc_zero, 1u64, 2u64, 3u64, 4u64) == -1i32)
+    assert(sc_fast_t_pop(tiny_ring, 0u32, mut htc_zero, mut out4) == -1i32)
+    assert(htc_zero[0] == 0u32 && htc_zero[1] == 0u32 && htc_zero[2] == 0u32)
+
+    // head_tail_cnt shorter than 3 words.
+    let ring8: [u64; 8] = [0u64; 8]
+    let htc2: [u32; 2] = [0u32, 0u32]
+    assert(sc_fast_t_push(mut ring8, 2u32, mut htc2, 1u64, 2u64, 3u64, 4u64) == -1i32)
+    assert(sc_fast_t_pop(ring8, 2u32, mut htc2, mut out4) == -1i32)
+    assert(htc2[0] == 0u32 && htc2[1] == 0u32)
+
+    // out4 shorter than 4 words.
+    let valid_htc: [u32; 3] = [0u32, 1u32, 1u32]
+    let out3: [u64; 3] = [0x55u64, 0x66u64, 0x77u64]
+    assert(sc_fast_t_pop(ring8, 2u32, mut valid_htc, mut out3) == -1i32)
+    assert(valid_htc[0] == 0u32 && valid_htc[1] == 1u32 && valid_htc[2] == 1u32)
+    assert(out3[0] == 0x55u64 && out3[1] == 0x66u64 && out3[2] == 0x77u64)
+
+    // Out-of-range head/tail/count and inconsistent tail invariant.
+    let h_head: [u32; 3] = [2u32, 0u32, 0u32]
+    let h_tail: [u32; 3] = [0u32, 2u32, 0u32]
+    let h_count: [u32; 3] = [0u32, 0u32, 3u32]
+    let h_inv1: [u32; 3] = [0u32, 0u32, 1u32]
+    let h_inv2: [u32; 3] = [1u32, 1u32, 1u32]
+    assert(sc_fast_t_push(mut ring8, 2u32, mut h_head, 1u64, 2u64, 3u64, 4u64) == -1i32)
+    assert(sc_fast_t_push(mut ring8, 2u32, mut h_tail, 1u64, 2u64, 3u64, 4u64) == -1i32)
+    assert(sc_fast_t_push(mut ring8, 2u32, mut h_count, 1u64, 2u64, 3u64, 4u64) == -1i32)
+    assert(sc_fast_t_push(mut ring8, 2u32, mut h_inv1, 1u64, 2u64, 3u64, 4u64) == -1i32)
+    assert(sc_fast_t_push(mut ring8, 2u32, mut h_inv2, 1u64, 2u64, 3u64, 4u64) == -1i32)
+    assert(sc_fast_t_pop(ring8, 2u32, mut h_head, mut out4) == -1i32)
+    assert(sc_fast_t_pop(ring8, 2u32, mut h_tail, mut out4) == -1i32)
+    assert(sc_fast_t_pop(ring8, 2u32, mut h_count, mut out4) == -1i32)
+    assert(sc_fast_t_pop(ring8, 2u32, mut h_inv1, mut out4) == -1i32)
+    assert(sc_fast_t_pop(ring8, 2u32, mut h_inv2, mut out4) == -1i32)
+    assert(h_head[0] == 2u32 && h_head[1] == 0u32 && h_head[2] == 0u32)
+    assert(h_tail[0] == 0u32 && h_tail[1] == 2u32 && h_tail[2] == 0u32)
+    assert(h_count[0] == 0u32 && h_count[1] == 0u32 && h_count[2] == 3u32)
+    assert(h_inv1[0] == 0u32 && h_inv1[1] == 0u32 && h_inv1[2] == 1u32)
+    assert(h_inv2[0] == 1u32 && h_inv2[1] == 1u32 && h_inv2[2] == 1u32)
+
+    // Huge cap must fail the bounds check without u32 overflow/trap.
+    let h_zero: [u32; 3] = [0u32, 0u32, 0u32]
+    assert(sc_fast_t_push(mut ring8, 0xFFFFFFFFu32, mut h_zero, 1u64, 2u64, 3u64, 4u64) == -1i32)
+    assert(sc_fast_t_pop(ring8, 0xFFFFFFFFu32, mut h_zero, mut out4) == -1i32)
+
+    // Empty ring slice.
+    let empty_ring: [u64; 0] = []
+    let h_one: [u32; 3] = [0u32, 0u32, 0u32]
+    assert(sc_fast_t_push(mut empty_ring, 1u32, mut h_one, 1u64, 2u64, 3u64, 4u64) == -1i32)
+    assert(sc_fast_t_pop(empty_ring, 1u32, mut h_one, mut out4) == -1i32)
+
+    // Valid empty queue with head == tail != 0 is allowed and pops empty.
+    let ring2: [u64; 8] = [0u64; 8]
+    let h_empty: [u32; 3] = [1u32, 1u32, 0u32]
+    out4[0] = 0x1234u64
+    assert(sc_fast_t_pop(ring2, 2u32, mut h_empty, mut out4) == 0i32)
+    assert(out4[0] == 0x1234u64)
+    assert(h_empty[0] == 1u32 && h_empty[1] == 1u32 && h_empty[2] == 0u32)
+}
+
+// ----------------------------------------------------------------------------
+// 3. sys_lwmutex state transitions
+// ----------------------------------------------------------------------------
+
+test "syscall_fast lwmutex free recursive contended and deadlock transitions" {
+    let out: [u32; 3] = [0u32; 3]
+
+    // Uncontended acquire from free state (owner=0, count=0).
+    assert(sc_fast_t_lwstep(0u32, 7u32, 0u32, 0u32, mut out) == ps3_core.CELL_OK)
+    assert(out[0] == 7u32 && out[1] == 1u32 && out[2] == LV2_LWMUTEX_STEP_ACQUIRE)
+    assert(out[0] == 7u32 && out[1] == 1u32)
+
+    // Uncontended acquire with recursive_enabled set (even when attr bit form used).
+    assert(sc_fast_t_lwstep(0u32, 9u32, 0x10u32, 0u32, mut out) == ps3_core.CELL_OK)
+    assert(out[0] == 9u32 && out[1] == 1u32 && out[2] == LV2_LWMUTEX_STEP_ACQUIRE)
+
+    // Recursive re-lock by the current owner increments depth.
+    assert(sc_fast_t_lwstep(7u32, 7u32, 1u32, 1u32, mut out) == ps3_core.CELL_OK)
+    assert(out[0] == 7u32 && out[1] == 2u32 && out[2] == LV2_LWMUTEX_STEP_RECURSIVE)
+    assert(sc_fast_t_lwstep(7u32, 7u32, 0x10u32, 2u32, mut out) == ps3_core.CELL_OK)
+    assert(out[0] == 7u32 && out[1] == 3u32 && out[2] == LV2_LWMUTEX_STEP_RECURSIVE)
+    assert(sc_fast_t_lwstep(7u32, 7u32, 2u32, 5u32, mut out) == ps3_core.CELL_OK)
+    assert(out[0] == 7u32 && out[1] == 6u32 && out[2] == LV2_LWMUTEX_STEP_RECURSIVE)
+
+    // Contended wait: state unchanged, CELL_EBUSY.
+    assert(sc_fast_t_lwstep(3u32, 7u32, 0u32, 1u32, mut out) == ps3_core.CELL_EBUSY)
+    assert(out[0] == 3u32 && out[1] == 1u32 && out[2] == LV2_LWMUTEX_STEP_CONTENDED)
+    assert(sc_fast_t_lwstep(3u32, 7u32, 1u32, 4u32, mut out) == ps3_core.CELL_EBUSY)
+    assert(out[0] == 3u32 && out[1] == 4u32 && out[2] == LV2_LWMUTEX_STEP_CONTENDED)
+
+    // Deadlock: non-recursive self re-lock, state unchanged.
+    assert(sc_fast_t_lwstep(7u32, 7u32, 0u32, 1u32, mut out) == ps3_core.CELL_EMUTEX_DEADLK)
+    assert(out[0] == 7u32 && out[1] == 1u32 && out[2] == LV2_LWMUTEX_STEP_DEADLOCK)
+    assert(sc_fast_t_lwstep(7u32, 7u32, 0u32, 4u32, mut out) == ps3_core.CELL_EMUTEX_DEADLK)
+    assert(out[0] == 7u32 && out[1] == 4u32 && out[2] == LV2_LWMUTEX_STEP_DEADLOCK)
+
+    // Two-word out_state is accepted; transition word is optional.
+    let out2: [u32; 2] = [0u32, 0u32]
+    assert(sc_fast_t_lwstep(0u32, 12u32, 1u32, 0u32, mut out2) == ps3_core.CELL_OK)
+    assert(out2[0] == 12u32 && out2[1] == 1u32)
+}
+
+test "syscall_fast lwmutex invalid states and output bounds" {
+    let out: [u32; 3] = [0u32; 3]
+
+    // Output buffer shorter than two words fails without mutating.
+    let out1: [u32; 1] = [0x1234u32]
+    let out0: [u32; 0] = []
+    assert(sc_fast_t_lwstep(0u32, 7u32, 1u32, 0u32, mut out1) == ps3_core.CELL_EINVAL)
+    assert(out1[0] == 0x1234u32)
+    assert(sc_fast_t_lwstep(0u32, 7u32, 1u32, 0u32, mut out0) == ps3_core.CELL_EINVAL)
+
+    // caller_tid == 0 is invalid (thread ids are 1-based).
+    assert(sc_fast_t_lwstep(0u32, 0u32, 0u32, 0u32, mut out) == ps3_core.CELL_EINVAL)
+    assert(out[0] == 0u32 && out[1] == 0u32 && out[2] == LV2_LWMUTEX_STEP_INVALID)
+
+    // owner/count consistency: free must have count 0, held must have count > 0.
+    assert(sc_fast_t_lwstep(0u32, 7u32, 0u32, 1u32, mut out) == ps3_core.CELL_EINVAL)
+    assert(out[0] == 0u32 && out[1] == 1u32 && out[2] == LV2_LWMUTEX_STEP_INVALID)
+    assert(sc_fast_t_lwstep(1u32, 7u32, 0u32, 0u32, mut out) == ps3_core.CELL_EINVAL)
+    assert(out[0] == 1u32 && out[1] == 0u32 && out[2] == LV2_LWMUTEX_STEP_INVALID)
+    assert(sc_fast_t_lwstep(7u32, 7u32, 1u32, 0u32, mut out) == ps3_core.CELL_EINVAL)
+    assert(out[0] == 7u32 && out[1] == 0u32 && out[2] == LV2_LWMUTEX_STEP_INVALID)
+
+    // Recursive depth overflow is rejected instead of wrapping.
+    assert(sc_fast_t_lwstep(7u32, 7u32, 1u32, 0xFFFFFFFFu32, mut out) == ps3_core.CELL_EINVAL)
+    assert(out[0] == 7u32 && out[1] == 0xFFFFFFFFu32 && out[2] == LV2_LWMUTEX_STEP_INVALID)
+
+    // Non-recursive self-lock at max count is still deadlock, not overflow.
+    assert(sc_fast_t_lwstep(7u32, 7u32, 0u32, 0xFFFFFFFFu32, mut out) == ps3_core.CELL_EMUTEX_DEADLK)
+    assert(out[0] == 7u32 && out[1] == 0xFFFFFFFFu32 && out[2] == LV2_LWMUTEX_STEP_DEADLOCK)
+}
+
+// ----------------------------------------------------------------------------
+// 4. Timebase -> microseconds conversion
+// ----------------------------------------------------------------------------
+
+test "syscall_fast timebase conversion exact large and frequency zero" {
+    // Cell 79.8 MHz timebase.
+    assert(sc_fast_t_timebase(0u64, PS3_TIMEBASE_FREQ) == 0u64)
+    assert(sc_fast_t_timebase(1u64, PS3_TIMEBASE_FREQ) == 0u64)
+    assert(sc_fast_t_timebase(79u64, PS3_TIMEBASE_FREQ) == 0u64)
+    assert(sc_fast_t_timebase(80u64, PS3_TIMEBASE_FREQ) == 1u64)
+    assert(sc_fast_t_timebase(39_900_000u64, PS3_TIMEBASE_FREQ) == 500_000u64)
+    assert(sc_fast_t_timebase(79_800_000u64, PS3_TIMEBASE_FREQ) == 1_000_000u64)
+    assert(sc_fast_t_timebase(1_000_000_000u64, PS3_TIMEBASE_FREQ) == 12_531_328u64)
+    assert(sc_fast_t_timebase(9_851_851_762_200_000u64, PS3_TIMEBASE_FREQ) == 123_456_789_000_000u64)
+
+    // Full 64-bit timebase values do not overflow intermediate products.
+    assert(sc_fast_t_timebase(0x8000000000000000u64, PS3_TIMEBASE_FREQ) == 115_581_103_218_731_526u64)
+    assert(sc_fast_t_timebase(0xFFFFFFFFFFFFFFFFu64, PS3_TIMEBASE_FREQ) == 231_162_206_437_463_052u64)
+    assert(sc_fast_t_timebase(0xFFFFFFFFFFFFFFFFu64, PS3_TIMEBASE_FREQ) > sc_fast_t_timebase(0x8000000000000000u64, PS3_TIMEBASE_FREQ))
+
+    // Zero frequency is guarded (no division trap) and yields 0.
+    assert(sc_fast_t_timebase(0u64, 0u64) == 0u64)
+    assert(sc_fast_t_timebase(123u64, 0u64) == 0u64)
+    assert(sc_fast_t_timebase(0xFFFFFFFFFFFFFFFFu64, 0u64) == 0u64)
+
+    // 1 tick = 1 usec and max ticks remain exact without overflow.
+    assert(sc_fast_t_timebase(0xFFFFFFFFFFFFFFFFu64, 1_000_000u64) == 0xFFFFFFFFFFFFFFFFu64)
+    for t in 0u64..=1000u64 {
+        assert(sc_fast_t_timebase(t, 1_000u64) == t * 1_000u64)
+    }
+
+    // Saturating overflow guard for absurd frequency = 1 Hz and max ticks.
+    assert(sc_fast_t_timebase(0xFFFFFFFFFFFFFFFFu64, 1u64) == LV2_U64_MAX)
+
+    // Large frequency where (remainder * 1_000_000) would overflow u64:
+    // wide arithmetic must still produce the exact floor.
+    assert(sc_fast_t_timebase(5_000_000_000_000_000u64, 10_000_000_000_000_000u64) == 500_000u64)
+    assert(sc_fast_t_timebase(0xFFFFFFFFFFFFFFFEu64, 0xFFFFFFFFFFFFFFFFu64) == 999_999u64)
+    assert(sc_fast_t_timebase(0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64) == 1_000_000u64)
+    assert(sc_fast_t_timebase(123_456_789u64, 3_000_000u64) == 41_152_263u64)
+}
+
+// ----------------------------------------------------------------------------
+// 5. Zero-allocation budget coverage
+// ----------------------------------------------------------------------------
+
+test "syscall_fast zero allocation budgets across all kernels" {
+    let ring: [u64; 8] = [0u64; 8]
+    let htc: [u32; 3] = [0u32, 0u32, 0u32]
+    let out4: [u64; 4] = [0u64; 4]
+    let out_state: [u32; 3] = [0u32; 3]
+
+    let res = sc_fast_t_zero_alloc_sweep(mut ring, mut htc, mut out4, mut out_state)
+    assert(res == 231_162_206_437_463_052u64 + LV2_SC_CAT_MUTEX.to_u64())
+    assert(out4[0] == 11u64 && out4[1] == 22u64 && out4[2] == 33u64 && out4[3] == 44u64)
+    assert(htc[0] == 1u32 && htc[1] == 0u32 && htc[2] == 1u32)
+    assert(out_state[0] == 5u32 && out_state[1] == 2u32 && out_state[2] == LV2_LWMUTEX_STEP_CONTENDED)
+
+    // Reset the ring metadata before exercising the success/full/pop paths.
+    htc[0] = 0u32
+    htc[1] = 0u32
+    htc[2] = 0u32
+
+    // Exercise every public kernel through its budgeted wrapper on success,
+    // contention, empty/full and OOB paths.
+    assert(sc_fast_t_classify(SYS_FS_OPEN.to_u32()) == (LV2_SC_CAT_FS | LV2_SC_FAST_FLAG))
+    assert(sc_fast_t_push(mut ring, 2u32, mut htc, 1u64, 2u64, 3u64, 4u64) == 0i32)
+    assert(sc_fast_t_push(mut ring, 2u32, mut htc, 5u64, 6u64, 7u64, 8u64) == 0i32)
+    assert(sc_fast_t_push(mut ring, 2u32, mut htc, 9u64, 10u64, 11u64, 12u64) == -1i32)
+    assert(sc_fast_t_pop(ring, 2u32, mut htc, mut out4) == 1i32)
+    assert(out4[0] == 1u64 && out4[3] == 4u64)
+    assert(sc_fast_t_lwstep(0u32, 3u32, 0u32, 0u32, mut out_state) == ps3_core.CELL_OK)
+    assert(sc_fast_t_lwstep(3u32, 4u32, 0u32, 1u32, mut out_state) == ps3_core.CELL_EBUSY)
+    assert(sc_fast_t_lwstep(3u32, 3u32, 0u32, 1u32, mut out_state) == ps3_core.CELL_EMUTEX_DEADLK)
+    assert(sc_fast_t_timebase(0xFFFFFFFFFFFFFFFFu64, PS3_TIMEBASE_FREQ) == 231_162_206_437_463_052u64)
+    assert(sc_fast_t_timebase(0u64, 0u64) == 0u64)
+
+    // OOB paths also stay inside zero-allocation budgets.
+    let bad_ring: [u64; 3] = [0u64; 3]
+    let bad_htc: [u32; 3] = [0u32, 0u32, 0u32]
+    assert(sc_fast_t_push(mut bad_ring, 2u32, mut bad_htc, 1u64, 2u64, 3u64, 4u64) == -1i32)
+    assert(sc_fast_t_pop(bad_ring, 2u32, mut bad_htc, mut out4) == -1i32)
+    let short_out: [u32; 1] = [0u32]
+    assert(sc_fast_t_lwstep(0u32, 3u32, 0u32, 0u32, mut short_out) == ps3_core.CELL_EINVAL)
+    assert(sc_fast_t_classify(0xFFFFFFFFu32) == LV2_SC_CAT_OTHER)
+}

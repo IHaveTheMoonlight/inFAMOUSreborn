@@ -1,0 +1,596 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for rt_color_clear_fast.blood
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn rtclr_t_pattern_byte(off: u64) -> u8 {
+    ((off * 73u64 + 29u64) & 0xFFu64).to_u8()
+}
+
+@overflow(wrap)
+priv fn rtclr_t_fill_pattern(mut buf: [u8]) {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        buf[i] = rtclr_t_pattern_byte(i)
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn rtclr_t_range_eq(buf: [u8], from: u64, to: u64, value: u8) -> bool {
+    let i = from
+    while i < to {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rtclr_t_bits_eq(a: f32, b: f32) -> bool {
+    std.f32.to_bits(a) == std.f32.to_bits(b)
+}
+
+@overflow(wrap)
+priv fn rtclr_t_all_f32_bits_eq(buf: [f32], expected: f32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if !rtclr_t_bits_eq(buf[i], expected) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rtclr_t_nan() -> f32 {
+    std.f32.from_bits(0x7FC00000u32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rtclr_t_alpha_channel_ref(s: u32, d: u32, inv_a: u32) -> u8 {
+    let v = s + ((d * inv_a + 127u32) / 255u32)
+    if v > 255u32 {
+        255u8
+    } else {
+        v.to_u8()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtclr_t_zero_alloc_clear_rgba8(
+    mut dst: [u8],
+    surf_w: u32,
+    surf_h: u32,
+    pitch_bytes: u32,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) -> i32 {
+    native_rsx_clear_rgba8_rect_simd(
+        mut dst, surf_w, surf_h, pitch_bytes, rx, ry, rw, rh, r, g, b, a,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtclr_t_zero_alloc_clear_rgba32f(
+    mut dst_rgba: [f32],
+    count: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) -> i32 {
+    native_rsx_clear_rgba32f_simd(mut dst_rgba, count, r, g, b, a)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtclr_t_zero_alloc_alpha_over(
+    src: [u8],
+    mut dst: [u8],
+    count: u32,
+) -> i32 {
+    native_rsx_alpha_over_premul_rgba8(src, mut dst, count)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: RGBA8 rectangle clear
+// ----------------------------------------------------------------------------
+
+test "rt_color_clear rgba8 rect with pitch padding and odd widths" {
+    let surf_w: u32 = 12u32
+    let surf_h: u32 = 6u32
+    let pitch: u32 = 64u32
+    let surf_bytes: u64 = 384u64
+    let buf_len: u64 = 400u64
+    let r: u8 = 0x12u8
+    let g: u8 = 0x34u8
+    let b: u8 = 0x56u8
+    let a: u8 = 0x78u8
+
+    let rxs: [u32; 5] = [0u32, 2u32, 3u32, 1u32, 4u32]
+    let rys: [u32; 5] = [0u32, 1u32, 2u32, 1u32, 4u32]
+    let rws: [u32; 5] = [1u32, 3u32, 5u32, 11u32, 4u32]
+    let rhs: [u32; 5] = [1u32, 2u32, 3u32, 2u32, 1u32]
+
+    let c: u64 = 0u64
+    while c < 5u64 {
+        let rx = rxs[c]
+        let ry = rys[c]
+        let rw = rws[c]
+        let rh = rhs[c]
+        let rx64 = rx.to_u64()
+        let ry64 = ry.to_u64()
+        let rw64 = rw.to_u64()
+        let rh64 = rh.to_u64()
+
+        let dst: [u8; 400] = [0u8; 400]
+        rtclr_t_fill_pattern(mut dst)
+
+        let rc = native_rsx_clear_rgba8_rect_simd(
+            mut dst, surf_w, surf_h, pitch, rx, ry, rw, rh, r, g, b, a,
+        )
+        assert rc == (rw64 * rh64).to_i32()
+
+        let y: u64 = 0u64
+        while y < surf_h.to_u64() {
+            let row = y * pitch.to_u64()
+            let x: u64 = 0u64
+            while x < surf_w.to_u64() {
+                let in_rect = y >= ry64 && y < ry64 + rh64 &&
+                    x >= rx64 && x < rx64 + rw64
+                let off = row + x * 4u64
+                if in_rect {
+                    assert dst[off] == r
+                    assert dst[off + 1u64] == g
+                    assert dst[off + 2u64] == b
+                    assert dst[off + 3u64] == a
+                } else {
+                    let k: u64 = 0u64
+                    while k < 4u64 {
+                        assert dst[off + k] == rtclr_t_pattern_byte(off + k)
+                        k += 1u64
+                    }
+                }
+                x += 1u64
+            }
+            // Pitch padding bytes at the end of each row stay untouched.
+            let pad = row + surf_w.to_u64() * 4u64
+            while pad < row + pitch.to_u64() {
+                assert dst[pad] == rtclr_t_pattern_byte(pad)
+                pad += 1u64
+            }
+            y += 1u64
+        }
+        // Bytes past the surface extent stay untouched.
+        let tail = surf_bytes
+        while tail < buf_len {
+            assert dst[tail] == rtclr_t_pattern_byte(tail)
+            tail += 1u64
+        }
+        c += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: RGBA32F constant-color clear
+// ----------------------------------------------------------------------------
+
+test "rt_color_clear rgba32f counts 0, 1, 7 and tail sentinels" {
+    let counts: [u32; 3] = [0u32, 1u32, 7u32]
+    let c: u64 = 0u64
+    while c < 3u64 {
+        let count = counts[c]
+        let dst: [f32; 32] = [123.5f32; 32]
+        let rc = native_rsx_clear_rgba32f_simd(
+            mut dst, count, 0.25f32, 0.5f32, 0.75f32, 1.0f32,
+        )
+        assert rc == count.to_i32()
+
+        let i: u64 = 0u64
+        while i < count.to_u64() {
+            let off = i * 4u64
+            assert rtclr_t_bits_eq(dst[off], 0.25f32)
+            assert rtclr_t_bits_eq(dst[off + 1u64], 0.5f32)
+            assert rtclr_t_bits_eq(dst[off + 2u64], 0.75f32)
+            assert rtclr_t_bits_eq(dst[off + 3u64], 1.0f32)
+            i += 1u64
+        }
+        let j = count.to_u64() * 4u64
+        while j < 32u64 {
+            assert rtclr_t_bits_eq(dst[j], 123.5f32)
+            j += 1u64
+        }
+        c += 1u64
+    }
+}
+
+test "rt_color_clear rgba32f rejects NaN, infinity, OOB and count overflow" {
+    let nan = rtclr_t_nan()
+    let pos_inf = std.f32.from_bits(0x7F800000u32)
+    let neg_inf = std.f32.from_bits(0xFF800000u32)
+
+    // NaN in each channel is rejected, including when count is zero.
+    let dst_nan: [f32; 8] = [7.25f32; 8]
+    assert native_rsx_clear_rgba32f_simd(
+        mut dst_nan, 2u32, nan, 0.0f32, 0.0f32, 1.0f32,
+    ) == -1i32
+    assert rtclr_t_all_f32_bits_eq(dst_nan, 7.25f32)
+    assert native_rsx_clear_rgba32f_simd(
+        mut dst_nan, 2u32, 0.0f32, nan, 0.0f32, 1.0f32,
+    ) == -1i32
+    assert rtclr_t_all_f32_bits_eq(dst_nan, 7.25f32)
+    assert native_rsx_clear_rgba32f_simd(
+        mut dst_nan, 2u32, 0.0f32, 0.0f32, nan, 1.0f32,
+    ) == -1i32
+    assert rtclr_t_all_f32_bits_eq(dst_nan, 7.25f32)
+    assert native_rsx_clear_rgba32f_simd(
+        mut dst_nan, 2u32, 0.0f32, 0.0f32, 0.0f32, nan,
+    ) == -1i32
+    assert rtclr_t_all_f32_bits_eq(dst_nan, 7.25f32)
+    assert native_rsx_clear_rgba32f_simd(
+        mut dst_nan, 0u32, nan, 0.0f32, 0.0f32, 1.0f32,
+    ) == -1i32
+    assert rtclr_t_all_f32_bits_eq(dst_nan, 7.25f32)
+
+    // Infinities are rejected in every channel position.
+    assert native_rsx_clear_rgba32f_simd(
+        mut dst_nan, 1u32, pos_inf, 0.0f32, 0.0f32, 1.0f32,
+    ) == -1i32
+    assert native_rsx_clear_rgba32f_simd(
+        mut dst_nan, 1u32, 0.0f32, neg_inf, 0.0f32, 1.0f32,
+    ) == -1i32
+    assert native_rsx_clear_rgba32f_simd(
+        mut dst_nan, 1u32, 0.0f32, 0.0f32, pos_inf, 1.0f32,
+    ) == -1i32
+    assert native_rsx_clear_rgba32f_simd(
+        mut dst_nan, 1u32, 0.0f32, 0.0f32, 0.0f32, neg_inf,
+    ) == -1i32
+    assert rtclr_t_all_f32_bits_eq(dst_nan, 7.25f32)
+
+    // Destination too short for count * 4 floats.
+    let dst_short: [f32; 7] = [3.25f32; 7]
+    assert native_rsx_clear_rgba32f_simd(
+        mut dst_short, 2u32, 1.0f32, 2.0f32, 3.0f32, 4.0f32,
+    ) == -1i32
+    assert rtclr_t_all_f32_bits_eq(dst_short, 3.25f32)
+
+    // Count beyond the i32 return range, including count * 4 overflow safety.
+    let guard: [f32; 4] = [6.5f32; 4]
+    assert native_rsx_clear_rgba32f_simd(
+        mut guard, 0x80000000u32, 1.0f32, 2.0f32, 3.0f32, 4.0f32,
+    ) == -1i32
+    assert rtclr_t_all_f32_bits_eq(guard, 6.5f32)
+    assert native_rsx_clear_rgba32f_simd(
+        mut guard, 0xFFFFFFFFu32, 1.0f32, 2.0f32, 3.0f32, 4.0f32,
+    ) == -1i32
+    assert rtclr_t_all_f32_bits_eq(guard, 6.5f32)
+
+    // Zero count with finite color is a no-op returning 0.
+    let zero_dst: [f32; 4] = [2.5f32; 4]
+    assert native_rsx_clear_rgba32f_simd(
+        mut zero_dst, 0u32, 1.0f32, 2.0f32, 3.0f32, 4.0f32,
+    ) == 0i32
+    assert rtclr_t_all_f32_bits_eq(zero_dst, 2.5f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: premultiplied alpha-over
+// ----------------------------------------------------------------------------
+
+test "rt_color_clear alpha over premul opaque, transparent, rounding, clamp" {
+    // Opaque source replaces destination; trailing bytes stay untouched.
+    let src_opaque: [u8; 8] = [10u8, 20u8, 30u8, 255u8, 200u8, 100u8, 50u8, 255u8]
+    let dst_opaque: [u8; 10] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 0xAAu8, 0xBBu8]
+    assert native_rsx_alpha_over_premul_rgba8(src_opaque, mut dst_opaque, 2u32) == 2i32
+    assert dst_opaque[0] == 10u8
+    assert dst_opaque[1] == 20u8
+    assert dst_opaque[2] == 30u8
+    assert dst_opaque[3] == 255u8
+    assert dst_opaque[4] == 200u8
+    assert dst_opaque[5] == 100u8
+    assert dst_opaque[6] == 50u8
+    assert dst_opaque[7] == 255u8
+    assert dst_opaque[8] == 0xAAu8
+    assert dst_opaque[9] == 0xBBu8
+
+    // Fully transparent black source preserves destination.
+    let src_trans: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let dst_trans: [u8; 6] = [17u8, 34u8, 51u8, 68u8, 0xCCu8, 0xDDu8]
+    assert native_rsx_alpha_over_premul_rgba8(src_trans, mut dst_trans, 1u32) == 1i32
+    assert dst_trans[0] == 17u8
+    assert dst_trans[1] == 34u8
+    assert dst_trans[2] == 51u8
+    assert dst_trans[3] == 68u8
+    assert dst_trans[4] == 0xCCu8
+    assert dst_trans[5] == 0xDDu8
+
+    // 50% premultiplied blend with exact round-to-nearest results:
+    //   inv_a = 127, r = 64 + (100*127 + 127)/255 = 64 + 50 = 114
+    //   g = 64 + (128*127 + 127)/255 = 64 + 64 = 128
+    //   b = 64 + (200*127 + 127)/255 = 64 + 100 = 164
+    //   a = 128 + (255*127 + 127)/255 = 128 + 127 = 255
+    let src_half: [u8; 4] = [64u8, 64u8, 64u8, 128u8]
+    let dst_half: [u8; 6] = [100u8, 128u8, 200u8, 255u8, 9u8, 9u8]
+    assert native_rsx_alpha_over_premul_rgba8(src_half, mut dst_half, 1u32) == 1i32
+    assert dst_half[0] == 114u8
+    assert dst_half[1] == 128u8
+    assert dst_half[2] == 164u8
+    assert dst_half[3] == 255u8
+    assert dst_half[4] == 9u8
+    assert dst_half[5] == 9u8
+
+    // Rounding boundaries: (1*127 + 127)/255 = 0 and (2*127 + 127)/255 = 1,
+    // while inv_a = 128 gives (1*128 + 127)/255 = 1.
+    let src_tie_a: [u8; 4] = [0u8, 0u8, 0u8, 128u8]
+    let dst_tie_a: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    assert native_rsx_alpha_over_premul_rgba8(src_tie_a, mut dst_tie_a, 1u32) == 1i32
+    assert dst_tie_a[0] == 0u8
+    assert dst_tie_a[1] == 1u8
+    assert dst_tie_a[2] == 1u8
+    assert dst_tie_a[3] == 130u8
+
+    let src_tie_b: [u8; 4] = [0u8, 0u8, 0u8, 127u8]
+    let dst_tie_b: [u8; 4] = [1u8, 1u8, 1u8, 1u8]
+    assert native_rsx_alpha_over_premul_rgba8(src_tie_b, mut dst_tie_b, 1u32) == 1i32
+    assert dst_tie_b[0] == 1u8
+    assert dst_tie_b[1] == 1u8
+    assert dst_tie_b[2] == 1u8
+    assert dst_tie_b[3] == 128u8
+
+    // Saturation clamp at 255 for channels and alpha.
+    let src_clamp: [u8; 8] = [200u8, 200u8, 200u8, 128u8, 255u8, 255u8, 255u8, 200u8]
+    let dst_clamp: [u8; 10] = [
+        255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 0x55u8, 0x66u8,
+    ]
+    assert native_rsx_alpha_over_premul_rgba8(src_clamp, mut dst_clamp, 2u32) == 2i32
+    assert dst_clamp[0] == 255u8
+    assert dst_clamp[1] == 255u8
+    assert dst_clamp[2] == 255u8
+    assert dst_clamp[3] == 255u8
+    assert dst_clamp[4] == 255u8
+    assert dst_clamp[5] == 255u8
+    assert dst_clamp[6] == 255u8
+    assert dst_clamp[7] == 255u8
+    assert dst_clamp[8] == 0x55u8
+    assert dst_clamp[9] == 0x66u8
+
+    // Clamp also applies when source alpha is zero and source color is nonzero.
+    let src_zero_a: [u8; 4] = [200u8, 100u8, 0u8, 0u8]
+    let dst_zero_a: [u8; 4] = [100u8, 50u8, 250u8, 255u8]
+    assert native_rsx_alpha_over_premul_rgba8(src_zero_a, mut dst_zero_a, 1u32) == 1i32
+    assert dst_zero_a[0] == 255u8
+    assert dst_zero_a[1] == 150u8
+    assert dst_zero_a[2] == 250u8
+    assert dst_zero_a[3] == 255u8
+}
+
+test "rt_color_clear alpha over matches scalar reference across channels" {
+    let src: [u8; 68] = [0u8; 68]
+    let dst: [u8; 68] = [0u8; 68]
+    let expected: [u8; 68] = [0u8; 68]
+
+    let i: u64 = 0u64
+    while i < 64u64 {
+        src[i] = ((i * 53u64 + 7u64) & 0xFFu64).to_u8()
+        dst[i] = ((i * 97u64 + 211u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    // Cover transparent, half, opaque and arbitrary source alphas.
+    src[3] = 0u8
+    src[7] = 127u8
+    src[11] = 128u8
+    src[15] = 255u8
+    dst[64] = 0xAAu8
+    dst[65] = 0xBBu8
+    dst[66] = 0xCCu8
+    dst[67] = 0xDDu8
+
+    let p: u64 = 0u64
+    while p < 16u64 {
+        let off = p * 4u64
+        let inv_a = 255u32 - src[off + 3u64].to_u32()
+        let c: u64 = 0u64
+        while c < 4u64 {
+            expected[off + c] = rtclr_t_alpha_channel_ref(
+                src[off + c].to_u32(), dst[off + c].to_u32(), inv_a,
+            )
+            c += 1u64
+        }
+        p += 1u64
+    }
+
+    assert native_rsx_alpha_over_premul_rgba8(src, mut dst, 16u32) == 16i32
+    let j: u64 = 0u64
+    while j < 64u64 {
+        assert dst[j] == expected[j]
+        j += 1u64
+    }
+    assert dst[64] == 0xAAu8
+    assert dst[65] == 0xBBu8
+    assert dst[66] == 0xCCu8
+    assert dst[67] == 0xDDu8
+}
+
+// ----------------------------------------------------------------------------
+// OOB / invalid parameter rejection
+// ----------------------------------------------------------------------------
+
+test "rt_color_clear rejects invalid pitch, OOB slices and rect overflow" {
+    // Pitch smaller than surf_w * 4.
+    let dst_pitch: [u8; 128] = [0xA5u8; 128]
+    assert native_rsx_clear_rgba8_rect_simd(
+        mut dst_pitch, 4u32, 4u32, 15u32, 0u32, 0u32, 1u32, 1u32,
+        1u8, 2u8, 3u8, 4u8,
+    ) == -1i32
+    assert rtclr_t_range_eq(dst_pitch, 0u64, 128u64, 0xA5u8)
+
+    // Destination shorter than the whole surface.
+    let dst_short: [u8; 63] = [0x5Au8; 63]
+    assert native_rsx_clear_rgba8_rect_simd(
+        mut dst_short, 4u32, 4u32, 16u32, 0u32, 0u32, 4u32, 4u32,
+        1u8, 2u8, 3u8, 4u8,
+    ) == -1i32
+    assert rtclr_t_range_eq(dst_short, 0u64, 63u64, 0x5Au8)
+
+    // Rectangle x and y overflows, including u32 addition overflow.
+    let dst_rect: [u8; 64] = [0xC3u8; 64]
+    assert native_rsx_clear_rgba8_rect_simd(
+        mut dst_rect, 4u32, 4u32, 16u32, 3u32, 0u32, 2u32, 1u32,
+        1u8, 2u8, 3u8, 4u8,
+    ) == -1i32
+    assert rtclr_t_range_eq(dst_rect, 0u64, 64u64, 0xC3u8)
+    assert native_rsx_clear_rgba8_rect_simd(
+        mut dst_rect, 4u32, 4u32, 16u32, 0u32, 3u32, 1u32, 2u32,
+        1u8, 2u8, 3u8, 4u8,
+    ) == -1i32
+    assert rtclr_t_range_eq(dst_rect, 0u64, 64u64, 0xC3u8)
+    assert native_rsx_clear_rgba8_rect_simd(
+        mut dst_rect, 4u32, 4u32, 16u32, 0xFFFFFFFFu32, 0u32, 2u32, 1u32,
+        1u8, 2u8, 3u8, 4u8,
+    ) == -1i32
+    assert rtclr_t_range_eq(dst_rect, 0u64, 64u64, 0xC3u8)
+    assert native_rsx_clear_rgba8_rect_simd(
+        mut dst_rect, 4u32, 4u32, 16u32, 0u32, 0xFFFFFFFFu32, 1u32, 2u32,
+        1u8, 2u8, 3u8, 4u8,
+    ) == -1i32
+    assert rtclr_t_range_eq(dst_rect, 0u64, 64u64, 0xC3u8)
+
+    // surf_w * 4 exceeds any u32 pitch; must reject even for an empty rect.
+    let dst_pitch_ovf: [u8; 16] = [0x7Eu8; 16]
+    assert native_rsx_clear_rgba8_rect_simd(
+        mut dst_pitch_ovf, 0x40000000u32, 1u32, 0xFFFFFFFFu32, 0u32, 0u32,
+        0u32, 0u32, 1u8, 2u8, 3u8, 4u8,
+    ) == -1i32
+    assert rtclr_t_range_eq(dst_pitch_ovf, 0u64, 16u64, 0x7Eu8)
+
+    // surf_h * pitch must not wrap in 32-bit arithmetic: (2^32-1)^2 mod 2^32
+    // is 1, which would falsely fit the 16-byte slice if truncated.
+    assert native_rsx_clear_rgba8_rect_simd(
+        mut dst_pitch_ovf, 1u32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0u32, 0u32,
+        0u32, 0u32, 1u8, 2u8, 3u8, 4u8,
+    ) == -1i32
+    assert rtclr_t_range_eq(dst_pitch_ovf, 0u64, 16u64, 0x7Eu8)
+
+    // Valid empty rectangles return 0 and leave every byte untouched.
+    let dst_zero: [u8; 64] = [0x99u8; 64]
+    assert native_rsx_clear_rgba8_rect_simd(
+        mut dst_zero, 4u32, 4u32, 16u32, 4u32, 4u32, 0u32, 0u32,
+        1u8, 2u8, 3u8, 4u8,
+    ) == 0i32
+    assert rtclr_t_range_eq(dst_zero, 0u64, 64u64, 0x99u8)
+    assert native_rsx_clear_rgba8_rect_simd(
+        mut dst_zero, 4u32, 4u32, 16u32, 4u32, 0u32, 0u32, 2u32,
+        1u8, 2u8, 3u8, 4u8,
+    ) == 0i32
+    assert rtclr_t_range_eq(dst_zero, 0u64, 64u64, 0x99u8)
+    assert native_rsx_clear_rgba8_rect_simd(
+        mut dst_zero, 4u32, 4u32, 16u32, 0u32, 4u32, 2u32, 0u32,
+        1u8, 2u8, 3u8, 4u8,
+    ) == 0i32
+    assert rtclr_t_range_eq(dst_zero, 0u64, 64u64, 0x99u8)
+
+    // Zero-sized surface with empty slice is a valid empty rectangle.
+    let empty: [u8; 0] = []
+    assert native_rsx_clear_rgba8_rect_simd(
+        mut empty, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        1u8, 2u8, 3u8, 4u8,
+    ) == 0i32
+}
+
+test "rt_color_clear alpha over rejects OOB and count overflow" {
+    let src: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let dst: [u8; 8] = [0xABu8; 8]
+
+    // Source too short for count * 4 bytes.
+    assert native_rsx_alpha_over_premul_rgba8(src, mut dst, 3u32) == -1i32
+    assert rtclr_t_range_eq(dst, 0u64, 8u64, 0xABu8)
+
+    // Destination too short for count * 4 bytes.
+    let src4: [u8; 4] = [10u8, 20u8, 30u8, 128u8]
+    let dst3: [u8; 3] = [0xCDu8; 3]
+    assert native_rsx_alpha_over_premul_rgba8(src4, mut dst3, 1u32) == -1i32
+    assert rtclr_t_range_eq(dst3, 0u64, 3u64, 0xCDu8)
+
+    // Count beyond the i32 return range, including count * 4 overflow safety.
+    let dst4: [u8; 4] = [0xEFu8; 4]
+    assert native_rsx_alpha_over_premul_rgba8(src4, mut dst4, 0x80000000u32) == -1i32
+    assert rtclr_t_range_eq(dst4, 0u64, 4u64, 0xEFu8)
+    assert native_rsx_alpha_over_premul_rgba8(src4, mut dst4, 0xFFFFFFFFu32) == -1i32
+    assert rtclr_t_range_eq(dst4, 0u64, 4u64, 0xEFu8)
+
+    // Zero count succeeds even with empty slices.
+    let empty_src: [u8; 0] = []
+    let empty_dst: [u8; 0] = []
+    assert native_rsx_alpha_over_premul_rgba8(empty_src, mut empty_dst, 0u32) == 0i32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "rt_color_clear kernels run under @budget(max_heap_allocs: 0)" {
+    // RGBA8 clear: 4x2 surface, pitch 16, rect rx=1, rw=3, rh=2.
+    let dst8: [u8; 32] = [0xAAu8; 32]
+    assert rtclr_t_zero_alloc_clear_rgba8(
+        mut dst8, 4u32, 2u32, 16u32, 1u32, 0u32, 3u32, 2u32,
+        0x12u8, 0x34u8, 0x56u8, 0x78u8,
+    ) == 6i32
+    let y: u64 = 0u64
+    while y < 2u64 {
+        let row = y * 16u64
+        assert dst8[row] == 0xAAu8
+        assert dst8[row + 1u64] == 0xAAu8
+        assert dst8[row + 2u64] == 0xAAu8
+        assert dst8[row + 3u64] == 0xAAu8
+        let x: u64 = 1u64
+        while x < 4u64 {
+            let off = row + x * 4u64
+            assert dst8[off] == 0x12u8
+            assert dst8[off + 1u64] == 0x34u8
+            assert dst8[off + 2u64] == 0x56u8
+            assert dst8[off + 3u64] == 0x78u8
+            x += 1u64
+        }
+        y += 1u64
+    }
+
+    // RGBA32F clear: 2 pixels + untouched sentinel.
+    let dstf: [f32; 12] = [0.0f32; 12]
+    assert rtclr_t_zero_alloc_clear_rgba32f(
+        mut dstf, 2u32, 1.0f32, 2.0f32, 3.0f32, 4.0f32,
+    ) == 2i32
+    assert rtclr_t_bits_eq(dstf[0], 1.0f32)
+    assert rtclr_t_bits_eq(dstf[1], 2.0f32)
+    assert rtclr_t_bits_eq(dstf[2], 3.0f32)
+    assert rtclr_t_bits_eq(dstf[3], 4.0f32)
+    assert rtclr_t_bits_eq(dstf[4], 1.0f32)
+    assert rtclr_t_bits_eq(dstf[5], 2.0f32)
+    assert rtclr_t_bits_eq(dstf[6], 3.0f32)
+    assert rtclr_t_bits_eq(dstf[7], 4.0f32)
+    assert rtclr_t_bits_eq(dstf[8], 0.0f32)
+    assert rtclr_t_bits_eq(dstf[11], 0.0f32)
+
+    // Premultiplied alpha-over: 50% blend.
+    let src: [u8; 4] = [64u8, 64u8, 64u8, 128u8]
+    let dst: [u8; 4] = [100u8, 128u8, 200u8, 255u8]
+    assert rtclr_t_zero_alloc_alpha_over(src, mut dst, 1u32) == 1i32
+    assert dst[0] == 114u8
+    assert dst[1] == 128u8
+    assert dst[2] == 164u8
+    assert dst[3] == 255u8
+}

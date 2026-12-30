@@ -1,0 +1,201 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX color render-target clear and premultiplied alpha-over kernels
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.simd.u8x16`, `std.simd.f32x4`, `std.u32` and `std.f32` operations. No
+// architecture- or vendor-specific intrinsics are used:
+//   1. RGBA8 rectangle clear with pitch padding and odd-width scalar tails
+//   2. RGBA32F constant-color clear
+//   3. Premultiplied-source alpha-over blend on RGBA8
+//
+// Every kernel validates all slice lengths, pitches, rectangle bounds and
+// floating-point parameters up front; rejected calls return -1 and leave the
+// destination untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Kernel 1: RGBA8 rectangle clear with SIMD row fill.
+//
+// The destination is a `surf_w` x `surf_h` surface with row stride
+// `pitch_bytes`. The cleared rectangle starts at pixel `(rx, ry)` and spans
+// `rw` x `rh` pixels. Four pixels at a time are written with a 16-byte
+// `u8x16` splat of `[r, g, b, a]`; the remaining 0..3 pixels of each row use
+// scalar stores. Pitch padding and pixels outside the rectangle are never
+// touched.
+//
+// Validation (all performed before any write):
+//   - `pitch_bytes >= surf_w * 4`
+//   - `dst.len() >= surf_h * pitch_bytes`
+//   - `rx + rw <= surf_w` and `ry + rh <= surf_h`
+//   - `rw * rh` fits in i32
+// An empty rectangle (`rw == 0` or `rh == 0`) returns 0 after validation.
+// Returns `rw * rh` on success, or -1 when validation fails.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_clear_rgba8_rect_simd(
+    mut dst: [u8],
+    surf_w: u32,
+    surf_h: u32,
+    pitch_bytes: u32,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) -> i32 {
+    let sw = surf_w.to_u64()
+    let sh = surf_h.to_u64()
+    let pitch = pitch_bytes.to_u64()
+    let rx64 = rx.to_u64()
+    let ry64 = ry.to_u64()
+    let rw64 = rw.to_u64()
+    let rh64 = rh.to_u64()
+
+    let row_bytes = sw * 4u64
+    if pitch < row_bytes {
+        return -1i32
+    }
+    let surface_bytes = sh * pitch
+    if dst.len() < surface_bytes {
+        return -1i32
+    }
+    if rx64 + rw64 > sw {
+        return -1i32
+    }
+    if ry64 + rh64 > sh {
+        return -1i32
+    }
+    if rw64 == 0u64 || rh64 == 0u64 {
+        return 0i32
+    }
+    let pixels = rw64 * rh64
+    if pixels > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+
+    let fill = std.simd.u8x16.from_array([
+        r, g, b, a, r, g, b, a,
+        r, g, b, a, r, g, b, a,
+    ])
+    let y: u64 = 0u64
+    while y < rh64 {
+        let row = (ry64 + y) * pitch + rx64 * 4u64
+        let x: u64 = 0u64
+        while x + 4u64 <= rw64 {
+            std.simd.u8x16.store(fill, mut dst, row + x * 4u64)
+            x += 4u64
+        }
+        while x < rw64 {
+            let off = row + x * 4u64
+            dst[off] = r
+            dst[off + 1u64] = g
+            dst[off + 2u64] = b
+            dst[off + 3u64] = a
+            x += 1u64
+        }
+        y += 1u64
+    }
+    pixels.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: RGBA32F constant-color clear.
+//
+// Validates that `dst_rgba` holds at least `count * 4` floats, `count` fits in
+// i32, and all four color components are finite (NaN and +/-Infinity are
+// rejected). Stores `[r, g, b, a]` as one `f32x4` per pixel.
+//
+// Returns `count` on success, or -1 when validation fails (destination
+// untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_clear_rgba32f_simd(
+    mut dst_rgba: [f32],
+    count: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) -> i32 {
+    if !std.f32.is_finite(r) ||
+        !std.f32.is_finite(g) ||
+        !std.f32.is_finite(b) ||
+        !std.f32.is_finite(a) {
+        return -1i32
+    }
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    let floats = n * 4u64
+    if dst_rgba.len() < floats {
+        return -1i32
+    }
+
+    let fill = std.simd.f32x4.from_array([r, g, b, a])
+    let i: u64 = 0u64
+    while i < n {
+        std.simd.f32x4.store_slice(fill, mut dst_rgba, i * 4u64)
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: premultiplied-source alpha-over blend on RGBA8.
+//
+// For each pixel the source is already premultiplied, so:
+//   inv_a = 255 - src_a
+//   out_c = clamp(src_c + round(dst_c * inv_a / 255), 0, 255)
+// where round(x / 255) is the integer `(dst_c * inv_a + 127) / 255`.
+// Channel 3 (alpha) uses the same equation. Opaque source (`src_a = 255`)
+// replaces the destination, and fully transparent black (`src = 0`) preserves
+// it.
+//
+// Validates `src.len() >= count * 4`, `dst.len() >= count * 4`, and that
+// `count` fits in i32. Returns `count` on success, or -1 on validation failure
+// (destination untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_alpha_over_premul_rgba8(
+    src: [u8],
+    mut dst: [u8],
+    count: u32,
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    let bytes = n * 4u64
+    if src.len() < bytes || dst.len() < bytes {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let off = i * 4u64
+        let inv_a = 255u32 - src[off + 3u64].to_u32()
+        let c: u64 = 0u64
+        while c < 4u64 {
+            let s = src[off + c].to_u32()
+            let d = dst[off + c].to_u32()
+            let blended = s + ((d * inv_a + 127u32) / 255u32)
+            let clamped = if blended > 255u32 { 255u32 } else { blended }
+            dst[off + c] = clamped.to_u8()
+            c += 1u64
+        }
+        i += 1u64
+    }
+    count.to_i32()
+}

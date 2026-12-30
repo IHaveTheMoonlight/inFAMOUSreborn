@@ -1,0 +1,853 @@
+namespace infamous_game
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// cloth_verlet_simd_fast.blood
+//
+// Every test title contains "cloth_verlet" so
+//   blood test infamous_game -k cloth_verlet
+// runs the complete suite.
+//
+// Every private helper in this file is prefixed with verlet_t_.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn verlet_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn verlet_t_zero_step(
+    mut pos_x: [f32],
+    mut pos_y: [f32],
+    mut pos_z: [f32],
+    mut prev_x: [f32],
+    mut prev_y: [f32],
+    mut prev_z: [f32],
+    inv_mass: [f32],
+    count: u32,
+    gx: f32,
+    gy: f32,
+    gz: f32,
+    damping: f32,
+    dt: f32,
+) -> i32 {
+    native_game_verlet_step_f32x4(
+        mut pos_x,
+        mut pos_y,
+        mut pos_z,
+        mut prev_x,
+        mut prev_y,
+        mut prev_z,
+        inv_mass,
+        count,
+        gx,
+        gy,
+        gz,
+        damping,
+        dt,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn verlet_t_zero_constraints(
+    mut pos_x: [f32],
+    mut pos_y: [f32],
+    mut pos_z: [f32],
+    inv_mass: [f32],
+    particle_count: u32,
+    edge_a: [u32],
+    edge_b: [u32],
+    rest_len: [f32],
+    edge_count: u32,
+    stiffness: f32,
+    iterations: u32,
+) -> i32 {
+    native_game_solve_distance_constraints(
+        mut pos_x,
+        mut pos_y,
+        mut pos_z,
+        inv_mass,
+        particle_count,
+        edge_a,
+        edge_b,
+        rest_len,
+        edge_count,
+        stiffness,
+        iterations,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn verlet_t_zero_spheres(
+    mut pos_x: [f32],
+    mut pos_y: [f32],
+    mut pos_z: [f32],
+    inv_mass: [f32],
+    particle_count: u32,
+    spheres: [f32],
+    sphere_count: u32,
+) -> i32 {
+    native_game_collide_spheres_batch(
+        mut pos_x,
+        mut pos_y,
+        mut pos_z,
+        inv_mass,
+        particle_count,
+        spheres,
+        sphere_count,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn verlet_t_zero_capsules(
+    mut pos_x: [f32],
+    mut pos_y: [f32],
+    mut pos_z: [f32],
+    inv_mass: [f32],
+    particle_count: u32,
+    capsules: [f32],
+    capsule_count: u32,
+) -> i32 {
+    native_game_collide_capsules_batch(
+        mut pos_x,
+        mut pos_y,
+        mut pos_z,
+        inv_mass,
+        particle_count,
+        capsules,
+        capsule_count,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// 1. Verlet integration
+// ----------------------------------------------------------------------------
+
+test "cloth_verlet step free fall damping and pinned invariance across counts" {
+    let counts: [u32; 6] = [0u32, 1u32, 3u32, 4u32, 7u32, 16u32]
+    let gx = 0.5f32
+    let gy = -9.8f32
+    let gz = 2.0f32
+    let damping = 0.97f32
+    let dt = 0.05f32
+    let dt2 = dt * dt
+
+    let ci: u64 = 0u64
+    while ci < 6u64 {
+        let count = counts[ci]
+        let pos_x: [f32; 16] = [0.0f32; 16]
+        let pos_y: [f32; 16] = [0.0f32; 16]
+        let pos_z: [f32; 16] = [0.0f32; 16]
+        let prev_x: [f32; 16] = [0.0f32; 16]
+        let prev_y: [f32; 16] = [0.0f32; 16]
+        let prev_z: [f32; 16] = [0.0f32; 16]
+        let inv_mass: [f32; 16] = [0.0f32; 16]
+
+        let i: u64 = 0u64
+        while i < 16u64 {
+            let fi = i.to_f32()
+            pos_x[i] = 1.0f32 + fi * 0.5f32
+            pos_y[i] = 2.0f32 - fi * 0.25f32
+            pos_z[i] = -0.5f32 + fi * 0.125f32
+            prev_x[i] = 0.5f32 + fi * 0.25f32
+            prev_y[i] = 1.0f32 - fi * 0.1f32
+            prev_z[i] = -1.0f32 + fi * 0.2f32
+            if i % 5u64 == 0u64 {
+                inv_mass[i] = 0.0f32
+            } else if i % 7u64 == 0u64 {
+                inv_mass[i] = -1.0f32
+            } else {
+                inv_mass[i] = 1.0f32
+            }
+            i += 1u64
+        }
+
+        let ret = native_game_verlet_step_f32x4(
+            mut pos_x,
+            mut pos_y,
+            mut pos_z,
+            mut prev_x,
+            mut prev_y,
+            mut prev_z,
+            inv_mass,
+            count,
+            gx,
+            gy,
+            gz,
+            damping,
+            dt,
+        )
+        assert ret == count.to_i32()
+
+        let j: u64 = 0u64
+        while j < count.to_u64() {
+            let fj = j.to_f32()
+            let px0 = 1.0f32 + fj * 0.5f32
+            let py0 = 2.0f32 - fj * 0.25f32
+            let pz0 = -0.5f32 + fj * 0.125f32
+            let prx0 = 0.5f32 + fj * 0.25f32
+            let pry0 = 1.0f32 - fj * 0.1f32
+            let prz0 = -1.0f32 + fj * 0.2f32
+            let pinned = j % 5u64 == 0u64 || j % 7u64 == 0u64
+            if pinned {
+                assert pos_x[j] == px0
+                assert pos_y[j] == py0
+                assert pos_z[j] == pz0
+                assert prev_x[j] == prx0
+                assert prev_y[j] == pry0
+                assert prev_z[j] == prz0
+            } else {
+                let nx = px0 + (px0 - prx0) * damping + gx * dt2
+                let ny = py0 + (py0 - pry0) * damping + gy * dt2
+                let nz = pz0 + (pz0 - prz0) * damping + gz * dt2
+                assert verlet_t_approx(pos_x[j], nx, 1.0e-5f32)
+                assert verlet_t_approx(pos_y[j], ny, 1.0e-5f32)
+                assert verlet_t_approx(pos_z[j], nz, 1.0e-5f32)
+                assert prev_x[j] == px0
+                assert prev_y[j] == py0
+                assert prev_z[j] == pz0
+            }
+            j += 1u64
+        }
+
+        // Elements at or beyond count must be untouched.
+        let k = count.to_u64()
+        while k < 16u64 {
+            let fk = k.to_f32()
+            assert pos_x[k] == 1.0f32 + fk * 0.5f32
+            assert pos_y[k] == 2.0f32 - fk * 0.25f32
+            assert pos_z[k] == -0.5f32 + fk * 0.125f32
+            assert prev_x[k] == 0.5f32 + fk * 0.25f32
+            assert prev_y[k] == 1.0f32 - fk * 0.1f32
+            assert prev_z[k] == -1.0f32 + fk * 0.2f32
+            k += 1u64
+        }
+        ci += 1u64
+    }
+
+    // Hand-checked step:
+    //   next.x = 10 + (10 - 9) * 0.5 + 0 = 10.5
+    //   next.y = 0 + (0 - 0) * 0.5 + (-10) * 0.25 = -2.5
+    let hx: [f32; 1] = [10.0f32]
+    let hy: [f32; 1] = [0.0f32]
+    let hz: [f32; 1] = [0.0f32]
+    let hprx: [f32; 1] = [9.0f32]
+    let hpry: [f32; 1] = [0.0f32]
+    let hprz: [f32; 1] = [0.0f32]
+    let him: [f32; 1] = [1.0f32]
+    assert native_game_verlet_step_f32x4(
+        mut hx,
+        mut hy,
+        mut hz,
+        mut hprx,
+        mut hpry,
+        mut hprz,
+        him,
+        1u32,
+        0.0f32,
+        -10.0f32,
+        0.0f32,
+        0.5f32,
+        0.5f32,
+    ) == 1i32
+    assert verlet_t_approx(hx[0], 10.5f32, 1.0e-6f32)
+    assert verlet_t_approx(hy[0], -2.5f32, 1.0e-6f32)
+    assert verlet_t_approx(hz[0], 0.0f32, 1.0e-6f32)
+    assert hprx[0] == 10.0f32
+    assert hpry[0] == 0.0f32
+    assert hprz[0] == 0.0f32
+}
+
+test "cloth_verlet step rejects OOB count overflow and negative dt" {
+    let a: [f32; 2] = [1.0f32, 2.0f32]
+    let b: [f32; 2] = [3.0f32, 4.0f32]
+    let c: [f32; 2] = [5.0f32, 6.0f32]
+    let d: [f32; 2] = [7.0f32, 8.0f32]
+    let e: [f32; 2] = [9.0f32, 10.0f32]
+    let f: [f32; 2] = [11.0f32, 12.0f32]
+    let im: [f32; 2] = [1.0f32, 1.0f32]
+    let short: [f32; 1] = [42.0f32]
+
+    assert native_game_verlet_step_f32x4(mut short, mut b, mut c, mut d, mut e, mut f, im, 2u32, 0.0f32, -1.0f32, 0.0f32, 1.0f32, 0.1f32) == -1i32
+    assert native_game_verlet_step_f32x4(mut a, mut short, mut c, mut d, mut e, mut f, im, 2u32, 0.0f32, -1.0f32, 0.0f32, 1.0f32, 0.1f32) == -1i32
+    assert native_game_verlet_step_f32x4(mut a, mut b, mut short, mut d, mut e, mut f, im, 2u32, 0.0f32, -1.0f32, 0.0f32, 1.0f32, 0.1f32) == -1i32
+    assert native_game_verlet_step_f32x4(mut a, mut b, mut c, mut short, mut e, mut f, im, 2u32, 0.0f32, -1.0f32, 0.0f32, 1.0f32, 0.1f32) == -1i32
+    assert native_game_verlet_step_f32x4(mut a, mut b, mut c, mut d, mut short, mut f, im, 2u32, 0.0f32, -1.0f32, 0.0f32, 1.0f32, 0.1f32) == -1i32
+    assert native_game_verlet_step_f32x4(mut a, mut b, mut c, mut d, mut e, mut short, im, 2u32, 0.0f32, -1.0f32, 0.0f32, 1.0f32, 0.1f32) == -1i32
+    assert native_game_verlet_step_f32x4(mut a, mut b, mut c, mut d, mut e, mut f, short, 2u32, 0.0f32, -1.0f32, 0.0f32, 1.0f32, 0.1f32) == -1i32
+    assert native_game_verlet_step_f32x4(mut a, mut b, mut c, mut d, mut e, mut f, im, 0x80000000u32, 0.0f32, -1.0f32, 0.0f32, 1.0f32, 0.1f32) == -1i32
+    assert native_game_verlet_step_f32x4(mut a, mut b, mut c, mut d, mut e, mut f, im, 0xFFFFFFFFu32, 0.0f32, -1.0f32, 0.0f32, 1.0f32, 0.1f32) == -1i32
+    assert native_game_verlet_step_f32x4(mut a, mut b, mut c, mut d, mut e, mut f, im, 2u32, 0.0f32, -1.0f32, 0.0f32, 1.0f32, -0.01f32) == -1i32
+    assert native_game_verlet_step_f32x4(mut a, mut b, mut c, mut d, mut e, mut f, im, 2u32, 0.0f32, -1.0f32, 0.0f32, 1.0f32, std.f32.from_bits(0x7FC00000u32)) == -1i32
+
+    // Rejected calls must not mutate inputs.
+    assert a[0] == 1.0f32 && a[1] == 2.0f32
+    assert b[0] == 3.0f32 && b[1] == 4.0f32
+    assert c[0] == 5.0f32 && c[1] == 6.0f32
+    assert d[0] == 7.0f32 && d[1] == 8.0f32
+    assert e[0] == 9.0f32 && e[1] == 10.0f32
+    assert f[0] == 11.0f32 && f[1] == 12.0f32
+    assert short[0] == 42.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Distance constraints
+// ----------------------------------------------------------------------------
+
+test "cloth_verlet distance constraints converge pinned and free" {
+    let ea: [u32; 1] = [0u32]
+    let eb: [u32; 1] = [1u32]
+
+    // Pinned-to-free: a at 0 (inv_mass 0), b at 2, rest 1.
+    // One stiffness-1 pass moves b to x = 1.
+    let px: [f32; 2] = [0.0f32, 2.0f32]
+    let py: [f32; 2] = [0.0f32, 0.0f32]
+    let pz: [f32; 2] = [0.0f32, 0.0f32]
+    let im: [f32; 2] = [0.0f32, 1.0f32]
+    let rl: [f32; 1] = [1.0f32]
+    assert native_game_solve_distance_constraints(
+        mut px,
+        mut py,
+        mut pz,
+        im,
+        2u32,
+        ea,
+        eb,
+        rl,
+        1u32,
+        1.0f32,
+        1u32,
+    ) == 1i32
+    assert verlet_t_approx(px[0], 0.0f32, 1.0e-6f32)
+    assert verlet_t_approx(px[1], 1.0f32, 1.0e-6f32)
+    assert verlet_t_approx(py[0], 0.0f32, 1.0e-6f32)
+    assert verlet_t_approx(py[1], 0.0f32, 1.0e-6f32)
+
+    // Diagonal pinned-to-free: a at origin pinned, b at (3,4,0), rest 3.
+    // Unit direction is (0.6, 0.8, 0), so b moves to (1.8, 2.4, 0).
+    let dpx: [f32; 2] = [0.0f32, 3.0f32]
+    let dpy: [f32; 2] = [0.0f32, 4.0f32]
+    let dpz: [f32; 2] = [0.0f32, 0.0f32]
+    let drl: [f32; 1] = [3.0f32]
+    assert native_game_solve_distance_constraints(
+        mut dpx,
+        mut dpy,
+        mut dpz,
+        im,
+        2u32,
+        ea,
+        eb,
+        drl,
+        1u32,
+        1.0f32,
+        1u32,
+    ) == 1i32
+    assert verlet_t_approx(dpx[0], 0.0f32, 1.0e-6f32)
+    assert verlet_t_approx(dpy[0], 0.0f32, 1.0e-6f32)
+    assert verlet_t_approx(dpz[0], 0.0f32, 1.0e-6f32)
+    assert verlet_t_approx(dpx[1], 1.8f32, 1.0e-5f32)
+    assert verlet_t_approx(dpy[1], 2.4f32, 1.0e-5f32)
+    assert verlet_t_approx(dpz[1], 0.0f32, 1.0e-6f32)
+
+    // Expansion: a pinned at 0, b at 1, rest 2 -> b moves out to 2.
+    let epx: [f32; 2] = [0.0f32, 1.0f32]
+    let epy: [f32; 2] = [0.0f32, 0.0f32]
+    let epz: [f32; 2] = [0.0f32, 0.0f32]
+    let erl: [f32; 1] = [2.0f32]
+    assert native_game_solve_distance_constraints(
+        mut epx,
+        mut epy,
+        mut epz,
+        im,
+        2u32,
+        ea,
+        eb,
+        erl,
+        1u32,
+        1.0f32,
+        1u32,
+    ) == 1i32
+    assert verlet_t_approx(epx[1], 2.0f32, 1.0e-6f32)
+
+    // Free-to-free: both at inv_mass 1, x = 0 and 2, rest 1.
+    // One stiffness-1 pass moves both toward the midpoint by 0.5.
+    let fpx: [f32; 2] = [0.0f32, 2.0f32]
+    let fpy: [f32; 2] = [0.0f32, 0.0f32]
+    let fpz: [f32; 2] = [0.0f32, 0.0f32]
+    let fim: [f32; 2] = [1.0f32, 1.0f32]
+    assert native_game_solve_distance_constraints(
+        mut fpx,
+        mut fpy,
+        mut fpz,
+        fim,
+        2u32,
+        ea,
+        eb,
+        rl,
+        1u32,
+        1.0f32,
+        1u32,
+    ) == 1i32
+    assert verlet_t_approx(fpx[0], 0.5f32, 1.0e-6f32)
+    assert verlet_t_approx(fpx[1], 1.5f32, 1.0e-6f32)
+    assert verlet_t_approx(fpy[0], 0.0f32, 1.0e-6f32)
+    assert verlet_t_approx(fpy[1], 0.0f32, 1.0e-6f32)
+
+    // Free-to-free convergence with stiffness 0.5 over 32 passes:
+    // distance contracts to 1 while the midpoint stays at 2.
+    let cpx: [f32; 2] = [0.0f32, 4.0f32]
+    let cpy: [f32; 2] = [0.0f32, 0.0f32]
+    let cpz: [f32; 2] = [0.0f32, 0.0f32]
+    assert native_game_solve_distance_constraints(
+        mut cpx,
+        mut cpy,
+        mut cpz,
+        fim,
+        2u32,
+        ea,
+        eb,
+        rl,
+        1u32,
+        0.5f32,
+        32u32,
+    ) == 1i32
+    assert verlet_t_approx(cpx[1] - cpx[0], 1.0f32, 1.0e-4f32)
+    assert verlet_t_approx((cpx[0] + cpx[1]) * 0.5f32, 2.0f32, 1.0e-4f32)
+
+    // Zero iterations and zero stiffness leave positions unchanged.
+    let zpx: [f32; 2] = [0.0f32, 3.0f32]
+    let zpy: [f32; 2] = [0.0f32, 0.0f32]
+    let zpz: [f32; 2] = [0.0f32, 0.0f32]
+    assert native_game_solve_distance_constraints(
+        mut zpx,
+        mut zpy,
+        mut zpz,
+        fim,
+        2u32,
+        ea,
+        eb,
+        rl,
+        1u32,
+        1.0f32,
+        0u32,
+    ) == 1i32
+    assert zpx[0] == 0.0f32 && zpx[1] == 3.0f32
+    assert native_game_solve_distance_constraints(
+        mut zpx,
+        mut zpy,
+        mut zpz,
+        fim,
+        2u32,
+        ea,
+        eb,
+        rl,
+        1u32,
+        0.0f32,
+        4u32,
+    ) == 1i32
+    assert zpx[0] == 0.0f32 && zpx[1] == 3.0f32
+}
+
+test "cloth_verlet distance constraints reject bad inputs without mutation" {
+    let px: [f32; 2] = [1.0f32, 3.0f32]
+    let py: [f32; 2] = [2.0f32, 4.0f32]
+    let pz: [f32; 2] = [5.0f32, 7.0f32]
+    let im: [f32; 2] = [1.0f32, 1.0f32]
+    let short_f: [f32; 1] = [9.0f32]
+    let short_im: [f32; 1] = [1.0f32]
+    let ea1: [u32; 1] = [0u32]
+    let eb1: [u32; 1] = [1u32]
+    let ea_bad: [u32; 1] = [2u32]
+    let eb_bad: [u32; 1] = [2u32]
+    let rl1: [f32; 1] = [1.0f32]
+    let ea2: [u32; 2] = [0u32, 1u32]
+    let eb2: [u32; 2] = [1u32, 0u32]
+    let rl2: [f32; 2] = [1.0f32, 1.0f32]
+    let short_u: [u32; 1] = [0u32]
+
+    // Bad edge indices.
+    assert native_game_solve_distance_constraints(mut px, mut py, mut pz, im, 2u32, ea_bad, eb1, rl1, 1u32, 1.0f32, 1u32) == -1i32
+    assert native_game_solve_distance_constraints(mut px, mut py, mut pz, im, 2u32, ea1, eb_bad, rl1, 1u32, 1.0f32, 1u32) == -1i32
+
+    // Short particle slices.
+    assert native_game_solve_distance_constraints(mut short_f, mut py, mut pz, im, 2u32, ea1, eb1, rl1, 1u32, 1.0f32, 1u32) == -1i32
+    assert native_game_solve_distance_constraints(mut px, mut short_f, mut pz, im, 2u32, ea1, eb1, rl1, 1u32, 1.0f32, 1u32) == -1i32
+    assert native_game_solve_distance_constraints(mut px, mut py, mut short_f, im, 2u32, ea1, eb1, rl1, 1u32, 1.0f32, 1u32) == -1i32
+    assert native_game_solve_distance_constraints(mut px, mut py, mut pz, short_im, 2u32, ea1, eb1, rl1, 1u32, 1.0f32, 1u32) == -1i32
+
+    // Short edge slices.
+    assert native_game_solve_distance_constraints(mut px, mut py, mut pz, im, 2u32, short_u, eb2, rl2, 2u32, 1.0f32, 1u32) == -1i32
+    assert native_game_solve_distance_constraints(mut px, mut py, mut pz, im, 2u32, ea2, short_u, rl2, 2u32, 1.0f32, 1u32) == -1i32
+    assert native_game_solve_distance_constraints(mut px, mut py, mut pz, im, 2u32, ea2, eb2, short_f, 2u32, 1.0f32, 1u32) == -1i32
+
+    // Count overflow.
+    assert native_game_solve_distance_constraints(mut px, mut py, mut pz, im, 0x80000000u32, ea1, eb1, rl1, 1u32, 1.0f32, 1u32) == -1i32
+    assert native_game_solve_distance_constraints(mut px, mut py, mut pz, im, 0xFFFFFFFFu32, ea1, eb1, rl1, 1u32, 1.0f32, 1u32) == -1i32
+    assert native_game_solve_distance_constraints(mut px, mut py, mut pz, im, 2u32, ea1, eb1, rl1, 0x80000000u32, 1.0f32, 1u32) == -1i32
+    assert native_game_solve_distance_constraints(mut px, mut py, mut pz, im, 2u32, ea1, eb1, rl1, 0xFFFFFFFFu32, 1.0f32, 1u32) == -1i32
+
+    // Invalid stiffness.
+    assert native_game_solve_distance_constraints(mut px, mut py, mut pz, im, 2u32, ea1, eb1, rl1, 1u32, -0.1f32, 1u32) == -1i32
+    assert native_game_solve_distance_constraints(mut px, mut py, mut pz, im, 2u32, ea1, eb1, rl1, 1u32, 1.1f32, 1u32) == -1i32
+    assert native_game_solve_distance_constraints(mut px, mut py, mut pz, im, 2u32, ea1, eb1, rl1, 1u32, std.f32.from_bits(0x7FC00000u32), 1u32) == -1i32
+
+    // No output may be modified by rejected calls.
+    assert px[0] == 1.0f32 && px[1] == 3.0f32
+    assert py[0] == 2.0f32 && py[1] == 4.0f32
+    assert pz[0] == 5.0f32 && pz[1] == 7.0f32
+    assert im[0] == 1.0f32 && im[1] == 1.0f32
+    assert short_f[0] == 9.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Sphere collisions
+// ----------------------------------------------------------------------------
+
+test "cloth_verlet spheres collide inside center outside pinned" {
+    // Two spheres:
+    //   sphere 0 at (0,0,0) r=1
+    //   sphere 1 at (5,0,0) r=2
+    // Six particles exercise the f32x4 body and scalar tail; entries 6-7 are
+    // sentinels beyond particle_count that must stay untouched.
+    let px: [f32; 8] = [0.5f32, 0.0f32, 2.0f32, 5.0f32, 5.0f32, 4.0f32, 0.25f32, 0.25f32]
+    let py: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.5f32, 0.0f32, 0.0f32, 0.25f32, 0.25f32]
+    let pz: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.25f32, 0.25f32]
+    let im: [f32; 8] = [1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let spheres: [f32; 8] = [
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        5.0f32,
+        0.0f32,
+        0.0f32,
+        2.0f32,
+    ]
+
+    let ret = native_game_collide_spheres_batch(
+        mut px,
+        mut py,
+        mut pz,
+        im,
+        6u32,
+        spheres,
+        2u32,
+    )
+    assert ret == 4i32
+
+    // Particle 0: inside sphere 0 -> projected to +X surface.
+    assert verlet_t_approx(px[0], 1.0f32, 1.0e-6f32)
+    assert verlet_t_approx(py[0], 0.0f32, 1.0e-6f32)
+    assert verlet_t_approx(pz[0], 0.0f32, 1.0e-6f32)
+    // Particle 1: exactly at sphere 0 center -> pushed along +Y.
+    assert verlet_t_approx(px[1], 0.0f32, 1.0e-6f32)
+    assert verlet_t_approx(py[1], 1.0f32, 1.0e-6f32)
+    assert verlet_t_approx(pz[1], 0.0f32, 1.0e-6f32)
+    // Particle 2: outside both spheres -> untouched.
+    assert px[2] == 2.0f32 && py[2] == 0.0f32 && pz[2] == 0.0f32
+    // Particle 3: pinned inside sphere 1 -> untouched.
+    assert px[3] == 5.0f32 && py[3] == 0.5f32 && pz[3] == 0.0f32
+    // Particle 4: at sphere 1 center -> pushed along +Y by radius 2.
+    assert verlet_t_approx(px[4], 5.0f32, 1.0e-6f32)
+    assert verlet_t_approx(py[4], 2.0f32, 1.0e-6f32)
+    assert verlet_t_approx(pz[4], 0.0f32, 1.0e-6f32)
+    // Particle 5 (tail): inside sphere 1 -> projected to -X surface.
+    assert verlet_t_approx(px[5], 3.0f32, 1.0e-6f32)
+    assert verlet_t_approx(py[5], 0.0f32, 1.0e-6f32)
+    assert verlet_t_approx(pz[5], 0.0f32, 1.0e-6f32)
+    // Tail sentinels beyond count must be untouched.
+    assert px[6] == 0.25f32 && py[6] == 0.25f32 && pz[6] == 0.25f32
+    assert px[7] == 0.25f32 && py[7] == 0.25f32 && pz[7] == 0.25f32
+
+    // Exactly on the surface and zero-radius spheres do not resolve.
+    let sx: [f32; 1] = [1.0f32]
+    let sy: [f32; 1] = [0.0f32]
+    let sz: [f32; 1] = [0.0f32]
+    let sim: [f32; 1] = [1.0f32]
+    let unit_sphere: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    assert native_game_collide_spheres_batch(mut sx, mut sy, mut sz, sim, 1u32, unit_sphere, 1u32) == 0i32
+    assert sx[0] == 1.0f32 && sy[0] == 0.0f32 && sz[0] == 0.0f32
+
+    let zx: [f32; 1] = [0.0f32]
+    let zy: [f32; 1] = [0.0f32]
+    let zz: [f32; 1] = [0.0f32]
+    let zero_sphere: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert native_game_collide_spheres_batch(mut zx, mut zy, mut zz, sim, 1u32, zero_sphere, 1u32) == 0i32
+    assert zx[0] == 0.0f32 && zy[0] == 0.0f32 && zz[0] == 0.0f32
+}
+
+test "cloth_verlet spheres reject OOB and count overflow" {
+    let px: [f32; 2] = [0.5f32, 0.5f32]
+    let py: [f32; 2] = [0.0f32, 0.0f32]
+    let pz: [f32; 2] = [0.0f32, 0.0f32]
+    let im: [f32; 2] = [1.0f32, 1.0f32]
+    let short_f: [f32; 1] = [0.5f32]
+    let spheres: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let short_spheres: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+
+    assert native_game_collide_spheres_batch(mut short_f, mut py, mut pz, im, 2u32, spheres, 1u32) == -1i32
+    assert native_game_collide_spheres_batch(mut px, mut short_f, mut pz, im, 2u32, spheres, 1u32) == -1i32
+    assert native_game_collide_spheres_batch(mut px, mut py, mut short_f, im, 2u32, spheres, 1u32) == -1i32
+    assert native_game_collide_spheres_batch(mut px, mut py, mut pz, short_f, 2u32, spheres, 1u32) == -1i32
+    assert native_game_collide_spheres_batch(mut px, mut py, mut pz, im, 2u32, short_spheres, 1u32) == -1i32
+    assert native_game_collide_spheres_batch(mut px, mut py, mut pz, im, 0x80000000u32, spheres, 1u32) == -1i32
+    assert native_game_collide_spheres_batch(mut px, mut py, mut pz, im, 0xFFFFFFFFu32, spheres, 1u32) == -1i32
+    assert native_game_collide_spheres_batch(mut px, mut py, mut pz, im, 2u32, spheres, 0x80000000u32) == -1i32
+    assert native_game_collide_spheres_batch(mut px, mut py, mut pz, im, 2u32, spheres, 0xFFFFFFFFu32) == -1i32
+
+    // Rejected calls must not mutate inputs.
+    assert px[0] == 0.5f32 && px[1] == 0.5f32
+    assert py[0] == 0.0f32 && py[1] == 0.0f32
+    assert pz[0] == 0.0f32 && pz[1] == 0.0f32
+    assert short_f[0] == 0.5f32
+
+    // Zero particle or sphere counts resolve nothing and touch nothing.
+    assert native_game_collide_spheres_batch(mut px, mut py, mut pz, im, 0u32, spheres, 1u32) == 0i32
+    assert native_game_collide_spheres_batch(mut px, mut py, mut pz, im, 2u32, spheres, 0u32) == 0i32
+    assert px[0] == 0.5f32 && px[1] == 0.5f32
+    assert py[0] == 0.0f32 && py[1] == 0.0f32
+    assert pz[0] == 0.0f32 && pz[1] == 0.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 4. Capsule collisions
+// ----------------------------------------------------------------------------
+
+test "cloth_verlet capsules collide endpoint middle and degenerate" {
+    // Capsule 0: segment (0,0,0)-(4,0,0), r=1.
+    // Capsule 1: degenerate zero-length capsule at (0,5,0), r=2.
+    // Six particles exercise the f32x4 body and scalar tail; entries 6-7 are
+    // sentinels beyond particle_count that must stay untouched.
+    let px: [f32; 8] = [-0.5f32, 2.0f32, 3.0f32, 0.0f32, 1.0f32, 4.5f32, 1.0f32, 1.0f32]
+    let py: [f32; 8] = [0.0f32, 0.5f32, 0.0f32, 5.0f32, 0.2f32, 0.0f32, 0.0f32, 0.0f32]
+    let pz: [f32; 8] = [0.0f32; 8]
+    let im: [f32; 8] = [1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let capsules: [f32; 14] = [
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        4.0f32,
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        0.0f32,
+        5.0f32,
+        0.0f32,
+        0.0f32,
+        5.0f32,
+        0.0f32,
+        2.0f32,
+    ]
+
+    let ret = native_game_collide_capsules_batch(
+        mut px,
+        mut py,
+        mut pz,
+        im,
+        6u32,
+        capsules,
+        2u32,
+    )
+    assert ret == 5i32
+
+    // Particle 0: beyond endpoint A -> projected to (-1, 0, 0).
+    assert verlet_t_approx(px[0], -1.0f32, 1.0e-6f32)
+    assert verlet_t_approx(py[0], 0.0f32, 1.0e-6f32)
+    assert verlet_t_approx(pz[0], 0.0f32, 1.0e-6f32)
+    // Particle 1: capsule middle, offset +Y -> projected to (2, 1, 0).
+    assert verlet_t_approx(px[1], 2.0f32, 1.0e-6f32)
+    assert verlet_t_approx(py[1], 1.0f32, 1.0e-6f32)
+    assert verlet_t_approx(pz[1], 0.0f32, 1.0e-6f32)
+    // Particle 2: capsule middle, exactly on axis -> pushed along +Y.
+    assert verlet_t_approx(px[2], 3.0f32, 1.0e-6f32)
+    assert verlet_t_approx(py[2], 1.0f32, 1.0e-6f32)
+    assert verlet_t_approx(pz[2], 0.0f32, 1.0e-6f32)
+    // Particle 3: at degenerate capsule center -> pushed along +Y by r=2.
+    assert verlet_t_approx(px[3], 0.0f32, 1.0e-6f32)
+    assert verlet_t_approx(py[3], 7.0f32, 1.0e-6f32)
+    assert verlet_t_approx(pz[3], 0.0f32, 1.0e-6f32)
+    // Particle 4: pinned inside capsule 0 -> untouched.
+    assert px[4] == 1.0f32 && py[4] == 0.2f32 && pz[4] == 0.0f32
+    // Particle 5 (tail): beyond endpoint B -> projected to (5, 0, 0).
+    assert verlet_t_approx(px[5], 5.0f32, 1.0e-6f32)
+    assert verlet_t_approx(py[5], 0.0f32, 1.0e-6f32)
+    assert verlet_t_approx(pz[5], 0.0f32, 1.0e-6f32)
+    // Tail sentinels beyond count must be untouched.
+    assert px[6] == 1.0f32 && py[6] == 0.0f32 && pz[6] == 0.0f32
+    assert px[7] == 1.0f32 && py[7] == 0.0f32 && pz[7] == 0.0f32
+
+    // Degenerate capsule at a non-origin point behaves as a sphere.
+    let dx: [f32; 2] = [1.0f32, 1.0f32]
+    let dy: [f32; 2] = [2.0f32, 2.0f32]
+    let dz: [f32; 2] = [4.5f32, 6.0f32]
+    let dim: [f32; 2] = [1.0f32, 1.0f32]
+    let deg: [f32; 7] = [
+        1.0f32,
+        2.0f32,
+        3.0f32,
+        1.0f32,
+        2.0f32,
+        3.0f32,
+        2.0f32,
+    ]
+    assert native_game_collide_capsules_batch(mut dx, mut dy, mut dz, dim, 2u32, deg, 1u32) == 1i32
+    assert verlet_t_approx(dx[0], 1.0f32, 1.0e-6f32)
+    assert verlet_t_approx(dy[0], 2.0f32, 1.0e-6f32)
+    assert verlet_t_approx(dz[0], 5.0f32, 1.0e-6f32)
+    assert dx[1] == 1.0f32 && dy[1] == 2.0f32 && dz[1] == 6.0f32
+}
+
+test "cloth_verlet capsules reject OOB and count overflow" {
+    let px: [f32; 2] = [2.0f32, 2.0f32]
+    let py: [f32; 2] = [0.5f32, 0.5f32]
+    let pz: [f32; 2] = [0.0f32, 0.0f32]
+    let im: [f32; 2] = [1.0f32, 1.0f32]
+    let short_f: [f32; 1] = [0.5f32]
+    let capsules: [f32; 7] = [
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        4.0f32,
+        0.0f32,
+        0.0f32,
+        1.0f32,
+    ]
+    let short_capsules: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 4.0f32, 0.0f32, 0.0f32]
+
+    assert native_game_collide_capsules_batch(mut short_f, mut py, mut pz, im, 2u32, capsules, 1u32) == -1i32
+    assert native_game_collide_capsules_batch(mut px, mut short_f, mut pz, im, 2u32, capsules, 1u32) == -1i32
+    assert native_game_collide_capsules_batch(mut px, mut py, mut short_f, im, 2u32, capsules, 1u32) == -1i32
+    assert native_game_collide_capsules_batch(mut px, mut py, mut pz, short_f, 2u32, capsules, 1u32) == -1i32
+    assert native_game_collide_capsules_batch(mut px, mut py, mut pz, im, 2u32, short_capsules, 1u32) == -1i32
+    assert native_game_collide_capsules_batch(mut px, mut py, mut pz, im, 0x80000000u32, capsules, 1u32) == -1i32
+    assert native_game_collide_capsules_batch(mut px, mut py, mut pz, im, 0xFFFFFFFFu32, capsules, 1u32) == -1i32
+    assert native_game_collide_capsules_batch(mut px, mut py, mut pz, im, 2u32, capsules, 0x80000000u32) == -1i32
+    assert native_game_collide_capsules_batch(mut px, mut py, mut pz, im, 2u32, capsules, 0xFFFFFFFFu32) == -1i32
+
+    // Rejected calls must not mutate inputs.
+    assert px[0] == 2.0f32 && px[1] == 2.0f32
+    assert py[0] == 0.5f32 && py[1] == 0.5f32
+    assert pz[0] == 0.0f32 && pz[1] == 0.0f32
+    assert short_f[0] == 0.5f32
+
+    // Zero particle or capsule counts resolve nothing and touch nothing.
+    assert native_game_collide_capsules_batch(mut px, mut py, mut pz, im, 0u32, capsules, 1u32) == 0i32
+    assert native_game_collide_capsules_batch(mut px, mut py, mut pz, im, 2u32, capsules, 0u32) == 0i32
+    assert px[0] == 2.0f32 && px[1] == 2.0f32
+    assert py[0] == 0.5f32 && py[1] == 0.5f32
+    assert pz[0] == 0.0f32 && pz[1] == 0.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "cloth_verlet kernels run under @budget(max_heap_allocs: 0)" {
+    // Step: 5 particles = one f32x4 chunk + scalar tail.
+    let px: [f32; 5] = [0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let py: [f32; 5] = [0.0f32; 5]
+    let pz: [f32; 5] = [0.0f32; 5]
+    let prx: [f32; 5] = [0.0f32; 5]
+    let pry: [f32; 5] = [0.0f32; 5]
+    let prz: [f32; 5] = [0.0f32; 5]
+    let im: [f32; 5] = [1.0f32; 5]
+    assert verlet_t_zero_step(
+        mut px,
+        mut py,
+        mut pz,
+        mut prx,
+        mut pry,
+        mut prz,
+        im,
+        5u32,
+        0.0f32,
+        -10.0f32,
+        0.0f32,
+        1.0f32,
+        0.1f32,
+    ) == 5i32
+    assert verlet_t_approx(py[0], -0.1f32, 1.0e-5f32)
+    assert verlet_t_approx(py[4], -0.1f32, 1.0e-5f32)
+
+    // Distance constraints: pinned a at 0, free b at 2, rest 1.
+    let cpx: [f32; 2] = [0.0f32, 2.0f32]
+    let cpy: [f32; 2] = [0.0f32, 0.0f32]
+    let cpz: [f32; 2] = [0.0f32, 0.0f32]
+    let cim: [f32; 2] = [0.0f32, 1.0f32]
+    let ea: [u32; 1] = [0u32]
+    let eb: [u32; 1] = [1u32]
+    let rl: [f32; 1] = [1.0f32]
+    assert verlet_t_zero_constraints(
+        mut cpx,
+        mut cpy,
+        mut cpz,
+        cim,
+        2u32,
+        ea,
+        eb,
+        rl,
+        1u32,
+        1.0f32,
+        1u32,
+    ) == 1i32
+    assert verlet_t_approx(cpx[1], 1.0f32, 1.0e-6f32)
+
+    // Spheres: 5 particles inside one unit sphere -> all 5 resolved.
+    let spx: [f32; 5] = [0.5f32; 5]
+    let spy: [f32; 5] = [0.0f32; 5]
+    let spz: [f32; 5] = [0.0f32; 5]
+    let sim: [f32; 5] = [1.0f32; 5]
+    let spheres: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    assert verlet_t_zero_spheres(
+        mut spx,
+        mut spy,
+        mut spz,
+        sim,
+        5u32,
+        spheres,
+        1u32,
+    ) == 5i32
+    assert verlet_t_approx(spx[0], 1.0f32, 1.0e-6f32)
+    assert verlet_t_approx(spx[4], 1.0f32, 1.0e-6f32)
+
+    // Capsules: 5 particles inside one horizontal capsule -> all 5 resolved.
+    let kpx: [f32; 5] = [2.0f32; 5]
+    let kpy: [f32; 5] = [0.5f32; 5]
+    let kpz: [f32; 5] = [0.0f32; 5]
+    let kim: [f32; 5] = [1.0f32; 5]
+    let capsules: [f32; 7] = [
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        4.0f32,
+        0.0f32,
+        0.0f32,
+        1.0f32,
+    ]
+    assert verlet_t_zero_capsules(
+        mut kpx,
+        mut kpy,
+        mut kpz,
+        kim,
+        5u32,
+        capsules,
+        1u32,
+    ) == 5i32
+    assert verlet_t_approx(kpy[0], 1.0f32, 1.0e-6f32)
+    assert verlet_t_approx(kpy[4], 1.0f32, 1.0e-6f32)
+}

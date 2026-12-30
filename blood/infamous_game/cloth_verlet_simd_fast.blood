@@ -1,0 +1,614 @@
+namespace infamous_game
+
+// ============================================================================
+// Portable Cloth Verlet & Collision Kernels (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation Structure-of-Arrays (SoA) cloth kernels
+// built only from portable std.simd.f32x4 operations and scalar f32 math. No
+// x86, AVX2, NEON, or vendor-specific intrinsics are used, so the same code
+// runs on every CPU and GPU backend Blood targets.
+//
+//   - Position-based Verlet integration with damping and pinned particles
+//     (4 particles per f32x4 step plus scalar tail)
+//   - Gauss-Seidel distance-constraint solver with pre-validated edge indices
+//   - Sphere collision batch (4 particles per f32x4 step plus scalar tail)
+//   - Capsule collision batch (4 particles per f32x4 step plus scalar tail)
+//
+// Every public kernel is @budget(max_heap_allocs: 0) and @overflow(wrap),
+// validates all slice bounds and indices up front, and returns -1i32 on
+// invalid input without modifying any output. Kernels return the processed
+// count or collision count otherwise.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 1. Position-based Verlet integration
+//
+// For each particle with inv_mass[i] > 0.0:
+//   next = pos + (pos - prev) * damping + g * (dt * dt)
+//   prev = pos
+//   pos  = next
+// Pinned particles (inv_mass[i] <= 0.0) keep both pos and prev unchanged.
+// Returns count as i32, or -1 on out-of-bounds slices, count overflow, or
+// negative/NaN dt.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_verlet_step_f32x4(
+    mut pos_x: [f32],
+    mut pos_y: [f32],
+    mut pos_z: [f32],
+    mut prev_x: [f32],
+    mut prev_y: [f32],
+    mut prev_z: [f32],
+    inv_mass: [f32],
+    count: u32,
+    gx: f32,
+    gy: f32,
+    gz: f32,
+    damping: f32,
+    dt: f32,
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !(dt >= 0.0f32) {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if pos_x.len() < n
+        || pos_y.len() < n
+        || pos_z.len() < n
+        || prev_x.len() < n
+        || prev_y.len() < n
+        || prev_z.len() < n
+        || inv_mass.len() < n
+    {
+        return -1i32
+    }
+    if count == 0u32 {
+        return 0i32
+    }
+
+    let dt2 = dt * dt
+    let ax = gx * dt2
+    let ay = gy * dt2
+    let az = gz * dt2
+
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let damping_v = std.simd.f32x4.splat(damping)
+    let ax_v = std.simd.f32x4.splat(ax)
+    let ay_v = std.simd.f32x4.splat(ay)
+    let az_v = std.simd.f32x4.splat(az)
+
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let px = std.simd.f32x4.load_slice(pos_x, i)
+        let py = std.simd.f32x4.load_slice(pos_y, i)
+        let pz = std.simd.f32x4.load_slice(pos_z, i)
+        let prx = std.simd.f32x4.load_slice(prev_x, i)
+        let pry = std.simd.f32x4.load_slice(prev_y, i)
+        let prz = std.simd.f32x4.load_slice(prev_z, i)
+        let im = std.simd.f32x4.load_slice(inv_mass, i)
+
+        let active = im > zero
+        let next_x = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                px,
+                std.simd.f32x4.mul(std.simd.f32x4.sub(px, prx), damping_v),
+            ),
+            ax_v,
+        )
+        let next_y = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                py,
+                std.simd.f32x4.mul(std.simd.f32x4.sub(py, pry), damping_v),
+            ),
+            ay_v,
+        )
+        let next_z = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                pz,
+                std.simd.f32x4.mul(std.simd.f32x4.sub(pz, prz), damping_v),
+            ),
+            az_v,
+        )
+
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.select(active, next_x, px),
+            mut pos_x,
+            i,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.select(active, next_y, py),
+            mut pos_y,
+            i,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.select(active, next_z, pz),
+            mut pos_z,
+            i,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.select(active, px, prx),
+            mut prev_x,
+            i,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.select(active, py, pry),
+            mut prev_y,
+            i,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.select(active, pz, prz),
+            mut prev_z,
+            i,
+        )
+        i += 4u64
+    }
+
+    while i < n {
+        if inv_mass[i] > 0.0f32 {
+            let px = pos_x[i]
+            let py = pos_y[i]
+            let pz = pos_z[i]
+            let nx = px + (px - prev_x[i]) * damping + ax
+            let ny = py + (py - prev_y[i]) * damping + ay
+            let nz = pz + (pz - prev_z[i]) * damping + az
+            prev_x[i] = px
+            prev_y[i] = py
+            prev_z[i] = pz
+            pos_x[i] = nx
+            pos_y[i] = ny
+            pos_z[i] = nz
+        }
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. Gauss-Seidel distance constraints
+//
+// Validates every edge endpoint against particle_count and all slice lengths
+// before touching positions. Each iteration sweeps edges in order:
+//   w_sum = inv_mass[a] + inv_mass[b]
+//   delta = pos[b] - pos[a], dist = |delta|
+//   if w_sum > 0 and dist > 1e-6:
+//     corr = ((dist - rest_len) / dist) * (stiffness / w_sum)
+//     pos[a] += inv_mass[a] * corr * delta
+//     pos[b] -= inv_mass[b] * corr * delta
+// Returns 1 on success, -1 on invalid/OOB inputs.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_solve_distance_constraints(
+    mut pos_x: [f32],
+    mut pos_y: [f32],
+    mut pos_z: [f32],
+    inv_mass: [f32],
+    particle_count: u32,
+    edge_a: [u32],
+    edge_b: [u32],
+    rest_len: [f32],
+    edge_count: u32,
+    stiffness: f32,
+    iterations: u32,
+) -> i32 {
+    if particle_count > 0x7FFFFFFFu32 || edge_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !(stiffness >= 0.0f32) || stiffness > 1.0f32 {
+        return -1i32
+    }
+    let np = particle_count.to_u64()
+    let ne = edge_count.to_u64()
+    if pos_x.len() < np
+        || pos_y.len() < np
+        || pos_z.len() < np
+        || inv_mass.len() < np
+        || edge_a.len() < ne
+        || edge_b.len() < ne
+        || rest_len.len() < ne
+    {
+        return -1i32
+    }
+
+    let vi: u64 = 0u64
+    while vi < ne {
+        if edge_a[vi].to_u64() >= np || edge_b[vi].to_u64() >= np {
+            return -1i32
+        }
+        vi += 1u64
+    }
+
+    if edge_count == 0u32 || iterations == 0u32 {
+        return 1i32
+    }
+
+    let it: u64 = 0u64
+    let niter = iterations.to_u64()
+    while it < niter {
+        let ei: u64 = 0u64
+        while ei < ne {
+            let ia = edge_a[ei].to_u64()
+            let ib = edge_b[ei].to_u64()
+            let wa = inv_mass[ia]
+            let wb = inv_mass[ib]
+            let w_sum = wa + wb
+            if w_sum > 0.0f32 {
+                let ax = pos_x[ia]
+                let ay = pos_y[ia]
+                let az = pos_z[ia]
+                let dx = pos_x[ib] - ax
+                let dy = pos_y[ib] - ay
+                let dz = pos_z[ib] - az
+                let dist_sq = dx * dx + dy * dy + dz * dz
+                let dist = std.f32.sqrt(dist_sq)
+                if dist > 1.0e-6f32 {
+                    let corr = ((dist - rest_len[ei]) / dist) * (stiffness / w_sum)
+                    let move_a = wa * corr
+                    let move_b = wb * corr
+                    pos_x[ia] = ax + move_a * dx
+                    pos_y[ia] = ay + move_a * dy
+                    pos_z[ia] = az + move_a * dz
+                    pos_x[ib] = pos_x[ib] - move_b * dx
+                    pos_y[ib] = pos_y[ib] - move_b * dy
+                    pos_z[ib] = pos_z[ib] - move_b * dz
+                }
+            }
+            ei += 1u64
+        }
+        it += 1u64
+    }
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Sphere collision batch
+//
+// spheres holds 4 floats per sphere: [cx, cy, cz, radius]. Every unpinned
+// particle (inv_mass > 0.0) inside a sphere is projected onto its surface;
+// a particle exactly at the center is pushed along +Y. Returns the number of
+// resolutions performed, or -1 on invalid/OOB inputs.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_collide_spheres_batch(
+    mut pos_x: [f32],
+    mut pos_y: [f32],
+    mut pos_z: [f32],
+    inv_mass: [f32],
+    particle_count: u32,
+    spheres: [f32],
+    sphere_count: u32,
+) -> i32 {
+    if particle_count > 0x7FFFFFFFu32 || sphere_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = particle_count.to_u64()
+    let ns = sphere_count.to_u64()
+    if pos_x.len() < n
+        || pos_y.len() < n
+        || pos_z.len() < n
+        || inv_mass.len() < n
+        || spheres.len() < ns * 4u64
+    {
+        return -1i32
+    }
+    if particle_count == 0u32 || sphere_count == 0u32 {
+        return 0i32
+    }
+
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let hits: u32 = 0u32
+
+    let si: u64 = 0u64
+    while si < ns {
+        let base = si * 4u64
+        let cx = spheres[base]
+        let cy = spheres[base + 1u64]
+        let cz = spheres[base + 2u64]
+        let radius = spheres[base + 3u64]
+        if radius > 0.0f32 {
+            let cx_v = std.simd.f32x4.splat(cx)
+            let cy_v = std.simd.f32x4.splat(cy)
+            let cz_v = std.simd.f32x4.splat(cz)
+            let r_v = std.simd.f32x4.splat(radius)
+            let r2_v = std.simd.f32x4.splat(radius * radius)
+
+            let i: u64 = 0u64
+            while i + 4u64 <= n {
+                let px = std.simd.f32x4.load_slice(pos_x, i)
+                let py = std.simd.f32x4.load_slice(pos_y, i)
+                let pz = std.simd.f32x4.load_slice(pos_z, i)
+                let im = std.simd.f32x4.load_slice(inv_mass, i)
+
+                let dx = std.simd.f32x4.sub(px, cx_v)
+                let dy = std.simd.f32x4.sub(py, cy_v)
+                let dz = std.simd.f32x4.sub(pz, cz_v)
+                let dist_sq = std.simd.f32x4.add(
+                    std.simd.f32x4.add(
+                        std.simd.f32x4.mul(dx, dx),
+                        std.simd.f32x4.mul(dy, dy),
+                    ),
+                    std.simd.f32x4.mul(dz, dz),
+                )
+                let active = (im > zero) & (dist_sq < r2_v)
+                let dist = std.simd.f32x4.sqrt(dist_sq)
+                let has_dist = dist > zero
+                let safe_dist = std.simd.f32x4.select(has_dist, dist, one)
+                let ux = std.simd.f32x4.select(
+                    has_dist,
+                    std.simd.f32x4.div(dx, safe_dist),
+                    zero,
+                )
+                let uy = std.simd.f32x4.select(
+                    has_dist,
+                    std.simd.f32x4.div(dy, safe_dist),
+                    one,
+                )
+                let uz = std.simd.f32x4.select(
+                    has_dist,
+                    std.simd.f32x4.div(dz, safe_dist),
+                    zero,
+                )
+
+                let nx = std.simd.f32x4.add(cx_v, std.simd.f32x4.mul(ux, r_v))
+                let ny = std.simd.f32x4.add(cy_v, std.simd.f32x4.mul(uy, r_v))
+                let nz = std.simd.f32x4.add(cz_v, std.simd.f32x4.mul(uz, r_v))
+                std.simd.f32x4.store_slice(
+                    std.simd.f32x4.select(active, nx, px),
+                    mut pos_x,
+                    i,
+                )
+                std.simd.f32x4.store_slice(
+                    std.simd.f32x4.select(active, ny, py),
+                    mut pos_y,
+                    i,
+                )
+                std.simd.f32x4.store_slice(
+                    std.simd.f32x4.select(active, nz, pz),
+                    mut pos_z,
+                    i,
+                )
+                hits += std.u32.popcount(std.simd.boolx4.bitmask(active))
+                i += 4u64
+            }
+
+            while i < n {
+                if inv_mass[i] > 0.0f32 {
+                    let dx = pos_x[i] - cx
+                    let dy = pos_y[i] - cy
+                    let dz = pos_z[i] - cz
+                    let dist_sq = dx * dx + dy * dy + dz * dz
+                    if dist_sq < radius * radius {
+                        let dist = std.f32.sqrt(dist_sq)
+                        if dist > 0.0f32 {
+                            pos_x[i] = cx + (dx / dist) * radius
+                            pos_y[i] = cy + (dy / dist) * radius
+                            pos_z[i] = cz + (dz / dist) * radius
+                        } else {
+                            pos_x[i] = cx
+                            pos_y[i] = cy + radius
+                            pos_z[i] = cz
+                        }
+                        hits += 1u32
+                    }
+                }
+                i += 1u64
+            }
+        }
+        si += 1u64
+    }
+    hits.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 4. Capsule collision batch
+//
+// capsules holds 7 floats per capsule: [ax, ay, az, bx, by, bz, radius].
+// Every unpinned particle is projected onto the closest point of segment AB
+// using t = clamp(dot(p - a, ab) / dot(ab, ab), 0, 1), with degenerate a == b
+// handled as a sphere, then pushed onto the capsule surface if penetrating.
+// Returns the number of resolutions performed, or -1 on invalid/OOB inputs.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_collide_capsules_batch(
+    mut pos_x: [f32],
+    mut pos_y: [f32],
+    mut pos_z: [f32],
+    inv_mass: [f32],
+    particle_count: u32,
+    capsules: [f32],
+    capsule_count: u32,
+) -> i32 {
+    if particle_count > 0x7FFFFFFFu32 || capsule_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = particle_count.to_u64()
+    let nc = capsule_count.to_u64()
+    if pos_x.len() < n
+        || pos_y.len() < n
+        || pos_z.len() < n
+        || inv_mass.len() < n
+        || capsules.len() < nc * 7u64
+    {
+        return -1i32
+    }
+    if particle_count == 0u32 || capsule_count == 0u32 {
+        return 0i32
+    }
+
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let hits: u32 = 0u32
+
+    let ci: u64 = 0u64
+    while ci < nc {
+        let base = ci * 7u64
+        let ax = capsules[base]
+        let ay = capsules[base + 1u64]
+        let az = capsules[base + 2u64]
+        let bx = capsules[base + 3u64]
+        let by = capsules[base + 4u64]
+        let bz = capsules[base + 5u64]
+        let radius = capsules[base + 6u64]
+        if radius > 0.0f32 {
+            let abx = bx - ax
+            let aby = by - ay
+            let abz = bz - az
+            let ab_len_sq = abx * abx + aby * aby + abz * abz
+            let ab_ok = ab_len_sq > 1.0e-12f32
+            let denom = if ab_ok { ab_len_sq } else { 1.0f32 }
+
+            let ax_v = std.simd.f32x4.splat(ax)
+            let ay_v = std.simd.f32x4.splat(ay)
+            let az_v = std.simd.f32x4.splat(az)
+            let abx_v = std.simd.f32x4.splat(abx)
+            let aby_v = std.simd.f32x4.splat(aby)
+            let abz_v = std.simd.f32x4.splat(abz)
+            let denom_v = std.simd.f32x4.splat(denom)
+            let r_v = std.simd.f32x4.splat(radius)
+            let r2_v = std.simd.f32x4.splat(radius * radius)
+
+            let i: u64 = 0u64
+            while i + 4u64 <= n {
+                let px = std.simd.f32x4.load_slice(pos_x, i)
+                let py = std.simd.f32x4.load_slice(pos_y, i)
+                let pz = std.simd.f32x4.load_slice(pos_z, i)
+                let im = std.simd.f32x4.load_slice(inv_mass, i)
+
+                let rx = std.simd.f32x4.sub(px, ax_v)
+                let ry = std.simd.f32x4.sub(py, ay_v)
+                let rz = std.simd.f32x4.sub(pz, az_v)
+                let proj = std.simd.f32x4.add(
+                    std.simd.f32x4.add(
+                        std.simd.f32x4.mul(rx, abx_v),
+                        std.simd.f32x4.mul(ry, aby_v),
+                    ),
+                    std.simd.f32x4.mul(rz, abz_v),
+                )
+                let tv = if ab_ok {
+                    std.simd.f32x4.max(
+                        zero,
+                        std.simd.f32x4.min(
+                            one,
+                            std.simd.f32x4.div(proj, denom_v),
+                        ),
+                    )
+                } else {
+                    zero
+                }
+                let qx = std.simd.f32x4.add(
+                    ax_v,
+                    std.simd.f32x4.mul(tv, abx_v),
+                )
+                let qy = std.simd.f32x4.add(
+                    ay_v,
+                    std.simd.f32x4.mul(tv, aby_v),
+                )
+                let qz = std.simd.f32x4.add(
+                    az_v,
+                    std.simd.f32x4.mul(tv, abz_v),
+                )
+
+                let dx = std.simd.f32x4.sub(px, qx)
+                let dy = std.simd.f32x4.sub(py, qy)
+                let dz = std.simd.f32x4.sub(pz, qz)
+                let dist_sq = std.simd.f32x4.add(
+                    std.simd.f32x4.add(
+                        std.simd.f32x4.mul(dx, dx),
+                        std.simd.f32x4.mul(dy, dy),
+                    ),
+                    std.simd.f32x4.mul(dz, dz),
+                )
+                let active = (im > zero) & (dist_sq < r2_v)
+                let dist = std.simd.f32x4.sqrt(dist_sq)
+                let has_dist = dist > zero
+                let safe_dist = std.simd.f32x4.select(has_dist, dist, one)
+                let ux = std.simd.f32x4.select(
+                    has_dist,
+                    std.simd.f32x4.div(dx, safe_dist),
+                    zero,
+                )
+                let uy = std.simd.f32x4.select(
+                    has_dist,
+                    std.simd.f32x4.div(dy, safe_dist),
+                    one,
+                )
+                let uz = std.simd.f32x4.select(
+                    has_dist,
+                    std.simd.f32x4.div(dz, safe_dist),
+                    zero,
+                )
+
+                let nx = std.simd.f32x4.add(qx, std.simd.f32x4.mul(ux, r_v))
+                let ny = std.simd.f32x4.add(qy, std.simd.f32x4.mul(uy, r_v))
+                let nz = std.simd.f32x4.add(qz, std.simd.f32x4.mul(uz, r_v))
+                std.simd.f32x4.store_slice(
+                    std.simd.f32x4.select(active, nx, px),
+                    mut pos_x,
+                    i,
+                )
+                std.simd.f32x4.store_slice(
+                    std.simd.f32x4.select(active, ny, py),
+                    mut pos_y,
+                    i,
+                )
+                std.simd.f32x4.store_slice(
+                    std.simd.f32x4.select(active, nz, pz),
+                    mut pos_z,
+                    i,
+                )
+                hits += std.u32.popcount(std.simd.boolx4.bitmask(active))
+                i += 4u64
+            }
+
+            while i < n {
+                if inv_mass[i] > 0.0f32 {
+                    let rx = pos_x[i] - ax
+                    let ry = pos_y[i] - ay
+                    let rz = pos_z[i] - az
+                    let tv = if ab_ok {
+                        std.f32.clamp(
+                            (rx * abx + ry * aby + rz * abz) / ab_len_sq,
+                            0.0f32,
+                            1.0f32,
+                        )
+                    } else {
+                        0.0f32
+                    }
+                    let qx = ax + abx * tv
+                    let qy = ay + aby * tv
+                    let qz = az + abz * tv
+                    let dx = pos_x[i] - qx
+                    let dy = pos_y[i] - qy
+                    let dz = pos_z[i] - qz
+                    let dist_sq = dx * dx + dy * dy + dz * dz
+                    if dist_sq < radius * radius {
+                        let dist = std.f32.sqrt(dist_sq)
+                        if dist > 0.0f32 {
+                            pos_x[i] = qx + (dx / dist) * radius
+                            pos_y[i] = qy + (dy / dist) * radius
+                            pos_z[i] = qz + (dz / dist) * radius
+                        } else {
+                            pos_x[i] = qx
+                            pos_y[i] = qy + radius
+                            pos_z[i] = qz
+                        }
+                        hits += 1u32
+                    }
+                }
+                i += 1u64
+            }
+        }
+        ci += 1u64
+    }
+    hits.to_i32()
+}

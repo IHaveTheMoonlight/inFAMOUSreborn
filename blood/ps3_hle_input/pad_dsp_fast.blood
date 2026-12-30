@@ -1,0 +1,340 @@
+namespace ps3_hle_input
+
+// ============================================================================
+// Portable PS3 cellPad signal-processing & packet-packing kernels
+//
+// Hardware-agnostic (portable scalar / std.bytes / std.simd, zero allocation)
+// kernels shared by every input backend and controller type:
+//   - Radial deadzone + rescaling of i16 host stick axes into PS3 u8 [0..255].
+//   - One-pass big-endian CellPadData (24 x u16 button words) packing.
+//   - Digital button edge decomposition (pressed / released / held masks).
+//   - NaN-safe exponential low-pass filter for 4-channel 10-bit SIXAXIS data.
+// ============================================================================
+
+// CellPadData active payload: button[0..23] = 24 big-endian u16 words.
+pub const PAD_DSP_CELL_DATA_WORDS: u64 = 24u64
+pub const PAD_DSP_CELL_DATA_BYTES: u64 = 48u64
+
+// button[1] mode word for sensor-on packets: high nibble 0x7, low nibble
+// len / 2 = 28 / 2 = 14 (matches CELL_PAD_LEN_CHANGE_SENSOR_ON).
+pub const PAD_DSP_CELL_DATA_MODE_WORD: u16 = 0x7Eu16
+
+// PS3 analog stick encoding: 128 is center, 0..255 full travel.
+pub const PAD_DSP_STICK_CENTER_U8: u8 = 128u8
+
+// SIXAXIS 10-bit sensor encoding.
+pub const PAD_DSP_SIXAXIS_CHANNELS: u64 = 4u64
+pub const PAD_DSP_SIXAXIS_MAX_RAW: u16 = 1023u16
+pub const PAD_DSP_SIXAXIS_CENTER_RAW: u16 = 512u16
+
+// ----------------------------------------------------------------------------
+// Radial deadzone + rescaling of one analog stick.
+//
+// raw_x/raw_y are host i16 axes in [-32768..32767]; out_xy receives the PS3
+// u8 pair [0..255] with center 128. deadzone is an i16 radius in the same raw
+// units (negative values clamp to 0; 32767 disables all travel). The mapping
+// is radial, not per-axis: points inside the deadzone circle snap to center,
+// while points just outside are rescaled smoothly from the circle edge to
+// full deflection without a square-deadzone discontinuity.
+//
+// Returns 2 (bytes written) or -1 when out_xy has fewer than 2 slots (nothing
+// is written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_pad_radial_deadzone_u8(
+    raw_x: i16,
+    raw_y: i16,
+    deadzone: i16,
+    mut out_xy: [u8],
+) -> i32 {
+    if out_xy.len() < 2u64 {
+        return -1i32
+    }
+
+    let dz_raw = if deadzone < 0i16 { 0i16 } else { deadzone }
+    let dz = dz_raw.to_f32() / 32767.0f32
+    let fx = raw_x.to_f32() / 32767.0f32
+    let fy = raw_y.to_f32() / 32767.0f32
+    let m2 = fx * fx + fy * fy
+    let dz2 = dz * dz
+
+    if dz >= 1.0f32 || m2 <= dz2 {
+        out_xy[0] = PAD_DSP_STICK_CENTER_U8
+        out_xy[1] = PAD_DSP_STICK_CENTER_U8
+        return 2i32
+    }
+
+    let m = std.f32.sqrt(m2)
+    let k = (m - dz) / (m * (1.0f32 - dz))
+    let scale = if k * m > 1.0f32 { 1.0f32 / m } else { k }
+    let nx = fx * scale
+    let ny = fy * scale
+
+    out_xy[0] = pad_dsp_stick_axis_u8(nx)
+    out_xy[1] = pad_dsp_stick_axis_u8(ny)
+    2i32
+}
+
+// Map a normalized [-1..1] axis to PS3 [0..255] with 128 center. 127.5
+// keeps both full-left (0) and full-right (255) reachable.
+@inline(always)
+@overflow(wrap)
+priv fn pad_dsp_stick_axis_u8(v: f32) -> u8 {
+    if std.f32.is_nan(v) {
+        return PAD_DSP_STICK_CENTER_U8
+    }
+    let scaled = 128.0f32 + v * 127.5f32
+    let r = std.f32.round_ties_even(scaled)
+    if r <= 0.0f32 {
+        return 0u8
+    }
+    if r >= 255.0f32 {
+        return 255u8
+    }
+    r.to_u8()
+}
+
+// ----------------------------------------------------------------------------
+// Pack a complete big-endian CellPadData button payload (24 x u16 words).
+//
+// dst_be receives button[0..23] as big-endian u16 words (48 bytes):
+//   [0]      = 0 (reserved; games such as GH3 reject non-zero button[0])
+//   [1]      = 0x7E (DS3 mode 0x7, sensor-on len/2)
+//   [2..3]   = digital button halves (masked to 8 bits each)
+//   [4..7]   = right X, right Y, left X, left Y
+//   [8..19]  = 12 pressure channels (right..R2 order)
+//   [20..23] = sensor X, Y, Z, G
+//
+// All slice lengths are validated before any byte is written. Extra capacity
+// in dst_be, pressure_12 or sensors_4 is left untouched / ignored.
+// Returns 24 (u16 words written) or -1 on OOB (dst_be is untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_pad_pack_cell_data_be(
+    mut dst_be: [u8],
+    digital_lo: u16,
+    digital_hi: u16,
+    lx: u8,
+    ly: u8,
+    rx: u8,
+    ry: u8,
+    pressure_12: [u8],
+    sensors_4: [u16],
+) -> i32 {
+    if dst_be.len() < PAD_DSP_CELL_DATA_BYTES {
+        return -1i32
+    }
+    if pressure_12.len() < 12u64 || sensors_4.len() < PAD_DSP_SIXAXIS_CHANNELS {
+        return -1i32
+    }
+
+    std.bytes.store_u16_be_slice(mut dst_be, 0u64, 0u16)
+    std.bytes.store_u16_be_slice(mut dst_be, 2u64, PAD_DSP_CELL_DATA_MODE_WORD)
+    std.bytes.store_u16_be_slice(
+        mut dst_be,
+        CELL_PAD_BTN_OFFSET_DIGITAL1 * 2u64,
+        digital_lo & 0xFFu16,
+    )
+    std.bytes.store_u16_be_slice(
+        mut dst_be,
+        CELL_PAD_BTN_OFFSET_DIGITAL2 * 2u64,
+        digital_hi & 0xFFu16,
+    )
+
+    // CellPadData stores right stick before left stick.
+    std.bytes.store_u16_be_slice(
+        mut dst_be,
+        CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X * 2u64,
+        rx.to_u16(),
+    )
+    std.bytes.store_u16_be_slice(
+        mut dst_be,
+        CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y * 2u64,
+        ry.to_u16(),
+    )
+    std.bytes.store_u16_be_slice(
+        mut dst_be,
+        CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X * 2u64,
+        lx.to_u16(),
+    )
+    std.bytes.store_u16_be_slice(
+        mut dst_be,
+        CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y * 2u64,
+        ly.to_u16(),
+    )
+
+    let press_base = CELL_PAD_BTN_OFFSET_PRESS_RIGHT * 2u64
+    let p: u64 = 0u64
+    while p < 12u64 {
+        std.bytes.store_u16_be_slice(
+            mut dst_be,
+            press_base + p * 2u64,
+            pressure_12[p].to_u16(),
+        )
+        p += 1u64
+    }
+
+    let sensor_base = CELL_PAD_BTN_OFFSET_SENSOR_X * 2u64
+    let s: u64 = 0u64
+    while s < PAD_DSP_SIXAXIS_CHANNELS {
+        std.bytes.store_u16_be_slice(
+            mut dst_be,
+            sensor_base + s * 2u64,
+            sensors_4[s],
+        )
+        s += 1u64
+    }
+
+    PAD_DSP_CELL_DATA_WORDS.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Digital button edge decomposition.
+//
+// Writes three masks to out_edges:
+//   [0] pressed  = cur & ~prev
+//   [1] released = prev & ~cur
+//   [2] held     = cur & prev
+//
+// Returns 3 (masks written) or -1 when out_edges has fewer than 3 slots
+// (nothing is written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_pad_button_edges(
+    prev_mask: u32,
+    cur_mask: u32,
+    mut out_edges: [u32],
+) -> i32 {
+    if out_edges.len() < 3u64 {
+        return -1i32
+    }
+    let not_prev = prev_mask ^ 0xFFFFFFFFu32
+    let not_cur = cur_mask ^ 0xFFFFFFFFu32
+    out_edges[0] = cur_mask & not_prev
+    out_edges[1] = prev_mask & not_cur
+    out_edges[2] = cur_mask & prev_mask
+    3i32
+}
+
+// ----------------------------------------------------------------------------
+// Exponential low-pass filter for 4-channel 10-bit SIXAXIS readings.
+//
+// raw_4 holds [0..1023] accelerometer/gyro samples (512 center, out-of-range
+// u16 values clamp to 1023). state_4 holds the persistent filtered f32 state
+// and is updated in place; out_4 receives the rounded, clamped [0..1023]
+// readings. alpha in [0..1] is the smoothing factor (1 = follow raw, 0 = hold).
+//
+// NaN safety: NaN/out-of-range alpha clamps into [0..1] (NaN -> 0, hold);
+// NaN/infinite/out-of-range state lanes reset to the clamped raw sample so a
+// corrupt state can never propagate NaN or values outside [0..1023]. All
+// validation happens before state_4 or out_4 is modified.
+//
+// Returns 4 (channels written) or -1 when any slice has fewer than 4 slots.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_pad_sixaxis_smooth(
+    mut state_4: [f32],
+    raw_4: [u16],
+    alpha: f32,
+    mut out_4: [u16],
+) -> i32 {
+    if state_4.len() < PAD_DSP_SIXAXIS_CHANNELS {
+        return -1i32
+    }
+    if raw_4.len() < PAD_DSP_SIXAXIS_CHANNELS {
+        return -1i32
+    }
+    if out_4.len() < PAD_DSP_SIXAXIS_CHANNELS {
+        return -1i32
+    }
+
+    let r0 = pad_dsp_sensor_raw_clamped(raw_4[0])
+    let r1 = pad_dsp_sensor_raw_clamped(raw_4[1])
+    let r2 = pad_dsp_sensor_raw_clamped(raw_4[2])
+    let r3 = pad_dsp_sensor_raw_clamped(raw_4[3])
+
+    let f0 = r0.to_f32()
+    let f1 = r1.to_f32()
+    let f2 = r2.to_f32()
+    let f3 = r3.to_f32()
+
+    let p0 = pad_dsp_sensor_state_sanitized(state_4[0], f0)
+    let p1 = pad_dsp_sensor_state_sanitized(state_4[1], f1)
+    let p2 = pad_dsp_sensor_state_sanitized(state_4[2], f2)
+    let p3 = pad_dsp_sensor_state_sanitized(state_4[3], f3)
+
+    let a = pad_dsp_sensor_alpha_sanitized(alpha)
+    let alpha_v = std.simd.f32x4.splat(a)
+    let prev_v = std.simd.f32x4.from_array([p0, p1, p2, p3])
+    let raw_v = std.simd.f32x4.from_array([f0, f1, f2, f3])
+    let delta_v = std.simd.f32x4.sub(raw_v, prev_v)
+    let next_v = std.simd.f32x4.fma(alpha_v, delta_v, prev_v)
+    let clamped_v = std.simd.f32x4.clamp(next_v, 0.0f32, 1023.0f32)
+
+    std.simd.f32x4.store_slice(clamped_v, mut state_4, 0u64)
+    let out_f32 = std.simd.f32x4.to_array(clamped_v)
+    out_4[0] = pad_dsp_sensor_f32_to_u16(out_f32[0])
+    out_4[1] = pad_dsp_sensor_f32_to_u16(out_f32[1])
+    out_4[2] = pad_dsp_sensor_f32_to_u16(out_f32[2])
+    out_4[3] = pad_dsp_sensor_f32_to_u16(out_f32[3])
+    PAD_DSP_SIXAXIS_CHANNELS.to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pad_dsp_sensor_raw_clamped(raw: u16) -> u16 {
+    if raw > PAD_DSP_SIXAXIS_MAX_RAW {
+        PAD_DSP_SIXAXIS_MAX_RAW
+    } else {
+        raw
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pad_dsp_sensor_alpha_sanitized(alpha: f32) -> f32 {
+    if std.f32.is_nan(alpha) {
+        return 0.0f32
+    }
+    if alpha <= 0.0f32 {
+        return 0.0f32
+    }
+    if alpha >= 1.0f32 {
+        return 1.0f32
+    }
+    alpha
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pad_dsp_sensor_state_sanitized(prev: f32, fallback: f32) -> f32 {
+    if std.f32.is_nan(prev) || prev < 0.0f32 || prev > 1023.0f32 {
+        fallback
+    } else {
+        prev
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pad_dsp_sensor_f32_to_u16(v: f32) -> u16 {
+    if std.f32.is_nan(v) {
+        return 0u16
+    }
+    let r = std.f32.round_ties_even(v)
+    if r <= 0.0f32 {
+        return 0u16
+    }
+    if r >= 1023.0f32 {
+        return 1023u16
+    }
+    r.to_u16()
+}

@@ -1,0 +1,889 @@
+namespace ps3_hle_input
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for pad_dsp_fast.blood
+//
+// Every test name contains "pad_dsp" so
+//   blood test ps3_hle_input -k pad_dsp
+// runs the complete suite.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn pad_dsp_t_radial(
+    raw_x: i16,
+    raw_y: i16,
+    deadzone: i16,
+    mut out_xy: [u8],
+) -> i32 {
+    native_pad_radial_deadzone_u8(raw_x, raw_y, deadzone, mut out_xy)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pad_dsp_t_pack(
+    mut dst_be: [u8],
+    digital_lo: u16,
+    digital_hi: u16,
+    lx: u8,
+    ly: u8,
+    rx: u8,
+    ry: u8,
+    pressure_12: [u8],
+    sensors_4: [u16],
+) -> i32 {
+    native_pad_pack_cell_data_be(
+        mut dst_be,
+        digital_lo,
+        digital_hi,
+        lx,
+        ly,
+        rx,
+        ry,
+        pressure_12,
+        sensors_4,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pad_dsp_t_edges(prev_mask: u32, cur_mask: u32, mut out_edges: [u32]) -> i32 {
+    native_pad_button_edges(prev_mask, cur_mask, mut out_edges)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pad_dsp_t_sixaxis(
+    mut state_4: [f32],
+    raw_4: [u16],
+    alpha: f32,
+    mut out_4: [u16],
+) -> i32 {
+    native_pad_sixaxis_smooth(mut state_4, raw_4, alpha, mut out_4)
+}
+
+// ----------------------------------------------------------------------------
+// Shared test helpers
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn pad_dsp_t_word(buf: [u8], word_index: u64) -> u16 {
+    std.bytes.load_u16_be(buf, word_index * 2u64)
+}
+
+@overflow(wrap)
+priv fn pad_dsp_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn pad_dsp_t_nan() -> f32 {
+    std.f32.from_bits(0x7FC00000u32)
+}
+
+priv fn pad_dsp_t_inf(negative: bool) -> f32 {
+    if negative {
+        std.f32.from_bits(0xFF800000u32)
+    } else {
+        std.f32.from_bits(0x7F800000u32)
+    }
+}
+
+@overflow(wrap)
+priv fn pad_dsp_t_all_u8_eq(buf: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn pad_dsp_t_all_u32_eq(buf: [u32], value: u32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn pad_dsp_t_sensor_state_valid(state: [f32]) -> bool {
+    let i: u64 = 0u64
+    while i < state.len() {
+        let v = state[i]
+        if std.f32.is_nan(v) || v < 0.0f32 || v > 1023.0f32 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: radial deadzone & rescaling
+// ----------------------------------------------------------------------------
+
+test "pad_dsp radial deadzone center, saturation and symmetry" {
+    // Center and neutral deadzone.
+    let xy: [u8; 2] = [0u8; 2]
+    assert native_pad_radial_deadzone_u8(0i16, 0i16, 0i16, mut xy) == 2i32
+    assert xy[0] == 128u8
+    assert xy[1] == 128u8
+
+    let xy_dz: [u8; 2] = [0u8; 2]
+    assert native_pad_radial_deadzone_u8(0i16, 0i16, 7849i16, mut xy_dz) == 2i32
+    assert xy_dz[0] == 128u8
+    assert xy_dz[1] == 128u8
+
+    // Full deflection reaches both 0 and 255 on both axes.
+    assert native_pad_radial_deadzone_u8(32767i16, 0i16, 0i16, mut xy) == 2i32
+    assert xy[0] == 255u8
+    assert xy[1] == 128u8
+
+    assert native_pad_radial_deadzone_u8(-32768i16, 0i16, 0i16, mut xy) == 2i32
+    assert xy[0] == 0u8
+    assert xy[1] == 128u8
+
+    assert native_pad_radial_deadzone_u8(0i16, 32767i16, 0i16, mut xy) == 2i32
+    assert xy[0] == 128u8
+    assert xy[1] == 255u8
+
+    assert native_pad_radial_deadzone_u8(0i16, -32768i16, 0i16, mut xy) == 2i32
+    assert xy[0] == 128u8
+    assert xy[1] == 0u8
+
+    // Half deflection is symmetric around 128 (64 / 192).
+    let pos: [u8; 2] = [0u8; 2]
+    let neg: [u8; 2] = [0u8; 2]
+    assert native_pad_radial_deadzone_u8(16384i16, 0i16, 0i16, mut pos) == 2i32
+    assert native_pad_radial_deadzone_u8(-16384i16, 0i16, 0i16, mut neg) == 2i32
+    assert pos[0] == 192u8
+    assert neg[0] == 64u8
+    assert pos[0].to_u16() + neg[0].to_u16() == 256u16
+
+    // Extra output capacity is preserved past the two written bytes.
+    let xy_trail: [u8; 4] = [0xA5u8; 4]
+    assert native_pad_radial_deadzone_u8(32767i16, 0i16, 0i16, mut xy_trail) == 2i32
+    assert xy_trail[0] == 255u8
+    assert xy_trail[1] == 128u8
+    assert xy_trail[2] == 0xA5u8
+    assert xy_trail[3] == 0xA5u8
+}
+
+test "pad_dsp radial deadzone boundary, radial shape and no snapping" {
+    // Exactly on the deadzone circle snaps to center.
+    let xy: [u8; 2] = [0u8; 2]
+    assert native_pad_radial_deadzone_u8(16384i16, 0i16, 16384i16, mut xy) == 2i32
+    assert xy[0] == 128u8
+    assert xy[1] == 128u8
+
+    // Inside the deadzone circle on one axis snaps to center.
+    assert native_pad_radial_deadzone_u8(3000i16, 0i16, 3277i16, mut xy) == 2i32
+    assert xy[0] == 128u8
+    assert xy[1] == 128u8
+
+    // Diagonal inside the circle is center even when both axes are large.
+    assert native_pad_radial_deadzone_u8(2000i16, 2000i16, 3277i16, mut xy) == 2i32
+    assert xy[0] == 128u8
+    assert xy[1] == 128u8
+
+    // Diagonal outside the circle is non-center even though each axis alone
+    // is below the deadzone radius (proves radial, not square, deadzone).
+    assert native_pad_radial_deadzone_u8(3000i16, 3000i16, 3277i16, mut xy) == 2i32
+    assert xy[0] == 131u8
+    assert xy[1] == 131u8
+
+    // Same property at the default XInput deadzone (7849): (6000, 0) is
+    // inside the radius, but (6000, 6000) is outside it.
+    assert native_pad_radial_deadzone_u8(6000i16, 0i16, 7849i16, mut xy) == 2i32
+    assert xy[0] == 128u8
+    assert xy[1] == 128u8
+    assert native_pad_radial_deadzone_u8(6000i16, 6000i16, 7849i16, mut xy) == 2i32
+    assert xy[0] == 130u8
+    assert xy[1] == 130u8
+
+    // Deadzone rescaling maps the midpoint between dz and 1 to half travel:
+    // dz = 16384 (~0.5), raw = 24576 (~0.75) -> normalized 0.5 -> 192.
+    assert native_pad_radial_deadzone_u8(24576i16, 0i16, 16384i16, mut xy) == 2i32
+    assert xy[0] == 192u8
+    assert xy[1] == 128u8
+
+    // No snapping just past the deadzone edge: output grows smoothly.
+    let a: [u8; 2] = [0u8; 2]
+    let b: [u8; 2] = [0u8; 2]
+    let c: [u8; 2] = [0u8; 2]
+    assert native_pad_radial_deadzone_u8(10000i16, 0i16, 3277i16, mut a) == 2i32
+    assert native_pad_radial_deadzone_u8(20000i16, 0i16, 3277i16, mut b) == 2i32
+    assert native_pad_radial_deadzone_u8(32767i16, 0i16, 3277i16, mut c) == 2i32
+    assert a[0] == 157u8
+    assert b[0] == 200u8
+    assert c[0] == 255u8
+    assert a[0] < b[0] && b[0] < c[0]
+
+    // Negative deadzone clamps to zero (same result as no deadzone).
+    assert native_pad_radial_deadzone_u8(16384i16, 0i16, -100i16, mut xy) == 2i32
+    assert xy[0] == 192u8
+    assert xy[1] == 128u8
+
+    // Maximum deadzone disables all travel, even at full deflection.
+    assert native_pad_radial_deadzone_u8(32767i16, -32768i16, 32767i16, mut xy) == 2i32
+    assert xy[0] == 128u8
+    assert xy[1] == 128u8
+}
+
+test "pad_dsp radial deadzone OOB rejection" {
+    let empty: [u8; 0] = []
+    assert native_pad_radial_deadzone_u8(1234i16, 5678i16, 0i16, mut empty) == -1i32
+
+    let one: [u8; 1] = [77u8]
+    assert native_pad_radial_deadzone_u8(1234i16, 5678i16, 0i16, mut one) == -1i32
+    assert one[0] == 77u8
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: big-endian CellPadData packing
+// ----------------------------------------------------------------------------
+
+test "pad_dsp pack_cell_data_be full layout and endianness" {
+    let dst: [u8; 48] = [0xA5u8; 48]
+    let pressure: [u8; 12] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8, 90u8, 100u8, 110u8, 120u8]
+    let sensors: [u16; 4] = [530u16, 405u16, 490u16, 518u16]
+
+    let n = native_pad_pack_cell_data_be(
+        mut dst,
+        0x0012u16,
+        0x00ABu16,
+        90u8,
+        175u8,
+        200u8,
+        40u8,
+        pressure,
+        sensors,
+    )
+    assert n == 24i32
+
+    // Word-level layout.
+    assert pad_dsp_t_word(dst, 0u64) == 0u16
+    assert pad_dsp_t_word(dst, 1u64) == 0x7Eu16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_DIGITAL1) == 0x0012u16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_DIGITAL2) == 0x00ABu16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X) == 200u16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y) == 40u16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) == 90u16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y) == 175u16
+
+    let p: u64 = 0u64
+    while p < 12u64 {
+        let expected = ((p + 1u64) * 10u64).to_u16()
+        assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_PRESS_RIGHT + p) == expected
+        p += 1u64
+    }
+
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_SENSOR_X) == 530u16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_SENSOR_Y) == 405u16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_SENSOR_Z) == 490u16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_SENSOR_G) == 518u16
+
+    // Explicit big-endian byte pairs (high byte first).
+    assert dst[0] == 0u8
+    assert dst[1] == 0u8
+    assert dst[2] == 0u8
+    assert dst[3] == 0x7Eu8
+    assert dst[4] == 0x00u8
+    assert dst[5] == 0x12u8
+    assert dst[6] == 0x00u8
+    assert dst[7] == 0xABu8
+    assert dst[8] == 0x00u8
+    assert dst[9] == 200u8
+    assert dst[10] == 0x00u8
+    assert dst[11] == 40u8
+    assert dst[12] == 0x00u8
+    assert dst[13] == 90u8
+    assert dst[14] == 0x00u8
+    assert dst[15] == 175u8
+    assert dst[16] == 0x00u8
+    assert dst[17] == 10u8
+    assert dst[38] == 0x00u8
+    assert dst[39] == 120u8
+    // Sensor X = 530 = 0x0212, Y = 405 = 0x0195, Z = 490 = 0x01EA, G = 518 = 0x0206.
+    assert dst[40] == 0x02u8
+    assert dst[41] == 0x12u8
+    assert dst[42] == 0x01u8
+    assert dst[43] == 0x95u8
+    assert dst[44] == 0x01u8
+    assert dst[45] == 0xEAu8
+    assert dst[46] == 0x02u8
+    assert dst[47] == 0x06u8
+}
+
+test "pad_dsp pack_cell_data_be masking, zero packet and trailing bytes" {
+    // Digital halves are 8-bit fields in 16-bit slots; extra slice entries
+    // beyond 12 pressures / 4 sensors are ignored.
+    let dst: [u8; 52] = [0x5Au8; 52]
+    let pressure: [u8; 13] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 0xEEu8]
+    let sensors: [u16; 5] = [0x1234u16, 0x2345u16, 0x3456u16, 0x4567u16, 0xDEADu16]
+
+    assert native_pad_pack_cell_data_be(
+        mut dst,
+        0xFF34u16,
+        0x12FFu16,
+        1u8,
+        2u8,
+        3u8,
+        4u8,
+        pressure,
+        sensors,
+    ) == 24i32
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_DIGITAL1) == 0x0034u16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_DIGITAL2) == 0x00FFu16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_PRESS_RIGHT) == 1u16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_PRESS_R2) == 12u16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_SENSOR_X) == 0x1234u16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_SENSOR_G) == 0x4567u16
+    // Bytes past the 48-byte payload stay untouched.
+    let t: u64 = 48u64
+    while t < 52u64 {
+        assert dst[t] == 0x5Au8
+        t += 1u64
+    }
+
+    // All-zero payload still has the required mode header word.
+    let zero_dst: [u8; 48] = [0xFFu8; 48]
+    let zero_pressure: [u8; 12] = [0u8; 12]
+    let zero_sensors: [u16; 4] = [0u16; 4]
+    assert native_pad_pack_cell_data_be(
+        mut zero_dst,
+        0u16,
+        0u16,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        zero_pressure,
+        zero_sensors,
+    ) == 24i32
+    assert pad_dsp_t_word(zero_dst, 0u64) == 0u16
+    assert pad_dsp_t_word(zero_dst, 1u64) == 0x7Eu16
+    let w: u64 = 2u64
+    while w < 24u64 {
+        assert pad_dsp_t_word(zero_dst, w) == 0u16
+        w += 1u64
+    }
+}
+
+test "pad_dsp pack_cell_data_be OOB rejection" {
+    let pressure: [u8; 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    let sensors: [u16; 4] = [1u16, 2u16, 3u16, 4u16]
+
+    // Destination shorter than 48 bytes: nothing written.
+    let dst_short: [u8; 47] = [0xCCu8; 47]
+    assert native_pad_pack_cell_data_be(
+        mut dst_short,
+        0x12u16,
+        0x34u16,
+        1u8,
+        2u8,
+        3u8,
+        4u8,
+        pressure,
+        sensors,
+    ) == -1i32
+    assert pad_dsp_t_all_u8_eq(dst_short, 0xCCu8)
+
+    // pressure_12 shorter than 12: destination stays untouched.
+    let p_short: [u8; 11] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8]
+    let dst_p: [u8; 48] = [0xDDu8; 48]
+    assert native_pad_pack_cell_data_be(
+        mut dst_p,
+        0x12u16,
+        0x34u16,
+        1u8,
+        2u8,
+        3u8,
+        4u8,
+        p_short,
+        sensors,
+    ) == -1i32
+    assert pad_dsp_t_all_u8_eq(dst_p, 0xDDu8)
+
+    // sensors_4 shorter than 4: destination stays untouched.
+    let s_short: [u16; 3] = [1u16, 2u16, 3u16]
+    let dst_s: [u8; 48] = [0xDDu8; 48]
+    assert native_pad_pack_cell_data_be(
+        mut dst_s,
+        0x12u16,
+        0x34u16,
+        1u8,
+        2u8,
+        3u8,
+        4u8,
+        pressure,
+        s_short,
+    ) == -1i32
+    assert pad_dsp_t_all_u8_eq(dst_s, 0xDDu8)
+
+    // Empty input slices also reject.
+    let p_empty: [u8; 0] = []
+    let s_empty: [u16; 0] = []
+    assert native_pad_pack_cell_data_be(
+        mut dst_s,
+        0u16,
+        0u16,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        p_empty,
+        sensors,
+    ) == -1i32
+    assert native_pad_pack_cell_data_be(
+        mut dst_s,
+        0u16,
+        0u16,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        pressure,
+        s_empty,
+    ) == -1i32
+    assert pad_dsp_t_all_u8_eq(dst_s, 0xDDu8)
+
+    // Exact minimum capacities succeed.
+    let dst_ok: [u8; 48] = [0u8; 48]
+    assert native_pad_pack_cell_data_be(
+        mut dst_ok,
+        0u16,
+        0u16,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        pressure,
+        sensors,
+    ) == 24i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: button edge masks
+// ----------------------------------------------------------------------------
+
+test "pad_dsp button_edges masks and bit-31 handling" {
+    let out: [u32; 3] = [0u32; 3]
+
+    assert native_pad_button_edges(0u32, 0u32, mut out) == 3i32
+    assert out[0] == 0u32
+    assert out[1] == 0u32
+    assert out[2] == 0u32
+
+    assert native_pad_button_edges(0u32, 0xFFFFFFFFu32, mut out) == 3i32
+    assert out[0] == 0xFFFFFFFFu32
+    assert out[1] == 0u32
+    assert out[2] == 0u32
+
+    assert native_pad_button_edges(0xFFFFFFFFu32, 0u32, mut out) == 3i32
+    assert out[0] == 0u32
+    assert out[1] == 0xFFFFFFFFu32
+    assert out[2] == 0u32
+
+    assert native_pad_button_edges(0xFFFFFFFFu32, 0xFFFFFFFFu32, mut out) == 3i32
+    assert out[0] == 0u32
+    assert out[1] == 0u32
+    assert out[2] == 0xFFFFFFFFu32
+
+    // Mixed press/release/hold.
+    assert native_pad_button_edges(0x0000000Fu32, 0x000000F0u32, mut out) == 3i32
+    assert out[0] == 0x000000F0u32
+    assert out[1] == 0x0000000Fu32
+    assert out[2] == 0u32
+
+    assert native_pad_button_edges(0x12345678u32, 0xF0F0F0F0u32, mut out) == 3i32
+    assert out[0] == 0xE0C0A080u32
+    assert out[1] == 0x02040608u32
+    assert out[2] == 0x10305070u32
+
+    // Bit 31 must not be sign-extended or dropped.
+    assert native_pad_button_edges(0x80000000u32, 0x80000001u32, mut out) == 3i32
+    assert out[0] == 0x00000001u32
+    assert out[1] == 0u32
+    assert out[2] == 0x80000000u32
+
+    assert native_pad_button_edges(0x00000001u32, 0x80000000u32, mut out) == 3i32
+    assert out[0] == 0x80000000u32
+    assert out[1] == 0x00000001u32
+    assert out[2] == 0u32
+
+    // Extra output capacity is preserved past the three written masks.
+    let out_trail: [u32; 5] = [0xAAAAAAAAu32; 5]
+    assert native_pad_button_edges(0x00000001u32, 0x00000003u32, mut out_trail) == 3i32
+    assert out_trail[0] == 0x00000002u32
+    assert out_trail[1] == 0u32
+    assert out_trail[2] == 0x00000001u32
+    assert out_trail[3] == 0xAAAAAAAAu32
+    assert out_trail[4] == 0xAAAAAAAAu32
+}
+
+test "pad_dsp button_edges exhaustive 4-bit masks and OOB rejection" {
+    // Exhaustively check all 4-bit prev/cur combinations and mask identities.
+    let prev: u32 = 0u32
+    while prev < 16u32 {
+        let cur: u32 = 0u32
+        while cur < 16u32 {
+            let out: [u32; 3] = [0u32; 3]
+            assert native_pad_button_edges(prev, cur, mut out) == 3i32
+            let pressed = cur & (prev ^ 0xFFFFFFFFu32)
+            let released = prev & (cur ^ 0xFFFFFFFFu32)
+            let held = cur & prev
+            assert out[0] == pressed
+            assert out[1] == released
+            assert out[2] == held
+            // Pairwise disjoint and exact union of both masks.
+            assert (out[0] & out[1]) == 0u32
+            assert (out[0] & out[2]) == 0u32
+            assert (out[1] & out[2]) == 0u32
+            assert (out[0] | out[1] | out[2]) == (prev | cur)
+            cur += 1u32
+        }
+        prev += 1u32
+    }
+
+    // OOB rejection leaves every sentinel untouched.
+    let empty: [u32; 0] = []
+    assert native_pad_button_edges(0xFu32, 0xF0u32, mut empty) == -1i32
+
+    let one: [u32; 1] = [0x11111111u32]
+    assert native_pad_button_edges(0xFu32, 0xF0u32, mut one) == -1i32
+    assert one[0] == 0x11111111u32
+
+    let two: [u32; 2] = [0x22222222u32; 2]
+    assert native_pad_button_edges(0xFu32, 0xF0u32, mut two) == -1i32
+    assert pad_dsp_t_all_u32_eq(two, 0x22222222u32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: SIXAXIS exponential smoothing
+// ----------------------------------------------------------------------------
+
+test "pad_dsp sixaxis smooth alpha endpoints, clamping and convergence" {
+    let state: [f32; 4] = [512.0f32; 4]
+    let raw_center: [u16; 4] = [512u16; 4]
+    let out: [u16; 4] = [0u16; 4]
+    assert native_pad_sixaxis_smooth(mut state, raw_center, 0.5f32, mut out) == 4i32
+    assert out[0] == 512u16
+    assert out[1] == 512u16
+    assert out[2] == 512u16
+    assert out[3] == 512u16
+    assert state[0] == 512.0f32
+    assert state[1] == 512.0f32
+    assert state[2] == 512.0f32
+    assert state[3] == 512.0f32
+
+    // alpha == 1 follows the raw reading exactly.
+    let state_one: [f32; 4] = [512.0f32; 4]
+    let raw_one: [u16; 4] = [0u16, 1023u16, 700u16, 300u16]
+    let out_one: [u16; 4] = [0u16; 4]
+    assert native_pad_sixaxis_smooth(mut state_one, raw_one, 1.0f32, mut out_one) == 4i32
+    assert out_one[0] == 0u16
+    assert out_one[1] == 1023u16
+    assert out_one[2] == 700u16
+    assert out_one[3] == 300u16
+    assert state_one[0] == 0.0f32
+    assert state_one[1] == 1023.0f32
+    assert state_one[2] == 700.0f32
+    assert state_one[3] == 300.0f32
+
+    // alpha == 0 holds the sanitized state.
+    let state_zero: [f32; 4] = [100.0f32, 200.0f32, 300.0f32, 400.0f32]
+    let raw_zero: [u16; 4] = [900u16; 4]
+    let out_zero: [u16; 4] = [0u16; 4]
+    assert native_pad_sixaxis_smooth(mut state_zero, raw_zero, 0.0f32, mut out_zero) == 4i32
+    assert out_zero[0] == 100u16
+    assert out_zero[1] == 200u16
+    assert out_zero[2] == 300u16
+    assert out_zero[3] == 400u16
+    assert state_zero[0] == 100.0f32
+    assert state_zero[1] == 200.0f32
+    assert state_zero[2] == 300.0f32
+    assert state_zero[3] == 400.0f32
+
+    // alpha > 1 clamps to 1; alpha < 0 clamps to 0.
+    let state_hi: [f32; 4] = [512.0f32; 4]
+    let raw_hi: [u16; 4] = [900u16; 4]
+    let out_hi: [u16; 4] = [0u16; 4]
+    assert native_pad_sixaxis_smooth(mut state_hi, raw_hi, 2.0f32, mut out_hi) == 4i32
+    assert out_hi[0] == 900u16
+    assert out_hi[3] == 900u16
+    assert state_hi[0] == 900.0f32
+
+    let state_lo: [f32; 4] = [300.0f32; 4]
+    let out_lo: [u16; 4] = [0u16; 4]
+    assert native_pad_sixaxis_smooth(mut state_lo, raw_hi, -0.5f32, mut out_lo) == 4i32
+    assert out_lo[0] == 300u16
+    assert out_lo[3] == 300u16
+    assert state_lo[0] == 300.0f32
+
+    // Infinite alpha clamps to the corresponding endpoint.
+    let state_pos_inf: [f32; 4] = [512.0f32; 4]
+    let out_pos_inf: [u16; 4] = [0u16; 4]
+    assert native_pad_sixaxis_smooth(
+        mut state_pos_inf,
+        raw_hi,
+        pad_dsp_t_inf(false),
+        mut out_pos_inf,
+    ) == 4i32
+    assert out_pos_inf[0] == 900u16
+    let state_neg_inf: [f32; 4] = [300.0f32; 4]
+    let out_neg_inf: [u16; 4] = [0u16; 4]
+    assert native_pad_sixaxis_smooth(
+        mut state_neg_inf,
+        raw_hi,
+        pad_dsp_t_inf(true),
+        mut out_neg_inf,
+    ) == 4i32
+    assert out_neg_inf[0] == 300u16
+    assert state_neg_inf[0] == 300.0f32
+
+    // Out-of-range raw samples clamp to 10-bit [0..1023].
+    let state_clamp: [f32; 4] = [512.0f32; 4]
+    let raw_clamp: [u16; 4] = [0xFFFFu16, 1024u16, 1023u16, 2000u16]
+    let out_clamp: [u16; 4] = [0u16; 4]
+    assert native_pad_sixaxis_smooth(mut state_clamp, raw_clamp, 1.0f32, mut out_clamp) == 4i32
+    assert out_clamp[0] == 1023u16
+    assert out_clamp[1] == 1023u16
+    assert out_clamp[2] == 1023u16
+    assert out_clamp[3] == 1023u16
+    assert state_clamp[0] == 1023.0f32
+
+    // Exponential convergence toward the raw target.
+    let state_conv: [f32; 4] = [512.0f32; 4]
+    let raw_conv: [u16; 4] = [1023u16, 0u16, 800u16, 512u16]
+    let out_conv: [u16; 4] = [0u16; 4]
+    assert native_pad_sixaxis_smooth(mut state_conv, raw_conv, 0.5f32, mut out_conv) == 4i32
+    assert out_conv[0] == 768u16
+    assert out_conv[1] == 256u16
+    assert out_conv[2] == 656u16
+    assert out_conv[3] == 512u16
+    assert pad_dsp_t_approx(state_conv[0], 767.5f32, 0.001f32)
+    assert pad_dsp_t_approx(state_conv[1], 256.0f32, 0.001f32)
+    assert pad_dsp_t_approx(state_conv[2], 656.0f32, 0.001f32)
+    assert state_conv[3] == 512.0f32
+
+    let prev0 = out_conv[0]
+    let prev1 = out_conv[1]
+    let prev2 = out_conv[2]
+    let iter: u64 = 0u64
+    while iter < 30u64 {
+        assert native_pad_sixaxis_smooth(mut state_conv, raw_conv, 0.5f32, mut out_conv) == 4i32
+        assert out_conv[0] >= prev0 && out_conv[0] <= 1023u16
+        assert out_conv[1] <= prev1 && out_conv[1] <= 512u16
+        assert out_conv[2] >= prev2 && out_conv[2] <= 800u16
+        assert out_conv[3] == 512u16
+        prev0 = out_conv[0]
+        prev1 = out_conv[1]
+        prev2 = out_conv[2]
+        iter += 1u64
+    }
+    assert out_conv[0] == 1023u16
+    assert out_conv[1] == 0u16
+    assert out_conv[2] == 800u16
+    assert out_conv[3] == 512u16
+    assert pad_dsp_t_approx(state_conv[0], 1023.0f32, 0.01f32)
+    assert pad_dsp_t_approx(state_conv[1], 0.0f32, 0.01f32)
+    assert pad_dsp_t_approx(state_conv[2], 800.0f32, 0.01f32)
+    assert state_conv[3] == 512.0f32
+}
+
+test "pad_dsp sixaxis smooth NaN safety and state recovery" {
+    let nan = pad_dsp_t_nan()
+    let inf = pad_dsp_t_inf(false)
+    let neg_inf = pad_dsp_t_inf(true)
+
+    // NaN/infinite/out-of-range state lanes reset to the clamped raw sample.
+    let state_bad: [f32; 4] = [nan, inf, neg_inf, 5000.0f32]
+    let raw_bad: [u16; 4] = [600u16, 300u16, 400u16, 200u16]
+    let out_bad: [u16; 4] = [0u16; 4]
+    assert native_pad_sixaxis_smooth(mut state_bad, raw_bad, 1.0f32, mut out_bad) == 4i32
+    assert out_bad[0] == 600u16
+    assert out_bad[1] == 300u16
+    assert out_bad[2] == 400u16
+    assert out_bad[3] == 200u16
+    assert state_bad[0] == 600.0f32
+    assert state_bad[1] == 300.0f32
+    assert state_bad[2] == 400.0f32
+    assert state_bad[3] == 200.0f32
+    assert pad_dsp_t_sensor_state_valid(state_bad)
+
+    // NaN alpha freezes valid state (treated as 0, never propagates NaN).
+    let state_hold: [f32; 4] = [100.0f32, 200.0f32, 300.0f32, 400.0f32]
+    let raw_hold: [u16; 4] = [900u16; 4]
+    let out_hold: [u16; 4] = [0u16; 4]
+    assert native_pad_sixaxis_smooth(mut state_hold, raw_hold, nan, mut out_hold) == 4i32
+    assert out_hold[0] == 100u16
+    assert out_hold[1] == 200u16
+    assert out_hold[2] == 300u16
+    assert out_hold[3] == 400u16
+    assert state_hold[0] == 100.0f32
+    assert state_hold[1] == 200.0f32
+    assert state_hold[2] == 300.0f32
+    assert state_hold[3] == 400.0f32
+    assert pad_dsp_t_sensor_state_valid(state_hold)
+
+    // NaN alpha with corrupt state still yields finite, clamped values.
+    let state_mix: [f32; 4] = [nan, 100.0f32, 2000.0f32, -5.0f32]
+    let raw_mix: [u16; 4] = [512u16; 4]
+    let out_mix: [u16; 4] = [0u16; 4]
+    assert native_pad_sixaxis_smooth(mut state_mix, raw_mix, nan, mut out_mix) == 4i32
+    assert out_mix[0] == 512u16
+    assert out_mix[1] == 100u16
+    assert out_mix[2] == 512u16
+    assert out_mix[3] == 512u16
+    assert state_mix[0] == 512.0f32
+    assert state_mix[1] == 100.0f32
+    assert state_mix[2] == 512.0f32
+    assert state_mix[3] == 512.0f32
+    assert pad_dsp_t_sensor_state_valid(state_mix)
+
+    // NaN alpha, NaN state and saturated raw input stay clamped to 1023.
+    let state_all_bad: [f32; 4] = [nan; 4]
+    let raw_all_bad: [u16; 4] = [0xFFFFu16; 4]
+    let out_all_bad: [u16; 4] = [0u16; 4]
+    assert native_pad_sixaxis_smooth(mut state_all_bad, raw_all_bad, nan, mut out_all_bad) == 4i32
+    assert out_all_bad[0] == 1023u16
+    assert out_all_bad[1] == 1023u16
+    assert out_all_bad[2] == 1023u16
+    assert out_all_bad[3] == 1023u16
+    assert state_all_bad[0] == 1023.0f32
+    assert pad_dsp_t_sensor_state_valid(state_all_bad)
+}
+
+test "pad_dsp sixaxis smooth OOB rejection" {
+    let raw: [u16; 4] = [600u16, 700u16, 800u16, 900u16]
+
+    // state_4 too short: nothing mutated.
+    let state_short: [f32; 3] = [10.0f32, 20.0f32, 30.0f32]
+    let out_full: [u16; 4] = [0xBEEFu16; 4]
+    assert native_pad_sixaxis_smooth(mut state_short, raw, 0.5f32, mut out_full) == -1i32
+    assert state_short[0] == 10.0f32
+    assert state_short[1] == 20.0f32
+    assert state_short[2] == 30.0f32
+    assert out_full[0] == 0xBEEFu16
+    assert out_full[3] == 0xBEEFu16
+
+    // raw_4 too short: nothing mutated.
+    let raw_short: [u16; 3] = [600u16, 700u16, 800u16]
+    let state_full: [f32; 4] = [10.0f32, 20.0f32, 30.0f32, 40.0f32]
+    assert native_pad_sixaxis_smooth(mut state_full, raw_short, 0.5f32, mut out_full) == -1i32
+    assert state_full[0] == 10.0f32
+    assert state_full[3] == 40.0f32
+    assert out_full[0] == 0xBEEFu16
+
+    // out_4 too short: state must not be partially updated.
+    let state_guard: [f32; 4] = [10.0f32, 20.0f32, 30.0f32, 40.0f32]
+    let out_short: [u16; 3] = [0xCAFEu16; 3]
+    assert native_pad_sixaxis_smooth(mut state_guard, raw, 0.5f32, mut out_short) == -1i32
+    assert state_guard[0] == 10.0f32
+    assert state_guard[1] == 20.0f32
+    assert state_guard[2] == 30.0f32
+    assert state_guard[3] == 40.0f32
+    assert out_short[0] == 0xCAFEu16
+    assert out_short[1] == 0xCAFEu16
+    assert out_short[2] == 0xCAFEu16
+
+    // Empty slices reject.
+    let empty_f: [f32; 0] = []
+    let empty_u: [u16; 0] = []
+    assert native_pad_sixaxis_smooth(mut empty_f, raw, 0.5f32, mut out_full) == -1i32
+    assert native_pad_sixaxis_smooth(mut state_full, empty_u, 0.5f32, mut out_full) == -1i32
+    assert native_pad_sixaxis_smooth(mut state_full, raw, 0.5f32, mut empty_u) == -1i32
+    assert state_full[0] == 10.0f32
+    assert out_full[0] == 0xBEEFu16
+}
+
+// ----------------------------------------------------------------------------
+// Integration and zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "pad_dsp kernels integration and @budget(max_heap_allocs: 0)" {
+    // Radial deadzone under zero-allocation budget.
+    let stick: [u8; 2] = [0u8; 2]
+    assert pad_dsp_t_radial(32767i16, 0i16, 7849i16, mut stick) == 2i32
+    assert stick[0] == 255u8
+    assert stick[1] == 128u8
+    let neutral: [u8; 2] = [0u8; 2]
+    assert pad_dsp_t_radial(0i16, 0i16, 7849i16, mut neutral) == 2i32
+    assert neutral[0] == 128u8
+    assert neutral[1] == 128u8
+    let one: [u8; 1] = [77u8]
+    assert pad_dsp_t_radial(0i16, 0i16, 0i16, mut one) == -1i32
+    assert one[0] == 77u8
+
+    // Button edges under zero-allocation budget.
+    let edges: [u32; 3] = [0u32; 3]
+    assert pad_dsp_t_edges(0u32, CELL_PAD_CTRL_CROSS.to_u32() | CELL_PAD_CTRL_UP.to_u32(), mut edges) == 3i32
+    assert edges[0] == 0x4010u32
+    assert edges[1] == 0u32
+    assert edges[2] == 0u32
+    let edges_short: [u32; 2] = [7u32; 2]
+    assert pad_dsp_t_edges(0u32, 1u32, mut edges_short) == -1i32
+    assert pad_dsp_t_all_u32_eq(edges_short, 7u32)
+
+    // SIXAXIS smoothing under zero-allocation budget.
+    let state: [f32; 4] = [512.0f32; 4]
+    let raw: [u16; 4] = [1023u16, 512u16, 512u16, 512u16]
+    let smoothed: [u16; 4] = [0u16; 4]
+    assert pad_dsp_t_sixaxis(mut state, raw, 0.5f32, mut smoothed) == 4i32
+    assert smoothed[0] == 768u16
+    assert smoothed[1] == 512u16
+    assert smoothed[2] == 512u16
+    assert smoothed[3] == 512u16
+
+    // Pack the generated stick, edge, pressure and smoothed sensor data.
+    let dst: [u8; 48] = [0u8; 48]
+    let pressure: [u8; 12] = [255u8, 0u8, 0u8, 0u8, 0u8, 0u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let sensors: [u16; 4] = [smoothed[0], smoothed[1], smoothed[2], smoothed[3]]
+    let digital_lo = (edges[0] & 0xFFu32).to_u16()
+    let digital_hi = ((edges[0] >> 8u32) & 0xFFu32).to_u16()
+    assert pad_dsp_t_pack(
+        mut dst,
+        digital_lo,
+        digital_hi,
+        stick[0],
+        stick[1],
+        128u8,
+        128u8,
+        pressure,
+        sensors,
+    ) == 24i32
+    assert pad_dsp_t_word(dst, 0u64) == 0u16
+    assert pad_dsp_t_word(dst, 1u64) == 0x7Eu16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_DIGITAL1) == 0x0010u16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_DIGITAL2) == 0x0040u16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X) == 255u16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y) == 128u16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X) == 128u16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y) == 128u16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_PRESS_RIGHT) == 255u16
+    assert pad_dsp_t_word(dst, CELL_PAD_BTN_OFFSET_SENSOR_X) == 768u16
+
+    // OOB pack path under zero-allocation budget.
+    let pressure_short: [u8; 11] = [0u8; 11]
+    let dst_guard: [u8; 48] = [0xEEu8; 48]
+    assert pad_dsp_t_pack(
+        mut dst_guard,
+        digital_lo,
+        digital_hi,
+        stick[0],
+        stick[1],
+        128u8,
+        128u8,
+        pressure_short,
+        sensors,
+    ) == -1i32
+    assert pad_dsp_t_all_u8_eq(dst_guard, 0xEEu8)
+}

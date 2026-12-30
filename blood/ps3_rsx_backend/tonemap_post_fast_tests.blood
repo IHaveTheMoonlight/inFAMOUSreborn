@@ -1,0 +1,693 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds, NaN & Zero-Alloc Budget Tests for
+// tonemap_post_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn tm_post_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) {
+        return false
+    }
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn tm_post_t_aces_ref(v: f32, exposure: f32) -> f32 {
+    let safe_v = if std.f32.is_nan(v) { 0.0f32 } else { v }
+    let safe_e = if std.f32.is_nan(exposure) { 1.0f32 } else { exposure }
+    let x1 = safe_v * safe_e
+    if std.f32.is_nan(x1) {
+        return 0.0f32
+    }
+    let x = std.f32.clamp(x1, 0.0f32, 10000000000.0f32)
+    let y = (x * (2.51f32 * x + 0.03f32)) /
+        (x * (2.43f32 * x + 0.59f32) + 0.14f32)
+    std.f32.clamp(y, 0.0f32, 1.0f32)
+}
+
+@inline
+@overflow(wrap)
+priv fn tm_post_t_srgb_ref(v: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        return 0.0f32
+    }
+    let x = std.f32.clamp(v, 0.0f32, 1.0f32)
+    let y = if x <= 0.0031308f32 {
+        12.92f32 * x
+    } else {
+        1.055f32 * std.f32.pow(x, 1.0f32 / 2.4f32) - 0.055f32
+    }
+    std.f32.clamp(y, 0.0f32, 1.0f32)
+}
+
+@inline
+@overflow(wrap)
+priv fn tm_post_t_bin_luma(b: u64, min_log_luma: f32, log_range: f32) -> f64 {
+    let center = std.f32.to_f64(min_log_luma) +
+        ((b.to_f64() + 0.5f64) / 64.0f64) * std.f32.to_f64(log_range)
+    std.f64.exp2(center)
+}
+
+@inline
+@overflow(wrap)
+priv fn tm_post_t_put_px(mut buf: [f32], idx: u64, r: f32, g: f32, b: f32) {
+    let off = idx * 3u64
+    buf[off] = r
+    buf[off + 1u64] = g
+    buf[off + 2u64] = b
+}
+
+@overflow(wrap)
+priv fn tm_post_t_all_eq_f32(buf: [f32], value: f32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn tm_post_t_all_eq_u32(buf: [u32], value: u32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: ACES filmic tone-mapping
+// ----------------------------------------------------------------------------
+
+test "tonemap_post aces known values, exposure and clamping" {
+    let hdr: [f32; 24] = [0.0f32; 24]
+    tm_post_t_put_px(mut hdr, 0u64, 0.0f32, 0.0f32, 0.0f32)
+    tm_post_t_put_px(mut hdr, 1u64, 0.18f32, 0.18f32, 0.18f32)
+    tm_post_t_put_px(mut hdr, 2u64, 0.5f32, 0.5f32, 0.5f32)
+    tm_post_t_put_px(mut hdr, 3u64, 1.0f32, 1.0f32, 1.0f32)
+    tm_post_t_put_px(mut hdr, 4u64, 2.0f32, 4.0f32, 10.0f32)
+    tm_post_t_put_px(mut hdr, 5u64, 100.0f32, 1000.0f32, 1.0e20f32)
+    tm_post_t_put_px(mut hdr, 6u64, -1.0f32, -0.5f32, std.f32.NAN)
+    tm_post_t_put_px(mut hdr, 7u64, std.f32.INFINITY, std.f32.NEG_INFINITY, 0.18f32)
+
+    let out: [f32; 24] = [-7.0f32; 24]
+    let rc = native_rsx_aces_tonemap_f32x4(hdr, mut out, 8u32, 1.0f32)
+    assert rc == 8i32
+
+    // Narkowicz reference values at exposure 1.0.
+    let expected: [f32; 24] = [
+        0.0f32, 0.0f32, 0.0f32,
+        0.26689892f32, 0.26689892f32, 0.26689892f32,
+        0.61630696f32, 0.61630696f32, 0.61630696f32,
+        0.80379747f32, 0.80379747f32, 0.80379747f32,
+        0.91485507f32, 0.97341710f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.26689892f32,
+    ]
+    let i: u64 = 0u64
+    while i < 24u64 {
+        assert !std.f32.is_nan(out[i])
+        assert out[i] >= 0.0f32 && out[i] <= 1.0f32
+        assert tm_post_t_approx(out[i], expected[i], 1.0e-5f32)
+        assert tm_post_t_approx(out[i], tm_post_t_aces_ref(hdr[i], 1.0f32), 1.0e-6f32)
+        i += 1u64
+    }
+
+    // Exposure scaling and special exposure values.
+    let one: [f32; 3] = [0.5f32, 1.0f32, 2.0f32]
+    let exp_out: [f32; 3] = [0.0f32; 3]
+    assert native_rsx_aces_tonemap_f32x4(one, mut exp_out, 1u32, 2.0f32) == 1i32
+    assert tm_post_t_approx(exp_out[0], 0.80379747f32, 1.0e-5f32)
+    assert tm_post_t_approx(exp_out[1], 0.91485507f32, 1.0e-5f32)
+    assert tm_post_t_approx(exp_out[2], 0.97341710f32, 1.0e-5f32)
+
+    assert native_rsx_aces_tonemap_f32x4(one, mut exp_out, 1u32, 0.5f32) == 1i32
+    assert tm_post_t_approx(exp_out[0], 0.37411095f32, 1.0e-5f32)
+    assert tm_post_t_approx(exp_out[1], 0.61630696f32, 1.0e-5f32)
+    assert tm_post_t_approx(exp_out[2], 0.80379747f32, 1.0e-5f32)
+
+    assert native_rsx_aces_tonemap_f32x4(one, mut exp_out, 1u32, 0.0f32) == 1i32
+    assert exp_out[0] == 0.0f32 && exp_out[1] == 0.0f32 && exp_out[2] == 0.0f32
+
+    // NaN exposure is treated as 1.0.
+    assert native_rsx_aces_tonemap_f32x4(one, mut exp_out, 1u32, std.f32.NAN) == 1i32
+    assert tm_post_t_approx(exp_out[0], 0.61630696f32, 1.0e-5f32)
+    assert tm_post_t_approx(exp_out[1], 0.80379747f32, 1.0e-5f32)
+    assert tm_post_t_approx(exp_out[2], 0.91485507f32, 1.0e-5f32)
+
+    // +Inf exposure: 0*Inf -> 0, positive -> 1, negative -> 0.
+    let inf_px: [f32; 3] = [0.0f32, 0.5f32, -1.0f32]
+    assert native_rsx_aces_tonemap_f32x4(inf_px, mut exp_out, 1u32, std.f32.INFINITY) == 1i32
+    assert exp_out[0] == 0.0f32 && exp_out[1] == 1.0f32 && exp_out[2] == 0.0f32
+}
+
+test "tonemap_post aces monotonicity and [0,1] range" {
+    let vals: [f32; 16] = [
+        0.0f32, 0.000001f32, 0.001f32, 0.01f32,
+        0.05f32, 0.1f32, 0.18f32, 0.3f32,
+        0.5f32, 0.75f32, 1.0f32, 2.0f32,
+        4.0f32, 8.0f32, 16.0f32, 100.0f32,
+    ]
+    let hdr: [f32; 48] = [0.0f32; 48]
+    let p: u64 = 0u64
+    while p < 16u64 {
+        tm_post_t_put_px(mut hdr, p, vals[p], vals[p], vals[p])
+        p += 1u64
+    }
+    let out: [f32; 48] = [-1.0f32; 48]
+    assert native_rsx_aces_tonemap_f32x4(hdr, mut out, 16u32, 1.0f32) == 16i32
+
+    let prev: f32 = 0.0f32
+    p = 0u64
+    while p < 16u64 {
+        let off = p * 3u64
+        assert !std.f32.is_nan(out[off])
+        assert out[off] >= 0.0f32 && out[off] <= 1.0f32
+        assert out[off] == out[off + 1u64]
+        assert out[off] == out[off + 2u64]
+        if p > 0u64 {
+            assert out[off] >= prev
+        }
+        prev = out[off]
+        p += 1u64
+    }
+    assert out[0] == 0.0f32
+    assert out[3u64 * 13u64] > out[3u64 * 12u64]
+    assert out[3u64 * 15u64] == 1.0f32
+}
+
+test "tonemap_post aces vector/tail parity and bounds" {
+    let hdr: [f32; 18] = [0.0f32; 18]
+    let i: u64 = 0u64
+    while i < 18u64 {
+        hdr[i] = i.to_f32() * 0.37f32 - 1.0f32
+        i += 1u64
+    }
+
+    // Pixel counts 1..6 cover every float-tail remainder 3, 2, 1, 0, ...
+    let pixels: u32 = 1u32
+    while pixels <= 6u32 {
+        let floats = pixels.to_u64() * 3u64
+        let out: [f32; 18] = [-7.0f32; 18]
+        assert native_rsx_aces_tonemap_f32x4(hdr, mut out, pixels, 1.3f32) == pixels.to_i32()
+        let j: u64 = 0u64
+        while j < floats {
+            assert tm_post_t_approx(
+                out[j],
+                tm_post_t_aces_ref(hdr[j], 1.3f32),
+                1.0e-6f32,
+            )
+            j += 1u64
+        }
+        while j < 18u64 {
+            assert out[j] == -7.0f32
+            j += 1u64
+        }
+        pixels += 1u32
+    }
+
+    // Empty frame writes nothing and returns 0.
+    let untouched: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_aces_tonemap_f32x4(hdr, mut untouched, 0u32, 1.0f32) == 0i32
+    assert tm_post_t_all_eq_f32(untouched, -7.0f32)
+
+    // Short source / destination slices are rejected without writing.
+    let short_src: [f32; 5] = [1.0f32; 5]
+    let dst: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_aces_tonemap_f32x4(short_src, mut dst, 2u32, 1.0f32) == -1i32
+    assert tm_post_t_all_eq_f32(dst, -7.0f32)
+
+    let src: [f32; 6] = [1.0f32; 6]
+    let short_dst: [f32; 5] = [-7.0f32; 5]
+    assert native_rsx_aces_tonemap_f32x4(src, mut short_dst, 2u32, 1.0f32) == -1i32
+    assert tm_post_t_all_eq_f32(short_dst, -7.0f32)
+
+    assert native_rsx_aces_tonemap_f32x4(
+        src,
+        mut dst,
+        0x80000000u32,
+        1.0f32,
+    ) == -1i32
+    assert tm_post_t_all_eq_f32(dst, -7.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: IEC 61966-2-1 linear -> sRGB
+// ----------------------------------------------------------------------------
+
+test "tonemap_post linear_to_srgb endpoints and transfer curve" {
+    let lin: [f32; 8] = [
+        0.0f32, 0.0031308f32, 0.0031309f32, 0.01f32,
+        0.1f32, 0.18f32, 0.5f32, 1.0f32,
+    ]
+    let srgb: [f32; 8] = [-7.0f32; 8]
+    assert native_rsx_linear_to_srgb_batch(lin, mut srgb, 8u32) == 8i32
+
+    assert srgb[0] == 0.0f32
+    assert tm_post_t_approx(srgb[1], 0.040449936f32, 1.0e-6f32)
+    assert tm_post_t_approx(srgb[2], 0.04045118f32, 1.0e-6f32)
+    assert tm_post_t_approx(srgb[6], 0.73535698f32, 1.0e-5f32)
+    assert tm_post_t_approx(srgb[7], 1.0f32, 1.0e-6f32)
+
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert !std.f32.is_nan(srgb[i])
+        assert srgb[i] >= 0.0f32 && srgb[i] <= 1.0f32
+        assert tm_post_t_approx(srgb[i], tm_post_t_srgb_ref(lin[i]), 1.0e-5f32)
+        i += 1u64
+    }
+}
+
+test "tonemap_post linear_to_srgb clamping, NaN safety and tail" {
+    let extreme: [f32; 8] = [
+        -1.0f32, 0.0f32, 2.0f32, 100.0f32,
+        std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.NAN, 0.5f32,
+    ]
+    let out: [f32; 8] = [-7.0f32; 8]
+    assert native_rsx_linear_to_srgb_batch(extreme, mut out, 8u32) == 8i32
+    assert out[0] == 0.0f32
+    assert out[1] == 0.0f32
+    assert out[2] == 1.0f32
+    assert out[3] == 1.0f32
+    assert out[4] == 1.0f32
+    assert out[5] == 0.0f32
+    assert out[6] == 0.0f32
+    assert tm_post_t_approx(out[7], 0.73535698f32, 1.0e-5f32)
+
+    // Batch counts cover vector groups and every scalar tail.
+    let src: [f32; 13] = [
+        0.0f32, 0.01f32, 0.05f32, 0.1f32, 0.2f32, 0.35f32, 0.5f32,
+        0.65f32, 0.8f32, 0.9f32, 0.99f32, 1.0f32, 0.25f32,
+    ]
+    let counts: [u32; 11] = [
+        0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 13u32,
+    ]
+    let c: u64 = 0u64
+    while c < 11u64 {
+        let count = counts[c]
+        let n = count.to_u64()
+        let dst: [f32; 13] = [-7.0f32; 13]
+        assert native_rsx_linear_to_srgb_batch(src, mut dst, count) == count.to_i32()
+        let j: u64 = 0u64
+        while j < n {
+            assert tm_post_t_approx(dst[j], tm_post_t_srgb_ref(src[j]), 1.0e-5f32)
+            j += 1u64
+        }
+        while j < 13u64 {
+            assert dst[j] == -7.0f32
+            j += 1u64
+        }
+        c += 1u64
+    }
+
+    // Bounds rejection leaves the destination untouched.
+    let short_src: [f32; 3] = [0.5f32; 3]
+    let dst4: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_linear_to_srgb_batch(short_src, mut dst4, 4u32) == -1i32
+    assert tm_post_t_all_eq_f32(dst4, -7.0f32)
+
+    let src4: [f32; 4] = [0.5f32; 4]
+    let short_dst: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_linear_to_srgb_batch(src4, mut short_dst, 4u32) == -1i32
+    assert tm_post_t_all_eq_f32(short_dst, -7.0f32)
+
+    assert native_rsx_linear_to_srgb_batch(
+        src4,
+        mut dst4,
+        0x80000000u32,
+    ) == -1i32
+    assert tm_post_t_all_eq_f32(dst4, -7.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: 64-bin log2-luminance histogram
+// ----------------------------------------------------------------------------
+
+test "tonemap_post luma_histogram bins and NaN safety" {
+    let min_log_luma = -8.0f32
+    let inv_log_range = 1.0f32 / 16.0f32
+    let hdr: [f32; 48] = [0.0f32; 48]
+
+    tm_post_t_put_px(mut hdr, 0u64, 1.0f32, 1.0f32, 1.0f32)              // bin 32
+    tm_post_t_put_px(mut hdr, 1u64, 1.0f32, 0.0f32, 0.0f32)              // bin 23
+    tm_post_t_put_px(mut hdr, 2u64, 0.0f32, 1.0f32, 0.0f32)              // bin 30
+    tm_post_t_put_px(mut hdr, 3u64, 0.0f32, 0.0f32, 1.0f32)              // bin 16
+    tm_post_t_put_px(mut hdr, 4u64, 2.0f32, 2.0f32, 2.0f32)              // bin 36
+    tm_post_t_put_px(mut hdr, 5u64, 0.18f32, 0.18f32, 0.18f32)           // bin 22
+    tm_post_t_put_px(mut hdr, 6u64, 0.0f32, 0.0f32, 0.0f32)              // bin 0
+    tm_post_t_put_px(mut hdr, 7u64, -1.0f32, -1.0f32, -1.0f32)           // bin 0
+    tm_post_t_put_px(mut hdr, 8u64, std.f32.NAN, 0.0f32, 0.0f32)         // bin 0
+    tm_post_t_put_px(mut hdr, 9u64, std.f32.INFINITY, 0.0f32, 0.0f32)    // bin 63
+    tm_post_t_put_px(mut hdr, 10u64, 1.0e9f32, 1.0e9f32, 1.0e9f32)       // bin 63
+    tm_post_t_put_px(mut hdr, 11u64, 1.0e-9f32, 1.0e-9f32, 1.0e-9f32)    // bin 0
+    tm_post_t_put_px(mut hdr, 12u64, 0.00390625f32, 0.00390625f32, 0.00390625f32) // bin 0
+    tm_post_t_put_px(mut hdr, 13u64, 256.0f32, 256.0f32, 256.0f32)       // bin 63
+    tm_post_t_put_px(mut hdr, 14u64, 0.01f32, 0.01f32, 0.01f32)          // bin 5
+    tm_post_t_put_px(mut hdr, 15u64, std.f32.NAN, 1.0f32, 1.0f32)        // bin 30
+
+    let hist: [u32; 66] = [0xAAAAAAAAu32; 66]
+    let rc = native_rsx_luma_histogram_64(
+        hdr,
+        16u32,
+        min_log_luma,
+        inv_log_range,
+        mut hist,
+    )
+    assert rc == 16i32
+
+    // Extra slots beyond 64 are untouched.
+    assert hist[64] == 0xAAAAAAAAu32
+    assert hist[65] == 0xAAAAAAAAu32
+
+    let expected: [u32; 64] = [0u32; 64]
+    expected[0] = 5u32
+    expected[5] = 1u32
+    expected[16] = 1u32
+    expected[22] = 1u32
+    expected[23] = 1u32
+    expected[30] = 2u32
+    expected[32] = 1u32
+    expected[36] = 1u32
+    expected[63] = 3u32
+
+    let total: u32 = 0u32
+    let b: u64 = 0u64
+    while b < 64u64 {
+        assert hist[b] == expected[b]
+        total += hist[b]
+        b += 1u64
+    }
+    assert total == 16u32
+
+    // Empty scan zeroes all 64 bins and returns 0.
+    let empty_hist: [u32; 66] = [7u32; 66]
+    assert native_rsx_luma_histogram_64(
+        hdr,
+        0u32,
+        min_log_luma,
+        inv_log_range,
+        mut empty_hist,
+    ) == 0i32
+    let z: u64 = 0u64
+    while z < 64u64 {
+        assert empty_hist[z] == 0u32
+        z += 1u64
+    }
+    assert empty_hist[64] == 7u32 && empty_hist[65] == 7u32
+}
+
+test "tonemap_post luma_histogram bounds and invalid params" {
+    let hdr: [f32; 6] = [1.0f32; 6]
+
+    // Too-short histogram slice.
+    let hist63: [u32; 63] = [9u32; 63]
+    assert native_rsx_luma_histogram_64(hdr, 2u32, -8.0f32, 1.0f32 / 16.0f32, mut hist63) == -1i32
+    assert hist63[0] == 9u32 && hist63[62] == 9u32
+
+    // Source shorter than 3 * pixel_count.
+    let hist: [u32; 64] = [9u32; 64]
+    let short_src: [f32; 5] = [1.0f32; 5]
+    assert native_rsx_luma_histogram_64(short_src, 2u32, -8.0f32, 1.0f32 / 16.0f32, mut hist) == -1i32
+    assert tm_post_t_all_eq_u32(hist, 9u32)
+
+    // Pixel count beyond i32 return range.
+    assert native_rsx_luma_histogram_64(
+        hdr,
+        0x80000000u32,
+        -8.0f32,
+        1.0f32 / 16.0f32,
+        mut hist,
+    ) == -1i32
+    assert tm_post_t_all_eq_u32(hist, 9u32)
+
+    // Invalid log parameters leave the histogram untouched.
+    assert native_rsx_luma_histogram_64(hdr, 2u32, std.f32.NAN, 1.0f32 / 16.0f32, mut hist) == -1i32
+    assert native_rsx_luma_histogram_64(hdr, 2u32, std.f32.INFINITY, 1.0f32 / 16.0f32, mut hist) == -1i32
+    assert native_rsx_luma_histogram_64(hdr, 2u32, -8.0f32, 0.0f32, mut hist) == -1i32
+    assert native_rsx_luma_histogram_64(hdr, 2u32, -8.0f32, -0.5f32, mut hist) == -1i32
+    assert native_rsx_luma_histogram_64(hdr, 2u32, -8.0f32, std.f32.NAN, mut hist) == -1i32
+    assert tm_post_t_all_eq_u32(hist, 9u32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: trimmed-mean auto-exposure from histogram
+// ----------------------------------------------------------------------------
+
+test "tonemap_post auto_exposure trimmed mean and partial bins" {
+    let min_log_luma = -8.0f32
+    let log_range = 16.0f32
+
+    // Four populated bins, total 100 pixels.
+    let hist: [u32; 64] = [0u32; 64]
+    hist[0] = 10u32
+    hist[1] = 20u32
+    hist[2] = 30u32
+    hist[3] = 40u32
+
+    let l0 = tm_post_t_bin_luma(0u64, min_log_luma, log_range)
+    let l1 = tm_post_t_bin_luma(1u64, min_log_luma, log_range)
+    let l2 = tm_post_t_bin_luma(2u64, min_log_luma, log_range)
+    let l3 = tm_post_t_bin_luma(3u64, min_log_luma, log_range)
+
+    let out: [f32; 2] = [-5.0f32; 2]
+    assert native_rsx_auto_exposure_from_hist(
+        hist,
+        min_log_luma,
+        log_range,
+        0.0f32,
+        100.0f32,
+        mut out,
+    ) == 100i32
+    let want_all = (10.0f64 * l0 + 20.0f64 * l1 + 30.0f64 * l2 + 40.0f64 * l3) / 100.0f64
+    assert tm_post_t_approx(out[0], want_all.to_f32(), 1.0e-5f32)
+    assert out[1] == -5.0f32
+
+    // Trim 10% dark and 10% bright: bin 0 disappears and bin 3 keeps 30/40.
+    assert native_rsx_auto_exposure_from_hist(
+        hist,
+        min_log_luma,
+        log_range,
+        10.0f32,
+        90.0f32,
+        mut out,
+    ) == 80i32
+    let want_trim = (20.0f64 * l1 + 30.0f64 * l2 + 30.0f64 * l3) / 80.0f64
+    assert tm_post_t_approx(out[0], want_trim.to_f32(), 1.0e-5f32)
+    assert out[1] == -5.0f32
+
+    // Partial bins: total 10, trim to [20%, 80%) keeps 3 pixels from each bin.
+    let partial: [u32; 64] = [0u32; 64]
+    partial[10] = 5u32
+    partial[11] = 5u32
+    let l10 = tm_post_t_bin_luma(10u64, min_log_luma, log_range)
+    let l11 = tm_post_t_bin_luma(11u64, min_log_luma, log_range)
+    assert native_rsx_auto_exposure_from_hist(
+        partial,
+        min_log_luma,
+        log_range,
+        20.0f32,
+        80.0f32,
+        mut out,
+    ) == 6i32
+    let want_partial = (3.0f64 * l10 + 3.0f64 * l11) / 6.0f64
+    assert tm_post_t_approx(out[0], want_partial.to_f32(), 1.0e-5f32)
+}
+
+test "tonemap_post auto_exposure empty, extreme and invalid inputs" {
+    let out: [f32; 1] = [-5.0f32; 1]
+
+    // Empty histogram -> 0 pixels, average 0.0.
+    let empty: [u32; 64] = [0u32; 64]
+    assert native_rsx_auto_exposure_from_hist(empty, -8.0f32, 16.0f32, 0.0f32, 100.0f32, mut out) == 0i32
+    assert out[0] == 0.0f32
+
+    // All pixels trimmed away -> 0 pixels, average 0.0.
+    let one: [u32; 64] = [0u32; 64]
+    one[5] = 1u32
+    out[0] = -5.0f32
+    assert native_rsx_auto_exposure_from_hist(one, -8.0f32, 16.0f32, 0.0f32, 0.5f32, mut out) == 0i32
+    assert out[0] == 0.0f32
+
+    // Huge log range clamps safely to a finite f32 luminance.
+    let top: [u32; 64] = [0u32; 64]
+    top[63] = 1u32
+    out[0] = -5.0f32
+    assert native_rsx_auto_exposure_from_hist(top, 0.0f32, 1.0e10f32, 0.0f32, 100.0f32, mut out) == 1i32
+    assert std.f32.is_finite(out[0]) && out[0] >= 0.0f32
+    out[0] = -5.0f32
+    assert native_rsx_auto_exposure_from_hist(top, -1.0e10f32, 1.0e10f32, 0.0f32, 100.0f32, mut out) == 1i32
+    assert std.f32.is_finite(out[0]) && out[0] >= 0.0f32
+
+    // Too-short histogram or output slice.
+    let hist63: [u32; 63] = [0u32; 63]
+    out[0] = -5.0f32
+    assert native_rsx_auto_exposure_from_hist(hist63, -8.0f32, 16.0f32, 0.0f32, 100.0f32, mut out) == -1i32
+    assert out[0] == -5.0f32
+    let no_out: [f32; 0] = []
+    assert native_rsx_auto_exposure_from_hist(one, -8.0f32, 16.0f32, 0.0f32, 100.0f32, mut no_out) == -1i32
+
+    // Invalid range or percentile parameters.
+    assert native_rsx_auto_exposure_from_hist(one, std.f32.NAN, 16.0f32, 0.0f32, 100.0f32, mut out) == -1i32
+    assert native_rsx_auto_exposure_from_hist(one, -8.0f32, 0.0f32, 0.0f32, 100.0f32, mut out) == -1i32
+    assert native_rsx_auto_exposure_from_hist(one, -8.0f32, -1.0f32, 0.0f32, 100.0f32, mut out) == -1i32
+    assert native_rsx_auto_exposure_from_hist(one, -8.0f32, std.f32.NAN, 0.0f32, 100.0f32, mut out) == -1i32
+    assert native_rsx_auto_exposure_from_hist(one, -8.0f32, 16.0f32, -1.0f32, 100.0f32, mut out) == -1i32
+    assert native_rsx_auto_exposure_from_hist(one, -8.0f32, 16.0f32, 0.0f32, 101.0f32, mut out) == -1i32
+    assert native_rsx_auto_exposure_from_hist(one, -8.0f32, 16.0f32, 50.0f32, 50.0f32, mut out) == -1i32
+    assert native_rsx_auto_exposure_from_hist(one, -8.0f32, 16.0f32, 60.0f32, 40.0f32, mut out) == -1i32
+    assert native_rsx_auto_exposure_from_hist(one, -8.0f32, 16.0f32, std.f32.NAN, 100.0f32, mut out) == -1i32
+    assert out[0] == -5.0f32
+
+    // Histogram total beyond i32 range is rejected.
+    let huge: [u32; 64] = [0u32; 64]
+    huge[0] = 0x80000000u32
+    assert native_rsx_auto_exposure_from_hist(huge, -8.0f32, 16.0f32, 0.0f32, 100.0f32, mut out) == -1i32
+    assert out[0] == -5.0f32
+}
+
+test "tonemap_post histogram to auto_exposure end to end" {
+    let min_log_luma = -8.0f32
+    let log_range = 16.0f32
+    let inv_log_range = 1.0f32 / log_range
+
+    // 8 dark pixels (luma 0.01 -> bin 5) and 8 bright pixels (luma 1 -> bin 32).
+    let hdr: [f32; 48] = [0.0f32; 48]
+    let p: u64 = 0u64
+    while p < 8u64 {
+        tm_post_t_put_px(mut hdr, p, 0.01f32, 0.01f32, 0.01f32)
+        p += 1u64
+    }
+    while p < 16u64 {
+        tm_post_t_put_px(mut hdr, p, 1.0f32, 1.0f32, 1.0f32)
+        p += 1u64
+    }
+
+    let hist: [u32; 64] = [0u32; 64]
+    assert native_rsx_luma_histogram_64(
+        hdr,
+        16u32,
+        min_log_luma,
+        inv_log_range,
+        mut hist,
+    ) == 16i32
+    assert hist[5] == 8u32 && hist[32] == 8u32
+    let total: u32 = hist[5] + hist[32]
+    assert total == 16u32
+
+    // Trim 25% dark and 25% bright: keep 4 pixels from each populated bin.
+    let avg: [f32; 1] = [-5.0f32; 1]
+    assert native_rsx_auto_exposure_from_hist(
+        hist,
+        min_log_luma,
+        log_range,
+        25.0f32,
+        75.0f32,
+        mut avg,
+    ) == 8i32
+    let l5 = tm_post_t_bin_luma(5u64, min_log_luma, log_range)
+    let l32 = tm_post_t_bin_luma(32u64, min_log_luma, log_range)
+    let want = ((4.0f64 * l5 + 4.0f64 * l32) / 8.0f64).to_f32()
+    assert tm_post_t_approx(avg[0], want, 1.0e-5f32)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn tm_post_t_zero_alloc_aces(
+    hdr_rgb: [f32],
+    mut out_ldr_rgb: [f32],
+    pixel_count: u32,
+    exposure: f32,
+) -> i32 {
+    native_rsx_aces_tonemap_f32x4(hdr_rgb, mut out_ldr_rgb, pixel_count, exposure)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tm_post_t_zero_alloc_srgb(
+    lin: [f32],
+    mut srgb: [f32],
+    count: u32,
+) -> i32 {
+    native_rsx_linear_to_srgb_batch(lin, mut srgb, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tm_post_t_zero_alloc_hist(
+    hdr_rgb: [f32],
+    pixel_count: u32,
+    min_log_luma: f32,
+    inv_log_range: f32,
+    mut hist_64: [u32],
+) -> i32 {
+    native_rsx_luma_histogram_64(hdr_rgb, pixel_count, min_log_luma, inv_log_range, mut hist_64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tm_post_t_zero_alloc_auto_exposure(
+    hist_64: [u32],
+    min_log_luma: f32,
+    log_range: f32,
+    low_pct: f32,
+    high_pct: f32,
+    mut out_avg_luma: [f32],
+) -> i32 {
+    native_rsx_auto_exposure_from_hist(
+        hist_64,
+        min_log_luma,
+        log_range,
+        low_pct,
+        high_pct,
+        mut out_avg_luma,
+    )
+}
+
+test "tonemap_post kernels run under @budget(max_heap_allocs: 0)" {
+    // ACES: two RGB triples (six floats, SIMD body plus scalar tail).
+    let hdr: [f32; 6] = [0.0f32, 0.5f32, 1.0f32, 2.0f32, 4.0f32, 10.0f32]
+    let ldr: [f32; 6] = [-7.0f32; 6]
+    assert tm_post_t_zero_alloc_aces(hdr, mut ldr, 2u32, 1.0f32) == 2i32
+    assert ldr[0] == 0.0f32
+    assert tm_post_t_approx(ldr[2], 0.80379747f32, 1.0e-5f32)
+    assert ldr[5] == 1.0f32
+
+    // sRGB: five channels (one vector plus one tail lane).
+    let lin: [f32; 5] = [0.0f32, 0.5f32, 1.0f32, 0.25f32, 2.0f32]
+    let srgb: [f32; 5] = [-7.0f32; 5]
+    assert tm_post_t_zero_alloc_srgb(lin, mut srgb, 5u32) == 5i32
+    assert srgb[0] == 0.0f32
+    assert tm_post_t_approx(srgb[1], 0.73535698f32, 1.0e-5f32)
+    assert srgb[2] == 1.0f32
+    assert srgb[4] == 1.0f32
+
+    // Histogram: four white pixels all land in bin 32.
+    let white: [f32; 12] = [1.0f32; 12]
+    let hist: [u32; 64] = [0u32; 64]
+    assert tm_post_t_zero_alloc_hist(white, 4u32, -8.0f32, 1.0f32 / 16.0f32, mut hist) == 4i32
+    assert hist[32] == 4u32
+
+    // Auto-exposure: average of the four pixels in bin 32.
+    let avg: [f32; 1] = [-5.0f32; 1]
+    assert tm_post_t_zero_alloc_auto_exposure(
+        hist,
+        -8.0f32,
+        16.0f32,
+        0.0f32,
+        100.0f32,
+        mut avg,
+    ) == 4i32
+    let l32 = tm_post_t_bin_luma(32u64, -8.0f32, 16.0f32).to_f32()
+    assert tm_post_t_approx(avg[0], l32, 1.0e-5f32)
+}

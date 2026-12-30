@@ -1,0 +1,416 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX HDR post-processing & auto-exposure kernels
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.simd.f32x4`, `std.f32` and `std.f64` operations. No architecture or
+// vendor intrinsics are used, so the same code runs on every CPU and GPU:
+//   - Narkowicz ACES filmic tone-mapping over RGB triples
+//   - IEC 61966-2-1 linear -> sRGB transfer function over f32 batches
+//   - 64-bin log2-luminance histogram for HDR eye adaptation
+//   - Trimmed-mean average scene luminance from that 64-bin histogram
+//
+// Every kernel validates all slice bounds and scalar parameters before writing;
+// rejected calls return -1 and leave the destination untouched. NaN inputs are
+// sanitized so no NaN can leak into any destination.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Scalar Narkowicz ACES filmic curve (reference used by the SIMD tail).
+//
+// `x` is the exposed HDR radiance. NaN inputs (and 0 * Inf products) map to
+// 0.0, negative values clamp to 0.0 before the rational curve (the curve is
+// non-monotonic for negative x), and +Inf saturates to 1.0 via the large
+// finite input clamp. The final result is clamped to [0, 1].
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn tm_post_aces_scalar(v: f32, exposure: f32) -> f32 {
+    let safe_v = if std.f32.is_nan(v) { 0.0f32 } else { v }
+    let safe_e = if std.f32.is_nan(exposure) { 1.0f32 } else { exposure }
+    let x1 = safe_v * safe_e
+    if std.f32.is_nan(x1) {
+        return 0.0f32
+    }
+    let x = std.f32.clamp(x1, 0.0f32, 10000000000.0f32)
+    let num = x * (2.51f32 * x + 0.03f32)
+    let den = x * (2.43f32 * x + 0.59f32) + 0.14f32
+    std.f32.clamp(num / den, 0.0f32, 1.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Portable SIMD Narkowicz ACES filmic curve on four channels.
+//
+// Mirrors tm_post_aces_scalar exactly (mul/add order matches the scalar path):
+//   (x * (2.51*x + 0.03)) / (x * (2.43*x + 0.59) + 0.14)
+// NaN lanes become 0, exposure NaN defaults to 1, negative radiance clamps to
+// 0, +Inf clamps to 1e10 before the polynomial (keeping x*x finite), and the
+// result is clamped to [0, 1].
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn tm_post_aces_f32x4(v: simd<f32, 4>, exposure: f32) -> simd<f32, 4> {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let limit = std.simd.f32x4.splat(10000000000.0f32)
+    let safe_e = if std.f32.is_nan(exposure) { 1.0f32 } else { exposure }
+    let safe_v = std.simd.f32x4.select(v != v, zero, v)
+    let x0 = std.simd.f32x4.mul(safe_v, std.simd.f32x4.splat(safe_e))
+    let x1 = std.simd.f32x4.select(x0 != x0, zero, x0)
+    let x = std.simd.f32x4.min(std.simd.f32x4.max(x1, zero), limit)
+    let a = std.simd.f32x4.add(
+        std.simd.f32x4.mul(std.simd.f32x4.splat(2.51f32), x),
+        std.simd.f32x4.splat(0.03f32),
+    )
+    let num = std.simd.f32x4.mul(x, a)
+    let b = std.simd.f32x4.add(
+        std.simd.f32x4.mul(std.simd.f32x4.splat(2.43f32), x),
+        std.simd.f32x4.splat(0.59f32),
+    )
+    let den = std.simd.f32x4.add(
+        std.simd.f32x4.mul(x, b),
+        std.simd.f32x4.splat(0.14f32),
+    )
+    let y = std.simd.f32x4.div(num, den)
+    std.simd.f32x4.min(std.simd.f32x4.max(y, zero), one)
+}
+
+// ----------------------------------------------------------------------------
+// Portable SIMD Narkowicz ACES filmic tone-mapping over RGB triples.
+//
+// `hdr_rgb` holds `pixel_count` tightly packed RGB triples (3 * pixel_count
+// floats). Every channel is multiplied by `exposure`, passed through the ACES
+// curve and clamped to [0, 1] in `out_ldr_rgb`. Four contiguous channel floats
+// are processed per `f32x4` vector; the remaining 0..3 channels use the scalar
+// tail. NaN channels become 0, +Inf saturates to 1, and a NaN exposure is
+// treated as 1.0.
+//
+// Returns pixel_count, or -1 when pixel_count exceeds the non-negative i32
+// range or either slice is shorter than 3 * pixel_count floats (destination
+// untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_aces_tonemap_f32x4(
+    hdr_rgb: [f32],
+    mut out_ldr_rgb: [f32],
+    pixel_count: u32,
+    exposure: f32,
+) -> i32 {
+    if pixel_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let count = pixel_count.to_u64()
+    let floats = count * 3u64
+    if floats > hdr_rgb.len() || floats > out_ldr_rgb.len() {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i + 4u64 <= floats {
+        let v = std.simd.f32x4.load_slice(hdr_rgb, i)
+        let mapped = tm_post_aces_f32x4(v, exposure)
+        std.simd.f32x4.store_slice(mapped, mut out_ldr_rgb, i)
+        i += 4u64
+    }
+    while i < floats {
+        out_ldr_rgb[i] = tm_post_aces_scalar(hdr_rgb[i], exposure)
+        i += 1u64
+    }
+    pixel_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Scalar IEC 61966-2-1 linear -> sRGB transfer function.
+//
+// NaN maps to 0.0, input clamps to [0, 1], the linear toe uses 12.92*x for
+// x <= 0.0031308, the power segment uses 1.055*x^(1/2.4) - 0.055, and the
+// result clamps to [0, 1].
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn tm_post_linear_to_srgb_scalar(v: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        return 0.0f32
+    }
+    let x = std.f32.clamp(v, 0.0f32, 1.0f32)
+    if x <= 0.0f32 {
+        return 0.0f32
+    }
+    if x >= 1.0f32 {
+        return 1.0f32
+    }
+    let y = if x <= 0.0031308f32 {
+        12.92f32 * x
+    } else {
+        1.055f32 * std.f32.pow(x, 1.0f32 / 2.4f32) - 0.055f32
+    }
+    std.f32.clamp(y, 0.0f32, 1.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Portable SIMD IEC 61966-2-1 linear -> sRGB transfer on four channels.
+//
+// The load, NaN sanitize, [0, 1] clamp, linear toe and branch select are
+// vectorized with `f32x4`; the portable transcendental `x^(1/2.4)` is
+// evaluated per lane with `std.f32.pow` on a positive base (max with the toe
+// threshold) so no NaN or log2(0) can arise in the unselected lanes.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn tm_post_linear_to_srgb_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let threshold = std.simd.f32x4.splat(0.0031308f32)
+    let safe_v = std.simd.f32x4.select(v != v, zero, v)
+    let x = std.simd.f32x4.clamp(safe_v, 0.0f32, 1.0f32)
+    let linear = std.simd.f32x4.mul(x, std.simd.f32x4.splat(12.92f32))
+    let base = std.simd.f32x4.max(x, threshold)
+    let lanes = std.simd.f32x4.to_array(base)
+    let inv_gamma = 1.0f32 / 2.4f32
+    let powered = std.simd.f32x4.from_array([
+        1.055f32 * std.f32.pow(lanes[0], inv_gamma) - 0.055f32,
+        1.055f32 * std.f32.pow(lanes[1], inv_gamma) - 0.055f32,
+        1.055f32 * std.f32.pow(lanes[2], inv_gamma) - 0.055f32,
+        1.055f32 * std.f32.pow(lanes[3], inv_gamma) - 0.055f32,
+    ])
+    let mixed = std.simd.f32x4.select(x <= threshold, linear, powered)
+    let low_fixed = std.simd.f32x4.select(x <= zero, zero, mixed)
+    let out = std.simd.f32x4.select(x >= one, one, low_fixed)
+    std.simd.f32x4.clamp(out, 0.0f32, 1.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Portable SIMD IEC 61966-2-1 linear -> sRGB transfer over an f32 batch.
+//
+// Converts `count` linear channel floats in `lin` to sRGB in `srgb`. Four
+// channels are processed per `f32x4` vector and the remaining 0..3 use the
+// scalar tail. NaN maps to 0.0, negative values map to 0.0, values above 1.0
+// (including +Inf) map to 1.0.
+//
+// Returns count, or -1 when count exceeds the non-negative i32 range or either
+// slice is shorter than count floats (destination untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_linear_to_srgb_batch(
+    lin: [f32],
+    mut srgb: [f32],
+    count: u32,
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if n > lin.len() || n > srgb.len() {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let v = std.simd.f32x4.load_slice(lin, i)
+        let mapped = tm_post_linear_to_srgb_f32x4(v)
+        std.simd.f32x4.store_slice(mapped, mut srgb, i)
+        i += 4u64
+    }
+    while i < n {
+        srgb[i] = tm_post_linear_to_srgb_scalar(lin[i])
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 64-bin log2-luminance histogram for HDR eye adaptation / auto-exposure.
+//
+// For each of `pixel_count` RGB triples the scene luminance is
+//   luma = 0.2126*R + 0.7152*G + 0.0722*B
+// with NaN channels sanitized to 0. Luminance <= 0 (and NaN) lands in bin 0.
+// Positive luminance is mapped to
+//   bin = floor((log2(luma) - min_log_luma) * inv_log_range * 64)
+// and clamped to [0, 63], so +Inf saturates into bin 63. `inv_log_range` is
+// the reciprocal of the log2 span covered by the histogram (for example,
+// min_log_luma = -8 and log_range = 16 gives inv_log_range = 1/16).
+//
+// All 64 bins are zeroed before accumulation and counts never wrap because
+// pixel_count is limited to the non-negative i32 range. Extra slots beyond 64
+// are left untouched.
+//
+// Returns pixel_count, or -1 when hist_64 has fewer than 64 slots, pixel_count
+// exceeds the non-negative i32 range, hdr_rgb is too short, or min_log_luma /
+// inv_log_range are invalid (hist_64 untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_luma_histogram_64(
+    hdr_rgb: [f32],
+    pixel_count: u32,
+    min_log_luma: f32,
+    inv_log_range: f32,
+    mut hist_64: [u32],
+) -> i32 {
+    if hist_64.len() < 64u64 {
+        return -1i32
+    }
+    if pixel_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let count = pixel_count.to_u64()
+    if count * 3u64 > hdr_rgb.len() {
+        return -1i32
+    }
+    if !std.f32.is_finite(min_log_luma) ||
+        !std.f32.is_finite(inv_log_range) ||
+        inv_log_range <= 0.0f32 {
+        return -1i32
+    }
+
+    let j: u64 = 0u64
+    while j < 64u64 {
+        hist_64[j] = 0u32
+        j += 1u64
+    }
+
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * 3u64
+        let r0 = hdr_rgb[base]
+        let g0 = hdr_rgb[base + 1u64]
+        let b0 = hdr_rgb[base + 2u64]
+        let r = if std.f32.is_nan(r0) { 0.0f32 } else { r0 }
+        let g = if std.f32.is_nan(g0) { 0.0f32 } else { g0 }
+        let b = if std.f32.is_nan(b0) { 0.0f32 } else { b0 }
+        let luma = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+
+        let bin: u64 = if !(luma > 0.0f32) {
+            0u64
+        } else if std.f32.is_infinite(luma) {
+            63u64
+        } else {
+            let pos = (std.f32.log2(luma) - min_log_luma) * inv_log_range * 64.0f32
+            if !(pos > 0.0f32) {
+                0u64
+            } else if pos >= 64.0f32 {
+                63u64
+            } else {
+                std.f32.to_u32_sat(pos).to_u64()
+            }
+        }
+        hist_64[bin] = hist_64[bin] + 1u32
+        i += 1u64
+    }
+    pixel_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Trimmed-mean average scene luminance from a 64-bin log2 histogram.
+//
+// `low_pct` and `high_pct` are percentages in [0, 100] with low_pct < high_pct.
+// The lowest floor(total * low_pct / 100) pixels and the highest pixels above
+// floor(total * high_pct / 100) are discarded; a bin straddling either cut is
+// included only for its surviving pixel count. Each included bin contributes
+// its center luminance
+//   luma_b = 2^(min_log_luma + ((b + 0.5) / 64) * log_range)
+// weighted by its surviving count, so the result is the arithmetic mean scene
+// luminance of the trimmed population. Intermediate accumulation uses f64 and
+// the bin exponent is clamped to the finite f32 range for safety.
+//
+// Returns the number of pixels included in the trimmed mean (0 when the
+// histogram is empty or no pixels survive), or -1 when hist_64 has fewer than
+// 64 slots, out_avg_luma is empty, min_log_luma / log_range / percentiles are
+// invalid, or the histogram total exceeds the non-negative i32 range.
+// out_avg_luma[0] receives 0.0 on empty/all-trimmed input and is untouched on
+// error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_auto_exposure_from_hist(
+    hist_64: [u32],
+    min_log_luma: f32,
+    log_range: f32,
+    low_pct: f32,
+    high_pct: f32,
+    mut out_avg_luma: [f32],
+) -> i32 {
+    if hist_64.len() < 64u64 || out_avg_luma.len() < 1u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(min_log_luma) ||
+        !std.f32.is_finite(log_range) ||
+        log_range <= 0.0f32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(low_pct) || !std.f32.is_finite(high_pct) {
+        return -1i32
+    }
+    if low_pct < 0.0f32 || high_pct > 100.0f32 || low_pct >= high_pct {
+        return -1i32
+    }
+
+    let total: u64 = 0u64
+    let t: u64 = 0u64
+    while t < 64u64 {
+        total += hist_64[t].to_u64()
+        t += 1u64
+    }
+    if total > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if total == 0u64 {
+        out_avg_luma[0] = 0.0f32
+        return 0i32
+    }
+
+    let total_f = total.to_f64()
+    let lo_cut_f = std.f64.floor(
+        total_f * std.f32.to_f64(low_pct) / 100.0f64,
+    )
+    let hi_cut_f = std.f64.floor(
+        total_f * std.f32.to_f64(high_pct) / 100.0f64,
+    )
+    let low_cut = std.f64.to_u64(std.f64.clamp(lo_cut_f, 0.0f64, total_f))
+    let high_cut = std.f64.to_u64(std.f64.clamp(hi_cut_f, 0.0f64, total_f))
+    if low_cut >= high_cut {
+        out_avg_luma[0] = 0.0f32
+        return 0i32
+    }
+
+    let min_log_f = std.f32.to_f64(min_log_luma)
+    let log_range_f = std.f32.to_f64(log_range)
+    let cum: u64 = 0u64
+    let included: u64 = 0u64
+    let weighted: f64 = 0.0f64
+    let b: u64 = 0u64
+    while b < 64u64 {
+        let c = hist_64[b].to_u64()
+        let bin_lo = cum
+        let bin_hi = cum + c
+        let take_lo = if bin_lo > low_cut { bin_lo } else { low_cut }
+        let take_hi = if bin_hi < high_cut { bin_hi } else { high_cut }
+        if take_hi > take_lo {
+            let weight = take_hi - take_lo
+            let center = min_log_f +
+                ((b.to_f64() + 0.5f64) / 64.0f64) * log_range_f
+            let safe_center = std.f64.clamp(center, -1022.0f64, 128.0f64)
+            let bin_luma = std.f64.exp2(safe_center)
+            weighted += weight.to_f64() * bin_luma
+            included += weight
+        }
+        cum = bin_hi
+        b += 1u64
+    }
+    if included == 0u64 {
+        out_avg_luma[0] = 0.0f32
+        return 0i32
+    }
+
+    let avg = weighted / included.to_f64()
+    let safe_avg = std.f64.clamp(avg, 0.0f64, std.f32.MAX.to_f64())
+    out_avg_luma[0] = safe_avg.to_f32()
+    included.to_i32()
+}

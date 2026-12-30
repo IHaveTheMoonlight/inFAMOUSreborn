@@ -1,0 +1,275 @@
+namespace ps3_hle_codec
+
+// ============================================================================
+// Portable MP3/ADPCM/PCM/CRC DSP Kernels for cellAdec / cellDmux
+//
+// 100% hardware-agnostic: only portable `std.simd.f32x4`, `std.bytes` and
+// `std.u32` helpers, with no x86 / AVX2 / NEON intrinsics. Every kernel
+// validates all slice bounds before touching memory, returns -1i32 on OOB
+// without modifying outputs, and performs zero heap allocations
+// (`@budget(max_heap_allocs: 0)`, `@overflow(wrap)`).
+// ============================================================================
+
+// MPEG audio bitrate tables (kbps), indexed by the 4-bit bitrate index.
+priv const CODEC_MP3_BITRATE_MPEG1_L1: [u32; 15] = [
+    0u32, 32u32, 64u32, 96u32, 128u32, 160u32, 192u32, 224u32,
+    256u32, 288u32, 320u32, 352u32, 384u32, 416u32, 448u32,
+]
+priv const CODEC_MP3_BITRATE_MPEG1_L2: [u32; 15] = [
+    0u32, 32u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32,
+    128u32, 160u32, 192u32, 224u32, 256u32, 320u32, 384u32,
+]
+priv const CODEC_MP3_BITRATE_MPEG1_L3: [u32; 15] = [
+    0u32, 32u32, 40u32, 48u32, 56u32, 64u32, 80u32, 96u32,
+    112u32, 128u32, 160u32, 192u32, 224u32, 256u32, 320u32,
+]
+priv const CODEC_MP3_BITRATE_MPEG2_L1: [u32; 15] = [
+    0u32, 32u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32,
+    128u32, 144u32, 160u32, 176u32, 192u32, 224u32, 256u32,
+]
+priv const CODEC_MP3_BITRATE_MPEG2_L23: [u32; 15] = [
+    0u32, 8u32, 16u32, 24u32, 32u32, 40u32, 48u32, 56u32,
+    64u32, 80u32, 96u32, 112u32, 128u32, 144u32, 160u32,
+]
+
+// Standard IMA/DVI 4-bit ADPCM step and index tables.
+priv const CODEC_IMA_STEP_TABLE: [i32; 89] = [
+    7i32, 8i32, 9i32, 10i32, 11i32, 12i32, 13i32, 14i32,
+    16i32, 17i32, 19i32, 21i32, 23i32, 25i32, 28i32, 31i32,
+    34i32, 37i32, 41i32, 45i32, 50i32, 55i32, 60i32, 66i32,
+    73i32, 80i32, 88i32, 97i32, 107i32, 118i32, 130i32, 143i32,
+    157i32, 173i32, 190i32, 209i32, 230i32, 253i32, 279i32, 307i32,
+    337i32, 371i32, 408i32, 449i32, 494i32, 544i32, 598i32, 658i32,
+    724i32, 796i32, 876i32, 963i32, 1060i32, 1166i32, 1282i32, 1411i32,
+    1552i32, 1707i32, 1878i32, 2066i32, 2272i32, 2499i32, 2749i32, 3024i32,
+    3327i32, 3660i32, 4026i32, 4428i32, 4871i32, 5358i32, 5894i32, 6484i32,
+    7132i32, 7845i32, 8630i32, 9493i32, 10442i32, 11487i32, 12635i32, 13899i32,
+    15289i32, 16818i32, 18500i32, 20350i32, 22385i32, 24623i32, 27086i32, 29794i32,
+    32767i32,
+]
+priv const CODEC_IMA_INDEX_TABLE: [i32; 16] = [
+    -1i32, -1i32, -1i32, -1i32, 2i32, 4i32, 6i32, 8i32,
+    -1i32, -1i32, -1i32, -1i32, 2i32, 4i32, 6i32, 8i32,
+]
+
+// Compact 16-entry nibble table for CRC-16/CCITT-FALSE (poly 0x1021).
+priv const CODEC_CRC16_NIBBLE: [u32; 16] = [
+    0x0000u32, 0x1021u32, 0x2042u32, 0x3063u32,
+    0x4084u32, 0x50A5u32, 0x60C6u32, 0x70E7u32,
+    0x8108u32, 0x9129u32, 0xA14Au32, 0xB16Bu32,
+    0xC18Cu32, 0xD1ADu32, 0xE1CEu32, 0xF1EFu32,
+]
+
+/// Parses a 4-byte MPEG audio frame header into
+/// `out_info[0..5] = [sample_rate, bitrate_kbps, frame_bytes, samples_per_frame, channels]`.
+/// Validates the 11-bit syncword, version, layer, bitrate index and sample
+/// rate index. Returns 1 on a valid header, 0 on an invalid/reserved header
+/// (outputs untouched), or -1i32 if either slice is too short.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_codec_parse_mp3_header(hdr_bytes: [u8], mut out_info: [u32]) -> i32 {
+    if hdr_bytes.len() < 4u64 || out_info.len() < 5u64 {
+        return -1i32
+    }
+
+    let w = std.bytes.load_u32_be(hdr_bytes, 0u64)
+    if (w >> 21u32) != 0x7FFu32 {
+        return 0i32
+    }
+
+    let version = (w >> 19u32) & 3u32
+    let layer = (w >> 17u32) & 3u32
+    let bitrate_index = (w >> 12u32) & 0xFu32
+    let sample_rate_index = (w >> 10u32) & 3u32
+    if version == 1u32 || layer == 0u32 || bitrate_index == 0u32 || bitrate_index == 15u32 || sample_rate_index == 3u32 {
+        return 0i32
+    }
+
+    let sr_base: u32 = match sample_rate_index {
+        0 => 44100u32,
+        1 => 48000u32,
+        _ => 32000u32,
+    }
+    let sample_rate: u32 = match version {
+        3 => sr_base,
+        2 => sr_base / 2u32,
+        _ => sr_base / 4u32,
+    }
+
+    let bitrate_kbps: u32 = if version == 3u32 {
+        match layer {
+            3 => CODEC_MP3_BITRATE_MPEG1_L1[bitrate_index.to_u64()],
+            2 => CODEC_MP3_BITRATE_MPEG1_L2[bitrate_index.to_u64()],
+            _ => CODEC_MP3_BITRATE_MPEG1_L3[bitrate_index.to_u64()],
+        }
+    } else {
+        match layer {
+            3 => CODEC_MP3_BITRATE_MPEG2_L1[bitrate_index.to_u64()],
+            _ => CODEC_MP3_BITRATE_MPEG2_L23[bitrate_index.to_u64()],
+        }
+    }
+
+    let samples_per_frame: u32 = match layer {
+        3 => 384u32,
+        2 => 1152u32,
+        _ => if version == 3u32 { 1152u32 } else { 576u32 },
+    }
+
+    let padding = (w >> 9u32) & 1u32
+    let bitrate_bps = bitrate_kbps * 1000u32
+    let frame_bytes: u32 = if layer == 3u32 {
+        ((12u32 * bitrate_bps) / sample_rate + padding) * 4u32
+    } else {
+        ((samples_per_frame / 8u32) * bitrate_bps) / sample_rate + padding
+    }
+
+    let mode = (w >> 6u32) & 3u32
+    let channels: u32 = if mode == 3u32 { 1u32 } else { 2u32 }
+
+    out_info[0] = sample_rate
+    out_info[1] = bitrate_kbps
+    out_info[2] = frame_bytes
+    out_info[3] = samples_per_frame
+    out_info[4] = channels
+    1i32
+}
+
+/// Standard IMA/DVI 4-bit ADPCM mono decoder. Each input byte holds two
+/// signed 4-bit nibbles: the low nibble decodes first, the high nibble
+/// second. `state[0]` is the predictor (clamped to [-32768, 32767]) and
+/// `state[1]` is the step index (clamped to [0, 88]); both are updated in
+/// place. Returns `sample_count` on success, or -1i32 on OOB slices.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_codec_ima_adpcm_decode_mono(
+    nibbles: [u8],
+    sample_count: u32,
+    mut state: [i32],
+    mut out_pcm: [i16],
+) -> i32 {
+    let n = sample_count.to_u64()
+    let need_bytes = (n + 1u64) / 2u64
+    if nibbles.len() < need_bytes || state.len() < 2u64 || out_pcm.len() < n {
+        return -1i32
+    }
+
+    let predictor = state[0]
+    if predictor > 32767i32 {
+        predictor = 32767i32
+    } else if predictor < -32768i32 {
+        predictor = -32768i32
+    }
+    let step_index = state[1]
+    if step_index < 0i32 {
+        step_index = 0i32
+    } else if step_index > 88i32 {
+        step_index = 88i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let byte = nibbles[i >> 1u64]
+        let nibble: i32 = if (i & 1u64) == 0u64 {
+            (byte & 0x0Fu8).to_i32()
+        } else {
+            ((byte >> 4u8) & 0x0Fu8).to_i32()
+        }
+        let step = CODEC_IMA_STEP_TABLE[step_index.to_u64()]
+        let diff = step >> 3i32
+        if (nibble & 1i32) != 0i32 {
+            diff = diff + (step >> 2i32)
+        }
+        if (nibble & 2i32) != 0i32 {
+            diff = diff + (step >> 1i32)
+        }
+        if (nibble & 4i32) != 0i32 {
+            diff = diff + step
+        }
+        if (nibble & 8i32) != 0i32 {
+            predictor = predictor - diff
+            if predictor < -32768i32 {
+                predictor = -32768i32
+            }
+        } else {
+            predictor = predictor + diff
+            if predictor > 32767i32 {
+                predictor = 32767i32
+            }
+        }
+        step_index = step_index + CODEC_IMA_INDEX_TABLE[nibble.to_u64()]
+        if step_index < 0i32 {
+            step_index = 0i32
+        } else if step_index > 88i32 {
+            step_index = 88i32
+        }
+        out_pcm[i] = predictor.to_i16()
+        i = i + 1u64
+    }
+
+    state[0] = predictor
+    state[1] = step_index
+    sample_count.to_i32()
+}
+
+/// Converts `sample_count` big-endian signed 16-bit PCM samples into
+/// normalized f32 (`sample * (1.0 / 32768.0)`). Processes four samples per
+/// portable `std.simd.f32x4` vector with a scalar tail. Returns
+/// `sample_count` on success, or -1i32 on OOB slices.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_codec_pcm16_be_to_f32_batch(
+    src_be: [u8],
+    sample_count: u32,
+    mut dst_f32: [f32],
+) -> i32 {
+    let n = sample_count.to_u64()
+    let src_bytes = n * 2u64
+    if src_be.len() < src_bytes || dst_f32.len() < n {
+        return -1i32
+    }
+
+    let scale = std.simd.f32x4.splat(1.0f32 / 32768.0f32)
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let off = i * 2u64
+        let s0 = std.bytes.load_u16_be(src_be, off).to_i16().to_f32()
+        let s1 = std.bytes.load_u16_be(src_be, off + 2u64).to_i16().to_f32()
+        let s2 = std.bytes.load_u16_be(src_be, off + 4u64).to_i16().to_f32()
+        let s3 = std.bytes.load_u16_be(src_be, off + 6u64).to_i16().to_f32()
+        let v = std.simd.f32x4.from_array([s0, s1, s2, s3])
+        let scaled = std.simd.f32x4.mul(v, scale)
+        std.simd.f32x4.store_slice(scaled, mut dst_f32, i)
+        i = i + 4u64
+    }
+    while i < n {
+        let s = std.bytes.load_u16_be(src_be, i * 2u64).to_i16().to_f32()
+        dst_f32[i] = s * (1.0f32 / 32768.0f32)
+        i = i + 1u64
+    }
+    sample_count.to_i32()
+}
+
+/// Standard CRC-16/CCITT-FALSE (poly 0x1021, MSB-first, init 0xFFFF for the
+/// standard check value) using a compact 16-entry nibble table. Returns the
+/// 16-bit CRC in 0..=65535 as i32, or -1i32 if `len > data.len()`.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_codec_crc16_ccitt(data: [u8], len: u32, init_crc: u32) -> i32 {
+    let n = len.to_u64()
+    if n > data.len() {
+        return -1i32
+    }
+
+    let crc = init_crc & 0xFFFFu32
+    let i: u64 = 0u64
+    while i < n {
+        let b = data[i].to_u32()
+        let hi_idx = ((crc >> 12u32) ^ ((b >> 4u32) & 0xFu32)) & 0xFu32
+        crc = ((crc << 4u32) & 0xFFFFu32) ^ CODEC_CRC16_NIBBLE[hi_idx.to_u64()]
+        let lo_idx = ((crc >> 12u32) ^ (b & 0xFu32)) & 0xFu32
+        crc = ((crc << 4u32) & 0xFFFFu32) ^ CODEC_CRC16_NIBBLE[lo_idx.to_u64()]
+        i = i + 1u64
+    }
+    crc.to_i32()
+}

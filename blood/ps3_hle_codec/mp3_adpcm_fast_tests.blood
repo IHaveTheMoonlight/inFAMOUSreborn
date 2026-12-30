@@ -1,0 +1,671 @@
+namespace ps3_hle_codec
+
+// ============================================================================
+// Unit, edge-case, bounds and zero-allocation tests for mp3_adpcm_fast.blood.
+//
+// Every test name contains "mp3_adpcm" so
+//   blood test ps3_hle_codec -k mp3_adpcm
+// runs the complete suite. All private helpers and constants are prefixed
+// with mp3_t_ to avoid colliding with other test files in this namespace.
+// ============================================================================
+
+priv const mp3_t_ima_step: [i32; 89] = [
+    7i32, 8i32, 9i32, 10i32, 11i32, 12i32, 13i32, 14i32,
+    16i32, 17i32, 19i32, 21i32, 23i32, 25i32, 28i32, 31i32,
+    34i32, 37i32, 41i32, 45i32, 50i32, 55i32, 60i32, 66i32,
+    73i32, 80i32, 88i32, 97i32, 107i32, 118i32, 130i32, 143i32,
+    157i32, 173i32, 190i32, 209i32, 230i32, 253i32, 279i32, 307i32,
+    337i32, 371i32, 408i32, 449i32, 494i32, 544i32, 598i32, 658i32,
+    724i32, 796i32, 876i32, 963i32, 1060i32, 1166i32, 1282i32, 1411i32,
+    1552i32, 1707i32, 1878i32, 2066i32, 2272i32, 2499i32, 2749i32, 3024i32,
+    3327i32, 3660i32, 4026i32, 4428i32, 4871i32, 5358i32, 5894i32, 6484i32,
+    7132i32, 7845i32, 8630i32, 9493i32, 10442i32, 11487i32, 12635i32, 13899i32,
+    15289i32, 16818i32, 18500i32, 20350i32, 22385i32, 24623i32, 27086i32, 29794i32,
+    32767i32,
+]
+
+priv const mp3_t_ima_index: [i32; 16] = [
+    -1i32, -1i32, -1i32, -1i32, 2i32, 4i32, 6i32, 8i32,
+    -1i32, -1i32, -1i32, -1i32, 2i32, 4i32, 6i32, 8i32,
+]
+
+@inline
+@overflow(wrap)
+priv fn mp3_t_approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn mp3_t_put_i16_be(mut buf: [u8], index: u64, value: i16) {
+    let u = value.to_u16()
+    buf[index * 2u64] = (u >> 8u16).to_u8()
+    buf[index * 2u64 + 1u64] = u.to_u8()
+}
+
+// Independent IMA/DVI reference decoder (low nibble first, high nibble second).
+@overflow(wrap)
+priv fn mp3_t_ref_ima_decode(
+    nibbles: [u8],
+    sample_count: u32,
+    mut state: [i32],
+    mut out_pcm: [i16],
+) {
+    let n = sample_count.to_u64()
+    let predictor = state[0]
+    if predictor > 32767i32 {
+        predictor = 32767i32
+    } else if predictor < -32768i32 {
+        predictor = -32768i32
+    }
+    let step_index = state[1]
+    if step_index < 0i32 {
+        step_index = 0i32
+    } else if step_index > 88i32 {
+        step_index = 88i32
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let byte = nibbles[i >> 1u64]
+        let nibble: i32 = if (i & 1u64) == 0u64 {
+            (byte & 0x0Fu8).to_i32()
+        } else {
+            ((byte >> 4u8) & 0x0Fu8).to_i32()
+        }
+        let step = mp3_t_ima_step[step_index.to_u64()]
+        let diff = step >> 3i32
+        if (nibble & 1i32) != 0i32 {
+            diff = diff + (step >> 2i32)
+        }
+        if (nibble & 2i32) != 0i32 {
+            diff = diff + (step >> 1i32)
+        }
+        if (nibble & 4i32) != 0i32 {
+            diff = diff + step
+        }
+        if (nibble & 8i32) != 0i32 {
+            predictor = predictor - diff
+            if predictor < -32768i32 {
+                predictor = -32768i32
+            }
+        } else {
+            predictor = predictor + diff
+            if predictor > 32767i32 {
+                predictor = 32767i32
+            }
+        }
+        step_index = step_index + mp3_t_ima_index[nibble.to_u64()]
+        if step_index < 0i32 {
+            step_index = 0i32
+        } else if step_index > 88i32 {
+            step_index = 88i32
+        }
+        out_pcm[i] = predictor.to_i16()
+        i = i + 1u64
+    }
+    state[0] = predictor
+    state[1] = step_index
+}
+
+// Greedy IMA/DVI encoder used to verify exact encode/decode round-trip.
+@overflow(wrap)
+priv fn mp3_t_ima_encode(
+    src_pcm: [i16],
+    sample_count: u32,
+    mut state: [i32],
+    mut out_nibbles: [u8],
+    mut out_recon: [i16],
+) {
+    let n = sample_count.to_u64()
+    let predictor = state[0]
+    if predictor > 32767i32 {
+        predictor = 32767i32
+    } else if predictor < -32768i32 {
+        predictor = -32768i32
+    }
+    let step_index = state[1]
+    if step_index < 0i32 {
+        step_index = 0i32
+    } else if step_index > 88i32 {
+        step_index = 88i32
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let target = src_pcm[i].to_i32()
+        let step = mp3_t_ima_step[step_index.to_u64()]
+        let delta = target - predictor
+        let code: i32 = 0i32
+        if delta < 0i32 {
+            code = 8i32
+            delta = -delta
+        }
+        let diff = step >> 3i32
+        if delta >= step {
+            code = code | 4i32
+            delta = delta - step
+            diff = diff + step
+        }
+        if delta >= (step >> 1i32) {
+            code = code | 2i32
+            delta = delta - (step >> 1i32)
+            diff = diff + (step >> 1i32)
+        }
+        if delta >= (step >> 2i32) {
+            code = code | 1i32
+            delta = delta - (step >> 2i32)
+            diff = diff + (step >> 2i32)
+        }
+        if (code & 8i32) != 0i32 {
+            predictor = predictor - diff
+            if predictor < -32768i32 {
+                predictor = -32768i32
+            }
+        } else {
+            predictor = predictor + diff
+            if predictor > 32767i32 {
+                predictor = 32767i32
+            }
+        }
+        step_index = step_index + mp3_t_ima_index[code.to_u64()]
+        if step_index < 0i32 {
+            step_index = 0i32
+        } else if step_index > 88i32 {
+            step_index = 88i32
+        }
+        out_recon[i] = predictor.to_i16()
+        let byte_idx = i >> 1u64
+        if (i & 1u64) == 0u64 {
+            out_nibbles[byte_idx] = (out_nibbles[byte_idx] & 0xF0u8) | code.to_u8()
+        } else {
+            out_nibbles[byte_idx] = (out_nibbles[byte_idx] & 0x0Fu8) | (code.to_u8() << 4u8)
+        }
+        i = i + 1u64
+    }
+    state[0] = predictor
+    state[1] = step_index
+}
+
+// Independent bitwise CRC-16/CCITT-FALSE reference.
+@overflow(wrap)
+priv fn mp3_t_ref_crc16(data: [u8], len: u32, init_crc: u32) -> i32 {
+    let crc = init_crc & 0xFFFFu32
+    let i: u64 = 0u64
+    let n = len.to_u64()
+    while i < n {
+        crc = crc ^ (data[i].to_u32() << 8u32)
+        let bit: u64 = 0u64
+        while bit < 8u64 {
+            if (crc & 0x8000u32) != 0u32 {
+                crc = ((crc << 1u32) ^ 0x1021u32) & 0xFFFFu32
+            } else {
+                crc = (crc << 1u32) & 0xFFFFu32
+            }
+            bit = bit + 1u64
+        }
+        i = i + 1u64
+    }
+    crc.to_i32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mp3_t_zero_alloc_all(
+    hdr: [u8],
+    mut info: [u32],
+    nibbles: [u8],
+    mut ima_state: [i32],
+    mut pcm_out: [i16],
+    src_be: [u8],
+    mut f32_out: [f32],
+    crc_data: [u8],
+) -> (i32, i32, i32, i32) {
+    let r1 = native_codec_parse_mp3_header(hdr, mut info)
+    let r2 = native_codec_ima_adpcm_decode_mono(nibbles, 8u32, mut ima_state, mut pcm_out)
+    let r3 = native_codec_pcm16_be_to_f32_batch(src_be, 8u32, mut f32_out)
+    let r4 = native_codec_crc16_ccitt(crc_data, 9u32, 0xFFFFu32)
+    (r1, r2, r3, r4)
+}
+
+// ============================================================================
+// 1. MP3 header parser: MPEG-1 Layer III 128 kbps 44.1 kHz stereo, padded and
+//    unpadded, plus MPEG-2/2.5 and Layer I/II tables
+// ============================================================================
+
+test "mp3_adpcm parse header MPEG-1 Layer III 128k 44.1k stereo padded and unpadded" {
+    let hdr: [u8; 4] = [0xFFu8, 0xFBu8, 0x90u8, 0x00u8]
+    let info: [u32; 6] = [0u32; 6]
+    assert native_codec_parse_mp3_header(hdr, mut info) == 1i32
+    assert info[0] == 44100u32
+    assert info[1] == 128u32
+    assert info[2] == 417u32
+    assert info[3] == 1152u32
+    assert info[4] == 2u32
+    assert info[5] == 0u32
+
+    let hdr_pad: [u8; 4] = [0xFFu8, 0xFBu8, 0x92u8, 0x00u8]
+    let info_pad: [u32; 5] = [0u32; 5]
+    assert native_codec_parse_mp3_header(hdr_pad, mut info_pad) == 1i32
+    assert info_pad[0] == 44100u32
+    assert info_pad[1] == 128u32
+    assert info_pad[2] == 418u32
+    assert info_pad[3] == 1152u32
+    assert info_pad[4] == 2u32
+}
+
+test "mp3_adpcm parse header MPEG-2 and MPEG-2.5 Layer III mono and stereo" {
+    // MPEG-2 Layer III, 64 kbps, 22.05 kHz, mono (mode == 3).
+    let hdr2: [u8; 4] = [0xFFu8, 0xF3u8, 0x80u8, 0xC0u8]
+    let info2: [u32; 5] = [0u32; 5]
+    assert native_codec_parse_mp3_header(hdr2, mut info2) == 1i32
+    assert info2[0] == 22050u32
+    assert info2[1] == 64u32
+    assert info2[2] == 208u32
+    assert info2[3] == 576u32
+    assert info2[4] == 1u32
+
+    // MPEG-2.5 Layer III, 64 kbps, 11.025 kHz, stereo.
+    let hdr25: [u8; 4] = [0xFFu8, 0xE3u8, 0x80u8, 0x00u8]
+    let info25: [u32; 5] = [0u32; 5]
+    assert native_codec_parse_mp3_header(hdr25, mut info25) == 1i32
+    assert info25[0] == 11025u32
+    assert info25[1] == 64u32
+    assert info25[2] == 417u32
+    assert info25[3] == 576u32
+    assert info25[4] == 2u32
+}
+
+test "mp3_adpcm parse header MPEG-1 Layer I and Layer II bitrate and frame math" {
+    // MPEG-1 Layer I, 288 kbps, 44.1 kHz, stereo.
+    let hdr1: [u8; 4] = [0xFFu8, 0xFFu8, 0x90u8, 0x00u8]
+    let info1: [u32; 5] = [0u32; 5]
+    assert native_codec_parse_mp3_header(hdr1, mut info1) == 1i32
+    assert info1[0] == 44100u32
+    assert info1[1] == 288u32
+    assert info1[2] == 312u32
+    assert info1[3] == 384u32
+    assert info1[4] == 2u32
+
+    // MPEG-1 Layer II, 160 kbps, 44.1 kHz, stereo.
+    let hdr2: [u8; 4] = [0xFFu8, 0xFDu8, 0x90u8, 0x00u8]
+    let info2: [u32; 5] = [0u32; 5]
+    assert native_codec_parse_mp3_header(hdr2, mut info2) == 1i32
+    assert info2[0] == 44100u32
+    assert info2[1] == 160u32
+    assert info2[2] == 522u32
+    assert info2[3] == 1152u32
+    assert info2[4] == 2u32
+}
+
+// ============================================================================
+// 2. MP3 header parser: invalid sync/reserved fields and OOB rejection
+// ============================================================================
+
+test "mp3_adpcm parse header rejects invalid sync reserved fields and OOB" {
+    let info: [u32; 5] = [0xDEADBEEFu32; 5]
+
+    let bad_sync: [u8; 4] = [0xFEu8, 0xFBu8, 0x90u8, 0x00u8]
+    assert native_codec_parse_mp3_header(bad_sync, mut info) == 0i32
+
+    let reserved_version: [u8; 4] = [0xFFu8, 0xEAu8, 0x90u8, 0x00u8]
+    assert native_codec_parse_mp3_header(reserved_version, mut info) == 0i32
+
+    let reserved_layer: [u8; 4] = [0xFFu8, 0xF9u8, 0x90u8, 0x00u8]
+    assert native_codec_parse_mp3_header(reserved_layer, mut info) == 0i32
+
+    let zero_bitrate: [u8; 4] = [0xFFu8, 0xFBu8, 0x00u8, 0x00u8]
+    assert native_codec_parse_mp3_header(zero_bitrate, mut info) == 0i32
+
+    let bad_bitrate: [u8; 4] = [0xFFu8, 0xFBu8, 0xF0u8, 0x00u8]
+    assert native_codec_parse_mp3_header(bad_bitrate, mut info) == 0i32
+
+    let bad_sr: [u8; 4] = [0xFFu8, 0xFBu8, 0x9Cu8, 0x00u8]
+    assert native_codec_parse_mp3_header(bad_sr, mut info) == 0i32
+
+    for i in 0u64..5u64 {
+        assert info[i] == 0xDEADBEEFu32
+    }
+
+    let hdr: [u8; 4] = [0xFFu8, 0xFBu8, 0x90u8, 0x00u8]
+    let short_hdr: [u8; 3] = [0xFFu8, 0xFBu8, 0x90u8]
+    let short_info: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_codec_parse_mp3_header(short_hdr, mut info) == -1i32
+    assert native_codec_parse_mp3_header(hdr, mut short_info) == -1i32
+    for i in 0u64..5u64 {
+        assert info[i] == 0xDEADBEEFu32
+    }
+    for i in 0u64..4u64 {
+        assert short_info[i] == 0xDEADBEEFu32
+    }
+}
+
+// ============================================================================
+// 3. IMA-ADPCM: low-nibble-first order, step table, clamping and reference
+// ============================================================================
+
+test "mp3_adpcm ima decode low-nibble-first step table and clamping" {
+    // Byte 0x21: low nibble 1 decodes first (+1), high nibble 2 second (+3).
+    let nibbles1: [u8; 1] = [0x21u8]
+    let state1: [i32; 2] = [0i32, 0i32]
+    let out1: [i16; 2] = [0i16; 2]
+    assert native_codec_ima_adpcm_decode_mono(nibbles1, 2u32, mut state1, mut out1) == 2i32
+    assert out1[0] == 1i16
+    assert out1[1] == 4i16
+    assert state1[0] == 4i32
+    assert state1[1] == 0i32
+
+    // Byte 0x8F: low nibble 15 (-11, step index 8), then high nibble 8
+    // at step 16 (-2, step index 7).
+    let nibbles2: [u8; 1] = [0x8Fu8]
+    let state2: [i32; 2] = [0i32, 0i32]
+    let out2: [i16; 2] = [0i16; 2]
+    assert native_codec_ima_adpcm_decode_mono(nibbles2, 2u32, mut state2, mut out2) == 2i32
+    assert out2[0] == -11i16
+    assert out2[1] == -13i16
+    assert state2[0] == -13i32
+    assert state2[1] == 7i32
+
+    // Initial predictor and step index are clamped before decoding.
+    let high_state: [i32; 2] = [50000i32, 100i32]
+    let high_out: [i16; 1] = [0i16; 1]
+    assert native_codec_ima_adpcm_decode_mono([0x07u8], 1u32, mut high_state, mut high_out) == 1i32
+    assert high_out[0] == 32767i16
+    assert high_state[0] == 32767i32
+    assert high_state[1] == 88i32
+
+    let low_state: [i32; 2] = [-50000i32, -5i32]
+    let low_out: [i16; 1] = [0i16; 1]
+    assert native_codec_ima_adpcm_decode_mono([0x0Fu8], 1u32, mut low_state, mut low_out) == 1i32
+    assert low_out[0] == -32768i16
+    assert low_state[0] == -32768i32
+    assert low_state[1] == 8i32
+
+    // Step index clamps at zero on nibble 0 from index 0.
+    let zero_state: [i32; 2] = [0i32, 0i32]
+    let zero_out: [i16; 1] = [0i16; 1]
+    assert native_codec_ima_adpcm_decode_mono([0x00u8], 1u32, mut zero_state, mut zero_out) == 1i32
+    assert zero_out[0] == 0i16
+    assert zero_state[0] == 0i32
+    assert zero_state[1] == 0i32
+
+    // Positive predictor clamps to +32767 when adding a large step.
+    let pos_state: [i32; 2] = [32760i32, 88i32]
+    let pos_out: [i16; 1] = [0i16; 1]
+    assert native_codec_ima_adpcm_decode_mono([0x07u8], 1u32, mut pos_state, mut pos_out) == 1i32
+    assert pos_out[0] == 32767i16
+    assert pos_state[0] == 32767i32
+    assert pos_state[1] == 88i32
+}
+
+test "mp3_adpcm ima decode matches independent reference across nibbles" {
+    let nibbles: [u8; 16] = [
+        0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9Au8, 0xBCu8, 0xDEu8, 0xF0u8,
+        0x0Fu8, 0x1Eu8, 0x2Du8, 0x3Cu8, 0x4Bu8, 0x5Au8, 0x69u8, 0x78u8,
+    ]
+    let state: [i32; 2] = [0i32, 0i32]
+    let ref_state: [i32; 2] = [0i32, 0i32]
+    let out: [i16; 32] = [0i16; 32]
+    let ref_out: [i16; 32] = [0i16; 32]
+
+    assert native_codec_ima_adpcm_decode_mono(nibbles, 32u32, mut state, mut out) == 32i32
+    mp3_t_ref_ima_decode(nibbles, 32u32, mut ref_state, mut ref_out)
+    for i in 0u64..32u64 {
+        assert out[i] == ref_out[i]
+    }
+    assert state[0] == ref_state[0]
+    assert state[1] == ref_state[1]
+
+    // Odd sample count ignores the unused high nibble of the final byte.
+    let odd_state: [i32; 2] = [0i32, 0i32]
+    let odd_ref_state: [i32; 2] = [0i32, 0i32]
+    let odd_out: [i16; 5] = [0i16; 5]
+    let odd_ref_out: [i16; 5] = [0i16; 5]
+    assert native_codec_ima_adpcm_decode_mono(nibbles, 5u32, mut odd_state, mut odd_out) == 5i32
+    mp3_t_ref_ima_decode(nibbles, 5u32, mut odd_ref_state, mut odd_ref_out)
+    for i in 0u64..5u64 {
+        assert odd_out[i] == odd_ref_out[i]
+    }
+    assert odd_state[0] == odd_ref_state[0]
+    assert odd_state[1] == odd_ref_state[1]
+
+    // Zero samples succeeds and leaves valid state unchanged.
+    let zero_state: [i32; 2] = [123i32, 45i32]
+    let zero_out: [i16; 1] = [9i16; 1]
+    assert native_codec_ima_adpcm_decode_mono(nibbles, 0u32, mut zero_state, mut zero_out) == 0i32
+    assert zero_state[0] == 123i32
+    assert zero_state[1] == 45i32
+    assert zero_out[0] == 9i16
+}
+
+// ============================================================================
+// 4. IMA-ADPCM: greedy encode -> decode round-trip
+// ============================================================================
+
+test "mp3_adpcm ima encode/decode round-trip matches encoder reconstruction" {
+    let src: [i16; 48] = [0i16; 48]
+    for i in 0u64..48u64 {
+        let k = i.to_i32()
+        src[i] = (k * 911i32 - 20000i32 + ((k * k) % 4096i32)).to_i16()
+    }
+    src[0] = -32768i16
+    src[1] = 32767i16
+    src[2] = 0i16
+    src[3] = -1i16
+    src[4] = 1i16
+    src[5] = 16384i16
+    src[6] = -16384i16
+
+    let enc_state: [i32; 2] = [0i32, 0i32]
+    let dec_state: [i32; 2] = [0i32, 0i32]
+    let nibbles: [u8; 24] = [0u8; 24]
+    let recon: [i16; 48] = [0i16; 48]
+    let decoded: [i16; 48] = [0i16; 48]
+
+    mp3_t_ima_encode(src, 48u32, mut enc_state, mut nibbles, mut recon)
+    assert native_codec_ima_adpcm_decode_mono(nibbles, 48u32, mut dec_state, mut decoded) == 48i32
+    for i in 0u64..48u64 {
+        assert decoded[i] == recon[i]
+    }
+    assert dec_state[0] == enc_state[0]
+    assert dec_state[1] == enc_state[1]
+
+    // Odd-length round-trip exercises the unused high nibble path.
+    let enc_state_odd: [i32; 2] = [0i32, 0i32]
+    let dec_state_odd: [i32; 2] = [0i32, 0i32]
+    let nibbles_odd: [u8; 5] = [0u8; 5]
+    let recon_odd: [i16; 9] = [0i16; 9]
+    let decoded_odd: [i16; 9] = [0i16; 9]
+    mp3_t_ima_encode(src, 9u32, mut enc_state_odd, mut nibbles_odd, mut recon_odd)
+    assert native_codec_ima_adpcm_decode_mono(nibbles_odd, 9u32, mut dec_state_odd, mut decoded_odd) == 9i32
+    for i in 0u64..9u64 {
+        assert decoded_odd[i] == recon_odd[i]
+    }
+    assert dec_state_odd[0] == enc_state_odd[0]
+    assert dec_state_odd[1] == enc_state_odd[1]
+}
+
+// ============================================================================
+// 5. IMA-ADPCM: OOB rejection without output/state mutation
+// ============================================================================
+
+test "mp3_adpcm ima decode rejects OOB slices without writes" {
+    let nibbles: [u8; 2] = [0x12u8, 0x34u8]
+    let nibbles_short: [u8; 1] = [0x12u8]
+    let state: [i32; 2] = [50000i32, 100i32]
+    let short_state: [i32; 1] = [5i32]
+    let out: [i16; 4] = [77i16; 4]
+    let short_out: [i16; 2] = [77i16; 2]
+
+    // Needs 2 bytes for 3 samples.
+    assert native_codec_ima_adpcm_decode_mono(nibbles_short, 3u32, mut state, mut out) == -1i32
+    assert state[0] == 50000i32
+    assert state[1] == 100i32
+    for i in 0u64..4u64 {
+        assert out[i] == 77i16
+    }
+
+    // State slice too short.
+    assert native_codec_ima_adpcm_decode_mono(nibbles, 4u32, mut short_state, mut out) == -1i32
+    assert short_state[0] == 5i32
+    for i in 0u64..4u64 {
+        assert out[i] == 77i16
+    }
+
+    // Output slice too short.
+    assert native_codec_ima_adpcm_decode_mono(nibbles, 4u32, mut state, mut short_out) == -1i32
+    assert state[0] == 50000i32
+    assert state[1] == 100i32
+    for i in 0u64..2u64 {
+        assert short_out[i] == 77i16
+    }
+
+    // Huge sample count fails bounds check and preserves state/outputs.
+    assert native_codec_ima_adpcm_decode_mono(nibbles, 0xFFFFFFFFu32, mut state, mut out) == -1i32
+    assert state[0] == 50000i32
+    assert state[1] == 100i32
+    for i in 0u64..4u64 {
+        assert out[i] == 77i16
+    }
+}
+
+// ============================================================================
+// 6. BE PCM16 -> f32 SIMD conversion across vector and tail lengths
+// ============================================================================
+
+test "mp3_adpcm pcm16_be_to_f32 simd tail and extreme values" {
+    let samples: [i16; 16] = [
+        -32768i16, 0i16, 32767i16, 1i16,
+        -1i16, 16384i16, -16384i16, 32767i16,
+        -32768i16, 12345i16, -23456i16, 255i16,
+        -256i16, 1000i16, -1000i16, 2i16,
+    ]
+    let src: [u8; 32] = [0u8; 32]
+    for i in 0u64..16u64 {
+        mp3_t_put_i16_be(mut src, i, samples[i])
+    }
+
+    let counts: [u32; 10] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 8u32, 15u32, 16u32]
+    for ci in 0u64..10u64 {
+        let count = counts[ci]
+        let n = count.to_u64()
+        let dst: [f32; 16] = [123.0f32; 16]
+        let rc = native_codec_pcm16_be_to_f32_batch(src, count, mut dst)
+        assert rc == count.to_i32()
+        for i in 0u64..n {
+            let expected = samples[i].to_f32() * (1.0f32 / 32768.0f32)
+            assert dst[i] == expected
+        }
+        for i in n..16u64 {
+            assert dst[i] == 123.0f32
+        }
+    }
+
+    let dst_ext: [f32; 3] = [0.0f32; 3]
+    assert native_codec_pcm16_be_to_f32_batch(src, 3u32, mut dst_ext) == 3i32
+    assert dst_ext[0] == -1.0f32
+    assert dst_ext[1] == 0.0f32
+    assert dst_ext[2] == 0.9999695f32
+    assert mp3_t_approx_eq(dst_ext[2], 32767.0f32 / 32768.0f32, 0.0000001f32)
+}
+
+test "mp3_adpcm pcm16_be_to_f32 rejects OOB slices without writes" {
+    let src4: [u8; 4] = [0x00u8, 0x01u8, 0x80u8, 0x00u8]
+    let src3: [u8; 3] = [0x00u8, 0x01u8, 0x80u8]
+    let dst4: [f32; 4] = [42.0f32; 4]
+    let dst1: [f32; 1] = [42.0f32]
+
+    assert native_codec_pcm16_be_to_f32_batch(src3, 2u32, mut dst4) == -1i32
+    assert native_codec_pcm16_be_to_f32_batch(src4, 3u32, mut dst4) == -1i32
+    assert native_codec_pcm16_be_to_f32_batch(src4, 2u32, mut dst1) == -1i32
+    assert native_codec_pcm16_be_to_f32_batch(src4, 0xFFFFFFFFu32, mut dst4) == -1i32
+    for i in 0u64..4u64 {
+        assert dst4[i] == 42.0f32
+    }
+    assert dst1[0] == 42.0f32
+}
+
+// ============================================================================
+// 7. CRC-16/CCITT-FALSE check vector, incremental update and reference
+// ============================================================================
+
+test "mp3_adpcm crc16_ccitt check vector incremental and reference" {
+    let msg: [u8; 9] = [
+        0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8,
+        0x36u8, 0x37u8, 0x38u8, 0x39u8,
+    ]
+    assert native_codec_crc16_ccitt(msg, 9u32, 0xFFFFu32) == 0x29B1i32
+    assert native_codec_crc16_ccitt(msg, 9u32, 0x0000u32) == 0x31C3i32
+    assert native_codec_crc16_ccitt(msg, 0u32, 0xFFFFu32) == 0xFFFFi32
+    assert native_codec_crc16_ccitt(msg, 0u32, 0x12345u32) == 0x2345i32
+
+    let crc_prefix = native_codec_crc16_ccitt(msg, 4u32, 0xFFFFu32)
+    assert crc_prefix == mp3_t_ref_crc16(msg, 4u32, 0xFFFFu32)
+    let crc_suffix = native_codec_crc16_ccitt(msg[4u64..9u64], 5u32, crc_prefix.to_u32())
+    assert crc_suffix == 0x29B1i32
+
+    let data: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 {
+        data[i] = ((i * 37u64 + 11u64) & 0xFFu64).to_u8()
+    }
+    let li: u64 = 0u64
+    while li <= 64u64 {
+        let l = li.to_u32()
+        assert native_codec_crc16_ccitt(data, l, 0xFFFFu32) == mp3_t_ref_crc16(data, l, 0xFFFFu32)
+        assert native_codec_crc16_ccitt(data, l, 0x1234u32) == mp3_t_ref_crc16(data, l, 0x1234u32)
+        li = li + 1u64
+    }
+}
+
+test "mp3_adpcm crc16_ccitt rejects out-of-range length" {
+    let msg: [u8; 9] = [
+        0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8,
+        0x36u8, 0x37u8, 0x38u8, 0x39u8,
+    ]
+    let empty: [u8; 0] = []
+    assert native_codec_crc16_ccitt(msg, 10u32, 0xFFFFu32) == -1i32
+    assert native_codec_crc16_ccitt(msg, 0xFFFFFFFFu32, 0xFFFFu32) == -1i32
+    assert native_codec_crc16_ccitt(empty, 1u32, 0xFFFFu32) == -1i32
+}
+
+// ============================================================================
+// 8. Zero heap allocation budget across all four kernels
+// ============================================================================
+
+test "mp3_adpcm kernels run with zero heap allocations" {
+    let hdr: [u8; 4] = [0xFFu8, 0xFBu8, 0x90u8, 0x00u8]
+    let info: [u32; 5] = [0u32; 5]
+    let nibbles: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+    let ima_state: [i32; 2] = [0i32, 0i32]
+    let pcm_out: [i16; 8] = [0i16; 8]
+    let src_be: [u8; 16] = [
+        0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x7Fu8, 0xFFu8, 0x00u8, 0x01u8,
+        0xFFu8, 0xFFu8, 0x40u8, 0x00u8, 0xC0u8, 0x00u8, 0x12u8, 0x34u8,
+    ]
+    let f32_out: [f32; 8] = [0.0f32; 8]
+    let crc_msg: [u8; 9] = [
+        0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8,
+        0x36u8, 0x37u8, 0x38u8, 0x39u8,
+    ]
+
+    let (r1, r2, r3, r4) = mp3_t_zero_alloc_all(
+        hdr, mut info,
+        nibbles, mut ima_state, mut pcm_out,
+        src_be, mut f32_out,
+        crc_msg,
+    )
+    assert r1 == 1i32
+    assert r2 == 8i32
+    assert r3 == 8i32
+    assert r4 == 0x29B1i32
+    assert info[0] == 44100u32
+    assert info[1] == 128u32
+    assert info[2] == 417u32
+    assert info[3] == 1152u32
+    assert info[4] == 2u32
+    assert f32_out[0] == -1.0f32
+    assert f32_out[1] == 0.0f32
+    assert f32_out[2] == 0.9999695f32
+    assert f32_out[3] == 1.0f32 / 32768.0f32
+    assert f32_out[4] == -1.0f32 / 32768.0f32
+    assert f32_out[5] == 0.5f32
+    assert f32_out[6] == -0.5f32
+    assert f32_out[7] == 4660.0f32 / 32768.0f32
+}

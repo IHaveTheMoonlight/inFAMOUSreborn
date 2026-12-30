@@ -28,6 +28,7 @@ extern int32_t blood_audio_mix_port_be_f32(const uint8_t *src_be_ptr, size_t src
 extern uint32_t blood_bridge_module_count(void);
 extern uint32_t blood_bridge_version(void);
 extern uint32_t blood_compute_ps3_nid(const uint8_t *name_ptr, size_t name_len);
+extern uint64_t blood_fast_kernel_addr(uint32_t slot);
 extern int32_t blood_jpg_decode_info(const uint8_t *data_ptr, size_t data_len, uint32_t *out_whc_ptr, size_t out_whc_len);
 extern int32_t blood_jpg_decode_rgba(const uint8_t *data_ptr, size_t data_len, uint32_t desired_channels, uint8_t *out_pixels_ptr, size_t out_pixels_len, uint32_t *out_wh_ptr, size_t out_wh_len);
 extern int32_t blood_lv2_event_flag_match(uint64_t pattern, uint64_t bitpat, uint32_t mode);
@@ -87,6 +88,8 @@ extern int32_t blood_spu_aabb_unpack_be(const uint8_t *src8_ptr, size_t src8_len
 extern int32_t blood_spu_channel_is_mfc(uint32_t ch);
 extern int32_t blood_spu_e3D90_4210_sort(const uint8_t *inn_ptr, size_t inn_len, uint8_t *out_ptr, size_t out_len, uint8_t *hdr240_ptr, size_t hdr240_len, uint32_t count);
 extern int32_t blood_spu_eC2C0_F620(uint8_t *ls_ptr, size_t ls_len, uint32_t addr, uint32_t size_bytes, const uint8_t *pat16_ptr, size_t pat16_len, uint32_t *out_state_ptr, size_t out_state_len);
+extern int32_t blood_spu_edf40_102e0_fused(uint8_t *ls_ptr, size_t ls_len, const uint8_t *vm_ptr, size_t vm_len, uint32_t *regs_ptr, size_t regs_len);
+extern int32_t blood_spu_edf40_10318_fused(uint8_t *ls_ptr, size_t ls_len, const uint8_t *vm_ptr, size_t vm_len, uint32_t *regs_ptr, size_t regs_len);
 extern uint32_t blood_spu_mfc_classify(uint32_t cmd);
 extern int32_t blood_spu_shufb(const uint8_t *a16_ptr, size_t a16_len, const uint8_t *b16_ptr, size_t b16_len, const uint8_t *pat16_ptr, size_t pat16_len, uint8_t *out16_ptr, size_t out16_len);
 extern int32_t blood_spurs_event_flag_match(uint16_t current, uint16_t pattern, uint32_t mode);

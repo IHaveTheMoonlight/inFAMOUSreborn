@@ -72,6 +72,10 @@ void car_v233_vis(ppu_context* ctx);
 #if defined(PNH_USE_BLOOD_HYBRID) && !defined(PS3RECOMP_BLOOD_HYBRID_H)
 #  include "ps3emu/blood_hybrid.h"
 #endif
+#if !defined(PNH_NO_CALLBACKS) && !defined(PS3RECOMP_BLOOD_HYBRID_H)
+#  include "ps3emu/blood_hybrid.h"
+#  include <stdlib.h>
+#endif
 
 #if defined(__SSE4_1__) && !defined(PNH_FORCE_SCALAR)
 #  define PNH_USE_SSE41 1
@@ -11613,6 +11617,41 @@ static inline int ppu_native_00222D30(ppu_context* ctx) {
 static inline int ppu_native_00221F90(ppu_context* ctx) {
     if (PNH_UNLIKELY(!pnh_gate_ok())) return 0;
     return pnh_00221F90_body(ctx);
+}
+
+/* ===========================================================================
+ * 9. func_00449FC0 -- Renderer draw-list introsort (5-arg live ABI)
+ *    Inputs: r3 = list_ea, r4 = count, r5 = depth_in, r6 = size_in,
+ *            r7 = comparator OPD pointer (code at OPD+0 must be 0x000B0608).
+ *    Calls the Pure-Blood bridge zero-firewall draw-list sort when available;
+ *    returns 0 to fall back to the lifted body for any other comparator/error.
+ * =========================================================================*/
+static inline int ppu_native_00449FC0(ppu_context* ctx) {
+#if defined(BLOOD_PPU_SORT) && BLOOD_PPU_SORT == 0
+    (void)ctx;
+    return 0;
+#else
+    static int s_blood_ppu_sort = -1;
+    if (PNH_UNLIKELY(s_blood_ppu_sort < 0)) {
+        const char* e = getenv("BLOOD_PPU_SORT");
+        s_blood_ppu_sort = (e && e[0] == '0') ? 0 : 1;
+    }
+    if (!s_blood_ppu_sort) return 0;
+    if (PNH_UNLIKELY(!pnh_gate_ok())) return 0;
+    uint8_t* const vmb = vm_base;
+    if (PNH_UNLIKELY(!vmb)) return 0;
+    const uint32_t cmp_opd = (uint32_t)ctx->gpr[7];
+    if (PNH_UNLIKELY(cmp_opd == 0u)) return 0;
+    if (pnh_ld32(vmb, cmp_opd) != 0x000B0608u) return 0;
+    const uint32_t list_ea = (uint32_t)ctx->gpr[3];
+    const uint32_t count = (uint32_t)ctx->gpr[4];
+    const uint32_t depth_in = (uint32_t)ctx->gpr[5];
+    const uint32_t size_in = (uint32_t)ctx->gpr[6];
+    if (PNH_UNLIKELY(blood_hybrid_ppu_drawlist_sort(
+            vmb, 0x100000000ULL, list_ea, count, depth_in, size_in) == 0))
+        return 0;
+    return 1;
+#endif
 }
 #endif /* !PNH_NO_CALLBACKS */
 

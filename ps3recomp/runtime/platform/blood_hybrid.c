@@ -127,6 +127,7 @@ typedef uint32_t (*fn_blood_ppu_scene_drain_t)(uint8_t*, size_t, uint32_t, uint3
 typedef uint32_t (*fn_blood_ppu_scene_walk_t)(uint8_t*, size_t, uint32_t, uint32_t, uint32_t, uint32_t*, size_t, uint32_t);
 typedef uint32_t (*fn_blood_ppu_scene_dist_t)(const uint8_t*, size_t, float, float, float, float, const uint32_t*, size_t, uint32_t, uint32_t, uint8_t*, size_t);
 typedef int32_t  (*fn_blood_spu_edf40_loop_t)(uint8_t*, size_t, const uint8_t*, size_t, uint32_t*, size_t);
+typedef uint64_t (*fn_blood_fast_kernel_addr_t)(uint32_t);
 
 static bh_lib_t               s_dll = NULL;
 static fn_blood_ver_t         s_fn_ver = NULL;
@@ -208,9 +209,16 @@ static fn_blood_ppu_scene_drain_t     s_fn_ppu_scene_drain = NULL;
 static fn_blood_ppu_scene_walk_t      s_fn_ppu_scene_walk = NULL;
 static fn_blood_ppu_scene_dist_t      s_fn_ppu_scene_dist = NULL;
 static fn_blood_spu_edf40_loop_t      s_fn_spu_edf40_loop = NULL;
+static fn_blood_spu_edf40_loop_t      s_fn_spu_edf40_10318_fused = NULL;
+static fn_blood_spu_edf40_loop_t      s_fn_spu_edf40_102e0_fused = NULL;
+static fn_blood_spu_edf40_loop_t      s_fn_spu_edf40_loop_fast = NULL;
+static fn_blood_spu_edf40_loop_t      s_fn_spu_edf40_10318_fast = NULL;
+static fn_blood_spu_edf40_loop_t      s_fn_spu_edf40_102e0_fast = NULL;
+static fn_blood_ppu_drawlist_sort_t   s_fn_ppu_drawlist_sort_fast = NULL;
 
 static int s_inited = 0;
 static int s_loaded = 0;
+static int s_diag_on = 0;
 static int s_mod_on[BLOOD_MOD_COUNT];
 static int s_mod_active[BLOOD_MOD_COUNT];
 static u32 s_total_blood_ui_mods = 0;
@@ -467,6 +475,9 @@ void blood_hybrid_init(void) {
     bh_init_lock();
     if (bh_atomic_load_int_acq(&s_inited)) { bh_init_unlock(); return; }
 
+    const char* diag_env = getenv("BLOOD_DIAG");
+    s_diag_on = (diag_env && diag_env[0] == '1') ? 1 : 0;
+
     /* Defaults matching blood_modules.blood (all Ready native Blood modules ON) */
     for (int i = 0; i < BLOOD_MOD_COUNT; i++) s_mod_on[i] = 0;
     s_mod_on[BLOOD_MOD_NID_DB]        = 1;
@@ -587,7 +598,38 @@ void blood_hybrid_init(void) {
         BH_PUB(s_fn_ppu_scene_walk,     "blood_ppu_scene_intrusive_unlink_walk",    BLOOD_MOD_PPU_SPU_CPU);
         BH_PUB(s_fn_ppu_scene_dist,     "blood_ppu_scene_sphere_dist_batch",        BLOOD_MOD_PPU_SPU_CPU);
         BH_PUB(s_fn_spu_edf40_loop,     "blood_spu_edf40_stream_loop",              BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_spu_edf40_10318_fused, "blood_spu_edf40_10318_fused",           BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_spu_edf40_102e0_fused, "blood_spu_edf40_102e0_fused",           BLOOD_MOD_PPU_SPU_CPU);
         #undef BH_PUB
+
+        /* Resolve the zero-firewall signal-safe @c_fn entries once; fall back
+         * cleanly to the @export trap-firewall symbols if unavailable. */
+        if (s_loaded && s_mod_on[BLOOD_MOD_PPU_SPU_CPU]) {
+            fn_blood_fast_kernel_addr_t fast_addr =
+                (fn_blood_fast_kernel_addr_t)bh_sym(s_dll, "blood_fast_kernel_addr");
+            void* fast_loop = NULL;
+            void* fast_10318 = NULL;
+            void* fast_102e0 = NULL;
+            void* fast_drawlist = NULL;
+            if (fast_addr) {
+                uint64_t a0 = fast_addr(0u);
+                uint64_t a1 = fast_addr(1u);
+                uint64_t a2 = fast_addr(2u);
+                uint64_t a3 = fast_addr(3u);
+                if (a0 != 0u) fast_loop = (void*)(uintptr_t)a0;
+                if (a1 != 0u) fast_10318 = (void*)(uintptr_t)a1;
+                if (a2 != 0u) fast_102e0 = (void*)(uintptr_t)a2;
+                if (a3 != 0u) fast_drawlist = (void*)(uintptr_t)a3;
+            }
+            bh_atomic_store_ptr_rel(&s_fn_spu_edf40_loop_fast,
+                fast_loop ? fast_loop : (void*)s_fn_spu_edf40_loop);
+            bh_atomic_store_ptr_rel(&s_fn_spu_edf40_10318_fast,
+                fast_10318 ? fast_10318 : (void*)s_fn_spu_edf40_10318_fused);
+            bh_atomic_store_ptr_rel(&s_fn_spu_edf40_102e0_fast,
+                fast_102e0 ? fast_102e0 : (void*)s_fn_spu_edf40_102e0_fused);
+            bh_atomic_store_ptr_rel(&s_fn_ppu_drawlist_sort_fast,
+                fast_drawlist ? fast_drawlist : (void*)s_fn_ppu_drawlist_sort);
+        }
     }
 
     /* Count host-side Blood modules (launcher, desktop, settings, doctor) + active runtime modules */
@@ -1470,10 +1512,10 @@ int blood_hybrid_spu_5334_qaabb_cull(const float planes16[16], const float mat16
 
 int blood_hybrid_ppu_drawlist_sort(u8* vm, size_t vm_len, u32 list_ea, u32 count, u32 depth_in, u32 size_in) {
     if (!vm || vm_len == 0u) return 0;
-    BH_GET_FN(s_fn_ppu_drawlist_sort, fn_blood_ppu_drawlist_sort_t);
+    BH_GET_FN(s_fn_ppu_drawlist_sort_fast, fn_blood_ppu_drawlist_sort_t);
     BhStatSlot* st = bh_ensure_thread_slot();
     if (fn(vm, vm_len, list_ea, count, depth_in, size_in) != 0) return 0;
-    bh_stat_inc(st, BH_CAT_CPU);
+    if (__builtin_expect(s_diag_on, 0)) bh_stat_inc(st, BH_CAT_CPU);
     return 1;
 }
 
@@ -1596,10 +1638,28 @@ int blood_hybrid_ppu_scene_sphere_dist_batch(const u8* vm, size_t vm_len, float 
 
 int blood_hybrid_spu_edf40_stream_loop(u8* ls, size_t ls_len, const u8* vm, size_t vm_len, u32* regs, size_t regs_len, int* out_exit) {
     if (!ls || !vm || !regs || regs_len < 24u || !out_exit) return 0;
-    BH_GET_FN(s_fn_spu_edf40_loop, fn_blood_spu_edf40_loop_t);
+    BH_GET_FN(s_fn_spu_edf40_loop_fast, fn_blood_spu_edf40_loop_t);
     BhStatSlot* st = bh_ensure_thread_slot();
     *out_exit = (int)fn(ls, ls_len, vm, vm_len, regs, regs_len);
-    bh_stat_inc(st, BH_CAT_CPU);
+    if (__builtin_expect(s_diag_on, 0)) bh_stat_inc(st, BH_CAT_CPU);
+    return 1;
+}
+
+int blood_hybrid_spu_edf40_10318_fused(u8* ls, size_t ls_len, const u8* vm, size_t vm_len, u32* regs, size_t regs_len, int* out_exit) {
+    if (!ls || !vm || !regs || regs_len < 24u || !out_exit) return 0;
+    BH_GET_FN(s_fn_spu_edf40_10318_fast, fn_blood_spu_edf40_loop_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_exit = (int)fn(ls, ls_len, vm, vm_len, regs, regs_len);
+    if (__builtin_expect(s_diag_on, 0)) bh_stat_inc(st, BH_CAT_CPU);
+    return 1;
+}
+
+int blood_hybrid_spu_edf40_102e0_fused(u8* ls, size_t ls_len, const u8* vm, size_t vm_len, u32* regs, size_t regs_len, int* out_exit) {
+    if (!ls || !vm || !regs || regs_len < 24u || !out_exit) return 0;
+    BH_GET_FN(s_fn_spu_edf40_102e0_fast, fn_blood_spu_edf40_loop_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_exit = (int)fn(ls, ls_len, vm, vm_len, regs, regs_len);
+    if (__builtin_expect(s_diag_on, 0)) bh_stat_inc(st, BH_CAT_CPU);
     return 1;
 }
 

@@ -77,6 +77,7 @@
 #include <limits.h>
 #include <stdint.h>
 #include <string.h>
+#include "../../include/ps3emu/blood_hybrid.h"
 
 #if defined(__SSE4_1__) && defined(__FMA__)
 #include <immintrin.h>
@@ -2619,6 +2620,133 @@ static inline int spu_nk_eDF40_63D8(spu_context* ctx) {
     return 2;
 }
 
+/* ============================================================================
+ * Blood fused eDF40 command-stream loop bridge (zero-firewall @c_fn entries)
+ *
+ * Packs the 24-word regs[] matching EDF40_REG_* in
+ * blood/infamous_recompiled/spu_edf40_loop.blood, calls the verified
+ * Blood bridge entry, and unpacks the live GPR outputs on the lifted exits.
+ * Return contract:
+ *   0 = fallback to the lifted function
+ *   1 = jump to 0xF968, 2 = jump to 0x101E8, 3 = jump to 0xFE38
+ *   4 = (10318/102E0 only) EXIT_FALLBACK -> continue at 0xFC50
+ * ============================================================================ */
+static inline void ed_blood_pack_regs(const spu_context* ctx, uint32_t regs[24]) {
+    regs[0]  = ctx->gpr[1]._u32[0];
+    regs[1]  = ctx->gpr[2]._u32[0];
+    regs[2]  = ctx->gpr[3]._u32[0];
+    regs[3]  = ctx->gpr[5]._u32[0];
+    regs[4]  = ctx->gpr[72]._u32[0];
+    regs[5]  = ctx->gpr[80]._u32[0];
+    regs[6]  = ctx->gpr[81]._u32[0];
+    regs[7]  = ctx->gpr[82]._u32[0];
+    regs[8]  = ctx->gpr[83]._u32[0];
+    regs[9]  = ctx->gpr[84]._u32[0];
+    regs[10] = ctx->gpr[85]._u32[0];
+    regs[11] = ctx->gpr[86]._u32[0];
+    regs[12] = ctx->gpr[87]._u32[0];
+    regs[13] = ctx->gpr[88]._u32[0];
+    regs[14] = ctx->gpr[89]._u32[0];
+    regs[15] = ctx->gpr[90]._u32[0];
+    regs[16] = ctx->gpr[91]._u32[0];
+    regs[17] = ctx->gpr[92]._u32[0];
+    regs[18] = ctx->gpr[93]._u32[0];
+    regs[19] = ctx->gpr[94]._u32[0];
+    regs[20] = ctx->gpr[95]._u32[0];
+    regs[21] = ctx->gpr[96]._u32[0];
+    regs[22] = ctx->gpr[104]._u32[0];
+    regs[23] = ctx->gpr[106]._u32[0];
+}
+
+static inline void ed_blood_unpack_regs(spu_context* ctx, const uint32_t regs[24]) {
+    ctx->gpr[2]   = ed_pref_u32(regs[1]);
+    ctx->gpr[3]   = ed_pref_u32(regs[2]);
+    ctx->gpr[5]   = ed_pref_u32(regs[3]);
+    ctx->gpr[72]  = ed_pref_u32(regs[4]);
+    ctx->gpr[80]  = ed_pref_u32(regs[5]);
+    ctx->gpr[81]  = ed_pref_u32(regs[6]);
+    ctx->gpr[82]  = ed_pref_u32(regs[7]);
+    ctx->gpr[83]  = ed_pref_u32(regs[8]);
+    ctx->gpr[85]  = ed_pref_u32(regs[10]);
+    ctx->gpr[86]  = ed_pref_u32(regs[11]);
+    ctx->gpr[88]  = ed_pref_u32(regs[13]);
+    ctx->gpr[89]  = ed_pref_u32(regs[14]);
+    ctx->gpr[90]  = ed_pref_u32(regs[15]);
+    ctx->gpr[91]  = ed_pref_u32(regs[16]);
+    ctx->gpr[92]  = ed_pref_u32(regs[17]);
+    ctx->gpr[93]  = ed_pref_u32(regs[18]);
+    ctx->gpr[94]  = ed_pref_u32(regs[19]);
+    ctx->gpr[96]  = ed_pref_u32(regs[21]);
+    ctx->gpr[104] = ed_pref_u32(regs[22]);
+}
+
+static inline int spu_nk_eDF40_FC50_blood(spu_context* ctx) {
+    static int s_on = -1;
+    if (__builtin_expect(s_on < 0, 0)) {
+        const char* e = getenv("BLOOD_EDF40_LOOP");
+        s_on = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
+    }
+    if (!s_on) return 0;
+    extern uint8_t* vm_base;
+    if (__builtin_expect(!vm_base || !ctx || !ctx->ls, 0)) return 0;
+    uint32_t regs[24];
+    ed_blood_pack_regs(ctx, regs);
+    int rc = 0;
+    if (__builtin_expect(!blood_hybrid_spu_edf40_stream_loop(
+            ctx->ls, SPU_LS_SIZE, vm_base, 0x100000000ULL, regs, 24u, &rc), 0))
+        return 0;
+    if (rc == 0x101E8) { ed_blood_unpack_regs(ctx, regs); return 2; }
+    if (rc == 0xF968)  { ed_blood_unpack_regs(ctx, regs); return 1; }
+    if (rc == 0xFE38)  { ed_blood_unpack_regs(ctx, regs); return 3; }
+    return 0;
+}
+
+static inline int spu_nk_eDF40_10318_blood(spu_context* ctx) {
+    static int s_on = -1;
+    if (__builtin_expect(s_on < 0, 0)) {
+        const char* e = getenv("BLOOD_EDF40_FUSED");
+        s_on = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
+    }
+    if (!s_on) return 0;
+    extern uint8_t* vm_base;
+    if (__builtin_expect(!vm_base || !ctx || !ctx->ls, 0)) return 0;
+    uint32_t regs[24];
+    ed_blood_pack_regs(ctx, regs);
+    int rc = 0;
+    if (__builtin_expect(!blood_hybrid_spu_edf40_10318_fused(
+            ctx->ls, SPU_LS_SIZE, vm_base, 0x100000000ULL, regs, 24u, &rc), 0))
+        return 0;
+    if (rc == 0x101E8) { ed_blood_unpack_regs(ctx, regs); return 2; }
+    if (rc == 0xF968)  { ed_blood_unpack_regs(ctx, regs); return 1; }
+    if (rc == 0xFE38)  { ed_blood_unpack_regs(ctx, regs); return 3; }
+    if (rc == 5) return 0; /* EXIT_SLOW_CALLEE: atomic lifted fallback */
+    if (rc == 0) return 4; /* EXIT_FALLBACK: continue at 0xFC50 */
+    return 0;
+}
+
+static inline int spu_nk_eDF40_102E0_blood(spu_context* ctx) {
+    static int s_on = -1;
+    if (__builtin_expect(s_on < 0, 0)) {
+        const char* e = getenv("BLOOD_EDF40_FUSED");
+        s_on = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
+    }
+    if (!s_on) return 0;
+    extern uint8_t* vm_base;
+    if (__builtin_expect(!vm_base || !ctx || !ctx->ls, 0)) return 0;
+    uint32_t regs[24];
+    ed_blood_pack_regs(ctx, regs);
+    int rc = 0;
+    if (__builtin_expect(!blood_hybrid_spu_edf40_102e0_fused(
+            ctx->ls, SPU_LS_SIZE, vm_base, 0x100000000ULL, regs, 24u, &rc), 0))
+        return 0;
+    if (rc == 0x101E8) { ed_blood_unpack_regs(ctx, regs); return 2; }
+    if (rc == 0xF968)  { ed_blood_unpack_regs(ctx, regs); return 1; }
+    if (rc == 0xFE38)  { ed_blood_unpack_regs(ctx, regs); return 3; }
+    if (rc == 5) return 0; /* EXIT_SLOW_CALLEE: atomic lifted fallback */
+    if (rc == 0) return 4; /* EXIT_FALLBACK: continue at 0xFC50 */
+    return 0;
+}
+
 #else /* !(__SSE4_1__ && __FMA__) */
 static inline int spu_nk_eDF40_8140(spu_context* ctx) { (void)ctx; return 0; }
 static inline int spu_nk_eDF40_7298(spu_context* ctx) { (void)ctx; return 0; }
@@ -2631,6 +2759,9 @@ static inline int spu_nk_eDF40_9940(spu_context* ctx) { (void)ctx; return 0; }
 static inline int spu_nk_eDF40_9450(spu_context* ctx) { (void)ctx; return 0; }
 static inline int spu_nk_eDF40_5DE8(spu_context* ctx) { (void)ctx; return 0; }
 static inline int spu_nk_eDF40_63D8(spu_context* ctx) { (void)ctx; return 0; }
+static inline int spu_nk_eDF40_FC50_blood(spu_context* ctx) { (void)ctx; return 0; }
+static inline int spu_nk_eDF40_10318_blood(spu_context* ctx) { (void)ctx; return 0; }
+static inline int spu_nk_eDF40_102E0_blood(spu_context* ctx) { (void)ctx; return 0; }
 #endif
 
 #endif /* PS3RECOMP_SPU_EDF40_VM_H */

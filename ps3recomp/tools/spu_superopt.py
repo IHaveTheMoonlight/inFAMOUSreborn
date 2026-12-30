@@ -2884,6 +2884,18 @@ def transform_file(src, max_sb=48, enable_merge=True):
                 out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
                 out_lines.append('\t{ int _edrc = spu_nk_eDF40_9940(ctx); if (__builtin_expect(_edrc > 0, 1)) { if (_edrc == 1) { ctx->pc = 0xA5C0; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000A5C0); } if (_edrc == 2) { ctx->pc = 0x9D18; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_00009D18); } if (_edrc == 3) { ctx->pc = 0xB1B8; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000B1B8); } ctx->pc = 0x9B70; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_00009B70); } }')
                 out_lines.append('#endif')
+            elif name == 'jobmod_e8de8458194f_eDF40_rc_spu_func_0000FC50':
+                out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
+                out_lines.append('\t{ int _edrc = spu_nk_eDF40_FC50_blood(ctx); if (__builtin_expect(_edrc > 0, 1)) { if (_edrc == 1) { ctx->pc = 0xF968; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000F968); } if (_edrc == 2) { ctx->pc = 0x101E8; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_000101E8); } ctx->pc = 0xFE38; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000FE38); } }')
+                out_lines.append('#endif')
+            elif name == 'jobmod_e8de8458194f_eDF40_rc_spu_func_00010318':
+                out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
+                out_lines.append('\t{ int _edrc = spu_nk_eDF40_10318_blood(ctx); if (__builtin_expect(_edrc > 0, 1)) { if (_edrc == 1) { ctx->pc = 0xF968; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000F968); } if (_edrc == 2) { ctx->pc = 0x101E8; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_000101E8); } if (_edrc == 3) { ctx->pc = 0xFE38; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000FE38); } if (_edrc == 4) { ctx->pc = 0xFC50; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000FC50); } } }')
+                out_lines.append('#endif')
+            elif name == 'jobmod_e8de8458194f_eDF40_rc_spu_func_000102E0':
+                out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
+                out_lines.append('\t{ int _edrc = spu_nk_eDF40_102E0_blood(ctx); if (__builtin_expect(_edrc > 0, 1)) { if (_edrc == 1) { ctx->pc = 0xF968; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000F968); } if (_edrc == 2) { ctx->pc = 0x101E8; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_000101E8); } if (_edrc == 3) { ctx->pc = 0xFE38; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000FE38); } if (_edrc == 4) { ctx->pc = 0xFC50; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000FC50); } } }')
+                out_lines.append('#endif')
             elif name == 'jobmod_e8de8458194f_eDF40_rc_spu_func_0000FCA0':
                 out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
                 out_lines.append('\t{ int _edrc = spu_nk_eDF40_FCA0(ctx); if (__builtin_expect(_edrc > 0, 1)) { if (_edrc == 1) { ctx->pc = 0xFE38; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000FE38); } ctx->pc = 0xFC50; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000FC50); } }')

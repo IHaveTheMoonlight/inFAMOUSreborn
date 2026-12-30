@@ -2138,6 +2138,99 @@ pub fn blood_spu_edf40_stream_loop(
     infamous_recompiled.native_edf40_stream_loop(mut ls, vm, mut regs)
 }
 
+@export("blood_spu_edf40_10318_fused")
+@overflow(wrap)
+pub fn blood_spu_edf40_10318_fused(
+    mut ls: [u8],
+    vm: [u8],
+    mut regs: [u32],
+) -> i32 {
+    infamous_recompiled.native_edf40_10318_fused(mut ls, vm, mut regs)
+}
+
+@export("blood_spu_edf40_102e0_fused")
+@overflow(wrap)
+pub fn blood_spu_edf40_102e0_fused(
+    mut ls: [u8],
+    vm: [u8],
+    mut regs: [u32],
+) -> i32 {
+    infamous_recompiled.native_edf40_102e0_fused(mut ls, vm, mut regs)
+}
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the live-A/B-verified hot
+// kernels.  @export entries keep a trap-firewall prologue (setjmp/TLS frame +
+// slice overlap checks); C callers fetch these hidden @c_fn pointers once at
+// init via blood_fast_kernel_addr() and call them directly on the hot path.
+// ============================================================================
+
+extern service FastKernels {
+    @c_symbol("blood_spu_edf40_stream_loop_fast")
+    fn edf40_stream_loop_fast() -> std.ffi.CFn<fn(mut [u8], [u8], mut [u32]) -> i32>
+    @c_symbol("blood_spu_edf40_10318_fused_fast")
+    fn edf40_10318_fused_fast() -> std.ffi.CFn<fn(mut [u8], [u8], mut [u32]) -> i32>
+    @c_symbol("blood_spu_edf40_102e0_fused_fast")
+    fn edf40_102e0_fused_fast() -> std.ffi.CFn<fn(mut [u8], [u8], mut [u32]) -> i32>
+    @c_symbol("blood_ppu_drawlist_sort_fast")
+    fn ppu_drawlist_sort_fast() -> std.ffi.CFn<fn(mut [u8], u32, u32, u32, u32) -> i32>
+}
+
+@c_fn("blood_spu_edf40_stream_loop_fast", signal_safe: true)
+pub fn blood_spu_edf40_stream_loop_fast_impl(
+    mut ls: [u8],
+    vm: [u8],
+    mut regs: [u32],
+) -> i32 {
+    infamous_recompiled.native_edf40_stream_loop(mut ls, vm, mut regs)
+}
+
+@c_fn("blood_spu_edf40_10318_fused_fast", signal_safe: true)
+pub fn blood_spu_edf40_10318_fused_fast_impl(
+    mut ls: [u8],
+    vm: [u8],
+    mut regs: [u32],
+) -> i32 {
+    infamous_recompiled.native_edf40_10318_fused(mut ls, vm, mut regs)
+}
+
+@c_fn("blood_spu_edf40_102e0_fused_fast", signal_safe: true)
+pub fn blood_spu_edf40_102e0_fused_fast_impl(
+    mut ls: [u8],
+    vm: [u8],
+    mut regs: [u32],
+) -> i32 {
+    infamous_recompiled.native_edf40_102e0_fused(mut ls, vm, mut regs)
+}
+
+@c_fn("blood_ppu_drawlist_sort_fast", signal_safe: true)
+pub fn blood_ppu_drawlist_sort_fast_impl(
+    mut vm: [u8],
+    list_ea: u32,
+    count: u32,
+    depth_in: u32,
+    size_in: u32,
+) -> i32 {
+    infamous_recompiled.native_drawlist_sort_00449fc0(
+        mut vm,
+        list_ea,
+        count,
+        depth_in,
+        size_in,
+    )
+}
+
+@export("blood_fast_kernel_addr")
+pub fn blood_fast_kernel_addr(slot: u32) -> u64 needs { FastKernels } {
+    match slot {
+        0u32 => FastKernels.edf40_stream_loop_fast().raw(),
+        1u32 => FastKernels.edf40_10318_fused_fast().raw(),
+        2u32 => FastKernels.edf40_102e0_fused_fast().raw(),
+        3u32 => FastKernels.ppu_drawlist_sort_fast().raw(),
+        _ => 0u64,
+    }
+}
+
 test "native blood cdylib v6 exports cover 18/18 modules incl rsx_renderer and ppu_spu_cpu" {
     assert blood_bridge_version() == 6u32
     assert blood_bridge_module_count() == 18u32

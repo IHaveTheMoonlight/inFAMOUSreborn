@@ -366,6 +366,7 @@ NATIVE_HOT_FNS = {
     'func_0041D028': 'ppu_native_0041D028',
     'func_004BCB70': 'ppu_native_004BCB70',
     'func_0041FC38': 'ppu_native_0041FC38',
+    'func_00449FC0': 'ppu_native_00449FC0',
     'func_002208A0': 'ppu_native_002208A0',
     'func_002CFFE0': 'ppu_native_002CFFE0',
     'func_0041DC00': 'ppu_native_0041DC00',

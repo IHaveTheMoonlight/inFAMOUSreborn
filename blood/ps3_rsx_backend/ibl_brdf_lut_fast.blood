@@ -1,0 +1,320 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX PBR GGX split-sum BRDF LUT generator, Hammersley 2D
+// low-discrepancy sampler and Schlick Fresnel batch kernels (Blood 0.0.28)
+//
+// 100% hardware-agnostic, zero-allocation kernels built exclusively from
+// portable `std.f32` and `std.u32` scalar operations. No architecture- or
+// vendor-specific intrinsics are used: the same code runs on every CPU and
+// GPU backend Blood targets (D3D12 / Vulkan / Metal).
+//
+//   - Hammersley 2D low-discrepancy sequence (radical inverse base 2)
+//   - Karis/UE4 GGX importance-sampled split-sum BRDF integral
+//   - RG32F BRDF integration LUT generator (A, B terms per texel)
+//   - Schlick Fresnel RGB batch evaluator
+//
+// Every public kernel validates all scalar parameters and slice bounds before
+// writing and returns -1i32 on invalid input with outputs left untouched.
+// ============================================================================
+
+// 2^-32: converts the bit-reversed 32-bit integer into [0, 1).
+priv const PBR_LUT_INV_U32: f32 = 2.3283064365386963e-10f32
+// NdotV is clamped away from zero to keep the G_Vis denominator finite.
+priv const PBR_LUT_MIN_NDV: f32 = 1.0e-4f32
+// Minimum roughness keeps the GGX alpha and importance-sampling denominator
+// strictly positive.
+priv const PBR_LUT_MIN_ROUGHNESS: f32 = 0.02f32
+priv const PBR_LUT_MAX_SAMPLES_POINT: u32 = 4096u32
+priv const PBR_LUT_MAX_SAMPLES_LUT: u32 = 1024u32
+
+// ----------------------------------------------------------------------------
+// Exact 32-bit bit-reversal radical inverse (van der Corput base 2).
+// Returns reverse_bits(bits) * 2^-32 in [0, 1).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn pbr_lut_radical_inverse_vdc(bits: u32) -> f32 {
+    let v = bits
+    let rev: u32 = 0u32
+    let k: u32 = 0u32
+    while k < 32u32 {
+        rev = (rev << 1u32) | (v & 1u32)
+        v = v >> 1u32
+        k += 1u32
+    }
+    rev.to_f32() * PBR_LUT_INV_U32
+}
+
+// ----------------------------------------------------------------------------
+// Exact Smith-GGX masking function:
+//   G1(x) = 2 * x / (x + sqrt(a2 + (1 - a2) * x^2))
+// where `a2 = (roughness^2)^2 = roughness^4` is the squared GGX alpha.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn pbr_lut_g1_smith_ggx(x: f32, a2: f32) -> f32 {
+    let denom = x + std.f32.sqrt(a2 + (1.0f32 - a2) * x * x)
+    if denom <= 0.0f32 {
+        return 0.0f32
+    }
+    2.0f32 * x / denom
+}
+
+// ----------------------------------------------------------------------------
+// Karis/UE4 GGX importance-sampled split-sum integral (assumes validated
+// sample_count in 1..4096). Returns the (A, B) scale/bias terms, clamped to
+// [0, 1].
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn pbr_lut_integrate_brdf_impl(
+    n_dot_v: f32,
+    roughness: f32,
+    sample_count: u32,
+) -> (f32, f32) {
+    let ndv = std.f32.clamp(n_dot_v, PBR_LUT_MIN_NDV, 1.0f32)
+    let r = std.f32.clamp(roughness, PBR_LUT_MIN_ROUGHNESS, 1.0f32)
+    let a = r * r
+    let a2 = a * a
+
+    let n_f = sample_count.to_f32()
+    let inv_n = 1.0f32 / n_f
+
+    // View vector V = (sin(theta), 0, cos(theta)) with cos(theta) = NdotV.
+    let vx = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - ndv * ndv))
+    let vz = ndv
+    let g1_v = pbr_lut_g1_smith_ggx(ndv, a2)
+
+    let acc_a: f32 = 0.0f32
+    let acc_b: f32 = 0.0f32
+    let i: u32 = 0u32
+    while i < sample_count {
+        // Hammersley 2D sample: xi1 = i / N, xi2 = radical_inverse_vdc(i).
+        let xi1 = i.to_f32() * inv_n
+        let xi2 = pbr_lut_radical_inverse_vdc(i)
+
+        // GGX importance sample in tangent space (N = +Z).
+        let cos_theta = std.f32.sqrt(std.f32.max(
+            0.0f32,
+            (1.0f32 - xi2) / (1.0f32 + (a2 - 1.0f32) * xi2),
+        ))
+        let sin_theta = std.f32.sqrt(std.f32.max(
+            0.0f32,
+            1.0f32 - cos_theta * cos_theta,
+        ))
+        let phi = 2.0f32 * std.f32.PI * xi1
+        let hx = std.f32.cos(phi) * sin_theta
+        let hz = cos_theta
+
+        // VdotH, reflected light L = 2 * VdotH * H - V, and NdotL/NdotH.
+        let v_dot_h = std.f32.clamp(vx * hx + vz * hz, 0.0f32, 1.0f32)
+        let lz = 2.0f32 * v_dot_h * hz - vz
+        let n_dot_l = std.f32.clamp(lz, 0.0f32, 1.0f32)
+        let n_dot_h = std.f32.clamp(hz, 0.0f32, 1.0f32)
+
+        if n_dot_l > 0.0f32 && n_dot_h > 0.0f32 {
+            let g = g1_v * pbr_lut_g1_smith_ggx(n_dot_l, a2)
+            let g_vis = (g * v_dot_h) / (n_dot_h * ndv)
+            let m = 1.0f32 - v_dot_h
+            let fc = m * m * m * m * m
+            acc_a += (1.0f32 - fc) * g_vis
+            acc_b += fc * g_vis
+        }
+        i += 1u32
+    }
+
+    let a_out = std.f32.clamp(acc_a * inv_n, 0.0f32, 1.0f32)
+    let b_out = std.f32.clamp(acc_b * inv_n, 0.0f32, 1.0f32)
+    (a_out, b_out)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: Hammersley 2D low-discrepancy sample.
+//
+// Writes out_uv2[0] = i / n and out_uv2[1] = radical_inverse_vdc(i).
+// Requires n >= 1, i < n and out_uv2.len() >= 2.
+// Returns 1 on success, -1 on invalid/OOB input (output untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pbr_hammersley_2d(
+    i: u32,
+    n: u32,
+    mut out_uv2: [f32],
+) -> i32 {
+    if n < 1u32 {
+        return -1i32
+    }
+    if i >= n {
+        return -1i32
+    }
+    if out_uv2.len() < 2u64 {
+        return -1i32
+    }
+    out_uv2[0] = i.to_f32() / n.to_f32()
+    out_uv2[1] = pbr_lut_radical_inverse_vdc(i)
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: Karis/UE4 GGX split-sum BRDF integration at a single point.
+//
+// `n_dot_v` and `roughness` must be finite; they are clamped to
+// [1e-4, 1] and [0.02, 1] respectively. The split-sum integral accumulates
+// A += (1 - Fc) * G_Vis and B += Fc * G_Vis over `sample_count` Hammersley
+// samples, normalizes by `sample_count`, and clamps each term to [0, 1].
+// Writes [A, B] to out_ab2[0..2].
+//
+// Requires sample_count in 1..4096 and out_ab2.len() >= 2.
+// Returns 1 on success, -1 on invalid/OOB input (output untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pbr_integrate_brdf_point(
+    n_dot_v: f32,
+    roughness: f32,
+    sample_count: u32,
+    mut out_ab2: [f32],
+) -> i32 {
+    if sample_count < 1u32 || sample_count > PBR_LUT_MAX_SAMPLES_POINT {
+        return -1i32
+    }
+    if !std.f32.is_finite(n_dot_v) || !std.f32.is_finite(roughness) {
+        return -1i32
+    }
+    if out_ab2.len() < 2u64 {
+        return -1i32
+    }
+    let (a, b) = pbr_lut_integrate_brdf_impl(n_dot_v, roughness, sample_count)
+    out_ab2[0] = a
+    out_ab2[1] = b
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: RG32F BRDF integration LUT generator.
+//
+// For each texel (x, y) in a width x height grid, evaluates
+//   n_dot_v   = (x + 0.5) / width
+//   roughness = (y + 0.5) / height
+// and writes [A, B] at out_rg[(y * width + x) * 2 .. +2].
+//
+// Requires width >= 1, height >= 1, sample_count in 1..1024, and
+// out_rg.len() >= width * height * 2.
+// Returns width * height on success, -1 on invalid/OOB input (output
+// untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pbr_gen_brdf_lut_rg32f(
+    width: u32,
+    height: u32,
+    sample_count: u32,
+    mut out_rg: [f32],
+) -> i32 {
+    if width < 1u32 || height < 1u32 {
+        return -1i32
+    }
+    if sample_count < 1u32 || sample_count > PBR_LUT_MAX_SAMPLES_LUT {
+        return -1i32
+    }
+    let count = width.to_u64() * height.to_u64()
+    if count > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if out_rg.len() < count * 2u64 {
+        return -1i32
+    }
+
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+
+    let y: u64 = 0u64
+    while y < h {
+        let roughness = (y.to_f32() + 0.5f32) / hf
+        let x: u64 = 0u64
+        while x < w {
+            let n_dot_v = (x.to_f32() + 0.5f32) / wf
+            let (a, b) = pbr_lut_integrate_brdf_impl(
+                n_dot_v,
+                roughness,
+                sample_count,
+            )
+            let off = (y * w + x) * 2u64
+            out_rg[off] = a
+            out_rg[off + 1u64] = b
+            x += 1u64
+        }
+        y += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: Schlick Fresnel RGB batch evaluator.
+//
+// For each of `count` cosine samples:
+//   c  = clamp(cos_theta[i], 0, 1)   (NaN -> 0)
+//   m  = 1 - c
+//   m5 = m^5
+//   out_rgb[3*i + ch] = f0[ch] + (1 - f0[ch]) * m5
+//
+// Requires cos_theta.len() >= count, out_rgb.len() >= count * 3 and finite
+// f0_r/f0_g/f0_b in [0, 1].
+// Returns count on success, -1 on invalid/OOB input (output untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pbr_fresnel_schlick_batch(
+    cos_theta: [f32],
+    count: u32,
+    f0_r: f32,
+    f0_g: f32,
+    f0_b: f32,
+    mut out_rgb: [f32],
+) -> i32 {
+    if !std.f32.is_finite(f0_r) || !std.f32.is_finite(f0_g) ||
+        !std.f32.is_finite(f0_b) {
+        return -1i32
+    }
+    if f0_r < 0.0f32 || f0_r > 1.0f32 ||
+        f0_g < 0.0f32 || f0_g > 1.0f32 ||
+        f0_b < 0.0f32 || f0_b > 1.0f32 {
+        return -1i32
+    }
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if cos_theta.len() < n {
+        return -1i32
+    }
+    if out_rgb.len() < n * 3u64 {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let c = cos_theta[i]
+        let safe = if std.f32.is_nan(c) {
+            0.0f32
+        } else {
+            std.f32.clamp(c, 0.0f32, 1.0f32)
+        }
+        let m = 1.0f32 - safe
+        let m5 = m * m * m * m * m
+        let off = i * 3u64
+        out_rgb[off] = f0_r + (1.0f32 - f0_r) * m5
+        out_rgb[off + 1u64] = f0_g + (1.0f32 - f0_g) * m5
+        out_rgb[off + 2u64] = f0_b + (1.0f32 - f0_b) * m5
+        i += 1u64
+    }
+    count.to_i32()
+}

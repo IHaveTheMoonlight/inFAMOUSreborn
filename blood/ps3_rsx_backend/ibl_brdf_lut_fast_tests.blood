@@ -1,0 +1,767 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// ibl_brdf_lut_fast.blood
+//
+// Every test title contains "ibl_brdf_lut" so
+//   blood test ps3_rsx_backend -k ibl_brdf_lut
+// runs the complete suite.
+//
+// Every private helper in this file is prefixed with `brdf_t_`.
+// ============================================================================
+
+@overflow(wrap)
+priv fn brdf_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: Hammersley 2D low-discrepancy sample
+// ----------------------------------------------------------------------------
+
+test "ibl_brdf_lut hammersley 2d radical inverse" {
+    // n = 4: (0,0), (0.25,0.5), (0.5,0.25), (0.75,0.75).
+    let uv4: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_pbr_hammersley_2d(0u32, 4u32, mut uv4) == 1i32
+    assert uv4[0] == 0.0f32
+    assert uv4[1] == 0.0f32
+    assert native_rsx_pbr_hammersley_2d(1u32, 4u32, mut uv4) == 1i32
+    assert uv4[0] == 0.25f32
+    assert uv4[1] == 0.5f32
+    assert native_rsx_pbr_hammersley_2d(2u32, 4u32, mut uv4) == 1i32
+    assert uv4[0] == 0.5f32
+    assert uv4[1] == 0.25f32
+    assert native_rsx_pbr_hammersley_2d(3u32, 4u32, mut uv4) == 1i32
+    assert uv4[0] == 0.75f32
+    assert uv4[1] == 0.75f32
+    // Tail beyond the two written components stays untouched.
+    assert uv4[2] == -7.0f32 && uv4[3] == -7.0f32
+
+    // n = 2: (0,0), (0.5,0.5).
+    let uv2: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_pbr_hammersley_2d(0u32, 2u32, mut uv2) == 1i32
+    assert uv2[0] == 0.0f32 && uv2[1] == 0.0f32
+    assert native_rsx_pbr_hammersley_2d(1u32, 2u32, mut uv2) == 1i32
+    assert uv2[0] == 0.5f32 && uv2[1] == 0.5f32
+
+    // n = 8 radical inverse sequence: 0, 0.5, 0.25, 0.75,
+    // 0.125, 0.625, 0.375, 0.875.
+    let expected_v: [f32; 8] = [
+        0.0f32, 0.5f32, 0.25f32, 0.75f32,
+        0.125f32, 0.625f32, 0.375f32, 0.875f32,
+    ]
+    let i: u32 = 0u32
+    while i < 8u32 {
+        assert native_rsx_pbr_hammersley_2d(i, 8u32, mut uv2) == 1i32
+        assert brdf_t_approx(uv2[0], i.to_f32() / 8.0f32, 1.0e-7f32)
+        assert brdf_t_approx(uv2[1], expected_v[i.to_u64()], 1.0e-7f32)
+        assert uv2[1] >= 0.0f32 && uv2[1] < 1.0f32
+        i += 1u32
+    }
+
+    // Large index exercises the full 32-bit bit-reversal path:
+    // i = 0x80000000 reverses to 1, so the radical inverse is 2^-32.
+    let uv_hi: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_pbr_hammersley_2d(
+        0x80000000u32,
+        0xFFFFFFFFu32,
+        mut uv_hi,
+    ) == 1i32
+    assert uv_hi[0] >= 0.5f32 && uv_hi[0] < 0.5000001f32
+    assert uv_hi[1] > 0.0f32 && uv_hi[1] < 1.0e-9f32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: GGX split-sum BRDF integration point
+// ----------------------------------------------------------------------------
+
+test "ibl_brdf_lut split-sum physical bounds" {
+    let ndvs: [f32; 7] = [
+        0.05f32, 0.1f32, 0.25f32, 0.5f32, 0.75f32, 0.9f32, 1.0f32,
+    ]
+    let roughs: [f32; 6] = [
+        0.02f32, 0.05f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32,
+    ]
+    let ab: [f32; 2] = [-7.0f32; 2]
+
+    let yi: u64 = 0u64
+    while yi < 6u64 {
+        let xi: u64 = 0u64
+        while xi < 7u64 {
+            assert native_rsx_pbr_integrate_brdf_point(
+                ndvs[xi],
+                roughs[yi],
+                256u32,
+                mut ab,
+            ) == 1i32
+            assert std.f32.is_finite(ab[0])
+            assert std.f32.is_finite(ab[1])
+            assert ab[0] >= 0.0f32 && ab[0] <= 1.0f32
+            assert ab[1] >= 0.0f32 && ab[1] <= 1.0f32
+            assert ab[0] + ab[1] <= 1.05f32
+            xi += 1u64
+        }
+        yi += 1u64
+    }
+
+    // Smooth, nearly head-on surface: high scale, tiny bias.
+    let smooth: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_pbr_integrate_brdf_point(
+        0.95f32,
+        0.05f32,
+        256u32,
+        mut smooth,
+    ) == 1i32
+    assert smooth[0] > 0.85f32
+    assert smooth[1] < 0.1f32
+    assert smooth[0] + smooth[1] <= 1.05f32
+
+    // Deterministic across repeated invocations.
+    let smooth2: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_pbr_integrate_brdf_point(
+        0.95f32,
+        0.05f32,
+        256u32,
+        mut smooth2,
+    ) == 1i32
+    assert smooth[0] == smooth2[0] && smooth[1] == smooth2[1]
+
+    // Head-on clamped roughness floor stays in bounds.
+    let head_on: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_pbr_integrate_brdf_point(
+        1.0f32,
+        0.02f32,
+        64u32,
+        mut head_on,
+    ) == 1i32
+    assert head_on[0] > 0.9f32
+    assert head_on[1] < 0.1f32
+
+    // Out-of-range finite inputs clamp to [1e-4, 1] and [0.02, 1].
+    let clamp_lo: [f32; 2] = [-7.0f32; 2]
+    let clamp_lo_ref: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_pbr_integrate_brdf_point(
+        -5.0f32,
+        0.0f32,
+        128u32,
+        mut clamp_lo,
+    ) == 1i32
+    assert native_rsx_pbr_integrate_brdf_point(
+        1.0e-4f32,
+        0.02f32,
+        128u32,
+        mut clamp_lo_ref,
+    ) == 1i32
+    assert clamp_lo[0] == clamp_lo_ref[0]
+    assert clamp_lo[1] == clamp_lo_ref[1]
+
+    let clamp_hi: [f32; 2] = [-7.0f32; 2]
+    let clamp_hi_ref: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_pbr_integrate_brdf_point(
+        5.0f32,
+        2.0f32,
+        128u32,
+        mut clamp_hi,
+    ) == 1i32
+    assert native_rsx_pbr_integrate_brdf_point(
+        1.0f32,
+        1.0f32,
+        128u32,
+        mut clamp_hi_ref,
+    ) == 1i32
+    assert clamp_hi[0] == clamp_hi_ref[0]
+    assert clamp_hi[1] == clamp_hi_ref[1]
+
+    // Higher roughness lowers the specular scale term at fixed NdotV.
+    let rough_lo: [f32; 2] = [-7.0f32; 2]
+    let rough_hi: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_pbr_integrate_brdf_point(
+        0.75f32,
+        0.1f32,
+        128u32,
+        mut rough_lo,
+    ) == 1i32
+    assert native_rsx_pbr_integrate_brdf_point(
+        0.75f32,
+        0.9f32,
+        128u32,
+        mut rough_hi,
+    ) == 1i32
+    assert rough_lo[0] > rough_hi[0]
+
+    // Single-sample minimum remains bounded.
+    let one: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_pbr_integrate_brdf_point(
+        0.5f32,
+        0.5f32,
+        1u32,
+        mut one,
+    ) == 1i32
+    assert one[0] >= 0.0f32 && one[0] <= 1.0f32
+    assert one[1] >= 0.0f32 && one[1] <= 1.0f32
+    assert one[0] + one[1] <= 1.05f32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: 8x8 RG32F BRDF LUT generation
+// ----------------------------------------------------------------------------
+
+test "ibl_brdf_lut gen 8x8 brdf lut rg32f" {
+    let out: [f32; 132] = [-7.0f32; 132]
+    assert native_rsx_pbr_gen_brdf_lut_rg32f(
+        8u32,
+        8u32,
+        64u32,
+        mut out,
+    ) == 64i32
+
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let off = i * 2u64
+        assert std.f32.is_finite(out[off])
+        assert std.f32.is_finite(out[off + 1u64])
+        assert out[off] >= 0.0f32 && out[off] <= 1.0f32
+        assert out[off + 1u64] >= 0.0f32 && out[off + 1u64] <= 1.0f32
+        assert out[off] + out[off + 1u64] <= 1.05f32
+        i += 1u64
+    }
+    // Tail beyond width * height * 2 stays untouched.
+    let tail: u64 = 128u64
+    while tail < 132u64 {
+        assert out[tail] == -7.0f32
+        tail += 1u64
+    }
+
+    // Texel (3, 2) matches the point kernel at the texel center
+    // NdotV = 3.5 / 8 = 0.4375, roughness = 2.5 / 8 = 0.3125.
+    let point: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_pbr_integrate_brdf_point(
+        0.4375f32,
+        0.3125f32,
+        64u32,
+        mut point,
+    ) == 1i32
+    let off32 = (2u64 * 8u64 + 3u64) * 2u64
+    assert brdf_t_approx(out[off32], point[0], 1.0e-6f32)
+    assert brdf_t_approx(out[off32 + 1u64], point[1], 1.0e-6f32)
+
+    // Smooth corner (x=7, y=0): high NdotV, low roughness.
+    let smooth_off = 7u64 * 2u64
+    assert out[smooth_off] > 0.85f32
+    assert out[smooth_off + 1u64] < 0.1f32
+    // Rough corner (x=0, y=7) has a much larger bias term.
+    let rough_off = (7u64 * 8u64 + 0u64) * 2u64
+    assert out[rough_off + 1u64] > out[smooth_off + 1u64]
+    // High roughness lowers the scale term at high NdotV.
+    let high_rough_off = (7u64 * 8u64 + 7u64) * 2u64
+    assert out[smooth_off] > out[high_rough_off]
+
+    // Minimal 1x1 LUT.
+    let one: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_pbr_gen_brdf_lut_rg32f(
+        1u32,
+        1u32,
+        16u32,
+        mut one,
+    ) == 1i32
+    assert one[0] >= 0.0f32 && one[0] <= 1.0f32
+    assert one[1] >= 0.0f32 && one[1] <= 1.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: Schlick Fresnel RGB batch
+// ----------------------------------------------------------------------------
+
+test "ibl_brdf_lut fresnel schlick batch" {
+    let cos: [f32; 9] = [
+        1.0f32, 0.0f32, 0.5f32, 0.25f32, -1.0f32,
+        2.0f32, std.f32.NAN, 0.75f32, 0.0f32,
+    ]
+    let out: [f32; 30] = [-7.0f32; 30]
+    assert native_rsx_pbr_fresnel_schlick_batch(
+        cos,
+        9u32,
+        0.04f32,
+        0.25f32,
+        0.9f32,
+        mut out,
+    ) == 9i32
+
+    // cos = 1 -> m = 0 -> F0 exactly.
+    assert out[0] == 0.04f32
+    assert out[1] == 0.25f32
+    assert out[2] == 0.9f32
+
+    // cos = 0 -> m = 1 -> 1.0.
+    assert brdf_t_approx(out[3], 1.0f32, 1.0e-6f32)
+    assert brdf_t_approx(out[4], 1.0f32, 1.0e-6f32)
+    assert brdf_t_approx(out[5], 1.0f32, 1.0e-6f32)
+
+    // cos = 0.5 -> m = 0.5, m5 = 1/32 = 0.03125.
+    let m5_half = 0.03125f32
+    assert brdf_t_approx(
+        out[6],
+        0.04f32 + 0.96f32 * m5_half,
+        1.0e-6f32,
+    )
+    assert brdf_t_approx(
+        out[7],
+        0.25f32 + 0.75f32 * m5_half,
+        1.0e-6f32,
+    )
+    assert brdf_t_approx(
+        out[8],
+        0.9f32 + 0.1f32 * m5_half,
+        1.0e-6f32,
+    )
+
+    // cos = 0.25 -> m = 0.75, m5 = 0.2373046875.
+    let m5_quarter = 0.2373046875f32
+    assert brdf_t_approx(
+        out[9],
+        0.04f32 + 0.96f32 * m5_quarter,
+        1.0e-6f32,
+    )
+
+    // cos = -1 clamps to 0 -> 1.0.
+    assert brdf_t_approx(out[12], 1.0f32, 1.0e-6f32)
+    assert brdf_t_approx(out[13], 1.0f32, 1.0e-6f32)
+    assert brdf_t_approx(out[14], 1.0f32, 1.0e-6f32)
+
+    // cos = 2 clamps to 1 -> F0.
+    assert out[15] == 0.04f32
+    assert out[16] == 0.25f32
+    assert out[17] == 0.9f32
+
+    // NaN cosine maps to 0 -> grazing 1.0, never propagates NaN.
+    assert !std.f32.is_nan(out[18])
+    assert !std.f32.is_nan(out[19])
+    assert !std.f32.is_nan(out[20])
+    assert brdf_t_approx(out[18], 1.0f32, 1.0e-6f32)
+    assert brdf_t_approx(out[19], 1.0f32, 1.0e-6f32)
+    assert brdf_t_approx(out[20], 1.0f32, 1.0e-6f32)
+
+    // cos = 0.75 -> m = 0.25, m5 = 1/1024 = 0.0009765625.
+    let m5_high = 0.0009765625f32
+    assert brdf_t_approx(
+        out[21],
+        0.04f32 + 0.96f32 * m5_high,
+        1.0e-6f32,
+    )
+
+    // Tail beyond count * 3 stays untouched.
+    let t: u64 = 27u64
+    while t < 30u64 {
+        assert out[t] == -7.0f32
+        t += 1u64
+    }
+
+    // Monotonic: smaller cosine yields equal or larger Fresnel value.
+    let lo: f32 = out[24]
+    let mid: f32 = out[6]
+    let hi: f32 = out[0]
+    assert lo >= mid && mid >= hi
+
+    // F0 = 0 -> pure m^5; F0 = 1 -> constant 1.0.
+    let cos2: [f32; 2] = [0.5f32, 0.0f32]
+    let out_zero: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_pbr_fresnel_schlick_batch(
+        cos2,
+        2u32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        mut out_zero,
+    ) == 2i32
+    assert brdf_t_approx(out_zero[0], 0.03125f32, 1.0e-7f32)
+    assert brdf_t_approx(out_zero[3], 1.0f32, 1.0e-6f32)
+    let out_one: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_pbr_fresnel_schlick_batch(
+        cos2,
+        2u32,
+        1.0f32,
+        1.0f32,
+        1.0f32,
+        mut out_one,
+    ) == 2i32
+    let oi: u64 = 0u64
+    while oi < 6u64 {
+        assert out_one[oi] == 1.0f32
+        oi += 1u64
+    }
+
+    // Empty batch returns 0 and leaves output untouched.
+    let empty_cos: [f32; 1] = [0.5f32]
+    let empty_out: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_pbr_fresnel_schlick_batch(
+        empty_cos,
+        0u32,
+        0.04f32,
+        0.04f32,
+        0.04f32,
+        mut empty_out,
+    ) == 0i32
+    assert empty_out[0] == -7.0f32
+    assert empty_out[1] == -7.0f32
+    assert empty_out[2] == -7.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Invalid inputs, NaN rejection and OOB bounds
+// ----------------------------------------------------------------------------
+
+test "ibl_brdf_lut invalid inputs and OOB rejection" {
+    // Hammersley 2D: n = 0, i >= n, short output.
+    let h_out: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_pbr_hammersley_2d(0u32, 0u32, mut h_out) == -1i32
+    assert native_rsx_pbr_hammersley_2d(4u32, 4u32, mut h_out) == -1i32
+    assert native_rsx_pbr_hammersley_2d(5u32, 4u32, mut h_out) == -1i32
+    assert native_rsx_pbr_hammersley_2d(
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+        mut h_out,
+    ) == -1i32
+    let h_short: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_pbr_hammersley_2d(0u32, 1u32, mut h_short) == -1i32
+    let hi: u64 = 0u64
+    while hi < 4u64 {
+        assert h_out[hi] == -7.0f32
+        hi += 1u64
+    }
+    assert h_short[0] == -7.0f32
+
+    // BRDF integration point: bad sample count, NaN/Inf inputs, short output.
+    let ab_out: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_pbr_integrate_brdf_point(
+        0.5f32,
+        0.5f32,
+        0u32,
+        mut ab_out,
+    ) == -1i32
+    assert native_rsx_pbr_integrate_brdf_point(
+        0.5f32,
+        0.5f32,
+        4097u32,
+        mut ab_out,
+    ) == -1i32
+    assert native_rsx_pbr_integrate_brdf_point(
+        0.5f32,
+        0.5f32,
+        0xFFFFFFFFu32,
+        mut ab_out,
+    ) == -1i32
+    assert native_rsx_pbr_integrate_brdf_point(
+        std.f32.NAN,
+        0.5f32,
+        64u32,
+        mut ab_out,
+    ) == -1i32
+    assert native_rsx_pbr_integrate_brdf_point(
+        std.f32.INFINITY,
+        0.5f32,
+        64u32,
+        mut ab_out,
+    ) == -1i32
+    assert native_rsx_pbr_integrate_brdf_point(
+        std.f32.NEG_INFINITY,
+        0.5f32,
+        64u32,
+        mut ab_out,
+    ) == -1i32
+    assert native_rsx_pbr_integrate_brdf_point(
+        0.5f32,
+        std.f32.NAN,
+        64u32,
+        mut ab_out,
+    ) == -1i32
+    assert native_rsx_pbr_integrate_brdf_point(
+        0.5f32,
+        std.f32.INFINITY,
+        64u32,
+        mut ab_out,
+    ) == -1i32
+    assert native_rsx_pbr_integrate_brdf_point(
+        0.5f32,
+        std.f32.NEG_INFINITY,
+        64u32,
+        mut ab_out,
+    ) == -1i32
+    let ab_short: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_pbr_integrate_brdf_point(
+        0.5f32,
+        0.5f32,
+        64u32,
+        mut ab_short,
+    ) == -1i32
+    assert ab_out[0] == -7.0f32 && ab_out[1] == -7.0f32
+    assert ab_short[0] == -7.0f32
+
+    // BRDF LUT: bad dimensions, bad sample count, short/overflowing output.
+    let lut_out: [f32; 8] = [-7.0f32; 8]
+    assert native_rsx_pbr_gen_brdf_lut_rg32f(
+        0u32,
+        2u32,
+        16u32,
+        mut lut_out,
+    ) == -1i32
+    assert native_rsx_pbr_gen_brdf_lut_rg32f(
+        2u32,
+        0u32,
+        16u32,
+        mut lut_out,
+    ) == -1i32
+    assert native_rsx_pbr_gen_brdf_lut_rg32f(
+        2u32,
+        2u32,
+        0u32,
+        mut lut_out,
+    ) == -1i32
+    assert native_rsx_pbr_gen_brdf_lut_rg32f(
+        2u32,
+        2u32,
+        1025u32,
+        mut lut_out,
+    ) == -1i32
+    assert native_rsx_pbr_gen_brdf_lut_rg32f(
+        2u32,
+        2u32,
+        0xFFFFFFFFu32,
+        mut lut_out,
+    ) == -1i32
+    assert native_rsx_pbr_gen_brdf_lut_rg32f(
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+        16u32,
+        mut lut_out,
+    ) == -1i32
+    assert native_rsx_pbr_gen_brdf_lut_rg32f(
+        0x40000000u32,
+        2u32,
+        16u32,
+        mut lut_out,
+    ) == -1i32
+    let lut_short: [f32; 7] = [-7.0f32; 7]
+    assert native_rsx_pbr_gen_brdf_lut_rg32f(
+        2u32,
+        2u32,
+        16u32,
+        mut lut_short,
+    ) == -1i32
+    let lut_short1: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_pbr_gen_brdf_lut_rg32f(
+        1u32,
+        1u32,
+        16u32,
+        mut lut_short1,
+    ) == -1i32
+    let li: u64 = 0u64
+    while li < 8u64 {
+        assert lut_out[li] == -7.0f32
+        li += 1u64
+    }
+    li = 0u64
+    while li < 7u64 {
+        assert lut_short[li] == -7.0f32
+        li += 1u64
+    }
+    assert lut_short1[0] == -7.0f32
+
+    // Schlick Fresnel: short inputs, invalid F0, overflowing count.
+    let cos3: [f32; 3] = [0.5f32, 0.25f32, 0.0f32]
+    let fr_out: [f32; 9] = [-7.0f32; 9]
+    let cos_short: [f32; 2] = [0.5f32, 0.25f32]
+    assert native_rsx_pbr_fresnel_schlick_batch(
+        cos_short,
+        3u32,
+        0.04f32,
+        0.04f32,
+        0.04f32,
+        mut fr_out,
+    ) == -1i32
+    let fr_short: [f32; 8] = [-7.0f32; 8]
+    assert native_rsx_pbr_fresnel_schlick_batch(
+        cos3,
+        3u32,
+        0.04f32,
+        0.04f32,
+        0.04f32,
+        mut fr_short,
+    ) == -1i32
+    assert native_rsx_pbr_fresnel_schlick_batch(
+        cos3,
+        3u32,
+        std.f32.NAN,
+        0.04f32,
+        0.04f32,
+        mut fr_out,
+    ) == -1i32
+    assert native_rsx_pbr_fresnel_schlick_batch(
+        cos3,
+        3u32,
+        0.04f32,
+        std.f32.INFINITY,
+        0.04f32,
+        mut fr_out,
+    ) == -1i32
+    assert native_rsx_pbr_fresnel_schlick_batch(
+        cos3,
+        3u32,
+        0.04f32,
+        0.04f32,
+        std.f32.NEG_INFINITY,
+        mut fr_out,
+    ) == -1i32
+    assert native_rsx_pbr_fresnel_schlick_batch(
+        cos3,
+        3u32,
+        -0.01f32,
+        0.04f32,
+        0.04f32,
+        mut fr_out,
+    ) == -1i32
+    assert native_rsx_pbr_fresnel_schlick_batch(
+        cos3,
+        3u32,
+        0.04f32,
+        1.01f32,
+        0.04f32,
+        mut fr_out,
+    ) == -1i32
+    assert native_rsx_pbr_fresnel_schlick_batch(
+        cos3,
+        3u32,
+        0.04f32,
+        0.04f32,
+        -1.0f32,
+        mut fr_out,
+    ) == -1i32
+    assert native_rsx_pbr_fresnel_schlick_batch(
+        cos3,
+        0x80000000u32,
+        0.04f32,
+        0.04f32,
+        0.04f32,
+        mut fr_out,
+    ) == -1i32
+    let fi: u64 = 0u64
+    while fi < 9u64 {
+        assert fr_out[fi] == -7.0f32
+        fi += 1u64
+    }
+    fi = 0u64
+    while fi < 8u64 {
+        assert fr_short[fi] == -7.0f32
+        fi += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn brdf_t_zero_alloc_hammersley(
+    i: u32,
+    n: u32,
+    mut out_uv2: [f32],
+) -> i32 {
+    native_rsx_pbr_hammersley_2d(i, n, mut out_uv2)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn brdf_t_zero_alloc_integrate(
+    n_dot_v: f32,
+    roughness: f32,
+    sample_count: u32,
+    mut out_ab2: [f32],
+) -> i32 {
+    native_rsx_pbr_integrate_brdf_point(
+        n_dot_v,
+        roughness,
+        sample_count,
+        mut out_ab2,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn brdf_t_zero_alloc_lut(
+    width: u32,
+    height: u32,
+    sample_count: u32,
+    mut out_rg: [f32],
+) -> i32 {
+    native_rsx_pbr_gen_brdf_lut_rg32f(
+        width,
+        height,
+        sample_count,
+        mut out_rg,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn brdf_t_zero_alloc_fresnel(
+    cos_theta: [f32],
+    count: u32,
+    f0_r: f32,
+    f0_g: f32,
+    f0_b: f32,
+    mut out_rgb: [f32],
+) -> i32 {
+    native_rsx_pbr_fresnel_schlick_batch(
+        cos_theta,
+        count,
+        f0_r,
+        f0_g,
+        f0_b,
+        mut out_rgb,
+    )
+}
+
+test "ibl_brdf_lut_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // Hammersley 2D.
+    let uv: [f32; 2] = [-7.0f32; 2]
+    assert brdf_t_zero_alloc_hammersley(3u32, 4u32, mut uv) == 1i32
+    assert uv[0] == 0.75f32 && uv[1] == 0.75f32
+
+    // GGX split-sum integration point.
+    let ab: [f32; 2] = [-7.0f32; 2]
+    assert brdf_t_zero_alloc_integrate(
+        0.95f32,
+        0.05f32,
+        64u32,
+        mut ab,
+    ) == 1i32
+    assert ab[0] > 0.85f32 && ab[1] < 0.1f32
+
+    // 4x4 BRDF LUT.
+    let lut: [f32; 32] = [-7.0f32; 32]
+    assert brdf_t_zero_alloc_lut(4u32, 4u32, 16u32, mut lut) == 16i32
+    let li: u64 = 0u64
+    while li < 32u64 {
+        assert lut[li] >= 0.0f32 && lut[li] <= 1.0f32
+        li += 1u64
+    }
+
+    // Schlick Fresnel batch.
+    let cos: [f32; 4] = [1.0f32, 0.5f32, 0.0f32, std.f32.NAN]
+    let rgb: [f32; 12] = [-7.0f32; 12]
+    assert brdf_t_zero_alloc_fresnel(
+        cos,
+        4u32,
+        0.04f32,
+        0.04f32,
+        0.04f32,
+        mut rgb,
+    ) == 4i32
+    assert rgb[0] == 0.04f32
+    assert rgb[3] > 0.04f32
+    assert brdf_t_approx(rgb[6], 1.0f32, 1.0e-6f32)
+    assert !std.f32.is_nan(rgb[9])
+    assert brdf_t_approx(rgb[9], 1.0f32, 1.0e-6f32)
+}

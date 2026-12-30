@@ -1,0 +1,618 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for bc_encode_fast.blood
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn bce_t_rgb565_unpack(c: u16) -> (u32, u32, u32) {
+    let v = c.to_u32()
+    let r5 = (v >> 11u32) & 0x1Fu32
+    let g6 = (v >> 5u32) & 0x3Fu32
+    let b5 = v & 0x1Fu32
+    let r = (r5 << 3u32) | (r5 >> 2u32)
+    let g = (g6 << 2u32) | (g6 >> 4u32)
+    let b = (b5 << 3u32) | (b5 >> 2u32)
+    (r, g, b)
+}
+
+// Decodes an 8-byte BC1 block to 16 RGBA8 pixels following the RSX decoder's
+// RGB565 expansion and 4-color / 3-color palette rules.
+@overflow(wrap)
+priv fn bce_t_decode_bc1_block(block: [u8], mut out_rgba: [u8]) {
+    let c0 = std.bytes.load_u16_le(block, 0u64)
+    let c1 = std.bytes.load_u16_le(block, 2u64)
+    let (r0, g0, b0) = bce_t_rgb565_unpack(c0)
+    let (r1, g1, b1) = bce_t_rgb565_unpack(c1)
+    let pal: [u32; 4] = [0u32; 4]
+    pal[0] = r0 | (g0 << 8u32) | (b0 << 16u32) | 0xFF000000u32
+    pal[1] = r1 | (g1 << 8u32) | (b1 << 16u32) | 0xFF000000u32
+    if c0 > c1 {
+        let r2 = (2u32 * r0 + r1 + 1u32) / 3u32
+        let g2 = (2u32 * g0 + g1 + 1u32) / 3u32
+        let b2 = (2u32 * b0 + b1 + 1u32) / 3u32
+        let r3 = (r0 + 2u32 * r1 + 1u32) / 3u32
+        let g3 = (g0 + 2u32 * g1 + 1u32) / 3u32
+        let b3 = (b0 + 2u32 * b1 + 1u32) / 3u32
+        pal[2] = r2 | (g2 << 8u32) | (b2 << 16u32) | 0xFF000000u32
+        pal[3] = r3 | (g3 << 8u32) | (b3 << 16u32) | 0xFF000000u32
+    } else {
+        let r2 = (r0 + r1) >> 1u32
+        let g2 = (g0 + g1) >> 1u32
+        let b2 = (b0 + b1) >> 1u32
+        pal[2] = r2 | (g2 << 8u32) | (b2 << 16u32) | 0xFF000000u32
+        pal[3] = 0u32
+    }
+    let bits = std.bytes.load_u32_le(block, 4u64)
+    let k: u64 = 0u64
+    while k < 16u64 {
+        let idx = ((bits >> (k.to_u32() * 2u32)) & 3u32).to_u64()
+        let p = pal[idx]
+        let off = k * 4u64
+        out_rgba[off] = (p & 0xFFu32).to_u8()
+        out_rgba[off + 1u64] = ((p >> 8u32) & 0xFFu32).to_u8()
+        out_rgba[off + 2u64] = ((p >> 16u32) & 0xFFu32).to_u8()
+        out_rgba[off + 3u64] = ((p >> 24u32) & 0xFFu32).to_u8()
+        k += 1u64
+    }
+}
+
+// Decodes an 8-byte BC4 block to 16 single-channel values.
+@overflow(wrap)
+priv fn bce_t_decode_bc4_block(block: [u8], mut out_vals: [u8]) {
+    let a0 = block[0].to_u32()
+    let a1 = block[1].to_u32()
+    let pal: [u32; 8] = [0u32; 8]
+    if a0 > a1 {
+        pal[0] = a0
+        pal[1] = a1
+        pal[2] = (6u32 * a0 + a1) / 7u32
+        pal[3] = (5u32 * a0 + 2u32 * a1) / 7u32
+        pal[4] = (4u32 * a0 + 3u32 * a1) / 7u32
+        pal[5] = (3u32 * a0 + 4u32 * a1) / 7u32
+        pal[6] = (2u32 * a0 + 5u32 * a1) / 7u32
+        pal[7] = (a0 + 6u32 * a1) / 7u32
+    } else if a0 < a1 {
+        pal[0] = a0
+        pal[1] = a1
+        pal[2] = (4u32 * a0 + a1) / 5u32
+        pal[3] = (3u32 * a0 + 2u32 * a1) / 5u32
+        pal[4] = (2u32 * a0 + 3u32 * a1) / 5u32
+        pal[5] = (a0 + 4u32 * a1) / 5u32
+        pal[6] = 0u32
+        pal[7] = 255u32
+    } else {
+        let j: u64 = 0u64
+        while j < 8u64 {
+            pal[j] = a0
+            j += 1u64
+        }
+    }
+    let word = std.bytes.load_u64_le(block, 0u64)
+    let bits = word >> 16u64
+    let k: u64 = 0u64
+    while k < 16u64 {
+        let idx = (bits >> (k * 3u64)) & 7u64
+        out_vals[k] = pal[idx].to_u8()
+        k += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn bce_t_rmse_from_sse(sse: i64, channels: u32, samples: u32) -> f64 {
+    let denom = (channels.to_u64() * samples.to_u64()).to_f64()
+    std.f64.sqrt(sse.to_f64() / denom)
+}
+
+@overflow(wrap)
+priv fn bce_t_u8_sse_error(a: [u8], b: [u8], count: u32) -> i64 {
+    let sse: i64 = 0i64
+    let i: u64 = 0u64
+    let n = count.to_u64()
+    while i < n {
+        let d = a[i].to_i64() - b[i].to_i64()
+        sse += d * d
+        i += 1u64
+    }
+    sse
+}
+
+@overflow(wrap)
+priv fn bce_t_all_eq(buf: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn bce_t_range_eq(buf: [u8], from: u64, to: u64, value: u8) -> bool {
+    let i = from
+    while i < to {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// BC1 solid-color blocks
+// ----------------------------------------------------------------------------
+
+test "bc_encode bc1 solid color blocks decode with zero error" {
+    // RGB565-exact colors: black, white, primaries, and a mixed mid-tone.
+    let colors: [u8; 18] = [
+        0u8, 0u8, 0u8,
+        255u8, 255u8, 255u8,
+        255u8, 0u8, 0u8,
+        0u8, 255u8, 0u8,
+        0u8, 0u8, 255u8,
+        132u8, 130u8, 132u8,
+    ]
+    let c: u64 = 0u64
+    while c < 6u64 {
+        let rgba: [u8; 64] = [0u8; 64]
+        let i: u64 = 0u64
+        while i < 16u64 {
+            let off = i * 4u64
+            let co = c * 3u64
+            rgba[off] = colors[co]
+            rgba[off + 1u64] = colors[co + 1u64]
+            rgba[off + 2u64] = colors[co + 2u64]
+            rgba[off + 3u64] = 255u8
+            i += 1u64
+        }
+
+        let block: [u8; 8] = [0xA5u8; 8]
+        assert native_rsx_bc1_encode_block(rgba, mut block) == 1i32
+        // Constant block: c0 == c1 and an all-zero selector word.
+        assert block[0] == block[2]
+        assert block[1] == block[3]
+        assert block[4] == 0u8 && block[5] == 0u8
+        assert block[6] == 0u8 && block[7] == 0u8
+        if c == 0u64 {
+            assert block[0] == 0u8 && block[1] == 0u8
+        }
+        if c == 1u64 {
+            assert block[0] == 0xFFu8 && block[1] == 0xFFu8
+        }
+
+        let decoded: [u8; 64] = [0u8; 64]
+        bce_t_decode_bc1_block(block, mut decoded)
+        assert native_rsx_rgba8_sse_error(rgba, decoded, 16u32) == 0i64
+        c += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// BC1 two-color and smooth-gradient blocks
+// ----------------------------------------------------------------------------
+
+test "bc_encode bc1 two-color and gradient blocks decode with low RMSE" {
+    // Black/white checkerboard: bounding-box inset yields RMSE 16.
+    let bw: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let off = i * 4u64
+        let v: u8 = if (i & 1u64) != 0u64 { 255u8 } else { 0u8 }
+        bw[off] = v
+        bw[off + 1u64] = v
+        bw[off + 2u64] = v
+        bw[off + 3u64] = 255u8
+        i += 1u64
+    }
+    let bw_block: [u8; 8] = [0u8; 8]
+    assert native_rsx_bc1_encode_block(bw, mut bw_block) == 1i32
+    let bw_c0 = std.bytes.load_u16_le(bw_block, 0u64)
+    let bw_c1 = std.bytes.load_u16_le(bw_block, 2u64)
+    assert bw_c0 > bw_c1
+    let bw_dec: [u8; 64] = [0u8; 64]
+    bce_t_decode_bc1_block(bw_block, mut bw_dec)
+    let bw_sse = native_rsx_rgba8_sse_error(bw, bw_dec, 16u32)
+    assert bw_sse >= 0i64
+    assert bce_t_rmse_from_sse(bw_sse, 3u32, 16u32) < 18.0f64
+
+    // Two RGB565-exact colors within a 15-level range have zero inset and
+    // decode exactly at both endpoints.
+    let exact: [u8; 64] = [0u8; 64]
+    let j: u64 = 0u64
+    while j < 16u64 {
+        let off = j * 4u64
+        if (j & 1u64) == 0u64 {
+            exact[off] = 132u8
+            exact[off + 1u64] = 130u8
+            exact[off + 2u64] = 132u8
+        } else {
+            exact[off] = 140u8
+            exact[off + 1u64] = 134u8
+            exact[off + 2u64] = 140u8
+        }
+        exact[off + 3u64] = 255u8
+        j += 1u64
+    }
+    let ex_block: [u8; 8] = [0u8; 8]
+    assert native_rsx_bc1_encode_block(exact, mut ex_block) == 1i32
+    let ex_dec: [u8; 64] = [0u8; 64]
+    bce_t_decode_bc1_block(ex_block, mut ex_dec)
+    assert native_rsx_rgba8_sse_error(exact, ex_dec, 16u32) == 0i64
+
+    // Smooth 4x4 diagonal gradient.
+    let grad: [u8; 64] = [0u8; 64]
+    let k: u64 = 0u64
+    while k < 16u64 {
+        let off = k * 4u64
+        grad[off] = (40u64 + k * 10u64).to_u8()
+        grad[off + 1u64] = (60u64 + k * 8u64).to_u8()
+        grad[off + 2u64] = (70u64 + k * 9u64).to_u8()
+        grad[off + 3u64] = 255u8
+        k += 1u64
+    }
+    let g_block: [u8; 8] = [0u8; 8]
+    assert native_rsx_bc1_encode_block(grad, mut g_block) == 1i32
+    let g_c0 = std.bytes.load_u16_le(g_block, 0u64)
+    let g_c1 = std.bytes.load_u16_le(g_block, 2u64)
+    assert g_c0 > g_c1
+    let g_dec: [u8; 64] = [0u8; 64]
+    bce_t_decode_bc1_block(g_block, mut g_dec)
+    let g_sse = native_rsx_rgba8_sse_error(grad, g_dec, 16u32)
+    assert g_sse >= 0i64
+    assert bce_t_rmse_from_sse(g_sse, 3u32, 16u32) < 12.0f64
+}
+
+// ----------------------------------------------------------------------------
+// BC1 arbitrary rectangle encoding
+// ----------------------------------------------------------------------------
+
+test "bc_encode bc1 rect 5x6 clamps edges and honors pitch" {
+    let width: u32 = 5u32
+    let height: u32 = 6u32
+    let pitch: u32 = 28u32 // 20 row bytes + 8 bytes of padding
+
+    // Solid RGB565-exact 5x6 image decodes exactly across the full 8x8 block
+    // grid (edge clamping repeats the last column and row).
+    let src: [u8; 168] = [0xA5u8; 168]
+    let y: u64 = 0u64
+    while y < 6u64 {
+        let x: u64 = 0u64
+        while x < 5u64 {
+            let off = y * 28u64 + x * 4u64
+            src[off] = 132u8
+            src[off + 1u64] = 130u8
+            src[off + 2u64] = 132u8
+            src[off + 3u64] = 255u8
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let dst: [u8; 40] = [0xA5u8; 40]
+    assert native_rsx_bc1_encode_rgba8_rect(src, width, height, pitch, mut dst) == 4i32
+    assert bce_t_range_eq(dst, 32u64, 40u64, 0xA5u8)
+
+    let img: [u8; 256] = [0u8; 256]
+    let by: u64 = 0u64
+    while by < 2u64 {
+        let bx: u64 = 0u64
+        while bx < 2u64 {
+            let bo = (by * 2u64 + bx) * 8u64
+            let block = dst[bo..bo + 8u64]
+            let dec: [u8; 64] = [0u8; 64]
+            bce_t_decode_bc1_block(block, mut dec)
+            let py: u64 = 0u64
+            while py < 4u64 {
+                let px: u64 = 0u64
+                while px < 4u64 {
+                    let so = (py * 4u64 + px) * 4u64
+                    let doff = ((by * 4u64 + py) * 8u64 + (bx * 4u64 + px)) * 4u64
+                    img[doff] = dec[so]
+                    img[doff + 1u64] = dec[so + 1u64]
+                    img[doff + 2u64] = dec[so + 2u64]
+                    img[doff + 3u64] = dec[so + 3u64]
+                    px += 1u64
+                }
+                py += 1u64
+            }
+            bx += 1u64
+        }
+        by += 1u64
+    }
+    let p: u64 = 0u64
+    while p < 64u64 {
+        let off = p * 4u64
+        assert img[off] == 132u8 && img[off + 1u64] == 130u8
+        assert img[off + 2u64] == 132u8 && img[off + 3u64] == 255u8
+        p += 1u64
+    }
+
+    // Smooth gradient 5x6 image: decode all four blocks and compare against
+    // the clamped source pixels for low overall RMSE.
+    let gsrc: [u8; 168] = [0xA5u8; 168]
+    let gy: u64 = 0u64
+    while gy < 6u64 {
+        let gx: u64 = 0u64
+        while gx < 5u64 {
+            let off = gy * 28u64 + gx * 4u64
+            gsrc[off] = (30u64 + gx * 20u64 + gy * 8u64).to_u8()
+            gsrc[off + 1u64] = (50u64 + gx * 10u64 + gy * 12u64).to_u8()
+            gsrc[off + 2u64] = (200u64 - gx * 12u64 - gy * 10u64).to_u8()
+            gsrc[off + 3u64] = 255u8
+            gx += 1u64
+        }
+        gy += 1u64
+    }
+    let gdst: [u8; 32] = [0u8; 32]
+    assert native_rsx_bc1_encode_rgba8_rect(gsrc, width, height, pitch, mut gdst) == 4i32
+
+    let total_sse: i64 = 0i64
+    let gby: u64 = 0u64
+    while gby < 2u64 {
+        let gbx: u64 = 0u64
+        while gbx < 2u64 {
+            let bo = (gby * 2u64 + gbx) * 8u64
+            let block = gdst[bo..bo + 8u64]
+            let dec: [u8; 64] = [0u8; 64]
+            bce_t_decode_bc1_block(block, mut dec)
+            let refb: [u8; 64] = [0u8; 64]
+            let py: u64 = 0u64
+            while py < 4u64 {
+                let yy = gby * 4u64 + py
+                let sy = if yy < 6u64 { yy } else { 5u64 }
+                let px: u64 = 0u64
+                while px < 4u64 {
+                    let xx = gbx * 4u64 + px
+                    let sx = if xx < 5u64 { xx } else { 4u64 }
+                    let so = sy * 28u64 + sx * 4u64
+                    let ro = (py * 4u64 + px) * 4u64
+                    refb[ro] = gsrc[so]
+                    refb[ro + 1u64] = gsrc[so + 1u64]
+                    refb[ro + 2u64] = gsrc[so + 2u64]
+                    refb[ro + 3u64] = gsrc[so + 3u64]
+                    px += 1u64
+                }
+                py += 1u64
+            }
+            let s = native_rsx_rgba8_sse_error(dec, refb, 16u32)
+            assert s >= 0i64
+            total_sse += s
+            gbx += 1u64
+        }
+        gby += 1u64
+    }
+    assert bce_t_rmse_from_sse(total_sse, 3u32, 64u32) < 15.0f64
+}
+
+// ----------------------------------------------------------------------------
+// BC4 ramp and constant blocks
+// ----------------------------------------------------------------------------
+
+test "bc_encode bc4 ramp and constant blocks decode within error" {
+    // Constant block: a0 == a1 and all indices zero.
+    let flat: [u8; 16] = [137u8; 16]
+    let flat_block: [u8; 8] = [0xA5u8; 8]
+    assert native_rsx_bc4_encode_block(flat, mut flat_block) == 1i32
+    assert flat_block[0] == 137u8 && flat_block[1] == 137u8
+    assert flat_block[2] == 0u8 && flat_block[3] == 0u8
+    assert flat_block[4] == 0u8 && flat_block[5] == 0u8
+    assert flat_block[6] == 0u8 && flat_block[7] == 0u8
+    let flat_dec: [u8; 16] = [0u8; 16]
+    bce_t_decode_bc4_block(flat_block, mut flat_dec)
+    let fi: u64 = 0u64
+    while fi < 16u64 {
+        assert flat_dec[fi] == 137u8
+        fi += 1u64
+    }
+
+    // Two-value block with a known 3-bit little-endian index stream:
+    // texels 0..7 select endpoint 0 (200), texels 8..15 select endpoint 1 (60).
+    let two: [u8; 16] = [
+        200u8, 200u8, 200u8, 200u8, 200u8, 200u8, 200u8, 200u8,
+        60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8, 60u8,
+    ]
+    let two_block: [u8; 8] = [0u8; 8]
+    assert native_rsx_bc4_encode_block(two, mut two_block) == 1i32
+    assert two_block[0] == 200u8 && two_block[1] == 60u8
+    assert two_block[2] == 0u8 && two_block[3] == 0u8
+    assert two_block[4] == 0u8 && two_block[5] == 0x49u8
+    assert two_block[6] == 0x92u8 && two_block[7] == 0x24u8
+    let two_dec: [u8; 16] = [0u8; 16]
+    bce_t_decode_bc4_block(two_block, mut two_dec)
+    assert bce_t_u8_sse_error(two, two_dec, 16u32) == 0i64
+
+    // Full-range ramp exercises 8-level interpolation and index packing.
+    let ramp: [u8; 16] = [0u8; 16]
+    let ri: u64 = 0u64
+    while ri < 16u64 {
+        ramp[ri] = (ri * 17u64).to_u8()
+        ri += 1u64
+    }
+    let ramp_block: [u8; 8] = [0u8; 8]
+    assert native_rsx_bc4_encode_block(ramp, mut ramp_block) == 1i32
+    assert ramp_block[0] == 255u8 && ramp_block[1] == 0u8
+    let ramp_dec: [u8; 16] = [0u8; 16]
+    bce_t_decode_bc4_block(ramp_block, mut ramp_dec)
+    let ramp_sse = bce_t_u8_sse_error(ramp, ramp_dec, 16u32)
+    assert ramp_sse >= 0i64
+    assert bce_t_rmse_from_sse(ramp_sse, 1u32, 16u32) < 15.0f64
+}
+
+// ----------------------------------------------------------------------------
+// RGBA8 RGB SSE metric
+// ----------------------------------------------------------------------------
+
+test "bc_encode rgba8 sse metric is exact and ignores alpha" {
+    let a: [u8; 16] = [
+        10u8, 20u8, 30u8, 1u8,
+        0u8, 0u8, 0u8, 255u8,
+        100u8, 150u8, 200u8, 7u8,
+        50u8, 60u8, 70u8, 80u8,
+    ]
+    let b: [u8; 16] = [
+        13u8, 18u8, 30u8, 250u8,
+        255u8, 255u8, 255u8, 0u8,
+        100u8, 150u8, 200u8, 99u8,
+        60u8, 70u8, 80u8, 1u8,
+    ]
+    // 13 + 195075 + 0 + 300 = 195388; alpha deltas are ignored.
+    assert native_rsx_rgba8_sse_error(a, b, 4u32) == 195388i64
+    assert native_rsx_rgba8_sse_error(b, a, 4u32) == 195388i64
+    assert native_rsx_rgba8_sse_error(a, b, 1u32) == 13i64
+    assert native_rsx_rgba8_sse_error(a, b, 2u32) == 195088i64
+    assert native_rsx_rgba8_sse_error(a, b, 0u32) == 0i64
+
+    let short: [u8; 15] = [0u8; 15]
+    assert native_rsx_rgba8_sse_error(short, b, 4u32) == -1i64
+    assert native_rsx_rgba8_sse_error(a, short, 4u32) == -1i64
+    assert native_rsx_rgba8_sse_error(a, b, 5u32) == -1i64
+}
+
+// ----------------------------------------------------------------------------
+// Bounds and invalid-argument rejection (nothing is written on failure)
+// ----------------------------------------------------------------------------
+
+test "bc_encode kernels reject oob inputs without writing outputs" {
+    // BC1 block: undersized input/output and exact success with output guard.
+    let src63: [u8; 63] = [0u8; 63]
+    let src64: [u8; 64] = [0x40u8; 64]
+    let out8: [u8; 8] = [0xA5u8; 8]
+    let out7: [u8; 7] = [0xA5u8; 7]
+    assert native_rsx_bc1_encode_block(src63, mut out8) == -1i32
+    assert bce_t_all_eq(out8, 0xA5u8)
+    assert native_rsx_bc1_encode_block(src64, mut out7) == -1i32
+    assert bce_t_all_eq(out7, 0xA5u8)
+    let out16: [u8; 16] = [0xA5u8; 16]
+    assert native_rsx_bc1_encode_block(src64, mut out16) == 1i32
+    assert bce_t_range_eq(out16, 8u64, 16u64, 0xA5u8)
+
+    // BC4 block: undersized input/output and exact success with output guard.
+    let vals15: [u8; 15] = [7u8; 15]
+    let vals16: [u8; 16] = [7u8; 16]
+    let b4_out8: [u8; 8] = [0xA5u8; 8]
+    let b4_out7: [u8; 7] = [0xA5u8; 7]
+    assert native_rsx_bc4_encode_block(vals15, mut b4_out8) == -1i32
+    assert bce_t_all_eq(b4_out8, 0xA5u8)
+    assert native_rsx_bc4_encode_block(vals16, mut b4_out7) == -1i32
+    assert bce_t_all_eq(b4_out7, 0xA5u8)
+    let b4_out16: [u8; 16] = [0xA5u8; 16]
+    assert native_rsx_bc4_encode_block(vals16, mut b4_out16) == 1i32
+    assert b4_out16[0] == 7u8 && b4_out16[1] == 7u8
+    assert bce_t_range_eq(b4_out16, 8u64, 16u64, 0xA5u8)
+
+    // Rect: zero dimensions write nothing and succeed with zero blocks.
+    let small: [u8; 16] = [0u8; 16]
+    let rsrc: [u8; 140] = [0x80u8; 140]
+    let rdst: [u8; 40] = [0xA5u8; 40]
+    assert native_rsx_bc1_encode_rgba8_rect(small, 0u32, 6u32, 24u32, mut rdst) == 0i32
+    assert bce_t_all_eq(rdst, 0xA5u8)
+    assert native_rsx_bc1_encode_rgba8_rect(small, 5u32, 0u32, 24u32, mut rdst) == 0i32
+    assert bce_t_all_eq(rdst, 0xA5u8)
+
+    // Rect: pitch smaller than row bytes.
+    assert native_rsx_bc1_encode_rgba8_rect(rsrc, 5u32, 6u32, 19u32, mut rdst) == -1i32
+    assert bce_t_all_eq(rdst, 0xA5u8)
+    // Rect: source one byte short.
+    let rsrc139: [u8; 139] = [0x80u8; 139]
+    assert native_rsx_bc1_encode_rgba8_rect(rsrc139, 5u32, 6u32, 24u32, mut rdst) == -1i32
+    assert bce_t_all_eq(rdst, 0xA5u8)
+    // Rect: destination one byte short.
+    let rdst31: [u8; 31] = [0xA5u8; 31]
+    assert native_rsx_bc1_encode_rgba8_rect(rsrc, 5u32, 6u32, 24u32, mut rdst31) == -1i32
+    assert bce_t_all_eq(rdst31, 0xA5u8)
+    // Rect: huge dimensions and huge pitch are rejected without overflow.
+    assert native_rsx_bc1_encode_rgba8_rect(
+        small,
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+        mut rdst,
+    ) == -1i32
+    assert bce_t_all_eq(rdst, 0xA5u8)
+    assert native_rsx_bc1_encode_rgba8_rect(small, 1u32, 2u32, 0xFFFFFFFFu32, mut rdst) == -1i32
+    assert bce_t_all_eq(rdst, 0xA5u8)
+
+    // Rect: exact bounds succeed, write four blocks, and leave guard bytes.
+    assert native_rsx_bc1_encode_rgba8_rect(rsrc, 5u32, 6u32, 24u32, mut rdst) == 4i32
+    assert bce_t_range_eq(rdst, 32u64, 40u64, 0xA5u8)
+
+    // Rect: minimal 1x1 image expands to one constant block.
+    let one: [u8; 4] = [132u8, 130u8, 132u8, 255u8]
+    let one_dst: [u8; 8] = [0u8; 8]
+    assert native_rsx_bc1_encode_rgba8_rect(one, 1u32, 1u32, 4u32, mut one_dst) == 1i32
+    let one_dec: [u8; 64] = [0u8; 64]
+    bce_t_decode_bc1_block(one_dst, mut one_dec)
+    let oi: u64 = 0u64
+    while oi < 16u64 {
+        let off = oi * 4u64
+        assert one_dec[off] == 132u8 && one_dec[off + 1u64] == 130u8
+        assert one_dec[off + 2u64] == 132u8 && one_dec[off + 3u64] == 255u8
+        oi += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn bce_t_zero_alloc_bc1_block(rgba16: [u8], mut out_block: [u8]) -> i32 {
+    native_rsx_bc1_encode_block(rgba16, mut out_block)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bce_t_zero_alloc_bc1_rect(
+    src: [u8],
+    width: u32,
+    height: u32,
+    src_pitch: u32,
+    mut dst: [u8],
+) -> i32 {
+    native_rsx_bc1_encode_rgba8_rect(src, width, height, src_pitch, mut dst)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bce_t_zero_alloc_bc4_block(vals16: [u8], mut out_block: [u8]) -> i32 {
+    native_rsx_bc4_encode_block(vals16, mut out_block)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bce_t_zero_alloc_sse(a: [u8], b: [u8], pixel_count: u32) -> i64 {
+    native_rsx_rgba8_sse_error(a, b, pixel_count)
+}
+
+test "bc_encode kernels run under @budget(max_heap_allocs: 0)" {
+    // BC1 block: solid RGB565-exact color decodes with zero error.
+    let rgba: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let off = i * 4u64
+        rgba[off] = 132u8
+        rgba[off + 1u64] = 130u8
+        rgba[off + 2u64] = 132u8
+        rgba[off + 3u64] = 255u8
+        i += 1u64
+    }
+    let block: [u8; 8] = [0u8; 8]
+    assert bce_t_zero_alloc_bc1_block(rgba, mut block) == 1i32
+    let decoded: [u8; 64] = [0u8; 64]
+    bce_t_decode_bc1_block(block, mut decoded)
+    assert bce_t_zero_alloc_sse(rgba, decoded, 16u32) == 0i64
+
+    // BC1 rect: 5x6 image with padded pitch.
+    let rsrc: [u8; 140] = [0x80u8; 140]
+    let rdst: [u8; 32] = [0u8; 32]
+    assert bce_t_zero_alloc_bc1_rect(rsrc, 5u32, 6u32, 24u32, mut rdst) == 4i32
+
+    // BC4 block: ramp.
+    let vals: [u8; 16] = [
+        0u8, 17u8, 34u8, 51u8, 68u8, 85u8, 102u8, 119u8,
+        136u8, 153u8, 170u8, 187u8, 204u8, 221u8, 238u8, 255u8,
+    ]
+    let b4: [u8; 8] = [0u8; 8]
+    assert bce_t_zero_alloc_bc4_block(vals, mut b4) == 1i32
+    assert b4[0] == 255u8 && b4[1] == 0u8
+}

@@ -59,6 +59,12 @@ static inline __attribute__((always_inline)) __m128 e9_ptr_ld_f(const uint8_t* _
     return spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(raw, e9_bswap_mask())));
 }
 
+/* Convert raw big-endian 32-bit lanes to SPU float lanes (bswap + xfq).
+ * Both ops are per-32-bit-lane, so this commutes with 4x4 transposes. */
+static inline __attribute__((always_inline)) __m128 e9_bswap_xfq_ps(__m128 raw_bits) {
+    return spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(_mm_castps_si128(raw_bits), e9_bswap_mask())));
+}
+
 /* Raw 16-byte big-endian SPU LS load without float clamping (for bit-copy / integer). */
 static inline __attribute__((always_inline)) __m128i e9_ls_ld_i(const uint8_t* __restrict ls, uint32_t addr) {
     __m128i raw = _mm_load_si128((const __m128i*)(ls + (addr & 0x3FFF0u)));
@@ -74,6 +80,13 @@ static inline __attribute__((always_inline)) __m128i e9_ls_ld_raw(const uint8_t*
 static inline __attribute__((always_inline)) uint32_t e9_ls_ld_be32(const uint8_t* __restrict ls, uint32_t addr) {
     uint32_t v;
     memcpy(&v, ls + (addr & 0x3FFF0u), 4);
+    return __builtin_bswap32(v);
+}
+
+/* Unmasked variant for callers that already applied the 0x3FFF0 mask. */
+static inline __attribute__((always_inline)) uint32_t e9_ptr_ld_be32(const uint8_t* __restrict p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
     return __builtin_bswap32(v);
 }
 
@@ -160,6 +173,13 @@ static inline __attribute__((always_inline)) __m256 e9_ld_pair_f(const uint8_t* 
     __m128i hi = _mm_load_si128((const __m128i*)p1);
     __m256i v = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
     return e9_xfq256(_mm256_castsi256_ps(_mm256_shuffle_epi8(v, e9_bswap_mask256())));
+}
+
+/* Load 32 contiguous raw bytes as two big-endian quadwords with one 256-bit
+ * bswap+xfq (used when two adjacent 16-byte LS records can be fetched as a pair). */
+static inline __attribute__((always_inline)) __m256 e9_ptr_ld_f256(const uint8_t* __restrict p) {
+    __m256i raw = _mm256_loadu_si256((const __m256i*)p);
+    return e9_xfq256(_mm256_castsi256_ps(_mm256_shuffle_epi8(raw, e9_bswap_mask256())));
 }
 
 static inline __attribute__((always_inline)) void e9_st_pair_f(uint8_t* __restrict p0, uint8_t* __restrict p1, __m256 v) {
@@ -383,9 +403,10 @@ __attribute__((noinline)) static int spu_nk_e9D68_80B8_args(
     if (dst_addr != src_addr && dst_addr < src_addr + span && src_addr < dst_addr + span) return 0;
     if (dst_addr < mat_addr + 48u && mat_addr < dst_addr + span) return 0;
 
-    __m128 m0 = e9_ls_ld_f(ls, mat_addr + 0u);
-    __m128 m1 = e9_ls_ld_f(ls, mat_addr + 16u);
-    __m128 m2 = e9_ls_ld_f(ls, mat_addr + 32u);
+    const uint8_t* mp = ls + mat_addr;
+    __m128 m0 = e9_ptr_ld_f(mp + 0u);
+    __m128 m1 = e9_ptr_ld_f(mp + 16u);
+    __m128 m2 = e9_ptr_ld_f(mp + 32u);
     __m128 m3 = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
     __m128 c0, c1, c2, c3;
     e9_transpose4(m0, m1, m2, m3, &c0, &c1, &c2, &c3);
@@ -523,9 +544,10 @@ __attribute__((noinline)) static int spu_nk_e9D68_8248_args(
     if (dst_addr < src2_addr + span48 && src2_addr < dst_addr + span64) return 0;
     if (dst_addr < pmat_addr + 48u    && pmat_addr < dst_addr + span64) return 0;
 
-    __m128 p0 = e9_ls_ld_f(ls, pmat_addr + 0u);
-    __m128 p1 = e9_ls_ld_f(ls, pmat_addr + 16u);
-    __m128 p2 = e9_ls_ld_f(ls, pmat_addr + 32u);
+    const uint8_t* pm = ls + pmat_addr;
+    __m128 p0 = e9_ptr_ld_f(pm + 0u);
+    __m128 p1 = e9_ptr_ld_f(pm + 16u);
+    __m128 p2 = e9_ptr_ld_f(pm + 32u);
 
     const uint8_t* sp1 = ls + src1_addr;
     const uint8_t* sp2 = ls + src2_addr;
@@ -697,24 +719,42 @@ static inline __attribute__((always_inline)) void e9_9C18_quat_to_mat(
 {
     const __m128 ones = _mm_set1_ps(1.0f);
 
+    /* Transpose raw big-endian quadwords first, then bswap+xfq only the live rows:
+     * both bswap and xfq are per-32-bit-lane, so they commute with the transpose.
+     * Avoids 1 bswap + 2 mins each for l_t and w_sc (dead w row). */
     __m128 qx, qy, qz, qw;
     e9_transpose4(
-        e9_ls_ld_f(ls, l_q + lo0), e9_ls_ld_f(ls, l_q + lo1),
-        e9_ls_ld_f(ls, l_q + lo2), e9_ls_ld_f(ls, l_q + lo3),
+        _mm_castsi128_ps(e9_ls_ld_raw(ls, l_q + lo0)),
+        _mm_castsi128_ps(e9_ls_ld_raw(ls, l_q + lo1)),
+        _mm_castsi128_ps(e9_ls_ld_raw(ls, l_q + lo2)),
+        _mm_castsi128_ps(e9_ls_ld_raw(ls, l_q + lo3)),
         &qx, &qy, &qz, &qw);
+    qx = e9_bswap_xfq_ps(qx);
+    qy = e9_bswap_xfq_ps(qy);
+    qz = e9_bswap_xfq_ps(qz);
+    qw = e9_bswap_xfq_ps(qw);
 
-    /* Apply bswap+xfq on load for full load ILP; e9_transpose4_3 skips the dead w row. */
     __m128 tx, ty, tz;
     e9_transpose4_3(
-        e9_ls_ld_f(ls, l_t + lo0), e9_ls_ld_f(ls, l_t + lo1),
-        e9_ls_ld_f(ls, l_t + lo2), e9_ls_ld_f(ls, l_t + lo3),
+        _mm_castsi128_ps(e9_ls_ld_raw(ls, l_t + lo0)),
+        _mm_castsi128_ps(e9_ls_ld_raw(ls, l_t + lo1)),
+        _mm_castsi128_ps(e9_ls_ld_raw(ls, l_t + lo2)),
+        _mm_castsi128_ps(e9_ls_ld_raw(ls, l_t + lo3)),
         &tx, &ty, &tz);
+    tx = e9_bswap_xfq_ps(tx);
+    ty = e9_bswap_xfq_ps(ty);
+    tz = e9_bswap_xfq_ps(tz);
 
     __m128 psx, psy, psz;
     e9_transpose4_3(
-        e9_ls_ld_f(ls, w_sc + po0), e9_ls_ld_f(ls, w_sc + po1),
-        e9_ls_ld_f(ls, w_sc + po2), e9_ls_ld_f(ls, w_sc + po3),
+        _mm_castsi128_ps(e9_ls_ld_raw(ls, w_sc + po0)),
+        _mm_castsi128_ps(e9_ls_ld_raw(ls, w_sc + po1)),
+        _mm_castsi128_ps(e9_ls_ld_raw(ls, w_sc + po2)),
+        _mm_castsi128_ps(e9_ls_ld_raw(ls, w_sc + po3)),
         &psx, &psy, &psz);
+    psx = e9_bswap_xfq_ps(psx);
+    psy = e9_bswap_xfq_ps(psy);
+    psz = e9_bswap_xfq_ps(psz);
 
     __m128 esx = _mm_blendv_ps(psx, ones, flag);
     __m128 esy = _mm_blendv_ps(psy, ones, flag);
@@ -913,17 +953,31 @@ __attribute__((noinline)) static int spu_nk_e9D68_9C18_args(
         e9_ls_st_raw(ls, w_sc + co3, sc3);
 
 #ifdef __AVX2__
-        /* Fuse w_r0 (low 128b) + w_r1 (high 128b) into a single YMM pass (disjoint mod-64 proof). */
+        /* Fuse w_r0 (low 128b) + w_r1 (high 128b) into a single YMM pass (disjoint mod-64 proof).
+         * w_r1 == w_r0 + 16, so each parent row pair is 32 contiguous bytes unless it wraps LS. */
         {
             const __m256i ybswap = e9_bswap_mask256();
-            __m256 a = e9_pair_ps(_mm_castsi128_ps(e9_ls_ld_raw(ls, w_r0 + po0)),
-                                  _mm_castsi128_ps(e9_ls_ld_raw(ls, w_r1 + po0)));
-            __m256 c_b = e9_pair_ps(_mm_castsi128_ps(e9_ls_ld_raw(ls, w_r0 + po1)),
-                                    _mm_castsi128_ps(e9_ls_ld_raw(ls, w_r1 + po1)));
-            __m256 c_c = e9_pair_ps(_mm_castsi128_ps(e9_ls_ld_raw(ls, w_r0 + po2)),
-                                    _mm_castsi128_ps(e9_ls_ld_raw(ls, w_r1 + po2)));
-            __m256 c_d = e9_pair_ps(_mm_castsi128_ps(e9_ls_ld_raw(ls, w_r0 + po3)),
-                                    _mm_castsi128_ps(e9_ls_ld_raw(ls, w_r1 + po3)));
+            const uint32_t a0 = (w_r0 + po0) & 0x3FFF0u;
+            const uint32_t a1 = (w_r0 + po1) & 0x3FFF0u;
+            const uint32_t a2 = (w_r0 + po2) & 0x3FFF0u;
+            const uint32_t a3 = (w_r0 + po3) & 0x3FFF0u;
+            __m256 a, c_b, c_c, c_d;
+            if (__builtin_expect(a0 <= 0x3FFE0u && a1 <= 0x3FFE0u &&
+                                 a2 <= 0x3FFE0u && a3 <= 0x3FFE0u, 1)) {
+                a   = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i*)(ls + a0)));
+                c_b = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i*)(ls + a1)));
+                c_c = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i*)(ls + a2)));
+                c_d = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i*)(ls + a3)));
+            } else {
+                a = e9_pair_ps(_mm_castsi128_ps(e9_ls_ld_raw(ls, w_r0 + po0)),
+                               _mm_castsi128_ps(e9_ls_ld_raw(ls, w_r1 + po0)));
+                c_b = e9_pair_ps(_mm_castsi128_ps(e9_ls_ld_raw(ls, w_r0 + po1)),
+                                 _mm_castsi128_ps(e9_ls_ld_raw(ls, w_r1 + po1)));
+                c_c = e9_pair_ps(_mm_castsi128_ps(e9_ls_ld_raw(ls, w_r0 + po2)),
+                                 _mm_castsi128_ps(e9_ls_ld_raw(ls, w_r1 + po2)));
+                c_d = e9_pair_ps(_mm_castsi128_ps(e9_ls_ld_raw(ls, w_r0 + po3)),
+                                 _mm_castsi128_ps(e9_ls_ld_raw(ls, w_r1 + po3)));
+            }
             __m256 px, py, pz, pw, o0, o1, o2, o3;
             e9_transpose4_256(a, c_b, c_c, c_d, &px, &py, &pz, &pw);
             px = e9_xfq256(_mm256_castsi256_ps(_mm256_shuffle_epi8(_mm256_castps_si256(px), ybswap)));
@@ -1129,10 +1183,10 @@ __attribute__((noinline)) static int spu_nk_e9D68_C7A0_args(
         (a1) = (dst_base + (uint32_t)_mm_extract_epi32(_oo, 1)) & 0x3FFF0u; \
         (a2) = (dst_base + (uint32_t)_mm_extract_epi32(_oo, 2)) & 0x3FFF0u; \
         (a3) = (dst_base + (uint32_t)_mm_extract_epi32(_oo, 3)) & 0x3FFF0u; \
-        uint32_t _w0 = e9_ls_ld_be32(ls, (a0)); \
-        uint32_t _w1 = e9_ls_ld_be32(ls, (a1)); \
-        uint32_t _w2 = e9_ls_ld_be32(ls, (a2)); \
-        uint32_t _w3 = e9_ls_ld_be32(ls, (a3)); \
+        uint32_t _w0 = e9_ptr_ld_be32(ls + (a0)); \
+        uint32_t _w1 = e9_ptr_ld_be32(ls + (a1)); \
+        uint32_t _w2 = e9_ptr_ld_be32(ls + (a2)); \
+        uint32_t _w3 = e9_ptr_ld_be32(ls + (a3)); \
         (old_dst) = spu__xfq(_mm_castsi128_ps(_mm_setr_epi32((int)_w0, (int)_w1, (int)_w2, (int)_w3))); \
     } while (0)
 
@@ -1451,7 +1505,7 @@ __attribute__((noinline)) static int spu_nk_e9D68_7CC0(spu_context* ctx) {
         r26 = _mm_shuffle_epi8(r4_rev, k_r26_shuf);
 
         uint32_t r5_w0  = (uint32_t)_mm_cvtsi128_si32(r5_v);
-        uint32_t r5_neg = (0u - (r5_w0 & 15u)) & 15u;
+        uint32_t r5_neg = (0u - r5_w0) & 15u;
         uint32_t r28_w0_pre = (b0 >> 1) & 7u;
 
         __m128i r24_eff = _mm_add_epi32(r24_0, _mm_load_si128((const __m128i*)k_r8));
@@ -1476,8 +1530,8 @@ __attribute__((noinline)) static int spu_nk_e9D68_7CC0(spu_context* ctx) {
         {
             __m128i hi16 = _mm_srli_epi32(r25_ah, 16);
             __m128i lo16 = _mm_and_si128(r25_ah, k_ffff);
-            r22 = _mm_add_epi32(_mm_slli_epi32(hi16, 5), _mm_slli_epi32(hi16, 4));
-            r23 = _mm_add_epi32(_mm_slli_epi32(lo16, 5), _mm_slli_epi32(lo16, 4));
+            r22 = _mm_mullo_epi32(hi16, _mm_set1_epi32(48));
+            r23 = _mm_mullo_epi32(lo16, _mm_set1_epi32(48));
         }
 
         r20 = _mm_load_si128((const __m128i*)k_r17_rot[r28_w0_pre]);
@@ -1507,7 +1561,7 @@ __attribute__((noinline)) static int spu_nk_e9D68_7CC0(spu_context* ctx) {
         r26 = _mm_shuffle_epi8(r4_rev, k_r26_shuf);
 
         uint32_t r5_w0  = (uint32_t)_mm_cvtsi128_si32(r5_v);
-        uint32_t r5_neg = (0u - (r5_w0 & 15u)) & 15u;
+        uint32_t r5_neg = (0u - r5_w0) & 15u;
         uint32_t r28_w0_pre = (b0 >> 1) & 7u;
 
         __m128i idx24 = _mm_load_si128((const __m128i*)k_r24_idx[prev_pc_hi]);
@@ -1534,8 +1588,8 @@ __attribute__((noinline)) static int spu_nk_e9D68_7CC0(spu_context* ctx) {
         {
             __m128i hi16 = _mm_srli_epi32(r25_ah, 16);
             __m128i lo16 = _mm_and_si128(r25_ah, k_ffff);
-            r22 = _mm_add_epi32(_mm_slli_epi32(hi16, 5), _mm_slli_epi32(hi16, 4));
-            r23 = _mm_add_epi32(_mm_slli_epi32(lo16, 5), _mm_slli_epi32(lo16, 4));
+            r22 = _mm_mullo_epi32(hi16, _mm_set1_epi32(48));
+            r23 = _mm_mullo_epi32(lo16, _mm_set1_epi32(48));
         }
 
         r20 = _mm_load_si128((const __m128i*)k_r17_rot[r28_w0_pre]);
@@ -1712,6 +1766,80 @@ __attribute__((noinline)) static void e9_d170_slow_dup(
     }
 }
 
+/* One 8-lane mask-table group.  Called with so == k_base in the hot loop so the
+ * source offsets constant-fold; the single clamped tail group uses sh_off. */
+static inline __attribute__((always_inline)) void e9_d170_process_impl(
+    uint8_t* __restrict ls, uint32_t r7, uint32_t dst_base,
+    const uint16_t* so, __m128i h14)
+{
+    __attribute__((aligned(16))) uint16_t ws[8];
+    _mm_store_si128((__m128i*)ws, h14);
+
+    /* O(1) proof of pairwise-distinct destinations: strictly increasing 16-bit offsets
+     * imply distinct dst_base + off mod 0x40000 (since 0x10000 < 0x40000). */
+    const __m128i k_fff0 = _mm_set1_epi16((short)0xFFF0);
+    const __m128i k_s16  = _mm_set1_epi16((short)0x8000);
+    __m128i offs_s = _mm_xor_si128(_mm_and_si128(h14, k_fff0), k_s16);
+    __m128i next_s = _mm_srli_si128(offs_s, 2);
+    __m128i not_inc = _mm_andnot_si128(_mm_cmpgt_epi16(next_s, offs_s),
+                                       _mm_setr_epi16(-1,-1,-1,-1,-1,-1,-1,0));
+    int unique_da = _mm_testz_si128(not_inc, not_inc);
+
+    __m128i nibs = _mm_and_si128(h14, _mm_set1_epi16(0x000F));
+    __m128i not_0f = _mm_xor_si128(_mm_or_si128(_mm_cmpeq_epi16(nibs, _mm_setzero_si128()),
+                                                _mm_cmpeq_epi16(nibs, _mm_set1_epi16(0x000F))),
+                                   _mm_set1_epi16(-1));
+    int only_0f = _mm_testz_si128(not_0f, not_0f);
+
+    if (__builtin_expect(only_0f && unique_da, 0)) {
+        __m128i sv[8];
+        uint32_t da[8];
+        for (int i = 0; i < 8; i++) {
+            da[i] = (dst_base + (ws[i] & 0xFFF0u)) & 0x3FFF0u;
+            if (ws[i] & 0xFu) sv[i] = _mm_load_si128((const __m128i*)(ls + ((r7 + so[i]) & 0x3FFF0u)));
+        }
+        for (int i = 0; i < 8; i++) {
+            if (ws[i] & 0xFu) _mm_store_si128((__m128i*)(ls + da[i]), sv[i]);
+        }
+        return;
+    }
+
+    uint32_t sa[8], da[8], nb[8];
+    __m128i sv[8];
+    for (int i = 0; i < 8; i++) {
+        nb[i] = ws[i] & 0xFu;
+        sa[i] = (r7 + so[i]) & 0x3FFF0u;
+        da[i] = (dst_base + (ws[i] & 0xFFF0u)) & 0x3FFF0u;
+        if (nb[i] != 0u) sv[i] = _mm_load_si128((const __m128i*)(ls + sa[i]));
+    }
+
+    if (__builtin_expect(unique_da, 1)) {
+        /* All 8 da[i] are pairwise distinct, so load-dv/blend/store per lane is exact
+         * once all 8 sv[i] have been loaded, avoiding the dv[8] array & stack spills. */
+        for (int i = 0; i < 8; i++) {
+            uint32_t n = nb[i];
+            if (n == 0u) continue;
+            if (n == 0xFu) {
+                _mm_store_si128((__m128i*)(ls + da[i]), sv[i]);
+            } else {
+                __m128i dv = _mm_load_si128((const __m128i*)(ls + da[i]));
+                _mm_store_si128((__m128i*)(ls + da[i]), e9_selb_v(dv, sv[i], e9_fsm_nibble(n)));
+            }
+        }
+    } else {
+        e9_d170_slow_dup(ls, da, nb, sv);
+    }
+}
+
+/* Cold single clamped tail group: keep its ~half of the unrolled kernel out of
+ * the hot loop body and its register-spill frame. */
+__attribute__((noinline)) static void e9_d170_process_tail(
+    uint8_t* __restrict ls, uint32_t r7, uint32_t dst_base,
+    const uint16_t* so, __m128i h14)
+{
+    e9_d170_process_impl(ls, r7, dst_base, so, h14);
+}
+
 __attribute__((noinline)) static int spu_nk_e9D68_D170_args(
     spu_context* ctx, u128 r3_in, u128 r4_in, u128 r0, int check_ro)
 {
@@ -1735,83 +1863,33 @@ __attribute__((noinline)) static int spu_nk_e9D68_D170_args(
     if (__builtin_expect(span > 0x40000u, 0)) return 0;
 
     uint32_t r7 = src_base;
-    uint32_t mp = mask_ptr;
     uint32_t iters = 0u;
     const __m128i bswap16 = _mm_setr_epi8(1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,12, 15,14);
-    const __m128i k_fff0  = _mm_set1_epi16((short)0xFFF0);
-    const __m128i k_s16   = _mm_set1_epi16((short)0x8000);
-    const __m128i k_000f  = _mm_set1_epi16(0x000F);
     const int do_pf       = (count >= 4096u);
-    __m128i h14 = _mm_shuffle_epi8(_mm_load_si128((const __m128i*)(ls + (mp & 0x3FFF0u))), bswap16);
+    uint32_t mp = mask_ptr & 0x3FFF0u;
+    __m128i h14 = _mm_shuffle_epi8(_mm_load_si128((const __m128i*)(ls + mp)), bswap16);
 
-    for (;;) {
-        iters++;
-        int is_last = (r7 > r15);
-        const uint16_t* so = is_last ? sh_off : k_base;
-        if (__builtin_expect(do_pf, 0) && !is_last) _mm_prefetch((const char*)(ls + ((r7 + 256u) & 0x3FFF0u)), _MM_HINT_T0);
-
-        uint16_t ws[8];
-        _mm_storeu_si128((__m128i*)ws, h14);
-
-        /* O(1) proof of pairwise-distinct destinations: strictly increasing 16-bit offsets
-         * imply distinct dst_base + off mod 0x40000 (since 0x10000 < 0x40000). */
-        __m128i offs_s = _mm_xor_si128(_mm_and_si128(h14, k_fff0), k_s16);
-        __m128i next_s = _mm_srli_si128(offs_s, 2);
-        __m128i not_inc = _mm_andnot_si128(_mm_cmpgt_epi16(next_s, offs_s), _mm_setr_epi16(-1,-1,-1,-1,-1,-1,-1,0));
-        int unique_da = _mm_testz_si128(not_inc, not_inc);
-
-        __m128i nibs = _mm_and_si128(h14, k_000f);
-        __m128i not_0f = _mm_xor_si128(_mm_or_si128(_mm_cmpeq_epi16(nibs, _mm_setzero_si128()),
-                                                    _mm_cmpeq_epi16(nibs, k_000f)), _mm_set1_epi16(-1));
-        int only_0f = _mm_testz_si128(not_0f, not_0f);
-
-        mp += 16u;
-        __m128i next_h14 = _mm_shuffle_epi8(_mm_load_si128((const __m128i*)(ls + (mp & 0x3FFF0u))), bswap16);
-
-        if (__builtin_expect(only_0f && unique_da, 0)) {
-            __m128i sv[8];
-            uint32_t da[8];
-            for (int i = 0; i < 8; i++) {
-                da[i] = (dst_base + (ws[i] & 0xFFF0u)) & 0x3FFF0u;
-                if (ws[i] & 0xFu) sv[i] = _mm_load_si128((const __m128i*)(ls + ((r7 + so[i]) & 0x3FFF0u)));
-            }
-            for (int i = 0; i < 8; i++) {
-                if (ws[i] & 0xFu) _mm_store_si128((__m128i*)(ls + da[i]), sv[i]);
-            }
+    if (__builtin_expect(r7 > r15, 0)) {
+        /* Single (already clamped) group.  Its trailing mask prefetch is unused. */
+        iters = 1u;
+        e9_d170_process_tail(ls, r7, dst_base, sh_off, h14);
+    } else {
+        for (;;) {
+            iters++;
+            if (__builtin_expect(do_pf, 0))
+                _mm_prefetch((const char*)(ls + ((r7 + 256u) & 0x3FFF0u)), _MM_HINT_T0);
+            const uint32_t next_mp = (mp + 16u) & 0x3FFF0u;
+            const __m128i next_h14 = _mm_shuffle_epi8(
+                _mm_load_si128((const __m128i*)(ls + next_mp)), bswap16);
+            e9_d170_process_impl(ls, r7, dst_base, k_base, h14);
             r7 += 128u;
+            mp = next_mp;
             h14 = next_h14;
-            if (is_last) break;
-            continue;
+            if (__builtin_expect(r7 > r15, 0)) break;
         }
-
-        uint32_t sa[8], da[8], nb[8];
-        __m128i sv[8];
-        for (int i = 0; i < 8; i++) {
-            nb[i] = ws[i] & 0xFu;
-            sa[i] = (r7 + so[i]) & 0x3FFF0u;
-            da[i] = (dst_base + (ws[i] & 0xFFF0u)) & 0x3FFF0u;
-            if (nb[i] != 0u) sv[i] = _mm_load_si128((const __m128i*)(ls + sa[i]));
-        }
-        r7 += 128u;
-        h14 = next_h14;
-
-        if (__builtin_expect(unique_da, 1)) {
-            /* All 8 da[i] are pairwise distinct, so load-dv/blend/store per lane is exact
-             * once all 8 sv[i] have been loaded, avoiding the dv[8] array & stack spills. */
-            for (int i = 0; i < 8; i++) {
-                uint32_t n = nb[i];
-                if (n == 0u) continue;
-                if (n == 0xFu) {
-                    _mm_store_si128((__m128i*)(ls + da[i]), sv[i]);
-                } else {
-                    __m128i dv = _mm_load_si128((const __m128i*)(ls + da[i]));
-                    _mm_store_si128((__m128i*)(ls + da[i]), e9_selb_v(dv, sv[i], e9_fsm_nibble(n)));
-                }
-            }
-        } else {
-            e9_d170_slow_dup(ls, da, nb, sv);
-        }
-        if (is_last) break;
+        /* Final group uses the clamped offsets; no following mask read needed. */
+        iters++;
+        e9_d170_process_tail(ls, r7, dst_base, sh_off, h14);
     }
 
     ctx->gpr[0] = r0;
@@ -1969,7 +2047,6 @@ __attribute__((noinline)) static int spu_nk_e9D68_D068_args(
     uint32_t r12 = r7 + 32u;
 
     __m128i r10 = _mm_shuffle_epi8(_mm_load_si128((const __m128i*)(ls + (r4 & 0x3FFF0u))), bswap);
-    __m128i r13 = _mm_srli_si128(r10, 8);
     __m128i r14 = _mm_shuffle_epi8(e9_u128_ld(ctx->gpr[14]), bswap);
     __m128i r15 = _mm_shuffle_epi8(e9_u128_ld(ctx->gpr[15]), bswap);
     __m128i r16 = _mm_shuffle_epi8(e9_u128_ld(ctx->gpr[16]), bswap);
@@ -1982,8 +2059,8 @@ __attribute__((noinline)) static int spu_nk_e9D68_D068_args(
         iters++;
         uint32_t r10_w0 = (uint32_t)_mm_cvtsi128_si32(r10);
         uint32_t r10_w1 = (uint32_t)_mm_extract_epi32(r10, 1);
-        uint32_t r13_w0 = (uint32_t)_mm_cvtsi128_si32(r13);
-        uint32_t r13_w1 = (uint32_t)_mm_extract_epi32(r13, 1);
+        uint32_t r13_w0 = (uint32_t)_mm_extract_epi32(r10, 2);
+        uint32_t r13_w1 = (uint32_t)_mm_extract_epi32(r10, 3);
 
         /* r8_v = {0x00..03, 0x10..13, 0x04..07, 0x14..17} == punpckldq */
         r14 = _mm_unpacklo_epi32(r14, r15);
@@ -2000,9 +2077,8 @@ __attribute__((noinline)) static int spu_nk_e9D68_D068_args(
         /* r6_v = cdd(0, 8) = {b0, b1, a0, a1} == punpcklqdq(b, a) */
         r16 = _mm_unpacklo_epi64(r14, r16);
         r17 = _mm_unpacklo_epi64(r17, r19);
-        r13 = _mm_srli_si128(r10, 8);
         uint32_t nr10_w0 = (uint32_t)_mm_cvtsi128_si32(r10);
-        uint32_t nr13_w0 = (uint32_t)_mm_cvtsi128_si32(r13);
+        uint32_t nr13_w0 = (uint32_t)_mm_extract_epi32(r10, 2);
         r14 = _mm_load_si128((const __m128i*)(ls + ((nr10_w0 + r7) & 0x3FFF0u)));
         r16 = e9_shufb_be_m(r16, r18, r15);
         r19 = e9_shufb_be_m(r17, r22, r23);
@@ -2072,7 +2148,8 @@ __attribute__((noinline)) static int spu_nk_e9D68_5948_args(
     if (__builtin_expect((int32_t)r2 > (int32_t)r4 && (uint32_t)(r2 - r4) > 65536u, 0)) return 0;
 
     const __m128i bswap    = e9_bswap_mask();
-    const __m128i m_w_mask = _mm_setr_epi32(-1, -1, -1, 0);
+    /* bswap with the unused w lane (output bytes 12..15) zeroed via pshufb 0x80. */
+    const __m128i bswap_w0 = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, -128,-128,-128,-128);
     const __m128  f_scale  = _mm_castsi128_ps(_mm_set1_epi32(0x77800000));
     const __m128i c_7000   = _mm_set1_epi32(0x70000000);
     const __m128  zero_f   = _mm_setzero_ps();
@@ -2134,15 +2211,15 @@ __attribute__((noinline)) static int spu_nk_e9D68_5948_args(
         __m128i out3 = _mm_castps_si128(_mm_movehl_ps(_mm_unpackhi_ps(f21, zero_f), _mm_unpackhi_ps(f20, f22)));
         __m128i out5 = _mm_castps_si128(_mm_movehl_ps(_mm_unpackhi_ps(f24, zero_f), _mm_unpackhi_ps(f23, f25)));
 
-        _mm_store_si128((__m128i*)(ls + (o0 & 0x3FFF0u)), _mm_shuffle_epi8(_mm_and_si128(p20, m_w_mask), bswap));
-        _mm_store_si128((__m128i*)(ls + (o1 & 0x3FFF0u)), _mm_shuffle_epi8(_mm_and_si128(p22, m_w_mask), bswap));
-        _mm_store_si128((__m128i*)(ls + (o2 & 0x3FFF0u)), _mm_shuffle_epi8(_mm_and_si128(p21, m_w_mask), bswap));
+        _mm_store_si128((__m128i*)(ls + (o0 & 0x3FFF0u)), _mm_shuffle_epi8(p20, bswap_w0));
+        _mm_store_si128((__m128i*)(ls + (o1 & 0x3FFF0u)), _mm_shuffle_epi8(p22, bswap_w0));
+        _mm_store_si128((__m128i*)(ls + (o2 & 0x3FFF0u)), _mm_shuffle_epi8(p21, bswap_w0));
         _mm_store_si128((__m128i*)(ls + (o3 & 0x3FFF0u)), _mm_shuffle_epi8(out3, bswap));
-        _mm_store_si128((__m128i*)(ls + (o4 & 0x3FFF0u)), _mm_shuffle_epi8(_mm_and_si128(p23, m_w_mask), bswap));
+        _mm_store_si128((__m128i*)(ls + (o4 & 0x3FFF0u)), _mm_shuffle_epi8(p23, bswap_w0));
         _mm_store_si128((__m128i*)(ls + (o5 & 0x3FFF0u)), _mm_shuffle_epi8(out5, bswap));
-        _mm_store_si128((__m128i*)(ls + (o6 & 0x3FFF0u)), _mm_shuffle_epi8(_mm_and_si128(p24, m_w_mask), bswap));
+        _mm_store_si128((__m128i*)(ls + (o6 & 0x3FFF0u)), _mm_shuffle_epi8(p24, bswap_w0));
         r12 = _mm_shuffle_epi8(_mm_load_si128((const __m128i*)(ls + (r4 & 0x3FFF0u))), bswap);
-        _mm_store_si128((__m128i*)(ls + (o7 & 0x3FFF0u)), _mm_shuffle_epi8(_mm_and_si128(p25, m_w_mask), bswap));
+        _mm_store_si128((__m128i*)(ls + (o7 & 0x3FFF0u)), _mm_shuffle_epi8(p25, bswap_w0));
 
         r20 = _mm_srai_epi32(_mm_shuffle_epi8(r26_be, m_r20), 3);
         r21 = _mm_srai_epi32(_mm_shuffle_epi8(_mm_alignr_epi8(r27_be, r26_be, 10), m_r21), 3);
@@ -2289,7 +2366,6 @@ __attribute__((noinline)) static int spu_nk_e9D68_5DE8_args(
     const uint32_t r3 = e9_ls_ld_be32(ls, desc_addr + 0x20u);
     uint32_t r15 = r7;
     __m128i r21 = _mm_shuffle_epi8(_mm_load_si128((const __m128i*)(ls + (r4 & 0x3FFF0u))), bswap);
-    __m128i r23 = r21;
     __m128i r24_be = _mm_load_si128((const __m128i*)(ls + (r15 & 0x3FFF0u)));
 
     __m128i r28 = e9_u128_ld(ctx->gpr[28]);
@@ -2407,6 +2483,9 @@ __attribute__((noinline)) static int spu_nk_e9D68_5DE8_args(
         e9_transpose4(_mm_castsi128_ps(r35), _mm_castsi128_ps(r37), _mm_castsi128_ps(r39),      f28, &q4, &q5, &q6, &q7);
 #endif
 
+        /* r23 equals old r21 here (it is always the descriptor loaded on the
+         * previous iteration), so its d_w0..d_w3 lanes are exactly
+         * r21_w0..r21_w3; use those directly instead of keeping a duplicate. */
         __m128i o0, o1, o2, o3, o4, o5, o6, o7;
         if (__builtin_expect(_mm_testz_si128(_mm_or_si128(r32, r33), m_not30), 1)) {
             uint32_t m32_0 = (uint32_t)_mm_cvtsi128_si32(r32);
@@ -2431,19 +2510,14 @@ __attribute__((noinline)) static int spu_nk_e9D68_5DE8_args(
             o0 = out_s[0]; o1 = out_s[1]; o2 = out_s[2]; o3 = out_s[3];
             o4 = out_s[4]; o5 = out_s[5]; o6 = out_s[6]; o7 = out_s[7];
         }
-
-        uint32_t d_w0 = (uint32_t)_mm_cvtsi128_si32(r23);
-        uint32_t d_w1 = (uint32_t)_mm_extract_epi32(r23, 1);
-        uint32_t d_w2 = (uint32_t)_mm_extract_epi32(r23, 2);
-        uint32_t d_w3 = (uint32_t)_mm_extract_epi32(r23, 3);
         _mm_store_si128((__m128i*)(ls + ((r3 + (r21_w0 >> 16)) & 0x3FFF0u)), o0);
-        _mm_store_si128((__m128i*)(ls + ((r3 + d_w0)           & 0x3FFF0u)), o1);
+        _mm_store_si128((__m128i*)(ls + ((r3 + r21_w0)           & 0x3FFF0u)), o1);
         _mm_store_si128((__m128i*)(ls + ((r3 + (r21_w1 >> 16)) & 0x3FFF0u)), o2);
-        _mm_store_si128((__m128i*)(ls + ((r3 + d_w1)           & 0x3FFF0u)), o3);
+        _mm_store_si128((__m128i*)(ls + ((r3 + r21_w1)           & 0x3FFF0u)), o3);
         _mm_store_si128((__m128i*)(ls + ((r3 + (r21_w2 >> 16)) & 0x3FFF0u)), o4);
-        _mm_store_si128((__m128i*)(ls + ((r3 + d_w2)           & 0x3FFF0u)), o5);
+        _mm_store_si128((__m128i*)(ls + ((r3 + r21_w2)           & 0x3FFF0u)), o5);
         _mm_store_si128((__m128i*)(ls + ((r3 + (r21_w3 >> 16)) & 0x3FFF0u)), o6);
-        _mm_store_si128((__m128i*)(ls + ((r3 + d_w3)           & 0x3FFF0u)), o7);
+        _mm_store_si128((__m128i*)(ls + ((r3 + r21_w3)           & 0x3FFF0u)), o7);
 
 #ifdef __AVX2__
         {
@@ -2481,7 +2555,6 @@ __attribute__((noinline)) static int spu_nk_e9D68_5DE8_args(
         r37 = _mm_castps_si128(f37);
         r38 = _mm_castps_si128(f38);
         r39 = _mm_castps_si128(f39);
-        r23 = r21;
         if (!keep_going) break;
     }
 
@@ -2567,6 +2640,25 @@ __attribute__((noinline)) static int spu_nk_e9D68_9978_args(
     const __m128 r15_c  = _mm_castsi128_ps(_mm_set1_epi32((int)0xB9426D4Du));
     const __m128 zero_f = _mm_setzero_ps();
     const __m128 r5_w   = e9_ls_ld_f(ls, desc_addr + 0x40u);
+    /* Fused bswap + spu__t_rot[i] shuffle: output[j] = raw[bswap[rot[i][j]]]. */
+    static const __attribute__((aligned(16))) uint8_t k_rot_bswap[16][16] = {
+        { 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12 },
+        { 4, 3, 2, 1, 8, 7, 6, 5, 12, 11, 10, 9, 0, 15, 14, 13 },
+        { 5, 4, 3, 2, 9, 8, 7, 6, 13, 12, 11, 10, 1, 0, 15, 14 },
+        { 6, 5, 4, 3, 10, 9, 8, 7, 14, 13, 12, 11, 2, 1, 0, 15 },
+        { 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0 },
+        { 8, 7, 6, 5, 12, 11, 10, 9, 0, 15, 14, 13, 4, 3, 2, 1 },
+        { 9, 8, 7, 6, 13, 12, 11, 10, 1, 0, 15, 14, 5, 4, 3, 2 },
+        { 10, 9, 8, 7, 14, 13, 12, 11, 2, 1, 0, 15, 6, 5, 4, 3 },
+        { 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4 },
+        { 12, 11, 10, 9, 0, 15, 14, 13, 4, 3, 2, 1, 8, 7, 6, 5 },
+        { 13, 12, 11, 10, 1, 0, 15, 14, 5, 4, 3, 2, 9, 8, 7, 6 },
+        { 14, 13, 12, 11, 2, 1, 0, 15, 6, 5, 4, 3, 10, 9, 8, 7 },
+        { 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8 },
+        { 0, 15, 14, 13, 4, 3, 2, 1, 8, 7, 6, 5, 12, 11, 10, 9 },
+        { 1, 0, 15, 14, 5, 4, 3, 2, 9, 8, 7, 6, 13, 12, 11, 10 },
+        { 2, 1, 0, 15, 6, 5, 4, 3, 10, 9, 8, 7, 14, 13, 12, 11 },
+    };
 
     __m128i r30 = _mm_shuffle_epi8(_mm_load_si128((const __m128i*)(ls + (r4 & 0x3FFF0u))), bswap);
     __m128 r31 = spu__xfq(_mm_castsi128_ps(e9_u128_ld(ctx->gpr[31])));
@@ -2613,6 +2705,33 @@ __attribute__((noinline)) static int spu_nk_e9D68_9978_args(
         __m128 t63  = _mm_fmadd_ps(t34, r8_c, r21_c);
         __m128 t67  = _mm_blendv_ps(zero_f, r9_c, m57);
 
+        __m128 p0x, p0y, p0z, p0w, p1x, p1y, p1z, p1w;
+#ifdef __AVX2__
+        {
+            /* 8 contiguous 16B quads = 4 contiguous 32B pairs.  Transpose both
+             * 4x4 matrices in the two YMM lanes at once. */
+            const uint32_t qa = r3_ptr0 & 0x3FFF0u;
+            __m256 yq0, yq1, yq2, yq3;
+            if (__builtin_expect(qa <= 0x3FF80u, 1)) {
+                const uint8_t* qp = ls + qa;
+                yq0 = e9_ptr_ld_f256(qp + 0x00u);
+                yq1 = e9_ptr_ld_f256(qp + 0x20u);
+                yq2 = e9_ptr_ld_f256(qp + 0x40u);
+                yq3 = e9_ptr_ld_f256(qp + 0x60u);
+            } else {
+                yq0 = e9_pair_ps(e9_ls_ld_f(ls, r3_ptr0 + 0x00u), e9_ls_ld_f(ls, r3_ptr0 + 0x10u));
+                yq1 = e9_pair_ps(e9_ls_ld_f(ls, r3_ptr0 + 0x20u), e9_ls_ld_f(ls, r3_ptr0 + 0x30u));
+                yq2 = e9_pair_ps(e9_ls_ld_f(ls, r3_ptr0 + 0x40u), e9_ls_ld_f(ls, r3_ptr0 + 0x50u));
+                yq3 = e9_pair_ps(e9_ls_ld_f(ls, r3_ptr0 + 0x60u), e9_ls_ld_f(ls, r3_ptr0 + 0x70u));
+            }
+            __m256 y0, y1, y2, y3;
+            e9_transpose4_256(yq0, yq1, yq2, yq3, &y0, &y1, &y2, &y3);
+            p0x = _mm256_castps256_ps128(y0); p1x = _mm256_extractf128_ps(y0, 1);
+            p0y = _mm256_castps256_ps128(y1); p1y = _mm256_extractf128_ps(y1, 1);
+            p0z = _mm256_castps256_ps128(y2); p1z = _mm256_extractf128_ps(y2, 1);
+            p0w = _mm256_castps256_ps128(y3); p1w = _mm256_extractf128_ps(y3, 1);
+        }
+#else
         __m128 q59 = e9_ls_ld_f(ls, r3_ptr0 + 0x00u);
         __m128 q60 = e9_ls_ld_f(ls, r3_ptr0 + 0x20u);
         __m128 q62 = e9_ls_ld_f(ls, r3_ptr0 + 0x40u);
@@ -2621,10 +2740,9 @@ __attribute__((noinline)) static int spu_nk_e9D68_9978_args(
         __m128 q68 = e9_ls_ld_f(ls, r3_ptr0 + 0x30u);
         __m128 q69 = e9_ls_ld_f(ls, r3_ptr0 + 0x50u);
         __m128 q70 = e9_ls_ld_f(ls, r3_ptr0 + 0x70u);
-
-        __m128 p0x, p0y, p0z, p0w, p1x, p1y, p1z, p1w;
         e9_transpose4(q59, q60, q62, q64, &p0x, &p0y, &p0z, &p0w);
         e9_transpose4(q66, q68, q69, q70, &p1x, &p1y, &p1z, &p1w);
+#endif
 
         __m128 t41  = _mm_fmadd_ps(r15_c, r39, r14_c);
         __m128 t61  = _mm_fmadd_ps(r40, r15_c, r14_c);
@@ -2666,7 +2784,7 @@ __attribute__((noinline)) static int spu_nk_e9D68_9978_args(
         __m128 next_r32   = _mm_fmadd_ps(nr34, next_r32_a, t67);
 
         __m128i r64_raw = keep_going
-            ? _mm_shuffle_epi8(_mm_load_si128((const __m128i*)(ls + (r3_ptr1 & 0x3FFF0u))), bswap)
+            ? _mm_load_si128((const __m128i*)(ls + (r3_ptr1 & 0x3FFF0u)))
             : _mm_setzero_si128();
 
         __m128 out0, out1, out2, out3;
@@ -2703,7 +2821,7 @@ __attribute__((noinline)) static int spu_nk_e9D68_9978_args(
         r38 = next_r38_f;
 
         if (!keep_going) break;
-        r30 = _mm_shuffle_epi8(r64_raw, _mm_load_si128((const __m128i*)spu__t_rot[r3_ptr1 & 15u]));
+        r30 = _mm_shuffle_epi8(r64_raw, _mm_load_si128((const __m128i*)k_rot_bswap[r3_ptr1 & 15u]));
         r3_ptr1 = r3_w1;
         r3_w1   += 8u;
         r3_ptr0 += 128u;
@@ -2768,10 +2886,9 @@ static inline int spu_nk_e9D68_D674(spu_context* ctx) {
         uint32_t b1 = ls[q + ((o + 1u) & 15u)];
         uint32_t r83 = pc + 2u;
         uint32_t r81_next = r83 + (b0 << 1);
-        uint32_t bad_b0 = (b0 > 8u) ? 0xFFFFFFFFu : 0u;
-        uint32_t bad_b1 = (b1 > 61u) ? 0xFFFFFFFFu : 0u;
+        const int valid = (b0 <= 8u && b1 <= 61u);
         uint32_t target;
-        if (__builtin_expect((bad_b0 | bad_b1) != 0u, 0)) {
+        if (__builtin_expect(!valid, 0)) {
             target = 0xDD60u;
         } else {
             uint32_t raw_t;
@@ -2780,7 +2897,7 @@ static inline int spu_nk_e9D68_D674(spu_context* ctx) {
         }
 
         /* Hot super-dispatch path (ordered by e9D68 PGO counts; guards against 0xE850 patching). */
-        if (__builtin_expect(iters < 255u && ((bad_b0 | bad_b1) == 0u) && (((k_nat_ops >> b1) & 1ULL) != 0ULL), 1)) {
+        if (__builtin_expect(iters < 255u && valid && (((k_nat_ops >> b1) & 1ULL) != 0ULL), 1)) {
             if (target == 0x4040u) {
                 pc = r81_next;
                 ctx->steps++;
@@ -2827,6 +2944,8 @@ static inline int spu_nk_e9D68_D674(spu_context* ctx) {
             pay_v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)tmp), bswap);
         }
 
+        const uint32_t bad_b0 = (b0 > 8u) ? 0xFFFFFFFFu : 0u;
+        const uint32_t bad_b1 = (b1 > 61u) ? 0xFFFFFFFFu : 0u;
         ctx->gpr[0]  = r0_d674;
         _mm_storeu_si128((__m128i*)&ctx->gpr[2], pay_v);
         _mm_storeu_si128((__m128i*)&ctx->gpr[3], pay_v);

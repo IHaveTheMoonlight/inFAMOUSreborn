@@ -1,0 +1,337 @@
+namespace infamous_game
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// damage_status_fast.blood
+//
+// Every test title contains "damage_status" so
+//   blood test infamous_game -k damage_status
+// runs the complete suite.
+//
+// Every private helper and constant in this file is prefixed with dmg_t_.
+// ============================================================================
+
+@overflow(wrap)
+priv fn dmg_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+@overflow(wrap)
+priv fn dmg_t_nan() -> f32 {
+    std.f32.from_bits(0x7FC00000u32)
+}
+
+@overflow(wrap)
+priv fn dmg_t_inf() -> f32 {
+    std.f32.from_bits(0x7F800000u32)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn dmg_t_zero_damage(
+    in_4f: [f32],
+    mut out_dmg: [f32],
+    count: u32,
+) -> i32 {
+    native_game_damage_calc_batch(in_4f, mut out_dmg, count)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn dmg_t_zero_status(
+    mut state_3f: [f32],
+    mut out_ticks: [u32],
+    count: u32,
+    dt: f32,
+) -> i32 {
+    native_game_status_timers_step(mut state_3f, mut out_ticks, count, dt)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn dmg_t_zero_energy(
+    mut state_4f: [f32],
+    count: u32,
+    dt: f32,
+) -> i32 {
+    native_game_energy_regen_batch(mut state_4f, count, dt)
+}
+
+// ----------------------------------------------------------------------------
+// 1. Damage calculation
+// ----------------------------------------------------------------------------
+
+test "damage_status_fast damage armor resist crit multipliers and NaN handling" {
+    let in_dmg: [f32; 40] = [
+        // base, armor, resist, crit
+        100.0f32, 100.0f32, 0.0f32, 1.0f32,      // armor 100 halves -> 50
+        100.0f32, 0.0f32, 1.0f32, 1.0f32,        // full resist -> 0
+        100.0f32, 0.0f32, -0.5f32, 1.0f32,       // vulnerability -> 150
+        50.0f32, 0.0f32, 0.0f32, 2.0f32,         // crit 2x -> 100
+        -10.0f32, -20.0f32, 2.0f32, 1.0f32,      // clamps: base 0, res 1 -> 0
+        100.0f32, 0.0f32, -2.0f32, 1.0f32,       // res clamps to -1 -> 200
+        100.0f32, 0.0f32, 0.0f32, -3.0f32,       // crit clamps to 0 -> 0
+        dmg_t_nan(), 0.0f32, 0.0f32, 1.0f32,     // NaN base -> 0
+        100.0f32, dmg_t_inf(), 0.0f32, 1.0f32,   // Inf armor -> 0
+        200.0f32, 100.0f32, 0.0f32, 2.0f32,      // 200 * 0.5 * 2 -> 200
+    ]
+    let out_dmg: [f32; 10] = [9.0f32; 10]
+
+    assert native_game_damage_calc_batch(in_dmg, mut out_dmg, 10u32) == 10i32
+    assert dmg_t_approx(out_dmg[0u64], 50.0f32, 1.0e-4f32)
+    assert out_dmg[1u64] == 0.0f32
+    assert dmg_t_approx(out_dmg[2u64], 150.0f32, 1.0e-4f32)
+    assert dmg_t_approx(out_dmg[3u64], 100.0f32, 1.0e-4f32)
+    assert out_dmg[4u64] == 0.0f32
+    assert dmg_t_approx(out_dmg[5u64], 200.0f32, 1.0e-4f32)
+    assert out_dmg[6u64] == 0.0f32
+    assert out_dmg[7u64] == 0.0f32
+    assert out_dmg[8u64] == 0.0f32
+    assert dmg_t_approx(out_dmg[9u64], 200.0f32, 1.0e-4f32)
+
+    // Zero count succeeds and writes nothing.
+    let empty_in: [f32; 0] = []
+    let empty_out: [f32; 0] = []
+    assert native_game_damage_calc_batch(empty_in, mut empty_out, 0u32) == 0i32
+}
+
+test "damage_status_fast damage rejects OOB without modifying outputs" {
+    let in_dmg: [f32; 4] = [100.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let out_dmg: [f32; 2] = [7.0f32, 8.0f32]
+
+    // Need 8 input floats for count 2, only 4 present.
+    assert native_game_damage_calc_batch(in_dmg, mut out_dmg, 2u32) == -1i32
+    // Output slice too short for count 1.
+    let short_out: [f32; 0] = []
+    assert native_game_damage_calc_batch(in_dmg, mut short_out, 1u32) == -1i32
+
+    // Rejection paths left outputs untouched.
+    assert out_dmg[0u64] == 7.0f32
+    assert out_dmg[1u64] == 8.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Status timers
+// ----------------------------------------------------------------------------
+
+test "damage_status_fast status timers periodic DoT ticks across dt and active count" {
+    // Each slot: [remaining_s, tick_acc_s, tick_period_s].
+    let state: [f32; 15] = [
+        10.0f32, 0.0f32, 0.5f32,    // ticks twice, acc remainder 0.2, active
+        0.5f32, 0.0f32, 0.25f32,    // expires mid-frame, exactly 2 ticks, inactive
+        0.0f32, 0.1f32, 0.5f32,     // already expired -> 0 ticks, rem forced 0
+        5.0f32, 0.0f32, 0.0f32,     // zero period -> 0 ticks, active
+        2.0f32, 0.3f32, -0.5f32,    // negative period -> 0 ticks, active
+    ]
+    let out_ticks: [u32; 5] = [99u32; 5]
+
+    let active = native_game_status_timers_step(mut state, mut out_ticks, 5u32, 1.2f32)
+    assert active == 3i32
+
+    // Slot 0: step 1.2, rem 8.8, acc 1.2 -> 2 ticks, remainder 0.2.
+    assert dmg_t_approx(state[0u64], 8.8f32, 1.0e-5f32)
+    assert dmg_t_approx(state[1u64], 0.2f32, 1.0e-5f32)
+    assert out_ticks[0u64] == 2u32
+
+    // Slot 1: step clamped to 0.5 -> rem 0, acc 0.5 -> 2 ticks, remainder 0.
+    assert state[3u64] == 0.0f32
+    assert dmg_t_approx(state[4u64], 0.0f32, 1.0e-6f32)
+    assert out_ticks[1u64] == 2u32
+
+    // Slot 2: expired -> 0 ticks, rem clamped to 0, accumulator untouched.
+    assert out_ticks[2u64] == 0u32
+    assert state[6u64] == 0.0f32
+    assert dmg_t_approx(state[7u64], 0.1f32, 1.0e-6f32)
+
+    // Slot 3: zero period -> 0 ticks, remaining stepped, accumulator untouched.
+    assert out_ticks[3u64] == 0u32
+    assert dmg_t_approx(state[9u64], 3.8f32, 1.0e-5f32)
+    assert state[10u64] == 0.0f32
+
+    // Slot 4: negative period -> 0 ticks, remaining stepped, accumulator untouched.
+    assert out_ticks[4u64] == 0u32
+    assert dmg_t_approx(state[12u64], 0.8f32, 1.0e-5f32)
+    assert dmg_t_approx(state[13u64], 0.3f32, 1.0e-6f32)
+
+    // dt == 0 leaves remaining unchanged but still counts active slots.
+    let state0: [f32; 3] = [1.0f32, 0.0f32, 0.5f32]
+    let ticks0: [u32; 1] = [7u32]
+    assert native_game_status_timers_step(mut state0, mut ticks0, 1u32, 0.0f32) == 1i32
+    assert state0[0u64] == 1.0f32
+    assert ticks0[0u64] == 0u32
+}
+
+test "damage_status_fast status timers invalid slots zero ticks and NaN handling" {
+    let nan = dmg_t_nan()
+    let inf = dmg_t_inf()
+    let state: [f32; 9] = [
+        nan, 0.0f32, 0.5f32,        // NaN remaining
+        1.0f32, nan, 0.5f32,        // NaN accumulator
+        1.0f32, 0.0f32, inf,        // Inf period
+    ]
+    let out_ticks: [u32; 3] = [9u32, 9u32, 9u32]
+
+    let active = native_game_status_timers_step(mut state, mut out_ticks, 3u32, 0.5f32)
+    assert active == 0i32
+    assert out_ticks[0u64] == 0u32 && out_ticks[1u64] == 0u32
+    assert out_ticks[2u64] == 0u32
+    assert state[0u64] == 0.0f32
+    assert state[3u64] == 0.0f32
+    assert state[6u64] == 0.0f32
+}
+
+test "damage_status_fast status timers rejects OOB negative dt and NaN dt without modifying outputs" {
+    let nan = dmg_t_nan()
+    let inf = dmg_t_inf()
+    let state: [f32; 3] = [2.0f32, 0.1f32, 0.5f32]
+    let out_ticks: [u32; 1] = [42u32]
+
+    // OOB state: count 1 needs 3 floats.
+    let short_state: [f32; 2] = [2.0f32, 0.1f32]
+    assert native_game_status_timers_step(
+        mut short_state, mut out_ticks, 1u32, 0.5f32,
+    ) == -1i32
+    // OOB output: count 2 needs 2 ticks.
+    let state2: [f32; 6] = [2.0f32, 0.1f32, 0.5f32, 2.0f32, 0.1f32, 0.5f32]
+    let short_ticks: [u32; 1] = [42u32]
+    assert native_game_status_timers_step(
+        mut state2, mut short_ticks, 2u32, 0.5f32,
+    ) == -1i32
+
+    // Invalid dt.
+    assert native_game_status_timers_step(
+        mut state, mut out_ticks, 1u32, -0.1f32,
+    ) == -1i32
+    assert native_game_status_timers_step(
+        mut state, mut out_ticks, 1u32, nan,
+    ) == -1i32
+    assert native_game_status_timers_step(
+        mut state, mut out_ticks, 1u32, inf,
+    ) == -1i32
+
+    // Rejection paths left state and output untouched.
+    assert state[0u64] == 2.0f32
+    assert state[1u64] == 0.1f32
+    assert state[2u64] == 0.5f32
+    assert out_ticks[0u64] == 42u32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Energy regeneration
+// ----------------------------------------------------------------------------
+
+test "damage_status_fast energy regen partial delay countdown mid-frame expiry and clamping bounds" {
+    // Partial delay countdown with no regen.
+    let state_a: [f32; 8] = [
+        10.0f32, 100.0f32, 20.0f32, 1.0f32,    // delay 1.0, dt 0.4 -> delay 0.6, cur 10
+        10.0f32, 100.0f32, 20.0f32, 0.5f32,    // delay 0.5, dt 0.4 -> delay 0.1, cur 10
+    ]
+    assert native_game_energy_regen_batch(mut state_a, 2u32, 0.4f32) == 2i32
+    assert state_a[0u64] == 10.0f32
+    assert dmg_t_approx(state_a[3u64], 0.6f32, 1.0e-6f32)
+    assert state_a[4u64] == 10.0f32
+    assert dmg_t_approx(state_a[7u64], 0.1f32, 1.0e-6f32)
+
+    // Delay expiry mid-frame triggers partial regen for dt - delay.
+    let state_b: [f32; 16] = [
+        10.0f32, 100.0f32, 20.0f32, 0.5f32,    // regen 0.5s -> +10 -> 20
+        10.0f32, 100.0f32, 20.0f32, 0.0f32,    // full dt 1.0 -> +20 -> 30
+        10.0f32, 100.0f32, 20.0f32, -0.25f32,  // negative delay -> full dt -> 30
+        95.0f32, 100.0f32, 20.0f32, 0.0f32,    // clamp high -> 100
+    ]
+    assert native_game_energy_regen_batch(mut state_b, 4u32, 1.0f32) == 4i32
+    assert dmg_t_approx(state_b[0u64], 20.0f32, 1.0e-5f32)
+    assert state_b[3u64] == 0.0f32
+    assert dmg_t_approx(state_b[4u64], 30.0f32, 1.0e-5f32)
+    assert dmg_t_approx(state_b[8u64], 30.0f32, 1.0e-5f32)
+    assert state_b[11u64] == -0.25f32
+    assert state_b[12u64] == 100.0f32
+
+    // Negative regen clamps at 0; invalid max_e / NaN slots are skipped unchanged.
+    let nan = dmg_t_nan()
+    let state_c: [f32; 32] = [
+        10.0f32, 100.0f32, -50.0f32, 0.0f32,   // clamp low -> 0
+        10.0f32, 0.0f32, 20.0f32, 0.0f32,      // max_e <= 0 -> skip
+        10.0f32, -5.0f32, 20.0f32, 0.0f32,     // max_e <= 0 -> skip
+        nan, 100.0f32, 20.0f32, 0.0f32,        // NaN cur -> skip
+        50.0f32, 100.0f32, 10.0f32, 0.5f32,    // mid-frame partial -> 55
+        200.0f32, 100.0f32, 0.0f32, 0.0f32,    // cur above max -> clamp 100
+        dmg_t_inf(), 100.0f32, 20.0f32, 0.0f32, // Inf cur -> skip
+        dmg_t_nan(), 100.0f32, 20.0f32, 0.5f32, // NaN delay -> skip
+    ]
+    assert native_game_energy_regen_batch(mut state_c, 8u32, 1.0f32) == 8i32
+    assert state_c[0u64] == 0.0f32
+    assert state_c[4u64] == 10.0f32
+    assert state_c[8u64] == 10.0f32
+    assert std.f32.is_nan(state_c[12u64])
+    assert dmg_t_approx(state_c[16u64], 55.0f32, 1.0e-5f32)
+    assert state_c[19u64] == 0.0f32
+    assert state_c[20u64] == 100.0f32
+    assert !std.f32.is_finite(state_c[24u64]) && !std.f32.is_nan(state_c[24u64])
+    assert std.f32.is_nan(state_c[28u64])
+    assert state_c[31u64] == 0.5f32
+}
+
+test "damage_status_fast energy regen rejects OOB negative dt and NaN dt without modifying state" {
+    let nan = dmg_t_nan()
+    let inf = dmg_t_inf()
+    let state: [f32; 4] = [10.0f32, 100.0f32, 20.0f32, 0.0f32]
+
+    // OOB state: count 1 needs 4 floats, count 2 needs 8.
+    let short_state: [f32; 3] = [10.0f32, 100.0f32, 20.0f32]
+    assert native_game_energy_regen_batch(mut short_state, 1u32, 1.0f32) == -1i32
+    assert native_game_energy_regen_batch(mut state, 2u32, 1.0f32) == -1i32
+
+    // Invalid dt.
+    assert native_game_energy_regen_batch(mut state, 1u32, -0.1f32) == -1i32
+    assert native_game_energy_regen_batch(mut state, 1u32, nan) == -1i32
+    assert native_game_energy_regen_batch(mut state, 1u32, inf) == -1i32
+
+    // Rejection paths left state untouched.
+    assert state[0u64] == 10.0f32
+    assert state[1u64] == 100.0f32
+    assert state[2u64] == 20.0f32
+    assert state[3u64] == 0.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 4. Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "damage_status_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // Damage batch.
+    let in_dmg: [f32; 4] = [100.0f32, 100.0f32, 0.0f32, 1.0f32]
+    let out_dmg: [f32; 1] = [0.0f32]
+    assert dmg_t_zero_damage(in_dmg, mut out_dmg, 1u32) == 1i32
+    assert dmg_t_approx(out_dmg[0u64], 50.0f32, 1.0e-4f32)
+
+    // Status timers.
+    let state: [f32; 3] = [5.0f32, 0.0f32, 0.5f32]
+    let ticks: [u32; 1] = [0u32]
+    assert dmg_t_zero_status(mut state, mut ticks, 1u32, 1.0f32) == 1i32
+    assert ticks[0u64] == 2u32
+    assert dmg_t_approx(state[0u64], 4.0f32, 1.0e-5f32)
+
+    // Energy regen.
+    let energy: [f32; 4] = [10.0f32, 100.0f32, 20.0f32, 0.0f32]
+    assert dmg_t_zero_energy(mut energy, 1u32, 1.0f32) == 1i32
+    assert energy[0u64] == 30.0f32
+
+    // Rejection paths also stay allocation-free.
+    let bad_dmg: [f32; 1] = [0.0f32]
+    assert dmg_t_zero_damage(in_dmg, mut bad_dmg, 2u32) == -1i32
+    let bad_ticks: [u32; 0] = []
+    let state2: [f32; 6] = [5.0f32, 0.0f32, 0.5f32, 5.0f32, 0.0f32, 0.5f32]
+    assert dmg_t_zero_status(mut state2, mut bad_ticks, 2u32, 1.0f32) == -1i32
+    let short_energy: [f32; 3] = [0.0f32; 3]
+    assert dmg_t_zero_energy(mut short_energy, 1u32, 1.0f32) == -1i32
+}

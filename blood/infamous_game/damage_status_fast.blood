@@ -1,0 +1,210 @@
+namespace infamous_game
+
+// ============================================================================
+// Portable Damage, Status Timer & Energy Regen Kernels (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation game-state kernels built only from
+// portable scalar std.f32 / std.u32 operations. No x86, AVX, NEON, GPU-vendor,
+// or backend-specific intrinsics are used.
+//
+//   - Batch damage calculation with armor, resistance and crit multipliers
+//   - Periodic status/DoT timer stepping with exact expiration clamping
+//   - Energy regeneration with delayed start and [0, max_e] clamping
+//
+// Every public kernel is @budget(max_heap_allocs: 0) and @overflow(wrap),
+// validates all slice bounds and numeric parameters up front, and returns
+// -1i32 without modifying outputs on invalid/OOB input.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 1. Batch damage calculation.
+//
+// Each entry in in_4f is [base_dmg, armor, resist_frac, crit_mult].
+// For each i:
+//   if any of the 4 inputs is NaN/Inf:
+//       out_dmg[i] = 0.0
+//   else:
+//       base = max(base_dmg, 0.0)
+//       arm  = max(armor, 0.0)
+//       res  = clamp(resist_frac, -1.0, 1.0)
+//       crit = max(crit_mult, 0.0)
+//       out_dmg[i] = base * (100 / (100 + arm)) * (1 - res) * crit
+//
+// Returns count as i32, or -1i32 on invalid/OOB input.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_damage_calc_batch(
+    in_4f: [f32],
+    mut out_dmg: [f32],
+    count: u32,
+) -> i32 {
+    let n = count.to_u64()
+    let n4 = n * 4u64
+    if in_4f.len() < n4 || out_dmg.len() < n {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let p = i * 4u64
+        let base_raw = in_4f[p]
+        let armor_raw = in_4f[p + 1u64]
+        let resist_raw = in_4f[p + 2u64]
+        let crit_raw = in_4f[p + 3u64]
+        if !std.f32.is_finite(base_raw)
+            || !std.f32.is_finite(armor_raw)
+            || !std.f32.is_finite(resist_raw)
+            || !std.f32.is_finite(crit_raw)
+        {
+            out_dmg[i] = 0.0f32
+        } else {
+            let base = std.f32.max(base_raw, 0.0f32)
+            let arm = std.f32.max(armor_raw, 0.0f32)
+            let res = std.f32.clamp(resist_raw, -1.0f32, 1.0f32)
+            let crit = std.f32.max(crit_raw, 0.0f32)
+            out_dmg[i] = base * (100.0f32 / (100.0f32 + arm)) * (1.0f32 - res) * crit
+        }
+        i += 1u64
+    }
+
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. Periodic status timer step.
+//
+// Each slot in state_3f is [remaining_s, tick_acc_s, tick_period_s].
+// For each i:
+//   if remaining_s <= 0.0 or any of the 3 floats is NaN/Inf:
+//       out_ticks[i] = 0, remaining_s = 0.0
+//   else:
+//       step_dt = min(dt, remaining_s)
+//       remaining_s -= step_dt
+//       if tick_period_s > 0.0:
+//           acc = tick_acc_s + step_dt
+//           ticks = floor(acc / tick_period_s) as u32
+//           tick_acc_s = acc - (ticks as f32) * tick_period_s
+//       else:
+//           ticks = 0
+//       out_ticks[i] = ticks
+//       if remaining_s > 0.0: active_count += 1
+//
+// Returns active_count as i32, or -1i32 on invalid/OOB input.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_status_timers_step(
+    mut state_3f: [f32],
+    mut out_ticks: [u32],
+    count: u32,
+    dt: f32,
+) -> i32 {
+    let n = count.to_u64()
+    let n3 = n * 3u64
+    if state_3f.len() < n3 || out_ticks.len() < n {
+        return -1i32
+    }
+    if !std.f32.is_finite(dt) || dt < 0.0f32 {
+        return -1i32
+    }
+
+    let active: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let p = i * 3u64
+        let rem = state_3f[p]
+        let acc = state_3f[p + 1u64]
+        let period = state_3f[p + 2u64]
+        if !std.f32.is_finite(rem)
+            || !std.f32.is_finite(acc)
+            || !std.f32.is_finite(period)
+            || rem <= 0.0f32
+        {
+            out_ticks[i] = 0u32
+            state_3f[p] = 0.0f32
+        } else {
+            let step_dt = std.f32.min(dt, rem)
+            let new_rem = rem - step_dt
+            state_3f[p] = new_rem
+            let ticks: u32 = 0u32
+            if period > 0.0f32 {
+                let total = acc + step_dt
+                ticks = std.f32.to_u32_sat(std.f32.floor(total / period))
+                state_3f[p + 1u64] = total - ticks.to_f32() * period
+            }
+            out_ticks[i] = ticks
+            if new_rem > 0.0f32 {
+                active += 1u32
+            }
+        }
+        i += 1u64
+    }
+
+    active.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. Batch energy regeneration.
+//
+// Each slot in state_4f is [cur, max_e, regen_per_s, delay_rem_s].
+// For each i:
+//   if any float is NaN/Inf or max_e <= 0.0: skip (slot unchanged)
+//   else if delay_rem_s > 0.0:
+//       if dt <= delay_rem_s:
+//           delay_rem_s -= dt (no regen)
+//       else:
+//           regen_dt = dt - delay_rem_s
+//           delay_rem_s = 0.0
+//           cur = clamp(cur + regen_per_s * regen_dt, 0.0, max_e)
+//   else:
+//       cur = clamp(cur + regen_per_s * dt, 0.0, max_e)
+//
+// Returns count as i32, or -1i32 on invalid/OOB input.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_energy_regen_batch(
+    mut state_4f: [f32],
+    count: u32,
+    dt: f32,
+) -> i32 {
+    let n = count.to_u64()
+    let n4 = n * 4u64
+    if state_4f.len() < n4 {
+        return -1i32
+    }
+    if !std.f32.is_finite(dt) || dt < 0.0f32 {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let p = i * 4u64
+        let cur = state_4f[p]
+        let max_e = state_4f[p + 1u64]
+        let regen = state_4f[p + 2u64]
+        let delay = state_4f[p + 3u64]
+        if std.f32.is_finite(cur)
+            && std.f32.is_finite(max_e)
+            && std.f32.is_finite(regen)
+            && std.f32.is_finite(delay)
+            && max_e > 0.0f32
+        {
+            if delay > 0.0f32 {
+                if dt <= delay {
+                    state_4f[p + 3u64] = delay - dt
+                } else {
+                    let regen_dt = dt - delay
+                    state_4f[p + 3u64] = 0.0f32
+                    state_4f[p] = std.f32.clamp(cur + regen * regen_dt, 0.0f32, max_e)
+                }
+            } else {
+                state_4f[p] = std.f32.clamp(cur + regen * dt, 0.0f32, max_e)
+            }
+        }
+        i += 1u64
+    }
+
+    count.to_i32()
+}

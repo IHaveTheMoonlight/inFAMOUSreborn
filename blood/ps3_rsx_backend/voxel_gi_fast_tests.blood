@@ -1,0 +1,788 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds, NaN-Safety & Zero-Alloc Budget Tests for
+// voxel_gi_fast.blood
+//
+// Every test title contains "voxel_gi" so
+//   blood test ps3_rsx_backend -k voxel_gi
+// runs the complete suite.
+//
+// Every private helper and constant in this file is prefixed with `vox_t_`.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn vox_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) {
+        return false
+    }
+    std.f32.abs(a - b) <= eps
+}
+
+// RGBA32F voxel offset matching the kernel layout:
+// idx(x, y, z) = ((z * dim_y + y) * dim_x + x) * 4.
+@inline
+@overflow(wrap)
+priv fn vox_t_idx(
+    x: u64,
+    y: u64,
+    z: u64,
+    dim_x: u64,
+    dim_y: u64,
+) -> u64 {
+    ((z * dim_y + y) * dim_x + x) * 4u64
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: RGBA32F 2x2x2 voxel-grid mip downsample
+// ----------------------------------------------------------------------------
+
+test "voxel_gi downsample 4x4x4 uniform and gradient" {
+    // Uniform 4x4x4 grid: every 2x2x2 output voxel equals the constant color.
+    let uniform: [f32; 256] = [0.0f32; 256]
+    let v: u64 = 0u64
+    while v < 64u64 {
+        let o = v * 4u64
+        uniform[o] = 0.25f32
+        uniform[o + 1u64] = 0.5f32
+        uniform[o + 2u64] = 0.75f32
+        uniform[o + 3u64] = 1.0f32
+        v += 1u64
+    }
+    let udst: [f32; 32] = [-9.0f32; 32]
+    assert native_rsx_voxel_downsample_2x2x2_rgba32f(
+        uniform, 4u32, 4u32, 4u32, mut udst,
+    ) == 8i32
+    v = 0u64
+    while v < 8u64 {
+        let o = v * 4u64
+        assert udst[o] == 0.25f32
+        assert udst[o + 1u64] == 0.5f32
+        assert udst[o + 2u64] == 0.75f32
+        assert udst[o + 3u64] == 1.0f32
+        v += 1u64
+    }
+
+    // Gradient 4x4x4 grid: each channel is affine in x/y/z, so each 2x2x2
+    // average is the gradient evaluated at the cell center (2*out + 0.5).
+    let grad: [f32; 256] = [0.0f32; 256]
+    let z: u64 = 0u64
+    while z < 4u64 {
+        let y: u64 = 0u64
+        while y < 4u64 {
+            let x: u64 = 0u64
+            while x < 4u64 {
+                let o = vox_t_idx(x, y, z, 4u64, 4u64)
+                grad[o] = (x + 2u64 * y + 4u64 * z).to_f32()
+                grad[o + 1u64] = (16u64 + x).to_f32()
+                grad[o + 2u64] = (100u64 + y).to_f32()
+                grad[o + 3u64] = (200u64 + z).to_f32()
+                x += 1u64
+            }
+            y += 1u64
+        }
+        z += 1u64
+    }
+    let gdst: [f32; 32] = [-9.0f32; 32]
+    assert native_rsx_voxel_downsample_2x2x2_rgba32f(
+        grad, 4u32, 4u32, 4u32, mut gdst,
+    ) == 8i32
+    let oz: u64 = 0u64
+    while oz < 2u64 {
+        let oy: u64 = 0u64
+        while oy < 2u64 {
+            let ox: u64 = 0u64
+            while ox < 2u64 {
+                let o = vox_t_idx(ox, oy, oz, 2u64, 2u64)
+                let fx = ox.to_f32()
+                let fy = oy.to_f32()
+                let fz = oz.to_f32()
+                assert vox_t_approx(
+                    gdst[o],
+                    2.0f32 * fx + 4.0f32 * fy + 8.0f32 * fz + 3.5f32,
+                    1.0e-5f32,
+                )
+                assert vox_t_approx(
+                    gdst[o + 1u64],
+                    16.5f32 + 2.0f32 * fx,
+                    1.0e-5f32,
+                )
+                assert vox_t_approx(
+                    gdst[o + 2u64],
+                    100.5f32 + 2.0f32 * fy,
+                    1.0e-5f32,
+                )
+                assert vox_t_approx(
+                    gdst[o + 3u64],
+                    200.5f32 + 2.0f32 * fz,
+                    1.0e-5f32,
+                )
+                ox += 1u64
+            }
+            oy += 1u64
+        }
+        oz += 1u64
+    }
+}
+
+test "voxel_gi downsample odd 3x3x3 and NaN handling" {
+    // Odd 3x3x3 grid -> dx = dy = dz = 1, single output voxel averaging the
+    // {0,1}^3 footprint (the final odd slice at index 2 is not sampled).
+    let odd: [f32; 108] = [0.0f32; 108]
+    let z: u64 = 0u64
+    while z < 3u64 {
+        let y: u64 = 0u64
+        while y < 3u64 {
+            let x: u64 = 0u64
+            while x < 3u64 {
+                let o = vox_t_idx(x, y, z, 3u64, 3u64)
+                odd[o] = (x + 2u64 * y + 4u64 * z).to_f32()
+                odd[o + 1u64] = (100u64 + x).to_f32()
+                odd[o + 2u64] = (200u64 + y).to_f32()
+                odd[o + 3u64] = (300u64 + z).to_f32()
+                x += 1u64
+            }
+            y += 1u64
+        }
+        z += 1u64
+    }
+    let odst: [f32; 4] = [-9.0f32; 4]
+    assert native_rsx_voxel_downsample_2x2x2_rgba32f(
+        odd, 3u32, 3u32, 3u32, mut odst,
+    ) == 1i32
+    assert vox_t_approx(odst[0], 3.5f32, 1.0e-5f32)
+    assert vox_t_approx(odst[1], 100.5f32, 1.0e-5f32)
+    assert vox_t_approx(odst[2], 200.5f32, 1.0e-5f32)
+    assert vox_t_approx(odst[3], 300.5f32, 1.0e-5f32)
+
+    // NaN samples are treated as 0.0 per channel before averaging.
+    let nan_src: [f32; 32] = [0.0f32; 32]
+    let v: u64 = 0u64
+    while v < 8u64 {
+        let o = v * 4u64
+        nan_src[o] = 1.0f32
+        nan_src[o + 1u64] = 0.8f32
+        nan_src[o + 2u64] = 0.4f32
+        nan_src[o + 3u64] = 1.0f32
+        v += 1u64
+    }
+    // Voxel (1,0,0) contributes NaN in R and G.
+    nan_src[4] = std.f32.NAN
+    nan_src[5] = std.f32.NAN
+    let ndst: [f32; 4] = [-9.0f32; 4]
+    assert native_rsx_voxel_downsample_2x2x2_rgba32f(
+        nan_src, 2u32, 2u32, 2u32, mut ndst,
+    ) == 1i32
+    assert vox_t_approx(ndst[0], 0.875f32, 1.0e-6f32)
+    assert vox_t_approx(ndst[1], 0.7f32, 1.0e-6f32)
+    assert vox_t_approx(ndst[2], 0.4f32, 1.0e-6f32)
+    assert vox_t_approx(ndst[3], 1.0f32, 1.0e-6f32)
+
+    // 1x1x1 grid clamps all eight corners to the single voxel.
+    let one: [f32; 4] = [0.1f32, 0.2f32, 0.3f32, 0.4f32]
+    let odst1: [f32; 4] = [-9.0f32; 4]
+    assert native_rsx_voxel_downsample_2x2x2_rgba32f(
+        one, 1u32, 1u32, 1u32, mut odst1,
+    ) == 1i32
+    assert vox_t_approx(odst1[0], 0.1f32, 1.0e-6f32)
+    assert vox_t_approx(odst1[1], 0.2f32, 1.0e-6f32)
+    assert vox_t_approx(odst1[2], 0.3f32, 1.0e-6f32)
+    assert vox_t_approx(odst1[3], 0.4f32, 1.0e-6f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: RGBA32F trilinear 3D lattice sampler
+// ----------------------------------------------------------------------------
+
+test "voxel_gi trilinear integer corners, midpoint and clamping" {
+    // 2x2x2 grid with distinct RGBA values at every corner.
+    let grid: [f32; 32] = [0.0f32; 32]
+    let z: u64 = 0u64
+    while z < 2u64 {
+        let y: u64 = 0u64
+        while y < 2u64 {
+            let x: u64 = 0u64
+            while x < 2u64 {
+                let o = vox_t_idx(x, y, z, 2u64, 2u64)
+                grid[o] = (x + 2u64 * y + 4u64 * z).to_f32()
+                grid[o + 1u64] = (10u64 + x).to_f32()
+                grid[o + 2u64] = (20u64 + y).to_f32()
+                grid[o + 3u64] = (30u64 + z).to_f32()
+                x += 1u64
+            }
+            y += 1u64
+        }
+        z += 1u64
+    }
+
+    // Every integer lattice point reproduces its corner exactly.
+    z = 0u64
+    while z < 2u64 {
+        let y: u64 = 0u64
+        while y < 2u64 {
+            let x: u64 = 0u64
+            while x < 2u64 {
+                let out: [f32; 4] = [-1.0f32; 4]
+                assert native_rsx_voxel_trilinear_rgba32f(
+                    grid,
+                    2u32,
+                    2u32,
+                    2u32,
+                    x.to_f32(),
+                    y.to_f32(),
+                    z.to_f32(),
+                    mut out,
+                ) == 1i32
+                let o = vox_t_idx(x, y, z, 2u64, 2u64)
+                assert out[0] == grid[o]
+                assert out[1] == grid[o + 1u64]
+                assert out[2] == grid[o + 2u64]
+                assert out[3] == grid[o + 3u64]
+                x += 1u64
+            }
+            y += 1u64
+        }
+        z += 1u64
+    }
+
+    // Midpoint (0.5, 0.5, 0.5) is the exact average of all 8 corners.
+    let mid: [f32; 4] = [-1.0f32; 4]
+    assert native_rsx_voxel_trilinear_rgba32f(
+        grid,
+        2u32,
+        2u32,
+        2u32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        mut mid,
+    ) == 1i32
+    assert vox_t_approx(mid[0], 3.5f32, 1.0e-6f32)
+    assert vox_t_approx(mid[1], 10.5f32, 1.0e-6f32)
+    assert vox_t_approx(mid[2], 20.5f32, 1.0e-6f32)
+    assert vox_t_approx(mid[3], 30.5f32, 1.0e-6f32)
+
+    // Arbitrary fractional point: the grid is affine, so trilinear sampling
+    // must reproduce the linear function exactly.
+    let frac: [f32; 4] = [-1.0f32; 4]
+    assert native_rsx_voxel_trilinear_rgba32f(
+        grid,
+        2u32,
+        2u32,
+        2u32,
+        0.25f32,
+        0.5f32,
+        0.75f32,
+        mut frac,
+    ) == 1i32
+    assert vox_t_approx(frac[0], 4.25f32, 1.0e-6f32)
+    assert vox_t_approx(frac[1], 10.25f32, 1.0e-6f32)
+    assert vox_t_approx(frac[2], 20.5f32, 1.0e-6f32)
+    assert vox_t_approx(frac[3], 30.75f32, 1.0e-6f32)
+
+    // Out-of-range coordinates clamp to the lattice bounds.
+    let clamped: [f32; 4] = [-1.0f32; 4]
+    assert native_rsx_voxel_trilinear_rgba32f(
+        grid,
+        2u32,
+        2u32,
+        2u32,
+        -5.0f32,
+        99.0f32,
+        0.5f32,
+        mut clamped,
+    ) == 1i32
+    assert vox_t_approx(clamped[0], 4.0f32, 1.0e-6f32)
+    assert vox_t_approx(clamped[1], 10.0f32, 1.0e-6f32)
+    assert vox_t_approx(clamped[2], 21.0f32, 1.0e-6f32)
+    assert vox_t_approx(clamped[3], 30.5f32, 1.0e-6f32)
+
+    let clamped_hi: [f32; 4] = [-1.0f32; 4]
+    assert native_rsx_voxel_trilinear_rgba32f(
+        grid,
+        2u32,
+        2u32,
+        2u32,
+        99.0f32,
+        -3.0f32,
+        -2.0f32,
+        mut clamped_hi,
+    ) == 1i32
+    assert clamped_hi[0] == 1.0f32
+    assert clamped_hi[1] == 11.0f32
+    assert clamped_hi[2] == 20.0f32
+    assert clamped_hi[3] == 30.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: front-to-back voxel ray/cone march
+// ----------------------------------------------------------------------------
+
+test "voxel_gi march empty grid, opaque blocker and semi-transparent compositing" {
+    let orig: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let dir_zero: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let dir_x: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+
+    // Empty 2x2x2 grid: alpha stays 0 and all max_steps are consumed.
+    let empty: [f32; 32] = [0.0f32; 32]
+    let eout: [f32; 4] = [-1.0f32; 4]
+    assert native_rsx_voxel_march_rgba32f(
+        empty,
+        2u32,
+        2u32,
+        2u32,
+        orig,
+        dir_zero,
+        1.0f32,
+        5u32,
+        mut eout,
+    ) == 5i32
+    assert eout[0] == 0.0f32
+    assert eout[1] == 0.0f32
+    assert eout[2] == 0.0f32
+    assert eout[3] == 0.0f32
+
+    // Origin already outside the grid: stops before any step and returns 0.
+    let orig_oob: [f32; 3] = [5.0f32, 0.0f32, 0.0f32]
+    let oob_out: [f32; 4] = [-1.0f32; 4]
+    assert native_rsx_voxel_march_rgba32f(
+        empty,
+        2u32,
+        2u32,
+        2u32,
+        orig_oob,
+        dir_x,
+        1.0f32,
+        5u32,
+        mut oob_out,
+    ) == 0i32
+    assert oob_out[0] == 0.0f32
+    assert oob_out[1] == 0.0f32
+    assert oob_out[2] == 0.0f32
+    assert oob_out[3] == 0.0f32
+
+    // Opaque blocker at x = 2 terminates the march on step 3 (s = 0,1,2).
+    let blocker_grid: [f32; 128] = [0.0f32; 128]
+    let bo = vox_t_idx(2u64, 0u64, 0u64, 8u64, 2u64)
+    blocker_grid[bo] = 0.8f32
+    blocker_grid[bo + 1u64] = 0.4f32
+    blocker_grid[bo + 2u64] = 0.2f32
+    blocker_grid[bo + 3u64] = 1.0f32
+    let bout: [f32; 4] = [-1.0f32; 4]
+    assert native_rsx_voxel_march_rgba32f(
+        blocker_grid,
+        8u32,
+        2u32,
+        2u32,
+        orig,
+        dir_x,
+        1.0f32,
+        8u32,
+        mut bout,
+    ) == 3i32
+    assert bout[3] >= 0.99f32
+    assert vox_t_approx(bout[0], 0.8f32, 1.0e-6f32)
+    assert vox_t_approx(bout[1], 0.4f32, 1.0e-6f32)
+    assert vox_t_approx(bout[2], 0.2f32, 1.0e-6f32)
+
+    // Semi-transparent front-to-back compositing across two alpha=0.5 voxels:
+    //   step 0: rgb=(0.8,0,0), a=0.5 -> accum=(0.8,0,0,0.5)
+    //   step 1: rgb=(0,0.8,0), a=0.5 -> accum=(0.8,0.4,0,0.75)
+    let semi_grid: [f32; 64] = [0.0f32; 64]
+    let s0 = vox_t_idx(0u64, 0u64, 0u64, 4u64, 2u64)
+    semi_grid[s0] = 0.8f32
+    semi_grid[s0 + 3u64] = 0.5f32
+    let s1 = vox_t_idx(1u64, 0u64, 0u64, 4u64, 2u64)
+    semi_grid[s1 + 1u64] = 0.8f32
+    semi_grid[s1 + 3u64] = 0.5f32
+    let sout: [f32; 4] = [-1.0f32; 4]
+    assert native_rsx_voxel_march_rgba32f(
+        semi_grid,
+        4u32,
+        2u32,
+        2u32,
+        orig,
+        dir_x,
+        1.0f32,
+        2u32,
+        mut sout,
+    ) == 2i32
+    assert vox_t_approx(sout[0], 0.8f32, 1.0e-6f32)
+    assert vox_t_approx(sout[1], 0.4f32, 1.0e-6f32)
+    assert vox_t_approx(sout[2], 0.0f32, 1.0e-6f32)
+    assert vox_t_approx(sout[3], 0.75f32, 1.0e-6f32)
+
+    // Sample alpha is clamped to [0, 1]: alpha = 2.0 saturates and early-outs.
+    let clamp_grid: [f32; 32] = [0.0f32; 32]
+    clamp_grid[0] = 0.2f32
+    clamp_grid[1] = 0.4f32
+    clamp_grid[2] = 0.6f32
+    clamp_grid[3] = 2.0f32
+    let cout: [f32; 4] = [-1.0f32; 4]
+    assert native_rsx_voxel_march_rgba32f(
+        clamp_grid,
+        2u32,
+        2u32,
+        2u32,
+        orig,
+        dir_zero,
+        1.0f32,
+        5u32,
+        mut cout,
+    ) == 1i32
+    assert vox_t_approx(cout[0], 0.2f32, 1.0e-6f32)
+    assert vox_t_approx(cout[1], 0.4f32, 1.0e-6f32)
+    assert vox_t_approx(cout[2], 0.6f32, 1.0e-6f32)
+    assert vox_t_approx(cout[3], 1.0f32, 1.0e-6f32)
+}
+
+// ----------------------------------------------------------------------------
+// Invalid inputs, OOB slices and NaN rejection
+// ----------------------------------------------------------------------------
+
+test "voxel_gi invalid OOB and NaN rejection" {
+    // ---- downsample validation ----
+    let src: [f32; 32] = [0.5f32; 32]
+    let dst_bad: [f32; 32] = [-7.0f32; 32]
+    assert native_rsx_voxel_downsample_2x2x2_rgba32f(
+        src, 0u32, 2u32, 2u32, mut dst_bad,
+    ) == -1i32
+    assert native_rsx_voxel_downsample_2x2x2_rgba32f(
+        src, 2u32, 0u32, 2u32, mut dst_bad,
+    ) == -1i32
+    assert native_rsx_voxel_downsample_2x2x2_rgba32f(
+        src, 2u32, 2u32, 0u32, mut dst_bad,
+    ) == -1i32
+    let short_src: [f32; 31] = [0.5f32; 31]
+    assert native_rsx_voxel_downsample_2x2x2_rgba32f(
+        short_src, 2u32, 2u32, 2u32, mut dst_bad,
+    ) == -1i32
+    let short_dst: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_voxel_downsample_2x2x2_rgba32f(
+        src, 2u32, 2u32, 2u32, mut short_dst,
+    ) == -1i32
+    assert short_dst[0] == -7.0f32
+    assert short_dst[1] == -7.0f32
+    assert short_dst[2] == -7.0f32
+    // Overflowing / absurd dimensions.
+    assert native_rsx_voxel_downsample_2x2x2_rgba32f(
+        src,
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+        mut dst_bad,
+    ) == -1i32
+    assert native_rsx_voxel_downsample_2x2x2_rgba32f(
+        src, 0xFFFFFFFFu32, 1u32, 1u32, mut dst_bad,
+    ) == -1i32
+    let i: u64 = 0u64
+    while i < 32u64 {
+        assert dst_bad[i] == -7.0f32
+        i += 1u64
+    }
+
+    // ---- trilinear validation ----
+    let grid: [f32; 32] = [0.0f32; 32]
+    let out_bad: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_voxel_trilinear_rgba32f(
+        grid, 0u32, 2u32, 2u32, 0.0f32, 0.0f32, 0.0f32, mut out_bad,
+    ) == -1i32
+    assert native_rsx_voxel_trilinear_rgba32f(
+        grid, 2u32, 0u32, 2u32, 0.0f32, 0.0f32, 0.0f32, mut out_bad,
+    ) == -1i32
+    assert native_rsx_voxel_trilinear_rgba32f(
+        grid, 2u32, 2u32, 0u32, 0.0f32, 0.0f32, 0.0f32, mut out_bad,
+    ) == -1i32
+    let short_grid: [f32; 31] = [0.0f32; 31]
+    assert native_rsx_voxel_trilinear_rgba32f(
+        short_grid, 2u32, 2u32, 2u32, 0.0f32, 0.0f32, 0.0f32, mut out_bad,
+    ) == -1i32
+    let short_out: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_voxel_trilinear_rgba32f(
+        grid, 2u32, 2u32, 2u32, 0.0f32, 0.0f32, 0.0f32, mut short_out,
+    ) == -1i32
+    assert short_out[0] == -7.0f32
+    assert short_out[1] == -7.0f32
+    assert short_out[2] == -7.0f32
+    // NaN / Inf coordinates.
+    assert native_rsx_voxel_trilinear_rgba32f(
+        grid, 2u32, 2u32, 2u32, std.f32.NAN, 0.0f32, 0.0f32, mut out_bad,
+    ) == -1i32
+    assert native_rsx_voxel_trilinear_rgba32f(
+        grid, 2u32, 2u32, 2u32, 0.0f32, std.f32.NAN, 0.0f32, mut out_bad,
+    ) == -1i32
+    assert native_rsx_voxel_trilinear_rgba32f(
+        grid, 2u32, 2u32, 2u32, 0.0f32, 0.0f32, std.f32.NAN, mut out_bad,
+    ) == -1i32
+    assert native_rsx_voxel_trilinear_rgba32f(
+        grid,
+        2u32,
+        2u32,
+        2u32,
+        std.f32.INFINITY,
+        0.0f32,
+        0.0f32,
+        mut out_bad,
+    ) == -1i32
+    assert native_rsx_voxel_trilinear_rgba32f(
+        grid,
+        2u32,
+        2u32,
+        2u32,
+        0.0f32,
+        std.f32.NEG_INFINITY,
+        0.0f32,
+        mut out_bad,
+    ) == -1i32
+    assert native_rsx_voxel_trilinear_rgba32f(
+        grid,
+        2u32,
+        2u32,
+        2u32,
+        0.0f32,
+        0.0f32,
+        std.f32.INFINITY,
+        mut out_bad,
+    ) == -1i32
+    i = 0u64
+    while i < 4u64 {
+        assert out_bad[i] == -7.0f32
+        i += 1u64
+    }
+
+    // ---- march validation ----
+    let empty: [f32; 32] = [0.0f32; 32]
+    let orig: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let dir: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let mout: [f32; 4] = [-7.0f32; 4]
+    // step_size must be finite and > 1e-4.
+    assert native_rsx_voxel_march_rgba32f(
+        empty, 2u32, 2u32, 2u32, orig, dir, 0.0f32, 4u32, mut mout,
+    ) == -1i32
+    assert native_rsx_voxel_march_rgba32f(
+        empty, 2u32, 2u32, 2u32, orig, dir, -1.0f32, 4u32, mut mout,
+    ) == -1i32
+    assert native_rsx_voxel_march_rgba32f(
+        empty, 2u32, 2u32, 2u32, orig, dir, 1.0e-4f32, 4u32, mut mout,
+    ) == -1i32
+    assert native_rsx_voxel_march_rgba32f(
+        empty,
+        2u32,
+        2u32,
+        2u32,
+        orig,
+        dir,
+        std.f32.NAN,
+        4u32,
+        mut mout,
+    ) == -1i32
+    assert native_rsx_voxel_march_rgba32f(
+        empty,
+        2u32,
+        2u32,
+        2u32,
+        orig,
+        dir,
+        std.f32.INFINITY,
+        4u32,
+        mut mout,
+    ) == -1i32
+    // max_steps must be in [1, i32 max].
+    assert native_rsx_voxel_march_rgba32f(
+        empty, 2u32, 2u32, 2u32, orig, dir, 1.0f32, 0u32, mut mout,
+    ) == -1i32
+    assert native_rsx_voxel_march_rgba32f(
+        empty,
+        2u32,
+        2u32,
+        2u32,
+        orig,
+        dir,
+        1.0f32,
+        0x80000000u32,
+        mut mout,
+    ) == -1i32
+    // Zero dimensions.
+    assert native_rsx_voxel_march_rgba32f(
+        empty, 0u32, 2u32, 2u32, orig, dir, 1.0f32, 4u32, mut mout,
+    ) == -1i32
+    assert native_rsx_voxel_march_rgba32f(
+        empty, 2u32, 0u32, 2u32, orig, dir, 1.0f32, 4u32, mut mout,
+    ) == -1i32
+    assert native_rsx_voxel_march_rgba32f(
+        empty, 2u32, 2u32, 0u32, orig, dir, 1.0f32, 4u32, mut mout,
+    ) == -1i32
+    // Short slices.
+    let short_grid: [f32; 31] = [0.0f32; 31]
+    assert native_rsx_voxel_march_rgba32f(
+        short_grid, 2u32, 2u32, 2u32, orig, dir, 1.0f32, 4u32, mut mout,
+    ) == -1i32
+    let orig_short: [f32; 2] = [0.0f32, 0.0f32]
+    assert native_rsx_voxel_march_rgba32f(
+        empty, 2u32, 2u32, 2u32, orig_short, dir, 1.0f32, 4u32, mut mout,
+    ) == -1i32
+    let dir_short: [f32; 2] = [1.0f32, 0.0f32]
+    assert native_rsx_voxel_march_rgba32f(
+        empty, 2u32, 2u32, 2u32, orig, dir_short, 1.0f32, 4u32, mut mout,
+    ) == -1i32
+    let march_short_out: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_voxel_march_rgba32f(
+        empty,
+        2u32,
+        2u32,
+        2u32,
+        orig,
+        dir,
+        1.0f32,
+        4u32,
+        mut march_short_out,
+    ) == -1i32
+    assert march_short_out[0] == -7.0f32
+    assert march_short_out[1] == -7.0f32
+    assert march_short_out[2] == -7.0f32
+    // Non-finite origin / direction.
+    let orig_nan: [f32; 3] = [std.f32.NAN, 0.0f32, 0.0f32]
+    let orig_inf: [f32; 3] = [0.0f32, std.f32.INFINITY, 0.0f32]
+    let dir_nan: [f32; 3] = [0.0f32, std.f32.NAN, 0.0f32]
+    let dir_inf: [f32; 3] = [0.0f32, 0.0f32, std.f32.NEG_INFINITY]
+    assert native_rsx_voxel_march_rgba32f(
+        empty, 2u32, 2u32, 2u32, orig_nan, dir, 1.0f32, 4u32, mut mout,
+    ) == -1i32
+    assert native_rsx_voxel_march_rgba32f(
+        empty, 2u32, 2u32, 2u32, orig_inf, dir, 1.0f32, 4u32, mut mout,
+    ) == -1i32
+    assert native_rsx_voxel_march_rgba32f(
+        empty, 2u32, 2u32, 2u32, orig, dir_nan, 1.0f32, 4u32, mut mout,
+    ) == -1i32
+    assert native_rsx_voxel_march_rgba32f(
+        empty, 2u32, 2u32, 2u32, orig, dir_inf, 1.0f32, 4u32, mut mout,
+    ) == -1i32
+    i = 0u64
+    while i < 4u64 {
+        assert mout[i] == -7.0f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn vox_t_zero_alloc_downsample(
+    src: [f32],
+    sx: u32,
+    sy: u32,
+    sz: u32,
+    mut dst: [f32],
+) -> i32 {
+    native_rsx_voxel_downsample_2x2x2_rgba32f(
+        src,
+        sx,
+        sy,
+        sz,
+        mut dst,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vox_t_zero_alloc_trilinear(
+    grid: [f32],
+    dx: u32,
+    dy: u32,
+    dz: u32,
+    fx: f32,
+    fy: f32,
+    fz: f32,
+    mut out_rgba4: [f32],
+) -> i32 {
+    native_rsx_voxel_trilinear_rgba32f(
+        grid,
+        dx,
+        dy,
+        dz,
+        fx,
+        fy,
+        fz,
+        mut out_rgba4,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vox_t_zero_alloc_march(
+    grid: [f32],
+    dx: u32,
+    dy: u32,
+    dz: u32,
+    orig3: [f32],
+    dir3: [f32],
+    step_size: f32,
+    max_steps: u32,
+    mut out_rgba4: [f32],
+) -> i32 {
+    native_rsx_voxel_march_rgba32f(
+        grid,
+        dx,
+        dy,
+        dz,
+        orig3,
+        dir3,
+        step_size,
+        max_steps,
+        mut out_rgba4,
+    )
+}
+
+test "voxel_gi_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // 2x2x2 RGBA32F uniform grid -> 1x1x1 downsample.
+    let uniform: [f32; 32] = [0.5f32; 32]
+    let dst: [f32; 4] = [-1.0f32; 4]
+    assert vox_t_zero_alloc_downsample(
+        uniform, 2u32, 2u32, 2u32, mut dst,
+    ) == 1i32
+    let c: u64 = 0u64
+    while c < 4u64 {
+        assert vox_t_approx(dst[c], 0.5f32, 1.0e-6f32)
+        c += 1u64
+    }
+
+    // Trilinear midpoint sample of the same uniform grid.
+    let tout: [f32; 4] = [-1.0f32; 4]
+    assert vox_t_zero_alloc_trilinear(
+        uniform,
+        2u32,
+        2u32,
+        2u32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        mut tout,
+    ) == 1i32
+    c = 0u64
+    while c < 4u64 {
+        assert vox_t_approx(tout[c], 0.5f32, 1.0e-6f32)
+        c += 1u64
+    }
+
+    // Ray march through an empty 2x2x2 grid.
+    let empty: [f32; 32] = [0.0f32; 32]
+    let orig: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let dir_zero: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let mout: [f32; 4] = [-1.0f32; 4]
+    assert vox_t_zero_alloc_march(
+        empty,
+        2u32,
+        2u32,
+        2u32,
+        orig,
+        dir_zero,
+        1.0f32,
+        3u32,
+        mut mout,
+    ) == 3i32
+    assert mout[0] == 0.0f32
+    assert mout[1] == 0.0f32
+    assert mout[2] == 0.0f32
+    assert mout[3] == 0.0f32
+}

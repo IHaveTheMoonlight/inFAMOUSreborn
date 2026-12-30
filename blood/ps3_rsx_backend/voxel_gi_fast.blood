@@ -1,0 +1,375 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX 3D voxel-grid GI math kernels (Blood 0.0.28)
+//
+// 100% hardware-agnostic and zero-allocation implementations using only
+// portable `std.f32` / `std.u32` scalar operations. No architecture- or
+// vendor-specific intrinsics are used, so the same code runs on every CPU and
+// GPU backend (D3D12 / Vulkan / Metal):
+//   - RGBA32F 2x2x2 voxel-grid mip downsample with odd-edge clamping
+//   - RGBA32F trilinear 3D lattice sampler
+//   - front-to-back premultiplied-alpha voxel ray/cone march
+//
+// Voxel layout (RGBA32F, 4 floats per voxel):
+//   idx(x, y, z) = ((z * dim_y + y) * dim_x + x) * 4
+//
+// Every public kernel validates all scalar parameters and slice bounds before
+// writing and returns -1i32 on invalid input with outputs left untouched.
+// ============================================================================
+
+// Treat NaN as 0.0, leaving all other values unchanged.
+@inline
+@overflow(wrap)
+priv fn vgi_sanitize(v: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        0.0f32
+    } else {
+        v
+    }
+}
+
+// RGBA32F voxel offset: ((z * dim_y + y) * dim_x + x) * 4.
+@inline
+@overflow(wrap)
+priv fn vgi_voxel_index(
+    x: u64,
+    y: u64,
+    z: u64,
+    dim_y: u64,
+    dim_x: u64,
+) -> u64 {
+    ((z * dim_y + y) * dim_x + x) * 4u64
+}
+
+// Returns the RGBA32F element count (dx * dy * dz * 4), or 0 when any
+// dimension is zero or the product cannot be represented in u64.
+@inline
+@overflow(wrap)
+priv fn vgi_grid_elem_count(dx: u32, dy: u32, dz: u32) -> u64 {
+    if dx == 0u32 || dy == 0u32 || dz == 0u32 {
+        return 0u64
+    }
+    let x = dx.to_u64()
+    let y = dy.to_u64()
+    let z = dz.to_u64()
+    if y > std.u64.MAX / x {
+        return 0u64
+    }
+    let xy = x * y
+    if z > std.u64.MAX / xy {
+        return 0u64
+    }
+    let voxels = xy * z
+    if voxels > std.u64.MAX / 4u64 {
+        return 0u64
+    }
+    voxels * 4u64
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: RGBA32F 2x2x2 voxel-grid mip downsample.
+//
+// dx = max(1, sx >> 1), dy = max(1, sy >> 1), dz = max(1, sz >> 1).
+// Each destination voxel averages the 2x2x2 footprint with odd-edge clamping
+// (x1 = min(2*x+1, sx-1), likewise y and z), treating NaN samples as 0.0 per
+// channel.
+//
+// Returns the number of destination voxels (dx * dy * dz), or -1 on zero
+// dimensions, arithmetic overflow, OOB slice bounds or an i32 result overflow.
+// `dst` is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_voxel_downsample_2x2x2_rgba32f(
+    src: [f32],
+    sx: u32,
+    sy: u32,
+    sz: u32,
+    mut dst: [f32],
+) -> i32 {
+    let src_need = vgi_grid_elem_count(sx, sy, sz)
+    if src_need == 0u64 {
+        return -1i32
+    }
+    let dx_raw = sx >> 1u32
+    let dy_raw = sy >> 1u32
+    let dz_raw = sz >> 1u32
+    let dx = if dx_raw < 1u32 { 1u32 } else { dx_raw }
+    let dy = if dy_raw < 1u32 { 1u32 } else { dy_raw }
+    let dz = if dz_raw < 1u32 { 1u32 } else { dz_raw }
+    let dx64 = dx.to_u64()
+    let dy64 = dy.to_u64()
+    let dz64 = dz.to_u64()
+    let dst_voxels = dx64 * dy64 * dz64
+    if dst_voxels > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let dst_need = dst_voxels * 4u64
+    if src.len() < src_need || dst.len() < dst_need {
+        return -1i32
+    }
+
+    let sx64 = sx.to_u64()
+    let sy64 = sy.to_u64()
+    let sz64 = sz.to_u64()
+    let z: u64 = 0u64
+    while z < dz64 {
+        let z0 = z * 2u64
+        let z1_raw = z0 + 1u64
+        let z1 = if z1_raw < sz64 { z1_raw } else { sz64 - 1u64 }
+        let y: u64 = 0u64
+        while y < dy64 {
+            let y0 = y * 2u64
+            let y1_raw = y0 + 1u64
+            let y1 = if y1_raw < sy64 { y1_raw } else { sy64 - 1u64 }
+            let x: u64 = 0u64
+            while x < dx64 {
+                let x0 = x * 2u64
+                let x1_raw = x0 + 1u64
+                let x1 = if x1_raw < sx64 { x1_raw } else { sx64 - 1u64 }
+                let i000 = vgi_voxel_index(x0, y0, z0, sy64, sx64)
+                let i100 = vgi_voxel_index(x1, y0, z0, sy64, sx64)
+                let i010 = vgi_voxel_index(x0, y1, z0, sy64, sx64)
+                let i110 = vgi_voxel_index(x1, y1, z0, sy64, sx64)
+                let i001 = vgi_voxel_index(x0, y0, z1, sy64, sx64)
+                let i101 = vgi_voxel_index(x1, y0, z1, sy64, sx64)
+                let i011 = vgi_voxel_index(x0, y1, z1, sy64, sx64)
+                let i111 = vgi_voxel_index(x1, y1, z1, sy64, sx64)
+                let out = vgi_voxel_index(x, y, z, dy64, dx64)
+                let c: u64 = 0u64
+                while c < 4u64 {
+                    let s0 = vgi_sanitize(src[i000 + c]) +
+                        vgi_sanitize(src[i100 + c]) +
+                        vgi_sanitize(src[i010 + c]) +
+                        vgi_sanitize(src[i110 + c])
+                    let s1 = vgi_sanitize(src[i001 + c]) +
+                        vgi_sanitize(src[i101 + c]) +
+                        vgi_sanitize(src[i011 + c]) +
+                        vgi_sanitize(src[i111 + c])
+                    dst[out + c] = (s0 + s1) * 0.125f32
+                    c += 1u64
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        z += 1u64
+    }
+    dst_voxels.to_i32()
+}
+
+// Shared exact trilinear lattice sampler. Assumes dx/dy/dz >= 1, the grid is
+// large enough and fx/fy/fz are finite; clamps coordinates to the lattice
+// bounds [0, dim-1] and writes four interpolated channels to `out_rgba4`.
+@inline
+@overflow(wrap)
+priv fn vgi_trilinear_sample(
+    grid: [f32],
+    dx: u32,
+    dy: u32,
+    dz: u32,
+    fx: f32,
+    fy: f32,
+    fz: f32,
+    mut out_rgba4: [f32],
+) {
+    let max_x_i = dx - 1u32
+    let max_y_i = dy - 1u32
+    let max_z_i = dz - 1u32
+    let cx = std.f32.clamp(fx, 0.0f32, max_x_i.to_f32())
+    let cy = std.f32.clamp(fy, 0.0f32, max_y_i.to_f32())
+    let cz = std.f32.clamp(fz, 0.0f32, max_z_i.to_f32())
+    let x0f = std.f32.floor(cx)
+    let y0f = std.f32.floor(cy)
+    let z0f = std.f32.floor(cz)
+    let x0_raw = std.f32.to_u32_sat(x0f)
+    let y0_raw = std.f32.to_u32_sat(y0f)
+    let z0_raw = std.f32.to_u32_sat(z0f)
+    let x0 = if x0_raw > max_x_i { max_x_i } else { x0_raw }
+    let y0 = if y0_raw > max_y_i { max_y_i } else { y0_raw }
+    let z0 = if z0_raw > max_z_i { max_z_i } else { z0_raw }
+    let x1_raw = x0 + 1u32
+    let y1_raw = y0 + 1u32
+    let z1_raw = z0 + 1u32
+    let x1 = if x1_raw > max_x_i { max_x_i } else { x1_raw }
+    let y1 = if y1_raw > max_y_i { max_y_i } else { y1_raw }
+    let z1 = if z1_raw > max_z_i { max_z_i } else { z1_raw }
+    let tx = cx - x0.to_f32()
+    let ty = cy - y0.to_f32()
+    let tz = cz - z0.to_f32()
+    let wx0 = 1.0f32 - tx
+    let wx1 = tx
+    let wy0 = 1.0f32 - ty
+    let wy1 = ty
+    let wz0 = 1.0f32 - tz
+    let wz1 = tz
+
+    let dx64 = dx.to_u64()
+    let dy64 = dy.to_u64()
+    let x0u = x0.to_u64()
+    let y0u = y0.to_u64()
+    let z0u = z0.to_u64()
+    let x1u = x1.to_u64()
+    let y1u = y1.to_u64()
+    let z1u = z1.to_u64()
+    let i000 = vgi_voxel_index(x0u, y0u, z0u, dy64, dx64)
+    let i100 = vgi_voxel_index(x1u, y0u, z0u, dy64, dx64)
+    let i010 = vgi_voxel_index(x0u, y1u, z0u, dy64, dx64)
+    let i110 = vgi_voxel_index(x1u, y1u, z0u, dy64, dx64)
+    let i001 = vgi_voxel_index(x0u, y0u, z1u, dy64, dx64)
+    let i101 = vgi_voxel_index(x1u, y0u, z1u, dy64, dx64)
+    let i011 = vgi_voxel_index(x0u, y1u, z1u, dy64, dx64)
+    let i111 = vgi_voxel_index(x1u, y1u, z1u, dy64, dx64)
+
+    let c: u64 = 0u64
+    while c < 4u64 {
+        let c00 = grid[i000 + c] * wx0 + grid[i100 + c] * wx1
+        let c10 = grid[i010 + c] * wx0 + grid[i110 + c] * wx1
+        let c01 = grid[i001 + c] * wx0 + grid[i101 + c] * wx1
+        let c11 = grid[i011 + c] * wx0 + grid[i111 + c] * wx1
+        let c0 = c00 * wy0 + c10 * wy1
+        let c1 = c01 * wy0 + c11 * wy1
+        out_rgba4[c] = c0 * wz0 + c1 * wz1
+        c += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: RGBA32F trilinear 3D lattice sampler.
+//
+// Clamps (fx, fy, fz) to [0, dx-1] x [0, dy-1] x [0, dz-1] and performs exact
+// trilinear interpolation across the 8 lattice corners of the containing cell.
+//
+// Returns 1 on success, or -1 on zero dimensions, OOB slice bounds or
+// non-finite coordinates. `out_rgba4` is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_voxel_trilinear_rgba32f(
+    grid: [f32],
+    dx: u32,
+    dy: u32,
+    dz: u32,
+    fx: f32,
+    fy: f32,
+    fz: f32,
+    mut out_rgba4: [f32],
+) -> i32 {
+    if !std.f32.is_finite(fx) ||
+        !std.f32.is_finite(fy) ||
+        !std.f32.is_finite(fz) {
+        return -1i32
+    }
+    let grid_need = vgi_grid_elem_count(dx, dy, dz)
+    if grid_need == 0u64 ||
+        grid.len() < grid_need ||
+        out_rgba4.len() < 4u64 {
+        return -1i32
+    }
+    vgi_trilinear_sample(grid, dx, dy, dz, fx, fy, fz, mut out_rgba4)
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: front-to-back premultiplied-alpha voxel ray/cone march.
+//
+// Marches p = orig + dir * (s * step_size) for s in 0..max_steps and stops
+// early when p leaves [0, dx-1] x [0, dy-1] x [0, dz-1] or accum_a >= 0.99.
+// At each in-bounds step the grid is trilinearly sampled and composited
+// front-to-back:
+//   w = 1 - accum_a
+//   accum_rgb += w * sample_rgb
+//   accum_a   += w * clamp(sample_a, 0, 1)
+// The final [accum_r, accum_g, accum_b, accum_a] is written to out_rgba4.
+//
+// Returns the number of steps taken (>= 0), or -1 on step_size <= 1e-4,
+// max_steps < 1, non-finite inputs, zero dimensions or OOB slice bounds.
+// `out_rgba4` is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_voxel_march_rgba32f(
+    grid: [f32],
+    dx: u32,
+    dy: u32,
+    dz: u32,
+    orig3: [f32],
+    dir3: [f32],
+    step_size: f32,
+    max_steps: u32,
+    mut out_rgba4: [f32],
+) -> i32 {
+    if max_steps < 1u32 || max_steps > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(step_size) || step_size <= 1.0e-4f32 {
+        return -1i32
+    }
+    let grid_need = vgi_grid_elem_count(dx, dy, dz)
+    if grid_need == 0u64 ||
+        grid.len() < grid_need ||
+        orig3.len() < 3u64 ||
+        dir3.len() < 3u64 ||
+        out_rgba4.len() < 4u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(orig3[0]) ||
+        !std.f32.is_finite(orig3[1]) ||
+        !std.f32.is_finite(orig3[2]) ||
+        !std.f32.is_finite(dir3[0]) ||
+        !std.f32.is_finite(dir3[1]) ||
+        !std.f32.is_finite(dir3[2]) {
+        return -1i32
+    }
+
+    let max_x = (dx - 1u32).to_f32()
+    let max_y = (dy - 1u32).to_f32()
+    let max_z = (dz - 1u32).to_f32()
+    let ox = orig3[0]
+    let oy = orig3[1]
+    let oz = orig3[2]
+    let rx = dir3[0]
+    let ry = dir3[1]
+    let rz = dir3[2]
+    let accum_r: f32 = 0.0f32
+    let accum_g: f32 = 0.0f32
+    let accum_b: f32 = 0.0f32
+    let accum_a: f32 = 0.0f32
+    let steps: u32 = 0u32
+    let s: u32 = 0u32
+    while s < max_steps {
+        let t = s.to_f32() * step_size
+        let px = ox + rx * t
+        let py = oy + ry * t
+        let pz = oz + rz * t
+        if !(px >= 0.0f32 && px <= max_x &&
+             py >= 0.0f32 && py <= max_y &&
+             pz >= 0.0f32 && pz <= max_z) {
+            break
+        }
+        let sample: [f32; 4] = [0.0f32; 4]
+        vgi_trilinear_sample(
+            grid, dx, dy, dz, px, py, pz, mut sample,
+        )
+        let w = 1.0f32 - accum_a
+        accum_r = accum_r + w * sample[0]
+        accum_g = accum_g + w * sample[1]
+        accum_b = accum_b + w * sample[2]
+        accum_a = accum_a +
+            w * std.f32.clamp(sample[3], 0.0f32, 1.0f32)
+        steps += 1u32
+        if accum_a >= 0.99f32 {
+            break
+        }
+        s += 1u32
+    }
+    out_rgba4[0] = accum_r
+    out_rgba4[1] = accum_g
+    out_rgba4[2] = accum_b
+    out_rgba4[3] = accum_a
+    steps.to_i32()
+}

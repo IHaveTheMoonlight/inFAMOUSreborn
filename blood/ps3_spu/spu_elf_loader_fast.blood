@@ -1,0 +1,340 @@
+namespace ps3_spu
+
+// ============================================================================
+// Portable Cell SPU ELF32 Fast Loader, Image Identification & Local-Store
+// Hashing / Zero-Fill Kernels
+//
+// Hardware-agnostic, zero-allocation kernels over flat byte slices. Every
+// kernel uses only portable `std.simd.u8x16` vector operations and scalar
+// big-endian byte reads; no architecture or vendor intrinsics are used.
+// All bounds are validated before memory is touched, and error returns leave
+// caller output buffers unmodified.
+// ============================================================================
+
+priv const SPU_ELF_F_EHDR_SIZE: u64 = 52u64
+priv const SPU_ELF_F_HDR_WORDS: u64 = 4u64
+priv const SPU_ELF_F_PHDR_SIZE: u32 = 32u32
+priv const SPU_ELF_F_LS_SIZE: u64 = 0x40000u64
+
+// ELF32 big-endian header field offsets.
+priv const SPU_ELF_F_OFF_E_MACHINE: u64 = 18u64
+priv const SPU_ELF_F_OFF_E_ENTRY: u64 = 24u64
+priv const SPU_ELF_F_OFF_E_PHOFF: u64 = 28u64
+priv const SPU_ELF_F_OFF_E_PHENTSIZE: u64 = 42u64
+priv const SPU_ELF_F_OFF_E_PHNUM: u64 = 44u64
+
+// ELF32 program header field offsets.
+priv const SPU_ELF_F_OFF_P_TYPE: u64 = 0u64
+priv const SPU_ELF_F_OFF_P_OFFSET: u64 = 4u64
+priv const SPU_ELF_F_OFF_P_VADDR: u64 = 8u64
+priv const SPU_ELF_F_OFF_P_FILESZ: u64 = 16u64
+priv const SPU_ELF_F_OFF_P_MEMSZ: u64 = 20u64
+
+priv const SPU_ELF_F_EM_SPU: u16 = 23u16
+priv const SPU_ELF_F_PT_LOAD: u32 = 1u32
+
+priv const SPU_ELF_F_FNV_OFFSET: u64 = 14695981039346656037u64
+priv const SPU_ELF_F_FNV_PRIME: u64 = 1099511628211u64
+
+@inline
+@overflow(wrap)
+priv fn spu_elf_f_read_u16_be(buf: [u8], off: u64) -> u16 {
+    (buf[off].to_u16() << 8u16) | buf[off + 1u64].to_u16()
+}
+
+@inline
+@overflow(wrap)
+priv fn spu_elf_f_read_u32_be(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24u32)
+        | (buf[off + 1u64].to_u32() << 16u32)
+        | (buf[off + 2u64].to_u32() << 8u32)
+        | buf[off + 3u64].to_u32()
+}
+
+@inline
+@overflow(wrap)
+priv fn spu_elf_f_range_ok(buf_len: u64, start: u64, len: u64) -> bool {
+    if start > buf_len {
+        return false
+    }
+    len <= buf_len - start
+}
+
+// Validates an SPU Local Store byte range against both the supplied slice and
+// the architectural 256 KiB Local Store limit.
+@inline
+@overflow(wrap)
+priv fn spu_elf_f_ls_range_ok(ls_len: u64, start_lsa: u32, byte_len: u32) -> bool {
+    let cap = if ls_len < SPU_ELF_F_LS_SIZE { ls_len } else { SPU_ELF_F_LS_SIZE }
+    let start = start_lsa.to_u64()
+    let n = byte_len.to_u64()
+    if start > cap {
+        return false
+    }
+    n <= cap - start
+}
+
+// 4x-unrolled 64-byte u8x16 copy, then a 16-byte loop and scalar tail.
+// Callers must have validated both source and destination ranges.
+@overflow(wrap)
+priv fn spu_elf_f_copy_u8x16(
+    mut dst: [u8],
+    dst_off: u64,
+    src: [u8],
+    src_off: u64,
+    len: u64,
+) {
+    let i: u64 = 0u64
+    while i + 64u64 <= len {
+        let v0 = std.simd.u8x16.load(src, src_off + i)
+        let v1 = std.simd.u8x16.load(src, src_off + i + 16u64)
+        let v2 = std.simd.u8x16.load(src, src_off + i + 32u64)
+        let v3 = std.simd.u8x16.load(src, src_off + i + 48u64)
+        std.simd.u8x16.store(v0, mut dst, dst_off + i)
+        std.simd.u8x16.store(v1, mut dst, dst_off + i + 16u64)
+        std.simd.u8x16.store(v2, mut dst, dst_off + i + 32u64)
+        std.simd.u8x16.store(v3, mut dst, dst_off + i + 48u64)
+        i += 64u64
+    }
+    while i + 16u64 <= len {
+        let v = std.simd.u8x16.load(src, src_off + i)
+        std.simd.u8x16.store(v, mut dst, dst_off + i)
+        i += 16u64
+    }
+    while i < len {
+        dst[dst_off + i] = src[src_off + i]
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1. Validate a big-endian Cell SPU ELF32 header
+//
+// Checks the 52-byte ELF32 header prefix:
+//   +0x00 EI_MAG    = 0x7F 'E' 'L' 'F'
+//   +0x04 EI_CLASS  = ELFCLASS32 (1)
+//   +0x05 EI_DATA   = ELFDATA2MSB (2)
+//   +0x12 e_machine = EM_SPU (23), big-endian
+//
+// `len` is the usable byte length of `elf_bytes`; it must cover the 52-byte
+// header and may not exceed the slice length. On success writes
+//   out_hdr[0] = e_entry
+//   out_hdr[1] = e_phoff
+//   out_hdr[2] = e_phnum
+//   out_hdr[3] = e_phentsize
+// and returns 1. Returns 0 for invalid headers, OOB lengths or a too-small
+// out_hdr slice (out_hdr is left untouched).
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spu_elf32_validate_be(
+    elf_bytes: [u8],
+    len: u32,
+    mut out_hdr: [u32],
+) -> i32 {
+    let n = len.to_u64()
+    if n < SPU_ELF_F_EHDR_SIZE || n > elf_bytes.len() || out_hdr.len() < SPU_ELF_F_HDR_WORDS {
+        return 0i32
+    }
+    if elf_bytes[0u64] != 0x7Fu8
+        || elf_bytes[1u64] != 0x45u8
+        || elf_bytes[2u64] != 0x4Cu8
+        || elf_bytes[3u64] != 0x46u8
+        || elf_bytes[4u64] != 1u8
+        || elf_bytes[5u64] != 2u8
+    {
+        return 0i32
+    }
+    if spu_elf_f_read_u16_be(elf_bytes, SPU_ELF_F_OFF_E_MACHINE) != SPU_ELF_F_EM_SPU {
+        return 0i32
+    }
+
+    let e_entry = spu_elf_f_read_u32_be(elf_bytes, SPU_ELF_F_OFF_E_ENTRY)
+    let e_phoff = spu_elf_f_read_u32_be(elf_bytes, SPU_ELF_F_OFF_E_PHOFF)
+    let e_phentsize = spu_elf_f_read_u16_be(elf_bytes, SPU_ELF_F_OFF_E_PHENTSIZE).to_u32()
+    let e_phnum = spu_elf_f_read_u16_be(elf_bytes, SPU_ELF_F_OFF_E_PHNUM).to_u32()
+
+    out_hdr[0u64] = e_entry
+    out_hdr[1u64] = e_phoff
+    out_hdr[2u64] = e_phnum
+    out_hdr[3u64] = e_phentsize
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Load all PT_LOAD segments of a big-endian Cell SPU ELF32 into Local Store
+//
+// Copies each `p_type == PT_LOAD` segment from `p_offset` to `p_vaddr` using
+// portable u8x16 vectors, then zero-fills the BSS tail `p_filesz..p_memsz`.
+// Every program-header, file-offset and Local Store offset is validated in a
+// first pass before any byte of `ls` is written, so failures are atomic.
+//
+// Returns:
+//   1  success, out_entry[0] = e_entry
+//   0  invalid ELF (bad header, p_memsz < p_filesz, bad phentsize)
+//  -1  out-of-bounds file range, Local Store range, or entry point (or a
+//      missing out_entry slot)
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spu_elf32_load_to_ls(
+    elf_bytes: [u8],
+    len: u32,
+    mut ls: [u8],
+    mut out_entry: [u32],
+) -> i32 {
+    if out_entry.len() < 1u64 {
+        return -1i32
+    }
+    let n = len.to_u64()
+    if n > elf_bytes.len() {
+        return -1i32
+    }
+
+    let hdr: [u32; 4] = [0u32; 4]
+    if native_spu_elf32_validate_be(elf_bytes, len, mut hdr) != 1i32 {
+        return 0i32
+    }
+    let e_entry = hdr[0u64]
+    let e_phoff = hdr[1u64].to_u64()
+    let e_phnum = hdr[2u64]
+    let e_phentsize = hdr[3u64]
+
+    if e_phnum != 0u32 {
+        if e_phentsize < SPU_ELF_F_PHDR_SIZE {
+            return 0i32
+        }
+        let ph_bytes = e_phnum.to_u64() * e_phentsize.to_u64()
+        if !spu_elf_f_range_ok(n, e_phoff, ph_bytes) {
+            return -1i32
+        }
+    }
+    if e_entry.to_u64() >= SPU_ELF_F_LS_SIZE || e_entry.to_u64() >= ls.len() {
+        return -1i32
+    }
+
+    // Pass 1: validate every PT_LOAD segment before touching Local Store.
+    let i: u64 = 0u64
+    while i < e_phnum.to_u64() {
+        let po = e_phoff + i * e_phentsize.to_u64()
+        let p_type = spu_elf_f_read_u32_be(elf_bytes, po + SPU_ELF_F_OFF_P_TYPE)
+        if p_type == SPU_ELF_F_PT_LOAD {
+            let p_offset = spu_elf_f_read_u32_be(elf_bytes, po + SPU_ELF_F_OFF_P_OFFSET)
+            let p_vaddr = spu_elf_f_read_u32_be(elf_bytes, po + SPU_ELF_F_OFF_P_VADDR)
+            let p_filesz = spu_elf_f_read_u32_be(elf_bytes, po + SPU_ELF_F_OFF_P_FILESZ)
+            let p_memsz = spu_elf_f_read_u32_be(elf_bytes, po + SPU_ELF_F_OFF_P_MEMSZ)
+            if p_memsz < p_filesz {
+                return 0i32
+            }
+            if !spu_elf_f_range_ok(n, p_offset.to_u64(), p_filesz.to_u64()) {
+                return -1i32
+            }
+            if !spu_elf_f_ls_range_ok(ls.len(), p_vaddr, p_memsz) {
+                return -1i32
+            }
+        }
+        i += 1u64
+    }
+
+    // Pass 2: SIMD copy file-backed bytes, then clear BSS tails.
+    let j: u64 = 0u64
+    while j < e_phnum.to_u64() {
+        let po = e_phoff + j * e_phentsize.to_u64()
+        let p_type = spu_elf_f_read_u32_be(elf_bytes, po + SPU_ELF_F_OFF_P_TYPE)
+        if p_type == SPU_ELF_F_PT_LOAD {
+            let p_offset = spu_elf_f_read_u32_be(elf_bytes, po + SPU_ELF_F_OFF_P_OFFSET)
+            let p_vaddr = spu_elf_f_read_u32_be(elf_bytes, po + SPU_ELF_F_OFF_P_VADDR)
+            let p_filesz = spu_elf_f_read_u32_be(elf_bytes, po + SPU_ELF_F_OFF_P_FILESZ)
+            let p_memsz = spu_elf_f_read_u32_be(elf_bytes, po + SPU_ELF_F_OFF_P_MEMSZ)
+            if p_filesz != 0u32 {
+                spu_elf_f_copy_u8x16(
+                    mut ls,
+                    p_vaddr.to_u64(),
+                    elf_bytes,
+                    p_offset.to_u64(),
+                    p_filesz.to_u64(),
+                )
+            }
+            if p_memsz > p_filesz {
+                let bss_start = p_vaddr + p_filesz
+                let bss_len = p_memsz - p_filesz
+                let _ = native_spu_ls_zero_range_simd(mut ls, bss_start, bss_len)
+            }
+        }
+        j += 1u64
+    }
+
+    out_entry[0u64] = e_entry
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Fast 64-bit FNV-1a fingerprint over a Local Store code/overlay segment
+//
+// Computes the standard 64-bit FNV-1a hash of `ls[start_lsa..start_lsa+len]`
+// with a 4x-unrolled inner loop, matching `ps3_core.fnv1a_64` byte-for-byte.
+// The range must fit within both `ls` and the 256 KiB Local Store limit; an
+// out-of-bounds range returns 0.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spu_ls_code_hash64(ls: [u8], start_lsa: u32, byte_len: u32) -> u64 {
+    if !spu_elf_f_ls_range_ok(ls.len(), start_lsa, byte_len) {
+        return 0u64
+    }
+    let off = start_lsa.to_u64()
+    let n = byte_len.to_u64()
+    let h: u64 = SPU_ELF_F_FNV_OFFSET
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        h = (h ^ ls[off + i].to_u64()) * SPU_ELF_F_FNV_PRIME
+        h = (h ^ ls[off + i + 1u64].to_u64()) * SPU_ELF_F_FNV_PRIME
+        h = (h ^ ls[off + i + 2u64].to_u64()) * SPU_ELF_F_FNV_PRIME
+        h = (h ^ ls[off + i + 3u64].to_u64()) * SPU_ELF_F_FNV_PRIME
+        i += 4u64
+    }
+    while i < n {
+        h = (h ^ ls[off + i].to_u64()) * SPU_ELF_F_FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+// ----------------------------------------------------------------------------
+// 4. 4x-unrolled 64-byte u8x16 Local-Store zero-fill
+//
+// Zeroes `ls[start_lsa..start_lsa+byte_len]` using four 16-byte vector stores
+// per iteration, then a 16-byte vector loop and scalar tail. Returns the
+// number of bytes zeroed, or -1 when the range is out of bounds or `byte_len`
+// exceeds the signed 32-bit return range (ls is left untouched on error).
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spu_ls_zero_range_simd(mut ls: [u8], start_lsa: u32, byte_len: u32) -> i32 {
+    if byte_len > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !spu_elf_f_ls_range_ok(ls.len(), start_lsa, byte_len) {
+        return -1i32
+    }
+    let off = start_lsa.to_u64()
+    let n = byte_len.to_u64()
+    let zero = std.simd.u8x16.splat(0u8)
+    let i: u64 = 0u64
+    while i + 64u64 <= n {
+        std.simd.u8x16.store(zero, mut ls, off + i)
+        std.simd.u8x16.store(zero, mut ls, off + i + 16u64)
+        std.simd.u8x16.store(zero, mut ls, off + i + 32u64)
+        std.simd.u8x16.store(zero, mut ls, off + i + 48u64)
+        i += 64u64
+    }
+    while i + 16u64 <= n {
+        std.simd.u8x16.store(zero, mut ls, off + i)
+        i += 16u64
+    }
+    while i < n {
+        ls[off + i] = 0u8
+        i += 1u64
+    }
+    byte_len.to_i32()
+}

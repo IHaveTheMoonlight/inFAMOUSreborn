@@ -1,0 +1,641 @@
+namespace ps3_spu
+
+// ============================================================================
+// Unit, big-endian, malformed-input, OOB, atomicity and zero-allocation tests
+// for spu_elf_loader_fast.blood. Every test name contains "spu_elf_loader" so
+//   blood test ps3_spu -k spu_elf_loader
+// runs the complete suite.
+// ============================================================================
+
+priv const SPU_ELF_T_FNV_OFFSET: u64 = 14695981039346656037u64
+priv const SPU_ELF_T_FNV_PRIME: u64 = 1099511628211u64
+
+@inline
+@overflow(wrap)
+priv fn spu_elf_t_put_u16_be(mut buf: [u8], off: u64, v: u16) {
+    buf[off + 1u64] = v.to_u8()
+    buf[off] = (v >> 8u16).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn spu_elf_t_put_u32_be(mut buf: [u8], off: u64, v: u32) {
+    buf[off + 3u64] = v.to_u8()
+    buf[off + 2u64] = (v >> 8u32).to_u8()
+    buf[off + 1u64] = (v >> 16u32).to_u8()
+    buf[off] = (v >> 24u32).to_u8()
+}
+
+@overflow(wrap)
+priv fn spu_elf_t_fill(mut buf: [u8], value: u8) {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        buf[i] = value
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn spu_elf_t_payload_byte(seed: u64, i: u64) -> u8 {
+    (((seed * 131u64) + (i * 37u64) + ((i >> 4u64) * 17u64)) ^ 0xA5u64).to_u8()
+}
+
+@overflow(wrap)
+priv fn spu_elf_t_put_payload(mut buf: [u8], off: u64, len: u64, seed: u64) {
+    let i: u64 = 0u64
+    while i < len {
+        buf[off + i] = spu_elf_t_payload_byte(seed, i)
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn spu_elf_t_fnv1a_ref(buf: [u8], start: u64, len: u64) -> u64 {
+    let h: u64 = SPU_ELF_T_FNV_OFFSET
+    let i: u64 = 0u64
+    while i < len {
+        h = (h ^ buf[start + i].to_u64()).wrapping_mul(SPU_ELF_T_FNV_PRIME)
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn spu_elf_t_hash_ls(ls: [u8]) -> u64 {
+    spu_elf_t_fnv1a_ref(ls, 0u64, ls.len())
+}
+
+@overflow(wrap)
+priv fn spu_elf_t_range_all(ls: [u8], start: u64, len: u64, value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < len {
+        if ls[start + i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn spu_elf_t_all_u32(buf: [u32], value: u32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn spu_elf_t_put_header(
+    mut buf: [u8],
+    e_machine: u16,
+    e_entry: u32,
+    e_phoff: u32,
+    e_phentsize: u16,
+    e_phnum: u16,
+) {
+    spu_elf_t_put_u32_be(mut buf, 0u64, 0x7F454C46u32)
+    buf[4u64] = 1u8
+    buf[5u64] = 2u8
+    buf[6u64] = 1u8
+    spu_elf_t_put_u16_be(mut buf, 16u64, 2u16)
+    spu_elf_t_put_u16_be(mut buf, 18u64, e_machine)
+    spu_elf_t_put_u32_be(mut buf, 20u64, 1u32)
+    spu_elf_t_put_u32_be(mut buf, 24u64, e_entry)
+    spu_elf_t_put_u32_be(mut buf, 28u64, e_phoff)
+    spu_elf_t_put_u32_be(mut buf, 32u64, 0u32)
+    spu_elf_t_put_u32_be(mut buf, 36u64, 0u32)
+    spu_elf_t_put_u16_be(mut buf, 40u64, 52u16)
+    spu_elf_t_put_u16_be(mut buf, 42u64, e_phentsize)
+    spu_elf_t_put_u16_be(mut buf, 44u64, e_phnum)
+    spu_elf_t_put_u16_be(mut buf, 46u64, 40u16)
+    spu_elf_t_put_u16_be(mut buf, 48u64, 0u16)
+    spu_elf_t_put_u16_be(mut buf, 50u64, 0u16)
+}
+
+@overflow(wrap)
+priv fn spu_elf_t_valid_header(
+    mut buf: [u8],
+    e_entry: u32,
+    e_phoff: u32,
+    e_phentsize: u16,
+    e_phnum: u16,
+) {
+    spu_elf_t_put_header(
+        mut buf,
+        23u16,
+        e_entry,
+        e_phoff,
+        e_phentsize,
+        e_phnum,
+    )
+}
+
+@overflow(wrap)
+priv fn spu_elf_t_put_phdr(
+    mut buf: [u8],
+    off: u64,
+    p_type: u32,
+    p_offset: u32,
+    p_vaddr: u32,
+    p_filesz: u32,
+    p_memsz: u32,
+) {
+    spu_elf_t_put_u32_be(mut buf, off, p_type)
+    spu_elf_t_put_u32_be(mut buf, off + 4u64, p_offset)
+    spu_elf_t_put_u32_be(mut buf, off + 8u64, p_vaddr)
+    spu_elf_t_put_u32_be(mut buf, off + 12u64, p_vaddr)
+    spu_elf_t_put_u32_be(mut buf, off + 16u64, p_filesz)
+    spu_elf_t_put_u32_be(mut buf, off + 20u64, p_memsz)
+    spu_elf_t_put_u32_be(mut buf, off + 24u64, 7u32)
+    spu_elf_t_put_u32_be(mut buf, off + 28u64, 16u32)
+}
+
+@overflow(wrap)
+priv fn spu_elf_t_make_single(
+    mut elf: [u8],
+    p_offset: u32,
+    p_vaddr: u32,
+    p_filesz: u32,
+    p_memsz: u32,
+) {
+    spu_elf_t_fill(mut elf, 0u8)
+    spu_elf_t_valid_header(mut elf, 0x100u32, 0x34u32, 32u16, 1u16)
+    spu_elf_t_put_phdr(
+        mut elf,
+        0x34u64,
+        1u32,
+        p_offset,
+        p_vaddr,
+        p_filesz,
+        p_memsz,
+    )
+}
+
+// Zero-allocation budget wrappers for the four public kernels.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_elf_t_za_validate(elf_bytes: [u8], len: u32, mut out_hdr: [u32]) -> i32 {
+    native_spu_elf32_validate_be(elf_bytes, len, mut out_hdr)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_elf_t_za_load(
+    elf_bytes: [u8],
+    len: u32,
+    mut ls: [u8],
+    mut out_entry: [u32],
+) -> i32 {
+    native_spu_elf32_load_to_ls(elf_bytes, len, mut ls, mut out_entry)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_elf_t_za_hash(ls: [u8], start_lsa: u32, byte_len: u32) -> u64 {
+    native_spu_ls_code_hash64(ls, start_lsa, byte_len)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_elf_t_za_zero(mut ls: [u8], start_lsa: u32, byte_len: u32) -> i32 {
+    native_spu_ls_zero_range_simd(mut ls, start_lsa, byte_len)
+}
+
+// ----------------------------------------------------------------------------
+// 1. ELF32 header validation: valid BE Cell SPU header field extraction
+// ----------------------------------------------------------------------------
+test "spu_elf_loader validate accepts big-endian SPU ELF32 header" {
+    let buf: [u8; 128] = [0u8; 128]
+    spu_elf_t_valid_header(mut buf, 0x12340u32, 0x40u32, 32u16, 3u16)
+    let hdr: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_spu_elf32_validate_be(buf, 128u32, mut hdr) == 1i32
+    assert hdr[0] == 0x12340u32
+    assert hdr[1] == 0x40u32
+    assert hdr[2] == 3u32
+    assert hdr[3] == 32u32
+
+    // Exact 52-byte header length is accepted.
+    let hdr52: [u32; 4] = [0u32; 4]
+    assert native_spu_elf32_validate_be(buf, 52u32, mut hdr52) == 1i32
+    assert hdr52[0] == 0x12340u32
+    assert hdr52[1] == 0x40u32
+    assert hdr52[2] == 3u32
+    assert hdr52[3] == 32u32
+
+    // Full-width big-endian entry/phoff and 16-bit phentsize/phnum fields.
+    let buf2: [u8; 64] = [0u8; 64]
+    spu_elf_t_valid_header(mut buf2, 0xABCDEF01u32, 0x00000100u32, 0x1234u16, 0x5678u16)
+    let hdr2: [u32; 4] = [0u32; 4]
+    assert native_spu_elf32_validate_be(buf2, 64u32, mut hdr2) == 1i32
+    assert hdr2[0] == 0xABCDEF01u32
+    assert hdr2[1] == 0x00000100u32
+    assert hdr2[2] == 0x5678u32
+    assert hdr2[3] == 0x1234u32
+}
+
+// ----------------------------------------------------------------------------
+// 2. ELF32 header validation: malformed magic/class/data/machine and OOB
+// ----------------------------------------------------------------------------
+test "spu_elf_loader validate rejects invalid headers and bounds atomically" {
+    let base: [u8; 64] = [0u8; 64]
+    spu_elf_t_valid_header(mut base, 0x100u32, 0x34u32, 32u16, 1u16)
+    let hdr: [u32; 4] = [0x11111111u32; 4]
+
+    // Bad magic bytes.
+    base[0u64] = 0u8
+    assert native_spu_elf32_validate_be(base, 64u32, mut hdr) == 0i32
+    base[0u64] = 0x7Fu8
+    base[1u64] = 0u8
+    assert native_spu_elf32_validate_be(base, 64u32, mut hdr) == 0i32
+    base[1u64] = 0x45u8
+    base[2u64] = 0u8
+    assert native_spu_elf32_validate_be(base, 64u32, mut hdr) == 0i32
+    base[2u64] = 0x4Cu8
+    base[3u64] = 0u8
+    assert native_spu_elf32_validate_be(base, 64u32, mut hdr) == 0i32
+    base[3u64] = 0x46u8
+
+    // Wrong ELF class / data encoding.
+    base[4u64] = 2u8
+    assert native_spu_elf32_validate_be(base, 64u32, mut hdr) == 0i32
+    base[4u64] = 0u8
+    assert native_spu_elf32_validate_be(base, 64u32, mut hdr) == 0i32
+    base[4u64] = 1u8
+    base[5u64] = 1u8
+    assert native_spu_elf32_validate_be(base, 64u32, mut hdr) == 0i32
+    base[5u64] = 0u8
+    assert native_spu_elf32_validate_be(base, 64u32, mut hdr) == 0i32
+    base[5u64] = 2u8
+
+    // Wrong e_machine (including byte-swapped EM_SPU).
+    spu_elf_t_put_u16_be(mut base, 18u64, 0u16)
+    assert native_spu_elf32_validate_be(base, 64u32, mut hdr) == 0i32
+    spu_elf_t_put_u16_be(mut base, 18u64, 21u16)
+    assert native_spu_elf32_validate_be(base, 64u32, mut hdr) == 0i32
+    spu_elf_t_put_u16_be(mut base, 18u64, 22u16)
+    assert native_spu_elf32_validate_be(base, 64u32, mut hdr) == 0i32
+    spu_elf_t_put_u16_be(mut base, 18u64, 24u16)
+    assert native_spu_elf32_validate_be(base, 64u32, mut hdr) == 0i32
+    spu_elf_t_put_u16_be(mut base, 18u64, 0x1700u16)
+    assert native_spu_elf32_validate_be(base, 64u32, mut hdr) == 0i32
+    spu_elf_t_put_u16_be(mut base, 18u64, 23u16)
+
+    // All failures above left out_hdr untouched.
+    assert spu_elf_t_all_u32(hdr, 0x11111111u32)
+
+    // Length and output-buffer bounds.
+    assert native_spu_elf32_validate_be(base, 0u32, mut hdr) == 0i32
+    assert native_spu_elf32_validate_be(base, 51u32, mut hdr) == 0i32
+    assert native_spu_elf32_validate_be(base, 65u32, mut hdr) == 0i32
+    assert spu_elf_t_all_u32(hdr, 0x11111111u32)
+
+    let hdr3: [u32; 3] = [0x22222222u32; 3]
+    assert native_spu_elf32_validate_be(base, 64u32, mut hdr3) == 0i32
+    assert spu_elf_t_all_u32(hdr3, 0x22222222u32)
+    let hdr0: [u32; 0] = []
+    assert native_spu_elf32_validate_be(base, 64u32, mut hdr0) == 0i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Multi-segment PT_LOAD copy, BSS zeroing, SIMD tails and non-load skip
+// ----------------------------------------------------------------------------
+test "spu_elf_loader loads multi-segment PT_LOAD with SIMD copy and BSS zeroing" {
+    let elf: [u8; 0x200] = [0u8; 0x200]
+    spu_elf_t_valid_header(mut elf, 0x1000u32, 0x34u32, 32u16, 4u16)
+    spu_elf_t_put_phdr(mut elf, 0x34u64, 1u32, 0x100u32, 0x1000u32, 0x45u32, 0x80u32)
+    spu_elf_t_put_phdr(mut elf, 0x54u64, 1u32, 0x150u32, 0x2000u32, 0x50u32, 0x50u32)
+    spu_elf_t_put_phdr(mut elf, 0x74u64, 1u32, 0x1A0u32, 0x3000u32, 0x0Fu32, 0x40u32)
+    spu_elf_t_put_phdr(mut elf, 0x94u64, 4u32, 0xFFFF0000u32, 0xFFFF0000u32, 0x1000u32, 0x1000u32)
+    spu_elf_t_put_payload(mut elf, 0x100u64, 0x45u64, 1u64)
+    spu_elf_t_put_payload(mut elf, 0x150u64, 0x50u64, 2u64)
+    spu_elf_t_put_payload(mut elf, 0x1A0u64, 0x0Fu64, 3u64)
+
+    let backing = std.bytes.Bytes.zeroed(0x40000u64)
+    let ls = backing.slice_mut(0u64, 0x40000u64)
+    spu_elf_t_fill(mut ls, 0xCCu8)
+    let out_entry: [u32; 1] = [0xFFFFFFFFu32]
+    assert native_spu_elf32_load_to_ls(elf, 0x200u32, mut ls, mut out_entry) == 1i32
+    assert out_entry[0] == 0x1000u32
+
+    // Segment 0: 0x45 file bytes + 0x3B zero-filled BSS.
+    let i: u64 = 0u64
+    while i < 0x45u64 {
+        assert ls[0x1000u64 + i] == spu_elf_t_payload_byte(1u64, i)
+        i += 1u64
+    }
+    assert spu_elf_t_range_all(ls, 0x1045u64, 0x3Bu64, 0u8)
+    // Segment 1: 0x50 file bytes (64 + 16 vector tail), no BSS.
+    let j: u64 = 0u64
+    while j < 0x50u64 {
+        assert ls[0x2000u64 + j] == spu_elf_t_payload_byte(2u64, j)
+        j += 1u64
+    }
+    // Segment 2: 0x0F file bytes + 0x31 zero-filled BSS.
+    let k: u64 = 0u64
+    while k < 0x0Fu64 {
+        assert ls[0x3000u64 + k] == spu_elf_t_payload_byte(3u64, k)
+        k += 1u64
+    }
+    assert spu_elf_t_range_all(ls, 0x300Fu64, 0x31u64, 0u8)
+
+    // Neighbors and ignored non-PT_LOAD segment destination stay untouched.
+    assert ls[0x0FFFu64] == 0xCCu8
+    assert ls[0x1080u64] == 0xCCu8
+    assert ls[0x1FFFu64] == 0xCCu8
+    assert ls[0x2050u64] == 0xCCu8
+    assert ls[0x2FFFu64] == 0xCCu8
+    assert ls[0x3040u64] == 0xCCu8
+    assert ls[0x3FFF0u64] == 0xCCu8
+}
+
+// ----------------------------------------------------------------------------
+// 4. Oversized program-header entries and zero-segment images
+// ----------------------------------------------------------------------------
+test "spu_elf_loader handles oversized phentsize and zero-segment images" {
+    // phentsize = 40 bytes, phnum = 2.
+    let elf: [u8; 0x200] = [0u8; 0x200]
+    spu_elf_t_valid_header(mut elf, 0x100u32, 0x40u32, 40u16, 2u16)
+    spu_elf_t_put_phdr(mut elf, 0x40u64, 1u32, 0x100u32, 0x100u32, 0x11u32, 0x11u32)
+    spu_elf_t_put_phdr(mut elf, 0x68u64, 1u32, 0x120u32, 0x140u32, 0x0Fu32, 0x2Fu32)
+    spu_elf_t_put_payload(mut elf, 0x100u64, 0x11u64, 4u64)
+    spu_elf_t_put_payload(mut elf, 0x120u64, 0x0Fu64, 5u64)
+
+    let ls: [u8; 0x400] = [0xDDu8; 0x400]
+    let out_entry: [u32; 1] = [0u32; 1]
+    assert native_spu_elf32_load_to_ls(elf, 0x200u32, mut ls, mut out_entry) == 1i32
+    assert out_entry[0] == 0x100u32
+    let i: u64 = 0u64
+    while i < 0x11u64 {
+        assert ls[0x100u64 + i] == spu_elf_t_payload_byte(4u64, i)
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 0x0Fu64 {
+        assert ls[0x140u64 + j] == spu_elf_t_payload_byte(5u64, j)
+        j += 1u64
+    }
+    assert spu_elf_t_range_all(ls, 0x14Fu64, 0x20u64, 0u8)
+    assert ls[0x0FFu64] == 0xDDu8
+    assert ls[0x111u64] == 0xDDu8
+    assert ls[0x16Fu64] == 0xDDu8
+
+    // Valid ELF with no program headers loads nothing and reports e_entry.
+    let elf0: [u8; 64] = [0u8; 64]
+    spu_elf_t_valid_header(mut elf0, 0x80u32, 0xFFFFFFF0u32, 0u16, 0u16)
+    let ls0: [u8; 0x100] = [0x77u8; 0x100]
+    let entry0: [u32; 1] = [0u32; 1]
+    assert native_spu_elf32_load_to_ls(elf0, 52u32, mut ls0, mut entry0) == 1i32
+    assert entry0[0] == 0x80u32
+    assert spu_elf_t_range_all(ls0, 0u64, 0x100u64, 0x77u8)
+}
+
+// ----------------------------------------------------------------------------
+// 5. Loader rejects invalid headers/segments and OOB ranges atomically
+// ----------------------------------------------------------------------------
+test "spu_elf_loader rejects invalid and out-of-bounds segments atomically" {
+    let elf: [u8; 0x200] = [0u8; 0x200]
+    let backing = std.bytes.Bytes.zeroed(0x40000u64)
+    let ls = backing.slice_mut(0u64, 0x40000u64)
+    spu_elf_t_fill(mut ls, 0xCCu8)
+    let ls_before = spu_elf_t_hash_ls(ls)
+    let out_entry: [u32; 1] = [0xAAAAAAAAu32]
+
+    // p_memsz < p_filesz is an invalid ELF (0).
+    spu_elf_t_make_single(mut elf, 0x100u32, 0x1000u32, 0x20u32, 0x10u32)
+    assert native_spu_elf32_load_to_ls(elf, 0x200u32, mut ls, mut out_entry) == 0i32
+    assert out_entry[0] == 0xAAAAAAAAu32
+    assert spu_elf_t_hash_ls(ls) == ls_before
+
+    // Segment file range past `len`.
+    spu_elf_t_make_single(mut elf, 0x1F0u32, 0x1000u32, 0x20u32, 0x20u32)
+    assert native_spu_elf32_load_to_ls(elf, 0x200u32, mut ls, mut out_entry) == -1i32
+    // Near-4GiB p_offset must not wrap 32-bit arithmetic.
+    spu_elf_t_make_single(mut elf, 0xFFFFFFF0u32, 0x1000u32, 0x20u32, 0x20u32)
+    assert native_spu_elf32_load_to_ls(elf, 0x200u32, mut ls, mut out_entry) == -1i32
+    assert out_entry[0] == 0xAAAAAAAAu32
+    assert spu_elf_t_hash_ls(ls) == ls_before
+
+    // Local Store range past 0x40000 or past a short `ls` slice.
+    spu_elf_t_make_single(mut elf, 0x100u32, 0x3FFF0u32, 0x10u32, 0x11u32)
+    assert native_spu_elf32_load_to_ls(elf, 0x200u32, mut ls, mut out_entry) == -1i32
+    spu_elf_t_make_single(mut elf, 0x100u32, 0x40000u32, 0x00u32, 0x01u32)
+    assert native_spu_elf32_load_to_ls(elf, 0x200u32, mut ls, mut out_entry) == -1i32
+    spu_elf_t_make_single(mut elf, 0x100u32, 0xFFFFFFF0u32, 0x10u32, 0x20u32)
+    assert native_spu_elf32_load_to_ls(elf, 0x200u32, mut ls, mut out_entry) == -1i32
+    spu_elf_t_make_single(mut elf, 0x100u32, 0x1000u32, 0x20u32, 0x20u32)
+    let short_ls: [u8; 0x800] = [0xCCu8; 0x800]
+    let short_before = spu_elf_t_hash_ls(short_ls)
+    assert native_spu_elf32_load_to_ls(elf, 0x200u32, mut short_ls, mut out_entry) == -1i32
+    assert spu_elf_t_hash_ls(short_ls) == short_before
+    assert out_entry[0] == 0xAAAAAAAAu32
+    assert spu_elf_t_hash_ls(ls) == ls_before
+
+    // Program-header table out of bounds.
+    spu_elf_t_fill(mut elf, 0u8)
+    spu_elf_t_valid_header(mut elf, 0x100u32, 0x1F0u32, 32u16, 2u16)
+    assert native_spu_elf32_load_to_ls(elf, 0x200u32, mut ls, mut out_entry) == -1i32
+    spu_elf_t_fill(mut elf, 0u8)
+    spu_elf_t_valid_header(mut elf, 0x100u32, 0xFFFFFFF0u32, 32u16, 1u16)
+    assert native_spu_elf32_load_to_ls(elf, 0x200u32, mut ls, mut out_entry) == -1i32
+    // phentsize below the 32-byte ELF32 program header is invalid (0).
+    spu_elf_t_make_single(mut elf, 0x100u32, 0x1000u32, 0x20u32, 0x20u32)
+    spu_elf_t_put_u16_be(mut elf, 42u64, 0u16)
+    assert native_spu_elf32_load_to_ls(elf, 0x200u32, mut ls, mut out_entry) == 0i32
+    spu_elf_t_put_u16_be(mut elf, 42u64, 16u16)
+    assert native_spu_elf32_load_to_ls(elf, 0x200u32, mut ls, mut out_entry) == 0i32
+
+    // Input `len` past the slice is OOB (-1); bad header is invalid (0).
+    spu_elf_t_make_single(mut elf, 0x100u32, 0x1000u32, 0x20u32, 0x20u32)
+    assert native_spu_elf32_load_to_ls(elf, 0x201u32, mut ls, mut out_entry) == -1i32
+    elf[0u64] = 0u8
+    assert native_spu_elf32_load_to_ls(elf, 0x200u32, mut ls, mut out_entry) == 0i32
+    elf[0u64] = 0x7Fu8
+
+    // Entry point out of Local Store bounds is OOB (-1).
+    spu_elf_t_put_u32_be(mut elf, 24u64, 0x40000u32)
+    assert native_spu_elf32_load_to_ls(elf, 0x200u32, mut ls, mut out_entry) == -1i32
+    spu_elf_t_put_u32_be(mut elf, 24u64, 0x40001u32)
+    assert native_spu_elf32_load_to_ls(elf, 0x200u32, mut ls, mut out_entry) == -1i32
+    spu_elf_t_put_u32_be(mut elf, 24u64, 0x100u32)
+
+    // Missing out_entry slot is OOB (-1).
+    let empty_entry: [u32; 0] = []
+    assert native_spu_elf32_load_to_ls(elf, 0x200u32, mut ls, mut empty_entry) == -1i32
+
+    // Every failed call left Local Store and out_entry untouched.
+    assert out_entry[0] == 0xAAAAAAAAu32
+    assert spu_elf_t_hash_ls(ls) == ls_before
+}
+
+// ----------------------------------------------------------------------------
+// 6. Boundary segment ending exactly at 0x40000 and zero-fill at LS end
+// ----------------------------------------------------------------------------
+test "spu_elf_loader loads segments ending exactly at 0x40000" {
+    let elf: [u8; 0x200] = [0u8; 0x200]
+    spu_elf_t_make_single(mut elf, 0x100u32, 0x3FF00u32, 0x40u32, 0x100u32)
+    spu_elf_t_put_u32_be(mut elf, 24u64, 0x3FFFCu32)
+    spu_elf_t_put_payload(mut elf, 0x100u64, 0x40u64, 9u64)
+
+    let backing = std.bytes.Bytes.zeroed(0x40000u64)
+    let ls = backing.slice_mut(0u64, 0x40000u64)
+    spu_elf_t_fill(mut ls, 0xEEu8)
+    let out_entry: [u32; 1] = [0u32; 1]
+    assert native_spu_elf32_load_to_ls(elf, 0x200u32, mut ls, mut out_entry) == 1i32
+    assert out_entry[0] == 0x3FFFCu32
+    let i: u64 = 0u64
+    while i < 0x40u64 {
+        assert ls[0x3FF00u64 + i] == spu_elf_t_payload_byte(9u64, i)
+        i += 1u64
+    }
+    assert spu_elf_t_range_all(ls, 0x3FF40u64, 0xC0u64, 0u8)
+    assert ls[0x3FEFFu64] == 0xEEu8
+
+    // Entry == 0x40000 is rejected as OOB and leaves out_entry unchanged.
+    spu_elf_t_put_u32_be(mut elf, 24u64, 0x40000u32)
+    assert native_spu_elf32_load_to_ls(elf, 0x200u32, mut ls, mut out_entry) == -1i32
+    assert out_entry[0] == 0x3FFFCu32
+
+    // Zero-fill helper boundary at the end of the full Local Store.
+    spu_elf_t_fill(mut ls, 0x5Au8)
+    assert native_spu_ls_zero_range_simd(mut ls, 0x3FFC0u32, 0x40u32) == 0x40i32
+    assert spu_elf_t_range_all(ls, 0x3FFC0u64, 0x40u64, 0u8)
+    assert ls[0x3FFBFu64] == 0x5Au8
+    ls[0x3FFC0u64] = 0x99u8
+    assert native_spu_ls_zero_range_simd(mut ls, 0x3FFC0u32, 0x41u32) == -1i32
+    assert ls[0x3FFC0u64] == 0x99u8
+}
+
+// ----------------------------------------------------------------------------
+// 7. Local Store code hash: FNV-1a vectors, range parity and sensitivity
+// ----------------------------------------------------------------------------
+test "spu_elf_loader code hash matches FNV-1a and is sensitive" {
+    let empty: [u8; 0] = []
+    assert native_spu_ls_code_hash64(empty, 0u32, 0u32) == 14695981039346656037u64
+    let one: [u8; 1] = [0x61u8]
+    assert native_spu_ls_code_hash64(one, 0u32, 1u32) == 0xAF63DC4C8601EC8Cu64
+    let foobar: [u8; 6] = [0x66u8, 0x6Fu8, 0x6Fu8, 0x62u8, 0x61u8, 0x72u8]
+    assert native_spu_ls_code_hash64(foobar, 0u32, 6u32) == 0x85944171F73967E8u64
+
+    let ls: [u8; 1024] = [0u8; 1024]
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        ls[i] = spu_elf_t_payload_byte(17u64, i)
+        i += 1u64
+    }
+    let h_range = native_spu_ls_code_hash64(ls, 0x123u32, 0x201u32)
+    assert h_range == spu_elf_t_fnv1a_ref(ls, 0x123u64, 0x201u64)
+    let h_full = native_spu_ls_code_hash64(ls, 0u32, 1024u32)
+    assert h_full == spu_elf_t_hash_ls(ls)
+
+    // A single changed byte inside the range changes the hash.
+    let orig = ls[0x200u64]
+    ls[0x200u64] = orig ^ 0x01u8
+    assert native_spu_ls_code_hash64(ls, 0x123u32, 0x201u32) != h_range
+    assert native_spu_ls_code_hash64(ls, 0u32, 1024u32) != h_full
+    ls[0x200u64] = orig
+
+    // A change outside a sub-range leaves that sub-range hash unchanged.
+    let outside = ls[0x3F0u64]
+    ls[0x3F0u64] = outside ^ 0xFFu8
+    assert native_spu_ls_code_hash64(ls, 0x123u32, 0x201u32) == h_range
+    ls[0x3F0u64] = outside
+
+    // Length and start offsets are part of the fingerprint.
+    assert native_spu_ls_code_hash64(ls, 0x123u32, 0x200u32) != h_range
+    assert native_spu_ls_code_hash64(ls, 0x124u32, 0x201u32) != h_range
+
+    // Empty range at the end is valid; any OOB range returns 0.
+    assert native_spu_ls_code_hash64(ls, 1024u32, 0u32) == 14695981039346656037u64
+    assert native_spu_ls_code_hash64(ls, 1025u32, 0u32) == 0u64
+    assert native_spu_ls_code_hash64(ls, 1000u32, 25u32) == 0u64
+    assert native_spu_ls_code_hash64(ls, 0u32, 1025u32) == 0u64
+    assert native_spu_ls_code_hash64(ls, 0xFFFFFFFFu32, 1u32) == 0u64
+    assert native_spu_ls_code_hash64(ls, 0u32, 0xFFFFFFFFu32) == 0u64
+
+    // Full 256 KiB Local Store tail hashing and 0x40000 boundary.
+    let backing = std.bytes.Bytes.zeroed(0x40000u64)
+    let full_ls = backing.slice_mut(0u64, 0x40000u64)
+    spu_elf_t_put_payload(mut full_ls, 0x3FFE0u64, 0x20u64, 23u64)
+    let tail_hash = native_spu_ls_code_hash64(full_ls, 0x3FFE0u32, 0x20u32)
+    assert tail_hash == spu_elf_t_fnv1a_ref(full_ls, 0x3FFE0u64, 0x20u64)
+    assert native_spu_ls_code_hash64(full_ls, 0x3FFE0u32, 0x21u32) == 0u64
+    assert native_spu_ls_code_hash64(full_ls, 0x40000u32, 0u32) == 14695981039346656037u64
+    assert native_spu_ls_code_hash64(full_ls, 0x40001u32, 0u32) == 0u64
+}
+
+// ----------------------------------------------------------------------------
+// 8. SIMD Local Store zero-fill: all tail lengths, unaligned starts, guards
+// ----------------------------------------------------------------------------
+test "spu_elf_loader zero range simd clears exact spans and preserves neighbors" {
+    let ls: [u8; 0x1000] = [0xA5u8; 0x1000]
+    let lengths: [u32; 11] = [
+        0u32, 1u32, 15u32, 16u32, 17u32,
+        63u32, 64u32, 65u32, 127u32, 128u32, 129u32,
+    ]
+    let idx: u64 = 0u64
+    while idx < lengths.len() {
+        spu_elf_t_fill(mut ls, 0xA5u8)
+        let len = lengths[idx]
+        assert native_spu_ls_zero_range_simd(mut ls, 0x37u32, len) == len.to_i32()
+        assert spu_elf_t_range_all(ls, 0x37u64, len.to_u64(), 0u8)
+        assert ls[0x36u64] == 0xA5u8
+        assert ls[0x37u64 + len.to_u64()] == 0xA5u8
+        idx += 1u64
+    }
+
+    // Exact end-of-slice range.
+    spu_elf_t_fill(mut ls, 0xA5u8)
+    assert native_spu_ls_zero_range_simd(mut ls, 0xF00u32, 0x100u32) == 0x100i32
+    assert spu_elf_t_range_all(ls, 0xF00u64, 0x100u64, 0u8)
+    assert ls[0xEFFu64] == 0xA5u8
+
+    // Empty range at the end is valid; past the end is invalid.
+    assert native_spu_ls_zero_range_simd(mut ls, 0x1000u32, 0u32) == 0i32
+    assert native_spu_ls_zero_range_simd(mut ls, 0x1001u32, 0u32) == -1i32
+
+    // OOB ranges fail atomically without mutating the slice.
+    spu_elf_t_fill(mut ls, 0x5Au8)
+    let before = spu_elf_t_hash_ls(ls)
+    assert native_spu_ls_zero_range_simd(mut ls, 0xF00u32, 0x101u32) == -1i32
+    assert native_spu_ls_zero_range_simd(mut ls, 0xFFFFFFFFu32, 1u32) == -1i32
+    assert native_spu_ls_zero_range_simd(mut ls, 0u32, 0x1001u32) == -1i32
+    assert native_spu_ls_zero_range_simd(mut ls, 0u32, 0x80000000u32) == -1i32
+    assert spu_elf_t_hash_ls(ls) == before
+}
+
+// ----------------------------------------------------------------------------
+// 9. Zero-allocation budget across all four kernels (success + error paths)
+// ----------------------------------------------------------------------------
+test "spu_elf_loader kernels run under @budget(max_heap_allocs: 0)" {
+    let elf: [u8; 0x200] = [0u8; 0x200]
+    spu_elf_t_make_single(mut elf, 0x100u32, 0x100u32, 0x20u32, 0x40u32)
+    spu_elf_t_put_u32_be(mut elf, 24u64, 0x100u32)
+    spu_elf_t_put_payload(mut elf, 0x100u64, 0x20u64, 31u64)
+
+    let hdr: [u32; 4] = [0u32; 4]
+    assert spu_elf_t_za_validate(elf, 0x200u32, mut hdr) == 1i32
+    assert hdr[0] == 0x100u32
+    assert spu_elf_t_za_validate(elf, 51u32, mut hdr) == 0i32
+
+    let ls: [u8; 0x400] = [0xCCu8; 0x400]
+    let out_entry: [u32; 1] = [0u32; 1]
+    assert spu_elf_t_za_load(elf, 0x200u32, mut ls, mut out_entry) == 1i32
+    assert out_entry[0] == 0x100u32
+    assert ls[0x100u64] == spu_elf_t_payload_byte(31u64, 0u64)
+    assert spu_elf_t_range_all(ls, 0x120u64, 0x20u64, 0u8)
+    assert spu_elf_t_za_load(elf, 0x201u32, mut ls, mut out_entry) == -1i32
+
+    let h = spu_elf_t_za_hash(ls, 0x100u32, 0x40u32)
+    assert h == spu_elf_t_fnv1a_ref(ls, 0x100u64, 0x40u64)
+    assert spu_elf_t_za_hash(ls, 0x400u32, 1u32) == 0u64
+
+    assert spu_elf_t_za_zero(mut ls, 0x200u32, 0x41u32) == 0x41i32
+    assert spu_elf_t_range_all(ls, 0x200u64, 0x41u64, 0u8)
+    assert spu_elf_t_za_zero(mut ls, 0x3E0u32, 0x21u32) == -1i32
+}

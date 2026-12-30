@@ -1,0 +1,1336 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Portable Blood kernels for PPU functions 00114BC0, 00114F60 and 00114250
+//
+// Source reference: infamous-recomp/ppu_native_hot.h
+//   - ppu_native_00114BC0 (lines 5495-5756): per-entry SIMD AABB transform
+//     accumulator.  Reads an entry table from state+0x20/count state+0x24,
+//     builds a 4x4 affine transform from two guest matrices, transforms the
+//     entry's min/max AABB through the pure-leaf 00385700 transform, and
+//     accumulates the resulting bounds into state+0x50 (min) / state+0x60
+//     (max).  Marks state+0x98 = 1 on completion.
+//   - ppu_native_00114F60 (lines 7540-7938): dynamic-model visibility test.
+//     Performs the 00355188 vector position transform, camera-relative
+//     distance squared calculation, near/far LOD band test, and the per-part
+//     visibility scan.  External PPU callees are represented as narrow,
+//     hardware-agnostic hooks so the kernel stays pure-memory and testable.
+//   - ppu_native_00114250 (lines 8660-8746): state check + conditional 64-byte
+//     aligned vector copy feeding the 002527A8 hook.
+//
+// All kernels:
+//   - operate on a flat guest-memory byte slice `vm: [u8]` (big-endian guest
+//     words, aligned VMX vector loads/stores masked with ~0xF),
+//   - use portable std.bytes / std.simd operations,
+//   - perform zero heap allocations (@budget(max_heap_allocs: 0)),
+//   - use PPC wrapping 32-bit address arithmetic (@overflow(wrap)),
+//   - validate every guest range before access and return a safe failure
+//     result instead of trapping.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Shared 128-bit guest vector value (four big-endian-decoded u32 words).
+// ----------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct P114V4 {
+    pub w0: u32
+    pub w1: u32
+    pub w2: u32
+    pub w3: u32
+}
+
+// ----------------------------------------------------------------------------
+// Hooks for external PPU callees in 00114F60 / 00114250.
+// ----------------------------------------------------------------------------
+
+pub struct P114F60Hooks {
+    // func_001122A8(part_ea, view_ea, d2_scaled) -> visible?
+    pub part_lod_test: fn(mut [u8], u32, u32, f64) -> bool,
+    // func_0014C340 / 0014C6F0 / 0014BD70(mode, part_ea, view_ea, arg5_ea)
+    // mode 0 = 0014C6F0, mode 1 = 0014C340, mode 2 = 0014BD70
+    pub part_visit: fn(mut [u8], u32, u32, u32, u32),
+    // func_0038A058(model_ea + 0x68)
+    pub model_prep: fn(mut [u8], u32),
+    // func_00387850((i16)model_ea[0x6E]) -> threshold (f64)
+    pub lod_threshold: fn(mut [u8], i32) -> f64,
+    // func_003855F8 + func_00337878(x_ea + 0xB0, view_ea + 0x800) -> visible?
+    pub frustum_test: fn(mut [u8], u32, u32) -> bool,
+    // func_00337030(view_ea + 0x800, inst_ea + 0x50) -> visible?
+    pub bvh_query: fn(mut [u8], u32, u32) -> bool,
+}
+
+// ----------------------------------------------------------------------------
+// Result types.
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct P114F60Result {
+    pub ok: bool
+    pub visible: bool
+    pub d2_scaled: f64
+}
+
+@derive(Copy, Eq)
+pub enum P114250Result {
+    Unchanged
+    Cleared
+    CopyAndCall {
+        target_ea: u32
+        copy0: P114V4
+        copy1: P114V4
+        copy2: P114V4
+        copy3: P114V4
+    }
+    OutOfBounds
+}
+
+@derive(Copy, Eq)
+pub enum P114250Finish {
+    Unchanged
+    Cleared
+    OutOfBounds
+}
+
+// ----------------------------------------------------------------------------
+// Default no-op hooks (useful for callers/tests that only exercise pure paths).
+// ----------------------------------------------------------------------------
+
+priv fn p114f60_default_part_lod(
+    mut vm: [u8],
+    part_ea: u32,
+    view_ea: u32,
+    d2_scaled: f64,
+) -> bool {
+    let _ = vm
+    let _ = part_ea
+    let _ = view_ea
+    let _ = d2_scaled
+    false
+}
+
+priv fn p114f60_default_part_visit(
+    mut vm: [u8],
+    mode: u32,
+    part_ea: u32,
+    view_ea: u32,
+    arg5_ea: u32,
+) {
+    let _ = vm
+    let _ = mode
+    let _ = part_ea
+    let _ = view_ea
+    let _ = arg5_ea
+}
+
+priv fn p114f60_default_model_prep(mut vm: [u8], model_ea: u32) {
+    let _ = vm
+    let _ = model_ea
+}
+
+priv fn p114f60_default_lod_threshold(mut vm: [u8], model_index: i32) -> f64 {
+    let _ = vm
+    let _ = model_index
+    0.0f64
+}
+
+priv fn p114f60_default_frustum_test(
+    mut vm: [u8],
+    x_ea_b0: u32,
+    view_800: u32,
+) -> bool {
+    let _ = vm
+    let _ = x_ea_b0
+    let _ = view_800
+    false
+}
+
+priv fn p114f60_default_bvh_query(mut vm: [u8], tree_ea: u32, aabb_ea: u32) -> bool {
+    let _ = vm
+    let _ = tree_ea
+    let _ = aabb_ea
+    false
+}
+
+pub fn P114F60Hooks.noop() -> P114F60Hooks {
+    P114F60Hooks {
+        part_lod_test: p114f60_default_part_lod,
+        part_visit: p114f60_default_part_visit,
+        model_prep: p114f60_default_model_prep,
+        lod_threshold: p114f60_default_lod_threshold,
+        frustum_test: p114f60_default_frustum_test,
+        bvh_query: p114f60_default_bvh_query,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Portable 128-bit vector helpers (raw guest words, big-endian byte order).
+// ----------------------------------------------------------------------------
+
+@inline
+priv fn p114_v4_zero() -> P114V4 {
+    P114V4 { w0: 0u32, w1: 0u32, w2: 0u32, w3: 0u32 }
+}
+
+@inline
+priv fn p114_v4_splat(x: u32) -> P114V4 {
+    P114V4 { w0: x, w1: x, w2: x, w3: x }
+}
+
+@inline
+priv fn p114_v4_splat_f32(x: f32) -> P114V4 {
+    p114_v4_splat(std.f32.to_bits(x))
+}
+
+@inline
+priv fn p114_v4_lane(v: P114V4, idx: u32) -> u32 {
+    match idx {
+        0u32 => v.w0,
+        1u32 => v.w1,
+        2u32 => v.w2,
+        _ => v.w3,
+    }
+}
+
+@inline
+priv fn p114_v4_to_f32x4(v: P114V4) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([
+        std.f32.from_bits(v.w0),
+        std.f32.from_bits(v.w1),
+        std.f32.from_bits(v.w2),
+        std.f32.from_bits(v.w3),
+    ])
+}
+
+@inline
+priv fn p114_v4_from_f32x4(v: simd<f32, 4>) -> P114V4 {
+    let a = std.simd.f32x4.to_array(v)
+    P114V4 {
+        w0: std.f32.to_bits(a[0]),
+        w1: std.f32.to_bits(a[1]),
+        w2: std.f32.to_bits(a[2]),
+        w3: std.f32.to_bits(a[3]),
+    }
+}
+
+@inline
+priv fn p114_v4_add(a: P114V4, b: P114V4) -> P114V4 {
+    p114_v4_from_f32x4(std.simd.f32x4.add(
+        p114_v4_to_f32x4(a),
+        p114_v4_to_f32x4(b),
+    ))
+}
+
+@inline
+priv fn p114_v4_sub(a: P114V4, b: P114V4) -> P114V4 {
+    p114_v4_from_f32x4(std.simd.f32x4.sub(
+        p114_v4_to_f32x4(a),
+        p114_v4_to_f32x4(b),
+    ))
+}
+
+@inline
+priv fn p114_v4_mul(a: P114V4, b: P114V4) -> P114V4 {
+    p114_v4_from_f32x4(std.simd.f32x4.mul(
+        p114_v4_to_f32x4(a),
+        p114_v4_to_f32x4(b),
+    ))
+}
+
+@inline
+priv fn p114_v4_mul_add(a: P114V4, b: P114V4, c: P114V4) -> P114V4 {
+    let af = p114_v4_to_f32x4(a)
+    let bf = p114_v4_to_f32x4(b)
+    let cf = p114_v4_to_f32x4(c)
+    p114_v4_from_f32x4(std.simd.f32x4.add(
+        std.simd.f32x4.mul(af, bf),
+        cf,
+    ))
+}
+
+@inline
+priv fn p114_v4_square_add_zero(v: P114V4) -> P114V4 {
+    p114_v4_mul_add(v, v, p114_v4_zero())
+}
+
+@inline
+priv fn p114_v4_abs(v: P114V4) -> P114V4 {
+    P114V4 {
+        w0: v.w0 & 0x7FFFFFFFu32,
+        w1: v.w1 & 0x7FFFFFFFu32,
+        w2: v.w2 & 0x7FFFFFFFu32,
+        w3: v.w3 & 0x7FFFFFFFu32,
+    }
+}
+
+@inline
+priv fn p114_v4_and(a: P114V4, b: P114V4) -> P114V4 {
+    P114V4 {
+        w0: a.w0 & b.w0,
+        w1: a.w1 & b.w1,
+        w2: a.w2 & b.w2,
+        w3: a.w3 & b.w3,
+    }
+}
+
+@inline
+priv fn p114_mask_lanes012() -> P114V4 {
+    P114V4 {
+        w0: 0xFFFFFFFFu32,
+        w1: 0xFFFFFFFFu32,
+        w2: 0xFFFFFFFFu32,
+        w3: 0u32,
+    }
+}
+
+@inline
+priv fn p114_mask_lane3() -> P114V4 {
+    P114V4 {
+        w0: 0u32,
+        w1: 0u32,
+        w2: 0u32,
+        w3: 0xFFFFFFFFu32,
+    }
+}
+
+@inline
+priv fn p114_mask_lane2() -> P114V4 {
+    P114V4 {
+        w0: 0u32,
+        w1: 0u32,
+        w2: 0xFFFFFFFFu32,
+        w3: 0u32,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn p114_word_byte_be(w: u32, idx: u64) -> u8 {
+    let sh = (24u64 - idx * 8u64).to_u32()
+    (w >> sh).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn p114_v4_byte(v: P114V4, idx: u64) -> u8 {
+    let lane = (idx >> 2u64).to_u32()
+    let word = p114_v4_lane(v, lane)
+    p114_word_byte_be(word, idx & 3u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn p114_v4_from_bytes(b: [u8; 16]) -> P114V4 {
+    P114V4 {
+        w0: (b[0].to_u32() << 24u32) | (b[1].to_u32() << 16u32) |
+            (b[2].to_u32() << 8u32) | b[3].to_u32(),
+        w1: (b[4].to_u32() << 24u32) | (b[5].to_u32() << 16u32) |
+            (b[6].to_u32() << 8u32) | b[7].to_u32(),
+        w2: (b[8].to_u32() << 24u32) | (b[9].to_u32() << 16u32) |
+            (b[10].to_u32() << 8u32) | b[11].to_u32(),
+        w3: (b[12].to_u32() << 24u32) | (b[13].to_u32() << 16u32) |
+            (b[14].to_u32() << 8u32) | b[15].to_u32(),
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn p114_vperm(a: P114V4, b: P114V4, c: P114V4) -> P114V4 {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        let sel = (p114_v4_byte(c, i) & 0x1Fu8).to_u64()
+        out[i] = if sel < 16u64 {
+            p114_v4_byte(a, sel)
+        } else {
+            p114_v4_byte(b, sel - 16u64)
+        }
+    }
+    p114_v4_from_bytes(out)
+}
+
+@inline
+@overflow(wrap)
+priv fn p114_alignr_bytes(a: P114V4, b: P114V4, n: u64) -> P114V4 {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        out[i] = if i + n < 16u64 {
+            p114_v4_byte(b, i + n)
+        } else {
+            p114_v4_byte(a, i + n - 16u64)
+        }
+    }
+    p114_v4_from_bytes(out)
+}
+
+@inline
+priv fn p114_unpacklo32(a: P114V4, b: P114V4) -> P114V4 {
+    P114V4 { w0: a.w0, w1: b.w0, w2: a.w1, w3: b.w1 }
+}
+
+@inline
+priv fn p114_unpackhi32(a: P114V4, b: P114V4) -> P114V4 {
+    P114V4 { w0: a.w2, w1: b.w2, w2: a.w3, w3: b.w3 }
+}
+
+@inline
+@overflow(wrap)
+priv fn p114_shuffle32(v: P114V4, imm: u32) -> P114V4 {
+    let i0 = imm & 3u32
+    let i1 = (imm >> 2u32) & 3u32
+    let i2 = (imm >> 4u32) & 3u32
+    let i3 = (imm >> 6u32) & 3u32
+    P114V4 {
+        w0: p114_v4_lane(v, i0),
+        w1: p114_v4_lane(v, i1),
+        w2: p114_v4_lane(v, i2),
+        w3: p114_v4_lane(v, i3),
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn p114_blendv_bytes(a: P114V4, b: P114V4, mask: P114V4) -> P114V4 {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        out[i] = if (p114_v4_byte(mask, i) & 0x80u8) != 0u8 {
+            p114_v4_byte(b, i)
+        } else {
+            p114_v4_byte(a, i)
+        }
+    }
+    p114_v4_from_bytes(out)
+}
+
+// ----------------------------------------------------------------------------
+// PPC floating-point helpers (bit-exact NaN / signed-zero rules).
+// ----------------------------------------------------------------------------
+
+@inline
+priv fn p114_quiet_f32(x: f32) -> f32 {
+    std.f32.from_bits(std.f32.to_bits(x) | 0x00400000u32)
+}
+
+@inline
+priv fn p114_fmul_f32(a: f32, b: f32) -> f32 {
+    if a != a { return p114_quiet_f32(a) }
+    if b != b { return p114_quiet_f32(b) }
+    let r = a.to_f64() * b.to_f64()
+    if r != r { return std.f32.from_bits(0x7FC00000u32) }
+    r.to_f32()
+}
+
+@inline
+priv fn p114_cr_f64(a: f64, b: f64) -> u32 {
+    if a != a || b != b {
+        1u32
+    } else if a < b {
+        8u32
+    } else if a > b {
+        4u32
+    } else {
+        2u32
+    }
+}
+
+@inline
+priv fn p114_vmax_f32(a: f32, b: f32) -> f32 {
+    if a != a { return p114_quiet_f32(a) }
+    if b != b { return p114_quiet_f32(b) }
+    if a > b { return a }
+    if b > a { return b }
+    // Equal values: PPC vmax returns +0 for the +0/-0 tie.
+    std.f32.from_bits(std.f32.to_bits(a) & std.f32.to_bits(b))
+}
+
+@inline
+priv fn p114_vmin_f32(a: f32, b: f32) -> f32 {
+    if a != a { return p114_quiet_f32(a) }
+    if b != b { return p114_quiet_f32(b) }
+    if a < b { return a }
+    if b < a { return b }
+    // Equal values: PPC vmin returns -0 for the +0/-0 tie.
+    std.f32.from_bits(std.f32.to_bits(a) | std.f32.to_bits(b))
+}
+
+@inline
+priv fn p114_v4_max(a: P114V4, b: P114V4) -> P114V4 {
+    let af = p114_v4_to_f32x4(a)
+    let bf = p114_v4_to_f32x4(b)
+    let aa = std.simd.f32x4.to_array(af)
+    let ba = std.simd.f32x4.to_array(bf)
+    P114V4 {
+        w0: std.f32.to_bits(p114_vmax_f32(aa[0], ba[0])),
+        w1: std.f32.to_bits(p114_vmax_f32(aa[1], ba[1])),
+        w2: std.f32.to_bits(p114_vmax_f32(aa[2], ba[2])),
+        w3: std.f32.to_bits(p114_vmax_f32(aa[3], ba[3])),
+    }
+}
+
+@inline
+priv fn p114_v4_min(a: P114V4, b: P114V4) -> P114V4 {
+    let af = p114_v4_to_f32x4(a)
+    let bf = p114_v4_to_f32x4(b)
+    let aa = std.simd.f32x4.to_array(af)
+    let ba = std.simd.f32x4.to_array(bf)
+    P114V4 {
+        w0: std.f32.to_bits(p114_vmin_f32(aa[0], ba[0])),
+        w1: std.f32.to_bits(p114_vmin_f32(aa[1], ba[1])),
+        w2: std.f32.to_bits(p114_vmin_f32(aa[2], ba[2])),
+        w3: std.f32.to_bits(p114_vmin_f32(aa[3], ba[3])),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Guest-memory access helpers (callers validate ranges first).
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn p114_u8_ok(vm: [u8], ea: u32) -> bool {
+    ea.to_u64() + 1u64 <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn p114_u16_ok(vm: [u8], ea: u32) -> bool {
+    ea.to_u64() + 2u64 <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn p114_u32_ok(vm: [u8], ea: u32) -> bool {
+    ea.to_u64() + 4u64 <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn p114_vec_ok(vm: [u8], ea: u32) -> bool {
+    (ea & 0xFFFFFFF0u32).to_u64() + 16u64 <= vm.len()
+}
+
+@inline
+priv fn p114_load_u8(vm: [u8], ea: u32) -> u8 {
+    vm[ea.to_u64()]
+}
+
+@inline
+priv fn p114_load_u16_be(vm: [u8], ea: u32) -> u16 {
+    std.bytes.load_u16_be(vm, ea.to_u64())
+}
+
+@inline
+priv fn p114_load_u32_be(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+priv fn p114_load_f32(vm: [u8], ea: u32) -> f32 {
+    std.f32.from_bits(p114_load_u32_be(vm, ea))
+}
+
+@inline
+@overflow(wrap)
+priv fn p114_vec_load(vm: [u8], ea: u32) -> P114V4 {
+    let base = (ea & 0xFFFFFFF0u32).to_u64()
+    P114V4 {
+        w0: std.bytes.load_u32_be(vm, base),
+        w1: std.bytes.load_u32_be(vm, base + 4u64),
+        w2: std.bytes.load_u32_be(vm, base + 8u64),
+        w3: std.bytes.load_u32_be(vm, base + 12u64),
+    }
+}
+
+@inline
+priv fn p114_store_u8(mut vm: [u8], ea: u32, value: u8) {
+    vm[ea.to_u64()] = value
+}
+
+@inline
+@overflow(wrap)
+priv fn p114_vec_store(mut vm: [u8], ea: u32, v: P114V4) {
+    let base = (ea & 0xFFFFFFF0u32).to_u64()
+    std.bytes.store_u32_be_slice(mut vm, base, v.w0)
+    std.bytes.store_u32_be_slice(mut vm, base + 4u64, v.w1)
+    std.bytes.store_u32_be_slice(mut vm, base + 8u64, v.w2)
+    std.bytes.store_u32_be_slice(mut vm, base + 12u64, v.w3)
+}
+
+@inline
+priv fn p114_broadcast_scalar_via_vperm(bits: u32, selector: P114V4) -> P114V4 {
+    let lane = P114V4 { w0: bits, w1: 0u32, w2: 0u32, w3: 0u32 }
+    let res = p114_vperm(p114_v4_zero(), lane, selector)
+    p114_v4_splat(res.w0)
+}
+
+// ----------------------------------------------------------------------------
+// Pure-leaf 00385700 OBB/AABB transform (inlined, exact op order).
+// ----------------------------------------------------------------------------
+
+priv fn p114_transform_aabb(
+    a_min: P114V4,
+    a_max: P114V4,
+    m0: P114V4,
+    m1: P114V4,
+    m2: P114V4,
+    m3: P114V4,
+    half_bits: u32,
+) -> (P114V4, P114V4) {
+    let zero = p114_v4_zero()
+    let half_s = p114_v4_splat(half_bits)
+    let center = p114_v4_mul_add(p114_v4_add(a_min, a_max), half_s, zero)
+    let extent = p114_v4_sub(a_max, center)
+    let ca = p114_v4_to_f32x4(center)
+    let ea = p114_v4_to_f32x4(extent)
+    let ca_a = std.simd.f32x4.to_array(ca)
+    let ea_a = std.simd.f32x4.to_array(ea)
+
+    let c0 = p114_v4_mul_add(m0, p114_v4_splat_f32(ca_a[0]), zero)
+    let c1 = p114_v4_mul_add(m1, p114_v4_splat_f32(ca_a[1]), c0)
+    let c2 = p114_v4_mul_add(m2, p114_v4_splat_f32(ca_a[2]), c1)
+    let c_out = p114_v4_add(c2, m3)
+
+    let m0_abs = p114_v4_abs(m0)
+    let m1_abs = p114_v4_abs(m1)
+    let m2_abs = p114_v4_abs(m2)
+    let e0 = p114_v4_mul_add(p114_v4_splat_f32(ea_a[0]), m0_abs, zero)
+    let e1 = p114_v4_mul(p114_v4_splat_f32(ea_a[1]), m1_abs)
+    let e2 = p114_v4_mul(p114_v4_splat_f32(ea_a[2]), m2_abs)
+    let e_out = p114_v4_add(p114_v4_add(e0, e1), e2)
+
+    let out_max = p114_v4_add(c_out, e_out)
+    let out_min = p114_v4_sub(c_out, e_out)
+    (out_min, out_max)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: 00114BC0 per-entry SIMD AABB accumulator.
+//
+// Guest layout:
+//   state+0x20 : entry array pointer (BE u32)
+//   state+0x24 : entry count (signed BE u32; <= 0 skips the loop)
+//   state+0x50 : output min vector (aligned store, 16 bytes)
+//   state+0x60 : output max vector (aligned store, 16 bytes)
+//   state+0x98 : set to 1 on completion
+//   each entry is 32 bytes; byte 0 bit 0x40 skips it; +0x10 -> part
+//   part+0x0C -> point/matrix data, part+0x14 -> transform block
+//   data+0x10/+0x1C/+0x28 -> three vec3 points (min, max, translation)
+//   transform block +0x08 -> matrix A (3 rows), +0x0C -> matrix B (4 rows)
+//   TOC: *(toc-0x7E0C) = world; world-0x7FE0 -> f0 scalar pointer (+0x28);
+//        world-0x7FA8 -> vperm selector; world-0x7FA4 -> w lane vector;
+//        *(toc-0x7A00) -> 00385700 TOC ptr; ptr-0x7DBC -> half scalar ptr.
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00114BC0_bbox_accumulate(
+    mut vm: [u8],
+    toc_ea: u32,
+    state_ea: u32,
+) -> bool {
+    // Validate output slots upfront: a successful call always writes these.
+    let out_min_ea = (state_ea + 0x50u32) & 0xFFFFFFF0u32
+    let out_max_ea = (state_ea + 0x60u32) & 0xFFFFFFF0u32
+    let out_flag_ea = state_ea + 0x98u32
+    if !p114_vec_ok(vm, out_min_ea) || !p114_vec_ok(vm, out_max_ea) ||
+        !p114_u8_ok(vm, out_flag_ea) {
+        return false
+    }
+
+    // TOC/global pointer chain.
+    let world_ea_off = toc_ea - 0x7E0Cu32
+    if !p114_u32_ok(vm, world_ea_off) { return false }
+    let world_ea = p114_load_u32_be(vm, world_ea_off)
+
+    let scalar_ptr_off = world_ea - 0x7FE0u32
+    if !p114_u32_ok(vm, scalar_ptr_off) { return false }
+    let scalar_ptr = p114_load_u32_be(vm, scalar_ptr_off)
+    let f0_ea = scalar_ptr + 0x28u32
+    if !p114_u32_ok(vm, f0_ea) { return false }
+    let f0 = p114_load_f32(vm, f0_ea)
+    let f13 = -f0
+
+    let perm_ptr_off = world_ea - 0x7FA8u32
+    if !p114_u32_ok(vm, perm_ptr_off) { return false }
+    let perm_ptr = p114_load_u32_be(vm, perm_ptr_off)
+    if !p114_vec_ok(vm, perm_ptr) { return false }
+    let perm = p114_vec_load(vm, perm_ptr)
+
+    let w_ptr_off = world_ea - 0x7FA4u32
+    if !p114_u32_ok(vm, w_ptr_off) { return false }
+    let w_ptr = p114_load_u32_be(vm, w_ptr_off)
+    if !p114_vec_ok(vm, w_ptr) { return false }
+    let w_vec = p114_vec_load(vm, w_ptr)
+    let w_splat = p114_v4_splat(w_vec.w0)
+
+    let toc_ptr_off = toc_ea - 0x7A00u32
+    if !p114_u32_ok(vm, toc_ptr_off) { return false }
+    let toc_ptr = p114_load_u32_be(vm, toc_ptr_off)
+    let half_ptr_off = toc_ptr - 0x7DBCu32
+    if !p114_u32_ok(vm, half_ptr_off) { return false }
+    let half_ptr = p114_load_u32_be(vm, half_ptr_off)
+    if !p114_vec_ok(vm, half_ptr) { return false }
+    let half_vec = p114_vec_load(vm, half_ptr)
+    let half_bits = half_vec.w0
+
+    let min_vec = p114_broadcast_scalar_via_vperm(std.f32.to_bits(f0), perm)
+    let max_vec = p114_broadcast_scalar_via_vperm(std.f32.to_bits(f13), perm)
+
+    // state+0x20 (entries pointer) and state+0x24 (signed count).
+    let entries_ptr_off = state_ea + 0x20u32
+    let count_off = state_ea + 0x24u32
+    if !p114_u32_ok(vm, entries_ptr_off) || !p114_u32_ok(vm, count_off) {
+        return false
+    }
+    let entries_ea = p114_load_u32_be(vm, entries_ptr_off)
+    let count_i = p114_load_u32_be(vm, count_off).to_i32()
+
+    let acc_min = min_vec
+    let acc_max = max_vec
+    let index: u32 = 0u32
+    let mask_lanes012 = p114_mask_lanes012()
+
+    if count_i > 0i32 {
+        while index < count_i.to_u32() {
+            let entry_ea = entries_ea + (index << 5u32)
+            if !p114_u8_ok(vm, entry_ea) { return false }
+            let entry_flags = p114_load_u8(vm, entry_ea)
+            if (entry_flags & 0x40u8) == 0u8 {
+                let part_ptr_off = entry_ea + 0x10u32
+                if !p114_u32_ok(vm, part_ptr_off) { return false }
+                let part_ea = p114_load_u32_be(vm, part_ptr_off)
+
+                let data_ptr_off = part_ea + 0x0Cu32
+                let xform_ptr_off = part_ea + 0x14u32
+                if !p114_u32_ok(vm, data_ptr_off) || !p114_u32_ok(vm, xform_ptr_off) {
+                    return false
+                }
+                let data_ea = p114_load_u32_be(vm, data_ptr_off)
+                let xform_ea = p114_load_u32_be(vm, xform_ptr_off)
+
+                // Three vec3 points: min, max, translation.
+                let p0_off = data_ea + 0x10u32
+                let p1_off = data_ea + 0x1Cu32
+                let p2_off = data_ea + 0x28u32
+                if !p114_u32_ok(vm, p0_off) || !p114_u32_ok(vm, p0_off + 4u32) ||
+                    !p114_u32_ok(vm, p0_off + 8u32) ||
+                    !p114_u32_ok(vm, p1_off) || !p114_u32_ok(vm, p1_off + 4u32) ||
+                    !p114_u32_ok(vm, p1_off + 8u32) ||
+                    !p114_u32_ok(vm, p2_off) || !p114_u32_ok(vm, p2_off + 4u32) ||
+                    !p114_u32_ok(vm, p2_off + 8u32) {
+                    return false
+                }
+                let p0x = p114_load_f32(vm, p0_off)
+                let p0y = p114_load_f32(vm, p0_off + 4u32)
+                let p0z = p114_load_f32(vm, p0_off + 8u32)
+                let p1x = p114_load_f32(vm, p1_off)
+                let p1y = p114_load_f32(vm, p1_off + 4u32)
+                let p1z = p114_load_f32(vm, p1_off + 8u32)
+                let p2x = p114_load_f32(vm, p2_off)
+                let p2y = p114_load_f32(vm, p2_off + 4u32)
+                let p2z = p114_load_f32(vm, p2_off + 8u32)
+
+                let aabb_min = P114V4 {
+                    w0: std.f32.to_bits(p0x),
+                    w1: std.f32.to_bits(p0y),
+                    w2: std.f32.to_bits(p0z),
+                    w3: std.f32.to_bits(p0z),
+                }
+                let aabb_max = P114V4 {
+                    w0: std.f32.to_bits(p1x),
+                    w1: std.f32.to_bits(p1y),
+                    w2: std.f32.to_bits(p1z),
+                    w3: std.f32.to_bits(p1z),
+                }
+                let p2_vec = P114V4 {
+                    w0: std.f32.to_bits(p2x),
+                    w1: std.f32.to_bits(p2y),
+                    w2: std.f32.to_bits(p2z),
+                    w3: std.f32.to_bits(p2z),
+                }
+
+                // transform block: +0x08 -> A rows (3), +0x0C -> B rows (4)
+                let a_ptr_off = xform_ea + 0x08u32
+                let b_ptr_off = xform_ea + 0x0Cu32
+                if !p114_u32_ok(vm, a_ptr_off) || !p114_u32_ok(vm, b_ptr_off) {
+                    return false
+                }
+                let a_ea = p114_load_u32_be(vm, a_ptr_off)
+                let b_ea = p114_load_u32_be(vm, b_ptr_off)
+
+                let a0_ea = a_ea & 0xFFFFFFF0u32
+                let a1_ea = (a_ea + 0x10u32) & 0xFFFFFFF0u32
+                let a2_ea = (a_ea + 0x20u32) & 0xFFFFFFF0u32
+                let b0_ea = b_ea & 0xFFFFFFF0u32
+                let b1_ea = (b_ea + 0x10u32) & 0xFFFFFFF0u32
+                let b2_ea = (b_ea + 0x20u32) & 0xFFFFFFF0u32
+                let b3_ea = (b_ea + 0x30u32) & 0xFFFFFFF0u32
+                if !p114_vec_ok(vm, a0_ea) || !p114_vec_ok(vm, a1_ea) ||
+                    !p114_vec_ok(vm, a2_ea) || !p114_vec_ok(vm, b0_ea) ||
+                    !p114_vec_ok(vm, b1_ea) || !p114_vec_ok(vm, b2_ea) ||
+                    !p114_vec_ok(vm, b3_ea) {
+                    return false
+                }
+                let a0 = p114_vec_load(vm, a0_ea)
+                let a1 = p114_vec_load(vm, a1_ea)
+                let a2 = p114_vec_load(vm, a2_ea)
+                let b0 = p114_vec_load(vm, b0_ea)
+                let b1 = p114_vec_load(vm, b1_ea)
+                let b2 = p114_vec_load(vm, b2_ea)
+                let b3 = p114_vec_load(vm, b3_ea)
+
+                // Unpack A columns/rows exactly as the VMX sequence.
+                let v28 = P114V4 {
+                    w0: 0u32,
+                    w1: 0u32,
+                    w2: 0u32,
+                    w3: std.f32.to_bits(1.0f32),
+                }
+                let v10 = p114_unpackhi32(a0, a2)
+                let v12 = p114_unpackhi32(a1, v28)
+                let v1u = p114_unpacklo32(a0, a2)
+                let v0u = p114_unpacklo32(a1, v28)
+                let v13 = p114_unpackhi32(v10, v12)
+                let v10u = p114_unpacklo32(v10, v12)
+                let v9 = p114_unpackhi32(v1u, v0u)
+                let v1l = p114_unpacklo32(v1u, v0u)
+
+                let zero = p114_v4_zero()
+                let a03 = p114_shuffle32(v13, 0x00u32)
+                let a13 = p114_shuffle32(v13, 0x55u32)
+                let a23 = p114_shuffle32(v13, 0xAAu32)
+                let a02 = p114_shuffle32(v10u, 0x00u32)
+                let a12 = p114_shuffle32(v10u, 0x55u32)
+                let a22 = p114_shuffle32(v10u, 0xAAu32)
+                let a01 = p114_shuffle32(v9, 0x00u32)
+                let a11 = p114_shuffle32(v9, 0x55u32)
+                let a21 = p114_shuffle32(v9, 0xAAu32)
+                let a00 = p114_shuffle32(v1l, 0x00u32)
+                let a10 = p114_shuffle32(v1l, 0x55u32)
+                let a20 = p114_shuffle32(v1l, 0xAAu32)
+
+                let t11 = p114_v4_mul_add(b0, a03, zero)
+                let t3 = p114_v4_mul_add(b1, a13, t11)
+                let t13a = p114_v4_mul_add(b2, a23, t3)
+                let row3_pre = p114_v4_add(t13a, b3)
+
+                let t5 = p114_v4_mul_add(b0, a02, zero)
+                let t6 = p114_v4_mul_add(b1, a12, t5)
+                let row2 = p114_v4_mul_add(b2, a22, t6)
+
+                let t0 = p114_v4_mul_add(b0, a01, zero)
+                let t7 = p114_v4_mul_add(b1, a11, t0)
+                let row1 = p114_v4_mul_add(b2, a21, t7)
+
+                let t8 = p114_v4_mul_add(b0, a00, zero)
+                let t4 = p114_v4_mul_add(b1, a10, t8)
+                let row0 = p114_v4_mul_add(b2, a20, t4)
+
+                // Translate the third point through the matrix and place its
+                // lane 3 from the global w vector.
+                let p2_masked = p114_v4_and(p2_vec, mask_lanes012)
+                let px = p114_v4_splat(p2_masked.w0)
+                let py = p114_v4_splat(p2_masked.w1)
+                let pz = p114_v4_splat(p2_masked.w2)
+                let r0x = p114_v4_mul_add(row0, px, zero)
+                let r1y = p114_v4_mul_add(row1, py, r0x)
+                let r2z = p114_v4_mul_add(row2, pz, r1y)
+                let row3_pre2 = p114_v4_add(row3_pre, r2z)
+                let row3 = p114_blendv_bytes(row3_pre2, w_splat, p114_mask_lane3())
+
+                let (out_min, out_max) = p114_transform_aabb(
+                    aabb_min,
+                    aabb_max,
+                    row0,
+                    row1,
+                    row2,
+                    row3,
+                    half_bits,
+                )
+                acc_max = p114_v4_max(acc_max, out_max)
+                acc_min = p114_v4_min(acc_min, out_min)
+            }
+            index += 1u32
+        }
+    }
+
+    p114_store_u8(mut vm, out_flag_ea, 1u8)
+    p114_vec_store(mut vm, out_min_ea, acc_min)
+    p114_vec_store(mut vm, out_max_ea, acc_max)
+    true
+}
+
+// ----------------------------------------------------------------------------
+// 00355188 pure vector position transform (inlined helper for 00114F60).
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn p114_355188_fallback(vm: [u8], x_ea: u32) -> (bool, P114V4) {
+    let p14_off = x_ea + 0x14u32
+    if !p114_u32_ok(vm, p14_off) {
+        return (false, p114_v4_zero())
+    }
+    let p14 = p114_load_u32_be(vm, p14_off)
+    let v0_off = p14 + 0x80u32
+    let v1_off = x_ea + 0x90u32
+    if !p114_vec_ok(vm, v0_off) || !p114_vec_ok(vm, v1_off) {
+        return (false, p114_v4_zero())
+    }
+    let v0 = p114_v4_and(p114_vec_load(vm, v0_off), p114_mask_lanes012())
+    let v1 = p114_vec_load(vm, v1_off)
+    (true, p114_v4_add(v1, v0))
+}
+
+@overflow(wrap)
+priv fn p114_355188_position(vm: [u8], toc_ea: u32, x_ea: u32) -> (bool, P114V4) {
+    let b64_off = x_ea + 0x64u32
+    if !p114_u8_ok(vm, b64_off) {
+        return (false, p114_v4_zero())
+    }
+    let b64 = p114_load_u8(vm, b64_off)
+    if b64 == 0u8 {
+        return p114_355188_fallback(vm, x_ea)
+    }
+
+    let ptr1c_off = x_ea + 0x1Cu32
+    if !p114_u32_ok(vm, ptr1c_off) {
+        return (false, p114_v4_zero())
+    }
+    let ptr1c = p114_load_u32_be(vm, ptr1c_off)
+    if ptr1c == 0u32 {
+        return p114_355188_fallback(vm, x_ea)
+    }
+
+    let p14_off = x_ea + 0x14u32
+    let idx_off = x_ea + 0x60u32
+    let base_off = ptr1c + 0xF8u32
+    let toc_off = toc_ea - 0x7AF0u32
+    if !p114_u32_ok(vm, p14_off) || !p114_u32_ok(vm, idx_off) ||
+        !p114_u32_ok(vm, base_off) || !p114_u32_ok(vm, toc_off) {
+        return (false, p114_v4_zero())
+    }
+    let p14 = p114_load_u32_be(vm, p14_off)
+    let idx = p114_load_u32_be(vm, idx_off)
+    let base = p114_load_u32_be(vm, base_off)
+    let matrix_ea = ((((idx + 1u32) << 6u32) & 0xFFFFFFC0u32) + base)
+
+    let toc_ptr = p114_load_u32_be(vm, toc_off)
+    let sel_off = toc_ptr - 0x7FA8u32
+    if !p114_u32_ok(vm, sel_off) {
+        return (false, p114_v4_zero())
+    }
+    let sel_ptr = p114_load_u32_be(vm, sel_off)
+
+    let v0_off = p14 + 0x80u32
+    let v1_off = x_ea + 0x90u32
+    let m0_off = matrix_ea & 0xFFFFFFF0u32
+    let m1_off = (matrix_ea + 0x10u32) & 0xFFFFFFF0u32
+    let m2_off = (matrix_ea + 0x20u32) & 0xFFFFFFF0u32
+    let m3_off = (matrix_ea + 0x30u32) & 0xFFFFFFF0u32
+    if !p114_vec_ok(vm, sel_ptr) || !p114_vec_ok(vm, v0_off) ||
+        !p114_vec_ok(vm, v1_off) || !p114_vec_ok(vm, m0_off) ||
+        !p114_vec_ok(vm, m1_off) || !p114_vec_ok(vm, m2_off) ||
+        !p114_vec_ok(vm, m3_off) {
+        return (false, p114_v4_zero())
+    }
+    let sel_vec = p114_vec_load(vm, sel_ptr)
+    let sel_splat = p114_v4_splat(sel_vec.w0)
+    let v0 = p114_v4_and(p114_vec_load(vm, v0_off), p114_mask_lanes012())
+    let v1 = p114_v4_add(p114_vec_load(vm, v1_off), v0)
+    let v1b = p114_blendv_bytes(v1, sel_splat, p114_mask_lane3())
+
+    let x = p114_v4_splat(v1b.w0)
+    let y = p114_v4_splat(v1b.w1)
+    let z = p114_v4_splat(v1b.w2)
+    let row0 = p114_vec_load(vm, m0_off)
+    let row1 = p114_vec_load(vm, m1_off)
+    let row2 = p114_vec_load(vm, m2_off)
+    let row3 = p114_vec_load(vm, m3_off)
+    let zero = p114_v4_zero()
+    let t0 = p114_v4_mul_add(row0, x, zero)
+    let t1 = p114_v4_mul_add(row1, y, t0)
+    let t2 = p114_v4_mul_add(row2, z, t1)
+    let res = p114_v4_add(t2, row3)
+    (true, res)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 00114F60 dynamic-model visibility test.
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00114F60_visibility(
+    mut vm: [u8],
+    toc_ea: u32,
+    inst_ea: u32,
+    view_ea: u32,
+    arg5_ea: u32,
+    arg6: u32,
+    dscale: f64,
+    hooks: P114F60Hooks,
+) -> P114F60Result {
+    let bad = P114F60Result { ok: false, visible: false, d2_scaled: 0.0f64 }
+
+    // TOC global pointer is loaded in the prologue before the mask check.
+    let world_off = toc_ea - 0x7E0Cu32
+    if !p114_u32_ok(vm, world_off) { return bad }
+    let world_ea = p114_load_u32_be(vm, world_off)
+
+    // Initial visibility mask: ((inst[0x92] & view[0x284]) & 7) != 0.
+    let flags_off = inst_ea + 0x92u32
+    let mask_off = view_ea + 0x284u32
+    if !p114_u16_ok(vm, flags_off) || !p114_u32_ok(vm, mask_off) {
+        return bad
+    }
+    let vis_flags = p114_load_u16_be(vm, flags_off).to_u32()
+    let view_mask = p114_load_u32_be(vm, mask_off)
+    if ((vis_flags & view_mask) & 7u32) == 0u32 {
+        return P114F60Result { ok: true, visible: false, d2_scaled: 0.0f64 }
+    }
+
+    // r28 = (view[0x2C0] == 0) ? inst[0x99] : 1
+    let view_c0_off = view_ea + 0x2C0u32
+    if !p114_u8_ok(vm, view_c0_off) { return bad }
+    let r28_byte: u32 = if p114_load_u8(vm, view_c0_off) == 0u8 {
+        let i99_off = inst_ea + 0x99u32
+        if !p114_u8_ok(vm, i99_off) { return bad }
+        p114_load_u8(vm, i99_off).to_u32()
+    } else {
+        1u32
+    }
+
+    // Camera pointer and x_ea pointer.
+    let cam_ptr_off = view_ea + 0x2E0u32
+    let x_ptr_off = inst_ea + 4u32
+    if !p114_u32_ok(vm, cam_ptr_off) || !p114_u32_ok(vm, x_ptr_off) {
+        return bad
+    }
+    let camera_ea = p114_load_u32_be(vm, cam_ptr_off)
+    let x_ea = p114_load_u32_be(vm, x_ptr_off)
+
+    let cam_vec_off = camera_ea + 0x9B0u32
+    if !p114_vec_ok(vm, cam_vec_off) { return bad }
+    let camera_vec = p114_vec_load(vm, cam_vec_off)
+
+    // 00355188 position transform.
+    let (pos_ok, pos_vec) = p114_355188_position(vm, toc_ea, x_ea)
+    if !pos_ok { return bad }
+
+    let e_ptr_off = world_ea - 0x7FA0u32
+    let f_ptr_off = world_ea - 0x7F9Cu32
+    if !p114_u32_ok(vm, e_ptr_off) || !p114_u32_ok(vm, f_ptr_off) {
+        return bad
+    }
+    let e_ptr = p114_load_u32_be(vm, e_ptr_off)
+    let f_ptr = p114_load_u32_be(vm, f_ptr_off)
+
+    let i98_off = inst_ea + 0x98u32
+    if !p114_u8_ok(vm, i98_off) { return bad }
+    let inst98 = p114_load_u8(vm, i98_off)
+
+    if !p114_u32_ok(vm, e_ptr) || !p114_vec_ok(vm, f_ptr) {
+        return bad
+    }
+    let f0 = p114_load_f32(vm, e_ptr)
+    let selector_f = p114_vec_load(vm, f_ptr)
+
+    // v2 = (pos - camera); z scaled by f0; then (x^2 + y^2) + z^2.
+    let rel = p114_v4_sub(pos_vec, camera_vec)
+    let f0_vec = p114_broadcast_scalar_via_vperm(std.f32.to_bits(f0), selector_f)
+    let rel_z = p114_shuffle32(rel, 0xAAu32)
+    let scaled_z = p114_v4_mul_add(rel_z, f0_vec, p114_v4_zero())
+    let rel_scaled = p114_blendv_bytes(rel, scaled_z, p114_mask_lane2())
+    let sq = p114_v4_square_add_zero(rel_scaled)
+    let rot1 = p114_alignr_bytes(sq, sq, 4u64)
+    let rot2 = p114_alignr_bytes(sq, sq, 8u64)
+    let sum = p114_v4_add(p114_v4_add(sq, rot1), rot2)
+    let d2_vec = p114_shuffle32(sum, 0x00u32)
+    let d2_f32 = std.f32.from_bits(d2_vec.w0)
+    let d2_scaled = d2_f32.to_f64() * dscale
+
+    // Lazy 00114BC0 bounding-box update when inst[0x98] == 0.
+    if inst98 == 0u8 {
+        let bbox_ok = native_ppu_00114BC0_bbox_accumulate(mut vm, toc_ea, inst_ea)
+        if !bbox_ok { return bad }
+    }
+
+    // When r28_byte != 0 the band/frustum checks are skipped and the part
+    // scan runs directly.
+    if r28_byte == 0u32 {
+        // loc_00115154: near/far LOD band check.
+        let near_cls_off = inst_ea + 0x2Eu32
+        let far_cls_off = inst_ea + 0x2Fu32
+        let table_ptr_off = world_ea - 0x7FFCu32
+        let scale_off = camera_ea + 0x2A8u32
+        if !p114_u8_ok(vm, near_cls_off) || !p114_u8_ok(vm, far_cls_off) ||
+            !p114_u32_ok(vm, table_ptr_off) || !p114_u32_ok(vm, scale_off) {
+            return bad
+        }
+        let near_cls = p114_load_u8(vm, near_cls_off).to_u32()
+        let far_cls = p114_load_u8(vm, far_cls_off).to_u32()
+        let table_ea = p114_load_u32_be(vm, table_ptr_off)
+        let scale = p114_load_f32(vm, scale_off)
+
+        let near_idx = near_cls * 4u32
+        let far_idx = far_cls * 4u32 + 4u32
+        let near_val_off = table_ea + near_idx
+        let far_val_off = table_ea + far_idx
+        if !p114_u32_ok(vm, near_val_off) || !p114_u32_ok(vm, far_val_off) {
+            return bad
+        }
+        let near_raw = p114_load_f32(vm, near_val_off)
+        let far_raw = p114_load_f32(vm, far_val_off)
+        let near_limit = p114_fmul_f32(near_raw, scale)
+        let far_limit = p114_fmul_f32(far_raw, scale)
+
+        let near_vec = p114_broadcast_scalar_via_vperm(std.f32.to_bits(near_limit), selector_f)
+        let far_vec = p114_broadcast_scalar_via_vperm(std.f32.to_bits(far_limit), selector_f)
+        let near_sq_vec = p114_v4_square_add_zero(near_vec)
+        let far_sq_vec = p114_v4_square_add_zero(far_vec)
+        let near_sq = std.f32.from_bits(near_sq_vec.w0).to_f64()
+        let far_sq = std.f32.from_bits(far_sq_vec.w0).to_f64()
+
+        let cr_near = p114_cr_f64(near_sq, d2_scaled)
+        if (cr_near & 4u32) != 0u32 {
+            return P114F60Result { ok: true, visible: false, d2_scaled }
+        }
+        let cr_far = p114_cr_f64(far_sq, d2_scaled)
+        if (cr_far & 8u32) != 0u32 {
+            return P114F60Result { ok: true, visible: false, d2_scaled }
+        }
+
+        // loc_001152AC: model prep, threshold hook, frustum/BVH test.
+        let model_ptr_off = inst_ea
+        if !p114_u32_ok(vm, model_ptr_off) { return bad }
+        let model_ea0 = p114_load_u32_be(vm, model_ptr_off)
+        (hooks.model_prep)(mut vm, model_ea0 + 0x68u32)
+
+        if !p114_u32_ok(vm, model_ptr_off) { return bad }
+        let model_ea1 = p114_load_u32_be(vm, model_ptr_off)
+        let model_idx_off = model_ea1 + 0x6Eu32
+        if !p114_u16_ok(vm, model_idx_off) { return bad }
+        let model_idx = p114_load_u16_be(vm, model_idx_off).to_i16().to_i32()
+        let f1 = (hooks.lod_threshold)(mut vm, model_idx)
+        let f1_f32 = f1.to_f32()
+
+        // Memory reads performed by the original block (lane 3 of v2 is
+        // replaced by f1 below; G is read for exact bounds behavior).
+        let g_ptr_off = world_ea - 0x7F98u32
+        if !p114_u32_ok(vm, g_ptr_off) { return bad }
+        let g_ptr = p114_load_u32_be(vm, g_ptr_off)
+        if !p114_vec_ok(vm, g_ptr) { return bad }
+        let g_vec = p114_vec_load(vm, g_ptr)
+        let g_splat = p114_v4_splat(g_vec.w0)
+        let v31 = p114_blendv_bytes(d2_vec, g_splat, p114_mask_lane3())
+        let selector_f_post = p114_vec_load(vm, f_ptr)
+        let f1_vec = p114_broadcast_scalar_via_vperm(
+            std.f32.to_bits(f1_f32),
+            selector_f_post,
+        )
+        let v2 = p114_blendv_bytes(v31, f1_vec, p114_mask_lane3())
+        let f1_splat = p114_shuffle32(v2, 0xFFu32)
+        let f1_check = std.f32.from_bits(f1_splat.w0)
+
+        if f1_check > 0.0f32 {
+            let x_ptr_off2 = inst_ea + 4u32
+            if !p114_u32_ok(vm, x_ptr_off2) { return bad }
+            let x_ea2 = p114_load_u32_be(vm, x_ptr_off2)
+            let frustum_ok = (hooks.frustum_test)(
+                mut vm,
+                x_ea2 + 0xB0u32,
+                view_ea + 0x800u32,
+            )
+            if !frustum_ok {
+                return P114F60Result { ok: true, visible: false, d2_scaled }
+            }
+        } else {
+            let bvh_ok = (hooks.bvh_query)(mut vm, view_ea + 0x800u32, inst_ea + 0x50u32)
+            if !bvh_ok {
+                return P114F60Result { ok: true, visible: false, d2_scaled }
+            }
+        }
+    }
+
+    // loc_0011509C / loc_001150AC / loc_001150E0: part scan.
+    let visible = false
+    {
+        let byte96_off = inst_ea + 0x96u32
+        if !p114_u8_ok(vm, byte96_off) { return bad }
+        let byte96 = p114_load_u8(vm, byte96_off)
+        let count_off = if byte96 == 0u8 {
+            inst_ea + 0x24u32
+        } else {
+            inst_ea + 0x0Cu32
+        }
+        if !p114_u32_ok(vm, count_off) { return bad }
+        let part_count = p114_load_u32_be(vm, count_off).to_i32()
+        if part_count <= 0i32 {
+            return P114F60Result { ok: true, visible: false, d2_scaled }
+        }
+
+        let index: u32 = 0u32
+        let limit = part_count.to_u32()
+        while index < limit {
+            let entries_ptr_off = inst_ea + 0x20u32
+            if !p114_u32_ok(vm, entries_ptr_off) { return bad }
+            let entries_ea = p114_load_u32_be(vm, entries_ptr_off)
+            let entry_ea = entries_ea + (index << 5u32)
+            if !p114_u8_ok(vm, entry_ea) { return bad }
+            let entry_flags = p114_load_u8(vm, entry_ea)
+            if (entry_flags & 0x40u8) == 0u8 {
+                let part_ptr_off = entry_ea + 0x10u32
+                if !p114_u32_ok(vm, part_ptr_off) { return bad }
+                let part_ea = p114_load_u32_be(vm, part_ptr_off)
+
+                let view_mask_off = view_ea + 0x284u32
+                let data_ptr_off = part_ea + 0x0Cu32
+                if !p114_u32_ok(vm, view_mask_off) || !p114_u32_ok(vm, data_ptr_off) {
+                    return bad
+                }
+                let part_view_mask = p114_load_u32_be(vm, view_mask_off)
+                let data_ea = p114_load_u32_be(vm, data_ptr_off)
+                let part_flags_off = data_ea + 6u32
+                if !p114_u16_ok(vm, part_flags_off) { return bad }
+                let part_flags = p114_load_u16_be(vm, part_flags_off).to_u32()
+                if ((part_flags & part_view_mask) & 7u32) != 0u32 {
+                    let accepted = true
+                    if r28_byte == 0u32 {
+                        accepted = (hooks.part_lod_test)(
+                            mut vm,
+                            part_ea,
+                            view_ea,
+                            d2_scaled,
+                        )
+                    }
+                    if accepted {
+                        if arg6 == 0u32 {
+                            (hooks.part_visit)(mut vm, 0u32, part_ea, view_ea, arg5_ea)
+                        } else if arg6 == 1u32 {
+                            (hooks.part_visit)(mut vm, 1u32, part_ea, view_ea, arg5_ea)
+                        } else if arg6 == 2u32 {
+                            (hooks.part_visit)(mut vm, 2u32, part_ea, view_ea, arg5_ea)
+                        }
+                        visible = true
+                    }
+                }
+            }
+            index += 1u32
+        }
+    }
+
+    P114F60Result { ok: true, visible, d2_scaled }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: 00114250 state check + conditional 64-byte vector copy.
+//
+// State byte layout:
+//   +0x04 : pointer used to locate the vector table at ptr+0xF8
+//   +0x94 : signed i16 table slot index
+//   +0x96 : mode (0 => clear, 2 => copy+call when +0x97 bit 0 set)
+//   +0x97 : bit 0 gates the copy/call path
+//   +0x98 : visibility byte written to 0 on clear
+//   +0x9A : post-check byte; non-zero clears +0x98
+//   +0x9B : early-out byte; non-zero leaves state unchanged
+//   TOC: *(toc-0x7E0C) = world; world-0x7FB8 = 002527A8 target pointer.
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00114250_state_update(
+    mut vm: [u8],
+    toc_ea: u32,
+    state_ea: u32,
+) -> P114250Result {
+    let b9b_off = state_ea + 0x9Bu32
+    if !p114_u8_ok(vm, b9b_off) { return P114250Result.OutOfBounds }
+    if p114_load_u8(vm, b9b_off) != 0u8 {
+        return P114250Result.Unchanged
+    }
+
+    let b96_off = state_ea + 0x96u32
+    if !p114_u8_ok(vm, b96_off) { return P114250Result.OutOfBounds }
+    let b96 = p114_load_u8(vm, b96_off)
+    let flag98_off = state_ea + 0x98u32
+
+    if b96 == 0u8 {
+        if !p114_u8_ok(vm, flag98_off) { return P114250Result.OutOfBounds }
+        p114_store_u8(mut vm, flag98_off, 0u8)
+        return P114250Result.Cleared
+    }
+
+    let b97_off = state_ea + 0x97u32
+    if !p114_u8_ok(vm, b97_off) { return P114250Result.OutOfBounds }
+    let b97 = p114_load_u8(vm, b97_off)
+    let b9a_off = state_ea + 0x9Au32
+
+    if (b97 & 1u8) != 0u8 && b96 == 2u8 {
+        // loc_001142E0: copy 64 bytes from the indexed table and invoke hook.
+        let world_off = toc_ea - 0x7E0Cu32
+        let ptr_off = state_ea + 4u32
+        let idx_off = state_ea + 0x94u32
+        if !p114_u32_ok(vm, world_off) || !p114_u32_ok(vm, ptr_off) ||
+            !p114_u16_ok(vm, idx_off) {
+            return P114250Result.OutOfBounds
+        }
+        let world_ea = p114_load_u32_be(vm, world_off)
+        let target_ptr_off = world_ea - 0x7FB8u32
+        if !p114_u32_ok(vm, target_ptr_off) { return P114250Result.OutOfBounds }
+        let target_ea = p114_load_u32_be(vm, target_ptr_off)
+
+        let ptr_ea = p114_load_u32_be(vm, ptr_off)
+        let table_off = ptr_ea + 0xF8u32
+        if !p114_u32_ok(vm, table_off) { return P114250Result.OutOfBounds }
+        let table_ea = p114_load_u32_be(vm, table_off)
+
+        let raw_idx = p114_load_u16_be(vm, idx_off).to_i16().to_i64()
+        let idx_plus_one = raw_idx + 1i64
+        let rl = (idx_plus_one.to_u32() << 6u32) & 0xFFFFFFC0u32
+        let copy_ea = rl + table_ea
+
+        let c0_off = copy_ea & 0xFFFFFFF0u32
+        let c1_off = (copy_ea + 0x10u32) & 0xFFFFFFF0u32
+        let c2_off = (copy_ea + 0x20u32) & 0xFFFFFFF0u32
+        let c3_off = (copy_ea + 0x30u32) & 0xFFFFFFF0u32
+        if !p114_vec_ok(vm, c0_off) || !p114_vec_ok(vm, c1_off) ||
+            !p114_vec_ok(vm, c2_off) || !p114_vec_ok(vm, c3_off) {
+            return P114250Result.OutOfBounds
+        }
+        let c0 = p114_vec_load(vm, c0_off)
+        let c1 = p114_vec_load(vm, c1_off)
+        let c2 = p114_vec_load(vm, c2_off)
+        let c3 = p114_vec_load(vm, c3_off)
+        return P114250Result.CopyAndCall {
+            target_ea,
+            copy0: c0,
+            copy1: c1,
+            copy2: c2,
+            copy3: c3,
+        }
+    }
+
+    // loc_001142BC: clear when state[0x9A] is non-zero.
+    if !p114_u8_ok(vm, b9a_off) { return P114250Result.OutOfBounds }
+    if p114_load_u8(vm, b9a_off) != 0u8 {
+        if !p114_u8_ok(vm, flag98_off) { return P114250Result.OutOfBounds }
+        p114_store_u8(mut vm, flag98_off, 0u8)
+        return P114250Result.Cleared
+    }
+    P114250Result.Unchanged
+}
+
+// Post-call continuation for 00114250 (loc_001142BC): the 002527A8 callee
+// may modify state+0x9A; a non-zero value clears state+0x98.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00114250_finish(mut vm: [u8], state_ea: u32) -> P114250Finish {
+    let b9a_off = state_ea + 0x9Au32
+    if !p114_u8_ok(vm, b9a_off) { return P114250Finish.OutOfBounds }
+    if p114_load_u8(vm, b9a_off) != 0u8 {
+        let flag98_off = state_ea + 0x98u32
+        if !p114_u8_ok(vm, flag98_off) { return P114250Finish.OutOfBounds }
+        p114_store_u8(mut vm, flag98_off, 0u8)
+        return P114250Finish.Cleared
+    }
+    P114250Finish.Unchanged
+}

@@ -1,0 +1,1865 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, Branch, Edge-Case, OOB & Zero-Alloc Tests for
+// ppu_00114bc0_blood.blood (00114BC0, 00114F60, 00114250).
+// ============================================================================
+
+priv const T_VM_LEN: u64 = 0x10000u64
+priv const T_TOC: u32 = 0x8000u32
+priv const T_WORLD: u32 = 0x8000u32
+priv const T_TRACE: u32 = 0xF000u32
+
+// Shared scene addresses.
+priv const T_STATE: u32 = 0x2000u32
+priv const T_VIEW: u32 = 0x2400u32
+priv const T_MODEL: u32 = 0x2C00u32
+priv const T_ENTRIES: u32 = 0x3000u32
+priv const T_X: u32 = 0x3200u32
+priv const T_CAMERA: u32 = 0x3400u32
+priv const T_P14: u32 = 0x3600u32
+priv const T_PTR1C: u32 = 0x3800u32
+priv const T_MATBASE: u32 = 0x3A00u32
+priv const T_PART: u32 = 0x4000u32
+priv const T_DATA: u32 = 0x5000u32
+priv const T_XFORM: u32 = 0x6000u32
+priv const T_A: u32 = 0x7000u32
+priv const T_B: u32 = 0x7400u32
+
+// ----------------------------------------------------------------------------
+// Test helpers.
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn t_put_u8(mut vm: [u8], off: u32, value: u8) {
+    vm[off.to_u64()] = value
+}
+
+@inline
+@overflow(wrap)
+priv fn t_get_u8(vm: [u8], off: u32) -> u8 {
+    vm[off.to_u64()]
+}
+
+@inline
+@overflow(wrap)
+priv fn t_put_u16(mut vm: [u8], off: u32, value: u16) {
+    std.bytes.store_u16_be_slice(mut vm, off.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_put_be32(mut vm: [u8], off: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, off.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_get_be32(vm: [u8], off: u32) -> u32 {
+    std.bytes.load_u32_be(vm, off.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn t_put_f32(mut vm: [u8], off: u32, value: f32) {
+    t_put_be32(mut vm, off, std.f32.to_bits(value))
+}
+
+@inline
+@overflow(wrap)
+priv fn t_get_f32(vm: [u8], off: u32) -> f32 {
+    std.f32.from_bits(t_get_be32(vm, off))
+}
+
+@inline
+@overflow(wrap)
+priv fn t_put_vec3(mut vm: [u8], off: u32, x: f32, y: f32, z: f32) {
+    t_put_f32(mut vm, off, x)
+    t_put_f32(mut vm, off + 4u32, y)
+    t_put_f32(mut vm, off + 8u32, z)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_put_vec4(mut vm: [u8], off: u32, x: f32, y: f32, z: f32, w: f32) {
+    t_put_f32(mut vm, off, x)
+    t_put_f32(mut vm, off + 4u32, y)
+    t_put_f32(mut vm, off + 8u32, z)
+    t_put_f32(mut vm, off + 12u32, w)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_vec4_eq(vm: [u8], off: u32, x: f32, y: f32, z: f32, w: f32) -> bool {
+    t_get_be32(vm, off) == std.f32.to_bits(x) &&
+        t_get_be32(vm, off + 4u32) == std.f32.to_bits(y) &&
+        t_get_be32(vm, off + 8u32) == std.f32.to_bits(z) &&
+        t_get_be32(vm, off + 12u32) == std.f32.to_bits(w)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_put_selector(mut vm: [u8], off: u32) {
+    // Guest bytes: 10 11 12 13 | 00 01 02 03 | 00 01 02 03 | 00 01 02 03
+    // vperm(0, scalar_lane0, selector) puts scalar in lane 0 and zero elsewhere.
+    t_put_be32(mut vm, off, 0x10111213u32)
+    t_put_be32(mut vm, off + 4u32, 0x00010203u32)
+    t_put_be32(mut vm, off + 8u32, 0x00010203u32)
+    t_put_be32(mut vm, off + 12u32, 0x00010203u32)
+}
+
+@overflow(wrap)
+priv fn t_init_globals(mut vm: [u8]) {
+    // TOC pointer chain.
+    t_put_be32(mut vm, T_TOC - 0x7E0Cu32, T_WORLD) // world
+    t_put_be32(mut vm, T_TOC - 0x7A00u32, T_WORLD) // 00385700 TOC ptr
+    t_put_be32(mut vm, T_TOC - 0x7AF0u32, T_WORLD) // 00355188 TOC ptr
+
+    t_put_be32(mut vm, T_WORLD - 0x7FE0u32, 0x9000u32) // f0 scalar ptr
+    t_put_be32(mut vm, T_WORLD - 0x7FA8u32, 0xA000u32) // selector ptr
+    t_put_be32(mut vm, T_WORLD - 0x7FA4u32, 0xA100u32) // w lane ptr
+    t_put_be32(mut vm, T_WORLD - 0x7FFCu32, 0x9800u32) // LOD table ptr
+    t_put_be32(mut vm, T_WORLD - 0x7FA0u32, 0x9100u32) // E scalar ptr
+    t_put_be32(mut vm, T_WORLD - 0x7F9Cu32, 0xA000u32) // F selector ptr
+    t_put_be32(mut vm, T_WORLD - 0x7F98u32, 0xA200u32) // G vector ptr
+    t_put_be32(mut vm, T_WORLD - 0x7FB8u32, 0x9A00u32) // 002527A8 target
+    t_put_be32(mut vm, T_WORLD - 0x7DBCu32, 0xA300u32) // half scalar ptr
+
+    t_put_f32(mut vm, 0x9028u32, 100.0f32) // f0
+    t_put_selector(mut vm, 0xA000u32)
+    t_put_vec4(mut vm, 0xA100u32, 1.0f32, 0.0f32, 0.0f32, 0.0f32) // w lane
+    t_put_vec4(mut vm, 0xA200u32, 123.0f32, 0.0f32, 0.0f32, 0.0f32) // G
+    t_put_f32(mut vm, 0xA300u32, 0.5f32) // 00385700 half
+    t_put_f32(mut vm, 0x9100u32, 1.0f32) // 00114F60 E scalar
+
+    for i in 0u32..8u32 {
+        t_put_f32(mut vm, 0x9800u32 + i * 4u32, std.u32.to_f32(i))
+    }
+}
+
+@overflow(wrap)
+priv fn t_setup_bbox_scene(mut vm: [u8], state_ea: u32) {
+    t_put_be32(mut vm, state_ea + 0x20u32, T_ENTRIES)
+    t_put_be32(mut vm, state_ea + 0x24u32, 1u32)
+    t_put_u8(mut vm, T_ENTRIES, 0u8)
+    t_put_be32(mut vm, T_ENTRIES + 0x10u32, T_PART)
+    t_put_be32(mut vm, T_PART + 0x0Cu32, T_DATA)
+    t_put_be32(mut vm, T_PART + 0x14u32, T_XFORM)
+    t_put_vec3(mut vm, T_DATA + 0x10u32, 0.0f32, 0.0f32, 0.0f32)
+    t_put_vec3(mut vm, T_DATA + 0x1Cu32, 2.0f32, 4.0f32, 6.0f32)
+    t_put_vec3(mut vm, T_DATA + 0x28u32, 1.0f32, 2.0f32, 3.0f32)
+    t_put_be32(mut vm, T_XFORM + 8u32, T_A)
+    t_put_be32(mut vm, T_XFORM + 0xCu32, T_B)
+    t_put_vec4(mut vm, T_A, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    t_put_vec4(mut vm, T_A + 0x10u32, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    t_put_vec4(mut vm, T_A + 0x20u32, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    t_put_vec4(mut vm, T_B, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    t_put_vec4(mut vm, T_B + 0x10u32, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    t_put_vec4(mut vm, T_B + 0x20u32, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    t_put_vec4(mut vm, T_B + 0x30u32, 10.0f32, 20.0f32, 30.0f32, 1.0f32)
+}
+
+@overflow(wrap)
+priv fn t_setup_f60_scene(mut vm: [u8], inst_ea: u32, view_ea: u32) {
+    t_setup_bbox_scene(mut vm, inst_ea)
+    // Part flags at data+6 for the part scan.
+    t_put_u16(mut vm, T_DATA + 6u32, 7u16)
+    t_put_u8(mut vm, inst_ea + 0x92u32, 0xFFu8)
+    t_put_u8(mut vm, inst_ea + 0x93u32, 0xFFu8)
+    t_put_u8(mut vm, inst_ea + 0x96u32, 0u8)
+    t_put_u8(mut vm, inst_ea + 0x97u32, 1u8)
+    t_put_u8(mut vm, inst_ea + 0x98u32, 1u8)
+    t_put_u8(mut vm, inst_ea + 0x99u32, 0u8)
+    t_put_u8(mut vm, inst_ea + 0x9Au32, 0u8)
+    t_put_u8(mut vm, inst_ea + 0x9Bu32, 0u8)
+    t_put_u8(mut vm, inst_ea + 0x2Eu32, 1u8)
+    t_put_u8(mut vm, inst_ea + 0x2Fu32, 5u8)
+    t_put_be32(mut vm, inst_ea, T_MODEL)
+    t_put_be32(mut vm, inst_ea + 4u32, T_X)
+    t_put_u16(mut vm, T_MODEL + 0x6Eu32, 5u16)
+
+    // View fields.
+    t_put_be32(mut vm, view_ea + 0x284u32, 0xFFFFFFFFu32)
+    t_put_u8(mut vm, view_ea + 0x2C0u32, 0u8)
+    t_put_be32(mut vm, view_ea + 0x2E0u32, T_CAMERA)
+    t_put_vec4(mut vm, T_CAMERA + 0x9B0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    t_put_f32(mut vm, T_CAMERA + 0x2A8u32, 1.0f32)
+
+    // 00355188 fallback layout: pos = x[0x90] + (p14[0x80] & lanes012)
+    t_put_u8(mut vm, T_X + 0x64u32, 0u8)
+    t_put_be32(mut vm, T_X + 0x14u32, T_P14)
+    t_put_vec4(mut vm, T_P14 + 0x80u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    t_put_vec4(mut vm, T_X + 0x90u32, 3.0f32, 4.0f32, 0.0f32, 0.0f32)
+
+    // 00355188 normal-branch layout (enabled by tests via x[0x64] != 0).
+    t_put_be32(mut vm, T_X + 0x1Cu32, T_PTR1C)
+    t_put_be32(mut vm, T_X + 0x60u32, 0u32)
+    t_put_be32(mut vm, T_PTR1C + 0xF8u32, T_MATBASE)
+    // matrix_ea = ((idx+1)<<6) + T_MATBASE; idx=0 -> +0x40.
+    let m_ea = T_MATBASE + 0x40u32
+    t_put_vec4(mut vm, m_ea, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    t_put_vec4(mut vm, m_ea + 0x10u32, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    t_put_vec4(mut vm, m_ea + 0x20u32, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    t_put_vec4(mut vm, m_ea + 0x30u32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+}
+
+@overflow(wrap)
+priv fn t_setup_14250_scene(mut vm: [u8], state_ea: u32) {
+    t_put_u8(mut vm, state_ea + 0x9Bu32, 0u8)
+    t_put_u8(mut vm, state_ea + 0x96u32, 2u8)
+    t_put_u8(mut vm, state_ea + 0x97u32, 1u8)
+    t_put_u8(mut vm, state_ea + 0x9Au32, 0u8)
+    t_put_u8(mut vm, state_ea + 0x98u32, 0xAAu8)
+    t_put_u16(mut vm, state_ea + 0x94u32, 1u16)
+    t_put_be32(mut vm, state_ea + 4u32, 0x3000u32)
+    t_put_be32(mut vm, 0x3000u32 + 0xF8u32, 0x4000u32)
+    // copy_ea = ((1+1)<<6) + 0x4000 = 0x4080
+    t_put_be32(mut vm, 0x4080u32, 0x11111111u32)
+    t_put_be32(mut vm, 0x4084u32, 0x22222222u32)
+    t_put_be32(mut vm, 0x4088u32, 0x33333333u32)
+    t_put_be32(mut vm, 0x408Cu32, 0x44444444u32)
+    t_put_be32(mut vm, 0x4090u32, 0x55555555u32)
+    t_put_be32(mut vm, 0x4094u32, 0x66666666u32)
+    t_put_be32(mut vm, 0x4098u32, 0x77777777u32)
+    t_put_be32(mut vm, 0x409Cu32, 0x88888888u32)
+    t_put_be32(mut vm, 0x40A0u32, 0x99999999u32)
+    t_put_be32(mut vm, 0x40A4u32, 0xAAAAAAAAu32)
+    t_put_be32(mut vm, 0x40A8u32, 0xBBBBBBBBu32)
+    t_put_be32(mut vm, 0x40ACu32, 0xCCCCCCCCu32)
+    t_put_be32(mut vm, 0x40B0u32, 0xDDDDDDDDu32)
+    t_put_be32(mut vm, 0x40B4u32, 0xEEEEEEEEu32)
+    t_put_be32(mut vm, 0x40B8u32, 0x12121212u32)
+    t_put_be32(mut vm, 0x40BCu32, 0x34343434u32)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation wrappers.
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn t_zero_alloc_bbox(mut vm: [u8], toc_ea: u32, state_ea: u32) -> bool {
+    native_ppu_00114BC0_bbox_accumulate(mut vm, toc_ea, state_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_zero_alloc_f60(
+    mut vm: [u8],
+    toc_ea: u32,
+    inst_ea: u32,
+    view_ea: u32,
+    arg5_ea: u32,
+    arg6: u32,
+    dscale: f64,
+    hooks: P114F60Hooks,
+) -> P114F60Result {
+    native_ppu_00114F60_visibility(
+        mut vm,
+        toc_ea,
+        inst_ea,
+        view_ea,
+        arg5_ea,
+        arg6,
+        dscale,
+        hooks,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_zero_alloc_14250(mut vm: [u8], toc_ea: u32, state_ea: u32) -> P114250Result {
+    native_ppu_00114250_state_update(mut vm, toc_ea, state_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_zero_alloc_14250_finish(mut vm: [u8], state_ea: u32) -> P114250Finish {
+    native_ppu_00114250_finish(mut vm, state_ea)
+}
+
+// ----------------------------------------------------------------------------
+// 00114F60 test hooks (free functions record args into the vm trace area).
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn t_hook_part_lod_true(
+    mut vm: [u8],
+    part_ea: u32,
+    view_ea: u32,
+    d2_scaled: f64,
+) -> bool {
+    t_put_be32(mut vm, T_TRACE, part_ea)
+    t_put_be32(mut vm, T_TRACE + 4u32, view_ea)
+    std.bytes.store_u64_be_slice(
+        mut vm,
+        (T_TRACE + 8u32).to_u64(),
+        std.f64.to_bits(d2_scaled),
+    )
+    true
+}
+
+@overflow(wrap)
+priv fn t_hook_part_lod_false(
+    mut vm: [u8],
+    part_ea: u32,
+    view_ea: u32,
+    d2_scaled: f64,
+) -> bool {
+    t_put_be32(mut vm, T_TRACE, part_ea)
+    t_put_be32(mut vm, T_TRACE + 4u32, view_ea)
+    std.bytes.store_u64_be_slice(
+        mut vm,
+        (T_TRACE + 8u32).to_u64(),
+        std.f64.to_bits(d2_scaled),
+    )
+    false
+}
+
+@overflow(wrap)
+priv fn t_hook_part_visit(
+    mut vm: [u8],
+    mode: u32,
+    part_ea: u32,
+    view_ea: u32,
+    arg5_ea: u32,
+) {
+    t_put_be32(mut vm, T_TRACE + 0x10u32, mode)
+    t_put_be32(mut vm, T_TRACE + 0x14u32, part_ea)
+    t_put_be32(mut vm, T_TRACE + 0x18u32, view_ea)
+    t_put_be32(mut vm, T_TRACE + 0x1Cu32, arg5_ea)
+    let n = t_get_be32(vm, T_TRACE + 0x20u32)
+    t_put_be32(mut vm, T_TRACE + 0x20u32, n + 1u32)
+}
+
+@overflow(wrap)
+priv fn t_hook_model_prep(mut vm: [u8], model_ea: u32) {
+    t_put_be32(mut vm, T_TRACE + 0x24u32, model_ea)
+}
+
+@overflow(wrap)
+priv fn t_hook_threshold_pos(mut vm: [u8], model_index: i32) -> f64 {
+    t_put_be32(mut vm, T_TRACE + 0x28u32, model_index.to_u32())
+    t_put_u8(mut vm, T_TRACE + 0x3Eu32, 1u8)
+    1.0f64
+}
+
+@overflow(wrap)
+priv fn t_hook_threshold_neg(mut vm: [u8], model_index: i32) -> f64 {
+    t_put_be32(mut vm, T_TRACE + 0x28u32, model_index.to_u32())
+    t_put_u8(mut vm, T_TRACE + 0x3Eu32, 2u8)
+    -1.0f64
+}
+
+@overflow(wrap)
+priv fn t_hook_threshold_zero(mut vm: [u8], model_index: i32) -> f64 {
+    t_put_be32(mut vm, T_TRACE + 0x28u32, model_index.to_u32())
+    t_put_u8(mut vm, T_TRACE + 0x3Eu32, 3u8)
+    0.0f64
+}
+
+@overflow(wrap)
+priv fn t_hook_threshold_nan(mut vm: [u8], model_index: i32) -> f64 {
+    t_put_be32(mut vm, T_TRACE + 0x28u32, model_index.to_u32())
+    t_put_u8(mut vm, T_TRACE + 0x3Eu32, 4u8)
+    std.f64.from_bits(0x7FF8000000000000u64)
+}
+
+@overflow(wrap)
+priv fn t_hook_frustum_true(mut vm: [u8], x_b0: u32, view_800: u32) -> bool {
+    t_put_be32(mut vm, T_TRACE + 0x2Cu32, x_b0)
+    t_put_be32(mut vm, T_TRACE + 0x30u32, view_800)
+    t_put_u8(mut vm, T_TRACE + 0x40u32, 1u8)
+    true
+}
+
+@overflow(wrap)
+priv fn t_hook_frustum_false(mut vm: [u8], x_b0: u32, view_800: u32) -> bool {
+    t_put_be32(mut vm, T_TRACE + 0x2Cu32, x_b0)
+    t_put_be32(mut vm, T_TRACE + 0x30u32, view_800)
+    t_put_u8(mut vm, T_TRACE + 0x40u32, 2u8)
+    false
+}
+
+@overflow(wrap)
+priv fn t_hook_bvh_true(mut vm: [u8], tree_ea: u32, aabb_ea: u32) -> bool {
+    t_put_be32(mut vm, T_TRACE + 0x34u32, tree_ea)
+    t_put_be32(mut vm, T_TRACE + 0x38u32, aabb_ea)
+    t_put_u8(mut vm, T_TRACE + 0x41u32, 1u8)
+    true
+}
+
+@overflow(wrap)
+priv fn t_hook_bvh_false(mut vm: [u8], tree_ea: u32, aabb_ea: u32) -> bool {
+    t_put_be32(mut vm, T_TRACE + 0x34u32, tree_ea)
+    t_put_be32(mut vm, T_TRACE + 0x38u32, aabb_ea)
+    t_put_u8(mut vm, T_TRACE + 0x41u32, 2u8)
+    false
+}
+
+// ============================================================================
+// 00114BC0 tests
+// ============================================================================
+
+test "00114BC0 bbox accumulate identity transform exact output" {
+    let vm: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm)
+    t_setup_bbox_scene(mut vm, T_STATE)
+
+    let ok = t_zero_alloc_bbox(mut vm, T_TOC, T_STATE)
+    assert ok
+    assert t_get_u8(vm, T_STATE + 0x98u32) == 1u8
+    // row3 = p2 + B3 = (11,22,33,1); identity linear part with half=0.5.
+    // min = (11,22,33,1), max = (13,26,39,1).
+    assert t_vec4_eq(vm, T_STATE + 0x50u32, 11.0f32, 22.0f32, 33.0f32, 1.0f32)
+    assert t_vec4_eq(vm, T_STATE + 0x60u32, 13.0f32, 26.0f32, 39.0f32, 1.0f32)
+}
+
+test "00114BC0 bbox count zero and negative write initial bounds" {
+    let vm: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm)
+    t_setup_bbox_scene(mut vm, T_STATE)
+    t_put_be32(mut vm, T_STATE + 0x24u32, 0u32)
+    let ok0 = t_zero_alloc_bbox(mut vm, T_TOC, T_STATE)
+    assert ok0
+    assert t_get_u8(vm, T_STATE + 0x98u32) == 1u8
+    // min starts at +f0 (100), max starts at -f0 (-100).
+    assert t_vec4_eq(vm, T_STATE + 0x50u32, 100.0f32, 100.0f32, 100.0f32, 100.0f32)
+    assert t_vec4_eq(vm, T_STATE + 0x60u32, -100.0f32, -100.0f32, -100.0f32, -100.0f32)
+
+    t_put_u8(mut vm, T_STATE + 0x98u32, 0u8)
+    t_put_be32(mut vm, T_STATE + 0x24u32, 0xFFFFFFFFu32) // -1
+    let ok_neg = t_zero_alloc_bbox(mut vm, T_TOC, T_STATE)
+    assert ok_neg
+    assert t_get_u8(vm, T_STATE + 0x98u32) == 1u8
+    assert t_vec4_eq(vm, T_STATE + 0x50u32, 100.0f32, 100.0f32, 100.0f32, 100.0f32)
+    assert t_vec4_eq(vm, T_STATE + 0x60u32, -100.0f32, -100.0f32, -100.0f32, -100.0f32)
+}
+
+test "00114BC0 bbox signed zero initial bounds" {
+    let vm: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm)
+    t_setup_bbox_scene(mut vm, T_STATE)
+    t_put_f32(mut vm, 0x9028u32, 0.0f32)
+    t_put_be32(mut vm, T_STATE + 0x24u32, 0u32)
+
+    let ok = t_zero_alloc_bbox(mut vm, T_TOC, T_STATE)
+    assert ok
+    // min = +0.0, max = -0.0 exactly.
+    assert t_get_be32(vm, T_STATE + 0x50u32) == 0x00000000u32
+    assert t_get_be32(vm, T_STATE + 0x54u32) == 0x00000000u32
+    assert t_get_be32(vm, T_STATE + 0x60u32) == 0x80000000u32
+    assert t_get_be32(vm, T_STATE + 0x6Cu32) == 0x80000000u32
+}
+
+test "00114BC0 bbox skips entries with 0x40 bit and accumulates multiple" {
+    let vm: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm)
+    t_setup_bbox_scene(mut vm, T_STATE)
+
+    // Entry 0: skipped, invalid part pointer must never be dereferenced.
+    t_put_be32(mut vm, T_STATE + 0x24u32, 3u32)
+    t_put_u8(mut vm, T_ENTRIES, 0x40u8)
+    t_put_be32(mut vm, T_ENTRIES + 0x10u32, 0xDEADBEEFu32)
+    // Entry 1: skipped with another bit combination.
+    t_put_u8(mut vm, T_ENTRIES + 0x20u32, 0xC1u8)
+    t_put_be32(mut vm, T_ENTRIES + 0x30u32, 0xDEADBEEFu32)
+    // Entry 2: same transform as entry 1 from t_setup_bbox_scene.
+    t_put_u8(mut vm, T_ENTRIES + 0x40u32, 0u8)
+    t_put_be32(mut vm, T_ENTRIES + 0x50u32, T_PART)
+
+    let ok = t_zero_alloc_bbox(mut vm, T_TOC, T_STATE)
+    assert ok
+    assert t_vec4_eq(vm, T_STATE + 0x50u32, 11.0f32, 22.0f32, 33.0f32, 1.0f32)
+    assert t_vec4_eq(vm, T_STATE + 0x60u32, 13.0f32, 26.0f32, 39.0f32, 1.0f32)
+
+    // Add a second processed entry with a larger translated box:
+    // change B3 translation to (0,0,0) and points to min=(0,0,0), max=(20,30,40)
+    // -> bounds grow.
+    t_put_vec4(mut vm, T_B + 0x30u32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    t_put_vec3(mut vm, T_DATA + 0x28u32, 0.0f32, 0.0f32, 0.0f32)
+    t_put_vec3(mut vm, T_DATA + 0x10u32, -2.0f32, -4.0f32, -6.0f32)
+    t_put_vec3(mut vm, T_DATA + 0x1Cu32, 18.0f32, 26.0f32, 34.0f32)
+    // Entry 2 reuses same part, so both processed entries contribute identical
+    // bounds; set count=1 (only entry 0? entry0 is skipped). Use entry 2 only.
+    t_put_be32(mut vm, T_STATE + 0x24u32, 1u32)
+    t_put_u8(mut vm, T_ENTRIES, 0u8)
+    t_put_be32(mut vm, T_ENTRIES + 0x10u32, T_PART)
+    let ok2 = t_zero_alloc_bbox(mut vm, T_TOC, T_STATE)
+    assert ok2
+    assert t_vec4_eq(vm, T_STATE + 0x50u32, -2.0f32, -4.0f32, -6.0f32, 1.0f32)
+    assert t_vec4_eq(vm, T_STATE + 0x60u32, 18.0f32, 26.0f32, 34.0f32, 1.0f32)
+}
+
+test "00114BC0 bbox general A/B matrix row construction and lane3 blend" {
+    let vm: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm)
+    t_setup_bbox_scene(mut vm, T_STATE)
+    // A = diag(2,3,4) with nonzero lane3 on each row to exercise row3_pre.
+    t_put_vec4(mut vm, T_A, 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    t_put_vec4(mut vm, T_A + 0x10u32, 0.0f32, 3.0f32, 0.0f32, 1.0f32)
+    t_put_vec4(mut vm, T_A + 0x20u32, 0.0f32, 0.0f32, 4.0f32, 1.0f32)
+    // B identity with zero translation and w lane = 2.0 (used for lane3).
+    t_put_vec4(mut vm, T_B, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    t_put_vec4(mut vm, T_B + 0x10u32, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    t_put_vec4(mut vm, T_B + 0x20u32, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    t_put_vec4(mut vm, T_B + 0x30u32, 0.0f32, 0.0f32, 0.0f32, 2.0f32)
+    // Points: min=(0,0,0), max=(2,4,6), p2=(1,1,1).
+    t_put_vec3(mut vm, T_DATA + 0x10u32, 0.0f32, 0.0f32, 0.0f32)
+    t_put_vec3(mut vm, T_DATA + 0x1Cu32, 2.0f32, 4.0f32, 6.0f32)
+    t_put_vec3(mut vm, T_DATA + 0x28u32, 1.0f32, 1.0f32, 1.0f32)
+    // w lane = 2.0
+    t_put_vec4(mut vm, 0xA100u32, 2.0f32, 0.0f32, 0.0f32, 0.0f32)
+
+    let ok = t_zero_alloc_bbox(mut vm, T_TOC, T_STATE)
+    assert ok
+    // row0=(2,0,0,0), row1=(0,3,0,0), row2=(0,0,4,0)
+    // row3_pre = B0*1+B1*1+B2*1+B3 = (1,1,1,2)
+    // row3 = (2*1, 3*1, 4*1) + row3_pre(lanes0..2) = (3,4,5,2)? Wait:
+    //   r0x = row0 * 1 = (2,0,0,0)
+    //   r1y = row1 * 1 + r0x = (2,3,0,0)
+    //   r2z = row2 * 1 + r1y = (2,3,4,0)
+    //   row3 = row3_pre + r2z = (1+2, 1+3, 1+4, 2+0) = (3,4,5,2)
+    // Then lane3 replaced by w=2 -> (3,4,5,2).
+    // AABB transform: center=(1,2,3), extent=(1,2,3)
+    // c_out = row0*1 + row1*2 + row2*3 + row3 = (2,6,12)+(3,4,5) = (5,10,17)
+    // e_out = (2,6,12); min=(3,4,5), max=(7,16,29); lane3 stays 2.
+    assert t_vec4_eq(vm, T_STATE + 0x50u32, 3.0f32, 4.0f32, 5.0f32, 2.0f32)
+    assert t_vec4_eq(vm, T_STATE + 0x60u32, 7.0f32, 16.0f32, 29.0f32, 2.0f32)
+}
+
+test "00114BC0 bbox OOB safety leaves state untouched" {
+    // Bad TOC offset (underflow wrap) -> false.
+    let vm0: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm0)
+    t_setup_bbox_scene(mut vm0, T_STATE)
+    t_put_u8(mut vm0, T_STATE + 0x98u32, 0x55u8)
+    assert !t_zero_alloc_bbox(mut vm0, 0x100u32, T_STATE)
+    assert t_get_u8(vm0, T_STATE + 0x98u32) == 0x55u8
+
+    // Output slot OOB (state near end) -> false, no write.
+    let vm1: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm1)
+    let bad_state = 0xFF80u32
+    assert !t_zero_alloc_bbox(mut vm1, T_TOC, bad_state)
+
+    // Bad entries pointer -> false and no flag write.
+    let vm2: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm2)
+    t_setup_bbox_scene(mut vm2, T_STATE)
+    t_put_be32(mut vm2, T_STATE + 0x20u32, 0xFFFF0000u32)
+    t_put_u8(mut vm2, T_STATE + 0x98u32, 0x77u8)
+    assert !t_zero_alloc_bbox(mut vm2, T_TOC, T_STATE)
+    assert t_get_u8(vm2, T_STATE + 0x98u32) == 0x77u8
+
+    // Bad part pointer in a processed entry -> false, no output writes.
+    let vm3: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm3)
+    t_setup_bbox_scene(mut vm3, T_STATE)
+    t_put_be32(mut vm3, T_PART + 0x0Cu32, 0xFFFF0000u32)
+    t_put_u8(mut vm3, T_STATE + 0x98u32, 0x88u8)
+    assert !t_zero_alloc_bbox(mut vm3, T_TOC, T_STATE)
+    assert t_get_u8(vm3, T_STATE + 0x98u32) == 0x88u8
+
+    // Bad matrix A vector range -> false.
+    let vm4: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm4)
+    t_setup_bbox_scene(mut vm4, T_STATE)
+    t_put_be32(mut vm4, T_XFORM + 8u32, 0xFFF0u32)
+    assert !t_zero_alloc_bbox(mut vm4, T_TOC, T_STATE)
+
+    // Bad data point range -> false.
+    let vm5: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm5)
+    t_setup_bbox_scene(mut vm5, T_STATE)
+    t_put_be32(mut vm5, T_PART + 0x0Cu32, 0xFFFFu32)
+    assert !t_zero_alloc_bbox(mut vm5, T_TOC, T_STATE)
+}
+
+// ============================================================================
+// 00114250 tests
+// ============================================================================
+
+test "00114250 state update all branches and copy payload" {
+    let vm: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm)
+    t_setup_14250_scene(mut vm, T_STATE)
+
+    // Branch 1: state+0x9B != 0 -> Unchanged, no writes.
+    t_put_u8(mut vm, T_STATE + 0x9Bu32, 1u8)
+    let r1 = t_zero_alloc_14250(mut vm, T_TOC, T_STATE)
+    assert r1 == P114250Result.Unchanged
+    assert t_get_u8(vm, T_STATE + 0x98u32) == 0xAAu8
+
+    // Branch 2: state+0x96 == 0 -> Cleared.
+    t_put_u8(mut vm, T_STATE + 0x9Bu32, 0u8)
+    t_put_u8(mut vm, T_STATE + 0x96u32, 0u8)
+    let r2 = t_zero_alloc_14250(mut vm, T_TOC, T_STATE)
+    assert r2 == P114250Result.Cleared
+    assert t_get_u8(vm, T_STATE + 0x98u32) == 0u8
+
+    // Branch 3: b96 != 0, b97 bit0 == 0, b9A == 0 -> Unchanged.
+    t_put_u8(mut vm, T_STATE + 0x98u32, 0xAAu8)
+    t_put_u8(mut vm, T_STATE + 0x96u32, 2u8)
+    t_put_u8(mut vm, T_STATE + 0x97u32, 0u8)
+    t_put_u8(mut vm, T_STATE + 0x9Au32, 0u8)
+    let r3 = t_zero_alloc_14250(mut vm, T_TOC, T_STATE)
+    assert r3 == P114250Result.Unchanged
+    assert t_get_u8(vm, T_STATE + 0x98u32) == 0xAAu8
+
+    // Branch 4: b96 != 0, b97 bit0 == 0, b9A != 0 -> Cleared.
+    t_put_u8(mut vm, T_STATE + 0x9Au32, 1u8)
+    let r4 = t_zero_alloc_14250(mut vm, T_TOC, T_STATE)
+    assert r4 == P114250Result.Cleared
+    assert t_get_u8(vm, T_STATE + 0x98u32) == 0u8
+
+    // Branch 5: b97 bit0 == 1 but b96 != 2 -> falls through to 142BC.
+    t_put_u8(mut vm, T_STATE + 0x98u32, 0xBBu8)
+    t_put_u8(mut vm, T_STATE + 0x96u32, 1u8)
+    t_put_u8(mut vm, T_STATE + 0x97u32, 1u8)
+    t_put_u8(mut vm, T_STATE + 0x9Au32, 0u8)
+    let r5 = t_zero_alloc_14250(mut vm, T_TOC, T_STATE)
+    assert r5 == P114250Result.Unchanged
+    assert t_get_u8(vm, T_STATE + 0x98u32) == 0xBBu8
+    t_put_u8(mut vm, T_STATE + 0x9Au32, 2u8)
+    let r6 = t_zero_alloc_14250(mut vm, T_TOC, T_STATE)
+    assert r6 == P114250Result.Cleared
+    assert t_get_u8(vm, T_STATE + 0x98u32) == 0u8
+
+    // Branch 6: copy+call path.
+    t_put_u8(mut vm, T_STATE + 0x98u32, 0xCCu8)
+    t_put_u8(mut vm, T_STATE + 0x96u32, 2u8)
+    t_put_u8(mut vm, T_STATE + 0x97u32, 1u8)
+    t_put_u8(mut vm, T_STATE + 0x9Au32, 0u8)
+    let r7 = t_zero_alloc_14250(mut vm, T_TOC, T_STATE)
+    let expected = P114250Result.CopyAndCall {
+        target_ea: 0x9A00u32,
+        copy0: P114V4 {
+            w0: 0x11111111u32,
+            w1: 0x22222222u32,
+            w2: 0x33333333u32,
+            w3: 0x44444444u32,
+        },
+        copy1: P114V4 {
+            w0: 0x55555555u32,
+            w1: 0x66666666u32,
+            w2: 0x77777777u32,
+            w3: 0x88888888u32,
+        },
+        copy2: P114V4 {
+            w0: 0x99999999u32,
+            w1: 0xAAAAAAAAu32,
+            w2: 0xBBBBBBBBu32,
+            w3: 0xCCCCCCCCu32,
+        },
+        copy3: P114V4 {
+            w0: 0xDDDDDDDDu32,
+            w1: 0xEEEEEEEEu32,
+            w2: 0x12121212u32,
+            w3: 0x34343434u32,
+        },
+    }
+    assert r7 == expected
+    assert t_get_u8(vm, T_STATE + 0x98u32) == 0xCCu8
+
+    // Post-call finish: b9A == 0 -> Unchanged; b9A != 0 -> Cleared.
+    t_put_u8(mut vm, T_STATE + 0x9Au32, 0u8)
+    let f1 = t_zero_alloc_14250_finish(mut vm, T_STATE)
+    assert f1 == P114250Finish.Unchanged
+    assert t_get_u8(vm, T_STATE + 0x98u32) == 0xCCu8
+    t_put_u8(mut vm, T_STATE + 0x9Au32, 1u8)
+    let f2 = t_zero_alloc_14250_finish(mut vm, T_STATE)
+    assert f2 == P114250Finish.Cleared
+    assert t_get_u8(vm, T_STATE + 0x98u32) == 0u8
+}
+
+test "00114250 alignment masking, negative index, OOB safety" {
+    let vm: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm)
+    t_setup_14250_scene(mut vm, T_STATE)
+
+    // Negative i16 index -1: (-1 + 1) = 0 -> copy at table base 0x4000.
+    t_put_u16(mut vm, T_STATE + 0x94u32, 0xFFFFu16)
+    t_put_be32(mut vm, 0x4000u32, 0x01020304u32)
+    t_put_be32(mut vm, 0x4004u32, 0x05060708u32)
+    t_put_be32(mut vm, 0x4008u32, 0x090A0B0Cu32)
+    t_put_be32(mut vm, 0x400Cu32, 0x0D0E0F10u32)
+    let r_neg = t_zero_alloc_14250(mut vm, T_TOC, T_STATE)
+    let expected_neg = P114250Result.CopyAndCall {
+        target_ea: 0x9A00u32,
+        copy0: P114V4 { w0: 0x01020304u32, w1: 0x05060708u32, w2: 0x090A0B0Cu32, w3: 0x0D0E0F10u32 },
+        copy1: P114V4 { w0: 0u32, w1: 0u32, w2: 0u32, w3: 0u32 },
+        copy2: P114V4 { w0: 0u32, w1: 0u32, w2: 0u32, w3: 0u32 },
+        copy3: P114V4 { w0: 0u32, w1: 0u32, w2: 0u32, w3: 0u32 },
+    }
+    assert r_neg == expected_neg
+
+    // Unaligned table base 0x4004 with idx=1 -> copy_ea=0x4084; each aligned
+    // load masks ~0xF -> 0x4080,0x4090,0x40A0,0x40B0.
+    t_put_u16(mut vm, T_STATE + 0x94u32, 1u16)
+    t_put_be32(mut vm, 0x3000u32 + 0xF8u32, 0x4004u32)
+    for i in 0u32..16u32 {
+        t_put_be32(mut vm, 0x4080u32 + i * 4u32, 0u32)
+    }
+    t_put_be32(mut vm, 0x4080u32, 0xA1A2A3A4u32)
+    t_put_be32(mut vm, 0x4090u32, 0xB1B2B3B4u32)
+    t_put_be32(mut vm, 0x40A0u32, 0xC1C2C3C4u32)
+    t_put_be32(mut vm, 0x40B0u32, 0xD1D2D3D4u32)
+    let r_unaligned = t_zero_alloc_14250(mut vm, T_TOC, T_STATE)
+    let expected_unaligned = P114250Result.CopyAndCall {
+        target_ea: 0x9A00u32,
+        copy0: P114V4 { w0: 0xA1A2A3A4u32, w1: 0u32, w2: 0u32, w3: 0u32 },
+        copy1: P114V4 { w0: 0xB1B2B3B4u32, w1: 0u32, w2: 0u32, w3: 0u32 },
+        copy2: P114V4 { w0: 0xC1C2C3C4u32, w1: 0u32, w2: 0u32, w3: 0u32 },
+        copy3: P114V4 { w0: 0xD1D2D3D4u32, w1: 0u32, w2: 0u32, w3: 0u32 },
+    }
+    assert r_unaligned == expected_unaligned
+
+    // OOB: state+0x9B out of range.
+    let vm_oob0: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm_oob0)
+    assert t_zero_alloc_14250(mut vm_oob0, T_TOC, 0xFFF0u32) == P114250Result.OutOfBounds
+
+    // OOB: copy vector range outside vm.
+    let vm_oob1: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm_oob1)
+    t_setup_14250_scene(mut vm_oob1, T_STATE)
+    t_put_be32(mut vm_oob1, 0x3000u32 + 0xF8u32, 0xFF80u32)
+    assert t_zero_alloc_14250(mut vm_oob1, T_TOC, T_STATE) == P114250Result.OutOfBounds
+
+    // OOB: finish state+0x9A out of range.
+    let vm_oob2: [u8; 65536] = [0u8; 65536]
+    assert t_zero_alloc_14250_finish(mut vm_oob2, 0xFFF0u32) == P114250Finish.OutOfBounds
+}
+
+// ============================================================================
+// 00114F60 tests
+// ============================================================================
+
+test "00114F60 visibility mask zero early-out" {
+    let vm: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm)
+    t_setup_f60_scene(mut vm, T_STATE, T_VIEW)
+    t_put_u8(mut vm, T_STATE + 0x98u32, 0u8)
+    // mask low 3 bits zero
+    t_put_be32(mut vm, T_VIEW + 0x284u32, 0xFFFFFFF8u32)
+    let r = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    )
+    assert r.ok
+    assert !r.visible
+    assert t_get_u8(vm, T_STATE + 0x98u32) == 0u8
+}
+
+test "00114F60 r28 nonzero skips band check and scans parts" {
+    let vm: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm)
+    t_setup_f60_scene(mut vm, T_STATE, T_VIEW)
+    // view byte != 0 => r28 = 1; corrupt LOD table pointer to prove skip.
+    t_put_u8(mut vm, T_VIEW + 0x2C0u32, 1u8)
+    t_put_be32(mut vm, T_WORLD - 0x7FFCu32, 0xFFFF0000u32)
+
+    // arg6 = 3 (other): eligible part makes model visible, no hook call.
+    let r = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    )
+    assert r.ok
+    assert r.visible
+
+    // Entry skip bit 0x40 + part flags mask zero -> invisible.
+    t_put_u8(mut vm, T_ENTRIES, 0x40u8)
+    let r_skip = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    )
+    assert r_skip.ok
+    assert !r_skip.visible
+
+    // Restore entry, zero part flags -> invisible.
+    t_put_u8(mut vm, T_ENTRIES, 0u8)
+    t_put_u16(mut vm, T_DATA + 6u32, 0u16)
+    let r_flags = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    )
+    assert r_flags.ok
+    assert !r_flags.visible
+
+    // Count <= 0 -> invisible.
+    t_put_u16(mut vm, T_DATA + 6u32, 7u16)
+    t_put_be32(mut vm, T_STATE + 0x24u32, 0u32)
+    let r_zero = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    )
+    assert r_zero.ok
+    assert !r_zero.visible
+    t_put_be32(mut vm, T_STATE + 0x24u32, 0xFFFFFFFFu32)
+    let r_neg = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    )
+    assert r_neg.ok
+    assert !r_neg.visible
+}
+
+test "00114F60 view byte zero uses inst[0x99] for r28" {
+    let vm: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm)
+    t_setup_f60_scene(mut vm, T_STATE, T_VIEW)
+    // view byte 0 and inst[0x99] = 2 => r28 nonzero, skips band.
+    t_put_u8(mut vm, T_VIEW + 0x2C0u32, 0u8)
+    t_put_u8(mut vm, T_STATE + 0x99u32, 2u8)
+    t_put_be32(mut vm, T_WORLD - 0x7FFCu32, 0xFFFF0000u32)
+    let r = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    )
+    assert r.ok
+    assert r.visible
+
+    // inst[0x99] = 0 => r28 zero, band check runs and hits bad table -> !ok.
+    t_put_u8(mut vm, T_STATE + 0x99u32, 0u8)
+    let r2 = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    )
+    assert !r2.ok
+    assert !r2.visible
+}
+
+test "00114F60 distance band near/far/equality/NaN branches" {
+    let vm: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm)
+    t_setup_f60_scene(mut vm, T_STATE, T_VIEW)
+    // r28 = 0 path: band check; threshold negative -> bvh hook; use bvh false
+    // to terminate after band without part scan; we check d2_scaled.
+    let hooks = P114F60Hooks {
+        lod_threshold: t_hook_threshold_neg,
+        bvh_query: t_hook_bvh_false,
+        ..P114F60Hooks.noop()
+    }
+
+    // d2 = 25 (fallback pos (3,4,0), camera 0, E scalar 1).
+    // near=1 => near_sq=1 <= 25; far=5 => far_idx=6 -> 6^2=36 >= 25 -> pass.
+    t_put_u8(mut vm, T_STATE + 0x2Eu32, 1u8)
+    t_put_u8(mut vm, T_STATE + 0x2Fu32, 5u8)
+    let r_pass = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        hooks,
+    )
+    assert r_pass.ok
+    assert !r_pass.visible // bvh false
+    assert r_pass.d2_scaled == 25.0f64
+    assert t_get_u8(vm, T_TRACE + 0x41u32) == 2u8
+
+    // Near fail: near class 6 -> 6^2=36 > 25 -> invisible before bvh.
+    t_put_u8(mut vm, T_STATE + 0x2Eu32, 6u8)
+    t_put_u8(mut vm, T_TRACE + 0x41u32, 0u8)
+    let r_near_fail = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        hooks,
+    )
+    assert r_near_fail.ok
+    assert !r_near_fail.visible
+    assert t_get_u8(vm, T_TRACE + 0x41u32) == 0u8 // bvh not called
+
+    // Far fail: near=1, far class 3 -> far_idx=4 -> 4^2=16 < 25 -> invisible.
+    t_put_u8(mut vm, T_STATE + 0x2Eu32, 1u8)
+    t_put_u8(mut vm, T_STATE + 0x2Fu32, 3u8)
+    let r_far_fail = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        hooks,
+    )
+    assert r_far_fail.ok
+    assert !r_far_fail.visible
+
+    // Equality: near class 5 -> 5^2=25 == 25; far class 4 -> far_idx=5 ->
+    // 5^2=25 == 25. Both comparisons pass (strict > / < fail).
+    t_put_u8(mut vm, T_STATE + 0x2Eu32, 5u8)
+    t_put_u8(mut vm, T_STATE + 0x2Fu32, 4u8)
+    t_put_u8(mut vm, T_TRACE + 0x41u32, 0u8)
+    let r_eq = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        hooks,
+    )
+    assert r_eq.ok
+    assert !r_eq.visible
+    assert t_get_u8(vm, T_TRACE + 0x41u32) == 2u8 // bvh called
+
+    // NaN band values: comparison CR has unordered bit only, so both strict
+    // tests are false and the band passes to the bvh hook.
+    t_put_f32(mut vm, 0x9800u32 + 4u32, std.f32.NAN)
+    t_put_u8(mut vm, T_STATE + 0x2Eu32, 1u8)
+    t_put_u8(mut vm, T_STATE + 0x2Fu32, 5u8)
+    t_put_u8(mut vm, T_TRACE + 0x41u32, 0u8)
+    let r_nan = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        hooks,
+    )
+    assert r_nan.ok
+    assert !r_nan.visible
+    assert t_get_u8(vm, T_TRACE + 0x41u32) == 2u8
+}
+
+test "00114F60 00355188 fallback and normal transform paths" {
+    let vm: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm)
+    t_setup_f60_scene(mut vm, T_STATE, T_VIEW)
+    // Threshold negative + bvh false so band passes then stops; d2 observable.
+    let hooks = P114F60Hooks {
+        lod_threshold: t_hook_threshold_neg,
+        bvh_query: t_hook_bvh_false,
+        ..P114F60Hooks.noop()
+    }
+    t_put_u8(mut vm, T_STATE + 0x2Eu32, 0u8)
+    t_put_u8(mut vm, T_STATE + 0x2Fu32, 5u8)
+
+    // Fallback: pos = (3,4,0) + (0,0,0) = (3,4,0), d2=25.
+    let r_fb = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        hooks,
+    )
+    assert r_fb.ok
+    assert r_fb.d2_scaled == 25.0f64
+
+    // Fallback with nonzero masked lane3 and p14 vector contribution:
+    // p14[0x80] = (1,2,3,99) masked to (1,2,3,0); x[0x90]=(2,2,0,7)
+    // => pos=(3,4,3,7), E scalar=1 => d2=9+16+9=34.
+    t_put_vec4(mut vm, T_P14 + 0x80u32, 1.0f32, 2.0f32, 3.0f32, 99.0f32)
+    t_put_vec4(mut vm, T_X + 0x90u32, 2.0f32, 2.0f32, 0.0f32, 7.0f32)
+    let r_fb2 = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        hooks,
+    )
+    assert r_fb2.ok
+    assert r_fb2.d2_scaled == 34.0f64
+
+    // Normal branch: enable x[0x64] != 0 and x[0x1C] != 0, identity matrix,
+    // x[0x90]=(3,4,0,0), p14[0x80]=(0,0,0,0) => pos=(3,4,0,0), d2=25.
+    t_put_u8(mut vm, T_X + 0x64u32, 1u8)
+    t_put_vec4(mut vm, T_X + 0x90u32, 3.0f32, 4.0f32, 0.0f32, 0.0f32)
+    t_put_vec4(mut vm, T_P14 + 0x80u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let r_norm = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        hooks,
+    )
+    assert r_norm.ok
+    assert r_norm.d2_scaled == 25.0f64
+
+    // Normal branch with translation row (10,20,30,1) and p14 contribution.
+    t_put_vec4(mut vm, T_MATBASE + 0x70u32, 10.0f32, 20.0f32, 30.0f32, 1.0f32)
+    t_put_vec4(mut vm, T_X + 0x90u32, 1.0f32, 1.0f32, 0.0f32, 0.0f32)
+    t_put_vec4(mut vm, T_P14 + 0x80u32, 1.0f32, 1.0f32, 1.0f32, 0.0f32)
+    // input = (2,2,1) + translation (10,20,30) = (12,22,31) -> d2 = 144+484+961=1589
+    let r_norm2 = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        hooks,
+    )
+    assert r_norm2.ok
+    assert r_norm2.d2_scaled == 1589.0f64
+}
+
+test "00114F60 E scalar z scaling and dscale hook parameter" {
+    let vm: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm)
+    t_setup_f60_scene(mut vm, T_STATE, T_VIEW)
+    let hooks = P114F60Hooks {
+        lod_threshold: t_hook_threshold_neg,
+        bvh_query: t_hook_bvh_false,
+        ..P114F60Hooks.noop()
+    }
+    t_put_u8(mut vm, T_STATE + 0x2Eu32, 0u8)
+    t_put_u8(mut vm, T_STATE + 0x2Fu32, 7u8)
+    // pos=(3,4,2), E scalar=0.5 => rel=(3,4,1) => d2=26.
+    t_put_vec4(mut vm, T_X + 0x90u32, 3.0f32, 4.0f32, 2.0f32, 0.0f32)
+    t_put_f32(mut vm, 0x9100u32, 0.5f32)
+    let r1 = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        hooks,
+    )
+    assert r1.ok
+    assert r1.d2_scaled == 26.0f64
+
+    // dscale = 0.5 => d2_scaled = 13.
+    let r2 = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        0.5f64,
+        hooks,
+    )
+    assert r2.ok
+    assert r2.d2_scaled == 13.0f64
+}
+
+test "00114F60 lazy bbox update when inst[0x98] == 0" {
+    let vm: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm)
+    t_setup_f60_scene(mut vm, T_STATE, T_VIEW)
+    // Skip band via view byte != 0 (r28=1). Lazy bbox count=0 (initial bounds),
+    // part scan count from inst+0x0C when byte96 != 0.
+    t_put_u8(mut vm, T_VIEW + 0x2C0u32, 1u8)
+    t_put_u8(mut vm, T_STATE + 0x98u32, 0u8)
+    t_put_be32(mut vm, T_STATE + 0x24u32, 0u32)
+    t_put_u8(mut vm, T_STATE + 0x96u32, 1u8)
+    t_put_be32(mut vm, T_STATE + 0x0Cu32, 1u32)
+
+    let r = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    )
+    assert r.ok
+    assert r.visible
+    assert t_get_u8(vm, T_STATE + 0x98u32) == 1u8
+    assert t_vec4_eq(vm, T_STATE + 0x50u32, 100.0f32, 100.0f32, 100.0f32, 100.0f32)
+    assert t_vec4_eq(vm, T_STATE + 0x60u32, -100.0f32, -100.0f32, -100.0f32, -100.0f32)
+}
+
+test "00114F60 band pass model hooks threshold and frustum/BVH branches" {
+    let vm: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm)
+    t_setup_f60_scene(mut vm, T_STATE, T_VIEW)
+    t_put_u8(mut vm, T_STATE + 0x2Eu32, 0u8)
+    t_put_u8(mut vm, T_STATE + 0x2Fu32, 5u8)
+    // Part count 0 so reaching part scan ends invisible but traces prove path.
+    t_put_be32(mut vm, T_STATE + 0x24u32, 0u32)
+
+    // Threshold > 0 -> frustum hook true -> reaches part scan (count 0).
+    let hooks_frustum = P114F60Hooks {
+        model_prep: t_hook_model_prep,
+        lod_threshold: t_hook_threshold_pos,
+        frustum_test: t_hook_frustum_true,
+        bvh_query: t_hook_bvh_true,
+        ..P114F60Hooks.noop()
+    }
+    let r1 = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        hooks_frustum,
+    )
+    assert r1.ok
+    assert !r1.visible
+    assert t_get_be32(vm, T_TRACE + 0x24u32) == T_MODEL + 0x68u32
+    assert t_get_be32(vm, T_TRACE + 0x28u32) == 5u32
+    assert t_get_u8(vm, T_TRACE + 0x3Eu32) == 1u8
+    assert t_get_be32(vm, T_TRACE + 0x2Cu32) == T_X + 0xB0u32
+    assert t_get_be32(vm, T_TRACE + 0x30u32) == T_VIEW + 0x800u32
+    assert t_get_u8(vm, T_TRACE + 0x40u32) == 1u8
+    assert t_get_u8(vm, T_TRACE + 0x41u32) == 0u8
+
+    // Threshold > 0 -> frustum hook false -> returns invisible, bvh untouched.
+    let hooks_frustum_false = P114F60Hooks {
+        model_prep: t_hook_model_prep,
+        lod_threshold: t_hook_threshold_pos,
+        frustum_test: t_hook_frustum_false,
+        bvh_query: t_hook_bvh_true,
+        ..P114F60Hooks.noop()
+    }
+    t_put_u8(mut vm, T_TRACE + 0x41u32, 0u8)
+    let r2 = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        hooks_frustum_false,
+    )
+    assert r2.ok
+    assert !r2.visible
+    assert t_get_u8(vm, T_TRACE + 0x40u32) == 2u8
+    assert t_get_u8(vm, T_TRACE + 0x41u32) == 0u8
+
+    // Threshold zero -> BVH hook true -> reaches part scan.
+    let hooks_bvh = P114F60Hooks {
+        model_prep: t_hook_model_prep,
+        lod_threshold: t_hook_threshold_zero,
+        frustum_test: t_hook_frustum_true,
+        bvh_query: t_hook_bvh_true,
+        ..P114F60Hooks.noop()
+    }
+    t_put_u8(mut vm, T_TRACE + 0x40u32, 0u8)
+    t_put_u8(mut vm, T_TRACE + 0x41u32, 0u8)
+    let r3 = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        hooks_bvh,
+    )
+    assert r3.ok
+    assert !r3.visible
+    assert t_get_u8(vm, T_TRACE + 0x3Eu32) == 3u8
+    assert t_get_u8(vm, T_TRACE + 0x40u32) == 0u8
+    assert t_get_u8(vm, T_TRACE + 0x41u32) == 1u8
+    assert t_get_be32(vm, T_TRACE + 0x34u32) == T_VIEW + 0x800u32
+    assert t_get_be32(vm, T_TRACE + 0x38u32) == T_STATE + 0x50u32
+
+    // Threshold NaN -> not > 0 -> BVH branch.
+    let hooks_nan = P114F60Hooks {
+        model_prep: t_hook_model_prep,
+        lod_threshold: t_hook_threshold_nan,
+        frustum_test: t_hook_frustum_true,
+        bvh_query: t_hook_bvh_false,
+        ..P114F60Hooks.noop()
+    }
+    t_put_u8(mut vm, T_TRACE + 0x40u32, 0u8)
+    t_put_u8(mut vm, T_TRACE + 0x41u32, 0u8)
+    let r4 = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        hooks_nan,
+    )
+    assert r4.ok
+    assert !r4.visible
+    assert t_get_u8(vm, T_TRACE + 0x3Eu32) == 4u8
+    assert t_get_u8(vm, T_TRACE + 0x40u32) == 0u8
+    assert t_get_u8(vm, T_TRACE + 0x41u32) == 2u8
+}
+
+test "00114F60 part scan arg6 modes and r28-zero LOD hook path" {
+    let vm: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm)
+    t_setup_f60_scene(mut vm, T_STATE, T_VIEW)
+    // r28 nonzero (view byte 1) path with one eligible part.
+    t_put_u8(mut vm, T_VIEW + 0x2C0u32, 1u8)
+
+    // arg6 = 0,1,2 invoke part_visit with matching mode; arg6=3 does not.
+    for mode in 0u32..4u32 {
+        t_put_be32(mut vm, T_TRACE + 0x20u32, 0u32)
+        let hooks = P114F60Hooks {
+            part_visit: t_hook_part_visit,
+            ..P114F60Hooks.noop()
+        }
+        let r = t_zero_alloc_f60(
+            mut vm,
+            T_TOC,
+            T_STATE,
+            T_VIEW,
+            0x2800u32,
+            mode,
+            1.0f64,
+            hooks,
+        )
+        assert r.ok
+        assert r.visible
+        let calls = t_get_be32(vm, T_TRACE + 0x20u32)
+        if mode == 3u32 {
+            assert calls == 0u32
+        } else {
+            assert calls == 1u32
+            assert t_get_be32(vm, T_TRACE + 0x10u32) == mode
+            assert t_get_be32(vm, T_TRACE + 0x14u32) == T_PART
+            assert t_get_be32(vm, T_TRACE + 0x18u32) == T_VIEW
+            assert t_get_be32(vm, T_TRACE + 0x1Cu32) == 0x2800u32
+        }
+    }
+
+    // r28 zero path: band passes, threshold negative -> BVH true, then part
+    // scan calls part_lod_test. False -> invisible; true -> visible + visit.
+    t_put_u8(mut vm, T_VIEW + 0x2C0u32, 0u8)
+    t_put_u8(mut vm, T_STATE + 0x99u32, 0u8)
+    t_put_u8(mut vm, T_STATE + 0x2Eu32, 0u8)
+    t_put_u8(mut vm, T_STATE + 0x2Fu32, 5u8)
+    let hooks_false = P114F60Hooks {
+        part_lod_test: t_hook_part_lod_false,
+        part_visit: t_hook_part_visit,
+        lod_threshold: t_hook_threshold_neg,
+        bvh_query: t_hook_bvh_true,
+        ..P114F60Hooks.noop()
+    }
+    t_put_be32(mut vm, T_TRACE + 0x20u32, 0u32)
+    let r_false = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        1u32,
+        1.0f64,
+        hooks_false,
+    )
+    assert r_false.ok
+    assert !r_false.visible
+    assert t_get_be32(vm, T_TRACE) == T_PART
+    assert t_get_be32(vm, T_TRACE + 4u32) == T_VIEW
+    assert std.bytes.load_u64_be(vm, (T_TRACE + 8u32).to_u64()) ==
+        std.f64.to_bits(25.0f64)
+    assert t_get_be32(vm, T_TRACE + 0x20u32) == 0u32
+
+    let hooks_true = P114F60Hooks {
+        part_lod_test: t_hook_part_lod_true,
+        part_visit: t_hook_part_visit,
+        lod_threshold: t_hook_threshold_neg,
+        bvh_query: t_hook_bvh_true,
+        ..P114F60Hooks.noop()
+    }
+    t_put_be32(mut vm, T_TRACE + 0x20u32, 0u32)
+    let r_true = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        2u32,
+        1.0f64,
+        hooks_true,
+    )
+    assert r_true.ok
+    assert r_true.visible
+    assert t_get_be32(vm, T_TRACE + 0x20u32) == 1u32
+    assert t_get_be32(vm, T_TRACE + 0x10u32) == 2u32
+}
+
+test "00114F60 OOB safety across pointer chain and part scan" {
+    // Bad inst flag range.
+    let vm0: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm0)
+    t_setup_f60_scene(mut vm0, T_STATE, T_VIEW)
+    assert !t_zero_alloc_f60(
+        mut vm0,
+        T_TOC,
+        0xFFF8u32,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    ).ok
+
+    // Bad view mask range.
+    let vm1: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm1)
+    t_setup_f60_scene(mut vm1, T_STATE, T_VIEW)
+    assert !t_zero_alloc_f60(
+        mut vm1,
+        T_TOC,
+        T_STATE,
+        0xFFF8u32,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    ).ok
+
+    // Bad camera pointer.
+    let vm2: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm2)
+    t_setup_f60_scene(mut vm2, T_STATE, T_VIEW)
+    t_put_be32(mut vm2, T_VIEW + 0x2E0u32, 0xFFFF0000u32)
+    assert !t_zero_alloc_f60(
+        mut vm2,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    ).ok
+
+    // Bad 00355188 x pointer / p14.
+    let vm3: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm3)
+    t_setup_f60_scene(mut vm3, T_STATE, T_VIEW)
+    t_put_be32(mut vm3, T_X + 0x14u32, 0xFFFF0000u32)
+    assert !t_zero_alloc_f60(
+        mut vm3,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    ).ok
+
+    // Bad world pointer.
+    let vm4: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm4)
+    t_setup_f60_scene(mut vm4, T_STATE, T_VIEW)
+    t_put_be32(mut vm4, T_TOC - 0x7E0Cu32, 0xFFFF0000u32)
+    assert !t_zero_alloc_f60(
+        mut vm4,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    ).ok
+
+    // Bad E scalar pointer.
+    let vm5: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm5)
+    t_setup_f60_scene(mut vm5, T_STATE, T_VIEW)
+    t_put_be32(mut vm5, T_WORLD - 0x7FA0u32, 0xFFFF0000u32)
+    assert !t_zero_alloc_f60(
+        mut vm5,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    ).ok
+
+    // Bad LOD table pointer in band path.
+    let vm6: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm6)
+    t_setup_f60_scene(mut vm6, T_STATE, T_VIEW)
+    t_put_be32(mut vm6, T_WORLD - 0x7FFCu32, 0xFFFF0000u32)
+    assert !t_zero_alloc_f60(
+        mut vm6,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    ).ok
+
+    // Bad model pointer in loc_001152AC path.
+    let vm7: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm7)
+    t_setup_f60_scene(mut vm7, T_STATE, T_VIEW)
+    t_put_u8(mut vm7, T_STATE + 0x2Eu32, 0u8)
+    t_put_u8(mut vm7, T_STATE + 0x2Fu32, 5u8)
+    t_put_be32(mut vm7, T_STATE, 0xFFFF0000u32)
+    let hooks = P114F60Hooks {
+        lod_threshold: t_hook_threshold_neg,
+        bvh_query: t_hook_bvh_false,
+        ..P114F60Hooks.noop()
+    }
+    assert !t_zero_alloc_f60(
+        mut vm7,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        hooks,
+    ).ok
+
+    // Bad part scan entry pointer.
+    let vm8: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm8)
+    t_setup_f60_scene(mut vm8, T_STATE, T_VIEW)
+    t_put_u8(mut vm8, T_VIEW + 0x2C0u32, 1u8)
+    t_put_be32(mut vm8, T_STATE + 0x20u32, 0xFFFF0000u32)
+    assert !t_zero_alloc_f60(
+        mut vm8,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    ).ok
+
+    // Bad part data pointer in part scan.
+    let vm9: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm9)
+    t_setup_f60_scene(mut vm9, T_STATE, T_VIEW)
+    t_put_u8(mut vm9, T_VIEW + 0x2C0u32, 1u8)
+    t_put_be32(mut vm9, T_PART + 0x0Cu32, 0xFFFF0000u32)
+    assert !t_zero_alloc_f60(
+        mut vm9,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    ).ok
+
+    // Bad lazy bbox output range when inst[0x98]==0.
+    let vm10: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm10)
+    t_setup_f60_scene(mut vm10, T_STATE, T_VIEW)
+    t_put_u8(mut vm10, T_VIEW + 0x2C0u32, 1u8)
+    t_put_u8(mut vm10, T_STATE + 0x98u32, 0u8)
+    t_put_be32(mut vm10, T_STATE + 0x20u32, 0xFFFF0000u32)
+    assert !t_zero_alloc_f60(
+        mut vm10,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    ).ok
+}
+
+test "00114BC0 and 00114F60 default hook constructors are usable" {
+    let vm: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm)
+    t_setup_f60_scene(mut vm, T_STATE, T_VIEW)
+    let hooks = P114F60Hooks.noop()
+    t_put_u8(mut vm, T_VIEW + 0x2C0u32, 1u8)
+    let r = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0u32,
+        3u32,
+        1.0f64,
+        hooks,
+    )
+    assert r.ok
+    assert r.visible
+}
+
+test "00114BC0 bbox OOB global and matrix pointer variants" {
+    // Bad world pointer.
+    let v0: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v0)
+    t_setup_bbox_scene(mut v0, T_STATE)
+    t_put_be32(mut v0, T_TOC - 0x7E0Cu32, 0xFFFF0000u32)
+    t_put_u8(mut v0, T_STATE + 0x98u32, 0x11u8)
+    assert !t_zero_alloc_bbox(mut v0, T_TOC, T_STATE)
+    assert t_get_u8(v0, T_STATE + 0x98u32) == 0x11u8
+
+    // Bad scalar pointer (f0).
+    let v1: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v1)
+    t_setup_bbox_scene(mut v1, T_STATE)
+    t_put_be32(mut v1, T_WORLD - 0x7FE0u32, 0xFFFF0000u32)
+    assert !t_zero_alloc_bbox(mut v1, T_TOC, T_STATE)
+
+    // Bad perm selector pointer.
+    let v2: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v2)
+    t_setup_bbox_scene(mut v2, T_STATE)
+    t_put_be32(mut v2, T_WORLD - 0x7FA8u32, 0xFFFF0000u32)
+    assert !t_zero_alloc_bbox(mut v2, T_TOC, T_STATE)
+
+    // Bad w-lane pointer.
+    let v3: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v3)
+    t_setup_bbox_scene(mut v3, T_STATE)
+    t_put_be32(mut v3, T_WORLD - 0x7FA4u32, 0xFFFF0000u32)
+    assert !t_zero_alloc_bbox(mut v3, T_TOC, T_STATE)
+
+    // Bad 00385700 TOC pointer and half pointer.
+    let v4: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v4)
+    t_setup_bbox_scene(mut v4, T_STATE)
+    t_put_be32(mut v4, T_TOC - 0x7A00u32, 0xFFFF0000u32)
+    assert !t_zero_alloc_bbox(mut v4, T_TOC, T_STATE)
+
+    let v5: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v5)
+    t_setup_bbox_scene(mut v5, T_STATE)
+    t_put_be32(mut v5, T_WORLD - 0x7DBCu32, 0xFFFF0000u32)
+    assert !t_zero_alloc_bbox(mut v5, T_TOC, T_STATE)
+
+    // Bad xform pointer / B vector range.
+    let v6: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v6)
+    t_setup_bbox_scene(mut v6, T_STATE)
+    t_put_be32(mut v6, T_XFORM + 0xCu32, 0xFFFF0000u32)
+    assert !t_zero_alloc_bbox(mut v6, T_TOC, T_STATE)
+
+    let v7: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v7)
+    t_setup_bbox_scene(mut v7, T_STATE)
+    t_put_be32(mut v7, T_XFORM + 8u32, 0xFFFF0000u32)
+    assert !t_zero_alloc_bbox(mut v7, T_TOC, T_STATE)
+
+    let v8: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v8)
+    t_setup_bbox_scene(mut v8, T_STATE)
+    t_put_be32(mut v8, T_B + 0x30u32, 0u32) // corrupt matrix row value only
+    t_put_be32(mut v8, T_XFORM + 0xCu32, 0xFFF8u32)
+    assert !t_zero_alloc_bbox(mut v8, T_TOC, T_STATE)
+}
+
+test "00114F60 00355188 pointer-zero fallback and normal OOB" {
+    // b64 != 0 but ptr1c == 0 -> fallback path, d2 = 25.
+    let vm: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut vm)
+    t_setup_f60_scene(mut vm, T_STATE, T_VIEW)
+    t_put_u8(mut vm, T_X + 0x64u32, 1u8)
+    t_put_be32(mut vm, T_X + 0x1Cu32, 0u32)
+    t_put_u8(mut vm, T_STATE + 0x2Eu32, 0u8)
+    t_put_u8(mut vm, T_STATE + 0x2Fu32, 5u8)
+    let hooks = P114F60Hooks {
+        lod_threshold: t_hook_threshold_neg,
+        bvh_query: t_hook_bvh_false,
+        ..P114F60Hooks.noop()
+    }
+    let r = t_zero_alloc_f60(
+        mut vm,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        hooks,
+    )
+    assert r.ok
+    assert r.d2_scaled == 25.0f64
+
+    // Normal path OOB: bad ptr1c+0xF8 table pointer.
+    let v1: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v1)
+    t_setup_f60_scene(mut v1, T_STATE, T_VIEW)
+    t_put_u8(mut v1, T_X + 0x64u32, 1u8)
+    t_put_be32(mut v1, T_PTR1C + 0xF8u32, 0xFFFF0000u32)
+    assert !t_zero_alloc_f60(
+        mut v1,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    ).ok
+
+    // Normal path OOB: bad matrix vector range.
+    let v2: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v2)
+    t_setup_f60_scene(mut v2, T_STATE, T_VIEW)
+    t_put_u8(mut v2, T_X + 0x64u32, 1u8)
+    t_put_be32(mut v2, T_PTR1C + 0xF8u32, 0xFFE0u32)
+    assert !t_zero_alloc_f60(
+        mut v2,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    ).ok
+
+    // Normal path OOB: bad 00355188 TOC selector pointer.
+    let v3: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v3)
+    t_setup_f60_scene(mut v3, T_STATE, T_VIEW)
+    t_put_u8(mut v3, T_X + 0x64u32, 1u8)
+    t_put_be32(mut v3, T_TOC - 0x7AF0u32, 0xFFFF0000u32)
+    assert !t_zero_alloc_f60(
+        mut v3,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    ).ok
+}
+
+test "00114F60 OOB safety view byte, selector, G, model index and part flags" {
+    // view+0x2C0 out of bounds while view+0x284 valid.
+    let v0: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v0)
+    let view_oob = 0xFD40u32 // +0x284=0xFFC4 valid, +0x2C0=0x10000 OOB
+    t_put_u8(mut v0, T_STATE + 0x92u32, 0xFFu8)
+    t_put_u8(mut v0, T_STATE + 0x93u32, 0xFFu8)
+    t_put_be32(mut v0, view_oob + 0x284u32, 0xFFFFFFFFu32)
+    assert !t_zero_alloc_f60(
+        mut v0,
+        T_TOC,
+        T_STATE,
+        view_oob,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    ).ok
+
+    // Bad camera pointer -> camera+0x9B0 range OOB.
+    let v1: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v1)
+    t_setup_f60_scene(mut v1, T_STATE, T_VIEW)
+    t_put_be32(mut v1, T_VIEW + 0x2E0u32, 0xFFFF0000u32)
+    assert !t_zero_alloc_f60(
+        mut v1,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    ).ok
+
+    // Bad F selector pointer vector range.
+    let v2: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v2)
+    t_setup_f60_scene(mut v2, T_STATE, T_VIEW)
+    t_put_be32(mut v2, T_WORLD - 0x7F9Cu32, 0xFFFF0000u32)
+    assert !t_zero_alloc_f60(
+        mut v2,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    ).ok
+
+    // Bad model index address in loc_001152AC path.
+    let v3: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v3)
+    t_setup_f60_scene(mut v3, T_STATE, T_VIEW)
+    t_put_u8(mut v3, T_STATE + 0x2Eu32, 0u8)
+    t_put_u8(mut v3, T_STATE + 0x2Fu32, 5u8)
+    t_put_be32(mut v3, T_STATE, 0xFF91u32) // +0x6E = 0xFFFF -> 2 bytes OOB
+    let hooks = P114F60Hooks {
+        lod_threshold: t_hook_threshold_neg,
+        bvh_query: t_hook_bvh_false,
+        ..P114F60Hooks.noop()
+    }
+    assert !t_zero_alloc_f60(
+        mut v3,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        hooks,
+    ).ok
+
+    // Bad G vector pointer in loc_001152AC path.
+    let v4: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v4)
+    t_setup_f60_scene(mut v4, T_STATE, T_VIEW)
+    t_put_u8(mut v4, T_STATE + 0x2Eu32, 0u8)
+    t_put_u8(mut v4, T_STATE + 0x2Fu32, 5u8)
+    t_put_be32(mut v4, T_WORLD - 0x7F98u32, 0xFFFF0000u32)
+    assert !t_zero_alloc_f60(
+        mut v4,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        hooks,
+    ).ok
+
+    // Bad part flags address in part scan.
+    let v5: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v5)
+    t_setup_f60_scene(mut v5, T_STATE, T_VIEW)
+    t_put_u8(mut v5, T_VIEW + 0x2C0u32, 1u8)
+    t_put_be32(mut v5, T_PART + 0x0Cu32, 0xFFFCu32)
+    assert !t_zero_alloc_f60(
+        mut v5,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    ).ok
+
+    // Bad entry+0x10 pointer address in part scan.
+    let v6: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v6)
+    t_setup_f60_scene(mut v6, T_STATE, T_VIEW)
+    t_put_u8(mut v6, T_VIEW + 0x2C0u32, 1u8)
+    t_put_be32(mut v6, T_STATE + 0x20u32, 0xFFF0u32)
+    assert !t_zero_alloc_f60(
+        mut v6,
+        T_TOC,
+        T_STATE,
+        T_VIEW,
+        0x2800u32,
+        3u32,
+        1.0f64,
+        P114F60Hooks.noop(),
+    ).ok
+}
+
+test "00114250 OOB safety for mode bytes, table and clear writes" {
+    // world pointer OOB.
+    let v2: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v2)
+    t_setup_14250_scene(mut v2, T_STATE)
+    t_put_be32(mut v2, T_TOC - 0x7E0Cu32, 0xFFFF0000u32)
+    assert t_zero_alloc_14250(mut v2, T_TOC, T_STATE) == P114250Result.OutOfBounds
+
+    // 002527A8 target pointer is passed through untouched (not dereferenced).
+    let v3: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v3)
+    t_setup_14250_scene(mut v3, T_STATE)
+    t_put_be32(mut v3, T_WORLD - 0x7FB8u32, 0xFFFF0000u32)
+    let r3 = t_zero_alloc_14250(mut v3, T_TOC, T_STATE)
+    let expected3 = P114250Result.CopyAndCall {
+        target_ea: 0xFFFF0000u32,
+        copy0: P114V4 { w0: 0x11111111u32, w1: 0x22222222u32, w2: 0x33333333u32, w3: 0x44444444u32 },
+        copy1: P114V4 { w0: 0x55555555u32, w1: 0x66666666u32, w2: 0x77777777u32, w3: 0x88888888u32 },
+        copy2: P114V4 { w0: 0x99999999u32, w1: 0xAAAAAAAAu32, w2: 0xBBBBBBBBu32, w3: 0xCCCCCCCCu32 },
+        copy3: P114V4 { w0: 0xDDDDDDDDu32, w1: 0xEEEEEEEEu32, w2: 0x12121212u32, w3: 0x34343434u32 },
+    }
+    assert r3 == expected3
+
+    // state+4 pointer OOB.
+    let v4: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v4)
+    t_setup_14250_scene(mut v4, T_STATE)
+    t_put_be32(mut v4, T_STATE + 4u32, 0xFFFF0000u32)
+    assert t_zero_alloc_14250(mut v4, T_TOC, T_STATE) == P114250Result.OutOfBounds
+
+    // table pointer target+0xF8 OOB.
+    let v5: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v5)
+    t_setup_14250_scene(mut v5, T_STATE)
+    t_put_be32(mut v5, T_STATE + 4u32, 0xFFF0u32)
+    assert t_zero_alloc_14250(mut v5, T_TOC, T_STATE) == P114250Result.OutOfBounds
+
+    // finish: state+0x9A OOB.
+    let v6: [u8; 65536] = [0u8; 65536]
+    t_init_globals(mut v6)
+    let fst = 0xFF6Cu32 // 0xFF6C + 0x9A = 0x10006 OOB
+    assert t_zero_alloc_14250_finish(mut v6, fst) == P114250Finish.OutOfBounds
+}

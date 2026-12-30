@@ -1,0 +1,306 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit tests for spu_edf40_loop.blood (native_edf40_stream_loop)
+// ============================================================================
+
+priv fn edf40_t_wr_u32(mut b: [u8], off: u64, v: u32) {
+    ps3_core.write_be_u32(mut b, off, v)
+}
+
+priv fn edf40_t_expect_copy(ls: [u8], ls_off: u64, vm: [u8], vm_off: u64, n: u64) {
+    let i: u64 = 0u64
+    while i < n {
+        assert ls[ls_off + i] == vm[vm_off + i]
+        i += 1u64
+    }
+}
+
+priv fn edf40_t_zero_regs(mut regs: [u32]) {
+    let i: u64 = 0u64
+    while i < regs.len() {
+        regs[i] = 0u32
+        i += 1u64
+    }
+}
+
+// Baseline state for a single 0xFCA0 pass (N=2, current r96=0).
+// Produces a valid DMA #1 into LS 0xD540 and skips DMA #2/#3.
+priv fn edf40_t_setup_single(mut ls: [u8], mut regs: [u32]) {
+    edf40_t_zero_regs(mut regs)
+    regs[EDF40_REG_R1] = 0x1000u32
+    regs[EDF40_REG_R84] = 0x2000u32
+    regs[EDF40_REG_R87] = 0x8000u32
+    regs[EDF40_REG_R90] = 0x4000u32
+    regs[EDF40_REG_R91] = 0x2FF4u32 // +12 at FC50 -> stream at 0x3000
+    regs[EDF40_REG_R88] = 2u32
+    regs[EDF40_REG_R89] = 0u32
+    regs[EDF40_REG_R92] = 0u32
+    regs[EDF40_REG_R94] = 0u32
+    regs[EDF40_REG_R95] = 2u32
+    regs[EDF40_REG_R96] = 0u32
+    regs[EDF40_REG_R104] = 0u32
+    regs[EDF40_REG_R106] = 1u32
+
+    // Stream record at 0x3000: w0 == desc w0 (0), w1 = DMA EA, w2 == desc w2 (0).
+    edf40_t_wr_u32(mut ls, 0x3000u64, 0u32)
+    edf40_t_wr_u32(mut ls, 0x3004u64, 0x10100u32)
+    edf40_t_wr_u32(mut ls, 0x3008u64, 0u32)
+    // Initial descriptor pointer target at 0x4000.
+    edf40_t_wr_u32(mut ls, 0x4000u64, 0u32)
+    edf40_t_wr_u32(mut ls, 0x4008u64, 0u32)
+    // FBF0 flag byte nonzero; expected tag deliberately mismatched.
+    ls[0x2308] = 1u8
+    edf40_t_wr_u32(mut ls, 0x2584u64, 1u32)
+    // Tag slots: r88=1 -> slot0 0x11B4; r85=2<<2=8 -> slot1 0x11B8.
+    edf40_t_wr_u32(mut ls, 0x11B4u64, 3u32)
+    edf40_t_wr_u32(mut ls, 0x11B8u64, 9u32)
+}
+
+// ----------------------------------------------------------------------------
+// Test 1: zero-iteration immediate 0x101DC exit (both r104/r106 outcomes)
+// ----------------------------------------------------------------------------
+
+test "edf40 stream loop 0-iteration immediate 101DC exit" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 16] = [0u8; 16]
+    let regs: [u32; 32] = [0u32; 32]
+
+    regs[EDF40_REG_R1] = 0x1000u32
+    regs[EDF40_REG_R88] = 0xAAu32
+    regs[EDF40_REG_R90] = 0xBBu32
+    regs[EDF40_REG_R92] = 0xCCu32
+    regs[EDF40_REG_R94] = 0xDDu32
+    regs[EDF40_REG_R91] = 0x3000u32
+    regs[EDF40_REG_R95] = 0u32
+    regs[EDF40_REG_R96] = 0u32
+    regs[EDF40_REG_R104] = 0u32
+    regs[EDF40_REG_R106] = 1u32
+
+    // r104++ makes r104 == r106 -> 0x101E8.
+    assert native_edf40_stream_loop(mut ls, vm, mut regs) == EXIT_101E8
+    assert regs[EDF40_REG_R3] == 0u32
+    assert regs[EDF40_REG_R83] == 0xBBu32
+    assert regs[EDF40_REG_R90] == 0xAAu32
+    assert regs[EDF40_REG_R89] == 0xDDu32
+    assert regs[EDF40_REG_R93] == 0xCCu32
+    assert regs[EDF40_REG_R91] == 0x300Cu32
+    assert regs[EDF40_REG_R104] == 1u32
+    assert regs[EDF40_REG_R96] == 1u32
+    assert regs[EDF40_REG_R88] == 1u32
+    // No DMA side effects on the immediate-exit path.
+    assert ls[0x8000] == 0u8
+
+    // Non-equal r104/r106 -> 0xF968, with a non-zero starting r96.
+    regs[EDF40_REG_R95] = 5u32
+    regs[EDF40_REG_R96] = 5u32
+    regs[EDF40_REG_R104] = 0u32
+    regs[EDF40_REG_R106] = 2u32
+    assert native_edf40_stream_loop(mut ls, vm, mut regs) == EXIT_F968
+    assert regs[EDF40_REG_R3] == 5u32
+    assert regs[EDF40_REG_R104] == 1u32
+    assert regs[EDF40_REG_R96] == 1u32
+    assert regs[EDF40_REG_R88] == 0u32
+    assert regs[EDF40_REG_R91] == 0x3018u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 2: multi-record loop exercising FCA0 DMA #1/#2/#3, tag masks,
+//         the FC70->FBA8 skip path, and final 0x101DC exit.
+// ----------------------------------------------------------------------------
+
+test "edf40 stream loop multi-record DMA, skip path, and exit" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x11000] = [0u8; 0x11000]
+    let regs: [u32; 32] = [0u32; 32]
+
+    // Fill VM DMA source regions with deterministic data.
+    let i: u64 = 0u64
+    while i < 0x500u64 {
+        vm[0x10000u64 + i] = ((i * 7u64 + 3u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    // Keep FBF0 tag byte values from accidentally matching expected tag 1.
+    vm[0x10103] = 0u8
+    vm[0x10303] = 0u8
+
+    // Stream records at 0x3000, 0x300C, 0x3018 (12 bytes each).
+    edf40_t_wr_u32(mut ls, 0x3000u64, 0x10000u32)
+    edf40_t_wr_u32(mut ls, 0x3004u64, 0x10100u32)
+    edf40_t_wr_u32(mut ls, 0x3008u64, 0x10200u32)
+    edf40_t_wr_u32(mut ls, 0x300Cu64, 0x10010u32)
+    edf40_t_wr_u32(mut ls, 0x3010u64, 0x10300u32)
+    edf40_t_wr_u32(mut ls, 0x3014u64, 0x10400u32)
+    // Initial descriptor at 0x4000: both w0 and w2 differ from stream record 0.
+    edf40_t_wr_u32(mut ls, 0x4000u64, 0u32)
+    edf40_t_wr_u32(mut ls, 0x4008u64, 0u32)
+
+    // r84 fields: flag byte nonzero, raw DMA #2 size 16, expected tag 1.
+    ls[0x2308] = 1u8
+    edf40_t_wr_u32(mut ls, 0x2464u64, 16u32)
+    edf40_t_wr_u32(mut ls, 0x2584u64, 1u32)
+    // Tag slots for iterations 1/2/3.
+    edf40_t_wr_u32(mut ls, 0x11B4u64, 7u32)
+    edf40_t_wr_u32(mut ls, 0x11B8u64, 5u32)
+    edf40_t_wr_u32(mut ls, 0x11BCu64, 5u32)
+    ls[0xD563] = 0u8
+
+    // Entry at 0xFC50: N=3, r96=0, r88=3, r90=initial descriptor ptr.
+    regs[EDF40_REG_R1] = 0x1000u32
+    regs[EDF40_REG_R84] = 0x2000u32
+    regs[EDF40_REG_R87] = 0x8000u32
+    regs[EDF40_REG_R90] = 0x4000u32
+    regs[EDF40_REG_R91] = 0x2FF4u32 // first FC50 +=12 -> 0x3000
+    regs[EDF40_REG_R88] = 3u32
+    regs[EDF40_REG_R89] = 0u32
+    regs[EDF40_REG_R92] = 0u32
+    regs[EDF40_REG_R94] = 0u32
+    regs[EDF40_REG_R95] = 3u32
+    regs[EDF40_REG_R96] = 0u32
+    regs[EDF40_REG_R104] = 0u32
+    regs[EDF40_REG_R106] = 1u32
+
+    assert native_edf40_stream_loop(mut ls, vm, mut regs) == EXIT_101E8
+
+    // Iteration 1 (FCA0): r88=2, r94=1, r92=1
+    //   DMA #1 32B @ 0xD540 <- vm[0x10100]
+    //   DMA #2 16B @ 0xD780 <- vm[0x10000]
+    //   DMA #3 32B @ 0xDBA0 <- vm[0x10200]
+    edf40_t_expect_copy(ls, 0xD540u64, vm, 0x10100u64, 32u64)
+    edf40_t_expect_copy(ls, 0xD780u64, vm, 0x10000u64, 16u64)
+    edf40_t_expect_copy(ls, 0xDBA0u64, vm, 0x10200u64, 32u64)
+
+    // Iteration 2 (FCA0): r88=1, r94=2, r92=0
+    //   DMA #1 32B @ 0xD520 <- vm[0x10300]
+    //   DMA #2 16B @ 0xD980 <- vm[0x10010]
+    //   DMA #3 32B @ 0xDB80 <- vm[0x10400]
+    edf40_t_expect_copy(ls, 0xD520u64, vm, 0x10300u64, 32u64)
+    edf40_t_expect_copy(ls, 0xD980u64, vm, 0x10010u64, 16u64)
+    edf40_t_expect_copy(ls, 0xDB80u64, vm, 0x10400u64, 32u64)
+
+    // Iteration 3 skipped DMA (FC70->FBA8), tag_idx=7 -> tag mask 0x80.
+    assert regs[EDF40_REG_R2] == 0xFBD8u32
+    assert regs[EDF40_REG_R3] == 3u32
+    assert regs[EDF40_REG_R5] == 1u32
+    assert regs[EDF40_REG_R72] == 0x80u32
+    assert regs[EDF40_REG_R80] == 0x80u32
+    assert regs[EDF40_REG_R81] == 7u32
+    assert regs[EDF40_REG_R82] == 0x80u32
+    assert regs[EDF40_REG_R85] == 1u32
+    assert regs[EDF40_REG_R86] == 0xD520u32
+    assert regs[EDF40_REG_R92] == 0u32
+    assert regs[EDF40_REG_R94] == 2u32
+
+    // Final FC50 induction + 0x101DC state.
+    assert regs[EDF40_REG_R83] == 0x3018u32
+    assert regs[EDF40_REG_R90] == 0u32
+    assert regs[EDF40_REG_R89] == 2u32
+    assert regs[EDF40_REG_R93] == 0u32
+    assert regs[EDF40_REG_R91] == 0x3024u32
+    assert regs[EDF40_REG_R104] == 1u32
+    assert regs[EDF40_REG_R88] == 1u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 3: 0xFE38 exits (flag byte == 0 and active tag match)
+// ----------------------------------------------------------------------------
+
+test "edf40 stream loop FE38 exit on flag byte zero and tag match" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x11000] = [0u8; 0x11000]
+    let regs: [u32; 32] = [0u32; 32]
+
+    let i: u64 = 0u64
+    while i < 0x200u64 {
+        vm[0x10100u64 + i] = (0xA0u64 + (i & 0x3Fu64)).to_u8()
+        i += 1u64
+    }
+
+    // Case A: flag byte at r84+776 == 0 -> FE38 immediately.
+    edf40_t_setup_single(mut ls, mut regs)
+    ls[0x2308] = 0u8
+    assert native_edf40_stream_loop(mut ls, vm, mut regs) == EXIT_FE38
+    // DMA #1 uses new r88=1 -> LS 0xD520; r86_out uses old r88<<5 -> 0xD540.
+    edf40_t_expect_copy(ls, 0xD520u64, vm, 0x10100u64, 32u64)
+    assert regs[EDF40_REG_R86] == 0xD540u32
+    assert regs[EDF40_REG_R81] == 9u32
+    assert regs[EDF40_REG_R72] == 0x200u32
+
+    // Case B: flag byte nonzero, active tag word matches FBF0's 3-bit field.
+    edf40_t_setup_single(mut ls, mut regs)
+    // r86_out = 0xD540; byte 0xD543 is outside DMA #1's 0xD520..0xD53F window.
+    ls[0xD543] = 0xE0u8 // 0xE0 >> 5 == 7
+    edf40_t_wr_u32(mut ls, 0x2584u64, 7u32)
+    assert native_edf40_stream_loop(mut ls, vm, mut regs) == EXIT_FE38
+    edf40_t_expect_copy(ls, 0xD520u64, vm, 0x10100u64, 32u64)
+    assert regs[EDF40_REG_R86] == 0xD540u32
+    assert regs[EDF40_REG_R81] == 9u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 4: out-of-bounds / unhandled DMA cases return EXIT_FALLBACK
+// ----------------------------------------------------------------------------
+
+test "edf40 stream loop out-of-bounds fallback cases" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x11000] = [0u8; 0x11000]
+    let regs: [u32; 32] = [0u32; 32]
+
+    // Misaligned r1.
+    edf40_t_setup_single(mut ls, mut regs)
+    regs[EDF40_REG_R1] = 0x1001u32
+    assert native_edf40_stream_loop(mut ls, vm, mut regs) == EXIT_FALLBACK
+
+    // r84 beyond SPU_LS_SIZE - 1416.
+    edf40_t_setup_single(mut ls, mut regs)
+    regs[EDF40_REG_R84] = 0x3FC00u32
+    assert native_edf40_stream_loop(mut ls, vm, mut regs) == EXIT_FALLBACK
+
+    // r91 crosses SPU_LS_SIZE - 12 after FC50 += 12.
+    edf40_t_setup_single(mut ls, mut regs)
+    regs[EDF40_REG_R91] = 0x3FFF0u32
+    assert native_edf40_stream_loop(mut ls, vm, mut regs) == EXIT_FALLBACK
+
+    // DMA #1 source EA outside the provided VM slice.
+    edf40_t_setup_single(mut ls, mut regs)
+    edf40_t_wr_u32(mut ls, 0x3004u64, 0x20000u32)
+    assert native_edf40_stream_loop(mut ls, vm, mut regs) == EXIT_FALLBACK
+
+    // DMA #2 size > 16384 (raw 0x5000 -> aligned 0x5000).
+    edf40_t_setup_single(mut ls, mut regs)
+    edf40_t_wr_u32(mut ls, 0x3000u64, 0x10000u32) // differs from desc w0=0
+    edf40_t_wr_u32(mut ls, 0x2464u64, 0x5000u32)
+    assert native_edf40_stream_loop(mut ls, vm, mut regs) == EXIT_FALLBACK
+
+    // DMA #2 destination EA invalid (0xCxxxxxxx MMIO page).
+    edf40_t_setup_single(mut ls, mut regs)
+    edf40_t_wr_u32(mut ls, 0x3000u64, 0xC0001000u32)
+    assert native_edf40_stream_loop(mut ls, vm, mut regs) == EXIT_FALLBACK
+
+    // LS slice smaller than 256 KiB.
+    let ls_small: [u8; 0x1000] = [0u8; 0x1000]
+    edf40_t_setup_single(mut ls, mut regs)
+    assert native_edf40_stream_loop(mut ls_small, vm, mut regs) == EXIT_FALLBACK
+
+    // regs slice too small for the documented layout.
+    let regs_small: [u32; 8] = [0u32; 8]
+    assert native_edf40_stream_loop(mut ls, vm, mut regs_small) == EXIT_FALLBACK
+}
+
+// ----------------------------------------------------------------------------
+// Test 5: zero heap allocation budget
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn edf40_t_zero_alloc_stream(mut ls: [u8], vm: [u8], mut regs: [u32]) -> i32 {
+    native_edf40_stream_loop(mut ls, vm, mut regs)
+}
+
+test "edf40 stream loop is zero-allocation" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let vm: [u8; 0x11000] = [0u8; 0x11000]
+    let regs: [u32; 32] = [0u32; 32]
+    edf40_t_setup_single(mut ls, mut regs)
+    ls[0x2308] = 0u8
+    assert edf40_t_zero_alloc_stream(mut ls, vm, mut regs) == EXIT_FE38
+}

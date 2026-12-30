@@ -6,6 +6,48 @@
 #include "../../runtime/ps3_log.h"
 #include <stdio.h>
 
+#ifdef _MSC_VER
+#  include <windows.h>
+#  include <intrin.h>
+#  define SYSMOD_NOINLINE __declspec(noinline)
+#  define SYSMOD_LIKELY(x)   (x)
+#  define SYSMOD_UNLIKELY(x) (x)
+#  define SYSMOD_ALIGN64 __declspec(align(64))
+static __forceinline u32 sysmodule_load_rlx32(const volatile u32* p) { return *p; }
+static __forceinline void sysmodule_store_rlx32(volatile u32* p, u32 v) { *p = v; }
+static __forceinline u32 sysmodule_load_acq32(const volatile u32* p) {
+    u32 v = *p;
+    _ReadBarrier();
+    return v;
+}
+static __forceinline u32 sysmodule_fetch_or32(volatile u32* p, u32 v) {
+    return (u32)InterlockedOr((volatile LONG*)p, (LONG)v);
+}
+static __forceinline u32 sysmodule_fetch_and32(volatile u32* p, u32 v) {
+    return (u32)InterlockedAnd((volatile LONG*)p, (LONG)v);
+}
+#else
+#  define SYSMOD_NOINLINE __attribute__((noinline))
+#  define SYSMOD_LIKELY(x)   __builtin_expect(!!(x), 1)
+#  define SYSMOD_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define SYSMOD_ALIGN64 __attribute__((aligned(64)))
+static inline u32 sysmodule_load_rlx32(const volatile u32* p) {
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+}
+static inline void sysmodule_store_rlx32(volatile u32* p, u32 v) {
+    __atomic_store_n(p, v, __ATOMIC_RELAXED);
+}
+static inline u32 sysmodule_load_acq32(const volatile u32* p) {
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+static inline u32 sysmodule_fetch_or32(volatile u32* p, u32 v) {
+    return __atomic_fetch_or(p, v, __ATOMIC_RELEASE);
+}
+static inline u32 sysmodule_fetch_and32(volatile u32* p, u32 v) {
+    return __atomic_fetch_and(p, v, __ATOMIC_ACQ_REL);
+}
+#endif
+
 /* ---------------------------------------------------------------------------
  * Internal state
  * -----------------------------------------------------------------------*/
@@ -14,13 +56,21 @@
  * (core) and 0xF0xx (extended: NP_TROPHY=0xF035, GIFDEC=0xF010, ...). The old
  * `id >= MAX_ID -> ERROR_UNKNOWN` check rejected every 0xF0xx load — LBP's
  * trophy-module load failed at boot. Map both ranges into one compact table. */
-static u8 s_module_loaded[2 * CELL_SYSMODULE_MAX_ID];
+#define SYSMODULE_BITMAP_WORDS ((2 * CELL_SYSMODULE_MAX_ID + 31) / 32)
+static SYSMOD_ALIGN64 u32 s_module_loaded_bits[SYSMODULE_BITMAP_WORDS];
+
 static inline int sysmodule_slot(u16 id)
 {
     if (id < CELL_SYSMODULE_MAX_ID) return (int)id;
     const u32 ext = (u32)id - 0xF000u;
     if (ext < CELL_SYSMODULE_MAX_ID) return (int)(CELL_SYSMODULE_MAX_ID + ext);
     return -1;
+}
+
+static inline int sysmodule_slot_loaded(int slot)
+{
+    const u32 word = sysmodule_load_acq32(&s_module_loaded_bits[(u32)slot >> 5]);
+    return (int)((word >> ((u32)slot & 31u)) & 1u);
 }
 
 static const char* sysmodule_id_to_name(u16 id)
@@ -76,6 +126,42 @@ static const char* sysmodule_id_to_name(u16 id)
     }
 }
 
+/* Cache the verbose logging switch (one-time env/console probe). */
+static u32 s_sysmodule_verbose = 0xFFFFFFFFu;
+
+static SYSMOD_NOINLINE int sysmodule_verbose_init(void)
+{
+    int v = ps3_log_verbose() ? 1 : 0;
+    sysmodule_store_rlx32(&s_sysmodule_verbose, (u32)v);
+    return v;
+}
+
+static inline int sysmodule_log_verbose(void)
+{
+    u32 v = sysmodule_load_rlx32(&s_sysmodule_verbose);
+    if (SYSMOD_UNLIKELY(v == 0xFFFFFFFFu))
+        v = (u32)sysmodule_verbose_init();
+    return (int)v;
+}
+
+static SYSMOD_NOINLINE void sysmodule_log_load(u16 id)
+{
+    printf("[cellSysmodule] LoadModule(id=0x%04X '%s')\n",
+           id, sysmodule_id_to_name(id));
+}
+
+static SYSMOD_NOINLINE void sysmodule_log_unload(u16 id)
+{
+    printf("[cellSysmodule] UnloadModule(id=0x%04X '%s')\n",
+           id, sysmodule_id_to_name(id));
+}
+
+static SYSMOD_NOINLINE void sysmodule_log_is_loaded(u16 id)
+{
+    printf("[cellSysmodule] IsLoaded(id=0x%04X '%s')\n",
+           id, sysmodule_id_to_name(id));
+}
+
 /* ---------------------------------------------------------------------------
  * API implementations
  * -----------------------------------------------------------------------*/
@@ -87,46 +173,45 @@ s32 cellSysmoduleFinalize(void)   { return CELL_OK; }
 
 s32 cellSysmoduleLoadModule(u16 id)
 {
-    if (ps3_log_verbose())
-        printf("[cellSysmodule] LoadModule(id=0x%04X '%s')\n",
-               id, sysmodule_id_to_name(id));
+    if (SYSMOD_UNLIKELY(sysmodule_log_verbose()))
+        sysmodule_log_load(id);
 
     const int slot = sysmodule_slot(id);
-    if (slot < 0)
+    if (SYSMOD_UNLIKELY(slot < 0))
         return CELL_SYSMODULE_ERROR_UNKNOWN;
 
-    s_module_loaded[slot] = 1;
+    const u32 bit = 1u << ((u32)slot & 31u);
+    sysmodule_fetch_or32(&s_module_loaded_bits[(u32)slot >> 5], bit);
     return CELL_OK;  /* Already loaded also returns CELL_OK (some games treat DUPLICATED as fatal) */
 }
 
 /* NID: 0x112A5EE9 */
 s32 cellSysmoduleUnloadModule(u16 id)
 {
-    if (ps3_log_verbose())
-        printf("[cellSysmodule] UnloadModule(id=0x%04X '%s')\n",
-               id, sysmodule_id_to_name(id));
+    if (SYSMOD_UNLIKELY(sysmodule_log_verbose()))
+        sysmodule_log_unload(id);
 
     const int slot = sysmodule_slot(id);
-    if (slot < 0)
+    if (SYSMOD_UNLIKELY(slot < 0))
         return CELL_SYSMODULE_ERROR_UNKNOWN;
 
-    if (!s_module_loaded[slot])
+    const u32 bit = 1u << ((u32)slot & 31u);
+    const u32 old = sysmodule_fetch_and32(&s_module_loaded_bits[(u32)slot >> 5], ~bit);
+    if (!(old & bit))
         return CELL_SYSMODULE_ERROR_UNLOADED;
 
-    s_module_loaded[slot] = 0;
     return CELL_OK;
 }
 
 /* NID: 0x5A59E258 */
 s32 cellSysmoduleIsLoaded(u16 id)
 {
-    if (ps3_log_verbose())
-        printf("[cellSysmodule] IsLoaded(id=0x%04X '%s')\n",
-               id, sysmodule_id_to_name(id));
+    if (SYSMOD_UNLIKELY(sysmodule_log_verbose()))
+        sysmodule_log_is_loaded(id);
 
     const int slot = sysmodule_slot(id);
-    if (slot < 0)
+    if (SYSMOD_UNLIKELY(slot < 0))
         return CELL_SYSMODULE_ERROR_UNKNOWN;
 
-    return s_module_loaded[slot] ? CELL_OK : CELL_SYSMODULE_ERROR_UNLOADED;
+    return sysmodule_slot_loaded(slot) ? CELL_OK : CELL_SYSMODULE_ERROR_UNLOADED;
 }

@@ -19,6 +19,48 @@
 #include "../../runtime/platform/win32_compat.h"   /* GetTickCount64 on POSIX too */
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_read/vm_write: guest EA -> host */
 
+#ifdef _MSC_VER
+#  include <windows.h>
+#  include <intrin.h>
+#  define DIALOG_NOINLINE __declspec(noinline)
+#  define DIALOG_LIKELY(x)   (x)
+#  define DIALOG_UNLIKELY(x) (x)
+#  define DIALOG_ALIGN64 __declspec(align(64))
+static __forceinline int32_t dialog_load_acq32(const volatile int32_t* p) {
+    int32_t v = *p;
+    _ReadBarrier();
+    return v;
+}
+static __forceinline void dialog_store_rel32(volatile int32_t* p, int32_t v) {
+    _WriteBarrier();
+    *p = v;
+}
+static __forceinline int32_t dialog_load_rlx32(const volatile int32_t* p) { return *p; }
+static __forceinline void dialog_store_rlx32(volatile int32_t* p, int32_t v) { *p = v; }
+#else
+#  define DIALOG_NOINLINE __attribute__((noinline))
+#  define DIALOG_LIKELY(x)   __builtin_expect(!!(x), 1)
+#  define DIALOG_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define DIALOG_ALIGN64 __attribute__((aligned(64)))
+static inline int32_t dialog_load_acq32(const volatile int32_t* p) {
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+static inline void dialog_store_rel32(volatile int32_t* p, int32_t v) {
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+static inline int32_t dialog_load_rlx32(const volatile int32_t* p) {
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+}
+static inline void dialog_store_rlx32(volatile int32_t* p, int32_t v) {
+    __atomic_store_n(p, v, __ATOMIC_RELAXED);
+}
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#  define DIALOG_UNUSED __attribute__((unused))
+#else
+#  define DIALOG_UNUSED
+#endif
+
 /* Pointer parameters here are GUEST addresses, and the dialog callback is a
  * guest OPD -- the HLE ABI adapter passes both straight through as guest
  * values. Printing msgString as a host char* faulted the moment Tokyo Jungle
@@ -45,10 +87,22 @@ static s32 queue_dialog_callback(CellMsgDialogCallback cb, int32_t result,
  * Internal state
  * -----------------------------------------------------------------------*/
 
-static int                   s_dialog_open = 0;
+/* Kept on its own cache line: cellMsgDialog_tick() checks this single flag
+ * on every sysutil poll and must exit with one atomic load when idle. */
+static DIALOG_ALIGN64 int32_t s_dialog_open = 0;
 static CellMsgDialogCallback s_callback    = NULL;
 static void*                 s_userdata    = NULL;
 static CellMsgDialogType     s_type        = 0;
+
+static inline int dialog_is_open(void)
+{
+    return dialog_load_acq32(&s_dialog_open) != 0;
+}
+
+static inline void dialog_set_open(int open)
+{
+    dialog_store_rel32(&s_dialog_open, open ? 1 : 0);
+}
 
 /* Deadline for auto-dismissing a no-button dialog; 0 = not armed.
  *
@@ -86,11 +140,20 @@ static ULONGLONG s_overlay_open_ms = 0;
 
 
 
-static unsigned nobutton_grace_ms(void)
+static int32_t s_nobutton_grace_ms = -1;
+static DIALOG_NOINLINE unsigned nobutton_grace_ms_init(void)
 {
-    static int ms = -1;
-    if (ms < 0) { const char* e = getenv("MSGDIALOG_AUTODISMISS_MS");
-                  ms = e ? atoi(e) : 2000; if (ms < 0) ms = 0; }
+    const char* e = getenv("MSGDIALOG_AUTODISMISS_MS");
+    int ms = e ? atoi(e) : 2000;
+    if (ms < 0) ms = 0;
+    dialog_store_rlx32(&s_nobutton_grace_ms, ms);
+    return (unsigned)ms;
+}
+static inline unsigned nobutton_grace_ms(void)
+{
+    int32_t ms = dialog_load_rlx32(&s_nobutton_grace_ms);
+    if (DIALOG_UNLIKELY(ms < 0))
+        return nobutton_grace_ms_init();
     return (unsigned)ms;
 }
 
@@ -148,14 +211,20 @@ static int msg_offers_save_before_load(const char* msg)
 /* Cache MSGDIALOG_NATIVE once: 0 = off, non-zero = in-game overlay.  The old
  * "box" mode (a blocking Win32 MessageBox) is deliberately gone: an OS prompt
  * can end up hidden behind the fullscreen game and stalls the PPU thread. */
-static int native_dialog_mode(void)
+static int32_t s_native_dialog_mode = -1;
+static DIALOG_NOINLINE int native_dialog_mode_init(void)
 {
-    static int mode = -1;
-    if (mode < 0) {
-        const char* e = getenv("MSGDIALOG_NATIVE");
-        mode = (!e || !e[0] || e[0] == '0') ? 0 : 1;
-    }
+    const char* e = getenv("MSGDIALOG_NATIVE");
+    int mode = (!e || !e[0] || e[0] == '0') ? 0 : 1;
+    dialog_store_rlx32(&s_native_dialog_mode, mode);
     return mode;
+}
+static DIALOG_UNUSED int native_dialog_mode(void)
+{
+    int32_t mode = dialog_load_rlx32(&s_native_dialog_mode);
+    if (DIALOG_UNLIKELY(mode < 0))
+        return native_dialog_mode_init();
+    return (int)mode;
 }
 
 static inline int native_dialogs_enabled(void)
@@ -165,6 +234,40 @@ static inline int native_dialogs_enabled(void)
 #else
     return 0;
 #endif
+}
+
+static int32_t s_nobutton_waits = -1;
+static DIALOG_NOINLINE int nobutton_waits_init(void)
+{
+    int v = getenv("MSGDIALOG_NOBUTTON_WAITS") ? 1 : 0;
+    dialog_store_rlx32(&s_nobutton_waits, v);
+    return v;
+}
+static inline int nobutton_waits_enabled(void)
+{
+    int32_t v = dialog_load_rlx32(&s_nobutton_waits);
+    if (DIALOG_UNLIKELY(v < 0))
+        return nobutton_waits_init();
+    return (int)v;
+}
+
+static int32_t s_dialog_answer_forced = -1;
+static DIALOG_NOINLINE int dialog_answer_forced_init(void)
+{
+    const char* e = getenv("MSGDIALOG_ANSWER");
+    int forced;
+    if      (e && (e[0] == 'n' || e[0] == 'N')) forced = 1;   /* always NO */
+    else if (e && (e[0] == 'a' || e[0] == 'A')) forced = 2;   /* heuristic */
+    else                                        forced = 0;   /* always YES (default) */
+    dialog_store_rlx32(&s_dialog_answer_forced, forced);
+    return forced;
+}
+static inline int dialog_answer_forced(void)
+{
+    int32_t forced = dialog_load_rlx32(&s_dialog_answer_forced);
+    if (DIALOG_UNLIKELY(forced < 0))
+        return dialog_answer_forced_init();
+    return (int)forced;
 }
 
 /* Pick the answer a headless / auto-dismissed dialog reports.  Never opens an
@@ -209,13 +312,7 @@ static s32 auto_answer_dialog(CellMsgDialogType type, const char* msg)
          * hardware the cursor only says where the highlight starts and a
          * person reads the sentence. So =auto keys on the text, English
          * words only, and a localised build falls through to YES. */
-        static int forced = -1;   /* 0 = force YES, 1 = force NO, 2 = auto */
-        if (forced < 0) {
-            const char* e = getenv("MSGDIALOG_ANSWER");
-            if      (e && (e[0] == 'n' || e[0] == 'N')) forced = 1;   /* always NO */
-            else if (e && (e[0] == 'a' || e[0] == 'A')) forced = 2;   /* heuristic */
-            else                                        forced = 0;   /* always YES (default) */
-        }
+        const int forced = dialog_answer_forced();   /* 0 = force YES, 1 = force NO, 2 = auto */
         int preserve_save = msg_offers_save_before_load(msg);
         int auto_no = (forced == 2) ? msg_offers_to_abort(msg) : 0;
         int no_ = preserve_save || ((forced == 2) ? auto_no : forced);
@@ -241,17 +338,17 @@ static s32 dialog_open_impl(CellMsgDialogType type, const char* msg,
     printf("[cellMsgDialog] Open(type=0x%08X, msg='%s')\n",
            type, msg);
 
-    if (s_dialog_open) {
+    if (dialog_is_open()) {
         printf("[cellMsgDialog] WARNING: dialog already open, closing previous\n");
     }
     if (s_overlay) { uiov_dialog_close(); s_overlay = 0; }
 
-    s_dialog_open = 1;
     s_callback    = callback;
     s_userdata    = userdata;
     s_type        = type;
     s_nobutton_deadline = 0;
     memset(s_progress, 0, sizeof(s_progress));
+    dialog_set_open(1);
 
     /* Print the message so developers can see it */
     if (msg[0]) {
@@ -295,8 +392,7 @@ static s32 dialog_open_impl(CellMsgDialogType type, const char* msg,
      * Correct-but-hangs is worse than wrong-but-boots for a title people are
      * trying to run, so this waits behind MSGDIALOG_NOBUTTON_WAITS=1 until the
      * stall behind it is understood. */
-    static int nobutton_waits = -1;
-    if (nobutton_waits < 0) nobutton_waits = getenv("MSGDIALOG_NOBUTTON_WAITS") ? 1 : 0;
+    const int nobutton_waits = nobutton_waits_enabled();
     int stays_open = has_progress ||
                      (nobutton_waits && !msg_empty &&
                       button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_NONE);
@@ -318,7 +414,7 @@ static s32 dialog_open_impl(CellMsgDialogType type, const char* msg,
         s32 result = auto_answer_dialog(type, msg);
 
         /* Close and queue the callback; never enter guest code here. */
-        s_dialog_open = 0;
+        dialog_set_open(0);
         if (s_callback) {
             CellMsgDialogCallback cb = s_callback;
             s_callback = NULL;
@@ -379,11 +475,11 @@ s32 cellMsgDialogClose(float delayMs)
 {
     printf("[cellMsgDialog] Close(delay=%.1f ms)\n", delayMs);
 
-    if (!s_dialog_open) {
+    if (!dialog_is_open()) {
         return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED;
     }
 
-    s_dialog_open = 0;
+    dialog_set_open(0);
     s_nobutton_deadline = 0;
     if (s_overlay) { uiov_dialog_close(); s_overlay = 0; }
 
@@ -400,11 +496,11 @@ s32 cellMsgDialogAbort(void)
 {
     printf("[cellMsgDialog] Abort()\n");
 
-    if (!s_dialog_open) {
+    if (!dialog_is_open()) {
         return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED;
     }
 
-    s_dialog_open = 0;
+    dialog_set_open(0);
     s_nobutton_deadline = 0;
     if (s_overlay) { uiov_dialog_close(); s_overlay = 0; }
 
@@ -422,7 +518,7 @@ s32 cellMsgDialogProgressBarSetMsg(u32 progressBarIndex, const char* msgString)
     if (progressBarIndex >= MAX_PROGRESS_BARS)
         return CELL_MSGDIALOG_ERROR_PARAM;
 
-    if (!s_dialog_open)
+    if (!dialog_is_open())
         return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED;
 
     if (msgString) {
@@ -443,7 +539,7 @@ s32 cellMsgDialogProgressBarReset(u32 progressBarIndex)
     if (progressBarIndex >= MAX_PROGRESS_BARS)
         return CELL_MSGDIALOG_ERROR_PARAM;
 
-    if (!s_dialog_open)
+    if (!dialog_is_open())
         return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED;
 
     s_progress[progressBarIndex].value = 0;
@@ -457,7 +553,7 @@ s32 cellMsgDialogProgressBarInc(u32 progressBarIndex, u32 delta)
     if (progressBarIndex >= MAX_PROGRESS_BARS)
         return CELL_MSGDIALOG_ERROR_PARAM;
 
-    if (!s_dialog_open)
+    if (!dialog_is_open())
         return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED;
 
     s_progress[progressBarIndex].value += delta;
@@ -474,9 +570,9 @@ s32 cellMsgDialogProgressBarInc(u32 progressBarIndex, u32 delta)
 /* Called from cellSysutilCheckCallback each time the title polls sysutil.
  * Dismisses a no-button dialog the title has left open past its grace period;
  * see s_nobutton_deadline for why this cannot be decided at open time. */
-void cellMsgDialog_tick(void)
+static DIALOG_NOINLINE void cellMsgDialog_tick_slow(void)
 {
-    if (!s_dialog_open) return;
+    if (!dialog_is_open()) return;
     if (s_overlay) {
         /* Poll controller/keyboard here too: a title that stops presenting
          * frames while its modal dialog is up still pumps sysutil, so this is
@@ -491,7 +587,7 @@ void cellMsgDialog_tick(void)
              * than popping a blocking Windows MessageBox or stalling forever. */
             printf("[cellMsgDialog] overlay never drawn -> auto-answering\n");
             uiov_dialog_close();
-            s_overlay = 0; s_dialog_open = 0;
+            s_overlay = 0; dialog_set_open(0);
             s32 result = auto_answer_dialog(s_type, s_overlay_msg);
             if (s_callback) {
                 CellMsgDialogCallback cb = s_callback;
@@ -502,7 +598,7 @@ void cellMsgDialog_tick(void)
         }
         if (!r) return;
         uiov_dialog_close();
-        s_overlay = 0; s_dialog_open = 0;
+        s_overlay = 0; dialog_set_open(0);
         s32 result = (bt == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO)
                    ? (r == 2 ? CELL_MSGDIALOG_BUTTON_NO : CELL_MSGDIALOG_BUTTON_YES)
                    : CELL_MSGDIALOG_BUTTON_OK;
@@ -518,7 +614,7 @@ void cellMsgDialog_tick(void)
     if (!s_nobutton_deadline) return;
     if (GetTickCount64() < s_nobutton_deadline) return;
     s_nobutton_deadline = 0;
-    s_dialog_open = 0;
+    dialog_set_open(0);
     printf("[cellMsgDialog] no-button dialog auto-dismissed after %u ms\n",
            nobutton_grace_ms());
     if (s_callback) {
@@ -526,4 +622,10 @@ void cellMsgDialog_tick(void)
         s_callback = NULL;
         queue_dialog_callback(cb, CELL_MSGDIALOG_BUTTON_NONE, s_userdata);
     }
+}
+
+void cellMsgDialog_tick(void)
+{
+    if (DIALOG_LIKELY(!dialog_is_open())) return;
+    cellMsgDialog_tick_slow();
 }

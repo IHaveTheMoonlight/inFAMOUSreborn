@@ -1,0 +1,556 @@
+namespace ps3_ppu_lifter
+
+// ============================================================================
+// Portable Fast PowerPC/Cell PPU Static-Analysis Kernels
+//
+// 100% hardware-agnostic pure-Blood kernels over big-endian guest instruction
+// bytes and decoded 32-bit instruction words. Every guest word is read through
+// portable `std.bytes` big-endian helpers with no host-endianness assumptions,
+// and every kernel performs zero heap allocations
+// (`@budget(max_heap_allocs: 0)`, `@overflow(wrap)`).
+//
+// Output index constants for native_ppu_decode_branch_target:
+//   out_info[0] = kind (0=none, 1=uncond, 2=cond, 3=blr, 4=bctr)
+//   out_info[1] = target_pc
+//   out_info[2] = is_link (0/1)
+//   out_info[3] = is_absolute (0/1)
+// ============================================================================
+
+pub const PPU_DECODE_BRANCH_NONE: u32 = 0u32
+pub const PPU_DECODE_BRANCH_UNCOND: u32 = 1u32
+pub const PPU_DECODE_BRANCH_COND: u32 = 2u32
+pub const PPU_DECODE_BRANCH_LR: u32 = 3u32
+pub const PPU_DECODE_BRANCH_CTR: u32 = 4u32
+
+pub const PPU_DECODE_INFO_KIND: u64 = 0u64
+pub const PPU_DECODE_INFO_TARGET: u64 = 1u64
+pub const PPU_DECODE_INFO_LINK: u64 = 2u64
+pub const PPU_DECODE_INFO_ABS: u64 = 3u64
+pub const PPU_DECODE_INFO_WORDS: u64 = 4u64
+
+pub const PPU_DECODE_HIST_SLOTS: u64 = 64u64
+
+@inline
+@overflow(wrap)
+priv fn ppu_decode_sext(val: u32, width: u32) -> i32 {
+    let shift = 32u32 - width
+    ((val << shift).to_i32()) >> shift.to_i32()
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu_decode_rbit(r: u32) -> u32 {
+    1u32 << (r & 31u32)
+}
+
+// In D-form / DS-form addressing, RA == 0 means the literal zero base rather
+// than GPR0. Indexed forms use the same rule for their base RA operand.
+@inline
+@overflow(wrap)
+priv fn ppu_decode_base_mask(ra: u32) -> u32 {
+    if ra == 0u32 { 0u32 } else { ppu_decode_rbit(ra) }
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu_decode_range_mask(first: u32) -> u32 {
+    0xFFFFFFFFu32 << (first & 31u32)
+}
+
+// ----------------------------------------------------------------------------
+// 1. Branch target decoder (opcodes 18, 16 and 19 branch XO forms)
+//
+// I-form (op 18): b/bl/ba/bla.  LI is a signed 24-bit word displacement.
+// B-form (op 16): bc/bcl.      BD is a signed 14-bit word displacement.
+// XL-form (op 19): bclr/blr (XO 16) and bcctr/bctr (XO 528). Their targets are
+//                  held in LR / CTR, so target_pc is reported as 0.
+//
+// All four out_info slots are always written on success. Returns the decoded
+// kind (0..4), or -1i32 when out_info has fewer than 4 slots (untouched).
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_decode_branch_target(
+    insn: u32,
+    pc: u32,
+    mut out_info: [u32],
+) -> i32 {
+    if out_info.len() < PPU_DECODE_INFO_WORDS {
+        return -1i32
+    }
+
+    let op = insn >> 26u32
+    let kind: u32 = PPU_DECODE_BRANCH_NONE
+    let target: u32 = 0u32
+    let is_link: u32 = 0u32
+    let is_absolute: u32 = 0u32
+
+    if op == 18u32 {
+        let aa = (insn >> 1u32) & 1u32
+        let lk = insn & 1u32
+        let rel = ppu_decode_sext(insn & 0x03FFFFFCu32, 26u32)
+        kind = PPU_DECODE_BRANCH_UNCOND
+        is_link = lk
+        is_absolute = aa
+        target = if aa != 0u32 { rel.to_u32() } else { pc + rel.to_u32() }
+    } else if op == 16u32 {
+        let aa = (insn >> 1u32) & 1u32
+        let lk = insn & 1u32
+        let rel = ppu_decode_sext(insn & 0xFFFCu32, 16u32)
+        kind = PPU_DECODE_BRANCH_COND
+        is_link = lk
+        is_absolute = aa
+        target = if aa != 0u32 { rel.to_u32() } else { pc + rel.to_u32() }
+    } else if op == 19u32 {
+        let xo = (insn >> 1u32) & 0x3FFu32
+        if xo == 16u32 {
+            kind = PPU_DECODE_BRANCH_LR
+            is_link = insn & 1u32
+        } else if xo == 528u32 {
+            kind = PPU_DECODE_BRANCH_CTR
+            is_link = insn & 1u32
+        }
+    }
+
+    out_info[PPU_DECODE_INFO_KIND] = kind
+    out_info[PPU_DECODE_INFO_TARGET] = target
+    out_info[PPU_DECODE_INFO_LINK] = is_link
+    out_info[PPU_DECODE_INFO_ABS] = is_absolute
+    kind.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. Single-pass basic-block end-index scanner
+//
+// Walks `insn_count` big-endian instructions starting at `base_pc` and emits
+// the instruction index of every basic-block end. A block ends at:
+//   - any B-form branch (op 16 `bc`/`bcl`, op 18 `b`/`bl`/`ba`/`bla`)
+//   - any XL-form branch (op 19 XO 16 bclr/blr, XO 528 bcctr/bctr)
+//   - `sc` (op 17 with bit 30 set)
+//   - trap instructions (`tdi` op 2, `twi` op 3, `tw` op 31 XO 4, `td` XO 68)
+// If the final instruction is not a terminator, the trailing block end index
+// `insn_count - 1` is emitted as well.
+//
+// At most min(out_ends.len(), max_blocks) indices are written. Returns the
+// number of indices emitted (0 for an empty scan or zero capacity), or -1i32
+// when `code_be` is shorter than `insn_count * 4` (out_ends untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn ppu_decode_is_block_end(insn: u32) -> bool {
+    let op = insn >> 26u32
+    if op == 16u32 || op == 18u32 {
+        return true
+    }
+    if op == 17u32 {
+        return (insn & 2u32) != 0u32
+    }
+    if op == 19u32 {
+        let xo = (insn >> 1u32) & 0x3FFu32
+        return xo == 16u32 || xo == 528u32
+    }
+    if op == 2u32 || op == 3u32 {
+        return true
+    }
+    if op == 31u32 {
+        let xo = (insn >> 1u32) & 0x3FFu32
+        return xo == 4u32 || xo == 68u32
+    }
+    false
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_scan_basic_blocks(
+    code_be: [u8],
+    base_pc: u32,
+    insn_count: u32,
+    mut out_ends: [u32],
+    max_blocks: u32,
+) -> i32 {
+    let count = insn_count.to_u64()
+    if count * 4u64 > code_be.len() {
+        return -1i32
+    }
+
+    let out_len = out_ends.len()
+    let max_cap = max_blocks.to_u64()
+    let cap = if out_len < max_cap { out_len } else { max_cap }
+    if count == 0u64 || cap == 0u64 {
+        return 0i32
+    }
+
+    // base_pc is part of the shared PPU scan contract; end indices are
+    // relative to it, so the sequential scanner itself needs no PC arithmetic.
+    let _ = base_pc
+    let emitted: u64 = 0u64
+    let i: u64 = 0u64
+    let last_was_end = false
+    while i < count {
+        if emitted >= cap {
+            return emitted.to_i32()
+        }
+        let insn = std.bytes.load_u32_be(code_be, i * 4u64)
+        if ppu_decode_is_block_end(insn) {
+            out_ends[emitted] = i.to_u32()
+            emitted += 1u64
+            last_was_end = true
+        } else {
+            last_was_end = false
+        }
+        i += 1u64
+    }
+
+    if !last_was_end && emitted < cap {
+        out_ends[emitted] = (count - 1u64).to_u32()
+        emitted += 1u64
+    }
+    emitted.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. Exact GPR read/write bitmask decoder
+//
+// Computes two 32-bit masks (bit r = GPR r):
+//   out_rw[0] = GPRs read by the instruction
+//   out_rw[1] = GPRs written by the instruction
+//
+// Covers the common PPU integer, compare, trap, rotate/shift, load/store,
+// branch, SPR-move and cache opcodes. r0-as-zero addressing is honored for
+// addi/addis and for D/DS/X-form base RA operands (RA == 0 does not read r0),
+// while RT/RS operands and indexed RB operands always refer to the named GPR.
+//
+// Returns 1i32 when the opcode is in the covered set (masks written), 0i32 when
+// the opcode is unknown (both masks zeroed), or -1i32 when out_rw has fewer
+// than 2 slots (untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn ppu_decode_op19_is_known(xo: u32) -> bool {
+    xo == 0u32 || xo == 16u32 || xo == 18u32 || xo == 33u32 || xo == 50u32 ||
+    xo == 129u32 || xo == 150u32 || xo == 193u32 || xo == 225u32 ||
+    xo == 257u32 || xo == 289u32 || xo == 417u32 || xo == 449u32 ||
+    xo == 528u32
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu_decode_op31_gpr_masks(
+    rt: u32,
+    ra: u32,
+    rb: u32,
+    xo10: u32,
+    xo9: u32,
+) -> (u32, u32, bool) {
+    let read_mask: u32 = 0u32
+    let write_mask: u32 = 0u32
+    let matched = true
+
+    // Arithmetic X-form: XO9 excludes the OE bit.
+    if xo9 == 202u32 || xo9 == 234u32 || xo9 == 200u32 || xo9 == 232u32 ||
+       xo9 == 104u32 {
+        // addze/addme/subfze/subfme/neg: RT <- f(RA)
+        read_mask = ppu_decode_rbit(ra)
+        write_mask = ppu_decode_rbit(rt)
+    } else if xo9 == 266u32 || xo9 == 10u32 || xo9 == 138u32 || xo9 == 40u32 ||
+              xo9 == 8u32 || xo9 == 136u32 || xo9 == 235u32 || xo9 == 75u32 ||
+              xo9 == 11u32 || xo9 == 491u32 || xo9 == 459u32 || xo9 == 233u32 ||
+              xo9 == 73u32 || xo9 == 9u32 || xo9 == 489u32 || xo9 == 457u32 {
+        // add/addc/adde/subf/subfc/subfe/mullw/mulhw/mulhwu/divw/divwu/
+        // mulld/mulhd/mulhdu/divd/divdu: RT <- f(RA, RB)
+        read_mask = ppu_decode_rbit(ra) | ppu_decode_rbit(rb)
+        write_mask = ppu_decode_rbit(rt)
+    } else if xo10 == 28u32 || xo10 == 444u32 || xo10 == 316u32 ||
+              xo10 == 476u32 || xo10 == 124u32 || xo10 == 284u32 ||
+              xo10 == 60u32 || xo10 == 412u32 {
+        // and/or/xor/nand/nor/eqv/andc/orc: RS(rt field), RB -> RA
+        read_mask = ppu_decode_rbit(rt) | ppu_decode_rbit(rb)
+        write_mask = ppu_decode_rbit(ra)
+    } else if xo10 == 954u32 || xo10 == 922u32 || xo10 == 986u32 ||
+              xo10 == 26u32 || xo10 == 58u32 {
+        // extsb/extsh/extsw/cntlzw/cntlzd: RS(rt field) -> RA
+        read_mask = ppu_decode_rbit(rt)
+        write_mask = ppu_decode_rbit(ra)
+    } else if xo10 == 24u32 || xo10 == 536u32 || xo10 == 792u32 ||
+              xo10 == 27u32 || xo10 == 539u32 || xo10 == 794u32 {
+        // slw/srw/sraw/sld/srd/srad: RS(rt field), RB -> RA
+        read_mask = ppu_decode_rbit(rt) | ppu_decode_rbit(rb)
+        write_mask = ppu_decode_rbit(ra)
+    } else if xo10 == 824u32 || xo10 == 826u32 || xo10 == 827u32 {
+        // srawi/sradi: RS(rt field) -> RA
+        read_mask = ppu_decode_rbit(rt)
+        write_mask = ppu_decode_rbit(ra)
+    } else if xo10 == 0u32 || xo10 == 32u32 {
+        // cmp/cmpd/cmpl/cmplw: RA, RB (CR destination)
+        read_mask = ppu_decode_rbit(ra) | ppu_decode_rbit(rb)
+    } else if xo10 == 23u32 || xo10 == 87u32 || xo10 == 279u32 ||
+              xo10 == 343u32 || xo10 == 21u32 || xo10 == 341u32 ||
+              xo10 == 534u32 || xo10 == 790u32 || xo10 == 532u32 ||
+              xo10 == 20u32 || xo10 == 84u32 {
+        // Non-updating indexed loads: RA(if!=0), RB -> RT
+        read_mask = ppu_decode_base_mask(ra) | ppu_decode_rbit(rb)
+        write_mask = ppu_decode_rbit(rt)
+    } else if xo10 == 55u32 || xo10 == 119u32 || xo10 == 311u32 ||
+              xo10 == 375u32 || xo10 == 53u32 || xo10 == 373u32 {
+        // Updating indexed loads: RA(if!=0), RB -> RT and updated RA(if!=0)
+        let base = ppu_decode_base_mask(ra)
+        read_mask = base | ppu_decode_rbit(rb)
+        write_mask = ppu_decode_rbit(rt) | base
+    } else if xo10 == 151u32 || xo10 == 215u32 || xo10 == 407u32 ||
+              xo10 == 149u32 || xo10 == 662u32 || xo10 == 918u32 {
+        // Non-updating indexed stores: RS(rt field), RA(if!=0), RB
+        read_mask = ppu_decode_rbit(rt) | ppu_decode_base_mask(ra) |
+                    ppu_decode_rbit(rb)
+    } else if xo10 == 183u32 || xo10 == 247u32 || xo10 == 439u32 ||
+              xo10 == 181u32 {
+        // Updating indexed stores: RS(rt field), RA(if!=0), RB; RA updated
+        let base = ppu_decode_base_mask(ra)
+        read_mask = ppu_decode_rbit(rt) | base | ppu_decode_rbit(rb)
+        write_mask = base
+    } else if xo10 == 150u32 || xo10 == 214u32 {
+        // stwcx./stdcx.: RS(rt field), RA(if!=0), RB (CR0 destination)
+        read_mask = ppu_decode_rbit(rt) | ppu_decode_base_mask(ra) |
+                    ppu_decode_rbit(rb)
+    } else if xo10 == 535u32 || xo10 == 599u32 || xo10 == 663u32 ||
+              xo10 == 727u32 || xo10 == 983u32 {
+        // Non-updating FP indexed loads/stores: GPR base RA(if!=0), RB
+        read_mask = ppu_decode_base_mask(ra) | ppu_decode_rbit(rb)
+    } else if xo10 == 567u32 || xo10 == 631u32 || xo10 == 695u32 ||
+              xo10 == 759u32 {
+        // Updating FP indexed loads/stores: base RA(if!=0), RB; RA updated
+        let base = ppu_decode_base_mask(ra)
+        read_mask = base | ppu_decode_rbit(rb)
+        write_mask = base
+    } else if xo10 == 6u32 || xo10 == 38u32 || xo10 == 103u32 ||
+              xo10 == 359u32 || xo10 == 231u32 || xo10 == 487u32 ||
+              xo10 == 7u32 || xo10 == 39u32 || xo10 == 71u32 ||
+              xo10 == 135u32 || xo10 == 167u32 || xo10 == 199u32 ||
+              xo10 == 519u32 || xo10 == 551u32 || xo10 == 775u32 ||
+              xo10 == 807u32 || xo10 == 647u32 || xo10 == 679u32 ||
+              xo10 == 903u32 || xo10 == 935u32 {
+        // VMX loads/stores: GPR base RA(if!=0), RB
+        read_mask = ppu_decode_base_mask(ra) | ppu_decode_rbit(rb)
+    } else if xo10 == 339u32 || xo10 == 371u32 || xo10 == 19u32 {
+        // mfspr/mflr/mfctr/mftb/mftbu/mfcr: RT destination
+        write_mask = ppu_decode_rbit(rt)
+    } else if xo10 == 467u32 || xo10 == 144u32 {
+        // mtspr/mtlr/mtctr/mtcrf/mtcr: RS source
+        read_mask = ppu_decode_rbit(rt)
+    } else if xo10 == 278u32 || xo10 == 246u32 || xo10 == 86u32 ||
+              xo10 == 54u32 || xo10 == 758u32 || xo10 == 982u32 ||
+              xo10 == 1014u32 {
+        // dcbt/dcbtst/dcbf/dcbst/dcba/icbi/dcbz: base RA(if!=0), RB
+        read_mask = ppu_decode_base_mask(ra) | ppu_decode_rbit(rb)
+    } else if xo10 == 598u32 || xo10 == 854u32 {
+        // sync/lwsync/ptesync/eieio: no GPR operands
+    } else if xo10 == 4u32 || xo10 == 68u32 {
+        // tw/td: RA, RB
+        read_mask = ppu_decode_rbit(ra) | ppu_decode_rbit(rb)
+    } else {
+        matched = false
+    }
+
+    (read_mask, write_mask, matched)
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_insn_gpr_rw_masks(insn: u32, mut out_rw: [u32]) -> i32 {
+    if out_rw.len() < 2u64 {
+        return -1i32
+    }
+
+    let op = insn >> 26u32
+    // Field naming follows the common PPC convention: RT/RS in bits 6..10,
+    // RA in bits 11..15, RB in bits 16..20.
+    let rt = (insn >> 21u32) & 0x1Fu32
+    let ra = (insn >> 16u32) & 0x1Fu32
+    let rb = (insn >> 11u32) & 0x1Fu32
+    let xo10 = (insn >> 1u32) & 0x3FFu32
+    let xo9 = xo10 & 0x1FFu32
+    let read_mask: u32 = 0u32
+    let write_mask: u32 = 0u32
+    let known = true
+
+    if op == 2u32 || op == 3u32 {
+        // tdi/twi: RA operand (TO is in the RT field)
+        read_mask = ppu_decode_rbit(ra)
+    } else if op == 7u32 {
+        // mulli RT, RA, SI
+        read_mask = ppu_decode_rbit(ra)
+        write_mask = ppu_decode_rbit(rt)
+    } else if op == 8u32 {
+        // subfic RT, RA, SI
+        read_mask = ppu_decode_rbit(ra)
+        write_mask = ppu_decode_rbit(rt)
+    } else if op == 10u32 || op == 11u32 {
+        // cmpli/cmpi BF, L, RA, imm (CR destination)
+        read_mask = ppu_decode_rbit(ra)
+    } else if op == 12u32 || op == 13u32 {
+        // addic/addic. RT, RA, SI
+        read_mask = ppu_decode_rbit(ra)
+        write_mask = ppu_decode_rbit(rt)
+    } else if op == 14u32 || op == 15u32 {
+        // addi/li, addis/lis: RA == 0 means literal zero, not GPR0.
+        if ra != 0u32 {
+            read_mask = ppu_decode_rbit(ra)
+        }
+        write_mask = ppu_decode_rbit(rt)
+    } else if op == 16u32 || op == 18u32 {
+        // bc/bcl and b/bl/ba/bla: no GPR operands
+    } else if op == 17u32 {
+        // sc has no GPR operands; bit 30 distinguishes sc from an illegal word.
+        known = (insn & 2u32) != 0u32
+    } else if op == 19u32 {
+        // XL-form: branch, CR-logic, mcrf, rfid/rfi/isync have no GPR operands.
+        known = ppu_decode_op19_is_known(xo10)
+    } else if op == 20u32 {
+        // rlwimi RA, RS, SH, MB, ME: RA is read-modify-write.
+        read_mask = ppu_decode_rbit(rt) | ppu_decode_rbit(ra)
+        write_mask = ppu_decode_rbit(ra)
+    } else if op == 21u32 {
+        // rlwinm RA, RS, SH, MB, ME
+        read_mask = ppu_decode_rbit(rt)
+        write_mask = ppu_decode_rbit(ra)
+    } else if op == 23u32 {
+        // rlwnm RA, RS, RB, MB, ME
+        read_mask = ppu_decode_rbit(rt) | ppu_decode_rbit(rb)
+        write_mask = ppu_decode_rbit(ra)
+    } else if op >= 24u32 && op <= 29u32 {
+        // ori/oris/xori/xoris/andi./andis.: RS(rt field) -> RA
+        if op == 24u32 && insn == 0x60000000u32 {
+            // Canonical nop (ori r0, r0, 0) has no observable GPR effect.
+        } else {
+            read_mask = ppu_decode_rbit(rt)
+            write_mask = ppu_decode_rbit(ra)
+        }
+    } else if op == 30u32 {
+        // MD-form 64-bit rotates: sub3 selects rldicl/rldicr/rldic/rldimi;
+        // sub4 8/9 select rldcl/rldcr (which use RB as the shift count).
+        let sub3 = (insn >> 2u32) & 7u32
+        let sub4 = (insn >> 1u32) & 0xFu32
+        if sub3 <= 3u32 {
+            read_mask = ppu_decode_rbit(rt)
+            write_mask = ppu_decode_rbit(ra)
+            if sub3 == 3u32 {
+                read_mask = read_mask | ppu_decode_rbit(ra)
+            }
+        } else if sub4 == 8u32 || sub4 == 9u32 {
+            read_mask = ppu_decode_rbit(rt) | ppu_decode_rbit(rb)
+            write_mask = ppu_decode_rbit(ra)
+        } else {
+            known = false
+        }
+    } else if op == 31u32 {
+        let (rm, wm, ok) = ppu_decode_op31_gpr_masks(rt, ra, rb, xo10, xo9)
+        read_mask = rm
+        write_mask = wm
+        known = ok
+    } else if op >= 32u32 && op <= 47u32 {
+        // D-form integer loads/stores, lmw/stmw.
+        let base = ppu_decode_base_mask(ra)
+        if op == 32u32 || op == 34u32 || op == 40u32 || op == 42u32 {
+            // lwz/lbz/lhz/lha: base RA(if!=0) -> RT
+            read_mask = base
+            write_mask = ppu_decode_rbit(rt)
+        } else if op == 33u32 || op == 35u32 || op == 41u32 || op == 43u32 {
+            // lwzu/lbzu/lhzu/lhau: base RA(if!=0) -> RT, updated RA(if!=0)
+            read_mask = base
+            write_mask = ppu_decode_rbit(rt) | base
+        } else if op == 36u32 || op == 38u32 || op == 44u32 {
+            // stw/stb/sth: RS(rt field), base RA(if!=0)
+            read_mask = ppu_decode_rbit(rt) | base
+        } else if op == 37u32 || op == 39u32 || op == 45u32 {
+            // stwu/stbu/sthu: RS(rt field), base RA(if!=0); RA updated
+            read_mask = ppu_decode_rbit(rt) | base
+            write_mask = base
+        } else if op == 46u32 {
+            // lmw RT, D(RA): writes RT..r31, reads base RA(if!=0)
+            read_mask = base
+            write_mask = ppu_decode_range_mask(rt)
+        } else {
+            // stmw RT, D(RA): reads RT..r31 and base RA(if!=0)
+            read_mask = ppu_decode_range_mask(rt) | base
+        }
+    } else if op >= 48u32 && op <= 55u32 {
+        // D-form FP loads/stores touch only the GPR base (and updated RA).
+        let base = ppu_decode_base_mask(ra)
+        read_mask = base
+        if op == 49u32 || op == 51u32 || op == 53u32 || op == 55u32 {
+            write_mask = base
+        }
+    } else if op == 58u32 {
+        // DS-form loads: ld/lwa (sub 0/2), ldu (sub 1).
+        let sub = insn & 3u32
+        let base = ppu_decode_base_mask(ra)
+        if sub == 0u32 || sub == 2u32 {
+            read_mask = base
+            write_mask = ppu_decode_rbit(rt)
+        } else if sub == 1u32 {
+            read_mask = base
+            write_mask = ppu_decode_rbit(rt) | base
+        } else {
+            known = false
+        }
+    } else if op == 62u32 {
+        // DS-form stores: std (sub 0), stdu (sub 1).
+        let sub = insn & 3u32
+        let base = ppu_decode_base_mask(ra)
+        if sub == 0u32 {
+            read_mask = ppu_decode_rbit(rt) | base
+        } else if sub == 1u32 {
+            read_mask = ppu_decode_rbit(rt) | base
+            write_mask = base
+        } else {
+            known = false
+        }
+    } else if op == 4u32 || op == 59u32 || op == 63u32 {
+        // VMX and FP arithmetic instructions do not access GPRs.
+    } else {
+        known = false
+    }
+
+    out_rw[0] = read_mask
+    out_rw[1] = write_mask
+    if known { 1i32 } else { 0i32 }
+}
+
+// ----------------------------------------------------------------------------
+// 4. Primary-opcode histogram builder
+//
+// Counts the top 6 bits of each big-endian instruction word over `insn_count`
+// instructions into the 64-entry histogram `hist_64` (all 64 slots are zeroed
+// first). Returns `insn_count`, or -1i32 when hist_64 has fewer than 64 slots,
+// insn_count exceeds the non-negative i32 range, or code_be is too short for
+// insn_count instructions (hist_64 untouched on error).
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_count_opcodes_hist(
+    code_be: [u8],
+    insn_count: u32,
+    mut hist_64: [u32],
+) -> i32 {
+    if hist_64.len() < PPU_DECODE_HIST_SLOTS {
+        return -1i32
+    }
+    let count = insn_count.to_u64()
+    if count > 0x7FFFFFFFu64 || count * 4u64 > code_be.len() {
+        return -1i32
+    }
+
+    let j: u64 = 0u64
+    while j < PPU_DECODE_HIST_SLOTS {
+        hist_64[j] = 0u32
+        j += 1u64
+    }
+
+    let i: u64 = 0u64
+    while i < count {
+        let word = std.bytes.load_u32_be(code_be, i * 4u64)
+        let op = (word >> 26u32).to_u64()
+        hist_64[op] = hist_64[op] + 1u32
+        i += 1u64
+    }
+    insn_count.to_i32()
+}

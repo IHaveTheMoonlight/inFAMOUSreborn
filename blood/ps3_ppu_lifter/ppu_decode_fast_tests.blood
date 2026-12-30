@@ -1,0 +1,1113 @@
+namespace ps3_ppu_lifter
+
+// ============================================================================
+// Unit, boundary, OOB and zero-allocation budget tests for
+// ppu_decode_fast.blood.
+//
+// All private helpers are prefixed `ppu_dec_t_` to stay collision-free in the
+// shared ps3_ppu_lifter namespace.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn ppu_dec_t_bit(r: u32) -> u32 {
+    1u32 << (r & 31u32)
+}
+
+@overflow(wrap)
+priv fn ppu_dec_t_put_word(mut buf: [u8], index: u64, word: u32) {
+    std.bytes.store_u32_be_slice(mut buf, index * 4u64, word)
+}
+
+@overflow(wrap)
+priv fn ppu_dec_t_enc_i(rel: i32, aa: bool, lk: bool) -> u32 {
+    let aa_bit: u32 = if aa { 2u32 } else { 0u32 }
+    let lk_bit: u32 = if lk { 1u32 } else { 0u32 }
+    (18u32 << 26u32) | (rel.to_u32() & 0x03FFFFFCu32) | aa_bit | lk_bit
+}
+
+@overflow(wrap)
+priv fn ppu_dec_t_enc_b(bo: u32, bi: u32, rel: i32, aa: bool, lk: bool) -> u32 {
+    let aa_bit: u32 = if aa { 2u32 } else { 0u32 }
+    let lk_bit: u32 = if lk { 1u32 } else { 0u32 }
+    (16u32 << 26u32) | ((bo & 31u32) << 21u32) | ((bi & 31u32) << 16u32) |
+        (rel.to_u32() & 0xFFFCu32) | aa_bit | lk_bit
+}
+
+@overflow(wrap)
+priv fn ppu_dec_t_enc_xl(bo: u32, bi: u32, xo: u32, lk: bool) -> u32 {
+    let lk_bit: u32 = if lk { 1u32 } else { 0u32 }
+    (19u32 << 26u32) | ((bo & 31u32) << 21u32) | ((bi & 31u32) << 16u32) |
+        ((xo & 0x3FFu32) << 1u32) | lk_bit
+}
+
+@overflow(wrap)
+priv fn ppu_dec_t_enc_d(op: u32, rt: u32, ra: u32, imm: i32) -> u32 {
+    (op << 26u32) | ((rt & 31u32) << 21u32) | ((ra & 31u32) << 16u32) |
+        (imm.to_u32() & 0xFFFFu32)
+}
+
+@overflow(wrap)
+priv fn ppu_dec_t_enc_ds(op: u32, rt: u32, ra: u32, disp: i32, sub: u32) -> u32 {
+    (op << 26u32) | ((rt & 31u32) << 21u32) | ((ra & 31u32) << 16u32) |
+        (disp.to_u32() & 0xFFFCu32) | (sub & 3u32)
+}
+
+@overflow(wrap)
+priv fn ppu_dec_t_enc_xo(
+    rt: u32,
+    ra: u32,
+    rb: u32,
+    oe: bool,
+    xo9: u32,
+    rc: bool,
+) -> u32 {
+    let oe_bit: u32 = if oe { 1u32 << 10u32 } else { 0u32 }
+    let rc_bit: u32 = if rc { 1u32 } else { 0u32 }
+    (31u32 << 26u32) | ((rt & 31u32) << 21u32) | ((ra & 31u32) << 16u32) |
+        ((rb & 31u32) << 11u32) | oe_bit | ((xo9 & 0x1FFu32) << 1u32) | rc_bit
+}
+
+@overflow(wrap)
+priv fn ppu_dec_t_enc_x(rs: u32, ra: u32, rb: u32, xo10: u32, rc: bool) -> u32 {
+    let rc_bit: u32 = if rc { 1u32 } else { 0u32 }
+    (31u32 << 26u32) | ((rs & 31u32) << 21u32) | ((ra & 31u32) << 16u32) |
+        ((rb & 31u32) << 11u32) | ((xo10 & 0x3FFu32) << 1u32) | rc_bit
+}
+
+@overflow(wrap)
+priv fn ppu_dec_t_enc_m(
+    op: u32,
+    rs: u32,
+    ra: u32,
+    sh: u32,
+    mb: u32,
+    me: u32,
+    rc: bool,
+) -> u32 {
+    let rc_bit: u32 = if rc { 1u32 } else { 0u32 }
+    (op << 26u32) | ((rs & 31u32) << 21u32) | ((ra & 31u32) << 16u32) |
+        ((sh & 31u32) << 11u32) | ((mb & 31u32) << 6u32) |
+        ((me & 31u32) << 1u32) | rc_bit
+}
+
+@overflow(wrap)
+priv fn ppu_dec_t_enc_md(
+    rs: u32,
+    ra: u32,
+    sh: u32,
+    mb: u32,
+    sub3: u32,
+    rc: bool,
+) -> u32 {
+    let rc_bit: u32 = if rc { 1u32 } else { 0u32 }
+    let sh_lo = sh & 31u32
+    let sh_hi = (sh >> 5u32) & 1u32
+    let mb_lo = mb & 31u32
+    let mb_hi = (mb >> 5u32) & 1u32
+    (30u32 << 26u32) | ((rs & 31u32) << 21u32) | ((ra & 31u32) << 16u32) |
+        (sh_lo << 11u32) | (mb_lo << 6u32) | (mb_hi << 5u32) |
+        ((sub3 & 7u32) << 2u32) | (sh_hi << 1u32) | rc_bit
+}
+
+@overflow(wrap)
+priv fn ppu_dec_t_enc_spr(xo: u32, reg: u32, spr: u32) -> u32 {
+    let enc = ((spr & 0x1Fu32) << 5u32) | ((spr >> 5u32) & 0x1Fu32)
+    (31u32 << 26u32) | ((reg & 31u32) << 21u32) | (enc << 11u32) |
+        ((xo & 0x3FFu32) << 1u32)
+}
+
+@overflow(wrap)
+priv fn ppu_dec_t_check_branch(
+    insn: u32,
+    pc: u32,
+    want_kind: i32,
+    want_target: u32,
+    want_link: u32,
+    want_abs: u32,
+) {
+    let info: [u32; 4] = [0xDEADBEEFu32; 4]
+    let rc = native_ppu_decode_branch_target(insn, pc, mut info)
+    assert rc == want_kind
+    assert info[0] == want_kind.to_u32()
+    assert info[1] == want_target
+    assert info[2] == want_link
+    assert info[3] == want_abs
+}
+
+@overflow(wrap)
+priv fn ppu_dec_t_check_rw(insn: u32, want_read: u32, want_write: u32) {
+    let out: [u32; 2] = [0u32; 2]
+    let rc = native_ppu_insn_gpr_rw_masks(insn, mut out)
+    assert rc == 1i32
+    assert out[0] == want_read
+    assert out[1] == want_write
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ppu_dec_t_zero_alloc_branch(
+    insn: u32,
+    pc: u32,
+    mut out_info: [u32],
+) -> i32 {
+    native_ppu_decode_branch_target(insn, pc, mut out_info)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ppu_dec_t_zero_alloc_scan(
+    code_be: [u8],
+    base_pc: u32,
+    insn_count: u32,
+    mut out_ends: [u32],
+    max_blocks: u32,
+) -> i32 {
+    native_ppu_scan_basic_blocks(
+        code_be,
+        base_pc,
+        insn_count,
+        mut out_ends,
+        max_blocks,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ppu_dec_t_zero_alloc_gpr(insn: u32, mut out_rw: [u32]) -> i32 {
+    native_ppu_insn_gpr_rw_masks(insn, mut out_rw)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ppu_dec_t_zero_alloc_hist(
+    code_be: [u8],
+    insn_count: u32,
+    mut hist_64: [u32],
+) -> i32 {
+    native_ppu_count_opcodes_hist(code_be, insn_count, mut hist_64)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: branch target decoding
+// ----------------------------------------------------------------------------
+
+test "ppu_decode branch uncond forward backward link absolute" {
+    // b +0x100 from 0x10000 -> 0x10100
+    ppu_dec_t_check_branch(
+        ppu_dec_t_enc_i(0x100i32, false, false),
+        0x10000u32,
+        1i32,
+        0x10100u32,
+        0u32,
+        0u32,
+    )
+    // b -0x20 from 0x10020 -> 0x10000 (signed backward displacement)
+    ppu_dec_t_check_branch(
+        ppu_dec_t_enc_i(-0x20i32, false, false),
+        0x10020u32,
+        1i32,
+        0x10000u32,
+        0u32,
+        0u32,
+    )
+    // bl +0x10 from 0x20000 -> 0x20010, LK set
+    ppu_dec_t_check_branch(
+        ppu_dec_t_enc_i(0x10i32, false, true),
+        0x20000u32,
+        1i32,
+        0x20010u32,
+        1u32,
+        0u32,
+    )
+    // ba 0x200 at any PC -> 0x200, AA set
+    ppu_dec_t_check_branch(
+        ppu_dec_t_enc_i(0x200i32, true, false),
+        0x10004u32,
+        1i32,
+        0x200u32,
+        0u32,
+        1u32,
+    )
+    // bla -0x100 absolute sign-extends to 0xFFFFFF00, both AA and LK set
+    ppu_dec_t_check_branch(
+        ppu_dec_t_enc_i(-0x100i32, true, true),
+        0x10004u32,
+        1i32,
+        0xFFFFFF00u32,
+        1u32,
+        1u32,
+    )
+}
+
+test "ppu_decode branch cond forward backward link absolute" {
+    // bc 4, 2, +0x40 from 0x20000 -> 0x20040
+    ppu_dec_t_check_branch(
+        ppu_dec_t_enc_b(4u32, 2u32, 0x40i32, false, false),
+        0x20000u32,
+        2i32,
+        0x20040u32,
+        0u32,
+        0u32,
+    )
+    // bcl 12, 0, -0x10 from 0x20000 -> 0x1FFF0
+    ppu_dec_t_check_branch(
+        ppu_dec_t_enc_b(12u32, 0u32, -0x10i32, false, true),
+        0x20000u32,
+        2i32,
+        0x1FFF0u32,
+        1u32,
+        0u32,
+    )
+    // bca 20, 0, 0x1000 absolute
+    ppu_dec_t_check_branch(
+        ppu_dec_t_enc_b(20u32, 0u32, 0x1000i32, true, false),
+        0x20000u32,
+        2i32,
+        0x1000u32,
+        0u32,
+        1u32,
+    )
+    // bcla 4, 1, -4 absolute -> 0xFFFFFFFC
+    ppu_dec_t_check_branch(
+        ppu_dec_t_enc_b(4u32, 1u32, -4i32, true, true),
+        0x20000u32,
+        2i32,
+        0xFFFFFFFCu32,
+        1u32,
+        1u32,
+    )
+}
+
+test "ppu_decode branch op19 blr bclr bctr bcctr" {
+    // blr / blrl
+    ppu_dec_t_check_branch(
+        ppu_dec_t_enc_xl(20u32, 0u32, 16u32, false),
+        0x10000u32,
+        3i32,
+        0u32,
+        0u32,
+        0u32,
+    )
+    ppu_dec_t_check_branch(
+        ppu_dec_t_enc_xl(20u32, 0u32, 16u32, true),
+        0x10000u32,
+        3i32,
+        0u32,
+        1u32,
+        0u32,
+    )
+    // Conditional bclr / bclrl still decode to kind 3.
+    ppu_dec_t_check_branch(
+        ppu_dec_t_enc_xl(4u32, 2u32, 16u32, false),
+        0x10000u32,
+        3i32,
+        0u32,
+        0u32,
+        0u32,
+    )
+    ppu_dec_t_check_branch(
+        ppu_dec_t_enc_xl(4u32, 2u32, 16u32, true),
+        0x10000u32,
+        3i32,
+        0u32,
+        1u32,
+        0u32,
+    )
+    // bctr / bctrl
+    ppu_dec_t_check_branch(
+        ppu_dec_t_enc_xl(20u32, 0u32, 528u32, false),
+        0x10000u32,
+        4i32,
+        0u32,
+        0u32,
+        0u32,
+    )
+    ppu_dec_t_check_branch(
+        ppu_dec_t_enc_xl(20u32, 0u32, 528u32, true),
+        0x10000u32,
+        4i32,
+        0u32,
+        1u32,
+        0u32,
+    )
+    // Conditional bcctr / bcctrl decode to kind 4.
+    ppu_dec_t_check_branch(
+        ppu_dec_t_enc_xl(4u32, 2u32, 528u32, false),
+        0x10000u32,
+        4i32,
+        0u32,
+        0u32,
+        0u32,
+    )
+    ppu_dec_t_check_branch(
+        ppu_dec_t_enc_xl(4u32, 2u32, 528u32, true),
+        0x10000u32,
+        4i32,
+        0u32,
+        1u32,
+        0u32,
+    )
+}
+
+test "ppu_decode branch non-branch and out_info bounds" {
+    let info: [u32; 4] = [9u32; 4]
+
+    // Non-branch opcodes decode to kind 0 and clear every output slot.
+    assert native_ppu_decode_branch_target(
+        ppu_dec_t_enc_d(14u32, 3u32, 0u32, 1i32),
+        0x10000u32,
+        mut info,
+    ) == 0i32
+    assert info[0] == 0u32
+    assert info[1] == 0u32
+    assert info[2] == 0u32
+    assert info[3] == 0u32
+
+    let info2: [u32; 4] = [7u32; 4]
+    assert native_ppu_decode_branch_target(
+        (17u32 << 26u32) | 2u32,
+        0x10000u32,
+        mut info2,
+    ) == 0i32
+    assert info2[0] == 0u32
+    assert info2[1] == 0u32
+    assert info2[2] == 0u32
+    assert info2[3] == 0u32
+
+    let info3: [u32; 4] = [5u32; 4]
+    assert native_ppu_decode_branch_target(
+        ppu_dec_t_enc_d(32u32, 3u32, 1u32, 0i32),
+        0x10000u32,
+        mut info3,
+    ) == 0i32
+    assert info3[0] == 0u32
+
+    // op 19 non-branch XO (crxor) is also kind 0.
+    let info4: [u32; 4] = [0u32; 4]
+    assert native_ppu_decode_branch_target(
+        ppu_dec_t_enc_xl(0u32, 0u32, 193u32, false),
+        0x10000u32,
+        mut info4,
+    ) == 0i32
+    assert info4[0] == 0u32
+
+    // Too-short out_info returns -1 and leaves the slice untouched.
+    let short: [u32; 3] = [7u32, 8u32, 9u32]
+    assert native_ppu_decode_branch_target(
+        ppu_dec_t_enc_i(0x10i32, false, false),
+        0x10000u32,
+        mut short,
+    ) == -1i32
+    assert short[0] == 7u32
+    assert short[1] == 8u32
+    assert short[2] == 9u32
+
+    let one: [u32; 1] = [42u32]
+    assert native_ppu_decode_branch_target(
+        ppu_dec_t_enc_i(0x10i32, false, false),
+        0x10000u32,
+        mut one,
+    ) == -1i32
+    assert one[0] == 42u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: basic-block end scanner
+// ----------------------------------------------------------------------------
+
+test "ppu_decode scan basic blocks split branches sc blr bctr trap" {
+    let code: [u8; 0x100] = [0u8; 0x100]
+    let addi = ppu_dec_t_enc_d(14u32, 3u32, 3u32, 1i32)
+    let b = ppu_dec_t_enc_i(0x10i32, false, false)
+    let bc = ppu_dec_t_enc_b(4u32, 2u32, 0x10i32, false, false)
+    let sc = (17u32 << 26u32) | 2u32
+    let blr = ppu_dec_t_enc_xl(20u32, 0u32, 16u32, false)
+    let bctr = ppu_dec_t_enc_xl(20u32, 0u32, 528u32, false)
+    let twi = ppu_dec_t_enc_d(3u32, 0u32, 4u32, 0i32)
+
+    ppu_dec_t_put_word(mut code, 0u64, addi)
+    ppu_dec_t_put_word(mut code, 1u64, b)
+    ppu_dec_t_put_word(mut code, 2u64, addi)
+    ppu_dec_t_put_word(mut code, 3u64, bc)
+    ppu_dec_t_put_word(mut code, 4u64, addi)
+    ppu_dec_t_put_word(mut code, 5u64, sc)
+    ppu_dec_t_put_word(mut code, 6u64, addi)
+    ppu_dec_t_put_word(mut code, 7u64, blr)
+    ppu_dec_t_put_word(mut code, 8u64, addi)
+    ppu_dec_t_put_word(mut code, 9u64, bctr)
+    ppu_dec_t_put_word(mut code, 10u64, addi)
+    ppu_dec_t_put_word(mut code, 11u64, twi)
+    ppu_dec_t_put_word(mut code, 12u64, addi)
+    ppu_dec_t_put_word(mut code, 13u64, addi)
+
+    let ends: [u32; 16] = [0u32; 16]
+    let n = native_ppu_scan_basic_blocks(
+        code,
+        0x10000u32,
+        14u32,
+        mut ends,
+        16u32,
+    )
+    assert n == 7i32
+    assert ends[0] == 1u32
+    assert ends[1] == 3u32
+    assert ends[2] == 5u32
+    assert ends[3] == 7u32
+    assert ends[4] == 9u32
+    assert ends[5] == 11u32
+    assert ends[6] == 13u32
+}
+
+test "ppu_decode scan basic blocks trap and non-terminator variants" {
+    let code: [u8; 0x100] = [0u8; 0x100]
+    let addi = ppu_dec_t_enc_d(14u32, 3u32, 3u32, 1i32)
+
+    ppu_dec_t_put_word(mut code, 0u64, addi)
+    ppu_dec_t_put_word(mut code, 1u64, ppu_dec_t_enc_d(2u32, 0u32, 3u32, 0i32)) // tdi
+    ppu_dec_t_put_word(mut code, 2u64, addi)
+    ppu_dec_t_put_word(mut code, 3u64, ppu_dec_t_enc_d(3u32, 0u32, 4u32, 0i32)) // twi
+    ppu_dec_t_put_word(mut code, 4u64, addi)
+    ppu_dec_t_put_word(mut code, 5u64, ppu_dec_t_enc_x(0u32, 5u32, 6u32, 4u32, false)) // tw
+    ppu_dec_t_put_word(mut code, 6u64, addi)
+    ppu_dec_t_put_word(mut code, 7u64, ppu_dec_t_enc_x(0u32, 5u32, 6u32, 68u32, false)) // td
+    ppu_dec_t_put_word(mut code, 8u64, addi)
+    ppu_dec_t_put_word(mut code, 9u64, ppu_dec_t_enc_i(0x10i32, false, true)) // bl
+    ppu_dec_t_put_word(mut code, 10u64, addi)
+    ppu_dec_t_put_word(mut code, 11u64, ppu_dec_t_enc_b(4u32, 0u32, 0x10i32, false, true)) // bcl
+    ppu_dec_t_put_word(mut code, 12u64, addi)
+    ppu_dec_t_put_word(mut code, 13u64, ppu_dec_t_enc_xl(20u32, 0u32, 16u32, true)) // blrl
+    ppu_dec_t_put_word(mut code, 14u64, addi)
+    ppu_dec_t_put_word(mut code, 15u64, ppu_dec_t_enc_xl(20u32, 0u32, 528u32, true)) // bctrl
+    ppu_dec_t_put_word(mut code, 16u64, addi)
+    ppu_dec_t_put_word(mut code, 17u64, ppu_dec_t_enc_xl(0u32, 0u32, 193u32, false)) // crxor
+    ppu_dec_t_put_word(mut code, 18u64, ppu_dec_t_enc_xl(0u32, 0u32, 18u32, false)) // rfid
+    ppu_dec_t_put_word(mut code, 19u64, 17u32 << 26u32) // op17 without sc bit
+    ppu_dec_t_put_word(mut code, 20u64, addi)
+
+    let ends: [u32; 16] = [0u32; 16]
+    let n = native_ppu_scan_basic_blocks(
+        code,
+        0x20000u32,
+        21u32,
+        mut ends,
+        16u32,
+    )
+    assert n == 9i32
+    assert ends[0] == 1u32
+    assert ends[1] == 3u32
+    assert ends[2] == 5u32
+    assert ends[3] == 7u32
+    assert ends[4] == 9u32
+    assert ends[5] == 11u32
+    assert ends[6] == 13u32
+    assert ends[7] == 15u32
+    assert ends[8] == 20u32
+}
+
+test "ppu_decode scan basic blocks empty single capacity and oob" {
+    let code: [u8; 0x40] = [0u8; 0x40]
+    let addi = ppu_dec_t_enc_d(14u32, 3u32, 3u32, 1i32)
+    let b = ppu_dec_t_enc_i(0x10i32, false, false)
+
+    // Empty scan: no ends emitted, output untouched.
+    let untouched: [u32; 4] = [11u32; 4]
+    assert native_ppu_scan_basic_blocks(
+        code,
+        0x1000u32,
+        0u32,
+        mut untouched,
+        4u32,
+    ) == 0i32
+    assert untouched[0] == 11u32
+
+    // Single non-terminator emits trailing end index 0.
+    ppu_dec_t_put_word(mut code, 0u64, addi)
+    let one: [u32; 4] = [0u32; 4]
+    assert native_ppu_scan_basic_blocks(
+        code,
+        0x1000u32,
+        1u32,
+        mut one,
+        4u32,
+    ) == 1i32
+    assert one[0] == 0u32
+
+    // Single terminator emits end index 0 exactly once.
+    ppu_dec_t_put_word(mut code, 0u64, b)
+    let one_term: [u32; 4] = [0u32; 4]
+    assert native_ppu_scan_basic_blocks(
+        code,
+        0x1000u32,
+        1u32,
+        mut one_term,
+        4u32,
+    ) == 1i32
+    assert one_term[0] == 0u32
+
+    // Six consecutive terminators followed by a tail: ends 0..5.
+    let i: u64 = 0u64
+    while i < 5u64 {
+        ppu_dec_t_put_word(mut code, i, b)
+        i += 1u64
+    }
+    ppu_dec_t_put_word(mut code, 5u64, addi)
+
+    // Capacity from out_ends length (2 < max_blocks).
+    let cap2: [u32; 2] = [0u32; 2]
+    assert native_ppu_scan_basic_blocks(
+        code,
+        0x1000u32,
+        6u32,
+        mut cap2,
+        10u32,
+    ) == 2i32
+    assert cap2[0] == 0u32
+    assert cap2[1] == 1u32
+
+    // Capacity from max_blocks (3 < out_ends length).
+    let cap3: [u32; 8] = [0u32; 8]
+    assert native_ppu_scan_basic_blocks(
+        code,
+        0x1000u32,
+        6u32,
+        mut cap3,
+        3u32,
+    ) == 3i32
+    assert cap3[0] == 0u32
+    assert cap3[1] == 1u32
+    assert cap3[2] == 2u32
+
+    // Zero capacity returns 0 without touching output.
+    let zero_cap: [u32; 8] = [77u32; 8]
+    assert native_ppu_scan_basic_blocks(
+        code,
+        0x1000u32,
+        6u32,
+        mut zero_cap,
+        0u32,
+    ) == 0i32
+    assert zero_cap[0] == 77u32
+
+    let empty_out: [u32; 1] = [55u32]
+    assert native_ppu_scan_basic_blocks(
+        code,
+        0x1000u32,
+        6u32,
+        mut empty_out,
+        0u32,
+    ) == 0i32
+    assert empty_out[0] == 55u32
+
+    // Code buffer too short for insn_count: -1, output untouched.
+    let short_code: [u8; 12] = [0u8; 12]
+    let oob_out: [u32; 4] = [33u32; 4]
+    assert native_ppu_scan_basic_blocks(
+        short_code,
+        0x1000u32,
+        4u32,
+        mut oob_out,
+        4u32,
+    ) == -1i32
+    assert oob_out[0] == 33u32
+
+    // Huge insn_count must not overflow the u64 byte-length check.
+    assert native_ppu_scan_basic_blocks(
+        short_code,
+        0x1000u32,
+        0xFFFFFFFFu32,
+        mut oob_out,
+        4u32,
+    ) == -1i32
+    assert oob_out[0] == 33u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: GPR read/write masks
+// ----------------------------------------------------------------------------
+
+test "ppu_decode gpr masks addi li addis r0 zero" {
+    let b0 = ppu_dec_t_bit(0u32)
+    let b3 = ppu_dec_t_bit(3u32)
+    let b4 = ppu_dec_t_bit(4u32)
+    let b5 = ppu_dec_t_bit(5u32)
+    let b6 = ppu_dec_t_bit(6u32)
+
+    // addi r3, r4, 1
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(14u32, 3u32, 4u32, 1i32), b4, b3)
+    // li r3, 1 (addi r3, r0, 1): RA == 0 is the literal zero, not GPR0.
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(14u32, 3u32, 0u32, 1i32), 0u32, b3)
+    // lis r5, 0x1234 (addis r5, r0, 0x1234)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(15u32, 5u32, 0u32, 0x1234i32), 0u32, b5)
+    // addis r5, r6, 0x1234
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(15u32, 5u32, 6u32, 0x1234i32), b6, b5)
+    // li r0, 0 writes GPR0 without reading it.
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(14u32, 0u32, 0u32, 0i32), 0u32, b0)
+    // mulli r3, r4, 5
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(7u32, 3u32, 4u32, 5i32), b4, b3)
+    // subfic r3, r0, 1 reads GPR0 (not r0-as-zero; only addi/addis/base do that)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(8u32, 3u32, 0u32, 1i32), b0, b3)
+    // addic / addic. r3, r4, 1
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(12u32, 3u32, 4u32, 1i32), b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(13u32, 3u32, 4u32, 1i32), b4, b3)
+    // cmpi / cmpli cr0, r4/r5, 1 (CR destination only)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(11u32, 0u32, 4u32, 1i32), b4, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(10u32, 0u32, 5u32, 1i32), b5, 0u32)
+}
+
+test "ppu_decode gpr masks loads stores r0 zero base" {
+    let b0 = ppu_dec_t_bit(0u32)
+    let b1 = ppu_dec_t_bit(1u32)
+    let b3 = ppu_dec_t_bit(3u32)
+    let b4 = ppu_dec_t_bit(4u32)
+    let b5 = ppu_dec_t_bit(5u32)
+    let b6 = ppu_dec_t_bit(6u32)
+    let b7 = ppu_dec_t_bit(7u32)
+    let b8 = ppu_dec_t_bit(8u32)
+
+    // lwz r3, 0(r0): r0 base is literal zero, RT still writes GPR3.
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(32u32, 3u32, 0u32, 0i32), 0u32, b3)
+    // lwz r3, 4(r5)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(32u32, 3u32, 5u32, 4i32), b5, b3)
+    // lwz r0, 0(r6): writes GPR0
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(32u32, 0u32, 6u32, 0i32), b6, b0)
+    // lwzu r3, 4(r5): reads/writes base r5, writes RT r3
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(33u32, 3u32, 5u32, 4i32), b5, b3 | b5)
+    // lwzu r3, 4(r0): RA == 0 invalid update form, still no GPR0 base read
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(33u32, 3u32, 0u32, 4i32), 0u32, b3)
+    // stw r3, 0(r0): store value r3, base r0 is literal zero
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(36u32, 3u32, 0u32, 0i32), b3, 0u32)
+    // stw r0, 0(r0): reads stored value GPR0, no base read
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(36u32, 0u32, 0u32, 0i32), b0, 0u32)
+    // stw r0, 8(r7): reads GPR0 value and base GPR7
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(36u32, 0u32, 7u32, 8i32), b0 | b7, 0u32)
+    // stwu r3, -16(r1): updates r1
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(37u32, 3u32, 1u32, -16i32), b3 | b1, b1)
+    // lbz/lhz/lha/stb/sth base handling
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(34u32, 4u32, 0u32, 1i32), 0u32, b4)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(40u32, 5u32, 1u32, 2i32), b1, b5)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(42u32, 6u32, 0u32, 2i32), 0u32, b6)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(38u32, 7u32, 1u32, 0i32), b7 | b1, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(44u32, 8u32, 0u32, 0i32), b8, 0u32)
+
+    // lmw/stmw range masks and r0 base
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(46u32, 3u32, 1u32, 0i32), b1, 0xFFFFFFF8u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(46u32, 0u32, 0u32, 0i32), 0u32, 0xFFFFFFFFu32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(47u32, 28u32, 0u32, 0i32), 0xF0000000u32, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(47u32, 30u32, 1u32, 0i32), 0xC0000000u32 | b1, 0u32)
+
+    // DS-form ld/ldu/lwa/std/stdu
+    ppu_dec_t_check_rw(ppu_dec_t_enc_ds(58u32, 3u32, 4u32, 8i32, 0u32), b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_ds(58u32, 3u32, 0u32, 8i32, 0u32), 0u32, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_ds(58u32, 3u32, 4u32, 8i32, 1u32), b4, b3 | b4)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_ds(58u32, 3u32, 4u32, 8i32, 2u32), b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_ds(62u32, 3u32, 4u32, 8i32, 0u32), b3 | b4, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_ds(62u32, 3u32, 1u32, -8i32, 1u32), b3 | b1, b1)
+}
+
+test "ppu_decode gpr masks arithmetic logical" {
+    let b3 = ppu_dec_t_bit(3u32)
+    let b4 = ppu_dec_t_bit(4u32)
+    let b5 = ppu_dec_t_bit(5u32)
+
+    // X-form arithmetic (including OE/RC variants and 2-operand forms)
+    ppu_dec_t_check_rw(
+        ppu_dec_t_enc_xo(3u32, 4u32, 5u32, false, 266u32, false),
+        b4 | b5,
+        b3,
+    )
+    ppu_dec_t_check_rw(
+        ppu_dec_t_enc_xo(3u32, 4u32, 5u32, true, 266u32, true),
+        b4 | b5,
+        b3,
+    )
+    // addze/addme/subfze/subfme/neg must not read the RB field.
+    ppu_dec_t_check_rw(
+        ppu_dec_t_enc_xo(3u32, 4u32, 7u32, false, 202u32, false),
+        b4,
+        b3,
+    )
+    ppu_dec_t_check_rw(
+        ppu_dec_t_enc_xo(3u32, 4u32, 7u32, false, 234u32, false),
+        b4,
+        b3,
+    )
+    ppu_dec_t_check_rw(
+        ppu_dec_t_enc_xo(3u32, 4u32, 7u32, false, 200u32, false),
+        b4,
+        b3,
+    )
+    ppu_dec_t_check_rw(
+        ppu_dec_t_enc_xo(3u32, 4u32, 7u32, false, 232u32, false),
+        b4,
+        b3,
+    )
+    ppu_dec_t_check_rw(
+        ppu_dec_t_enc_xo(3u32, 4u32, 7u32, false, 104u32, false),
+        b4,
+        b3,
+    )
+    // subf/mullw/divw/mulld/divd
+    ppu_dec_t_check_rw(
+        ppu_dec_t_enc_xo(3u32, 4u32, 5u32, false, 40u32, false),
+        b4 | b5,
+        b3,
+    )
+    ppu_dec_t_check_rw(
+        ppu_dec_t_enc_xo(3u32, 4u32, 5u32, false, 235u32, false),
+        b4 | b5,
+        b3,
+    )
+    ppu_dec_t_check_rw(
+        ppu_dec_t_enc_xo(3u32, 4u32, 5u32, false, 491u32, false),
+        b4 | b5,
+        b3,
+    )
+    ppu_dec_t_check_rw(
+        ppu_dec_t_enc_xo(3u32, 4u32, 5u32, false, 233u32, false),
+        b4 | b5,
+        b3,
+    )
+    ppu_dec_t_check_rw(
+        ppu_dec_t_enc_xo(3u32, 4u32, 5u32, false, 489u32, false),
+        b4 | b5,
+        b3,
+    )
+
+    // X-form logical RS/RB -> RA
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 5u32, 28u32, false), b4 | b5, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 4u32, 444u32, false), b4, b3) // mr
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 5u32, 316u32, false), b4 | b5, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 5u32, 60u32, false), b4 | b5, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 5u32, 412u32, false), b4 | b5, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 5u32, 476u32, false), b4 | b5, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 5u32, 124u32, false), b4 | b5, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 5u32, 284u32, false), b4 | b5, b3)
+
+    // Single-source logical ops ignore RB
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 7u32, 954u32, false), b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 7u32, 922u32, false), b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 7u32, 986u32, false), b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 7u32, 26u32, false), b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 7u32, 58u32, false), b4, b3)
+
+    // Logical immediates RS -> RA
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(24u32, 4u32, 3u32, 1i32), b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(25u32, 4u32, 3u32, 1i32), b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(26u32, 4u32, 3u32, 1i32), b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(27u32, 4u32, 3u32, 1i32), b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(28u32, 4u32, 3u32, 0xFFi32), b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(29u32, 4u32, 3u32, 0xFFi32), b4, b3)
+
+    // Canonical nop is a known instruction with no GPR effects.
+    ppu_dec_t_check_rw(0x60000000u32, 0u32, 0u32)
+}
+
+test "ppu_decode gpr masks shifts rotates" {
+    let b3 = ppu_dec_t_bit(3u32)
+    let b4 = ppu_dec_t_bit(4u32)
+    let b5 = ppu_dec_t_bit(5u32)
+
+    // 32-bit rotates
+    ppu_dec_t_check_rw(
+        ppu_dec_t_enc_m(21u32, 4u32, 3u32, 2u32, 0u32, 29u32, false),
+        b4,
+        b3,
+    )
+    ppu_dec_t_check_rw(
+        ppu_dec_t_enc_m(20u32, 4u32, 3u32, 2u32, 0u32, 29u32, false),
+        b4 | b3,
+        b3,
+    )
+    ppu_dec_t_check_rw(
+        ppu_dec_t_enc_m(23u32, 4u32, 3u32, 5u32, 0u32, 29u32, false),
+        b4 | b5,
+        b3,
+    )
+
+    // X-form shifts
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 5u32, 24u32, false), b4 | b5, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 5u32, 536u32, false), b4 | b5, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 5u32, 792u32, false), b4 | b5, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 5u32, 27u32, false), b4 | b5, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 5u32, 539u32, false), b4 | b5, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 5u32, 794u32, false), b4 | b5, b3)
+
+    // Immediate shifts ignore RB field (set to 7 as a decoy).
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 7u32, 824u32, false), b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 7u32, 826u32, false), b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 3u32, 7u32, 827u32, false), b4, b3)
+
+    // 64-bit MD-form rotates
+    ppu_dec_t_check_rw(ppu_dec_t_enc_md(4u32, 3u32, 0u32, 0u32, 0u32, false), b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_md(4u32, 3u32, 0u32, 0u32, 1u32, false), b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_md(4u32, 3u32, 0u32, 0u32, 2u32, false), b4, b3)
+    ppu_dec_t_check_rw(
+        ppu_dec_t_enc_md(4u32, 3u32, 0u32, 0u32, 3u32, false),
+        b4 | b3,
+        b3,
+    )
+    // rldimi with SH high bit set (sub4 == 7) still reads/writes RA.
+    ppu_dec_t_check_rw(
+        ppu_dec_t_enc_md(4u32, 3u32, 32u32, 0u32, 3u32, false),
+        b4 | b3,
+        b3,
+    )
+    // rldcl (sub4 == 8) and rldcr (sub4 == 9) use RB as shift count.
+    ppu_dec_t_check_rw(ppu_dec_t_enc_md(4u32, 3u32, 5u32, 0u32, 4u32, false), b4 | b5, b3)
+    ppu_dec_t_check_rw(
+        ppu_dec_t_enc_md(4u32, 3u32, 37u32, 0u32, 4u32, false),
+        b4 | b5,
+        b3,
+    )
+}
+
+test "ppu_decode gpr masks indexed loads stores fp vmx" {
+    let b0 = ppu_dec_t_bit(0u32)
+    let b1 = ppu_dec_t_bit(1u32)
+    let b3 = ppu_dec_t_bit(3u32)
+    let b4 = ppu_dec_t_bit(4u32)
+    let b5 = ppu_dec_t_bit(5u32)
+
+    // lwzx r3, r0, r4: base r0 is zero, RB r4 still reads
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(3u32, 0u32, 4u32, 23u32, false), b4, b3)
+    // lwzx r3, r5, r0: RB r0 is a real GPR read
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(3u32, 5u32, 0u32, 23u32, false), b5 | b0, b3)
+    // lwzux r3, r5, r4 updates r5
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(3u32, 5u32, 4u32, 55u32, false), b5 | b4, b3 | b5)
+    // stwx / stwux
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(3u32, 0u32, 4u32, 151u32, false), b3 | b4, 0u32)
+    ppu_dec_t_check_rw(
+        ppu_dec_t_enc_x(3u32, 5u32, 4u32, 183u32, false),
+        b3 | b5 | b4,
+        b5,
+    )
+    // byte-reversed indexed loads/stores
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(3u32, 0u32, 4u32, 534u32, false), b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(3u32, 0u32, 4u32, 662u32, false), b3 | b4, 0u32)
+    // lwarx / ldarx / stwcx. / stdcx.
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(3u32, 0u32, 4u32, 20u32, false), b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(3u32, 5u32, 4u32, 84u32, false), b5 | b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(3u32, 5u32, 4u32, 150u32, false), b3 | b5 | b4, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(3u32, 0u32, 4u32, 214u32, false), b3 | b4, 0u32)
+    // Other indexed integer loads
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(3u32, 5u32, 4u32, 87u32, false), b5 | b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(3u32, 5u32, 4u32, 279u32, false), b5 | b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(3u32, 5u32, 4u32, 343u32, false), b5 | b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(3u32, 5u32, 4u32, 21u32, false), b5 | b4, b3)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(3u32, 5u32, 4u32, 341u32, false), b5 | b4, b3)
+
+    // D-form FP loads/stores only touch the GPR base (and updated RA)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(50u32, 1u32, 1u32, 16i32), b1, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(50u32, 1u32, 0u32, 16i32), 0u32, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(51u32, 1u32, 1u32, 16i32), b1, b1)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(54u32, 1u32, 1u32, 16i32), b1, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(55u32, 1u32, 1u32, 16i32), b1, b1)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(48u32, 1u32, 0u32, 16i32), 0u32, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(52u32, 1u32, 1u32, 16i32), b1, 0u32)
+
+    // Indexed FP loads/stores
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(1u32, 0u32, 4u32, 535u32, false), b4, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(1u32, 5u32, 4u32, 567u32, false), b5 | b4, b5)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(1u32, 0u32, 4u32, 663u32, false), b4, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(1u32, 5u32, 4u32, 695u32, false), b5 | b4, b5)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(1u32, 0u32, 4u32, 983u32, false), b4, 0u32)
+
+    // VMX loads/stores use the GPR base and index only
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(1u32, 0u32, 4u32, 103u32, false), b4, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(1u32, 5u32, 4u32, 231u32, false), b5 | b4, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(1u32, 5u32, 0u32, 103u32, false), b5 | b0, 0u32)
+
+    // Cache ops
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(0u32, 5u32, 4u32, 1014u32, false), b5 | b4, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(0u32, 0u32, 0u32, 598u32, false), 0u32, 0u32)
+}
+
+test "ppu_decode gpr masks spr branch trap unknown bounds" {
+    let b3 = ppu_dec_t_bit(3u32)
+    let b4 = ppu_dec_t_bit(4u32)
+    let b5 = ppu_dec_t_bit(5u32)
+    let b6 = ppu_dec_t_bit(6u32)
+
+    // SPR moves
+    ppu_dec_t_check_rw(ppu_dec_t_enc_spr(339u32, 3u32, 8u32), 0u32, b3) // mflr r3
+    ppu_dec_t_check_rw(ppu_dec_t_enc_spr(339u32, 4u32, 9u32), 0u32, b4) // mfctr r4
+    ppu_dec_t_check_rw(ppu_dec_t_enc_spr(467u32, 4u32, 9u32), b4, 0u32) // mtctr r4
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(3u32, 0u32, 0u32, 19u32, false), 0u32, b3) // mfcr r3
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(4u32, 0u32, 0u32, 144u32, false), b4, 0u32) // mtcrf r4
+
+    // Branches / syscall / CR-logic / rfid touch no GPRs
+    ppu_dec_t_check_rw(ppu_dec_t_enc_i(0x10i32, false, false), 0u32, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_b(4u32, 2u32, 0x10i32, false, false), 0u32, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_xl(20u32, 0u32, 16u32, false), 0u32, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_xl(20u32, 0u32, 528u32, false), 0u32, 0u32)
+    ppu_dec_t_check_rw((17u32 << 26u32) | 2u32, 0u32, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_xl(0u32, 0u32, 193u32, false), 0u32, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_xl(0u32, 0u32, 18u32, false), 0u32, 0u32)
+
+    // Trap instructions read RA/RB operands (r0 is a real GPR here)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(2u32, 0u32, 5u32, 0i32), b5, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_d(3u32, 0u32, 5u32, 0i32), b5, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(0u32, 5u32, 6u32, 4u32, false), b5 | b6, 0u32)
+    ppu_dec_t_check_rw(ppu_dec_t_enc_x(0u32, 5u32, 6u32, 68u32, false), b5 | b6, 0u32)
+
+    // Unknown opcodes write zero masks and return 0.
+    let unk: [u32; 2] = [0xAAAAAAAAu32; 2]
+    assert native_ppu_insn_gpr_rw_masks(1u32 << 26u32, mut unk) == 0i32
+    assert unk[0] == 0u32
+    assert unk[1] == 0u32
+
+    let unk2: [u32; 2] = [0xBBBBBBBBu32; 2]
+    assert native_ppu_insn_gpr_rw_masks(
+        ppu_dec_t_enc_x(3u32, 4u32, 5u32, 1000u32, false),
+        mut unk2,
+    ) == 0i32
+    assert unk2[0] == 0u32
+    assert unk2[1] == 0u32
+
+    let unk3: [u32; 2] = [0xCCCCCCCCu32; 2]
+    assert native_ppu_insn_gpr_rw_masks(
+        ppu_dec_t_enc_ds(58u32, 3u32, 4u32, 8i32, 3u32),
+        mut unk3,
+    ) == 0i32
+    assert unk3[0] == 0u32
+    assert unk3[1] == 0u32
+
+    // out_rw too short returns -1 and leaves output untouched.
+    let short: [u32; 1] = [123u32]
+    assert native_ppu_insn_gpr_rw_masks(
+        ppu_dec_t_enc_d(14u32, 3u32, 4u32, 1i32),
+        mut short,
+    ) == -1i32
+    assert short[0] == 123u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: primary-opcode histogram
+// ----------------------------------------------------------------------------
+
+test "ppu_decode opcode histogram all 64 slots and counts" {
+    let code: [u8; 0x400] = [0u8; 0x400]
+    let hist: [u32; 64] = [0xFFFFFFFFu32; 64]
+
+    // One instruction for every primary opcode 0..63.
+    let op: u32 = 0u32
+    while op < 64u32 {
+        ppu_dec_t_put_word(
+            mut code,
+            op.to_u64(),
+            (op << 26u32) | 0x123456u32,
+        )
+        op += 1u32
+    }
+    // Extra words: op 18 x3, op 31 x2, op 63 x1 => 70 total instructions.
+    ppu_dec_t_put_word(mut code, 64u64, 18u32 << 26u32)
+    ppu_dec_t_put_word(mut code, 65u64, (18u32 << 26u32) | 1u32)
+    ppu_dec_t_put_word(mut code, 66u64, 18u32 << 26u32)
+    ppu_dec_t_put_word(mut code, 67u64, 31u32 << 26u32)
+    ppu_dec_t_put_word(mut code, 68u64, (31u32 << 26u32) | 2u32)
+    ppu_dec_t_put_word(mut code, 69u64, 63u32 << 26u32)
+
+    let n = native_ppu_count_opcodes_hist(code, 70u32, mut hist)
+    assert n == 70i32
+    let i: u32 = 0u32
+    while i < 64u32 {
+        let want: u32 = if i == 18u32 {
+            4u32
+        } else if i == 31u32 {
+            3u32
+        } else if i == 63u32 {
+            2u32
+        } else {
+            1u32
+        }
+        assert hist[i.to_u64()] == want
+        i += 1u32
+    }
+}
+
+test "ppu_decode opcode histogram empty sentinel oob" {
+    let code: [u8; 16] = [0u8; 16]
+    ppu_dec_t_put_word(mut code, 0u64, 22u32 << 26u32)
+    ppu_dec_t_put_word(mut code, 1u64, 23u32 << 26u32)
+
+    // Empty scan zeroes all 64 slots and returns 0.
+    let hist: [u32; 64] = [0xAAAAAAAAu32; 64]
+    assert native_ppu_count_opcodes_hist(code, 0u32, mut hist) == 0i32
+    let i: u64 = 0u64
+    while i < 64u64 {
+        assert hist[i] == 0u32
+        i += 1u64
+    }
+
+    // Trailing words past insn_count are ignored; sentinel is cleared.
+    let hist2: [u32; 64] = [7u32; 64]
+    assert native_ppu_count_opcodes_hist(code, 1u32, mut hist2) == 1i32
+    assert hist2[22] == 1u32
+    assert hist2[23] == 0u32
+    assert hist2[0] == 0u32
+
+    // Too-short hist slice returns -1 and leaves output untouched.
+    let hist63: [u32; 63] = [9u32; 63]
+    assert native_ppu_count_opcodes_hist(code, 2u32, mut hist63) == -1i32
+    assert hist63[0] == 9u32
+    assert hist63[62] == 9u32
+
+    let hist1: [u32; 1] = [9u32]
+    assert native_ppu_count_opcodes_hist(code, 2u32, mut hist1) == -1i32
+    assert hist1[0] == 9u32
+
+    // Code buffer too short returns -1 and leaves hist untouched.
+    let hist3: [u32; 64] = [0x12345678u32; 64]
+    assert native_ppu_count_opcodes_hist(code, 5u32, mut hist3) == -1i32
+    assert hist3[0] == 0x12345678u32
+
+    // Huge insn_count returns -1 without overflowing and leaves hist untouched.
+    assert native_ppu_count_opcodes_hist(code, 0x80000000u32, mut hist3) == -1i32
+    assert hist3[0] == 0x12345678u32
+    assert native_ppu_count_opcodes_hist(code, 0xFFFFFFFFu32, mut hist3) == -1i32
+    assert hist3[0] == 0x12345678u32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget across all four kernels
+// ----------------------------------------------------------------------------
+
+test "ppu_decode zero allocation budget all kernels" {
+    let code: [u8; 0x100] = [0u8; 0x100]
+    ppu_dec_t_put_word(mut code, 0u64, ppu_dec_t_enc_d(14u32, 3u32, 0u32, 1i32))
+    ppu_dec_t_put_word(mut code, 1u64, ppu_dec_t_enc_i(0x10i32, false, false))
+    ppu_dec_t_put_word(mut code, 2u64, ppu_dec_t_enc_d(36u32, 3u32, 0u32, 0i32))
+    ppu_dec_t_put_word(mut code, 3u64, ppu_dec_t_enc_xl(20u32, 0u32, 16u32, false))
+
+    let info: [u32; 4] = [0u32; 4]
+    assert ppu_dec_t_zero_alloc_branch(
+        ppu_dec_t_enc_i(0x10i32, false, true),
+        0x1000u32,
+        mut info,
+    ) == 1i32
+    assert info[1] == 0x1010u32
+    assert info[2] == 1u32
+
+    let ends: [u32; 8] = [0u32; 8]
+    assert ppu_dec_t_zero_alloc_scan(
+        code,
+        0x1000u32,
+        4u32,
+        mut ends,
+        8u32,
+    ) == 2i32
+    assert ends[0] == 1u32
+    assert ends[1] == 3u32
+
+    let rw: [u32; 2] = [0u32; 2]
+    assert ppu_dec_t_zero_alloc_gpr(
+        ppu_dec_t_enc_d(32u32, 3u32, 0u32, 0i32),
+        mut rw,
+    ) == 1i32
+    assert rw[0] == 0u32
+    assert rw[1] == ppu_dec_t_bit(3u32)
+
+    let hist: [u32; 64] = [0u32; 64]
+    assert ppu_dec_t_zero_alloc_hist(code, 4u32, mut hist) == 4i32
+    assert hist[14] == 1u32
+    assert hist[18] == 1u32
+    assert hist[36] == 1u32
+    assert hist[19] == 1u32
+}

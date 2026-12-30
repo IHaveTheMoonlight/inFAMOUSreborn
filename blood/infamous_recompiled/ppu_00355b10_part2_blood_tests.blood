@@ -1,0 +1,2168 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, branch, bounds and zero-allocation tests for
+// ppu_00355b10_part2_blood.blood (00355B10 tail helpers + 00222D30 phases).
+// ============================================================================
+
+priv const P2T_VM_SIZE: u64 = 0x10000u64
+priv const P2T_FRAME: u32 = 0x4000u32
+priv const P2T_FRAME_U64: u64 = 0x4000u64
+priv const P2T_R30: u32 = 0x8000u32
+priv const P2T_OBJ: u32 = 0x2000u32
+priv const P2T_R28: u32 = 0x2100u32
+priv const P2T_NODE: u32 = 0x5000u32
+priv const P2T_NODE2: u32 = 0x5100u32
+priv const P2T_R21: u32 = 0x2070u32
+priv const P2T_R18: u32 = 0x40D0u32
+
+// ----------------------------------------------------------------------------
+// Guest-memory test helpers (big-endian)
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn p2t_put8(mut vm: [u8], ea: u32, value: u8) {
+    vm[ea.to_u64()] = value
+}
+
+@inline
+@overflow(wrap)
+priv fn p2t_put16(mut vm: [u8], ea: u32, value: u16) {
+    std.bytes.store_u16_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn p2t_put32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn p2t_put64(mut vm: [u8], ea: u32, value: u64) {
+    std.bytes.store_u64_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn p2t_get16(vm: [u8], ea: u32) -> u16 {
+    std.bytes.load_u16_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn p2t_get32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn p2t_get64(vm: [u8], ea: u32) -> u64 {
+    std.bytes.load_u64_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn p2t_fill(mut vm: [u8], value: u8) {
+    let i: u64 = 0u64
+    while i < vm.len() {
+        vm[i] = value
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn p2t_put_vec(mut vm: [u8], ea: u32, w0: u32, w1: u32, w2: u32, w3: u32) {
+    p2t_put32(mut vm, ea, w0)
+    p2t_put32(mut vm, ea.wrapping_add(4u32), w1)
+    p2t_put32(mut vm, ea.wrapping_add(8u32), w2)
+    p2t_put32(mut vm, ea.wrapping_add(12u32), w3)
+}
+
+@inline
+@overflow(wrap)
+priv fn p2t_get_vec(vm: [u8], ea: u32) -> (u32, u32, u32, u32) {
+    (
+        p2t_get32(vm, ea),
+        p2t_get32(vm, ea.wrapping_add(4u32)),
+        p2t_get32(vm, ea.wrapping_add(8u32)),
+        p2t_get32(vm, ea.wrapping_add(12u32)),
+    )
+}
+
+@inline
+@overflow(wrap)
+priv fn p2t_vec(w0: u32, w1: u32, w2: u32, w3: u32) -> simd<u32, 4> {
+    std.simd.u32x4.from_array([w0, w1, w2, w3])
+}
+
+@inline
+@overflow(wrap)
+priv fn p2t_vec_eq(v: simd<u32, 4>, w0: u32, w1: u32, w2: u32, w3: u32) -> bool {
+    let a = std.simd.u32x4.to_array(v)
+    a[0] == w0 && a[1] == w1 && a[2] == w2 && a[3] == w3
+}
+
+@inline
+@overflow(wrap)
+priv fn p2t_mem_vec_eq(vm: [u8], ea: u32, w0: u32, w1: u32, w2: u32, w3: u32) -> bool {
+    let (a, b, c, d) = p2t_get_vec(vm, ea)
+    a == w0 && b == w1 && c == w2 && d == w3
+}
+
+@inline
+@overflow(wrap)
+priv fn p2t_make_cs(base: u64) -> [u64; 18] {
+    let out: [u64; 18] = [0u64; 18]
+    let i: u64 = 0u64
+    while i < 18u64 {
+        out[i] = base + i * 0x100u64
+        i += 1u64
+    }
+    out
+}
+
+@inline
+@overflow(wrap)
+priv fn p2t_make_vectors() -> Ppu00222d30LoopVectors {
+    Ppu00222d30LoopVectors {
+        v0: p2t_vec(0x000000A0u32, 0x000000A1u32, 0x000000A2u32, 0x000000A3u32),
+        v1: p2t_vec(0x000000B0u32, 0x000000B1u32, 0x000000B2u32, 0x000000B3u32),
+        v6: p2t_vec(0x00000060u32, 0x00000061u32, 0x00000062u32, 0x00000063u32),
+        v7: p2t_vec(0x00000070u32, 0x00000071u32, 0x00000072u32, 0x00000073u32),
+        v8: p2t_vec(0x00000080u32, 0x00000081u32, 0x00000082u32, 0x00000083u32),
+        v9: p2t_vec(0x00000090u32, 0x00000091u32, 0x00000092u32, 0x00000093u32),
+        v10: p2t_vec(0x000000A0u32, 0x000000A1u32, 0x000000A2u32, 0x000000A3u32),
+        v11: p2t_vec(0x000000B0u32, 0x000000B1u32, 0x000000B2u32, 0x000000B3u32),
+        v12: p2t_vec(0x000000C0u32, 0x000000C1u32, 0x000000C2u32, 0x000000C3u32),
+        v13: p2t_vec(0x000000D0u32, 0x000000D1u32, 0x000000D2u32, 0x000000D3u32),
+        v26: p2t_vec(0x00000260u32, 0x00000261u32, 0x00000262u32, 0x00000263u32),
+        v27: p2t_vec(0x00000270u32, 0x00000271u32, 0x00000272u32, 0x00000273u32),
+        v28: p2t_vec(0x00000280u32, 0x00000281u32, 0x00000282u32, 0x00000283u32),
+        v29: p2t_vec(0x00000290u32, 0x00000291u32, 0x00000292u32, 0x00000293u32),
+        v30: p2t_vec(0x00000300u32, 0x00000301u32, 0x00000302u32, 0x00000303u32),
+        v31: p2t_vec(0x00000310u32, 0x00000311u32, 0x00000312u32, 0x00000313u32),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn p2t_za_part1(mut vm: [u8]) -> i32 {
+    p2t_put32(mut vm, 0x1000u32 + 0x40u32, 3u32)
+    p2t_put32(mut vm, 0x1000u32 + 0x24u32, 0x12345678u32)
+    let out: [u32; 4] = [0u32; 4]
+    let r0 = native_ppu_00355b10_p2_post_002208e0_update(
+        mut vm,
+        0x1000u32,
+        0x1100u32,
+        0x55AAu32,
+        mut out,
+    )
+    p2t_put32(mut vm, 0x12F8u32, 0x2000u32)
+    p2t_put_vec(mut vm, 0x2040u32, 1u32, 2u32, 3u32, 4u32)
+    p2t_put_vec(mut vm, 0x2050u32, 5u32, 6u32, 7u32, 8u32)
+    p2t_put_vec(mut vm, 0x2060u32, 9u32, 10u32, 11u32, 12u32)
+    p2t_put_vec(mut vm, 0x2070u32, 13u32, 14u32, 15u32, 16u32)
+    let out2: [u32; 4] = [0u32; 4]
+    let r1 = native_ppu_00355b10_p2_select_matrix(
+        mut vm,
+        0x1200u32,
+        0u32,
+        P2T_FRAME,
+        mut out2,
+    )
+    let out3: [u32; 4] = [0u32; 4]
+    let r2 = native_ppu_00355b10_p2_init_identity_matrix_default(
+        mut vm,
+        P2T_FRAME,
+        mut out3,
+    )
+    p2t_put32(mut vm, 0x1300u32, 0xDEADBEEFu32)
+    p2t_put32(mut vm, 0x1304u32, 0x11223344u32)
+    let r3 = native_ppu_00355b10_p2_copy_link_lo(mut vm, 0x1300u32, 0x1310u32)
+    let r4 = native_ppu_00355b10_p2_copy_link_hi(mut vm, 0x1300u32, 0x1310u32)
+    r0 + r1 + r2 + r3 + r4
+}
+
+@budget(max_heap_allocs: 0)
+priv fn p2t_za_core(mut vm: [u8]) -> i32 {
+    p2t_put32(mut vm, 0x374u32, P2T_R30)
+    p2t_put32(mut vm, P2T_OBJ + 0x14u32, P2T_R28)
+    p2t_put32(mut vm, P2T_R28 + 0xC0u32, 0u32)
+    p2t_put32(mut vm, 0x0u32, 0x2400u32)
+    p2t_put32(mut vm, 0x2400u32, 0x1111u32)
+    p2t_put32(mut vm, 0x50u32, 0x2200u32)
+    p2t_put32(mut vm, 0xC4u32, 0x2200u32)
+    p2t_put32(mut vm, 0x2200u32 + 0x1D0u32, 0x13579BDFu32)
+    p2t_put32(mut vm, 0x0Cu32, 0x2300u32)
+    p2t_put32(mut vm, 0x2308u32, 0x3FC00000u32)
+    p2t_put32(mut vm, 0xF4u32, 0x2500u32)
+    p2t_put_vec(mut vm, 0x2500u32, 0x40000000u32, 0x40400000u32, 0x40800000u32, 0x40A00000u32)
+    let cs = p2t_make_cs(0x1000u64)
+    let info = native_ppu_00222d30_prologue(
+        mut vm,
+        P2T_FRAME_U64 + 0x370u64,
+        0x8000u64,
+        P2T_OBJ.to_u64(),
+        0u32,
+        0x00001234u64,
+        cs,
+        p2t_vec(0x260u32, 0x261u32, 0x262u32, 0x263u32),
+        p2t_vec(0x270u32, 0x271u32, 0x272u32, 0x273u32),
+        p2t_vec(0x280u32, 0x281u32, 0x282u32, 0x283u32),
+        p2t_vec(0x290u32, 0x291u32, 0x292u32, 0x293u32),
+        p2t_vec(0x300u32, 0x301u32, 0x302u32, 0x303u32),
+        p2t_vec(0x310u32, 0x311u32, 0x312u32, 0x313u32),
+    )
+    let probe = native_ppu_00222d30_probe_00220308(vm, P2T_FRAME, P2T_OBJ)
+    let ind = native_ppu_00222d30_probe_indirect_call(
+        mut vm,
+        P2T_FRAME,
+        0x8000u64,
+        P2T_OBJ,
+    )
+    let mat = native_ppu_00222d30_select_matrix_after_call(
+        vm,
+        0x3000u32,
+        0u32,
+        0x2600u32,
+    )
+    let after357 = native_ppu_00222d30_load_after_003576c8(vm, P2T_FRAME)
+    let fb = native_ppu_00222d30_build_fallback_matrix(mut vm, P2T_FRAME, P2T_R30)
+    let pnorm = native_ppu_00222d30_load_after_0021c6f8_normal(vm, P2T_FRAME)
+    let pfb = native_ppu_00222d30_load_after_0021c6f8_fallback(vm, P2T_FRAME)
+    let tr = native_ppu_00222d30_simd_transform(
+        mut vm,
+        P2T_FRAME,
+        P2T_R30,
+        p2t_vec(0x3F800000u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0x3F800000u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0x3F800000u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0x3F800000u32),
+    )
+    (if info.status == 0i32 { 1i32 } else { 0i32 })
+        + (if probe.status == 0i32 { 1i32 } else { 0i32 })
+        + (if ind.status == 0i32 { 1i32 } else { 0i32 })
+        + (if mat.status == 0i32 { 1i32 } else { 0i32 })
+        + (if after357.status == 0i32 { 1i32 } else { 0i32 })
+        + (if fb.status == 0i32 { 1i32 } else { 0i32 })
+        + (if pnorm.status == 0i32 { 1i32 } else { 0i32 })
+        + (if pfb.status == 0i32 { 1i32 } else { 0i32 })
+        + (if tr.status == 0i32 { 1i32 } else { 0i32 })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn p2t_za_loop(mut vm: [u8]) -> i32 {
+    p2t_put32(mut vm, 0x0u32, 0x2400u32)
+    p2t_put32(mut vm, 0x2400u32, 0x1111u32)
+    p2t_put32(mut vm, 0x50u32, 0x2200u32)
+    p2t_put32(mut vm, 0xC4u32, 0x2500u32)
+    p2t_put32(mut vm, 0xC8u32, 0x2700u32)
+    p2t_put32(mut vm, 0x2510u32, 0x55667788u32)
+    p2t_put32(mut vm, P2T_R21, P2T_NODE)
+    p2t_put32(mut vm, P2T_NODE + 0x88u32, 0x100u32)
+    p2t_put32(mut vm, P2T_NODE + 0xA0u32, 0u32)
+    p2t_put32(mut vm, P2T_NODE + 0xA4u32, 0u32)
+    p2t_put32(mut vm, P2T_NODE + 0xB0u32, 0u32)
+    p2t_put16(mut vm, P2T_NODE + 0x8Cu32, 0x10u16)
+    p2t_put16(mut vm, P2T_NODE + 0x8Eu32, 0x20u16)
+    p2t_put_vec(mut vm, P2T_FRAME + 0xE0u32, 0x3F800000u32, 0x40000000u32, 0x40400000u32, 0x40800000u32)
+    let setup = native_ppu_00222d30_node_loop_setup(
+        mut vm,
+        P2T_FRAME,
+        1u32,
+        P2T_R30,
+        0x2000u32,
+        0x1000u32,
+        p2t_vec(0xA0u32, 0xA1u32, 0xA2u32, 0xA3u32),
+        p2t_vec(0x60u32, 0x61u32, 0x62u32, 0x63u32),
+        p2t_vec(0x70u32, 0x71u32, 0x72u32, 0x73u32),
+        p2t_vec(0xD0u32, 0xD1u32, 0xD2u32, 0xD3u32),
+        p2t_vec(0x280u32, 0x281u32, 0x282u32, 0x283u32),
+        p2t_vec(0x290u32, 0x291u32, 0x292u32, 0x293u32),
+        p2t_vec(0x300u32, 0x301u32, 0x302u32, 0x303u32),
+        p2t_vec(0x310u32, 0x311u32, 0x312u32, 0x313u32),
+    )
+    let adv = native_ppu_00222d30_node_advance(mut vm, P2T_FRAME)
+    let prep = native_ppu_00222d30_node_prepare(
+        mut vm,
+        P2T_FRAME,
+        P2T_NODE,
+        0u32,
+        1u32,
+        P2T_R30,
+        setup.vectors,
+    )
+    let atom = native_ppu_00222d30_atomic_add_update(
+        mut vm,
+        0x2700u32,
+        0x2600u32,
+        0x2610u32,
+    )
+    let chain = native_ppu_00222d30_chain_count(mut vm, P2T_NODE, atom.old_r25)
+    let plan = native_ppu_00222d30_build_002235c0_plan(
+        mut vm,
+        P2T_FRAME,
+        P2T_NODE,
+        1u32,
+        setup.r17,
+        setup.r18,
+        prep.r19,
+        setup.r21,
+        setup.r22,
+        0x50A0u32,
+        atom.old_r25,
+        chain.r26_old,
+        chain.r27_count,
+        chain.r28_old,
+        chain.gpr12,
+        P2T_R30,
+        prep.f0_bits,
+        atom.cr0,
+    )
+    let post235 = native_ppu_00222d30_post_002235c0(
+        mut vm,
+        P2T_R18,
+        P2T_NODE + 0xB8u32,
+    )
+    let unlink = native_ppu_00222d30_unlink_node(mut vm, P2T_R21, P2T_NODE + 0xA0u32)
+    let post208 = native_ppu_00222d30_post_002208e0(
+        mut vm,
+        P2T_FRAME,
+        0x2200u32,
+        0x1234u32,
+        0x2100u32,
+    )
+    let exitp = native_ppu_00222d30_exit_pre_004ad210(vm, P2T_FRAME, P2T_R21)
+    let cs = p2t_make_cs(0x1000u64)
+    let epi = native_ppu_00222d30_epilogue(
+        vm,
+        P2T_FRAME_U64,
+        1u64,
+        4u32,
+        cs,
+        prep.vectors,
+    )
+    (if setup.status == 0i32 { 1i32 } else { 0i32 })
+        + (if adv.status == 0i32 { 1i32 } else { 0i32 })
+        + (if prep.status == 0i32 { 1i32 } else { 0i32 })
+        + (if atom.status == 0i32 { 1i32 } else { 0i32 })
+        + (if chain.status == 0i32 { 1i32 } else { 0i32 })
+        + (if plan.status == 0i32 { 1i32 } else { 0i32 })
+        + (if post235.status == 0i32 { 1i32 } else { 0i32 })
+        + (if unlink.status == 0i32 { 1i32 } else { 0i32 })
+        + (if post208.status == 0i32 { 1i32 } else { 0i32 })
+        + (if exitp.status == 0i32 { 1i32 } else { 0i32 })
+        + (if epi.status == 0i32 { 1i32 } else { 0i32 })
+}
+
+// ----------------------------------------------------------------------------
+// PART 1 -- 00355B10 tail helpers
+// ----------------------------------------------------------------------------
+
+test "00355b10_p2 post_002208e0 update decrements count and writes pointer" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+    p2t_fill(mut vm, 0xA5u8)
+    p2t_put32(mut vm, 0x1040u32, 3u32)
+    p2t_put32(mut vm, 0x1024u32, 0x12345678u32)
+    let out: [u32; 4] = [0u32; 4]
+    let rc = native_ppu_00355b10_p2_post_002208e0_update(
+        mut vm,
+        0x1000u32,
+        0x1100u32,
+        0x55667788u32,
+        mut out,
+    )
+    assert rc == PPU00355B10_P2_STATUS_OK
+    assert p2t_get32(vm, 0x1040u32) == 2u32
+    assert p2t_get32(vm, 0x1024u32) == 0x55667788u32
+    assert p2t_get32(vm, 0x1100u32) == 0x12345678u32
+    assert out[0] == 0x12345678u32
+    assert out[1] == 2u32
+    assert p2t_get32(vm, 0x1044u32) == 0xA5A5A5A5u32
+    assert p2t_get32(vm, 0x1028u32) == 0xA5A5A5A5u32
+
+    // Wrap decrement 0 -> 0xFFFFFFFF.
+    p2t_put32(mut vm, 0x1040u32, 0u32)
+    p2t_put32(mut vm, 0x1024u32, 0u32)
+    let out2: [u32; 4] = [0u32; 4]
+    let rc2 = native_ppu_00355b10_p2_post_002208e0_update(
+        mut vm,
+        0x1000u32,
+        0x1100u32,
+        0u32,
+        mut out2,
+    )
+    assert rc2 == PPU00355B10_P2_STATUS_OK
+    assert p2t_get32(vm, 0x1040u32) == 0xFFFFFFFFu32
+    assert out2[1] == 0xFFFFFFFFu32
+
+    // OOB and short output slice are clean failures.
+    let short_out: [u32; 1] = [0u32; 1]
+    assert native_ppu_00355b10_p2_post_002208e0_update(
+        mut vm,
+        0x1000u32,
+        0x1100u32,
+        0u32,
+        mut short_out,
+    ) == PPU00355B10_P2_STATUS_OOB
+    let near_end = P2T_VM_SIZE.to_u32() - 2u32
+    assert native_ppu_00355b10_p2_post_002208e0_update(
+        mut vm,
+        near_end,
+        0x1100u32,
+        0u32,
+        mut out2,
+    ) == PPU00355B10_P2_STATUS_OOB
+    assert native_ppu_00355b10_p2_post_002208e0_update(
+        mut vm,
+        0x1000u32,
+        near_end,
+        0u32,
+        mut out2,
+    ) == PPU00355B10_P2_STATUS_OOB
+}
+
+test "00355b10_p2 select_matrix copies aligned table vectors and wraps index" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+    p2t_fill(mut vm, 0x5Au8)
+    p2t_put32(mut vm, 0x12F8u32, 0x2004u32) // unaligned base 0x2004
+    p2t_put_vec(mut vm, 0x2040u32, 1u32, 2u32, 3u32, 4u32)
+    p2t_put_vec(mut vm, 0x2050u32, 5u32, 6u32, 7u32, 8u32)
+    p2t_put_vec(mut vm, 0x2060u32, 9u32, 10u32, 11u32, 12u32)
+    p2t_put_vec(mut vm, 0x2070u32, 13u32, 14u32, 15u32, 16u32)
+    let out: [u32; 4] = [0u32; 4]
+    // r27=0 -> idx=0x40, src=0x2044; frame unaligned 0x4004 -> dest aligned.
+    let rc = native_ppu_00355b10_p2_select_matrix(
+        mut vm,
+        0x1200u32,
+        0u32,
+        0x4004u32,
+        mut out,
+    )
+    assert rc == PPU00355B10_P2_STATUS_OK
+    assert out[0] == 0x4004u32 + 0xE0u32
+    assert p2t_mem_vec_eq(vm, 0x40E0u32, 1u32, 2u32, 3u32, 4u32)
+    assert p2t_mem_vec_eq(vm, 0x40F0u32, 5u32, 6u32, 7u32, 8u32)
+    assert p2t_mem_vec_eq(vm, 0x4100u32, 9u32, 10u32, 11u32, 12u32)
+    assert p2t_mem_vec_eq(vm, 0x4110u32, 13u32, 14u32, 15u32, 16u32)
+    assert vm[0x40E0u64 - 1u64] == 0x5Au8
+    assert vm[0x4120u64] == 0x5Au8
+
+    // r27 = 0xFFFFFFFF -> r27+1 wraps to 0 -> idx 0 -> src 0x2004 -> aligned 0x2000.
+    p2t_put_vec(mut vm, 0x2000u32, 0x101u32, 0x102u32, 0x103u32, 0x104u32)
+    p2t_put_vec(mut vm, 0x2010u32, 0x201u32, 0x202u32, 0x203u32, 0x204u32)
+    p2t_put_vec(mut vm, 0x2020u32, 0x301u32, 0x302u32, 0x303u32, 0x304u32)
+    p2t_put_vec(mut vm, 0x2030u32, 0x401u32, 0x402u32, 0x403u32, 0x404u32)
+    let out2: [u32; 4] = [0u32; 4]
+    let rc2 = native_ppu_00355b10_p2_select_matrix(
+        mut vm,
+        0x1200u32,
+        0xFFFFFFFFu32,
+        P2T_FRAME,
+        mut out2,
+    )
+    assert rc2 == PPU00355B10_P2_STATUS_OK
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0xE0u32, 0x101u32, 0x102u32, 0x103u32, 0x104u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0x110u32, 0x401u32, 0x402u32, 0x403u32, 0x404u32)
+
+    // OOB table slot / source / destination / short out.
+    let short_out: [u32; 0] = []
+    assert native_ppu_00355b10_p2_select_matrix(
+        mut vm,
+        0x1200u32,
+        0u32,
+        P2T_FRAME,
+        mut short_out,
+    ) == PPU00355B10_P2_STATUS_OOB
+    assert native_ppu_00355b10_p2_select_matrix(
+        mut vm,
+        P2T_VM_SIZE.to_u32() - 4u32,
+        0u32,
+        P2T_FRAME,
+        mut out2,
+    ) == PPU00355B10_P2_STATUS_OOB
+    p2t_put32(mut vm, 0x12F8u32, P2T_VM_SIZE.to_u32() - 0x10u32)
+    assert native_ppu_00355b10_p2_select_matrix(
+        mut vm,
+        0x1200u32,
+        0u32,
+        P2T_FRAME,
+        mut out2,
+    ) == PPU00355B10_P2_STATUS_OOB
+    p2t_put32(mut vm, 0x12F8u32, 0x2000u32)
+    assert native_ppu_00355b10_p2_select_matrix(
+        mut vm,
+        0x1200u32,
+        0u32,
+        P2T_VM_SIZE.to_u32() - 0x100u32,
+        mut out2,
+    ) == PPU00355B10_P2_STATUS_OOB
+}
+
+test "00355b10_p2 init_identity_matrix stores canonical and custom rows" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+    p2t_fill(mut vm, 0x3Cu8)
+    let out: [u32; 4] = [0u32; 4]
+    let rc = native_ppu_00355b10_p2_init_identity_matrix_default(
+        mut vm,
+        P2T_FRAME,
+        mut out,
+    )
+    assert rc == PPU00355B10_P2_STATUS_OK
+    assert out[0] == P2T_FRAME + 0xE0u32
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0xE0u32, 0x3F800000u32, 0u32, 0u32, 0u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0xF0u32, 0u32, 0x3F800000u32, 0u32, 0u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0x100u32, 0u32, 0u32, 0x3F800000u32, 0u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0x110u32, 0u32, 0u32, 0u32, 0x3F800000u32)
+    assert vm[(P2T_FRAME + 0xE0u32).to_u64() - 1u64] == 0x3Cu8
+
+    // Custom vectors prove v29/v30/v28 placement and alignment masking.
+    let out2: [u32; 4] = [0u32; 4]
+    let rc2 = native_ppu_00355b10_p2_init_identity_matrix(
+        mut vm,
+        0x4004u32,
+        p2t_vec(0x11u32, 0x12u32, 0x13u32, 0x14u32),
+        p2t_vec(0x21u32, 0x22u32, 0x23u32, 0x24u32),
+        p2t_vec(0x31u32, 0x32u32, 0x33u32, 0x34u32),
+        mut out2,
+    )
+    assert rc2 == PPU00355B10_P2_STATUS_OK
+    assert out2[0] == 0x4004u32 + 0xE0u32
+    assert p2t_mem_vec_eq(vm, 0x40E0u32, 0x3F800000u32, 0u32, 0u32, 0u32)
+    assert p2t_mem_vec_eq(vm, 0x40F0u32, 0x21u32, 0x22u32, 0x23u32, 0x24u32)
+    assert p2t_mem_vec_eq(vm, 0x4100u32, 0x31u32, 0x32u32, 0x33u32, 0x34u32)
+    assert p2t_mem_vec_eq(vm, 0x4110u32, 0x11u32, 0x12u32, 0x13u32, 0x14u32)
+
+    let short_out: [u32; 0] = []
+    assert native_ppu_00355b10_p2_init_identity_matrix_default(
+        mut vm,
+        P2T_FRAME,
+        mut short_out,
+    ) == PPU00355B10_P2_STATUS_OOB
+    assert native_ppu_00355b10_p2_init_identity_matrix_default(
+        mut vm,
+        P2T_VM_SIZE.to_u32() - 0x100u32,
+        mut out2,
+    ) == PPU00355B10_P2_STATUS_OOB
+}
+
+test "00355b10_p2 unlink link field copies preserve neighbor fields" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+    p2t_put32(mut vm, 0x1300u32, 0xDEADBEEFu32)
+    p2t_put32(mut vm, 0x1304u32, 0x11223344u32)
+    p2t_put32(mut vm, 0x1310u32, 0xAAAAAAAAu32)
+    p2t_put32(mut vm, 0x1314u32, 0xBBBBBBBBu32)
+    assert native_ppu_00355b10_p2_copy_link_lo(mut vm, 0x1300u32, 0x1310u32)
+        == PPU00355B10_P2_STATUS_OK
+    assert p2t_get32(vm, 0x1310u32) == 0xDEADBEEFu32
+    assert p2t_get32(vm, 0x1314u32) == 0xBBBBBBBBu32
+    assert native_ppu_00355b10_p2_copy_link_hi(mut vm, 0x1300u32, 0x1310u32)
+        == PPU00355B10_P2_STATUS_OK
+    assert p2t_get32(vm, 0x1310u32) == 0xDEADBEEFu32
+    assert p2t_get32(vm, 0x1314u32) == 0x11223344u32
+    let near_end = P2T_VM_SIZE.to_u32() - 2u32
+    assert native_ppu_00355b10_p2_copy_link_lo(mut vm, near_end, 0x1310u32)
+        == PPU00355B10_P2_STATUS_OOB
+    assert native_ppu_00355b10_p2_copy_link_hi(mut vm, 0x1300u32, near_end)
+        == PPU00355B10_P2_STATUS_OOB
+}
+
+// ----------------------------------------------------------------------------
+// Prologue and call probes
+// ----------------------------------------------------------------------------
+
+test "00355b10_p2 prologue saves frame and dispatches chain branches" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+    let cs = p2t_make_cs(0x1000u64)
+    let v26 = p2t_vec(0x260u32, 0x261u32, 0x262u32, 0x263u32)
+    let v27 = p2t_vec(0x270u32, 0x271u32, 0x272u32, 0x273u32)
+    let v28 = p2t_vec(0x280u32, 0x281u32, 0x282u32, 0x283u32)
+    let v29 = p2t_vec(0x290u32, 0x291u32, 0x292u32, 0x293u32)
+    let v30 = p2t_vec(0x300u32, 0x301u32, 0x302u32, 0x303u32)
+    let v31 = p2t_vec(0x310u32, 0x311u32, 0x312u32, 0x313u32)
+
+    // Branch 1: ld32(r28+0xC0) == 0 -> zero slots, cr0 EQ.
+    p2t_fill(mut vm, 0x77u8)
+    p2t_put32(mut vm, 0x374u32, P2T_R30)
+    p2t_put32(mut vm, P2T_OBJ + 0x14u32, P2T_R28)
+    p2t_put32(mut vm, P2T_R28 + 0xC0u32, 0u32)
+    p2t_put32(mut vm, 0xC4u32, 0x2200u32) // r30-0x7F3C
+    p2t_put32(mut vm, 0x2200u32 + 0x1D0u32, 0x13579BDFu32)
+    let info1 = native_ppu_00222d30_prologue(
+        mut vm,
+        P2T_FRAME_U64 + 0x370u64,
+        0x8000u64,
+        P2T_OBJ.to_u64(),
+        0xCAFEu32,
+        0x0011223344556677u64,
+        cs,
+        v26,
+        v27,
+        v28,
+        v29,
+        v30,
+        v31,
+    )
+    assert info1.status == PPU00222D30_STATUS_OK
+    assert info1.frame_ea == P2T_FRAME
+    assert info1.r1_frame == P2T_FRAME_U64
+    assert info1.r30 == P2T_R30
+    assert info1.r27 == P2T_R28
+    assert info1.r28 == P2T_R28
+    assert info1.r31 == P2T_OBJ
+    assert info1.r9 == 0u32
+    assert info1.r11 == 0xCAFEu32
+    assert info1.cr0 == 2u32
+    assert p2t_get64(vm, P2T_FRAME) == P2T_FRAME_U64 + 0x370u64
+    assert p2t_get64(vm, P2T_FRAME + 0x380u32) == 0x0011223344556677u64
+    assert p2t_get64(vm, P2T_FRAME + 0x2E0u32) == cs[0]
+    assert p2t_get64(vm, P2T_FRAME + 0x338u32) == cs[11]
+    assert p2t_get64(vm, P2T_FRAME + 0x340u32) == cs[12]
+    assert p2t_get64(vm, P2T_FRAME + 0x358u32) == cs[15]
+    assert p2t_get64(vm, P2T_FRAME + 0x360u32) == cs[16]
+    assert p2t_get64(vm, P2T_FRAME + 0x368u32) == cs[17]
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0x270u32, 0x260u32, 0x261u32, 0x262u32, 0x263u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0x2C0u32, 0x310u32, 0x311u32, 0x312u32, 0x313u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0xE0u32, 0u32, 0u32, 0u32, 0u32)
+    assert p2t_get32(vm, P2T_FRAME + 0x248u32) == 0x13579BDFu32
+    assert p2t_get32(vm, P2T_FRAME + 0x240u32) == 0u32
+    assert p2t_get32(vm, P2T_FRAME + 0x244u32) == 0u32
+
+    // Branch 2: r9_c0 != 0 but ld16(r28+0x94) == 0 -> zeros, r9 stays pointer.
+    p2t_fill(mut vm, 0x77u8)
+    p2t_put32(mut vm, 0x374u32, P2T_R30)
+    p2t_put32(mut vm, P2T_OBJ + 0x14u32, P2T_R28)
+    p2t_put32(mut vm, P2T_R28 + 0xC0u32, 0x2300u32)
+    p2t_put16(mut vm, P2T_R28 + 0x94u32, 0u16)
+    p2t_put32(mut vm, 0xC4u32, 0x2200u32)
+    p2t_put32(mut vm, 0x2200u32 + 0x1D0u32, 0x2468ACE0u32)
+    let info2 = native_ppu_00222d30_prologue(
+        mut vm,
+        P2T_FRAME_U64 + 0x370u64,
+        0x8000u64,
+        P2T_OBJ.to_u64(),
+        0xCAFEu32,
+        0x0011223344556677u64,
+        cs,
+        v26,
+        v27,
+        v28,
+        v29,
+        v30,
+        v31,
+    )
+    assert info2.status == PPU00222D30_STATUS_OK
+    assert info2.r9 == 0x2300u32
+    assert info2.r11 == 0xCAFEu32
+    assert info2.cr0 == 2u32
+    assert p2t_get32(vm, P2T_FRAME + 0x240u32) == 0u32
+    assert p2t_get32(vm, P2T_FRAME + 0x244u32) == 0u32
+    assert p2t_get32(vm, P2T_FRAME + 0x248u32) == 0x2468ACE0u32
+
+    // Branch 3: r9_c0 != 0 and ld16 != 0 -> load chain words into slots.
+    p2t_fill(mut vm, 0x77u8)
+    p2t_put32(mut vm, 0x374u32, P2T_R30)
+    p2t_put32(mut vm, P2T_OBJ + 0x14u32, P2T_R28)
+    p2t_put32(mut vm, P2T_R28 + 0xC0u32, 0x2300u32)
+    p2t_put16(mut vm, P2T_R28 + 0x94u32, 1u16)
+    p2t_put32(mut vm, 0x2300u32, 0xAAAABBBBu32)
+    p2t_put32(mut vm, 0x2308u32, 0xCCCCDDDDu32)
+    p2t_put32(mut vm, 0xC4u32, 0x2200u32)
+    p2t_put32(mut vm, 0x2200u32 + 0x1D0u32, 0x2468ACE0u32)
+    let info3 = native_ppu_00222d30_prologue(
+        mut vm,
+        P2T_FRAME_U64 + 0x370u64,
+        0x8000u64,
+        P2T_OBJ.to_u64(),
+        0xCAFEu32,
+        0x0011223344556677u64,
+        cs,
+        v26,
+        v27,
+        v28,
+        v29,
+        v30,
+        v31,
+    )
+    assert info3.status == PPU00222D30_STATUS_OK
+    assert info3.r9 == 0xAAAABBBBu32
+    assert info3.r11 == 0xCCCCDDDDu32
+    assert info3.cr0 == 4u32
+    assert p2t_get32(vm, P2T_FRAME + 0x240u32) == 0xCCCCDDDDu32
+    assert p2t_get32(vm, P2T_FRAME + 0x244u32) == 0xAAAABBBBu32
+
+    // OOB frame and chain reads fail without writes.
+    p2t_fill(mut vm, 0x77u8)
+    let bad_r1_in = P2T_VM_SIZE + 0x100u64
+    let info_oob1 = native_ppu_00222d30_prologue(
+        mut vm,
+        bad_r1_in,
+        0x8000u64,
+        P2T_OBJ.to_u64(),
+        0u32,
+        0u64,
+        cs,
+        v26,
+        v27,
+        v28,
+        v29,
+        v30,
+        v31,
+    )
+    assert info_oob1.status == PPU00222D30_STATUS_OOB
+    assert p2t_get32(vm, 0x374u32) == 0x77777777u32
+    p2t_put32(mut vm, 0x374u32, P2T_R30)
+    p2t_put32(mut vm, P2T_OBJ + 0x14u32, P2T_R28)
+    p2t_put32(mut vm, P2T_R28 + 0xC0u32, 0x2300u32)
+    p2t_put16(mut vm, P2T_R28 + 0x94u32, 1u16)
+    p2t_put32(mut vm, 0x2300u32, 0xAAAABBBBu32)
+    // r30-0x7F3C pointer chain OOB.
+    p2t_put32(mut vm, 0xC4u32, P2T_VM_SIZE.to_u32() - 0x100u32)
+    let info_oob2 = native_ppu_00222d30_prologue(
+        mut vm,
+        P2T_FRAME_U64 + 0x370u64,
+        0x8000u64,
+        P2T_OBJ.to_u64(),
+        0u32,
+        0u64,
+        cs,
+        v26,
+        v27,
+        v28,
+        v29,
+        v30,
+        v31,
+    )
+    assert info_oob2.status == PPU00222D30_STATUS_OOB
+    assert p2t_get64(vm, P2T_FRAME) == 0x7777777777777777u64
+}
+
+test "00355b10_p2 probe 00220308 and indirect call plans" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+    p2t_put32(mut vm, P2T_OBJ + 0x78u32, 0u32)
+    let p0 = native_ppu_00222d30_probe_00220308(vm, P2T_FRAME, P2T_OBJ)
+    assert p0.status == PPU00222D30_STATUS_OK
+    assert !p0.need_call
+    assert p0.arg == 0u32
+    assert p0.gpr4 == P2T_FRAME + 0xE0u32
+    assert p0.cr0 == 2u32
+    assert p0.lr == 0x00222E38u32
+    p2t_put32(mut vm, P2T_OBJ + 0x78u32, 0x1234u32)
+    let p1 = native_ppu_00222d30_probe_00220308(vm, P2T_FRAME, P2T_OBJ)
+    assert p1.need_call
+    assert p1.arg == 0x1234u32
+    assert p1.cr0 == 4u32
+    p2t_put32(mut vm, P2T_OBJ + 0x78u32, 0xFFFFFFFFu32)
+    let p2 = native_ppu_00222d30_probe_00220308(vm, P2T_FRAME, P2T_OBJ)
+    assert p2.need_call
+    assert p2.cr0 == 8u32
+    assert native_ppu_00222d30_probe_00220308(
+        vm,
+        P2T_FRAME,
+        P2T_VM_SIZE.to_u32() - 0x70u32,
+    ).status == PPU00222D30_STATUS_OOB
+
+    // Indirect call fallback when r9+0x180 == 0.
+    p2t_put32(mut vm, P2T_OBJ + 0x34u32, 0x2200u32)
+    p2t_put32(mut vm, 0x2200u32 + 0x180u32, 0u32)
+    p2t_put64(mut vm, P2T_FRAME + 0x28u32, 0x1122334455667788u64)
+    let ind0 = native_ppu_00222d30_probe_indirect_call(
+        mut vm,
+        P2T_FRAME,
+        0x8000u64,
+        P2T_OBJ,
+    )
+    assert ind0.status == PPU00222D30_STATUS_OK
+    assert ind0.fallback
+    assert ind0.cr0 == 2u32
+    assert p2t_get64(vm, P2T_FRAME + 0x28u32) == 0x1122334455667788u64
+
+    // Normal indirect call plan.
+    p2t_put32(mut vm, 0x2200u32 + 0x180u32, 0x2300u32)
+    p2t_put32(mut vm, 0x2200u32 + 0x184u32, 0x42u32)
+    p2t_put32(mut vm, 0x2300u32, 0x2400u32)
+    p2t_put32(mut vm, 0x2400u32 + 8u32, 0x2500u32)
+    p2t_put32(mut vm, 0x2500u32, 0x00123456u32)
+    p2t_put32(mut vm, 0x2504u32, 0x00222222u32)
+    let ind1 = native_ppu_00222d30_probe_indirect_call(
+        mut vm,
+        P2T_FRAME,
+        0x000000000078BFC0u64,
+        P2T_OBJ,
+    )
+    assert ind1.status == PPU00222D30_STATUS_OK
+    assert !ind1.fallback
+    assert ind1.r31_new == 0x2300u32
+    assert ind1.r29 == 0x42u32
+    assert ind1.r9 == 0x2400u32
+    assert ind1.r11 == 0x2500u32
+    assert ind1.target == 0x00123456u32
+    assert ind1.callee_toc == 0x00222222u32
+    assert ind1.saved_toc == 0x000000000078BFC0u64
+    assert ind1.frame_toc_slot_ea == P2T_FRAME + 0x28u32
+    assert ind1.cr0 == 4u32
+    assert p2t_get64(vm, P2T_FRAME + 0x28u32) == 0x000000000078BFC0u64
+
+    // Signed negative object pointer yields CR0 LT.
+    p2t_put32(mut vm, 0x2200u32 + 0x180u32, 0x80000000u32)
+    p2t_put32(mut vm, 0x2200u32 + 0x184u32, 0u32)
+    let ind_oob = native_ppu_00222d30_probe_indirect_call(
+        mut vm,
+        P2T_FRAME,
+        0u64,
+        P2T_OBJ,
+    )
+    assert ind_oob.status == PPU00222D30_STATUS_OOB
+}
+
+// ----------------------------------------------------------------------------
+// Matrix selection, fallback matrix and stack reloads
+// ----------------------------------------------------------------------------
+
+test "00355b10_p2 matrix selection branches and post-call loaders" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+    p2t_fill(mut vm, 0x66u8)
+    p2t_put32(mut vm, 0x2604u32, 3u32)
+    let m3 = native_ppu_00222d30_select_matrix_after_call(
+        vm,
+        0x3000u32,
+        0u32,
+        0x2600u32,
+    )
+    assert m3.status == PPU00222D30_STATUS_OK
+    assert m3.fallback
+    assert m3.cr0 == 2u32
+
+    p2t_put32(mut vm, 0x2604u32, 0u32)
+    let m0 = native_ppu_00222d30_select_matrix_after_call(
+        vm,
+        0x3000u32,
+        0u32,
+        0x2600u32,
+    )
+    assert m0.fallback
+    assert m0.cr0 == 8u32
+
+    p2t_put32(mut vm, 0x2604u32, 0x69u32)
+    let m69 = native_ppu_00222d30_select_matrix_after_call(
+        vm,
+        0x3000u32,
+        0u32,
+        0x2600u32,
+    )
+    assert m69.fallback
+    assert m69.cr0 == 4u32
+
+    // Table path: base 0x3004, r29=0 -> idx 0x40 -> src 0x3044 -> aligned 0x3040.
+    p2t_put32(mut vm, 0x2604u32, 4u32)
+    p2t_put32(mut vm, 0x3000u32 + 0xF8u32, 0x3004u32)
+    p2t_put_vec(mut vm, 0x3040u32, 0x11u32, 0x12u32, 0x13u32, 0x14u32)
+    p2t_put_vec(mut vm, 0x3050u32, 0x21u32, 0x22u32, 0x23u32, 0x24u32)
+    p2t_put_vec(mut vm, 0x3060u32, 0x31u32, 0x32u32, 0x33u32, 0x34u32)
+    p2t_put_vec(mut vm, 0x3070u32, 0x41u32, 0x42u32, 0x43u32, 0x44u32)
+    let m4 = native_ppu_00222d30_select_matrix_after_call(
+        vm,
+        0x3000u32,
+        0u32,
+        0x2600u32,
+    )
+    assert m4.status == PPU00222D30_STATUS_OK
+    assert !m4.fallback
+    assert m4.cr0 == 8u32
+    assert p2t_vec_eq(m4.v17, 0x11u32, 0x12u32, 0x13u32, 0x14u32)
+    assert p2t_vec_eq(m4.v16, 0x21u32, 0x22u32, 0x23u32, 0x24u32)
+    assert p2t_vec_eq(m4.v18, 0x31u32, 0x32u32, 0x33u32, 0x34u32)
+    assert p2t_vec_eq(m4.v15, 0x41u32, 0x42u32, 0x43u32, 0x44u32)
+
+    // r29 wrap and 0x68 boundary.
+    p2t_put_vec(mut vm, 0x3000u32, 0x501u32, 0x502u32, 0x503u32, 0x504u32)
+    p2t_put_vec(mut vm, 0x3010u32, 0x511u32, 0x512u32, 0x513u32, 0x514u32)
+    p2t_put_vec(mut vm, 0x3020u32, 0x521u32, 0x522u32, 0x523u32, 0x524u32)
+    p2t_put_vec(mut vm, 0x3030u32, 0x531u32, 0x532u32, 0x533u32, 0x534u32)
+    p2t_put32(mut vm, 0x2604u32, 0x68u32)
+    let m68 = native_ppu_00222d30_select_matrix_after_call(
+        vm,
+        0x3000u32,
+        0xFFFFFFFFu32,
+        0x2600u32,
+    )
+    assert m68.status == PPU00222D30_STATUS_OK
+    assert !m68.fallback
+    assert m68.cr0 == 2u32
+    assert p2t_vec_eq(m68.v17, 0x501u32, 0x502u32, 0x503u32, 0x504u32)
+    assert p2t_vec_eq(m68.v16, 0x511u32, 0x512u32, 0x513u32, 0x514u32)
+    assert p2t_vec_eq(m68.v18, 0x521u32, 0x522u32, 0x523u32, 0x524u32)
+    assert p2t_vec_eq(m68.v15, 0x531u32, 0x532u32, 0x533u32, 0x534u32)
+
+    // OOB r3+4 and table source.
+    assert native_ppu_00222d30_select_matrix_after_call(
+        vm,
+        0x3000u32,
+        0u32,
+        P2T_VM_SIZE.to_u32() - 2u32,
+    ).status == PPU00222D30_STATUS_OOB
+    p2t_put32(mut vm, 0x2604u32, 4u32)
+    p2t_put32(mut vm, 0x3000u32 + 0xF8u32, P2T_VM_SIZE.to_u32() - 0x10u32)
+    assert native_ppu_00222d30_select_matrix_after_call(
+        vm,
+        0x3000u32,
+        0u32,
+        0x2600u32,
+    ).status == PPU00222D30_STATUS_OOB
+
+    // Loader after func_003576C8.
+    p2t_fill(mut vm, 0x22u8)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x180u32, 0x180u32, 0x181u32, 0x182u32, 0x183u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x190u32, 0x190u32, 0x191u32, 0x192u32, 0x193u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x1A0u32, 0x1A0u32, 0x1A1u32, 0x1A2u32, 0x1A3u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x1B0u32, 0x1B0u32, 0x1B1u32, 0x1B2u32, 0x1B3u32)
+    let ldr = native_ppu_00222d30_load_after_003576c8(vm, P2T_FRAME)
+    assert ldr.status == PPU00222D30_STATUS_OK
+    assert p2t_vec_eq(ldr.v15, 0x1B0u32, 0x1B1u32, 0x1B2u32, 0x1B3u32)
+    assert p2t_vec_eq(ldr.v18, 0x1A0u32, 0x1A1u32, 0x1A2u32, 0x1A3u32)
+    assert p2t_vec_eq(ldr.v16, 0x190u32, 0x191u32, 0x192u32, 0x193u32)
+    assert p2t_vec_eq(ldr.v17, 0x180u32, 0x181u32, 0x182u32, 0x183u32)
+    assert native_ppu_00222d30_load_after_003576c8(
+        vm,
+        P2T_VM_SIZE.to_u32() - 0x100u32,
+    ).status == PPU00222D30_STATUS_OOB
+}
+
+test "00355b10_p2 fallback matrix and post-call stack reloads" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+    p2t_fill(mut vm, 0x44u8)
+    p2t_put32(mut vm, 0x0Cu32, 0x2200u32) // r30-0x7FF4
+    p2t_put32(mut vm, 0x2208u32, 0x3FC00000u32)
+    let fb = native_ppu_00222d30_build_fallback_matrix(mut vm, P2T_FRAME, P2T_R30)
+    assert fb.status == PPU00222D30_STATUS_OK
+    assert fb.r9_ptr == 0x2200u32
+    assert fb.f1_bits == 0x3FC00000u32
+    assert p2t_vec_eq(fb.v0, 1u32, 0u32, 0u32, 0u32)
+    assert p2t_vec_eq(fb.v1, 0u32, 1u32, 0u32, 0u32)
+    assert p2t_vec_eq(fb.v12, 0u32, 0u32, 1u32, 0u32)
+    assert p2t_vec_eq(fb.v13, 0u32, 0u32, 0u32, 1u32)
+    assert p2t_vec_eq(fb.v28, 0u32, 0u32, 0u32, 0x3F800000u32)
+    assert p2t_vec_eq(fb.v29, 0u32, 0u32, 0x3F800000u32, 0u32)
+    assert p2t_vec_eq(fb.v30, 0u32, 0x3F800000u32, 0u32, 0u32)
+    assert p2t_vec_eq(fb.v31, 0x3F800000u32, 0u32, 0u32, 0u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0x130u32, 0u32, 0u32, 0u32, 0x3F800000u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0x100u32, 0x3F800000u32, 0u32, 0u32, 0u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0x120u32, 0u32, 0u32, 0x3F800000u32, 0u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0x110u32, 0u32, 0x3F800000u32, 0u32, 0u32)
+
+    // OOB pointer slot and stack destination.
+    assert native_ppu_00222d30_build_fallback_matrix(
+        mut vm,
+        P2T_FRAME,
+        P2T_VM_SIZE.to_u32() + 0x10u32,
+    ).status == PPU00222D30_STATUS_OOB
+    p2t_put32(mut vm, 0x0Cu32, 0x2200u32)
+    assert native_ppu_00222d30_build_fallback_matrix(
+        mut vm,
+        P2T_VM_SIZE.to_u32() - 0x100u32,
+        P2T_R30,
+    ).status == PPU00222D30_STATUS_OOB
+
+    // Normal post-func_0021C6F8 loader.
+    p2t_put_vec(mut vm, P2T_FRAME + 0x1C0u32, 0x1C0u32, 0x1C1u32, 0x1C2u32, 0x1C3u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x1D0u32, 0x1D0u32, 0x1D1u32, 0x1D2u32, 0x1D3u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x1E0u32, 0x1E0u32, 0x1E1u32, 0x1E2u32, 0x1E3u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x1F0u32, 0x1F0u32, 0x1F1u32, 0x1F2u32, 0x1F3u32)
+    let n = native_ppu_00222d30_load_after_0021c6f8_normal(vm, P2T_FRAME)
+    assert n.status == PPU00222D30_STATUS_OK
+    assert p2t_vec_eq(n.v6, 0x1F0u32, 0x1F1u32, 0x1F2u32, 0x1F3u32)
+    assert p2t_vec_eq(n.v13, 0x1E0u32, 0x1E1u32, 0x1E2u32, 0x1E3u32)
+    assert p2t_vec_eq(n.v7, 0x1D0u32, 0x1D1u32, 0x1D2u32, 0x1D3u32)
+    assert p2t_vec_eq(n.v0, 0x1C0u32, 0x1C1u32, 0x1C2u32, 0x1C3u32)
+
+    // Fallback post-func_0021C6F8 loader.
+    p2t_put_vec(mut vm, P2T_FRAME + 0x140u32, 0x140u32, 0x141u32, 0x142u32, 0x143u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x150u32, 0x150u32, 0x151u32, 0x152u32, 0x153u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x160u32, 0x160u32, 0x161u32, 0x162u32, 0x163u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x170u32, 0x170u32, 0x171u32, 0x172u32, 0x173u32)
+    let f = native_ppu_00222d30_load_after_0021c6f8_fallback(vm, P2T_FRAME)
+    assert f.status == PPU00222D30_STATUS_OK
+    assert p2t_vec_eq(f.v6, 0x170u32, 0x171u32, 0x172u32, 0x173u32)
+    assert p2t_vec_eq(f.v13, 0x160u32, 0x161u32, 0x162u32, 0x163u32)
+    assert p2t_vec_eq(f.v7, 0x150u32, 0x151u32, 0x152u32, 0x153u32)
+    assert p2t_vec_eq(f.v0, 0x140u32, 0x141u32, 0x142u32, 0x143u32)
+    assert native_ppu_00222d30_load_after_0021c6f8_normal(
+        vm,
+        P2T_VM_SIZE.to_u32() - 0x100u32,
+    ).status == PPU00222D30_STATUS_OOB
+    assert native_ppu_00222d30_load_after_0021c6f8_fallback(
+        vm,
+        P2T_VM_SIZE.to_u32() - 0x100u32,
+    ).status == PPU00222D30_STATUS_OOB
+}
+
+// ----------------------------------------------------------------------------
+// SIMD transform block (loc_00222EC0)
+// ----------------------------------------------------------------------------
+
+test "00355b10_p2 simd_transform matches SSE oracle case 1" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+    p2t_fill(mut vm, 0x99u8)
+    p2t_put32(mut vm, 0xF4u32, 0x2500u32) // r30-0x7F0C
+    p2t_put_vec(mut vm, 0x2500u32, 0x40000000u32, 0x40400000u32, 0x40800000u32, 0x40A00000u32)
+    p2t_put32(mut vm, 0x0Cu32, 0x2300u32) // r30-0x7FF4
+    p2t_put32(mut vm, 0x2308u32, 0x3FC00000u32)
+    let tr = native_ppu_00222d30_simd_transform(
+        mut vm,
+        P2T_FRAME,
+        P2T_R30,
+        p2t_vec(0x3F800000u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0x3F800000u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0x3F800000u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0x3F800000u32),
+    )
+    assert tr.status == PPU00222D30_STATUS_OK
+    assert tr.r11_ptr == 0x2300u32
+    assert tr.f1_bits == 0x3FC00000u32
+    assert p2t_vec_eq(tr.v0, 0x7F800000u32, 0x7F800000u32, 0x7F800000u32, 0x7F800000u32)
+    assert p2t_vec_eq(tr.v1, 0xFFC00000u32, 0xFFC00000u32, 0xFFC00000u32, 0u32)
+    assert p2t_vec_eq(tr.v2, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0u32)
+    assert p2t_vec_eq(tr.v3, 0u32, 0u32, 0u32, 0u32)
+    assert p2t_vec_eq(tr.v4, 0u32, 0u32, 0x3F800000u32, 0u32)
+    assert p2t_vec_eq(tr.v5, 0u32, 0u32, 0u32, 0x3F800000u32)
+    assert p2t_vec_eq(tr.v6, 0u32, 0u32, 0x3F800000u32, 0u32)
+    assert p2t_vec_eq(tr.v7, 0xFFC00000u32, 0xFFC00000u32, 0xFFC00000u32, 0u32)
+    assert p2t_vec_eq(tr.v8, 0xFFC00000u32, 0xFFC00000u32, 0xFFC00000u32, 0x3F800000u32)
+    assert p2t_vec_eq(tr.v9, 0u32, 0u32, 0u32, 0u32)
+    assert p2t_vec_eq(tr.v10, 0u32, 0u32, 0u32, 0u32)
+    assert p2t_vec_eq(tr.v11, 0xFFC00000u32, 0xFFC00000u32, 0xFFC00000u32, 0u32)
+    assert p2t_vec_eq(tr.v12, 0u32, 0xBF800000u32, 0u32, 0u32)
+    assert p2t_vec_eq(tr.v13, 0xFFC00000u32, 0xFFC00000u32, 0xFFC00000u32, 0u32)
+    assert p2t_vec_eq(tr.v19, 0x40000000u32, 0x40400000u32, 0x40800000u32, 0x40A00000u32)
+    assert p2t_vec_eq(tr.v28, 0x3F800000u32, 0u32, 0u32, 0u32)
+    assert p2t_vec_eq(tr.v29, 0u32, 0u32, 0u32, 0x3F800000u32)
+    assert p2t_vec_eq(tr.v30, 0u32, 0x3F800000u32, 0u32, 0u32)
+    assert p2t_vec_eq(tr.v31, 0u32, 0u32, 0x3F800000u32, 0u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0x230u32, 0xFFC00000u32, 0xFFC00000u32, 0xFFC00000u32, 0x3F800000u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0x220u32, 0xFFC00000u32, 0xFFC00000u32, 0xFFC00000u32, 0u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0x200u32, 0xFFC00000u32, 0xFFC00000u32, 0xFFC00000u32, 0u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0x210u32, 0xFFC00000u32, 0xFFC00000u32, 0xFFC00000u32, 0u32)
+    assert vm[(P2T_FRAME + 0x200u32).to_u64() - 1u64] == 0x99u8
+    assert vm[(P2T_FRAME + 0x240u32).to_u64()] == 0x99u8
+}
+
+test "00355b10_p2 simd_transform matches SSE oracle case 2 and OOB" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+    p2t_fill(mut vm, 0x11u8)
+    p2t_put32(mut vm, 0xF4u32, 0x2500u32)
+    p2t_put_vec(mut vm, 0x2500u32, 0x41200000u32, 0xBF800000u32, 0x00000000u32, 0x80000000u32)
+    p2t_put32(mut vm, 0x0Cu32, 0x2300u32)
+    p2t_put32(mut vm, 0x2308u32, 0xBF800001u32)
+    let tr = native_ppu_00222d30_simd_transform(
+        mut vm,
+        P2T_FRAME,
+        P2T_R30,
+        p2t_vec(0x3F800000u32, 0x3F000000u32, 0x3E800000u32, 0x3E000000u32),
+        p2t_vec(0xBF000000u32, 0x40000000u32, 0x3F400000u32, 0xBE800000u32),
+        p2t_vec(0x3E800000u32, 0x3F400000u32, 0x40400000u32, 0x3F800000u32),
+        p2t_vec(0xBE000000u32, 0x3F800000u32, 0xBF800000u32, 0x40800000u32),
+    )
+    assert tr.status == PPU00222D30_STATUS_OK
+    assert tr.r11_ptr == 0x2300u32
+    assert tr.f1_bits == 0xBF800001u32
+    assert p2t_vec_eq(tr.v0, 0xBF07F781u32, 0xBF07F781u32, 0xBF07F781u32, 0xBF07F781u32)
+    assert p2t_vec_eq(tr.v1, 0xC0A9F561u32, 0x3F07F781u32, 0u32, 0u32)
+    assert p2t_vec_eq(tr.v2, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0u32)
+    assert p2t_vec_eq(tr.v4, 0x40300000u32, 0xC0700000u32, 0x40AE0000u32, 0u32)
+    assert p2t_vec_eq(tr.v5, 0u32, 0u32, 0u32, 0x3F800000u32)
+    assert p2t_vec_eq(tr.v6, 0x40430000u32, 0xC0740000u32, 0x40C90000u32, 0u32)
+    assert p2t_vec_eq(tr.v7, 0x4169B165u32, 0x3FFEF012u32, 0u32, 0u32)
+    assert p2t_vec_eq(tr.v8, 0xC1841DBEu32, 0xBFFD582Bu32, 0u32, 0x3F800000u32)
+    assert p2t_vec_eq(tr.v10, 0x40700000u32, 0u32, 0x3E000000u32, 0u32)
+    assert p2t_vec_eq(tr.v11, 0x4049D363u32, 0x3D87F781u32, 0u32, 0u32)
+    assert p2t_vec_eq(tr.v12, 0xBF600000u32, 0xC1AE0000u32, 0x3F2E0000u32, 0xBFD80000u32)
+    assert p2t_vec_eq(tr.v13, 0x3FA9F561u32, 0xBE3AF451u32, 0u32, 0u32)
+    assert p2t_vec_eq(tr.v28, 0x3F800000u32, 0x3F000000u32, 0x3E800000u32, 0x3E000000u32)
+    assert p2t_vec_eq(tr.v29, 0xBE000000u32, 0x3F800000u32, 0xBF800000u32, 0x40800000u32)
+    assert p2t_vec_eq(tr.v30, 0xBF000000u32, 0x40000000u32, 0x3F400000u32, 0xBE800000u32)
+    assert p2t_vec_eq(tr.v31, 0x3E800000u32, 0x3F400000u32, 0x40400000u32, 0x3F800000u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0x230u32, 0xC1841DBEu32, 0xBFFD582Bu32, 0u32, 0x3F800000u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0x220u32, 0x3FA9F561u32, 0xBE3AF451u32, 0u32, 0u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0x200u32, 0x4169B165u32, 0x3FFEF012u32, 0u32, 0u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0x210u32, 0x4049D363u32, 0x3D87F781u32, 0u32, 0u32)
+
+    // OOB r30 slot, f1, r19 vector and destination stack leave memory intact.
+    let backup = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let bak = backup.slice_mut(0u64, P2T_VM_SIZE)
+    let _ = std.slice.copy_bytes(mut bak, vm)
+    let tr_oob1 = native_ppu_00222d30_simd_transform(
+        mut vm,
+        P2T_FRAME,
+        P2T_VM_SIZE.to_u32(),
+        p2t_vec(0x3F800000u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0x3F800000u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0x3F800000u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0x3F800000u32),
+    )
+    assert tr_oob1.status == PPU00222D30_STATUS_OOB
+    assert p2t_get32(vm, P2T_FRAME + 0x200u32) == p2t_get32(bak, P2T_FRAME + 0x200u32)
+    p2t_put32(mut vm, 0xF4u32, P2T_VM_SIZE.to_u32() + 4u32)
+    let tr_oob2 = native_ppu_00222d30_simd_transform(
+        mut vm,
+        P2T_FRAME,
+        P2T_R30,
+        p2t_vec(0x3F800000u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0x3F800000u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0x3F800000u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0x3F800000u32),
+    )
+    assert tr_oob2.status == PPU00222D30_STATUS_OOB
+    p2t_put32(mut vm, 0xF4u32, 0x2500u32)
+    p2t_put32(mut vm, 0x0Cu32, P2T_VM_SIZE.to_u32() - 0x4u32)
+    assert native_ppu_00222d30_simd_transform(
+        mut vm,
+        P2T_FRAME,
+        P2T_R30,
+        p2t_vec(0x3F800000u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0x3F800000u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0x3F800000u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0x3F800000u32),
+    ).status == PPU00222D30_STATUS_OOB
+    p2t_put32(mut vm, 0x0Cu32, 0x2300u32)
+    assert native_ppu_00222d30_simd_transform(
+        mut vm,
+        P2T_VM_SIZE.to_u32() - 0x100u32,
+        P2T_R30,
+        p2t_vec(0x3F800000u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0x3F800000u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0x3F800000u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0x3F800000u32),
+    ).status == PPU00222D30_STATUS_OOB
+}
+
+// ----------------------------------------------------------------------------
+// Node loop phases
+// ----------------------------------------------------------------------------
+
+test "00355b10_p2 node_loop_setup unpacks vectors and writes stack state" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+    p2t_fill(mut vm, 0x33u8)
+    p2t_put32(mut vm, 0x0u32, 0x2400u32)
+    p2t_put32(mut vm, 0x2400u32, 0x11223344u32)
+    p2t_put32(mut vm, 0x50u32, 0xABCD1234u32)
+    let setup = native_ppu_00222d30_node_loop_setup(
+        mut vm,
+        P2T_FRAME,
+        1u32,
+        P2T_R30,
+        0x2000u32,
+        0x1000u32,
+        p2t_vec(0xA0u32, 0xA1u32, 0xA2u32, 0xA3u32),
+        p2t_vec(0x60u32, 0x61u32, 0x62u32, 0x63u32),
+        p2t_vec(0x70u32, 0x71u32, 0x72u32, 0x73u32),
+        p2t_vec(0xD0u32, 0xD1u32, 0xD2u32, 0xD3u32),
+        p2t_vec(0x280u32, 0x281u32, 0x282u32, 0x283u32),
+        p2t_vec(0x290u32, 0x291u32, 0x292u32, 0x293u32),
+        p2t_vec(0x300u32, 0x301u32, 0x302u32, 0x303u32),
+        p2t_vec(0x310u32, 0x311u32, 0x312u32, 0x313u32),
+    )
+    assert setup.status == PPU00222D30_STATUS_OK
+    assert setup.r14 == 1u32
+    assert setup.r17 == 1u32
+    assert setup.r18 == P2T_FRAME + 0xD0u32
+    assert setup.r21 == 0x2070u32
+    assert setup.r22 == 0xABCD1234u32
+    assert setup.r27_next == 0x1010u32
+    assert p2t_vec_eq(setup.vectors.v0, 0x70u32, 0x60u32, 0x71u32, 0x61u32)
+    assert p2t_vec_eq(setup.vectors.v1, 0x300u32, 0x280u32, 0x301u32, 0x281u32)
+    assert p2t_vec_eq(setup.vectors.v6, 0x60u32, 0x61u32, 0x62u32, 0x63u32)
+    assert p2t_vec_eq(setup.vectors.v7, 0x70u32, 0x71u32, 0x72u32, 0x73u32)
+    assert p2t_vec_eq(setup.vectors.v8, 0xA2u32, 0xD2u32, 0xA3u32, 0xD3u32)
+    assert p2t_vec_eq(setup.vectors.v9, 0x312u32, 0x292u32, 0x313u32, 0x293u32)
+    assert p2t_vec_eq(setup.vectors.v10, 0x72u32, 0x62u32, 0x73u32, 0x63u32)
+    assert p2t_vec_eq(setup.vectors.v11, 0x302u32, 0x282u32, 0x303u32, 0x283u32)
+    assert p2t_vec_eq(setup.vectors.v12, 0x310u32, 0x290u32, 0x311u32, 0x291u32)
+    assert p2t_vec_eq(setup.vectors.v13, 0xA0u32, 0xD0u32, 0xA1u32, 0xD1u32)
+    assert p2t_vec_eq(setup.vectors.v26, 0x311u32, 0x301u32, 0x291u32, 0x281u32)
+    assert p2t_vec_eq(setup.vectors.v27, 0x312u32, 0x302u32, 0x292u32, 0x282u32)
+    assert p2t_vec_eq(setup.vectors.v28, 0x310u32, 0x300u32, 0x290u32, 0x280u32)
+    assert p2t_vec_eq(setup.vectors.v29, 0xA2u32, 0x72u32, 0xD2u32, 0x62u32)
+    assert p2t_vec_eq(setup.vectors.v30, 0xA1u32, 0x71u32, 0xD1u32, 0x61u32)
+    assert p2t_vec_eq(setup.vectors.v31, 0xA0u32, 0x70u32, 0xD0u32, 0x60u32)
+    assert p2t_get64(vm, P2T_FRAME + 0x260u32) == P2T_FRAME.to_u64() + 0xA0u64
+    assert p2t_get32(vm, P2T_FRAME + 0x250u32) == 0x1120u32
+    assert p2t_get32(vm, P2T_FRAME + 0x24Cu32) == 0x1010u32
+    assert p2t_get32(vm, P2T_FRAME + 0xA4u32) == 0x11223344u32
+    assert p2t_get32(vm, 0x2400u32) == P2T_FRAME + 0xA0u32
+    assert p2t_get32(vm, P2T_FRAME + 0xA0u32) == 0x2070u32
+    assert p2t_get32(vm, P2T_FRAME + 0x254u32) == 0x33333333u32
+
+    // r14 == 0 -> r17 == 0; 0x80000000 and 0xFFFFFFFF -> r17 == 1.
+    let s0 = native_ppu_00222d30_node_loop_setup(
+        mut vm,
+        P2T_FRAME,
+        0u32,
+        P2T_R30,
+        0x2000u32,
+        0x1000u32,
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+    )
+    assert s0.r17 == 0u32
+    let sneg = native_ppu_00222d30_node_loop_setup(
+        mut vm,
+        P2T_FRAME,
+        0x80000000u32,
+        P2T_R30,
+        0x2000u32,
+        0x1000u32,
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+    )
+    assert sneg.r17 == 1u32
+    let sneg2 = native_ppu_00222d30_node_loop_setup(
+        mut vm,
+        P2T_FRAME,
+        0xFFFFFFFFu32,
+        P2T_R30,
+        0x2000u32,
+        0x1000u32,
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+    )
+    assert sneg2.r17 == 1u32
+
+    // OOB globals and stack slots.
+    assert native_ppu_00222d30_node_loop_setup(
+        mut vm,
+        P2T_FRAME,
+        1u32,
+        P2T_VM_SIZE.to_u32() + 0x10u32,
+        0x2000u32,
+        0x1000u32,
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+    ).status == PPU00222D30_STATUS_OOB
+    p2t_put32(mut vm, 0x0u32, P2T_VM_SIZE.to_u32() - 0x2u32)
+    assert native_ppu_00222d30_node_loop_setup(
+        mut vm,
+        P2T_FRAME,
+        1u32,
+        P2T_R30,
+        0x2000u32,
+        0x1000u32,
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+    ).status == PPU00222D30_STATUS_OOB
+    p2t_put32(mut vm, 0x0u32, 0x2400u32)
+    assert native_ppu_00222d30_node_loop_setup(
+        mut vm,
+        P2T_VM_SIZE.to_u32() - 0x100u32,
+        1u32,
+        P2T_R30,
+        0x2000u32,
+        0x1000u32,
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+        p2t_vec(0u32, 0u32, 0u32, 0u32),
+    ).status == PPU00222D30_STATUS_OOB
+}
+
+test "00355b10_p2 node_advance and node_prepare cover skip and normal paths" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+    // Advance: pointer at frame+0xA0 -> node 0x5000.
+    p2t_fill(mut vm, 0x55u8)
+    p2t_put32(mut vm, P2T_FRAME + 0xA0u32, 0x2400u32)
+    p2t_put32(mut vm, 0x2400u32, P2T_NODE)
+    let adv = native_ppu_00222d30_node_advance(mut vm, P2T_FRAME)
+    assert adv.status == PPU00222D30_STATUS_OK
+    assert adv.node == P2T_NODE
+    assert adv.next_link_ea == P2T_NODE + 0xA0u32
+    assert adv.cr0 == 4u32
+    assert !adv.exit_loop
+    assert p2t_get32(vm, P2T_FRAME + 0xA0u32) == P2T_NODE + 0xA0u32
+
+    // Null node advances slot to 0xA0 and signals exit.
+    p2t_put32(mut vm, 0x2400u32, 0u32)
+    p2t_put32(mut vm, P2T_FRAME + 0xA0u32, 0x2400u32)
+    let adv0 = native_ppu_00222d30_node_advance(mut vm, P2T_FRAME)
+    assert adv0.status == PPU00222D30_STATUS_OK
+    assert adv0.exit_loop
+    assert adv0.node == 0u32
+    assert adv0.next_link_ea == 0xA0u32
+    assert adv0.cr0 == 2u32
+    assert p2t_get32(vm, P2T_FRAME + 0xA0u32) == 0xA0u32
+
+    // Negative node pointer wraps +0xA0 and CR0 LT.
+    p2t_put32(mut vm, 0x2400u32, 0xFFFFFFFFu32)
+    p2t_put32(mut vm, P2T_FRAME + 0xA0u32, 0x2400u32)
+    let advn = native_ppu_00222d30_node_advance(mut vm, P2T_FRAME)
+    assert advn.cr0 == 8u32
+    assert advn.next_link_ea == 0x9Fu32
+
+    // OOB slot / cursor.
+    assert native_ppu_00222d30_node_advance(
+        mut vm,
+        P2T_VM_SIZE.to_u32() - 0xA0u32,
+    ).status == PPU00222D30_STATUS_OOB
+    p2t_put32(mut vm, P2T_FRAME + 0xA0u32, P2T_VM_SIZE.to_u32() - 0x2u32)
+    assert native_ppu_00222d30_node_advance(mut vm, P2T_FRAME).status
+        == PPU00222D30_STATUS_OOB
+
+    // Prepare skip path: u16+u32+u16 == 0, no writes, vectors unchanged.
+    p2t_fill(mut vm, 0x55u8)
+    p2t_put32(mut vm, P2T_NODE + 0x88u32, 0u32)
+    p2t_put16(mut vm, P2T_NODE + 0x8Cu32, 0u16)
+    p2t_put16(mut vm, P2T_NODE + 0x8Eu32, 0u16)
+    let lv = p2t_make_vectors()
+    let prep0 = native_ppu_00222d30_node_prepare(
+        mut vm,
+        P2T_FRAME,
+        P2T_NODE,
+        5u32,
+        1u32,
+        P2T_R30,
+        lv,
+    )
+    assert prep0.status == PPU00222D30_STATUS_OK
+    assert prep0.skip
+    assert prep0.r19 == 6u32
+    assert prep0.r11_sum == 0u32
+    assert p2t_vec_eq(prep0.vectors.v0, 0xA0u32, 0xA1u32, 0xA2u32, 0xA3u32)
+    assert p2t_vec_eq(prep0.vectors.v1, 0xB0u32, 0xB1u32, 0xB2u32, 0xB3u32)
+    assert p2t_vec_eq(prep0.vectors.v13, 0xD0u32, 0xD1u32, 0xD2u32, 0xD3u32)
+    assert p2t_get32(vm, P2T_NODE + 0x84u32) == 0x55555555u32
+    assert vm[(P2T_NODE + 0x92u32).to_u64()] == 0x55u8
+    assert p2t_get32(vm, P2T_FRAME + 0xC0u32) == 0x55555555u32
+
+    // Prepare normal path.
+    p2t_fill(mut vm, 0x55u8)
+    p2t_put32(mut vm, P2T_NODE + 0x88u32, 0x100u32)
+    p2t_put16(mut vm, P2T_NODE + 0x8Cu32, 0x10u16)
+    p2t_put16(mut vm, P2T_NODE + 0x8Eu32, 0x20u16)
+    p2t_put32(mut vm, 0xC4u32, 0x2500u32)
+    p2t_put32(mut vm, 0xC8u32, 0x2600u32)
+    p2t_put32(mut vm, 0x2510u32, 0x55667788u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0xE0u32, 0x3F800000u32, 0x40000000u32, 0x40400000u32, 0x40800000u32)
+    let prep1 = native_ppu_00222d30_node_prepare(
+        mut vm,
+        P2T_FRAME,
+        P2T_NODE,
+        5u32,
+        1u32,
+        P2T_R30,
+        lv,
+    )
+    assert prep1.status == PPU00222D30_STATUS_OK
+    assert !prep1.skip
+    assert prep1.r7 == 0x2600u32
+    assert prep1.r10_ea == 0x2600u32
+    assert prep1.r6 == 0x55667788u32
+    assert prep1.r19 == 6u32
+    assert prep1.r11_sum == 0x130u32
+    assert prep1.f0_bits == 0x40400000u32
+    assert p2t_vec_eq(prep1.vectors.v1, 0x3F800000u32, 0x3F800000u32, 0x3F800000u32, 0x3F800000u32)
+    assert p2t_vec_eq(prep1.vectors.v13, 0x40000000u32, 0x40000000u32, 0x40000000u32, 0x40000000u32)
+    assert p2t_vec_eq(prep1.vectors.v0, 0x40400000u32, 0x40400000u32, 0x40400000u32, 0x40400000u32)
+    assert p2t_vec_eq(prep1.vectors.v6, 0x60u32, 0x61u32, 0x62u32, 0x63u32)
+    assert p2t_mem_vec_eq(vm, P2T_NODE + 0x00u32, 0x280u32, 0x281u32, 0x282u32, 0x283u32)
+    assert p2t_mem_vec_eq(vm, P2T_NODE + 0x10u32, 0x260u32, 0x261u32, 0x262u32, 0x263u32)
+    assert p2t_mem_vec_eq(vm, P2T_NODE + 0x20u32, 0x270u32, 0x271u32, 0x272u32, 0x273u32)
+    assert p2t_mem_vec_eq(vm, P2T_NODE + 0x30u32, 0x310u32, 0x311u32, 0x312u32, 0x313u32)
+    assert p2t_mem_vec_eq(vm, P2T_NODE + 0x40u32, 0x300u32, 0x301u32, 0x302u32, 0x303u32)
+    assert p2t_mem_vec_eq(vm, P2T_NODE + 0x50u32, 0x290u32, 0x291u32, 0x292u32, 0x293u32)
+    assert vm[(P2T_NODE + 0x92u32).to_u64()] == 1u8
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0xC0u32, 0x3F800000u32, 0x3F800000u32, 0x3F800000u32, 0x3F800000u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0xB0u32, 0x40000000u32, 0x40000000u32, 0x40000000u32, 0x40000000u32)
+    assert p2t_mem_vec_eq(vm, P2T_FRAME + 0xF0u32, 0x40400000u32, 0x40400000u32, 0x40400000u32, 0x40400000u32)
+    assert p2t_get32(vm, P2T_NODE + 0x78u32) == 0x3F800000u32
+    assert p2t_get32(vm, P2T_NODE + 0x7Cu32) == 0x40000000u32
+    assert p2t_get32(vm, P2T_NODE + 0x80u32) == 0x40400000u32
+    assert p2t_get32(vm, P2T_NODE + 0x84u32) == 6u32
+
+    // Sum wrap and unaligned node masking.
+    p2t_fill(mut vm, 0x55u8)
+    p2t_put32(mut vm, P2T_NODE + 0x88u32, 0xFFFFFFFFu32)
+    p2t_put16(mut vm, P2T_NODE + 0x8Cu32, 0xFFFFu16)
+    p2t_put16(mut vm, P2T_NODE + 0x8Eu32, 2u16)
+    p2t_put32(mut vm, 0xC4u32, 0x2500u32)
+    p2t_put32(mut vm, 0xC8u32, 0x2600u32)
+    p2t_put32(mut vm, 0x2510u32, 0u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0xE0u32, 0x3F800000u32, 0u32, 0u32, 0u32)
+    let prepw = native_ppu_00222d30_node_prepare(
+        mut vm,
+        P2T_FRAME,
+        P2T_NODE,
+        0xFFFFFFFFu32,
+        0u32,
+        P2T_R30,
+        lv,
+    )
+    assert prepw.status == PPU00222D30_STATUS_OK
+    assert prepw.r11_sum == 0x10000u32
+    assert prepw.r7 == 0x00200000u32
+    assert prepw.r19 == 0u32
+    assert vm[(P2T_NODE + 0x92u32).to_u64()] == 0u8
+
+    // Unaligned node: all VMX stores mask their EA with ~0xF.
+    p2t_fill(mut vm, 0x55u8)
+    let node_u = P2T_NODE + 4u32
+    p2t_put32(mut vm, node_u + 0x88u32, 0x100u32)
+    p2t_put16(mut vm, node_u + 0x8Cu32, 0x10u16)
+    p2t_put16(mut vm, node_u + 0x8Eu32, 0x20u16)
+    p2t_put32(mut vm, 0xC4u32, 0x2500u32)
+    p2t_put32(mut vm, 0xC8u32, 0x2600u32)
+    p2t_put32(mut vm, 0x2510u32, 0x55667788u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0xE0u32, 0x3F800000u32, 0x40000000u32, 0x40400000u32, 0x40800000u32)
+    let prepu = native_ppu_00222d30_node_prepare(
+        mut vm,
+        P2T_FRAME,
+        node_u,
+        0u32,
+        1u32,
+        P2T_R30,
+        lv,
+    )
+    assert prepu.status == PPU00222D30_STATUS_OK
+    assert !prepu.skip
+    assert p2t_mem_vec_eq(vm, 0x5000u32, 0x280u32, 0x281u32, 0x282u32, 0x283u32)
+    assert p2t_mem_vec_eq(vm, 0x5010u32, 0x260u32, 0x261u32, 0x262u32, 0x263u32)
+    assert p2t_mem_vec_eq(vm, 0x5020u32, 0x270u32, 0x271u32, 0x272u32, 0x273u32)
+    assert p2t_mem_vec_eq(vm, 0x5030u32, 0x310u32, 0x311u32, 0x312u32, 0x313u32)
+    assert p2t_mem_vec_eq(vm, 0x5040u32, 0x300u32, 0x301u32, 0x302u32, 0x303u32)
+    assert p2t_mem_vec_eq(vm, 0x5050u32, 0x290u32, 0x291u32, 0x292u32, 0x293u32)
+    assert vm[(node_u + 0x92u32).to_u64()] == 1u8
+    assert p2t_get32(vm, node_u + 0x78u32) == 0x3F800000u32
+    assert p2t_get32(vm, node_u + 0x7Cu32) == 0x40000000u32
+    assert p2t_get32(vm, node_u + 0x80u32) == 0x40400000u32
+    assert p2t_get32(vm, node_u + 0x84u32) == 1u32
+
+    // OOB reads/writes fail cleanly.
+    p2t_put16(mut vm, P2T_NODE + 0x8Cu32, 0x10u16)
+    p2t_put32(mut vm, P2T_NODE + 0x88u32, 0x100u32)
+    p2t_put16(mut vm, P2T_NODE + 0x8Eu32, 0x20u16)
+    p2t_put32(mut vm, 0xC4u32, P2T_VM_SIZE.to_u32() - 0x8u32)
+    assert native_ppu_00222d30_node_prepare(
+        mut vm,
+        P2T_FRAME,
+        P2T_NODE,
+        0u32,
+        1u32,
+        P2T_R30,
+        lv,
+    ).status == PPU00222D30_STATUS_OOB
+}
+
+test "00355b10_p2 atomic_add_update branches and wrapping add" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+    p2t_fill(mut vm, 0x77u8)
+    p2t_put32(mut vm, 0x2700u32, 0x10u32)
+    let a = native_ppu_00222d30_atomic_add_update(
+        mut vm,
+        0x2700u32,
+        0x80000000u32,
+        0x80000010u32,
+    )
+    assert a.status == PPU00222D30_STATUS_OK
+    assert a.old_r25 == 0x10u32
+    assert a.new_r11 == 0x80000010u32
+    assert !a.skip_node
+    assert a.cr0 == 4u32
+    assert a.r0 == 0u32
+    assert !a.lt_flag
+    assert p2t_get32(vm, 0x2700u32) == 0x80000010u32
+
+    // Unsigned gpr6 < new_r11 sets flag and skips.
+    p2t_put32(mut vm, 0x2700u32, 0x10u32)
+    let a_lt = native_ppu_00222d30_atomic_add_update(
+        mut vm,
+        0x2700u32,
+        0x80000000u32,
+        0x10u32,
+    )
+    assert a_lt.skip_node
+    assert a_lt.lt_flag
+    assert a_lt.r0 == 1u32
+    assert a_lt.cr0 == 4u32
+
+    // r7 == 0 produces bit 1 -> skip.
+    p2t_put32(mut vm, 0x2700u32, 0x10u32)
+    let a_zero = native_ppu_00222d30_atomic_add_update(
+        mut vm,
+        0x2700u32,
+        0u32,
+        0x10u32,
+    )
+    assert a_zero.skip_node
+    assert a_zero.r0 == 1u32
+    assert a_zero.new_r11 == 0x10u32
+    assert p2t_get32(vm, 0x2700u32) == 0x10u32
+
+    // Old value zero -> skip with CR0 EQ.
+    p2t_put32(mut vm, 0x2700u32, 0u32)
+    let a_old0 = native_ppu_00222d30_atomic_add_update(
+        mut vm,
+        0x2700u32,
+        0x80000000u32,
+        0x80000000u32,
+    )
+    assert a_old0.skip_node
+    assert a_old0.r0 == 0u32
+    assert a_old0.cr0 == 2u32
+    assert p2t_get32(vm, 0x2700u32) == 0x80000000u32
+
+    // Wrapping add and negative old value -> CR0 LT, proceed.
+    p2t_put32(mut vm, 0x2700u32, 0xFFFFFFFFu32)
+    let a_wrap = native_ppu_00222d30_atomic_add_update(
+        mut vm,
+        0x2700u32,
+        0x80000000u32,
+        0x7FFFFFFFu32,
+    )
+    assert a_wrap.status == PPU00222D30_STATUS_OK
+    assert a_wrap.new_r11 == 0x7FFFFFFFu32
+    assert !a_wrap.skip_node
+    assert a_wrap.cr0 == 8u32
+    assert p2t_get32(vm, 0x2700u32) == 0x7FFFFFFFu32
+
+    // r7 = 1 still has bit 0 (not zero) -> proceeds if other checks pass.
+    p2t_put32(mut vm, 0x2700u32, 0x10u32)
+    let a_one = native_ppu_00222d30_atomic_add_update(
+        mut vm,
+        0x2700u32,
+        1u32,
+        0x11u32,
+    )
+    assert !a_one.skip_node
+    assert p2t_get32(vm, 0x2700u32) == 0x11u32
+
+    assert native_ppu_00222d30_atomic_add_update(
+        mut vm,
+        P2T_VM_SIZE.to_u32() - 2u32,
+        1u32,
+        1u32,
+    ).status == PPU00222D30_STATUS_OOB
+}
+
+test "00355b10_p2 chain_count walks links and wraps offset math" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+    p2t_fill(mut vm, 0x66u8)
+    p2t_put32(mut vm, P2T_NODE + 0xB0u32, 0u32)
+    p2t_put32(mut vm, P2T_NODE + 0xACu32, 0x11112222u32)
+    let c0 = native_ppu_00222d30_chain_count(mut vm, P2T_NODE, 0x33334444u32)
+    assert c0.status == PPU00222D30_STATUS_OK
+    assert c0.r27_count == 0u32
+    assert c0.gpr12 == 0u32
+    assert c0.r28_old == 0u32
+    assert c0.r26_old == 0x11112222u32
+    assert p2t_get32(vm, P2T_NODE + 0xACu32) == 0x33334444u32
+
+    // Three-node chain.
+    p2t_put32(mut vm, P2T_NODE + 0xB0u32, 0x6000u32)
+    p2t_put32(mut vm, P2T_NODE + 0xACu32, 0xAAAABBBBu32)
+    p2t_put32(mut vm, 0x6000u32 + 0x2Cu32, 0x6100u32)
+    p2t_put32(mut vm, 0x6100u32 + 0x2Cu32, 0x6200u32)
+    p2t_put32(mut vm, 0x6200u32 + 0x2Cu32, 0u32)
+    let c3 = native_ppu_00222d30_chain_count(mut vm, P2T_NODE, 0x55556666u32)
+    assert c3.status == PPU00222D30_STATUS_OK
+    assert c3.r27_count == 3u32
+    assert c3.gpr12 == 0x90u32
+    assert c3.r28_old == 0x6000u32
+    assert c3.r26_old == 0xAAAABBBBu32
+    assert p2t_get32(vm, P2T_NODE + 0xACu32) == 0x55556666u32
+
+    // OOB in chain traversal leaves node+0xAC untouched.
+    p2t_put32(mut vm, P2T_NODE + 0xACu32, 0x12345678u32)
+    p2t_put32(mut vm, 0x6000u32 + 0x2Cu32, P2T_VM_SIZE.to_u32() - 0x10u32)
+    let coob = native_ppu_00222d30_chain_count(mut vm, P2T_NODE, 0x9999u32)
+    assert coob.status == PPU00222D30_STATUS_OOB
+    assert p2t_get32(vm, P2T_NODE + 0xACu32) == 0x12345678u32
+}
+
+test "00355b10_p2 build_002235c0 plan writes stack slice and args" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+    p2t_fill(mut vm, 0x88u8)
+    p2t_put32(mut vm, P2T_FRAME + 0x240u32, 0xAAAA0001u32)
+    p2t_put32(mut vm, P2T_FRAME + 0x244u32, 0xBBBB0002u32)
+    p2t_put32(mut vm, P2T_FRAME + 0x248u32, 0xCCCC0003u32)
+    p2t_put32(mut vm, P2T_FRAME + 0x24Cu32, 0xDDDD0004u32)
+    p2t_put32(mut vm, P2T_FRAME + 0x250u32, 0xEEEE0005u32)
+    p2t_put32(mut vm, P2T_NODE + 0xB4u32, 0x12345678u32)
+    p2t_put32(mut vm, 0xF8u32, 0x0BADF00Du32)
+    let plan = native_ppu_00222d30_build_002235c0_plan(
+        mut vm,
+        P2T_FRAME,
+        P2T_NODE,
+        0x77u32,
+        1u32,
+        P2T_R18,
+        6u32,
+        0x2070u32,
+        0xABCD1234u32,
+        P2T_NODE + 0xA0u32,
+        0x99u32,
+        0x42u32,
+        0x80000001u32,
+        0x55u32,
+        0x90u32,
+        P2T_R30,
+        0x40400000u32,
+        4u32,
+    )
+    assert plan.status == PPU00222D30_STATUS_OK
+    assert plan.lr == 0x0022326Cu32
+    assert plan.gpr3 == P2T_R18
+    assert plan.gpr4 == 0x0BADF00Du32
+    assert plan.gpr5 == 0xDDDD0004u32
+    assert plan.gpr6 == 0xEEEE0005u32
+    assert plan.gpr7 == P2T_NODE
+    assert plan.gpr8 == 0xCCCC0003u32
+    assert plan.gpr9 == 0x77u32
+    assert plan.gpr10 == 0x12345678u32
+    assert plan.gpr11 == 0xAAAA0001u32
+    assert plan.gpr12 == 0x90u32
+    assert plan.gpr14 == 0x77u32
+    assert plan.gpr15 == 0x20u32
+    assert plan.gpr16 == 0x10u32
+    assert plan.gpr17 == 1u32
+    assert plan.gpr18 == P2T_R18
+    assert plan.gpr19 == 6u32
+    assert plan.gpr20 == 0u32
+    assert plan.gpr21 == 0x2070u32
+    assert plan.gpr22 == 0xABCD1234u32
+    assert plan.gpr23 == P2T_NODE + 0xA0u32
+    assert plan.gpr24 == P2T_NODE
+    assert plan.gpr25 == 0x99u32
+    assert plan.gpr26 == 0x42u32
+    assert plan.gpr27 == 0xFFFFFFFF80000001u64
+    assert plan.gpr28 == 0x55u32
+    assert plan.gpr29 == P2T_NODE + 0xB8u32
+    assert plan.gpr31 == P2T_NODE
+    assert plan.fpr0_bits == 0x40400000u32
+    assert plan.cr0 == 4u32
+    assert plan.node_ea == P2T_NODE
+    assert plan.node_b8_ea == P2T_NODE + 0xB8u32
+    assert p2t_get16(vm, P2T_NODE + 0x90u32) == 0x0090u16
+    assert p2t_get32(vm, P2T_NODE + 0xB0u32) == 0u32
+    assert p2t_get32(vm, P2T_NODE + 0xB4u32) == 0u32
+    assert p2t_get64(vm, P2T_FRAME + 0x70u32) == 0xBBBB0002u64
+    assert p2t_get64(vm, P2T_FRAME + 0x78u32) == 0xAAAA0001u64
+    assert p2t_get64(vm, P2T_FRAME + 0x80u32) == 0x55u64
+    assert p2t_get64(vm, P2T_FRAME + 0x88u32) == 0xFFFFFFFF80000001u64
+    assert p2t_get64(vm, P2T_FRAME + 0x90u32) == 0x42u64
+    assert p2t_get64(vm, P2T_FRAME + 0x98u32) == 0x99u64
+
+    // OOB frame slot / node slot / TOC slot fail without writes.
+    p2t_put32(mut vm, P2T_FRAME + 0x244u32, 0xCAFEBABEu32)
+    assert native_ppu_00222d30_build_002235c0_plan(
+        mut vm,
+        P2T_VM_SIZE.to_u32() - 0x80u32,
+        P2T_NODE,
+        0x77u32,
+        1u32,
+        P2T_R18,
+        6u32,
+        0x2070u32,
+        0xABCD1234u32,
+        P2T_NODE + 0xA0u32,
+        0x99u32,
+        0x42u32,
+        0u32,
+        0x55u32,
+        0u32,
+        P2T_R30,
+        0u32,
+        4u32,
+    ).status == PPU00222D30_STATUS_OOB
+    assert p2t_get32(vm, P2T_FRAME + 0x244u32) == 0xCAFEBABEu32
+    assert native_ppu_00222d30_build_002235c0_plan(
+        mut vm,
+        P2T_FRAME,
+        P2T_NODE,
+        0x77u32,
+        1u32,
+        P2T_R18,
+        6u32,
+        0x2070u32,
+        0xABCD1234u32,
+        P2T_NODE + 0xA0u32,
+        0x99u32,
+        0x42u32,
+        0u32,
+        0x55u32,
+        0u32,
+        0x18000u32,
+        0u32,
+        4u32,
+    ).status == PPU00222D30_STATUS_OOB
+}
+
+test "00355b10_p2 post_002235c0 copy and unlink_node branches" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+    p2t_fill(mut vm, 0x44u8)
+    p2t_put64(mut vm, P2T_R18, 0x1122334455667788u64)
+    p2t_put32(mut vm, P2T_R18 + 8u32, 5u32)
+    let pc = native_ppu_00222d30_post_002235c0(mut vm, P2T_R18, P2T_NODE + 0xB8u32)
+    assert pc.status == PPU00222D30_STATUS_OK
+    assert pc.r0 == 5u32
+    assert pc.continue_loop
+    assert pc.cr0 == 4u32
+    assert p2t_get64(vm, P2T_NODE + 0xB8u32) == 0x1122334455667788u64
+    assert p2t_get32(vm, P2T_NODE + 0xC0u32) == 5u32
+    assert p2t_get32(vm, P2T_NODE + 0xC4u32) == 0x44444444u32
+
+    p2t_put32(mut vm, P2T_R18 + 8u32, 0xFFFFFFFFu32)
+    let pc2 = native_ppu_00222d30_post_002235c0(mut vm, P2T_R18, P2T_NODE + 0xB8u32)
+    assert pc2.status == PPU00222D30_STATUS_OK
+    assert !pc2.continue_loop
+    assert pc2.cr0 == 2u32
+    assert p2t_get32(vm, P2T_NODE + 0xC0u32) == 0xFFFFFFFFu32
+    assert native_ppu_00222d30_post_002235c0(
+        mut vm,
+        P2T_VM_SIZE.to_u32() - 0x4u32,
+        P2T_NODE + 0xB8u32,
+    ).status == PPU00222D30_STATUS_OOB
+
+    // Unlink both links null.
+    p2t_fill(mut vm, 0x55u8)
+    p2t_put32(mut vm, P2T_R21, 0xAAAAu32)
+    p2t_put32(mut vm, P2T_R21 + 4u32, 0xBBBBu32)
+    p2t_put32(mut vm, P2T_NODE + 0xA0u32, 0u32)
+    p2t_put32(mut vm, P2T_NODE + 0xA4u32, 0u32)
+    let u0 = native_ppu_00222d30_unlink_node(mut vm, P2T_R21, P2T_NODE + 0xA0u32)
+    assert u0.status == PPU00222D30_STATUS_OK
+    assert u0.r0 == 0u32
+    assert u0.r9 == 0u32
+    assert p2t_get32(vm, P2T_R21) == 0u32
+    assert p2t_get32(vm, P2T_R21 + 4u32) == 0u32
+    assert p2t_get32(vm, P2T_NODE + 0xA0u32) == 0u32
+    assert p2t_get32(vm, P2T_NODE + 0xA4u32) == 0u32
+
+    // prev null, next non-null.
+    p2t_fill(mut vm, 0x55u8)
+    p2t_put32(mut vm, P2T_NODE + 0xA0u32, 0x6000u32)
+    p2t_put32(mut vm, P2T_NODE + 0xA4u32, 0u32)
+    p2t_put32(mut vm, 0x6000u32 + 0xA4u32, 0xDEADBEEFu32)
+    let u1 = native_ppu_00222d30_unlink_node(mut vm, P2T_R21, P2T_NODE + 0xA0u32)
+    assert u1.status == PPU00222D30_STATUS_OK
+    assert u1.r9 == 0x6000u32
+    assert u1.r0 == 0u32
+    assert p2t_get32(vm, P2T_R21) == 0x6000u32
+    assert p2t_get32(vm, 0x6000u32 + 0xA4u32) == 0u32
+    assert p2t_get32(vm, P2T_NODE + 0xA0u32) == 0u32
+    assert p2t_get32(vm, P2T_NODE + 0xA4u32) == 0u32
+
+    // prev non-null, next null.
+    p2t_fill(mut vm, 0x55u8)
+    p2t_put32(mut vm, P2T_NODE + 0xA0u32, 0u32)
+    p2t_put32(mut vm, P2T_NODE + 0xA4u32, 0x6100u32)
+    p2t_put32(mut vm, 0x6100u32 + 0xA0u32, 0xCAFEBABEu32)
+    let u2 = native_ppu_00222d30_unlink_node(mut vm, P2T_R21, P2T_NODE + 0xA0u32)
+    assert u2.status == PPU00222D30_STATUS_OK
+    assert u2.r0 == 0x6100u32
+    assert u2.r9 == 0u32
+    assert p2t_get32(vm, P2T_R21 + 4u32) == 0x6100u32
+    assert p2t_get32(vm, 0x6100u32 + 0xA0u32) == 0u32
+
+    // both links non-null.
+    p2t_fill(mut vm, 0x55u8)
+    p2t_put32(mut vm, P2T_NODE + 0xA0u32, 0x6000u32)
+    p2t_put32(mut vm, P2T_NODE + 0xA4u32, 0x6100u32)
+    let u3 = native_ppu_00222d30_unlink_node(mut vm, P2T_R21, P2T_NODE + 0xA0u32)
+    assert u3.status == PPU00222D30_STATUS_OK
+    assert u3.r0 == 0x6100u32
+    assert u3.r9 == 0x6000u32
+    assert p2t_get32(vm, 0x6100u32 + 0xA0u32) == 0x6000u32
+    assert p2t_get32(vm, 0x6000u32 + 0xA4u32) == 0x6100u32
+    assert p2t_get32(vm, P2T_NODE + 0xA0u32) == 0u32
+    assert p2t_get32(vm, P2T_NODE + 0xA4u32) == 0u32
+
+    // OOB neighbor target fails atomically.
+    p2t_put32(mut vm, P2T_NODE + 0xA0u32, 0x6000u32)
+    p2t_put32(mut vm, P2T_NODE + 0xA4u32, P2T_VM_SIZE.to_u32() - 0x10u32)
+    let uoob = native_ppu_00222d30_unlink_node(mut vm, P2T_R21, P2T_NODE + 0xA0u32)
+    assert uoob.status == PPU00222D30_STATUS_OOB
+    assert p2t_get32(vm, P2T_NODE + 0xA0u32) == 0x6000u32
+    assert p2t_get32(vm, P2T_NODE + 0xA4u32) == P2T_VM_SIZE.to_u32() - 0x10u32
+}
+
+test "00355b10_p2 post_002208e0 and exit plan cover counters and edges" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+    p2t_fill(mut vm, 0x22u8)
+    p2t_put32(mut vm, 0x2200u32 + 0x40u32, 0u32)
+    p2t_put32(mut vm, 0x2200u32 + 0x24u32, 0x12345678u32)
+    p2t_put32(mut vm, P2T_FRAME + 0xA0u32, 0x2500u32)
+    p2t_put32(mut vm, 0x2500u32, 0x2600u32)
+    let p = native_ppu_00222d30_post_002208e0(
+        mut vm,
+        P2T_FRAME,
+        0x2200u32,
+        0x87654321u32,
+        0x2100u32,
+    )
+    assert p.status == PPU00222D30_STATUS_OK
+    assert p.next_node == 0x2600u32
+    assert p.next_link_ea == 0x26A0u32
+    assert p.continue_loop
+    assert p.cr0 == 4u32
+    assert p.old_r0 == 0x12345678u32
+    assert p.r9_dec == 0xFFFFFFFFu32
+    assert p2t_get32(vm, 0x2200u32 + 0x40u32) == 0xFFFFFFFFu32
+    assert p2t_get32(vm, 0x2200u32 + 0x24u32) == 0x87654321u32
+    assert p2t_get32(vm, 0x2100u32) == 0x12345678u32
+    assert p2t_get32(vm, P2T_FRAME + 0xA0u32) == 0x26A0u32
+
+    // Exit when next node is null.
+    p2t_put32(mut vm, 0x2500u32, 0u32)
+    p2t_put32(mut vm, P2T_FRAME + 0xA0u32, 0x2500u32)
+    let p0 = native_ppu_00222d30_post_002208e0(
+        mut vm,
+        P2T_FRAME,
+        0x2200u32,
+        0x1234u32,
+        0x2100u32,
+    )
+    assert p0.status == PPU00222D30_STATUS_OK
+    assert !p0.continue_loop
+    assert p0.next_node == 0u32
+    assert p0.next_link_ea == 0xA0u32
+    assert p0.cr0 == 2u32
+    assert p2t_get32(vm, P2T_FRAME + 0xA0u32) == 0xA0u32
+
+    // Negative next node.
+    p2t_put32(mut vm, 0x2500u32, 0xFFFFFFFFu32)
+    p2t_put32(mut vm, P2T_FRAME + 0xA0u32, 0x2500u32)
+    let pn = native_ppu_00222d30_post_002208e0(
+        mut vm,
+        P2T_FRAME,
+        0x2200u32,
+        0u32,
+        0x2100u32,
+    )
+    assert pn.cr0 == 8u32
+    assert pn.next_link_ea == 0x9Fu32
+    assert pn.continue_loop
+
+    // OOB cursor and fields.
+    p2t_put32(mut vm, P2T_FRAME + 0xA0u32, P2T_VM_SIZE.to_u32() - 0x2u32)
+    assert native_ppu_00222d30_post_002208e0(
+        mut vm,
+        P2T_FRAME,
+        0x2200u32,
+        0u32,
+        0x2100u32,
+    ).status == PPU00222D30_STATUS_OOB
+    assert native_ppu_00222d30_post_002208e0(
+        mut vm,
+        P2T_FRAME,
+        0x2200u32,
+        0u32,
+        P2T_VM_SIZE.to_u32() - 0x2u32,
+    ).status == PPU00222D30_STATUS_OOB
+
+    // Exit plan final r3 is 1 iff r0 != 0.
+    p2t_put32(mut vm, P2T_R21, 0u32)
+    let e0 = native_ppu_00222d30_exit_pre_004ad210(vm, P2T_FRAME, P2T_R21)
+    assert e0.status == PPU00222D30_STATUS_OK
+    assert e0.r0 == 0u32
+    assert e0.r29_pre == 0u32
+    assert e0.final_r3 == 0u32
+    assert e0.r3_arg == P2T_FRAME + 0xA0u32
+
+    p2t_put32(mut vm, P2T_R21, 1u32)
+    let e1 = native_ppu_00222d30_exit_pre_004ad210(vm, P2T_FRAME, P2T_R21)
+    assert e1.r29_pre == 1u32
+    assert e1.final_r3 == 1u32
+    p2t_put32(mut vm, P2T_R21, 0x80000000u32)
+    let e2 = native_ppu_00222d30_exit_pre_004ad210(vm, P2T_FRAME, P2T_R21)
+    assert e2.r29_pre == 0x80000000u32
+    assert e2.final_r3 == 1u32
+    p2t_put32(mut vm, P2T_R21, 0xFFFFFFFFu32)
+    let e3 = native_ppu_00222d30_exit_pre_004ad210(vm, P2T_FRAME, P2T_R21)
+    assert e3.r29_pre == 1u32
+    assert e3.final_r3 == 1u32
+    assert native_ppu_00222d30_exit_pre_004ad210(
+        vm,
+        P2T_FRAME,
+        P2T_VM_SIZE.to_u32() - 0x2u32,
+    ).status == PPU00222D30_STATUS_OOB
+}
+
+test "00355b10_p2 epilogue restores saved vectors lr and frame" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+    p2t_fill(mut vm, 0x66u8)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x270u32, 0x260u32, 0x261u32, 0x262u32, 0x263u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x280u32, 0x270u32, 0x271u32, 0x272u32, 0x273u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x290u32, 0x280u32, 0x281u32, 0x282u32, 0x283u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x2A0u32, 0x290u32, 0x291u32, 0x292u32, 0x293u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x2B0u32, 0x300u32, 0x301u32, 0x302u32, 0x303u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x2C0u32, 0x310u32, 0x311u32, 0x312u32, 0x313u32)
+    p2t_put64(mut vm, P2T_FRAME + 0x380u32, 0x0011223344556677u64)
+    let cs = p2t_make_cs(0x2000u64)
+    let lv = p2t_make_vectors()
+    let ep = native_ppu_00222d30_epilogue(
+        vm,
+        P2T_FRAME_U64,
+        1u64,
+        4u32,
+        cs,
+        lv,
+    )
+    assert ep.status == PPU00222D30_STATUS_OK
+    assert ep.r1_out == P2T_FRAME_U64 + 0x370u64
+    assert ep.lr_out == 0x0011223344556677u64
+    assert ep.r3_out == 1u64
+    assert ep.cr_out == 4u32
+    assert p2t_vec_eq(ep.vectors.v0, 0xA0u32, 0xA1u32, 0xA2u32, 0xA3u32)
+    assert p2t_vec_eq(ep.vectors.v1, 0xB0u32, 0xB1u32, 0xB2u32, 0xB3u32)
+    assert p2t_vec_eq(ep.vectors.v6, 0x60u32, 0x61u32, 0x62u32, 0x63u32)
+    assert p2t_vec_eq(ep.vectors.v13, 0xD0u32, 0xD1u32, 0xD2u32, 0xD3u32)
+    assert p2t_vec_eq(ep.vectors.v26, 0x260u32, 0x261u32, 0x262u32, 0x263u32)
+    assert p2t_vec_eq(ep.vectors.v27, 0x270u32, 0x271u32, 0x272u32, 0x273u32)
+    assert p2t_vec_eq(ep.vectors.v28, 0x280u32, 0x281u32, 0x282u32, 0x283u32)
+    assert p2t_vec_eq(ep.vectors.v29, 0x290u32, 0x291u32, 0x292u32, 0x293u32)
+    assert p2t_vec_eq(ep.vectors.v30, 0x300u32, 0x301u32, 0x302u32, 0x303u32)
+    assert p2t_vec_eq(ep.vectors.v31, 0x310u32, 0x311u32, 0x312u32, 0x313u32)
+    let i: u64 = 0u64
+    while i < 18u64 {
+        assert ep.gpr14_31[i] == cs[i]
+        i += 1u64
+    }
+    let eoob = native_ppu_00222d30_epilogue(
+        vm,
+        P2T_VM_SIZE - 0x100u64,
+        0u64,
+        0u32,
+        cs,
+        lv,
+    )
+    assert eoob.status == PPU00222D30_STATUS_OOB
+}
+
+// ----------------------------------------------------------------------------
+// Integrated loop + zero-allocation budget
+// ----------------------------------------------------------------------------
+
+test "00355b10_p2 integrated node loop and epilogue phases" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+    p2t_fill(mut vm, 0x12u8)
+    // TOC/global layout for r30=0x8000.
+    p2t_put32(mut vm, 0x0u32, 0x2400u32) // r30-0x8000
+    p2t_put32(mut vm, 0x2400u32, 0x7777u32)
+    p2t_put32(mut vm, 0x50u32, 0x2200u32) // r30-0x7FB0
+    p2t_put32(mut vm, 0xC4u32, 0x2500u32) // r30-0x7F3C
+    p2t_put32(mut vm, 0xC8u32, 0x2700u32) // r30-0x7F38
+    p2t_put32(mut vm, 0x2510u32, 0x00000005u32)
+    p2t_put32(mut vm, P2T_R21, P2T_NODE)
+    p2t_put32(mut vm, P2T_NODE + 0x88u32, 0x100u32)
+    p2t_put16(mut vm, P2T_NODE + 0x8Cu32, 0x10u16)
+    p2t_put16(mut vm, P2T_NODE + 0x8Eu32, 0x20u16)
+    p2t_put32(mut vm, P2T_NODE + 0xACu32, 0x2222u32)
+    p2t_put32(mut vm, P2T_NODE + 0xB0u32, 0u32)
+    p2t_put32(mut vm, 0x2700u32, 0x10u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0xE0u32, 0x3F800000u32, 0x40000000u32, 0x40400000u32, 0x40800000u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x270u32, 0x260u32, 0x261u32, 0x262u32, 0x263u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x280u32, 0x270u32, 0x271u32, 0x272u32, 0x273u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x290u32, 0x280u32, 0x281u32, 0x282u32, 0x283u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x2A0u32, 0x290u32, 0x291u32, 0x292u32, 0x293u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x2B0u32, 0x300u32, 0x301u32, 0x302u32, 0x303u32)
+    p2t_put_vec(mut vm, P2T_FRAME + 0x2C0u32, 0x310u32, 0x311u32, 0x312u32, 0x313u32)
+    p2t_put64(mut vm, P2T_FRAME + 0x380u32, 0x0000000000123456u64)
+
+    let setup = native_ppu_00222d30_node_loop_setup(
+        mut vm,
+        P2T_FRAME,
+        1u32,
+        P2T_R30,
+        0x2000u32,
+        0x1000u32,
+        p2t_vec(0xA0u32, 0xA1u32, 0xA2u32, 0xA3u32),
+        p2t_vec(0x60u32, 0x61u32, 0x62u32, 0x63u32),
+        p2t_vec(0x70u32, 0x71u32, 0x72u32, 0x73u32),
+        p2t_vec(0xD0u32, 0xD1u32, 0xD2u32, 0xD3u32),
+        p2t_vec(0x280u32, 0x281u32, 0x282u32, 0x283u32),
+        p2t_vec(0x290u32, 0x291u32, 0x292u32, 0x293u32),
+        p2t_vec(0x300u32, 0x301u32, 0x302u32, 0x303u32),
+        p2t_vec(0x310u32, 0x311u32, 0x312u32, 0x313u32),
+    )
+    assert setup.status == PPU00222D30_STATUS_OK
+    assert p2t_get32(vm, P2T_FRAME + 0xA0u32) == P2T_R21
+
+    let adv = native_ppu_00222d30_node_advance(mut vm, P2T_FRAME)
+    assert adv.status == PPU00222D30_STATUS_OK
+    assert adv.node == P2T_NODE
+    assert p2t_get32(vm, P2T_FRAME + 0xA0u32) == P2T_NODE + 0xA0u32
+
+    let prep = native_ppu_00222d30_node_prepare(
+        mut vm,
+        P2T_FRAME,
+        adv.node,
+        0u32,
+        setup.r17,
+        P2T_R30,
+        setup.vectors,
+    )
+    assert prep.status == PPU00222D30_STATUS_OK
+    assert !prep.skip
+    assert prep.r7 == 0x2600u32
+
+    let atom = native_ppu_00222d30_atomic_add_update(
+        mut vm,
+        prep.r10_ea,
+        prep.r7,
+        0x2610u32,
+    )
+    assert atom.status == PPU00222D30_STATUS_OK
+    assert !atom.skip_node
+    assert p2t_get32(vm, 0x2700u32) == 0x2610u32
+
+    let chain = native_ppu_00222d30_chain_count(mut vm, adv.node, atom.old_r25)
+    assert chain.status == PPU00222D30_STATUS_OK
+    assert chain.r27_count == 0u32
+    assert p2t_get32(vm, P2T_NODE + 0xACu32) == 0x10u32
+
+    let plan = native_ppu_00222d30_build_002235c0_plan(
+        mut vm,
+        P2T_FRAME,
+        adv.node,
+        setup.r14,
+        setup.r17,
+        setup.r18,
+        prep.r19,
+        setup.r21,
+        setup.r22,
+        adv.next_link_ea,
+        atom.old_r25,
+        chain.r26_old,
+        chain.r27_count,
+        chain.r28_old,
+        chain.gpr12,
+        P2T_R30,
+        prep.f0_bits,
+        atom.cr0,
+    )
+    assert plan.status == PPU00222D30_STATUS_OK
+    assert plan.gpr4 == p2t_get32(vm, 0xF8u32)
+    assert plan.gpr7 == P2T_NODE
+    assert plan.gpr27 == 0u64
+
+    // Simulate func_002235C0 returning 12 bytes into r18.
+    p2t_put64(mut vm, plan.gpr3, 0x0102030405060708u64)
+    p2t_put32(mut vm, plan.gpr3 + 8u32, 0u32)
+    let post235 = native_ppu_00222d30_post_002235c0(
+        mut vm,
+        plan.gpr3,
+        plan.gpr29,
+    )
+    assert post235.status == PPU00222D30_STATUS_OK
+    assert post235.continue_loop
+    assert p2t_get64(vm, plan.gpr29) == 0x0102030405060708u64
+    assert p2t_get32(vm, plan.gpr29 + 8u32) == 0u32
+
+    // Next node is null at node+0xA0.
+    p2t_put32(mut vm, adv.node + 0xA0u32, 0u32)
+    let adv2 = native_ppu_00222d30_node_advance(mut vm, P2T_FRAME)
+    assert adv2.status == PPU00222D30_STATUS_OK
+    assert adv2.exit_loop
+    assert p2t_get32(vm, P2T_FRAME + 0xA0u32) == 0xA0u32
+
+    let exitp = native_ppu_00222d30_exit_pre_004ad210(vm, P2T_FRAME, P2T_R21)
+    assert exitp.status == PPU00222D30_STATUS_OK
+    assert exitp.final_r3 == 1u32 // r21[0] = P2T_NODE != 0
+
+    let cs = p2t_make_cs(0x3000u64)
+    let epi = native_ppu_00222d30_epilogue(
+        vm,
+        P2T_FRAME_U64,
+        exitp.final_r3.to_u64(),
+        4u32,
+        cs,
+        prep.vectors,
+    )
+    assert epi.status == PPU00222D30_STATUS_OK
+    assert epi.r1_out == P2T_FRAME_U64 + 0x370u64
+    assert epi.lr_out == 0x0000000000123456u64
+    assert epi.r3_out == 1u64
+    assert p2t_vec_eq(epi.vectors.v26, 0x260u32, 0x261u32, 0x262u32, 0x263u32)
+    assert p2t_vec_eq(epi.vectors.v31, 0x310u32, 0x311u32, 0x312u32, 0x313u32)
+}
+
+test "00355b10_p2 kernels run under zero-allocation budget" {
+    let backing = std.bytes.Bytes.zeroed(P2T_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P2T_VM_SIZE)
+
+    // Part 1 wrapper.
+    p2t_fill(mut vm, 0x11u8)
+    p2t_put32(mut vm, 0x12F8u32, 0x2000u32)
+    let za1 = p2t_za_part1(mut vm)
+    assert za1 == 0i32
+
+    // Core phase wrapper.
+    p2t_fill(mut vm, 0x22u8)
+    p2t_put32(mut vm, P2T_OBJ + 0x34u32, 0x3000u32)
+    p2t_put32(mut vm, 0x3000u32 + 0x180u32, 0u32)
+    p2t_put32(mut vm, 0x2604u32, 0u32)
+    let zc = p2t_za_core(mut vm)
+    assert zc == 9i32
+
+    // Loop phase wrapper.
+    p2t_fill(mut vm, 0x33u8)
+    p2t_put32(mut vm, P2T_NODE + 0xA0u32, 0u32)
+    let zl = p2t_za_loop(mut vm)
+    assert zl == 11i32
+}

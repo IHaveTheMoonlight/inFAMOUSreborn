@@ -1,0 +1,2723 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Portable Blood rewrite of the second half of PPU func_00355B10 and the
+// complete pure-memory / SIMD / loop / epilogue phases of func_00222D30.
+//
+// Reference: infamous-recomp/ppu_native_hot.h lines 10760-11611.
+//
+// Part 1 -- tail helpers of func_00355B10 (lines 10760-10877):
+//   * post-func_002208E0 counter / pointer update,
+//   * loc_00222330: 4x16-byte matrix copy from the object table at +0xF8,
+//   * loc_00222384: identity-matrix stack initialisation,
+//   * loc_002223AC / loc_002223B8: unlink head-link field copies.
+//
+// Part 2 -- func_00222D30 (lines 10889-11610), node-list update / SIMD
+// transform driver:
+//   * prologue frame save + TOC/object chain probe,
+//   * func_00387640 / func_00220308 / ps3_indirect_call call-boundary probes,
+//   * matrix table selection and fallback identity-matrix builder,
+//   * loc_00222EC0 SIMD transform block,
+//   * loc_00223008 node-loop setup, loc_0022309C advance,
+//   * loc_002230B8 node field preparation + aligned VMX stores,
+//   * loc_00223168 reservation-add + branch decision,
+//   * loc_002231E0 chain count,
+//   * loc_00223200 func_002235C0 call state-slice builder,
+//   * post-func_002235C0 12-byte copy + continue/unlink decision,
+//   * loc_00223288 doubly-linked unlink helper (including loc_0022340C /
+//     loc_00223418 tail branches),
+//   * post-func_002208E0 counter update + next-node advance,
+//   * loc_0022330C exit computation and epilogue restore.
+//
+// Representation:
+//   * All guest addresses are 32-bit EAs wrapping modulo 2^32; every memory
+//     access is bounds-checked against `vm.len()` before mutation.
+//   * Guest words are big-endian and accessed through `std.bytes`.
+//   * A VMX register is represented as `simd<u32, 4>` whose four lanes hold
+//     the four guest big-endian 32-bit words in lane order.  Conversions to
+//     and from `std.simd.f32x4` are exact bit moves (`std.f32.from_bits` /
+//     `std.f32.to_bits`), matching the lifted `v241_f` / `v241_i` byte-swap
+//     pairs.  All arithmetic uses explicit unfused multiply/add sequences.
+//   * Every kernel is zero-allocation (`@budget(max_heap_allocs: 0)`) and
+//     wrap-arithmetic (`@overflow(wrap)`).
+//   * External callee boundaries are factored into explicit plans / state
+//     slices documented at each kernel; the kernel performs only the direct
+//     guest-memory and SIMD work on its side of the boundary.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Status codes and guest layout constants
+// ----------------------------------------------------------------------------
+
+pub const PPU00355B10_P2_STATUS_OK: i32 = 0i32
+pub const PPU00355B10_P2_STATUS_OOB: i32 = -1i32
+
+pub const PPU00222D30_STATUS_OK: i32 = 0i32
+pub const PPU00222D30_STATUS_OOB: i32 = -1i32
+
+pub const PPU00222D30_FRAME_SIZE: u32 = 0x370u32
+pub const PPU00222D30_FRAME_SAVE_BYTES: u64 = 0x388u64
+
+pub const PPU00222D30_OBJ_FIELD_14: u32 = 0x14u32
+pub const PPU00222D30_OBJ_FIELD_34: u32 = 0x34u32
+pub const PPU00222D30_OBJ_FIELD_78: u32 = 0x78u32
+pub const PPU00222D30_OBJ_FIELD_94: u32 = 0x94u32
+pub const PPU00222D30_OBJ_FIELD_180: u32 = 0x180u32
+pub const PPU00222D30_OBJ_FIELD_184: u32 = 0x184u32
+pub const PPU00222D30_OBJ_FIELD_C0: u32 = 0xC0u32
+pub const PPU00222D30_OBJ_MATRIX_F8: u32 = 0xF8u32
+
+pub const PPU00222D30_NODE_NEXT_A0: u32 = 0xA0u32
+pub const PPU00222D30_NODE_LINK_A4: u32 = 0xA4u32
+pub const PPU00222D30_NODE_CHAIN_2C: u32 = 0x2Cu32
+
+pub const PPU00222D30_TOC_GLOBAL_7C8C: u32 = 0x7C8Cu32
+pub const PPU00222D30_TOC_OBJ_7F3C: u32 = 0x7F3Cu32
+pub const PPU00222D30_TOC_OBJ_7F38: u32 = 0x7F38u32
+pub const PPU00222D30_TOC_OBJ_7F08: u32 = 0x7F08u32
+pub const PPU00222D30_TOC_OBJ_7FB0: u32 = 0x7FB0u32
+pub const PPU00222D30_TOC_OBJ_7FF4: u32 = 0x7FF4u32
+pub const PPU00222D30_TOC_OBJ_7F0C: u32 = 0x7F0Cu32
+pub const PPU00222D30_TOC_OBJ_8000: u32 = 0x8000u32
+
+// Raw representation of `_mm_set1_epi32(16777216)` (native lane 0x01000000
+// stored little-endian gives guest big-endian word 0x00000001).
+priv const P2_RAW_SET1_16777216: u32 = 0x00000001u32
+priv const P2_F32_ONE_BITS: u32 = 0x3F800000u32
+priv const P2_CALL_R4_RLDICL_34: u32 = 0x3FFFFFFFu32
+
+// ----------------------------------------------------------------------------
+// Small scalar / CR helpers (exact PPC wrapping semantics)
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn p2_range_ok(vm: [u8], ea: u32, len: u64) -> bool {
+    ea.to_u64() + len <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_align16(ea: u32) -> u32 {
+    ea & 0xFFFFFFF0u32
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_ld16(vm: [u8], ea: u32) -> u16 {
+    std.bytes.load_u16_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_ld32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_ld64(vm: [u8], ea: u32) -> u64 {
+    std.bytes.load_u64_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_st8(mut vm: [u8], ea: u32, value: u8) {
+    vm[ea.to_u64()] = value
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_st16(mut vm: [u8], ea: u32, value: u16) {
+    std.bytes.store_u16_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_st32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_st64(mut vm: [u8], ea: u32, value: u64) {
+    std.bytes.store_u64_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_cr0_s32(a: i32, b: i32) -> u32 {
+    if a < b {
+        8u32
+    } else if a > b {
+        4u32
+    } else {
+        2u32
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_cr0_u32(a: u32, b: u32) -> u32 {
+    if a < b {
+        8u32
+    } else if a > b {
+        4u32
+    } else {
+        2u32
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_mask32(mb: u32, me: u32) -> u32 {
+    let lo = 0xFFFFFFFFu32 >> mb
+    let hi = 0xFFFFFFFFu32 << (31u32 - me)
+    if mb <= me { lo & hi } else { lo | hi }
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_rlwinm(rs: u32, sh: u32, mb: u32, me: u32) -> u32 {
+    std.u32.rotate_left(rs, sh & 31u32) & p2_mask32(mb & 31u32, me & 31u32)
+}
+
+// Low 32 bits of `ppc_sraw(rs, 31)` (0 or 0xFFFFFFFF).
+@inline
+@overflow(wrap)
+priv fn p2_sraw31_low(rs: u32) -> u32 {
+    if (rs & 0x80000000u32) != 0u32 {
+        0xFFFFFFFFu32
+    } else {
+        0u32
+    }
+}
+
+// Exact lifted `sraw(31) + xor + sub` low-word sequence used at loc_00223008:
+//   s = sraw(x, 31); r = s - (s ^ x)
+@inline
+@overflow(wrap)
+priv fn p2_abs_neg_low(x: u32) -> u32 {
+    let s = p2_sraw31_low(x)
+    s.wrapping_sub(s ^ x)
+}
+
+// Exact lifted `sraw(31) + xor + sub` low-word sequence used at loc_00223168
+// and loc_0022330C:
+//   s = sraw(x, 31); r = (s ^ x) - s
+@inline
+@overflow(wrap)
+priv fn p2_abs_low(x: u32) -> u32 {
+    let s = p2_sraw31_low(x)
+    (s ^ x).wrapping_sub(s)
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_sign_extend32_to_u64(x: u32) -> u64 {
+    x.to_i32().to_i64().to_u64()
+}
+
+// C `(float)(double)(float)bits` round-trip used when the lifted code loads a
+// single-precision value through a double FPR and stores it back as a single.
+@inline
+@overflow(wrap)
+priv fn p2_f32_roundtrip_bits(bits: u32) -> u32 {
+    std.f32.to_bits(std.f32.from_bits(bits).to_f64().to_f32())
+}
+
+// ----------------------------------------------------------------------------
+// Raw VMX vector helpers (4 guest big-endian 32-bit words per register)
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn p2_raw_zero() -> simd<u32, 4> {
+    std.simd.u32x4.splat(0u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_raw_splat(value: u32) -> simd<u32, 4> {
+    std.simd.u32x4.splat(value)
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_raw_be_lane(lane: u32, value: u32) -> simd<u32, 4> {
+    let out: [u32; 4] = [0u32; 4]
+    let i: u32 = 0u32
+    while i < 4u32 {
+        if i == lane {
+            out[i.to_u64()] = value
+        }
+        i += 1u32
+    }
+    std.simd.u32x4.from_array(out)
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_raw_load(vm: [u8], ea: u32) -> simd<u32, 4> {
+    let off = ea.to_u64()
+    std.simd.u32x4.from_array([
+        std.bytes.load_u32_be(vm, off),
+        std.bytes.load_u32_be(vm, off + 4u64),
+        std.bytes.load_u32_be(vm, off + 8u64),
+        std.bytes.load_u32_be(vm, off + 12u64),
+    ])
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_raw_store(mut vm: [u8], ea: u32, value: simd<u32, 4>) {
+    let lanes = std.simd.u32x4.to_array(value)
+    let off = ea.to_u64()
+    std.bytes.store_u32_be_slice(mut vm, off, lanes[0])
+    std.bytes.store_u32_be_slice(mut vm, off + 4u64, lanes[1])
+    std.bytes.store_u32_be_slice(mut vm, off + 8u64, lanes[2])
+    std.bytes.store_u32_be_slice(mut vm, off + 12u64, lanes[3])
+}
+
+// `v241_f(x)`: raw guest word -> float32 bit pattern (identity in raw-word
+// representation because each lane already stores the guest big-endian word).
+@inline
+@overflow(wrap)
+priv fn p2_raw_to_f32(v: simd<u32, 4>) -> simd<f32, 4> {
+    let lanes = std.simd.u32x4.to_array(v)
+    std.simd.f32x4.from_array([
+        std.f32.from_bits(lanes[0]),
+        std.f32.from_bits(lanes[1]),
+        std.f32.from_bits(lanes[2]),
+        std.f32.from_bits(lanes[3]),
+    ])
+}
+
+// `v241_i(x)`: float32 bit pattern -> raw guest word.
+@inline
+@overflow(wrap)
+priv fn p2_raw_from_f32(v: simd<f32, 4>) -> simd<u32, 4> {
+    let lanes = std.simd.f32x4.to_array(v)
+    std.simd.u32x4.from_array([
+        std.f32.to_bits(lanes[0]),
+        std.f32.to_bits(lanes[1]),
+        std.f32.to_bits(lanes[2]),
+        std.f32.to_bits(lanes[3]),
+    ])
+}
+
+// `v241_bs(x)`: byte-swap every 32-bit word.
+@inline
+@overflow(wrap)
+priv fn p2_raw_bs(v: simd<u32, 4>) -> simd<u32, 4> {
+    let lanes = std.simd.u32x4.to_array(v)
+    std.simd.u32x4.from_array([
+        std.u32.swap_bytes(lanes[0]),
+        std.u32.swap_bytes(lanes[1]),
+        std.u32.swap_bytes(lanes[2]),
+        std.u32.swap_bytes(lanes[3]),
+    ])
+}
+
+// `v241_i(_mm_cvtepi32_ps(v241_bs(x)))`: the lifted byte swap turns the guest
+// big-endian word into a native signed integer equal to the raw lane value;
+// convert that signed 32-bit integer to float32 and return raw float bits.
+@inline
+@overflow(wrap)
+priv fn p2_raw_int_to_f32(v: simd<u32, 4>) -> simd<u32, 4> {
+    let lanes = std.simd.u32x4.to_array(v)
+    let ints = std.simd.i32x4.from_array([
+        lanes[0].to_i32(),
+        lanes[1].to_i32(),
+        lanes[2].to_i32(),
+        lanes[3].to_i32(),
+    ])
+    p2_raw_from_f32(ints.to_f32())
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_raw_splat_lane(v: simd<u32, 4>, lane: u64) -> simd<u32, 4> {
+    let lanes = std.simd.u32x4.to_array(v)
+    std.simd.u32x4.splat(lanes[lane])
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_raw_unpacklo(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
+    let av = std.simd.u32x4.to_array(a)
+    let bv = std.simd.u32x4.to_array(b)
+    std.simd.u32x4.from_array([av[0], bv[0], av[1], bv[1]])
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_raw_unpackhi(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
+    let av = std.simd.u32x4.to_array(a)
+    let bv = std.simd.u32x4.to_array(b)
+    std.simd.u32x4.from_array([av[2], bv[2], av[3], bv[3]])
+}
+
+// `_mm_alignr_epi8(a, b, k_lanes * 4)`: concatenate a:b, shift right by k
+// 32-bit lanes, keep the low 16 bytes.
+@inline
+@overflow(wrap)
+priv fn p2_raw_mm_alignr(
+    a: simd<u32, 4>,
+    b: simd<u32, 4>,
+    k_lanes: u32,
+) -> simd<u32, 4> {
+    let av = std.simd.u32x4.to_array(a)
+    let bv = std.simd.u32x4.to_array(b)
+    let out: [u32; 4] = [0u32; 4]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let j = i + k_lanes.to_u64()
+        if j < 4u64 {
+            out[i] = bv[j]
+        } else {
+            out[i] = av[j - 4u64]
+        }
+        i += 1u64
+    }
+    std.simd.u32x4.from_array(out)
+}
+
+// Exact result of the lifted lvsl(0) / lvsl(12) / vperm / alignr control
+// sequence (lines 11071-11084):
+//   control bytes = {4,5,6,7, 8,9,10,11, 0,1,2,3, 4,5,6,7}
+// i.e. lane permutation [1, 2, 0, 1].
+@inline
+@overflow(wrap)
+priv fn p2_raw_vperm_1201(v: simd<u32, 4>) -> simd<u32, 4> {
+    let lanes = std.simd.u32x4.to_array(v)
+    std.simd.u32x4.from_array([lanes[1], lanes[2], lanes[0], lanes[1]])
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_raw_and(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
+    let av = std.simd.u32x4.to_array(a)
+    let bv = std.simd.u32x4.to_array(b)
+    std.simd.u32x4.from_array([
+        av[0] & bv[0],
+        av[1] & bv[1],
+        av[2] & bv[2],
+        av[3] & bv[3],
+    ])
+}
+
+// Unfused vector arithmetic matching `v241_i(_mm_*_ps(v241_f(..), ..))`.
+@inline
+@overflow(wrap)
+priv fn p2_vadd(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
+    p2_raw_from_f32(std.simd.f32x4.add(p2_raw_to_f32(a), p2_raw_to_f32(b)))
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_vsub(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
+    p2_raw_from_f32(std.simd.f32x4.sub(p2_raw_to_f32(a), p2_raw_to_f32(b)))
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_vdiv(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
+    p2_raw_from_f32(std.simd.f32x4.div(p2_raw_to_f32(a), p2_raw_to_f32(b)))
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_vmadd(
+    a: simd<u32, 4>,
+    b: simd<u32, 4>,
+    c: simd<u32, 4>,
+) -> simd<u32, 4> {
+    p2_raw_from_f32(std.simd.f32x4.add(
+        std.simd.f32x4.mul(p2_raw_to_f32(a), p2_raw_to_f32(b)),
+        p2_raw_to_f32(c),
+    ))
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_vmsub(
+    a: simd<u32, 4>,
+    b: simd<u32, 4>,
+    c: simd<u32, 4>,
+) -> simd<u32, 4> {
+    p2_raw_from_f32(std.simd.f32x4.sub(
+        p2_raw_to_f32(a),
+        std.simd.f32x4.mul(p2_raw_to_f32(b), p2_raw_to_f32(c)),
+    ))
+}
+
+// ============================================================================
+// PART 1 -- func_00355B10 tail helpers (lines 10760-10877)
+// ============================================================================
+
+// loc_00222304 tail after func_002208E0 returns (lines 10787-10795):
+//   r9 = ld32(r25+0x40) - 1
+//   r0 = ld32(r25+0x24)
+//   st32(r25+0x24, r28_new)
+//   st32(r25+0x40, r9)
+//   st32(r31+0x00, r0)
+// out[0] = old r0, out[1] = decremented r9.  Caller then continues the
+// loc_00222080 loop.  Returns 0 or -1 on OOB / short output slice.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00355b10_p2_post_002208e0_update(
+    mut vm: [u8],
+    r25_ea: u32,
+    r31_ea: u32,
+    r28_new: u32,
+    mut out: [u32],
+) -> i32 {
+    if out.len() < 2u64 {
+        return PPU00355B10_P2_STATUS_OOB
+    }
+    let count_ea = r25_ea.wrapping_add(0x40u32)
+    let value_ea = r25_ea.wrapping_add(0x24u32)
+    if !p2_range_ok(vm, count_ea, 4u64)
+        || !p2_range_ok(vm, value_ea, 4u64)
+        || !p2_range_ok(vm, r31_ea, 4u64) {
+        return PPU00355B10_P2_STATUS_OOB
+    }
+    let r9 = p2_ld32(vm, count_ea).wrapping_sub(1u32)
+    let r0 = p2_ld32(vm, value_ea)
+    p2_st32(mut vm, value_ea, r28_new)
+    p2_st32(mut vm, count_ea, r9)
+    p2_st32(mut vm, r31_ea, r0)
+    out[0] = r0
+    out[1] = r9
+    PPU00355B10_P2_STATUS_OK
+}
+
+// loc_00222330: copy four aligned 16-byte vectors from the matrix table:
+//   idx = (((r27 + 1) << 6) | ((r27 + 1) >> 26)) & 0xFFFFFFC0
+//   src = ld32(r29 + 0xF8) + idx
+//   dst = frame + 0xE0 .. 0x110
+// All source and destination EAs are masked with ~0xF as in ppu_stvx16 /
+// pnh_raw16_ld.  out[0] receives the new matrix pointer r27 = frame + 0xE0.
+// Returns 0 or -1 on OOB / short output slice.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00355b10_p2_select_matrix(
+    mut vm: [u8],
+    r29_ea: u32,
+    r27: u32,
+    frame_ea: u32,
+    mut out: [u32],
+) -> i32 {
+    if out.len() < 1u64 {
+        return PPU00355B10_P2_STATUS_OOB
+    }
+    let table_ea = r29_ea.wrapping_add(0xF8u32)
+    if !p2_range_ok(vm, table_ea, 4u64) {
+        return PPU00355B10_P2_STATUS_OOB
+    }
+    let r9 = r27.wrapping_add(1u32)
+    let idx = ((r9 << 6u32) | (r9 >> 26u32)) & 0xFFFFFFC0u32
+    let base = p2_ld32(vm, table_ea)
+    let src = base.wrapping_add(idx)
+
+    let s0 = p2_align16(src)
+    let s1 = p2_align16(src.wrapping_add(0x10u32))
+    let s2 = p2_align16(src.wrapping_add(0x20u32))
+    let s3 = p2_align16(src.wrapping_add(0x30u32))
+    let d0 = p2_align16(frame_ea.wrapping_add(0xE0u32))
+    let d1 = p2_align16(frame_ea.wrapping_add(0xF0u32))
+    let d2 = p2_align16(frame_ea.wrapping_add(0x100u32))
+    let d3 = p2_align16(frame_ea.wrapping_add(0x110u32))
+    if !p2_range_ok(vm, s0, 16u64)
+        || !p2_range_ok(vm, s1, 16u64)
+        || !p2_range_ok(vm, s2, 16u64)
+        || !p2_range_ok(vm, s3, 16u64)
+        || !p2_range_ok(vm, d0, 16u64)
+        || !p2_range_ok(vm, d1, 16u64)
+        || !p2_range_ok(vm, d2, 16u64)
+        || !p2_range_ok(vm, d3, 16u64) {
+        return PPU00355B10_P2_STATUS_OOB
+    }
+
+    // Preserve the lifted interleaved load/store order.
+    let v0 = p2_raw_load(vm, s0)
+    p2_raw_store(mut vm, d0, v0)
+    let v1 = p2_raw_load(vm, s1)
+    p2_raw_store(mut vm, d1, v1)
+    let v2 = p2_raw_load(vm, s2)
+    p2_raw_store(mut vm, d2, v2)
+    let v3 = p2_raw_load(vm, s3)
+    p2_raw_store(mut vm, d3, v3)
+
+    out[0] = frame_ea.wrapping_add(0xE0u32)
+    PPU00355B10_P2_STATUS_OK
+}
+
+// loc_00222384: initialise the 4x16-byte identity matrix on the stack:
+//   dst[0xF0] = v29, dst[0x100] = v30, dst[0x110] = v28,
+//   dst[0xE0] = raw_be_lane(0, 0x3F800000)
+// All destination EAs are masked with ~0xF.  out[0] receives frame + 0xE0.
+// Returns 0 or -1 on OOB / short output slice.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00355b10_p2_init_identity_matrix(
+    mut vm: [u8],
+    frame_ea: u32,
+    v28: simd<u32, 4>,
+    v29: simd<u32, 4>,
+    v30: simd<u32, 4>,
+    mut out: [u32],
+) -> i32 {
+    if out.len() < 1u64 {
+        return PPU00355B10_P2_STATUS_OOB
+    }
+    let d0 = p2_align16(frame_ea.wrapping_add(0xE0u32))
+    let d1 = p2_align16(frame_ea.wrapping_add(0xF0u32))
+    let d2 = p2_align16(frame_ea.wrapping_add(0x100u32))
+    let d3 = p2_align16(frame_ea.wrapping_add(0x110u32))
+    if !p2_range_ok(vm, d0, 16u64)
+        || !p2_range_ok(vm, d1, 16u64)
+        || !p2_range_ok(vm, d2, 16u64)
+        || !p2_range_ok(vm, d3, 16u64) {
+        return PPU00355B10_P2_STATUS_OOB
+    }
+    let v0 = p2_raw_be_lane(0u32, P2_F32_ONE_BITS)
+    p2_raw_store(mut vm, d1, v29)
+    p2_raw_store(mut vm, d2, v30)
+    p2_raw_store(mut vm, d3, v28)
+    p2_raw_store(mut vm, d0, v0)
+    out[0] = frame_ea.wrapping_add(0xE0u32)
+    PPU00355B10_P2_STATUS_OK
+}
+
+// Convenience wrapper with the canonical identity basis used by 00355B10:
+// v29 = lane1(1.0), v30 = lane2(1.0), v28 = lane3(1.0).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00355b10_p2_init_identity_matrix_default(
+    mut vm: [u8],
+    frame_ea: u32,
+    mut out: [u32],
+) -> i32 {
+    native_ppu_00355b10_p2_init_identity_matrix(
+        mut vm,
+        frame_ea,
+        p2_raw_be_lane(3u32, P2_F32_ONE_BITS),
+        p2_raw_be_lane(1u32, P2_F32_ONE_BITS),
+        p2_raw_be_lane(2u32, P2_F32_ONE_BITS),
+        mut out,
+    )
+}
+
+// loc_002223B8: head->next link copy when the node's prev link is NULL:
+//   st32(dst_ea + 0, ld32(src_ea + 0))
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00355b10_p2_copy_link_lo(
+    mut vm: [u8],
+    src_ea: u32,
+    dst_ea: u32,
+) -> i32 {
+    if !p2_range_ok(vm, src_ea, 4u64) || !p2_range_ok(vm, dst_ea, 4u64) {
+        return PPU00355B10_P2_STATUS_OOB
+    }
+    let r0 = p2_ld32(vm, src_ea)
+    p2_st32(mut vm, dst_ea, r0)
+    PPU00355B10_P2_STATUS_OK
+}
+
+// loc_002223AC: head->prev link copy when the node's next link is NULL:
+//   st32(dst_ea + 4, ld32(src_ea + 4))
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00355b10_p2_copy_link_hi(
+    mut vm: [u8],
+    src_ea: u32,
+    dst_ea: u32,
+) -> i32 {
+    let src4 = src_ea.wrapping_add(4u32)
+    let dst4 = dst_ea.wrapping_add(4u32)
+    if !p2_range_ok(vm, src4, 4u64) || !p2_range_ok(vm, dst4, 4u64) {
+        return PPU00355B10_P2_STATUS_OOB
+    }
+    let r0 = p2_ld32(vm, src4)
+    p2_st32(mut vm, dst4, r0)
+    PPU00355B10_P2_STATUS_OK
+}
+
+// ============================================================================
+// PART 2 -- func_00222D30 phase kernels (lines 10889-11610)
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Prologue (lines 10889-10978)
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Ppu00222d30PrologueInfo {
+    pub status: i32
+    pub r1_frame: u64
+    pub frame_ea: u32
+    pub r30: u32
+    pub r27: u32
+    pub r28: u32
+    pub r31: u32
+    pub r9: u32
+    pub r11: u32
+    pub cr0: u32
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_prologue_empty() -> Ppu00222d30PrologueInfo {
+    Ppu00222d30PrologueInfo {
+        status: PPU00222D30_STATUS_OOB,
+        r1_frame: 0u64,
+        frame_ea: 0u32,
+        r30: 0u32,
+        r27: 0u32,
+        r28: 0u32,
+        r31: 0u32,
+        r9: 0u32,
+        r11: 0u32,
+        cr0: 0u32,
+    }
+}
+
+// Saves the -0x370 frame (backchain, v26..v31, lr, cs14..cs31, zero vector at
+// frame+0xE0), reads the TOC/object chain and writes the three stack slots
+// 0x240/0x244/0x248.
+//
+// `cs` is indexed as cs[0] = r14 ... cs[17] = r31.
+// `r11_in` is the entry gpr11 (used unchanged on the loc_00222DF8 path).
+//
+// External call boundary (func_00387640, lr = 0x00222E18):
+//   r1  = frame_ea (u64)
+//   r3  = 0
+//   r4  = 0x3FFFFFFF (rldicl(-1, 0, 34))
+//   r9  = info.r9
+//   r11 = info.r11
+//   r28 = info.r28
+//   r30 = info.r30
+//   r31 = info.r31
+//   cr0 = info.cr0
+// The callee returns r3, which becomes r19, and may update r7/r10/r11/cr.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_prologue(
+    mut vm: [u8],
+    r1_in: u64,
+    r2_in: u64,
+    r3_in: u64,
+    r11_in: u32,
+    lr_in: u64,
+    cs: [u64; 18],
+    v26: simd<u32, 4>,
+    v27: simd<u32, 4>,
+    v28: simd<u32, 4>,
+    v29: simd<u32, 4>,
+    v30: simd<u32, 4>,
+    v31: simd<u32, 4>,
+) -> Ppu00222d30PrologueInfo {
+    let frame_u64 = r1_in.wrapping_sub(0x370u64)
+    let frame_ea = frame_u64.to_u32()
+    if !p2_range_ok(vm, frame_ea, PPU00222D30_FRAME_SAVE_BYTES) {
+        return p2_prologue_empty()
+    }
+
+    let r2_lo = r2_in.to_u32()
+    let r3_lo = r3_in.to_u32()
+    let toc_ea = r2_lo.wrapping_sub(PPU00222D30_TOC_GLOBAL_7C8C)
+    let obj14_ea = r3_lo.wrapping_add(PPU00222D30_OBJ_FIELD_14)
+    if !p2_range_ok(vm, toc_ea, 4u64) || !p2_range_ok(vm, obj14_ea, 4u64) {
+        return p2_prologue_empty()
+    }
+    let r30 = p2_ld32(vm, toc_ea)
+    let r27 = p2_ld32(vm, obj14_ea)
+    let r28 = r27
+    let r31 = r3_lo
+
+    let g1_ea = r30.wrapping_sub(PPU00222D30_TOC_OBJ_7F3C)
+    if !p2_range_ok(vm, g1_ea, 4u64) {
+        return p2_prologue_empty()
+    }
+    let g1 = p2_ld32(vm, g1_ea)
+    let g2_ea = g1.wrapping_add(0x1D0u32)
+    if !p2_range_ok(vm, g2_ea, 4u64) {
+        return p2_prologue_empty()
+    }
+    let stack248 = p2_ld32(vm, g2_ea)
+
+    let r28_c0_ea = r28.wrapping_add(PPU00222D30_OBJ_FIELD_C0)
+    if !p2_range_ok(vm, r28_c0_ea, 4u64) {
+        return p2_prologue_empty()
+    }
+    let r9_c0 = p2_ld32(vm, r28_c0_ea)
+    let r9 = r9_c0
+    let r11 = r11_in
+    let cr0 = p2_cr0_s32(r9_c0.to_i32(), 0i32)
+    let chain_loaded = false
+    let slot244 = 0u32
+    let slot240 = 0u32
+
+    if r9_c0 != 0u32 {
+        let h_ea = r28.wrapping_add(PPU00222D30_OBJ_FIELD_94)
+        if !p2_range_ok(vm, h_ea, 2u64) {
+            return p2_prologue_empty()
+        }
+        let r0_94 = p2_ld16(vm, h_ea).to_u32()
+        cr0 = p2_cr0_s32(r0_94.to_i32(), 0i32)
+        if r0_94 != 0u32 {
+            let p0 = r9_c0
+            let p8 = r9_c0.wrapping_add(8u32)
+            if !p2_range_ok(vm, p0, 4u64) || !p2_range_ok(vm, p8, 4u64) {
+                return p2_prologue_empty()
+            }
+            r11 = p2_ld32(vm, p8)
+            r9 = p2_ld32(vm, p0)
+            slot240 = r11
+            slot244 = r9
+            chain_loaded = true
+        }
+    }
+
+    // Prologue saves in lifted order.
+    p2_st64(mut vm, frame_ea, r1_in)
+    p2_raw_store(mut vm, p2_align16(frame_ea.wrapping_add(0x270u32)), v26)
+    p2_raw_store(mut vm, p2_align16(frame_ea.wrapping_add(0x280u32)), v27)
+    p2_raw_store(mut vm, p2_align16(frame_ea.wrapping_add(0x290u32)), v28)
+    p2_raw_store(mut vm, p2_align16(frame_ea.wrapping_add(0x2A0u32)), v29)
+    p2_raw_store(mut vm, p2_align16(frame_ea.wrapping_add(0x2B0u32)), v30)
+    p2_raw_store(mut vm, p2_align16(frame_ea.wrapping_add(0x2C0u32)), v31)
+    p2_st64(mut vm, frame_ea.wrapping_add(0x360u32), cs[16])
+    p2_st64(mut vm, frame_ea.wrapping_add(0x380u32), lr_in)
+    p2_st64(mut vm, frame_ea.wrapping_add(0x348u32), cs[13])
+    p2_st64(mut vm, frame_ea.wrapping_add(0x350u32), cs[14])
+    p2_st64(mut vm, frame_ea.wrapping_add(0x340u32), cs[12])
+    p2_st64(mut vm, frame_ea.wrapping_add(0x368u32), cs[17])
+    p2_st64(mut vm, frame_ea.wrapping_add(0x2E0u32), cs[0])
+    p2_st64(mut vm, frame_ea.wrapping_add(0x2E8u32), cs[1])
+    p2_st32(mut vm, frame_ea.wrapping_add(0x248u32), stack248)
+    p2_st64(mut vm, frame_ea.wrapping_add(0x2F0u32), cs[2])
+    p2_st64(mut vm, frame_ea.wrapping_add(0x2F8u32), cs[3])
+    p2_raw_store(
+        mut vm,
+        p2_align16(frame_ea.wrapping_add(0xE0u32)),
+        p2_raw_zero(),
+    )
+    p2_st64(mut vm, frame_ea.wrapping_add(0x300u32), cs[4])
+    p2_st64(mut vm, frame_ea.wrapping_add(0x308u32), cs[5])
+    p2_st64(mut vm, frame_ea.wrapping_add(0x310u32), cs[6])
+    p2_st64(mut vm, frame_ea.wrapping_add(0x318u32), cs[7])
+    p2_st64(mut vm, frame_ea.wrapping_add(0x320u32), cs[8])
+    p2_st64(mut vm, frame_ea.wrapping_add(0x328u32), cs[9])
+    p2_st64(mut vm, frame_ea.wrapping_add(0x330u32), cs[10])
+    p2_st64(mut vm, frame_ea.wrapping_add(0x338u32), cs[11])
+    p2_st64(mut vm, frame_ea.wrapping_add(0x358u32), cs[15])
+    if chain_loaded {
+        p2_st32(mut vm, frame_ea.wrapping_add(0x240u32), slot240)
+        p2_st32(mut vm, frame_ea.wrapping_add(0x244u32), slot244)
+    } else {
+        p2_st32(mut vm, frame_ea.wrapping_add(0x244u32), 0u32)
+        p2_st32(mut vm, frame_ea.wrapping_add(0x240u32), 0u32)
+    }
+
+    Ppu00222d30PrologueInfo {
+        status: PPU00222D30_STATUS_OK,
+        r1_frame: frame_u64,
+        frame_ea,
+        r30,
+        r27,
+        r28,
+        r31,
+        r9,
+        r11,
+        cr0,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// External call probes (lines 10991-11047)
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Ppu00222d30Call00220308Plan {
+    pub status: i32
+    pub need_call: bool
+    pub arg: u32
+    pub gpr4: u32
+    pub cr0: u32
+    pub lr: u32
+}
+
+// Pure probe for the optional func_00220308 call:
+//   arg = ld32(r31+0x78); cr0 = cmp_s32(arg, 0)
+//   if arg != 0: call func_00220308(arg, frame+0xE0); lr = 0x00222E38
+// After the call (or when skipped) r14 = callee r3, or 0 when skipped.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_probe_00220308(
+    vm: [u8],
+    frame_ea: u32,
+    r31_ea: u32,
+) -> Ppu00222d30Call00220308Plan {
+    let field_ea = r31_ea.wrapping_add(PPU00222D30_OBJ_FIELD_78)
+    if !p2_range_ok(vm, field_ea, 4u64) {
+        return Ppu00222d30Call00220308Plan {
+            status: PPU00222D30_STATUS_OOB,
+            need_call: false,
+            arg: 0u32,
+            gpr4: 0u32,
+            cr0: 0u32,
+            lr: 0u32,
+        }
+    }
+    let arg = p2_ld32(vm, field_ea)
+    Ppu00222d30Call00220308Plan {
+        status: PPU00222D30_STATUS_OK,
+        need_call: arg != 0u32,
+        arg,
+        gpr4: frame_ea.wrapping_add(0xE0u32),
+        cr0: p2_cr0_s32(arg.to_i32(), 0i32),
+        lr: 0x00222E38u32,
+    }
+}
+
+@derive(Copy)
+pub struct Ppu00222d30IndirectCallPlan {
+    pub status: i32
+    pub fallback: bool
+    pub r31_new: u32
+    pub r29: u32
+    pub r9: u32
+    pub r11: u32
+    pub target: u32
+    pub callee_toc: u32
+    pub saved_toc: u64
+    pub frame_toc_slot_ea: u32
+    pub cr0: u32
+}
+
+// Pure probe for loc_00222E3C:
+//   r9  = ld32(r31+0x34)
+//   r3  = ld32(r9+0x180); cr0 = cmp_s32(r3, 0)
+//   if r3 == 0 -> fallback to loc_00223424 (no memory writes)
+//   else:
+//     r31_new = r3; r29 = ld32(r9+0x184)
+//     r9v = ld32(r31_new+0); r11 = ld32(r9v+8)
+//     target = ld32(r11+0); callee_toc = ld32(r11+4)
+//     st64(frame+0x28, r2_in)   (save TOC)
+// ps3_indirect_call uses target in ctr, callee_toc in r2, r3 = r31_new,
+// r9 = r9v, r11 = r11, cr0 = plan.cr0.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_probe_indirect_call(
+    mut vm: [u8],
+    frame_ea: u32,
+    r2_in: u64,
+    r31_ea: u32,
+) -> Ppu00222d30IndirectCallPlan {
+    let empty = Ppu00222d30IndirectCallPlan {
+        status: PPU00222D30_STATUS_OOB,
+        fallback: false,
+        r31_new: 0u32,
+        r29: 0u32,
+        r9: 0u32,
+        r11: 0u32,
+        target: 0u32,
+        callee_toc: 0u32,
+        saved_toc: 0u64,
+        frame_toc_slot_ea: 0u32,
+        cr0: 0u32,
+    }
+    let p34 = r31_ea.wrapping_add(PPU00222D30_OBJ_FIELD_34)
+    if !p2_range_ok(vm, p34, 4u64) {
+        return empty
+    }
+    let r9_obj = p2_ld32(vm, p34)
+    let p180 = r9_obj.wrapping_add(PPU00222D30_OBJ_FIELD_180)
+    if !p2_range_ok(vm, p180, 4u64) {
+        return empty
+    }
+    let r3 = p2_ld32(vm, p180)
+    let cr0 = p2_cr0_s32(r3.to_i32(), 0i32)
+    if r3 == 0u32 {
+        empty.status = PPU00222D30_STATUS_OK
+        empty.fallback = true
+        empty.cr0 = cr0
+        return empty
+    }
+    let p184 = r9_obj.wrapping_add(PPU00222D30_OBJ_FIELD_184)
+    let p_r31_0 = r3
+    let p_frame_toc = frame_ea.wrapping_add(0x28u32)
+    if !p2_range_ok(vm, p184, 4u64)
+        || !p2_range_ok(vm, p_r31_0, 4u64)
+        || !p2_range_ok(vm, p_frame_toc, 8u64) {
+        return empty
+    }
+    let r29 = p2_ld32(vm, p184)
+    let r9v = p2_ld32(vm, p_r31_0)
+    let p8 = r9v.wrapping_add(8u32)
+    if !p2_range_ok(vm, p8, 4u64) {
+        return empty
+    }
+    let r11 = p2_ld32(vm, p8)
+    if !p2_range_ok(vm, r11, 8u64) {
+        return empty
+    }
+    let target = p2_ld32(vm, r11)
+    let callee_toc = p2_ld32(vm, r11.wrapping_add(4u32))
+    p2_st64(mut vm, p_frame_toc, r2_in)
+    Ppu00222d30IndirectCallPlan {
+        status: PPU00222D30_STATUS_OK,
+        fallback: false,
+        r31_new: r3,
+        r29,
+        r9: r9v,
+        r11,
+        target,
+        callee_toc,
+        saved_toc: r2_in,
+        frame_toc_slot_ea: p_frame_toc,
+        cr0,
+    }
+}
+
+pub struct Ppu00222d30MatrixVectors {
+    pub status: i32
+    pub fallback: bool
+    pub cr0: u32
+    pub v15: simd<u32, 4>,
+    pub v16: simd<u32, 4>,
+    pub v17: simd<u32, 4>,
+    pub v18: simd<u32, 4>,
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_matrix_empty() -> Ppu00222d30MatrixVectors {
+    Ppu00222d30MatrixVectors {
+        status: PPU00222D30_STATUS_OOB,
+        fallback: false,
+        cr0: 0u32,
+        v15: p2_raw_zero(),
+        v16: p2_raw_zero(),
+        v17: p2_raw_zero(),
+        v18: p2_raw_zero(),
+    }
+}
+
+// Bounds check after the indirect call (lines 11041-11059):
+//   r0 = ld32(r3_return+4)
+//   table path iff 3 < (int32)r0 <= 0x68
+// On table path:
+//   base = ld32(r31_new+0xF8)
+//   idx  = rlwinm(r29+1, 6, 0, 25)
+//   src  = base + idx
+//   v17 = raw[align16(src)], v16 = raw[align16(src+0x10)],
+//   v18 = raw[align16(src+0x20)], v15 = raw[align16(src+0x30)]
+// On fallback path the caller invokes func_003576C8 with
+//   lr = 0x002233E4, gpr2 = r2 (current TOC), gpr3 = frame+0x180,
+//   gpr4 = r31, gpr29 = r29, gpr31 = r31, cr = res.cr0,
+// and then reloads v15/v18/v16/v17 with
+// native_ppu_00222d30_load_after_003576c8.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_select_matrix_after_call(
+    vm: [u8],
+    r31_new: u32,
+    r29: u32,
+    r3_return: u32,
+) -> Ppu00222d30MatrixVectors {
+    let p4 = r3_return.wrapping_add(4u32)
+    if !p2_range_ok(vm, p4, 4u64) {
+        return p2_matrix_empty()
+    }
+    let r0 = p2_ld32(vm, p4)
+    let cr_le3 = p2_cr0_s32(r0.to_i32(), 3i32)
+    if (cr_le3 & 8u32) != 0u32 || (cr_le3 & 2u32) != 0u32 {
+        return Ppu00222d30MatrixVectors {
+            status: PPU00222D30_STATUS_OK,
+            fallback: true,
+            cr0: cr_le3,
+            v15: p2_raw_zero(),
+            v16: p2_raw_zero(),
+            v17: p2_raw_zero(),
+            v18: p2_raw_zero(),
+        }
+    }
+    let cr_gt68 = p2_cr0_s32(r0.to_i32(), 0x68i32)
+    if (cr_gt68 & 4u32) != 0u32 {
+        return Ppu00222d30MatrixVectors {
+            status: PPU00222D30_STATUS_OK,
+            fallback: true,
+            cr0: cr_gt68,
+            v15: p2_raw_zero(),
+            v16: p2_raw_zero(),
+            v17: p2_raw_zero(),
+            v18: p2_raw_zero(),
+        }
+    }
+
+    let p_base = r31_new.wrapping_add(PPU00222D30_OBJ_MATRIX_F8)
+    if !p2_range_ok(vm, p_base, 4u64) {
+        return p2_matrix_empty()
+    }
+    let base = p2_ld32(vm, p_base)
+    let idx = p2_rlwinm(r29.wrapping_add(1u32), 6u32, 0u32, 25u32)
+    let src = base.wrapping_add(idx)
+    let s0 = p2_align16(src)
+    let s10 = p2_align16(src.wrapping_add(0x10u32))
+    let s20 = p2_align16(src.wrapping_add(0x20u32))
+    let s30 = p2_align16(src.wrapping_add(0x30u32))
+    if !p2_range_ok(vm, s0, 16u64)
+        || !p2_range_ok(vm, s10, 16u64)
+        || !p2_range_ok(vm, s20, 16u64)
+        || !p2_range_ok(vm, s30, 16u64) {
+        return p2_matrix_empty()
+    }
+    // Lifted load order: v18(+0x20), v15(+0x30), v17(+0x00), v16(+0x10).
+    let v18 = p2_raw_load(vm, s20)
+    let v15 = p2_raw_load(vm, s30)
+    let v17 = p2_raw_load(vm, s0)
+    let v16 = p2_raw_load(vm, s10)
+    Ppu00222d30MatrixVectors {
+        status: PPU00222D30_STATUS_OK,
+        fallback: false,
+        cr0: cr_gt68,
+        v15,
+        v16,
+        v17,
+        v18,
+    }
+}
+
+// Post-func_003576C8 stack reload (lines 11538-11547):
+//   v15 = raw[align16(frame+0x1B0)], v18 = raw[align16(frame+0x1A0)],
+//   v16 = raw[align16(frame+0x190)], v17 = raw[align16(frame+0x180)].
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_load_after_003576c8(
+    vm: [u8],
+    frame_ea: u32,
+) -> Ppu00222d30MatrixVectors {
+    let a15 = p2_align16(frame_ea.wrapping_add(0x1B0u32))
+    let a18 = p2_align16(frame_ea.wrapping_add(0x1A0u32))
+    let a16 = p2_align16(frame_ea.wrapping_add(0x190u32))
+    let a17 = p2_align16(frame_ea.wrapping_add(0x180u32))
+    if !p2_range_ok(vm, a15, 16u64)
+        || !p2_range_ok(vm, a18, 16u64)
+        || !p2_range_ok(vm, a16, 16u64)
+        || !p2_range_ok(vm, a17, 16u64) {
+        return p2_matrix_empty()
+    }
+    Ppu00222d30MatrixVectors {
+        status: PPU00222D30_STATUS_OK,
+        fallback: false,
+        cr0: 0u32,
+        v15: p2_raw_load(vm, a15),
+        v16: p2_raw_load(vm, a16),
+        v17: p2_raw_load(vm, a17),
+        v18: p2_raw_load(vm, a18),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Fallback identity matrix and post-func_0021C6F8 stack reloads
+// (lines 11168-11176, 11556-11608)
+// ----------------------------------------------------------------------------
+
+pub struct Ppu00222d30FallbackMatrix {
+    pub status: i32
+    pub r9_ptr: u32
+    pub f1_bits: u32
+    pub v0: simd<u32, 4>,
+    pub v1: simd<u32, 4>,
+    pub v12: simd<u32, 4>,
+    pub v13: simd<u32, 4>,
+    pub v28: simd<u32, 4>,
+    pub v29: simd<u32, 4>,
+    pub v30: simd<u32, 4>,
+    pub v31: simd<u32, 4>,
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_fallback_empty() -> Ppu00222d30FallbackMatrix {
+    Ppu00222d30FallbackMatrix {
+        status: PPU00222D30_STATUS_OOB,
+        r9_ptr: 0u32,
+        f1_bits: 0u32,
+        v0: p2_raw_zero(),
+        v1: p2_raw_zero(),
+        v12: p2_raw_zero(),
+        v13: p2_raw_zero(),
+        v28: p2_raw_zero(),
+        v29: p2_raw_zero(),
+        v30: p2_raw_zero(),
+        v31: p2_raw_zero(),
+    }
+}
+
+// loc_00223424 pure part before func_0021C6F8:
+//   r9_ptr = ld32(r30 - 0x7FF4); f1 = ld32(r9_ptr + 8)
+//   v13c = set1_epi32(16777216); v1z = zero
+//   v0 = alignr(v1z, v13c, 12); v13 = alignr(v13c, v1z, 4)
+//   v12 = alignr(v0, v1z, 8);  v1 = alignr(v0, v1z, 12)
+//   v31 = int_to_f32(v0); v28 = int_to_f32(v13)
+//   v29 = int_to_f32(v12); v30 = int_to_f32(v1)
+//   stores: frame+0x130=v28, frame+0x100=v31,
+//           frame+0x120=v29, frame+0x110=v30  (all aligned)
+// External call boundary (func_0021C6F8, lr = 0x00223484):
+//   gpr0 = 0x120, gpr2 = r2_in (unchanged), gpr3 = frame+0x140,
+//   gpr4 = r28, gpr5 = frame+0x100, gpr9 = 0x110,
+//   gpr14/19/26/27 = current values, fpr1 = f1_bits, cr = cr_in,
+//   VR flush: vr0=res.v0, vr1=res.v1, vr12=res.v12, vr13=res.v13,
+//             vr28=res.v28, vr29=res.v29, vr30=res.v30, vr31=res.v31.
+// After the call v28..v31 are reloaded from ctx->vr and the four stack
+// vectors are reloaded by native_ppu_00222d30_load_after_0021c6f8_fallback.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_build_fallback_matrix(
+    mut vm: [u8],
+    frame_ea: u32,
+    r30: u32,
+) -> Ppu00222d30FallbackMatrix {
+    let p_slot = r30.wrapping_sub(PPU00222D30_TOC_OBJ_7FF4)
+    if !p2_range_ok(vm, p_slot, 4u64) {
+        return p2_fallback_empty()
+    }
+    let r9_ptr = p2_ld32(vm, p_slot)
+    let p_f1 = r9_ptr.wrapping_add(8u32)
+    if !p2_range_ok(vm, p_f1, 4u64) {
+        return p2_fallback_empty()
+    }
+    let f1_bits = p2_ld32(vm, p_f1)
+
+    let d130 = p2_align16(frame_ea.wrapping_add(0x130u32))
+    let d100 = p2_align16(frame_ea.wrapping_add(0x100u32))
+    let d120 = p2_align16(frame_ea.wrapping_add(0x120u32))
+    let d110 = p2_align16(frame_ea.wrapping_add(0x110u32))
+    if !p2_range_ok(vm, d130, 16u64)
+        || !p2_range_ok(vm, d100, 16u64)
+        || !p2_range_ok(vm, d120, 16u64)
+        || !p2_range_ok(vm, d110, 16u64) {
+        return p2_fallback_empty()
+    }
+
+    let v13c = p2_raw_splat(P2_RAW_SET1_16777216)
+    let v1z = p2_raw_zero()
+    let v0 = p2_raw_mm_alignr(v1z, v13c, 3u32)
+    let v13 = p2_raw_mm_alignr(v13c, v1z, 1u32)
+    let v12 = p2_raw_mm_alignr(v0, v1z, 2u32)
+    let v1 = p2_raw_mm_alignr(v0, v1z, 3u32)
+    let v31 = p2_raw_int_to_f32(v0)
+    let v28 = p2_raw_int_to_f32(v13)
+    let v29 = p2_raw_int_to_f32(v12)
+    let v30 = p2_raw_int_to_f32(v1)
+
+    p2_raw_store(mut vm, d130, v28)
+    p2_raw_store(mut vm, d100, v31)
+    p2_raw_store(mut vm, d120, v29)
+    p2_raw_store(mut vm, d110, v30)
+
+    Ppu00222d30FallbackMatrix {
+        status: PPU00222D30_STATUS_OK,
+        r9_ptr,
+        f1_bits,
+        v0,
+        v1,
+        v12,
+        v13,
+        v28,
+        v29,
+        v30,
+        v31,
+    }
+}
+
+pub struct Ppu00222d30Post0021c6f8Vectors {
+    pub status: i32
+    pub v6: simd<u32, 4>,
+    pub v13: simd<u32, 4>,
+    pub v7: simd<u32, 4>,
+    pub v0: simd<u32, 4>,
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_post1c_empty() -> Ppu00222d30Post0021c6f8Vectors {
+    Ppu00222d30Post0021c6f8Vectors {
+        status: PPU00222D30_STATUS_OOB,
+        v6: p2_raw_zero(),
+        v13: p2_raw_zero(),
+        v7: p2_raw_zero(),
+        v0: p2_raw_zero(),
+    }
+}
+
+// Normal path post-func_0021C6F8 reload (lines 11168-11176):
+//   v6  = raw[align16(frame+0x1F0)]
+//   v13 = raw[align16(frame+0x1E0)]
+//   v7  = raw[align16(frame+0x1D0)]
+//   v0  = raw[align16(frame+0x1C0)]
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_load_after_0021c6f8_normal(
+    vm: [u8],
+    frame_ea: u32,
+) -> Ppu00222d30Post0021c6f8Vectors {
+    let a6 = p2_align16(frame_ea.wrapping_add(0x1F0u32))
+    let a13 = p2_align16(frame_ea.wrapping_add(0x1E0u32))
+    let a7 = p2_align16(frame_ea.wrapping_add(0x1D0u32))
+    let a0 = p2_align16(frame_ea.wrapping_add(0x1C0u32))
+    if !p2_range_ok(vm, a6, 16u64)
+        || !p2_range_ok(vm, a13, 16u64)
+        || !p2_range_ok(vm, a7, 16u64)
+        || !p2_range_ok(vm, a0, 16u64) {
+        return p2_post1c_empty()
+    }
+    Ppu00222d30Post0021c6f8Vectors {
+        status: PPU00222D30_STATUS_OK,
+        v6: p2_raw_load(vm, a6),
+        v13: p2_raw_load(vm, a13),
+        v7: p2_raw_load(vm, a7),
+        v0: p2_raw_load(vm, a0),
+    }
+}
+
+// Fallback path post-func_0021C6F8 reload (lines 11600-11608):
+//   v6  = raw[align16(frame+0x170)]
+//   v13 = raw[align16(frame+0x160)]
+//   v7  = raw[align16(frame+0x150)]
+//   v0  = raw[align16(frame+0x140)]
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_load_after_0021c6f8_fallback(
+    vm: [u8],
+    frame_ea: u32,
+) -> Ppu00222d30Post0021c6f8Vectors {
+    let a6 = p2_align16(frame_ea.wrapping_add(0x170u32))
+    let a13 = p2_align16(frame_ea.wrapping_add(0x160u32))
+    let a7 = p2_align16(frame_ea.wrapping_add(0x150u32))
+    let a0 = p2_align16(frame_ea.wrapping_add(0x140u32))
+    if !p2_range_ok(vm, a6, 16u64)
+        || !p2_range_ok(vm, a13, 16u64)
+        || !p2_range_ok(vm, a7, 16u64)
+        || !p2_range_ok(vm, a0, 16u64) {
+        return p2_post1c_empty()
+    }
+    Ppu00222d30Post0021c6f8Vectors {
+        status: PPU00222D30_STATUS_OK,
+        v6: p2_raw_load(vm, a6),
+        v13: p2_raw_load(vm, a13),
+        v7: p2_raw_load(vm, a7),
+        v0: p2_raw_load(vm, a0),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// loc_00222EC0 SIMD transform block (lines 11060-11176)
+// ----------------------------------------------------------------------------
+
+pub struct Ppu00222d30TransformResult {
+    pub status: i32,
+    pub r11_ptr: u32,
+    pub f1_bits: u32,
+    pub v0: simd<u32, 4>,
+    pub v1: simd<u32, 4>,
+    pub v2: simd<u32, 4>,
+    pub v3: simd<u32, 4>,
+    pub v4: simd<u32, 4>,
+    pub v5: simd<u32, 4>,
+    pub v6: simd<u32, 4>,
+    pub v7: simd<u32, 4>,
+    pub v8: simd<u32, 4>,
+    pub v9: simd<u32, 4>,
+    pub v10: simd<u32, 4>,
+    pub v11: simd<u32, 4>,
+    pub v12: simd<u32, 4>,
+    pub v13: simd<u32, 4>,
+    pub v15: simd<u32, 4>,
+    pub v16: simd<u32, 4>,
+    pub v17: simd<u32, 4>,
+    pub v18: simd<u32, 4>,
+    pub v19: simd<u32, 4>,
+    pub v28: simd<u32, 4>,
+    pub v29: simd<u32, 4>,
+    pub v30: simd<u32, 4>,
+    pub v31: simd<u32, 4>,
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_transform_empty() -> Ppu00222d30TransformResult {
+    let z = p2_raw_zero()
+    Ppu00222d30TransformResult {
+        status: PPU00222D30_STATUS_OOB,
+        r11_ptr: 0u32,
+        f1_bits: 0u32,
+        v0: z,
+        v1: z,
+        v2: z,
+        v3: z,
+        v4: z,
+        v5: z,
+        v6: z,
+        v7: z,
+        v8: z,
+        v9: z,
+        v10: z,
+        v11: z,
+        v12: z,
+        v13: z,
+        v15: z,
+        v16: z,
+        v17: z,
+        v18: z,
+        v19: z,
+        v28: z,
+        v29: z,
+        v30: z,
+        v31: z,
+    }
+}
+
+// Exact port of loc_00222EC0:
+//   inputs: matrix rows v15,v16,v17,v18 (raw guest words)
+//   memory: r19 = raw[align16(ld32(r30-0x7F0C))]
+//           r11_ptr = ld32(r30-0x7FF4); f1_bits = ld32(r11_ptr+8)
+//           stack stores (all aligned):
+//             frame+0x230 <- v8, frame+0x220 <- v13,
+//             frame+0x200 <- v7, frame+0x210 <- v11
+// External call boundary (func_0021C6F8, lr = 0x00222FE4):
+//   gpr0 = 0x200, gpr2 = 0x0078BFC0, gpr3 = frame+0x1C0,
+//   gpr4 = r28, gpr5 = frame+0x200, gpr9 = 0x210, gpr11 = res.r11_ptr,
+//   gpr14/19/26/27/29/31 = current values, fpr1 = res.f1_bits,
+//   cr = cr_in (select_matrix_after_call result cr0 on the table path),
+//   VR flush: vr0..vr13 from res.v0..v13, vr15..vr19 from res.v15..v19,
+//             vr28..vr31 from res.v28..v31.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_simd_transform(
+    mut vm: [u8],
+    frame_ea: u32,
+    r30: u32,
+    v15: simd<u32, 4>,
+    v16: simd<u32, 4>,
+    v17: simd<u32, 4>,
+    v18: simd<u32, 4>,
+) -> Ppu00222d30TransformResult {
+    let p_r19_slot = r30.wrapping_sub(PPU00222D30_TOC_OBJ_7F0C)
+    let p_r11_slot = r30.wrapping_sub(PPU00222D30_TOC_OBJ_7FF4)
+    if !p2_range_ok(vm, p_r19_slot, 4u64)
+        || !p2_range_ok(vm, p_r11_slot, 4u64) {
+        return p2_transform_empty()
+    }
+    let r9_ptr = p2_ld32(vm, p_r19_slot)
+    let r11_ptr = p2_ld32(vm, p_r11_slot)
+    let p_f1 = r11_ptr.wrapping_add(8u32)
+    if !p2_range_ok(vm, p_f1, 4u64) {
+        return p2_transform_empty()
+    }
+    let f1_bits = p2_ld32(vm, p_f1)
+    let a19 = p2_align16(r9_ptr)
+    let d230 = p2_align16(frame_ea.wrapping_add(0x230u32))
+    let d220 = p2_align16(frame_ea.wrapping_add(0x220u32))
+    let d200 = p2_align16(frame_ea.wrapping_add(0x200u32))
+    let d210 = p2_align16(frame_ea.wrapping_add(0x210u32))
+    if !p2_range_ok(vm, a19, 16u64)
+        || !p2_range_ok(vm, d230, 16u64)
+        || !p2_range_ok(vm, d220, 16u64)
+        || !p2_range_ok(vm, d200, 16u64)
+        || !p2_range_ok(vm, d210, 16u64) {
+        return p2_transform_empty()
+    }
+
+    let zero = p2_raw_zero()
+    let v9 = zero
+    let v3 = zero
+    let v2_const = p2_raw_splat(0xFFFFFFFFu32)
+    let v5_const = p2_raw_splat(P2_RAW_SET1_16777216)
+    let v28 = v15
+    let v29 = v18
+    let v30 = v16
+    let v31 = v17
+
+    // v8 = 0.0 - v15
+    let v8_neg = p2_vsub(v9, v15)
+    // v5 = alignr(v5_const, zero, 1 lane); then int->float
+    let v5_raw = p2_raw_mm_alignr(v5_const, v3, 1u32)
+    // v2 = alignr(zero, all-ones, 1 lane) = [FFFFFFFF,FFFFFFFF,FFFFFFFF,0]
+    let v2 = p2_raw_mm_alignr(v9, v2_const, 1u32)
+    let v5 = p2_raw_int_to_f32(v5_raw)
+    let v19 = p2_raw_load(vm, a19)
+
+    let v13_perm = p2_raw_vperm_1201(v16)
+    let v0_perm = p2_raw_vperm_1201(v17)
+    let v12_perm = p2_raw_vperm_1201(v18)
+    let v4_0 = p2_raw_splat_lane(v8_neg, 0u64)
+    let v1_0 = p2_vmadd(v17, v13_perm, zero)
+    let v6_0 = p2_raw_splat_lane(v8_neg, 1u64)
+    let v10_0 = p2_vmadd(v18, v0_perm, zero)
+    let v8_0 = p2_raw_splat_lane(v8_neg, 2u64)
+    let v7_0 = p2_vmadd(v16, v12_perm, zero)
+    let v0_1 = p2_vmsub(v1_0, v0_perm, v16)
+    let v12_1 = p2_vmsub(v10_0, v12_perm, v17)
+    let v13_1 = p2_vmsub(v7_0, v13_perm, v18)
+    let v0_2 = p2_raw_vperm_1201(v0_1)
+    let v12_2 = p2_raw_vperm_1201(v12_1)
+    let v13_2 = p2_raw_vperm_1201(v13_1)
+    let v1_1 = p2_vmadd(v0_2, v18, zero)
+    let v10_1 = p2_raw_unpacklo(v12_2, v3)
+    let v11_1 = p2_raw_unpacklo(v13_2, v0_2)
+    let v12_3 = p2_raw_unpackhi(v12_2, v3)
+    let v13_3 = p2_raw_unpackhi(v13_2, v0_2)
+    let v7_1 = p2_raw_unpacklo(v11_1, v10_1)
+    let v11_2 = p2_raw_unpackhi(v11_1, v10_1)
+    let v13_4 = p2_raw_unpacklo(v13_3, v12_3)
+    let v4_1 = p2_vmadd(v7_1, v4_0, zero)
+    let v0_3 = p2_raw_mm_alignr(v1_1, v1_1, 1u32)
+    let v12_4 = p2_raw_mm_alignr(v1_1, v1_1, 2u32)
+    let v1_2 = p2_vadd(v1_1, v0_3)
+    let v6_1 = p2_vmadd(v11_2, v6_0, v4_1)
+    let v1_3 = p2_vadd(v1_2, v12_4)
+    let v8_1 = p2_vmadd(v13_4, v8_0, v6_1)
+    let v1_4 = p2_raw_splat_lane(v1_3, 0u64)
+    let ones = p2_raw_splat(P2_F32_ONE_BITS)
+    let v0_4 = p2_vdiv(ones, v1_4)
+    let v1_5 = p2_vmsub(v19, v0_4, v1_4)
+    let v1_6 = p2_vmadd(v1_5, v0_4, v0_4)
+    let v1_7 = p2_raw_and(v1_6, v2)
+    let v13_5 = p2_vmadd(v13_4, v1_7, zero)
+    let v8_2 = p2_vmadd(v8_1, v1_7, v5)
+    let v7_2 = p2_vmadd(v7_1, v1_7, zero)
+    let v11_3 = p2_vmadd(v11_2, v1_7, zero)
+
+    p2_raw_store(mut vm, d230, v8_2)
+    p2_raw_store(mut vm, d220, v13_5)
+    p2_raw_store(mut vm, d200, v7_2)
+    p2_raw_store(mut vm, d210, v11_3)
+
+    Ppu00222d30TransformResult {
+        status: PPU00222D30_STATUS_OK,
+        r11_ptr,
+        f1_bits,
+        v0: v0_4,
+        v1: v1_7,
+        v2,
+        v3,
+        v4: v4_1,
+        v5,
+        v6: v6_1,
+        v7: v7_2,
+        v8: v8_2,
+        v9,
+        v10: v10_1,
+        v11: v11_3,
+        v12: v12_4,
+        v13: v13_5,
+        v15,
+        v16,
+        v17,
+        v18,
+        v19,
+        v28,
+        v29,
+        v30,
+        v31,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Loop vector bank + loc_00223008 node-loop setup (lines 11177-11217)
+// ----------------------------------------------------------------------------
+
+pub struct Ppu00222d30LoopVectors {
+    pub v0: simd<u32, 4>,
+    pub v1: simd<u32, 4>,
+    pub v6: simd<u32, 4>,
+    pub v7: simd<u32, 4>,
+    pub v8: simd<u32, 4>,
+    pub v9: simd<u32, 4>,
+    pub v10: simd<u32, 4>,
+    pub v11: simd<u32, 4>,
+    pub v12: simd<u32, 4>,
+    pub v13: simd<u32, 4>,
+    pub v26: simd<u32, 4>,
+    pub v27: simd<u32, 4>,
+    pub v28: simd<u32, 4>,
+    pub v29: simd<u32, 4>,
+    pub v30: simd<u32, 4>,
+    pub v31: simd<u32, 4>,
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_loop_vectors_empty() -> Ppu00222d30LoopVectors {
+    let z = p2_raw_zero()
+    Ppu00222d30LoopVectors {
+        v0: z,
+        v1: z,
+        v6: z,
+        v7: z,
+        v8: z,
+        v9: z,
+        v10: z,
+        v11: z,
+        v12: z,
+        v13: z,
+        v26: z,
+        v27: z,
+        v28: z,
+        v29: z,
+        v30: z,
+        v31: z,
+    }
+}
+
+pub struct Ppu00222d30LoopSetup {
+    pub status: i32,
+    pub r14: u32,
+    pub r17: u32,
+    pub r18: u32,
+    pub r21: u32,
+    pub r22: u32,
+    pub r27_next: u32,
+    pub vectors: Ppu00222d30LoopVectors,
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_loop_setup_empty() -> Ppu00222d30LoopSetup {
+    Ppu00222d30LoopSetup {
+        status: PPU00222D30_STATUS_OOB,
+        r14: 0u32,
+        r17: 0u32,
+        r18: 0u32,
+        r21: 0u32,
+        r22: 0u32,
+        r27_next: 0u32,
+        vectors: p2_loop_vectors_empty(),
+    }
+}
+
+// loc_00223008 pure-memory / unpack phase:
+//   r10 = ld32(r30-0x8000); r9 = ld32(r10+0)
+//   r22 = ld32(r30-0x7FB0); r21 = r26+0x70; r18 = frame+0xD0
+//   r27_next = r27+0x10; r11_120 = r27+0x120
+//   r17 = rlwinm(sraw(r14,31) - (sraw(r14,31) ^ r14), 1, 31, 31)
+//   st64(frame+0x260, frame+0xA0)
+//   st32(frame+0x250, r11_120); st32(frame+0x24C, r27_next)
+//   st32(frame+0xA4, r9); st32(r10+0, frame+0xA0); st32(frame+0xA0, r21)
+// Returns all unpacked vectors (v0..v13, v26..v31) for the loop.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_node_loop_setup(
+    mut vm: [u8],
+    frame_ea: u32,
+    r14: u32,
+    r30: u32,
+    r26: u32,
+    r27: u32,
+    v0_in: simd<u32, 4>,
+    v6_in: simd<u32, 4>,
+    v7_in: simd<u32, 4>,
+    v13_in: simd<u32, 4>,
+    v28_in: simd<u32, 4>,
+    v29_in: simd<u32, 4>,
+    v30_in: simd<u32, 4>,
+    v31_in: simd<u32, 4>,
+) -> Ppu00222d30LoopSetup {
+    let p_8000 = r30.wrapping_sub(PPU00222D30_TOC_OBJ_8000)
+    let p_7fb0 = r30.wrapping_sub(PPU00222D30_TOC_OBJ_7FB0)
+    if !p2_range_ok(vm, p_8000, 4u64)
+        || !p2_range_ok(vm, p_7fb0, 4u64) {
+        return p2_loop_setup_empty()
+    }
+    let r10 = p2_ld32(vm, p_8000)
+    if !p2_range_ok(vm, r10, 4u64) {
+        return p2_loop_setup_empty()
+    }
+    let r9 = p2_ld32(vm, r10)
+    let r22 = p2_ld32(vm, p_7fb0)
+
+    let r21 = r26.wrapping_add(0x70u32)
+    let r18 = frame_ea.wrapping_add(0xD0u32)
+    let r27_next = r27.wrapping_add(0x10u32)
+    let r11_120 = r27.wrapping_add(0x120u32)
+    let r0_frame_a0_u64 = frame_ea.to_u64().wrapping_add(0xA0u64)
+
+    let s260 = frame_ea.wrapping_add(0x260u32)
+    let s250 = frame_ea.wrapping_add(0x250u32)
+    let s24c = frame_ea.wrapping_add(0x24Cu32)
+    let sa4 = frame_ea.wrapping_add(0xA4u32)
+    let sa0 = frame_ea.wrapping_add(0xA0u32)
+    if !p2_range_ok(vm, s260, 8u64)
+        || !p2_range_ok(vm, s250, 4u64)
+        || !p2_range_ok(vm, s24c, 4u64)
+        || !p2_range_ok(vm, sa4, 4u64)
+        || !p2_range_ok(vm, sa0, 4u64) {
+        return p2_loop_setup_empty()
+    }
+
+    let r11_low = p2_abs_neg_low(r14)
+    let r17 = p2_rlwinm(r11_low, 1u32, 31u32, 31u32)
+
+    let v12 = p2_raw_unpacklo(v31_in, v29_in)
+    let v9 = p2_raw_unpackhi(v31_in, v29_in)
+    let v11 = p2_raw_unpackhi(v30_in, v28_in)
+    let v8 = p2_raw_unpackhi(v0_in, v13_in)
+    let v1 = p2_raw_unpacklo(v30_in, v28_in)
+    let v13 = p2_raw_unpacklo(v0_in, v13_in)
+    let v0 = p2_raw_unpacklo(v7_in, v6_in)
+    let v10 = p2_raw_unpackhi(v7_in, v6_in)
+    let v26 = p2_raw_unpackhi(v12, v1)
+    let v27 = p2_raw_unpacklo(v9, v11)
+    let v30 = p2_raw_unpackhi(v13, v0)
+    let v29 = p2_raw_unpacklo(v8, v10)
+    let v28 = p2_raw_unpacklo(v12, v1)
+    let v31 = p2_raw_unpacklo(v13, v0)
+
+    p2_st64(mut vm, s260, r0_frame_a0_u64)
+    p2_st32(mut vm, s250, r11_120)
+    p2_st32(mut vm, s24c, r27_next)
+    p2_st32(mut vm, sa4, r9)
+    p2_st32(mut vm, r10, r0_frame_a0_u64.to_u32())
+    p2_st32(mut vm, sa0, r21)
+
+    Ppu00222d30LoopSetup {
+        status: PPU00222D30_STATUS_OK,
+        r14,
+        r17,
+        r18,
+        r21,
+        r22,
+        r27_next,
+        vectors: Ppu00222d30LoopVectors {
+            v0,
+            v1,
+            v6: v6_in,
+            v7: v7_in,
+            v8,
+            v9,
+            v10,
+            v11,
+            v12,
+            v13,
+            v26,
+            v27,
+            v28,
+            v29,
+            v30,
+            v31,
+        },
+    }
+}
+
+// ----------------------------------------------------------------------------
+// loc_0022309C node advance (lines 11219-11225)
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Ppu00222d30NodeAdvance {
+    pub status: i32,
+    pub node: u32,
+    pub next_link_ea: u32,
+    pub cr0: u32,
+    pub exit_loop: bool,
+}
+
+//   r9 = ld32(frame+0xA0); node = ld32(r9+0)
+//   cr0 = cmp_s32(node, 0); next_link_ea = node+0xA0
+//   st32(frame+0xA0, next_link_ea)
+// `exit_loop` true means node == 0 -> caller takes loc_0022330C.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_node_advance(
+    mut vm: [u8],
+    frame_ea: u32,
+) -> Ppu00222d30NodeAdvance {
+    let sa0 = frame_ea.wrapping_add(0xA0u32)
+    if !p2_range_ok(vm, sa0, 4u64) {
+        return Ppu00222d30NodeAdvance {
+            status: PPU00222D30_STATUS_OOB,
+            node: 0u32,
+            next_link_ea: 0u32,
+            cr0: 0u32,
+            exit_loop: true,
+        }
+    }
+    let r9 = p2_ld32(vm, sa0)
+    if !p2_range_ok(vm, r9, 4u64) {
+        return Ppu00222d30NodeAdvance {
+            status: PPU00222D30_STATUS_OOB,
+            node: 0u32,
+            next_link_ea: 0u32,
+            cr0: 0u32,
+            exit_loop: true,
+        }
+    }
+    let node = p2_ld32(vm, r9)
+    let cr0 = p2_cr0_s32(node.to_i32(), 0i32)
+    let next_link_ea = node.wrapping_add(0xA0u32)
+    p2_st32(mut vm, sa0, next_link_ea)
+    Ppu00222d30NodeAdvance {
+        status: PPU00222D30_STATUS_OK,
+        node,
+        next_link_ea,
+        cr0,
+        exit_loop: node == 0u32,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// loc_002230B8 node preparation (lines 11226-11271)
+// ----------------------------------------------------------------------------
+
+pub struct Ppu00222d30NodePrepare {
+    pub status: i32,
+    pub skip: bool,
+    pub r7: u32,
+    pub r10_ea: u32,
+    pub r6: u32,
+    pub r19: u32,
+    pub r11_sum: u32,
+    pub f0_bits: u32,
+    pub vectors: Ppu00222d30LoopVectors,
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_loop_vectors_copy(v: Ppu00222d30LoopVectors) -> Ppu00222d30LoopVectors {
+    Ppu00222d30LoopVectors {
+        v0: v.v0,
+        v1: v.v1,
+        v6: v.v6,
+        v7: v.v7,
+        v8: v.v8,
+        v9: v.v9,
+        v10: v.v10,
+        v11: v.v11,
+        v12: v.v12,
+        v13: v.v13,
+        v26: v.v26,
+        v27: v.v27,
+        v28: v.v28,
+        v29: v.v29,
+        v30: v.v30,
+        v31: v.v31,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn p2_node_prepare_empty() -> Ppu00222d30NodePrepare {
+    Ppu00222d30NodePrepare {
+        status: PPU00222D30_STATUS_OOB,
+        skip: false,
+        r7: 0u32,
+        r10_ea: 0u32,
+        r6: 0u32,
+        r19: 0u32,
+        r11_sum: 0u32,
+        f0_bits: 0u32,
+        vectors: p2_loop_vectors_empty(),
+    }
+}
+
+// Exact node preparation:
+//   r19' = r19+1
+//   r11_sum = (u16(node+0x8C) + u32(node+0x88) + u16(node+0x8E)) mod 2^32
+//   if r11_sum == 0 -> skip (goto loc_00223288) with no writes.
+//   else:
+//     store v28 at align16(node), v26 at align16(node+0x10),
+//           v27 at align16(node+0x20)
+//     st8(node+0x92, r17)
+//     r7 = rlwinm(r11_sum, 5, 0, 26)
+//     r11_ptr = ld32(r30-0x7F3C); r10_ea = ld32(r30-0x7F38)
+//     r6 = ld32(r11_ptr+0x10)
+//     store v29 at align16(node+0x50), v31 at align16(node+0x30),
+//           v30 at align16(node+0x40)
+//     raw_v0 = raw[align16(frame+0xE0)]
+//     v1 = splat lane0(raw_v0); v13 = splat lane1(raw_v0);
+//     v0 = splat lane2(raw_v0)
+//     stack temp stores: frame+0xC0 <- v1, frame+0xB0 <- v13,
+//                        frame+0xF0 <- v0
+//     single-precision fields node+0x78/0x7C/0x80 <- round-trip bits of
+//       ld32(frame+0xC0), ld32(frame+0xB0), ld32(frame+0xF0)
+//     st32(node+0x84, r19')
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_node_prepare(
+    mut vm: [u8],
+    frame_ea: u32,
+    node_ea: u32,
+    r19_in: u32,
+    r17: u32,
+    r30: u32,
+    vectors: Ppu00222d30LoopVectors,
+) -> Ppu00222d30NodePrepare {
+    let p8c = node_ea.wrapping_add(0x8Cu32)
+    let p88 = node_ea.wrapping_add(0x88u32)
+    let p8e = node_ea.wrapping_add(0x8Eu32)
+    if !p2_range_ok(vm, p8c, 2u64)
+        || !p2_range_ok(vm, p88, 4u64)
+        || !p2_range_ok(vm, p8e, 2u64) {
+        return p2_node_prepare_empty()
+    }
+    let r19 = r19_in.wrapping_add(1u32)
+    let r11_sum = p2_ld16(vm, p8c)
+        .to_u32()
+        .wrapping_add(p2_ld32(vm, p88))
+        .wrapping_add(p2_ld16(vm, p8e).to_u32())
+    if r11_sum == 0u32 {
+        return Ppu00222d30NodePrepare {
+            status: PPU00222D30_STATUS_OK,
+            skip: true,
+            r7: 0u32,
+            r10_ea: 0u32,
+            r6: 0u32,
+            r19,
+            r11_sum,
+            f0_bits: 0u32,
+            vectors: p2_loop_vectors_copy(vectors),
+        }
+    }
+
+    let p7f3c = r30.wrapping_sub(PPU00222D30_TOC_OBJ_7F3C)
+    let p7f38 = r30.wrapping_sub(PPU00222D30_TOC_OBJ_7F38)
+    if !p2_range_ok(vm, p7f3c, 4u64) || !p2_range_ok(vm, p7f38, 4u64) {
+        return p2_node_prepare_empty()
+    }
+    let r11_ptr = p2_ld32(vm, p7f3c)
+    let r10_ea = p2_ld32(vm, p7f38)
+    let p_r6 = r11_ptr.wrapping_add(0x10u32)
+    if !p2_range_ok(vm, p_r6, 4u64) {
+        return p2_node_prepare_empty()
+    }
+    let r6 = p2_ld32(vm, p_r6)
+    let r7 = p2_rlwinm(r11_sum, 5u32, 0u32, 26u32)
+
+    let a_node0 = p2_align16(node_ea)
+    let a_node10 = p2_align16(node_ea.wrapping_add(0x10u32))
+    let a_node20 = p2_align16(node_ea.wrapping_add(0x20u32))
+    let p_node92 = node_ea.wrapping_add(0x92u32)
+    let a_node50 = p2_align16(node_ea.wrapping_add(0x50u32))
+    let a_node30 = p2_align16(node_ea.wrapping_add(0x30u32))
+    let a_node40 = p2_align16(node_ea.wrapping_add(0x40u32))
+    let a_stack_e0 = p2_align16(frame_ea.wrapping_add(0xE0u32))
+    let a_stack_c0 = p2_align16(frame_ea.wrapping_add(0xC0u32))
+    let a_stack_b0 = p2_align16(frame_ea.wrapping_add(0xB0u32))
+    let a_stack_f0 = p2_align16(frame_ea.wrapping_add(0xF0u32))
+    let p_c0 = frame_ea.wrapping_add(0xC0u32)
+    let p_b0 = frame_ea.wrapping_add(0xB0u32)
+    let p_f0 = frame_ea.wrapping_add(0xF0u32)
+    let p_78 = node_ea.wrapping_add(0x78u32)
+    let p_7c = node_ea.wrapping_add(0x7Cu32)
+    let p_80 = node_ea.wrapping_add(0x80u32)
+    let p_84 = node_ea.wrapping_add(0x84u32)
+    if !p2_range_ok(vm, a_node0, 16u64)
+        || !p2_range_ok(vm, a_node10, 16u64)
+        || !p2_range_ok(vm, a_node20, 16u64)
+        || !p2_range_ok(vm, p_node92, 1u64)
+        || !p2_range_ok(vm, a_node50, 16u64)
+        || !p2_range_ok(vm, a_node30, 16u64)
+        || !p2_range_ok(vm, a_node40, 16u64)
+        || !p2_range_ok(vm, a_stack_e0, 16u64)
+        || !p2_range_ok(vm, a_stack_c0, 16u64)
+        || !p2_range_ok(vm, p_c0, 4u64)
+        || !p2_range_ok(vm, p_78, 4u64)
+        || !p2_range_ok(vm, a_stack_b0, 16u64)
+        || !p2_range_ok(vm, p_b0, 4u64)
+        || !p2_range_ok(vm, p_7c, 4u64)
+        || !p2_range_ok(vm, a_stack_f0, 16u64)
+        || !p2_range_ok(vm, p_f0, 4u64)
+        || !p2_range_ok(vm, p_80, 4u64)
+        || !p2_range_ok(vm, p_84, 4u64) {
+        return p2_node_prepare_empty()
+    }
+
+    p2_raw_store(mut vm, a_node0, vectors.v28)
+    p2_raw_store(mut vm, a_node10, vectors.v26)
+    p2_raw_store(mut vm, a_node20, vectors.v27)
+    p2_st8(mut vm, p_node92, r17.to_u8())
+    p2_raw_store(mut vm, a_node50, vectors.v29)
+    p2_raw_store(mut vm, a_node30, vectors.v31)
+    p2_raw_store(mut vm, a_node40, vectors.v30)
+
+    let raw_v0 = p2_raw_load(vm, a_stack_e0)
+    let v1 = p2_raw_splat_lane(raw_v0, 0u64)
+    let v13 = p2_raw_splat_lane(raw_v0, 1u64)
+    let v0 = p2_raw_splat_lane(raw_v0, 2u64)
+
+    p2_raw_store(mut vm, a_stack_c0, v1)
+    let bits0 = p2_f32_roundtrip_bits(p2_ld32(vm, p_c0))
+    p2_st32(mut vm, p_78, bits0)
+
+    p2_raw_store(mut vm, a_stack_b0, v13)
+    let bits1 = p2_f32_roundtrip_bits(p2_ld32(vm, p_b0))
+    p2_st32(mut vm, p_7c, bits1)
+
+    p2_raw_store(mut vm, a_stack_f0, v0)
+    let bits2 = p2_f32_roundtrip_bits(p2_ld32(vm, p_f0))
+    p2_st32(mut vm, p_80, bits2)
+    p2_st32(mut vm, p_84, r19)
+
+    Ppu00222d30NodePrepare {
+        status: PPU00222D30_STATUS_OK,
+        skip: false,
+        r7,
+        r10_ea,
+        r6,
+        r19,
+        r11_sum,
+        f0_bits: bits2,
+        vectors: Ppu00222d30LoopVectors {
+            v0,
+            v1,
+            v6: vectors.v6,
+            v7: vectors.v7,
+            v8: vectors.v8,
+            v9: vectors.v9,
+            v10: vectors.v10,
+            v11: vectors.v11,
+            v12: vectors.v12,
+            v13,
+            v26: vectors.v26,
+            v27: vectors.v27,
+            v28: vectors.v28,
+            v29: vectors.v29,
+            v30: vectors.v30,
+            v31: vectors.v31,
+        },
+    }
+}
+
+// ----------------------------------------------------------------------------
+// loc_00223168 reservation-add + branch decision (lines 11272-11294)
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Ppu00222d30AtomicUpdate {
+    pub status: i32,
+    pub old_r25: u32,
+    pub new_r11: u32,
+    pub skip_node: bool,
+    pub cr0: u32,
+    pub r0: u32,
+    pub lt_flag: bool,
+}
+
+// The lifted lwarx/stwcx loop retries until the conditional store succeeds.
+// A single-threaded `vm` has no concurrent writer, so the reservation store
+// succeeds on the first iteration; the exact old value and wrapping sum are
+// still preserved.  Branch logic after the loop is 1:1:
+//   r0 = rlwinm(sraw(r7,31) - (sraw(r7,31) ^ r7) - 1, 1, 31, 31)
+//   if (gpr6 <u r11) flag=1 else flag=0; r0 |= flag
+//   if (int32)r0 != 0 -> skip
+//   if (int32)old_r25 == 0 -> skip
+//   else continue with chain_count + build_002235c0_plan.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_atomic_add_update(
+    mut vm: [u8],
+    r10_ea: u32,
+    r7: u32,
+    gpr6: u32,
+) -> Ppu00222d30AtomicUpdate {
+    if !p2_range_ok(vm, r10_ea, 4u64) {
+        return Ppu00222d30AtomicUpdate {
+            status: PPU00222D30_STATUS_OOB,
+            old_r25: 0u32,
+            new_r11: 0u32,
+            skip_node: true,
+            cr0: 0u32,
+            r0: 0u32,
+            lt_flag: false,
+        }
+    }
+    let old_r25 = p2_ld32(vm, r10_ea)
+    let new_r11 = r7.wrapping_add(old_r25)
+    p2_st32(mut vm, r10_ea, new_r11)
+
+    let cr_u = p2_cr0_u32(gpr6, new_r11)
+    let lt_flag = (cr_u & 8u32) != 0u32
+    let r9 = p2_abs_low(r7).wrapping_sub(1u32)
+    let bit = p2_rlwinm(r9, 1u32, 31u32, 31u32)
+    let flag: u32 = if lt_flag { 1u32 } else { 0u32 }
+    let r0 = bit | flag
+    let cr_r0 = p2_cr0_s32(r0.to_i32(), 0i32)
+    if (cr_r0 & 2u32) == 0u32 {
+        return Ppu00222d30AtomicUpdate {
+            status: PPU00222D30_STATUS_OK,
+            old_r25,
+            new_r11,
+            skip_node: true,
+            cr0: cr_r0,
+            r0,
+            lt_flag,
+        }
+    }
+    let cr_r25 = p2_cr0_s32(old_r25.to_i32(), 0i32)
+    if (cr_r25 & 2u32) != 0u32 {
+        return Ppu00222d30AtomicUpdate {
+            status: PPU00222D30_STATUS_OK,
+            old_r25,
+            new_r11,
+            skip_node: true,
+            cr0: cr_r25,
+            r0,
+            lt_flag,
+        }
+    }
+    Ppu00222d30AtomicUpdate {
+        status: PPU00222D30_STATUS_OK,
+        old_r25,
+        new_r11,
+        skip_node: false,
+        cr0: cr_r25,
+        r0,
+        lt_flag,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// loc_002231E0 chain count (lines 11295-11311)
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Ppu00222d30ChainCount {
+    pub status: i32,
+    pub r27_count: u32,
+    pub r28_old: u32,
+    pub r26_old: u32,
+    pub gpr12: u32,
+}
+
+//   r28_old = ld32(node+0xB0); r26_old = ld32(node+0xAC)
+//   st32(node+0xAC, old_r25)
+//   if r28_old != 0:
+//     walk r9 = r28_old; count r27 until ld32(r9+0x2C) == 0
+//     gpr12 = rlwinm(count,6,0,25) - rlwinm(count,4,0,27)
+//   else count = 0, gpr12 = 0
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_chain_count(
+    mut vm: [u8],
+    node_ea: u32,
+    old_r25: u32,
+) -> Ppu00222d30ChainCount {
+    let p_b0 = node_ea.wrapping_add(0xB0u32)
+    let p_ac = node_ea.wrapping_add(0xACu32)
+    if !p2_range_ok(vm, p_b0, 4u64) || !p2_range_ok(vm, p_ac, 4u64) {
+        return Ppu00222d30ChainCount {
+            status: PPU00222D30_STATUS_OOB,
+            r27_count: 0u32,
+            r28_old: 0u32,
+            r26_old: 0u32,
+            gpr12: 0u32,
+        }
+    }
+    let r28_old = p2_ld32(vm, p_b0)
+    let r26_old = p2_ld32(vm, p_ac)
+    let r27_count = 0u32
+    if r28_old != 0u32 {
+        let r9 = r28_old
+        while true {
+            let p_next = r9.wrapping_add(PPU00222D30_NODE_CHAIN_2C)
+            if !p2_range_ok(vm, p_next, 4u64) {
+                return Ppu00222d30ChainCount {
+                    status: PPU00222D30_STATUS_OOB,
+                    r27_count: 0u32,
+                    r28_old: 0u32,
+                    r26_old: 0u32,
+                    gpr12: 0u32,
+                }
+            }
+            r27_count = r27_count.wrapping_add(1u32)
+            r9 = p2_ld32(vm, p_next)
+            if r9 == 0u32 {
+                break
+            }
+        }
+    }
+    let r9_a = p2_rlwinm(r27_count, 4u32, 0u32, 27u32)
+    let r0_a = p2_rlwinm(r27_count, 6u32, 0u32, 25u32)
+    let gpr12 = r0_a.wrapping_sub(r9_a)
+    p2_st32(mut vm, p_ac, old_r25)
+    Ppu00222d30ChainCount {
+        status: PPU00222D30_STATUS_OK,
+        r27_count,
+        r28_old,
+        r26_old,
+        gpr12,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// loc_00223200 func_002235C0 call state-slice builder (lines 11312-11361)
+// ----------------------------------------------------------------------------
+
+pub struct Ppu00222d30Call002235c0Plan {
+    pub status: i32,
+    pub lr: u32,
+    pub gpr3: u32,
+    pub gpr4: u32,
+    pub gpr5: u32,
+    pub gpr6: u32,
+    pub gpr7: u32,
+    pub gpr8: u32,
+    pub gpr9: u32,
+    pub gpr10: u32,
+    pub gpr11: u32,
+    pub gpr12: u32,
+    pub gpr14: u32,
+    pub gpr15: u32,
+    pub gpr16: u32,
+    pub gpr17: u32,
+    pub gpr18: u32,
+    pub gpr19: u32,
+    pub gpr20: u32,
+    pub gpr21: u32,
+    pub gpr22: u32,
+    pub gpr23: u32,
+    pub gpr24: u32,
+    pub gpr25: u32,
+    pub gpr26: u32,
+    pub gpr27: u64,
+    pub gpr28: u32,
+    pub gpr29: u32,
+    pub gpr31: u32,
+    pub fpr0_bits: u32,
+    pub cr0: u32,
+    pub node_ea: u32,
+    pub node_b8_ea: u32,
+}
+
+// Performs the pure writes of loc_00223200 and returns the exact GPR state
+// slice for the external func_002235C0 call (lr = 0x0022326C):
+//   gpr3 = r18; gpr4 = ld32(r30-0x7F08); gpr7 = node; gpr9 = r14;
+//   gpr10 = ld32(node+0xB4); gpr11 = ld32(frame+0x240);
+//   gpr5 = ld32(frame+0x24C); gpr6 = ld32(frame+0x250);
+//   gpr8 = ld32(frame+0x248); gpr12 = gpr12 (chain count*48);
+//   gpr15 = 0x20; gpr16 = 0x10; gpr20 = 0;
+//   gpr23 = r23; gpr24 = node; gpr25 = r25; gpr26 = r26_old;
+//   gpr27 = signext(r27_count); gpr28 = r28_old; gpr29 = node+0xB8;
+//   gpr31 = node; fpr0 = f0_bits; cr0 = cr_in.
+// Stack/object writes:
+//   st16(node+0x90, (u16)gpr12); st32(node+0xB0, 0); st32(node+0xB4, 0);
+//   st64(frame+0x70, ld32(frame+0x244));
+//   st64(frame+0x78, ld32(frame+0x240));
+//   st64(frame+0x80, r28_old);
+//   st64(frame+0x88, signext(r27_count));
+//   st64(frame+0x90, r26_old);
+//   st64(frame+0x98, r25).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_build_002235c0_plan(
+    mut vm: [u8],
+    frame_ea: u32,
+    node_ea: u32,
+    r14: u32,
+    r17: u32,
+    r18: u32,
+    r19: u32,
+    r21: u32,
+    r22: u32,
+    r23: u32,
+    r25: u32,
+    r26_old: u32,
+    r27_count: u32,
+    r28_old: u32,
+    gpr12: u32,
+    r30: u32,
+    f0_bits: u32,
+    cr_in: u32,
+) -> Ppu00222d30Call002235c0Plan {
+    let p240 = frame_ea.wrapping_add(0x240u32)
+    let p244 = frame_ea.wrapping_add(0x244u32)
+    let p248 = frame_ea.wrapping_add(0x248u32)
+    let p24c = frame_ea.wrapping_add(0x24Cu32)
+    let p250 = frame_ea.wrapping_add(0x250u32)
+    let p70 = frame_ea.wrapping_add(0x70u32)
+    let p90_obj = node_ea.wrapping_add(0x90u32)
+    let p_b0 = node_ea.wrapping_add(0xB0u32)
+    let p_b4 = node_ea.wrapping_add(0xB4u32)
+    let p_7f08 = r30.wrapping_sub(PPU00222D30_TOC_OBJ_7F08)
+    if !p2_range_ok(vm, p240, 4u64)
+        || !p2_range_ok(vm, p244, 4u64)
+        || !p2_range_ok(vm, p248, 4u64)
+        || !p2_range_ok(vm, p24c, 4u64)
+        || !p2_range_ok(vm, p250, 4u64)
+        || !p2_range_ok(vm, p70, 0x30u64)
+        || !p2_range_ok(vm, p90_obj, 2u64)
+        || !p2_range_ok(vm, p_b0, 4u64)
+        || !p2_range_ok(vm, p_b4, 4u64)
+        || !p2_range_ok(vm, p_7f08, 4u64) {
+        return Ppu00222d30Call002235c0Plan {
+            status: PPU00222D30_STATUS_OOB,
+            lr: 0u32,
+            gpr3: 0u32,
+            gpr4: 0u32,
+            gpr5: 0u32,
+            gpr6: 0u32,
+            gpr7: 0u32,
+            gpr8: 0u32,
+            gpr9: 0u32,
+            gpr10: 0u32,
+            gpr11: 0u32,
+            gpr12: 0u32,
+            gpr14: 0u32,
+            gpr15: 0u32,
+            gpr16: 0u32,
+            gpr17: 0u32,
+            gpr18: 0u32,
+            gpr19: 0u32,
+            gpr20: 0u32,
+            gpr21: 0u32,
+            gpr22: 0u32,
+            gpr23: 0u32,
+            gpr24: 0u32,
+            gpr25: 0u32,
+            gpr26: 0u32,
+            gpr27: 0u64,
+            gpr28: 0u32,
+            gpr29: 0u32,
+            gpr31: 0u32,
+            fpr0_bits: 0u32,
+            cr0: 0u32,
+            node_ea: 0u32,
+            node_b8_ea: 0u32,
+        }
+    }
+
+    let r10_old = p2_ld32(vm, p_b4)
+    let r0 = p2_ld32(vm, p244)
+    let r11 = p2_ld32(vm, p240)
+    let r4 = p2_ld32(vm, p_7f08)
+    let gpr5 = p2_ld32(vm, p24c)
+    let gpr6 = p2_ld32(vm, p250)
+    let gpr8 = p2_ld32(vm, p248)
+    let r29 = node_ea.wrapping_add(0xB8u32)
+    let r27_ext = p2_sign_extend32_to_u64(r27_count)
+
+    p2_st16(mut vm, p90_obj, gpr12.to_u16())
+    p2_st32(mut vm, p_b0, 0u32)
+    p2_st32(mut vm, p_b4, 0u32)
+    p2_st64(mut vm, p70, r0.to_u64())
+    p2_st64(mut vm, p70.wrapping_add(8u32), r11.to_u64())
+    p2_st64(mut vm, p70.wrapping_add(0x10u32), r28_old.to_u64())
+    p2_st64(mut vm, p70.wrapping_add(0x18u32), r27_ext)
+    p2_st64(mut vm, p70.wrapping_add(0x20u32), r26_old.to_u64())
+    p2_st64(mut vm, p70.wrapping_add(0x28u32), r25.to_u64())
+
+    Ppu00222d30Call002235c0Plan {
+        status: PPU00222D30_STATUS_OK,
+        lr: 0x0022326Cu32,
+        gpr3: r18,
+        gpr4: r4,
+        gpr5,
+        gpr6,
+        gpr7: node_ea,
+        gpr8,
+        gpr9: r14,
+        gpr10: r10_old,
+        gpr11: r11,
+        gpr12,
+        gpr14: r14,
+        gpr15: 0x20u32,
+        gpr16: 0x10u32,
+        gpr17: r17,
+        gpr18: r18,
+        gpr19: r19,
+        gpr20: 0u32,
+        gpr21: r21,
+        gpr22: r22,
+        gpr23: r23,
+        gpr24: node_ea,
+        gpr25: r25,
+        gpr26: r26_old,
+        gpr27: r27_ext,
+        gpr28: r28_old,
+        gpr29: r29,
+        gpr31: node_ea,
+        fpr0_bits: f0_bits,
+        cr0: cr_in,
+        node_ea,
+        node_b8_ea: r29,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Post-func_002235C0 copy and continue/unlink decision (lines 11380-11385)
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Ppu00222d30Post002235c0 {
+    pub status: i32,
+    pub r0: u32,
+    pub continue_loop: bool,
+    pub cr0: u32,
+}
+
+//   r9 = ld64(r18+0); st64(r29+0, r9)
+//   r0 = ld32(r18+8); cr0 = cmp_s32(r0, -1); st32(r29+8, r0)
+//   continue_loop iff r0 != 0xFFFFFFFF
+// func_002235C0 returns its r2/r7/r10/r11/f0/cr and VR state in the caller's
+// state slice; r18 = frame+0xD0 supplies the 12-byte result copied here and
+// r29 = node+0xB8 is the destination.  On continue the caller jumps to
+// loc_0022309C; otherwise to loc_00223288 unlink.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_post_002235c0(
+    mut vm: [u8],
+    r18_ea: u32,
+    r29_ea: u32,
+) -> Ppu00222d30Post002235c0 {
+    if !p2_range_ok(vm, r18_ea, 12u64) || !p2_range_ok(vm, r29_ea, 12u64) {
+        return Ppu00222d30Post002235c0 {
+            status: PPU00222D30_STATUS_OOB,
+            r0: 0u32,
+            continue_loop: false,
+            cr0: 0u32,
+        }
+    }
+    let r9 = p2_ld64(vm, r18_ea)
+    p2_st64(mut vm, r29_ea, r9)
+    let r0 = p2_ld32(vm, r18_ea.wrapping_add(8u32))
+    let cr0 = p2_cr0_s32(r0.to_i32(), -1i32)
+    p2_st32(mut vm, r29_ea.wrapping_add(8u32), r0)
+    Ppu00222d30Post002235c0 {
+        status: PPU00222D30_STATUS_OK,
+        r0,
+        continue_loop: (cr0 & 2u32) == 0u32,
+        cr0,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// loc_00223288 unlink helper (lines 11393-11410, 11548-11555)
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Ppu00222d30UnlinkResult {
+    pub status: i32,
+    pub r0: u32,
+    pub r9: u32,
+    pub r11_ea: u32,
+    pub r21_ea: u32,
+}
+
+// Pure doubly-linked unlink (after func_004AD270 returns):
+//   prev = ld32(r11+4); next = ld32(r11+0)
+//   if prev == 0: st32(r21+0, next) else st32(prev+0xA0, next)
+//   if next == 0: st32(r21+4, prev) else st32(next+0xA4, prev)
+//   st32(r11+4, 0); st32(r11+0, 0)
+// Call boundaries around this pure helper:
+//   before: func_004AD270(r21, node, lr = 0x00223294, cr = current cr)
+//   after:  func_002208E0(lr = 0x002232DC, gpr0 = result.r0,
+//                         gpr3 = node, gpr7/r10/r27 = loop state,
+//                         gpr9 = result.r9, gpr11 = result.r11_ea,
+//                         gpr15 = 0x20, gpr16 = 0x10, gpr17..gpr25 =
+//                         loop state, gpr20 = 0, gpr21 = result.r21_ea,
+//                         gpr31 = node, fpr0 = prep.f0_bits, cr = callee cr,
+//                         VR flush = prep.vectors v0/v1/v6..v13/v26..v31).
+// Returns final r0/r9 values as loaded by the lifted code for that call.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_unlink_node(
+    mut vm: [u8],
+    r21_ea: u32,
+    r11_ea: u32,
+) -> Ppu00222d30UnlinkResult {
+    let p_prev = r11_ea.wrapping_add(4u32);
+    let p_next = r11_ea;
+    if !p2_range_ok(vm, r21_ea, 8u64) || !p2_range_ok(vm, r11_ea, 8u64) {
+        return Ppu00222d30UnlinkResult {
+            status: PPU00222D30_STATUS_OOB,
+            r0: 0u32,
+            r9: 0u32,
+            r11_ea,
+            r21_ea,
+        }
+    }
+    let prev0 = p2_ld32(vm, p_prev)
+    let next0 = p2_ld32(vm, p_next)
+    if prev0 != 0u32 && !p2_range_ok(vm, prev0.wrapping_add(PPU00222D30_NODE_NEXT_A0), 4u64) {
+        return Ppu00222d30UnlinkResult {
+            status: PPU00222D30_STATUS_OOB,
+            r0: 0u32,
+            r9: 0u32,
+            r11_ea,
+            r21_ea,
+        }
+    }
+    if next0 != 0u32 && !p2_range_ok(vm, next0.wrapping_add(PPU00222D30_NODE_LINK_A4), 4u64) {
+        return Ppu00222d30UnlinkResult {
+            status: PPU00222D30_STATUS_OOB,
+            r0: 0u32,
+            r9: 0u32,
+            r11_ea,
+            r21_ea,
+        }
+    }
+
+    let r0 = 0u32
+    let r9 = 0u32
+    // First branch (loc_00223418 tail writes r21+0).
+    r9 = p2_ld32(vm, p_prev)
+    if r9 == 0u32 {
+        r0 = p2_ld32(vm, p_next)
+        p2_st32(mut vm, r21_ea, r0)
+    } else {
+        r0 = p2_ld32(vm, p_next)
+        p2_st32(mut vm, r9.wrapping_add(PPU00222D30_NODE_NEXT_A0), r0)
+    }
+    // Second branch (loc_0022340C tail writes r21+4).
+    r9 = p2_ld32(vm, p_next)
+    if r9 == 0u32 {
+        r0 = p2_ld32(vm, p_prev)
+        p2_st32(mut vm, r21_ea.wrapping_add(4u32), r0)
+    } else {
+        r0 = p2_ld32(vm, p_prev)
+        p2_st32(mut vm, r9.wrapping_add(PPU00222D30_NODE_LINK_A4), r0)
+    }
+    p2_st32(mut vm, p_prev, 0u32)
+    p2_st32(mut vm, p_next, 0u32)
+    Ppu00222d30UnlinkResult {
+        status: PPU00222D30_STATUS_OK,
+        r0,
+        r9,
+        r11_ea,
+        r21_ea,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Post-func_002208E0 continuation (lines 11453-11468)
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Ppu00222d30Post002208e0 {
+    pub status: i32,
+    pub next_node: u32,
+    pub next_link_ea: u32,
+    pub continue_loop: bool,
+    pub cr0: u32,
+    pub old_r0: u32,
+    pub r9_dec: u32,
+}
+
+// Pure writes after func_002208E0 returns:
+//   r9 = ld32(r22+0x40) - 1
+//   r0 = ld32(r22+0x24)
+//   st32(r22+0x24, r24_new)
+//   st32(r22+0x40, r9)
+//   r9c = ld32(frame+0xA0); st32(r31+0, r0)
+//   next_node = ld32(r9c+0); cr0 = cmp_s32(next_node,0)
+//   next_link_ea = next_node+0xA0; st32(frame+0xA0, next_link_ea)
+// If next_node != 0 caller jumps directly to loc_002230B8; else to
+// loc_0022330C exit.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_post_002208e0(
+    mut vm: [u8],
+    frame_ea: u32,
+    r22_ea: u32,
+    r24_new: u32,
+    r31_ea: u32,
+) -> Ppu00222d30Post002208e0 {
+    let p22_40 = r22_ea.wrapping_add(0x40u32)
+    let p22_24 = r22_ea.wrapping_add(0x24u32)
+    let sa0 = frame_ea.wrapping_add(0xA0u32)
+    if !p2_range_ok(vm, p22_40, 4u64)
+        || !p2_range_ok(vm, p22_24, 4u64)
+        || !p2_range_ok(vm, sa0, 4u64)
+        || !p2_range_ok(vm, r31_ea, 4u64) {
+        return Ppu00222d30Post002208e0 {
+            status: PPU00222D30_STATUS_OOB,
+            next_node: 0u32,
+            next_link_ea: 0u32,
+            continue_loop: false,
+            cr0: 0u32,
+            old_r0: 0u32,
+            r9_dec: 0u32,
+        }
+    }
+    let r9_dec = p2_ld32(vm, p22_40).wrapping_sub(1u32)
+    let old_r0 = p2_ld32(vm, p22_24)
+    let cursor = p2_ld32(vm, sa0)
+    if !p2_range_ok(vm, cursor, 4u64) {
+        return Ppu00222d30Post002208e0 {
+            status: PPU00222D30_STATUS_OOB,
+            next_node: 0u32,
+            next_link_ea: 0u32,
+            continue_loop: false,
+            cr0: 0u32,
+            old_r0: 0u32,
+            r9_dec: 0u32,
+        }
+    }
+    let next_node = p2_ld32(vm, cursor)
+    let cr0 = p2_cr0_s32(next_node.to_i32(), 0i32)
+    let next_link_ea = next_node.wrapping_add(0xA0u32)
+
+    p2_st32(mut vm, p22_24, r24_new)
+    p2_st32(mut vm, p22_40, r9_dec)
+    p2_st32(mut vm, r31_ea, old_r0)
+    p2_st32(mut vm, sa0, next_link_ea)
+
+    Ppu00222d30Post002208e0 {
+        status: PPU00222D30_STATUS_OK,
+        next_node,
+        next_link_ea,
+        continue_loop: next_node != 0u32,
+        cr0,
+        old_r0,
+        r9_dec,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// loc_0022330C exit plan (lines 11469-11485)
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Ppu00222d30ExitPlan {
+    pub status: i32,
+    pub r0: u32,
+    pub r29_pre: u32,
+    pub r3_arg: u32,
+    pub final_r3: u32,
+}
+
+// Pure part before func_004AD210:
+//   r0 = ld32(r21+0); r3_arg = frame+0xA0
+//   r29_pre = (sraw(r0,31) ^ r0) - sraw(r0,31)
+// After the call:
+//   r29 = rlwinm(r29_pre - 1, 1, 31, 31) ^ 1
+//   r3  = signext32(r29)   (0 or 1; 1 iff r0 != 0)
+// External call boundary (func_004AD210, lr = 0x00223324):
+//   gpr0 = r0, gpr3 = frame+0xA0, gpr11 = current r11, cr = current cr.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_exit_pre_004ad210(
+    vm: [u8],
+    frame_ea: u32,
+    r21_ea: u32,
+) -> Ppu00222d30ExitPlan {
+    if !p2_range_ok(vm, r21_ea, 4u64) {
+        return Ppu00222d30ExitPlan {
+            status: PPU00222D30_STATUS_OOB,
+            r0: 0u32,
+            r29_pre: 0u32,
+            r3_arg: 0u32,
+            final_r3: 0u32,
+        }
+    }
+    let r0 = p2_ld32(vm, r21_ea)
+    let r29_pre = p2_abs_low(r0)
+    let r29_tmp = r29_pre.wrapping_sub(1u32)
+    let bit = p2_rlwinm(r29_tmp, 1u32, 31u32, 31u32)
+    let final_r29 = bit ^ 1u32
+    let final_r3 = final_r29 & 0xFFFFFFFFu32
+    Ppu00222d30ExitPlan {
+        status: PPU00222D30_STATUS_OK,
+        r0,
+        r29_pre,
+        r3_arg: frame_ea.wrapping_add(0xA0u32),
+        final_r3,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Epilogue restore (lines 11479-11522)
+// ----------------------------------------------------------------------------
+
+pub struct Ppu00222d30EpilogueResult {
+    pub status: i32,
+    pub r1_out: u64,
+    pub lr_out: u64,
+    pub r3_out: u64,
+    pub cr_out: u32,
+    pub gpr14_31: [u64; 18],
+    pub vectors: Ppu00222d30LoopVectors,
+}
+
+// Reads the saved v26..v31 and lr from the -0x370 frame, adds 0x370 to the
+// frame pointer, and returns the final vector register state:
+//   v0/v1/v6..v13 = input vectors (local register state before epilogue),
+//   v26..v31      = restored from frame+0x270..0x2C0 (aligned).
+// The restored callee-saved GPRs r14..r31 are the input `cs` array values.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_00222d30_epilogue(
+    vm: [u8],
+    frame_u64: u64,
+    r3_in: u64,
+    cr_in: u32,
+    cs: [u64; 18],
+    vectors: Ppu00222d30LoopVectors,
+) -> Ppu00222d30EpilogueResult {
+    let frame_ea = frame_u64.to_u32()
+    let a26 = p2_align16(frame_ea.wrapping_add(0x270u32))
+    let a27 = p2_align16(frame_ea.wrapping_add(0x280u32))
+    let a28 = p2_align16(frame_ea.wrapping_add(0x290u32))
+    let a29 = p2_align16(frame_ea.wrapping_add(0x2A0u32))
+    let a30 = p2_align16(frame_ea.wrapping_add(0x2B0u32))
+    let a31 = p2_align16(frame_ea.wrapping_add(0x2C0u32))
+    let p_lr = frame_ea.wrapping_add(0x380u32)
+    if !p2_range_ok(vm, a26, 16u64)
+        || !p2_range_ok(vm, a27, 16u64)
+        || !p2_range_ok(vm, a28, 16u64)
+        || !p2_range_ok(vm, a29, 16u64)
+        || !p2_range_ok(vm, a30, 16u64)
+        || !p2_range_ok(vm, a31, 16u64)
+        || !p2_range_ok(vm, p_lr, 8u64) {
+        let empty_cs: [u64; 18] = [0u64; 18]
+        return Ppu00222d30EpilogueResult {
+            status: PPU00222D30_STATUS_OOB,
+            r1_out: 0u64,
+            lr_out: 0u64,
+            r3_out: 0u64,
+            cr_out: 0u32,
+            gpr14_31: empty_cs,
+            vectors: p2_loop_vectors_empty(),
+        }
+    }
+    let v26 = p2_raw_load(vm, a26)
+    let v27 = p2_raw_load(vm, a27)
+    let v28 = p2_raw_load(vm, a28)
+    let v29 = p2_raw_load(vm, a29)
+    let v30 = p2_raw_load(vm, a30)
+    let v31 = p2_raw_load(vm, a31)
+    let lr_out = p2_ld64(vm, p_lr)
+    Ppu00222d30EpilogueResult {
+        status: PPU00222D30_STATUS_OK,
+        r1_out: frame_u64.wrapping_add(0x370u64),
+        lr_out,
+        r3_out: r3_in,
+        cr_out: cr_in,
+        gpr14_31: cs,
+        vectors: Ppu00222d30LoopVectors {
+            v0: vectors.v0,
+            v1: vectors.v1,
+            v6: vectors.v6,
+            v7: vectors.v7,
+            v8: vectors.v8,
+            v9: vectors.v9,
+            v10: vectors.v10,
+            v11: vectors.v11,
+            v12: vectors.v12,
+            v13: vectors.v13,
+            v26,
+            v27,
+            v28,
+            v29,
+            v30,
+            v31,
+        },
+    }
+}

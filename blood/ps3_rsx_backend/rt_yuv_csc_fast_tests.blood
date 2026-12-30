@@ -1,0 +1,733 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for rt_yuv_csc_fast.blood
+//
+// Every test title contains "rt_yuv_csc" so
+//   blood test ps3_rsx_backend -k rt_yuv_csc
+// runs the complete suite.
+//
+// Every private helper in this file is prefixed with `ycsc_t_`.
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn ycsc_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ycsc_t_abs_diff_i32(a: i32, b: i32) -> i32 {
+    let d = a - b
+    if d < 0i32 {
+        -d
+    } else {
+        d
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ycsc_t_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+@overflow(wrap)
+priv fn ycsc_t_all_eq_u8(buf: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn ycsc_t_all_eq_f32(buf: [f32], value: f32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn ycsc_t_fill_solid_rgba(
+    mut buf: [u8],
+    count: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let n = count.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        let off = i * 4u64
+        buf[off] = r
+        buf[off + 1u64] = g
+        buf[off + 2u64] = b
+        buf[off + 3u64] = a
+        i += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ycsc_t_expected_y(r: u8, g: u8, b: u8) -> u8 {
+    let ri = r.to_i32()
+    let gi = g.to_i32()
+    let bi = b.to_i32()
+    let raw = ((47i32 * ri + 157i32 * gi + 16i32 * bi + 128i32) >> 8i32) + 16i32
+    ycsc_t_clamp_i32(raw, 16i32, 235i32).to_u32().to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ycsc_t_expected_cb(avg_r: i32, avg_g: i32, avg_b: i32) -> u8 {
+    let raw = ((-26i32 * avg_r - 87i32 * avg_g + 112i32 * avg_b + 128i32) >> 8i32) + 128i32
+    ycsc_t_clamp_i32(raw, 16i32, 240i32).to_u32().to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ycsc_t_expected_cr(avg_r: i32, avg_g: i32, avg_b: i32) -> u8 {
+    let raw = ((112i32 * avg_r - 102i32 * avg_g - 10i32 * avg_b + 128i32) >> 8i32) + 128i32
+    ycsc_t_clamp_i32(raw, 16i32, 240i32).to_u32().to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ycsc_t_expected_r(c: i32, d: i32, e: i32) -> u8 {
+    let raw = (298i32 * c + 459i32 * e + 128i32) >> 8i32
+    ycsc_t_clamp_i32(raw, 0i32, 255i32).to_u32().to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ycsc_t_expected_g(c: i32, d: i32, e: i32) -> u8 {
+    let raw = (298i32 * c - 55i32 * d - 136i32 * e + 128i32) >> 8i32
+    ycsc_t_clamp_i32(raw, 0i32, 255i32).to_u32().to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ycsc_t_expected_b(c: i32, d: i32, e: i32) -> u8 {
+    let raw = (298i32 * c + 541i32 * d + 128i32) >> 8i32
+    ycsc_t_clamp_i32(raw, 0i32, 255i32).to_u32().to_u8()
+}
+
+// Encode a uniform w x h image, check exact luma/chroma values and unused
+// tail bytes, then decode and verify every pixel within `tol` LSB.
+@overflow(wrap)
+priv fn ycsc_t_check_solid_roundtrip(
+    r: u8,
+    g: u8,
+    b: u8,
+    w: u32,
+    h: u32,
+    tol: i32,
+    expect_y: i32,
+    expect_cb: i32,
+    expect_cr: i32,
+) {
+    let pixels = w * h
+    let cw = (w + 1u32) / 2u32
+    let ch = (h + 1u32) / 2u32
+    let chroma = cw * ch
+
+    let src: [u8; 64] = [0u8; 64]
+    ycsc_t_fill_solid_rgba(mut src, pixels, r, g, b, 0x5Au8)
+    let out_y: [u8; 64] = [0xAAu8; 64]
+    let out_cb: [u8; 16] = [0xAAu8; 16]
+    let out_cr: [u8; 16] = [0xAAu8; 16]
+
+    let rc = native_rsx_rgba8_to_ycbcr709_420(
+        src, w, h, mut out_y, mut out_cb, mut out_cr,
+    )
+    assert rc == pixels.to_i32()
+
+    let i: u64 = 0u64
+    while i < pixels.to_u64() {
+        assert out_y[i].to_i32() == expect_y
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < chroma.to_u64() {
+        assert out_cb[j].to_i32() == expect_cb
+        assert out_cr[j].to_i32() == expect_cr
+        j += 1u64
+    }
+    let ky: u64 = pixels.to_u64()
+    while ky < 64u64 {
+        assert out_y[ky] == 0xAAu8
+        ky += 1u64
+    }
+    let kc: u64 = chroma.to_u64()
+    while kc < 16u64 {
+        assert out_cb[kc] == 0xAAu8 && out_cr[kc] == 0xAAu8
+        kc += 1u64
+    }
+
+    let dec: [u8; 256] = [0xAAu8; 256]
+    let drc = native_rsx_ycbcr709_420_to_rgba8(
+        out_y, out_cb, out_cr, w, h, mut dec,
+    )
+    assert drc == pixels.to_i32()
+    let p: u64 = 0u64
+    while p < pixels.to_u64() {
+        let off = p * 4u64
+        assert ycsc_t_abs_diff_i32(dec[off].to_i32(), r.to_i32()) <= tol
+        assert ycsc_t_abs_diff_i32(dec[off + 1u64].to_i32(), g.to_i32()) <= tol
+        assert ycsc_t_abs_diff_i32(dec[off + 2u64].to_i32(), b.to_i32()) <= tol
+        assert dec[off + 3u64] == 255u8
+        p += 1u64
+    }
+    let tail: u64 = pixels.to_u64() * 4u64
+    while tail < 256u64 {
+        assert dec[tail] == 0xAAu8
+        tail += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Reference black / white conversion and round-trip
+// ----------------------------------------------------------------------------
+
+test "rt_yuv_csc black and white reference round-trip" {
+    // Black 2x2: Y=16, Cb=128, Cr=128 -> RGBA (0, 0, 0, 255).
+    let black: [u8; 16] = [0u8; 16]
+    ycsc_t_fill_solid_rgba(mut black, 4u32, 0u8, 0u8, 0u8, 255u8)
+    let black_y: [u8; 17] = [0xAAu8; 17]
+    let black_cb: [u8; 2] = [0xAAu8; 2]
+    let black_cr: [u8; 2] = [0xAAu8; 2]
+    assert native_rsx_rgba8_to_ycbcr709_420(
+        black, 2u32, 2u32, mut black_y, mut black_cb, mut black_cr,
+    ) == 4i32
+
+    let bi: u64 = 0u64
+    while bi < 4u64 {
+        assert black_y[bi] == 16u8
+        bi += 1u64
+    }
+    assert black_y[4] == 0xAAu8
+    assert black_cb[0] == 128u8 && black_cr[0] == 128u8
+    assert black_cb[1] == 0xAAu8 && black_cr[1] == 0xAAu8
+
+    let black_dec: [u8; 17] = [0xAAu8; 17]
+    assert native_rsx_ycbcr709_420_to_rgba8(
+        black_y, black_cb, black_cr, 2u32, 2u32, mut black_dec,
+    ) == 4i32
+    let bp: u64 = 0u64
+    while bp < 4u64 {
+        let off = bp * 4u64
+        assert black_dec[off] == 0u8
+        assert black_dec[off + 1u64] == 0u8
+        assert black_dec[off + 2u64] == 0u8
+        assert black_dec[off + 3u64] == 255u8
+        bp += 1u64
+    }
+    assert black_dec[16] == 0xAAu8
+
+    // White 2x2: Y=235, Cb/Cr=128 within +/-2 -> RGBA (255,255,255,255) +/-2.
+    let white: [u8; 16] = [0u8; 16]
+    ycsc_t_fill_solid_rgba(mut white, 4u32, 255u8, 255u8, 255u8, 255u8)
+    let white_y: [u8; 4] = [0xAAu8; 4]
+    let white_cb: [u8; 1] = [0xAAu8; 1]
+    let white_cr: [u8; 1] = [0xAAu8; 1]
+    assert native_rsx_rgba8_to_ycbcr709_420(
+        white, 2u32, 2u32, mut white_y, mut white_cb, mut white_cr,
+    ) == 4i32
+
+    let wi: u64 = 0u64
+    while wi < 4u64 {
+        assert white_y[wi] == 235u8
+        wi += 1u64
+    }
+    assert ycsc_t_abs_diff_i32(white_cb[0].to_i32(), 128i32) <= 2i32
+    assert ycsc_t_abs_diff_i32(white_cr[0].to_i32(), 128i32) <= 2i32
+
+    let white_dec: [u8; 16] = [0xAAu8; 16]
+    assert native_rsx_ycbcr709_420_to_rgba8(
+        white_y, white_cb, white_cr, 2u32, 2u32, mut white_dec,
+    ) == 4i32
+    let wp: u64 = 0u64
+    while wp < 4u64 {
+        let off = wp * 4u64
+        assert ycsc_t_abs_diff_i32(white_dec[off].to_i32(), 255i32) <= 2i32
+        assert ycsc_t_abs_diff_i32(white_dec[off + 1u64].to_i32(), 255i32) <= 2i32
+        assert ycsc_t_abs_diff_i32(white_dec[off + 2u64].to_i32(), 255i32) <= 2i32
+        assert white_dec[off + 3u64] == 255u8
+        wp += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Pure RGB primaries on uniform 4x4 images and direct inverse check
+// ----------------------------------------------------------------------------
+
+test "rt_yuv_csc pure RGB primaries 4x4 round-trip within 4 LSB" {
+    ycsc_t_check_solid_roundtrip(
+        255u8, 0u8, 0u8, 4u32, 4u32, 4i32, 63i32, 102i32, 240i32,
+    )
+    ycsc_t_check_solid_roundtrip(
+        0u8, 255u8, 0u8, 4u32, 4u32, 4i32, 172i32, 41i32, 26i32,
+    )
+    ycsc_t_check_solid_roundtrip(
+        0u8, 0u8, 255u8, 4u32, 4u32, 4i32, 32i32, 240i32, 118i32,
+    )
+
+    // Direct inverse check on a 2x2 plane with extreme luma/chroma values.
+    let y_plane: [u8; 4] = [16u8, 235u8, 16u8, 235u8]
+    let cb_plane: [u8; 1] = [240u8]
+    let cr_plane: [u8; 1] = [16u8]
+    let rgba: [u8; 16] = [0xAAu8; 16]
+    assert native_rsx_ycbcr709_420_to_rgba8(
+        y_plane, cb_plane, cr_plane, 2u32, 2u32, mut rgba,
+    ) == 4i32
+
+    let c0 = 16i32 - 16i32
+    let c1 = 235i32 - 16i32
+    let d = 240i32 - 128i32
+    let e = 16i32 - 128i32
+    assert rgba[0] == ycsc_t_expected_r(c0, d, e)
+    assert rgba[1] == ycsc_t_expected_g(c0, d, e)
+    assert rgba[2] == ycsc_t_expected_b(c0, d, e)
+    assert rgba[3] == 255u8
+    assert rgba[4] == ycsc_t_expected_r(c1, d, e)
+    assert rgba[5] == ycsc_t_expected_g(c1, d, e)
+    assert rgba[6] == ycsc_t_expected_b(c1, d, e)
+    assert rgba[7] == 255u8
+    assert rgba[8] == ycsc_t_expected_r(c0, d, e)
+    assert rgba[12] == ycsc_t_expected_r(c1, d, e)
+    assert rgba[15] == 255u8
+}
+
+// ----------------------------------------------------------------------------
+// Odd 3x3 dimensions and edge chroma block averaging
+// ----------------------------------------------------------------------------
+
+test "rt_yuv_csc odd 3x3 dimensions and edge chroma blocks" {
+    // Uniform red 3x3: cw=ch=2, all blocks share the same chroma.
+    ycsc_t_check_solid_roundtrip(
+        255u8, 0u8, 0u8, 3u32, 3u32, 4i32, 63i32, 102i32, 240i32,
+    )
+
+    // Mixed 3x3: verify luma per pixel and 2x2 block chroma averaging where
+    // edge blocks cover 2 pixels and the bottom-right block covers 1 pixel.
+    let src: [u8; 36] = [0u8; 36]
+    let yy: u32 = 0u32
+    while yy < 3u32 {
+        let xx: u32 = 0u32
+        while xx < 3u32 {
+            let off = (yy * 3u32 + xx).to_u64() * 4u64
+            src[off] = (30u32 + xx * 50u32 + yy * 20u32).to_u8()
+            src[off + 1u64] = (200u32 - xx * 40u32 - yy * 30u32).to_u8()
+            src[off + 2u64] = (10u32 + xx * 70u32 + yy * 10u32).to_u8()
+            src[off + 3u64] = 255u8
+            xx += 1u32
+        }
+        yy += 1u32
+    }
+
+    let out_y: [u8; 10] = [0xAAu8; 10]
+    let out_cb: [u8; 5] = [0xAAu8; 5]
+    let out_cr: [u8; 5] = [0xAAu8; 5]
+    assert native_rsx_rgba8_to_ycbcr709_420(
+        src, 3u32, 3u32, mut out_y, mut out_cb, mut out_cr,
+    ) == 9i32
+    assert out_y[9] == 0xAAu8
+    assert out_cb[4] == 0xAAu8 && out_cr[4] == 0xAAu8
+
+    // Per-pixel luma.
+    let py: u32 = 0u32
+    while py < 3u32 {
+        let px: u32 = 0u32
+        while px < 3u32 {
+            let off = (py * 3u32 + px).to_u64() * 4u64
+            let y_idx = (py * 3u32 + px).to_u64()
+            assert out_y[y_idx] == ycsc_t_expected_y(
+                src[off], src[off + 1u64], src[off + 2u64],
+            )
+            px += 1u32
+        }
+        py += 1u32
+    }
+
+    // Per-block chroma with valid-pixel averaging on odd edges.
+    let by: u32 = 0u32
+    while by < 2u32 {
+        let bx: u32 = 0u32
+        while bx < 2u32 {
+            let y_start = by * 2u32
+            let y_end = if y_start + 2u32 < 3u32 { y_start + 2u32 } else { 3u32 }
+            let x_start = bx * 2u32
+            let x_end = if x_start + 2u32 < 3u32 { x_start + 2u32 } else { 3u32 }
+            let sum_r: u32 = 0u32
+            let sum_g: u32 = 0u32
+            let sum_b: u32 = 0u32
+            let cnt: u32 = 0u32
+            let sy: u32 = y_start
+            while sy < y_end {
+                let sx: u32 = x_start
+                while sx < x_end {
+                    let off = (sy * 3u32 + sx).to_u64() * 4u64
+                    sum_r += src[off].to_u32()
+                    sum_g += src[off + 1u64].to_u32()
+                    sum_b += src[off + 2u64].to_u32()
+                    cnt += 1u32
+                    sx += 1u32
+                }
+                sy += 1u32
+            }
+            let avg_r = (sum_r / cnt).to_i32()
+            let avg_g = (sum_g / cnt).to_i32()
+            let avg_b = (sum_b / cnt).to_i32()
+            let c_idx = (by * 2u32 + bx).to_u64()
+            assert out_cb[c_idx] == ycsc_t_expected_cb(avg_r, avg_g, avg_b)
+            assert out_cr[c_idx] == ycsc_t_expected_cr(avg_r, avg_g, avg_b)
+            bx += 1u32
+        }
+        by += 1u32
+    }
+
+    // Decode the mixed 3x3 and check alpha + plane use on odd dimensions.
+    let dec: [u8; 37] = [0xAAu8; 37]
+    assert native_rsx_ycbcr709_420_to_rgba8(
+        out_y, out_cb, out_cr, 3u32, 3u32, mut dec,
+    ) == 9i32
+    let dp: u64 = 0u64
+    while dp < 9u64 {
+        assert dec[dp * 4u64 + 3u64] == 255u8
+        dp += 1u64
+    }
+    assert dec[36] == 0xAAu8
+}
+
+// ----------------------------------------------------------------------------
+// MSE kernel
+// ----------------------------------------------------------------------------
+
+test "rt_yuv_csc mse identical constant diff and zero count" {
+    let a: [u8; 16] = [
+        10u8, 20u8, 30u8, 40u8,
+        50u8, 60u8, 70u8, 80u8,
+        90u8, 100u8, 110u8, 120u8,
+        130u8, 140u8, 150u8, 160u8,
+    ]
+    let b: [u8; 16] = [
+        10u8, 20u8, 30u8, 40u8,
+        50u8, 60u8, 70u8, 80u8,
+        90u8, 100u8, 110u8, 120u8,
+        130u8, 140u8, 150u8, 160u8,
+    ]
+    let out: [f32; 5] = [-1.0f32; 5]
+    assert native_rsx_compute_mse_rgba8(a, b, 4u32, mut out) == 4i32
+    assert out[0] == 0.0f32
+    assert out[1] == 0.0f32
+    assert out[2] == 0.0f32
+    assert out[3] == 0.0f32
+    assert out[4] == -1.0f32
+
+    // Constant difference of 2 on R only: mse[0] == 2^2 == 4.0.
+    let a2: [u8; 16] = [
+        10u8, 20u8, 30u8, 40u8,
+        10u8, 20u8, 30u8, 40u8,
+        10u8, 20u8, 30u8, 40u8,
+        10u8, 20u8, 30u8, 40u8,
+    ]
+    let b2: [u8; 16] = [
+        12u8, 20u8, 30u8, 40u8,
+        12u8, 20u8, 30u8, 40u8,
+        12u8, 20u8, 30u8, 40u8,
+        12u8, 20u8, 30u8, 40u8,
+    ]
+    let out2: [f32; 4] = [-1.0f32; 4]
+    assert native_rsx_compute_mse_rgba8(a2, b2, 4u32, mut out2) == 4i32
+    assert out2[0] == 4.0f32
+    assert out2[1] == 0.0f32
+    assert out2[2] == 0.0f32
+    assert out2[3] == 0.0f32
+
+    // Per-channel differences of 1, 2, 3, 4 -> MSE 1, 4, 9, 16.
+    let a3: [u8; 8] = [100u8, 100u8, 100u8, 100u8, 50u8, 60u8, 70u8, 80u8]
+    let b3: [u8; 8] = [101u8, 102u8, 103u8, 104u8, 51u8, 62u8, 73u8, 84u8]
+    let out3: [f32; 4] = [-1.0f32; 4]
+    assert native_rsx_compute_mse_rgba8(a3, b3, 2u32, mut out3) == 2i32
+    assert ycsc_t_approx(out3[0], 1.0f32, 1.0e-6f32)
+    assert ycsc_t_approx(out3[1], 4.0f32, 1.0e-6f32)
+    assert ycsc_t_approx(out3[2], 9.0f32, 1.0e-6f32)
+    assert ycsc_t_approx(out3[3], 16.0f32, 1.0e-6f32)
+
+    // Zero pixels writes four zeros and returns 0.
+    let empty_a: [u8; 0] = []
+    let empty_b: [u8; 0] = []
+    let zero_out: [f32; 4] = [7.0f32; 4]
+    assert native_rsx_compute_mse_rgba8(
+        empty_a, empty_b, 0u32, mut zero_out,
+    ) == 0i32
+    assert ycsc_t_all_eq_f32(zero_out, 0.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Bounds, zero-dimension, overflow and untouched-output rejection
+// ----------------------------------------------------------------------------
+
+test "rt_yuv_csc rejects OOB zero dims overflow and leaves outputs untouched" {
+    // Encode rejections.
+    let src4: [u8; 16] = [0x11u8; 16]
+    let out_y4: [u8; 4] = [0xAAu8; 4]
+    let out_cb1: [u8; 1] = [0xAAu8; 1]
+    let out_cr1: [u8; 1] = [0xAAu8; 1]
+
+    assert native_rsx_rgba8_to_ycbcr709_420(
+        src4, 0u32, 2u32, mut out_y4, mut out_cb1, mut out_cr1,
+    ) == -1i32
+    assert ycsc_t_all_eq_u8(out_y4, 0xAAu8)
+    assert ycsc_t_all_eq_u8(out_cb1, 0xAAu8)
+    assert ycsc_t_all_eq_u8(out_cr1, 0xAAu8)
+
+    assert native_rsx_rgba8_to_ycbcr709_420(
+        src4, 2u32, 0u32, mut out_y4, mut out_cb1, mut out_cr1,
+    ) == -1i32
+    assert ycsc_t_all_eq_u8(out_y4, 0xAAu8)
+    assert ycsc_t_all_eq_u8(out_cb1, 0xAAu8)
+    assert ycsc_t_all_eq_u8(out_cr1, 0xAAu8)
+
+    let src_short: [u8; 15] = [0x11u8; 15]
+    assert native_rsx_rgba8_to_ycbcr709_420(
+        src_short, 2u32, 2u32, mut out_y4, mut out_cb1, mut out_cr1,
+    ) == -1i32
+    assert ycsc_t_all_eq_u8(out_y4, 0xAAu8)
+    assert ycsc_t_all_eq_u8(out_cb1, 0xAAu8)
+    assert ycsc_t_all_eq_u8(out_cr1, 0xAAu8)
+
+    let out_y_short: [u8; 3] = [0xAAu8; 3]
+    let out_cb1_b: [u8; 1] = [0xAAu8; 1]
+    let out_cr1_b: [u8; 1] = [0xAAu8; 1]
+    assert native_rsx_rgba8_to_ycbcr709_420(
+        src4, 2u32, 2u32, mut out_y_short, mut out_cb1_b, mut out_cr1_b,
+    ) == -1i32
+    assert ycsc_t_all_eq_u8(out_y_short, 0xAAu8)
+    assert ycsc_t_all_eq_u8(out_cb1_b, 0xAAu8)
+    assert ycsc_t_all_eq_u8(out_cr1_b, 0xAAu8)
+
+    // 3x3 needs 4 chroma samples; give Cb only 3.
+    let src9: [u8; 36] = [0x11u8; 36]
+    let out_y9: [u8; 9] = [0xAAu8; 9]
+    let out_cb3: [u8; 3] = [0xAAu8; 3]
+    let out_cr4: [u8; 4] = [0xAAu8; 4]
+    assert native_rsx_rgba8_to_ycbcr709_420(
+        src9, 3u32, 3u32, mut out_y9, mut out_cb3, mut out_cr4,
+    ) == -1i32
+    assert ycsc_t_all_eq_u8(out_y9, 0xAAu8)
+    assert ycsc_t_all_eq_u8(out_cb3, 0xAAu8)
+    assert ycsc_t_all_eq_u8(out_cr4, 0xAAu8)
+
+    let out_y9_b: [u8; 9] = [0xAAu8; 9]
+    let out_cb4_b: [u8; 4] = [0xAAu8; 4]
+    let out_cr3_b: [u8; 3] = [0xAAu8; 3]
+    assert native_rsx_rgba8_to_ycbcr709_420(
+        src9, 3u32, 3u32, mut out_y9_b, mut out_cb4_b, mut out_cr3_b,
+    ) == -1i32
+    assert ycsc_t_all_eq_u8(out_y9_b, 0xAAu8)
+    assert ycsc_t_all_eq_u8(out_cb4_b, 0xAAu8)
+    assert ycsc_t_all_eq_u8(out_cr3_b, 0xAAu8)
+
+    // Pixel count overflows the non-negative i32 return range.
+    let out_y_guard: [u8; 4] = [0xAAu8; 4]
+    let out_cb_guard: [u8; 1] = [0xAAu8; 1]
+    let out_cr_guard: [u8; 1] = [0xAAu8; 1]
+    assert native_rsx_rgba8_to_ycbcr709_420(
+        src4, 0x80000000u32, 1u32,
+        mut out_y_guard, mut out_cb_guard, mut out_cr_guard,
+    ) == -1i32
+    assert ycsc_t_all_eq_u8(out_y_guard, 0xAAu8)
+    assert ycsc_t_all_eq_u8(out_cb_guard, 0xAAu8)
+    assert ycsc_t_all_eq_u8(out_cr_guard, 0xAAu8)
+
+    assert native_rsx_rgba8_to_ycbcr709_420(
+        src4, 0xFFFFFFFFu32, 0xFFFFFFFFu32,
+        mut out_y_guard, mut out_cb_guard, mut out_cr_guard,
+    ) == -1i32
+    assert ycsc_t_all_eq_u8(out_y_guard, 0xAAu8)
+    assert ycsc_t_all_eq_u8(out_cb_guard, 0xAAu8)
+    assert ycsc_t_all_eq_u8(out_cr_guard, 0xAAu8)
+
+    // Decode rejections.
+    let y4: [u8; 4] = [16u8; 4]
+    let cb1: [u8; 1] = [128u8; 1]
+    let cr1: [u8; 1] = [128u8; 1]
+    let dec4: [u8; 16] = [0xAAu8; 16]
+
+    assert native_rsx_ycbcr709_420_to_rgba8(
+        y4, cb1, cr1, 0u32, 2u32, mut dec4,
+    ) == -1i32
+    assert ycsc_t_all_eq_u8(dec4, 0xAAu8)
+
+    assert native_rsx_ycbcr709_420_to_rgba8(
+        y4, cb1, cr1, 2u32, 0u32, mut dec4,
+    ) == -1i32
+    assert ycsc_t_all_eq_u8(dec4, 0xAAu8)
+
+    let y3: [u8; 3] = [16u8; 3]
+    assert native_rsx_ycbcr709_420_to_rgba8(
+        y3, cb1, cr1, 2u32, 2u32, mut dec4,
+    ) == -1i32
+    assert ycsc_t_all_eq_u8(dec4, 0xAAu8)
+
+    let cb_empty: [u8; 0] = []
+    let cr_empty: [u8; 0] = []
+    assert native_rsx_ycbcr709_420_to_rgba8(
+        y4, cb_empty, cr1, 2u32, 2u32, mut dec4,
+    ) == -1i32
+    assert ycsc_t_all_eq_u8(dec4, 0xAAu8)
+
+    assert native_rsx_ycbcr709_420_to_rgba8(
+        y4, cb1, cr_empty, 2u32, 2u32, mut dec4,
+    ) == -1i32
+    assert ycsc_t_all_eq_u8(dec4, 0xAAu8)
+
+    let dec_short: [u8; 15] = [0xAAu8; 15]
+    assert native_rsx_ycbcr709_420_to_rgba8(
+        y4, cb1, cr1, 2u32, 2u32, mut dec_short,
+    ) == -1i32
+    assert ycsc_t_all_eq_u8(dec_short, 0xAAu8)
+
+    let dec_guard: [u8; 16] = [0xAAu8; 16]
+    assert native_rsx_ycbcr709_420_to_rgba8(
+        y4, cb1, cr1, 0x80000000u32, 1u32, mut dec_guard,
+    ) == -1i32
+    assert ycsc_t_all_eq_u8(dec_guard, 0xAAu8)
+
+    assert native_rsx_ycbcr709_420_to_rgba8(
+        y4, cb1, cr1, 0xFFFFFFFFu32, 0xFFFFFFFFu32, mut dec_guard,
+    ) == -1i32
+    assert ycsc_t_all_eq_u8(dec_guard, 0xAAu8)
+
+    // MSE rejections.
+    let ma: [u8; 8] = [1u8; 8]
+    let mb: [u8; 8] = [1u8; 8]
+    let mse_out: [f32; 4] = [-9.0f32; 4]
+
+    let ma_short: [u8; 7] = [1u8; 7]
+    assert native_rsx_compute_mse_rgba8(
+        ma_short, mb, 2u32, mut mse_out,
+    ) == -1i32
+    assert ycsc_t_all_eq_f32(mse_out, -9.0f32)
+
+    let mb_short: [u8; 7] = [1u8; 7]
+    assert native_rsx_compute_mse_rgba8(
+        ma, mb_short, 2u32, mut mse_out,
+    ) == -1i32
+    assert ycsc_t_all_eq_f32(mse_out, -9.0f32)
+
+    let mse_short: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_compute_mse_rgba8(
+        ma, mb, 2u32, mut mse_short,
+    ) == -1i32
+    assert ycsc_t_all_eq_f32(mse_short, -9.0f32)
+
+    assert native_rsx_compute_mse_rgba8(
+        ma, mb, 0x80000000u32, mut mse_out,
+    ) == -1i32
+    assert ycsc_t_all_eq_f32(mse_out, -9.0f32)
+
+    let empty_ma: [u8; 0] = []
+    let empty_mb: [u8; 0] = []
+    let mse_zero_short: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_compute_mse_rgba8(
+        empty_ma, empty_mb, 0u32, mut mse_zero_short,
+    ) == -1i32
+    assert ycsc_t_all_eq_f32(mse_zero_short, -9.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn ycsc_t_zero_alloc_encode(
+    src_rgba: [u8],
+    w: u32,
+    h: u32,
+    mut out_y: [u8],
+    mut out_cb: [u8],
+    mut out_cr: [u8],
+) -> i32 {
+    native_rsx_rgba8_to_ycbcr709_420(
+        src_rgba, w, h, mut out_y, mut out_cb, mut out_cr,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ycsc_t_zero_alloc_decode(
+    y_plane: [u8],
+    cb_plane: [u8],
+    cr_plane: [u8],
+    w: u32,
+    h: u32,
+    mut out_rgba: [u8],
+) -> i32 {
+    native_rsx_ycbcr709_420_to_rgba8(
+        y_plane, cb_plane, cr_plane, w, h, mut out_rgba,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ycsc_t_zero_alloc_mse(
+    a_rgba: [u8],
+    b_rgba: [u8],
+    count: u32,
+    mut out_mse4: [f32],
+) -> i32 {
+    native_rsx_compute_mse_rgba8(a_rgba, b_rgba, count, mut out_mse4)
+}
+
+test "rt_yuv_csc kernels run under @budget(max_heap_allocs: 0)" {
+    let src: [u8; 16] = [0u8; 16]
+    ycsc_t_fill_solid_rgba(mut src, 4u32, 255u8, 0u8, 0u8, 255u8)
+    let out_y: [u8; 4] = [0u8; 4]
+    let out_cb: [u8; 1] = [0u8; 1]
+    let out_cr: [u8; 1] = [0u8; 1]
+    assert ycsc_t_zero_alloc_encode(
+        src, 2u32, 2u32, mut out_y, mut out_cb, mut out_cr,
+    ) == 4i32
+    assert out_y[0] == 63u8 && out_y[3] == 63u8
+    assert out_cb[0] == 102u8 && out_cr[0] == 240u8
+
+    let dec: [u8; 16] = [0u8; 16]
+    assert ycsc_t_zero_alloc_decode(
+        out_y, out_cb, out_cr, 2u32, 2u32, mut dec,
+    ) == 4i32
+    assert ycsc_t_abs_diff_i32(dec[0].to_i32(), 255i32) <= 4i32
+    assert ycsc_t_abs_diff_i32(dec[1].to_i32(), 0i32) <= 4i32
+    assert ycsc_t_abs_diff_i32(dec[2].to_i32(), 0i32) <= 4i32
+    assert dec[3] == 255u8
+
+    let a: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let b: [u8; 8] = [3u8, 2u8, 3u8, 4u8, 7u8, 6u8, 7u8, 8u8]
+    let mse: [f32; 4] = [-1.0f32; 4]
+    assert ycsc_t_zero_alloc_mse(a, b, 2u32, mut mse) == 2i32
+    assert mse[0] == 4.0f32
+    assert mse[1] == 0.0f32
+    assert mse[2] == 0.0f32
+    assert mse[3] == 0.0f32
+}

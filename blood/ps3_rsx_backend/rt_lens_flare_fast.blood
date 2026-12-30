@@ -1,0 +1,304 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX lens-flare / radial god-ray / anamorphic streak kernels
+// (Blood 0.0.28)
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.f32` and `std.u32` operations. No architecture- or vendor-specific
+// intrinsics are used, so the same code runs unchanged on every CPU and GPU:
+//   1. Lens ghost UV + radial screen-center weight generation
+//   2. Radial god-ray pixel accumulation with clamped nearest texel sampling
+//   3. Two-pass forward/backward exponential anamorphic streak row
+//
+// Every public kernel validates all scalar parameters and slice bounds before
+// writing; rejected calls return -1i32 and leave outputs untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Clamp a normalized coordinate to the nearest texel index in [0, dim).
+// NaN coordinates map to texel 0; out-of-range coordinates clamp to the edge.
+// Caller guarantees dim >= 1.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn lflr_k_texel_index(coord: f32, dim: u32) -> u64 {
+    let safe = if std.f32.is_nan(coord) { 0.0f32 } else { coord }
+    let scaled = std.f32.floor(safe * dim.to_f32())
+    let max_i = (dim - 1u32).to_f32()
+    let clamped = std.f32.clamp(scaled, 0.0f32, max_i)
+    std.f32.to_u32_sat(clamped).to_u64()
+}
+
+// ----------------------------------------------------------------------------
+// Replace NaN sample values with 0.0f32.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn lflr_k_nan_zero(v: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        0.0f32
+    } else {
+        v
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Bright-pass component: max(v - threshold, 0), with NaN mapped to 0.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn lflr_k_bright(v: f32, threshold: f32) -> f32 {
+    let safe = lflr_k_nan_zero(v)
+    let excess = safe - threshold
+    if excess > 0.0f32 {
+        excess
+    } else {
+        0.0f32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: lens ghost UV + radial screen-center weight generation.
+//
+// Validates light_u, light_v and dispersal are finite, dispersal > 0,
+// n_ghosts is in [1, 16] and out_uvw3.len() >= n_ghosts * 3. The ghost vector
+// is gv = (0.5 - light_u, 0.5 - light_v) * dispersal. For each i in
+// 0..n_ghosts (with k = i + 1):
+//   gu   = light_u + gv.x * k
+//   gv_y = light_v + gv.y * k
+//   d    = sqrt((gu - 0.5)^2 + (gv_y - 0.5)^2) / 0.70710678
+//   w    = clamp(1 - d, 0, 1)^2
+// Writes [gu, gv_y, w] into out_uvw3[i*3 .. i*3+3].
+//
+// Returns n_ghosts, or -1 on invalid / OOB input (output untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_lens_ghost_positions(
+    light_u: f32,
+    light_v: f32,
+    dispersal: f32,
+    n_ghosts: u32,
+    mut out_uvw3: [f32],
+) -> i32 {
+    if !std.f32.is_finite(light_u) ||
+        !std.f32.is_finite(light_v) ||
+        !std.f32.is_finite(dispersal) {
+        return -1i32
+    }
+    if !(dispersal > 0.0f32) {
+        return -1i32
+    }
+    if n_ghosts < 1u32 || n_ghosts > 16u32 {
+        return -1i32
+    }
+    let need = n_ghosts.to_u64() * 3u64
+    if out_uvw3.len() < need {
+        return -1i32
+    }
+
+    let gv_x = (0.5f32 - light_u) * dispersal
+    let gv_y0 = (0.5f32 - light_v) * dispersal
+    let i: u32 = 0u32
+    while i < n_ghosts {
+        let k = (i + 1u32).to_f32()
+        let gu = light_u + gv_x * k
+        let gv_y = light_v + gv_y0 * k
+        let dx = gu - 0.5f32
+        let dy = gv_y - 0.5f32
+        let d = std.f32.sqrt(dx * dx + dy * dy) / 0.70710678f32
+        let w0 = std.f32.clamp(1.0f32 - d, 0.0f32, 1.0f32)
+        let w = w0 * w0
+        let off = i.to_u64() * 3u64
+        out_uvw3[off] = gu
+        out_uvw3[off + 1u64] = gv_y
+        out_uvw3[off + 2u64] = w
+        i += 1u32
+    }
+    n_ghosts.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: radial god-ray pixel accumulation.
+//
+// Validates w >= 1, h >= 1, n_steps in [1, 64], src_rgb.len() >= w * h * 3,
+// out_rgb3.len() >= 3, all scalar floats finite, density >= 0,
+// decay in (0, 1] and weight >= 0. The march starts at (u, v) with
+//   du = (u - sun_u) * density / n_steps
+//   dv = (v - sun_v) * density / n_steps
+// and for each step subtracts (du, dv), samples the clamped nearest texel
+// (clamp(floor(cu * w), 0, w - 1), clamp(floor(cv * h), 0, h - 1)) with NaN
+// samples replaced by 0, accumulates sample * illum * weight and multiplies
+// illum by decay.
+//
+// Writes the accumulated RGB into out_rgb3[0..3] and returns n_steps, or -1
+// on invalid / OOB input (output untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_radial_godray_pixel_rgb32f(
+    src_rgb: [f32],
+    w: u32,
+    h: u32,
+    u: f32,
+    v: f32,
+    sun_u: f32,
+    sun_v: f32,
+    n_steps: u32,
+    density: f32,
+    decay: f32,
+    weight: f32,
+    mut out_rgb3: [f32],
+) -> i32 {
+    if w < 1u32 || h < 1u32 {
+        return -1i32
+    }
+    if n_steps < 1u32 || n_steps > 64u32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(u) ||
+        !std.f32.is_finite(v) ||
+        !std.f32.is_finite(sun_u) ||
+        !std.f32.is_finite(sun_v) ||
+        !std.f32.is_finite(density) ||
+        !std.f32.is_finite(decay) ||
+        !std.f32.is_finite(weight) {
+        return -1i32
+    }
+    if !(density >= 0.0f32) {
+        return -1i32
+    }
+    if !(decay > 0.0f32) || decay > 1.0f32 {
+        return -1i32
+    }
+    if !(weight >= 0.0f32) {
+        return -1i32
+    }
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let pixels = w64 * h64
+    if pixels > 0x5555555555555555u64 {
+        return -1i32
+    }
+    let floats = pixels * 3u64
+    if src_rgb.len() < floats || out_rgb3.len() < 3u64 {
+        return -1i32
+    }
+
+    let steps_f = n_steps.to_f32()
+    let du = (u - sun_u) * density / steps_f
+    let dv = (v - sun_v) * density / steps_f
+    if !std.f32.is_finite(du) || !std.f32.is_finite(dv) {
+        return -1i32
+    }
+
+    let cu = u
+    let cv = v
+    let illum = 1.0f32
+    let acc_r = 0.0f32
+    let acc_g = 0.0f32
+    let acc_b = 0.0f32
+    let s: u32 = 0u32
+    while s < n_steps {
+        cu -= du
+        cv -= dv
+        let px = lflr_k_texel_index(cu, w)
+        let py = lflr_k_texel_index(cv, h)
+        let off = (py * w64 + px) * 3u64
+        let sr = lflr_k_nan_zero(src_rgb[off])
+        let sg = lflr_k_nan_zero(src_rgb[off + 1u64])
+        let sb = lflr_k_nan_zero(src_rgb[off + 2u64])
+        acc_r += sr * illum * weight
+        acc_g += sg * illum * weight
+        acc_b += sb * illum * weight
+        illum *= decay
+        s += 1u32
+    }
+    out_rgb3[0] = acc_r
+    out_rgb3[1] = acc_g
+    out_rgb3[2] = acc_b
+    n_steps.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: two-pass forward/backward exponential anamorphic streak row.
+//
+// Validates width in [1, i32 max], src_rgb.len() >= width * 3,
+// dst_rgb.len() >= width * 3, threshold finite and >= 0, and atten finite in
+// [0, 1). For each pixel and channel:
+//   bright(x) = max(src(x) - threshold, 0) with NaN -> 0
+//   fwd[x]    = bright(x) + atten * fwd[x-1]          (written to dst)
+//   bwd[x]    = bright(x) + atten * bwd[x+1]
+//   dst[x]   += bwd[x] - bright(x)
+// so a single bright impulse produces symmetric wings peak * atten^|dx|
+// while the center peak is not double-counted.
+//
+// Returns width, or -1 on invalid / OOB input (destination untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_anamorphic_streak_row_rgb32f(
+    src_rgb: [f32],
+    mut dst_rgb: [f32],
+    width: u32,
+    threshold: f32,
+    atten: f32,
+) -> i32 {
+    if width < 1u32 || width > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(threshold) || !(threshold >= 0.0f32) {
+        return -1i32
+    }
+    if !std.f32.is_finite(atten) ||
+        !(atten >= 0.0f32) ||
+        !(atten < 1.0f32) {
+        return -1i32
+    }
+    let floats = width.to_u64() * 3u64
+    if src_rgb.len() < floats || dst_rgb.len() < floats {
+        return -1i32
+    }
+
+    let w64 = width.to_u64()
+    let fwd_r = 0.0f32
+    let fwd_g = 0.0f32
+    let fwd_b = 0.0f32
+    let x: u64 = 0u64
+    while x < w64 {
+        let off = x * 3u64
+        let br = lflr_k_bright(src_rgb[off], threshold)
+        let bg = lflr_k_bright(src_rgb[off + 1u64], threshold)
+        let bb = lflr_k_bright(src_rgb[off + 2u64], threshold)
+        fwd_r = br + atten * fwd_r
+        fwd_g = bg + atten * fwd_g
+        fwd_b = bb + atten * fwd_b
+        dst_rgb[off] = fwd_r
+        dst_rgb[off + 1u64] = fwd_g
+        dst_rgb[off + 2u64] = fwd_b
+        x += 1u64
+    }
+
+    let bwd_r = 0.0f32
+    let bwd_g = 0.0f32
+    let bwd_b = 0.0f32
+    let xi: u64 = w64
+    while xi > 0u64 {
+        xi -= 1u64
+        let off = xi * 3u64
+        let br = lflr_k_bright(src_rgb[off], threshold)
+        let bg = lflr_k_bright(src_rgb[off + 1u64], threshold)
+        let bb = lflr_k_bright(src_rgb[off + 2u64], threshold)
+        bwd_r = br + atten * bwd_r
+        bwd_g = bg + atten * bwd_g
+        bwd_b = bb + atten * bwd_b
+        dst_rgb[off] = dst_rgb[off] + (bwd_r - br)
+        dst_rgb[off + 1u64] = dst_rgb[off + 1u64] + (bwd_g - bg)
+        dst_rgb[off + 2u64] = dst_rgb[off + 2u64] + (bwd_b - bb)
+    }
+    width.to_i32()
+}

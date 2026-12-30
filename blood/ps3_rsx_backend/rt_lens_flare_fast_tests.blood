@@ -1,0 +1,702 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds, NaN & Zero-Alloc Budget Tests for
+// rt_lens_flare_fast.blood
+//
+// Every test title contains "rt_lens_flare" so
+//   blood test ps3_rsx_backend -k rt_lens_flare
+// runs the complete suite.
+//
+// Every private helper in this file is prefixed with `lflr_t_`.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn lflr_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) {
+        return false
+    }
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn lflr_t_all_eq_f32(buf: [f32], value: f32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn lflr_t_put_rgb(
+    mut buf: [f32],
+    idx: u64,
+    r: f32,
+    g: f32,
+    b: f32,
+) {
+    let off = idx * 3u64
+    buf[off] = r
+    buf[off + 1u64] = g
+    buf[off + 2u64] = b
+}
+
+@inline
+@overflow(wrap)
+priv fn lflr_t_atten_pow(atten: f32, exp: u64) -> f32 {
+    let result = 1.0f32
+    let i: u64 = 0u64
+    while i < exp {
+        result *= atten
+        i += 1u64
+    }
+    result
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: lens ghost positions
+// ----------------------------------------------------------------------------
+
+test "rt_lens_flare ghost positions center light yields centered weights" {
+    let out: [f32; 48] = [-7.0f32; 48]
+    assert native_rsx_lens_ghost_positions(
+        0.5f32, 0.5f32, 0.75f32, 16u32, mut out,
+    ) == 16i32
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let off = i * 3u64
+        assert out[off] == 0.5f32
+        assert out[off + 1u64] == 0.5f32
+        assert out[off + 2u64] == 1.0f32
+        i += 1u64
+    }
+
+    // Extra destination elements stay untouched.
+    let tail: [f32; 8] = [-7.0f32; 8]
+    assert native_rsx_lens_ghost_positions(
+        0.5f32, 0.5f32, 0.5f32, 2u32, mut tail,
+    ) == 2i32
+    assert tail[0] == 0.5f32 && tail[1] == 0.5f32 && tail[2] == 1.0f32
+    assert tail[3] == 0.5f32 && tail[4] == 0.5f32 && tail[5] == 1.0f32
+    assert tail[6] == -7.0f32 && tail[7] == -7.0f32
+}
+
+test "rt_lens_flare ghost positions off-center light reflects symmetrically" {
+    let a: [f32; 9] = [-7.0f32; 9]
+    let b: [f32; 9] = [-7.0f32; 9]
+    assert native_rsx_lens_ghost_positions(
+        0.25f32, 0.75f32, 1.0f32, 3u32, mut a,
+    ) == 3i32
+    assert native_rsx_lens_ghost_positions(
+        0.75f32, 0.25f32, 1.0f32, 3u32, mut b,
+    ) == 3i32
+
+    // The first ghost sits at screen center.
+    assert lflr_t_approx(a[0], 0.5f32, 1.0e-6f32)
+    assert lflr_t_approx(a[1], 0.5f32, 1.0e-6f32)
+    assert a[2] == 1.0f32
+
+    // The second ghost is the reflection of the light across (0.5, 0.5).
+    assert lflr_t_approx(a[3], 1.0f32 - 0.25f32, 1.0e-6f32)
+    assert lflr_t_approx(a[4], 1.0f32 - 0.75f32, 1.0e-6f32)
+
+    // Mirrored light produces mirrored ghost positions and equal weights.
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let off = i * 3u64
+        assert lflr_t_approx(a[off] + b[off], 1.0f32, 1.0e-5f32)
+        assert lflr_t_approx(
+            a[off + 1u64] + b[off + 1u64],
+            1.0f32,
+            1.0e-5f32,
+        )
+        assert lflr_t_approx(a[off + 2u64], b[off + 2u64], 1.0e-5f32)
+        i += 1u64
+    }
+
+    // The third ghost reaches the screen corner with zero weight.
+    assert lflr_t_approx(a[6], 1.0f32, 1.0e-5f32)
+    assert lflr_t_approx(a[7], 0.0f32, 1.0e-5f32)
+    assert lflr_t_approx(a[8], 0.0f32, 1.0e-5f32)
+}
+
+test "rt_lens_flare ghost positions invalid and OOB inputs leave output untouched" {
+    let out: [f32; 12] = [-7.0f32; 12]
+    let bad_f: [f32; 3] = [
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+    ]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        assert native_rsx_lens_ghost_positions(
+            bad_f[i], 0.5f32, 1.0f32, 2u32, mut out,
+        ) == -1i32
+        assert native_rsx_lens_ghost_positions(
+            0.5f32, bad_f[i], 1.0f32, 2u32, mut out,
+        ) == -1i32
+        i += 1u64
+    }
+    let bad_disp: [f32; 5] = [
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+        0.0f32,
+        -0.5f32,
+    ]
+    let j: u64 = 0u64
+    while j < 5u64 {
+        assert native_rsx_lens_ghost_positions(
+            0.5f32, 0.5f32, bad_disp[j], 2u32, mut out,
+        ) == -1i32
+        j += 1u64
+    }
+    assert native_rsx_lens_ghost_positions(
+        0.5f32, 0.5f32, 1.0f32, 0u32, mut out,
+    ) == -1i32
+    assert native_rsx_lens_ghost_positions(
+        0.5f32, 0.5f32, 1.0f32, 17u32, mut out,
+    ) == -1i32
+    assert native_rsx_lens_ghost_positions(
+        0.5f32, 0.5f32, 1.0f32, 0xFFFFFFFFu32, mut out,
+    ) == -1i32
+    assert lflr_t_all_eq_f32(out, -7.0f32)
+
+    let short_out: [f32; 5] = [-7.0f32; 5]
+    assert native_rsx_lens_ghost_positions(
+        0.5f32, 0.5f32, 1.0f32, 2u32, mut short_out,
+    ) == -1i32
+    assert lflr_t_all_eq_f32(short_out, -7.0f32)
+
+    let empty_out: [f32; 0] = []
+    assert native_rsx_lens_ghost_positions(
+        0.5f32, 0.5f32, 1.0f32, 1u32, mut empty_out,
+    ) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: radial god-ray pixel
+// ----------------------------------------------------------------------------
+
+test "rt_lens_flare radial godray uniform image matches exact color" {
+    let src: [f32; 12] = [
+        0.25f32, 0.5f32, 0.75f32,
+        0.25f32, 0.5f32, 0.75f32,
+        0.25f32, 0.5f32, 0.75f32,
+        0.25f32, 0.5f32, 0.75f32,
+    ]
+    let out: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        src,
+        2u32,
+        2u32,
+        0.3f32,
+        0.7f32,
+        0.5f32,
+        0.5f32,
+        4u32,
+        0.8f32,
+        1.0f32,
+        0.25f32,
+        mut out,
+    ) == 4i32
+    assert out[0] == 0.25f32
+    assert out[1] == 0.5f32
+    assert out[2] == 0.75f32
+    assert out[3] == -7.0f32
+}
+
+test "rt_lens_flare radial godray decay matches geometric series" {
+    let src: [f32; 3] = [1.0f32, 0.5f32, 0.25f32]
+    let out: [f32; 3] = [-7.0f32; 3]
+    let decay = 0.5f32
+    let n = 4u32
+    let decay_n = 0.0625f32 // 0.5^4
+    let series = (1.0f32 - decay_n) / (1.0f32 - decay)
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        src,
+        1u32,
+        1u32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        n,
+        0.5f32,
+        decay,
+        1.0f32,
+        mut out,
+    ) == 4i32
+    assert lflr_t_approx(out[0], series, 1.0e-6f32)
+    assert lflr_t_approx(out[1], 0.5f32 * series, 1.0e-6f32)
+    assert lflr_t_approx(out[2], 0.25f32 * series, 1.0e-6f32)
+    assert out[0] == 1.875f32
+    assert out[1] == 0.9375f32
+    assert out[2] == 0.46875f32
+
+    // General decay and weight still follow the closed form.
+    let out2: [f32; 3] = [-7.0f32; 3]
+    let d2 = 0.75f32
+    let n2 = 3u32
+    let dn2 = 0.421875f32 // 0.75^3
+    let series2 = (1.0f32 - dn2) / (1.0f32 - d2)
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        src,
+        1u32,
+        1u32,
+        0.25f32,
+        0.75f32,
+        0.5f32,
+        0.5f32,
+        n2,
+        0.0f32,
+        d2,
+        0.5f32,
+        mut out2,
+    ) == 3i32
+    assert lflr_t_approx(out2[0], 0.5f32 * series2, 1.0e-6f32)
+    assert lflr_t_approx(out2[1], 0.25f32 * series2, 1.0e-6f32)
+    assert lflr_t_approx(out2[2], 0.125f32 * series2, 1.0e-6f32)
+}
+
+test "rt_lens_flare radial godray sanitizes NaN and clamps sampling" {
+    let nan_src: [f32; 3] = [std.f32.NAN, 0.5f32, std.f32.INFINITY]
+    let out: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        nan_src,
+        1u32,
+        1u32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        1u32,
+        0.0f32,
+        1.0f32,
+        1.0f32,
+        mut out,
+    ) == 1i32
+    assert out[0] == 0.0f32
+    assert out[1] == 0.5f32
+    assert out[2] == std.f32.INFINITY
+
+    // Coordinates outside [0, 1] clamp to the nearest edge texel.
+    let row: [f32; 6] = [
+        0.25f32, 0.25f32, 0.25f32,
+        0.75f32, 0.75f32, 0.75f32,
+    ]
+    let lo: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        row,
+        2u32,
+        1u32,
+        -5.0f32,
+        -5.0f32,
+        -5.0f32,
+        -5.0f32,
+        1u32,
+        0.0f32,
+        1.0f32,
+        1.0f32,
+        mut lo,
+    ) == 1i32
+    assert lo[0] == 0.25f32 && lo[1] == 0.25f32 && lo[2] == 0.25f32
+
+    let hi: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        row,
+        2u32,
+        1u32,
+        10.0f32,
+        10.0f32,
+        10.0f32,
+        10.0f32,
+        1u32,
+        0.0f32,
+        1.0f32,
+        1.0f32,
+        mut hi,
+    ) == 1i32
+    assert hi[0] == 0.75f32 && hi[1] == 0.75f32 && hi[2] == 0.75f32
+}
+
+test "rt_lens_flare radial godray invalid and OOB inputs leave output untouched" {
+    let src: [f32; 12] = [0.25f32; 12]
+    let out: [f32; 3] = [-7.0f32; 3]
+    let bad_f: [f32; 3] = [
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+    ]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let b = bad_f[i]
+        assert native_rsx_radial_godray_pixel_rgb32f(
+            src, 2u32, 2u32, b, 0.5f32, 0.5f32, 0.5f32,
+            4u32, 0.5f32, 1.0f32, 0.25f32, mut out,
+        ) == -1i32
+        assert native_rsx_radial_godray_pixel_rgb32f(
+            src, 2u32, 2u32, 0.5f32, b, 0.5f32, 0.5f32,
+            4u32, 0.5f32, 1.0f32, 0.25f32, mut out,
+        ) == -1i32
+        assert native_rsx_radial_godray_pixel_rgb32f(
+            src, 2u32, 2u32, 0.5f32, 0.5f32, b, 0.5f32,
+            4u32, 0.5f32, 1.0f32, 0.25f32, mut out,
+        ) == -1i32
+        assert native_rsx_radial_godray_pixel_rgb32f(
+            src, 2u32, 2u32, 0.5f32, 0.5f32, 0.5f32, b,
+            4u32, 0.5f32, 1.0f32, 0.25f32, mut out,
+        ) == -1i32
+        assert native_rsx_radial_godray_pixel_rgb32f(
+            src, 2u32, 2u32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+            4u32, b, 1.0f32, 0.25f32, mut out,
+        ) == -1i32
+        assert native_rsx_radial_godray_pixel_rgb32f(
+            src, 2u32, 2u32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+            4u32, 0.5f32, b, 0.25f32, mut out,
+        ) == -1i32
+        assert native_rsx_radial_godray_pixel_rgb32f(
+            src, 2u32, 2u32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+            4u32, 0.5f32, 1.0f32, b, mut out,
+        ) == -1i32
+        i += 1u64
+    }
+
+    // Range failures.
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        src, 2u32, 2u32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+        4u32, -0.1f32, 1.0f32, 0.25f32, mut out,
+    ) == -1i32
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        src, 2u32, 2u32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+        4u32, 0.5f32, 0.0f32, 0.25f32, mut out,
+    ) == -1i32
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        src, 2u32, 2u32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+        4u32, 0.5f32, -0.5f32, 0.25f32, mut out,
+    ) == -1i32
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        src, 2u32, 2u32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+        4u32, 0.5f32, 1.0001f32, 0.25f32, mut out,
+    ) == -1i32
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        src, 2u32, 2u32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+        4u32, 0.5f32, 2.0f32, 0.25f32, mut out,
+    ) == -1i32
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        src, 2u32, 2u32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+        4u32, 0.5f32, 1.0f32, -0.1f32, mut out,
+    ) == -1i32
+
+    // Step-count failures.
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        src, 2u32, 2u32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+        0u32, 0.5f32, 1.0f32, 0.25f32, mut out,
+    ) == -1i32
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        src, 2u32, 2u32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+        65u32, 0.5f32, 1.0f32, 0.25f32, mut out,
+    ) == -1i32
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        src, 2u32, 2u32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+        0xFFFFFFFFu32, 0.5f32, 1.0f32, 0.25f32, mut out,
+    ) == -1i32
+
+    // Dimension and overflow failures.
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        src, 0u32, 2u32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+        4u32, 0.5f32, 1.0f32, 0.25f32, mut out,
+    ) == -1i32
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        src, 2u32, 0u32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+        4u32, 0.5f32, 1.0f32, 0.25f32, mut out,
+    ) == -1i32
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        src,
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        4u32,
+        0.5f32,
+        1.0f32,
+        0.25f32,
+        mut out,
+    ) == -1i32
+
+    // Slice bounds.
+    let short_src: [f32; 11] = [0.25f32; 11]
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        short_src, 2u32, 2u32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+        4u32, 0.5f32, 1.0f32, 0.25f32, mut out,
+    ) == -1i32
+    let short_out: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        src, 2u32, 2u32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+        4u32, 0.5f32, 1.0f32, 0.25f32, mut short_out,
+    ) == -1i32
+    let empty_out: [f32; 0] = []
+    assert native_rsx_radial_godray_pixel_rgb32f(
+        src, 2u32, 2u32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+        4u32, 0.5f32, 1.0f32, 0.25f32, mut empty_out,
+    ) == -1i32
+    assert lflr_t_all_eq_f32(out, -7.0f32)
+    assert lflr_t_all_eq_f32(short_out, -7.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: anamorphic streak row
+// ----------------------------------------------------------------------------
+
+test "rt_lens_flare anamorphic streak below threshold is zero" {
+    let src: [f32; 24] = [0.0f32; 24]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let off = i * 3u64
+        src[off] = 0.25f32
+        src[off + 1u64] = -2.0f32
+        src[off + 2u64] = 0.5f32
+        i += 1u64
+    }
+    src[1u64 * 3u64 + 1u64] = std.f32.NAN
+    let dst: [f32; 27] = [-7.0f32; 27]
+    assert native_rsx_anamorphic_streak_row_rgb32f(
+        src, mut dst, 8u32, 1.0f32, 0.5f32,
+    ) == 8i32
+    let j: u64 = 0u64
+    while j < 24u64 {
+        assert dst[j] == 0.0f32
+        j += 1u64
+    }
+    assert dst[24] == -7.0f32
+    assert dst[25] == -7.0f32
+    assert dst[26] == -7.0f32
+}
+
+test "rt_lens_flare anamorphic streak impulse produces symmetric exponential wings" {
+    let src: [f32; 27] = [0.0f32; 27]
+    let center: u64 = 4u64
+    let width: u64 = 9u64
+    lflr_t_put_rgb(mut src, center, 1.5f32, 2.5f32, 0.75f32)
+    let dst: [f32; 27] = [-7.0f32; 27]
+    let threshold = 0.5f32
+    let atten = 0.5f32
+    assert native_rsx_anamorphic_streak_row_rgb32f(
+        src, mut dst, 9u32, threshold, atten,
+    ) == 9i32
+
+    let peak_r = 1.5f32 - threshold
+    let peak_g = 2.5f32 - threshold
+    let peak_b = 0.75f32 - threshold
+    let x: u64 = 0u64
+    while x < width {
+        let off = x * 3u64
+        let dx = if x >= center { x - center } else { center - x }
+        let factor = lflr_t_atten_pow(atten, dx)
+        assert lflr_t_approx(dst[off], peak_r * factor, 1.0e-5f32)
+        assert lflr_t_approx(dst[off + 1u64], peak_g * factor, 1.0e-5f32)
+        assert lflr_t_approx(dst[off + 2u64], peak_b * factor, 1.0e-5f32)
+        let mirror_off = (width - 1u64 - x) * 3u64
+        assert lflr_t_approx(dst[off], dst[mirror_off], 1.0e-5f32)
+        assert lflr_t_approx(
+            dst[off + 1u64],
+            dst[mirror_off + 1u64],
+            1.0e-5f32,
+        )
+        assert lflr_t_approx(
+            dst[off + 2u64],
+            dst[mirror_off + 2u64],
+            1.0e-5f32,
+        )
+        x += 1u64
+    }
+
+    // Center peak is not double-counted.
+    let center_off = center * 3u64
+    assert lflr_t_approx(dst[center_off], peak_r, 1.0e-6f32)
+    assert lflr_t_approx(dst[center_off + 1u64], peak_g, 1.0e-6f32)
+    assert lflr_t_approx(dst[center_off + 2u64], peak_b, 1.0e-6f32)
+
+    // atten = 0 leaves only the center impulse.
+    let zero_dst: [f32; 27] = [-7.0f32; 27]
+    assert native_rsx_anamorphic_streak_row_rgb32f(
+        src, mut zero_dst, 9u32, threshold, 0.0f32,
+    ) == 9i32
+    assert lflr_t_approx(zero_dst[center_off], peak_r, 1.0e-6f32)
+    assert lflr_t_approx(zero_dst[center_off + 1u64], peak_g, 1.0e-6f32)
+    assert lflr_t_approx(zero_dst[center_off + 2u64], peak_b, 1.0e-6f32)
+    assert zero_dst[0] == 0.0f32
+    assert zero_dst[26] == 0.0f32
+}
+
+test "rt_lens_flare anamorphic streak invalid and OOB inputs leave output untouched" {
+    let src: [f32; 12] = [1.0f32; 12]
+    let dst: [f32; 12] = [-7.0f32; 12]
+    assert native_rsx_anamorphic_streak_row_rgb32f(
+        src, mut dst, 0u32, 0.5f32, 0.5f32,
+    ) == -1i32
+    assert native_rsx_anamorphic_streak_row_rgb32f(
+        src, mut dst, 0xFFFFFFFFu32, 0.5f32, 0.5f32,
+    ) == -1i32
+
+    let bad_threshold: [f32; 4] = [
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+        -0.25f32,
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert native_rsx_anamorphic_streak_row_rgb32f(
+            src, mut dst, 4u32, bad_threshold[i], 0.5f32,
+        ) == -1i32
+        i += 1u64
+    }
+
+    let bad_atten: [f32; 6] = [
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+        -0.1f32,
+        1.0f32,
+        1.5f32,
+    ]
+    let j: u64 = 0u64
+    while j < 6u64 {
+        assert native_rsx_anamorphic_streak_row_rgb32f(
+            src, mut dst, 4u32, 0.5f32, bad_atten[j],
+        ) == -1i32
+        j += 1u64
+    }
+
+    let short_src: [f32; 11] = [1.0f32; 11]
+    assert native_rsx_anamorphic_streak_row_rgb32f(
+        short_src, mut dst, 4u32, 0.5f32, 0.5f32,
+    ) == -1i32
+    let short_dst: [f32; 11] = [-7.0f32; 11]
+    assert native_rsx_anamorphic_streak_row_rgb32f(
+        src, mut short_dst, 4u32, 0.5f32, 0.5f32,
+    ) == -1i32
+    assert lflr_t_all_eq_f32(dst, -7.0f32)
+    assert lflr_t_all_eq_f32(short_dst, -7.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn lflr_t_zero_alloc_ghosts(
+    light_u: f32,
+    light_v: f32,
+    dispersal: f32,
+    n_ghosts: u32,
+    mut out_uvw3: [f32],
+) -> i32 {
+    native_rsx_lens_ghost_positions(
+        light_u,
+        light_v,
+        dispersal,
+        n_ghosts,
+        mut out_uvw3,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn lflr_t_zero_alloc_godray(
+    src_rgb: [f32],
+    w: u32,
+    h: u32,
+    u: f32,
+    v: f32,
+    sun_u: f32,
+    sun_v: f32,
+    n_steps: u32,
+    density: f32,
+    decay: f32,
+    weight: f32,
+    mut out_rgb3: [f32],
+) -> i32 {
+    native_rsx_radial_godray_pixel_rgb32f(
+        src_rgb,
+        w,
+        h,
+        u,
+        v,
+        sun_u,
+        sun_v,
+        n_steps,
+        density,
+        decay,
+        weight,
+        mut out_rgb3,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn lflr_t_zero_alloc_streak(
+    src_rgb: [f32],
+    mut dst_rgb: [f32],
+    width: u32,
+    threshold: f32,
+    atten: f32,
+) -> i32 {
+    native_rsx_anamorphic_streak_row_rgb32f(
+        src_rgb,
+        mut dst_rgb,
+        width,
+        threshold,
+        atten,
+    )
+}
+
+test "rt_lens_flare kernels run under @budget(max_heap_allocs: 0)" {
+    let ghosts: [f32; 9] = [-7.0f32; 9]
+    assert lflr_t_zero_alloc_ghosts(
+        0.25f32, 0.75f32, 1.0f32, 3u32, mut ghosts,
+    ) == 3i32
+    assert lflr_t_approx(ghosts[3], 0.75f32, 1.0e-5f32)
+    assert lflr_t_approx(ghosts[4], 0.25f32, 1.0e-5f32)
+    assert lflr_t_approx(ghosts[5], 0.25f32, 1.0e-5f32)
+
+    let src: [f32; 12] = [0.25f32; 12]
+    let out: [f32; 3] = [-7.0f32; 3]
+    assert lflr_t_zero_alloc_godray(
+        src,
+        2u32,
+        2u32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        4u32,
+        0.5f32,
+        1.0f32,
+        0.25f32,
+        mut out,
+    ) == 4i32
+    assert lflr_t_approx(out[0], 0.25f32, 1.0e-6f32)
+    assert lflr_t_approx(out[1], 0.25f32, 1.0e-6f32)
+    assert lflr_t_approx(out[2], 0.25f32, 1.0e-6f32)
+
+    let row: [f32; 27] = [0.0f32; 27]
+    lflr_t_put_rgb(mut row, 4u64, 1.5f32, 1.5f32, 1.5f32)
+    let dst: [f32; 27] = [-7.0f32; 27]
+    assert lflr_t_zero_alloc_streak(
+        row, mut dst, 9u32, 0.5f32, 0.5f32,
+    ) == 9i32
+    assert lflr_t_approx(dst[12], 1.0f32, 1.0e-5f32)
+    assert lflr_t_approx(dst[0], 0.0625f32, 1.0e-5f32)
+}

@@ -58,6 +58,13 @@ typedef struct { float u0, v0, u1, v1; } UGlyphUV;
 #define UIOV_LIKELY(x)   (x)
 #define UIOV_UNLIKELY(x) (x)
 #endif
+#if defined(_MSC_VER)
+#define UIOV_INLINE static __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define UIOV_INLINE static inline __attribute__((always_inline))
+#else
+#define UIOV_INLINE static inline
+#endif
 
 /* ---------------- font asset ---------------- */
 static int      s_font_state;            /* 0 untried, 1 ok, -1 failed */
@@ -165,7 +172,7 @@ static int font_load(void)
     return 0;
 }
 
-static inline int glyph_idx(unsigned code, int icon)
+UIOV_INLINE int glyph_idx(unsigned code, int icon)
 {
     if (UIOV_LIKELY(!icon)) {
         if (UIOV_LIKELY(code < 128u)) {
@@ -222,6 +229,8 @@ static struct {
     int last_kind, last_sel; char last_msg[2048];
 } D;
 static volatile ULONGLONG s_last_draw_ms;
+static volatile LONG s_dialog_busy;        /* fast-path flag: dialog active, held, or fading */
+static volatile LONG s_dialog_gate_busy;   /* fast-path flag: dialog still gates the pad */
 static HWND s_last_hwnd;      /* render thread's window, used by the PPU-side input poll */
 static unsigned s_last_bbw, s_last_bbh;   /* last backbuffer size, for mouse hit-testing */
 static void dialog_poll_input_locked(HWND hwnd, unsigned bbw, unsigned bbh, ULONGLONG now);
@@ -248,6 +257,7 @@ void uiov_dialog_open(const char* msg, int kind, int default_no)
         D.result = (kind == 2 && default_no) ? 2 : 1;
         D.active = 0; D.held = 0; D.need_clear = 0; D.drawn = 0; D.t_drawn = 0;
         D.t_open = 0; D.t_close = 0; D.fade_close = 0.0f;
+        s_dialog_busy = 0; s_dialog_gate_busy = 0;
         unlock();
         fprintf(stderr, "[uiov] dialog open (empty) -> auto-answered\n");
         return;
@@ -256,6 +266,7 @@ void uiov_dialog_open(const char* msg, int kind, int default_no)
     D.t_open = GetTickCount64(); D.t_close = 0; D.fade_close = 0.0f;
     D.need_clear = 0; D.held = 0; D.drawn = 0; D.t_drawn = 0;
     D.active = 1; D.prev = 0xFFFFFFFFu;   /* keys already down at open are ignored */
+    s_dialog_busy = 1; s_dialog_gate_busy = 1;
     unlock();
     fprintf(stderr, "[uiov] dialog open (%s): %s\n", kind == 2 ? "yes/no" : "ok", msg ? msg : "");
 }
@@ -277,7 +288,8 @@ void uiov_dialog_close(void)
 {
     lock();
     if (D.active) { D.active = 0; D.t_close = GetTickCount64(); D.need_clear = 1; D.fade_close = 1.0f;
-                    memcpy(D.last_msg, D.msg, sizeof D.msg); D.last_kind = D.kind; D.last_sel = D.sel; }
+                    memcpy(D.last_msg, D.msg, sizeof D.msg); D.last_kind = D.kind; D.last_sel = D.sel;
+                    s_dialog_busy = 1; s_dialog_gate_busy = 1; }
     D.result = 0;
     unlock();
 }
@@ -312,23 +324,25 @@ int uiov_pad_gate(void)
 {
     if (s_menu_open) return 1;                   /* v194: the settings menu owns the pad */
     if (s_tr_open) return 1;                     /* F10 trainer page owns the pad */
-    if (s_tr_close_ms && GetTickCount64() - s_tr_close_ms < 250) return 1;
+    ULONGLONG now = 0;
+    if (s_tr_close_ms) { now = GetTickCount64(); if (now - s_tr_close_ms < 250) return 1; }
     if (s_tr_need_clear) { s_tr_need_clear = 0; return 2; }
-    if (s_menu_close_ms && GetTickCount64() - s_menu_close_ms < 250) return 1;
+    if (s_menu_close_ms) { if (!now) now = GetTickCount64(); if (now - s_menu_close_ms < 250) return 1; }
     if (s_menu_need_clear) { s_menu_need_clear = 0; return 2; }
-    if (s_cs_ready != 2) return 0;
+    if (s_cs_ready != 2 || !s_dialog_gate_busy) return 0;
     lock();
     int g = 0;
-    ULONGLONG now = GetTickCount64();
+    if (!now) now = GetTickCount64();
     if (D.active || (D.held && now - D.t_close < 3000) || (D.t_close && now - D.t_close < 300)) g = 1;
     else if (D.need_clear) { D.need_clear = 0; g = 2; }
+    if (g != 1) s_dialog_gate_busy = 0;
     unlock();
     return g;
 }
 
 /* ---------------- input ---------------- */
 enum { IN_OK = 1, IN_BACK = 2, IN_LEFT = 4, IN_RIGHT = 8, IN_TAB = 16, IN_UP = 32, IN_DOWN = 64, IN_SELECT = 128 };
-static unsigned read_input(HWND hwnd)
+static unsigned read_input_fg(int fg)
 {
     unsigned b = 0;
     for (DWORD i = 0; i < 4; i++) {
@@ -366,7 +380,7 @@ static unsigned read_input(HWND hwnd)
       if (m & 0x0080) b |= IN_LEFT;   if (m & 0x0020) b |= IN_RIGHT;
       if (m & 0x0010) b |= IN_UP;     if (m & 0x0040) b |= IN_DOWN;
       if (m & 0x0001) b |= IN_SELECT; }
-    if (hwnd && GetForegroundWindow() == hwnd) {
+    if (fg) {
         #define K(vk) (GetAsyncKeyState(vk) & 0x8000)
         if (K(VK_RETURN) || K(VK_SPACE) || K('Z')) b |= IN_OK;
         if (K(VK_ESCAPE) || K(VK_BACK) || K('X') || K('C')) b |= IN_BACK;
@@ -382,12 +396,13 @@ static unsigned read_input(HWND hwnd)
 
 /* ---------------- geometry ---------------- */
 static UVert* s_v; static unsigned s_nv;
+static unsigned s_vcap = UIOV_MAX_VERTS;
 static float s_k, s_vw;                    /* backbuffer px per virtual px, virtual width */
 
-static void quad_uv(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1,
-                    const float c0[4], const float c1[4], int horiz)
+UIOV_INLINE void quad_uv(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1,
+                         const float c0[4], const float c1[4], int horiz)
 {
-    if (UIOV_UNLIKELY(s_nv + 6 > UIOV_MAX_VERTS)) return;
+    if (UIOV_UNLIKELY(s_nv + 6 > s_vcap)) return;
     /* c0 at top/left, c1 at bottom/right; write directly to vertex buffer without stack temp */
     const float* tl = c0; const float* tr = horiz ? c1 : c0; const float* bl = horiz ? c0 : c1; const float* br = c1;
     UVert* o = s_v + s_nv;
@@ -399,13 +414,13 @@ static void quad_uv(float x0, float y0, float x1, float y1, float u0, float v0, 
     o[5].x = x1; o[5].y = y1; o[5].u = u1; o[5].v = v1; o[5].r = br[0]; o[5].g = br[1]; o[5].b = br[2]; o[5].a = br[3];
     s_nv += 6;
 }
-static void rect(float x0, float y0, float x1, float y1, const float c0[4], const float c1[4], int horiz)
+UIOV_INLINE void rect(float x0, float y0, float x1, float y1, const float c0[4], const float c1[4], int horiz)
 {
     quad_uv(x0, y0, x1, y1, s_white_u, s_white_v, s_white_u, s_white_v, c0, c1, horiz);
 }
-static void rgba(float o[4], float r, float g, float b, float a) { o[0] = r; o[1] = g; o[2] = b; o[3] = a; }
+UIOV_INLINE void rgba(float o[4], float r, float g, float b, float a) { o[0] = r; o[1] = g; o[2] = b; o[3] = a; }
 
-static unsigned utf8_next(const unsigned char** p)
+UIOV_INLINE unsigned utf8_next(const unsigned char** p)
 {
     const unsigned char* s = *p; unsigned c = *s++;
     if (c >= 0xC0 && c < 0xE0 && (*s & 0xC0) == 0x80) { c = ((c & 0x1F) << 6) | (*s++ & 0x3F); }
@@ -413,7 +428,7 @@ static unsigned utf8_next(const unsigned char** p)
     else if (c >= 0x80) c = '?';
     *p = s; return c;
 }
-static unsigned map_char(unsigned c)
+UIOV_INLINE unsigned map_char(unsigned c)
 {
     if (c == 0x2018 || c == 0x2019) return '\'';
     if (c == 0x201C || c == 0x201D) return '"';
@@ -423,36 +438,42 @@ static unsigned map_char(unsigned c)
 static float text_width(const char* s, int n, float size)
 {
     float w = 0; const unsigned char* p = (const unsigned char*)s; const unsigned char* e = p + n;
+    const unsigned short* ascii = s_ascii_idx;
     while (p < e && *p) {
         const unsigned char ch = *p;
-        int gi;
+        const UGlyph* g;
         if (UIOV_LIKELY(ch < 0x80u)) {
             p++;
-            gi = s_ascii_idx[ch] != 0xFFFFu ? (int)s_ascii_idx[ch] : -1;
+            const unsigned short ai = ascii[ch];
+            g = UIOV_LIKELY(ai != 0xFFFFu) ? &s_gl[ai] : s_space_gl;
         } else {
-            gi = glyph_idx(map_char(utf8_next(&p)), 0);
+            const int gi = glyph_idx(map_char(utf8_next(&p)), 0);
+            g = gi >= 0 ? &s_gl[gi] : s_space_gl;
         }
-        const UGlyph* g = gi >= 0 ? &s_gl[gi] : s_space_gl;
         if (g) w += g->adv;
     }
     return w * size / s_tline;
 }
 static void text_draw(const char* s, int n, float x, float y, float size, const float col[4])
 {
-    float sc = size / s_tline, pen = x; const unsigned char* p = (const unsigned char*)s; const unsigned char* e = p + n;
+    const float sc = size / s_tline; float pen = x;
+    const unsigned char* p = (const unsigned char*)s; const unsigned char* e = p + n;
+    const unsigned short* ascii = s_ascii_idx;
     while (p < e && *p) {
         const unsigned char ch = *p;
-        int gi;
+        const UGlyph* g; const UGlyphUV* uv;
         if (UIOV_LIKELY(ch < 0x80u)) {
             p++;
-            gi = s_ascii_idx[ch] != 0xFFFFu ? (int)s_ascii_idx[ch] : -1;
+            const unsigned short ai = ascii[ch];
+            if (UIOV_LIKELY(ai != 0xFFFFu)) { g = &s_gl[ai]; uv = &s_gl_uv[ai]; }
+            else { g = s_space_gl; uv = s_space_uv; }
         } else {
-            gi = glyph_idx(map_char(utf8_next(&p)), 0);
+            const int gi = glyph_idx(map_char(utf8_next(&p)), 0);
+            if (gi >= 0) { g = &s_gl[gi]; uv = &s_gl_uv[gi]; }
+            else { g = s_space_gl; uv = s_space_uv; }
         }
-        const UGlyph* g = gi >= 0 ? &s_gl[gi] : s_space_gl;
         if (!g) continue;
         if (g->w > 2 && g->h > 2) {
-            const UGlyphUV* uv = gi >= 0 ? &s_gl_uv[gi] : s_space_uv;
             float x0 = pen + g->xo * sc, y0 = y + g->yo * sc;
             quad_uv(x0, y0, x0 + g->w * sc, y0 + g->h * sc, uv->u0, uv->v0, uv->u1, uv->v1, col, col, 0);
         }
@@ -535,7 +556,8 @@ static int build_dialog(const char* msg, int kind, int sel, float alpha, float g
     const char* lab[2] = { kind == 2 ? "Yes" : "OK", "No" };
     unsigned ico[2] = { 0xF083u, 0xF080u };            /* cross, circle */
     float bw[2], tot = 0;
-    for (int i = 0; i < nb; i++) { bw[i] = isz + 10.0f + text_width(lab[i], (int)strlen(lab[i]), lsz); tot += bw[i]; }
+    int lab_len[2];
+    for (int i = 0; i < nb; i++) { lab_len[i] = (int)strlen(lab[i]); bw[i] = isz + 10.0f + text_width(lab[i], lab_len[i], lsz); tot += bw[i]; }
     tot += gap * (nb - 1);
     float x = cx - tot * 0.5f, by = y1 - 62.0f;
     for (int i = 0; i < nb; i++) {
@@ -543,7 +565,7 @@ static int build_dialog(const char* msg, int kind, int sel, float alpha, float g
         if (on && nb > 1) { rgba(c0, BLUE[0], BLUE[1], BLUE[2], 0.9f * alpha); rect(x - 14, by + isz + 8, x + bw[i] + 14, by + isz + 10, c0, c0, 0); }
         icon_draw(ico[i], x, by, isz, alpha);
         float col[4]; if (on || nb == 1) rgba(col, 1, 1, 1, alpha); else rgba(col, 0.62f, 0.62f, 0.62f, alpha);
-        text_draw(lab[i], (int)strlen(lab[i]), x + isz + 10.0f, by + isz * 0.5f - lsz * 0.5f - lsz * 0.12f, lsz, col);
+        text_draw(lab[i], lab_len[i], x + isz + 10.0f, by + isz * 0.5f - lsz * 0.5f - lsz * 0.12f, lsz, col);
         if (br) { br[i].x0 = x - 14; br[i].y0 = by - 6; br[i].x1 = x + bw[i] + 14; br[i].y1 = by + isz + 12; }
         x += bw[i] + gap;
     }
@@ -560,6 +582,7 @@ static ID3D12Resource* s_tex_up;
 static int s_tex_uploaded;
 static ID3D12Resource* s_vb[UIOV_FRAMES];
 static UVert* s_vbmap[UIOV_FRAMES];
+static UINT64 s_vb_va[UIOV_FRAMES];
 static unsigned s_vbi;
 
 static int gfx_init(ID3D12Device* dev, DXGI_FORMAT rtfmt)
@@ -658,6 +681,7 @@ static int gfx_init(ID3D12Device* dev, DXGI_FORMAT rtfmt)
         if (FAILED(dev->lpVtbl->CreateCommittedResource(dev, &hpu, D3D12_HEAP_FLAG_NONE, &bdsc, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
                                                         &IID_ID3D12Resource, (void**)&s_vb[i]))) { fprintf(stderr, "[uiov] vb failed\n"); return 0; }
         if (FAILED(s_vb[i]->lpVtbl->Map(s_vb[i], 0, &nr, (void**)&s_vbmap[i]))) return 0;
+        s_vb_va[i] = s_vb[i]->lpVtbl->GetGPUVirtualAddress(s_vb[i]);
     }
     s_gfx_state = 1;
     fprintf(stderr, "[uiov] in-game dialog renderer ready\n");
@@ -805,11 +829,9 @@ static int mouse_virt(HWND hwnd, unsigned bbw, unsigned bbh, float* vx, float* v
     return 1;
 }
 /* returns 1 when the menu (or the hint) wants to draw this frame */
-static int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh)
+static int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh, int fg, ULONGLONG now)
 {
-    ULONGLONG now = GetTickCount64();
     if (!s_menu_inited) menu_init(hwnd);
-    const int fg = hwnd && GetForegroundWindow() == hwnd;
     static int f10_was, sel_was, lb_was, rb_was;
     const int f10 = 0;   /* F10 = trainer page now; Settings opens from the pause menu (g_uiov_request) */
     const int paused = g_uiov_paused_fn ? g_uiov_paused_fn() : 0;
@@ -830,7 +852,7 @@ static int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh)
           const ULONGLONG built = g_pause_menu_built_ms;
           s_wm_on = paused && built && built + 2000 >= t_pause && !D.active && !g_fs_cutscene_open; }
         if (s_hint_on) {
-            unsigned in = read_input(hwnd);   /* only polled while paused (XInput on empty slots is slow) */
+            unsigned in = read_input_fg(fg);   /* only polled while paused (XInput on empty slots is slow) */
             if ((in & IN_SELECT) && !sel_was) open = 1;
             sel_was = (in & IN_SELECT) != 0;
             const int lb = fg && (GetAsyncKeyState(VK_LBUTTON) & 0x8000);
@@ -847,7 +869,7 @@ static int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh)
         else return s_hint_on || s_wm_on;
     }
     /* ---- menu input ---- */
-    unsigned in = read_input(hwnd);
+    unsigned in = read_input_fg(fg);
     if (s_menu_prev == 0xFFFFFFFFu) s_menu_prev = in;   /* keys held at open are ignored */
     unsigned dn = in & ~s_menu_prev; s_menu_prev = in;
     if (f10 && !f10_was) { f10_was = f10; menu_close(); return 0; }
@@ -907,19 +929,21 @@ static int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh)
  * UI_WATERMARK=<text> overrides it, UI_WATERMARK=0 turns it off; UI_WATERMARK_ALPHA (default 0.22). Fades in 0.3 s. */
 static void build_watermark(void)
 {
-    static const char* txt = NULL; static float a_max = 0.22f;
+    static const char* txt = NULL; static float a_max = 0.22f, w = 0.0f; static int tlen = 0;
     if (!txt) { const char* e = getenv("UI_WATERMARK"); txt = (e && *e) ? e : "Infamous Reborn";
                 if (!strcmp(txt, "0")) txt = "";
                 e = getenv("UI_WATERMARK_ALPHA"); if (e && *e) a_max = (float)atof(e);
-                if (a_max < 0.0f) a_max = 0.0f; if (a_max > 1.0f) a_max = 1.0f; }
-    if (!*txt) return;
+                if (a_max < 0.0f) a_max = 0.0f; if (a_max > 1.0f) a_max = 1.0f;
+                tlen = (int)strlen(txt);
+                if (tlen) w = text_width(txt, tlen, 34.0f); }
+    if (!tlen) return;
     static ULONGLONG t_on = 0; const ULONGLONG now = GetTickCount64();
     if (!t_on || now - s_wm_last > 200) t_on = now;   /* new pause -> restart the fade */
     s_wm_last = now;
     float k = (float)(now - t_on) / 300.0f; if (k > 1.0f) k = 1.0f;
-    const float sz = 34.0f, w = text_width(txt, (int)strlen(txt), sz);
+    const float sz = 34.0f;
     float c[4]; rgba(c, 1.0f, 1.0f, 1.0f, a_max * k);
-    text_draw(txt, (int)strlen(txt), (s_vw - w) * 0.5f, 42.0f - sz * 0.62f, sz, c);   /* bar = top ~80 of 720 */
+    text_draw(txt, tlen, (s_vw - w) * 0.5f, 42.0f - sz * 0.62f, sz, c);   /* bar = top ~80 of 720 */
 }
 static void build_hint(void)
 {
@@ -968,11 +992,13 @@ static void build_menu(void)
         const float* col = on ? wt : gr;
         if (r < MI_N) {
             const MItem* m = &s_mi[r];
-            text_draw(m->label, (int)strlen(m->label), x0, y, lsz, col);
-            if (m->restart) { const char* rs = "(restart)"; float lw = text_width(m->label, (int)strlen(m->label), lsz);
+            const int ll = (int)strlen(m->label);
+            text_draw(m->label, ll, x0, y, lsz, col);
+            if (m->restart) { const char* rs = "(restart)"; float lw = text_width(m->label, ll, lsz);
                               float g2[4]; rgba(g2, 0.45f, 0.45f, 0.45f, 1); text_draw(rs, 9, x0 + lw + 12.0f, y + rh * 0.15f, lsz * 0.7f, g2); }   /* v243K: scales with the row */
             char v[96]; snprintf(v, sizeof v, "%s   %s   %s", on ? "<" : " ", m->name[m->cur], on ? ">" : " ");
-            text_draw(v, (int)strlen(v), x1 - text_width(v, (int)strlen(v), lsz), y, lsz, on ? wt : gr);
+            const int vl = (int)strlen(v);
+            text_draw(v, vl, x1 - text_width(v, vl, lsz), y, lsz, on ? wt : gr);
         } else {
             const char* t = r == MR_RESUME ? "Back" : "Quit Game";
             text_draw(t, (int)strlen(t), x0, y, lsz, col);
@@ -980,9 +1006,10 @@ static void build_menu(void)
         y += rh;
     }
     const char* foot = s_menu_confirm ? "" : "Up/Down select    Left/Right or click change    Esc / B close";
-    if (*foot) text_draw(foot, (int)strlen(foot), cx - text_width(foot, (int)strlen(foot), 19.0f) * 0.5f, bot - 34.0f, 19.0f, gr);
-    if (s_restart_note) { const char* n = "Settings marked (restart) apply the next time the game starts.";
-        float y2[4]; rgba(y2, 1.0f, 0.82f, 0.35f, 1); text_draw(n, (int)strlen(n), cx - text_width(n, (int)strlen(n), 19.0f) * 0.5f, bot - 62.0f, 19.0f, y2); }
+    const int fl = (int)strlen(foot);
+    if (fl) text_draw(foot, fl, cx - text_width(foot, fl, 19.0f) * 0.5f, bot - 34.0f, 19.0f, gr);
+    if (s_restart_note) { const char* n = "Settings marked (restart) apply the next time the game starts."; const int nl = (int)strlen(n);
+        float y2[4]; rgba(y2, 1.0f, 0.82f, 0.35f, 1); text_draw(n, nl, cx - text_width(n, nl, 19.0f) * 0.5f, bot - 62.0f, 19.0f, y2); }
 confirm:
     if (s_menu_confirm) {
         const float lx0 = cx - 520.0f, lx1 = cx + 520.0f;
@@ -991,7 +1018,8 @@ confirm:
         rgba(c1, 0.02f, 0.02f, 0.03f, 0.95f); rect(0, by0, s_vw, by1, c1, c1, 0);
         rect(lx0, by0, lx1, by0 + 2, bl, bl, 0); rect(lx0, by1 - 2, lx1, by1, bl, bl, 0);
         const char* q = "Quit the game? Unsaved progress will be lost.";
-        text_draw(q, (int)strlen(q), cx - text_width(q, (int)strlen(q), 28.0f) * 0.5f, by0 + 26.0f, 28.0f, wt);
+        const int ql = (int)strlen(q);
+        text_draw(q, ql, cx - text_width(q, ql, 28.0f) * 0.5f, by0 + 26.0f, 28.0f, wt);
         const char* yn[2] = { "Quit", "Cancel" };
         const int yn_len[2] = { 4, 6 };
         const float yn_w[2] = { text_width(yn[0], yn_len[0], 28.0f), text_width(yn[1], yn_len[1], 28.0f) };
@@ -1042,12 +1070,11 @@ static void tr_close(void)
     fprintf(stderr, "[trainer] closed\n");
 }
 /* returns 1 when the page (or the active-cheat line) wants to draw this frame */
-static int tr_tick(HWND hwnd, unsigned bbw, unsigned bbh)
+static int tr_tick(HWND hwnd, unsigned bbw, unsigned bbh, int fg, ULONGLONG now)
 {
     const uiov_trainer_api* t = g_uiov_trainer;
     static int f10_was, lb_was, rb_was;
     if (!t) { s_tr_hud_on = 0; if (s_tr_open) tr_close(); return 0; }
-    const int fg = hwnd && GetForegroundWindow() == hwnd;
     const int f10 = fg && (GetAsyncKeyState(VK_F10) & 0x8000);
     const int press = f10 && !f10_was;
     f10_was = f10;
@@ -1059,8 +1086,7 @@ static int tr_tick(HWND hwnd, unsigned bbw, unsigned bbh)
     int n = t->count ? t->count() : 0; if (n > TR_MAX_ROWS) n = TR_MAX_ROWS;
     if (s_tr_sel < 0 || s_tr_sel >= n || !tr_selectable(t, s_tr_sel)) { s_tr_sel = -1; tr_move(t, n, +1); }
     /* keys / pad */
-    const ULONGLONG now = GetTickCount64();
-    unsigned in = read_input(hwnd);
+    unsigned in = read_input_fg(fg);
     if (s_tr_prev == 0xFFFFFFFFu) s_tr_prev = in;   /* keys held at open are ignored */
     unsigned dn = in & ~s_tr_prev; s_tr_prev = in;
     if (now - s_tr_t_open < 150) dn = 0;
@@ -1153,22 +1179,42 @@ static void build_trainer(void)
         if (*v) {
             const float vsz = locked ? lsz * 0.78f : lsz;
             const float* vc = locked ? dim : (r.kind == UIOV_TR_CHOICE && r.on) ? grn : on ? wt : gr;
-            text_draw(v, (int)strlen(v), x1 - text_width(v, (int)strlen(v), vsz), y + (lsz - vsz) * 0.5f, vsz, vc);
+            const int vl = (int)strlen(v);
+            text_draw(v, vl, x1 - text_width(v, vl, vsz), y + (lsz - vsz) * 0.5f, vsz, vc);
         }
     }
     if (s_tr_scroll + vis < n) text_draw("...", 3, x1 - text_width("...", 3, lsz), y - 8.0f, lsz, gr);
     const char* foot = "Up/Down select   Left/Right change   Enter run   F10/Esc close";
     text_draw(foot, (int)strlen(foot), x0, bot - 32.0f, 15.0f, gr);
 }
+/* Active-cheat line: cache the quads until its text or the virtual width changes. */
+#define UIOV_TRHUD_VMAX 1024
+static UVert s_trhud_v[UIOV_TRHUD_VMAX];
+static unsigned s_trhud_nv;
+static char s_trhud_txt[128];
+static float s_trhud_vw = -1.0f;
+static int s_trhud_valid;
 static void tr_hud_build(void)
 {
     if (!s_tr_hud_on || !s_tr_hud[0]) return;
-    const int len = (int)strlen(s_tr_hud);
-    const float sz = 17.0f, w = text_width(s_tr_hud, len, sz), x0 = (s_vw - w) * 0.5f - 12.0f, y0 = 6.0f;
-    float bg[4], fg[4];
-    rgba(bg, 0, 0, 0, 0.45f); rgba(fg, 0.55f, 1.0f, 0.55f, 0.92f);
-    rect(x0, y0, x0 + w + 24.0f, y0 + 28.0f, bg, bg, 0);
-    text_draw(s_tr_hud, len, x0 + 12.0f, y0 + 14.0f - sz * 0.62f, sz, fg);
+    if (UIOV_UNLIKELY(!s_trhud_valid || s_trhud_vw != s_vw || strcmp(s_tr_hud, s_trhud_txt) != 0)) {
+        const int len = (int)strlen(s_tr_hud);
+        memcpy(s_trhud_txt, s_tr_hud, (size_t)len + 1u);
+        const float sz = 17.0f, w = text_width(s_tr_hud, len, sz), x0 = (s_vw - w) * 0.5f - 12.0f, y0 = 6.0f;
+        float bg[4], fg[4];
+        rgba(bg, 0, 0, 0, 0.45f); rgba(fg, 0.55f, 1.0f, 0.55f, 0.92f);
+        UVert* sv = s_v; const unsigned snv = s_nv, scap = s_vcap;
+        s_v = s_trhud_v; s_nv = 0; s_vcap = UIOV_TRHUD_VMAX;
+        rect(x0, y0, x0 + w + 24.0f, y0 + 28.0f, bg, bg, 0);
+        text_draw(s_tr_hud, len, x0 + 12.0f, y0 + 14.0f - sz * 0.62f, sz, fg);
+        s_trhud_nv = s_nv;
+        s_v = sv; s_nv = snv; s_vcap = scap;
+        s_trhud_vw = s_vw; s_trhud_valid = 1;
+    }
+    if (s_trhud_nv && s_nv + s_trhud_nv <= s_vcap) {
+        memcpy(s_v + s_nv, s_trhud_v, (size_t)s_trhud_nv * sizeof(UVert));
+        s_nv += s_trhud_nv;
+    }
 }
 static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh);
 /* v212 F1 FPS counter: frames this overlay was drawn for (= presented guest frames), averaged over 0.5 s, top-left. */
@@ -1176,46 +1222,38 @@ volatile int g_uiov_show_fps = 1;
 static double s_fps_val = 0.0;
 static void fps_tick(void)
 {
-    static LARGE_INTEGER f, t0; static unsigned n = 0;
+    static LARGE_INTEGER f, t0; static LONGLONG half; static unsigned n = 0;
     LARGE_INTEGER t; QueryPerformanceCounter(&t);
-    if (!f.QuadPart) { QueryPerformanceFrequency(&f); t0 = t; }
+    if (UIOV_UNLIKELY(!f.QuadPart)) { QueryPerformanceFrequency(&f); half = (f.QuadPart + 1) / 2; t0 = t; }
     n++;
-    const double dt = (double)(t.QuadPart - t0.QuadPart) / (double)f.QuadPart;
-    if (dt >= 0.5) { s_fps_val = n / dt; n = 0; t0 = t; }
-}
-static void fps_build(void)
-{
-    if (!g_uiov_show_fps) return;
-    static double c_fps_val = -1.0;
-    static char   c_fps_txt[32];
-    static int    c_fps_len = 0;
-    static float  c_fps_w = 0.0f;
-    static char   c_badge_txt[64];
-    static int    c_badge_len = 0;
-    static float  c_badge_w = 0.0f;
-    const float sz = 26.0f;
-    if (UIOV_UNLIKELY(s_fps_val != c_fps_val)) {
-        c_fps_val = s_fps_val;
-        c_fps_len = snprintf(c_fps_txt, sizeof c_fps_txt, "%.0f FPS", s_fps_val);
-        if (c_fps_len < 0) c_fps_len = 0;
-        if (c_fps_len >= (int)sizeof c_fps_txt) c_fps_len = (int)sizeof c_fps_txt - 1;
-        c_fps_w = text_width(c_fps_txt, c_fps_len, sz);
+    const LONGLONG elapsed = t.QuadPart - t0.QuadPart;
+    if (UIOV_UNLIKELY(elapsed >= half)) {
+        const double dt = (double)elapsed / (double)f.QuadPart;
+        s_fps_val = n / dt; n = 0; t0 = t;
     }
+}
+#define UIOV_FPS_VMAX 768
+static UVert     s_fps_v[UIOV_FPS_VMAX];
+static unsigned  s_fps_nv;
+static int       s_fps_cache_valid;
+static double    c_fps_val = -1.0;
+static int       c_fps_tier = -2;
+static char      c_fps_txt[32];
+static int       c_fps_len = 0;
+static float     c_fps_w = 0.0f;
+static char      c_badge_txt[64];
+static int       c_badge_len = 0, c_badge_on = -1;
+static float     c_badge_w = 0.0f;
+static void fps_build_raw(int tier, int badge_on)
+{
+    const float sz = 26.0f;
     float bg[4], fg[4];
     rgba(bg, 0, 0, 0, 0.58f); rect(16.0f, 16.0f, 16.0f + c_fps_w + 24.0f, 16.0f + 40.0f, bg, bg, 0);
-    if (s_fps_val >= 58.0) rgba(fg, 0.55f, 1.0f, 0.55f, 1); else if (s_fps_val >= 45.0) rgba(fg, 1.0f, 0.9f, 0.4f, 1); else rgba(fg, 1.0f, 0.5f, 0.45f, 1);
+    if (tier == 2) rgba(fg, 0.55f, 1.0f, 0.55f, 1); else if (tier == 1) rgba(fg, 1.0f, 0.9f, 0.4f, 1); else rgba(fg, 1.0f, 0.5f, 0.45f, 1);
     text_draw(c_fps_txt, c_fps_len, 28.0f, 16.0f + 20.0f - sz * 0.62f, sz, fg);
 
-    char b[64];
-    if (blood_hybrid_hud_badge(b, sizeof b)) {
+    if (badge_on) {
         const float bsz = 18.0f;
-        if (UIOV_UNLIKELY(strcmp(b, c_badge_txt) != 0)) {
-            c_badge_len = (int)strlen(b);
-            if (c_badge_len >= (int)sizeof c_badge_txt) c_badge_len = (int)sizeof c_badge_txt - 1;
-            memcpy(c_badge_txt, b, (size_t)c_badge_len);
-            c_badge_txt[c_badge_len] = '\0';
-            c_badge_w = text_width(c_badge_txt, c_badge_len, bsz);
-        }
         const float bx0 = 16.0f + c_fps_w + 32.0f;
         float bfg[4];
         rgba(bfg, 0.36f, 0.80f, 1.0f, 0.96f);
@@ -1223,10 +1261,56 @@ static void fps_build(void)
         text_draw(c_badge_txt, c_badge_len, bx0 + 10.0f, 16.0f + 20.0f - bsz * 0.62f, bsz, bfg);
     }
 }
-static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh);
-static void fps_only(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh, DXGI_FORMAT rtfmt)
+/* Appends the FPS badge quads, rebuilding the cached geometry only when the
+ * displayed text, its colour tier, or the optional HUD badge text changes. */
+static void fps_build(void)
 {
-    if (!g_uiov_show_fps || !font_load() || !gfx_init(dev, rtfmt)) return;
+    if (!g_uiov_show_fps) return;
+    const float sz = 26.0f;
+    int text_changed = 0, badge_changed = 0;
+    if (UIOV_UNLIKELY(s_fps_val != c_fps_val)) {
+        char tmp[32];
+        c_fps_val = s_fps_val;
+        int len = snprintf(tmp, sizeof tmp, "%.0f FPS", s_fps_val);
+        if (len < 0) len = 0;
+        if (len >= (int)sizeof tmp) len = (int)sizeof tmp - 1;
+        if (len != c_fps_len || memcmp(tmp, c_fps_txt, (size_t)len) != 0) {
+            memcpy(c_fps_txt, tmp, (size_t)len);
+            c_fps_txt[len] = '\0';
+            c_fps_len = len;
+            c_fps_w = text_width(c_fps_txt, len, sz);
+            text_changed = 1;
+        }
+    }
+    const int tier = s_fps_val >= 58.0 ? 2 : s_fps_val >= 45.0 ? 1 : 0;
+    char b[64];
+    const int badge_on = blood_hybrid_hud_badge(b, sizeof b) != 0;
+    if (badge_on && UIOV_UNLIKELY(strcmp(b, c_badge_txt) != 0)) {
+        c_badge_len = (int)strlen(b);
+        if (c_badge_len >= (int)sizeof c_badge_txt) c_badge_len = (int)sizeof c_badge_txt - 1;
+        memcpy(c_badge_txt, b, (size_t)c_badge_len);
+        c_badge_txt[c_badge_len] = '\0';
+        c_badge_w = text_width(c_badge_txt, c_badge_len, 18.0f);
+        badge_changed = 1;
+    }
+    if (UIOV_UNLIKELY(!s_fps_cache_valid || text_changed || badge_changed || tier != c_fps_tier || badge_on != c_badge_on)) {
+        c_fps_tier = tier; c_badge_on = badge_on;
+        UVert* sv = s_v; const unsigned snv = s_nv, scap = s_vcap;
+        s_v = s_fps_v; s_nv = 0; s_vcap = UIOV_FPS_VMAX;
+        fps_build_raw(tier, badge_on);
+        s_fps_nv = s_nv;
+        s_v = sv; s_nv = snv; s_vcap = scap;
+        s_fps_cache_valid = 1;
+    }
+    if (s_fps_nv && s_nv + s_fps_nv <= s_vcap) {
+        memcpy(s_v + s_nv, s_fps_v, (size_t)s_fps_nv * sizeof(UVert));
+        s_nv += s_fps_nv;
+    }
+}
+static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh);
+static void fps_only(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh, DXGI_FORMAT rtfmt, int font_ok)
+{
+    if (!g_uiov_show_fps || !font_ok || !gfx_init(dev, rtfmt)) return;
     s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
     s_vbi = (s_vbi + 1) % UIOV_FRAMES;
     s_v = s_vbmap[s_vbi]; s_nv = 0;
@@ -1237,7 +1321,8 @@ static void fps_only(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU
 static void dialog_poll_input_locked(HWND hwnd, unsigned bbw, unsigned bbh, ULONGLONG now)
 {
     if (!D.active && !D.held) return;
-    unsigned in = read_input(hwnd);
+    const int fg = hwnd && GetForegroundWindow() == hwnd;
+    unsigned in = read_input_fg(fg);
     /* v168 FIX: 'held' only covers the key that ANSWERED the dialog, until it is released (v164 re-armed it on
      * every later Space/C/X/Z/Enter/Esc press after any dialog -> the game saw a neutral pad: no jump, WASD dropped). */
     if (!D.active && D.held && (!(in & (IN_OK | IN_BACK)) || now - D.t_close > 3000)) D.held = 0;
@@ -1252,7 +1337,7 @@ static void dialog_poll_input_locked(HWND hwnd, unsigned bbw, unsigned bbh, ULON
         if (dn & IN_BACK) answer = D.kind == 2 ? 2 : 1;                    /* Circle/B cancels/closes */
         /* mouse: hover selects, click answers (positions from the last frame's layout) */
         static int s_lbtn;
-        int lb = (hwnd && GetForegroundWindow() == hwnd && (GetAsyncKeyState(VK_LBUTTON) & 0x8000)) ? 1 : 0;
+        int lb = (fg && (GetAsyncKeyState(VK_LBUTTON) & 0x8000)) ? 1 : 0;
         POINT pt; RECT rc;
         if (hwnd && bbw && bbh && s_nb && GetCursorPos(&pt) && ScreenToClient(hwnd, &pt) && GetClientRect(hwnd, &rc) &&
             rc.bottom > 0 && rc.right > 0) {
@@ -1270,6 +1355,7 @@ static void dialog_poll_input_locked(HWND hwnd, unsigned bbw, unsigned bbh, ULON
             D.result = answer; D.active = 0; D.t_close = now; D.need_clear = 1; D.held = 1;
             D.fade_close = 1.0f; memcpy(D.last_msg, D.msg, sizeof D.msg); D.last_kind = D.kind;
             D.last_sel = answer == 2 && D.kind == 2 ? 1 : 0;
+            s_dialog_busy = 1; s_dialog_gate_busy = 1;
             fprintf(stderr, "[uiov] dialog answered: %s\n", answer == 1 ? (D.kind == 2 ? "YES" : "OK") : "NO");
             s_nb = 0;
         }
@@ -1284,13 +1370,16 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
     fps_tick();   /* v212 */
     if (hwnd) s_last_hwnd = hwnd;
     if (bbw && bbh) { s_last_bbw = bbw; s_last_bbh = bbh; }
+    const int font_ok = font_load();
+    const ULONGLONG now = GetTickCount64();
     /* v194: settings menu / pause hint (when no system dialog is up) */
-    if (!D.active && font_load()) {
-        s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
-        int want = s_menu_open ? 0 : tr_tick(hwnd, bbw, bbh);   /* F10 trainer page / active-cheat line */
-        if (!s_tr_open) want |= menu_tick(hwnd, bbw, bbh);
+    if (!D.active && font_ok) {
+        const int fg = hwnd && GetForegroundWindow() == hwnd;
+        int want = s_menu_open ? 0 : tr_tick(hwnd, bbw, bbh, fg, now);   /* F10 trainer page / active-cheat line */
+        if (!s_tr_open) want |= menu_tick(hwnd, bbw, bbh, fg, now);
         if (want && gfx_init(dev, rtfmt)) {
-            s_last_draw_ms = GetTickCount64();
+            s_last_draw_ms = now;
+            s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
             s_vbi = (s_vbi + 1) % UIOV_FRAMES;
             s_v = s_vbmap[s_vbi]; s_nv = 0;
             if (s_tr_open) build_trainer();
@@ -1301,9 +1390,8 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
             return;
         }
     }
-    ULONGLONG now = GetTickCount64();
     s_last_draw_ms = now;
-    if (s_cs_ready != 2) { fps_only(dev, cl, rtv, bbw, bbh, rtfmt); return; }   /* no dialog was ever opened */
+    if (s_cs_ready != 2 || !s_dialog_busy) { fps_only(dev, cl, rtv, bbw, bbh, rtfmt, font_ok); return; }   /* no dialog was ever opened / idle */
     lock();
     int active = D.active;
     float a_close = 0.0f;
@@ -1313,7 +1401,7 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
     }
     /* v168: nothing on screen and no answering key to wait for -> no input polling (XInputGetState on empty
      * slots is slow and this runs every frame). */
-    if (!active && !D.held && a_close <= 0.0f) { unlock(); fps_only(dev, cl, rtv, bbw, bbh, rtfmt); return; }
+    if (!active && !D.held && a_close <= 0.0f) { s_dialog_busy = 0; unlock(); fps_only(dev, cl, rtv, bbw, bbh, rtfmt, font_ok); return; }
     if (active || D.held) dialog_poll_input_locked(hwnd, bbw, bbh, now);
     active = D.active;
     a_close = 0.0f;
@@ -1321,7 +1409,10 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
         a_close = D.fade_close * (1.0f - (now - D.t_close) / 140.0f);
         if (!(a_close > 0.0f)) a_close = 0.0f;
     }
-    if (!active && a_close <= 0.0f) { unlock(); fps_only(dev, cl, rtv, bbw, bbh, rtfmt); return; }
+    if (!active && a_close <= 0.0f) {
+        if (!D.held) s_dialog_busy = 0;
+        unlock(); fps_only(dev, cl, rtv, bbw, bbh, rtfmt, font_ok); return;
+    }
     char msg[2048]; int kind, sel; float alpha;
     if (active) {
         memcpy(msg, D.msg, sizeof msg); kind = D.kind; sel = D.sel;
@@ -1330,7 +1421,7 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
     } else { memcpy(msg, D.last_msg, sizeof msg); kind = D.last_kind; sel = D.last_sel; alpha = a_close; }
     unlock();
 
-    if (!font_load() || !gfx_init(dev, rtfmt)) return;
+    if (!font_ok || !gfx_init(dev, rtfmt)) return;
     s_vbi = (s_vbi + 1) % UIOV_FRAMES;
     s_v = s_vbmap[s_vbi]; s_nv = 0;
     s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
@@ -1376,7 +1467,7 @@ static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_H
     cl->lpVtbl->SetPipelineState(cl, s_pso);
     cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     D3D12_VERTEX_BUFFER_VIEW vbv;
-    vbv.BufferLocation = s_vb[s_vbi]->lpVtbl->GetGPUVirtualAddress(s_vb[s_vbi]);
+    vbv.BufferLocation = s_vb_va[s_vbi];
     vbv.SizeInBytes = s_nv * sizeof(UVert); vbv.StrideInBytes = sizeof(UVert);
     cl->lpVtbl->IASetVertexBuffers(cl, 0, 1, &vbv);
     cl->lpVtbl->DrawInstanced(cl, s_nv, 1, 0, 0);

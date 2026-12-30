@@ -1,0 +1,281 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX screen-space reflection direction, 2D depth march and edge
+// fade kernels (Blood 0.0.28)
+//
+// 100% hardware-agnostic and zero-allocation: only portable `std.f32` and
+// `std.u32` scalar operations are used, with no architecture- or
+// vendor-specific intrinsics. The same code runs on every CPU and GPU backend.
+//
+// Every public kernel validates all scalar parameters and slice bounds before
+// writing and returns -1i32 on invalid input with outputs left untouched.
+// ============================================================================
+
+priv const ssr_k_min_dir_len: f32 = 1.0e-6f32
+
+// Normalize a 3D vector, falling back to (fb_x, fb_y, fb_z) when the vector is
+// non-finite, NaN or shorter than 1e-6.
+@inline
+@overflow(wrap)
+priv fn ssr_k_normalize3(
+    x: f32,
+    y: f32,
+    z: f32,
+    fb_x: f32,
+    fb_y: f32,
+    fb_z: f32,
+) -> (f32, f32, f32) {
+    let len = std.f32.sqrt(x * x + y * y + z * z)
+    if !std.f32.is_finite(len) || len < ssr_k_min_dir_len {
+        (fb_x, fb_y, fb_z)
+    } else {
+        let inv = 1.0f32 / len
+        (x * inv, y * inv, z * inv)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: reflect normalized incident directions about normalized normals.
+//
+// For each i in 0..count:
+//     N = normalize(norm_xyz[3*i .. 3*i+3])   (fallback (0, 1, 0))
+//     I = normalize(inc_xyz[3*i .. 3*i+3])    (fallback (0, 0, -1))
+//     R = normalize(I - 2 * dot(I, N) * N)
+//     out_refl_xyz[3*i .. 3*i+3] = R
+// A zero-length, NaN or non-finite normal or incident vector uses its fallback
+// direction instead of failing the batch.
+//
+// Returns count, or -1 when count overflows the non-negative i32 range or any
+// slice has fewer than count * 3 elements. Output is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_ssr_reflect_dirs_batch(
+    inc_xyz: [f32],
+    norm_xyz: [f32],
+    mut out_refl_xyz: [f32],
+    count: u32,
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    let need = n * 3u64
+    if inc_xyz.len() < need ||
+        norm_xyz.len() < need ||
+        out_refl_xyz.len() < need {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 3u64
+        let (nx, ny, nz) = ssr_k_normalize3(
+            norm_xyz[base],
+            norm_xyz[base + 1u64],
+            norm_xyz[base + 2u64],
+            0.0f32,
+            1.0f32,
+            0.0f32,
+        )
+        let (ix, iy, iz) = ssr_k_normalize3(
+            inc_xyz[base],
+            inc_xyz[base + 1u64],
+            inc_xyz[base + 2u64],
+            0.0f32,
+            0.0f32,
+            -1.0f32,
+        )
+        let dot = ix * nx + iy * ny + iz * nz
+        let rx = ix - 2.0f32 * dot * nx
+        let ry = iy - 2.0f32 * dot * ny
+        let rz = iz - 2.0f32 * dot * nz
+        let (ox, oy, oz) = ssr_k_normalize3(
+            rx,
+            ry,
+            rz,
+            0.0f32,
+            0.0f32,
+            -1.0f32,
+        )
+        out_refl_xyz[base] = ox
+        out_refl_xyz[base + 1u64] = oy
+        out_refl_xyz[base + 2u64] = oz
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 2D depth-buffer ray march.
+//
+// Steps s = 1..=max_steps with t = s / max_steps and linearly interpolates
+// (u, v, z) from start_uvz to end_uvz. A step leaves the screen when u < 0,
+// u >= 1, v < 0 or v >= 1, ending the march as a miss. Otherwise it samples
+// the nearest depth texel at (clamp(floor(u * w), 0, w - 1),
+// clamp(floor(v * h), 0, h - 1)). The first step whose finite scene depth
+// satisfies z >= scene_z and z - scene_z <= thickness reports a hit with
+// out_hit_uvc = [u, v, 1 - t * 0.5]. If no step hits, out_hit_uvc receives
+// [0, 0, 0].
+//
+// Returns 1 on a hit, 0 on a miss, or -1 when dimensions, slice bounds,
+// max_steps (must be in 1..256), thickness (finite and > 0) or any start/end
+// coordinate (must be finite) is invalid. Output is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_ssr_march_2d_depth(
+    depth_buf: [f32],
+    w: u32,
+    h: u32,
+    start_uvz: [f32],
+    end_uvz: [f32],
+    max_steps: u32,
+    thickness: f32,
+    mut out_hit_uvc: [f32],
+) -> i32 {
+    if w < 1u32 || h < 1u32 {
+        return -1i32
+    }
+    if max_steps < 1u32 || max_steps > 256u32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(thickness) || !(thickness > 0.0f32) {
+        return -1i32
+    }
+    if start_uvz.len() < 3u64 ||
+        end_uvz.len() < 3u64 ||
+        out_hit_uvc.len() < 3u64 {
+        return -1i32
+    }
+    let su = start_uvz[0]
+    let sv = start_uvz[1]
+    let sz = start_uvz[2]
+    let eu = end_uvz[0]
+    let ev = end_uvz[1]
+    let ez = end_uvz[2]
+    if !std.f32.is_finite(su) || !std.f32.is_finite(sv) ||
+        !std.f32.is_finite(sz) || !std.f32.is_finite(eu) ||
+        !std.f32.is_finite(ev) || !std.f32.is_finite(ez) {
+        return -1i32
+    }
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    if depth_buf.len() < w64 * h64 {
+        return -1i32
+    }
+
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let max_x = (w - 1u32).to_f32()
+    let max_y = (h - 1u32).to_f32()
+    let steps_f = max_steps.to_f32()
+    let s: u32 = 1u32
+    while s <= max_steps {
+        let t = s.to_f32() / steps_f
+        let u = su + (eu - su) * t
+        let v = sv + (ev - sv) * t
+        let z = sz + (ez - sz) * t
+        if u < 0.0f32 || u >= 1.0f32 ||
+            v < 0.0f32 || v >= 1.0f32 {
+            break
+        }
+        let px_f = std.f32.clamp(
+            std.f32.floor(u * wf),
+            0.0f32,
+            max_x,
+        )
+        let py_f = std.f32.clamp(
+            std.f32.floor(v * hf),
+            0.0f32,
+            max_y,
+        )
+        let px = std.f32.to_u32_sat(px_f)
+        let py = std.f32.to_u32_sat(py_f)
+        let scene_z = depth_buf[py.to_u64() * w64 + px.to_u64()]
+        if std.f32.is_finite(scene_z) &&
+            z >= scene_z &&
+            (z - scene_z) <= thickness {
+            out_hit_uvc[0] = u
+            out_hit_uvc[1] = v
+            out_hit_uvc[2] = 1.0f32 - t * 0.5f32
+            return 1i32
+        }
+        s += 1u32
+    }
+
+    out_hit_uvc[0] = 0.0f32
+    out_hit_uvc[1] = 0.0f32
+    out_hit_uvc[2] = 0.0f32
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: screen-edge and roughness fade for SSR hits.
+//
+// For each i in 0..count, reads (u, v) from hit_uv[2*i .. 2*i+2] and r from
+// roughness[i]. Non-finite or NaN inputs write 0. Otherwise:
+//     dx = min(u, 1 - u), dy = min(v, 1 - v)
+//     fx = smoothstep(clamp(dx / edge_margin, 0, 1))
+//     fy = smoothstep(clamp(dy / edge_margin, 0, 1))
+//     rf = clamp(1 - r, 0, 1)
+//     out_fade[i] = fx * fy * rf
+// where smoothstep(x) = x * x * (3 - 2 * x).
+//
+// Returns count, or -1 when edge_margin is not finite / outside (0, 0.5],
+// count overflows the non-negative i32 range, or any slice is too short.
+// Output is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_ssr_edge_fade_batch(
+    hit_uv: [f32],
+    roughness: [f32],
+    mut out_fade: [f32],
+    count: u32,
+    edge_margin: f32,
+) -> i32 {
+    if !std.f32.is_finite(edge_margin) ||
+        !(edge_margin > 0.0f32) ||
+        edge_margin > 0.5f32 {
+        return -1i32
+    }
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if hit_uv.len() < n * 2u64 ||
+        roughness.len() < n ||
+        out_fade.len() < n {
+        return -1i32
+    }
+
+    let inv_margin = 1.0f32 / edge_margin
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 2u64
+        let u = hit_uv[base]
+        let v = hit_uv[base + 1u64]
+        let r = roughness[i]
+        if !std.f32.is_finite(u) ||
+            !std.f32.is_finite(v) ||
+            !std.f32.is_finite(r) {
+            out_fade[i] = 0.0f32
+        } else {
+            let dx = std.f32.min(u, 1.0f32 - u)
+            let dy = std.f32.min(v, 1.0f32 - v)
+            let fx0 = std.f32.clamp(dx * inv_margin, 0.0f32, 1.0f32)
+            let fy0 = std.f32.clamp(dy * inv_margin, 0.0f32, 1.0f32)
+            let fx = fx0 * fx0 * (3.0f32 - 2.0f32 * fx0)
+            let fy = fy0 * fy0 * (3.0f32 - 2.0f32 * fy0)
+            let rf = std.f32.clamp(1.0f32 - r, 0.0f32, 1.0f32)
+            out_fade[i] = fx * fy * rf
+        }
+        i += 1u64
+    }
+    count.to_i32()
+}

@@ -1,0 +1,772 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds, NaN-Safety & Zero-Alloc Budget Tests for
+// screen_space_refl_fast.blood
+//
+// Every test title contains "screen_space_refl" so
+//   blood test ps3_rsx_backend -k screen_space_refl
+// runs the complete suite.
+//
+// Every private helper and constant in this file is prefixed with `ssr_t_`.
+// ============================================================================
+
+priv const ssr_t_inv_sqrt2: f32 = 0.70710678f32
+
+@inline
+@overflow(wrap)
+priv fn ssr_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn ssr_t_len3(x: f32, y: f32, z: f32) -> f32 {
+    std.f32.sqrt(x * x + y * y + z * z)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ssr_t_zero_alloc_reflect(
+    inc_xyz: [f32],
+    norm_xyz: [f32],
+    mut out_refl_xyz: [f32],
+    count: u32,
+) -> i32 {
+    native_rsx_ssr_reflect_dirs_batch(
+        inc_xyz,
+        norm_xyz,
+        mut out_refl_xyz,
+        count,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ssr_t_zero_alloc_march(
+    depth_buf: [f32],
+    w: u32,
+    h: u32,
+    start_uvz: [f32],
+    end_uvz: [f32],
+    max_steps: u32,
+    thickness: f32,
+    mut out_hit_uvc: [f32],
+) -> i32 {
+    native_rsx_ssr_march_2d_depth(
+        depth_buf,
+        w,
+        h,
+        start_uvz,
+        end_uvz,
+        max_steps,
+        thickness,
+        mut out_hit_uvc,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ssr_t_zero_alloc_fade(
+    hit_uv: [f32],
+    roughness: [f32],
+    mut out_fade: [f32],
+    count: u32,
+    edge_margin: f32,
+) -> i32 {
+    native_rsx_ssr_edge_fade_batch(
+        hit_uv,
+        roughness,
+        mut out_fade,
+        count,
+        edge_margin,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: reflection direction batch
+// ----------------------------------------------------------------------------
+
+test "screen_space_refl reflect_dirs exact bounce and fallbacks" {
+    // Batch: 45-degree bounce, vertical bounce, zero normal, zero incident.
+    let inc: [f32; 12] = [
+        ssr_t_inv_sqrt2, -ssr_t_inv_sqrt2, 0.0f32,
+        0.0f32, -1.0f32, 0.0f32,
+        0.0f32, -1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+    ]
+    let norm: [f32; 12] = [
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    let out: [f32; 15] = [-9.0f32; 15]
+    assert native_rsx_ssr_reflect_dirs_batch(
+        inc,
+        norm,
+        mut out,
+        4u32,
+    ) == 4i32
+
+    // 45-degree mirror bounce: (1, -1, 0)/sqrt2 -> (1, 1, 0)/sqrt2.
+    assert ssr_t_approx(out[0], ssr_t_inv_sqrt2, 1.0e-5f32)
+    assert ssr_t_approx(out[1], ssr_t_inv_sqrt2, 1.0e-5f32)
+    assert ssr_t_approx(out[2], 0.0f32, 1.0e-5f32)
+    assert ssr_t_approx(
+        ssr_t_len3(out[0], out[1], out[2]),
+        1.0f32,
+        1.0e-5f32,
+    )
+
+    // Vertical bounce straight off the mirror.
+    assert ssr_t_approx(out[3], 0.0f32, 1.0e-5f32)
+    assert ssr_t_approx(out[4], 1.0f32, 1.0e-5f32)
+    assert ssr_t_approx(out[5], 0.0f32, 1.0e-5f32)
+
+    // Degenerate normal falls back to (0, 1, 0), bouncing (0, -1, 0)
+    // straight back to (0, 1, 0).
+    assert ssr_t_approx(out[6], 0.0f32, 1.0e-5f32)
+    assert ssr_t_approx(out[7], 1.0f32, 1.0e-5f32)
+    assert ssr_t_approx(out[8], 0.0f32, 1.0e-5f32)
+
+    // Degenerate incident falls back to (0, 0, -1), which is parallel to
+    // the mirror plane and reflects unchanged.
+    assert ssr_t_approx(out[9], 0.0f32, 1.0e-5f32)
+    assert ssr_t_approx(out[10], 0.0f32, 1.0e-5f32)
+    assert ssr_t_approx(out[11], -1.0f32, 1.0e-5f32)
+
+    // Tail beyond count * 3 stays untouched.
+    assert out[12] == -9.0f32
+    assert out[13] == -9.0f32
+    assert out[14] == -9.0f32
+
+    // NaN and sub-1e-6 normals also fall back to (0, 1, 0).
+    let inc_down: [f32; 3] = [0.0f32, -1.0f32, 0.0f32]
+    let norm_nan: [f32; 3] = [std.f32.NAN, std.f32.NAN, std.f32.NAN]
+    let out_nan: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_ssr_reflect_dirs_batch(
+        inc_down,
+        norm_nan,
+        mut out_nan,
+        1u32,
+    ) == 1i32
+    assert ssr_t_approx(out_nan[0], 0.0f32, 1.0e-5f32)
+    assert ssr_t_approx(out_nan[1], 1.0f32, 1.0e-5f32)
+    assert ssr_t_approx(out_nan[2], 0.0f32, 1.0e-5f32)
+
+    let norm_tiny: [f32; 3] = [1.0e-7f32, 0.0f32, 0.0f32]
+    let out_tiny: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_ssr_reflect_dirs_batch(
+        inc_down,
+        norm_tiny,
+        mut out_tiny,
+        1u32,
+    ) == 1i32
+    assert ssr_t_approx(out_tiny[0], 0.0f32, 1.0e-5f32)
+    assert ssr_t_approx(out_tiny[1], 1.0f32, 1.0e-5f32)
+    assert ssr_t_approx(out_tiny[2], 0.0f32, 1.0e-5f32)
+
+    // Non-unit normal and incident are normalized before reflecting.
+    let inc_big: [f32; 3] = [2.0f32, -2.0f32, 0.0f32]
+    let norm_big: [f32; 3] = [0.0f32, 3.0f32, 0.0f32]
+    let out_big: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_ssr_reflect_dirs_batch(
+        inc_big,
+        norm_big,
+        mut out_big,
+        1u32,
+    ) == 1i32
+    assert ssr_t_approx(out_big[0], ssr_t_inv_sqrt2, 1.0e-5f32)
+    assert ssr_t_approx(out_big[1], ssr_t_inv_sqrt2, 1.0e-5f32)
+    assert ssr_t_approx(out_big[2], 0.0f32, 1.0e-5f32)
+
+    // NaN incident falls back to (0, 0, -1).
+    let inc_nan: [f32; 3] = [std.f32.NAN, 0.0f32, 0.0f32]
+    let norm_up: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let out_inan: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_ssr_reflect_dirs_batch(
+        inc_nan,
+        norm_up,
+        mut out_inan,
+        1u32,
+    ) == 1i32
+    assert ssr_t_approx(out_inan[0], 0.0f32, 1.0e-5f32)
+    assert ssr_t_approx(out_inan[1], 0.0f32, 1.0e-5f32)
+    assert ssr_t_approx(out_inan[2], -1.0f32, 1.0e-5f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 2D depth-buffer march
+// ----------------------------------------------------------------------------
+
+test "screen_space_refl march_2d_depth hit and miss cases" {
+    let wall: [f32; 16] = [5.0f32; 16]
+    let start: [f32; 3] = [0.25f32, 0.25f32, 2.0f32]
+    let end: [f32; 3] = [0.75f32, 0.75f32, 8.0f32]
+
+    // Exact hit on a flat wall at t = 0.5 (z == scene_z == 5).
+    let hit: [f32; 5] = [-9.0f32; 5]
+    assert native_rsx_ssr_march_2d_depth(
+        wall,
+        4u32,
+        4u32,
+        start,
+        end,
+        4u32,
+        1.0f32,
+        mut hit,
+    ) == 1i32
+    assert ssr_t_approx(hit[0], 0.5f32, 1.0e-6f32)
+    assert ssr_t_approx(hit[1], 0.5f32, 1.0e-6f32)
+    assert ssr_t_approx(hit[2], 0.75f32, 1.0e-6f32)
+    assert hit[3] == -9.0f32 && hit[4] == -9.0f32
+
+    // Positive thickness accepts a ray slightly behind the wall.
+    let start_t: [f32; 3] = [0.25f32, 0.25f32, 5.25f32]
+    let end_t: [f32; 3] = [0.25f32, 0.25f32, 5.25f32]
+    let hit_t: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_ssr_march_2d_depth(
+        wall,
+        4u32,
+        4u32,
+        start_t,
+        end_t,
+        1u32,
+        0.5f32,
+        mut hit_t,
+    ) == 1i32
+    assert ssr_t_approx(hit_t[0], 0.25f32, 1.0e-6f32)
+    assert ssr_t_approx(hit_t[1], 0.25f32, 1.0e-6f32)
+    assert ssr_t_approx(hit_t[2], 0.5f32, 1.0e-6f32)
+
+    // Difference exactly equal to thickness still hits.
+    let start_eq: [f32; 3] = [0.25f32, 0.25f32, 5.5f32]
+    let end_eq: [f32; 3] = [0.25f32, 0.25f32, 5.5f32]
+    let hit_eq: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_ssr_march_2d_depth(
+        wall,
+        4u32,
+        4u32,
+        start_eq,
+        end_eq,
+        1u32,
+        0.5f32,
+        mut hit_eq,
+    ) == 1i32
+    assert ssr_t_approx(hit_eq[2], 0.5f32, 1.0e-6f32)
+
+    // Ray flies entirely in front of the wall (z < 5 at every step).
+    let start_front: [f32; 3] = [0.25f32, 0.25f32, 1.0f32]
+    let end_front: [f32; 3] = [0.75f32, 0.75f32, 4.0f32]
+    let miss_front: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_ssr_march_2d_depth(
+        wall,
+        4u32,
+        4u32,
+        start_front,
+        end_front,
+        8u32,
+        1.0f32,
+        mut miss_front,
+    ) == 0i32
+    assert miss_front[0] == 0.0f32
+    assert miss_front[1] == 0.0f32
+    assert miss_front[2] == 0.0f32
+
+    // Ray steps behind the wall beyond thickness at every sample.
+    let start_behind: [f32; 3] = [0.25f32, 0.25f32, 4.0f32]
+    let end_behind: [f32; 3] = [0.75f32, 0.75f32, 10.0f32]
+    let miss_behind: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_ssr_march_2d_depth(
+        wall,
+        4u32,
+        4u32,
+        start_behind,
+        end_behind,
+        3u32,
+        0.5f32,
+        mut miss_behind,
+    ) == 0i32
+    assert miss_behind[0] == 0.0f32
+    assert miss_behind[1] == 0.0f32
+    assert miss_behind[2] == 0.0f32
+
+    // Out-of-screen early exit: depth is 0 everywhere, so clamping and
+    // continuing would falsely hit; leaving u >= 1 must stop as a miss.
+    let zero_wall: [f32; 16] = [0.0f32; 16]
+    let start_oob: [f32; 3] = [0.9f32, 0.5f32, 0.0f32]
+    let end_oob: [f32; 3] = [1.9f32, 0.5f32, 0.0f32]
+    let miss_oob: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_ssr_march_2d_depth(
+        zero_wall,
+        4u32,
+        4u32,
+        start_oob,
+        end_oob,
+        2u32,
+        1.0f32,
+        mut miss_oob,
+    ) == 0i32
+    assert miss_oob[0] == 0.0f32
+    assert miss_oob[1] == 0.0f32
+    assert miss_oob[2] == 0.0f32
+
+    // Exact boundary u == 1.0 is outside the screen.
+    let start_edge: [f32; 3] = [0.5f32, 0.5f32, 0.0f32]
+    let end_edge: [f32; 3] = [1.0f32, 0.5f32, 0.0f32]
+    let miss_edge: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_ssr_march_2d_depth(
+        zero_wall,
+        4u32,
+        4u32,
+        start_edge,
+        end_edge,
+        1u32,
+        1.0f32,
+        mut miss_edge,
+    ) == 0i32
+    assert miss_edge[0] == 0.0f32
+
+    // Negative u and out-of-range v also exit early as misses.
+    let start_neg: [f32; 3] = [0.1f32, 0.5f32, 0.0f32]
+    let end_neg: [f32; 3] = [-0.9f32, 0.5f32, 0.0f32]
+    let miss_neg: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_ssr_march_2d_depth(
+        zero_wall,
+        4u32,
+        4u32,
+        start_neg,
+        end_neg,
+        2u32,
+        1.0f32,
+        mut miss_neg,
+    ) == 0i32
+    assert miss_neg[0] == 0.0f32
+
+    let start_v: [f32; 3] = [0.5f32, 0.9f32, 0.0f32]
+    let end_v: [f32; 3] = [0.5f32, 1.5f32, 0.0f32]
+    let miss_v: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_ssr_march_2d_depth(
+        zero_wall,
+        4u32,
+        4u32,
+        start_v,
+        end_v,
+        2u32,
+        1.0f32,
+        mut miss_v,
+    ) == 0i32
+    assert miss_v[1] == 0.0f32
+
+    let start_vneg: [f32; 3] = [0.5f32, 0.1f32, 0.0f32]
+    let end_vneg: [f32; 3] = [0.5f32, -0.5f32, 0.0f32]
+    let miss_vneg: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_ssr_march_2d_depth(
+        zero_wall,
+        4u32,
+        4u32,
+        start_vneg,
+        end_vneg,
+        2u32,
+        1.0f32,
+        mut miss_vneg,
+    ) == 0i32
+    assert miss_vneg[1] == 0.0f32
+
+    // Non-finite scene depth is skipped.
+    let nan_wall: [f32; 4] = [
+        std.f32.NAN, std.f32.NAN, std.f32.NAN, std.f32.NAN,
+    ]
+    let start_nan: [f32; 3] = [0.5f32, 0.5f32, 5.0f32]
+    let end_nan: [f32; 3] = [0.5f32, 0.5f32, 5.0f32]
+    let miss_nan: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_ssr_march_2d_depth(
+        nan_wall,
+        2u32,
+        2u32,
+        start_nan,
+        end_nan,
+        1u32,
+        1.0f32,
+        mut miss_nan,
+    ) == 0i32
+    assert miss_nan[0] == 0.0f32
+    assert miss_nan[1] == 0.0f32
+    assert miss_nan[2] == 0.0f32
+
+    // Upper max_steps bound of 256 is accepted and still finds the wall.
+    let hit256: [f32; 3] = [-9.0f32; 3]
+    let start256: [f32; 3] = [0.25f32, 0.25f32, 0.0f32]
+    let end256: [f32; 3] = [0.75f32, 0.75f32, 10.0f32]
+    assert native_rsx_ssr_march_2d_depth(
+        wall,
+        4u32,
+        4u32,
+        start256,
+        end256,
+        256u32,
+        0.5f32,
+        mut hit256,
+    ) == 1i32
+    assert ssr_t_approx(hit256[2], 0.75f32, 1.0e-3f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: edge fade
+// ----------------------------------------------------------------------------
+
+test "screen_space_refl edge_fade smoothstep and NaN safety" {
+    let uv: [f32; 8] = [
+        0.5f32, 0.5f32,
+        0.0f32, 0.5f32,
+        0.5f32, 1.0f32,
+        0.1f32, 0.5f32,
+    ]
+    let rough: [f32; 4] = [0.0f32; 4]
+    let out: [f32; 6] = [-9.0f32; 6]
+    assert native_rsx_ssr_edge_fade_batch(
+        uv,
+        rough,
+        mut out,
+        4u32,
+        0.2f32,
+    ) == 4i32
+
+    // Center pixel with rough = 0 is fully visible.
+    assert ssr_t_approx(out[0], 1.0f32, 1.0e-6f32)
+    // Border u = 0 and border v = 1 fade to zero.
+    assert ssr_t_approx(out[1], 0.0f32, 1.0e-6f32)
+    assert ssr_t_approx(out[2], 0.0f32, 1.0e-6f32)
+    // Half-margin smoothstep(0.5) == 0.5.
+    assert ssr_t_approx(out[3], 0.5f32, 1.0e-6f32)
+    // Tail beyond count stays untouched.
+    assert out[4] == -9.0f32
+    assert out[5] == -9.0f32
+
+    // Corner at half-margin on both axes gives 0.5 * 0.5 = 0.25.
+    let corner_uv: [f32; 2] = [0.1f32, 0.1f32]
+    let corner_rough: [f32; 1] = [0.0f32]
+    let corner_out: [f32; 1] = [-9.0f32; 1]
+    assert native_rsx_ssr_edge_fade_batch(
+        corner_uv,
+        corner_rough,
+        mut corner_out,
+        1u32,
+        0.2f32,
+    ) == 1i32
+    assert ssr_t_approx(corner_out[0], 0.25f32, 1.0e-6f32)
+
+    // Roughness 1 fades fully, roughness 0.25 leaves 0.75, NaN writes 0.
+    let r_uv: [f32; 8] = [
+        0.5f32, 0.5f32,
+        0.5f32, 0.5f32,
+        0.5f32, 0.5f32,
+        std.f32.NAN, 0.5f32,
+    ]
+    let r_vals: [f32; 4] = [
+        1.0f32,
+        0.25f32,
+        std.f32.NAN,
+        0.0f32,
+    ]
+    let r_out: [f32; 4] = [-9.0f32; 4]
+    assert native_rsx_ssr_edge_fade_batch(
+        r_uv,
+        r_vals,
+        mut r_out,
+        4u32,
+        0.25f32,
+    ) == 4i32
+    assert ssr_t_approx(r_out[0], 0.0f32, 1.0e-6f32)
+    assert ssr_t_approx(r_out[1], 0.75f32, 1.0e-6f32)
+    assert ssr_t_approx(r_out[2], 0.0f32, 1.0e-6f32)
+    assert ssr_t_approx(r_out[3], 0.0f32, 1.0e-6f32)
+
+    // NaN v also writes 0.
+    let v_nan_uv: [f32; 2] = [0.5f32, std.f32.NAN]
+    let v_nan_r: [f32; 1] = [0.0f32]
+    let v_nan_out: [f32; 1] = [-9.0f32; 1]
+    assert native_rsx_ssr_edge_fade_batch(
+        v_nan_uv,
+        v_nan_r,
+        mut v_nan_out,
+        1u32,
+        0.25f32,
+    ) == 1i32
+    assert ssr_t_approx(v_nan_out[0], 0.0f32, 1.0e-6f32)
+
+    // Maximum edge_margin of 0.5 is valid.
+    let max_uv: [f32; 2] = [0.5f32, 0.5f32]
+    let max_r: [f32; 1] = [0.0f32]
+    let max_out: [f32; 1] = [-9.0f32; 1]
+    assert native_rsx_ssr_edge_fade_batch(
+        max_uv,
+        max_r,
+        mut max_out,
+        1u32,
+        0.5f32,
+    ) == 1i32
+    assert ssr_t_approx(max_out[0], 1.0f32, 1.0e-6f32)
+
+    // count == 0 is a successful no-op with untouched output.
+    let zero_out: [f32; 1] = [-9.0f32; 1]
+    assert native_rsx_ssr_edge_fade_batch(
+        max_uv,
+        max_r,
+        mut zero_out,
+        0u32,
+        0.25f32,
+    ) == 0i32
+    assert zero_out[0] == -9.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Invalid parameters and OOB rejection leave outputs untouched
+// ----------------------------------------------------------------------------
+
+test "screen_space_refl invalid inputs and OOB rejection" {
+    // Reflection batch: short slices and count overflow.
+    let inc_ok: [f32; 6] = [
+        0.0f32, 0.0f32, -1.0f32,
+        0.0f32, 0.0f32, -1.0f32,
+    ]
+    let norm_ok: [f32; 6] = [
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    let inc_short: [f32; 5] = [0.0f32; 5]
+    let norm_short: [f32; 5] = [0.0f32; 5]
+    let r_out: [f32; 6] = [-7.0f32; 6]
+    let r_short: [f32; 5] = [-7.0f32; 5]
+    assert native_rsx_ssr_reflect_dirs_batch(
+        inc_short,
+        norm_ok,
+        mut r_out,
+        2u32,
+    ) == -1i32
+    assert native_rsx_ssr_reflect_dirs_batch(
+        inc_ok,
+        norm_short,
+        mut r_out,
+        2u32,
+    ) == -1i32
+    assert native_rsx_ssr_reflect_dirs_batch(
+        inc_ok,
+        norm_ok,
+        mut r_short,
+        2u32,
+    ) == -1i32
+    assert native_rsx_ssr_reflect_dirs_batch(
+        inc_ok,
+        norm_ok,
+        mut r_out,
+        0x80000000u32,
+    ) == -1i32
+    // count == 0 succeeds without touching output.
+    assert native_rsx_ssr_reflect_dirs_batch(
+        inc_ok,
+        norm_ok,
+        mut r_out,
+        0u32,
+    ) == 0i32
+    let ri: u64 = 0u64
+    while ri < 6u64 {
+        assert r_out[ri] == -7.0f32
+        ri += 1u64
+    }
+    ri = 0u64
+    while ri < 5u64 {
+        assert r_short[ri] == -7.0f32
+        ri += 1u64
+    }
+
+    // Depth march: bad dimensions, slices, steps, thickness and coords.
+    let wall: [f32; 16] = [1.0f32; 16]
+    let wall_short: [f32; 15] = [1.0f32; 15]
+    let start: [f32; 3] = [0.5f32, 0.5f32, 1.0f32]
+    let end: [f32; 3] = [0.5f32, 0.5f32, 1.0f32]
+    let start_short: [f32; 2] = [0.5f32, 0.5f32]
+    let end_short: [f32; 2] = [0.5f32, 0.5f32]
+    let m_out: [f32; 4] = [-7.0f32; 4]
+    let m_short: [f32; 2] = [-7.0f32; 2]
+
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 0u32, 4u32, start, end, 4u32, 1.0f32, mut m_out,
+    ) == -1i32
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 4u32, 0u32, start, end, 4u32, 1.0f32, mut m_out,
+    ) == -1i32
+    assert native_rsx_ssr_march_2d_depth(
+        wall_short, 4u32, 4u32, start, end, 4u32, 1.0f32, mut m_out,
+    ) == -1i32
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 4u32, 4u32, start_short, end, 4u32, 1.0f32, mut m_out,
+    ) == -1i32
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 4u32, 4u32, start, end_short, 4u32, 1.0f32, mut m_out,
+    ) == -1i32
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 4u32, 4u32, start, end, 4u32, 1.0f32, mut m_short,
+    ) == -1i32
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 4u32, 4u32, start, end, 0u32, 1.0f32, mut m_out,
+    ) == -1i32
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 4u32, 4u32, start, end, 257u32, 1.0f32, mut m_out,
+    ) == -1i32
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 4u32, 4u32, start, end, 4u32, 0.0f32, mut m_out,
+    ) == -1i32
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 4u32, 4u32, start, end, 4u32, -0.5f32, mut m_out,
+    ) == -1i32
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 4u32, 4u32, start, end, 4u32, std.f32.NAN, mut m_out,
+    ) == -1i32
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 4u32, 4u32, start, end, 4u32, std.f32.INFINITY, mut m_out,
+    ) == -1i32
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 4u32, 4u32, start, end, 4u32, std.f32.NEG_INFINITY,
+        mut m_out,
+    ) == -1i32
+
+    let start_nan_u: [f32; 3] = [std.f32.NAN, 0.5f32, 1.0f32]
+    let start_nan_v: [f32; 3] = [0.5f32, std.f32.NAN, 1.0f32]
+    let start_nan_z: [f32; 3] = [0.5f32, 0.5f32, std.f32.NAN]
+    let end_nan_u: [f32; 3] = [std.f32.NAN, 0.5f32, 1.0f32]
+    let end_nan_v: [f32; 3] = [0.5f32, std.f32.NAN, 1.0f32]
+    let end_nan_z: [f32; 3] = [0.5f32, 0.5f32, std.f32.NAN]
+    let start_inf: [f32; 3] = [0.5f32, 0.5f32, std.f32.INFINITY]
+    let end_inf: [f32; 3] = [0.5f32, 0.5f32, std.f32.NEG_INFINITY]
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 4u32, 4u32, start_nan_u, end, 4u32, 1.0f32, mut m_out,
+    ) == -1i32
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 4u32, 4u32, start_nan_v, end, 4u32, 1.0f32, mut m_out,
+    ) == -1i32
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 4u32, 4u32, start_nan_z, end, 4u32, 1.0f32, mut m_out,
+    ) == -1i32
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 4u32, 4u32, start, end_nan_u, 4u32, 1.0f32, mut m_out,
+    ) == -1i32
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 4u32, 4u32, start, end_nan_v, 4u32, 1.0f32, mut m_out,
+    ) == -1i32
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 4u32, 4u32, start, end_nan_z, 4u32, 1.0f32, mut m_out,
+    ) == -1i32
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 4u32, 4u32, start_inf, end, 4u32, 1.0f32, mut m_out,
+    ) == -1i32
+    assert native_rsx_ssr_march_2d_depth(
+        wall, 4u32, 4u32, start, end_inf, 4u32, 1.0f32, mut m_out,
+    ) == -1i32
+
+    let mi: u64 = 0u64
+    while mi < 4u64 {
+        assert m_out[mi] == -7.0f32
+        mi += 1u64
+    }
+    mi = 0u64
+    while mi < 2u64 {
+        assert m_short[mi] == -7.0f32
+        mi += 1u64
+    }
+
+    // Edge fade: bad margin, short slices and count overflow.
+    let f_uv: [f32; 4] = [0.5f32, 0.5f32, 0.5f32, 0.5f32]
+    let f_uv_short: [f32; 3] = [0.5f32, 0.5f32, 0.5f32]
+    let f_r: [f32; 2] = [0.0f32, 0.0f32]
+    let f_r_short: [f32; 1] = [0.0f32]
+    let f_out: [f32; 2] = [-7.0f32; 2]
+    let f_out_short: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_ssr_edge_fade_batch(
+        f_uv, f_r, mut f_out, 2u32, 0.0f32,
+    ) == -1i32
+    assert native_rsx_ssr_edge_fade_batch(
+        f_uv, f_r, mut f_out, 2u32, -0.1f32,
+    ) == -1i32
+    assert native_rsx_ssr_edge_fade_batch(
+        f_uv, f_r, mut f_out, 2u32, 0.51f32,
+    ) == -1i32
+    assert native_rsx_ssr_edge_fade_batch(
+        f_uv, f_r, mut f_out, 2u32, std.f32.NAN,
+    ) == -1i32
+    assert native_rsx_ssr_edge_fade_batch(
+        f_uv, f_r, mut f_out, 2u32, std.f32.INFINITY,
+    ) == -1i32
+    assert native_rsx_ssr_edge_fade_batch(
+        f_uv, f_r, mut f_out, 2u32, std.f32.NEG_INFINITY,
+    ) == -1i32
+    assert native_rsx_ssr_edge_fade_batch(
+        f_uv_short, f_r, mut f_out, 2u32, 0.25f32,
+    ) == -1i32
+    assert native_rsx_ssr_edge_fade_batch(
+        f_uv, f_r_short, mut f_out, 2u32, 0.25f32,
+    ) == -1i32
+    assert native_rsx_ssr_edge_fade_batch(
+        f_uv, f_r, mut f_out_short, 2u32, 0.25f32,
+    ) == -1i32
+    assert native_rsx_ssr_edge_fade_batch(
+        f_uv, f_r, mut f_out, 0x80000000u32, 0.25f32,
+    ) == -1i32
+    // count == 0 with a valid margin succeeds and leaves output untouched.
+    assert native_rsx_ssr_edge_fade_batch(
+        f_uv, f_r, mut f_out, 0u32, 0.25f32,
+    ) == 0i32
+    assert f_out[0] == -7.0f32
+    assert f_out[1] == -7.0f32
+    assert f_out_short[0] == -7.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "screen_space_refl_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // Reflection batch.
+    let inc: [f32; 3] = [0.0f32, -1.0f32, 0.0f32]
+    let norm: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let refl: [f32; 3] = [-1.0f32; 3]
+    assert ssr_t_zero_alloc_reflect(
+        inc,
+        norm,
+        mut refl,
+        1u32,
+    ) == 1i32
+    assert ssr_t_approx(refl[0], 0.0f32, 1.0e-5f32)
+    assert ssr_t_approx(refl[1], 1.0f32, 1.0e-5f32)
+    assert ssr_t_approx(refl[2], 0.0f32, 1.0e-5f32)
+
+    // Depth march.
+    let depth: [f32; 4] = [5.0f32; 4]
+    let start: [f32; 3] = [0.25f32, 0.25f32, 5.0f32]
+    let end: [f32; 3] = [0.75f32, 0.75f32, 5.0f32]
+    let hit: [f32; 3] = [-1.0f32; 3]
+    assert ssr_t_zero_alloc_march(
+        depth,
+        2u32,
+        2u32,
+        start,
+        end,
+        2u32,
+        1.0f32,
+        mut hit,
+    ) == 1i32
+    assert ssr_t_approx(hit[0], 0.5f32, 1.0e-6f32)
+    assert ssr_t_approx(hit[1], 0.5f32, 1.0e-6f32)
+    assert ssr_t_approx(hit[2], 0.75f32, 1.0e-6f32)
+
+    // Edge fade.
+    let uv: [f32; 2] = [0.5f32, 0.5f32]
+    let rough: [f32; 1] = [0.0f32]
+    let fade: [f32; 1] = [-1.0f32; 1]
+    assert ssr_t_zero_alloc_fade(
+        uv,
+        rough,
+        mut fade,
+        1u32,
+        0.25f32,
+    ) == 1i32
+    assert ssr_t_approx(fade[0], 1.0f32, 1.0e-6f32)
+}

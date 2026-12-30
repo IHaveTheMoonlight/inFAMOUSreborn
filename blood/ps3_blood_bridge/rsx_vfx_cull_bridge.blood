@@ -1,0 +1,330 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn bridge for the portable, GPU-agnostic RSX
+// meshlet culler, draw-batch coalescer & u32 index-topology kernels in
+// ps3_rsx_backend.
+//
+// C/C++ callers fetch the hidden @c_fn pointers once at init via
+// blood_rsx_vfx_fast_kernel_addr(slot) and call them directly on the hot
+// path, bypassing the trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks) that @export entries keep.
+//
+// Slot table (blood_rsx_vfx_fast_kernel_count() == 12):
+//   0  blood_rsx6_cull_meshlets_batch_fast        ps3_rsx_backend.native_rsx_cull_meshlets_batch
+//   1  blood_rsx6_meshlets_to_indirect_cmds_fast  ps3_rsx_backend.native_rsx_meshlets_to_indirect_cmds
+//   2  blood_rsx6_compact_u32_by_mask_fast        ps3_rsx_backend.native_rsx_compact_u32_by_mask
+//   3  blood_rsx6_coalesce_draw_index_runs_fast   ps3_rsx_backend.native_rsx_coalesce_draw_index_runs
+//   4  blood_rsx6_pack_cull_raster_key_fast       ps3_rsx_backend.native_rsx_pack_cull_raster_key
+//   5  blood_rsx6_diff_state_keys_u64_fast        ps3_rsx_backend.native_rsx_diff_state_keys_u64
+//   6  blood_rsx6_quads_to_trilist_u32_fast       ps3_rsx_backend.native_rsx_quads_to_trilist_u32
+//   7  blood_rsx6_trifan_to_trilist_u32_fast      ps3_rsx_backend.native_rsx_trifan_to_trilist_u32
+//   8  blood_rsx6_tristrip_to_trilist_u32_fast    ps3_rsx_backend.native_rsx_tristrip_to_trilist_u32
+//   9  blood_rsx6_widen_u16_to_u32_batch_fast     ps3_rsx_backend.native_rsx_widen_u16_to_u32_batch
+//  10  blood_rsx6_frustum_cull_sphere_batch_fast  ps3_rsx_backend.native_rsx_frustum_cull_sphere_batch
+//  11  blood_rsx6_select_lod_batch_fast           ps3_rsx_backend.native_rsx_select_lod_batch
+// ============================================================================
+
+extern service RsxVfxCullFastKernels {
+    @c_symbol("blood_rsx6_cull_meshlets_batch_fast")
+    fn cull_meshlets_batch_fast() -> std.ffi.CFn<fn([f32], u32, [f32], [f32], u32, mut [u32], u32) -> i32>
+    @c_symbol("blood_rsx6_meshlets_to_indirect_cmds_fast")
+    fn meshlets_to_indirect_cmds_fast() -> std.ffi.CFn<fn([u32], u32, [u32], u32, i32, mut [u32]) -> i32>
+    @c_symbol("blood_rsx6_compact_u32_by_mask_fast")
+    fn compact_u32_by_mask_fast() -> std.ffi.CFn<fn([u32], [u8], u32, mut [u32], u32) -> i32>
+    @c_symbol("blood_rsx6_coalesce_draw_index_runs_fast")
+    fn coalesce_draw_index_runs_fast() -> std.ffi.CFn<fn([u8], u32, mut [u32], u32) -> i32>
+    @c_symbol("blood_rsx6_pack_cull_raster_key_fast")
+    fn pack_cull_raster_key_fast() -> std.ffi.CFn<fn(u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) -> u32>
+    @c_symbol("blood_rsx6_diff_state_keys_u64_fast")
+    fn diff_state_keys_u64_fast() -> std.ffi.CFn<fn([u64], u32, mut [u32], u32) -> i32>
+    @c_symbol("blood_rsx6_quads_to_trilist_u32_fast")
+    fn quads_to_trilist_u32_fast() -> std.ffi.CFn<fn([u32], u32, mut [u32]) -> i32>
+    @c_symbol("blood_rsx6_trifan_to_trilist_u32_fast")
+    fn trifan_to_trilist_u32_fast() -> std.ffi.CFn<fn([u32], u32, u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_rsx6_tristrip_to_trilist_u32_fast")
+    fn tristrip_to_trilist_u32_fast() -> std.ffi.CFn<fn([u32], u32, u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_rsx6_widen_u16_to_u32_batch_fast")
+    fn widen_u16_to_u32_batch_fast() -> std.ffi.CFn<fn([u16], u32, u32, u16, u32, mut [u32]) -> i32>
+    @c_symbol("blood_rsx6_frustum_cull_sphere_batch_fast")
+    fn frustum_cull_sphere_batch_fast() -> std.ffi.CFn<fn([f32], [f32], u32, mut [u8]) -> i32>
+    @c_symbol("blood_rsx6_select_lod_batch_fast")
+    fn select_lod_batch_fast() -> std.ffi.CFn<fn([f32], [f32], [f32], u32, mut [u8]) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: meshlet culling, indirect commands & stream compaction
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx6_cull_meshlets_batch_fast", signal_safe: true)
+pub fn rsx6_br_cull_meshlets_batch_fast(
+    bounds8: [f32],
+    meshlet_count: u32,
+    frustum_planes24: [f32],
+    eye3: [f32],
+    enable_cone_cull: u32,
+    mut out_vis_ids: [u32],
+    max_vis: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_cull_meshlets_batch(
+        bounds8,
+        meshlet_count,
+        frustum_planes24,
+        eye3,
+        enable_cone_cull,
+        mut out_vis_ids,
+        max_vis,
+    )
+}
+
+@c_fn("blood_rsx6_meshlets_to_indirect_cmds_fast", signal_safe: true)
+pub fn rsx6_br_meshlets_to_indirect_cmds_fast(
+    vis_ids: [u32],
+    vis_count: u32,
+    meshlets4: [u32],
+    total_meshlets: u32,
+    base_vertex: i32,
+    mut out_cmds5: [u32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_meshlets_to_indirect_cmds(
+        vis_ids,
+        vis_count,
+        meshlets4,
+        total_meshlets,
+        base_vertex,
+        mut out_cmds5,
+    )
+}
+
+@c_fn("blood_rsx6_compact_u32_by_mask_fast", signal_safe: true)
+pub fn rsx6_br_compact_u32_by_mask_fast(
+    src: [u32],
+    vis_mask: [u8],
+    count: u32,
+    mut dst: [u32],
+    dst_cap: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_compact_u32_by_mask(
+        src,
+        vis_mask,
+        count,
+        mut dst,
+        dst_cap,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: draw-batch coalescing & state-key kernels
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx6_coalesce_draw_index_runs_fast", signal_safe: true)
+pub fn rsx6_br_coalesce_draw_index_runs_fast(
+    words_be: [u8],
+    word_count: u32,
+    mut out_runs: [u32],
+    max_runs: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_coalesce_draw_index_runs(
+        words_be,
+        word_count,
+        mut out_runs,
+        max_runs,
+    )
+}
+
+@c_fn("blood_rsx6_pack_cull_raster_key_fast", signal_safe: true)
+pub fn rsx6_br_pack_cull_raster_key_fast(
+    cull_en: u32,
+    cull_face: u32,
+    front_face: u32,
+    poly_mode: u32,
+    depth_test: u32,
+    depth_write: u32,
+    depth_func: u32,
+    alpha_test: u32,
+    alpha_func: u32,
+    blend_en: u32,
+) -> u32 {
+    ps3_rsx_backend.native_rsx_pack_cull_raster_key(
+        cull_en,
+        cull_face,
+        front_face,
+        poly_mode,
+        depth_test,
+        depth_write,
+        depth_func,
+        alpha_test,
+        alpha_func,
+        blend_en,
+    )
+}
+
+@c_fn("blood_rsx6_diff_state_keys_u64_fast", signal_safe: true)
+pub fn rsx6_br_diff_state_keys_u64_fast(
+    keys: [u64],
+    count: u32,
+    mut out_boundaries: [u32],
+    max_out: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_diff_state_keys_u64(
+        keys,
+        count,
+        mut out_boundaries,
+        max_out,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: u32 primitive-topology conversion & u16->u32 widening
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx6_quads_to_trilist_u32_fast", signal_safe: true)
+pub fn rsx6_br_quads_to_trilist_u32_fast(
+    src_idx: [u32],
+    idx_count: u32,
+    mut dst_idx: [u32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_quads_to_trilist_u32(
+        src_idx,
+        idx_count,
+        mut dst_idx,
+    )
+}
+
+@c_fn("blood_rsx6_trifan_to_trilist_u32_fast", signal_safe: true)
+pub fn rsx6_br_trifan_to_trilist_u32_fast(
+    src_idx: [u32],
+    idx_count: u32,
+    restart_en: u32,
+    restart_idx: u32,
+    mut dst_idx: [u32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_trifan_to_trilist_u32(
+        src_idx,
+        idx_count,
+        restart_en,
+        restart_idx,
+        mut dst_idx,
+    )
+}
+
+@c_fn("blood_rsx6_tristrip_to_trilist_u32_fast", signal_safe: true)
+pub fn rsx6_br_tristrip_to_trilist_u32_fast(
+    src_idx: [u32],
+    idx_count: u32,
+    restart_en: u32,
+    restart_idx: u32,
+    mut dst_idx: [u32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_tristrip_to_trilist_u32(
+        src_idx,
+        idx_count,
+        restart_en,
+        restart_idx,
+        mut dst_idx,
+    )
+}
+
+@c_fn("blood_rsx6_widen_u16_to_u32_batch_fast", signal_safe: true)
+pub fn rsx6_br_widen_u16_to_u32_batch_fast(
+    src_u16: [u16],
+    count: u32,
+    restart_en: u32,
+    restart_u16: u16,
+    restart_u32: u32,
+    mut dst_u32: [u32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_widen_u16_to_u32_batch(
+        src_u16,
+        count,
+        restart_en,
+        restart_u16,
+        restart_u32,
+        mut dst_u32,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: sphere frustum culling & LOD selection
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx6_frustum_cull_sphere_batch_fast", signal_safe: true)
+pub fn rsx6_br_frustum_cull_sphere_batch_fast(
+    planes_24: [f32],
+    spheres_xyzw: [f32],
+    count: u32,
+    mut out_vis_mask: [u8],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_frustum_cull_sphere_batch(
+        planes_24,
+        spheres_xyzw,
+        count,
+        mut out_vis_mask,
+    )
+}
+
+@c_fn("blood_rsx6_select_lod_batch_fast", signal_safe: true)
+pub fn rsx6_br_select_lod_batch_fast(
+    cam_xyz: [f32],
+    obj_xyz: [f32],
+    thresh_sq_4: [f32],
+    count: u32,
+    mut out_lod: [u8],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_select_lod_batch(
+        cam_xyz,
+        obj_xyz,
+        thresh_sq_4,
+        count,
+        mut out_lod,
+    )
+}
+
+@export("blood_rsx_vfx_fast_kernel_addr")
+pub fn blood_rsx_vfx_fast_kernel_addr(slot: u32) -> u64 needs { RsxVfxCullFastKernels } {
+    match slot {
+        0u32 => RsxVfxCullFastKernels.cull_meshlets_batch_fast().raw(),
+        1u32 => RsxVfxCullFastKernels.meshlets_to_indirect_cmds_fast().raw(),
+        2u32 => RsxVfxCullFastKernels.compact_u32_by_mask_fast().raw(),
+        3u32 => RsxVfxCullFastKernels.coalesce_draw_index_runs_fast().raw(),
+        4u32 => RsxVfxCullFastKernels.pack_cull_raster_key_fast().raw(),
+        5u32 => RsxVfxCullFastKernels.diff_state_keys_u64_fast().raw(),
+        6u32 => RsxVfxCullFastKernels.quads_to_trilist_u32_fast().raw(),
+        7u32 => RsxVfxCullFastKernels.trifan_to_trilist_u32_fast().raw(),
+        8u32 => RsxVfxCullFastKernels.tristrip_to_trilist_u32_fast().raw(),
+        9u32 => RsxVfxCullFastKernels.widen_u16_to_u32_batch_fast().raw(),
+        10u32 => RsxVfxCullFastKernels.frustum_cull_sphere_batch_fast().raw(),
+        11u32 => RsxVfxCullFastKernels.select_lod_batch_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_rsx_vfx_fast_kernel_count")
+pub fn blood_rsx_vfx_fast_kernel_count() -> u32 {
+    12u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "rsx_vfx_cull_bridge kernel count and addr table" {
+    assert blood_rsx_vfx_fast_kernel_count() == 12u32
+    provide { RsxVfxCullFastKernels } {
+        for s in 0u32..12u32 {
+            assert blood_rsx_vfx_fast_kernel_addr(s) != 0u64
+        }
+        assert blood_rsx_vfx_fast_kernel_addr(12u32) == 0u64
+        assert blood_rsx_vfx_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "rsx_vfx_cull_bridge smoke compact u32 by mask" {
+    let src: [u32; 5] = [10u32, 20u32, 30u32, 40u32, 50u32]
+    let mask: [u8; 5] = [1u8, 0u8, 1u8, 1u8, 0u8]
+    let dst: [u32; 5] = [0u32; 5]
+    assert rsx6_br_compact_u32_by_mask_fast(src, mask, 5u32, mut dst, 5u32) == 3i32
+    assert dst[0] == 10u32
+    assert dst[1] == 30u32
+    assert dst[2] == 40u32
+}

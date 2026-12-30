@@ -1,0 +1,370 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Portable f32x4 cellAudio Mixing Kernels
+//
+// All kernels use std.simd.f32x4 / std.bytes only, never hardware-specific
+// intrinsics, and perform zero heap allocations.
+// ============================================================================
+
+priv const SIMD_FAST_BLOCK_FRAMES: u64 = 256u64
+priv const SIMD_FAST_I32_MAX: u64 = 2147483647u64
+
+// Decode 4 big-endian guest float32 values into a portable f32x4 vector.
+@inline
+@overflow(wrap)
+priv fn simd_fast_load_be_f32x4(bytes: [u8], at: u64) -> simd<f32, 4> {
+    let bswap = std.simd.u8x16.from_array([
+        3u8, 2u8, 1u8, 0u8,
+        7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8,
+        15u8, 14u8, 13u8, 12u8,
+    ])
+    let raw = std.simd.u8x16.load(bytes, at)
+    let swapped = std.simd.u8x16.swizzle(raw, bswap)
+    let host_bytes = std.simd.u8x16.to_array(swapped)
+    std.simd.f32x4.load(host_bytes, 0u64)
+}
+
+// Flush NaN, +/-Inf and denormals to +0.0 while preserving finite normals and -0.0.
+@inline
+@overflow(wrap)
+priv fn simd_fast_sanitize_audio_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vmin = std.simd.f32x4.splat(std.f32.MIN_POSITIVE)
+    let finite = std.simd.f32x4.sub(v, v) == vzero
+    let clean = std.simd.f32x4.select(finite, v, vzero)
+    let denormal = (std.simd.f32x4.abs(clean) < vmin) & (clean != vzero)
+    std.simd.f32x4.select(denormal, vzero, clean)
+}
+
+@inline
+@overflow(wrap)
+priv fn simd_fast_sanitize_audio_sample(x: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        return 0.0f32
+    }
+    let ax = std.f32.abs(x)
+    if ax != 0.0f32 && ax < std.f32.MIN_POSITIVE {
+        return 0.0f32
+    }
+    x
+}
+
+// Clamp to [-1.0, 1.0] with NaN mapped to 0.0 and +/-Inf saturated to the limits.
+@inline
+@overflow(wrap)
+priv fn simd_fast_clamp_unit_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vlo = std.simd.f32x4.splat(-1.0f32)
+    let vhi = std.simd.f32x4.splat(1.0f32)
+    let safe = std.simd.f32x4.select(v != v, vzero, v)
+    std.simd.f32x4.min(std.simd.f32x4.max(safe, vlo), vhi)
+}
+
+@inline
+@overflow(wrap)
+priv fn simd_fast_clamp_unit_sample(x: f32) -> f32 {
+    if std.f32.is_nan(x) {
+        return 0.0f32
+    }
+    if x > 1.0f32 {
+        return 1.0f32
+    }
+    if x < -1.0f32 {
+        return -1.0f32
+    }
+    x
+}
+
+// ITU-R BS.775 7.1 (FL, FR, C, LFE, RL, RR, SL, SR) -> stereo downmix.
+@inline
+@overflow(wrap)
+priv fn simd_fast_downmix_frame_itu(
+    fl: f32,
+    fr: f32,
+    center: f32,
+    lfe: f32,
+    rl: f32,
+    rr: f32,
+    sl: f32,
+    sr: f32,
+) -> (f32, f32) {
+    let c_mix = std.f32.fma(center, ITU_COEFF_CENTER, lfe * ITU_COEFF_LFE)
+    let left = std.f32.fma(sl, ITU_COEFF_SIDE, std.f32.fma(rl, ITU_COEFF_REAR, fl + c_mix))
+    let right = std.f32.fma(sr, ITU_COEFF_SIDE, std.f32.fma(rr, ITU_COEFF_REAR, fr + c_mix))
+    (left, right)
+}
+
+@inline
+@overflow(wrap)
+priv fn simd_fast_downmix_4_frames(src_8ch: [f32], mut dst_2ch: [f32], frame_base: u64) {
+    let b = frame_base * 8u64
+    let fl = std.simd.f32x4.from_array([src_8ch[b], src_8ch[b + 8u64], src_8ch[b + 16u64], src_8ch[b + 24u64]])
+    let fr = std.simd.f32x4.from_array([src_8ch[b + 1u64], src_8ch[b + 9u64], src_8ch[b + 17u64], src_8ch[b + 25u64]])
+    let center = std.simd.f32x4.from_array([src_8ch[b + 2u64], src_8ch[b + 10u64], src_8ch[b + 18u64], src_8ch[b + 26u64]])
+    let lfe = std.simd.f32x4.from_array([src_8ch[b + 3u64], src_8ch[b + 11u64], src_8ch[b + 19u64], src_8ch[b + 27u64]])
+    let rl = std.simd.f32x4.from_array([src_8ch[b + 4u64], src_8ch[b + 12u64], src_8ch[b + 20u64], src_8ch[b + 28u64]])
+    let rr = std.simd.f32x4.from_array([src_8ch[b + 5u64], src_8ch[b + 13u64], src_8ch[b + 21u64], src_8ch[b + 29u64]])
+    let sl = std.simd.f32x4.from_array([src_8ch[b + 6u64], src_8ch[b + 14u64], src_8ch[b + 22u64], src_8ch[b + 30u64]])
+    let sr = std.simd.f32x4.from_array([src_8ch[b + 7u64], src_8ch[b + 15u64], src_8ch[b + 23u64], src_8ch[b + 31u64]])
+
+    let vcenter = std.simd.f32x4.splat(ITU_COEFF_CENTER)
+    let vlfe = std.simd.f32x4.splat(ITU_COEFF_LFE)
+    let vrear = std.simd.f32x4.splat(ITU_COEFF_REAR)
+    let vside = std.simd.f32x4.splat(ITU_COEFF_SIDE)
+
+    let c_mix = std.simd.f32x4.fma(center, vcenter, std.simd.f32x4.mul(lfe, vlfe))
+    let left = std.simd.f32x4.fma(sl, vside, std.simd.f32x4.fma(rl, vrear, std.simd.f32x4.add(fl, c_mix)))
+    let right = std.simd.f32x4.fma(sr, vside, std.simd.f32x4.fma(rr, vrear, std.simd.f32x4.add(fr, c_mix)))
+    let l = std.simd.f32x4.to_array(simd_fast_clamp_unit_f32x4(left))
+    let r = std.simd.f32x4.to_array(simd_fast_clamp_unit_f32x4(right))
+
+    let o = frame_base * 2u64
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([l[0], r[0], l[1], r[1]]),
+        mut dst_2ch,
+        o,
+    )
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([l[2], r[2], l[3], r[3]]),
+        mut dst_2ch,
+        o + 4u64,
+    )
+}
+
+@inline
+@overflow(wrap)
+priv fn simd_fast_pcm16_i32x4(v: simd<f32, 4>) -> simd<i32, 4> {
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vlo = std.simd.f32x4.splat(-1.0f32)
+    let vhi = std.simd.f32x4.splat(1.0f32)
+    let vscale = std.simd.f32x4.splat(32767.0f32)
+    let vhalf = std.simd.f32x4.splat(0.5f32)
+    let vnhalf = std.simd.f32x4.splat(-0.5f32)
+
+    let safe = std.simd.f32x4.select(v != v, vzero, v)
+    let clamped = std.simd.f32x4.min(std.simd.f32x4.max(safe, vlo), vhi)
+    let scaled = std.simd.f32x4.mul(clamped, vscale)
+    let bias = std.simd.f32x4.select(scaled >= vzero, vhalf, vnhalf)
+    std.simd.f32x4.to_i32(std.simd.f32x4.add(scaled, bias))
+}
+
+@inline
+@overflow(wrap)
+priv fn simd_fast_pcm16_sample(x: f32) -> i16 {
+    let safe = if std.f32.is_nan(x) { 0.0f32 } else { x }
+    let clamped = std.f32.clamp(safe, -1.0f32, 1.0f32)
+    let scaled = clamped * 32767.0f32
+    let bias = if scaled >= 0.0f32 { 0.5f32 } else { -0.5f32 }
+    std.f32.trunc(scaled + bias).to_i16()
+}
+
+@inline
+@overflow(wrap)
+priv fn simd_fast_pack_pcm16x8(lo: simd<i32, 4>, hi: simd<i32, 4>) -> simd<i16, 8> {
+    let a = std.simd.i32x4.to_array(lo)
+    let b = std.simd.i32x4.to_array(hi)
+    std.simd.i16x8.from_array([
+        a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(),
+        b[0].to_i16(), b[1].to_i16(), b[2].to_i16(), b[3].to_i16(),
+    ])
+}
+
+@overflow(wrap)
+priv fn simd_fast_mix_be_add_impl(src_be: [u8], mut dst_f32: [f32], n: u64, gain: f32) {
+    if n == 0u64 {
+        return
+    }
+    let vg = std.simd.f32x4.splat(gain)
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let vs = simd_fast_sanitize_audio_f32x4(simd_fast_load_be_f32x4(src_be, i * 4u64))
+        let va = std.simd.f32x4.load_slice(dst_f32, i)
+        let mixed = std.simd.f32x4.fma(vs, vg, va)
+        std.simd.f32x4.store_slice(simd_fast_sanitize_audio_f32x4(mixed), mut dst_f32, i)
+        i = i + 4u64
+    }
+    while i < n {
+        let bits = std.bytes.load_u32_be(src_be, i * 4u64)
+        let s = simd_fast_sanitize_audio_sample(std.f32.from_bits(bits))
+        let mixed = std.f32.fma(s, gain, dst_f32[i])
+        dst_f32[i] = simd_fast_sanitize_audio_sample(mixed)
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
+// Public Kernels
+// ============================================================================
+
+/// Accumulate `dst_f32[i] += be_f32(src_be[i]) * gain` with portable f32x4.
+/// Returns sample_count on success, or -1i32 for invalid arguments / OOB slices.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_mix_be_f32_add(
+    src_be: [u8],
+    mut dst_f32: [f32],
+    sample_count: u32,
+    gain: f32,
+) -> i32 {
+    let n = sample_count.to_u64()
+    if n > SIMD_FAST_I32_MAX {
+        return -1i32
+    }
+    let bytes_needed = n * 4u64
+    if src_be.len() < bytes_needed || dst_f32.len() < n {
+        return -1i32
+    }
+    let clean_gain = simd_fast_sanitize_audio_sample(gain)
+    simd_fast_mix_be_add_impl(src_be, mut dst_f32, n, clean_gain)
+    sample_count.to_i32()
+}
+
+/// Downmix interleaved 7.1 frames (FL, FR, C, LFE, RL, RR, SL, SR) to stereo
+/// using ITU-R BS.775 coefficients, clamped to [-1.0, 1.0].
+/// Returns frames on success, or -1i32 for invalid arguments / OOB slices.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_downmix_8ch_to_2ch(
+    src_8ch: [f32],
+    mut dst_2ch: [f32],
+    frames: u32,
+) -> i32 {
+    let n = frames.to_u64()
+    if n > SIMD_FAST_I32_MAX {
+        return -1i32
+    }
+    let in_needed = n * 8u64
+    let out_needed = n * 2u64
+    if src_8ch.len() < in_needed || dst_2ch.len() < out_needed {
+        return -1i32
+    }
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let f: u64 = 0u64
+    while f < end4 {
+        simd_fast_downmix_4_frames(src_8ch, mut dst_2ch, f)
+        f = f + 4u64
+    }
+    while f < n {
+        let b = f * 8u64
+        let (left, right) = simd_fast_downmix_frame_itu(
+            src_8ch[b], src_8ch[b + 1u64], src_8ch[b + 2u64], src_8ch[b + 3u64],
+            src_8ch[b + 4u64], src_8ch[b + 5u64], src_8ch[b + 6u64], src_8ch[b + 7u64],
+        )
+        let o = f * 2u64
+        dst_2ch[o] = simd_fast_clamp_unit_sample(left)
+        dst_2ch[o + 1u64] = simd_fast_clamp_unit_sample(right)
+        f = f + 1u64
+    }
+    frames.to_i32()
+}
+
+/// Clamp float samples to [-1.0, 1.0], scale by 32767.0 and round to i16.
+/// NaN samples convert to 0; +/-Inf saturate to the clamp limits.
+/// Returns sample_count on success, or -1i32 for invalid arguments / OOB slices.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_f32_to_pcm16_clamped(
+    src_f32: [f32],
+    mut dst_i16: [i16],
+    sample_count: u32,
+) -> i32 {
+    let n = sample_count.to_u64()
+    if n > SIMD_FAST_I32_MAX {
+        return -1i32
+    }
+    if src_f32.len() < n || dst_i16.len() < n {
+        return -1i32
+    }
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
+    let i: u64 = 0u64
+    while i < end8 {
+        let lo = simd_fast_pcm16_i32x4(std.simd.f32x4.load_slice(src_f32, i))
+        let hi = simd_fast_pcm16_i32x4(std.simd.f32x4.load_slice(src_f32, i + 4u64))
+        let packed = simd_fast_pack_pcm16x8(lo, hi)
+        std.simd.i16x8.store_slice(packed, mut dst_i16, i)
+        i = i + 8u64
+    }
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    while i < end4 {
+        let v = std.simd.i32x4.to_array(
+            simd_fast_pcm16_i32x4(std.simd.f32x4.load_slice(src_f32, i)),
+        )
+        dst_i16[i] = v[0].to_i16()
+        dst_i16[i + 1u64] = v[1].to_i16()
+        dst_i16[i + 2u64] = v[2].to_i16()
+        dst_i16[i + 3u64] = v[3].to_i16()
+        i = i + 4u64
+    }
+    while i < n {
+        dst_i16[i] = simd_fast_pcm16_sample(src_f32[i])
+        i = i + 1u64
+    }
+    sample_count.to_i32()
+}
+
+/// Specialized 256-frame PS3 cellAudio block mixer.
+/// `channels` must be 2 (interleaved stereo) or 8 (7.1, downmixed to stereo);
+/// `accum` receives 256 interleaved stereo frames accumulated with `gain`.
+/// Returns 256 on success, or -1i32 for invalid channels / OOB slices.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_mix_block_256(
+    src_be: [u8],
+    mut accum: [f32],
+    channels: u32,
+    gain: f32,
+) -> i32 {
+    if channels != 2u32 && channels != 8u32 {
+        return -1i32
+    }
+    let ch = channels.to_u64()
+    let in_needed = SIMD_FAST_BLOCK_FRAMES * ch * 4u64
+    let out_needed = SIMD_FAST_BLOCK_FRAMES * 2u64
+    if src_be.len() < in_needed || accum.len() < out_needed {
+        return -1i32
+    }
+    let clean_gain = simd_fast_sanitize_audio_sample(gain)
+    if channels == 2u32 {
+        simd_fast_mix_be_add_impl(src_be, mut accum, out_needed, clean_gain)
+        return SIMD_FAST_BLOCK_FRAMES.to_i32()
+    }
+
+    let vg = std.simd.f32x4.splat(clean_gain)
+    let f: u64 = 0u64
+    while f < SIMD_FAST_BLOCK_FRAMES {
+        let base0 = f * 32u64
+        let a0 = std.simd.f32x4.to_array(
+            simd_fast_sanitize_audio_f32x4(simd_fast_load_be_f32x4(src_be, base0)),
+        )
+        let b0 = std.simd.f32x4.to_array(
+            simd_fast_sanitize_audio_f32x4(simd_fast_load_be_f32x4(src_be, base0 + 16u64)),
+        )
+        let (l0, r0) = simd_fast_downmix_frame_itu(
+            a0[0], a0[1], a0[2], a0[3],
+            b0[0], b0[1], b0[2], b0[3],
+        )
+
+        let base1 = base0 + 32u64
+        let a1 = std.simd.f32x4.to_array(
+            simd_fast_sanitize_audio_f32x4(simd_fast_load_be_f32x4(src_be, base1)),
+        )
+        let b1 = std.simd.f32x4.to_array(
+            simd_fast_sanitize_audio_f32x4(simd_fast_load_be_f32x4(src_be, base1 + 16u64)),
+        )
+        let (l1, r1) = simd_fast_downmix_frame_itu(
+            a1[0], a1[1], a1[2], a1[3],
+            b1[0], b1[1], b1[2], b1[3],
+        )
+
+        let vs = std.simd.f32x4.from_array([l0, r0, l1, r1])
+        let out_i = f * 2u64
+        let va = std.simd.f32x4.load_slice(accum, out_i)
+        let mixed = std.simd.f32x4.fma(vs, vg, va)
+        std.simd.f32x4.store_slice(simd_fast_sanitize_audio_f32x4(mixed), mut accum, out_i)
+        f = f + 2u64
+    }
+    SIMD_FAST_BLOCK_FRAMES.to_i32()
+}

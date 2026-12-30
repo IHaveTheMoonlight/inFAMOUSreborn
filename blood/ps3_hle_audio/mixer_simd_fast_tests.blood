@@ -1,0 +1,467 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Tests for portable f32x4 cellAudio mixing kernels
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn msft_approx(a: f32, b: f32, eps: f32) -> bool {
+    let diff = a - b
+    let ad = if diff < 0.0f32 { 0.0f32 - diff } else { diff }
+    ad <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn msft_put_bits_be(mut buf: [u8], index: u64, bits: u32) {
+    std.bytes.store_u32_be_slice(mut buf, index * 4u64, bits)
+}
+
+@inline
+@overflow(wrap)
+priv fn msft_put_f32_be(mut buf: [u8], index: u64, value: f32) {
+    msft_put_bits_be(mut buf, index, std.f32.to_bits(value))
+}
+
+// Zero-allocation budget wrappers (the public kernels also carry @budget).
+@budget(max_heap_allocs: 0)
+priv fn msft_z_mix_be(
+    src_be: [u8],
+    mut dst_f32: [f32],
+    sample_count: u32,
+    gain: f32,
+) -> i32 {
+    native_audio_mix_be_f32_add(src_be, mut dst_f32, sample_count, gain)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn msft_z_downmix(src_8ch: [f32], mut dst_2ch: [f32], frames: u32) -> i32 {
+    native_audio_downmix_8ch_to_2ch(src_8ch, mut dst_2ch, frames)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn msft_z_pcm(src_f32: [f32], mut dst_i16: [i16], sample_count: u32) -> i32 {
+    native_audio_f32_to_pcm16_clamped(src_f32, mut dst_i16, sample_count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn msft_z_block(
+    src_be: [u8],
+    mut accum: [f32],
+    channels: u32,
+    gain: f32,
+) -> i32 {
+    native_audio_mix_block_256(src_be, mut accum, channels, gain)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn msft_z_all(
+    src_be: [u8],
+    mut mix_dst: [f32],
+    dm_src: [f32],
+    mut dm_dst: [f32],
+    pcm_src: [f32],
+    mut pcm_dst: [i16],
+    mut block_accum: [f32],
+) -> (i32, i32, i32, i32) {
+    let a = native_audio_mix_be_f32_add(src_be, mut mix_dst, 4u32, 0.5f32)
+    let b = native_audio_downmix_8ch_to_2ch(dm_src, mut dm_dst, 4u32)
+    let c = native_audio_f32_to_pcm16_clamped(pcm_src, mut pcm_dst, 4u32)
+    let d = native_audio_mix_block_256(src_be, mut block_accum, 2u32, 0.5f32)
+    (a, b, c, d)
+}
+
+test "mixer_simd mix_be_f32_add handles 0/1/3/4/15/16/256 samples" {
+    let sizes: [u32; 7] = [0u32, 1u32, 3u32, 4u32, 15u32, 16u32, 256u32]
+    for si in 0u64..7u64 {
+        let n = sizes[si]
+        let nu = n.to_u64()
+        let src: [u8; 1024] = [0u8; 1024]
+        let dst: [f32; 256] = [0.25f32; 256]
+        let i: u64 = 0u64
+        while i < nu {
+            let v = ((i % 5u64).to_f32() - 2.0f32) * 0.125f32
+            msft_put_f32_be(mut src, i, v)
+            i = i + 1u64
+        }
+        if nu < 256u64 {
+            dst[nu] = 0.75f32
+        }
+        let rc = msft_z_mix_be(src, mut dst, n, 0.5f32)
+        assert rc == n.to_i32()
+        i = 0u64
+        while i < nu {
+            let v = ((i % 5u64).to_f32() - 2.0f32) * 0.125f32
+            assert msft_approx(dst[i], 0.25f32 + v * 0.5f32, 0.000001f32)
+            i = i + 1u64
+        }
+        if nu < 256u64 {
+            assert dst[nu] == 0.75f32
+        }
+    }
+}
+
+test "mixer_simd mix_be_f32_add decodes big-endian bit patterns including tail" {
+    let src: [u8; 20] = [
+        0x3Fu8, 0x80u8, 0x00u8, 0x00u8, // 1.0
+        0x3Fu8, 0x00u8, 0x00u8, 0x00u8, // 0.5
+        0xC0u8, 0x00u8, 0x00u8, 0x00u8, // -2.0
+        0x80u8, 0x00u8, 0x00u8, 0x00u8, // -0.0
+        0x3Eu8, 0x80u8, 0x00u8, 0x00u8, // 0.25 (scalar tail)
+    ]
+    let dst: [f32; 5] = [0.0f32, 0.25f32, -0.25f32, 1.0f32, 0.5f32]
+    let rc = msft_z_mix_be(src, mut dst, 5u32, 1.0f32)
+    assert rc == 5i32
+    assert dst[0] == 1.0f32
+    assert dst[1] == 0.75f32
+    assert dst[2] == -2.25f32
+    assert dst[3] == 1.0f32
+    assert dst[4] == 0.75f32
+}
+
+test "mixer_simd mix_be_f32_add flushes NaN Inf denormals and non-finite gain" {
+    let src: [u8; 36] = [0u8; 36]
+    msft_put_bits_be(mut src, 0u64, 0x3F000000u32) // 0.5
+    msft_put_bits_be(mut src, 1u64, 0x7FC00000u32) // qNaN
+    msft_put_bits_be(mut src, 2u64, 0x7F800000u32) // +Inf
+    msft_put_bits_be(mut src, 3u64, 0xFF800000u32) // -Inf
+    msft_put_bits_be(mut src, 4u64, 0x00000001u32) // +denormal
+    msft_put_bits_be(mut src, 5u64, 0x80000001u32) // -denormal
+    msft_put_bits_be(mut src, 6u64, 0x80000000u32) // -0.0
+    msft_put_bits_be(mut src, 7u64, 0x3F000000u32) // 0.5
+    msft_put_bits_be(mut src, 8u64, 0x3F000000u32) // 0.5 scalar tail
+    let dst: [f32; 9] = [
+        0.25f32, 0.5f32, -0.5f32, 0.25f32, 0.25f32,
+        0.25f32, 0.25f32, 0.25f32, 0.25f32,
+    ]
+    let rc = msft_z_mix_be(src, mut dst, 9u32, 2.0f32)
+    assert rc == 9i32
+    assert msft_approx(dst[0], 1.25f32, 0.000001f32)
+    assert dst[1] == 0.5f32
+    assert dst[2] == -0.5f32
+    assert dst[3] == 0.25f32
+    assert dst[4] == 0.25f32
+    assert dst[5] == 0.25f32
+    assert dst[6] == 0.25f32
+    assert msft_approx(dst[7], 1.25f32, 0.000001f32)
+    assert msft_approx(dst[8], 1.25f32, 0.000001f32)
+
+    // NaN destination with finite source is also sanitized.
+    let src2: [u8; 4] = [0x3Fu8, 0x00u8, 0x00u8, 0x00u8]
+    let dst2: [f32; 1] = [std.f32.from_bits(0x7FC00000u32)]
+    let rc2 = msft_z_mix_be(src2, mut dst2, 1u32, 1.0f32)
+    assert rc2 == 1i32
+    assert dst2[0] == 0.0f32
+
+    // Non-finite gain behaves as zero gain.
+    let src3: [u8; 8] = [
+        0x3Fu8, 0x00u8, 0x00u8, 0x00u8,
+        0x3Fu8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let dst3: [f32; 2] = [0.25f32, -0.25f32]
+    let rc3 = msft_z_mix_be(src3, mut dst3, 2u32, std.f32.NAN)
+    assert rc3 == 2i32
+    assert dst3[0] == 0.25f32 && dst3[1] == -0.25f32
+}
+
+test "mixer_simd downmix_8ch_to_2ch handles 0/1/3/4/15/16/256 frames" {
+    let sizes: [u32; 7] = [0u32, 1u32, 3u32, 4u32, 15u32, 16u32, 256u32]
+    let src: [f32; 2048] = [0.0f32; 2048]
+    let dst: [f32; 512] = [0.0f32; 512]
+    for si in 0u64..7u64 {
+        let n = sizes[si]
+        let nu = n.to_u64()
+        let f: u64 = 0u64
+        while f < nu {
+            let c: u64 = 0u64
+            while c < 8u64 {
+                src[f * 8u64 + c] = (((f * 3u64 + c) % 7u64).to_f32() - 3.0f32) * 0.02f32
+                c = c + 1u64
+            }
+            f = f + 1u64
+        }
+        let j: u64 = 0u64
+        while j < nu * 2u64 {
+            dst[j] = 0.0f32
+            j = j + 1u64
+        }
+        if nu < 256u64 {
+            dst[nu * 2u64] = 0.75f32
+        }
+        let rc = msft_z_downmix(src, mut dst, n)
+        assert rc == n.to_i32()
+        f = 0u64
+        while f < nu {
+            let b = f * 8u64
+            let c_mix = src[b + 2u64] * ITU_COEFF_CENTER + src[b + 3u64] * ITU_COEFF_LFE
+            let el = src[b] + c_mix + src[b + 4u64] * ITU_COEFF_REAR + src[b + 6u64] * ITU_COEFF_SIDE
+            let er = src[b + 1u64] + c_mix + src[b + 5u64] * ITU_COEFF_REAR + src[b + 7u64] * ITU_COEFF_SIDE
+            assert msft_approx(dst[f * 2u64], el, 0.00001f32)
+            assert msft_approx(dst[f * 2u64 + 1u64], er, 0.00001f32)
+            f = f + 1u64
+        }
+        if nu < 256u64 {
+            assert dst[nu * 2u64] == 0.75f32
+        }
+    }
+}
+
+test "mixer_simd downmix_8ch_to_2ch clamps and sanitizes NaN and Inf" {
+    let src: [f32; 48] = [0.0f32; 48]
+    let dst: [f32; 12] = [0.0f32; 12]
+
+    for c in 0u64..8u64 {
+        src[c] = 1.0f32
+        src[8u64 + c] = -1.0f32
+    }
+    src[16u64] = std.f32.from_bits(0x7FC00000u32) // frame 2 FL = NaN
+    src[24u64] = std.f32.from_bits(0x7F800000u32) // frame 3 FL = +Inf
+    src[25u64] = std.f32.from_bits(0xFF800000u32) // frame 3 FR = -Inf
+    src[32u64 + 2u64] = std.f32.from_bits(0x7FC00000u32) // frame 4 C = NaN
+    src[40u64] = 0.5f32
+    src[41u64] = -0.25f32
+
+    let rc = msft_z_downmix(src, mut dst, 6u32)
+    assert rc == 6i32
+    assert dst[0] == 1.0f32 && dst[1] == 1.0f32
+    assert dst[2] == -1.0f32 && dst[3] == -1.0f32
+    assert dst[4] == 0.0f32 && dst[5] == 0.0f32
+    assert dst[6] == 1.0f32 && dst[7] == -1.0f32
+    assert dst[8] == 0.0f32 && dst[9] == 0.0f32
+    assert dst[10] == 0.5f32 && dst[11] == -0.25f32
+}
+
+test "mixer_simd f32_to_pcm16_clamped handles 0/1/3/4/15/16/256 samples" {
+    let sizes: [u32; 7] = [0u32, 1u32, 3u32, 4u32, 15u32, 16u32, 256u32]
+    let pattern: [f32; 7] = [-1.0f32, -0.5f32, -0.25f32, 0.0f32, 0.25f32, 0.5f32, 1.0f32]
+    let expected: [i16; 7] = [-32767i16, -16384i16, -8192i16, 0i16, 8192i16, 16384i16, 32767i16]
+    let src: [f32; 256] = [0.0f32; 256]
+    let dst: [i16; 256] = [0i16; 256]
+    for si in 0u64..7u64 {
+        let n = sizes[si]
+        let nu = n.to_u64()
+        let i: u64 = 0u64
+        while i < nu {
+            src[i] = pattern[i % 7u64]
+            i = i + 1u64
+        }
+        if nu < 256u64 {
+            dst[nu] = 12345i16
+        }
+        let rc = msft_z_pcm(src, mut dst, n)
+        assert rc == n.to_i32()
+        i = 0u64
+        while i < nu {
+            assert dst[i] == expected[i % 7u64]
+            i = i + 1u64
+        }
+        if nu < 256u64 {
+            assert dst[nu] == 12345i16
+        }
+    }
+}
+
+test "mixer_simd f32_to_pcm16_clamped handles NaN Inf and out-of-range samples" {
+    let src: [f32; 12] = [
+        std.f32.from_bits(0x7FC00000u32),
+        std.f32.from_bits(0x7F800000u32),
+        std.f32.from_bits(0xFF800000u32),
+        2.0f32,
+        -2.0f32,
+        1.5f32,
+        -1.5f32,
+        0.0f32,
+        -0.0f32,
+        std.f32.from_bits(0x00000001u32),
+        std.f32.from_bits(0x80000001u32),
+        0.99999f32,
+    ]
+    let dst: [i16; 12] = [999i16; 12]
+    let rc = msft_z_pcm(src, mut dst, 12u32)
+    assert rc == 12i32
+    assert dst[0] == 0i16
+    assert dst[1] == 32767i16
+    assert dst[2] == -32767i16
+    assert dst[3] == 32767i16
+    assert dst[4] == -32767i16
+    assert dst[5] == 32767i16
+    assert dst[6] == -32767i16
+    assert dst[7] == 0i16
+    assert dst[8] == 0i16
+    assert dst[9] == 0i16
+    assert dst[10] == 0i16
+    assert dst[11] == 32767i16
+    for i in 0u64..12u64 {
+        assert dst[i] >= -32767i16 && dst[i] <= 32767i16
+    }
+}
+
+test "mixer_simd mix_block_256 mixes 256 stereo frames with gain" {
+    let src: [u8; 2048] = [0u8; 2048]
+    let accum: [f32; 512] = [0.0f32; 512]
+    let i: u64 = 0u64
+    while i < 512u64 {
+        let v = ((i % 9u64).to_f32() - 4.0f32) * 0.02f32
+        msft_put_f32_be(mut src, i, v)
+        accum[i] = (i % 5u64).to_f32() * 0.1f32
+        i = i + 1u64
+    }
+    let rc = msft_z_block(src, mut accum, 2u32, 0.5f32)
+    assert rc == 256i32
+    i = 0u64
+    while i < 512u64 {
+        let v = ((i % 9u64).to_f32() - 4.0f32) * 0.02f32
+        let init = (i % 5u64).to_f32() * 0.1f32
+        assert msft_approx(accum[i], init + v * 0.5f32, 0.000001f32)
+        i = i + 1u64
+    }
+}
+
+test "mixer_simd mix_block_256 downmixes 256 7.1 frames with gain and safety" {
+    let src: [u8; 8192] = [0u8; 8192]
+    let accum: [f32; 512] = [0.05f32; 512]
+    let f: u64 = 0u64
+    while f < 256u64 {
+        let c: u64 = 0u64
+        while c < 8u64 {
+            let idx = f * 8u64 + c
+            let bits: u32 = if f == 0u64 {
+                if c == 0u64 { 0x7FC00000u32 } else { 0u32 }
+            } else if f == 1u64 {
+                if c == 1u64 { 0x7F800000u32 } else { 0u32 }
+            } else if f == 2u64 {
+                if c == 2u64 { 0x00000001u32 } else { 0u32 }
+            } else {
+                let v = ((f + c * 3u64) % 7u64).to_f32() * 0.01f32 - 0.03f32
+                std.f32.to_bits(v)
+            }
+            msft_put_bits_be(mut src, idx, bits)
+            c = c + 1u64
+        }
+        f = f + 1u64
+    }
+    let rc = msft_z_block(src, mut accum, 8u32, 0.75f32)
+    assert rc == 256i32
+    assert accum[0] == 0.05f32 && accum[1] == 0.05f32
+    assert accum[2] == 0.05f32 && accum[3] == 0.05f32
+    assert accum[4] == 0.05f32 && accum[5] == 0.05f32
+    f = 3u64
+    while f < 256u64 {
+        let ch: [f32; 8] = [0.0f32; 8]
+        let c: u64 = 0u64
+        while c < 8u64 {
+            ch[c] = ((f + c * 3u64) % 7u64).to_f32() * 0.01f32 - 0.03f32
+            c = c + 1u64
+        }
+        let c_mix = ch[2] * ITU_COEFF_CENTER + ch[3] * ITU_COEFF_LFE
+        let el = ch[0] + c_mix + ch[4] * ITU_COEFF_REAR + ch[6] * ITU_COEFF_SIDE
+        let er = ch[1] + c_mix + ch[5] * ITU_COEFF_REAR + ch[7] * ITU_COEFF_SIDE
+        assert msft_approx(accum[f * 2u64], 0.05f32 + el * 0.75f32, 0.00001f32)
+        assert msft_approx(accum[f * 2u64 + 1u64], 0.05f32 + er * 0.75f32, 0.00001f32)
+        f = f + 1u64
+    }
+}
+
+test "mixer_simd all kernels reject OOB and invalid arguments without writing" {
+    let empty_u8: [u8; 0] = []
+    let empty_f32: [f32; 0] = []
+    let empty_i16: [i16; 0] = []
+
+    // mix_be_f32_add
+    let src3: [u8; 3] = [0u8; 3]
+    let src4: [u8; 4] = [0x3Fu8, 0x80u8, 0x00u8, 0x00u8]
+    let dst1: [f32; 1] = [0.5f32]
+    let dst0: [f32; 0] = []
+    assert msft_z_mix_be(src3, mut dst1, 1u32, 1.0f32) == -1i32
+    assert dst1[0] == 0.5f32
+    assert msft_z_mix_be(src4, mut dst0, 1u32, 1.0f32) == -1i32
+    assert msft_z_mix_be(empty_u8, mut dst1, 1u32, 1.0f32) == -1i32
+    assert dst1[0] == 0.5f32
+    assert msft_z_mix_be(src4, mut dst1, 0x80000000u32, 1.0f32) == -1i32
+    assert dst1[0] == 0.5f32
+    assert msft_z_mix_be(empty_u8, mut dst0, 0u32, 1.0f32) == 0i32
+    assert msft_z_mix_be(src4, mut dst1, 1u32, 1.0f32) == 1i32
+    assert dst1[0] == 1.5f32
+
+    // downmix_8ch_to_2ch
+    let dm_src7: [f32; 7] = [0.0f32; 7]
+    let dm_src8: [f32; 8] = [0.0f32; 8]
+    let dm_dst1: [f32; 1] = [0.75f32]
+    let dm_dst2: [f32; 2] = [0.75f32, -0.75f32]
+    assert msft_z_downmix(dm_src7, mut dm_dst2, 1u32) == -1i32
+    assert dm_dst2[0] == 0.75f32 && dm_dst2[1] == -0.75f32
+    assert msft_z_downmix(dm_src8, mut dm_dst1, 1u32) == -1i32
+    assert dm_dst1[0] == 0.75f32
+    assert msft_z_downmix(dm_src8, mut dm_dst2, 0x80000000u32) == -1i32
+    assert msft_z_downmix(empty_f32, mut dm_dst2, 0u32) == 0i32
+    assert msft_z_downmix(dm_src8, mut dm_dst2, 1u32) == 1i32
+    assert dm_dst2[0] == 0.0f32 && dm_dst2[1] == 0.0f32
+
+    // f32_to_pcm16_clamped
+    let pcm_src1: [f32; 1] = [0.5f32]
+    let pcm_dst1: [i16; 1] = [123i16]
+    assert msft_z_pcm(empty_f32, mut pcm_dst1, 1u32) == -1i32
+    assert pcm_dst1[0] == 123i16
+    assert msft_z_pcm(pcm_src1, mut empty_i16, 1u32) == -1i32
+    assert msft_z_pcm(pcm_src1, mut pcm_dst1, 0x80000000u32) == -1i32
+    assert pcm_dst1[0] == 123i16
+    assert msft_z_pcm(empty_f32, mut empty_i16, 0u32) == 0i32
+    assert msft_z_pcm(pcm_src1, mut pcm_dst1, 1u32) == 1i32
+    assert pcm_dst1[0] == 16384i16
+
+    // mix_block_256
+    let b_src2_ok: [u8; 2048] = [0u8; 2048]
+    let b_src2_short: [u8; 2047] = [0u8; 2047]
+    let b_src8_short: [u8; 8191] = [0u8; 8191]
+    let b_accum_ok: [f32; 512] = [0.25f32; 512]
+    let b_accum_short: [f32; 511] = [0.25f32; 511]
+    assert msft_z_block(b_src2_ok, mut b_accum_ok, 0u32, 1.0f32) == -1i32
+    assert msft_z_block(b_src2_ok, mut b_accum_ok, 1u32, 1.0f32) == -1i32
+    assert msft_z_block(b_src2_ok, mut b_accum_ok, 3u32, 1.0f32) == -1i32
+    assert msft_z_block(b_src2_ok, mut b_accum_ok, 4u32, 1.0f32) == -1i32
+    assert msft_z_block(b_src2_ok, mut b_accum_ok, 7u32, 1.0f32) == -1i32
+    assert msft_z_block(b_src2_ok, mut b_accum_ok, 9u32, 1.0f32) == -1i32
+    assert msft_z_block(b_src2_ok, mut b_accum_ok, 0xFFFFFFFFu32, 1.0f32) == -1i32
+    assert b_accum_ok[0] == 0.25f32 && b_accum_ok[511] == 0.25f32
+    assert msft_z_block(b_src2_short, mut b_accum_ok, 2u32, 1.0f32) == -1i32
+    assert b_accum_ok[0] == 0.25f32
+    assert msft_z_block(b_src2_ok, mut b_accum_short, 2u32, 1.0f32) == -1i32
+    assert b_accum_short[0] == 0.25f32 && b_accum_short[510] == 0.25f32
+    assert msft_z_block(b_src8_short, mut b_accum_ok, 8u32, 1.0f32) == -1i32
+    assert b_accum_ok[0] == 0.25f32
+    assert msft_z_block(b_src2_ok, mut b_accum_short, 8u32, 1.0f32) == -1i32
+    assert b_accum_short[0] == 0.25f32
+}
+
+test "mixer_simd SIMD fast kernels run with zero heap allocations" {
+    let src: [u8; 2048] = [0u8; 2048]
+    msft_put_f32_be(mut src, 0u64, 0.25f32)
+    let mix_dst: [f32; 4] = [0.0f32; 4]
+    let dm_src: [f32; 32] = [0.1f32; 32]
+    let dm_dst: [f32; 8] = [0.0f32; 8]
+    let pcm_src: [f32; 4] = [0.25f32, -0.25f32, 0.5f32, -0.5f32]
+    let pcm_dst: [i16; 4] = [0i16; 4]
+    let block_accum: [f32; 512] = [0.0f32; 512]
+
+    let (a, b, c, d) = msft_z_all(
+        src,
+        mut mix_dst,
+        dm_src,
+        mut dm_dst,
+        pcm_src,
+        mut pcm_dst,
+        mut block_accum,
+    )
+    assert a == 4i32 && b == 4i32 && c == 4i32 && d == 256i32
+    assert msft_approx(mix_dst[0], 0.125f32, 0.000001f32)
+    let dm_expected = 0.1f32
+        + 0.1f32 * ITU_COEFF_CENTER
+        + 0.1f32 * ITU_COEFF_LFE
+        + 0.1f32 * ITU_COEFF_REAR
+        + 0.1f32 * ITU_COEFF_SIDE
+    assert msft_approx(dm_dst[0], dm_expected, 0.00001f32)
+    assert pcm_dst[0] == 8192i16 && pcm_dst[1] == -8192i16
+    assert msft_approx(block_accum[0], 0.125f32, 0.000001f32)
+    assert block_accum[1] == 0.0f32
+}

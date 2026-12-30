@@ -1,0 +1,602 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// Unit, edge-case, bounds and zero-allocation tests for deflate_huff_fast.blood.
+//
+// Every test name contains "deflate_huff" so
+//   blood test ps3_hle_net_misc -k deflate_huff
+// runs the complete suite. Every private helper is prefixed huff_t_ so it
+// cannot collide with helpers in other files of this namespace.
+// ============================================================================
+
+@overflow(wrap)
+priv fn huff_t_put_bits(mut buf: [u8], mut bitpos: [u64], value: u32, nbits: u32) {
+    let i: u32 = 0u32
+    while i < nbits {
+        let bit = (value >> i) & 1u32
+        if bit != 0u32 {
+            let p = bitpos[0]
+            let byte_idx = p >> 3u64
+            let bit_idx = (p & 7u64).to_u32()
+            let mask = (1u32 << bit_idx).to_u8()
+            buf[byte_idx] = buf[byte_idx] | mask
+        }
+        bitpos[0] = bitpos[0] + 1u64
+        i += 1u32
+    }
+}
+
+@overflow(wrap)
+priv fn huff_t_reverse_bits(v: u32, n: u32) -> u32 {
+    let r: u32 = 0u32
+    let i: u32 = 0u32
+    while i < n {
+        r = (r << 1u32) | ((v >> i) & 1u32)
+        i += 1u32
+    }
+    r
+}
+
+// Writes an RFC 1951 canonical Huffman code MSB-first into an LSB-first
+// bitstream buffer.
+@overflow(wrap)
+priv fn huff_t_put_huff_code(mut buf: [u8], mut bitpos: [u64], code: u32, len: u32) {
+    let rev = huff_t_reverse_bits(code, len)
+    huff_t_put_bits(mut buf, mut bitpos, rev, len)
+}
+
+// Independent bit extraction reference for a raw LSB-first bit position.
+@overflow(wrap)
+priv fn huff_t_ref_read_bits(src: [u8], bitpos: u64, nbits: u32) -> u32 {
+    let v: u32 = 0u32
+    let i: u32 = 0u32
+    while i < nbits {
+        let p = bitpos + i.to_u64()
+        let bit = (src[p >> 3u64].to_u32() >> (p & 7u64).to_u32()) & 1u32
+        v = v | (bit << i)
+        i += 1u32
+    }
+    v
+}
+
+// RFC 1951 fixed literal/length alphabet canonical code and length.
+@overflow(wrap)
+priv fn huff_t_fixed_code(sym: u16) -> (u32, u32) {
+    let s = sym.to_u32()
+    if s <= 143u32 {
+        (48u32 + s, 8u32)
+    } else if s <= 255u32 {
+        (400u32 + (s - 144u32), 9u32)
+    } else if s <= 279u32 {
+        (s - 256u32, 7u32)
+    } else {
+        (192u32 + (s - 280u32), 8u32)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn huff_t_zero_alloc_all(
+    src: [u8],
+    mut dst: [u8],
+) -> (i32, i32, i32, i32, u32, u16) {
+    let state: [u64; 3] = [0u64, 0u64, 0u64]
+    let out_val: [u32; 1] = [0u32]
+    let r1 = native_zlib_bitreader_read(src, mut state, 8u32, mut out_val)
+
+    let lens: [u8; 4] = [2u8, 2u8, 2u8, 2u8]
+    let counts: [u16; 16] = [0u16; 16]
+    let syms: [u16; 4] = [0u16; 4]
+    let r2 = native_zlib_build_huff_table(lens, 4u32, mut counts, mut syms)
+
+    let dstate: [u64; 3] = [0u64, 0u64, 0u64]
+    let out_sym: [u16; 1] = [0u16]
+    let r3 = native_zlib_huff_decode_sym(src, mut dstate, counts, syms, mut out_sym)
+
+    let sstate: [u64; 3] = [0u64, 0u64, 0u64]
+    let r4 = native_zlib_inflate_stored_block(src, mut sstate, mut dst, 0u32)
+    (r1, r2, r3, r4, out_val[0], out_sym[0])
+}
+
+// ============================================================================
+// 1. LSB bit-reader across byte/word boundaries and EOF preservation
+// ============================================================================
+
+test "deflate_huff bitreader reads LSB bits across byte and word boundaries" {
+    let src: [u8; 12] = [
+        0xAFu8, 0x3Cu8, 0xD2u8, 0x71u8, 0x8Eu8, 0x05u8,
+        0xF6u8, 0x4Bu8, 0x9Au8, 0x11u8, 0xE7u8, 0x2Cu8,
+    ]
+    let state: [u64; 3] = [0u64, 0u64, 0u64]
+    let out: [u32; 1] = [0xDEADBEEFu32]
+    let widths: [u32; 10] = [
+        1u32, 4u32, 7u32, 8u32, 12u32, 16u32, 5u32, 24u32, 3u32, 0u32,
+    ]
+    let consumed: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 10u64 {
+        let nb = widths[k]
+        let expected = if nb == 0u32 {
+            0u32
+        } else {
+            huff_t_ref_read_bits(src, consumed, nb)
+        }
+        let rc = native_zlib_bitreader_read(src, mut state, nb, mut out)
+        assert rc == 1i32
+        assert out[0] == expected
+        consumed += nb.to_u64()
+        assert state[0] == (consumed + 7u64) / 8u64
+        assert state[2] == (8u64 - (consumed & 7u64)) & 7u64
+        k += 1u64
+    }
+    // Total 80 bits consumed across the 12-byte source.
+    assert consumed == 80u64
+    assert state[0] == 10u64
+    assert state[2] == 0u64
+
+    // Pre-filled bit buffer (a whole byte) is consumed without advancing pos.
+    let pref_src: [u8; 2] = [0x12u8, 0x34u8]
+    let pref_state: [u64; 3] = [1u64, 0x12u64, 8u64]
+    assert native_zlib_bitreader_read(pref_src, mut pref_state, 8u32, mut out) == 1i32
+    assert out[0] == 0x12u32
+    assert pref_state[0] == 1u64
+    assert pref_state[1] == 0u64
+    assert pref_state[2] == 0u64
+}
+
+test "deflate_huff bitreader EOF preserves state and rejects invalid args" {
+    let src: [u8; 2] = [0x96u8, 0x5Au8]
+    let state: [u64; 3] = [0u64, 0u64, 0u64]
+    let out: [u32; 1] = [0xCAFEBABEu32]
+
+    assert native_zlib_bitreader_read(src, mut state, 5u32, mut out) == 1i32
+    let first = huff_t_ref_read_bits(src, 0u64, 5u32)
+    assert out[0] == first
+    let saved_pos = state[0]
+    let saved_buf = state[1]
+    let saved_cnt = state[2]
+    assert saved_pos == 1u64 && saved_cnt == 3u64
+
+    // 12 bits requested, only 11 remain -> EOF leaves state and out untouched.
+    assert native_zlib_bitreader_read(src, mut state, 12u32, mut out) == -2i32
+    assert state[0] == saved_pos && state[1] == saved_buf && state[2] == saved_cnt
+    assert out[0] == first
+
+    // Reading the exact remaining 11 bits succeeds.
+    let rest = huff_t_ref_read_bits(src, 5u64, 11u32)
+    assert native_zlib_bitreader_read(src, mut state, 11u32, mut out) == 1i32
+    assert out[0] == rest
+    assert state[0] == 2u64 && state[1] == 0u64 && state[2] == 0u64
+
+    // At EOF, a 1-bit request fails and preserves state.
+    assert native_zlib_bitreader_read(src, mut state, 1u32, mut out) == -2i32
+    assert state[0] == 2u64 && state[1] == 0u64 && state[2] == 0u64
+    assert out[0] == rest
+
+    // Zero bits succeeds, writes 0 and leaves state unchanged even at EOF.
+    out[0] = 0x11111111u32
+    assert native_zlib_bitreader_read(src, mut state, 0u32, mut out) == 1i32
+    assert out[0] == 0u32
+    assert state[0] == 2u64 && state[1] == 0u64 && state[2] == 0u64
+
+    // Invalid nbits (> 24) is rejected.
+    assert native_zlib_bitreader_read(src, mut state, 25u32, mut out) == -1i32
+    assert native_zlib_bitreader_read(src, mut state, 0xFFFFFFFFu32, mut out) == -1i32
+
+    // OOB slices.
+    let short_state: [u64; 2] = [0u64, 0u64]
+    assert native_zlib_bitreader_read(src, mut short_state, 1u32, mut out) == -1i32
+    let no_out: [u32; 0] = []
+    assert native_zlib_bitreader_read(src, mut state, 1u32, mut no_out) == -1i32
+
+    // Corrupt state fields (position past source / impossible bit count).
+    let bad_pos: [u64; 3] = [3u64, 0u64, 0u64]
+    assert native_zlib_bitreader_read(src, mut bad_pos, 1u32, mut out) == -1i32
+    let bad_cnt: [u64; 3] = [0u64, 0u64, 65u64]
+    assert native_zlib_bitreader_read(src, mut bad_cnt, 1u32, mut out) == -1i32
+}
+
+// ============================================================================
+// 2. RFC 1951 fixed literal/length Huffman table build and round-trip decode
+// ============================================================================
+
+test "deflate_huff build fixed literal length table 288 symbols" {
+    let lens: [u8; 288] = [0u8; 288]
+    let i: u64 = 0u64
+    while i < 144u64 {
+        lens[i] = 8u8
+        i += 1u64
+    }
+    while i < 256u64 {
+        lens[i] = 9u8
+        i += 1u64
+    }
+    while i < 280u64 {
+        lens[i] = 7u8
+        i += 1u64
+    }
+    while i < 288u64 {
+        lens[i] = 8u8
+        i += 1u64
+    }
+
+    let counts: [u16; 16] = [0xFFFFu16; 16]
+    let syms: [u16; 320] = [0xEEEEu16; 320]
+    let rc = native_zlib_build_huff_table(lens, 288u32, mut counts, mut syms)
+    assert rc == 288i32
+
+    assert counts[0] == 0u16
+    assert counts[7] == 24u16
+    assert counts[8] == 152u16
+    assert counts[9] == 112u16
+    let l: u64 = 1u64
+    while l <= 15u64 {
+        if l != 7u64 && l != 8u64 && l != 9u64 {
+            assert counts[l] == 0u16
+        }
+        l += 1u64
+    }
+
+    let k: u64 = 0u64
+    while k < 24u64 {
+        assert syms[k] == (256u64 + k).to_u16()
+        k += 1u64
+    }
+    k = 0u64
+    while k < 144u64 {
+        assert syms[24u64 + k] == k.to_u16()
+        k += 1u64
+    }
+    k = 0u64
+    while k < 8u64 {
+        assert syms[168u64 + k] == (280u64 + k).to_u16()
+        k += 1u64
+    }
+    k = 0u64
+    while k < 112u64 {
+        assert syms[176u64 + k] == (144u64 + k).to_u16()
+        k += 1u64
+    }
+    k = 288u64
+    while k < 320u64 {
+        assert syms[k] == 0xEEEEu16
+        k += 1u64
+    }
+}
+
+test "deflate_huff fixed table round-trip decodes canonical symbols" {
+    let lens: [u8; 288] = [0u8; 288]
+    let i: u64 = 0u64
+    while i < 144u64 {
+        lens[i] = 8u8
+        i += 1u64
+    }
+    while i < 256u64 {
+        lens[i] = 9u8
+        i += 1u64
+    }
+    while i < 280u64 {
+        lens[i] = 7u8
+        i += 1u64
+    }
+    while i < 288u64 {
+        lens[i] = 8u8
+        i += 1u64
+    }
+
+    let counts: [u16; 16] = [0u16; 16]
+    let syms: [u16; 288] = [0u16; 288]
+    assert native_zlib_build_huff_table(lens, 288u32, mut counts, mut syms) == 288i32
+
+    let symbols: [u16; 12] = [
+        256u16, 0u16, 144u16, 279u16, 287u16, 255u16,
+        65u16, 143u16, 280u16, 257u16, 200u16, 287u16,
+    ]
+    let stream: [u8; 64] = [0u8; 64]
+    let bitpos: [u64; 1] = [0u64]
+    let k: u64 = 0u64
+    while k < 12u64 {
+        let (code, len) = huff_t_fixed_code(symbols[k])
+        huff_t_put_huff_code(mut stream, mut bitpos, code, len)
+        k += 1u64
+    }
+    let total_bits = bitpos[0]
+    let expected_bytes = (total_bits + 7u64) / 8u64
+
+    let state: [u64; 3] = [0u64, 0u64, 0u64]
+    let out_sym: [u16; 1] = [0u16]
+    k = 0u64
+    while k < 12u64 {
+        let rc = native_zlib_huff_decode_sym(
+            stream,
+            mut state,
+            counts,
+            syms,
+            mut out_sym,
+        )
+        assert rc == 1i32
+        assert out_sym[0] == symbols[k]
+        k += 1u64
+    }
+    assert state[0] == expected_bytes
+    assert state[2] == (8u64 - (total_bits & 7u64)) & 7u64
+}
+
+test "deflate_huff build rejects oversubscribed and invalid tables" {
+    let counts: [u16; 16] = [0xAAAAu16; 16]
+    let syms: [u16; 8] = [0xBBBBu16; 8]
+
+    // Three symbols of length 1 oversubscribe the tree.
+    let lens3: [u8; 3] = [1u8, 1u8, 1u8]
+    assert native_zlib_build_huff_table(lens3, 3u32, mut counts, mut syms) == -2i32
+    assert counts[0] == 0xAAAAu16 && counts[1] == 0xAAAAu16
+    assert syms[0] == 0xBBBBu16
+
+    // Two symbols of length 1 form a complete tree.
+    let lens2: [u8; 2] = [1u8, 1u8]
+    assert native_zlib_build_huff_table(lens2, 2u32, mut counts, mut syms) == 2i32
+    assert counts[0] == 0u16 && counts[1] == 2u16
+    assert syms[0] == 0u16 && syms[1] == 1u16
+
+    // All-zero code lengths produce an empty table with total 0.
+    let lens0: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let counts0: [u16; 16] = [7u16; 16]
+    let syms0: [u16; 4] = [9u16; 4]
+    assert native_zlib_build_huff_table(lens0, 4u32, mut counts0, mut syms0) == 0i32
+    let l: u64 = 0u64
+    while l < 16u64 {
+        assert counts0[l] == 0u16
+        l += 1u64
+    }
+    let k: u64 = 0u64
+    while k < 4u64 {
+        assert syms0[k] == 9u16
+        k += 1u64
+    }
+
+    // Code length > 15 is rejected.
+    let bad_len: [u8; 2] = [1u8, 16u8]
+    assert native_zlib_build_huff_table(bad_len, 2u32, mut counts, mut syms) == -1i32
+
+    // Max supported symbol count (320) is accepted and ordered.
+    let lens_max: [u8; 320] = [9u8; 320]
+    let counts_max: [u16; 16] = [0u16; 16]
+    let syms_max: [u16; 320] = [0u16; 320]
+    assert native_zlib_build_huff_table(lens_max, 320u32, mut counts_max, mut syms_max) == 320i32
+    assert counts_max[9] == 320u16
+    k = 0u64
+    while k < 320u64 {
+        assert syms_max[k] == k.to_u16()
+        k += 1u64
+    }
+
+    // Invalid num_syms and OOB slices.
+    assert native_zlib_build_huff_table(lens_max, 0u32, mut counts_max, mut syms_max) == -1i32
+    let lens_321: [u8; 321] = [9u8; 321]
+    let counts_321: [u16; 16] = [0u16; 16]
+    let syms_321: [u16; 321] = [0u16; 321]
+    assert native_zlib_build_huff_table(lens_321, 321u32, mut counts_321, mut syms_321) == -1i32
+    assert native_zlib_build_huff_table(lens2, 3u32, mut counts, mut syms) == -1i32
+    let short_counts: [u16; 15] = [0u16; 15]
+    assert native_zlib_build_huff_table(lens2, 2u32, mut short_counts, mut syms) == -1i32
+    let short_syms: [u16; 1] = [0u16; 1]
+    assert native_zlib_build_huff_table(lens2, 2u32, mut counts, mut short_syms) == -1i32
+}
+
+// ============================================================================
+// 3. Huffman symbol decoder invalid-code / EOF / OOB handling
+// ============================================================================
+
+test "deflate_huff decode rejects invalid code and preserves state on EOF" {
+    // Single-symbol incomplete table: one symbol of length 1 (code 0).
+    let counts: [u16; 16] = [0u16; 16]
+    counts[1] = 1u16
+    let syms: [u16; 1] = [42u16]
+    let out: [u16; 1] = [0u16]
+
+    let zero: [u8; 1] = [0x00u8]
+    let state: [u64; 3] = [0u64, 0u64, 0u64]
+    assert native_zlib_huff_decode_sym(zero, mut state, counts, syms, mut out) == 1i32
+    assert out[0] == 42u16
+    assert state[0] == 1u64 && state[1] == 0u64 && state[2] == 7u64
+
+    // Code 1 is invalid; the stream runs out before 15 lengths -> -2 with
+    // state and output preserved.
+    let one: [u8; 1] = [0x01u8]
+    let st2: [u64; 3] = [0u64, 0u64, 0u64]
+    out[0] = 777u16
+    assert native_zlib_huff_decode_sym(one, mut st2, counts, syms, mut out) == -2i32
+    assert st2[0] == 0u64 && st2[1] == 0u64 && st2[2] == 0u64
+    assert out[0] == 777u16
+
+    // Empty source is immediate EOF.
+    let empty: [u8; 0] = []
+    let st3: [u64; 3] = [0u64, 0u64, 0u64]
+    assert native_zlib_huff_decode_sym(empty, mut st3, counts, syms, mut out) == -2i32
+    assert st3[0] == 0u64 && st3[1] == 0u64 && st3[2] == 0u64
+
+    // Plenty of bits but code 1 never matches -> invalid code -2.
+    let ones: [u8; 2] = [0xFFu8, 0xFFu8]
+    let st4: [u64; 3] = [0u64, 0u64, 0u64]
+    assert native_zlib_huff_decode_sym(ones, mut st4, counts, syms, mut out) == -2i32
+    assert st4[0] == 0u64 && st4[1] == 0u64 && st4[2] == 0u64
+
+    // Oversubscribed table is rejected with -2.
+    let bad_counts: [u16; 16] = [0u16; 16]
+    bad_counts[1] = 3u16
+    let bad_syms: [u16; 3] = [0u16, 1u16, 2u16]
+    let st5: [u64; 3] = [0u64, 0u64, 0u64]
+    assert native_zlib_huff_decode_sym(zero, mut st5, bad_counts, bad_syms, mut out) == -2i32
+    assert st5[0] == 0u64 && st5[1] == 0u64 && st5[2] == 0u64
+
+    // OOB slices and corrupt state.
+    let short_state: [u64; 2] = [0u64, 0u64]
+    assert native_zlib_huff_decode_sym(zero, mut short_state, counts, syms, mut out) == -1i32
+    let short_counts: [u16; 15] = [0u16; 15]
+    let st6: [u64; 3] = [0u64, 0u64, 0u64]
+    assert native_zlib_huff_decode_sym(zero, mut st6, short_counts, syms, mut out) == -1i32
+    let short_syms: [u16; 0] = []
+    let st7: [u64; 3] = [0u64, 0u64, 0u64]
+    assert native_zlib_huff_decode_sym(zero, mut st7, counts, short_syms, mut out) == -1i32
+    let no_out: [u16; 0] = []
+    let st8: [u64; 3] = [0u64, 0u64, 0u64]
+    assert native_zlib_huff_decode_sym(zero, mut st8, counts, syms, mut no_out) == -1i32
+    let bad_pos: [u64; 3] = [2u64, 0u64, 0u64]
+    assert native_zlib_huff_decode_sym(zero, mut bad_pos, counts, syms, mut out) == -1i32
+    let bad_cnt: [u64; 3] = [0u64, 0u64, 65u64]
+    assert native_zlib_huff_decode_sym(zero, mut bad_cnt, counts, syms, mut out) == -1i32
+}
+
+// ============================================================================
+// 4. Stored-block decoder alignment, copy, bad NLEN and OOB rejection
+// ============================================================================
+
+test "deflate_huff stored block valid aligned residual and rewind" {
+    // Aligned at byte 0: LEN=5, NLEN=0xFFFA, payload "hello".
+    let src1: [u8; 9] = [
+        0x05u8, 0x00u8, 0xFAu8, 0xFFu8,
+        0x68u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8,
+    ]
+    let st1: [u64; 3] = [0u64, 0u64, 0u64]
+    let dst1: [u8; 16] = [0xEEu8; 16]
+    assert native_zlib_inflate_stored_block(src1, mut st1, mut dst1, 3u32) == 8i32
+    assert st1[0] == 9u64 && st1[1] == 0u64 && st1[2] == 0u64
+    assert dst1[0] == 0xEEu8 && dst1[1] == 0xEEu8 && dst1[2] == 0xEEu8
+    let i: u64 = 0u64
+    while i < 5u64 {
+        assert dst1[3u64 + i] == src1[4u64 + i]
+        i += 1u64
+    }
+    i = 8u64
+    while i < 16u64 {
+        assert dst1[i] == 0xEEu8
+        i += 1u64
+    }
+
+    // Residual bits from the bit-reader: read 3 bits of byte 0, then align to
+    // byte 1 where the stored header begins (LEN=3, NLEN=0xFFFC, "ABC").
+    let src2: [u8; 8] = [
+        0xADu8, 0x03u8, 0x00u8, 0xFCu8, 0xFFu8,
+        0x41u8, 0x42u8, 0x43u8,
+    ]
+    let st2: [u64; 3] = [0u64, 0u64, 0u64]
+    let scratch: [u32; 1] = [0u32]
+    assert native_zlib_bitreader_read(src2, mut st2, 3u32, mut scratch) == 1i32
+    assert st2[0] == 1u64 && st2[2] == 5u64
+    let dst2: [u8; 8] = [0xDDu8; 8]
+    assert native_zlib_inflate_stored_block(src2, mut st2, mut dst2, 2u32) == 5i32
+    assert st2[0] == 8u64 && st2[1] == 0u64 && st2[2] == 0u64
+    assert dst2[0] == 0xDDu8 && dst2[1] == 0xDDu8
+    assert dst2[2] == 0x41u8 && dst2[3] == 0x42u8 && dst2[4] == 0x43u8
+    assert dst2[5] == 0xDDu8 && dst2[6] == 0xDDu8 && dst2[7] == 0xDDu8
+
+    // Prefetched whole byte in bit_buf must be rewound: pos=3, cnt=11 means
+    // 3 residual bits plus 1 whole buffered byte, so aligned_pos = 2.
+    let src3: [u8; 10] = [
+        0x99u8, 0x88u8, 0x04u8, 0x00u8, 0xFBu8, 0xFFu8,
+        0x10u8, 0x20u8, 0x30u8, 0x40u8,
+    ]
+    let st3: [u64; 3] = [3u64, 0x7FFu64, 11u64]
+    let dst3: [u8; 8] = [0xCCu8; 8]
+    assert native_zlib_inflate_stored_block(src3, mut st3, mut dst3, 0u32) == 4i32
+    assert st3[0] == 10u64 && st3[1] == 0u64 && st3[2] == 0u64
+    assert dst3[0] == 0x10u8 && dst3[1] == 0x20u8
+    assert dst3[2] == 0x30u8 && dst3[3] == 0x40u8
+    assert dst3[4] == 0xCCu8 && dst3[5] == 0xCCu8
+    assert dst3[6] == 0xCCu8 && dst3[7] == 0xCCu8
+
+    // Zero-length stored block still consumes the 4-byte header.
+    let src4: [u8; 4] = [0x00u8, 0x00u8, 0xFFu8, 0xFFu8]
+    let st4: [u64; 3] = [0u64, 0u64, 0u64]
+    let dst4: [u8; 4] = [0x55u8; 4]
+    assert native_zlib_inflate_stored_block(src4, mut st4, mut dst4, 2u32) == 2i32
+    assert st4[0] == 4u64 && st4[1] == 0u64 && st4[2] == 0u64
+    assert dst4[0] == 0x55u8 && dst4[1] == 0x55u8
+    assert dst4[2] == 0x55u8 && dst4[3] == 0x55u8
+}
+
+test "deflate_huff stored block rejects bad NLEN and OOB without writes" {
+    // LEN=5, NLEN=0x0000 -> (LEN ^ NLEN) != 0xFFFF -> -2.
+    let bad_nlen: [u8; 9] = [
+        0x05u8, 0x00u8, 0x00u8, 0x00u8,
+        0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8,
+    ]
+    let st1: [u64; 3] = [0u64, 0u64, 0u64]
+    let dst1: [u8; 16] = [0xCCu8; 16]
+    assert native_zlib_inflate_stored_block(bad_nlen, mut st1, mut dst1, 0u32) == -2i32
+    assert st1[0] == 0u64 && st1[1] == 0u64 && st1[2] == 0u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert dst1[i] == 0xCCu8
+        i += 1u64
+    }
+
+    // Bad NLEN with a non-aligned prefetched state preserves state.
+    let st_bad: [u64; 3] = [0u64, 0x1234u64, 5u64]
+    assert native_zlib_inflate_stored_block(bad_nlen, mut st_bad, mut dst1, 0u32) == -2i32
+    assert st_bad[0] == 0u64 && st_bad[1] == 0x1234u64 && st_bad[2] == 5u64
+
+    // Truncated header.
+    let trunc_hdr: [u8; 3] = [0x05u8, 0x00u8, 0xFAu8]
+    let st2: [u64; 3] = [0u64, 0u64, 0u64]
+    assert native_zlib_inflate_stored_block(trunc_hdr, mut st2, mut dst1, 0u32) == -1i32
+    assert st2[0] == 0u64 && st2[1] == 0u64 && st2[2] == 0u64
+
+    // Truncated payload: header says LEN=5 but only 4 payload bytes follow.
+    let trunc_payload: [u8; 8] = [
+        0x05u8, 0x00u8, 0xFAu8, 0xFFu8,
+        0x61u8, 0x62u8, 0x63u8, 0x64u8,
+    ]
+    let st3: [u64; 3] = [0u64, 0u64, 0u64]
+    assert native_zlib_inflate_stored_block(trunc_payload, mut st3, mut dst1, 0u32) == -1i32
+    assert st3[0] == 0u64 && st3[1] == 0u64 && st3[2] == 0u64
+
+    // Destination too small: dst_pos=3 + LEN=5 needs 8 bytes in a 7-byte dst.
+    let good: [u8; 9] = [
+        0x05u8, 0x00u8, 0xFAu8, 0xFFu8,
+        0x68u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8,
+    ]
+    let small_dst: [u8; 7] = [0x77u8; 7]
+    let st4: [u64; 3] = [0u64, 0u64, 0u64]
+    assert native_zlib_inflate_stored_block(good, mut st4, mut small_dst, 3u32) == -1i32
+    assert st4[0] == 0u64 && st4[1] == 0u64 && st4[2] == 0u64
+    i = 0u64
+    while i < 7u64 {
+        assert small_dst[i] == 0x77u8
+        i += 1u64
+    }
+
+    // dst_pos past the end / u32 overflow with LEN > 0.
+    let st5: [u64; 3] = [0u64, 0u64, 0u64]
+    assert native_zlib_inflate_stored_block(good, mut st5, mut dst1, 20u32) == -1i32
+    let st6: [u64; 3] = [0u64, 0u64, 0u64]
+    assert native_zlib_inflate_stored_block(good, mut st6, mut dst1, 0xFFFFFFFFu32) == -1i32
+
+    // Invalid state slices and corrupt state fields.
+    let short_state: [u64; 2] = [0u64, 0u64]
+    assert native_zlib_inflate_stored_block(good, mut short_state, mut dst1, 0u32) == -1i32
+    let bad_pos: [u64; 3] = [10u64, 0u64, 0u64]
+    assert native_zlib_inflate_stored_block(good, mut bad_pos, mut dst1, 0u32) == -1i32
+    let bad_cnt: [u64; 3] = [0u64, 0u64, 65u64]
+    assert native_zlib_inflate_stored_block(good, mut bad_cnt, mut dst1, 0u32) == -1i32
+    let bad_rewind: [u64; 3] = [1u64, 0u64, 16u64]
+    assert native_zlib_inflate_stored_block(good, mut bad_rewind, mut dst1, 0u32) == -1i32
+}
+
+// ============================================================================
+// 5. Zero heap allocation budget across all four kernels
+// ============================================================================
+
+test "deflate_huff kernels run with zero heap allocations" {
+    // LEN=2, NLEN=0xFFFD, payload 0x44 0x55. Byte 0 = 0x02 is also a valid
+    // LSB bit-reader byte (0x02) and decodes to symbol 1 under the 4x2-bit
+    // canonical table built inside the budget wrapper.
+    let src: [u8; 6] = [0x02u8, 0x00u8, 0xFDu8, 0xFFu8, 0x44u8, 0x55u8]
+    let dst: [u8; 4] = [0xEEu8; 4]
+    let (r1, r2, r3, r4, val, sym) = huff_t_zero_alloc_all(src, mut dst)
+    assert r1 == 1i32 && val == 2u32
+    assert r2 == 4i32
+    assert r3 == 1i32 && sym == 1u16
+    assert r4 == 2i32
+    assert dst[0] == 0x44u8 && dst[1] == 0x55u8
+    assert dst[2] == 0xEEu8 && dst[3] == 0xEEu8
+}

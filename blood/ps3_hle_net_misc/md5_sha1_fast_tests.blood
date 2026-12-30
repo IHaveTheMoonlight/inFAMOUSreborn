@@ -1,0 +1,298 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// Unit, vector, boundary, bounds and zero-allocation tests for
+// md5_sha1_fast.blood.
+//
+// Every test name contains "md5_sha1" so
+//   blood test ps3_hle_net_misc -k md5_sha1
+// runs the complete suite. Every private helper and constant is prefixed
+// md5_t_ so it cannot collide with helpers in other files of this namespace.
+// ============================================================================
+
+@overflow(wrap)
+priv fn md5_t_bytes_eq(actual: [u8], expected: [u8], n: u64) -> bool {
+    if actual.len() < n || expected.len() < n {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if actual[i] != expected[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn md5_t_all_eq(buf: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// Zero-allocation budget wrapper for both public kernels (budgets stop
+// inlining, so wrap the kernels).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn md5_t_zero_alloc_all(
+    data: [u8],
+    len: u32,
+    mut out16: [u8],
+    mut out20: [u8],
+) -> (i32, i32) {
+    let r1 = native_misc_md5_hash(data, len, mut out16)
+    let r2 = native_misc_sha1_hash(data, len, mut out20)
+    (r1, r2)
+}
+
+// ============================================================================
+// 1. RFC 1321 MD5 test vectors
+// ============================================================================
+
+test "md5_sha1 md5 RFC1321 exact vectors" {
+    let e_empty: [u8; 16] = [
+        0xD4u8, 0x1Du8, 0x8Cu8, 0xD9u8, 0x8Fu8, 0x00u8, 0xB2u8, 0x04u8,
+        0xE9u8, 0x80u8, 0x09u8, 0x98u8, 0xECu8, 0xF8u8, 0x42u8, 0x7Eu8,
+    ]
+    let e_abc: [u8; 16] = [
+        0x90u8, 0x01u8, 0x50u8, 0x98u8, 0x3Cu8, 0xD2u8, 0x4Fu8, 0xB0u8,
+        0xD6u8, 0x96u8, 0x3Fu8, 0x7Du8, 0x28u8, 0xE1u8, 0x7Fu8, 0x72u8,
+    ]
+    let e_msg: [u8; 16] = [
+        0xF9u8, 0x6Bu8, 0x69u8, 0x7Du8, 0x7Cu8, 0xB7u8, 0x93u8, 0x8Du8,
+        0x52u8, 0x5Au8, 0x2Fu8, 0x31u8, 0xAAu8, 0xF1u8, 0x61u8, 0xD0u8,
+    ]
+    let e_alnum: [u8; 16] = [
+        0xD1u8, 0x74u8, 0xABu8, 0x98u8, 0xD2u8, 0x77u8, 0xD9u8, 0xF5u8,
+        0xA5u8, 0x61u8, 0x1Cu8, 0x2Cu8, 0x9Fu8, 0x41u8, 0x9Du8, 0x9Fu8,
+    ]
+    let out: [u8; 16] = [0u8; 16]
+
+    let empty: [u8] = []
+    assert native_misc_md5_hash(empty, 0u32, mut out) == 1i32
+    assert md5_t_bytes_eq(out, e_empty, 16u64)
+
+    let abc: [u8] = "abc"
+    assert native_misc_md5_hash(abc, 3u32, mut out) == 1i32
+    assert md5_t_bytes_eq(out, e_abc, 16u64)
+
+    let msg: [u8] = "message digest"
+    assert native_misc_md5_hash(msg, 14u32, mut out) == 1i32
+    assert md5_t_bytes_eq(out, e_msg, 16u64)
+
+    // 62 bytes: spans the 2-block padding boundary (len >= 56).
+    let alnum: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    assert native_misc_md5_hash(alnum, 62u32, mut out) == 1i32
+    assert md5_t_bytes_eq(out, e_alnum, 16u64)
+}
+
+// ============================================================================
+// 2. FIPS 180-4 SHA-1 test vectors
+// ============================================================================
+
+test "md5_sha1 sha1 FIPS180-4 exact vectors" {
+    let e_empty: [u8; 20] = [
+        0xDAu8, 0x39u8, 0xA3u8, 0xEEu8, 0x5Eu8, 0x6Bu8, 0x4Bu8, 0x0Du8,
+        0x32u8, 0x55u8, 0xBFu8, 0xEFu8, 0x95u8, 0x60u8, 0x18u8, 0x90u8,
+        0xAFu8, 0xD8u8, 0x07u8, 0x09u8,
+    ]
+    let e_abc: [u8; 20] = [
+        0xA9u8, 0x99u8, 0x3Eu8, 0x36u8, 0x47u8, 0x06u8, 0x81u8, 0x6Au8,
+        0xBAu8, 0x3Eu8, 0x25u8, 0x71u8, 0x78u8, 0x50u8, 0xC2u8, 0x6Cu8,
+        0x9Cu8, 0xD0u8, 0xD8u8, 0x9Du8,
+    ]
+    let e_56: [u8; 20] = [
+        0x84u8, 0x98u8, 0x3Eu8, 0x44u8, 0x1Cu8, 0x3Bu8, 0xD2u8, 0x6Eu8,
+        0xBAu8, 0xAEu8, 0x4Au8, 0xA1u8, 0xF9u8, 0x51u8, 0x29u8, 0xE5u8,
+        0xE5u8, 0x46u8, 0x70u8, 0xF1u8,
+    ]
+    let out: [u8; 20] = [0u8; 20]
+
+    let empty: [u8] = []
+    assert native_misc_sha1_hash(empty, 0u32, mut out) == 1i32
+    assert md5_t_bytes_eq(out, e_empty, 20u64)
+
+    let abc: [u8] = "abc"
+    assert native_misc_sha1_hash(abc, 3u32, mut out) == 1i32
+    assert md5_t_bytes_eq(out, e_abc, 20u64)
+
+    // 56 bytes: spans the 2-block padding boundary.
+    let msg56: [u8] = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    assert native_misc_sha1_hash(msg56, 56u32, mut out) == 1i32
+    assert md5_t_bytes_eq(out, e_56, 20u64)
+}
+
+// ============================================================================
+// 3. Padding and multi-block boundaries (55, 56, 64, 128, 129 bytes)
+// ============================================================================
+
+test "md5_sha1 padding and multi-block boundaries" {
+    let e_md5_55: [u8; 16] = [
+        0x52u8, 0xC0u8, 0xE5u8, 0x74u8, 0xE1u8, 0x19u8, 0x8Du8, 0xE5u8,
+        0xFEu8, 0x3Fu8, 0x8Fu8, 0x11u8, 0x44u8, 0x0Du8, 0xCBu8, 0x1Bu8,
+    ]
+    let e_md5_56: [u8; 16] = [
+        0x46u8, 0xC9u8, 0x90u8, 0x7Fu8, 0xC9u8, 0x08u8, 0xEEu8, 0x68u8,
+        0xB1u8, 0xE7u8, 0xB8u8, 0xE7u8, 0x12u8, 0x86u8, 0xA5u8, 0x18u8,
+    ]
+    let e_md5_64: [u8; 16] = [
+        0x71u8, 0x60u8, 0xB8u8, 0xFBu8, 0x5Eu8, 0x9Eu8, 0x40u8, 0x23u8,
+        0xD5u8, 0x49u8, 0xC3u8, 0x97u8, 0x1Fu8, 0xBAu8, 0xEEu8, 0xADu8,
+    ]
+    let e_md5_128: [u8; 16] = [
+        0x10u8, 0xB2u8, 0xDAu8, 0x1Au8, 0x82u8, 0xF1u8, 0x6Du8, 0x99u8,
+        0xA8u8, 0x1Au8, 0x72u8, 0x03u8, 0xFEu8, 0x9Fu8, 0x02u8, 0xCBu8,
+    ]
+    let e_md5_129: [u8; 16] = [
+        0x03u8, 0xFEu8, 0xFBu8, 0xBCu8, 0xEBu8, 0xE2u8, 0x95u8, 0x9Cu8,
+        0xF2u8, 0x27u8, 0x02u8, 0x41u8, 0xAAu8, 0xFEu8, 0x02u8, 0x50u8,
+    ]
+    let e_sha1_55: [u8; 20] = [
+        0xDDu8, 0xF5u8, 0x73u8, 0x17u8, 0xEFu8, 0x34u8, 0xBFu8, 0xEEu8,
+        0x3Bu8, 0x6Du8, 0xF8u8, 0x3Du8, 0x35u8, 0x90u8, 0x98u8, 0x93u8,
+        0x0Eu8, 0xB2u8, 0x78u8, 0xBCu8,
+    ]
+    let e_sha1_56: [u8; 20] = [
+        0xA0u8, 0xD4u8, 0x92u8, 0xBBu8, 0x0Fu8, 0xC8u8, 0x89u8, 0xD0u8,
+        0xECu8, 0xA3u8, 0xBCu8, 0x13u8, 0x70u8, 0x66u8, 0xABu8, 0x6Fu8,
+        0x4Fu8, 0x74u8, 0xF3u8, 0x69u8,
+    ]
+    let e_sha1_64: [u8; 20] = [
+        0xBEu8, 0xDEu8, 0x92u8, 0xBEu8, 0x29u8, 0xC3u8, 0x87u8, 0x4Eu8,
+        0x1Bu8, 0x54u8, 0xDDu8, 0xC7u8, 0x79u8, 0x88u8, 0xD6u8, 0x06u8,
+        0xFCu8, 0x85u8, 0x7Au8, 0x8Eu8,
+    ]
+    let e_sha1_128: [u8; 20] = [
+        0xA0u8, 0x91u8, 0x33u8, 0xE6u8, 0x73u8, 0x0Fu8, 0xFEu8, 0x89u8,
+        0x9Eu8, 0xFBu8, 0x70u8, 0x20u8, 0x4Cu8, 0xB5u8, 0x64u8, 0x6Cu8,
+        0xD5u8, 0xDCu8, 0x24u8, 0xEEu8,
+    ]
+    let e_sha1_129: [u8; 20] = [
+        0x80u8, 0x8Au8, 0xEAu8, 0x33u8, 0x2Cu8, 0xE3u8, 0x67u8, 0x54u8,
+        0x1Du8, 0x37u8, 0xADu8, 0xAEu8, 0x7Fu8, 0x94u8, 0xE5u8, 0x9Cu8,
+        0x5Cu8, 0x1Au8, 0x93u8, 0x4Eu8,
+    ]
+
+    // Input byte i = (i * 7 + 3) & 0xFF.
+    let buf: [u8; 129] = [0u8; 129]
+    let i: u64 = 0u64
+    while i < 129u64 {
+        buf[i] = ((i * 7u64 + 3u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+
+    let out16: [u8; 16] = [0u8; 16]
+    let out20: [u8; 20] = [0u8; 20]
+
+    assert native_misc_md5_hash(buf, 55u32, mut out16) == 1i32
+    assert md5_t_bytes_eq(out16, e_md5_55, 16u64)
+    assert native_misc_md5_hash(buf, 56u32, mut out16) == 1i32
+    assert md5_t_bytes_eq(out16, e_md5_56, 16u64)
+    assert native_misc_md5_hash(buf, 64u32, mut out16) == 1i32
+    assert md5_t_bytes_eq(out16, e_md5_64, 16u64)
+    assert native_misc_md5_hash(buf, 128u32, mut out16) == 1i32
+    assert md5_t_bytes_eq(out16, e_md5_128, 16u64)
+    assert native_misc_md5_hash(buf, 129u32, mut out16) == 1i32
+    assert md5_t_bytes_eq(out16, e_md5_129, 16u64)
+
+    assert native_misc_sha1_hash(buf, 55u32, mut out20) == 1i32
+    assert md5_t_bytes_eq(out20, e_sha1_55, 20u64)
+    assert native_misc_sha1_hash(buf, 56u32, mut out20) == 1i32
+    assert md5_t_bytes_eq(out20, e_sha1_56, 20u64)
+    assert native_misc_sha1_hash(buf, 64u32, mut out20) == 1i32
+    assert md5_t_bytes_eq(out20, e_sha1_64, 20u64)
+    assert native_misc_sha1_hash(buf, 128u32, mut out20) == 1i32
+    assert md5_t_bytes_eq(out20, e_sha1_128, 20u64)
+    assert native_misc_sha1_hash(buf, 129u32, mut out20) == 1i32
+    assert md5_t_bytes_eq(out20, e_sha1_129, 20u64)
+}
+
+// ============================================================================
+// 4. Bounds validation leaves outputs untouched
+// ============================================================================
+
+test "md5_sha1 rejects OOB without modifying output" {
+    let data: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let out16: [u8; 16] = [0xA5u8; 16]
+    let out20: [u8; 20] = [0x5Au8; 20]
+    let small16: [u8; 15] = [0x6Bu8; 15]
+    let small20: [u8; 19] = [0x7Cu8; 19]
+
+    // len exceeds data slice.
+    assert native_misc_md5_hash(data, 5u32, mut out16) == -1i32
+    assert md5_t_all_eq(out16, 0xA5u8)
+    assert native_misc_sha1_hash(data, 5u32, mut out20) == -1i32
+    assert md5_t_all_eq(out20, 0x5Au8)
+
+    // Saturating-length values are also rejected.
+    assert native_misc_md5_hash(data, 0xFFFFFFFFu32, mut out16) == -1i32
+    assert md5_t_all_eq(out16, 0xA5u8)
+    assert native_misc_sha1_hash(data, 0xFFFFFFFFu32, mut out20) == -1i32
+    assert md5_t_all_eq(out20, 0x5Au8)
+
+    // Output slices shorter than required.
+    assert native_misc_md5_hash(data, 4u32, mut small16) == -1i32
+    assert md5_t_all_eq(small16, 0x6Bu8)
+    assert native_misc_sha1_hash(data, 4u32, mut small20) == -1i32
+    assert md5_t_all_eq(small20, 0x7Cu8)
+
+    // len selects a prefix of a longer slice.
+    let abc: [u8] = "abc"
+    let e_abc_md5: [u8; 16] = [
+        0x90u8, 0x01u8, 0x50u8, 0x98u8, 0x3Cu8, 0xD2u8, 0x4Fu8, 0xB0u8,
+        0xD6u8, 0x96u8, 0x3Fu8, 0x7Du8, 0x28u8, 0xE1u8, 0x7Fu8, 0x72u8,
+    ]
+    let e_abc_sha1: [u8; 20] = [
+        0xA9u8, 0x99u8, 0x3Eu8, 0x36u8, 0x47u8, 0x06u8, 0x81u8, 0x6Au8,
+        0xBAu8, 0x3Eu8, 0x25u8, 0x71u8, 0x78u8, 0x50u8, 0xC2u8, 0x6Cu8,
+        0x9Cu8, 0xD0u8, 0xD8u8, 0x9Du8,
+    ]
+    let pref16: [u8; 16] = [0u8; 16]
+    let pref20: [u8; 20] = [0u8; 20]
+    assert native_misc_md5_hash(abc, 3u32, mut pref16) == 1i32
+    assert md5_t_bytes_eq(pref16, e_abc_md5, 16u64)
+    assert native_misc_sha1_hash(abc, 3u32, mut pref20) == 1i32
+    assert md5_t_bytes_eq(pref20, e_abc_sha1, 20u64)
+
+    // Exact fit succeeds and leaves bytes beyond the digest untouched.
+    let big16: [u8; 18] = [0xCCu8; 18]
+    let big20: [u8; 22] = [0xDDu8; 22]
+    assert native_misc_md5_hash(data, 4u32, mut big16) == 1i32
+    assert big16[16] == 0xCCu8
+    assert big16[17] == 0xCCu8
+    assert native_misc_sha1_hash(data, 4u32, mut big20) == 1i32
+    assert big20[20] == 0xDDu8
+    assert big20[21] == 0xDDu8
+}
+
+// ============================================================================
+// 5. Zero heap allocation budget across both kernels
+// ============================================================================
+
+test "md5_sha1 kernels run with zero heap allocations" {
+    let e_abc_md5: [u8; 16] = [
+        0x90u8, 0x01u8, 0x50u8, 0x98u8, 0x3Cu8, 0xD2u8, 0x4Fu8, 0xB0u8,
+        0xD6u8, 0x96u8, 0x3Fu8, 0x7Du8, 0x28u8, 0xE1u8, 0x7Fu8, 0x72u8,
+    ]
+    let e_abc_sha1: [u8; 20] = [
+        0xA9u8, 0x99u8, 0x3Eu8, 0x36u8, 0x47u8, 0x06u8, 0x81u8, 0x6Au8,
+        0xBAu8, 0x3Eu8, 0x25u8, 0x71u8, 0x78u8, 0x50u8, 0xC2u8, 0x6Cu8,
+        0x9Cu8, 0xD0u8, 0xD8u8, 0x9Du8,
+    ]
+    let abc: [u8] = "abc"
+    let out16: [u8; 16] = [0u8; 16]
+    let out20: [u8; 20] = [0u8; 20]
+
+    let (r1, r2) = md5_t_zero_alloc_all(abc, 3u32, mut out16, mut out20)
+    assert r1 == 1i32
+    assert r2 == 1i32
+    assert md5_t_bytes_eq(out16, e_abc_md5, 16u64)
+    assert md5_t_bytes_eq(out20, e_abc_sha1, 20u64)
+}

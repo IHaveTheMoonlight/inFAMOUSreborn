@@ -1,0 +1,650 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for mesh_opt_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn mesh_opt_t_is_pos_inf(v: f32) -> bool {
+    std.f32.to_bits(v) == 0x7F800000u32
+}
+
+@inline
+@overflow(wrap)
+priv fn mesh_opt_t_is_neg_inf(v: f32) -> bool {
+    std.f32.to_bits(v) == 0xFF800000u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mesh_opt_t_zero_alloc_aabb(
+    pos: [f32],
+    stride: u32,
+    count: u32,
+    mut out: [f32],
+) -> i32 {
+    native_rsx_compute_aabb_xyz_f32x4(pos, stride, count, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mesh_opt_t_zero_alloc_rebase(
+    mut idx: [u16],
+    count: u32,
+    base: u16,
+    restart_en: u32,
+    restart_idx: u16,
+) -> i32 {
+    native_rsx_rebase_indices_u16(mut idx, count, base, restart_en, restart_idx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mesh_opt_t_zero_alloc_deinterleave(
+    src: [u8],
+    stride: u32,
+    off: u32,
+    attr_bytes: u32,
+    count: u32,
+    mut dst: [u8],
+) -> i32 {
+    native_rsx_deinterleave_vtx_attrib(
+        src, stride, off, attr_bytes, count, mut dst,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mesh_opt_t_zero_alloc_degen(idx: [u16], tri_count: u32) -> i32 {
+    native_rsx_count_degenerate_tris_u16(idx, tri_count)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: strided XYZ f32x4 AABB
+// ----------------------------------------------------------------------------
+
+test "mesh_opt compute_aabb strided negative and NaN coords" {
+    // 9 vertices, stride 5: (x, y, z, u, v).
+    let pos: [f32; 45] = [0.0f32; 45]
+
+    // v0: (1, 2, 3)
+    pos[0] = 1.0f32
+    pos[1] = 2.0f32
+    pos[2] = 3.0f32
+    pos[3] = 0.5f32
+    pos[4] = -0.5f32
+    // v1: (-5, 7, 0)
+    pos[5] = -5.0f32
+    pos[6] = 7.0f32
+    pos[7] = 0.0f32
+    pos[8] = 4.0f32
+    pos[9] = 5.0f32
+    // v2: (3, -8, 4)
+    pos[10] = 3.0f32
+    pos[11] = -8.0f32
+    pos[12] = 4.0f32
+    pos[13] = 6.0f32
+    pos[14] = 7.0f32
+    // v3: (2, 2, -9)
+    pos[15] = 2.0f32
+    pos[16] = 2.0f32
+    pos[17] = -9.0f32
+    pos[18] = 8.0f32
+    pos[19] = 9.0f32
+    // v4: NaN x -> skipped entirely
+    pos[20] = std.f32.NAN
+    pos[21] = 100.0f32
+    pos[22] = 100.0f32
+    // v5: NaN y -> skipped entirely
+    pos[25] = 100.0f32
+    pos[26] = std.f32.NAN
+    pos[27] = 100.0f32
+    // v6: NaN z -> skipped entirely
+    pos[30] = 100.0f32
+    pos[31] = 100.0f32
+    pos[32] = std.f32.NAN
+    // v7: (-1.5, 2.5, 3.5)
+    pos[35] = -1.5f32
+    pos[36] = 2.5f32
+    pos[37] = 3.5f32
+    // v8: (0, 0, 0)
+    pos[40] = 0.0f32
+    pos[41] = 0.0f32
+    pos[42] = 0.0f32
+
+    // All 9 vertices: two SIMD blocks (0..7) + one scalar tail vertex (8).
+    let out: [f32; 8] = [77.0f32; 8]
+    let rc = native_rsx_compute_aabb_xyz_f32x4(pos, 5u32, 9u32, mut out)
+    assert rc == 1i32
+    assert out[0] == -5.0f32
+    assert out[1] == -8.0f32
+    assert out[2] == -9.0f32
+    assert out[3] == 3.0f32
+    assert out[4] == 7.0f32
+    assert out[5] == 4.0f32
+    // Slots beyond the 6-float contract stay untouched.
+    assert out[6] == 77.0f32
+    assert out[7] == 77.0f32
+
+    // Count 8 exercises vector-only NaN masking (v4/v5/v6 skipped, v7 kept).
+    let out8: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_aabb_xyz_f32x4(pos, 5u32, 8u32, mut out8) == 1i32
+    assert out8[0] == -5.0f32
+    assert out8[1] == -8.0f32
+    assert out8[2] == -9.0f32
+    assert out8[3] == 3.0f32
+    assert out8[4] == 7.0f32
+    assert out8[5] == 4.0f32
+
+    // Count 3 exercises scalar-tail-only path.
+    let out3: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_aabb_xyz_f32x4(pos, 5u32, 3u32, mut out3) == 1i32
+    assert out3[0] == -5.0f32
+    assert out3[1] == -8.0f32
+    assert out3[2] == 0.0f32
+    assert out3[3] == 3.0f32
+    assert out3[4] == 7.0f32
+    assert out3[5] == 4.0f32
+
+    // Count 1: single vertex AABB collapses to that point.
+    let out1: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_aabb_xyz_f32x4(pos, 5u32, 1u32, mut out1) == 1i32
+    assert out1[0] == 1.0f32
+    assert out1[1] == 2.0f32
+    assert out1[2] == 3.0f32
+    assert out1[3] == 1.0f32
+    assert out1[4] == 2.0f32
+    assert out1[5] == 3.0f32
+}
+
+test "mesh_opt compute_aabb tight stride, empty, all-NaN and OOB" {
+    // Tight stride 3, 5 vertices: one SIMD block + one scalar tail vertex.
+    let pos: [f32; 15] = [
+        0.0f32, 0.0f32, 0.0f32,
+        -2.0f32, 4.0f32, 1.0f32,
+        3.0f32, -1.0f32, 2.0f32,
+        1.0f32, 1.0f32, -5.0f32,
+        2.0f32, 3.0f32, 4.0f32,
+    ]
+    let out: [f32; 6] = [0.0f32; 6]
+    assert native_rsx_compute_aabb_xyz_f32x4(pos, 3u32, 5u32, mut out) == 1i32
+    assert out[0] == -2.0f32
+    assert out[1] == -1.0f32
+    assert out[2] == -5.0f32
+    assert out[3] == 3.0f32
+    assert out[4] == 4.0f32
+    assert out[5] == 4.0f32
+
+    // count == 0 returns 0 and emits empty (+inf / -inf) bounds.
+    let empty_out: [f32; 6] = [9.0f32; 6]
+    assert native_rsx_compute_aabb_xyz_f32x4(pos, 3u32, 0u32, mut empty_out) == 0i32
+    assert mesh_opt_t_is_pos_inf(empty_out[0])
+    assert mesh_opt_t_is_pos_inf(empty_out[1])
+    assert mesh_opt_t_is_pos_inf(empty_out[2])
+    assert mesh_opt_t_is_neg_inf(empty_out[3])
+    assert mesh_opt_t_is_neg_inf(empty_out[4])
+    assert mesh_opt_t_is_neg_inf(empty_out[5])
+
+    // All-NaN input returns 0 with empty bounds.
+    let nan_pos: [f32; 12] = [
+        std.f32.NAN, std.f32.NAN, std.f32.NAN,
+        1.0f32, std.f32.NAN, 2.0f32,
+        std.f32.NAN, 3.0f32, 4.0f32,
+        5.0f32, 6.0f32, std.f32.NAN,
+    ]
+    let nan_out: [f32; 6] = [9.0f32; 6]
+    assert native_rsx_compute_aabb_xyz_f32x4(nan_pos, 3u32, 4u32, mut nan_out) == 0i32
+    assert mesh_opt_t_is_pos_inf(nan_out[0])
+    assert mesh_opt_t_is_pos_inf(nan_out[1])
+    assert mesh_opt_t_is_pos_inf(nan_out[2])
+    assert mesh_opt_t_is_neg_inf(nan_out[3])
+    assert mesh_opt_t_is_neg_inf(nan_out[4])
+    assert mesh_opt_t_is_neg_inf(nan_out[5])
+
+    // OOB / invalid stride / short output leave output untouched.
+    let guard: [f32; 6] = [-123.0f32; 6]
+    assert native_rsx_compute_aabb_xyz_f32x4(pos, 3u32, 5u32, mut guard) == 1i32
+    // restore guard and verify rejections do not overwrite it
+    guard[0] = -123.0f32
+    guard[1] = -123.0f32
+    guard[2] = -123.0f32
+    guard[3] = -123.0f32
+    guard[4] = -123.0f32
+    guard[5] = -123.0f32
+    assert native_rsx_compute_aabb_xyz_f32x4(pos, 2u32, 5u32, mut guard) == -1i32
+    assert guard[0] == -123.0f32
+    assert guard[5] == -123.0f32
+
+    let short_out: [f32; 5] = [-123.0f32; 5]
+    assert native_rsx_compute_aabb_xyz_f32x4(pos, 3u32, 5u32, mut short_out) == -1i32
+    assert short_out[0] == -123.0f32
+
+    let short_pos: [f32; 14] = [0.0f32; 14]
+    assert native_rsx_compute_aabb_xyz_f32x4(short_pos, 3u32, 5u32, mut guard) == -1i32
+    assert guard[0] == -123.0f32
+
+    // count > 0x7FFFFFFF rejected before any offset math.
+    assert native_rsx_compute_aabb_xyz_f32x4(pos, 3u32, 0x80000000u32, mut guard) == -1i32
+    assert guard[0] == -123.0f32
+
+    // count == 0 still validates output capacity.
+    let short_empty: [f32; 5] = [0.0f32; 5]
+    assert native_rsx_compute_aabb_xyz_f32x4(pos, 3u32, 0u32, mut short_empty) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: u16 index rebasing with primitive restart
+// ----------------------------------------------------------------------------
+
+test "mesh_opt rebase_indices_u16 subtracts and preserves restart" {
+    // Basic rebase with a primitive-restart sentinel.
+    let idx: [u16; 6] = [
+        10u16, 11u16, 12u16, 0xFFFFu16, 15u16, 16u16,
+    ]
+    assert native_rsx_rebase_indices_u16(
+        mut idx, 6u32, 10u16, 1u32, 0xFFFFu16,
+    ) == 6i32
+    assert idx[0] == 0u16
+    assert idx[1] == 1u16
+    assert idx[2] == 2u16
+    assert idx[3] == 0xFFFFu16
+    assert idx[4] == 5u16
+    assert idx[5] == 6u16
+
+    // Restart disabled: 0xFFFF is an ordinary index and gets rebased.
+    let idx_off: [u16; 2] = [10u16, 0xFFFFu16]
+    assert native_rsx_rebase_indices_u16(
+        mut idx_off, 2u32, 10u16, 0u32, 0xFFFFu16,
+    ) == 2i32
+    assert idx_off[0] == 0u16
+    assert idx_off[1] == 0xFFF5u16
+
+    // Restart sentinel is preserved even when it is numerically < base_offset.
+    let idx_low: [u16; 3] = [10u16, 5u16, 12u16]
+    assert native_rsx_rebase_indices_u16(
+        mut idx_low, 3u32, 10u16, 1u32, 5u16,
+    ) == 3i32
+    assert idx_low[0] == 0u16
+    assert idx_low[1] == 5u16
+    assert idx_low[2] == 2u16
+
+    // count == 0 is a no-op.
+    let idx_zero: [u16; 2] = [7u16, 8u16]
+    assert native_rsx_rebase_indices_u16(
+        mut idx_zero, 0u32, 5u16, 1u32, 0xFFFFu16,
+    ) == 0i32
+    assert idx_zero[0] == 7u16
+    assert idx_zero[1] == 8u16
+
+    // count beyond slice capacity is rejected without writing.
+    assert native_rsx_rebase_indices_u16(
+        mut idx_zero, 3u32, 0u16, 0u32, 0xFFFFu16,
+    ) == -1i32
+    assert idx_zero[0] == 7u16
+    assert idx_zero[1] == 8u16
+}
+
+test "mesh_opt rebase_indices_u16 rejects underflow without partial writes" {
+    // Underflow in scalar tail path.
+    let idx: [u16; 5] = [10u16, 11u16, 9u16, 12u16, 13u16]
+    assert native_rsx_rebase_indices_u16(
+        mut idx, 5u32, 10u16, 0u32, 0xFFFFu16,
+    ) == -1i32
+    assert idx[0] == 10u16
+    assert idx[1] == 11u16
+    assert idx[2] == 9u16
+    assert idx[3] == 12u16
+    assert idx[4] == 13u16
+
+    // Underflow after a full 16-lane SIMD block: first block validates, the
+    // tail rejects, and the whole buffer must remain untouched.
+    let idx_big: [u16; 20] = [0u16; 20]
+    let i: u64 = 0u64
+    while i < 20u64 {
+        idx_big[i] = 100u16 + (i % 4u64).to_u16()
+        i += 1u64
+    }
+    idx_big[18] = 3u16
+    assert native_rsx_rebase_indices_u16(
+        mut idx_big, 20u32, 100u16, 0u32, 0xFFFFu16,
+    ) == -1i32
+    i = 0u64
+    while i < 20u64 {
+        if i == 18u64 {
+            assert idx_big[i] == 3u16
+        } else {
+            assert idx_big[i] == 100u16 + (i % 4u64).to_u16()
+        }
+        i += 1u64
+    }
+
+    // Underflow inside a SIMD block (index 15 of block 0) with restart enabled:
+    // non-restart underflow is still rejected, buffer untouched.
+    let idx_block: [u16; 18] = [0u16; 18]
+    i = 0u64
+    while i < 18u64 {
+        idx_block[i] = 50u16 + i.to_u16()
+        i += 1u64
+    }
+    idx_block[3] = 0xFFFFu16
+    idx_block[15] = 7u16
+    assert native_rsx_rebase_indices_u16(
+        mut idx_block, 18u32, 50u16, 1u32, 0xFFFFu16,
+    ) == -1i32
+    i = 0u64
+    while i < 18u64 {
+        if i == 3u64 {
+            assert idx_block[i] == 0xFFFFu16
+        } else if i == 15u64 {
+            assert idx_block[i] == 7u16
+        } else {
+            assert idx_block[i] == 50u16 + i.to_u16()
+        }
+        i += 1u64
+    }
+
+    // Restart sentinel does not mask a nearby underflow in the scalar tail.
+    let idx_r: [u16; 4] = [10u16, 0xFFFFu16, 9u16, 11u16]
+    assert native_rsx_rebase_indices_u16(
+        mut idx_r, 4u32, 10u16, 1u32, 0xFFFFu16,
+    ) == -1i32
+    assert idx_r[0] == 10u16
+    assert idx_r[1] == 0xFFFFu16
+    assert idx_r[2] == 9u16
+    assert idx_r[3] == 11u16
+}
+
+test "mesh_opt rebase_indices_u16 vector blocks and tails" {
+    // 37 indices: two full u16x16 blocks + 5-element scalar tail; 40-slot
+    // buffer has 3 trailing indices that must remain untouched.
+    let idx: [u16; 40] = [0u16; 40]
+    let i: u64 = 0u64
+    while i < 40u64 {
+        idx[i] = 0xBEEFu16
+        i += 1u64
+    }
+    i = 0u64
+    while i < 37u64 {
+        if i % 7u64 == 3u64 {
+            idx[i] = 0xFFFFu16
+        } else {
+            idx[i] = 1000u16 + (i % 5u64).to_u16()
+        }
+        i += 1u64
+    }
+    let rc = native_rsx_rebase_indices_u16(
+        mut idx, 37u32, 1000u16, 1u32, 0xFFFFu16,
+    )
+    assert rc == 37i32
+    i = 0u64
+    while i < 37u64 {
+        if i % 7u64 == 3u64 {
+            assert idx[i] == 0xFFFFu16
+        } else {
+            assert idx[i] == (i % 5u64).to_u16()
+        }
+        i += 1u64
+    }
+    while i < 40u64 {
+        assert idx[i] == 0xBEEFu16
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: strided vertex attribute deinterleave
+// ----------------------------------------------------------------------------
+
+test "mesh_opt deinterleave_vtx_attrib 4 8 12 and 16 byte attributes" {
+    let widths: [u32; 4] = [4u32, 8u32, 12u32, 16u32]
+    let w: u64 = 0u64
+    while w < 4u64 {
+        let ab = widths[w]
+        let ab64 = ab.to_u64()
+
+        // Strided source: 9 vertices * 24-byte stride, attr at offset 5.
+        let src: [u8; 216] = [0u8; 216]
+        let k: u64 = 0u64
+        while k < 216u64 {
+            src[k] = ((k * 37u64 + 11u64) & 0xFFu64).to_u8()
+            k += 1u64
+        }
+        let count: u64 = 9u64
+        let dst: [u8; 256] = [0xA5u8; 256]
+        let rc = native_rsx_deinterleave_vtx_attrib(
+            src, 24u32, 5u32, ab, count.to_u32(), mut dst,
+        )
+        let total = count * ab64
+        assert rc == total.to_i32()
+        let i: u64 = 0u64
+        while i < count {
+            let j: u64 = 0u64
+            while j < ab64 {
+                assert dst[i * ab64 + j] == src[i * 24u64 + 5u64 + j]
+                j += 1u64
+            }
+            i += 1u64
+        }
+        while i * ab64 < 256u64 {
+            assert dst[i * ab64] == 0xA5u8
+            i += 1u64
+        }
+
+        // Tight source layout (stride == attr_bytes, offset 0), 5 vertices.
+        let src_tight: [u8; 80] = [0u8; 80]
+        k = 0u64
+        while k < 80u64 {
+            src_tight[k] = ((k * 19u64 + 7u64) & 0xFFu64).to_u8()
+            k += 1u64
+        }
+        let dst_tight: [u8; 80] = [0x5Au8; 80]
+        let rc_tight = native_rsx_deinterleave_vtx_attrib(
+            src_tight, ab, 0u32, ab, 5u32, mut dst_tight,
+        )
+        assert rc_tight == (5u64 * ab64).to_i32()
+        k = 0u64
+        while k < 5u64 * ab64 {
+            assert dst_tight[k] == src_tight[k]
+            k += 1u64
+        }
+        while k < 80u64 {
+            assert dst_tight[k] == 0x5Au8
+            k += 1u64
+        }
+
+        // count == 0 writes nothing and returns 0.
+        let dst_zero: [u8; 32] = [0x33u8; 32]
+        assert native_rsx_deinterleave_vtx_attrib(
+            src, 24u32, 5u32, ab, 0u32, mut dst_zero,
+        ) == 0i32
+        assert dst_zero[0] == 0x33u8
+        assert dst_zero[31] == 0x33u8
+
+        w += 1u64
+    }
+}
+
+test "mesh_opt deinterleave_vtx_attrib rejects invalid widths, strides and OOB" {
+    let src: [u8; 64] = [0u8; 64]
+    let k: u64 = 0u64
+    while k < 64u64 {
+        src[k] = ((k * 13u64 + 3u64) & 0xFFu64).to_u8()
+        k += 1u64
+    }
+    let dst: [u8; 64] = [0xA5u8; 64]
+
+    // Unsupported attribute widths.
+    assert native_rsx_deinterleave_vtx_attrib(
+        src, 16u32, 0u32, 0u32, 2u32, mut dst,
+    ) == -1i32
+    assert native_rsx_deinterleave_vtx_attrib(
+        src, 16u32, 0u32, 3u32, 2u32, mut dst,
+    ) == -1i32
+    assert native_rsx_deinterleave_vtx_attrib(
+        src, 16u32, 0u32, 5u32, 2u32, mut dst,
+    ) == -1i32
+    assert native_rsx_deinterleave_vtx_attrib(
+        src, 32u32, 0u32, 20u32, 2u32, mut dst,
+    ) == -1i32
+
+    // Attribute span does not fit inside src_stride.
+    assert native_rsx_deinterleave_vtx_attrib(
+        src, 15u32, 0u32, 16u32, 1u32, mut dst,
+    ) == -1i32
+    assert native_rsx_deinterleave_vtx_attrib(
+        src, 8u32, 5u32, 4u32, 1u32, mut dst,
+    ) == -1i32
+    assert native_rsx_deinterleave_vtx_attrib(
+        src, 0u32, 0u32, 4u32, 1u32, mut dst,
+    ) == -1i32
+
+    // Source too short for the last vertex (5 * 16 = 80 > 64).
+    assert native_rsx_deinterleave_vtx_attrib(
+        src, 16u32, 0u32, 16u32, 5u32, mut dst,
+    ) == -1i32
+    // Strided source too short at the last attribute only.
+    assert native_rsx_deinterleave_vtx_attrib(
+        src, 24u32, 5u32, 12u32, 3u32, mut dst,
+    ) == -1i32
+
+    // Destination too short (3 * 16 = 48 > 47).
+    let dst_small: [u8; 47] = [0x66u8; 47]
+    assert native_rsx_deinterleave_vtx_attrib(
+        src, 16u32, 0u32, 16u32, 3u32, mut dst_small,
+    ) == -1i32
+    assert dst_small[0] == 0x66u8
+    assert dst_small[46] == 0x66u8
+
+    // Byte count overflowing the i32 return range.
+    assert native_rsx_deinterleave_vtx_attrib(
+        src, 16u32, 0u32, 16u32, 0x20000000u32, mut dst,
+    ) == -1i32
+
+    // Nothing was written by any rejected call.
+    k = 0u64
+    while k < 64u64 {
+        assert dst[k] == 0xA5u8
+        k += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: degenerate triangle scan
+// ----------------------------------------------------------------------------
+
+test "mesh_opt count_degenerate_tris_u16 counts all degeneracy forms" {
+    // 11 triangles covering a==b, b==c, a==c, all-equal and valid triangles.
+    let idx: [u16; 33] = [
+        0u16, 1u16, 2u16,       // valid
+        3u16, 3u16, 4u16,       // a == b
+        5u16, 6u16, 6u16,       // b == c
+        7u16, 8u16, 7u16,       // a == c
+        9u16, 9u16, 9u16,       // all equal
+        10u16, 11u16, 12u16,    // valid
+        13u16, 14u16, 15u16,    // valid
+        16u16, 17u16, 18u16,    // valid
+        19u16, 20u16, 19u16,    // a == c
+        21u16, 21u16, 22u16,    // a == b
+        23u16, 24u16, 25u16,    // valid
+    ]
+    assert native_rsx_count_degenerate_tris_u16(idx, 11u32) == 6i32
+    assert native_rsx_count_degenerate_tris_u16(idx, 10u32) == 6i32
+    assert native_rsx_count_degenerate_tris_u16(idx, 9u32) == 5i32
+    assert native_rsx_count_degenerate_tris_u16(idx, 8u32) == 4i32
+    assert native_rsx_count_degenerate_tris_u16(idx, 5u32) == 4i32
+    assert native_rsx_count_degenerate_tris_u16(idx, 4u32) == 3i32
+    assert native_rsx_count_degenerate_tris_u16(idx, 1u32) == 0i32
+    assert native_rsx_count_degenerate_tris_u16(idx, 0u32) == 0i32
+
+    // All-degenerate buffer hits the 4x unrolled path + tail.
+    let all_deg: [u16; 21] = [
+        1u16, 1u16, 1u16,
+        2u16, 2u16, 3u16,
+        4u16, 5u16, 5u16,
+        6u16, 7u16, 6u16,
+        8u16, 8u16, 8u16,
+        9u16, 9u16, 10u16,
+        11u16, 12u16, 12u16,
+    ]
+    assert native_rsx_count_degenerate_tris_u16(all_deg, 7u32) == 7i32
+
+    // No-degenerate buffer returns 0.
+    let clean: [u16; 18] = [
+        0u16, 1u16, 2u16,
+        3u16, 4u16, 5u16,
+        6u16, 7u16, 8u16,
+        9u16, 10u16, 11u16,
+        12u16, 13u16, 14u16,
+        15u16, 16u16, 17u16,
+    ]
+    assert native_rsx_count_degenerate_tris_u16(clean, 6u32) == 0i32
+}
+
+test "mesh_opt count_degenerate_tris_u16 rejects OOB and overflow" {
+    // 8 indices can hold only 2 complete triangles.
+    let idx: [u16; 8] = [0u16, 1u16, 2u16, 3u16, 3u16, 4u16, 5u16, 6u16]
+    assert native_rsx_count_degenerate_tris_u16(idx, 2u32) == 1i32
+    assert native_rsx_count_degenerate_tris_u16(idx, 3u32) == -1i32
+    assert native_rsx_count_degenerate_tris_u16(idx, 0u32) == 0i32
+
+    let two: [u16; 2] = [0u16, 1u16]
+    assert native_rsx_count_degenerate_tris_u16(two, 1u32) == -1i32
+    assert native_rsx_count_degenerate_tris_u16(two, 0x80000000u32) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "mesh_opt kernels run under @budget(max_heap_allocs: 0)" {
+    // AABB over 6 tightly packed vertices.
+    let pos: [f32; 18] = [
+        0.0f32, 0.0f32, 0.0f32,
+        -4.0f32, 2.0f32, 1.0f32,
+        3.0f32, -1.0f32, 5.0f32,
+        1.0f32, 6.0f32, -2.0f32,
+        2.0f32, 2.0f32, 2.0f32,
+        -1.0f32, 0.0f32, 4.0f32,
+    ]
+    let mm: [f32; 6] = [0.0f32; 6]
+    assert mesh_opt_t_zero_alloc_aabb(pos, 3u32, 6u32, mut mm) == 1i32
+    assert mm[0] == -4.0f32
+    assert mm[1] == -1.0f32
+    assert mm[2] == -2.0f32
+    assert mm[3] == 3.0f32
+    assert mm[4] == 6.0f32
+    assert mm[5] == 5.0f32
+
+    // Index rebase with restart sentinel.
+    let idx: [u16; 5] = [100u16, 102u16, 0xFFFFu16, 101u16, 104u16]
+    assert mesh_opt_t_zero_alloc_rebase(
+        mut idx, 5u32, 100u16, 1u32, 0xFFFFu16,
+    ) == 5i32
+    assert idx[0] == 0u16
+    assert idx[1] == 2u16
+    assert idx[2] == 0xFFFFu16
+    assert idx[3] == 1u16
+    assert idx[4] == 4u16
+
+    // 16-byte attribute deinterleave (u8x16 fast path).
+    let src: [u8; 32] = [0u8; 32]
+    let k: u64 = 0u64
+    while k < 32u64 {
+        src[k] = (k + 16u64).to_u8()
+        k += 1u64
+    }
+    let dst: [u8; 32] = [0u8; 32]
+    assert mesh_opt_t_zero_alloc_deinterleave(
+        src, 16u32, 0u32, 16u32, 2u32, mut dst,
+    ) == 32i32
+    k = 0u64
+    while k < 32u64 {
+        assert dst[k] == (k + 16u64).to_u8()
+        k += 1u64
+    }
+
+    // Degenerate triangle scan.
+    let tris: [u16; 9] = [
+        0u16, 1u16, 2u16,
+        4u16, 4u16, 5u16,
+        6u16, 7u16, 8u16,
+    ]
+    assert mesh_opt_t_zero_alloc_degen(tris, 3u32) == 1i32
+}

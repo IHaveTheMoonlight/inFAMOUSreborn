@@ -1,0 +1,425 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX mesh/geometry analysis & vertex-buffer packing kernels
+//
+// 100% hardware-agnostic implementations using only portable
+// `std.simd.f32x4` / `std.simd.u16x16` / `std.simd.u8x16` / `std.bytes`
+// operations. No architecture- or vendor-specific intrinsics are used, and
+// every kernel is zero-allocation with `@overflow(wrap)`.
+//
+//   1. Strided XYZ f32 vertex-buffer tight AABB extraction (SIMD f32x4),
+//      skipping vertices that contain NaN coordinates.
+//   2. 16-bit index rebasing by a base vertex offset, preserving primitive
+//      restart sentinels and rejecting underflow so vertex uploads only
+//      need the [min_vtx..max_vtx] window.
+//   3. Single strided vertex-attribute deinterleave into a tight stream
+//      for 4/8/12/16-byte attributes (u8x16 fast path for 16-byte attrs).
+//   4. Degenerate triangle scan over a u16 triangle-list index buffer.
+//
+// All slice bounds are validated before any output is written. Kernels
+// return -1 on invalid arguments / OOB and leave caller buffers untouched
+// on error.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Kernel 1: tight AABB over a strided XYZ f32 vertex buffer.
+//
+// Vertex i starts at `pos_xyz[i * stride_f32]` and stores (x, y, z) in the
+// first three floats of the stride. Four vertices are gathered per iteration
+// into three f32x4 component vectors; any vertex with a NaN in x, y or z is
+// skipped entirely (masked out before the lane-wise min/max). The scalar tail
+// applies the same skip rule.
+//
+// Writes [min_x, min_y, min_z, max_x, max_y, max_z] into `out_minmax6`.
+// Returns:
+//   1i32  when at least one valid vertex contributed to the AABB,
+//   0i32  when `count == 0` or every vertex was skipped due to NaN (the
+//         output is then set to [+inf, +inf, +inf, -inf, -inf, -inf]),
+//  -1i32  on invalid stride (< 3), output capacity < 6, count too large for
+//         i32, or source slice OOB (output untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_compute_aabb_xyz_f32x4(
+    pos_xyz: [f32],
+    stride_f32: u32,
+    count: u32,
+    mut out_minmax6: [f32],
+) -> i32 {
+    if out_minmax6.len() < 6u64 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if n == 0u64 {
+        out_minmax6[0] = std.f32.INFINITY
+        out_minmax6[1] = std.f32.INFINITY
+        out_minmax6[2] = std.f32.INFINITY
+        out_minmax6[3] = std.f32.NEG_INFINITY
+        out_minmax6[4] = std.f32.NEG_INFINITY
+        out_minmax6[5] = std.f32.NEG_INFINITY
+        return 0i32
+    }
+    if stride_f32 < 3u32 || n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let stride = stride_f32.to_u64()
+    let required = (n - 1u64) * stride + 3u64
+    if pos_xyz.len() < required {
+        return -1i32
+    }
+
+    let pos_inf = std.simd.f32x4.splat(std.f32.INFINITY)
+    let neg_inf = std.simd.f32x4.splat(std.f32.NEG_INFINITY)
+    let acc_min_x = pos_inf
+    let acc_min_y = pos_inf
+    let acc_min_z = pos_inf
+    let acc_max_x = neg_inf
+    let acc_max_y = neg_inf
+    let acc_max_z = neg_inf
+    let seen = false
+
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let b0 = i * stride
+        let b1 = b0 + stride
+        let b2 = b1 + stride
+        let b3 = b2 + stride
+        let x = std.simd.f32x4.from_array([
+            pos_xyz[b0],
+            pos_xyz[b1],
+            pos_xyz[b2],
+            pos_xyz[b3],
+        ])
+        let y = std.simd.f32x4.from_array([
+            pos_xyz[b0 + 1u64],
+            pos_xyz[b1 + 1u64],
+            pos_xyz[b2 + 1u64],
+            pos_xyz[b3 + 1u64],
+        ])
+        let z = std.simd.f32x4.from_array([
+            pos_xyz[b0 + 2u64],
+            pos_xyz[b1 + 2u64],
+            pos_xyz[b2 + 2u64],
+            pos_xyz[b3 + 2u64],
+        ])
+        // NaN != NaN: a lane is valid only when all three components compare
+        // equal to themselves.
+        let good = (x == x) & (y == y) & (z == z)
+        if std.simd.boolx4.bitmask(good) != 0u32 {
+            seen = true
+        }
+        let min_x = std.simd.f32x4.select(good, x, pos_inf)
+        let min_y = std.simd.f32x4.select(good, y, pos_inf)
+        let min_z = std.simd.f32x4.select(good, z, pos_inf)
+        let max_x = std.simd.f32x4.select(good, x, neg_inf)
+        let max_y = std.simd.f32x4.select(good, y, neg_inf)
+        let max_z = std.simd.f32x4.select(good, z, neg_inf)
+        acc_min_x = std.simd.f32x4.min(acc_min_x, min_x)
+        acc_min_y = std.simd.f32x4.min(acc_min_y, min_y)
+        acc_min_z = std.simd.f32x4.min(acc_min_z, min_z)
+        acc_max_x = std.simd.f32x4.max(acc_max_x, max_x)
+        acc_max_y = std.simd.f32x4.max(acc_max_y, max_y)
+        acc_max_z = std.simd.f32x4.max(acc_max_z, max_z)
+        i += 4u64
+    }
+
+    let min_x = std.simd.f32x4.reduce_min(acc_min_x)
+    let min_y = std.simd.f32x4.reduce_min(acc_min_y)
+    let min_z = std.simd.f32x4.reduce_min(acc_min_z)
+    let max_x = std.simd.f32x4.reduce_max(acc_max_x)
+    let max_y = std.simd.f32x4.reduce_max(acc_max_y)
+    let max_z = std.simd.f32x4.reduce_max(acc_max_z)
+
+    while i < n {
+        let off = i * stride
+        let vx = pos_xyz[off]
+        let vy = pos_xyz[off + 1u64]
+        let vz = pos_xyz[off + 2u64]
+        let valid = !std.f32.is_nan(vx) &&
+            !std.f32.is_nan(vy) &&
+            !std.f32.is_nan(vz)
+        if valid {
+            seen = true
+            min_x = std.f32.min(min_x, vx)
+            min_y = std.f32.min(min_y, vy)
+            min_z = std.f32.min(min_z, vz)
+            max_x = std.f32.max(max_x, vx)
+            max_y = std.f32.max(max_y, vy)
+            max_z = std.f32.max(max_z, vz)
+        }
+        i += 1u64
+    }
+
+    if !seen {
+        out_minmax6[0] = std.f32.INFINITY
+        out_minmax6[1] = std.f32.INFINITY
+        out_minmax6[2] = std.f32.INFINITY
+        out_minmax6[3] = std.f32.NEG_INFINITY
+        out_minmax6[4] = std.f32.NEG_INFINITY
+        out_minmax6[5] = std.f32.NEG_INFINITY
+        return 0i32
+    }
+
+    out_minmax6[0] = min_x
+    out_minmax6[1] = min_y
+    out_minmax6[2] = min_z
+    out_minmax6[3] = max_x
+    out_minmax6[4] = max_y
+    out_minmax6[5] = max_z
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: rebase u16 indices by a base vertex offset.
+//
+// Subtracts `base_offset` from the first `count` indices in `idx` in place.
+// When `restart_en != 0`, entries equal to `restart_idx` are primitive-restart
+// sentinels: they are preserved verbatim and excluded from the `>= base_offset`
+// check. Every other index must be `>= base_offset` or the whole call fails.
+//
+// The validation pass completes before the mutation pass, so `idx` is left
+// untouched when an underflow is detected. Processes 16 indices per
+// `u16x16` block with a scalar tail.
+//
+// Returns `count` on success, 0 when `count == 0`, or -1 on underflow / OOB /
+// count overflow (nothing written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_rebase_indices_u16(
+    mut idx: [u16],
+    count: u32,
+    base_offset: u16,
+    restart_en: u32,
+    restart_idx: u16,
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n > idx.len() {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let base_vec = std.simd.u16x16.splat(base_offset)
+    let restart_vec = std.simd.u16x16.splat(restart_idx)
+
+    // Pass 1: validate every index before writing anything.
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v = std.simd.u16x16.load_slice(idx, i)
+        let ge = v >= base_vec
+        let ok = if restart_en != 0u32 {
+            let is_restart = v == restart_vec
+            ge | is_restart
+        } else {
+            ge
+        }
+        if std.simd.boolx16.bitmask(ok) != 0xFFFFu32 {
+            return -1i32
+        }
+        i += 16u64
+    }
+    while i < n {
+        let v = idx[i]
+        let is_restart = restart_en != 0u32 && v == restart_idx
+        if !is_restart && v < base_offset {
+            return -1i32
+        }
+        i += 1u64
+    }
+
+    // Pass 2: subtract the base, preserving restart sentinels.
+    i = 0u64
+    while i + 16u64 <= n {
+        let v = std.simd.u16x16.load_slice(idx, i)
+        let sub = v - base_vec
+        let out = if restart_en != 0u32 {
+            let is_restart = v == restart_vec
+            std.simd.u16x16.select(is_restart, v, sub)
+        } else {
+            sub
+        }
+        std.simd.u16x16.store_slice(out, mut idx, i)
+        i += 16u64
+    }
+    while i < n {
+        let v = idx[i]
+        let is_restart = restart_en != 0u32 && v == restart_idx
+        if !is_restart {
+            idx[i] = v - base_offset
+        }
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: deinterleave one strided vertex attribute into a tight stream.
+//
+// Copies `attr_bytes` bytes from `src[i * src_stride + attr_off]` to
+// `dst[i * attr_bytes]` for i in 0..count. Supported attribute widths are
+// 4, 8, 12 and 16 bytes. The 16-byte path moves one full vertex attribute per
+// `u8x16` load/store; 4/8/12-byte paths use portable `std.bytes` word moves.
+//
+// `attr_off + attr_bytes` must fit inside `src_stride`. Returns the number of
+// bytes written (`count * attr_bytes`), 0 for `count == 0`, or -1 on invalid
+// attribute width / stride / OOB / i32 overflow (nothing written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_deinterleave_vtx_attrib(
+    src: [u8],
+    src_stride: u32,
+    attr_off: u32,
+    attr_bytes: u32,
+    count: u32,
+    mut dst: [u8],
+) -> i32 {
+    if attr_bytes != 4u32 && attr_bytes != 8u32 &&
+        attr_bytes != 12u32 && attr_bytes != 16u32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let ab = attr_bytes.to_u64()
+    let stride = src_stride.to_u64()
+    let off = attr_off.to_u64()
+    if off + ab > stride {
+        return -1i32
+    }
+    let total = n * ab
+    if total > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n > 0u64 {
+        let last_end = (n - 1u64) * stride + off + ab
+        if last_end > src.len() {
+            return -1i32
+        }
+    }
+    if total > dst.len() {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let i: u64 = 0u64
+    if attr_bytes == 16u32 {
+        while i < n {
+            let s_off = i * stride + off
+            let d_off = i * 16u64
+            let v = std.simd.u8x16.load(src, s_off)
+            std.simd.u8x16.store(v, mut dst, d_off)
+            i += 1u64
+        }
+    } else if attr_bytes == 8u32 {
+        while i < n {
+            let s_off = i * stride + off
+            let v = std.bytes.load_u64_le(src, s_off)
+            std.bytes.store_u64_le_slice(mut dst, i * 8u64, v)
+            i += 1u64
+        }
+    } else if attr_bytes == 4u32 {
+        while i < n {
+            let s_off = i * stride + off
+            let v = std.bytes.load_u32_le(src, s_off)
+            std.bytes.store_u32_le_slice(mut dst, i * 4u64, v)
+            i += 1u64
+        }
+    } else {
+        // attr_bytes == 12: one 8-byte move plus one 4-byte move per vertex.
+        while i < n {
+            let s_off = i * stride + off
+            let lo = std.bytes.load_u64_le(src, s_off)
+            let hi = std.bytes.load_u32_le(src, s_off + 8u64)
+            let d_off = i * 12u64
+            std.bytes.store_u64_le_slice(mut dst, d_off, lo)
+            std.bytes.store_u32_le_slice(mut dst, d_off + 8u64, hi)
+            i += 1u64
+        }
+    }
+    total.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: count degenerate triangles in a u16 triangle-list index buffer.
+//
+// A triangle (a, b, c) is degenerate when any two of its vertex indices are
+// equal: a == b || b == c || a == c. Scans `tri_count` triangles (3 indices
+// each, 4 triangles unrolled per iteration + scalar tail).
+//
+// Returns the degenerate triangle count, 0 when `tri_count == 0`, or -1 when
+// the index buffer is too short for `tri_count * 3` indices or `tri_count`
+// exceeds the i32 return range.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_count_degenerate_tris_u16(
+    idx: [u16],
+    tri_count: u32,
+) -> i32 {
+    let n = tri_count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n * 3u64 > idx.len() {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let degenerate: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let b = i * 3u64
+        let a0 = idx[b]
+        let b0 = idx[b + 1u64]
+        let c0 = idx[b + 2u64]
+        let a1 = idx[b + 3u64]
+        let b1 = idx[b + 4u64]
+        let c1 = idx[b + 5u64]
+        let a2 = idx[b + 6u64]
+        let b2 = idx[b + 7u64]
+        let c2 = idx[b + 8u64]
+        let a3 = idx[b + 9u64]
+        let b3 = idx[b + 10u64]
+        let c3 = idx[b + 11u64]
+        if a0 == b0 || b0 == c0 || a0 == c0 {
+            degenerate += 1u64
+        }
+        if a1 == b1 || b1 == c1 || a1 == c1 {
+            degenerate += 1u64
+        }
+        if a2 == b2 || b2 == c2 || a2 == c2 {
+            degenerate += 1u64
+        }
+        if a3 == b3 || b3 == c3 || a3 == c3 {
+            degenerate += 1u64
+        }
+        i += 4u64
+    }
+    while i < n {
+        let b = i * 3u64
+        let a = idx[b]
+        let bb = idx[b + 1u64]
+        let c = idx[b + 2u64]
+        if a == bb || bb == c || a == c {
+            degenerate += 1u64
+        }
+        i += 1u64
+    }
+    degenerate.to_i32()
+}

@@ -43,8 +43,25 @@ namespace {
 void put_log(char* log, u32 log_size, const char* what, const char* detail)
 {
     if (!log || log_size == 0) return;
-    snprintf(log, log_size, "%s%s%s", what ? what : "",
-             (what && detail && *detail) ? ": " : "", detail ? detail : "");
+    const size_t cap = (size_t)log_size - 1u;
+    size_t pos = 0;
+    if (what) {
+        size_t n = strlen(what);
+        if (n > cap) n = cap;
+        memcpy(log, what, n);
+        pos = n;
+    }
+    if (what && detail && *detail) {
+        if (pos < cap) log[pos++] = ':';
+        if (pos < cap) log[pos++] = ' ';
+    }
+    if (detail) {
+        size_t n = strlen(detail);
+        if (n > cap - pos) n = cap - pos;
+        if (n) memcpy(log + pos, detail, n);
+        pos += n;
+    }
+    log[pos] = '\0';
 }
 
 bool glslang_ready()
@@ -174,7 +191,11 @@ extern "C" int rsx_hlsl_to_msl(const char* hlsl, int stage,
         return -1;
     }
     const EShLanguage lang = (stage == RSX_SHADER_STAGE_VERTEX) ? EShLangVertex : EShLangFragment;
-    std::vector<unsigned int> spirv;
+    /* Reuse the SPIR-V words across translations on this thread: the vector
+     * otherwise allocates and frees its backing store on every shader. */
+    thread_local std::vector<unsigned int> spirv;
+    spirv.clear();
+    if (spirv.capacity() < 2048u) spirv.reserve(2048u);
     if (!hlsl_to_spirv(hlsl, lang, spirv, log, log_size)) return -1;
     if (!spirv_to_msl(spirv, out, out_size, log, log_size)) return -1;
     return 0;

@@ -64,6 +64,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define MTL_COLD __attribute__((noinline, cold))
+#else
+#define MTL_COLD
+#endif
+
 /* ------------------------------------------------------------------------- */
 
 static id<MTLDevice>       s_dev;
@@ -672,6 +678,14 @@ static id<MTLFunction> compile_guest_function(const char* msl, const char* what)
     return fn;
 }
 
+static MTL_COLD void log_vp_trace(u32 hash, int ni, int ok)
+{
+    static int n = 0;
+    if (n++ < 32)
+        fprintf(stderr, "[RSX metal] vertex program %08X: %d instrs -> %s\n",
+                hash, ni, ok ? "ok" : "FAILED (built-in shader instead)");
+}
+
 /* The vertex program the draw would run: a slot in s_vp_cache, or -1 when
  * there is none, it could not be translated, or the cache is full. Follows
  * the D3D12 backend's vp_get_vs: the program starts at the instruction
@@ -714,9 +728,7 @@ static int vp_slot_for(const rsx_state* st, u32 vtex_mask)
             fn = compile_guest_function(s_msl, name);
         }
     }
-    { static int n = 0; if (n++ < 32)
-        fprintf(stderr, "[RSX metal] vertex program %08X: %d instrs -> %s\n",
-                hash, ni, fn ? "ok" : "FAILED (built-in shader instead)"); }
+    log_vp_trace(hash, ni, fn != nil);
 
     const int slot = (int)s_vp_count++;
     s_vp_cache[slot].hash = hash;
@@ -729,6 +741,15 @@ static int vp_slot_for(const rsx_state* st, u32 vtex_mask)
  * because the guest programs are compiled against them. */
 static u32 cube_mask_for(const rsx_state* st);
 static u32 vtex_mask_for(const rsx_state* st);
+
+static MTL_COLD void log_fp_trace(u64 key, int ni, u32 nconst, int ok)
+{
+    static int n = 0;
+    if (n++ < 32)
+        fprintf(stderr, "[RSX metal] fragment program %016llX: %d instrs, %u constants -> %s\n",
+                (unsigned long long)key, ni, nconst,
+                ok ? "ok" : "FAILED (built-in shader instead)");
+}
 
 /* The fragment program the draw would run, resolved as the D3D12 backend's
  * vp_get_fp_pso does: SET_SHADER_PROGRAM's low bits are the location (1 =
@@ -789,10 +810,7 @@ static int fp_slot_for(const rsx_state* st, const u8** uc, u32 cube_mask)
             fn = compile_guest_function(s_msl, name);
         }
     }
-    { static int n = 0; if (n++ < 32)
-        fprintf(stderr, "[RSX metal] fragment program %016llX: %d instrs, %u constants -> %s\n",
-                (unsigned long long)key, ni, nconst,
-                fn ? "ok" : "FAILED (built-in shader instead)"); }
+    log_fp_trace(key, ni, nconst, fn != nil);
 
     const int slot = (int)s_fp_count++;
     s_fp_cache[slot].key    = key;
@@ -1040,6 +1058,16 @@ static id<MTLTexture> upload_texture(const u8* src, u32 w, u32 h, u32 fmt,
     return tex;
 }
 
+static MTL_COLD void log_texture_trace(u32 w, u32 h, u32 fmt, u32 levels,
+                                       int cube, u32 ea, int local, int ok)
+{
+    static int n = 0;
+    if (n++ < 16)
+        fprintf(stderr, "[RSX metal] texture %ux%u fmt 0x%02X %u level(s)%s at 0x%08X (%s) -> %s\n",
+                w, h, fmt, levels ? levels : 1u, cube ? " cube" : "", ea,
+                local ? "local" : "main", ok ? "ok" : "FAILED");
+}
+
 /* The texture a unit samples: a slot in s_tex_cache, or -1 for the zero
  * texture (unit disabled, unresolvable, or a full cache). Resolved as the
  * D3D12 backend's bind_texture does it: the location is SET_TEXTURE_FORMAT's
@@ -1083,11 +1111,8 @@ static int tex_slot_for(const rsx_texture_state* t)
 
     id<MTLTexture> tex = upload_texture(vm_base + ea, w, h, fmt, t->control1,
                                         levels, pitch, cube);
-    { static int n = 0; if (n++ < 16)
-        fprintf(stderr, "[RSX metal] texture %ux%u fmt 0x%02X %u level(s)%s at 0x%08X (%s) -> %s\n",
-                w, h, fmt, levels ? levels : 1u, cube ? " cube" : "", ea,
-                (t->format & 3u) == 1u ? "local" : "main",
-                tex ? "ok" : "FAILED"); }
+    log_texture_trace(w, h, fmt, levels, cube, ea, (t->format & 3u) == 1u,
+                      tex != nil);
     const int slot = (int)s_tex_count++;
     MtlTexEntry* e = &s_tex_cache[slot];
     e->ea = ea; e->w = w; e->h = h; e->format = t->format; e->control1 = t->control1;
@@ -1248,6 +1273,14 @@ static int surface_find(u32 off)
     return -1;
 }
 
+static MTL_COLD void log_surface_trace(u32 off, u32 w, u32 h, u32 fmt, int ok)
+{
+    static int n = 0;
+    if (n++ < 16)
+        fprintf(stderr, "[RSX metal] surface 0x%08X %ux%u fmt 0x%02X -> %s\n",
+                off, w, h, fmt & 0x1Fu, ok ? "ok" : "FAILED");
+}
+
 /* Make sure a surface exists for this offset at this size and format, and
  * return its slot. */
 static int surface_get(u32 off, u32 w, u32 h, u32 fmt)
@@ -1278,9 +1311,7 @@ static int surface_get(u32 off, u32 w, u32 h, u32 fmt)
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
                MTLTextureUsagePixelFormatView;
     id<MTLTexture> tex = [s_dev newTextureWithDescriptor:td];
-    { static int n = 0; if (n++ < 16)
-        fprintf(stderr, "[RSX metal] surface 0x%08X %ux%u fmt 0x%02X -> %s\n",
-                off, w, h, fmt & 0x1Fu, tex ? "ok" : "FAILED"); }
+    log_surface_trace(off, w, h, fmt, tex != nil);
 
     MtlSurface* s = &s_surf[slot];
     s->off = off; s->w = w; s->h = h; s->fmt = fmt;
@@ -1385,6 +1416,15 @@ static void target_for(const rsx_state* st, MtlTarget* t)
         if (t->mrt[m]) surface_get(t->mrt[m], t->w, t->h, t->fmt);
 }
 
+static MTL_COLD void log_own_target_trace(u32 unit, u32 offset)
+{
+    static int n = 0;
+    if (n++ < 1)
+        fprintf(stderr, "[RSX metal] unit %u samples the surface the pass "
+                        "draws into (0x%08X); reading the zero texture\n",
+                unit, offset);
+}
+
 /* Resolve every enabled texture unit for a guest-program draw. */
 static void textures_for(const rsx_state* st, MtlDraw* d)
 {
@@ -1400,10 +1440,7 @@ static void textures_for(const rsx_state* st, MtlDraw* d)
         if (surf >= 0) {
             d->samp[u] = samp_slot_for(t);
             if (rt_is_own_target(d, t->offset)) {
-                { static int n = 0; if (n++ < 1)
-                    fprintf(stderr, "[RSX metal] unit %u samples the surface the pass "
-                                    "draws into (0x%08X); reading the zero texture\n",
-                            u, t->offset); }
+                log_own_target_trace(u, t->offset);
                 continue;                 /* leaves the unit on the zero texture */
             }
             d->tex_rt[u] = rtview_for(surf, t->control1, t->format);
@@ -1801,6 +1838,24 @@ typedef struct {
     double w, h;                  /* the target's size, for the viewport */
     MTLPixelFormat color_pf;
     u32 nrt;                      /* bound colour attachments */
+    /* Encoder state dedup for the pass. A new encoder resets every one of
+     * these, so each pass binds its first draw's state and then skips repeats. */
+    id<MTLRenderPipelineState> pso;
+    id<MTLDepthStencilState> ds;
+    int have_ds;
+    MTLCullMode cull;
+    MTLWinding winding;
+    int have_cull, have_winding;
+    u32 stencil_ref;
+    int have_stencil_ref;
+    MTLViewport vp;
+    int have_scissor;
+    MTLScissorRect scissor;
+    int vb0_kind;                 /* 0 unset, 1 guest cbuf, 2 built-in mvp */
+    u32 vb0_off;
+    float vb0_mvp[16];
+    int fbuf_valid;
+    u32 fbuf_off;
 } MtlPassState;
 
 /* Do two records belong in the same pass? Only the colour targets decide it:
@@ -1910,6 +1965,17 @@ static id<MTLRenderCommandEncoder> begin_pass(id<MTLCommandBuffer> cb,
     ps->w        = (double)[color width];
     ps->h        = (double)[color height];
     ps->color_pf = [color pixelFormat];
+    ps->pso      = nil;
+    ps->ds       = nil;
+    ps->have_ds  = 0;
+    ps->have_cull = ps->have_winding = 0;
+    ps->have_stencil_ref = 0;
+    ps->stencil_ref = 0;
+    ps->have_scissor = 0;
+    ps->vb0_kind = 0;
+    ps->vb0_off = 0;
+    ps->fbuf_valid = 0;
+    ps->fbuf_off = 0;
 
     if (ps->vb) [enc setVertexBuffer:ps->vb offset:0 atIndex:MTL_VB_INDEX];
     /* Every fragment texture unit starts on the zero texture -- a guest
@@ -1931,7 +1997,21 @@ static id<MTLRenderCommandEncoder> begin_pass(id<MTLCommandBuffer> cb,
      * into a surface of its own. Each draw narrows it to the guest rect. */
     MTLViewport vp = { 0.0, 0.0, ps->w, ps->h, 0.0, 1.0 };
     [enc setViewport:vp];
+    ps->vp = vp;
     return enc;
+}
+
+static int viewport_same(const MTLViewport* a, const MTLViewport* b)
+{
+    return a->originX == b->originX && a->originY == b->originY &&
+           a->width == b->width && a->height == b->height &&
+           a->znear == b->znear && a->zfar == b->zfar;
+}
+
+static int scissor_same(const MTLScissorRect* a, const MTLScissorRect* b)
+{
+    return a->x == b->x && a->y == b->y &&
+           a->width == b->width && a->height == b->height;
 }
 
 static void encode_draw(id<MTLRenderCommandEncoder> enc, const MtlDraw* d,
@@ -1939,12 +2019,32 @@ static void encode_draw(id<MTLRenderCommandEncoder> enc, const MtlDraw* d,
 {
     id<MTLRenderPipelineState> pso = pso_for(d, ps->color_pf, ps->nrt);
     if (!pso) return;
-    [enc setRenderPipelineState:pso];
-    [enc setCullMode:d->cull];
-    [enc setFrontFacingWinding:d->winding];
-    [enc setDepthStencilState:(d->ds_idx >= 0 ? s_ds_cache[d->ds_idx].state
-                                              : s_ds_default)];
-    [enc setStencilReferenceValue:d->stencil_ref];
+    if (pso != ps->pso) {
+        [enc setRenderPipelineState:pso];
+        ps->pso = pso;
+    }
+    if (!ps->have_cull || d->cull != ps->cull) {
+        [enc setCullMode:d->cull];
+        ps->cull = d->cull;
+        ps->have_cull = 1;
+    }
+    if (!ps->have_winding || d->winding != ps->winding) {
+        [enc setFrontFacingWinding:d->winding];
+        ps->winding = d->winding;
+        ps->have_winding = 1;
+    }
+    id<MTLDepthStencilState> ds = (d->ds_idx >= 0 ? s_ds_cache[d->ds_idx].state
+                                                  : s_ds_default);
+    if (!ps->have_ds || ds != ps->ds) {
+        [enc setDepthStencilState:ds];
+        ps->ds = ds;
+        ps->have_ds = 1;
+    }
+    if (!ps->have_stencil_ref || ps->stencil_ref != d->stencil_ref) {
+        [enc setStencilReferenceValue:d->stencil_ref];
+        ps->stencil_ref = d->stencil_ref;
+        ps->have_stencil_ref = 1;
+    }
     /* The guest viewport rect when it fits inside the target, else the whole
      * target -- render_frame's rule. Sub-viewport layouts place their quads
      * with this rect and nothing else, so a forced full-target viewport draws
@@ -1956,13 +2056,29 @@ static void encode_draw(id<MTLRenderCommandEncoder> enc, const MtlDraw* d,
         vp.originX = (double)d->rt.vp_x; vp.originY = (double)d->rt.vp_y;
         vp.width   = (double)d->rt.vp_w; vp.height  = (double)d->rt.vp_h;
     }
-    [enc setViewport:vp];
-    [enc setScissorRect:(MTLScissorRect){
+    if (!viewport_same(&vp, &ps->vp)) {
+        [enc setViewport:vp];
+        ps->vp = vp;
+    }
+    MTLScissorRect sc = {
         (NSUInteger)vp.originX, (NSUInteger)vp.originY,
-        (NSUInteger)vp.width,   (NSUInteger)vp.height }];
+        (NSUInteger)vp.width,   (NSUInteger)vp.height };
+    if (!ps->have_scissor || !scissor_same(&sc, &ps->scissor)) {
+        [enc setScissorRect:sc];
+        ps->scissor = sc;
+        ps->have_scissor = 1;
+    }
     if (d->vs_idx >= 0 && ps->cbuf) {
-        [enc setVertexBuffer:ps->cbuf offset:d->vp_cb_off atIndex:0];
-        [enc setFragmentBuffer:ps->cbuf offset:d->fp_cb_off atIndex:1];
+        if (ps->vb0_kind != 1 || ps->vb0_off != d->vp_cb_off) {
+            [enc setVertexBuffer:ps->cbuf offset:d->vp_cb_off atIndex:0];
+            ps->vb0_kind = 1;
+            ps->vb0_off  = d->vp_cb_off;
+        }
+        if (!ps->fbuf_valid || ps->fbuf_off != d->fp_cb_off) {
+            [enc setFragmentBuffer:ps->cbuf offset:d->fp_cb_off atIndex:1];
+            ps->fbuf_valid = 1;
+            ps->fbuf_off   = d->fp_cb_off;
+        }
         for (int u = 0; u < RSX_MAX_TEXTURES; u++) {
             const int want = tex_binding_id(d, u);
             if (want != ps->tex[u]) {
@@ -1991,7 +2107,12 @@ static void encode_draw(id<MTLRenderCommandEncoder> enc, const MtlDraw* d,
             }
         }
     } else {
-        [enc setVertexBytes:d->mvp length:sizeof(d->mvp) atIndex:0];
+        if (ps->vb0_kind != 2 ||
+            memcmp(ps->vb0_mvp, d->mvp, sizeof d->mvp) != 0) {
+            [enc setVertexBytes:d->mvp length:sizeof(d->mvp) atIndex:0];
+            memcpy(ps->vb0_mvp, d->mvp, sizeof d->mvp);
+            ps->vb0_kind = 2;
+        }
     }
     [enc drawPrimitives:d->topology vertexStart:d->base vertexCount:d->count];
 }
@@ -2767,37 +2888,111 @@ static void eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
 
 /* ---- replay -------------------------------------------------------------- */
 
+/* Encoder state already bound in the current render command encoder. The
+ * engine records bind every unit per draw; comparing against this skips the
+ * redundant Metal calls while binding the first draw of each pass in full. */
+typedef struct {
+    u32 pipeline;
+    int have_stencil_ref;
+    u32 stencil_ref;
+    int have_viewport;
+    float vp[4];
+    int have_scissor;
+    u32 sc[4];
+    int have_vb;
+    u32 vb_off;
+    int have_vs_cb;
+    u32 vs_cb_off;
+    int have_ps_cb;
+    u32 ps_cb_off;
+    u32 tex_valid;
+    u32 tex[RSX_BE_MAX_TEXTURES];
+    int samp[RSX_BE_MAX_TEXTURES];
+    u32 vtex_valid;
+    u32 vtex[RSX_BE_MAX_VERTEX_TEXTURES];
+    int vsamp[RSX_BE_MAX_VERTEX_TEXTURES];
+} EngPassState;
+
+static void eng_pass_state_init(EngPassState* ps)
+{
+    memset(ps, 0, sizeof *ps);
+    for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) ps->samp[u] = -2;
+    for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) ps->vsamp[u] = -2;
+}
+
 static void eng_encode_draw(id<MTLRenderCommandEncoder> enc, const EngRecord* r,
-                            id<MTLBuffer> stage)
+                            id<MTLBuffer> stage, EngPassState* ps)
 {
     if (!r->pipeline || r->pipeline > s_eng_pipe_count) return;
     const EngPipeline* p = &s_eng_pipe[r->pipeline - 1];
     if (!p->pso) return;
-    [enc setRenderPipelineState:p->pso];
-    [enc setDepthStencilState:p->ds];
-    [enc setCullMode:p->cull];
-    [enc setFrontFacingWinding:p->winding];
-    [enc setStencilReferenceValue:r->stencil_ref];
-    MTLViewport vp = { r->vp[0], r->vp[1], r->vp[2], r->vp[3], 0.0, 1.0 };
-    [enc setViewport:vp];
-    if (r->sc[2] && r->sc[3])
-        [enc setScissorRect:(MTLScissorRect){ r->sc[0], r->sc[1], r->sc[2], r->sc[3] }];
-    [enc setVertexBuffer:stage offset:r->vb_off atIndex:MTL_VB_INDEX];
-    if (r->vs_cb_bytes) [enc setVertexBuffer:stage offset:r->vs_cb_off atIndex:0];
-    if (r->ps_cb_bytes) [enc setFragmentBuffer:stage offset:r->ps_cb_off atIndex:1];
+    if (ps->pipeline != r->pipeline) {
+        [enc setRenderPipelineState:p->pso];
+        [enc setDepthStencilState:p->ds];
+        [enc setCullMode:p->cull];
+        [enc setFrontFacingWinding:p->winding];
+        ps->pipeline = r->pipeline;
+    }
+    if (!ps->have_stencil_ref || ps->stencil_ref != r->stencil_ref) {
+        [enc setStencilReferenceValue:r->stencil_ref];
+        ps->stencil_ref = r->stencil_ref;
+        ps->have_stencil_ref = 1;
+    }
+    if (!ps->have_viewport || memcmp(ps->vp, r->vp, sizeof ps->vp) != 0) {
+        MTLViewport vp = { r->vp[0], r->vp[1], r->vp[2], r->vp[3], 0.0, 1.0 };
+        [enc setViewport:vp];
+        memcpy(ps->vp, r->vp, sizeof ps->vp);
+        ps->have_viewport = 1;
+    }
+    if (r->sc[2] && r->sc[3]) {
+        if (!ps->have_scissor || memcmp(ps->sc, r->sc, sizeof ps->sc) != 0) {
+            [enc setScissorRect:(MTLScissorRect){ r->sc[0], r->sc[1], r->sc[2], r->sc[3] }];
+            memcpy(ps->sc, r->sc, sizeof ps->sc);
+            ps->have_scissor = 1;
+        }
+    }
+    if (!ps->have_vb || ps->vb_off != r->vb_off) {
+        [enc setVertexBuffer:stage offset:r->vb_off atIndex:MTL_VB_INDEX];
+        ps->vb_off = r->vb_off;
+        ps->have_vb = 1;
+    }
+    if (r->vs_cb_bytes && (!ps->have_vs_cb || ps->vs_cb_off != r->vs_cb_off)) {
+        [enc setVertexBuffer:stage offset:r->vs_cb_off atIndex:0];
+        ps->vs_cb_off = r->vs_cb_off;
+        ps->have_vs_cb = 1;
+    }
+    if (r->ps_cb_bytes && (!ps->have_ps_cb || ps->ps_cb_off != r->ps_cb_off)) {
+        [enc setFragmentBuffer:stage offset:r->ps_cb_off atIndex:1];
+        ps->ps_cb_off = r->ps_cb_off;
+        ps->have_ps_cb = 1;
+    }
     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
-        id<MTLTexture> t = eng_obj(r->tex[u]);
-        [enc setFragmentTexture:(t ? t : s_null_tex) atIndex:(NSUInteger)u];
-        [enc setFragmentSamplerState:(r->samp[u] >= 0 ? s_eng_samp[r->samp[u]].samp
-                                                      : s_default_sampler)
-                             atIndex:(NSUInteger)u];
+        if (!(ps->tex_valid & (1u << u)) || ps->tex[u] != r->tex[u]) {
+            id<MTLTexture> t = eng_obj(r->tex[u]);
+            [enc setFragmentTexture:(t ? t : s_null_tex) atIndex:(NSUInteger)u];
+            ps->tex[u] = r->tex[u];
+            ps->tex_valid |= 1u << u;
+        }
+        if (ps->samp[u] != r->samp[u]) {
+            [enc setFragmentSamplerState:(r->samp[u] >= 0 ? s_eng_samp[r->samp[u]].samp
+                                                          : s_default_sampler)
+                                 atIndex:(NSUInteger)u];
+            ps->samp[u] = r->samp[u];
+        }
     }
     for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) {
-        id<MTLTexture> t = eng_obj(r->vtex[u]);
-        [enc setVertexTexture:(t ? t : s_null_tex) atIndex:MTL_VTEX_INDEX(u)];
-        [enc setVertexSamplerState:(r->vsamp[u] >= 0 ? s_eng_samp[r->vsamp[u]].samp
-                                                     : s_default_sampler)
-                           atIndex:MTL_VSAMP_INDEX(u)];
+        if (!(ps->vtex_valid & (1u << u)) || ps->vtex[u] != r->vtex[u]) {
+            id<MTLTexture> t = eng_obj(r->vtex[u]);
+            [enc setVertexTexture:(t ? t : s_null_tex) atIndex:MTL_VTEX_INDEX(u)];
+            ps->vtex[u] = r->vtex[u];
+            ps->vtex_valid |= 1u << u;
+        }
+        if (ps->vsamp[u] != r->vsamp[u]) {
+            [enc setVertexSamplerState:(r->vsamp[u] >= 0 ? s_eng_samp[r->vsamp[u]].samp
+                                                         : s_default_sampler)
+                               atIndex:MTL_VSAMP_INDEX(u)];
+            ps->vsamp[u] = r->vsamp[u];
+        }
     }
     /* An indexed draw is really indexed here: the index buffer is what keeps a
      * strip's shared vertices from being fetched and uploaded per triangle.
@@ -2972,11 +3167,13 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
                    eng_record_targets_are(&s_eng_rec[i], rt, nrt)) i++;
             continue;
         }
+        EngPassState enc_state;
+        eng_pass_state_init(&enc_state);
         while (i < s_eng_rec_count && s_eng_rec[i].kind == ENG_REC_DRAW &&
                eng_record_targets_are(&s_eng_rec[i], rt, nrt) &&
                (s_eng_rec[i].depth == depth ||
                 (!s_eng_rec[i].depth && zbuf == s_depth))) {
-            eng_encode_draw(enc, &s_eng_rec[i], stage);
+            eng_encode_draw(enc, &s_eng_rec[i], stage, &enc_state);
             i++;
         }
         [enc endEncoding];
@@ -3082,7 +3279,8 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
  * Headless submits have completed; windowed captures fence the same queue. */
 static void eng_dump_frame(id<MTLTexture> src)
 {
-    const char* path = getenv("PS3RECOMP_METAL_FRAME_DUMP");
+    static const char* path = (const char*)1;
+    if (path == (const char*)1) path = getenv("PS3RECOMP_METAL_FRAME_DUMP");
     if (!path || !*path) return;
     static unsigned frame;
     if ((++frame % 120) != 0) return;
@@ -3390,7 +3588,7 @@ void rsx_metal_backend_present(void)
         static const MtlClear load_all = { .flags = 0 };
 
         /* Designated rather than memset: the buffers are ARC-managed. */
-        MtlPassState ps = { .vb = nil, .cbuf = nil };
+        MtlPassState ps = { .vb = nil, .cbuf = nil, .pso = nil, .ds = nil };
         if (s_vert_count > 0) {
             ps.vb = [s_dev newBufferWithBytes:s_verts
                                        length:sizeof(MtlVertex) * s_vert_count

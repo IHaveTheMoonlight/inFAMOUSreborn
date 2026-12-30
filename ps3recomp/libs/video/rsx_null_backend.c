@@ -367,6 +367,12 @@ void rsx_null_backend_suppress_present(int on)
 #include "rsx_texture_layout.h"
 #include <stdlib.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define NULLSW_COLD __attribute__((noinline, cold))
+#else
+#define NULLSW_COLD
+#endif
+
 typedef struct {
     u32* fb;                /* width * height, 0x00RRGGBB          */
     float* depth;           /* width * height, window z in [0,1]   */
@@ -385,9 +391,14 @@ typedef struct {
     size_t tex_tmp_cap;     /* allocated capacity of tex_tmp         */
     u32  tex_w, tex_h, tex_pitch;
     int  tex_ready;
+
+    /* Debug switches, read once at init instead of on the draw/present paths. */
+    int  uva_attr;          /* NULLSW_UVATTR, default 8 */
+    int  dump_every;        /* NULLSW_DUMP, 0 = disabled */
 } NullSoftState;
 
 static NullSoftState s_soft;
+static int s_dump_written;
 
 static void nullsw_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
 {
@@ -430,7 +441,7 @@ static void nullsw_set_vertex_attribs(void* ud, const rsx_state* state)
  * case) and mapped over the whole target; see the ponytail note above about
  * the viewport. z/w is already the [0,1] depth on this hardware, as it is in
  * D3D and Metal, so it needs no remapping. */
-static void ndc_to_px(const float p[4], float* sx, float* sy, float* sz)
+static inline void ndc_to_px(const float p[4], float* sx, float* sy, float* sz)
 {
     float w = (p[3] != 0.0f) ? p[3] : 1.0f;
     *sx = ( p[0] / w * 0.5f + 0.5f) * (float)s_soft.width;
@@ -441,7 +452,7 @@ static void ndc_to_px(const float p[4], float* sx, float* sy, float* sz)
 /* The NV4097 depth function is the GL enum, 0x200 NEVER .. 0x207 ALWAYS.
  * Anything unrecognised passes, as it does in the D3D12 backend's gcm_cmp --
  * including the 1 rsx_state_init seeds the register with. */
-static int depth_passes(u32 func, float src, float dst)
+static inline int depth_passes(u32 func, float src, float dst)
 {
     switch (func) {
     case 0x0200: return 0;              /* NEVER    */
@@ -455,7 +466,7 @@ static int depth_passes(u32 func, float src, float dst)
     }
 }
 
-static u32 colour_of(const float c[4])
+static inline u32 colour_of(const float c[4])
 {
     float r = c[0] < 0 ? 0 : (c[0] > 1 ? 1 : c[0]);
     float g = c[1] < 0 ? 0 : (c[1] > 1 ? 1 : c[1]);
@@ -699,9 +710,8 @@ static void draw_prim(u32 prim, u32 first, u32 count)
      * AND that attribute is actually supplied. */
     const int textured = s_soft.tex_ready && (st->vertex_attribs[8].enabled || st->imm_active);
     /* NULLSW_UVATTR=<n>: which attribute carries the texcoords (inFamous'
-     * immediate-mode movie quad uses attribute 1). */
-    static int uva = -1;
-    if (uva < 0) { const char* e = getenv("NULLSW_UVATTR"); uva = e ? atoi(e) : 8; }
+     * immediate-mode movie quad uses attribute 1). Cached at init. */
+    const int uva = s_soft.uva_attr;
 
     #define TRI(i0, i1, i2) do {                                        \
         float p0[4], p1[4], p2[4], col[4], uv[3][4];                    \
@@ -749,6 +759,38 @@ static void draw_prim(u32 prim, u32 first, u32 count)
     #undef TRI
 }
 
+/* Cold path of present(): dump the software framebuffer as a BMP. Kept out
+ * of line so the normal present path is only a few instructions. */
+static NULLSW_COLD void nullsw_dump_bmp(u32 presented)
+{
+    if (s_dump_written >= 40) return;
+    char name[64];
+    snprintf(name, sizeof name, "nullsw_%05u.bmp", (unsigned)presented);
+    FILE* f = fopen(name, "wb");
+    if (!f) return;
+    u32 w = s_soft.width, h = s_soft.height, rowb = w * 3, rowp = (rowb + 3) & ~3u;
+    u32 fsz = 54 + rowp * h;
+    u8 hd[54] = {'B','M'};
+    hd[2]=(u8)fsz; hd[3]=(u8)(fsz>>8); hd[4]=(u8)(fsz>>16); hd[5]=(u8)(fsz>>24);
+    hd[10]=54; hd[14]=40;
+    hd[18]=(u8)w; hd[19]=(u8)(w>>8); hd[22]=(u8)h; hd[23]=(u8)(h>>8);
+    hd[26]=1; hd[28]=24;
+    fwrite(hd, 1, 54, f);
+    u8* row = (u8*)calloc(1, rowp);
+    if (row) {
+        for (u32 y = 0; y < h; y++) {
+            const u32* src = s_soft.fb + (size_t)(h - 1 - y) * w;
+            for (u32 x = 0; x < w; x++) {
+                row[x*3+0] = (u8)src[x]; row[x*3+1] = (u8)(src[x] >> 8); row[x*3+2] = (u8)(src[x] >> 16);
+            }
+            fwrite(row, 1, rowp, f);
+        }
+        free(row);
+    }
+    fclose(f);
+    s_dump_written++;
+}
+
 static void nullsw_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
 {
     (void)ud;
@@ -766,39 +808,15 @@ static void nullsw_present(void* ud, u32 buffer_id)
 {
     (void)ud; (void)buffer_id;
     if (!s_soft.fb) return;
-    s_soft.last_present =
-        s_soft.fb[(s_soft.height / 2) * s_soft.width + s_soft.width / 2];
+    const u32 w = s_soft.width, h = s_soft.height;
+    s_soft.last_present = s_soft.fb[(h / 2) * w + w / 2];
     s_soft.presented++;
     /* NULLSW_DUMP=<every N presents>: write the software framebuffer as
      * nullsw_<n>.bmp (at most 40 files), so a headless run can be looked at. */
-    { static int every = -1, written = 0;
-      if (every < 0) { const char* e = getenv("NULLSW_DUMP"); every = e ? atoi(e) : 0; }
-      if (every > 0 && written < 40 && (s_soft.presented % (u32)every) == 0) {
-          char name[64]; snprintf(name, sizeof name, "nullsw_%05u.bmp", (unsigned)s_soft.presented);
-          FILE* f = fopen(name, "wb");
-          if (f) {
-              u32 w = s_soft.width, h = s_soft.height, rowb = w * 3, rowp = (rowb + 3) & ~3u;
-              u32 fsz = 54 + rowp * h;
-              u8 hd[54] = {'B','M'};
-              hd[2]=(u8)fsz; hd[3]=(u8)(fsz>>8); hd[4]=(u8)(fsz>>16); hd[5]=(u8)(fsz>>24);
-              hd[10]=54; hd[14]=40;
-              hd[18]=(u8)w; hd[19]=(u8)(w>>8); hd[22]=(u8)h; hd[23]=(u8)(h>>8);
-              hd[26]=1; hd[28]=24;
-              fwrite(hd, 1, 54, f);
-              u8* row = (u8*)calloc(1, rowp);
-              if (row) {
-                  for (u32 y = 0; y < h; y++) {
-                      const u32* src = s_soft.fb + (size_t)(h - 1 - y) * w;
-                      for (u32 x = 0; x < w; x++) {
-                          row[x*3+0] = (u8)src[x]; row[x*3+1] = (u8)(src[x] >> 8); row[x*3+2] = (u8)(src[x] >> 16);
-                      }
-                      fwrite(row, 1, rowp, f);
-                  }
-                  free(row);
-              }
-              fclose(f); written++;
-          }
-      } }
+    const int every = s_soft.dump_every;
+    if (every > 0 && s_dump_written < 40 &&
+        (s_soft.presented % (u32)every) == 0)
+        nullsw_dump_bmp(s_soft.presented);
 }
 
 static rsx_backend s_nullsw_backend = {
@@ -817,6 +835,10 @@ int rsx_null_backend_init(u32 width, u32 height, const char* title)
     memset(&s_soft, 0, sizeof(s_soft));
     s_soft.width  = width  ? width  : 1280;
     s_soft.height = height ? height : 720;
+    const char* uva_env = getenv("NULLSW_UVATTR");
+    s_soft.uva_attr = uva_env ? atoi(uva_env) : 8;
+    const char* dump_env = getenv("NULLSW_DUMP");
+    s_soft.dump_every = dump_env ? atoi(dump_env) : 0;
     const size_t n = (size_t)s_soft.width * (size_t)s_soft.height;
     s_soft.fb = (u32*)calloc(n, sizeof(u32));
     if (!s_soft.fb) return -1;

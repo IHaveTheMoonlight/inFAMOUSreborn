@@ -83,67 +83,79 @@ pub fn native_game_verlet_step_f32x4(
 
     let i: u64 = 0u64
     while i + 4u64 <= n {
-        let px = std.simd.f32x4.load_slice(pos_x, i)
-        let py = std.simd.f32x4.load_slice(pos_y, i)
-        let pz = std.simd.f32x4.load_slice(pos_z, i)
-        let prx = std.simd.f32x4.load_slice(prev_x, i)
-        let pry = std.simd.f32x4.load_slice(prev_y, i)
-        let prz = std.simd.f32x4.load_slice(prev_z, i)
         let im = std.simd.f32x4.load_slice(inv_mass, i)
-
         let active = im > zero
-        let next_x = std.simd.f32x4.add(
-            std.simd.f32x4.add(
-                px,
-                std.simd.f32x4.mul(std.simd.f32x4.sub(px, prx), damping_v),
-            ),
-            ax_v,
-        )
-        let next_y = std.simd.f32x4.add(
-            std.simd.f32x4.add(
-                py,
-                std.simd.f32x4.mul(std.simd.f32x4.sub(py, pry), damping_v),
-            ),
-            ay_v,
-        )
-        let next_z = std.simd.f32x4.add(
-            std.simd.f32x4.add(
-                pz,
-                std.simd.f32x4.mul(std.simd.f32x4.sub(pz, prz), damping_v),
-            ),
-            az_v,
-        )
+        let active_bits = std.simd.boolx4.bitmask(active)
+        if active_bits != 0u32 {
+            let px = std.simd.f32x4.load_slice(pos_x, i)
+            let py = std.simd.f32x4.load_slice(pos_y, i)
+            let pz = std.simd.f32x4.load_slice(pos_z, i)
+            let prx = std.simd.f32x4.load_slice(prev_x, i)
+            let pry = std.simd.f32x4.load_slice(prev_y, i)
+            let prz = std.simd.f32x4.load_slice(prev_z, i)
 
-        std.simd.f32x4.store_slice(
-            std.simd.f32x4.select(active, next_x, px),
-            mut pos_x,
-            i,
-        )
-        std.simd.f32x4.store_slice(
-            std.simd.f32x4.select(active, next_y, py),
-            mut pos_y,
-            i,
-        )
-        std.simd.f32x4.store_slice(
-            std.simd.f32x4.select(active, next_z, pz),
-            mut pos_z,
-            i,
-        )
-        std.simd.f32x4.store_slice(
-            std.simd.f32x4.select(active, px, prx),
-            mut prev_x,
-            i,
-        )
-        std.simd.f32x4.store_slice(
-            std.simd.f32x4.select(active, py, pry),
-            mut prev_y,
-            i,
-        )
-        std.simd.f32x4.store_slice(
-            std.simd.f32x4.select(active, pz, prz),
-            mut prev_z,
-            i,
-        )
+            let next_x = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    px,
+                    std.simd.f32x4.mul(std.simd.f32x4.sub(px, prx), damping_v),
+                ),
+                ax_v,
+            )
+            let next_y = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    py,
+                    std.simd.f32x4.mul(std.simd.f32x4.sub(py, pry), damping_v),
+                ),
+                ay_v,
+            )
+            let next_z = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    pz,
+                    std.simd.f32x4.mul(std.simd.f32x4.sub(pz, prz), damping_v),
+                ),
+                az_v,
+            )
+
+            if active_bits == 15u32 {
+                std.simd.f32x4.store_slice(next_x, mut pos_x, i)
+                std.simd.f32x4.store_slice(next_y, mut pos_y, i)
+                std.simd.f32x4.store_slice(next_z, mut pos_z, i)
+                std.simd.f32x4.store_slice(px, mut prev_x, i)
+                std.simd.f32x4.store_slice(py, mut prev_y, i)
+                std.simd.f32x4.store_slice(pz, mut prev_z, i)
+            } else {
+                std.simd.f32x4.store_slice(
+                    std.simd.f32x4.select(active, next_x, px),
+                    mut pos_x,
+                    i,
+                )
+                std.simd.f32x4.store_slice(
+                    std.simd.f32x4.select(active, next_y, py),
+                    mut pos_y,
+                    i,
+                )
+                std.simd.f32x4.store_slice(
+                    std.simd.f32x4.select(active, next_z, pz),
+                    mut pos_z,
+                    i,
+                )
+                std.simd.f32x4.store_slice(
+                    std.simd.f32x4.select(active, px, prx),
+                    mut prev_x,
+                    i,
+                )
+                std.simd.f32x4.store_slice(
+                    std.simd.f32x4.select(active, py, pry),
+                    mut prev_y,
+                    i,
+                )
+                std.simd.f32x4.store_slice(
+                    std.simd.f32x4.select(active, pz, prz),
+                    mut prev_z,
+                    i,
+                )
+            }
+        }
         i += 4u64
     }
 
@@ -241,9 +253,12 @@ pub fn native_game_solve_distance_constraints(
                 let ax = pos_x[ia]
                 let ay = pos_y[ia]
                 let az = pos_z[ia]
-                let dx = pos_x[ib] - ax
-                let dy = pos_y[ib] - ay
-                let dz = pos_z[ib] - az
+                let bx = pos_x[ib]
+                let by = pos_y[ib]
+                let bz = pos_z[ib]
+                let dx = bx - ax
+                let dy = by - ay
+                let dz = bz - az
                 let dist_sq = dx * dx + dy * dy + dz * dz
                 let dist = std.f32.sqrt(dist_sq)
                 if dist > 1.0e-6f32 {
@@ -253,9 +268,9 @@ pub fn native_game_solve_distance_constraints(
                     pos_x[ia] = ax + move_a * dx
                     pos_y[ia] = ay + move_a * dy
                     pos_z[ia] = az + move_a * dz
-                    pos_x[ib] = pos_x[ib] - move_b * dx
-                    pos_y[ib] = pos_y[ib] - move_b * dy
-                    pos_z[ib] = pos_z[ib] - move_b * dz
+                    pos_x[ib] = bx - move_b * dx
+                    pos_y[ib] = by - move_b * dy
+                    pos_z[ib] = bz - move_b * dz
                 }
             }
             ei += 1u64
@@ -338,44 +353,53 @@ pub fn native_game_collide_spheres_batch(
                     std.simd.f32x4.mul(dz, dz),
                 )
                 let active = (im > zero) & (dist_sq < r2_v)
-                let dist = std.simd.f32x4.sqrt(dist_sq)
-                let has_dist = dist > zero
-                let safe_dist = std.simd.f32x4.select(has_dist, dist, one)
-                let ux = std.simd.f32x4.select(
-                    has_dist,
-                    std.simd.f32x4.div(dx, safe_dist),
-                    zero,
-                )
-                let uy = std.simd.f32x4.select(
-                    has_dist,
-                    std.simd.f32x4.div(dy, safe_dist),
-                    one,
-                )
-                let uz = std.simd.f32x4.select(
-                    has_dist,
-                    std.simd.f32x4.div(dz, safe_dist),
-                    zero,
-                )
+                let active_bits = std.simd.boolx4.bitmask(active)
+                if active_bits != 0u32 {
+                    let dist = std.simd.f32x4.sqrt(dist_sq)
+                    let has_dist = dist > zero
+                    let safe_dist = std.simd.f32x4.select(has_dist, dist, one)
+                    let ux = std.simd.f32x4.select(
+                        has_dist,
+                        std.simd.f32x4.div(dx, safe_dist),
+                        zero,
+                    )
+                    let uy = std.simd.f32x4.select(
+                        has_dist,
+                        std.simd.f32x4.div(dy, safe_dist),
+                        one,
+                    )
+                    let uz = std.simd.f32x4.select(
+                        has_dist,
+                        std.simd.f32x4.div(dz, safe_dist),
+                        zero,
+                    )
 
-                let nx = std.simd.f32x4.add(cx_v, std.simd.f32x4.mul(ux, r_v))
-                let ny = std.simd.f32x4.add(cy_v, std.simd.f32x4.mul(uy, r_v))
-                let nz = std.simd.f32x4.add(cz_v, std.simd.f32x4.mul(uz, r_v))
-                std.simd.f32x4.store_slice(
-                    std.simd.f32x4.select(active, nx, px),
-                    mut pos_x,
-                    i,
-                )
-                std.simd.f32x4.store_slice(
-                    std.simd.f32x4.select(active, ny, py),
-                    mut pos_y,
-                    i,
-                )
-                std.simd.f32x4.store_slice(
-                    std.simd.f32x4.select(active, nz, pz),
-                    mut pos_z,
-                    i,
-                )
-                hits += std.u32.popcount(std.simd.boolx4.bitmask(active))
+                    let nx = std.simd.f32x4.add(cx_v, std.simd.f32x4.mul(ux, r_v))
+                    let ny = std.simd.f32x4.add(cy_v, std.simd.f32x4.mul(uy, r_v))
+                    let nz = std.simd.f32x4.add(cz_v, std.simd.f32x4.mul(uz, r_v))
+                    if active_bits == 15u32 {
+                        std.simd.f32x4.store_slice(nx, mut pos_x, i)
+                        std.simd.f32x4.store_slice(ny, mut pos_y, i)
+                        std.simd.f32x4.store_slice(nz, mut pos_z, i)
+                    } else {
+                        std.simd.f32x4.store_slice(
+                            std.simd.f32x4.select(active, nx, px),
+                            mut pos_x,
+                            i,
+                        )
+                        std.simd.f32x4.store_slice(
+                            std.simd.f32x4.select(active, ny, py),
+                            mut pos_y,
+                            i,
+                        )
+                        std.simd.f32x4.store_slice(
+                            std.simd.f32x4.select(active, nz, pz),
+                            mut pos_z,
+                            i,
+                        )
+                    }
+                    hits += std.u32.popcount(active_bits)
+                }
                 i += 4u64
             }
 
@@ -529,44 +553,53 @@ pub fn native_game_collide_capsules_batch(
                     std.simd.f32x4.mul(dz, dz),
                 )
                 let active = (im > zero) & (dist_sq < r2_v)
-                let dist = std.simd.f32x4.sqrt(dist_sq)
-                let has_dist = dist > zero
-                let safe_dist = std.simd.f32x4.select(has_dist, dist, one)
-                let ux = std.simd.f32x4.select(
-                    has_dist,
-                    std.simd.f32x4.div(dx, safe_dist),
-                    zero,
-                )
-                let uy = std.simd.f32x4.select(
-                    has_dist,
-                    std.simd.f32x4.div(dy, safe_dist),
-                    one,
-                )
-                let uz = std.simd.f32x4.select(
-                    has_dist,
-                    std.simd.f32x4.div(dz, safe_dist),
-                    zero,
-                )
+                let active_bits = std.simd.boolx4.bitmask(active)
+                if active_bits != 0u32 {
+                    let dist = std.simd.f32x4.sqrt(dist_sq)
+                    let has_dist = dist > zero
+                    let safe_dist = std.simd.f32x4.select(has_dist, dist, one)
+                    let ux = std.simd.f32x4.select(
+                        has_dist,
+                        std.simd.f32x4.div(dx, safe_dist),
+                        zero,
+                    )
+                    let uy = std.simd.f32x4.select(
+                        has_dist,
+                        std.simd.f32x4.div(dy, safe_dist),
+                        one,
+                    )
+                    let uz = std.simd.f32x4.select(
+                        has_dist,
+                        std.simd.f32x4.div(dz, safe_dist),
+                        zero,
+                    )
 
-                let nx = std.simd.f32x4.add(qx, std.simd.f32x4.mul(ux, r_v))
-                let ny = std.simd.f32x4.add(qy, std.simd.f32x4.mul(uy, r_v))
-                let nz = std.simd.f32x4.add(qz, std.simd.f32x4.mul(uz, r_v))
-                std.simd.f32x4.store_slice(
-                    std.simd.f32x4.select(active, nx, px),
-                    mut pos_x,
-                    i,
-                )
-                std.simd.f32x4.store_slice(
-                    std.simd.f32x4.select(active, ny, py),
-                    mut pos_y,
-                    i,
-                )
-                std.simd.f32x4.store_slice(
-                    std.simd.f32x4.select(active, nz, pz),
-                    mut pos_z,
-                    i,
-                )
-                hits += std.u32.popcount(std.simd.boolx4.bitmask(active))
+                    let nx = std.simd.f32x4.add(qx, std.simd.f32x4.mul(ux, r_v))
+                    let ny = std.simd.f32x4.add(qy, std.simd.f32x4.mul(uy, r_v))
+                    let nz = std.simd.f32x4.add(qz, std.simd.f32x4.mul(uz, r_v))
+                    if active_bits == 15u32 {
+                        std.simd.f32x4.store_slice(nx, mut pos_x, i)
+                        std.simd.f32x4.store_slice(ny, mut pos_y, i)
+                        std.simd.f32x4.store_slice(nz, mut pos_z, i)
+                    } else {
+                        std.simd.f32x4.store_slice(
+                            std.simd.f32x4.select(active, nx, px),
+                            mut pos_x,
+                            i,
+                        )
+                        std.simd.f32x4.store_slice(
+                            std.simd.f32x4.select(active, ny, py),
+                            mut pos_y,
+                            i,
+                        )
+                        std.simd.f32x4.store_slice(
+                            std.simd.f32x4.select(active, nz, pz),
+                            mut pos_z,
+                            i,
+                        )
+                    }
+                    hits += std.u32.popcount(active_bits)
+                }
                 i += 4u64
             }
 

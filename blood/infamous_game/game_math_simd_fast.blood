@@ -50,18 +50,18 @@ priv fn gm_simd_transpose_f32x4(
 // inside the box), clamped by max_t. Misses write -1.0f32.
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn gm_simd_slab_axis4(
     dmin: simd<f32, 4>,
     dmax: simd<f32, 4>,
     inv: simd<f32, 4>,
+    zero: simd<f32, 4>,
+    ninf: simd<f32, 4>,
+    pinf: simd<f32, 4>,
 ) -> (simd<f32, 4>, simd<f32, 4>) {
     let t1 = std.simd.f32x4.mul(dmin, inv)
     let t2 = std.simd.f32x4.mul(dmax, inv)
-    let zero = std.simd.f32x4.splat(0.0f32)
-    let ninf = std.simd.f32x4.splat(std.f32.from_bits(0xFF800000u32))
-    let pinf = std.simd.f32x4.splat(std.f32.from_bits(0x7F800000u32))
     let nan_mask = (t1 != t1) | (t2 != t2)
     let inv_zero = inv == zero
     let inside = (dmin <= zero) & (dmax >= zero)
@@ -73,7 +73,7 @@ priv fn gm_simd_slab_axis4(
     )
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn gm_simd_slab_axis1(dmin: f32, dmax: f32, inv: f32) -> (f32, f32) {
     let t1 = dmin * inv
@@ -104,7 +104,7 @@ priv fn gm_simd_slab_axis1(dmin: f32, dmax: f32, inv: f32) -> (f32, f32) {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn gm_simd_ray_aabb_one(
     ox: f32,
@@ -179,6 +179,8 @@ pub fn native_game_ray_aabb_batch_f32x4(
     let iyv = std.simd.f32x4.splat(iy)
     let izv = std.simd.f32x4.splat(iz)
     let zero = std.simd.f32x4.splat(0.0f32)
+    let ninf = std.simd.f32x4.splat(std.f32.from_bits(0xFF800000u32))
+    let pinf = std.simd.f32x4.splat(std.f32.from_bits(0x7F800000u32))
     let max_tv = std.simd.f32x4.splat(max_t)
     let miss = std.simd.f32x4.splat(-1.0f32)
 
@@ -223,16 +225,36 @@ pub fn native_game_ray_aabb_batch_f32x4(
             aabb_max_xyz[b + 11u64],
         ])
 
-        let (lox, hix) = gm_simd_slab_axis4(std.simd.f32x4.sub(mnx, oxv), std.simd.f32x4.sub(mxx, oxv), ixv)
-        let (loy, hiy) = gm_simd_slab_axis4(std.simd.f32x4.sub(mny, oyv), std.simd.f32x4.sub(mxy, oyv), iyv)
-        let (loz, hiz) = gm_simd_slab_axis4(std.simd.f32x4.sub(mnz, ozv), std.simd.f32x4.sub(mxz, ozv), izv)
+        let (lox, hix) = gm_simd_slab_axis4(
+            std.simd.f32x4.sub(mnx, oxv),
+            std.simd.f32x4.sub(mxx, oxv),
+            ixv,
+            zero,
+            ninf,
+            pinf,
+        )
+        let (loy, hiy) = gm_simd_slab_axis4(
+            std.simd.f32x4.sub(mny, oyv),
+            std.simd.f32x4.sub(mxy, oyv),
+            iyv,
+            zero,
+            ninf,
+            pinf,
+        )
+        let (loz, hiz) = gm_simd_slab_axis4(
+            std.simd.f32x4.sub(mnz, ozv),
+            std.simd.f32x4.sub(mxz, ozv),
+            izv,
+            zero,
+            ninf,
+            pinf,
+        )
 
         let t_near = std.simd.f32x4.max(std.simd.f32x4.max(lox, loy), loz)
         let t_far = std.simd.f32x4.min(std.simd.f32x4.min(hix, hiy), hiz)
         let hit_v = std.simd.f32x4.select(t_near >= zero, t_near, t_far)
         let valid = (t_near <= t_far)
             & (t_far >= zero)
-            & (t_near <= max_tv)
             & (hit_v <= max_tv)
         let res = std.simd.f32x4.select(valid, hit_v, miss)
         std.simd.f32x4.store_slice(res, mut out_hit_t, i)
@@ -267,7 +289,7 @@ pub fn native_game_ray_aabb_batch_f32x4(
 // max_t. Misses write -1.0f32.
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn gm_simd_ray_sphere_one(
     ox: f32,
@@ -409,6 +431,30 @@ pub fn native_game_ray_sphere_batch_f32x4(
     hits.to_i32()
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn gm_simd_skin_xform(
+    px: simd<f32, 4>,
+    py: simd<f32, 4>,
+    pz: simd<f32, 4>,
+    bone_mats: [f32],
+    mbase: u64,
+) -> simd<f32, 4> {
+    let r0 = std.simd.f32x4.load_slice(bone_mats, mbase)
+    let r1 = std.simd.f32x4.load_slice(bone_mats, mbase + 4u64)
+    let r2 = std.simd.f32x4.load_slice(bone_mats, mbase + 8u64)
+    let r3 = std.simd.f32x4.load_slice(bone_mats, mbase + 12u64)
+    std.simd.f32x4.fma(
+        pz,
+        r2,
+        std.simd.f32x4.fma(
+            py,
+            r1,
+            std.simd.f32x4.fma(px, r0, r3),
+        ),
+    )
+}
+
 // ----------------------------------------------------------------------------
 // 3. 4-bone linear-blend vertex skinning
 //
@@ -463,6 +509,7 @@ pub fn native_game_skin_4bone_batch(
         k += 1u64
     }
 
+    let zero = std.simd.f32x4.splat(0.0f32)
     let v: u64 = 0u64
     while v < nv {
         let po = v * 3u64
@@ -470,32 +517,42 @@ pub fn native_game_skin_4bone_batch(
         let px = std.simd.f32x4.splat(pos_xyz[po])
         let py = std.simd.f32x4.splat(pos_xyz[po + 1u64])
         let pz = std.simd.f32x4.splat(pos_xyz[po + 2u64])
-        let acc = std.simd.f32x4.splat(0.0f32)
-        let j: u64 = 0u64
-        while j < 4u64 {
-            let bi = bone_idx4[wo + j].to_u64()
-            let mbase = bi * 16u64
-            let r0 = std.simd.f32x4.load_slice(bone_mats, mbase)
-            let r1 = std.simd.f32x4.load_slice(bone_mats, mbase + 4u64)
-            let r2 = std.simd.f32x4.load_slice(bone_mats, mbase + 8u64)
-            let r3 = std.simd.f32x4.load_slice(bone_mats, mbase + 12u64)
-            let xform = std.simd.f32x4.fma(
-                pz,
-                r2,
-                std.simd.f32x4.fma(
-                    py,
-                    r1,
-                    std.simd.f32x4.fma(px, r0, r3),
-                ),
-            )
-            let w = std.simd.f32x4.splat(bone_w4[wo + j])
-            acc = std.simd.f32x4.fma(xform, w, acc)
-            j += 1u64
-        }
-        let out = std.simd.f32x4.to_array(acc)
-        out_xyz[po] = out[0]
-        out_xyz[po + 1u64] = out[1]
-        out_xyz[po + 2u64] = out[2]
+
+        let m0 = bone_idx4[wo].to_u64() * 16u64
+        let x0 = gm_simd_skin_xform(px, py, pz, bone_mats, m0)
+        let acc = std.simd.f32x4.fma(
+            x0,
+            std.simd.f32x4.splat(bone_w4[wo]),
+            zero,
+        )
+
+        let m1 = bone_idx4[wo + 1u64].to_u64() * 16u64
+        let x1 = gm_simd_skin_xform(px, py, pz, bone_mats, m1)
+        acc = std.simd.f32x4.fma(
+            x1,
+            std.simd.f32x4.splat(bone_w4[wo + 1u64]),
+            acc,
+        )
+
+        let m2 = bone_idx4[wo + 2u64].to_u64() * 16u64
+        let x2 = gm_simd_skin_xform(px, py, pz, bone_mats, m2)
+        acc = std.simd.f32x4.fma(
+            x2,
+            std.simd.f32x4.splat(bone_w4[wo + 2u64]),
+            acc,
+        )
+
+        let m3 = bone_idx4[wo + 3u64].to_u64() * 16u64
+        let x3 = gm_simd_skin_xform(px, py, pz, bone_mats, m3)
+        acc = std.simd.f32x4.fma(
+            x3,
+            std.simd.f32x4.splat(bone_w4[wo + 3u64]),
+            acc,
+        )
+
+        out_xyz[po] = std.simd.f32x4.lane(acc, 0u64)
+        out_xyz[po + 1u64] = std.simd.f32x4.lane(acc, 1u64)
+        out_xyz[po + 2u64] = std.simd.f32x4.lane(acc, 2u64)
         v += 1u64
     }
     vtx_count.to_i32()

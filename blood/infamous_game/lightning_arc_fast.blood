@@ -22,7 +22,7 @@ namespace infamous_game
 // ----------------------------------------------------------------------------
 
 // SplitMix64 mixing function: full-avalanche deterministic 64-bit hash.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn arc_fast_hash_u64(x: u64) -> u64 {
     let z = x + 0x9E3779B97F4A7C15u64
@@ -32,7 +32,7 @@ priv fn arc_fast_hash_u64(x: u64) -> u64 {
 }
 
 // SplitMix64 state advance: returns (next_state, output_word).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn arc_fast_splitmix64_next(state: u64) -> (u64, u64) {
     let next_state = state + 0x9E3779B97F4A7C15u64
@@ -44,7 +44,7 @@ priv fn arc_fast_splitmix64_next(state: u64) -> (u64, u64) {
 }
 
 // Map the top 24 bits of a 64-bit word to a signed scalar in [-1, 1).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn arc_fast_signed_unit(h: u64) -> f32 {
     let u01 = (h >> 40u64).to_f32() * (1.0f32 / 16777216.0f32)
@@ -54,7 +54,7 @@ priv fn arc_fast_signed_unit(h: u64) -> f32 {
 // Deterministic orthonormal basis (u, v) perpendicular to a unit direction d.
 // Picks the coordinate axis least aligned with d so the cross product is well
 // conditioned, then derives v = d x u.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn arc_fast_perp_basis(
     dx: f32,
@@ -93,7 +93,7 @@ priv fn arc_fast_perp_basis(
 
 // Deterministic ribbon side vector: normalize(cross(T, V)) with a stable
 // fallback when T and V are collinear (or either is degenerate).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn arc_fast_ribbon_side(
     tx: f32,
@@ -232,34 +232,47 @@ pub fn native_game_lightning_subdivide_3d(
     while lv < levels {
         let stride = 1u32 << (levels - lv)
         let half = stride >> 1u32
-        let lv_key = lv.to_u64() * 0x9E3779B97F4A7C15u64
-        let i: u32 = 0u32
-        while i < last_idx {
-            let mid = i + half
-            let la = i.to_u64() * 3u64
-            let ra = (i + stride).to_u64() * 3u64
-            let ma = mid.to_u64() * 3u64
+        let stride3 = stride.to_u64() * 3u64
+        let half3 = half.to_u64() * 3u64
+        if amp == 0.0f32 {
+            let i: u32 = 0u32
+            let la: u64 = 0u64
+            while i < last_idx {
+                let ma = la + half3
+                let ra = la + stride3
+                out_pts3[ma] = (out_pts3[la] + out_pts3[ra]) * 0.5f32
+                out_pts3[ma + 1u64] =
+                    (out_pts3[la + 1u64] + out_pts3[ra + 1u64]) * 0.5f32
+                out_pts3[ma + 2u64] =
+                    (out_pts3[la + 2u64] + out_pts3[ra + 2u64]) * 0.5f32
+                i += stride
+                la += stride3
+            }
+        } else {
+            let lv_key = lv.to_u64() * 0x9E3779B97F4A7C15u64
+            let i: u32 = 0u32
+            let la: u64 = 0u64
+            while i < last_idx {
+                let mid = i + half
+                let ma = la + half3
+                let ra = la + stride3
 
-            let mx = (out_pts3[la] + out_pts3[ra]) * 0.5f32
-            let my = (out_pts3[la + 1u64] + out_pts3[ra + 1u64]) * 0.5f32
-            let mz = (out_pts3[la + 2u64] + out_pts3[ra + 2u64]) * 0.5f32
+                let mx = (out_pts3[la] + out_pts3[ra]) * 0.5f32
+                let my = (out_pts3[la + 1u64] + out_pts3[ra + 1u64]) * 0.5f32
+                let mz = (out_pts3[la + 2u64] + out_pts3[ra + 2u64]) * 0.5f32
 
-            if amp != 0.0f32 {
                 let key = seed ^ lv_key ^ (mid.to_u64() * 0xD1B54A32D192ED03u64)
                 let r1 = arc_fast_hash_u64(key ^ 0x94D049BB133111EBu64)
                 let r2 = arc_fast_hash_u64(key ^ 0xBF58476D1CE4E5B9u64)
                 let du = arc_fast_signed_unit(r1) * amp
                 let dv = arc_fast_signed_unit(r2) * amp
-                mx = mx + bux * du + bvx * dv
-                my = my + buy * du + bvy * dv
-                mz = mz + buz * du + bvz * dv
+                out_pts3[ma] = mx + bux * du + bvx * dv
+                out_pts3[ma + 1u64] = my + buy * du + bvy * dv
+                out_pts3[ma + 2u64] = mz + buz * du + bvz * dv
+
+                i += stride
+                la += stride3
             }
-
-            out_pts3[ma] = mx
-            out_pts3[ma + 1u64] = my
-            out_pts3[ma + 2u64] = mz
-
-            i += stride
         }
         amp = amp * 0.5f32
         lv += 1u32
@@ -342,34 +355,32 @@ pub fn native_game_ribbon_trail_mesh_f32(
     }
 
     let inv_denom = 1.0f32 / (pt_count - 1u32).to_f32()
+    let prev_x = pts3[0u64]
+    let prev_y = pts3[1u64]
+    let prev_z = pts3[2u64]
+    let cur_x = pts3[0u64]
+    let cur_y = pts3[1u64]
+    let cur_z = pts3[2u64]
+    let next_x = pts3[3u64]
+    let next_y = pts3[4u64]
+    let next_z = pts3[5u64]
+
     let p: u64 = 0u64
     while p < n {
-        let base = p * 3u64
-        let px = pts3[base]
-        let py = pts3[base + 1u64]
-        let pz = pts3[base + 2u64]
-
         let (tx, ty, tz) = if p == 0u64 {
             // Forward difference.
-            (pts3[3u64] - px, pts3[4u64] - py, pts3[5u64] - pz)
+            (next_x - cur_x, next_y - cur_y, next_z - cur_z)
         } else if p + 1u64 == n {
             // Backward difference.
-            let prev = (p - 1u64) * 3u64
-            (px - pts3[prev], py - pts3[prev + 1u64], pz - pts3[prev + 2u64])
+            (cur_x - prev_x, cur_y - prev_y, cur_z - prev_z)
         } else {
             // Central difference.
-            let next = (p + 1u64) * 3u64
-            let prev = (p - 1u64) * 3u64
-            (
-                pts3[next] - pts3[prev],
-                pts3[next + 1u64] - pts3[prev + 1u64],
-                pts3[next + 2u64] - pts3[prev + 2u64],
-            )
+            (next_x - prev_x, next_y - prev_y, next_z - prev_z)
         }
 
-        let vx = eye_x - px
-        let vy = eye_y - py
-        let vz = eye_z - pz
+        let vx = eye_x - cur_x
+        let vy = eye_y - cur_y
+        let vz = eye_z - cur_z
         let (side_x, side_y, side_z) = arc_fast_ribbon_side(tx, ty, tz, vx, vy, vz)
 
         let half_w = widths[p] * 0.5f32
@@ -377,28 +388,41 @@ pub fn native_game_ribbon_trail_mesh_f32(
         let vb = p * 10u64
 
         // Left vertex.
-        out_verts5[vb] = px - side_x * half_w
-        out_verts5[vb + 1u64] = py - side_y * half_w
-        out_verts5[vb + 2u64] = pz - side_z * half_w
+        out_verts5[vb] = cur_x - side_x * half_w
+        out_verts5[vb + 1u64] = cur_y - side_y * half_w
+        out_verts5[vb + 2u64] = cur_z - side_z * half_w
         out_verts5[vb + 3u64] = u
         out_verts5[vb + 4u64] = 0.0f32
         // Right vertex.
-        out_verts5[vb + 5u64] = px + side_x * half_w
-        out_verts5[vb + 6u64] = py + side_y * half_w
-        out_verts5[vb + 7u64] = pz + side_z * half_w
+        out_verts5[vb + 5u64] = cur_x + side_x * half_w
+        out_verts5[vb + 6u64] = cur_y + side_y * half_w
+        out_verts5[vb + 7u64] = cur_z + side_z * half_w
         out_verts5[vb + 8u64] = u
         out_verts5[vb + 9u64] = 1.0f32
 
+        prev_x = cur_x
+        prev_y = cur_y
+        prev_z = cur_z
+        cur_x = next_x
+        cur_y = next_y
+        cur_z = next_z
+        if p + 2u64 < n {
+            let nb = (p + 2u64) * 3u64
+            next_x = pts3[nb]
+            next_y = pts3[nb + 1u64]
+            next_z = pts3[nb + 2u64]
+        }
         p += 1u64
     }
 
     let seg: u64 = 0u64
+    let ib: u64 = 0u64
+    let vbase: u64 = 0u64
     while seg < segs {
-        let ib = seg * 6u64
-        let vl = (seg * 2u64).to_u16()
-        let vr = (seg * 2u64 + 1u64).to_u16()
-        let nl = (seg * 2u64 + 2u64).to_u16()
-        let nr = (seg * 2u64 + 3u64).to_u16()
+        let vl = vbase.to_u16()
+        let vr = (vbase + 1u64).to_u16()
+        let nl = (vbase + 2u64).to_u16()
+        let nr = (vbase + 3u64).to_u16()
 
         out_indices[ib] = vl
         out_indices[ib + 1u64] = vr
@@ -408,6 +432,8 @@ pub fn native_game_ribbon_trail_mesh_f32(
         out_indices[ib + 5u64] = nl
 
         seg += 1u64
+        ib += 6u64
+        vbase += 2u64
     }
 
     (segs * 6u64).to_i32()

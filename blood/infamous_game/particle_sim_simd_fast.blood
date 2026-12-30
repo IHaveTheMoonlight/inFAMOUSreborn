@@ -66,9 +66,12 @@ pub fn native_game_particle_integrate_soa_f32x4(
 
     let zero = std.simd.f32x4.splat(0.0f32)
     let dt_v = std.simd.f32x4.splat(dt)
-    let gx_dt_v = std.simd.f32x4.splat(gx * dt)
-    let gy_dt_v = std.simd.f32x4.splat(gy * dt)
-    let gz_dt_v = std.simd.f32x4.splat(gz * dt)
+    let gx_dt = gx * dt
+    let gy_dt = gy * dt
+    let gz_dt = gz * dt
+    let gx_dt_v = std.simd.f32x4.splat(gx_dt)
+    let gy_dt_v = std.simd.f32x4.splat(gy_dt)
+    let gz_dt_v = std.simd.f32x4.splat(gz_dt)
     let drag_v = std.simd.f32x4.splat(drag)
 
     let alive: u32 = 0u32
@@ -114,9 +117,9 @@ pub fn native_game_particle_integrate_soa_f32x4(
     }
 
     while i < n {
-        vx[i] = (vx[i] + gx * dt) * drag
-        vy[i] = (vy[i] + gy * dt) * drag
-        vz[i] = (vz[i] + gz * dt) * drag
+        vx[i] = (vx[i] + gx_dt) * drag
+        vy[i] = (vy[i] + gy_dt) * drag
+        vz[i] = (vz[i] + gz_dt) * drag
         px[i] = px[i] + vx[i] * dt
         py[i] = py[i] + vy[i] * dt
         pz[i] = pz[i] + vz[i] * dt
@@ -279,18 +282,24 @@ pub fn native_game_billboard_quads_batch(
         let uys = std.simd.f32x4.mul(uyv, halves)
         let uzs = std.simd.f32x4.mul(uzv, halves)
 
-        let c0x = std.simd.f32x4.to_array(std.simd.f32x4.sub(std.simd.f32x4.sub(pxs, rxs), uxs))
-        let c0y = std.simd.f32x4.to_array(std.simd.f32x4.sub(std.simd.f32x4.sub(pys, rys), uys))
-        let c0z = std.simd.f32x4.to_array(std.simd.f32x4.sub(std.simd.f32x4.sub(pzs, rzs), uzs))
-        let c1x = std.simd.f32x4.to_array(std.simd.f32x4.sub(std.simd.f32x4.add(pxs, rxs), uxs))
-        let c1y = std.simd.f32x4.to_array(std.simd.f32x4.sub(std.simd.f32x4.add(pys, rys), uys))
-        let c1z = std.simd.f32x4.to_array(std.simd.f32x4.sub(std.simd.f32x4.add(pzs, rzs), uzs))
-        let c2x = std.simd.f32x4.to_array(std.simd.f32x4.add(std.simd.f32x4.add(pxs, rxs), uxs))
-        let c2y = std.simd.f32x4.to_array(std.simd.f32x4.add(std.simd.f32x4.add(pys, rys), uys))
-        let c2z = std.simd.f32x4.to_array(std.simd.f32x4.add(std.simd.f32x4.add(pzs, rzs), uzs))
-        let c3x = std.simd.f32x4.to_array(std.simd.f32x4.add(std.simd.f32x4.sub(pxs, rxs), uxs))
-        let c3y = std.simd.f32x4.to_array(std.simd.f32x4.add(std.simd.f32x4.sub(pys, rys), uys))
-        let c3z = std.simd.f32x4.to_array(std.simd.f32x4.add(std.simd.f32x4.sub(pzs, rzs), uzs))
+        let lx = std.simd.f32x4.sub(pxs, rxs)
+        let ly = std.simd.f32x4.sub(pys, rys)
+        let lz = std.simd.f32x4.sub(pzs, rzs)
+        let hx = std.simd.f32x4.add(pxs, rxs)
+        let hy = std.simd.f32x4.add(pys, rys)
+        let hz = std.simd.f32x4.add(pzs, rzs)
+        let c0x = std.simd.f32x4.to_array(std.simd.f32x4.sub(lx, uxs))
+        let c0y = std.simd.f32x4.to_array(std.simd.f32x4.sub(ly, uys))
+        let c0z = std.simd.f32x4.to_array(std.simd.f32x4.sub(lz, uzs))
+        let c1x = std.simd.f32x4.to_array(std.simd.f32x4.sub(hx, uxs))
+        let c1y = std.simd.f32x4.to_array(std.simd.f32x4.sub(hy, uys))
+        let c1z = std.simd.f32x4.to_array(std.simd.f32x4.sub(hz, uzs))
+        let c2x = std.simd.f32x4.to_array(std.simd.f32x4.add(hx, uxs))
+        let c2y = std.simd.f32x4.to_array(std.simd.f32x4.add(hy, uys))
+        let c2z = std.simd.f32x4.to_array(std.simd.f32x4.add(hz, uzs))
+        let c3x = std.simd.f32x4.to_array(std.simd.f32x4.add(lx, uxs))
+        let c3y = std.simd.f32x4.to_array(std.simd.f32x4.add(ly, uys))
+        let c3z = std.simd.f32x4.to_array(std.simd.f32x4.add(lz, uzs))
 
         let lane: u64 = 0u64
         while lane < 4u64 {
@@ -375,6 +384,7 @@ pub fn native_game_color_fade_pack_rgba8(
     let zero_v = std.simd.f32x4.splat(0.0f32)
     let one_v = std.simd.f32x4.splat(1.0f32)
     let scale_v = std.simd.f32x4.splat(255.0f32)
+    let rgb_v = std.simd.u32x4.splat(rgb_masked)
 
     let i: u64 = 0u64
     while i + 4u64 <= n {
@@ -386,11 +396,14 @@ pub fn native_game_color_fade_pack_rgba8(
         let safe = std.simd.f32x4.select(nonneg, t, zero_v)
         let clamped = std.simd.f32x4.min(safe, one_v)
         let scaled = std.simd.f32x4.mul(clamped, scale_v)
-        let alphas = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(scaled))
-        out_rgba[i] = (alphas[0] << 24u32) | rgb_masked
-        out_rgba[i + 1u64] = (alphas[1] << 24u32) | rgb_masked
-        out_rgba[i + 2u64] = (alphas[2] << 24u32) | rgb_masked
-        out_rgba[i + 3u64] = (alphas[3] << 24u32) | rgb_masked
+        let alphas = std.simd.f32x4.to_u32(scaled)
+        // Alpha is in [0, 255]; rotating left by 24 shifts it to bits 24..31
+        // because the upper 24 bits are zero. OR becomes an add (disjoint).
+        let packed = std.simd.u32x4.wrapping_add(
+            std.simd.u32x4.rotate_left(alphas, 24u32),
+            rgb_v,
+        )
+        std.simd.u32x4.store_slice(packed, mut out_rgba, i)
         i += 4u64
     }
 

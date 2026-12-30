@@ -28,7 +28,7 @@ priv const BVH_FAST_MAX_PRIMS: u32 = 0x40000000u32
 // Portable scalar helpers
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn bvh_aabb_overlap(
     aminx: f32,
@@ -49,7 +49,7 @@ priv fn bvh_aabb_overlap(
         && aminz <= bmaxz && amaxz >= bminz
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn bvh_centroid(prim_aabbs: [f32], prim: u32, axis: u32) -> f32 {
     let base = prim.to_u64() * 6u64
@@ -146,15 +146,20 @@ priv fn bvh_sort_range_by_centroid(
 // slabs otherwise, so no 0 * inf NaN can propagate.
 // ----------------------------------------------------------------------------
 
-@inline
+// Direction reciprocals and zero-direction flags are hoisted once per ray
+// and reused for every node and primitive slab test.
+@inline(always)
 @overflow(wrap)
-priv fn bvh_ray_aabb_near(
+priv fn bvh_ray_aabb_near_pre(
     ox: f32,
     oy: f32,
     oz: f32,
-    dx: f32,
-    dy: f32,
-    dz: f32,
+    dx_zero: bool,
+    inv_dx: f32,
+    dy_zero: bool,
+    inv_dy: f32,
+    dz_zero: bool,
+    inv_dz: f32,
     limit: f32,
     mnx: f32,
     mny: f32,
@@ -169,14 +174,13 @@ priv fn bvh_ray_aabb_near(
     let lo: f32 = 0.0f32
     let hi: f32 = limit
 
-    if dx == 0.0f32 {
+    if dx_zero {
         if ox != ox || ox < mnx || ox > mxx {
             return -1.0f32
         }
     } else {
-        let inv = 1.0f32 / dx
-        let t1 = (mnx - ox) * inv
-        let t2 = (mxx - ox) * inv
+        let t1 = (mnx - ox) * inv_dx
+        let t2 = (mxx - ox) * inv_dx
         if t1 != t1 || t2 != t2 {
             return -1.0f32
         }
@@ -193,14 +197,13 @@ priv fn bvh_ray_aabb_near(
         }
     }
 
-    if dy == 0.0f32 {
+    if dy_zero {
         if oy != oy || oy < mny || oy > mxy {
             return -1.0f32
         }
     } else {
-        let inv = 1.0f32 / dy
-        let t1 = (mny - oy) * inv
-        let t2 = (mxy - oy) * inv
+        let t1 = (mny - oy) * inv_dy
+        let t2 = (mxy - oy) * inv_dy
         if t1 != t1 || t2 != t2 {
             return -1.0f32
         }
@@ -217,14 +220,13 @@ priv fn bvh_ray_aabb_near(
         }
     }
 
-    if dz == 0.0f32 {
+    if dz_zero {
         if oz != oz || oz < mnz || oz > mxz {
             return -1.0f32
         }
     } else {
-        let inv = 1.0f32 / dz
-        let t1 = (mnz - oz) * inv
-        let t2 = (mxz - oz) * inv
+        let t1 = (mnz - oz) * inv_dz
+        let t2 = (mxz - oz) * inv_dz
         if t1 != t1 || t2 != t2 {
             return -1.0f32
         }
@@ -716,6 +718,12 @@ pub fn native_game_bvh_raycast_first(
     let dx = ray_dir[0u64]
     let dy = ray_dir[1u64]
     let dz = ray_dir[2u64]
+    let dx_zero = dx == 0.0f32
+    let dy_zero = dy == 0.0f32
+    let dz_zero = dz == 0.0f32
+    let inv_dx = if dx_zero { 0.0f32 } else { 1.0f32 / dx }
+    let inv_dy = if dy_zero { 0.0f32 } else { 1.0f32 / dy }
+    let inv_dz = if dz_zero { 0.0f32 } else { 1.0f32 / dz }
 
     let stack: [u32; 64] = [0u32; 64]
     let top: u32 = 1u32
@@ -734,8 +742,10 @@ pub fn native_game_bvh_raycast_first(
         let nmaxx = std.f32.from_bits(nodes[base + 3u64])
         let nmaxy = std.f32.from_bits(nodes[base + 4u64])
         let nmaxz = std.f32.from_bits(nodes[base + 5u64])
-        let node_t = bvh_ray_aabb_near(
-            ox, oy, oz, dx, dy, dz, best_t,
+        let node_t = bvh_ray_aabb_near_pre(
+            ox, oy, oz,
+            dx_zero, inv_dx, dy_zero, inv_dy, dz_zero, inv_dz,
+            best_t,
             nminx, nminy, nminz, nmaxx, nmaxy, nmaxz,
         )
         if node_t >= 0.0f32 {
@@ -750,8 +760,10 @@ pub fn native_game_bvh_raycast_first(
                 let lmaxx = std.f32.from_bits(nodes[lb + 3u64])
                 let lmaxy = std.f32.from_bits(nodes[lb + 4u64])
                 let lmaxz = std.f32.from_bits(nodes[lb + 5u64])
-                let lt = bvh_ray_aabb_near(
-                    ox, oy, oz, dx, dy, dz, best_t,
+                let lt = bvh_ray_aabb_near_pre(
+                    ox, oy, oz,
+                    dx_zero, inv_dx, dy_zero, inv_dy, dz_zero, inv_dz,
+                    best_t,
                     lminx, lminy, lminz, lmaxx, lmaxy, lmaxz,
                 )
                 let rb = right.to_u64() * BVH_FAST_NODE_WORDS
@@ -761,8 +773,10 @@ pub fn native_game_bvh_raycast_first(
                 let rmaxx = std.f32.from_bits(nodes[rb + 3u64])
                 let rmaxy = std.f32.from_bits(nodes[rb + 4u64])
                 let rmaxz = std.f32.from_bits(nodes[rb + 5u64])
-                let rt = bvh_ray_aabb_near(
-                    ox, oy, oz, dx, dy, dz, best_t,
+                let rt = bvh_ray_aabb_near_pre(
+                    ox, oy, oz,
+                    dx_zero, inv_dx, dy_zero, inv_dy, dz_zero, inv_dz,
+                    best_t,
                     rminx, rminy, rminz, rmaxx, rmaxy, rmaxz,
                 )
                 let lhit = lt >= 0.0f32
@@ -802,8 +816,10 @@ pub fn native_game_bvh_raycast_first(
                     let pmaxx = prim_aabbs[pb + 3u64]
                     let pmaxy = prim_aabbs[pb + 4u64]
                     let pmaxz = prim_aabbs[pb + 5u64]
-                    let t = bvh_ray_aabb_near(
-                        ox, oy, oz, dx, dy, dz, best_t,
+                    let t = bvh_ray_aabb_near_pre(
+                        ox, oy, oz,
+                        dx_zero, inv_dx, dy_zero, inv_dy, dz_zero, inv_dz,
+                        best_t,
                         pminx, pminy, pminz, pmaxx, pmaxy, pmaxz,
                     )
                     if t >= 0.0f32 {

@@ -22,7 +22,7 @@ priv const RDX_SORT_RADIX: u64 = 256u64
 // This lets depth/transparency sorting run through the integer radix sorters
 // below in O(N). NaN payloads map deterministically to the extremes.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_game_f32_to_sortable_u32(v: f32) -> u32 {
@@ -35,57 +35,42 @@ pub fn native_game_f32_to_sortable_u32(v: f32) -> u32 {
 }
 
 // ----------------------------------------------------------------------------
-// One stable 8-bit LSD pass over `n` (key, val) pairs at byte `shift`.
-//
-// Builds a 256-bin histogram on the stack. Returns false without touching
-// `dst_keys`/`dst_vals` when every key shares the same byte at `shift`
-// (uniform-byte pass skip). Returns true when the pairs were scattered
-// stably into the destination slices.
+// Stable 8-bit LSD scatter pass from a prebuilt histogram in a flat
+// multi-pass histogram buffer. The histogram's `hist_base` 256-bin window is
+// converted from counts to write offsets, then pairs are scattered stably.
 // ----------------------------------------------------------------------------
 @overflow(wrap)
-priv fn rdx_sort_pass_u32(
+priv fn rdx_sort_scatter_u32(
+    mut hist: [u32],
+    hist_base: u64,
     src_keys: [u32],
     src_vals: [u32],
     mut dst_keys: [u32],
     mut dst_vals: [u32],
     n: u64,
     shift: u32,
-) -> bool {
-    let hist: [u32; 256] = [0u32; 256]
-    let first = (src_keys[0] >> shift) & 0xFFu32
-    let diff: u32 = 0u32
-    let i: u64 = 0u64
-    while i < n {
-        let b = (src_keys[i] >> shift) & 0xFFu32
-        hist[b.to_u64()] = hist[b.to_u64()] + 1u32
-        diff |= b ^ first
-        i += 1u64
-    }
-    if diff == 0u32 {
-        return false
-    }
-
+) {
     let sum: u32 = 0u32
     let bin: u64 = 0u64
     while bin < RDX_SORT_RADIX {
-        let c = hist[bin]
-        hist[bin] = sum
+        let hi = hist_base + bin
+        let c = hist[hi]
+        hist[hi] = sum
         sum += c
         bin += 1u64
     }
 
-    i = 0u64
+    let i: u64 = 0u64
     while i < n {
         let k = src_keys[i]
-        let b = (k >> shift) & 0xFFu32
-        let pos = hist[b.to_u64()]
+        let hi = hist_base + ((k >> shift) & 0xFFu32).to_u64()
+        let pos = hist[hi]
         let p = pos.to_u64()
         dst_keys[p] = k
         dst_vals[p] = src_vals[i]
-        hist[b.to_u64()] = pos + 1u32
+        hist[hi] = pos + 1u32
         i += 1u64
     }
-    true
 }
 
 // ----------------------------------------------------------------------------
@@ -93,9 +78,10 @@ priv fn rdx_sort_pass_u32(
 //
 // Four 8-bit passes (least-significant byte first) sort `keys[0..count]` and
 // `vals[0..count]` ascending by key, preserving the original relative order
-// of equal keys. Uniform-byte passes are detected and skipped without writing
-// scratch. `tmp_keys`/`tmp_vals` are caller-provided scratch of at least
-// `count` elements; results are always left in `keys`/`vals`.
+// of equal keys. All four byte histograms are built in a single scan of the
+// keys; uniform-byte passes are skipped without touching scratch.
+// `tmp_keys`/`tmp_vals` are caller-provided scratch of at least `count`
+// elements; results are always left in `keys`/`vals`.
 //
 // Returns `count`, or -1 without writing any slice when `count` exceeds the
 // length of any of the four slices.
@@ -117,82 +103,126 @@ pub fn native_game_radix_sort_u32_pairs(
         return count.to_i32()
     }
 
+    // One fused scan builds all four 256-bin histograms and detects uniform
+    // byte lanes so those passes can be skipped.
+    let hist: [u32; 1024] = [0u32; 1024]
+    let k0 = keys[0]
+    let first0 = k0 & 0xFFu32
+    let first1 = (k0 >> 8u32) & 0xFFu32
+    let first2 = (k0 >> 16u32) & 0xFFu32
+    let first3 = (k0 >> 24u32) & 0xFFu32
+    let diff0: u32 = 0u32
+    let diff1: u32 = 0u32
+    let diff2: u32 = 0u32
+    let diff3: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let k = keys[i]
+        let b0 = k & 0xFFu32
+        let b1 = (k >> 8u32) & 0xFFu32
+        let b2 = (k >> 16u32) & 0xFFu32
+        let b3 = (k >> 24u32) & 0xFFu32
+        let h0 = b0.to_u64()
+        let h1 = 256u64 + b1.to_u64()
+        let h2 = 512u64 + b2.to_u64()
+        let h3 = 768u64 + b3.to_u64()
+        hist[h0] = hist[h0] + 1u32
+        hist[h1] = hist[h1] + 1u32
+        hist[h2] = hist[h2] + 1u32
+        hist[h3] = hist[h3] + 1u32
+        diff0 |= b0 ^ first0
+        diff1 |= b1 ^ first1
+        diff2 |= b2 ^ first2
+        diff3 |= b3 ^ first3
+        i += 1u64
+    }
+
     let in_tmp = false
-    let pass: u32 = 0u32
-    while pass < 4u32 {
-        let shift = pass * 8u32
+    if diff0 != 0u32 {
         if in_tmp {
-            if rdx_sort_pass_u32(tmp_keys, tmp_vals, mut keys, mut vals, n, shift) {
-                in_tmp = false
-            }
+            rdx_sort_scatter_u32(mut hist, 0u64, tmp_keys, tmp_vals, mut keys, mut vals, n, 0u32)
+            in_tmp = false
         } else {
-            if rdx_sort_pass_u32(keys, vals, mut tmp_keys, mut tmp_vals, n, shift) {
-                in_tmp = true
-            }
+            rdx_sort_scatter_u32(mut hist, 0u64, keys, vals, mut tmp_keys, mut tmp_vals, n, 0u32)
+            in_tmp = true
         }
-        pass += 1u32
+    }
+    if diff1 != 0u32 {
+        if in_tmp {
+            rdx_sort_scatter_u32(mut hist, 256u64, tmp_keys, tmp_vals, mut keys, mut vals, n, 8u32)
+            in_tmp = false
+        } else {
+            rdx_sort_scatter_u32(mut hist, 256u64, keys, vals, mut tmp_keys, mut tmp_vals, n, 8u32)
+            in_tmp = true
+        }
+    }
+    if diff2 != 0u32 {
+        if in_tmp {
+            rdx_sort_scatter_u32(mut hist, 512u64, tmp_keys, tmp_vals, mut keys, mut vals, n, 16u32)
+            in_tmp = false
+        } else {
+            rdx_sort_scatter_u32(mut hist, 512u64, keys, vals, mut tmp_keys, mut tmp_vals, n, 16u32)
+            in_tmp = true
+        }
+    }
+    if diff3 != 0u32 {
+        if in_tmp {
+            rdx_sort_scatter_u32(mut hist, 768u64, tmp_keys, tmp_vals, mut keys, mut vals, n, 24u32)
+            in_tmp = false
+        } else {
+            rdx_sort_scatter_u32(mut hist, 768u64, keys, vals, mut tmp_keys, mut tmp_vals, n, 24u32)
+            in_tmp = true
+        }
     }
 
     // An odd number of non-uniform passes leaves the result in scratch.
     if in_tmp {
-        let i: u64 = 0u64
-        while i < n {
-            keys[i] = tmp_keys[i]
-            vals[i] = tmp_vals[i]
-            i += 1u64
+        let ci: u64 = 0u64
+        while ci < n {
+            keys[ci] = tmp_keys[ci]
+            vals[ci] = tmp_vals[ci]
+            ci += 1u64
         }
     }
     count.to_i32()
 }
 
 // ----------------------------------------------------------------------------
-// One stable 8-bit LSD pass over `n` (u64 key, u32 value) pairs at byte
-// `shift`. Same uniform-byte skip behavior as the 32-bit pass.
+// Stable 8-bit LSD scatter pass for 64-bit keys from a prebuilt histogram in
+// a flat multi-pass histogram buffer.
 // ----------------------------------------------------------------------------
 @overflow(wrap)
-priv fn rdx_sort_pass_u64(
+priv fn rdx_sort_scatter_u64(
+    mut hist: [u32],
+    hist_base: u64,
     src_keys: [u64],
     src_vals: [u32],
     mut dst_keys: [u64],
     mut dst_vals: [u32],
     n: u64,
     shift: u64,
-) -> bool {
-    let hist: [u32; 256] = [0u32; 256]
-    let first = (src_keys[0] >> shift) & 0xFFu64
-    let diff: u64 = 0u64
-    let i: u64 = 0u64
-    while i < n {
-        let b = (src_keys[i] >> shift) & 0xFFu64
-        hist[b] = hist[b] + 1u32
-        diff |= b ^ first
-        i += 1u64
-    }
-    if diff == 0u64 {
-        return false
-    }
-
+) {
     let sum: u32 = 0u32
     let bin: u64 = 0u64
     while bin < RDX_SORT_RADIX {
-        let c = hist[bin]
-        hist[bin] = sum
+        let hi = hist_base + bin
+        let c = hist[hi]
+        hist[hi] = sum
         sum += c
         bin += 1u64
     }
 
-    i = 0u64
+    let i: u64 = 0u64
     while i < n {
         let k = src_keys[i]
-        let b = (k >> shift) & 0xFFu64
-        let pos = hist[b]
+        let hi = hist_base + ((k >> shift) & 0xFFu64)
+        let pos = hist[hi]
         let p = pos.to_u64()
         dst_keys[p] = k
         dst_vals[p] = src_vals[i]
-        hist[b] = pos + 1u32
+        hist[hi] = pos + 1u32
         i += 1u64
     }
-    true
 }
 
 // ----------------------------------------------------------------------------
@@ -200,10 +230,10 @@ priv fn rdx_sort_pass_u64(
 //
 // Eight 8-bit passes (least-significant byte first) sort `keys[0..count]` and
 // `vals[0..count]` ascending by key, preserving the original relative order
-// of equal keys (stable draw order). Uniform-byte passes are detected and
-// skipped without writing scratch. `tmp_keys`/`tmp_vals` are caller-provided
-// scratch of at least `count` elements; results are always left in
-// `keys`/`vals`.
+// of equal keys (stable draw order). All eight byte histograms are built in a
+// single scan of the keys; uniform-byte passes are skipped without touching
+// scratch. `tmp_keys`/`tmp_vals` are caller-provided scratch of at least
+// `count` elements; results are always left in `keys`/`vals`.
 //
 // Returns `count`, or -1 without writing any slice when `count` exceeds the
 // length of any of the four slices.
@@ -225,29 +255,145 @@ pub fn native_game_radix_sort_u64_pairs(
         return count.to_i32()
     }
 
+    // One fused scan builds all eight 256-bin histograms and detects uniform
+    // byte lanes so those passes can be skipped.
+    let hist: [u32; 2048] = [0u32; 2048]
+    let k0 = keys[0]
+    let first0 = (k0 & 0xFFu64).to_u32()
+    let first1 = ((k0 >> 8u64) & 0xFFu64).to_u32()
+    let first2 = ((k0 >> 16u64) & 0xFFu64).to_u32()
+    let first3 = ((k0 >> 24u64) & 0xFFu64).to_u32()
+    let first4 = ((k0 >> 32u64) & 0xFFu64).to_u32()
+    let first5 = ((k0 >> 40u64) & 0xFFu64).to_u32()
+    let first6 = ((k0 >> 48u64) & 0xFFu64).to_u32()
+    let first7 = ((k0 >> 56u64) & 0xFFu64).to_u32()
+    let diff0: u32 = 0u32
+    let diff1: u32 = 0u32
+    let diff2: u32 = 0u32
+    let diff3: u32 = 0u32
+    let diff4: u32 = 0u32
+    let diff5: u32 = 0u32
+    let diff6: u32 = 0u32
+    let diff7: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let k = keys[i]
+        let b0 = (k & 0xFFu64).to_u32()
+        let b1 = ((k >> 8u64) & 0xFFu64).to_u32()
+        let b2 = ((k >> 16u64) & 0xFFu64).to_u32()
+        let b3 = ((k >> 24u64) & 0xFFu64).to_u32()
+        let b4 = ((k >> 32u64) & 0xFFu64).to_u32()
+        let b5 = ((k >> 40u64) & 0xFFu64).to_u32()
+        let b6 = ((k >> 48u64) & 0xFFu64).to_u32()
+        let b7 = ((k >> 56u64) & 0xFFu64).to_u32()
+        let h0 = b0.to_u64()
+        let h1 = 256u64 + b1.to_u64()
+        let h2 = 512u64 + b2.to_u64()
+        let h3 = 768u64 + b3.to_u64()
+        let h4 = 1024u64 + b4.to_u64()
+        let h5 = 1280u64 + b5.to_u64()
+        let h6 = 1536u64 + b6.to_u64()
+        let h7 = 1792u64 + b7.to_u64()
+        hist[h0] = hist[h0] + 1u32
+        hist[h1] = hist[h1] + 1u32
+        hist[h2] = hist[h2] + 1u32
+        hist[h3] = hist[h3] + 1u32
+        hist[h4] = hist[h4] + 1u32
+        hist[h5] = hist[h5] + 1u32
+        hist[h6] = hist[h6] + 1u32
+        hist[h7] = hist[h7] + 1u32
+        diff0 |= b0 ^ first0
+        diff1 |= b1 ^ first1
+        diff2 |= b2 ^ first2
+        diff3 |= b3 ^ first3
+        diff4 |= b4 ^ first4
+        diff5 |= b5 ^ first5
+        diff6 |= b6 ^ first6
+        diff7 |= b7 ^ first7
+        i += 1u64
+    }
+
     let in_tmp = false
-    let pass: u32 = 0u32
-    while pass < 8u32 {
-        let shift = pass.to_u64() * 8u64
+    if diff0 != 0u32 {
         if in_tmp {
-            if rdx_sort_pass_u64(tmp_keys, tmp_vals, mut keys, mut vals, n, shift) {
-                in_tmp = false
-            }
+            rdx_sort_scatter_u64(mut hist, 0u64, tmp_keys, tmp_vals, mut keys, mut vals, n, 0u64)
+            in_tmp = false
         } else {
-            if rdx_sort_pass_u64(keys, vals, mut tmp_keys, mut tmp_vals, n, shift) {
-                in_tmp = true
-            }
+            rdx_sort_scatter_u64(mut hist, 0u64, keys, vals, mut tmp_keys, mut tmp_vals, n, 0u64)
+            in_tmp = true
         }
-        pass += 1u32
+    }
+    if diff1 != 0u32 {
+        if in_tmp {
+            rdx_sort_scatter_u64(mut hist, 256u64, tmp_keys, tmp_vals, mut keys, mut vals, n, 8u64)
+            in_tmp = false
+        } else {
+            rdx_sort_scatter_u64(mut hist, 256u64, keys, vals, mut tmp_keys, mut tmp_vals, n, 8u64)
+            in_tmp = true
+        }
+    }
+    if diff2 != 0u32 {
+        if in_tmp {
+            rdx_sort_scatter_u64(mut hist, 512u64, tmp_keys, tmp_vals, mut keys, mut vals, n, 16u64)
+            in_tmp = false
+        } else {
+            rdx_sort_scatter_u64(mut hist, 512u64, keys, vals, mut tmp_keys, mut tmp_vals, n, 16u64)
+            in_tmp = true
+        }
+    }
+    if diff3 != 0u32 {
+        if in_tmp {
+            rdx_sort_scatter_u64(mut hist, 768u64, tmp_keys, tmp_vals, mut keys, mut vals, n, 24u64)
+            in_tmp = false
+        } else {
+            rdx_sort_scatter_u64(mut hist, 768u64, keys, vals, mut tmp_keys, mut tmp_vals, n, 24u64)
+            in_tmp = true
+        }
+    }
+    if diff4 != 0u32 {
+        if in_tmp {
+            rdx_sort_scatter_u64(mut hist, 1024u64, tmp_keys, tmp_vals, mut keys, mut vals, n, 32u64)
+            in_tmp = false
+        } else {
+            rdx_sort_scatter_u64(mut hist, 1024u64, keys, vals, mut tmp_keys, mut tmp_vals, n, 32u64)
+            in_tmp = true
+        }
+    }
+    if diff5 != 0u32 {
+        if in_tmp {
+            rdx_sort_scatter_u64(mut hist, 1280u64, tmp_keys, tmp_vals, mut keys, mut vals, n, 40u64)
+            in_tmp = false
+        } else {
+            rdx_sort_scatter_u64(mut hist, 1280u64, keys, vals, mut tmp_keys, mut tmp_vals, n, 40u64)
+            in_tmp = true
+        }
+    }
+    if diff6 != 0u32 {
+        if in_tmp {
+            rdx_sort_scatter_u64(mut hist, 1536u64, tmp_keys, tmp_vals, mut keys, mut vals, n, 48u64)
+            in_tmp = false
+        } else {
+            rdx_sort_scatter_u64(mut hist, 1536u64, keys, vals, mut tmp_keys, mut tmp_vals, n, 48u64)
+            in_tmp = true
+        }
+    }
+    if diff7 != 0u32 {
+        if in_tmp {
+            rdx_sort_scatter_u64(mut hist, 1792u64, tmp_keys, tmp_vals, mut keys, mut vals, n, 56u64)
+            in_tmp = false
+        } else {
+            rdx_sort_scatter_u64(mut hist, 1792u64, keys, vals, mut tmp_keys, mut tmp_vals, n, 56u64)
+            in_tmp = true
+        }
     }
 
     // An odd number of non-uniform passes leaves the result in scratch.
     if in_tmp {
-        let i: u64 = 0u64
-        while i < n {
-            keys[i] = tmp_keys[i]
-            vals[i] = tmp_vals[i]
-            i += 1u64
+        let ci: u64 = 0u64
+        while ci < n {
+            keys[ci] = tmp_keys[ci]
+            vals[ci] = tmp_vals[ci]
+            ci += 1u64
         }
     }
     count.to_i32()

@@ -1,0 +1,236 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable SIMD cellAudio
+// and cellAdec/cellDmux kernels in ps3_hle_audio and ps3_hle_codec.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_audio_fast_kernel_addr() and call them directly on the hot path.
+// ============================================================================
+
+extern service AudioFastKernels {
+    @c_symbol("blood_audio_mix_be_f32_add_fast")
+    fn mix_be_f32_add_fast() -> std.ffi.CFn<fn([u8], mut [f32], u32, f32) -> i32>
+    @c_symbol("blood_audio_downmix_8ch_to_2ch_fast")
+    fn downmix_8ch_to_2ch_fast() -> std.ffi.CFn<fn([f32], mut [f32], u32) -> i32>
+    @c_symbol("blood_audio_resample_linear_stereo_fast")
+    fn resample_linear_stereo_fast() -> std.ffi.CFn<fn([f32], u32, mut [f32], u32, mut [u64], u64) -> i32>
+    @c_symbol("blood_audio_gain_ramp_f32x4_fast")
+    fn gain_ramp_f32x4_fast() -> std.ffi.CFn<fn(mut [f32], u32, f32, f32) -> i32>
+    @c_symbol("blood_audio_soft_clip_tanh_approx_f32x4_fast")
+    fn soft_clip_tanh_approx_f32x4_fast() -> std.ffi.CFn<fn(mut [f32], u32) -> i32>
+    @c_symbol("blood_audio_biquad_process_stereo_fast")
+    fn biquad_process_stereo_fast() -> std.ffi.CFn<fn(mut [f32], u32, [f32], mut [f32]) -> i32>
+    @c_symbol("blood_audio_spatial_pan_gains_fast")
+    fn spatial_pan_gains_fast() -> std.ffi.CFn<fn([f32], [f32], [f32], f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_audio_comb_filter_block_fast")
+    fn comb_filter_block_fast() -> std.ffi.CFn<fn([f32], mut [f32], mut [f32], u32, mut [u32], f32, f32, mut [f32], u32) -> i32>
+    @c_symbol("blood_audio_vag_decode_block_fast")
+    fn vag_decode_block_fast() -> std.ffi.CFn<fn([u8], mut [f32], mut [f32]) -> i32>
+    @c_symbol("blood_audio_parse_mp3_header_fast")
+    fn parse_mp3_header_fast() -> std.ffi.CFn<fn([u8], mut [u32]) -> i32>
+    @c_symbol("blood_audio_ima_adpcm_decode_mono_fast")
+    fn ima_adpcm_decode_mono_fast() -> std.ffi.CFn<fn([u8], u32, mut [i32], mut [i16]) -> i32>
+    @c_symbol("blood_audio_pcm16_be_to_f32_batch_fast")
+    fn pcm16_be_to_f32_batch_fast() -> std.ffi.CFn<fn([u8], u32, mut [f32]) -> i32>
+}
+
+@c_fn("blood_audio_mix_be_f32_add_fast", signal_safe: true)
+pub fn aud_br_mix_be_f32_add_fast(
+    src_be: [u8],
+    mut dst_f32: [f32],
+    sample_count: u32,
+    gain: f32,
+) -> i32 {
+    ps3_hle_audio.native_audio_mix_be_f32_add(src_be, mut dst_f32, sample_count, gain)
+}
+
+@c_fn("blood_audio_downmix_8ch_to_2ch_fast", signal_safe: true)
+pub fn aud_br_downmix_8ch_to_2ch_fast(
+    src_8ch: [f32],
+    mut dst_2ch: [f32],
+    frames: u32,
+) -> i32 {
+    ps3_hle_audio.native_audio_downmix_8ch_to_2ch(src_8ch, mut dst_2ch, frames)
+}
+
+@c_fn("blood_audio_resample_linear_stereo_fast", signal_safe: true)
+pub fn aud_br_resample_linear_stereo_fast(
+    src: [f32],
+    src_frames: u32,
+    mut dst: [f32],
+    dst_frames: u32,
+    mut phase_fp: [u64],
+    step_fp: u64,
+) -> i32 {
+    ps3_hle_audio.native_audio_resample_linear_stereo(
+        src,
+        src_frames,
+        mut dst,
+        dst_frames,
+        mut phase_fp,
+        step_fp,
+    )
+}
+
+@c_fn("blood_audio_gain_ramp_f32x4_fast", signal_safe: true)
+pub fn aud_br_gain_ramp_f32x4_fast(
+    mut buf: [f32],
+    count: u32,
+    start_gain: f32,
+    end_gain: f32,
+) -> i32 {
+    ps3_hle_audio.native_audio_gain_ramp_f32x4(mut buf, count, start_gain, end_gain)
+}
+
+@c_fn("blood_audio_soft_clip_tanh_approx_f32x4_fast", signal_safe: true)
+pub fn aud_br_soft_clip_tanh_approx_f32x4_fast(mut buf: [f32], count: u32) -> i32 {
+    ps3_hle_audio.native_audio_soft_clip_tanh_approx_f32x4(mut buf, count)
+}
+
+@c_fn("blood_audio_biquad_process_stereo_fast", signal_safe: true)
+pub fn aud_br_biquad_process_stereo_fast(
+    mut buf: [f32],
+    frames: u32,
+    coeffs5: [f32],
+    mut z_state4: [f32],
+) -> i32 {
+    ps3_hle_audio.native_audio_biquad_process_stereo(mut buf, frames, coeffs5, mut z_state4)
+}
+
+@c_fn("blood_audio_spatial_pan_gains_fast", signal_safe: true)
+pub fn aud_br_spatial_pan_gains_fast(
+    listener_pos3: [f32],
+    listener_right3: [f32],
+    src_pos3: [f32],
+    min_dist: f32,
+    max_dist: f32,
+    mut out_lr: [f32],
+) -> i32 {
+    ps3_hle_audio.native_audio_spatial_pan_gains(
+        listener_pos3,
+        listener_right3,
+        src_pos3,
+        min_dist,
+        max_dist,
+        mut out_lr,
+    )
+}
+
+@c_fn("blood_audio_comb_filter_block_fast", signal_safe: true)
+pub fn aud_br_comb_filter_block_fast(
+    input: [f32],
+    mut out_accum: [f32],
+    mut delay_buf: [f32],
+    delay_len: u32,
+    mut pos_box: [u32],
+    feedback: f32,
+    damp: f32,
+    mut lp_box: [f32],
+    count: u32,
+) -> i32 {
+    ps3_hle_audio.native_audio_comb_filter_block(
+        input,
+        mut out_accum,
+        mut delay_buf,
+        delay_len,
+        mut pos_box,
+        feedback,
+        damp,
+        mut lp_box,
+        count,
+    )
+}
+
+@c_fn("blood_audio_vag_decode_block_fast", signal_safe: true)
+pub fn aud_br_vag_decode_block_fast(
+    block16: [u8],
+    mut hist: [f32],
+    mut out28: [f32],
+) -> i32 {
+    ps3_hle_codec.native_codec_vag_decode_block(block16, mut hist, mut out28)
+}
+
+@c_fn("blood_audio_parse_mp3_header_fast", signal_safe: true)
+pub fn aud_br_parse_mp3_header_fast(hdr_bytes: [u8], mut out_info: [u32]) -> i32 {
+    ps3_hle_codec.native_codec_parse_mp3_header(hdr_bytes, mut out_info)
+}
+
+@c_fn("blood_audio_ima_adpcm_decode_mono_fast", signal_safe: true)
+pub fn aud_br_ima_adpcm_decode_mono_fast(
+    nibbles: [u8],
+    sample_count: u32,
+    mut state: [i32],
+    mut out_pcm: [i16],
+) -> i32 {
+    ps3_hle_codec.native_codec_ima_adpcm_decode_mono(
+        nibbles,
+        sample_count,
+        mut state,
+        mut out_pcm,
+    )
+}
+
+@c_fn("blood_audio_pcm16_be_to_f32_batch_fast", signal_safe: true)
+pub fn aud_br_pcm16_be_to_f32_batch_fast(
+    src_be: [u8],
+    sample_count: u32,
+    mut dst_f32: [f32],
+) -> i32 {
+    ps3_hle_codec.native_codec_pcm16_be_to_f32_batch(src_be, sample_count, mut dst_f32)
+}
+
+@export("blood_audio_fast_kernel_addr")
+pub fn blood_audio_fast_kernel_addr(slot: u32) -> u64 needs { AudioFastKernels } {
+    match slot {
+        0u32 => AudioFastKernels.mix_be_f32_add_fast().raw(),
+        1u32 => AudioFastKernels.downmix_8ch_to_2ch_fast().raw(),
+        2u32 => AudioFastKernels.resample_linear_stereo_fast().raw(),
+        3u32 => AudioFastKernels.gain_ramp_f32x4_fast().raw(),
+        4u32 => AudioFastKernels.soft_clip_tanh_approx_f32x4_fast().raw(),
+        5u32 => AudioFastKernels.biquad_process_stereo_fast().raw(),
+        6u32 => AudioFastKernels.spatial_pan_gains_fast().raw(),
+        7u32 => AudioFastKernels.comb_filter_block_fast().raw(),
+        8u32 => AudioFastKernels.vag_decode_block_fast().raw(),
+        9u32 => AudioFastKernels.parse_mp3_header_fast().raw(),
+        10u32 => AudioFastKernels.ima_adpcm_decode_mono_fast().raw(),
+        11u32 => AudioFastKernels.pcm16_be_to_f32_batch_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_audio_fast_kernel_count")
+pub fn blood_audio_fast_kernel_count() -> u32 {
+    12u32
+}
+
+test "audio_codec_fast_bridge kernel count and addr table" {
+    assert blood_audio_fast_kernel_count() == 12u32
+    provide { AudioFastKernels } {
+        for s in 0u32..12u32 {
+            assert blood_audio_fast_kernel_addr(s) != 0u64
+        }
+        assert blood_audio_fast_kernel_addr(12u32) == 0u64
+        assert blood_audio_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "audio_codec_fast_bridge smoke mp3 header and pcm16 be" {
+    let hdr: [u8; 4] = [0xFFu8, 0xFBu8, 0x90u8, 0x00u8]
+    let info: [u32; 5] = [0u32; 5]
+    assert aud_br_parse_mp3_header_fast(hdr, mut info) == 1i32
+    assert info[0] == 44100u32
+    assert info[1] == 128u32
+    assert info[2] == 417u32
+    assert info[3] == 1152u32
+    assert info[4] == 2u32
+
+    let pcm_be: [u8; 8] = [0x7Fu8, 0xFFu8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x40u8, 0x00u8]
+    let dst_f32: [f32; 4] = [0.0f32; 4]
+    assert aud_br_pcm16_be_to_f32_batch_fast(pcm_be, 4u32, mut dst_f32) == 4i32
+    assert dst_f32[0] == 32767.0f32 / 32768.0f32
+    assert dst_f32[1] == -1.0f32
+    assert dst_f32[2] == 0.0f32
+    assert dst_f32[3] == 0.5f32
+}

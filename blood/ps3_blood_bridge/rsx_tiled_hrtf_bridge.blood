@@ -1,0 +1,370 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn bridge for the portable, GPU-agnostic
+// Forward+ tiled light culler, 3D binaural HRTF/Doppler spatializer,
+// depth/stencil unpack + clear and color-blit kernels in ps3_rsx_backend and
+// ps3_hle_audio.
+//
+// C/C++ callers fetch the hidden @c_fn pointers once at init via
+// blood_rsx_tiled_fast_kernel_addr(slot) and call them directly on the hot
+// path, bypassing the trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks) that @export entries keep.
+//
+// Slot table (blood_rsx_tiled_fast_kernel_count() == 12):
+//   0  blood_rsx5_hiz_minmax_downsample_2x2_fast   ps3_rsx_backend.native_rsx_hiz_minmax_downsample_2x2
+//   1  blood_rsx5_tile_depth_bounds_16x16_fast     ps3_rsx_backend.native_rsx_tile_depth_bounds_16x16
+//   2  blood_rsx5_tile_cull_point_lights_fast      ps3_rsx_backend.native_rsx_tile_cull_point_lights
+//   3  blood_rsx5_audio_calc_3d_itd_ild_fast       ps3_hle_audio.native_audio_calc_3d_itd_ild
+//   4  blood_rsx5_audio_doppler_pitch_ratio_fast   ps3_hle_audio.native_audio_doppler_pitch_ratio
+//   5  blood_rsx5_audio_frac_delay_read_batch_fast ps3_hle_audio.native_audio_frac_delay_read_batch
+//   6  blood_rsx5_audio_distance_atten_batch_fast  ps3_hle_audio.native_audio_distance_atten_batch
+//   7  blood_rsx5_unpack_z24s8_be_to_f32_u8_fast   ps3_rsx_backend.native_rsx_unpack_z24s8_be_to_f32_u8
+//   8  blood_rsx5_unpack_d16_be_to_f32_fast        ps3_rsx_backend.native_rsx_unpack_d16_be_to_f32
+//   9  blood_rsx5_clear_rect_u32_simd_fast         ps3_rsx_backend.native_rsx_clear_rect_u32_simd
+//  10  blood_rsx5_yuv420_to_rgba8_fast             ps3_rsx_backend.native_rsx_yuv420_to_rgba8
+//  11  blood_rsx5_rgba8_downsample_2x2_fast        ps3_rsx_backend.native_rsx_rgba8_downsample_2x2
+// ============================================================================
+
+extern service RsxTiledHrtfFastKernels {
+    @c_symbol("blood_rsx5_hiz_minmax_downsample_2x2_fast")
+    fn hiz_minmax_downsample_2x2_fast() -> std.ffi.CFn<fn([f32], [f32], u32, u32, mut [f32], mut [f32]) -> i32>
+    @c_symbol("blood_rsx5_tile_depth_bounds_16x16_fast")
+    fn tile_depth_bounds_16x16_fast() -> std.ffi.CFn<fn([f32], u32, u32, mut [f32], mut [f32]) -> i32>
+    @c_symbol("blood_rsx5_tile_cull_point_lights_fast")
+    fn tile_cull_point_lights_fast() -> std.ffi.CFn<fn([f32], u32, [f32], u32, u32, mut [u32], mut [u16]) -> i32>
+    @c_symbol("blood_rsx5_audio_calc_3d_itd_ild_fast")
+    fn audio_calc_3d_itd_ild_fast() -> std.ffi.CFn<fn(f32, f32, f32, f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx5_audio_doppler_pitch_ratio_fast")
+    fn audio_doppler_pitch_ratio_fast() -> std.ffi.CFn<fn([f32], [f32], [f32], [f32], f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx5_audio_frac_delay_read_batch_fast")
+    fn audio_frac_delay_read_batch_fast() -> std.ffi.CFn<fn([f32], u32, u32, f32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx5_audio_distance_atten_batch_fast")
+    fn audio_distance_atten_batch_fast() -> std.ffi.CFn<fn([f32], u32, f32, f32, f32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx5_unpack_z24s8_be_to_f32_u8_fast")
+    fn unpack_z24s8_be_to_f32_u8_fast() -> std.ffi.CFn<fn([u8], mut [f32], mut [u8], u32) -> i32>
+    @c_symbol("blood_rsx5_unpack_d16_be_to_f32_fast")
+    fn unpack_d16_be_to_f32_fast() -> std.ffi.CFn<fn([u8], mut [f32], u32) -> i32>
+    @c_symbol("blood_rsx5_clear_rect_u32_simd_fast")
+    fn clear_rect_u32_simd_fast() -> std.ffi.CFn<fn(mut [u8], u32, u32, u32, u32, u32, u32) -> i32>
+    @c_symbol("blood_rsx5_yuv420_to_rgba8_fast")
+    fn yuv420_to_rgba8_fast() -> std.ffi.CFn<fn([u8], [u8], [u8], u32, u32, u32, u32, mut [u8], u32) -> i32>
+    @c_symbol("blood_rsx5_rgba8_downsample_2x2_fast")
+    fn rgba8_downsample_2x2_fast() -> std.ffi.CFn<fn([u8], u32, u32, u32, mut [u8], u32) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: Hi-Z pyramid, 16x16 depth bounds & Forward+ light culling
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx5_hiz_minmax_downsample_2x2_fast", signal_safe: true)
+pub fn blood_rsx5_hiz_minmax_downsample_2x2_fast(
+    src_min: [f32],
+    src_max: [f32],
+    src_w: u32,
+    src_h: u32,
+    mut dst_min: [f32],
+    mut dst_max: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_hiz_minmax_downsample_2x2(
+        src_min,
+        src_max,
+        src_w,
+        src_h,
+        mut dst_min,
+        mut dst_max,
+    )
+}
+
+@c_fn("blood_rsx5_tile_depth_bounds_16x16_fast", signal_safe: true)
+pub fn blood_rsx5_tile_depth_bounds_16x16_fast(
+    depth_buf: [f32],
+    width: u32,
+    height: u32,
+    mut out_tile_min: [f32],
+    mut out_tile_max: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_tile_depth_bounds_16x16(
+        depth_buf,
+        width,
+        height,
+        mut out_tile_min,
+        mut out_tile_max,
+    )
+}
+
+@c_fn("blood_rsx5_tile_cull_point_lights_fast", signal_safe: true)
+pub fn blood_rsx5_tile_cull_point_lights_fast(
+    tile_aabbs6: [f32],
+    tile_count: u32,
+    lights4: [f32],
+    light_count: u32,
+    max_lights_per_tile: u32,
+    mut out_counts: [u32],
+    mut out_indices: [u16],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_tile_cull_point_lights(
+        tile_aabbs6,
+        tile_count,
+        lights4,
+        light_count,
+        max_lights_per_tile,
+        mut out_counts,
+        mut out_indices,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_audio: 3D binaural ITD/ILD, Doppler, fractional delay & attenuation
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx5_audio_calc_3d_itd_ild_fast", signal_safe: true)
+pub fn blood_rsx5_audio_calc_3d_itd_ild_fast(
+    rel_x: f32,
+    rel_y: f32,
+    rel_z: f32,
+    sample_rate: f32,
+    head_radius_m: f32,
+    mut out_params5: [f32],
+) -> i32 {
+    ps3_hle_audio.native_audio_calc_3d_itd_ild(
+        rel_x,
+        rel_y,
+        rel_z,
+        sample_rate,
+        head_radius_m,
+        mut out_params5,
+    )
+}
+
+@c_fn("blood_rsx5_audio_doppler_pitch_ratio_fast", signal_safe: true)
+pub fn blood_rsx5_audio_doppler_pitch_ratio_fast(
+    src_pos3: [f32],
+    src_vel3: [f32],
+    lst_pos3: [f32],
+    lst_vel3: [f32],
+    speed_of_sound: f32,
+    doppler_factor: f32,
+    mut out_ratio: [f32],
+) -> i32 {
+    ps3_hle_audio.native_audio_doppler_pitch_ratio(
+        src_pos3,
+        src_vel3,
+        lst_pos3,
+        lst_vel3,
+        speed_of_sound,
+        doppler_factor,
+        mut out_ratio,
+    )
+}
+
+@c_fn("blood_rsx5_audio_frac_delay_read_batch_fast", signal_safe: true)
+pub fn blood_rsx5_audio_frac_delay_read_batch_fast(
+    ring: [f32],
+    ring_len: u32,
+    write_pos: u32,
+    delay_samples: f32,
+    count: u32,
+    mut out_samples: [f32],
+) -> i32 {
+    ps3_hle_audio.native_audio_frac_delay_read_batch(
+        ring,
+        ring_len,
+        write_pos,
+        delay_samples,
+        count,
+        mut out_samples,
+    )
+}
+
+@c_fn("blood_rsx5_audio_distance_atten_batch_fast", signal_safe: true)
+pub fn blood_rsx5_audio_distance_atten_batch_fast(
+    dists: [f32],
+    count: u32,
+    ref_dist: f32,
+    max_dist: f32,
+    rolloff: f32,
+    mode: u32,
+    mut out_gains: [f32],
+) -> i32 {
+    ps3_hle_audio.native_audio_distance_atten_batch(
+        dists,
+        count,
+        ref_dist,
+        max_dist,
+        rolloff,
+        mode,
+        mut out_gains,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: depth/stencil unpack & clear
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx5_unpack_z24s8_be_to_f32_u8_fast", signal_safe: true)
+pub fn blood_rsx5_unpack_z24s8_be_to_f32_u8_fast(
+    src_be: [u8],
+    mut dst_d32f: [f32],
+    mut dst_s8: [u8],
+    pixel_count: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_unpack_z24s8_be_to_f32_u8(
+        src_be,
+        mut dst_d32f,
+        mut dst_s8,
+        pixel_count,
+    )
+}
+
+@c_fn("blood_rsx5_unpack_d16_be_to_f32_fast", signal_safe: true)
+pub fn blood_rsx5_unpack_d16_be_to_f32_fast(
+    src_be: [u8],
+    mut dst_d32f: [f32],
+    pixel_count: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_unpack_d16_be_to_f32(
+        src_be,
+        mut dst_d32f,
+        pixel_count,
+    )
+}
+
+@c_fn("blood_rsx5_clear_rect_u32_simd_fast", signal_safe: true)
+pub fn blood_rsx5_clear_rect_u32_simd_fast(
+    mut dst: [u8],
+    dst_pitch: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    clear_word: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_clear_rect_u32_simd(
+        mut dst,
+        dst_pitch,
+        x,
+        y,
+        w,
+        h,
+        clear_word,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: color blit (YUV420 -> RGBA8, RGBA8 2x2 downsample)
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx5_yuv420_to_rgba8_fast", signal_safe: true)
+pub fn blood_rsx5_yuv420_to_rgba8_fast(
+    y_plane: [u8],
+    u_plane: [u8],
+    v_plane: [u8],
+    width: u32,
+    height: u32,
+    y_pitch: u32,
+    uv_pitch: u32,
+    mut dst_rgba: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_yuv420_to_rgba8(
+        y_plane,
+        u_plane,
+        v_plane,
+        width,
+        height,
+        y_pitch,
+        uv_pitch,
+        mut dst_rgba,
+        dst_pitch,
+    )
+}
+
+@c_fn("blood_rsx5_rgba8_downsample_2x2_fast", signal_safe: true)
+pub fn blood_rsx5_rgba8_downsample_2x2_fast(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    src_pitch: u32,
+    mut dst: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_rgba8_downsample_2x2(
+        src,
+        src_w,
+        src_h,
+        src_pitch,
+        mut dst,
+        dst_pitch,
+    )
+}
+
+@export("blood_rsx_tiled_fast_kernel_addr")
+pub fn blood_rsx_tiled_fast_kernel_addr(slot: u32) -> u64 needs { RsxTiledHrtfFastKernels } {
+    match slot {
+        0u32 => RsxTiledHrtfFastKernels.hiz_minmax_downsample_2x2_fast().raw(),
+        1u32 => RsxTiledHrtfFastKernels.tile_depth_bounds_16x16_fast().raw(),
+        2u32 => RsxTiledHrtfFastKernels.tile_cull_point_lights_fast().raw(),
+        3u32 => RsxTiledHrtfFastKernels.audio_calc_3d_itd_ild_fast().raw(),
+        4u32 => RsxTiledHrtfFastKernels.audio_doppler_pitch_ratio_fast().raw(),
+        5u32 => RsxTiledHrtfFastKernels.audio_frac_delay_read_batch_fast().raw(),
+        6u32 => RsxTiledHrtfFastKernels.audio_distance_atten_batch_fast().raw(),
+        7u32 => RsxTiledHrtfFastKernels.unpack_z24s8_be_to_f32_u8_fast().raw(),
+        8u32 => RsxTiledHrtfFastKernels.unpack_d16_be_to_f32_fast().raw(),
+        9u32 => RsxTiledHrtfFastKernels.clear_rect_u32_simd_fast().raw(),
+        10u32 => RsxTiledHrtfFastKernels.yuv420_to_rgba8_fast().raw(),
+        11u32 => RsxTiledHrtfFastKernels.rgba8_downsample_2x2_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_rsx_tiled_fast_kernel_count")
+pub fn blood_rsx_tiled_fast_kernel_count() -> u32 {
+    12u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "rsx_tiled_hrtf_bridge kernel count and addr table" {
+    assert blood_rsx_tiled_fast_kernel_count() == 12u32
+    provide { RsxTiledHrtfFastKernels } {
+        for s in 0u32..12u32 {
+            assert blood_rsx_tiled_fast_kernel_addr(s) != 0u64
+        }
+        assert blood_rsx_tiled_fast_kernel_addr(12u32) == 0u64
+        assert blood_rsx_tiled_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "rsx_tiled_hrtf_bridge smoke itd_ild and hiz downsample" {
+    let params: [f32; 5] = [0.0f32; 5]
+    assert blood_rsx5_audio_calc_3d_itd_ild_fast(
+        0.0f32,
+        0.0f32,
+        -1.0f32,
+        48000.0f32,
+        0.09f32,
+        mut params,
+    ) == 1i32
+    assert params[0] == 0.0f32
+    assert params[1] == 0.0f32
+    assert params[2] == params[3]
+    assert params[4] == 1.0f32
+
+    let src_min: [f32; 4] = [0.2f32, 0.4f32, 0.6f32, 0.8f32]
+    let src_max: [f32; 4] = [0.3f32, 0.5f32, 0.7f32, 0.9f32]
+    let dst_min: [f32; 1] = [0.0f32; 1]
+    let dst_max: [f32; 1] = [0.0f32; 1]
+    assert blood_rsx5_hiz_minmax_downsample_2x2_fast(
+        src_min,
+        src_max,
+        2u32,
+        2u32,
+        mut dst_min,
+        mut dst_max,
+    ) == 1i32
+    assert dst_min[0] == 0.2f32
+    assert dst_max[0] == 0.9f32
+}

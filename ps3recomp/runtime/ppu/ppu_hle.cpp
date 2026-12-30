@@ -91,6 +91,19 @@ static long long                 s_trace_tid      = -1;
 static time_t                    s_trace_t0       = 0;
 static long                      s_ha             = 0;
 static int                       s_hangdump_on    = 0;
+static const char*               s_force_hle_env  = nullptr;  /* YDKJ_FORCE_HLE (NULL/empty = off) */
+static uint32_t                  s_cri_evflag_ea = 0x006B4600u;
+static int                       s_reentry_iso    = 1;         /* YDKJ_NO_REENTRY_ISO=1 disables */
+static int                       s_spurs_trace    = 0;         /* SPURS_TRACE != NULL */
+static int                       s_forceattr      = 0;         /* YDKJ_FORCEATTR */
+static int                       s_guestinit      = 0;         /* YDKJ_GUESTINIT */
+static int                       s_guestinit_cri  = 0;         /* YDKJ_GUESTINIT_CRI */
+static int                       s_evflag_dir     = 0;         /* YDKJ_EVFLAG_DIR: 0 off, else 1 or 3 */
+static int                       s_evflag_init    = 0;         /* YDKJ_EVFLAG_INIT */
+static int                       s_cri_create_ok  = 0;         /* YDKJ_CRI_CREATE_OK */
+static int                       s_flow_spurskernel = 0;       /* FLOW_SPURSKERNEL */
+static int                       s_savedata       = 0;         /* YDKJ_SAVEDATA */
+static int                       s_netoffline     = 0;         /* YDKJ_NETOFFLINE */
 
 extern "C" void ps3_hle_register(uint32_t nid, const char* name, void* handler)
 {
@@ -272,6 +285,7 @@ extern "C" uint32_t prx_resolve_export(uint32_t nid);
 extern "C" uint32_t prx_export_registry_count(void);
 extern "C" void     ps3_indirect_call(ppu_context* ctx);
 extern "C" uint32_t vm_read32(uint64_t a);
+extern "C" uint64_t vm_read64(uint64_t a);
 extern "C" void     vm_write32(uint64_t a, uint32_t v);
 extern "C" uint64_t ppu_guest_call(uint32_t opd,
                                     uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
@@ -295,8 +309,8 @@ static inline void hle_gcm_pump_if_pending(void)
     if (__builtin_expect(__atomic_load_n(&g_gcm_user_pending, __ATOMIC_RELAXED) != 0, 0))
         ppu_gcm_pump();
 #else
-    if (ppu_gcm_pump && &g_gcm_user_pending &&
-        __builtin_expect(__atomic_load_n(&g_gcm_user_pending, __ATOMIC_RELAXED) != 0, 0))
+    if (__builtin_expect(!ppu_gcm_pump || !&g_gcm_user_pending, 0)) return;
+    if (__builtin_expect(__atomic_load_n(&g_gcm_user_pending, __ATOMIC_RELAXED) != 0, 0))
         ppu_gcm_pump();
 #endif
 }
@@ -509,6 +523,19 @@ HLE_NOINLINE static void hle_cfg_init(void)
         e = getenv("PS3_HLE_TRACE_TID");    s_trace_tid    = e ? atoll(e) : -1;
         if (s_trace > 0) s_trace_t0 = time(NULL);
         e = getenv("PS3_HLE_ARGS");         s_ha           = e ? (long)strtoul(e, 0, 16) : 0;
+        e = getenv("YDKJ_FORCE_HLE");       s_force_hle_env = (e && *e) ? e : nullptr;
+        e = getenv("YDKJ_CRI_EVFLAG");      s_cri_evflag_ea = e ? (uint32_t)strtoul(e, 0, 16) : 0x006B4600u;
+        e = getenv("YDKJ_NO_REENTRY_ISO");  s_reentry_iso   = (e && e[0] == '1') ? 0 : 1;
+        e = getenv("SPURS_TRACE");          s_spurs_trace   = e ? 1 : 0;
+        e = getenv("YDKJ_FORCEATTR");       s_forceattr     = e ? 1 : 0;
+        e = getenv("YDKJ_GUESTINIT");       s_guestinit     = e ? 1 : 0;
+        e = getenv("YDKJ_GUESTINIT_CRI");   s_guestinit_cri = e ? 1 : 0;
+        e = getenv("YDKJ_EVFLAG_DIR");      s_evflag_dir    = e ? (e[0] == '1' ? 1 : 3) : 0;
+        e = getenv("YDKJ_EVFLAG_INIT");     s_evflag_init   = e ? 1 : 0;
+        e = getenv("YDKJ_CRI_CREATE_OK");   s_cri_create_ok = e ? 1 : 0;
+        e = getenv("FLOW_SPURSKERNEL");     s_flow_spurskernel = e ? 1 : 0;
+        e = getenv("YDKJ_SAVEDATA");        s_savedata      = e ? 1 : 0;
+        e = getenv("YDKJ_NETOFFLINE");      s_netoffline    = e ? 1 : 0;
         s_hle_diag_any = (s_bt_every > 0 || s_trace > 0 || s_ha != 0) ? 1 : 0;
         s_hle_has_prx  = (prx_export_registry_count() != 0);
         if (s_cache_verify || !s_cache_on) {
@@ -541,19 +568,19 @@ static uint32_t hle_resolve_host_cached(void* ra)
     const uint32_t k = (uint32_t)(uintptr_t)ra;
     const uint32_t h = (k * 2654435761u) >> HLE_RA_CACHE_SHIFT;
     const uint64_t e = __atomic_load_n(&s_hle_ra_cache[h], __ATOMIC_RELAXED);
-    if (e && (uint32_t)e == k) return (uint32_t)(e >> 32);
+    if (__builtin_expect(e && (uint32_t)e == k, 1)) return (uint32_t)(e >> 32);
     const uint32_t g = ppu_prof_resolve_host(ra);
     __atomic_store_n(&s_hle_ra_cache[h], ((uint64_t)g << 32) | k, __ATOMIC_RELAXED);
     return g;
 }
 static uint32_t hle_ctx_first(uint32_t nid)   /* start index for the g_ctx scan */
 {
-    static uint64_t c[1024];   /* nid:32 | count_at_miss:16 | index+1:16 */
+    alignas(64) static uint64_t c[1024];   /* nid:32 | count_at_miss:16 | index+1:16 */
     const uint32_t n = g_ctx_count;
-    if (!hle_cache_on()) return 0;
+    if (__builtin_expect(!hle_cache_on(), 0)) return 0;
     const uint32_t h = (nid * 2654435761u) >> 22;
     const uint64_t e = __atomic_load_n(&c[h], __ATOMIC_RELAXED);
-    if (e && (uint32_t)(e >> 32) == nid) {
+    if (__builtin_expect(e && (uint32_t)(e >> 32) == nid, 1)) {
         const uint32_t i1 = (uint32_t)e & 0xFFFFu;
         if (i1) return i1 - 1;
         if (((uint32_t)e >> 16) == n) return n;            /* known miss at this count */
@@ -568,12 +595,13 @@ static inline int hle_nid_verify(void) { return s_cache_verify; }
 static ps3_nid_entry* hle_nid_cached(uint32_t nid)
 {
     if (!g_hle_inited) return nullptr;
-    if ((g_abx & 0x100) || !hle_cache_on()) return ps3_nid_table_find(&g_hle_nids, nid);
-    static uint64_t c[2048];
+    if (__builtin_expect((s_ab_active && (g_abx & 0x100)) || !hle_cache_on(), 0))
+        return ps3_nid_table_find(&g_hle_nids, nid);
+    alignas(64) static uint64_t c[2048];
     const uint32_t n = g_hle_nids.count;
     const uint32_t h = (nid * 2654435761u) >> 21;
     const uint64_t e = __atomic_load_n(&c[h], __ATOMIC_RELAXED);
-    if (e && (uint32_t)(e >> 32) == nid) {
+    if (__builtin_expect(e && (uint32_t)(e >> 32) == nid, 1)) {
         const uint32_t i1 = (uint32_t)e & 0xFFFFu;
         ps3_nid_entry* const hit = i1 && i1 <= n ? &g_hle_nids.entries[i1 - 1]
                                  : (!i1 && (((uint32_t)e >> 16) & 0xFFFFu) == (n & 0xFFFFu)) ? nullptr   /* known miss at this count */
@@ -595,8 +623,8 @@ static ps3_nid_entry* hle_nid_cached(uint32_t nid)
 }
 /* v221B HLE_TRIM: skip ps3_fz_enter/exit when FREEZE_DUMP=0 and ps3_msf when PS3_MILESTONE_OUT is unset/empty.
  * Exact. ABX 0x100 = old (call them anyway). */
-static inline int hle_fz_needed(void)  { return !s_fz_off  || (g_abx & 0x100); }
-static inline int hle_msf_needed(void) { return !s_msf_off || (g_abx & 0x100); }
+static inline int hle_fz_needed(void)  { return !s_fz_off  || (s_ab_active && (g_abx & 0x100)); }
+static inline int hle_msf_needed(void) { return !s_msf_off || (s_ab_active && (g_abx & 0x100)); }
 #define HLE_MSF(...) do { if (hle_msf_needed()) ps3_msf(__VA_ARGS__); } while (0)
 
 HLE_NOINLINE static void hle_dump_exit_chain(ppu_context* ctx)
@@ -625,6 +653,308 @@ extern "C" {
     void ppu_guest_callstack(const char*);
     extern uint32_t g_ydkj_real_spurs_ea;
     extern uint32_t g_ydkj_real_taskset_ea;
+}
+
+/* Cold PRX diagnostics / YDKJ experiment hooks, outlined so the per-call HLE
+ * dispatch in ps3_hle_call_impl_ra stays compact in I-cache. All switches were
+ * cached once in hle_cfg_init (no getenv on the dispatch path). */
+HLE_NOINLINE static void hle_prx_pre_call_diag(uint32_t nid, ppu_context* ctx, uint32_t code)
+{
+    if (__builtin_expect(s_spurs_trace, 0)) {
+        fprintf(stderr, "[SPURSTRACE] nid=0x%08X -> libsre code=0x%08X  r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X lr=0x%08X\n",
+            nid, code, (uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6],(uint32_t)ctx->lr);
+        /* CRI task-arg trace: _cellSpursTaskAttributeInitialize (0xB8474EFF) carries the
+         * CellSpursTaskArgument (16B). Dump all 8 arg regs + the r9/r10 targets so we can
+         * find which game value becomes the task's r3 (wrong vs the RPCS3 dump). */
+        if (nid==0xB8474EFFu) {
+            fprintf(stderr,"[TASKARG] 0xB8474EFF r3..r10= %08X %08X %08X %08X %08X %08X %08X %08X (lr=0x%08X)\n",
+                (uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6],
+                (uint32_t)ctx->gpr[7],(uint32_t)ctx->gpr[8],(uint32_t)ctx->gpr[9],(uint32_t)ctx->gpr[10],(uint32_t)ctx->lr);
+            for (int rr=9; rr<=10; rr++){ uint32_t p=(uint32_t)ctx->gpr[rr];
+                if (p>=0x10000 && p<0x0F000000u){ fprintf(stderr,"[TASKARG]   r%d@0x%08X:",rr,p);
+                    for(int k=0;k<0x20;k+=4) fprintf(stderr," %08X",
+                        (vm_base[p+k]<<24)|(vm_base[p+k+1]<<16)|(vm_base[p+k+2]<<8)|vm_base[p+k+3]);
+                    fprintf(stderr,"\n"); } } }
+        /* Dump the struct state at the failing task-attach calls: libsre 0x300158C4
+         * (nid 0x87630976) STATs unless struct+0xC==0xFF & +0xE in{1,3}; 0x30015AA4
+         * (0x22AAB31D) validates the same struct. Show what our recomp left there. */
+        if (nid==0x87630976u || nid==0x22AAB31Du) {
+            ppu_guest_callstack(nid==0x87630976u?"CREATE-nid":"INIT-nid");
+            uint32_t s3=(uint32_t)ctx->gpr[3];
+            #define _RW(o) ((vm_base[s3+(o)]<<24)|(vm_base[s3+(o)+1]<<16)|(vm_base[s3+(o)+2]<<8)|vm_base[s3+(o)+3])
+            /* Full task-descriptor dump: +0xC state(need FF), +0xE type, +0x74/+0x7C
+             * handles (the helper 0x3000b140 does an atomic on *(+0x74)+0xda8 -> if 0,
+             * garbage), +0x4/+0x7 stamp preconds. */
+            fprintf(stderr, "  [state] struct@0x%08X:", s3);
+            for (uint32_t o=0; o<0x80; o+=16) {
+                fprintf(stderr, " |+%02X:", o);
+                for (uint32_t k=0;k<16;k+=4) fprintf(stderr, "%08X ", _RW(o+k));
+            }
+            fprintf(stderr, "\n    +0C=%02X(need FF) +0E=%02X +74=%08X +7C=%08X\n",
+                vm_base[s3+0xC], vm_base[s3+0xE], _RW(0x74), _RW(0x7C));
+            /* The helper 0x3000b140 does a bitmap atomic on taskset(+0x74)+0xda8 --
+             * the task-slot free bitmap CreateTaskset should have initialized. Dump it. */
+            uint32_t ts = _RW(0x74);
+            if (ts >= 0x40000000u && ts < 0x50000000u) {
+                #define _RT(o) ((vm_base[ts+(o)]<<24)|(vm_base[ts+(o)+1]<<16)|(vm_base[ts+(o)+2]<<8)|vm_base[ts+(o)+3])
+                fprintf(stderr, "    taskset@0x%08X +0xda8 slot-bitmap: %08X %08X %08X %08X | +0x00:%08X +0x08:%08X\n",
+                    ts, _RT(0xda8), _RT(0xdac), _RT(0xdb0), _RT(0xdb4), _RT(0x00), _RT(0x08));
+                #undef _RT
+            }
+            #undef _RW
+        }
+    }
+    /* YDKJ_FORCEATTR (test): the create-task nid 0x87630976 (libsre 0x300158C4)
+     * STATs because the task-attr struct(r3)+0xC != 0xFF -- the game runs create
+     * before the attr-init (0x22AAB31D) that stamps it (a game-side vtable ordering
+     * mis-lift). Force +0xC=0xFF here to test whether the task then creates + the
+     * workload attaches + the cri decode runs (papering the ordering to probe the
+     * NEXT gate). */
+    if (nid==0x87630976u && s_forceattr) {
+        uint32_t s3=(uint32_t)ctx->gpr[3];
+        if (vm_base[s3+0xC]!=0xFF) { vm_base[s3+0xC]=0xFF;
+            static int _f=0; if((_f < 4 && _f++ < 4)) fprintf(stderr,"[FORCEATTR] forced struct 0x%08X +0xC=0xFF before create-task\n",s3); }
+    }
+    /* YDKJ_GUESTINIT: the create-task (0x87630976) runs BEFORE the game's own
+     * init of its task descriptor (r3), so descriptor+0xC != 0xFF -> STAT. Eagerly
+     * invoke the REAL init (0x22AAB31D) on the descriptor first via the guest-caller
+     * (ppu_guest_call runs it in a scratch ctx, so the create's args survive). This
+     * does the FULL init incl. the task-slot alloc syscall -- unlike the raw +0xC
+     * force (FORCEATTR) that hung -- then create proceeds against a valid descriptor. */
+    if (nid==0x87630976u && s_guestinit) {
+        uint32_t desc=(uint32_t)ctx->gpr[3];
+        /* YDKJ_GUESTINIT_CRI: scope the eager-init to the CRI/movie create only
+         * (taskset r4=0x40131000); leave the audio create (r4=0x4000C900) to its
+         * tolerated STAT so the legal screen still renders while we test the movie. */
+        uint32_t _ts=(uint32_t)ctx->gpr[4];
+        if (s_guestinit_cri && _ts!=0x40131000u) { /* skip audio */ }
+        else if (vm_base[desc+0xC]!=0xFF) {
+            uint32_t iopd = prx_resolve_export(0x22AAB31Du);
+            static int _g=0; if((_g < 6 && _g++ < 6)) fprintf(stderr,"[GUESTINIT] pre-init descriptor 0x%08X via 0x22AAB31D (opd=0x%08X) before create-task\n", desc, iopd);
+            if (iopd) { ppu_guest_call(iopd, desc, 1, 8, 0x398, 0, 0, 0, 0);
+                if(_g<=6) fprintf(stderr,"[GUESTINIT] after pre-init: descriptor 0x%08X +0xC=0x%02X\n", desc, vm_base[desc+0xC]); }
+        }
+    }
+    /* CRI_ATTR: the real task-add libsre_func_30012310 (nid 0x1D46FEDF) STATs
+     * 0x80410902 unless *(u32*)(r5+0)==1 -- r5 is the task-attribute struct the
+     * game builds on the stack. Dump it to see how the game left it. */
+    if (nid==0x1D46FEDFu && s_spurs_trace) {
+        uint32_t a5=(uint32_t)ctx->gpr[5], a4=(uint32_t)ctx->gpr[4];
+        #define _RD(b,o) ((vm_base[(b)+(o)]<<24)|(vm_base[(b)+(o)+1]<<16)|(vm_base[(b)+(o)+2]<<8)|vm_base[(b)+(o)+3])
+        static int _a=0; if((_a < 2 && _a++ < 2)) fprintf(stderr,
+            "[CRI_ATTR] task-add r3(taskset)=0x%08X r4=0x%08X r5(attr)=0x%08X r6(elf)=0x%08X\n"
+            "           attr[0..0x1C]= %08X %08X %08X %08X %08X %08X %08X %08X  (attr[0] must be 1)\n",
+            (uint32_t)ctx->gpr[3],a4,a5,(uint32_t)ctx->gpr[6],
+            _RD(a5,0),_RD(a5,4),_RD(a5,8),_RD(a5,0xC),_RD(a5,0x10),_RD(a5,0x14),_RD(a5,0x18),_RD(a5,0x1C));
+        #undef _RD
+    }
+    /* cellSpursEventFlagAttachLv2EventQueue (0x22AAB31D) validates the
+     * event flag at r3 and returns CELL_SPURS_CORE_ERROR_PERM (0x80410909)
+     * unless the direction byte at +0xE is 1 (SPU2PPU) or 3 (ANY2ANY) --
+     * the check is plainly visible in lifted libsre at 0x30015AB4.
+     *
+     * YDKJ attaches a flag that _cellSpursEventFlagInitialize (0x5EF96465)
+     * never ran on: the title imports that NID but never calls it, so +0xE
+     * holds whatever the allocation left. Those four PERMs are why the
+     * title shuts the taskset down without ever creating a task, which is
+     * why no workload is ever READY and the SPU kernel has nothing to run.
+     *
+     * Logged whenever SPURS_TRACE is on. YDKJ_EVFLAG_DIR=<1|3> stamps a
+     * valid direction to find the NEXT gate -- a probe, not a fix: the real
+     * answer is to make the title's own event-flag init run. */
+    if (nid == 0x22AAB31Du) {
+        uint32_t ef = (uint32_t)ctx->gpr[3];
+        if (vm_base && ef) {
+            uint8_t dir = vm_base[ef + 0xE];
+            static int _el = 0;
+            if (s_spurs_trace && _el < 8) { _el++;
+                fprintf(stderr, "[EVFLAG] attach flag=0x%08X +0C=%02X +0D=%02X "
+                                "+0E=%02X (needs 1 or 3)\n",
+                        ef, vm_base[ef+0xC], vm_base[ef+0xD], dir);
+                fflush(stderr); }
+            const int ed = s_evflag_dir;
+            /* YDKJ_EVFLAG_INIT=1: run Sony's OWN initializer on the flag
+             * rather than stamping bytes. Stamping +0xE only walks to the
+             * next zero field -- it turned PERM (0x80410909) into
+             * NULL_POINTER (0x80410911) -- because these flags are wholly
+             * uninitialised, not one byte short.
+             *
+             * _cellSpursEventFlagInitialize (0x5EF96465, libsre 0x30015758)
+             * is imported by the title and exported by libsre, but never
+             * called: r3=spurs, r4=taskset, r5=eventFlag, r6=clearMode,
+             * r7=direction (five args: r3..r7, confirmed from libsre 0x30015760). Same eager-init trick as
+             * YDKJ_GUESTINIT above. Direction from YDKJ_EVFLAG_DIR (3 =
+             * ANY2ANY by default; 1 = SPU2PPU).
+             *
+             * MEASURED: this does write the struct (+0C=FF +0D=00 +0E=03),
+             * but it makes things WORSE, and the reason is informative.
+             * 0x22AAB31D is itself the claim step: it lwarx's the byte at
+             * +0xC, returns STAT if it is already 0xFF, and otherwise
+             * stamps 0xFF to claim the flag. Pre-running 0x5EF96465 sets
+             * +0xC=0xFF first, so the claim then sees its own stamp.
+             *
+             * Error walk, direction-stamp only vs eager-init:
+             *   nothing      -> 0x80410909 PERM          (+0xE == 0)
+             *   DIR only     -> 0x80410911 NULL_POINTER  (a later field is 0)
+             *   eager init   -> 0x8041090F STAT          (self-inflicted)
+             * So DIR-only is the furthest, and the real gap is that the
+             * title never fills +0xD/+0xE and the pointer field the claim
+             * dereferences. That code is title-side, not libsre. */
+            if (s_evflag_init && dir != 1 && dir != 3) {
+                uint32_t iopd = prx_resolve_export(0x5EF96465u);
+                uint32_t want = (ed == 1) ? 1u : 3u;
+                static int _ei = 0;
+                if (iopd) {
+                    if ((_ei < 6 && _ei++ < 6)) {
+                        fprintf(stderr, "[EVFLAG] eager _cellSpursEventFlagInitialize"
+                                        " flag=0x%08X spurs=0x%08X taskset=0x%08X dir=%u\n",
+                                ef, g_ydkj_real_spurs_ea, g_ydkj_real_taskset_ea, want);
+                        fflush(stderr); }
+                    ppu_guest_call(iopd, g_ydkj_real_spurs_ea, g_ydkj_real_taskset_ea,
+                                   ef, 0, want, 0, 0, 0);
+                    if (_ei <= 6) {
+                        fprintf(stderr, "[EVFLAG] after init: +0C=%02X +0D=%02X +0E=%02X\n",
+                                vm_base[ef+0xC], vm_base[ef+0xD], vm_base[ef+0xE]);
+                        fflush(stderr); }
+                } else if ((_ei < 2 && _ei++ < 2)) {
+                    fprintf(stderr, "[EVFLAG] 0x5EF96465 not resolvable via the PRX registry\n");
+                }
+            }
+            if (ed && dir != 1 && dir != 3) {
+                vm_base[ef + 0xE] = (uint8_t)(ed == 1 ? 1 : 3);
+                static int _es = 0;
+                if ((_es < 4 && _es++ < 4)) {
+                    fprintf(stderr, "[EVFLAG] stamped +0E=%u on 0x%08X\n",
+                            vm_base[ef+0xE], ef);
+                    fflush(stderr); }
+            }
+        }
+    }
+}
+
+HLE_NOINLINE static void hle_prx_post_call_diag(uint32_t nid, ppu_context* ctx, uint32_t cap_ts)
+{
+    fprintf(stderr, "[SPURSTRACE] nid=0x%08X RETURNED r3=0x%08X\n",
+        nid, (uint32_t)ctx->gpr[3]);
+    /* After a create-task (0x87630976), scan the taskset TaskInfo array to see
+     * WHICH taskId the real libsre create actually populated (elf!=0). Our
+     * CRI_INTERP dispatch hardcodes task 0; if create used a different slot we'd
+     * read task 0's empty elf=0. cap_ts was the r4 taskset before the call. */
+    /* YDKJ_CRI_CREATE_OK: the cri caller func_00331DA4 checks create's return
+     * and BAILS on the STAT (0x8041090F) -> it never calls the ELF-carrying init
+     * (0x22AAB31D, r6=0x004F5F80 = movie image 22) that actually sets up the task.
+     * Force ONLY create's return value to success -- leave the descriptor pristine
+     * (unlike FORCEATTR/GUESTINIT, which mutate +0xC and make the real ELF-init
+     * STAT as already-init) -- so the game proceeds to the ELF-init on a clean
+     * descriptor. Scoped to the cri taskset (0x40131000). */
+    if (nid==0x87630976u && cap_ts==0x40131000u && (uint32_t)ctx->gpr[3]==0x8041090Fu
+        && s_cri_create_ok) {
+        ctx->gpr[3]=0; static int _co=0;
+        if((_co < 2 && _co++ < 2)) fprintf(stderr,"[CRI_CREATE_OK] forced cri create return 0 (descriptor pristine) so ELF-init can run\n");
+    }
+    if (nid==0x87630976u && cap_ts) {
+        fprintf(stderr,"[TSDUMP] taskset 0x%08X after create (r3=0x%08X): ready=%08X.%08X run=%08X.%08X\n",
+            cap_ts,(uint32_t)ctx->gpr[3],
+            vm_read32(cap_ts+0x10),vm_read32(cap_ts+0x14),
+            vm_read32(cap_ts+0x00),vm_read32(cap_ts+0x04));
+        for (uint32_t t=0;t<16;t++){ uint32_t ti=cap_ts+0x80+t*48;
+            uint64_t elf=vm_read64(ti+0x10);
+            if (elf) fprintf(stderr,"[TSDUMP]   task %u: elf=0x%llX args=%08X %08X %08X %08X ctx=0x%llX\n",
+                t,(unsigned long long)elf,vm_read32(ti+0),vm_read32(ti+4),vm_read32(ti+8),vm_read32(ti+12),
+                (unsigned long long)vm_read64(ti+0x18)); }
+    }
+}
+
+HLE_NOINLINE static int hle_force_hle_bypass(uint32_t nid, ppu_context* ctx)
+{
+    char want[16]; snprintf(want, sizeof want, "%08X", nid);
+    /* case-insensitive substring match on the 8-hex-digit NID */
+    for (const char* p2 = s_force_hle_env; *p2; p2++) {
+        int k = 0;
+        while (k < 8 && p2[k] &&
+               (p2[k] == want[k] ||
+                (p2[k] >= 'a' && p2[k] - 32 == want[k]))) k++;
+        if (k == 8) {
+            /* CRI exception: cellSpursEventFlagInitialize (0x5EF96465) is
+             * force-HLE'd because libsre's version STAT'd and tripped CRI's
+             * CellSpursTaskset.cc:423 assertion -- but that was before the
+             * taskset/attr fixes. The HLE stub does NOT stamp the eventFlag's
+             * +0xC=0xFF magic that the create-task pre-check (0x300158C4) then
+             * requires, so the CRI create STATs. Route ONLY the cri event flag
+             * (r4 == YDKJ_CRI_EVFLAG, default 0x006B4600) to real libsre so it
+             * stamps +0xC=0xFF and the create passes; keep the audio flags on
+             * the HLE stub (their create STAT is tolerated -- routing them makes
+             * the game wait for the audio SPU task we don't dispatch -> hang). */
+            if (nid == 0x5EF96465u) {
+                const uint32_t crif = s_cri_evflag_ea;
+                static int _cd=0; if(s_spurs_trace && (_cd < 4 && _cd++ < 4)) fprintf(stderr,
+                    "[EVFLAG] 0x5EF96465 r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X\n",
+                    (uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6]);
+                /* the eventFlag EA can be r3/r4/r5 depending on the (public vs _internal)
+                 * variant behind this NID; the cri flag is a unique address so match any. */
+                if ((uint32_t)ctx->gpr[3] == crif || (uint32_t)ctx->gpr[4] == crif ||
+                    (uint32_t)ctx->gpr[5] == crif) {
+                    static int _c=0; if((_c < 2 && _c++ < 2)) fprintf(stderr,
+                        "[FORCE-HLE] cri eventflag 0x%08X -> REAL libsre (stamps +0xC=0xFF)\n", crif);
+                    return 0;   /* keep opd (libsre); do NOT force HLE */
+                }
+            }
+            static int _n = 0;
+            if ((_n < 8 && _n++ < 8))
+                fprintf(stderr, "[FORCE-HLE] nid=0x%08X: bypassing libsre, using HLE\n", nid);
+            return 1;   /* fall through to the HLE handler */
+        }
+    }
+    return 0;
+}
+
+HLE_NOINLINE static int hle_savedata_autoload_once(ppu_context* ctx)
+{
+    if (!s_savedata) return 0;
+    static int _once=0;
+    if (!(_once < 2 && _once++ < 2)) return 0;
+    uint32_t statCb=(uint32_t)ctx->gpr[8];               /* statCallback OPD */
+    uint32_t SC=0x02000000u, SG=0x02000100u, SS=0x02000900u; /* scratch structs */
+    for(uint32_t a=0x02000000u;a<0x02001000u;a+=4) vm_write32(a,0);
+    /* CellSaveDataStatGet: hddFreeSizeKB@0, isNewData@4, dir@8(dirStat), getParam@0x40 */
+    vm_write32(SG+0x00, 0x100000);   /* hddFreeSizeKB */
+    vm_write32(SG+0x04, 1);          /* isNewData = 1 (no existing save) */
+    /* copy dirName ("BLUS30569-AUTO-") into dir.dirName @ 0x08+0x18=0x20 */
+    { uint32_t src=(uint32_t)ctx->gpr[5]; for(int i=0;i<31;i++){ uint32_t w=vm_read32((src+i)&~3u); uint8_t b=(w>>((3-((src+i)&3))*8))&0xFF; vm_write32((SG+0x20+i)&~3u, (vm_read32((SG+0x20+i)&~3u) & ~(0xFFu<<((3-((SG+0x20+i)&3))*8))) | ((uint32_t)b<<((3-((SG+0x20+i)&3))*8))); if(!b)break; } }
+    fprintf(stderr,"[SAVEDATA-HLE] cellSaveDataAutoLoad2: calling game statCallback OPD=0x%08X (isNewData=1)\n",statCb);
+    uint64_t r=ppu_guest_call(statCb, SC, SG, SS, 0, 0, 0, 0, 0);
+    int32_t cbres=(int32_t)vm_read32(SC+0x00);
+    fprintf(stderr,"[SAVEDATA-HLE] statCallback returned r3=0x%llX cbResult->result=%d -> returning OK\n",(unsigned long long)r,cbres);
+    ctx->gpr[3]=0; /* CELL_SAVEDATA_RET_OK */
+    return 1;
+}
+
+HLE_NOINLINE static void hle_savedata_dump(ppu_context* ctx, uint32_t nid)
+{
+    static int _sd=0; if((_sd < 3 && _sd++ < 3)){
+        uint32_t r7=(uint32_t)ctx->gpr[7], r8=(uint32_t)ctx->gpr[8];
+        uint32_t r7c=r7?vm_read32(r7):0, r8c=r8?vm_read32(r8):0;
+        fprintf(stderr,"[SAVEDATA] nid=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7(statCb OPD)=0x%08X->code=func_%08X r8(fileCb OPD)=0x%08X->code=func_%08X r9=0x%08X r10=0x%08X\n",
+            nid,(uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6],r7,r7c,r8,r8c,(uint32_t)ctx->gpr[9],(uint32_t)ctx->gpr[10]);
+        /* if r4 is a dirName string, dump it */
+        uint32_t r4=(uint32_t)ctx->gpr[4]; if(r4>0x10000&&r4<0x10000000){ char nm[32]; for(int i=0;i<31;i++){uint32_t b=vm_read32((r4+i)&~3u); nm[i]=(char)((b>>((3-((r4+i)&3))*8))&0xFF); if(!nm[i])break;} nm[31]=0; fprintf(stderr,"[SAVEDATA]   r4 dirName='%s'\n",nm); } }
+}
+
+HLE_NOINLINE static int hle_netoffline_fail(uint32_t nid)
+{
+    if (!s_netoffline) return 0;
+    switch(nid){
+    case 0x139A9E9Bu: case 0x9FB6228Eu: case 0x05893E7Cu:
+    case 0x52AAC4FAu: case 0x9638F766u: case 0x522180BCu:
+        return 1;
+    }
+    return 0;
+}
+
+HLE_NOINLINE static void hle_log_unresolved_once(uint32_t nid)
+{
+    static int logged = 0;
+    if (logged < 40) { fprintf(stderr, "[hle] unresolved NID 0x%08X\n", nid); logged++; }
 }
 
 HLE_NOINLINE static void ps3_hle_call_impl_ra(uint32_t nid, ppu_context* ctx, void* caller_ra)
@@ -709,226 +1039,17 @@ HLE_NOINLINE static void ps3_hle_call_impl_ra(uint32_t nid, ppu_context* ctx, vo
     {
         uint32_t opd = prx_resolve_export(nid);
         if (opd) {
-            static const char* s_force = (const char*)1;
-            if (s_force == (const char*)1) s_force = getenv("YDKJ_FORCE_HLE");
-            if (s_force && *s_force) {
-                char want[16]; snprintf(want, sizeof want, "%08X", nid);
-                /* case-insensitive substring match on the 8-hex-digit NID */
-                for (const char* p2 = s_force; *p2; p2++) {
-                    int k = 0;
-                    while (k < 8 && p2[k] &&
-                           (p2[k] == want[k] ||
-                            (p2[k] >= 'a' && p2[k] - 32 == want[k]))) k++;
-                    if (k == 8) {
-                        /* CRI exception: cellSpursEventFlagInitialize (0x5EF96465) is
-                         * force-HLE'd because libsre's version STAT'd and tripped CRI's
-                         * CellSpursTaskset.cc:423 assertion -- but that was before the
-                         * taskset/attr fixes. The HLE stub does NOT stamp the eventFlag's
-                         * +0xC=0xFF magic that the create-task pre-check (0x300158C4) then
-                         * requires, so the CRI create STATs. Route ONLY the cri event flag
-                         * (r4 == YDKJ_CRI_EVFLAG, default 0x006B4600) to real libsre so it
-                         * stamps +0xC=0xFF and the create passes; keep the audio flags on
-                         * the HLE stub (their create STAT is tolerated -- routing them makes
-                         * the game wait for the audio SPU task we don't dispatch -> hang). */
-                        if (nid == 0x5EF96465u) {
-                            const char* ce = getenv("YDKJ_CRI_EVFLAG");
-                            uint32_t crif = ce ? (uint32_t)strtoul(ce, 0, 16) : 0x006B4600u;
-                            static int _cd=0; if(getenv("SPURS_TRACE") && (_cd < 4 && _cd++ < 4)) fprintf(stderr,
-                                "[EVFLAG] 0x5EF96465 r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X\n",
-                                (uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6]);
-                            /* the eventFlag EA can be r3/r4/r5 depending on the (public vs _internal)
-                             * variant behind this NID; the cri flag is a unique address so match any. */
-                            if ((uint32_t)ctx->gpr[3] == crif || (uint32_t)ctx->gpr[4] == crif ||
-                                (uint32_t)ctx->gpr[5] == crif) {
-                                static int _c=0; if((_c < 2 && _c++ < 2)) fprintf(stderr,
-                                    "[FORCE-HLE] cri eventflag 0x%08X -> REAL libsre (stamps +0xC=0xFF)\n", crif);
-                                break;   /* keep opd (libsre); do NOT force HLE */
-                            }
-                        }
-                        static int _n = 0;
-                        if ((_n < 8 && _n++ < 8))
-                            fprintf(stderr, "[FORCE-HLE] nid=0x%08X: bypassing libsre, using HLE\n", nid);
-                        opd = 0;   /* fall through to the HLE handler below */
-                        break;
-                    }
-                }
-            }
+            if (__builtin_expect(s_force_hle_env != nullptr, 0) &&
+                hle_force_hle_bypass(nid, ctx))
+                opd = 0;   /* fall through to the HLE handler below */
         }
         if (opd) {
             uint32_t code = vm_read32(opd);
             uint32_t toc  = vm_read32(opd + 4);
-            { static int64_t st=-2; if(st==-2){const char*e=getenv("SPURS_TRACE"); st=e?1:0;}
-              if (st) fprintf(stderr, "[SPURSTRACE] nid=0x%08X -> libsre code=0x%08X  r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X lr=0x%08X\n",
-                  nid, code, (uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6],(uint32_t)ctx->lr);
-              /* CRI task-arg trace: _cellSpursTaskAttributeInitialize (0xB8474EFF) carries the
-               * CellSpursTaskArgument (16B). Dump all 8 arg regs + the r9/r10 targets so we can
-               * find which game value becomes the task's r3 (wrong vs the RPCS3 dump). */
-              if (st && nid==0xB8474EFFu) { extern uint8_t* vm_base;
-                  fprintf(stderr,"[TASKARG] 0xB8474EFF r3..r10= %08X %08X %08X %08X %08X %08X %08X %08X (lr=0x%08X)\n",
-                      (uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6],
-                      (uint32_t)ctx->gpr[7],(uint32_t)ctx->gpr[8],(uint32_t)ctx->gpr[9],(uint32_t)ctx->gpr[10],(uint32_t)ctx->lr);
-                  for (int rr=9; rr<=10; rr++){ uint32_t p=(uint32_t)ctx->gpr[rr];
-                      if (p>=0x10000 && p<0x0F000000u){ fprintf(stderr,"[TASKARG]   r%d@0x%08X:",rr,p);
-                          for(int k=0;k<0x20;k+=4) fprintf(stderr," %08X",
-                              (vm_base[p+k]<<24)|(vm_base[p+k+1]<<16)|(vm_base[p+k+2]<<8)|vm_base[p+k+3]);
-                          fprintf(stderr,"\n"); } } }
-              /* Dump the struct state at the failing task-attach calls: libsre 0x300158C4
-               * (nid 0x87630976) STATs unless struct+0xC==0xFF & +0xE in{1,3}; 0x30015AA4
-               * (0x22AAB31D) validates the same struct. Show what our recomp left there. */
-              if (st && (nid==0x87630976u || nid==0x22AAB31Du)) {
-                  ppu_guest_callstack(nid==0x87630976u?"CREATE-nid":"INIT-nid");
-                  extern uint8_t* vm_base; uint32_t s3=(uint32_t)ctx->gpr[3];
-                  #define _RW(o) ((vm_base[s3+(o)]<<24)|(vm_base[s3+(o)+1]<<16)|(vm_base[s3+(o)+2]<<8)|vm_base[s3+(o)+3])
-                  /* Full task-descriptor dump: +0xC state(need FF), +0xE type, +0x74/+0x7C
-                   * handles (the helper 0x3000b140 does an atomic on *(+0x74)+0xda8 -> if 0,
-                   * garbage), +0x4/+0x7 stamp preconds. */
-                  fprintf(stderr, "  [state] struct@0x%08X:", s3);
-                  for (uint32_t o=0; o<0x80; o+=16) {
-                      fprintf(stderr, " |+%02X:", o);
-                      for (uint32_t k=0;k<16;k+=4) fprintf(stderr, "%08X ", _RW(o+k));
-                  }
-                  fprintf(stderr, "\n    +0C=%02X(need FF) +0E=%02X +74=%08X +7C=%08X\n",
-                      vm_base[s3+0xC], vm_base[s3+0xE], _RW(0x74), _RW(0x7C));
-                  /* The helper 0x3000b140 does a bitmap atomic on taskset(+0x74)+0xda8 --
-                   * the task-slot free bitmap CreateTaskset should have initialized. Dump it. */
-                  uint32_t ts = _RW(0x74);
-                  if (ts >= 0x40000000u && ts < 0x50000000u) {
-                      #define _RT(o) ((vm_base[ts+(o)]<<24)|(vm_base[ts+(o)+1]<<16)|(vm_base[ts+(o)+2]<<8)|vm_base[ts+(o)+3])
-                      fprintf(stderr, "    taskset@0x%08X +0xda8 slot-bitmap: %08X %08X %08X %08X | +0x00:%08X +0x08:%08X\n",
-                          ts, _RT(0xda8), _RT(0xdac), _RT(0xdb0), _RT(0xdb4), _RT(0x00), _RT(0x08));
-                      #undef _RT
-                  }
-                  #undef _RW
-              }
-            }
-            /* YDKJ_FORCEATTR (test): the create-task nid 0x87630976 (libsre 0x300158C4)
-             * STATs because the task-attr struct(r3)+0xC != 0xFF -- the game runs create
-             * before the attr-init (0x22AAB31D) that stamps it (a game-side vtable ordering
-             * mis-lift). Force +0xC=0xFF here to test whether the task then creates + the
-             * workload attaches + the cri decode runs (papering the ordering to probe the
-             * NEXT gate). */
-            if (nid==0x87630976u && getenv("YDKJ_FORCEATTR")) {
-                extern uint8_t* vm_base; uint32_t s3=(uint32_t)ctx->gpr[3];
-                if (vm_base[s3+0xC]!=0xFF) { vm_base[s3+0xC]=0xFF;
-                    static int _f=0; if((_f < 4 && _f++ < 4)) fprintf(stderr,"[FORCEATTR] forced struct 0x%08X +0xC=0xFF before create-task\n",s3); }
-            }
-            /* YDKJ_GUESTINIT: the create-task (0x87630976) runs BEFORE the game's own
-             * init of its task descriptor (r3), so descriptor+0xC != 0xFF -> STAT. Eagerly
-             * invoke the REAL init (0x22AAB31D) on the descriptor first via the guest-caller
-             * (ppu_guest_call runs it in a scratch ctx, so the create's args survive). This
-             * does the FULL init incl. the task-slot alloc syscall -- unlike the raw +0xC
-             * force (FORCEATTR) that hung -- then create proceeds against a valid descriptor. */
-            if (nid==0x87630976u && getenv("YDKJ_GUESTINIT")) {
-                extern uint8_t* vm_base; uint32_t desc=(uint32_t)ctx->gpr[3];
-                /* YDKJ_GUESTINIT_CRI: scope the eager-init to the CRI/movie create only
-                 * (taskset r4=0x40131000); leave the audio create (r4=0x4000C900) to its
-                 * tolerated STAT so the legal screen still renders while we test the movie. */
-                uint32_t _ts=(uint32_t)ctx->gpr[4];
-                if (getenv("YDKJ_GUESTINIT_CRI") && _ts!=0x40131000u) { /* skip audio */ }
-                else if (vm_base[desc+0xC]!=0xFF) {
-                    uint32_t iopd = prx_resolve_export(0x22AAB31Du);
-                    static int _g=0; if((_g < 6 && _g++ < 6)) fprintf(stderr,"[GUESTINIT] pre-init descriptor 0x%08X via 0x22AAB31D (opd=0x%08X) before create-task\n", desc, iopd);
-                    if (iopd) { ppu_guest_call(iopd, desc, 1, 8, 0x398, 0, 0, 0, 0);
-                        if(_g<=6) fprintf(stderr,"[GUESTINIT] after pre-init: descriptor 0x%08X +0xC=0x%02X\n", desc, vm_base[desc+0xC]); }
-                }
-            }
-            /* CRI_ATTR: the real task-add libsre_func_30012310 (nid 0x1D46FEDF) STATs
-             * 0x80410902 unless *(u32*)(r5+0)==1 -- r5 is the task-attribute struct the
-             * game builds on the stack. Dump it to see how the game left it. */
-            if (nid==0x1D46FEDFu && getenv("SPURS_TRACE")) {
-                extern uint8_t* vm_base; uint32_t a5=(uint32_t)ctx->gpr[5], a4=(uint32_t)ctx->gpr[4];
-                #define _RD(b,o) ((vm_base[(b)+(o)]<<24)|(vm_base[(b)+(o)+1]<<16)|(vm_base[(b)+(o)+2]<<8)|vm_base[(b)+(o)+3])
-                static int _a=0; if((_a < 2 && _a++ < 2)) fprintf(stderr,
-                    "[CRI_ATTR] task-add r3(taskset)=0x%08X r4=0x%08X r5(attr)=0x%08X r6(elf)=0x%08X\n"
-                    "           attr[0..0x1C]= %08X %08X %08X %08X %08X %08X %08X %08X  (attr[0] must be 1)\n",
-                    (uint32_t)ctx->gpr[3],a4,a5,(uint32_t)ctx->gpr[6],
-                    _RD(a5,0),_RD(a5,4),_RD(a5,8),_RD(a5,0xC),_RD(a5,0x10),_RD(a5,0x14),_RD(a5,0x18),_RD(a5,0x1C));
-                #undef _RD
-            }
-            /* cellSpursEventFlagAttachLv2EventQueue (0x22AAB31D) validates the
-             * event flag at r3 and returns CELL_SPURS_CORE_ERROR_PERM (0x80410909)
-             * unless the direction byte at +0xE is 1 (SPU2PPU) or 3 (ANY2ANY) --
-             * the check is plainly visible in lifted libsre at 0x30015AB4.
-             *
-             * YDKJ attaches a flag that _cellSpursEventFlagInitialize (0x5EF96465)
-             * never ran on: the title imports that NID but never calls it, so +0xE
-             * holds whatever the allocation left. Those four PERMs are why the
-             * title shuts the taskset down without ever creating a task, which is
-             * why no workload is ever READY and the SPU kernel has nothing to run.
-             *
-             * Logged whenever SPURS_TRACE is on. YDKJ_EVFLAG_DIR=<1|3> stamps a
-             * valid direction to find the NEXT gate -- a probe, not a fix: the real
-             * answer is to make the title's own event-flag init run. */
-            if (nid == 0x22AAB31Du) {
-                extern uint8_t* vm_base;
-                uint32_t ef = (uint32_t)ctx->gpr[3];
-                if (vm_base && ef) {
-                    uint8_t dir = vm_base[ef + 0xE];
-                    static int _el = 0;
-                    if (getenv("SPURS_TRACE") && _el < 8) { _el++;
-                        fprintf(stderr, "[EVFLAG] attach flag=0x%08X +0C=%02X +0D=%02X "
-                                        "+0E=%02X (needs 1 or 3)\n",
-                                ef, vm_base[ef+0xC], vm_base[ef+0xD], dir);
-                        fflush(stderr); }
-                    const char* _ed = getenv("YDKJ_EVFLAG_DIR");
-                    /* YDKJ_EVFLAG_INIT=1: run Sony's OWN initializer on the flag
-                     * rather than stamping bytes. Stamping +0xE only walks to the
-                     * next zero field -- it turned PERM (0x80410909) into
-                     * NULL_POINTER (0x80410911) -- because these flags are wholly
-                     * uninitialised, not one byte short.
-                     *
-                     * _cellSpursEventFlagInitialize (0x5EF96465, libsre 0x30015758)
-                     * is imported by the title and exported by libsre, but never
-                     * called: r3=spurs, r4=taskset, r5=eventFlag, r6=clearMode,
-                     * r7=direction (five args: r3..r7, confirmed from libsre 0x30015760). Same eager-init trick as
-                     * YDKJ_GUESTINIT above. Direction from YDKJ_EVFLAG_DIR (3 =
-                     * ANY2ANY by default; 1 = SPU2PPU).
-                     *
-                     * MEASURED: this does write the struct (+0C=FF +0D=00 +0E=03),
-                     * but it makes things WORSE, and the reason is informative.
-                     * 0x22AAB31D is itself the claim step: it lwarx's the byte at
-                     * +0xC, returns STAT if it is already 0xFF, and otherwise
-                     * stamps 0xFF to claim the flag. Pre-running 0x5EF96465 sets
-                     * +0xC=0xFF first, so the claim then sees its own stamp.
-                     *
-                     * Error walk, direction-stamp only vs eager-init:
-                     *   nothing      -> 0x80410909 PERM          (+0xE == 0)
-                     *   DIR only     -> 0x80410911 NULL_POINTER  (a later field is 0)
-                     *   eager init   -> 0x8041090F STAT          (self-inflicted)
-                     * So DIR-only is the furthest, and the real gap is that the
-                     * title never fills +0xD/+0xE and the pointer field the claim
-                     * dereferences. That code is title-side, not libsre. */
-                    if (getenv("YDKJ_EVFLAG_INIT") && dir != 1 && dir != 3) {
-                        uint32_t iopd = prx_resolve_export(0x5EF96465u);
-                        uint32_t want = (_ed && _ed[0] == (char)49) ? 1u : 3u;
-                        static int _ei = 0;
-                        if (iopd) {
-                            if ((_ei < 6 && _ei++ < 6)) {
-                                fprintf(stderr, "[EVFLAG] eager _cellSpursEventFlagInitialize"
-                                                " flag=0x%08X spurs=0x%08X taskset=0x%08X dir=%u\n",
-                                        ef, g_ydkj_real_spurs_ea, g_ydkj_real_taskset_ea, want);
-                                fflush(stderr); }
-                            ppu_guest_call(iopd, g_ydkj_real_spurs_ea, g_ydkj_real_taskset_ea,
-                                           ef, 0, want, 0, 0, 0);
-                            if (_ei <= 6) {
-                                fprintf(stderr, "[EVFLAG] after init: +0C=%02X +0D=%02X +0E=%02X\n",
-                                        vm_base[ef+0xC], vm_base[ef+0xD], vm_base[ef+0xE]);
-                                fflush(stderr); }
-                        } else if ((_ei < 2 && _ei++ < 2)) {
-                            fprintf(stderr, "[EVFLAG] 0x5EF96465 not resolvable via the PRX registry\n");
-                        }
-                    }
-                    if (_ed && dir != 1 && dir != 3) {
-                        vm_base[ef + 0xE] = (uint8_t)((_ed[0] == (char)49) ? 1 : 3);
-                        static int _es = 0;
-                        if ((_es < 4 && _es++ < 4)) {
-                            fprintf(stderr, "[EVFLAG] stamped +0E=%u on 0x%08X\n",
-                                    vm_base[ef+0xE], ef);
-                            fflush(stderr); }
-                    }
-                }
-            }
-            uint32_t _cap_ts = (nid==0x87630976u) ? (uint32_t)ctx->gpr[4] : 0; /* taskset EA before the call clobbers r4 */
+            if (__builtin_expect(s_spurs_trace || nid == 0x22AAB31Du ||
+                                 (nid == 0x87630976u && (s_forceattr || s_guestinit)), 0))
+                hle_prx_pre_call_diag(nid, ctx, code);
+            const uint32_t cap_ts = (nid==0x87630976u) ? (uint32_t)ctx->gpr[4] : 0; /* taskset EA before the call clobbers r4 */
             ctx->gpr[2] = toc;            /* libsre's own TOC */
             ctx->ctr    = code;
             /* FLOW_REENTRY_ISO: the libsre fn re-enters lifted guest code at the PPU
@@ -942,54 +1063,25 @@ HLE_NOINLINE static void ps3_hle_call_impl_ra(uint32_t nid, ppu_context* ctx, vo
              * 0x28(r1) -> caller reloads r2=0 -> null TOC -> func_002B03AC spin -> no
              * draws. Isolating r1 to a fresh slice keeps the caller frame intact.
              * Opt out with YDKJ_NO_REENTRY_ISO=1. */
-            { static int _ri=-1; if(_ri<0){ const char* e=getenv("YDKJ_NO_REENTRY_ISO"); _ri = (e && e[0]=='1') ? 0 : 1; }
-              if(_ri){ uint64_t _sr1=ctx->gpr[1]; ctx->gpr[1]=(ctx->gpr[1]-0x1000)&~0xFull;
-                ps3_indirect_call(ctx); ctx->gpr[1]=_sr1; }
-              else ps3_indirect_call(ctx); }       /* -> registered lifted libsre fn; r3=ret */
+            if (__builtin_expect(s_reentry_iso, 1)) {
+                uint64_t _sr1=ctx->gpr[1]; ctx->gpr[1]=(ctx->gpr[1]-0x1000)&~0xFull;
+                ps3_indirect_call(ctx); ctx->gpr[1]=_sr1;
+            } else {
+                ps3_indirect_call(ctx);
+            }       /* -> registered lifted libsre fn; r3=ret */
             /* A real PRX serving this import is a different implementation of it,
              * so it gets its own prefix rather than reading as the HLE stub. */
             HLE_MSF("prx:0x%08X", nid);   /* v221B */
-            { static int64_t st=-2; if(st==-2){const char*e=getenv("SPURS_TRACE"); st=e?1:0;}
-              if (st) fprintf(stderr, "[SPURSTRACE] nid=0x%08X RETURNED r3=0x%08X\n",
-                  nid, (uint32_t)ctx->gpr[3]);
-              /* After a create-task (0x87630976), scan the taskset TaskInfo array to see
-               * WHICH taskId the real libsre create actually populated (elf!=0). Our
-               * CRI_INTERP dispatch hardcodes task 0; if create used a different slot we'd
-               * read task 0's empty elf=0. _cap_ts was the r4 taskset before the call. */
-              /* YDKJ_CRI_CREATE_OK: the cri caller func_00331DA4 checks create's return
-               * and BAILS on the STAT (0x8041090F) -> it never calls the ELF-carrying init
-               * (0x22AAB31D, r6=0x004F5F80 = movie image 22) that actually sets up the task.
-               * Force ONLY create's return value to success -- leave the descriptor pristine
-               * (unlike FORCEATTR/GUESTINIT, which mutate +0xC and make the real ELF-init
-               * STAT as already-init) -- so the game proceeds to the ELF-init on a clean
-               * descriptor. Scoped to the cri taskset (0x40131000). */
-              if (nid==0x87630976u && _cap_ts==0x40131000u && (uint32_t)ctx->gpr[3]==0x8041090Fu
-                  && getenv("YDKJ_CRI_CREATE_OK")) {
-                  ctx->gpr[3]=0; static int _co=0;
-                  if((_co < 2 && _co++ < 2)) fprintf(stderr,"[CRI_CREATE_OK] forced cri create return 0 (descriptor pristine) so ELF-init can run\n");
-              }
-              extern uint64_t vm_read64(uint64_t a);
-              if (st && nid==0x87630976u && _cap_ts) {
-                  fprintf(stderr,"[TSDUMP] taskset 0x%08X after create (r3=0x%08X): ready=%08X.%08X run=%08X.%08X\n",
-                      _cap_ts,(uint32_t)ctx->gpr[3],
-                      vm_read32(_cap_ts+0x10),vm_read32(_cap_ts+0x14),
-                      vm_read32(_cap_ts+0x00),vm_read32(_cap_ts+0x04));
-                  for (uint32_t t=0;t<16;t++){ uint32_t ti=_cap_ts+0x80+t*48;
-                      uint64_t elf=vm_read64(ti+0x10);
-                      if (elf) fprintf(stderr,"[TSDUMP]   task %u: elf=0x%llX args=%08X %08X %08X %08X ctx=0x%llX\n",
-                          t,(unsigned long long)elf,vm_read32(ti+0),vm_read32(ti+4),vm_read32(ti+8),vm_read32(ti+12),
-                          (unsigned long long)vm_read64(ti+0x18)); }
-              } }
+            if (__builtin_expect(s_spurs_trace, 0))
+                hle_prx_post_call_diag(nid, ctx, cap_ts);
             /* cellSpursInitialize (0xACFC8DBC) just returned -> the CellSpurs
              * instance is now populated; spawn the lifted SPURS SPU kernel against
              * it (flОw libsre never calls group_start; spawning during init reads
              * an empty context and recurses to a stack overflow). Defined weak
              * at the top of this file, so a build without flow_spurs_kernel.c
              * links and this call is a no-op. */
-            if (nid == 0xACFC8DBCu) {
-                if (getenv("FLOW_SPURSKERNEL"))
-                    flow_spurs_kernel_spawn_postinit();
-            }
+            if (__builtin_expect(nid == 0xACFC8DBCu && s_flow_spurskernel, 0))
+                flow_spurs_kernel_spawn_postinit();
             return;
         }
     }
@@ -1028,14 +1120,13 @@ HLE_NOINLINE static void ps3_hle_call_impl_ra(uint32_t nid, ppu_context* ctx, vo
          * instead trips the usertrace.c:123 assert AND makes the fn return "launched=1",
          * so the caller does tuner/trace setup that fails with CELL_SPURS_CORE_ERROR_STAT
          * -> the SPURS task workload never attaches -> no movie decode. Return not-loaded. */
-        if (nid == 0xE0998DBFu && getenv("YDKJ_TUNERFIX")) {
+        if (nid == 0xE0998DBFu && s_tunerfix) {
             ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001112E;
             static int _tn = 0; if ((_tn < 3 && _tn++ < 3))
                 fprintf(stderr, "[TUNERFIX] sysPrxForUser 0xE0998DBF -> 0x8001112E (profiler not loaded)\n");
             return;
         }
-        static int logged = 0;
-        if (logged < 40) { fprintf(stderr, "[hle] unresolved NID 0x%08X\n", nid); logged++; }
+        hle_log_unresolved_once(nid);
         /* cellSaveData call-shape capture: dump r3-r10 + resolve r7/r8 as OPD
          * callbacks (statCallback/fileCallback) to learn the cellSaveDataAutoLoad2
          * protocol so it can be implemented. */
@@ -1044,44 +1135,19 @@ HLE_NOINLINE static void ps3_hle_call_impl_ra(uint32_t nid, ppu_context* ctx, vo
          * state never transitions. Implement the no-save/new-user path: invoke the
          * game's statCallback (r8 OPD) with a CellSaveDataStatGet{isNewData=1}, honor
          * its result, return CELL_SAVEDATA_RET_OK(0). Legit HLE (real first-run behavior). */
-        if (nid==0xCDC6AEFDu) { static int _sdi=-1; if(_sdi<0)_sdi=getenv("YDKJ_SAVEDATA")?1:0;
-          if(_sdi){ static int _once=0; if((_once < 2 && _once++ < 2)){
-            uint32_t statCb=(uint32_t)ctx->gpr[8];               /* statCallback OPD */
-            uint32_t SC=0x02000000u, SG=0x02000100u, SS=0x02000900u; /* scratch structs */
-            for(uint32_t a=0x02000000u;a<0x02001000u;a+=4) vm_write32(a,0);
-            /* CellSaveDataStatGet: hddFreeSizeKB@0, isNewData@4, dir@8(dirStat), getParam@0x40 */
-            vm_write32(SG+0x00, 0x100000);   /* hddFreeSizeKB */
-            vm_write32(SG+0x04, 1);          /* isNewData = 1 (no existing save) */
-            /* copy dirName ("BLUS30569-AUTO-") into dir.dirName @ 0x08+0x18=0x20 */
-            { uint32_t src=(uint32_t)ctx->gpr[5]; for(int i=0;i<31;i++){ uint32_t w=vm_read32((src+i)&~3u); uint8_t b=(w>>((3-((src+i)&3))*8))&0xFF; vm_write32((SG+0x20+i)&~3u, (vm_read32((SG+0x20+i)&~3u) & ~(0xFFu<<((3-((SG+0x20+i)&3))*8))) | ((uint32_t)b<<((3-((SG+0x20+i)&3))*8))); if(!b)break; } }
-            fprintf(stderr,"[SAVEDATA-HLE] cellSaveDataAutoLoad2: calling game statCallback OPD=0x%08X (isNewData=1)\n",statCb);
-            uint64_t r=ppu_guest_call(statCb, SC, SG, SS, 0, 0, 0, 0, 0);
-            int32_t cbres=(int32_t)vm_read32(SC+0x00);
-            fprintf(stderr,"[SAVEDATA-HLE] statCallback returned r3=0x%llX cbResult->result=%d -> returning OK\n",(unsigned long long)r,cbres);
-            ctx->gpr[3]=0; /* CELL_SAVEDATA_RET_OK */
+        if (__builtin_expect(nid == 0xCDC6AEFDu, 0) && hle_savedata_autoload_once(ctx))
             return;
-          } } }
-        if (nid==0xCDC6AEFDu || nid==0x27CB8BC2u) { static int _sd=0; if((_sd < 3 && _sd++ < 3)){
-            extern uint32_t vm_read32(uint64_t);
-            uint32_t r7=(uint32_t)ctx->gpr[7], r8=(uint32_t)ctx->gpr[8];
-            uint32_t r7c=r7?vm_read32(r7):0, r8c=r8?vm_read32(r8):0;
-            fprintf(stderr,"[SAVEDATA] nid=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7(statCb OPD)=0x%08X->code=func_%08X r8(fileCb OPD)=0x%08X->code=func_%08X r9=0x%08X r10=0x%08X\n",
-                nid,(uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6],r7,r7c,r8,r8c,(uint32_t)ctx->gpr[9],(uint32_t)ctx->gpr[10]);
-            /* if r4 is a dirName string, dump it */
-            uint32_t r4=(uint32_t)ctx->gpr[4]; if(r4>0x10000&&r4<0x10000000){ char nm[32]; for(int i=0;i<31;i++){uint32_t b=vm_read32((r4+i)&~3u); nm[i]=(char)((b>>((3-((r4+i)&3))*8))&0xFF); if(!nm[i])break;} nm[31]=0; fprintf(stderr,"[SAVEDATA]   r4 dirName='%s'\n",nm); } }
-        }
+        if (__builtin_expect(nid == 0xCDC6AEFDu || nid == 0x27CB8BC2u, 0))
+            hle_savedata_dump(ctx, nid);
         /* YDKJ_NETOFFLINE: unresolved network NIDs (sys_net/cellHttp/cellSysutil)
          * default r3=0 (fake success) -> the game stores a NULL handle as an object
          * and later virtual-calls it -> the 0xC708C708 null-vtable crash. Return a
          * negative error instead so the game's online-content check takes its
          * graceful OFFLINE-FAILURE path and proceeds with the local Persistent.zip. */
-        { static int _no=-1; if(_no<0)_no=getenv("YDKJ_NETOFFLINE")?1:0;
-          if(_no){ switch(nid){
-            case 0x139A9E9Bu: case 0x9FB6228Eu: case 0x05893E7Cu:
-            case 0x52AAC4FAu: case 0x9638F766u: case 0x522180BCu:
-              ctx->gpr[3] = 0x80010002u; /* generic failure (net unavailable) */
-              return;
-          } } }
+        if (__builtin_expect(hle_netoffline_fail(nid), 0)) {
+            ctx->gpr[3] = 0x80010002u; /* generic failure (net unavailable) */
+            return;
+        }
         ctx->gpr[3] = 0;   /* CELL_OK-ish so the game keeps going */
         return;
     }
@@ -1256,18 +1322,19 @@ HLE_NOINLINE static void ps3_hle_call_ent_fz(uint32_t nid, ppu_context* ctx, voi
 
 extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
 {
+    void* const ra = __builtin_return_address(0);
     const int fm = __atomic_load_n(&s_hle_fast_mode, __ATOMIC_ACQUIRE);
     if (__builtin_expect(fm == 0 || (s_ab_active && (g_abx & 0x100) != 0) || !ctx, 0)) {
-        ps3_hle_call_slow(nid, ctx, __builtin_return_address(0));
+        ps3_hle_call_slow(nid, ctx, ra);
         return;
     }
     if (__builtin_expect(fm == 2 && (nid == 0x1573DC3Fu || nid == 0x1BC200F4u), 1)) {
         if (__builtin_expect(!s_fz_off, 0)) {
-            ps3_hle_call_lwm_fz(nid, ctx, __builtin_return_address(0));
+            ps3_hle_call_lwm_fz(nid, ctx, ra);
             return;
         }
         hle_gcm_pump_if_pending();
-        ppu_prof_stamp(ctx, hle_resolve_host_cached_fast(__builtin_return_address(0)));
+        ppu_prof_stamp(ctx, hle_resolve_host_cached_fast(ra));
         if (!s_nospill) hle_vm_write64_fast(ctx->gpr[1] + 0x28, ctx->gpr[2]);
         const unsigned t = (unsigned)ctx->thread_id;
         const int rec_inflight = s_inflight_on && (t < PS3_HLE_INFLIGHT_MAX);
@@ -1288,14 +1355,14 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
         e = &tab->entries[h];
         if (__builtin_expect(e->nid == nid, 1)) break;
         if (__builtin_expect(e->kind == 0u, 0)) {
-            ps3_hle_call_slow(nid, ctx, __builtin_return_address(0));
+            ps3_hle_call_slow(nid, ctx, ra);
             return;
         }
         h = (h + 1u) & HLE_HT_MASK;
     }
     const uint32_t kind = e->kind;
     if (__builtin_expect((kind - 1u) > 2u, 0)) {   /* empty (0) or force-slow (4) */
-        ps3_hle_call_slow(nid, ctx, __builtin_return_address(0));
+        ps3_hle_call_slow(nid, ctx, ra);
         return;
     }
     void* const fn_ptr = e->fn;
@@ -1303,11 +1370,11 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
     const int rec_inflight = s_inflight_on && (t < PS3_HLE_INFLIGHT_MAX);
     const char* const name = __builtin_expect(rec_inflight || !s_fz_off, 0) ? tab->names[h] : nullptr;
     if (__builtin_expect(!s_fz_off, 0)) {
-        ps3_hle_call_ent_fz(nid, ctx, __builtin_return_address(0), kind, fn_ptr, name);
+        ps3_hle_call_ent_fz(nid, ctx, ra, kind, fn_ptr, name);
         return;
     }
     hle_gcm_pump_if_pending();
-    ppu_prof_stamp(ctx, hle_resolve_host_cached_fast(__builtin_return_address(0)));
+    ppu_prof_stamp(ctx, hle_resolve_host_cached_fast(ra));
     const uint64_t toc = ctx->gpr[2];
     const uint64_t sp  = ctx->gpr[1];
     const int spill = !s_nospill;

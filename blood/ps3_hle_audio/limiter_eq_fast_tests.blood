@@ -1,0 +1,562 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Tests for portable cellAudio tanh saturator, stereo peak limiter and
+// 3-band split EQ kernels in limiter_eq_fast.blood. Every test name contains
+// "limiter_eq_fast" so
+//   blood test ps3_hle_audio -k limiter_eq
+// runs the complete suite.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn leq_t_abs(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 - x } else { x }
+}
+
+@inline
+@overflow(wrap)
+priv fn leq_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    leq_t_abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn leq_t_tanh_ref(x: f32, drive: f32) -> f32 {
+    let safe = if std.f32.is_nan(x) { 0.0f32 } else { x }
+    let xc = std.f32.clamp(safe * drive, -3.0f32, 3.0f32)
+    let x2 = xc * xc
+    let y = xc * (27.0f32 + x2) / (27.0f32 + 9.0f32 * x2)
+    std.f32.clamp(y, -1.0f32, 1.0f32)
+}
+
+// Zero-allocation budget wrappers (the public kernels also carry @budget).
+@budget(max_heap_allocs: 0)
+priv fn leq_t_z_tanh(mut buf: [f32], count: u32, drive: f32) -> i32 {
+    native_audio_tanh_saturate_f32x4(mut buf, count, drive)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn leq_t_z_limiter(
+    mut left: [f32],
+    mut right: [f32],
+    frames: u32,
+    ceiling: f32,
+    release_coeff: f32,
+    mut state_gain1: [f32],
+) -> i32 {
+    native_audio_peak_limiter_stereo(
+        mut left,
+        mut right,
+        frames,
+        ceiling,
+        release_coeff,
+        mut state_gain1,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn leq_t_z_eq(
+    src: [f32],
+    mut dst: [f32],
+    frames: u32,
+    low_alpha: f32,
+    high_alpha: f32,
+    low_gain: f32,
+    mid_gain: f32,
+    high_gain: f32,
+    mut state2: [f32],
+) -> i32 {
+    native_audio_3band_eq_split_mono(
+        src,
+        mut dst,
+        frames,
+        low_alpha,
+        high_alpha,
+        low_gain,
+        mid_gain,
+        high_gain,
+        mut state2,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn leq_t_z_all(
+    mut tanh_buf: [f32],
+    mut lim_left: [f32],
+    mut lim_right: [f32],
+    mut lim_state: [f32],
+    eq_src: [f32],
+    mut eq_dst: [f32],
+    mut eq_state: [f32],
+) -> (i32, i32, i32) {
+    let a = native_audio_tanh_saturate_f32x4(mut tanh_buf, 4u32, 2.0f32)
+    let b = native_audio_peak_limiter_stereo(
+        mut lim_left,
+        mut lim_right,
+        4u32,
+        0.5f32,
+        0.5f32,
+        mut lim_state,
+    )
+    let c = native_audio_3band_eq_split_mono(
+        eq_src,
+        mut eq_dst,
+        4u32,
+        0.25f32,
+        0.5f32,
+        1.0f32,
+        1.0f32,
+        1.0f32,
+        mut eq_state,
+    )
+    (a, b, c)
+}
+
+// ============================================================================
+// Tanh saturator
+// ============================================================================
+
+test "limiter_eq_fast tanh saturate odd symmetry zero and bounds" {
+    // Odd symmetry f(-x) == -f(x), covering SIMD lanes and the scalar tail.
+    let pos_src: [f32; 8] = [0.0f32, 0.125f32, 0.5f32, 1.0f32, 1.5f32, 2.5f32, 4.0f32, 12.0f32]
+    let neg_src: [f32; 8] = [0.0f32, -0.125f32, -0.5f32, -1.0f32, -1.5f32, -2.5f32, -4.0f32, -12.0f32]
+    let pos: [f32; 8] = [0.0f32; 8]
+    let neg: [f32; 8] = [0.0f32; 8]
+    for i in 0u64..8u64 {
+        pos[i] = pos_src[i]
+        neg[i] = neg_src[i]
+    }
+    assert leq_t_z_tanh(mut pos, 8u32, 1.0f32) == 8i32
+    assert leq_t_z_tanh(mut neg, 8u32, 1.0f32) == 8i32
+    for i in 0u64..8u64 {
+        assert pos[i] == 0.0f32 - neg[i]
+    }
+
+    // f(0) == 0 even at maximum drive.
+    let zero: [f32; 1] = [0.0f32]
+    assert leq_t_z_tanh(mut zero, 1u32, 16.0f32) == 1i32
+    assert zero[0u64] == 0.0f32
+
+    // Drive scales the input into the saturator.
+    let driven: [f32; 4] = [0.25f32, -0.25f32, 2.0f32, -2.0f32]
+    let driven_src: [f32; 4] = [0.25f32, -0.25f32, 2.0f32, -2.0f32]
+    assert leq_t_z_tanh(mut driven, 4u32, 4.0f32) == 4i32
+    for i in 0u64..4u64 {
+        assert leq_t_approx(driven[i], leq_t_tanh_ref(driven_src[i], 4.0f32), 0.000001f32)
+    }
+
+    // Extreme finite inputs and +/-Inf stay within [-1, 1]; NaN maps to 0.
+    let extreme: [f32; 8] = [
+        1.0e30f32,
+        -1.0e30f32,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+        std.f32.NAN,
+        1000.0f32,
+        -1000.0f32,
+        0.0f32,
+    ]
+    let sat: [f32; 8] = [0.0f32; 8]
+    for i in 0u64..8u64 {
+        sat[i] = extreme[i]
+    }
+    assert leq_t_z_tanh(mut sat, 8u32, 16.0f32) == 8i32
+    for i in 0u64..8u64 {
+        assert sat[i] <= 1.0f32 && sat[i] >= -1.0f32
+        assert leq_t_abs(sat[i]) <= 1.0f32
+    }
+    assert sat[4u64] == 0.0f32
+
+    // Odd counts exercise the f32x4 body plus the scalar tail.
+    let src: [f32; 11] = [
+        0.25f32,
+        -0.5f32,
+        1.0f32,
+        -1.5f32,
+        2.0f32,
+        -2.5f32,
+        3.0f32,
+        -0.75f32,
+        0.1f32,
+        -0.1f32,
+        4.0f32,
+    ]
+    let counts: [u32; 4] = [1u32, 3u32, 5u32, 11u32]
+    for c in 0u64..4u64 {
+        let n = counts[c]
+        let buf: [f32; 11] = [777.0f32; 11]
+        for i in 0u64..11u64 {
+            buf[i] = src[i]
+        }
+        assert leq_t_z_tanh(mut buf, n, 2.0f32) == n.to_i32()
+        for i in 0u64..n.to_u64() {
+            assert leq_t_approx(buf[i], leq_t_tanh_ref(src[i], 2.0f32), 0.000001f32)
+        }
+        for i in n.to_u64()..11u64 {
+            assert buf[i] == src[i]
+        }
+    }
+}
+
+// ============================================================================
+// Stereo peak limiter
+// ============================================================================
+
+test "limiter_eq_fast peak limiter passes below ceiling and releases after peak" {
+    // Below ceiling: gain stays 1.0 and samples pass untouched.
+    let src_l: [f32; 4] = [0.1f32, -0.25f32, 0.4f32, -0.5f32]
+    let src_r: [f32; 4] = [-0.2f32, 0.3f32, -0.45f32, 0.5f32]
+    let left_ok: [f32; 4] = [0.0f32; 4]
+    let right_ok: [f32; 4] = [0.0f32; 4]
+    for i in 0u64..4u64 {
+        left_ok[i] = src_l[i]
+        right_ok[i] = src_r[i]
+    }
+    let state_ok: [f32; 1] = [1.0f32]
+    assert leq_t_z_limiter(mut left_ok, mut right_ok, 4u32, 0.75f32, 0.5f32, mut state_ok) == 4i32
+    for i in 0u64..4u64 {
+        assert left_ok[i] == src_l[i]
+        assert right_ok[i] == src_r[i]
+    }
+    assert state_ok[0u64] == 1.0f32
+
+    // Sudden peak 4.0 with ceiling 0.5: frame 0 clamps to 0.5, then the
+    // gain releases smoothly toward 1.0 (0.125 -> 0.5625 -> 0.78125 -> 0.890625).
+    let left: [f32; 4] = [4.0f32, 0.25f32, 0.25f32, 0.25f32]
+    let right: [f32; 4] = [-4.0f32, -0.25f32, -0.25f32, -0.25f32]
+    let state: [f32; 1] = [1.0f32]
+    assert leq_t_z_limiter(mut left, mut right, 4u32, 0.5f32, 0.5f32, mut state) == 4i32
+    assert leq_t_abs(left[0u64]) <= 0.5f32
+    assert leq_t_abs(right[0u64]) <= 0.5f32
+    assert leq_t_approx(left[0u64], 0.5f32, 0.000001f32)
+    assert leq_t_approx(right[0u64], -0.5f32, 0.000001f32)
+    assert leq_t_approx(left[1u64], 0.140625f32, 0.000001f32)
+    assert leq_t_approx(left[2u64], 0.1953125f32, 0.000001f32)
+    assert leq_t_approx(left[3u64], 0.22265625f32, 0.000001f32)
+    assert leq_t_approx(state[0u64], 0.890625f32, 0.000001f32)
+    assert state[0u64] > 0.125f32 && state[0u64] < 1.0f32
+
+    // A longer quiet tail converges toward unity gain.
+    let left_tail: [f32; 24] = [0.25f32; 24]
+    let right_tail: [f32; 24] = [-0.25f32; 24]
+    let state_tail: [f32; 1] = [0.125f32]
+    assert leq_t_z_limiter(mut left_tail, mut right_tail, 24u32, 0.5f32, 0.5f32, mut state_tail) == 24i32
+    assert state_tail[0u64] > 0.999f32 && state_tail[0u64] <= 1.0f32
+    assert leq_t_approx(left_tail[23u64], 0.25f32 * state_tail[0u64], 0.000001f32)
+
+    // Stereo link: a quiet left channel gets the same gain as the loud right.
+    let link_l: [f32; 1] = [0.1f32]
+    let link_r: [f32; 1] = [4.0f32]
+    let link_state: [f32; 1] = [1.0f32]
+    assert leq_t_z_limiter(mut link_l, mut link_r, 1u32, 0.5f32, 0.5f32, mut link_state) == 1i32
+    assert leq_t_approx(link_l[0u64], 0.0125f32, 0.000001f32)
+    assert leq_t_approx(link_r[0u64], 0.5f32, 0.000001f32)
+}
+
+test "limiter_eq_fast peak limiter sanitizes non-finite samples and state" {
+    let left: [f32; 4] = [std.f32.NAN, std.f32.INFINITY, 0.25f32, std.f32.NEG_INFINITY]
+    let right: [f32; 4] = [std.f32.NAN, 0.25f32, std.f32.NAN, 0.25f32]
+    let state: [f32; 1] = [std.f32.NAN]
+    assert leq_t_z_limiter(mut left, mut right, 4u32, 0.5f32, 0.5f32, mut state) == 4i32
+    assert state[0u64] == 1.0f32
+    assert left[0u64] == 0.0f32 && right[0u64] == 0.0f32
+    assert left[1u64] == 0.0f32 && right[1u64] == 0.25f32
+    assert left[2u64] == 0.25f32 && right[2u64] == 0.0f32
+    assert left[3u64] == 0.0f32 && right[3u64] == 0.25f32
+
+    // Out-of-range state resets to unity instead of sticking.
+    let left2: [f32; 1] = [0.1f32]
+    let right2: [f32; 1] = [0.2f32]
+    let state2: [f32; 1] = [1.5f32]
+    assert leq_t_z_limiter(mut left2, mut right2, 1u32, 0.5f32, 0.5f32, mut state2) == 1i32
+    assert state2[0u64] == 1.0f32
+    assert left2[0u64] == 0.1f32 && right2[0u64] == 0.2f32
+}
+
+// ============================================================================
+// 3-band split EQ
+// ============================================================================
+
+test "limiter_eq_fast 3band eq unity gains reconstruct exact input" {
+    let src: [f32; 11] = [
+        0.0f32,
+        0.25f32,
+        -0.5f32,
+        0.125f32,
+        -0.75f32,
+        1.0f32,
+        -1.0f32,
+        0.33333334f32,
+        -0.1f32,
+        0.9f32,
+        -0.0001f32,
+    ]
+    let dst: [f32; 11] = [777.0f32; 11]
+    let state: [f32; 2] = [0.0f32, 0.0f32]
+    assert leq_t_z_eq(
+        src,
+        mut dst,
+        11u32,
+        0.25f32,
+        0.5f32,
+        1.0f32,
+        1.0f32,
+        1.0f32,
+        mut state,
+    ) == 11i32
+    for i in 0u64..11u64 {
+        assert dst[i] == src[i]
+    }
+
+    // Non-zero initial states still reconstruct the input exactly at unity.
+    let dst2: [f32; 5] = [777.0f32; 5]
+    let state2: [f32; 2] = [0.25f32, -0.5f32]
+    assert leq_t_z_eq(
+        src,
+        mut dst2,
+        5u32,
+        0.25f32,
+        0.5f32,
+        1.0f32,
+        1.0f32,
+        1.0f32,
+        mut state2,
+    ) == 5i32
+    for i in 0u64..5u64 {
+        assert dst2[i] == src[i]
+    }
+}
+
+test "limiter_eq_fast 3band eq zero low gain removes DC" {
+    let src: [f32; 64] = [1.0f32; 64]
+    let dst: [f32; 64] = [7.0f32; 64]
+    let state: [f32; 2] = [0.0f32, 0.0f32]
+    assert leq_t_z_eq(
+        src,
+        mut dst,
+        64u32,
+        0.5f32,
+        0.5f32,
+        0.0f32,
+        1.0f32,
+        1.0f32,
+        mut state,
+    ) == 64i32
+    assert dst[63u64] == 0.0f32
+    assert leq_t_approx(state[0u64], 1.0f32, 0.000001f32)
+    assert leq_t_approx(state[1u64], 1.0f32, 0.000001f32)
+}
+
+test "limiter_eq_fast 3band eq split formula and non-finite state" {
+    // Single frame from zero state: lp_low = 0.25, lp_high = 0.5,
+    // low = 0.25, mid = 0.25, high = 0.5 => 0.25*2 + 0.25*3 + 0.5*4 = 3.25.
+    let src: [f32; 1] = [1.0f32]
+    let dst: [f32; 1] = [0.0f32]
+    let state: [f32; 2] = [0.0f32, 0.0f32]
+    assert leq_t_z_eq(
+        src,
+        mut dst,
+        1u32,
+        0.25f32,
+        0.5f32,
+        2.0f32,
+        3.0f32,
+        4.0f32,
+        mut state,
+    ) == 1i32
+    assert leq_t_approx(dst[0u64], 3.25f32, 0.000001f32)
+    assert leq_t_approx(state[0u64], 0.25f32, 0.000001f32)
+    assert leq_t_approx(state[1u64], 0.5f32, 0.000001f32)
+
+    // NaN/Inf state and non-finite/denormal samples are flushed safely.
+    let src_bad: [f32; 4] = [1.0f32, std.f32.NAN, std.f32.INFINITY, 1.0e-25f32]
+    let dst_bad: [f32; 4] = [9.0f32; 4]
+    let state_bad: [f32; 2] = [std.f32.NAN, std.f32.INFINITY]
+    assert leq_t_z_eq(
+        src_bad,
+        mut dst_bad,
+        4u32,
+        0.25f32,
+        0.5f32,
+        1.0f32,
+        0.0f32,
+        0.0f32,
+        mut state_bad,
+    ) == 4i32
+    assert leq_t_approx(dst_bad[0u64], 0.25f32, 0.000001f32)
+    assert std.f32.is_finite(state_bad[0u64]) && std.f32.is_finite(state_bad[1u64])
+    for i in 0u64..4u64 {
+        assert std.f32.is_finite(dst_bad[i])
+    }
+}
+
+// ============================================================================
+// OOB / invalid argument rejection (no writes on error)
+// ============================================================================
+
+test "limiter_eq_fast rejects OOB and invalid params without writing" {
+    // Tanh saturator
+    let tanh_buf: [f32; 2] = [0.5f32, -0.5f32]
+    assert leq_t_z_tanh(mut tanh_buf, 3u32, 1.0f32) == -1i32
+    assert leq_t_z_tanh(mut tanh_buf, 0xFFFFFFFFu32, 1.0f32) == -1i32
+    assert leq_t_z_tanh(mut tanh_buf, 2u32, 0.0f32) == -1i32
+    assert leq_t_z_tanh(mut tanh_buf, 2u32, -1.0f32) == -1i32
+    assert leq_t_z_tanh(mut tanh_buf, 2u32, 16.0001f32) == -1i32
+    assert leq_t_z_tanh(mut tanh_buf, 2u32, std.f32.NAN) == -1i32
+    assert leq_t_z_tanh(mut tanh_buf, 2u32, std.f32.INFINITY) == -1i32
+    assert leq_t_z_tanh(mut tanh_buf, 2u32, std.f32.NEG_INFINITY) == -1i32
+    assert tanh_buf[0u64] == 0.5f32 && tanh_buf[1u64] == -0.5f32
+    assert leq_t_z_tanh(mut tanh_buf, 0u32, 1.0f32) == 0i32
+    assert tanh_buf[0u64] == 0.5f32 && tanh_buf[1u64] == -0.5f32
+
+    // Stereo peak limiter
+    let lim_l: [f32; 2] = [0.5f32, -0.25f32]
+    let lim_r: [f32; 2] = [-0.5f32, 0.25f32]
+    let lim_l_short: [f32; 1] = [0.5f32]
+    let lim_r_short: [f32; 1] = [-0.5f32]
+    let lim_state: [f32; 1] = [0.75f32]
+    let lim_state0: [f32; 0] = []
+    assert leq_t_z_limiter(mut lim_l_short, mut lim_r, 2u32, 0.5f32, 0.5f32, mut lim_state) == -1i32
+    assert leq_t_z_limiter(mut lim_l, mut lim_r_short, 2u32, 0.5f32, 0.5f32, mut lim_state) == -1i32
+    assert leq_t_z_limiter(mut lim_l, mut lim_r, 2u32, 0.5f32, 0.5f32, mut lim_state0) == -1i32
+    assert leq_t_z_limiter(mut lim_l, mut lim_r, 2u32, 0.0f32, 0.5f32, mut lim_state) == -1i32
+    assert leq_t_z_limiter(mut lim_l, mut lim_r, 2u32, -0.5f32, 0.5f32, mut lim_state) == -1i32
+    assert leq_t_z_limiter(mut lim_l, mut lim_r, 2u32, 2.0001f32, 0.5f32, mut lim_state) == -1i32
+    assert leq_t_z_limiter(mut lim_l, mut lim_r, 2u32, std.f32.NAN, 0.5f32, mut lim_state) == -1i32
+    assert leq_t_z_limiter(mut lim_l, mut lim_r, 2u32, std.f32.INFINITY, 0.5f32, mut lim_state) == -1i32
+    assert leq_t_z_limiter(mut lim_l, mut lim_r, 2u32, 0.5f32, -0.1f32, mut lim_state) == -1i32
+    assert leq_t_z_limiter(mut lim_l, mut lim_r, 2u32, 0.5f32, 1.0f32, mut lim_state) == -1i32
+    assert leq_t_z_limiter(mut lim_l, mut lim_r, 2u32, 0.5f32, 1.5f32, mut lim_state) == -1i32
+    assert leq_t_z_limiter(mut lim_l, mut lim_r, 2u32, 0.5f32, std.f32.NAN, mut lim_state) == -1i32
+    assert leq_t_z_limiter(mut lim_l, mut lim_r, 2u32, 0.5f32, std.f32.INFINITY, mut lim_state) == -1i32
+    assert leq_t_z_limiter(mut lim_l, mut lim_r, 0xFFFFFFFFu32, 0.5f32, 0.5f32, mut lim_state) == -1i32
+    assert lim_l[0u64] == 0.5f32 && lim_l[1u64] == -0.25f32
+    assert lim_r[0u64] == -0.5f32 && lim_r[1u64] == 0.25f32
+    assert lim_state[0u64] == 0.75f32
+    assert leq_t_z_limiter(mut lim_l, mut lim_r, 0u32, 0.5f32, 0.5f32, mut lim_state) == 0i32
+    assert lim_l[0u64] == 0.5f32 && lim_r[1u64] == 0.25f32
+    assert lim_state[0u64] == 0.75f32
+
+    // 3-band split EQ
+    let eq_src2: [f32; 2] = [0.5f32, -0.25f32]
+    let eq_src1: [f32; 1] = [0.5f32]
+    let eq_dst2: [f32; 2] = [77.0f32, -77.0f32]
+    let eq_dst1: [f32; 1] = [77.0f32]
+    let eq_state2: [f32; 2] = [0.25f32, 0.75f32]
+    let eq_state1: [f32; 1] = [0.25f32]
+    assert leq_t_z_eq(
+        eq_src1, mut eq_dst2, 2u32, 0.25f32, 0.5f32, 1.0f32, 1.0f32, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst1, 2u32, 0.25f32, 0.5f32, 1.0f32, 1.0f32, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, 0.25f32, 0.5f32, 1.0f32, 1.0f32, 1.0f32, mut eq_state1,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, 0.0f32, 0.5f32, 1.0f32, 1.0f32, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, -0.1f32, 0.5f32, 1.0f32, 1.0f32, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, 1.0f32, 0.5f32, 1.0f32, 1.0f32, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, 1.1f32, 0.5f32, 1.0f32, 1.0f32, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, std.f32.NAN, 0.5f32, 1.0f32, 1.0f32, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, std.f32.INFINITY, 0.5f32, 1.0f32, 1.0f32, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, 0.25f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, 0.25f32, -0.1f32, 1.0f32, 1.0f32, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, 0.25f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, 0.25f32, 1.1f32, 1.0f32, 1.0f32, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, 0.25f32, std.f32.NAN, 1.0f32, 1.0f32, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, 0.25f32, std.f32.INFINITY, 1.0f32, 1.0f32, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, 0.25f32, 0.5f32, -0.1f32, 1.0f32, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, 0.25f32, 0.5f32, std.f32.NAN, 1.0f32, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, 0.25f32, 0.5f32, std.f32.INFINITY, 1.0f32, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, 0.25f32, 0.5f32, 1.0f32, -0.1f32, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, 0.25f32, 0.5f32, 1.0f32, std.f32.NAN, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, 0.25f32, 0.5f32, 1.0f32, std.f32.INFINITY, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, 0.25f32, 0.5f32, 1.0f32, 1.0f32, -0.1f32, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, 0.25f32, 0.5f32, 1.0f32, 1.0f32, std.f32.NAN, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 2u32, 0.25f32, 0.5f32, 1.0f32, 1.0f32, std.f32.INFINITY, mut eq_state2,
+    ) == -1i32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 0xFFFFFFFFu32, 0.25f32, 0.5f32, 1.0f32, 1.0f32, 1.0f32, mut eq_state2,
+    ) == -1i32
+    assert eq_src2[0u64] == 0.5f32 && eq_src2[1u64] == -0.25f32
+    assert eq_dst2[0u64] == 77.0f32 && eq_dst2[1u64] == -77.0f32
+    assert eq_state2[0u64] == 0.25f32 && eq_state2[1u64] == 0.75f32
+    assert leq_t_z_eq(
+        eq_src2, mut eq_dst2, 0u32, 0.25f32, 0.5f32, 1.0f32, 1.0f32, 1.0f32, mut eq_state2,
+    ) == 0i32
+    assert eq_dst2[0u64] == 77.0f32 && eq_dst2[1u64] == -77.0f32
+    assert eq_state2[0u64] == 0.25f32 && eq_state2[1u64] == 0.75f32
+}
+
+// ============================================================================
+// Zero heap allocation budget across all three kernels
+// ============================================================================
+
+test "limiter_eq_fast kernels run with zero heap allocations" {
+    let tanh_buf: [f32; 4] = [0.25f32, -0.5f32, 1.0f32, -2.0f32]
+    let lim_l: [f32; 4] = [0.1f32, 4.0f32, 0.25f32, -0.5f32]
+    let lim_r: [f32; 4] = [-0.2f32, -4.0f32, 0.25f32, 0.5f32]
+    let lim_state: [f32; 1] = [1.0f32]
+    let eq_src: [f32; 4] = [0.25f32, -0.5f32, 0.75f32, -1.0f32]
+    let eq_dst: [f32; 4] = [0.0f32; 4]
+    let eq_state: [f32; 2] = [0.0f32, 0.0f32]
+    let (a, b, c) = leq_t_z_all(
+        mut tanh_buf,
+        mut lim_l,
+        mut lim_r,
+        mut lim_state,
+        eq_src,
+        mut eq_dst,
+        mut eq_state,
+    )
+    assert a == 4i32 && b == 4i32 && c == 4i32
+    for i in 0u64..4u64 {
+        assert leq_t_abs(tanh_buf[i]) <= 1.0f32
+        assert eq_dst[i] == eq_src[i]
+    }
+    assert leq_t_abs(lim_l[0u64]) <= 0.5f32
+    assert leq_t_abs(lim_r[0u64]) <= 0.5f32
+    assert lim_state[0u64] > 0.0f32 && lim_state[0u64] <= 1.0f32
+}

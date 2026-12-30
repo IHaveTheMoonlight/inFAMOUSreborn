@@ -1,0 +1,219 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Portable cellAudio Tanh Saturator, Stereo Peak Limiter & 3-Band Split EQ
+//
+// 100% hardware-agnostic: portable `std.simd.f32x4` and scalar `std` math
+// only, with no architecture or vendor intrinsics. Every public kernel
+// validates all slice bounds and scalar arguments before touching memory,
+// returns -1i32 on invalid/OOB input without modifying outputs, flushes
+// denormals/non-finite state to +0.0 where required, and performs zero heap
+// allocations (`@budget(max_heap_allocs: 0)`, `@overflow(wrap)`).
+// ============================================================================
+
+priv const leq_k_i32_max: u64 = 2147483647u64
+// Magnitude below which values are flushed to +0.0.
+priv const leq_k_denormal_eps: f32 = 1.0e-20f32
+
+// Flush NaN, +/-Inf and tiny (denormal-risk) values to +0.0.
+@inline
+@overflow(wrap)
+priv fn leq_k_flush_f32(x: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        return 0.0f32
+    }
+    if std.f32.abs(x) < leq_k_denormal_eps {
+        return 0.0f32
+    }
+    x
+}
+
+// Scalar rational Pade tanh: `fast_tanh(x * drive)` with NaN input -> 0 and
+// +/-Inf saturating to +/-1.
+@inline
+@overflow(wrap)
+priv fn leq_k_tanh_sample(x: f32, drive: f32) -> f32 {
+    let safe = if std.f32.is_nan(x) { 0.0f32 } else { x }
+    let xc = std.f32.clamp(safe * drive, -3.0f32, 3.0f32)
+    let x2 = xc * xc
+    let y = xc * (27.0f32 + x2) / (27.0f32 + 9.0f32 * x2)
+    std.f32.clamp(y, -1.0f32, 1.0f32)
+}
+
+// Portable f32x4 rational Pade tanh: NaN lanes -> 0, +/-Inf saturate +/-1.
+@inline
+@overflow(wrap)
+priv fn leq_k_tanh_f32x4(v: simd<f32, 4>, drive: f32) -> simd<f32, 4> {
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vlo = std.simd.f32x4.splat(-1.0f32)
+    let vhi = std.simd.f32x4.splat(1.0f32)
+    let vlim_lo = std.simd.f32x4.splat(-3.0f32)
+    let vlim_hi = std.simd.f32x4.splat(3.0f32)
+    let v27 = std.simd.f32x4.splat(27.0f32)
+    let v9 = std.simd.f32x4.splat(9.0f32)
+    let vdrive = std.simd.f32x4.splat(drive)
+    let safe = std.simd.f32x4.select(v == v, v, vzero)
+    let driven = std.simd.f32x4.mul(safe, vdrive)
+    let x = std.simd.f32x4.min(std.simd.f32x4.max(driven, vlim_lo), vlim_hi)
+    let x2 = std.simd.f32x4.mul(x, x)
+    let num = std.simd.f32x4.mul(x, std.simd.f32x4.add(v27, x2))
+    let den = std.simd.f32x4.add(v27, std.simd.f32x4.mul(v9, x2))
+    let y = std.simd.f32x4.div(num, den)
+    let clean = std.simd.f32x4.select(y == y, y, vzero)
+    std.simd.f32x4.min(std.simd.f32x4.max(clean, vlo), vhi)
+}
+
+// ============================================================================
+// Public Kernels
+// ============================================================================
+
+/// Smooth rational tanh saturator over `buf[0..count]` using portable f32x4
+/// with a scalar tail. Each sample is driven as `x * drive`, clamped to
+/// [-3, 3], and mapped through `x * (27 + x^2) / (27 + 9*x^2)` then clamped
+/// to [-1, 1]. NaN samples map to 0; +/-Inf saturate to +/-1. `drive` must be
+/// finite and in `(0, 16]`, and `buf.len() >= count`. Returns `count` on
+/// success, or -1i32 without writing on OOB/invalid input.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_tanh_saturate_f32x4(mut buf: [f32], count: u32, drive: f32) -> i32 {
+    let n = count.to_u64()
+    if n > leq_k_i32_max || buf.len() < n {
+        return -1i32
+    }
+    if !std.f32.is_finite(drive) || drive <= 0.0f32 || drive > 16.0f32 {
+        return -1i32
+    }
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let v = std.simd.f32x4.load_slice(buf, i)
+        std.simd.f32x4.store_slice(leq_k_tanh_f32x4(v, drive), mut buf, i)
+        i = i + 4u64
+    }
+    while i < n {
+        buf[i] = leq_k_tanh_sample(buf[i], drive)
+        i = i + 1u64
+    }
+    count.to_i32()
+}
+
+/// Stereo-linked peak limiter over `frames` frames. `state_gain1[0]` holds the
+/// running gain and is read/written in place; a non-finite, non-positive or
+/// > 1 state resets to 1.0. Per frame NaN/Inf samples are flushed to 0,
+/// `pk = max(|L|, |R|)`, `target_g = ceiling / pk` when `pk > ceiling` else
+/// 1.0, instantaneous attack (`target_g < g`) and exponential release
+/// (`g = target_g + release_coeff * (g - target_g)`), then both channels are
+/// scaled by `g`. `ceiling` must be finite in `(0, 2]` and `release_coeff`
+/// finite in `[0, 1)`. Returns `frames` on success, or -1i32 without writing
+/// on OOB/invalid input.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_peak_limiter_stereo(
+    mut left: [f32],
+    mut right: [f32],
+    frames: u32,
+    ceiling: f32,
+    release_coeff: f32,
+    mut state_gain1: [f32],
+) -> i32 {
+    let n = frames.to_u64()
+    if n > leq_k_i32_max || left.len() < n || right.len() < n || state_gain1.len() < 1u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(ceiling) || ceiling <= 0.0f32 || ceiling > 2.0f32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(release_coeff) || release_coeff < 0.0f32 || release_coeff >= 1.0f32 {
+        return -1i32
+    }
+    let g: f32 = state_gain1[0u64]
+    if std.f32.is_nan(g) || g <= 0.0f32 || g > 1.0f32 {
+        g = 1.0f32
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let raw_l = left[i]
+        let raw_r = right[i]
+        let l = if std.f32.is_finite(raw_l) { raw_l } else { 0.0f32 }
+        let r = if std.f32.is_finite(raw_r) { raw_r } else { 0.0f32 }
+        let al = std.f32.abs(l)
+        let ar = std.f32.abs(r)
+        let pk = if al > ar { al } else { ar }
+        let target_g = if pk > ceiling { ceiling / pk } else { 1.0f32 }
+        if target_g < g {
+            g = target_g
+        } else {
+            g = target_g + release_coeff * (g - target_g)
+        }
+        left[i] = l * g
+        right[i] = r * g
+        i = i + 1u64
+    }
+    state_gain1[0u64] = g
+    frames.to_i32()
+}
+
+/// Mono 3-band split EQ over `src[0..frames]`. Two cascaded one-pole
+/// splitters keep `lp_low`/`lp_high` in `state2[0..2]` (non-finite and
+/// denormal states flushed to 0): `lp_low += low_alpha * (x - lp_low)`,
+/// `lp_high += high_alpha * (x - lp_high)`, `low = lp_low`,
+/// `mid = lp_high - lp_low`, `high = x - lp_high`, then
+/// `dst[i] = low*low_gain + mid*mid_gain + high*high_gain` with denormals
+/// flushed below 1e-20. Unity gains reconstruct the sanitized input exactly.
+/// Alphas must be finite in `(0, 1)` and gains finite and `>= 0`. Returns
+/// `frames` on success, or -1i32 without writing on OOB/invalid input.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_3band_eq_split_mono(
+    src: [f32],
+    mut dst: [f32],
+    frames: u32,
+    low_alpha: f32,
+    high_alpha: f32,
+    low_gain: f32,
+    mid_gain: f32,
+    high_gain: f32,
+    mut state2: [f32],
+) -> i32 {
+    let n = frames.to_u64()
+    if n > leq_k_i32_max || src.len() < n || dst.len() < n || state2.len() < 2u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(low_alpha) || low_alpha <= 0.0f32 || low_alpha >= 1.0f32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(high_alpha) || high_alpha <= 0.0f32 || high_alpha >= 1.0f32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(low_gain) || low_gain < 0.0f32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(mid_gain) || mid_gain < 0.0f32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(high_gain) || high_gain < 0.0f32 {
+        return -1i32
+    }
+    let lp_low: f32 = leq_k_flush_f32(state2[0u64])
+    let lp_high: f32 = leq_k_flush_f32(state2[1u64])
+    let unity = (low_gain == 1.0f32) && (mid_gain == 1.0f32) && (high_gain == 1.0f32)
+    let i: u64 = 0u64
+    while i < n {
+        let x = leq_k_flush_f32(src[i])
+        lp_low = leq_k_flush_f32(lp_low + low_alpha * (x - lp_low))
+        lp_high = leq_k_flush_f32(lp_high + high_alpha * (x - lp_high))
+        if unity {
+            dst[i] = x
+        } else {
+            let low = lp_low
+            let mid = lp_high - lp_low
+            let high = x - lp_high
+            let y = low * low_gain + mid * mid_gain + high * high_gain
+            dst[i] = leq_k_flush_f32(y)
+        }
+        i = i + 1u64
+    }
+    state2[0u64] = lp_low
+    state2[1u64] = lp_high
+    frames.to_i32()
+}

@@ -9,7 +9,31 @@
 #include "cellPamf.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host pointer */
 #include <stdio.h>
+#include <stdlib.h>   /* getenv */
 #include <string.h>
+
+/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
+static int s_pamf_verbose = -1;
+static inline int pamf_trace_on(void)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    int v = __atomic_load_n(&s_pamf_verbose, __ATOMIC_RELAXED);
+    if (PPU_MEM_UNLIKELY(v < 0)) {
+        const char* e = getenv("PS3_VERBOSE");
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
+        __atomic_store_n(&s_pamf_verbose, v, __ATOMIC_RELAXED);
+    }
+    return v;
+#else
+    int v = s_pamf_verbose;
+    if (v < 0) {
+        const char* e = getenv("PS3_VERBOSE");
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
+        s_pamf_verbose = v;
+    }
+    return v;
+#endif
+}
 
 /* ---------------------------------------------------------------------------
  * PAMF file header layout (big-endian on disc)
@@ -60,38 +84,33 @@
 /* ---------------------------------------------------------------------------
  * Endian helpers (PAMF is big-endian)
  * -----------------------------------------------------------------------*/
-static u32 be32(const void* p)
+static inline u32 be32(const void* p)
 {
     const u8* b = (const u8*)p;
     return ((u32)b[0] << 24) | ((u32)b[1] << 16) | ((u32)b[2] << 8) | b[3];
 }
 
-static u64 be64(const void* p)
+static inline u16 be16(const void* p)
 {
     const u8* b = (const u8*)p;
-    return ((u64)be32(b) << 32) | be32(b + 4);
-}
-
-static u16 be16(const void* p)
-{
-    const u8* b = (const u8*)p;
-    return ((u16)b[0] << 8) | b[1];
+    return (u16)(((u16)b[0] << 8) | b[1]);
 }
 
 /* ---------------------------------------------------------------------------
- * Raw-type to SDK-type conversion
+ * Raw-type to SDK-type conversion (table replaces the per-descriptor switch)
  * -----------------------------------------------------------------------*/
-static s32 raw_type_to_sdk(u8 rawType)
+static inline s32 raw_type_to_sdk(u8 rawType)
 {
-    switch (rawType) {
-    case PAMF_RAW_TYPE_AVC:        return CELL_PAMF_STREAM_TYPE_AVC;
-    case PAMF_RAW_TYPE_M2V:        return CELL_PAMF_STREAM_TYPE_M2V;
-    case PAMF_RAW_TYPE_ATRAC3PLUS: return CELL_PAMF_STREAM_TYPE_ATRAC3PLUS;
-    case PAMF_RAW_TYPE_AC3:        return CELL_PAMF_STREAM_TYPE_AC3;
-    case PAMF_RAW_TYPE_LPCM:       return CELL_PAMF_STREAM_TYPE_PAMF_LPCM;
-    case PAMF_RAW_TYPE_USERDATA:   return CELL_PAMF_STREAM_TYPE_USER_DATA;
-    default:                       return -1;
-    }
+    static const s8 map[PAMF_RAW_TYPE_USERDATA + 1] = {
+        -1,
+        CELL_PAMF_STREAM_TYPE_AVC,
+        CELL_PAMF_STREAM_TYPE_M2V,
+        CELL_PAMF_STREAM_TYPE_ATRAC3PLUS,
+        CELL_PAMF_STREAM_TYPE_AC3,
+        CELL_PAMF_STREAM_TYPE_PAMF_LPCM,
+        CELL_PAMF_STREAM_TYPE_USER_DATA,
+    };
+    return rawType <= PAMF_RAW_TYPE_USERDATA ? (s32)map[rawType] : -1;
 }
 
 /* ---------------------------------------------------------------------------
@@ -116,17 +135,46 @@ static CellPamfReader* pamf_host(CellPamfReader* guest_ea)
     u32 ea = (u32)(uintptr_t)guest_ea;
     if (!ea)
         return NULL;
-    for (int i = 0; i < PAMF_MAX_READERS; i++)
-        if (s_readers[i].in_use && s_readers[i].ea == ea)
-            return &s_readers[i].r;
-    for (int i = 0; i < PAMF_MAX_READERS; i++)
-        if (!s_readers[i].in_use) {
-            s_readers[i].in_use = 1;
-            s_readers[i].ea = ea;
-            memset(&s_readers[i].r, 0, sizeof(s_readers[i].r));
-            return &s_readers[i].r;
+    int free_slot = -1;
+    for (int i = 0; i < PAMF_MAX_READERS; i++) {
+        if (s_readers[i].in_use) {
+            if (s_readers[i].ea == ea)
+                return &s_readers[i].r;
+        } else if (free_slot < 0) {
+            free_slot = i;
         }
+    }
+    if (free_slot >= 0) {
+        s_readers[free_slot].in_use = 1;
+        s_readers[free_slot].ea = ea;
+        memset(&s_readers[free_slot].r, 0, sizeof(s_readers[free_slot].r));
+        return &s_readers[free_slot].r;
+    }
     return NULL;
+}
+
+/* Outlined cold trace helpers. */
+static PPU_MEM_NOINLINE void pamf_trace_reader_init(const void* addr, u32 size)
+{
+    printf("[cellPamf] ReaderInitialize(addr=%p, size=%u)\n", addr, size);
+}
+
+static PPU_MEM_NOINLINE void pamf_trace_header(const u8* base, const CellPamfReader* r)
+{
+    const u32 version = be32(base + PAMF_OFF_VERSION);
+    const u32 mux_rate = be32(base + PAMF_OFF_MUX_RATE);
+    printf("[cellPamf] PAMF v%08X: %u streams, dataOffset=0x%X, dataSize=%u, "
+           "streamTableOff=0x%X, muxRate=%u\n",
+           version, r->numStreams, r->dataOffset, r->dataSize,
+           r->streamTableOffset, mux_rate);
+    for (u32 i = 0; i < r->numStreams; i++) {
+        const u8* desc = base + r->streamTableOffset + i * PAMF_STREAM_DESC_SIZE;
+        const u8 rawType = desc[0];
+        const u8 channel = desc[1];
+        const s32 sdkType = raw_type_to_sdk(rawType);
+        printf("[cellPamf]   stream[%u]: rawType=%u (sdk=%d) channel=%u\n",
+               i, rawType, sdkType, channel);
+    }
 }
 
 /* --------------------------------------------------------------------------- 
@@ -139,7 +187,8 @@ s32 cellPamfReaderInitialize(CellPamfReader* reader, void* pamfAddr,
     reader = pamf_host(reader);
     (void)attribute;
 
-    printf("[cellPamf] ReaderInitialize(addr=%p, size=%u)\n", pamfAddr, pamfSize);
+    if (PPU_MEM_UNLIKELY(pamf_trace_on()))
+        pamf_trace_reader_init(pamfAddr, pamfSize);
 
     if (!reader || !pamfAddr || pamfSize < PAMF_MIN_HEADER_SIZE)
         return (s32)CELL_PAMF_ERROR_INVALID_ARG;
@@ -163,23 +212,8 @@ s32 cellPamfReaderInitialize(CellPamfReader* reader, void* pamfAddr,
     reader->currentStream = 0;
     reader->currentEP = 0;
 
-    u32 muxRate = be32(base + PAMF_OFF_MUX_RATE);
-
-    printf("[cellPamf] PAMF v%08X: %u streams, dataOffset=0x%X, dataSize=%u, "
-           "streamTableOff=0x%X, muxRate=%u\n",
-           be32(base + PAMF_OFF_VERSION),
-           reader->numStreams, reader->dataOffset, reader->dataSize,
-           reader->streamTableOffset, muxRate);
-
-    /* Log each stream descriptor */
-    for (u32 i = 0; i < reader->numStreams; i++) {
-        const u8* desc = base + reader->streamTableOffset + i * PAMF_STREAM_DESC_SIZE;
-        u8 rawType = desc[0];
-        u8 channel = desc[1];
-        s32 sdkType = raw_type_to_sdk(rawType);
-        printf("[cellPamf]   stream[%u]: rawType=%u (sdk=%d) channel=%u\n",
-               i, rawType, sdkType, channel);
-    }
+    if (PPU_MEM_UNLIKELY(pamf_trace_on()))
+        pamf_trace_header(base, reader);
 
     return CELL_OK;
 }
@@ -229,33 +263,18 @@ s32 cellPamfReaderGetNumberOfStreams(CellPamfReader* reader)
     return reader->numStreams;
 }
 
-/* Get pointer to raw stream descriptor bytes by absolute index */
-static const u8* get_stream_desc_raw(CellPamfReader* reader, u32 index)
-{
-    if (!reader || index >= reader->numStreams)
-        return NULL;
-
-    const u8* base = (const u8*)reader->pamfAddr;
-    return base + reader->streamTableOffset + index * PAMF_STREAM_DESC_SIZE;
-}
-
-/* Get SDK stream type for a given absolute stream index */
-static s32 get_stream_sdk_type(CellPamfReader* reader, u32 index)
-{
-    const u8* desc = get_stream_desc_raw(reader, index);
-    if (!desc) return -1;
-    return raw_type_to_sdk(desc[0]);
-}
-
 s32 cellPamfReaderGetNumberOfSpecificStreams(CellPamfReader* reader, u8 streamType)
 {
     reader = pamf_host(reader);
     if (!reader)
         return (s32)CELL_PAMF_ERROR_INVALID_ARG;
 
+    const u8* desc = (const u8*)reader->pamfAddr + reader->streamTableOffset;
+    const u32 count_streams = reader->numStreams;
+    const s32 want = (s32)streamType;
     s32 count = 0;
-    for (u32 i = 0; i < reader->numStreams; i++) {
-        if (get_stream_sdk_type(reader, i) == (s32)streamType)
+    for (u32 i = 0; i < count_streams; i++, desc += PAMF_STREAM_DESC_SIZE) {
+        if (raw_type_to_sdk(desc[0]) == want)
             count++;
     }
     return count;
@@ -267,9 +286,12 @@ s32 cellPamfReaderSetStreamWithType(CellPamfReader* reader, u8 streamType, u32 s
     if (!reader)
         return (s32)CELL_PAMF_ERROR_INVALID_ARG;
 
+    const u8* desc = (const u8*)reader->pamfAddr + reader->streamTableOffset;
+    const u32 count_streams = reader->numStreams;
+    const s32 want = (s32)streamType;
     u32 found = 0;
-    for (u32 i = 0; i < reader->numStreams; i++) {
-        if (get_stream_sdk_type(reader, i) == (s32)streamType) {
+    for (u32 i = 0; i < count_streams; i++, desc += PAMF_STREAM_DESC_SIZE) {
+        if (raw_type_to_sdk(desc[0]) == want) {
             if (found == streamIndex) {
                 reader->currentStream = (u8)i;
                 return CELL_OK;
@@ -333,6 +355,34 @@ static u8 lpcm_bits(u8 code)
     }
 }
 
+static PPU_MEM_NOINLINE void pamf_trace_avc_info(const CellPamfAvcInfo* avc)
+{
+    printf("[cellPamf] AVC info: profile=%u level=%u %ux%u "
+           "frameRate=%u aspect=%u\n",
+           avc->profileIdc, avc->levelIdc,
+           avc->horizontalSize, avc->verticalSize,
+           avc->frameRateCode, avc->aspectRatioIdc);
+}
+
+static PPU_MEM_NOINLINE void pamf_trace_atrac3_info(const CellPamfAtrac3plusInfo* at3)
+{
+    printf("[cellPamf] ATRAC3+ info: %u ch, %u Hz\n",
+           at3->numberOfChannels, at3->samplingFrequency);
+}
+
+static PPU_MEM_NOINLINE void pamf_trace_lpcm_info(const CellPamfLpcmInfo* lpcm)
+{
+    printf("[cellPamf] LPCM info: %u ch, %u Hz, %u bits\n",
+           lpcm->numberOfChannels, lpcm->samplingFrequency,
+           lpcm->bitsPerSample);
+}
+
+static PPU_MEM_NOINLINE void pamf_trace_ac3_info(const CellPamfAc3Info* ac3)
+{
+    printf("[cellPamf] AC3 info: %u ch, %u Hz\n",
+           ac3->numberOfChannels, ac3->samplingFrequency);
+}
+
 /* ---------------------------------------------------------------------------
  * Stream info extraction — reads real codec parameters from descriptors
  *
@@ -369,9 +419,11 @@ s32 cellPamfReaderGetStreamInfo(CellPamfReader* reader, void* info, u32 infoSize
     /* ponytail: the CellPamf*Info structs below are filled host-endian.
      * Their u8 fields are already right; the u16/u32 ones (horizontalSize,
      * samplingFreq, ...) still need a swap if a title ever reads them. */
-    const u8* desc = get_stream_desc_raw(reader, reader->currentStream);
-    if (!desc)
+    const u32 stream_idx = reader->currentStream;
+    if (stream_idx >= reader->numStreams)
         return (s32)CELL_PAMF_ERROR_STREAM_NOT_FOUND;
+    const u8* desc = (const u8*)reader->pamfAddr + reader->streamTableOffset
+                   + stream_idx * PAMF_STREAM_DESC_SIZE;
 
     s32 sdkType = raw_type_to_sdk(desc[0]);
 
@@ -395,11 +447,8 @@ s32 cellPamfReaderGetStreamInfo(CellPamfReader* reader, void* info, u32 infoSize
             avc->frameCropTopOffset    = desc[20];
             avc->frameCropBottomOffset = desc[21];
 
-            printf("[cellPamf] AVC info: profile=%u level=%u %ux%u "
-                   "frameRate=%u aspect=%u\n",
-                   avc->profileIdc, avc->levelIdc,
-                   avc->horizontalSize, avc->verticalSize,
-                   avc->frameRateCode, avc->aspectRatioIdc);
+            if (PPU_MEM_UNLIKELY(pamf_trace_on()))
+                pamf_trace_avc_info(avc);
         }
         break;
 
@@ -410,8 +459,8 @@ s32 cellPamfReaderGetStreamInfo(CellPamfReader* reader, void* info, u32 infoSize
             at3->numberOfChannels  = audio_channels(desc[10]);
             at3->samplingFrequency = audio_sample_rate(desc[12]);
 
-            printf("[cellPamf] ATRAC3+ info: %u ch, %u Hz\n",
-                   at3->numberOfChannels, at3->samplingFrequency);
+            if (PPU_MEM_UNLIKELY(pamf_trace_on()))
+                pamf_trace_atrac3_info(at3);
         }
         break;
 
@@ -423,9 +472,8 @@ s32 cellPamfReaderGetStreamInfo(CellPamfReader* reader, void* info, u32 infoSize
             lpcm->bitsPerSample     = lpcm_bits(desc[11]);
             lpcm->samplingFrequency = audio_sample_rate(desc[12]);
 
-            printf("[cellPamf] LPCM info: %u ch, %u Hz, %u bits\n",
-                   lpcm->numberOfChannels, lpcm->samplingFrequency,
-                   lpcm->bitsPerSample);
+            if (PPU_MEM_UNLIKELY(pamf_trace_on()))
+                pamf_trace_lpcm_info(lpcm);
         }
         break;
 
@@ -436,8 +484,8 @@ s32 cellPamfReaderGetStreamInfo(CellPamfReader* reader, void* info, u32 infoSize
             ac3->numberOfChannels  = audio_channels(desc[10]);
             ac3->samplingFrequency = audio_sample_rate(desc[12]);
 
-            printf("[cellPamf] AC3 info: %u ch, %u Hz\n",
-                   ac3->numberOfChannels, ac3->samplingFrequency);
+            if (PPU_MEM_UNLIKELY(pamf_trace_on()))
+                pamf_trace_ac3_info(ac3);
         }
         break;
 

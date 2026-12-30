@@ -58,21 +58,8 @@ typedef struct {
 #define SYSUTIL_EVENT_QUEUE_SIZE 32
 #define SYSUTIL_EVENT_QUEUE_MASK (SYSUTIL_EVENT_QUEUE_SIZE - 1)
 static SysutilEvent s_event_queue[SYSUTIL_EVENT_QUEUE_SIZE];
-static int          s_event_head = 0;  /* next read */
-static int          s_event_tail = 0;  /* next write */
-
-void cellSysutilQueueEvent(int slot, uint32_t status, uint32_t param)
-{
-    int next = (s_event_tail + 1) & SYSUTIL_EVENT_QUEUE_MASK;
-    if (next == s_event_head) {
-        printf("[cellSysutil] event queue full — dropping status=0x%X\n", status);
-        return;
-    }
-    s_event_queue[s_event_tail].slot   = slot;
-    s_event_queue[s_event_tail].status = status;
-    s_event_queue[s_event_tail].param  = param;
-    s_event_tail = next;
-}
+static int32_t      s_event_head = 0;  /* next read */
+static int32_t      s_event_tail = 0;  /* next write */
 
 /* Dialog and other one-shot completions carry their own OPD, rather than a
  * registered sysutil slot. Detach one batch before invoking guest code so a
@@ -85,6 +72,7 @@ static SRWLOCK s_completion_lock = SRWLOCK_INIT;
 #define COMPLETION_UNLOCK() ReleaseSRWLockExclusive(&s_completion_lock)
 #define COMPLETION_TLS __declspec(thread)
 #define SYSUTIL_ALIGN64 __declspec(align(64))
+#define SYSUTIL_NOINLINE __declspec(noinline)
 #define SYSUTIL_LIKELY(x)   (x)
 #define SYSUTIL_UNLIKELY(x) (x)
 static __forceinline int32_t sysutil_load_acq32(const volatile int32_t* p) { int32_t v = *p; _ReadBarrier(); return v; }
@@ -93,6 +81,8 @@ static __forceinline void sysutil_store_rel32(volatile int32_t* p, int32_t v) { 
 #define SYSUTIL_STORE_REL32(p,v) sysutil_store_rel32((volatile int32_t*)(p), (int32_t)(v))
 #define SYSUTIL_LOAD_RLX32(p)    (*(const volatile int32_t*)(p))
 #define SYSUTIL_STORE_RLX32(p,v) (*(volatile int32_t*)(p) = (int32_t)(v))
+#define SYSUTIL_FETCH_OR32(p,v)  ((int32_t)_InterlockedOr((volatile long*)(p), (long)(v)))
+#define SYSUTIL_FETCH_AND32(p,v) ((int32_t)_InterlockedAnd((volatile long*)(p), (long)(v)))
 #else
 #include <pthread.h>
 static pthread_mutex_t s_completion_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -100,16 +90,45 @@ static pthread_mutex_t s_completion_lock = PTHREAD_MUTEX_INITIALIZER;
 #define COMPLETION_UNLOCK() pthread_mutex_unlock(&s_completion_lock)
 #define COMPLETION_TLS _Thread_local
 #define SYSUTIL_ALIGN64 __attribute__((aligned(64)))
+#define SYSUTIL_NOINLINE __attribute__((noinline))
 #define SYSUTIL_LIKELY(x)   __builtin_expect(!!(x), 1)
 #define SYSUTIL_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define SYSUTIL_LOAD_ACQ32(p)    __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define SYSUTIL_STORE_REL32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #define SYSUTIL_LOAD_RLX32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
 #define SYSUTIL_STORE_RLX32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#define SYSUTIL_FETCH_OR32(p,v)  __atomic_fetch_or((p), (v), __ATOMIC_RELEASE)
+#define SYSUTIL_FETCH_AND32(p,v) __atomic_fetch_and((p), (v), __ATOMIC_ACQ_REL)
 #endif
 
-/* Keep empty-poll flag on its own cache line away from s_completion_lock. */
-static SYSUTIL_ALIGN64 int32_t s_completion_pending = 0;
+#define SYSUTIL_PENDING_COMPLETION 1
+#define SYSUTIL_PENDING_EVENT      2
+#define SYSUTIL_PENDING_FIRST_POLL 4
+
+/* Single cache-line pending mask keeps the idle CheckCallback poll to one
+ * atomic load. Bits are published with release semantics and cleared only by
+ * the consumer that owns the associated queue. */
+static SYSUTIL_ALIGN64 int32_t s_pending_mask = SYSUTIL_PENDING_FIRST_POLL;
+
+static SYSUTIL_NOINLINE void sysutil_log_queue_full(uint32_t status)
+{
+    printf("[cellSysutil] event queue full — dropping status=0x%X\n", status);
+}
+
+void cellSysutilQueueEvent(int slot, uint32_t status, uint32_t param)
+{
+    int32_t tail = SYSUTIL_LOAD_RLX32(&s_event_tail);
+    int32_t next = (tail + 1) & SYSUTIL_EVENT_QUEUE_MASK;
+    if (next == SYSUTIL_LOAD_RLX32(&s_event_head)) {
+        sysutil_log_queue_full(status);
+        return;
+    }
+    s_event_queue[tail].slot   = slot;
+    s_event_queue[tail].status = status;
+    s_event_queue[tail].param  = param;
+    SYSUTIL_STORE_REL32(&s_event_tail, next);
+    SYSUTIL_FETCH_OR32(&s_pending_mask, SYSUTIL_PENDING_EVENT);
+}
 
 typedef struct GuestCompletion {
     struct GuestCompletion* next;
@@ -129,7 +148,7 @@ s32 cellSysutilQueueGuestCallbackArgs(u32 opd, const u64 args[8])
     if (s_completion_tail) s_completion_tail->next = item;
     else s_completion_head = item;
     s_completion_tail = item;
-    SYSUTIL_STORE_REL32(&s_completion_pending, 1);
+    SYSUTIL_FETCH_OR32(&s_pending_mask, SYSUTIL_PENDING_COMPLETION);
     COMPLETION_UNLOCK();
     return CELL_OK;
 }
@@ -140,17 +159,15 @@ s32 cellSysutilQueueGuestCallback(u32 opd, u64 arg0, u64 arg1)
     return cellSysutilQueueGuestCallbackArgs(opd, args);
 }
 
-static void drain_guest_completions(void)
+static SYSUTIL_NOINLINE void drain_guest_completions_slow(void)
 {
-    /* Fast path: skip mutex acquire/release & TLS access when queue is empty. */
-    if (SYSUTIL_LIKELY(!SYSUTIL_LOAD_ACQ32(&s_completion_pending))) return;
     static COMPLETION_TLS int draining;
     if (SYSUTIL_UNLIKELY(draining || !g_ps3_guest_caller)) return;
     draining = 1;
     COMPLETION_LOCK();
     GuestCompletion* item = s_completion_head;
     s_completion_head = s_completion_tail = NULL;
-    SYSUTIL_STORE_REL32(&s_completion_pending, 0);
+    SYSUTIL_FETCH_AND32(&s_pending_mask, ~SYSUTIL_PENDING_COMPLETION);
     COMPLETION_UNLOCK();
     while (item) {
         GuestCompletion* next = item->next;
@@ -174,6 +191,27 @@ static void* s_disc_change_arg = NULL;
  * Core callbacks & params
  * -----------------------------------------------------------------------*/
 
+static SYSUTIL_NOINLINE void sysutil_log_register(s32 slot, uint32_t func_addr)
+{
+    printf("[cellSysutil] RegisterCallback(slot=%d, func=0x%08X)\n",
+           slot, func_addr);
+}
+
+static SYSUTIL_NOINLINE void sysutil_log_unregister(s32 slot)
+{
+    printf("[cellSysutil] UnregisterCallback(slot=%d)\n", slot);
+}
+
+static SYSUTIL_NOINLINE void sysutil_log_unknown_param_int(s32 id)
+{
+    printf("[cellSysutil] GetSystemParamInt: unknown id 0x%04X\n", id);
+}
+
+static SYSUTIL_NOINLINE void sysutil_log_unknown_param_str(s32 id)
+{
+    printf("[cellSysutil] GetSystemParamString: unknown id 0x%04X\n", id);
+}
+
 s32 cellSysutilRegisterCallback(s32 slot, CellSysutilCallback func, void* userdata)
 {
     /* `func` and `userdata` are guest VM addresses; reinterpret without
@@ -182,8 +220,7 @@ s32 cellSysutilRegisterCallback(s32 slot, CellSysutilCallback func, void* userda
     uint32_t func_addr     = (uint32_t)(uintptr_t)func;
     uint32_t userdata_addr = (uint32_t)(uintptr_t)userdata;
 
-    printf("[cellSysutil] RegisterCallback(slot=%d, func=0x%08X)\n",
-           slot, func_addr);
+    sysutil_log_register(slot, func_addr);
 
     if (slot < 0 || slot >= CELL_SYSUTIL_MAX_CALLBACKS)
         return CELL_SYSUTIL_ERROR_NUM;
@@ -205,7 +242,7 @@ s32 cellSysutilRegisterCallback(s32 slot, CellSysutilCallback func, void* userda
 
 s32 cellSysutilUnregisterCallback(s32 slot)
 {
-    printf("[cellSysutil] UnregisterCallback(slot=%d)\n", slot);
+    sysutil_log_unregister(slot);
 
     if (slot < 0 || slot >= CELL_SYSUTIL_MAX_CALLBACKS)
         return CELL_SYSUTIL_ERROR_NUM;
@@ -223,48 +260,81 @@ s32 cellSysutilUnregisterCallback(s32 slot)
 static int s_pump_seen = 0;
 int cellSysutil_pump_seen(void) { return s_pump_seen; }
 
+static SYSUTIL_NOINLINE void sysutil_log_first_pump(void)
+{
+    printf("[cellSysutil] CheckCallback: the title pumps sysutil%c", 10);
+}
+
+/* Drain the event queue, dispatching each event into guest code via the
+ * registered ps3_guest_caller hook. Standard PS3 sysutil callback signature is:
+ *   void cb(uint64_t status, uint64_t param, void* userdata)
+ * which maps to PPC r3=status, r4=param, r5=userdata; r6 is unused.
+ *
+ * Stops when the queue empties OR when no guest caller is installed (in which
+ * case we drop pending events to avoid stalling). */
+static SYSUTIL_NOINLINE void dispatch_events_slow(void)
+{
+    static COMPLETION_TLS int event_draining;
+    if (SYSUTIL_UNLIKELY(event_draining)) return;
+    event_draining = 1;
+    for (;;) {
+        SYSUTIL_FETCH_AND32(&s_pending_mask, ~SYSUTIL_PENDING_EVENT);
+        int32_t head = SYSUTIL_LOAD_RLX32(&s_event_head);
+        int32_t tail = SYSUTIL_LOAD_ACQ32(&s_event_tail);
+        while (head != tail) {
+            SysutilEvent e = s_event_queue[head];
+            head = (head + 1) & SYSUTIL_EVENT_QUEUE_MASK;
+            SYSUTIL_STORE_REL32(&s_event_head, head);
+
+            if (e.slot >= 0 && e.slot < CELL_SYSUTIL_MAX_CALLBACKS) {
+                const SysutilCallbackSlot* cb = &s_callbacks[e.slot];
+                if (cb->registered && cb->guest_opd && g_ps3_guest_caller) {
+                    g_ps3_guest_caller(cb->guest_opd,
+                                       (uint64_t)e.status,
+                                       (uint64_t)e.param,
+                                       (uint64_t)cb->userdata,
+                                       0, 0, 0, 0, 0);
+                }
+            }
+            tail = SYSUTIL_LOAD_ACQ32(&s_event_tail);
+        }
+        SYSUTIL_STORE_REL32(&s_event_head, head);
+        if (SYSUTIL_LOAD_ACQ32(&s_event_tail) == head) {
+            event_draining = 0;
+            return;
+        }
+        SYSUTIL_FETCH_OR32(&s_pending_mask, SYSUTIL_PENDING_EVENT);
+    }
+}
+
+static SYSUTIL_NOINLINE void sysutil_check_slow(void)
+{
+    int32_t pending = SYSUTIL_LOAD_ACQ32(&s_pending_mask);
+    if (pending & SYSUTIL_PENDING_COMPLETION)
+        drain_guest_completions_slow();
+    /* No cellMsgDialog_pump() here: #155 replaced that mechanism with
+     * drain_guest_completions() above, deferring a dialog answer to this poll
+     * instead of pumping it separately. #156 branched before #155 landed, so its
+     * context still names the old call. */
+    if (SYSUTIL_UNLIKELY(pending & SYSUTIL_PENDING_FIRST_POLL)) {
+        int32_t old = SYSUTIL_FETCH_AND32(&s_pending_mask, ~SYSUTIL_PENDING_FIRST_POLL);
+        if (old & SYSUTIL_PENDING_FIRST_POLL) {
+            s_pump_seen = 1;
+            sysutil_log_first_pump();
+        }
+    }
+    if (SYSUTIL_LOAD_RLX32(&s_pending_mask) & SYSUTIL_PENDING_EVENT)
+        dispatch_events_slow();
+}
+
 s32 cellSysutilCheckCallback(void)
 {
     /* Give a no-button dialog the title has left open past its grace period
      * its dismissal. Done before the drain so the callback it queues is
      * delivered on this same poll. */
     { extern void cellMsgDialog_tick(void); cellMsgDialog_tick(); }
-    drain_guest_completions();
-    /* No cellMsgDialog_pump() here: #155 replaced that mechanism with
-     * drain_guest_completions() above, deferring a dialog answer to this poll
-     * instead of pumping it separately. #156 branched before #155 landed, so its
-     * context still names the old call. */
-    {
-      if (SYSUTIL_UNLIKELY(!s_pump_seen)) {
-          s_pump_seen = 1;
-          printf("[cellSysutil] CheckCallback: the title pumps sysutil%c", 10);
-      }
-    }
-    /* Drain the event queue, dispatching each event into guest code via
-     * the registered ps3_guest_caller hook. Standard PS3 sysutil callback
-     * signature is:
-     *   void cb(uint64_t status, uint64_t param, void* userdata)
-     * which maps to PPC r3=status, r4=param, r5=userdata; r6 is unused.
-     *
-     * Stops when the queue empties OR when no guest caller is installed
-     * (in which case we drop pending events to avoid stalling).
-     */
-    while (SYSUTIL_UNLIKELY(s_event_head != s_event_tail)) {
-        SysutilEvent e = s_event_queue[s_event_head];
-        s_event_head = (s_event_head + 1) & SYSUTIL_EVENT_QUEUE_MASK;
-
-        if (e.slot < 0 || e.slot >= CELL_SYSUTIL_MAX_CALLBACKS) continue;
-        if (!s_callbacks[e.slot].registered) continue;
-        if (!s_callbacks[e.slot].guest_opd) continue;
-
-        if (g_ps3_guest_caller) {
-            g_ps3_guest_caller(s_callbacks[e.slot].guest_opd,
-                               (uint64_t)e.status,
-                               (uint64_t)e.param,
-                               (uint64_t)s_callbacks[e.slot].userdata,
-                               0, 0, 0, 0, 0);
-        }
-    }
+    if (SYSUTIL_UNLIKELY(SYSUTIL_LOAD_ACQ32(&s_pending_mask) != 0))
+        sysutil_check_slow();
     return CELL_OK;
 }
 
@@ -284,6 +354,12 @@ static int sysutil_lang_eq(const char* a, const char* b)
     for (; *a && *b; a++, b++) { char x = *a, y = *b; if (x >= 'A' && x <= 'Z') x += 32; if (y >= 'A' && y <= 'Z') y += 32; if (x != y) return 0; }
     return *a == *b;
 }
+static SYSUTIL_NOINLINE void sysutil_log_lang(s32 resolved, const char* env)
+{
+    printf("[cellSysutil] system language %d (PS3_LANG=%s)\n",
+           (int)resolved, (env && *env) ? env : "not set");
+}
+
 static s32 sysutil_lang_from_env(void)
 {
     static int32_t lang = -1;
@@ -302,8 +378,8 @@ static s32 sysutil_lang_from_env(void)
         if (end && end != e && !*end && n >= 0 && n <= 19) resolved = (s32)n;
         else for (size_t i = 0; i < sizeof k / sizeof k[0]; i++) if (sysutil_lang_eq(e, k[i].n)) { resolved = k[i].v; break; }
     }
-    SYSUTIL_STORE_RLX32(&lang, resolved);
-    printf("[cellSysutil] system language %d (PS3_LANG=%s)\n", (int)resolved, (e && *e) ? e : "not set");
+    SYSUTIL_STORE_REL32(&lang, resolved);
+    sysutil_log_lang(resolved, e);
     return resolved;
 }
 
@@ -343,7 +419,7 @@ s32 cellSysutilGetSystemParamInt(s32 id, u32 value_ea)
     case CELL_SYSUTIL_SYSTEMPARAM_ID_KEYBOARD_TYPE:  v = 0; break; /* US/101 */
     case CELL_SYSUTIL_SYSTEMPARAM_ID_PAD_AUTOOFF:    v = 0; break; /* Disabled */
     default:
-        printf("[cellSysutil] GetSystemParamInt: unknown id 0x%04X\n", id);
+        sysutil_log_unknown_param_int(id);
         v = 0;
         break;
     }
@@ -376,7 +452,7 @@ s32 cellSysutilGetSystemParamString(s32 id, u32 buf_ea, u32 bufsize)
         break;
     }
     default:
-        printf("[cellSysutil] GetSystemParamString: unknown id 0x%04X\n", id);
+        sysutil_log_unknown_param_str(id);
         vm_write8(buf_ea, 0);
         break;
     }
@@ -490,6 +566,21 @@ s32 cellSysCacheClear(void)
  * Disc game check
  * -----------------------------------------------------------------------*/
 
+static int32_t s_disc_boot = -1;
+static SYSUTIL_NOINLINE int sysutil_disc_boot_init(void)
+{
+    const char* e = getenv("PS3_DISCGAME_BOOT");
+    int v = e ? atoi(e) : 1;
+    SYSUTIL_STORE_REL32(&s_disc_boot, v);
+    return v;
+}
+static inline int sysutil_disc_boot_enabled(void)
+{
+    int v = SYSUTIL_LOAD_ACQ32(&s_disc_boot);
+    if (SYSUTIL_UNLIKELY(v < 0)) v = sysutil_disc_boot_init();
+    return v;
+}
+
 /* cellDiscGameGetBootDiscInfo(CellDiscGameSystemFileParam* getParam)
  *
  * ONE argument, not three. This was declared (u32* type, char* titleId, u32
@@ -523,13 +614,10 @@ s32 cellDiscGameGetBootDiscInfo(void* getParam)
     /* PS3_DISCGAME_BOOT=0 reports NOT_DISCBOOT instead, for a title that is
      * genuinely installed to HDD. Disc is the default because that is the tree
      * cellFs actually serves. */
-    { static int s_disc = -1;
-      if (s_disc < 0) { const char* e = getenv("PS3_DISCGAME_BOOT");
-                        s_disc = e ? atoi(e) : 1; }
-      if (!s_disc) {
-          printf("[cellSysutil]   -> NOT_DISCBOOT\n");
-          return (s32)CELL_DISCGAME_ERROR_NOT_DISCBOOT;
-      } }
+    if (!sysutil_disc_boot_enabled()) {
+        printf("[cellSysutil]   -> NOT_DISCBOOT\n");
+        return (s32)CELL_DISCGAME_ERROR_NOT_DISCBOOT;
+    }
     printf("[cellSysutil]   -> disc boot, titleId='%s'\n",
            (const char*)(vm_base + ea));
     return CELL_OK;

@@ -25,11 +25,17 @@
 #  include <intrin.h>
 #  define RTC_LIKELY(x)   (x)
 #  define RTC_UNLIKELY(x) (x)
+#  if defined(_M_X64) || defined(_M_ARM64)
+#    define RTC_ALIGN64 __declspec(align(64))
+#  else
+#    define RTC_ALIGN64
+#  endif
 static __forceinline uint64_t rtc_load_rlx64(const volatile uint64_t* p) { return *p; }
 static __forceinline void rtc_store_rlx64(volatile uint64_t* p, uint64_t v) { *p = v; }
 #else
 #  define RTC_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define RTC_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define RTC_ALIGN64      __attribute__((aligned(64)))
 #  define rtc_load_rlx64(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
 #  define rtc_store_rlx64(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
 #endif
@@ -122,12 +128,18 @@ static u64 time_t_to_tick(s64 t)
     return ((u64)t + PS3_UNIX_EPOCH_DIFF) * USEC_PER_SEC;
 }
 
-/* Convert PS3 tick to Unix time_t */
-static s64 tick_to_time_t(u64 tick)
+/* Convert PS3 tick to Unix time_t, reusing an already-computed tick/1e6. */
+static s64 tick_to_time_t_with_secs(u64 tick, u64 secs)
 {
     s64 bu = 0;
     if (blood_hybrid_rtc_tick_to_unix(tick, &bu)) return bu;
-    return (s64)(tick / USEC_PER_SEC) - (s64)PS3_UNIX_EPOCH_DIFF;
+    return (s64)secs - (s64)PS3_UNIX_EPOCH_DIFF;
+}
+
+/* Convert PS3 tick to Unix time_t */
+static s64 tick_to_time_t(u64 tick)
+{
+    return tick_to_time_t_with_secs(tick, tick / USEC_PER_SEC);
 }
 
 /* Fill CellRtcDateTime from struct tm + microseconds */
@@ -174,7 +186,7 @@ static void rtc_civil_from_unix_utc(s64 unix_sec, u32 usec,
                                     CellRtcDateTime* dt, int* out_wday)
 {
     s64 days = unix_sec / 86400;
-    s64 rem  = unix_sec % 86400;
+    s64 rem  = unix_sec - days * 86400;
     if (RTC_UNLIKELY(rem < 0)) { rem += 86400; days--; }
 
     u32 tod = (u32)rem;
@@ -242,7 +254,7 @@ static s64 rtc_unix_from_civil_utc(const CellRtcDateTime* dt)
 /* Compute local-minus-UTC offset in seconds for Unix timestamp `now_sec`.
  * Cached per minute bucket in a single relaxed-atomic 64-bit word (DST transitions
  * align on minute boundaries; eliminates 2x mktime + gmtime_r + localtime_r). */
-static uint64_t s_tz_offset_cache = 0;
+static RTC_ALIGN64 uint64_t s_tz_offset_cache = 0;
 
 static s64 rtc_local_utc_offset_for(s64 now_sec)
 {
@@ -362,8 +374,9 @@ s32 cellRtcGetCurrentClock(CellRtcDateTime* pClock, s32 iTimeZone)
         return CELL_EINVAL;
 
     u64 host_usec = get_host_time_usec();
-    s64 t = (s64)(host_usec / USEC_PER_SEC) + (s64)iTimeZone * 60;
-    u32 usec = (u32)(host_usec % USEC_PER_SEC);
+    u64 unix_sec = host_usec / USEC_PER_SEC;
+    u32 usec = (u32)(host_usec - unix_sec * USEC_PER_SEC);
+    s64 t = (s64)unix_sec + (s64)iTimeZone * 60;
 
     CellRtcDateTime dt;
     rtc_civil_from_unix_utc(t, usec, &dt, NULL);
@@ -377,8 +390,9 @@ s32 cellRtcGetCurrentClockLocalTime(CellRtcDateTime* pClock)
         return CELL_EINVAL;
 
     u64 host_usec = get_host_time_usec();
-    s64 t = (s64)(host_usec / USEC_PER_SEC);
-    u32 usec = (u32)(host_usec % USEC_PER_SEC);
+    u64 unix_sec = host_usec / USEC_PER_SEC;
+    u32 usec = (u32)(host_usec - unix_sec * USEC_PER_SEC);
+    s64 t = (s64)unix_sec;
     s64 offset_sec = rtc_local_utc_offset_for(t);
 
     CellRtcDateTime dt_l;
@@ -393,11 +407,11 @@ s32 cellRtcGetCurrentClockUtc(CellRtcDateTime* pClock)
         return CELL_EINVAL;
 
     u64 host_usec = get_host_time_usec();
-    s64 t = (s64)(host_usec / USEC_PER_SEC);
-    u32 usec = (u32)(host_usec % USEC_PER_SEC);
+    u64 unix_sec = host_usec / USEC_PER_SEC;
+    u32 usec = (u32)(host_usec - unix_sec * USEC_PER_SEC);
 
     CellRtcDateTime dt_u;
-    rtc_civil_from_unix_utc(t, usec, &dt_u, NULL);
+    rtc_civil_from_unix_utc((s64)unix_sec, usec, &dt_u, NULL);
     rtc_dt_write(pClock, &dt_u);
     return CELL_OK;
 }
@@ -689,8 +703,9 @@ s32 cellRtcSetTick(CellRtcDateTime* pDateTime, const CellRtcTick* pTick)
         return CELL_OK;
     }
 
-    u32 usec = (u32)(tick % USEC_PER_SEC);
-    s64 unix_time = tick_to_time_t(tick);
+    u64 secs = tick / USEC_PER_SEC;
+    u32 usec = (u32)(tick - secs * USEC_PER_SEC);
+    s64 unix_time = tick_to_time_t_with_secs(tick, secs);
 
     CellRtcDateTime dt_s;
     rtc_civil_from_unix_utc(unix_time, usec, &dt_s, NULL);

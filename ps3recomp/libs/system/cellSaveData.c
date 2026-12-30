@@ -46,20 +46,42 @@
 #  define HOST_STAT_T   struct stat
 #endif
 
+#ifdef _MSC_VER
+#  define SD_NOINLINE __declspec(noinline)
+#  define SD_LIKELY(x)   (x)
+#  define SD_UNLIKELY(x) (x)
+#else
+#  define SD_NOINLINE __attribute__((noinline))
+#  define SD_LIKELY(x)   __builtin_expect(!!(x), 1)
+#  define SD_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#endif
+
 /* ---------------------------------------------------------------------------
  * Internal helpers
  * -----------------------------------------------------------------------*/
 
 static char s_save_root[1024] = "./gamedata/dev_hdd0/home/00000001/savedata";
+static volatile int s_save_root_ready = 0;
+
+static SD_NOINLINE void savedata_log_save_root(const char* root)
+{
+    printf("[cellSaveData] v219 SAVEDATA_ROOT -> %s\n", root);
+}
+
 /* v219 SAVEDATA_ROOT=<dir>: use another savedata folder (the unattended CITY bench keeps its own save there, so the
  * player's saves are never read or written by a bench run). */
-static void save_root_init(void)
+static SD_NOINLINE void save_root_init_slow(void)
 {
-    static int done = 0;
-    if (done) return;
-    done = 1;
     const char* e = getenv("SAVEDATA_ROOT");
-    if (e && *e) { snprintf(s_save_root, sizeof s_save_root, "%s", e); printf("[cellSaveData] v219 SAVEDATA_ROOT -> %s\n", s_save_root); }
+    if (e && *e) {
+        snprintf(s_save_root, sizeof s_save_root, "%s", e);
+        savedata_log_save_root(s_save_root);
+    }
+    s_save_root_ready = 1;
+}
+static inline void save_root_init(void)
+{
+    if (SD_UNLIKELY(!s_save_root_ready)) save_root_init_slow();
 }
 
 /* Ensure directory (and parents) exist */
@@ -279,6 +301,94 @@ static s32 marshal_cbresult_read_result(uint32_t addr)
 #define SAVEDATA_FILEGET_SIZE   0x44u
 #define SAVEDATA_FILESET_SIZE   0x30u
 
+static SD_NOINLINE void savedata_log_scratch_fail(void)
+{
+    printf("[cellSaveData] scratch alloc failed\n");
+}
+
+static SD_NOINLINE void savedata_log_stat_dispatch(uint32_t func_opd, uint32_t cb_ea,
+                                                   uint32_t get_ea, uint32_t set_ea,
+                                                   int is_new, uint32_t userdata_ea)
+{
+    printf("[cellSaveData] dispatching funcStat OPD=0x%08X (cb=0x%X get=0x%X set=0x%X, isNew=%d, userdata=0x%08X)\n",
+           func_opd, cb_ea, get_ea, set_ea, is_new, userdata_ea);
+}
+
+static SD_NOINLINE void savedata_log_stat_result(s32 result)
+{
+    printf("[cellSaveData] funcStat returned cbResult.result=%d\n", result);
+}
+
+static SD_NOINLINE void savedata_log_select_dispatch(const char* who, uint32_t func_opd,
+                                                     uint32_t dirCount, uint32_t listed)
+{
+    printf("[cellSaveData] dispatching %s OPD=0x%08X (dirNum=%u listed=%u)%c",
+           who, func_opd, dirCount, listed, 10);
+}
+
+static SD_NOINLINE void savedata_log_select_result(const char* who, s32 result,
+                                                   uint32_t fixed_n, int has_new,
+                                                   const char* selected)
+{
+    printf("[cellSaveData] %s returned cbResult.result=%d fixed=%u newData=%s -> '%s'%c",
+           who, result, fixed_n, has_new ? "yes" : "no", selected, 10);
+}
+
+static SD_NOINLINE void savedata_log_exec_begin(int is_save, const char* dirName, int is_new)
+{
+    printf("[cellSaveData] %s dir='%s' (new=%d)\n",
+           is_save ? "SAVE" : "LOAD", dirName, is_new);
+}
+
+static SD_NOINLINE void savedata_log_stat_error(s32 result)
+{
+    printf("[cellSaveData] stat callback returned error %d\n", result);
+}
+
+static SD_NOINLINE void savedata_log_file_op(const CellSaveDataFileSet* fileSet, s32 exc)
+{
+    printf("[cellSaveData] file op=%u type=%u name='%s' off=%u size=%u buf=%u -> %d\n",
+           fileSet->fileOperation, fileSet->fileType,
+           fileSet->fileName ? fileSet->fileName : "", fileSet->fileOffset,
+           fileSet->fileSize, fileSet->fileBufSize, exc);
+}
+
+static SD_NOINLINE void savedata_log_exec_complete(int is_save, const char* dirName)
+{
+    printf("[cellSaveData] %s complete for '%s'\n",
+           is_save ? "SAVE" : "LOAD", dirName);
+}
+
+static SD_NOINLINE void savedata_log_file_open_fail(const char* what, const char* path)
+{
+    printf("[cellSaveData] file %s: cannot open '%s'\n", what, path);
+}
+
+static SD_NOINLINE void savedata_log_fixed_call(uint32_t funcFixed, u32 listed, u32 count)
+{
+    printf("[cellSaveData] savedata_fixed: calling funcFixed=0x%08X (%u dirs listed of %u)\n",
+           funcFixed, listed, count);
+}
+
+static SD_NOINLINE void savedata_log_fixed_result(s32 result)
+{
+    printf("[cellSaveData] savedata_fixed: funcFixed returned cbresult=%d\n", result);
+}
+
+static SD_NOINLINE void savedata_log_fixed_reject(s32 result, u32 listed, u32 count,
+                                                  u32 prefix_ea, const char* root)
+{
+    printf("[cellSaveData] savedata_fixed: cbresult=%d listed=%u/%u prefix='%s' root='%s'\n",
+           result, listed, count,
+           prefix_ea ? (const char*)(vm_base + prefix_ea) : "", root);
+}
+
+static SD_NOINLINE void savedata_log_fixed_proceed(const char* directory, u32 listed)
+{
+    printf("[cellSaveData] %s: proceeding with dir='%s' (%u listed)\n",
+           "savedata_fixed", directory, listed);
+}
+
 /* Preserve callback-updated userdata and read the requested operation back
  * before scratch is reused. FileGet reports the previous operation's byte count. */
 static s32 dispatch_func_file(uint32_t func_opd, uint32_t* userdata_ea,
@@ -346,7 +456,7 @@ static s32 dispatch_func_stat_full(uint32_t func_opd, int is_new, const char* di
     uint32_t get_ea = scratch_alloc(SAVEDATA_STATGET_SIZE);
     uint32_t set_ea = scratch_alloc(SAVEDATA_STATSET_SIZE);
     if (!cb_ea || !get_ea || !set_ea) {
-        printf("[cellSaveData] scratch alloc failed\n");
+        savedata_log_scratch_fail();
         return CELL_SAVEDATA_CBRESULT_ERR_FAILURE;
     }
 
@@ -379,8 +489,7 @@ static s32 dispatch_func_stat_full(uint32_t func_opd, int is_new, const char* di
     }
     /* StatSet zero-init by scratch_alloc */
 
-    printf("[cellSaveData] dispatching funcStat OPD=0x%08X (cb=0x%X get=0x%X set=0x%X, isNew=%d, userdata=0x%08X)\n",
-           func_opd, cb_ea, get_ea, set_ea, is_new, *userdata_ea);
+    savedata_log_stat_dispatch(func_opd, cb_ea, get_ea, set_ea, is_new, *userdata_ea);
     g_ps3_guest_caller(func_opd, cb_ea, get_ea, set_ea, 0, 0, 0, 0, 0);
 
     *userdata_ea = vm_read32(cb_ea + 16);
@@ -391,7 +500,7 @@ static s32 dispatch_func_stat_full(uint32_t func_opd, int is_new, const char* di
         output->indicator = NULL;
     }
     s32 result = marshal_cbresult_read_result(cb_ea);
-    printf("[cellSaveData] funcStat returned cbResult.result=%d\n", result);
+    savedata_log_stat_result(result);
     return result;
 }
 
@@ -458,8 +567,7 @@ static s32 dispatch_func_select(uint32_t func_opd, const CellSaveDataDirList* di
     vm_write32(get_ea + 4, listed);          /* dirListNum */
     vm_write32(get_ea + 8, listed ? buf_ea : 0);
 
-    printf("[cellSaveData] dispatching %s OPD=0x%08X (dirNum=%u listed=%u)%c",
-           who, func_opd, dirCount, listed, 10);
+    savedata_log_select_dispatch(who, func_opd, dirCount, listed);
     g_ps3_guest_caller(func_opd, cb_ea, get_ea, set_ea, 0, 0, 0, 0, 0);
 
     s32 result = marshal_cbresult_read_result(cb_ea);
@@ -478,8 +586,7 @@ static s32 dispatch_func_select(uint32_t func_opd, const CellSaveDataDirList* di
         }
         selected[63] = '\0';
     }
-    printf("[cellSaveData] %s returned cbResult.result=%d fixed=%u newData=%s -> '%s'%c",
-           who, result, fixed_n, new_name ? "yes" : "no", selected, 10);
+    savedata_log_select_result(who, result, fixed_n, new_name != 0, selected);
     return result;
 }
 
@@ -810,7 +917,7 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
     case CELL_SAVEDATA_FILEOP_READ: {
         FILE* fp = fopen(file_path, "rb");
         if (!fp) {
-            printf("[cellSaveData] file read: cannot open '%s'\n", file_path);
+            savedata_log_file_open_fail("read", file_path);
             return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
         }
         if (set->fileOffset > 0) {
@@ -846,7 +953,7 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
             if (!fp) fp = fopen(file_path, "wb");
         }
         if (!fp) {
-            printf("[cellSaveData] file write: cannot open '%s'\n", file_path);
+            savedata_log_file_open_fail("write", file_path);
             return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
         }
         if (set->fileOffset > 0) {
@@ -960,8 +1067,7 @@ static s32 savedata_execute(const char* dirName, int is_save,
     int has_hst = 0;
     int is_new = !savedata_probe_save(save_path, &hst, &has_hst);
 
-    printf("[cellSaveData] %s dir='%s' (new=%d)\n",
-           is_save ? "SAVE" : "LOAD", dirName, is_new);
+    savedata_log_exec_begin(is_save, dirName, is_new);
 
     /* If loading and directory doesn't exist, it's not an error -
        the stat callback will see isNewData=1 and can handle it */
@@ -1035,7 +1141,7 @@ static s32 savedata_execute(const char* dirName, int is_save,
                          dirName, &callback_userdata, &statGet, &statSet);
 
     if (cbResult.result < 0) {
-        printf("[cellSaveData] stat callback returned error %d\n", cbResult.result);
+        savedata_log_stat_error(cbResult.result);
         free(fileList);
         if (cbResult.result == CELL_SAVEDATA_CBRESULT_ERR_NODATA)
             return CELL_SAVEDATA_ERROR_NODATA;
@@ -1061,10 +1167,7 @@ static s32 savedata_execute(const char* dirName, int is_save,
                                                  &callback_userdata, exc_size, &fileSet);
             if (cbResult.result != CELL_SAVEDATA_CBRESULT_OK_NEXT) break;
             s32 exc = process_file_op(save_path, &fileSet);
-            printf("[cellSaveData] file op=%u type=%u name='%s' off=%u size=%u buf=%u -> %d\n",
-                   fileSet.fileOperation, fileSet.fileType,
-                   fileSet.fileName ? fileSet.fileName : "", fileSet.fileOffset,
-                   fileSet.fileSize, fileSet.fileBufSize, exc);
+            savedata_log_file_op(&fileSet, exc);
             if (exc < 0) { free(fileList); return exc; }
             exc_size = (u32)exc;
         }
@@ -1078,8 +1181,7 @@ static s32 savedata_execute(const char* dirName, int is_save,
         return CELL_SAVEDATA_ERROR_CBRESULT;
     }
 
-    printf("[cellSaveData] %s complete for '%s'\n",
-           is_save ? "SAVE" : "LOAD", dirName);
+    savedata_log_exec_complete(is_save, dirName);
     return CELL_OK;
 }
 
@@ -1240,7 +1342,7 @@ s32 cellSaveDataListLoad2(u32 version, CellSaveDataSetList* setList,
  * cellSaveDataFixedLoad2 and repeatedly offers to cancel the load; naming the
  * branch is the difference between that and a day of bisecting. Diagnostic
  * only -- the value returned is unchanged. */
-static void savedata_reject_log(const char* fn, const char* why, int rc)
+static SD_NOINLINE void savedata_reject_log(const char* fn, const char* why, int rc)
 {
     printf("[cellSaveData] %s: %s (rc=0x%08X)\n", fn, why, (unsigned)rc);
 }
@@ -1276,10 +1378,10 @@ static s32 savedata_fixed(int is_save, CellSaveDataSetList* setList,
     vm_write32(get, count); vm_write32(get + 4, listed); vm_write32(get + 8, list);
     if (listed) memcpy(vm_base + list, dirs, listed * 48);
     free(dirs);
-    printf("[cellSaveData] savedata_fixed: calling funcFixed=0x%08X (%u dirs listed of %u)\n", (u32)(uintptr_t)funcFixed, listed, count);
+    savedata_log_fixed_call((u32)(uintptr_t)funcFixed, listed, count);
     g_ps3_guest_caller((u32)(uintptr_t)funcFixed, cb, get, set, 0, 0, 0, 0, 0);
-    printf("[cellSaveData] savedata_fixed: funcFixed returned cbresult=%d\n", (s32)marshal_cbresult_read_result(cb));
     s32 result = marshal_cbresult_read_result(cb);
+    savedata_log_fixed_result(result);
     if (result == CELL_SAVEDATA_CBRESULT_OK_LAST ||
         result == CELL_SAVEDATA_CBRESULT_OK_LAST_NOCONFIRM) return CELL_OK;
     if (result != CELL_SAVEDATA_CBRESULT_OK_NEXT) {
@@ -1295,9 +1397,7 @@ static s32 savedata_fixed(int is_save, CellSaveDataSetList* setList,
         case CELL_SAVEDATA_CBRESULT_ERR_NODATA:  w = "funcFixed: ERR_NODATA -- it found nothing it wanted in our dirList"; break;
         case CELL_SAVEDATA_CBRESULT_ERR_INVALID: w = "funcFixed: ERR_INVALID"; break;
         }
-        printf("[cellSaveData] savedata_fixed: cbresult=%d listed=%u/%u prefix='%s' root='%s'\n",
-               result, listed, count,
-               prefix ? (const char*)(vm_base + prefix) : "", s_save_root);
+        savedata_log_fixed_reject(result, listed, count, prefix, s_save_root);
         SAVEDATA_REJECT(CELL_SAVEDATA_ERROR_CBRESULT, w);
     }
     if (!funcStat)
@@ -1313,8 +1413,7 @@ static s32 savedata_fixed(int is_save, CellSaveDataSetList* setList,
     /* The selected string may be inside callback scratch, reused by funcStat. */
     char directory[CELL_SAVEDATA_DIRNAME_SIZE];
     memcpy(directory, name, len + 1);
-    printf("[cellSaveData] %s: proceeding with dir='%s' (%u listed)\n",
-           __func__, directory, listed);
+    savedata_log_fixed_proceed(directory, listed);
     return savedata_execute(directory, is_save, setBuf, funcStat, funcFile,
                             (void*)(uintptr_t)vm_read32(cb + 16));
 }
@@ -1590,23 +1689,35 @@ extern void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_
  * parameter save area shadowing r3.. one doubleword each -> arg9 at SP+112. */
 #define SAVEDATA_ARG9_SP_OFF 112u
 
-static uint32_t savedata_arg9(ppu_context* ctx)
+static SD_NOINLINE uint32_t savedata_arg9_offset(void)
 {
-    uint32_t sp = (uint32_t)ctx->gpr[1];
     static int off = -1;
     if (off < 0) {
         const char* e = getenv("PS3_SAVEDATA_ARG9_OFF");
         off = e ? (int)strtol(e, NULL, 0) : (int)SAVEDATA_ARG9_SP_OFF;
     }
-    { static int dumped = 0;
-      if (!dumped) { dumped = 1;
-        printf("[cellSaveData] caller SP=0x%08X param-save-area window:\n", sp);
-        for (uint32_t o = 48; o <= 136; o += 8)
-            printf("    SP+%3u = 0x%016llX%s\n", o,
-                   (unsigned long long)vm_read64(sp + o),
-                   o == (uint32_t)off ? "   <- taking as arg9 (userdata)" : "");
-      } }
-    return (uint32_t)vm_read64(sp + (uint32_t)off);
+    return (uint32_t)off;
+}
+
+static SD_NOINLINE void savedata_dump_param_window(uint32_t sp, uint32_t off)
+{
+    printf("[cellSaveData] caller SP=0x%08X param-save-area window:\n", sp);
+    for (uint32_t o = 48; o <= 136; o += 8)
+        printf("    SP+%3u = 0x%016llX%s\n", o,
+               (unsigned long long)vm_read64(sp + o),
+               o == off ? "   <- taking as arg9 (userdata)" : "");
+}
+
+static uint32_t savedata_arg9(ppu_context* ctx)
+{
+    uint32_t sp = (uint32_t)ctx->gpr[1];
+    uint32_t off = savedata_arg9_offset();
+    static int dumped = 0;
+    if (!dumped) {
+        dumped = 1;
+        savedata_dump_param_window(sp, off);
+    }
+    return (uint32_t)vm_read64(sp + off);
 }
 
 static void hle_cellSaveDataUserAutoLoad(ppu_context* ctx)

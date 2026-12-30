@@ -9,6 +9,7 @@
 #include "sysPrxForUser.h"
 #include <ps3emu/guest_call.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_write32: translate + byte-swap */
+#include "../../runtime/ps3_log.h"          /* ps3_log_verbose: gate high-volume diagnostics */
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -23,6 +24,14 @@
 #include <unistd.h>
 #include <sched.h>
 #include <errno.h>   /* ETIMEDOUT: its value differs per host, so never inline it */
+#endif
+
+#ifdef _MSC_VER
+#define HLE_SYS_NOINLINE    __declspec(noinline)
+#define HLE_SYS_FORCEINLINE __forceinline
+#else
+#define HLE_SYS_NOINLINE    __attribute__((noinline))
+#define HLE_SYS_FORCEINLINE __attribute__((always_inline)) inline
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -90,45 +99,6 @@ typedef struct {
 
 static LwCondSlot s_lwcond[MAX_LWCOND];
 static u32 s_lwcond_next = 0;
-
-/* ---------------------------------------------------------------------------
- * Internal: Thread table
- * -----------------------------------------------------------------------*/
-#define MAX_PRX_THREADS 64
-
-typedef struct {
-    int in_use;
-    u64 thread_id;
-    sys_ppu_thread_entry_t entry;
-    u64 arg;
-    u64 exitcode;
-    int joined;
-    int detached;
-#ifdef _WIN32
-    HANDLE handle;
-#else
-    pthread_t pt;
-#endif
-} PrxThreadSlot;
-
-static PrxThreadSlot s_threads[MAX_PRX_THREADS];
-static u64 s_next_thread_id = 0x10000; /* start high to avoid collision with sys_ppu_thread */
-
-#ifdef _WIN32
-static DWORD WINAPI prx_thread_entry(LPVOID param)
-{
-    PrxThreadSlot* t = (PrxThreadSlot*)param;
-    t->entry(t->arg);
-    return 0;
-}
-#else
-static void* prx_thread_entry(void* param)
-{
-    PrxThreadSlot* t = (PrxThreadSlot*)param;
-    t->entry(t->arg);
-    return NULL;
-}
-#endif
 
 /* ---------------------------------------------------------------------------
  * Internal: Heap table
@@ -393,14 +363,6 @@ extern unsigned char s_coh_bitmap[];
 extern unsigned char g_rsx_watch_pg[];
 extern void rsx_watch_on_write(uint32_t, uint32_t);
 
-#ifdef _MSC_VER
-#define HLE_SYS_NOINLINE    __declspec(noinline)
-#define HLE_SYS_FORCEINLINE __forceinline
-#else
-#define HLE_SYS_NOINLINE    __attribute__((noinline))
-#define HLE_SYS_FORCEINLINE __attribute__((always_inline)) inline
-#endif
-
 static int s_hle_dep_on = -1;
 static inline int hle_dep_trace_on(void)
 {
@@ -652,8 +614,8 @@ extern u8* vm_base;  /* for guest-address diagnostics in the boot log */
 
 /* Allocation is shared by explicit creation and the guest's static
  * initializer path. The caller holds s_slot_lock across the guest slot write. */
-static s32 lwmutex_register_locked(sys_lwmutex_t_hle* lwmutex,
-                                  const sys_lwmutex_attribute_t* attr)
+static HLE_SYS_NOINLINE s32 lwmutex_register_locked(sys_lwmutex_t_hle* lwmutex,
+                                                    const sys_lwmutex_attribute_t* attr)
 {
     u32 idx = s_lwmutex_next;
     for (u32 i = 0; i < MAX_LWMUTEX; i++) {
@@ -709,6 +671,10 @@ s32 sys_ppu_thread_once(u32 once_ctrl_ea, u32 init_opd)
     if (!once_ctrl_ea)
         return (s32)CELL_EINVAL;
 
+    /* Once already completed, the common repeated call needs no lock. */
+    if (__builtin_expect(vm_read32(once_ctrl_ea) != 0, 1))
+        return CELL_OK;
+
     slot_lock();
     const int first = (vm_read32(once_ctrl_ea) == 0);
     if (first)
@@ -736,13 +702,33 @@ s32 sys_lwmutex_create(sys_lwmutex_t_hle* lwmutex, const sys_lwmutex_attribute_t
     return rc;
 }
 
-/* Match the existing game runtime's static-initializer support. Such a
- * mutex has flags in attribute but has never called the create import.
- * Serialize the first use so competing threads share one host mutex. */
-static s32 lwmutex_ensure_registered(sys_lwmutex_t_hle* lwmutex)
+static int32_t s_flow_lockok = -1;
+static HLE_SYS_NOINLINE s32 lwmutex_lock_invalid(sys_lwmutex_t_hle* lwmutex, u32 slot)
 {
-    if (__builtin_expect(__atomic_load_n(&lwmutex->sleep_queue, __ATOMIC_ACQUIRE) != 0u, 1))
-        return CELL_OK;
+#ifdef _WIN32
+    printf("[sysPrxForUser] sys_lwmutex_lock FAIL guest=0x%08X "
+           "sleep_queue=0x%08X (%s) [host tid %lu] -> ESRCH\n",
+           YZ_GUEST_ADDR(lwmutex), lwmutex->sleep_queue,
+           slot >= MAX_LWMUTEX ? "bad slot" : "slot not in use",
+           GetCurrentThreadId());
+#else
+    printf("[sysPrxForUser] sys_lwmutex_lock FAIL guest=0x%08X "
+           "sleep_queue=0x%08X (%s) -> ESRCH\n",
+           YZ_GUEST_ADDR(lwmutex), lwmutex->sleep_queue,
+           slot >= MAX_LWMUTEX ? "bad slot" : "slot not in use");
+#endif
+    int32_t lk = __atomic_load_n(&s_flow_lockok, __ATOMIC_RELAXED);
+    if (__builtin_expect(lk < 0, 0)) {
+        lk = getenv("FLOW_LOCKOK") ? 1 : 0;
+        __atomic_store_n(&s_flow_lockok, lk, __ATOMIC_RELAXED);
+    }
+    /* diag: treat uninit lwmutex as acquired, see if boot proceeds */
+    if (lk) return CELL_OK;
+    return CELL_ESRCH;
+}
+
+static HLE_SYS_NOINLINE s32 lwmutex_ensure_registered_slow(sys_lwmutex_t_hle* lwmutex)
+{
     slot_lock();
     s32 rc = CELL_OK;
     if (!lwmutex->sleep_queue) {
@@ -752,6 +738,32 @@ static s32 lwmutex_ensure_registered(sys_lwmutex_t_hle* lwmutex)
     }
     slot_unlock();
     return rc;
+}
+
+/* Match the existing game runtime's static-initializer support. Such a
+ * mutex has flags in attribute but has never called the create import.
+ * Serialize the first use so competing threads share one host mutex. */
+static inline s32 lwmutex_ensure_registered(sys_lwmutex_t_hle* lwmutex)
+{
+    if (__builtin_expect(__atomic_load_n(&lwmutex->sleep_queue, __ATOMIC_ACQUIRE) != 0u, 1))
+        return CELL_OK;
+    return lwmutex_ensure_registered_slow(lwmutex);
+}
+
+static HLE_SYS_NOINLINE void lwmutex_destroy_log_entry(sys_lwmutex_t_hle* lwmutex)
+{
+#ifdef _WIN32
+    printf("[sysPrxForUser] sys_lwmutex_destroy(guest=0x%08X) [host tid %lu]\n",
+           lwmutex ? YZ_GUEST_ADDR(lwmutex) : 0, GetCurrentThreadId());
+#else
+    printf("[sysPrxForUser] sys_lwmutex_destroy(guest=0x%08X)\n",
+           lwmutex ? YZ_GUEST_ADDR(lwmutex) : 0);
+#endif
+}
+
+static HLE_SYS_NOINLINE void lwmutex_destroy_log(const char* msg)
+{
+    printf("[sysPrxForUser] sys_lwmutex_destroy -> %s\n", msg);
 }
 
 s32 sys_lwmutex_lock(sys_lwmutex_t_hle* lwmutex, u64 timeout)
@@ -764,33 +776,23 @@ s32 sys_lwmutex_lock(sys_lwmutex_t_hle* lwmutex, u64 timeout)
     if (rc != CELL_OK) return rc;
 
     u32 slot = lwmutex->sleep_queue - 1;
-    if (slot >= MAX_LWMUTEX || !s_lwmutex[slot].in_use) {
-#ifdef _WIN32
-        printf("[sysPrxForUser] sys_lwmutex_lock FAIL guest=0x%08X "
-               "sleep_queue=0x%08X (%s) [host tid %lu] -> ESRCH\n",
-               YZ_GUEST_ADDR(lwmutex), lwmutex->sleep_queue,
-               slot >= MAX_LWMUTEX ? "bad slot" : "slot not in use",
-               GetCurrentThreadId());
-#else
-        printf("[sysPrxForUser] sys_lwmutex_lock FAIL guest=0x%08X "
-               "sleep_queue=0x%08X (%s) -> ESRCH\n",
-               YZ_GUEST_ADDR(lwmutex), lwmutex->sleep_queue,
-               slot >= MAX_LWMUTEX ? "bad slot" : "slot not in use");
-#endif
-        { extern char* getenv(const char*); static int _lk=-1; if(_lk<0)_lk=getenv("FLOW_LOCKOK")?1:0;
-          if(_lk) return CELL_OK; }   /* diag: treat uninit lwmutex as acquired, see if boot proceeds */
-        return CELL_ESRCH;
-    }
+    if (__builtin_expect(slot >= MAX_LWMUTEX || !s_lwmutex[slot].in_use, 0))
+        return lwmutex_lock_invalid(lwmutex, slot);
+    LwMutexSlot* m = &s_lwmutex[slot];
 
 #ifdef _WIN32
-    if (!TryEnterCriticalSection(&s_lwmutex[slot].cs)) {
-        fprintf(stderr, "[LWMTX] tid %lu BLOCKING on lwmutex slot %u (guest 0x%08X)\n",
-                GetCurrentThreadId(), slot, YZ_GUEST_ADDR(lwmutex));
-        EnterCriticalSection(&s_lwmutex[slot].cs);
-        fprintf(stderr, "[LWMTX] tid %lu acquired slot %u\n", GetCurrentThreadId(), slot);
+    if (!TryEnterCriticalSection(&m->cs)) {
+        if (__builtin_expect(ps3_log_verbose(), 0)) {
+            fprintf(stderr, "[LWMTX] tid %lu BLOCKING on lwmutex slot %u (guest 0x%08X)\n",
+                    GetCurrentThreadId(), slot, YZ_GUEST_ADDR(lwmutex));
+        }
+        EnterCriticalSection(&m->cs);
+        if (__builtin_expect(ps3_log_verbose(), 0)) {
+            fprintf(stderr, "[LWMTX] tid %lu acquired slot %u\n", GetCurrentThreadId(), slot);
+        }
     }
 #else
-    pthread_mutex_lock(&s_lwmutex[slot].mtx);
+    pthread_mutex_lock(&m->mtx);
 #endif
 
     lwmutex->lock_var = 1;
@@ -807,14 +809,15 @@ s32 sys_lwmutex_trylock(sys_lwmutex_t_hle* lwmutex)
     if (rc != CELL_OK) return rc;
 
     u32 slot = lwmutex->sleep_queue - 1;
-    if (slot >= MAX_LWMUTEX || !s_lwmutex[slot].in_use)
+    if (__builtin_expect(slot >= MAX_LWMUTEX || !s_lwmutex[slot].in_use, 0))
         return CELL_ESRCH;
+    LwMutexSlot* m = &s_lwmutex[slot];
 
 #ifdef _WIN32
-    if (!TryEnterCriticalSection(&s_lwmutex[slot].cs))
+    if (!TryEnterCriticalSection(&m->cs))
         return CELL_EBUSY;
 #else
-    if (pthread_mutex_trylock(&s_lwmutex[slot].mtx) != 0)
+    if (pthread_mutex_trylock(&m->mtx) != 0)
         return CELL_EBUSY;
 #endif
 
@@ -829,17 +832,18 @@ s32 sys_lwmutex_unlock(sys_lwmutex_t_hle* lwmutex)
     if (!lwmutex) return CELL_EFAULT;
 
     u32 slot = lwmutex->sleep_queue - 1;
-    if (slot >= MAX_LWMUTEX || !s_lwmutex[slot].in_use)
+    if (__builtin_expect(slot >= MAX_LWMUTEX || !s_lwmutex[slot].in_use, 0))
         return CELL_ESRCH;
+    LwMutexSlot* m = &s_lwmutex[slot];
 
     lwmutex->recursive_count--;
     if (lwmutex->recursive_count == 0)
         lwmutex->lock_var = 0;
 
 #ifdef _WIN32
-    LeaveCriticalSection(&s_lwmutex[slot].cs);
+    LeaveCriticalSection(&m->cs);
 #else
-    pthread_mutex_unlock(&s_lwmutex[slot].mtx);
+    pthread_mutex_unlock(&m->mtx);
 #endif
     return CELL_OK;
 }
@@ -847,19 +851,15 @@ s32 sys_lwmutex_unlock(sys_lwmutex_t_hle* lwmutex)
 s32 sys_lwmutex_destroy(sys_lwmutex_t_hle* lwmutex)
 {
     YZ_XLAT(lwmutex, sys_lwmutex_t_hle*);
-#ifdef _WIN32
-    printf("[sysPrxForUser] sys_lwmutex_destroy(guest=0x%08X) [host tid %lu]\n",
-           lwmutex ? YZ_GUEST_ADDR(lwmutex) : 0, GetCurrentThreadId());
-#else
-    printf("[sysPrxForUser] sys_lwmutex_destroy(guest=0x%08X)\n",
-           lwmutex ? YZ_GUEST_ADDR(lwmutex) : 0);
-#endif
+    if (__builtin_expect(ps3_log_verbose(), 0))
+        lwmutex_destroy_log_entry(lwmutex);
 
     if (!lwmutex) return CELL_EFAULT;
 
     u32 slot = lwmutex->sleep_queue - 1;
     if (slot >= MAX_LWMUTEX || !s_lwmutex[slot].in_use) {
-        printf("[sysPrxForUser] sys_lwmutex_destroy -> ESRCH\n");
+        if (__builtin_expect(ps3_log_verbose(), 0))
+            lwmutex_destroy_log("ESRCH");
         return CELL_ESRCH;   /* already destroyed / never created */
     }
 
@@ -868,7 +868,8 @@ s32 sys_lwmutex_destroy(sys_lwmutex_t_hle* lwmutex)
      * from: the EBUSY keeps the lock (and the heap) alive. */
 #ifdef _WIN32
     if (!TryEnterCriticalSection(&s_lwmutex[slot].cs)) {
-        printf("[sysPrxForUser] sys_lwmutex_destroy -> EBUSY\n");
+        if (__builtin_expect(ps3_log_verbose(), 0))
+            lwmutex_destroy_log("EBUSY");
         return CELL_EBUSY;
     }
     LeaveCriticalSection(&s_lwmutex[slot].cs);
@@ -882,7 +883,8 @@ s32 sys_lwmutex_destroy(sys_lwmutex_t_hle* lwmutex)
     s_lwmutex[slot].in_use = 0;
 
     memset(lwmutex, 0, sizeof(*lwmutex));
-    printf("[sysPrxForUser] sys_lwmutex_destroy -> OK\n");
+    if (__builtin_expect(ps3_log_verbose(), 0))
+        lwmutex_destroy_log("OK");
     return CELL_OK;
 }
 
@@ -890,14 +892,30 @@ s32 sys_lwmutex_destroy(sys_lwmutex_t_hle* lwmutex)
  * Lightweight condition variable
  * -----------------------------------------------------------------------*/
 
+static HLE_SYS_NOINLINE void lwcond_create_log(const char* name)
+{
+    printf("[sysPrxForUser] sys_lwcond_create(name='%.8s')\n",
+           name ? name : "???");
+}
+
+static HLE_SYS_NOINLINE void lwcond_wait_log(u64 timeout)
+{
+    fprintf(stderr, "[WAIT] lwcond_wait(timeout=%llu)\n", (unsigned long long)timeout);
+}
+
+static HLE_SYS_NOINLINE void lwcond_destroy_log(void)
+{
+    printf("[sysPrxForUser] sys_lwcond_destroy()\n");
+}
+
 s32 sys_lwcond_create(sys_lwcond_t_hle* lwcond, sys_lwmutex_t_hle* lwmutex,
                       const sys_lwcond_attribute_t* attr)
 {
     YZ_XLAT(lwcond, sys_lwcond_t_hle*);
     YZ_XLAT(lwmutex, sys_lwmutex_t_hle*);
     YZ_XLAT(attr, const sys_lwcond_attribute_t*);
-    printf("[sysPrxForUser] sys_lwcond_create(name='%.8s')\n",
-           attr ? attr->name : "???");
+    if (__builtin_expect(ps3_log_verbose(), 0))
+        lwcond_create_log(attr ? attr->name : "???");
 
     if (!lwcond || !lwmutex)
         return CELL_EFAULT;
@@ -964,21 +982,23 @@ s32 sys_lwcond_signal_all(sys_lwcond_t_hle* lwcond)
 s32 sys_lwcond_wait(sys_lwcond_t_hle* lwcond, u64 timeout)
 {
     YZ_XLAT(lwcond, sys_lwcond_t_hle*);
-    fprintf(stderr, "[WAIT] lwcond_wait(timeout=%llu)\n", (unsigned long long)timeout);
+    if (__builtin_expect(ps3_log_verbose(), 0))
+        lwcond_wait_log(timeout);
     if (!lwcond) return CELL_EFAULT;
 
     u32 cslot = lwcond->lwcond_queue - 1;
-    if (cslot >= MAX_LWCOND || !s_lwcond[cslot].in_use)
+    if (__builtin_expect(cslot >= MAX_LWCOND || !s_lwcond[cslot].in_use, 0))
         return CELL_ESRCH;
+    LwCondSlot* c = &s_lwcond[cslot];
 
-    u32 mslot = s_lwcond[cslot].lwmutex_id;
-    if (mslot >= MAX_LWMUTEX || !s_lwmutex[mslot].in_use)
+    u32 mslot = c->lwmutex_id;
+    if (__builtin_expect(mslot >= MAX_LWMUTEX || !s_lwmutex[mslot].in_use, 0))
         return CELL_ESRCH;
+    LwMutexSlot* m = &s_lwmutex[mslot];
 
 #ifdef _WIN32
     DWORD ms = (timeout == 0) ? INFINITE : (DWORD)(timeout / 1000);
-    if (!SleepConditionVariableCS(&s_lwcond[cslot].cv,
-                                   &s_lwmutex[mslot].cs, ms))
+    if (!SleepConditionVariableCS(&c->cv, &m->cs, ms))
     {
         if (GetLastError() == ERROR_TIMEOUT)
             return CELL_ETIMEDOUT;
@@ -986,18 +1006,19 @@ s32 sys_lwcond_wait(sys_lwcond_t_hle* lwcond, u64 timeout)
     }
 #else
     if (timeout == 0) {
-        pthread_cond_wait(&s_lwcond[cslot].cv, &s_lwmutex[mslot].mtx);
+        pthread_cond_wait(&c->cv, &m->mtx);
     } else {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_sec += (time_t)(timeout / 1000000);
-        ts.tv_nsec += (long)((timeout % 1000000) * 1000);
+        u64 add_sec = timeout / 1000000ULL;
+        long add_nsec = (long)((timeout - add_sec * 1000000ULL) * 1000ULL);
+        ts.tv_sec += (time_t)add_sec;
+        ts.tv_nsec += add_nsec;
         if (ts.tv_nsec >= 1000000000L) {
             ts.tv_sec++;
             ts.tv_nsec -= 1000000000L;
         }
-        int rc = pthread_cond_timedwait(&s_lwcond[cslot].cv,
-                                         &s_lwmutex[mslot].mtx, &ts);
+        int rc = pthread_cond_timedwait(&c->cv, &m->mtx, &ts);
         /* ETIMEDOUT, not the 110 that was written here: 110 is Linux's value
          * and Darwin's is 60, so on macOS a real timeout fell through and the
          * guest was told CELL_OK -- that its condition had been signalled. A
@@ -1013,7 +1034,8 @@ s32 sys_lwcond_wait(sys_lwcond_t_hle* lwcond, u64 timeout)
 s32 sys_lwcond_destroy(sys_lwcond_t_hle* lwcond)
 {
     YZ_XLAT(lwcond, sys_lwcond_t_hle*);
-    printf("[sysPrxForUser] sys_lwcond_destroy()\n");
+    if (__builtin_expect(ps3_log_verbose(), 0))
+        lwcond_destroy_log();
 
     if (!lwcond) return CELL_EFAULT;
 
@@ -1033,13 +1055,19 @@ s32 sys_lwcond_destroy(sys_lwcond_t_hle* lwcond)
  * Heap management (wraps malloc)
  * -----------------------------------------------------------------------*/
 
+static HLE_SYS_NOINLINE void heap_create_log(u32 size)
+{
+    if (ps3_log_verbose())
+        printf("[sysPrxForUser] sys_heap_create_heap(size=%u)\n", size);
+}
+
 s32 sys_heap_create_heap(sys_heap_t* heap, u32 start_addr, u32 size,
                           u32 flags, void* alloc_func, void* free_func)
 {
     (void)start_addr; (void)size; (void)flags;
     (void)alloc_func; (void)free_func;
 
-    printf("[sysPrxForUser] sys_heap_create_heap(size=%u)\n", size);
+    heap_create_log(size);
 
     if (!heap) return CELL_EFAULT;
 
@@ -1054,9 +1082,15 @@ s32 sys_heap_create_heap(sys_heap_t* heap, u32 start_addr, u32 size,
     return CELL_ENOMEM;
 }
 
+static HLE_SYS_NOINLINE void heap_destroy_log(u32 heap)
+{
+    if (ps3_log_verbose())
+        printf("[sysPrxForUser] sys_heap_destroy_heap(id=%u)\n", heap);
+}
+
 s32 sys_heap_destroy_heap(sys_heap_t heap)
 {
-    printf("[sysPrxForUser] sys_heap_destroy_heap(id=%u)\n", heap);
+    heap_destroy_log(heap);
 
     for (int i = 0; i < MAX_HEAPS; i++) {
         if (s_heaps[i].in_use && s_heaps[i].id == heap) {
@@ -1099,6 +1133,34 @@ s32 sys_heap_destroy_heap(sys_heap_t heap)
 static u32 s_heap_bump = 0;
 static u32 s_heap_bin[YZ_BINS];          /* guest EA of each free list head */
 
+static int32_t s_heap_dbg = -1;
+static HLE_SYS_NOINLINE int heap_dbg_init(void)
+{
+    int v = getenv("SYS_HEAP_DBG") ? 1 : 0;
+    __atomic_store_n(&s_heap_dbg, v, __ATOMIC_RELAXED);
+    return v;
+}
+static inline int heap_dbg_enabled(void)
+{
+    int32_t v = __atomic_load_n(&s_heap_dbg, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) v = heap_dbg_init();
+    return v;
+}
+static HLE_SYS_NOINLINE void heap_dbg_alloc_log(u32 size, u32 align,
+                                                u32 user, u32 raw, u32 b)
+{
+    static int n = 0;
+    if (n < 400 && n++ < 400)
+        fprintf(stderr, "[heap] alloc size=%u align=%u -> 0x%08X (raw 0x%08X, bin %u)%c",
+                size, align, user, raw, b, 10);
+}
+static HLE_SYS_NOINLINE void heap_dbg_free_log(u32 user, u32 b)
+{
+    static int n = 0;
+    if (n < 400 && n++ < 400)
+        fprintf(stderr, "[heap] free  0x%08X (bin %u)%c", user, b, 10);
+}
+
 static inline u32 yz_bin_for(u32 need)
 {
     if (need <= 16u) return 4u;
@@ -1132,11 +1194,8 @@ static u32 yz_heap_alloc(u32 size, u32 align)
     slot_unlock();
 
     u32 user = (raw + 16 + align - 1) & ~(align - 1);
-    { static int dbg = -1;
-      if (dbg < 0) dbg = getenv("SYS_HEAP_DBG") ? 1 : 0;
-      if (dbg) { static int n = 0; if ((n < 400 && n++ < 400))
-          fprintf(stderr, "[heap] alloc size=%u align=%u -> 0x%08X (raw 0x%08X, bin %u)%c",
-                  size, align, user, raw, b, 10); } }
+    if (__builtin_expect(heap_dbg_enabled(), 0))
+        heap_dbg_alloc_log(size, align, user, raw, b);
     vm_write32(user - 4,  user - raw);
     vm_write32(user - 8,  b);
     vm_write32(user - 12, YZ_HEAP_MAGIC);
@@ -1151,10 +1210,8 @@ static void yz_heap_free(u32 user)
     u32 off = vm_read32(user - 4);
     if (b >= YZ_BINS || off > (1u << b)) return;         /* corrupt header */
     u32 raw = user - off;
-    { static int dbg = -1;
-      if (dbg < 0) dbg = getenv("SYS_HEAP_DBG") ? 1 : 0;
-      if (dbg) { static int n = 0; if ((n < 400 && n++ < 400))
-          fprintf(stderr, "[heap] free  0x%08X (bin %u)%c", user, b, 10); } }
+    if (__builtin_expect(heap_dbg_enabled(), 0))
+        heap_dbg_free_log(user, b);
     vm_write32(user - 12, 0);                            /* poison: catch double free */
     slot_lock();
     vm_write32(raw, s_heap_bin[b]);
@@ -1188,7 +1245,11 @@ u32 sys_heap_create_heap_ret(u32 name, u32 type, u32 blocksize, u32 flags)
 {
     (void)name; (void)type; (void)blocksize; (void)flags;
     static u32 s_hid = 0x100;
-    return s_hid++;
+#ifdef _MSC_VER
+    return (u32)_InterlockedIncrement((volatile long*)&s_hid) - 1u;
+#else
+    return __atomic_fetch_add(&s_hid, 1u, __ATOMIC_RELAXED);
+#endif
 }
 
 /* The names titles actually import. Every one of these existed above under a
@@ -1250,7 +1311,8 @@ void* _sys_realloc(void* ptr, u32 size)
     if (!fresh) return NULL;
     u32 copy = size;
     if (b_old && b_old < YZ_BINS && (1u << b_old) < copy) copy = (1u << b_old);
-    for (u32 i = 0; i + 4 <= copy; i += 4) vm_write32(fresh + i, vm_read32(old + i));
+    u32 ncopy = copy & ~3u;   /* preserve the original dword-granular copy length */
+    if (ncopy) vm_memcpy_to(fresh, vm_base + old, ncopy);
     yz_heap_free(old);
     return (void*)(uintptr_t)fresh;
 }
@@ -1348,7 +1410,8 @@ s32 sys_get_random_number(void* buf, u64 size)
     /* Use /dev/urandom on Unix */
     FILE* f = fopen("/dev/urandom", "rb");
     if (f) {
-        fread(buf, 1, (size_t)size, f);
+        size_t got = fread(buf, 1, (size_t)size, f);
+        (void)got;
         fclose(f);
     } else {
         u8* p = (u8*)buf;

@@ -4,15 +4,52 @@
  * on the SPU the result would saturate). m = bit i set -> clamp operand i (as before). -DSPU_XFK_EXACT clamps all. */
 #ifndef SPU_XFK_H
 #define SPU_XFK_H
-#if defined(SPU_XFK_EXACT)
-#  define SPU__XFKC(m, i, v) spu__xfq(v)
+#include <string.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define SPU__XFK_INLINE static inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#  define SPU__XFK_INLINE static __forceinline
 #else
-#  define SPU__XFKC(m, i, v) (((m) >> (i)) & 1 ? spu__xfq(v) : (v))
+#  define SPU__XFK_INLINE static inline
 #endif
-#define spu_fa_k(a, b, m)      spu__fst(_mm_add_ps(SPU__XFKC(m, 0, spu__fld(a)), SPU__XFKC(m, 1, spu__fld(b))))
-#define spu_fs_k(a, b, m)      spu__fst(_mm_sub_ps(SPU__XFKC(m, 0, spu__fld(a)), SPU__XFKC(m, 1, spu__fld(b))))
-#define spu_fm_k(a, b, m)      spu__fst(_mm_mul_ps(SPU__XFKC(m, 0, spu__fld(a)), SPU__XFKC(m, 1, spu__fld(b))))
-#define spu_fma_k(a, b, c, m)  spu__fst(_mm_fmadd_ps (SPU__XFKC(m, 0, spu__fld(a)), SPU__XFKC(m, 1, spu__fld(b)), SPU__XFKC(m, 2, spu__fld(c))))
-#define spu_fms_k(a, b, c, m)  spu__fst(_mm_fmsub_ps (SPU__XFKC(m, 0, spu__fld(a)), SPU__XFKC(m, 1, spu__fld(b)), SPU__XFKC(m, 2, spu__fld(c))))
-#define spu_fnms_k(a, b, c, m) spu__fst(_mm_fnmadd_ps(SPU__XFKC(m, 0, spu__fld(a)), SPU__XFKC(m, 1, spu__fld(b)), SPU__XFKC(m, 2, spu__fld(c))))
+
+#if defined(SPU__FSIMD) && SPU__FSIMD
+/* Bitcasts are forced inline through the same memcpy idiom as spu__fld/spu__fst:
+ * the compiler lowers them to register moves, never a stack copy or a call. */
+SPU__XFK_INLINE __m128 spu__xfk_ld(u128 a) { __m128 v; memcpy(&v, &a, sizeof v); return v; }
+SPU__XFK_INLINE u128   spu__xfk_st(__m128 v) { u128 r; memcpy(&r, &v, sizeof r); return r; }
+SPU__XFK_INLINE __m128 spu__xfk_clamp(__m128 v) { return spu__xfq(v); }
+
+#if defined(SPU_XFK_EXACT)
+#  define SPU__XFKC(m, i, v) spu__xfk_clamp(v)
+#else
+/* Bit test instead of shift+and: one test when m is not a literal, constant-
+ * folded to nothing (or a direct clamp) when it is, as in lifted code. */
+#  define SPU__XFKC(m, i, v) ((((m) & (1u << (i))) != 0u) ? spu__xfk_clamp(v) : (v))
+#endif
+
+#define spu_fa_k(a, b, m)      spu__xfk_st(_mm_add_ps(SPU__XFKC(m, 0, spu__xfk_ld(a)), SPU__XFKC(m, 1, spu__xfk_ld(b))))
+#define spu_fs_k(a, b, m)      spu__xfk_st(_mm_sub_ps(SPU__XFKC(m, 0, spu__xfk_ld(a)), SPU__XFKC(m, 1, spu__xfk_ld(b))))
+#define spu_fm_k(a, b, m)      spu__xfk_st(_mm_mul_ps(SPU__XFKC(m, 0, spu__xfk_ld(a)), SPU__XFKC(m, 1, spu__xfk_ld(b))))
+#if defined(__FMA__)
+#define spu_fma_k(a, b, c, m)  spu__xfk_st(_mm_fmadd_ps (SPU__XFKC(m, 0, spu__xfk_ld(a)), SPU__XFKC(m, 1, spu__xfk_ld(b)), SPU__XFKC(m, 2, spu__xfk_ld(c))))
+#define spu_fms_k(a, b, c, m)  spu__xfk_st(_mm_fmsub_ps (SPU__XFKC(m, 0, spu__xfk_ld(a)), SPU__XFKC(m, 1, spu__xfk_ld(b)), SPU__XFKC(m, 2, spu__xfk_ld(c))))
+#define spu_fnms_k(a, b, c, m) spu__xfk_st(_mm_fnmadd_ps(SPU__XFKC(m, 0, spu__xfk_ld(a)), SPU__XFKC(m, 1, spu__xfk_ld(b)), SPU__XFKC(m, 2, spu__xfk_ld(c))))
+#else
+/* No hardware FMA: fall back to the helpers' exact fmaf path (operands all
+ * clamped, which is the architectural SPU behaviour). */
+#define spu_fma_k(a, b, c, m)  spu_fma(a, b, c)
+#define spu_fms_k(a, b, c, m)  spu_fms(a, b, c)
+#define spu_fnms_k(a, b, c, m) spu_fnms(a, b, c)
+#endif
+#else
+/* Portable non-SSE fallback: the scalar helpers clamp every operand. */
+#define spu_fa_k(a, b, m)      spu_fa(a, b)
+#define spu_fs_k(a, b, m)      spu_fs(a, b)
+#define spu_fm_k(a, b, m)      spu_fm(a, b)
+#define spu_fma_k(a, b, c, m)  spu_fma(a, b, c)
+#define spu_fms_k(a, b, c, m)  spu_fms(a, b, c)
+#define spu_fnms_k(a, b, c, m) spu_fnms(a, b, c)
+#endif
 #endif

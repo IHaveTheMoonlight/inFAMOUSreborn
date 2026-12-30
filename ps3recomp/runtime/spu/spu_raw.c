@@ -64,8 +64,28 @@ extern void ps3_hle_register_ctx(uint32_t nid, const char* name,
  * a single value. It now advertises the hardware four, while the queue behind
  * it buffers far more (SPU_CHANNEL_CAP) -- because an MMIO store cannot be
  * refused, so anything that does not fit is lost rather than stalled. */
-/* Defined in spu_intr.inc, included below; used by the mailbox hook above it. */
+#if defined(__GNUC__) || defined(__clang__)
+#  define RAW_NOINLINE static __attribute__((noinline))
+#  define RAW_COLD     static __attribute__((noinline, cold))
+#  define RAW_INLINE   static inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#  define RAW_NOINLINE static __declspec(noinline)
+#  define RAW_COLD     static __declspec(noinline)
+#  define RAW_INLINE   static __forceinline
+#else
+#  define RAW_NOINLINE static
+#  define RAW_COLD     static
+#  define RAW_INLINE   static inline
+#endif
+
+/* Defined in spu_intr.inc, included below; used by the mailbox hook above it.
+ * Keep the tag-table scan out of the mailbox hook so the common path stays
+ * small even when the interrupt mask has a matching status bit. */
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((noinline)) void ps3_intr_raise(uint32_t tag);
+#else
 static void ps3_intr_raise(uint32_t tag);
+#endif
 
 #define SPU_RAW_IN_MBOX_DEPTH  SPU_IN_MBOX_HW_DEPTH
 /* Advertise the HARDWARE free-slot count, not the buffer's. The queue is
@@ -97,15 +117,64 @@ typedef struct raw_spu {
 
 static _Alignas(64) raw_spu s_spu[SPU_RAW_COUNT];
 
+/* One relaxed load per call once resolved; the getenv() work lives in the
+ * cold branch only. All diagnostic env flags are cached the same way so a
+ * hot MMIO path never calls getenv()/atoi(). */
+RAW_INLINE int raw_env_flag_once(int* slot, const char* name)
+{
+    int cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    if (__builtin_expect(cur < 0, 0)) {
+        cur = getenv(name) ? 1 : 0;
+        __atomic_store_n(slot, cur, __ATOMIC_RELAXED);
+    }
+    return cur;
+}
+
 static int dbg(void)
 {
     static int v = -1;
-    int cur = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    return raw_env_flag_once(&v, "SPU_RAW_DBG");
+}
+
+static int raw_dbg_mbox(void)
+{
+    static int v = -1;
+    return raw_env_flag_once(&v, "SPU_DBG_MBOX");
+}
+
+static int raw_mbox_chain_cap(void)
+{
+    static int cap = -1;
+    int cur = __atomic_load_n(&cap, __ATOMIC_RELAXED);
     if (__builtin_expect(cur < 0, 0)) {
-        cur = getenv("SPU_RAW_DBG") ? 1 : 0;
-        __atomic_store_n(&v, cur, __ATOMIC_RELAXED);
+        const char* e = getenv("SPU_MBOX_CHAIN");
+        cur = e ? atoi(e) : 0;
+        __atomic_store_n(&cap, cur, __ATOMIC_RELAXED);
     }
     return cur;
+}
+
+static int raw_sigstat_n(void)
+{
+    static int n = -1;
+    int cur = __atomic_load_n(&n, __ATOMIC_RELAXED);
+    if (__builtin_expect(cur < 0, 0)) {
+        const char* e = getenv("SPU_SIGSTAT");
+        if (e) {
+            int v = atoi(e);
+            cur = v > 0 ? v : 256;
+        } else {
+            cur = 0;
+        }
+        __atomic_store_n(&n, cur, __ATOMIC_RELAXED);
+    }
+    return cur;
+}
+
+static int raw_dump_enabled(void)
+{
+    static int v = -1;
+    return raw_env_flag_once(&v, "SPU_RAW_DUMP");
 }
 
 /* ---------------------------------------------------------------------------
@@ -126,17 +195,27 @@ static inline uint32_t raw_bswap32(uint32_t v)
 #endif
 }
 
-static inline uint32_t be32_load(uint32_t ea)
+RAW_INLINE uint32_t be32_load_p(const uint8_t* base, uint32_t ea)
 {
     uint32_t b;
-    memcpy(&b, vm_base + ea, 4);
+    memcpy(&b, base + ea, 4);
     return raw_bswap32(b);
 }
 
-static inline void be32_store(uint32_t ea, uint32_t v)
+RAW_INLINE void be32_store_p(uint8_t* base, uint32_t ea, uint32_t v)
 {
     uint32_t b = raw_bswap32(v);
-    memcpy(vm_base + ea, &b, 4);
+    memcpy(base + ea, &b, 4);
+}
+
+RAW_INLINE uint32_t be32_load(uint32_t ea)
+{
+    return be32_load_p(vm_base, ea);
+}
+
+RAW_INLINE void be32_store(uint32_t ea, uint32_t v)
+{
+    be32_store_p(vm_base, ea, v);
 }
 
 static inline raw_spu* spu_for(uint32_t ea, uint32_t* off_out)
@@ -148,18 +227,114 @@ static inline raw_spu* spu_for(uint32_t ea, uint32_t* off_out)
     return &s_spu[n];
 }
 
+RAW_COLD void raw_trace_store(unsigned spu, uint32_t off, uint32_t val, int width)
+{
+    fprintf(stderr, "[spu-raw] W spu%u +0x%05X = 0x%08X (w%d) from lr=0x%08X\n",
+            spu, (unsigned)off, (unsigned)val, width,
+            g_active_ctx ? (uint32_t)g_active_ctx->lr : 0);
+}
+
+RAW_COLD void raw_trace_out_mbox(uint32_t spu, int is_intr, uint32_t v)
+{
+    fprintf(stderr, "[spu-raw] spu%u out%s mbox = 0x%08X\n",
+            spu, is_intr ? "-intr" : "", (unsigned)v);
+}
+
+RAW_COLD void raw_trace_out_read(unsigned spu, uint32_t v)
+{
+    fprintf(stderr, "[spu-raw] R spu%u OUT_MBOX -> 0x%08X\n",
+            spu, (unsigned)v);
+}
+
+RAW_COLD void raw_trace_proxy_cmd(unsigned spu, uint32_t cmd, uint32_t lsa,
+                                  uint32_t ea, uint32_t size)
+{
+    fprintf(stderr, "[spu-raw] spu%u proxy cmd=0x%02X lsa=0x%05X ea=0x%08X size=0x%X\n",
+            spu, (unsigned)cmd, (unsigned)lsa, (unsigned)ea, (unsigned)size);
+}
+
+RAW_COLD void raw_trace_mbox_spin(raw_spu* s, spu_context* c)
+{
+    fprintf(stderr, "[spu-raw] PPU spinning on spu%u Mbox_Stat: spu pc=0x%05X "
+                    "status=0x%X steps=%llu out=%u in=%u lr=0x%08X\n",
+            (unsigned)(s - s_spu), (unsigned)(c->pc & SPU_LS_MASK),
+            __atomic_load_n(&c->status, __ATOMIC_RELAXED), (unsigned long long)c->steps,
+            (unsigned)__atomic_load_n(&c->ch_out_mbox.count, __ATOMIC_RELAXED),
+            (unsigned)__atomic_load_n(&c->ch_in_mbox.count, __ATOMIC_RELAXED),
+            g_active_ctx ? (uint32_t)g_active_ctx->lr : 0);
+}
+
+/* SPU_MBOX_CHAIN=<n>: the guest call chain behind each of the first n inbound
+ * mailbox writes, per SPU. The back-chain LR slots are 0 under the fragment
+ * model, so scan the stack for words in the lifted code range, the same idiom
+ * [LWM-CONVOY] uses; compare the chain of the last write against an earlier
+ * one to find the frame that stopped asking. Kept out of line so its 1200-byte
+ * formatting buffer never inflates spu_raw_reg_store's frame. */
+RAW_COLD void raw_trace_mbox_chain(raw_spu* s, uint32_t val)
+{
+    static int seen[SPU_RAW_COUNT];
+    const int cap = raw_mbox_chain_cap();
+    const uint32_t si = (uint32_t)(s - s_spu);
+    if (!cap || si >= SPU_RAW_COUNT || seen[si] >= cap || !g_active_ctx) return;
+    seen[si]++;
+    uint32_t sp = (uint32_t)g_active_ctx->gpr[1];
+    char b[1200];
+    int p = snprintf(b, sizeof b,
+                     "[mbox-chain] spu%u #%d val=0x%08X lr=0x%08X sp=0x%08X:",
+                     si, seen[si], val, (uint32_t)g_active_ctx->lr, sp);
+    uint32_t prev = 0;
+    int found = 0;
+    for (uint32_t a = sp; a < sp + 0x2000 && found < 32; a += 4) {
+        uint32_t v = be32_load(a);
+        if (v >= 0x00010000u && v < 0x00900000u && v != prev) {
+            p += snprintf(b + p, sizeof(b) - p, " %08X", v);
+            prev = v;
+            found++;
+        }
+    }
+    fprintf(stderr, "%s\n", b);
+    fflush(stderr);
+}
+
+/* SPU_SIGSTAT=<n>: every n signal writes, print the per-SPU tally and last
+ * value. Diagnoses the "PPU writes signals but the SPU sees none" class of
+ * deadlock; out of line so the hot signal-write path only tests a cached int. */
+RAW_COLD void raw_trace_sigstat(raw_spu* s, uint32_t off, uint32_t val)
+{
+    static unsigned long long c[8][2];
+    static unsigned long long n;
+    static uint32_t last[8][2];
+    const int ss = raw_sigstat_n();
+    if (!ss) return;
+    const unsigned sp = (unsigned)(s - s_spu) & 7u;
+    const int wh = (off == SPU_RAW_SIG_NOTIFY1) ? 0 : 1;
+    c[sp][wh]++;
+    last[sp][wh] = val;
+    if ((++n % (unsigned long long)ss) == 0) {
+        fprintf(stderr, "[sigstat] %llu writes;", n);
+        for (unsigned q = 0; q < 8; q++)
+            for (int k = 0; k < 2; k++)
+                if (c[q][k])
+                    fprintf(stderr, " spu%u.sig%d=%llu(last=0x%08X)",
+                            q, k + 1, c[q][k], last[q][k]);
+        fprintf(stderr, "\n");
+        fflush(stderr);
+    }
+}
+
 /* Publish the SPU-visible state into the window the PPU polls. */
 static void publish(raw_spu* s)
 {
     spu_context* c = s->ctx;
     if (!c) return;
-    be32_store(s->base + SPU_RAW_STATUS, c->status);
-    be32_store(s->base + SPU_RAW_MBOX_STATUS,
-               MBOX_STATUS(c->ch_out_mbox.count,
-                           SPU_IN_MBOX_FREE(c->ch_in_mbox.count),
-                           c->ch_out_intr_mbox.count));
+    uint8_t* const vm = vm_base;
+    be32_store_p(vm, s->base + SPU_RAW_STATUS, c->status);
+    be32_store_p(vm, s->base + SPU_RAW_MBOX_STATUS,
+                 MBOX_STATUS(c->ch_out_mbox.count,
+                             SPU_IN_MBOX_FREE(c->ch_in_mbox.count),
+                             c->ch_out_intr_mbox.count));
     if (c->ch_out_mbox.count)
-        be32_store(s->base + SPU_RAW_OUT_MBOX, c->ch_out_mbox.value);
+        be32_store_p(vm, s->base + SPU_RAW_OUT_MBOX, c->ch_out_mbox.value);
 }
 
 /* ---------------------------------------------------------------------------
@@ -176,22 +351,24 @@ static void (*s_prev_out_hook)(uint32_t, uint32_t, int, uint32_t);
 
 static void raw_out_mbox_hook(uint32_t group, uint32_t spu_id, int is_intr, uint32_t v)
 {
-    if (spu_id < SPU_RAW_COUNT && s_spu[spu_id].used && s_spu[spu_id].ctx) {
-        raw_spu* s = &s_spu[spu_id];
-        /* Class-2 status bits, per CBEA: 0x1 is the SPU *interrupt* mailbox
-         * (SPU_WrOutIntrMbox) and 0x10 is the plain outbound mailbox threshold.
-         * ps1_netemu unmasks 0x3 -- interrupt mailbox plus stop-and-signal -- so
-         * a plain WrOutMbox deliberately does NOT interrupt, and briefly mapping
-         * it onto 0x1 made the handler run and then call read_puint_mb for a
-         * message that was never in the privileged mailbox. */
-        be32_store(s->base + SPU_RAW_OUT_MBOX, v);
-        uint32_t st = __atomic_fetch_or(&s->int_stat, is_intr ? 0x1u : 0x10u, __ATOMIC_RELEASE) | (is_intr ? 0x1u : 0x10u);
-        if (st & __atomic_load_n(&s->int_mask, __ATOMIC_ACQUIRE)) ps3_intr_raise(s->intrtag);
-        publish(s);
-        if (dbg())
-            fprintf(stderr, "[spu-raw] spu%u out%s mbox = 0x%08X\n",
-                    spu_id, is_intr ? "-intr" : "", v);
-        return;
+    if (spu_id < SPU_RAW_COUNT) {
+        raw_spu* const s = &s_spu[spu_id];
+        if (s->used && s->ctx) {
+            /* Class-2 status bits, per CBEA: 0x1 is the SPU *interrupt* mailbox
+             * (SPU_WrOutIntrMbox) and 0x10 is the plain outbound mailbox threshold.
+             * ps1_netemu unmasks 0x3 -- interrupt mailbox plus stop-and-signal -- so
+             * a plain WrOutMbox deliberately does NOT interrupt, and briefly mapping
+             * it onto 0x1 made the handler run and then call read_puint_mb for a
+             * message that was never in the privileged mailbox. */
+            be32_store_p(vm_base, s->base + SPU_RAW_OUT_MBOX, v);
+            const uint32_t bit = is_intr ? 0x1u : 0x10u;
+            uint32_t st = __atomic_fetch_or(&s->int_stat, bit, __ATOMIC_RELEASE) | bit;
+            if (st & __atomic_load_n(&s->int_mask, __ATOMIC_ACQUIRE)) ps3_intr_raise(s->intrtag);
+            publish(s);
+            if (__builtin_expect(dbg() != 0, 0))
+                raw_trace_out_mbox(spu_id, is_intr, v);
+            return;
+        }
     }
     if (s_prev_out_hook) s_prev_out_hook(group, spu_id, is_intr, v);
 }
@@ -224,9 +401,11 @@ void spu_raw_note_image(uint32_t src_ea, uint32_t entry)
     /* SPU_RAW_DUMP=<path>: write the image exactly as the guest presents it, so a
      * fingerprint that does not match the registered one can be diffed against the
      * file the offline extractor produced. */
-    { const char* dp = getenv("SPU_RAW_DUMP");
-      if (dp) { FILE* f = fopen(dp, "wb"); if (f) { fwrite(e, 1, len, f); fclose(f);
-                fprintf(stderr, "[spu-raw] dumped %u bytes to %s%c", len, dp, 10); } } }
+    if (__builtin_expect(raw_dump_enabled() != 0, 0)) {
+        const char* dp = getenv("SPU_RAW_DUMP");
+        if (dp) { FILE* f = fopen(dp, "wb"); if (f) { fwrite(e, 1, len, f); fclose(f);
+                  fprintf(stderr, "[spu-raw] dumped %u bytes to %s%c", len, dp, 10); } }
+    }
     uint64_t fp = spu_workload_fingerprint(e, len);
     int image_id = 0;
     spu_lifted_entry_fn fn = spu_workload_find_img(fp, &image_id);
@@ -284,7 +463,7 @@ static DWORD WINAPI raw_spu_thread(LPVOID arg)
 }
 #endif
 
-static void raw_spu_start(raw_spu* s)
+RAW_NOINLINE void raw_spu_start(raw_spu* s)
 {
     uint32_t n = (uint32_t)(s - s_spu);
     /* No image was imported: the PPU streamed the program in by proxy DMA.
@@ -358,10 +537,8 @@ void spu_raw_reg_store(uint32_t ea, uint32_t val, int width)
     raw_spu* s = spu_for(ea, &off);
     if (!s) return;
 
-    if (dbg())
-        fprintf(stderr, "[spu-raw] W spu%u +0x%05X = 0x%08X (w%d) from lr=0x%08X\n",
-                (unsigned)(s - s_spu), off, val, width,
-                g_active_ctx ? (uint32_t)g_active_ctx->lr : 0);
+    if (__builtin_expect(dbg() != 0, 0))
+        raw_trace_store((unsigned)(s - s_spu), off, val, width);
 
     switch (off) {
     case SPU_RAW_RUNCNTL:
@@ -371,38 +548,11 @@ void spu_raw_reg_store(uint32_t ea, uint32_t val, int width)
 
     case SPU_RAW_IN_MBOX:
         if (s->ctx) {
-            /* SPU_MBOX_CHAIN=<n>: the guest call chain behind each of the first
-             * n inbound mailbox writes, per SPU.
-             *
-             * A title that dispatches SPU work by mailbox and then STOPS has
-             * its answer above the dispatcher, not in it -- the dispatcher is a
-             * one-shot and its caller is what gave up. The back-chain LR slots
-             * are 0 under the fragment model, so scan the stack for words in
-             * the lifted code range, the same idiom [LWM-CONVOY] uses. Compare
-             * the chain of the last write against an earlier one: the frame
-             * that is present early and missing late is the one that stopped
-             * asking. */
-            { static int cap = -1; static int seen[SPU_RAW_COUNT];
-              if (cap < 0) { const char* e = getenv("SPU_MBOX_CHAIN");
-                             cap = e ? atoi(e) : 0; }
-              uint32_t si = (uint32_t)(s - s_spu);
-              if (cap && si < SPU_RAW_COUNT && seen[si] < cap && g_active_ctx) {
-                  seen[si]++;
-                  uint32_t sp = (uint32_t)g_active_ctx->gpr[1];
-                  char b[1200];
-                  int p = snprintf(b, sizeof b,
-                                   "[mbox-chain] spu%u #%d val=0x%08X lr=0x%08X sp=0x%08X:",
-                                   si, seen[si], val, (uint32_t)g_active_ctx->lr, sp);
-                  uint32_t prev = 0; int found = 0;
-                  for (uint32_t a = sp; a < sp + 0x2000 && found < 32; a += 4) {
-                      uint32_t v = be32_load(a);
-                      if (v >= 0x00010000u && v < 0x00900000u && v != prev) {
-                          p += snprintf(b + p, sizeof(b) - p, " %08X", v);
-                          prev = v; found++;
-                      }
-                  }
-                  fprintf(stderr, "%s\n", b); fflush(stderr);
-              } }
+            /* SPU_MBOX_CHAIN=<n>: the guest call chain behind the first n
+             * inbound mailbox writes, per SPU (cold diagnostic, outlined so
+             * its 1200-byte buffer stays off this hot frame). */
+            if (__builtin_expect(raw_mbox_chain_cap() != 0, 0))
+                raw_trace_mbox_chain(s, val);
             spu_channel_write(&s->ctx->ch_in_mbox, val);
             spu_ch_wake(s->ctx);
             publish(s);
@@ -411,34 +561,12 @@ void spu_raw_reg_store(uint32_t ea, uint32_t val, int width)
 
     case SPU_RAW_SIG_NOTIFY1:
     case SPU_RAW_SIG_NOTIFY2:
-        /* SPU_SIGSTAT=<n>: every n signal writes, the per-SPU tally and the
-         * last value written.
-         *
-         * The deadlock this exists for: the R3000 spins waiting for spu4 to
-         * advance a counter, spu4 polls rchcnt(SigNotify2) 1.7 BILLION times
-         * without ever reading one, and the PPU thread that writes those
-         * signals keeps receiving from its event queue the whole time. So
-         * either the writes stop or they land and the SPU does not see them --
-         * and those are opposite bugs. This counts the writes as they happen. */
-        { static int s_ss = -1;
-          if (s_ss < 0) { const char* e = getenv("SPU_SIGSTAT");
-                          s_ss = e ? (atoi(e) > 0 ? atoi(e) : 256) : 0; }
-          if (s_ss) { static unsigned long long c[8][2]; static unsigned long long n;
-              static uint32_t last[8][2];
-              const unsigned sp = (unsigned)(s - s_spu) & 7u;
-              const int wh = (off == SPU_RAW_SIG_NOTIFY1) ? 0 : 1;
-              c[sp][wh]++; last[sp][wh] = val;
-              if ((++n % (unsigned long long)s_ss) == 0) {
-                  fprintf(stderr, "[sigstat] %llu writes;", n);
-                  for (unsigned q = 0; q < 8; q++)
-                      for (int k = 0; k < 2; k++)
-                          if (c[q][k])
-                              fprintf(stderr, " spu%u.sig%d=%llu(last=0x%08X)",
-                                      q, k + 1, c[q][k], last[q][k]);
-                  fprintf(stderr, "\n"); fflush(stderr);
-              } } }
+        /* SPU_SIGSTAT=<n>: every n signal writes, tally per SPU and last value
+         * written. Outlined cold; the disabled case is one cached load+branch. */
+        if (__builtin_expect(raw_sigstat_n() != 0, 0))
+            raw_trace_sigstat(s, off, val);
         if (s->ctx) {
-            int i = (off == SPU_RAW_SIG_NOTIFY1) ? 0 : 1;
+            const int i = (off == SPU_RAW_SIG_NOTIFY1) ? 0 : 1;
             spu_channel_write(&s->ctx->ch_sig_notify[i], val);
             spu_ch_wake(s->ctx);
         }
@@ -452,24 +580,25 @@ void spu_raw_reg_store(uint32_t ea, uint32_t val, int width)
          * already complete for any tag-status query that follows. Tornado
          * Outbreak streams its raw-SPU program in 16 KB GETs this way, and
          * spun forever on the echoed command word. */
-        uint32_t lsa  = be32_load(s->base + SPU_RAW_MFC_LSA) & (SPU_LS_SIZE - 1);
-        uint32_t ea   = be32_load(s->base + SPU_RAW_MFC_EAL);
-        uint32_t size = be32_load(s->base + SPU_RAW_MFC_SIZE_TAG) >> 16;
+        uint8_t* const vm = vm_base;
+        const uint32_t base = s->base;
+        uint32_t lsa  = be32_load_p(vm, base + SPU_RAW_MFC_LSA) & (SPU_LS_SIZE - 1);
+        uint32_t dma_ea = be32_load_p(vm, base + SPU_RAW_MFC_EAL);
+        uint32_t size = be32_load_p(vm, base + SPU_RAW_MFC_SIZE_TAG) >> 16;
         uint32_t cmd  = val & 0xFFFFu;
         if (lsa + size > SPU_LS_SIZE) size = SPU_LS_SIZE - lsa;
-        uint8_t* ls = vm_base + s->base + lsa;
+        uint8_t* const ls = vm + base + lsa;
         if (cmd & 0x40u) {                                      /* GET: EA -> LS */
-            memcpy(ls, vm_base + ea, size);
+            memcpy(ls, vm + dma_ea, size);
             int r = 0;
             while (r < s->get_runs && s->get_hi[r] != lsa) r++;
             if (r < s->get_runs)   s->get_hi[r] += size;
             else if (r < 8)      { s->get_lo[r] = lsa; s->get_hi[r] = lsa + size; s->get_runs++; }
         }
-        else if (cmd & 0x20u) memcpy(vm_base + ea, ls, size);   /* PUT: LS -> EA */
-        if (dbg())
-            fprintf(stderr, "[spu-raw] spu%u proxy cmd=0x%02X lsa=0x%05X ea=0x%08X size=0x%X\n",
-                    (unsigned)(s - s_spu), cmd, lsa, ea, size);
-        be32_store(s->base + SPU_RAW_MFC_CLASS_CMD, 0);         /* CMDStatus: success */
+        else if (cmd & 0x20u) memcpy(vm + dma_ea, ls, size);    /* PUT: LS -> EA */
+        if (__builtin_expect(dbg() != 0, 0))
+            raw_trace_proxy_cmd((unsigned)(s - s_spu), cmd, lsa, dma_ea, size);
+        be32_store_p(vm, base + SPU_RAW_MFC_CLASS_CMD, 0);      /* CMDStatus: success */
         break;
     }
 
@@ -484,24 +613,22 @@ int spu_raw_reg_load(uint32_t ea, uint32_t* out)
     raw_spu* s = spu_for(ea, &off);
     if (__builtin_expect(!s, 0)) return 0;
 
-    switch (off) {
-    case SPU_RAW_MBOX_STATUS: {
+    /* PPU mailbox-status polling is by far the hottest raw-SPU load (the
+     * guest spins on this field waiting for the SPU); test it before the
+     * multi-way register switch. */
+    if (__builtin_expect(off == SPU_RAW_MBOX_STATUS, 1)) {
         spu_context* const c = __atomic_load_n(&s->ctx, __ATOMIC_ACQUIRE);
         if (__builtin_expect(!c, 0)) return 0;
         { static PPU_THREAD_LOCAL unsigned n;
           if (__builtin_expect((++n & 0x00FFFFFFu) == 0u, 0))
-              fprintf(stderr, "[spu-raw] PPU spinning on spu%u Mbox_Stat: spu pc=0x%05X "
-                              "status=0x%X steps=%llu out=%u in=%u lr=0x%08X\n",
-                      (unsigned)(s - s_spu), (unsigned)(c->pc & SPU_LS_MASK),
-                      __atomic_load_n(&c->status, __ATOMIC_RELAXED), (unsigned long long)c->steps,
-                      (unsigned)__atomic_load_n(&c->ch_out_mbox.count, __ATOMIC_RELAXED),
-                      (unsigned)__atomic_load_n(&c->ch_in_mbox.count, __ATOMIC_RELAXED),
-                      g_active_ctx ? (uint32_t)g_active_ctx->lr : 0); }
+              raw_trace_mbox_spin(s, c); }
         *out = MBOX_STATUS(__atomic_load_n(&c->ch_out_mbox.count, __ATOMIC_ACQUIRE),
                            SPU_IN_MBOX_FREE(__atomic_load_n(&c->ch_in_mbox.count, __ATOMIC_ACQUIRE)),
                            __atomic_load_n(&c->ch_out_intr_mbox.count, __ATOMIC_ACQUIRE));
         return 1;
     }
+
+    switch (off) {
     case SPU_RAW_MFC_QSTATUS:
         *out = 0x80000010u;
         return 1;
@@ -519,9 +646,8 @@ int spu_raw_reg_load(uint32_t ea, uint32_t* out)
         if (__builtin_expect(!c, 0)) return 0;
         uint32_t v = spu_channel_read(&c->ch_out_mbox);
         publish(s);
-        if (__builtin_expect(dbg(), 0))
-            fprintf(stderr, "[spu-raw] R spu%u OUT_MBOX -> 0x%08X\n",
-                    (unsigned)(s - s_spu), v);
+        if (__builtin_expect(dbg() != 0, 0))
+            raw_trace_out_read((unsigned)(s - s_spu), v);
         *out = v;
         return 1;
     }
@@ -596,9 +722,9 @@ static int64_t sc_raw_spu_set_int_mask(ppu_context* ctx)
      * so if the guest only enables 0x1|0x2 that write raises nothing and the PPU
      * has to poll. If it stopped polling, the message sits unread and the SPUs
      * spin. This prints enough to tell those apart. */
-    { static int _d = -1; if (_d < 0) _d = getenv("SPU_DBG_MBOX") ? 1 : 0;
-      if (_d) fprintf(stderr, "[spu-mask] spu%u class=%llu mask=0x%llX\n",
-              n, (unsigned long long)ctx->gpr[4], (unsigned long long)ctx->gpr[5]); }
+    if (__builtin_expect(raw_dbg_mbox() != 0, 0))
+        fprintf(stderr, "[spu-mask] spu%u class=%llu mask=0x%llX\n",
+                n, (unsigned long long)ctx->gpr[4], (unsigned long long)ctx->gpr[5]);
     return CELL_OK;
 }
 

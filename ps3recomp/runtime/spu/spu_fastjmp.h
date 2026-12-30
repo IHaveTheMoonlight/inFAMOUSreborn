@@ -89,11 +89,11 @@ __attribute__((naked)) SPU_FJ_ABI int spu_fj_set(spu_fjbuf* b)
 __attribute__((naked, noreturn)) SPU_FJ_ABI void spu_fj_jump(spu_fjbuf* b, int v)
 {
     __asm__ volatile(
-        "movl %edx, %eax\n\t"
-        "testl %eax, %eax\n\t"
-        "jnz 1f\n\t"
-        "movl $1, %eax\n"
-        "1:\n\t"
+        /* Normalize 0 -> 1 without a branch: longjmp callers pass either the
+         * halt/restart code (1/2) or 0, and the value is not predictable. */
+        "testl %edx, %edx\n\t"
+        "movl $1, %eax\n\t"
+        "cmovnel %edx, %eax\n\t"
         "movq   0(%rcx), %rbx\n\t"
         "movq   8(%rcx), %rbp\n\t"
         "movq  16(%rcx), %rdi\n\t"

@@ -1,0 +1,270 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX bilateral 2x upsample and checkerboard resolve fast kernels
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.f32` and `std.u32` scalar operations. No architecture- or
+// vendor-specific intrinsics are used, so the same kernels run identically on
+// every CPU and GPU backend:
+//   1. Joint-bilateral 2x upsample of a half-resolution scalar value buffer
+//      guided by half/full-resolution depth
+//   2. 2D checkerboard RGB32F resolve that copies one parity and reconstructs
+//      the missing parity from valid 4-connected cardinal neighbors
+//
+// Every kernel validates all scalar parameters and slice bounds up front;
+// rejected calls return -1i32 and leave the destination untouched.
+// ============================================================================
+
+// Sanitize a scalar sample: NaN degrades to 0.0.
+@inline(always)
+@overflow(wrap)
+priv fn bup_k_nan_to_zero(v: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        0.0f32
+    } else {
+        v
+    }
+}
+
+// Clamp a signed index into [0, max_idx].
+@inline(always)
+@overflow(wrap)
+priv fn bup_k_clamp_i64(v: i64, max_idx: i64) -> i64 {
+    if v < 0i64 {
+        0i64
+    } else if v > max_idx {
+        max_idx
+    } else {
+        v
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: bilateral 2x upsample of a half-resolution value field.
+//
+// For each full-resolution pixel (fx, fy):
+//   hx = ((fx + 0.5) * hw / fw) - 0.5
+//   hy = ((fy + 0.5) * hh / fh) - 0.5
+//   (ix, iy) = (floor(hx), floor(hy))
+//   (ux, uy) = (hx - ix, hy - iy)
+// The 2x2 taps (ix + dx, iy + dy), dx/dy in {0, 1}, are clamped to the
+// half-resolution bounds and combined with bilinear spatial weight
+//   ws = wx * wy
+// and depth weight
+//   wz = 1 / (1 + (|hz - fz| / sigma_z)^2)
+// where fz is the full-resolution depth (NaN -> 0.0). Total weight is
+// w = ws * wz; NaN half values are treated as 0.0. The output is
+//   sum(v * w) / sum(w)  if sum(w) > 1e-12, else 0.0.
+//
+// Requires hw, hh, fw, fh >= 1, finite sigma_z > 0, and slices long enough
+// for hw * hh half texels and fw * fh full texels. Returns fw * fh, or -1 on
+// invalid/OOB input (destination untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_bilateral_upsample_2x_f32(
+    half_val: [f32],
+    half_depth: [f32],
+    hw: u32,
+    hh: u32,
+    full_depth: [f32],
+    fw: u32,
+    fh: u32,
+    sigma_z: f32,
+    mut out_full: [f32],
+) -> i32 {
+    if hw < 1u32 || hh < 1u32 || fw < 1u32 || fh < 1u32 {
+        return -1i32
+    }
+    if hw > 0x7FFFFFFFu32 || hh > 0x7FFFFFFFu32 ||
+        fw > 0x7FFFFFFFu32 || fh > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(sigma_z) || !(sigma_z > 0.0f32) {
+        return -1i32
+    }
+
+    let hw64 = hw.to_u64()
+    let hh64 = hh.to_u64()
+    let fw64 = fw.to_u64()
+    let fh64 = fh.to_u64()
+    let half_total = hw64 * hh64
+    let full_total = fw64 * fh64
+    if full_total > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if half_val.len() < half_total || half_depth.len() < half_total ||
+        full_depth.len() < full_total || out_full.len() < full_total {
+        return -1i32
+    }
+
+    let hw_f = hw.to_f32()
+    let hh_f = hh.to_f32()
+    let fw_f = fw.to_f32()
+    let fh_f = fh.to_f32()
+    let max_xi = hw64.to_i64() - 1i64
+    let max_yi = hh64.to_i64() - 1i64
+
+    let y: u64 = 0u64
+    while y < fh64 {
+        let hy = ((y.to_f32() + 0.5f32) * hh_f / fh_f) - 0.5f32
+        let iyf = std.f32.floor(hy)
+        let uy = hy - iyf
+        let iy_raw = iyf.to_i32().to_i64()
+        let y0 = bup_k_clamp_i64(iy_raw, max_yi)
+        let y1 = bup_k_clamp_i64(iy_raw + 1i64, max_yi)
+        let full_row = y * fw64
+        let x: u64 = 0u64
+        while x < fw64 {
+            let hx = ((x.to_f32() + 0.5f32) * hw_f / fw_f) - 0.5f32
+            let ixf = std.f32.floor(hx)
+            let ux = hx - ixf
+            let ix_raw = ixf.to_i32().to_i64()
+            let x0 = bup_k_clamp_i64(ix_raw, max_xi)
+            let x1 = bup_k_clamp_i64(ix_raw + 1i64, max_xi)
+
+            let fz = bup_k_nan_to_zero(full_depth[full_row + x])
+
+            let sum: f32 = 0.0f32
+            let wsum: f32 = 0.0f32
+            let dy: u64 = 0u64
+            while dy < 2u64 {
+                let wy = if dy == 0u64 { 1.0f32 - uy } else { uy }
+                let tap_y = if dy == 0u64 { y0 } else { y1 }
+                let hrow = tap_y.to_u64() * hw64
+                let dx: u64 = 0u64
+                while dx < 2u64 {
+                    let wx = if dx == 0u64 { 1.0f32 - ux } else { ux }
+                    let tap_x = if dx == 0u64 { x0 } else { x1 }
+                    let idx = hrow + tap_x.to_u64()
+                    let v = bup_k_nan_to_zero(half_val[idx])
+                    let hz = half_depth[idx]
+                    let dz = std.f32.abs(hz - fz) / sigma_z
+                    let wz = 1.0f32 / (1.0f32 + dz * dz)
+                    let wt = wx * wy * wz
+                    sum += v * wt
+                    wsum += wt
+                    dx += 1u64
+                }
+                dy += 1u64
+            }
+
+            out_full[full_row + x] = if wsum > 1.0e-12f32 {
+                sum / wsum
+            } else {
+                0.0f32
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    full_total.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 2D checkerboard RGB32F resolve.
+//
+// For each pixel (x, y):
+//   if ((x + y) & 1) == parity, copy the source pixel directly (NaN -> 0.0);
+//   otherwise average the valid 4-connected cardinal neighbors
+//   (x-1, y), (x+1, y), (x, y-1), (x, y+1) inside [0, w) x [0, h).
+// A 1x1 image has no neighbors and copies the single source pixel.
+//
+// Requires w, h >= 1, parity <= 1, and both slices at least w * h * 3
+// elements. Returns w * h, or -1 on invalid/OOB input (destination untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_checkerboard_resolve_2d_rgb32f(
+    src_rgb: [f32],
+    mut dst_rgb: [f32],
+    w: u32,
+    h: u32,
+    parity: u32,
+) -> i32 {
+    if w < 1u32 || h < 1u32 {
+        return -1i32
+    }
+    if parity > 1u32 {
+        return -1i32
+    }
+    if w > 0x7FFFFFFFu32 || h > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let total = w64 * h64
+    if total > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let need = total * 3u64
+    if src_rgb.len() < need || dst_rgb.len() < need {
+        return -1i32
+    }
+
+    let y: u64 = 0u64
+    while y < h64 {
+        let x: u64 = 0u64
+        while x < w64 {
+            let o = (y * w64 + x) * 3u64
+            let px_parity = (x.to_u32() + y.to_u32()) & 1u32
+            if px_parity == parity {
+                dst_rgb[o] = bup_k_nan_to_zero(src_rgb[o])
+                dst_rgb[o + 1u64] = bup_k_nan_to_zero(src_rgb[o + 1u64])
+                dst_rgb[o + 2u64] = bup_k_nan_to_zero(src_rgb[o + 2u64])
+            } else {
+                let rsum: f32 = 0.0f32
+                let gsum: f32 = 0.0f32
+                let bsum: f32 = 0.0f32
+                let count: u32 = 0u32
+
+                if x > 0u64 {
+                    let no = (y * w64 + (x - 1u64)) * 3u64
+                    rsum += bup_k_nan_to_zero(src_rgb[no])
+                    gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
+                    bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
+                    count += 1u32
+                }
+                if x + 1u64 < w64 {
+                    let no = (y * w64 + (x + 1u64)) * 3u64
+                    rsum += bup_k_nan_to_zero(src_rgb[no])
+                    gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
+                    bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
+                    count += 1u32
+                }
+                if y > 0u64 {
+                    let no = ((y - 1u64) * w64 + x) * 3u64
+                    rsum += bup_k_nan_to_zero(src_rgb[no])
+                    gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
+                    bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
+                    count += 1u32
+                }
+                if y + 1u64 < h64 {
+                    let no = ((y + 1u64) * w64 + x) * 3u64
+                    rsum += bup_k_nan_to_zero(src_rgb[no])
+                    gsum += bup_k_nan_to_zero(src_rgb[no + 1u64])
+                    bsum += bup_k_nan_to_zero(src_rgb[no + 2u64])
+                    count += 1u32
+                }
+
+                if count == 0u32 {
+                    dst_rgb[o] = bup_k_nan_to_zero(src_rgb[o])
+                    dst_rgb[o + 1u64] = bup_k_nan_to_zero(src_rgb[o + 1u64])
+                    dst_rgb[o + 2u64] = bup_k_nan_to_zero(src_rgb[o + 2u64])
+                } else {
+                    let count_f = count.to_f32()
+                    dst_rgb[o] = rsum / count_f
+                    dst_rgb[o + 1u64] = gsum / count_f
+                    dst_rgb[o + 2u64] = bsum / count_f
+                }
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    total.to_i32()
+}

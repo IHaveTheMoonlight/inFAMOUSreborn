@@ -1,0 +1,594 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds, NaN-Safety & Zero-Alloc Budget Tests for
+// rt_bilateral_upsample_fast.blood
+//
+// Every test title contains "rt_bilateral_upsample" so
+//   blood test ps3_rsx_backend -k rt_bilateral_upsample
+// runs the complete suite.
+//
+// Every private helper in this file is prefixed with `bup_t_`.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn bup_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) {
+        return false
+    }
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn bup_t_bits_eq(a: f32, b: f32) -> bool {
+    std.f32.to_bits(a) == std.f32.to_bits(b)
+}
+
+@inline
+@overflow(wrap)
+priv fn bup_t_sanitize(v: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        0.0f32
+    } else {
+        v
+    }
+}
+
+priv fn bup_t_all_eq(buf: [f32], expected: f32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if !bup_t_bits_eq(buf[i], expected) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// Scalar reference for one checkerboard-resolve channel.
+@inline
+@overflow(wrap)
+priv fn bup_t_checker_ref_channel(
+    src_rgb: [f32],
+    w: u64,
+    h: u64,
+    parity: u32,
+    x: u64,
+    y: u64,
+    ch: u64,
+) -> f32 {
+    let o = (y * w + x) * 3u64 + ch
+    if ((x.to_u32() + y.to_u32()) & 1u32) == parity {
+        return bup_t_sanitize(src_rgb[o])
+    }
+    let sum: f32 = 0.0f32
+    let count: u32 = 0u32
+    if x > 0u64 {
+        sum += bup_t_sanitize(src_rgb[(y * w + (x - 1u64)) * 3u64 + ch])
+        count += 1u32
+    }
+    if x + 1u64 < w {
+        sum += bup_t_sanitize(src_rgb[(y * w + (x + 1u64)) * 3u64 + ch])
+        count += 1u32
+    }
+    if y > 0u64 {
+        sum += bup_t_sanitize(src_rgb[((y - 1u64) * w + x) * 3u64 + ch])
+        count += 1u32
+    }
+    if y + 1u64 < h {
+        sum += bup_t_sanitize(src_rgb[((y + 1u64) * w + x) * 3u64 + ch])
+        count += 1u32
+    }
+    if count == 0u32 {
+        return bup_t_sanitize(src_rgb[o])
+    }
+    sum / count.to_f32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bup_t_zero_alloc_upsample(
+    half_val: [f32],
+    half_depth: [f32],
+    hw: u32,
+    hh: u32,
+    full_depth: [f32],
+    fw: u32,
+    fh: u32,
+    sigma_z: f32,
+    mut out_full: [f32],
+) -> i32 {
+    native_rsx_bilateral_upsample_2x_f32(
+        half_val,
+        half_depth,
+        hw,
+        hh,
+        full_depth,
+        fw,
+        fh,
+        sigma_z,
+        mut out_full,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bup_t_zero_alloc_checker(
+    src_rgb: [f32],
+    mut dst_rgb: [f32],
+    w: u32,
+    h: u32,
+    parity: u32,
+) -> i32 {
+    native_rsx_checkerboard_resolve_2d_rgb32f(
+        src_rgb,
+        mut dst_rgb,
+        w,
+        h,
+        parity,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Bilateral upsample
+// ----------------------------------------------------------------------------
+
+test "rt_bilateral_upsample uniform field flat depth preserves value" {
+    let half_val: [f32; 4] = [0.375f32; 4]
+    let half_depth: [f32; 4] = [2.5f32; 4]
+    let full_depth: [f32; 16] = [2.5f32; 16]
+    let out: [f32; 16] = [-7.0f32; 16]
+    let rc = native_rsx_bilateral_upsample_2x_f32(
+        half_val,
+        half_depth,
+        2u32,
+        2u32,
+        full_depth,
+        4u32,
+        4u32,
+        0.25f32,
+        mut out,
+    )
+    assert rc == 16i32
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert bup_t_approx(out[i], 0.375f32, 1.0e-6f32)
+        i += 1u64
+    }
+
+    // 1x1 -> 1x1 is a single exact tap.
+    let one_val: [f32; 1] = [0.8125f32; 1]
+    let one_hd: [f32; 1] = [1.25f32; 1]
+    let one_fd: [f32; 1] = [1.25f32; 1]
+    let one_out: [f32; 1] = [-3.0f32; 1]
+    assert native_rsx_bilateral_upsample_2x_f32(
+        one_val,
+        one_hd,
+        1u32,
+        1u32,
+        one_fd,
+        1u32,
+        1u32,
+        0.5f32,
+        mut one_out,
+    ) == 1i32
+    assert bup_t_bits_eq(one_out[0], 0.8125f32)
+}
+
+test "rt_bilateral_upsample sharp depth discontinuity prevents halo bleeding" {
+    let half_val: [f32; 2] = [0.2f32, 1.0f32]
+    let half_depth: [f32; 2] = [0.1f32, 10.0f32]
+    let full_depth: [f32; 8] = [
+        0.1f32, 0.1f32, 10.0f32, 10.0f32,
+        0.1f32, 0.1f32, 10.0f32, 10.0f32,
+    ]
+    let out: [f32; 8] = [-5.0f32; 8]
+    let rc = native_rsx_bilateral_upsample_2x_f32(
+        half_val,
+        half_depth,
+        2u32,
+        1u32,
+        full_depth,
+        4u32,
+        2u32,
+        0.05f32,
+        mut out,
+    )
+    assert rc == 8i32
+    let y: u64 = 0u64
+    while y < 2u64 {
+        let row = y * 4u64
+        assert bup_t_approx(out[row], 0.2f32, 1.0e-4f32)
+        assert bup_t_approx(out[row + 1u64], 0.2f32, 1.0e-3f32)
+        assert out[row + 1u64] < 0.2005f32
+        assert bup_t_approx(out[row + 2u64], 1.0f32, 1.0e-3f32)
+        assert out[row + 2u64] > 0.9995f32
+        assert bup_t_approx(out[row + 3u64], 1.0f32, 1.0e-4f32)
+        y += 1u64
+    }
+}
+
+test "rt_bilateral_upsample sanitizes NaN half values and full depths" {
+    let nan_val: [f32; 1] = [std.f32.NAN]
+    let hd: [f32; 1] = [1.0f32]
+    let fd: [f32; 1] = [1.0f32]
+    let out: [f32; 1] = [-9.0f32; 1]
+    assert native_rsx_bilateral_upsample_2x_f32(
+        nan_val,
+        hd,
+        1u32,
+        1u32,
+        fd,
+        1u32,
+        1u32,
+        0.5f32,
+        mut out,
+    ) == 1i32
+    assert bup_t_bits_eq(out[0], 0.0f32)
+
+    let val: [f32; 1] = [0.75f32]
+    let nan_fd: [f32; 1] = [std.f32.NAN]
+    let out2: [f32; 1] = [-9.0f32; 1]
+    assert native_rsx_bilateral_upsample_2x_f32(
+        val,
+        hd,
+        1u32,
+        1u32,
+        nan_fd,
+        1u32,
+        1u32,
+        0.5f32,
+        mut out2,
+    ) == 1i32
+    assert bup_t_approx(out2[0], 0.75f32, 1.0e-6f32)
+}
+
+// ----------------------------------------------------------------------------
+// Checkerboard resolve
+// ----------------------------------------------------------------------------
+
+test "rt_bilateral_upsample checkerboard constant image preserved identically" {
+    let w: u32 = 4u32
+    let h: u32 = 3u32
+    let n: u64 = 12u64
+    let p: u32 = 0u32
+    while p < 2u32 {
+        let src: [f32; 36] = [0.0f32; 36]
+        let i: u64 = 0u64
+        while i < n {
+            src[i * 3u64] = 0.25f32
+            src[i * 3u64 + 1u64] = 0.5f32
+            src[i * 3u64 + 2u64] = 0.75f32
+            i += 1u64
+        }
+        let dst: [f32; 36] = [-9.0f32; 36]
+        let rc = native_rsx_checkerboard_resolve_2d_rgb32f(
+            src,
+            mut dst,
+            w,
+            h,
+            p,
+        )
+        assert rc == 12i32
+        let j: u64 = 0u64
+        while j < n {
+            assert bup_t_bits_eq(dst[j * 3u64], 0.25f32)
+            assert bup_t_bits_eq(dst[j * 3u64 + 1u64], 0.5f32)
+            assert bup_t_bits_eq(dst[j * 3u64 + 2u64], 0.75f32)
+            j += 1u64
+        }
+        p += 1u32
+    }
+}
+
+test "rt_bilateral_upsample checkerboard reconstructs missing parity from cardinal neighbors" {
+    let w: u32 = 5u32
+    let h: u32 = 5u32
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let p: u32 = 0u32
+    while p < 2u32 {
+        let src: [f32; 75] = [0.0f32; 75]
+        let y: u64 = 0u64
+        while y < h64 {
+            let x: u64 = 0u64
+            while x < w64 {
+                let o = (y * w64 + x) * 3u64
+                let is_valid = ((x.to_u32() + y.to_u32()) & 1u32) == p
+                if is_valid {
+                    let xf = x.to_f32()
+                    let yf = y.to_f32()
+                    src[o] = 0.25f32 + 0.1f32 * xf + 0.2f32 * yf
+                    src[o + 1u64] = 0.5f32 - 0.05f32 * xf + 0.15f32 * yf
+                    src[o + 2u64] = 0.75f32 + 0.03f32 * xf - 0.07f32 * yf
+                } else {
+                    src[o] = -7.0f32
+                    src[o + 1u64] = 123.0f32
+                    src[o + 2u64] = -50.0f32
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+
+        let dst: [f32; 75] = [-11.0f32; 75]
+        let rc = native_rsx_checkerboard_resolve_2d_rgb32f(
+            src,
+            mut dst,
+            w,
+            h,
+            p,
+        )
+        assert rc == 25i32
+
+        let yy: u64 = 0u64
+        while yy < h64 {
+            let x: u64 = 0u64
+            while x < w64 {
+                let o = (yy * w64 + x) * 3u64
+                let xf = x.to_f32()
+                let yf = yy.to_f32()
+                let er = 0.25f32 + 0.1f32 * xf + 0.2f32 * yf
+                let eg = 0.5f32 - 0.05f32 * xf + 0.15f32 * yf
+                let eb = 0.75f32 + 0.03f32 * xf - 0.07f32 * yf
+                let is_valid = ((x.to_u32() + yy.to_u32()) & 1u32) == p
+                if is_valid {
+                    assert bup_t_bits_eq(dst[o], er)
+                    assert bup_t_bits_eq(dst[o + 1u64], eg)
+                    assert bup_t_bits_eq(dst[o + 2u64], eb)
+                } else if x > 0u64 && x + 1u64 < w64 &&
+                    yy > 0u64 && yy + 1u64 < h64 {
+                    // A linear field is harmonic on interior cardinal
+                    // neighbors, so the missing sample is reconstructed.
+                    assert bup_t_approx(dst[o], er, 1.0e-5f32)
+                    assert bup_t_approx(dst[o + 1u64], eg, 1.0e-5f32)
+                    assert bup_t_approx(dst[o + 2u64], eb, 1.0e-5f32)
+                }
+                let ch: u64 = 0u64
+                while ch < 3u64 {
+                    let expected = bup_t_checker_ref_channel(
+                        src,
+                        w64,
+                        h64,
+                        p,
+                        x,
+                        yy,
+                        ch,
+                    )
+                    assert bup_t_approx(dst[o + ch], expected, 1.0e-6f32)
+                    ch += 1u64
+                }
+                x += 1u64
+            }
+            yy += 1u64
+        }
+        p += 1u32
+    }
+}
+
+test "rt_bilateral_upsample checkerboard 1x1 edge case" {
+    let src: [f32; 3] = [0.125f32, 0.5f32, 0.875f32]
+    let dst0: [f32; 3] = [-1.0f32; 3]
+    assert native_rsx_checkerboard_resolve_2d_rgb32f(
+        src,
+        mut dst0,
+        1u32,
+        1u32,
+        0u32,
+    ) == 1i32
+    assert bup_t_bits_eq(dst0[0], 0.125f32)
+    assert bup_t_bits_eq(dst0[1], 0.5f32)
+    assert bup_t_bits_eq(dst0[2], 0.875f32)
+
+    let dst1: [f32; 3] = [-1.0f32; 3]
+    assert native_rsx_checkerboard_resolve_2d_rgb32f(
+        src,
+        mut dst1,
+        1u32,
+        1u32,
+        1u32,
+    ) == 1i32
+    assert bup_t_bits_eq(dst1[0], 0.125f32)
+    assert bup_t_bits_eq(dst1[1], 0.5f32)
+    assert bup_t_bits_eq(dst1[2], 0.875f32)
+
+    let nan_src: [f32; 3] = [std.f32.NAN, 0.25f32, std.f32.NAN]
+    let dst_nan0: [f32; 3] = [-1.0f32; 3]
+    assert native_rsx_checkerboard_resolve_2d_rgb32f(
+        nan_src,
+        mut dst_nan0,
+        1u32,
+        1u32,
+        0u32,
+    ) == 1i32
+    assert bup_t_bits_eq(dst_nan0[0], 0.0f32)
+    assert bup_t_bits_eq(dst_nan0[1], 0.25f32)
+    assert bup_t_bits_eq(dst_nan0[2], 0.0f32)
+
+    let dst_nan1: [f32; 3] = [-1.0f32; 3]
+    assert native_rsx_checkerboard_resolve_2d_rgb32f(
+        nan_src,
+        mut dst_nan1,
+        1u32,
+        1u32,
+        1u32,
+    ) == 1i32
+    assert bup_t_bits_eq(dst_nan1[0], 0.0f32)
+    assert bup_t_bits_eq(dst_nan1[1], 0.25f32)
+    assert bup_t_bits_eq(dst_nan1[2], 0.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Invalid parameter / OOB rejection
+// ----------------------------------------------------------------------------
+
+test "rt_bilateral_upsample rejects invalid sigma_z and bounds leaving output untouched" {
+    let hv: [f32; 4] = [0.25f32; 4]
+    let hd: [f32; 4] = [1.0f32; 4]
+    let fd: [f32; 4] = [1.0f32; 4]
+    let guard: [f32; 4] = [13.5f32; 4]
+
+    assert native_rsx_bilateral_upsample_2x_f32(
+        hv, hd, 2u32, 2u32, fd, 2u32, 2u32, 0.0f32, mut guard,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 13.5f32)
+
+    assert native_rsx_bilateral_upsample_2x_f32(
+        hv, hd, 2u32, 2u32, fd, 2u32, 2u32, -0.25f32, mut guard,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 13.5f32)
+
+    assert native_rsx_bilateral_upsample_2x_f32(
+        hv, hd, 2u32, 2u32, fd, 2u32, 2u32, std.f32.NAN, mut guard,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 13.5f32)
+
+    assert native_rsx_bilateral_upsample_2x_f32(
+        hv, hd, 2u32, 2u32, fd, 2u32, 2u32, std.f32.INFINITY, mut guard,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 13.5f32)
+
+    assert native_rsx_bilateral_upsample_2x_f32(
+        hv, hd, 0u32, 2u32, fd, 2u32, 2u32, 0.5f32, mut guard,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 13.5f32)
+
+    assert native_rsx_bilateral_upsample_2x_f32(
+        hv, hd, 2u32, 0u32, fd, 2u32, 2u32, 0.5f32, mut guard,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 13.5f32)
+
+    assert native_rsx_bilateral_upsample_2x_f32(
+        hv, hd, 2u32, 2u32, fd, 0u32, 2u32, 0.5f32, mut guard,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 13.5f32)
+
+    assert native_rsx_bilateral_upsample_2x_f32(
+        hv, hd, 2u32, 2u32, fd, 2u32, 0u32, 0.5f32, mut guard,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 13.5f32)
+
+    assert native_rsx_bilateral_upsample_2x_f32(
+        hv, hd, 0xFFFFFFFFu32, 2u32, fd, 2u32, 2u32, 0.5f32, mut guard,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 13.5f32)
+
+    assert native_rsx_bilateral_upsample_2x_f32(
+        hv, hd, 2u32, 2u32, fd, 0x7FFFFFFFu32, 2u32, 0.5f32, mut guard,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 13.5f32)
+
+    let short_hv: [f32; 3] = [0.25f32; 3]
+    assert native_rsx_bilateral_upsample_2x_f32(
+        short_hv, hd, 2u32, 2u32, fd, 2u32, 2u32, 0.5f32, mut guard,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 13.5f32)
+
+    let short_hd: [f32; 3] = [1.0f32; 3]
+    assert native_rsx_bilateral_upsample_2x_f32(
+        hv, short_hd, 2u32, 2u32, fd, 2u32, 2u32, 0.5f32, mut guard,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 13.5f32)
+
+    let short_fd: [f32; 3] = [1.0f32; 3]
+    assert native_rsx_bilateral_upsample_2x_f32(
+        hv, hd, 2u32, 2u32, short_fd, 2u32, 2u32, 0.5f32, mut guard,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 13.5f32)
+
+    let short_out: [f32; 3] = [13.5f32; 3]
+    assert native_rsx_bilateral_upsample_2x_f32(
+        hv, hd, 2u32, 2u32, fd, 2u32, 2u32, 0.5f32, mut short_out,
+    ) == -1i32
+    assert bup_t_all_eq(short_out, 13.5f32)
+}
+
+test "rt_bilateral_upsample checkerboard rejects invalid parity and bounds leaving output untouched" {
+    let src: [f32; 12] = [0.25f32; 12]
+    let guard: [f32; 12] = [21.0f32; 12]
+
+    assert native_rsx_checkerboard_resolve_2d_rgb32f(
+        src, mut guard, 2u32, 2u32, 2u32,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 21.0f32)
+
+    assert native_rsx_checkerboard_resolve_2d_rgb32f(
+        src, mut guard, 2u32, 2u32, 0xFFFFFFFFu32,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 21.0f32)
+
+    assert native_rsx_checkerboard_resolve_2d_rgb32f(
+        src, mut guard, 0u32, 2u32, 0u32,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 21.0f32)
+
+    assert native_rsx_checkerboard_resolve_2d_rgb32f(
+        src, mut guard, 2u32, 0u32, 1u32,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 21.0f32)
+
+    assert native_rsx_checkerboard_resolve_2d_rgb32f(
+        src, mut guard, 0xFFFFFFFFu32, 2u32, 0u32,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 21.0f32)
+
+    assert native_rsx_checkerboard_resolve_2d_rgb32f(
+        src, mut guard, 2u32, 0xFFFFFFFFu32, 0u32,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 21.0f32)
+
+    assert native_rsx_checkerboard_resolve_2d_rgb32f(
+        src, mut guard, 0x7FFFFFFFu32, 0x7FFFFFFFu32, 0u32,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 21.0f32)
+
+    let short_src: [f32; 11] = [0.25f32; 11]
+    assert native_rsx_checkerboard_resolve_2d_rgb32f(
+        short_src, mut guard, 2u32, 2u32, 0u32,
+    ) == -1i32
+    assert bup_t_all_eq(guard, 21.0f32)
+
+    let short_dst: [f32; 11] = [21.0f32; 11]
+    assert native_rsx_checkerboard_resolve_2d_rgb32f(
+        src, mut short_dst, 2u32, 2u32, 0u32,
+    ) == -1i32
+    assert bup_t_all_eq(short_dst, 21.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "rt_bilateral_upsample kernels run under @budget(max_heap_allocs: 0)" {
+    let hv: [f32; 4] = [0.25f32, 0.5f32, 0.75f32, 1.0f32]
+    let hd: [f32; 4] = [1.0f32; 4]
+    let fd: [f32; 16] = [1.0f32; 16]
+    let out: [f32; 16] = [0.0f32; 16]
+    assert bup_t_zero_alloc_upsample(
+        hv,
+        hd,
+        2u32,
+        2u32,
+        fd,
+        4u32,
+        4u32,
+        0.25f32,
+        mut out,
+    ) == 16i32
+    assert bup_t_approx(out[0], 0.25f32, 1.0e-5f32)
+
+    let src: [f32; 12] = [0.25f32; 12]
+    let dst: [f32; 12] = [0.0f32; 12]
+    assert bup_t_zero_alloc_checker(
+        src,
+        mut dst,
+        2u32,
+        2u32,
+        0u32,
+    ) == 4i32
+    let i: u64 = 0u64
+    while i < 12u64 {
+        assert bup_t_approx(dst[i], 0.25f32, 1.0e-6f32)
+        i += 1u64
+    }
+}

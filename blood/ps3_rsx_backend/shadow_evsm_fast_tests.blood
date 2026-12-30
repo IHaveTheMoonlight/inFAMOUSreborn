@@ -1,0 +1,779 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, NaN-Safety, OOB & Zero-Alloc Budget Tests for
+// shadow_evsm_fast.blood
+//
+// Every test title contains "shadow_evsm" so
+//   blood test ps3_rsx_backend -k shadow_evsm
+// runs the complete suite.
+//
+// Every private helper and constant in this file is prefixed with `evsm_t_`.
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn evsm_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) {
+        return false
+    }
+    std.f32.abs(a - b) <= eps
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn evsm_t_all_eq_f32(buf: [f32], value: f32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: EVSM depth warp
+// ----------------------------------------------------------------------------
+
+test "shadow_evsm warp symmetry, monotonicity and NaN clamp" {
+    // Symmetry at z = 0.5: d = 0 so pos = 1, neg = -1.
+    let mid_in: [f32; 1] = [0.5f32]
+    let mid_out: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_evsm_warp_depth_batch(
+        mid_in,
+        mut mid_out,
+        1u32,
+        4.0f32,
+        6.0f32,
+    ) == 1i32
+    assert evsm_t_approx(mid_out[0], 1.0f32, 1.0e-6f32)
+    assert evsm_t_approx(mid_out[1], 1.0f32, 1.0e-6f32)
+    assert evsm_t_approx(mid_out[2], -1.0f32, 1.0e-6f32)
+    assert evsm_t_approx(mid_out[3], 1.0f32, 1.0e-6f32)
+
+    // Monotonicity over increasing depth.
+    let depths: [f32; 7] = [
+        0.0f32,
+        0.1f32,
+        0.25f32,
+        0.5f32,
+        0.75f32,
+        0.9f32,
+        1.0f32,
+    ]
+    let warped: [f32; 28] = [-7.0f32; 28]
+    let c_pos = 5.0f32
+    let c_neg = 3.0f32
+    assert native_rsx_evsm_warp_depth_batch(
+        depths,
+        mut warped,
+        7u32,
+        c_pos,
+        c_neg,
+    ) == 7i32
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let base = i * 4u64
+        let d = 2.0f32 * depths[i] - 1.0f32
+        let pos = std.f32.exp(c_pos * d)
+        let neg = -std.f32.exp(-c_neg * d)
+        assert evsm_t_approx(warped[base], pos, 1.0e-5f32)
+        assert evsm_t_approx(warped[base + 1u64], pos * pos, 1.0e-5f32)
+        assert evsm_t_approx(warped[base + 2u64], neg, 1.0e-5f32)
+        assert evsm_t_approx(warped[base + 3u64], neg * neg, 1.0e-5f32)
+        i += 1u64
+    }
+    i = 1u64
+    while i < 7u64 {
+        let prev = (i - 1u64) * 4u64
+        let cur = i * 4u64
+        assert warped[cur] > warped[prev]
+        assert warped[cur + 1u64] > warped[prev + 1u64]
+        assert warped[cur + 2u64] > warped[prev + 2u64]
+        assert warped[cur + 3u64] < warped[prev + 3u64]
+        i += 1u64
+    }
+
+    // NaN clamps to z = 1.0; out-of-range values clamp to [0, 1].
+    let edge_in: [f32; 5] = [
+        std.f32.NAN,
+        1.0f32,
+        -5.0f32,
+        0.0f32,
+        2.0f32,
+    ]
+    let edge_out: [f32; 20] = [-7.0f32; 20]
+    assert native_rsx_evsm_warp_depth_batch(
+        edge_in,
+        mut edge_out,
+        5u32,
+        c_pos,
+        c_neg,
+    ) == 5i32
+    let k: u64 = 0u64
+    while k < 4u64 {
+        assert edge_out[k] == edge_out[4u64 + k]
+        assert edge_out[8u64 + k] == edge_out[12u64 + k]
+        assert edge_out[16u64 + k] == edge_out[4u64 + k]
+        k += 1u64
+    }
+
+    // Zero count writes nothing and returns 0.
+    let zero_out: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_evsm_warp_depth_batch(
+        mid_in,
+        mut zero_out,
+        0u32,
+        c_pos,
+        c_neg,
+    ) == 0i32
+    assert evsm_t_all_eq_f32(zero_out, -7.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: separable 5-tap Gaussian blur row over f32x4 RGBA texels
+// ----------------------------------------------------------------------------
+
+test "shadow_evsm blur5 constant preservation and impulse response" {
+    // Constant field is preserved (weights sum to 1).
+    let const_src: [f32; 32] = [2.75f32; 32]
+    let const_dst: [f32; 32] = [-9.0f32; 32]
+    assert native_rsx_evsm_blur5_row_f32x4(
+        const_src,
+        mut const_dst,
+        8u32,
+    ) == 8i32
+    let i: u64 = 0u64
+    while i < 32u64 {
+        assert evsm_t_approx(const_dst[i], 2.75f32, 1.0e-5f32)
+        i += 1u64
+    }
+
+    // Impulse at interior pixel 3 -> output at x=1..5 is [1,4,6,4,1]/16.
+    let imp_src: [f32; 28] = [0.0f32; 28]
+    imp_src[3u64 * 4u64] = 1.0f32
+    imp_src[3u64 * 4u64 + 1u64] = 2.0f32
+    imp_src[3u64 * 4u64 + 2u64] = -1.0f32
+    imp_src[3u64 * 4u64 + 3u64] = 0.5f32
+    let imp_dst: [f32; 28] = [-9.0f32; 28]
+    assert native_rsx_evsm_blur5_row_f32x4(
+        imp_src,
+        mut imp_dst,
+        7u32,
+    ) == 7i32
+    let weights: [f32; 5] = [
+        0.0625f32,
+        0.25f32,
+        0.375f32,
+        0.25f32,
+        0.0625f32,
+    ]
+    let impulse: [f32; 4] = [1.0f32, 2.0f32, -1.0f32, 0.5f32]
+    let px: u64 = 1u64
+    while px < 6u64 {
+        let ch: u64 = 0u64
+        while ch < 4u64 {
+            let expected = weights[px - 1u64] * impulse[ch]
+            assert evsm_t_approx(
+                imp_dst[px * 4u64 + ch],
+                expected,
+                1.0e-6f32,
+            )
+            ch += 1u64
+        }
+        px += 1u64
+    }
+    let zch: u64 = 0u64
+    while zch < 4u64 {
+        assert imp_dst[zch] == 0.0f32
+        assert imp_dst[6u64 * 4u64 + zch] == 0.0f32
+        zch += 1u64
+    }
+
+    // width = 1: every tap clamps to the single pixel.
+    let one_src: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let one_dst: [f32; 4] = [-9.0f32; 4]
+    assert native_rsx_evsm_blur5_row_f32x4(
+        one_src,
+        mut one_dst,
+        1u32,
+    ) == 1i32
+    let oi: u64 = 0u64
+    while oi < 4u64 {
+        assert evsm_t_approx(one_dst[oi], one_src[oi], 1.0e-6f32)
+        oi += 1u64
+    }
+
+    // width = 3 edge clamping.
+    let three_src: [f32; 12] = [
+        1.0f32,
+        2.0f32,
+        3.0f32,
+        4.0f32,
+        5.0f32,
+        6.0f32,
+        7.0f32,
+        8.0f32,
+        9.0f32,
+        10.0f32,
+        11.0f32,
+        12.0f32,
+    ]
+    let three_dst: [f32; 12] = [-9.0f32; 12]
+    assert native_rsx_evsm_blur5_row_f32x4(
+        three_src,
+        mut three_dst,
+        3u32,
+    ) == 3i32
+    let c0: u64 = 0u64
+    while c0 < 4u64 {
+        let e0 = (11.0f32 * three_src[c0] +
+            4.0f32 * three_src[4u64 + c0] +
+            three_src[8u64 + c0]) / 16.0f32
+        let e1 = (5.0f32 * three_src[c0] +
+            6.0f32 * three_src[4u64 + c0] +
+            5.0f32 * three_src[8u64 + c0]) / 16.0f32
+        let e2 = (three_src[c0] +
+            4.0f32 * three_src[4u64 + c0] +
+            11.0f32 * three_src[8u64 + c0]) / 16.0f32
+        assert evsm_t_approx(three_dst[c0], e0, 1.0e-5f32)
+        assert evsm_t_approx(three_dst[4u64 + c0], e1, 1.0e-5f32)
+        assert evsm_t_approx(three_dst[8u64 + c0], e2, 1.0e-5f32)
+        c0 += 1u64
+    }
+
+    // width = 0 returns 0 and leaves the destination untouched.
+    let empty_src: [f32; 0] = []
+    let empty_dst: [f32; 0] = []
+    assert native_rsx_evsm_blur5_row_f32x4(
+        empty_src,
+        mut empty_dst,
+        0u32,
+    ) == 0i32
+    let keep_dst: [f32; 4] = [-9.0f32; 4]
+    assert native_rsx_evsm_blur5_row_f32x4(
+        one_src,
+        mut keep_dst,
+        0u32,
+    ) == 0i32
+    assert evsm_t_all_eq_f32(keep_dst, -9.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: Chebyshev visibility batch
+// ----------------------------------------------------------------------------
+
+test "shadow_evsm chebyshev lit, occluded and penumbra visibility" {
+    let c_pos = 4.0f32
+    let c_neg = 4.0f32
+    let min_var = 1.0e-4f32
+    let bleed = 0.0f32
+
+    // Single occluder at z = 0.8 -> EVSM moments.
+    let occl_depth: [f32; 1] = [0.8f32]
+    let occl_evsm: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_evsm_warp_depth_batch(
+        occl_depth,
+        mut occl_evsm,
+        1u32,
+        c_pos,
+        c_neg,
+    ) == 1i32
+
+    // Pack the same single occluder moments once per receiver.
+    let occl3_evsm: [f32; 12] = [-7.0f32; 12]
+    let oi: u64 = 0u64
+    while oi < 3u64 {
+        let ob = oi * 4u64
+        occl3_evsm[ob] = occl_evsm[0]
+        occl3_evsm[ob + 1u64] = occl_evsm[1]
+        occl3_evsm[ob + 2u64] = occl_evsm[2]
+        occl3_evsm[ob + 3u64] = occl_evsm[3]
+        oi += 1u64
+    }
+
+    // Receiver in front of the occluder is fully lit; behind is occluded.
+    let recv: [f32; 3] = [0.2f32, 0.8f32, 0.99f32]
+    let vis: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_evsm_chebyshev_batch(
+        occl3_evsm,
+        recv,
+        mut vis,
+        3u32,
+        c_pos,
+        c_neg,
+        min_var,
+        bleed,
+    ) == 3i32
+    assert evsm_t_approx(vis[0], 1.0f32, 1.0e-6f32)
+    assert evsm_t_approx(vis[1], 1.0f32, 1.0e-6f32)
+    assert vis[2] >= 0.0f32
+    assert vis[2] < 0.01f32
+    assert vis[2] <= 1.0f32
+
+    // min_var floor raises visibility behind a single occluder.
+    let recv_far: [f32; 1] = [0.99f32]
+    let vis_floor: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_evsm_chebyshev_batch(
+        occl_evsm,
+        recv_far,
+        mut vis_floor,
+        1u32,
+        c_pos,
+        c_neg,
+        4.0f32,
+        0.0f32,
+    ) == 1i32
+    assert vis_floor[0] > vis[2]
+    assert vis_floor[0] > 0.0f32
+    assert vis_floor[0] < 1.0f32
+
+    // Blurred moments between two occluders at z = 0.4 and z = 0.7.
+    let pair_depth: [f32; 2] = [0.4f32, 0.7f32]
+    let pair_evsm: [f32; 8] = [-7.0f32; 8]
+    assert native_rsx_evsm_warp_depth_batch(
+        pair_depth,
+        mut pair_evsm,
+        2u32,
+        c_pos,
+        c_neg,
+    ) == 2i32
+    let blurred: [f32; 4] = [-7.0f32; 4]
+    let bi: u64 = 0u64
+    while bi < 4u64 {
+        blurred[bi] = 0.5f32 * (
+            pair_evsm[bi] + pair_evsm[4u64 + bi]
+        )
+        bi += 1u64
+    }
+    let pen_recv: [f32; 1] = [0.7f32]
+    let pen_vis: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_evsm_chebyshev_batch(
+        blurred,
+        pen_recv,
+        mut pen_vis,
+        1u32,
+        c_pos,
+        c_neg,
+        min_var,
+        bleed,
+    ) == 1i32
+    assert pen_vis[0] > 0.0f32
+    assert pen_vis[0] < 1.0f32
+    assert evsm_t_approx(pen_vis[0], 0.5f32, 0.05f32)
+
+    // Light-bleed reduction remaps the penumbra and clamps low visibility.
+    let bleed_vis: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_evsm_chebyshev_batch(
+        blurred,
+        pen_recv,
+        mut bleed_vis,
+        1u32,
+        c_pos,
+        c_neg,
+        min_var,
+        0.25f32,
+    ) == 1i32
+    assert bleed_vis[0] > 0.0f32
+    assert bleed_vis[0] < pen_vis[0]
+    assert evsm_t_approx(
+        bleed_vis[0],
+        (pen_vis[0] - 0.25f32) / 0.75f32,
+        1.0e-3f32,
+    )
+    let killed_vis: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_evsm_chebyshev_batch(
+        blurred,
+        pen_recv,
+        mut killed_vis,
+        1u32,
+        c_pos,
+        c_neg,
+        min_var,
+        0.9f32,
+    ) == 1i32
+    assert killed_vis[0] == 0.0f32
+
+    // Receiver NaN clamps to the far plane z = 1.0.
+    let nan_recv: [f32; 2] = [std.f32.NAN, 1.0f32]
+    let nan_vis: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_evsm_chebyshev_batch(
+        occl3_evsm,
+        nan_recv,
+        mut nan_vis,
+        2u32,
+        c_pos,
+        c_neg,
+        min_var,
+        bleed,
+    ) == 2i32
+    assert nan_vis[0] == nan_vis[1]
+}
+
+// ----------------------------------------------------------------------------
+// Invalid scalar parameters and OOB slices leave outputs untouched
+// ----------------------------------------------------------------------------
+
+test "shadow_evsm invalid inputs and OOB rejection" {
+    // Warp: bad c_pos / c_neg values.
+    let src: [f32; 4] = [0.0f32, 0.25f32, 0.5f32, 0.75f32]
+    let out: [f32; 8] = [-7.0f32; 8]
+    let bad_params: [f32; 7] = [
+        0.0f32,
+        -1.0f32,
+        40.0001f32,
+        41.0f32,
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+    ]
+    let pi: u64 = 0u64
+    while pi < 7u64 {
+        let bad = bad_params[pi]
+        assert native_rsx_evsm_warp_depth_batch(
+            src,
+            mut out,
+            2u32,
+            bad,
+            4.0f32,
+        ) == -1i32
+        assert evsm_t_all_eq_f32(out, -7.0f32)
+        assert native_rsx_evsm_warp_depth_batch(
+            src,
+            mut out,
+            2u32,
+            4.0f32,
+            bad,
+        ) == -1i32
+        assert evsm_t_all_eq_f32(out, -7.0f32)
+        pi += 1u64
+    }
+
+    // Boundary value 40.0 is accepted.
+    let out_boundary: [f32; 8] = [-7.0f32; 8]
+    assert native_rsx_evsm_warp_depth_batch(
+        src,
+        mut out_boundary,
+        2u32,
+        40.0f32,
+        40.0f32,
+    ) == 2i32
+    assert evsm_t_approx(
+        out_boundary[0],
+        std.f32.exp(-40.0f32),
+        1.0e-12f32,
+    )
+    assert evsm_t_approx(
+        out_boundary[2],
+        -std.f32.exp(40.0f32),
+        1.0e-3f32,
+    )
+
+    // Warp: short slices and count overflow.
+    let short_depth: [f32; 1] = [0.5f32]
+    let out2: [f32; 10] = [-7.0f32; 10]
+    assert native_rsx_evsm_warp_depth_batch(
+        short_depth,
+        mut out2,
+        2u32,
+        4.0f32,
+        4.0f32,
+    ) == -1i32
+    assert evsm_t_all_eq_f32(out2, -7.0f32)
+    let short_out: [f32; 7] = [-7.0f32; 7]
+    assert native_rsx_evsm_warp_depth_batch(
+        src,
+        mut short_out,
+        2u32,
+        4.0f32,
+        4.0f32,
+    ) == -1i32
+    assert evsm_t_all_eq_f32(short_out, -7.0f32)
+    assert native_rsx_evsm_warp_depth_batch(
+        src,
+        mut out2,
+        0x80000000u32,
+        4.0f32,
+        4.0f32,
+    ) == -1i32
+    assert evsm_t_all_eq_f32(out2, -7.0f32)
+
+    // Blur: width overflow, short slices and untouched destination.
+    let blur_src: [f32; 12] = [1.0f32; 12]
+    let blur_dst: [f32; 12] = [-7.0f32; 12]
+    assert native_rsx_evsm_blur5_row_f32x4(
+        blur_src,
+        mut blur_dst,
+        0x80000000u32,
+    ) == -1i32
+    assert evsm_t_all_eq_f32(blur_dst, -7.0f32)
+    let short_bsrc: [f32; 11] = [1.0f32; 11]
+    assert native_rsx_evsm_blur5_row_f32x4(
+        short_bsrc,
+        mut blur_dst,
+        3u32,
+    ) == -1i32
+    assert evsm_t_all_eq_f32(blur_dst, -7.0f32)
+    let short_bdst: [f32; 11] = [-7.0f32; 11]
+    assert native_rsx_evsm_blur5_row_f32x4(
+        blur_src,
+        mut short_bdst,
+        3u32,
+    ) == -1i32
+    assert evsm_t_all_eq_f32(short_bdst, -7.0f32)
+
+    // Chebyshev: bad c_pos / c_neg values.
+    let occl: [f32; 4] = [1.0f32, 1.0f32, -1.0f32, 1.0f32]
+    let recv: [f32; 2] = [0.25f32, 0.75f32]
+    let cvis: [f32; 2] = [-7.0f32; 2]
+    let ci: u64 = 0u64
+    while ci < 7u64 {
+        let bad = bad_params[ci]
+        assert native_rsx_evsm_chebyshev_batch(
+            occl,
+            recv,
+            mut cvis,
+            2u32,
+            bad,
+            4.0f32,
+            0.0f32,
+            0.0f32,
+        ) == -1i32
+        assert evsm_t_all_eq_f32(cvis, -7.0f32)
+        assert native_rsx_evsm_chebyshev_batch(
+            occl,
+            recv,
+            mut cvis,
+            2u32,
+            4.0f32,
+            bad,
+            0.0f32,
+            0.0f32,
+        ) == -1i32
+        assert evsm_t_all_eq_f32(cvis, -7.0f32)
+        ci += 1u64
+    }
+
+    // Chebyshev: bad min_var values.
+    let bad_min_var: [f32; 5] = [
+        -1.0f32,
+        -1.0e-6f32,
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+    ]
+    let mi: u64 = 0u64
+    while mi < 5u64 {
+        assert native_rsx_evsm_chebyshev_batch(
+            occl,
+            recv,
+            mut cvis,
+            2u32,
+            4.0f32,
+            4.0f32,
+            bad_min_var[mi],
+            0.0f32,
+        ) == -1i32
+        assert evsm_t_all_eq_f32(cvis, -7.0f32)
+        mi += 1u64
+    }
+
+    // Chebyshev: bad bleed_reduce values.
+    let bad_bleed: [f32; 7] = [
+        -1.0f32,
+        -1.0e-6f32,
+        1.0f32,
+        1.5f32,
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+    ]
+    let li: u64 = 0u64
+    while li < 7u64 {
+        assert native_rsx_evsm_chebyshev_batch(
+            occl,
+            recv,
+            mut cvis,
+            2u32,
+            4.0f32,
+            4.0f32,
+            0.0f32,
+            bad_bleed[li],
+        ) == -1i32
+        assert evsm_t_all_eq_f32(cvis, -7.0f32)
+        li += 1u64
+    }
+
+    // Chebyshev: short slices and count overflow.
+    let short_evsm: [f32; 7] = [0.0f32; 7]
+    assert native_rsx_evsm_chebyshev_batch(
+        short_evsm,
+        recv,
+        mut cvis,
+        2u32,
+        4.0f32,
+        4.0f32,
+        0.0f32,
+        0.0f32,
+    ) == -1i32
+    assert evsm_t_all_eq_f32(cvis, -7.0f32)
+    let short_recv: [f32; 1] = [0.5f32]
+    assert native_rsx_evsm_chebyshev_batch(
+        occl,
+        short_recv,
+        mut cvis,
+        2u32,
+        4.0f32,
+        4.0f32,
+        0.0f32,
+        0.0f32,
+    ) == -1i32
+    assert evsm_t_all_eq_f32(cvis, -7.0f32)
+    let short_cvis: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_evsm_chebyshev_batch(
+        occl,
+        recv,
+        mut short_cvis,
+        2u32,
+        4.0f32,
+        4.0f32,
+        0.0f32,
+        0.0f32,
+    ) == -1i32
+    assert evsm_t_all_eq_f32(short_cvis, -7.0f32)
+    assert native_rsx_evsm_chebyshev_batch(
+        occl,
+        recv,
+        mut cvis,
+        0x80000000u32,
+        4.0f32,
+        4.0f32,
+        0.0f32,
+        0.0f32,
+    ) == -1i32
+    assert evsm_t_all_eq_f32(cvis, -7.0f32)
+
+    // Chebyshev: zero count writes nothing and returns 0.
+    let zero_vis: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_evsm_chebyshev_batch(
+        occl,
+        recv,
+        mut zero_vis,
+        0u32,
+        4.0f32,
+        4.0f32,
+        0.0f32,
+        0.0f32,
+    ) == 0i32
+    assert evsm_t_all_eq_f32(zero_vis, -7.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn evsm_t_zero_alloc_warp(
+    depth01: [f32],
+    mut out_evsm4: [f32],
+    count: u32,
+    c_pos: f32,
+    c_neg: f32,
+) -> i32 {
+    native_rsx_evsm_warp_depth_batch(
+        depth01,
+        mut out_evsm4,
+        count,
+        c_pos,
+        c_neg,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn evsm_t_zero_alloc_blur(
+    src_rgba: [f32],
+    mut dst_rgba: [f32],
+    width: u32,
+) -> i32 {
+    native_rsx_evsm_blur5_row_f32x4(src_rgba, mut dst_rgba, width)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn evsm_t_zero_alloc_cheb(
+    evsm4: [f32],
+    receiver_depth01: [f32],
+    mut out_vis: [f32],
+    count: u32,
+    c_pos: f32,
+    c_neg: f32,
+    min_var: f32,
+    bleed_reduce: f32,
+) -> i32 {
+    native_rsx_evsm_chebyshev_batch(
+        evsm4,
+        receiver_depth01,
+        mut out_vis,
+        count,
+        c_pos,
+        c_neg,
+        min_var,
+        bleed_reduce,
+    )
+}
+
+test "shadow_evsm kernels run under @budget(max_heap_allocs: 0)" {
+    let depth: [f32; 5] = [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32]
+    let moments: [f32; 20] = [-7.0f32; 20]
+    assert evsm_t_zero_alloc_warp(
+        depth,
+        mut moments,
+        5u32,
+        4.0f32,
+        4.0f32,
+    ) == 5i32
+    assert moments[0] < 1.0f32
+    assert evsm_t_approx(moments[2u64 * 4u64], 1.0f32, 1.0e-6f32)
+    assert moments[4u64 * 4u64] > 1.0f32
+
+    let src: [f32; 20] = [3.0f32; 20]
+    let dst: [f32; 20] = [-7.0f32; 20]
+    assert evsm_t_zero_alloc_blur(src, mut dst, 5u32) == 5i32
+    assert evsm_t_approx(dst[0], 3.0f32, 1.0e-5f32)
+    assert evsm_t_approx(dst[19], 3.0f32, 1.0e-5f32)
+
+    let occl_depth: [f32; 1] = [0.8f32]
+    let occl: [f32; 4] = [-7.0f32; 4]
+    assert evsm_t_zero_alloc_warp(
+        occl_depth,
+        mut occl,
+        1u32,
+        4.0f32,
+        4.0f32,
+    ) == 1i32
+    let occl2: [f32; 8] = [-7.0f32; 8]
+    let oi: u64 = 0u64
+    while oi < 2u64 {
+        let ob = oi * 4u64
+        occl2[ob] = occl[0]
+        occl2[ob + 1u64] = occl[1]
+        occl2[ob + 2u64] = occl[2]
+        occl2[ob + 3u64] = occl[3]
+        oi += 1u64
+    }
+    let recv: [f32; 2] = [0.1f32, 0.95f32]
+    let vis: [f32; 2] = [-7.0f32; 2]
+    assert evsm_t_zero_alloc_cheb(
+        occl2,
+        recv,
+        mut vis,
+        2u32,
+        4.0f32,
+        4.0f32,
+        1.0e-4f32,
+        0.0f32,
+    ) == 2i32
+    assert evsm_t_approx(vis[0], 1.0f32, 1.0e-6f32)
+    assert vis[1] < 0.01f32
+}

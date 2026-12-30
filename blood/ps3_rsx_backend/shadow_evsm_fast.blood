@@ -1,0 +1,290 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX EVSM shadow-map fast kernels (Blood 0.0.28)
+//
+// 100% hardware-agnostic and zero-allocation implementations using only
+// portable `std.simd.f32x4`, `std.f32` and `std.u32` operations. No
+// architecture- or vendor-specific intrinsics are used, so the same code runs
+// on every CPU and GPU backend:
+//   1. Exponential Variance Shadow Map (EVSM) depth-warp batch
+//   2. Separable 5-tap Gaussian row blur over f32x4 RGBA moment texels
+//   3. Chebyshev upper-bound visibility batch with light-bleed reduction
+//
+// Every public kernel validates all scalar parameters and slice bounds before
+// writing and returns -1i32 on invalid input with outputs left untouched.
+// ============================================================================
+
+// Clamp a depth sample to [0, 1]; NaN maps to the far plane (1.0) and
+// infinities saturate to the nearest endpoint.
+@inline(always)
+@overflow(wrap)
+priv fn evsm_k_clamp01_nan_far(v: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        1.0f32
+    } else if v < 0.0f32 {
+        0.0f32
+    } else if v > 1.0f32 {
+        1.0f32
+    } else {
+        v
+    }
+}
+
+// Clamp a signed tap offset `x + offset` to the inclusive range [0, max_x].
+@inline(always)
+@overflow(wrap)
+priv fn evsm_k_clamp_tap(x: u64, offset: i64, max_x: u64) -> u64 {
+    let raw = x.to_i64() + offset
+    if raw < 0i64 {
+        0u64
+    } else if raw > max_x.to_i64() {
+        max_x
+    } else {
+        raw.to_u64()
+    }
+}
+
+// Chebyshev upper-bound visibility for one exponential depth channel.
+// Returns 1.0 when the receiver is in front of (or at) the mean occluder
+// depth; otherwise applies the variance bound with a floor of `min_var` and
+// the light-bleed reduction remap:
+//   p_vis = clamp((p - bleed_reduce) / (1 - bleed_reduce), 0, 1)
+@inline(always)
+@overflow(wrap)
+priv fn evsm_k_chebyshev(
+    m1: f32,
+    m2: f32,
+    t: f32,
+    min_var: f32,
+    bleed_reduce: f32,
+) -> f32 {
+    if t <= m1 {
+        return 1.0f32
+    }
+    let raw_var = m2 - m1 * m1
+    let variance = if raw_var > min_var {
+        raw_var
+    } else {
+        min_var
+    }
+    let d = t - m1
+    let p = variance / (variance + d * d)
+    let reduced = (p - bleed_reduce) / (1.0f32 - bleed_reduce)
+    std.f32.clamp(reduced, 0.0f32, 1.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: EVSM depth-warp batch.
+//
+// For each i in 0..count:
+//     z   = clamp(depth01[i], 0, 1) with NaN -> 1.0
+//     d   = 2 * z - 1
+//     pos = exp(c_pos * d)
+//     neg = -exp(-c_neg * d)
+// and writes the four moments [pos, pos^2, neg, neg^2] to
+// `out_evsm4[i*4 .. i*4+3]`.
+//
+// Returns count, or -1 when c_pos / c_neg are non-finite or outside
+// (0, 40], count overflows i32, or either slice is too short. Output is
+// untouched on error; count == 0 writes nothing and returns 0.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_evsm_warp_depth_batch(
+    depth01: [f32],
+    mut out_evsm4: [f32],
+    count: u32,
+    c_pos: f32,
+    c_neg: f32,
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(c_pos) || !(c_pos > 0.0f32) ||
+        !(c_pos <= 40.0f32) {
+        return -1i32
+    }
+    if !std.f32.is_finite(c_neg) || !(c_neg > 0.0f32) ||
+        !(c_neg <= 40.0f32) {
+        return -1i32
+    }
+    let n = count.to_u64()
+    let out_need = n * 4u64
+    if depth01.len() < n || out_evsm4.len() < out_need {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let z = evsm_k_clamp01_nan_far(depth01[i])
+        let d = 2.0f32 * z - 1.0f32
+        let pos = std.f32.exp(c_pos * d)
+        let neg = -std.f32.exp(-c_neg * d)
+        let base = i * 4u64
+        out_evsm4[base] = pos
+        out_evsm4[base + 1u64] = pos * pos
+        out_evsm4[base + 2u64] = neg
+        out_evsm4[base + 3u64] = neg * neg
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: separable 5-tap Gaussian blur row over f32x4 RGBA texels.
+//
+// For each output pixel x in 0..width:
+//     dst[x] = (1*src[x-2] + 4*src[x-1] + 6*src[x] + 4*src[x+1]
+//               + 1*src[x+2]) / 16
+// where each src[] is a 4-float vector loaded/stored with portable
+// `std.simd.f32x4` and out-of-range taps clamp to [0, width - 1].
+//
+// Returns width, or -1 when width overflows i32 or either slice has fewer
+// than width * 4 elements. Output is untouched on error; width == 0 writes
+// nothing and returns 0.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_evsm_blur5_row_f32x4(
+    src_rgba: [f32],
+    mut dst_rgba: [f32],
+    width: u32,
+) -> i32 {
+    if width > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let w = width.to_u64()
+    let floats = w * 4u64
+    if src_rgba.len() < floats || dst_rgba.len() < floats {
+        return -1i32
+    }
+    if width == 0u32 {
+        return 0i32
+    }
+
+    let max_x = w - 1u64
+    let w1 = std.simd.f32x4.splat(1.0f32)
+    let w4 = std.simd.f32x4.splat(4.0f32)
+    let w6 = std.simd.f32x4.splat(6.0f32)
+    let inv16 = std.simd.f32x4.splat(0.0625f32)
+
+    let x: u64 = 0u64
+    while x < w {
+        let x0 = evsm_k_clamp_tap(x, -2i64, max_x)
+        let x1 = evsm_k_clamp_tap(x, -1i64, max_x)
+        let x2 = x
+        let x3 = evsm_k_clamp_tap(x, 1i64, max_x)
+        let x4 = evsm_k_clamp_tap(x, 2i64, max_x)
+
+        let v0 = std.simd.f32x4.load_slice(src_rgba, x0 * 4u64)
+        let v1 = std.simd.f32x4.load_slice(src_rgba, x1 * 4u64)
+        let v2 = std.simd.f32x4.load_slice(src_rgba, x2 * 4u64)
+        let v3 = std.simd.f32x4.load_slice(src_rgba, x3 * 4u64)
+        let v4 = std.simd.f32x4.load_slice(src_rgba, x4 * 4u64)
+
+        let left = std.simd.f32x4.add(
+            std.simd.f32x4.mul(v0, w1),
+            std.simd.f32x4.mul(v1, w4),
+        )
+        let center = std.simd.f32x4.mul(v2, w6)
+        let right = std.simd.f32x4.add(
+            std.simd.f32x4.mul(v3, w4),
+            std.simd.f32x4.mul(v4, w1),
+        )
+        let sum = std.simd.f32x4.add(
+            std.simd.f32x4.add(left, center),
+            right,
+        )
+        let out = std.simd.f32x4.mul(sum, inv16)
+        std.simd.f32x4.store_slice(out, mut dst_rgba, x * 4u64)
+        x += 1u64
+    }
+    width.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: EVSM Chebyshev visibility batch.
+//
+// For each i in 0..count the receiver depth is clamped / NaN-sanitized to
+// z in [0, 1] and warped to:
+//     pos_z =  exp(c_pos * (2*z - 1))
+//     neg_z = -exp(-c_neg * (2*z - 1))
+// With moments e0..e3 = evsm4[i*4 .. i*4+3] the visibility is:
+//     vis = clamp(min(cheb(e0, e1, pos_z),
+//                     cheb(e2, e3, neg_z)), 0, 1)
+// where cheb() is the variance-based upper bound with `min_var` floor and
+// `bleed_reduce` light-bleed remap.
+//
+// Returns count, or -1 when c_pos / c_neg are non-finite or outside (0, 40],
+// min_var is negative / non-finite, bleed_reduce is non-finite or outside
+// [0, 1), count overflows i32, or any slice is too short. Output is untouched
+// on error; count == 0 writes nothing and returns 0.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_evsm_chebyshev_batch(
+    evsm4: [f32],
+    receiver_depth01: [f32],
+    mut out_vis: [f32],
+    count: u32,
+    c_pos: f32,
+    c_neg: f32,
+    min_var: f32,
+    bleed_reduce: f32,
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(c_pos) || !(c_pos > 0.0f32) ||
+        !(c_pos <= 40.0f32) {
+        return -1i32
+    }
+    if !std.f32.is_finite(c_neg) || !(c_neg > 0.0f32) ||
+        !(c_neg <= 40.0f32) {
+        return -1i32
+    }
+    if !std.f32.is_finite(min_var) || !(min_var >= 0.0f32) {
+        return -1i32
+    }
+    if !std.f32.is_finite(bleed_reduce) ||
+        !(bleed_reduce >= 0.0f32) || !(bleed_reduce < 1.0f32) {
+        return -1i32
+    }
+    let n = count.to_u64()
+    let evsm_need = n * 4u64
+    if evsm4.len() < evsm_need || receiver_depth01.len() < n ||
+        out_vis.len() < n {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let z = evsm_k_clamp01_nan_far(receiver_depth01[i])
+        let d = 2.0f32 * z - 1.0f32
+        let pos_z = std.f32.exp(c_pos * d)
+        let neg_z = -std.f32.exp(-c_neg * d)
+        let base = i * 4u64
+        let vis_pos = evsm_k_chebyshev(
+            evsm4[base],
+            evsm4[base + 1u64],
+            pos_z,
+            min_var,
+            bleed_reduce,
+        )
+        let vis_neg = evsm_k_chebyshev(
+            evsm4[base + 2u64],
+            evsm4[base + 3u64],
+            neg_z,
+            min_var,
+            bleed_reduce,
+        )
+        let vis = std.f32.min(vis_pos, vis_neg)
+        out_vis[i] = std.f32.clamp(vis, 0.0f32, 1.0f32)
+        i += 1u64
+    }
+    count.to_i32()
+}

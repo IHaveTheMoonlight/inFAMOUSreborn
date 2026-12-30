@@ -1,0 +1,284 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Portable Reverb / Delay-Line DSP Kernels
+//
+// Freeverb/Schroeder comb and allpass filters, a stereo dry/wet width mixer,
+// and a mix-bus clear kernel. Everything uses scalar `std` math and portable
+// `std.simd.f32x4` only, with no architecture or vendor intrinsics. Every
+// kernel validates slice bounds before writing, returns -1i32 on OOB or
+// invalid arguments without modifying buffers, and performs zero heap
+// allocations (`@budget(max_heap_allocs: 0)`, `@overflow(wrap)`).
+// ============================================================================
+
+priv const AUD_RV_I32_MAX: u64 = 2147483647u64
+// Denormal-flush threshold: magnitudes below this are snapped to +0.0.
+priv const AUD_RV_DENORMAL_EPS: f32 = 1e-20f32
+
+// Flush denormals (`|v| < 1e-20`) and negative zero to +0.0.
+@inline
+@overflow(wrap)
+priv fn aud_rv_flush_denormal(v: f32) -> f32 {
+    if std.f32.abs(v) < AUD_RV_DENORMAL_EPS {
+        0.0f32
+    } else {
+        v
+    }
+}
+
+// Treat non-finite filter/gain parameters as 0.0.
+@inline
+@overflow(wrap)
+priv fn aud_rv_sanitize_param(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0f32 }
+}
+
+// ============================================================================
+// Public Kernels
+// ============================================================================
+
+/// Freeverb/Schroeder lowpass-damped feedback comb filter.
+/// For each input sample: reads the delayed sample `d = delay_buf[pos]`,
+/// updates the one-pole lowpass state `lp = d * (1 - damp) + lp * damp`,
+/// writes `input[i] + lp * feedback` back into the delay line, accumulates
+/// `d` into `out_accum[i]` (read-modify-write), and advances `pos_box[0]`
+/// modulo `delay_len`. Delay-line and lowpass states are flushed when their
+/// magnitude falls below 1e-20. `delay_len` must be >= 1 and `pos_box[0]`
+/// must be < `delay_len`. Returns `count` on success, or -1i32 without
+/// writing on OOB or invalid arguments.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_comb_filter_block(
+    input: [f32],
+    mut out_accum: [f32],
+    mut delay_buf: [f32],
+    delay_len: u32,
+    mut pos_box: [u32],
+    feedback: f32,
+    damp: f32,
+    mut lp_box: [f32],
+    count: u32,
+) -> i32 {
+    let n = count.to_u64()
+    let dlen = delay_len.to_u64()
+    if n > AUD_RV_I32_MAX || dlen == 0u64 {
+        return -1i32
+    }
+    if input.len() < n || out_accum.len() < n || delay_buf.len() < dlen {
+        return -1i32
+    }
+    if pos_box.len() < 1u64 || lp_box.len() < 1u64 {
+        return -1i32
+    }
+    let start_pos = pos_box[0].to_u64()
+    if start_pos >= dlen {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+    let fb = aud_rv_sanitize_param(feedback)
+    let dp = aud_rv_sanitize_param(damp)
+    let one_minus_damp = 1.0f32 - dp
+    let pos = start_pos
+    let lp = aud_rv_flush_denormal(lp_box[0])
+    let i: u64 = 0u64
+    while i < n {
+        let delayed = aud_rv_flush_denormal(delay_buf[pos])
+        let lp_next = aud_rv_flush_denormal(
+            std.f32.fma(delayed, one_minus_damp, lp * dp),
+        )
+        let stored = aud_rv_flush_denormal(std.f32.fma(lp_next, fb, input[i]))
+        delay_buf[pos] = stored
+        out_accum[i] = out_accum[i] + delayed
+        lp = lp_next
+        pos = pos + 1u64
+        if pos >= dlen {
+            pos = 0u64
+        }
+        i = i + 1u64
+    }
+    pos_box[0] = pos.to_u32()
+    lp_box[0] = lp
+    count.to_i32()
+}
+
+/// Schroeder allpass diffuser filter applied in-place to `buf[0..count]`.
+/// For each sample `x = buf[i]`: reads `d = delay_buf[pos]`, emits
+/// `y = -feedback * x + d`, and stores `x + feedback * y` back into the delay
+/// line, advancing `pos_box[0]` modulo `delay_len`. With `|feedback| < 1` the
+/// filter is unity-gain allpass and preserves signal energy. Delay-line state
+/// and output are flushed when their magnitude falls below 1e-20. `delay_len`
+/// must be >= 1 and `pos_box[0]` must be < `delay_len`. Returns `count` on
+/// success, or -1i32 without writing on OOB or invalid arguments.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_allpass_filter_block(
+    mut buf: [f32],
+    mut delay_buf: [f32],
+    delay_len: u32,
+    mut pos_box: [u32],
+    feedback: f32,
+    count: u32,
+) -> i32 {
+    let n = count.to_u64()
+    let dlen = delay_len.to_u64()
+    if n > AUD_RV_I32_MAX || dlen == 0u64 {
+        return -1i32
+    }
+    if buf.len() < n || delay_buf.len() < dlen || pos_box.len() < 1u64 {
+        return -1i32
+    }
+    let start_pos = pos_box[0].to_u64()
+    if start_pos >= dlen {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+    let g = aud_rv_sanitize_param(feedback)
+    let pos = start_pos
+    let i: u64 = 0u64
+    while i < n {
+        let x = buf[i]
+        let delayed = aud_rv_flush_denormal(delay_buf[pos])
+        let y = aud_rv_flush_denormal(std.f32.fma(0.0f32 - g, x, delayed))
+        let stored = aud_rv_flush_denormal(std.f32.fma(g, y, x))
+        delay_buf[pos] = stored
+        buf[i] = y
+        pos = pos + 1u64
+        if pos >= dlen {
+            pos = 0u64
+        }
+        i = i + 1u64
+    }
+    pos_box[0] = pos.to_u32()
+    count.to_i32()
+}
+
+/// Stereo dry/wet width mixer using portable `std.simd.f32x4`.
+/// `dst_interleaved[0..2*frames]` initially holds the interleaved dry stereo
+/// signal and is replaced in place with:
+///   w1 = wet_gain * (width / 2 + 0.5)
+///   w2 = wet_gain * ((1 - width) / 2)
+///   out_l = dry_l * dry_gain + wet_l * w1 + wet_r * w2
+///   out_r = dry_r * dry_gain + wet_r * w1 + wet_l * w2
+/// `width = 0` collapses the wet signal to mono, `width = 1` keeps full
+/// stereo separation. Non-finite gains or width are treated as 0. Returns
+/// `frames` on success, or -1i32 without writing on OOB or invalid arguments.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_stereo_width_mix_f32x4(
+    wet_l: [f32],
+    wet_r: [f32],
+    mut dst_interleaved: [f32],
+    frames: u32,
+    wet_gain: f32,
+    dry_gain: f32,
+    width: f32,
+) -> i32 {
+    let n = frames.to_u64()
+    if n > AUD_RV_I32_MAX {
+        return -1i32
+    }
+    if wet_l.len() < n || wet_r.len() < n || dst_interleaved.len() < n * 2u64 {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+    let wg = aud_rv_sanitize_param(wet_gain)
+    let dg = aud_rv_sanitize_param(dry_gain)
+    let wd = aud_rv_sanitize_param(width)
+    let w1 = wg * (wd / 2.0f32 + 0.5f32)
+    let w2 = wg * ((1.0f32 - wd) / 2.0f32)
+
+    let vw1 = std.simd.f32x4.splat(w1)
+    let vw2 = std.simd.f32x4.splat(w2)
+    let vdg = std.simd.f32x4.splat(dg)
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let f: u64 = 0u64
+    while f < end4 {
+        let vl = std.simd.f32x4.load_slice(wet_l, f)
+        let vr = std.simd.f32x4.load_slice(wet_r, f)
+        let o = f * 2u64
+        let vdry_l = std.simd.f32x4.from_array([
+            dst_interleaved[o],
+            dst_interleaved[o + 2u64],
+            dst_interleaved[o + 4u64],
+            dst_interleaved[o + 6u64],
+        ])
+        let vdry_r = std.simd.f32x4.from_array([
+            dst_interleaved[o + 1u64],
+            dst_interleaved[o + 3u64],
+            dst_interleaved[o + 5u64],
+            dst_interleaved[o + 7u64],
+        ])
+        let out_l = std.simd.f32x4.fma(
+            vl,
+            vw1,
+            std.simd.f32x4.fma(vr, vw2, std.simd.f32x4.mul(vdry_l, vdg)),
+        )
+        let out_r = std.simd.f32x4.fma(
+            vr,
+            vw1,
+            std.simd.f32x4.fma(vl, vw2, std.simd.f32x4.mul(vdry_r, vdg)),
+        )
+        let l = std.simd.f32x4.to_array(out_l)
+        let r = std.simd.f32x4.to_array(out_r)
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([l[0], r[0], l[1], r[1]]),
+            mut dst_interleaved,
+            o,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([l[2], r[2], l[3], r[3]]),
+            mut dst_interleaved,
+            o + 4u64,
+        )
+        f = f + 4u64
+    }
+    while f < n {
+        let o = f * 2u64
+        let dry_l = dst_interleaved[o]
+        let dry_r = dst_interleaved[o + 1u64]
+        let wl = wet_l[f]
+        let wr = wet_r[f]
+        dst_interleaved[o] = dry_l * dg + wl * w1 + wr * w2
+        dst_interleaved[o + 1u64] = dry_r * dg + wr * w1 + wl * w2
+        f = f + 1u64
+    }
+    frames.to_i32()
+}
+
+/// Zero-fill `buf[0..count]` using four-times-unrolled portable
+/// `std.simd.f32x4` stores, for clearing audio mix buses. Returns `count` on
+/// success, or -1i32 without writing on OOB or invalid arguments.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_clear_f32x4(mut buf: [f32], count: u32) -> i32 {
+    let n = count.to_u64()
+    if n > AUD_RV_I32_MAX || buf.len() < n {
+        return -1i32
+    }
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let end16 = n & 0xFFFFFFFFFFFFFFF0u64
+    let i: u64 = 0u64
+    while i < end16 {
+        std.simd.f32x4.store_slice(vzero, mut buf, i)
+        std.simd.f32x4.store_slice(vzero, mut buf, i + 4u64)
+        std.simd.f32x4.store_slice(vzero, mut buf, i + 8u64)
+        std.simd.f32x4.store_slice(vzero, mut buf, i + 12u64)
+        i = i + 16u64
+    }
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    while i < end4 {
+        std.simd.f32x4.store_slice(vzero, mut buf, i)
+        i = i + 4u64
+    }
+    while i < n {
+        buf[i] = 0.0f32
+        i = i + 1u64
+    }
+    count.to_i32()
+}

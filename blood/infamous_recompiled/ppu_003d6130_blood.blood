@@ -1,0 +1,133 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Pure-memory Blood rewrite of PPU func_003D6130 (RSX vertex-attribute
+// command-list emitter).  Source: infamous-recomp/ppu_native_hot.h
+// (ppu_native_003D6130, lines 7085-7219).
+//
+// Guest command-object layout (big-endian):
+//   +0x04 : limit  (BE u32, end of the command buffer)
+//   +0x08 : cursor (BE u32, next free byte; updated on success)
+//
+// Source list at `src_ea`: `count_u8` records of 4 bytes each:
+//   +0x00 : selector (BE u16)
+//   +0x02 : payload  (BE u16)
+//
+// First loop (count_u8 records, in source order): each record emits an
+// 8-byte command:
+//   word0 = 0x00040000 | (((selector << 2) & 0xFFFFFFFC) + 0x1740)
+//   word1 = payload (zero-extended to u32)
+// and sets bit (selector & 0x1F) in the 16-bit mask unless bit 5 of the
+// selector (0x20) is set.
+//
+// Second loop: for each set bit i in mask bits 0..15 (ascending), emits:
+//   word0 = 0x00040000 | (0x1740 + 4 * i)
+//   word1 = 2
+//
+// The original hot path gates on `cursor + 0x80 <= limit`; its slow path
+// (func_003AA4C0) is outside this pure-memory kernel and is reported as 0.
+// All command-object, source and destination ranges are validated before any
+// store so overflow/OOB returns 0 without mutating `vm`.
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn emit_word0_for_selector(selector: u16) -> u32 {
+    let shifted = (selector.to_u32() << 2u32) & 0xFFFFFFFCu32
+    (shifted + 0x1740u32) | 0x00040000u32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn emit_word0_for_mask_bit(bit: u32) -> u32 {
+    (0x1740u32 + (bit << 2u32)) | 0x00040000u32
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_003d6130_emit(
+    mut vm: [u8],
+    cmd_obj_ea: u32,
+    count_u8: u32,
+    src_ea: u32,
+) -> i32 {
+    let vm_len = vm.len()
+    let cmd_off = cmd_obj_ea.to_u64()
+    if cmd_off + 12u64 > vm_len {
+        return 0i32
+    }
+
+    let limit = std.bytes.load_u32_be(vm, cmd_off + 4u64)
+    let start_cursor = std.bytes.load_u32_be(vm, cmd_off + 8u64)
+    let cursor_off = cmd_off + 8u64
+
+    // Hot-path capacity gate from the original function.
+    if start_cursor.to_u64() + 0x80u64 > limit.to_u64() {
+        return 0i32
+    }
+
+    // The loop count is the low 8 bits of r4 (ppc_rldicl r28, 0, 56).
+    let count = (count_u8 & 0xFFu32).to_u64()
+    let src_off = src_ea.to_u64()
+    if count > 0u64 && src_off + count * 4u64 > vm_len {
+        return 0i32
+    }
+
+    // Read-only preflight: build the 16-bit selector mask and determine the
+    // exact number of 8-byte commands to emit before touching guest memory.
+    let mask: u32 = 0u32
+    let i: u64 = 0u64
+    while i < count {
+        let selector = std.bytes.load_u16_be(vm, src_off + i * 4u64)
+        if (selector.to_u32() & 0x20u32) == 0u32 {
+            mask = mask | (1u32 << (selector.to_u32() & 0x1Fu32))
+        }
+        i += 1u64
+    }
+
+    let mask16 = mask & 0xFFFFu32
+    let mask_entries = std.u32.popcount(mask16).to_u64()
+    let total_entries = count + mask_entries
+    let total_bytes = total_entries * 8u64
+    let start_cursor_u64 = start_cursor.to_u64()
+    if total_bytes > 0u64 {
+        if start_cursor_u64 + total_bytes > vm_len {
+            return 0i32
+        }
+        if start_cursor_u64 + total_bytes > limit.to_u64() {
+            return 0i32
+        }
+    }
+
+    let cursor = start_cursor
+
+    // First loop: one 8-byte command per source record, in source order.
+    let j: u64 = 0u64
+    while j < count {
+        let entry_off = src_off + j * 4u64
+        let selector = std.bytes.load_u16_be(vm, entry_off)
+        let payload = std.bytes.load_u16_be(vm, entry_off + 2u64)
+        let out_off = cursor.to_u64()
+        std.bytes.store_u32_be_slice(mut vm, out_off, emit_word0_for_selector(selector))
+        std.bytes.store_u32_be_slice(mut vm, out_off + 4u64, payload.to_u32())
+        cursor = cursor + 8u32
+        std.bytes.store_u32_be_slice(mut vm, cursor_off, cursor)
+        j += 1u64
+    }
+
+    // Second loop: ascending scan over the 16 mask bits.
+    let bit: u32 = 0u32
+    while bit < 16u32 {
+        if (mask & (1u32 << bit)) != 0u32 {
+            let out_off = cursor.to_u64()
+            std.bytes.store_u32_be_slice(mut vm, out_off, emit_word0_for_mask_bit(bit))
+            std.bytes.store_u32_be_slice(mut vm, out_off + 4u64, 2u32)
+            cursor = cursor + 8u32
+            std.bytes.store_u32_be_slice(mut vm, cursor_off, cursor)
+        }
+        bit += 1u32
+    }
+
+    1i32
+}

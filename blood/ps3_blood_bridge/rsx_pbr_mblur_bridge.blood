@@ -1,0 +1,292 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable RSX PBR GGX
+// BRDF LUT, motion-blur velocity reduction and H.264 MC/Intra4x4 kernels in
+// ps3_rsx_backend and ps3_hle_codec.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_pbr_mblur_fast_kernel_addr() and call them directly on the hot path.
+//
+// Slot table (blood_pbr_mblur_fast_kernel_count() == 10):
+//   0  blood_pbr_hammersley_2d_fast             ps3_rsx_backend.native_rsx_pbr_hammersley_2d
+//   1  blood_pbr_integrate_brdf_point_fast      ps3_rsx_backend.native_rsx_pbr_integrate_brdf_point
+//   2  blood_pbr_gen_brdf_lut_rg32f_fast        ps3_rsx_backend.native_rsx_pbr_gen_brdf_lut_rg32f
+//   3  blood_pbr_fresnel_schlick_batch_fast     ps3_rsx_backend.native_rsx_pbr_fresnel_schlick_batch
+//   4  blood_pbr_vel_from_clip_batch_fast       ps3_rsx_backend.native_rsx_vel_from_clip_batch
+//   5  blood_pbr_vel_tile_max_16x16_fast        ps3_rsx_backend.native_rsx_vel_tile_max_16x16
+//   6  blood_pbr_vel_tile_neighbor_max_3x3_fast ps3_rsx_backend.native_rsx_vel_tile_neighbor_max_3x3
+//   7  blood_pbr_h264_luma_6tap_h_4x4_fast      ps3_hle_codec.native_codec_h264_luma_6tap_h_4x4
+//   8  blood_pbr_h264_chroma_mc_bilinear_fast   ps3_hle_codec.native_codec_h264_chroma_mc_bilinear
+//   9  blood_pbr_h264_intra4x4_predict_fast     ps3_hle_codec.native_codec_h264_intra4x4_predict
+// ============================================================================
+
+extern service RsxPbrMblurFastKernels {
+    @c_symbol("blood_pbr_hammersley_2d_fast")
+    fn hammersley_2d_fast() -> std.ffi.CFn<fn(u32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_pbr_integrate_brdf_point_fast")
+    fn integrate_brdf_point_fast() -> std.ffi.CFn<fn(f32, f32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_pbr_gen_brdf_lut_rg32f_fast")
+    fn gen_brdf_lut_rg32f_fast() -> std.ffi.CFn<fn(u32, u32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_pbr_fresnel_schlick_batch_fast")
+    fn fresnel_schlick_batch_fast() -> std.ffi.CFn<fn([f32], u32, f32, f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_pbr_vel_from_clip_batch_fast")
+    fn vel_from_clip_batch_fast() -> std.ffi.CFn<fn([f32], [f32], u32, f32, f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_pbr_vel_tile_max_16x16_fast")
+    fn vel_tile_max_16x16_fast() -> std.ffi.CFn<fn([f32], u32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_pbr_vel_tile_neighbor_max_3x3_fast")
+    fn vel_tile_neighbor_max_3x3_fast() -> std.ffi.CFn<fn([f32], u32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_pbr_h264_luma_6tap_h_4x4_fast")
+    fn h264_luma_6tap_h_4x4_fast() -> std.ffi.CFn<fn([u8], u32, mut [u8], u32) -> i32>
+    @c_symbol("blood_pbr_h264_chroma_mc_bilinear_fast")
+    fn h264_chroma_mc_bilinear_fast() -> std.ffi.CFn<fn([u8], u32, u32, u32, u32, u32, mut [u8], u32) -> i32>
+    @c_symbol("blood_pbr_h264_intra4x4_predict_fast")
+    fn h264_intra4x4_predict_fast() -> std.ffi.CFn<fn([u8], [u8], u32, u32, mut [u8], u32) -> i32>
+}
+
+@c_fn("blood_pbr_hammersley_2d_fast", signal_safe: true)
+pub fn pbr_br_hammersley_2d_fast(
+    i: u32,
+    n: u32,
+    mut out_uv2: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_pbr_hammersley_2d(i, n, mut out_uv2)
+}
+
+@c_fn("blood_pbr_integrate_brdf_point_fast", signal_safe: true)
+pub fn pbr_br_integrate_brdf_point_fast(
+    n_dot_v: f32,
+    roughness: f32,
+    sample_count: u32,
+    mut out_ab2: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_pbr_integrate_brdf_point(
+        n_dot_v,
+        roughness,
+        sample_count,
+        mut out_ab2,
+    )
+}
+
+@c_fn("blood_pbr_gen_brdf_lut_rg32f_fast", signal_safe: true)
+pub fn pbr_br_gen_brdf_lut_rg32f_fast(
+    width: u32,
+    height: u32,
+    sample_count: u32,
+    mut out_rg: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_pbr_gen_brdf_lut_rg32f(
+        width,
+        height,
+        sample_count,
+        mut out_rg,
+    )
+}
+
+@c_fn("blood_pbr_fresnel_schlick_batch_fast", signal_safe: true)
+pub fn pbr_br_fresnel_schlick_batch_fast(
+    cos_theta: [f32],
+    count: u32,
+    f0_r: f32,
+    f0_g: f32,
+    f0_b: f32,
+    mut out_rgb: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_pbr_fresnel_schlick_batch(
+        cos_theta,
+        count,
+        f0_r,
+        f0_g,
+        f0_b,
+        mut out_rgb,
+    )
+}
+
+@c_fn("blood_pbr_vel_from_clip_batch_fast", signal_safe: true)
+pub fn pbr_br_vel_from_clip_batch_fast(
+    cur_clip4: [f32],
+    prev_clip4: [f32],
+    count: u32,
+    vp_w: f32,
+    vp_h: f32,
+    max_vel_px: f32,
+    mut out_vel2: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_vel_from_clip_batch(
+        cur_clip4,
+        prev_clip4,
+        count,
+        vp_w,
+        vp_h,
+        max_vel_px,
+        mut out_vel2,
+    )
+}
+
+@c_fn("blood_pbr_vel_tile_max_16x16_fast", signal_safe: true)
+pub fn pbr_br_vel_tile_max_16x16_fast(
+    vel2: [f32],
+    width: u32,
+    height: u32,
+    mut out_tile_vel2: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_vel_tile_max_16x16(
+        vel2,
+        width,
+        height,
+        mut out_tile_vel2,
+    )
+}
+
+@c_fn("blood_pbr_vel_tile_neighbor_max_3x3_fast", signal_safe: true)
+pub fn pbr_br_vel_tile_neighbor_max_3x3_fast(
+    tile_vel2: [f32],
+    tiles_x: u32,
+    tiles_y: u32,
+    mut out_dilated2: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_vel_tile_neighbor_max_3x3(
+        tile_vel2,
+        tiles_x,
+        tiles_y,
+        mut out_dilated2,
+    )
+}
+
+@c_fn("blood_pbr_h264_luma_6tap_h_4x4_fast", signal_safe: true)
+pub fn pbr_br_h264_luma_6tap_h_4x4_fast(
+    ref_src: [u8],
+    ref_stride: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+) -> i32 {
+    ps3_hle_codec.native_codec_h264_luma_6tap_h_4x4(
+        ref_src,
+        ref_stride,
+        mut dst,
+        dst_stride,
+    )
+}
+
+@c_fn("blood_pbr_h264_chroma_mc_bilinear_fast", signal_safe: true)
+pub fn pbr_br_h264_chroma_mc_bilinear_fast(
+    ref_src: [u8],
+    ref_stride: u32,
+    width: u32,
+    height: u32,
+    dx: u32,
+    dy: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+) -> i32 {
+    ps3_hle_codec.native_codec_h264_chroma_mc_bilinear(
+        ref_src,
+        ref_stride,
+        width,
+        height,
+        dx,
+        dy,
+        mut dst,
+        dst_stride,
+    )
+}
+
+@c_fn("blood_pbr_h264_intra4x4_predict_fast", signal_safe: true)
+pub fn pbr_br_h264_intra4x4_predict_fast(
+    top4: [u8],
+    left4: [u8],
+    avail_mask: u32,
+    mode: u32,
+    mut dst: [u8],
+    dst_stride: u32,
+) -> i32 {
+    ps3_hle_codec.native_codec_h264_intra4x4_predict(
+        top4,
+        left4,
+        avail_mask,
+        mode,
+        mut dst,
+        dst_stride,
+    )
+}
+
+@export("blood_pbr_mblur_fast_kernel_addr")
+pub fn blood_pbr_mblur_fast_kernel_addr(slot: u32) -> u64 needs { RsxPbrMblurFastKernels } {
+    match slot {
+        0u32 => RsxPbrMblurFastKernels.hammersley_2d_fast().raw(),
+        1u32 => RsxPbrMblurFastKernels.integrate_brdf_point_fast().raw(),
+        2u32 => RsxPbrMblurFastKernels.gen_brdf_lut_rg32f_fast().raw(),
+        3u32 => RsxPbrMblurFastKernels.fresnel_schlick_batch_fast().raw(),
+        4u32 => RsxPbrMblurFastKernels.vel_from_clip_batch_fast().raw(),
+        5u32 => RsxPbrMblurFastKernels.vel_tile_max_16x16_fast().raw(),
+        6u32 => RsxPbrMblurFastKernels.vel_tile_neighbor_max_3x3_fast().raw(),
+        7u32 => RsxPbrMblurFastKernels.h264_luma_6tap_h_4x4_fast().raw(),
+        8u32 => RsxPbrMblurFastKernels.h264_chroma_mc_bilinear_fast().raw(),
+        9u32 => RsxPbrMblurFastKernels.h264_intra4x4_predict_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_pbr_mblur_fast_kernel_count")
+pub fn blood_pbr_mblur_fast_kernel_count() -> u32 {
+    10u32
+}
+
+test "rsx_pbr_mblur_bridge kernel count and addr table" {
+    assert blood_pbr_mblur_fast_kernel_count() == 10u32
+    provide { RsxPbrMblurFastKernels } {
+        for s in 0u32..10u32 {
+            assert blood_pbr_mblur_fast_kernel_addr(s) != 0u64
+        }
+        assert blood_pbr_mblur_fast_kernel_addr(10u32) == 0u64
+        assert blood_pbr_mblur_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "rsx_pbr_mblur_bridge smoke hammersley and intra4x4" {
+    let uv: [f32; 2] = [0.0f32; 2]
+    assert pbr_br_hammersley_2d_fast(0u32, 4u32, mut uv) == 1i32
+    assert uv[0] == 0.0f32
+    assert uv[1] == 0.0f32
+    assert pbr_br_hammersley_2d_fast(1u32, 4u32, mut uv) == 1i32
+    assert uv[0] == 0.25f32
+    assert uv[1] == 0.5f32
+    assert pbr_br_hammersley_2d_fast(4u32, 4u32, mut uv) == -1i32
+
+    let top4: [u8; 4] = [10u8, 20u8, 30u8, 40u8]
+    let left4: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let dst: [u8; 16] = [0u8; 16]
+    assert pbr_br_h264_intra4x4_predict_fast(
+        top4,
+        left4,
+        1u32,
+        0u32,
+        mut dst,
+        4u32,
+    ) == 1i32
+    for y in 0u64..4u64 {
+        for x in 0u64..4u64 {
+            assert dst[y * 4u64 + x] == top4[x]
+        }
+    }
+    assert pbr_br_h264_intra4x4_predict_fast(
+        top4,
+        left4,
+        3u32,
+        2u32,
+        mut dst,
+        4u32,
+    ) == 1i32
+    for i in 0u64..16u64 {
+        assert dst[i] == 14u8
+    }
+    assert pbr_br_h264_intra4x4_predict_fast(
+        top4,
+        left4,
+        0u32,
+        0u32,
+        mut dst,
+        4u32,
+    ) == -2i32
+}

@@ -1,0 +1,639 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit tests for spu_e5bb8_loop.blood (native_e5bb8_loop)
+// ============================================================================
+
+priv fn e5t_wr_u32(mut ls: [u8], addr: u32, v: u32) {
+    std.bytes.store_u32_be_slice(mut ls, (addr & 0x3FFFCu32).to_u64(), v)
+}
+
+priv fn e5t_rd_u32(ls: [u8], addr: u32) -> u32 {
+    std.bytes.load_u32_be(ls, (addr & 0x3FFFCu32).to_u64())
+}
+
+priv fn e5t_wr_f32(mut ls: [u8], addr: u32, v: f32) {
+    e5t_wr_u32(mut ls, addr, std.f32.to_bits(v))
+}
+
+priv fn e5t_wr_f32x4(mut ls: [u8], addr: u32, a: f32, b: f32, c: f32, d: f32) {
+    e5t_wr_f32(mut ls, addr, a)
+    e5t_wr_f32(mut ls, addr + 4u32, b)
+    e5t_wr_f32(mut ls, addr + 8u32, c)
+    e5t_wr_f32(mut ls, addr + 12u32, d)
+}
+
+priv fn e5t_wr_f16(mut ls: [u8], addr: u32, h: u16) {
+    let off = (addr & 0x3FFFFu32).to_u64()
+    ls[off] = (h.to_u32() >> 8u32).to_u8()
+    ls[(off + 1u64) & 0x3FFFFu64] = h.to_u32().to_u8()
+}
+
+priv fn e5t_gpr_set_f32x4(mut gpr: [u32], r: u64, a: f32, b: f32, c: f32, d: f32) {
+    let base = r * 4u64
+    gpr[base] = std.f32.to_bits(a)
+    gpr[base + 1u64] = std.f32.to_bits(b)
+    gpr[base + 2u64] = std.f32.to_bits(c)
+    gpr[base + 3u64] = std.f32.to_bits(d)
+}
+
+priv fn e5t_expect_f32x4(
+    gpr: [u32],
+    r: u64,
+    b0: u32,
+    b1: u32,
+    b2: u32,
+    b3: u32,
+) {
+    let base = r * 4u64
+    assert gpr[base] == b0
+    assert gpr[base + 1u64] == b1
+    assert gpr[base + 2u64] == b2
+    assert gpr[base + 3u64] == b3
+}
+
+priv fn e5t_expect_pref(gpr: [u32], r: u64, v: u32) {
+    e5t_expect_f32x4(gpr, r, v, 0u32, 0u32, 0u32)
+}
+
+// Common emitter/particle setup for a single visible particle at 0x5000.
+// mode == 2 selects the 0x7548 rotation path; mode == 5 selects the simpler path.
+priv fn e5t_setup_single(
+    mut ls: [u8],
+    mut gpr: [u32],
+    mode: u32,
+) {
+    let r85: u32 = 0x1000u32
+    let r1: u32 = 0x2000u32
+    let r88: u32 = 0x4000u32
+    let r108: u32 = 0x3000u32
+    let r84: u32 = 0x5000u32
+
+    e5t_wr_u32(mut ls, r85 + 0x120u32, 0u32)
+    if mode == 2u32 {
+        e5t_wr_f32(mut ls, r85 + 0x124u32, 2.0f32)
+        e5t_wr_f32(mut ls, r85 + 0x1D0u32, 1.0f32)
+        e5t_wr_f32(mut ls, r85 + 0x1D4u32, 3.0f32)
+    } else {
+        e5t_wr_f32(mut ls, r85 + 0x124u32, 0.0f32)
+        e5t_wr_f32(mut ls, r85 + 0x1D0u32, 0.0f32)
+        e5t_wr_f32(mut ls, r85 + 0x1D4u32, 0.0f32)
+    }
+    e5t_wr_f32(mut ls, r85 + 0x164u32, 1.0f32)
+    e5t_wr_f32(mut ls, r85 + 0x168u32, 0.0f32)
+    e5t_wr_f32(mut ls, r85 + 0x16Cu32, 0.0f32)
+    e5t_wr_u32(mut ls, r85 + 0x1D8u32, 0u32)
+    e5t_wr_u32(mut ls, r85 + 0x264u32, mode)
+    ls[((r85 + 0x32Fu32) & 0x3FFFFu32).to_u64()] = 0u8
+
+    // Planes are all zero, so the cull test yields +rad (visible).
+    e5t_wr_f32x4(mut ls, r85 + 0xA0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    e5t_wr_f32x4(mut ls, r85 + 0xB0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    e5t_wr_f32x4(mut ls, r85 + 0xC0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    e5t_wr_f32x4(mut ls, r85 + 0xD0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+
+    e5t_wr_f32x4(mut ls, r1 + 0x130u32, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    e5t_wr_f32x4(mut ls, r1 + 0x140u32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    e5t_wr_u32(mut ls, r108, 100u32)
+    e5t_wr_f32(mut ls, r85 + 0x1E0u32, 10.0f32)
+    e5t_wr_f32(mut ls, r85 + 0x1220u32, 0.0f32)
+
+    // Particle at r84: pos (1,2,3), birth 0.
+    e5t_wr_f32x4(mut ls, r84, 1.0f32, 2.0f32, 3.0f32, 0.0f32)
+    e5t_wr_u32(mut ls, r84 + 12u32, 0u32)
+    e5t_wr_f16(mut ls, r84 + 16u32, 0x3C00u16) // life = 1.0
+    e5t_wr_f16(mut ls, r84 + 18u32, 0x4000u16) // vx = 2.0
+    e5t_wr_f16(mut ls, r84 + 20u32, 0x4200u16) // vy = 3.0
+    e5t_wr_f16(mut ls, r84 + 22u32, 0x4400u16) // vz = 4.0
+    e5t_wr_f16(mut ls, r84 + 24u32, 0x3800u16) // size = 0.5
+    if mode == 2u32 {
+        e5t_wr_f16(mut ls, r84 + 26u32, 0x3800u16) // angle = 0.5
+        e5t_wr_f16(mut ls, r84 + 28u32, 0x8000u16) // byte12 spin = 0x80
+        e5t_wr_f16(mut ls, r84 + 30u32, 0x0200u16) // byte14 sub_idx = 2
+    } else {
+        e5t_wr_f16(mut ls, r84 + 26u32, 0x0000u16)
+        e5t_wr_f16(mut ls, r84 + 28u32, 0x0000u16)
+        e5t_wr_f16(mut ls, r84 + 30u32, 0x0000u16)
+    }
+
+    gpr[85u64 * 4u64] = r85
+    gpr[88u64 * 4u64] = r88
+    gpr[108u64 * 4u64] = r108
+    gpr[1u64 * 4u64] = r1
+    gpr[84u64 * 4u64] = r84
+    gpr[89u64 * 4u64] = 0u32
+    gpr[105u64 * 4u64] = 1u32
+    gpr[112u64 * 4u64] = 0u32
+
+    e5t_gpr_set_f32x4(mut gpr, 120u64, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    e5t_gpr_set_f32x4(mut gpr, 119u64, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    e5t_gpr_set_f32x4(mut gpr, 118u64, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    e5t_gpr_set_f32x4(mut gpr, 117u64, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    e5t_gpr_set_f32x4(mut gpr, 111u64, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    e5t_gpr_set_f32x4(mut gpr, 126u64, 1.0f32, 2.0f32, 3.0f32, 4.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Test 1: helper bit-exactness (fp16 conversion, reciprocal, angle wrap)
+// ----------------------------------------------------------------------------
+
+test "e5bb8 helpers fp16 reciprocal and angle wrap bit exact" {
+    assert native_e5bb8_fp16_to_f32_bits(0x0000u16) == 0x00000000u32
+    assert native_e5bb8_fp16_to_f32_bits(0x8000u16) == 0x80000000u32
+    assert native_e5bb8_fp16_to_f32_bits(0x3C00u16) == 0x3F800000u32
+    assert native_e5bb8_fp16_to_f32_bits(0xBC00u16) == 0xBF800000u32
+    assert native_e5bb8_fp16_to_f32_bits(0x7BFFu16) == 0x477FE000u32
+    assert native_e5bb8_fp16_to_f32_bits(0x0001u16) == 0x00002000u32
+    assert native_e5bb8_fp16_to_f32_bits(0xFFFFu16) == 0xC7FFE000u32
+    assert native_e5bb8_fp16_to_f32_bits(0x3800u16) == 0x3F000000u32
+
+    assert native_e5bb8_f32_to_fp16_u16(0x3F800000u32) == 0x3C00u16
+    assert native_e5bb8_f32_to_fp16_u16(0xBF800000u32) == 0xBC00u16
+    assert native_e5bb8_f32_to_fp16_u16(0x477FE000u32) == 0x7BFFu16
+    assert native_e5bb8_f32_to_fp16_u16(0x47FFE000u32) == 0x7FFFu16
+    assert native_e5bb8_f32_to_fp16_u16(0x00000000u32) == 0x0000u16
+    assert native_e5bb8_f32_to_fp16_u16(0x80000000u32) == 0x8000u16
+    assert native_e5bb8_f32_to_fp16_u16(0x00002000u32) == 0x0001u16
+    assert native_e5bb8_f32_to_fp16_u16(0x3F000000u32) == 0x3800u16
+
+    assert std.f32.to_bits(native_e5bb8_rcp_exact(1.0f32)) == 0x3F800000u32
+    assert std.f32.to_bits(native_e5bb8_rcp_exact(2.0f32)) == 0x3F000000u32
+    assert std.f32.to_bits(native_e5bb8_rcp_exact(4.0f32)) == 0x3E800000u32
+    assert std.f32.to_bits(native_e5bb8_rcp_exact(0.5f32)) == 0x40000000u32
+    assert std.f32.to_bits(native_e5bb8_rcp_exact(3.0f32)) == 0x3EAAAAABu32
+    assert std.f32.to_bits(native_e5bb8_rcp_exact(-2.0f32)) == 0xBF000000u32
+    assert std.f32.to_bits(native_e5bb8_rcp_exact(0.0f32)) == 0x7FFFFC00u32
+    assert std.f32.to_bits(native_e5bb8_rcp_exact(-0.0f32)) == 0xFFFFFC00u32
+    assert std.f32.to_bits(native_e5bb8_rcp_exact(0.25f32)) == 0x40800000u32
+    assert std.f32.to_bits(native_e5bb8_rcp_exact(std.f32.from_bits(0x00002000u32))) == 0x7FFFFC00u32
+    assert std.f32.to_bits(native_e5bb8_rcp_exact(std.f32.from_bits(0x80002000u32))) == 0xFFFFFC00u32
+    assert std.f32.to_bits(native_e5bb8_rcp_exact(std.f32.from_bits(0x007FE000u32))) == 0x7FFFFC00u32
+    assert std.f32.to_bits(native_e5bb8_rcp_exact(std.f32.from_bits(0x00800000u32))) == 0x7E800000u32
+    assert std.f32.to_bits(native_e5bb8_rcp_exact(std.f32.from_bits(0x7F7FFFFFu32))) == 0x0003FA3Au32
+    assert std.f32.to_bits(native_e5bb8_rcp_exact(std.f32.from_bits(0xFF7FFFFFu32))) == 0x8003FA3Au32
+
+    assert std.f32.to_bits(native_e5bb8_wrap_angle(4.0f32)) == 0xC0121FB4u32
+    assert std.f32.to_bits(native_e5bb8_wrap_angle(-4.0f32)) == 0x40121FB4u32
+    assert std.f32.to_bits(native_e5bb8_wrap_angle(7.0f32)) == 0x3F378128u32
+    assert std.f32.to_bits(native_e5bb8_wrap_angle(100.0f32)) == 0xBF07ECE8u32
+    assert std.f32.to_bits(native_e5bb8_wrap_angle(0.0f32)) == 0x00000000u32
+    assert std.f32.to_bits(native_e5bb8_wrap_angle(-0.0f32)) == 0x00000000u32
+    assert std.f32.to_bits(native_e5bb8_wrap_angle(1.0f32)) == 0x3F800000u32
+    assert std.f32.to_bits(native_e5bb8_wrap_angle(-100.0f32)) == 0x3F07ED18u32
+    assert std.f32.to_bits(native_e5bb8_wrap_angle(std.f32.from_bits(0x40490FDBu32))) == 0xC0490FDAu32
+    assert std.f32.to_bits(native_e5bb8_wrap_angle(std.f32.from_bits(0x4B800000u32))) == 0xC0490FDAu32
+    assert std.f32.to_bits(native_e5bb8_wrap_angle(std.f32.from_bits(0xCB800000u32))) == 0xC0490FDAu32
+    assert std.f32.to_bits(native_e5bb8_wrap_angle(std.f32.from_bits(0x3F800001u32))) == 0x3F800000u32
+    assert std.f32.to_bits(native_e5bb8_wrap_angle(std.f32.from_bits(0xBF800001u32))) == 0xBF800000u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 2: single visible particle, mode 5 (no 0x7548 rotation) -> exit 6D68
+// ----------------------------------------------------------------------------
+
+test "e5bb8 loop mode 5 visible exit returns 6d68" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    e5t_setup_single(mut ls, mut gpr, 5u32)
+
+    assert native_e5bb8_loop(mut ls, mut gpr) == E5BB8_EXIT_6D68
+
+    e5t_expect_pref(gpr, 84u64, 0x00005000u32)
+    e5t_expect_pref(gpr, 89u64, 0u32)
+    e5t_expect_pref(gpr, 112u64, 1u32)
+    e5t_expect_pref(gpr, 86u64, 0x00004000u32)
+    e5t_expect_f32x4(gpr, 87u64, 0x40400000u32, 0x40A00000u32, 0x40E00000u32, 0x40400000u32)
+    e5t_expect_f32x4(gpr, 95u64, 0x40400000u32, 0x40A00000u32, 0x40E00000u32, 0x40400000u32)
+    e5t_expect_f32x4(gpr, 98u64, 0x3D8E38E3u32, 0x3D8E38E3u32, 0x3D8E38E3u32, 0x3D8E38E3u32)
+    e5t_expect_f32x4(gpr, 102u64, 0x3D8E38E3u32, 0x3D8E38E3u32, 0x3D8E38E3u32, 0x3D8E38E3u32)
+    e5t_expect_f32x4(gpr, 109u64, 0u32, 0u32, 0u32, 0u32)
+    e5t_expect_f32x4(gpr, 110u64, 0x3F000000u32, 0x3F000000u32, 0x3F000000u32, 0x3F000000u32)
+    e5t_expect_f32x4(gpr, 123u64, 0x3D8E38E3u32, 0x3D8E38E3u32, 0x3D8E38E3u32, 0x3D8E38E3u32)
+    e5t_expect_f32x4(gpr, 80u64, 0u32, 0u32, 0u32, 0u32)
+    e5t_expect_pref(gpr, 7u64, 0x00001000u32)
+    e5t_expect_pref(gpr, 8u64, 0u32)
+
+    assert e5t_rd_u32(ls, 0x4000u32) == 0x40400000u32
+    assert e5t_rd_u32(ls, 0x4004u32) == 0x40A00000u32
+    assert e5t_rd_u32(ls, 0x4008u32) == 0x40E00000u32
+    assert e5t_rd_u32(ls, 0x400Cu32) == 0x00000000u32
+    assert ((ls[0x4010].to_u32() << 8u32) | ls[0x4011].to_u32()).to_u16() == 0x3C00u16
+    assert ((ls[0x4012].to_u32() << 8u32) | ls[0x4013].to_u32()).to_u16() == 0x4000u16
+    assert ((ls[0x4014].to_u32() << 8u32) | ls[0x4015].to_u32()).to_u16() == 0x4200u16
+    assert ((ls[0x4016].to_u32() << 8u32) | ls[0x4017].to_u32()).to_u16() == 0x4400u16
+    assert ((ls[0x4018].to_u32() << 8u32) | ls[0x4019].to_u32()).to_u16() == 0x3800u16
+    assert ((ls[0x401A].to_u32() << 8u32) | ls[0x401B].to_u32()).to_u16() == 0x0000u16
+    assert ((ls[0x401C].to_u32() << 8u32) | ls[0x401D].to_u32()).to_u16() == 0x0000u16
+    assert ((ls[0x401E].to_u32() << 8u32) | ls[0x401F].to_u32()).to_u16() == 0x0000u16
+
+    assert e5t_rd_u32(ls, 0x20A0u32) == 0x40000000u32
+    assert e5t_rd_u32(ls, 0x20A4u32) == 0x40400000u32
+    assert e5t_rd_u32(ls, 0x20A8u32) == 0x40800000u32
+    assert e5t_rd_u32(ls, 0x20ACu32) == 0x00000000u32
+
+    assert ls[0xA44D] == 1u8
+    assert e5t_rd_u32(ls, 0xA450u32) == 0x3F3504F3u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 3: mode 2 (0x7548 spin/wrap + rotation), visible exit returns 7860
+// ----------------------------------------------------------------------------
+
+test "e5bb8 loop mode 2 spin wrap rotation and 7860 exit" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    e5t_setup_single(mut ls, mut gpr, 2u32)
+
+    assert native_e5bb8_loop(mut ls, mut gpr) == E5BB8_EXIT_7860
+
+    e5t_expect_pref(gpr, 84u64, 0x00005000u32)
+    e5t_expect_pref(gpr, 89u64, 0u32)
+    e5t_expect_pref(gpr, 112u64, 1u32)
+    e5t_expect_pref(gpr, 86u64, 0x00004000u32)
+    e5t_expect_f32x4(gpr, 87u64, 0x40400000u32, 0x40A00000u32, 0x40E00000u32, 0x40400000u32)
+    e5t_expect_f32x4(gpr, 95u64, 0x40400000u32, 0x40A00000u32, 0x40E00000u32, 0x40400000u32)
+    e5t_expect_f32x4(gpr, 98u64, 0x3D8E38E3u32, 0x3D8E38E3u32, 0x3D8E38E3u32, 0x3D8E38E3u32)
+    e5t_expect_f32x4(gpr, 102u64, 0x3D8E38E3u32, 0x3D8E38E3u32, 0x3D8E38E3u32, 0x3D8E38E3u32)
+    e5t_expect_f32x4(gpr, 109u64, 0x3F6B1042u32, 0x3F234B6Fu32, 0x3FC00000u32, 0u32)
+    e5t_expect_f32x4(gpr, 110u64, 0x3F000000u32, 0x3F000000u32, 0x3F000000u32, 0x3F000000u32)
+    e5t_expect_f32x4(gpr, 123u64, 0x3D8E38E3u32, 0x3D8E38E3u32, 0x3D8E38E3u32, 0x3D8E38E3u32)
+    e5t_expect_f32x4(gpr, 80u64, 0x40000000u32, 0x40400000u32, 0x40800000u32, 0u32)
+    e5t_expect_pref(gpr, 7u64, 0x00001040u32)
+    e5t_expect_pref(gpr, 8u64, 0x00000008u32)
+
+    assert e5t_rd_u32(ls, 0x4000u32) == 0x40400000u32
+    assert e5t_rd_u32(ls, 0x4004u32) == 0x40A00000u32
+    assert e5t_rd_u32(ls, 0x4008u32) == 0x40E00000u32
+    assert e5t_rd_u32(ls, 0x400Cu32) == 0x00000000u32
+    assert ((ls[0x4010].to_u32() << 8u32) | ls[0x4011].to_u32()).to_u16() == 0x3C00u16
+    assert ((ls[0x4012].to_u32() << 8u32) | ls[0x4013].to_u32()).to_u16() == 0x4000u16
+    assert ((ls[0x4014].to_u32() << 8u32) | ls[0x4015].to_u32()).to_u16() == 0x4200u16
+    assert ((ls[0x4016].to_u32() << 8u32) | ls[0x4017].to_u32()).to_u16() == 0x4400u16
+    assert ((ls[0x4018].to_u32() << 8u32) | ls[0x4019].to_u32()).to_u16() == 0x3800u16
+    assert ((ls[0x401A].to_u32() << 8u32) | ls[0x401B].to_u32()).to_u16() == 0xBF19u16
+    assert ((ls[0x401C].to_u32() << 8u32) | ls[0x401D].to_u32()).to_u16() == 0x8000u16
+    assert ((ls[0x401E].to_u32() << 8u32) | ls[0x401F].to_u32()).to_u16() == 0x0200u16
+
+    assert e5t_rd_u32(ls, 0x20A0u32) == 0x40000000u32
+    assert e5t_rd_u32(ls, 0x20A4u32) == 0x40400000u32
+    assert e5t_rd_u32(ls, 0x20A8u32) == 0x40800000u32
+    assert e5t_rd_u32(ls, 0x20ACu32) == 0x00000000u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 3b: mode 2 angle reduction with |fq| >= 1 and flip-spin flag branches
+// ----------------------------------------------------------------------------
+
+test "e5bb8 loop mode 2 angle reduction and flip flag branches" {
+    // angle = 2.0, spin = 0, dt_spin = 0, flip = 0 -> ang = -2.0 (fq = -1).
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    e5t_setup_single(mut ls, mut gpr, 2u32)
+    e5t_wr_f16(mut ls, 0x5000u32 + 26u32, 0x4000u16)
+    e5t_wr_f16(mut ls, 0x5000u32 + 28u32, 0x0000u16)
+    e5t_wr_f32(mut ls, 0x1124u32, 0.0f32)
+    assert native_e5bb8_loop(mut ls, mut gpr) == E5BB8_EXIT_7860
+    e5t_expect_f32x4(gpr, 109u64, 0x3F338368u32, 0xBF5EEC76u32, 0x3FC00000u32, 0u32)
+    assert ((ls[0x401A].to_u32() << 8u32) | ls[0x401B].to_u32()).to_u16() == 0x4000u16
+
+    // Same angle, flip flag = 1 -> ang stays +2.0 (fq = +1).
+    let ls2: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr2: [u32; 512] = [0u32; 512]
+    e5t_setup_single(mut ls2, mut gpr2, 2u32)
+    e5t_wr_f16(mut ls2, 0x5000u32 + 26u32, 0x4000u16)
+    e5t_wr_f16(mut ls2, 0x5000u32 + 28u32, 0x0000u16)
+    e5t_wr_f32(mut ls2, 0x1124u32, 0.0f32)
+    e5t_wr_u32(mut ls2, 0x11D8u32, 1u32)
+    assert native_e5bb8_loop(mut ls2, mut gpr2) == E5BB8_EXIT_7860
+    e5t_expect_f32x4(gpr2, 109u64, 0xBF8F0602u32, 0x3D1DB400u32, 0x3FC00000u32, 0u32)
+    assert ((ls2[0x401A].to_u32() << 8u32) | ls2[0x401B].to_u32()).to_u16() == 0x4000u16
+
+    // angle = 3.0, sub_idx = 0 -> threshold at 0x11E0 = 10.0 -> exit 6D68.
+    let ls3: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr3: [u32; 512] = [0u32; 512]
+    e5t_setup_single(mut ls3, mut gpr3, 2u32)
+    e5t_wr_f16(mut ls3, 0x5000u32 + 26u32, 0x4200u16)
+    e5t_wr_f16(mut ls3, 0x5000u32 + 28u32, 0x0000u16)
+    e5t_wr_f16(mut ls3, 0x5000u32 + 30u32, 0x0000u16)
+    e5t_wr_f32(mut ls3, 0x1124u32, 0.0f32)
+    assert native_e5bb8_loop(mut ls3, mut gpr3) == E5BB8_EXIT_6D68
+    e5t_expect_f32x4(gpr3, 109u64, 0xBEB52F4Eu32, 0xBF87C02Fu32, 0x3FC00000u32, 0u32)
+    assert ((ls3[0x401A].to_u32() << 8u32) | ls3[0x401B].to_u32()).to_u16() == 0x4200u16
+    e5t_expect_pref(gpr3, 7u64, 0x00001000u32)
+    e5t_expect_pref(gpr3, 8u64, 0u32)
+
+    // Arbitrary axis (1,2,3), angle 0.5, spin/dt 0 -> full 3x3 rotation terms.
+    let ls4: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr4: [u32; 512] = [0u32; 512]
+    e5t_setup_single(mut ls4, mut gpr4, 2u32)
+    e5t_wr_f32x4(mut ls4, 0x2130u32, 1.0f32, 2.0f32, 3.0f32, 0.0f32)
+    e5t_wr_f16(mut ls4, 0x5000u32 + 28u32, 0x0000u16)
+    e5t_wr_f32(mut ls4, 0x1124u32, 0.0f32)
+    assert native_e5bb8_loop(mut ls4, mut gpr4) == E5BB8_EXIT_7860
+    e5t_expect_f32x4(gpr4, 109u64, 0x3FA5D9F1u32, 0x4025D9F0u32, 0x4078C6E8u32, 0u32)
+}
+
+// ----------------------------------------------------------------------------
+// Test 4: multi-particle loop: dead, unborn, culled; normal 0 exit
+// ----------------------------------------------------------------------------
+
+priv fn e5t_setup_particle(
+    mut ls: [u8],
+    base: u32,
+    px: f32,
+    py: f32,
+    pz: f32,
+    birth_t: i32,
+    life: u16,
+    vx: u16,
+    vy: u16,
+    vz: u16,
+) {
+    e5t_wr_f32x4(mut ls, base, px, py, pz, 0.0f32)
+    e5t_wr_u32(mut ls, base + 12u32, std.i32.cast_unsigned(birth_t))
+    e5t_wr_f16(mut ls, base + 16u32, life)
+    e5t_wr_f16(mut ls, base + 18u32, vx)
+    e5t_wr_f16(mut ls, base + 20u32, vy)
+    e5t_wr_f16(mut ls, base + 22u32, vz)
+    e5t_wr_f16(mut ls, base + 24u32, 0x3800u16)
+    e5t_wr_f16(mut ls, base + 26u32, 0x3800u16)
+    e5t_wr_f16(mut ls, base + 28u32, 0x0000u16)
+    e5t_wr_f16(mut ls, base + 30u32, 0x0000u16)
+}
+
+test "e5bb8 loop multi-particle dead unborn culled exit" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    let r85: u32 = 0x1000u32
+    let r1: u32 = 0x2000u32
+    let r88: u32 = 0x4000u32
+    let r108: u32 = 0x3000u32
+    let r84: u32 = 0x5000u32
+
+    e5t_wr_u32(mut ls, r85 + 0x120u32, 100u32)
+    e5t_wr_f32(mut ls, r85 + 0x124u32, 0.0f32)
+    e5t_wr_f32(mut ls, r85 + 0x164u32, 1.0f32)
+    e5t_wr_f32(mut ls, r85 + 0x168u32, 0.0f32)
+    e5t_wr_f32(mut ls, r85 + 0x16Cu32, 0.0f32)
+    e5t_wr_f32(mut ls, r85 + 0x1D0u32, 0.0f32)
+    e5t_wr_f32(mut ls, r85 + 0x1D4u32, 0.0f32)
+    e5t_wr_u32(mut ls, r85 + 0x1D8u32, 0u32)
+    e5t_wr_u32(mut ls, r85 + 0x264u32, 5u32)
+    ls[((r85 + 0x32Fu32) & 0x3FFFFu32).to_u64()] = 0u8
+    // Plane 0 rejects everything with x < 1000 (all particles here).
+    e5t_wr_f32x4(mut ls, r85 + 0xA0u32, 1.0f32, 0.0f32, 0.0f32, 1000.0f32)
+    e5t_wr_f32x4(mut ls, r85 + 0xB0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    e5t_wr_f32x4(mut ls, r85 + 0xC0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    e5t_wr_f32x4(mut ls, r85 + 0xD0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    e5t_wr_f32x4(mut ls, r1 + 0x130u32, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    e5t_wr_f32x4(mut ls, r1 + 0x140u32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    e5t_wr_u32(mut ls, r108, 100u32)
+
+    // p0 dead: life=0, birth=0, cur_time=100.
+    e5t_setup_particle(mut ls, r84, 1.0f32, 1.0f32, 1.0f32, 0i32, 0x0000u16, 0x3C00u16, 0x3C00u16, 0x3C00u16)
+    // p1 unborn: life=1 (1440 ticks), birth=101 > r108_time=100.
+    e5t_setup_particle(mut ls, r84 + 32u32, 1.0f32, 2.0f32, 3.0f32, 101i32, 0x3C00u16, 0x4000u16, 0x4200u16, 0x4400u16)
+    // p2 alive + culled.
+    e5t_setup_particle(mut ls, r84 + 64u32, 10.0f32, 20.0f32, 30.0f32, 0i32, 0x3C00u16, 0x3C00u16, 0x3C00u16, 0x3C00u16)
+    // p3 alive + culled.
+    e5t_setup_particle(mut ls, r84 + 96u32, -1.0f32, -2.0f32, -3.0f32, 0i32, 0x3C00u16, 0x0000u16, 0x0000u16, 0x0000u16)
+
+    gpr[85u64 * 4u64] = r85
+    gpr[88u64 * 4u64] = r88
+    gpr[108u64 * 4u64] = r108
+    gpr[1u64 * 4u64] = r1
+    gpr[84u64 * 4u64] = r84
+    gpr[89u64 * 4u64] = 0u32
+    gpr[105u64 * 4u64] = 4u32
+    gpr[112u64 * 4u64] = 0u32
+    gpr[86u64 * 4u64] = 0xDEADBEEFu32
+    gpr[87u64 * 4u64] = 0x12345678u32
+    gpr[109u64 * 4u64] = 0xAAAAAAAAu32
+    e5t_gpr_set_f32x4(mut gpr, 120u64, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    e5t_gpr_set_f32x4(mut gpr, 119u64, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    e5t_gpr_set_f32x4(mut gpr, 118u64, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    e5t_gpr_set_f32x4(mut gpr, 117u64, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    e5t_gpr_set_f32x4(mut gpr, 111u64, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+
+    assert native_e5bb8_loop(mut ls, mut gpr) == E5BB8_EXIT_DONE
+    e5t_expect_pref(gpr, 84u64, 0x00005080u32)
+    e5t_expect_pref(gpr, 89u64, 4u32)
+    e5t_expect_pref(gpr, 112u64, 3u32)
+    assert gpr[86u64 * 4u64] == 0xDEADBEEFu32
+    assert gpr[87u64 * 4u64] == 0x12345678u32
+    assert gpr[109u64 * 4u64] == 0xAAAAAAAAu32
+
+    assert e5t_rd_u32(ls, 0x4000u32) == 0x40400000u32
+    assert e5t_rd_u32(ls, 0x4004u32) == 0x40A00000u32
+    assert e5t_rd_u32(ls, 0x4008u32) == 0x40E00000u32
+    assert e5t_rd_u32(ls, 0x400Cu32) == 0x00000065u32
+    assert e5t_rd_u32(ls, 0x4020u32) == 0x41300000u32
+    assert e5t_rd_u32(ls, 0x4024u32) == 0x41A80000u32
+    assert e5t_rd_u32(ls, 0x4028u32) == 0x41F80000u32
+    assert e5t_rd_u32(ls, 0x4040u32) == 0xBF800000u32
+    assert e5t_rd_u32(ls, 0x4044u32) == 0xC0000000u32
+    assert e5t_rd_u32(ls, 0x4048u32) == 0xC0400000u32
+
+    // Unborn q1 keeps original angle/spin/sub fields; velocity is updated.
+    assert ((ls[0x4012].to_u32() << 8u32) | ls[0x4013].to_u32()).to_u16() == 0x4000u16
+    assert ((ls[0x401A].to_u32() << 8u32) | ls[0x401B].to_u32()).to_u16() == 0x3800u16
+    // Culled p2 velocity fp16 is 1.0, 1.0, 1.0.
+    assert ((ls[0x4032].to_u32() << 8u32) | ls[0x4033].to_u32()).to_u16() == 0x3C00u16
+    assert ((ls[0x4034].to_u32() << 8u32) | ls[0x4035].to_u32()).to_u16() == 0x3C00u16
+    assert ((ls[0x4036].to_u32() << 8u32) | ls[0x4037].to_u32()).to_u16() == 0x3C00u16
+    // Culled p3 velocity fp16 is 0, 0, 0.
+    assert ((ls[0x4052].to_u32() << 8u32) | ls[0x4053].to_u32()).to_u16() == 0x0000u16
+    assert ((ls[0x4054].to_u32() << 8u32) | ls[0x4055].to_u32()).to_u16() == 0x0000u16
+    assert ((ls[0x4056].to_u32() << 8u32) | ls[0x4057].to_u32()).to_u16() == 0x0000u16
+}
+
+// ----------------------------------------------------------------------------
+// Test 5: cull radius lazy-init and cached scale
+// ----------------------------------------------------------------------------
+
+test "e5bb8 loop cull radius lazy init and cached scale" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    e5t_setup_single(mut ls, mut gpr, 2u32)
+    // Plane 0: dot=0, d=1 -> dist = -1 + rad. Default rad = 0.5*0.7071 < 1 -> culled.
+    e5t_wr_f32x4(mut ls, 0x10A0u32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // Make threshold huge so a visible path would return 6D68, not 7860.
+    e5t_wr_f32(mut ls, 0x1220u32, 1000.0f32)
+    assert native_e5bb8_loop(mut ls, mut gpr) == E5BB8_EXIT_DONE
+    assert ls[0xA44D] == 1u8
+    assert e5t_rd_u32(ls, 0xA450u32) == 0x3F3504F3u32
+
+    // Pre-seeded scale 2.0 gives rad = 1.0 -> dist = 0 -> visible (6D68).
+    let ls2: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr2: [u32; 512] = [0u32; 512]
+    e5t_setup_single(mut ls2, mut gpr2, 2u32)
+    e5t_wr_f32x4(mut ls2, 0x10A0u32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    e5t_wr_f32(mut ls2, 0x1220u32, 1000.0f32)
+    ls2[0xA44D] = 1u8
+    e5t_wr_f32(mut ls2, 0xA450u32, 2.0f32)
+    assert native_e5bb8_loop(mut ls2, mut gpr2) == E5BB8_EXIT_6D68
+    assert ls2[0xA44D] == 1u8
+    assert e5t_rd_u32(ls2, 0xA450u32) == 0x40000000u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 6: guard validation and fallback cases
+// ----------------------------------------------------------------------------
+
+test "e5bb8 loop guard validation and fallbacks" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+
+    // Misaligned r84, r88, r85, r108, r1.
+    e5t_setup_single(mut ls, mut gpr, 5u32)
+    gpr[84u64 * 4u64] = 0x5001u32
+    assert native_e5bb8_loop(mut ls, mut gpr) == E5BB8_EXIT_FALLBACK
+    assert ls[0xA44D] == 0u8
+
+    e5t_setup_single(mut ls, mut gpr, 5u32)
+    gpr[88u64 * 4u64] = 0x4001u32
+    assert native_e5bb8_loop(mut ls, mut gpr) == E5BB8_EXIT_FALLBACK
+
+    e5t_setup_single(mut ls, mut gpr, 5u32)
+    gpr[85u64 * 4u64] = 0x1001u32
+    assert native_e5bb8_loop(mut ls, mut gpr) == E5BB8_EXIT_FALLBACK
+
+    e5t_setup_single(mut ls, mut gpr, 5u32)
+    gpr[108u64 * 4u64] = 0x3001u32
+    assert native_e5bb8_loop(mut ls, mut gpr) == E5BB8_EXIT_FALLBACK
+
+    e5t_setup_single(mut ls, mut gpr, 5u32)
+    gpr[1u64 * 4u64] = 0x2001u32
+    assert native_e5bb8_loop(mut ls, mut gpr) == E5BB8_EXIT_FALLBACK
+
+    // Nonzero emitter flag byte.
+    e5t_setup_single(mut ls, mut gpr, 5u32)
+    ls[0x132F] = 1u8
+    assert native_e5bb8_loop(mut ls, mut gpr) == E5BB8_EXIT_FALLBACK
+
+    // Unsupported modes 0, 1, 3, 4 fall back; mode 2 and mode 5 are accepted.
+    let bad_modes: [u32; 4] = [0u32, 1u32, 3u32, 4u32]
+    for k in 0u64..4u64 {
+        e5t_setup_single(mut ls, mut gpr, bad_modes[k])
+        assert native_e5bb8_loop(mut ls, mut gpr) == E5BB8_EXIT_FALLBACK
+        assert ls[0xA44D] == 0u8
+    }
+
+    // Small LS slice.
+    let ls_small: [u8; 0x1000] = [0u8; 0x1000]
+    e5t_setup_single(mut ls, mut gpr, 5u32)
+    assert native_e5bb8_loop(mut ls_small, mut gpr) == E5BB8_EXIT_FALLBACK
+
+    // Small GPR slice (8 and 511 words).
+    let gpr_small: [u32; 8] = [0u32; 8]
+    e5t_setup_single(mut ls, mut gpr, 5u32)
+    assert native_e5bb8_loop(mut ls, mut gpr_small) == E5BB8_EXIT_FALLBACK
+    let gpr_511: [u32; 511] = [0u32; 511]
+    e5t_setup_single(mut ls, mut gpr, 5u32)
+    assert native_e5bb8_loop(mut ls, mut gpr_511) == E5BB8_EXIT_FALLBACK
+}
+
+// ----------------------------------------------------------------------------
+// Test 7: 256 KiB LS address wrapping (emitter, input and output near top)
+// ----------------------------------------------------------------------------
+
+test "e5bb8 loop wraps LS addresses at 256 KiB boundary" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    let r85: u32 = 0x3FFF0u32
+    let r1: u32 = 0x2000u32
+    let r88: u32 = 0x3FFF0u32
+    let r108: u32 = 0x3000u32
+    let r84: u32 = 0x3FFF0u32
+
+    // Emitter fields wrap to low LS addresses.
+    e5t_wr_u32(mut ls, 0x110u32, 0u32) // r85+0x120 -> 0x110
+    e5t_wr_f32(mut ls, 0x114u32, 0.0f32) // r85+0x124 -> 0x114
+    e5t_wr_f32(mut ls, 0x154u32, 1.0f32) // r85+0x164 -> 0x154
+    e5t_wr_f32(mut ls, 0x158u32, 0.0f32)
+    e5t_wr_f32(mut ls, 0x15Cu32, 0.0f32)
+    e5t_wr_f32(mut ls, 0x1C0u32, 0.0f32)
+    e5t_wr_f32(mut ls, 0x1C4u32, 0.0f32)
+    e5t_wr_u32(mut ls, 0x1C8u32, 0u32)
+    e5t_wr_u32(mut ls, 0x254u32, 5u32) // r85+0x264 -> 0x254
+    ls[0x31F] = 0u8 // (r85+0x32F) & 0x3FFFF
+
+    // Planes wrap to 0x90..0xC0.
+    e5t_wr_f32x4(mut ls, 0x90u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    e5t_wr_f32x4(mut ls, 0xA0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    e5t_wr_f32x4(mut ls, 0xB0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    e5t_wr_f32x4(mut ls, 0xC0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+
+    e5t_wr_f32x4(mut ls, r1 + 0x130u32, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    e5t_wr_f32x4(mut ls, r1 + 0x140u32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    e5t_wr_u32(mut ls, r108, 100u32)
+    e5t_wr_f32(mut ls, 0x1D0u32, 10.0f32) // r85+0x1E0 -> 0x1D0
+
+    // Particle q0 at 0x3FFF0, q1 wraps to 0x00000.
+    e5t_wr_f32x4(mut ls, r84, 1.0f32, 2.0f32, 3.0f32, 0.0f32)
+    e5t_wr_u32(mut ls, r84 + 12u32, 0u32)
+    e5t_wr_f16(mut ls, 0u32, 0x3C00u16)
+    e5t_wr_f16(mut ls, 2u32, 0x4000u16)
+    e5t_wr_f16(mut ls, 4u32, 0x4200u16)
+    e5t_wr_f16(mut ls, 6u32, 0x4400u16)
+    e5t_wr_f16(mut ls, 8u32, 0x3800u16)
+    e5t_wr_f16(mut ls, 10u32, 0x0000u16)
+    e5t_wr_f16(mut ls, 12u32, 0x0000u16)
+    e5t_wr_f16(mut ls, 14u32, 0x0000u16)
+
+    gpr[85u64 * 4u64] = r85
+    gpr[88u64 * 4u64] = r88
+    gpr[108u64 * 4u64] = r108
+    gpr[1u64 * 4u64] = r1
+    gpr[84u64 * 4u64] = r84
+    gpr[89u64 * 4u64] = 0u32
+    gpr[105u64 * 4u64] = 1u32
+    gpr[112u64 * 4u64] = 0u32
+    // Scale vx by 2 so the wrapped q1 output differs from the input q1.
+    e5t_gpr_set_f32x4(mut gpr, 120u64, 2.0f32, 0.0f32, 0.0f32, 0.0f32)
+    e5t_gpr_set_f32x4(mut gpr, 119u64, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    e5t_gpr_set_f32x4(mut gpr, 118u64, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    e5t_gpr_set_f32x4(mut gpr, 117u64, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    e5t_gpr_set_f32x4(mut gpr, 111u64, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+
+    assert native_e5bb8_loop(mut ls, mut gpr) == E5BB8_EXIT_6D68
+    e5t_expect_pref(gpr, 84u64, r84)
+    e5t_expect_pref(gpr, 86u64, r88)
+    e5t_expect_pref(gpr, 89u64, 0u32)
+    e5t_expect_pref(gpr, 112u64, 1u32)
+    e5t_expect_pref(gpr, 7u64, r85)
+    e5t_expect_pref(gpr, 8u64, 0u32)
+    // Output q0 overwrote the wrapped input q0 at 0x3FFF0: (5, 5, 7).
+    assert e5t_rd_u32(ls, 0x3FFF0u32) == 0x40A00000u32
+    assert e5t_rd_u32(ls, 0x3FFF4u32) == 0x40A00000u32
+    assert e5t_rd_u32(ls, 0x3FFF8u32) == 0x40E00000u32
+    assert e5t_rd_u32(ls, 0x3FFFCu32) == 0x00000000u32
+    // Output q1 wrapped to 0x00000: velocity becomes (4, 3, 4).
+    assert ((ls[0u64].to_u32() << 8u32) | ls[1u64].to_u32()).to_u16() == 0x3C00u16
+    assert ((ls[2u64].to_u32() << 8u32) | ls[3u64].to_u32()).to_u16() == 0x4400u16
+    assert ((ls[4u64].to_u32() << 8u32) | ls[5u64].to_u32()).to_u16() == 0x4200u16
+    assert ((ls[6u64].to_u32() << 8u32) | ls[7u64].to_u32()).to_u16() == 0x4400u16
+    assert ls[0xA44D] == 1u8
+    assert e5t_rd_u32(ls, 0xA450u32) == 0x3F3504F3u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 8: zero heap allocation budget
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn e5t_zero_alloc_loop(mut ls: [u8], mut gpr: [u32]) -> i32 {
+    native_e5bb8_loop(mut ls, mut gpr)
+}
+
+test "e5bb8 loop is zero-allocation" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    e5t_setup_single(mut ls, mut gpr, 2u32)
+    assert e5t_zero_alloc_loop(mut ls, mut gpr) == E5BB8_EXIT_7860
+
+    let ls2: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr2: [u32; 512] = [0u32; 512]
+    e5t_setup_single(mut ls2, mut gpr2, 5u32)
+    assert e5t_zero_alloc_loop(mut ls2, mut gpr2) == E5BB8_EXIT_6D68
+}

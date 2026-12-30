@@ -2128,6 +2128,16 @@ pub fn blood_ppu_scene_sphere_dist_batch(
     )
 }
 
+@export("blood_spu_edf40_stream_loop")
+@overflow(wrap)
+pub fn blood_spu_edf40_stream_loop(
+    mut ls: [u8],
+    vm: [u8],
+    mut regs: [u32],
+) -> i32 {
+    infamous_recompiled.native_edf40_stream_loop(mut ls, vm, mut regs)
+}
+
 test "native blood cdylib v6 exports cover 18/18 modules incl rsx_renderer and ppu_spu_cpu" {
     assert blood_bridge_version() == 6u32
     assert blood_bridge_module_count() == 18u32

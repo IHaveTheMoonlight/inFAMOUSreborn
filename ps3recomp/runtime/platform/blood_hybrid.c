@@ -126,6 +126,7 @@ typedef uint32_t (*fn_blood_rsx_gcm_scan_t)(const uint8_t*, size_t, uint32_t, ui
 typedef uint32_t (*fn_blood_ppu_scene_drain_t)(uint8_t*, size_t, uint32_t, uint32_t, uint32_t*, size_t, uint32_t);
 typedef uint32_t (*fn_blood_ppu_scene_walk_t)(uint8_t*, size_t, uint32_t, uint32_t, uint32_t, uint32_t*, size_t, uint32_t);
 typedef uint32_t (*fn_blood_ppu_scene_dist_t)(const uint8_t*, size_t, float, float, float, float, const uint32_t*, size_t, uint32_t, uint32_t, uint8_t*, size_t);
+typedef int32_t  (*fn_blood_spu_edf40_loop_t)(uint8_t*, size_t, const uint8_t*, size_t, uint32_t*, size_t);
 
 static bh_lib_t               s_dll = NULL;
 static fn_blood_ver_t         s_fn_ver = NULL;
@@ -206,6 +207,7 @@ static fn_blood_rsx_gcm_scan_t        s_fn_rsx_gcm_scan = NULL;
 static fn_blood_ppu_scene_drain_t     s_fn_ppu_scene_drain = NULL;
 static fn_blood_ppu_scene_walk_t      s_fn_ppu_scene_walk = NULL;
 static fn_blood_ppu_scene_dist_t      s_fn_ppu_scene_dist = NULL;
+static fn_blood_spu_edf40_loop_t      s_fn_spu_edf40_loop = NULL;
 
 static int s_inited = 0;
 static int s_loaded = 0;
@@ -584,6 +586,7 @@ void blood_hybrid_init(void) {
         BH_PUB(s_fn_ppu_scene_drain,    "blood_ppu_scene_bucket_drain",             BLOOD_MOD_PPU_SPU_CPU);
         BH_PUB(s_fn_ppu_scene_walk,     "blood_ppu_scene_intrusive_unlink_walk",    BLOOD_MOD_PPU_SPU_CPU);
         BH_PUB(s_fn_ppu_scene_dist,     "blood_ppu_scene_sphere_dist_batch",        BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_spu_edf40_loop,     "blood_spu_edf40_stream_loop",              BLOOD_MOD_PPU_SPU_CPU);
         #undef BH_PUB
     }
 
@@ -1587,6 +1590,15 @@ int blood_hybrid_ppu_scene_sphere_dist_batch(const u8* vm, size_t vm_len, float 
     BH_GET_FN(s_fn_ppu_scene_dist, fn_blood_ppu_scene_dist_t);
     BhStatSlot* st = bh_ensure_thread_slot();
     *out_passed = (u32)fn(vm, vm_len, ref_x, ref_y, ref_z, max_dist_sq, obj_ptrs, ptrs_len, pos_off, count, out_pass_mask, mask_len);
+    bh_stat_inc(st, BH_CAT_CPU);
+    return 1;
+}
+
+int blood_hybrid_spu_edf40_stream_loop(u8* ls, size_t ls_len, const u8* vm, size_t vm_len, u32* regs, size_t regs_len, int* out_exit) {
+    if (!ls || !vm || !regs || regs_len < 24u || !out_exit) return 0;
+    BH_GET_FN(s_fn_spu_edf40_loop, fn_blood_spu_edf40_loop_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_exit = (int)fn(ls, ls_len, vm, vm_len, regs, regs_len);
     bh_stat_inc(st, BH_CAT_CPU);
     return 1;
 }

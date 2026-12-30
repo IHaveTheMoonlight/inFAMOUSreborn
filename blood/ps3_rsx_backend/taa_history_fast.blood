@@ -1,0 +1,228 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX TAA RGB <-> YCoCg color transform, 3x3 variance-box history
+// clamping and temporal blend kernels.
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.f32` and `std.u32` operations. No architecture- or vendor-specific
+// intrinsics are used, so the same code runs on every CPU and GPU:
+//   1. RGB -> YCoCg exact reversible color transform
+//   2. YCoCg -> RGB exact inverse transform
+//   3. 3x3 neighborhood variance-box history clamp (per channel)
+//   4. Temporal blend of current frame and clamped history
+//
+// Every kernel validates all slice bounds and scalar parameters upfront;
+// rejected calls return -1 and leave the destination untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Clamp one channel of the history sample to the variance box derived from
+// the 9 RGB neighbors.
+//
+//   m1    = sum(x) / 9
+//   m2    = sum(x^2) / 9
+//   sigma = sqrt(max(0, m2 - m1*m1))
+//   box   = [m1 - gamma*sigma, m1 + gamma*sigma]
+//
+// NaN history falls back to the neighborhood mean m1.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn taa_variance_clamp_channel(
+    neigh9_rgb: [f32],
+    channel: u64,
+    gamma: f32,
+    hist: f32,
+) -> f32 {
+    let sum = 0.0f32
+    let sum_sq = 0.0f32
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let x = neigh9_rgb[i * 3u64 + channel]
+        sum += x
+        sum_sq += x * x
+        i += 1u64
+    }
+    let inv9 = 1.0f32 / 9.0f32
+    let m1 = sum * inv9
+    let m2 = sum_sq * inv9
+    let variance = m2 - m1 * m1
+    let sigma = std.f32.sqrt(std.f32.max(0.0f32, variance))
+    let radius = gamma * sigma
+    let lo = m1 - radius
+    let hi = m1 + radius
+    if std.f32.is_nan(hist) {
+        m1
+    } else {
+        std.f32.clamp(hist, lo, hi)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: Exact invertible RGB -> YCoCg batch transform.
+//
+//   Y  =  0.25*R + 0.5*G + 0.25*B
+//   Co =  0.5*R  - 0.5*B
+//   Cg = -0.25*R + 0.5*G - 0.25*B
+//
+// Returns count, or -1 when count overflows the non-negative i32 range or
+// either slice is shorter than 3 * count floats (destination untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_rgb_to_ycocg_batch(
+    src_rgb: [f32],
+    count: u32,
+    mut dst_ycocg: [f32],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    let need = n * 3u64
+    if src_rgb.len() < need || dst_ycocg.len() < need {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let off = i * 3u64
+        let r = src_rgb[off]
+        let g = src_rgb[off + 1u64]
+        let b = src_rgb[off + 2u64]
+        dst_ycocg[off] = 0.25f32 * r + 0.5f32 * g + 0.25f32 * b
+        dst_ycocg[off + 1u64] = 0.5f32 * r - 0.5f32 * b
+        dst_ycocg[off + 2u64] = -0.25f32 * r + 0.5f32 * g - 0.25f32 * b
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: Exact inverse YCoCg -> RGB batch transform.
+//
+//   R = Y + Co - Cg
+//   G = Y + Cg
+//   B = Y - Co - Cg
+//
+// Returns count, or -1 when count overflows the non-negative i32 range or
+// either slice is shorter than 3 * count floats (destination untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_ycocg_to_rgb_batch(
+    src_ycocg: [f32],
+    count: u32,
+    mut dst_rgb: [f32],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    let need = n * 3u64
+    if src_ycocg.len() < need || dst_rgb.len() < need {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let off = i * 3u64
+        let y = src_ycocg[off]
+        let co = src_ycocg[off + 1u64]
+        let cg = src_ycocg[off + 2u64]
+        dst_rgb[off] = y + co - cg
+        dst_rgb[off + 1u64] = y + cg
+        dst_rgb[off + 2u64] = y - co - cg
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: 3x3 neighborhood variance-box history clamp.
+//
+// `neigh9_rgb` holds 9 RGB neighbor samples (27 floats, tightly packed).
+// `hist_rgb3` holds the 3-channel history sample. For each channel the mean
+// m1 and second moment m2 over the 9 neighbors give sigma = sqrt(max(0,
+// m2 - m1*m1)); the history channel is clamped to
+// [m1 - gamma*sigma, m1 + gamma*sigma]. A NaN history channel falls back to
+// the neighborhood mean m1. `gamma` must be finite and >= 0.
+//
+// Returns 1 on success, or -1 on invalid gamma / short slice (destination
+// untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_taa_variance_clamp_3x3(
+    neigh9_rgb: [f32],
+    hist_rgb3: [f32],
+    gamma: f32,
+    mut out_clamped3: [f32],
+) -> i32 {
+    if !std.f32.is_finite(gamma) || gamma < 0.0f32 {
+        return -1i32
+    }
+    if neigh9_rgb.len() < 27u64 || hist_rgb3.len() < 3u64 ||
+        out_clamped3.len() < 3u64 {
+        return -1i32
+    }
+
+    let r = taa_variance_clamp_channel(neigh9_rgb, 0u64, gamma, hist_rgb3[0u64])
+    let g = taa_variance_clamp_channel(neigh9_rgb, 1u64, gamma, hist_rgb3[1u64])
+    let b = taa_variance_clamp_channel(neigh9_rgb, 2u64, gamma, hist_rgb3[2u64])
+    out_clamped3[0u64] = r
+    out_clamped3[1u64] = g
+    out_clamped3[2u64] = b
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: Temporal blend of current frame and clamped history.
+//
+//   out = cur * alpha + clamped_hist * (1 - alpha)
+//
+// `alpha` must be finite and within [0, 1]. Returns count, or -1 when alpha
+// is invalid, count overflows the non-negative i32 range, or any slice is
+// shorter than 3 * count floats (destination untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_taa_blend_rgb_batch(
+    cur_rgb: [f32],
+    clamped_hist_rgb: [f32],
+    count: u32,
+    alpha: f32,
+    mut out_rgb: [f32],
+) -> i32 {
+    if !std.f32.is_finite(alpha) || alpha < 0.0f32 || alpha > 1.0f32 {
+        return -1i32
+    }
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    let need = n * 3u64
+    if cur_rgb.len() < need || clamped_hist_rgb.len() < need ||
+        out_rgb.len() < need {
+        return -1i32
+    }
+
+    let inv_alpha = 1.0f32 - alpha
+    let i: u64 = 0u64
+    while i < n {
+        let off = i * 3u64
+        out_rgb[off] = cur_rgb[off] * alpha +
+            clamped_hist_rgb[off] * inv_alpha
+        out_rgb[off + 1u64] = cur_rgb[off + 1u64] * alpha +
+            clamped_hist_rgb[off + 1u64] * inv_alpha
+        out_rgb[off + 2u64] = cur_rgb[off + 2u64] * alpha +
+            clamped_hist_rgb[off + 2u64] * inv_alpha
+        i += 1u64
+    }
+    count.to_i32()
+}

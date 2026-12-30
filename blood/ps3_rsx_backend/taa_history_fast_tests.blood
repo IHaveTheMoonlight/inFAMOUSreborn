@@ -1,0 +1,507 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds, NaN & Zero-Alloc Budget Tests for
+// taa_history_fast.blood
+//
+// Every test title contains "taa_history" so
+//   blood test ps3_rsx_backend -k taa_history
+// runs the complete suite.
+//
+// Every private helper in this file is prefixed with `taa_t_`.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn taa_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+@overflow(wrap)
+priv fn taa_t_all_eq_f32(buf: [f32], value: f32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// Fill `neigh` with 9 gray RGB samples: three copies each of lo, mid and hi.
+@overflow(wrap)
+priv fn taa_t_fill_gray_ramp(mut neigh: [f32], lo: f32, mid: f32, hi: f32) {
+    let p: u64 = 0u64
+    while p < 9u64 {
+        let v: f32 = if p < 3u64 {
+            lo
+        } else if p < 6u64 {
+            mid
+        } else {
+            hi
+        }
+        let off = p * 3u64
+        neigh[off] = v
+        neigh[off + 1u64] = v
+        neigh[off + 2u64] = v
+        p += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernels 1 & 2: RGB <-> YCoCg color transform
+// ----------------------------------------------------------------------------
+
+test "taa_history rgb to ycocg primaries and exact round-trip" {
+    let src: [f32; 30] = [
+        1.0f32, 1.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.2f32, 0.4f32, 0.6f32,
+        0.123456f32, 0.654321f32, 0.987654f32,
+        -0.5f32, 1.25f32, 0.75f32,
+        2.5f32, -1.5f32, 0.5f32,
+        0.05f32, 0.95f32, 0.5f32,
+    ]
+    let ycocg: [f32; 32] = [-7.0f32; 32]
+    let rc = native_rsx_rgb_to_ycocg_batch(src, 10u32, mut ycocg)
+    assert rc == 10i32
+    assert ycocg[30] == -7.0f32 && ycocg[31] == -7.0f32
+
+    // White: Y=1, Co=0, Cg=0.
+    assert taa_t_approx(ycocg[0], 1.0f32, 1.0e-6f32)
+    assert taa_t_approx(ycocg[1], 0.0f32, 1.0e-6f32)
+    assert taa_t_approx(ycocg[2], 0.0f32, 1.0e-6f32)
+    // Black: all zero.
+    assert ycocg[3] == 0.0f32 && ycocg[4] == 0.0f32 && ycocg[5] == 0.0f32
+    // Red: Y=0.25, Co=0.5, Cg=-0.25.
+    assert taa_t_approx(ycocg[6], 0.25f32, 1.0e-6f32)
+    assert taa_t_approx(ycocg[7], 0.5f32, 1.0e-6f32)
+    assert taa_t_approx(ycocg[8], -0.25f32, 1.0e-6f32)
+    // Green: Y=0.5, Co=0, Cg=0.5.
+    assert taa_t_approx(ycocg[9], 0.5f32, 1.0e-6f32)
+    assert taa_t_approx(ycocg[10], 0.0f32, 1.0e-6f32)
+    assert taa_t_approx(ycocg[11], 0.5f32, 1.0e-6f32)
+    // Blue: Y=0.25, Co=-0.5, Cg=-0.25.
+    assert taa_t_approx(ycocg[12], 0.25f32, 1.0e-6f32)
+    assert taa_t_approx(ycocg[13], -0.5f32, 1.0e-6f32)
+    assert taa_t_approx(ycocg[14], -0.25f32, 1.0e-6f32)
+    // Gray (0.2, 0.4, 0.6): Y=0.4, Co=-0.2, Cg=0.
+    assert taa_t_approx(ycocg[15], 0.4f32, 1.0e-6f32)
+    assert taa_t_approx(ycocg[16], -0.2f32, 1.0e-6f32)
+    assert taa_t_approx(ycocg[17], 0.0f32, 1.0e-6f32)
+
+    let rgb_back: [f32; 32] = [-7.0f32; 32]
+    let rc2 = native_rsx_ycocg_to_rgb_batch(ycocg, 10u32, mut rgb_back)
+    assert rc2 == 10i32
+    assert rgb_back[30] == -7.0f32 && rgb_back[31] == -7.0f32
+
+    let i: u64 = 0u64
+    while i < 30u64 {
+        assert taa_t_approx(rgb_back[i], src[i], 1.0e-5f32)
+        i += 1u64
+    }
+
+    // Explicit inverse transform check on arbitrary YCoCg values.
+    let yc: [f32; 6] = [0.5f32, 0.25f32, -0.125f32, 0.2f32, -0.3f32, 0.4f32]
+    let rgb: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_ycocg_to_rgb_batch(yc, 2u32, mut rgb) == 2i32
+    assert taa_t_approx(rgb[0], 0.875f32, 1.0e-6f32)
+    assert taa_t_approx(rgb[1], 0.375f32, 1.0e-6f32)
+    assert taa_t_approx(rgb[2], 0.375f32, 1.0e-6f32)
+    assert taa_t_approx(rgb[3], -0.5f32, 1.0e-6f32)
+    assert taa_t_approx(rgb[4], 0.6f32, 1.0e-6f32)
+    assert taa_t_approx(rgb[5], 0.1f32, 1.0e-6f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: 3x3 neighborhood variance-box history clamp
+// ----------------------------------------------------------------------------
+
+test "taa_history variance clamp keeps in-box and pulls outlier history" {
+    let neigh: [f32; 27] = [0.0f32; 27]
+    taa_t_fill_gray_ramp(mut neigh, 0.2f32, 0.4f32, 0.6f32)
+
+    // Per-channel mean = 0.4, sigma = sqrt(0.56/3 - 0.16) ~ 0.1632993.
+    // With gamma = 1.5 the box is ~[0.1550510, 0.6449490].
+    let hist: [f32; 3] = [0.5f32, 5.0f32, -5.0f32]
+    let out: [f32; 5] = [-7.0f32; 5]
+    let rc = native_rsx_taa_variance_clamp_3x3(neigh, hist, 1.5f32, mut out)
+    assert rc == 1i32
+
+    // In-box history is preserved unchanged.
+    assert out[0] == 0.5f32
+    // Above-box ghosting history is pulled down onto the upper bound.
+    assert taa_t_approx(out[1], 0.6449490f32, 1.0e-4f32)
+    assert out[1] < 5.0f32 && out[1] > 0.4f32
+    // Below-box ghosting history is pulled up onto the lower bound.
+    assert taa_t_approx(out[2], 0.1550510f32, 1.0e-4f32)
+    assert out[2] > -5.0f32 && out[2] < 0.4f32
+    // Extra destination slots stay untouched.
+    assert out[3] == -7.0f32 && out[4] == -7.0f32
+
+    // gamma = 0 collapses every history channel to the neighborhood mean.
+    let hist0: [f32; 3] = [0.5f32, 5.0f32, -5.0f32]
+    let out0: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_taa_variance_clamp_3x3(neigh, hist0, 0.0f32, mut out0) == 1i32
+    assert taa_t_approx(out0[0], 0.4f32, 1.0e-5f32)
+    assert taa_t_approx(out0[1], 0.4f32, 1.0e-5f32)
+    assert taa_t_approx(out0[2], 0.4f32, 1.0e-5f32)
+}
+
+test "taa_history variance clamp uniform neighborhood and NaN history" {
+    // Uniform neighborhood: sigma = 0, so every channel collapses to m1.
+    let uniform: [f32; 27] = [
+        0.25f32, 0.5f32, 0.75f32,
+        0.25f32, 0.5f32, 0.75f32,
+        0.25f32, 0.5f32, 0.75f32,
+        0.25f32, 0.5f32, 0.75f32,
+        0.25f32, 0.5f32, 0.75f32,
+        0.25f32, 0.5f32, 0.75f32,
+        0.25f32, 0.5f32, 0.75f32,
+        0.25f32, 0.5f32, 0.75f32,
+        0.25f32, 0.5f32, 0.75f32,
+    ]
+    let hist: [f32; 3] = [10.0f32, -10.0f32, 1.0f32]
+    let out: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_taa_variance_clamp_3x3(
+        uniform, hist, 3.0f32, mut out,
+    ) == 1i32
+    assert out[0] == 0.25f32
+    assert out[1] == 0.5f32
+    assert out[2] == 0.75f32
+
+    // NaN history channel falls back to the neighborhood mean m1.
+    let neigh: [f32; 27] = [0.0f32; 27]
+    taa_t_fill_gray_ramp(mut neigh, 0.2f32, 0.4f32, 0.6f32)
+    let nan_hist: [f32; 3] = [std.f32.NAN, 0.5f32, 5.0f32]
+    let nan_out: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_taa_variance_clamp_3x3(
+        neigh, nan_hist, 1.5f32, mut nan_out,
+    ) == 1i32
+    assert taa_t_approx(nan_out[0], 0.4f32, 1.0e-5f32)
+    assert nan_out[1] == 0.5f32
+    assert taa_t_approx(nan_out[2], 0.6449490f32, 1.0e-4f32)
+
+    // All-NaN history falls back to m1 on every channel.
+    let all_nan: [f32; 3] = [std.f32.NAN, std.f32.NAN, std.f32.NAN]
+    let all_nan_out: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_taa_variance_clamp_3x3(
+        neigh, all_nan, 1.5f32, mut all_nan_out,
+    ) == 1i32
+    assert taa_t_approx(all_nan_out[0], 0.4f32, 1.0e-5f32)
+    assert taa_t_approx(all_nan_out[1], 0.4f32, 1.0e-5f32)
+    assert taa_t_approx(all_nan_out[2], 0.4f32, 1.0e-5f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: Temporal blend
+// ----------------------------------------------------------------------------
+
+test "taa_history blend endpoints and alpha 0.1" {
+    let cur: [f32; 9] = [
+        1.0f32, 0.0f32, 0.0f32,
+        0.25f32, 0.5f32, 0.75f32,
+        -1.0f32, 2.0f32, 0.5f32,
+    ]
+    let hist: [f32; 9] = [
+        0.0f32, 1.0f32, 0.0f32,
+        0.75f32, 0.25f32, 0.5f32,
+        3.0f32, 3.0f32, 3.0f32,
+    ]
+
+    // alpha = 0 -> output equals clamped history exactly.
+    let out0: [f32; 11] = [-7.0f32; 11]
+    assert native_rsx_taa_blend_rgb_batch(
+        cur, hist, 3u32, 0.0f32, mut out0,
+    ) == 3i32
+    let i: u64 = 0u64
+    while i < 9u64 {
+        assert out0[i] == hist[i]
+        i += 1u64
+    }
+    assert out0[9] == -7.0f32 && out0[10] == -7.0f32
+
+    // alpha = 1 -> output equals current frame exactly.
+    let out1: [f32; 9] = [-7.0f32; 9]
+    assert native_rsx_taa_blend_rgb_batch(
+        cur, hist, 3u32, 1.0f32, mut out1,
+    ) == 3i32
+    let j: u64 = 0u64
+    while j < 9u64 {
+        assert out1[j] == cur[j]
+        j += 1u64
+    }
+
+    // alpha = 0.1 -> out = cur * 0.1 + hist * 0.9.
+    let out01: [f32; 9] = [-7.0f32; 9]
+    assert native_rsx_taa_blend_rgb_batch(
+        cur, hist, 3u32, 0.1f32, mut out01,
+    ) == 3i32
+    let inv = 1.0f32 - 0.1f32
+    let k: u64 = 0u64
+    while k < 9u64 {
+        let want = cur[k] * 0.1f32 + hist[k] * inv
+        assert taa_t_approx(out01[k], want, 1.0e-6f32)
+        k += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Bounds, parameter & NaN rejection
+// ----------------------------------------------------------------------------
+
+test "taa_history bounds and NaN rejection" {
+    // RGB -> YCoCg bounds.
+    let rgb_src: [f32; 6] = [0.1f32; 6]
+    let rgb_dst: [f32; 6] = [-7.0f32; 6]
+    let short_src: [f32; 5] = [0.1f32; 5]
+    assert native_rsx_rgb_to_ycocg_batch(
+        short_src, 2u32, mut rgb_dst,
+    ) == -1i32
+    assert taa_t_all_eq_f32(rgb_dst, -7.0f32)
+
+    let short_dst: [f32; 5] = [-7.0f32; 5]
+    assert native_rsx_rgb_to_ycocg_batch(
+        rgb_src, 2u32, mut short_dst,
+    ) == -1i32
+    assert taa_t_all_eq_f32(short_dst, -7.0f32)
+
+    assert native_rsx_rgb_to_ycocg_batch(
+        rgb_src, 0x80000000u32, mut rgb_dst,
+    ) == -1i32
+    assert taa_t_all_eq_f32(rgb_dst, -7.0f32)
+
+    assert native_rsx_rgb_to_ycocg_batch(
+        rgb_src, 0u32, mut rgb_dst,
+    ) == 0i32
+    assert taa_t_all_eq_f32(rgb_dst, -7.0f32)
+
+    // YCoCg -> RGB bounds.
+    let yc_src: [f32; 6] = [0.2f32; 6]
+    let yc_dst: [f32; 6] = [-7.0f32; 6]
+    let yc_short_src: [f32; 5] = [0.2f32; 5]
+    assert native_rsx_ycocg_to_rgb_batch(
+        yc_short_src, 2u32, mut yc_dst,
+    ) == -1i32
+    assert taa_t_all_eq_f32(yc_dst, -7.0f32)
+
+    let yc_short_dst: [f32; 5] = [-7.0f32; 5]
+    assert native_rsx_ycocg_to_rgb_batch(
+        yc_src, 2u32, mut yc_short_dst,
+    ) == -1i32
+    assert taa_t_all_eq_f32(yc_short_dst, -7.0f32)
+
+    assert native_rsx_ycocg_to_rgb_batch(
+        yc_src, 0x80000000u32, mut yc_dst,
+    ) == -1i32
+    assert taa_t_all_eq_f32(yc_dst, -7.0f32)
+
+    assert native_rsx_ycocg_to_rgb_batch(
+        yc_src, 0u32, mut yc_dst,
+    ) == 0i32
+    assert taa_t_all_eq_f32(yc_dst, -7.0f32)
+
+    // Variance clamp bounds and invalid gamma.
+    let neigh: [f32; 27] = [0.5f32; 27]
+    let hist: [f32; 3] = [0.5f32, 0.5f32, 0.5f32]
+    let clamp_out: [f32; 3] = [-7.0f32; 3]
+
+    let short_neigh: [f32; 26] = [0.5f32; 26]
+    assert native_rsx_taa_variance_clamp_3x3(
+        short_neigh, hist, 1.0f32, mut clamp_out,
+    ) == -1i32
+    assert taa_t_all_eq_f32(clamp_out, -7.0f32)
+
+    let short_hist: [f32; 2] = [0.5f32; 2]
+    assert native_rsx_taa_variance_clamp_3x3(
+        neigh, short_hist, 1.0f32, mut clamp_out,
+    ) == -1i32
+    assert taa_t_all_eq_f32(clamp_out, -7.0f32)
+
+    let short_out: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_taa_variance_clamp_3x3(
+        neigh, hist, 1.0f32, mut short_out,
+    ) == -1i32
+    assert taa_t_all_eq_f32(short_out, -7.0f32)
+
+    assert native_rsx_taa_variance_clamp_3x3(
+        neigh, hist, -0.01f32, mut clamp_out,
+    ) == -1i32
+    assert taa_t_all_eq_f32(clamp_out, -7.0f32)
+
+    assert native_rsx_taa_variance_clamp_3x3(
+        neigh, hist, std.f32.NAN, mut clamp_out,
+    ) == -1i32
+    assert taa_t_all_eq_f32(clamp_out, -7.0f32)
+
+    assert native_rsx_taa_variance_clamp_3x3(
+        neigh, hist, std.f32.INFINITY, mut clamp_out,
+    ) == -1i32
+    assert taa_t_all_eq_f32(clamp_out, -7.0f32)
+
+    assert native_rsx_taa_variance_clamp_3x3(
+        neigh, hist, std.f32.NEG_INFINITY, mut clamp_out,
+    ) == -1i32
+    assert taa_t_all_eq_f32(clamp_out, -7.0f32)
+
+    // Blend bounds and invalid alpha.
+    let cur: [f32; 6] = [1.0f32; 6]
+    let clamped: [f32; 6] = [0.0f32; 6]
+    let blend_out: [f32; 6] = [-7.0f32; 6]
+
+    assert native_rsx_taa_blend_rgb_batch(
+        cur, clamped, 2u32, -0.001f32, mut blend_out,
+    ) == -1i32
+    assert taa_t_all_eq_f32(blend_out, -7.0f32)
+
+    assert native_rsx_taa_blend_rgb_batch(
+        cur, clamped, 2u32, 1.001f32, mut blend_out,
+    ) == -1i32
+    assert taa_t_all_eq_f32(blend_out, -7.0f32)
+
+    assert native_rsx_taa_blend_rgb_batch(
+        cur, clamped, 2u32, std.f32.NAN, mut blend_out,
+    ) == -1i32
+    assert taa_t_all_eq_f32(blend_out, -7.0f32)
+
+    assert native_rsx_taa_blend_rgb_batch(
+        cur, clamped, 2u32, std.f32.INFINITY, mut blend_out,
+    ) == -1i32
+    assert taa_t_all_eq_f32(blend_out, -7.0f32)
+
+    assert native_rsx_taa_blend_rgb_batch(
+        cur, clamped, 2u32, std.f32.NEG_INFINITY, mut blend_out,
+    ) == -1i32
+    assert taa_t_all_eq_f32(blend_out, -7.0f32)
+
+    let short_cur: [f32; 5] = [1.0f32; 5]
+    assert native_rsx_taa_blend_rgb_batch(
+        short_cur, clamped, 2u32, 0.5f32, mut blend_out,
+    ) == -1i32
+    assert taa_t_all_eq_f32(blend_out, -7.0f32)
+
+    let short_clamped: [f32; 5] = [0.0f32; 5]
+    assert native_rsx_taa_blend_rgb_batch(
+        cur, short_clamped, 2u32, 0.5f32, mut blend_out,
+    ) == -1i32
+    assert taa_t_all_eq_f32(blend_out, -7.0f32)
+
+    let short_blend_out: [f32; 5] = [-7.0f32; 5]
+    assert native_rsx_taa_blend_rgb_batch(
+        cur, clamped, 2u32, 0.5f32, mut short_blend_out,
+    ) == -1i32
+    assert taa_t_all_eq_f32(short_blend_out, -7.0f32)
+
+    assert native_rsx_taa_blend_rgb_batch(
+        cur, clamped, 0x80000000u32, 0.5f32, mut blend_out,
+    ) == -1i32
+    assert taa_t_all_eq_f32(blend_out, -7.0f32)
+
+    assert native_rsx_taa_blend_rgb_batch(
+        cur, clamped, 0u32, 0.5f32, mut blend_out,
+    ) == 0i32
+    assert taa_t_all_eq_f32(blend_out, -7.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn taa_t_zero_alloc_rgb_to_ycocg(
+    src_rgb: [f32],
+    count: u32,
+    mut dst_ycocg: [f32],
+) -> i32 {
+    native_rsx_rgb_to_ycocg_batch(src_rgb, count, mut dst_ycocg)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn taa_t_zero_alloc_ycocg_to_rgb(
+    src_ycocg: [f32],
+    count: u32,
+    mut dst_rgb: [f32],
+) -> i32 {
+    native_rsx_ycocg_to_rgb_batch(src_ycocg, count, mut dst_rgb)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn taa_t_zero_alloc_variance_clamp(
+    neigh9_rgb: [f32],
+    hist_rgb3: [f32],
+    gamma: f32,
+    mut out_clamped3: [f32],
+) -> i32 {
+    native_rsx_taa_variance_clamp_3x3(
+        neigh9_rgb,
+        hist_rgb3,
+        gamma,
+        mut out_clamped3,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn taa_t_zero_alloc_blend(
+    cur_rgb: [f32],
+    clamped_hist_rgb: [f32],
+    count: u32,
+    alpha: f32,
+    mut out_rgb: [f32],
+) -> i32 {
+    native_rsx_taa_blend_rgb_batch(
+        cur_rgb,
+        clamped_hist_rgb,
+        count,
+        alpha,
+        mut out_rgb,
+    )
+}
+
+test "taa_history kernels run under @budget(max_heap_allocs: 0)" {
+    // RGB -> YCoCg -> RGB round-trip on one pixel.
+    let rgb: [f32; 3] = [0.25f32, 0.5f32, 0.75f32]
+    let yc: [f32; 3] = [-7.0f32; 3]
+    assert taa_t_zero_alloc_rgb_to_ycocg(rgb, 1u32, mut yc) == 1i32
+    assert taa_t_approx(yc[0], 0.5f32, 1.0e-6f32)
+    assert taa_t_approx(yc[1], -0.25f32, 1.0e-6f32)
+    assert taa_t_approx(yc[2], 0.0f32, 1.0e-6f32)
+
+    let rgb_back: [f32; 3] = [-7.0f32; 3]
+    assert taa_t_zero_alloc_ycocg_to_rgb(yc, 1u32, mut rgb_back) == 1i32
+    let i: u64 = 0u64
+    while i < 3u64 {
+        assert taa_t_approx(rgb_back[i], rgb[i], 1.0e-5f32)
+        i += 1u64
+    }
+
+    // Variance clamp on a uniform neighborhood collapses history to m1.
+    let neigh: [f32; 27] = [0.5f32; 27]
+    let hist: [f32; 3] = [2.0f32, -2.0f32, 0.0f32]
+    let clamped: [f32; 3] = [-7.0f32; 3]
+    assert taa_t_zero_alloc_variance_clamp(
+        neigh, hist, 1.0f32, mut clamped,
+    ) == 1i32
+    assert clamped[0] == 0.5f32
+    assert clamped[1] == 0.5f32
+    assert clamped[2] == 0.5f32
+
+    // Blend midpoint between current and clamped history.
+    let cur: [f32; 3] = [1.0f32, 0.0f32, 0.5f32]
+    let hist_blend: [f32; 3] = [0.0f32, 1.0f32, 0.5f32]
+    let out: [f32; 3] = [-7.0f32; 3]
+    assert taa_t_zero_alloc_blend(
+        cur, hist_blend, 1u32, 0.5f32, mut out,
+    ) == 1i32
+    assert taa_t_approx(out[0], 0.5f32, 1.0e-6f32)
+    assert taa_t_approx(out[1], 0.5f32, 1.0e-6f32)
+    assert taa_t_approx(out[2], 0.5f32, 1.0e-6f32)
+}

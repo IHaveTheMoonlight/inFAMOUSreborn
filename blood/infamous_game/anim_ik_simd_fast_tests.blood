@@ -1,0 +1,653 @@
+namespace infamous_game
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// anim_ik_simd_fast.blood
+//
+// Every test title contains "anim_ik" so
+//   blood test infamous_game -k anim_ik
+// runs the complete suite.
+//
+// Every private helper in this file is prefixed with anik_t_.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn anik_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn anik_t_dist3(
+    ax: f32,
+    ay: f32,
+    az: f32,
+    bx: f32,
+    by: f32,
+    bz: f32,
+) -> f32 {
+    let dx = ax - bx
+    let dy = ay - by
+    let dz = az - bz
+    std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+@overflow(wrap)
+priv fn anik_t_set_col(
+    mut m: [f32],
+    bone: u64,
+    col: u64,
+    c0: f32,
+    c1: f32,
+    c2: f32,
+    c3: f32,
+) {
+    let base = bone * 16u64 + col * 4u64
+    m[base] = c0
+    m[base + 1u64] = c1
+    m[base + 2u64] = c2
+    m[base + 3u64] = c3
+}
+
+@overflow(wrap)
+priv fn anik_t_identity(mut m: [f32], bone: u64) {
+    anik_t_set_col(mut m, bone, 0u64, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    anik_t_set_col(mut m, bone, 1u64, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    anik_t_set_col(mut m, bone, 2u64, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    anik_t_set_col(mut m, bone, 3u64, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+}
+
+@overflow(wrap)
+priv fn anik_t_translation(
+    mut m: [f32],
+    bone: u64,
+    tx: f32,
+    ty: f32,
+    tz: f32,
+) {
+    anik_t_identity(mut m, bone)
+    anik_t_set_col(mut m, bone, 3u64, tx, ty, tz, 1.0f32)
+}
+
+@overflow(wrap)
+priv fn anik_t_rot_z90_trans(
+    mut m: [f32],
+    bone: u64,
+    tx: f32,
+    ty: f32,
+    tz: f32,
+) {
+    anik_t_set_col(mut m, bone, 0u64, 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    anik_t_set_col(mut m, bone, 1u64, -1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    anik_t_set_col(mut m, bone, 2u64, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    anik_t_set_col(mut m, bone, 3u64, tx, ty, tz, 1.0f32)
+}
+
+@overflow(wrap)
+priv fn anik_t_scale_trans(
+    mut m: [f32],
+    bone: u64,
+    s: f32,
+    tx: f32,
+    ty: f32,
+    tz: f32,
+) {
+    anik_t_set_col(mut m, bone, 0u64, s, 0.0f32, 0.0f32, 0.0f32)
+    anik_t_set_col(mut m, bone, 1u64, 0.0f32, s, 0.0f32, 0.0f32)
+    anik_t_set_col(mut m, bone, 2u64, 0.0f32, 0.0f32, s, 0.0f32)
+    anik_t_set_col(mut m, bone, 3u64, tx, ty, tz, 1.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn anik_t_zero_blend(
+    pose_a: [f32],
+    pose_b: [f32],
+    bone_count: u32,
+    weight: f32,
+    mut out_pose: [f32],
+) -> i32 {
+    native_game_pose_blend_trs(pose_a, pose_b, bone_count, weight, mut out_pose)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn anik_t_zero_fk(
+    local_mats16: [f32],
+    parent_idx: [i32],
+    bone_count: u32,
+    mut world_mats16: [f32],
+) -> i32 {
+    native_game_skeleton_fk_world_mats(
+        local_mats16,
+        parent_idx,
+        bone_count,
+        mut world_mats16,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn anik_t_zero_ik(
+    root3: [f32],
+    target3: [f32],
+    pole3: [f32],
+    len_upper: f32,
+    len_lower: f32,
+    mut out_mid_end6: [f32],
+) -> i32 {
+    native_game_ik_two_bone_solve(
+        root3,
+        target3,
+        pole3,
+        len_upper,
+        len_lower,
+        mut out_mid_end6,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn anik_t_zero_quat_mat4(
+    qt7: [f32],
+    count: u32,
+    mut out_mats16: [f32],
+) -> i32 {
+    native_game_quat_trans_to_mat4_batch(qt7, count, mut out_mats16)
+}
+
+// ----------------------------------------------------------------------------
+// 1. TRS pose blending
+// ----------------------------------------------------------------------------
+
+test "anim_ik_simd_fast pose blend endpoints antipodal and zero quat fallback" {
+    let pose_a: [f32; 20] = [
+        1.0f32, 2.0f32, 3.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 2.0f32, 3.0f32,
+        -1.0f32, 0.0f32, 5.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+    ]
+    let pose_b: [f32; 20] = [
+        5.0f32, 6.0f32, 7.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        2.0f32, 4.0f32, 6.0f32,
+        3.0f32, 4.0f32, 5.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        3.0f32, 3.0f32, 3.0f32,
+    ]
+    let out: [f32; 20] = [123.0f32; 20]
+
+    // w = 0 returns pose_a exactly.
+    assert native_game_pose_blend_trs(pose_a, pose_b, 2u32, 0.0f32, mut out) == 2i32
+    let i: u64 = 0u64
+    while i < 20u64 {
+        assert out[i] == pose_a[i]
+        i += 1u64
+    }
+
+    // w = 1 returns pose_b exactly.
+    assert native_game_pose_blend_trs(pose_a, pose_b, 2u32, 1.0f32, mut out) == 2i32
+    i = 0u64
+    while i < 20u64 {
+        assert out[i] == pose_b[i]
+        i += 1u64
+    }
+
+    // w = 0.5 linearly blends translation and scale.
+    assert native_game_pose_blend_trs(pose_a, pose_b, 2u32, 0.5f32, mut out) == 2i32
+    assert anik_t_approx(out[0], 3.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[1], 4.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[2], 5.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[7], 1.5f32, 1.0e-5f32)
+    assert anik_t_approx(out[8], 3.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[9], 4.5f32, 1.0e-5f32)
+    assert anik_t_approx(out[10], 1.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[11], 2.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[12], 5.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[17], 2.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[18], 2.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[19], 2.0f32, 1.0e-5f32)
+
+    // Weight clamps to [0, 1].
+    assert native_game_pose_blend_trs(pose_a, pose_b, 2u32, -3.0f32, mut out) == 2i32
+    assert out[0] == 1.0f32 && out[10] == -1.0f32
+    assert native_game_pose_blend_trs(pose_a, pose_b, 2u32, 4.0f32, mut out) == 2i32
+    assert out[0] == 5.0f32 && out[10] == 3.0f32
+
+    // Antipodal quaternion shortest-arc flip:
+    // qa = identity, qb = -90 deg about Z -> negated to +90 deg about Z,
+    // half-way normalized nlerp is +45 deg about Z.
+    let anti_a: [f32; 10] = [
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+    ]
+    let anti_b: [f32; 10] = [
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, -0.70710678f32, -0.70710678f32,
+        1.0f32, 1.0f32, 1.0f32,
+    ]
+    let anti_out: [f32; 10] = [0.0f32; 10]
+    assert native_game_pose_blend_trs(anti_a, anti_b, 1u32, 0.5f32, mut anti_out) == 1i32
+    assert anik_t_approx(anti_out[3], 0.0f32, 1.0e-5f32)
+    assert anik_t_approx(anti_out[4], 0.0f32, 1.0e-5f32)
+    assert anik_t_approx(anti_out[5], 0.38268343f32, 1.0e-5f32)
+    assert anik_t_approx(anti_out[6], 0.92387953f32, 1.0e-5f32)
+
+    // Zero quaternion norm falls back to identity (0, 0, 0, 1).
+    let zero_a: [f32; 10] = [
+        1.0f32, 2.0f32, 3.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+    ]
+    let zero_b: [f32; 10] = [
+        4.0f32, 5.0f32, 6.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        2.0f32, 2.0f32, 2.0f32,
+    ]
+    let zero_out: [f32; 10] = [0.0f32; 10]
+    assert native_game_pose_blend_trs(zero_a, zero_b, 1u32, 0.5f32, mut zero_out) == 1i32
+    assert zero_out[3] == 0.0f32 && zero_out[4] == 0.0f32
+    assert zero_out[5] == 0.0f32 && zero_out[6] == 1.0f32
+}
+
+test "anim_ik_simd_fast pose blend rejects invalid bounds and weights" {
+    let a: [f32; 10] = [
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+    ]
+    let b: [f32; 10] = [
+        1.0f32, 1.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        2.0f32, 2.0f32, 2.0f32,
+    ]
+    let out: [f32; 10] = [9.0f32; 10]
+
+    // Non-finite weights are rejected without touching output.
+    assert native_game_pose_blend_trs(a, b, 1u32, std.f32.NAN, mut out) == -1i32
+    assert native_game_pose_blend_trs(a, b, 1u32, std.f32.INFINITY, mut out) == -1i32
+    assert native_game_pose_blend_trs(a, b, 1u32, std.f32.NEG_INFINITY, mut out) == -1i32
+    assert out[0] == 9.0f32 && out[9] == 9.0f32
+
+    // Short slices and excessive counts are rejected.
+    let short9: [f32; 9] = [0.0f32; 9]
+    assert native_game_pose_blend_trs(short9, b, 1u32, 0.5f32, mut out) == -1i32
+    assert native_game_pose_blend_trs(a, short9, 1u32, 0.5f32, mut out) == -1i32
+    assert native_game_pose_blend_trs(a, b, 1u32, 0.5f32, mut short9) == -1i32
+    assert native_game_pose_blend_trs(a, b, 2u32, 0.5f32, mut out) == -1i32
+    assert native_game_pose_blend_trs(a, b, 0xFFFFFFFFu32, 0.5f32, mut out) == -1i32
+    assert out[0] == 9.0f32 && out[9] == 9.0f32
+
+    // Zero bones succeeds without touching output.
+    let zero_out: [f32; 10] = [7.0f32; 10]
+    assert native_game_pose_blend_trs(a, b, 0u32, 0.5f32, mut zero_out) == 0i32
+    assert zero_out[0] == 7.0f32 && zero_out[9] == 7.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Hierarchical skeleton FK
+// ----------------------------------------------------------------------------
+
+test "anim_ik_simd_fast skeleton fk 4-bone chain exact world transforms" {
+    let local: [f32; 64] = [0.0f32; 64]
+    anik_t_rot_z90_trans(mut local, 0u64, 1.0f32, 2.0f32, 3.0f32)
+    anik_t_translation(mut local, 1u64, 2.0f32, 0.0f32, 0.0f32)
+    anik_t_translation(mut local, 2u64, 0.0f32, 3.0f32, 0.0f32)
+    anik_t_scale_trans(mut local, 3u64, 2.0f32, 0.0f32, 0.0f32, 5.0f32)
+
+    let parents: [i32; 4] = [-1i32, 0i32, 1i32, 2i32]
+    let world: [f32; 64] = [123.0f32; 64]
+    assert native_game_skeleton_fk_world_mats(local, parents, 4u32, mut world) == 4i32
+
+    // Expected column-major world transforms:
+    //  bone0: Rz90, t=(1,2,3)
+    //  bone1: Rz90, t=(1,4,3)
+    //  bone2: Rz90, t=(-2,4,3)
+    //  bone3: 2*Rz90, t=(-2,4,8)
+    let expected: [f32; 64] = [
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        1.0f32, 2.0f32, 3.0f32, 1.0f32,
+
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        1.0f32, 4.0f32, 3.0f32, 1.0f32,
+
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        -2.0f32, 4.0f32, 3.0f32, 1.0f32,
+
+        0.0f32, 2.0f32, 0.0f32, 0.0f32,
+        -2.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 2.0f32, 0.0f32,
+        -2.0f32, 4.0f32, 8.0f32, 1.0f32,
+    ]
+    let i: u64 = 0u64
+    while i < 64u64 {
+        assert anik_t_approx(world[i], expected[i], 1.0e-5f32)
+        i += 1u64
+    }
+}
+
+test "anim_ik_simd_fast skeleton fk rejects invalid parents and bounds" {
+    let local: [f32; 64] = [0.0f32; 64]
+    anik_t_identity(mut local, 0u64)
+    anik_t_identity(mut local, 1u64)
+    anik_t_identity(mut local, 2u64)
+    anik_t_identity(mut local, 3u64)
+    let out: [f32; 64] = [9.0f32; 64]
+
+    // Self-parent, forward reference, invalid negative, and out-of-range parent.
+    let self_parent: [i32; 4] = [-1i32, 1i32, 2i32, 3i32]
+    assert native_game_skeleton_fk_world_mats(local, self_parent, 4u32, mut out) == -1i32
+    let forward_parent: [i32; 4] = [-1i32, 0i32, 3i32, 2i32]
+    assert native_game_skeleton_fk_world_mats(local, forward_parent, 4u32, mut out) == -1i32
+    let bad_neg: [i32; 4] = [-2i32, 0i32, 1i32, 2i32]
+    assert native_game_skeleton_fk_world_mats(local, bad_neg, 4u32, mut out) == -1i32
+    let bad_oob: [i32; 4] = [-1i32, 0i32, 1i32, 9i32]
+    assert native_game_skeleton_fk_world_mats(local, bad_oob, 4u32, mut out) == -1i32
+    let cyclic: [i32; 4] = [-1i32, 2i32, 1i32, 2i32]
+    assert native_game_skeleton_fk_world_mats(local, cyclic, 4u32, mut out) == -1i32
+    // Output stays untouched on every invalid parent table.
+    assert out[0] == 9.0f32 && out[63] == 9.0f32
+
+    // Short slices and excessive count.
+    let parents: [i32; 4] = [-1i32, 0i32, 1i32, 2i32]
+    let short63: [f32; 63] = [0.0f32; 63]
+    let short_parents: [i32; 3] = [-1i32, 0i32, 1i32]
+    assert native_game_skeleton_fk_world_mats(short63, parents, 4u32, mut out) == -1i32
+    assert native_game_skeleton_fk_world_mats(local, short_parents, 4u32, mut out) == -1i32
+    assert native_game_skeleton_fk_world_mats(local, parents, 4u32, mut short63) == -1i32
+    assert native_game_skeleton_fk_world_mats(local, parents, 0xFFFFFFFFu32, mut out) == -1i32
+    assert out[0] == 9.0f32 && out[63] == 9.0f32
+
+    // Zero bones succeeds without touching output.
+    let zero_out: [f32; 64] = [7.0f32; 64]
+    assert native_game_skeleton_fk_world_mats(local, parents, 0u32, mut zero_out) == 0i32
+    assert zero_out[0] == 7.0f32 && zero_out[63] == 7.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Two-bone analytical IK
+// ----------------------------------------------------------------------------
+
+test "anim_ik_simd_fast two bone IK exact lengths target and clamps" {
+    // Reachable axis-aligned case: lu=1, ll=1, dist=1.5.
+    // cos=0.75, sin=sqrt(1-0.5625)=0.6614378, bend along +Z.
+    let root: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let target: [f32; 3] = [1.5f32, 0.0f32, 0.0f32]
+    let pole: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let out: [f32; 6] = [123.0f32; 6]
+    assert native_game_ik_two_bone_solve(root, target, pole, 1.0f32, 1.0f32, mut out) == 1i32
+    assert anik_t_approx(out[0], 0.75f32, 1.0e-5f32)
+    assert anik_t_approx(out[1], 0.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[2], 0.6614378f32, 1.0e-5f32)
+    assert out[3] == 1.5f32 && out[4] == 0.0f32 && out[5] == 0.0f32
+    assert anik_t_approx(anik_t_dist3(out[0], out[1], out[2], root[0], root[1], root[2]), 1.0f32, 1.0e-5f32)
+    assert anik_t_approx(anik_t_dist3(out[3], out[4], out[5], out[0], out[1], out[2]), 1.0f32, 1.0e-5f32)
+
+    // General reachable case with an offset root and tilted pole.
+    let root2: [f32; 3] = [2.0f32, -1.0f32, 3.0f32]
+    let target2: [f32; 3] = [3.5f32, 1.0f32, 3.0f32]
+    let pole2: [f32; 3] = [2.0f32, 0.0f32, 4.0f32]
+    let out2: [f32; 6] = [0.0f32; 6]
+    assert native_game_ik_two_bone_solve(root2, target2, pole2, 2.0f32, 1.5f32, mut out2) == 1i32
+    assert out2[3] == 3.5f32 && out2[4] == 1.0f32 && out2[5] == 3.0f32
+    assert anik_t_approx(anik_t_dist3(out2[0], out2[1], out2[2], root2[0], root2[1], root2[2]), 2.0f32, 1.0e-4f32)
+    assert anik_t_approx(anik_t_dist3(out2[3], out2[4], out2[5], out2[0], out2[1], out2[2]), 1.5f32, 1.0e-4f32)
+
+    // Overextended target clamps to the reach sphere: dist = lu + ll - 1e-4.
+    let far_target: [f32; 3] = [10.0f32, 0.0f32, 0.0f32]
+    let far_out: [f32; 6] = [0.0f32; 6]
+    assert native_game_ik_two_bone_solve(root, far_target, pole, 1.0f32, 1.0f32, mut far_out) == 1i32
+    assert anik_t_approx(far_out[3], 1.9999f32, 1.0e-4f32)
+    assert anik_t_approx(far_out[4], 0.0f32, 1.0e-4f32)
+    assert anik_t_approx(far_out[5], 0.0f32, 1.0e-4f32)
+    assert anik_t_approx(anik_t_dist3(far_out[3], far_out[4], far_out[5], 0.0f32, 0.0f32, 0.0f32), 1.9999f32, 1.0e-4f32)
+    assert anik_t_approx(anik_t_dist3(far_out[0], far_out[1], far_out[2], 0.0f32, 0.0f32, 0.0f32), 1.0f32, 1.0e-4f32)
+    assert anik_t_approx(anik_t_dist3(far_out[3], far_out[4], far_out[5], far_out[0], far_out[1], far_out[2]), 1.0f32, 1.0e-4f32)
+
+    // Underreach (target == root) clamps to the inner reach sphere and uses
+    // the deterministic direction fallback.
+    let same_out: [f32; 6] = [0.0f32; 6]
+    assert native_game_ik_two_bone_solve(root, root, pole, 1.0f32, 1.0f32, mut same_out) == 1i32
+    assert anik_t_approx(same_out[3], 1.0e-4f32, 1.0e-5f32)
+    assert anik_t_approx(same_out[4], 0.0f32, 1.0e-5f32)
+    assert anik_t_approx(same_out[5], 0.0f32, 1.0e-5f32)
+    assert anik_t_approx(anik_t_dist3(same_out[0], same_out[1], same_out[2], 0.0f32, 0.0f32, 0.0f32), 1.0f32, 1.0e-4f32)
+    assert anik_t_approx(anik_t_dist3(same_out[3], same_out[4], same_out[5], same_out[0], same_out[1], same_out[2]), 1.0f32, 1.0e-4f32)
+}
+
+test "anim_ik_simd_fast two bone IK collinear pole fallback and invalid input" {
+    // Pole lies exactly on the root->target line: deterministic fallback.
+    let root: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let target: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let collinear_pole: [f32; 3] = [2.0f32, 2.0f32, 2.0f32]
+    let out1: [f32; 6] = [0.0f32; 6]
+    let out2: [f32; 6] = [0.0f32; 6]
+    assert native_game_ik_two_bone_solve(root, target, collinear_pole, 1.5f32, 1.5f32, mut out1) == 1i32
+    assert native_game_ik_two_bone_solve(root, target, collinear_pole, 1.5f32, 1.5f32, mut out2) == 1i32
+    let k: u64 = 0u64
+    while k < 6u64 {
+        assert std.f32.is_finite(out1[k])
+        assert out1[k] == out2[k]
+        k += 1u64
+    }
+    assert out1[3] == 1.0f32 && out1[4] == 1.0f32 && out1[5] == 1.0f32
+    assert anik_t_approx(anik_t_dist3(out1[0], out1[1], out1[2], root[0], root[1], root[2]), 1.5f32, 1.0e-4f32)
+    assert anik_t_approx(anik_t_dist3(out1[3], out1[4], out1[5], out1[0], out1[1], out1[2]), 1.5f32, 1.0e-4f32)
+
+    // Zero pole vector also uses the fallback orthogonal axis.
+    let axis_target: [f32; 3] = [1.5f32, 0.0f32, 0.0f32]
+    let zero_pole: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let axis_out: [f32; 6] = [0.0f32; 6]
+    assert native_game_ik_two_bone_solve(root, axis_target, zero_pole, 1.0f32, 1.0f32, mut axis_out) == 1i32
+    assert axis_out[3] == 1.5f32 && axis_out[4] == 0.0f32 && axis_out[5] == 0.0f32
+    assert anik_t_approx(anik_t_dist3(axis_out[0], axis_out[1], axis_out[2], 0.0f32, 0.0f32, 0.0f32), 1.0f32, 1.0e-5f32)
+    assert anik_t_approx(anik_t_dist3(axis_out[3], axis_out[4], axis_out[5], axis_out[0], axis_out[1], axis_out[2]), 1.0f32, 1.0e-5f32)
+
+    // Invalid inputs leave output untouched.
+    let target: [f32; 3] = [1.5f32, 0.0f32, 0.0f32]
+    let pole: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let sentinel: [f32; 6] = [9.0f32; 6]
+    assert native_game_ik_two_bone_solve(root, target, pole, 0.0f32, 1.0f32, mut sentinel) == -1i32
+    assert native_game_ik_two_bone_solve(root, target, pole, 1.0e-5f32, 1.0f32, mut sentinel) == -1i32
+    assert native_game_ik_two_bone_solve(root, target, pole, 1.0f32, -1.0f32, mut sentinel) == -1i32
+    assert native_game_ik_two_bone_solve(root, target, pole, std.f32.NAN, 1.0f32, mut sentinel) == -1i32
+    assert native_game_ik_two_bone_solve(root, target, pole, 1.0f32, std.f32.INFINITY, mut sentinel) == -1i32
+
+    let bad_root: [f32; 3] = [std.f32.NAN, 0.0f32, 0.0f32]
+    let bad_target: [f32; 3] = [std.f32.INFINITY, 0.0f32, 0.0f32]
+    let bad_pole: [f32; 3] = [0.0f32, std.f32.NAN, 0.0f32]
+    assert native_game_ik_two_bone_solve(bad_root, target, pole, 1.0f32, 1.0f32, mut sentinel) == -1i32
+    assert native_game_ik_two_bone_solve(root, bad_target, pole, 1.0f32, 1.0f32, mut sentinel) == -1i32
+    assert native_game_ik_two_bone_solve(root, target, bad_pole, 1.0f32, 1.0f32, mut sentinel) == -1i32
+
+    let short2: [f32; 2] = [0.0f32; 2]
+    let short5: [f32; 5] = [0.0f32; 5]
+    assert native_game_ik_two_bone_solve(short2, target, pole, 1.0f32, 1.0f32, mut sentinel) == -1i32
+    assert native_game_ik_two_bone_solve(root, short2, pole, 1.0f32, 1.0f32, mut sentinel) == -1i32
+    assert native_game_ik_two_bone_solve(root, target, short2, 1.0f32, 1.0f32, mut sentinel) == -1i32
+    assert native_game_ik_two_bone_solve(root, target, pole, 1.0f32, 1.0f32, mut short5) == -1i32
+
+    let k2: u64 = 0u64
+    while k2 < 6u64 {
+        assert sentinel[k2] == 9.0f32
+        k2 += 1u64
+    }
+    assert short5[0] == 0.0f32 && short5[4] == 0.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 4. Quaternion + translation to column-major mat4 batch
+// ----------------------------------------------------------------------------
+
+test "anim_ik_simd_fast quat trans to mat4 batch rotation orthogonality and translation" {
+    let qt7: [f32; 35] = [
+        // 0: identity quaternion + translation (10, 20, 30)
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, 10.0f32, 20.0f32, 30.0f32,
+        // 1: +90 deg about Z + translation (1, 2, 3)
+        0.0f32, 0.0f32, 0.70710678f32, 0.70710678f32, 1.0f32, 2.0f32, 3.0f32,
+        // 2: non-unit quaternion (0,0,0,2) normalizes to identity
+        0.0f32, 0.0f32, 0.0f32, 2.0f32, 0.0f32, 0.0f32, 0.0f32,
+        // 3: zero quaternion falls back to identity + translation (4, 5, 6)
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 4.0f32, 5.0f32, 6.0f32,
+        // 4: 120 deg about (1,1,1) + translation (7, -8, 9)
+        0.5f32, 0.5f32, 0.5f32, 0.5f32, 7.0f32, -8.0f32, 9.0f32,
+    ]
+    let out: [f32; 80] = [123.0f32; 80]
+    assert native_game_quat_trans_to_mat4_batch(qt7, 5u32, mut out) == 5i32
+
+    // Item 0: identity rotation + translation.
+    assert out[0] == 1.0f32 && out[1] == 0.0f32 && out[2] == 0.0f32 && out[3] == 0.0f32
+    assert out[4] == 0.0f32 && out[5] == 1.0f32 && out[6] == 0.0f32 && out[7] == 0.0f32
+    assert out[8] == 0.0f32 && out[9] == 0.0f32 && out[10] == 1.0f32 && out[11] == 0.0f32
+    assert out[12] == 10.0f32 && out[13] == 20.0f32 && out[14] == 30.0f32 && out[15] == 1.0f32
+
+    // Item 1: +90 deg about Z.
+    let b1: u64 = 16u64
+    assert anik_t_approx(out[b1 + 0u64], 0.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[b1 + 1u64], 1.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[b1 + 2u64], 0.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[b1 + 4u64], -1.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[b1 + 5u64], 0.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[b1 + 8u64], 0.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[b1 + 10u64], 1.0f32, 1.0e-5f32)
+    assert out[b1 + 12u64] == 1.0f32 && out[b1 + 13u64] == 2.0f32
+    assert out[b1 + 14u64] == 3.0f32 && out[b1 + 15u64] == 1.0f32
+
+    // Item 2: non-unit quaternion normalized to identity.
+    let b2: u64 = 32u64
+    assert out[b2 + 0u64] == 1.0f32 && out[b2 + 5u64] == 1.0f32 && out[b2 + 10u64] == 1.0f32
+    assert out[b2 + 1u64] == 0.0f32 && out[b2 + 4u64] == 0.0f32
+    assert out[b2 + 12u64] == 0.0f32 && out[b2 + 13u64] == 0.0f32 && out[b2 + 14u64] == 0.0f32
+
+    // Item 3: zero quaternion fallback identity + translation.
+    let b3: u64 = 48u64
+    assert out[b3 + 0u64] == 1.0f32 && out[b3 + 5u64] == 1.0f32 && out[b3 + 10u64] == 1.0f32
+    assert out[b3 + 12u64] == 4.0f32 && out[b3 + 13u64] == 5.0f32
+    assert out[b3 + 14u64] == 6.0f32 && out[b3 + 15u64] == 1.0f32
+
+    // Item 4: axis-permuting 120 deg rotation is orthonormal.
+    let b4: u64 = 64u64
+    assert anik_t_approx(out[b4 + 0u64], 0.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[b4 + 1u64], 1.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[b4 + 2u64], 0.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[b4 + 4u64], 0.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[b4 + 5u64], 0.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[b4 + 6u64], 1.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[b4 + 8u64], 1.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[b4 + 9u64], 0.0f32, 1.0e-5f32)
+    assert anik_t_approx(out[b4 + 10u64], 0.0f32, 1.0e-5f32)
+    assert out[b4 + 3u64] == 0.0f32 && out[b4 + 7u64] == 0.0f32 && out[b4 + 11u64] == 0.0f32
+    assert out[b4 + 12u64] == 7.0f32 && out[b4 + 13u64] == -8.0f32
+    assert out[b4 + 14u64] == 9.0f32 && out[b4 + 15u64] == 1.0f32
+
+    // General orthogonality check across every batch item's rotation columns.
+    let item: u64 = 0u64
+    while item < 5u64 {
+        let base = item * 16u64
+        let c0x = out[base + 0u64]
+        let c0y = out[base + 1u64]
+        let c0z = out[base + 2u64]
+        let c1x = out[base + 4u64]
+        let c1y = out[base + 5u64]
+        let c1z = out[base + 6u64]
+        let c2x = out[base + 8u64]
+        let c2y = out[base + 9u64]
+        let c2z = out[base + 10u64]
+        assert anik_t_approx(c0x * c0x + c0y * c0y + c0z * c0z, 1.0f32, 1.0e-4f32)
+        assert anik_t_approx(c1x * c1x + c1y * c1y + c1z * c1z, 1.0f32, 1.0e-4f32)
+        assert anik_t_approx(c2x * c2x + c2y * c2y + c2z * c2z, 1.0f32, 1.0e-4f32)
+        assert anik_t_approx(c0x * c1x + c0y * c1y + c0z * c1z, 0.0f32, 1.0e-4f32)
+        assert anik_t_approx(c0x * c2x + c0y * c2y + c0z * c2z, 0.0f32, 1.0e-4f32)
+        assert anik_t_approx(c1x * c2x + c1y * c2y + c1z * c2z, 0.0f32, 1.0e-4f32)
+        assert out[base + 15u64] == 1.0f32
+        item += 1u64
+    }
+}
+
+test "anim_ik_simd_fast quat trans to mat4 rejects OOB and zero count" {
+    let qt: [f32; 7] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 2.0f32, 3.0f32]
+    let out: [f32; 16] = [9.0f32; 16]
+
+    let short6: [f32; 6] = [0.0f32; 6]
+    assert native_game_quat_trans_to_mat4_batch(short6, 1u32, mut out) == -1i32
+    let two_qt: [f32; 14] = [0.0f32; 14]
+    assert native_game_quat_trans_to_mat4_batch(two_qt, 2u32, mut out) == -1i32
+    let short15: [f32; 15] = [0.0f32; 15]
+    assert native_game_quat_trans_to_mat4_batch(qt, 1u32, mut short15) == -1i32
+    assert native_game_quat_trans_to_mat4_batch(qt, 2u32, mut out) == -1i32
+    assert native_game_quat_trans_to_mat4_batch(qt, 0xFFFFFFFFu32, mut out) == -1i32
+    assert out[0] == 9.0f32 && out[15] == 9.0f32
+    assert short15[0] == 0.0f32
+
+    // Zero count succeeds without touching output.
+    let zero_out: [f32; 16] = [7.0f32; 16]
+    assert native_game_quat_trans_to_mat4_batch(qt, 0u32, mut zero_out) == 0i32
+    assert zero_out[0] == 7.0f32 && zero_out[15] == 7.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "anim_ik_simd_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // TRS blend.
+    let pose_a: [f32; 10] = [
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+    ]
+    let pose_b: [f32; 10] = [
+        2.0f32, 4.0f32, 6.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        3.0f32, 3.0f32, 3.0f32,
+    ]
+    let blend_out: [f32; 10] = [0.0f32; 10]
+    assert anik_t_zero_blend(pose_a, pose_b, 1u32, 0.5f32, mut blend_out) == 1i32
+    assert anik_t_approx(blend_out[0], 1.0f32, 1.0e-5f32)
+    assert anik_t_approx(blend_out[9], 2.0f32, 1.0e-5f32)
+
+    // Skeleton FK: root translation + child translation.
+    let local: [f32; 32] = [0.0f32; 32]
+    anik_t_translation(mut local, 0u64, 1.0f32, 2.0f32, 3.0f32)
+    anik_t_translation(mut local, 1u64, 4.0f32, 5.0f32, 6.0f32)
+    let parents: [i32; 2] = [-1i32, 0i32]
+    let world: [f32; 32] = [0.0f32; 32]
+    assert anik_t_zero_fk(local, parents, 2u32, mut world) == 2i32
+    assert anik_t_approx(world[16u64 + 12u64], 5.0f32, 1.0e-5f32)
+    assert anik_t_approx(world[16u64 + 13u64], 7.0f32, 1.0e-5f32)
+    assert anik_t_approx(world[16u64 + 14u64], 9.0f32, 1.0e-5f32)
+
+    // Two-bone IK.
+    let root: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let target: [f32; 3] = [1.5f32, 0.0f32, 0.0f32]
+    let pole: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let ik_out: [f32; 6] = [0.0f32; 6]
+    assert anik_t_zero_ik(root, target, pole, 1.0f32, 1.0f32, mut ik_out) == 1i32
+    assert ik_out[3] == 1.5f32 && ik_out[4] == 0.0f32 && ik_out[5] == 0.0f32
+
+    // Quaternion + translation to mat4.
+    let qt: [f32; 7] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 10.0f32, 20.0f32, 30.0f32]
+    let mats: [f32; 16] = [0.0f32; 16]
+    assert anik_t_zero_quat_mat4(qt, 1u32, mut mats) == 1i32
+    assert mats[12] == 10.0f32 && mats[13] == 20.0f32 && mats[14] == 30.0f32
+    assert mats[0] == 1.0f32 && mats[5] == 1.0f32 && mats[10] == 1.0f32
+}

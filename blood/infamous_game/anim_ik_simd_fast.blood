@@ -1,0 +1,524 @@
+namespace infamous_game
+
+// ============================================================================
+// Portable Character Animation, Skeletal FK, 2-Bone IK & Quat->Mat4 Kernels
+// (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation animation kernels built only from
+// portable std.simd.f32x4 operations and scalar std.f32 / std.u32 helpers.
+// No architecture-specific intrinsics are used: the same code runs on every
+// CPU and backend Blood targets.
+//
+//   - 10-float TRS skeletal pose blend (shortest-arc nlerp quaternions)
+//   - Hierarchical FK world-matrix evaluation (column-major 4x4, f32x4 FMA)
+//   - Exact Law-of-Cosines 2-bone analytical IK solver
+//   - Quaternion + translation to column-major rigid 4x4 matrix batch
+//
+// Every public kernel is @budget(max_heap_allocs: 0) and @overflow(wrap),
+// validates all slice bounds and inputs up front, and returns -1i32 without
+// modifying any output on invalid input.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Internal helpers (prefixed anik_ to stay unique within the namespace).
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn anik_finite3(x: f32, y: f32, z: f32) -> bool {
+    std.f32.is_finite(x) && std.f32.is_finite(y) && std.f32.is_finite(z)
+}
+
+@inline
+@overflow(wrap)
+priv fn anik_fk_mul_col(
+    w0: simd<f32, 4>,
+    w1: simd<f32, 4>,
+    w2: simd<f32, 4>,
+    w3: simd<f32, 4>,
+    local_mats16: [f32],
+    col_base: u64,
+) -> simd<f32, 4> {
+    let col = std.simd.f32x4.load_slice(local_mats16, col_base)
+    let a = std.simd.f32x4.to_array(col)
+    let l0 = std.simd.f32x4.splat(a[0])
+    let l1 = std.simd.f32x4.splat(a[1])
+    let l2 = std.simd.f32x4.splat(a[2])
+    let l3 = std.simd.f32x4.splat(a[3])
+    std.simd.f32x4.fma(
+        l0,
+        w0,
+        std.simd.f32x4.fma(
+            l1,
+            w1,
+            std.simd.f32x4.fma(l2, w2, std.simd.f32x4.mul(l3, w3)),
+        ),
+    )
+}
+
+// ----------------------------------------------------------------------------
+// 1. Character skeletal TRS pose blending.
+//
+// Each bone occupies 10 contiguous floats:
+//   [tx, ty, tz, qx, qy, qz, qw, sx, sy, sz]
+// Translation and scale are linearly interpolated; quaternions use shortest
+// arc normalized lerp (negate pose_b's quaternion when dot(qa, qb) < 0, blend,
+// then normalize; a degenerate norm < 1e-6 falls back to identity).
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_pose_blend_trs(
+    pose_a: [f32],
+    pose_b: [f32],
+    bone_count: u32,
+    weight: f32,
+    mut out_pose: [f32],
+) -> i32 {
+    if bone_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(weight) {
+        return -1i32
+    }
+    let n = bone_count.to_u64()
+    let need = n * 10u64
+    if pose_a.len() < need || pose_b.len() < need || out_pose.len() < need {
+        return -1i32
+    }
+    if bone_count == 0u32 {
+        return 0i32
+    }
+
+    let w = std.f32.clamp(weight, 0.0f32, 1.0f32)
+    let wa = std.simd.f32x4.splat(1.0f32 - w)
+    let wb = std.simd.f32x4.splat(w)
+
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 10u64
+
+        // Translation: [tx, ty, tz].
+        let ta = std.simd.f32x4.from_array([
+            pose_a[base],
+            pose_a[base + 1u64],
+            pose_a[base + 2u64],
+            0.0f32,
+        ])
+        let tb = std.simd.f32x4.from_array([
+            pose_b[base],
+            pose_b[base + 1u64],
+            pose_b[base + 2u64],
+            0.0f32,
+        ])
+        let t = std.simd.f32x4.add(
+            std.simd.f32x4.mul(ta, wa),
+            std.simd.f32x4.mul(tb, wb),
+        )
+        let t_arr = std.simd.f32x4.to_array(t)
+        out_pose[base] = t_arr[0]
+        out_pose[base + 1u64] = t_arr[1]
+        out_pose[base + 2u64] = t_arr[2]
+
+        // Quaternion: shortest-arc nlerp.
+        let qbase = base + 3u64
+        let qa = std.simd.f32x4.from_array([
+            pose_a[qbase],
+            pose_a[qbase + 1u64],
+            pose_a[qbase + 2u64],
+            pose_a[qbase + 3u64],
+        ])
+        let qb_raw = std.simd.f32x4.from_array([
+            pose_b[qbase],
+            pose_b[qbase + 1u64],
+            pose_b[qbase + 2u64],
+            pose_b[qbase + 3u64],
+        ])
+        let dot = std.simd.f32x4.reduce_add(std.simd.f32x4.mul(qa, qb_raw))
+        let qb = if dot < 0.0f32 {
+            std.simd.f32x4.neg(qb_raw)
+        } else {
+            qb_raw
+        }
+        let q = std.simd.f32x4.add(
+            std.simd.f32x4.mul(qa, wa),
+            std.simd.f32x4.mul(qb, wb),
+        )
+        let q_arr = std.simd.f32x4.to_array(q)
+        let norm_sq = q_arr[0] * q_arr[0]
+            + q_arr[1] * q_arr[1]
+            + q_arr[2] * q_arr[2]
+            + q_arr[3] * q_arr[3]
+        let norm = std.f32.sqrt(norm_sq)
+        if !(norm >= 1.0e-6f32) {
+            out_pose[qbase] = 0.0f32
+            out_pose[qbase + 1u64] = 0.0f32
+            out_pose[qbase + 2u64] = 0.0f32
+            out_pose[qbase + 3u64] = 1.0f32
+        } else {
+            let inv = 1.0f32 / norm
+            out_pose[qbase] = q_arr[0] * inv
+            out_pose[qbase + 1u64] = q_arr[1] * inv
+            out_pose[qbase + 2u64] = q_arr[2] * inv
+            out_pose[qbase + 3u64] = q_arr[3] * inv
+        }
+
+        // Scale: [sx, sy, sz].
+        let sbase = base + 7u64
+        let sa = std.simd.f32x4.from_array([
+            pose_a[sbase],
+            pose_a[sbase + 1u64],
+            pose_a[sbase + 2u64],
+            0.0f32,
+        ])
+        let sb = std.simd.f32x4.from_array([
+            pose_b[sbase],
+            pose_b[sbase + 1u64],
+            pose_b[sbase + 2u64],
+            0.0f32,
+        ])
+        let s = std.simd.f32x4.add(
+            std.simd.f32x4.mul(sa, wa),
+            std.simd.f32x4.mul(sb, wb),
+        )
+        let s_arr = std.simd.f32x4.to_array(s)
+        out_pose[sbase] = s_arr[0]
+        out_pose[sbase + 1u64] = s_arr[1]
+        out_pose[sbase + 2u64] = s_arr[2]
+
+        i += 1u64
+    }
+    bone_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. Hierarchical skeleton FK world-matrix evaluation.
+//
+// Matrices are column-major 4x4 (16 f32 each). parent_idx must be in strict
+// topological order: each entry is -1 for a root or 0 <= parent_idx[i] < i.
+// All parent links and slice bounds are validated before any output is
+// written. A single forward pass copies root locals and evaluates
+// world[i] = world[parent] * local[i] column-by-column with f32x4 FMA.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_skeleton_fk_world_mats(
+    local_mats16: [f32],
+    parent_idx: [i32],
+    bone_count: u32,
+    mut world_mats16: [f32],
+) -> i32 {
+    if bone_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = bone_count.to_u64()
+    let need = n * 16u64
+    if local_mats16.len() < need
+        || parent_idx.len() < n
+        || world_mats16.len() < need
+    {
+        return -1i32
+    }
+
+    // Pre-validate every parent link before touching the output buffer.
+    let i: u64 = 0u64
+    while i < n {
+        let p = parent_idx[i]
+        if p != -1i32 {
+            if p < 0i32 {
+                return -1i32
+            }
+            if p.to_u64() >= i {
+                return -1i32
+            }
+        }
+        i += 1u64
+    }
+    if bone_count == 0u32 {
+        return 0i32
+    }
+
+    i = 0u64
+    while i < n {
+        let base = i * 16u64
+        let p = parent_idx[i]
+        if p == -1i32 {
+            let c0 = std.simd.f32x4.load_slice(local_mats16, base)
+            let c1 = std.simd.f32x4.load_slice(local_mats16, base + 4u64)
+            let c2 = std.simd.f32x4.load_slice(local_mats16, base + 8u64)
+            let c3 = std.simd.f32x4.load_slice(local_mats16, base + 12u64)
+            std.simd.f32x4.store_slice(c0, mut world_mats16, base)
+            std.simd.f32x4.store_slice(c1, mut world_mats16, base + 4u64)
+            std.simd.f32x4.store_slice(c2, mut world_mats16, base + 8u64)
+            std.simd.f32x4.store_slice(c3, mut world_mats16, base + 12u64)
+        } else {
+            let pbase = p.to_u64() * 16u64
+            let w0 = std.simd.f32x4.load_slice(world_mats16, pbase)
+            let w1 = std.simd.f32x4.load_slice(world_mats16, pbase + 4u64)
+            let w2 = std.simd.f32x4.load_slice(world_mats16, pbase + 8u64)
+            let w3 = std.simd.f32x4.load_slice(world_mats16, pbase + 12u64)
+
+            let r0 = anik_fk_mul_col(w0, w1, w2, w3, local_mats16, base)
+            let r1 = anik_fk_mul_col(w0, w1, w2, w3, local_mats16, base + 4u64)
+            let r2 = anik_fk_mul_col(w0, w1, w2, w3, local_mats16, base + 8u64)
+            let r3 = anik_fk_mul_col(w0, w1, w2, w3, local_mats16, base + 12u64)
+
+            std.simd.f32x4.store_slice(r0, mut world_mats16, base)
+            std.simd.f32x4.store_slice(r1, mut world_mats16, base + 4u64)
+            std.simd.f32x4.store_slice(r2, mut world_mats16, base + 8u64)
+            std.simd.f32x4.store_slice(r3, mut world_mats16, base + 12u64)
+        }
+        i += 1u64
+    }
+    bone_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. Exact 2-bone analytical IK solver (Law of Cosines).
+//
+// Writes [mid_x, mid_y, mid_z, end_x, end_y, end_z] into out_mid_end6[0..6].
+// The bend plane is spanned by the normalized root->target direction and the
+// component of root->pole orthogonal to it. Collinear/zero poles fall back to
+// a deterministic orthogonal axis. End lands exactly on target when reachable
+// and on the clamped reach sphere otherwise.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_ik_two_bone_solve(
+    root3: [f32],
+    target3: [f32],
+    pole3: [f32],
+    len_upper: f32,
+    len_lower: f32,
+    mut out_mid_end6: [f32],
+) -> i32 {
+    if root3.len() < 3u64
+        || target3.len() < 3u64
+        || pole3.len() < 3u64
+        || out_mid_end6.len() < 6u64
+    {
+        return -1i32
+    }
+    if !std.f32.is_finite(len_upper) || !std.f32.is_finite(len_lower) {
+        return -1i32
+    }
+    if !(len_upper > 1.0e-5f32) || !(len_lower > 1.0e-5f32) {
+        return -1i32
+    }
+
+    let rx = root3[0u64]
+    let ry = root3[1u64]
+    let rz = root3[2u64]
+    let tx = target3[0u64]
+    let ty = target3[1u64]
+    let tz = target3[2u64]
+    let px = pole3[0u64]
+    let py = pole3[1u64]
+    let pz = pole3[2u64]
+    if !anik_finite3(rx, ry, rz)
+        || !anik_finite3(tx, ty, tz)
+        || !anik_finite3(px, py, pz)
+    {
+        return -1i32
+    }
+
+    let dx_raw = tx - rx
+    let dy_raw = ty - ry
+    let dz_raw = tz - rz
+    let raw_dist = std.f32.sqrt(
+        dx_raw * dx_raw + dy_raw * dy_raw + dz_raw * dz_raw,
+    )
+    if !std.f32.is_finite(raw_dist) {
+        return -1i32
+    }
+
+    // Orthonormal root->target direction with deterministic fallback.
+    let dirx: f32 = if raw_dist > 1.0e-8f32 {
+        dx_raw / raw_dist
+    } else {
+        1.0f32
+    }
+    let diry: f32 = if raw_dist > 1.0e-8f32 {
+        dy_raw / raw_dist
+    } else {
+        0.0f32
+    }
+    let dirz: f32 = if raw_dist > 1.0e-8f32 {
+        dz_raw / raw_dist
+    } else {
+        0.0f32
+    }
+
+    // Orthogonalize root->pole against dir.
+    let pvx = px - rx
+    let pvy = py - ry
+    let pvz = pz - rz
+    let pv_proj = pvx * dirx + pvy * diry + pvz * dirz
+    let bx_raw = pvx - dirx * pv_proj
+    let by_raw = pvy - diry * pv_proj
+    let bz_raw = pvz - dirz * pv_proj
+    let blen = std.f32.sqrt(
+        bx_raw * bx_raw + by_raw * by_raw + bz_raw * bz_raw,
+    )
+
+    let (bendx, bendy, bendz) = if blen > 1.0e-5f32 {
+        (bx_raw / blen, by_raw / blen, bz_raw / blen)
+    } else {
+        let ax: f32 = if std.f32.abs(dirx) < 0.9f32 {
+            1.0f32
+        } else {
+            0.0f32
+        }
+        let ay: f32 = if std.f32.abs(dirx) < 0.9f32 {
+            0.0f32
+        } else {
+            1.0f32
+        }
+        let az: f32 = 0.0f32
+        let aproj = ax * dirx + ay * diry + az * dirz
+        let fx = ax - dirx * aproj
+        let fy = ay - diry * aproj
+        let fz = az - dirz * aproj
+        let flen = std.f32.sqrt(fx * fx + fy * fy + fz * fz)
+        (fx / flen, fy / flen, fz / flen)
+    }
+
+    let abs_diff = std.f32.abs(len_upper - len_lower)
+    let min_dist = abs_diff + 1.0e-4f32
+    let max_dist = len_upper + len_lower - 1.0e-4f32
+    let dist: f32 = if max_dist < min_dist {
+        0.5f32 * (min_dist + max_dist)
+    } else if raw_dist < min_dist {
+        min_dist
+    } else if raw_dist > max_dist {
+        max_dist
+    } else {
+        raw_dist
+    }
+    let clamped = raw_dist < min_dist || raw_dist > max_dist || max_dist < min_dist
+
+    let lu2 = len_upper * len_upper
+    let ll2 = len_lower * len_lower
+    let d2 = dist * dist
+    let denom = 2.0f32 * len_upper * dist
+    let cos_raw = (lu2 + d2 - ll2) / denom
+    if !std.f32.is_finite(cos_raw) {
+        return -1i32
+    }
+    let cos_angle = std.f32.clamp(cos_raw, -1.0f32, 1.0f32)
+    let sin_sq = 1.0f32 - cos_angle * cos_angle
+    let sin_angle = std.f32.sqrt(if sin_sq > 0.0f32 { sin_sq } else { 0.0f32 })
+
+    let lu_cos = len_upper * cos_angle
+    let lu_sin = len_upper * sin_angle
+    let mx = rx + dirx * lu_cos + bendx * lu_sin
+    let my = ry + diry * lu_cos + bendy * lu_sin
+    let mz = rz + dirz * lu_cos + bendz * lu_sin
+
+    let ex: f32 = if clamped {
+        rx + dirx * dist
+    } else {
+        tx
+    }
+    let ey: f32 = if clamped {
+        ry + diry * dist
+    } else {
+        ty
+    }
+    let ez: f32 = if clamped {
+        rz + dirz * dist
+    } else {
+        tz
+    }
+
+    out_mid_end6[0u64] = mx
+    out_mid_end6[1u64] = my
+    out_mid_end6[2u64] = mz
+    out_mid_end6[3u64] = ex
+    out_mid_end6[4u64] = ey
+    out_mid_end6[5u64] = ez
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 4. Quaternion + translation to column-major rigid 4x4 matrix batch.
+//
+// qt7 holds 7 f32 per item: [qx, qy, qz, qw, tx, ty, tz]. Each quaternion is
+// normalized (identity fallback when zero/degenerate), then written as a
+// column-major rigid transform:
+//   col0 = [r00, r10, r20, 0]
+//   col1 = [r01, r11, r21, 0]
+//   col2 = [r02, r12, r22, 0]
+//   col3 = [tx,  ty,  tz,  1]
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_quat_trans_to_mat4_batch(
+    qt7: [f32],
+    count: u32,
+    mut out_mats16: [f32],
+) -> i32 {
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if qt7.len() < n * 7u64 || out_mats16.len() < n * 16u64 {
+        return -1i32
+    }
+    if count == 0u32 {
+        return 0i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let in_base = i * 7u64
+        let out_base = i * 16u64
+
+        let qx = qt7[in_base]
+        let qy = qt7[in_base + 1u64]
+        let qz = qt7[in_base + 2u64]
+        let qw = qt7[in_base + 3u64]
+        let tx = qt7[in_base + 4u64]
+        let ty = qt7[in_base + 5u64]
+        let tz = qt7[in_base + 6u64]
+
+        let n2 = qx * qx + qy * qy + qz * qz + qw * qw
+        let (x, y, z, w) = if n2 > 1.0e-12f32 {
+            let inv = 1.0f32 / std.f32.sqrt(n2)
+            (qx * inv, qy * inv, qz * inv, qw * inv)
+        } else {
+            (0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        }
+
+        let xx = x * x
+        let yy = y * y
+        let zz = z * z
+        let xy = x * y
+        let xz = x * z
+        let yz = y * z
+        let wx = w * x
+        let wy = w * y
+        let wz = w * z
+
+        let r00 = 1.0f32 - 2.0f32 * (yy + zz)
+        let r10 = 2.0f32 * (xy + wz)
+        let r20 = 2.0f32 * (xz - wy)
+        let r01 = 2.0f32 * (xy - wz)
+        let r11 = 1.0f32 - 2.0f32 * (xx + zz)
+        let r21 = 2.0f32 * (yz + wx)
+        let r02 = 2.0f32 * (xz + wy)
+        let r12 = 2.0f32 * (yz - wx)
+        let r22 = 1.0f32 - 2.0f32 * (xx + yy)
+
+        let c0 = std.simd.f32x4.from_array([r00, r10, r20, 0.0f32])
+        let c1 = std.simd.f32x4.from_array([r01, r11, r21, 0.0f32])
+        let c2 = std.simd.f32x4.from_array([r02, r12, r22, 0.0f32])
+        let c3 = std.simd.f32x4.from_array([tx, ty, tz, 1.0f32])
+        std.simd.f32x4.store_slice(c0, mut out_mats16, out_base)
+        std.simd.f32x4.store_slice(c1, mut out_mats16, out_base + 4u64)
+        std.simd.f32x4.store_slice(c2, mut out_mats16, out_base + 8u64)
+        std.simd.f32x4.store_slice(c3, mut out_mats16, out_base + 12u64)
+
+        i += 1u64
+    }
+    count.to_i32()
+}

@@ -1,0 +1,526 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for rt_rnm_triplanar_fast
+//
+// Every test title contains "rt_rnm_triplanar" so
+//   blood test ps3_rsx_backend -k rt_rnm_triplanar
+// runs the complete suite.
+//
+// Every private helper/constant in this file is prefixed with `rnm_t_`.
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn rnm_t_approx(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) <= 1e-5f32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rnm_t_len3(x: f32, y: f32, z: f32) -> f32 {
+    std.f32.sqrt(x * x + y * y + z * z)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rnm_t_zero_alloc_rnm(
+    base_xyz: [f32],
+    detail_xyz: [f32],
+    mut out_xyz: [f32],
+    count: u32,
+) -> i32 {
+    native_rsx_rnm_blend_normals_batch(
+        base_xyz, detail_xyz, mut out_xyz, count,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rnm_t_zero_alloc_triplanar(
+    norm_xyz: [f32],
+    sharpness: f32,
+    mut out_w3: [f32],
+    count: u32,
+) -> i32 {
+    native_rsx_triplanar_weights_batch(
+        norm_xyz, sharpness, mut out_w3, count,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rnm_t_zero_alloc_reconstruct(
+    uvz3: [f32],
+    inv_vp16: [f32],
+    mut out_xyz: [f32],
+    count: u32,
+) -> i32 {
+    native_rsx_reconstruct_world_pos_batch(
+        uvz3, inv_vp16, mut out_xyz, count,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: RNM blend
+// ----------------------------------------------------------------------------
+
+test "rt_rnm_triplanar RNM identity detail preserves tilted base normals" {
+    // Unit base normals tilted away from +Z; detail = (0, 0, 1).
+    let base: [f32; 6] = [
+        0.6f32, 0.0f32, 0.8f32,
+        0.36f32, 0.48f32, 0.8f32,
+    ]
+    let detail: [f32; 6] = [
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+    ]
+    let out: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_rnm_blend_normals_batch(
+        base, detail, mut out, 2u32,
+    ) == 2i32
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let o = i * 3u64
+        assert rnm_t_approx(out[o], base[o])
+        assert rnm_t_approx(out[o + 1u64], base[o + 1u64])
+        assert rnm_t_approx(out[o + 2u64], base[o + 2u64])
+        i += 1u64
+    }
+}
+
+test "rt_rnm_triplanar RNM identity base preserves detail normals" {
+    let base: [f32; 6] = [
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+    ]
+    let detail: [f32; 6] = [
+        0.6f32, 0.0f32, 0.8f32,
+        0.36f32, 0.48f32, 0.8f32,
+    ]
+    let out: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_rnm_blend_normals_batch(
+        base, detail, mut out, 2u32,
+    ) == 2i32
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let o = i * 3u64
+        assert rnm_t_approx(out[o], detail[o])
+        assert rnm_t_approx(out[o + 1u64], detail[o + 1u64])
+        assert rnm_t_approx(out[o + 2u64], detail[o + 2u64])
+        i += 1u64
+    }
+}
+
+test "rt_rnm_triplanar RNM combined blend is unit length and sanitizes bad input" {
+    // Non-unit inputs are normalized before blending; result must be unit.
+    let base: [f32; 9] = [
+        2.0f32, 0.0f32, 0.0f32,
+        0.36f32, 0.48f32, 0.8f32,
+        0.0f32, 0.0f32, 0.0f32,
+    ]
+    let detail: [f32; 9] = [
+        0.0f32, 3.0f32, 0.0f32,
+        0.6f32, 0.0f32, 0.8f32,
+        0.0f32, 0.0f32, 0.0f32,
+    ]
+    let out: [f32; 9] = [-7.0f32; 9]
+    assert native_rsx_rnm_blend_normals_batch(
+        base, detail, mut out, 3u32,
+    ) == 3i32
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let o = i * 3u64
+        assert rnm_t_approx(
+            rnm_t_len3(out[o], out[o + 1u64], out[o + 2u64]), 1.0f32,
+        )
+        i += 1u64
+    }
+    // Degenerate base and detail both fall back to (0, 0, 1).
+    assert rnm_t_approx(out[6], 0.0f32)
+    assert rnm_t_approx(out[7], 0.0f32)
+    assert rnm_t_approx(out[8], 1.0f32)
+
+    // NaN base/detail lanes fall back to (0, 0, 1).
+    let nan_base: [f32; 3] = [std.f32.NAN, 0.0f32, 0.0f32]
+    let nan_detail: [f32; 3] = [0.0f32, std.f32.NAN, 1.0f32]
+    let nan_out: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_rnm_blend_normals_batch(
+        nan_base, nan_detail, mut nan_out, 1u32,
+    ) == 1i32
+    assert rnm_t_approx(nan_out[0], 0.0f32)
+    assert rnm_t_approx(nan_out[1], 0.0f32)
+    assert rnm_t_approx(nan_out[2], 1.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: Triplanar weights
+// ----------------------------------------------------------------------------
+
+test "rt_rnm_triplanar weights cardinal and diagonal normals" {
+    let norms: [f32; 15] = [
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        -2.0f32, 1.0f32, 0.5f32,
+    ]
+    let out: [f32; 15] = [-7.0f32; 15]
+    assert native_rsx_triplanar_weights_batch(
+        norms, 1.0f32, mut out, 5u32,
+    ) == 5i32
+
+    // Cardinal normals map to exact axis weights.
+    assert out[0] == 1.0f32 && out[1] == 0.0f32 && out[2] == 0.0f32
+    assert out[3] == 0.0f32 && out[4] == 1.0f32 && out[5] == 0.0f32
+    assert out[6] == 0.0f32 && out[7] == 0.0f32 && out[8] == 1.0f32
+
+    // Diagonal normal gives equal thirds.
+    let third = 1.0f32 / 3.0f32
+    assert rnm_t_approx(out[9], third)
+    assert rnm_t_approx(out[10], third)
+    assert rnm_t_approx(out[11], third)
+
+    // Every weight triple sums to 1.0.
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let o = i * 3u64
+        let sum = out[o] + out[o + 1u64] + out[o + 2u64]
+        assert rnm_t_approx(sum, 1.0f32)
+        i += 1u64
+    }
+}
+
+test "rt_rnm_triplanar weights sharpness, NaN lanes and zero fallback" {
+    let norms: [f32; 12] = [
+        1.0f32, 1.0f32, 1.0f32,
+        std.f32.NAN, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+        0.5f32, 0.5f32, 0.0f32,
+    ]
+    let out: [f32; 12] = [-7.0f32; 12]
+    assert native_rsx_triplanar_weights_batch(
+        norms, 4.0f32, mut out, 4u32,
+    ) == 4i32
+
+    // Equal components stay equal thirds for any sharpness.
+    let third = 1.0f32 / 3.0f32
+    assert rnm_t_approx(out[0], third)
+    assert rnm_t_approx(out[1], third)
+    assert rnm_t_approx(out[2], third)
+
+    // NaN x lane contributes 0, leaving [0, 1, 0].
+    assert out[3] == 0.0f32
+    assert out[4] == 1.0f32
+    assert out[5] == 0.0f32
+
+    // Zero vector falls back to [0, 1, 0].
+    assert out[6] == 0.0f32
+    assert out[7] == 1.0f32
+    assert out[8] == 0.0f32
+
+    // Symmetric xy pair splits 50/50 with zero z weight.
+    assert rnm_t_approx(out[9], 0.5f32)
+    assert rnm_t_approx(out[10], 0.5f32)
+    assert out[11] == 0.0f32
+
+    // Upper boundary sharpness = 32.0 is accepted.
+    let one: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let one_out: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_triplanar_weights_batch(
+        one, 32.0f32, mut one_out, 1u32,
+    ) == 1i32
+    assert one_out[1] == 1.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: World-position reconstruction
+// ----------------------------------------------------------------------------
+
+test "rt_rnm_triplanar reconstruct identity inverse view-projection" {
+    let inv_vp: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let uvz: [f32; 6] = [
+        0.5f32, 0.5f32, 0.5f32,
+        1.0f32, 0.0f32, 1.0f32,
+    ]
+    let out: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_reconstruct_world_pos_batch(
+        uvz, inv_vp, mut out, 2u32,
+    ) == 2i32
+    assert rnm_t_approx(out[0], 0.0f32)
+    assert rnm_t_approx(out[1], 0.0f32)
+    assert rnm_t_approx(out[2], 0.5f32)
+    assert rnm_t_approx(out[3], 1.0f32)
+    assert rnm_t_approx(out[4], 1.0f32)
+    assert rnm_t_approx(out[5], 1.0f32)
+}
+
+test "rt_rnm_triplanar reconstruct translation matrix shifts exactly" {
+    // Column-major identity linear part with translation (2, -3, 0.5).
+    let inv_vp: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        2.0f32, -3.0f32, 0.5f32, 1.0f32,
+    ]
+    let uvz: [f32; 6] = [
+        0.5f32, 0.5f32, 0.25f32,
+        1.0f32, 0.0f32, 1.0f32,
+    ]
+    let out: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_reconstruct_world_pos_batch(
+        uvz, inv_vp, mut out, 2u32,
+    ) == 2i32
+    assert out[0] == 2.0f32
+    assert out[1] == -3.0f32
+    assert out[2] == 0.75f32
+    assert out[3] == 3.0f32
+    assert out[4] == -2.0f32
+    assert out[5] == 1.5f32
+}
+
+test "rt_rnm_triplanar reconstruct sanitizes NaN uvz and zero-w" {
+    let inv_vp: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    // NaN lanes sanitize to 0 -> u=0,v=0 => ndc (-1, 1, 0).
+    let uvz: [f32; 3] = [std.f32.NAN, std.f32.NAN, std.f32.NAN]
+    let out: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_reconstruct_world_pos_batch(
+        uvz, inv_vp, mut out, 1u32,
+    ) == 1i32
+    assert rnm_t_approx(out[0], -1.0f32)
+    assert rnm_t_approx(out[1], 1.0f32)
+    assert rnm_t_approx(out[2], 0.0f32)
+
+    // Degenerate w column (w == 0) writes (0, 0, 0).
+    let zero_w: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    let zero_out: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_reconstruct_world_pos_batch(
+        uvz, zero_w, mut zero_out, 1u32,
+    ) == 1i32
+    assert zero_out[0] == 0.0f32
+    assert zero_out[1] == 0.0f32
+    assert zero_out[2] == 0.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Bounds and invalid-parameter rejection (outputs must remain untouched)
+// ----------------------------------------------------------------------------
+
+test "rt_rnm_triplanar RNM rejects OOB leaving outputs untouched" {
+    let base: [f32; 6] = [0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32]
+    let detail: [f32; 6] = [0.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32]
+    let out: [f32; 6] = [-7.0f32; 6]
+
+    // Short base slice (needs 6 floats for count 2, only 5 present).
+    let short_base: [f32; 5] = [0.0f32; 5]
+    assert native_rsx_rnm_blend_normals_batch(
+        short_base, detail, mut out, 2u32,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    assert out[5] == -7.0f32
+
+    // Short detail slice.
+    let short_detail: [f32; 5] = [0.0f32; 5]
+    assert native_rsx_rnm_blend_normals_batch(
+        base, short_detail, mut out, 2u32,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Short output slice.
+    let short_out: [f32; 5] = [-7.0f32; 5]
+    assert native_rsx_rnm_blend_normals_batch(
+        base, detail, mut short_out, 2u32,
+    ) == -1i32
+    assert short_out[0] == -7.0f32
+    assert short_out[4] == -7.0f32
+
+    // count beyond i32 return range.
+    assert native_rsx_rnm_blend_normals_batch(
+        base, detail, mut out, 0x80000000u32,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // count == 0 succeeds and writes nothing.
+    let zero_out: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_rnm_blend_normals_batch(
+        base, detail, mut zero_out, 0u32,
+    ) == 0i32
+    assert zero_out[0] == -7.0f32
+}
+
+test "rt_rnm_triplanar weights rejects bad sharpness and OOB" {
+    let norms: [f32; 6] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    let out: [f32; 6] = [-7.0f32; 6]
+
+    // Invalid sharpness values leave output untouched.
+    assert native_rsx_triplanar_weights_batch(
+        norms, 0.0f32, mut out, 2u32,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    assert native_rsx_triplanar_weights_batch(
+        norms, -1.0f32, mut out, 2u32,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    assert native_rsx_triplanar_weights_batch(
+        norms, 33.0f32, mut out, 2u32,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    assert native_rsx_triplanar_weights_batch(
+        norms, std.f32.NAN, mut out, 2u32,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    assert native_rsx_triplanar_weights_batch(
+        norms, std.f32.INFINITY, mut out, 2u32,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Short input slice.
+    let short_norms: [f32; 5] = [0.0f32; 5]
+    assert native_rsx_triplanar_weights_batch(
+        short_norms, 1.0f32, mut out, 2u32,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Short output slice.
+    let short_out: [f32; 5] = [-7.0f32; 5]
+    assert native_rsx_triplanar_weights_batch(
+        norms, 1.0f32, mut short_out, 2u32,
+    ) == -1i32
+    assert short_out[0] == -7.0f32
+    assert short_out[4] == -7.0f32
+
+    // count beyond i32 return range.
+    assert native_rsx_triplanar_weights_batch(
+        norms, 1.0f32, mut out, 0x80000000u32,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // count == 0 succeeds and writes nothing.
+    let zero_out: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_triplanar_weights_batch(
+        norms, 1.0f32, mut zero_out, 0u32,
+    ) == 0i32
+    assert zero_out[0] == -7.0f32
+}
+
+test "rt_rnm_triplanar reconstruct rejects bad matrix and OOB" {
+    let uvz: [f32; 6] = [0.5f32, 0.5f32, 0.5f32, 1.0f32, 0.0f32, 1.0f32]
+    let inv_vp: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let out: [f32; 6] = [-7.0f32; 6]
+
+    // Short matrix (needs 16 floats, only 15 present).
+    let short_vp: [f32; 15] = [0.0f32; 15]
+    assert native_rsx_reconstruct_world_pos_batch(
+        uvz, short_vp, mut out, 2u32,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    assert out[5] == -7.0f32
+
+    // Non-finite matrix entries are rejected up front.
+    let nan_vp: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, std.f32.NAN,
+    ]
+    assert native_rsx_reconstruct_world_pos_batch(
+        uvz, nan_vp, mut out, 2u32,
+    ) == -1i32
+    assert out[0] == -7.0f32
+    let inf_vp: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, std.f32.INFINITY,
+    ]
+    assert native_rsx_reconstruct_world_pos_batch(
+        uvz, inf_vp, mut out, 2u32,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Short uvz slice.
+    let short_uvz: [f32; 5] = [0.0f32; 5]
+    assert native_rsx_reconstruct_world_pos_batch(
+        short_uvz, inv_vp, mut out, 2u32,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // Short output slice.
+    let short_out: [f32; 5] = [-7.0f32; 5]
+    assert native_rsx_reconstruct_world_pos_batch(
+        uvz, inv_vp, mut short_out, 2u32,
+    ) == -1i32
+    assert short_out[0] == -7.0f32
+    assert short_out[4] == -7.0f32
+
+    // count beyond i32 return range.
+    assert native_rsx_reconstruct_world_pos_batch(
+        uvz, inv_vp, mut out, 0x80000000u32,
+    ) == -1i32
+    assert out[0] == -7.0f32
+
+    // count == 0 succeeds and writes nothing.
+    let zero_out: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_reconstruct_world_pos_batch(
+        uvz, inv_vp, mut zero_out, 0u32,
+    ) == 0i32
+    assert zero_out[0] == -7.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "rt_rnm_triplanar kernels run under @budget(max_heap_allocs: 0)" {
+    // RNM blend.
+    let base: [f32; 3] = [0.6f32, 0.0f32, 0.8f32]
+    let detail: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let rnm_out: [f32; 3] = [0.0f32; 3]
+    assert rnm_t_zero_alloc_rnm(
+        base, detail, mut rnm_out, 1u32,
+    ) == 1i32
+    assert rnm_t_approx(rnm_out[0], 0.6f32)
+    assert rnm_t_approx(rnm_out[1], 0.0f32)
+    assert rnm_t_approx(rnm_out[2], 0.8f32)
+
+    // Triplanar weights.
+    let norm: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let w_out: [f32; 3] = [0.0f32; 3]
+    assert rnm_t_zero_alloc_triplanar(
+        norm, 1.0f32, mut w_out, 1u32,
+    ) == 1i32
+    assert w_out[2] == 1.0f32
+
+    // World-position reconstruction.
+    let inv_vp: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let uvz: [f32; 3] = [0.5f32, 0.5f32, 0.5f32]
+    let pos_out: [f32; 3] = [0.0f32; 3]
+    assert rnm_t_zero_alloc_reconstruct(
+        uvz, inv_vp, mut pos_out, 1u32,
+    ) == 1i32
+    assert rnm_t_approx(pos_out[0], 0.0f32)
+    assert rnm_t_approx(pos_out[1], 0.0f32)
+    assert rnm_t_approx(pos_out[2], 0.5f32)
+}

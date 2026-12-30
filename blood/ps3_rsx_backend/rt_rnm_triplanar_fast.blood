@@ -1,0 +1,274 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX reoriented normal mapping, triplanar weights & world-pos
+// reconstruction
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.f32` and `std.u32` operations. No architecture- or vendor-specific
+// intrinsics are used, and every public kernel is annotated with
+// `@overflow(wrap)` and `@budget(max_heap_allocs: 0)`.
+//
+//   1. Reoriented Normal Mapping (RNM, Barre-Brisebois & Hill) batch blend:
+//      base and detail normals are normalized (fallback (0, 0, 1) when
+//      degenerate or non-finite), then
+//        t = (bx, by, bz + 1), u = (-dx, -dy, dz)
+//        r = t * (dot(t, u) / max(t.z, 1e-6)) - u
+//      and r is normalized with the same (0, 0, 1) fallback.
+//   2. Triplanar blend weights: raises |nx|, |ny|, |nz| to `sharpness`
+//      (NaN lanes -> 0), normalizes by their sum, and falls back to
+//      (0, 1, 0) when the sum is <= 1e-12.
+//   3. World-position reconstruction: maps uvz (u, v in [0, 1]) to
+//      ndc = (u * 2 - 1, 1 - v * 2, z) (NaN lanes -> 0), multiplies the
+//      column-major inverse view-projection matrix by [ndc, 1], and divides
+//      by w (writing (0, 0, 0) when |w| < 1e-6).
+//
+// All slice bounds and numeric parameters are validated before any output is
+// written. Kernels return -1 on invalid arguments / OOB and leave caller
+// buffers untouched on error.
+// ============================================================================
+
+priv const rnm_k_EPSILON: f32 = 1e-12f32
+priv const rnm_k_TZ_MIN: f32 = 1e-6f32
+priv const rnm_k_W_MIN: f32 = 1e-6f32
+priv const rnm_k_SUM_MIN: f32 = 1e-12f32
+priv const rnm_k_SHARPNESS_MAX: f32 = 32.0f32
+
+// ----------------------------------------------------------------------------
+// Map NaN to 0 and pass every other value through unchanged.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn rnm_k_sanitize_nan(v: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        0.0f32
+    } else {
+        v
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Normalize a 3-vector, falling back to (0, 0, 1) when degenerate or
+// non-finite.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn rnm_k_normalize3(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    let len = std.f32.sqrt(x * x + y * y + z * z)
+    if std.f32.is_finite(len) && len >= rnm_k_EPSILON {
+        (x / len, y / len, z / len)
+    } else {
+        (0.0f32, 0.0f32, 1.0f32)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: Reoriented Normal Mapping (RNM) batch blend.
+//
+// `base_xyz` and `detail_xyz` are tightly packed xyz triples (`count * 3`
+// floats). For each triple:
+//   - normalize base -> (bx, by, bz), fallback (0, 0, 1)
+//   - normalize detail -> (dx, dy, dz), fallback (0, 0, 1)
+//   - t = (bx, by, bz + 1), u = (-dx, -dy, dz)
+//   - tz = max(t.z, 1e-6)
+//   - r = t * (dot(t, u) / tz) - u
+//   - normalize r (fallback (0, 0, 1)) and store in `out_xyz`.
+//
+// Returns `count as i32` on success, or -1 when `count` exceeds the i32
+// range or any slice is shorter than `count * 3` (outputs untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_rnm_blend_normals_batch(
+    base_xyz: [f32],
+    detail_xyz: [f32],
+    mut out_xyz: [f32],
+    count: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let need = n * 3u64
+    if base_xyz.len() < need || detail_xyz.len() < need || out_xyz.len() < need {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let off = i * 3u64
+        let (bx, by, bz) = rnm_k_normalize3(
+            base_xyz[off], base_xyz[off + 1u64], base_xyz[off + 2u64],
+        )
+        let (dx, dy, dz) = rnm_k_normalize3(
+            detail_xyz[off], detail_xyz[off + 1u64], detail_xyz[off + 2u64],
+        )
+
+        let tx = bx
+        let ty = by
+        let tz_raw = bz + 1.0f32
+        let tz = if tz_raw > rnm_k_TZ_MIN { tz_raw } else { rnm_k_TZ_MIN }
+        let ux = -dx
+        let uy = -dy
+        let uz = dz
+
+        let dot_tu = tx * ux + ty * uy + tz_raw * uz
+        let scale = dot_tu / tz
+        let rx = tx * scale - ux
+        let ry = ty * scale - uy
+        let rz = tz_raw * scale - uz
+
+        let (ox, oy, oz) = rnm_k_normalize3(rx, ry, rz)
+        out_xyz[off] = ox
+        out_xyz[off + 1u64] = oy
+        out_xyz[off + 2u64] = oz
+        i += 1u64
+    }
+
+    n.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: Triplanar blend weights.
+//
+// `norm_xyz` is tightly packed xyz (`count * 3` floats) and `out_w3` receives
+// tightly packed blend weights (x-axis, y-axis, z-axis). For each normal:
+//   ax = pow(|nx|, sharpness), ay = pow(|ny|, sharpness),
+//   az = pow(|nz|, sharpness), with NaN lanes mapped to 0.
+//   sum = ax + ay + az
+//   if sum <= 1e-12: write [0, 1, 0]
+//   else: write [ax / sum, ay / sum, az / sum]
+//
+// Returns `count as i32` on success, or -1 when `sharpness` is non-finite or
+// outside (0, 32], `count` exceeds the i32 range, or either slice is shorter
+// than `count * 3` (outputs untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_triplanar_weights_batch(
+    norm_xyz: [f32],
+    sharpness: f32,
+    mut out_w3: [f32],
+    count: u32,
+) -> i32 {
+    if !std.f32.is_finite(sharpness) || !(sharpness > 0.0f32) ||
+        sharpness > rnm_k_SHARPNESS_MAX {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let need = n * 3u64
+    if norm_xyz.len() < need || out_w3.len() < need {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let off = i * 3u64
+        let nx = rnm_k_sanitize_nan(norm_xyz[off])
+        let ny = rnm_k_sanitize_nan(norm_xyz[off + 1u64])
+        let nz = rnm_k_sanitize_nan(norm_xyz[off + 2u64])
+        let ax_raw = std.f32.pow(std.f32.abs(nx), sharpness)
+        let ay_raw = std.f32.pow(std.f32.abs(ny), sharpness)
+        let az_raw = std.f32.pow(std.f32.abs(nz), sharpness)
+        let ax = rnm_k_sanitize_nan(ax_raw)
+        let ay = rnm_k_sanitize_nan(ay_raw)
+        let az = rnm_k_sanitize_nan(az_raw)
+        let sum = ax + ay + az
+        if sum <= rnm_k_SUM_MIN {
+            out_w3[off] = 0.0f32
+            out_w3[off + 1u64] = 1.0f32
+            out_w3[off + 2u64] = 0.0f32
+        } else {
+            out_w3[off] = ax / sum
+            out_w3[off + 1u64] = ay / sum
+            out_w3[off + 2u64] = az / sum
+        }
+        i += 1u64
+    }
+
+    n.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: Reconstruct world positions from uvz + inverse view-projection.
+//
+// `inv_vp16` is a column-major 4x4 matrix (element (row r, col c) at index
+// c * 4 + r) and must contain 16 finite floats. `uvz3` is tightly packed
+// (u, v, z) triples (`count * 3` floats). For each triple (NaN lanes -> 0):
+//   ndc_x = u * 2 - 1, ndc_y = 1 - v * 2, ndc_z = z
+//   clip = inv_vp16 * [ndc_x, ndc_y, ndc_z, 1]
+//   if |clip.w| < 1e-6: write [0, 0, 0]
+//   else: write clip.xyz / clip.w
+//
+// Returns `count as i32` on success, or -1 when `count` exceeds the i32
+// range, `inv_vp16.len() < 16`, any matrix entry is non-finite, or either
+// other slice is shorter than `count * 3` (outputs untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_reconstruct_world_pos_batch(
+    uvz3: [f32],
+    inv_vp16: [f32],
+    mut out_xyz: [f32],
+    count: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let need = n * 3u64
+    if inv_vp16.len() < 16u64 || uvz3.len() < need || out_xyz.len() < need {
+        return -1i32
+    }
+    let k: u64 = 0u64
+    while k < 16u64 {
+        if !std.f32.is_finite(inv_vp16[k]) {
+            return -1i32
+        }
+        k += 1u64
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let off = i * 3u64
+        let u = rnm_k_sanitize_nan(uvz3[off])
+        let v = rnm_k_sanitize_nan(uvz3[off + 1u64])
+        let z = rnm_k_sanitize_nan(uvz3[off + 2u64])
+
+        let ndc_x = u * 2.0f32 - 1.0f32
+        let ndc_y = 1.0f32 - v * 2.0f32
+        let ndc_z = z
+
+        let clip_x =
+            ((inv_vp16[0] * ndc_x + inv_vp16[4] * ndc_y) +
+                inv_vp16[8] * ndc_z) + inv_vp16[12]
+        let clip_y =
+            ((inv_vp16[1] * ndc_x + inv_vp16[5] * ndc_y) +
+                inv_vp16[9] * ndc_z) + inv_vp16[13]
+        let clip_z =
+            ((inv_vp16[2] * ndc_x + inv_vp16[6] * ndc_y) +
+                inv_vp16[10] * ndc_z) + inv_vp16[14]
+        let clip_w =
+            ((inv_vp16[3] * ndc_x + inv_vp16[7] * ndc_y) +
+                inv_vp16[11] * ndc_z) + inv_vp16[15]
+
+        if !(std.f32.abs(clip_w) >= rnm_k_W_MIN) {
+            out_xyz[off] = 0.0f32
+            out_xyz[off + 1u64] = 0.0f32
+            out_xyz[off + 2u64] = 0.0f32
+        } else {
+            out_xyz[off] = clip_x / clip_w
+            out_xyz[off + 1u64] = clip_y / clip_w
+            out_xyz[off + 2u64] = clip_z / clip_w
+        }
+        i += 1u64
+    }
+
+    n.to_i32()
+}

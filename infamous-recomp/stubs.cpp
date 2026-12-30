@@ -12,6 +12,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <atomic>
 #include <chrono>
 #include <thread>
 #include <cstdlib>
@@ -388,9 +389,36 @@ static void pm_start()
     std::thread(pm_thread).detach();
 }
 
+extern "C" int (*volatile g_pad_intro_skip_fn)(void);
+static std::atomic<uint32_t> g_movie_player_ea{0};
+
+/* Cleanly skip startup intro FMVs (splash_*.bik / infamous_logo*.bik) on Enter/Start.
+ * Writes -132 to movie_req+0x54 (the exact explicit-stop code used by func_001879E8),
+ * so func_001857B4 exits, func_00184D90 closes Bink, func_00186220 releases the
+ * fullscreen texture pool, and the boot loop advances immediately. */
+static int infamous_intro_fmv_skip(void)
+{
+    if (!vm_base) return 0;
+    const uint32_t player = g_movie_player_ea.load(std::memory_order_acquire);
+    if (player < 0x10000u || player >= 0xC0000000u) return 0;
+    const uint32_t req = vm_read32(player + 0x50u);
+    if (req < 0x10000u || req >= 0xC0000000u) return 0;
+    const int32_t mtype    = (int32_t)vm_read32(req + 0x28u);
+    const int32_t state    = (int32_t)vm_read32(req + 0x1Cu);
+    const int32_t stop_err = (int32_t)vm_read32(req + 0x54u);
+    if (mtype == 2 && (state == 1 || state == 2) && stop_err == 0) {
+        vm_write32(req + 0x54u, (uint32_t)(int32_t)-132);
+        std::fprintf(stderr, "[movie] Skipping intro FMV (player=0x%08X req=0x%08X state=%d)\n",
+                     player, req, state);
+        return 1;
+    }
+    return 0;
+}
+
 extern "C" void ps3_load_prx_modules(void)
 {
     g_uiov_paused_fn = infamous_paused_probe;
+    g_pad_intro_skip_fn = infamous_intro_fmv_skip;
     infamous_clock_probe::init();
     ps3_sampler_start();
     infamous_hangdump_start();
@@ -477,6 +505,8 @@ extern "C" void ps3_load_prx_modules(void)
  * -----------------------------------------------------------------------*/
 uint32_t infamous_movie_pool(uint32_t player)
 {
+    if (player >= 0x10000u && player < 0xC0000000u)
+        g_movie_player_ea.store(player, std::memory_order_release);
     uint32_t pool = vm_read32(player + 0x4C);
     static int n = 0;
     if (n++ < 8)
@@ -499,6 +529,8 @@ uint32_t infamous_movie_pool(uint32_t player)
  * which never use the shared pool). */
 void infamous_movie_pool_wait(uint32_t player)
 {
+    if (player >= 0x10000u && player < 0xC0000000u)
+        g_movie_player_ea.store(player, std::memory_order_release);
     static int limit_ms = -1;
     if (limit_ms < 0) {
         const char* e = std::getenv("INFAMOUS_MOVIE_POOL_WAIT_MS");

@@ -304,7 +304,9 @@ static uint8_t g_fd_rdonly[FS_MAX];
  * videos). The file stays open for exactly as long as the movie plays; rsx_ui_overlay.c hides the pause
  * watermark while this is non-zero, so it shows in menus and startup videos but not in cutscenes. */
 extern "C" volatile int g_fs_cutscene_open = 0;
+extern "C" volatile int g_fs_intro_fmv_open = 0;
 static uint8_t g_fd_cut[FS_MAX];
+static uint8_t g_fd_intro_fmv[FS_MAX];
 static int fs_is_story_cutscene(const char* gpath)
 {
     const char* d = strstr(gpath, "/movies/cutscene/");
@@ -312,6 +314,14 @@ static int fs_is_story_cutscene(const char* gpath)
     const char* name = d + 17;
     if (!strstr(name, ".bik")) return 0;
     return strncmp(name, "splash_", 7) != 0 && strncmp(name, "infamous_logo", 13) != 0;
+}
+static int fs_is_intro_fmv(const char* gpath)
+{
+    const char* d = strstr(gpath, "/movies/cutscene/");
+    if (!d) return 0;
+    const char* name = d + 17;
+    if (!strstr(name, ".bik")) return 0;
+    return strncmp(name, "splash_", 7) == 0 || strncmp(name, "infamous_logo", 13) == 0;
 }
 static char    g_fd_path[FS_MAX][192];   /* guest path per fd (diagnostics) */
 static DIR*    g_dirs[FS_MAX];
@@ -418,6 +428,8 @@ static void cellFsOpen(ppu_context* ctx)
     g_fd_usm[fd] = (strstr(gpath, ".usm") != nullptr) ? 1 : 0;
     g_fd_cut[fd] = (uint8_t)fs_is_story_cutscene(gpath);
     if (g_fd_cut[fd]) g_fs_cutscene_open++;
+    g_fd_intro_fmv[fd] = (uint8_t)fs_is_intro_fmv(gpath);
+    if (g_fd_intro_fmv[fd]) g_fs_intro_fmv_open++;
     /* FS_CALLER=1: name the guest function that opened each file. A title whose
      * streaming layer opens a file and never reads it (You Don't Know Jack's
      * movies) is diagnosed from the opener: its sibling read path is the one
@@ -542,6 +554,7 @@ static void cellFsClose(ppu_context* ctx)
         if (g_fd_usm[fd] && env->log_reads_any) fprintf(stderr, "[USMRD] CLOSE usm fd=%d\n", fd);
         fclose(g_files[fd]); g_files[fd] = nullptr; g_fd_usm[fd] = 0; g_fd_rdonly[fd] = 0;
         if (g_fd_cut[fd]) { g_fd_cut[fd] = 0; if (g_fs_cutscene_open > 0) g_fs_cutscene_open--; }
+        if (g_fd_intro_fmv[fd]) { g_fd_intro_fmv[fd] = 0; if (g_fs_intro_fmv_open > 0) g_fs_intro_fmv_open--; }
         if (fd < g_fd_hint) g_fd_hint = fd;
     }
     ctx->gpr[3] = CELL_OK;

@@ -13820,9 +13820,9 @@ static void render_frame_exec(void)
     /* Wave 32: 1-entry tex_gen O(1) fast-alias (skips hash + memcmp on consecutive same-material draws) */
     const D3D12DrawRecord* _prev_srv_dr = NULL;
     u32 _prev_srv_gen = 0;
-    /* Wave 32 + Wave 38E: 256-entry 64B-aligned L1 direct-mapped PSO cache in prepass (16 KiB,
-     * half of Zen 2 32 KiB L1d). 48 B packed PsoL1Key enables SIMD equality compare instead of
-     * 13 separate scalar branches. */
+    /* 256 sets x 2-way associative 64B-aligned L1 PSO cache in prepass (32 KiB total).
+     * Eliminates direct-mapped conflict thrashing on alternating shader pairs while keeping
+     * 48 B packed PsoL1Key SIMD equality checks intact across all CPU architectures. */
     typedef struct {
         u32 kaddr, uhash, blend, cmask;
         u32 cull, cube, vs_hash, vp_gen;
@@ -13837,7 +13837,7 @@ static void render_frame_exec(void)
         u64 pad;
     } PsoL1Ent;
     _Static_assert(sizeof(PsoL1Ent) == 64, "PsoL1Ent must be one 64B cache line");
-    static D3D12_ALIGN64 PsoL1Ent s_pso_l1[256];
+    static D3D12_ALIGN64 PsoL1Ent s_pso_l1[256][2];
     const u32 _cur_vp_gen = s_d3d.vp_gen;
     /* 1-entry previous-draw PSO fast memo: skips vp_get_fp_pso/L1 lookups across consecutive similar draws */
     int _p_valid = 0;
@@ -13868,6 +13868,11 @@ static void render_frame_exec(void)
     const int _pre_subvp_n = s_subvp_n;
     const u32 _pre_rf_fno = s_rf_frame_no;
     const u32 _pre_frame_no = s_frame_no;
+    u32 _pre_last_rt0_off = 0u;
+    int _pre_last_rt0_slot = -2;
+    int _pre_last_cw_slot = -2;
+    static int _pre_cube_cfg = -1;
+    if (__builtin_expect(_pre_cube_cfg < 0, 0)) { const char* e = getenv("RSX_CUBE_TEX"); _pre_cube_cfg = e ? atoi(e) : 1; }
     u32* const _pre_bt_meta = (s_bt_on && s_bt_meta_map[fi]) ? s_bt_meta_map[fi] : NULL;
     static int _pre_ed = -1, _pre_sd = -1, _pre_cw = -1, _pre_en = -1, _pre_subvp_dbg = -1, _pre_tex_binddbg = -1;
     if (__builtin_expect(_pre_ed < 0, 0)) { const char* e = getenv("EMPTYTEX"); _pre_ed = e ? atoi(e) : 0; }
@@ -13906,9 +13911,16 @@ static void render_frame_exec(void)
         if (!dr->is_vp || dr->is_clear) {
             /* A clear of an alias also makes it the offset's current surface. */
             if (dr->is_vp) {
-                if (rt_latest_set(dr->rt_off ? dr->rt_off : dr->disp_off, dr->rt_slot)) srv_alias_barrier();
-                for (int _m = 0; _m < 3; _m++)
-                    if (rt_latest_set(dr->rt_mrt[_m], dr->mrt_slot[_m])) srv_alias_barrier();
+                const u32 _clr_off = dr->rt_off ? dr->rt_off : dr->disp_off;
+                if (_clr_off != _pre_last_rt0_off || dr->rt_slot != _pre_last_rt0_slot) {
+                    if (rt_latest_set(_clr_off, dr->rt_slot)) srv_alias_barrier();
+                    _pre_last_rt0_off = _clr_off; _pre_last_rt0_slot = dr->rt_slot;
+                }
+                if (__builtin_expect((dr->rt_mrt[0] | dr->rt_mrt[1] | dr->rt_mrt[2]) != 0u, 0)) {
+                    for (int _m = 0; _m < 3; _m++)
+                        if (rt_latest_set(dr->rt_mrt[_m], dr->mrt_slot[_m])) srv_alias_barrier();
+                    _pre_last_rt0_slot = -2;
+                }
             }
             if (__builtin_expect(_pre_pack, 1)) {
                 RmtRec* r = &s_rmt_recs[_d];
@@ -14022,7 +14034,7 @@ static void render_frame_exec(void)
         static u64 _bt_st_ok = 0, _bt_st_bad = 0, _bt_st_meta = 0, _bt_st_cube = 0, _bt_st_fmt = 0;
         static u64 _bt_st_sh = 0, _bt_st_rt = 0, _bt_st_zs = 0, _bt_st_scr = 0, _bt_st_sub = 0;
         static u64 _bt_st_rem = 0, _bt_st_up = 0, _bt_st_pso = 0, _bt_st_rep = 0;
-        const u32 _cube_mask = dr_cube_mask(dr);
+        const u32 _cube_mask = _pre_cube_cfg ? (u32)dr->tex_cube_mask : 0u;
         const u32 _cube_eff_lo = _cube_mask & (dr->fp_meta_valid ? (dr->fp_tex_mask & 0xFFFFu) : 0xFFFFu);
         const u32 _cube_active = _cube_eff_lo;
         int _bt_ok = 0;
@@ -14103,7 +14115,7 @@ bt_legacy_fallback:
          * ~16 ms/frame (PERF srv). A draw whose 16 texture units are identical to the previous
          * plain draw's (no render-target / depth / shadow sources: those carry per-draw replay
          * work) binds that draw's window instead. Shadow-caster runs share one texture set. */
-        int _aliased = 0, _aliased_subset = 0;
+        int _aliased = 0, _aliased_subset = 0, _tgen_fast_hit = 0;
         u64 _srv_hash = 0;
         int _srv_assoc = 0;
         /* Wave 32: O(1) fast-alias when tex_gen & pass targets match (zero hash, zero memcmp!).
@@ -14112,7 +14124,7 @@ bt_legacy_fallback:
             if (_prev_srv_dr && _prev_srv_gen == s_srv_alias_generation &&
                 srv_alias_tgen_ok(_prev_srv_dr, dr, &_aliased_subset)) {
                 srv_alias_copy(dr, _prev_srv_dr);
-                _aliased = 1; _srv_aliased++;
+                _aliased = 1; _tgen_fast_hit = 1; _srv_aliased++;
                 if (_sf_telem) s_srv_assoc_way0++;
             } else {
                 /* Wave 39E: 4-way LRU L1 tex_gen lookup (single 64 B cache line). */
@@ -14123,7 +14135,7 @@ bt_legacy_fallback:
                         const D3D12DrawRecord* sp = &s_rf_draws[te->draw];
                         if (srv_alias_tgen_ok(sp, dr, &_aliased_subset)) {
                             srv_alias_copy(dr, sp);
-                            _aliased = 1; _srv_aliased++;
+                            _aliased = 1; _tgen_fast_hit = 1; _srv_aliased++;
                             if (!_aliased_subset) { _prev_srv_dr = sp; _prev_srv_gen = s_srv_alias_generation; }
                             if (_tk > 0) {
                                 const TexGenAliasEntry hit = *te;
@@ -14363,7 +14375,7 @@ bt_legacy_fallback:
             ent.hash = _srv_hash; ent.draw = _d; ent.generation = s_srv_alias_generation;
             srv_alias_note((u32)_srv_hash & (SRV_ALIAS_CACHE - 1u), ent, _srv_assoc);
         }
-        if (_srv_alias && !_rtt_viewrt && !_aliased_subset && dr->tex_gen) {
+        if (_srv_alias && !_tgen_fast_hit && !_rtt_viewrt && !_aliased_subset && dr->tex_gen) {
             _prev_srv_dr = dr; _prev_srv_gen = s_srv_alias_generation;
             tgen_alias_note(dr->tex_gen, _d, s_srv_alias_generation);
         }
@@ -14426,9 +14438,13 @@ bt_skip_srv:
                                ((u32)_rtfmt * 2246822507u) ^ ((u32)_nrts * 3266489909u) ^ (u32)_expt);
                     _ph = (_ph ^ (_ph >> 16)) * 0x45D9F3Bu;
                     _ph ^= _ph >> 16;
-                    PsoL1Ent* _l1 = &s_pso_l1[_ph & 255u];
-                    int _l1match = 0;
-                    if (_l1->pso) {
+                    PsoL1Ent* const _l1s = s_pso_l1[_ph & 255u];
+                    ID3D12PipelineState* _res = NULL;
+                    int _l1hit_way = -1;
+                    for (int _pw = 0; _pw < 2; _pw++) {
+                        PsoL1Ent* const _l1 = &_l1s[_pw];
+                        if (!_l1->pso) continue;
+                        int _l1match;
 #if defined(__AVX2__)
                         __m256i _d0 = _mm256_xor_si256(_mm256_load_si256((const __m256i*)&_l1->key),
                                                        _mm256_loadu_si256((const __m256i*)&_ck));
@@ -14447,10 +14463,12 @@ bt_skip_srv:
 #else
                         _l1match = (memcmp(&_l1->key, &_ck, sizeof(_ck)) == 0);
 #endif
+                        if (_l1match) { _res = _l1->pso; _l1hit_way = _pw; break; }
                     }
-                    ID3D12PipelineState* _res;
-                    if (__builtin_expect(_l1match, 1)) {
-                        _res = _l1->pso;
+                    if (__builtin_expect(_l1hit_way >= 0, 1)) {
+                        if (_l1hit_way == 1) {
+                            PsoL1Ent _tmp = _l1s[1]; _l1s[1] = _l1s[0]; _l1s[0] = _tmp;
+                        }
                     } else {
                         s_fp_meta_override = dr;
                         s_fp_uc_override = dr->fp_uc;
@@ -14459,8 +14477,9 @@ bt_skip_srv:
                         s_fp_uc_override = NULL;
                         s_fp_meta_override = NULL;
                         if (_res) {
-                            _l1->key = _ck;
-                            _l1->pso = _res;
+                            _l1s[1] = _l1s[0];
+                            _l1s[0].key = _ck;
+                            _l1s[0].pso = _res;
                         }
                     }
                     dr->pso_memo = _res;
@@ -14490,20 +14509,36 @@ bt_skip_srv:
         if (_pre_perf) s_perf_pso += perf_now() - _ps0;
         /* This draw's targets are now the newest surface at their offsets:
          * later draws sampling those offsets read THIS alias. */
-        if (rt_latest_set(dr->rt_off ? dr->rt_off : dr->disp_off, dr->rt_slot)) srv_alias_barrier();
-        for (int _m = 0; _m < 3; _m++)
-            if (rt_latest_set(dr->rt_mrt[_m], dr->mrt_slot[_m])) srv_alias_barrier();
-        if (dr->cmask & 0xFu) {   /* v73c */
-            if (dr->rt_slot >= 0 && dr->rt_slot < MAX_OFF_RTS && !_pre_off_rt[dr->rt_slot].cwritten) {
-                _pre_off_rt[dr->rt_slot].cwritten = 1;
-                srv_alias_barrier();
+        {
+            const u32 _rt0_off = dr->rt_off ? dr->rt_off : dr->disp_off;
+            const int _rt0_slot = dr->rt_slot;
+            const u32 _mrt_any = dr->rt_mrt[0] | dr->rt_mrt[1] | dr->rt_mrt[2];
+            if (__builtin_expect(_rt0_off != _pre_last_rt0_off || _rt0_slot != _pre_last_rt0_slot, 0)) {
+                if (rt_latest_set(_rt0_off, _rt0_slot)) srv_alias_barrier();
+                _pre_last_rt0_off = _rt0_off; _pre_last_rt0_slot = _rt0_slot;
             }
-            for (int _m = 0; _m < 3; _m++)
-                if (dr->rt_mrt[_m] && dr->mrt_slot[_m] >= 0 && dr->mrt_slot[_m] < MAX_OFF_RTS &&
-                    !_pre_off_rt[dr->mrt_slot[_m]].cwritten) {
-                    _pre_off_rt[dr->mrt_slot[_m]].cwritten = 1;
-                    srv_alias_barrier();
+            if (__builtin_expect(_mrt_any != 0u, 0)) {
+                for (int _m = 0; _m < 3; _m++)
+                    if (rt_latest_set(dr->rt_mrt[_m], dr->mrt_slot[_m])) srv_alias_barrier();
+                _pre_last_rt0_slot = -2;
+            }
+            if (dr->cmask & 0xFu) {   /* v73c */
+                if (__builtin_expect(_rt0_slot != _pre_last_cw_slot, 0)) {
+                    if (_rt0_slot >= 0 && _rt0_slot < MAX_OFF_RTS && !_pre_off_rt[_rt0_slot].cwritten) {
+                        _pre_off_rt[_rt0_slot].cwritten = 1;
+                        srv_alias_barrier();
+                    }
+                    _pre_last_cw_slot = _rt0_slot;
                 }
+                if (__builtin_expect(_mrt_any != 0u, 0)) {
+                    for (int _m = 0; _m < 3; _m++)
+                        if (dr->rt_mrt[_m] && dr->mrt_slot[_m] >= 0 && dr->mrt_slot[_m] < MAX_OFF_RTS &&
+                            !_pre_off_rt[dr->mrt_slot[_m]].cwritten) {
+                            _pre_off_rt[dr->mrt_slot[_m]].cwritten = 1;
+                            srv_alias_barrier();
+                        }
+                }
+            }
         }
         if (__builtin_expect(_pre_pack, 1)) {
             int wz = -1;

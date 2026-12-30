@@ -22,6 +22,7 @@
 #ifdef PS3RECOMP_SDL3
 #include "pad_sdl3.h"           /* PlayStation / Steam controllers through SDL3 (pad_sdl3.c) */
 #endif
+static volatile int s_kbm_enter_down = 0;       /* VK_RETURN currently held in focused window */
 
 /* ---------------------------------------------------------------------------
  * Backend selection
@@ -537,6 +538,7 @@ static void pad_poll_kbm(int merge)
     const long raw_wheel = InterlockedExchange(&g_pad_raw_wheel, 0);
     if (!fg) {
         s_pad_kbm_map_active = 0;
+        s_kbm_enter_down = 0;
         g_pad_mouse_captured = 0;
         s_mx = s_my = 0.0f;
         if (!merge) {
@@ -607,6 +609,7 @@ static void pad_poll_kbm(int merge)
         if (!KD(mk_vk[i])) s_mk_mode[i] = 0;
         else if (!s_mk_mode[i]) s_mk_mode[i] = (paused_now && !map_now) ? 2 : 1;
     }
+    s_kbm_enter_down = (s_mk_mode[4] != 0);
 #define MK_GAME(i) (s_mk_mode[i] == 1)
 #define MK_MENU(i) (s_mk_mode[i] == 2)
     u16 btns = 0;
@@ -1608,6 +1611,9 @@ static unsigned s_mc_btn = 0;
 
 /* rsx_ui_trainer.h: set by the title (e.g. the inFamous trainer), NULL = nothing. */
 void (*volatile g_pad_title_tick_fn)(void) = 0;
+/* Intro FMV skip hook: set by the title (stubs.cpp); called on Enter/Start while an intro FMV is open. */
+int (*volatile g_pad_intro_skip_fn)(void) = 0;
+extern volatile int g_fs_intro_fmv_open;
 /* rsx_ui_trainer.h: port 0 as the game last received it (left stick x,y 0..255; digital DIGITAL2<<8 | DIGITAL1). */
 volatile unsigned char g_pad_title_lstick[2] = {128, 128};
 volatile unsigned g_pad_title_digital = 0;
@@ -1996,6 +2002,47 @@ skip_inject: ;
 
     if (PAD_UNLIKELY(g_pad_filter))
         g_pad_filter(port_no, data->button, data->len);
+    /* Intro FMV skip (splash_*.bik / infamous_logo*.bik): pressing Enter (or Start)
+     * invokes the title's clean movie-stop hook and suppresses leaking the keypress
+     * into the immediately following autosave dialog or title screen. */
+    if (port_no == 0) {
+        static int s_intro_prev = 0;
+        static int s_intro_req = 0;
+        static int s_intro_was_open = 0;
+        static unsigned long long s_intro_suppress_until = 0;
+        const int intro_open = (g_fs_intro_fmv_open > 0);
+        const u16 dig = (u16)(((data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFFu) << 8) |
+                              (data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFFu));
+        const int want_skip = (s_kbm_enter_down != 0) || ((dig & CELL_PAD_CTRL_START) != 0);
+        if (PAD_UNLIKELY(intro_open)) {
+            if (want_skip && !s_intro_prev)
+                s_intro_req = 1;
+            if (s_intro_req && g_pad_intro_skip_fn) {
+                if (g_pad_intro_skip_fn()) {
+                    s_intro_req = 0;
+                    s_intro_suppress_until = pad_now_ms() + 300ULL;
+                }
+            }
+            if (want_skip || s_intro_req) {
+                data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= (u16)~(CELL_PAD_CTRL_START & 0xFFu);
+                data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= (u16)~((CELL_PAD_CTRL_CROSS >> 8) & 0xFFu);
+            }
+        } else {
+            if (PAD_UNLIKELY(s_intro_was_open && s_intro_req))
+                s_intro_suppress_until = pad_now_ms() + 300ULL;
+            s_intro_req = 0;
+            if (PAD_UNLIKELY(s_intro_suppress_until != 0ULL)) {
+                if (pad_now_ms() < s_intro_suppress_until) {
+                    data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= (u16)~(CELL_PAD_CTRL_START & 0xFFu);
+                    data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= (u16)~((CELL_PAD_CTRL_CROSS >> 8) & 0xFFu);
+                } else {
+                    s_intro_suppress_until = 0ULL;
+                }
+            }
+        }
+        s_intro_was_open = intro_open;
+        s_intro_prev = want_skip;
+    }
     if (port_no == 0) {
         g_pad_title_lstick[0] = (unsigned char)data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X];
         g_pad_title_lstick[1] = (unsigned char)data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y];

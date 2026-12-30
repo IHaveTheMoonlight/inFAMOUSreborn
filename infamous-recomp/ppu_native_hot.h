@@ -7609,6 +7609,8 @@ loc_00115000:
     ctx->lr = 0x00115020u;
     ctx->cr = cr;
     func_00355188(ctx);
+    DRAIN_TRAMPOLINE(ctx);
+    v2 = _mm_load_si128((const __m128i*)&ctx->vr[2]);
     ctx->gpr[9] = pnh_ld32(vmb, (uint32_t)(ctx->gpr[30] - 0x7FA0u));
     v13 = _mm_alignr_epi8(v30, v29, 12);
     v2 = v241_i(_mm_sub_ps(v241_f(v2), v241_f(v31)));
@@ -7811,6 +7813,7 @@ loc_00115250:
     ctx->lr = 0x00115264u;
     ctx->cr = cr;
     func_0014C340(ctx);
+    DRAIN_TRAMPOLINE(ctx);
     goto loc_00115140;
 
 loc_0011526C:
@@ -7822,6 +7825,7 @@ loc_00115274:
     ctx->lr = 0x0011527Cu;
     ctx->cr = cr;
     func_00114BC0(ctx);
+    DRAIN_TRAMPOLINE(ctx);
     cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)ctx->gpr[22], 0);
     if ((cr & 2u) == 0u) goto loc_0011509C;
     goto loc_00115154;
@@ -7838,6 +7842,7 @@ loc_00115290:
     ctx->lr = 0x001152A4u;
     ctx->cr = cr;
     func_0014C6F0(ctx);
+    DRAIN_TRAMPOLINE(ctx);
     goto loc_00115140;
 
 loc_001152AC:
@@ -7857,6 +7862,8 @@ loc_001152AC:
     ctx->lr = 0x001152D4u;
     ctx->cr = cr;
     func_0038A058(ctx);
+    DRAIN_TRAMPOLINE(ctx);
+    v2 = _mm_load_si128((const __m128i*)&ctx->vr[2]);
     ctx->gpr[9] = pnh_ld32(vmb, (uint32_t)(ctx->gpr[31] + 0u));
     v31 = _mm_or_si128(v2, v2);
     ctx->gpr[3] = pnh_ld16(vmb, (uint32_t)(ctx->gpr[9] + 0x6Eu));
@@ -7864,6 +7871,7 @@ loc_001152AC:
     ctx->lr = 0x001152ECu;
     ctx->cr = cr;
     func_00387850(ctx);
+    DRAIN_TRAMPOLINE(ctx);
     ctx->gpr[0] = 0xA0u;
     ctx->gpr[9] = pnh_ld32(vmb, (uint32_t)(ctx->gpr[30] - 0x7F98u));
     f1 = ctx->fpr[1];
@@ -7899,14 +7907,18 @@ loc_001152AC:
     ctx->gpr[7] = (uint32_t)ctx->gpr[7];
     ctx->lr = 0x00115344u;
     ctx->cr = cr;
+    _mm_store_si128((__m128i*)&ctx->vr[2], v2);
     func_003855F8(ctx);
+    DRAIN_TRAMPOLINE(ctx);
     ctx->gpr[0] = 0xB0u;
     ctx->gpr[3] = ctx->gpr[25] + 0x800u;
     ctx->gpr[3] = (uint32_t)ctx->gpr[3];
     v2 = _mm_loadu_si128((const __m128i*)(vmb + ((ctx->gpr[1] + ctx->gpr[0]) & ~0xFu)));
     ctx->lr = 0x0011535Cu;
     ctx->cr = cr;
+    _mm_store_si128((__m128i*)&ctx->vr[2], v2);
     func_00337878(ctx);
+    DRAIN_TRAMPOLINE(ctx);
     ctx->gpr[3] = ppc_rlwinm((uint32_t)ctx->gpr[3], 0, 24, 31);
     cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)ctx->gpr[3], 0);
     if ((cr & 2u) == 0u) goto loc_0011509C;
@@ -7920,6 +7932,7 @@ loc_00115370:
     ctx->lr = 0x00115384u;
     ctx->cr = cr;
     func_0014BD70(ctx);
+    DRAIN_TRAMPOLINE(ctx);
     goto loc_00115140;
 
 loc_0011538C:

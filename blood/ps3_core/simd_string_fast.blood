@@ -1,0 +1,167 @@
+namespace ps3_core
+
+// ============================================================================
+// Portable SIMD ASCII/hex/decimal string scanning & formatting kernels
+//
+// Hardware-agnostic, zero-allocation implementations using only portable
+// `std.simd.u8x16`, `std.u32` and `std.u64` operations. No architecture or
+// vendor intrinsics are used. Every kernel validates all slice bounds upfront,
+// returns -1 without touching outputs on OOB input, and runs with
+// `@budget(max_heap_allocs: 0)` / `@overflow(wrap)`.
+// ============================================================================
+
+// Find the first occurrence of `needle` in `data[0..len]`.
+// Scans 16 bytes per portable `u8x16` vector using `boolx16.bitmask()` and
+// `trailing_zeros`, then finishes with a scalar tail.
+// Returns the byte index (0..len), -2 if not found, or -1 if len is OOB.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_core_find_byte_simd(data: [u8], len: u32, needle: u8) -> i32 {
+    let n = len.to_u64()
+    if n > data.len() {
+        return -1i32
+    }
+    if n == 0u64 {
+        return -2i32
+    }
+
+    let needle_v = std.simd.u8x16.splat(needle)
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v = std.simd.u8x16.load(data, i)
+        let mask = std.simd.boolx16.bitmask(v == needle_v)
+        if mask != 0u32 {
+            return (i + std.u32.trailing_zeros(mask).to_u64()).to_i32()
+        }
+        i += 16u64
+    }
+    while i < n {
+        if data[i] == needle {
+            return i.to_i32()
+        }
+        i += 1u64
+    }
+    -2i32
+}
+
+// Branchless ASCII uppercase `A..=Z` -> lowercase `a..=z` conversion.
+// Leaves every other byte untouched, including non-ASCII bytes 0x80..0xFF.
+// Works both in-place (src and dst alias) and with separate buffers.
+// Returns len on success, or -1 if either slice is shorter than len.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_core_ascii_to_lower_simd(src: [u8], mut dst: [u8], len: u32) -> i32 {
+    let n = len.to_u64()
+    if n > src.len() || n > dst.len() {
+        return -1i32
+    }
+
+    let shift_v = std.simd.u8x16.splat(32u8)
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v = std.simd.u8x16.load(src, i)
+        let is_upper = std.simd.u8x16.in_range(v, 65u8, 90u8)
+        let lower = std.simd.u8x16.select(
+            is_upper,
+            std.simd.u8x16.wrapping_add(v, shift_v),
+            v,
+        )
+        std.simd.u8x16.store(lower, mut dst, i)
+        i += 16u64
+    }
+    while i < n {
+        let b = src[i]
+        if b >= 65u8 && b <= 90u8 {
+            dst[i] = b + 32u8
+        } else {
+            dst[i] = b
+        }
+        i += 1u64
+    }
+    len.to_i32()
+}
+
+// Format `val` as uppercase ASCII hex into `out_ascii` with zero allocation.
+// Uses at least `min_digits` digits (zero-padded on the left); min_digits 0 is
+// clamped to 1, and min_digits > 16 is rejected. Returns the number of ASCII
+// bytes written (1..=16), or -1 if out_ascii is too small or min_digits > 16.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_core_u64_to_hex_upper(val: u64, min_digits: u32, mut out_ascii: [u8]) -> i32 {
+    if min_digits > 16u32 {
+        return -1i32
+    }
+    let min_n: u32 = if min_digits < 1u32 { 1u32 } else { min_digits }
+
+    let digits: u32 = 1u32
+    if val != 0u64 {
+        let bits: u32 = 64u32 - std.u64.leading_zeros(val).to_u32()
+        digits = (bits + 3u32) / 4u32
+    }
+    let out_len: u32 = if digits > min_n { digits } else { min_n }
+    if out_ascii.len() < out_len.to_u64() {
+        return -1i32
+    }
+
+    let remaining = val
+    let pos: u32 = out_len
+    let written: u32 = 0u32
+    while written < digits {
+        pos -= 1u32
+        let nib = (remaining & 0xFu64).to_u8()
+        let ch: u8 = if nib < 10u8 { 48u8 + nib } else { 55u8 + nib }
+        out_ascii[pos.to_u64()] = ch
+        remaining >>= 4u64
+        written += 1u32
+    }
+    while pos > 0u32 {
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = 48u8
+    }
+    out_len.to_i32()
+}
+
+// Parse an optional `0x`/`0X` prefix plus 1..=16 ASCII hex digits from
+// `ascii[0..len]` into `out_val[0]`. Returns 1 on success, 0 on empty/invalid
+// syntax or more than 16 hex digits (overflow), or -1 on OOB slices. Outputs
+// are left untouched on any failure.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_core_parse_u64_hex(ascii: [u8], len: u32, mut out_val: [u64]) -> i32 {
+    let n = len.to_u64()
+    if n > ascii.len() || out_val.len() < 1u64 {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let start: u64 = 0u64
+    if n >= 2u64 && ascii[0] == 48u8 && (ascii[1] == 120u8 || ascii[1] == 88u8) {
+        start = 2u64
+    }
+    let digit_count = n - start
+    if digit_count == 0u64 || digit_count > 16u64 {
+        return 0i32
+    }
+
+    let acc: u64 = 0u64
+    let i: u64 = start
+    while i < n {
+        let c = ascii[i]
+        let d: u8 = 0u8
+        if c >= 48u8 && c <= 57u8 {
+            d = c - 48u8
+        } else if c >= 65u8 && c <= 70u8 {
+            d = c - 55u8
+        } else if c >= 97u8 && c <= 102u8 {
+            d = c - 87u8
+        } else {
+            return 0i32
+        }
+        acc = (acc << 4u64) | d.to_u64()
+        i += 1u64
+    }
+    out_val[0] = acc
+    1i32
+}

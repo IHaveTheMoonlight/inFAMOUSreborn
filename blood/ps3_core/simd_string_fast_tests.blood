@@ -1,0 +1,574 @@
+namespace ps3_core
+
+// ============================================================================
+// Unit, edge-case, OOB and zero-allocation tests for simd_string_fast.blood.
+// Every test name contains "simd_string" so
+//   blood test ps3_core -k simd_string
+// runs the complete suite. All private helpers/constants are prefixed with
+// `sstr_t_` to avoid collisions with other test files in ps3_core.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn sstr_t_fill(mut buf: [u8], value: u8) {
+    for i in 0u64..buf.len() {
+        buf[i] = value
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn sstr_t_fill_ramp(mut buf: [u8]) {
+    for i in 0u64..buf.len() {
+        buf[i] = (i & 0xFFu64).to_u8()
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn sstr_t_all_eq(buf: [u8], value: u8) -> bool {
+    for i in 0u64..buf.len() {
+        if buf[i] != value {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn sstr_t_eq_prefix(buf: [u8], expected: [u8]) -> bool {
+    if buf.len() < expected.len() {
+        return false
+    }
+    for i in 0u64..expected.len() {
+        if buf[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn sstr_t_expected_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sstr_t_z_find(data: [u8], len: u32, needle: u8) -> i32 {
+    native_core_find_byte_simd(data, len, needle)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sstr_t_z_lower(src: [u8], mut dst: [u8], len: u32) -> i32 {
+    native_core_ascii_to_lower_simd(src, mut dst, len)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sstr_t_z_hex(val: u64, min_digits: u32, mut out_ascii: [u8]) -> i32 {
+    native_core_u64_to_hex_upper(val, min_digits, mut out_ascii)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sstr_t_z_parse(ascii: [u8], len: u32, mut out_val: [u64]) -> i32 {
+    native_core_parse_u64_hex(ascii, len, mut out_val)
+}
+
+// ============================================================================
+// 1. find_byte_simd across vector/tail lengths and hit positions
+// ============================================================================
+
+test "simd_string find_byte_simd lengths 0/1/15/16/17/31/32/65 hit positions" {
+    let lengths: [u32; 8] = [
+        0u32, 1u32, 15u32, 16u32, 17u32, 31u32, 32u32, 65u32,
+    ]
+    let needle: u8 = 0x5Au8
+    let fill: u8 = 0xAAu8
+    let buf: [u8; 128] = [0u8; 128]
+
+    let ci: u64 = 0u64
+    while ci < 8u64 {
+        let len = lengths[ci]
+        let n = len.to_u64()
+        sstr_t_fill(mut buf, fill)
+
+        // Missing needle.
+        assert sstr_t_z_find(buf, len, needle) == -2i32
+        // Needle just past the requested length must not be found.
+        if n < 128u64 {
+            buf[n] = needle
+            assert sstr_t_z_find(buf, len, needle) == -2i32
+            buf[n] = fill
+        }
+
+        if n > 0u64 {
+            // Hit at start.
+            buf[0] = needle
+            assert sstr_t_z_find(buf, len, needle) == 0i32
+            buf[0] = fill
+
+            // Hit in lane 15 of the first vector.
+            if n >= 16u64 {
+                buf[15] = needle
+                assert sstr_t_z_find(buf, len, needle) == 15i32
+                buf[15] = fill
+            }
+
+            // Hit in the middle (vector or scalar tail depending on length).
+            if n >= 2u64 {
+                let mid = n / 2u64
+                buf[mid] = needle
+                assert sstr_t_z_find(buf, len, needle) == mid.to_i32()
+                buf[mid] = fill
+            }
+
+            // Hit at the final byte.
+            buf[n - 1u64] = needle
+            assert sstr_t_z_find(buf, len, needle) == (n - 1u64).to_i32()
+            buf[n - 1u64] = fill
+        }
+
+        // Multiple hits must return the first occurrence.
+        if n >= 32u64 {
+            buf[3] = needle
+            buf[20] = needle
+            assert sstr_t_z_find(buf, len, needle) == 3i32
+            buf[3] = fill
+            buf[20] = fill
+        }
+        ci += 1u64
+    }
+}
+
+// ============================================================================
+// 2. ascii_to_lower_simd mixed ASCII + non-ASCII, separate and in-place
+// ============================================================================
+
+test "simd_string ascii_to_lower_simd handles mixed ASCII and non-ASCII bytes" {
+    let src: [u8; 256] = [0u8; 256]
+    sstr_t_fill_ramp(mut src)
+
+    // Separate dst: every byte 0x00..0xFF, including 0x80..0xFF untouched.
+    let dst: [u8; 256] = [0xEEu8; 256]
+    let rc = sstr_t_z_lower(src, mut dst, 256u32)
+    assert rc == 256i32
+    for i in 0u64..256u64 {
+        let b = i.to_u8()
+        assert dst[i] == sstr_t_expected_lower(b)
+        if i >= 128u64 {
+            assert dst[i] == b
+        }
+        // Source must be unchanged when dst is separate.
+        assert src[i] == b
+    }
+
+    assert dst[65] == 97u8
+    assert dst[90] == 122u8
+    assert dst[128] == 0x80u8
+    assert dst[255] == 0xFFu8
+
+    // Explicit mixed text: "Hello, WORLD!\x80\xFFAZaz\0".
+    let mixed: [u8; 20] = [
+        72u8, 101u8, 108u8, 108u8, 111u8, 44u8, 32u8, 87u8, 79u8, 82u8,
+        76u8, 68u8, 33u8, 128u8, 255u8, 65u8, 90u8, 97u8, 122u8, 0u8,
+    ]
+    let mixed_out: [u8; 20] = [0xEEu8; 20]
+    assert sstr_t_z_lower(mixed, mut mixed_out, 20u32) == 20i32
+    let want_mixed: [u8; 20] = [
+        104u8, 101u8, 108u8, 108u8, 111u8, 44u8, 32u8, 119u8, 111u8, 114u8,
+        108u8, 100u8, 33u8, 128u8, 255u8, 97u8, 122u8, 97u8, 122u8, 0u8,
+    ]
+    assert sstr_t_eq_prefix(mixed_out, want_mixed)
+}
+
+test "simd_string ascii_to_lower_simd vector and scalar tails leave suffix intact" {
+    let lengths: [u32; 9] = [
+        0u32, 1u32, 15u32, 16u32, 17u32, 31u32, 32u32, 65u32, 255u32,
+    ]
+    let src: [u8; 256] = [0u8; 256]
+    sstr_t_fill_ramp(mut src)
+    let dst: [u8; 256] = [0u8; 256]
+
+    let ci: u64 = 0u64
+    while ci < 9u64 {
+        let len = lengths[ci]
+        let n = len.to_u64()
+        sstr_t_fill(mut dst, 0xEEu8)
+        let rc = sstr_t_z_lower(src, mut dst, len)
+        assert rc == len.to_i32()
+        for i in 0u64..n {
+            assert dst[i] == sstr_t_expected_lower(i.to_u8())
+        }
+        for i in n..256u64 {
+            assert dst[i] == 0xEEu8
+        }
+        ci += 1u64
+    }
+}
+
+// ============================================================================
+// 3. u64_to_hex_upper formatting, zero-padding and min_digits limits
+// ============================================================================
+
+test "simd_string u64_to_hex_upper formats zero max and zero-pads" {
+    let out: [u8; 32] = [0xCCu8; 32]
+
+    // Zero with min_digits 0 is clamped to one digit.
+    sstr_t_fill(mut out, 0xCCu8)
+    assert sstr_t_z_hex(0u64, 0u32, mut out) == 1i32
+    let want_zero: [u8; 1] = [48u8]
+    assert sstr_t_eq_prefix(out, want_zero)
+    for i in 1u64..32u64 {
+        assert out[i] == 0xCCu8
+    }
+
+    // Zero-padded zero.
+    sstr_t_fill(mut out, 0xCCu8)
+    assert sstr_t_z_hex(0u64, 4u32, mut out) == 4i32
+    let want_0000: [u8; 4] = [48u8, 48u8, 48u8, 48u8]
+    assert sstr_t_eq_prefix(out, want_0000)
+    assert out[4] == 0xCCu8
+
+    // Single nibble values.
+    sstr_t_fill(mut out, 0xCCu8)
+    assert sstr_t_z_hex(0xAu64, 0u32, mut out) == 1i32
+    let want_a: [u8; 1] = [65u8]
+    assert sstr_t_eq_prefix(out, want_a)
+
+    sstr_t_fill(mut out, 0xCCu8)
+    assert sstr_t_z_hex(0xABu64, 0u32, mut out) == 2i32
+    let want_ab: [u8; 2] = [65u8, 66u8]
+    assert sstr_t_eq_prefix(out, want_ab)
+
+    // Left zero-padding to min_digits.
+    sstr_t_fill(mut out, 0xCCu8)
+    assert sstr_t_z_hex(0x1234u64, 8u32, mut out) == 8i32
+    let want_00001234: [u8; 8] = [
+        48u8, 48u8, 48u8, 48u8, 49u8, 50u8, 51u8, 52u8,
+    ]
+    assert sstr_t_eq_prefix(out, want_00001234)
+    assert out[8] == 0xCCu8
+
+    // Full-width values.
+    sstr_t_fill(mut out, 0xCCu8)
+    assert sstr_t_z_hex(0xDEADBEEFCAFEBABEu64, 0u32, mut out) == 16i32
+    let want_dead: [u8; 16] = [
+        68u8, 69u8, 65u8, 68u8, 66u8, 69u8, 69u8, 70u8,
+        67u8, 65u8, 70u8, 69u8, 66u8, 65u8, 66u8, 69u8,
+    ]
+    assert sstr_t_eq_prefix(out, want_dead)
+    assert out[16] == 0xCCu8
+
+    sstr_t_fill(mut out, 0xCCu8)
+    assert sstr_t_z_hex(0xFFFFFFFFFFFFFFFFu64, 0u32, mut out) == 16i32
+    let want_max: [u8; 16] = [
+        70u8, 70u8, 70u8, 70u8, 70u8, 70u8, 70u8, 70u8,
+        70u8, 70u8, 70u8, 70u8, 70u8, 70u8, 70u8, 70u8,
+    ]
+    assert sstr_t_eq_prefix(out, want_max)
+
+    // min_digits 16 pads a small value to full width.
+    sstr_t_fill(mut out, 0xCCu8)
+    assert sstr_t_z_hex(1u64, 16u32, mut out) == 16i32
+    let want_pad16: [u8; 16] = [
+        48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8,
+        48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 49u8,
+    ]
+    assert sstr_t_eq_prefix(out, want_pad16)
+}
+
+// ============================================================================
+// 4. parse_u64_hex prefixes, case folding and invalid syntax rejection
+// ============================================================================
+
+test "simd_string parse_u64_hex accepts prefixes and case-insensitive digits" {
+    let out: [u64; 1] = [0u64]
+
+    let t_zero: [u8; 1] = [48u8]
+    out[0] = 0x1234u64
+    assert sstr_t_z_parse(t_zero, 1u32, mut out) == 1i32
+    assert out[0] == 0u64
+
+    let t_0x0: [u8; 3] = [48u8, 120u8, 48u8]
+    out[0] = 0x1234u64
+    assert sstr_t_z_parse(t_0x0, 3u32, mut out) == 1i32
+    assert out[0] == 0u64
+
+    let t_0X0: [u8; 3] = [48u8, 88u8, 48u8]
+    out[0] = 0x1234u64
+    assert sstr_t_z_parse(t_0X0, 3u32, mut out) == 1i32
+    assert out[0] == 0u64
+
+    let t_dead_upper: [u8; 18] = [
+        48u8, 120u8, 68u8, 69u8, 65u8, 68u8, 66u8, 69u8, 69u8, 70u8,
+        67u8, 65u8, 70u8, 69u8, 66u8, 65u8, 66u8, 69u8,
+    ]
+    out[0] = 0u64
+    assert sstr_t_z_parse(t_dead_upper, 18u32, mut out) == 1i32
+    assert out[0] == 0xDEADBEEFCAFEBABEu64
+
+    let t_dead_lower: [u8; 18] = [
+        48u8, 88u8, 100u8, 101u8, 97u8, 100u8, 98u8, 101u8, 101u8, 102u8,
+        99u8, 97u8, 102u8, 101u8, 98u8, 97u8, 98u8, 101u8,
+    ]
+    out[0] = 0u64
+    assert sstr_t_z_parse(t_dead_lower, 18u32, mut out) == 1i32
+    assert out[0] == 0xDEADBEEFCAFEBABEu64
+
+    let t_max: [u8; 16] = [
+        70u8, 70u8, 70u8, 70u8, 70u8, 70u8, 70u8, 70u8,
+        70u8, 70u8, 70u8, 70u8, 70u8, 70u8, 70u8, 70u8,
+    ]
+    out[0] = 0u64
+    assert sstr_t_z_parse(t_max, 16u32, mut out) == 1i32
+    assert out[0] == 0xFFFFFFFFFFFFFFFFu64
+
+    let t_zeros16: [u8; 16] = [
+        48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8,
+        48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8,
+    ]
+    out[0] = 0x1234u64
+    assert sstr_t_z_parse(t_zeros16, 16u32, mut out) == 1i32
+    assert out[0] == 0u64
+
+    // Bytes beyond len must be ignored ("FF" + trailing 'G').
+    let t_len_bounded: [u8; 3] = [70u8, 70u8, 71u8]
+    out[0] = 0u64
+    assert sstr_t_z_parse(t_len_bounded, 2u32, mut out) == 1i32
+    assert out[0] == 0xFFu64
+}
+
+test "simd_string parse_u64_hex rejects empty invalid chars and overflow" {
+    let out: [u64; 1] = [0x1122334455667788u64]
+    let sentinel: u64 = 0x1122334455667788u64
+
+    // Empty input.
+    let empty: [u8; 0] = []
+    assert sstr_t_z_parse(empty, 0u32, mut out) == 0i32
+    assert out[0] == sentinel
+
+    // Bare prefix is not a number.
+    let t_0x: [u8; 2] = [48u8, 120u8]
+    assert sstr_t_z_parse(t_0x, 2u32, mut out) == 0i32
+    assert out[0] == sentinel
+    let t_0X: [u8; 2] = [48u8, 88u8]
+    assert sstr_t_z_parse(t_0X, 2u32, mut out) == 0i32
+    assert out[0] == sentinel
+
+    // Invalid characters.
+    let t_g: [u8; 1] = [71u8]
+    assert sstr_t_z_parse(t_g, 1u32, mut out) == 0i32
+    assert out[0] == sentinel
+
+    let t_0xg: [u8; 3] = [48u8, 120u8, 71u8]
+    assert sstr_t_z_parse(t_0xg, 3u32, mut out) == 0i32
+    assert out[0] == sentinel
+
+    let t_space: [u8; 5] = [49u8, 50u8, 32u8, 51u8, 52u8]
+    assert sstr_t_z_parse(t_space, 5u32, mut out) == 0i32
+    assert out[0] == sentinel
+
+    let t_plus: [u8; 4] = [48u8, 120u8, 43u8, 49u8]
+    assert sstr_t_z_parse(t_plus, 4u32, mut out) == 0i32
+    assert out[0] == sentinel
+
+    let t_leading_space: [u8; 3] = [32u8, 70u8, 70u8]
+    assert sstr_t_z_parse(t_leading_space, 3u32, mut out) == 0i32
+    assert out[0] == sentinel
+
+    let t_double_prefix: [u8; 5] = [48u8, 120u8, 48u8, 120u8, 49u8]
+    assert sstr_t_z_parse(t_double_prefix, 5u32, mut out) == 0i32
+    assert out[0] == sentinel
+
+    // More than 16 hex digits is rejected even if the value fits.
+    let t_17_zeros: [u8; 17] = [
+        48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8,
+        48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 49u8,
+    ]
+    assert sstr_t_z_parse(t_17_zeros, 17u32, mut out) == 0i32
+    assert out[0] == sentinel
+
+    let t_17_prefix: [u8; 19] = [
+        48u8, 120u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8,
+        57u8, 48u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 48u8,
+    ]
+    assert sstr_t_z_parse(t_17_prefix, 19u32, mut out) == 0i32
+    assert out[0] == sentinel
+}
+
+// ============================================================================
+// 5. Format -> parse round-trips across values, widths and prefixes
+// ============================================================================
+
+test "simd_string u64_to_hex_upper parse_u64_hex round trips" {
+    let vals: [u64; 8] = [
+        0u64,
+        1u64,
+        0xFu64,
+        0x10u64,
+        0x123456789ABCDEFu64,
+        0xDEADBEEFCAFEBABEu64,
+        0x8000000000000000u64,
+        0xFFFFFFFFFFFFFFFFu64,
+    ]
+    let mins: [u32; 3] = [0u32, 1u32, 16u32]
+    let hex_buf: [u8; 32] = [0u8; 32]
+    let parsed: [u64; 2] = [0u64, 0xCAFEu64]
+
+    let vi: u64 = 0u64
+    while vi < 8u64 {
+        let mi: u64 = 0u64
+        while mi < 3u64 {
+            sstr_t_fill(mut hex_buf, 0xEEu8)
+            parsed[0] = 0u64
+            parsed[1] = 0xCAFEu64
+            let written = sstr_t_z_hex(vals[vi], mins[mi], mut hex_buf)
+            assert written >= 1i32 && written <= 16i32
+            let rc = sstr_t_z_parse(hex_buf, written.to_u32(), mut parsed)
+            assert rc == 1i32
+            assert parsed[0] == vals[vi]
+            // Parsing only touches out_val[0].
+            assert parsed[1] == 0xCAFEu64
+            mi += 1u64
+        }
+        vi += 1u64
+    }
+
+    // Both 0x and 0X prefixes parse back to the same value.
+    let digits: [u8; 32] = [0u8; 32]
+    let prefixed: [u8; 34] = [0u8; 34]
+    let w = sstr_t_z_hex(0xDEADBEEFCAFEBABEu64, 0u32, mut digits)
+    assert w == 16i32
+    prefixed[0] = 48u8
+    prefixed[1] = 120u8
+    for i in 0u64..16u64 {
+        prefixed[i + 2u64] = digits[i]
+    }
+    parsed[0] = 0u64
+    assert sstr_t_z_parse(prefixed, 18u32, mut parsed) == 1i32
+    assert parsed[0] == 0xDEADBEEFCAFEBABEu64
+
+    prefixed[1] = 88u8
+    parsed[0] = 0u64
+    assert sstr_t_z_parse(prefixed, 18u32, mut parsed) == 1i32
+    assert parsed[0] == 0xDEADBEEFCAFEBABEu64
+}
+
+// ============================================================================
+// 6. OOB rejection is atomic and leaves outputs untouched
+// ============================================================================
+
+test "simd_string kernels reject out-of-bounds slices without writes" {
+    // find_byte_simd: len > data.len().
+    let short16: [u8; 16] = [0x11u8; 16]
+    assert sstr_t_z_find(short16, 17u32, 0x11u8) == -1i32
+    assert sstr_t_z_find(short16, 0x80000000u32, 0x11u8) == -1i32
+    assert sstr_t_z_find(short16, 0xFFFFFFFFu32, 0x11u8) == -1i32
+    let empty: [u8; 0] = []
+    assert sstr_t_z_find(empty, 0u32, 0x11u8) == -2i32
+    assert sstr_t_z_find(empty, 1u32, 0x11u8) == -1i32
+
+    // ascii_to_lower_simd: short src or dst, huge len.
+    let out16: [u8; 16] = [0xCCu8; 16]
+    let out15: [u8; 15] = [0xCCu8; 15]
+    sstr_t_fill(mut out16, 0xCCu8)
+    sstr_t_fill(mut out15, 0xCCu8)
+    assert sstr_t_z_lower(short16, mut out16, 17u32) == -1i32
+    assert sstr_t_all_eq(out16, 0xCCu8)
+    assert sstr_t_z_lower(out15, mut out16, 16u32) == -1i32
+    assert sstr_t_all_eq(out16, 0xCCu8)
+    assert sstr_t_z_lower(short16, mut out15, 16u32) == -1i32
+    assert sstr_t_all_eq(out15, 0xCCu8)
+    assert sstr_t_z_lower(short16, mut out16, 0x80000000u32) == -1i32
+    assert sstr_t_all_eq(out16, 0xCCu8)
+    assert sstr_t_z_lower(empty, mut out16, 0u32) == 0i32
+    assert sstr_t_all_eq(out16, 0xCCu8)
+
+    // u64_to_hex_upper: min_digits > 16 or output too small.
+    let hex_out: [u8; 32] = [0xCCu8; 32]
+    sstr_t_fill(mut hex_out, 0xCCu8)
+    assert sstr_t_z_hex(0x1234u64, 17u32, mut hex_out) == -1i32
+    assert sstr_t_all_eq(hex_out, 0xCCu8)
+    assert sstr_t_z_hex(0x1234u64, 0xFFFFFFFFu32, mut hex_out) == -1i32
+    assert sstr_t_all_eq(hex_out, 0xCCu8)
+
+    let hex15: [u8; 15] = [0xCCu8; 15]
+    sstr_t_fill(mut hex15, 0xCCu8)
+    assert sstr_t_z_hex(0xDEADBEEFCAFEBABEu64, 0u32, mut hex15) == -1i32
+    assert sstr_t_all_eq(hex15, 0xCCu8)
+
+    let hex_empty: [u8; 0] = []
+    assert sstr_t_z_hex(0u64, 0u32, mut hex_empty) == -1i32
+    let hex1: [u8; 1] = [0xCCu8]
+    sstr_t_fill(mut hex1, 0xCCu8)
+    assert sstr_t_z_hex(0x10u64, 0u32, mut hex1) == -1i32
+    assert sstr_t_all_eq(hex1, 0xCCu8)
+
+    // parse_u64_hex: len > ascii.len() or empty out_val.
+    let parse_out: [u64; 1] = [0x1234u64]
+    assert sstr_t_z_parse(short16, 17u32, mut parse_out) == -1i32
+    assert parse_out[0] == 0x1234u64
+    assert sstr_t_z_parse(short16, 0x80000000u32, mut parse_out) == -1i32
+    assert parse_out[0] == 0x1234u64
+    let parse_out_empty: [u64; 0] = []
+    let valid_ff: [u8; 2] = [70u8, 70u8]
+    assert sstr_t_z_parse(valid_ff, 2u32, mut parse_out_empty) == -1i32
+    assert sstr_t_z_parse(empty, 0u32, mut parse_out_empty) == -1i32
+}
+
+// ============================================================================
+// 7. Zero heap allocation budget across all four kernels
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn sstr_t_z_all_kernels(
+    data: [u8],
+    mut lower_dst: [u8],
+    mut hex_out: [u8],
+    mut parsed: [u64],
+) -> (i32, i32, i32, i32) {
+    let a = native_core_find_byte_simd(data, 65u32, 90u8)
+    let b = native_core_ascii_to_lower_simd(data, mut lower_dst, 96u32)
+    let c = native_core_u64_to_hex_upper(0xDEADBEEFCAFEBABEu64, 16u32, mut hex_out)
+    let d = native_core_parse_u64_hex(hex_out, c.to_u32(), mut parsed)
+    (a, b, c, d)
+}
+
+test "simd_string kernels run with zero heap allocations" {
+    let data: [u8; 96] = [0u8; 96]
+    sstr_t_fill_ramp(mut data)
+    data[40] = 90u8 // 'Z' hit for find_byte_simd
+
+    let lower_dst: [u8; 96] = [0u8; 96]
+    let hex_out: [u8; 32] = [0u8; 32]
+    let parsed: [u64; 1] = [0u64]
+
+    let before = std.perf.heap_allocs()
+    let sink: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 16u64 {
+        let (r1, r2, r3, r4) = sstr_t_z_all_kernels(
+            data,
+            mut lower_dst,
+            mut hex_out,
+            mut parsed,
+        )
+        assert r1 == 40i32
+        assert r2 == 96i32
+        assert r3 == 16i32
+        assert r4 == 1i32
+        assert parsed[0] == 0xDEADBEEFCAFEBABEu64
+        sink = sink.wrapping_add(r1.to_u64() + r2.to_u64() + r3.to_u64() + r4.to_u64())
+        sink = sink.wrapping_add(lower_dst[0].to_u64() + hex_out[0].to_u64())
+        k += 1u64
+    }
+    assert std.perf.heap_allocs() - before == 0u64
+    assert sink > 0u64
+    assert lower_dst[65] == 97u8
+    assert lower_dst[90] == 122u8
+}

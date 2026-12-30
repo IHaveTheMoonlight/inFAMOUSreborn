@@ -1,0 +1,351 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable, GPU-agnostic
+// RSX VRAM allocator, memory-map, video-out and mesh-optimization kernels in
+// ps3_rsx_backend and ps3_rsx_core.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_rsx_mem_fast_kernel_addr() and call them directly on the hot path.
+//
+// Slot table (blood_rsx_mem_fast_kernel_count() == 12):
+//   0  blood_rsxmem_vram_fl_init_fast            ps3_rsx_backend.native_rsx_vram_fl_init
+//   1  blood_rsxmem_vram_fl_alloc_fast           ps3_rsx_backend.native_rsx_vram_fl_alloc
+//   2  blood_rsxmem_vram_fl_free_fast            ps3_rsx_backend.native_rsx_vram_fl_free
+//   3  blood_rsxmem_vram_fl_stats_fast           ps3_rsx_backend.native_rsx_vram_fl_stats
+//   4  blood_rsxmem_compute_aabb_fast            ps3_rsx_backend.native_rsx_compute_aabb_xyz_f32x4
+//   5  blood_rsxmem_rebase_indices_u16_fast      ps3_rsx_backend.native_rsx_rebase_indices_u16
+//   6  blood_rsxmem_ring_bump_alloc_fast         ps3_rsx_backend.native_rsx_ring_bump_alloc
+//   7  blood_rsxmem_cbv_slot_dedup_lru8_fast     ps3_rsx_backend.native_rsx_cbv_slot_dedup_lru8
+//   8  blood_rsxmem_addr_to_ea_fast              ps3_rsx_core.native_rsx_addr_to_ea
+//   9  blood_rsxmem_video_mode_dims_fast         ps3_rsx_core.native_rsx_video_mode_dims
+//  10  blood_rsxmem_compute_present_rect_fast    ps3_rsx_core.native_rsx_compute_present_rect
+//  11  blood_rsxmem_compute_render_scale_fast    ps3_rsx_core.native_rsx_compute_render_scale
+// ============================================================================
+
+extern service RsxMemFastKernels {
+    @c_symbol("blood_rsxmem_vram_fl_init_fast")
+    fn vram_fl_init_fast() -> std.ffi.CFn<fn(mut [u64], mut [u64], mut [u32], u32, u64) -> i32>
+    @c_symbol("blood_rsxmem_vram_fl_alloc_fast")
+    fn vram_fl_alloc_fast() -> std.ffi.CFn<fn(mut [u64], mut [u64], mut [u32], u64, u64, mut [u64]) -> i32>
+    @c_symbol("blood_rsxmem_vram_fl_free_fast")
+    fn vram_fl_free_fast() -> std.ffi.CFn<fn(mut [u64], mut [u64], mut [u32], u64, u64) -> i32>
+    @c_symbol("blood_rsxmem_vram_fl_stats_fast")
+    fn vram_fl_stats_fast() -> std.ffi.CFn<fn([u64], [u64], [u32], u64, mut [u64]) -> i32>
+    @c_symbol("blood_rsxmem_compute_aabb_fast")
+    fn compute_aabb_fast() -> std.ffi.CFn<fn([f32], u32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsxmem_rebase_indices_u16_fast")
+    fn rebase_indices_u16_fast() -> std.ffi.CFn<fn(mut [u16], u32, u16, u32, u16) -> i32>
+    @c_symbol("blood_rsxmem_ring_bump_alloc_fast")
+    fn ring_bump_alloc_fast() -> std.ffi.CFn<fn(mut [u32], u32, u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_rsxmem_cbv_slot_dedup_lru8_fast")
+    fn cbv_slot_dedup_lru8_fast() -> std.ffi.CFn<fn([u64], u32, u64) -> i32>
+    @c_symbol("blood_rsxmem_addr_to_ea_fast")
+    fn addr_to_ea_fast() -> std.ffi.CFn<fn(u32, u32, u32, [u16]) -> u32>
+    @c_symbol("blood_rsxmem_video_mode_dims_fast")
+    fn video_mode_dims_fast() -> std.ffi.CFn<fn(u32, mut [u32]) -> i32>
+    @c_symbol("blood_rsxmem_compute_present_rect_fast")
+    fn compute_present_rect_fast() -> std.ffi.CFn<fn(u32, u32, u32, u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_rsxmem_compute_render_scale_fast")
+    fn compute_render_scale_fast() -> std.ffi.CFn<fn(u32, u32, u32, u32, mut [u32]) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: VRAM sorted free-list init / alloc / free / stats
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsxmem_vram_fl_init_fast", signal_safe: true)
+pub fn rmem_br_vram_fl_init_fast(
+    mut offs: [u64],
+    mut lens: [u64],
+    mut meta: [u32],
+    max_blocks: u32,
+    total_bytes: u64,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_vram_fl_init(
+        mut offs,
+        mut lens,
+        mut meta,
+        max_blocks,
+        total_bytes,
+    )
+}
+
+@c_fn("blood_rsxmem_vram_fl_alloc_fast", signal_safe: true)
+pub fn rmem_br_vram_fl_alloc_fast(
+    mut offs: [u64],
+    mut lens: [u64],
+    mut meta: [u32],
+    size: u64,
+    align: u64,
+    mut out_offset: [u64],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_vram_fl_alloc(
+        mut offs,
+        mut lens,
+        mut meta,
+        size,
+        align,
+        mut out_offset,
+    )
+}
+
+@c_fn("blood_rsxmem_vram_fl_free_fast", signal_safe: true)
+pub fn rmem_br_vram_fl_free_fast(
+    mut offs: [u64],
+    mut lens: [u64],
+    mut meta: [u32],
+    offset: u64,
+    size: u64,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_vram_fl_free(mut offs, mut lens, mut meta, offset, size)
+}
+
+@c_fn("blood_rsxmem_vram_fl_stats_fast", signal_safe: true)
+pub fn rmem_br_vram_fl_stats_fast(
+    offs: [u64],
+    lens: [u64],
+    meta: [u32],
+    total_bytes: u64,
+    mut out_stats: [u64],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_vram_fl_stats(
+        offs,
+        lens,
+        meta,
+        total_bytes,
+        mut out_stats,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: mesh AABB extraction + u16 index rebasing
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsxmem_compute_aabb_fast", signal_safe: true)
+pub fn rmem_br_compute_aabb_fast(
+    pos_xyz: [f32],
+    stride_f32: u32,
+    count: u32,
+    mut out_minmax6: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_compute_aabb_xyz_f32x4(
+        pos_xyz,
+        stride_f32,
+        count,
+        mut out_minmax6,
+    )
+}
+
+@c_fn("blood_rsxmem_rebase_indices_u16_fast", signal_safe: true)
+pub fn rmem_br_rebase_indices_u16_fast(
+    mut idx: [u16],
+    count: u32,
+    base_offset: u16,
+    restart_en: u32,
+    restart_idx: u16,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_rebase_indices_u16(
+        mut idx,
+        count,
+        base_offset,
+        restart_en,
+        restart_idx,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: descriptor ring bump alloc + CBV LRU8 lookup
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsxmem_ring_bump_alloc_fast", signal_safe: true)
+pub fn rmem_br_ring_bump_alloc_fast(
+    mut cursor: [u32],
+    cap_bytes: u32,
+    req_bytes: u32,
+    align_pow2: u32,
+    mut out_off: [u32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_ring_bump_alloc(
+        mut cursor,
+        cap_bytes,
+        req_bytes,
+        align_pow2,
+        mut out_off,
+    )
+}
+
+@c_fn("blood_rsxmem_cbv_slot_dedup_lru8_fast", signal_safe: true)
+pub fn rmem_br_cbv_slot_dedup_lru8_fast(
+    hashes_8: [u64],
+    valid_mask: u32,
+    key_hash: u64,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_cbv_slot_dedup_lru8(hashes_8, valid_mask, key_hash)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_core: RSX IO / VRAM address translation
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsxmem_addr_to_ea_fast", signal_safe: true)
+pub fn rmem_br_addr_to_ea_fast(
+    location: u32,
+    offset: u32,
+    vram_base: u32,
+    ea_table: [u16],
+) -> u32 {
+    ps3_rsx_core.native_rsx_addr_to_ea(location, offset, vram_base, ea_table)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_core: video mode dimensions, present rect, render scale
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsxmem_video_mode_dims_fast", signal_safe: true)
+pub fn rmem_br_video_mode_dims_fast(res_id: u32, mut out_wh: [u32]) -> i32 {
+    ps3_rsx_core.native_rsx_video_mode_dims(res_id, mut out_wh)
+}
+
+@c_fn("blood_rsxmem_compute_present_rect_fast", signal_safe: true)
+pub fn rmem_br_compute_present_rect_fast(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    scale_mode: u32,
+    mut out_rect4: [u32],
+) -> i32 {
+    ps3_rsx_core.native_rsx_compute_present_rect(
+        src_w,
+        src_h,
+        dst_w,
+        dst_h,
+        scale_mode,
+        mut out_rect4,
+    )
+}
+
+@c_fn("blood_rsxmem_compute_render_scale_fast", signal_safe: true)
+pub fn rmem_br_compute_render_scale_fast(
+    base_w: u32,
+    base_h: u32,
+    scale_pct: u32,
+    max_dim: u32,
+    mut out_wh: [u32],
+) -> i32 {
+    ps3_rsx_core.native_rsx_compute_render_scale(
+        base_w,
+        base_h,
+        scale_pct,
+        max_dim,
+        mut out_wh,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot address table + count
+// ----------------------------------------------------------------------------
+
+@export("blood_rsx_mem_fast_kernel_addr")
+pub fn blood_rsx_mem_fast_kernel_addr(slot: u32) -> u64 needs { RsxMemFastKernels } {
+    match slot {
+        0u32 => RsxMemFastKernels.vram_fl_init_fast().raw(),
+        1u32 => RsxMemFastKernels.vram_fl_alloc_fast().raw(),
+        2u32 => RsxMemFastKernels.vram_fl_free_fast().raw(),
+        3u32 => RsxMemFastKernels.vram_fl_stats_fast().raw(),
+        4u32 => RsxMemFastKernels.compute_aabb_fast().raw(),
+        5u32 => RsxMemFastKernels.rebase_indices_u16_fast().raw(),
+        6u32 => RsxMemFastKernels.ring_bump_alloc_fast().raw(),
+        7u32 => RsxMemFastKernels.cbv_slot_dedup_lru8_fast().raw(),
+        8u32 => RsxMemFastKernels.addr_to_ea_fast().raw(),
+        9u32 => RsxMemFastKernels.video_mode_dims_fast().raw(),
+        10u32 => RsxMemFastKernels.compute_present_rect_fast().raw(),
+        11u32 => RsxMemFastKernels.compute_render_scale_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_rsx_mem_fast_kernel_count")
+pub fn blood_rsx_mem_fast_kernel_count() -> u32 {
+    12u32
+}
+
+test "rsx_mem_fast_bridge kernel count and addr table" {
+    assert blood_rsx_mem_fast_kernel_count() == 12u32
+    provide { RsxMemFastKernels } {
+        for s in 0u32..12u32 {
+            assert blood_rsx_mem_fast_kernel_addr(s) != 0u64
+        }
+        assert blood_rsx_mem_fast_kernel_addr(12u32) == 0u64
+        assert blood_rsx_mem_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "rsx_mem_fast_bridge smoke vram fl init alloc" {
+    let offs: [u64; 8] = [0u64; 8]
+    let lens: [u64; 8] = [0u64; 8]
+    let meta: [u32; 2] = [0u32; 2]
+    assert rmem_br_vram_fl_init_fast(mut offs, mut lens, mut meta, 8u32, 1024u64) == 1i32
+    assert offs[0] == 0u64 && lens[0] == 1024u64
+    assert meta[0] == 1u32 && meta[1] == 8u32
+
+    let out_off: [u64; 1] = [0u64; 1]
+    assert rmem_br_vram_fl_alloc_fast(
+        mut offs,
+        mut lens,
+        mut meta,
+        256u64,
+        64u64,
+        mut out_off,
+    ) == 1i32
+    assert out_off[0] == 0u64
+    assert lens[0] == 768u64 && offs[0] == 256u64
+
+    let out_off2: [u64; 1] = [0u64; 1]
+    assert rmem_br_vram_fl_alloc_fast(
+        mut offs,
+        mut lens,
+        mut meta,
+        128u64,
+        64u64,
+        mut out_off2,
+    ) == 1i32
+    assert out_off2[0] == 256u64
+
+    let stats: [u64; 4] = [0u64; 4]
+    assert rmem_br_vram_fl_stats_fast(offs, lens, meta, 1024u64, mut stats) == 1i32
+    assert stats[0] == 640u64 && stats[1] == 640u64
+    assert stats[2] == 1u64 && stats[3] == 384u64
+
+    assert rmem_br_vram_fl_free_fast(mut offs, mut lens, mut meta, 0u64, 256u64) == 2i32
+    assert meta[0] == 2u32
+    assert offs[0] == 0u64 && lens[0] == 256u64
+    assert offs[1] == 384u64 && lens[1] == 640u64
+}
+
+test "rsx_mem_fast_bridge smoke video mode dims" {
+    let wh: [u32; 2] = [0u32; 2]
+    assert rmem_br_video_mode_dims_fast(1u32, mut wh) == 1i32
+    assert wh[0] == 1920u32 && wh[1] == 1080u32
+    assert rmem_br_video_mode_dims_fast(2u32, mut wh) == 1i32
+    assert wh[0] == 1280u32 && wh[1] == 720u32
+    assert rmem_br_video_mode_dims_fast(999u32, mut wh) == 0i32
+
+    let rect: [u32; 4] = [0u32; 4]
+    assert rmem_br_compute_present_rect_fast(
+        1920u32,
+        1080u32,
+        1280u32,
+        720u32,
+        0u32,
+        mut rect,
+    ) == 0i32
+    assert rect[0] == 0u32 && rect[1] == 0u32
+    assert rect[2] == 1280u32 && rect[3] == 720u32
+
+    let scaled: [u32; 2] = [0u32; 2]
+    assert rmem_br_compute_render_scale_fast(1280u32, 720u32, 150u32, 4096u32, mut scaled) == 0i32
+    assert scaled[0] == 1920u32 && scaled[1] == 1088u32
+}

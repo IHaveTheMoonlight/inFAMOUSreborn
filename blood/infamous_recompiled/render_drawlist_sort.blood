@@ -1,0 +1,324 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Renderer draw-list introsort (func_00449FC0 + inlined comparator 000B0608)
+//
+// Sorts `count` 8-byte big-endian draw-list entries at `list_ea` in guest
+// memory `vm`. Each entry is { obj_ptr: u32, payload: u32 }; the comparator
+// orders entries by four unsigned 32-bit keys stored on the referenced object:
+//   obj + 0x324, obj + 0x004, obj + 0x328, obj + 0x32C.
+//
+// Algorithm: introsort with an iterative explicit stack (no recursion):
+//   - insertion sort for partitions <= 16 entries
+//   - heapsort fallback when depth budget (2 * floor_log2(count)) is exhausted
+//   - median-of-3 pivot with 3-way (Dutch national flag) partitioning
+//   - swaps move complete 8-byte entries (object pointer + payload)
+//
+// Zero heap allocation. Returns 0 on success, -1 if any entry or object key
+// lies outside `vm`.
+// ============================================================================
+
+priv const DRAW_INSERTION_CUTOFF: u32 = 16u32
+priv const DRAW_OBJ_KEY0_OFF: u64 = 0x324u64
+priv const DRAW_OBJ_KEY1_OFF: u64 = 0x004u64
+priv const DRAW_OBJ_KEY2_OFF: u64 = 0x328u64
+priv const DRAW_OBJ_KEY3_OFF: u64 = 0x32Cu64
+priv const DRAW_OBJ_SPAN: u64 = 0x330u64
+priv const DRAW_STACK_CAP: u64 = 64u64
+
+@derive(Copy)
+priv struct DrawlistEntry {
+    pub obj: u32
+    pub payload: u32
+}
+
+@derive(Copy)
+priv struct DrawlistKey {
+    pub k0: u32
+    pub k1: u32
+    pub k2: u32
+    pub k3: u32
+}
+
+@inline
+@overflow(wrap)
+priv fn drawlist_load_be32(vm: [u8], off: u64) -> u32 {
+    std.u32.swap_bytes(std.bytes.load_u32_le(vm, off))
+}
+
+@inline
+@overflow(wrap)
+priv fn drawlist_store_be32(mut vm: [u8], off: u64, value: u32) {
+    std.bytes.store_u32_le_slice(mut vm, off, std.u32.swap_bytes(value))
+}
+
+@inline
+@overflow(wrap)
+priv fn drawlist_load_entry(vm: [u8], list_off: u64, index: u64) -> DrawlistEntry {
+    let off = list_off + (index << 3u64)
+    DrawlistEntry {
+        obj: drawlist_load_be32(vm, off),
+        payload: drawlist_load_be32(vm, off + 4u64),
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn drawlist_store_entry(mut vm: [u8], list_off: u64, index: u64, entry: DrawlistEntry) {
+    let off = list_off + (index << 3u64)
+    drawlist_store_be32(mut vm, off, entry.obj)
+    drawlist_store_be32(mut vm, off + 4u64, entry.payload)
+}
+
+@inline
+@overflow(wrap)
+priv fn drawlist_swap_entries(mut vm: [u8], list_off: u64, a: u64, b: u64) {
+    if a == b { return }
+    let entry_a = drawlist_load_entry(vm, list_off, a)
+    let entry_b = drawlist_load_entry(vm, list_off, b)
+    drawlist_store_entry(mut vm, list_off, a, entry_b)
+    drawlist_store_entry(mut vm, list_off, b, entry_a)
+}
+
+@inline
+@overflow(wrap)
+priv fn drawlist_load_key(vm: [u8], obj_ea: u32) -> DrawlistKey {
+    let base = obj_ea.to_u64()
+    DrawlistKey {
+        k0: drawlist_load_be32(vm, base + DRAW_OBJ_KEY0_OFF),
+        k1: drawlist_load_be32(vm, base + DRAW_OBJ_KEY1_OFF),
+        k2: drawlist_load_be32(vm, base + DRAW_OBJ_KEY2_OFF),
+        k3: drawlist_load_be32(vm, base + DRAW_OBJ_KEY3_OFF),
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn drawlist_entry_key(vm: [u8], list_off: u64, index: u64) -> DrawlistKey {
+    let entry = drawlist_load_entry(vm, list_off, index)
+    drawlist_load_key(vm, entry.obj)
+}
+
+@inline
+priv fn drawlist_key_compare(a: DrawlistKey, b: DrawlistKey) -> i32 {
+    if a.k0 != b.k0 { return if a.k0 < b.k0 { -1i32 } else { 1i32 } }
+    if a.k1 != b.k1 { return if a.k1 < b.k1 { -1i32 } else { 1i32 } }
+    if a.k2 != b.k2 { return if a.k2 < b.k2 { -1i32 } else { 1i32 } }
+    if a.k3 != b.k3 { return if a.k3 < b.k3 { -1i32 } else { 1i32 } }
+    0i32
+}
+
+@inline
+priv fn drawlist_floor_log2(value: u32) -> u32 {
+    if value == 0u32 {
+        0u32
+    } else {
+        31u32 - std.u32.leading_zeros(value)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn drawlist_insertion_sort(mut vm: [u8], list_off: u64, lo: u64, hi: u64) {
+    let i: u64 = lo + 1u64
+    while i <= hi {
+        let current = drawlist_load_entry(vm, list_off, i)
+        let current_key = drawlist_load_key(vm, current.obj)
+        let j: u64 = i
+        let placing = true
+        while placing && j > lo {
+            let previous = drawlist_load_entry(vm, list_off, j - 1u64)
+            let previous_key = drawlist_load_key(vm, previous.obj)
+            if drawlist_key_compare(previous_key, current_key) > 0i32 {
+                drawlist_store_entry(mut vm, list_off, j, previous)
+                j -= 1u64
+            } else {
+                placing = false
+            }
+        }
+        drawlist_store_entry(mut vm, list_off, j, current)
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn drawlist_sift_down(
+    mut vm: [u8],
+    list_off: u64,
+    base: u64,
+    root_start: u64,
+    end: u64,
+) {
+    let root = root_start
+    let root_entry = drawlist_load_entry(vm, list_off, base + root)
+    let root_key = drawlist_load_key(vm, root_entry.obj)
+    let running = true
+    while running {
+        let child = root * 2u64 + 1u64
+        if child > end {
+            running = false
+        } else {
+            let best_index = child
+            let best_entry = drawlist_load_entry(vm, list_off, base + child)
+            let best_key = drawlist_load_key(vm, best_entry.obj)
+            let right = child + 1u64
+            if right <= end {
+                let right_entry = drawlist_load_entry(vm, list_off, base + right)
+                let right_key = drawlist_load_key(vm, right_entry.obj)
+                if drawlist_key_compare(best_key, right_key) < 0i32 {
+                    best_index = right
+                    best_entry = right_entry
+                    best_key = right_key
+                }
+            }
+            if drawlist_key_compare(root_key, best_key) < 0i32 {
+                drawlist_store_entry(mut vm, list_off, base + root, best_entry)
+                root = best_index
+            } else {
+                running = false
+            }
+        }
+    }
+    drawlist_store_entry(mut vm, list_off, base + root, root_entry)
+}
+
+@inline
+@overflow(wrap)
+priv fn drawlist_heapsort(mut vm: [u8], list_off: u64, lo: u64, hi: u64) {
+    if hi <= lo { return }
+    let length = hi - lo + 1u64
+    let start = length / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        drawlist_sift_down(mut vm, list_off, lo, start, length - 1u64)
+    }
+    let end = length - 1u64
+    while end > 0u64 {
+        drawlist_swap_entries(mut vm, list_off, lo, lo + end)
+        end -= 1u64
+        drawlist_sift_down(mut vm, list_off, lo, 0u64, end)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn drawlist_median_of_three_key(mut vm: [u8], list_off: u64, lo: u64, hi: u64) -> DrawlistKey {
+    let mid = lo + ((hi - lo) >> 1u64)
+
+    let lo_key = drawlist_entry_key(vm, list_off, lo)
+    let mid_key = drawlist_entry_key(vm, list_off, mid)
+    if drawlist_key_compare(mid_key, lo_key) < 0i32 {
+        drawlist_swap_entries(mut vm, list_off, lo, mid)
+    }
+
+    let hi_key = drawlist_entry_key(vm, list_off, hi)
+    let lo_key_now = drawlist_entry_key(vm, list_off, lo)
+    if drawlist_key_compare(hi_key, lo_key_now) < 0i32 {
+        drawlist_swap_entries(mut vm, list_off, lo, hi)
+    }
+
+    let hi_key_now = drawlist_entry_key(vm, list_off, hi)
+    let mid_key_now = drawlist_entry_key(vm, list_off, mid)
+    if drawlist_key_compare(hi_key_now, mid_key_now) < 0i32 {
+        drawlist_swap_entries(mut vm, list_off, mid, hi)
+    }
+
+    drawlist_entry_key(vm, list_off, mid)
+}
+
+@overflow(wrap)
+pub fn native_drawlist_sort_00449fc0(mut vm: [u8], list_ea: u32, count: u32) -> i32 {
+    if count == 0u32 { return 0i32 }
+
+    let list_off = list_ea.to_u64()
+    let total_bytes = count.to_u64() << 3u64
+    if list_off + total_bytes > vm.len() { return -1i32 }
+
+    // Validate every referenced object before mutating the list, so an
+    // out-of-bounds object pointer fails cleanly without partial sorting.
+    let checked: u64 = 0u64
+    let total_entries = count.to_u64()
+    while checked < total_entries {
+        let obj = drawlist_load_be32(vm, list_off + (checked << 3u64))
+        if obj.to_u64() + DRAW_OBJ_SPAN > vm.len() { return -1i32 }
+        checked += 1u64
+    }
+
+    if count == 1u32 { return 0i32 }
+
+    let stack_lo: [u32; 64] = [0u32; 64]
+    let stack_hi: [u32; 64] = [0u32; 64]
+    let stack_depth: [u32; 64] = [0u32; 64]
+    let sp: u64 = 1u64
+    stack_lo[0] = 0u32
+    stack_hi[0] = count - 1u32
+    stack_depth[0] = 2u32 * drawlist_floor_log2(count)
+
+    while sp > 0u64 {
+        sp -= 1u64
+        let range_lo = stack_lo[sp]
+        let range_hi = stack_hi[sp]
+        let range_depth = stack_depth[sp]
+        let lo = range_lo.to_u64()
+        let hi = range_hi.to_u64()
+
+        if hi > lo {
+            let length = hi - lo + 1u64
+            if length <= DRAW_INSERTION_CUTOFF.to_u64() {
+                drawlist_insertion_sort(mut vm, list_off, lo, hi)
+            } else if range_depth == 0u32 {
+                drawlist_heapsort(mut vm, list_off, lo, hi)
+            } else {
+                let pivot_key = drawlist_median_of_three_key(mut vm, list_off, lo, hi)
+
+                // Dutch national flag 3-way partition around pivot_key.
+                let lt: i64 = lo.to_i64()
+                let scan: i64 = lt
+                let gt: i64 = hi.to_i64()
+                while scan <= gt {
+                    let entry = drawlist_load_entry(vm, list_off, scan.to_u64())
+                    let key = drawlist_load_key(vm, entry.obj)
+                    let order = drawlist_key_compare(key, pivot_key)
+                    if order < 0i32 {
+                        drawlist_swap_entries(mut vm, list_off, lt.to_u64(), scan.to_u64())
+                        lt += 1i64
+                        scan += 1i64
+                    } else if order > 0i32 {
+                        drawlist_swap_entries(mut vm, list_off, scan.to_u64(), gt.to_u64())
+                        gt -= 1i64
+                    } else {
+                        scan += 1i64
+                    }
+                }
+
+                let next_depth = range_depth - 1u32
+                let left_hi = lt - 1i64
+                if left_hi >= lo.to_i64() {
+                    if sp < DRAW_STACK_CAP {
+                        stack_lo[sp] = lo.to_u32()
+                        stack_hi[sp] = left_hi.to_u32()
+                        stack_depth[sp] = next_depth
+                        sp += 1u64
+                    } else {
+                        drawlist_heapsort(mut vm, list_off, lo, left_hi.to_u64())
+                    }
+                }
+
+                let right_lo = gt + 1i64
+                if right_lo <= hi.to_i64() {
+                    if sp < DRAW_STACK_CAP {
+                        stack_lo[sp] = right_lo.to_u32()
+                        stack_hi[sp] = range_hi
+                        stack_depth[sp] = next_depth
+                        sp += 1u64
+                    } else {
+                        drawlist_heapsort(mut vm, list_off, right_lo.to_u64(), hi)
+                    }
+                }
+            }
+        }
+    }
+
+    0i32
+}

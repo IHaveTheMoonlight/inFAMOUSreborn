@@ -1,0 +1,296 @@
+namespace infamous_game
+
+// ============================================================================
+// Portable 3D Acoustic Occlusion, Reverb Zone & Voice Priority Kernels
+// (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation audio kernels built only from portable
+// scalar std.f32 / std.u32 operations. No architecture-specific, vendor, or
+// host-endianness assumptions are made, so results are identical on every CPU
+// backend Blood targets.
+//
+//   - Acoustic occlusion LPF cutoff / linear gain estimator
+//   - Reverb-zone AABB distance weight blender (with sum normalization)
+//   - Voice-priority top-K selector (descending score, lowest index on ties)
+//
+// Every public kernel is @budget(max_heap_allocs: 0) and @overflow(wrap),
+// validates all slice bounds and input values up front, and returns -1i32
+// without modifying outputs on out-of-bounds or invalid input.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 1. Acoustic occlusion parameters
+//
+// occ  = clamp(hit_count * 0.25 + thickness_m * 0.15, 0.0, 1.0)
+// gain = 1.0 - 0.75 * occ
+// lpf  = max_lpf_hz * pow(min_lpf_hz / max_lpf_hz, occ)
+//
+// The exponential cutoff interpolation makes the low-pass frequency fall off
+// multiplicatively with occlusion rather than linearly in Hz.
+//
+// Writes [gain, lpf_hz] into out_gain_lpf2[0..2] and returns 1, or -1 on
+// invalid parameters or when out_gain_lpf2 is shorter than 2 elements.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_acoustic_occl_params(
+    hit_count: u32,
+    thickness_m: f32,
+    max_lpf_hz: f32,
+    min_lpf_hz: f32,
+    mut out_gain_lpf2: [f32],
+) -> i32 {
+    if out_gain_lpf2.len() < 2u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(thickness_m)
+        || !std.f32.is_finite(max_lpf_hz)
+        || !std.f32.is_finite(min_lpf_hz)
+        || !(thickness_m >= 0.0f32)
+        || !(min_lpf_hz > 0.0f32)
+        || !(min_lpf_hz <= max_lpf_hz)
+    {
+        return -1i32
+    }
+
+    let occ_raw = hit_count.to_f32() * 0.25f32 + thickness_m * 0.15f32
+    let occ = std.f32.clamp(occ_raw, 0.0f32, 1.0f32)
+    let gain = 1.0f32 - 0.75f32 * occ
+    let ratio = min_lpf_hz / max_lpf_hz
+    let lpf_hz = max_lpf_hz * std.f32.pow(ratio, occ)
+    if !std.f32.is_finite(gain) || !std.f32.is_finite(lpf_hz) {
+        return -1i32
+    }
+
+    out_gain_lpf2[0u64] = gain
+    out_gain_lpf2[1u64] = lpf_hz
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Private 3D point-to-AABB Euclidean distance helper (0.0 when inside).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn aco_point_aabb_dist3(
+    px: f32,
+    py: f32,
+    pz: f32,
+    minx: f32,
+    miny: f32,
+    minz: f32,
+    maxx: f32,
+    maxy: f32,
+    maxz: f32,
+) -> f32 {
+    let dx: f32 = if px < minx {
+        minx - px
+    } else if px > maxx {
+        px - maxx
+    } else {
+        0.0f32
+    }
+    let dy: f32 = if py < miny {
+        miny - py
+    } else if py > maxy {
+        py - maxy
+    } else {
+        0.0f32
+    }
+    let dz: f32 = if pz < minz {
+        minz - pz
+    } else if pz > maxz {
+        pz - maxz
+    } else {
+        0.0f32
+    }
+    std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+// ----------------------------------------------------------------------------
+// 2. Reverb zone AABB weight blender
+//
+// zones7 stores 7 floats per zone:
+//   [minx, miny, minz, maxx, maxy, maxz, fade_dist]
+// with fade_dist >= 0.0. For each zone, d is the Euclidean distance from
+// listener3 to the AABB (0.0 when inside), and the raw weight is:
+//   d == 0.0                              -> 1.0
+//   fade_dist > 1e-5 && d < fade_dist      -> 1.0 - d / fade_dist
+//   otherwise                             -> 0.0
+//
+// If the total raw weight exceeds 1.0, every weight is normalized so the sum
+// becomes 1.0. Writes zone_count weights into out_weights and returns the
+// number of zones with weight > 0.0, or -1 on invalid input / OOB.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_reverb_zone_weights(
+    listener3: [f32],
+    zones7: [f32],
+    zone_count: u32,
+    mut out_weights: [f32],
+) -> i32 {
+    if listener3.len() < 3u64 {
+        return -1i32
+    }
+    if zone_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = zone_count.to_u64()
+    if zones7.len() < n * 7u64 || out_weights.len() < n {
+        return -1i32
+    }
+
+    let lx = listener3[0u64]
+    let ly = listener3[1u64]
+    let lz = listener3[2u64]
+    if !std.f32.is_finite(lx) || !std.f32.is_finite(ly) || !std.f32.is_finite(lz) {
+        return -1i32
+    }
+
+    // Validate every zone up front so no output is written on bad input.
+    let vi: u64 = 0u64
+    while vi < n {
+        let base = vi * 7u64
+        let minx = zones7[base]
+        let miny = zones7[base + 1u64]
+        let minz = zones7[base + 2u64]
+        let maxx = zones7[base + 3u64]
+        let maxy = zones7[base + 4u64]
+        let maxz = zones7[base + 5u64]
+        let fade = zones7[base + 6u64]
+        if !std.f32.is_finite(minx)
+            || !std.f32.is_finite(miny)
+            || !std.f32.is_finite(minz)
+            || !std.f32.is_finite(maxx)
+            || !std.f32.is_finite(maxy)
+            || !std.f32.is_finite(maxz)
+            || !std.f32.is_finite(fade)
+            || !(fade >= 0.0f32)
+            || minx > maxx
+            || miny > maxy
+            || minz > maxz
+        {
+            return -1i32
+        }
+        vi += 1u64
+    }
+
+    // Pass 1: raw weights into out_weights and accumulate the total.
+    let total: f32 = 0.0f32
+    let wi: u64 = 0u64
+    while wi < n {
+        let base = wi * 7u64
+        let d = aco_point_aabb_dist3(
+            lx,
+            ly,
+            lz,
+            zones7[base],
+            zones7[base + 1u64],
+            zones7[base + 2u64],
+            zones7[base + 3u64],
+            zones7[base + 4u64],
+            zones7[base + 5u64],
+        )
+        let fade = zones7[base + 6u64]
+        let w: f32 = if d == 0.0f32 {
+            1.0f32
+        } else if fade > 1.0e-5f32 && d < fade {
+            1.0f32 - d / fade
+        } else {
+            0.0f32
+        }
+        out_weights[wi] = w
+        total = total + w
+        wi += 1u64
+    }
+
+    // Pass 2: normalize when the raw sum exceeds 1.0 and count live zones.
+    let scale: f32 = if total > 1.0f32 { 1.0f32 / total } else { 1.0f32 }
+    let active: u32 = 0u32
+    let oi: u64 = 0u64
+    while oi < n {
+        let w = out_weights[oi] * scale
+        out_weights[oi] = w
+        if w > 0.0f32 {
+            active += 1u32
+        }
+        oi += 1u64
+    }
+    active.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. Voice priority top-K selector
+//
+// Selects up to k = min(voice_count, max_active) distinct voice indices with
+// the highest finite scores[i] > 0.0, ordered by descending score with the
+// lowest voice index winning ties. Non-finite, zero, and negative scores are
+// skipped. The selection is maintained as a sorted top-K list directly inside
+// out_selected, so the kernel performs zero heap allocation.
+//
+// Returns the number of selected voices (0..=k), or -1 on OOB input.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_voice_priority_select(
+    scores: [f32],
+    voice_count: u32,
+    max_active: u32,
+    mut out_selected: [u32],
+) -> i32 {
+    if voice_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = voice_count.to_u64()
+    if scores.len() < n {
+        return -1i32
+    }
+    let k_u32 = if voice_count < max_active { voice_count } else { max_active }
+    let k = k_u32.to_u64()
+    if out_selected.len() < k {
+        return -1i32
+    }
+    if k == 0u64 {
+        return 0i32
+    }
+
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let score = scores[i]
+        if std.f32.is_finite(score) && score > 0.0f32 {
+            if count < k {
+                // Existing entries have lower indices, so insert after any
+                // entry with an equal score to keep the lower index first.
+                let pos: u64 = 0u64
+                while pos < count && scores[out_selected[pos].to_u64()] >= score {
+                    pos += 1u64
+                }
+                let shift: u64 = count
+                while shift > pos {
+                    out_selected[shift] = out_selected[shift - 1u64]
+                    shift -= 1u64
+                }
+                out_selected[pos] = i.to_u32()
+                count += 1u64
+            } else {
+                let worst = scores[out_selected[k - 1u64].to_u64()]
+                if score > worst {
+                    let pos: u64 = 0u64
+                    while pos < k && scores[out_selected[pos].to_u64()] >= score {
+                        pos += 1u64
+                    }
+                    let shift: u64 = k - 1u64
+                    while shift > pos {
+                        out_selected[shift] = out_selected[shift - 1u64]
+                        shift -= 1u64
+                    }
+                    out_selected[pos] = i.to_u32()
+                }
+            }
+        }
+        i += 1u64
+    }
+    count.to_i32()
+}

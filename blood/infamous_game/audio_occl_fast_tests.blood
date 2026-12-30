@@ -1,0 +1,604 @@
+namespace infamous_game
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// audio_occl_fast.blood
+//
+// Every test title contains "audio_occl" so
+//   blood test infamous_game -k audio_occl
+// runs the complete suite.
+//
+// Every private helper and constant in this file is prefixed with aco_t_.
+// ============================================================================
+
+@overflow(wrap)
+priv fn aco_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn aco_t_zero_occl(
+    hit_count: u32,
+    thickness_m: f32,
+    max_lpf_hz: f32,
+    min_lpf_hz: f32,
+    mut out_gain_lpf2: [f32],
+) -> i32 {
+    native_game_acoustic_occl_params(
+        hit_count,
+        thickness_m,
+        max_lpf_hz,
+        min_lpf_hz,
+        mut out_gain_lpf2,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn aco_t_zero_reverb(
+    listener3: [f32],
+    zones7: [f32],
+    zone_count: u32,
+    mut out_weights: [f32],
+) -> i32 {
+    native_game_reverb_zone_weights(listener3, zones7, zone_count, mut out_weights)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn aco_t_zero_voice(
+    scores: [f32],
+    voice_count: u32,
+    max_active: u32,
+    mut out_selected: [u32],
+) -> i32 {
+    native_game_voice_priority_select(scores, voice_count, max_active, mut out_selected)
+}
+
+// ----------------------------------------------------------------------------
+// 1. Acoustic occlusion parameters
+// ----------------------------------------------------------------------------
+
+test "audio_occl_fast acoustic occlusion unobstructed and heavy" {
+    // Unobstructed: occ = 0 -> gain = 1.0, cutoff = max_lpf_hz.
+    let open: [f32; 2] = [7.0f32, 7.0f32]
+    assert native_game_acoustic_occl_params(
+        0u32,
+        0.0f32,
+        12000.0f32,
+        800.0f32,
+        mut open,
+    ) == 1i32
+    assert aco_t_approx(open[0u64], 1.0f32, 1.0e-6f32)
+    assert aco_t_approx(open[1u64], 12000.0f32, 1.0e-2f32)
+
+    // Heavy occlusion via hit count: occ = 1 -> gain = 0.25, cutoff = min.
+    let hits: [f32; 2] = [7.0f32, 7.0f32]
+    assert native_game_acoustic_occl_params(
+        4u32,
+        0.0f32,
+        12000.0f32,
+        800.0f32,
+        mut hits,
+    ) == 1i32
+    assert aco_t_approx(hits[0u64], 0.25f32, 1.0e-6f32)
+    assert aco_t_approx(hits[1u64], 800.0f32, 1.0e-2f32)
+
+    // Heavy occlusion via thickness clamps occ at 1.0.
+    let thick: [f32; 2] = [7.0f32, 7.0f32]
+    assert native_game_acoustic_occl_params(
+        0u32,
+        100.0f32,
+        12000.0f32,
+        800.0f32,
+        mut thick,
+    ) == 1i32
+    assert aco_t_approx(thick[0u64], 0.25f32, 1.0e-6f32)
+    assert aco_t_approx(thick[1u64], 800.0f32, 1.0e-2f32)
+
+    // Partial occlusion: hit=1, thickness=2.0 -> occ = 0.25 + 0.30 = 0.55.
+    // Cutoff follows max * pow(min / max, occ), not a linear Hz blend.
+    let mid: [f32; 2] = [7.0f32, 7.0f32]
+    assert native_game_acoustic_occl_params(
+        1u32,
+        2.0f32,
+        12000.0f32,
+        800.0f32,
+        mut mid,
+    ) == 1i32
+    assert aco_t_approx(mid[0u64], 1.0f32 - 0.75f32 * 0.55f32, 1.0e-6f32)
+    let want_lpf = 12000.0f32 * std.f32.pow(800.0f32 / 12000.0f32, 0.55f32)
+    assert aco_t_approx(mid[1u64], want_lpf, 0.5f32)
+    assert mid[1u64] > 800.0f32 && mid[1u64] < 12000.0f32
+
+    // min == max is valid and keeps the cutoff fixed.
+    let fixed: [f32; 2] = [7.0f32, 7.0f32]
+    assert native_game_acoustic_occl_params(
+        2u32,
+        0.0f32,
+        4000.0f32,
+        4000.0f32,
+        mut fixed,
+    ) == 1i32
+    assert aco_t_approx(fixed[0u64], 1.0f32 - 0.75f32 * 0.5f32, 1.0e-6f32)
+    assert aco_t_approx(fixed[1u64], 4000.0f32, 1.0e-2f32)
+}
+
+test "audio_occl_fast acoustic occlusion rejects invalid input and OOB" {
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let out: [f32; 2] = [7.0f32, 9.0f32]
+
+    let short_out: [f32; 1] = [7.0f32]
+    assert native_game_acoustic_occl_params(
+        0u32,
+        0.0f32,
+        12000.0f32,
+        800.0f32,
+        mut short_out,
+    ) == -1i32
+    assert short_out[0u64] == 7.0f32
+
+    // Negative or non-finite thickness.
+    assert native_game_acoustic_occl_params(
+        0u32,
+        -0.1f32,
+        12000.0f32,
+        800.0f32,
+        mut out,
+    ) == -1i32
+    assert native_game_acoustic_occl_params(
+        0u32,
+        nan,
+        12000.0f32,
+        800.0f32,
+        mut out,
+    ) == -1i32
+    assert native_game_acoustic_occl_params(
+        0u32,
+        inf,
+        12000.0f32,
+        800.0f32,
+        mut out,
+    ) == -1i32
+
+    // Invalid cutoff bounds: must have 0 < min <= max and finite values.
+    assert native_game_acoustic_occl_params(
+        0u32,
+        0.0f32,
+        12000.0f32,
+        0.0f32,
+        mut out,
+    ) == -1i32
+    assert native_game_acoustic_occl_params(
+        0u32,
+        0.0f32,
+        12000.0f32,
+        -800.0f32,
+        mut out,
+    ) == -1i32
+    assert native_game_acoustic_occl_params(
+        0u32,
+        0.0f32,
+        800.0f32,
+        12000.0f32,
+        mut out,
+    ) == -1i32
+    assert native_game_acoustic_occl_params(
+        0u32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        mut out,
+    ) == -1i32
+    assert native_game_acoustic_occl_params(
+        0u32,
+        0.0f32,
+        -12000.0f32,
+        800.0f32,
+        mut out,
+    ) == -1i32
+    assert native_game_acoustic_occl_params(
+        0u32,
+        0.0f32,
+        nan,
+        800.0f32,
+        mut out,
+    ) == -1i32
+    assert native_game_acoustic_occl_params(
+        0u32,
+        0.0f32,
+        inf,
+        800.0f32,
+        mut out,
+    ) == -1i32
+    assert native_game_acoustic_occl_params(
+        0u32,
+        0.0f32,
+        12000.0f32,
+        nan,
+        mut out,
+    ) == -1i32
+    assert native_game_acoustic_occl_params(
+        0u32,
+        0.0f32,
+        12000.0f32,
+        inf,
+        mut out,
+    ) == -1i32
+
+    // Every rejection must leave the output untouched.
+    assert out[0u64] == 7.0f32 && out[1u64] == 9.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Reverb zone AABB weights
+// ----------------------------------------------------------------------------
+
+test "audio_occl_fast reverb zone inside fade overlap and outside" {
+    // Single zone containing the listener -> weight 1.0.
+    let l_inside: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let zone_one: [f32; 7] = [
+        -1.0f32, -1.0f32, -1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        2.0f32,
+    ]
+    let w1: [f32; 1] = [7.0f32]
+    assert native_game_reverb_zone_weights(l_inside, zone_one, 1u32, mut w1) == 1i32
+    assert aco_t_approx(w1[0u64], 1.0f32, 1.0e-6f32)
+
+    // Half-fade: listener at x = 2, box max x = 1 -> d = 1, fade = 2 -> 0.5.
+    let l_half: [f32; 3] = [2.0f32, 0.0f32, 0.0f32]
+    let w_half: [f32; 1] = [7.0f32]
+    assert native_game_reverb_zone_weights(l_half, zone_one, 1u32, mut w_half) == 1i32
+    assert aco_t_approx(w_half[0u64], 0.5f32, 1.0e-6f32)
+
+    // 3D Euclidean distance to an AABB corner, exactly half fade.
+    let zone_corner: [f32; 7] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        2.0f32 * std.f32.sqrt(3.0f32),
+    ]
+    let l_corner: [f32; 3] = [2.0f32, 2.0f32, 2.0f32]
+    let w_corner: [f32; 1] = [7.0f32]
+    assert native_game_reverb_zone_weights(l_corner, zone_corner, 1u32, mut w_corner) == 1i32
+    assert aco_t_approx(w_corner[0u64], 0.5f32, 1.0e-5f32)
+
+    // Two fully overlapping zones normalize to 0.5 / 0.5.
+    let zones_two: [f32; 14] = [
+        -1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32, 2.0f32,
+        -2.0f32, -2.0f32, -2.0f32, 2.0f32, 2.0f32, 2.0f32, 0.0f32,
+    ]
+    let w_two: [f32; 2] = [7.0f32, 7.0f32]
+    assert native_game_reverb_zone_weights(l_inside, zones_two, 2u32, mut w_two) == 2i32
+    assert aco_t_approx(w_two[0u64], 0.5f32, 1.0e-6f32)
+    assert aco_t_approx(w_two[1u64], 0.5f32, 1.0e-6f32)
+    assert aco_t_approx(w_two[0u64] + w_two[1u64], 1.0f32, 1.0e-6f32)
+
+    // Partial overlap (1.0 + 0.5 = 1.5) normalizes to 2/3 and 1/3.
+    let zones_mix: [f32; 14] = [
+        -1.0f32, -1.0f32, -1.0f32, 3.0f32, 1.0f32, 1.0f32, 2.0f32,
+        -1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32, 2.0f32,
+    ]
+    let w_mix: [f32; 2] = [7.0f32, 7.0f32]
+    assert native_game_reverb_zone_weights(l_half, zones_mix, 2u32, mut w_mix) == 2i32
+    assert aco_t_approx(w_mix[0u64], 2.0f32 / 3.0f32, 1.0e-5f32)
+    assert aco_t_approx(w_mix[1u64], 1.0f32 / 3.0f32, 1.0e-5f32)
+
+    // Sum exactly 1.0 is not rescaled.
+    let zones_half_half: [f32; 14] = [
+        -1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32, 2.0f32,
+        -1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32, 2.0f32,
+    ]
+    let w_hh: [f32; 2] = [7.0f32, 7.0f32]
+    assert native_game_reverb_zone_weights(l_half, zones_half_half, 2u32, mut w_hh) == 2i32
+    assert aco_t_approx(w_hh[0u64], 0.5f32, 1.0e-6f32)
+    assert aco_t_approx(w_hh[1u64], 0.5f32, 1.0e-6f32)
+
+    // Outside the fade distance -> 0.0 and not counted.
+    let l_far: [f32; 3] = [10.0f32, 0.0f32, 0.0f32]
+    let w_far: [f32; 1] = [7.0f32]
+    assert native_game_reverb_zone_weights(l_far, zone_one, 1u32, mut w_far) == 0i32
+    assert w_far[0u64] == 0.0f32
+
+    // Exactly at the fade boundary is outside (strict d < fade_dist).
+    let l_edge: [f32; 3] = [3.0f32, 0.0f32, 0.0f32]
+    let w_edge: [f32; 1] = [7.0f32]
+    assert native_game_reverb_zone_weights(l_edge, zone_one, 1u32, mut w_edge) == 0i32
+    assert w_edge[0u64] == 0.0f32
+
+    // fade_dist == 0: inside still 1.0, outside 0.0.
+    let zone_zero_fade: [f32; 7] = [
+        -1.0f32, -1.0f32, -1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        0.0f32,
+    ]
+    let w_zf_in: [f32; 1] = [7.0f32]
+    assert native_game_reverb_zone_weights(l_inside, zone_zero_fade, 1u32, mut w_zf_in) == 1i32
+    assert w_zf_in[0u64] == 1.0f32
+    let l_outside: [f32; 3] = [2.0f32, 0.0f32, 0.0f32]
+    let w_zf_out: [f32; 1] = [7.0f32]
+    assert native_game_reverb_zone_weights(l_outside, zone_zero_fade, 1u32, mut w_zf_out) == 0i32
+    assert w_zf_out[0u64] == 0.0f32
+
+    // Mixed active/inactive zones: only positive weights count.
+    let zones_three: [f32; 21] = [
+        -1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32, 2.0f32,
+        -1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32,
+        5.0f32, 5.0f32, 5.0f32, 6.0f32, 6.0f32, 6.0f32, 1.0f32,
+    ]
+    let w_three: [f32; 3] = [7.0f32, 7.0f32, 7.0f32]
+    assert native_game_reverb_zone_weights(l_inside, zones_three, 3u32, mut w_three) == 2i32
+    assert aco_t_approx(w_three[0u64], 0.5f32, 1.0e-6f32)
+    assert aco_t_approx(w_three[1u64], 0.5f32, 1.0e-6f32)
+    assert w_three[2u64] == 0.0f32
+
+    // Zero zones returns 0 and leaves the output untouched.
+    let w_zero: [f32; 1] = [7.0f32]
+    assert native_game_reverb_zone_weights(l_inside, zone_one, 0u32, mut w_zero) == 0i32
+    assert w_zero[0u64] == 7.0f32
+}
+
+test "audio_occl_fast reverb zone rejects invalid input and OOB" {
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let listener: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let zone: [f32; 7] = [
+        -1.0f32, -1.0f32, -1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        2.0f32,
+    ]
+    let out: [f32; 3] = [7.0f32, 8.0f32, 9.0f32]
+
+    // Listener slice too short.
+    let short_listener: [f32; 2] = [0.0f32, 0.0f32]
+    assert native_game_reverb_zone_weights(short_listener, zone, 1u32, mut out) == -1i32
+
+    // Zones slice too short for zone_count.
+    let short_zones: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    assert native_game_reverb_zone_weights(listener, short_zones, 1u32, mut out) == -1i32
+
+    // Output slice too short for zone_count.
+    let short_out: [f32; 1] = [7.0f32]
+    let two_zones: [f32; 14] = [
+        -1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32, 2.0f32,
+        -1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32, 2.0f32,
+    ]
+    assert native_game_reverb_zone_weights(listener, two_zones, 2u32, mut short_out) == -1i32
+    assert short_out[0u64] == 7.0f32
+
+    // Non-finite listener components.
+    let lx_nan: [f32; 3] = [nan, 0.0f32, 0.0f32]
+    let ly_inf: [f32; 3] = [0.0f32, inf, 0.0f32]
+    assert native_game_reverb_zone_weights(lx_nan, zone, 1u32, mut out) == -1i32
+    assert native_game_reverb_zone_weights(ly_inf, zone, 1u32, mut out) == -1i32
+
+    // Non-finite zone coordinates or fade.
+    let z_nan: [f32; 7] = [
+        nan, -1.0f32, -1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        2.0f32,
+    ]
+    let z_inf: [f32; 7] = [
+        -1.0f32, -1.0f32, -1.0f32,
+        1.0f32, 1.0f32, inf,
+        2.0f32,
+    ]
+    let z_fade_nan: [f32; 7] = [
+        -1.0f32, -1.0f32, -1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        nan,
+    ]
+    assert native_game_reverb_zone_weights(listener, z_nan, 1u32, mut out) == -1i32
+    assert native_game_reverb_zone_weights(listener, z_inf, 1u32, mut out) == -1i32
+    assert native_game_reverb_zone_weights(listener, z_fade_nan, 1u32, mut out) == -1i32
+
+    // Negative fade distance.
+    let z_neg_fade: [f32; 7] = [
+        -1.0f32, -1.0f32, -1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        -0.5f32,
+    ]
+    assert native_game_reverb_zone_weights(listener, z_neg_fade, 1u32, mut out) == -1i32
+
+    // Inverted AABB on each axis.
+    let z_bad_x: [f32; 7] = [
+        2.0f32, -1.0f32, -1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        2.0f32,
+    ]
+    let z_bad_y: [f32; 7] = [
+        -1.0f32, 2.0f32, -1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        2.0f32,
+    ]
+    let z_bad_z: [f32; 7] = [
+        -1.0f32, -1.0f32, 2.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        2.0f32,
+    ]
+    assert native_game_reverb_zone_weights(listener, z_bad_x, 1u32, mut out) == -1i32
+    assert native_game_reverb_zone_weights(listener, z_bad_y, 1u32, mut out) == -1i32
+    assert native_game_reverb_zone_weights(listener, z_bad_z, 1u32, mut out) == -1i32
+
+    // Invalid second zone must reject before modifying any output.
+    let zones_bad_second: [f32; 14] = [
+        -1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32, 2.0f32,
+        1.0f32, -1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 2.0f32,
+    ]
+    assert native_game_reverb_zone_weights(listener, zones_bad_second, 2u32, mut out) == -1i32
+
+    // Every rejection must leave the output untouched.
+    assert out[0u64] == 7.0f32 && out[1u64] == 8.0f32 && out[2u64] == 9.0f32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Voice priority top-K selection
+// ----------------------------------------------------------------------------
+
+test "audio_occl_fast voice priority selects top K and filters invalid scores" {
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let neg_inf = std.f32.from_bits(0xFF800000u32)
+    let scores: [f32; 9] = [
+        0.2f32, 0.9f32, 0.5f32, 0.9f32, 0.0f32, -1.0f32, nan, inf, 0.5f32,
+    ]
+
+    // Top 4: 0.9 at 1 and 3 (ties -> lower index first), 0.5 at 2 and 8.
+    let out4: [u32; 9] = [77u32; 9]
+    assert native_game_voice_priority_select(scores, 9u32, 4u32, mut out4) == 4i32
+    assert out4[0u64] == 1u32
+    assert out4[1u64] == 3u32
+    assert out4[2u64] == 2u32
+    assert out4[3u64] == 8u32
+    assert out4[4u64] == 77u32
+
+    // Top 3 truncates the lowest selected entry.
+    let out3: [u32; 9] = [77u32; 9]
+    assert native_game_voice_priority_select(scores, 9u32, 3u32, mut out3) == 3i32
+    assert out3[0u64] == 1u32
+    assert out3[1u64] == 3u32
+    assert out3[2u64] == 2u32
+    assert out3[3u64] == 77u32
+
+    // max_active larger than voice_count clamps k to voice_count; only the
+    // five valid positive finite voices are returned, in order.
+    let out9: [u32; 9] = [77u32; 9]
+    assert native_game_voice_priority_select(scores, 9u32, 10u32, mut out9) == 5i32
+    assert out9[0u64] == 1u32
+    assert out9[1u64] == 3u32
+    assert out9[2u64] == 2u32
+    assert out9[3u64] == 8u32
+    assert out9[4u64] == 0u32
+    assert out9[5u64] == 77u32
+
+    // max_active == 0 returns 0 without touching the output.
+    let out0: [u32; 3] = [77u32; 3]
+    assert native_game_voice_priority_select(scores, 9u32, 0u32, mut out0) == 0i32
+    assert out0[0u64] == 77u32 && out0[1u64] == 77u32 && out0[2u64] == 77u32
+
+    // voice_count == 0 returns 0 without touching the output.
+    let out_empty: [u32; 2] = [77u32; 2]
+    assert native_game_voice_priority_select(scores, 0u32, 5u32, mut out_empty) == 0i32
+    assert out_empty[0u64] == 77u32 && out_empty[1u64] == 77u32
+
+    // All invalid scores are excluded.
+    let invalid_scores: [f32; 5] = [0.0f32, -0.5f32, nan, inf, neg_inf]
+    let out_invalid: [u32; 3] = [77u32; 3]
+    assert native_game_voice_priority_select(
+        invalid_scores,
+        5u32,
+        3u32,
+        mut out_invalid,
+    ) == 0i32
+    assert out_invalid[0u64] == 77u32
+    assert out_invalid[1u64] == 77u32
+    assert out_invalid[2u64] == 77u32
+
+    // Ties keep the lowest voice index.
+    let ties: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let out_ties: [u32; 2] = [77u32; 2]
+    assert native_game_voice_priority_select(ties, 3u32, 2u32, mut out_ties) == 2i32
+    assert out_ties[0u64] == 0u32 && out_ties[1u64] == 1u32
+
+    // A lower-scored tail voice never displaces a higher-scored earlier one,
+    // while a higher-scored later voice replaces the current worst.
+    let replace_scores: [f32; 4] = [0.4f32, 0.8f32, 0.2f32, 0.9f32]
+    let out_replace: [u32; 2] = [77u32; 2]
+    assert native_game_voice_priority_select(
+        replace_scores,
+        4u32,
+        2u32,
+        mut out_replace,
+    ) == 2i32
+    assert out_replace[0u64] == 3u32 && out_replace[1u64] == 1u32
+
+    // Entries beyond voice_count are ignored.
+    let extra_scores: [f32; 3] = [0.1f32, 0.2f32, 100.0f32]
+    let out_extra: [u32; 2] = [77u32; 2]
+    assert native_game_voice_priority_select(
+        extra_scores,
+        2u32,
+        2u32,
+        mut out_extra,
+    ) == 2i32
+    assert out_extra[0u64] == 1u32 && out_extra[1u64] == 0u32
+}
+
+test "audio_occl_fast voice priority rejects OOB without modifying output" {
+    let scores: [f32; 3] = [0.5f32, 0.4f32, 0.3f32]
+    let out: [u32; 2] = [77u32; 2]
+
+    // scores.len() < voice_count.
+    assert native_game_voice_priority_select(scores, 4u32, 2u32, mut out) == -1i32
+    assert out[0u64] == 77u32 && out[1u64] == 77u32
+
+    // out_selected.len() < min(voice_count, max_active).
+    let short_out: [u32; 1] = [77u32]
+    assert native_game_voice_priority_select(scores, 3u32, 2u32, mut short_out) == -1i32
+    assert short_out[0u64] == 77u32
+
+    // A short output is rejected even if fewer valid voices exist.
+    let mostly_invalid: [f32; 3] = [0.0f32, -1.0f32, 0.0f32]
+    let short_out2: [u32; 1] = [77u32]
+    assert native_game_voice_priority_select(
+        mostly_invalid,
+        3u32,
+        2u32,
+        mut short_out2,
+    ) == -1i32
+    assert short_out2[0u64] == 77u32
+
+    // Valid call with max_active == 0 still succeeds with any out length.
+    let zero_out: [u32; 1] = [77u32]
+    assert native_game_voice_priority_select(scores, 3u32, 0u32, mut zero_out) == 0i32
+    assert zero_out[0u64] == 77u32
+}
+
+// ----------------------------------------------------------------------------
+// 4. Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "audio_occl_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // Acoustic occlusion.
+    let occ: [f32; 2] = [0.0f32, 0.0f32]
+    assert aco_t_zero_occl(4u32, 0.0f32, 12000.0f32, 800.0f32, mut occ) == 1i32
+    assert aco_t_approx(occ[0u64], 0.25f32, 1.0e-6f32)
+    assert aco_t_approx(occ[1u64], 800.0f32, 1.0e-2f32)
+
+    // Reverb zone weights.
+    let listener: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let zone: [f32; 7] = [
+        -1.0f32, -1.0f32, -1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        2.0f32,
+    ]
+    let weights: [f32; 1] = [0.0f32]
+    assert aco_t_zero_reverb(listener, zone, 1u32, mut weights) == 1i32
+    assert aco_t_approx(weights[0u64], 1.0f32, 1.0e-6f32)
+
+    // Voice priority.
+    let scores: [f32; 3] = [0.3f32, 0.9f32, 0.5f32]
+    let selected: [u32; 2] = [0u32; 2]
+    assert aco_t_zero_voice(scores, 3u32, 2u32, mut selected) == 2i32
+    assert selected[0u64] == 1u32 && selected[1u64] == 2u32
+
+    // Rejection paths also stay allocation-free.
+    let bad_occ: [f32; 2] = [0.0f32, 0.0f32]
+    assert aco_t_zero_occl(0u32, -1.0f32, 12000.0f32, 800.0f32, mut bad_occ) == -1i32
+    let bad_zone: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let bad_weights: [f32; 1] = [0.0f32]
+    assert aco_t_zero_reverb(listener, bad_zone, 1u32, mut bad_weights) == -1i32
+    let bad_selected: [u32; 1] = [0u32]
+    assert aco_t_zero_voice(scores, 4u32, 2u32, mut bad_selected) == -1i32
+}

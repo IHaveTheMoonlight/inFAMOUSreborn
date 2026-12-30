@@ -1,0 +1,1005 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for depth_stencil_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn ds_fast_t_bits_eq(a: f32, b: f32) -> bool {
+    std.f32.to_bits(a) == std.f32.to_bits(b)
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_fast_t_write_be16(mut buf: [u8], off: u64, value: u16) {
+    std.bytes.store_u16_be_slice(mut buf, off, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_fast_t_write_be32(mut buf: [u8], off: u64, value: u32) {
+    std.bytes.store_u32_be_slice(mut buf, off, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_fast_t_z24s8_ref(word: u32) -> f32 {
+    (word >> 8u32).to_f32() / RSX_Z24_MAX.to_f32()
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_fast_t_d16_ref(v: u16) -> f32 {
+    v.to_f32() / RSX_D16_MAX.to_f32()
+}
+
+priv fn ds_fast_t_all_u8_eq(buf: [u8], expected: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != expected {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ds_fast_t_all_f32_eq(buf: [f32], expected: f32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if !ds_fast_t_bits_eq(buf[i], expected) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_fast_t_key_field(key: u64, shift: u32, mask: u64) -> u64 {
+    (key >> shift.to_u64()) & mask
+}
+
+// ----------------------------------------------------------------------------
+// Z24S8 big-endian unpack
+// ----------------------------------------------------------------------------
+
+test "depth_stencil z24s8 unpack min/mid/max, counts and sentinels" {
+    let words: [u32; 64] = [0u32; 64]
+    let k: u64 = 0u64
+    while k < 64u64 {
+        words[k] = ((k * 2654435761u64 + 0x12345678u64) & 0xFFFFFFFFu64).to_u32()
+        k += 1u64
+    }
+    words[0] = 0x00000000u32  // depth min, stencil 0
+    words[1] = 0x000000FFu32  // depth min, stencil max
+    words[2] = 0xFFFFFF00u32  // depth max, stencil 0
+    words[3] = 0xFFFFFFFFu32  // depth max, stencil max
+    words[4] = 0x80000080u32  // depth mid, stencil 0x80
+    words[5] = 0x7FFFFF7Fu32  // depth just below mid
+    words[6] = 0x12345678u32
+    words[7] = 0xABCDEF01u32
+
+    let src: [u8; 256] = [0u8; 256]
+    k = 0u64
+    while k < 64u64 {
+        ds_fast_t_write_be32(mut src, k * 4u64, words[k])
+        k += 1u64
+    }
+
+    let counts: [u32; 10] = [0u32, 1u32, 3u32, 4u32, 5u32, 7u32, 15u32, 16u32, 17u32, 64u32]
+    let c: u64 = 0u64
+    while c < counts.len() {
+        let count = counts[c]
+        let dst_f: [f32; 64] = [123.5f32; 64]
+        let dst_s: [u8; 64] = [0xA5u8; 64]
+        let rc = native_rsx_unpack_z24s8_be_to_f32_u8(src, mut dst_f, mut dst_s, count)
+        assert rc == count.to_i32()
+        let j: u64 = 0u64
+        while j < count.to_u64() {
+            assert ds_fast_t_bits_eq(dst_f[j], ds_fast_t_z24s8_ref(words[j]))
+            assert dst_s[j] == (words[j] & 0xFFu32).to_u8()
+            j += 1u64
+        }
+        while j < 64u64 {
+            assert ds_fast_t_bits_eq(dst_f[j], 123.5f32)
+            assert dst_s[j] == 0xA5u8
+            j += 1u64
+        }
+        c += 1u64
+    }
+
+    // Explicit min/mid/max depth values and stencil split.
+    let edge_f: [f32; 8] = [0.0f32; 8]
+    let edge_s: [u8; 8] = [0u8; 8]
+    assert native_rsx_unpack_z24s8_be_to_f32_u8(src, mut edge_f, mut edge_s, 8u32) == 8i32
+    assert ds_fast_t_bits_eq(edge_f[0], 0.0f32)
+    assert ds_fast_t_bits_eq(edge_f[1], 0.0f32)
+    assert ds_fast_t_bits_eq(edge_f[2], 1.0f32)
+    assert ds_fast_t_bits_eq(edge_f[3], 1.0f32)
+    assert ds_fast_t_bits_eq(edge_f[4], ds_fast_t_z24s8_ref(0x80000080u32))
+    assert ds_fast_t_bits_eq(edge_f[5], ds_fast_t_z24s8_ref(0x7FFFFF7Fu32))
+    assert ds_fast_t_bits_eq(edge_f[6], ds_fast_t_z24s8_ref(0x12345678u32))
+    assert ds_fast_t_bits_eq(edge_f[7], ds_fast_t_z24s8_ref(0xABCDEF01u32))
+    assert edge_s[0] == 0u8
+    assert edge_s[1] == 0xFFu8
+    assert edge_s[2] == 0u8
+    assert edge_s[3] == 0xFFu8
+    assert edge_s[4] == 0x80u8
+    assert edge_s[5] == 0x7Fu8
+    assert edge_s[6] == 0x78u8
+    assert edge_s[7] == 0x01u8
+}
+
+test "depth_stencil z24s8 unpack rejects OOB without writes" {
+    let src16: [u8; 16] = [0u8; 16]
+    let src15: [u8; 15] = [0u8; 15]
+    let dst_f4: [f32; 4] = [9.5f32; 4]
+    let dst_s4: [u8; 4] = [0x5Au8; 4]
+
+    // Source too short for 4 pixels.
+    assert native_rsx_unpack_z24s8_be_to_f32_u8(src15, mut dst_f4, mut dst_s4, 4u32) == -1i32
+    assert ds_fast_t_all_f32_eq(dst_f4, 9.5f32)
+    assert ds_fast_t_all_u8_eq(dst_s4, 0x5Au8)
+
+    // Destination f32 slice too short.
+    let dst_f3: [f32; 3] = [9.5f32; 3]
+    assert native_rsx_unpack_z24s8_be_to_f32_u8(src16, mut dst_f3, mut dst_s4, 4u32) == -1i32
+    assert ds_fast_t_all_f32_eq(dst_f3, 9.5f32)
+    assert ds_fast_t_all_u8_eq(dst_s4, 0x5Au8)
+
+    // Destination stencil slice too short.
+    let dst_s3: [u8; 3] = [0x5Au8; 3]
+    assert native_rsx_unpack_z24s8_be_to_f32_u8(src16, mut dst_f4, mut dst_s3, 4u32) == -1i32
+    assert ds_fast_t_all_f32_eq(dst_f4, 9.5f32)
+    assert ds_fast_t_all_u8_eq(dst_s3, 0x5Au8)
+
+    // Count beyond i32 return range.
+    assert native_rsx_unpack_z24s8_be_to_f32_u8(src16, mut dst_f4, mut dst_s4, 0x80000000u32) == -1i32
+    assert ds_fast_t_all_f32_eq(dst_f4, 9.5f32)
+    assert ds_fast_t_all_u8_eq(dst_s4, 0x5Au8)
+
+    // Trailing partial bytes: 3 pixels fit in 15 bytes, 4 do not.
+    let ok_f3: [f32; 3] = [0.0f32; 3]
+    let ok_s3: [u8; 3] = [0u8; 3]
+    assert native_rsx_unpack_z24s8_be_to_f32_u8(src15, mut ok_f3, mut ok_s3, 3u32) == 3i32
+    assert native_rsx_unpack_z24s8_be_to_f32_u8(src15, mut dst_f4, mut dst_s4, 4u32) == -1i32
+    assert ds_fast_t_all_f32_eq(dst_f4, 9.5f32)
+
+    // Exact fit succeeds (4 pixels = 16 bytes).
+    let exact_f: [f32; 4] = [0.0f32; 4]
+    let exact_s: [u8; 4] = [0u8; 4]
+    assert native_rsx_unpack_z24s8_be_to_f32_u8(src16, mut exact_f, mut exact_s, 4u32) == 4i32
+}
+
+// ----------------------------------------------------------------------------
+// D16 big-endian unpack
+// ----------------------------------------------------------------------------
+
+test "depth_stencil d16 unpack min/mid/max, counts and sentinels" {
+    let vals: [u16; 64] = [0u16; 64]
+    let k: u64 = 0u64
+    while k < 64u64 {
+        vals[k] = ((k * 40503u64 + 0x1234u64) & 0xFFFFu64).to_u16()
+        k += 1u64
+    }
+    vals[0] = 0x0000u16
+    vals[1] = 0x0001u16
+    vals[2] = 0x7FFFu16
+    vals[3] = 0x8000u16
+    vals[4] = 0x8001u16
+    vals[5] = 0xFFFEu16
+    vals[6] = 0xFFFFu16
+    vals[7] = 0x1234u16
+
+    let src: [u8; 128] = [0u8; 128]
+    k = 0u64
+    while k < 64u64 {
+        ds_fast_t_write_be16(mut src, k * 2u64, vals[k])
+        k += 1u64
+    }
+
+    let counts: [u32; 13] = [
+        0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 8u32, 9u32,
+        15u32, 16u32, 17u32, 64u32,
+    ]
+    let c: u64 = 0u64
+    while c < counts.len() {
+        let count = counts[c]
+        let dst: [f32; 64] = [77.25f32; 64]
+        let rc = native_rsx_unpack_d16_be_to_f32(src, mut dst, count)
+        assert rc == count.to_i32()
+        let j: u64 = 0u64
+        while j < count.to_u64() {
+            assert ds_fast_t_bits_eq(dst[j], ds_fast_t_d16_ref(vals[j]))
+            j += 1u64
+        }
+        while j < 64u64 {
+            assert ds_fast_t_bits_eq(dst[j], 77.25f32)
+            j += 1u64
+        }
+        c += 1u64
+    }
+
+    let edge: [f32; 8] = [0.0f32; 8]
+    assert native_rsx_unpack_d16_be_to_f32(src, mut edge, 8u32) == 8i32
+    assert ds_fast_t_bits_eq(edge[0], 0.0f32)
+    assert ds_fast_t_bits_eq(edge[1], 1.0f32 / 65535.0f32)
+    assert ds_fast_t_bits_eq(edge[2], 32767.0f32 / 65535.0f32)
+    assert ds_fast_t_bits_eq(edge[3], 32768.0f32 / 65535.0f32)
+    assert ds_fast_t_bits_eq(edge[4], 32769.0f32 / 65535.0f32)
+    assert ds_fast_t_bits_eq(edge[5], 65534.0f32 / 65535.0f32)
+    assert ds_fast_t_bits_eq(edge[6], 1.0f32)
+    assert ds_fast_t_bits_eq(edge[7], ds_fast_t_d16_ref(0x1234u16))
+}
+
+test "depth_stencil d16 unpack rejects OOB without writes" {
+    let src8: [u8; 8] = [0u8; 8]
+    let src7: [u8; 7] = [0u8; 7]
+    let dst4: [f32; 4] = [6.5f32; 4]
+
+    // Source too short for 5 pixels.
+    assert native_rsx_unpack_d16_be_to_f32(src8, mut dst4, 5u32) == -1i32
+    assert ds_fast_t_all_f32_eq(dst4, 6.5f32)
+
+    // Destination too short for 4 pixels.
+    let dst3: [f32; 3] = [6.5f32; 3]
+    assert native_rsx_unpack_d16_be_to_f32(src8, mut dst3, 4u32) == -1i32
+    assert ds_fast_t_all_f32_eq(dst3, 6.5f32)
+
+    // Count beyond i32 return range.
+    assert native_rsx_unpack_d16_be_to_f32(src8, mut dst4, 0x80000000u32) == -1i32
+    assert ds_fast_t_all_f32_eq(dst4, 6.5f32)
+
+    // Trailing odd byte: 3 values fit in 7 bytes, 4 do not.
+    let ok3: [f32; 3] = [0.0f32; 3]
+    assert native_rsx_unpack_d16_be_to_f32(src7, mut ok3, 3u32) == 3i32
+    assert native_rsx_unpack_d16_be_to_f32(src7, mut dst4, 4u32) == -1i32
+    assert ds_fast_t_all_f32_eq(dst4, 6.5f32)
+
+    // Exact fit succeeds.
+    let exact: [f32; 4] = [0.0f32; 4]
+    assert native_rsx_unpack_d16_be_to_f32(src8, mut exact, 4u32) == 4i32
+}
+
+// ----------------------------------------------------------------------------
+// Clear-rect u32 SIMD fill
+// ----------------------------------------------------------------------------
+
+test "depth_stencil clear_rect full surface, sub-rect preservation and tails" {
+    // Full 12x8 surface, tightly packed pitch 48.
+    let full: [u8; 384] = [0xCCu8; 384]
+    let rc_full = native_rsx_clear_rect_u32_simd(
+        mut full,
+        48u32,
+        0u32,
+        0u32,
+        12u32,
+        8u32,
+        0x11223344u32,
+    )
+    assert rc_full == 96i32
+    let p: u64 = 0u64
+    while p < 96u64 {
+        assert std.bytes.load_u32_le(full, p * 4u64) == 0x11223344u32
+        p += 1u64
+    }
+
+    // Padded 10x6 surface (pitch 48) with a sub-rect at x=2,y=1,w=5,h=3.
+    let sub: [u8; 288] = [0xA5u8; 288]
+    let rc_sub = native_rsx_clear_rect_u32_simd(
+        mut sub,
+        48u32,
+        2u32,
+        1u32,
+        5u32,
+        3u32,
+        0xDEADBEEFu32,
+    )
+    assert rc_sub == 15i32
+    let yy: u32 = 0u32
+    while yy < 6u32 {
+        let xx: u32 = 0u32
+        while xx < 10u32 {
+            let off = yy.to_u64() * 48u64 + xx.to_u64() * 4u64
+            let in_rect = yy >= 1u32 && yy < 4u32 && xx >= 2u32 && xx < 7u32
+            if in_rect {
+                assert std.bytes.load_u32_le(sub, off) == 0xDEADBEEFu32
+            } else {
+                let b: u64 = 0u64
+                while b < 4u64 {
+                    assert sub[off + b] == 0xA5u8
+                    b += 1u64
+                }
+            }
+            xx += 1u32
+        }
+        // Two padding columns (8 bytes) after the 10-pixel row.
+        let pad_off = yy.to_u64() * 48u64 + 40u64
+        let pb: u64 = 0u64
+        while pb < 8u64 {
+            assert sub[pad_off + pb] == 0xA5u8
+            pb += 1u64
+        }
+        yy += 1u32
+    }
+    // Bytes beyond the 6 pitched rows stay untouched.
+    let beyond = 6u64 * 48u64
+    while beyond < 288u64 {
+        assert sub[beyond] == 0xA5u8
+        beyond += 1u64
+    }
+
+    // Exercise 64-byte unroll (16 pixels), single u32x4 chunk and scalar tail.
+    let widths: [u32; 5] = [1u32, 4u32, 5u32, 16u32, 20u32]
+    let wi: u64 = 0u64
+    while wi < widths.len() {
+        let w = widths[wi]
+        let pitch = w * 4u32
+        let dst: [u8; 160] = [0x3Cu8; 160]
+        let rc = native_rsx_clear_rect_u32_simd(
+            mut dst,
+            pitch,
+            0u32,
+            0u32,
+            w,
+            2u32,
+            0xCAFEBABEu32,
+        )
+        assert rc == (w * 2u32).to_i32()
+        let pixels = w.to_u64() * 2u64
+        let pi: u64 = 0u64
+        while pi < pixels {
+            assert std.bytes.load_u32_le(dst, pi * 4u64) == 0xCAFEBABEu32
+            pi += 1u64
+        }
+        let bi = pixels * 4u64
+        while bi < 160u64 {
+            assert dst[bi] == 0x3Cu8
+            bi += 1u64
+        }
+        wi += 1u64
+    }
+
+    // Empty rects are no-ops.
+    let empty: [u8; 64] = [0x99u8; 64]
+    assert native_rsx_clear_rect_u32_simd(
+        mut empty,
+        16u32,
+        0u32,
+        0u32,
+        0u32,
+        4u32,
+        0xFFFFFFFFu32,
+    ) == 0i32
+    assert native_rsx_clear_rect_u32_simd(
+        mut empty,
+        16u32,
+        0u32,
+        0u32,
+        4u32,
+        0u32,
+        0xFFFFFFFFu32,
+    ) == 0i32
+    assert ds_fast_t_all_u8_eq(empty, 0x99u8)
+}
+
+test "depth_stencil clear_rect rejects invalid pitch, x overflow and OOB" {
+    let dst64: [u8; 64] = [0xA5u8; 64]
+
+    // Pitch smaller than the row bytes.
+    assert native_rsx_clear_rect_u32_simd(
+        mut dst64,
+        12u32,
+        0u32,
+        0u32,
+        4u32,
+        1u32,
+        0x12345678u32,
+    ) == -1i32
+    assert ds_fast_t_all_u8_eq(dst64, 0xA5u8)
+
+    // x * 4 + w * 4 exceeds pitch (would cross into the next row).
+    assert native_rsx_clear_rect_u32_simd(
+        mut dst64,
+        16u32,
+        2u32,
+        0u32,
+        4u32,
+        1u32,
+        0x12345678u32,
+    ) == -1i32
+    assert ds_fast_t_all_u8_eq(dst64, 0xA5u8)
+
+    // Last row ends past the destination slice.
+    assert native_rsx_clear_rect_u32_simd(
+        mut dst64,
+        16u32,
+        0u32,
+        4u32,
+        4u32,
+        1u32,
+        0x12345678u32,
+    ) == -1i32
+    assert ds_fast_t_all_u8_eq(dst64, 0xA5u8)
+    assert native_rsx_clear_rect_u32_simd(
+        mut dst64,
+        16u32,
+        0u32,
+        3u32,
+        4u32,
+        2u32,
+        0x12345678u32,
+    ) == -1i32
+    assert ds_fast_t_all_u8_eq(dst64, 0xA5u8)
+
+    // Last row ends past the destination slice: pitch 20, 4 rows needs
+    // (4 - 1) * 20 + 16 = 76 bytes; 75 is one short.
+    let dst75: [u8; 75] = [0x5Au8; 75]
+    assert native_rsx_clear_rect_u32_simd(
+        mut dst75,
+        20u32,
+        0u32,
+        0u32,
+        4u32,
+        4u32,
+        0x11111111u32,
+    ) == -1i32
+    assert ds_fast_t_all_u8_eq(dst75, 0x5Au8)
+
+    // Horizontal offset pushes the last-row span past the slice end.
+    let dst76: [u8; 76] = [0x5Au8; 76]
+    assert native_rsx_clear_rect_u32_simd(
+        mut dst76,
+        20u32,
+        1u32,
+        0u32,
+        4u32,
+        4u32,
+        0x11111111u32,
+    ) == -1i32
+    assert ds_fast_t_all_u8_eq(dst76, 0x5Au8)
+
+    // Exact 76-byte buffer succeeds for 4 rows at pitch 20.
+    let dst76_ok: [u8; 76] = [0u8; 76]
+    assert native_rsx_clear_rect_u32_simd(
+        mut dst76_ok,
+        20u32,
+        0u32,
+        0u32,
+        4u32,
+        4u32,
+        0x11111111u32,
+    ) == 16i32
+    assert std.bytes.load_u32_le(dst76_ok, 0u64) == 0x11111111u32
+    assert std.bytes.load_u32_le(dst76_ok, 72u64) == 0x11111111u32
+
+    // Huge dimensions reject without overflowing the row-offset multiply.
+    let dst_big: [u8; 64] = [0x6Bu8; 64]
+    assert native_rsx_clear_rect_u32_simd(
+        mut dst_big,
+        0xFFFFFFFFu32,
+        0u32,
+        0xFFFFFFFFu32,
+        1u32,
+        0xFFFFFFFFu32,
+        0x22222222u32,
+    ) == -1i32
+    assert ds_fast_t_all_u8_eq(dst_big, 0x6Bu8)
+    assert native_rsx_clear_rect_u32_simd(
+        mut dst_big,
+        0xFFFFFFFFu32,
+        0u32,
+        0u32,
+        0x40000000u32,
+        1u32,
+        0x22222222u32,
+    ) == -1i32
+    assert ds_fast_t_all_u8_eq(dst_big, 0x6Bu8)
+    assert native_rsx_clear_rect_u32_simd(
+        mut dst_big,
+        16u32,
+        0xFFFFFFFFu32,
+        0u32,
+        1u32,
+        1u32,
+        0x22222222u32,
+    ) == -1i32
+    assert ds_fast_t_all_u8_eq(dst_big, 0x6Bu8)
+}
+
+// ----------------------------------------------------------------------------
+// Canonical depth/stencil PSO key
+// ----------------------------------------------------------------------------
+
+test "depth_stencil pack key fields, op codes and canonical normalization" {
+    let cmps: [u32; 8] = [
+        RSX_CMP_NEVER,
+        RSX_CMP_LESS,
+        RSX_CMP_EQUAL,
+        RSX_CMP_LEQUAL,
+        RSX_CMP_GREATER,
+        RSX_CMP_NOTEQUAL,
+        RSX_CMP_GEQUAL,
+        RSX_CMP_ALWAYS,
+    ]
+    let ops: [u32; 8] = [
+        RSX_STENCIL_ZERO,
+        RSX_STENCIL_KEEP,
+        RSX_STENCIL_REPLACE,
+        RSX_STENCIL_INCR,
+        RSX_STENCIL_DECR,
+        RSX_STENCIL_INVERT,
+        RSX_STENCIL_INCR_WRAP,
+        RSX_STENCIL_DECR_WRAP,
+    ]
+    let op_codes: [u32; 8] = [0u32, 1u32, 2u32, 3u32, 4u32, 11u32, 8u32, 9u32]
+
+    // Active depth + stencil key field round-trip.
+    let key = native_rsx_pack_depth_stencil_key(
+        1u32,
+        1u32,
+        RSX_CMP_LESS,
+        1u32,
+        RSX_CMP_GEQUAL,
+        RSX_STENCIL_KEEP,
+        RSX_STENCIL_REPLACE,
+        RSX_STENCIL_INCR,
+        0xFFu32,
+        0x0Fu32,
+    )
+    assert ds_fast_t_key_field(key, RSX_DS_KEY_DEPTH_TEST_SHIFT, 1u64) == 1u64
+    assert ds_fast_t_key_field(key, RSX_DS_KEY_DEPTH_WRITE_SHIFT, 1u64) == 1u64
+    assert ds_fast_t_key_field(
+        key,
+        RSX_DS_KEY_DEPTH_FUNC_SHIFT,
+        RSX_DS_KEY_DEPTH_FUNC_MASK.to_u64(),
+    ) == (RSX_CMP_LESS & 7u32).to_u64()
+    assert ds_fast_t_key_field(key, RSX_DS_KEY_STENCIL_EN_SHIFT, 1u64) == 1u64
+    assert ds_fast_t_key_field(
+        key,
+        RSX_DS_KEY_SFUNC_SHIFT,
+        RSX_DS_KEY_SFUNC_MASK.to_u64(),
+    ) == (RSX_CMP_GEQUAL & 7u32).to_u64()
+    assert ds_fast_t_key_field(key, RSX_DS_KEY_SFAIL_SHIFT, 0xFu64) == 1u64
+    assert ds_fast_t_key_field(key, RSX_DS_KEY_ZFAIL_SHIFT, 0xFu64) == 2u64
+    assert ds_fast_t_key_field(key, RSX_DS_KEY_ZPASS_SHIFT, 0xFu64) == 3u64
+    assert ds_fast_t_key_field(key, RSX_DS_KEY_SREAD_MASK_SHIFT, 0xFFu64) == 0xFFu64
+    assert ds_fast_t_key_field(key, RSX_DS_KEY_SWRITE_MASK_SHIFT, 0xFFu64) == 0x0Fu64
+    assert (key >> RSX_DS_KEY_BITS.to_u64()) == 0u64
+
+    // Every compare function round-trips through depth and stencil fields.
+    let ci: u64 = 0u64
+    while ci < 8u64 {
+        let f = cmps[ci]
+        let kd = native_rsx_pack_depth_stencil_key(
+            1u32,
+            0u32,
+            f,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+        )
+        assert ds_fast_t_key_field(
+            kd,
+            RSX_DS_KEY_DEPTH_FUNC_SHIFT,
+            RSX_DS_KEY_DEPTH_FUNC_MASK.to_u64(),
+        ) == (f & 7u32).to_u64()
+        let ks = native_rsx_pack_depth_stencil_key(
+            0u32,
+            0u32,
+            0u32,
+            1u32,
+            f,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+        )
+        assert ds_fast_t_key_field(
+            ks,
+            RSX_DS_KEY_SFUNC_SHIFT,
+            RSX_DS_KEY_SFUNC_MASK.to_u64(),
+        ) == (f & 7u32).to_u64()
+        ci += 1u64
+    }
+
+    // Every stencil op maps to a distinct canonical code.
+    let oi: u64 = 0u64
+    while oi < 8u64 {
+        let op = ops[oi]
+        let ko = native_rsx_pack_depth_stencil_key(
+            0u32,
+            0u32,
+            0u32,
+            1u32,
+            RSX_CMP_ALWAYS,
+            op,
+            op,
+            op,
+            0xFFu32,
+            0xFFu32,
+        )
+        assert ds_fast_t_key_field(ko, RSX_DS_KEY_SFAIL_SHIFT, 0xFu64) == op_codes[oi].to_u64()
+        assert ds_fast_t_key_field(ko, RSX_DS_KEY_ZFAIL_SHIFT, 0xFu64) == op_codes[oi].to_u64()
+        assert ds_fast_t_key_field(ko, RSX_DS_KEY_ZPASS_SHIFT, 0xFu64) == op_codes[oi].to_u64()
+        let oj: u64 = 0u64
+        while oj < oi {
+            let op2 = ops[oj]
+            let ko2 = native_rsx_pack_depth_stencil_key(
+                0u32,
+                0u32,
+                0u32,
+                1u32,
+                RSX_CMP_ALWAYS,
+                op2,
+                op2,
+                op2,
+                0xFFu32,
+                0xFFu32,
+            )
+            assert ko != ko2
+            oj += 1u64
+        }
+        oi += 1u64
+    }
+
+    // Disabled depth canonicalizes depth_write/depth_func to zero.
+    let ref_d_off = native_rsx_pack_depth_stencil_key(
+        0u32,
+        0u32,
+        0u32,
+        1u32,
+        RSX_CMP_LESS,
+        RSX_STENCIL_REPLACE,
+        RSX_STENCIL_INCR,
+        RSX_STENCIL_DECR,
+        0xAAu32,
+        0x55u32,
+    )
+    let dw_variants: [u32; 5] = [0u32, 1u32, 2u32, 0x80000000u32, 0xFFFFFFFFu32]
+    let di: u64 = 0u64
+    while di < 5u64 {
+        let ki = native_rsx_pack_depth_stencil_key(
+            0u32,
+            dw_variants[di],
+            cmps[di],
+            1u32,
+            RSX_CMP_LESS,
+            RSX_STENCIL_REPLACE,
+            RSX_STENCIL_INCR,
+            RSX_STENCIL_DECR,
+            0xAAu32,
+            0x55u32,
+        )
+        assert ki == ref_d_off
+        assert ds_fast_t_key_field(ki, RSX_DS_KEY_DEPTH_TEST_SHIFT, 1u64) == 0u64
+        assert ds_fast_t_key_field(ki, RSX_DS_KEY_DEPTH_WRITE_SHIFT, 1u64) == 0u64
+        assert ds_fast_t_key_field(
+            ki,
+            RSX_DS_KEY_DEPTH_FUNC_SHIFT,
+            RSX_DS_KEY_DEPTH_FUNC_MASK.to_u64(),
+        ) == 0u64
+        di += 1u64
+    }
+
+    // Disabled stencil canonicalizes every stencil field to zero.
+    let ref_s_off = native_rsx_pack_depth_stencil_key(
+        1u32,
+        1u32,
+        RSX_CMP_LEQUAL,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+    )
+    let si: u64 = 0u64
+    while si < 8u64 {
+        let ks = native_rsx_pack_depth_stencil_key(
+            1u32,
+            1u32,
+            RSX_CMP_LEQUAL,
+            0u32,
+            cmps[si],
+            ops[si],
+            ops[7u64 - si],
+            ops[si],
+            0xFFu32,
+            si.to_u32(),
+        )
+        assert ks == ref_s_off
+        assert ds_fast_t_key_field(ks, RSX_DS_KEY_STENCIL_EN_SHIFT, 1u64) == 0u64
+        assert ds_fast_t_key_field(
+            ks,
+            RSX_DS_KEY_SFUNC_SHIFT,
+            RSX_DS_KEY_SFUNC_MASK.to_u64(),
+        ) == 0u64
+        assert ds_fast_t_key_field(ks, RSX_DS_KEY_SFAIL_SHIFT, 0xFu64) == 0u64
+        assert ds_fast_t_key_field(ks, RSX_DS_KEY_ZFAIL_SHIFT, 0xFu64) == 0u64
+        assert ds_fast_t_key_field(ks, RSX_DS_KEY_ZPASS_SHIFT, 0xFu64) == 0u64
+        assert ds_fast_t_key_field(ks, RSX_DS_KEY_SREAD_MASK_SHIFT, 0xFFu64) == 0u64
+        assert ds_fast_t_key_field(ks, RSX_DS_KEY_SWRITE_MASK_SHIFT, 0xFFu64) == 0u64
+        si += 1u64
+    }
+
+    // Any nonzero enable value normalizes to bit 1.
+    let ref_on = native_rsx_pack_depth_stencil_key(
+        1u32,
+        1u32,
+        RSX_CMP_LEQUAL,
+        1u32,
+        RSX_CMP_GREATER,
+        RSX_STENCIL_KEEP,
+        RSX_STENCIL_ZERO,
+        RSX_STENCIL_INVERT,
+        0x12u32,
+        0x34u32,
+    )
+    let en_variants: [u32; 5] = [1u32, 2u32, 0x80000000u32, 0xFFFFFFFFu32, 0x100u32]
+    let ei: u64 = 0u64
+    while ei < 5u64 {
+        let v = en_variants[ei]
+        let ke = native_rsx_pack_depth_stencil_key(
+            v,
+            v,
+            RSX_CMP_LEQUAL,
+            v,
+            RSX_CMP_GREATER,
+            RSX_STENCIL_KEEP,
+            RSX_STENCIL_ZERO,
+            RSX_STENCIL_INVERT,
+            0x12u32,
+            0x34u32,
+        )
+        assert ke == ref_on
+        ei += 1u64
+    }
+
+    // Both disabled folds completely to the zero key.
+    let k_off = native_rsx_pack_depth_stencil_key(
+        0u32,
+        0xFFFFFFFFu32,
+        RSX_CMP_ALWAYS,
+        0u32,
+        RSX_CMP_NEVER,
+        RSX_STENCIL_INVERT,
+        RSX_STENCIL_INCR_WRAP,
+        RSX_STENCIL_DECR_WRAP,
+        0xFFu32,
+        0xFFu32,
+    )
+    assert k_off == 0u64
+
+    // Masks are truncated to 8 bits.
+    let mask_a = native_rsx_pack_depth_stencil_key(
+        0u32,
+        0u32,
+        0u32,
+        1u32,
+        RSX_CMP_ALWAYS,
+        RSX_STENCIL_KEEP,
+        RSX_STENCIL_KEEP,
+        RSX_STENCIL_KEEP,
+        0x1FFu32,
+        0x100u32,
+    )
+    let mask_b = native_rsx_pack_depth_stencil_key(
+        0u32,
+        0u32,
+        0u32,
+        1u32,
+        RSX_CMP_ALWAYS,
+        RSX_STENCIL_KEEP,
+        RSX_STENCIL_KEEP,
+        RSX_STENCIL_KEEP,
+        0xFFu32,
+        0x000u32,
+    )
+    assert mask_a == mask_b
+    assert ds_fast_t_key_field(mask_a, RSX_DS_KEY_SREAD_MASK_SHIFT, 0xFFu64) == 0xFFu64
+    assert ds_fast_t_key_field(mask_a, RSX_DS_KEY_SWRITE_MASK_SHIFT, 0xFFu64) == 0u64
+
+    // Each active field affects the key independently.
+    let base = native_rsx_pack_depth_stencil_key(
+        1u32,
+        1u32,
+        RSX_CMP_LESS,
+        1u32,
+        RSX_CMP_GEQUAL,
+        RSX_STENCIL_KEEP,
+        RSX_STENCIL_REPLACE,
+        RSX_STENCIL_INCR,
+        0xF0u32,
+        0x0Fu32,
+    )
+    assert base != native_rsx_pack_depth_stencil_key(
+        0u32, 1u32, RSX_CMP_LESS, 1u32, RSX_CMP_GEQUAL,
+        RSX_STENCIL_KEEP, RSX_STENCIL_REPLACE, RSX_STENCIL_INCR, 0xF0u32, 0x0Fu32,
+    )
+    assert base != native_rsx_pack_depth_stencil_key(
+        1u32, 0u32, RSX_CMP_LESS, 1u32, RSX_CMP_GEQUAL,
+        RSX_STENCIL_KEEP, RSX_STENCIL_REPLACE, RSX_STENCIL_INCR, 0xF0u32, 0x0Fu32,
+    )
+    assert base != native_rsx_pack_depth_stencil_key(
+        1u32, 1u32, RSX_CMP_GREATER, 1u32, RSX_CMP_GEQUAL,
+        RSX_STENCIL_KEEP, RSX_STENCIL_REPLACE, RSX_STENCIL_INCR, 0xF0u32, 0x0Fu32,
+    )
+    assert base != native_rsx_pack_depth_stencil_key(
+        1u32, 1u32, RSX_CMP_LESS, 0u32, RSX_CMP_GEQUAL,
+        RSX_STENCIL_KEEP, RSX_STENCIL_REPLACE, RSX_STENCIL_INCR, 0xF0u32, 0x0Fu32,
+    )
+    assert base != native_rsx_pack_depth_stencil_key(
+        1u32, 1u32, RSX_CMP_LESS, 1u32, RSX_CMP_LESS,
+        RSX_STENCIL_KEEP, RSX_STENCIL_REPLACE, RSX_STENCIL_INCR, 0xF0u32, 0x0Fu32,
+    )
+    assert base != native_rsx_pack_depth_stencil_key(
+        1u32, 1u32, RSX_CMP_LESS, 1u32, RSX_CMP_GEQUAL,
+        RSX_STENCIL_REPLACE, RSX_STENCIL_REPLACE, RSX_STENCIL_INCR, 0xF0u32, 0x0Fu32,
+    )
+    assert base != native_rsx_pack_depth_stencil_key(
+        1u32, 1u32, RSX_CMP_LESS, 1u32, RSX_CMP_GEQUAL,
+        RSX_STENCIL_KEEP, RSX_STENCIL_INCR, RSX_STENCIL_INCR, 0xF0u32, 0x0Fu32,
+    )
+    assert base != native_rsx_pack_depth_stencil_key(
+        1u32, 1u32, RSX_CMP_LESS, 1u32, RSX_CMP_GEQUAL,
+        RSX_STENCIL_KEEP, RSX_STENCIL_REPLACE, RSX_STENCIL_DECR, 0xF0u32, 0x0Fu32,
+    )
+    assert base != native_rsx_pack_depth_stencil_key(
+        1u32, 1u32, RSX_CMP_LESS, 1u32, RSX_CMP_GEQUAL,
+        RSX_STENCIL_KEEP, RSX_STENCIL_REPLACE, RSX_STENCIL_INCR, 0x00u32, 0x0Fu32,
+    )
+    assert base != native_rsx_pack_depth_stencil_key(
+        1u32, 1u32, RSX_CMP_LESS, 1u32, RSX_CMP_GEQUAL,
+        RSX_STENCIL_KEEP, RSX_STENCIL_REPLACE, RSX_STENCIL_INCR, 0xF0u32, 0x00u32,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn ds_fast_t_zero_alloc_z24s8(
+    src_be: [u8],
+    mut dst_d32f: [f32],
+    mut dst_s8: [u8],
+    pixel_count: u32,
+) -> i32 {
+    native_rsx_unpack_z24s8_be_to_f32_u8(src_be, mut dst_d32f, mut dst_s8, pixel_count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ds_fast_t_zero_alloc_d16(
+    src_be: [u8],
+    mut dst_d32f: [f32],
+    pixel_count: u32,
+) -> i32 {
+    native_rsx_unpack_d16_be_to_f32(src_be, mut dst_d32f, pixel_count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ds_fast_t_zero_alloc_clear(
+    mut dst: [u8],
+    dst_pitch: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    clear_word: u32,
+) -> i32 {
+    native_rsx_clear_rect_u32_simd(mut dst, dst_pitch, x, y, w, h, clear_word)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ds_fast_t_zero_alloc_key(
+    depth_test: u32,
+    depth_write: u32,
+    depth_func: u32,
+    stencil_en: u32,
+    sfunc: u32,
+    sfail: u32,
+    zfail: u32,
+    zpass: u32,
+    sread_mask: u32,
+    swrite_mask: u32,
+) -> u64 {
+    native_rsx_pack_depth_stencil_key(
+        depth_test,
+        depth_write,
+        depth_func,
+        stencil_en,
+        sfunc,
+        sfail,
+        zfail,
+        zpass,
+        sread_mask,
+        swrite_mask,
+    )
+}
+
+test "depth_stencil fast kernels run under @budget(max_heap_allocs: 0)" {
+    // Z24S8: 4 SIMD pixels + 1 scalar tail pixel.
+    let zsrc: [u8; 20] = [0u8; 20]
+    ds_fast_t_write_be32(mut zsrc, 0u64, 0x00000000u32)
+    ds_fast_t_write_be32(mut zsrc, 4u64, 0x80000080u32)
+    ds_fast_t_write_be32(mut zsrc, 8u64, 0xFFFFFF00u32)
+    ds_fast_t_write_be32(mut zsrc, 12u64, 0xFFFFFFFFu32)
+    ds_fast_t_write_be32(mut zsrc, 16u64, 0x12345678u32)
+    let zf: [f32; 8] = [0.0f32; 8]
+    let zs: [u8; 8] = [0u8; 8]
+    assert ds_fast_t_zero_alloc_z24s8(zsrc, mut zf, mut zs, 5u32) == 5i32
+    assert ds_fast_t_bits_eq(zf[0], 0.0f32)
+    assert ds_fast_t_bits_eq(zf[2], 1.0f32)
+    assert ds_fast_t_bits_eq(zf[4], ds_fast_t_z24s8_ref(0x12345678u32))
+    assert zs[1] == 0x80u8
+    assert zs[3] == 0xFFu8
+    assert zs[4] == 0x78u8
+    assert zs[5] == 0u8
+
+    // D16: 8 SIMD pixels + 1 scalar tail pixel.
+    let dsrc: [u8; 18] = [0u8; 18]
+    let dvals: [u16; 9] = [
+        0u16, 1u16, 0x7FFFu16, 0x8000u16, 0x8001u16,
+        0x1234u16, 0xFFFEu16, 0xFFFFu16, 0xABCDu16,
+    ]
+    let dk: u64 = 0u64
+    while dk < 9u64 {
+        ds_fast_t_write_be16(mut dsrc, dk * 2u64, dvals[dk])
+        dk += 1u64
+    }
+    let df: [f32; 9] = [0.0f32; 9]
+    assert ds_fast_t_zero_alloc_d16(dsrc, mut df, 9u32) == 9i32
+    assert ds_fast_t_bits_eq(df[0], 0.0f32)
+    assert ds_fast_t_bits_eq(df[7], 1.0f32)
+    assert ds_fast_t_bits_eq(df[8], ds_fast_t_d16_ref(0xABCDu16))
+
+    // clear_rect: 64-byte unrolled row + scalar tail under zero-alloc budget.
+    let dst: [u8; 160] = [0xA5u8; 160]
+    assert ds_fast_t_zero_alloc_clear(
+        mut dst,
+        80u32,
+        1u32,
+        0u32,
+        17u32,
+        2u32,
+        0xCAFEBABEu32,
+    ) == 34i32
+    assert std.bytes.load_u32_le(dst, 4u64) == 0xCAFEBABEu32
+    assert std.bytes.load_u32_le(dst, 148u64) == 0xCAFEBABEu32
+    assert dst[0] == 0xA5u8
+    assert dst[72] == 0xA5u8
+    assert dst[159] == 0xA5u8
+
+    // Key packing under zero-alloc budget.
+    let key = ds_fast_t_zero_alloc_key(
+        1u32,
+        1u32,
+        RSX_CMP_LEQUAL,
+        1u32,
+        RSX_CMP_GREATER,
+        RSX_STENCIL_KEEP,
+        RSX_STENCIL_REPLACE,
+        RSX_STENCIL_INCR,
+        0x0Fu32,
+        0xF0u32,
+    )
+    assert ds_fast_t_key_field(key, RSX_DS_KEY_DEPTH_TEST_SHIFT, 1u64) == 1u64
+    assert ds_fast_t_key_field(
+        key,
+        RSX_DS_KEY_DEPTH_FUNC_SHIFT,
+        RSX_DS_KEY_DEPTH_FUNC_MASK.to_u64(),
+    ) == (RSX_CMP_LEQUAL & 7u32).to_u64()
+    assert ds_fast_t_key_field(key, RSX_DS_KEY_STENCIL_EN_SHIFT, 1u64) == 1u64
+    assert ds_fast_t_key_field(key, RSX_DS_KEY_SREAD_MASK_SHIFT, 0xFFu64) == 0x0Fu64
+    assert ds_fast_t_key_field(key, RSX_DS_KEY_SWRITE_MASK_SHIFT, 0xFFu64) == 0xF0u64
+}

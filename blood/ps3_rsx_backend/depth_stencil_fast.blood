@@ -1,0 +1,347 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX depth/stencil preprocessing, clear & PSO-key kernels
+//
+// Hardware-agnostic, zero-allocation implementations using only portable
+// std.simd / std.bytes operations:
+//   - Big-endian PS3 Z24S8 (d24 = word >> 8, s8 = word & 0xFF) -> normalized
+//     f32 depth [0.0, 1.0] plus a separate u8 stencil buffer.  This split
+//     layout feeds both D3D12 D32_FLOAT_S8X24_UINT and Vulkan
+//     D32_SFLOAT_S8_UINT without backend-specific code.
+//   - Big-endian PS3 D16 -> normalized f32 depth [0.0, 1.0].
+//   - 4x unrolled u32x4 32-bit surface/depth clear-rect fill.
+//   - Branchless 64-bit canonical depth/stencil PSO key; disabled depth or
+//     stencil state folds to zero so redundant RSX register writes never
+//     trigger pipeline-cache misses.
+// ============================================================================
+
+pub const RSX_Z24_MAX: u32 = 0x00FFFFFFu32
+pub const RSX_D16_MAX: u32 = 0x0000FFFFu32
+
+// Canonical depth/stencil PSO key layout (bits 0..36):
+//   bit  0      : depth test enable (normalized to 0/1)
+//   bit  1      : depth write enable (normalized; 0 when depth test disabled)
+//   bits 2..4   : depth compare func (low 3 bits; 0 when depth test disabled)
+//   bit  5      : stencil enable (normalized to 0/1)
+//   bits 6..8   : stencil compare func (low 3 bits; 0 when stencil disabled)
+//   bits 9..12  : stencil fail op code (0 when stencil disabled)
+//   bits 13..16 : stencil depth-fail op code (0 when stencil disabled)
+//   bits 17..20 : stencil pass op code (0 when stencil disabled)
+//   bits 21..28 : stencil read mask (0 when stencil disabled)
+//   bits 29..36 : stencil write mask (0 when stencil disabled)
+pub const RSX_DS_KEY_DEPTH_TEST_SHIFT: u32 = 0u32
+pub const RSX_DS_KEY_DEPTH_WRITE_SHIFT: u32 = 1u32
+pub const RSX_DS_KEY_DEPTH_FUNC_SHIFT: u32 = 2u32
+pub const RSX_DS_KEY_DEPTH_FUNC_MASK: u32 = 0x7u32
+pub const RSX_DS_KEY_STENCIL_EN_SHIFT: u32 = 5u32
+pub const RSX_DS_KEY_SFUNC_SHIFT: u32 = 6u32
+pub const RSX_DS_KEY_SFUNC_MASK: u32 = 0x7u32
+pub const RSX_DS_KEY_SFAIL_SHIFT: u32 = 9u32
+pub const RSX_DS_KEY_ZFAIL_SHIFT: u32 = 13u32
+pub const RSX_DS_KEY_ZPASS_SHIFT: u32 = 17u32
+pub const RSX_DS_KEY_STENCIL_OP_MASK: u32 = 0xFu32
+pub const RSX_DS_KEY_SREAD_MASK_SHIFT: u32 = 21u32
+pub const RSX_DS_KEY_SWRITE_MASK_SHIFT: u32 = 29u32
+pub const RSX_DS_KEY_MASK8: u32 = 0xFFu32
+pub const RSX_DS_KEY_BITS: u32 = 37u32
+
+// ----------------------------------------------------------------------------
+// Private helpers: portable 128-bit lane byte swap, branchless bool/op
+// canonicalization.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn ds_fast_bswap_u32x4(v: simd<u32, 4>, mask: simd<u32, 4>) -> simd<u32, 4> {
+    let r = std.simd.u32x4.rotate_left(v, 16u32)
+    ((r & mask) << 8u32) | ((r >> 8u32) & mask)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ds_fast_bool_bit(value: u32) -> u32 {
+    (value | (0u32 - value)) >> 31u32
+}
+
+// Map the RSX/GL stencil op encodings to distinct 4-bit canonical codes:
+//   ZERO (0x0000) -> 0, KEEP (0x1E00) -> 1, REPLACE (0x1E01) -> 2,
+//   INCR (0x1E02) -> 3, DECR (0x1E03) -> 4, INVERT (0x150A) -> 11,
+//   INCR_WRAP (0x8507) -> 8, DECR_WRAP (0x8508) -> 9.
+// The low nibble already distinguishes every non-zero op; adding one and
+// masking on the nonzero flag keeps ZERO distinct from KEEP without branches.
+@inline(always)
+@overflow(wrap)
+priv fn ds_fast_stencil_op_code(op: u32) -> u32 {
+    let nz = ds_fast_bool_bit(op)
+    (((op & 0xFu32) + 1u32) & 0xFu32) & (0u32 - nz)
+}
+
+// ----------------------------------------------------------------------------
+// Big-endian PS3 Z24S8 -> normalized f32 depth + separate u8 stencil.
+//
+// `src_be` holds `pixel_count` big-endian u32 words.  Each word splits into
+// d24 = word >> 8 (normalized by 16777215.0) and s8 = word & 0xFF.
+// Four pixels per iteration use a portable u32x4 byte swap, u32x4 -> f32x4
+// conversion and f32x4 division; the scalar tail uses the same arithmetic so
+// results are bit-identical.  Returns `pixel_count`, or -1 when any slice
+// bound is exceeded (nothing is written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_unpack_z24s8_be_to_f32_u8(
+    src_be: [u8],
+    mut dst_d32f: [f32],
+    mut dst_s8: [u8],
+    pixel_count: u32,
+) -> i32 {
+    let n = pixel_count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n * 4u64 > src_be.len() || n > dst_d32f.len() || n > dst_s8.len() {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let mask = std.simd.u32x4.splat(0x00FF00FFu32)
+    let s8_mask = std.simd.u32x4.splat(0x000000FFu32)
+    let denom = std.simd.f32x4.splat(RSX_Z24_MAX.to_f32())
+    let denom_scalar = RSX_Z24_MAX.to_f32()
+
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let raw = std.simd.u32x4.load(src_be, i * 4u64)
+        let sw = ds_fast_bswap_u32x4(raw, mask)
+        let d24 = sw >> 8u32
+        let df = std.simd.f32x4.div(std.simd.u32x4.to_f32(d24), denom)
+        std.simd.f32x4.store_slice(df, mut dst_d32f, i)
+
+        let s8 = std.simd.u32x4.to_array(sw & s8_mask)
+        dst_s8[i] = s8[0].to_u8()
+        dst_s8[i + 1u64] = s8[1].to_u8()
+        dst_s8[i + 2u64] = s8[2].to_u8()
+        dst_s8[i + 3u64] = s8[3].to_u8()
+        i += 4u64
+    }
+    while i < n {
+        let w = std.bytes.load_u32_be(src_be, i * 4u64)
+        dst_d32f[i] = (w >> 8u32).to_f32() / denom_scalar
+        dst_s8[i] = (w & 0xFFu32).to_u8()
+        i += 1u64
+    }
+    pixel_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Big-endian PS3 D16 -> normalized f32 depth.
+//
+// `src_be` holds `pixel_count` big-endian u16 values (2 bytes each), scaled by
+// 1 / 65535.0.  Eight pixels per iteration are byte-swapped in u32x4 lanes
+// (two 16-bit values per lane), split into even/odd u32x4 vectors and
+// converted with f32x4; a 4-pixel f32x4 block and scalar tail follow.
+// Returns `pixel_count`, or -1 when any slice bound is exceeded (nothing is
+// written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_unpack_d16_be_to_f32(
+    src_be: [u8],
+    mut dst_d32f: [f32],
+    pixel_count: u32,
+) -> i32 {
+    let n = pixel_count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n * 2u64 > src_be.len() || n > dst_d32f.len() {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let swap_mask = std.simd.u32x4.splat(0x00FF00FFu32)
+    let low16_mask = std.simd.u32x4.splat(0x0000FFFFu32)
+    let denom = std.simd.f32x4.splat(RSX_D16_MAX.to_f32())
+    let denom_scalar = RSX_D16_MAX.to_f32()
+
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let raw = std.simd.u32x4.load(src_be, i * 2u64)
+        let sw = ((raw & swap_mask) << 8u32) | ((raw >> 8u32) & swap_mask)
+        let even = std.simd.f32x4.div(
+            std.simd.u32x4.to_f32(sw & low16_mask),
+            denom,
+        )
+        let odd = std.simd.f32x4.div(
+            std.simd.u32x4.to_f32(sw >> 16u32),
+            denom,
+        )
+        let e = std.simd.f32x4.to_array(even)
+        let o = std.simd.f32x4.to_array(odd)
+        dst_d32f[i] = e[0]
+        dst_d32f[i + 1u64] = o[0]
+        dst_d32f[i + 2u64] = e[1]
+        dst_d32f[i + 3u64] = o[1]
+        dst_d32f[i + 4u64] = e[2]
+        dst_d32f[i + 5u64] = o[2]
+        dst_d32f[i + 6u64] = e[3]
+        dst_d32f[i + 7u64] = o[3]
+        i += 8u64
+    }
+    if i + 4u64 <= n {
+        let off = i * 2u64
+        let iv = std.simd.u32x4.from_array([
+            std.bytes.load_u16_be(src_be, off).to_u32(),
+            std.bytes.load_u16_be(src_be, off + 2u64).to_u32(),
+            std.bytes.load_u16_be(src_be, off + 4u64).to_u32(),
+            std.bytes.load_u16_be(src_be, off + 6u64).to_u32(),
+        ])
+        let fv = std.simd.f32x4.div(std.simd.u32x4.to_f32(iv), denom)
+        std.simd.f32x4.store_slice(fv, mut dst_d32f, i)
+        i += 4u64
+    }
+    while i < n {
+        let v = std.bytes.load_u16_be(src_be, i * 2u64)
+        dst_d32f[i] = v.to_f32() / denom_scalar
+        i += 1u64
+    }
+    pixel_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 32-bit surface/depth clear-rect fill.
+//
+// Fills `w * h` host-order u32 pixels (4 bytes each) inside a pitched 32-bit
+// buffer starting at byte offset `(y * dst_pitch) + (x * 4)`.  Each row is
+// filled with four unrolled `u32x4` stores per iteration, then single `u32x4`
+// chunks, then a scalar word tail.  The rect must fit within one row stride
+// (`x * 4 + w * 4 <= dst_pitch`) and within `dst` through its last row.
+//
+// Returns the number of pixels written (`w * h`), 0 for an empty rect, or -1
+// on invalid pitch / OOB / i32 return overflow (nothing is written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_clear_rect_u32_simd(
+    mut dst: [u8],
+    dst_pitch: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    clear_word: u32,
+) -> i32 {
+    if w == 0u32 || h == 0u32 {
+        return 0i32
+    }
+
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let row_bytes = w64 * 4u64
+    let pitch = dst_pitch.to_u64()
+    let x_off = x.to_u64() * 4u64
+    if pitch < row_bytes || x_off > pitch - row_bytes {
+        return -1i32
+    }
+
+    let y64 = y.to_u64()
+    let last_row = y64 + h64 - 1u64
+    let dst_len = dst.len()
+    // Reject before the row-offset multiply can wrap, then check the full
+    // last-row span including the horizontal offset.
+    if last_row > 0xFFFFFFFFFFFFFFFFu64 / pitch {
+        return -1i32
+    }
+    let last_row_off = last_row * pitch
+    if last_row_off > dst_len {
+        return -1i32
+    }
+    let row_span = x_off + row_bytes
+    if row_span > dst_len - last_row_off {
+        return -1i32
+    }
+    let total_pixels = w64 * h64
+    if total_pixels > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+
+    let pat = std.simd.u32x4.splat(clear_word)
+    let row: u64 = 0u64
+    while row < h64 {
+        let base = (y64 + row) * pitch + x_off
+        let off: u64 = 0u64
+        while off + 64u64 <= row_bytes {
+            std.simd.u32x4.store(pat, mut dst, base + off)
+            std.simd.u32x4.store(pat, mut dst, base + off + 16u64)
+            std.simd.u32x4.store(pat, mut dst, base + off + 32u64)
+            std.simd.u32x4.store(pat, mut dst, base + off + 48u64)
+            off += 64u64
+        }
+        while off + 16u64 <= row_bytes {
+            std.simd.u32x4.store(pat, mut dst, base + off)
+            off += 16u64
+        }
+        while off < row_bytes {
+            std.bytes.store_u32_le_slice(mut dst, base + off, clear_word)
+            off += 4u64
+        }
+        row += 1u64
+    }
+    total_pixels.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Branchless canonical 64-bit depth/stencil PSO key.
+//
+// Enable fields normalize any nonzero value to 1.  When depth testing is
+// disabled, depth write and depth compare are canonicalized to zero.  When
+// stencil testing is disabled, the compare func, all three stencil ops and
+// both masks are canonicalized to zero.  Thus redundant RSX register writes
+// to inactive state produce identical keys and hit the same cached pipeline.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pack_depth_stencil_key(
+    depth_test: u32,
+    depth_write: u32,
+    depth_func: u32,
+    stencil_en: u32,
+    sfunc: u32,
+    sfail: u32,
+    zfail: u32,
+    zpass: u32,
+    sread_mask: u32,
+    swrite_mask: u32,
+) -> u64 {
+    let dt = ds_fast_bool_bit(depth_test)
+    let st = ds_fast_bool_bit(stencil_en)
+    let dt_mask = 0u32 - dt
+    let st_mask = 0u32 - st
+
+    let dw = ds_fast_bool_bit(depth_write) & dt_mask
+    let df = (depth_func & RSX_DS_KEY_DEPTH_FUNC_MASK) & dt_mask
+    let sf = (sfunc & RSX_DS_KEY_SFUNC_MASK) & st_mask
+    let sfo = ds_fast_stencil_op_code(sfail) & st_mask
+    let zfo = ds_fast_stencil_op_code(zfail) & st_mask
+    let zpo = ds_fast_stencil_op_code(zpass) & st_mask
+    let srm = (sread_mask & RSX_DS_KEY_MASK8) & st_mask
+    let swm = (swrite_mask & RSX_DS_KEY_MASK8) & st_mask
+
+    dt.to_u64()
+        | (dw.to_u64() << RSX_DS_KEY_DEPTH_WRITE_SHIFT.to_u64())
+        | (df.to_u64() << RSX_DS_KEY_DEPTH_FUNC_SHIFT.to_u64())
+        | (st.to_u64() << RSX_DS_KEY_STENCIL_EN_SHIFT.to_u64())
+        | (sf.to_u64() << RSX_DS_KEY_SFUNC_SHIFT.to_u64())
+        | (sfo.to_u64() << RSX_DS_KEY_SFAIL_SHIFT.to_u64())
+        | (zfo.to_u64() << RSX_DS_KEY_ZFAIL_SHIFT.to_u64())
+        | (zpo.to_u64() << RSX_DS_KEY_ZPASS_SHIFT.to_u64())
+        | (srm.to_u64() << RSX_DS_KEY_SREAD_MASK_SHIFT.to_u64())
+        | (swm.to_u64() << RSX_DS_KEY_SWRITE_MASK_SHIFT.to_u64())
+}

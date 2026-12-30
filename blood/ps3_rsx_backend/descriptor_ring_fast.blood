@@ -1,0 +1,324 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX GPU upload-ring & descriptor-table management kernels
+//
+// Hardware-agnostic, zero-allocation implementations using only portable
+// scalar operations.  The same kernels drive D3D12 (256-byte CBV alignment),
+// Vulkan (minUniformBufferOffsetAlignment), Metal (256-byte offsets) and any
+// software backend without vendor-specific code:
+//   - Overflow-safe aligned bump allocator for a GPU upload/staging ring.
+//   - O(1) 8-entry constant-buffer / descriptor-table hash history lookup
+//     used to skip redundant upload-ring writes.
+//   - Branchless 64-bit sampler cache key packer for sampler deduplication.
+//   - Upload-span coalescer that merges adjacent/overlapping/nearby buffer
+//     copies into as few CopyBufferRegion / vkCmdCopyBuffer calls as possible.
+// ============================================================================
+
+// Canonical 64-bit sampler cache key layout (all 64 bits used):
+//   bits  0..3   : wrap_s (low 4 bits)
+//   bits  4..7   : wrap_t (low 4 bits)
+//   bits  8..11  : wrap_r (low 4 bits)
+//   bits 12..15  : min_filter (low 4 bits)
+//   bits 16..19  : mag_filter (low 4 bits)
+//   bits 20..27  : max_aniso (low 8 bits)
+//   bits 28..39  : min_lod (low 12 bits, matches RSX 12-bit LOD fields)
+//   bits 40..51  : max_lod (low 12 bits, matches RSX 12-bit LOD fields)
+//   bits 52..63  : zfunc (low 12 bits, covers GL compare enums 0x200..0x207)
+pub const RSX_SAMPLER_KEY_WRAP_MASK: u32 = 0xFu32
+pub const RSX_SAMPLER_KEY_FILTER_MASK: u32 = 0xFu32
+pub const RSX_SAMPLER_KEY_ANISO_MASK: u32 = 0xFFu32
+pub const RSX_SAMPLER_KEY_LOD_MASK: u32 = 0xFFFu32
+pub const RSX_SAMPLER_KEY_ZFUNC_MASK: u32 = 0xFFFu32
+
+pub const RSX_SAMPLER_KEY_WRAP_S_SHIFT: u32 = 0u32
+pub const RSX_SAMPLER_KEY_WRAP_T_SHIFT: u32 = 4u32
+pub const RSX_SAMPLER_KEY_WRAP_R_SHIFT: u32 = 8u32
+pub const RSX_SAMPLER_KEY_MIN_FILTER_SHIFT: u32 = 12u32
+pub const RSX_SAMPLER_KEY_MAG_FILTER_SHIFT: u32 = 16u32
+pub const RSX_SAMPLER_KEY_MAX_ANISO_SHIFT: u32 = 20u32
+pub const RSX_SAMPLER_KEY_MIN_LOD_SHIFT: u32 = 28u32
+pub const RSX_SAMPLER_KEY_MAX_LOD_SHIFT: u32 = 40u32
+pub const RSX_SAMPLER_KEY_ZFUNC_SHIFT: u32 = 52u32
+
+// Coalesced upload span layout in [u32]: two words per span.
+pub const RSX_UPLOAD_SPAN_WORDS: u64 = 2u64
+
+// ----------------------------------------------------------------------------
+// Overflow-safe aligned bump allocation from a GPU upload/staging ring.
+//
+// `cursor[0]` is the current ring byte offset.  The cursor is rounded up to
+// `align_pow2` (must be a nonzero power of two), then `req_bytes` is reserved
+// at the aligned offset.  All arithmetic is done in u64 so u32 wraparound can
+// never produce an out-of-range allocation.
+//
+// Returns:
+//    1i32 : success; `out_off[0]` receives the aligned byte offset and
+//           `cursor[0]` advances past the reservation.
+//    0i32 : ring full / request does not fit; `cursor` and `out_off` are left
+//           untouched.
+//   -1i32 : invalid alignment or cursor/out_off slice is empty; nothing is
+//           modified.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_ring_bump_alloc(
+    mut cursor: [u32],
+    cap_bytes: u32,
+    req_bytes: u32,
+    align_pow2: u32,
+    mut out_off: [u32],
+) -> i32 {
+    if cursor.len() < 1u64 || out_off.len() < 1u64 {
+        return -1i32
+    }
+    if align_pow2 == 0u32 || (align_pow2 & (align_pow2 - 1u32)) != 0u32 {
+        return -1i32
+    }
+
+    let align = align_pow2.to_u64()
+    let cur = cursor[0].to_u64()
+    let cap = cap_bytes.to_u64()
+    let aligned = (cur + (align - 1u64)) & (0u64 - align)
+    if aligned > cap {
+        return 0i32
+    }
+    let req = req_bytes.to_u64()
+    if req > cap - aligned {
+        return 0i32
+    }
+
+    let end = aligned + req
+    cursor[0] = end.to_u32()
+    out_off[0] = aligned.to_u32()
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// O(1) 8-entry constant-buffer / descriptor-table history lookup.
+//
+// Checks slots 0..7 in order and returns the first slot whose `valid_mask` bit
+// is set and whose 64-bit hash equals `key_hash`.  Bits above bit 7 in
+// `valid_mask` are ignored.  Slots beyond the slice length are treated as
+// absent, so short slices never read out of bounds.
+//
+// Returns the matching slot 0..7, or -1i32 on a miss.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_cbv_slot_dedup_lru8(
+    hashes_8: [u64],
+    valid_mask: u32,
+    key_hash: u64,
+) -> i32 {
+    let mask = valid_mask & 0xFFu32
+    let len = hashes_8.len()
+    let avail = if len < 8u64 { len } else { 8u64 }
+    let i: u64 = 0u64
+    while i < avail {
+        let bit = 1u32 << i.to_u32()
+        if (mask & bit) != 0u32 && hashes_8[i] == key_hash {
+            return i.to_i32()
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Branchless 64-bit GPU-agnostic sampler cache key packer.
+//
+// Every field is masked to its fixed bit width and ORed into place with no
+// branches or tables.  Values wider than their field are truncated; identical
+// sampler states therefore always produce the same key across D3D12, Vulkan,
+// Metal and software backends.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pack_sampler_key_u64(
+    wrap_s: u32,
+    wrap_t: u32,
+    wrap_r: u32,
+    min_filter: u32,
+    mag_filter: u32,
+    max_aniso: u32,
+    min_lod: u32,
+    max_lod: u32,
+    zfunc: u32,
+) -> u64 {
+    (wrap_s & RSX_SAMPLER_KEY_WRAP_MASK).to_u64()
+        | ((wrap_t & RSX_SAMPLER_KEY_WRAP_MASK).to_u64()
+            << RSX_SAMPLER_KEY_WRAP_T_SHIFT.to_u64())
+        | ((wrap_r & RSX_SAMPLER_KEY_WRAP_MASK).to_u64()
+            << RSX_SAMPLER_KEY_WRAP_R_SHIFT.to_u64())
+        | ((min_filter & RSX_SAMPLER_KEY_FILTER_MASK).to_u64()
+            << RSX_SAMPLER_KEY_MIN_FILTER_SHIFT.to_u64())
+        | ((mag_filter & RSX_SAMPLER_KEY_FILTER_MASK).to_u64()
+            << RSX_SAMPLER_KEY_MAG_FILTER_SHIFT.to_u64())
+        | ((max_aniso & RSX_SAMPLER_KEY_ANISO_MASK).to_u64()
+            << RSX_SAMPLER_KEY_MAX_ANISO_SHIFT.to_u64())
+        | ((min_lod & RSX_SAMPLER_KEY_LOD_MASK).to_u64()
+            << RSX_SAMPLER_KEY_MIN_LOD_SHIFT.to_u64())
+        | ((max_lod & RSX_SAMPLER_KEY_LOD_MASK).to_u64()
+            << RSX_SAMPLER_KEY_MAX_LOD_SHIFT.to_u64())
+        | ((zfunc & RSX_SAMPLER_KEY_ZFUNC_MASK).to_u64()
+            << RSX_SAMPLER_KEY_ZFUNC_SHIFT.to_u64())
+}
+
+// ----------------------------------------------------------------------------
+// Find the next merged upload span at or after `prev_limit`.
+//
+// Intervals are treated as half-open [offset, offset + size).  Intervals whose
+// start is <= current_end + gap_tol are merged into the current component;
+// expansion repeats until no further interval can extend the component.  All
+// arithmetic uses u64 so u32 offset + size and end + gap_tol cannot wrap.
+//
+// Returns (found, start, end) where end is exclusive.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn desc_rg_next_span(
+    offsets: [u32],
+    sizes: [u32],
+    count: u64,
+    gap_tol: u64,
+    prev_limit: u64,
+    has_prev: bool,
+) -> (bool, u64, u64) {
+    let found = false
+    let min_start: u64 = 0u64
+    let min_end: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let s = offsets[i].to_u64()
+        let e = s + sizes[i].to_u64()
+        let eligible = if has_prev { s > prev_limit } else { true }
+        if eligible {
+            if !found || s < min_start {
+                found = true
+                min_start = s
+                min_end = e
+            } else if s == min_start && e > min_end {
+                min_end = e
+            }
+        }
+        i += 1u64
+    }
+    if !found {
+        return (false, 0u64, 0u64)
+    }
+
+    let comp_end = min_end
+    let changed = true
+    while changed {
+        changed = false
+        let j: u64 = 0u64
+        while j < count {
+            let s = offsets[j].to_u64()
+            let e = s + sizes[j].to_u64()
+            if s <= comp_end + gap_tol && e > comp_end {
+                comp_end = e
+                changed = true
+            }
+            j += 1u64
+        }
+    }
+    (true, min_start, comp_end)
+}
+
+// ----------------------------------------------------------------------------
+// Coalesce buffer-upload ranges into {offset, size} pairs in `out_spans`.
+//
+// Input ranges are `count` {offsets[i], sizes[i]} entries and may arrive in
+// any order.  Ranges are merged when the next range starts within `gap_tol`
+// bytes of the current merged end (gap_tol == 0 merges exact adjacency and
+// overlaps).  Output spans are emitted in ascending offset order, with
+// out_spans[2*k] = offset and out_spans[2*k + 1] = size.
+//
+// Both source and destination bounds are validated in a counting pass before
+// any write.  Returns the number of coalesced spans, 0 for empty input, or
+// -1i32 on OOB, output capacity overflow, unrepresentable u32 span size, or
+// i32 return overflow (out_spans is left untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_coalesce_upload_spans(
+    offsets: [u32],
+    sizes: [u32],
+    count: u32,
+    gap_tol: u32,
+    mut out_spans: [u32],
+    max_spans: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > offsets.len() || n > sizes.len() {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let out_cap = out_spans.len() / RSX_UPLOAD_SPAN_WORDS
+    let max_cap = max_spans.to_u64()
+    let capacity = if out_cap < max_cap { out_cap } else { max_cap }
+    if capacity == 0u64 {
+        return -1i32
+    }
+
+    let tol = gap_tol.to_u64()
+
+    // Pass 1: count merged spans and validate capacity/width before writing.
+    let spans: u64 = 0u64
+    let prev_limit: u64 = 0u64
+    let has_prev = false
+    while true {
+        let (found, start, end) = desc_rg_next_span(
+            offsets,
+            sizes,
+            n,
+            tol,
+            prev_limit,
+            has_prev,
+        )
+        if !found {
+            break
+        }
+        if end - start > 0xFFFFFFFFu64 {
+            return -1i32
+        }
+        spans += 1u64
+        if spans > capacity || spans > 0x7FFFFFFFu64 {
+            return -1i32
+        }
+        prev_limit = end + tol
+        has_prev = true
+    }
+
+    // Pass 2: emit the validated coalesced spans.
+    let out_idx: u64 = 0u64
+    prev_limit = 0u64
+    has_prev = false
+    while true {
+        let (found, start, end) = desc_rg_next_span(
+            offsets,
+            sizes,
+            n,
+            tol,
+            prev_limit,
+            has_prev,
+        )
+        if !found {
+            break
+        }
+        out_spans[out_idx] = start.to_u32()
+        out_spans[out_idx + 1u64] = (end - start).to_u32()
+        out_idx += RSX_UPLOAD_SPAN_WORDS
+        prev_limit = end + tol
+        has_prev = true
+    }
+    spans.to_i32()
+}

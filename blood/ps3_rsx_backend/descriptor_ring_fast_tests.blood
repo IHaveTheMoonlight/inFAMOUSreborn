@@ -1,0 +1,945 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for descriptor_ring_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn desc_rg_t_all_u32_eq(buf: [u32], expected: u32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != expected {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn desc_rg_t_field_u64(key: u64, shift: u32, mask: u64) -> u64 {
+    (key >> shift.to_u64()) & mask
+}
+
+@inline
+@overflow(wrap)
+priv fn desc_rg_t_field_u32(key: u32, shift: u32, mask: u32) -> u32 {
+    (key >> shift) & mask
+}
+
+@budget(max_heap_allocs: 0)
+priv fn desc_rg_t_zero_alloc_bump(
+    mut cursor: [u32],
+    cap_bytes: u32,
+    req_bytes: u32,
+    align_pow2: u32,
+    mut out_off: [u32],
+) -> i32 {
+    native_rsx_ring_bump_alloc(mut cursor, cap_bytes, req_bytes, align_pow2, mut out_off)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn desc_rg_t_zero_alloc_dedup(
+    hashes_8: [u64],
+    valid_mask: u32,
+    key_hash: u64,
+) -> i32 {
+    native_rsx_cbv_slot_dedup_lru8(hashes_8, valid_mask, key_hash)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn desc_rg_t_zero_alloc_sampler(
+    wrap_s: u32,
+    wrap_t: u32,
+    wrap_r: u32,
+    min_filter: u32,
+    mag_filter: u32,
+    max_aniso: u32,
+    min_lod: u32,
+    max_lod: u32,
+    zfunc: u32,
+) -> u64 {
+    native_rsx_pack_sampler_key_u64(
+        wrap_s,
+        wrap_t,
+        wrap_r,
+        min_filter,
+        mag_filter,
+        max_aniso,
+        min_lod,
+        max_lod,
+        zfunc,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn desc_rg_t_zero_alloc_coalesce(
+    offsets: [u32],
+    sizes: [u32],
+    count: u32,
+    gap_tol: u32,
+    mut out_spans: [u32],
+    max_spans: u32,
+) -> i32 {
+    native_rsx_coalesce_upload_spans(offsets, sizes, count, gap_tol, mut out_spans, max_spans)
+}
+
+// ----------------------------------------------------------------------------
+// Upload-ring bump allocator
+// ----------------------------------------------------------------------------
+
+test "descriptor_ring bump alloc aligns 16/64/256/4096 and advances cursor" {
+    let aligns: [u32; 4] = [16u32, 64u32, 256u32, 4096u32]
+    let ai: u64 = 0u64
+    while ai < 4u64 {
+        let align = aligns[ai]
+        let cursor: [u32; 1] = [0u32]
+        let out_off: [u32; 1] = [0xDEADBEEFu32]
+        let cap = 1048576u32
+
+        // First allocation at offset 0.
+        assert native_rsx_ring_bump_alloc(mut cursor, cap, 3u32, align, mut out_off) == 1i32
+        assert out_off[0] == 0u32
+        assert cursor[0] == 3u32
+
+        // Cursor 3 rounds up to the alignment boundary.
+        out_off[0] = 0xDEADBEEFu32
+        assert native_rsx_ring_bump_alloc(mut cursor, cap, 5u32, align, mut out_off) == 1i32
+        assert out_off[0] == align
+        assert out_off[0] % align == 0u32
+        assert cursor[0] == align + 5u32
+
+        // Next allocation aligns up to 2 * align and reserves align bytes.
+        out_off[0] = 0xDEADBEEFu32
+        assert native_rsx_ring_bump_alloc(mut cursor, cap, align, align, mut out_off) == 1i32
+        assert out_off[0] == align * 2u32
+        assert out_off[0] % align == 0u32
+        assert cursor[0] == align * 3u32
+
+        // Already-aligned cursor stays put.
+        out_off[0] = 0xDEADBEEFu32
+        assert native_rsx_ring_bump_alloc(mut cursor, cap, 1u32, align, mut out_off) == 1i32
+        assert out_off[0] == align * 3u32
+        assert cursor[0] == align * 3u32 + 1u32
+        ai += 1u64
+    }
+
+    // 4096 alignment rounds 4095 up to 4096 exactly.
+    let c4095: [u32; 1] = [4095u32]
+    let o4095: [u32; 1] = [0u32]
+    assert native_rsx_ring_bump_alloc(mut c4095, 65536u32, 1u32, 4096u32, mut o4095) == 1i32
+    assert o4095[0] == 4096u32
+    assert c4095[0] == 4097u32
+
+    // Zero-byte reservation still reports the aligned offset.
+    let cz: [u32; 1] = [10u32]
+    let oz: [u32; 1] = [0xAAAAAAAAu32]
+    assert native_rsx_ring_bump_alloc(mut cz, 1024u32, 0u32, 64u32, mut oz) == 1i32
+    assert oz[0] == 64u32
+    assert cz[0] == 64u32
+}
+
+test "descriptor_ring bump alloc ring-full leaves cursor and out_off untouched" {
+    // 64 bytes free at offset 64, request 65 bytes: ring full.
+    let cursor: [u32; 1] = [64u32]
+    let out_off: [u32; 1] = [0x12345678u32]
+    assert native_rsx_ring_bump_alloc(mut cursor, 128u32, 65u32, 16u32, mut out_off) == 0i32
+    assert cursor[0] == 64u32
+    assert out_off[0] == 0x12345678u32
+
+    // Exact fit succeeds and moves cursor to cap.
+    out_off[0] = 0x12345678u32
+    assert native_rsx_ring_bump_alloc(mut cursor, 128u32, 64u32, 16u32, mut out_off) == 1i32
+    assert out_off[0] == 64u32
+    assert cursor[0] == 128u32
+
+    // Full ring rejects the next allocation without mutating state.
+    out_off[0] = 0x87654321u32
+    assert native_rsx_ring_bump_alloc(mut cursor, 128u32, 1u32, 16u32, mut out_off) == 0i32
+    assert cursor[0] == 128u32
+    assert out_off[0] == 0x87654321u32
+
+    // Alignment padding pushing past cap is also ring full, not an error.
+    let cursor2: [u32; 1] = [120u32]
+    let out_off2: [u32; 1] = [0xCAFEBABEu32]
+    assert native_rsx_ring_bump_alloc(mut cursor2, 128u32, 1u32, 16u32, mut out_off2) == 0i32
+    assert cursor2[0] == 120u32
+    assert out_off2[0] == 0xCAFEBABEu32
+
+    // Cursor already past capacity reports full and does not mutate.
+    let cursor3: [u32; 1] = [200u32]
+    let out_off3: [u32; 1] = [0x55AA55AAu32]
+    assert native_rsx_ring_bump_alloc(mut cursor3, 128u32, 1u32, 16u32, mut out_off3) == 0i32
+    assert cursor3[0] == 200u32
+    assert out_off3[0] == 0x55AA55AAu32
+
+    // Overflow-safe near the top of u32 address space.
+    let c_hi: [u32; 1] = [0xFFFFFFF0u32]
+    let o_hi: [u32; 1] = [0x11111111u32]
+    assert native_rsx_ring_bump_alloc(
+        mut c_hi,
+        0xFFFFFFFFu32,
+        0x20u32,
+        16u32,
+        mut o_hi,
+    ) == 0i32
+    assert c_hi[0] == 0xFFFFFFF0u32
+    assert o_hi[0] == 0x11111111u32
+
+    // Exact fit up to 0xFFFFFFFF succeeds without u32 wraparound.
+    let o_hi_ok: [u32; 1] = [0u32]
+    assert native_rsx_ring_bump_alloc(
+        mut c_hi,
+        0xFFFFFFFFu32,
+        0x0Fu32,
+        16u32,
+        mut o_hi_ok,
+    ) == 1i32
+    assert o_hi_ok[0] == 0xFFFFFFF0u32
+    assert c_hi[0] == 0xFFFFFFFFu32
+
+    // Rounding up past 0xFFFFFFFF is caught by u64 arithmetic.
+    let c_max: [u32; 1] = [0xFFFFFFFFu32]
+    let o_max: [u32; 1] = [0x22222222u32]
+    assert native_rsx_ring_bump_alloc(
+        mut c_max,
+        0xFFFFFFFFu32,
+        1u32,
+        4096u32,
+        mut o_max,
+    ) == 0i32
+    assert c_max[0] == 0xFFFFFFFFu32
+    assert o_max[0] == 0x22222222u32
+}
+
+test "descriptor_ring bump alloc rejects invalid alignment and OOB slices" {
+    let cursor: [u32; 1] = [32u32]
+    let out_off: [u32; 1] = [0x33333333u32]
+
+    // Zero and non-power-of-two alignments are invalid.
+    let bad_aligns: [u32; 6] = [
+        0u32,
+        3u32,
+        6u32,
+        24u32,
+        0x80000001u32,
+        0xFFFFFFFFu32,
+    ]
+    let bi: u64 = 0u64
+    while bi < 6u64 {
+        assert native_rsx_ring_bump_alloc(
+            mut cursor,
+            4096u32,
+            16u32,
+            bad_aligns[bi],
+            mut out_off,
+        ) == -1i32
+        assert cursor[0] == 32u32
+        assert out_off[0] == 0x33333333u32
+        bi += 1u64
+    }
+
+    // Empty cursor slice is rejected before any access.
+    let empty_cursor: [u32; 0] = []
+    assert native_rsx_ring_bump_alloc(
+        mut empty_cursor,
+        4096u32,
+        16u32,
+        64u32,
+        mut out_off,
+    ) == -1i32
+    assert out_off[0] == 0x33333333u32
+
+    // Empty out_off slice is rejected and cursor is untouched.
+    let empty_out: [u32; 0] = []
+    assert native_rsx_ring_bump_alloc(
+        mut cursor,
+        4096u32,
+        16u32,
+        64u32,
+        mut empty_out,
+    ) == -1i32
+    assert cursor[0] == 32u32
+
+    // Both slices empty still reports -1.
+    assert native_rsx_ring_bump_alloc(
+        mut empty_cursor,
+        4096u32,
+        16u32,
+        64u32,
+        mut empty_out,
+    ) == -1i32
+
+    // Oversized slices only touch element 0.
+    let cursor_long: [u32; 4] = [5u32, 111u32, 222u32, 333u32]
+    let out_long: [u32; 4] = [9u32, 444u32, 555u32, 666u32]
+    assert native_rsx_ring_bump_alloc(
+        mut cursor_long,
+        1024u32,
+        7u32,
+        16u32,
+        mut out_long,
+    ) == 1i32
+    assert cursor_long[0] == 23u32
+    assert out_long[0] == 16u32
+    assert cursor_long[1] == 111u32
+    assert cursor_long[2] == 222u32
+    assert cursor_long[3] == 333u32
+    assert out_long[1] == 444u32
+    assert out_long[2] == 555u32
+    assert out_long[3] == 666u32
+}
+
+// ----------------------------------------------------------------------------
+// 8-entry CBV / descriptor-table history lookup
+// ----------------------------------------------------------------------------
+
+test "descriptor_ring cbv dedup hits all 8 slots, misses and honors mask" {
+    let hashes: [u64; 8] = [
+        0x1111111111111111u64,
+        0x2222222222222222u64,
+        0x3333333333333333u64,
+        0x4444444444444444u64,
+        0x5555555555555555u64,
+        0x6666666666666666u64,
+        0x7777777777777777u64,
+        0x8888888888888888u64,
+    ]
+
+    // Each slot resolves with all 8 valid bits set.
+    let si: u64 = 0u64
+    while si < 8u64 {
+        assert native_rsx_cbv_slot_dedup_lru8(hashes, 0xFFu32, hashes[si]) == si.to_i32()
+        si += 1u64
+    }
+
+    // Misses return -1.
+    assert native_rsx_cbv_slot_dedup_lru8(hashes, 0xFFu32, 0u64) == -1i32
+    assert native_rsx_cbv_slot_dedup_lru8(hashes, 0xFFu32, 0xDEADBEEFCAFEBABEu64) == -1i32
+
+    // Per-slot valid mask gates each entry.
+    si = 0u64
+    while si < 8u64 {
+        let mask = 1u32 << si.to_u32()
+        assert native_rsx_cbv_slot_dedup_lru8(hashes, mask, hashes[si]) == si.to_i32()
+        let other = (si + 1u64) % 8u64
+        assert native_rsx_cbv_slot_dedup_lru8(hashes, mask, hashes[other]) == -1i32
+        si += 1u64
+    }
+
+    // Clearing the slot bit masks out an otherwise matching hash.
+    assert native_rsx_cbv_slot_dedup_lru8(hashes, 0xDFu32, hashes[5]) == -1i32
+    assert native_rsx_cbv_slot_dedup_lru8(hashes, 0xEFu32, hashes[4]) == -1i32
+    assert native_rsx_cbv_slot_dedup_lru8(hashes, 0xEFu32, hashes[5]) == 5i32
+
+    // Bits above bit 7 are ignored: low 8 zero means no valid slots.
+    assert native_rsx_cbv_slot_dedup_lru8(hashes, 0xFFFFFF00u32, hashes[0]) == -1i32
+    assert native_rsx_cbv_slot_dedup_lru8(hashes, 0xFFFFFF01u32, hashes[0]) == 0i32
+    assert native_rsx_cbv_slot_dedup_lru8(hashes, 0xFFFFFFFFu32, hashes[7]) == 7i32
+}
+
+test "descriptor_ring cbv dedup slice bounds and duplicate slots" {
+    // Short slice: available slots still match, missing slots are absent.
+    let short: [u64; 3] = [0xAAu64, 0xBBu64, 0xCCu64]
+    assert native_rsx_cbv_slot_dedup_lru8(short, 0xFFu32, 0xAAu64) == 0i32
+    assert native_rsx_cbv_slot_dedup_lru8(short, 0xFFu32, 0xCCu64) == 2i32
+    assert native_rsx_cbv_slot_dedup_lru8(short, 0xFFu32, 0xDDu64) == -1i32
+    assert native_rsx_cbv_slot_dedup_lru8(short, 0x04u32, 0xCCu64) == 2i32
+    assert native_rsx_cbv_slot_dedup_lru8(short, 0x03u32, 0xCCu64) == -1i32
+
+    // Empty slice never reads memory and reports a miss.
+    let empty: [u64; 0] = []
+    assert native_rsx_cbv_slot_dedup_lru8(empty, 0xFFFFFFFFu32, 0u64) == -1i32
+
+    // Long slice: entries at index >= 8 are outside the 8-entry history.
+    let long: [u64; 10] = [
+        1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64,
+    ]
+    assert native_rsx_cbv_slot_dedup_lru8(long, 0xFFFFFFFFu32, 8u64) == 7i32
+    assert native_rsx_cbv_slot_dedup_lru8(long, 0xFFFFFFFFu32, 9u64) == -1i32
+    assert native_rsx_cbv_slot_dedup_lru8(long, 0xFFFFFFFFu32, 10u64) == -1i32
+
+    // Duplicate hashes return the lowest valid matching slot.
+    let dup: [u64; 8] = [0u64, 0u64, 0x77u64, 0u64, 0u64, 0x77u64, 0u64, 0u64]
+    assert native_rsx_cbv_slot_dedup_lru8(dup, 0xFFu32, 0x77u64) == 2i32
+    assert native_rsx_cbv_slot_dedup_lru8(dup, 0xFBu32, 0x77u64) == 5i32
+    assert native_rsx_cbv_slot_dedup_lru8(dup, 0xDBu32, 0x77u64) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Sampler cache key packer
+// ----------------------------------------------------------------------------
+
+test "descriptor_ring sampler key field round-trips and truncation" {
+    let key = native_rsx_pack_sampler_key_u64(
+        1u32,
+        2u32,
+        3u32,
+        4u32,
+        5u32,
+        16u32,
+        0x123u32,
+        0xABCu32,
+        0x207u32,
+    )
+    assert desc_rg_t_field_u64(
+        key,
+        RSX_SAMPLER_KEY_WRAP_S_SHIFT,
+        RSX_SAMPLER_KEY_WRAP_MASK.to_u64(),
+    ) == 1u64
+    assert desc_rg_t_field_u64(
+        key,
+        RSX_SAMPLER_KEY_WRAP_T_SHIFT,
+        RSX_SAMPLER_KEY_WRAP_MASK.to_u64(),
+    ) == 2u64
+    assert desc_rg_t_field_u64(
+        key,
+        RSX_SAMPLER_KEY_WRAP_R_SHIFT,
+        RSX_SAMPLER_KEY_WRAP_MASK.to_u64(),
+    ) == 3u64
+    assert desc_rg_t_field_u64(
+        key,
+        RSX_SAMPLER_KEY_MIN_FILTER_SHIFT,
+        RSX_SAMPLER_KEY_FILTER_MASK.to_u64(),
+    ) == 4u64
+    assert desc_rg_t_field_u64(
+        key,
+        RSX_SAMPLER_KEY_MAG_FILTER_SHIFT,
+        RSX_SAMPLER_KEY_FILTER_MASK.to_u64(),
+    ) == 5u64
+    assert desc_rg_t_field_u64(
+        key,
+        RSX_SAMPLER_KEY_MAX_ANISO_SHIFT,
+        RSX_SAMPLER_KEY_ANISO_MASK.to_u64(),
+    ) == 16u64
+    assert desc_rg_t_field_u64(
+        key,
+        RSX_SAMPLER_KEY_MIN_LOD_SHIFT,
+        RSX_SAMPLER_KEY_LOD_MASK.to_u64(),
+    ) == 0x123u64
+    assert desc_rg_t_field_u64(
+        key,
+        RSX_SAMPLER_KEY_MAX_LOD_SHIFT,
+        RSX_SAMPLER_KEY_LOD_MASK.to_u64(),
+    ) == 0xABCu64
+    assert desc_rg_t_field_u64(
+        key,
+        RSX_SAMPLER_KEY_ZFUNC_SHIFT,
+        RSX_SAMPLER_KEY_ZFUNC_MASK.to_u64(),
+    ) == 0x207u64
+
+    // Wrap, filter and compare-function enum ranges round-trip.
+    let wrap_vals: [u32; 5] = [1u32, 2u32, 3u32, 4u32, 5u32]
+    let wi: u64 = 0u64
+    while wi < 5u64 {
+        let w = wrap_vals[wi]
+        let k = native_rsx_pack_sampler_key_u64(
+            w, w, w, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32,
+        )
+        assert desc_rg_t_field_u64(
+            k,
+            RSX_SAMPLER_KEY_WRAP_S_SHIFT,
+            RSX_SAMPLER_KEY_WRAP_MASK.to_u64(),
+        ) == w.to_u64()
+        assert desc_rg_t_field_u64(
+            k,
+            RSX_SAMPLER_KEY_WRAP_T_SHIFT,
+            RSX_SAMPLER_KEY_WRAP_MASK.to_u64(),
+        ) == w.to_u64()
+        assert desc_rg_t_field_u64(
+            k,
+            RSX_SAMPLER_KEY_WRAP_R_SHIFT,
+            RSX_SAMPLER_KEY_WRAP_MASK.to_u64(),
+        ) == w.to_u64()
+        wi += 1u64
+    }
+
+    let zfuncs: [u32; 8] = [
+        RSX_CMP_NEVER,
+        RSX_CMP_LESS,
+        RSX_CMP_EQUAL,
+        RSX_CMP_LEQUAL,
+        RSX_CMP_GREATER,
+        RSX_CMP_NOTEQUAL,
+        RSX_CMP_GEQUAL,
+        RSX_CMP_ALWAYS,
+    ]
+    let zi: u64 = 0u64
+    while zi < 8u64 {
+        let z = zfuncs[zi]
+        let k = native_rsx_pack_sampler_key_u64(
+            1u32, 1u32, 1u32, 0u32, 0u32, 1u32, 0u32, 0u32, z,
+        )
+        assert desc_rg_t_field_u64(
+            k,
+            RSX_SAMPLER_KEY_ZFUNC_SHIFT,
+            RSX_SAMPLER_KEY_ZFUNC_MASK.to_u64(),
+        ) == z.to_u64()
+        zi += 1u64
+    }
+
+    // Values wider than their fields are masked, not spilled into neighbors.
+    let wide = native_rsx_pack_sampler_key_u64(
+        0x11u32,
+        0x12u32,
+        0x13u32,
+        0x14u32,
+        0x15u32,
+        0x101u32,
+        0x1123u32,
+        0x1ABCu32,
+        0x1207u32,
+    )
+    let narrow = native_rsx_pack_sampler_key_u64(
+        1u32,
+        2u32,
+        3u32,
+        4u32,
+        5u32,
+        1u32,
+        0x123u32,
+        0xABCu32,
+        0x207u32,
+    )
+    assert wide == narrow
+
+    // Boundary keys use all 64 bits.
+    assert native_rsx_pack_sampler_key_u64(
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+    ) == 0u64
+    assert native_rsx_pack_sampler_key_u64(
+        0xFu32,
+        0xFu32,
+        0xFu32,
+        0xFu32,
+        0xFu32,
+        0xFFu32,
+        0xFFFu32,
+        0xFFFu32,
+        0xFFFu32,
+    ) == 0xFFFFFFFFFFFFFFFFu64
+
+    // Every field independently changes the key.
+    let base = native_rsx_pack_sampler_key_u64(
+        1u32, 2u32, 3u32, 4u32, 5u32, 8u32, 0x100u32, 0x800u32, 0x203u32,
+    )
+    assert base != native_rsx_pack_sampler_key_u64(
+        2u32, 2u32, 3u32, 4u32, 5u32, 8u32, 0x100u32, 0x800u32, 0x203u32,
+    )
+    assert base != native_rsx_pack_sampler_key_u64(
+        1u32, 3u32, 3u32, 4u32, 5u32, 8u32, 0x100u32, 0x800u32, 0x203u32,
+    )
+    assert base != native_rsx_pack_sampler_key_u64(
+        1u32, 2u32, 4u32, 4u32, 5u32, 8u32, 0x100u32, 0x800u32, 0x203u32,
+    )
+    assert base != native_rsx_pack_sampler_key_u64(
+        1u32, 2u32, 3u32, 5u32, 5u32, 8u32, 0x100u32, 0x800u32, 0x203u32,
+    )
+    assert base != native_rsx_pack_sampler_key_u64(
+        1u32, 2u32, 3u32, 4u32, 6u32, 8u32, 0x100u32, 0x800u32, 0x203u32,
+    )
+    assert base != native_rsx_pack_sampler_key_u64(
+        1u32, 2u32, 3u32, 4u32, 5u32, 16u32, 0x100u32, 0x800u32, 0x203u32,
+    )
+    assert base != native_rsx_pack_sampler_key_u64(
+        1u32, 2u32, 3u32, 4u32, 5u32, 8u32, 0x101u32, 0x800u32, 0x203u32,
+    )
+    assert base != native_rsx_pack_sampler_key_u64(
+        1u32, 2u32, 3u32, 4u32, 5u32, 8u32, 0x100u32, 0x801u32, 0x203u32,
+    )
+    assert base != native_rsx_pack_sampler_key_u64(
+        1u32, 2u32, 3u32, 4u32, 5u32, 8u32, 0x100u32, 0x800u32, 0x204u32,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Upload-span coalescing
+// ----------------------------------------------------------------------------
+
+test "descriptor_ring coalesce exact adjacent, gaps and disjoint spans" {
+    // Exact adjacency with gap_tol = 0 merges into a single span.
+    let adj_off: [u32; 3] = [0u32, 64u32, 128u32]
+    let adj_sz: [u32; 3] = [64u32, 64u32, 64u32]
+    let out: [u32; 8] = [0xDEADBEEFu32; 8]
+    assert native_rsx_coalesce_upload_spans(
+        adj_off,
+        adj_sz,
+        3u32,
+        0u32,
+        mut out,
+        4u32,
+    ) == 1i32
+    assert out[0] == 0u32
+    assert out[1] == 192u32
+    let oi: u64 = 2u64
+    while oi < 8u64 {
+        assert out[oi] == 0xDEADBEEFu32
+        oi += 1u64
+    }
+
+    // Gap within tolerance merges; gap above tolerance splits.
+    let gap_off: [u32; 3] = [0u32, 100u32, 220u32]
+    let gap_sz: [u32; 3] = [64u32, 64u32, 64u32]
+    let out40: [u32; 8] = [0u32; 8]
+    assert native_rsx_coalesce_upload_spans(
+        gap_off,
+        gap_sz,
+        3u32,
+        40u32,
+        mut out40,
+        4u32,
+    ) == 2i32
+    assert out40[0] == 0u32
+    assert out40[1] == 164u32
+    assert out40[2] == 220u32
+    assert out40[3] == 64u32
+
+    // Gap 36 fits in tol 36 exactly, and splits at tol 35.
+    let out36: [u32; 8] = [0u32; 8]
+    assert native_rsx_coalesce_upload_spans(
+        gap_off,
+        gap_sz,
+        3u32,
+        36u32,
+        mut out36,
+        4u32,
+    ) == 2i32
+    assert out36[0] == 0u32
+    assert out36[1] == 164u32
+    assert out36[2] == 220u32
+    assert out36[3] == 64u32
+
+    let out35: [u32; 8] = [0u32; 8]
+    assert native_rsx_coalesce_upload_spans(
+        gap_off,
+        gap_sz,
+        3u32,
+        35u32,
+        mut out35,
+        4u32,
+    ) == 3i32
+    assert out35[0] == 0u32
+    assert out35[1] == 64u32
+    assert out35[2] == 100u32
+    assert out35[3] == 64u32
+    assert out35[4] == 220u32
+    assert out35[5] == 64u32
+
+    // Two ranges with a gap exactly equal to gap_tol merge.
+    let exact_off: [u32; 2] = [0u32, 104u32]
+    let exact_sz: [u32; 2] = [64u32, 16u32]
+    let out_exact: [u32; 4] = [0u32; 4]
+    assert native_rsx_coalesce_upload_spans(
+        exact_off,
+        exact_sz,
+        2u32,
+        40u32,
+        mut out_exact,
+        2u32,
+    ) == 1i32
+    assert out_exact[0] == 0u32
+    assert out_exact[1] == 120u32
+
+    // Disjoint ranges stay separate and keep ascending order.
+    let dis_off: [u32; 3] = [0u32, 1000u32, 5000u32]
+    let dis_sz: [u32; 3] = [16u32, 32u32, 64u32]
+    let out_dis: [u32; 8] = [0u32; 8]
+    assert native_rsx_coalesce_upload_spans(
+        dis_off,
+        dis_sz,
+        3u32,
+        0u32,
+        mut out_dis,
+        4u32,
+    ) == 3i32
+    assert out_dis[0] == 0u32
+    assert out_dis[1] == 16u32
+    assert out_dis[2] == 1000u32
+    assert out_dis[3] == 32u32
+    assert out_dis[4] == 5000u32
+    assert out_dis[5] == 64u32
+}
+
+test "descriptor_ring coalesce overlapping, contained and unsorted ranges" {
+    // Unsorted overlapping chain: [100,164), [120,184), [64,100) -> [64,184).
+    let ov_off: [u32; 3] = [100u32, 120u32, 64u32]
+    let ov_sz: [u32; 3] = [64u32, 64u32, 36u32]
+    let out_ov: [u32; 8] = [0u32; 8]
+    assert native_rsx_coalesce_upload_spans(
+        ov_off,
+        ov_sz,
+        3u32,
+        0u32,
+        mut out_ov,
+        4u32,
+    ) == 1i32
+    assert out_ov[0] == 64u32
+    assert out_ov[1] == 120u32
+
+    // Contained and duplicate ranges collapse into the enclosing span.
+    let ct_off: [u32; 4] = [50u32, 10u32, 20u32, 10u32]
+    let ct_sz: [u32; 4] = [10u32, 100u32, 30u32, 100u32]
+    let out_ct: [u32; 8] = [0u32; 8]
+    assert native_rsx_coalesce_upload_spans(
+        ct_off,
+        ct_sz,
+        4u32,
+        0u32,
+        mut out_ct,
+        4u32,
+    ) == 1i32
+    assert out_ct[0] == 10u32
+    assert out_ct[1] == 100u32
+
+    // Unsorted disjoint ranges are emitted in ascending offset order.
+    let un_off: [u32; 3] = [100u32, 0u32, 50u32]
+    let un_sz: [u32; 3] = [10u32, 20u32, 10u32]
+    let out_un: [u32; 8] = [0u32; 8]
+    assert native_rsx_coalesce_upload_spans(
+        un_off,
+        un_sz,
+        3u32,
+        0u32,
+        mut out_un,
+        4u32,
+    ) == 3i32
+    assert out_un[0] == 0u32
+    assert out_un[1] == 20u32
+    assert out_un[2] == 50u32
+    assert out_un[3] == 10u32
+    assert out_un[4] == 100u32
+    assert out_un[5] == 10u32
+
+    // Gap tolerance bridges overlapping and gapped clusters in one pass.
+    let mix_off: [u32; 4] = [200u32, 0u32, 30u32, 128u32]
+    let mix_sz: [u32; 4] = [20u32, 20u32, 20u32, 30u32]
+    let out_mix: [u32; 8] = [0u32; 8]
+    assert native_rsx_coalesce_upload_spans(
+        mix_off,
+        mix_sz,
+        4u32,
+        40u32,
+        mut out_mix,
+        4u32,
+    ) == 3i32
+    // [0,20) + [30,50) gap 10 -> [0,50); [128,158) and [200,220) stay separate.
+    assert out_mix[0] == 0u32
+    assert out_mix[1] == 50u32
+    assert out_mix[2] == 128u32
+    assert out_mix[3] == 30u32
+    assert out_mix[4] == 200u32
+    assert out_mix[5] == 20u32
+
+    // Zero-size range merges with a touching span.
+    let z_off: [u32; 2] = [10u32, 10u32]
+    let z_sz: [u32; 2] = [0u32, 10u32]
+    let out_z: [u32; 4] = [0u32; 4]
+    assert native_rsx_coalesce_upload_spans(
+        z_off,
+        z_sz,
+        2u32,
+        0u32,
+        mut out_z,
+        2u32,
+    ) == 1i32
+    assert out_z[0] == 10u32
+    assert out_z[1] == 10u32
+}
+
+test "descriptor_ring coalesce rejects OOB, capacity overflow and u32 span overflow" {
+    let off: [u32; 3] = [0u32, 1000u32, 5000u32]
+    let sz: [u32; 3] = [16u32, 32u32, 64u32]
+    let out: [u32; 8] = [0xABCDEF01u32; 8]
+
+    // Source slice bounds.
+    assert native_rsx_coalesce_upload_spans(
+        off,
+        sz,
+        4u32,
+        0u32,
+        mut out,
+        4u32,
+    ) == -1i32
+    assert desc_rg_t_all_u32_eq(out, 0xABCDEF01u32)
+    let short_sz: [u32; 2] = [16u32, 32u32]
+    assert native_rsx_coalesce_upload_spans(
+        off,
+        short_sz,
+        3u32,
+        0u32,
+        mut out,
+        4u32,
+    ) == -1i32
+    assert desc_rg_t_all_u32_eq(out, 0xABCDEF01u32)
+
+    // max_spans too small: error with output untouched.
+    assert native_rsx_coalesce_upload_spans(
+        off,
+        sz,
+        3u32,
+        0u32,
+        mut out,
+        2u32,
+    ) == -1i32
+    assert desc_rg_t_all_u32_eq(out, 0xABCDEF01u32)
+    assert native_rsx_coalesce_upload_spans(
+        off,
+        sz,
+        3u32,
+        0u32,
+        mut out,
+        0u32,
+    ) == -1i32
+    assert desc_rg_t_all_u32_eq(out, 0xABCDEF01u32)
+
+    // Output slice capacity (words / 2) too small.
+    let out4: [u32; 4] = [0x77777777u32; 4]
+    assert native_rsx_coalesce_upload_spans(
+        off,
+        sz,
+        3u32,
+        0u32,
+        mut out4,
+        8u32,
+    ) == -1i32
+    assert desc_rg_t_all_u32_eq(out4, 0x77777777u32)
+    let out3: [u32; 3] = [0x88888888u32; 3]
+    assert native_rsx_coalesce_upload_spans(
+        off,
+        sz,
+        3u32,
+        0u32,
+        mut out3,
+        8u32,
+    ) == -1i32
+    assert desc_rg_t_all_u32_eq(out3, 0x88888888u32)
+    let out1: [u32; 1] = [0x99999999u32; 1]
+    assert native_rsx_coalesce_upload_spans(
+        off,
+        sz,
+        1u32,
+        0u32,
+        mut out1,
+        8u32,
+    ) == -1i32
+    assert out1[0] == 0x99999999u32
+
+    // Odd output length holds floor(len / 2) spans and leaves the tail word.
+    let out3_ok: [u32; 3] = [0u32, 0u32, 0x55555555u32]
+    assert native_rsx_coalesce_upload_spans(
+        off,
+        sz,
+        1u32,
+        0u32,
+        mut out3_ok,
+        1u32,
+    ) == 1i32
+    assert out3_ok[0] == 0u32
+    assert out3_ok[1] == 16u32
+    assert out3_ok[2] == 0x55555555u32
+
+    // Empty input is a no-op even with empty output and zero max_spans.
+    let empty_off: [u32; 0] = []
+    let empty_sz: [u32; 0] = []
+    let empty_out: [u32; 0] = []
+    assert native_rsx_coalesce_upload_spans(
+        empty_off,
+        empty_sz,
+        0u32,
+        0u32,
+        mut empty_out,
+        0u32,
+    ) == 0i32
+
+    // Merged span larger than u32 is rejected before writing.
+    let big_off: [u32; 2] = [0u32, 0xFFFFFFFFu32]
+    let big_sz: [u32; 2] = [0xFFFFFFFFu32, 0xFFFFFFFFu32]
+    let big_out: [u32; 4] = [0x44444444u32; 4]
+    assert native_rsx_coalesce_upload_spans(
+        big_off,
+        big_sz,
+        2u32,
+        0u32,
+        mut big_out,
+        2u32,
+    ) == -1i32
+    assert desc_rg_t_all_u32_eq(big_out, 0x44444444u32)
+
+    // Maximum gap_tol does not overflow end + gap_tol.
+    let tol_off: [u32; 2] = [0u32, 1000u32]
+    let tol_sz: [u32; 2] = [10u32, 10u32]
+    let tol_out: [u32; 4] = [0u32; 4]
+    assert native_rsx_coalesce_upload_spans(
+        tol_off,
+        tol_sz,
+        2u32,
+        0xFFFFFFFFu32,
+        mut tol_out,
+        2u32,
+    ) == 1i32
+    assert tol_out[0] == 0u32
+    assert tol_out[1] == 1010u32
+
+    // Span ending exactly at 2^32 is representable because size fits u32.
+    let top_off: [u32; 1] = [0xFFFFFFF0u32]
+    let top_sz: [u32; 1] = [16u32]
+    let top_out: [u32; 4] = [0u32; 4]
+    assert native_rsx_coalesce_upload_spans(
+        top_off,
+        top_sz,
+        1u32,
+        0u32,
+        mut top_out,
+        2u32,
+    ) == 1i32
+    assert top_out[0] == 0xFFFFFFF0u32
+    assert top_out[1] == 16u32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "descriptor_ring fast kernels run under @budget(max_heap_allocs: 0)" {
+    // Ring bump allocation under zero-alloc budget.
+    let cursor: [u32; 1] = [1u32]
+    let out_off: [u32; 1] = [0u32]
+    assert desc_rg_t_zero_alloc_bump(mut cursor, 4096u32, 32u32, 256u32, mut out_off) == 1i32
+    assert out_off[0] == 256u32
+    assert cursor[0] == 288u32
+
+    // Descriptor history lookup under zero-alloc budget.
+    let hashes: [u64; 8] = [
+        10u64, 20u64, 30u64, 40u64, 50u64, 60u64, 70u64, 80u64,
+    ]
+    assert desc_rg_t_zero_alloc_dedup(hashes, 0xAAu32, 60u64) == 5i32
+    assert desc_rg_t_zero_alloc_dedup(hashes, 0xAAu32, 30u64) == -1i32
+
+    // Sampler key packing under zero-alloc budget.
+    let key = desc_rg_t_zero_alloc_sampler(
+        1u32, 2u32, 3u32, 4u32, 5u32, 8u32, 0x100u32, 0x200u32, RSX_CMP_LEQUAL,
+    )
+    assert desc_rg_t_field_u64(
+        key,
+        RSX_SAMPLER_KEY_ZFUNC_SHIFT,
+        RSX_SAMPLER_KEY_ZFUNC_MASK.to_u64(),
+    ) == RSX_CMP_LEQUAL.to_u64()
+    assert desc_rg_t_field_u64(
+        key,
+        RSX_SAMPLER_KEY_MAX_ANISO_SHIFT,
+        RSX_SAMPLER_KEY_ANISO_MASK.to_u64(),
+    ) == 8u64
+
+    // Upload-span coalescing under zero-alloc budget.
+    let off: [u32; 3] = [0u32, 64u32, 200u32]
+    let sz: [u32; 3] = [64u32, 64u32, 32u32]
+    let spans: [u32; 8] = [0u32; 8]
+    assert desc_rg_t_zero_alloc_coalesce(off, sz, 3u32, 16u32, mut spans, 4u32) == 2i32
+    assert spans[0] == 0u32
+    assert spans[1] == 128u32
+    assert spans[2] == 200u32
+    assert spans[3] == 32u32
+    assert spans[4] == 0u32
+}

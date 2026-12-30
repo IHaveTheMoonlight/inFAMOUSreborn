@@ -2710,6 +2710,12 @@ static inline int spu_nk_eDF40_10318_blood(spu_context* ctx) {
     if (!s_on) return 0;
     extern uint8_t* vm_base;
     if (__builtin_expect(!vm_base || !ctx || !ctx->ls, 0)) return 0;
+    {
+        const uint32_t a6 = ctx->gpr[86]._u32[0], a7 = ctx->gpr[81]._u32[0];
+        if (a6 >= SPU_LS_SIZE || a7 >= SPU_LS_SIZE ||
+            (((ctx->ls[a6] & 0x40u) == 0u) && (ctx->ls[a7] == 0u)))
+            return 0;
+    }
     uint32_t regs[24];
     ed_blood_pack_regs(ctx, regs);
     int rc = 0;
@@ -2733,6 +2739,12 @@ static inline int spu_nk_eDF40_102E0_blood(spu_context* ctx) {
     if (!s_on) return 0;
     extern uint8_t* vm_base;
     if (__builtin_expect(!vm_base || !ctx || !ctx->ls, 0)) return 0;
+    {
+        const uint32_t a6 = ctx->gpr[86]._u32[0], a7 = ctx->gpr[81]._u32[0];
+        if (a6 >= SPU_LS_SIZE || a7 >= SPU_LS_SIZE ||
+            (((ctx->ls[a6] & 0x40u) == 0u) && (ctx->ls[a7] == 0u)))
+            return 0;
+    }
     uint32_t regs[24];
     ed_blood_pack_regs(ctx, regs);
     int rc = 0;

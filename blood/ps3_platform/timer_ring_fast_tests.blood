@@ -1,0 +1,464 @@
+namespace ps3_platform
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Allocation Budget Tests for
+// timer_ring_fast.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn plat_tr_t_zero_stats(
+    samples_us: [u32],
+    count: u32,
+    mut scratch: [u32],
+    mut out_stats: [u32],
+) -> i32 {
+    native_plat_frame_stats_us(samples_us, count, mut scratch, mut out_stats)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plat_tr_t_zero_pace(
+    frame_elapsed_us: u32,
+    target_us: u32,
+    spin_margin_us: u32,
+    mut out_plan: [u32],
+) -> i32 {
+    native_plat_pace_sleep_us(frame_elapsed_us, target_us, spin_margin_us, mut out_plan)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plat_tr_t_zero_avail_write(head: u32, tail: u32, cap_pow2: u32) -> u32 {
+    native_plat_spsc_avail_write(head, tail, cap_pow2)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plat_tr_t_zero_avail_read(head: u32, tail: u32, cap_pow2: u32) -> u32 {
+    native_plat_spsc_avail_read(head, tail, cap_pow2)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plat_tr_t_zero_ticks(ticks: u64, freq_hz: u64) -> u64 {
+    native_plat_ticks_to_ns(ticks, freq_hz)
+}
+
+priv fn plat_tr_t_expect_plan(
+    target_us: u32,
+    elapsed_us: u32,
+    margin_us: u32,
+    expect_sleep: u32,
+    expect_spin: u32,
+) {
+    let plan: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_plat_pace_sleep_us(elapsed_us, target_us, margin_us, mut plan) == 0i32
+    assert plan[0u64] == expect_sleep
+    assert plan[1u64] == expect_spin
+    assert plan[2u64] == 0xDEADBEEFu32
+    assert plan[3u64] == 0xDEADBEEFu32
+}
+
+@overflow(wrap)
+priv fn plat_tr_t_check_ring(tail: u32, used: u32, cap: u32) {
+    let head = tail + used
+    assert native_plat_spsc_avail_read(head, tail, cap) == used
+    assert native_plat_spsc_avail_write(head, tail, cap) == cap - used
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: frame-time statistics
+// ----------------------------------------------------------------------------
+
+test "timer_ring_fast frame_stats unsorted samples sort and stats" {
+    let samples: [u32; 8] = [
+        5000u32, 16000u32, 8000u32, 17000u32,
+        16000u32, 20000u32, 4000u32, 16000u32,
+    ]
+    let scratch: [u32; 10] = [0xDEADBEEFu32; 10]
+    let stats: [u32; 8] = [0xAAAAAAAAu32; 8]
+
+    let rc = native_plat_frame_stats_us(samples, 8u32, mut scratch, mut stats)
+    assert rc == 0i32
+    assert stats[0] == 12750u32 // mean
+    assert stats[1] == 16000u32 // p50
+    assert stats[2] == 20000u32 // p99
+    assert stats[3] == 20000u32 // 1% low (slowest sample)
+    assert stats[4] == 4000u32  // min
+    assert stats[5] == 20000u32 // max
+    assert stats[6] == 0xAAAAAAAAu32
+    assert stats[7] == 0xAAAAAAAAu32
+
+    let expected: [u32; 8] = [
+        4000u32, 5000u32, 8000u32, 16000u32,
+        16000u32, 16000u32, 17000u32, 20000u32,
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert scratch[i] == expected[i]
+        i += 1u64
+    }
+    assert scratch[8] == 0xDEADBEEFu32
+    assert scratch[9] == 0xDEADBEEFu32
+
+    // Input samples are never modified.
+    assert samples[0] == 5000u32
+    assert samples[1] == 16000u32
+    assert samples[5] == 20000u32
+    assert samples[7] == 16000u32
+}
+
+test "timer_ring_fast frame_stats sorted and constant arrays" {
+    let sorted: [u32; 5] = [1000u32, 2000u32, 3000u32, 4000u32, 5000u32]
+    let scratch: [u32; 5] = [0u32; 5]
+    let stats: [u32; 6] = [0u32; 6]
+    assert native_plat_frame_stats_us(sorted, 5u32, mut scratch, mut stats) == 0i32
+    assert stats[0] == 3000u32
+    assert stats[1] == 3000u32
+    assert stats[2] == 5000u32
+    assert stats[3] == 5000u32
+    assert stats[4] == 1000u32
+    assert stats[5] == 5000u32
+    assert scratch[0] == 1000u32
+    assert scratch[4] == 5000u32
+
+    // Constant 60 Hz-ish frame times.
+    let constant: [u32; 100] = [16667u32; 100]
+    let cscratch: [u32; 100] = [0u32; 100]
+    let cstats: [u32; 6] = [0u32; 6]
+    assert native_plat_frame_stats_us(constant, 100u32, mut cscratch, mut cstats) == 0i32
+    assert cstats[0] == 16667u32
+    assert cstats[1] == 16667u32
+    assert cstats[2] == 16667u32
+    assert cstats[3] == 16667u32
+    assert cstats[4] == 16667u32
+    assert cstats[5] == 16667u32
+
+    // Single sample: every statistic equals that sample.
+    let one: [u32; 1] = [12345u32]
+    let oscratch: [u32; 1] = [0u32; 1]
+    let ostats: [u32; 6] = [0u32; 6]
+    assert native_plat_frame_stats_us(one, 1u32, mut oscratch, mut ostats) == 0i32
+    let j: u64 = 0u64
+    while j < 6u64 {
+        assert ostats[j] == 12345u32
+        j += 1u64
+    }
+
+    // Zero samples succeed with an all-zero stats block.
+    let samples: [u32; 2] = [111u32, 222u32]
+    let zscratch: [u32; 2] = [333u32, 444u32]
+    let zstats: [u32; 6] = [0x12345678u32; 6]
+    assert native_plat_frame_stats_us(samples, 0u32, mut zscratch, mut zstats) == 0i32
+    let k: u64 = 0u64
+    while k < 6u64 {
+        assert zstats[k] == 0u32
+        k += 1u64
+    }
+    assert zscratch[0] == 333u32
+    assert zscratch[1] == 444u32
+}
+
+test "timer_ring_fast frame_stats percentiles and one_pct_low" {
+    // 200 samples in descending order (200, 199, ..., 1): sorted 1..200.
+    let samples: [u32; 200] = [0u32; 200]
+    let i: u64 = 0u64
+    while i < 200u64 {
+        samples[i] = (200u64 - i).to_u32()
+        i += 1u64
+    }
+    let scratch: [u32; 200] = [0u32; 200]
+    let stats: [u32; 6] = [0u32; 6]
+    assert native_plat_frame_stats_us(samples, 200u32, mut scratch, mut stats) == 0i32
+    assert stats[0] == 100u32 // 20100 / 200 = 100.5 -> floor 100
+    assert stats[1] == 100u32 // nearest-rank p50: index 99
+    assert stats[2] == 198u32 // nearest-rank p99: index 197
+    assert stats[3] == 199u32 // slowest 1% = samples 199,200 -> floor 199.5
+    assert stats[4] == 1u32
+    assert stats[5] == 200u32
+    assert scratch[0] == 1u32
+    assert scratch[199] == 200u32
+
+    // 1000 samples in descending order (1000, 999, ..., 1): sorted 1..1000.
+    let big: [u32; 1000] = [0u32; 1000]
+    let b: u64 = 0u64
+    while b < 1000u64 {
+        big[b] = (1000u64 - b).to_u32()
+        b += 1u64
+    }
+    let bscratch: [u32; 1000] = [0u32; 1000]
+    let bstats: [u32; 6] = [0u32; 6]
+    assert native_plat_frame_stats_us(big, 1000u32, mut bscratch, mut bstats) == 0i32
+    assert bstats[0] == 500u32 // 500500 / 1000 = 500.5 -> floor 500
+    assert bstats[1] == 500u32 // p50 index 499
+    assert bstats[2] == 990u32 // p99 index 989
+    assert bstats[3] == 995u32 // slowest 10 (991..1000) sum 9955 / 10
+    assert bstats[4] == 1u32
+    assert bstats[5] == 1000u32
+    // Shell-sorted scratch must be globally non-decreasing.
+    let s: u64 = 0u64
+    while s + 1u64 < 1000u64 {
+        assert bscratch[s] <= bscratch[s + 1u64]
+        s += 1u64
+    }
+}
+
+test "timer_ring_fast frame_stats shell sort handles odd sizes and duplicates" {
+    let samples: [u32; 37] = [
+        900u32, 100u32, 900u32, 500u32, 100u32, 700u32, 300u32, 900u32,
+        200u32, 100u32, 600u32, 800u32, 400u32, 500u32, 100u32, 900u32,
+        300u32, 700u32, 200u32, 500u32, 800u32, 100u32, 600u32, 400u32,
+        900u32, 300u32, 700u32, 200u32, 500u32, 800u32, 400u32, 600u32,
+        100u32, 900u32, 300u32, 700u32, 200u32,
+    ]
+    let scratch: [u32; 37] = [0u32; 37]
+    let stats: [u32; 6] = [0u32; 6]
+    assert native_plat_frame_stats_us(samples, 37u32, mut scratch, mut stats) == 0i32
+    assert stats[4] == 100u32
+    assert stats[5] == 900u32
+    let i: u64 = 0u64
+    while i + 1u64 < 37u64 {
+        assert scratch[i] <= scratch[i + 1u64]
+        i += 1u64
+    }
+    // p50 for n=37 is index (1850-1)/100 = 18 (0-based) = 500.
+    assert stats[1] == 500u32
+    // p99 for n=37 is the max sample 900.
+    assert stats[2] == 900u32
+    // One-percent low for n=37 is the slowest single sample 900.
+    assert stats[3] == 900u32
+}
+
+test "timer_ring_fast frame_stats OOB safety" {
+    let samples: [u32; 4] = [10u32, 20u32, 30u32, 40u32]
+    let scratch: [u32; 4] = [77u32, 77u32, 77u32, 77u32]
+
+    // Output slice too small: return -1 and leave everything untouched.
+    let small_stats: [u32; 5] = [0xDEADBEEFu32; 5]
+    assert native_plat_frame_stats_us(samples, 4u32, mut scratch, mut small_stats) == -1i32
+    let i: u64 = 0u64
+    while i < 5u64 {
+        assert small_stats[i] == 0xDEADBEEFu32
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 4u64 {
+        assert scratch[j] == 77u32
+        j += 1u64
+    }
+
+    // count exceeds samples length.
+    let stats: [u32; 6] = [0xCAFEBABEu32; 6]
+    assert native_plat_frame_stats_us(samples, 5u32, mut scratch, mut stats) == -1i32
+    let a: u64 = 0u64
+    while a < 6u64 {
+        assert stats[a] == 0xCAFEBABEu32
+        a += 1u64
+    }
+    let b: u64 = 0u64
+    while b < 4u64 {
+        assert scratch[b] == 77u32
+        b += 1u64
+    }
+
+    // count exceeds scratch length.
+    let short_scratch: [u32; 3] = [88u32, 88u32, 88u32]
+    let stats2: [u32; 6] = [0x0BADF00Du32; 6]
+    assert native_plat_frame_stats_us(samples, 4u32, mut short_scratch, mut stats2) == -1i32
+    let c: u64 = 0u64
+    while c < 6u64 {
+        assert stats2[c] == 0x0BADF00Du32
+        c += 1u64
+    }
+    let d: u64 = 0u64
+    while d < 3u64 {
+        assert short_scratch[d] == 88u32
+        d += 1u64
+    }
+
+    // Absurd count is rejected without touching memory.
+    assert native_plat_frame_stats_us(samples, 0xFFFFFFFFu32, mut scratch, mut stats2) == -1i32
+    assert stats2[0] == 0x0BADF00Du32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: hybrid sleep + spin frame pacer
+// ----------------------------------------------------------------------------
+
+test "timer_ring_fast pace_sleep 30 60 120 144 240 fps plans" {
+    // 30 Hz = 33333 us
+    plat_tr_t_expect_plan(33333u32, 5000u32, 200u32, 28133u32, 200u32)
+    // 60 Hz = 16667 us
+    plat_tr_t_expect_plan(16667u32, 4000u32, 100u32, 12567u32, 100u32)
+    // 120 Hz = 8333 us
+    plat_tr_t_expect_plan(8333u32, 1000u32, 50u32, 7283u32, 50u32)
+    // 144 Hz = 6944 us
+    plat_tr_t_expect_plan(6944u32, 2000u32, 250u32, 4694u32, 250u32)
+    // 240 Hz = 4167 us
+    plat_tr_t_expect_plan(4167u32, 1000u32, 100u32, 3067u32, 100u32)
+
+    // Sleep + spin always equals the remaining frame budget.
+    plat_tr_t_expect_plan(16667u32, 0u32, 500u32, 16167u32, 500u32)
+    plat_tr_t_expect_plan(16667u32, 16666u32, 500u32, 0u32, 1u32)
+}
+
+test "timer_ring_fast pace_sleep edge cases and OOB safety" {
+    // Already at/past target, or no target: zero plan.
+    plat_tr_t_expect_plan(16667u32, 16667u32, 200u32, 0u32, 0u32)
+    plat_tr_t_expect_plan(16667u32, 20000u32, 200u32, 0u32, 0u32)
+    plat_tr_t_expect_plan(0u32, 0u32, 200u32, 0u32, 0u32)
+    plat_tr_t_expect_plan(0u32, 5000u32, 200u32, 0u32, 0u32)
+
+    // Zero spin margin sleeps the whole remaining budget.
+    plat_tr_t_expect_plan(16667u32, 100u32, 0u32, 16567u32, 0u32)
+
+    // Margin equal to or larger than remaining clamps spin to remaining.
+    plat_tr_t_expect_plan(16667u32, 16000u32, 667u32, 0u32, 667u32)
+    plat_tr_t_expect_plan(16667u32, 16000u32, 5000u32, 0u32, 667u32)
+
+    // Max u32 inputs do not overflow.
+    plat_tr_t_expect_plan(0xFFFFFFFFu32, 0u32, 0xFFFFFFFFu32, 0u32, 0xFFFFFFFFu32)
+    plat_tr_t_expect_plan(0xFFFFFFFFu32, 1u32, 0xFFFFFFFFu32, 0u32, 0xFFFFFFFEu32)
+    plat_tr_t_expect_plan(0xFFFFFFFFu32, 0u32, 1u32, 0xFFFFFFFEu32, 1u32)
+
+    // OOB output slices return -1 and are not written.
+    let one: [u32; 1] = [0xDEADBEEFu32; 1]
+    assert native_plat_pace_sleep_us(100u32, 16667u32, 100u32, mut one) == -1i32
+    assert one[0] == 0xDEADBEEFu32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: wrap-safe power-of-two SPSC ring math
+// ----------------------------------------------------------------------------
+
+test "timer_ring_fast spsc avail wrap-around" {
+    // Explicit 32-bit wrap example: 0xFFFFFFF8 -> 0x00000004.
+    // used = (0x00000004 - 0xFFFFFFF8) mod 2^32 = 12, cap = 16.
+    assert native_plat_spsc_avail_read(0x00000004u32, 0xFFFFFFF8u32, 16u32) == 12u32
+    assert native_plat_spsc_avail_write(0x00000004u32, 0xFFFFFFF8u32, 16u32) == 4u32
+
+    // Same wrapped counters, cap = 16: empty and full states.
+    assert native_plat_spsc_avail_read(0x00000004u32, 0x00000004u32, 16u32) == 0u32
+    assert native_plat_spsc_avail_write(0x00000004u32, 0x00000004u32, 16u32) == 16u32
+    assert native_plat_spsc_avail_read(0x00000008u32, 0xFFFFFFF8u32, 16u32) == 16u32
+    assert native_plat_spsc_avail_write(0x00000008u32, 0xFFFFFFF8u32, 16u32) == 0u32
+
+    // Capacity 8 across the wrap boundary.
+    assert native_plat_spsc_avail_read(0x00000004u32, 0xFFFFFFFCu32, 8u32) == 8u32
+    assert native_plat_spsc_avail_write(0x00000004u32, 0xFFFFFFFCu32, 8u32) == 0u32
+    assert native_plat_spsc_avail_read(0x00000000u32, 0xFFFFFFF8u32, 8u32) == 8u32
+    assert native_plat_spsc_avail_write(0x00000000u32, 0xFFFFFFF8u32, 8u32) == 0u32
+    assert native_plat_spsc_avail_read(0x00000000u32, 0xFFFFFFFDu32, 8u32) == 3u32
+    assert native_plat_spsc_avail_write(0x00000000u32, 0xFFFFFFFDu32, 8u32) == 5u32
+
+    // Capacity 1 across wrap.
+    assert native_plat_spsc_avail_read(0x00000000u32, 0xFFFFFFFFu32, 1u32) == 1u32
+    assert native_plat_spsc_avail_write(0x00000000u32, 0xFFFFFFFFu32, 1u32) == 0u32
+    assert native_plat_spsc_avail_read(0xFFFFFFFFu32, 0xFFFFFFFFu32, 1u32) == 0u32
+    assert native_plat_spsc_avail_write(0xFFFFFFFFu32, 0xFFFFFFFFu32, 1u32) == 1u32
+}
+
+test "timer_ring_fast spsc occupancy invariants and invalid caps" {
+    let caps: [u32; 8] = [1u32, 2u32, 4u32, 8u32, 16u32, 32u32, 64u32, 1024u32]
+    let tails: [u32; 4] = [0u32, 0xFFFFFFF0u32, 0xFFFFFFF8u32, 0xFFFFFFFFu32]
+    let ci: u64 = 0u64
+    while ci < 8u64 {
+        let cap = caps[ci]
+        let ti: u64 = 0u64
+        while ti < 4u64 {
+            let tail = tails[ti]
+            let used: u32 = 0u32
+            while used <= cap {
+                plat_tr_t_check_ring(tail, used, cap)
+                used += 1u32
+            }
+            ti += 1u64
+        }
+        ci += 1u64
+    }
+
+    // Non-power-of-two and zero capacities are rejected as 0/0.
+    assert native_plat_spsc_avail_write(0u32, 0u32, 0u32) == 0u32
+    assert native_plat_spsc_avail_read(0u32, 0u32, 0u32) == 0u32
+    assert native_plat_spsc_avail_write(4u32, 0u32, 3u32) == 0u32
+    assert native_plat_spsc_avail_read(4u32, 0u32, 3u32) == 0u32
+    assert native_plat_spsc_avail_write(4u32, 0u32, 5u32) == 0u32
+    assert native_plat_spsc_avail_read(4u32, 0u32, 5u32) == 0u32
+    assert native_plat_spsc_avail_write(4u32, 0u32, 6u32) == 0u32
+    assert native_plat_spsc_avail_read(4u32, 0u32, 6u32) == 0u32
+    assert native_plat_spsc_avail_write(4u32, 0u32, 7u32) == 0u32
+    assert native_plat_spsc_avail_read(4u32, 0u32, 7u32) == 0u32
+    assert native_plat_spsc_avail_write(4u32, 0u32, 9u32) == 0u32
+    assert native_plat_spsc_avail_read(4u32, 0u32, 9u32) == 0u32
+    assert native_plat_spsc_avail_write(4u32, 0u32, 0x80000001u32) == 0u32
+    assert native_plat_spsc_avail_read(4u32, 0u32, 0x80000001u32) == 0u32
+
+    // Inconsistent occupancy (> capacity) reports 0 available on both sides.
+    assert native_plat_spsc_avail_write(20u32, 0u32, 8u32) == 0u32
+    assert native_plat_spsc_avail_read(20u32, 0u32, 8u32) == 0u32
+    assert native_plat_spsc_avail_write(0u32, 1u32, 8u32) == 0u32
+    assert native_plat_spsc_avail_read(0u32, 1u32, 8u32) == 0u32
+    assert native_plat_spsc_avail_write(0u32, 1u32, 1024u32) == 0u32
+    assert native_plat_spsc_avail_read(0u32, 1u32, 1024u32) == 0u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: overflow-safe tick -> nanosecond conversion
+// ----------------------------------------------------------------------------
+
+test "timer_ring_fast ticks_to_ns conversions" {
+    // 1 GHz: ticks are nanoseconds, including the full u64 range.
+    assert native_plat_ticks_to_ns(0u64, 1_000_000_000u64) == 0u64
+    assert native_plat_ticks_to_ns(123u64, 1_000_000_000u64) == 123u64
+    assert native_plat_ticks_to_ns(0xFFFFFFFFFFFFFFFFu64, 1_000_000_000u64) == 0xFFFFFFFFFFFFFFFFu64
+
+    // Zero frequency is safe and yields 0.
+    assert native_plat_ticks_to_ns(1u64, 0u64) == 0u64
+    assert native_plat_ticks_to_ns(0xFFFFFFFFFFFFFFFFu64, 0u64) == 0u64
+
+    // PS3 timebase 79.8 MHz.
+    assert native_plat_ticks_to_ns(79_800_000u64, 79_800_000u64) == 1_000_000_000u64
+    assert native_plat_ticks_to_ns(1u64, 79_800_000u64) == 12u64
+    assert native_plat_ticks_to_ns(39_900_000u64, 79_800_000u64) == 500_000_000u64
+    let ten_years_sec: u64 = 10u64 * 365u64 * 86400u64
+    let ten_years_ticks = ten_years_sec * 79_800_000u64
+    let ten_years_ns = ten_years_sec * 1_000_000_000u64
+    assert native_plat_ticks_to_ns(ten_years_ticks, 79_800_000u64) == ten_years_ns
+
+    // 1 Hz: exact boundary and saturation above u64 max.
+    assert native_plat_ticks_to_ns(1u64, 1u64) == 1_000_000_000u64
+    assert native_plat_ticks_to_ns(18_446_744_073u64, 1u64) == 18_446_744_073_000_000_000u64
+    assert native_plat_ticks_to_ns(18_446_744_074u64, 1u64) == 0xFFFFFFFFFFFFFFFFu64
+    assert native_plat_ticks_to_ns(0xFFFFFFFFFFFFFFFFu64, 1u64) == 0xFFFFFFFFFFFFFFFFu64
+
+    // Fractional and high-frequency conversions floor toward zero.
+    assert native_plat_ticks_to_ns(1u64, 3u64) == 333_333_333u64
+    assert native_plat_ticks_to_ns(2u64, 3u64) == 666_666_666u64
+    assert native_plat_ticks_to_ns(1u64, 2_000_000_000u64) == 0u64
+    assert native_plat_ticks_to_ns(3u64, 2_000_000_000u64) == 1u64
+    assert native_plat_ticks_to_ns(1u64, 0xFFFFFFFFFFFFFFFFu64) == 0u64
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "timer_ring_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let samples: [u32; 4] = [4000u32, 1000u32, 3000u32, 2000u32]
+    let scratch: [u32; 4] = [0u32; 4]
+    let stats: [u32; 6] = [0u32; 6]
+    assert plat_tr_t_zero_stats(samples, 4u32, mut scratch, mut stats) == 0i32
+    assert stats[0] == 2500u32
+    assert stats[1] == 2000u32
+    assert stats[2] == 4000u32
+    assert stats[3] == 4000u32
+    assert stats[4] == 1000u32
+    assert stats[5] == 4000u32
+
+    let plan: [u32; 2] = [0u32; 2]
+    assert plat_tr_t_zero_pace(4000u32, 16667u32, 100u32, mut plan) == 0i32
+    assert plan[0] == 12567u32
+    assert plan[1] == 100u32
+
+    assert plat_tr_t_zero_avail_write(0x00000004u32, 0xFFFFFFF8u32, 16u32) == 4u32
+    assert plat_tr_t_zero_avail_read(0x00000004u32, 0xFFFFFFF8u32, 16u32) == 12u32
+
+    assert plat_tr_t_zero_ticks(79_800_000u64, 79_800_000u64) == 1_000_000_000u64
+    assert plat_tr_t_zero_ticks(0xFFFFFFFFFFFFFFFFu64, 1u64) == 0xFFFFFFFFFFFFFFFFu64
+}

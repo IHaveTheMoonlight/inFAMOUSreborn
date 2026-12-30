@@ -1,0 +1,157 @@
+namespace ps3_cpu_state
+
+// ============================================================================
+// Portable PS3 CPU Context Snapshot Kernels
+//
+// Hardware-agnostic, zero-allocation helpers for PPU/SPU context state:
+//   - Branchless PowerPC Condition Register 4-bit field updates for signed
+//     and unsigned 32-bit compares (LT | GT | EQ | SO)
+//   - Fast 64-bit state hash over PPU GPRs (32 x u64) or SPU GPR words
+//     (512 x u32 widened to u64) for lockstep/differential verification
+//   - Portable SIMD u32x4 big-endian serialization of SPU GPRs
+//
+// All kernels use only portable std.simd / std.bytes operations, explicit
+// bounds checks and zero heap allocations, so they behave identically on every
+// CPU architecture.
+// ============================================================================
+
+priv const CTX_SNAP_CR_FIELD_MASK: u32 = 0xFu32
+priv const CTX_SNAP_CR_SIGN_BIAS: u32 = 0x80000000u32
+priv const CTX_SNAP_HASH_OFFSET_BASIS: u64 = 0xCBF29CE484222325u64
+priv const CTX_SNAP_HASH_PRIME: u64 = 0x00000100000001B3u64
+// Largest register count whose serialized size (reg_count * 16) fits in i32.
+priv const CTX_SNAP_PACK_MAX_REGS: u64 = 134217727u64
+
+// Merge a 4-bit field value into CR field `field` (0..7, masked modulo 8),
+// preserving the other 28 bits.
+@inline
+@overflow(wrap)
+priv fn ctx_snap_cr_merge(cr: u32, field: u32, field_bits: u32) -> u32 {
+    let shift = 28u32 - ((field & 7u32) * 4u32)
+    let clear = (CTX_SNAP_CR_FIELD_MASK << shift) ^ 0xFFFFFFFFu32
+    (cr & clear) | ((field_bits & CTX_SNAP_CR_FIELD_MASK) << shift)
+}
+
+// ----------------------------------------------------------------------------
+// Branchless PowerPC Condition Register field update for signed 32-bit
+// compares.
+//
+// CR layout: field 0 occupies bits 31..28 (shift 28), field 7 bits 3..0
+// (shift 0). Within each 4-bit field: LT=0x8, GT=0x4, EQ=0x2, SO=0x1.
+// `so` is treated as a boolean: any non-zero value sets the SO bit.
+// Signed values are biased by XOR 0x80000000 into unsigned order, so the
+// relation is resolved without overflow and without control-flow branches.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_cpu_cr_set_field_s32(cr: u32, field: u32, a: i32, b: i32, so: u32) -> u32 {
+    let ua = a.to_u32() ^ CTX_SNAP_CR_SIGN_BIAS
+    let ub = b.to_u32() ^ CTX_SNAP_CR_SIGN_BIAS
+    let lt: u32 = if ua < ub { 1u32 } else { 0u32 }
+    let gt: u32 = if ua > ub { 1u32 } else { 0u32 }
+    let eq = 1u32 - lt - gt
+    let so_bit: u32 = if so != 0u32 { 1u32 } else { 0u32 }
+    let bits = (lt << 3u32) | (gt << 2u32) | (eq << 1u32) | so_bit
+    ctx_snap_cr_merge(cr, field, bits)
+}
+
+// ----------------------------------------------------------------------------
+// Branchless PowerPC Condition Register field update for unsigned 32-bit
+// compares. Same CR layout and SO normalization as the signed variant.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_cpu_cr_set_field_u32(cr: u32, field: u32, a: u32, b: u32, so: u32) -> u32 {
+    let lt: u32 = if a < b { 1u32 } else { 0u32 }
+    let gt: u32 = if a > b { 1u32 } else { 0u32 }
+    let eq = 1u32 - lt - gt
+    let so_bit: u32 = if so != 0u32 { 1u32 } else { 0u32 }
+    let bits = (lt << 3u32) | (gt << 2u32) | (eq << 1u32) | so_bit
+    ctx_snap_cr_merge(cr, field, bits)
+}
+
+// ----------------------------------------------------------------------------
+// Fast 64-bit state hash over `count` 64-bit GPR values.
+//
+// PPU callers pass 32 x u64 (one per GPR); SPU callers pass 512 x u32 GPR
+// words widened to u64 (128 registers x 4 words). `count` is clamped to the
+// slice length so out-of-range counts never read past the end. Uses an
+// FNV-1a-style per-word mix followed by a splitmix64 finalizer for full
+// avalanche across all 64 output bits. Zero heap allocation.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_cpu_gpr32_hash64(gprs: [u64], count: u32) -> u64 {
+    let avail = gprs.len()
+    let requested = count.to_u64()
+    let n = if requested < avail { requested } else { avail }
+    let h: u64 = CTX_SNAP_HASH_OFFSET_BASIS
+    let i: u64 = 0u64
+    while i < n {
+        h = (h ^ gprs[i]) * CTX_SNAP_HASH_PRIME
+        i += 1u64
+    }
+    h = (h ^ (h >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    h = (h ^ (h >> 27u64)) * 0x94D049BB133111EBu64
+    h ^ (h >> 31u64)
+}
+
+// ----------------------------------------------------------------------------
+// Portable SIMD u32x4 helpers for big-endian serialization.
+// ----------------------------------------------------------------------------
+
+// Byte-swap each 32-bit lane in a portable u32x4 register (rotate 16 then
+// exchange the bytes inside each half). No host-endian assumptions or
+// hardware-specific intrinsics.
+@inline
+@overflow(wrap)
+priv fn ctx_snap_bswap_u32x4(v: simd<u32, 4>) -> simd<u32, 4> {
+    let r = std.simd.u32x4.rotate_left(v, 16u32)
+    let mask = std.simd.u32x4.splat(0x00FF00FFu32)
+    ((r & mask) << 8u32) | ((r >> 8u32) & mask)
+}
+
+// Store 4 words as 16 big-endian bytes. Lanes are byte-swapped in the u32x4
+// register, then written with explicit little-endian stores, so the emitted
+// byte order is big-endian on every host architecture.
+@inline
+@overflow(wrap)
+priv fn ctx_snap_store_u32x4_be(v: simd<u32, 4>, mut out_be: [u8], at: u64) {
+    let lanes = std.simd.u32x4.to_array(ctx_snap_bswap_u32x4(v))
+    std.bytes.store_u32_le_slice(mut out_be, at, lanes[0])
+    std.bytes.store_u32_le_slice(mut out_be, at + 4u64, lanes[1])
+    std.bytes.store_u32_le_slice(mut out_be, at + 8u64, lanes[2])
+    std.bytes.store_u32_le_slice(mut out_be, at + 12u64, lanes[3])
+}
+
+// ----------------------------------------------------------------------------
+// Portable SIMD u32x4 big-endian serialization of `reg_count` 128-bit SPU
+// registers for save-state/debug dumps.
+//
+// `gpr_words` holds `reg_count * 4` host-order u32 words (4 words per
+// 128-bit register); `out_be` receives `reg_count * 16` bytes, each 32-bit
+// word serialized most-significant byte first in register/lane order.
+// Returns the number of bytes written, or -1 on out-of-bounds slices or when
+// `reg_count * 16` would exceed i32. Validation happens before any write, so
+// error paths leave `out_be` untouched.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_cpu_pack_spu_gprs_be(gpr_words: [u32], mut out_be: [u8], reg_count: u32) -> i32 {
+    let regs = reg_count.to_u64()
+    if regs > CTX_SNAP_PACK_MAX_REGS {
+        return -1i32
+    }
+    let words_needed = regs * 4u64
+    let bytes_needed = regs * 16u64
+    if words_needed > gpr_words.len() || bytes_needed > out_be.len() {
+        return -1i32
+    }
+    let r: u64 = 0u64
+    while r < regs {
+        let v = std.simd.u32x4.load_slice(gpr_words, r * 4u64)
+        ctx_snap_store_u32x4_be(v, mut out_be, r * 16u64)
+        r += 1u64
+    }
+    bytes_needed.to_i32()
+}

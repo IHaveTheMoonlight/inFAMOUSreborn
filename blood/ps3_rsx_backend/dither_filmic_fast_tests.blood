@@ -1,0 +1,773 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds, NaN & Zero-Alloc Budget Tests for
+// dither_filmic_fast.blood
+//
+// All private helpers are prefixed `dth_t_` to avoid collisions with sibling
+// test files in `ps3_rsx_backend`.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn dth_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) {
+        return false
+    }
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn dth_t_fract_ref(v: f32) -> f32 {
+    let f = v - std.f32.floor(v)
+    if !(f >= 0.0f32) {
+        return 0.0f32
+    }
+    if f >= 1.0f32 {
+        return 0.0f32
+    }
+    f
+}
+
+@inline
+@overflow(wrap)
+priv fn dth_t_ref_ign(x: u32, y: u32, frame_idx: u32) -> f32 {
+    let r2x = 0.7548776662466927f32
+    let r2y = 0.5698402909980532f32
+    let frame_f = frame_idx.to_f32()
+    let fx = x.to_f32() + r2x * frame_f
+    let fy = y.to_f32() + r2y * frame_f
+    let inner = dth_t_fract_ref(0.06711056f32 * fx + 0.00583715f32 * fy)
+    dth_t_fract_ref(52.9829189f32 * inner)
+}
+
+@inline
+@overflow(wrap)
+priv fn dth_t_ref_bayer(x: u32, y: u32) -> f32 {
+    let m: [u32; 16] = [
+        0u32, 8u32, 2u32, 10u32,
+        12u32, 4u32, 14u32, 6u32,
+        3u32, 11u32, 1u32, 9u32,
+        15u32, 7u32, 13u32, 5u32,
+    ]
+    let idx = ((y & 3u32) * 4u32 + (x & 3u32)).to_u64()
+    (m[idx].to_f32() + 0.5f32) / 16.0f32
+}
+
+@inline
+@overflow(wrap)
+priv fn dth_t_ref_tonemap_ch(
+    r: f32,
+    g: f32,
+    b: f32,
+    c: f32,
+    white_point: f32,
+) -> f32 {
+    let l_raw = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+    let l = if l_raw > 0.0f32 { l_raw } else { 0.0f32 }
+    let wp2 = white_point * white_point
+    let l_out = (l * (1.0f32 + l / wp2)) / (1.0f32 + l)
+    let denom = if l > 1.0e-6f32 { l } else { 1.0e-6f32 }
+    let out = c * (l_out / denom)
+    if std.f32.is_nan(out) || out <= 0.0f32 {
+        return 0.0f32
+    }
+    if out >= 1.0f32 {
+        return 1.0f32
+    }
+    out
+}
+
+@inline
+@overflow(wrap)
+priv fn dth_t_put_px(mut buf: [f32], idx: u64, r: f32, g: f32, b: f32) {
+    let off = idx * 3u64
+    buf[off] = r
+    buf[off + 1u64] = g
+    buf[off + 2u64] = b
+}
+
+@overflow(wrap)
+priv fn dth_t_fill_rgb(mut buf: [f32], r: f32, g: f32, b: f32) {
+    let pixels = buf.len() / 3u64
+    let p: u64 = 0u64
+    while p < pixels {
+        dth_t_put_px(mut buf, p, r, g, b)
+        p += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn dth_t_all_eq_f32(buf: [f32], value: f32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn dth_t_all_eq_u8(buf: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn dth_t_check_uniform_rgb(buf: [u8], pixels: u64, want: u8) -> bool {
+    let p: u64 = 0u64
+    while p < pixels {
+        let off = p * 4u64
+        if buf[off] != want ||
+            buf[off + 1u64] != want ||
+            buf[off + 2u64] != want {
+            return false
+        }
+        if buf[off + 3u64] != 255u8 {
+            return false
+        }
+        p += 1u64
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: 4x4 Bayer ordered-dither threshold
+// ----------------------------------------------------------------------------
+
+test "dither_filmic bayer4x4 exact matrix, periodicity and mean" {
+    let expected_m: [u32; 16] = [
+        0u32, 8u32, 2u32, 10u32,
+        12u32, 4u32, 14u32, 6u32,
+        3u32, 11u32, 1u32, 9u32,
+        15u32, 7u32, 13u32, 5u32,
+    ]
+    let seen: u32 = 0u32
+    let sum: f32 = 0.0f32
+    let y: u32 = 0u32
+    while y < 4u32 {
+        let x: u32 = 0u32
+        while x < 4u32 {
+            let t = native_rsx_bayer4x4_threshold(x, y)
+            assert !std.f32.is_nan(t)
+            assert t > 0.0f32 && t < 1.0f32
+
+            let idx = (y * 4u32 + x).to_u64()
+            let m = expected_m[idx]
+            let want = (m.to_f32() + 0.5f32) / 16.0f32
+            assert t == want
+            assert t == dth_t_ref_bayer(x, y)
+
+            seen |= 1u32 << m
+            sum += t
+
+            // Periodicity over the 4x4 tile and high coordinate bits.
+            assert native_rsx_bayer4x4_threshold(x + 4u32, y) == t
+            assert native_rsx_bayer4x4_threshold(x, y + 4u32) == t
+            assert native_rsx_bayer4x4_threshold(x + 1024u32, y + 2048u32) == t
+
+            x += 1u32
+        }
+        y += 1u32
+    }
+    // All 16 distinct matrix values (0.5..15.5)/16.0 are present.
+    assert seen == 0xFFFFu32
+    let mean = sum / 16.0f32
+    assert dth_t_approx(mean, 0.5f32, 1.0e-6f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: Interleaved Gradient Noise with R2 temporal offset
+// ----------------------------------------------------------------------------
+
+test "dither_filmic ign range, reference and temporal variation" {
+    let frame: u32 = 0u32
+    while frame < 4u32 {
+        let y: u32 = 0u32
+        while y < 16u32 {
+            let x: u32 = 0u32
+            while x < 16u32 {
+                let v = native_rsx_ign_noise_2d(x, y, frame)
+                assert !std.f32.is_nan(v)
+                assert v >= 0.0f32 && v < 1.0f32
+                assert dth_t_approx(v, dth_t_ref_ign(x, y, frame), 1.0e-6f32)
+                x += 1u32
+            }
+            y += 1u32
+        }
+        frame += 1u32
+    }
+
+    // Spatial decorrelation at a fixed frame.
+    let base = native_rsx_ign_noise_2d(0u32, 0u32, 0u32)
+    assert base == 0.0f32
+    assert native_rsx_ign_noise_2d(1u32, 0u32, 0u32) != base
+    assert native_rsx_ign_noise_2d(0u32, 1u32, 0u32) != base
+
+    // R2 temporal offset: frames 0..7 at a fixed pixel vary and stay in [0, 1).
+    let frames: [u32; 8] = [
+        0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32,
+    ]
+    let distinct: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let v = native_rsx_ign_noise_2d(3u32, 7u32, frames[i])
+        assert !std.f32.is_nan(v)
+        assert v >= 0.0f32 && v < 1.0f32
+        let unique: bool = true
+        let j: u64 = 0u64
+        while j < i {
+            if native_rsx_ign_noise_2d(3u32, 7u32, frames[j]) == v {
+                unique = false
+            }
+            j += 1u64
+        }
+        if unique {
+            distinct += 1u32
+        }
+        i += 1u64
+    }
+    assert distinct >= 6u32
+    assert native_rsx_ign_noise_2d(3u32, 7u32, 0u32) !=
+        native_rsx_ign_noise_2d(3u32, 7u32, 1u32)
+
+    // Extreme coordinates / frames still stay strictly inside [0, 1).
+    let ex = native_rsx_ign_noise_2d(0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32)
+    assert !std.f32.is_nan(ex)
+    assert ex >= 0.0f32 && ex < 1.0f32
+    let ex2 = native_rsx_ign_noise_2d(0xFFFFFFFFu32, 0u32, 0x7FFFFFFFu32)
+    assert !std.f32.is_nan(ex2)
+    assert ex2 >= 0.0f32 && ex2 < 1.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: Extended Reinhard luminance-preserving tonemap
+// ----------------------------------------------------------------------------
+
+test "dither_filmic reinhard luma tonemap endpoints, white point and hue" {
+    let wp = 4.0f32
+    let src: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32,
+        wp, wp, wp,
+        0.4f32, 0.2f32, 0.1f32,
+        -1.0f32, std.f32.NAN, -0.25f32,
+    ]
+    let dst: [f32; 14] = [-7.0f32; 14]
+    let rc = native_rsx_reinhard_luma_tonemap_batch(src, 4u32, wp, mut dst)
+    assert rc == 4i32
+
+    // 0 -> 0.
+    assert dst[0] == 0.0f32 && dst[1] == 0.0f32 && dst[2] == 0.0f32
+
+    // Grey at the white point -> 1.0.
+    assert dth_t_approx(dst[3], 1.0f32, 1.0e-4f32)
+    assert dth_t_approx(dst[4], 1.0f32, 1.0e-4f32)
+    assert dth_t_approx(dst[5], 1.0f32, 1.0e-4f32)
+
+    // Hue ratios R/G and R/B are preserved (common scale, no clamping).
+    let r = dst[6]
+    let g = dst[7]
+    let b = dst[8]
+    assert r > 0.0f32 && g > 0.0f32 && b > 0.0f32
+    assert r < 1.0f32 && g < 1.0f32 && b < 1.0f32
+    assert dth_t_approx(r / g, 2.0f32, 1.0e-5f32)
+    assert dth_t_approx(r / b, 4.0f32, 1.0e-5f32)
+    assert dth_t_approx(r, dth_t_ref_tonemap_ch(0.4f32, 0.2f32, 0.1f32, 0.4f32, wp), 1.0e-5f32)
+    assert dth_t_approx(g, dth_t_ref_tonemap_ch(0.4f32, 0.2f32, 0.1f32, 0.2f32, wp), 1.0e-5f32)
+    assert dth_t_approx(b, dth_t_ref_tonemap_ch(0.4f32, 0.2f32, 0.1f32, 0.1f32, wp), 1.0e-5f32)
+
+    // Output luminance equals the extended Reinhard l_out.
+    let l_in = 0.2126f32 * 0.4f32 + 0.7152f32 * 0.2f32 + 0.0722f32 * 0.1f32
+    let l_out_want = (l_in * (1.0f32 + l_in / (wp * wp))) / (1.0f32 + l_in)
+    let l_out = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+    assert dth_t_approx(l_out, l_out_want, 1.0e-5f32)
+
+    // Negative / NaN channels map to 0.0.
+    assert dst[9] == 0.0f32
+    assert dst[10] == 0.0f32
+    assert dst[11] == 0.0f32
+
+    // Extra capacity beyond count * 3 is untouched.
+    assert dst[12] == -7.0f32 && dst[13] == -7.0f32
+
+    // White point sweep: grey (wp, wp, wp) always maps to 1.0.
+    let wps: [f32; 3] = [1.0f32, 2.0f32, 4.0f32]
+    let k: u64 = 0u64
+    while k < 3u64 {
+        let w = wps[k]
+        let grey: [f32; 3] = [w, w, w]
+        let out: [f32; 3] = [-7.0f32; 3]
+        assert native_rsx_reinhard_luma_tonemap_batch(grey, 1u32, w, mut out) == 1i32
+        assert dth_t_approx(out[0], 1.0f32, 1.0e-4f32)
+        assert dth_t_approx(out[1], 1.0f32, 1.0e-4f32)
+        assert dth_t_approx(out[2], 1.0f32, 1.0e-4f32)
+        k += 1u64
+    }
+}
+
+test "dither_filmic reinhard clamping, NaN safety, bounds and invalid white points" {
+    // HDR, infinities, NaN, negatives and tiny values all stay finite in [0, 1].
+    let hdr: [f32; 18] = [
+        100.0f32, 50.0f32, 20.0f32,
+        std.f32.INFINITY, 1.0f32, 1.0f32,
+        0.0f32, 0.0f32, std.f32.INFINITY,
+        std.f32.NAN, 0.5f32, -0.5f32,
+        0.0f32, 0.0f32, 0.0f32,
+        1.0e-7f32, 1.0e-7f32, 1.0e-7f32,
+    ]
+    let out: [f32; 18] = [-7.0f32; 18]
+    assert native_rsx_reinhard_luma_tonemap_batch(hdr, 6u32, 1.0f32, mut out) == 6i32
+    let i: u64 = 0u64
+    while i < 18u64 {
+        assert !std.f32.is_nan(out[i])
+        assert std.f32.is_finite(out[i])
+        assert out[i] >= 0.0f32 && out[i] <= 1.0f32
+        i += 1u64
+    }
+    assert out[0] == 1.0f32 && out[1] == 1.0f32 && out[2] == 1.0f32
+    assert out[3] == 1.0f32 && out[4] == 1.0f32 && out[5] == 1.0f32
+    assert out[6] == 0.0f32 && out[7] == 0.0f32 && out[8] == 1.0f32
+    assert out[12] == 0.0f32 && out[13] == 0.0f32 && out[14] == 0.0f32
+
+    // Count sweep covers tails and leaves extra destination slots untouched.
+    let src: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        2.0f32, 2.0f32, 2.0f32,
+    ]
+    let counts: [u32; 4] = [0u32, 1u32, 2u32, 3u32]
+    let c: u64 = 0u64
+    while c < 4u64 {
+        let count = counts[c]
+        let n = count.to_u64()
+        let dst: [f32; 11] = [-7.0f32; 11]
+        assert native_rsx_reinhard_luma_tonemap_batch(src, count, 4.0f32, mut dst) == count.to_i32()
+        let p: u64 = 0u64
+        while p < n {
+            let off = p * 3u64
+            assert dth_t_approx(
+                dst[off],
+                dth_t_ref_tonemap_ch(src[off], src[off + 1u64], src[off + 2u64], src[off], 4.0f32),
+                1.0e-5f32,
+            )
+            assert dth_t_approx(
+                dst[off + 1u64],
+                dth_t_ref_tonemap_ch(src[off], src[off + 1u64], src[off + 2u64], src[off + 1u64], 4.0f32),
+                1.0e-5f32,
+            )
+            assert dth_t_approx(
+                dst[off + 2u64],
+                dth_t_ref_tonemap_ch(src[off], src[off + 1u64], src[off + 2u64], src[off + 2u64], 4.0f32),
+                1.0e-5f32,
+            )
+            p += 1u64
+        }
+        let tail = n * 3u64
+        while tail < 11u64 {
+            assert dst[tail] == -7.0f32
+            tail += 1u64
+        }
+        c += 1u64
+    }
+
+    // Invalid white points are rejected without touching the destination.
+    let one: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let guard: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_reinhard_luma_tonemap_batch(one, 1u32, 0.0f32, mut guard) == -1i32
+    assert native_rsx_reinhard_luma_tonemap_batch(one, 1u32, -1.0f32, mut guard) == -1i32
+    assert native_rsx_reinhard_luma_tonemap_batch(one, 1u32, 0.0001f32, mut guard) == -1i32
+    assert native_rsx_reinhard_luma_tonemap_batch(one, 1u32, 0.00001f32, mut guard) == -1i32
+    assert native_rsx_reinhard_luma_tonemap_batch(one, 1u32, std.f32.NAN, mut guard) == -1i32
+    assert native_rsx_reinhard_luma_tonemap_batch(one, 1u32, std.f32.INFINITY, mut guard) == -1i32
+    assert native_rsx_reinhard_luma_tonemap_batch(one, 1u32, std.f32.NEG_INFINITY, mut guard) == -1i32
+    assert dth_t_all_eq_f32(guard, -7.0f32)
+
+    // Just above the threshold is accepted.
+    assert native_rsx_reinhard_luma_tonemap_batch(one, 1u32, 0.0002f32, mut guard) == 1i32
+    assert guard[3] == -7.0f32
+    assert guard[0] >= 0.0f32 && guard[0] <= 1.0f32
+
+    // Short slices and oversized counts leave the destination untouched.
+    let short_src: [f32; 5] = [1.0f32; 5]
+    let dst6: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_reinhard_luma_tonemap_batch(short_src, 2u32, 4.0f32, mut dst6) == -1i32
+    assert dth_t_all_eq_f32(dst6, -7.0f32)
+
+    let src6: [f32; 6] = [1.0f32; 6]
+    let short_dst: [f32; 5] = [-7.0f32; 5]
+    assert native_rsx_reinhard_luma_tonemap_batch(src6, 2u32, 4.0f32, mut short_dst) == -1i32
+    assert dth_t_all_eq_f32(short_dst, -7.0f32)
+
+    assert native_rsx_reinhard_luma_tonemap_batch(
+        src6,
+        0x80000000u32,
+        4.0f32,
+        mut dst6,
+    ) == -1i32
+    assert dth_t_all_eq_f32(dst6, -7.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: dithered RGB32F -> RGBA8 quantizer
+// ----------------------------------------------------------------------------
+
+test "dither_filmic quantizer preserves pure 0 and 1 with alpha 255" {
+    // Bayer path, 4x4.
+    let zero4: [f32; 48] = [0.0f32; 48]
+    let dst4: [u8; 65] = [0xABu8; 65]
+    assert native_rsx_quantize_dither_rgba8_2d(zero4, 4u32, 4u32, 0u32, 0u32, mut dst4) == 16i32
+    assert dth_t_check_uniform_rgb(dst4, 16u64, 0u8)
+    assert dst4[64] == 0xABu8
+
+    let one4: [f32; 48] = [1.0f32; 48]
+    let dst4_one: [u8; 64] = [0xABu8; 64]
+    assert native_rsx_quantize_dither_rgba8_2d(one4, 4u32, 4u32, 0u32, 0u32, mut dst4_one) == 16i32
+    assert dth_t_check_uniform_rgb(dst4_one, 16u64, 255u8)
+
+    // IGN path, 16x16 across multiple frames.
+    let zero16: [f32; 768] = [0.0f32; 768]
+    let one16: [f32; 768] = [1.0f32; 768]
+    let frames: [u32; 2] = [0u32, 7u32]
+    let f: u64 = 0u64
+    while f < 2u64 {
+        let frame = frames[f]
+        let dz: [u8; 1024] = [0xABu8; 1024]
+        assert native_rsx_quantize_dither_rgba8_2d(
+            zero16,
+            16u32,
+            16u32,
+            1u32,
+            frame,
+            mut dz,
+        ) == 256i32
+        assert dth_t_check_uniform_rgb(dz, 256u64, 0u8)
+
+        let do_: [u8; 1024] = [0xABu8; 1024]
+        assert native_rsx_quantize_dither_rgba8_2d(
+            one16,
+            16u32,
+            16u32,
+            1u32,
+            frame,
+            mut do_,
+        ) == 256i32
+        assert dth_t_check_uniform_rgb(do_, 256u64, 255u8)
+        f += 1u64
+    }
+
+    // NaN, negative, +Inf and out-of-range channels saturate to endpoints.
+    let mixed: [f32; 12] = [
+        std.f32.NAN, -1.0f32, 2.0f32,
+        0.0f32, 1.0f32, std.f32.INFINITY,
+        std.f32.NEG_INFINITY, -0.001f32, 1.5f32,
+        1.0f32, 0.0f32, 1.0f32,
+    ]
+    let expected: [u8; 16] = [
+        0u8, 0u8, 255u8, 255u8,
+        0u8, 255u8, 255u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,
+        255u8, 0u8, 255u8, 255u8,
+    ]
+    let mode: u32 = 0u32
+    while mode < 2u32 {
+        let dm: [u8; 16] = [0xABu8; 16]
+        assert native_rsx_quantize_dither_rgba8_2d(
+            mixed,
+            4u32,
+            1u32,
+            mode,
+            3u32,
+            mut dm,
+        ) == 4i32
+        let j: u64 = 0u64
+        while j < 16u64 {
+            assert dm[j] == expected[j]
+            j += 1u64
+        }
+        mode += 1u32
+    }
+}
+
+test "dither_filmic quantizer dithers 0.5/255 across 0 and 1" {
+    let v = 0.5f32 / 255.0f32
+
+    // Bayer 4x4: every channel of 8 pixels rounds to 0 and 8 to 1.
+    let src4: [f32; 48] = [0.0f32; 48]
+    dth_t_fill_rgb(mut src4, v, v, v)
+    let dst4: [u8; 64] = [0xABu8; 64]
+    assert native_rsx_quantize_dither_rgba8_2d(src4, 4u32, 4u32, 0u32, 0u32, mut dst4) == 16i32
+    let ones: u64 = 0u64
+    let y: u32 = 0u32
+    while y < 4u32 {
+        let x: u32 = 0u32
+        while x < 4u32 {
+            let p = (y * 4u32 + x).to_u64()
+            let off = p * 4u64
+            let noise = native_rsx_bayer4x4_threshold(x, y)
+            let want: u8 = if noise >= 0.5f32 { 1u8 } else { 0u8 }
+            assert dst4[off] == want
+            assert dst4[off + 1u64] == want
+            assert dst4[off + 2u64] == want
+            assert dst4[off + 3u64] == 255u8
+            if want == 1u8 {
+                ones += 1u64
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    assert ones == 8u64
+
+    // Mid-tone fractional value also splits 8/8 across 128 and 129.
+    let mid = 128.5f32 / 255.0f32
+    let src_mid: [f32; 48] = [0.0f32; 48]
+    dth_t_fill_rgb(mut src_mid, mid, mid, mid)
+    let dst_mid: [u8; 64] = [0xABu8; 64]
+    assert native_rsx_quantize_dither_rgba8_2d(src_mid, 4u32, 4u32, 0u32, 0u32, mut dst_mid) == 16i32
+    let hi: u64 = 0u64
+    y = 0u32
+    while y < 4u32 {
+        let x: u32 = 0u32
+        while x < 4u32 {
+            let p = (y * 4u32 + x).to_u64()
+            let off = p * 4u64
+            let noise = native_rsx_bayer4x4_threshold(x, y)
+            let want: u8 = if noise > 0.5f32 { 129u8 } else { 128u8 }
+            assert dst_mid[off] == want
+            assert dst_mid[off + 1u64] == want
+            assert dst_mid[off + 2u64] == want
+            assert dst_mid[off + 3u64] == 255u8
+            if want == 129u8 {
+                hi += 1u64
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    assert hi == 8u64
+
+    // IGN 16x16: value splits between 0 and 1, matches IGN reference, and
+    // changes with the temporal frame offset (nonzero use_ign selects IGN).
+    let src16: [f32; 768] = [0.0f32; 768]
+    dth_t_fill_rgb(mut src16, v, v, v)
+    let dst0: [u8; 1024] = [0xABu8; 1024]
+    let dst1: [u8; 1024] = [0xABu8; 1024]
+    assert native_rsx_quantize_dither_rgba8_2d(src16, 16u32, 16u32, 1u32, 0u32, mut dst0) == 256i32
+    assert native_rsx_quantize_dither_rgba8_2d(src16, 16u32, 16u32, 7u32, 1u32, mut dst1) == 256i32
+    let ones0: u64 = 0u64
+    let ones1: u64 = 0u64
+    let diff: u64 = 0u64
+    let yy: u32 = 0u32
+    while yy < 16u32 {
+        let xx: u32 = 0u32
+        while xx < 16u32 {
+            let p = (yy * 16u32 + xx).to_u64()
+            let off = p * 4u64
+            let n0 = native_rsx_ign_noise_2d(xx, yy, 0u32)
+            let w0: u8 = if n0 >= 0.5f32 { 1u8 } else { 0u8 }
+            assert dst0[off] == w0
+            assert dst0[off + 1u64] == w0
+            assert dst0[off + 2u64] == w0
+            assert dst0[off + 3u64] == 255u8
+
+            let n1 = native_rsx_ign_noise_2d(xx, yy, 1u32)
+            let w1: u8 = if n1 >= 0.5f32 { 1u8 } else { 0u8 }
+            assert dst1[off] == w1
+            assert dst1[off + 1u64] == w1
+            assert dst1[off + 2u64] == w1
+            assert dst1[off + 3u64] == 255u8
+
+            if w0 == 1u8 {
+                ones0 += 1u64
+            }
+            if w1 == 1u8 {
+                ones1 += 1u64
+            }
+            if dst0[off] != dst1[off] {
+                diff += 1u64
+            }
+            xx += 1u32
+        }
+        yy += 1u32
+    }
+    assert ones0 > 0u64 && ones0 < 256u64
+    assert ones1 > 0u64 && ones1 < 256u64
+    assert diff > 0u64
+}
+
+test "dither_filmic quantizer bounds, empty dims and OOB rejection" {
+    let src: [f32; 12] = [0.5f32; 12]
+    let guard: [u8; 64] = [0xABu8; 64]
+
+    // Zero dimensions are rejected without writing.
+    assert native_rsx_quantize_dither_rgba8_2d(src, 0u32, 4u32, 0u32, 0u32, mut guard) == -1i32
+    assert native_rsx_quantize_dither_rgba8_2d(src, 4u32, 0u32, 0u32, 0u32, mut guard) == -1i32
+    assert native_rsx_quantize_dither_rgba8_2d(src, 0u32, 0u32, 0u32, 0u32, mut guard) == -1i32
+    assert dth_t_all_eq_u8(guard, 0xABu8)
+
+    // Short source (needs 12 floats for 2x2).
+    let short_src: [f32; 11] = [0.5f32; 11]
+    assert native_rsx_quantize_dither_rgba8_2d(short_src, 2u32, 2u32, 0u32, 0u32, mut guard) == -1i32
+    assert dth_t_all_eq_u8(guard, 0xABu8)
+
+    // Short destination (needs 16 bytes for 2x2).
+    let short_dst: [u8; 15] = [0xABu8; 15]
+    assert native_rsx_quantize_dither_rgba8_2d(src, 2u32, 2u32, 0u32, 0u32, mut short_dst) == -1i32
+    assert dth_t_all_eq_u8(short_dst, 0xABu8)
+
+    // Huge dimensions (including pixel counts beyond i32) are rejected.
+    let big_guard: [u8; 16] = [0xABu8; 16]
+    assert native_rsx_quantize_dither_rgba8_2d(
+        src,
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+        0u32,
+        0u32,
+        mut big_guard,
+    ) == -1i32
+    assert native_rsx_quantize_dither_rgba8_2d(
+        src,
+        0x80000000u32,
+        1u32,
+        0u32,
+        0u32,
+        mut big_guard,
+    ) == -1i32
+    assert native_rsx_quantize_dither_rgba8_2d(
+        src,
+        1u32,
+        0x80000000u32,
+        0u32,
+        0u32,
+        mut big_guard,
+    ) == -1i32
+    assert native_rsx_quantize_dither_rgba8_2d(
+        src,
+        0x40000000u32,
+        2u32,
+        0u32,
+        0u32,
+        mut big_guard,
+    ) == -1i32
+    assert dth_t_all_eq_u8(big_guard, 0xABu8)
+
+    // Valid 2x3 image: channel order, row-major layout and extra capacity.
+    let src6: [f32; 18] = [
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 0.0f32, 1.0f32,
+    ]
+    let expected: [u8; 24] = [
+        255u8, 0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,
+        0u8, 0u8, 0u8, 255u8,
+        255u8, 255u8, 255u8, 255u8,
+        255u8, 0u8, 255u8, 255u8,
+    ]
+    let dst_a: [u8; 26] = [0xABu8; 26]
+    assert native_rsx_quantize_dither_rgba8_2d(src6, 2u32, 3u32, 0u32, 0u32, mut dst_a) == 6i32
+    let i: u64 = 0u64
+    while i < 24u64 {
+        assert dst_a[i] == expected[i]
+        i += 1u64
+    }
+    assert dst_a[24] == 0xABu8 && dst_a[25] == 0xABu8
+
+    let dst_b: [u8; 25] = [0xABu8; 25]
+    assert native_rsx_quantize_dither_rgba8_2d(src6, 2u32, 3u32, 9u32, 4u32, mut dst_b) == 6i32
+    i = 0u64
+    while i < 24u64 {
+        assert dst_b[i] == expected[i]
+        i += 1u64
+    }
+    assert dst_b[24] == 0xABu8
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn dth_t_zero_alloc_bayer(x: u32, y: u32) -> f32 {
+    native_rsx_bayer4x4_threshold(x, y)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dth_t_zero_alloc_ign(x: u32, y: u32, frame_idx: u32) -> f32 {
+    native_rsx_ign_noise_2d(x, y, frame_idx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dth_t_zero_alloc_tonemap(
+    hdr_rgb: [f32],
+    count: u32,
+    white_point: f32,
+    mut ldr_rgb: [f32],
+) -> i32 {
+    native_rsx_reinhard_luma_tonemap_batch(hdr_rgb, count, white_point, mut ldr_rgb)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dth_t_zero_alloc_quantize(
+    src_rgb32f: [f32],
+    width: u32,
+    height: u32,
+    use_ign: u32,
+    frame_idx: u32,
+    mut dst_rgba8: [u8],
+) -> i32 {
+    native_rsx_quantize_dither_rgba8_2d(
+        src_rgb32f,
+        width,
+        height,
+        use_ign,
+        frame_idx,
+        mut dst_rgba8,
+    )
+}
+
+test "dither_filmic kernels run under @budget(max_heap_allocs: 0)" {
+    // Bayer threshold.
+    assert dth_t_zero_alloc_bayer(3u32, 2u32) == 9.5f32 / 16.0f32
+
+    // IGN with R2 frame offset.
+    let n = dth_t_zero_alloc_ign(2u32, 5u32, 1u32)
+    assert !std.f32.is_nan(n) && n >= 0.0f32 && n < 1.0f32
+    assert n == native_rsx_ign_noise_2d(2u32, 5u32, 1u32)
+
+    // Reinhard luminance tonemap: black stays black, white point saturates.
+    let hdr: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 2.0f32, 2.0f32, 2.0f32]
+    let ldr: [f32; 6] = [-7.0f32; 6]
+    assert dth_t_zero_alloc_tonemap(hdr, 2u32, 2.0f32, mut ldr) == 2i32
+    assert ldr[0] == 0.0f32 && ldr[1] == 0.0f32 && ldr[2] == 0.0f32
+    assert dth_t_approx(ldr[3], 1.0f32, 1.0e-4f32)
+    assert dth_t_approx(ldr[4], 1.0f32, 1.0e-4f32)
+    assert dth_t_approx(ldr[5], 1.0f32, 1.0e-4f32)
+
+    // Dithered quantizer: 2x2 pure white and pure black.
+    let src: [f32; 12] = [
+        1.0f32, 1.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+    ]
+    let dst: [u8; 16] = [0xABu8; 16]
+    assert dth_t_zero_alloc_quantize(src, 2u32, 2u32, 0u32, 0u32, mut dst) == 4i32
+    assert dst[0] == 255u8 && dst[1] == 255u8 && dst[2] == 255u8 && dst[3] == 255u8
+    assert dst[4] == 0u8 && dst[5] == 0u8 && dst[6] == 0u8 && dst[7] == 255u8
+    assert dst[8] == 0u8 && dst[9] == 0u8 && dst[10] == 0u8 && dst[11] == 255u8
+    assert dst[12] == 255u8 && dst[13] == 255u8 && dst[14] == 255u8 && dst[15] == 255u8
+}

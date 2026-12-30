@@ -1,0 +1,292 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX ordered dithering, filmic luminance tonemapping & 8-bit quantize
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.f32` and `std.u32` operations. No architecture or vendor intrinsics are
+// used, so the same code runs on every CPU and GPU (D3D12 / Vulkan / Metal):
+//   - Exact standard 4x4 Bayer ordered-dither threshold matrix
+//   - Jorge Jimenez Interleaved Gradient Noise (IGN) with R2 frame offset
+//   - Extended Reinhard luminance-preserving HDR tonemapping
+//   - Dithered RGB32F -> RGBA8 quantizer with opaque alpha (255)
+//
+// Every kernel validates all slice bounds and scalar parameters before writing;
+// rejected calls return -1 and leave the destination untouched. NaN inputs are
+// sanitized so no NaN can leak into any destination.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 2x2 Bayer sub-matrix [[0, 2], [3, 1]] element lookup.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn dth_bayer2(by: u32, bx: u32) -> u32 {
+    if by == 0u32 {
+        if bx == 0u32 {
+            return 0u32
+        }
+        return 2u32
+    }
+    if bx == 0u32 {
+        return 3u32
+    }
+    1u32
+}
+
+// ----------------------------------------------------------------------------
+// Exact standard 4x4 Bayer ordered-dither threshold.
+//
+// The matrix is
+//     [  0  8  2 10 ]
+//     [ 12  4 14  6 ]
+//     [  3 11  1  9 ]
+//     [ 15  7 13  5 ]
+// built recursively from the 2x2 Bayer pattern:
+//     M4[y][x] = 4 * M2[y & 1][x & 1] + M2[(y >> 1) & 1][(x >> 1) & 1]
+// and returned as (M4[y & 3][x & 3] + 0.5) / 16.0. All 16 values lie strictly
+// inside (0.0, 1.0), are equally spaced, and have mean 0.5.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_bayer4x4_threshold(x: u32, y: u32) -> f32 {
+    let xb = x & 3u32
+    let yb = y & 3u32
+    let sub = dth_bayer2(yb & 1u32, xb & 1u32)
+    let block = dth_bayer2((yb >> 1u32) & 1u32, (xb >> 1u32) & 1u32)
+    let m = 4u32 * sub + block
+    (m.to_f32() + 0.5f32) / 16.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Portable fractional part in [0, 1).
+//
+// NaN, infinities and negative zero edge cases are sanitized to 0.0, and any
+// rounding result that reaches 1.0 wraps to 0.0 so the returned value is
+// strictly below 1.0.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn dth_fract(v: f32) -> f32 {
+    let f = v - std.f32.floor(v)
+    if !(f >= 0.0f32) {
+        return 0.0f32
+    }
+    if f >= 1.0f32 {
+        return 0.0f32
+    }
+    f
+}
+
+// ----------------------------------------------------------------------------
+// Jorge Jimenez Interleaved Gradient Noise (IGN) with R2 temporal offset.
+//
+// R2 sequence constants are applied as a per-frame coordinate offset:
+//     fx = x + 0.7548776662466927 * frame_idx
+//     fy = y + 0.5698402909980532 * frame_idx
+//     noise = fract(52.9829189 * fract(0.06711056 * fx + 0.00583715 * fy))
+// The result is strictly in [0.0, 1.0).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_ign_noise_2d(x: u32, y: u32, frame_idx: u32) -> f32 {
+    let r2x = 0.7548776662466927f32
+    let r2y = 0.5698402909980532f32
+    let frame_f = frame_idx.to_f32()
+    let fx = x.to_f32() + r2x * frame_f
+    let fy = y.to_f32() + r2y * frame_f
+    let inner = dth_fract(0.06711056f32 * fx + 0.00583715f32 * fy)
+    dth_fract(52.9829189f32 * inner)
+}
+
+// ----------------------------------------------------------------------------
+// Sanitize an HDR channel before luminance computation: NaN and negative
+// values become 0.0, and values above 1e30 (including +Inf) saturate to 1e30
+// so downstream products stay free of Inf/Inf and 0*Inf NaNs.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn dth_sanitize_hdr(v: f32) -> f32 {
+    if std.f32.is_nan(v) || v <= 0.0f32 {
+        return 0.0f32
+    }
+    if v > 1.0e30f32 {
+        return 1.0e30f32
+    }
+    v
+}
+
+// ----------------------------------------------------------------------------
+// Sanitize an LDR channel to [0, 1]: NaN, negative and -Inf values become 0.0
+// and values at or above 1.0 (including +Inf) saturate to 1.0.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn dth_sanitize_ldr(v: f32) -> f32 {
+    if std.f32.is_nan(v) || v <= 0.0f32 {
+        return 0.0f32
+    }
+    if v >= 1.0f32 {
+        return 1.0f32
+    }
+    v
+}
+
+// ----------------------------------------------------------------------------
+// Extended Reinhard luminance-preserving tonemapping over RGB triples.
+//
+// For each pixel:
+//     l     = max(0.0, 0.2126*R + 0.7152*G + 0.0722*B)
+//     l_out = (l * (1.0 + l / (wp * wp))) / (1.0 + l)
+//     rgb'  = clamp(rgb * (l_out / max(l, 1e-6)), 0.0, 1.0)
+// Because all three channels share one scale factor, hue ratios are preserved
+// whenever the output does not clamp. Negative and NaN inputs map to 0.0.
+//
+// `white_point` must be finite and > 1e-4. Returns `count`, or -1 when
+// `white_point` is invalid, `count` exceeds the non-negative i32 range, or
+// either slice is shorter than `count * 3` floats (destination untouched on
+// error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_reinhard_luma_tonemap_batch(
+    hdr_rgb: [f32],
+    count: u32,
+    white_point: f32,
+    mut ldr_rgb: [f32],
+) -> i32 {
+    if !std.f32.is_finite(white_point) || white_point <= 0.0001f32 {
+        return -1i32
+    }
+    if count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    let floats = n * 3u64
+    if floats > hdr_rgb.len() || floats > ldr_rgb.len() {
+        return -1i32
+    }
+
+    let wp2 = white_point * white_point
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 3u64
+        let r = dth_sanitize_hdr(hdr_rgb[base])
+        let g = dth_sanitize_hdr(hdr_rgb[base + 1u64])
+        let b = dth_sanitize_hdr(hdr_rgb[base + 2u64])
+        let l_raw = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+        let l = if l_raw > 0.0f32 { l_raw } else { 0.0f32 }
+        let l_out = (l * (1.0f32 + l / wp2)) / (1.0f32 + l)
+        let denom_l = if l > 1.0e-6f32 { l } else { 1.0e-6f32 }
+        let scale = l_out / denom_l
+        ldr_rgb[base] = dth_sanitize_ldr(r * scale)
+        ldr_rgb[base + 1u64] = dth_sanitize_ldr(g * scale)
+        ldr_rgb[base + 2u64] = dth_sanitize_ldr(b * scale)
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Clamp a channel to [0, 1] with NaN mapping to 0.0.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn dth_clamp01(v: f32) -> f32 {
+    if std.f32.is_nan(v) || v <= 0.0f32 {
+        return 0.0f32
+    }
+    if v >= 1.0f32 {
+        return 1.0f32
+    }
+    v
+}
+
+// ----------------------------------------------------------------------------
+// Quantize one dithered channel to 8-bit round-half-up.
+//
+// The source channel is clamped to [0, 1], the centered dither
+// (noise - 0.5) / 255 is added, and the sum is clamped again to [0, 1] before
+// scaling to [0, 255] and truncating after +0.5. The final clamp guarantees
+// pure 0.0 maps to 0 and pure 1.0 maps to 255 for any noise in [0, 1), even
+// when floating-point rounding near 1.0 would otherwise reach 256.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn dth_quantize_channel(v: f32, dither: f32) -> u8 {
+    let x = dth_clamp01(v) + dither
+    let xc = dth_clamp01(x)
+    let scaled = std.f32.clamp(xc * 255.0f32 + 0.5f32, 0.0f32, 255.0f32)
+    std.f32.to_u32_sat(scaled).to_u8()
+}
+
+// ----------------------------------------------------------------------------
+// Dithered RGB32F -> RGBA8 quantizer with alpha fixed at 255.
+//
+// `src_rgb32f` holds `width * height` tightly packed RGB triples and
+// `dst_rgba8` receives `width * height` tightly packed RGBA quads (row-major,
+// x fastest). For each pixel:
+//     noise = Bayer4x4(x, y)       when use_ign == 0
+//             IGN(x, y, frame_idx) when use_ign != 0
+//     dither = (noise - 0.5) / 255
+//     out    = round(clamp(clamp(rgb, 0, 1) + dither, 0, 1) * 255)
+// The centered dither breaks 8-bit banding while preserving pure black and
+// pure white. NaN, negative and -Inf channels map to 0; +Inf and values above
+// 1.0 saturate to 255.
+//
+// Returns `width * height`, or -1 when `width` or `height` is 0, the pixel
+// count exceeds the non-negative i32 range, or either slice is too short
+// (destination untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_quantize_dither_rgba8_2d(
+    src_rgb32f: [f32],
+    width: u32,
+    height: u32,
+    use_ign: u32,
+    frame_idx: u32,
+    mut dst_rgba8: [u8],
+) -> i32 {
+    if width == 0u32 || height == 0u32 {
+        return -1i32
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let pixels = w * h
+    if pixels > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let src_needed = pixels * 3u64
+    let dst_needed = pixels * 4u64
+    if src_rgb32f.len() < src_needed || dst_rgba8.len() < dst_needed {
+        return -1i32
+    }
+
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let p = y * w + x
+            let so = p * 3u64
+            let doff = p * 4u64
+            let noise = if use_ign == 0u32 {
+                native_rsx_bayer4x4_threshold(x.to_u32(), y.to_u32())
+            } else {
+                native_rsx_ign_noise_2d(x.to_u32(), y.to_u32(), frame_idx)
+            }
+            let dither = (noise - 0.5f32) / 255.0f32
+            dst_rgba8[doff] = dth_quantize_channel(src_rgb32f[so], dither)
+            dst_rgba8[doff + 1u64] = dth_quantize_channel(src_rgb32f[so + 1u64], dither)
+            dst_rgba8[doff + 2u64] = dth_quantize_channel(src_rgb32f[so + 2u64], dither)
+            dst_rgba8[doff + 3u64] = 255u8
+            x += 1u64
+        }
+        y += 1u64
+    }
+    pixels.to_i32()
+}

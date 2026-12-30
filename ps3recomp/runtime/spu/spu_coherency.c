@@ -53,6 +53,13 @@ extern "C" {
  *  - Cache-line-align LLStripe, g_ll, g_ll_cfg, s_coh_armed, s_v243a_mirror,
  *    s_coh_hi, s_coh_ctxs, g_spu_lr_raise, and per-slot s_coh_rline[]. */
 #define LL_STRIPES 64
+/* 64-bit word-at-a-time clean-range scan for the 4 MiB line bitmap. Guarded
+ * for 32-bit targets where an 8-byte atomic may not be lock-free. */
+#if (defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 8) || defined(_WIN64)
+#  define SPU_COH_WORD_ATOMICS 1
+#else
+#  define SPU_COH_WORD_ATOMICS 0
+#endif
 typedef struct {
     _Alignas(64) int inited;
     int count;
@@ -65,8 +72,8 @@ static __attribute__((noinline)) void ll_init_slow(void)
     if (__atomic_load_n(&g_ll_cfg.inited, __ATOMIC_ACQUIRE)) return;
     const char* e = getenv("SPU_LOCKLINE_STRIPES");
     int n = (e && *e == '0') ? 1 : LL_STRIPES;
-    g_ll_cfg.count = n;
-    g_ll_cfg.mask = (n == 1) ? 0u : (LL_STRIPES - 1);
+    __atomic_store_n(&g_ll_cfg.count, n, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ll_cfg.mask, (n == 1) ? 0u : (LL_STRIPES - 1), __ATOMIC_RELAXED);
     __atomic_store_n(&g_ll_cfg.inited, 1, __ATOMIC_RELEASE);
 }
 static inline void ll_init_once(void)
@@ -74,8 +81,11 @@ static inline void ll_init_once(void)
     if (__builtin_expect(!__atomic_load_n(&g_ll_cfg.inited, __ATOMIC_ACQUIRE), 0))
         ll_init_slow();
 }
-static inline int ll_count(void) { ll_init_once(); return g_ll_cfg.count; }
-static inline unsigned ll_idx(uint32_t ea) { ll_init_once(); return (ea >> 7) & g_ll_cfg.mask; }
+static inline int ll_count(void) { ll_init_once(); return __atomic_load_n(&g_ll_cfg.count, __ATOMIC_RELAXED); }
+static inline unsigned ll_idx(uint32_t ea) { ll_init_once(); return (ea >> 7) & __atomic_load_n(&g_ll_cfg.mask, __ATOMIC_RELAXED); }
+/* Callers of the lock-line lock have already run ll_init_slow() before taking a
+ * stripe, so the hot reserve/notify paths can read the configured mask directly. */
+static inline unsigned ll_idx_locked(uint32_t ea) { return (ea >> 7) & __atomic_load_n(&g_ll_cfg.mask, __ATOMIC_RELAXED); }
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -182,7 +192,7 @@ static inline void ll_rel(volatile long* l) { __atomic_store_n(l, 0, __ATOMIC_RE
 static __attribute__((noinline)) void ll_init_and_lock_ea(uint32_t ea)
 {
     ll_init_slow();
-    ll_acq(&g_ll[(ea >> 7) & g_ll_cfg.mask]);
+    ll_acq(&g_ll[(ea >> 7) & __atomic_load_n(&g_ll_cfg.mask, __ATOMIC_RELAXED)]);
 }
 void spu_lockline_lock_ea(uint32_t ea)
 {
@@ -190,7 +200,7 @@ void spu_lockline_lock_ea(uint32_t ea)
         ll_init_and_lock_ea(ea);
         return;
     }
-    LLStripe* st = &g_ll[(ea >> 7) & g_ll_cfg.mask];
+    LLStripe* st = &g_ll[(ea >> 7) & __atomic_load_n(&g_ll_cfg.mask, __ATOMIC_RELAXED)];
     volatile long* l = &st->v;
     if (__builtin_expect(__atomic_load_n(l, __ATOMIC_RELAXED) != 0 ||
                          _InterlockedExchange(l, 1) != 0, 0)) {
@@ -244,7 +254,7 @@ static inline void ll_rel(volatile long* l) { __atomic_store_n(l, 0, __ATOMIC_RE
 static __attribute__((noinline)) void ll_init_and_lock_ea(uint32_t ea)
 {
     ll_init_slow();
-    ll_acq(&g_ll[(ea >> 7) & g_ll_cfg.mask]);
+    ll_acq(&g_ll[(ea >> 7) & __atomic_load_n(&g_ll_cfg.mask, __ATOMIC_RELAXED)]);
 }
 void spu_lockline_lock_ea(uint32_t ea)
 {
@@ -252,7 +262,7 @@ void spu_lockline_lock_ea(uint32_t ea)
         ll_init_and_lock_ea(ea);
         return;
     }
-    ll_acq(&g_ll[(ea >> 7) & g_ll_cfg.mask]);
+    ll_acq(&g_ll[(ea >> 7) & __atomic_load_n(&g_ll_cfg.mask, __ATOMIC_RELAXED)]);
 }
 #endif
 void spu_lockline_unlock_ea(uint32_t ea) { ll_rel(&g_ll[ll_idx(ea)].v); }
@@ -275,7 +285,7 @@ void spu_lockline_unlock(void) { int n = ll_count(); for (int i = n - 1; i >= 0;
 #define SPU_COH_LINES       (1u << (32 - SPU_COH_LINE_SHIFT))   /* 2^25 lines */
 #define SPU_COH_BITMAP_SZ   (SPU_COH_LINES / 8)                 /* 4 MiB */
 
-unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];   /* non-static: inlined by ppu_loader.cpp VM_WRITE_COH (v28) */
+_Alignas(64) unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];   /* non-static: inlined by ppu_loader.cpp VM_WRITE_COH (v28); 64B aligned for word scans */
 
 /* Zero until the first GETLLAR anywhere. Keeps the PPU fast path off the
  * bitmap entirely for a title that runs no SPU code, and keeps every existing
@@ -305,7 +315,9 @@ _Alignas(64) unsigned long g_spu_lr_raise = 0;
  * per slot so concurrent SPU workers never false-share their reservation line. */
 typedef struct {
     _Alignas(64) volatile uint32_t v;
-    char pad[60];
+    uint32_t pad0;
+    uint64_t stripes;   /* bit(s) of lock stripes this slot has ever set in resv_mask */
+    char pad[48];
 } CohRline;
 _Static_assert(sizeof(CohRline) == 64, "CohRline must be one 64-byte cache line");
 static _Alignas(64) CohRline s_coh_rline[SPU_COH_MAX_CTX];
@@ -313,13 +325,18 @@ static inline int coh221_on(void)
 {
     extern volatile int g_abx;
     static int e = -1;
-    if (__builtin_expect(e < 0, 0)) { const char* s = getenv("V221A_COH"); e = (s && *s == '0') ? 0 : 1;
-        fprintf(stderr, "[spu-coh] v221A V221A_COH=%d (write-once bitmap/armed + notify line filter; ABX 0x200000 = old)\n", e); }
-    return e && !(g_abx & 0x200000);
+    int v = __atomic_load_n(&e, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char* s = getenv("V221A_COH");
+        v = (s && *s == '0') ? 0 : 1;
+        fprintf(stderr, "[spu-coh] v221A V221A_COH=%d (write-once bitmap/armed + notify line filter; ABX 0x200000 = old)\n", v);
+        __atomic_store_n(&e, v, __ATOMIC_RELAXED);
+    }
+    return v && !(g_abx & 0x200000);
 }
 
 /* v243A: per-line store-flag table of the lean lifted-code accessors (ppu_memory_v243.h); see the block at the end. */
-unsigned char g_v243a_stflag[1u << 25];          /* one byte per 128-byte guest line, 32 MiB BSS, touched lazily */
+_Alignas(64) unsigned char g_v243a_stflag[1u << 25];   /* one byte per 128-byte guest line, 32 MiB BSS, touched lazily; 64B aligned for bulk init/scans */
 static _Alignas(64) volatile int s_v243a_mirror = 0;   /* 1 = spu_coh_reserve mirrors reserved lines into bit0 */
 static inline void v243a_mirror(uint32_t line)
 {
@@ -371,21 +388,23 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
     uint32_t line = ea >> SPU_COH_LINE_SHIFT;
     if (coh221_on()) {   /* v221A: no store when nothing changes */
         const unsigned char bit = (unsigned char)(1u << (line & 7));
-        if (!(__atomic_load_n(&s_coh_bitmap[line >> 3], __ATOMIC_ACQUIRE) & bit))
+        if (!(__atomic_load_n(&s_coh_bitmap[line >> 3], __ATOMIC_RELAXED) & bit))
             __atomic_fetch_or(&s_coh_bitmap[line >> 3], bit, __ATOMIC_SEQ_CST);
         if (!__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED))
             __atomic_store_n(&s_coh_armed, 1, __ATOMIC_RELEASE);
     } else {
+        /* SEQ_CST RMW is already a full barrier (bitmap store before the
+         * mirror-flag load below, Dekker), so no extra thread fence is needed. */
         __atomic_fetch_or(&s_coh_bitmap[line >> 3], (unsigned char)(1u << (line & 7)), __ATOMIC_SEQ_CST);
         if (!__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED))
             __atomic_store_n(&s_coh_armed, 1, __ATOMIC_RELEASE);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* v243A: bitmap store before the mirror-flag load (Dekker) */
     }
     v243a_mirror(line);   /* v243A: before the reservation becomes observable, like the bitmap bit (no-op while off) */
 
     if (!ctx) return;
     int slot = coh_find_slot_tls(ctx);
     int cached = (slot >= 0);
+    int fresh = 0;
     if (slot < 0) for (int i = 0; i < SPU_COH_MAX_CTX; i++) {
         spu_context* cur = __atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE);
         if (cur == ctx) { slot = i; break; }
@@ -394,24 +413,32 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
             if (__atomic_compare_exchange_n(&s_coh_ctxs[i], &nil, ctx, 0,
                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                 slot = i;
+                fresh = 1;
                 int hi = __atomic_load_n(&s_coh_hi, __ATOMIC_RELAXED);
                 while (hi < i + 1 && !__atomic_compare_exchange_n(&s_coh_hi, &hi, i + 1, 0,
-                                                                   __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { }
+                                                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { }
                 break;
             }
             if (nil == ctx) { slot = i; break; }
         }
     }
     if (slot >= 0) {
+        const unsigned s = ll_idx_locked(ea);
+        const uint64_t sbit = 1ull << s;
         const uint32_t lv = line + 1u;
         if (__atomic_load_n(&s_coh_rline[slot].v, __ATOMIC_RELAXED) != lv)
             __atomic_store_n(&s_coh_rline[slot].v, lv, __ATOMIC_RELEASE);
+        /* Remember every stripe this slot ever touches so unregister can lock
+         * only those stripes instead of all 64 for transient job contexts. */
+        if (fresh)
+            __atomic_store_n(&s_coh_rline[slot].stripes, sbit, __ATOMIC_RELAXED);
+        else if (!(__atomic_load_n(&s_coh_rline[slot].stripes, __ATOMIC_RELAXED) & sbit))
+            __atomic_fetch_or(&s_coh_rline[slot].stripes, sbit, __ATOMIC_RELAXED);
         if (!cached)
             coh_cache_slot_mru(ctx, slot);
         /* Record this slot in the line's own stripe mask (already locked by the caller).
          * No cross-stripe cache-line bounce and no LOCK OR. */
         {
-            const unsigned s = ll_idx(ea);
             const uint64_t mask = 1ull << (slot & 63);
             uint64_t* const rm = &g_ll[s].resv_mask[slot >> 6];
             if (!(*rm & mask)) *rm |= mask;
@@ -421,7 +448,7 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
     /* More live SPU contexts than the registry holds. The ones already in it
      * still get their events; this one would silently never wake, so say so. */
     { static int warned = 0;
-      if (!warned) { warned = 1;
+      if (__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED) == 0) {
           fprintf(stderr, "[spu-coh] more than %d reserving SPU contexts -- "
                           "spu=0x%X will not receive lock-line events\n",
                   SPU_COH_MAX_CTX, ctx->spu_id);
@@ -434,7 +461,7 @@ void spu_coh_release(spu_context* ctx)
     int s = coh_find_slot_tls(ctx);
     if (s < 0) {
         /* Rare fallback (release on a different host thread than registration). */
-        for (int i = 0, hi = __atomic_load_n(&s_coh_hi, __ATOMIC_RELAXED); i < hi; i++)
+        for (int i = 0, hi = __atomic_load_n(&s_coh_hi, __ATOMIC_ACQUIRE); i < hi; i++)
             if (__atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE) == ctx) {
                 s = i;
                 coh_cache_slot_mru(ctx, s);
@@ -458,28 +485,76 @@ void spu_coh_release(spu_context* ctx)
  * spu_ch_wake on reclaimed stack. Undefined behaviour, and observable: Guitar
  * Hero III showed THREE live-looking contexts for one dispatch, stealing each
  * other`s reservations, with every PUTLLC failing "no reservation". */
+static inline void coh_tls_forget(spu_context* ctx)
+{
+    for (int k = 0; k < 16; k++)
+        if (t_coh_slots[k].ctx == ctx) t_coh_slots[k].ctx = NULL;
+}
+
 static inline void coh_clear_slot_locked(int i, int nstripes)
 {
     const int w = i >> 6;
     const uint64_t clr = ~(1ull << (i & 63));
     __atomic_store_n(&s_coh_rline[i].v, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_coh_rline[i].stripes, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_coh_ctxs[i], (spu_context*)NULL, __ATOMIC_RELEASE);
     for (int st = 0; st < nstripes; st++)
         g_ll[st].resv_mask[w] &= clr;
-    s_coh_ctxs[i] = NULL;
 }
 
 void spu_coh_unregister(spu_context* ctx)
 {
     if (!ctx) return;
-    /* Under the lock-line lock (all stripes), which every walker of s_coh_ctxs holds. */
+    int s = coh_find_slot_tls(ctx);
+    if (s < 0) {
+        /* Lock-free pre-scan: most transient job contexts never issued a
+         * GETLLAR and were never inserted in the registry at all. */
+        int hi = __atomic_load_n(&s_coh_hi, __ATOMIC_ACQUIRE);
+        if (hi > SPU_COH_MAX_CTX) hi = SPU_COH_MAX_CTX;
+        for (int i = 0; i < hi; i++)
+            if (__atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE) == ctx) { s = i; break; }
+        if (s < 0) {
+            coh_tls_forget(ctx);
+            return;
+        }
+    }
+    ll_init_once();
+    if (coh221_on()) {
+        /* Default line-filter mode: only notifies on a stripe in this slot's
+         * history can dereference ctx. Lock just those stripes (ascending, same
+         * order as spu_lockline_lock) instead of draining all 64. */
+        const unsigned lmask = __atomic_load_n(&g_ll_cfg.mask, __ATOMIC_RELAXED);
+        const int n = __atomic_load_n(&g_ll_cfg.count, __ATOMIC_RELAXED);
+        uint64_t sm = __atomic_load_n(&s_coh_rline[s].stripes, __ATOMIC_ACQUIRE);
+        const uint32_t rl = __atomic_load_n(&s_coh_rline[s].v, __ATOMIC_ACQUIRE);
+        if (rl) sm |= 1ull << ((rl - 1u) & lmask);
+        if (sm) {
+            for (int st = 0; st < n; st++)
+                if (sm & (1ull << (unsigned)st)) ll_acq(&g_ll[st]);
+            const int w = s >> 6;
+            const uint64_t clr = ~(1ull << (s & 63));
+            __atomic_store_n(&s_coh_rline[s].v, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&s_coh_rline[s].stripes, 0ull, __ATOMIC_RELAXED);
+            __atomic_store_n(&s_coh_ctxs[s], (spu_context*)NULL, __ATOMIC_RELEASE);
+            for (int st = 0; st < n; st++)
+                if (sm & (1ull << (unsigned)st)) g_ll[st].resv_mask[w] &= clr;
+            for (int st = n - 1; st >= 0; st--)
+                if (sm & (1ull << (unsigned)st)) ll_rel(&g_ll[st].v);
+            coh_tls_forget(ctx);
+            return;
+        }
+    }
+    /* Old/AB filter-off mode or a slot with no recorded stripe: all stripes. */
     spu_lockline_lock();
-    const int n = g_ll_cfg.count;
-    for (int i = 0; i < SPU_COH_MAX_CTX; i++)
-        if (s_coh_ctxs[i] == ctx) {
+    const int n = __atomic_load_n(&g_ll_cfg.count, __ATOMIC_RELAXED);
+    int hi = __atomic_load_n(&s_coh_hi, __ATOMIC_ACQUIRE);
+    if (hi > SPU_COH_MAX_CTX) hi = SPU_COH_MAX_CTX;
+    for (int i = 0; i < hi; i++)
+        if (__atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE) == ctx) {
             coh_clear_slot_locked(i, n);
             break;
         }
-    for (int k = 0; k < 16; k++) if (t_coh_slots[k].ctx == ctx) t_coh_slots[k].ctx = NULL;
+    coh_tls_forget(ctx);
     spu_lockline_unlock();
 }
 
@@ -488,14 +563,18 @@ void spu_coh_unregister(spu_context* ctx)
 void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
 {
     spu_lockline_lock();
-    const int n = g_ll_cfg.count;
-    for (int i = 0; i < SPU_COH_MAX_CTX; i++) {
-        uintptr_t c = (uintptr_t)s_coh_ctxs[i];
-        if (c >= lo && c < hi) {
+    const int n = __atomic_load_n(&g_ll_cfg.count, __ATOMIC_RELAXED);
+    const uintptr_t end = hi;
+    int limit = __atomic_load_n(&s_coh_hi, __ATOMIC_ACQUIRE);
+    if (limit > SPU_COH_MAX_CTX) limit = SPU_COH_MAX_CTX;
+    for (int i = 0; i < limit; i++) {
+        spu_context* cc = __atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE);
+        uintptr_t c = (uintptr_t)cc;
+        if (c >= lo && c < end) {
             static int _n = 0;
-            if ((_n < 16 && _n++ < 16))
+            if (__atomic_add_fetch(&_n, 1, __ATOMIC_RELAXED) <= 16)
                 fprintf(stderr, "[spu-coh] leaked ctx %p (img=%d) dropped at thread exit\n",
-                        (void*)c, s_coh_ctxs[i]->image_id);
+                        (void*)c, cc->image_id);
             coh_clear_slot_locked(i, n);
         }
     }
@@ -511,14 +590,14 @@ int spu_coh_is_reserved(uint32_t addr)
 
 static inline __attribute__((always_inline)) void coh_notify_write_impl(uint32_t ea, const void* self, int log_why)
 {
-    const unsigned s = ll_idx(ea);
+    const unsigned s = ll_idx_locked(ea);
     uint64_t* const rmask = g_ll[s].resv_mask;
     if (__builtin_expect((rmask[0] | rmask[1] | rmask[2] | rmask[3]) == 0, 0))
         return;
     const uint32_t line = ea & ~127u;
     const int filt = coh221_on();
     const uint32_t lv = (ea >> SPU_COH_LINE_SHIFT) + 1u;
-    const unsigned lmask = g_ll_cfg.mask;
+    const unsigned lmask = __atomic_load_n(&g_ll_cfg.mask, __ATOMIC_RELAXED);
     for (int w = 0; w < SPU_COH_MASK_WORDS; w++) {
         uint64_t bits = rmask[w];
         if (!bits) continue;
@@ -546,12 +625,17 @@ static inline __attribute__((always_inline)) void coh_notify_write_impl(uint32_t
                 clr |= bit;
                 if (log_why) {
                     static int s_w = -1;
-                    if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
-                    if (s_w) {
+                    int why = __atomic_load_n(&s_w, __ATOMIC_RELAXED);
+                    if (__builtin_expect(why < 0, 0)) {
+                        why = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
+                        __atomic_store_n(&s_w, why, __ATOMIC_RELAXED);
+                    }
+                    if (why) {
                         static unsigned long long n;
-                        if ((++n % 200000) == 1)
+                        unsigned long long cnt = __atomic_add_fetch(&n, 1ull, __ATOMIC_RELAXED);
+                        if ((cnt % 200000ull) == 1ull)
                             fprintf(stderr, "[resv-lost] %llu: line 0x%08X taken from img=%d ctx=%p\n",
-                                    n, line, c->image_id, (void*)c);
+                                    cnt, line, c->image_id, (void*)c);
                     }
                 }
                 {
@@ -633,20 +717,52 @@ void v243a_lean_try(void)
         __atomic_store_n(&g_v243a_sel, 0, __ATOMIC_RELEASE);
         return;
     }
-    __atomic_store_n(&s_v243a_mirror, 1, __ATOMIC_SEQ_CST);      /* from here on spu_coh_reserve mirrors */
     const uint32_t NL = 1u << 25;
     for (uint32_t l = 0; l < (0x1000u >> 7); l++) __atomic_fetch_or(&g_v243a_stflag[l], (unsigned char)2u, __ATOMIC_RELAXED);
-    __atomic_fetch_or(&g_v243a_stflag[NL - 1u], (unsigned char)2u, __ATOMIC_RELAXED);
     __atomic_fetch_or(&g_v243a_stflag[0xDFFFFFFCu >> 7], (unsigned char)4u, __ATOMIC_RELAXED);
-    for (uint32_t l = 0xE0000000u >> 7; l < NL; l++) __atomic_fetch_or(&g_v243a_stflag[l], (unsigned char)4u, __ATOMIC_RELAXED);
+    /* Lines >= 0xE0000000 (4 MiB of BSS) are outside the RSX watch-armed page
+     * range and no reservation has mirrored into them while s_v243a_mirror is
+     * still 0 (see the store below), so the zero range can be filled directly
+     * instead of 4.19M atomic byte RMWs. */
+    memset(&g_v243a_stflag[0xE0000000u >> 7], 4,
+           (size_t)(NL - (0xE0000000u >> 7)));
+    __atomic_fetch_or(&g_v243a_stflag[NL - 1u], (unsigned char)2u, __ATOMIC_RELAXED);
     __atomic_fetch_or(&g_v243a_stflag[(ppu_hle_inject_base + 0x2000u) >> 7], (unsigned char)4u, __ATOMIC_RELAXED);
+    /* Publish the mirror flag before scanning s_coh_bitmap (Dekker): a
+     * concurrent reserve either had its bitmap bit copied by the scan below or
+     * sees this flag and sets bit0 itself. The scan order is unchanged. */
+    __atomic_store_n(&s_v243a_mirror, 1, __ATOMIC_SEQ_CST);
     unsigned long copied = 0;
+#if SPU_COH_WORD_ATOMICS
+    {
+        /* Word-scan the (almost always clean) 4 MiB reservation bitmap: skip
+         * 64 lines per zero qword, then ctz-iterate only dirty words. Little-
+         * and big-endian loads normalize to bit (line & 63). */
+        typedef uint64_t coh_bm64 __attribute__((__may_alias__));
+        const coh_bm64* const bm64 = (const coh_bm64*)(const void*)s_coh_bitmap;
+        const uint32_t nq = SPU_COH_BITMAP_SZ / 8u;
+        for (uint32_t q = 0; q < nq; q++) {
+            uint64_t w = __atomic_load_n(&bm64[q], __ATOMIC_SEQ_CST);
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+            w = __builtin_bswap64(w);
+#endif
+            while (w) {
+                unsigned k = (unsigned)__builtin_ctzll(w);
+                w &= w - 1ull;
+                const uint32_t l = q * 64u + k;
+                if (!(__atomic_load_n(&g_v243a_stflag[l], __ATOMIC_RELAXED) & 1u))
+                    __atomic_fetch_or(&g_v243a_stflag[l], (unsigned char)1u, __ATOMIC_SEQ_CST);
+                copied++;
+            }
+        }
+    }
+#else
     for (uint32_t i = 0; i < SPU_COH_BITMAP_SZ; i++) {
         unsigned b = __atomic_load_n(&s_coh_bitmap[i], __ATOMIC_SEQ_CST);
         while (b) { unsigned k = (unsigned)__builtin_ctz(b); b &= b - 1u;
             __atomic_fetch_or(&g_v243a_stflag[i * 8u + k], (unsigned char)1u, __ATOMIC_SEQ_CST); copied++; }
     }
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
     __atomic_store_n(&g_v243a_sel, want, __ATOMIC_RELEASE);
     fprintf(stderr, "[v243A] lean guest accessors ON (sel %d: %s), %lu reserved lines copied from s_coh_bitmap\n",
             want, want == 3 ? "always" : want == 1 ? "even PS3_AB phases" : "odd PS3_AB phases", copied);

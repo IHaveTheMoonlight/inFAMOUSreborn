@@ -34,6 +34,19 @@ static int spu_fast_irqjmp(void)
 }
 #endif
 
+/* Shared cached SPU_IRQTRACE gate (three cold diagnostic sites used to keep
+ * separate non-atomic one-time statics). */
+static int s_irqtrace = -1;
+static inline int spu_irqtrace_on(void)
+{
+    int v = __atomic_load_n(&s_irqtrace, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        v = getenv("SPU_IRQTRACE") ? 1 : 0;
+        __atomic_store_n(&s_irqtrace, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
 /* See spu_context.h `irq_frame`. */
 typedef struct spu_irq_frame {
     union { jmp_buf env; spu_fjbuf fj; };   /* v157: fj when `fast` (same 256 bytes on Win64) */
@@ -64,6 +77,8 @@ int  spu_irq_live_mark(void)       { return g_irq_live_n; }
 void spu_irq_live_reset(int n)     { if (n >= 0 && n < g_irq_live_n) g_irq_live_n = n; }
 static void spu_irq_live_push(spu_irq_frame* f)
 {
+    /* Re-arming the same drain-loop frame is the common case: O(1). */
+    if (__builtin_expect(g_irq_live_n > 0 && g_irq_live[g_irq_live_n - 1] == f, 1)) return;
     if (spu_irq_live_find(f) >= 0) return;
     if (g_irq_live_n < SPU_IRQ_LIVE_MAX) g_irq_live[g_irq_live_n++] = f;
 }
@@ -178,25 +193,33 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
      * a plain trampoline that never reaches spu_indirect_branch. The drain sees
      * every step, so catch it here too. Step 0 is the real entry. */
     static int s_no_ls0 = -1;
-    if (s_no_ls0 < 0) s_no_ls0 = getenv("SPU_NO_LS0_END") ? 1 : 0;
+    int no_ls0 = __atomic_load_n(&s_no_ls0, __ATOMIC_RELAXED);
+    if (__builtin_expect(no_ls0 < 0, 0)) {
+        no_ls0 = getenv("SPU_NO_LS0_END") ? 1 : 0;
+        __atomic_store_n(&s_no_ls0, no_ls0, __ATOMIC_RELAXED);
+    }
     /* SPU_EXITTRACE=<img>: remember the last PCs this image executed and dump
      * them when the job ends. "Why did it exit here" is a question about the
      * path taken, and a forward trace from the entry never reaches far enough
      * to show it. */
     static int64_t s_et = -2;
-    if (s_et == -2) { const char* e = getenv("SPU_EXITTRACE");
-                      s_et = e ? strtol(e, 0, 0) : -1; }
+    int64_t et = __atomic_load_n(&s_et, __ATOMIC_RELAXED);
+    if (__builtin_expect(et == -2, 0)) {
+        const char* e = getenv("SPU_EXITTRACE");
+        et = e ? strtol(e, 0, 0) : -1;
+        __atomic_store_n(&s_et, et, __ATOMIC_RELAXED);
+    }
     static uint32_t s_ring[64]; static uint32_t s_ri;
-    if (s_et >= 0 && ctx->image_id == s_et)
+    if (et >= 0 && ctx->image_id == et)
         s_ring[s_ri++ & 63] = (uint32_t)ctx->pc & SPU_LS_MASK;
 
-    if (!s_no_ls0 && ctx->steps++ && (ctx->pc & SPU_LS_MASK) == 0 &&
+    if (!no_ls0 && ctx->steps++ && (ctx->pc & SPU_LS_MASK) == 0 &&
         !ctx->policy_mode && ctx->image_id > 0) {
         static int _n = 0;
         if ((_n < 8 && _n++ < 8))
             fprintf(stderr, "[spurs-job] img=%d branched to LS 0 -- job complete\n",
                     ctx->image_id);
-        if (s_et >= 0 && ctx->image_id == s_et) {
+        if (et >= 0 && ctx->image_id == et) {
             fprintf(stderr, "[spu-exit] img=%d last PCs:", ctx->image_id);
             for (int i = 32; i >= 1; i--)
                 fprintf(stderr, " %05X", s_ring[(s_ri - i) & 63]);
@@ -209,16 +232,30 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
      * step. This runs on each drain iteration, so it is the finest-grained
      * view of a register file changing under a running job. */
     { static int64_t s_t = -2;
-      if (s_t == -2) { const char* e = getenv("SPU_STEPTRACE"); s_t = e ? strtol(e,0,0) : -1; }
+      int64_t st = __atomic_load_n(&s_t, __ATOMIC_RELAXED);
+      if (__builtin_expect(st == -2, 0)) {
+          const char* e = getenv("SPU_STEPTRACE");
+          st = e ? strtol(e,0,0) : -1;
+          __atomic_store_n(&s_t, st, __ATOMIC_RELAXED);
+      }
       static int64_t s_from = -2;
-      if (s_from == -2) { const char* e = getenv("SPU_STEPTRACE_FROM");
-                          s_from = e ? strtol(e,0,16) : -1; }
+      int64_t sfrom = __atomic_load_n(&s_from, __ATOMIC_RELAXED);
+      if (__builtin_expect(sfrom == -2, 0)) {
+          const char* e = getenv("SPU_STEPTRACE_FROM");
+          sfrom = e ? strtol(e,0,16) : -1;
+          __atomic_store_n(&s_from, sfrom, __ATOMIC_RELAXED);
+      }
       static int s_armed = 0;
-      if (s_t >= 0 && ctx->image_id == s_t) {
-          if (s_from >= 0 && !s_armed &&
-              ((uint32_t)ctx->pc & SPU_LS_MASK) == (uint32_t)s_from) s_armed = 1;
+      if (st >= 0 && ctx->image_id == st) {
+          int armed = __atomic_load_n(&s_armed, __ATOMIC_RELAXED);
+          if (sfrom >= 0 && !armed &&
+              ((uint32_t)ctx->pc & SPU_LS_MASK) == (uint32_t)sfrom) {
+              armed = 1;
+              __atomic_store_n(&s_armed, 1, __ATOMIC_RELAXED);
+          }
           static int n = 0;
-          if ((s_from < 0 || s_armed) && (n < 40 && n++ < 40)) {
+          if ((sfrom < 0 || armed) && (__atomic_load_n(&n, __ATOMIC_RELAXED) < 40) &&
+              __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) < 40) {
               fprintf(stderr, "[step] pc=0x%05X r1=0x%05X r2=0x%08X r3=0x%08X r4=0x%08X\n",
                       (uint32_t)ctx->pc & SPU_LS_MASK, ctx->gpr[1]._u32[0],
                       ctx->gpr[2]._u32[0], ctx->gpr[3]._u32[0], ctx->gpr[4]._u32[0]);
@@ -229,15 +266,19 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
         g_pm_flow_buf[g_pm_flow_n++] = ctx->pc;
 
     static int s_on = -1;
-    if (s_on < 0) s_on = getenv("SPU_JOBDRAIN") ? 1 : 0;
-    if (!s_on || ctx->image_id != 2 || !ctx->policy_mode) return;
+    int jobdrain = __atomic_load_n(&s_on, __ATOMIC_RELAXED);
+    if (__builtin_expect(jobdrain < 0, 0)) {
+        jobdrain = getenv("SPU_JOBDRAIN") ? 1 : 0;
+        __atomic_store_n(&s_on, jobdrain, __ATOMIC_RELAXED);
+    }
+    if (!jobdrain || ctx->image_id != 2 || !ctx->policy_mode) return;
 
     /* 0x2318 = the type-2 load's ring-full bail (resets scan, retries). */
     if ((ctx->pc & 0x3FFFF) != 0x2318) return;
 
     static unsigned s_bail = 0;
-    if (++s_bail < 4096) return;      /* only after a real spin, not one pass */
-    s_bail = 0;
+    if (__atomic_add_fetch(&s_bail, 1u, __ATOMIC_RELAXED) < 4096) return;   /* only after a real spin, not one pass */
+    __atomic_store_n(&s_bail, 0u, __ATOMIC_RELAXED);
 
     /* Set bit 31 (the 0x8000 first-halfword done flag) on each pending record
      * the release sweep scans (16 slots, 4-byte stride at LS 0xDF0), for any
@@ -301,8 +342,14 @@ volatile unsigned g_sn_defer     = 0;
 unsigned spu_sn_defer_ticks(void)
 {
     static int s_n = -1;
-    if (s_n < 0) { const char* e = getenv("SPU_SN_DEFER"); s_n = e ? atoi(e) : 0; }
-    return (unsigned)(s_n < 0 ? 0 : s_n);
+    int n = __atomic_load_n(&s_n, __ATOMIC_RELAXED);
+    if (__builtin_expect(n < 0, 0)) {
+        const char* e = getenv("SPU_SN_DEFER");
+        n = e ? atoi(e) : 0;
+        if (n < 0) n = 0;
+        __atomic_store_n(&s_n, n, __ATOMIC_RELAXED);
+    }
+    return (unsigned)n;
 }
 
 /* ---- Interrupt register preservation --------------------------------------
@@ -354,9 +401,8 @@ int spu_irq_regs_maybe_restore(spu_context* ctx)
         if (f && ctx->host_depth <= f->depth)
             ctx->irq_frame = f->prev;      /* returned to its loop the ordinary way */
         if (f && ctx->host_depth > f->depth) {
-            { static int s_it = -1; if (s_it < 0) s_it = getenv("SPU_IRQTRACE") ? 1 : 0;
-              static int _n = 0;
-              if (s_it && (_n < 200 && _n++ < 200))
+            { static int _n = 0;
+              if (spu_irqtrace_on() && (_n < 200 && _n++ < 200))
                   fprintf(stderr, "[irq] IRET at depth %u unwinds to taking frame depth %u (srr0=0x%05X)\n",
                           ctx->host_depth, f->depth, ctx->pc & SPU_LS_MASK); }
 #if SPU_HAVE_FASTJMP
@@ -368,9 +414,8 @@ int spu_irq_regs_maybe_restore(spu_context* ctx)
             /* Taken by the top-level driver loop (depth 0), which
              * keeps no frame: the driver's own restart re-enters at
              * srr0 with the host stack empty, which is that frame. */
-            { static int s_it = -1; if (s_it < 0) s_it = getenv("SPU_IRQTRACE") ? 1 : 0;
-              static int _n = 0;
-              if (s_it && (_n < 200 && _n++ < 200))
+            { static int _n = 0;
+              if (spu_irqtrace_on() && (_n < 200 && _n++ < 200))
                   fprintf(stderr, "[irq] IRET at depth %u unwinds to the driver (srr0=0x%05X)\n",
                           ctx->host_depth, ctx->pc & SPU_LS_MASK); }
             extern void spu_restart_dispatch(spu_context*);
@@ -409,11 +454,10 @@ void (*spu_take_interrupt(spu_context* ctx,
     ctx->srr0 = ctx->pc;             /* resume point for iret */
     ctx->int_enable = 0;
     spu_irq_regs_save(ctx);          /* hardware contract: handler preserves regs */
-    { static int s_it = -1; if (s_it < 0) s_it = getenv("SPU_IRQTRACE") ? 1 : 0;
-      if (s_it) { static int _n = 0; if ((_n < 200 && _n++ < 200))
+    if (spu_irqtrace_on()) { static int _n = 0; if ((_n < 200 && _n++ < 200))
         fprintf(stderr, "[irq] TAKE srr0=0x%05X depth=%d r13=%08X r15=%08X\n",
                 ctx->srr0 & SPU_LS_MASK, ctx->host_depth,
-                ctx->gpr[13]._u32[0], ctx->gpr[15]._u32[0]); } }
+                ctx->gpr[13]._u32[0], ctx->gpr[15]._u32[0]); }
     ctx->pc = target & SPU_LS_MASK;
     { static int _n = 0;
       if ((_n < 200 && _n++ < 200)) {
@@ -437,9 +481,11 @@ void (*spu_take_interrupt(spu_context* ctx,
 void spu_depth_guard(spu_context* ctx)
 {
     static uint32_t s_max = 0;
-    if (!s_max) {
+    uint32_t max = __atomic_load_n(&s_max, __ATOMIC_RELAXED);
+    if (__builtin_expect(max == 0, 0)) {
         const char* e = getenv("SPU_HOST_DEPTH_MAX");
-        s_max = e ? (uint32_t)strtoul(e, 0, 0) : 2000u;
+        max = e ? (uint32_t)strtoul(e, 0, 0) : 2000u;
+        __atomic_store_n(&s_max, max, __ATOMIC_RELAXED);
     }
 
     /* Ring of recent drain sites. When the depth trips, the useful question is
@@ -453,15 +499,17 @@ void spu_depth_guard(spu_context* ctx)
     enum { RING = 24 };
     static _Thread_local uint32_t s_ring[RING];
     static _Thread_local uint32_t s_n;
-    if (!g_spu_depth_lim) g_spu_depth_lim = s_max;   /* v30: arms the inline gate */
-    if (ctx->host_depth + 64 < s_max) return;
+    if (__builtin_expect(g_spu_depth_lim == 0, 0)) g_spu_depth_lim = max;   /* v30: arms the inline gate */
+    if (ctx->host_depth + 64 < max) return;
     s_ring[s_n % RING] = ((uint32_t)ctx->pc & SPU_LS_MASK);
     s_n++;
 
-    if (ctx->host_depth < s_max) return;
+    if (ctx->host_depth < max) return;
     static int s_reported = 0;
-    if (s_reported < 1) {   /* one report: five SPU threads all trip together */
-        s_reported++;
+    /* one report: five SPU threads all trip together */
+    int report = __atomic_load_n(&s_reported, __ATOMIC_RELAXED) < 1 &&
+                 __atomic_exchange_n(&s_reported, 1, __ATOMIC_RELAXED) == 0;
+    if (__builtin_expect(report, 0)) {
         fprintf(stderr, "[spu-depth] img=%d pc=0x%05X lr=0x%05X host_depth=%u"
                         " -- lifted call recursion, halting the SPU\n",
                 ctx->image_id, (uint32_t)ctx->pc & SPU_LS_MASK,
@@ -480,9 +528,14 @@ void spu_depth_guard(spu_context* ctx)
 int spu_tailret_enabled(void)
 {
     static int s_on = -1;
-    if (s_on < 0) { const char* e = getenv("SPU_TAILRET"); s_on = (e && e[0] == 0x31) ? 1 : 0; }
-    g_spu_tailret = s_on;   /* v30: inline gate */
-    return s_on;
+    int on = __atomic_load_n(&s_on, __ATOMIC_RELAXED);
+    if (__builtin_expect(on < 0, 0)) {
+        const char* e = getenv("SPU_TAILRET");
+        on = (e && e[0] == 0x31) ? 1 : 0;
+        __atomic_store_n(&s_on, on, __ATOMIC_RELAXED);
+    }
+    g_spu_tailret = on;   /* v30: inline gate */
+    return on;
 }
 
 /* A return may use any register, not only r0. Running that branch target

@@ -1,0 +1,284 @@
+namespace infamous_game
+
+// ============================================================================
+// Portable Zero-Allocation Stable LSD Radix Sort & Float-Key Kernels
+//
+// Hardware-agnostic scalar kernels that operate only on caller-provided slices
+// and fixed-size stack histograms. No SIMD, host-endianness assumptions, or
+// heap allocation are used, so results are identical on every CPU
+// architecture. Every public kernel is annotated with
+// `@budget(max_heap_allocs: 0)` and `@overflow(wrap)`.
+// ============================================================================
+
+priv const RDX_SORT_RADIX: u64 = 256u64
+
+// ----------------------------------------------------------------------------
+// 1. IEEE-754 float32 -> order-preserving unsigned u32 key bijection.
+//
+// Positive values (including +0.0 and +Inf) have their sign bit flipped;
+// negative values (including -0.0 and -Inf) have every bit inverted. The
+// resulting u32 order matches numeric float order:
+//   -Inf < -100 < -0.0 < +0.0 < +0.5 < +100 < +Inf
+// This lets depth/transparency sorting run through the integer radix sorters
+// below in O(N). NaN payloads map deterministically to the extremes.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_f32_to_sortable_u32(v: f32) -> u32 {
+    let bits = std.f32.to_bits(v)
+    if (bits & 0x80000000u32) != 0u32 {
+        bits ^ 0xFFFFFFFFu32
+    } else {
+        bits ^ 0x80000000u32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// One stable 8-bit LSD pass over `n` (key, val) pairs at byte `shift`.
+//
+// Builds a 256-bin histogram on the stack. Returns false without touching
+// `dst_keys`/`dst_vals` when every key shares the same byte at `shift`
+// (uniform-byte pass skip). Returns true when the pairs were scattered
+// stably into the destination slices.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+priv fn rdx_sort_pass_u32(
+    src_keys: [u32],
+    src_vals: [u32],
+    mut dst_keys: [u32],
+    mut dst_vals: [u32],
+    n: u64,
+    shift: u32,
+) -> bool {
+    let hist: [u32; 256] = [0u32; 256]
+    let first = (src_keys[0] >> shift) & 0xFFu32
+    let diff: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let b = (src_keys[i] >> shift) & 0xFFu32
+        hist[b.to_u64()] = hist[b.to_u64()] + 1u32
+        diff |= b ^ first
+        i += 1u64
+    }
+    if diff == 0u32 {
+        return false
+    }
+
+    let sum: u32 = 0u32
+    let bin: u64 = 0u64
+    while bin < RDX_SORT_RADIX {
+        let c = hist[bin]
+        hist[bin] = sum
+        sum += c
+        bin += 1u64
+    }
+
+    i = 0u64
+    while i < n {
+        let k = src_keys[i]
+        let b = (k >> shift) & 0xFFu32
+        let pos = hist[b.to_u64()]
+        let p = pos.to_u64()
+        dst_keys[p] = k
+        dst_vals[p] = src_vals[i]
+        hist[b.to_u64()] = pos + 1u32
+        i += 1u64
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// 2. Stable LSD radix sort over (u32 key, u32 value) pairs.
+//
+// Four 8-bit passes (least-significant byte first) sort `keys[0..count]` and
+// `vals[0..count]` ascending by key, preserving the original relative order
+// of equal keys. Uniform-byte passes are detected and skipped without writing
+// scratch. `tmp_keys`/`tmp_vals` are caller-provided scratch of at least
+// `count` elements; results are always left in `keys`/`vals`.
+//
+// Returns `count`, or -1 without writing any slice when `count` exceeds the
+// length of any of the four slices.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_radix_sort_u32_pairs(
+    mut keys: [u32],
+    mut vals: [u32],
+    mut tmp_keys: [u32],
+    mut tmp_vals: [u32],
+    count: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > keys.len() || n > vals.len() || n > tmp_keys.len() || n > tmp_vals.len() {
+        return -1i32
+    }
+    if n <= 1u64 {
+        return count.to_i32()
+    }
+
+    let in_tmp = false
+    let pass: u32 = 0u32
+    while pass < 4u32 {
+        let shift = pass * 8u32
+        if in_tmp {
+            if rdx_sort_pass_u32(tmp_keys, tmp_vals, mut keys, mut vals, n, shift) {
+                in_tmp = false
+            }
+        } else {
+            if rdx_sort_pass_u32(keys, vals, mut tmp_keys, mut tmp_vals, n, shift) {
+                in_tmp = true
+            }
+        }
+        pass += 1u32
+    }
+
+    // An odd number of non-uniform passes leaves the result in scratch.
+    if in_tmp {
+        let i: u64 = 0u64
+        while i < n {
+            keys[i] = tmp_keys[i]
+            vals[i] = tmp_vals[i]
+            i += 1u64
+        }
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// One stable 8-bit LSD pass over `n` (u64 key, u32 value) pairs at byte
+// `shift`. Same uniform-byte skip behavior as the 32-bit pass.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+priv fn rdx_sort_pass_u64(
+    src_keys: [u64],
+    src_vals: [u32],
+    mut dst_keys: [u64],
+    mut dst_vals: [u32],
+    n: u64,
+    shift: u64,
+) -> bool {
+    let hist: [u32; 256] = [0u32; 256]
+    let first = (src_keys[0] >> shift) & 0xFFu64
+    let diff: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = (src_keys[i] >> shift) & 0xFFu64
+        hist[b] = hist[b] + 1u32
+        diff |= b ^ first
+        i += 1u64
+    }
+    if diff == 0u64 {
+        return false
+    }
+
+    let sum: u32 = 0u32
+    let bin: u64 = 0u64
+    while bin < RDX_SORT_RADIX {
+        let c = hist[bin]
+        hist[bin] = sum
+        sum += c
+        bin += 1u64
+    }
+
+    i = 0u64
+    while i < n {
+        let k = src_keys[i]
+        let b = (k >> shift) & 0xFFu64
+        let pos = hist[b]
+        let p = pos.to_u64()
+        dst_keys[p] = k
+        dst_vals[p] = src_vals[i]
+        hist[b] = pos + 1u32
+        i += 1u64
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// 3. Stable LSD radix sort over (u64 render_sort_key, u32 draw_idx) pairs.
+//
+// Eight 8-bit passes (least-significant byte first) sort `keys[0..count]` and
+// `vals[0..count]` ascending by key, preserving the original relative order
+// of equal keys (stable draw order). Uniform-byte passes are detected and
+// skipped without writing scratch. `tmp_keys`/`tmp_vals` are caller-provided
+// scratch of at least `count` elements; results are always left in
+// `keys`/`vals`.
+//
+// Returns `count`, or -1 without writing any slice when `count` exceeds the
+// length of any of the four slices.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_radix_sort_u64_pairs(
+    mut keys: [u64],
+    mut vals: [u32],
+    mut tmp_keys: [u64],
+    mut tmp_vals: [u32],
+    count: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > keys.len() || n > vals.len() || n > tmp_keys.len() || n > tmp_vals.len() {
+        return -1i32
+    }
+    if n <= 1u64 {
+        return count.to_i32()
+    }
+
+    let in_tmp = false
+    let pass: u32 = 0u32
+    while pass < 8u32 {
+        let shift = pass.to_u64() * 8u64
+        if in_tmp {
+            if rdx_sort_pass_u64(tmp_keys, tmp_vals, mut keys, mut vals, n, shift) {
+                in_tmp = false
+            }
+        } else {
+            if rdx_sort_pass_u64(keys, vals, mut tmp_keys, mut tmp_vals, n, shift) {
+                in_tmp = true
+            }
+        }
+        pass += 1u32
+    }
+
+    // An odd number of non-uniform passes leaves the result in scratch.
+    if in_tmp {
+        let i: u64 = 0u64
+        while i < n {
+            keys[i] = tmp_keys[i]
+            vals[i] = tmp_vals[i]
+            i += 1u64
+        }
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 4. O(N) non-decreasing monotonicity check over keys[0..count].
+//
+// Returns 1 when the prefix is sorted ascending (0 or 1 elements are
+// vacuously sorted), 0 when an adjacent inversion exists, or -1 when `count`
+// exceeds `keys.len()`.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_is_sorted_u32(keys: [u32], count: u32) -> i32 {
+    let n = count.to_u64()
+    if n > keys.len() {
+        return -1i32
+    }
+    if n <= 1u64 {
+        return 1i32
+    }
+    let prev = keys[0]
+    let i: u64 = 1u64
+    while i < n {
+        let cur = keys[i]
+        if prev > cur {
+            return 0i32
+        }
+        prev = cur
+        i += 1u64
+    }
+    1i32
+}

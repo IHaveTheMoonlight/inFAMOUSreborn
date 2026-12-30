@@ -48,20 +48,41 @@ pub fn native_spu_mpya_be_batch(
     }
 
     let q: u64 = 0u64
+    let off: u64 = 0u64
     while q < n {
-        let base = q * 16u64
-        let w: u64 = 0u64
-        while w < 4u64 {
-            let off = base + w * 4u64
-            let aw = std.bytes.load_u32_be(a_be, off)
-            let bw = std.bytes.load_u32_be(b_be, off)
-            let cw = std.bytes.load_u32_be(c_be, off)
-            let sa = (aw & 0xFFFFu32).to_u16().to_i16().to_i32()
-            let sb = (bw & 0xFFFFu32).to_u16().to_i16().to_i32()
-            let prod = std.u32.wrapping_add((sa * sb).to_u32(), cw)
-            std.bytes.store_u32_be_slice(mut out_be, off, prod)
-            w += 1u64
-        }
+        let aw0 = std.bytes.load_u32_be(a_be, off)
+        let bw0 = std.bytes.load_u32_be(b_be, off)
+        let cw0 = std.bytes.load_u32_be(c_be, off)
+        let sa0 = (aw0 & 0xFFFFu32).to_u16().to_i16().to_i32()
+        let sb0 = (bw0 & 0xFFFFu32).to_u16().to_i16().to_i32()
+        let p0 = std.u32.wrapping_add((sa0 * sb0).to_u32(), cw0)
+        std.bytes.store_u32_be_slice(mut out_be, off, p0)
+
+        let aw1 = std.bytes.load_u32_be(a_be, off + 4u64)
+        let bw1 = std.bytes.load_u32_be(b_be, off + 4u64)
+        let cw1 = std.bytes.load_u32_be(c_be, off + 4u64)
+        let sa1 = (aw1 & 0xFFFFu32).to_u16().to_i16().to_i32()
+        let sb1 = (bw1 & 0xFFFFu32).to_u16().to_i16().to_i32()
+        let p1 = std.u32.wrapping_add((sa1 * sb1).to_u32(), cw1)
+        std.bytes.store_u32_be_slice(mut out_be, off + 4u64, p1)
+
+        let aw2 = std.bytes.load_u32_be(a_be, off + 8u64)
+        let bw2 = std.bytes.load_u32_be(b_be, off + 8u64)
+        let cw2 = std.bytes.load_u32_be(c_be, off + 8u64)
+        let sa2 = (aw2 & 0xFFFFu32).to_u16().to_i16().to_i32()
+        let sb2 = (bw2 & 0xFFFFu32).to_u16().to_i16().to_i32()
+        let p2 = std.u32.wrapping_add((sa2 * sb2).to_u32(), cw2)
+        std.bytes.store_u32_be_slice(mut out_be, off + 8u64, p2)
+
+        let aw3 = std.bytes.load_u32_be(a_be, off + 12u64)
+        let bw3 = std.bytes.load_u32_be(b_be, off + 12u64)
+        let cw3 = std.bytes.load_u32_be(c_be, off + 12u64)
+        let sa3 = (aw3 & 0xFFFFu32).to_u16().to_i16().to_i32()
+        let sb3 = (bw3 & 0xFFFFu32).to_u16().to_i16().to_i32()
+        let p3 = std.u32.wrapping_add((sa3 * sb3).to_u32(), cw3)
+        std.bytes.store_u32_be_slice(mut out_be, off + 12u64, p3)
+
+        off += 16u64
         q += 1u64
     }
 

@@ -199,30 +199,33 @@ pub fn native_spu_gather_bits_batch(
         return -1i32
     }
 
-    let zero16 = std.simd.u8x16.splat(0u8)
     let one16 = std.simd.u8x16.splat(1u8)
-    let w_hi = if mode == 2u32 {
-        std.simd.u8x16.from_array(SPU_SHUF_GBB_HI)
-    } else {
-        zero16
-    }
-    let w_lo = if mode == 2u32 {
-        std.simd.u8x16.from_array(SPU_SHUF_GBB_LO)
-    } else if mode == 1u32 {
-        std.simd.u8x16.from_array(SPU_SHUF_GBH_LO)
-    } else {
-        std.simd.u8x16.from_array(SPU_SHUF_GB_LO)
-    }
     let zero32 = std.simd.u32x4.splat(0u32)
 
     let i: u64 = 0u64
-    while i < n {
-        let v = std.simd.u8x16.load(in_buf, i * 16u64)
-        let lsb = v & one16
-        let hi = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, lsb, w_hi))
-        let lo = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, lsb, w_lo))
-        out_masks[i] = (hi << 8u32) | lo
-        i += 1u64
+    if mode == 2u32 {
+        let w_hi = std.simd.u8x16.from_array(SPU_SHUF_GBB_HI)
+        let w_lo = std.simd.u8x16.from_array(SPU_SHUF_GBB_LO)
+        while i < n {
+            let v = std.simd.u8x16.load(in_buf, i * 16u64)
+            let lsb = v & one16
+            let hi = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, lsb, w_hi))
+            let lo = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, lsb, w_lo))
+            out_masks[i] = (hi << 8u32) | lo
+            i += 1u64
+        }
+    } else {
+        let w_lo = if mode == 1u32 {
+            std.simd.u8x16.from_array(SPU_SHUF_GBH_LO)
+        } else {
+            std.simd.u8x16.from_array(SPU_SHUF_GB_LO)
+        }
+        while i < n {
+            let v = std.simd.u8x16.load(in_buf, i * 16u64)
+            let lsb = v & one16
+            out_masks[i] = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, lsb, w_lo))
+            i += 1u64
+        }
     }
 
     quad_count.to_i32()

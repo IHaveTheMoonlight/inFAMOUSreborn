@@ -34,26 +34,15 @@ const MFC_DMA_FAST_ADDR_LIMIT: u64 = 0x100000000u64
 // copied byte count (0..=16384), or -1 on out-of-bounds / unsupported size.
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
-@budget(max_heap_allocs: 0)
-pub fn native_spu_mfc_copy_aligned16(
+priv fn mfc_fast_copy_bytes(
     mut dst: [u8],
-    dst_off: u32,
+    d: u64,
     src: [u8],
-    src_off: u32,
-    size_bytes: u32,
-) -> i32 {
-    if size_bytes > MFC_MAX_DMA_SIZE {
-        return -1i32
-    }
-    let n = size_bytes.to_u64()
-    let d = dst_off.to_u64()
-    let s = src_off.to_u64()
-    if d + n > dst.len() || s + n > src.len() {
-        return -1i32
-    }
-
+    s: u64,
+    n: u64,
+) {
     let i: u64 = 0u64
     while i + 64u64 <= n {
         let v0 = std.simd.u8x16.load(src, s + i)
@@ -75,6 +64,28 @@ pub fn native_spu_mfc_copy_aligned16(
         dst[d + i] = src[s + i]
         i += 1u64
     }
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spu_mfc_copy_aligned16(
+    mut dst: [u8],
+    dst_off: u32,
+    src: [u8],
+    src_off: u32,
+    size_bytes: u32,
+) -> i32 {
+    if size_bytes > MFC_MAX_DMA_SIZE {
+        return -1i32
+    }
+    let n = size_bytes.to_u64()
+    let d = dst_off.to_u64()
+    let s = src_off.to_u64()
+    if d + n > dst.len() || s + n > src.len() {
+        return -1i32
+    }
+    mfc_fast_copy_bytes(mut dst, d, src, s, n)
     size_bytes.to_i32()
 }
 
@@ -82,19 +93,19 @@ pub fn native_spu_mfc_copy_aligned16(
 // List transfer validation / stepping helpers
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn mfc_fast_transfer_lsa(dest_lsa: u32, eal: u32) -> u32 {
     (dest_lsa & 0xFFFFFFF0u32) | (eal & 0xFu32)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn mfc_fast_next_lsa(dest_lsa: u32, xfer_size: u32) -> u32 {
     (dest_lsa & 0xFFFFFFF0u32) + ((xfer_size + 15u32) & 0xFFFFFFF0u32)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn mfc_fast_check_transfer(
     ls_len: u64,
@@ -160,11 +171,13 @@ pub fn native_spu_mfc_exec_get_list(
     }
 
     let num_entries = list_bytes / 8u32
+    let ls_len = ls.len()
+    let vm_len = vm.len()
     let dest_lsa = base_lsa
     let total: u32 = 0u32
     let i: u32 = 0u32
+    let entry_off = list_lsa.to_u64()
     while i < num_entries {
-        let entry_off = list_lsa.to_u64() + i.to_u64() * 8u64
         let size_and_flags = std.bytes.load_u32_be(ls, entry_off)
         let eal = std.bytes.load_u32_be(ls, entry_off + 4u64)
         let xfer_size = size_and_flags & 0x7FFFu32
@@ -173,8 +186,8 @@ pub fn native_spu_mfc_exec_get_list(
         if xfer_size != 0u32 {
             let transfer_lsa = mfc_fast_transfer_lsa(dest_lsa, eal)
             let check = mfc_fast_check_transfer(
-                ls.len(),
-                vm.len(),
+                ls_len,
+                vm_len,
                 transfer_lsa,
                 xfer_size,
                 eal,
@@ -183,17 +196,15 @@ pub fn native_spu_mfc_exec_get_list(
                 out_total[0] = total
                 return check
             }
-            let rc = native_spu_mfc_copy_aligned16(
+            // `mfc_fast_check_transfer` already validated both ranges and
+            // size, so skip the public copy kernel's duplicate checks.
+            mfc_fast_copy_bytes(
                 mut ls,
-                transfer_lsa,
+                transfer_lsa.to_u64(),
                 vm,
-                eal,
-                xfer_size,
+                eal.to_u64(),
+                xfer_size.to_u64(),
             )
-            if rc < 0i32 {
-                out_total[0] = total
-                return MFC_DMA_FAST_OOB
-            }
             total = total + xfer_size
             dest_lsa = mfc_fast_next_lsa(dest_lsa, xfer_size)
         }
@@ -202,6 +213,7 @@ pub fn native_spu_mfc_exec_get_list(
             out_total[0] = total
             return MFC_DMA_FAST_STALL
         }
+        entry_off += 8u64
         i = i + 1u32
     }
 
@@ -238,11 +250,13 @@ pub fn native_spu_mfc_exec_put_list(
     }
 
     let num_entries = list_bytes / 8u32
+    let ls_len = ls.len()
+    let vm_len = vm.len()
     let dest_lsa = base_lsa
     let total: u32 = 0u32
     let i: u32 = 0u32
+    let entry_off = list_lsa.to_u64()
     while i < num_entries {
-        let entry_off = list_lsa.to_u64() + i.to_u64() * 8u64
         let size_and_flags = std.bytes.load_u32_be(ls, entry_off)
         let eal = std.bytes.load_u32_be(ls, entry_off + 4u64)
         let xfer_size = size_and_flags & 0x7FFFu32
@@ -251,8 +265,8 @@ pub fn native_spu_mfc_exec_put_list(
         if xfer_size != 0u32 {
             let transfer_lsa = mfc_fast_transfer_lsa(dest_lsa, eal)
             let check = mfc_fast_check_transfer(
-                ls.len(),
-                vm.len(),
+                ls_len,
+                vm_len,
                 transfer_lsa,
                 xfer_size,
                 eal,
@@ -261,17 +275,14 @@ pub fn native_spu_mfc_exec_put_list(
                 out_total[0] = total
                 return check
             }
-            let rc = native_spu_mfc_copy_aligned16(
+            // Validated above; use the unchecked copy core directly.
+            mfc_fast_copy_bytes(
                 mut vm,
-                eal,
+                eal.to_u64(),
                 ls,
-                transfer_lsa,
-                xfer_size,
+                transfer_lsa.to_u64(),
+                xfer_size.to_u64(),
             )
-            if rc < 0i32 {
-                out_total[0] = total
-                return MFC_DMA_FAST_OOB
-            }
             total = total + xfer_size
             dest_lsa = mfc_fast_next_lsa(dest_lsa, xfer_size)
         }
@@ -280,6 +291,7 @@ pub fn native_spu_mfc_exec_put_list(
             out_total[0] = total
             return MFC_DMA_FAST_STALL
         }
+        entry_off += 8u64
         i = i + 1u32
     }
 

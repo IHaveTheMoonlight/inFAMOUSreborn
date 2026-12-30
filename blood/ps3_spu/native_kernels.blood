@@ -16,7 +16,13 @@ namespace ps3_spu
 // `priv` items are file-scoped in Blood.
 // ============================================================================
 
-@inline
+// Big-endian 4x32-bit word byte-swap table (bytes 0..15 -> reversed per word).
+priv const NK_BSWAP4: [u8; 16] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+]
+
+@inline(always)
 @overflow(wrap)
 priv fn nk_xf_bits(u: u32) -> u32 {
     if (u & 0x7F800000u32) == 0x7F800000u32 {
@@ -26,38 +32,33 @@ priv fn nk_xf_bits(u: u32) -> u32 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn nk_xfloat_simd(v: simd<f32, 4>) -> simd<f32, 4> {
-    let a = std.simd.f32x4.to_array(v)
-    std.simd.f32x4.from_array([
-        std.f32.from_bits(nk_xf_bits(std.f32.to_bits(a[0]))),
-        std.f32.from_bits(nk_xf_bits(std.f32.to_bits(a[1]))),
-        std.f32.from_bits(nk_xf_bits(std.f32.to_bits(a[2]))),
-        std.f32.from_bits(nk_xf_bits(std.f32.to_bits(a[3]))),
-    ])
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.f32x4.store(v, mut tmp, 0u64)
+    let u = std.simd.u32x4.load(tmp, 0u64)
+    let exp_mask = std.simd.u32x4.splat(0x7F800000u32)
+    let sign_mask = std.simd.u32x4.splat(0x80000000u32)
+    let max_fin = std.simd.u32x4.splat(0x7F7FFFFFu32)
+    let is_inf = (u & exp_mask) == exp_mask
+    let clamped = (u & sign_mask) | max_fin
+    let out_u = std.simd.u32x4.select(is_inf, clamped, u)
+    std.simd.u32x4.store(out_u, mut tmp, 0u64)
+    std.simd.f32x4.load(tmp, 0u64)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn nk_abs_simd(v: simd<f32, 4>) -> simd<f32, 4> {
-    let a = std.simd.f32x4.to_array(v)
-    std.simd.f32x4.from_array([
-        std.f32.from_bits(std.f32.to_bits(a[0]) & 0x7FFFFFFFu32),
-        std.f32.from_bits(std.f32.to_bits(a[1]) & 0x7FFFFFFFu32),
-        std.f32.from_bits(std.f32.to_bits(a[2]) & 0x7FFFFFFFu32),
-        std.f32.from_bits(std.f32.to_bits(a[3]) & 0x7FFFFFFFu32),
-    ])
+    std.simd.f32x4.abs(v)
 }
 
 @inline(always)
 @overflow(wrap)
 priv fn nk_ld_f32x4(ls: [u8], addr: u32) -> simd<f32, 4> {
     let off = (addr & 0x3FFF0u32).to_u64()
-    let bswap4 = std.simd.u8x16.from_array([
-        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
-        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
-    ])
+    let bswap4 = std.simd.u8x16.from_array(NK_BSWAP4)
     let sw = std.simd.u8x16.swizzle(std.simd.u8x16.load(ls, off), bswap4)
     let tmp: [u8; 16] = [0u8; 16]
     std.simd.u8x16.store(sw, mut tmp, 0u64)
@@ -68,32 +69,57 @@ priv fn nk_ld_f32x4(ls: [u8], addr: u32) -> simd<f32, 4> {
 @overflow(wrap)
 priv fn nk_st_f32x4(mut ls: [u8], addr: u32, v: simd<f32, 4>) {
     let off = (addr & 0x3FFF0u32).to_u64()
-    let bswap4 = std.simd.u8x16.from_array([
-        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
-        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
-    ])
+    let bswap4 = std.simd.u8x16.from_array(NK_BSWAP4)
     let tmp: [u8; 16] = [0u8; 16]
     std.simd.f32x4.store(v, mut tmp, 0u64)
     let sw = std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 0u64), bswap4)
     std.simd.u8x16.store(sw, mut ls, off)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn nk_rd32_be(ls: [u8], addr: u32) -> u32 {
     ps3_core.read_be_u32(ls, (addr & 0x3FFFCu32).to_u64())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn nk_shl32_bits(v: u32, sh: u32) -> u32 {
     if sh >= 32u32 { 0u32 } else { v << sh }
+}
+
+// Fill `byte_len` bytes (a multiple of 16) of a validated slice using 128-byte
+// four-way unrolled u8x32 stores, then u8x32/u8x16 tails.
+@inline
+@overflow(wrap)
+priv fn nk_fill_bytes_simd(
+    mut dst: [u8],
+    byte_len: u64,
+    pat16: simd<u8, 16>,
+    pat32: simd<u8, 32>,
+) {
+    let pos: u64 = 0u64
+    while pos + 128u64 <= byte_len {
+        std.simd.u8x32.store_slice(pat32, mut dst, pos)
+        std.simd.u8x32.store_slice(pat32, mut dst, pos + 32u64)
+        std.simd.u8x32.store_slice(pat32, mut dst, pos + 64u64)
+        std.simd.u8x32.store_slice(pat32, mut dst, pos + 96u64)
+        pos += 128u64
+    }
+    while pos + 32u64 <= byte_len {
+        std.simd.u8x32.store_slice(pat32, mut dst, pos)
+        pos += 32u64
+    }
+    if pos < byte_len {
+        std.simd.u8x16.store_slice(pat16, mut dst, pos)
+    }
 }
 
 // ----------------------------------------------------------------------------
 // 1. eC2C0::0000F620 — local-store quadword fill
 // ----------------------------------------------------------------------------
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_nk_eC2C0_F620(mut ctx: ps3_cpu_state.SpuContext) -> bool {
     let r2 = ctx.gpr[2]
@@ -115,33 +141,22 @@ pub fn spu_nk_eC2C0_F620(mut ctx: ps3_cpu_state.SpuContext) -> bool {
 
     let off = r5.w0 & 0x3FFF0u32
     let slots_to_end = (ps3_cpu_state.SPU_LS_SIZE - off.to_u64()) >> 4u64
+    let total_slots = n.to_u64()
 
-    if n.to_u64() <= slots_to_end {
-        let byte_len = n.to_u64() << 4u64
+    if total_slots <= slots_to_end {
+        let byte_len = total_slots << 4u64
         let dst = ctx.ls.items.slice_mut(off.to_u64(), off.to_u64() + byte_len)
-        let pos = 0u64
-        while pos + 128u64 <= byte_len {
-            std.simd.u8x32.store_slice(pat32, mut dst, pos)
-            std.simd.u8x32.store_slice(pat32, mut dst, pos + 32u64)
-            std.simd.u8x32.store_slice(pat32, mut dst, pos + 64u64)
-            std.simd.u8x32.store_slice(pat32, mut dst, pos + 96u64)
-            pos = pos + 128u64
-        }
-        while pos + 32u64 <= byte_len {
-            std.simd.u8x32.store_slice(pat32, mut dst, pos)
-            pos = pos + 32u64
-        }
-        if pos + 16u64 <= byte_len {
-            std.simd.u8x16.store_slice(pat16, mut dst, pos)
-        }
+        nk_fill_bytes_simd(mut dst, byte_len, pat16, pat32)
     } else {
-        let ls = ctx.ls.items.slice_mut(0u64, ps3_cpu_state.SPU_LS_SIZE)
-        let addr = off
-        let i = 0u32
-        while i < n {
-            std.simd.u8x16.store(pat16, mut ls, addr.to_u64())
-            addr = (addr + 16u32) & 0x3FFF0u32
-            i = i + 1u32
+        // Split the wrap into two contiguous SIMD fills instead of masking
+        // every slot address inside the old per-quadword loop.
+        let first_len = slots_to_end << 4u64
+        let dst1 = ctx.ls.items.slice_mut(off.to_u64(), off.to_u64() + first_len)
+        nk_fill_bytes_simd(mut dst1, first_len, pat16, pat32)
+        let rem_len = (total_slots - slots_to_end) << 4u64
+        if rem_len > 0u64 {
+            let dst2 = ctx.ls.items.slice_mut(0u64, rem_len)
+            nk_fill_bytes_simd(mut dst2, rem_len, pat16, pat32)
         }
     }
 
@@ -164,6 +179,7 @@ pub fn spu_nk_eC2C0_F620(mut ctx: ps3_cpu_state.SpuContext) -> bool {
 // 2. e3D90::00007AE0 — quantized 8-byte AABB unpack
 // ----------------------------------------------------------------------------
 
+@inline(always)
 @overflow(wrap)
 priv fn nk_unpack_qaabb_simd(ls: [u8], src_m: u32) -> (simd<f32, 4>, simd<f32, 4>) {
     let b0: u32 = 0u32
@@ -217,6 +233,7 @@ priv fn nk_unpack_qaabb_simd(ls: [u8], src_m: u32) -> (simd<f32, 4>, simd<f32, 4
     (fc, fe)
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_nk_e3D90_7AE0(mut ctx: ps3_cpu_state.SpuContext) {
     let dst_m = ctx.gpr[3].w0 & 0x3FFF0u32
@@ -233,6 +250,7 @@ pub fn spu_nk_e3D90_7AE0(mut ctx: ps3_cpu_state.SpuContext) {
 // 3. e3D90::00007598 — transform AABB by 4x4 matrix
 // ----------------------------------------------------------------------------
 
+@inline(always)
 @overflow(wrap)
 priv fn nk_xform_7598_simd(
     ls: [u8],
@@ -255,15 +273,13 @@ priv fn nk_xform_7598_simd(
         std.simd.f32x4.splat(0.5f32),
     )
     let e = std.simd.f32x4.sub(bmax, c)
-    let ca = std.simd.f32x4.to_array(c)
-    let ea = std.simd.f32x4.to_array(e)
 
-    let cx = std.simd.f32x4.splat(ca[0])
-    let cy = std.simd.f32x4.splat(ca[1])
-    let cz = std.simd.f32x4.splat(ca[2])
-    let ex = std.simd.f32x4.splat(ea[0])
-    let ey = std.simd.f32x4.splat(ea[1])
-    let ez = std.simd.f32x4.splat(ea[2])
+    let cx = std.simd.f32x4.splat(std.simd.f32x4.lane(c, 0u64))
+    let cy = std.simd.f32x4.splat(std.simd.f32x4.lane(c, 1u64))
+    let cz = std.simd.f32x4.splat(std.simd.f32x4.lane(c, 2u64))
+    let ex = std.simd.f32x4.splat(std.simd.f32x4.lane(e, 0u64))
+    let ey = std.simd.f32x4.splat(std.simd.f32x4.lane(e, 1u64))
+    let ez = std.simd.f32x4.splat(std.simd.f32x4.lane(e, 2u64))
 
     let tc = std.simd.f32x4.add(
         std.simd.f32x4.fma(
@@ -284,6 +300,7 @@ priv fn nk_xform_7598_simd(
     )
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_nk_e3D90_7598(mut ctx: ps3_cpu_state.SpuContext) {
     let dst_m = ctx.gpr[3].w0 & 0x3FFF0u32
@@ -311,6 +328,7 @@ priv fn nk_sse_min(pmin: simd<f32, 4>, pmax: simd<f32, 4>) -> simd<f32, 4> {
     std.simd.f32x4.select(pmin < pmax, pmin, pmax)
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_nk_e3D90_4778(mut ctx: ps3_cpu_state.SpuContext) {
     let ls = ctx.ls.view_of()
@@ -327,10 +345,9 @@ pub fn spu_nk_e3D90_4778(mut ctx: ps3_cpu_state.SpuContext) {
         let pmin = std.simd.f32x4.mul(pl, bmin)
         let pmax = std.simd.f32x4.mul(pl, bmax)
         let hi = nk_sse_max(pmin, pmax)
-        let ha = std.simd.f32x4.to_array(hi)
-        let pa = std.simd.f32x4.to_array(pl)
-        let max_dot = (ha[0] + ha[1]) + ha[2]
-        let d = pa[3]
+        let max_dot = (std.simd.f32x4.lane(hi, 0u64) + std.simd.f32x4.lane(hi, 1u64))
+            + std.simd.f32x4.lane(hi, 2u64)
+        let d = std.simd.f32x4.lane(pl, 3u64)
         if d > max_dot {
             ctx.gpr[3] = ps3_core.U128.splat_u32(0u32)
             return
@@ -346,10 +363,10 @@ pub fn spu_nk_e3D90_4778(mut ctx: ps3_cpu_state.SpuContext) {
         let pmin = std.simd.f32x4.mul(pl, bmin)
         let pmax = std.simd.f32x4.mul(pl, bmax)
         let lo = nk_sse_min(pmin, pmax)
-        let la = std.simd.f32x4.to_array(lo)
-        let pa = std.simd.f32x4.to_array(pl)
-        let lo_sum = (la[0] + la[1]) + la[2]
-        let min_dot = lo_sum - pa[3]
+        let lo_sum = (std.simd.f32x4.lane(lo, 0u64) + std.simd.f32x4.lane(lo, 1u64))
+            + std.simd.f32x4.lane(lo, 2u64)
+        let d = std.simd.f32x4.lane(pl, 3u64)
+        let min_dot = lo_sum - d
 
         if min_dot > 0.0f32 {
             let pos_off = nk_rd32_be(ls, node.wrapping_add(0x14u32))
@@ -360,9 +377,9 @@ pub fn spu_nk_e3D90_4778(mut ctx: ps3_cpu_state.SpuContext) {
             node = node.wrapping_add(pos_off << 5u32)
         } else {
             let hi = nk_sse_max(pmin, pmax)
-            let ha = std.simd.f32x4.to_array(hi)
-            let hi_sum = (ha[0] + ha[1]) + ha[2]
-            let max_dot = hi_sum - pa[3]
+            let hi_sum = (std.simd.f32x4.lane(hi, 0u64) + std.simd.f32x4.lane(hi, 1u64))
+                + std.simd.f32x4.lane(hi, 2u64)
+            let max_dot = hi_sum - d
             let neg_off = nk_rd32_be(ls, node.wrapping_add(0x10u32))
             if 0.0f32 > max_dot {
                 if neg_off != 0u32 {
@@ -394,6 +411,7 @@ pub fn spu_nk_e3D90_4778(mut ctx: ps3_cpu_state.SpuContext) {
 // 5. e3D90::00004210 — 120-bucket counting sort
 // ----------------------------------------------------------------------------
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_nk_e3D90_4210(mut ctx: ps3_cpu_state.SpuContext) -> bool {
     let r1 = ctx.gpr[1].w0
@@ -445,47 +463,56 @@ pub fn spu_nk_e3D90_4210(mut ctx: ps3_cpu_state.SpuContext) -> bool {
         return true
     }
 
+    let in_base = inn.to_u64()
+    let out_base = out.to_u64()
+    let hdr_base = hdr.to_u64()
+
     let cnt: [u16; 120] = [0u16; 120]
     let i = 0u32
+    let in_off = in_base
     while i < count {
-        let k = ls[(inn + i * 16u32).to_u64()].to_u32()
+        let k = ls[in_off].to_u32()
         if k >= 120u32 { return false }
-        cnt[k.to_u64()] = cnt[k.to_u64()] + 1u16
+        let ki = k.to_u64()
+        cnt[ki] = cnt[ki] + 1u16
+        in_off += 16u64
         i = i + 1u32
     }
 
     let offs: [u32; 120] = [0u32; 120]
     let running = 0u32
     let b = 0u32
+    let hb = hdr_base
     while b < 120u32 {
         let c = cnt[b.to_u64()].to_u32()
         offs[b.to_u64()] = running
         running = running + c
-        let hb = hdr.to_u64() + b.to_u64() * 2u64
         ls[hb] = (running >> 8u32).to_u8()
         ls[hb + 1u64] = running.to_u8()
+        hb += 2u64
         b = b + 1u32
     }
 
-    let prev_k = ls[inn.to_u64()].to_u32()
+    let prev_k = ls[in_base].to_u32()
     let cur_idx = offs[prev_k.to_u64()]
     let idx = 0u32
+    let src = in_base
+    let dst = out_base + cur_idx.to_u64() * 12u64
     while idx < count {
-        let src = inn + idx * 16u32
-        let k = ls[src.to_u64()].to_u32()
+        let k = ls[src].to_u32()
         if k != prev_k {
             offs[prev_k.to_u64()] = cur_idx
             prev_k = k
             cur_idx = offs[k.to_u64()]
+            dst = out_base + cur_idx.to_u64() * 12u64
         }
-        let dst = out + cur_idx * 12u32
+        let v_lo = ps3_core.read_be_u64(ls, src + 4u64)
+        let v_hi = ps3_core.read_be_u32(ls, src + 12u64)
+        ps3_core.write_be_u64(mut ls, dst, v_lo)
+        ps3_core.write_be_u32(mut ls, dst + 8u64, v_hi)
         cur_idx = cur_idx + 1u32
-        let d64 = dst.to_u64()
-        let s64 = src.to_u64() + 4u64
-        let v_lo = ps3_core.read_be_u64(ls, s64)
-        let v_hi = ps3_core.read_be_u32(ls, s64 + 8u64)
-        ps3_core.write_be_u64(mut ls, d64, v_lo)
-        ps3_core.write_be_u32(mut ls, d64 + 8u64, v_hi)
+        src += 16u64
+        dst += 12u64
         idx = idx + 1u32
     }
     true
@@ -529,6 +556,7 @@ priv fn nk_fi_lane_exact(ra: u32, rb: u32) -> u32 {
     std.f32.to_bits(base - prod)
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_fi_simd(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     let aw = std.simd.u32x4.to_array(a.to_simd_u32x4())
@@ -586,6 +614,7 @@ pub fn spu_fi_simd(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_fcgt_simd(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     let av = nk_xfloat_simd(a.to_simd_f32x4())
@@ -608,6 +637,7 @@ priv fn nk_cflts_trunc(v: f64) -> u32 {
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_cflts_simd(a: ps3_core.U128, i8_val: i32) -> ps3_core.U128 {
     let scale = nk_f64_p2(173i32 - i8_val)
@@ -637,6 +667,7 @@ pub fn spu_cflts_simd(a: ps3_core.U128, i8_val: i32) -> ps3_core.U128 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_shlqbii_simd(a: ps3_core.U128, sh: i32) -> ps3_core.U128 {
     let s = (sh.to_u32() & 7u32).to_u64()
@@ -648,6 +679,7 @@ pub fn spu_shlqbii_simd(a: ps3_core.U128, sh: i32) -> ps3_core.U128 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_shlqbi_simd(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     let s = (b.w0 & 7u32).to_u64()

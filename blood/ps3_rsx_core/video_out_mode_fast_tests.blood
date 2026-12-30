@@ -1,0 +1,547 @@
+namespace ps3_rsx_core
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Allocation Budget Tests for
+// video_out_mode_fast.blood
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Private test helpers (all prefixed vo_fast_t_ to avoid namespace collisions)
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn vo_fast_t_check_dims(res_id: u32, expect_w: u32, expect_h: u32) {
+    let out: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_rsx_video_mode_dims(res_id, mut out) == 1i32
+    assert out[0u64] == expect_w
+    assert out[1u64] == expect_h
+    assert out[2u64] == 0xDEADBEEFu32
+    assert out[3u64] == 0xDEADBEEFu32
+}
+
+@overflow(wrap)
+priv fn vo_fast_t_check_dims_unknown(res_id: u32) {
+    let out: [u32; 4] = [0xCAFEBABEu32; 4]
+    assert native_rsx_video_mode_dims(res_id, mut out) == 0i32
+    assert out[0u64] == 0xCAFEBABEu32
+    assert out[1u64] == 0xCAFEBABEu32
+    assert out[2u64] == 0xCAFEBABEu32
+    assert out[3u64] == 0xCAFEBABEu32
+}
+
+@overflow(wrap)
+priv fn vo_fast_t_check_rect(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    mode: u32,
+    expect_x: u32,
+    expect_y: u32,
+    expect_w: u32,
+    expect_h: u32,
+) {
+    let out: [u32; 5] = [0xA5A5A5A5u32; 5]
+    assert native_rsx_compute_present_rect(
+        src_w, src_h, dst_w, dst_h, mode, mut out,
+    ) == 0i32
+    assert out[0u64] == expect_x
+    assert out[1u64] == expect_y
+    assert out[2u64] == expect_w
+    assert out[3u64] == expect_h
+    assert out[4u64] == 0xA5A5A5A5u32
+}
+
+@overflow(wrap)
+priv fn vo_fast_t_check_render_scale(
+    base_w: u32,
+    base_h: u32,
+    scale_pct: u32,
+    max_dim: u32,
+    expect_w: u32,
+    expect_h: u32,
+) {
+    let out: [u32; 3] = [0x5A5A5A5Au32; 3]
+    assert native_rsx_compute_render_scale(
+        base_w, base_h, scale_pct, max_dim, mut out,
+    ) == 0i32
+    assert out[0u64] == expect_w
+    assert out[1u64] == expect_h
+    assert out[2u64] == 0x5A5A5A5Au32
+    assert (out[0u64] % 16u32) == 0u32
+    assert (out[1u64] % 16u32) == 0u32
+    assert out[0u64] <= max_dim
+    assert out[1u64] <= max_dim
+}
+
+@overflow(wrap)
+priv fn vo_fast_t_state_is(state: [u32], head: u32, tail: u32, last_buf: u32, peak: u32) {
+    assert state[0u64] == head
+    assert state[1u64] == tail
+    assert state[2u64] == last_buf
+    assert state[3u64] == peak
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: native_rsx_video_mode_dims
+// ----------------------------------------------------------------------------
+
+test "video_out_mode dims maps all PS3 resolution IDs" {
+    vo_fast_t_check_dims(CELL_VIDEO_OUT_RESOLUTION_1080, 1920u32, 1080u32)
+    vo_fast_t_check_dims(CELL_VIDEO_OUT_RESOLUTION_720, 1280u32, 720u32)
+    vo_fast_t_check_dims(CELL_VIDEO_OUT_RESOLUTION_480, 720u32, 480u32)
+    vo_fast_t_check_dims(CELL_VIDEO_OUT_RESOLUTION_576, 720u32, 576u32)
+    vo_fast_t_check_dims(CELL_VIDEO_OUT_RESOLUTION_1600x1080, 1600u32, 1080u32)
+    vo_fast_t_check_dims(CELL_VIDEO_OUT_RESOLUTION_1440x1080, 1440u32, 1080u32)
+    vo_fast_t_check_dims(CELL_VIDEO_OUT_RESOLUTION_1280x1080, 1280u32, 1080u32)
+    vo_fast_t_check_dims(CELL_VIDEO_OUT_RESOLUTION_960x1080, 960u32, 1080u32)
+
+    // Numeric IDs match the cellVideoOut constants.
+    vo_fast_t_check_dims(1u32, 1920u32, 1080u32)
+    vo_fast_t_check_dims(2u32, 1280u32, 720u32)
+    vo_fast_t_check_dims(4u32, 720u32, 480u32)
+    vo_fast_t_check_dims(5u32, 720u32, 576u32)
+    vo_fast_t_check_dims(10u32, 1600u32, 1080u32)
+    vo_fast_t_check_dims(11u32, 1440u32, 1080u32)
+    vo_fast_t_check_dims(12u32, 1280u32, 1080u32)
+    vo_fast_t_check_dims(13u32, 960u32, 1080u32)
+}
+
+test "video_out_mode dims unknown IDs leave output untouched" {
+    vo_fast_t_check_dims_unknown(CELL_VIDEO_OUT_RESOLUTION_UNDEFINED)
+    vo_fast_t_check_dims_unknown(0u32)
+    vo_fast_t_check_dims_unknown(3u32)
+    vo_fast_t_check_dims_unknown(6u32)
+    vo_fast_t_check_dims_unknown(7u32)
+    vo_fast_t_check_dims_unknown(8u32)
+    vo_fast_t_check_dims_unknown(9u32)
+    vo_fast_t_check_dims_unknown(14u32)
+    vo_fast_t_check_dims_unknown(255u32)
+    vo_fast_t_check_dims_unknown(0xFFFFFFFFu32)
+}
+
+test "video_out_mode dims OOB output slices return -1" {
+    let empty: [u32; 0] = []
+    assert native_rsx_video_mode_dims(1u32, mut empty) == -1i32
+
+    let one: [u32; 1] = [0x12345678u32]
+    assert native_rsx_video_mode_dims(1u32, mut one) == -1i32
+    assert one[0u64] == 0x12345678u32
+    assert native_rsx_video_mode_dims(0u32, mut one) == -1i32
+    assert one[0u64] == 0x12345678u32
+
+    // OOB is reported even for unknown IDs.
+    let empty2: [u32; 0] = []
+    assert native_rsx_video_mode_dims(99u32, mut empty2) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: native_rsx_compute_present_rect
+// ----------------------------------------------------------------------------
+
+test "video_out_mode present_rect aspect fit across 16:9 21:9 16:10 4:3" {
+    // 16:9 source into 16:9 display fills the screen.
+    vo_fast_t_check_rect(1280u32, 720u32, 1920u32, 1080u32, 0u32, 0u32, 0u32, 1920u32, 1080u32)
+    // 16:9 source into 21:9 ultrawide: pillarbox (320px bars).
+    vo_fast_t_check_rect(1280u32, 720u32, 2560u32, 1080u32, 0u32, 320u32, 0u32, 1920u32, 1080u32)
+    // 16:9 source into 16:10 Steam Deck: letterbox (40px bars).
+    vo_fast_t_check_rect(1280u32, 720u32, 1280u32, 800u32, 0u32, 0u32, 40u32, 1280u32, 720u32)
+    // 4:3 source into 16:9: pillarbox.
+    vo_fast_t_check_rect(640u32, 480u32, 1280u32, 720u32, 0u32, 160u32, 0u32, 960u32, 720u32)
+    // 4:3 source into 21:9 ultrawide: wide pillarbox.
+    vo_fast_t_check_rect(640u32, 480u32, 2560u32, 1080u32, 0u32, 560u32, 0u32, 1440u32, 1080u32)
+    // 4:3 source into 16:10: pillarbox.
+    vo_fast_t_check_rect(640u32, 480u32, 1280u32, 800u32, 0u32, 107u32, 0u32, 1066u32, 800u32)
+    // 16:9 source into 4:3 display: letterbox.
+    vo_fast_t_check_rect(1920u32, 1080u32, 1024u32, 768u32, 0u32, 0u32, 96u32, 1024u32, 576u32)
+    // 16:10 source into 16:9 display: pillarbox.
+    vo_fast_t_check_rect(1280u32, 800u32, 1920u32, 1080u32, 0u32, 96u32, 0u32, 1728u32, 1080u32)
+    // 16:10 source into 4:3 display: letterbox.
+    vo_fast_t_check_rect(1280u32, 800u32, 1024u32, 768u32, 0u32, 0u32, 64u32, 1024u32, 640u32)
+    // 16:9 source into 4:3 display: letterbox.
+    vo_fast_t_check_rect(1280u32, 720u32, 640u32, 480u32, 0u32, 0u32, 60u32, 640u32, 360u32)
+    // 21:9 source into 16:9 display: letterbox.
+    vo_fast_t_check_rect(2560u32, 1080u32, 1920u32, 1080u32, 0u32, 0u32, 135u32, 1920u32, 810u32)
+    // 21:9 source into 4:3 display: letterbox.
+    vo_fast_t_check_rect(2560u32, 1080u32, 1024u32, 768u32, 0u32, 0u32, 168u32, 1024u32, 432u32)
+    // PS3 native 16:10-ish 1600x1080 into 16:9: pillarbox.
+    vo_fast_t_check_rect(1600u32, 1080u32, 1920u32, 1080u32, 0u32, 160u32, 0u32, 1600u32, 1080u32)
+    // PS3 960x1080 into 16:9: pillarbox.
+    vo_fast_t_check_rect(960u32, 1080u32, 1920u32, 1080u32, 0u32, 480u32, 0u32, 960u32, 1080u32)
+    // PS3 720x576 into 16:9: pillarbox.
+    vo_fast_t_check_rect(720u32, 576u32, 1280u32, 720u32, 0u32, 190u32, 0u32, 900u32, 720u32)
+    // PS3 720x480 (3:2) into 16:9: pillarbox.
+    vo_fast_t_check_rect(720u32, 480u32, 1920u32, 1080u32, 0u32, 150u32, 0u32, 1620u32, 1080u32)
+}
+
+test "video_out_mode present_rect aspect fit odd centering and tiny aspects" {
+    // Odd leftover pixels stay on the right/bottom (floor centering).
+    vo_fast_t_check_rect(640u32, 480u32, 1281u32, 723u32, 0u32, 158u32, 0u32, 964u32, 723u32)
+    vo_fast_t_check_rect(1280u32, 720u32, 1279u32, 801u32, 0u32, 0u32, 41u32, 1279u32, 719u32)
+    // 1x1 source into square display stays 1x1 centered.
+    vo_fast_t_check_rect(1u32, 1u32, 101u32, 101u32, 0u32, 0u32, 0u32, 101u32, 101u32)
+    vo_fast_t_check_rect(1u32, 1u32, 100u32, 100u32, 0u32, 0u32, 0u32, 100u32, 100u32)
+    // Extreme aspects clamp the limited axis to at least one pixel.
+    vo_fast_t_check_rect(1u32, 1000000u32, 100u32, 100u32, 0u32, 49u32, 0u32, 1u32, 100u32)
+    vo_fast_t_check_rect(1000000u32, 1u32, 100u32, 100u32, 0u32, 0u32, 49u32, 100u32, 1u32)
+    // Extreme aspects on a 16:9 display.
+    vo_fast_t_check_rect(1u32, 1000000u32, 1920u32, 1080u32, 0u32, 959u32, 0u32, 1u32, 1080u32)
+    vo_fast_t_check_rect(1000000u32, 1u32, 1920u32, 1080u32, 0u32, 0u32, 539u32, 1920u32, 1u32)
+}
+
+test "video_out_mode present_rect integer scaling on universal displays" {
+    // Exact 4x scale on 16:9.
+    vo_fast_t_check_rect(320u32, 180u32, 1280u32, 720u32, 1u32, 0u32, 0u32, 1280u32, 720u32)
+    // 3x scale limited by height, pillarboxed.
+    vo_fast_t_check_rect(320u32, 240u32, 1280u32, 720u32, 1u32, 160u32, 0u32, 960u32, 720u32)
+    // 1x scale when only a non-integer 2x/1.5x fits.
+    vo_fast_t_check_rect(640u32, 480u32, 1280u32, 720u32, 1u32, 320u32, 120u32, 640u32, 480u32)
+    // 2x scale into 21:9 ultrawide.
+    vo_fast_t_check_rect(640u32, 480u32, 2560u32, 1080u32, 1u32, 640u32, 60u32, 1280u32, 960u32)
+    // 3x scale into 16:10 Steam Deck.
+    vo_fast_t_check_rect(320u32, 240u32, 1280u32, 800u32, 1u32, 160u32, 40u32, 960u32, 720u32)
+    // 4:3 source on 16:9 stays crisp 1x rather than stretching to fit.
+    vo_fast_t_check_rect(1280u32, 720u32, 1920u32, 1080u32, 1u32, 320u32, 180u32, 1280u32, 720u32)
+    // Odd source dimensions with integer multiplier.
+    vo_fast_t_check_rect(100u32, 50u32, 350u32, 200u32, 1u32, 25u32, 25u32, 300u32, 150u32)
+    // 4x scale into 4:3 display.
+    vo_fast_t_check_rect(160u32, 120u32, 640u32, 480u32, 1u32, 0u32, 0u32, 640u32, 480u32)
+}
+
+test "video_out_mode present_rect integer fallback when source exceeds display" {
+    // k == 0 falls back to aspect-fit instead of overflowing the display.
+    vo_fast_t_check_rect(1920u32, 1080u32, 1280u32, 720u32, 1u32, 0u32, 0u32, 1280u32, 720u32)
+    vo_fast_t_check_rect(640u32, 480u32, 320u32, 240u32, 1u32, 0u32, 0u32, 320u32, 240u32)
+    vo_fast_t_check_rect(800u32, 600u32, 640u32, 480u32, 1u32, 0u32, 0u32, 640u32, 480u32)
+    vo_fast_t_check_rect(1920u32, 1080u32, 1000u32, 1000u32, 1u32, 0u32, 219u32, 1000u32, 562u32)
+    // One axis fits, the other does not: still k == 0 -> aspect-fit.
+    vo_fast_t_check_rect(1920u32, 1080u32, 1000u32, 2000u32, 1u32, 0u32, 719u32, 1000u32, 562u32)
+}
+
+test "video_out_mode present_rect stretch mode ignores source aspect" {
+    vo_fast_t_check_rect(640u32, 480u32, 2560u32, 1080u32, 2u32, 0u32, 0u32, 2560u32, 1080u32)
+    vo_fast_t_check_rect(1280u32, 720u32, 1024u32, 768u32, 2u32, 0u32, 0u32, 1024u32, 768u32)
+    vo_fast_t_check_rect(1920u32, 1080u32, 1280u32, 800u32, 2u32, 0u32, 0u32, 1280u32, 800u32)
+    vo_fast_t_check_rect(1u32, 1u32, 3840u32, 2160u32, 2u32, 0u32, 0u32, 3840u32, 2160u32)
+}
+
+test "video_out_mode present_rect rejects zero dims invalid modes and OOB" {
+    let out: [u32; 5] = [0x11223344u32; 5]
+    // Zero source/destination dimensions.
+    assert native_rsx_compute_present_rect(0u32, 720u32, 1920u32, 1080u32, 0u32, mut out) == -1i32
+    assert native_rsx_compute_present_rect(1280u32, 0u32, 1920u32, 1080u32, 0u32, mut out) == -1i32
+    assert native_rsx_compute_present_rect(1280u32, 720u32, 0u32, 1080u32, 0u32, mut out) == -1i32
+    assert native_rsx_compute_present_rect(1280u32, 720u32, 1920u32, 0u32, 0u32, mut out) == -1i32
+    assert native_rsx_compute_present_rect(0u32, 0u32, 0u32, 0u32, 2u32, mut out) == -1i32
+    // Unknown scale modes.
+    assert native_rsx_compute_present_rect(1280u32, 720u32, 1920u32, 1080u32, 3u32, mut out) == -1i32
+    assert native_rsx_compute_present_rect(1280u32, 720u32, 1920u32, 1080u32, 0xFFFFFFFFu32, mut out) == -1i32
+    // Output untouched by all failures.
+    let k: u64 = 0u64
+    while k < 5u64 {
+        assert out[k] == 0x11223344u32
+        k += 1u64
+    }
+    // OOB output slices.
+    let empty: [u32; 0] = []
+    let one: [u32; 1] = [0xAAAA0001u32]
+    let two: [u32; 2] = [0xAAAA0002u32; 2]
+    let three: [u32; 3] = [0xAAAA0003u32; 3]
+    assert native_rsx_compute_present_rect(1280u32, 720u32, 1920u32, 1080u32, 0u32, mut empty) == -1i32
+    assert native_rsx_compute_present_rect(1280u32, 720u32, 1920u32, 1080u32, 0u32, mut one) == -1i32
+    assert native_rsx_compute_present_rect(1280u32, 720u32, 1920u32, 1080u32, 0u32, mut two) == -1i32
+    assert native_rsx_compute_present_rect(1280u32, 720u32, 1920u32, 1080u32, 0u32, mut three) == -1i32
+    assert one[0u64] == 0xAAAA0001u32
+    assert two[0u64] == 0xAAAA0002u32
+    assert three[2u64] == 0xAAAA0003u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: native_rsx_compute_render_scale
+// ----------------------------------------------------------------------------
+
+test "video_out_mode render_scale 50 to 400 percent alignment" {
+    vo_fast_t_check_render_scale(1280u32, 720u32, 50u32, 8192u32, 640u32, 368u32)
+    vo_fast_t_check_render_scale(1280u32, 720u32, 75u32, 8192u32, 960u32, 544u32)
+    vo_fast_t_check_render_scale(1280u32, 720u32, 100u32, 8192u32, 1280u32, 720u32)
+    vo_fast_t_check_render_scale(1280u32, 720u32, 125u32, 8192u32, 1600u32, 912u32)
+    vo_fast_t_check_render_scale(1280u32, 720u32, 150u32, 8192u32, 1920u32, 1088u32)
+    vo_fast_t_check_render_scale(1280u32, 720u32, 200u32, 8192u32, 2560u32, 1440u32)
+    vo_fast_t_check_render_scale(1280u32, 720u32, 400u32, 8192u32, 5120u32, 2880u32)
+
+    vo_fast_t_check_render_scale(1920u32, 1080u32, 50u32, 8192u32, 960u32, 544u32)
+    vo_fast_t_check_render_scale(1920u32, 1080u32, 100u32, 8192u32, 1920u32, 1088u32)
+    vo_fast_t_check_render_scale(1920u32, 1080u32, 200u32, 8192u32, 3840u32, 2160u32)
+
+    vo_fast_t_check_render_scale(720u32, 480u32, 50u32, 8192u32, 368u32, 240u32)
+    vo_fast_t_check_render_scale(720u32, 480u32, 100u32, 8192u32, 720u32, 480u32)
+    vo_fast_t_check_render_scale(720u32, 480u32, 400u32, 8192u32, 2880u32, 1920u32)
+
+    vo_fast_t_check_render_scale(640u32, 360u32, 50u32, 8192u32, 320u32, 192u32)
+    vo_fast_t_check_render_scale(2560u32, 1080u32, 100u32, 8192u32, 2560u32, 1088u32)
+}
+
+test "video_out_mode render_scale clamps to max_dim and stays aligned" {
+    // 200% of 1920x1080 is 3840x2160.
+    vo_fast_t_check_render_scale(1920u32, 1080u32, 200u32, 4096u32, 3840u32, 2160u32)
+    // Clamp both axes to 2048.
+    vo_fast_t_check_render_scale(1920u32, 1080u32, 200u32, 2048u32, 2048u32, 2048u32)
+    // Non-16-aligned max_dim is rounded down so results remain aligned.
+    vo_fast_t_check_render_scale(1920u32, 1080u32, 200u32, 2001u32, 2000u32, 2000u32)
+    vo_fast_t_check_render_scale(1280u32, 720u32, 200u32, 1500u32, 1488u32, 1440u32)
+    // Smallest legal cap.
+    vo_fast_t_check_render_scale(1280u32, 720u32, 100u32, 16u32, 16u32, 16u32)
+    // Exact cap equal to a 16-pixel boundary.
+    vo_fast_t_check_render_scale(1280u32, 720u32, 100u32, 1280u32, 1280u32, 720u32)
+    // Extreme base dimensions still clamp without overflow.
+    vo_fast_t_check_render_scale(0xFFFFFFFFu32, 0xFFFFFFFFu32, 400u32, 4096u32, 4096u32, 4096u32)
+    // Tiny base dimensions align up to one 16-pixel block.
+    vo_fast_t_check_render_scale(1u32, 1u32, 50u32, 4096u32, 16u32, 16u32)
+}
+
+test "video_out_mode render_scale rejects invalid inputs and OOB" {
+    let out: [u32; 3] = [0x55667788u32; 3]
+    // Out-of-range scale percentages.
+    assert native_rsx_compute_render_scale(1280u32, 720u32, 0u32, 4096u32, mut out) == -1i32
+    assert native_rsx_compute_render_scale(1280u32, 720u32, 49u32, 4096u32, mut out) == -1i32
+    assert native_rsx_compute_render_scale(1280u32, 720u32, 401u32, 4096u32, mut out) == -1i32
+    assert native_rsx_compute_render_scale(1280u32, 720u32, 0xFFFFFFFFu32, 4096u32, mut out) == -1i32
+    // Zero base dimensions.
+    assert native_rsx_compute_render_scale(0u32, 720u32, 100u32, 4096u32, mut out) == -1i32
+    assert native_rsx_compute_render_scale(1280u32, 0u32, 100u32, 4096u32, mut out) == -1i32
+    // max_dim below one 16-pixel block.
+    assert native_rsx_compute_render_scale(1280u32, 720u32, 100u32, 0u32, mut out) == -1i32
+    assert native_rsx_compute_render_scale(1280u32, 720u32, 100u32, 1u32, mut out) == -1i32
+    assert native_rsx_compute_render_scale(1280u32, 720u32, 100u32, 15u32, mut out) == -1i32
+    assert out[0u64] == 0x55667788u32
+    assert out[1u64] == 0x55667788u32
+    assert out[2u64] == 0x55667788u32
+
+    // OOB output slices.
+    let empty: [u32; 0] = []
+    let one: [u32; 1] = [0x99887766u32]
+    assert native_rsx_compute_render_scale(1280u32, 720u32, 100u32, 4096u32, mut empty) == -1i32
+    assert native_rsx_compute_render_scale(1280u32, 720u32, 100u32, 4096u32, mut one) == -1i32
+    assert one[0u64] == 0x99887766u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: native_rsx_flip_queue_advance
+// ----------------------------------------------------------------------------
+
+test "video_out_mode flip_queue enqueue query complete lifecycle" {
+    let state: [u32; 4] = [0u32; 4]
+    // Empty queue.
+    assert native_rsx_flip_queue_advance(mut state, 2u32, 0u32, 2u32) == 0i32
+    assert native_rsx_flip_queue_advance(mut state, 1u32, 0u32, 2u32) == -3i32
+    vo_fast_t_state_is(state, 0u32, 0u32, 0u32, 0u32)
+
+    // Enqueue two flips up to capacity.
+    assert native_rsx_flip_queue_advance(mut state, 0u32, 1u32, 2u32) == 0i32
+    vo_fast_t_state_is(state, 1u32, 0u32, 1u32, 1u32)
+    assert native_rsx_flip_queue_advance(mut state, 2u32, 0u32, 2u32) == 1i32
+
+    assert native_rsx_flip_queue_advance(mut state, 0u32, 2u32, 2u32) == 0i32
+    vo_fast_t_state_is(state, 2u32, 0u32, 2u32, 2u32)
+    assert native_rsx_flip_queue_advance(mut state, 2u32, 0u32, 2u32) == 2i32
+
+    // Full: rejected enqueue leaves state untouched.
+    assert native_rsx_flip_queue_advance(mut state, 0u32, 3u32, 2u32) == -2i32
+    vo_fast_t_state_is(state, 2u32, 0u32, 2u32, 2u32)
+
+    // Complete oldest flips one by one.
+    assert native_rsx_flip_queue_advance(mut state, 1u32, 0u32, 2u32) == 0i32
+    vo_fast_t_state_is(state, 2u32, 1u32, 2u32, 2u32)
+    assert native_rsx_flip_queue_advance(mut state, 2u32, 0u32, 2u32) == 1i32
+
+    assert native_rsx_flip_queue_advance(mut state, 1u32, 0u32, 2u32) == 0i32
+    vo_fast_t_state_is(state, 2u32, 2u32, 2u32, 2u32)
+    assert native_rsx_flip_queue_advance(mut state, 2u32, 0u32, 2u32) == 0i32
+
+    // Completing an empty queue is rejected without state changes.
+    assert native_rsx_flip_queue_advance(mut state, 1u32, 0u32, 2u32) == -3i32
+    vo_fast_t_state_is(state, 2u32, 2u32, 2u32, 2u32)
+
+    // Reuse after draining: peak stays at the high-water mark.
+    assert native_rsx_flip_queue_advance(mut state, 0u32, 7u32, 2u32) == 0i32
+    vo_fast_t_state_is(state, 3u32, 2u32, 7u32, 2u32)
+    assert native_rsx_flip_queue_advance(mut state, 2u32, 0u32, 2u32) == 1i32
+}
+
+test "video_out_mode flip_queue capacities and buffer IDs" {
+    // Capacity 1.
+    let s1: [u32; 4] = [0u32; 4]
+    assert native_rsx_flip_queue_advance(mut s1, 0u32, 0u32, 1u32) == 0i32
+    vo_fast_t_state_is(s1, 1u32, 0u32, 0u32, 1u32)
+    assert native_rsx_flip_queue_advance(mut s1, 0u32, 1u32, 1u32) == -2i32
+    assert native_rsx_flip_queue_advance(mut s1, 1u32, 0u32, 1u32) == 0i32
+    vo_fast_t_state_is(s1, 1u32, 1u32, 0u32, 1u32)
+
+    // Capacity 0 accepts nothing and never completes.
+    let s0: [u32; 4] = [0u32; 4]
+    assert native_rsx_flip_queue_advance(mut s0, 0u32, 5u32, 0u32) == -2i32
+    assert native_rsx_flip_queue_advance(mut s0, 1u32, 5u32, 0u32) == -3i32
+    assert native_rsx_flip_queue_advance(mut s0, 2u32, 5u32, 0u32) == 0i32
+    vo_fast_t_state_is(s0, 0u32, 0u32, 0u32, 0u32)
+
+    // Large capacity and full u32 buffer IDs.
+    let s4: [u32; 4] = [0u32; 4]
+    assert native_rsx_flip_queue_advance(mut s4, 0u32, 0xFFFFFFFFu32, 4u32) == 0i32
+    assert native_rsx_flip_queue_advance(mut s4, 0u32, 0u32, 4u32) == 0i32
+    assert native_rsx_flip_queue_advance(mut s4, 0u32, 0x12345678u32, 4u32) == 0i32
+    assert native_rsx_flip_queue_advance(mut s4, 0u32, 0x9ABCDEF0u32, 4u32) == 0i32
+    vo_fast_t_state_is(s4, 4u32, 0u32, 0x9ABCDEF0u32, 4u32)
+    assert native_rsx_flip_queue_advance(mut s4, 0u32, 1u32, 4u32) == -2i32
+    assert native_rsx_flip_queue_advance(mut s4, 2u32, 0u32, 4u32) == 4i32
+}
+
+test "video_out_mode flip_queue wrap-safe ring indices" {
+    // head = 0xFFFFFFFE, tail = 0xFFFFFFFC -> queued depth 2.
+    let state: [u32; 4] = [0xFFFFFFFEu32, 0xFFFFFFFCu32, 7u32, 2u32]
+    assert native_rsx_flip_queue_advance(mut state, 2u32, 0u32, 4u32) == 2i32
+
+    // Enqueue across the u32 wrap boundary.
+    assert native_rsx_flip_queue_advance(mut state, 0u32, 8u32, 4u32) == 0i32
+    vo_fast_t_state_is(state, 0xFFFFFFFFu32, 0xFFFFFFFCu32, 8u32, 3u32)
+    assert native_rsx_flip_queue_advance(mut state, 0u32, 9u32, 4u32) == 0i32
+    vo_fast_t_state_is(state, 0u32, 0xFFFFFFFCu32, 9u32, 4u32)
+    assert native_rsx_flip_queue_advance(mut state, 2u32, 0u32, 4u32) == 4i32
+
+    // Full at wrapped head.
+    assert native_rsx_flip_queue_advance(mut state, 0u32, 10u32, 4u32) == -2i32
+    vo_fast_t_state_is(state, 0u32, 0xFFFFFFFCu32, 9u32, 4u32)
+
+    // Complete across the tail wrap boundary back to zero.
+    assert native_rsx_flip_queue_advance(mut state, 1u32, 0u32, 4u32) == 0i32
+    assert native_rsx_flip_queue_advance(mut state, 2u32, 0u32, 4u32) == 3i32
+    assert native_rsx_flip_queue_advance(mut state, 1u32, 0u32, 4u32) == 0i32
+    assert native_rsx_flip_queue_advance(mut state, 1u32, 0u32, 4u32) == 0i32
+    assert native_rsx_flip_queue_advance(mut state, 2u32, 0u32, 4u32) == 1i32
+    assert native_rsx_flip_queue_advance(mut state, 1u32, 0u32, 4u32) == 0i32
+    vo_fast_t_state_is(state, 0u32, 0u32, 9u32, 4u32)
+    assert native_rsx_flip_queue_advance(mut state, 2u32, 0u32, 4u32) == 0i32
+    assert native_rsx_flip_queue_advance(mut state, 1u32, 0u32, 4u32) == -3i32
+
+    // Repeat a full wrap cycle from near-maximum head/tail.
+    let cyc: [u32; 4] = [0xFFFFFFFFu32, 0xFFFFFFFFu32, 0u32, 0u32]
+    assert native_rsx_flip_queue_advance(mut cyc, 0u32, 42u32, 2u32) == 0i32
+    vo_fast_t_state_is(cyc, 0u32, 0xFFFFFFFFu32, 42u32, 1u32)
+    assert native_rsx_flip_queue_advance(mut cyc, 2u32, 0u32, 2u32) == 1i32
+    assert native_rsx_flip_queue_advance(mut cyc, 1u32, 0u32, 2u32) == 0i32
+    vo_fast_t_state_is(cyc, 0u32, 0u32, 42u32, 1u32)
+}
+
+test "video_out_mode flip_queue rejects OOB unknown ops and bad state" {
+    // OOB state slices for every op.
+    let empty: [u32; 0] = []
+    assert native_rsx_flip_queue_advance(mut empty, 0u32, 1u32, 2u32) == -1i32
+    assert native_rsx_flip_queue_advance(mut empty, 1u32, 1u32, 2u32) == -1i32
+    assert native_rsx_flip_queue_advance(mut empty, 2u32, 1u32, 2u32) == -1i32
+
+    let one: [u32; 1] = [1u32]
+    let two: [u32; 2] = [1u32, 0u32]
+    let three: [u32; 3] = [1u32, 0u32, 5u32]
+    assert native_rsx_flip_queue_advance(mut one, 0u32, 2u32, 2u32) == -1i32
+    assert native_rsx_flip_queue_advance(mut two, 2u32, 2u32, 2u32) == -1i32
+    assert native_rsx_flip_queue_advance(mut three, 1u32, 2u32, 2u32) == -1i32
+    assert one[0u64] == 1u32
+    assert two[0u64] == 1u32
+    assert three[0u64] == 1u32
+    assert three[2u64] == 5u32
+
+    // Unknown ops leave state untouched.
+    let state: [u32; 4] = [2u32, 0u32, 3u32, 2u32]
+    assert native_rsx_flip_queue_advance(mut state, 3u32, 9u32, 4u32) == -4i32
+    assert native_rsx_flip_queue_advance(mut state, 0xFFFFFFFFu32, 9u32, 4u32) == -4i32
+    vo_fast_t_state_is(state, 2u32, 0u32, 3u32, 2u32)
+
+    // A queued depth above i32 range is treated as corrupt/OOB.
+    let bad: [u32; 4] = [0x80000000u32, 0u32, 0u32, 0u32]
+    assert native_rsx_flip_queue_advance(mut bad, 2u32, 0u32, 4u32) == -1i32
+    assert native_rsx_flip_queue_advance(mut bad, 0u32, 1u32, 4u32) == -1i32
+    assert native_rsx_flip_queue_advance(mut bad, 1u32, 0u32, 4u32) == -1i32
+    vo_fast_t_state_is(bad, 0x80000000u32, 0u32, 0u32, 0u32)
+
+    // Extra state words beyond the first four are never touched.
+    let wide: [u32; 6] = [0u32, 0u32, 0u32, 0u32, 0xABCDEF01u32, 0xABCDEF02u32]
+    assert native_rsx_flip_queue_advance(mut wide, 0u32, 5u32, 2u32) == 0i32
+    assert native_rsx_flip_queue_advance(mut wide, 2u32, 0u32, 2u32) == 1i32
+    assert wide[4u64] == 0xABCDEF01u32
+    assert wide[5u64] == 0xABCDEF02u32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn vo_fast_t_zero_dims(res_id: u32, mut out_wh: [u32]) -> i32 {
+    native_rsx_video_mode_dims(res_id, mut out_wh)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vo_fast_t_zero_present(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    scale_mode: u32,
+    mut out_rect4: [u32],
+) -> i32 {
+    native_rsx_compute_present_rect(
+        src_w, src_h, dst_w, dst_h, scale_mode, mut out_rect4,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vo_fast_t_zero_render_scale(
+    base_w: u32,
+    base_h: u32,
+    scale_pct: u32,
+    max_dim: u32,
+    mut out_wh: [u32],
+) -> i32 {
+    native_rsx_compute_render_scale(
+        base_w, base_h, scale_pct, max_dim, mut out_wh,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vo_fast_t_zero_flip(
+    mut state4: [u32],
+    op: u32,
+    buf_id: u32,
+    max_queued: u32,
+) -> i32 {
+    native_rsx_flip_queue_advance(mut state4, op, buf_id, max_queued)
+}
+
+test "video_out_mode kernels run under @budget(max_heap_allocs: 0)" {
+    let wh: [u32; 2] = [0u32; 2]
+    assert vo_fast_t_zero_dims(CELL_VIDEO_OUT_RESOLUTION_1080, mut wh) == 1i32
+    assert wh[0u64] == 1920u32
+    assert wh[1u64] == 1080u32
+    assert vo_fast_t_zero_dims(99u32, mut wh) == 0i32
+
+    let rect: [u32; 4] = [0u32; 4]
+    assert vo_fast_t_zero_present(1280u32, 720u32, 2560u32, 1080u32, 0u32, mut rect) == 0i32
+    assert rect[0u64] == 320u32
+    assert rect[1u64] == 0u32
+    assert rect[2u64] == 1920u32
+    assert rect[3u64] == 1080u32
+    assert vo_fast_t_zero_present(1280u32, 720u32, 1920u32, 1080u32, 9u32, mut rect) == -1i32
+
+    assert vo_fast_t_zero_render_scale(1280u32, 720u32, 150u32, 4096u32, mut wh) == 0i32
+    assert wh[0u64] == 1920u32
+    assert wh[1u64] == 1088u32
+    assert vo_fast_t_zero_render_scale(1280u32, 720u32, 49u32, 4096u32, mut wh) == -1i32
+
+    let state: [u32; 4] = [0u32; 4]
+    assert vo_fast_t_zero_flip(mut state, 0u32, 1u32, 2u32) == 0i32
+    assert vo_fast_t_zero_flip(mut state, 0u32, 2u32, 2u32) == 0i32
+    assert vo_fast_t_zero_flip(mut state, 2u32, 0u32, 2u32) == 2i32
+    assert vo_fast_t_zero_flip(mut state, 0u32, 3u32, 2u32) == -2i32
+    assert vo_fast_t_zero_flip(mut state, 1u32, 0u32, 2u32) == 0i32
+    assert vo_fast_t_zero_flip(mut state, 1u32, 0u32, 2u32) == 0i32
+    assert vo_fast_t_zero_flip(mut state, 1u32, 0u32, 2u32) == -3i32
+}

@@ -1,0 +1,326 @@
+// Kernel: PS3 video output mode, present-rect, render-scale and flip-queue.
+// Reference: blood/ps3_rsx_core/video_out_resc.blood (cellVideoOut resolution IDs)
+// Test: blood/ps3_rsx_core/video_out_mode_fast_tests.blood
+namespace ps3_rsx_core
+
+// ============================================================================
+// Portable zero-allocation video-out / display-scaling kernels (Blood 0.0.28)
+//
+// Hardware-agnostic, scalar kernels built only from portable Blood integer
+// operations over caller-provided slices. No architecture-, SIMD- or
+// vendor-specific code is used, and no heap memory is allocated. All results
+// are exact integer math so every CPU, GPU and monitor resolution/aspect ratio
+// (16:9, 21:9 ultrawide, 16:10 Steam Deck, 4:3, ...) produces identical
+// viewports.
+// ============================================================================
+
+// Present-rect scaling modes.
+pub const RSX_VO_SCALE_FIT: u32 = 0u32
+pub const RSX_VO_SCALE_INTEGER: u32 = 1u32
+pub const RSX_VO_SCALE_STRETCH: u32 = 2u32
+
+// Render-scale limits and alignment.
+pub const RSX_VO_SCALE_PCT_MIN: u32 = 50u32
+pub const RSX_VO_SCALE_PCT_MAX: u32 = 400u32
+pub const RSX_VO_RENDER_ALIGN: u32 = 16u32
+
+// Flip-queue operations.
+pub const RSX_VO_FLIP_OP_ENQUEUE: u32 = 0u32
+pub const RSX_VO_FLIP_OP_COMPLETE: u32 = 1u32
+pub const RSX_VO_FLIP_OP_QUERY: u32 = 2u32
+
+// Flip-queue state4 layout:
+//   [0] head      free-running u32 enqueue counter (wrap-safe)
+//   [1] tail      free-running u32 completion counter (wrap-safe)
+//   [2] last_buf  buffer id of the most recent successful enqueue
+//   [3] peak      peak queued depth observed
+pub const RSX_VO_FLIP_STATE_WORDS: u64 = 4u64
+pub const RSX_VO_FLIP_HEAD: u64 = 0u64
+pub const RSX_VO_FLIP_TAIL: u64 = 1u64
+pub const RSX_VO_FLIP_LAST_BUF: u64 = 2u64
+pub const RSX_VO_FLIP_PEAK: u64 = 3u64
+
+// Flip-queue status codes (query returns the non-negative queued count).
+pub const RSX_VO_FLIP_OK: i32 = 0i32
+pub const RSX_VO_FLIP_ERR_OOB: i32 = -1i32
+pub const RSX_VO_FLIP_ERR_FULL: i32 = -2i32
+pub const RSX_VO_FLIP_ERR_EMPTY: i32 = -3i32
+pub const RSX_VO_FLIP_ERR_OP: i32 = -4i32
+
+// ----------------------------------------------------------------------------
+// 1. Native RSX video mode dimensions
+//
+// Maps PS3 `cellVideoOut` resolution IDs (matching video_out_resc.blood) to
+// exact `[width, height]` u32 words in `out_wh[0..2]`:
+//
+//   1  -> 1920x1080   2  -> 1280x720    4  -> 720x480    5  -> 720x576
+//   10 -> 1600x1080   11 -> 1440x1080   12 -> 1280x1080  13 -> 960x1080
+//
+// Returns 1 when the ID is known and written, 0 when the ID is unknown
+// (`out_wh` untouched), or -1 when `out_wh` has fewer than 2 slots.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_video_mode_dims(res_id: u32, mut out_wh: [u32]) -> i32 {
+    if out_wh.len() < 2u64 {
+        return -1i32
+    }
+
+    let (w, h) = if res_id == CELL_VIDEO_OUT_RESOLUTION_1080 {
+        (1920u32, 1080u32)
+    } else if res_id == CELL_VIDEO_OUT_RESOLUTION_720 {
+        (1280u32, 720u32)
+    } else if res_id == CELL_VIDEO_OUT_RESOLUTION_480 {
+        (720u32, 480u32)
+    } else if res_id == CELL_VIDEO_OUT_RESOLUTION_576 {
+        (720u32, 576u32)
+    } else if res_id == CELL_VIDEO_OUT_RESOLUTION_1600x1080 {
+        (1600u32, 1080u32)
+    } else if res_id == CELL_VIDEO_OUT_RESOLUTION_1440x1080 {
+        (1440u32, 1080u32)
+    } else if res_id == CELL_VIDEO_OUT_RESOLUTION_1280x1080 {
+        (1280u32, 1080u32)
+    } else if res_id == CELL_VIDEO_OUT_RESOLUTION_960x1080 {
+        (960u32, 1080u32)
+    } else {
+        return 0i32
+    }
+
+    out_wh[0u64] = w
+    out_wh[1u64] = h
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Aspect-preserving / integer / stretch present viewport
+//
+// Computes the present rectangle `[x, y, w, h]` for a `src_w x src_h` frame
+// inside a `dst_w x dst_h` display:
+//
+//   mode 0 (RSX_VO_SCALE_FIT):
+//     Aspect-preserving letterbox (wide display) or pillarbox (narrow
+//     display), centered with integer division. The result always fits inside
+//     the display and keeps the source aspect ratio; at least 1 pixel wide and
+//     1 pixel high.
+//
+//   mode 1 (RSX_VO_SCALE_INTEGER):
+//     Largest integer scale factor `k = min(dst_w / src_w, dst_h / src_h)`
+//     with `k >= 1`, producing `src_w*k x src_h*k` centered in the display.
+//     If the source is larger than the destination on either axis (k == 0),
+//     falls back to mode 0 aspect-fit so the rectangle still fits on screen.
+//
+//   mode 2 (RSX_VO_SCALE_STRETCH):
+//     Full display `[0, 0, dst_w, dst_h]`, ignoring source aspect.
+//
+// Returns 0 on success, or -1 without writing output when `out_rect4` has
+// fewer than 4 slots, any dimension is zero, or `scale_mode` is unknown.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_compute_present_rect(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    scale_mode: u32,
+    mut out_rect4: [u32],
+) -> i32 {
+    if out_rect4.len() < 4u64 {
+        return -1i32
+    }
+    if src_w == 0u32 || src_h == 0u32 || dst_w == 0u32 || dst_h == 0u32 {
+        return -1i32
+    }
+
+    if scale_mode == RSX_VO_SCALE_STRETCH {
+        out_rect4[0u64] = 0u32
+        out_rect4[1u64] = 0u32
+        out_rect4[2u64] = dst_w
+        out_rect4[3u64] = dst_h
+        return 0i32
+    }
+
+    if scale_mode == RSX_VO_SCALE_INTEGER {
+        let kx = dst_w / src_w
+        let ky = dst_h / src_h
+        let k = if kx < ky { kx } else { ky }
+        if k >= 1u32 {
+            let w = src_w * k
+            let h = src_h * k
+            out_rect4[0u64] = (dst_w - w) / 2u32
+            out_rect4[1u64] = (dst_h - h) / 2u32
+            out_rect4[2u64] = w
+            out_rect4[3u64] = h
+            return 0i32
+        }
+        // Source exceeds the destination: fall through to aspect-fit.
+    } else if scale_mode != RSX_VO_SCALE_FIT {
+        return -1i32
+    }
+
+    // Aspect-preserving fit using exact 64-bit cross-multiplication so no
+    // input dimension can overflow the aspect comparison.
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+
+    if sw * dh <= dw * sh {
+        // Source is narrower/taller than the display: pillarbox.
+        let w64 = (sw * dh) / sh
+        if w64 == 0u64 {
+            w64 = 1u64
+        }
+        let w = w64.to_u32()
+        out_rect4[0u64] = (dst_w - w) / 2u32
+        out_rect4[1u64] = 0u32
+        out_rect4[2u64] = w
+        out_rect4[3u64] = dst_h
+    } else {
+        // Source is wider than the display: letterbox.
+        let h64 = (sh * dw) / sw
+        if h64 == 0u64 {
+            h64 = 1u64
+        }
+        let h = h64.to_u32()
+        out_rect4[0u64] = 0u32
+        out_rect4[1u64] = (dst_h - h) / 2u32
+        out_rect4[2u64] = dst_w
+        out_rect4[3u64] = h
+    }
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. 16-pixel-aligned render-target scale
+//
+// Scales `base_w x base_h` by `scale_pct` (valid range 50..400 inclusive),
+// rounds each dimension up to the next 16-pixel boundary (minimum one block,
+// 16 pixels), and clamps both dimensions to `max_dim`. To keep results
+// 16-pixel aligned while never exceeding `max_dim`, the effective cap is
+// `floor(max_dim / 16) * 16`.
+//
+// Writes `[width, height]` into `out_wh[0..2]`. Returns 0 on success, or -1
+// without writing output when `out_wh` has fewer than 2 slots, a base
+// dimension is zero, `scale_pct` is outside 50..400, or `max_dim < 16`.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_compute_render_scale(
+    base_w: u32,
+    base_h: u32,
+    scale_pct: u32,
+    max_dim: u32,
+    mut out_wh: [u32],
+) -> i32 {
+    if out_wh.len() < 2u64 {
+        return -1i32
+    }
+    if base_w == 0u32 || base_h == 0u32 {
+        return -1i32
+    }
+    if scale_pct < RSX_VO_SCALE_PCT_MIN || scale_pct > RSX_VO_SCALE_PCT_MAX {
+        return -1i32
+    }
+
+    let align = RSX_VO_RENDER_ALIGN.to_u64()
+    let eff_max = (max_dim.to_u64() / align) * align
+    if eff_max == 0u64 {
+        return -1i32
+    }
+
+    let pct = scale_pct.to_u64()
+    let raw_w = (base_w.to_u64() * pct) / 100u64
+    let raw_h = (base_h.to_u64() * pct) / 100u64
+
+    let w = ((raw_w + align - 1u64) / align) * align
+    let h = ((raw_h + align - 1u64) / align) * align
+    if w == 0u64 {
+        w = align
+    }
+    if h == 0u64 {
+        h = align
+    }
+    if w > eff_max {
+        w = eff_max
+    }
+    if h > eff_max {
+        h = eff_max
+    }
+
+    out_wh[0u64] = w.to_u32()
+    out_wh[1u64] = h.to_u32()
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// 4. Zero-allocation PS3 GCM flip-queue state machine
+//
+// `state4` holds four u32 words (see RSX_VO_FLIP_* slot constants):
+//   [0] head, [1] tail, [2] last_buf, [3] peak
+// `head` and `tail` are free-running 32-bit counters, so queued depth is the
+// wrapping difference `head - tail` and remains correct across u32 wrap.
+//
+// Operations:
+//   op 0 (ENQUEUE):  if queued < max_queued, advances head, records `buf_id`
+//                    in last_buf, updates peak, and returns 0. Returns
+//                    RSX_VO_FLIP_ERR_FULL (-2) when the queue is full.
+//   op 1 (COMPLETE): if queued > 0, advances tail (oldest flip done) and
+//                    returns 0. Returns RSX_VO_FLIP_ERR_EMPTY (-3) when empty.
+//   op 2 (QUERY):    returns the queued count (>= 0).
+//
+// Returns RSX_VO_FLIP_ERR_OOB (-1) when `state4` has fewer than 4 slots or
+// the stored counters describe a queued depth above i32 range, and
+// RSX_VO_FLIP_ERR_OP (-4) for unknown operations. Failed operations never
+// modify `state4`.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_flip_queue_advance(
+    mut state4: [u32],
+    op: u32,
+    buf_id: u32,
+    max_queued: u32,
+) -> i32 {
+    if state4.len() < RSX_VO_FLIP_STATE_WORDS {
+        return RSX_VO_FLIP_ERR_OOB
+    }
+
+    let head = state4[RSX_VO_FLIP_HEAD]
+    let tail = state4[RSX_VO_FLIP_TAIL]
+    let queued = head - tail
+    if queued > 0x7FFFFFFFu32 {
+        return RSX_VO_FLIP_ERR_OOB
+    }
+
+    if op == RSX_VO_FLIP_OP_ENQUEUE {
+        if queued >= max_queued {
+            return RSX_VO_FLIP_ERR_FULL
+        }
+        state4[RSX_VO_FLIP_HEAD] = head + 1u32
+        state4[RSX_VO_FLIP_LAST_BUF] = buf_id
+        let new_queued = queued + 1u32
+        if new_queued > state4[RSX_VO_FLIP_PEAK] {
+            state4[RSX_VO_FLIP_PEAK] = new_queued
+        }
+        return RSX_VO_FLIP_OK
+    }
+
+    if op == RSX_VO_FLIP_OP_COMPLETE {
+        if queued == 0u32 {
+            return RSX_VO_FLIP_ERR_EMPTY
+        }
+        state4[RSX_VO_FLIP_TAIL] = tail + 1u32
+        return RSX_VO_FLIP_OK
+    }
+
+    if op == RSX_VO_FLIP_OP_QUERY {
+        return queued.to_i32()
+    }
+
+    RSX_VO_FLIP_ERR_OP
+}

@@ -1,0 +1,425 @@
+namespace ps3_hle_spurs
+
+// ============================================================================
+// Unit, edge-case and zero-allocation budget tests for spurs_queue_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn sqft_put_be16(mut vm: [u8], ea: u32, value: u16) {
+    std.bytes.store_u16_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn sqft_put_be32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn sqft_put_be64(mut vm: [u8], ea: u32, value: u64) {
+    std.bytes.store_u64_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn sqft_put_dma_entry(mut vm: [u8], ea: u32, size_flags: u32, eal: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), size_flags)
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64() + 4u64, eal)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sqft_zero_alloc_decode(
+    vm: [u8],
+    chain_ea: u32,
+    max_cmds: u32,
+    mut out_ops: [u64],
+) -> i32 {
+    native_spurs_decode_chain_batch(vm, chain_ea, max_cmds, mut out_ops)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sqft_zero_alloc_parse_header(
+    vm: [u8],
+    job_ea: u32,
+    mut out_hdr: [u32],
+) -> i32 {
+    native_spurs_parse_job_header(vm, job_ea, mut out_hdr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sqft_zero_alloc_sum_dma(
+    vm: [u8],
+    list_ea: u32,
+    list_bytes: u32,
+    mut out_count: [u32],
+) -> i32 {
+    native_spurs_sum_dma_list_bytes(vm, list_ea, list_bytes, mut out_count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sqft_zero_alloc_select(
+    ready_mask: u32,
+    prios_16: [u8],
+    mut out_best: [u32],
+) -> i32 {
+    native_spurs_select_highest_prio_workload(ready_mask, prios_16, mut out_best)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: job-chain batch decoder
+// ----------------------------------------------------------------------------
+
+test "spurs_queue_fast decode chain batch next chaining all opcodes" {
+    let vm: [u8; 0x400] = [0u8; 0x400]
+    let out: [u64; 16] = [0u64; 16]
+    let main = 0x100u32
+    let tail = 0x180u32
+
+    sqft_put_be64(mut vm, main, jc_cmd_job(0x200u32))
+    sqft_put_be64(mut vm, main + 8u32, jc_cmd_guard(0x380u32))
+    sqft_put_be64(mut vm, main + 16u32, jc_cmd_call(0x2A0u32))
+    sqft_put_be64(mut vm, main + 24u32, jc_cmd_ret())
+    sqft_put_be64(mut vm, main + 32u32, jc_cmd_next(tail))
+    sqft_put_be64(mut vm, tail, jc_cmd_job(0x208u32))
+    sqft_put_be64(mut vm, tail + 8u32, jc_cmd_sync())
+    // Decoy command after SYNC must not be decoded.
+    sqft_put_be64(mut vm, tail + 16u32, jc_cmd_job(0x210u32))
+
+    let n = native_spurs_decode_chain_batch(vm, main, 16u32, mut out)
+    assert n == 7i32
+    assert out[0] == (SPURS_CHAIN_OP_JOB | 0x200u64)
+    assert out[1] == (SPURS_CHAIN_OP_GUARD | 0x380u64)
+    assert out[2] == (SPURS_CHAIN_OP_CALL | 0x2A0u64)
+    assert out[3] == SPURS_CHAIN_OP_RET
+    assert out[4] == (SPURS_CHAIN_OP_NEXT | tail.to_u64())
+    assert out[5] == (SPURS_CHAIN_OP_JOB | 0x208u64)
+    assert out[6] == SPURS_CHAIN_OP_SYNC
+    assert (out[6] >> SPURS_CHAIN_OP_TAG_SHIFT) == 5u64
+    assert (out[5] & SPURS_CHAIN_OP_PAYLOAD_MASK) == 0x208u64
+}
+
+test "spurs_queue_fast decode chain batch end jts limits and nop skip" {
+    let vm: [u8; 0x400] = [0u8; 0x400]
+    let out: [u64; 8] = [0u64; 8]
+    let base = 0x100u32
+
+    sqft_put_be64(mut vm, base, jc_cmd_job(0x200u32))
+    sqft_put_be64(mut vm, base + 8u32, jc_cmd_end())
+    sqft_put_be64(mut vm, base + 16u32, jc_cmd_job(0x208u32))
+
+    assert native_spurs_decode_chain_batch(vm, base, 8u32, mut out) == 2i32
+    assert out[0] == (SPURS_CHAIN_OP_JOB | 0x200u64)
+    assert out[1] == SPURS_CHAIN_OP_END
+
+    // max_cmds stops the batch before END.
+    let out_one: [u64; 1] = [0u64; 1]
+    assert native_spurs_decode_chain_batch(vm, base, 1u32, mut out_one) == 1i32
+    assert out_one[0] == (SPURS_CHAIN_OP_JOB | 0x200u64)
+
+    // Output capacity also bounds the result.
+    let out_two: [u64; 2] = [0u64; 2]
+    assert native_spurs_decode_chain_batch(vm, base, 8u32, mut out_two) == 2i32
+    assert out_two[1] == SPURS_CHAIN_OP_END
+
+    // Zero max_cmds and empty output both return 0.
+    assert native_spurs_decode_chain_batch(vm, base, 0u32, mut out) == 0i32
+    let none: [u64; 0] = []
+    assert native_spurs_decode_chain_batch(vm, base, 8u32, mut none) == 0i32
+
+    // JTS / RESET_PC stops immediately and carries its target.
+    let jts_base = 0x200u32
+    sqft_put_be64(mut vm, jts_base, jc_cmd_reset_pc(0x12345678u32))
+    sqft_put_be64(mut vm, jts_base + 8u32, jc_cmd_job(0x210u32))
+    assert native_spurs_decode_chain_batch(vm, jts_base, 8u32, mut out) == 1i32
+    assert out[0] == (SPURS_CHAIN_OP_JTS | 0x12345678u64)
+
+    sqft_put_be64(mut vm, jts_base, jc_cmd_jts())
+    assert native_spurs_decode_chain_batch(vm, jts_base, 8u32, mut out) == 1i32
+    assert out[0] == SPURS_CHAIN_OP_JTS
+
+    // NOP words are skipped, not emitted.
+    let nop_base = 0x280u32
+    sqft_put_be64(mut vm, nop_base, 0u64)
+    sqft_put_be64(mut vm, nop_base + 8u32, jc_cmd_job(0x220u32))
+    sqft_put_be64(mut vm, nop_base + 16u32, jc_cmd_end())
+    assert native_spurs_decode_chain_batch(vm, nop_base, 8u32, mut out) == 2i32
+    assert out[0] == (SPURS_CHAIN_OP_JOB | 0x220u64)
+    assert out[1] == SPURS_CHAIN_OP_END
+}
+
+test "spurs_queue_fast decode chain batch cycle step and bounds guards" {
+    let vm: [u8; 0x800] = [0u8; 0x800]
+    let out: [u64; 16] = [0u64; 16]
+
+    // NEXT cycle through a NOP: JOB -> NEXT back to NOP stops on revisit.
+    let loop_base = 0x100u32
+    sqft_put_be64(mut vm, loop_base, 0u64)
+    sqft_put_be64(mut vm, loop_base + 8u32, jc_cmd_job(0x200u32))
+    sqft_put_be64(mut vm, loop_base + 16u32, jc_cmd_next(loop_base))
+    assert native_spurs_decode_chain_batch(vm, loop_base, 16u32, mut out) == 2i32
+    assert out[0] == (SPURS_CHAIN_OP_JOB | 0x200u64)
+    assert out[1] == (SPURS_CHAIN_OP_NEXT | loop_base.to_u64())
+
+    // Self-looping NEXT emits once and stops.
+    let self_base = 0x200u32
+    sqft_put_be64(mut vm, self_base, jc_cmd_next(self_base))
+    assert native_spurs_decode_chain_batch(vm, self_base, 16u32, mut out) == 1i32
+    assert out[0] == (SPURS_CHAIN_OP_NEXT | self_base.to_u64())
+
+    // NEXT to an out-of-bounds target emits NEXT then stops.
+    let oob_next_base = 0x280u32
+    sqft_put_be64(mut vm, oob_next_base, jc_cmd_job(0x208u32))
+    sqft_put_be64(mut vm, oob_next_base + 8u32, jc_cmd_next(0xFFFFF000u32))
+    assert native_spurs_decode_chain_batch(vm, oob_next_base, 16u32, mut out) == 2i32
+    assert out[0] == (SPURS_CHAIN_OP_JOB | 0x208u64)
+    assert out[1] == (SPURS_CHAIN_OP_NEXT | 0xFFFFF000u64)
+
+    // NEXT with null target emits NEXT then stops.
+    let null_next_base = 0x2C0u32
+    sqft_put_be64(mut vm, null_next_base, jc_cmd_next(0u32))
+    assert native_spurs_decode_chain_batch(vm, null_next_base, 16u32, mut out) == 1i32
+    assert out[0] == SPURS_CHAIN_OP_NEXT
+
+    // Out-of-bounds start and truncated final command decode nothing.
+    assert native_spurs_decode_chain_batch(vm, 0xFFFFF000u32, 8u32, mut out) == 0i32
+    assert native_spurs_decode_chain_batch(vm, 0x7FCu32, 8u32, mut out) == 0i32
+
+    // Step guard: 80 NOPs then END. With max_cmds=1 the step budget is 72,
+    // so the scan stops before END; with max_cmds=16 it reaches END.
+    let nop_base = 0x400u32
+    sqft_put_be64(mut vm, nop_base + 80u32 * 8u32, jc_cmd_end())
+    assert native_spurs_decode_chain_batch(vm, nop_base, 1u32, mut out) == 0i32
+    assert native_spurs_decode_chain_batch(vm, nop_base, 16u32, mut out) == 1i32
+    assert out[0] == SPURS_CHAIN_OP_END
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: CellSpursJobHeader parser
+// ----------------------------------------------------------------------------
+
+test "spurs_queue_fast parse job header all fields big endian" {
+    let vm: [u8; 0x200] = [0u8; 0x200]
+    let job = 0x80u32
+
+    sqft_put_be64(mut vm, job + JH_EA_BINARY, 0x0012345Fu64)
+    sqft_put_be16(mut vm, job + JH_SIZE_BINARY, 0x0020u16)
+    sqft_put_be16(mut vm, job + JH_SIZE_DMA_LIST, 0x0030u16)
+    sqft_put_be16(mut vm, job + JH_EA_HIGH_INPUT, 0x1234u16)
+    vm[(job + JH_USE_INOUT_BUF).to_u64()] = 1u8
+    vm[(job + JH_SIZE_IN_OR_INOUT).to_u64()] = 0x0Au8
+    sqft_put_be32(mut vm, job + JH_SIZE_OUT, 0x00010000u32)
+    sqft_put_be16(mut vm, job + JH_SIZE_STACK, 0x0200u16)
+    sqft_put_be16(mut vm, job + JH_SIZE_SCRATCH, 0x0400u16)
+    sqft_put_be32(mut vm, job + JH_SIZE_CACHE_DMA, 0x00000100u32)
+
+    // Confirm the header bytes really are big-endian in vm.
+    assert vm[(job + JH_SIZE_BINARY).to_u64()] == 0x00u8
+    assert vm[(job + JH_SIZE_BINARY + 1u32).to_u64()] == 0x20u8
+
+    let out: [u32; 10] = [0xDEADBEEFu32; 10]
+    let rc = native_spurs_parse_job_header(vm, job, mut out)
+    assert rc == 10i32
+    assert out[SPURS_JOB_HDR_EA_BINARY.to_u64()] == 0x00123458u32
+    assert out[SPURS_JOB_HDR_SIZE_BINARY.to_u64()] == 0x0020u32
+    assert out[SPURS_JOB_HDR_SIZE_DMA_LIST.to_u64()] == 0x0030u32
+    assert out[SPURS_JOB_HDR_EA_HIGH_INPUT.to_u64()] == 0x1234u32
+    assert out[SPURS_JOB_HDR_USE_INOUT.to_u64()] == 1u32
+    assert out[SPURS_JOB_HDR_SIZE_IN_OR_INOUT.to_u64()] == 0x0Au32
+    assert out[SPURS_JOB_HDR_SIZE_OUT.to_u64()] == 0x00010000u32
+    assert out[SPURS_JOB_HDR_SIZE_STACK.to_u64()] == 0x0200u32
+    assert out[SPURS_JOB_HDR_SIZE_SCRATCH.to_u64()] == 0x0400u32
+    assert out[SPURS_JOB_HDR_SIZE_CACHE_DMA.to_u64()] == 0x00000100u32
+
+    // A zeroed header parses to all zeroes.
+    let zero_job = 0x140u32
+    let zero_out: [u32; 10] = [0xFFFFFFFFu32; 10]
+    assert native_spurs_parse_job_header(vm, zero_job, mut zero_out) == 10i32
+    let i: u64 = 0u64
+    while i < 10u64 {
+        assert zero_out[i] == 0u32
+        i += 1u64
+    }
+}
+
+test "spurs_queue_fast parse job header bounds validation" {
+    let vm: [u8; 0x40] = [0u8; 0x40]
+    let out: [u32; 10] = [0xA5A5A5A5u32; 10]
+
+    // Exact fit: 0x10 + 0x30 == vm.len().
+    assert native_spurs_parse_job_header(vm, 0x10u32, mut out) == 10i32
+
+    // One byte past the end fails and leaves output untouched.
+    let out_bad: [u32; 10] = [0xA5A5A5A5u32; 10]
+    assert native_spurs_parse_job_header(vm, 0x11u32, mut out_bad) == -1i32
+    let i: u64 = 0u64
+    while i < 10u64 {
+        assert out_bad[i] == 0xA5A5A5A5u32
+        i += 1u64
+    }
+
+    // Out-of-bounds start near the top of u32 does not wrap.
+    assert native_spurs_parse_job_header(vm, 0xFFFFFFE0u32, mut out_bad) == -1i32
+
+    // Output slice shorter than 10 slots fails.
+    let short: [u32; 9] = [0x5A5A5A5Au32; 9]
+    assert native_spurs_parse_job_header(vm, 0x10u32, mut short) == -1i32
+    assert short[0] == 0x5A5A5A5Au32
+    let none: [u32; 0] = []
+    assert native_spurs_parse_job_header(vm, 0x10u32, mut none) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: SPU MFC DMA list byte sum
+// ----------------------------------------------------------------------------
+
+test "spurs_queue_fast sum dma list bytes stall bits and bounds" {
+    let vm: [u8; 0x10000] = [0u8; 0x10000]
+    let list = 0x100u32
+
+    sqft_put_dma_entry(mut vm, list, 0x00000100u32, 0x1000u32)
+    sqft_put_dma_entry(mut vm, list + 8u32, 0x80000040u32, 0x2000u32)
+    sqft_put_dma_entry(mut vm, list + 16u32, 0x40000020u32, 0x3000u32)
+    sqft_put_dma_entry(mut vm, list + 24u32, 0xFFFF7FFFu32, 0x4000u32)
+
+    let out: [u32; 2] = [0xFFFFFFFFu32; 2]
+    let rc = native_spurs_sum_dma_list_bytes(vm, list, 32u32, mut out)
+    assert rc == 0x815Fi32
+    assert out[0] == 4u32
+    assert out[1] == 0xFFFFFFFFu32
+
+    // Empty list is valid and writes a zero count.
+    let out_empty: [u32; 1] = [0xDEADBEEFu32; 1]
+    assert native_spurs_sum_dma_list_bytes(vm, 0x200u32, 0u32, mut out_empty) == 0i32
+    assert out_empty[0] == 0u32
+
+    let out_bad: [u32; 1] = [0x12345678u32; 1]
+
+    // Non-multiple-of-8 length is rejected.
+    assert native_spurs_sum_dma_list_bytes(vm, list, 12u32, mut out_bad) == -1i32
+    assert out_bad[0] == 0x12345678u32
+
+    // List range out of bounds is rejected.
+    assert native_spurs_sum_dma_list_bytes(vm, 0xFFF8u32, 16u32, mut out_bad) == -1i32
+    assert native_spurs_sum_dma_list_bytes(vm, 0x10000u32, 8u32, mut out_bad) == -1i32
+    let none: [u32; 0] = []
+    assert native_spurs_sum_dma_list_bytes(vm, list, 8u32, mut none) == -1i32
+
+    // Zero-size entry is invalid even when the stall bit is set.
+    let bad_list = 0x400u32
+    sqft_put_dma_entry(mut vm, bad_list, 0x80000000u32, 0x1000u32)
+    assert native_spurs_sum_dma_list_bytes(vm, bad_list, 8u32, mut out_bad) == -1i32
+    assert out_bad[0] == 0x12345678u32
+
+    // Entry transfer range out of bounds is rejected.
+    sqft_put_dma_entry(mut vm, bad_list, 0x00000100u32, 0xFF80u32)
+    assert native_spurs_sum_dma_list_bytes(vm, bad_list, 8u32, mut out_bad) == -1i32
+
+    // A range ending exactly at vm.len() is valid.
+    sqft_put_dma_entry(mut vm, bad_list, 0x00000100u32, 0xFF00u32)
+    let out_ok: [u32; 1] = [0u32; 1]
+    assert native_spurs_sum_dma_list_bytes(vm, bad_list, 8u32, mut out_ok) == 0x100i32
+    assert out_ok[0] == 1u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: highest-priority ready workload selection
+// ----------------------------------------------------------------------------
+
+test "spurs_queue_fast select highest prio workload tie breaking validity" {
+    let prios: [u8; 16] = [0u8; 16]
+    prios[3] = 8u8
+    prios[7] = 2u8
+    prios[12] = 2u8
+    prios[15] = 1u8
+
+    let out: [u32; 2] = [0xDEADBEEFu32; 2]
+    let mask = (1u32 << 3u32) | (1u32 << 7u32) | (1u32 << 12u32) | (1u32 << 15u32)
+    assert native_spurs_select_highest_prio_workload(mask, prios, mut out) == 1i32
+    assert out[0] == 15u32
+    assert out[1] == 1u32
+
+    // Equal priority 2 at wid 7 and 12: lowest wid wins.
+    let mask_tie = mask & ((1u32 << 15u32) ^ 0xFFFFFFFFu32)
+    assert native_spurs_select_highest_prio_workload(mask_tie, prios, mut out) == 1i32
+    assert out[0] == 7u32
+    assert out[1] == 2u32
+
+    // All equal priority 5: wid 0 wins.
+    let flat: [u8; 16] = [5u8; 16]
+    assert native_spurs_select_highest_prio_workload(0xFFFFu32, flat, mut out) == 1i32
+    assert out[0] == 0u32
+    assert out[1] == 5u32
+
+    // Only the low 16 ready bits participate.
+    let all_one: [u8; 16] = [1u8; 16]
+    assert native_spurs_select_highest_prio_workload(0xFFFF0000u32, all_one, mut out) == 0i32
+    assert native_spurs_select_highest_prio_workload(0x00010000u32 | (1u32 << 5u32), all_one, mut out) == 1i32
+    assert out[0] == 5u32
+    assert out[1] == 1u32
+
+    // Zero and out-of-range priority bytes are ignored.
+    let weird: [u8; 16] = [0u8; 16]
+    weird[0] = 0u8
+    weird[1] = 16u8
+    weird[2] = 255u8
+    weird[3] = 15u8
+    let out_none: [u32; 2] = [0xCAFEBABEu32; 2]
+    assert native_spurs_select_highest_prio_workload(0x7u32, weird, mut out_none) == 0i32
+    assert out_none[0] == 0xCAFEBABEu32
+    assert out_none[1] == 0xCAFEBABEu32
+    assert native_spurs_select_highest_prio_workload(0xFFFFu32, weird, mut out_none) == 1i32
+    assert out_none[0] == 3u32
+    assert out_none[1] == 15u32
+
+    // No ready bits selected.
+    assert native_spurs_select_highest_prio_workload(0u32, flat, mut out_none) == 0i32
+
+    // Short priority or output slices select nothing and leave output untouched.
+    let short_prio: [u8; 15] = [1u8; 15]
+    assert native_spurs_select_highest_prio_workload(0xFFFFu32, short_prio, mut out_none) == 0i32
+    let short_out: [u32; 1] = [0x11111111u32; 1]
+    assert native_spurs_select_highest_prio_workload(0xFFFFu32, flat, mut short_out) == 0i32
+    assert short_out[0] == 0x11111111u32
+}
+
+// ----------------------------------------------------------------------------
+// Zero heap allocation budget test
+// ----------------------------------------------------------------------------
+
+test "spurs_queue_fast kernels run under budget max_heap_allocs 0" {
+    let vm: [u8; 0x200] = [0u8; 0x200]
+
+    // Chain: JOB 0x80 -> NEXT 0x40 -> END.
+    sqft_put_be64(mut vm, 0x20u32, jc_cmd_job(0x80u32))
+    sqft_put_be64(mut vm, 0x28u32, jc_cmd_next(0x40u32))
+    sqft_put_be64(mut vm, 0x40u32, jc_cmd_end())
+    let ops: [u64; 4] = [0u64; 4]
+    assert sqft_zero_alloc_decode(vm, 0x20u32, 8u32, mut ops) == 3i32
+    assert ops[0] == (SPURS_CHAIN_OP_JOB | 0x80u64)
+    assert ops[1] == (SPURS_CHAIN_OP_NEXT | 0x40u64)
+    assert ops[2] == SPURS_CHAIN_OP_END
+
+    // Job header at 0x100.
+    sqft_put_be64(mut vm, 0x100u32 + JH_EA_BINARY, 0x00040000u64)
+    sqft_put_be16(mut vm, 0x100u32 + JH_SIZE_BINARY, 0x0010u16)
+    let hdr: [u32; 10] = [0u32; 10]
+    assert sqft_zero_alloc_parse_header(vm, 0x100u32, mut hdr) == 10i32
+    assert hdr[0] == 0x00040000u32
+    assert hdr[1] == 0x0010u32
+
+    // DMA list at 0x140: one stalled 0x40-byte transfer to 0x80.
+    sqft_put_dma_entry(mut vm, 0x140u32, 0x80000040u32, 0x80u32)
+    let cnt: [u32; 1] = [0u32; 1]
+    assert sqft_zero_alloc_sum_dma(vm, 0x140u32, 8u32, mut cnt) == 0x40i32
+    assert cnt[0] == 1u32
+
+    // Workload 4 ready with priority 3.
+    let prios: [u8; 16] = [0u8; 16]
+    prios[4] = 3u8
+    let best: [u32; 2] = [0u32; 2]
+    assert sqft_zero_alloc_select(1u32 << 4u32, prios, mut best) == 1i32
+    assert best[0] == 4u32
+    assert best[1] == 3u32
+}

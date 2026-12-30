@@ -1,0 +1,380 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// Portable, hardware-agnostic, zero-allocation ULEB128 / SLEB128 varint and
+// ZigZag-delta u32 stream compression kernels.
+//
+// 100% portable across all CPUs: pure scalar std.u32 / std.u64 / std.i64
+// arithmetic and byte operations only, with no x86 / AVX2 / NEON / SIMD
+// intrinsics. Every public kernel validates all slice bounds upfront, leaves
+// destinations untouched on capacity errors, performs zero heap allocations
+// (@budget(max_heap_allocs: 0)) and uses wrapping arithmetic
+// (@overflow(wrap)).
+//
+// Error codes:
+//   -1  invalid arguments, out-of-bounds slice bounds or missing output slot
+//   -2  corrupt / truncated varint stream or 10th-byte overflow
+//   -3  destination buffer too small (dst / dst_cap)
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Standard unsigned LEB128 encoder (1..=10 bytes for u64).
+//
+// Encodes `val` starting at dst[pos..]. Returns the new position
+// (pos + bytes_written) as i32, -3 if dst lacks room for the encoding
+// (leaving dst untouched), or -1 if pos > dst.len() or the resulting position
+// cannot be represented in i32.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_uleb128_encode(val: u64, mut dst: [u8], pos: u32) -> i32 {
+    let pos64 = pos.to_u64()
+    if pos64 > dst.len() {
+        return -1i32
+    }
+
+    // Measure first so dst is never partially written on -3.
+    let probe: u64 = val
+    let n: u64 = 1u64
+    while probe >= 0x80u64 {
+        probe >>= 7u64
+        n += 1u64
+    }
+    if pos64 + n > dst.len() {
+        return -3i32
+    }
+    let end = pos64 + n
+    if end > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+
+    let v: u64 = val
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        dst[pos64 + i] = ((v & 0x7Fu64) | 0x80u64).to_u8()
+        v >>= 7u64
+        i += 1u64
+    }
+    dst[pos64 + i] = v.to_u8()
+    end.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Standard unsigned LEB128 decoder (1..=10 bytes for u64).
+//
+// Decodes from src[pos..src_len] into out_val[0]. Returns the new position
+// (> pos) as i32, -2 on a truncated stream or 10th-byte overflow (b > 1),
+// or -1 on out-of-bounds slice lengths / empty output slot.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_uleb128_decode(
+    src: [u8],
+    src_len: u32,
+    pos: u32,
+    mut out_val: [u64],
+) -> i32 {
+    let end = src_len.to_u64()
+    if end > src.len() || pos.to_u64() > end || out_val.len() < 1u64 {
+        return -1i32
+    }
+
+    let i = pos.to_u64()
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    let count: u64 = 0u64
+    let done = false
+    while !done {
+        if i >= end {
+            return -2i32
+        }
+        let b = src[i]
+        i += 1u64
+        if count == 9u64 {
+            // 10th byte carries only bit 63; anything above 1 overflows u64.
+            if b > 1u8 {
+                return -2i32
+            }
+            result |= b.to_u64() << 63u64
+            done = true
+        } else {
+            result |= (b & 0x7Fu8).to_u64() << shift
+            if (b & 0x80u8) == 0u8 {
+                done = true
+            } else {
+                shift += 7u64
+                count += 1u64
+            }
+        }
+    }
+
+    if i > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    out_val[0] = result
+    i.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Standard DWARF signed LEB128 encoder (1..=10 bytes for i64).
+//
+// Encodes `val` starting at dst[pos..] with exact sign extension. Returns the
+// new position (pos + bytes_written) as i32, -3 if dst lacks room for the
+// encoding (leaving dst untouched), or -1 if pos > dst.len() or the resulting
+// position cannot be represented in i32.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_sleb128_encode(val: i64, mut dst: [u8], pos: u32) -> i32 {
+    let pos64 = pos.to_u64()
+    if pos64 > dst.len() {
+        return -1i32
+    }
+
+    // Encode into a fixed stack buffer first so dst stays untouched on -3.
+    let tmp: [u8; 10] = [0u8; 10]
+    let v: u64 = val.to_u64()
+    let n: u64 = 0u64
+    let more = true
+    while more {
+        let byte = (v & 0x7Fu64).to_u8()
+        // Arithmetic shift right by 7 on the two's-complement bit pattern.
+        let sign = (v >> 63u64) & 1u64
+        v = (v >> 7u64) | (0u64.wrapping_sub(sign) << 57u64)
+        let sign_extended = if (byte & 0x40u8) == 0u8 {
+            v == 0u64
+        } else {
+            v == 0xFFFFFFFFFFFFFFFFu64
+        }
+        if sign_extended {
+            tmp[n] = byte
+            n += 1u64
+            more = false
+        } else {
+            tmp[n] = byte | 0x80u8
+            n += 1u64
+        }
+    }
+
+    if pos64 + n > dst.len() {
+        return -3i32
+    }
+    let end = pos64 + n
+    if end > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        dst[pos64 + i] = tmp[i]
+        i += 1u64
+    }
+    end.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Standard DWARF signed LEB128 decoder (1..=10 bytes for i64).
+//
+// Decodes from src[pos..src_len] into out_val[0] with exact sign extension.
+// Returns the new position (> pos) as i32, -2 on a truncated stream or a
+// 10th-byte overflow (only 0x00 and 0x7F are valid 10th bytes), or -1 on
+// out-of-bounds slice lengths / empty output slot.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_sleb128_decode(
+    src: [u8],
+    src_len: u32,
+    pos: u32,
+    mut out_val: [i64],
+) -> i32 {
+    let end = src_len.to_u64()
+    if end > src.len() || pos.to_u64() > end || out_val.len() < 1u64 {
+        return -1i32
+    }
+
+    let i = pos.to_u64()
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    let count: u64 = 0u64
+    let done = false
+    while !done {
+        if i >= end {
+            return -2i32
+        }
+        let b = src[i]
+        i += 1u64
+        if count == 9u64 {
+            // 10th byte must be a valid sign extension of bit 63.
+            if b == 0u8 {
+                done = true
+            } else if b == 0x7Fu8 {
+                result |= 1u64 << 63u64
+                done = true
+            } else {
+                return -2i32
+            }
+        } else {
+            result |= (b & 0x7Fu8).to_u64() << shift
+            if (b & 0x80u8) == 0u8 {
+                if (b & 0x40u8) != 0u8 {
+                    let sign_pos = shift + 6u64
+                    if sign_pos < 63u64 {
+                        result |= (~0u64) << (sign_pos + 1u64)
+                    }
+                }
+                done = true
+            } else {
+                shift += 7u64
+                count += 1u64
+            }
+        }
+    }
+
+    if i > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    out_val[0] = result.to_i64()
+    i.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// ZigZag + ULEB128 delta compressor for u32 streams.
+//
+// Encodes `count` values from vals[0..count] as wrapping deltas
+// d = vals[i].wrapping_sub(prev) (prev = 0 initially), ZigZag mapped with
+// (d << 1) ^ ((d as i32 >> 31) as u32), and ULEB128 into dst[0..dst_cap].
+// A first pass measures the exact output size so dst and out_written are left
+// untouched on -3. On success writes the encoded byte count to out_written[0]
+// and returns 1. Returns -3 when dst_cap is too small, or -1 on invalid
+// slice bounds / missing output slot.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_delta_varint_encode_u32(
+    vals: [u32],
+    count: u32,
+    mut dst: [u8],
+    dst_cap: u32,
+    mut out_written: [u32],
+) -> i32 {
+    if out_written.len() < 1u64 {
+        return -1i32
+    }
+    let n = count.to_u64()
+    let cap = dst_cap.to_u64()
+    if n > vals.len() || cap > dst.len() {
+        return -1i32
+    }
+
+    let scan_prev: u32 = 0u32
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let cur = vals[i]
+        let d = cur.wrapping_sub(scan_prev)
+        scan_prev = cur
+        let s = std.u32.cast_signed(d)
+        let zz = (d << 1u32) ^ std.i32.cast_unsigned(s >> 31i32)
+        let probe = zz
+        total += 1u64
+        while probe >= 0x80u32 {
+            probe >>= 7u32
+            total += 1u64
+        }
+        i += 1u64
+    }
+    if total > cap {
+        return -3i32
+    }
+
+    let prev: u32 = 0u32
+    let dp: u64 = 0u64
+    let j: u64 = 0u64
+    while j < n {
+        let cur = vals[j]
+        let d = cur.wrapping_sub(prev)
+        prev = cur
+        let s = std.u32.cast_signed(d)
+        let zz = (d << 1u32) ^ std.i32.cast_unsigned(s >> 31i32)
+        let v = zz
+        while v >= 0x80u32 {
+            dst[dp] = ((v & 0x7Fu32) | 0x80u32).to_u8()
+            dp += 1u64
+            v >>= 7u32
+        }
+        dst[dp] = v.to_u8()
+        dp += 1u64
+        j += 1u64
+    }
+
+    out_written[0] = total.to_u32()
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// ZigZag + ULEB128 delta decompressor for u32 streams.
+//
+// Decodes `count` values from src[0..src_len] into out_vals[0..count],
+// reversing the wrapping delta and ZigZag mapping. Returns the number of
+// bytes consumed (>= 0), -2 on a corrupt / truncated / overflowing varint
+// stream, or -1 on invalid slice bounds.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_delta_varint_decode_u32(
+    src: [u8],
+    src_len: u32,
+    count: u32,
+    mut out_vals: [u32],
+) -> i32 {
+    let end = src_len.to_u64()
+    let n = count.to_u64()
+    if end > src.len() || n > out_vals.len() {
+        return -1i32
+    }
+
+    let sp: u64 = 0u64
+    let prev: u32 = 0u32
+    let idx: u64 = 0u64
+    while idx < n {
+        let zz: u32 = 0u32
+        let shift: u32 = 0u32
+        let bcount: u64 = 0u64
+        let done = false
+        while !done {
+            if sp >= end {
+                return -2i32
+            }
+            let b = src[sp]
+            sp += 1u64
+            if bcount == 4u64 {
+                // 5th byte carries only bits 28..31 and no continuation.
+                if b > 0x0Fu8 {
+                    return -2i32
+                }
+                zz |= b.to_u32() << 28u32
+                done = true
+            } else {
+                zz |= (b & 0x7Fu8).to_u32() << shift
+                bcount += 1u64
+                if (b & 0x80u8) == 0u8 {
+                    done = true
+                } else {
+                    shift += 7u32
+                }
+            }
+        }
+
+        let delta = (zz >> 1u32) ^ 0u32.wrapping_sub(zz & 1u32)
+        let cur = prev.wrapping_add(delta)
+        prev = cur
+        out_vals[idx] = cur
+        idx += 1u64
+    }
+
+    if sp > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    sp.to_i32()
+}

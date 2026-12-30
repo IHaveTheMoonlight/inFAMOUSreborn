@@ -1,0 +1,603 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// Unit, standard-vector, edge-case, bounds, compression-ratio and
+// zero-allocation tests for varint_delta_fast.blood.
+//
+// Every test name contains "varint_delta" so
+//   blood test ps3_hle_net_misc -k varint_delta
+// runs the complete suite. Every private helper is prefixed var_t_ so it
+// cannot collide with helpers in other files of this namespace.
+// ============================================================================
+
+@overflow(wrap)
+priv fn var_t_uleb_enc(val: u64, mut dst: [u8], pos: u32) -> i32 {
+    native_misc_uleb128_encode(val, mut dst, pos)
+}
+
+@overflow(wrap)
+priv fn var_t_uleb_dec(src: [u8], src_len: u32, pos: u32, mut out_val: [u64]) -> i32 {
+    native_misc_uleb128_decode(src, src_len, pos, mut out_val)
+}
+
+@overflow(wrap)
+priv fn var_t_sleb_enc(val: i64, mut dst: [u8], pos: u32) -> i32 {
+    native_misc_sleb128_encode(val, mut dst, pos)
+}
+
+@overflow(wrap)
+priv fn var_t_sleb_dec(src: [u8], src_len: u32, pos: u32, mut out_val: [i64]) -> i32 {
+    native_misc_sleb128_decode(src, src_len, pos, mut out_val)
+}
+
+@overflow(wrap)
+priv fn var_t_delta_enc(
+    vals: [u32],
+    count: u32,
+    mut dst: [u8],
+    dst_cap: u32,
+    mut out_written: [u32],
+) -> i32 {
+    native_misc_delta_varint_encode_u32(vals, count, mut dst, dst_cap, mut out_written)
+}
+
+@overflow(wrap)
+priv fn var_t_delta_dec(
+    src: [u8],
+    src_len: u32,
+    count: u32,
+    mut out_vals: [u32],
+) -> i32 {
+    native_misc_delta_varint_decode_u32(src, src_len, count, mut out_vals)
+}
+
+// Exercises all six public kernels under a strict zero-heap-allocation budget.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn var_t_zero_alloc_all(
+    uleb_val: u64,
+    mut uleb_buf: [u8],
+    mut uleb_out: [u64],
+    sleb_val: i64,
+    mut sleb_buf: [u8],
+    mut sleb_out: [i64],
+    vals: [u32],
+    count: u32,
+    mut delta_buf: [u8],
+    dst_cap: u32,
+    mut written: [u32],
+    mut decoded: [u32],
+) -> (i32, i32, i32, i32, i32, i32) {
+    let ue = native_misc_uleb128_encode(uleb_val, mut uleb_buf, 0u32)
+    let ud = native_misc_uleb128_decode(uleb_buf, 16u32, 0u32, mut uleb_out)
+    let se = native_misc_sleb128_encode(sleb_val, mut sleb_buf, 0u32)
+    let sd = native_misc_sleb128_decode(sleb_buf, 16u32, 0u32, mut sleb_out)
+    let de = native_misc_delta_varint_encode_u32(
+        vals,
+        count,
+        mut delta_buf,
+        dst_cap,
+        mut written,
+    )
+    let dd = native_misc_delta_varint_decode_u32(
+        delta_buf,
+        written[0],
+        count,
+        mut decoded,
+    )
+    (ue, ud, se, sd, de, dd)
+}
+
+// Encode `val` and check exact wire bytes, untouched tail, and round-trip
+// decoding of those bytes.
+@overflow(wrap)
+priv fn var_t_expect_uleb(val: u64, expected: [u8]) {
+    let buf: [u8; 16] = [0xEEu8; 16]
+    let rc = var_t_uleb_enc(val, mut buf, 0u32)
+    assert rc == expected.len().to_i32()
+    for i in 0u64..expected.len() {
+        assert buf[i] == expected[i]
+    }
+    for i in expected.len()..16u64 {
+        assert buf[i] == 0xEEu8
+    }
+    let out: [u64; 1] = [0u64]
+    let drc = var_t_uleb_dec(expected, expected.len().to_u32(), 0u32, mut out)
+    assert drc == expected.len().to_i32()
+    assert out[0] == val
+}
+
+// Encode `val` and check exact wire bytes, untouched tail, and round-trip
+// decoding of those bytes.
+@overflow(wrap)
+priv fn var_t_expect_sleb(val: i64, expected: [u8]) {
+    let buf: [u8; 16] = [0xEEu8; 16]
+    let rc = var_t_sleb_enc(val, mut buf, 0u32)
+    assert rc == expected.len().to_i32()
+    for i in 0u64..expected.len() {
+        assert buf[i] == expected[i]
+    }
+    for i in expected.len()..16u64 {
+        assert buf[i] == 0xEEu8
+    }
+    let out: [i64; 1] = [0i64]
+    let drc = var_t_sleb_dec(expected, expected.len().to_u32(), 0u32, mut out)
+    assert drc == expected.len().to_i32()
+    assert out[0] == val
+}
+
+// Encode `vals[0..count]` and check exact stream bytes, untouched tail,
+// decode byte count, decoded values, and untouched decode tail.
+@overflow(wrap)
+priv fn var_t_expect_delta(vals: [u32], count: u32, expected: [u8]) {
+    let enc: [u8; 64] = [0xEEu8; 64]
+    let written: [u32; 1] = [0xFFFFFFFFu32]
+    let erc = var_t_delta_enc(vals, count, mut enc, 64u32, mut written)
+    assert erc == 1i32
+    assert written[0] == expected.len().to_u32()
+    for i in 0u64..expected.len() {
+        assert enc[i] == expected[i]
+    }
+    for i in expected.len()..64u64 {
+        assert enc[i] == 0xEEu8
+    }
+
+    let dec: [u32; 64] = [0u32; 64]
+    let drc = var_t_delta_dec(enc, written[0], count, mut dec)
+    assert drc == expected.len().to_i32()
+    for i in 0u64..count.to_u64() {
+        assert dec[i] == vals[i]
+    }
+    for i in count.to_u64()..64u64 {
+        assert dec[i] == 0u32
+    }
+}
+
+// ============================================================================
+// 1. ULEB128 standard vectors, multi-byte boundaries and position handling
+// ============================================================================
+
+test "varint_delta uleb128 standard vectors and positions" {
+    let e0: [u8] = [0x00u8]
+    let e127: [u8] = [0x7Fu8]
+    let e128: [u8] = [0x80u8, 0x01u8]
+    let e300: [u8] = [0xACu8, 0x02u8]
+    let e16384: [u8] = [0x80u8, 0x80u8, 0x01u8]
+    let e624485: [u8] = [0xE5u8, 0x8Eu8, 0x26u8]
+    let e_max: [u8] = [
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x01u8,
+    ]
+    var_t_expect_uleb(0u64, e0)
+    var_t_expect_uleb(127u64, e127)
+    var_t_expect_uleb(128u64, e128)
+    var_t_expect_uleb(300u64, e300)
+    var_t_expect_uleb(16384u64, e16384)
+    var_t_expect_uleb(624485u64, e624485)
+    var_t_expect_uleb(std.u64.MAX, e_max)
+
+    // Encoding at a non-zero position leaves surrounding bytes untouched and
+    // decoding from that position reports the exact end position.
+    let buf: [u8; 12] = [0xEEu8; 12]
+    assert var_t_uleb_enc(624485u64, mut buf, 3u32) == 6i32
+    assert buf[2] == 0xEEu8
+    assert buf[3] == 0xE5u8 && buf[4] == 0x8Eu8 && buf[5] == 0x26u8
+    assert buf[6] == 0xEEu8
+    let out: [u64; 1] = [0u64]
+    assert var_t_uleb_dec(buf, 9u32, 3u32, mut out) == 6i32
+    assert out[0] == 624485u64
+    assert var_t_uleb_dec(buf, 6u32, 3u32, mut out) == 6i32
+    assert out[0] == 624485u64
+}
+
+// ============================================================================
+// 2. ULEB128 truncation, 10th-byte overflow, buffer-full and OOB handling
+// ============================================================================
+
+test "varint_delta uleb128 rejects truncated overflow full and oob" {
+    let out: [u64; 1] = [0u64]
+    let empty: [u8] = []
+    assert var_t_uleb_dec(empty, 0u32, 0u32, mut out) == -2i32
+    assert out[0] == 0u64
+
+    // Truncated continuation bytes.
+    let trunc1: [u8] = [0x80u8]
+    assert var_t_uleb_dec(trunc1, 1u32, 0u32, mut out) == -2i32
+    let trunc9: [u8] = [
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    ]
+    assert var_t_uleb_dec(trunc9, 9u32, 0u32, mut out) == -2i32
+    assert out[0] == 0u64
+
+    // 10th byte overflow (only 0x00 and 0x01 are valid there).
+    let over2: [u8] = [
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x02u8,
+    ]
+    assert var_t_uleb_dec(over2, 10u32, 0u32, mut out) == -2i32
+    let over7f: [u8] = [
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8,
+    ]
+    assert var_t_uleb_dec(over7f, 10u32, 0u32, mut out) == -2i32
+    let over81: [u8] = [
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x81u8,
+    ]
+    assert var_t_uleb_dec(over81, 10u32, 0u32, mut out) == -2i32
+    let over11: [u8] = [
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x81u8, 0x00u8,
+    ]
+    assert var_t_uleb_dec(over11, 11u32, 0u32, mut out) == -2i32
+    assert out[0] == 0u64
+
+    // Buffer too small returns -3 and leaves dst untouched.
+    let small: [u8; 2] = [0xEEu8; 2]
+    assert var_t_uleb_enc(624485u64, mut small, 0u32) == -3i32
+    assert small[0] == 0xEEu8 && small[1] == 0xEEu8
+    let zero_dst: [u8; 0] = []
+    assert var_t_uleb_enc(0u64, mut zero_dst, 0u32) == -3i32
+
+    // Exact capacity succeeds; appending at end has no room.
+    let exact: [u8; 3] = [0xEEu8; 3]
+    assert var_t_uleb_enc(624485u64, mut exact, 0u32) == 3i32
+    assert exact[0] == 0xE5u8 && exact[1] == 0x8Eu8 && exact[2] == 0x26u8
+    assert var_t_uleb_enc(0u64, mut exact, 3u32) == -3i32
+    assert var_t_uleb_enc(0u64, mut exact, 4u32) == -1i32
+
+    // OOB slice bounds and missing output slot.
+    let src: [u8] = [0x00u8]
+    assert var_t_uleb_dec(src, 2u32, 0u32, mut out) == -1i32
+    assert var_t_uleb_dec(src, 1u32, 2u32, mut out) == -1i32
+    assert var_t_uleb_dec(src, 0xFFFFFFFFu32, 0u32, mut out) == -1i32
+    assert var_t_uleb_dec(src, 1u32, 1u32, mut out) == -2i32
+    let out_empty: [u64; 0] = []
+    assert var_t_uleb_dec(src, 1u32, 0u32, mut out_empty) == -1i32
+}
+
+// ============================================================================
+// 3. SLEB128 standard vectors, sign extension and position handling
+// ============================================================================
+
+test "varint_delta sleb128 standard vectors and sign extension" {
+    let e0: [u8] = [0x00u8]
+    let e_neg1: [u8] = [0x7Fu8]
+    let e63: [u8] = [0x3Fu8]
+    let e_neg64: [u8] = [0x40u8]
+    let e64: [u8] = [0xC0u8, 0x00u8]
+    let e_neg65: [u8] = [0xBFu8, 0x7Fu8]
+    let e127: [u8] = [0xFFu8, 0x00u8]
+    let e_neg128: [u8] = [0x80u8, 0x7Fu8]
+    let e_neg123456: [u8] = [0xC0u8, 0xBBu8, 0x78u8]
+    let e_min: [u8] = [
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x7Fu8,
+    ]
+    let e_max: [u8] = [
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x00u8,
+    ]
+    var_t_expect_sleb(0i64, e0)
+    var_t_expect_sleb(-1i64, e_neg1)
+    var_t_expect_sleb(63i64, e63)
+    var_t_expect_sleb(-64i64, e_neg64)
+    var_t_expect_sleb(64i64, e64)
+    var_t_expect_sleb(-65i64, e_neg65)
+    var_t_expect_sleb(127i64, e127)
+    var_t_expect_sleb(-128i64, e_neg128)
+    var_t_expect_sleb(-123456i64, e_neg123456)
+    var_t_expect_sleb(std.i64.MIN, e_min)
+    var_t_expect_sleb(std.i64.MAX, e_max)
+
+    // Non-zero start position.
+    let buf: [u8; 16] = [0xEEu8; 16]
+    assert var_t_sleb_enc(-65i64, mut buf, 2u32) == 4i32
+    assert buf[1] == 0xEEu8
+    assert buf[2] == 0xBFu8 && buf[3] == 0x7Fu8
+    assert buf[4] == 0xEEu8
+    let out: [i64; 1] = [0i64]
+    assert var_t_sleb_dec(buf, 8u32, 2u32, mut out) == 4i32
+    assert out[0] == -65i64
+    assert var_t_sleb_dec(buf, 4u32, 2u32, mut out) == 4i32
+    assert out[0] == -65i64
+}
+
+// ============================================================================
+// 4. SLEB128 truncation, 10th-byte overflow, buffer-full and OOB handling
+// ============================================================================
+
+test "varint_delta sleb128 rejects truncated overflow full and oob" {
+    let out: [i64; 1] = [123i64]
+    let empty: [u8] = []
+    assert var_t_sleb_dec(empty, 0u32, 0u32, mut out) == -2i32
+    assert out[0] == 123i64
+
+    // Truncated continuation bytes.
+    let trunc1: [u8] = [0x80u8]
+    assert var_t_sleb_dec(trunc1, 1u32, 0u32, mut out) == -2i32
+    let trunc9: [u8] = [
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    ]
+    assert var_t_sleb_dec(trunc9, 9u32, 0u32, mut out) == -2i32
+    assert out[0] == 123i64
+
+    // 10th byte overflow: only 0x00 and 0x7F are valid sign extensions.
+    let over1: [u8] = [
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x01u8,
+    ]
+    assert var_t_sleb_dec(over1, 10u32, 0u32, mut out) == -2i32
+    let over2: [u8] = [
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x02u8,
+    ]
+    assert var_t_sleb_dec(over2, 10u32, 0u32, mut out) == -2i32
+    let over7e: [u8] = [
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x7Eu8,
+    ]
+    assert var_t_sleb_dec(over7e, 10u32, 0u32, mut out) == -2i32
+    let over80: [u8] = [
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    ]
+    assert var_t_sleb_dec(over80, 10u32, 0u32, mut out) == -2i32
+    let over81: [u8] = [
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x81u8,
+    ]
+    assert var_t_sleb_dec(over81, 10u32, 0u32, mut out) == -2i32
+    assert out[0] == 123i64
+
+    // Buffer too small returns -3 and leaves dst untouched.
+    let small: [u8; 1] = [0xEEu8]
+    assert var_t_sleb_enc(64i64, mut small, 0u32) == -3i32
+    assert small[0] == 0xEEu8
+    assert var_t_sleb_enc(-65i64, mut small, 0u32) == -3i32
+    assert small[0] == 0xEEu8
+    let zero_dst: [u8; 0] = []
+    assert var_t_sleb_enc(0i64, mut zero_dst, 0u32) == -3i32
+
+    // Exact capacity succeeds; appending at end has no room.
+    let exact: [u8; 2] = [0xEEu8; 2]
+    assert var_t_sleb_enc(64i64, mut exact, 0u32) == 2i32
+    assert exact[0] == 0xC0u8 && exact[1] == 0x00u8
+    assert var_t_sleb_enc(0i64, mut exact, 2u32) == -3i32
+    assert var_t_sleb_enc(0i64, mut exact, 3u32) == -1i32
+
+    // OOB slice bounds and missing output slot.
+    let src: [u8] = [0x00u8]
+    assert var_t_sleb_dec(src, 2u32, 0u32, mut out) == -1i32
+    assert var_t_sleb_dec(src, 1u32, 2u32, mut out) == -1i32
+    assert var_t_sleb_dec(src, 0xFFFFFFFFu32, 0u32, mut out) == -1i32
+    assert var_t_sleb_dec(src, 1u32, 1u32, mut out) == -2i32
+    let out_empty: [i64; 0] = []
+    assert var_t_sleb_dec(src, 1u32, 0u32, mut out_empty) == -1i32
+}
+
+// ============================================================================
+// 5. Delta-varint exact wire vectors and wrapping/ZigZag edge cases
+// ============================================================================
+
+test "varint_delta delta u32 exact wire vectors" {
+    // 0 -> 0x00, +1 -> 0x02, +1 -> 0x02, -1 -> 0x01, -1 -> 0x01, -1 -> 0x01.
+    let v1: [u32] = [0u32, 1u32, 2u32, 1u32, 0u32, 0xFFFFFFFFu32]
+    let e1: [u8] = [0x00u8, 0x02u8, 0x02u8, 0x01u8, 0x01u8, 0x01u8]
+    var_t_expect_delta(v1, 6u32, e1)
+
+    // Multi-byte deltas: +128, -128, i32::MIN delta, i32::MAX delta.
+    let v128: [u32] = [128u32]
+    let e128: [u8] = [0x80u8, 0x02u8]
+    var_t_expect_delta(v128, 1u32, e128)
+
+    let vneg128: [u32] = [0xFFFFFF80u32]
+    let eneg128: [u8] = [0xFFu8, 0x01u8]
+    var_t_expect_delta(vneg128, 1u32, eneg128)
+
+    let vmin: [u32] = [0x80000000u32]
+    let emin: [u8] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8]
+    var_t_expect_delta(vmin, 1u32, emin)
+
+    let vmax: [u32] = [0x7FFFFFFFu32]
+    let emax: [u8] = [0xFEu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8]
+    var_t_expect_delta(vmax, 1u32, emax)
+
+    // Zero-length stream encodes to zero bytes and decodes to zero consumed.
+    let empty_vals: [u32] = []
+    let empty_bytes: [u8] = []
+    var_t_expect_delta(empty_vals, 0u32, empty_bytes)
+
+    // Direct decode of a known stream independent of the encoder.
+    let known: [u8] = [0x00u8, 0x02u8, 0x02u8, 0x01u8, 0x01u8, 0x01u8]
+    let dec: [u32; 6] = [0u32; 6]
+    assert var_t_delta_dec(known, 6u32, 6u32, mut dec) == 6i32
+    assert dec[0] == 0u32
+    assert dec[1] == 1u32
+    assert dec[2] == 2u32
+    assert dec[3] == 1u32
+    assert dec[4] == 0u32
+    assert dec[5] == 0xFFFFFFFFu32
+}
+
+// ============================================================================
+// 6. Delta-varint round-trip and compression ratio on coherent sequences
+// ============================================================================
+
+test "varint_delta delta u32 roundtrip compression ascending descending mixed" {
+    let asc: [u32; 256] = [0u32; 256]
+    let desc: [u32; 256] = [0u32; 256]
+    let mixed: [u32; 256] = [0u32; 256]
+    let pattern: [u32; 8] = [
+        1000u32, 1001u32, 1002u32, 1001u32,
+        1000u32, 1000u32, 999u32, 1000u32,
+    ]
+
+    let i: u64 = 0u64
+    while i < 256u64 {
+        asc[i] = 1000u32 + i.to_u32()
+        desc[i] = 5000u32 - i.to_u32()
+        mixed[i] = pattern[(i & 7u64)] + (i / 8u64).to_u32() * 2u32
+        i += 1u64
+    }
+    // Inject a few large jumps / wrapping transitions into the mixed stream.
+    mixed[64] = 0x80000000u32
+    mixed[128] = 0u32
+    mixed[129] = 0xFFFFFFFFu32
+
+    let enc: [u8; 1024] = [0xEEu8; 1024]
+    let written: [u32; 1] = [0u32]
+    let dec: [u32; 256] = [0u32; 256]
+
+    // Ascending: 2-byte initial value + 255 one-byte deltas of +1.
+    assert var_t_delta_enc(asc, 256u32, mut enc, 1024u32, mut written) == 1i32
+    assert written[0] == 257u32
+    assert written[0] * 2u32 < 256u32 * 4u32
+    assert var_t_delta_dec(enc, written[0], 256u32, mut dec) == 257i32
+    for k in 0u64..256u64 {
+        assert dec[k] == asc[k]
+    }
+
+    // Descending: 2-byte initial value + 255 one-byte deltas of -1.
+    let enc2: [u8; 1024] = [0xEEu8; 1024]
+    let written2: [u32; 1] = [0u32]
+    let dec2: [u32; 256] = [0u32; 256]
+    assert var_t_delta_enc(desc, 256u32, mut enc2, 1024u32, mut written2) == 1i32
+    assert written2[0] == 257u32
+    assert written2[0] * 2u32 < 256u32 * 4u32
+    assert var_t_delta_dec(enc2, written2[0], 256u32, mut dec2) == 257i32
+    for k in 0u64..256u64 {
+        assert dec2[k] == desc[k]
+    }
+
+    // Mixed: small oscillations, repeats, a max-magnitude jump and wrapping.
+    let enc3: [u8; 1024] = [0xEEu8; 1024]
+    let written3: [u32; 1] = [0u32]
+    let dec3: [u32; 256] = [0u32; 256]
+    assert var_t_delta_enc(mixed, 256u32, mut enc3, 1024u32, mut written3) == 1i32
+    assert written3[0] * 2u32 < 256u32 * 4u32
+    assert var_t_delta_dec(enc3, written3[0], 256u32, mut dec3) == written3[0].to_i32()
+    for k in 0u64..256u64 {
+        assert dec3[k] == mixed[k]
+    }
+
+    // count selects a prefix of a longer input array.
+    let written4: [u32; 1] = [0u32]
+    let dec4: [u32; 16] = [0u32; 16]
+    assert var_t_delta_enc(mixed, 16u32, mut enc3, 1024u32, mut written4) == 1i32
+    assert var_t_delta_dec(enc3, written4[0], 16u32, mut dec4) == written4[0].to_i32()
+    for k in 0u64..16u64 {
+        assert dec4[k] == mixed[k]
+    }
+
+    // Trailing bytes past the encoded stream are ignored when src_len is
+    // larger; decoding stops after exactly `count` values.
+    enc3[written4[0].to_u64()] = 0xFFu8
+    enc3[written4[0].to_u64() + 1u64] = 0xFFu8
+    let dec5: [u32; 16] = [0u32; 16]
+    assert var_t_delta_dec(enc3, written4[0] + 2u32, 16u32, mut dec5)
+        == written4[0].to_i32()
+    for k in 0u64..16u64 {
+        assert dec5[k] == mixed[k]
+    }
+}
+
+// ============================================================================
+// 7. Delta-varint corrupt/truncated streams, buffer-full and OOB handling
+// ============================================================================
+
+test "varint_delta delta u32 rejects corrupt truncated full and oob" {
+    let vals: [u32] = [0u32, 1u32, 2u32]
+    let dst: [u8; 8] = [0xEEu8; 8]
+    let written: [u32; 1] = [0xFFFFFFFFu32]
+
+    // OOB slice bounds / missing output slot.
+    assert var_t_delta_enc(vals, 4u32, mut dst, 8u32, mut written) == -1i32
+    assert written[0] == 0xFFFFFFFFu32
+    assert var_t_delta_enc(vals, 3u32, mut dst, 9u32, mut written) == -1i32
+    assert written[0] == 0xFFFFFFFFu32
+    let out_empty: [u32; 0] = []
+    assert var_t_delta_enc(vals, 3u32, mut dst, 8u32, mut out_empty) == -1i32
+    assert dst[0] == 0xEEu8
+
+    // Buffer too small returns -3 and leaves dst / out_written untouched.
+    assert var_t_delta_enc(vals, 3u32, mut dst, 2u32, mut written) == -3i32
+    assert written[0] == 0xFFFFFFFFu32
+    for k in 0u64..8u64 {
+        assert dst[k] == 0xEEu8
+    }
+
+    // Exact capacity succeeds.
+    assert var_t_delta_enc(vals, 3u32, mut dst, 3u32, mut written) == 1i32
+    assert written[0] == 3u32
+    assert dst[0] == 0x00u8 && dst[1] == 0x02u8 && dst[2] == 0x02u8
+    assert dst[3] == 0xEEu8
+
+    // Corrupt / truncated decode streams.
+    let dec: [u32; 4] = [0u32; 4]
+    let empty: [u8] = []
+    assert var_t_delta_dec(empty, 0u32, 1u32, mut dec) == -2i32
+    let trunc: [u8] = [0x80u8]
+    assert var_t_delta_dec(trunc, 1u32, 1u32, mut dec) == -2i32
+    let over5: [u8] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x10u8]
+    assert var_t_delta_dec(over5, 5u32, 1u32, mut dec) == -2i32
+    let overlong: [u8] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8]
+    assert var_t_delta_dec(overlong, 6u32, 1u32, mut dec) == -2i32
+    let one: [u8] = [0x00u8]
+    assert var_t_delta_dec(one, 1u32, 2u32, mut dec) == -2i32
+
+    // Decode OOB slice bounds.
+    assert var_t_delta_dec(one, 2u32, 1u32, mut dec) == -1i32
+    assert var_t_delta_dec(one, 1u32, 5u32, mut dec) == -1i32
+    let dec_small: [u32; 1] = [0u32]
+    assert var_t_delta_dec(one, 1u32, 2u32, mut dec_small) == -1i32
+}
+
+// ============================================================================
+// 8. Zero heap allocation budget across all six kernels
+// ============================================================================
+
+test "varint_delta kernels run with zero heap allocations" {
+    let uleb_buf: [u8; 16] = [0xEEu8; 16]
+    let uleb_out: [u64; 1] = [0u64]
+    let sleb_buf: [u8; 16] = [0xEEu8; 16]
+    let sleb_out: [i64; 1] = [0i64]
+    let vals: [u32; 4] = [1000u32, 1001u32, 1002u32, 1003u32]
+    let delta_buf: [u8; 32] = [0xEEu8; 32]
+    let written: [u32; 1] = [0u32]
+    let decoded: [u32; 4] = [0u32; 4]
+
+    let (ue, ud, se, sd, de, dd) = var_t_zero_alloc_all(
+        624485u64,
+        mut uleb_buf,
+        mut uleb_out,
+        -65i64,
+        mut sleb_buf,
+        mut sleb_out,
+        vals,
+        4u32,
+        mut delta_buf,
+        32u32,
+        mut written,
+        mut decoded,
+    )
+    assert ue == 3i32
+    assert ud == 3i32
+    assert uleb_out[0] == 624485u64
+    assert uleb_buf[0] == 0xE5u8 && uleb_buf[1] == 0x8Eu8 && uleb_buf[2] == 0x26u8
+    assert se == 2i32
+    assert sd == 2i32
+    assert sleb_out[0] == -65i64
+    assert sleb_buf[0] == 0xBFu8 && sleb_buf[1] == 0x7Fu8
+    assert de == 1i32
+    assert written[0] == 5u32
+    assert dd == 5i32
+    for k in 0u64..4u64 {
+        assert decoded[k] == vals[k]
+    }
+    for k in 5u64..32u64 {
+        assert delta_buf[k] == 0xEEu8
+    }
+}

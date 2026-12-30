@@ -1,0 +1,235 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Portable ITU-R BS.775 5.1/7.1 Downmix, 4-Tap Catmull-Rom Cubic Resampler &
+// Peak / RMS / Clip Meter Kernels (Blood 0.0.28)
+//
+// 100% hardware-agnostic: portable scalar `std.f32` / `std.u32` arithmetic
+// only, with no architecture or vendor intrinsics. Every public kernel
+// validates all slice bounds and scalar arguments before touching memory,
+// returns -1i32 on invalid/OOB input without modifying outputs, and performs
+// zero heap allocations (`@budget(max_heap_allocs: 0)`, `@overflow(wrap)`).
+// ============================================================================
+
+priv const SCF_I32_MAX: u64 = 2147483647u64
+// ITU-R BS.775 downmix coefficient 1 / sqrt(2).
+priv const SCF_DOWNMIX_K: f32 = 0.70710678f32
+// Positions at or above 2^32 are beyond any u32 slice length; floor(pos)
+// then exceeds the last valid index for every neighbor tap.
+priv const SCF_POS_SAFE_MAX: f32 = 4294967296.0f32
+
+// Exact 4-tap Catmull-Rom cubic Hermite interpolation with tangents
+// m0 = (p2 - p0) / 2 and m1 = (p3 - p1) / 2. Written relative to p1 so
+// constant signals reproduce p1 exactly.
+@inline
+@overflow(wrap)
+priv fn scf_catmull_rom_f32(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let t2 = t * t
+    let h01 = t2 * (3.0f32 - 2.0f32 * t)
+    let h10 = t * (1.0f32 - t) * (1.0f32 - t)
+    let h11 = t2 * (t - 1.0f32)
+    let m0 = 0.5f32 * (p2 - p0)
+    let m1 = 0.5f32 * (p3 - p1)
+    p1 + (p2 - p1) * h01 + m0 * h10 + m1 * h11
+}
+
+// ============================================================================
+// Public Kernels
+// ============================================================================
+
+/// ITU-R BS.775 5.1 to stereo downmix over `frames` interleaved frames.
+/// Channel order is `[FL, FR, FC, LFE, BL, BR]` with `k = 1 / sqrt(2)`:
+/// `L = FL + k*FC + k*BL + lfe_gain*LFE`,
+/// `R = FR + k*FC + k*BR + lfe_gain*LFE`.
+/// `lfe_gain` must be finite and >= 0. On success writes `frames * 2` floats
+/// to `out_2ch` and returns `frames`; returns -1i32 without writing on OOB or
+/// invalid arguments.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_downmix_51_to_stereo_f32(
+    in_6ch: [f32],
+    frames: u32,
+    lfe_gain: f32,
+    mut out_2ch: [f32],
+) -> i32 {
+    let n = frames.to_u64()
+    if n > SCF_I32_MAX || in_6ch.len() < n * 6u64 || out_2ch.len() < n * 2u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(lfe_gain) || lfe_gain < 0.0f32 {
+        return -1i32
+    }
+    let k = SCF_DOWNMIX_K
+    let frame: u64 = 0u64
+    while frame < n {
+        let base = frame * 6u64
+        let fl = in_6ch[base]
+        let fr = in_6ch[base + 1u64]
+        let fc = in_6ch[base + 2u64]
+        let lfe = in_6ch[base + 3u64]
+        let bl = in_6ch[base + 4u64]
+        let br = in_6ch[base + 5u64]
+        let center = k * fc
+        let lfe_mix = lfe_gain * lfe
+        let out_base = frame * 2u64
+        out_2ch[out_base] = fl + center + k * bl + lfe_mix
+        out_2ch[out_base + 1u64] = fr + center + k * br + lfe_mix
+        frame = frame + 1u64
+    }
+    frames.to_i32()
+}
+
+/// ITU-R BS.775 7.1 to stereo downmix over `frames` interleaved frames.
+/// Channel order is `[FL, FR, FC, LFE, BL, BR, SL, SR]` with `k = 1 / sqrt(2)`:
+/// `L = FL + k*FC + k*BL + k*SL + lfe_gain*LFE`,
+/// `R = FR + k*FC + k*BR + k*SR + lfe_gain*LFE`.
+/// `lfe_gain` must be finite and >= 0. On success writes `frames * 2` floats
+/// to `out_2ch` and returns `frames`; returns -1i32 without writing on OOB or
+/// invalid arguments.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_downmix_71_to_stereo_f32(
+    in_8ch: [f32],
+    frames: u32,
+    lfe_gain: f32,
+    mut out_2ch: [f32],
+) -> i32 {
+    let n = frames.to_u64()
+    if n > SCF_I32_MAX || in_8ch.len() < n * 8u64 || out_2ch.len() < n * 2u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(lfe_gain) || lfe_gain < 0.0f32 {
+        return -1i32
+    }
+    let k = SCF_DOWNMIX_K
+    let frame: u64 = 0u64
+    while frame < n {
+        let base = frame * 8u64
+        let fl = in_8ch[base]
+        let fr = in_8ch[base + 1u64]
+        let fc = in_8ch[base + 2u64]
+        let lfe = in_8ch[base + 3u64]
+        let bl = in_8ch[base + 4u64]
+        let br = in_8ch[base + 5u64]
+        let sl = in_8ch[base + 6u64]
+        let sr = in_8ch[base + 7u64]
+        let center = k * fc
+        let lfe_mix = lfe_gain * lfe
+        let out_base = frame * 2u64
+        out_2ch[out_base] = fl + center + k * bl + k * sl + lfe_mix
+        out_2ch[out_base + 1u64] = fr + center + k * br + k * sr + lfe_mix
+        frame = frame + 1u64
+    }
+    frames.to_i32()
+}
+
+/// Resample a mono f32 signal with a 4-tap Catmull-Rom cubic Hermite kernel.
+/// Output sample `i` is evaluated at
+/// `pos = start_pos + (i as f32) * step_ratio`, with `idx = floor(pos)` and
+/// `t = pos - idx`; neighbor indices `idx-1, idx, idx+1, idx+2` are clamped to
+/// `[0, src_len - 1]`. Requires `src_len >= 1`, finite `start_pos >= 0`,
+/// finite `step_ratio > 0` and slices large enough. On success writes
+/// `out_count` floats to `dst` and returns `out_count`; returns -1i32 without
+/// writing on OOB or invalid arguments.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_resample_cubic_mono_f32(
+    src: [f32],
+    src_len: u32,
+    start_pos: f32,
+    step_ratio: f32,
+    out_count: u32,
+    mut dst: [f32],
+) -> i32 {
+    let oc = out_count.to_u64()
+    if src_len < 1u32 || oc > SCF_I32_MAX {
+        return -1i32
+    }
+    let sl = src_len.to_u64()
+    if src.len() < sl || dst.len() < oc {
+        return -1i32
+    }
+    if !std.f32.is_finite(start_pos) || start_pos < 0.0f32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(step_ratio) || step_ratio <= 0.0f32 {
+        return -1i32
+    }
+    let last = sl - 1u64
+    let i: u64 = 0u64
+    while i < oc {
+        let pos = start_pos + i.to_f32() * step_ratio
+        if !(pos < SCF_POS_SAFE_MAX) {
+            dst[i] = src[last]
+        } else {
+            let idx_f = std.f32.floor(pos)
+            let idx = idx_f.to_u64()
+            let t = pos - idx_f
+            let i0 = if idx == 0u64 {
+                0u64
+            } else if idx - 1u64 < last {
+                idx - 1u64
+            } else {
+                last
+            }
+            let i1 = if idx < last { idx } else { last }
+            let next1 = idx + 1u64
+            let next2 = idx + 2u64
+            let i2 = if next1 < last { next1 } else { last }
+            let i3 = if next2 < last { next2 } else { last }
+            dst[i] = scf_catmull_rom_f32(src[i0], src[i1], src[i2], src[i3], t)
+        }
+        i = i + 1u64
+    }
+    out_count.to_i32()
+}
+
+/// Measure peak absolute amplitude, RMS level and clip count of `src[0..count]`.
+/// NaN samples are treated as 0.0. `peak = max(|x|)`,
+/// `rms = sqrt(sum(x^2) / count)` (0 when `count == 0`), and a sample is
+/// clipped when `|x| >= clip_thresh` (`clip_thresh` finite and > 0).
+/// On success writes `[peak, rms, clipped_count as f32]` to `out_stats3[0..3]`
+/// and returns `clipped_count`; returns -1i32 without writing on OOB or
+/// invalid arguments.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_meter_peak_rms_clip(
+    src: [f32],
+    count: u32,
+    clip_thresh: f32,
+    mut out_stats3: [f32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > SCF_I32_MAX || src.len() < n || out_stats3.len() < 3u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(clip_thresh) || clip_thresh <= 0.0f32 {
+        return -1i32
+    }
+    let peak: f32 = 0.0f32
+    let sum_sq: f32 = 0.0f32
+    let clipped: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let raw = src[i]
+        let x = if std.f32.is_nan(raw) { 0.0f32 } else { raw }
+        let ax = std.f32.abs(x)
+        if ax > peak {
+            peak = ax
+        }
+        if ax >= clip_thresh {
+            clipped = clipped + 1u64
+        }
+        sum_sq = sum_sq + x * x
+        i = i + 1u64
+    }
+    let rms: f32 = if n == 0u64 {
+        0.0f32
+    } else {
+        std.f32.sqrt(sum_sq / n.to_f32())
+    }
+    out_stats3[0u64] = peak
+    out_stats3[1u64] = rms
+    out_stats3[2u64] = clipped.to_f32()
+    clipped.to_i32()
+}

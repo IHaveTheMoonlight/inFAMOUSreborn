@@ -1,0 +1,575 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Unit, accuracy, edge-case, OOB, NaN and zero-allocation tests for
+// surround_cubic_fast.blood. Every test name contains "surround_cubic" so
+//   blood test ps3_hle_audio -k surround_cubic
+// runs the complete suite. Every private helper and constant is prefixed
+// peq_t_ so it cannot collide with helpers in other files of this namespace.
+// ============================================================================
+
+priv const peq_t_k: f32 = 0.70710678f32
+priv const peq_t_two_pi: f32 = 6.283185307179586f32
+priv const peq_t_sine_omega: f32 = 0.2f32
+
+@inline
+@overflow(wrap)
+priv fn peq_t_abs(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 - x } else { x }
+}
+
+@inline
+@overflow(wrap)
+priv fn peq_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    peq_t_abs(a - b) <= eps
+}
+
+// Independent polynomial form of the 4-tap Catmull-Rom cubic Hermite kernel.
+@inline
+@overflow(wrap)
+priv fn peq_t_catmull_ref(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let a0 = -0.5f32 * p0 + 1.5f32 * p1 - 1.5f32 * p2 + 0.5f32 * p3
+    let a1 = p0 - 2.5f32 * p1 + 2.0f32 * p2 - 0.5f32 * p3
+    let a2 = -0.5f32 * p0 + 0.5f32 * p2
+    let a3 = p1
+    ((a0 * t + a1) * t + a2) * t + a3
+}
+
+// Zero-allocation budget wrappers (the public kernels also carry @budget).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn peq_t_z_downmix51(
+    in_6ch: [f32],
+    frames: u32,
+    lfe_gain: f32,
+    mut out_2ch: [f32],
+) -> i32 {
+    native_audio_downmix_51_to_stereo_f32(in_6ch, frames, lfe_gain, mut out_2ch)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn peq_t_z_downmix71(
+    in_8ch: [f32],
+    frames: u32,
+    lfe_gain: f32,
+    mut out_2ch: [f32],
+) -> i32 {
+    native_audio_downmix_71_to_stereo_f32(in_8ch, frames, lfe_gain, mut out_2ch)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn peq_t_z_cubic(
+    src: [f32],
+    src_len: u32,
+    start_pos: f32,
+    step_ratio: f32,
+    out_count: u32,
+    mut dst: [f32],
+) -> i32 {
+    native_audio_resample_cubic_mono_f32(src, src_len, start_pos, step_ratio, out_count, mut dst)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn peq_t_z_meter(
+    src: [f32],
+    count: u32,
+    clip_thresh: f32,
+    mut out_stats3: [f32],
+) -> i32 {
+    native_audio_meter_peak_rms_clip(src, count, clip_thresh, mut out_stats3)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn peq_t_z_all(
+    in6: [f32],
+    mut out6: [f32],
+    in8: [f32],
+    mut out8: [f32],
+    src: [f32],
+    mut dst: [f32],
+    meter_src: [f32],
+    mut meter_out: [f32],
+) -> (i32, i32, i32, i32) {
+    let a = native_audio_downmix_51_to_stereo_f32(in6, 2u32, 0.25f32, mut out6)
+    let b = native_audio_downmix_71_to_stereo_f32(in8, 2u32, 0.25f32, mut out8)
+    let c = native_audio_resample_cubic_mono_f32(src, 8u32, 1.25f32, 0.5f32, 4u32, mut dst)
+    let d = native_audio_meter_peak_rms_clip(meter_src, 4u32, 0.5f32, mut meter_out)
+    (a, b, c, d)
+}
+
+// ============================================================================
+// 5.1 / 7.1 ITU-R BS.775 downmix: channel isolation and exact coefficients
+// ============================================================================
+
+test "surround_cubic 5.1 downmix channel isolation exact coefficients" {
+    let out: [f32; 2] = [0.0f32; 2]
+
+    // FL only -> L = 1, R = 0.
+    let fl_in: [f32; 6] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert peq_t_z_downmix51(fl_in, 1u32, 0.25f32, mut out) == 1i32
+    assert out[0u64] == 1.0f32 && out[1u64] == 0.0f32
+
+    // FR only -> L = 0, R = 1.
+    let fr_in: [f32; 6] = [0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert peq_t_z_downmix51(fr_in, 1u32, 0.25f32, mut out) == 1i32
+    assert out[0u64] == 0.0f32 && out[1u64] == 1.0f32
+
+    // FC only -> both channels receive k * FC.
+    let fc_in: [f32; 6] = [0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert peq_t_z_downmix51(fc_in, 1u32, 0.25f32, mut out) == 1i32
+    assert peq_t_approx(out[0u64], peq_t_k, 0.000001f32)
+    assert peq_t_approx(out[1u64], peq_t_k, 0.000001f32)
+
+    // LFE only -> both channels receive lfe_gain * LFE; gain 0 mutes it.
+    let lfe_in: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    assert peq_t_z_downmix51(lfe_in, 1u32, 0.5f32, mut out) == 1i32
+    assert out[0u64] == 0.5f32 && out[1u64] == 0.5f32
+    assert peq_t_z_downmix51(lfe_in, 1u32, 0.0f32, mut out) == 1i32
+    assert out[0u64] == 0.0f32 && out[1u64] == 0.0f32
+
+    // BL only -> L = k * BL, R = 0.
+    let bl_in: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    assert peq_t_z_downmix51(bl_in, 1u32, 0.25f32, mut out) == 1i32
+    assert peq_t_approx(out[0u64], peq_t_k, 0.000001f32)
+    assert out[1u64] == 0.0f32
+
+    // BR only -> L = 0, R = k * BR.
+    let br_in: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    assert peq_t_z_downmix51(br_in, 1u32, 0.25f32, mut out) == 1i32
+    assert out[0u64] == 0.0f32
+    assert peq_t_approx(out[1u64], peq_t_k, 0.000001f32)
+
+    // Multi-frame mix checks interleaved layout and LFE gain.
+    let mix: [f32; 12] = [
+        0.5f32, -0.5f32, 0.25f32, 0.125f32, -0.75f32, 1.0f32,
+        1.0f32, 0.0f32, -0.5f32, 0.5f32, 0.0f32, -0.25f32,
+    ]
+    let mix_out: [f32; 5] = [9.0f32; 5]
+    assert peq_t_z_downmix51(mix, 2u32, 0.25f32, mut mix_out) == 2i32
+    let exp_l0 = 0.5f32 + peq_t_k * 0.25f32 + peq_t_k * (-0.75f32) + 0.25f32 * 0.125f32
+    let exp_r0 = -0.5f32 + peq_t_k * 0.25f32 + peq_t_k * 1.0f32 + 0.25f32 * 0.125f32
+    let exp_l1 = 1.0f32 + peq_t_k * (-0.5f32) + peq_t_k * 0.0f32 + 0.25f32 * 0.5f32
+    let exp_r1 = 0.0f32 + peq_t_k * (-0.5f32) + peq_t_k * (-0.25f32) + 0.25f32 * 0.5f32
+    assert peq_t_approx(mix_out[0u64], exp_l0, 0.00001f32)
+    assert peq_t_approx(mix_out[1u64], exp_r0, 0.00001f32)
+    assert peq_t_approx(mix_out[2u64], exp_l1, 0.00001f32)
+    assert peq_t_approx(mix_out[3u64], exp_r1, 0.00001f32)
+    assert mix_out[4u64] == 9.0f32
+}
+
+test "surround_cubic 7.1 downmix channel isolation exact coefficients" {
+    let out: [f32; 2] = [0.0f32; 2]
+
+    let fl_in: [f32; 8] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert peq_t_z_downmix71(fl_in, 1u32, 0.25f32, mut out) == 1i32
+    assert out[0u64] == 1.0f32 && out[1u64] == 0.0f32
+
+    let fr_in: [f32; 8] = [0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert peq_t_z_downmix71(fr_in, 1u32, 0.25f32, mut out) == 1i32
+    assert out[0u64] == 0.0f32 && out[1u64] == 1.0f32
+
+    let fc_in: [f32; 8] = [0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert peq_t_z_downmix71(fc_in, 1u32, 0.25f32, mut out) == 1i32
+    assert peq_t_approx(out[0u64], peq_t_k, 0.000001f32)
+    assert peq_t_approx(out[1u64], peq_t_k, 0.000001f32)
+
+    let lfe_in: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert peq_t_z_downmix71(lfe_in, 1u32, 0.5f32, mut out) == 1i32
+    assert out[0u64] == 0.5f32 && out[1u64] == 0.5f32
+    assert peq_t_z_downmix71(lfe_in, 1u32, 0.0f32, mut out) == 1i32
+    assert out[0u64] == 0.0f32 && out[1u64] == 0.0f32
+
+    let bl_in: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    assert peq_t_z_downmix71(bl_in, 1u32, 0.25f32, mut out) == 1i32
+    assert peq_t_approx(out[0u64], peq_t_k, 0.000001f32)
+    assert out[1u64] == 0.0f32
+
+    let br_in: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    assert peq_t_z_downmix71(br_in, 1u32, 0.25f32, mut out) == 1i32
+    assert out[0u64] == 0.0f32
+    assert peq_t_approx(out[1u64], peq_t_k, 0.000001f32)
+
+    let sl_in: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    assert peq_t_z_downmix71(sl_in, 1u32, 0.25f32, mut out) == 1i32
+    assert peq_t_approx(out[0u64], peq_t_k, 0.000001f32)
+    assert out[1u64] == 0.0f32
+
+    let sr_in: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    assert peq_t_z_downmix71(sr_in, 1u32, 0.25f32, mut out) == 1i32
+    assert out[0u64] == 0.0f32
+    assert peq_t_approx(out[1u64], peq_t_k, 0.000001f32)
+
+    // Multi-frame mix checks side/back channels and interleaved layout.
+    let mix: [f32; 16] = [
+        0.5f32, -0.5f32, 0.25f32, 0.125f32, -0.75f32, 1.0f32, 0.5f32, -0.25f32,
+        1.0f32, 0.0f32, -0.5f32, 0.5f32, 0.0f32, -0.25f32, -1.0f32, 0.75f32,
+    ]
+    let mix_out: [f32; 5] = [9.0f32; 5]
+    assert peq_t_z_downmix71(mix, 2u32, 0.25f32, mut mix_out) == 2i32
+    let exp_l0 = 0.5f32 + peq_t_k * 0.25f32 + peq_t_k * (-0.75f32) + peq_t_k * 0.5f32 + 0.25f32 * 0.125f32
+    let exp_r0 = -0.5f32 + peq_t_k * 0.25f32 + peq_t_k * 1.0f32 + peq_t_k * (-0.25f32) + 0.25f32 * 0.125f32
+    let exp_l1 = 1.0f32 + peq_t_k * (-0.5f32) + peq_t_k * 0.0f32 + peq_t_k * (-1.0f32) + 0.25f32 * 0.5f32
+    let exp_r1 = 0.0f32 + peq_t_k * (-0.5f32) + peq_t_k * (-0.25f32) + peq_t_k * 0.75f32 + 0.25f32 * 0.5f32
+    assert peq_t_approx(mix_out[0u64], exp_l0, 0.00001f32)
+    assert peq_t_approx(mix_out[1u64], exp_r0, 0.00001f32)
+    assert peq_t_approx(mix_out[2u64], exp_l1, 0.00001f32)
+    assert peq_t_approx(mix_out[3u64], exp_r1, 0.00001f32)
+    assert mix_out[4u64] == 9.0f32
+}
+
+test "surround_cubic downmix rejects OOB and invalid gains without writing" {
+    let in5: [f32; 5] = [1.0f32; 5]
+    let in6: [f32; 6] = [1.0f32; 6]
+    let in7: [f32; 7] = [1.0f32; 7]
+    let in8: [f32; 8] = [1.0f32; 8]
+    let in12: [f32; 12] = [1.0f32; 12]
+    let in16: [f32; 16] = [1.0f32; 16]
+    let out2: [f32; 2] = [7.0f32, -7.0f32]
+    let out1: [f32; 1] = [3.0f32]
+    let out4: [f32; 4] = [7.0f32; 4]
+
+    // 5.1: input/output OOB, bad gain, i32 overflow and zero-frame no-op.
+    assert peq_t_z_downmix51(in5, 1u32, 0.5f32, mut out2) == -1i32
+    assert out2[0u64] == 7.0f32 && out2[1u64] == -7.0f32
+    assert peq_t_z_downmix51(in6, 1u32, 0.5f32, mut out1) == -1i32
+    assert out1[0u64] == 3.0f32
+    assert peq_t_z_downmix51(in6, 2u32, 0.5f32, mut out4) == -1i32
+    assert out4[0u64] == 7.0f32 && out4[3u64] == 7.0f32
+    assert peq_t_z_downmix51(in12, 2u32, 0.5f32, mut out1) == -1i32
+    assert peq_t_z_downmix51(in6, 1u32, -0.1f32, mut out2) == -1i32
+    assert peq_t_z_downmix51(in6, 1u32, std.f32.NAN, mut out2) == -1i32
+    assert peq_t_z_downmix51(in6, 1u32, std.f32.INFINITY, mut out2) == -1i32
+    assert peq_t_z_downmix51(in6, 1u32, std.f32.NEG_INFINITY, mut out2) == -1i32
+    assert out2[0u64] == 7.0f32 && out2[1u64] == -7.0f32
+    assert peq_t_z_downmix51(in6, 0x80000000u32, 0.5f32, mut out2) == -1i32
+    assert out2[0u64] == 7.0f32 && out2[1u64] == -7.0f32
+    assert peq_t_z_downmix51(in6, 0u32, 0.5f32, mut out2) == 0i32
+    assert out2[0u64] == 7.0f32 && out2[1u64] == -7.0f32
+    assert peq_t_z_downmix51(in6, 0u32, -0.5f32, mut out2) == -1i32
+    assert out2[0u64] == 7.0f32 && out2[1u64] == -7.0f32
+
+    // 7.1: input/output OOB, bad gain, i32 overflow and zero-frame no-op.
+    assert peq_t_z_downmix71(in7, 1u32, 0.5f32, mut out2) == -1i32
+    assert out2[0u64] == 7.0f32 && out2[1u64] == -7.0f32
+    assert peq_t_z_downmix71(in8, 1u32, 0.5f32, mut out1) == -1i32
+    assert out1[0u64] == 3.0f32
+    assert peq_t_z_downmix71(in8, 2u32, 0.5f32, mut out4) == -1i32
+    assert out4[0u64] == 7.0f32 && out4[3u64] == 7.0f32
+    assert peq_t_z_downmix71(in16, 2u32, 0.5f32, mut out1) == -1i32
+    assert peq_t_z_downmix71(in8, 1u32, -0.1f32, mut out2) == -1i32
+    assert peq_t_z_downmix71(in8, 1u32, std.f32.NAN, mut out2) == -1i32
+    assert peq_t_z_downmix71(in8, 1u32, std.f32.INFINITY, mut out2) == -1i32
+    assert peq_t_z_downmix71(in8, 1u32, std.f32.NEG_INFINITY, mut out2) == -1i32
+    assert out2[0u64] == 7.0f32 && out2[1u64] == -7.0f32
+    assert peq_t_z_downmix71(in8, 0x80000000u32, 0.5f32, mut out2) == -1i32
+    assert out2[0u64] == 7.0f32 && out2[1u64] == -7.0f32
+    assert peq_t_z_downmix71(in8, 0u32, 0.5f32, mut out2) == 0i32
+    assert out2[0u64] == 7.0f32 && out2[1u64] == -7.0f32
+    assert peq_t_z_downmix71(in8, 0u32, -0.5f32, mut out2) == -1i32
+    assert out2[0u64] == 7.0f32 && out2[1u64] == -7.0f32
+}
+
+// ============================================================================
+// 4-tap Catmull-Rom cubic resampler
+// ============================================================================
+
+test "surround_cubic cubic resampler reproduces constant and linear signals" {
+    // Constant signal: exact p1 reproduction at every phase and clamped edge.
+    let const_src: [f32; 8] = [0.75f32; 8]
+    let dst: [f32; 20] = [9.0f32; 20]
+    assert peq_t_z_cubic(const_src, 8u32, 0.0f32, 0.5f32, 16u32, mut dst) == 16i32
+    for i in 0u64..16u64 {
+        assert peq_t_approx(dst[i], 0.75f32, 0.000001f32)
+    }
+    assert dst[16u64] == 9.0f32 && dst[19u64] == 9.0f32
+
+    let dst2: [f32; 12] = [0.0f32; 12]
+    assert peq_t_z_cubic(const_src, 8u32, 0.25f32, 1.5f32, 12u32, mut dst2) == 12i32
+    for i in 0u64..12u64 {
+        assert peq_t_approx(dst2[i], 0.75f32, 0.000001f32)
+    }
+
+    let single: [f32; 1] = [0.3f32]
+    let dst_single: [f32; 5] = [0.0f32; 5]
+    assert peq_t_z_cubic(single, 1u32, 0.0f32, 0.5f32, 5u32, mut dst_single) == 5i32
+    for i in 0u64..5u64 {
+        assert peq_t_approx(dst_single[i], 0.3f32, 0.000001f32)
+    }
+
+    // Linear ramp sampled in the interior reproduces 0.25 * pos + 0.5 exactly.
+    let ramp: [f32; 32] = [0.0f32; 32]
+    for i in 0u64..32u64 {
+        ramp[i] = 0.25f32 * i.to_f32() + 0.5f32
+    }
+    let start = 1.25f32
+
+    let ramp_half: [f32; 64] = [0.0f32; 64]
+    assert peq_t_z_cubic(ramp, 32u32, start, 0.5f32, 49u32, mut ramp_half) == 49i32
+    for i in 0u64..49u64 {
+        let pos = start + i.to_f32() * 0.5f32
+        let expected = 0.25f32 * pos + 0.5f32
+        assert peq_t_approx(ramp_half[i], expected, 0.0001f32)
+    }
+
+    let ramp_three_halves: [f32; 20] = [0.0f32; 20]
+    assert peq_t_z_cubic(ramp, 32u32, start, 1.5f32, 17u32, mut ramp_three_halves) == 17i32
+    for i in 0u64..17u64 {
+        let pos = start + i.to_f32() * 1.5f32
+        let expected = 0.25f32 * pos + 0.5f32
+        assert peq_t_approx(ramp_three_halves[i], expected, 0.0001f32)
+    }
+
+    // Integer positions with t = 0 pass through source samples exactly.
+    let exact: [f32; 8] = [0.0f32; 8]
+    assert peq_t_z_cubic(ramp, 32u32, 0.0f32, 1.0f32, 8u32, mut exact) == 8i32
+    for i in 0u64..8u64 {
+        assert exact[i] == ramp[i]
+    }
+}
+
+test "surround_cubic cubic resampler clamps edges and matches Hermite reference" {
+    let src: [f32; 6] = [1.0f32, -0.5f32, 2.25f32, 0.75f32, -1.5f32, 3.0f32]
+    let dst: [f32; 12] = [0.0f32; 12]
+    let start = 0.25f32
+    let step = 0.75f32
+    assert peq_t_z_cubic(src, 6u32, start, step, 12u32, mut dst) == 12i32
+    let last = 5u64
+    for i in 0u64..12u64 {
+        let pos = start + i.to_f32() * step
+        let idx_f = std.f32.floor(pos)
+        let idx = idx_f.to_u64()
+        let t = pos - idx_f
+        let i0 = if idx == 0u64 {
+            0u64
+        } else if idx - 1u64 < last {
+            idx - 1u64
+        } else {
+            last
+        }
+        let i1 = if idx < last { idx } else { last }
+        let i2 = if idx + 1u64 < last { idx + 1u64 } else { last }
+        let i3 = if idx + 2u64 < last { idx + 2u64 } else { last }
+        let expected = peq_t_catmull_ref(src[i0], src[i1], src[i2], src[i3], t)
+        assert peq_t_approx(dst[i], expected, 0.00001f32)
+    }
+
+    // Positions at or beyond the final sample clamp all taps to src[last].
+    let tail: [f32; 4] = [0.0f32; 4]
+    assert peq_t_z_cubic(src, 6u32, 10.0f32, 0.5f32, 4u32, mut tail) == 4i32
+    for i in 0u64..4u64 {
+        assert tail[i] == 3.0f32
+    }
+    let edge: [f32; 2] = [0.0f32; 2]
+    assert peq_t_z_cubic(src, 6u32, 5.0f32, 1.0f32, 2u32, mut edge) == 2i32
+    assert edge[0u64] == 3.0f32 && edge[1u64] == 3.0f32
+}
+
+test "surround_cubic cubic resampler smooth sine at step 0.5 and 1.5" {
+    let src: [f32; 64] = [0.0f32; 64]
+    for i in 0u64..64u64 {
+        src[i] = std.f32.sin(peq_t_sine_omega * i.to_f32())
+    }
+    let start = 1.25f32
+
+    let up: [f32; 64] = [0.0f32; 64]
+    assert peq_t_z_cubic(src, 64u32, start, 0.5f32, 64u32, mut up) == 64i32
+    for i in 0u64..64u64 {
+        let pos = start + i.to_f32() * 0.5f32
+        let expected = std.f32.sin(peq_t_sine_omega * pos)
+        assert peq_t_approx(up[i], expected, 0.0005f32)
+    }
+
+    let down: [f32; 20] = [0.0f32; 20]
+    assert peq_t_z_cubic(src, 64u32, start, 1.5f32, 20u32, mut down) == 20i32
+    for i in 0u64..20u64 {
+        let pos = start + i.to_f32() * 1.5f32
+        let expected = std.f32.sin(peq_t_sine_omega * pos)
+        assert peq_t_approx(down[i], expected, 0.0005f32)
+    }
+}
+
+test "surround_cubic cubic resampler rejects OOB NaN and invalid ratios" {
+    let src: [f32; 4] = [0.0f32, 1.0f32, 2.0f32, 3.0f32]
+    let dst: [f32; 8] = [9.0f32; 8]
+
+    // Invalid source length, source bounds and destination bounds.
+    assert peq_t_z_cubic(src, 0u32, 0.0f32, 0.5f32, 4u32, mut dst) == -1i32
+    assert peq_t_z_cubic(src, 5u32, 0.0f32, 0.5f32, 4u32, mut dst) == -1i32
+    assert peq_t_z_cubic(src, 4u32, 0.0f32, 0.5f32, 9u32, mut dst) == -1i32
+    assert peq_t_z_cubic(src, 4u32, 0.0f32, 0.5f32, 0x80000000u32, mut dst) == -1i32
+    // Invalid start position and step ratio.
+    assert peq_t_z_cubic(src, 4u32, -0.1f32, 0.5f32, 4u32, mut dst) == -1i32
+    assert peq_t_z_cubic(src, 4u32, std.f32.NAN, 0.5f32, 4u32, mut dst) == -1i32
+    assert peq_t_z_cubic(src, 4u32, std.f32.INFINITY, 0.5f32, 4u32, mut dst) == -1i32
+    assert peq_t_z_cubic(src, 4u32, 0.0f32, 0.0f32, 4u32, mut dst) == -1i32
+    assert peq_t_z_cubic(src, 4u32, 0.0f32, -1.0f32, 4u32, mut dst) == -1i32
+    assert peq_t_z_cubic(src, 4u32, 0.0f32, std.f32.NAN, 4u32, mut dst) == -1i32
+    assert peq_t_z_cubic(src, 4u32, 0.0f32, std.f32.INFINITY, 4u32, mut dst) == -1i32
+    for i in 0u64..8u64 {
+        assert dst[i] == 9.0f32
+    }
+
+    // Zero output count is a valid no-op that leaves dst untouched.
+    assert peq_t_z_cubic(src, 4u32, 0.0f32, 0.5f32, 0u32, mut dst) == 0i32
+    for i in 0u64..8u64 {
+        assert dst[i] == 9.0f32
+    }
+
+    // Extra source/destination elements beyond the requested lengths untouched.
+    assert peq_t_z_cubic(src, 3u32, 0.0f32, 1.0f32, 2u32, mut dst) == 2i32
+    assert dst[0u64] == 0.0f32 && dst[1u64] == 1.0f32
+    for i in 2u64..8u64 {
+        assert dst[i] == 9.0f32
+    }
+}
+
+// ============================================================================
+// Peak / RMS / clip meter
+// ============================================================================
+
+test "surround_cubic meter measures DC sine and clipped signals" {
+    // DC signal: peak == RMS == 0.5; threshold 0.5 clips every sample.
+    let dc: [f32; 8] = [0.5f32; 8]
+    let out: [f32; 4] = [9.0f32; 4]
+    assert peq_t_z_meter(dc, 8u32, 0.9f32, mut out) == 0i32
+    assert peq_t_approx(out[0u64], 0.5f32, 0.000001f32)
+    assert peq_t_approx(out[1u64], 0.5f32, 0.000001f32)
+    assert out[2u64] == 0.0f32
+    assert out[3u64] == 9.0f32
+    assert peq_t_z_meter(dc, 8u32, 0.5f32, mut out) == 8i32
+    assert out[2u64] == 8.0f32
+
+    // Negative DC signal: peak and RMS use absolute magnitude.
+    let neg_dc: [f32; 9] = [-0.75f32; 9]
+    assert peq_t_z_meter(neg_dc, 9u32, 0.8f32, mut out) == 0i32
+    assert peq_t_approx(out[0u64], 0.75f32, 0.000001f32)
+    assert peq_t_approx(out[1u64], 0.75f32, 0.000001f32)
+    assert out[2u64] == 0.0f32
+
+    // Full-scale sine: peak ~1, RMS ~1/sqrt(2), clip count matches threshold.
+    let n: u64 = 64u64
+    let sine: [f32; 64] = [0.0f32; 64]
+    for i in 0u64..n {
+        sine[i] = std.f32.sin(peq_t_two_pi * i.to_f32() / n.to_f32())
+    }
+    let sine_out: [f32; 3] = [0.0f32; 3]
+    let sine_rc = peq_t_z_meter(sine, 64u32, 0.95f32, mut sine_out)
+    let ref_clipped: u64 = 0u64
+    let ref_sum: f32 = 0.0f32
+    let ref_peak: f32 = 0.0f32
+    for i in 0u64..n {
+        let ax = peq_t_abs(sine[i])
+        if ax > ref_peak {
+            ref_peak = ax
+        }
+        if ax >= 0.95f32 {
+            ref_clipped = ref_clipped + 1u64
+        }
+        ref_sum = ref_sum + sine[i] * sine[i]
+    }
+    assert sine_rc == ref_clipped.to_i32()
+    assert peq_t_approx(sine_out[0u64], ref_peak, 0.000001f32)
+    assert peq_t_approx(sine_out[0u64], 1.0f32, 0.01f32)
+    assert peq_t_approx(sine_out[1u64], 0.70710678f32, 0.005f32)
+    assert peq_t_approx(
+        sine_out[1u64],
+        std.f32.sqrt(ref_sum / n.to_f32()),
+        0.00001f32,
+    )
+    assert sine_out[2u64] == ref_clipped.to_f32()
+
+    // Clipped signal: peak, RMS and inclusive |x| >= clip_thresh counting.
+    let clipped: [f32; 6] = [0.0f32, 0.5f32, -1.0f32, 1.5f32, -2.0f32, 0.25f32]
+    let clip_out: [f32; 3] = [0.0f32; 3]
+    assert peq_t_z_meter(clipped, 6u32, 1.0f32, mut clip_out) == 3i32
+    assert clip_out[0u64] == 2.0f32
+    let expected_rms = std.f32.sqrt(
+        (0.0f32 + 0.25f32 + 1.0f32 + 2.25f32 + 4.0f32 + 0.0625f32) / 6.0f32,
+    )
+    assert peq_t_approx(clip_out[1u64], expected_rms, 0.000001f32)
+    assert clip_out[2u64] == 3.0f32
+    // Threshold exactly equal to |x| counts as clipped.
+    assert peq_t_z_meter(clipped, 6u32, 2.0f32, mut clip_out) == 1i32
+    assert clip_out[2u64] == 1.0f32
+}
+
+test "surround_cubic meter handles empty count NaN samples and rejects invalid input" {
+    // Empty count: stats are [0, 0, 0], returns 0, extra slots untouched.
+    let empty: [f32; 0] = []
+    let out: [f32; 4] = [7.0f32, -7.0f32, 7.0f32, 7.0f32]
+    assert peq_t_z_meter(empty, 0u32, 0.5f32, mut out) == 0i32
+    assert out[0u64] == 0.0f32 && out[1u64] == 0.0f32 && out[2u64] == 0.0f32
+    assert out[3u64] == 7.0f32
+    let nonempty: [f32; 2] = [1.0f32, -1.0f32]
+    assert peq_t_z_meter(nonempty, 0u32, 0.5f32, mut out) == 0i32
+    assert out[0u64] == 0.0f32 && out[1u64] == 0.0f32 && out[2u64] == 0.0f32
+
+    // NaN samples are treated as 0.0 for peak, RMS and clipping.
+    let nan_buf: [f32; 4] = [std.f32.NAN, 0.5f32, -0.25f32, std.f32.NAN]
+    let nan_out: [f32; 3] = [0.0f32; 3]
+    assert peq_t_z_meter(nan_buf, 4u32, 0.1f32, mut nan_out) == 2i32
+    assert nan_out[0u64] == 0.5f32
+    let nan_rms = std.f32.sqrt((0.25f32 + 0.0625f32) / 4.0f32)
+    assert peq_t_approx(nan_out[1u64], nan_rms, 0.000001f32)
+    assert nan_out[2u64] == 2.0f32
+
+    // OOB slices and invalid thresholds leave outputs untouched.
+    let short_src: [f32; 3] = [0.1f32, 0.2f32, 0.3f32]
+    let sentinel: [f32; 3] = [7.0f32, -7.0f32, 7.0f32]
+    assert peq_t_z_meter(short_src, 4u32, 0.5f32, mut sentinel) == -1i32
+    assert sentinel[0u64] == 7.0f32 && sentinel[1u64] == -7.0f32 && sentinel[2u64] == 7.0f32
+    assert peq_t_z_meter(short_src, 3u32, 0.0f32, mut sentinel) == -1i32
+    assert peq_t_z_meter(short_src, 3u32, -0.5f32, mut sentinel) == -1i32
+    assert peq_t_z_meter(short_src, 3u32, std.f32.NAN, mut sentinel) == -1i32
+    assert peq_t_z_meter(short_src, 3u32, std.f32.INFINITY, mut sentinel) == -1i32
+    assert peq_t_z_meter(short_src, 0x80000000u32, 0.5f32, mut sentinel) == -1i32
+    assert sentinel[0u64] == 7.0f32 && sentinel[1u64] == -7.0f32 && sentinel[2u64] == 7.0f32
+    let short_out: [f32; 2] = [7.0f32, -7.0f32]
+    assert peq_t_z_meter(short_src, 3u32, 0.5f32, mut short_out) == -1i32
+    assert short_out[0u64] == 7.0f32 && short_out[1u64] == -7.0f32
+    let no_out: [f32; 0] = []
+    assert peq_t_z_meter(short_src, 3u32, 0.5f32, mut no_out) == -1i32
+    // Invalid threshold is rejected even when count == 0.
+    assert peq_t_z_meter(empty, 0u32, -1.0f32, mut out) == -1i32
+    assert out[0u64] == 0.0f32 && out[1u64] == 0.0f32 && out[2u64] == 0.0f32
+}
+
+// ============================================================================
+// Zero heap allocation budget across all four public kernels
+// ============================================================================
+
+test "surround_cubic kernels run with zero heap allocations" {
+    let in6: [f32; 12] = [
+        0.5f32, -0.5f32, 0.25f32, 0.125f32, -0.75f32, 1.0f32,
+        1.0f32, 0.0f32, -0.5f32, 0.5f32, 0.0f32, -0.25f32,
+    ]
+    let in8: [f32; 16] = [
+        0.5f32, -0.5f32, 0.25f32, 0.125f32, -0.75f32, 1.0f32, 0.5f32, -0.25f32,
+        1.0f32, 0.0f32, -0.5f32, 0.5f32, 0.0f32, -0.25f32, -1.0f32, 0.75f32,
+    ]
+    let src: [f32; 8] = [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32, 0.75f32, 0.5f32, 0.25f32]
+    let meter_src: [f32; 4] = [0.5f32, -0.25f32, 0.75f32, -1.0f32]
+    let out6: [f32; 4] = [0.0f32; 4]
+    let out8: [f32; 4] = [0.0f32; 4]
+    let dst: [f32; 4] = [0.0f32; 4]
+    let meter_out: [f32; 3] = [0.0f32; 3]
+
+    let (a, b, c, d) = peq_t_z_all(
+        in6, mut out6, in8, mut out8, src, mut dst, meter_src, mut meter_out,
+    )
+    assert a == 2i32 && b == 2i32 && c == 4i32 && d == 3i32
+    assert peq_t_approx(out6[0u64], 0.5f32 + peq_t_k * 0.25f32 + peq_t_k * (-0.75f32) + 0.25f32 * 0.125f32, 0.00001f32)
+    assert peq_t_approx(out8[1u64], -0.5f32 + peq_t_k * 0.25f32 + peq_t_k * 1.0f32 + peq_t_k * (-0.25f32) + 0.25f32 * 0.125f32, 0.00001f32)
+    // Cubic positions 1.25, 1.75, 2.25, 2.75 on a linear ramp of slope 0.25.
+    assert peq_t_approx(dst[0u64], 0.3125f32, 0.0001f32)
+    assert peq_t_approx(dst[1u64], 0.4375f32, 0.0001f32)
+    assert peq_t_approx(dst[2u64], 0.5625f32, 0.0001f32)
+    assert peq_t_approx(dst[3u64], 0.6875f32, 0.0001f32)
+    assert meter_out[0u64] == 1.0f32
+    assert peq_t_approx(meter_out[1u64], 0.6846532f32, 0.0001f32)
+    assert meter_out[2u64] == 3.0f32
+}

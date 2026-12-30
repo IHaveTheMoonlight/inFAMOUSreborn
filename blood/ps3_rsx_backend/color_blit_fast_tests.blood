@@ -1,0 +1,756 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for color_blit_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn col_blt_t_clamp_u8(v: i32) -> u32 {
+    if v < 0i32 {
+        0u32
+    } else if v > 255i32 {
+        255u32
+    } else {
+        v.to_u32()
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn col_blt_t_ref_yuv_pack(y: u8, u: u8, v: u8) -> u32 {
+    let c = y.to_i32() - 16i32
+    let d = u.to_i32() - 128i32
+    let e = v.to_i32() - 128i32
+    let yv = 298i32 * c
+    let r = col_blt_t_clamp_u8((yv + 409i32 * e + 128i32) >> 8i32)
+    let g = col_blt_t_clamp_u8((yv - 100i32 * d - 208i32 * e + 128i32) >> 8i32)
+    let b = col_blt_t_clamp_u8((yv + 516i32 * d + 128i32) >> 8i32)
+    r | (g << 8u32) | (b << 16u32) | 0xFF000000u32
+}
+
+@inline
+@overflow(wrap)
+priv fn col_blt_t_ref_box4_u8(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() + b.to_u32() + c.to_u32() + d.to_u32() + 2u32) >> 2u32
+}
+
+@inline
+@overflow(wrap)
+priv fn col_blt_t_write_be16(mut buf: [u8], off: u64, value: u16) {
+    buf[off] = ((value.to_u32() >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 1u64] = (value.to_u32() & 0xFFu32).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn col_blt_t_put_px(mut buf: [u8], off: u64, r: u8, g: u8, b: u8, a: u8) {
+    buf[off] = r
+    buf[off + 1u64] = g
+    buf[off + 2u64] = b
+    buf[off + 3u64] = a
+}
+
+@inline
+@overflow(wrap)
+priv fn col_blt_t_put_half_px(mut buf: [u8], off: u64, r: u16, g: u16, b: u16, a: u16) {
+    col_blt_t_write_be16(mut buf, off, r)
+    col_blt_t_write_be16(mut buf, off + 2u64, g)
+    col_blt_t_write_be16(mut buf, off + 4u64, b)
+    col_blt_t_write_be16(mut buf, off + 6u64, a)
+}
+
+@overflow(wrap)
+priv fn col_blt_t_all_eq(buf: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn col_blt_t_range_eq(buf: [u8], from: u64, to: u64, value: u8) -> bool {
+    let i = from
+    while i < to {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: BT.601 YUV420 -> RGBA8
+// ----------------------------------------------------------------------------
+
+test "color_blit yuv420 BT.601 black white red green blue values" {
+    // Five 2x2 solid-color blocks across a 10x2 frame. Pitches include
+    // padding so the converter must honor y_pitch, uv_pitch and dst_pitch.
+    let width: u32 = 10u32
+    let height: u32 = 2u32
+    let y_pitch: u32 = 12u32
+    let uv_pitch: u32 = 8u32
+    let dst_pitch: u32 = 48u32
+
+    let y_plane: [u8; 24] = [0xA5u8; 24]
+    let u_plane: [u8; 8] = [0xA5u8; 8]
+    let v_plane: [u8; 8] = [0xA5u8; 8]
+    let dst: [u8; 96] = [0xA5u8; 96]
+
+    // BT.601 studio-swing primaries (Y 16..235, U/V 16..240).
+    let ys: [u8; 5] = [16u8, 235u8, 81u8, 145u8, 41u8]
+    let us: [u8; 5] = [128u8, 128u8, 90u8, 54u8, 240u8]
+    let vs: [u8; 5] = [128u8, 128u8, 240u8, 34u8, 110u8]
+
+    let c: u64 = 0u64
+    while c < 5u64 {
+        u_plane[c] = us[c]
+        v_plane[c] = vs[c]
+        let x = (c * 2u64).to_u32()
+        let row: u64 = 0u64
+        while row < 2u64 {
+            y_plane[row * y_pitch.to_u64() + x.to_u64()] = ys[c]
+            y_plane[row * y_pitch.to_u64() + x.to_u64() + 1u64] = ys[c]
+            row += 1u64
+        }
+        c += 1u64
+    }
+
+    let rc = native_rsx_yuv420_to_rgba8(
+        y_plane,
+        u_plane,
+        v_plane,
+        width,
+        height,
+        y_pitch,
+        uv_pitch,
+        mut dst,
+        dst_pitch,
+    )
+    assert rc == 20i32
+
+    // Packed little-endian RGBA8 expectations.
+    let expected: [u32; 5] = [
+        0xFF000000u32,  // black  (0, 0, 0, 255)
+        0xFFFFFFFFu32,  // white  (255, 255, 255, 255)
+        0xFF0000FFu32,  // red    (255, 0, 0, 255)
+        0xFF01FF00u32,  // green  (0, 255, 1, 255) from quantized BT.601
+        0xFFFF0000u32,  // blue   (0, 0, 255, 255)
+    ]
+
+    let row: u64 = 0u64
+    while row < 2u64 {
+        let drow = row * dst_pitch.to_u64()
+        let block: u64 = 0u64
+        while block < 5u64 {
+            let px0 = std.bytes.load_u32_le(dst, drow + block * 8u64)
+            let px1 = std.bytes.load_u32_le(dst, drow + block * 8u64 + 4u64)
+            assert px0 == expected[block]
+            assert px1 == expected[block]
+            // Cross-check against the scalar reference formula.
+            assert px0 == col_blt_t_ref_yuv_pack(ys[block], us[block], vs[block])
+            block += 1u64
+        }
+        row += 1u64
+    }
+
+    // Pitch padding must remain untouched.
+    assert y_plane[10] == 0xA5u8 && y_plane[11] == 0xA5u8
+    assert y_plane[22] == 0xA5u8 && y_plane[23] == 0xA5u8
+    assert col_blt_t_range_eq(u_plane, 5u64, 8u64, 0xA5u8)
+    assert col_blt_t_range_eq(v_plane, 5u64, 8u64, 0xA5u8)
+    assert col_blt_t_range_eq(dst, 40u64, 48u64, 0xA5u8)
+    assert col_blt_t_range_eq(dst, 88u64, 96u64, 0xA5u8)
+}
+
+test "color_blit yuv420 odd dimensions, chroma indexing and clamping" {
+    // Odd 3x3 frame: chroma planes are 2x2 (ceil), and the horizontal tail
+    // pixel is handled by the single-pixel path.
+    let width: u32 = 3u32
+    let height: u32 = 3u32
+    let y_pitch: u32 = 5u32
+    let uv_pitch: u32 = 3u32
+    let dst_pitch: u32 = 16u32
+    let y_plane: [u8; 15] = [0xA5u8; 15]
+    let u_plane: [u8; 6] = [0xA5u8; 6]
+    let v_plane: [u8; 6] = [0xA5u8; 6]
+    let dst: [u8; 48] = [0xA5u8; 48]
+
+    let y: u32 = 0u32
+    while y < height {
+        let x: u32 = 0u32
+        while x < width {
+            let idx = y * y_pitch + x
+            y_plane[idx.to_u64()] = ((y * 53u32 + x * 71u32 + 16u32) & 0xFFu32).to_u8()
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let cy: u32 = 0u32
+    while cy < 2u32 {
+        let cx: u32 = 0u32
+        while cx < 2u32 {
+            let idx = cy * uv_pitch + cx
+            u_plane[idx.to_u64()] = (40u32 + cy * 90u32 + cx * 17u32).to_u8()
+            v_plane[idx.to_u64()] = (220u32 - cy * 60u32 - cx * 31u32).to_u8()
+            cx += 1u32
+        }
+        cy += 1u32
+    }
+
+    let rc = native_rsx_yuv420_to_rgba8(
+        y_plane,
+        u_plane,
+        v_plane,
+        width,
+        height,
+        y_pitch,
+        uv_pitch,
+        mut dst,
+        dst_pitch,
+    )
+    assert rc == 9i32
+
+    let py: u32 = 0u32
+    while py < height {
+        let px: u32 = 0u32
+        while px < width {
+            let yv = y_plane[(py * y_pitch + px).to_u64()]
+            let uvv = (py >> 1u32) * uv_pitch + (px >> 1u32)
+            let uv = u_plane[uvv.to_u64()]
+            let vv = v_plane[uvv.to_u64()]
+            let got = std.bytes.load_u32_le(dst, (py * dst_pitch + px * 4u32).to_u64())
+            assert got == col_blt_t_ref_yuv_pack(yv, uv, vv)
+            px += 1u32
+        }
+        py += 1u32
+    }
+
+    // Extreme studio-swing inputs must clamp to [0..255], never wrap.
+    let y1: [u8; 1] = [255u8]
+    let u1: [u8; 1] = [255u8]
+    let v1: [u8; 1] = [255u8]
+    let d1: [u8; 4] = [0u8; 4]
+    assert native_rsx_yuv420_to_rgba8(y1, u1, v1, 1u32, 1u32, 1u32, 1u32, mut d1, 4u32) == 1i32
+    let hi = std.bytes.load_u32_le(d1, 0u64)
+    assert hi == col_blt_t_ref_yuv_pack(255u8, 255u8, 255u8)
+    assert (hi & 0xFFu32) == 255u32
+    assert ((hi >> 8u32) & 0xFFu32) == 125u32
+    assert ((hi >> 16u32) & 0xFFu32) == 255u32
+    assert ((hi >> 24u32) & 0xFFu32) == 255u32
+
+    let y0: [u8; 1] = [0u8]
+    let u0: [u8; 1] = [0u8]
+    let v0: [u8; 1] = [0u8]
+    let d0: [u8; 4] = [0u8; 4]
+    assert native_rsx_yuv420_to_rgba8(y0, u0, v0, 1u32, 1u32, 1u32, 1u32, mut d0, 4u32) == 1i32
+    let lo = std.bytes.load_u32_le(d0, 0u64)
+    assert lo == col_blt_t_ref_yuv_pack(0u8, 0u8, 0u8)
+    assert (lo & 0xFFu32) == 0u32
+    assert ((lo >> 8u32) & 0xFFu32) == 135u32
+    assert ((lo >> 16u32) & 0xFFu32) == 0u32
+    assert ((lo >> 24u32) & 0xFFu32) == 255u32
+}
+
+test "color_blit yuv420 bounds rejection and empty frames" {
+    let y_plane: [u8; 8] = [16u8; 8]
+    let u_plane: [u8; 4] = [128u8; 4]
+    let v_plane: [u8; 4] = [128u8; 4]
+    let dst: [u8; 32] = [0xA5u8; 32]
+
+    // Pitch smaller than a row.
+    assert native_rsx_yuv420_to_rgba8(y_plane, u_plane, v_plane, 4u32, 2u32, 3u32, 2u32, mut dst, 16u32) == -1i32
+    assert native_rsx_yuv420_to_rgba8(y_plane, u_plane, v_plane, 4u32, 2u32, 4u32, 1u32, mut dst, 16u32) == -1i32
+    assert native_rsx_yuv420_to_rgba8(y_plane, u_plane, v_plane, 4u32, 2u32, 4u32, 2u32, mut dst, 15u32) == -1i32
+    assert col_blt_t_all_eq(dst, 0xA5u8)
+
+    // Slice shorter than the required pitched extent.
+    let y_short: [u8; 7] = [16u8; 7]
+    assert native_rsx_yuv420_to_rgba8(y_short, u_plane, v_plane, 4u32, 2u32, 4u32, 2u32, mut dst, 16u32) == -1i32
+    let uv_short: [u8; 1] = [128u8; 1]
+    assert native_rsx_yuv420_to_rgba8(y_plane, uv_short, v_plane, 4u32, 2u32, 4u32, 2u32, mut dst, 16u32) == -1i32
+    assert native_rsx_yuv420_to_rgba8(y_plane, u_plane, uv_short, 4u32, 2u32, 4u32, 2u32, mut dst, 16u32) == -1i32
+    let dst_short: [u8; 31] = [0xA5u8; 31]
+    assert native_rsx_yuv420_to_rgba8(y_plane, u_plane, v_plane, 4u32, 2u32, 4u32, 2u32, mut dst_short, 16u32) == -1i32
+    assert col_blt_t_all_eq(dst_short, 0xA5u8)
+
+    // Pixel count beyond i32 return range.
+    assert native_rsx_yuv420_to_rgba8(
+        y_plane,
+        u_plane,
+        v_plane,
+        65536u32,
+        65536u32,
+        65536u32,
+        32768u32,
+        mut dst,
+        262144u32,
+    ) == -1i32
+
+    // Empty frames are no-ops.
+    assert native_rsx_yuv420_to_rgba8(y_plane, u_plane, v_plane, 0u32, 2u32, 4u32, 2u32, mut dst, 16u32) == 0i32
+    assert native_rsx_yuv420_to_rgba8(y_plane, u_plane, v_plane, 4u32, 0u32, 4u32, 2u32, mut dst, 16u32) == 0i32
+    assert col_blt_t_all_eq(dst, 0xA5u8)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 2x2 RGBA8 box-filter downsample
+// ----------------------------------------------------------------------------
+
+test "color_blit downsample_2x2 rounding and pitch padding" {
+    let src: [u8; 80] = [0xA5u8; 80]
+    let dst: [u8; 24] = [0xA5u8; 24]
+    let src_pitch: u32 = 20u32
+    let dst_pitch: u32 = 12u32
+
+    // Top-left output block (0,0): channel sums R=0, G=2, B=5, A=6
+    // -> (0+2)>>2=0, (2+2)>>2=1, (5+2)>>2=1, (6+2)>>2=2.
+    col_blt_t_put_px(mut src, 0u64, 0u8, 0u8, 2u8, 2u8)
+    col_blt_t_put_px(mut src, 4u64, 0u8, 0u8, 1u8, 2u8)
+    col_blt_t_put_px(mut src, 20u64, 0u8, 0u8, 1u8, 1u8)
+    col_blt_t_put_px(mut src, 24u64, 0u8, 2u8, 1u8, 1u8)
+
+    // Top-right output block (1,0): channel sums R=1, G=3, B=6, A=9
+    // -> 0, 1, 2, 2.
+    col_blt_t_put_px(mut src, 8u64, 1u8, 0u8, 2u8, 2u8)
+    col_blt_t_put_px(mut src, 12u64, 0u8, 1u8, 1u8, 2u8)
+    col_blt_t_put_px(mut src, 28u64, 0u8, 1u8, 1u8, 2u8)
+    col_blt_t_put_px(mut src, 32u64, 0u8, 1u8, 2u8, 3u8)
+
+    // Bottom-left output block (0,1): all 255 -> 255.
+    col_blt_t_put_px(mut src, 40u64, 255u8, 255u8, 255u8, 255u8)
+    col_blt_t_put_px(mut src, 44u64, 255u8, 255u8, 255u8, 255u8)
+    col_blt_t_put_px(mut src, 60u64, 255u8, 255u8, 255u8, 255u8)
+    col_blt_t_put_px(mut src, 64u64, 255u8, 255u8, 255u8, 255u8)
+
+    // Bottom-right output block (1,1): all 0 -> 0.
+    col_blt_t_put_px(mut src, 48u64, 0u8, 0u8, 0u8, 0u8)
+    col_blt_t_put_px(mut src, 52u64, 0u8, 0u8, 0u8, 0u8)
+    col_blt_t_put_px(mut src, 68u64, 0u8, 0u8, 0u8, 0u8)
+    col_blt_t_put_px(mut src, 72u64, 0u8, 0u8, 0u8, 0u8)
+
+    let rc = native_rsx_rgba8_downsample_2x2(src, 4u32, 4u32, src_pitch, mut dst, dst_pitch)
+    assert rc == 4i32
+    assert std.bytes.load_u32_le(dst, 0u64) == 0x02010100u32
+    assert std.bytes.load_u32_le(dst, 4u64) == 0x02020100u32
+    assert std.bytes.load_u32_le(dst, 12u64) == 0xFFFFFFFFu32
+    assert std.bytes.load_u32_le(dst, 16u64) == 0x00000000u32
+
+    // Destination row padding stays 0xA5.
+    assert col_blt_t_range_eq(dst, 8u64, 12u64, 0xA5u8)
+    assert col_blt_t_range_eq(dst, 20u64, 24u64, 0xA5u8)
+}
+
+test "color_blit downsample_2x2 full frame, odd dimensions and bounds" {
+    // 8x6 -> 4x3 full-frame parity check with padded pitches.
+    let src_pitch: u32 = 40u32
+    let dst_pitch: u32 = 24u32
+    let src: [u8; 240] = [0xA5u8; 240]
+    let dst: [u8; 72] = [0xA5u8; 72]
+    let sy: u32 = 0u32
+    while sy < 6u32 {
+        let sx: u32 = 0u32
+        while sx < 8u32 {
+            let off = (sy * src_pitch + sx * 4u32).to_u64()
+            src[off] = (sx * 29u32 + sy * 13u32 + 1u32).to_u8()
+            src[off + 1u64] = (sx * 7u32 + sy * 41u32 + 2u32).to_u8()
+            src[off + 2u64] = (sx * 19u32 + sy * 23u32 + 3u32).to_u8()
+            src[off + 3u64] = (sx * 5u32 + sy * 31u32 + 4u32).to_u8()
+            sx += 1u32
+        }
+        sy += 1u32
+    }
+
+    let rc = native_rsx_rgba8_downsample_2x2(src, 8u32, 6u32, src_pitch, mut dst, dst_pitch)
+    assert rc == 12i32
+    let dy: u32 = 0u32
+    while dy < 3u32 {
+        let dx: u32 = 0u32
+        while dx < 4u32 {
+            let o00 = ((dy * 2u32) * src_pitch + (dx * 2u32) * 4u32).to_u64()
+            let o01 = o00 + 4u64
+            let o10 = o00 + src_pitch.to_u64()
+            let o11 = o10 + 4u64
+            let r = col_blt_t_ref_box4_u8(src[o00], src[o01], src[o10], src[o11])
+            let g = col_blt_t_ref_box4_u8(
+                src[o00 + 1u64],
+                src[o01 + 1u64],
+                src[o10 + 1u64],
+                src[o11 + 1u64],
+            )
+            let b = col_blt_t_ref_box4_u8(
+                src[o00 + 2u64],
+                src[o01 + 2u64],
+                src[o10 + 2u64],
+                src[o11 + 2u64],
+            )
+            let a = col_blt_t_ref_box4_u8(
+                src[o00 + 3u64],
+                src[o01 + 3u64],
+                src[o10 + 3u64],
+                src[o11 + 3u64],
+            )
+            let expected = r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+            let got = std.bytes.load_u32_le(dst, (dy * dst_pitch + dx * 4u32).to_u64())
+            assert got == expected
+            dx += 1u32
+        }
+        dy += 1u32
+    }
+    assert col_blt_t_range_eq(dst, 16u64, 24u64, 0xA5u8)
+    assert col_blt_t_range_eq(dst, 40u64, 48u64, 0xA5u8)
+    assert col_blt_t_range_eq(dst, 64u64, 72u64, 0xA5u8)
+
+    // Odd 5x5 -> 2x2 uses only the leading 4x4 pixels.
+    let odd_src: [u8; 120] = [0xA5u8; 120]
+    let odd_dst: [u8; 24] = [0xA5u8; 24]
+    let oy: u32 = 0u32
+    while oy < 5u32 {
+        let ox: u32 = 0u32
+        while ox < 5u32 {
+            let off = (oy * 24u32 + ox * 4u32).to_u64()
+            col_blt_t_put_px(
+                mut odd_src,
+                off,
+                (ox * 40u32 + oy * 11u32).to_u8(),
+                (ox * 13u32 + oy * 50u32).to_u8(),
+                (ox * 27u32 + oy * 17u32).to_u8(),
+                (ox * 3u32 + oy * 7u32).to_u8(),
+            )
+            ox += 1u32
+        }
+        oy += 1u32
+    }
+    let odd_rc = native_rsx_rgba8_downsample_2x2(odd_src, 5u32, 5u32, 24u32, mut odd_dst, 12u32)
+    assert odd_rc == 4i32
+    let ody: u32 = 0u32
+    while ody < 2u32 {
+        let odx: u32 = 0u32
+        while odx < 2u32 {
+            let o00 = ((ody * 2u32) * 24u32 + (odx * 2u32) * 4u32).to_u64()
+            let o01 = o00 + 4u64
+            let o10 = o00 + 24u64
+            let o11 = o10 + 4u64
+            let r = col_blt_t_ref_box4_u8(odd_src[o00], odd_src[o01], odd_src[o10], odd_src[o11])
+            let g = col_blt_t_ref_box4_u8(
+                odd_src[o00 + 1u64],
+                odd_src[o01 + 1u64],
+                odd_src[o10 + 1u64],
+                odd_src[o11 + 1u64],
+            )
+            let b = col_blt_t_ref_box4_u8(
+                odd_src[o00 + 2u64],
+                odd_src[o01 + 2u64],
+                odd_src[o10 + 2u64],
+                odd_src[o11 + 2u64],
+            )
+            let a = col_blt_t_ref_box4_u8(
+                odd_src[o00 + 3u64],
+                odd_src[o01 + 3u64],
+                odd_src[o10 + 3u64],
+                odd_src[o11 + 3u64],
+            )
+            let expected = r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+            let got = std.bytes.load_u32_le(odd_dst, (ody * 12u32 + odx * 4u32).to_u64())
+            assert got == expected
+            odx += 1u32
+        }
+        ody += 1u32
+    }
+
+    // Degenerate dimensions produce zero outputs.
+    let tiny_src: [u8; 16] = [0xFFu8; 16]
+    let tiny_dst: [u8; 16] = [0xA5u8; 16]
+    assert native_rsx_rgba8_downsample_2x2(tiny_src, 1u32, 4u32, 4u32, mut tiny_dst, 4u32) == 0i32
+    assert native_rsx_rgba8_downsample_2x2(tiny_src, 4u32, 1u32, 16u32, mut tiny_dst, 8u32) == 0i32
+    assert native_rsx_rgba8_downsample_2x2(tiny_src, 0u32, 0u32, 0u32, mut tiny_dst, 0u32) == 0i32
+    assert col_blt_t_all_eq(tiny_dst, 0xA5u8)
+
+    // Pitch and slice bounds rejection leaves destination untouched.
+    let src4: [u8; 64] = [0u8; 64]
+    let dst2: [u8; 16] = [0xA5u8; 16]
+    assert native_rsx_rgba8_downsample_2x2(src4, 4u32, 4u32, 15u32, mut dst2, 8u32) == -1i32
+    assert native_rsx_rgba8_downsample_2x2(src4, 4u32, 4u32, 16u32, mut dst2, 7u32) == -1i32
+    let src_short: [u8; 63] = [0u8; 63]
+    assert native_rsx_rgba8_downsample_2x2(src_short, 4u32, 4u32, 16u32, mut dst2, 8u32) == -1i32
+    let dst_short: [u8; 15] = [0xA5u8; 15]
+    assert native_rsx_rgba8_downsample_2x2(src4, 4u32, 4u32, 16u32, mut dst_short, 8u32) == -1i32
+    assert col_blt_t_all_eq(dst2, 0xA5u8)
+    assert col_blt_t_all_eq(dst_short, 0xA5u8)
+
+    // Output pixel count beyond i32 range is rejected before touching slices.
+    assert native_rsx_rgba8_downsample_2x2(
+        tiny_src,
+        1048576u32,
+        1048576u32,
+        4194304u32,
+        mut tiny_dst,
+        2097152u32,
+    ) == -1i32
+    assert col_blt_t_all_eq(tiny_dst, 0xA5u8)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: BGRA8 -> RGBA8 portable SIMD swap
+// ----------------------------------------------------------------------------
+
+test "color_blit bgra8_to_rgba8_simd vectors and tail pixels" {
+    let src: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 64u64 {
+        src[i] = ((i.to_u32() * 37u32 + 11u32) & 0xFFu32).to_u8()
+        i += 1u64
+    }
+
+    // Counts cover the empty case, vector loop (4, 8), and every scalar tail.
+    let counts: [u32; 10] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 8u32, 9u32, 13u32]
+    let c: u64 = 0u64
+    while c < 10u64 {
+        let count = counts[c]
+        let dst: [u8; 64] = [0xA5u8; 64]
+        let rc = native_rsx_bgra8_to_rgba8_simd(src, mut dst, count)
+        assert rc == count.to_i32()
+        let n = count.to_u64() * 4u64
+        let p: u64 = 0u64
+        while p < n {
+            assert dst[p] == src[p + 2u64]
+            assert dst[p + 1u64] == src[p + 1u64]
+            assert dst[p + 2u64] == src[p]
+            assert dst[p + 3u64] == src[p + 3u64]
+            p += 4u64
+        }
+        assert col_blt_t_range_eq(dst, n, 64u64, 0xA5u8)
+        c += 1u64
+    }
+
+    // Known channel pattern: BGRA (0x12, 0x34, 0x56, 0x78) -> RGBA.
+    let known: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+    let known_dst: [u8; 4] = [0u8; 4]
+    assert native_rsx_bgra8_to_rgba8_simd(known, mut known_dst, 1u32) == 1i32
+    assert known_dst[0] == 0x56u8
+    assert known_dst[1] == 0x34u8
+    assert known_dst[2] == 0x12u8
+    assert known_dst[3] == 0x78u8
+}
+
+test "color_blit bgra8_to_rgba8_simd bounds rejection" {
+    let src_short: [u8; 15] = [0u8; 15]
+    let dst: [u8; 16] = [0xA5u8; 16]
+    assert native_rsx_bgra8_to_rgba8_simd(src_short, mut dst, 4u32) == -1i32
+    assert col_blt_t_all_eq(dst, 0xA5u8)
+
+    let src: [u8; 16] = [0u8; 16]
+    let dst_short: [u8; 15] = [0xA5u8; 15]
+    assert native_rsx_bgra8_to_rgba8_simd(src, mut dst_short, 4u32) == -1i32
+    assert col_blt_t_all_eq(dst_short, 0xA5u8)
+
+    assert native_rsx_bgra8_to_rgba8_simd(src, mut dst, 0x80000000u32) == -1i32
+    assert col_blt_t_all_eq(dst, 0xA5u8)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: big-endian RGBA16F -> tonemapped/clamped RGBA8
+// ----------------------------------------------------------------------------
+
+test "color_blit rgba16f_be_to_rgba8 clamping and NaN safety" {
+    // 8 pixels covering zero, normal, HDR clamp, negatives, NaN/Inf and
+    // subnormal half values. Half bit patterns are big-endian on the wire.
+    let src: [u8; 64] = [0u8; 64]
+
+    // 0: (0.0, 0.0, 0.0, 0.0) -> (0, 0, 0, 0)
+    col_blt_t_put_half_px(mut src, 0u64, 0x0000u16, 0x0000u16, 0x0000u16, 0x0000u16)
+    // 1: (1.0, 0.5, 0.25, 1.0) -> (255, 128, 64, 255)
+    col_blt_t_put_half_px(mut src, 8u64, 0x3C00u16, 0x3800u16, 0x3400u16, 0x3C00u16)
+    // 2: (2.0, 100.0, 65504.0, 1.5) HDR -> (255, 255, 255, 255)
+    col_blt_t_put_half_px(mut src, 16u64, 0x4000u16, 0x5640u16, 0x7BFFu16, 0x3E00u16)
+    // 3: (-1.0, -0.5, -65504.0, 0.75) -> (0, 0, 0, 191)
+    col_blt_t_put_half_px(mut src, 24u64, 0xBC00u16, 0xB800u16, 0xFBFFu16, 0x3A00u16)
+    // 4: (qNaN, sNaN, +Inf, 0.5) -> (0, 0, 255, 128)
+    col_blt_t_put_half_px(mut src, 32u64, 0x7E00u16, 0x7C01u16, 0x7C00u16, 0x3800u16)
+    // 5: (-NaN, -Inf, -0.0, 1.0) -> (0, 0, 0, 255)
+    col_blt_t_put_half_px(mut src, 40u64, 0xFE00u16, 0xFC00u16, 0x8000u16, 0x3C00u16)
+    // 6: (min subnormal, max subnormal, min normal, 0.5005) -> (0, 0, 0, 128)
+    col_blt_t_put_half_px(mut src, 48u64, 0x0001u16, 0x03FFu16, 0x0400u16, 0x3801u16)
+    // 7: (0.125, 0.875, 0.625, 0.375) -> (32, 223, 159, 96)
+    col_blt_t_put_half_px(mut src, 56u64, 0x3000u16, 0x3B00u16, 0x3900u16, 0x3600u16)
+
+    let dst: [u8; 32] = [0xA5u8; 32]
+    let rc = native_rsx_rgba16f_be_to_rgba8(src, mut dst, 8u32)
+    assert rc == 8i32
+
+    let expected: [u32; 8] = [
+        0x00000000u32,
+        0xFF4080FFu32,
+        0xFFFFFFFFu32,
+        0xBF000000u32,
+        0x80FF0000u32,
+        0xFF000000u32,
+        0x80000000u32,
+        0x609FDF20u32,
+    ]
+    let exp_bytes: [u8; 32] = [
+        0u8, 0u8, 0u8, 0u8,
+        255u8, 128u8, 64u8, 255u8,
+        255u8, 255u8, 255u8, 255u8,
+        0u8, 0u8, 0u8, 191u8,
+        0u8, 0u8, 255u8, 128u8,
+        0u8, 0u8, 0u8, 255u8,
+        0u8, 0u8, 0u8, 128u8,
+        32u8, 223u8, 159u8, 96u8,
+    ]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        assert dst[i] == exp_bytes[i]
+        i += 1u64
+    }
+    // Cross-check the same bytes as packed little-endian RGBA8 words.
+    let w: u64 = 0u64
+    while w < 8u64 {
+        assert std.bytes.load_u32_le(dst, w * 4u64) == expected[w]
+        w += 1u64
+    }
+
+    // Single-pixel conversion exercises the trivial loop count.
+    let one_src: [u8; 8] = [0x3Cu8, 0x00u8, 0x38u8, 0x00u8, 0x34u8, 0x00u8, 0x3Cu8, 0x00u8]
+    let one_dst: [u8; 4] = [0u8; 4]
+    assert native_rsx_rgba16f_be_to_rgba8(one_src, mut one_dst, 1u32) == 1i32
+    assert one_dst[0] == 255u8 && one_dst[1] == 128u8
+    assert one_dst[2] == 64u8 && one_dst[3] == 255u8
+}
+
+test "color_blit rgba16f_be_to_rgba8 bounds rejection and empty input" {
+    let src: [u8; 16] = [0u8; 16]
+    let dst: [u8; 8] = [0xA5u8; 8]
+
+    let src_short: [u8; 15] = [0u8; 15]
+    assert native_rsx_rgba16f_be_to_rgba8(src_short, mut dst, 2u32) == -1i32
+    assert col_blt_t_all_eq(dst, 0xA5u8)
+
+    let dst_short: [u8; 7] = [0xA5u8; 7]
+    assert native_rsx_rgba16f_be_to_rgba8(src, mut dst_short, 2u32) == -1i32
+    assert col_blt_t_all_eq(dst_short, 0xA5u8)
+
+    assert native_rsx_rgba16f_be_to_rgba8(src, mut dst, 0x80000000u32) == -1i32
+    assert col_blt_t_all_eq(dst, 0xA5u8)
+
+    assert native_rsx_rgba16f_be_to_rgba8(src, mut dst, 0u32) == 0i32
+    assert col_blt_t_all_eq(dst, 0xA5u8)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn col_blt_t_zero_alloc_yuv(
+    y_plane: [u8],
+    u_plane: [u8],
+    v_plane: [u8],
+    width: u32,
+    height: u32,
+    y_pitch: u32,
+    uv_pitch: u32,
+    mut dst: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    native_rsx_yuv420_to_rgba8(
+        y_plane,
+        u_plane,
+        v_plane,
+        width,
+        height,
+        y_pitch,
+        uv_pitch,
+        mut dst,
+        dst_pitch,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn col_blt_t_zero_alloc_downsample(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    src_pitch: u32,
+    mut dst: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    native_rsx_rgba8_downsample_2x2(src, src_w, src_h, src_pitch, mut dst, dst_pitch)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn col_blt_t_zero_alloc_bgra(
+    src: [u8],
+    mut dst: [u8],
+    pixel_count: u32,
+) -> i32 {
+    native_rsx_bgra8_to_rgba8_simd(src, mut dst, pixel_count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn col_blt_t_zero_alloc_rgba16f(
+    src_be: [u8],
+    mut dst: [u8],
+    pixel_count: u32,
+) -> i32 {
+    native_rsx_rgba16f_be_to_rgba8(src_be, mut dst, pixel_count)
+}
+
+test "color_blit kernels run under @budget(max_heap_allocs: 0)" {
+    // YUV420 4x4 white frame.
+    let y_plane: [u8; 16] = [235u8; 16]
+    let u_plane: [u8; 4] = [128u8; 4]
+    let v_plane: [u8; 4] = [128u8; 4]
+    let yuv_dst: [u8; 64] = [0u8; 64]
+    assert col_blt_t_zero_alloc_yuv(
+        y_plane,
+        u_plane,
+        v_plane,
+        4u32,
+        4u32,
+        4u32,
+        2u32,
+        mut yuv_dst,
+        16u32,
+    ) == 16i32
+    assert col_blt_t_all_eq(yuv_dst, 0xFFu8)
+
+    // 2x2 downsample of an all-white 4x4 texture.
+    let ds_src: [u8; 64] = [255u8; 64]
+    let ds_dst: [u8; 16] = [0u8; 16]
+    assert col_blt_t_zero_alloc_downsample(ds_src, 4u32, 4u32, 16u32, mut ds_dst, 8u32) == 4i32
+    assert col_blt_t_all_eq(ds_dst, 0xFFu8)
+
+    // 8-pixel BGRA swap (two u32x4 vectors).
+    let bgra_src: [u8; 32] = [0u8; 32]
+    let bgra_dst: [u8; 32] = [0xA5u8; 32]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let off = i * 4u64
+        bgra_src[off] = 0x11u8
+        bgra_src[off + 1u64] = 0x22u8
+        bgra_src[off + 2u64] = 0x33u8
+        bgra_src[off + 3u64] = 0x44u8
+        i += 1u64
+    }
+    assert col_blt_t_zero_alloc_bgra(bgra_src, mut bgra_dst, 8u32) == 8i32
+    assert bgra_dst[0] == 0x33u8 && bgra_dst[1] == 0x22u8
+    assert bgra_dst[2] == 0x11u8 && bgra_dst[3] == 0x44u8
+    assert bgra_dst[28] == 0x33u8 && bgra_dst[31] == 0x44u8
+
+    // 2-pixel RGBA16F BE readback.
+    let hdr_src: [u8; 16] = [0u8; 16]
+    col_blt_t_put_half_px(mut hdr_src, 0u64, 0x3C00u16, 0x3800u16, 0x3400u16, 0x3C00u16)
+    col_blt_t_put_half_px(mut hdr_src, 8u64, 0x7E00u16, 0x7C00u16, 0xFC00u16, 0x3800u16)
+    let hdr_dst: [u8; 8] = [0xA5u8; 8]
+    assert col_blt_t_zero_alloc_rgba16f(hdr_src, mut hdr_dst, 2u32) == 2i32
+    assert hdr_dst[0] == 255u8 && hdr_dst[1] == 128u8
+    assert hdr_dst[2] == 64u8 && hdr_dst[3] == 255u8
+    assert hdr_dst[4] == 0u8 && hdr_dst[5] == 255u8
+    assert hdr_dst[6] == 0u8 && hdr_dst[7] == 128u8
+}

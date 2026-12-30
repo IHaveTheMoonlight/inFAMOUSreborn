@@ -47,22 +47,35 @@ priv struct DrawlistKey {
     pub k3: u32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn drawlist_load_be32(vm: [u8], off: u64) -> u32 {
     std.u32.swap_bytes(std.bytes.load_u32_le(vm, off))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn drawlist_store_be32(mut vm: [u8], off: u64, value: u32) {
     std.bytes.store_u32_le_slice(mut vm, off, std.u32.swap_bytes(value))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn drawlist_load_key(vm: [u8], obj_ea: u32) -> DrawlistKey {
     let obj_base = obj_ea.to_u64()
+    let vlen = vm.len()
+    if obj_base <= vlen && vlen - obj_base >= DRAW_OBJ_SPAN {
+        let vt_base = drawlist_load_be32(vm, obj_base).to_u64()
+        if vt_base <= vlen && vlen - vt_base >= DRAW_VT_SPAN {
+            return DrawlistKey {
+                k0: drawlist_load_be32(vm, vt_base + DRAW_VT_KEY0_OFF),
+                k1: drawlist_load_be32(vm, obj_base + DRAW_OBJ_KEY1_OFF),
+                k2: drawlist_load_be32(vm, vt_base + DRAW_VT_KEY2_OFF),
+                k3: drawlist_load_be32(vm, vt_base + DRAW_VT_KEY3_OFF),
+            }
+        }
+    }
+    // Out-of-bounds fallback keeps the original trapping load semantics.
     let vt_base = drawlist_load_be32(vm, obj_base).to_u64()
     DrawlistKey {
         k0: drawlist_load_be32(vm, vt_base + DRAW_VT_KEY0_OFF),
@@ -72,14 +85,19 @@ priv fn drawlist_load_key(vm: [u8], obj_ea: u32) -> DrawlistKey {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn drawlist_element_key(vm: [u8], elem_off: u64) -> DrawlistKey {
+    let vlen = vm.len()
+    if elem_off <= vlen && vlen - elem_off >= 4u64 {
+        let obj_ea = std.u32.swap_bytes(std.bytes.load_u32_le(vm, elem_off))
+        return drawlist_load_key(vm, obj_ea)
+    }
     let obj_ea = drawlist_load_be32(vm, elem_off)
     drawlist_load_key(vm, obj_ea)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn drawlist_key_compare(a: DrawlistKey, b: DrawlistKey) -> i32 {
     let d0 = a.k0.wrapping_sub(b.k0)
@@ -93,7 +111,8 @@ priv fn drawlist_key_compare(a: DrawlistKey, b: DrawlistKey) -> i32 {
     0i32
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn drawlist_median3(a: DrawlistKey, b: DrawlistKey, c: DrawlistKey) -> DrawlistKey {
     let lo = a
     let mid = b
@@ -116,7 +135,8 @@ priv fn drawlist_median3(a: DrawlistKey, b: DrawlistKey, c: DrawlistKey) -> Draw
     mid
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn drawlist_floor_log2(value: u32) -> u32 {
     if value == 0u32 {
         0u32
@@ -125,13 +145,168 @@ priv fn drawlist_floor_log2(value: u32) -> u32 {
     }
 }
 
-@inline
+// Copy `size` bytes from `vm[src..src+size]` into `dst` with 16/8/4-byte
+// chunks on the validated fast path, falling back to the original byte loop.
+@inline(always)
 @overflow(wrap)
-priv fn drawlist_swap_elements(mut vm: [u8], list_off: u64, a: u64, b: u64, size: u64) {
+priv fn drawlist_copy_vm_to_slice(
+    vm: [u8],
+    src: u64,
+    mut dst: [u8],
+    size: u64,
+) {
+    let k: u64 = 0u64
+    if size <= 64u64 && dst.len() >= 64u64
+        && src <= vm.len() && vm.len() - src >= size {
+        while k + 16u64 <= size {
+            let v = std.simd.u8x16.load(vm, src + k)
+            std.simd.u8x16.store(v, mut dst, k)
+            k += 16u64
+        }
+        if k + 8u64 <= size {
+            let v = std.bytes.load_u64_le(vm, src + k)
+            std.bytes.store_u64_le_slice(mut dst, k, v)
+            k += 8u64
+        }
+        if k + 4u64 <= size {
+            let v = std.bytes.load_u32_le(vm, src + k)
+            std.bytes.store_u32_le_slice(mut dst, k, v)
+            k += 4u64
+        }
+        while k < size {
+            dst[k] = vm[src + k]
+            k += 1u64
+        }
+        return
+    }
+    while k < size {
+        dst[k] = vm[src + k]
+        k += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn drawlist_copy_slice_to_vm(
+    mut vm: [u8],
+    dst: u64,
+    src: [u8],
+    size: u64,
+) {
+    let k: u64 = 0u64
+    if size <= 64u64 && src.len() >= 64u64
+        && dst <= vm.len() && vm.len() - dst >= size {
+        while k + 16u64 <= size {
+            let v = std.simd.u8x16.load(src, k)
+            std.simd.u8x16.store(v, mut vm, dst + k)
+            k += 16u64
+        }
+        if k + 8u64 <= size {
+            let v = std.bytes.load_u64_le(src, k)
+            std.bytes.store_u64_le_slice(mut vm, dst + k, v)
+            k += 8u64
+        }
+        if k + 4u64 <= size {
+            let v = std.bytes.load_u32_le(src, k)
+            std.bytes.store_u32_le_slice(mut vm, dst + k, v)
+            k += 4u64
+        }
+        while k < size {
+            vm[dst + k] = src[k]
+            k += 1u64
+        }
+        return
+    }
+    while k < size {
+        vm[dst + k] = src[k]
+        k += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn drawlist_copy_vm_range(
+    mut vm: [u8],
+    dst: u64,
+    src: u64,
+    size: u64,
+) {
+    let k: u64 = 0u64
+    if size <= 64u64
+        && dst <= vm.len() && vm.len() - dst >= size
+        && src <= vm.len() && vm.len() - src >= size {
+        while k + 16u64 <= size {
+            let v = std.simd.u8x16.load(vm, src + k)
+            std.simd.u8x16.store(v, mut vm, dst + k)
+            k += 16u64
+        }
+        if k + 8u64 <= size {
+            let v = std.bytes.load_u64_le(vm, src + k)
+            std.bytes.store_u64_le_slice(mut vm, dst + k, v)
+            k += 8u64
+        }
+        if k + 4u64 <= size {
+            let v = std.bytes.load_u32_le(vm, src + k)
+            std.bytes.store_u32_le_slice(mut vm, dst + k, v)
+            k += 4u64
+        }
+        while k < size {
+            vm[dst + k] = vm[src + k]
+            k += 1u64
+        }
+        return
+    }
+    while k < size {
+        vm[dst + k] = vm[src + k]
+        k += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn drawlist_swap_elements(
+    mut vm: [u8],
+    list_off: u64,
+    a: u64,
+    b: u64,
+    size: u64,
+) {
     if a == b { return }
     let off_a = list_off + a * size
     let off_b = list_off + b * size
     let k: u64 = 0u64
+    if size <= 64u64
+        && off_a <= vm.len() && vm.len() - off_a >= size
+        && off_b <= vm.len() && vm.len() - off_b >= size {
+        while k + 16u64 <= size {
+            let va = std.simd.u8x16.load(vm, off_a + k)
+            let vb = std.simd.u8x16.load(vm, off_b + k)
+            std.simd.u8x16.store(vb, mut vm, off_a + k)
+            std.simd.u8x16.store(va, mut vm, off_b + k)
+            k += 16u64
+        }
+        if k + 8u64 <= size {
+            let va = std.bytes.load_u64_le(vm, off_a + k)
+            let vb = std.bytes.load_u64_le(vm, off_b + k)
+            std.bytes.store_u64_le_slice(mut vm, off_a + k, vb)
+            std.bytes.store_u64_le_slice(mut vm, off_b + k, va)
+            k += 8u64
+        }
+        if k + 4u64 <= size {
+            let va = std.bytes.load_u32_le(vm, off_a + k)
+            let vb = std.bytes.load_u32_le(vm, off_b + k)
+            std.bytes.store_u32_le_slice(mut vm, off_a + k, vb)
+            std.bytes.store_u32_le_slice(mut vm, off_b + k, va)
+            k += 4u64
+        }
+        while k < size {
+            let tmp = vm[off_a + k]
+            vm[off_a + k] = vm[off_b + k]
+            vm[off_b + k] = tmp
+            k += 1u64
+        }
+        return
+    }
     while k < size {
         let tmp = vm[off_a + k]
         vm[off_a + k] = vm[off_b + k]
@@ -153,11 +328,7 @@ priv fn drawlist_insertion_sort(
     let i: u64 = lo + 1u64
     while i <= hi {
         let cur_off = list_off + i * size
-        let k: u64 = 0u64
-        while k < size {
-            current[k] = vm[cur_off + k]
-            k += 1u64
-        }
+        drawlist_copy_vm_to_slice(vm, cur_off, mut current, size)
         let current_key = drawlist_element_key(vm, cur_off)
         let j: u64 = i
         let placing = true
@@ -166,22 +337,14 @@ priv fn drawlist_insertion_sort(
             let prev_key = drawlist_element_key(vm, prev_off)
             if drawlist_key_compare(prev_key, current_key) > 0i32 {
                 let dst_off = list_off + j * size
-                let b: u64 = 0u64
-                while b < size {
-                    vm[dst_off + b] = vm[prev_off + b]
-                    b += 1u64
-                }
+                drawlist_copy_vm_range(mut vm, dst_off, prev_off, size)
                 j -= 1u64
             } else {
                 placing = false
             }
         }
         let dst_off = list_off + j * size
-        let b2: u64 = 0u64
-        while b2 < size {
-            vm[dst_off + b2] = current[b2]
-            b2 += 1u64
-        }
+        drawlist_copy_slice_to_vm(mut vm, dst_off, current, size)
         i += 1u64
     }
 }
@@ -199,11 +362,7 @@ priv fn drawlist_sift_down(
     let root = root_start
     let root_off = list_off + (base + root) * size
     let root_elem: [u8; 64] = [0u8; 64]
-    let rk: u64 = 0u64
-    while rk < size {
-        root_elem[rk] = vm[root_off + rk]
-        rk += 1u64
-    }
+    drawlist_copy_vm_to_slice(vm, root_off, mut root_elem, size)
     let root_key = drawlist_element_key(vm, root_off)
     let running = true
     while running {
@@ -226,11 +385,7 @@ priv fn drawlist_sift_down(
             }
             if drawlist_key_compare(root_key, best_key) < 0i32 {
                 let root_dst = list_off + (base + root) * size
-                let b: u64 = 0u64
-                while b < size {
-                    vm[root_dst + b] = vm[best_off + b]
-                    b += 1u64
-                }
+                drawlist_copy_vm_range(mut vm, root_dst, best_off, size)
                 root = best_index
             } else {
                 running = false
@@ -238,16 +393,18 @@ priv fn drawlist_sift_down(
         }
     }
     let final_dst = list_off + (base + root) * size
-    let b2: u64 = 0u64
-    while b2 < size {
-        vm[final_dst + b2] = root_elem[b2]
-        b2 += 1u64
-    }
+    drawlist_copy_slice_to_vm(mut vm, final_dst, root_elem, size)
 }
 
 @inline
 @overflow(wrap)
-priv fn drawlist_heapsort(mut vm: [u8], list_off: u64, lo: u64, hi: u64, size: u64) {
+priv fn drawlist_heapsort(
+    mut vm: [u8],
+    list_off: u64,
+    lo: u64,
+    hi: u64,
+    size: u64,
+) {
     if hi <= lo { return }
     let length = hi - lo + 1u64
     let start = length / 2u64
@@ -311,6 +468,7 @@ priv fn drawlist_pivot_key(
     pivot
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_drawlist_sort_00449fc0(
     mut vm: [u8],
@@ -324,22 +482,24 @@ pub fn native_drawlist_sort_00449fc0(
     }
     if count == 0u32 { return 0i32 }
 
+    let vm_len = vm.len()
     let list_off = list_ea.to_u64()
     let size = size_in.to_u64()
     let total_bytes = count.to_u64() * size
-    if list_off + total_bytes > vm.len() { return -1i32 }
+    if list_off + total_bytes > vm_len { return -1i32 }
 
     // Validate every referenced object and vtable before mutating the list, so
     // an out-of-bounds pointer fails cleanly without partial sorting.
     let checked: u64 = 0u64
     let total_entries = count.to_u64()
+    let elem_off: u64 = list_off
     while checked < total_entries {
-        let elem_off = list_off + checked * size
         let obj_ea = drawlist_load_be32(vm, elem_off)
         let obj_base = obj_ea.to_u64()
-        if obj_base + DRAW_OBJ_SPAN > vm.len() { return -1i32 }
+        if obj_base + DRAW_OBJ_SPAN > vm_len { return -1i32 }
         let vt_ea = drawlist_load_be32(vm, obj_base)
-        if vt_ea.to_u64() + DRAW_VT_SPAN > vm.len() { return -1i32 }
+        if vt_ea.to_u64() + DRAW_VT_SPAN > vm_len { return -1i32 }
+        elem_off += size
         checked += 1u64
     }
 
@@ -355,6 +515,7 @@ pub fn native_drawlist_sort_00449fc0(
 
     while sp > 0u64 {
         sp -= 1u64
+        if sp >= DRAW_STACK_CAP { return -1i32 }
         let range_lo = stack_lo[sp]
         let range_hi = stack_hi[sp]
         let range_depth = stack_depth[sp]

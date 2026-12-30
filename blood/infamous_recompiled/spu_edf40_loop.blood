@@ -90,7 +90,6 @@ const EDF40_LS_MASK: u32 = 0x3FFFFu32
 const EDF40_LS_ALIGN4: u32 = 0x3FFFCu32
 const EDF40_LS_ALIGN16: u32 = 0x3FFF0u32
 
-@derive(Copy)
 priv struct Edf40State {
     r1: u32,
     r2: u32,
@@ -182,11 +181,13 @@ priv fn edf40_save_state(mut regs: [u32], s: Edf40State) {
 @inline(always)
 @overflow(wrap)
 priv fn edf40_rd32_be(ls: [u8], addr: u32) -> u32 {
-    ps3_core.read_be_u32(ls, (addr & EDF40_LS_ALIGN4).to_u64())
+    std.bytes.load_u32_be(ls, (addr & EDF40_LS_ALIGN4).to_u64())
 }
 
 // Native model of ed_dma_get_env_ok's fast DMA GET.  Returns false on any
 // unhandled DMA/bounds case so the caller can fall back to the lifted path.
+// The bounds check is hoisted above the copy loop; 16-byte SIMD chunks handle
+// the aligned DMA payloads with a byte tail for unaligned sizes.
 @inline(always)
 @overflow(wrap)
 priv fn edf40_dma_get(
@@ -219,10 +220,16 @@ priv fn edf40_dma_get(
     let ls_off = m_lsa.to_u64()
     let vm_off = ea.to_u64()
     let n = size.to_u64()
-    if ls_off + n > ls.len() || vm_off + n > vm.len() {
+    if vm_off > vm.len() || vm.len() - vm_off < n
+        || ls_off > ls.len() || ls.len() - ls_off < n {
         return false
     }
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v = std.simd.u8x16.load(vm, vm_off + i)
+        std.simd.u8x16.store(v, mut ls, ls_off + i)
+        i += 16u64
+    }
     while i < n {
         ls[ls_off + i] = vm[vm_off + i]
         i += 1u64
@@ -238,10 +245,10 @@ pub fn native_edf40_stream_loop(
     vm: [u8],
     mut regs: [u32],
 ) -> i32 {
-    if ls.len() < EDF40_LS_SIZE.to_u64() || regs.len() < EDF40_STREAM_REGS_WORDS {
+    let ls_len = ls.len()
+    if ls_len < EDF40_LS_SIZE.to_u64() || regs.len() < EDF40_STREAM_REGS_WORDS {
         return EXIT_FALLBACK
     }
-
     let s = edf40_load_state(regs)
     while true {
         // ----------------------------------------------------------------
@@ -325,7 +332,6 @@ pub fn native_edf40_stream_loop(
             // 0xFCA0 DMA #1: 32 bytes from *(r91 + 4) into
             //   r87 + (r88 << 5) + 21760
             // ------------------------------------------------------------
-            let tag0 = edf40_rd32_be(ls, tag_slot0)
             let ea0 = edf40_rd32_be(ls, s.r91.wrapping_add(4u32))
             let lsa0 = s.r87
                 .wrapping_add(s.r88 << 5u32)

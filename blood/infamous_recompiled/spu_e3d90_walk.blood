@@ -71,19 +71,11 @@ priv struct E3WalkCache {
 }
 
 @derive(Copy)
-priv struct E3MatFrameA {
+priv struct E3MatFrame {
     m0: simd<f32, 4>,
     m1: simd<f32, 4>,
     m2: simd<f32, 4>,
-    mat_fin: bool,
-}
-
-@derive(Copy)
-priv struct E3MatFrameB {
     m3: simd<f32, 4>,
-    am0: simd<f32, 4>,
-    am1: simd<f32, 4>,
-    am2: simd<f32, 4>,
 }
 
 @derive(Copy)
@@ -223,7 +215,7 @@ priv fn emit_draw_rec(
     raw4: u32,
     d2v: u32,
     w2: u32,
-) {
+) requires rec.len() >= 16u64 {
     rec[0] = marker
     std.bytes.store_u32_be_slice(mut rec, 4u64, raw4)
     std.bytes.store_u32_be_slice(mut rec, 8u64, d2v)
@@ -233,13 +225,13 @@ priv fn emit_draw_rec(
 @inline(always)
 @overflow(wrap)
 priv fn ls_rd_f32(ls: [u8], off: u32) -> f32 {
-    ps3_core.read_be_f32(ls, off.to_u64())
+    std.f32.from_bits(std.bytes.load_u32_be(ls, off.to_u64()))
 }
 
 @inline(always)
 @overflow(wrap)
 priv fn rd32_be_aligned4(ls: [u8], addr: u32) -> u32 {
-    ps3_core.read_be_u32(ls, (addr & LS_ALIGN4).to_u64())
+    std.bytes.load_u32_be(ls, (addr & LS_ALIGN4).to_u64())
 }
 
 @inline(always)
@@ -298,16 +290,17 @@ priv fn unpack_xform_qaabb(
     am1: simd<f32, 4>,
     am2: simd<f32, 4>,
     mat_fin: bool,
-) -> (simd<f32, 4>, simd<f32, 4>, bool) {
-    let q = cmd[src..src + 8u64]
-    let b0 = q[0]
-    let b1 = q[1]
-    let b2 = q[2]
-    let b3 = q[3]
-    let b4 = q[4]
-    let b5 = q[5]
-    let b6 = q[6]
-    let b7 = q[7]
+) -> (simd<f32, 4>, simd<f32, 4>, bool)
+    requires src <= cmd.len() && cmd.len() - src >= 8u64
+{
+    let b0 = cmd[src]
+    let b1 = cmd[src + 1u64]
+    let b2 = cmd[src + 2u64]
+    let b3 = cmd[src + 3u64]
+    let b4 = cmd[src + 4u64]
+    let b5 = cmd[src + 5u64]
+    let b6 = cmd[src + 6u64]
+    let b7 = cmd[src + 7u64]
 
     let sh_c = b0.to_u32() & 0x3Fu32
     let sh_e = b4.to_u32() & 0x3Fu32
@@ -390,21 +383,23 @@ priv fn unpack_xform_qaabb(
 
 @inline(always)
 @overflow(wrap)
-priv fn ld_i16x3_x4(cmd: [u8], cur: u64) -> simd<f32, 4> {
-    let q = cmd[cur..cur + 8u64]
-    let x = std.bytes.load_u16_be(q, 2u64).to_i16().to_i32() << 2i32
-    let y = std.bytes.load_u16_be(q, 4u64).to_i16().to_i32() << 2i32
-    let z = std.bytes.load_u16_be(q, 6u64).to_i16().to_i32() << 2i32
+priv fn ld_i16x3_x4(cmd: [u8], cur: u64) -> simd<f32, 4>
+    requires cur <= cmd.len() && cmd.len() - cur >= 8u64
+{
+    let x = std.bytes.load_u16_be(cmd, cur + 2u64).to_i16().to_i32() << 2i32
+    let y = std.bytes.load_u16_be(cmd, cur + 4u64).to_i16().to_i32() << 2i32
+    let z = std.bytes.load_u16_be(cmd, cur + 6u64).to_i16().to_i32() << 2i32
     std.simd.f32x4.from_array([x.to_f32(), y.to_f32(), z.to_f32(), z.to_f32()])
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn ld_f3_xfq(cmd: [u8], cur: u64) -> simd<f32, 4> {
-    let q = cmd[cur..cur + 20u64]
-    let px = xfq_bits(std.bytes.load_u32_be(q, 8u64))
-    let py = xfq_bits(std.bytes.load_u32_be(q, 12u64))
-    let pz = xfq_bits(std.bytes.load_u32_be(q, 16u64))
+priv fn ld_f3_xfq(cmd: [u8], cur: u64) -> simd<f32, 4>
+    requires cur <= cmd.len() && cmd.len() - cur >= 20u64
+{
+    let px = xfq_bits(std.bytes.load_u32_be(cmd, cur + 8u64))
+    let py = xfq_bits(std.bytes.load_u32_be(cmd, cur + 12u64))
+    let pz = xfq_bits(std.bytes.load_u32_be(cmd, cur + 16u64))
     std.simd.f32x4.from_array([
         std.f32.from_bits(px),
         std.f32.from_bits(py),
@@ -516,14 +511,14 @@ priv fn test_bsp_unaligned(
 @overflow(wrap)
 priv fn test_bsp_deep(
     ls: [u8],
+    mut stk: [u32],
     node_in: u32,
     stk0: u32,
     sp0: u32,
     bmin: simd<f32, 4>,
     bmax: simd<f32, 4>,
     ordered: bool,
-) -> bool {
-    let stk: [u32; 256] = [0u32; 256]
+) -> bool requires stk.len() >= 256u64 {
     let sp = sp0
     if sp0 != 0u32 {
         stk[0] = stk0
@@ -532,8 +527,8 @@ priv fn test_bsp_deep(
     loop {
         let pl = xfq_f32x4(ls_ld_f32x4_be_aligned(ls, node))
         let np_off = node.wrapping_add(16u32) & LS_ALIGN16
-        let neg_raw = ps3_core.read_be_u32(ls, np_off.to_u64())
-        let pos_raw = ps3_core.read_be_u32(ls, np_off.wrapping_add(4u32).to_u64())
+        let neg_raw = std.bytes.load_u32_be(ls, np_off.to_u64())
+        let pos_raw = std.bytes.load_u32_be(ls, np_off.wrapping_add(4u32).to_u64())
         let neg_off = neg_raw << 5u32
         let pos_off = pos_raw << 5u32
         let pa = std.simd.f32x4.to_array(pl)
@@ -597,7 +592,8 @@ priv fn test_frustum_bsp_unordered(
     wc: E3WalkCache,
     bmin: simd<f32, 4>,
     bmax: simd<f32, 4>,
-) -> bool {
+    mut bsp_stk: [u32],
+) -> bool requires bsp_stk.len() >= 256u64 {
     let bmin_x = splat_lane(bmin, 0u64)
     let bmin_y = splat_lane(bmin, 1u64)
     let bmin_z = splat_lane(bmin, 2u64)
@@ -623,7 +619,7 @@ priv fn test_frustum_bsp_unordered(
     if !wc.bsp_aligned {
         return test_bsp_unaligned(ls, wc.bsp_entry, bmin, bmax)
     }
-    test_bsp_deep(ls, wc.bsp_entry, 0u32, 0u32, bmin, bmax, false)
+    test_bsp_deep(ls, mut bsp_stk, wc.bsp_entry, 0u32, 0u32, bmin, bmax, false)
 }
 
 @inline(always)
@@ -634,9 +630,10 @@ priv fn test_frustum_bsp_cached(
     bmin: simd<f32, 4>,
     bmax: simd<f32, 4>,
     ordered: bool,
-) -> bool {
+    mut bsp_stk: [u32],
+) -> bool requires bsp_stk.len() >= 256u64 {
     if !ordered {
-        return test_frustum_bsp_unordered(ls, wc, bmin, bmax)
+        return test_frustum_bsp_unordered(ls, wc, bmin, bmax, mut bsp_stk)
     }
 
     let bmin_x = splat_lane(bmin, 0u64)
@@ -671,7 +668,7 @@ priv fn test_frustum_bsp_cached(
         if pos_off == 0u32 {
             return true
         }
-        return test_bsp_deep(ls, node.wrapping_add(pos_off), 0u32, 0u32, bmin, bmax, true)
+        return test_bsp_deep(ls, mut bsp_stk, node.wrapping_add(pos_off), 0u32, 0u32, bmin, bmax, true)
     }
     let hi = std.simd.f32x4.mul(pl, blendv_f32x4(bmax, bmin, pl))
     let ha = std.simd.f32x4.to_array(hi)
@@ -682,13 +679,13 @@ priv fn test_frustum_bsp_cached(
         if neg_off == 0u32 {
             return false
         }
-        return test_bsp_deep(ls, node.wrapping_add(neg_off), 0u32, 0u32, bmin, bmax, true)
+        return test_bsp_deep(ls, mut bsp_stk, node.wrapping_add(neg_off), 0u32, 0u32, bmin, bmax, true)
     }
     if pos_off == 0u32 {
         return true
     }
     let sp0: u32 = if neg_off != 0u32 { 1u32 } else { 0u32 }
-    test_bsp_deep(ls, node.wrapping_add(pos_off), node.wrapping_add(neg_off), sp0, bmin, bmax, true)
+    test_bsp_deep(ls, mut bsp_stk, node.wrapping_add(pos_off), node.wrapping_add(neg_off), sp0, bmin, bmax, true)
 }
 
 @inline(always)
@@ -706,11 +703,12 @@ priv fn qaabb_vis_cached(
     am1: simd<f32, 4>,
     am2: simd<f32, 4>,
     mat_fin: bool,
-) -> bool {
+    mut bsp_stk: [u32],
+) -> bool requires bsp_stk.len() >= 256u64 {
     let (tmin, tmax, ordered) = unpack_xform_qaabb(
         cmd, src, m0, m1, m2, m3, am0, am1, am2, mat_fin,
     )
-    test_frustum_bsp_cached(ls, wc, tmin, tmax, ordered)
+    test_frustum_bsp_cached(ls, wc, tmin, tmax, ordered, mut bsp_stk)
 }
 
 // ----------------------------------------------------------------------------
@@ -765,8 +763,8 @@ priv fn load_cache(
     wc.plane_qw[5] = node.wrapping_add(16u32) & LS_ALIGN16
     wc.bsp_p0 = xfq_f32x4(ls_ld_f32x4_be_aligned(ls, node))
     if wc.bsp_aligned {
-        wc.bsp_p0_neg_off = ps3_core.read_be_u32(ls, wc.plane_qw[5].to_u64()) << 5u32
-        wc.bsp_p0_pos_off = ps3_core.read_be_u32(ls, wc.plane_qw[5].wrapping_add(4u32).to_u64()) << 5u32
+        wc.bsp_p0_neg_off = std.bytes.load_u32_be(ls, wc.plane_qw[5].to_u64()) << 5u32
+        wc.bsp_p0_pos_off = std.bytes.load_u32_be(ls, wc.plane_qw[5].wrapping_add(4u32).to_u64()) << 5u32
     } else {
         wc.bsp_p0_neg_off = 0u32
         wc.bsp_p0_pos_off = 0u32
@@ -811,8 +809,8 @@ priv fn load_cache(
 @inline(always)
 @overflow(wrap)
 priv fn mat_frame_store(
-    mut pool_a: [E3MatFrameA; 516],
-    mut pool_b: [E3MatFrameB; 516],
+    mut frames: [E3MatFrame; 516],
+    mut mat_fin_arr: [u8; 516],
     mid: u64,
     m0: simd<f32, 4>,
     m1: simd<f32, 4>,
@@ -822,14 +820,11 @@ priv fn mat_frame_store(
     let am0 = std.simd.f32x4.abs(m0)
     let am1 = std.simd.f32x4.abs(m1)
     let am2 = std.simd.f32x4.abs(m2)
-    pool_a[mid].m0 = m0
-    pool_a[mid].m1 = m1
-    pool_a[mid].m2 = m2
-    pool_a[mid].mat_fin = mat_is_finite(m3, am0, am1, am2)
-    pool_b[mid].m3 = m3
-    pool_b[mid].am0 = am0
-    pool_b[mid].am1 = am1
-    pool_b[mid].am2 = am2
+    frames[mid].m0 = m0
+    frames[mid].m1 = m1
+    frames[mid].m2 = m2
+    frames[mid].m3 = m3
+    mat_fin_arr[mid] = if mat_is_finite(m3, am0, am1, am2) { 1u8 } else { 0u8 }
 }
 
 @inline(always)
@@ -928,7 +923,9 @@ priv fn op10_visible(
     m1: simd<f32, 4>,
     m2: simd<f32, 4>,
     m3: simd<f32, 4>,
-) -> bool {
+) -> bool
+    requires cur <= cmd.len() && cmd.len() - cur >= 24u64
+{
     if r107_w0 == 0u32 {
         return true
     }
@@ -983,12 +980,11 @@ priv fn op10_visible(
     let u53 = ps3_spu.spu_shufb(u3, u3, u67)
     let u55b = ps3_spu.spu_fma(u34b, u17, u28)
 
-    let pq = cmd[cur..cur + 24u64]
     let u60_pl = ps3_core.U128.from_u32s(
-        std.bytes.load_u32_be(pq, 8u64),
-        std.bytes.load_u32_be(pq, 12u64),
-        std.bytes.load_u32_be(pq, 16u64),
-        std.bytes.load_u32_be(pq, 20u64),
+        std.bytes.load_u32_be(cmd, cur + 8u64),
+        std.bytes.load_u32_be(cmd, cur + 12u64),
+        std.bytes.load_u32_be(cmd, cur + 16u64),
+        std.bytes.load_u32_be(cmd, cur + 20u64),
     )
 
     let u13 = ps3_spu.spu_frest(u53)
@@ -1068,13 +1064,16 @@ priv fn op10_visible(
 // Main walk_all implementation
 // ----------------------------------------------------------------------------
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_e3d90_walk_all(
     mut ls: [u8],
     vm: [u8],
     mut out_state: [u32],
 ) -> i32 {
-    if ls.len() < 0x40000u64 || out_state.len() < 6u64 {
+    let ls_len = ls.len()
+    let vm_len = vm.len()
+    if ls_len < 0x40000u64 || out_state.len() < 6u64 {
         return -1i32
     }
 
@@ -1122,7 +1121,7 @@ pub fn native_e3d90_walk_all(
         (r87.wrapping_add(0x60u32) & LS_ALIGN16).wrapping_add(4u32),
     )
     let z_scale_v = std.simd.f32x4.from_array([1.0f32, 1.0f32, z_scale, 0.0f32])
-    let draw_stride = ps3_core.read_be_u16(
+    let draw_stride = std.bytes.load_u16_be(
         ls,
         (r87.wrapping_add(0x40u32) & LS_ALIGN16).wrapping_add(4u32).to_u64(),
     ).to_u32()
@@ -1145,12 +1144,15 @@ pub fn native_e3d90_walk_all(
 
     let out_aligned = (out_ptr & 15u32) == 0u32
     let root_off = root_ea & SPU_LS_MASK
+    let root_sz64 = root_sz.to_u64()
     if root_in_vm {
-        if root_ea.to_u64() + root_sz.to_u64() > vm.len() {
+        let a = root_ea.to_u64()
+        if a > vm_len || vm_len - a < root_sz64 {
             return -1i32
         }
     } else {
-        if root_off.to_u64() + root_sz.to_u64() > ls.len() {
+        let a = root_off.to_u64()
+        if a > ls_len || ls_len - a < root_sz64 {
             return -1i32
         }
     }
@@ -1172,21 +1174,17 @@ pub fn native_e3d90_walk_all(
     load_cache(ls, bsp_root, r87_72, r104, out_ptr, out_cnt, mut wc)
 
     let zero4 = std.simd.f32x4.splat(0.0f32)
-    let mat_pool_a: [E3MatFrameA; 516] = [E3MatFrameA {
+    let mat_frames: [E3MatFrame; 516] = [E3MatFrame {
         m0: zero4,
         m1: zero4,
         m2: zero4,
-        mat_fin: false,
-    }; 516]
-    let mat_pool_b: [E3MatFrameB; 516] = [E3MatFrameB {
         m3: zero4,
-        am0: zero4,
-        am1: zero4,
-        am2: zero4,
     }; 516]
+    let mat_fin_arr: [u8; 516] = [0u8; 516]
     let mat_w: [E3MatDraw; 516] = [E3MatDraw { w1: 0u32, w2: 0u32 }; 516]
     let mat_ref: [u16; 516] = [0u16; 516]
     let mat_free: [u16; 516] = [0u16; 516]
+    let bsp_stk: [u32; 256] = [0u32; 256]
     let mat_free_sp = 0u32
     let mat_hi = 1u32
     let cur_mat = 0u16
@@ -1203,14 +1201,11 @@ pub fn native_e3d90_walk_all(
     let cur_w1 = w1
     let cur_w2 = w2
 
-    mat_pool_a[0].m0 = m0_init
-    mat_pool_a[0].m1 = m1_init
-    mat_pool_a[0].m2 = m2_init
-    mat_pool_a[0].mat_fin = mat_fin_init
-    mat_pool_b[0].m3 = m3_init
-    mat_pool_b[0].am0 = am0_init
-    mat_pool_b[0].am1 = am1_init
-    mat_pool_b[0].am2 = am2_init
+    mat_frames[0].m0 = m0_init
+    mat_frames[0].m1 = m1_init
+    mat_frames[0].m2 = m2_init
+    mat_frames[0].m3 = m3_init
+    mat_fin_arr[0] = if mat_fin_init { 1u8 } else { 0u8 }
     mat_w[0].w1 = w1
     mat_w[0].w2 = w2
 
@@ -1235,7 +1230,6 @@ pub fn native_e3d90_walk_all(
     let cur_is_vm = root_in_vm
     let cur_off = if root_in_vm { root_ea } else { root_off }
     let cur_sz = root_sz
-    let vm_len = vm.len()
 
     loop {
         if cur_sz > 0u32 {
@@ -1260,6 +1254,7 @@ pub fn native_e3d90_walk_all(
                     let vis = qaabb_vis_cached(
                         ls, c, 4u64, wc,
                         m0, m1, m2, m3, am0, am1, am2, mat_fin,
+                        mut bsp_stk,
                     )
                     if vis {
                         pos += 12u64
@@ -1275,6 +1270,7 @@ pub fn native_e3d90_walk_all(
                         let vis = qaabb_vis_cached(
                             ls, c, 4u64, wc,
                             m0, m1, m2, m3, am0, am1, am2, mat_fin,
+                            mut bsp_stk,
                         )
                         if vis {
                             let ea = std.bytes.load_u32_be(c, 12u64)
@@ -1593,7 +1589,7 @@ pub fn native_e3d90_walk_all(
                         } else {
                             mat_hi = mat_hi.wrapping_add(1u32)
                         }
-                        mat_frame_store(mut mat_pool_a, mut mat_pool_b, mid.to_u64(), nm0, nm1, nm2, nm3)
+                        mat_frame_store(mut mat_frames, mut mat_fin_arr, mid.to_u64(), nm0, nm1, nm2, nm3)
                         mat_w[mid.to_u64()].w1 = std.bytes.load_u32_be(c, 16u64)
                         mat_w[mid.to_u64()].w2 = std.bytes.load_u32_be(c, 20u64)
                         mat_ref[mid.to_u64()] = 1u16
@@ -1793,14 +1789,14 @@ pub fn native_e3d90_walk_all(
             cur_mat = next_mat
             cur_mat_ref = mat_ref[next_mat.to_u64()].to_u32()
             let ni = next_mat.to_u64()
-            m0 = mat_pool_a[ni].m0
-            m1 = mat_pool_a[ni].m1
-            m2 = mat_pool_a[ni].m2
-            m3 = mat_pool_b[ni].m3
-            am0 = mat_pool_b[ni].am0
-            am1 = mat_pool_b[ni].am1
-            am2 = mat_pool_b[ni].am2
-            mat_fin = mat_pool_a[ni].mat_fin
+            m0 = mat_frames[ni].m0
+            m1 = mat_frames[ni].m1
+            m2 = mat_frames[ni].m2
+            m3 = mat_frames[ni].m3
+            am0 = std.simd.f32x4.abs(m0)
+            am1 = std.simd.f32x4.abs(m1)
+            am2 = std.simd.f32x4.abs(m2)
+            mat_fin = mat_fin_arr[ni] != 0u8
             cur_w1 = mat_w[ni].w1
             cur_w2 = mat_w[next_mat.to_u64()].w2
         } else {
@@ -1822,6 +1818,6 @@ pub fn native_e3d90_walk_all(
     state_set(mut out_state, STATE_OUT_PTR, out_ptr)
     state_set(mut out_state, STATE_OUT_CNT, out_cnt)
     state_set(mut out_state, STATE_FLUSH_COUNT, flush_count)
-    ps3_core.write_be_u32(mut ls, 0x8370u64, 0u32)
+    std.bytes.store_u32_be_slice(mut ls, 0x8370u64, 0u32)
     0i32
 }

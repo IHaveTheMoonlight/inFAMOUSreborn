@@ -215,6 +215,7 @@ static fn_blood_spu_edf40_loop_t      s_fn_spu_edf40_loop_fast = NULL;
 static fn_blood_spu_edf40_loop_t      s_fn_spu_edf40_10318_fast = NULL;
 static fn_blood_spu_edf40_loop_t      s_fn_spu_edf40_102e0_fast = NULL;
 static fn_blood_ppu_drawlist_sort_t   s_fn_ppu_drawlist_sort_fast = NULL;
+static fn_blood_spu_e3d90_walk_t      s_fn_spu_e3d90_walk_fast = NULL;
 
 static int s_inited = 0;
 static int s_loaded = 0;
@@ -611,15 +612,18 @@ void blood_hybrid_init(void) {
             void* fast_10318 = NULL;
             void* fast_102e0 = NULL;
             void* fast_drawlist = NULL;
+            void* fast_e3d90 = NULL;
             if (fast_addr) {
                 uint64_t a0 = fast_addr(0u);
                 uint64_t a1 = fast_addr(1u);
                 uint64_t a2 = fast_addr(2u);
                 uint64_t a3 = fast_addr(3u);
+                uint64_t a4 = fast_addr(4u);
                 if (a0 != 0u) fast_loop = (void*)(uintptr_t)a0;
                 if (a1 != 0u) fast_10318 = (void*)(uintptr_t)a1;
                 if (a2 != 0u) fast_102e0 = (void*)(uintptr_t)a2;
                 if (a3 != 0u) fast_drawlist = (void*)(uintptr_t)a3;
+                if (a4 != 0u) fast_e3d90 = (void*)(uintptr_t)a4;
             }
             bh_atomic_store_ptr_rel(&s_fn_spu_edf40_loop_fast,
                 fast_loop ? fast_loop : (void*)s_fn_spu_edf40_loop);
@@ -629,6 +633,8 @@ void blood_hybrid_init(void) {
                 fast_102e0 ? fast_102e0 : (void*)s_fn_spu_edf40_102e0_fused);
             bh_atomic_store_ptr_rel(&s_fn_ppu_drawlist_sort_fast,
                 fast_drawlist ? fast_drawlist : (void*)s_fn_ppu_drawlist_sort);
+            bh_atomic_store_ptr_rel(&s_fn_spu_e3d90_walk_fast,
+                fast_e3d90 ? fast_e3d90 : (void*)s_fn_spu_e3d90_walk);
         }
     }
 
@@ -1548,10 +1554,10 @@ int blood_hybrid_ppu_spurs_topo_pack_chain(u8* vm, size_t vm_len, u32 slot_jobs_
 
 int blood_hybrid_spu_e3d90_walk_all(u8* ls, size_t ls_len, const u8* vm, size_t vm_len, u32* out_state, size_t state_len) {
     if (!ls || !vm || !out_state || state_len < 6u) return 0;
-    BH_GET_FN(s_fn_spu_e3d90_walk, fn_blood_spu_e3d90_walk_t);
+    BH_GET_FN(s_fn_spu_e3d90_walk_fast, fn_blood_spu_e3d90_walk_t);
     BhStatSlot* st = bh_ensure_thread_slot();
     if (fn(ls, ls_len, vm, vm_len, out_state, state_len) != 0) return 0;
-    bh_stat_inc(st, BH_CAT_CPU);
+    if (__builtin_expect(s_diag_on, 0)) bh_stat_inc(st, BH_CAT_CPU);
     return 1;
 }
 

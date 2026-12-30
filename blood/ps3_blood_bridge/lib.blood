@@ -2174,6 +2174,8 @@ extern service FastKernels {
     fn edf40_102e0_fused_fast() -> std.ffi.CFn<fn(mut [u8], [u8], mut [u32]) -> i32>
     @c_symbol("blood_ppu_drawlist_sort_fast")
     fn ppu_drawlist_sort_fast() -> std.ffi.CFn<fn(mut [u8], u32, u32, u32, u32) -> i32>
+    @c_symbol("blood_spu_e3d90_walk_all_fast")
+    fn spu_e3d90_walk_all_fast() -> std.ffi.CFn<fn(mut [u8], [u8], mut [u32]) -> i32>
 }
 
 @c_fn("blood_spu_edf40_stream_loop_fast", signal_safe: true)
@@ -2220,6 +2222,15 @@ pub fn blood_ppu_drawlist_sort_fast_impl(
     )
 }
 
+@c_fn("blood_spu_e3d90_walk_all_fast", signal_safe: true)
+pub fn blood_spu_e3d90_walk_all_fast_impl(
+    mut ls: [u8],
+    vm: [u8],
+    mut out_state: [u32],
+) -> i32 {
+    infamous_recompiled.native_e3d90_walk_all(mut ls, vm, mut out_state)
+}
+
 @export("blood_fast_kernel_addr")
 pub fn blood_fast_kernel_addr(slot: u32) -> u64 needs { FastKernels } {
     match slot {
@@ -2227,6 +2238,7 @@ pub fn blood_fast_kernel_addr(slot: u32) -> u64 needs { FastKernels } {
         1u32 => FastKernels.edf40_10318_fused_fast().raw(),
         2u32 => FastKernels.edf40_102e0_fused_fast().raw(),
         3u32 => FastKernels.ppu_drawlist_sort_fast().raw(),
+        4u32 => FastKernels.spu_e3d90_walk_all_fast().raw(),
         _ => 0u64,
     }
 }

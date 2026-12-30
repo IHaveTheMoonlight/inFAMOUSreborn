@@ -55,7 +55,6 @@ const LS_ALIGN4: u32 = 0x3FFFCu32
 const E3_OUT_CAP: u32 = 1792u32
 const E3_MAT_MAX: u64 = 516u64
 
-@derive(Copy)
 priv struct E3WalkCache {
     fp_x: simd<f32, 4>,
     fp_y: simd<f32, 4>,
@@ -72,15 +71,19 @@ priv struct E3WalkCache {
 }
 
 @derive(Copy)
-priv struct E3MatFrame {
+priv struct E3MatFrameA {
     m0: simd<f32, 4>,
     m1: simd<f32, 4>,
     m2: simd<f32, 4>,
+    mat_fin: bool,
+}
+
+@derive(Copy)
+priv struct E3MatFrameB {
     m3: simd<f32, 4>,
     am0: simd<f32, 4>,
     am1: simd<f32, 4>,
     am2: simd<f32, 4>,
-    mat_fin: bool,
 }
 
 @derive(Copy)
@@ -111,16 +114,21 @@ priv fn xfq_bits(u: u32) -> u32 {
 }
 
 // Approximate SPU extended-range float clamp (exponent 255 -> +-FLT_MAX).
+// Branchless u32x4 SIMD: exponent all-ones lanes are replaced by sign|FLT_MAX.
 @inline(always)
 @overflow(wrap)
 priv fn xfq_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
-    let a = std.simd.f32x4.to_array(v)
-    std.simd.f32x4.from_array([
-        std.f32.from_bits(xfq_bits(std.f32.to_bits(a[0]))),
-        std.f32.from_bits(xfq_bits(std.f32.to_bits(a[1]))),
-        std.f32.from_bits(xfq_bits(std.f32.to_bits(a[2]))),
-        std.f32.from_bits(xfq_bits(std.f32.to_bits(a[3]))),
-    ])
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.f32x4.store(v, mut tmp, 0u64)
+    let u = std.simd.u32x4.load(tmp, 0u64)
+    let exp_mask = std.simd.u32x4.splat(0x7F800000u32)
+    let sign_mask = std.simd.u32x4.splat(0x80000000u32)
+    let max_fin = std.simd.u32x4.splat(0x7F7FFFFFu32)
+    let is_inf = (u & exp_mask) == exp_mask
+    let clamped = (u & sign_mask) | max_fin
+    let out_u = std.simd.u32x4.select(is_inf, clamped, u)
+    std.simd.u32x4.store(out_u, mut tmp, 0u64)
+    std.simd.f32x4.load(tmp, 0u64)
 }
 
 @inline(always)
@@ -138,13 +146,11 @@ priv fn sse_min_ps(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
 @inline(always)
 @overflow(wrap)
 priv fn sign_mask4(v: simd<f32, 4>) -> simd<bool, 4> {
-    let a = std.simd.f32x4.to_array(v)
-    std.simd.boolx4.from_array([
-        (std.f32.to_bits(a[0]) & 0x80000000u32) != 0u32,
-        (std.f32.to_bits(a[1]) & 0x80000000u32) != 0u32,
-        (std.f32.to_bits(a[2]) & 0x80000000u32) != 0u32,
-        (std.f32.to_bits(a[3]) & 0x80000000u32) != 0u32,
-    ])
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.f32x4.store(v, mut tmp, 0u64)
+    let u = std.simd.u32x4.load(tmp, 0u64)
+    let sm = std.simd.u32x4.splat(0x80000000u32)
+    (u & sm) == sm
 }
 
 // Exact _mm_blendv_ps(a, b, mask): select b when mask's sign bit is set.
@@ -191,48 +197,12 @@ priv fn ls_ld_f32x4_be_unaligned(ls: [u8], off: u32) -> simd<f32, 4> {
 
 @inline(always)
 @overflow(wrap)
-priv fn cmd_u8(ls: [u8], vm: [u8], in_vm: bool, off: u32) -> u8 {
-    if in_vm {
-        vm[off.to_u64()]
-    } else {
-        ls[(off & SPU_LS_MASK).to_u64()]
-    }
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn cmd_u16(ls: [u8], vm: [u8], in_vm: bool, off: u32) -> u16 {
-    (cmd_u8(ls, vm, in_vm, off).to_u16() << 8u16)
-        | cmd_u8(ls, vm, in_vm, off.wrapping_add(1u32)).to_u16()
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn cmd_u32(ls: [u8], vm: [u8], in_vm: bool, off: u32) -> u32 {
-    (cmd_u8(ls, vm, in_vm, off).to_u32() << 24u32)
-        | (cmd_u8(ls, vm, in_vm, off.wrapping_add(1u32)).to_u32() << 16u32)
-        | (cmd_u8(ls, vm, in_vm, off.wrapping_add(2u32)).to_u32() << 8u32)
-        | cmd_u8(ls, vm, in_vm, off.wrapping_add(3u32)).to_u32()
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn cmd_f32(ls: [u8], vm: [u8], in_vm: bool, off: u32) -> f32 {
-    std.f32.from_bits(cmd_u32(ls, vm, in_vm, off))
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn cmd_ld_f32x4_be(ls: [u8], vm: [u8], in_vm: bool, off: u32) -> simd<f32, 4> {
+priv fn cmd_ld_f32x4_be(cmd: [u8], off: u64) -> simd<f32, 4> {
     let bswap = std.simd.u8x16.from_array([
         3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
         11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
     ])
-    let raw = if in_vm {
-        std.simd.u8x16.load(vm, off.to_u64())
-    } else {
-        std.simd.u8x16.load(ls, off.to_u64())
-    }
+    let raw = std.simd.u8x16.load(cmd, off)
     let sw = std.simd.u8x16.swizzle(raw, bswap)
     let tmp: [u8; 16] = [0u8; 16]
     std.simd.u8x16.store(sw, mut tmp, 0u64)
@@ -243,6 +213,21 @@ priv fn cmd_ld_f32x4_be(ls: [u8], vm: [u8], in_vm: bool, off: u32) -> simd<f32, 
 @overflow(wrap)
 priv fn ls_wr_u8(mut ls: [u8], off: u32, v: u8) {
     ls[(off & SPU_LS_MASK).to_u64()] = v
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn emit_draw_rec(
+    mut rec: [u8],
+    marker: u8,
+    raw4: u32,
+    d2v: u32,
+    w2: u32,
+) {
+    rec[0] = marker
+    std.bytes.store_u32_be_slice(mut rec, 4u64, raw4)
+    std.bytes.store_u32_be_slice(mut rec, 8u64, d2v)
+    std.bytes.store_u32_be_slice(mut rec, 12u64, w2)
 }
 
 @inline(always)
@@ -303,10 +288,8 @@ priv fn mat_is_finite(
 @inline(always)
 @overflow(wrap)
 priv fn unpack_xform_qaabb(
-    ls: [u8],
-    vm: [u8],
-    in_vm: bool,
-    src: u32,
+    cmd: [u8],
+    src: u64,
     m0: simd<f32, 4>,
     m1: simd<f32, 4>,
     m2: simd<f32, 4>,
@@ -316,14 +299,15 @@ priv fn unpack_xform_qaabb(
     am2: simd<f32, 4>,
     mat_fin: bool,
 ) -> (simd<f32, 4>, simd<f32, 4>, bool) {
-    let b0 = cmd_u8(ls, vm, in_vm, src)
-    let b1 = cmd_u8(ls, vm, in_vm, src.wrapping_add(1u32))
-    let b2 = cmd_u8(ls, vm, in_vm, src.wrapping_add(2u32))
-    let b3 = cmd_u8(ls, vm, in_vm, src.wrapping_add(3u32))
-    let b4 = cmd_u8(ls, vm, in_vm, src.wrapping_add(4u32))
-    let b5 = cmd_u8(ls, vm, in_vm, src.wrapping_add(5u32))
-    let b6 = cmd_u8(ls, vm, in_vm, src.wrapping_add(6u32))
-    let b7 = cmd_u8(ls, vm, in_vm, src.wrapping_add(7u32))
+    let q = cmd[src..src + 8u64]
+    let b0 = q[0]
+    let b1 = q[1]
+    let b2 = q[2]
+    let b3 = q[3]
+    let b4 = q[4]
+    let b5 = q[5]
+    let b6 = q[6]
+    let b7 = q[7]
 
     let sh_c = b0.to_u32() & 0x3Fu32
     let sh_e = b4.to_u32() & 0x3Fu32
@@ -406,19 +390,21 @@ priv fn unpack_xform_qaabb(
 
 @inline(always)
 @overflow(wrap)
-priv fn ld_i16x3_x4(ls: [u8], vm: [u8], in_vm: bool, cur: u32) -> simd<f32, 4> {
-    let x = cmd_u16(ls, vm, in_vm, cur.wrapping_add(2u32)).to_i16().to_i32() << 2i32
-    let y = cmd_u16(ls, vm, in_vm, cur.wrapping_add(4u32)).to_i16().to_i32() << 2i32
-    let z = cmd_u16(ls, vm, in_vm, cur.wrapping_add(6u32)).to_i16().to_i32() << 2i32
+priv fn ld_i16x3_x4(cmd: [u8], cur: u64) -> simd<f32, 4> {
+    let q = cmd[cur..cur + 8u64]
+    let x = std.bytes.load_u16_be(q, 2u64).to_i16().to_i32() << 2i32
+    let y = std.bytes.load_u16_be(q, 4u64).to_i16().to_i32() << 2i32
+    let z = std.bytes.load_u16_be(q, 6u64).to_i16().to_i32() << 2i32
     std.simd.f32x4.from_array([x.to_f32(), y.to_f32(), z.to_f32(), z.to_f32()])
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn ld_f3_xfq(ls: [u8], vm: [u8], in_vm: bool, cur: u32) -> simd<f32, 4> {
-    let px = xfq_bits(std.f32.to_bits(cmd_f32(ls, vm, in_vm, cur.wrapping_add(8u32))))
-    let py = xfq_bits(std.f32.to_bits(cmd_f32(ls, vm, in_vm, cur.wrapping_add(12u32))))
-    let pz = xfq_bits(std.f32.to_bits(cmd_f32(ls, vm, in_vm, cur.wrapping_add(16u32))))
+priv fn ld_f3_xfq(cmd: [u8], cur: u64) -> simd<f32, 4> {
+    let q = cmd[cur..cur + 20u64]
+    let px = xfq_bits(std.bytes.load_u32_be(q, 8u64))
+    let py = xfq_bits(std.bytes.load_u32_be(q, 12u64))
+    let pz = xfq_bits(std.bytes.load_u32_be(q, 16u64))
     std.simd.f32x4.from_array([
         std.f32.from_bits(px),
         std.f32.from_bits(py),
@@ -709,9 +695,8 @@ priv fn test_frustum_bsp_cached(
 @overflow(wrap)
 priv fn qaabb_vis_cached(
     ls: [u8],
-    vm: [u8],
-    in_vm: bool,
-    src: u32,
+    cmd: [u8],
+    src: u64,
     wc: E3WalkCache,
     m0: simd<f32, 4>,
     m1: simd<f32, 4>,
@@ -723,7 +708,7 @@ priv fn qaabb_vis_cached(
     mat_fin: bool,
 ) -> bool {
     let (tmin, tmax, ordered) = unpack_xform_qaabb(
-        ls, vm, in_vm, src, m0, m1, m2, m3, am0, am1, am2, mat_fin,
+        cmd, src, m0, m1, m2, m3, am0, am1, am2, mat_fin,
     )
     test_frustum_bsp_cached(ls, wc, tmin, tmax, ordered)
 }
@@ -826,7 +811,8 @@ priv fn load_cache(
 @inline(always)
 @overflow(wrap)
 priv fn mat_frame_store(
-    mut pool: [E3MatFrame; 516],
+    mut pool_a: [E3MatFrameA; 516],
+    mut pool_b: [E3MatFrameB; 516],
     mid: u64,
     m0: simd<f32, 4>,
     m1: simd<f32, 4>,
@@ -836,14 +822,14 @@ priv fn mat_frame_store(
     let am0 = std.simd.f32x4.abs(m0)
     let am1 = std.simd.f32x4.abs(m1)
     let am2 = std.simd.f32x4.abs(m2)
-    pool[mid].m0 = m0
-    pool[mid].m1 = m1
-    pool[mid].m2 = m2
-    pool[mid].m3 = m3
-    pool[mid].am0 = am0
-    pool[mid].am1 = am1
-    pool[mid].am2 = am2
-    pool[mid].mat_fin = mat_is_finite(m3, am0, am1, am2)
+    pool_a[mid].m0 = m0
+    pool_a[mid].m1 = m1
+    pool_a[mid].m2 = m2
+    pool_a[mid].mat_fin = mat_is_finite(m3, am0, am1, am2)
+    pool_b[mid].m3 = m3
+    pool_b[mid].am0 = am0
+    pool_b[mid].am1 = am1
+    pool_b[mid].am2 = am2
 }
 
 @inline(always)
@@ -932,10 +918,8 @@ priv fn ea_ok_cached(ea: u32, sz: u32, mut cached_pg: u32, vm_len: u64) -> bool 
 @cold
 @overflow(wrap)
 priv fn op10_visible(
-    ls: [u8],
-    vm: [u8],
-    in_vm: bool,
-    cur: u32,
+    cmd: [u8],
+    cur: u64,
     r99: ps3_core.U128,
     r100: ps3_core.U128,
     r101: ps3_core.U128,
@@ -999,11 +983,12 @@ priv fn op10_visible(
     let u53 = ps3_spu.spu_shufb(u3, u3, u67)
     let u55b = ps3_spu.spu_fma(u34b, u17, u28)
 
+    let pq = cmd[cur..cur + 24u64]
     let u60_pl = ps3_core.U128.from_u32s(
-        cmd_u32(ls, vm, in_vm, cur.wrapping_add(8u32)),
-        cmd_u32(ls, vm, in_vm, cur.wrapping_add(12u32)),
-        cmd_u32(ls, vm, in_vm, cur.wrapping_add(16u32)),
-        cmd_u32(ls, vm, in_vm, cur.wrapping_add(20u32)),
+        std.bytes.load_u32_be(pq, 8u64),
+        std.bytes.load_u32_be(pq, 12u64),
+        std.bytes.load_u32_be(pq, 16u64),
+        std.bytes.load_u32_be(pq, 20u64),
     )
 
     let u13 = ps3_spu.spu_frest(u53)
@@ -1187,15 +1172,17 @@ pub fn native_e3d90_walk_all(
     load_cache(ls, bsp_root, r87_72, r104, out_ptr, out_cnt, mut wc)
 
     let zero4 = std.simd.f32x4.splat(0.0f32)
-    let mat_pool: [E3MatFrame; 516] = [E3MatFrame {
+    let mat_pool_a: [E3MatFrameA; 516] = [E3MatFrameA {
         m0: zero4,
         m1: zero4,
         m2: zero4,
+        mat_fin: false,
+    }; 516]
+    let mat_pool_b: [E3MatFrameB; 516] = [E3MatFrameB {
         m3: zero4,
         am0: zero4,
         am1: zero4,
         am2: zero4,
-        mat_fin: false,
     }; 516]
     let mat_w: [E3MatDraw; 516] = [E3MatDraw { w1: 0u32, w2: 0u32 }; 516]
     let mat_ref: [u16; 516] = [0u16; 516]
@@ -1216,14 +1203,14 @@ pub fn native_e3d90_walk_all(
     let cur_w1 = w1
     let cur_w2 = w2
 
-    mat_pool[0].m0 = m0_init
-    mat_pool[0].m1 = m1_init
-    mat_pool[0].m2 = m2_init
-    mat_pool[0].m3 = m3_init
-    mat_pool[0].am0 = am0_init
-    mat_pool[0].am1 = am1_init
-    mat_pool[0].am2 = am2_init
-    mat_pool[0].mat_fin = mat_fin_init
+    mat_pool_a[0].m0 = m0_init
+    mat_pool_a[0].m1 = m1_init
+    mat_pool_a[0].m2 = m2_init
+    mat_pool_a[0].mat_fin = mat_fin_init
+    mat_pool_b[0].m3 = m3_init
+    mat_pool_b[0].am0 = am0_init
+    mat_pool_b[0].am1 = am1_init
+    mat_pool_b[0].am2 = am2_init
     mat_w[0].w1 = w1
     mat_w[0].w2 = w2
 
@@ -1247,145 +1234,84 @@ pub fn native_e3d90_walk_all(
     let cur_lod = root_lod
     let cur_is_vm = root_in_vm
     let cur_off = if root_in_vm { root_ea } else { root_off }
-    let cur_end = cur_off.wrapping_add(root_sz)
+    let cur_sz = root_sz
     let vm_len = vm.len()
 
     loop {
-        while cur_off < cur_end {
-            let op = cmd_u8(ls, vm, cur_is_vm, cur_off)
-            if op == 0u8 {
-                let s = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(2u32))
-                if s == 0u16 {
-                    cur_off = cur_end
-                } else {
-                    cur_off = cur_off.wrapping_add(s.to_u32())
-                }
-            } else if op == 1u8 {
-                let vis = qaabb_vis_cached(
-                    ls, vm, cur_is_vm, cur_off.wrapping_add(4u32), wc,
-                    m0, m1, m2, m3, am0, am1, am2, mat_fin,
-                )
-                if vis {
-                    cur_off = cur_off.wrapping_add(12u32)
-                } else {
-                    let sk = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(2u32)).to_u32()
-                    cur_off = cur_off.wrapping_add(12u32).wrapping_add(sk)
-                }
-            } else if op == 2u8 {
-                let sz = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(2u32))
-                if sz != 0u16 {
+        if cur_sz > 0u32 {
+            let cmd_base = cur_off.to_u64()
+            let cmd_len = cur_sz.to_u64()
+            let pos = 0u64
+            while pos < cmd_len {
+                let opa = cmd_base + pos
+                let op = if cur_is_vm { vm[opa] } else { ls[opa] }
+                if op == 0u8 {
+                    if pos + 4u64 > cmd_len { break }
+                    let c = if cur_is_vm { vm[opa..opa + 4u64] } else { ls[opa..opa + 4u64] }
+                    let s = std.bytes.load_u16_be(c, 2u64)
+                    if s == 0u16 {
+                        pos = cmd_len
+                    } else {
+                        pos += s.to_u64()
+                    }
+                } else if op == 1u8 {
+                    if pos + 12u64 > cmd_len { break }
+                    let c = if cur_is_vm { vm[opa..opa + 12u64] } else { ls[opa..opa + 12u64] }
                     let vis = qaabb_vis_cached(
-                        ls, vm, cur_is_vm, cur_off.wrapping_add(4u32), wc,
+                        ls, c, 4u64, wc,
                         m0, m1, m2, m3, am0, am1, am2, mat_fin,
                     )
                     if vis {
-                        let ea = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(12u32))
-                        let nsp = push_same(mut stk, sp, ea, sz, cur_lod, cur_mat)
-                        if nsp != sp {
-                            cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
-                            sp = nsp
-                        }
-                    }
-                }
-                cur_off = cur_off.wrapping_add(16u32)
-            } else if op == 3u8 {
-                let nlod = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(1u32))
-                let advanced = false
-                if cur_lod > nlod {
-                    let p = ld_i16x3_x4(ls, vm, cur_is_vm, cur_off)
-                    if !lod_pass(ls, r87_72, wc.lod_th_sq, p, m0, m1, m2, m3, cam, z_scale_v, nlod) {
-                        let sk = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(8u32)).to_u32()
-                        cur_off = cur_off.wrapping_add(12u32).wrapping_add(sk)
-                        advanced = true
-                    }
-                }
-                if !advanced {
-                    cur_off = cur_off.wrapping_add(12u32)
-                }
-            } else if op == 4u8 {
-                let nlod = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(1u32))
-                let sz = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(8u32))
-                if sz != 0u16 {
-                    if cur_lod > nlod {
-                        let p = ld_i16x3_x4(ls, vm, cur_is_vm, cur_off)
-                        if lod_pass(ls, r87_72, wc.lod_th_sq, p, m0, m1, m2, m3, cam, z_scale_v, nlod) {
-                            let ea = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(12u32))
-                            let nsp = push_same(mut stk, sp, ea, sz, nlod, cur_mat)
-                            if nsp != sp {
-                                cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
-                                sp = nsp
-                            }
-                        }
+                        pos += 12u64
                     } else {
-                        let ea = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(12u32))
-                        let nsp = push_same(mut stk, sp, ea, sz, cur_lod, cur_mat)
-                        if nsp != sp {
-                            cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
-                            sp = nsp
-                        }
+                        let sk = std.bytes.load_u16_be(c, 2u64).to_u64()
+                        pos += 12u64 + sk
                     }
-                }
-                cur_off = cur_off.wrapping_add(16u32)
-            } else if op == 5u8 {
-                let nlod = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(1u32))
-                if cur_lod > nlod {
-                    let p = ld_i16x3_x4(ls, vm, cur_is_vm, cur_off)
-                    if lod_pass(ls, r87_72, wc.lod_th_sq, p, m0, m1, m2, m3, cam, z_scale_v, nlod) {
-                        let sz = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(8u32))
-                        if sz != 0u16 {
-                            let ea = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(12u32))
-                            let nsp = push_same(mut stk, sp, ea, sz, nlod, cur_mat)
-                            if nsp != sp {
-                                cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
-                                sp = nsp
-                            }
-                        }
-                    } else {
-                        let sz2 = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(20u32))
-                        if sz2 != 0u16 {
-                            let ea2 = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(16u32))
-                            let nsp = push_same(mut stk, sp, ea2, sz2, cur_lod, cur_mat)
-                            if nsp != sp {
-                                cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
-                                sp = nsp
-                            }
-                        }
-                    }
-                } else {
-                    let sz = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(8u32))
+                } else if op == 2u8 {
+                    if pos + 16u64 > cmd_len { break }
+                    let c = if cur_is_vm { vm[opa..opa + 16u64] } else { ls[opa..opa + 16u64] }
+                    let sz = std.bytes.load_u16_be(c, 2u64)
                     if sz != 0u16 {
-                        let ea = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(12u32))
-                        let nsp = push_same(mut stk, sp, ea, sz, cur_lod, cur_mat)
-                        if nsp != sp {
-                            cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
-                            sp = nsp
+                        let vis = qaabb_vis_cached(
+                            ls, c, 4u64, wc,
+                            m0, m1, m2, m3, am0, am1, am2, mat_fin,
+                        )
+                        if vis {
+                            let ea = std.bytes.load_u32_be(c, 12u64)
+                            let nsp = push_same(mut stk, sp, ea, sz, cur_lod, cur_mat)
+                            if nsp != sp {
+                                cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
+                                sp = nsp
+                            }
                         }
                     }
-                }
-                cur_off = cur_off.wrapping_add(24u32)
-            } else if op == 6u8 {
-                let bit = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(22u32)).to_u32() & 127u32
-                let vw: u64 = if (bit & 64u32) != 0u32 { vis_hi } else { vis_lo }
-                if ((vw >> (bit & 63u32).to_u64()) & 1u64) == 0u64 {
-                    let sz2 = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(20u32))
-                    if sz2 != 0u16 {
-                        let ea2 = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(16u32))
-                        let nsp = push_same(mut stk, sp, ea2, sz2, cur_lod, cur_mat)
-                        if nsp != sp {
-                            cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
-                            sp = nsp
-                        }
-                    }
-                    cur_off = cur_off.wrapping_add(24u32)
-                } else {
-                    // Fallthrough into opcode 5 LOD dispatch.
-                    let nlod = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(1u32))
+                    pos += 16u64
+                } else if op == 3u8 {
+                    if pos + 12u64 > cmd_len { break }
+                    let c = if cur_is_vm { vm[opa..opa + 12u64] } else { ls[opa..opa + 12u64] }
+                    let nlod = c[1]
+                    let advanced = false
                     if cur_lod > nlod {
-                        let p = ld_i16x3_x4(ls, vm, cur_is_vm, cur_off)
-                        if lod_pass(ls, r87_72, wc.lod_th_sq, p, m0, m1, m2, m3, cam, z_scale_v, nlod) {
-                            let sz = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(8u32))
-                            if sz != 0u16 {
-                                let ea = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(12u32))
+                        let p = ld_i16x3_x4(c, 0u64)
+                        if !lod_pass(ls, r87_72, wc.lod_th_sq, p, m0, m1, m2, m3, cam, z_scale_v, nlod) {
+                            let sk = std.bytes.load_u16_be(c, 8u64).to_u64()
+                            pos += 12u64 + sk
+                            advanced = true
+                        }
+                    }
+                    if !advanced {
+                        pos += 12u64
+                    }
+                } else if op == 4u8 {
+                    if pos + 16u64 > cmd_len { break }
+                    let c = if cur_is_vm { vm[opa..opa + 16u64] } else { ls[opa..opa + 16u64] }
+                    let nlod = c[1]
+                    let sz = std.bytes.load_u16_be(c, 8u64)
+                    if sz != 0u16 {
+                        if cur_lod > nlod {
+                            let p = ld_i16x3_x4(c, 0u64)
+                            if lod_pass(ls, r87_72, wc.lod_th_sq, p, m0, m1, m2, m3, cam, z_scale_v, nlod) {
+                                let ea = std.bytes.load_u32_be(c, 12u64)
                                 let nsp = push_same(mut stk, sp, ea, sz, nlod, cur_mat)
                                 if nsp != sp {
                                     cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
@@ -1393,9 +1319,35 @@ pub fn native_e3d90_walk_all(
                                 }
                             }
                         } else {
-                            let sz2 = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(20u32))
+                            let ea = std.bytes.load_u32_be(c, 12u64)
+                            let nsp = push_same(mut stk, sp, ea, sz, cur_lod, cur_mat)
+                            if nsp != sp {
+                                cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
+                                sp = nsp
+                            }
+                        }
+                    }
+                    pos += 16u64
+                } else if op == 5u8 {
+                    if pos + 24u64 > cmd_len { break }
+                    let c = if cur_is_vm { vm[opa..opa + 24u64] } else { ls[opa..opa + 24u64] }
+                    let nlod = c[1]
+                    if cur_lod > nlod {
+                        let p = ld_i16x3_x4(c, 0u64)
+                        if lod_pass(ls, r87_72, wc.lod_th_sq, p, m0, m1, m2, m3, cam, z_scale_v, nlod) {
+                            let sz = std.bytes.load_u16_be(c, 8u64)
+                            if sz != 0u16 {
+                                let ea = std.bytes.load_u32_be(c, 12u64)
+                                let nsp = push_same(mut stk, sp, ea, sz, nlod, cur_mat)
+                                if nsp != sp {
+                                    cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
+                                    sp = nsp
+                                }
+                            }
+                        } else {
+                            let sz2 = std.bytes.load_u16_be(c, 20u64)
                             if sz2 != 0u16 {
-                                let ea2 = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(16u32))
+                                let ea2 = std.bytes.load_u32_be(c, 16u64)
                                 let nsp = push_same(mut stk, sp, ea2, sz2, cur_lod, cur_mat)
                                 if nsp != sp {
                                     cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
@@ -1404,9 +1356,9 @@ pub fn native_e3d90_walk_all(
                             }
                         }
                     } else {
-                        let sz = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(8u32))
+                        let sz = std.bytes.load_u16_be(c, 8u64)
                         if sz != 0u16 {
-                            let ea = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(12u32))
+                            let ea = std.bytes.load_u32_be(c, 12u64)
                             let nsp = push_same(mut stk, sp, ea, sz, cur_lod, cur_mat)
                             if nsp != sp {
                                 cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
@@ -1414,259 +1366,255 @@ pub fn native_e3d90_walk_all(
                             }
                         }
                     }
-                    cur_off = cur_off.wrapping_add(24u32)
-                }
-            } else if op == 7u8 {
-                if wc.cache_safe && out_aligned && out_cnt < E3_OUT_CAP {
-                    let start_cnt = out_cnt
-                    let rem = E3_OUT_CAP - out_cnt
-                    let out_off = out_ptr & SPU_LS_MASK
-                    let out_off_cur = out_off
-                    let done_run = false
-                    while !done_run {
-                        let byte2 = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(2u32))
-                        if ((byte2.to_u32() >> 5u32) & draw_mask) != 0u32 {
-                            let idx = (cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(2u32)) & 0x1FFFu16).to_u32()
-                            let d2v = cur_w1.wrapping_add(idx.wrapping_mul(draw_stride))
-                            let ro = out_off_cur.to_u64()
-                            ls[ro] = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(1u32))
-                            ls[ro + 4u64] = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(4u32))
-                            ls[ro + 5u64] = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(5u32))
-                            ls[ro + 6u64] = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(6u32))
-                            ls[ro + 7u64] = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(7u32))
-                            ps3_core.write_be_u32(mut ls, ro + 8u64, d2v)
-                            ps3_core.write_be_u32(mut ls, ro + 12u64, cur_w2)
-                            out_off_cur = out_off_cur.wrapping_add(16u32)
-                            out_cnt = out_cnt.wrapping_add(1u32)
-                            if out_cnt == E3_OUT_CAP {
-                                cur_off = cur_off.wrapping_add(8u32)
-                                done_run = true
+                    pos += 24u64
+                } else if op == 6u8 {
+                    if pos + 24u64 > cmd_len { break }
+                    let c = if cur_is_vm { vm[opa..opa + 24u64] } else { ls[opa..opa + 24u64] }
+                    let bit = c[22].to_u32() & 127u32
+                    let vw: u64 = if (bit & 64u32) != 0u32 { vis_hi } else { vis_lo }
+                    if ((vw >> (bit & 63u32).to_u64()) & 1u64) == 0u64 {
+                        let sz2 = std.bytes.load_u16_be(c, 20u64)
+                        if sz2 != 0u16 {
+                            let ea2 = std.bytes.load_u32_be(c, 16u64)
+                            let nsp = push_same(mut stk, sp, ea2, sz2, cur_lod, cur_mat)
+                            if nsp != sp {
+                                cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
+                                sp = nsp
                             }
                         }
-                        if !done_run {
-                            cur_off = cur_off.wrapping_add(8u32)
-                            if cur_off >= cur_end {
+                        pos += 24u64
+                    } else {
+                        // Fallthrough into opcode 5 LOD dispatch.
+                        let nlod = c[1]
+                        if cur_lod > nlod {
+                            let p = ld_i16x3_x4(c, 0u64)
+                            if lod_pass(ls, r87_72, wc.lod_th_sq, p, m0, m1, m2, m3, cam, z_scale_v, nlod) {
+                                let sz = std.bytes.load_u16_be(c, 8u64)
+                                if sz != 0u16 {
+                                    let ea = std.bytes.load_u32_be(c, 12u64)
+                                    let nsp = push_same(mut stk, sp, ea, sz, nlod, cur_mat)
+                                    if nsp != sp {
+                                        cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
+                                        sp = nsp
+                                    }
+                                }
+                            } else {
+                                let sz2 = std.bytes.load_u16_be(c, 20u64)
+                                if sz2 != 0u16 {
+                                    let ea2 = std.bytes.load_u32_be(c, 16u64)
+                                    let nsp = push_same(mut stk, sp, ea2, sz2, cur_lod, cur_mat)
+                                    if nsp != sp {
+                                        cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
+                                        sp = nsp
+                                    }
+                                }
+                            }
+                        } else {
+                            let sz = std.bytes.load_u16_be(c, 8u64)
+                            if sz != 0u16 {
+                                let ea = std.bytes.load_u32_be(c, 12u64)
+                                let nsp = push_same(mut stk, sp, ea, sz, cur_lod, cur_mat)
+                                if nsp != sp {
+                                    cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
+                                    sp = nsp
+                                }
+                            }
+                        }
+                        pos += 24u64
+                    }
+                } else if op == 7u8 {
+                    if pos + 8u64 > cmd_len { break }
+                    if wc.cache_safe && out_aligned && out_cnt < E3_OUT_CAP {
+                        let start_cnt = out_cnt
+                        let out_off = out_ptr & SPU_LS_MASK
+                        let out_off_cur = out_off
+                        let done_run = false
+                        while !done_run {
+                            if pos + 8u64 > cmd_len {
                                 done_run = true
                             } else {
-                                let next_op = cmd_u8(ls, vm, cur_is_vm, cur_off)
-                                if next_op != 7u8 {
-                                    done_run = true
+                                let ra = cmd_base + pos
+                                let c = if cur_is_vm { vm[ra..ra + 8u64] } else { ls[ra..ra + 8u64] }
+                                let byte2 = c[2]
+                                if ((byte2.to_u32() >> 5u32) & draw_mask) != 0u32 {
+                                    let marker = c[1]
+                                    let idx = (std.bytes.load_u16_be(c, 2u64) & 0x1FFFu16).to_u32()
+                                    let raw4 = std.bytes.load_u32_be(c, 4u64)
+                                    let d2v = cur_w1.wrapping_add(idx.wrapping_mul(draw_stride))
+                                    let ro = out_off_cur.to_u64()
+                                    if ro + 16u64 <= ls.len() {
+                                        emit_draw_rec(mut ls[ro..ro + 16u64], marker, raw4, d2v, cur_w2)
+                                    }
+                                    out_off_cur = out_off_cur.wrapping_add(16u32)
+                                    out_cnt = out_cnt.wrapping_add(1u32)
+                                    if out_cnt == E3_OUT_CAP {
+                                        pos += 8u64
+                                        done_run = true
+                                    }
+                                }
+                                if !done_run {
+                                    pos += 8u64
+                                    if pos >= cmd_len {
+                                        done_run = true
+                                    } else {
+                                        let na = cmd_base + pos
+                                        let next_op = if cur_is_vm { vm[na] } else { ls[na] }
+                                        if next_op != 7u8 {
+                                            done_run = true
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                    out_ptr = out_ptr.wrapping_add((out_cnt.wrapping_sub(start_cnt)) << 4u32)
-                } else {
-                    let byte2 = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(2u32))
-                    if ((byte2.to_u32() >> 5u32) & draw_mask) != 0u32 {
-                        if out_cnt >= E3_OUT_CAP {
-                            // Native callback-free flush boundary: count the flush,
-                            // reset the LS output window to r104, and reload cache.
-                            flush_count = flush_count.wrapping_add(1u32)
-                            out_ptr = r104
-                            out_cnt = 0u32
-                            out_aligned = (out_ptr & 15u32) == 0u32
-                            load_cache(ls, bsp_root, r87_72, r104, out_ptr, out_cnt, mut wc)
-                            if has_pref && !pref_ok {
-                                let pref_asz = pref_sz.to_u32().wrapping_add(15u32) & 0x1FFF0u32
-                                pref_ok = pref_sz != 0u16 && ea_ok_cached(pref_ea, pref_asz, mut cached_pg, vm_len)
-                            }
-                        }
-                        let dst = out_ptr & SPU_LS_MASK
-                        let idx = (cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(2u32)) & 0x1FFFu16).to_u32()
-                        let d2v = cur_w1.wrapping_add(idx.wrapping_mul(draw_stride))
-                        ls_wr_u8(mut ls, dst, cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(1u32)))
-                        if out_aligned {
-                            let d64 = dst.to_u64()
-                            ls[d64 + 4u64] = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(4u32))
-                            ls[d64 + 5u64] = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(5u32))
-                            ls[d64 + 6u64] = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(6u32))
-                            ls[d64 + 7u64] = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(7u32))
-                            ps3_core.write_be_u32(mut ls, d64 + 8u64, d2v)
-                            ps3_core.write_be_u32(mut ls, d64 + 12u64, cur_w2)
-                        } else {
-                            ls_wr_u8(mut ls, dst.wrapping_add(4u32), cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(4u32)))
-                            ls_wr_u8(mut ls, dst.wrapping_add(5u32), cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(5u32)))
-                            ls_wr_u8(mut ls, dst.wrapping_add(6u32), cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(6u32)))
-                            ls_wr_u8(mut ls, dst.wrapping_add(7u32), cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(7u32)))
-                            ls_wr_u8(mut ls, dst.wrapping_add(8u32), (d2v >> 24u32).to_u8())
-                            ls_wr_u8(mut ls, dst.wrapping_add(9u32), (d2v >> 16u32).to_u8())
-                            ls_wr_u8(mut ls, dst.wrapping_add(10u32), (d2v >> 8u32).to_u8())
-                            ls_wr_u8(mut ls, dst.wrapping_add(11u32), d2v.to_u8())
-                            ls_wr_u8(mut ls, dst.wrapping_add(12u32), (cur_w2 >> 24u32).to_u8())
-                            ls_wr_u8(mut ls, dst.wrapping_add(13u32), (cur_w2 >> 16u32).to_u8())
-                            ls_wr_u8(mut ls, dst.wrapping_add(14u32), (cur_w2 >> 8u32).to_u8())
-                            ls_wr_u8(mut ls, dst.wrapping_add(15u32), cur_w2.to_u8())
-                        }
-                        if !wc.cache_safe {
-                            load_cache(
-                                ls, bsp_root, r87_72, r104,
-                                out_ptr.wrapping_add(16u32), out_cnt.wrapping_add(1u32), mut wc,
-                            )
-                        }
-                        out_ptr = out_ptr.wrapping_add(16u32)
-                        out_cnt = out_cnt.wrapping_add(1u32)
-                    }
-                    cur_off = cur_off.wrapping_add(8u32)
-                }
-            } else if op == 8u8 || op == 9u8 {
-                cur_off = cur_off.wrapping_add(8u32)
-            } else if op == 10u8 {
-                if op10_visible(
-                    ls, vm, cur_is_vm, cur_off, r99, r100, r101, r107_w0,
-                    m0, m1, m2, m3,
-                ) {
-                    let sz = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(2u32))
-                    if sz != 0u16 {
-                        let ea = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(4u32))
-                        let nsp = push_same(mut stk, sp, ea, sz, cur_lod, cur_mat)
-                        if nsp != sp {
-                            cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
-                            sp = nsp
-                        }
-                    }
-                }
-                cur_off = cur_off.wrapping_add(24u32)
-            } else if op == 11u8 {
-                let sz32 = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(8u32))
-                if sz32 != 0u32 && sp < 512u32 {
-                    let v0 = xfq_f32x4(cmd_ld_f32x4_be(ls, vm, cur_is_vm, cur_off.wrapping_add(24u32)))
-                    let v1 = xfq_f32x4(cmd_ld_f32x4_be(ls, vm, cur_is_vm, cur_off.wrapping_add(40u32)))
-                    let v2 = xfq_f32x4(cmd_ld_f32x4_be(ls, vm, cur_is_vm, cur_off.wrapping_add(56u32)))
-                    let va = std.simd.f32x4.to_array(v0)
-                    let vb = std.simd.f32x4.to_array(v1)
-                    let vc = std.simd.f32x4.to_array(v2)
-                    let c0x = std.simd.f32x4.splat(va[0])
-                    let c0y = std.simd.f32x4.splat(va[1])
-                    let c0z = std.simd.f32x4.splat(va[2])
-                    let c1x = std.simd.f32x4.splat(va[3])
-                    let c1y = std.simd.f32x4.splat(vb[0])
-                    let c1z = std.simd.f32x4.splat(vb[1])
-                    let c2x = std.simd.f32x4.splat(vb[2])
-                    let c2y = std.simd.f32x4.splat(vb[3])
-                    let c2z = std.simd.f32x4.splat(vc[0])
-                    let c3x = std.simd.f32x4.splat(vc[1])
-                    let c3y = std.simd.f32x4.splat(vc[2])
-                    let c3z = std.simd.f32x4.splat(vc[3])
-
-                    let nm0 = std.simd.f32x4.fma(
-                        m2, c0z, std.simd.f32x4.fma(m1, c0y, std.simd.f32x4.mul(m0, c0x)),
-                    )
-                    let nm1 = std.simd.f32x4.fma(
-                        m2, c1z, std.simd.f32x4.fma(m1, c1y, std.simd.f32x4.mul(m0, c1x)),
-                    )
-                    let nm2 = std.simd.f32x4.fma(
-                        m2, c2z, std.simd.f32x4.fma(m1, c2y, std.simd.f32x4.mul(m0, c2x)),
-                    )
-                    let nm3 = std.simd.f32x4.add(
-                        std.simd.f32x4.fma(
-                            m2, c3z, std.simd.f32x4.fma(m1, c3y, std.simd.f32x4.mul(m0, c3x)),
-                        ),
-                        m3,
-                    )
-                    let mid = mat_hi.to_u16()
-                    if mat_free_sp > 0u32 {
-                        mat_free_sp = mat_free_sp.wrapping_sub(1u32)
-                        mid = mat_free[mat_free_sp.to_u64()]
+                        out_ptr = out_ptr.wrapping_add((out_cnt.wrapping_sub(start_cnt)) << 4u32)
                     } else {
-                        mat_hi = mat_hi.wrapping_add(1u32)
-                    }
-                    mat_frame_store(mut mat_pool, mid.to_u64(), nm0, nm1, nm2, nm3)
-                    mat_w[mid.to_u64()].w1 = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(16u32))
-                    mat_w[mid.to_u64()].w2 = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(20u32))
-                    mat_ref[mid.to_u64()] = 1u16
-                    let si = sp.to_u64()
-                    stk.ea[si] = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(4u32))
-                    stk.sz[si] = sz32.to_u16()
-                    stk.lod[si] = cur_lod
-                    stk.mat[si] = mid
-                    sp = sp.wrapping_add(1u32)
-                }
-                cur_off = cur_off.wrapping_add(72u32)
-            } else if op == 12u8 {
-                let nlod = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(1u32))
-                let sz = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(2u32))
-                if sz != 0u16 {
-                    if cur_lod > nlod {
-                        let p = ld_f3_xfq(ls, vm, cur_is_vm, cur_off)
-                        if lod_pass(ls, r87_72, wc.lod_th_sq, p, m0, m1, m2, m3, cam, z_scale_v, nlod) {
-                            let ea = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(4u32))
-                            let nsp = push_same(mut stk, sp, ea, sz, nlod, cur_mat)
-                            if nsp != sp {
-                                cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
-                                sp = nsp
+                        let ra = cmd_base + pos
+                        let c = if cur_is_vm { vm[ra..ra + 8u64] } else { ls[ra..ra + 8u64] }
+                        let byte2 = c[2]
+                        if ((byte2.to_u32() >> 5u32) & draw_mask) != 0u32 {
+                            let marker = c[1]
+                            let idx = (std.bytes.load_u16_be(c, 2u64) & 0x1FFFu16).to_u32()
+                            let raw4 = std.bytes.load_u32_be(c, 4u64)
+                            let rb0 = (raw4 >> 24u32).to_u8()
+                            let rb1 = (raw4 >> 16u32).to_u8()
+                            let rb2 = (raw4 >> 8u32).to_u8()
+                            let rb3 = raw4.to_u8()
+                            if out_cnt >= E3_OUT_CAP {
+                                // Native callback-free flush boundary: count the flush,
+                                // reset the LS output window to r104, and reload cache.
+                                flush_count = flush_count.wrapping_add(1u32)
+                                out_ptr = r104
+                                out_cnt = 0u32
+                                out_aligned = (out_ptr & 15u32) == 0u32
+                                load_cache(ls, bsp_root, r87_72, r104, out_ptr, out_cnt, mut wc)
+                                if has_pref && !pref_ok {
+                                    let pref_asz = pref_sz.to_u32().wrapping_add(15u32) & 0x1FFF0u32
+                                    pref_ok = pref_sz != 0u16 && ea_ok_cached(pref_ea, pref_asz, mut cached_pg, vm_len)
+                                }
                             }
+                            let dst = out_ptr & SPU_LS_MASK
+                            let d2v = cur_w1.wrapping_add(idx.wrapping_mul(draw_stride))
+                            if out_aligned {
+                                let d64 = dst.to_u64()
+                                if d64 + 16u64 <= ls.len() {
+                                    emit_draw_rec(mut ls[d64..d64 + 16u64], marker, raw4, d2v, cur_w2)
+                                } else {
+                                    ls_wr_u8(mut ls, dst, marker)
+                                }
+                            } else {
+                                ls_wr_u8(mut ls, dst, marker)
+                                ls_wr_u8(mut ls, dst.wrapping_add(4u32), rb0)
+                                ls_wr_u8(mut ls, dst.wrapping_add(5u32), rb1)
+                                ls_wr_u8(mut ls, dst.wrapping_add(6u32), rb2)
+                                ls_wr_u8(mut ls, dst.wrapping_add(7u32), rb3)
+                                ls_wr_u8(mut ls, dst.wrapping_add(8u32), (d2v >> 24u32).to_u8())
+                                ls_wr_u8(mut ls, dst.wrapping_add(9u32), (d2v >> 16u32).to_u8())
+                                ls_wr_u8(mut ls, dst.wrapping_add(10u32), (d2v >> 8u32).to_u8())
+                                ls_wr_u8(mut ls, dst.wrapping_add(11u32), d2v.to_u8())
+                                ls_wr_u8(mut ls, dst.wrapping_add(12u32), (cur_w2 >> 24u32).to_u8())
+                                ls_wr_u8(mut ls, dst.wrapping_add(13u32), (cur_w2 >> 16u32).to_u8())
+                                ls_wr_u8(mut ls, dst.wrapping_add(14u32), (cur_w2 >> 8u32).to_u8())
+                                ls_wr_u8(mut ls, dst.wrapping_add(15u32), cur_w2.to_u8())
+                            }
+                            if !wc.cache_safe {
+                                load_cache(
+                                    ls, bsp_root, r87_72, r104,
+                                    out_ptr.wrapping_add(16u32), out_cnt.wrapping_add(1u32), mut wc,
+                                )
+                            }
+                            out_ptr = out_ptr.wrapping_add(16u32)
+                            out_cnt = out_cnt.wrapping_add(1u32)
                         }
-                    } else {
-                        let ea = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(4u32))
-                        let nsp = push_same(mut stk, sp, ea, sz, cur_lod, cur_mat)
-                        if nsp != sp {
-                            cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
-                            sp = nsp
-                        }
+                        pos += 8u64
                     }
-                }
-                cur_off = cur_off.wrapping_add(20u32)
-            } else if op == 13u8 {
-                let nlod = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(1u32))
-                if cur_lod > nlod {
-                    let p = ld_f3_xfq(ls, vm, cur_is_vm, cur_off)
-                    if lod_pass(ls, r87_72, wc.lod_th_sq, p, m0, m1, m2, m3, cam, z_scale_v, nlod) {
-                        let sz = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(2u32))
+                } else if op == 8u8 || op == 9u8 {
+                    pos += 8u64
+                } else if op == 10u8 {
+                    if pos + 24u64 > cmd_len { break }
+                    let c = if cur_is_vm { vm[opa..opa + 24u64] } else { ls[opa..opa + 24u64] }
+                    if op10_visible(
+                        c, 0u64, r99, r100, r101, r107_w0,
+                        m0, m1, m2, m3,
+                    ) {
+                        let sz = std.bytes.load_u16_be(c, 2u64)
                         if sz != 0u16 {
-                            let ea = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(4u32))
-                            let nsp = push_same(mut stk, sp, ea, sz, nlod, cur_mat)
-                            if nsp != sp {
-                                cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
-                                sp = nsp
-                            }
-                        }
-                    } else {
-                        let sz2 = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(24u32))
-                        if sz2 != 0u16 {
-                            let ea2 = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(20u32))
-                            let nsp = push_same(mut stk, sp, ea2, sz2, cur_lod, cur_mat)
+                            let ea = std.bytes.load_u32_be(c, 4u64)
+                            let nsp = push_same(mut stk, sp, ea, sz, cur_lod, cur_mat)
                             if nsp != sp {
                                 cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
                                 sp = nsp
                             }
                         }
                     }
-                } else {
-                    let sz = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(2u32))
+                    pos += 24u64
+                } else if op == 11u8 {
+                    if pos + 72u64 > cmd_len { break }
+                    let c = if cur_is_vm { vm[opa..opa + 72u64] } else { ls[opa..opa + 72u64] }
+                    let sz32 = std.bytes.load_u32_be(c, 8u64)
+                    if sz32 != 0u32 && sp < 512u32 {
+                        let v0 = xfq_f32x4(cmd_ld_f32x4_be(c, 24u64))
+                        let v1 = xfq_f32x4(cmd_ld_f32x4_be(c, 40u64))
+                        let v2 = xfq_f32x4(cmd_ld_f32x4_be(c, 56u64))
+                        let va = std.simd.f32x4.to_array(v0)
+                        let vb = std.simd.f32x4.to_array(v1)
+                        let vc = std.simd.f32x4.to_array(v2)
+                        let c0x = std.simd.f32x4.splat(va[0])
+                        let c0y = std.simd.f32x4.splat(va[1])
+                        let c0z = std.simd.f32x4.splat(va[2])
+                        let c1x = std.simd.f32x4.splat(va[3])
+                        let c1y = std.simd.f32x4.splat(vb[0])
+                        let c1z = std.simd.f32x4.splat(vb[1])
+                        let c2x = std.simd.f32x4.splat(vb[2])
+                        let c2y = std.simd.f32x4.splat(vb[3])
+                        let c2z = std.simd.f32x4.splat(vc[0])
+                        let c3x = std.simd.f32x4.splat(vc[1])
+                        let c3y = std.simd.f32x4.splat(vc[2])
+                        let c3z = std.simd.f32x4.splat(vc[3])
+
+                        let nm0 = std.simd.f32x4.fma(
+                            m2, c0z, std.simd.f32x4.fma(m1, c0y, std.simd.f32x4.mul(m0, c0x)),
+                        )
+                        let nm1 = std.simd.f32x4.fma(
+                            m2, c1z, std.simd.f32x4.fma(m1, c1y, std.simd.f32x4.mul(m0, c1x)),
+                        )
+                        let nm2 = std.simd.f32x4.fma(
+                            m2, c2z, std.simd.f32x4.fma(m1, c2y, std.simd.f32x4.mul(m0, c2x)),
+                        )
+                        let nm3 = std.simd.f32x4.add(
+                            std.simd.f32x4.fma(
+                                m2, c3z, std.simd.f32x4.fma(m1, c3y, std.simd.f32x4.mul(m0, c3x)),
+                            ),
+                            m3,
+                        )
+                        let mid = mat_hi.to_u16()
+                        if mat_free_sp > 0u32 {
+                            mat_free_sp = mat_free_sp.wrapping_sub(1u32)
+                            mid = mat_free[mat_free_sp.to_u64()]
+                        } else {
+                            mat_hi = mat_hi.wrapping_add(1u32)
+                        }
+                        mat_frame_store(mut mat_pool_a, mut mat_pool_b, mid.to_u64(), nm0, nm1, nm2, nm3)
+                        mat_w[mid.to_u64()].w1 = std.bytes.load_u32_be(c, 16u64)
+                        mat_w[mid.to_u64()].w2 = std.bytes.load_u32_be(c, 20u64)
+                        mat_ref[mid.to_u64()] = 1u16
+                        let si = sp.to_u64()
+                        stk.ea[si] = std.bytes.load_u32_be(c, 4u64)
+                        stk.sz[si] = sz32.to_u16()
+                        stk.lod[si] = cur_lod
+                        stk.mat[si] = mid
+                        sp = sp.wrapping_add(1u32)
+                    }
+                    pos += 72u64
+                } else if op == 12u8 {
+                    if pos + 20u64 > cmd_len { break }
+                    let c = if cur_is_vm { vm[opa..opa + 20u64] } else { ls[opa..opa + 20u64] }
+                    let nlod = c[1]
+                    let sz = std.bytes.load_u16_be(c, 2u64)
                     if sz != 0u16 {
-                        let ea = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(4u32))
-                        let nsp = push_same(mut stk, sp, ea, sz, cur_lod, cur_mat)
-                        if nsp != sp {
-                            cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
-                            sp = nsp
-                        }
-                    }
-                }
-                cur_off = cur_off.wrapping_add(28u32)
-            } else if op == 14u8 {
-                let bit = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(26u32)).to_u32() & 127u32
-                let vw: u64 = if (bit & 64u32) != 0u32 { vis_hi } else { vis_lo }
-                if ((vw >> (bit & 63u32).to_u64()) & 1u64) == 0u64 {
-                    let sz2 = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(24u32))
-                    if sz2 != 0u16 {
-                        let ea2 = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(20u32))
-                        let nsp = push_same(mut stk, sp, ea2, sz2, cur_lod, cur_mat)
-                        if nsp != sp {
-                            cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
-                            sp = nsp
-                        }
-                    }
-                    cur_off = cur_off.wrapping_add(28u32)
-                } else {
-                    // Fallthrough into opcode 13 LOD dispatch.
-                    let nlod = cmd_u8(ls, vm, cur_is_vm, cur_off.wrapping_add(1u32))
-                    if cur_lod > nlod {
-                        let p = ld_f3_xfq(ls, vm, cur_is_vm, cur_off)
-                        if lod_pass(ls, r87_72, wc.lod_th_sq, p, m0, m1, m2, m3, cam, z_scale_v, nlod) {
-                            let sz = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(2u32))
-                            if sz != 0u16 {
-                                let ea = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(4u32))
+                        if cur_lod > nlod {
+                            let p = ld_f3_xfq(c, 0u64)
+                            if lod_pass(ls, r87_72, wc.lod_th_sq, p, m0, m1, m2, m3, cam, z_scale_v, nlod) {
+                                let ea = std.bytes.load_u32_be(c, 4u64)
                                 let nsp = push_same(mut stk, sp, ea, sz, nlod, cur_mat)
                                 if nsp != sp {
                                     cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
@@ -1674,9 +1622,35 @@ pub fn native_e3d90_walk_all(
                                 }
                             }
                         } else {
-                            let sz2 = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(24u32))
+                            let ea = std.bytes.load_u32_be(c, 4u64)
+                            let nsp = push_same(mut stk, sp, ea, sz, cur_lod, cur_mat)
+                            if nsp != sp {
+                                cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
+                                sp = nsp
+                            }
+                        }
+                    }
+                    pos += 20u64
+                } else if op == 13u8 {
+                    if pos + 28u64 > cmd_len { break }
+                    let c = if cur_is_vm { vm[opa..opa + 28u64] } else { ls[opa..opa + 28u64] }
+                    let nlod = c[1]
+                    if cur_lod > nlod {
+                        let p = ld_f3_xfq(c, 0u64)
+                        if lod_pass(ls, r87_72, wc.lod_th_sq, p, m0, m1, m2, m3, cam, z_scale_v, nlod) {
+                            let sz = std.bytes.load_u16_be(c, 2u64)
+                            if sz != 0u16 {
+                                let ea = std.bytes.load_u32_be(c, 4u64)
+                                let nsp = push_same(mut stk, sp, ea, sz, nlod, cur_mat)
+                                if nsp != sp {
+                                    cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
+                                    sp = nsp
+                                }
+                            }
+                        } else {
+                            let sz2 = std.bytes.load_u16_be(c, 24u64)
                             if sz2 != 0u16 {
-                                let ea2 = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(20u32))
+                                let ea2 = std.bytes.load_u32_be(c, 20u64)
                                 let nsp = push_same(mut stk, sp, ea2, sz2, cur_lod, cur_mat)
                                 if nsp != sp {
                                     cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
@@ -1685,9 +1659,9 @@ pub fn native_e3d90_walk_all(
                             }
                         }
                     } else {
-                        let sz = cmd_u16(ls, vm, cur_is_vm, cur_off.wrapping_add(2u32))
+                        let sz = std.bytes.load_u16_be(c, 2u64)
                         if sz != 0u16 {
-                            let ea = cmd_u32(ls, vm, cur_is_vm, cur_off.wrapping_add(4u32))
+                            let ea = std.bytes.load_u32_be(c, 4u64)
                             let nsp = push_same(mut stk, sp, ea, sz, cur_lod, cur_mat)
                             if nsp != sp {
                                 cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
@@ -1695,17 +1669,72 @@ pub fn native_e3d90_walk_all(
                             }
                         }
                     }
-                    cur_off = cur_off.wrapping_add(28u32)
-                }
-            } else {
-                let sk = ps3_core.read_be_u32(
-                    ls,
-                    (0x8030u32.wrapping_add(op.to_u32() << 2u32) & SPU_LS_MASK).to_u64(),
-                )
-                if sk == 0u32 {
-                    cur_off = cur_end
+                    pos += 28u64
+                } else if op == 14u8 {
+                    if pos + 28u64 > cmd_len { break }
+                    let c = if cur_is_vm { vm[opa..opa + 28u64] } else { ls[opa..opa + 28u64] }
+                    let bit = c[26].to_u32() & 127u32
+                    let vw: u64 = if (bit & 64u32) != 0u32 { vis_hi } else { vis_lo }
+                    if ((vw >> (bit & 63u32).to_u64()) & 1u64) == 0u64 {
+                        let sz2 = std.bytes.load_u16_be(c, 24u64)
+                        if sz2 != 0u16 {
+                            let ea2 = std.bytes.load_u32_be(c, 20u64)
+                            let nsp = push_same(mut stk, sp, ea2, sz2, cur_lod, cur_mat)
+                            if nsp != sp {
+                                cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
+                                sp = nsp
+                            }
+                        }
+                        pos += 28u64
+                    } else {
+                        // Fallthrough into opcode 13 LOD dispatch.
+                        let nlod = c[1]
+                        if cur_lod > nlod {
+                            let p = ld_f3_xfq(c, 0u64)
+                            if lod_pass(ls, r87_72, wc.lod_th_sq, p, m0, m1, m2, m3, cam, z_scale_v, nlod) {
+                                let sz = std.bytes.load_u16_be(c, 2u64)
+                                if sz != 0u16 {
+                                    let ea = std.bytes.load_u32_be(c, 4u64)
+                                    let nsp = push_same(mut stk, sp, ea, sz, nlod, cur_mat)
+                                    if nsp != sp {
+                                        cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
+                                        sp = nsp
+                                    }
+                                }
+                            } else {
+                                let sz2 = std.bytes.load_u16_be(c, 24u64)
+                                if sz2 != 0u16 {
+                                    let ea2 = std.bytes.load_u32_be(c, 20u64)
+                                    let nsp = push_same(mut stk, sp, ea2, sz2, cur_lod, cur_mat)
+                                    if nsp != sp {
+                                        cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
+                                        sp = nsp
+                                    }
+                                }
+                            }
+                        } else {
+                            let sz = std.bytes.load_u16_be(c, 2u64)
+                            if sz != 0u16 {
+                                let ea = std.bytes.load_u32_be(c, 4u64)
+                                let nsp = push_same(mut stk, sp, ea, sz, cur_lod, cur_mat)
+                                if nsp != sp {
+                                    cur_mat_ref = cur_mat_ref.wrapping_add(1u32)
+                                    sp = nsp
+                                }
+                            }
+                        }
+                        pos += 28u64
+                    }
                 } else {
-                    cur_off = cur_off.wrapping_add(sk)
+                    let sk = ps3_core.read_be_u32(
+                        ls,
+                        (0x8030u32.wrapping_add(op.to_u32() << 2u32) & SPU_LS_MASK).to_u64(),
+                    )
+                    if sk == 0u32 {
+                        pos = cmd_len
+                    } else {
+                        pos += sk.to_u64()
+                    }
                 }
             }
         }
@@ -1763,16 +1792,16 @@ pub fn native_e3d90_walk_all(
             }
             cur_mat = next_mat
             cur_mat_ref = mat_ref[next_mat.to_u64()].to_u32()
-            let mf = mat_pool[next_mat.to_u64()]
-            m0 = mf.m0
-            m1 = mf.m1
-            m2 = mf.m2
-            m3 = mf.m3
-            am0 = mf.am0
-            am1 = mf.am1
-            am2 = mf.am2
-            mat_fin = mf.mat_fin
-            cur_w1 = mat_w[next_mat.to_u64()].w1
+            let ni = next_mat.to_u64()
+            m0 = mat_pool_a[ni].m0
+            m1 = mat_pool_a[ni].m1
+            m2 = mat_pool_a[ni].m2
+            m3 = mat_pool_b[ni].m3
+            am0 = mat_pool_b[ni].am0
+            am1 = mat_pool_b[ni].am1
+            am2 = mat_pool_b[ni].am2
+            mat_fin = mat_pool_a[ni].mat_fin
+            cur_w1 = mat_w[ni].w1
             cur_w2 = mat_w[next_mat.to_u64()].w2
         } else {
             cur_mat_ref = cur_mat_ref.wrapping_sub(1u32)
@@ -1781,13 +1810,13 @@ pub fn native_e3d90_walk_all(
         if !next_ok {
             cur_is_vm = false
             cur_off = 0u32
-            cur_end = 0u32
+            cur_sz = 0u32
             continue
         }
         cur_lod = next_lod
         cur_is_vm = true
         cur_off = next_ea
-        cur_end = next_ea.wrapping_add(next_sz.to_u32())
+        cur_sz = next_sz.to_u32()
     }
 
     state_set(mut out_state, STATE_OUT_PTR, out_ptr)

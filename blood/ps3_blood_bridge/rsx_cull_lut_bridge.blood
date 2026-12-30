@@ -1,0 +1,316 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn bridge for the portable, GPU-agnostic RSX
+// occlusion-culling, 3D-LUT/HDR10, shadow-PCF/VSM and SHA-256 kernels in
+// ps3_rsx_backend and ps3_hle_system.
+//
+// C/C++ callers fetch the hidden @c_fn pointers once at init via
+// blood_rsx_cull_fast_kernel_addr(slot) and call them directly on the hot
+// path, bypassing the trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks) that @export entries keep.
+//
+// Slot table (blood_rsx_cull_fast_kernel_count() == 12):
+//   0  blood_rsx3_occ_clear_depth_f32x4_fast       ps3_rsx_backend.native_rsx_occ_clear_depth_f32x4
+//   1  blood_rsx3_occ_raster_rect_min_z_fast       ps3_rsx_backend.native_rsx_occ_raster_rect_min_z
+//   2  blood_rsx3_occ_project_aabb_ndc_fast        ps3_rsx_backend.native_rsx_occ_project_aabb_ndc
+//   3  blood_rsx3_occ_test_rects_batch_fast        ps3_rsx_backend.native_rsx_occ_test_rects_batch
+//   4  blood_rsx3_apply_3dlut_trilinear_rgba8_fast ps3_rsx_backend.native_rsx_apply_3dlut_trilinear_rgba8
+//   5  blood_rsx3_rec709_to_rec2020_batch_fast     ps3_rsx_backend.native_rsx_rec709_to_rec2020_batch
+//   6  blood_rsx3_pq_st2084_encode_batch_fast      ps3_rsx_backend.native_rsx_pq_st2084_encode_batch
+//   7  blood_rsx3_build_gamma_lut_u8_fast          ps3_rsx_backend.native_rsx_build_gamma_lut_u8
+//   8  blood_rsx3_gaussian_weights_1d_fast         ps3_rsx_backend.native_rsx_gaussian_weights_1d
+//   9  blood_rsx3_separable_blur_r32f_row_fast     ps3_rsx_backend.native_rsx_separable_blur_r32f_row
+//  10  blood_rsx3_vsm_pack_moments_f32x4_fast      ps3_rsx_backend.native_rsx_vsm_pack_moments_f32x4
+//  11  blood_rsx3_sys_sha256_hash_fast             ps3_hle_system.native_sys_sha256_hash
+// ============================================================================
+
+extern service RsxCullLutFastKernels {
+    @c_symbol("blood_rsx3_occ_clear_depth_f32x4_fast")
+    fn occ_clear_depth_f32x4_fast() -> std.ffi.CFn<fn(mut [f32], u32, u32, f32) -> i32>
+    @c_symbol("blood_rsx3_occ_raster_rect_min_z_fast")
+    fn occ_raster_rect_min_z_fast() -> std.ffi.CFn<fn(mut [f32], u32, u32, i32, i32, i32, i32, f32) -> i32>
+    @c_symbol("blood_rsx3_occ_project_aabb_ndc_fast")
+    fn occ_project_aabb_ndc_fast() -> std.ffi.CFn<fn([f32], [f32], u32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx3_occ_test_rects_batch_fast")
+    fn occ_test_rects_batch_fast() -> std.ffi.CFn<fn([f32], u32, u32, [f32], u32, mut [u8]) -> i32>
+    @c_symbol("blood_rsx3_apply_3dlut_trilinear_rgba8_fast")
+    fn apply_3dlut_trilinear_rgba8_fast() -> std.ffi.CFn<fn([u8], u32, [f32], u32, mut [u8]) -> i32>
+    @c_symbol("blood_rsx3_rec709_to_rec2020_batch_fast")
+    fn rec709_to_rec2020_batch_fast() -> std.ffi.CFn<fn([f32], u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx3_pq_st2084_encode_batch_fast")
+    fn pq_st2084_encode_batch_fast() -> std.ffi.CFn<fn([f32], u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx3_build_gamma_lut_u8_fast")
+    fn build_gamma_lut_u8_fast() -> std.ffi.CFn<fn(f32, f32, f32, mut [u8]) -> i32>
+    @c_symbol("blood_rsx3_gaussian_weights_1d_fast")
+    fn gaussian_weights_1d_fast() -> std.ffi.CFn<fn(u32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx3_separable_blur_r32f_row_fast")
+    fn separable_blur_r32f_row_fast() -> std.ffi.CFn<fn([f32], u32, [f32], u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx3_vsm_pack_moments_f32x4_fast")
+    fn vsm_pack_moments_f32x4_fast() -> std.ffi.CFn<fn([f32], [f32], [f32], u32, mut [f32], mut [f32]) -> i32>
+    @c_symbol("blood_rsx3_sys_sha256_hash_fast")
+    fn sys_sha256_hash_fast() -> std.ffi.CFn<fn([u8], u32, mut [u8]) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: Hi-Z occlusion depth clear, rect stamp, AABB project & test
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx3_occ_clear_depth_f32x4_fast", signal_safe: true)
+pub fn blood_rsx3_occ_clear_depth_f32x4_fast_impl(
+    mut depth_buf: [f32],
+    width: u32,
+    height: u32,
+    clear_z: f32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_occ_clear_depth_f32x4(
+        mut depth_buf,
+        width,
+        height,
+        clear_z,
+    )
+}
+
+@c_fn("blood_rsx3_occ_raster_rect_min_z_fast", signal_safe: true)
+pub fn blood_rsx3_occ_raster_rect_min_z_fast_impl(
+    mut depth_buf: [f32],
+    width: u32,
+    height: u32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    occluder_max_z: f32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_occ_raster_rect_min_z(
+        mut depth_buf,
+        width,
+        height,
+        x0,
+        y0,
+        x1,
+        y1,
+        occluder_max_z,
+    )
+}
+
+@c_fn("blood_rsx3_occ_project_aabb_ndc_fast", signal_safe: true)
+pub fn blood_rsx3_occ_project_aabb_ndc_fast_impl(
+    aabb6: [f32],
+    mvp16: [f32],
+    width: u32,
+    height: u32,
+    mut out_rect_z: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_occ_project_aabb_ndc(
+        aabb6,
+        mvp16,
+        width,
+        height,
+        mut out_rect_z,
+    )
+}
+
+@c_fn("blood_rsx3_occ_test_rects_batch_fast", signal_safe: true)
+pub fn blood_rsx3_occ_test_rects_batch_fast_impl(
+    depth_buf: [f32],
+    width: u32,
+    height: u32,
+    rects5: [f32],
+    count: u32,
+    mut out_vis: [u8],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_occ_test_rects_batch(
+        depth_buf,
+        width,
+        height,
+        rects5,
+        count,
+        mut out_vis,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: 3D LUT, gamut matrix, PQ HDR10 OETF & gamma LUT
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx3_apply_3dlut_trilinear_rgba8_fast", signal_safe: true)
+pub fn blood_rsx3_apply_3dlut_trilinear_rgba8_fast_impl(
+    src_rgba: [u8],
+    pixel_count: u32,
+    lut_rgb_f32: [f32],
+    lut_dim: u32,
+    mut dst_rgba: [u8],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_apply_3dlut_trilinear_rgba8(
+        src_rgba,
+        pixel_count,
+        lut_rgb_f32,
+        lut_dim,
+        mut dst_rgba,
+    )
+}
+
+@c_fn("blood_rsx3_rec709_to_rec2020_batch_fast", signal_safe: true)
+pub fn blood_rsx3_rec709_to_rec2020_batch_fast_impl(
+    src_rgb: [f32],
+    pixel_count: u32,
+    mut dst_rgb: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_rec709_to_rec2020_batch(
+        src_rgb,
+        pixel_count,
+        mut dst_rgb,
+    )
+}
+
+@c_fn("blood_rsx3_pq_st2084_encode_batch_fast", signal_safe: true)
+pub fn blood_rsx3_pq_st2084_encode_batch_fast_impl(
+    linear_nits: [f32],
+    count: u32,
+    mut out_pq: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_pq_st2084_encode_batch(
+        linear_nits,
+        count,
+        mut out_pq,
+    )
+}
+
+@c_fn("blood_rsx3_build_gamma_lut_u8_fast", signal_safe: true)
+pub fn blood_rsx3_build_gamma_lut_u8_fast_impl(
+    gamma: f32,
+    brightness: f32,
+    contrast: f32,
+    mut out_lut: [u8],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_build_gamma_lut_u8(
+        gamma,
+        brightness,
+        contrast,
+        mut out_lut,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: shadow PCF/VSM Gaussian weights, blur row & moments
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx3_gaussian_weights_1d_fast", signal_safe: true)
+pub fn blood_rsx3_gaussian_weights_1d_fast_impl(
+    radius: u32,
+    sigma: f32,
+    mut out_weights: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_gaussian_weights_1d(
+        radius,
+        sigma,
+        mut out_weights,
+    )
+}
+
+@c_fn("blood_rsx3_separable_blur_r32f_row_fast", signal_safe: true)
+pub fn blood_rsx3_separable_blur_r32f_row_fast_impl(
+    src: [f32],
+    width: u32,
+    weights: [f32],
+    radius: u32,
+    mut dst: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_separable_blur_r32f_row(
+        src,
+        width,
+        weights,
+        radius,
+        mut dst,
+    )
+}
+
+@c_fn("blood_rsx3_vsm_pack_moments_f32x4_fast", signal_safe: true)
+pub fn blood_rsx3_vsm_pack_moments_f32x4_fast_impl(
+    depth: [f32],
+    ddx: [f32],
+    ddy: [f32],
+    count: u32,
+    mut out_m1: [f32],
+    mut out_m2: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_vsm_pack_moments_f32x4(
+        depth,
+        ddx,
+        ddy,
+        count,
+        mut out_m1,
+        mut out_m2,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_system: FIPS 180-4 SHA-256
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx3_sys_sha256_hash_fast", signal_safe: true)
+pub fn blood_rsx3_sys_sha256_hash_fast_impl(
+    data: [u8],
+    len: u32,
+    mut out_digest32: [u8],
+) -> i32 {
+    ps3_hle_system.native_sys_sha256_hash(data, len, mut out_digest32)
+}
+
+@export("blood_rsx_cull_fast_kernel_addr")
+pub fn blood_rsx_cull_fast_kernel_addr(slot: u32) -> u64 needs { RsxCullLutFastKernels } {
+    match slot {
+        0u32 => RsxCullLutFastKernels.occ_clear_depth_f32x4_fast().raw(),
+        1u32 => RsxCullLutFastKernels.occ_raster_rect_min_z_fast().raw(),
+        2u32 => RsxCullLutFastKernels.occ_project_aabb_ndc_fast().raw(),
+        3u32 => RsxCullLutFastKernels.occ_test_rects_batch_fast().raw(),
+        4u32 => RsxCullLutFastKernels.apply_3dlut_trilinear_rgba8_fast().raw(),
+        5u32 => RsxCullLutFastKernels.rec709_to_rec2020_batch_fast().raw(),
+        6u32 => RsxCullLutFastKernels.pq_st2084_encode_batch_fast().raw(),
+        7u32 => RsxCullLutFastKernels.build_gamma_lut_u8_fast().raw(),
+        8u32 => RsxCullLutFastKernels.gaussian_weights_1d_fast().raw(),
+        9u32 => RsxCullLutFastKernels.separable_blur_r32f_row_fast().raw(),
+        10u32 => RsxCullLutFastKernels.vsm_pack_moments_f32x4_fast().raw(),
+        11u32 => RsxCullLutFastKernels.sys_sha256_hash_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_rsx_cull_fast_kernel_count")
+pub fn blood_rsx_cull_fast_kernel_count() -> u32 {
+    12u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "rsx_cull_lut_bridge kernel count and address table" {
+    assert blood_rsx_cull_fast_kernel_count() == 12u32
+    provide { RsxCullLutFastKernels } {
+        for s in 0u32..12u32 {
+            assert blood_rsx_cull_fast_kernel_addr(s) != 0u64
+        }
+        assert blood_rsx_cull_fast_kernel_addr(12u32) == 0u64
+        assert blood_rsx_cull_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "rsx_cull_lut_bridge smoke occ clear and sha256" {
+    let depth: [f32; 8] = [0.0f32; 8]
+    assert blood_rsx3_occ_clear_depth_f32x4_fast_impl(mut depth, 4u32, 2u32, 1.0f32) == 8i32
+    for i in 0u64..8u64 {
+        assert depth[i] == 1.0f32
+    }
+
+    let msg: [u8; 3] = [0x61u8, 0x62u8, 0x63u8]
+    let digest: [u8; 32] = [0u8; 32]
+    assert blood_rsx3_sys_sha256_hash_fast_impl(msg, 3u32, mut digest) == 1i32
+    assert digest[0] == 0xBAu8
+    assert digest[1] == 0x78u8
+    assert digest[2] == 0x16u8
+    assert digest[3] == 0xBFu8
+    assert digest[30] == 0x15u8
+    assert digest[31] == 0xADu8
+}

@@ -585,11 +585,12 @@ s32 cellSync2QueuePush(CellSync2Queue* queue, const void* data,
         }
     }
 
+    u32 c    = SYNC2_LOAD_REL(&q->count);
     u32 tail = q->tail;
     sync2_copy_elem(q->buffer + (size_t)tail * elemSize, data, elemSize);
     if (++tail >= depth) tail = 0u;
     q->tail = tail;
-    SYNC2_STORE_REL(&q->count, SYNC2_LOAD_REL(&q->count) + 1u);
+    SYNC2_STORE_REL(&q->count, c + 1u);
 
     if (q->popWaiters) WakeConditionVariable(&q->notEmpty);
     LeaveCriticalSection(&q->cs);
@@ -616,11 +617,12 @@ s32 cellSync2QueuePush(CellSync2Queue* queue, const void* data,
         }
     }
 
+    u32 c    = SYNC2_LOAD_REL(&q->count);
     u32 tail = q->tail;
     sync2_copy_elem(q->buffer + (size_t)tail * elemSize, data, elemSize);
     if (++tail >= depth) tail = 0u;
     q->tail = tail;
-    SYNC2_STORE_REL(&q->count, SYNC2_LOAD_REL(&q->count) + 1u);
+    SYNC2_STORE_REL(&q->count, c + 1u);
 
     if (q->popWaiters) pthread_cond_signal(&q->notEmpty);
     pthread_mutex_unlock(&q->mtx);
@@ -706,11 +708,12 @@ s32 cellSync2QueuePop(CellSync2Queue* queue, void* data,
         }
     }
 
+    u32 c    = SYNC2_LOAD_REL(&q->count);
     u32 head = q->head;
     sync2_copy_elem(data, q->buffer + (size_t)head * elemSize, elemSize);
     if (++head >= depth) head = 0u;
     q->head = head;
-    SYNC2_STORE_REL(&q->count, SYNC2_LOAD_REL(&q->count) - 1u);
+    SYNC2_STORE_REL(&q->count, c - 1u);
 
     if (q->pushWaiters) WakeConditionVariable(&q->notFull);
     LeaveCriticalSection(&q->cs);
@@ -737,11 +740,12 @@ s32 cellSync2QueuePop(CellSync2Queue* queue, void* data,
         }
     }
 
+    u32 c    = SYNC2_LOAD_REL(&q->count);
     u32 head = q->head;
     sync2_copy_elem(data, q->buffer + (size_t)head * elemSize, elemSize);
     if (++head >= depth) head = 0u;
     q->head = head;
-    SYNC2_STORE_REL(&q->count, SYNC2_LOAD_REL(&q->count) - 1u);
+    SYNC2_STORE_REL(&q->count, c - 1u);
 
     if (q->pushWaiters) pthread_cond_signal(&q->notFull);
     pthread_mutex_unlock(&q->mtx);

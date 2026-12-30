@@ -1,0 +1,327 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable VM slab
+// bitmap, SPSC byte ring, MSB-first bitstream and combat/AI ballistics and
+// perception kernels in ps3_vm, ps3_core and infamous_game.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_vm_slab_ring_fast_kernel_addr(slot) and call them directly on the
+// hot path.
+//
+// Slot map (blood_vm_slab_ring_fast_kernel_count() == 12):
+//   0  blood_vsrng_slab_alloc_slot_fast         ps3_vm.native_vm_slab_alloc_slot
+//   1  blood_vsrng_slab_free_slot_fast          ps3_vm.native_vm_slab_free_slot
+//   2  blood_vsrng_slab_count_free_fast         ps3_vm.native_vm_slab_count_free
+//   3  blood_vsrng_slab_alloc_contiguous_fast   ps3_vm.native_vm_slab_alloc_contiguous
+//   4  blood_vsrng_spsc_ring_write_fast         ps3_core.native_core_spsc_ring_write
+//   5  blood_vsrng_spsc_ring_read_fast          ps3_core.native_core_spsc_ring_read
+//   6  blood_vsrng_bitwriter_put_msb_fast       ps3_core.native_core_bitwriter_put_msb
+//   7  blood_vsrng_bitreader_get_msb_fast       ps3_core.native_core_bitreader_get_msb
+//   8  blood_vsrng_blast_radial_impulse_batch_fast infamous_game.native_game_blast_radial_impulse_batch
+//   9  blood_vsrng_cone_best_target_fast        infamous_game.native_game_cone_best_target
+//  10  blood_vsrng_ballistic_arc_sample_fast    infamous_game.native_game_ballistic_arc_sample
+//  11  blood_vsrng_ai_best_cover_2d_fast        infamous_game.native_game_ai_best_cover_2d
+// ============================================================================
+
+extern service VmSlabRingFastKernels {
+    @c_symbol("blood_vsrng_slab_alloc_slot_fast")
+    fn slab_alloc_slot_fast() -> std.ffi.CFn<fn(mut [u64], u32) -> i32>
+    @c_symbol("blood_vsrng_slab_free_slot_fast")
+    fn slab_free_slot_fast() -> std.ffi.CFn<fn(mut [u64], u32, u32) -> i32>
+    @c_symbol("blood_vsrng_slab_count_free_fast")
+    fn slab_count_free_fast() -> std.ffi.CFn<fn([u64], u32) -> i32>
+    @c_symbol("blood_vsrng_slab_alloc_contiguous_fast")
+    fn slab_alloc_contiguous_fast() -> std.ffi.CFn<fn(mut [u64], u32, u32) -> i32>
+    @c_symbol("blood_vsrng_spsc_ring_write_fast")
+    fn spsc_ring_write_fast() -> std.ffi.CFn<fn(mut [u8], u32, mut [u64], [u8], u32) -> i32>
+    @c_symbol("blood_vsrng_spsc_ring_read_fast")
+    fn spsc_ring_read_fast() -> std.ffi.CFn<fn([u8], u32, mut [u64], mut [u8], u32) -> i32>
+    @c_symbol("blood_vsrng_bitwriter_put_msb_fast")
+    fn bitwriter_put_msb_fast() -> std.ffi.CFn<fn(mut [u8], u32, u32, u32, u32) -> i32>
+    @c_symbol("blood_vsrng_bitreader_get_msb_fast")
+    fn bitreader_get_msb_fast() -> std.ffi.CFn<fn([u8], u32, u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_vsrng_blast_radial_impulse_batch_fast")
+    fn blast_radial_impulse_batch_fast() -> std.ffi.CFn<fn([f32], u32, [f32], f32, f32, f32, mut [f32], mut [f32]) -> i32>
+    @c_symbol("blood_vsrng_cone_best_target_fast")
+    fn cone_best_target_fast() -> std.ffi.CFn<fn([f32], u32, [f32], [f32], f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_vsrng_ballistic_arc_sample_fast")
+    fn ballistic_arc_sample_fast() -> std.ffi.CFn<fn([f32], [f32], f32, f32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_vsrng_ai_best_cover_2d_fast")
+    fn ai_best_cover_2d_fast() -> std.ffi.CFn<fn([f32], u32, f32, f32, f32, f32, f32, mut [f32]) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// ps3_vm: slab free-slot bitmap
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_vsrng_slab_alloc_slot_fast", signal_safe: true)
+pub fn vsrng_br_slab_alloc_slot(
+    mut free_bits: [u64],
+    total_slots: u32,
+) -> i32 {
+    ps3_vm.native_vm_slab_alloc_slot(mut free_bits, total_slots)
+}
+
+@c_fn("blood_vsrng_slab_free_slot_fast", signal_safe: true)
+pub fn vsrng_br_slab_free_slot(
+    mut free_bits: [u64],
+    total_slots: u32,
+    slot: u32,
+) -> i32 {
+    ps3_vm.native_vm_slab_free_slot(mut free_bits, total_slots, slot)
+}
+
+@c_fn("blood_vsrng_slab_count_free_fast", signal_safe: true)
+pub fn vsrng_br_slab_count_free(
+    free_bits: [u64],
+    total_slots: u32,
+) -> i32 {
+    ps3_vm.native_vm_slab_count_free(free_bits, total_slots)
+}
+
+@c_fn("blood_vsrng_slab_alloc_contiguous_fast", signal_safe: true)
+pub fn vsrng_br_slab_alloc_contiguous(
+    mut free_bits: [u64],
+    total_slots: u32,
+    run_len: u32,
+) -> i32 {
+    ps3_vm.native_vm_slab_alloc_contiguous(mut free_bits, total_slots, run_len)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_core: SPSC byte ring and MSB-first bitstream
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_vsrng_spsc_ring_write_fast", signal_safe: true)
+pub fn vsrng_br_spsc_ring_write(
+    mut ring: [u8],
+    cap_pow2: u32,
+    mut head_tail2: [u64],
+    src: [u8],
+    len: u32,
+) -> i32 {
+    ps3_core.native_core_spsc_ring_write(
+        mut ring,
+        cap_pow2,
+        mut head_tail2,
+        src,
+        len,
+    )
+}
+
+@c_fn("blood_vsrng_spsc_ring_read_fast", signal_safe: true)
+pub fn vsrng_br_spsc_ring_read(
+    ring: [u8],
+    cap_pow2: u32,
+    mut head_tail2: [u64],
+    mut dst: [u8],
+    max_len: u32,
+) -> i32 {
+    ps3_core.native_core_spsc_ring_read(
+        ring,
+        cap_pow2,
+        mut head_tail2,
+        mut dst,
+        max_len,
+    )
+}
+
+@c_fn("blood_vsrng_bitwriter_put_msb_fast", signal_safe: true)
+pub fn vsrng_br_bitwriter_put_msb(
+    mut dst: [u8],
+    dst_bytes: u32,
+    bit_pos: u32,
+    value: u32,
+    nbits: u32,
+) -> i32 {
+    ps3_core.native_core_bitwriter_put_msb(
+        mut dst,
+        dst_bytes,
+        bit_pos,
+        value,
+        nbits,
+    )
+}
+
+@c_fn("blood_vsrng_bitreader_get_msb_fast", signal_safe: true)
+pub fn vsrng_br_bitreader_get_msb(
+    src: [u8],
+    src_bytes: u32,
+    bit_pos: u32,
+    nbits: u32,
+    mut out_val1: [u32],
+) -> i32 {
+    ps3_core.native_core_bitreader_get_msb(
+        src,
+        src_bytes,
+        bit_pos,
+        nbits,
+        mut out_val1,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// infamous_game: combat ballistics
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_vsrng_blast_radial_impulse_batch_fast", signal_safe: true)
+pub fn vsrng_br_blast_radial_impulse_batch(
+    ent_pos3: [f32],
+    count: u32,
+    blast_pos3: [f32],
+    radius: f32,
+    peak_impulse: f32,
+    up_lift: f32,
+    mut out_imp3: [f32],
+    mut out_falloff: [f32],
+) -> i32 {
+    infamous_game.native_game_blast_radial_impulse_batch(
+        ent_pos3,
+        count,
+        blast_pos3,
+        radius,
+        peak_impulse,
+        up_lift,
+        mut out_imp3,
+        mut out_falloff,
+    )
+}
+
+@c_fn("blood_vsrng_cone_best_target_fast", signal_safe: true)
+pub fn vsrng_br_cone_best_target(
+    tgt_pos3: [f32],
+    count: u32,
+    origin3: [f32],
+    fwd3: [f32],
+    max_dist: f32,
+    cos_half_angle: f32,
+    mut out_best_dist: [f32],
+) -> i32 {
+    infamous_game.native_game_cone_best_target(
+        tgt_pos3,
+        count,
+        origin3,
+        fwd3,
+        max_dist,
+        cos_half_angle,
+        mut out_best_dist,
+    )
+}
+
+@c_fn("blood_vsrng_ballistic_arc_sample_fast", signal_safe: true)
+pub fn vsrng_br_ballistic_arc_sample(
+    p0_3: [f32],
+    v0_3: [f32],
+    g_y: f32,
+    dt_step: f32,
+    step_count: u32,
+    mut out_pts3: [f32],
+) -> i32 {
+    infamous_game.native_game_ballistic_arc_sample(
+        p0_3,
+        v0_3,
+        g_y,
+        dt_step,
+        step_count,
+        mut out_pts3,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// infamous_game: AI perception
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_vsrng_ai_best_cover_2d_fast", signal_safe: true)
+pub fn vsrng_br_ai_best_cover_2d(
+    cover4: [f32],
+    cover_count: u32,
+    agent_x: f32,
+    agent_z: f32,
+    threat_x: f32,
+    threat_z: f32,
+    max_run_dist: f32,
+    mut out_best_score: [f32],
+) -> i32 {
+    infamous_game.native_game_ai_best_cover_2d(
+        cover4,
+        cover_count,
+        agent_x,
+        agent_z,
+        threat_x,
+        threat_z,
+        max_run_dist,
+        mut out_best_score,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Raw C function pointer lookup for C/C++ callers (fetch once at init).
+// ----------------------------------------------------------------------------
+
+@export("blood_vm_slab_ring_fast_kernel_addr")
+pub fn blood_vm_slab_ring_fast_kernel_addr(
+    slot: u32,
+) -> u64 needs { VmSlabRingFastKernels } {
+    match slot {
+        0u32 => VmSlabRingFastKernels.slab_alloc_slot_fast().raw(),
+        1u32 => VmSlabRingFastKernels.slab_free_slot_fast().raw(),
+        2u32 => VmSlabRingFastKernels.slab_count_free_fast().raw(),
+        3u32 => VmSlabRingFastKernels.slab_alloc_contiguous_fast().raw(),
+        4u32 => VmSlabRingFastKernels.spsc_ring_write_fast().raw(),
+        5u32 => VmSlabRingFastKernels.spsc_ring_read_fast().raw(),
+        6u32 => VmSlabRingFastKernels.bitwriter_put_msb_fast().raw(),
+        7u32 => VmSlabRingFastKernels.bitreader_get_msb_fast().raw(),
+        8u32 => VmSlabRingFastKernels.blast_radial_impulse_batch_fast().raw(),
+        9u32 => VmSlabRingFastKernels.cone_best_target_fast().raw(),
+        10u32 => VmSlabRingFastKernels.ballistic_arc_sample_fast().raw(),
+        11u32 => VmSlabRingFastKernels.ai_best_cover_2d_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_vm_slab_ring_fast_kernel_count")
+pub fn blood_vm_slab_ring_fast_kernel_count() -> u32 {
+    12u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "vm_slab_ring_bridge kernel count and addr table" {
+    assert blood_vm_slab_ring_fast_kernel_count() == 12u32
+    provide { VmSlabRingFastKernels } {
+        let addrs: [u64; 12] = [0u64; 12]
+        let s: u32 = 0u32
+        while s < 12u32 {
+            let addr = blood_vm_slab_ring_fast_kernel_addr(s)
+            assert addr != 0u64
+            let p: u32 = 0u32
+            while p < s {
+                assert addr != addrs[p.to_u64()]
+                p += 1u32
+            }
+            addrs[s.to_u64()] = addr
+            s += 1u32
+        }
+        assert blood_vm_slab_ring_fast_kernel_addr(12u32) == 0u64
+        assert blood_vm_slab_ring_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "vm_slab_ring_bridge smoke alloc slot and bitwriter" {
+    let free_bits: [u64; 1] = [0xFFu64]
+    assert vsrng_br_slab_alloc_slot(mut free_bits, 8u32) == 0i32
+    assert free_bits[0u64] == 0xFEu64
+    assert vsrng_br_slab_alloc_slot(mut free_bits, 8u32) == 1i32
+    assert free_bits[0u64] == 0xFCu64
+
+    let dst: [u8; 2] = [0u8; 2]
+    assert vsrng_br_bitwriter_put_msb(mut dst, 2u32, 0u32, 0xA5u32, 8u32) == 8i32
+    assert dst[0u64] == 0xA5u8
+    assert dst[1u64] == 0u8
+    assert vsrng_br_bitwriter_put_msb(mut dst, 2u32, 8u32, 0x3u32, 4u32) == 12i32
+    assert dst[1u64] == 0x30u8
+}

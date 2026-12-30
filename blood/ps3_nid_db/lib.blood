@@ -100,18 +100,22 @@ pub struct NidEntry {
 
 /// Compute the canonical 32-bit PS3 NID for a function or variable name.
 /// NID = first 4 bytes of SHA-1(name || PS3_NID_SUFFIX), interpreted little-endian.
+@inline
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn compute_nid(name: str) -> u32 {
     ps3_core.compute_ps3_nid(name)
 }
 
 /// Compute a 32-bit PS3 NID using a custom salt suffix (for non-default libraries).
+/// Streams `name || suffix` through the stack-resident SHA-1 path (zero heap).
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn compute_nid_ex(name: str, suffix: [u8]) -> u32 {
-    let buf = std.bytes.Bytes.with_capacity(name.len() + suffix.len())
-    buf.push_str(name)
-    buf.push_bytes(suffix)
-    let d = ps3_core.sha1_digest(buf.view_of())
-    d[0].to_u32() | (d[1].to_u32() << 8u32) | (d[2].to_u32() << 16u32) | (d[3].to_u32() << 24u32)
+    let name_b: [u8] = name
+    let d: [u8; 20] = [0u8; 20]
+    ps3_core.sha1_digest_with_suffix_into(name_b, suffix, mut d)
+    ps3_core.read_le_u32(d, 0u64)
 }
 
 priv const HEX_UPPER_LUT: [u8; 16] = [
@@ -232,6 +236,7 @@ pub fn NidDatabase.module_count(db: NidDatabase) -> u64 {
 
 /// Borrow an entry by its 32-bit NID.
 @inline
+@budget(max_heap_allocs: 0)
 pub fn NidDatabase.lookup_nid(db: NidDatabase, nid: u32) -> Option<view NidEntry> {
     if db.has_builtin_prefix {
         if builtin_nid_index(nid) is .Some(idx) {

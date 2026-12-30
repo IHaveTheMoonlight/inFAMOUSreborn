@@ -15,7 +15,29 @@ namespace ps3_core
 // `pos` within `src[0..n]`. Returns (codepoint, next_pos) on success, or
 // (-1i32, pos) when the sequence is malformed, overlong, a surrogate, above
 // U+10FFFF, or truncated at `n`.
-@inline
+@inline(always)
+@overflow(wrap)
+priv fn utf_k_skip_ascii16(src: [u8], n: u64, start: u64) -> (u64, u32) {
+    let scan = start
+    let ascii: u32 = 0u32
+    while scan + 16u64 <= n {
+        let v = std.simd.u8x16.load(src, scan)
+        let mask = std.simd.boolx16.bitmask(std.simd.u8x16.in_range(v, 0x80u8, 0xFFu8))
+        if mask != 0u32 {
+            let k = std.u32.trailing_zeros(mask).to_u64()
+            return (scan + k, ascii + k.to_u32())
+        }
+        scan += 16u64
+        ascii += 16u32
+    }
+    while scan < n && src[scan] <= 0x7Fu8 {
+        scan += 1u64
+        ascii += 1u32
+    }
+    (scan, ascii)
+}
+
+@inline(always)
 @overflow(wrap)
 priv fn utf_k_decode_utf8(src: [u8], n: u64, pos: u64) -> (i32, u64) {
     let b0 = src[pos]
@@ -99,6 +121,14 @@ pub fn native_core_utf8_validate(src: [u8], len: u32) -> i32 {
     let pos: u64 = 0u64
     let count: u32 = 0u32
     while pos < n {
+        let (ascii_end, ascii) = utf_k_skip_ascii16(src, n, pos)
+        if ascii > 0u32 {
+            pos = ascii_end
+            count += ascii
+        }
+        if pos >= n {
+            break
+        }
         let (cp, next) = utf_k_decode_utf8(src, n, pos)
         if cp < 0i32 {
             return -2i32
@@ -128,6 +158,14 @@ pub fn native_core_utf8_to_utf16(src: [u8], len: u32, mut dst: [u16], dst_cap: u
     let scan: u64 = 0u64
     let required: u64 = 0u64
     while scan < n {
+        let (ascii_end, ascii) = utf_k_skip_ascii16(src, n, scan)
+        if ascii > 0u32 {
+            scan = ascii_end
+            required += ascii.to_u64()
+        }
+        if scan >= n {
+            break
+        }
         let (cp, next) = utf_k_decode_utf8(src, n, scan)
         if cp < 0i32 {
             return -2i32
@@ -146,10 +184,18 @@ pub fn native_core_utf8_to_utf16(src: [u8], len: u32, mut dst: [u16], dst_cap: u
     let pos: u64 = 0u64
     let out_pos: u64 = 0u64
     while pos < n {
-        let (cp, next) = utf_k_decode_utf8(src, n, pos)
-        if cp < 0i32 {
-            return -2i32
+        let (ascii_end, ascii) = utf_k_skip_ascii16(src, n, pos)
+        if ascii > 0u32 {
+            while pos < ascii_end {
+                dst[out_pos] = src[pos].to_u16()
+                out_pos += 1u64
+                pos += 1u64
+            }
         }
+        if pos >= n {
+            break
+        }
+        let (cp, next) = utf_k_decode_utf8(src, n, pos)
         if cp <= 0xFFFFi32 {
             dst[out_pos] = cp.to_u16()
             out_pos += 1u64

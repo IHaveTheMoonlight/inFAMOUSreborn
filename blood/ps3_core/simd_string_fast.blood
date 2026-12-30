@@ -10,9 +10,14 @@ namespace ps3_core
 // `@budget(max_heap_allocs: 0)` / `@overflow(wrap)`.
 // ============================================================================
 
+priv const CORE_SS_HEX_UPPER_DIGITS: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+]
+
 // Find the first occurrence of `needle` in `data[0..len]`.
-// Scans 16 bytes per portable `u8x16` vector using `boolx16.bitmask()` and
-// `trailing_zeros`, then finishes with a scalar tail.
+// Scans 32 bytes per unrolled portable `u8x16` pair using `boolx16.bitmask()`
+// and `trailing_zeros`, then finishes with a scalar tail.
 // Returns the byte index (0..len), -2 if not found, or -1 if len is OOB.
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
@@ -27,6 +32,19 @@ pub fn native_core_find_byte_simd(data: [u8], len: u32, needle: u8) -> i32 {
 
     let needle_v = std.simd.u8x16.splat(needle)
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let v0 = std.simd.u8x16.load(data, i)
+        let m0 = std.simd.boolx16.bitmask(v0 == needle_v)
+        if m0 != 0u32 {
+            return (i + std.u32.trailing_zeros(m0).to_u64()).to_i32()
+        }
+        let v1 = std.simd.u8x16.load(data, i + 16u64)
+        let m1 = std.simd.boolx16.bitmask(v1 == needle_v)
+        if m1 != 0u32 {
+            return (i + 16u64 + std.u32.trailing_zeros(m1).to_u64()).to_i32()
+        }
+        i += 32u64
+    }
     while i + 16u64 <= n {
         let v = std.simd.u8x16.load(data, i)
         let mask = std.simd.boolx16.bitmask(v == needle_v)
@@ -56,16 +74,10 @@ pub fn native_core_ascii_to_lower_simd(src: [u8], mut dst: [u8], len: u32) -> i3
         return -1i32
     }
 
-    let shift_v = std.simd.u8x16.splat(32u8)
     let i: u64 = 0u64
     while i + 16u64 <= n {
         let v = std.simd.u8x16.load(src, i)
-        let is_upper = std.simd.u8x16.in_range(v, 65u8, 90u8)
-        let lower = std.simd.u8x16.select(
-            is_upper,
-            std.simd.u8x16.wrapping_add(v, shift_v),
-            v,
-        )
+        let lower = std.simd.u8x16.to_ascii_lower(v)
         std.simd.u8x16.store(lower, mut dst, i)
         i += 16u64
     }
@@ -108,9 +120,7 @@ pub fn native_core_u64_to_hex_upper(val: u64, min_digits: u32, mut out_ascii: [u
     let written: u32 = 0u32
     while written < digits {
         pos -= 1u32
-        let nib = (remaining & 0xFu64).to_u8()
-        let ch: u8 = if nib < 10u8 { 48u8 + nib } else { 55u8 + nib }
-        out_ascii[pos.to_u64()] = ch
+        out_ascii[pos.to_u64()] = CORE_SS_HEX_UPPER_DIGITS[remaining & 0xFu64]
         remaining >>= 4u64
         written += 1u32
     }
@@ -137,7 +147,7 @@ pub fn native_core_parse_u64_hex(ascii: [u8], len: u32, mut out_val: [u64]) -> i
     }
 
     let start: u64 = 0u64
-    if n >= 2u64 && ascii[0] == 48u8 && (ascii[1] == 120u8 || ascii[1] == 88u8) {
+    if n >= 2u64 && ascii[0] == 48u8 && (ascii[1] | 32u8) == 120u8 {
         start = 2u64
     }
     let digit_count = n - start
@@ -149,16 +159,13 @@ pub fn native_core_parse_u64_hex(ascii: [u8], len: u32, mut out_val: [u64]) -> i
     let i: u64 = start
     while i < n {
         let c = ascii[i]
-        let d: u8 = 0u8
-        if c >= 48u8 && c <= 57u8 {
-            d = c - 48u8
-        } else if c >= 65u8 && c <= 70u8 {
-            d = c - 55u8
-        } else if c >= 97u8 && c <= 102u8 {
-            d = c - 87u8
-        } else {
+        let lower = c | 32u8
+        let is_digit = c >= 48u8 && c <= 57u8
+        let is_alpha = lower >= 97u8 && lower <= 102u8
+        if !is_digit && !is_alpha {
             return 0i32
         }
+        let d: u8 = if is_digit { c - 48u8 } else { lower - 87u8 }
         acc = (acc << 4u64) | d.to_u64()
         i += 1u64
     }

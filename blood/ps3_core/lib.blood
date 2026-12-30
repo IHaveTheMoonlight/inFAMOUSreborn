@@ -105,7 +105,6 @@ pub const CELL_ERROR_BASE_SSL: u32 = 0x80720100u32
 pub const CELL_ERROR_BASE_VDEC: u32 = 0x80610100u32
 pub const CELL_ERROR_BASE_ADEC: u32 = 0x80610200u32
 
-@overflow(wrap)
 pub fn module_error(base: u32, code: u32) -> i32 {
     (base | code).to_i32()
 }
@@ -296,22 +295,18 @@ pub fn U128.from_simd_u8x16(s: simd<u8, 16>) -> U128 {
     U128.from_be_bytes(std.simd.u8x16.to_array(s))
 }
 
-@overflow(wrap)
 pub fn U128.bit_and(a: U128, b: U128) -> U128 {
     U128 { w0: a.w0 & b.w0, w1: a.w1 & b.w1, w2: a.w2 & b.w2, w3: a.w3 & b.w3 }
 }
 
-@overflow(wrap)
 pub fn U128.bit_or(a: U128, b: U128) -> U128 {
     U128 { w0: a.w0 | b.w0, w1: a.w1 | b.w1, w2: a.w2 | b.w2, w3: a.w3 | b.w3 }
 }
 
-@overflow(wrap)
 pub fn U128.bit_xor(a: U128, b: U128) -> U128 {
     U128 { w0: a.w0 ^ b.w0, w1: a.w1 ^ b.w1, w2: a.w2 ^ b.w2, w3: a.w3 ^ b.w3 }
 }
 
-@overflow(wrap)
 pub fn U128.bit_not(a: U128) -> U128 {
     U128 { w0: a.w0 ^ 0xFFFFFFFFu32, w1: a.w1 ^ 0xFFFFFFFFu32, w2: a.w2 ^ 0xFFFFFFFFu32, w3: a.w3 ^ 0xFFFFFFFFu32 }
 }
@@ -320,96 +315,86 @@ pub fn U128.bit_not(a: U128) -> U128 {
 // Endian Slice Helpers (Big-Endian for PS3, Little-Endian for Host/ISO/x86)
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn read_be_u16(b: [u8], at: u64) -> u16 {
-    (b[at].to_u16() << 8u16) | b[at + 1u64].to_u16()
+    std.bytes.load_u16_be(b, at)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn read_be_u32(b: [u8], at: u64) -> u32 {
-    (b[at].to_u32() << 24u32) | (b[at + 1u64].to_u32() << 16u32) | (b[at + 2u64].to_u32() << 8u32) | b[at + 3u64].to_u32()
+    std.bytes.load_u32_be(b, at)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn read_be_u64(b: [u8], at: u64) -> u64 {
-    (read_be_u32(b, at).to_u64() << 32u64) | read_be_u32(b, at + 4u64).to_u64()
+    std.bytes.load_u64_be(b, at)
 }
 
-@inline
+@inline(always)
 pub fn read_be_f32(b: [u8], at: u64) -> f32 {
     std.f32.from_bits(read_be_u32(b, at))
 }
 
-@inline
+@inline(always)
 pub fn read_be_f64(b: [u8], at: u64) -> f64 {
     std.f64.from_bits(read_be_u64(b, at))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn write_be_u16(mut b: [u8], at: u64, v: u16) {
-    b[at + 1u64] = v.to_u8()
-    b[at] = (v >> 8u16).to_u8()
+    std.bytes.store_u16_be_slice(mut b, at, v)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn write_be_u32(mut b: [u8], at: u64, v: u32) {
-    b[at + 3u64] = v.to_u8()
-    b[at + 2u64] = (v >> 8u32).to_u8()
-    b[at + 1u64] = (v >> 16u32).to_u8()
-    b[at] = (v >> 24u32).to_u8()
+    std.bytes.store_u32_be_slice(mut b, at, v)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn write_be_u64(mut b: [u8], at: u64, v: u64) {
-    write_be_u32(mut b, at + 4u64, v.to_u32())
-    write_be_u32(mut b, at, (v >> 32u64).to_u32())
+    std.bytes.store_u64_be_slice(mut b, at, v)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn read_le_u16(b: [u8], at: u64) -> u16 {
-    (b[at + 1u64].to_u16() << 8u16) | b[at].to_u16()
+    std.bytes.load_u16_le(b, at)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn read_le_u32(b: [u8], at: u64) -> u32 {
-    (b[at + 3u64].to_u32() << 24u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 1u64].to_u32() << 8u32) | b[at].to_u32()
+    std.bytes.load_u32_le(b, at)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn read_le_u64(b: [u8], at: u64) -> u64 {
-    (read_le_u32(b, at + 4u64).to_u64() << 32u64) | read_le_u32(b, at).to_u64()
+    std.bytes.load_u64_le(b, at)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn write_le_u16(mut b: [u8], at: u64, v: u16) {
-    b[at + 1u64] = (v >> 8u16).to_u8()
-    b[at] = v.to_u8()
+    std.bytes.store_u16_le_slice(mut b, at, v)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn write_le_u32(mut b: [u8], at: u64, v: u32) {
-    b[at + 3u64] = (v >> 24u32).to_u8()
-    b[at + 2u64] = (v >> 16u32).to_u8()
-    b[at + 1u64] = (v >> 8u32).to_u8()
-    b[at] = v.to_u8()
+    std.bytes.store_u32_le_slice(mut b, at, v)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn write_le_u64(mut b: [u8], at: u64, v: u64) {
-    write_le_u32(mut b, at + 4u64, (v >> 32u64).to_u32())
-    write_le_u32(mut b, at, v.to_u32())
+    std.bytes.store_u64_le_slice(mut b, at, v)
 }
 
 // ============================================================================
@@ -417,16 +402,28 @@ pub fn write_le_u64(mut b: [u8], at: u64, v: u64) {
 // ============================================================================
 
 @inline
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn fnv1a_32(data: [u8]) -> u32 {
     let h: u32 = 2166136261u32
-    for i in 0u64..data.len() {
+    let n = data.len()
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
         h = (h ^ data[i].to_u32()) * 16777619u32
+        h = (h ^ data[i + 1u64].to_u32()) * 16777619u32
+        h = (h ^ data[i + 2u64].to_u32()) * 16777619u32
+        h = (h ^ data[i + 3u64].to_u32()) * 16777619u32
+        i += 4u64
+    }
+    while i < n {
+        h = (h ^ data[i].to_u32()) * 16777619u32
+        i += 1u64
     }
     h
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn fnv1a_64(data: [u8]) -> u64 {
     let h: u64 = 14695981039346656037u64
@@ -499,6 +496,7 @@ priv fn sha1_compress_ring(h: [u32; 5], block: [u8], base: u64) -> [u32; 5] {
 // Zero-allocation SHA-1 (RFC 3174) writing 20 bytes into `out20`.
 // Delegates to `std.crypto.sha1_into` (hardware SHA-NI on Zen 2+).
 @inline
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn sha1_digest_into(data: [u8], mut out20: [u8]) {
     if out20.len() < 20u64 { return }
@@ -508,6 +506,7 @@ pub fn sha1_digest_into(data: [u8], mut out20: [u8]) {
 // Zero-allocation SHA-1 of `data || suffix` writing 20 bytes into `out20`.
 // Uses a 128-byte stack buffer for the common short-input fast path (SHA-NI)
 // and a stack-resident streaming ring compressor for arbitrarily long inputs.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn sha1_digest_with_suffix_into(data: [u8], suffix: [u8], mut out20: [u8]) {
     if out20.len() < 20u64 { return }
@@ -576,6 +575,7 @@ pub fn sha1_digest_with_suffix_into(data: [u8], suffix: [u8], mut out20: [u8]) {
 
 // Pure Blood SHA-1 (RFC 3174) for PS3 NID computation (zero heap allocations)
 @inline
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn sha1_digest(data: [u8]) -> [u8; 20] {
     let out: [u8; 20] = [0u8; 20]
@@ -585,6 +585,8 @@ pub fn sha1_digest(data: [u8]) -> [u8; 20] {
 
 // Canonical PS3 NID: SHA-1(name || PS3_NID_SUFFIX), first 4 bytes as little-endian u32
 // Zero heap allocations (uses stack buffer + SHA-NI for names up to 112 bytes).
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn compute_ps3_nid(name: str) -> u32 {
     let name_b: [u8] = name

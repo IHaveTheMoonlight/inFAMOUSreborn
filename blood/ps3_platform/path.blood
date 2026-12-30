@@ -62,10 +62,12 @@ pub fn MountTable.from_config(cfg: PlatformConfig) -> MountTable {
     }
 }
 
+@inline(always)
 priv fn is_ascii_alpha(b: u8) -> bool {
     (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
 }
 
+@inline(always)
 priv fn ascii_upper(b: u8) -> u8 {
     if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
 }

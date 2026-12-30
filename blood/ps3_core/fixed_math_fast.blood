@@ -49,7 +49,7 @@ priv const CORE_FXM_LOG_C9: f32 = std.f32.from_bits(0x3DE38E39u32)
 
 // Exact integer floor(sqrt(n)) using the bit-by-bit restoring algorithm.
 // Pure integer arithmetic (zero floating point).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn core_fxm_isqrt_u64(n: u64) -> u64 {
     if n == 0u64 {
@@ -126,7 +126,7 @@ pub fn native_core_q16_sqrt(x: i32) -> i32 {
 // r in [-pi/4, pi/4] using a split 3-part pi/2 constant for accurate f32
 // reduction, evaluates degree-7 sin and degree-6 cos polynomials, then selects
 // the quadrant. NaN and infinities return (0.0, 0.0).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn core_fxm_sincos_scalar(x: f32) -> (f32, f32) {
     let xb = std.f32.to_bits(x)
@@ -202,7 +202,7 @@ pub fn native_core_fast_sincos_batch(
 // Clamps x to [-126, 127], splits x = n + f with f in [0, 1), constructs
 // 2^n from exponent bits ((n + 127) << 23), and multiplies by a degree-4
 // minimax polynomial for 2^f. NaN returns 0.0.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn core_fxm_exp2_scalar(x: f32) -> f32 {
     let xb = std.f32.to_bits(x)
@@ -263,7 +263,7 @@ pub fn native_core_fast_exp2_batch(
 // Extracts exponent and normalized mantissa (including subnormals), folds the
 // mantissa into [sqrt(0.5), sqrt(2)], and evaluates an odd atanh-form minimax
 // polynomial. NaN returns 0.0; non-positive inputs clamp to -128.0.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn core_fxm_log2_scalar(x: f32) -> f32 {
     let xb = std.f32.to_bits(x)

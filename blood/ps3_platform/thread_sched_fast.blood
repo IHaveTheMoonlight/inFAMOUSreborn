@@ -226,18 +226,22 @@ pub fn native_plat_affinity_distribute(
     // Collect the ascending core ids of the remaining set bits on the stack.
     let cores: [u32; 64] = [0u32; 64]
     let ncores: u32 = 0u32
-    let bit: u32 = 0u32
-    while bit < 64u32 {
-        if ((mask >> bit.to_u64()) & 1u64) != 0u64 {
-            cores[ncores.to_u64()] = bit
-            ncores += 1u32
-        }
-        bit += 1u32
+    let remaining_bits = mask
+    while remaining_bits != 0u64 {
+        let bit = std.u64.trailing_zeros(remaining_bits).to_u32()
+        cores[ncores.to_u64()] = bit
+        ncores += 1u32
+        remaining_bits = remaining_bits & (remaining_bits - 1u64)
     }
 
     let i: u32 = 0u32
+    let ci: u32 = 0u32
     while i < worker_count {
-        out_cores[i.to_u64()] = cores[(i % ncores).to_u64()]
+        out_cores[i.to_u64()] = cores[ci.to_u64()]
+        ci += 1u32
+        if ci == ncores {
+            ci = 0u32
+        }
         i += 1u32
     }
     worker_count.to_i32()

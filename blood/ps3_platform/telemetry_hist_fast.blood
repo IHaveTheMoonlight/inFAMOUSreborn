@@ -83,7 +83,10 @@ pub fn native_plat_log_hist_percentile(
     let i: u64 = 0u64
     while i < 64u64 {
         total = total.wrapping_add(buckets64[i])
-        i += 1u64
+            .wrapping_add(buckets64[i + 1u64])
+            .wrapping_add(buckets64[i + 2u64])
+            .wrapping_add(buckets64[i + 3u64])
+        i += 4u64
     }
 
     if total == 0u64 {

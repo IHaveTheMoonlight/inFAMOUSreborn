@@ -15,6 +15,7 @@ pub const MS_PER_SEC: u64 = 1_000u64
 // Exact wide-integer scaling: mul_div_u64(x, num, den) = floor(x * num / den)
 // without intermediate u64 overflow.
 @inline
+@budget(max_heap_allocs: 0)
 pub fn mul_div_u64(x: u64, num: u64, den: u64) -> u64 {
     if den == 0u64 { return 0u64 }
     let w = std.u64.mul_wide(x, num)
@@ -93,6 +94,7 @@ pub fn sleep_ms(ms: u64) needs { std.sys.Clock } {
 // Frame Pacer (Target FPS deadline scheduling)
 // ============================================================================
 
+@derive(Copy)
 pub struct FramePacer {
     pub target_fps: u32
     pub target_frame_ns: u64
@@ -104,6 +106,7 @@ pub struct FramePacer {
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 pub fn frame_interval_ns(target_fps: u32) -> u64 {
     if target_fps == 0u32 { return 0u64 }
     NS_PER_SEC / target_fps.to_u64()
@@ -127,6 +130,7 @@ pub fn FramePacer.set_target_fps(mut p: FramePacer, target_fps: u32) {
     p.next_deadline_ns = 0u64
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FramePacer.compute_sleep_ns(p: FramePacer, now_ns: u64) -> u64 {
     if p.target_frame_ns == 0u64 || p.next_deadline_ns == 0u64 {
         return 0u64
@@ -140,6 +144,7 @@ pub fn FramePacer.compute_sleep_ns(p: FramePacer, now_ns: u64) -> u64 {
 
 // Advances frame state using caller-supplied timestamp (deterministic for tests).
 // Returns the sleep duration (ns) that should be applied before next present.
+@budget(max_heap_allocs: 0)
 pub fn FramePacer.mark_presented(mut p: FramePacer, now_ns: u64) -> u64 {
     if p.frame_count > 0u64 && now_ns >= p.last_present_ns {
         p.last_frame_ns = now_ns - p.last_present_ns
@@ -329,7 +334,6 @@ pub fn HzStats.new() -> HzStats {
     }
 }
 
-@overflow(wrap)
 pub fn HzStats.add(h: HzStats, idx: u64, delta: i64) {
     let d = delta.to_u64()
     match idx {
@@ -582,10 +586,7 @@ pub struct FrameTimeTracker {
 }
 
 pub fn FrameTimeTracker.new() -> FrameTimeTracker {
-    let samples = Vec.with_capacity<u64>(FRAME_SAMPLE_CAP)
-    for _i in 0u64..FRAME_SAMPLE_CAP {
-        samples.push(0u64)
-    }
+    let samples = Vec.filled<u64>(FRAME_SAMPLE_CAP, 0u64)
     FrameTimeTracker {
         samples,
         histogram: [0u64; 32],
@@ -616,6 +617,7 @@ pub fn FrameTimeTracker.reset(mut t: FrameTimeTracker) {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn FrameTimeTracker.record_ns(mut t: FrameTimeTracker, dt_ns: u64) {
     let idx = t.write_pos & (FRAME_SAMPLE_CAP - 1u64)
     t.samples[idx] = dt_ns
@@ -646,6 +648,7 @@ pub fn FrameTimeTracker.mark_frame(mut t: FrameTimeTracker, now_ns: u64) -> Opti
     .Some(dt)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FrameTimeTracker.mean_ns(t: FrameTimeTracker) -> u64 {
     if t.total_frames == 0u64 { return 0u64 }
     t.sum_ns / t.total_frames
@@ -657,6 +660,7 @@ pub fn FrameTimeTracker.fps(t: FrameTimeTracker) -> f64 {
     NS_PER_SEC.to_f64() / avg.to_f64()
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FrameTimeTracker.histogram_bucket(t: FrameTimeTracker, idx: u64) -> u64 {
     if idx >= FRAME_HIST_BUCKETS { return 0u64 }
     t.histogram[idx]
@@ -666,10 +670,7 @@ pub fn FrameTimeTracker.histogram_bucket(t: FrameTimeTracker, idx: u64) -> u64 {
 pub fn FrameTimeTracker.percentile_ns(t: FrameTimeTracker, p: f64) -> u64 {
     let n = t.sample_count
     if n == 0u64 { return 0u64 }
-    let sorted = Vec.with_capacity<u64>(n)
-    for i in 0u64..n {
-        sorted.push(t.samples[i])
-    }
+    let sorted = t.samples.view_of()[0u64..n].to_vec()
     sorted.sort_u64()
     let clamped = if p < 0.0f64 { 0.0f64 } else if p > 100.0f64 { 100.0f64 } else { p }
     let rank_f = std.f64.ceil((clamped / 100.0f64) * n.to_f64())
@@ -694,6 +695,7 @@ pub fn FrameTimeTracker.p99_9_ns(t: FrameTimeTracker) -> u64 {
     t.percentile_ns(99.9f64)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn FrameTimeTracker.spike_count(t: FrameTimeTracker, threshold_ns: u64) -> u64 {
     let c: u64 = 0u64
     for i in 0u64..t.sample_count {

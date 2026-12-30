@@ -1,0 +1,199 @@
+namespace ps3_core
+
+// ============================================================================
+// Portable SPSC Byte Ring & MSB-First Bitstream Kernels
+//
+// 100% hardware-agnostic portable Blood using only `std.u32` / `std.u64`
+// operations, with no vendor or ISA intrinsics. Every kernel validates all
+// slice lengths and numeric parameters before writing, returns -1i32 on
+// invalid/OOB arguments, returns -2i32 on capacity/bit-bounds overflow without
+// modifying outputs, and performs zero heap allocations
+// (`@budget(max_heap_allocs: 0)`, `@overflow(wrap)`).
+// ============================================================================
+
+// Single-producer/single-consumer power-of-two byte ring write.
+// State layout in `head_tail2`: [0] = monotonic head (producer counter),
+// [1] = monotonic tail (consumer counter). Counters wrap modulo 2^64.
+// Returns `len as i32` on success, -1i32 on invalid/corrupt state,
+// -2i32 if the ring lacks room (outputs untouched).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_core_spsc_ring_write(
+    mut ring: [u8],
+    cap_pow2: u32,
+    mut head_tail2: [u64],
+    src: [u8],
+    len: u32,
+) -> i32 {
+    if cap_pow2 < 2u32 || (cap_pow2 & (cap_pow2 - 1u32)) != 0u32 {
+        return -1i32
+    }
+    let cap = cap_pow2.to_u64()
+    if ring.len() < cap || head_tail2.len() < 2u64 || src.len() < len.to_u64() {
+        return -1i32
+    }
+
+    let head = head_tail2[0]
+    let tail = head_tail2[1]
+    let used = head - tail
+    if used > cap {
+        return -1i32
+    }
+    let free = cap - used
+    let n = len.to_u64()
+    if n > free {
+        return -2i32
+    }
+
+    // Two-chunk wrap copy: contiguous run to the end of the ring, then from 0.
+    let mask = (cap_pow2 - 1u32).to_u64()
+    let start = head & mask
+    let to_end = cap - start
+    let first = if n < to_end { n } else { to_end }
+    let i: u64 = 0u64
+    while i < first {
+        ring[start + i] = src[i]
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    let rest = n - first
+    while j < rest {
+        ring[j] = src[first + j]
+        j += 1u64
+    }
+
+    head_tail2[0] = head + n
+    len.to_i32()
+}
+
+// Single-producer/single-consumer power-of-two byte ring read.
+// Copies at most `max_len` bytes from the ring into `dst[0..n]`, where
+// `n = min(max_len, used)`, and advances the tail counter. Returns `n as i32`
+// on success, -1i32 on invalid/corrupt state.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_core_spsc_ring_read(
+    ring: [u8],
+    cap_pow2: u32,
+    mut head_tail2: [u64],
+    mut dst: [u8],
+    max_len: u32,
+) -> i32 {
+    if cap_pow2 < 2u32 || (cap_pow2 & (cap_pow2 - 1u32)) != 0u32 {
+        return -1i32
+    }
+    let cap = cap_pow2.to_u64()
+    if ring.len() < cap || head_tail2.len() < 2u64 || dst.len() < max_len.to_u64() {
+        return -1i32
+    }
+
+    let head = head_tail2[0]
+    let tail = head_tail2[1]
+    let used = head - tail
+    if used > cap {
+        return -1i32
+    }
+    let max_n = max_len.to_u64()
+    let n = if max_n < used { max_n } else { used }
+
+    // Two-chunk wrap copy: contiguous run from the tail to the end, then 0.
+    let mask = (cap_pow2 - 1u32).to_u64()
+    let start = tail & mask
+    let to_end = cap - start
+    let first = if n < to_end { n } else { to_end }
+    let i: u64 = 0u64
+    while i < first {
+        dst[i] = ring[start + i]
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    let rest = n - first
+    while j < rest {
+        dst[first + j] = ring[j]
+        j += 1u64
+    }
+
+    head_tail2[1] = tail + n
+    n.to_i32()
+}
+
+// Write the lowest `nbits` bits of `value` MSB-first at bit offset `bit_pos`.
+// Bit 0 is the MSB (0x80) of `dst[0]`. Existing bits outside the written range
+// are preserved, including earlier bits in the starting byte. Returns the
+// ending bit offset as i32, -1i32 on invalid parameters, or -2i32 if the write
+// would exceed `dst_bytes * 8` bits (dst untouched).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_core_bitwriter_put_msb(
+    mut dst: [u8],
+    dst_bytes: u32,
+    bit_pos: u32,
+    value: u32,
+    nbits: u32,
+) -> i32 {
+    if nbits < 1u32 || nbits > 32u32 {
+        return -1i32
+    }
+    if dst.len() < dst_bytes.to_u64() {
+        return -1i32
+    }
+    let end_bits = bit_pos.to_u64() + nbits.to_u64()
+    if end_bits > dst_bytes.to_u64() * 8u64 {
+        return -2i32
+    }
+
+    let k: u32 = 0u32
+    while k < nbits {
+        let pos = bit_pos.to_u64() + k.to_u64()
+        let byte_index = pos >> 3u64
+        let bit_in_byte = 7u32 - (pos & 7u64).to_u32()
+        let mask = 1u32 << bit_in_byte
+        let cur = dst[byte_index].to_u32()
+        let bit = (value >> (nbits - 1u32 - k)) & 1u32
+        if bit != 0u32 {
+            dst[byte_index] = (cur | mask).to_u8()
+        } else {
+            dst[byte_index] = (cur & (0xFFu32 ^ mask)).to_u8()
+        }
+        k += 1u32
+    }
+    end_bits.to_i32()
+}
+
+// Read `nbits` bits MSB-first starting at bit offset `bit_pos` from `src`.
+// Bit 0 is the MSB (0x80) of `src[0]`. Stores the value into `out_val1[0]` and
+// returns the ending bit offset as i32, -1i32 on invalid parameters, or -2i32
+// if the read would exceed `src_bytes * 8` bits (out_val1 untouched).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_core_bitreader_get_msb(
+    src: [u8],
+    src_bytes: u32,
+    bit_pos: u32,
+    nbits: u32,
+    mut out_val1: [u32],
+) -> i32 {
+    if nbits < 1u32 || nbits > 32u32 {
+        return -1i32
+    }
+    if src.len() < src_bytes.to_u64() || out_val1.len() < 1u64 {
+        return -1i32
+    }
+    let end_bits = bit_pos.to_u64() + nbits.to_u64()
+    if end_bits > src_bytes.to_u64() * 8u64 {
+        return -2i32
+    }
+
+    let acc: u32 = 0u32
+    let k: u32 = 0u32
+    while k < nbits {
+        let pos = bit_pos.to_u64() + k.to_u64()
+        let byte_index = pos >> 3u64
+        let bit_in_byte = 7u32 - (pos & 7u64).to_u32()
+        let bit = (src[byte_index].to_u32() >> bit_in_byte) & 1u32
+        acc = (acc << 1u32) | bit
+        k += 1u32
+    }
+    out_val1[0] = acc
+    end_bits.to_i32()
+}

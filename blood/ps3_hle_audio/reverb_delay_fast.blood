@@ -16,7 +16,7 @@ priv const AUD_RV_I32_MAX: u64 = 2147483647u64
 priv const AUD_RV_DENORMAL_EPS: f32 = 1e-20f32
 
 // Flush denormals (`|v| < 1e-20`) and negative zero to +0.0.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn aud_rv_flush_denormal(v: f32) -> f32 {
     if std.f32.abs(v) < AUD_RV_DENORMAL_EPS {
@@ -27,7 +27,7 @@ priv fn aud_rv_flush_denormal(v: f32) -> f32 {
 }
 
 // Treat non-finite filter/gain parameters as 0.0.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn aud_rv_sanitize_param(v: f32) -> f32 {
     if std.f32.is_finite(v) { v } else { 0.0f32 }

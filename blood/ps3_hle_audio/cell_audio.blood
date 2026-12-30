@@ -617,7 +617,7 @@ pub fn AudioRuntime.poll_notify_event_by_key(mut rt: AudioRuntime, key: u64) -> 
             }
             let first = rt.notify_queues[i].events[0]
             rt.notify_queues[i].events.reverse()
-            let _ = try rt.notify_queues[i].events.pop()
+            let _ = rt.notify_queues[i].events.try_pop()
             rt.notify_queues[i].events.reverse()
             return .Some(first)
         }
@@ -633,7 +633,7 @@ pub fn AudioRuntime.poll_notify_event_by_id(mut rt: AudioRuntime, queue_id: u32)
             }
             let first = rt.notify_queues[i].events[0]
             rt.notify_queues[i].events.reverse()
-            let _ = try rt.notify_queues[i].events.pop()
+            let _ = rt.notify_queues[i].events.try_pop()
             rt.notify_queues[i].events.reverse()
             return .Some(first)
         }
@@ -810,66 +810,46 @@ pub fn AudioRuntime.mix_block(mut rt: AudioRuntime, mut vm: ps3_vm.GuestVm) -> u
                         s = s + 2u64
                     }
                 } else if nch == 8u64 {
+                    let vc = std.simd.f32x4.splat(c_coeff)
+                    let vlfe = std.simd.f32x4.splat(lfe_coeff)
+                    let vr = std.simd.f32x4.splat(r_coeff)
+                    let vs_c = std.simd.f32x4.splat(s_coeff)
                     let s: u64 = 0u64
                     let end4 = ns & 0xFFFFFFFFFFFFFFFCu64
                     while s < end4 {
-                        let b0 = chunk_off + s * 32u64
-                        let a0 = simd_load_f32x4_be(chunk, b0)
-                        let a0b = simd_load_f32x4_be(chunk, b0 + 16u64)
-                        let c0 = std.f32.fma(std.simd.f32x4.lane(a0, 2u64), c_coeff, std.simd.f32x4.lane(a0, 3u64) * lfe_coeff)
-                        let l0 = std.f32.fma(std.simd.f32x4.lane(a0b, 2u64), s_coeff, std.f32.fma(std.simd.f32x4.lane(a0b, 0u64), r_coeff, std.simd.f32x4.lane(a0, 0u64) + c0))
-                        let r0 = std.f32.fma(std.simd.f32x4.lane(a0b, 3u64), s_coeff, std.f32.fma(std.simd.f32x4.lane(a0b, 1u64), r_coeff, std.simd.f32x4.lane(a0, 1u64) + c0))
+                        let b = chunk_off + s * 32u64
+                        let a0 = std.simd.f32x4.to_array(simd_load_f32x4_be(chunk, b))
+                        let b0 = std.simd.f32x4.to_array(simd_load_f32x4_be(chunk, b + 16u64))
+                        let a1 = std.simd.f32x4.to_array(simd_load_f32x4_be(chunk, b + 32u64))
+                        let b1 = std.simd.f32x4.to_array(simd_load_f32x4_be(chunk, b + 48u64))
+                        let a2 = std.simd.f32x4.to_array(simd_load_f32x4_be(chunk, b + 64u64))
+                        let b2 = std.simd.f32x4.to_array(simd_load_f32x4_be(chunk, b + 80u64))
+                        let a3 = std.simd.f32x4.to_array(simd_load_f32x4_be(chunk, b + 96u64))
+                        let b3 = std.simd.f32x4.to_array(simd_load_f32x4_be(chunk, b + 112u64))
 
-                        let b1 = b0 + 32u64
-                        let a1 = simd_load_f32x4_be(chunk, b1)
-                        let a1b = simd_load_f32x4_be(chunk, b1 + 16u64)
-                        let c1 = std.f32.fma(std.simd.f32x4.lane(a1, 2u64), c_coeff, std.simd.f32x4.lane(a1, 3u64) * lfe_coeff)
-                        let l1 = std.f32.fma(std.simd.f32x4.lane(a1b, 2u64), s_coeff, std.f32.fma(std.simd.f32x4.lane(a1b, 0u64), r_coeff, std.simd.f32x4.lane(a1, 0u64) + c1))
-                        let r1 = std.f32.fma(std.simd.f32x4.lane(a1b, 3u64), s_coeff, std.f32.fma(std.simd.f32x4.lane(a1b, 1u64), r_coeff, std.simd.f32x4.lane(a1, 1u64) + c1))
+                        let fl = std.simd.f32x4.from_array([a0[0], a1[0], a2[0], a3[0]])
+                        let fr = std.simd.f32x4.from_array([a0[1], a1[1], a2[1], a3[1]])
+                        let center = std.simd.f32x4.from_array([a0[2], a1[2], a2[2], a3[2]])
+                        let lfe = std.simd.f32x4.from_array([a0[3], a1[3], a2[3], a3[3]])
+                        let rl = std.simd.f32x4.from_array([b0[0], b1[0], b2[0], b3[0]])
+                        let rr = std.simd.f32x4.from_array([b0[1], b1[1], b2[1], b3[1]])
+                        let sl = std.simd.f32x4.from_array([b0[2], b1[2], b2[2], b3[2]])
+                        let sr = std.simd.f32x4.from_array([b0[3], b1[3], b2[3], b3[3]])
 
-                        let b2 = b0 + 64u64
-                        let a2 = simd_load_f32x4_be(chunk, b2)
-                        let a2b = simd_load_f32x4_be(chunk, b2 + 16u64)
-                        let c2 = std.f32.fma(std.simd.f32x4.lane(a2, 2u64), c_coeff, std.simd.f32x4.lane(a2, 3u64) * lfe_coeff)
-                        let l2 = std.f32.fma(std.simd.f32x4.lane(a2b, 2u64), s_coeff, std.f32.fma(std.simd.f32x4.lane(a2b, 0u64), r_coeff, std.simd.f32x4.lane(a2, 0u64) + c2))
-                        let r2 = std.f32.fma(std.simd.f32x4.lane(a2b, 3u64), s_coeff, std.f32.fma(std.simd.f32x4.lane(a2b, 1u64), r_coeff, std.simd.f32x4.lane(a2, 1u64) + c2))
-
-                        let b3 = b0 + 96u64
-                        let a3 = simd_load_f32x4_be(chunk, b3)
-                        let a3b = simd_load_f32x4_be(chunk, b3 + 16u64)
-                        let c3 = std.f32.fma(std.simd.f32x4.lane(a3, 2u64), c_coeff, std.simd.f32x4.lane(a3, 3u64) * lfe_coeff)
-                        let l3 = std.f32.fma(std.simd.f32x4.lane(a3b, 2u64), s_coeff, std.f32.fma(std.simd.f32x4.lane(a3b, 0u64), r_coeff, std.simd.f32x4.lane(a3, 0u64) + c3))
-                        let r3 = std.f32.fma(std.simd.f32x4.lane(a3b, 3u64), s_coeff, std.f32.fma(std.simd.f32x4.lane(a3b, 1u64), r_coeff, std.simd.f32x4.lane(a3, 1u64) + c3))
+                        let c_mix = std.simd.f32x4.fma(center, vc, std.simd.f32x4.mul(lfe, vlfe))
+                        let left = std.simd.f32x4.fma(sl, vs_c, std.simd.f32x4.fma(rl, vr, std.simd.f32x4.add(fl, c_mix)))
+                        let right = std.simd.f32x4.fma(sr, vs_c, std.simd.f32x4.fma(rr, vr, std.simd.f32x4.add(fr, c_mix)))
+                        let l = std.simd.f32x4.to_array(left)
+                        let r = std.simd.f32x4.to_array(right)
 
                         let out_i = s * 2u64
                         let va0 = std.simd.f32x4.load_slice(mix_slice, out_i)
                         let va1 = std.simd.f32x4.load_slice(mix_slice, out_i + 4u64)
-                        let vs0 = std.simd.f32x4.from_array([l0, r0, l1, r1])
-                        let vs1 = std.simd.f32x4.from_array([l2, r2, l3, r3])
+                        let vs0 = std.simd.f32x4.from_array([l[0], r[0], l[1], r[1]])
+                        let vs1 = std.simd.f32x4.from_array([l[2], r[2], l[3], r[3]])
                         std.simd.f32x4.store_slice(std.simd.f32x4.fma(vs0, vg, va0), mut mix_slice, out_i)
                         std.simd.f32x4.store_slice(std.simd.f32x4.fma(vs1, vg, va1), mut mix_slice, out_i + 4u64)
                         s = s + 4u64
-                    }
-                    while s < ns {
-                        let b0 = chunk_off + s * 32u64
-                        let b1 = b0 + 32u64
-                        let v0b = std.simd.f32x4.to_array(simd_load_f32x4_be(chunk, b0))
-                        let v0c = std.simd.f32x4.to_array(simd_load_f32x4_be(chunk, b0 + 16u64))
-                        let c0 = std.f32.fma(v0b[2], c_coeff, v0b[3] * lfe_coeff)
-                        let l0 = std.f32.fma(v0c[2], s_coeff, std.f32.fma(v0c[0], r_coeff, v0b[0] + c0))
-                        let r0 = std.f32.fma(v0c[3], s_coeff, std.f32.fma(v0c[1], r_coeff, v0b[1] + c0))
-
-                        let v1b = std.simd.f32x4.to_array(simd_load_f32x4_be(chunk, b1))
-                        let v1c = std.simd.f32x4.to_array(simd_load_f32x4_be(chunk, b1 + 16u64))
-                        let c1 = std.f32.fma(v1b[2], c_coeff, v1b[3] * lfe_coeff)
-                        let l1 = std.f32.fma(v1c[2], s_coeff, std.f32.fma(v1c[0], r_coeff, v1b[0] + c1))
-                        let r1 = std.f32.fma(v1c[3], s_coeff, std.f32.fma(v1c[1], r_coeff, v1b[1] + c1))
-
-                        let out_i = s * 2u64
-                        let va = std.simd.f32x4.load_slice(mix_slice, out_i)
-                        let vs = std.simd.f32x4.from_array([l0, r0, l1, r1])
-                        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vs, vg, va), mut mix_slice, out_i)
-                        s = s + 2u64
                     }
                 } else if nch > 8u64 {
                     for s in 0u64..ns {

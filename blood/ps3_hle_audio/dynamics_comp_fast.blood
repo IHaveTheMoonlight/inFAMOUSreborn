@@ -16,7 +16,7 @@ priv const DYN_COMP_I32_MAX: u64 = 2147483647u64
 priv const DYN_COMP_DENORMAL_EPS: f32 = 1.0e-20f32
 
 // Flush NaN, +/-Inf and tiny (denormal-risk) values to +0.0.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn dyn_comp_flush_f32(x: f32) -> f32 {
     if !std.f32.is_finite(x) {
@@ -29,7 +29,7 @@ priv fn dyn_comp_flush_f32(x: f32) -> f32 {
 }
 
 // Portable f32x4 version of the finite + denormal flush.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn dyn_comp_flush_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
     let vzero = std.simd.f32x4.splat(0.0f32)
@@ -178,10 +178,22 @@ pub fn native_audio_crossfade_eq_power_f32x4(
     let tc = std.f32.clamp(t, 0.0f32, 1.0f32)
     let ga = std.f32.sqrt(1.0f32 - tc)
     let gb = std.f32.sqrt(tc)
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let vga = std.simd.f32x4.splat(ga)
     let vgb = std.simd.f32x4.splat(gb)
     let i: u64 = 0u64
+    while i < end8 {
+        let va0 = std.simd.f32x4.load_slice(a, i)
+        let vb0 = std.simd.f32x4.load_slice(b, i)
+        let va1 = std.simd.f32x4.load_slice(a, i + 4u64)
+        let vb1 = std.simd.f32x4.load_slice(b, i + 4u64)
+        let mixed0 = std.simd.f32x4.fma(va0, vga, std.simd.f32x4.mul(vb0, vgb))
+        let mixed1 = std.simd.f32x4.fma(va1, vga, std.simd.f32x4.mul(vb1, vgb))
+        std.simd.f32x4.store_slice(dyn_comp_flush_f32x4(mixed0), mut out, i)
+        std.simd.f32x4.store_slice(dyn_comp_flush_f32x4(mixed1), mut out, i + 4u64)
+        i = i + 8u64
+    }
     while i < end4 {
         let va = std.simd.f32x4.load_slice(a, i)
         let vb = std.simd.f32x4.load_slice(b, i)
@@ -213,8 +225,30 @@ pub fn native_audio_deinterleave_stereo_f32x4(
     if n > DYN_COMP_I32_MAX || interleaved_lr.len() < total || out_l.len() < n || out_r.len() < n {
         return -1i32
     }
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
+    while i < end8 {
+        let s0 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(interleaved_lr, i * 2u64))
+        let s1 = std.simd.f32x4.to_array(
+            std.simd.f32x4.load_slice(interleaved_lr, i * 2u64 + 4u64),
+        )
+        let s2 = std.simd.f32x4.to_array(
+            std.simd.f32x4.load_slice(interleaved_lr, i * 2u64 + 8u64),
+        )
+        let s3 = std.simd.f32x4.to_array(
+            std.simd.f32x4.load_slice(interleaved_lr, i * 2u64 + 12u64),
+        )
+        let l0 = std.simd.f32x4.from_array([s0[0], s0[2], s1[0], s1[2]])
+        let r0 = std.simd.f32x4.from_array([s0[1], s0[3], s1[1], s1[3]])
+        let l1 = std.simd.f32x4.from_array([s2[0], s2[2], s3[0], s3[2]])
+        let r1 = std.simd.f32x4.from_array([s2[1], s2[3], s3[1], s3[3]])
+        std.simd.f32x4.store_slice(dyn_comp_flush_f32x4(l0), mut out_l, i)
+        std.simd.f32x4.store_slice(dyn_comp_flush_f32x4(r0), mut out_r, i)
+        std.simd.f32x4.store_slice(dyn_comp_flush_f32x4(l1), mut out_l, i + 4u64)
+        std.simd.f32x4.store_slice(dyn_comp_flush_f32x4(r1), mut out_r, i + 4u64)
+        i = i + 8u64
+    }
     while i < end4 {
         let s0 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(interleaved_lr, i * 2u64))
         let s1 = std.simd.f32x4.to_array(

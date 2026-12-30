@@ -18,7 +18,7 @@ priv const CHR_DENORMAL_EPS: f32 = 1.0e-20f32
 priv const CHR_TWO_PI_F32: f32 = 6.283185307179586f32
 
 // Flush NaN, +/-Inf and tiny (denormal-risk) values to +0.0.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn chr_flush_f32(x: f32) -> f32 {
     if !std.f32.is_finite(x) {
@@ -31,7 +31,7 @@ priv fn chr_flush_f32(x: f32) -> f32 {
 }
 
 // Wrap a finite phase into [0, 2*pi). Non-finite intermediates fall back to 0.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn chr_wrap_phase(phase: f32) -> f32 {
     let k = std.f32.floor(phase / CHR_TWO_PI_F32)
@@ -80,16 +80,22 @@ pub fn native_audio_onepole_filter_f32(
     }
     let lp = chr_flush_f32(state[0u64])
     let i: u64 = 0u64
-    while i < n {
-        let x = chr_flush_f32(src[i])
-        let next_lp = chr_flush_f32(lp + alpha * (x - lp))
-        if is_highpass == 0u32 {
+    if is_highpass == 0u32 {
+        while i < n {
+            let x = chr_flush_f32(src[i])
+            let next_lp = chr_flush_f32(lp + alpha * (x - lp))
             dst[i] = next_lp
-        } else {
-            dst[i] = chr_flush_f32(x - next_lp)
+            lp = next_lp
+            i = i + 1u64
         }
-        lp = next_lp
-        i = i + 1u64
+    } else {
+        while i < n {
+            let x = chr_flush_f32(src[i])
+            let next_lp = chr_flush_f32(lp + alpha * (x - lp))
+            dst[i] = chr_flush_f32(x - next_lp)
+            lp = next_lp
+            i = i + 1u64
+        }
     }
     state[0u64] = lp
     count.to_i32()

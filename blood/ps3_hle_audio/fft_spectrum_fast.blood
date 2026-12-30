@@ -14,7 +14,7 @@ priv const FFT_FAST_I32_MAX: u32 = 2147483647u32
 priv const FFT_FAST_TWO_PI_F32: f32 = 6.283185307179586f32
 priv const FFT_FAST_TWO_PI_F64: f64 = 6.283185307179586476925286766559f64
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn fft_fast_is_valid_pow2_n(n: u32) -> bool {
     if n < 2u32 || n > FFT_FAST_MAX_N {
@@ -162,15 +162,13 @@ pub fn native_audio_apply_hann_window_f32(src: [f32], mut dst: [f32], n: u32) ->
     }
     let last = nu - 1u64
     let last_f = last.to_f32()
-    let i: u64 = 0u64
-    while i < nu {
-        if i == 0u64 || i == last {
-            dst[i] = 0.0f32
-        } else {
-            let t = i.to_f32() / last_f
-            let w = 0.5f32 * (1.0f32 - std.f32.cos(FFT_FAST_TWO_PI_F32 * t))
-            dst[i] = src[i] * w
-        }
+    dst[0u64] = 0.0f32
+    dst[last] = 0.0f32
+    let i: u64 = 1u64
+    while i < last {
+        let t = i.to_f32() / last_f
+        let w = 0.5f32 * (1.0f32 - std.f32.cos(FFT_FAST_TWO_PI_F32 * t))
+        dst[i] = src[i] * w
         i = i + 1u64
     }
     n.to_i32()
@@ -195,8 +193,20 @@ pub fn native_audio_fft_mag_sq_f32x4(
     if re.len() < n || im.len() < n || out_pow.len() < n {
         return -1i32
     }
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
+    while i < end8 {
+        let vr0 = std.simd.f32x4.load_slice(re, i)
+        let vi0 = std.simd.f32x4.load_slice(im, i)
+        let vr1 = std.simd.f32x4.load_slice(re, i + 4u64)
+        let vi1 = std.simd.f32x4.load_slice(im, i + 4u64)
+        let p0 = std.simd.f32x4.fma(vr0, vr0, std.simd.f32x4.mul(vi0, vi0))
+        let p1 = std.simd.f32x4.fma(vr1, vr1, std.simd.f32x4.mul(vi1, vi1))
+        std.simd.f32x4.store_slice(p0, mut out_pow, i)
+        std.simd.f32x4.store_slice(p1, mut out_pow, i + 4u64)
+        i = i + 8u64
+    }
     while i < end4 {
         let vr = std.simd.f32x4.load_slice(re, i)
         let vi = std.simd.f32x4.load_slice(im, i)

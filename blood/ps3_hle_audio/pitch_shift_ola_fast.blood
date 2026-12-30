@@ -16,7 +16,7 @@ priv const OLA_K_NORM_EPS: f32 = 1.0e-6f32
 priv const OLA_K_CORR_FLOOR: f32 = -2.0f32
 
 // Replace NaN with +0.0 while preserving all other values.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ola_k_nan_to_zero(x: f32) -> f32 {
     if std.f32.is_nan(x) { 0.0f32 } else { x }
@@ -50,7 +50,27 @@ pub fn native_audio_ola_hann_accum_f32(
     if off + n > dst.len() || off + n > norm_acc.len() {
         return -1i32
     }
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vgain = std.simd.f32x4.splat(gain)
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
+    while i < end4 {
+        let vw = std.simd.f32x4.load_slice(win, i)
+        let vs = std.simd.f32x4.load_slice(src, i)
+        let w = std.simd.f32x4.select(vw == vw, vw, vzero)
+        let s = std.simd.f32x4.select(vs == vs, vs, vzero)
+        let o = off + i
+        let vd = std.simd.f32x4.load_slice(dst, o)
+        let vn = std.simd.f32x4.load_slice(norm_acc, o)
+        let added = std.simd.f32x4.mul(std.simd.f32x4.mul(s, w), vgain)
+        std.simd.f32x4.store_slice(std.simd.f32x4.add(vd, added), mut dst, o)
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.add(vn, std.simd.f32x4.mul(w, w)),
+            mut norm_acc,
+            o,
+        )
+        i = i + 4u64
+    }
     while i < n {
         let w = ola_k_nan_to_zero(win[i])
         let s = ola_k_nan_to_zero(src[i])
@@ -77,7 +97,24 @@ pub fn native_audio_ola_normalize_f32(
     if n > OLA_K_I32_MAX || dst.len() < n || norm_acc.len() < n {
         return -1i32
     }
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let veps = std.simd.f32x4.splat(OLA_K_NORM_EPS)
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
+    while i < end4 {
+        let norm = std.simd.f32x4.load_slice(norm_acc, i)
+        let value = std.simd.f32x4.load_slice(dst, i)
+        let norm_finite = std.simd.f32x4.sub(norm, norm) == vzero
+        let value_finite = std.simd.f32x4.sub(value, value) == vzero
+        let ok = (norm > veps) & norm_finite & value_finite
+        let q = std.simd.f32x4.div(value, norm)
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.select(ok, q, vzero),
+            mut dst,
+            i,
+        )
+        i = i + 4u64
+    }
     while i < n {
         let norm = norm_acc[i]
         let value = dst[i]
@@ -123,11 +160,36 @@ pub fn native_audio_autocorr_pitch_lag_f32(
     let best_lag: u64 = min_lag.to_u64()
     let lag = min_lag.to_u64()
     let lag_end = max_lag.to_u64()
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     while lag <= lag_end {
         let num: f32 = 0.0f32
         let e0: f32 = 0.0f32
         let e1: f32 = 0.0f32
+        let vnum = vzero
+        let ve0 = vzero
+        let ve1 = vzero
         let i: u64 = 0u64
+        while i < end4 {
+            let va = std.simd.f32x4.load_slice(samples, i)
+            let vb = std.simd.f32x4.load_slice(samples, i + lag)
+            let a = std.simd.f32x4.select(va == va, va, vzero)
+            let b = std.simd.f32x4.select(vb == vb, vb, vzero)
+            vnum = std.simd.f32x4.fma(a, b, vnum)
+            ve0 = std.simd.f32x4.fma(a, a, ve0)
+            ve1 = std.simd.f32x4.fma(b, b, ve1)
+            i = i + 4u64
+        }
+        let nl = std.simd.f32x4.to_array(vnum)
+        let e0l = std.simd.f32x4.to_array(ve0)
+        let e1l = std.simd.f32x4.to_array(ve1)
+        let lane: u64 = 0u64
+        while lane < 4u64 {
+            num = num + nl[lane]
+            e0 = e0 + e0l[lane]
+            e1 = e1 + e1l[lane]
+            lane = lane + 1u64
+        }
         while i < n {
             let a = ola_k_nan_to_zero(samples[i])
             let b = ola_k_nan_to_zero(samples[i + lag])

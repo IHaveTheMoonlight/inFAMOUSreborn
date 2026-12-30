@@ -19,14 +19,14 @@ priv const AUD_BQ_DENORMAL_EPS: f32 = 1.0e-20f32
 priv const AUD_BQ_PI_OVER_4: f32 = 0.7853981633974483f32
 
 // Replace non-finite values with +0.0 while preserving finite values.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn aud_bq_sanitize_finite(x: f32) -> f32 {
     if std.f32.is_finite(x) { x } else { 0.0f32 }
 }
 
 // Flush NaN, +/-Inf and tiny (denormal-risk) values to +0.0.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn aud_bq_flush_f32(x: f32) -> f32 {
     if !std.f32.is_finite(x) {
@@ -39,7 +39,7 @@ priv fn aud_bq_flush_f32(x: f32) -> f32 {
 }
 
 // Portable f32x4 version of the finite + denormal flush.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn aud_bq_flush_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {
     let vzero = std.simd.f32x4.splat(0.0f32)
@@ -126,27 +126,27 @@ pub fn native_audio_biquad_process_stereo(
     let vna1 = std.simd.f32x4.splat(0.0f32 - aud_bq_sanitize_finite(coeffs5[3u64]))
     let vna2 = std.simd.f32x4.splat(0.0f32 - aud_bq_sanitize_finite(coeffs5[4u64]))
     // Lanes 0 and 1 hold left and right; lanes 2 and 3 stay zero.
-    let vz0 = std.simd.f32x4.from_array([
-        aud_bq_flush_f32(z_state4[0u64]),
-        aud_bq_flush_f32(z_state4[2u64]),
+    let vz0 = aud_bq_flush_f32x4(std.simd.f32x4.from_array([
+        z_state4[0u64],
+        z_state4[2u64],
         0.0f32,
         0.0f32,
-    ])
-    let vz1 = std.simd.f32x4.from_array([
-        aud_bq_flush_f32(z_state4[1u64]),
-        aud_bq_flush_f32(z_state4[3u64]),
+    ]))
+    let vz1 = aud_bq_flush_f32x4(std.simd.f32x4.from_array([
+        z_state4[1u64],
+        z_state4[3u64],
         0.0f32,
         0.0f32,
-    ])
+    ]))
     let f: u64 = 0u64
     while f < n {
         let o = f * 2u64
-        let vx = std.simd.f32x4.from_array([
-            aud_bq_flush_f32(buf[o]),
-            aud_bq_flush_f32(buf[o + 1u64]),
+        let vx = aud_bq_flush_f32x4(std.simd.f32x4.from_array([
+            buf[o],
+            buf[o + 1u64],
             0.0f32,
             0.0f32,
-        ])
+        ]))
         let vy = aud_bq_flush_f32x4(std.simd.f32x4.fma(vb0, vx, vz0))
         let y = std.simd.f32x4.to_array(vy)
         buf[o] = y[0]

@@ -16,7 +16,7 @@ priv const leq_k_i32_max: u64 = 2147483647u64
 priv const leq_k_denormal_eps: f32 = 1.0e-20f32
 
 // Flush NaN, +/-Inf and tiny (denormal-risk) values to +0.0.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn leq_k_flush_f32(x: f32) -> f32 {
     if !std.f32.is_finite(x) {
@@ -30,7 +30,7 @@ priv fn leq_k_flush_f32(x: f32) -> f32 {
 
 // Scalar rational Pade tanh: `fast_tanh(x * drive)` with NaN input -> 0 and
 // +/-Inf saturating to +/-1.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn leq_k_tanh_sample(x: f32, drive: f32) -> f32 {
     let safe = if std.f32.is_nan(x) { 0.0f32 } else { x }
@@ -41,17 +41,19 @@ priv fn leq_k_tanh_sample(x: f32, drive: f32) -> f32 {
 }
 
 // Portable f32x4 rational Pade tanh: NaN lanes -> 0, +/-Inf saturate +/-1.
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn leq_k_tanh_f32x4(v: simd<f32, 4>, drive: f32) -> simd<f32, 4> {
-    let vzero = std.simd.f32x4.splat(0.0f32)
-    let vlo = std.simd.f32x4.splat(-1.0f32)
-    let vhi = std.simd.f32x4.splat(1.0f32)
-    let vlim_lo = std.simd.f32x4.splat(-3.0f32)
-    let vlim_hi = std.simd.f32x4.splat(3.0f32)
-    let v27 = std.simd.f32x4.splat(27.0f32)
-    let v9 = std.simd.f32x4.splat(9.0f32)
-    let vdrive = std.simd.f32x4.splat(drive)
+priv fn leq_k_tanh_f32x4_with_consts(
+    v: simd<f32, 4>,
+    vdrive: simd<f32, 4>,
+    vzero: simd<f32, 4>,
+    vlo: simd<f32, 4>,
+    vhi: simd<f32, 4>,
+    vlim_lo: simd<f32, 4>,
+    vlim_hi: simd<f32, 4>,
+    v27: simd<f32, 4>,
+    v9: simd<f32, 4>,
+) -> simd<f32, 4> {
     let safe = std.simd.f32x4.select(v == v, v, vzero)
     let driven = std.simd.f32x4.mul(safe, vdrive)
     let x = std.simd.f32x4.min(std.simd.f32x4.max(driven, vlim_lo), vlim_hi)
@@ -83,11 +85,36 @@ pub fn native_audio_tanh_saturate_f32x4(mut buf: [f32], count: u32, drive: f32) 
     if !std.f32.is_finite(drive) || drive <= 0.0f32 || drive > 16.0f32 {
         return -1i32
     }
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vlo = std.simd.f32x4.splat(-1.0f32)
+    let vhi = std.simd.f32x4.splat(1.0f32)
+    let vlim_lo = std.simd.f32x4.splat(-3.0f32)
+    let vlim_hi = std.simd.f32x4.splat(3.0f32)
+    let v27 = std.simd.f32x4.splat(27.0f32)
+    let v9 = std.simd.f32x4.splat(9.0f32)
+    let vdrive = std.simd.f32x4.splat(drive)
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
+    while i < end8 {
+        let v0 = std.simd.f32x4.load_slice(buf, i)
+        let v1 = std.simd.f32x4.load_slice(buf, i + 4u64)
+        let y0 = leq_k_tanh_f32x4_with_consts(
+            v0, vdrive, vzero, vlo, vhi, vlim_lo, vlim_hi, v27, v9,
+        )
+        let y1 = leq_k_tanh_f32x4_with_consts(
+            v1, vdrive, vzero, vlo, vhi, vlim_lo, vlim_hi, v27, v9,
+        )
+        std.simd.f32x4.store_slice(y0, mut buf, i)
+        std.simd.f32x4.store_slice(y1, mut buf, i + 4u64)
+        i = i + 8u64
+    }
     while i < end4 {
         let v = std.simd.f32x4.load_slice(buf, i)
-        std.simd.f32x4.store_slice(leq_k_tanh_f32x4(v, drive), mut buf, i)
+        let y = leq_k_tanh_f32x4_with_consts(
+            v, vdrive, vzero, vlo, vhi, vlim_lo, vlim_hi, v27, v9,
+        )
+        std.simd.f32x4.store_slice(y, mut buf, i)
         i = i + 4u64
     }
     while i < n {
@@ -198,20 +225,26 @@ pub fn native_audio_3band_eq_split_mono(
     let lp_high: f32 = leq_k_flush_f32(state2[1u64])
     let unity = (low_gain == 1.0f32) && (mid_gain == 1.0f32) && (high_gain == 1.0f32)
     let i: u64 = 0u64
-    while i < n {
-        let x = leq_k_flush_f32(src[i])
-        lp_low = leq_k_flush_f32(lp_low + low_alpha * (x - lp_low))
-        lp_high = leq_k_flush_f32(lp_high + high_alpha * (x - lp_high))
-        if unity {
+    if unity {
+        while i < n {
+            let x = leq_k_flush_f32(src[i])
+            lp_low = leq_k_flush_f32(lp_low + low_alpha * (x - lp_low))
+            lp_high = leq_k_flush_f32(lp_high + high_alpha * (x - lp_high))
             dst[i] = x
-        } else {
+            i = i + 1u64
+        }
+    } else {
+        while i < n {
+            let x = leq_k_flush_f32(src[i])
+            lp_low = leq_k_flush_f32(lp_low + low_alpha * (x - lp_low))
+            lp_high = leq_k_flush_f32(lp_high + high_alpha * (x - lp_high))
             let low = lp_low
             let mid = lp_high - lp_low
             let high = x - lp_high
             let y = low * low_gain + mid * mid_gain + high * high_gain
             dst[i] = leq_k_flush_f32(y)
+            i = i + 1u64
         }
-        i = i + 1u64
     }
     state2[0u64] = lp_low
     state2[1u64] = lp_high

@@ -28,30 +28,36 @@ pub fn AudioRingBuffer.new(capacity_frames: u64) -> AudioRingBuffer {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn rb_advance_one(pos: u64, cap: u64) -> u64 {
     let next = pos + 1u64
     if next >= cap { 0u64 } else { next }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn rb_advance_pos(pos: u64, delta: u64, cap: u64) -> u64 {
     let next = pos + delta
     if next >= cap { next - cap } else { next }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn copy_f32_range(mut dst: [f32], dst_off: u64, src: [f32], src_off: u64, count: u64) {
     let i: u64 = 0u64
-    while i + 8u64 <= count {
-        let v = std.simd.f32x8.load_slice(src, src_off + i)
-        std.simd.f32x8.store_slice(v, mut dst, dst_off + i)
-        i = i + 8u64
+    while i + 16u64 <= count {
+        let v0 = std.simd.f32x4.load_slice(src, src_off + i)
+        let v1 = std.simd.f32x4.load_slice(src, src_off + i + 4u64)
+        let v2 = std.simd.f32x4.load_slice(src, src_off + i + 8u64)
+        let v3 = std.simd.f32x4.load_slice(src, src_off + i + 12u64)
+        std.simd.f32x4.store_slice(v0, mut dst, dst_off + i)
+        std.simd.f32x4.store_slice(v1, mut dst, dst_off + i + 4u64)
+        std.simd.f32x4.store_slice(v2, mut dst, dst_off + i + 8u64)
+        std.simd.f32x4.store_slice(v3, mut dst, dst_off + i + 12u64)
+        i = i + 16u64
     }
-    if i + 4u64 <= count {
+    while i + 4u64 <= count {
         let v = std.simd.f32x4.load_slice(src, src_off + i)
         std.simd.f32x4.store_slice(v, mut dst, dst_off + i)
         i = i + 4u64
@@ -111,6 +117,7 @@ pub fn AudioRingBuffer.push_frame(mut rb: AudioRingBuffer, left: f32, right: f32
 
 // Write interleaved stereo frames using 2-segment contiguous SIMD copies split at the wrap boundary.
 // Zero heap allocations and zero per-sample modulo operations.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn AudioRingBuffer.push_interleaved(mut rb: AudioRingBuffer, stereo_samples: [f32]) -> u64 {
     let frames = stereo_samples.len() / 2u64
@@ -170,6 +177,7 @@ pub fn AudioRingBuffer.push_interleaved(mut rb: AudioRingBuffer, stereo_samples:
 
 // Zero-allocation 2-segment read into a caller-provided interleaved stereo slice.
 // Returns the number of stereo frames popped.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn AudioRingBuffer.pop_into(mut rb: AudioRingBuffer, mut dst: [f32]) -> u64 {
     let dst_frames = dst.len() / 2u64
@@ -193,6 +201,7 @@ pub fn AudioRingBuffer.pop_into(mut rb: AudioRingBuffer, mut dst: [f32]) -> u64 
 
 // Zero-allocation 2-segment peek into a caller-provided interleaved stereo slice.
 // Returns the number of stereo frames copied.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn AudioRingBuffer.peek_into(rb: AudioRingBuffer, mut dst: [f32]) -> u64 {
     let dst_frames = dst.len() / 2u64

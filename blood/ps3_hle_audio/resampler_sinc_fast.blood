@@ -17,7 +17,7 @@ priv const lsnc_k_TWO: f32 = 2.0f32
 
 // Lanczos-2 windowed-sinc kernel: 1 at x == 0, 0 for |x| >= 2, and
 // sinc(x) * sinc(x / 2) elsewhere.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn lsnc_k_lanczos2_weight(x: f32) -> f32 {
     let ax = std.f32.abs(x)
@@ -78,21 +78,49 @@ pub fn native_audio_resample_lanczos2_mono(
         let base64 = base.to_i64()
         let sum: f32 = 0.0f32
         let wsum: f32 = 0.0f32
-        for k in -1i32..=2i32 {
-            let tap = base64 + k.to_i64()
-            let x = pos - tap.to_f32()
-            let w = lsnc_k_lanczos2_weight(x)
-            let clamped = if tap < 0i64 {
-                0i64
-            } else if tap > last_idx {
-                last_idx
-            } else {
-                tap
+        if base64 >= 1i64 && base64 + 2i64 <= last_idx {
+            let ubase = base64.to_u64()
+            let t0 = base64 - 1i64
+            let t1 = base64
+            let t2 = base64 + 1i64
+            let t3 = base64 + 2i64
+            let w0 = lsnc_k_lanczos2_weight(pos - t0.to_f32())
+            let w1 = lsnc_k_lanczos2_weight(pos - t1.to_f32())
+            let w2 = lsnc_k_lanczos2_weight(pos - t2.to_f32())
+            let w3 = lsnc_k_lanczos2_weight(pos - t3.to_f32())
+            let s0 = src[ubase - 1u64]
+            let s1 = src[ubase]
+            let s2 = src[ubase + 1u64]
+            let s3 = src[ubase + 2u64]
+            let v0 = if std.f32.is_nan(s0) { 0.0f32 } else { s0 }
+            let v1 = if std.f32.is_nan(s1) { 0.0f32 } else { s1 }
+            let v2 = if std.f32.is_nan(s2) { 0.0f32 } else { s2 }
+            let v3 = if std.f32.is_nan(s3) { 0.0f32 } else { s3 }
+            sum = v0 * w0
+            wsum = w0
+            sum = sum + v1 * w1
+            wsum = wsum + w1
+            sum = sum + v2 * w2
+            wsum = wsum + w2
+            sum = sum + v3 * w3
+            wsum = wsum + w3
+        } else {
+            for k in -1i32..=2i32 {
+                let tap = base64 + k.to_i64()
+                let x = pos - tap.to_f32()
+                let w = lsnc_k_lanczos2_weight(x)
+                let clamped = if tap < 0i64 {
+                    0i64
+                } else if tap > last_idx {
+                    last_idx
+                } else {
+                    tap
+                }
+                let s = src[clamped.to_u64()]
+                let sample = if std.f32.is_nan(s) { 0.0f32 } else { s }
+                sum = sum + sample * w
+                wsum = wsum + w
             }
-            let s = src[clamped.to_u64()]
-            let sample = if std.f32.is_nan(s) { 0.0f32 } else { s }
-            sum = sum + sample * w
-            wsum = wsum + w
         }
         dst[i] = if wsum != 0.0f32 { sum / wsum } else { 0.0f32 }
         i = i + 1u64
@@ -119,8 +147,24 @@ pub fn native_audio_lr_to_ms_f32x4(
         return -1i32
     }
     let vhalf = std.simd.f32x4.splat(0.5f32)
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
+    while i < end8 {
+        let vl0 = std.simd.f32x4.load_slice(left, i)
+        let vr0 = std.simd.f32x4.load_slice(right, i)
+        let vl1 = std.simd.f32x4.load_slice(left, i + 4u64)
+        let vr1 = std.simd.f32x4.load_slice(right, i + 4u64)
+        let vm0 = std.simd.f32x4.mul(std.simd.f32x4.add(vl0, vr0), vhalf)
+        let vs0 = std.simd.f32x4.mul(std.simd.f32x4.sub(vl0, vr0), vhalf)
+        let vm1 = std.simd.f32x4.mul(std.simd.f32x4.add(vl1, vr1), vhalf)
+        let vs1 = std.simd.f32x4.mul(std.simd.f32x4.sub(vl1, vr1), vhalf)
+        std.simd.f32x4.store_slice(vm0, mut mid, i)
+        std.simd.f32x4.store_slice(vs0, mut side, i)
+        std.simd.f32x4.store_slice(vm1, mut mid, i + 4u64)
+        std.simd.f32x4.store_slice(vs1, mut side, i + 4u64)
+        i = i + 8u64
+    }
     while i < end4 {
         let vl = std.simd.f32x4.load_slice(left, i)
         let vr = std.simd.f32x4.load_slice(right, i)
@@ -158,8 +202,20 @@ pub fn native_audio_ms_to_lr_f32x4(
         left.len() < n || right.len() < n {
         return -1i32
     }
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
+    while i < end8 {
+        let vm0 = std.simd.f32x4.load_slice(mid, i)
+        let vs0 = std.simd.f32x4.load_slice(side, i)
+        let vm1 = std.simd.f32x4.load_slice(mid, i + 4u64)
+        let vs1 = std.simd.f32x4.load_slice(side, i + 4u64)
+        std.simd.f32x4.store_slice(std.simd.f32x4.add(vm0, vs0), mut left, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.sub(vm0, vs0), mut right, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.add(vm1, vs1), mut left, i + 4u64)
+        std.simd.f32x4.store_slice(std.simd.f32x4.sub(vm1, vs1), mut right, i + 4u64)
+        i = i + 8u64
+    }
     while i < end4 {
         let vm = std.simd.f32x4.load_slice(mid, i)
         let vs = std.simd.f32x4.load_slice(side, i)

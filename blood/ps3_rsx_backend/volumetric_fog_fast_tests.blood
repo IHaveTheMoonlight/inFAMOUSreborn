@@ -1,0 +1,781 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds, NaN-Safety & Zero-Alloc Budget Tests for
+// volumetric_fog_fast.blood
+//
+// Every test title contains "volumetric_fog" so
+//   blood test ps3_rsx_backend -k volumetric_fog
+// runs the complete suite.
+//
+// Every private helper and constant in this file is prefixed with `vfog_t_`.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn vfog_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) {
+        return false
+    }
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn vfog_t_hg_ref(c_raw: f32, g: f32) -> f32 {
+    let c = if std.f32.is_nan(c_raw) {
+        0.0f32
+    } else {
+        std.f32.clamp(c_raw, -1.0f32, 1.0f32)
+    }
+    let denom = std.f32.max(
+        1.0e-6f32,
+        1.0f32 + g * g - 2.0f32 * g * c,
+    )
+    (1.0f32 - g * g) /
+        (12.5663706f32 * denom * std.f32.sqrt(denom))
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: Henyey-Greenstein phase function
+// ----------------------------------------------------------------------------
+
+test "volumetric_fog henyey_greenstein isotropic and forward scattering" {
+    let inv_4pi = 1.0f32 / 12.5663706f32
+    let cos_vals: [f32; 8] = [
+        -1.0f32,
+        -0.5f32,
+        0.0f32,
+        0.5f32,
+        1.0f32,
+        2.5f32,
+        -2.5f32,
+        std.f32.NAN,
+    ]
+
+    // Isotropic g = 0: phase is 1/(4*pi) for every cosine, including clamped
+    // out-of-range values and NaN (treated as 0).
+    let iso: [f32; 8] = [-9.0f32; 8]
+    assert native_rsx_henyey_greenstein_batch(
+        cos_vals,
+        8u32,
+        0.0f32,
+        mut iso,
+    ) == 8i32
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert vfog_t_approx(iso[i], inv_4pi, 1.0e-6f32)
+        assert iso[i] > 0.0f32 && std.f32.is_finite(iso[i])
+        i += 1u64
+    }
+
+    // Forward scattering g = 0.7 peaks at cos = 1 and exceeds back-scattering
+    // at cos = -1; the phase increases monotonically with cosine.
+    let fwd: [f32; 8] = [-9.0f32; 8]
+    assert native_rsx_henyey_greenstein_batch(
+        cos_vals,
+        8u32,
+        0.7f32,
+        mut fwd,
+    ) == 8i32
+    assert fwd[4] > fwd[0]
+    assert fwd[4] > fwd[3] && fwd[3] > fwd[2] &&
+        fwd[2] > fwd[1] && fwd[1] > fwd[0]
+    let peak_expected = 0.51f32 / (12.5663706f32 * 0.09f32 * 0.3f32)
+    assert vfog_t_approx(fwd[4], peak_expected, 1.0e-5f32)
+    // Clamped cosines and NaN match their canonical angles.
+    assert vfog_t_approx(fwd[5], fwd[4], 1.0e-6f32)
+    assert vfog_t_approx(fwd[6], fwd[0], 1.0e-6f32)
+    assert vfog_t_approx(fwd[7], fwd[2], 1.0e-6f32)
+    let j: u64 = 0u64
+    while j < 8u64 {
+        assert vfog_t_approx(
+            fwd[j],
+            vfog_t_hg_ref(cos_vals[j], 0.7f32),
+            1.0e-6f32,
+        )
+        j += 1u64
+    }
+
+    // Backward scattering g = -0.7 mirrors forward scattering.
+    let bwd: [f32; 8] = [-9.0f32; 8]
+    assert native_rsx_henyey_greenstein_batch(
+        cos_vals,
+        8u32,
+        -0.7f32,
+        mut bwd,
+    ) == 8i32
+    assert bwd[0] > bwd[4]
+    assert vfog_t_approx(bwd[0], fwd[4], 1.0e-5f32)
+    assert vfog_t_approx(bwd[4], fwd[0], 1.0e-6f32)
+
+    // g at the ±0.99 limits is valid.
+    let edge_cos: [f32; 2] = [1.0f32, -1.0f32]
+    let edge_pos: [f32; 2] = [-9.0f32; 2]
+    let edge_neg: [f32; 2] = [-9.0f32; 2]
+    assert native_rsx_henyey_greenstein_batch(
+        edge_cos, 2u32, 0.99f32, mut edge_pos,
+    ) == 2i32
+    assert native_rsx_henyey_greenstein_batch(
+        edge_cos, 2u32, -0.99f32, mut edge_neg,
+    ) == 2i32
+    assert edge_pos[0] > edge_pos[1]
+    assert edge_neg[1] > edge_neg[0]
+    assert std.f32.is_finite(edge_pos[0]) && std.f32.is_finite(edge_pos[1])
+    assert std.f32.is_finite(edge_neg[0]) && std.f32.is_finite(edge_neg[1])
+
+    // count == 0 is a valid no-op.
+    let empty: [f32; 1] = [-5.0f32; 1]
+    assert native_rsx_henyey_greenstein_batch(
+        edge_cos, 0u32, 0.5f32, mut empty,
+    ) == 0i32
+    assert empty[0] == -5.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: analytical exponential height-fog transmittance
+// ----------------------------------------------------------------------------
+
+test "volumetric_fog height_fog zero density, horizontal exact and analytical integral" {
+    // base_density == 0 always yields transmittance 1.0.
+    let wy0: [f32; 3] = [0.0f32, 12.0f32, -7.5f32]
+    let d0: [f32; 3] = [1.0f32, 5.0f32, 2.0f32]
+    let t0: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_height_fog_transmittance_batch(
+        3.0f32,
+        wy0,
+        d0,
+        3u32,
+        0.0f32,
+        0.35f32,
+        mut t0,
+    ) == 3i32
+    let i: u64 = 0u64
+    while i < 3u64 {
+        assert t0[i] == 1.0f32
+        i += 1u64
+    }
+
+    // Horizontal segment at cam_y == 0: dy == 0 so density is base_density
+    // and transmittance is exp(-d * rho).
+    let wy_h: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let d_h: [f32; 3] = [1.0f32, 2.5f32, 4.0f32]
+    let rho = 0.2f32
+    let t_h: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_height_fog_transmittance_batch(
+        0.0f32,
+        wy_h,
+        d_h,
+        3u32,
+        rho,
+        0.5f32,
+        mut t_h,
+    ) == 3i32
+    i = 0u64
+    while i < 3u64 {
+        let expected = std.f32.exp(-d_h[i] * rho)
+        assert vfog_t_approx(t_h[i], expected, 1.0e-6f32)
+        assert t_h[i] > 0.0f32 && t_h[i] <= 1.0f32
+        i += 1u64
+    }
+
+    // height_falloff == 0 removes vertical dependence: any world_y yields
+    // the same transmittance exp(-base_density * d).
+    let wy_flat: [f32; 3] = [7.0f32, -3.0f32, 5.0f32]
+    let d_flat: [f32; 3] = [2.0f32, 2.0f32, 2.0f32]
+    let t_flat: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_height_fog_transmittance_batch(
+        5.0f32,
+        wy_flat,
+        d_flat,
+        3u32,
+        0.3f32,
+        0.0f32,
+        mut t_flat,
+    ) == 3i32
+    let flat_expected = std.f32.exp(-0.6f32)
+    i = 0u64
+    while i < 3u64 {
+        assert vfog_t_approx(t_flat[i], flat_expected, 1.0e-6f32)
+        i += 1u64
+    }
+
+    // Non-horizontal analytical integral with t = height_falloff * dy = 2.
+    let wy_up: [f32; 1] = [6.0f32]
+    let d_up: [f32; 1] = [3.0f32]
+    let t_up: [f32; 1] = [-9.0f32; 1]
+    let base = 0.4f32
+    let falloff = 0.5f32
+    assert native_rsx_height_fog_transmittance_batch(
+        2.0f32,
+        wy_up,
+        d_up,
+        1u32,
+        base,
+        falloff,
+        mut t_up,
+    ) == 1i32
+    let od_up = base * std.f32.exp(-falloff * 2.0f32) *
+        ((1.0f32 - std.f32.exp(-2.0f32)) / 2.0f32) * 3.0f32
+    assert vfog_t_approx(t_up[0], std.f32.exp(-od_up), 1.0e-6f32)
+
+    // Downward segment (t < 0) also matches the analytical formula.
+    let wy_down: [f32; 1] = [0.0f32]
+    let d_down: [f32; 1] = [2.0f32]
+    let t_down: [f32; 1] = [-9.0f32; 1]
+    assert native_rsx_height_fog_transmittance_batch(
+        10.0f32,
+        wy_down,
+        d_down,
+        1u32,
+        0.25f32,
+        0.5f32,
+        mut t_down,
+    ) == 1i32
+    let od_down = 0.25f32 * std.f32.exp(-0.5f32 * 10.0f32) *
+        ((1.0f32 - std.f32.exp(5.0f32)) / (-5.0f32)) * 2.0f32
+    assert vfog_t_approx(t_down[0], std.f32.exp(-od_down), 1.0e-6f32)
+
+    // Negative distance clamps to 0, giving transmittance 1.0.
+    let d_neg: [f32; 1] = [-2.0f32]
+    let t_neg: [f32; 1] = [-9.0f32; 1]
+    assert native_rsx_height_fog_transmittance_batch(
+        1.0f32,
+        wy_up,
+        d_neg,
+        1u32,
+        0.9f32,
+        0.4f32,
+        mut t_neg,
+    ) == 1i32
+    assert t_neg[0] == 1.0f32
+
+    // Extreme density saturates to 0 without going negative or NaN.
+    let d_far: [f32; 1] = [100.0f32]
+    let t_far: [f32; 1] = [-9.0f32; 1]
+    assert native_rsx_height_fog_transmittance_batch(
+        0.0f32,
+        wy_h,
+        d_far,
+        1u32,
+        1.0e6f32,
+        0.0f32,
+        mut t_far,
+    ) == 1i32
+    assert t_far[0] == 0.0f32
+    assert std.f32.is_finite(t_far[0]) && t_far[0] >= 0.0f32
+}
+
+test "volumetric_fog height_fog continuity around small t threshold" {
+    // t = height_falloff * (world_y - cam_y); threshold is |t| < 1e-4.
+    let cam_y = 0.0f32
+    let falloff = 1.0f32
+    let base = 0.8f32
+    let d = 5.0f32
+    let wy: [f32; 5] = [
+        0.0f32,
+        5.0e-5f32,
+        9.999e-5f32,
+        1.0001e-4f32,
+        1.0e-3f32,
+    ]
+    let dist: [f32; 5] = [d; 5]
+    let out: [f32; 5] = [-9.0f32; 5]
+    assert native_rsx_height_fog_transmittance_batch(
+        cam_y,
+        wy,
+        dist,
+        5u32,
+        base,
+        falloff,
+        mut out,
+    ) == 5i32
+
+    // Values just below and just above the 1e-4 branch switch are continuous.
+    // The (1 - exp(-t)) / t branch loses f32 precision at t ~ 1e-4, so the
+    // two sides agree to ~1e-5 absolute transmittance.
+    assert vfog_t_approx(out[2], out[3], 5.0e-5f32)
+    assert std.f32.abs(out[2] - out[3]) < 5.0e-5f32
+
+    // Compare both sides with the exact analytical formula.
+    let od_below = base *
+        std.f32.exp(-falloff * (cam_y + 0.5f32 * wy[2])) * d
+    let od_above = base * std.f32.exp(-falloff * cam_y) *
+        ((1.0f32 - std.f32.exp(-falloff * wy[3])) /
+            (falloff * wy[3])) * d
+    assert vfog_t_approx(out[2], std.f32.exp(-od_below), 1.0e-6f32)
+    assert vfog_t_approx(out[3], std.f32.exp(-od_above), 1.0e-6f32)
+
+    // Horizontal dy == 0 uses the midpoint branch and equals exp(-d*rho).
+    assert vfog_t_approx(out[0], std.f32.exp(-base * d), 1.0e-6f32)
+
+    // Transmittance stays in [0, 1] and rises as density thins with height.
+    let i: u64 = 0u64
+    while i < 5u64 {
+        assert out[i] >= 0.0f32 && out[i] <= 1.0f32
+        assert std.f32.is_finite(out[i])
+        i += 1u64
+    }
+    assert out[1] > out[0] && out[4] > out[0] && out[4] > out[3]
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: front-to-back Beer-Lambert froxel column integrator
+// ----------------------------------------------------------------------------
+
+test "volumetric_fog froxel integrator zero extinction and uniform medium" {
+    // Zero extinction: transmittance stays exactly 1 and in-scatter
+    // accumulates linearly with depth (energy conservation).
+    let zero_in: [f32; 16] = [
+        0.5f32, 1.0f32, 2.0f32, 0.0f32,
+        0.5f32, 1.0f32, 2.0f32, 0.0f32,
+        0.5f32, 1.0f32, 2.0f32, 0.0f32,
+        0.5f32, 1.0f32, 2.0f32, 0.0f32,
+    ]
+    let zero_d: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let zero_out: [f32; 16] = [-9.0f32; 16]
+    assert native_rsx_froxel_integrate_column(
+        zero_in,
+        zero_d,
+        4u32,
+        mut zero_out,
+    ) == 4i32
+    let cum: [f32; 4] = [1.0f32, 3.0f32, 6.0f32, 10.0f32]
+    let z: u64 = 0u64
+    while z < 4u64 {
+        let base = z * 4u64
+        assert zero_out[base + 3u64] == 1.0f32
+        assert vfog_t_approx(zero_out[base], 0.5f32 * cum[z], 1.0e-6f32)
+        assert vfog_t_approx(
+            zero_out[base + 1u64],
+            1.0f32 * cum[z],
+            1.0e-6f32,
+        )
+        assert vfog_t_approx(
+            zero_out[base + 2u64],
+            2.0f32 * cum[z],
+            1.0e-6f32,
+        )
+        z += 1u64
+    }
+
+    // Constant uniform medium: 4 equal slices of length 1, ext = 0.5.
+    // Analytical result over L = 4:
+    //   accum = scatter * (1 - exp(-ext*L)) / ext
+    //   trans = exp(-ext*L)
+    let ext = 0.5f32
+    let scat_r = 0.2f32
+    let scat_g = 0.4f32
+    let scat_b = 0.8f32
+    let uni_in: [f32; 16] = [
+        scat_r, scat_g, scat_b, ext,
+        scat_r, scat_g, scat_b, ext,
+        scat_r, scat_g, scat_b, ext,
+        scat_r, scat_g, scat_b, ext,
+    ]
+    let uni_d: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let uni_out: [f32; 16] = [-9.0f32; 16]
+    assert native_rsx_froxel_integrate_column(
+        uni_in,
+        uni_d,
+        4u32,
+        mut uni_out,
+    ) == 4i32
+    let total_trans = std.f32.exp(-ext * 4.0f32)
+    let total_int = (1.0f32 - total_trans) / ext
+    assert vfog_t_approx(uni_out[12], scat_r * total_int, 1.0e-5f32)
+    assert vfog_t_approx(uni_out[13], scat_g * total_int, 1.0e-5f32)
+    assert vfog_t_approx(uni_out[14], scat_b * total_int, 1.0e-5f32)
+    assert vfog_t_approx(uni_out[15], total_trans, 1.0e-6f32)
+    // Every intermediate slice matches the same analytical law.
+    z = 0u64
+    while z < 4u64 {
+        let base = z * 4u64
+        let l = (z + 1u64).to_f32()
+        let st = std.f32.exp(-ext * l)
+        let si = (1.0f32 - st) / ext
+        assert vfog_t_approx(uni_out[base], scat_r * si, 1.0e-5f32)
+        assert vfog_t_approx(uni_out[base + 1u64], scat_g * si, 1.0e-5f32)
+        assert vfog_t_approx(uni_out[base + 2u64], scat_b * si, 1.0e-5f32)
+        assert vfog_t_approx(uni_out[base + 3u64], st, 1.0e-6f32)
+        z += 1u64
+    }
+
+    // Uneven slice depths still telescope to the same analytical integral.
+    let uneven_d: [f32; 3] = [0.5f32, 1.5f32, 2.0f32]
+    let uneven_in: [f32; 12] = [
+        scat_r, scat_g, scat_b, ext,
+        scat_r, scat_g, scat_b, ext,
+        scat_r, scat_g, scat_b, ext,
+    ]
+    let uneven_out: [f32; 12] = [-9.0f32; 12]
+    assert native_rsx_froxel_integrate_column(
+        uneven_in,
+        uneven_d,
+        3u32,
+        mut uneven_out,
+    ) == 3i32
+    assert vfog_t_approx(uneven_out[8], scat_r * total_int, 1.0e-5f32)
+    assert vfog_t_approx(uneven_out[9], scat_g * total_int, 1.0e-5f32)
+    assert vfog_t_approx(uneven_out[10], scat_b * total_int, 1.0e-5f32)
+    assert vfog_t_approx(uneven_out[11], total_trans, 1.0e-6f32)
+
+    // Small extinction (<= 1e-5) uses the linear step_len branch.
+    let tiny_ext = 1.0e-6f32
+    let tiny_in: [f32; 4] = [0.3f32, 0.6f32, 0.9f32, tiny_ext]
+    let tiny_d: [f32; 1] = [2.0f32]
+    let tiny_out: [f32; 4] = [-9.0f32; 4]
+    assert native_rsx_froxel_integrate_column(
+        tiny_in,
+        tiny_d,
+        1u32,
+        mut tiny_out,
+    ) == 1i32
+    assert vfog_t_approx(tiny_out[0], 0.6f32, 1.0e-6f32)
+    assert vfog_t_approx(tiny_out[1], 1.2f32, 1.0e-6f32)
+    assert vfog_t_approx(tiny_out[2], 1.8f32, 1.0e-6f32)
+    assert vfog_t_approx(
+        tiny_out[3],
+        std.f32.exp(-tiny_ext * 2.0f32),
+        1.0e-7f32,
+    )
+
+    // Negative depth and extinction clamp to zero.
+    let neg_in: [f32; 8] = [
+        0.9f32, 0.9f32, 0.9f32, -5.0f32,
+        0.2f32, 0.4f32, 0.6f32, 0.5f32,
+    ]
+    let neg_d: [f32; 2] = [-1.0f32, 2.0f32]
+    let neg_out: [f32; 8] = [-9.0f32; 8]
+    assert native_rsx_froxel_integrate_column(
+        neg_in,
+        neg_d,
+        2u32,
+        mut neg_out,
+    ) == 2i32
+    // First slice: step_len = 0, ext = 0 -> no change, trans = 1.
+    assert neg_out[0] == 0.0f32
+    assert neg_out[1] == 0.0f32
+    assert neg_out[2] == 0.0f32
+    assert neg_out[3] == 1.0f32
+    // Second slice: depth 2, ext 0.5.
+    let s1_trans = std.f32.exp(-1.0f32)
+    let s1_int = (1.0f32 - s1_trans) / 0.5f32
+    assert vfog_t_approx(neg_out[4], 0.2f32 * s1_int, 1.0e-5f32)
+    assert vfog_t_approx(neg_out[5], 0.4f32 * s1_int, 1.0e-5f32)
+    assert vfog_t_approx(neg_out[6], 0.6f32 * s1_int, 1.0e-5f32)
+    assert vfog_t_approx(neg_out[7], s1_trans, 1.0e-6f32)
+}
+
+// ----------------------------------------------------------------------------
+// Invalid parameters, NaN rejection and OOB leave outputs untouched
+// ----------------------------------------------------------------------------
+
+test "volumetric_fog invalid inputs, NaN rejection and OOB leave outputs untouched" {
+    // --- Henyey-Greenstein ---
+    let cos4: [f32; 4] = [0.0f32, 0.5f32, -0.5f32, 1.0f32]
+    let cos3: [f32; 3] = [0.0f32, 0.5f32, -0.5f32]
+    let hg_out: [f32; 4] = [-7.0f32; 4]
+    let hg_short: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_henyey_greenstein_batch(
+        cos4, 4u32, -1.0f32, mut hg_out,
+    ) == -1i32
+    assert native_rsx_henyey_greenstein_batch(
+        cos4, 4u32, 1.0f32, mut hg_out,
+    ) == -1i32
+    assert native_rsx_henyey_greenstein_batch(
+        cos4, 4u32, -0.9901f32, mut hg_out,
+    ) == -1i32
+    assert native_rsx_henyey_greenstein_batch(
+        cos4, 4u32, 0.9901f32, mut hg_out,
+    ) == -1i32
+    assert native_rsx_henyey_greenstein_batch(
+        cos4, 4u32, std.f32.NAN, mut hg_out,
+    ) == -1i32
+    assert native_rsx_henyey_greenstein_batch(
+        cos4, 4u32, std.f32.INFINITY, mut hg_out,
+    ) == -1i32
+    assert native_rsx_henyey_greenstein_batch(
+        cos4, 4u32, std.f32.NEG_INFINITY, mut hg_out,
+    ) == -1i32
+    assert native_rsx_henyey_greenstein_batch(
+        cos3, 4u32, 0.5f32, mut hg_out,
+    ) == -1i32
+    assert native_rsx_henyey_greenstein_batch(
+        cos4, 4u32, 0.5f32, mut hg_short,
+    ) == -1i32
+    assert native_rsx_henyey_greenstein_batch(
+        cos4, 0x80000000u32, 0.5f32, mut hg_out,
+    ) == -1i32
+    assert native_rsx_henyey_greenstein_batch(
+        cos4, 0xFFFFFFFFu32, 0.5f32, mut hg_out,
+    ) == -1i32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert hg_out[i] == -7.0f32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 3u64 {
+        assert hg_short[i] == -7.0f32
+        i += 1u64
+    }
+    // count == 0 is a valid no-op and leaves outputs untouched.
+    assert native_rsx_henyey_greenstein_batch(
+        cos4, 0u32, 0.5f32, mut hg_out,
+    ) == 0i32
+    i = 0u64
+    while i < 4u64 {
+        assert hg_out[i] == -7.0f32
+        i += 1u64
+    }
+
+    // --- Height fog ---
+    let wy_ok: [f32; 4] = [0.0f32, 1.0f32, 2.0f32, 3.0f32]
+    let dist_ok: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let wy_short: [f32; 3] = [0.0f32, 1.0f32, 2.0f32]
+    let dist_short: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let hf_out: [f32; 4] = [-7.0f32; 4]
+    let hf_short: [f32; 3] = [-7.0f32; 3]
+    // Negative / non-finite scalar parameters.
+    assert native_rsx_height_fog_transmittance_batch(
+        1.0f32, wy_ok, dist_ok, 4u32, -0.1f32, 0.5f32, mut hf_out,
+    ) == -1i32
+    assert native_rsx_height_fog_transmittance_batch(
+        1.0f32, wy_ok, dist_ok, 4u32, std.f32.NAN, 0.5f32, mut hf_out,
+    ) == -1i32
+    assert native_rsx_height_fog_transmittance_batch(
+        1.0f32, wy_ok, dist_ok, 4u32, std.f32.INFINITY, 0.5f32, mut hf_out,
+    ) == -1i32
+    assert native_rsx_height_fog_transmittance_batch(
+        1.0f32, wy_ok, dist_ok, 4u32, 0.2f32, -0.1f32, mut hf_out,
+    ) == -1i32
+    assert native_rsx_height_fog_transmittance_batch(
+        1.0f32, wy_ok, dist_ok, 4u32, 0.2f32, std.f32.NAN, mut hf_out,
+    ) == -1i32
+    assert native_rsx_height_fog_transmittance_batch(
+        1.0f32, wy_ok, dist_ok, 4u32, 0.2f32, std.f32.INFINITY, mut hf_out,
+    ) == -1i32
+    assert native_rsx_height_fog_transmittance_batch(
+        std.f32.NAN, wy_ok, dist_ok, 4u32, 0.2f32, 0.5f32, mut hf_out,
+    ) == -1i32
+    assert native_rsx_height_fog_transmittance_batch(
+        std.f32.INFINITY, wy_ok, dist_ok, 4u32, 0.2f32, 0.5f32, mut hf_out,
+    ) == -1i32
+    assert native_rsx_height_fog_transmittance_batch(
+        std.f32.NEG_INFINITY, wy_ok, dist_ok, 4u32, 0.2f32, 0.5f32, mut hf_out,
+    ) == -1i32
+    // NaN / Inf segment inputs.
+    let wy_nan: [f32; 4] = [0.0f32, std.f32.NAN, 2.0f32, 3.0f32]
+    let wy_inf: [f32; 4] = [0.0f32, 1.0f32, std.f32.INFINITY, 3.0f32]
+    let dist_nan: [f32; 4] = [1.0f32, 1.0f32, std.f32.NAN, 1.0f32]
+    let dist_inf: [f32; 4] = [1.0f32, std.f32.NEG_INFINITY, 1.0f32, 1.0f32]
+    assert native_rsx_height_fog_transmittance_batch(
+        1.0f32, wy_nan, dist_ok, 4u32, 0.2f32, 0.5f32, mut hf_out,
+    ) == -1i32
+    assert native_rsx_height_fog_transmittance_batch(
+        1.0f32, wy_inf, dist_ok, 4u32, 0.2f32, 0.5f32, mut hf_out,
+    ) == -1i32
+    assert native_rsx_height_fog_transmittance_batch(
+        1.0f32, wy_ok, dist_nan, 4u32, 0.2f32, 0.5f32, mut hf_out,
+    ) == -1i32
+    assert native_rsx_height_fog_transmittance_batch(
+        1.0f32, wy_ok, dist_inf, 4u32, 0.2f32, 0.5f32, mut hf_out,
+    ) == -1i32
+    // Short slices and count overflow.
+    assert native_rsx_height_fog_transmittance_batch(
+        1.0f32, wy_short, dist_ok, 4u32, 0.2f32, 0.5f32, mut hf_out,
+    ) == -1i32
+    assert native_rsx_height_fog_transmittance_batch(
+        1.0f32, wy_ok, dist_short, 4u32, 0.2f32, 0.5f32, mut hf_out,
+    ) == -1i32
+    assert native_rsx_height_fog_transmittance_batch(
+        1.0f32, wy_ok, dist_ok, 4u32, 0.2f32, 0.5f32, mut hf_short,
+    ) == -1i32
+    assert native_rsx_height_fog_transmittance_batch(
+        1.0f32, wy_ok, dist_ok, 0x80000000u32, 0.2f32, 0.5f32, mut hf_out,
+    ) == -1i32
+    i = 0u64
+    while i < 4u64 {
+        assert hf_out[i] == -7.0f32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 3u64 {
+        assert hf_short[i] == -7.0f32
+        i += 1u64
+    }
+    // count == 0 is a valid no-op.
+    assert native_rsx_height_fog_transmittance_batch(
+        1.0f32, wy_ok, dist_ok, 0u32, 0.2f32, 0.5f32, mut hf_out,
+    ) == 0i32
+    i = 0u64
+    while i < 4u64 {
+        assert hf_out[i] == -7.0f32
+        i += 1u64
+    }
+
+    // --- Froxel column ---
+    let fx_in: [f32; 12] = [
+        0.1f32, 0.2f32, 0.3f32, 0.5f32,
+        0.1f32, 0.2f32, 0.3f32, 0.5f32,
+        0.1f32, 0.2f32, 0.3f32, 0.5f32,
+    ]
+    let fx_in_short: [f32; 11] = [
+        0.1f32, 0.2f32, 0.3f32, 0.5f32,
+        0.1f32, 0.2f32, 0.3f32, 0.5f32,
+        0.1f32, 0.2f32, 0.3f32,
+    ]
+    let fx_d: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let fx_d_short: [f32; 2] = [1.0f32, 1.0f32]
+    let fx_out: [f32; 12] = [-7.0f32; 12]
+    let fx_out_short: [f32; 11] = [-7.0f32; 11]
+    assert native_rsx_froxel_integrate_column(
+        fx_in, fx_d, 0u32, mut fx_out,
+    ) == -1i32
+    assert native_rsx_froxel_integrate_column(
+        fx_in, fx_d, 0x80000000u32, mut fx_out,
+    ) == -1i32
+    assert native_rsx_froxel_integrate_column(
+        fx_in_short, fx_d, 3u32, mut fx_out,
+    ) == -1i32
+    assert native_rsx_froxel_integrate_column(
+        fx_in, fx_d_short, 3u32, mut fx_out,
+    ) == -1i32
+    assert native_rsx_froxel_integrate_column(
+        fx_in, fx_d, 3u32, mut fx_out_short,
+    ) == -1i32
+    // NaN / Inf in depths.
+    let fx_d_nan: [f32; 3] = [1.0f32, std.f32.NAN, 1.0f32]
+    let fx_d_inf: [f32; 3] = [1.0f32, 1.0f32, std.f32.INFINITY]
+    assert native_rsx_froxel_integrate_column(
+        fx_in, fx_d_nan, 3u32, mut fx_out,
+    ) == -1i32
+    assert native_rsx_froxel_integrate_column(
+        fx_in, fx_d_inf, 3u32, mut fx_out,
+    ) == -1i32
+    // NaN / Inf in scatter RGB and extinction.
+    let fx_in_nan_rgb: [f32; 12] = [
+        0.1f32, 0.2f32, 0.3f32, 0.5f32,
+        std.f32.NAN, 0.2f32, 0.3f32, 0.5f32,
+        0.1f32, 0.2f32, 0.3f32, 0.5f32,
+    ]
+    let fx_in_nan_ext: [f32; 12] = [
+        0.1f32, 0.2f32, 0.3f32, 0.5f32,
+        0.1f32, 0.2f32, 0.3f32, 0.5f32,
+        0.1f32, 0.2f32, 0.3f32, std.f32.NAN,
+    ]
+    let fx_in_inf_ext: [f32; 12] = [
+        0.1f32, 0.2f32, 0.3f32, 0.5f32,
+        0.1f32, 0.2f32, 0.3f32, 0.5f32,
+        0.1f32, 0.2f32, 0.3f32, std.f32.INFINITY,
+    ]
+    assert native_rsx_froxel_integrate_column(
+        fx_in_nan_rgb, fx_d, 3u32, mut fx_out,
+    ) == -1i32
+    assert native_rsx_froxel_integrate_column(
+        fx_in_nan_ext, fx_d, 3u32, mut fx_out,
+    ) == -1i32
+    assert native_rsx_froxel_integrate_column(
+        fx_in_inf_ext, fx_d, 3u32, mut fx_out,
+    ) == -1i32
+    i = 0u64
+    while i < 12u64 {
+        assert fx_out[i] == -7.0f32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 11u64 {
+        assert fx_out_short[i] == -7.0f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn vfog_t_zero_alloc_hg(
+    cos_theta: [f32],
+    count: u32,
+    g: f32,
+    mut out_phase: [f32],
+) -> i32 {
+    native_rsx_henyey_greenstein_batch(
+        cos_theta,
+        count,
+        g,
+        mut out_phase,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vfog_t_zero_alloc_height_fog(
+    cam_y: f32,
+    world_y: [f32],
+    dist: [f32],
+    count: u32,
+    base_density: f32,
+    height_falloff: f32,
+    mut out_trans: [f32],
+) -> i32 {
+    native_rsx_height_fog_transmittance_batch(
+        cam_y,
+        world_y,
+        dist,
+        count,
+        base_density,
+        height_falloff,
+        mut out_trans,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vfog_t_zero_alloc_froxel(
+    in_scat_ext4: [f32],
+    slice_depths: [f32],
+    slice_count: u32,
+    mut out_accum_trans4: [f32],
+) -> i32 {
+    native_rsx_froxel_integrate_column(
+        in_scat_ext4,
+        slice_depths,
+        slice_count,
+        mut out_accum_trans4,
+    )
+}
+
+test "volumetric_fog_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // Henyey-Greenstein.
+    let cos: [f32; 3] = [-1.0f32, 0.0f32, 1.0f32]
+    let phase: [f32; 3] = [-1.0f32; 3]
+    assert vfog_t_zero_alloc_hg(cos, 3u32, 0.5f32, mut phase) == 3i32
+    assert phase[2] > phase[1] && phase[1] > phase[0]
+    assert std.f32.is_finite(phase[0])
+
+    // Height fog.
+    let wy: [f32; 2] = [0.0f32, 4.0f32]
+    let dist: [f32; 2] = [2.0f32, 3.0f32]
+    let trans: [f32; 2] = [-1.0f32; 2]
+    assert vfog_t_zero_alloc_height_fog(
+        0.0f32, wy, dist, 2u32, 0.25f32, 0.5f32, mut trans,
+    ) == 2i32
+    assert trans[0] > 0.0f32 && trans[0] < 1.0f32
+    assert trans[1] > 0.0f32 && trans[1] < 1.0f32
+    assert trans[1] > trans[0]
+
+    // Froxel column.
+    let froxel: [f32; 8] = [
+        0.2f32, 0.4f32, 0.8f32, 0.5f32,
+        0.2f32, 0.4f32, 0.8f32, 0.5f32,
+    ]
+    let depths: [f32; 2] = [1.0f32, 1.0f32]
+    let out: [f32; 8] = [-1.0f32; 8]
+    assert vfog_t_zero_alloc_froxel(
+        froxel, depths, 2u32, mut out,
+    ) == 2i32
+    assert out[3] > 0.0f32 && out[3] < 1.0f32
+    assert out[7] < out[3]
+    assert std.f32.is_finite(out[4])
+}

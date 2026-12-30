@@ -1,0 +1,1087 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, branch, edge-case and zero-allocation tests for
+// ppu_003f2ea0_blood.blood (func_003F2EA0, func_003F3B28, func_003F3890).
+// ============================================================================
+
+priv const T_OBJ: u32 = 0x0100u32
+priv const T_STATE: u32 = 0x0800u32
+priv const T3_TOC: u32 = 0x7D74u32 // T3_TOC - 0x7974 == 0x0400
+priv const T3_TOC_FIELD: u64 = 0x0400u64
+priv const T3_GLOBAL_FIELD: u64 = 0x0600u64
+
+// --- 003F2EA0 mock state layout (relative to T_STATE) -----------------------
+priv const S2_C0660: u32 = 0x00u32
+priv const S2_C04A8: u32 = 0x04u32
+priv const S2_C02F0: u32 = 0x08u32
+priv const S2_C0148: u32 = 0x0Cu32
+priv const S2_C0900: u32 = 0x10u32
+priv const S2_C2E58: u32 = 0x14u32
+priv const S2_R0660: u32 = 0x18u32
+priv const S2_R04A8: u32 = 0x1Cu32
+priv const S2_R02F0: u32 = 0x20u32
+priv const S2_R0148: u32 = 0x24u32
+priv const S2_LOG0: u32 = 0x28u32
+priv const S2_LOG1: u32 = 0x60u32
+priv const S2_CFG: u32 = 0x98u32
+priv const S2_MUT24: u32 = 0x9Cu32
+priv const S2_MUT30: u32 = 0xA0u32
+priv const S2_MUT34: u32 = 0xA4u32
+priv const S2_MUT54: u32 = 0xA8u32
+priv const S2_MUT60: u32 = 0xACu32
+priv const S2_MUT64: u32 = 0xB0u32
+priv const S2_MUT50: u32 = 0xB4u32
+priv const S2_MUT5C: u32 = 0xB8u32
+priv const S2_MUT02F0_50: u32 = 0xBCu32
+
+priv const C2_0660_OK: u32 = 1u32 << 0u32
+priv const C2_04A8_OK: u32 = 1u32 << 1u32
+priv const C2_02F0_OK: u32 = 1u32 << 2u32
+priv const C2_0148_OK: u32 = 1u32 << 3u32
+priv const C2_0900_1_NONZERO: u32 = 1u32 << 4u32
+priv const C2_0900_2_NONZERO: u32 = 1u32 << 5u32
+priv const C2_2E58_OK: u32 = 1u32 << 6u32
+priv const C2_0660_MUTATE: u32 = 1u32 << 7u32
+priv const C2_02F0_MUTATE: u32 = 1u32 << 8u32
+priv const C2_2E58_MUTATE_ALWAYS: u32 = 1u32 << 9u32
+priv const C2_2E58_MUTATE_CALL2: u32 = 1u32 << 10u32
+priv const C2_2E58_CALL2_FAIL: u32 = 1u32 << 11u32
+
+// --- 003F3890 mock state layout ---------------------------------------------
+priv const S9_CALLS: u32 = 0x00u32
+priv const S9_LAST_OBJ: u32 = 0x04u32
+priv const S9_RET: u32 = 0x08u32
+
+// --- 003F3B28 mock state layout ---------------------------------------------
+priv const S3_PUMP: u32 = 0x00u32
+priv const S3_PROBE: u32 = 0x04u32
+priv const S3_TIMEOUT: u32 = 0x08u32
+priv const S3_T_R3: u32 = 0x0Cu32
+priv const S3_T_R4: u32 = 0x10u32
+priv const S3_T_R5: u32 = 0x14u32
+priv const S3_T_R6: u32 = 0x18u32
+priv const S3_CFG: u32 = 0x1Cu32
+
+priv const C3_PROBE_TRUE: u32 = 1u32 << 0u32
+priv const C3_PROBE_AFTER_TIMEOUT: u32 = 1u32 << 1u32
+priv const C3_PUMP_MAKE_EQUAL: u32 = 1u32 << 2u32
+priv const C3_TIMEOUT_MAKE_EQUAL: u32 = 1u32 << 3u32
+priv const C3_PROBE_AFTER_TIMEOUT2: u32 = 1u32 << 4u32
+
+// ----------------------------------------------------------------------------
+// Common test memory helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn t_state_ld(vm: [u8], off: u32) -> u32 {
+    std.bytes.load_u32_be(vm, T_STATE.to_u64() + off.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn t_state_st(mut vm: [u8], off: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, T_STATE.to_u64() + off.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_obj_ld(vm: [u8], off: u32) -> u32 {
+    std.bytes.load_u32_be(vm, T_OBJ.to_u64() + off.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn t_obj_st(mut vm: [u8], off: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, T_OBJ.to_u64() + off.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_zero_region(mut vm: [u8], start: u32, len: u64) {
+    let i: u64 = 0u64
+    while i < len {
+        vm[start.to_u64() + i] = 0u8
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 003F2EA0 mock hooks
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn t2ea0_mock_0660(mut vm: [u8], obj_ea: u32, r4: u32) -> bool {
+    t_state_st(mut vm, S2_C0660, t_state_ld(vm, S2_C0660) + 1u32)
+    t_state_st(mut vm, S2_R0660, r4)
+    let cfg = t_state_ld(vm, S2_CFG)
+    if (cfg & C2_0660_MUTATE) != 0u32 {
+        std.bytes.store_u32_be_slice(
+            mut vm,
+            obj_ea.to_u64() + 0x24u64,
+            t_state_ld(vm, S2_MUT24),
+        )
+        std.bytes.store_u32_be_slice(
+            mut vm,
+            obj_ea.to_u64() + 0x30u64,
+            t_state_ld(vm, S2_MUT30),
+        )
+    }
+    (cfg & C2_0660_OK) != 0u32
+}
+
+@inline
+@overflow(wrap)
+priv fn t2ea0_mock_04a8(mut vm: [u8], _obj_ea: u32, r4: u32) -> bool {
+    t_state_st(mut vm, S2_C04A8, t_state_ld(vm, S2_C04A8) + 1u32)
+    t_state_st(mut vm, S2_R04A8, r4)
+    (t_state_ld(vm, S2_CFG) & C2_04A8_OK) != 0u32
+}
+
+@inline
+@overflow(wrap)
+priv fn t2ea0_mock_02f0(mut vm: [u8], obj_ea: u32, r4: u32) -> bool {
+    t_state_st(mut vm, S2_C02F0, t_state_ld(vm, S2_C02F0) + 1u32)
+    t_state_st(mut vm, S2_R02F0, r4)
+    let cfg = t_state_ld(vm, S2_CFG)
+    if (cfg & C2_02F0_MUTATE) != 0u32 {
+        std.bytes.store_u32_be_slice(
+            mut vm,
+            obj_ea.to_u64() + 0x50u64,
+            t_state_ld(vm, S2_MUT02F0_50),
+        )
+    }
+    (cfg & C2_02F0_OK) != 0u32
+}
+
+@inline
+@overflow(wrap)
+priv fn t2ea0_mock_0148(mut vm: [u8], _obj_ea: u32, r4: u32) -> bool {
+    t_state_st(mut vm, S2_C0148, t_state_ld(vm, S2_C0148) + 1u32)
+    t_state_st(mut vm, S2_R0148, r4)
+    (t_state_ld(vm, S2_CFG) & C2_0148_OK) != 0u32
+}
+
+@inline
+@overflow(wrap)
+priv fn t2ea0_mock_0900(
+    mut vm: [u8],
+    obj_ea: u32,
+    r4: u32,
+    r5: u32,
+    r6: u32,
+    r7: u32,
+    r8: u32,
+    r9: u32,
+) -> bool {
+    let c = t_state_ld(vm, S2_C0900)
+    t_state_st(mut vm, S2_C0900, c + 1u32)
+    let log = if c == 0u32 { S2_LOG0 } else { S2_LOG1 }
+    t_state_st(mut vm, log, obj_ea)
+    t_state_st(mut vm, log + 4u32, r4)
+    t_state_st(mut vm, log + 8u32, r5)
+    t_state_st(mut vm, log + 12u32, r6)
+    t_state_st(mut vm, log + 16u32, r7)
+    t_state_st(mut vm, log + 20u32, r8)
+    t_state_st(mut vm, log + 24u32, r9)
+    let cfg = t_state_ld(vm, S2_CFG)
+    if c == 0u32 {
+        (cfg & C2_0900_1_NONZERO) != 0u32
+    } else {
+        (cfg & C2_0900_2_NONZERO) != 0u32
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn t2ea0_mock_2e58(mut vm: [u8], obj_ea: u32) -> bool {
+    let c = t_state_ld(vm, S2_C2E58) + 1u32
+    t_state_st(mut vm, S2_C2E58, c)
+    let cfg = t_state_ld(vm, S2_CFG)
+    let mutate = ((cfg & C2_2E58_MUTATE_ALWAYS) != 0u32)
+        || (((cfg & C2_2E58_MUTATE_CALL2) != 0u32) && c == 2u32)
+    if mutate {
+        std.bytes.store_u32_be_slice(mut vm, obj_ea.to_u64() + 0x24u64, t_state_ld(vm, S2_MUT24))
+        std.bytes.store_u32_be_slice(mut vm, obj_ea.to_u64() + 0x30u64, t_state_ld(vm, S2_MUT30))
+        std.bytes.store_u32_be_slice(mut vm, obj_ea.to_u64() + 0x34u64, t_state_ld(vm, S2_MUT34))
+        std.bytes.store_u32_be_slice(mut vm, obj_ea.to_u64() + 0x54u64, t_state_ld(vm, S2_MUT54))
+        std.bytes.store_u32_be_slice(mut vm, obj_ea.to_u64() + 0x60u64, t_state_ld(vm, S2_MUT60))
+        std.bytes.store_u32_be_slice(mut vm, obj_ea.to_u64() + 0x64u64, t_state_ld(vm, S2_MUT64))
+        std.bytes.store_u32_be_slice(mut vm, obj_ea.to_u64() + 0x50u64, t_state_ld(vm, S2_MUT50))
+        std.bytes.store_u32_be_slice(mut vm, obj_ea.to_u64() + 0x5Cu64, t_state_ld(vm, S2_MUT5C))
+    }
+    if c == 2u32 && (cfg & C2_2E58_CALL2_FAIL) != 0u32 {
+        return false
+    }
+    (cfg & C2_2E58_OK) != 0u32
+}
+
+@inline
+@overflow(wrap)
+priv fn t2ea0_init(mut vm: [u8]) {
+    t_zero_region(mut vm, T_OBJ, 0x80u64)
+    t_zero_region(mut vm, T_STATE, 0x100u64)
+    t_obj_st(mut vm, 0x20u32, 0x100u32)
+    t_obj_st(mut vm, 0x24u32, 0x200u32)
+    t_obj_st(mut vm, 0x2Cu32, 0x1000u32)
+    t_obj_st(mut vm, 0x30u32, 0x100u32)
+    t_obj_st(mut vm, 0x34u32, 0x1000u32)
+    t_obj_st(mut vm, 0x50u32, 0x300u32)
+    t_obj_st(mut vm, 0x54u32, 0x400u32)
+    t_obj_st(mut vm, 0x5Cu32, 0x1000u32)
+    t_obj_st(mut vm, 0x60u32, 0x200u32)
+    t_obj_st(mut vm, 0x64u32, 0x1000u32)
+    t_obj_st(mut vm, 0x78u32, 0u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn t2ea0_log(vm: [u8], slot: u32, field: u32) -> u32 {
+    let base = if slot == 0u32 { S2_LOG0 } else { S2_LOG1 }
+    t_state_ld(vm, base + field * 4u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_003f2ea0(
+    mut vm: [u8],
+    obj_ea: u32,
+    r4: u32,
+    r5: u32,
+    r6: u32,
+    r7: u32,
+    r8: u32,
+    r9: u32,
+    hooks: Ppu003f2ea0Hooks,
+) -> i32 {
+    native_ppu_003F2EA0_capacity_check(mut vm, obj_ea, r4, r5, r6, r7, r8, r9, hooks)
+}
+
+@overflow(wrap)
+priv fn t2ea0_call(mut vm: [u8]) -> i32 {
+    let hooks = Ppu003f2ea0Hooks {
+        reserve_003f0660: t2ea0_mock_0660,
+        reserve_003f04a8: t2ea0_mock_04a8,
+        reserve_003f02f0: t2ea0_mock_02f0,
+        reserve_003f0148: t2ea0_mock_0148,
+        emit_003f0900: t2ea0_mock_0900,
+        commit_003f2e58: t2ea0_mock_2e58,
+    }
+    zero_alloc_003f2ea0(mut vm, T_OBJ, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, hooks)
+}
+
+priv fn t2ea0_false_grow(mut _vm: [u8], _obj_ea: u32, _r4: u32) -> bool {
+    false
+}
+
+priv fn t2ea0_false_emit(
+    mut _vm: [u8],
+    _obj_ea: u32,
+    _r4: u32,
+    _r5: u32,
+    _r6: u32,
+    _r7: u32,
+    _r8: u32,
+    _r9: u32,
+) -> bool {
+    false
+}
+
+priv fn t2ea0_false_commit(mut _vm: [u8], _obj_ea: u32) -> bool {
+    false
+}
+
+// ----------------------------------------------------------------------------
+// 003F2EA0 tests
+// ----------------------------------------------------------------------------
+
+test "003F2EA0 fast path increments counter and preserves helper arguments" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t2ea0_init(mut vm)
+    assert t2ea0_call(mut vm) == 1i32
+    assert t_state_ld(vm, S2_C0660) == 0u32
+    assert t_state_ld(vm, S2_C04A8) == 0u32
+    assert t_state_ld(vm, S2_C02F0) == 0u32
+    assert t_state_ld(vm, S2_C0148) == 0u32
+    assert t_state_ld(vm, S2_C0900) == 1u32
+    assert t_state_ld(vm, S2_C2E58) == 0u32
+    assert t2ea0_log(vm, 0u32, 0u32) == T_OBJ
+    assert t2ea0_log(vm, 0u32, 1u32) == 1u32
+    assert t2ea0_log(vm, 0u32, 2u32) == 2u32
+    assert t2ea0_log(vm, 0u32, 3u32) == 3u32
+    assert t2ea0_log(vm, 0u32, 4u32) == 4u32
+    assert t2ea0_log(vm, 0u32, 5u32) == 5u32
+    assert t2ea0_log(vm, 0u32, 6u32) == 6u32
+    assert t_obj_ld(vm, 0x78u32) == 1u32
+    assert t_obj_ld(vm, 0x20u32) == 0x100u32
+    assert t_obj_ld(vm, 0x2Cu32) == 0x1000u32
+
+    // rlwinm clears the sign bit before incrementing, and +1 wraps.
+    t2ea0_init(mut vm)
+    t_obj_st(mut vm, 0x78u32, 0x80000005u32)
+    assert t2ea0_call(mut vm) == 1i32
+    assert t_obj_ld(vm, 0x78u32) == 6u32
+
+    t2ea0_init(mut vm)
+    t_obj_st(mut vm, 0x78u32, 0x7FFFFFFFu32)
+    assert t2ea0_call(mut vm) == 1i32
+    assert t_obj_ld(vm, 0x78u32) == 0x80000000u32
+}
+
+test "003F2EA0 entry capacity failure calls 0660 and aborts on false" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t2ea0_init(mut vm)
+    t_obj_st(mut vm, 0x2Cu32, 0u32)
+    assert t2ea0_call(mut vm) == 0i32
+    assert t_state_ld(vm, S2_C0660) == 1u32
+    assert t_state_ld(vm, S2_R0660) == 0x120u32
+    assert t_state_ld(vm, S2_C0900) == 0u32
+    assert t_obj_ld(vm, 0x78u32) == 0u32
+
+    // Exactly at capacity does not call 0660.
+    t2ea0_init(mut vm)
+    t_obj_st(mut vm, 0x2Cu32, 0x120u32)
+    assert t2ea0_call(mut vm) == 1i32
+    assert t_state_ld(vm, S2_C0660) == 0u32
+
+    // One byte short calls 0660; a successful grow continues to 0900.
+    t2ea0_init(mut vm)
+    t_obj_st(mut vm, 0x2Cu32, 0x11Fu32)
+    t_state_st(mut vm, S2_CFG, C2_0660_OK)
+    assert t2ea0_call(mut vm) == 1i32
+    assert t_state_ld(vm, S2_C0660) == 1u32
+    assert t_state_ld(vm, S2_R0660) == 0x120u32
+    assert t_state_ld(vm, S2_C0900) == 1u32
+    assert t_obj_ld(vm, 0x78u32) == 1u32
+}
+
+test "003F2EA0 entry grow snapshots +0x24/+0x30 before 0660 mutation" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t2ea0_init(mut vm)
+    t_obj_st(mut vm, 0x2Cu32, 0u32)
+    t_obj_st(mut vm, 0x34u32, 0x100u32)
+    t_state_st(mut vm, S2_CFG, C2_0660_OK | C2_0660_MUTATE | C2_04A8_OK)
+    t_state_st(mut vm, S2_MUT24, 0u32)
+    t_state_st(mut vm, S2_MUT30, 0u32)
+    assert t2ea0_call(mut vm) == 1i32
+    assert t_state_ld(vm, S2_C0660) == 1u32
+    assert t_state_ld(vm, S2_C04A8) == 1u32
+    // Snapshot needed = 0x200 + (1<<1) - 0x100 + 2 = 0x104.
+    assert t_state_ld(vm, S2_R04A8) == 0x104u32
+    assert t_state_ld(vm, S2_C0900) == 1u32
+    assert t_obj_ld(vm, 0x78u32) == 1u32
+
+    // 04A8 false aborts before 0900.
+    t2ea0_init(mut vm)
+    t_obj_st(mut vm, 0x2Cu32, 0u32)
+    t_obj_st(mut vm, 0x34u32, 0x100u32)
+    t_state_st(mut vm, S2_CFG, C2_0660_OK | C2_0660_MUTATE)
+    t_state_st(mut vm, S2_MUT24, 0u32)
+    t_state_st(mut vm, S2_MUT30, 0u32)
+    assert t2ea0_call(mut vm) == 0i32
+    assert t_state_ld(vm, S2_C0660) == 1u32
+    assert t_state_ld(vm, S2_C04A8) == 1u32
+    assert t_state_ld(vm, S2_R04A8) == 0x104u32
+    assert t_state_ld(vm, S2_C0900) == 0u32
+    assert t_obj_ld(vm, 0x78u32) == 0u32
+}
+
+test "003F2EA0 2F20 capacity check passes, grows and aborts" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t2ea0_init(mut vm)
+    t_obj_st(mut vm, 0x34u32, 0x103u32)
+    t_state_st(mut vm, S2_CFG, C2_04A8_OK)
+    assert t2ea0_call(mut vm) == 1i32
+    assert t_state_ld(vm, S2_C0660) == 0u32
+    assert t_state_ld(vm, S2_C04A8) == 1u32
+    assert t_state_ld(vm, S2_R04A8) == 0x104u32
+    assert t_state_ld(vm, S2_C0900) == 1u32
+
+    t2ea0_init(mut vm)
+    t_obj_st(mut vm, 0x34u32, 0x103u32)
+    assert t2ea0_call(mut vm) == 0i32
+    assert t_state_ld(vm, S2_C04A8) == 1u32
+    assert t_state_ld(vm, S2_C0900) == 0u32
+    assert t_obj_ld(vm, 0x78u32) == 0u32
+}
+
+test "003F2EA0 0900 retry path and commit failure" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t2ea0_init(mut vm)
+    t_state_st(mut vm, S2_CFG, C2_0900_1_NONZERO)
+    assert t2ea0_call(mut vm) == 0i32
+    assert t_state_ld(vm, S2_C0900) == 1u32
+    assert t_state_ld(vm, S2_C2E58) == 1u32
+    assert t_obj_ld(vm, 0x78u32) == 0u32
+    assert t2ea0_log(vm, 0u32, 0u32) == T_OBJ
+    assert t2ea0_log(vm, 0u32, 1u32) == 1u32
+    assert t2ea0_log(vm, 0u32, 6u32) == 6u32
+
+    // Commit succeeds, capacities pass, second 0900 returns zero -> success.
+    t2ea0_init(mut vm)
+    t_state_st(mut vm, S2_CFG, C2_0900_1_NONZERO | C2_2E58_OK)
+    assert t2ea0_call(mut vm) == 1i32
+    assert t_state_ld(vm, S2_C0900) == 2u32
+    assert t_state_ld(vm, S2_C2E58) == 1u32
+    assert t_state_ld(vm, S2_C04A8) == 0u32
+    assert t_state_ld(vm, S2_C02F0) == 0u32
+    assert t_state_ld(vm, S2_C0148) == 0u32
+    assert t_obj_ld(vm, 0x78u32) == 1u32
+    assert t2ea0_log(vm, 0u32, 1u32) == 1u32
+    assert t2ea0_log(vm, 0u32, 5u32) == 5u32
+    assert t2ea0_log(vm, 1u32, 1u32) == 1u32
+    assert t2ea0_log(vm, 1u32, 5u32) == 5u32
+}
+
+test "003F2EA0 first post-commit grow checks and +0x50 snapshot" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t2ea0_init(mut vm)
+    t_state_st(
+        mut vm,
+        S2_CFG,
+        C2_0900_1_NONZERO
+            | C2_2E58_OK
+            | C2_2E58_MUTATE_ALWAYS
+            | C2_04A8_OK
+            | C2_02F0_OK
+            | C2_0148_OK
+            | C2_02F0_MUTATE,
+    )
+    t_state_st(mut vm, S2_MUT24, 0x100u32)
+    t_state_st(mut vm, S2_MUT30, 0u32)
+    t_state_st(mut vm, S2_MUT34, 0x50u32)
+    t_state_st(mut vm, S2_MUT54, 0x100u32)
+    t_state_st(mut vm, S2_MUT60, 0u32)
+    t_state_st(mut vm, S2_MUT64, 0x50u32)
+    t_state_st(mut vm, S2_MUT50, 0x300u32)
+    t_state_st(mut vm, S2_MUT5C, 0x10u32)
+    t_state_st(mut vm, S2_MUT02F0_50, 0x9999u32)
+    assert t2ea0_call(mut vm) == 1i32
+    assert t_state_ld(vm, S2_C04A8) == 1u32
+    assert t_state_ld(vm, S2_R04A8) == 0x104u32
+    assert t_state_ld(vm, S2_C02F0) == 1u32
+    assert t_state_ld(vm, S2_R02F0) == 0x10Au32
+    assert t_state_ld(vm, S2_C0148) == 1u32
+    // r21 snapshot is 0x300, so needed = (6<<3) + 0x300 + 8 = 0x338.
+    assert t_state_ld(vm, S2_R0148) == 0x338u32
+    assert t_state_ld(vm, S2_C0900) == 2u32
+    assert t_state_ld(vm, S2_C2E58) == 1u32
+    assert t_obj_ld(vm, 0x78u32) == 1u32
+}
+
+test "003F2EA0 first post-commit grow failures abort cleanly" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+
+    // 04A8 false.
+    t2ea0_init(mut vm)
+    t_state_st(mut vm, S2_CFG, C2_0900_1_NONZERO | C2_2E58_OK | C2_2E58_MUTATE_ALWAYS)
+    t_state_st(mut vm, S2_MUT24, 0x100u32)
+    t_state_st(mut vm, S2_MUT30, 0u32)
+    t_state_st(mut vm, S2_MUT34, 0x50u32)
+    t_state_st(mut vm, S2_MUT64, 0x1000u32)
+    t_state_st(mut vm, S2_MUT5C, 0x1000u32)
+    assert t2ea0_call(mut vm) == 0i32
+    assert t_state_ld(vm, S2_C04A8) == 1u32
+    assert t_state_ld(vm, S2_C02F0) == 0u32
+    assert t_state_ld(vm, S2_C0900) == 1u32
+    assert t_obj_ld(vm, 0x78u32) == 0u32
+
+    // 02F0 false.
+    t2ea0_init(mut vm)
+    t_state_st(mut vm, S2_CFG, C2_0900_1_NONZERO | C2_2E58_OK | C2_2E58_MUTATE_ALWAYS | C2_04A8_OK)
+    t_state_st(mut vm, S2_MUT24, 0x100u32)
+    t_state_st(mut vm, S2_MUT30, 0u32)
+    t_state_st(mut vm, S2_MUT34, 0x1000u32)
+    t_state_st(mut vm, S2_MUT54, 0x100u32)
+    t_state_st(mut vm, S2_MUT60, 0u32)
+    t_state_st(mut vm, S2_MUT64, 0x50u32)
+    t_state_st(mut vm, S2_MUT5C, 0x1000u32)
+    assert t2ea0_call(mut vm) == 0i32
+    assert t_state_ld(vm, S2_C04A8) == 0u32
+    assert t_state_ld(vm, S2_C02F0) == 1u32
+    assert t_state_ld(vm, S2_R02F0) == 0x10Au32
+    assert t_state_ld(vm, S2_C0900) == 1u32
+
+    // 0148 false.
+    t2ea0_init(mut vm)
+    t_state_st(
+        mut vm,
+        S2_CFG,
+        C2_0900_1_NONZERO | C2_2E58_OK | C2_2E58_MUTATE_ALWAYS | C2_04A8_OK | C2_02F0_OK,
+    )
+    t_state_st(mut vm, S2_MUT24, 0x100u32)
+    t_state_st(mut vm, S2_MUT30, 0u32)
+    t_state_st(mut vm, S2_MUT34, 0x1000u32)
+    t_state_st(mut vm, S2_MUT54, 0x100u32)
+    t_state_st(mut vm, S2_MUT60, 0u32)
+    t_state_st(mut vm, S2_MUT64, 0x1000u32)
+    t_state_st(mut vm, S2_MUT50, 0x300u32)
+    t_state_st(mut vm, S2_MUT5C, 0x10u32)
+    assert t2ea0_call(mut vm) == 0i32
+    assert t_state_ld(vm, S2_C0148) == 1u32
+    assert t_state_ld(vm, S2_R0148) == 0x338u32
+    assert t_state_ld(vm, S2_C0900) == 1u32
+    assert t_obj_ld(vm, 0x78u32) == 0u32
+}
+
+test "003F2EA0 second 0900 retry and second commit paths" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+
+    // Both 0900 calls retry, both commits succeed, all capacities pass.
+    t2ea0_init(mut vm)
+    t_state_st(mut vm, S2_CFG, C2_0900_1_NONZERO | C2_0900_2_NONZERO | C2_2E58_OK)
+    assert t2ea0_call(mut vm) == 1i32
+    assert t_state_ld(vm, S2_C0900) == 2u32
+    assert t_state_ld(vm, S2_C2E58) == 2u32
+    assert t_state_ld(vm, S2_C04A8) == 0u32
+    assert t_state_ld(vm, S2_C02F0) == 0u32
+    assert t_state_ld(vm, S2_C0148) == 0u32
+    assert t_obj_ld(vm, 0x78u32) == 1u32
+    assert t2ea0_log(vm, 1u32, 1u32) == 1u32
+    assert t2ea0_log(vm, 1u32, 6u32) == 6u32
+
+    // Second commit false aborts.
+    t2ea0_init(mut vm)
+    t_state_st(
+        mut vm,
+        S2_CFG,
+        C2_0900_1_NONZERO | C2_0900_2_NONZERO | C2_2E58_OK | C2_2E58_CALL2_FAIL,
+    )
+    assert t2ea0_call(mut vm) == 0i32
+    assert t_state_ld(vm, S2_C0900) == 2u32
+    assert t_state_ld(vm, S2_C2E58) == 2u32
+    assert t_obj_ld(vm, 0x78u32) == 0u32
+
+    // Second post-commit 04A8 false.
+    t2ea0_init(mut vm)
+    t_state_st(
+        mut vm,
+        S2_CFG,
+        C2_0900_1_NONZERO | C2_0900_2_NONZERO | C2_2E58_OK | C2_2E58_MUTATE_CALL2,
+    )
+    t_state_st(mut vm, S2_MUT24, 0x100u32)
+    t_state_st(mut vm, S2_MUT30, 0u32)
+    t_state_st(mut vm, S2_MUT34, 0x50u32)
+    t_state_st(mut vm, S2_MUT64, 0x1000u32)
+    t_state_st(mut vm, S2_MUT5C, 0x1000u32)
+    assert t2ea0_call(mut vm) == 0i32
+    assert t_state_ld(vm, S2_C04A8) == 1u32
+    assert t_state_ld(vm, S2_R04A8) == 0x104u32
+    assert t_state_ld(vm, S2_C02F0) == 0u32
+    assert t_state_ld(vm, S2_C0900) == 2u32
+    assert t_state_ld(vm, S2_C2E58) == 2u32
+    assert t_obj_ld(vm, 0x78u32) == 0u32
+
+    // Second post-commit 04A8 true continues to 02F0/0148 and succeeds.
+    t2ea0_init(mut vm)
+    t_state_st(
+        mut vm,
+        S2_CFG,
+        C2_0900_1_NONZERO
+            | C2_0900_2_NONZERO
+            | C2_2E58_OK
+            | C2_2E58_MUTATE_CALL2
+            | C2_04A8_OK,
+    )
+    t_state_st(mut vm, S2_MUT24, 0x100u32)
+    t_state_st(mut vm, S2_MUT30, 0u32)
+    t_state_st(mut vm, S2_MUT34, 0x50u32)
+    t_state_st(mut vm, S2_MUT54, 0u32)
+    t_state_st(mut vm, S2_MUT60, 0u32)
+    t_state_st(mut vm, S2_MUT64, 0x1000u32)
+    t_state_st(mut vm, S2_MUT50, 0x300u32)
+    t_state_st(mut vm, S2_MUT5C, 0x1000u32)
+    assert t2ea0_call(mut vm) == 1i32
+    assert t_state_ld(vm, S2_C04A8) == 1u32
+    assert t_state_ld(vm, S2_C02F0) == 0u32
+    assert t_state_ld(vm, S2_C0148) == 0u32
+    assert t_state_ld(vm, S2_C0900) == 2u32
+    assert t_state_ld(vm, S2_C2E58) == 2u32
+    assert t_obj_ld(vm, 0x78u32) == 1u32
+}
+
+test "003F2EA0 second post-commit grow checks, snapshot and final 0148" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+
+    // 02F0 false on the second post-commit pass.
+    t2ea0_init(mut vm)
+    t_state_st(
+        mut vm,
+        S2_CFG,
+        C2_0900_1_NONZERO
+            | C2_0900_2_NONZERO
+            | C2_2E58_OK
+            | C2_2E58_MUTATE_CALL2
+            | C2_04A8_OK,
+    )
+    t_state_st(mut vm, S2_MUT24, 0x100u32)
+    t_state_st(mut vm, S2_MUT30, 0u32)
+    t_state_st(mut vm, S2_MUT34, 0x1000u32)
+    t_state_st(mut vm, S2_MUT54, 0x100u32)
+    t_state_st(mut vm, S2_MUT60, 0u32)
+    t_state_st(mut vm, S2_MUT64, 0x50u32)
+    t_state_st(mut vm, S2_MUT5C, 0x1000u32)
+    assert t2ea0_call(mut vm) == 0i32
+    assert t_state_ld(vm, S2_C04A8) == 0u32
+    assert t_state_ld(vm, S2_C02F0) == 1u32
+    assert t_state_ld(vm, S2_R02F0) == 0x10Au32
+    assert t_state_ld(vm, S2_C0148) == 0u32
+    assert t_state_ld(vm, S2_C0900) == 2u32
+    assert t_state_ld(vm, S2_C2E58) == 2u32
+
+    // 0148 false on the second post-commit pass.
+    t2ea0_init(mut vm)
+    t_state_st(
+        mut vm,
+        S2_CFG,
+        C2_0900_1_NONZERO
+            | C2_0900_2_NONZERO
+            | C2_2E58_OK
+            | C2_2E58_MUTATE_CALL2
+            | C2_04A8_OK
+            | C2_02F0_OK,
+    )
+    t_state_st(mut vm, S2_MUT24, 0x100u32)
+    t_state_st(mut vm, S2_MUT30, 0u32)
+    t_state_st(mut vm, S2_MUT34, 0x1000u32)
+    t_state_st(mut vm, S2_MUT54, 0x100u32)
+    t_state_st(mut vm, S2_MUT60, 0u32)
+    t_state_st(mut vm, S2_MUT64, 0x1000u32)
+    t_state_st(mut vm, S2_MUT50, 0x300u32)
+    t_state_st(mut vm, S2_MUT5C, 0x10u32)
+    assert t2ea0_call(mut vm) == 0i32
+    assert t_state_ld(vm, S2_C04A8) == 0u32
+    assert t_state_ld(vm, S2_C02F0) == 0u32
+    assert t_state_ld(vm, S2_C0148) == 1u32
+    assert t_state_ld(vm, S2_R0148) == 0x338u32
+    assert t_state_ld(vm, S2_C0900) == 2u32
+    assert t_obj_ld(vm, 0x78u32) == 0u32
+
+    // 0148 true on the second post-commit pass succeeds without a third 0900;
+    // +0x50 is snapshotted before 02F0 mutates it.
+    t2ea0_init(mut vm)
+    t_state_st(
+        mut vm,
+        S2_CFG,
+        C2_0900_1_NONZERO
+            | C2_0900_2_NONZERO
+            | C2_2E58_OK
+            | C2_2E58_MUTATE_CALL2
+            | C2_04A8_OK
+            | C2_02F0_OK
+            | C2_02F0_MUTATE
+            | C2_0148_OK,
+    )
+    t_state_st(mut vm, S2_MUT24, 0x100u32)
+    t_state_st(mut vm, S2_MUT30, 0u32)
+    t_state_st(mut vm, S2_MUT34, 0x1000u32)
+    t_state_st(mut vm, S2_MUT54, 0x100u32)
+    t_state_st(mut vm, S2_MUT60, 0u32)
+    t_state_st(mut vm, S2_MUT64, 0x50u32)
+    t_state_st(mut vm, S2_MUT50, 0x300u32)
+    t_state_st(mut vm, S2_MUT5C, 0x10u32)
+    t_state_st(mut vm, S2_MUT02F0_50, 0x9999u32)
+    assert t2ea0_call(mut vm) == 1i32
+    assert t_state_ld(vm, S2_C04A8) == 0u32
+    assert t_state_ld(vm, S2_C02F0) == 1u32
+    assert t_state_ld(vm, S2_R02F0) == 0x10Au32
+    assert t_state_ld(vm, S2_C0148) == 1u32
+    assert t_state_ld(vm, S2_R0148) == 0x338u32
+    assert t_state_ld(vm, S2_C0900) == 2u32
+    assert t_state_ld(vm, S2_C2E58) == 2u32
+    assert t_obj_ld(vm, 0x78u32) == 1u32
+
+    // All second post-commit capacities pass -> direct success, no 0148.
+    t2ea0_init(mut vm)
+    t_state_st(
+        mut vm,
+        S2_CFG,
+        C2_0900_1_NONZERO
+            | C2_0900_2_NONZERO
+            | C2_2E58_OK
+            | C2_2E58_MUTATE_CALL2
+            | C2_04A8_OK
+            | C2_02F0_OK
+            | C2_0148_OK,
+    )
+    t_state_st(mut vm, S2_MUT24, 0x100u32)
+    t_state_st(mut vm, S2_MUT30, 0u32)
+    t_state_st(mut vm, S2_MUT34, 0x1000u32)
+    t_state_st(mut vm, S2_MUT54, 0u32)
+    t_state_st(mut vm, S2_MUT60, 0u32)
+    t_state_st(mut vm, S2_MUT64, 0x1000u32)
+    t_state_st(mut vm, S2_MUT50, 0x300u32)
+    t_state_st(mut vm, S2_MUT5C, 0x1000u32)
+    assert t2ea0_call(mut vm) == 1i32
+    assert t_state_ld(vm, S2_C04A8) == 0u32
+    assert t_state_ld(vm, S2_C02F0) == 0u32
+    assert t_state_ld(vm, S2_C0148) == 0u32
+    assert t_state_ld(vm, S2_C0900) == 2u32
+    assert t_obj_ld(vm, 0x78u32) == 1u32
+}
+
+test "003F2EA0 out-of-bounds safety" {
+    let small: [u8; 0x80] = [0u8; 0x80]
+    let hooks = Ppu003f2ea0Hooks {
+        reserve_003f0660: t2ea0_false_grow,
+        reserve_003f04a8: t2ea0_false_grow,
+        reserve_003f02f0: t2ea0_false_grow,
+        reserve_003f0148: t2ea0_false_grow,
+        emit_003f0900: t2ea0_false_emit,
+        commit_003f2e58: t2ea0_false_commit,
+    }
+    // obj + 0x7C exceeds len.
+    assert zero_alloc_003f2ea0(mut small, 0x10u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, hooks) == (-1i32)
+    assert zero_alloc_003f2ea0(mut small, 0xFFFFFFFFu32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, hooks) == (-1i32)
+
+    // Exact boundary: obj + 0x7C == len is accepted and reaches 0660.
+    let exact: [u8; 0x100] = [0u8; 0x100]
+    assert zero_alloc_003f2ea0(mut exact, 0x84u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, hooks) == 0i32
+    assert zero_alloc_003f2ea0(mut exact, 0x85u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, hooks) == (-1i32)
+}
+
+// ----------------------------------------------------------------------------
+// 003F3890 mock + tests
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn t3890_mock_probe(mut vm: [u8], obj_ea: u32) -> u32 {
+    let c = t_state_ld(vm, S9_CALLS)
+    t_state_st(mut vm, S9_CALLS, c + 1u32)
+    t_state_st(mut vm, S9_LAST_OBJ, obj_ea)
+    t_state_ld(vm, S9_RET)
+}
+
+priv fn t3890_probe_const_one(mut _vm: [u8], _obj_ea: u32) -> u32 {
+    1u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_003f3890(
+    mut vm: [u8],
+    obj_ea: u32,
+    probe: fn(mut [u8], u32) -> u32,
+) -> i32 {
+    native_ppu_003F3890_probe(mut vm, obj_ea, probe)
+}
+
+@overflow(wrap)
+priv fn t3890_init(mut vm: [u8]) {
+    t_zero_region(mut vm, T_OBJ, 0xD0u64)
+    t_zero_region(mut vm, T_STATE, 0x20u64)
+    t_obj_st(mut vm, 0xBCu32, 0u32)
+    t_obj_st(mut vm, 0xC0u32, 0u32)
+}
+
+@overflow(wrap)
+priv fn t3890_call(mut vm: [u8]) -> i32 {
+    zero_alloc_003f3890(mut vm, T_OBJ, t3890_mock_probe)
+}
+
+test "003F3890 equal fields call probe and normalize low byte" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+
+    t3890_init(mut vm)
+    t_obj_st(mut vm, 0xBCu32, 0x12345678u32)
+    t_obj_st(mut vm, 0xC0u32, 0x12345678u32)
+    t_state_st(mut vm, S9_RET, 1u32)
+    assert t3890_call(mut vm) == 1i32
+    assert t_state_ld(vm, S9_CALLS) == 1u32
+    assert t_state_ld(vm, S9_LAST_OBJ) == T_OBJ
+
+    t3890_init(mut vm)
+    t_obj_st(mut vm, 0xBCu32, 0x12345678u32)
+    t_obj_st(mut vm, 0xC0u32, 0x12345678u32)
+    t_state_st(mut vm, S9_RET, 0xFFFFFF00u32)
+    assert t3890_call(mut vm) == 0i32
+    assert t_state_ld(vm, S9_CALLS) == 1u32
+
+    t3890_init(mut vm)
+    t_obj_st(mut vm, 0xBCu32, 0xFFFFFFFFu32)
+    t_obj_st(mut vm, 0xC0u32, 0xFFFFFFFFu32)
+    t_state_st(mut vm, S9_RET, 0x000001FFu32)
+    assert t3890_call(mut vm) == 1i32
+    assert t_state_ld(vm, S9_CALLS) == 1u32
+}
+
+test "003F3890 unequal fields return zero without calling probe" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+
+    t3890_init(mut vm)
+    t_obj_st(mut vm, 0xBCu32, 2u32)
+    t_obj_st(mut vm, 0xC0u32, 1u32)
+    t_state_st(mut vm, S9_RET, 1u32)
+    assert t3890_call(mut vm) == 0i32
+    assert t_state_ld(vm, S9_CALLS) == 0u32
+
+    t3890_init(mut vm)
+    t_obj_st(mut vm, 0xBCu32, 0x7FFFFFFFu32)
+    t_obj_st(mut vm, 0xC0u32, 0xFFFFFFFFu32)
+    t_state_st(mut vm, S9_RET, 1u32)
+    assert t3890_call(mut vm) == 0i32
+    assert t_state_ld(vm, S9_CALLS) == 0u32
+}
+
+test "003F3890 out-of-bounds safety" {
+    let small: [u8; 0x100] = [0u8; 0x100]
+    assert zero_alloc_003f3890(mut small, 0x40u32, t3890_probe_const_one) == (-1i32)
+    assert zero_alloc_003f3890(mut small, 0xFFFFFFFFu32, t3890_probe_const_one) == (-1i32)
+
+    // Exact boundary obj + 0xC4 == len is valid.
+    assert zero_alloc_003f3890(mut small, 0x3Cu32, t3890_probe_const_one) == 1i32
+    assert zero_alloc_003f3890(mut small, 0x3Du32, t3890_probe_const_one) == (-1i32)
+}
+
+// ----------------------------------------------------------------------------
+// 003F3B28 mock + tests
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn t3b28_mock_pump(mut vm: [u8], _obj_ea: u32) {
+    let c = t_state_ld(vm, S3_PUMP) + 1u32
+    t_state_st(mut vm, S3_PUMP, c)
+    let cfg = t_state_ld(vm, S3_CFG)
+    if (cfg & C3_PUMP_MAKE_EQUAL) != 0u32 && c >= 2u32 {
+        let bc = t_obj_ld(vm, 0xBCu32)
+        t_obj_st(mut vm, 0xC0u32, bc)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn t3b28_mock_probe(mut vm: [u8], _obj_ea: u32) -> u32 {
+    let c = t_state_ld(vm, S3_PROBE) + 1u32
+    t_state_st(mut vm, S3_PROBE, c)
+    let cfg = t_state_ld(vm, S3_CFG)
+    if (cfg & C3_PROBE_TRUE) != 0u32 {
+        return 1u32
+    }
+    if (cfg & C3_PROBE_AFTER_TIMEOUT) != 0u32 {
+        if t_state_ld(vm, S3_TIMEOUT) > 0u32 {
+            return 1u32
+        }
+    }
+    if (cfg & C3_PROBE_AFTER_TIMEOUT2) != 0u32 {
+        if t_state_ld(vm, S3_TIMEOUT) >= 2u32 {
+            return 1u32
+        }
+    }
+    0u32
+}
+
+@inline
+@overflow(wrap)
+priv fn t3b28_mock_timeout(
+    mut vm: [u8],
+    r3: u32,
+    r4: u32,
+    r5: u32,
+    r6: u32,
+) {
+    let c = t_state_ld(vm, S3_TIMEOUT) + 1u32
+    t_state_st(mut vm, S3_TIMEOUT, c)
+    t_state_st(mut vm, S3_T_R3, r3)
+    t_state_st(mut vm, S3_T_R4, r4)
+    t_state_st(mut vm, S3_T_R5, r5)
+    t_state_st(mut vm, S3_T_R6, r6)
+    let cfg = t_state_ld(vm, S3_CFG)
+    if (cfg & C3_TIMEOUT_MAKE_EQUAL) != 0u32 {
+        let bc = t_obj_ld(vm, 0xBCu32)
+        t_obj_st(mut vm, 0xC0u32, bc)
+    }
+}
+
+priv fn t3b28_noop_pump(mut _vm: [u8], _obj_ea: u32) {}
+
+priv fn t3b28_noop_probe(mut _vm: [u8], _obj_ea: u32) -> u32 {
+    0u32
+}
+
+priv fn t3b28_noop_timeout(mut _vm: [u8], _r3: u32, _r4: u32, _r5: u32, _r6: u32) {}
+
+@overflow(wrap)
+priv fn t3b28_init(mut vm: [u8]) {
+    t_zero_region(mut vm, T_OBJ, 0xD0u64)
+    t_zero_region(mut vm, T_STATE, 0x40u64)
+    // TOC slot at 0x400 holds global object pointer 0x85FC, whose -0x7FFC
+    // field is at 0x600 and holds 0xDEADBEEF.
+    std.bytes.store_u32_be_slice(mut vm, T3_TOC_FIELD, 0x85FCu32)
+    std.bytes.store_u32_be_slice(mut vm, T3_GLOBAL_FIELD, 0xDEADBEEFu32)
+    t_obj_st(mut vm, 0xBCu32, 4u32)
+    t_obj_st(mut vm, 0xC0u32, 4u32)
+    t_obj_st(mut vm, 0xC8u32, 0x88u32)
+    t_obj_st(mut vm, 0xCCu32, 2u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_003f3b28(
+    mut vm: [u8],
+    obj_ea: u32,
+    toc_ea: u32,
+    hooks: Ppu003f3b28Hooks,
+) -> i32 {
+    native_ppu_003F3B28_retry_loop(mut vm, obj_ea, toc_ea, hooks)
+}
+
+@overflow(wrap)
+priv fn t3b28_call_bounded(mut vm: [u8], initial_r29: u32) -> i32 {
+    let hooks = Ppu003f3b28Hooks {
+        pump_003f38f0: t3b28_mock_pump,
+        probe_0041d3e0: t3b28_mock_probe,
+        timeout_0044f918: t3b28_mock_timeout,
+    }
+    ppu_003f3b28_run(mut vm, T_OBJ, T3_TOC, hooks, initial_r29)
+}
+
+@overflow(wrap)
+priv fn t3b28_call_public(mut vm: [u8]) -> i32 {
+    let hooks = Ppu003f3b28Hooks {
+        pump_003f38f0: t3b28_mock_pump,
+        probe_0041d3e0: t3b28_mock_probe,
+        timeout_0044f918: t3b28_mock_timeout,
+    }
+    zero_alloc_003f3b28(mut vm, T_OBJ, T3_TOC, hooks)
+}
+
+test "003F3B28 non-2 states and zero +0xBC return without callbacks" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+
+    t3b28_init(mut vm)
+    t_obj_st(mut vm, 0xCCu32, 0u32)
+    t_state_st(mut vm, S3_CFG, C3_PROBE_TRUE)
+    assert t3b28_call_public(mut vm) == 0i32
+    assert t_state_ld(vm, S3_PUMP) == 0u32
+    assert t_state_ld(vm, S3_PROBE) == 0u32
+    assert t_state_ld(vm, S3_TIMEOUT) == 0u32
+    assert t_obj_ld(vm, 0xCCu32) == 0u32
+
+    let states: [u32; 3] = [1u32, 3u32, 0xFFFFFFFFu32]
+    for i in 0u64..3u64 {
+        t3b28_init(mut vm)
+        t_obj_st(mut vm, 0xCCu32, states[i])
+        t_state_st(mut vm, S3_CFG, C3_PROBE_TRUE)
+        assert t3b28_call_public(mut vm) == 0i32
+        assert t_state_ld(vm, S3_PUMP) == 0u32
+        assert t_state_ld(vm, S3_PROBE) == 0u32
+        assert t_state_ld(vm, S3_TIMEOUT) == 0u32
+        assert t_obj_ld(vm, 0xCCu32) == states[i]
+    }
+
+    // State 2 with +0xBC == 0 returns immediately and leaves +0xCC == 2.
+    t3b28_init(mut vm)
+    t_obj_st(mut vm, 0xBCu32, 0u32)
+    t_obj_st(mut vm, 0xC0u32, 0u32)
+    t_state_st(mut vm, S3_CFG, C3_PROBE_TRUE)
+    assert t3b28_call_public(mut vm) == 0i32
+    assert t_state_ld(vm, S3_PUMP) == 0u32
+    assert t_state_ld(vm, S3_PROBE) == 0u32
+    assert t_state_ld(vm, S3_TIMEOUT) == 0u32
+    assert t_obj_ld(vm, 0xCCu32) == 2u32
+}
+
+test "003F3B28 immediate probe success pumps once and clears +0xCC" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t3b28_init(mut vm)
+    t_state_st(mut vm, S3_CFG, C3_PROBE_TRUE)
+    assert t3b28_call_public(mut vm) == 0i32
+    assert t_state_ld(vm, S3_PUMP) == 1u32
+    assert t_state_ld(vm, S3_PROBE) == 1u32
+    assert t_state_ld(vm, S3_TIMEOUT) == 0u32
+    assert t_obj_ld(vm, 0xCCu32) == 0u32
+    assert t_obj_ld(vm, 0xBCu32) == 4u32
+    assert t_obj_ld(vm, 0xC0u32) == 4u32
+    assert t_obj_ld(vm, 0xC8u32) == 0x88u32
+}
+
+test "003F3B28 pump mutation makes fields equal then probe succeeds" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t3b28_init(mut vm)
+    t_obj_st(mut vm, 0xBCu32, 4u32)
+    t_obj_st(mut vm, 0xC0u32, 5u32)
+    t_state_st(mut vm, S3_CFG, C3_PROBE_TRUE | C3_PUMP_MAKE_EQUAL)
+    assert t3b28_call_bounded(mut vm, 5u32) == 0i32
+    assert t_state_ld(vm, S3_PUMP) == 2u32
+    assert t_state_ld(vm, S3_PROBE) == 1u32
+    assert t_state_ld(vm, S3_TIMEOUT) == 0u32
+    assert t_obj_ld(vm, 0xCCu32) == 0u32
+}
+
+test "003F3B28 timeout branch succeeds immediately when timeout probe is true" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t3b28_init(mut vm)
+    t_state_st(mut vm, S3_CFG, C3_PROBE_AFTER_TIMEOUT)
+    assert t3b28_call_bounded(mut vm, 2u32) == 0i32
+    assert t_state_ld(vm, S3_PUMP) == 4u32
+    assert t_state_ld(vm, S3_PROBE) == 4u32
+    assert t_state_ld(vm, S3_TIMEOUT) == 1u32
+    assert t_state_ld(vm, S3_T_R3) == 0xDEADBEEFu32
+    assert t_state_ld(vm, S3_T_R4) == 0x88u32
+    assert t_state_ld(vm, S3_T_R5) == 4u32
+    assert t_state_ld(vm, S3_T_R6) == 4u32
+    assert t_obj_ld(vm, 0xCCu32) == 0u32
+}
+
+test "003F3B28 timeout false continues retry until a later timeout succeeds" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t3b28_init(mut vm)
+    t_state_st(mut vm, S3_CFG, C3_PROBE_AFTER_TIMEOUT2)
+    assert t3b28_call_bounded(mut vm, 1u32) == 0i32
+    assert t_state_ld(vm, S3_PUMP) == 6u32
+    assert t_state_ld(vm, S3_PROBE) == 6u32
+    assert t_state_ld(vm, S3_TIMEOUT) == 2u32
+    assert t_state_ld(vm, S3_T_R3) == 0xDEADBEEFu32
+    assert t_state_ld(vm, S3_T_R4) == 0x88u32
+    assert t_state_ld(vm, S3_T_R5) == 4u32
+    assert t_state_ld(vm, S3_T_R6) == 4u32
+    assert t_obj_ld(vm, 0xCCu32) == 0u32
+}
+
+test "003F3B28 timeout mutation makes fields equal and completes" {
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t3b28_init(mut vm)
+    t_obj_st(mut vm, 0xBCu32, 4u32)
+    t_obj_st(mut vm, 0xC0u32, 5u32)
+    t_state_st(mut vm, S3_CFG, C3_PROBE_AFTER_TIMEOUT | C3_TIMEOUT_MAKE_EQUAL)
+    assert t3b28_call_bounded(mut vm, 1u32) == 0i32
+    assert t_state_ld(vm, S3_PUMP) == 3u32
+    assert t_state_ld(vm, S3_PROBE) == 1u32
+    assert t_state_ld(vm, S3_TIMEOUT) == 1u32
+    assert t_state_ld(vm, S3_T_R5) == 5u32
+    assert t_obj_ld(vm, 0xCCu32) == 0u32
+}
+
+test "003F3B28 out-of-bounds safety and lazy timeout global read" {
+    let noop = Ppu003f3b28Hooks {
+        pump_003f38f0: t3b28_noop_pump,
+        probe_0041d3e0: t3b28_noop_probe,
+        timeout_0044f918: t3b28_noop_timeout,
+    }
+
+    let small: [u8; 0x80] = [0u8; 0x80]
+    assert zero_alloc_003f3b28(mut small, 0x10u32, T3_TOC, noop) == (-1i32)
+    assert zero_alloc_003f3b28(mut small, 0xFFFFFFFFu32, T3_TOC, noop) == (-1i32)
+
+    let medium: [u8; 0x200] = [0u8; 0x200]
+    // obj span is valid, but toc_ea - 0x7974 wraps far outside vm.
+    assert zero_alloc_003f3b28(mut medium, 0x10u32, 0x1000u32, noop) == (-1i32)
+    assert zero_alloc_003f3b28(mut medium, 0x10u32, 0x7970u32, noop) == (-1i32)
+
+    // Exact obj + 0xD0 boundary with state 0 is valid.
+    std.bytes.store_u32_be_slice(mut medium, 0x10u64, 0u32) // TOC field for toc_ea 0x7984
+    assert zero_alloc_003f3b28(mut medium, 0x130u32, 0x7984u32, noop) == 0i32
+    assert zero_alloc_003f3b28(mut medium, 0x131u32, 0x7984u32, noop) == (-1i32)
+
+    // Timeout global pointer read is only validated when the timeout is reached.
+    let vm: [u8; 0x2000] = [0u8; 0x2000]
+    t3b28_init(mut vm)
+    t_obj_st(mut vm, 0xBCu32, 4u32)
+    t_obj_st(mut vm, 0xC0u32, 5u32)
+    std.bytes.store_u32_be_slice(mut vm, T3_TOC_FIELD, 0x10u32)
+    assert t3b28_call_bounded(mut vm, 1u32) == (-1i32)
+    assert t_state_ld(vm, S3_TIMEOUT) == 0u32
+    assert t_state_ld(vm, S3_PUMP) == 3u32
+    assert t_obj_ld(vm, 0xCCu32) == 2u32
+}

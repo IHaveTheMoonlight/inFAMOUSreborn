@@ -1,0 +1,425 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Native Blood kernels for PPU func_003F2EA0, func_003F3B28 and func_003F3890.
+//
+// Reference: infamous-recomp/ppu_native_hot.h
+//   - ppu_native_003F2EA0  (capacity checks + emit/commit retry path)
+//   - ppu_native_003F3B28  (state-2 retry/pump loop with 1,000,000 timeout)
+//   - ppu_native_003F3890  (equal-field gate + probe wrapper)
+//
+// The lifted reference functions are mostly direct guest-memory accesses and
+// control flow, with a small set of calls into other PPU functions whose bodies
+// live outside ppu_native_hot.h.  These kernels reproduce every direct
+// big-endian u32 load/store, every unsigned/signed-equality branch, every
+// snapshot/reload point and every helper call in the same order, while taking
+// those external helpers as explicit zero-allocation function hooks.
+//
+// All kernels operate on a flat guest-memory byte slice `vm` (EA == byte
+// offset), use portable std.bytes big-endian accessors, allocate nothing, and
+// validate their direct guest-memory ranges before touching `vm`.
+//
+// Return conventions:
+//   - 003F2EA0:  1 = lifted r3 == 1 (counter incremented), 0 = lifted r3 == 0,
+//                -1 = direct guest-memory range is outside `vm`.
+//   - 003F3B28:  0 = completed normally, -1 = direct guest-memory range is
+//                outside `vm`.
+//   - 003F3890:  1 = true, 0 = false, -1 = direct guest-memory range is
+//                outside `vm`.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Shared guest-memory helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn ppu_003f_ld32(vm: [u8], base_ea: u32, off: u32) -> u32 {
+    std.bytes.load_u32_be(vm, base_ea.to_u64() + off.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu_003f_st32(mut vm: [u8], base_ea: u32, off: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, base_ea.to_u64() + off.to_u64(), value)
+}
+
+// ----------------------------------------------------------------------------
+// 003F2EA0 helpers
+// ----------------------------------------------------------------------------
+
+// Hooks for the six external calls in func_003F2EA0.  Each hook returns the
+// lifted callee's success condition `(r3 & 0xFF) != 0`.
+//
+//   reserve_003f0660(obj, end)    -> func_003F0660  (entry +0x2C capacity)
+//   reserve_003f04a8(obj, needed) -> func_003F04A8  (+0x34 capacity)
+//   reserve_003f02f0(obj, needed) -> func_003F02F0  (+0x64 capacity)
+//   reserve_003f0148(obj, needed) -> func_003F0148  (+0x5C capacity)
+//   emit_003f0900(obj, r4..r9)    -> func_003F0900  (returns true for its
+//                                    non-zero/retry path, false for success)
+//   commit_003f2e58(obj)          -> func_003F2E58
+pub struct Ppu003f2ea0Hooks {
+    pub reserve_003f0660: fn(mut [u8], u32, u32) -> bool
+    pub reserve_003f04a8: fn(mut [u8], u32, u32) -> bool
+    pub reserve_003f02f0: fn(mut [u8], u32, u32) -> bool
+    pub reserve_003f0148: fn(mut [u8], u32, u32) -> bool
+    pub emit_003f0900: fn(mut [u8], u32, u32, u32, u32, u32, u32, u32) -> bool
+    pub commit_003f2e58: fn(mut [u8], u32) -> bool
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu_003f2ea0_bump_counter(mut vm: [u8], obj_ea: u32) -> i32 {
+    let old = ppu_003f_ld32(vm, obj_ea, 0x78u32)
+    // ppc_rlwinm r9, 0, 1, 31 clears bit 0 (the MSB), then + 1 wraps.
+    let next = (old & 0x7FFFFFFFu32) + 1u32
+    ppu_003f_st32(mut vm, obj_ea, 0x78u32, next)
+    1i32
+}
+
+// Port of func_003F2EA0.  r4..r9 correspond to the six lifted input GPRs.
+// Direct guest-memory footprint: obj_ea + 0x20 .. obj_ea + 0x7C (big-endian
+// u32 fields at 0x20, 0x24, 0x2C, 0x30, 0x34, 0x50, 0x54, 0x5C, 0x60, 0x64,
+// 0x78).  The helper hooks may additionally mutate the object and guest memory.
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_003F2EA0_capacity_check(
+    mut vm: [u8],
+    obj_ea: u32,
+    r4: u32,
+    r5: u32,
+    r6: u32,
+    r7: u32,
+    r8: u32,
+    r9: u32,
+    hooks: Ppu003f2ea0Hooks,
+) -> i32 {
+    if obj_ea.to_u64() + 0x7Cu64 > vm.len() {
+        return -1i32
+    }
+
+    let obj = obj_ea
+    let r19: u32 = 0u32
+    let r20: u32 = r9
+    let r21: u32 = r7
+    let r22: u32 = 0u32
+    let r23: u32 = obj
+    let r24: u32 = r5
+    let r25: u32 = r8
+    let r26: u32 = r6
+    let r27: u32 = r4
+    let r28: u32 = 0u32
+    let r29: u32 = 0u32
+    let r31: u32 = obj
+
+    let f_0660 = hooks.reserve_003f0660
+    let f_04a8 = hooks.reserve_003f04a8
+    let f_02f0 = hooks.reserve_003f02f0
+    let f_0148 = hooks.reserve_003f0148
+    let f_0900 = hooks.emit_003f0900
+    let f_2e58 = hooks.commit_003f2e58
+
+    // Entry capacity check for the +0x20 array.
+    let r10 = r6 << 3u32
+    let r11 = ppu_003f_ld32(vm, obj, 0x20u32) + 8u32
+    let r0_2c = ppu_003f_ld32(vm, obj, 0x2Cu32)
+    let r4_need = r10 + r11
+    // r28/r29 are loaded before the 0660 call and stay snapshotted across it.
+    r28 = ppu_003f_ld32(vm, obj, 0x24u32)
+    r29 = ppu_003f_ld32(vm, obj, 0x30u32)
+    r20 = r9
+    if r0_2c < r4_need {
+        if !f_0660(mut vm, r23, r4_need) {
+            return 0i32
+        }
+    }
+
+    // loc_003F2F20: capacity check for the +0x34 array using the snapshots.
+    r22 = r27 << 1u32
+    let r0_34 = ppu_003f_ld32(vm, r31, 0x34u32)
+    let r9_a = r28 + r22
+    let r9_b = r9_a - r29
+    let r4_a = r9_b + 2u32
+    if r0_34 < r4_a {
+        if !f_04a8(mut vm, r23, r4_a) {
+            return 0i32
+        }
+    }
+
+    // loc_003F2F3C: first func_003F0900 call with the shuffled r4..r9.
+    r28 = r27
+    r27 = r24
+    r29 = r21
+    r24 = r25
+    r25 = r20
+    if !f_0900(mut vm, r23, r28, r27, r26, r29, r24, r25) {
+        return ppu_003f2ea0_bump_counter(mut vm, r31)
+    }
+
+    // loc_003F2FF8: func_003F2E58; false aborts with r3 = 0.
+    if !f_2e58(mut vm, r23) {
+        return 0i32
+    }
+
+    // Post-commit checks reload fields freshly from vm.
+    r31 = obj
+    let r9_24 = ppu_003f_ld32(vm, r31, 0x24u32)
+    let r0_30 = ppu_003f_ld32(vm, r31, 0x30u32)
+    r22 = r4 << 1u32
+    let r11_34 = ppu_003f_ld32(vm, r31, 0x34u32)
+    let r9_c = r22 + r9_24
+    let r9_d = r9_c - r0_30
+    let r4_b = r9_d + 2u32
+    if r11_34 < r4_b {
+        if !f_04a8(mut vm, r23, r4_b) {
+            return 0i32
+        }
+    }
+
+    // loc_003F302C: +0x64 check; +0x50 is snapshotted before the 02F0 call.
+    r21 = r7
+    r19 = r21 << 1u32
+    let r9_54 = ppu_003f_ld32(vm, r31, 0x54u32)
+    let r0_60 = ppu_003f_ld32(vm, r31, 0x60u32)
+    let r9_e = r19 + r9_54
+    let r11_64 = ppu_003f_ld32(vm, r31, 0x64u32)
+    r21 = ppu_003f_ld32(vm, r31, 0x50u32)
+    let r9_f = r9_e - r0_60
+    let r4_c = r9_f + 2u32
+    if r11_64 < r4_c {
+        if !f_02f0(mut vm, r23, r4_c) {
+            return 0i32
+        }
+    }
+
+    // loc_003F3054: +0x5C check uses the pre-02F0 +0x50 snapshot in r21.
+    r20 = r9 << 3u32
+    let r9_5c = ppu_003f_ld32(vm, r31, 0x5Cu32)
+    let r0_50 = r21 + 8u32
+    let r0_5c = r20 + r0_50
+    if r9_5c < r0_5c {
+        if !f_0148(mut vm, r23, r0_5c) {
+            return 0i32
+        }
+    }
+
+    // loc_003F306C: second func_003F0900 call restores the original r4..r9.
+    r28 = r4
+    r27 = r5
+    r26 = r6
+    r29 = r7
+    r24 = r8
+    r25 = r9
+    r23 = obj
+    if !f_0900(mut vm, r23, r28, r27, r26, r29, r24, r25) {
+        return ppu_003f2ea0_bump_counter(mut vm, r31)
+    }
+
+    // loc_003F30A0: second func_003F2E58 call; false aborts.
+    if !f_2e58(mut vm, r23) {
+        return 0i32
+    }
+
+    // loc_003F30CC: second post-commit capacity pass.
+    r31 = obj
+    let r9_24_b = ppu_003f_ld32(vm, r31, 0x24u32)
+    let r0_30_b = ppu_003f_ld32(vm, r31, 0x30u32)
+    r22 = r4 << 1u32
+    let r11_34_b = ppu_003f_ld32(vm, r31, 0x34u32)
+    let r9_10 = r22 + r9_24_b
+    let r9_11 = r9_10 - r0_30_b
+    let r4_d = r9_11 + 2u32
+    if r11_34_b < r4_d {
+        if !f_04a8(mut vm, r23, r4_d) {
+            return 0i32
+        }
+    }
+
+    let r9_54_b = ppu_003f_ld32(vm, r31, 0x54u32)
+    let r0_60_b = ppu_003f_ld32(vm, r31, 0x60u32)
+    r19 = r7 << 1u32
+    let r9_12 = r19 + r9_54_b
+    let r11_64_b = ppu_003f_ld32(vm, r31, 0x64u32)
+    r29 = ppu_003f_ld32(vm, r31, 0x50u32)
+    let r9_13 = r9_12 - r0_60_b
+    let r4_e = r9_13 + 2u32
+    if r11_64_b < r4_e {
+        if !f_02f0(mut vm, r23, r4_e) {
+            return 0i32
+        }
+    }
+
+    // loc_003F30F0: +0x5C check; a successful grow here returns success
+    // directly without a third func_003F0900 call, exactly like the lifted code.
+    let r0_50_b = r29 + 8u32
+    let r9_5c_b = ppu_003f_ld32(vm, r31, 0x5Cu32)
+    r20 = r9 << 3u32
+    let r0_5c_b = r20 + r0_50_b
+    if !(r9_5c_b < r0_5c_b) {
+        return ppu_003f2ea0_bump_counter(mut vm, r31)
+    }
+    if f_0148(mut vm, r23, r0_5c_b) {
+        return ppu_003f2ea0_bump_counter(mut vm, r31)
+    }
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// 003F3890 helper
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn ppu_003f3890_step(
+    mut vm: [u8],
+    obj_ea: u32,
+    probe_0041d3e0: fn(mut [u8], u32) -> u32,
+) -> i32 {
+    if obj_ea.to_u64() + 0xC4u64 > vm.len() {
+        return -1i32
+    }
+    let v_c0 = ppu_003f_ld32(vm, obj_ea, 0xC0u32)
+    let v_bc = ppu_003f_ld32(vm, obj_ea, 0xBCu32)
+    if v_c0 != v_bc {
+        return 0i32
+    }
+    let ret = probe_0041d3e0(mut vm, obj_ea)
+    // rldicl(r3, 0, 56) -> low byte; 0 - low; rldicl(..., 1, 63) -> MSB of
+    // the negated value, i.e. 1 iff the low byte was non-zero.
+    if (ret & 0xFFu32) != 0u32 {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+// Port of func_003F3890.  Reads *(u32*)(obj+0xC0) and *(u32*)(obj+0xBC); if
+// they are equal it calls func_0041D3E0(obj) and returns whether that call's
+// low byte is non-zero, otherwise it returns 0 without calling the probe.
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_003F3890_probe(
+    mut vm: [u8],
+    obj_ea: u32,
+    probe_0041d3e0: fn(mut [u8], u32) -> u32,
+) -> i32 {
+    ppu_003f3890_step(mut vm, obj_ea, probe_0041d3e0)
+}
+
+// ----------------------------------------------------------------------------
+// 003F3B28 helpers
+// ----------------------------------------------------------------------------
+
+// Hooks for the three external calls in func_003F3B28.
+//
+//   pump_003f38f0(obj)             -> func_003F38F0
+//   probe_0041d3e0(obj) -> u32     -> func_0041D3E0 (only via 003F3890)
+//   timeout_0044f918(g, a, b, c)   -> func_0044F918 with r3 = *(global-0x7FFC),
+//                                     r4 = obj+0xC8, r5 = obj+0xC0, r6 = obj+0xBC
+@derive(Copy)
+pub struct Ppu003f3b28Hooks {
+    pub pump_003f38f0: fn(mut [u8], u32)
+    pub probe_0041d3e0: fn(mut [u8], u32) -> u32
+    pub timeout_0044f918: fn(mut [u8], u32, u32, u32, u32)
+}
+
+// Core of func_003F3B28 with parameterised initial retry countdown so tests
+// can reach the timeout branch without running a million iterations.  The
+// public kernel below passes the lifted constant 0x000F423F.
+@inline
+@overflow(wrap)
+priv fn ppu_003f3b28_run(
+    mut vm: [u8],
+    obj_ea: u32,
+    toc_ea: u32,
+    hooks: Ppu003f3b28Hooks,
+    initial_r29: u32,
+) -> i32 {
+    if obj_ea.to_u64() + 0xD0u64 > vm.len() {
+        return -1i32
+    }
+    // r2 + 0xFFFF868C == r2 - 0x7974, wrapping in 32 bits.
+    let toc_off = toc_ea.wrapping_sub(0x7974u32).to_u64()
+    if toc_off + 4u64 > vm.len() {
+        return -1i32
+    }
+
+    let state = ppu_003f_ld32(vm, obj_ea, 0xCCu32)
+    let r30 = std.bytes.load_u32_be(vm, toc_off)
+    if state == 0u32 {
+        return 0i32
+    }
+    if state != 2u32 {
+        return 0i32
+    }
+    if ppu_003f_ld32(vm, obj_ea, 0xBCu32) == 0u32 {
+        return 0i32
+    }
+
+    let pump = hooks.pump_003f38f0
+    let probe = hooks.probe_0041d3e0
+    let timeout = hooks.timeout_0044f918
+
+    let r29: u32 = initial_r29
+    pump(mut vm, obj_ea)
+
+    // phase 0 = loc_003F3BA0 (decrement + 003F3890)
+    // phase 1 = loc_003F3BBC (pump + underflow check / timeout)
+    let phase: u32 = 0u32
+    let done: bool = false
+    while !done {
+        if phase == 0u32 {
+            r29 = r29 - 1u32
+            let check = ppu_003f3890_step(mut vm, obj_ea, probe)
+            if check != 0i32 {
+                done = true
+            } else {
+                phase = 1u32
+            }
+        } else {
+            pump(mut vm, obj_ea)
+            if r29 != 0xFFFFFFFFu32 {
+                phase = 0u32
+            } else {
+                // loc_003F3BC0: timeout call func_0044F918.
+                let r4 = ppu_003f_ld32(vm, obj_ea, 0xC8u32)
+                let r5 = ppu_003f_ld32(vm, obj_ea, 0xC0u32)
+                let r6 = ppu_003f_ld32(vm, obj_ea, 0xBCu32)
+                let global_off = r30.wrapping_sub(0x7FFCu32).to_u64()
+                if global_off + 4u64 > vm.len() {
+                    return -1i32
+                }
+                let r3 = std.bytes.load_u32_be(vm, global_off)
+                r29 = initial_r29
+                timeout(mut vm, r3, r4, r5, r6)
+                let check = ppu_003f3890_step(mut vm, obj_ea, probe)
+                if check != 0i32 {
+                    done = true
+                } else {
+                    phase = 1u32
+                }
+            }
+        }
+    }
+
+    ppu_003f_st32(mut vm, obj_ea, 0xCCu32, 0u32)
+    0i32
+}
+
+// Port of func_003F3B28.  State (+0xCC) == 0 or any value other than 2 returns
+// without changes.  State == 2 first checks +0xBC != 0, then pumps, checks
+// func_003F3890, retries up to the 1,000,000-iteration timeout, invokes
+// func_0044F918 on timeout, and finally clears +0xCC on completion.
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_003F3B28_retry_loop(
+    mut vm: [u8],
+    obj_ea: u32,
+    toc_ea: u32,
+    hooks: Ppu003f3b28Hooks,
+) -> i32 {
+    ppu_003f3b28_run(mut vm, obj_ea, toc_ea, hooks, 0x000F423Fu32)
+}

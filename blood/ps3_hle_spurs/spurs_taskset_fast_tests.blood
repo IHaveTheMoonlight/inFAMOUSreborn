@@ -1,0 +1,461 @@
+namespace ps3_hle_spurs
+
+// ============================================================================
+// Unit, edge-case and zero-allocation budget tests for spurs_taskset_fast.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn tset_t_zero_alloc_select(
+    ready_lo: u64,
+    ready_hi: u64,
+    waiting_lo: u64,
+    waiting_hi: u64,
+    enabled_lo: u64,
+    enabled_hi: u64,
+    last_task_id: u32,
+) -> i32 {
+    native_spurs_taskset_select_ready(
+        ready_lo,
+        ready_hi,
+        waiting_lo,
+        waiting_hi,
+        enabled_lo,
+        enabled_hi,
+        last_task_id,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tset_t_zero_alloc_signal(
+    mut state: [u64],
+    sig_lo: u64,
+    sig_hi: u64,
+) -> i32 {
+    native_spurs_taskset_signal_batch(mut state, sig_lo, sig_hi)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tset_t_zero_alloc_lfqueue(mut meta: [u32], op: u32, max_depth: u32) -> i32 {
+    native_spurs_lfqueue_step(mut meta, op, max_depth)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tset_t_zero_alloc_eventflag(
+    mut events: [u16],
+    mask: u16,
+    mode: u32,
+    clear_auto: u32,
+    mut out_matched: [u16],
+) -> i32 {
+    native_spurs_eventflag_eval(mut events, mask, mode, clear_auto, mut out_matched)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: taskset ready-task round-robin selector
+// ----------------------------------------------------------------------------
+
+test "spurs_taskset_fast select ready round robin wrap across 63 64 and 127 0" {
+    let all = 0xFFFFFFFFFFFFFFFFu64
+
+    // Empty, disabled and waiting masks leave nothing runnable.
+    assert native_spurs_taskset_select_ready(0u64, 0u64, 0u64, 0u64, all, all, 0u32) == -1i32
+    assert native_spurs_taskset_select_ready(all, all, 0u64, 0u64, 0u64, 0u64, 0u32) == -1i32
+    assert native_spurs_taskset_select_ready(all, all, all, all, all, all, 0u32) == -1i32
+
+    // Single runnable task selects itself regardless of last_task_id.
+    assert native_spurs_taskset_select_ready(1u64, 0u64, 0u64, 0u64, all, all, 0u32) == 0i32
+    assert native_spurs_taskset_select_ready(1u64, 0u64, 0u64, 0u64, all, all, 127u32) == 0i32
+    assert native_spurs_taskset_select_ready(1u64 << 63u64, 0u64, 0u64, 0u64, all, all, 0u32) == 63i32
+    assert native_spurs_taskset_select_ready(0u64, 1u64, 0u64, 0u64, all, all, 0u32) == 64i32
+    assert native_spurs_taskset_select_ready(0u64, 1u64 << 63u64, 0u64, 0u64, all, all, 0u32) == 127i32
+
+    // Strictly after last_task_id: last=0 -> 1, last=127 -> 0.
+    let two = (1u64 << 0u64) | (1u64 << 1u64)
+    assert native_spurs_taskset_select_ready(two, 0u64, 0u64, 0u64, all, all, 0u32) == 1i32
+    assert native_spurs_taskset_select_ready(two, 0u64, 0u64, 0u64, all, all, 1u32) == 0i32
+
+    // Wrap across bit 63 -> 64 (lo -> hi).
+    let both_63_64_lo = 1u64 << 63u64
+    let both_63_64_hi = 1u64
+    assert native_spurs_taskset_select_ready(both_63_64_lo, both_63_64_hi, 0u64, 0u64, all, all, 63u32) == 64i32
+    assert native_spurs_taskset_select_ready(both_63_64_lo, both_63_64_hi, 0u64, 0u64, all, all, 62u32) == 63i32
+    // Wraps back from hi to lo when nothing remains above 64.
+    assert native_spurs_taskset_select_ready(both_63_64_lo, both_63_64_hi, 0u64, 0u64, all, all, 64u32) == 63i32
+    assert native_spurs_taskset_select_ready(both_63_64_lo, both_63_64_hi, 0u64, 0u64, all, all, 127u32) == 63i32
+
+    // Wrap across bit 127 -> 0 (hi -> lo).
+    let edge_127_0_lo = 1u64
+    let edge_127_0_hi = 1u64 << 63u64
+    assert native_spurs_taskset_select_ready(edge_127_0_lo, edge_127_0_hi, 0u64, 0u64, all, all, 127u32) == 0i32
+    assert native_spurs_taskset_select_ready(edge_127_0_lo, edge_127_0_hi, 0u64, 0u64, all, all, 0u32) == 127i32
+    assert native_spurs_taskset_select_ready(edge_127_0_lo, edge_127_0_hi, 0u64, 0u64, all, all, 126u32) == 127i32
+    assert native_spurs_taskset_select_ready(edge_127_0_lo, edge_127_0_hi, 0u64, 0u64, all, all, 1u32) == 127i32
+
+    // Selection order within the hi word and its wrap region.
+    let hi_tasks = (1u64 << 0u64) | (1u64 << 5u64) | (1u64 << 62u64) | (1u64 << 63u64)
+    assert native_spurs_taskset_select_ready(0u64, hi_tasks, 0u64, 0u64, all, all, 63u32) == 64i32
+    assert native_spurs_taskset_select_ready(0u64, hi_tasks, 0u64, 0u64, all, all, 64u32) == 69i32
+    assert native_spurs_taskset_select_ready(0u64, hi_tasks, 0u64, 0u64, all, all, 69u32) == 126i32
+    assert native_spurs_taskset_select_ready(0u64, hi_tasks, 0u64, 0u64, all, all, 126u32) == 127i32
+    assert native_spurs_taskset_select_ready(0u64, hi_tasks, 0u64, 0u64, all, all, 127u32) == 64i32
+
+    // run = ready & ~waiting & enabled: waiting and disabled bits are skipped.
+    let ready_mix = (1u64 << 2u64) | (1u64 << 4u64) | (1u64 << 6u64)
+    let waiting_mix = (1u64 << 4u64)
+    let enabled_mix = (1u64 << 2u64) | (1u64 << 4u64)
+    // Task 4 is waiting, task 6 is disabled; only task 2 remains.
+    assert native_spurs_taskset_select_ready(ready_mix, 0u64, waiting_mix, 0u64, enabled_mix, 0u64, 0u32) == 2i32
+    assert native_spurs_taskset_select_ready(ready_mix, 0u64, waiting_mix, 0u64, enabled_mix, 0u64, 2u32) == 2i32
+    // Enabling task 6 makes it the next after 2.
+    let enabled_more = enabled_mix | (1u64 << 6u64)
+    assert native_spurs_taskset_select_ready(ready_mix, 0u64, waiting_mix, 0u64, enabled_more, 0u64, 2u32) == 6i32
+    // Unwaiting task 4 makes it next after 2.
+    assert native_spurs_taskset_select_ready(ready_mix, 0u64, 0u64, 0u64, enabled_mix, 0u64, 2u32) == 4i32
+
+    // hi waiting/disabled bits are filtered the same way.
+    let hi_ready = (1u64 << 1u64) | (1u64 << 2u64)
+    let hi_waiting = 1u64 << 1u64
+    let hi_enabled = 1u64 << 2u64
+    assert native_spurs_taskset_select_ready(0u64, hi_ready, 0u64, hi_waiting, 0u64, hi_enabled, 64u32) == 66i32
+    assert native_spurs_taskset_select_ready(0u64, hi_ready, 0u64, 0u64, 0u64, hi_enabled, 64u32) == 66i32
+
+    // last_task_id is masked to 7 bits.
+    let bit_lo_5_6 = (1u64 << 5u64) | (1u64 << 6u64)
+    assert native_spurs_taskset_select_ready(bit_lo_5_6, 0u64, 0u64, 0u64, all, all, 128u32 + 5u32) == 6i32
+    assert native_spurs_taskset_select_ready(bit_lo_5_6, 0u64, 0u64, 0u64, all, all, 0xFFFFFF80u32) == 5i32
+
+    // Full round-robin pass over all 128 tasks starting after 127.
+    let last: u32 = 127u32
+    let expected: u32 = 0u32
+    while expected < 128u32 {
+        let picked = native_spurs_taskset_select_ready(all, all, 0u64, 0u64, all, all, last)
+        assert picked == expected.to_i32()
+        last = expected
+        expected += 1u32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: taskset batch signal delivery
+// ----------------------------------------------------------------------------
+
+test "spurs_taskset_fast signal batch wakes waiting and latches pending" {
+    // state: ready, waiting, pending
+    let st: [u64; 6] = [0u64; 6]
+    st[2] = (1u64 << 1u64) | (1u64 << 10u64)
+    st[3] = 1u64 << 1u64
+    st[4] = 1u64 << 20u64
+    st[5] = 1u64 << 40u64
+
+    // Wake task 1 (lo) and task 65 (hi); latch task 3 (lo) and task 127 (hi).
+    let sig_lo = (1u64 << 1u64) | (1u64 << 3u64)
+    let sig_hi = (1u64 << 1u64) | (1u64 << 63u64)
+    let woken = native_spurs_taskset_signal_batch(mut st, sig_lo, sig_hi)
+    assert woken == 2i32
+
+    assert st[0] == (1u64 << 1u64)
+    assert st[1] == (1u64 << 1u64)
+    // Task 1 woken from waiting, task 10 still waiting.
+    assert st[2] == (1u64 << 10u64)
+    // Task 65 woken from waiting; no hi waiting bits remain.
+    assert st[3] == 0u64
+    // Non-waiting tasks 3 and 127 latched; existing pending bits preserved.
+    assert st[4] == ((1u64 << 20u64) | (1u64 << 3u64))
+    assert st[5] == ((1u64 << 40u64) | (1u64 << 63u64))
+
+    // Task 1 is no longer waiting: re-signalling it latches pending, count 0.
+    let woken_again = native_spurs_taskset_signal_batch(mut st, 1u64 << 1u64, 0u64)
+    assert woken_again == 0i32
+    assert st[0] == (1u64 << 1u64)
+    assert st[2] == (1u64 << 10u64)
+    assert st[4] == ((1u64 << 20u64) | (1u64 << 3u64) | (1u64 << 1u64))
+
+    // Zero signal leaves the whole state untouched.
+    let before: [u64; 6] = [st[0], st[1], st[2], st[3], st[4], st[5]]
+    assert native_spurs_taskset_signal_batch(mut st, 0u64, 0u64) == 0i32
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert st[i] == before[i]
+        i += 1u64
+    }
+
+    // Signalling all 128 bits wakes every waiting task.
+    let all_st: [u64; 6] = [0u64, 0u64, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64, 0u64, 0u64]
+    let all_woken = native_spurs_taskset_signal_batch(
+        mut all_st,
+        0xFFFFFFFFFFFFFFFFu64,
+        0xFFFFFFFFFFFFFFFFu64,
+    )
+    assert all_woken == 128i32
+    assert all_st[0] == 0xFFFFFFFFFFFFFFFFu64
+    assert all_st[1] == 0xFFFFFFFFFFFFFFFFu64
+    assert all_st[2] == 0u64
+    assert all_st[3] == 0u64
+    assert all_st[4] == 0u64
+    assert all_st[5] == 0u64
+
+    // Non-waiting tasks latch pending when all 128 bits are signalled.
+    let none_st: [u64; 6] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    assert native_spurs_taskset_signal_batch(
+        mut none_st,
+        0xFFFFFFFFFFFFFFFFu64,
+        0xFFFFFFFFFFFFFFFFu64,
+    ) == 0i32
+    assert none_st[0] == 0u64
+    assert none_st[1] == 0u64
+    assert none_st[4] == 0xFFFFFFFFFFFFFFFFu64
+    assert none_st[5] == 0xFFFFFFFFFFFFFFFFu64
+
+    // Additional words beyond the 6-word state layout are left untouched.
+    let extra: [u64; 8] = [0u64, 0u64, 1u64 << 0u64, 0u64, 0u64, 0u64, 0xCAFEBABEu64, 0x12345678u64]
+    assert native_spurs_taskset_signal_batch(mut extra, 1u64, 0u64) == 1i32
+    assert extra[6] == 0xCAFEBABEu64
+    assert extra[7] == 0x12345678u64
+
+    // OOB slices are rejected without modifying state.
+    let short5: [u64; 5] = [1u64, 2u64, 3u64, 4u64, 5u64]
+    assert native_spurs_taskset_signal_batch(mut short5, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64) == -1i32
+    assert short5[0] == 1u64
+    assert short5[1] == 2u64
+    assert short5[2] == 3u64
+    assert short5[3] == 4u64
+    assert short5[4] == 5u64
+
+    let none: [u64; 0] = []
+    assert native_spurs_taskset_signal_batch(mut none, 1u64, 1u64) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: lock-free ring queue step
+// ----------------------------------------------------------------------------
+
+test "spurs_taskset_fast lfqueue push pop full empty and wraparound" {
+    let flags = 0xA5A55A5Au32
+    let meta: [u32; 4] = [0u32, 0u32, 0u32, flags]
+
+    // depth=3: push slots 0,1,2 then tail wraps 2 -> 0.
+    assert native_spurs_lfqueue_step(mut meta, 0u32, 3u32) == 0i32
+    assert meta[0] == 0u32 && meta[1] == 1u32 && meta[2] == 1u32 && meta[3] == flags
+    assert native_spurs_lfqueue_step(mut meta, 0u32, 3u32) == 1i32
+    assert meta[0] == 0u32 && meta[1] == 2u32 && meta[2] == 2u32 && meta[3] == flags
+    assert native_spurs_lfqueue_step(mut meta, 0u32, 3u32) == 2i32
+    assert meta[0] == 0u32 && meta[1] == 0u32 && meta[2] == 3u32 && meta[3] == flags
+
+    // Full queue returns -2 and leaves meta untouched.
+    assert native_spurs_lfqueue_step(mut meta, 0u32, 3u32) == -2i32
+    assert meta[0] == 0u32 && meta[1] == 0u32 && meta[2] == 3u32 && meta[3] == flags
+
+    // Pop slots 0,1,2 in FIFO order then head wraps 2 -> 0.
+    assert native_spurs_lfqueue_step(mut meta, 1u32, 3u32) == 0i32
+    assert meta[0] == 1u32 && meta[1] == 0u32 && meta[2] == 2u32 && meta[3] == flags
+    assert native_spurs_lfqueue_step(mut meta, 1u32, 3u32) == 1i32
+    assert meta[0] == 2u32 && meta[1] == 0u32 && meta[2] == 1u32 && meta[3] == flags
+    assert native_spurs_lfqueue_step(mut meta, 1u32, 3u32) == 2i32
+    assert meta[0] == 0u32 && meta[1] == 0u32 && meta[2] == 0u32 && meta[3] == flags
+
+    // Empty queue returns -2 and leaves meta untouched.
+    assert native_spurs_lfqueue_step(mut meta, 1u32, 3u32) == -2i32
+    assert meta[0] == 0u32 && meta[1] == 0u32 && meta[2] == 0u32 && meta[3] == flags
+
+    // Interleaved wraparound keeps FIFO slot order.
+    let q: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    assert native_spurs_lfqueue_step(mut q, 0u32, 3u32) == 0i32
+    assert native_spurs_lfqueue_step(mut q, 0u32, 3u32) == 1i32
+    assert native_spurs_lfqueue_step(mut q, 1u32, 3u32) == 0i32
+    assert native_spurs_lfqueue_step(mut q, 0u32, 3u32) == 2i32
+    // tail is 0 now, head is 1, count is 2: pushing reuses slot 0.
+    assert native_spurs_lfqueue_step(mut q, 0u32, 3u32) == 0i32
+    assert q[0] == 1u32 && q[1] == 1u32 && q[2] == 3u32
+    assert native_spurs_lfqueue_step(mut q, 1u32, 3u32) == 1i32
+    assert native_spurs_lfqueue_step(mut q, 1u32, 3u32) == 2i32
+    assert native_spurs_lfqueue_step(mut q, 1u32, 3u32) == 0i32
+    assert q[0] == 1u32 && q[1] == 1u32 && q[2] == 0u32
+
+    // depth=1: a single slot alternates full/empty.
+    let one: [u32; 4] = [0u32, 0u32, 0u32, 7u32]
+    assert native_spurs_lfqueue_step(mut one, 0u32, 1u32) == 0i32
+    assert one[0] == 0u32 && one[1] == 0u32 && one[2] == 1u32 && one[3] == 7u32
+    assert native_spurs_lfqueue_step(mut one, 0u32, 1u32) == -2i32
+    assert native_spurs_lfqueue_step(mut one, 1u32, 1u32) == 0i32
+    assert one[0] == 0u32 && one[1] == 0u32 && one[2] == 0u32
+    assert native_spurs_lfqueue_step(mut one, 1u32, 1u32) == -2i32
+
+    // Larger depth wraparound.
+    let big: [u32; 4] = [0u32, 15u32, 1u32, 0u32]
+    assert native_spurs_lfqueue_step(mut big, 0u32, 16u32) == 15i32
+    assert big[1] == 0u32 && big[2] == 2u32
+    let big2: [u32; 4] = [15u32, 15u32, 1u32, 0u32]
+    assert native_spurs_lfqueue_step(mut big2, 1u32, 16u32) == 15i32
+    assert big2[0] == 0u32 && big2[2] == 0u32
+}
+
+test "spurs_taskset_fast lfqueue invalid and corrupt state handling" {
+    let bad: [u32; 4] = [0x11111111u32, 0x22222222u32, 0x33333333u32, 0x44444444u32]
+
+    // Invalid op.
+    assert native_spurs_lfqueue_step(mut bad, 2u32, 4u32) == -1i32
+    assert native_spurs_lfqueue_step(mut bad, 0xFFFFFFFFu32, 4u32) == -1i32
+
+    // Invalid depth.
+    assert native_spurs_lfqueue_step(mut bad, 0u32, 0u32) == -1i32
+    assert native_spurs_lfqueue_step(mut bad, 1u32, 0u32) == -1i32
+
+    // Corrupted head, tail, count, and count > depth.
+    let bad_head: [u32; 4] = [4u32, 0u32, 0u32, 9u32]
+    let bad_tail: [u32; 4] = [0u32, 4u32, 0u32, 9u32]
+    let bad_count: [u32; 4] = [0u32, 0u32, 5u32, 9u32]
+    let bad_full_head: [u32; 4] = [4u32, 0u32, 4u32, 9u32]
+    assert native_spurs_lfqueue_step(mut bad_head, 0u32, 4u32) == -1i32
+    assert native_spurs_lfqueue_step(mut bad_tail, 0u32, 4u32) == -1i32
+    assert native_spurs_lfqueue_step(mut bad_count, 0u32, 4u32) == -1i32
+    assert native_spurs_lfqueue_step(mut bad_full_head, 1u32, 4u32) == -1i32
+    assert bad_head[0] == 4u32 && bad_head[1] == 0u32 && bad_head[2] == 0u32 && bad_head[3] == 9u32
+    assert bad_tail[0] == 0u32 && bad_tail[1] == 4u32 && bad_tail[2] == 0u32 && bad_tail[3] == 9u32
+    assert bad_count[0] == 0u32 && bad_count[1] == 0u32 && bad_count[2] == 5u32 && bad_count[3] == 9u32
+    assert bad_full_head[0] == 4u32 && bad_full_head[2] == 4u32
+
+    // Corrupted state is reported as -1 even when the queue would be full
+    // or empty.
+    let corrupt_full: [u32; 4] = [0u32, 0u32, 5u32, 0u32]
+    let corrupt_empty: [u32; 4] = [7u32, 0u32, 0u32, 0u32]
+    assert native_spurs_lfqueue_step(mut corrupt_full, 0u32, 3u32) == -1i32
+    assert native_spurs_lfqueue_step(mut corrupt_empty, 1u32, 3u32) == -1i32
+
+    // OOB meta slices.
+    let short3: [u32; 3] = [1u32, 2u32, 3u32]
+    assert native_spurs_lfqueue_step(mut short3, 0u32, 3u32) == -1i32
+    assert short3[0] == 1u32 && short3[1] == 2u32 && short3[2] == 3u32
+    let none: [u32; 0] = []
+    assert native_spurs_lfqueue_step(mut none, 0u32, 3u32) == -1i32
+
+    // Extra meta words beyond the 4-word header are left untouched.
+    let extra: [u32; 6] = [0u32, 0u32, 0u32, 0x55u32, 0xDEADBEEFu32, 0xCAFEBABEu32]
+    assert native_spurs_lfqueue_step(mut extra, 0u32, 4u32) == 0i32
+    assert extra[4] == 0xDEADBEEFu32
+    assert extra[5] == 0xCAFEBABEu32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: event-flag evaluation
+// ----------------------------------------------------------------------------
+
+test "spurs_taskset_fast eventflag or and clear auto and bounds" {
+    let out: [u16; 1] = [0xBEEFu16]
+
+    // OR mode, clear_auto off: matched bits reported, events unchanged.
+    let ev_or: [u16; 1] = [0x000Au16]
+    assert native_spurs_eventflag_eval(mut ev_or, 0x0006u16, 0u32, 0u32, mut out) == 1i32
+    assert out[0] == 0x0002u16
+    assert ev_or[0] == 0x000Au16
+
+    // OR mode, clear_auto on: matched bits cleared from events.
+    let ev_or_clear: [u16; 1] = [0x000Au16]
+    assert native_spurs_eventflag_eval(mut ev_or_clear, 0x0006u16, 0u32, 1u32, mut out) == 1i32
+    assert out[0] == 0x0002u16
+    assert ev_or_clear[0] == 0x0008u16
+
+    // Any non-zero clear_auto value clears.
+    let ev_or_clear7: [u16; 1] = [0x000Au16]
+    assert native_spurs_eventflag_eval(mut ev_or_clear7, 0x0006u16, 0u32, 7u32, mut out) == 1i32
+    assert out[0] == 0x0002u16
+    assert ev_or_clear7[0] == 0x0008u16
+
+    // OR mode not triggered: returns 0, events and out untouched.
+    let ev_or_miss: [u16; 1] = [0x0008u16]
+    out[0] = 0xBEEFu16
+    assert native_spurs_eventflag_eval(mut ev_or_miss, 0x0006u16, 0u32, 1u32, mut out) == 0i32
+    assert ev_or_miss[0] == 0x0008u16
+    assert out[0] == 0xBEEFu16
+
+    // OR mode with mask 0 never triggers.
+    let ev_zero_mask: [u16; 1] = [0xFFFFu16]
+    assert native_spurs_eventflag_eval(mut ev_zero_mask, 0u16, 0u32, 1u32, mut out) == 0i32
+    assert ev_zero_mask[0] == 0xFFFFu16
+    assert out[0] == 0xBEEFu16
+
+    // AND mode, clear_auto off: all mask bits present triggers.
+    let ev_and: [u16; 1] = [0x000Fu16]
+    assert native_spurs_eventflag_eval(mut ev_and, 0x0005u16, 1u32, 0u32, mut out) == 1i32
+    assert out[0] == 0x0005u16
+    assert ev_and[0] == 0x000Fu16
+
+    // AND mode, clear_auto on: clears only the matched mask bits.
+    let ev_and_clear: [u16; 1] = [0x000Fu16]
+    assert native_spurs_eventflag_eval(mut ev_and_clear, 0x0005u16, 1u32, 1u32, mut out) == 1i32
+    assert out[0] == 0x0005u16
+    assert ev_and_clear[0] == 0x000Au16
+
+    // AND mode partial match does not trigger and leaves events untouched.
+    let ev_and_partial: [u16; 1] = [0x0003u16]
+    out[0] = 0x1234u16
+    assert native_spurs_eventflag_eval(mut ev_and_partial, 0x0006u16, 1u32, 1u32, mut out) == 0i32
+    assert ev_and_partial[0] == 0x0003u16
+    assert out[0] == 0x1234u16
+
+    // AND mode with mask 0 never triggers.
+    let ev_and_zero: [u16; 1] = [0xFFFFu16]
+    assert native_spurs_eventflag_eval(mut ev_and_zero, 0u16, 1u32, 1u32, mut out) == 0i32
+    assert ev_and_zero[0] == 0xFFFFu16
+    assert out[0] == 0x1234u16
+
+    // Invalid modes return -1 without modifying anything.
+    let ev_mode: [u16; 1] = [0x000Fu16]
+    out[0] = 0x5678u16
+    assert native_spurs_eventflag_eval(mut ev_mode, 0x000Fu16, 2u32, 1u32, mut out) == -1i32
+    assert native_spurs_eventflag_eval(mut ev_mode, 0x000Fu16, 0xFFFFFFFFu32, 1u32, mut out) == -1i32
+    assert ev_mode[0] == 0x000Fu16
+    assert out[0] == 0x5678u16
+
+    // OOB slices return -1 without modifying anything.
+    let no_ev: [u16; 0] = []
+    let keep_out: [u16; 1] = [0x4321u16]
+    assert native_spurs_eventflag_eval(mut no_ev, 0x000Fu16, 0u32, 1u32, mut keep_out) == -1i32
+    assert keep_out[0] == 0x4321u16
+
+    let keep_ev: [u16; 1] = [0x000Fu16]
+    let no_out: [u16; 0] = []
+    assert native_spurs_eventflag_eval(mut keep_ev, 0x000Fu16, 0u32, 1u32, mut no_out) == -1i32
+    assert keep_ev[0] == 0x000Fu16
+
+    assert native_spurs_eventflag_eval(mut no_ev, 0x000Fu16, 1u32, 1u32, mut no_out) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Zero heap allocation budget test
+// ----------------------------------------------------------------------------
+
+test "spurs_taskset_fast kernels run under budget max_heap_allocs 0" {
+    // Selector: only task 65 runnable, last=64 -> 65.
+    let pick = tset_t_zero_alloc_select(
+        0u64,
+        1u64 << 1u64,
+        0u64,
+        0u64,
+        0xFFFFFFFFFFFFFFFFu64,
+        0xFFFFFFFFFFFFFFFFu64,
+        64u32,
+    )
+    assert pick == 65i32
+    assert tset_t_zero_alloc_select(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u32) == -1i32
+
+    // Batch signal: wake waiting task 0, latch non-waiting task 1.
+    let st: [u64; 6] = [0u64, 0u64, 1u64, 0u64, 0u64, 0u64]
+    assert tset_t_zero_alloc_signal(mut st, 3u64, 0u64) == 1i32
+    assert st[0] == 1u64
+    assert st[2] == 0u64
+    assert st[4] == 2u64
+
+    // LFQueue: push then pop on a depth=2 ring.
+    let meta: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    assert tset_t_zero_alloc_lfqueue(mut meta, 0u32, 2u32) == 0i32
+    assert tset_t_zero_alloc_lfqueue(mut meta, 1u32, 2u32) == 0i32
+    assert meta[0] == 1u32 && meta[1] == 1u32 && meta[2] == 0u32
+    assert tset_t_zero_alloc_lfqueue(mut meta, 1u32, 2u32) == -2i32
+
+    // Event flag: AND match with auto-clear.
+    let ev: [u16; 1] = [0x000Fu16]
+    let out: [u16; 1] = [0u16; 1]
+    assert tset_t_zero_alloc_eventflag(mut ev, 0x0003u16, 1u32, 1u32, mut out) == 1i32
+    assert out[0] == 0x0003u16
+    assert ev[0] == 0x000Cu16
+}

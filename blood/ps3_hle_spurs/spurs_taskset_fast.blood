@@ -1,0 +1,229 @@
+namespace ps3_hle_spurs
+
+// ============================================================================
+// Portable zero-allocation CellSpurs taskset, LFQueue and event-flag
+// scheduling kernels (Blood 0.0.28).
+//
+// Hardware-agnostic and endian-neutral kernels over plain scalar words.
+// Only standard Blood `std.u64` / `std.u32` / `std.bytes` primitives are
+// used; there are no architecture-specific intrinsics or heap allocations.
+//
+// All kernels validate their inputs upfront and leave outputs untouched when
+// returning -1.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 1. Taskset ready-task round-robin selector
+//
+// Computes the runnable mask
+//   run = ready & ~waiting & enabled
+// over 128 task bits (lo = ids 0..63, hi = ids 64..127), then selects the
+// first runnable task strictly after `last_task_id & 127`, wrapping around
+// to `0..=last_task_id`. Uses `trailing_zeros` for O(1) selection.
+//
+// Returns the selected task id (0..127), or -1 when no task is runnable.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spurs_taskset_select_ready(
+    ready_lo: u64,
+    ready_hi: u64,
+    waiting_lo: u64,
+    waiting_hi: u64,
+    enabled_lo: u64,
+    enabled_hi: u64,
+    last_task_id: u32,
+) -> i32 {
+    let run_lo = ready_lo & (waiting_lo ^ 0xFFFFFFFFFFFFFFFFu64) & enabled_lo
+    let run_hi = ready_hi & (waiting_hi ^ 0xFFFFFFFFFFFFFFFFu64) & enabled_hi
+    if (run_lo | run_hi) == 0u64 {
+        return -1i32
+    }
+
+    let last = last_task_id & 127u32
+    let start = (last + 1u32) & 127u32
+
+    if start < 64u32 {
+        let s_lo = start.to_u64()
+        let lo_after = run_lo & (0xFFFFFFFFFFFFFFFFu64 << s_lo)
+        if lo_after != 0u64 {
+            return std.u64.trailing_zeros(lo_after).to_i32()
+        }
+        if run_hi != 0u64 {
+            return (64u64 + std.u64.trailing_zeros(run_hi)).to_i32()
+        }
+        if s_lo != 0u64 {
+            let lo_wrap = run_lo & ((1u64 << s_lo) - 1u64)
+            if lo_wrap != 0u64 {
+                return std.u64.trailing_zeros(lo_wrap).to_i32()
+            }
+        }
+        return -1i32
+    }
+
+    let s_hi = (start - 64u32).to_u64()
+    let hi_after = run_hi & (0xFFFFFFFFFFFFFFFFu64 << s_hi)
+    if hi_after != 0u64 {
+        return (64u64 + std.u64.trailing_zeros(hi_after)).to_i32()
+    }
+    if run_lo != 0u64 {
+        return std.u64.trailing_zeros(run_lo).to_i32()
+    }
+    if s_hi != 0u64 {
+        let hi_wrap = run_hi & ((1u64 << s_hi) - 1u64)
+        if hi_wrap != 0u64 {
+            return (64u64 + std.u64.trailing_zeros(hi_wrap)).to_i32()
+        }
+    }
+    -1i32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Taskset batch signal delivery
+//
+// `state` layout (at least 6 u64 words):
+//   state[0..1] = ready (lo, hi)
+//   state[2..3] = waiting (lo, hi)
+//   state[4..5] = pending_signal (lo, hi)
+//
+// For each bit set in (sig_lo, sig_hi):
+//   - if the task is currently waiting, clear its waiting bit and set its
+//     ready bit (the task is woken);
+//   - otherwise set its pending_signal bit (latched for a future wait).
+//
+// Returns the number of newly woken tasks (0..128), or -1 when `state` has
+// fewer than 6 words (state untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spurs_taskset_signal_batch(
+    mut state: [u64],
+    sig_lo: u64,
+    sig_hi: u64,
+) -> i32 {
+    if state.len() < 6u64 {
+        return -1i32
+    }
+
+    let ready_lo = state[0]
+    let ready_hi = state[1]
+    let waiting_lo = state[2]
+    let waiting_hi = state[3]
+    let pending_lo = state[4]
+    let pending_hi = state[5]
+
+    let woken_lo = sig_lo & waiting_lo
+    let woken_hi = sig_hi & waiting_hi
+    let latched_lo = sig_lo & (waiting_lo ^ 0xFFFFFFFFFFFFFFFFu64)
+    let latched_hi = sig_hi & (waiting_hi ^ 0xFFFFFFFFFFFFFFFFu64)
+
+    state[0] = ready_lo | woken_lo
+    state[1] = ready_hi | woken_hi
+    state[2] = waiting_lo & (woken_lo ^ 0xFFFFFFFFFFFFFFFFu64)
+    state[3] = waiting_hi & (woken_hi ^ 0xFFFFFFFFFFFFFFFFu64)
+    state[4] = pending_lo | latched_lo
+    state[5] = pending_hi | latched_hi
+
+    (std.u64.popcount(woken_lo) + std.u64.popcount(woken_hi)).to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. Lock-free ring queue step
+//
+// `meta` layout (at least 4 u32 words): [head, tail, count, flags], where
+// head and tail are slot indices in 0..max_depth.
+//
+//   op == 0 (try push): if count >= max_depth return -2 (FULL/AGAIN);
+//                       else claim `slot = tail`, advance tail modulo
+//                       max_depth, increment count, return slot.
+//   op == 1 (try pop):  if count == 0 return -2 (EMPTY/AGAIN);
+//                       else claim `slot = head`, advance head modulo
+//                       max_depth, decrement count, return slot.
+//
+// Returns -1 for an invalid op (> 1), max_depth == 0, meta.len() < 4, or a
+// corrupted head/tail/count. On -1 and -2, `meta` is left untouched.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spurs_lfqueue_step(
+    mut meta: [u32],
+    op: u32,
+    max_depth: u32,
+) -> i32 {
+    if meta.len() < 4u64 || max_depth == 0u32 || op > 1u32 {
+        return -1i32
+    }
+
+    let head = meta[0]
+    let tail = meta[1]
+    let count = meta[2]
+    if head >= max_depth || tail >= max_depth || count > max_depth {
+        return -1i32
+    }
+
+    if op == 0u32 {
+        if count >= max_depth {
+            return -2i32
+        }
+        let slot = tail
+        let next_tail = if tail + 1u32 == max_depth { 0u32 } else { tail + 1u32 }
+        meta[1] = next_tail
+        meta[2] = count + 1u32
+        return slot.to_i32()
+    }
+
+    if count == 0u32 {
+        return -2i32
+    }
+    let slot = head
+    let next_head = if head + 1u32 == max_depth { 0u32 } else { head + 1u32 }
+    meta[0] = next_head
+    meta[2] = count - 1u32
+    slot.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 4. Event-flag evaluation
+//
+//   mode == 0 (OR):  triggered when (events[0] & mask) != 0.
+//   mode == 1 (AND): triggered when (events[0] & mask) == mask && mask != 0.
+//
+// When triggered: writes `matched = events[0] & mask` to out_matched[0],
+// clears those bits from events[0] when clear_auto != 0, and returns 1.
+// When not triggered: returns 0 without modifying events[0] or out_matched.
+// Returns -1 for mode > 1 or out-of-bounds slices (nothing modified).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_spurs_eventflag_eval(
+    mut events: [u16],
+    mask: u16,
+    mode: u32,
+    clear_auto: u32,
+    mut out_matched: [u16],
+) -> i32 {
+    if mode > 1u32 || events.len() < 1u64 || out_matched.len() < 1u64 {
+        return -1i32
+    }
+
+    let bits = events[0]
+    let matched = bits & mask
+    let triggered = if mode == 0u32 {
+        matched != 0u16
+    } else {
+        mask != 0u16 && matched == mask
+    }
+    if !triggered {
+        return 0i32
+    }
+
+    out_matched[0] = matched
+    if clear_auto != 0u32 {
+        events[0] = bits & (matched ^ 0xFFFFu16)
+    }
+    1i32
+}

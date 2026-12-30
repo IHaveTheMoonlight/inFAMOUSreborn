@@ -34,8 +34,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_MSC_VER)
+#define VP_INLINE static __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define VP_INLINE static inline __attribute__((always_inline))
+#else
+#define VP_INLINE static inline
+#endif
+
 /* ---- little-endian word read (RPCS3-capture native order) --------------- */
-static inline u32 rd_le(const u8* p)
+VP_INLINE u32 rd_le(const u8* p)
 {
     u32 w;
     memcpy(&w, p, 4);
@@ -71,45 +79,149 @@ u32 rsx_vp_program_size_instrs(const u8* ucode, u32 max_bytes)
 }
 
 /* ---- output appender --------------------------------------------------- */
+/* Buffers are consumed by explicit length; only the final shader string is
+ * NUL-terminated, once, after emission. */
 typedef struct { char* p; u32 cap; u32 len; int overflow; } Out;
 
-static inline void out_bytes(Out* o, const char* s, u32 n)
+/* Short copies (operand expressions, masks, most literal fragments) inline to
+ * fixed-width moves; only long fragments fall back to a libc memcpy call. */
+VP_INLINE void copy_small(char* d, const char* s, u32 n)
 {
-    if (o->len + n + 1u > o->cap) { o->overflow = 1; return; }
+    if (n >= 16u) {
+        memcpy(d, s, 16); d += 16; s += 16; n -= 16u;
+        if (n >= 16u) {
+            memcpy(d, s, 16); d += 16; s += 16; n -= 16u;
+            if (n >= 16u) {
+                memcpy(d, s, 16); d += 16; s += 16; n -= 16u;
+            }
+        }
+    }
+    if (n >= 8u) { memcpy(d, s, 8); d += 8; s += 8; n -= 8u; }
+    if (n >= 4u) { memcpy(d, s, 4); d += 4; s += 4; n -= 4u; }
+    if (n >= 2u) { memcpy(d, s, 2); d += 2; s += 2; n -= 2u; }
+    if (n) d[0] = s[0];
+}
+
+static void out_long(Out* o, const char* s, u32 n)
+{
+    if (o->len + n >= o->cap) { o->overflow = 1; return; }
     memcpy(o->p + o->len, s, n);
     o->len += n;
-    o->p[o->len] = '\0';
+}
+
+VP_INLINE void out_bytes(Out* o, const char* s, u32 n)
+{
+    if (n <= 63u) {
+        if (o->len + n >= o->cap) { o->overflow = 1; return; }
+        copy_small(o->p + o->len, s, n);
+        o->len += n;
+    } else {
+        out_long(o, s, n);
+    }
 }
 
 #define out_lit(o, lit) out_bytes((o), "" lit "", (u32)(sizeof("" lit "") - 1u))
 
-static inline void out_ch(Out* o, char ch)
+VP_INLINE void out_ch(Out* o, char ch)
 {
-    if (o->len + 2u > o->cap) { o->overflow = 1; return; }
+    if (o->len + 1u >= o->cap) { o->overflow = 1; return; }
     o->p[o->len++] = ch;
-    o->p[o->len] = '\0';
 }
 
-static inline void out_u32(Out* o, u32 v)
+/* Two decimal digits per byte pair, for branch-light small integer output. */
+static const char VP_DIG2[201] =
+    "00010203040506070809"
+    "10111213141516171819"
+    "20212223242526272829"
+    "30313233343536373839"
+    "40414243444546474849"
+    "50515253545556575859"
+    "60616263646566676869"
+    "70717273747576777879"
+    "80818283848586878889"
+    "90919293949596979899";
+
+VP_INLINE u32 u32_to_str(char* d, u32 v)
 {
-    char tmp[12];
-    u32 n = 0;
-    if (v == 0u) {
-        out_ch(o, '0');
-        return;
+    if (v < 10u) {
+        d[0] = (char)('0' + v);
+        return 1u;
     }
+    if (v < 100u) {
+        const char* s = VP_DIG2 + (v << 1);
+        d[0] = s[0]; d[1] = s[1];
+        return 2u;
+    }
+    if (v < 10000u) {
+        const u32 q = v / 100u;
+        const u32 r = v - q * 100u;
+        const char* ls = VP_DIG2 + (r << 1);
+        if (q < 10u) {
+            d[0] = (char)('0' + q);
+            d[1] = ls[0]; d[2] = ls[1];
+            return 3u;
+        }
+        const char* hs = VP_DIG2 + (q << 1);
+        d[0] = hs[0]; d[1] = hs[1]; d[2] = ls[0]; d[3] = ls[1];
+        return 4u;
+    }
+    char tmp[10];
+    u32 n = 0;
     while (v) {
         tmp[n++] = (char)('0' + (v % 10u));
         v /= 10u;
     }
-    if (o->len + n + 1u > o->cap) { o->overflow = 1; return; }
-    char* d = o->p + o->len;
-    while (n) *d++ = tmp[--n];
-    *d = '\0';
-    o->len = (u32)(d - o->p);
+    for (u32 i = 0; i < n; i++) d[i] = tmp[n - 1u - i];
+    return n;
 }
 
-static inline void out_i32(Out* o, int v)
+VP_INLINE void out_u32(Out* o, u32 v)
+{
+    if (v < 10u) {
+        if (o->len + 1u >= o->cap) { o->overflow = 1; return; }
+        o->p[o->len++] = (char)('0' + v);
+        return;
+    }
+    if (v < 100u) {
+        if (o->len + 2u >= o->cap) { o->overflow = 1; return; }
+        const char* s = VP_DIG2 + (v << 1);
+        char* d = o->p + o->len;
+        d[0] = s[0]; d[1] = s[1];
+        o->len += 2u;
+        return;
+    }
+    if (v < 10000u) {
+        const u32 q = v / 100u;
+        const u32 r = v - q * 100u;
+        const char* ls = VP_DIG2 + (r << 1);
+        if (q < 10u) {
+            if (o->len + 3u >= o->cap) { o->overflow = 1; return; }
+            char* d = o->p + o->len;
+            d[0] = (char)('0' + q);
+            d[1] = ls[0]; d[2] = ls[1];
+            o->len += 3u;
+            return;
+        }
+        if (o->len + 4u >= o->cap) { o->overflow = 1; return; }
+        const char* hs = VP_DIG2 + (q << 1);
+        char* d = o->p + o->len;
+        d[0] = hs[0]; d[1] = hs[1]; d[2] = ls[0]; d[3] = ls[1];
+        o->len += 4u;
+        return;
+    }
+    char tmp[10];
+    u32 n = 0;
+    while (v) {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    if (o->len + n >= o->cap) { o->overflow = 1; return; }
+    char* d = o->p + o->len;
+    for (u32 i = 0; i < n; i++) d[i] = tmp[n - 1u - i];
+    o->len += n;
+}
+
+VP_INLINE void out_i32(Out* o, int v)
 {
     if (v < 0) {
         out_ch(o, '-');
@@ -119,7 +231,7 @@ static inline void out_i32(Out* o, int v)
     }
 }
 
-static void emit(Out* o, const char* s)
+VP_INLINE void emit(Out* o, const char* s)
 {
     out_bytes(o, s, (u32)strlen(s));
 }
@@ -128,76 +240,69 @@ static void emit(Out* o, const char* s)
 static const char SWZ[4] = {'x','y','z','w'};
 
 /* Build the HLSL expression for one 17-bit source field directly into `buf`.
- * Returns length written (excluding NUL).
+ * Returns length written.
  * reg_type: 1 = temp r[], 2 = input v[], 3 = constant vp_c[]. */
-static inline u32 fmt_src_fast(u32 src, int is_abs, u32 input_src, u32 const_src,
-                               int index_const, u32 addr_sel, u32 addr_swz,
-                               char* buf)
+VP_INLINE u32 fmt_src_fast(u32 src, int is_abs, u32 input_src, u32 const_src,
+                           int index_const, u32 addr_sel, u32 addr_swz,
+                           char* buf)
 {
-    Out s = { buf, 96u, 0u, 0 };
+    char* d = buf;
     const u32 reg_type = src & 3u;
     const u32 tmp_src  = (src >> 2) & 0x3Fu;
     const u32 sw = (src >> 8) & 3u, sz = (src >> 10) & 3u;
     const u32 sy = (src >> 12) & 3u, sx = (src >> 14) & 3u;
     const int neg = (int)((src >> 16) & 1u);
 
-    if (neg) out_ch(&s, '-');
-    if (is_abs) out_lit(&s, "abs(");
-    else        out_ch(&s, '(');
+    if (neg) *d++ = '-';
+    if (is_abs) { memcpy(d, "abs(", 4); d += 4; }
+    else        *d++ = '(';
 
     switch (reg_type) {
     case 2:
-        out_lit(&s, "v[");
-        out_u32(&s, input_src & 15u);
-        out_ch(&s, ']');
+        d[0] = 'v'; d[1] = '[';
+        d += 2;
+        d += u32_to_str(d, input_src & 15u);
+        *d++ = ']';
         break;
     case 3:
         if (index_const) {
-            out_lit(&s, "vp_c[(");
-            out_u32(&s, const_src);
-            out_lit(&s, "u + a");
-            out_ch(&s, (char)('0' + (addr_sel & 1u)));
-            out_ch(&s, '.');
-            out_ch(&s, SWZ[addr_swz & 3u]);
-            out_lit(&s, ") & 511u]");
+            memcpy(d, "vp_c[(", 6); d += 6;
+            d += u32_to_str(d, const_src);
+            memcpy(d, "u + a", 5); d += 5;
+            *d++ = (char)('0' + (addr_sel & 1u));
+            *d++ = '.';
+            *d++ = SWZ[addr_swz & 3u];
+            memcpy(d, ") & 511u]", 9); d += 9;
         } else {
-            out_lit(&s, "vp_c[");
-            out_u32(&s, const_src & 511u);
-            out_ch(&s, ']');
+            memcpy(d, "vp_c[", 5); d += 5;
+            d += u32_to_str(d, const_src & 511u);
+            *d++ = ']';
         }
         break;
     default:
-        out_lit(&s, "r[");
-        out_u32(&s, tmp_src & 31u);
-        out_ch(&s, ']');
+        d[0] = 'r'; d[1] = '[';
+        d += 2;
+        d += u32_to_str(d, tmp_src & 31u);
+        *d++ = ']';
         break;
     }
 
-    if (s.len + 7u <= s.cap) {
-        char* d = s.p + s.len;
-        d[0] = ')'; d[1] = '.';
-        d[2] = SWZ[sx]; d[3] = SWZ[sy]; d[4] = SWZ[sz]; d[5] = SWZ[sw];
-        d[6] = '\0';
-        s.len += 6u;
-    }
-    return s.len;
+    d[0] = ')'; d[1] = '.';
+    d[2] = SWZ[sx]; d[3] = SWZ[sy]; d[4] = SWZ[sz]; d[5] = SWZ[sw];
+    return (u32)(d + 6 - buf);
 }
 
-/* writemask string from 4 bits (x,y,z,w order) -> "xyzw" subset */
-static inline u32 mask_str(int mx, int my, int mz, int mw, char* m)
-{
-    u32 i = 0;
-    if (mx) m[i++] = 'x';
-    if (my) m[i++] = 'y';
-    if (mz) m[i++] = 'z';
-    if (mw) m[i++] = 'w';
-    m[i] = '\0';
-    return i;
-}
+/* Writemask strings indexed by the raw D3 mask nibble
+ * (bit0 = w, bit1 = z, bit2 = y, bit3 = x): ordered x,y,z,w. */
+static const char VP_MASK_STR[16][5] = {
+    "", "w", "z", "zw", "y", "yw", "yz", "yzw",
+    "x", "xw", "xz", "xzw", "xy", "xyw", "xyz", "xyzw"
+};
+static const u8 VP_MASK_LEN[16] = {0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4};
 
 /* Emit "        dst[idx].mask = _v.mask;\n" (skips when mask empty). */
-static inline void emit_store_fast(Out* b, const char* dst_prefix, u32 prefix_len,
-                                   u32 idx, const char* m, u32 mlen)
+VP_INLINE void emit_store_fast(Out* b, const char* dst_prefix, u32 prefix_len,
+                               u32 idx, const char* m, u32 mlen)
 {
     if (!mlen) return;
     out_lit(b, "        ");
@@ -217,19 +322,20 @@ static inline void emit_store_fast(Out* b, const char* dst_prefix, u32 prefix_le
 static u32 s_vp_branch_base = 0;   /* VP slot the program being decompiled starts at */
 void rsx_vp_set_branch_base(u32 start_slot) { s_vp_branch_base = start_slot; }
 
-/* BRA BRI CAL CLI RET BRB CLB (scalar opcodes). */
-static int vp_is_flow(u32 sca_op)
+/* BRA BRI CAL CLI RET BRB CLB (scalar opcodes): 0x08..0x0C, 0x11, 0x12. */
+#define VP_FLOW_MASK 0x61F00u
+VP_INLINE int vp_is_flow(u32 sca_op)
 {
-    return sca_op == 0x08 || sca_op == 0x09 || sca_op == 0x0A || sca_op == 0x0B ||
-           sca_op == 0x0C || sca_op == 0x11 || sca_op == 0x12;
+    return (int)((VP_FLOW_MASK >> sca_op) & 1u);
 }
 
 /* Branch target (NV40 layout, RPCS3 as oracle): D0[23] << 9 | D2[0:5] << 3 |
  * D3[29:31], an absolute VP slot; made relative to the program start. */
-static u32 vp_branch_target(u32 d0, u32 d2, u32 d3)
+VP_INLINE u32 vp_branch_target(u32 d0, u32 d2, u32 d3)
 {
     const u32 t = (((d0 >> 23) & 1u) << 9) | ((d2 & 0x3Fu) << 3) | ((d3 >> 29) & 7u);
-    return t >= s_vp_branch_base ? t - s_vp_branch_base : t;
+    const u32 base = s_vp_branch_base;
+    return t >= base ? t - base : t;
 }
 
 /* Condition-code state for one instruction (D0). The NV40 VP has two CC
@@ -239,8 +345,8 @@ static u32 vp_branch_target(u32 d0, u32 d2, u32 d3)
 typedef struct { int test; u32 cond, sel; char swz[4]; } CondCtx;
 
 /* Emit the store, predicated per component when a cond test is active. */
-static inline void emit_store_cc_fast(Out* b, const char* dst_prefix, u32 prefix_len,
-                                      u32 idx, const char* m, u32 mlen, const CondCtx* cc)
+VP_INLINE void emit_store_cc_fast(Out* b, const char* dst_prefix, u32 prefix_len,
+                                  u32 idx, const char* m, u32 mlen, const CondCtx* cc)
 {
     if (!cc->test) { emit_store_fast(b, dst_prefix, prefix_len, idx, m, mlen); return; }
     if (cc->cond == 0) return;                      /* FL: never writes */
@@ -267,44 +373,20 @@ static inline void emit_store_cc_fast(Out* b, const char* dst_prefix, u32 prefix
     }
 }
 
-static u32 vec_source_use(u32 op, int* exact)
-{
-    switch (op) {
-    case 0x00: return 0;       /* NOP */
-    case 0x01: return 1u;      /* src0 */
-    case 0x02: return 3u;      /* src0, src1 */
-    case 0x03: return 5u;      /* src0, src2 */
-    case 0x04: return 7u;      /* src0, src1, src2 */
-    case 0x05: case 0x06: case 0x07: case 0x08:
-    case 0x09: case 0x0A: case 0x0B: case 0x0C:
-    case 0x10: case 0x12: case 0x13: case 0x14:
-        return 3u;             /* src0, src1 */
-    case 0x0D: case 0x0E: case 0x0F: case 0x16: case 0x19:
-        return 1u;             /* src0 */
-    case 0x11: case 0x15:
-        return 0;              /* source-independent constants */
-    default:
-        *exact = 0;
-        return 0;
-    }
-}
-
-static u32 sca_source_use(u32 op, int* exact)
-{
-    switch (op) {
-    case 0x00:
-        return 0;
-    case 0x01: case 0x02: case 0x03: case 0x04:
-    case 0x05: case 0x06: case 0x07:
-    case 0x0D: case 0x0E: case 0x0F: case 0x10:
-        return 4u;             /* scalar ALU reads src2 */
-    default:
-        /* Flow control and currently unsupported scalar opcodes make a
-         * narrowed data-flow result unsafe. */
-        *exact = 0;
-        return 0;
-    }
-}
+/* Source-use masks indexed by opcode; bit7 = opcode makes analysis inexact.
+ * bit0/1/2 = reads src0/src1/src2. */
+static const u8 VP_VEC_USE[32] = {
+    0,   1,   3,   5,   7,   3,   3,   3,   /* 00..07 */
+    3,   3,   3,   3,   3,   1,   1,   1,   /* 08..0F */
+    3,   0,   3,   3,   3,   0,   1, 0x80,  /* 10..17 */
+   0x80,   1, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80 /* 18..1F */
+};
+static const u8 VP_SCA_USE[32] = {
+    0,   4,   4,   4,   4,   4,   4,   4,   /* 00..07 */
+   0x80, 0x80, 0x80, 0x80, 0x80, 4,   4,   4,   /* 08..0F */
+    4,  0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, /* 10..17 */
+   0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80  /* 18..1F */
+};
 
 int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
                           rsx_vp_input_analysis* analysis)
@@ -319,39 +401,55 @@ int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
             return b_n;
         }
     }
-    analysis->input_mask = 0;
-    analysis->exact = 1;
-    u32 off = 0;
+    u32 input_mask = 0;
+    int exact = 1;
+    const u32 n_avail = max_bytes >> 4;
+    u32 idx = 0;
     int instrs = 0;
     int ended = 0;
-    while (off + 16 <= max_bytes) {
-        const u32 d1 = rd_le(ucode + off + 4);
-        const u32 d2 = rd_le(ucode + off + 8);
-        const u32 d3 = rd_le(ucode + off + 12);
-        off += 16;
+    for (; idx < n_avail; idx++) {
+        const u8* p = ucode + (idx << 4);
+        const u32 d1 = rd_le(p + 4);
+        const u32 d2 = rd_le(p + 8);
+        const u32 d3 = rd_le(p + 12);
         instrs++;
 
         const u32 vec_op = (d1 >> 22) & 0x1F;
         const u32 sca_op = (d1 >> 27) & 0x1F;
-        const u32 input_src = (d1 >> 8) & 0xF;
-        const u32 src0 = ((d2 >> 23) & 0x1FF) | ((d1 & 0xFF) << 9);
-        const u32 src1 = (d2 >> 6) & 0x1FFFF;
-        const u32 src2 = ((d3 >> 21) & 0x7FF) | ((d2 & 0x3F) << 11);
-        const u32 sources[3] = {src0, src1, src2};
-        const int vec_writes = ((d3 >> 13) & 0xFu) != 0;
-        const int sca_writes = ((d3 >> 17) & 0xFu) != 0;
-        u32 use = 0;
-        if (vec_writes && vec_op)
-            use |= vec_source_use(vec_op, &analysis->exact);
-        if (sca_writes && sca_op)
-            use |= sca_source_use(sca_op, &analysis->exact);
-        for (u32 source = 0; source < 3; source++)
-            if ((use & (1u << source)) && (sources[source] & 3u) == 2u)
-                analysis->input_mask |= 1u << input_src;
-
+        const u32 vm = VP_VEC_USE[vec_op] & (u32)(0u - (u32)(((d3 >> 13) & 0xFu) != 0u));
+        const u32 sm = VP_SCA_USE[sca_op] & (u32)(0u - (u32)(((d3 >> 17) & 0xFu) != 0u));
+        if ((vm | sm) & 0x80u) {
+            exact = 0;
+            if (d3 & 1u) ended = 1;
+            else idx++;
+            break;
+        }
+        const u32 use = vm | sm;
+        if (use) {
+            const u32 input_src = (d1 >> 8) & 0xF;
+            const u32 src0 = ((d2 >> 23) & 0x1FF) | ((d1 & 0xFF) << 9);
+            const u32 src1 = (d2 >> 6) & 0x1FFFF;
+            const u32 src2 = ((d3 >> 21) & 0x7FF) | ((d2 & 0x3F) << 11);
+            const u32 hit = ((u32)((src0 & 3u) == 2u) & (use & 1u)) |
+                            ((u32)((src1 & 3u) == 2u) & ((use >> 1) & 1u)) |
+                            ((u32)((src2 & 3u) == 2u) & ((use >> 2) & 1u));
+            input_mask |= hit << input_src;
+        }
         if (d3 & 1u) {
             ended = 1;
             break;
+        }
+    }
+    if (!ended) {
+        /* Scan the remainder for D3.end only; mask/exact are already forced
+         * to their conservative values once an inexact opcode is seen. */
+        for (; idx < n_avail; idx++) {
+            const u32 d3 = rd_le(ucode + (idx << 4) + 12);
+            instrs++;
+            if (d3 & 1u) {
+                ended = 1;
+                break;
+            }
         }
     }
     if (!ended) {
@@ -359,8 +457,8 @@ int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
         analysis->exact = 0;
         return -1;
     }
-    if (!analysis->exact)
-        analysis->input_mask = 0xFFFFu;
+    analysis->input_mask = exact ? input_mask : 0xFFFFu;
+    analysis->exact = exact;
     return instrs;
 }
 
@@ -412,11 +510,8 @@ static int rsx_vp_decompile_impl(
 {
     if (!ucode || !out || out_size < 256) return -1;
 
-    /* Body is built first, preamble/epilogue wrap it. */
-    static char body[192 * 1024];
-    Out b = { body, sizeof(body), 0, 0 };
-    body[0] = '\0';
-
+    /* Emit directly into the caller's buffer (no intermediate body copy). */
+    Out b = { out, out_size, 0, 0 };
     int n_cond_skipped = 0, n_flow_skipped = 0;
 
     /* Flow control (BRI/CAL/CLI/RET...). It carries no write mask, so it was
@@ -434,28 +529,135 @@ static int rsx_vp_decompile_impl(
     static u8 leader[RSX_VP_MAX_INSTR + 1];
     int has_flow = 0;
     {
-        u32 o2 = 0; int k = 0;
-        while (o2 + 16 <= max_bytes && k < RSX_VP_MAX_INSTR) {
-            const u32 e1 = rd_le(ucode + o2 + 4);
-            const u32 e3 = rd_le(ucode + o2 + 12);
-            const u32 so = (e1 >> 27) & 0x1F;
+        const u32 n_scan = max_bytes >> 4;
+        const u32 lim = n_scan < RSX_VP_MAX_INSTR ? n_scan : RSX_VP_MAX_INSTR;
+        for (u32 k = 0; k < lim; k++) {
+            const u8* ip = ucode + (k << 4);
+            const u32 e3 = rd_le(ip + 12);
+            const u32 so = (rd_le(ip + 4) >> 27) & 0x1F;
             if (vp_is_flow(so)) {
                 if (!has_flow) {
                     memset(leader, 0, sizeof leader);
                     leader[0] = 1;
                     has_flow = 1;
                 }
-                const u32 e0 = rd_le(ucode + o2);
-                const u32 e2 = rd_le(ucode + o2 + 8);
-                const u32 t = vp_branch_target(e0, e2, e3);
+                const u32 t = vp_branch_target(rd_le(ip), rd_le(ip + 8), e3);
                 if (t < RSX_VP_MAX_INSTR) leader[t] = 1;
                 leader[k + 1] = 1;
             }
-            k++; o2 += 16;
             if (e3 & 1u) break;
         }
     }
     int block_open = 0;
+
+    /* ---- emit preamble directly into the output buffer ---- */
+    if (!compact_inputs) {
+        out_lit(&b,
+            /* All 16 RSX vertex attributes arrive as float4 (the harness
+             * fetches and converts them on the CPU). */
+            "struct VSInput {\n"
+            "    float4 a0:ATTR0;  float4 a1:ATTR1;  float4 a2:ATTR2;  float4 a3:ATTR3;\n"
+            "    float4 a4:ATTR4;  float4 a5:ATTR5;  float4 a6:ATTR6;  float4 a7:ATTR7;\n"
+            "    float4 a8:ATTR8;  float4 a9:ATTR9;  float4 a10:ATTR10; float4 a11:ATTR11;\n"
+            "    float4 a12:ATTR12; float4 a13:ATTR13; float4 a14:ATTR14; float4 a15:ATTR15;\n"
+            "};\n");
+    } else {
+        out_lit(&b, "struct VSInput {\n");
+        if (!(input_mask & 0xFFFFu))
+            out_lit(&b, "    uint vertex_id:SV_VertexID;\n");
+        for (u32 attr = 0; attr < 16; attr++) {
+            if (!(input_mask & (1u << attr))) continue;
+            out_lit(&b, "    float4 a");
+            out_u32(&b, attr);
+            out_lit(&b, ":ATTR");
+            out_u32(&b, attr);
+            out_lit(&b, ";\n");
+        }
+        out_lit(&b, "};\n");
+    }
+    out_lit(&b,
+        "struct VSOutput {\n"
+        "    float4 pos:SV_Position; float4 col0:COLOR0; float4 col1:COLOR1;\n"
+        "    float4 fog:FOG;\n"
+        "    float4 t0:TEXCOORD0; float4 t1:TEXCOORD1; float4 t2:TEXCOORD2; float4 t3:TEXCOORD3;\n"
+        "    float4 t4:TEXCOORD4; float4 t5:TEXCOORD5; float4 t6:TEXCOORD6; float4 t7:TEXCOORD7;\n"
+        "};\n"
+        /* b0: 512 vec4 transform constants + the RSX viewport transform,
+         * pre-mapped by the harness to D3D clip space:
+         *   ndc.xyz = clip.xyz * vp_posscale.xyz + clip.w * vp_posoffset.xyz */
+        "cbuffer VPConst : register(b0) {\n"
+        "    float4 vp_c[512];\n"
+        "    float4 vp_posscale;\n"
+        "    float4 vp_posoffset;\n"
+        "};\n"
+        /* NV vertex programs multiply by the legacy rule: 0 times anything,
+         * INF and NaN included, is 0. IEEE gives NaN, and one RCP of a zero
+         * distance then poisons a whole lighting sum -- Tornado Outbreak's UI
+         * text came out NaN, which the FP's NaN guard turned into black. */
+        /* Scalar logic per component: glslang's HLSL front end (the Metal
+         * path) does not take || on vectors. */
+        "float vp_mul1(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }\n"
+        "float4 vp_mul(float4 a, float4 b) { return float4(vp_mul1(a.x, b.x), vp_mul1(a.y, b.y),"
+        " vp_mul1(a.z, b.z), vp_mul1(a.w, b.w)); }\n"
+        "float vp_dot3(float4 a, float4 b) { float4 m = vp_mul(a, b); return m.x + m.y + m.z; }\n"
+        "float vp_dot4(float4 a, float4 b) { float4 m = vp_mul(a, b); return m.x + m.y + m.z + m.w; }\n");
+
+    for (u32 vtu = 0; vtu < 4; vtu++) {
+        if (!((vtex_mask >> vtu) & 1u)) continue;
+        out_lit(&b, "Texture2D rsx_vtex");
+        out_ch(&b, (char)('0' + vtu));
+        out_lit(&b, " : register(t");
+        out_u32(&b, 16u + vtu);
+        out_lit(&b, ");\nSamplerState rsx_vsamp");
+        out_ch(&b, (char)('0' + vtu));
+        out_lit(&b, " : register(s");
+        out_ch(&b, (char)('0' + vtu));
+        out_lit(&b, ");\n");
+    }
+
+    out_lit(&b, "VSOutput main(VSInput input) {\n");
+    if (!compact_inputs) {
+        out_lit(&b,
+            "    float4 v[16];\n"
+            "    v[0]=input.a0;  v[1]=input.a1;  v[2]=input.a2;  v[3]=input.a3;\n"
+            "    v[4]=input.a4;  v[5]=input.a5;  v[6]=input.a6;  v[7]=input.a7;\n"
+            "    v[8]=input.a8;  v[9]=input.a9;  v[10]=input.a10; v[11]=input.a11;\n"
+            "    v[12]=input.a12; v[13]=input.a13; v[14]=input.a14; v[15]=input.a15;\n");
+    } else {
+        out_lit(&b,
+            "    float4 v[16];\n"
+            "    [unroll] for (int _k=0;_k<16;_k++) v[_k]=float4(0,0,0,1);\n");
+        for (u32 attr = 0; attr < 16; attr++) {
+            if (!(input_mask & (1u << attr))) continue;
+            out_lit(&b, "    v[");
+            out_u32(&b, attr);
+            out_lit(&b, "]=input.a");
+            out_u32(&b, attr);
+            out_lit(&b, ";\n");
+        }
+    }
+    out_lit(&b,
+        "    float4 r[32]; float4 o[16];\n"
+        "    [unroll] for (int _i=0;_i<32;_i++) r[_i]=(float4)0;\n"
+        "    [unroll] for (int _j=0;_j<16;_j++) o[_j]=float4(0,0,0,1);\n"
+        "    int4 a0 = (int4)0; int4 a1 = (int4)0;\n"
+        "    float4 cc[2]; cc[0] = (float4)0; cc[1] = (float4)0;\n");
+
+    /* VP_FLOW_ITERS=<n>: cap on state-machine steps per vertex (default
+     * 16384). A branch whose condition we model wrong spins to the cap on
+     * EVERY vertex; on a big frame that is a GPU timeout (DEVICE_HUNG,
+     * inFamous 2026-10-04). Lower it to test that theory. */
+    static int s_iters = -1;
+    if (has_flow) {
+        if (s_iters < 0) { const char* e = getenv("VP_FLOW_ITERS");
+                           s_iters = (e && atoi(e) > 0) ? atoi(e) : 16384; }
+        out_lit(&b, "    int _pc = 0; int _cs[8]; int _csp = 0;\n"
+                    "    [loop] for (int _it = 0; _it < ");
+        out_i32(&b, s_iters);
+        out_lit(&b, " && _pc >= 0; _it++) {\n");
+    }
+    const u32 body_start = b.len;
+    const u32 body_cap = 192u * 1024u;
 
     u32 off = 0; int instrs = 0;
     while (off + 16 <= max_bytes) {
@@ -499,8 +701,12 @@ static int rsx_vp_decompile_impl(
         u32 sca_dst_tmp = (d3 >> 7) & 0x3F;
         int vec_result  = (d0 >> 30) & 1;
 
-        int vmx=(d3>>16)&1, vmy=(d3>>15)&1, vmz=(d3>>14)&1, vmw=(d3>>13)&1;
-        int smx=(d3>>20)&1, smy=(d3>>19)&1, smz=(d3>>18)&1, smw=(d3>>17)&1;
+        const u32 vm = (d3 >> 13) & 0xFu;
+        const u32 sm = (d3 >> 17) & 0xFu;
+        const char* vmask_str = VP_MASK_STR[vm];
+        const u32 vmask_len = VP_MASK_LEN[vm];
+        const char* smask_str = VP_MASK_STR[sm];
+        const u32 smask_len = VP_MASK_LEN[sm];
 
         /* Condition codes (D0: CC swizzle [2:9], cond [10:12], test [13],
          * update-enable [14] and [29], CC register select [25]). They were
@@ -516,7 +722,7 @@ static int rsx_vp_decompile_impl(
         if (cc.test) n_cond_skipped++;
 
         /* ---- vector ALU ---- */
-        if ((vmx|vmy|vmz|vmw) && vec_op != 0x00) {
+        if (vm && vec_op != 0x00) {
             Alen = fmt_src_fast(src0, a0, input_src, const_src, index_const, addr_sel, addr_swz, A);
             if (vec_op != 0x01 && vec_op != 0x03 && vec_op != 0x0D && vec_op != 0x0E &&
                 vec_op != 0x0F && vec_op != 0x11 && vec_op != 0x15 && vec_op != 0x16 && vec_op != 0x19)
@@ -525,7 +731,6 @@ static int rsx_vp_decompile_impl(
                 Clen = fmt_src_fast(src2, a2, input_src, const_src, index_const, addr_sel, addr_swz, C);
 
             int handled = 1;
-            const u32 saved_len = b.len;
             switch (vec_op) {
             case 0x01:
                 out_lit(&b, "    { float4 _v = (float4)(");
@@ -630,18 +835,15 @@ static int rsx_vp_decompile_impl(
                 break;
             }
             case 0x0D: /* ARL: address register load, rounds down */
-                if (vmx|vmy|vmz|vmw) {
-                    char m[6]; u32 mlen = mask_str(vmx,vmy,vmz,vmw,m);
-                    out_lit(&b, "    { int4 _a = (int4)floor(");
-                    out_bytes(&b, A, Alen);
-                    out_lit(&b, "); a");
-                    out_ch(&b, (char)('0' + (addr_sel & 1u)));
-                    out_ch(&b, '.');
-                    out_bytes(&b, m, mlen);
-                    out_lit(&b, " = _a.");
-                    out_bytes(&b, m, mlen);
-                    out_lit(&b, "; }\n");
-                }
+                out_lit(&b, "    { int4 _a = (int4)floor(");
+                out_bytes(&b, A, Alen);
+                out_lit(&b, "); a");
+                out_ch(&b, (char)('0' + (addr_sel & 1u)));
+                out_ch(&b, '.');
+                out_bytes(&b, vmask_str, vmask_len);
+                out_lit(&b, " = _a.");
+                out_bytes(&b, vmask_str, vmask_len);
+                out_lit(&b, "; }\n");
                 handled = 0;
                 break;
             default:
@@ -652,19 +854,16 @@ static int rsx_vp_decompile_impl(
             }
 
             if (handled) {
-                char m[6]; u32 mlen = mask_str(vmx,vmy,vmz,vmw,m);
                 out_lit(&b, ");");
                 if (saturate) out_lit(&b, " _v = saturate(_v);");
                 out_ch(&b, '\n');
                 if (vec_result && dst_out != 0x1F)
-                    emit_store_cc_fast(&b, "o", 1u, dst_out & 15u, m, mlen, &cc);
+                    emit_store_cc_fast(&b, "o", 1u, dst_out & 15u, vmask_str, vmask_len, &cc);
                 if (dst_tmp != 0x3F)
-                    emit_store_cc_fast(&b, "r", 1u, dst_tmp & 31u, m, mlen, &cc);
+                    emit_store_cc_fast(&b, "r", 1u, dst_tmp & 31u, vmask_str, vmask_len, &cc);
                 if (cc_update)
-                    emit_store_cc_fast(&b, "cc", 2u, cc.sel, m, mlen, &cc);
+                    emit_store_cc_fast(&b, "cc", 2u, cc.sel, vmask_str, vmask_len, &cc);
                 out_lit(&b, "    }\n");
-            } else {
-                (void)saved_len;
             }
         }
 
@@ -673,7 +872,6 @@ static int rsx_vp_decompile_impl(
          * program branches. */
         char flow_term[256];
         Out ft = { flow_term, sizeof(flow_term), 0, 0 };
-        flow_term[0] = '\0';
         if (vp_is_flow(sca_op)) {
             const u32 tgt = vp_branch_target(d0, d2, d3);
             out_lit(&b, "    /* FLOW ");
@@ -743,7 +941,7 @@ static int rsx_vp_decompile_impl(
             }
         }
         /* ---- scalar ALU (reads SRC2) ---- */
-        if ((smx|smy|smz|smw) && sca_op != 0x00) {
+        if (sm && sca_op != 0x00) {
             if (!Clen)
                 Clen = fmt_src_fast(src2, a2, input_src, const_src, index_const, addr_sel, addr_swz, C);
             int sca_handled = 1;
@@ -796,16 +994,15 @@ static int rsx_vp_decompile_impl(
                 break;
             }
             if (sca_handled) {
-                char m[6]; u32 mlen = mask_str(smx,smy,smz,smw,m);
                 out_lit(&b, ");");
                 if (saturate) out_lit(&b, " _v = saturate(_v);");
                 out_ch(&b, '\n');
                 /* SCA writes the output register when the VEC unit does not
                  * own it; otherwise it targets its own temp. */
                 if (!vec_result && dst_out != 0x1F)
-                    emit_store_cc_fast(&b, "o", 1u, dst_out & 15u, m, mlen, &cc);
+                    emit_store_cc_fast(&b, "o", 1u, dst_out & 15u, smask_str, smask_len, &cc);
                 if (sca_dst_tmp != 0x3F)
-                    emit_store_cc_fast(&b, "r", 1u, sca_dst_tmp & 31u, m, mlen, &cc);
+                    emit_store_cc_fast(&b, "r", 1u, sca_dst_tmp & 31u, smask_str, smask_len, &cc);
                 out_lit(&b, "    }\n");
             }
         }
@@ -819,124 +1016,21 @@ static int rsx_vp_decompile_impl(
     }
     if (block_open) out_lit(&b, "        _pc = -1;\n    }\n");
 
-    if (b.overflow) return -1;
-
-    /* ---- assemble full shader ---- */
-    Out o = { out, out_size, 0, 0 };
-    if (!compact_inputs) {
-        out_lit(&o,
-            /* All 16 RSX vertex attributes arrive as float4 (the harness
-             * fetches and converts them on the CPU). */
-            "struct VSInput {\n"
-            "    float4 a0:ATTR0;  float4 a1:ATTR1;  float4 a2:ATTR2;  float4 a3:ATTR3;\n"
-            "    float4 a4:ATTR4;  float4 a5:ATTR5;  float4 a6:ATTR6;  float4 a7:ATTR7;\n"
-            "    float4 a8:ATTR8;  float4 a9:ATTR9;  float4 a10:ATTR10; float4 a11:ATTR11;\n"
-            "    float4 a12:ATTR12; float4 a13:ATTR13; float4 a14:ATTR14; float4 a15:ATTR15;\n"
-            "};\n");
-    } else {
-        out_lit(&o, "struct VSInput {\n");
-        if (!(input_mask & 0xFFFFu))
-            out_lit(&o, "    uint vertex_id:SV_VertexID;\n");
-        for (u32 attr = 0; attr < 16; attr++) {
-            if (!(input_mask & (1u << attr))) continue;
-            out_lit(&o, "    float4 a");
-            out_u32(&o, attr);
-            out_lit(&o, ":ATTR");
-            out_u32(&o, attr);
-            out_lit(&o, ";\n");
-        }
-        out_lit(&o, "};\n");
-    }
-    out_lit(&o,
-        "struct VSOutput {\n"
-        "    float4 pos:SV_Position; float4 col0:COLOR0; float4 col1:COLOR1;\n"
-        "    float4 fog:FOG;\n"
-        "    float4 t0:TEXCOORD0; float4 t1:TEXCOORD1; float4 t2:TEXCOORD2; float4 t3:TEXCOORD3;\n"
-        "    float4 t4:TEXCOORD4; float4 t5:TEXCOORD5; float4 t6:TEXCOORD6; float4 t7:TEXCOORD7;\n"
-        "};\n"
-        /* b0: 512 vec4 transform constants + the RSX viewport transform,
-         * pre-mapped by the harness to D3D clip space:
-         *   ndc.xyz = clip.xyz * vp_posscale.xyz + clip.w * vp_posoffset.xyz */
-        "cbuffer VPConst : register(b0) {\n"
-        "    float4 vp_c[512];\n"
-        "    float4 vp_posscale;\n"
-        "    float4 vp_posoffset;\n"
-        "};\n"
-        /* NV vertex programs multiply by the legacy rule: 0 times anything,
-         * INF and NaN included, is 0. IEEE gives NaN, and one RCP of a zero
-         * distance then poisons a whole lighting sum -- Tornado Outbreak's UI
-         * text came out NaN, which the FP's NaN guard turned into black. */
-        /* Scalar logic per component: glslang's HLSL front end (the Metal
-         * path) does not take || on vectors. */
-        "float vp_mul1(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }\n"
-        "float4 vp_mul(float4 a, float4 b) { return float4(vp_mul1(a.x, b.x), vp_mul1(a.y, b.y),"
-        " vp_mul1(a.z, b.z), vp_mul1(a.w, b.w)); }\n"
-        "float vp_dot3(float4 a, float4 b) { float4 m = vp_mul(a, b); return m.x + m.y + m.z; }\n"
-        "float vp_dot4(float4 a, float4 b) { float4 m = vp_mul(a, b); return m.x + m.y + m.z + m.w; }\n");
-
-    for (u32 vtu = 0; vtu < 4; vtu++) {
-        if (!((vtex_mask >> vtu) & 1u)) continue;
-        out_lit(&o, "Texture2D rsx_vtex");
-        out_ch(&o, (char)('0' + vtu));
-        out_lit(&o, " : register(t");
-        out_u32(&o, 16u + vtu);
-        out_lit(&o, ");\nSamplerState rsx_vsamp");
-        out_ch(&o, (char)('0' + vtu));
-        out_lit(&o, " : register(s");
-        out_ch(&o, (char)('0' + vtu));
-        out_lit(&o, ");\n");
-    }
-
-    out_lit(&o, "VSOutput main(VSInput input) {\n");
-    if (!compact_inputs) {
-        out_lit(&o,
-            "    float4 v[16];\n"
-            "    v[0]=input.a0;  v[1]=input.a1;  v[2]=input.a2;  v[3]=input.a3;\n"
-            "    v[4]=input.a4;  v[5]=input.a5;  v[6]=input.a6;  v[7]=input.a7;\n"
-            "    v[8]=input.a8;  v[9]=input.a9;  v[10]=input.a10; v[11]=input.a11;\n"
-            "    v[12]=input.a12; v[13]=input.a13; v[14]=input.a14; v[15]=input.a15;\n");
-    } else {
-        out_lit(&o,
-            "    float4 v[16];\n"
-            "    [unroll] for (int _k=0;_k<16;_k++) v[_k]=float4(0,0,0,1);\n");
-        for (u32 attr = 0; attr < 16; attr++) {
-            if (!(input_mask & (1u << attr))) continue;
-            out_lit(&o, "    v[");
-            out_u32(&o, attr);
-            out_lit(&o, "]=input.a");
-            out_u32(&o, attr);
-            out_lit(&o, ";\n");
-        }
-    }
-    out_lit(&o,
-        "    float4 r[32]; float4 o[16];\n"
-        "    [unroll] for (int _i=0;_i<32;_i++) r[_i]=(float4)0;\n"
-        "    [unroll] for (int _j=0;_j<16;_j++) o[_j]=float4(0,0,0,1);\n"
-        "    int4 a0 = (int4)0; int4 a1 = (int4)0;\n"
-        "    float4 cc[2]; cc[0] = (float4)0; cc[1] = (float4)0;\n");
-
     if (has_flow) {
-        /* VP_FLOW_ITERS=<n>: cap on state-machine steps per vertex (default
-         * 16384). A branch whose condition we model wrong spins to the cap on
-         * EVERY vertex; on a big frame that is a GPU timeout (DEVICE_HUNG,
-         * inFamous 2026-10-04). Lower it to test that theory. */
-        static int s_iters = -1;
-        if (s_iters < 0) { const char* e = getenv("VP_FLOW_ITERS");
-                           s_iters = (e && atoi(e) > 0) ? atoi(e) : 16384; }
-        { static int n = 0; if ((n < 16 && n++ < 16))
+        static int n = 0;
+        if (n < 16) {
             fprintf(stderr, "[VP] flow-control program (%d instrs) -> state machine, cap %d steps/vertex\n",
-                    instrs, s_iters); }
-        out_lit(&o, "    int _pc = 0; int _cs[8]; int _csp = 0;\n"
-                    "    [loop] for (int _it = 0; _it < ");
-        out_i32(&o, s_iters);
-        out_lit(&o, " && _pc >= 0; _it++) {\n");
+                    instrs, s_iters);
+            n++;
+        }
     }
-    out_bytes(&o, body, b.len);
-    if (has_flow) out_lit(&o, "    }\n");
+    if (b.overflow) return -1;
+    if (b.len - body_start >= body_cap) return -1;
+    if (has_flow) out_lit(&b, "    }\n");
 
     /* Output register map (see header comment): o0 = HPOS through the RSX
      * viewport transform, o1/o2 = colors, o5.x = fog, o7..o14 = TEX0..7. */
-    out_lit(&o,
+    out_lit(&b,
         "    VSOutput Out;\n"
         "    float4 _p = o[0];\n"
         "    Out.pos = float4(_p.xyz * vp_posscale.xyz + _p.w * vp_posoffset.xyz, _p.w);\n"
@@ -948,6 +1042,7 @@ static int rsx_vp_decompile_impl(
 
     (void)n_cond_skipped;
     (void)n_flow_skipped;
-    if (o.overflow) return -1;
+    if (b.overflow) return -1;
+    out[b.len] = '\0';
     return instrs;
 }

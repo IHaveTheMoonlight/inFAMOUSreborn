@@ -1,0 +1,426 @@
+namespace ps3_vm
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for vm_tlb_hash_fast
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 1. TLB insert / lookup hit, miss, protection fault
+// ----------------------------------------------------------------------------
+
+test "vm_tlb_hash insert lookup hit miss and permission fault" {
+    let tags: [u32; 16] = [0xFFFFFFFFu32; 16]
+    let host_offs: [u64; 16] = [0u64; 16]
+    let perms: [u8; 16] = [0u8; 16]
+    let out: [u64; 1] = [0xDEADBEEFCAFEBABEu64]
+
+    // vpn = 0x12 -> slot (0x12 ^ 0) & 15 = 2, sub-page offset 0x345.
+    assert native_vm_tlb_insert(
+        mut tags,
+        mut host_offs,
+        mut perms,
+        16u32,
+        0x00012345u32,
+        0x00000000ABCD0000u64,
+        3u8,
+    ) == 2i32
+    assert tags[2] == 0x12u32
+    assert host_offs[2] == 0x00000000ABCD0000u64
+    assert perms[2] == 3u8
+    assert native_vm_tlb_lookup(tags, host_offs, perms, 16u32, 0x00012345u32, 1u8, mut out) == 1i32
+    assert out[0] == 0x00000000ABCD0345u64
+
+    // Last byte of the same page preserves the 0xFFF page offset.
+    out[0] = 0u64
+    assert native_vm_tlb_lookup(tags, host_offs, perms, 16u32, 0x00012FFFu32, 2u8, mut out) == 1i32
+    assert out[0] == 0x00000000ABCD0FFFu64
+
+    // Hash mixing: vpn = 0x100 maps to slot (0x100 ^ 1) & 15 = 1.
+    assert native_vm_tlb_insert(
+        mut tags,
+        mut host_offs,
+        mut perms,
+        16u32,
+        0x00100000u32,
+        0x0000000100000000u64,
+        5u8,
+    ) == 1i32
+    assert tags[1] == 0x100u32
+    assert host_offs[1] == 0x0000000100000000u64
+    assert perms[1] == 5u8
+    out[0] = 0u64
+    assert native_vm_tlb_lookup(tags, host_offs, perms, 16u32, 0x00100FFCu32, 4u8, mut out) == 1i32
+    assert out[0] == 0x0000000100000FFCu64
+
+    // Miss: slot 2 holds vpn 0x12, so vpn 2 (slot 2) must report a miss.
+    out[0] = 0xDEADBEEFCAFEBABEu64
+    assert native_vm_tlb_lookup(tags, host_offs, perms, 16u32, 0x00002000u32, 1u8, mut out) == 0i32
+    assert out[0] == 0xDEADBEEFCAFEBABEu64
+    // Miss on an empty slot leaves the output untouched as well.
+    assert native_vm_tlb_lookup(tags, host_offs, perms, 16u32, 0x00003000u32, 1u8, mut out) == 0i32
+    assert out[0] == 0xDEADBEEFCAFEBABEu64
+
+    // Protection fault: vpn 0x100 is RX, so write and RWX requests fault.
+    assert native_vm_tlb_lookup(tags, host_offs, perms, 16u32, 0x00100000u32, 2u8, mut out) == -2i32
+    assert out[0] == 0xDEADBEEFCAFEBABEu64
+    assert native_vm_tlb_lookup(tags, host_offs, perms, 16u32, 0x00100000u32, 7u8, mut out) == -2i32
+    assert out[0] == 0xDEADBEEFCAFEBABEu64
+
+    // An empty required-permission mask succeeds on any mapped page.
+    out[0] = 0u64
+    assert native_vm_tlb_lookup(tags, host_offs, perms, 16u32, 0x00100000u32, 0u8, mut out) == 1i32
+    assert out[0] == 0x0000000100000000u64
+}
+
+// ----------------------------------------------------------------------------
+// 2. Range invalidation
+// ----------------------------------------------------------------------------
+
+test "vm_tlb_hash invalidate_range clears only overlapping VPNs" {
+    let tags: [u32; 16] = [0xFFFFFFFFu32; 16]
+    let host_offs: [u64; 16] = [0u64; 16]
+    let perms: [u8; 16] = [3u8; 16]
+
+    // VPNs 0x10, 0x11, 0x12, 0x13, 0x15 map to slots 0, 1, 2, 3, 5.
+    assert native_vm_tlb_insert(mut tags, mut host_offs, mut perms, 16u32, 0x00010000u32, 0x1000u64, 3u8) == 0i32
+    assert native_vm_tlb_insert(mut tags, mut host_offs, mut perms, 16u32, 0x00011000u32, 0x2000u64, 3u8) == 1i32
+    assert native_vm_tlb_insert(mut tags, mut host_offs, mut perms, 16u32, 0x00012000u32, 0x3000u64, 3u8) == 2i32
+    assert native_vm_tlb_insert(mut tags, mut host_offs, mut perms, 16u32, 0x00013000u32, 0x4000u64, 3u8) == 3i32
+    assert native_vm_tlb_insert(mut tags, mut host_offs, mut perms, 16u32, 0x00015000u32, 0x5000u64, 3u8) == 5i32
+
+    // Zero length is a no-op.
+    assert native_vm_tlb_invalidate_range(mut tags, 16u32, 0x00011000u32, 0u32) == 0i32
+    assert tags[1] == 0x11u32
+
+    // 0x11FFF..0x13FFF spans VPNs 0x11..0x13 inclusive.
+    assert native_vm_tlb_invalidate_range(mut tags, 16u32, 0x00011FFFu32, 0x2001u32) == 3i32
+    assert tags[0] == 0x10u32
+    assert tags[1] == 0xFFFFFFFFu32
+    assert tags[2] == 0xFFFFFFFFu32
+    assert tags[3] == 0xFFFFFFFFu32
+    assert tags[5] == 0x15u32
+
+    // Re-invalidating the same range finds nothing left.
+    assert native_vm_tlb_invalidate_range(mut tags, 16u32, 0x00011FFFu32, 0x2001u32) == 0i32
+    assert tags[0] == 0x10u32
+    assert tags[5] == 0x15u32
+
+    // Neighbors still resolve; invalidated pages now miss.
+    let out: [u64; 1] = [0u64]
+    assert native_vm_tlb_lookup(tags, host_offs, perms, 16u32, 0x00010123u32, 1u8, mut out) == 1i32
+    assert out[0] == 0x1123u64
+    assert native_vm_tlb_lookup(tags, host_offs, perms, 16u32, 0x00011000u32, 1u8, mut out) == 0i32
+    assert out[0] == 0x1123u64
+    assert native_vm_tlb_lookup(tags, host_offs, perms, 16u32, 0x00015000u32, 1u8, mut out) == 1i32
+    assert out[0] == 0x5000u64
+}
+
+test "vm_tlb_hash invalidate_range saturates at top of 32-bit space" {
+    let tags: [u32; 16] = [0xFFFFFFFFu32; 16]
+    let host_offs: [u64; 16] = [0u64; 16]
+    let perms: [u8; 16] = [3u8; 16]
+
+    // VPN 0xFFFFF hashes to slot ((0xFFFFF ^ 0xFFF) & 15) == 0.
+    assert native_vm_tlb_insert(mut tags, mut host_offs, mut perms, 16u32, 0xFFFFF000u32, 0x9000u64, 3u8) == 0i32
+    // VPN 1 hashes to slot 1 and must survive saturated invalidations.
+    assert native_vm_tlb_insert(mut tags, mut host_offs, mut perms, 16u32, 0x00001000u32, 0x1000u64, 3u8) == 1i32
+
+    assert native_vm_tlb_invalidate_range(mut tags, 16u32, 0xFFFFF000u32, 0xFFFFFFFFu32) == 1i32
+    assert tags[0] == 0xFFFFFFFFu32
+    assert tags[1] == 1u32
+
+    // A one-byte range at the very last byte only covers VPN 0xFFFFF.
+    assert native_vm_tlb_insert(mut tags, mut host_offs, mut perms, 16u32, 0xFFFFF000u32, 0x9000u64, 3u8) == 0i32
+    assert native_vm_tlb_invalidate_range(mut tags, 16u32, 0xFFFFFFFFu32, 1u32) == 1i32
+    assert tags[0] == 0xFFFFFFFFu32
+    assert tags[1] == 1u32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Dirty-page bitset mark and drain
+// ----------------------------------------------------------------------------
+
+test "vm_tlb_hash dirty_bitset mark_range multi-word idempotent and clip" {
+    let bits: [u64; 4] = [0u64; 4]
+
+    // Pages 62..66 span the word 0 -> word 1 boundary.
+    assert native_vm_dirty_bitset_mark_range(mut bits, 200u32, 0x0003E000u32, 0x5000u32) == 5i32
+    assert bits[0] == 0xC000000000000000u64
+    assert bits[1] == 0x7u64
+    assert bits[2] == 0u64 && bits[3] == 0u64
+
+    // Idempotent re-mark reports 0 newly dirtied pages.
+    assert native_vm_dirty_bitset_mark_range(mut bits, 200u32, 0x0003E000u32, 0x5000u32) == 0i32
+    assert bits[0] == 0xC000000000000000u64
+    assert bits[1] == 0x7u64
+
+    // Partially overlapping range adds only page 67.
+    assert native_vm_dirty_bitset_mark_range(mut bits, 200u32, 0x00041000u32, 0x3000u32) == 1i32
+    assert bits[1] == 0xFu64
+
+    // Pages 127..129 span the word 1 -> word 2 boundary.
+    assert native_vm_dirty_bitset_mark_range(mut bits, 200u32, 0x0007F000u32, 0x3000u32) == 3i32
+    assert bits[1] == 0x800000000000000Fu64
+    assert bits[2] == 0x3u64
+    assert native_vm_dirty_bitset_mark_range(mut bits, 200u32, 0x0007F000u32, 0x3000u32) == 0i32
+    assert bits[1] == 0x800000000000000Fu64
+    assert bits[2] == 0x3u64
+
+    // Pages 199..201 clip to total_pages-1 == 199.
+    assert native_vm_dirty_bitset_mark_range(mut bits, 200u32, 0x000C7000u32, 0x3000u32) == 1i32
+    assert bits[3] == 0x80u64
+    assert native_vm_dirty_bitset_mark_range(mut bits, 200u32, 0x000C7000u32, 0x3000u32) == 0i32
+    assert bits[3] == 0x80u64
+
+    // A span entirely beyond total_pages changes nothing and returns 0.
+    assert native_vm_dirty_bitset_mark_range(mut bits, 200u32, 0x000C8000u32, 0x2000u32) == 0i32
+    assert bits[3] == 0x80u64
+}
+
+test "vm_tlb_hash dirty_bitset drain max_out resume and ordering" {
+    let bits: [u64; 4] = [0u64; 4]
+
+    // Dirty pages 62..66, 127..129, and 199.
+    assert native_vm_dirty_bitset_mark_range(mut bits, 200u32, 0x0003E000u32, 0x5000u32) == 5i32
+    assert native_vm_dirty_bitset_mark_range(mut bits, 200u32, 0x0007F000u32, 0x3000u32) == 3i32
+    assert native_vm_dirty_bitset_mark_range(mut bits, 200u32, 0x000C7000u32, 0x1000u32) == 1i32
+
+    let out: [u32; 4] = [0xEEEEu32; 4]
+    assert native_vm_dirty_bitset_drain(mut bits, 200u32, mut out, 3u32) == 3i32
+    assert out[0] == 62u32
+    assert out[1] == 63u32
+    assert out[2] == 64u32
+    assert out[3] == 0xEEEEu32
+    assert bits[0] == 0u64
+    assert bits[1] == 0x8000000000000006u64
+    assert bits[2] == 0x3u64
+    assert bits[3] == 0x80u64
+
+    // Resume the partial drain with a larger max_out.
+    assert native_vm_dirty_bitset_drain(mut bits, 200u32, mut out, 4u32) == 4i32
+    assert out[0] == 65u32
+    assert out[1] == 66u32
+    assert out[2] == 127u32
+    assert out[3] == 128u32
+    assert bits[0] == 0u64
+    assert bits[1] == 0u64
+    assert bits[2] == 0x2u64
+    assert bits[3] == 0x80u64
+
+    // Drain the remaining two pages; untouched output slots stay intact.
+    out[2] = 0xDDDDu32
+    out[3] = 0xDDDDu32
+    assert native_vm_dirty_bitset_drain(mut bits, 200u32, mut out, 4u32) == 2i32
+    assert out[0] == 129u32
+    assert out[1] == 199u32
+    assert out[2] == 0xDDDDu32
+    assert out[3] == 0xDDDDu32
+    assert bits[2] == 0u64
+    assert bits[3] == 0u64
+
+    assert native_vm_dirty_bitset_drain(mut bits, 200u32, mut out, 4u32) == 0i32
+    assert out[0] == 129u32
+}
+
+test "vm_tlb_hash dirty_bitset drain ignores padding bits past total_pages" {
+    // total_pages=70 leaves valid bits 0..5 in word 1 (pages 64..69); bit 6 is
+    // padding.  Only page 64 drains and the padding bit remains untouched.
+    let bits: [u64; 2] = [0u64, 0x41u64]
+    let out: [u32; 4] = [0xFFFFu32; 4]
+    assert native_vm_dirty_bitset_drain(mut bits, 70u32, mut out, 4u32) == 1i32
+    assert out[0] == 64u32
+    assert out[1] == 0xFFFFu32
+    assert bits[0] == 0u64
+    assert bits[1] == 0x40u64
+    assert native_vm_dirty_bitset_drain(mut bits, 70u32, mut out, 4u32) == 0i32
+    assert bits[1] == 0x40u64
+}
+
+// ----------------------------------------------------------------------------
+// 4. Invalid capacity / OOB rejection
+// ----------------------------------------------------------------------------
+
+test "vm_tlb_hash rejects invalid capacities and OOB slices" {
+    let tags: [u32; 32] = [0xFFFFFFFFu32; 32]
+    let host_offs: [u64; 32] = [0u64; 32]
+    let perms: [u8; 32] = [0u8; 32]
+    let out: [u64; 1] = [0x1111222233334444u64]
+
+    // Non-power-of-two capacities, including ones with large-enough slices.
+    assert native_vm_tlb_insert(mut tags, mut host_offs, mut perms, 0u32, 0x00001000u32, 0u64, 3u8) == -1i32
+    assert native_vm_tlb_insert(mut tags, mut host_offs, mut perms, 8u32, 0x00001000u32, 0u64, 3u8) == -1i32
+    assert native_vm_tlb_insert(mut tags, mut host_offs, mut perms, 12u32, 0x00001000u32, 0u64, 3u8) == -1i32
+    assert native_vm_tlb_insert(mut tags, mut host_offs, mut perms, 15u32, 0x00001000u32, 0u64, 3u8) == -1i32
+    assert native_vm_tlb_insert(mut tags, mut host_offs, mut perms, 24u32, 0x00001000u32, 0u64, 3u8) == -1i32
+    // Power of two but far larger than the supplied slices.
+    assert native_vm_tlb_insert(mut tags, mut host_offs, mut perms, 0x80000000u32, 0x00001000u32, 0u64, 3u8) == -1i32
+    assert tags[0] == 0xFFFFFFFFu32
+    assert host_offs[0] == 0u64
+    assert perms[0] == 0u8
+
+    assert native_vm_tlb_lookup(tags, host_offs, perms, 24u32, 0u32, 0u8, mut out) == -1i32
+    assert out[0] == 0x1111222233334444u64
+    assert native_vm_tlb_lookup(tags, host_offs, perms, 0u32, 0u32, 0u8, mut out) == -1i32
+    assert out[0] == 0x1111222233334444u64
+    assert native_vm_tlb_invalidate_range(mut tags, 24u32, 0u32, 0x1000u32) == -1i32
+    assert tags[0] == 0xFFFFFFFFu32
+
+    // OOB: 16-entry slices are too small for cap=32.
+    let tags16: [u32; 16] = [0xFFFFFFFFu32; 16]
+    let host16: [u64; 16] = [0u64; 16]
+    let perms16: [u8; 16] = [0u8; 16]
+    assert native_vm_tlb_insert(mut tags16, mut host16, mut perms16, 32u32, 0x00001000u32, 0u64, 3u8) == -1i32
+    assert tags16[0] == 0xFFFFFFFFu32
+    assert native_vm_tlb_lookup(tags16, host16, perms16, 32u32, 0x00001000u32, 0u8, mut out) == -1i32
+    assert out[0] == 0x1111222233334444u64
+    assert native_vm_tlb_invalidate_range(mut tags16, 32u32, 0u32, 0x1000u32) == -1i32
+    assert tags16[0] == 0xFFFFFFFFu32
+
+    // Exact cap=16 tables with one slice one element short.
+    let short_tags: [u32; 15] = [0xFFFFFFFFu32; 15]
+    let short_offs: [u64; 15] = [0u64; 15]
+    let short_perms: [u8; 15] = [0u8; 15]
+    assert native_vm_tlb_insert(mut short_tags, mut short_offs, mut short_perms, 16u32, 0u32, 0u64, 3u8) == -1i32
+    assert short_tags[0] == 0xFFFFFFFFu32
+    assert native_vm_tlb_invalidate_range(mut short_tags, 16u32, 0u32, 1u32) == -1i32
+    assert short_tags[0] == 0xFFFFFFFFu32
+    assert native_vm_tlb_lookup(short_tags, short_offs, short_perms, 16u32, 0u32, 0u8, mut out) == -1i32
+    assert out[0] == 0x1111222233334444u64
+
+    // Lookup requires at least one output slot.
+    let empty_out: [u64; 0] = []
+    assert native_vm_tlb_lookup(tags16, host16, perms16, 16u32, 0u32, 0u8, mut empty_out) == -1i32
+}
+
+test "vm_tlb_hash dirty_bitset rejects OOB and validates upfront" {
+    // total_pages=65 needs two words; one word is OOB and must not mutate.
+    let short: [u64; 1] = [0x123456789ABCDEF0u64]
+    assert native_vm_dirty_bitset_mark_range(mut short, 65u32, 0u32, 0x1000u32) == -1i32
+    assert short[0] == 0x123456789ABCDEF0u64
+
+    let out: [u32; 2] = [0xAAAAu32, 0xBBBBu32]
+    assert native_vm_dirty_bitset_drain(mut short, 65u32, mut out, 1u32) == -1i32
+    assert short[0] == 0x123456789ABCDEF0u64
+    assert out[0] == 0xAAAAu32 && out[1] == 0xBBBBu32
+
+    // Output slice smaller than max_out: reject before draining any bit.
+    let bits: [u64; 1] = [0x3u64]
+    let out1: [u32; 1] = [0xCCCCu32]
+    assert native_vm_dirty_bitset_drain(mut bits, 64u32, mut out1, 2u32) == -1i32
+    assert bits[0] == 0x3u64
+    assert out1[0] == 0xCCCCu32
+
+    // max_out == 0 is a no-op even with dirty bits, but bounds still validate.
+    assert native_vm_dirty_bitset_drain(mut bits, 64u32, mut out1, 0u32) == 0i32
+    assert bits[0] == 0x3u64
+    assert out1[0] == 0xCCCCu32
+    let empty_out: [u32; 0] = []
+    assert native_vm_dirty_bitset_drain(mut bits, 64u32, mut empty_out, 0u32) == 0i32
+    assert bits[0] == 0x3u64
+    assert native_vm_dirty_bitset_drain(mut bits, 64u32, mut empty_out, 1u32) == -1i32
+    assert bits[0] == 0x3u64
+
+    // Zero total_pages accepts an empty bitset and marks nothing.
+    let empty_bits: [u64; 0] = []
+    assert native_vm_dirty_bitset_mark_range(mut empty_bits, 0u32, 0u32, 0x1000u32) == 0i32
+    assert native_vm_dirty_bitset_mark_range(mut empty_bits, 0u32, 0u32, 0u32) == 0i32
+    assert native_vm_dirty_bitset_drain(mut empty_bits, 0u32, mut empty_out, 0u32) == 0i32
+
+    // Zero-length mark is a no-op on a valid bitset.
+    let valid_bits: [u64; 2] = [0u64; 2]
+    assert native_vm_dirty_bitset_mark_range(mut valid_bits, 100u32, 0x00010000u32, 0u32) == 0i32
+    assert valid_bits[0] == 0u64 && valid_bits[1] == 0u64
+}
+
+// ----------------------------------------------------------------------------
+// 5. Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn tlb_t_zero_alloc_insert(
+    mut tags: [u32],
+    mut host_offs: [u64],
+    mut perms: [u8],
+    cap: u32,
+    guest_ea: u32,
+    host_page_off: u64,
+    perm_bits: u8,
+) -> i32 {
+    native_vm_tlb_insert(mut tags, mut host_offs, mut perms, cap, guest_ea, host_page_off, perm_bits)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tlb_t_zero_alloc_lookup(
+    tags: [u32],
+    host_offs: [u64],
+    perms: [u8],
+    cap: u32,
+    guest_ea: u32,
+    req_perm: u8,
+    mut out_host_addr: [u64],
+) -> i32 {
+    native_vm_tlb_lookup(tags, host_offs, perms, cap, guest_ea, req_perm, mut out_host_addr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tlb_t_zero_alloc_invalidate(
+    mut tags: [u32],
+    cap: u32,
+    ea_start: u32,
+    byte_len: u32,
+) -> i32 {
+    native_vm_tlb_invalidate_range(mut tags, cap, ea_start, byte_len)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tlb_t_zero_alloc_dirty_mark(
+    mut bitset: [u64],
+    total_pages: u32,
+    ea_start: u32,
+    byte_len: u32,
+) -> i32 {
+    native_vm_dirty_bitset_mark_range(mut bitset, total_pages, ea_start, byte_len)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tlb_t_zero_alloc_dirty_drain(
+    mut bitset: [u64],
+    total_pages: u32,
+    mut out_vpns: [u32],
+    max_out: u32,
+) -> i32 {
+    native_vm_dirty_bitset_drain(mut bitset, total_pages, mut out_vpns, max_out)
+}
+
+test "vm_tlb_hash kernels run under @budget(max_heap_allocs: 0)" {
+    let tags: [u32; 16] = [0xFFFFFFFFu32; 16]
+    let host_offs: [u64; 16] = [0u64; 16]
+    let perms: [u8; 16] = [0u8; 16]
+    let out: [u64; 1] = [0u64]
+
+    assert tlb_t_zero_alloc_insert(
+        mut tags,
+        mut host_offs,
+        mut perms,
+        16u32,
+        0x00012000u32,
+        0x10000u64,
+        3u8,
+    ) == 2i32
+    assert tlb_t_zero_alloc_lookup(tags, host_offs, perms, 16u32, 0x00012ABCu32, 1u8, mut out) == 1i32
+    assert out[0] == 0x10ABCu64
+    assert tlb_t_zero_alloc_invalidate(mut tags, 16u32, 0x00012000u32, 0x1000u32) == 1i32
+    assert tags[2] == 0xFFFFFFFFu32
+    assert tlb_t_zero_alloc_lookup(tags, host_offs, perms, 16u32, 0x00012ABCu32, 1u8, mut out) == 0i32
+
+    let bits: [u64; 4] = [0u64; 4]
+    assert tlb_t_zero_alloc_dirty_mark(mut bits, 200u32, 0x0003E000u32, 0x5000u32) == 5i32
+    let vpns: [u32; 4] = [0u32; 4]
+    assert tlb_t_zero_alloc_dirty_drain(mut bits, 200u32, mut vpns, 4u32) == 4i32
+    assert vpns[0] == 62u32
+    assert vpns[1] == 63u32
+    assert vpns[2] == 64u32
+    assert vpns[3] == 65u32
+    assert tlb_t_zero_alloc_dirty_drain(mut bits, 200u32, mut vpns, 4u32) == 1i32
+    assert vpns[0] == 66u32
+}

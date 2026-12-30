@@ -1,0 +1,285 @@
+namespace ps3_vm
+
+// ============================================================================
+// Portable PS3 software 4 KiB-page TLB and dirty-page bitset kernels
+//
+// Every kernel is 100% hardware-agnostic and portable across all CPUs and
+// operating systems: it operates only on flat slices (`[u32]` tags, `[u64]`
+// host offsets, `[u8]` permissions, `[u64]` dirty bitsets) and portable
+// integer primitives, with zero heap allocation and explicit bounds
+// validation before touching memory.
+//
+// Software TLB layout (`cap` is a power of two, `cap >= 16`):
+//   tags:      [u32]  len >= cap; 0xFFFFFFFF = empty, otherwise guest VPN
+//   host_offs: [u64]  len >= cap; host backing address for that 4 KiB page
+//   perms:     [u8]   len >= cap; bit0=READ, bit1=WRITE, bit2=EXEC
+// ============================================================================
+
+// Validate the power-of-two TLB capacity: `cap >= 16 && (cap & (cap-1)) == 0`.
+@inline
+@overflow(wrap)
+priv fn vm_tlb_cap_ok(cap: u32) -> bool {
+    if cap < 16u32 {
+        return false
+    }
+    (cap & (cap - 1u32)) == 0u32
+}
+
+// Compute the direct-mapped slot for a guest 4 KiB VPN.
+@inline
+@overflow(wrap)
+priv fn vm_tlb_slot(vpn: u32, cap: u32) -> u32 {
+    (vpn ^ (vpn >> 8u32)) & (cap - 1u32)
+}
+
+// ----------------------------------------------------------------------------
+// 1. TLB insert
+//
+// Inserts/replaces the entry for `guest_ea >> 12` at its direct-mapped slot
+// and returns the slot index, or -1 on invalid capacity or out-of-bounds
+// slices.  All validation happens before any table entry is modified.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vm_tlb_insert(
+    mut tags: [u32],
+    mut host_offs: [u64],
+    mut perms: [u8],
+    cap: u32,
+    guest_ea: u32,
+    host_page_off: u64,
+    perm_bits: u8,
+) -> i32 {
+    if !vm_tlb_cap_ok(cap) {
+        return -1i32
+    }
+    let cap64 = cap.to_u64()
+    if tags.len() < cap64 || host_offs.len() < cap64 || perms.len() < cap64 {
+        return -1i32
+    }
+    let vpn = guest_ea >> 12u32
+    let slot = vm_tlb_slot(vpn, cap)
+    let slot64 = slot.to_u64()
+    tags[slot64] = vpn
+    host_offs[slot64] = host_page_off
+    perms[slot64] = perm_bits
+    slot.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 2. TLB lookup
+//
+// Returns 1 on a hit after writing `host_offs[slot] + page_offset` to
+// `out_host_addr[0]`, 0 on a TLB miss, -2 when the mapped page lacks any bit
+// of `req_perm`, or -1 on invalid capacity or out-of-bounds slices.  The
+// output is untouched on miss, fault, and invalid input.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vm_tlb_lookup(
+    tags: [u32],
+    host_offs: [u64],
+    perms: [u8],
+    cap: u32,
+    guest_ea: u32,
+    req_perm: u8,
+    mut out_host_addr: [u64],
+) -> i32 {
+    if !vm_tlb_cap_ok(cap) {
+        return -1i32
+    }
+    let cap64 = cap.to_u64()
+    if tags.len() < cap64
+        || host_offs.len() < cap64
+        || perms.len() < cap64
+        || out_host_addr.len() < 1u64 {
+        return -1i32
+    }
+    let vpn = guest_ea >> 12u32
+    let slot = vm_tlb_slot(vpn, cap)
+    let slot64 = slot.to_u64()
+    if tags[slot64] != vpn {
+        return 0i32
+    }
+    if (perms[slot64] & req_perm) != req_perm {
+        return -2i32
+    }
+    let page_off = (guest_ea & 0xFFFu32).to_u64()
+    out_host_addr[0] = host_offs[slot64] + page_off
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. TLB range invalidation
+//
+// Clears every valid tag whose VPN falls in the inclusive range covered by
+// `[ea_start, ea_start + byte_len)`, saturating the end at 0xFFFFFFFF.  Returns
+// the number of invalidated entries, 0 for a zero-length range, or -1 on
+// invalid capacity or out-of-bounds tags.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vm_tlb_invalidate_range(
+    mut tags: [u32],
+    cap: u32,
+    ea_start: u32,
+    byte_len: u32,
+) -> i32 {
+    if !vm_tlb_cap_ok(cap) {
+        return -1i32
+    }
+    let cap64 = cap.to_u64()
+    if tags.len() < cap64 {
+        return -1i32
+    }
+    if byte_len == 0u32 {
+        return 0i32
+    }
+    let start64 = ea_start.to_u64()
+    let raw_end = start64 + byte_len.to_u64() - 1u64
+    let end64 = if raw_end > 0xFFFFFFFFu64 { 0xFFFFFFFFu64 } else { raw_end }
+    let vpn_lo = (start64 >> 12u64).to_u32()
+    let vpn_hi = (end64 >> 12u64).to_u32()
+    let invalidated: i32 = 0i32
+    let i: u64 = 0u64
+    while i < cap64 {
+        let tag = tags[i]
+        if tag != 0xFFFFFFFFu32 && tag >= vpn_lo && tag <= vpn_hi {
+            tags[i] = 0xFFFFFFFFu32
+            invalidated += 1i32
+        }
+        i += 1u64
+    }
+    invalidated
+}
+
+// ----------------------------------------------------------------------------
+// 4. Dirty-page bitset range mark
+//
+// Marks every 4 KiB page covered by `[ea_start, ea_start + byte_len)` that
+// lies below `total_pages`, returning the number of newly dirtied pages, 0
+// for a zero-length or fully out-of-range span, or -1 when the bitset is too
+// small for `total_pages`.  Bits beyond `total_pages` are never modified.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vm_dirty_bitset_mark_range(
+    mut bitset: [u64],
+    total_pages: u32,
+    ea_start: u32,
+    byte_len: u32,
+) -> i32 {
+    let total = total_pages.to_u64()
+    let need_words = (total + 63u64) >> 6u64
+    if bitset.len() < need_words {
+        return -1i32
+    }
+    if byte_len == 0u32 || total_pages == 0u32 {
+        return 0i32
+    }
+    let start64 = ea_start.to_u64()
+    let raw_end = start64 + byte_len.to_u64() - 1u64
+    let end64 = if raw_end > 0xFFFFFFFFu64 { 0xFFFFFFFFu64 } else { raw_end }
+    let vpn_lo = start64 >> 12u64
+    let vpn_hi = end64 >> 12u64
+    let last_page = total - 1u64
+    let hi = if vpn_hi < last_page { vpn_hi } else { last_page }
+    if vpn_lo > hi {
+        return 0i32
+    }
+
+    let first_word = vpn_lo >> 6u64
+    let last_word = hi >> 6u64
+    let end_excl = hi + 1u64
+    let newly_dirtied: i32 = 0i32
+    let w = first_word
+    while w <= last_word {
+        let word_base = w << 6u64
+        let lo_off = if vpn_lo > word_base { vpn_lo - word_base } else { 0u64 }
+        let hi_off = if end_excl < word_base + 64u64 { end_excl - word_base } else { 64u64 }
+        let lo_mask = if lo_off == 0u64 {
+            0xFFFFFFFFFFFFFFFFu64
+        } else {
+            0xFFFFFFFFFFFFFFFFu64 << lo_off
+        }
+        let hi_mask = if hi_off >= 64u64 {
+            0xFFFFFFFFFFFFFFFFu64
+        } else {
+            (1u64 << hi_off) - 1u64
+        }
+        let mask = lo_mask & hi_mask
+        let old = bitset[w]
+        let newly = mask & (old ^ 0xFFFFFFFFFFFFFFFFu64)
+        if newly != 0u64 {
+            bitset[w] = old | mask
+            let pending = newly
+            while pending != 0u64 {
+                pending = pending & (pending - 1u64)
+                newly_dirtied += 1i32
+            }
+        }
+        w += 1u64
+    }
+    newly_dirtied
+}
+
+// ----------------------------------------------------------------------------
+// 5. Dirty-page bitset drain
+//
+// Scans dirty words in ascending order, skipping zero words in O(1), and
+// extracts set bits with `trailing_zeros` (clearing each drained bit in the
+// bitset) into `out_vpns` up to `max_out` entries.  Returns the number of
+// drained VPNs, 0 when nothing remains or `max_out == 0`, or -1 on invalid
+// bitset/output bounds.  Bits beyond `total_pages` are ignored and untouched.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vm_dirty_bitset_drain(
+    mut bitset: [u64],
+    total_pages: u32,
+    mut out_vpns: [u32],
+    max_out: u32,
+) -> i32 {
+    let total = total_pages.to_u64()
+    let need_words = (total + 63u64) >> 6u64
+    if bitset.len() < need_words {
+        return -1i32
+    }
+    let cap = max_out.to_u64()
+    if cap > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if cap > out_vpns.len() {
+        return -1i32
+    }
+    if total_pages == 0u32 || max_out == 0u32 {
+        return 0i32
+    }
+
+    let drained: u64 = 0u64
+    let w: u64 = 0u64
+    while w < need_words && drained < cap {
+        let word_base = w << 6u64
+        let rem = total - word_base
+        let valid_bits = if rem >= 64u64 { 64u64 } else { rem }
+        let pending = bitset[w]
+        while pending != 0u64 && drained < cap {
+            let bit = std.u64.trailing_zeros(pending)
+            if bit >= valid_bits {
+                break
+            }
+            let mask = 1u64 << bit
+            bitset[w] = bitset[w] & (mask ^ 0xFFFFFFFFFFFFFFFFu64)
+            out_vpns[drained] = (word_base + bit).to_u32()
+            drained += 1u64
+            pending = pending & (pending - 1u64)
+        }
+        w += 1u64
+    }
+    drained.to_i32()
+}

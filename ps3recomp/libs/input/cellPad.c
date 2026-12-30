@@ -273,18 +273,75 @@ static inline u16 pad_xinput_map_buttons(u16 w)
  * so a title that reads the stick instead is playable too. */
 
 #ifdef _WIN32
+/* High-resolution timestamp for the 1 ms win32k input snapshots below.
+ * GetTickCount64 can tick every 15.6 ms, which would hold a cached key state
+ * long enough to swallow a short tap; QPC stays user-mode and cheap. */
+static int      s_pad_qpc_ready = 0;
+static LONGLONG s_pad_qpc_per_ms = 1;
+static LONGLONG pad_qpc_now(void)
+{
+    if (PAD_UNLIKELY(!s_pad_qpc_ready)) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        const LONGLONG per_ms = f.QuadPart / 1000;
+        s_pad_qpc_per_ms = per_ms > 0 ? per_ms : 1;
+        s_pad_qpc_ready = 1;
+    }
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+
+static HWND pad_host_window_focused_hwnd_at(LONGLONG qpc)
+{
+    /* The guest polls ports 0..6 back-to-back. Cache the focus result for
+     * <1 ms so tight repeats do not each cross into win32k, while an actual
+     * focus change is still observed on the very next poll. */
+    static LONGLONG s_cache_qpc = 0;
+    static HWND     s_cache_hwnd = NULL;
+    static int      s_cache_valid = 0;
+    static HWND     s_fg_hwnd = NULL;
+    static HWND     s_fg_result = NULL;
+    static int      s_fg_valid = 0;
+
+    if (s_cache_valid && qpc - s_cache_qpc < s_pad_qpc_per_ms)
+        return s_cache_hwnd;
+
+    HWND fg = GetForegroundWindow();
+    HWND result = NULL;
+    if (fg) {
+        if (PAD_LIKELY(s_fg_valid && fg == s_fg_hwnd)) {
+            result = s_fg_result;   /* same foreground HWND: skip pid/class queries */
+        } else {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(fg, &pid);
+            if (pid == GetCurrentProcessId()) {
+                /* Native Windows dialogs belong to this process, but must not capture the mouse. */
+                char class_name[64];
+                if (GetClassNameA(fg, class_name, (int)sizeof class_name) &&
+                    lstrcmpA(class_name, "ps3recomp_d3d12") == 0)
+                    result = fg;
+            }
+            if (result) {
+                s_fg_hwnd = fg;
+                s_fg_result = result;
+                s_fg_valid = 1;
+            } else {
+                s_fg_valid = 0;
+            }
+        }
+    } else {
+        s_fg_valid = 0;
+    }
+    s_cache_qpc = qpc;
+    s_cache_hwnd = result;
+    s_cache_valid = 1;
+    return result;
+}
+
 static HWND pad_host_window_focused_hwnd(void)
 {
-    HWND fg = GetForegroundWindow();
-    if (!fg) return NULL;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(fg, &pid);
-    if (pid != GetCurrentProcessId()) return NULL;
-
-    /* Native Windows dialogs belong to this process, but must not capture the mouse. */
-    char class_name[64];
-    if (!GetClassNameA(fg, class_name, (int)sizeof class_name)) return NULL;
-    return lstrcmpA(class_name, "ps3recomp_d3d12") == 0 ? fg : NULL;
+    return pad_host_window_focused_hwnd_at(pad_qpc_now());
 }
 
 static int pad_host_window_focused(void)
@@ -526,6 +583,55 @@ static u8 pad_axis(float v)   /* v in -127..127 -> 0..255, 128 = centre */
     if (r > 255) r = 255;
     return (u8)r;
 }
+
+/* Per-~1 ms win32k input snapshot for pad_poll_kbm: tight back-to-back polls
+ * (ports 0..6, guest+host poll races) reuse the same key/cursor/client-rect
+ * samples instead of repeating syscalls. New samples are taken as soon as the
+ * QPC timestamp advances by 1 ms, so input stays responsive. */
+static LONGLONG s_kbm_cache_qpc = 0;
+static int      s_kbm_cache_valid = 0;
+static u32      s_kbm_key_gen = 0;
+static u32      s_kbm_key_vk_gen[256];
+static u8       s_kbm_key_vk_down[256];
+static POINT    s_kbm_cursor_pos;
+static int      s_kbm_cursor_ok = 0, s_kbm_cursor_valid = 0;
+static RECT     s_kbm_client_rect;
+static HWND     s_kbm_client_hwnd = NULL;
+static int      s_kbm_client_ok = 0, s_kbm_client_valid = 0;
+
+static inline int pad_kbm_kd(int vk)
+{
+    const unsigned idx = (unsigned)vk & 0xFFu;
+    if (s_kbm_key_vk_gen[idx] != s_kbm_key_gen) {
+        s_kbm_key_vk_gen[idx] = s_kbm_key_gen;
+        s_kbm_key_vk_down[idx] = (u8)((GetAsyncKeyState(vk) & 0x8000) != 0);
+    }
+    return s_kbm_key_vk_down[idx];
+}
+
+static int pad_kbm_cursor(POINT* p)
+{
+    if (!s_kbm_cursor_valid) {
+        s_kbm_cursor_valid = 1;
+        s_kbm_cursor_ok = GetCursorPos(&s_kbm_cursor_pos) ? 1 : 0;
+    }
+    if (!s_kbm_cursor_ok) return 0;
+    *p = s_kbm_cursor_pos;
+    return 1;
+}
+
+static int pad_kbm_client_rect(HWND fg, RECT* rc)
+{
+    if (!s_kbm_client_valid || s_kbm_client_hwnd != fg) {
+        s_kbm_client_valid = 1;
+        s_kbm_client_hwnd = fg;
+        s_kbm_client_ok = GetClientRect(fg, &s_kbm_client_rect) ? 1 : 0;
+    }
+    if (!s_kbm_client_ok) return 0;
+    *rc = s_kbm_client_rect;
+    return 1;
+}
+
 static void pad_poll_kbm(int merge)
 {
     PadHostState* hs = &s_host_state[0];
@@ -533,7 +639,19 @@ static void pad_poll_kbm(int merge)
     static int s_sens = -1, s_inv = 0, s_dz = 0, s_walk = 0;
     if (s_sens < 0) { s_sens = pad_envi("PAD_MOUSE_SENS", 6); s_inv = pad_envi("PAD_MOUSE_INVERT_Y", 0);
                       s_dz = pad_envi("PAD_MOUSE_DZ", 22); s_walk = pad_envi("PAD_KBM_WALK", 64); }
-    HWND fg = pad_host_window_focused_hwnd();
+    const unsigned long long input_now = GetTickCount64();
+    const LONGLONG qpc_now = pad_qpc_now();
+    if (!s_kbm_cache_valid || qpc_now - s_kbm_cache_qpc >= s_pad_qpc_per_ms) {
+        s_kbm_cache_qpc = qpc_now;
+        s_kbm_cache_valid = 1;
+        if (PAD_UNLIKELY(++s_kbm_key_gen == 0)) {
+            memset(s_kbm_key_vk_gen, 0, sizeof s_kbm_key_vk_gen);
+            s_kbm_key_gen = 1;
+        }
+        s_kbm_cursor_valid = 0;
+        s_kbm_client_valid = 0;
+    }
+    HWND fg = pad_host_window_focused_hwnd_at(qpc_now);
     const long raw_dx = InterlockedExchange(&g_pad_raw_mdx, 0), raw_dy = InterlockedExchange(&g_pad_raw_mdy, 0);
     const long raw_wheel = InterlockedExchange(&g_pad_raw_wheel, 0);
     if (!fg) {
@@ -550,11 +668,10 @@ static void pad_poll_kbm(int merge)
         }
         return;
     }
-#define KD(vk) ((GetAsyncKeyState(vk) & 0x8000) != 0)
-    /* Cache repeatedly queried keys/buttons once per poll to cut win32k syscalls. */
+#define KD(vk) pad_kbm_kd(vk)
+    /* Keys queried more than once per poll (or always mapped) are sampled first. */
     const int k_esc  = KD(VK_ESCAPE);
     const int k_tab  = KD(VK_TAB);
-    const int k_back = KD(VK_BACK);
     const int k_c    = KD('C');
     const int k_lmb  = KD(VK_LBUTTON);
     const int k_rmb  = KD(VK_RBUTTON);
@@ -568,7 +685,7 @@ static void pad_poll_kbm(int merge)
         s_esc_prev = k_esc;
         if (s_menu_free && k_lmb) {
             POINT cp; RECT cr;
-            if (GetCursorPos(&cp) && ScreenToClient(fg, &cp) && GetClientRect(fg, &cr) &&
+            if (pad_kbm_cursor(&cp) && ScreenToClient(fg, &cp) && pad_kbm_client_rect(fg, &cr) &&
                 cp.x >= 0 && cp.y >= 0 && cp.x < cr.right && cp.y < cr.bottom) {
                 s_menu_free = 0; s_lmb_block = 1;   /* the recapturing click is not a shot */
             }
@@ -594,13 +711,12 @@ static void pad_poll_kbm(int merge)
      * never pauses, the pending state expires instead of hijacking normal mouse-look. */
     static int s_map_mode = 0, s_tab_prev = 0;
     static unsigned long long s_map_pending_until = 0;
-    const unsigned long long input_now = GetTickCount64();
     if (k_tab && !s_tab_prev) {
         s_map_mode = !s_map_mode;
         s_map_pending_until = s_map_mode ? input_now + 1500 : 0;
     }
     s_tab_prev = k_tab;
-    if (s_map_mode && (k_c || k_esc || k_back)) s_map_mode = 0;
+    if (s_map_mode && (k_c || k_esc || KD(VK_BACK))) s_map_mode = 0;
     if (s_map_mode && !paused_now && input_now >= s_map_pending_until) s_map_mode = 0;
     const int map_now = s_map_mode && (paused_now || input_now < s_map_pending_until);
     s_pad_kbm_map_active = map_now;
@@ -618,7 +734,7 @@ static void pad_poll_kbm(int merge)
     if (MK_MENU(2)) btns |= CELL_PAD_CTRL_DOWN;
     if (MK_MENU(3)) btns |= CELL_PAD_CTRL_RIGHT;
     if (MK_MENU(4)) btns |= CELL_PAD_CTRL_CROSS;
-    if (paused_now && k_back) btns |= CELL_PAD_CTRL_CIRCLE;
+    if (paused_now && KD(VK_BACK)) btns |= CELL_PAD_CTRL_CIRCLE;
     if (KD(VK_CONTROL)) btns |= CELL_PAD_CTRL_UP;       /* Precision power/mode */
     if (paused_now && !map_now && KD(VK_UP)) btns |= CELL_PAD_CTRL_UP; /* menu navigation only */
     if (KD(VK_DOWN))    btns |= CELL_PAD_CTRL_DOWN;
@@ -659,34 +775,44 @@ static void pad_poll_kbm(int merge)
     int have_mouse = 0;
     extern volatile int g_uiov_menu_open;   /* v194: settings menu open -> free the mouse pointer */
     if (fg && !alt && !s_menu_free && !g_uiov_menu_open) {
-        RECT rc; POINT p;
-        if (GetClientRect(fg, &rc) && rc.right > 8 && rc.bottom > 8 && GetCursorPos(&p)) {
-            const long pdx = s_prev_valid ? (long)(p.x - s_prev_p.x) : 0;
-            const long pdy = s_prev_valid ? (long)(p.y - s_prev_p.y) : 0;
-            s_prev_p = p;
-            s_prev_valid = 1;
-            if (g_pad_mouse_captured && pad_mouse_direct()) {
-                if (map_now) {
-                    const float dx = (float)(g_pad_raw_ok ? raw_dx : pdx);
-                    const float dy = (float)(g_pad_raw_ok ? raw_dy : pdy);
+        RECT rc;
+        if (pad_kbm_client_rect(fg, &rc) && rc.right > 8 && rc.bottom > 8) {
+            /* Raw device deltas do not need the cursor position; only fall back
+             * to GetCursorPos for the legacy cursor-delta path. */
+            const int use_raw = g_pad_raw_ok && pad_mouse_direct();
+            POINT p = { 0, 0 };
+            if (use_raw || pad_kbm_cursor(&p)) {
+                const long pdx = (use_raw || !s_prev_valid) ? 0 : (long)(p.x - s_prev_p.x);
+                const long pdy = (use_raw || !s_prev_valid) ? 0 : (long)(p.y - s_prev_p.y);
+                if (use_raw) {
+                    s_prev_valid = 0;
+                } else {
+                    s_prev_p = p;
+                    s_prev_valid = 1;
+                }
+                if (g_pad_mouse_captured && pad_mouse_direct()) {
+                    if (map_now) {
+                        const float dx = (float)(use_raw ? raw_dx : pdx);
+                        const float dy = (float)(use_raw ? raw_dy : pdy);
+                        s_mx = s_mx * 0.6f + dx * (float)s_sens;
+                        s_my = s_my * 0.6f + (s_inv ? -dy : dy) * (float)s_sens;
+                    } else if (use_raw) {   /* v153: raw device counts */
+                        InterlockedExchangeAdd(&s_mdx, raw_dx);
+                        InterlockedExchangeAdd(&s_mdy, raw_dy);
+                        s_mx = s_my = 0.0f;
+                    } else {
+                        InterlockedExchangeAdd(&s_mdx, pdx);
+                        InterlockedExchangeAdd(&s_mdy, pdy);
+                        s_mx = s_my = 0.0f;
+                    }
+                } else if (g_pad_mouse_captured) {
+                    const float dx = (float)pdx, dy = (float)pdy;
                     s_mx = s_mx * 0.6f + dx * (float)s_sens;
                     s_my = s_my * 0.6f + (s_inv ? -dy : dy) * (float)s_sens;
-                } else if (g_pad_raw_ok) {   /* v153: raw device counts */
-                    InterlockedExchangeAdd(&s_mdx, raw_dx);
-                    InterlockedExchangeAdd(&s_mdy, raw_dy);
-                    s_mx = s_my = 0.0f;
-                } else {
-                    InterlockedExchangeAdd(&s_mdx, pdx);
-                    InterlockedExchangeAdd(&s_mdy, pdy);
-                    s_mx = s_my = 0.0f;
-                }
-            } else if (g_pad_mouse_captured) {
-                const float dx = (float)pdx, dy = (float)pdy;
-                s_mx = s_mx * 0.6f + dx * (float)s_sens;
-                s_my = s_my * 0.6f + (s_inv ? -dy : dy) * (float)s_sens;
-            } else { s_mx = s_my = 0.0f; }
-            g_pad_mouse_captured = 1;
-            have_mouse = 1;
+                } else { s_mx = s_my = 0.0f; }
+                g_pad_mouse_captured = 1;
+                have_mouse = 1;
+            }
         }
     }
     if (!have_mouse) { g_pad_mouse_captured = 0; s_prev_valid = 0; s_mx = s_my = 0.0f; }
@@ -741,8 +867,9 @@ static void pad_poll_keyboard(int merge)
     if (pad_kbm_on()) { pad_poll_kbm(merge); return; }
 
     PadHostState* hs = &s_host_state[0];
-    if (merge && !pad_host_window_focused()) return;
-    if (!pad_host_window_focused()) {
+    const int focused = pad_host_window_focused();
+    if (merge && !focused) return;
+    if (!focused) {
         /* Release everything on focus loss, or a key held while alt-tabbing
          * would stay down forever. */
         hs->buttons = 0;
@@ -1669,23 +1796,93 @@ static inline void pad_bswap32_to_buf(u8* dst, const u32* src, u32 count)
     }
 }
 
-/* Batch-write a host-prepared big-endian struct into guest memory with one
- * coherence check instead of one per scalar field, while preserving PPU_WWATCH
- * and reservation-break behavior when active. */
+/* Batch-write a host-prepared big-endian struct directly into guest memory
+ * with one coherence check and one lock-line notification instead of a staging
+ * buffer plus a second copy, while preserving PPU_WWATCH and reservation-break
+ * behavior when active. */
 static inline void pad_vm_write_be32_struct(u32 ea, const u32* host_words, u32 nwords)
 {
-    u8 be_buf[CELL_PAD_MAX_CODES * 4];
     const size_t nbytes = (size_t)nwords * 4u;
     if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + nbytes > g_ww_lo)) {
         for (u32 i = 0; i < nwords; i++)
             PS3_WW_CHECK(ea + i * 4u, host_words[i], 4);
     }
-    pad_bswap32_to_buf(be_buf, host_words, nwords);
-    vm_memcpy_to(ea, be_buf, nbytes);
+    u8* dst = vm_ptr8(ea);
+    uint32_t first_hit = 0;
+    if (PPU_MEM_UNLIKELY(vm_block_first_reserved(ea, nbytes, &first_hit))) {
+        spu_lockline_lock();
+        pad_bswap32_to_buf(dst, host_words, nwords);
+        vm_block_notify_from(first_hit, ea, nbytes);
+        spu_lockline_unlock();
+    } else {
+        pad_bswap32_to_buf(dst, host_words, nwords);
+    }
     if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
         for (u32 i = 0; i < nwords; i++)
             ppu_resv_break_store(ea + i * 4u);
     }
+}
+
+/* Zero an even byte count (<= 132) with fixed-size blocks so the compiler
+ * emits vector/word stores instead of a slow inlined rep stos for guest-tail
+ * zeroing. */
+static inline void pad_zero_tail(u8* d, u32 nbytes)
+{
+    if (nbytes >= 64) { memset(d, 0, 64); d += 64; nbytes -= 64; }
+    if (nbytes >= 64) { memset(d, 0, 64); d += 64; nbytes -= 64; }
+    if (nbytes >= 32) { memset(d, 0, 32); d += 32; nbytes -= 32; }
+    if (nbytes >= 16) { memset(d, 0, 16); d += 16; nbytes -= 16; }
+    if (nbytes >= 8)  { uint64_t z = 0; memcpy(d, &z, 8); d += 8; nbytes -= 8; }
+    if (nbytes >= 4)  { uint32_t z = 0; memcpy(d, &z, 4); d += 4; nbytes -= 4; }
+    if (nbytes >= 2)  { uint16_t z = 0; memcpy(d, &z, 2); d += 2; nbytes -= 2; }
+    if (nbytes) *d = 0;
+}
+
+/* Marshal the fixed-size CellPadData packet directly to guest memory (one
+ * big-endian length word + 64 big-endian u16 slots, unused tail zeroed) with
+ * the same SPU lock-line coherence and reservation-break semantics as
+ * vm_memcpy_to, without a 132-byte stack bounce buffer. */
+static inline void pad_pack_pad_packet(u8* dst, u32 be_len, const u16* buttons, u32 active_codes)
+{
+    memcpy(dst, &be_len, 4u);
+    if (active_codes)
+        pad_bswap16_to_buf(dst + 4u, buttons, active_codes);
+    if (active_codes < CELL_PAD_MAX_CODES)
+        pad_zero_tail(dst + 4u + (size_t)active_codes * 2u,
+                      (CELL_PAD_MAX_CODES - active_codes) * 2u);
+}
+
+static inline void pad_vm_write_pad_packet(u32 ea, s32 len, const u16* buttons, u32 active_codes)
+{
+    const size_t total = 4u + (size_t)CELL_PAD_MAX_CODES * 2u;
+    const u32 be_len = ps3_bswap32((u32)len);
+    u8* dst = vm_ptr8(ea);
+    uint32_t first_hit = 0;
+    if (PPU_MEM_UNLIKELY(vm_block_first_reserved(ea, total, &first_hit))) {
+        spu_lockline_lock();
+        pad_pack_pad_packet(dst, be_len, buttons, active_codes);
+        vm_block_notify_from(first_hit, ea, total);
+        spu_lockline_unlock();
+    } else {
+        pad_pack_pad_packet(dst, be_len, buttons, active_codes);
+    }
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) ppu_resv_break_store(ea);
+}
+
+static inline void pad_vm_zero_pad_packet(u32 ea)
+{
+    const size_t total = 4u + (size_t)CELL_PAD_MAX_CODES * 2u;
+    u8* dst = vm_ptr8(ea);
+    uint32_t first_hit = 0;
+    if (PPU_MEM_UNLIKELY(vm_block_first_reserved(ea, total, &first_hit))) {
+        spu_lockline_lock();
+        pad_zero_tail(dst, (u32)total);
+        vm_block_notify_from(first_hit, ea, total);
+        spu_lockline_unlock();
+    } else {
+        pad_zero_tail(dst, (u32)total);
+    }
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) ppu_resv_break_store(ea);
 }
 
 /* Consolidated env-var bitmask for cellPadGetData so normal gameplay pays a
@@ -1983,19 +2180,19 @@ skip_inject: ;
     }
 
     /* Title per-frame hook (rsx_ui_trainer.h): the game's main PPU thread inside an HLE call, between frames. */
-    if (PAD_UNLIKELY(g_pad_title_tick_fn) && port_no == 0) g_pad_title_tick_fn();
+    if (port_no == 0 && PAD_UNLIKELY(g_pad_title_tick_fn)) g_pad_title_tick_fn();
 
     data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = hs->analog_rx;
     data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = hs->analog_ry;
     data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]  = hs->analog_lx;
     data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y]  = hs->analog_ly;
-    if (PAD_UNLIKELY(g_pf_stick_on) && port_no == 0) {   /* v219 PAD_FILE stick hold */
+    if (port_no == 0 && PAD_UNLIKELY(g_pf_stick_on)) {   /* v219 PAD_FILE stick hold */
         data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]  = g_pf_stick[0];
         data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y]  = g_pf_stick[1];
         data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = g_pf_stick[2];
         data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = g_pf_stick[3];
     }
-    if (PAD_UNLIKELY(s_mc_btn) && port_no == 0) {   /* v219 MEMCMD goto: jump / let go */
+    if (port_no == 0 && PAD_UNLIKELY(s_mc_btn)) {   /* v219 MEMCMD goto: jump / let go */
         data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(s_mc_btn & 0xFF);
         data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((s_mc_btn >> 8) & 0xFF);
     }
@@ -2011,32 +2208,33 @@ skip_inject: ;
         static int s_intro_was_open = 0;
         static unsigned long long s_intro_suppress_until = 0;
         const int intro_open = (g_fs_intro_fmv_open > 0);
-        const u16 dig = (u16)(((data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFFu) << 8) |
-                              (data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFFu));
-        const int want_skip = (s_kbm_enter_down != 0) || ((dig & CELL_PAD_CTRL_START) != 0);
-        if (PAD_UNLIKELY(intro_open)) {
-            if (want_skip && !s_intro_prev)
-                s_intro_req = 1;
-            if (s_intro_req && g_pad_intro_skip_fn) {
-                if (g_pad_intro_skip_fn()) {
-                    s_intro_req = 0;
-                    s_intro_suppress_until = pad_now_ms() + 300ULL;
+        const int want_skip = (s_kbm_enter_down != 0) ||
+                              ((data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & CELL_PAD_CTRL_START) != 0);
+        if (PAD_UNLIKELY(intro_open || s_intro_was_open || s_intro_req || s_intro_suppress_until != 0ULL)) {
+            if (intro_open) {
+                if (want_skip && !s_intro_prev)
+                    s_intro_req = 1;
+                if (s_intro_req && g_pad_intro_skip_fn) {
+                    if (g_pad_intro_skip_fn()) {
+                        s_intro_req = 0;
+                        s_intro_suppress_until = pad_now_ms() + 300ULL;
+                    }
                 }
-            }
-            if (want_skip || s_intro_req) {
-                data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= (u16)~(CELL_PAD_CTRL_START & 0xFFu);
-                data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= (u16)~((CELL_PAD_CTRL_CROSS >> 8) & 0xFFu);
-            }
-        } else {
-            if (PAD_UNLIKELY(s_intro_was_open && s_intro_req))
-                s_intro_suppress_until = pad_now_ms() + 300ULL;
-            s_intro_req = 0;
-            if (PAD_UNLIKELY(s_intro_suppress_until != 0ULL)) {
-                if (pad_now_ms() < s_intro_suppress_until) {
+                if (want_skip || s_intro_req) {
                     data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= (u16)~(CELL_PAD_CTRL_START & 0xFFu);
                     data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= (u16)~((CELL_PAD_CTRL_CROSS >> 8) & 0xFFu);
-                } else {
-                    s_intro_suppress_until = 0ULL;
+                }
+            } else {
+                if (PAD_UNLIKELY(s_intro_was_open && s_intro_req))
+                    s_intro_suppress_until = pad_now_ms() + 300ULL;
+                s_intro_req = 0;
+                if (PAD_UNLIKELY(s_intro_suppress_until != 0ULL)) {
+                    if (pad_now_ms() < s_intro_suppress_until) {
+                        data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= (u16)~(CELL_PAD_CTRL_START & 0xFFu);
+                        data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= (u16)~((CELL_PAD_CTRL_CROSS >> 8) & 0xFFu);
+                    } else {
+                        s_intro_suppress_until = 0ULL;
+                    }
                 }
             }
         }
@@ -2104,24 +2302,26 @@ emit:
             (void)PAD_LATCH_CLEAR(port_no, latched_used);
     }
     {
-        u32 ea = (u32)(uintptr_t)data_guest;
-        u8 be_buf[4 + CELL_PAD_MAX_CODES * 2];
-        u32 be_len = ps3_bswap32((u32)data->len);
-        memcpy(be_buf, &be_len, 4);
-        if (active_codes)
-            pad_bswap16_to_buf(be_buf + 4, data->button, active_codes);
-        if (active_codes < CELL_PAD_MAX_CODES)
-            memset(be_buf + 4 + (size_t)active_codes * 2u, 0,
-                   (size_t)(CELL_PAD_MAX_CODES - active_codes) * 2u);
-        if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + sizeof(be_buf) > g_ww_lo)) {
-            PS3_WW_CHECK(ea + 0, (u32)data->len, 4);
-            for (u32 _i = 0; _i < CELL_PAD_MAX_CODES; _i++) {
-                u16 hv = (_i < active_codes) ? data->button[_i] : 0u;
-                PS3_WW_CHECK(ea + 4 + _i * 2u, hv, 2);
+        const u32 ea = (u32)(uintptr_t)data_guest;
+        const u32 packet_bytes = 4u + (u32)CELL_PAD_MAX_CODES * 2u;
+        if (active_codes == 0) {
+            /* Disconnected / invalid port: the whole packet is zeros. */
+            if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + packet_bytes > g_ww_lo)) {
+                PS3_WW_CHECK(ea + 0, (u32)data->len, 4);
+                for (u32 _i = 0; _i < CELL_PAD_MAX_CODES; _i++)
+                    PS3_WW_CHECK(ea + 4 + _i * 2u, 0u, 2);
             }
+            pad_vm_zero_pad_packet(ea);
+        } else {
+            if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + packet_bytes > g_ww_lo)) {
+                PS3_WW_CHECK(ea + 0, (u32)data->len, 4);
+                for (u32 _i = 0; _i < CELL_PAD_MAX_CODES; _i++) {
+                    u16 hv = (_i < active_codes) ? data->button[_i] : 0u;
+                    PS3_WW_CHECK(ea + 4 + _i * 2u, hv, 2);
+                }
+            }
+            pad_vm_write_pad_packet(ea, data->len, data->button, active_codes);
         }
-        vm_memcpy_to(ea, be_buf, sizeof(be_buf));
-        if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) ppu_resv_break_store(ea);
     }
     return CELL_OK;
 }
@@ -2331,18 +2531,16 @@ s32 cellPadGetCapabilityInfo(u32 port_no, CellPadCapabilityInfo* info)
     if (port_no >= CELL_PAD_MAX_PORT_NUM || !info)
         return CELL_PAD_ERROR_INVALID_PARAMETER;
 
-    u32 info_ea = (u32)(uintptr_t)info;
-    u32 caps[CELL_PAD_MAX_CODES];
-    memset(caps, 0, sizeof(caps));
-
     /* Report standard DualShock 3 capabilities */
-    caps[0] = CELL_PAD_CAPABILITY_PS3_CONFORMITY
-            | CELL_PAD_CAPABILITY_PRESS_MODE
-            | CELL_PAD_CAPABILITY_SENSOR_MODE
-            | CELL_PAD_CAPABILITY_HP_ANALOG_STICK
-            | CELL_PAD_CAPABILITY_ACTUATOR;
+    static const u32 s_standard_caps[CELL_PAD_MAX_CODES] = {
+        CELL_PAD_CAPABILITY_PS3_CONFORMITY
+        | CELL_PAD_CAPABILITY_PRESS_MODE
+        | CELL_PAD_CAPABILITY_SENSOR_MODE
+        | CELL_PAD_CAPABILITY_HP_ANALOG_STICK
+        | CELL_PAD_CAPABILITY_ACTUATOR
+    };
 
-    pad_vm_write_be32_struct(info_ea, caps, CELL_PAD_MAX_CODES);
+    pad_vm_write_be32_struct((u32)(uintptr_t)info, s_standard_caps, CELL_PAD_MAX_CODES);
 
     return CELL_OK;
 }

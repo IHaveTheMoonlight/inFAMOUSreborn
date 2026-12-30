@@ -1,0 +1,850 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, SIMD edge-case, wrap/bounds and zero-allocation tests for
+// spu_e5bb8_helpers_blood.blood (all four native SPU e5BB8 kernels).
+//
+// All helper names use the unique e5bb8h_t_ prefix so they never collide with
+// other test files in the infamous_recompiled package.
+// ============================================================================
+
+priv const E5BB8H_T_LS_MASK: u32 = 0x3FFFFu32
+priv const E5BB8H_T_LS_ALIGN16: u32 = 0x3FFF0u32
+
+// ----------------------------------------------------------------------------
+// Shared test helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn e5bb8h_t_fill_range(mut buf: [u8], from: u64, to: u64, value: u8) {
+    let i: u64 = from
+    while i < to {
+        buf[i] = value
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn e5bb8h_t_put_u16_be_wrapped(mut ls: [u8], addr: u32, value: u16) {
+    let v = value.to_u32()
+    ls[(addr & E5BB8H_T_LS_MASK).to_u64()] = (v >> 8u32).to_u8()
+    ls[((addr + 1u32) & E5BB8H_T_LS_MASK).to_u64()] = v.to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn e5bb8h_t_get_u16_be_wrapped(ls: [u8], addr: u32) -> u16 {
+    let hi = ls[(addr & E5BB8H_T_LS_MASK).to_u64()].to_u32()
+    let lo = ls[((addr + 1u32) & E5BB8H_T_LS_MASK).to_u64()].to_u32()
+    ((hi << 8u32) | lo).to_u16()
+}
+
+@inline
+@overflow(wrap)
+priv fn e5bb8h_t_f16_to_f32_expected(h: u16) -> u32 {
+    let x = h.to_u32()
+    let sign = (x & 0x8000u32) << 16u32
+    let exp = (x >> 10u32) & 0x1Fu32
+    let mant = (x & 0x03FFu32) << 13u32
+    let exp_bits = if exp != 0u32 { (exp + 112u32) << 23u32 } else { 0u32 }
+    sign | exp_bits | mant
+}
+
+// Scalar reference of spu_nk_f32_to_fp16_u16 using the C signed min/max clamp.
+@inline
+@overflow(wrap)
+priv fn e5bb8h_t_f32_to_fp16_expected(u: u32) -> u16 {
+    let sign = (u >> 16u32) & 0x8000u32
+    let r = (u >> 13u32) | (u << 19u32)
+    let exp = r & 0x3FC00u32
+    let mant = r & 0x03FFu32
+    let e16 = if exp.to_i32() > 0i32 {
+        let eb0 = (exp + 0xFFFE4000u32).to_i32()
+        let eb1 = if eb0 <= 0x0400i32 { 0x0400i32 } else { eb0 }
+        let eb2 = if eb1 > 0x7C00i32 { 0x7C00i32 } else { eb1 }
+        eb2.to_u32()
+    } else {
+        0u32
+    }
+    (sign | e16 | mant).to_u16()
+}
+
+@inline
+@overflow(wrap)
+priv fn e5bb8h_t_run_8e30(
+    mut ls: [u8],
+    mut gpr: [u32],
+    dst_word: u32,
+    a0: u32,
+    a1: u32,
+    a2: u32,
+    a3: u32,
+    ang: u32,
+) {
+    gpr[12] = dst_word
+    gpr[16] = a0
+    gpr[17] = a1
+    gpr[18] = a2
+    gpr[19] = a3
+    gpr[20] = ang
+    gpr[21] = 0x11111111u32
+    gpr[22] = 0x22222222u32
+    gpr[23] = 0x33333333u32
+    spu_nk_e5BB8_8E30(mut ls, mut gpr)
+}
+
+@inline
+@overflow(wrap)
+priv fn e5bb8h_t_assert_matrix(ls: [u8], dst_m: u32, expected: [u32; 16]) {
+    let r: u32 = 0u32
+    while r < 4u32 {
+        let base = (dst_m + r * 16u32) & E5BB8H_T_LS_ALIGN16
+        let w: u32 = 0u32
+        while w < 4u32 {
+            let got = std.bytes.load_u32_be(ls, (base + w * 4u32).to_u64())
+            assert got == expected[(r * 4u32 + w).to_u64()]
+            w += 1u32
+        }
+        r += 1u32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1. 9390: scalar FP16 -> FP32 bits
+// ----------------------------------------------------------------------------
+
+test "e5bb8_h 9390 exhaustive all 65536 f16 patterns" {
+    let ls: [u8; 16] = [0xA5u8; 16]
+    let gpr: [u32; 512] = [0u32; 512]
+    gpr[13] = 0x11111111u32
+    gpr[14] = 0x22222222u32
+    gpr[15] = 0x33333333u32
+
+    let h: u32 = 0u32
+    while h < 65536u32 {
+        // High 16 bits of r3.w0 must be ignored.
+        gpr[12] = 0xABCD0000u32 | h
+        spu_nk_e5BB8_9390(mut ls, mut gpr)
+        assert gpr[12] == e5bb8h_t_f16_to_f32_expected(h.to_u16())
+        assert gpr[13] == 0x11111111u32
+        assert gpr[14] == 0x22222222u32
+        assert gpr[15] == 0x33333333u32
+        h += 1u32
+    }
+
+    // 9390 does not touch the Local Store.
+    assert ls[0] == 0xA5u8
+    assert ls[15] == 0xA5u8
+}
+
+test "e5bb8_h 9390 known patterns and gpr bounds safety" {
+    let ls: [u8; 16] = [0u8; 16]
+    let gpr: [u32; 512] = [0u32; 512]
+    let cases: [(u16, u32); 15] = [
+        (0x0000u16, 0x00000000u32),
+        (0x8000u16, 0x80000000u32),
+        (0x0001u16, 0x00002000u32),
+        (0x8001u16, 0x80002000u32),
+        (0x03FFu16, 0x007FE000u32),
+        (0x0400u16, 0x38800000u32),
+        (0x3800u16, 0x3F000000u32),
+        (0x3C00u16, 0x3F800000u32),
+        (0xC000u16, 0xC0000000u32),
+        (0x7BFFu16, 0x477FE000u32),
+        (0x7C00u16, 0x47800000u32),
+        (0xFC00u16, 0xC7800000u32),
+        (0x7E00u16, 0x47C00000u32),
+        (0x7FFFu16, 0x47FFE000u32),
+        (0xFFFFu16, 0xC7FFE000u32),
+    ]
+    let i: u64 = 0u64
+    while i < 15u64 {
+        let (input, expected) = cases[i]
+        gpr[12] = 0xDEAD0000u32 | input.to_u32()
+        spu_nk_e5BB8_9390(mut ls, mut gpr)
+        assert gpr[12] == expected
+        i += 1u64
+    }
+
+    // Short gpr slice is rejected without writing or trapping.
+    let short_gpr: [u32; 511] = [0u32; 511]
+    short_gpr[12] = 0xCAFEBABEu32
+    spu_nk_e5BB8_9390(mut ls, mut short_gpr)
+    assert short_gpr[12] == 0xCAFEBABEu32
+
+    // LS is unused by 9390, so a tiny LS slice still works.
+    let tiny_ls: [u8; 1] = [0u8; 1]
+    gpr[12] = 0x3C00u32
+    spu_nk_e5BB8_9390(mut tiny_ls, mut gpr)
+    assert gpr[12] == 0x3F800000u32
+}
+
+// ----------------------------------------------------------------------------
+// 2. 9888: 3x BE FP16 at LS[r3] -> vec3 FP32 in r3
+// ----------------------------------------------------------------------------
+
+test "e5bb8_h 9888 exhaustive 3-lane f16 unpack" {
+    let ls: [u8; 262144] = [0u8; 262144]
+    let gpr: [u32; 512] = [0u32; 512]
+
+    let h: u32 = 0u32
+    while h < 65536u32 {
+        let h0 = h.to_u16()
+        let h1 = ((h + 1u32) & 0xFFFFu32).to_u16()
+        let h2 = ((h + 2u32) & 0xFFFFu32).to_u16()
+        std.bytes.store_u16_be_slice(mut ls, 0x100u64, h0)
+        std.bytes.store_u16_be_slice(mut ls, 0x102u64, h1)
+        std.bytes.store_u16_be_slice(mut ls, 0x104u64, h2)
+        gpr[12] = 0xFFFC0100u32
+        spu_nk_e5BB8_9888(mut ls, mut gpr)
+        assert gpr[12] == e5bb8h_t_f16_to_f32_expected(h0)
+        assert gpr[13] == e5bb8h_t_f16_to_f32_expected(h1)
+        assert gpr[14] == e5bb8h_t_f16_to_f32_expected(h2)
+        assert gpr[15] == 0u32
+        h += 3u32
+    }
+}
+
+test "e5bb8_h 9888 unaligned reads, Local Store wrap, and bounds safety" {
+    let ls: [u8; 262144] = [0x5Au8; 262144]
+    let gpr: [u32; 512] = [0u32; 512]
+
+    // Unaligned address 0x101 with high address bits masked off.
+    std.bytes.store_u16_be_slice(mut ls, 0x101u64, 0x3C00u16) // 1.0
+    std.bytes.store_u16_be_slice(mut ls, 0x103u64, 0xC000u16) // -2.0
+    std.bytes.store_u16_be_slice(mut ls, 0x105u64, 0x3800u16) // 0.5
+    gpr[12] = 0xFFFC0101u32
+    gpr[13] = 0x11111111u32
+    gpr[14] = 0x22222222u32
+    gpr[15] = 0x33333333u32
+    spu_nk_e5BB8_9888(mut ls, mut gpr)
+    assert gpr[12] == 0x3F800000u32
+    assert gpr[13] == 0xC0000000u32
+    assert gpr[14] == 0x3F000000u32
+    assert gpr[15] == 0u32
+    assert ls[0x100u64] == 0x5Au8
+    assert ls[0x107u64] == 0x5Au8
+
+    // Fast path boundary (0x3FFFA) and every wrapping address after it.
+    let wrap_addrs: [u32; 6] = [
+        0x3FFFAu32, 0x3FFFBu32, 0x3FFFCu32, 0x3FFFDu32, 0x3FFFEu32, 0x3FFFFu32,
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let addr = wrap_addrs[i]
+        // Reset both ends of Local Store so wrap checks are deterministic.
+        e5bb8h_t_fill_range(mut ls, 0u64, 8u64, 0x5Au8)
+        e5bb8h_t_fill_range(mut ls, 262136u64, 262144u64, 0x5Au8)
+        e5bb8h_t_put_u16_be_wrapped(mut ls, addr, 0x3C00u16)
+        e5bb8h_t_put_u16_be_wrapped(mut ls, addr + 2u32, 0x8001u16)
+        e5bb8h_t_put_u16_be_wrapped(mut ls, addr + 4u32, 0x7BFFu16)
+        gpr[12] = 0x80000000u32 | addr
+        spu_nk_e5BB8_9888(mut ls, mut gpr)
+        assert gpr[12] == 0x3F800000u32
+        assert gpr[13] == 0x80002000u32
+        assert gpr[14] == 0x477FE000u32
+        assert gpr[15] == 0u32
+        i += 1u64
+    }
+
+    // Bounds safety: truncated LS or GPR leaves gpr unchanged.
+    let short_ls: [u8; 262143] = [0u8; 262143]
+    let sentinel_gpr: [u32; 512] = [0u32; 512]
+    sentinel_gpr[12] = 0x00000000u32
+    sentinel_gpr[13] = 0xAAAAAAAAu32
+    sentinel_gpr[14] = 0xBBBBBBBBu32
+    sentinel_gpr[15] = 0xCCCCCCCCu32
+    spu_nk_e5BB8_9888(mut short_ls, mut sentinel_gpr)
+    assert sentinel_gpr[12] == 0u32
+    assert sentinel_gpr[13] == 0xAAAAAAAAu32
+    assert sentinel_gpr[14] == 0xBBBBBBBBu32
+    assert sentinel_gpr[15] == 0xCCCCCCCCu32
+
+    let short_gpr: [u32; 511] = [0u32; 511]
+    short_gpr[12] = 0x12345678u32
+    spu_nk_e5BB8_9888(mut ls, mut short_gpr)
+    assert short_gpr[12] == 0x12345678u32
+}
+
+// ----------------------------------------------------------------------------
+// 3. 9640: vec3 FP32 in r4 -> 3x BE FP16 at LS[r3]
+// ----------------------------------------------------------------------------
+
+test "e5bb8_h 9640 packs f32 vec3 to BE fp16 with edge exponents" {
+    let ls: [u8; 262144] = [0xAAu8; 262144]
+    let gpr: [u32; 512] = [0u32; 512]
+
+    let cases: [(u32, u16); 18] = [
+        (0x00000000u32, 0x0000u16),
+        (0x80000000u32, 0x8000u16),
+        (0x00000001u32, 0x0000u16),
+        (0x80002000u32, 0x8001u16),
+        (0x00002000u32, 0x0001u16),
+        (0x00800000u32, 0x0400u16),
+        (0x38000000u32, 0x0400u16),
+        (0x39000000u32, 0x0800u16),
+        (0x3A000000u32, 0x1000u16),
+        (0x3C000000u32, 0x2000u16),
+        (0x3F800000u32, 0x3C00u16),
+        (0xBF800000u32, 0xBC00u16),
+        (0x477FE000u32, 0x7BFFu16),
+        (0x7F7FFFFFu32, 0x7FFFu16),
+        (0x7F800000u32, 0x7C00u16),
+        (0xFF800000u32, 0xFC00u16),
+        (0x7FC00000u32, 0x7E00u16),
+        (0xFFC00000u32, 0xFE00u16),
+    ]
+    let i: u64 = 0u64
+    while i < 18u64 {
+        let (bits, expected) = cases[i]
+        gpr[12] = 0x2000u32
+        gpr[13] = 0x12345678u32
+        gpr[14] = 0x9ABCDEF0u32
+        gpr[15] = 0x0F0E0D0Cu32
+        gpr[16] = bits
+        gpr[17] = bits
+        gpr[18] = bits
+        gpr[19] = 0xDEADBEEFu32
+        spu_nk_e5BB8_9640(mut ls, mut gpr)
+        assert std.bytes.load_u16_be(ls, 0x2000u64) == expected
+        assert std.bytes.load_u16_be(ls, 0x2002u64) == expected
+        assert std.bytes.load_u16_be(ls, 0x2004u64) == expected
+        assert ls[0x2006u64] == 0xAAu8
+        // GPR state is read-only for 9640.
+        assert gpr[12] == 0x2000u32
+        assert gpr[13] == 0x12345678u32
+        assert gpr[14] == 0x9ABCDEF0u32
+        assert gpr[15] == 0x0F0E0D0Cu32
+        assert gpr[16] == bits
+        assert gpr[19] == 0xDEADBEEFu32
+        i += 1u64
+    }
+
+    // Every exponent with varied mantissas/signs (clamp boundaries + subnormal).
+    let exp: u32 = 0u32
+    while exp < 256u32 {
+        let u0 = exp << 23u32
+        let u1 = 0x80000000u32 | (exp << 23u32) | 0x400000u32
+        let u2 = (exp << 23u32) | 0x7FFFFFu32
+        gpr[12] = 0x3000u32
+        gpr[16] = u0
+        gpr[17] = u1
+        gpr[18] = u2
+        gpr[19] = 0u32
+        spu_nk_e5BB8_9640(mut ls, mut gpr)
+        assert std.bytes.load_u16_be(ls, 0x3000u64) == e5bb8h_t_f32_to_fp16_expected(u0)
+        assert std.bytes.load_u16_be(ls, 0x3002u64) == e5bb8h_t_f32_to_fp16_expected(u1)
+        assert std.bytes.load_u16_be(ls, 0x3004u64) == e5bb8h_t_f32_to_fp16_expected(u2)
+        exp += 1u32
+    }
+
+    // Deterministic pseudo-random bit patterns against the scalar reference.
+    let state: u32 = 0x13579BDFu32
+    let n: u32 = 0u32
+    while n < 600u32 {
+        state = state.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        let u0 = state
+        state = state.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        let u1 = state
+        state = state.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        let u2 = state
+        gpr[12] = 0x4000u32
+        gpr[16] = u0
+        gpr[17] = u1
+        gpr[18] = u2
+        gpr[19] = 0u32
+        spu_nk_e5BB8_9640(mut ls, mut gpr)
+        assert std.bytes.load_u16_be(ls, 0x4000u64) == e5bb8h_t_f32_to_fp16_expected(u0)
+        assert std.bytes.load_u16_be(ls, 0x4002u64) == e5bb8h_t_f32_to_fp16_expected(u1)
+        assert std.bytes.load_u16_be(ls, 0x4004u64) == e5bb8h_t_f32_to_fp16_expected(u2)
+        n += 1u32
+    }
+}
+
+test "e5bb8_h 9640 unaligned writes, Local Store wrap, and bounds safety" {
+    let ls: [u8; 262144] = [0x5Au8; 262144]
+    let gpr: [u32; 512] = [0u32; 512]
+
+    // Unaligned address 0x101 with high address bits masked off.
+    gpr[12] = 0xFFFC0101u32
+    gpr[13] = 0x12345678u32
+    gpr[16] = 0x3F800000u32 // 1.0 -> 0x3C00
+    gpr[17] = 0xC0000000u32 // -2.0 -> 0xC000
+    gpr[18] = 0x3F000000u32 // 0.5 -> 0x3800
+    gpr[19] = 0xDEADBEEFu32
+    spu_nk_e5BB8_9640(mut ls, mut gpr)
+    assert ls[0x100u64] == 0x5Au8
+    assert ls[0x101u64] == 0x3Cu8
+    assert ls[0x102u64] == 0x00u8
+    assert ls[0x103u64] == 0xC0u8
+    assert ls[0x104u64] == 0x00u8
+    assert ls[0x105u64] == 0x38u8
+    assert ls[0x106u64] == 0x00u8
+    assert ls[0x107u64] == 0x5Au8
+    assert gpr[12] == 0xFFFC0101u32
+    assert gpr[13] == 0x12345678u32
+
+    // Fast path boundary (0x3FFFA) and every wrapping address after it.
+    let wrap_addrs: [u32; 6] = [
+        0x3FFFAu32, 0x3FFFBu32, 0x3FFFCu32, 0x3FFFDu32, 0x3FFFEu32, 0x3FFFFu32,
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let addr = wrap_addrs[i]
+        e5bb8h_t_fill_range(mut ls, 0u64, 16u64, 0x5Au8)
+        e5bb8h_t_fill_range(mut ls, 262128u64, 262144u64, 0x5Au8)
+        gpr[12] = 0xFFFC0000u32 | addr
+        gpr[16] = 0x3F800000u32
+        gpr[17] = 0xC0000000u32
+        gpr[18] = 0x3F000000u32
+        gpr[19] = 0u32
+        spu_nk_e5BB8_9640(mut ls, mut gpr)
+        assert e5bb8h_t_get_u16_be_wrapped(ls, addr) == 0x3C00u16
+        assert e5bb8h_t_get_u16_be_wrapped(ls, addr + 2u32) == 0xC000u16
+        assert e5bb8h_t_get_u16_be_wrapped(ls, addr + 4u32) == 0x3800u16
+        assert ls[((addr - 1u32) & E5BB8H_T_LS_MASK).to_u64()] == 0x5Au8
+        assert ls[((addr + 6u32) & E5BB8H_T_LS_MASK).to_u64()] == 0x5Au8
+        i += 1u64
+    }
+
+    // Bounds safety: truncated LS or GPR leaves memory and gpr unchanged.
+    let short_ls: [u8; 262143] = [0x5Au8; 262143]
+    gpr[12] = 0x3FFFAu32
+    gpr[16] = 0x3F800000u32
+    gpr[17] = 0xC0000000u32
+    gpr[18] = 0x3F000000u32
+    spu_nk_e5BB8_9640(mut short_ls, mut gpr)
+    assert short_ls[262142u64] == 0x5Au8
+    assert short_ls[0u64] == 0x5Au8
+
+    let short_gpr: [u32; 511] = [0u32; 511]
+    short_gpr[12] = 0x101u32
+    short_gpr[16] = 0x3F800000u32
+    spu_nk_e5BB8_9640(mut ls, mut short_gpr)
+    assert short_gpr[12] == 0x101u32
+}
+
+// ----------------------------------------------------------------------------
+// 4. 8E30: axis-angle -> 4x4 rotation matrix in Local Store
+// ----------------------------------------------------------------------------
+
+test "e5bb8_h 8E30 golden rotation matrices and quadrant selection" {
+    let ls: [u8; 262144] = [0xCCu8; 262144]
+    let gpr: [u32; 512] = [0u32; 512]
+
+    let golden: [[u32; 16]; 14] = [
+        // axis=(1,0,0), angle=0
+        [
+            0x3F800000u32, 0x00000000u32, 0x00000000u32, 0x00000000u32,
+            0x00000000u32, 0x3F800000u32, 0x00000000u32, 0x00000000u32,
+            0x00000000u32, 0x00000000u32, 0x3F800000u32, 0x00000000u32,
+            0x00000000u32, 0x00000000u32, 0x00000000u32, 0x3F800000u32,
+        ],
+        // axis=(1,0,0), angle=+pi/2 (0x3FC90FDB)
+        [
+            0x3F7FFFFFu32, 0x00000000u32, 0x00000000u32, 0x00000000u32,
+            0x00000000u32, 0xB42EEF4Cu32, 0x3F800000u32, 0x00000000u32,
+            0x00000000u32, 0xBF800000u32, 0xB42EEF4Cu32, 0x00000000u32,
+            0x00000000u32, 0x00000000u32, 0x00000000u32, 0x3F800000u32,
+        ],
+        // axis=(0,1,0), angle=+pi/2
+        [
+            0xB42EEF4Cu32, 0x00000000u32, 0xBF800000u32, 0x00000000u32,
+            0x00000000u32, 0x3F7FFFFFu32, 0x00000000u32, 0x00000000u32,
+            0x3F800000u32, 0x00000000u32, 0xB42EEF4Cu32, 0x00000000u32,
+            0x00000000u32, 0x00000000u32, 0x00000000u32, 0x3F800000u32,
+        ],
+        // axis=(0,0,1), angle=-pi/2 (0xBFC90FDB)
+        [
+            0xB42EEF4Cu32, 0xBF800000u32, 0x00000000u32, 0x00000000u32,
+            0x3F800000u32, 0xB42EEF4Cu32, 0x00000000u32, 0x00000000u32,
+            0x00000000u32, 0x00000000u32, 0x3F7FFFFFu32, 0x00000000u32,
+            0x00000000u32, 0x00000000u32, 0x00000000u32, 0x3F800000u32,
+        ],
+        // axis=(1,0,0), angle=+pi (0x40490FDB)
+        [
+            0x3F800000u32, 0x00000000u32, 0x00000000u32, 0x00000000u32,
+            0x00000000u32, 0xBF800000u32, 0xB4AEEF4Cu32, 0x00000000u32,
+            0x00000000u32, 0x34AEEF4Cu32, 0xBF800000u32, 0x00000000u32,
+            0x00000000u32, 0x00000000u32, 0x00000000u32, 0x3F800000u32,
+        ],
+        // axis=(1,2,3,NaN), angle=0.75 (lane 3 ignored)
+        [
+            0x3F800000u32, 0x402537EEu32, 0xBF0EEFA7u32, 0x00000000u32,
+            0xBFC10FC9u32, 0x3FE7080Eu32, 0x4012A806u32, 0x00000000u32,
+            0x400AC3F7u32, 0x3F6DA055u32, 0x40496012u32, 0x00000000u32,
+            0x00000000u32, 0x00000000u32, 0x00000000u32, 0x3F800000u32,
+        ],
+        // axis=(-1,-0,0,ignored), angle=-pi
+        [
+            0x3F800000u32, 0x00000000u32, 0x00000000u32, 0x00000000u32,
+            0x00000000u32, 0xBF800000u32, 0xB4AEEF4Cu32, 0x00000000u32,
+            0x80000000u32, 0x34AEEF4Cu32, 0xBF800000u32, 0x00000000u32,
+            0x00000000u32, 0x00000000u32, 0x00000000u32, 0x3F800000u32,
+        ],
+        // axis=(0.5,-0.25,0.125), angle=1.0
+        [
+            0x3F27BCEFu32, 0x3D4377C8u32, 0x3E74D655u32, 0x00000000u32,
+            0xBE268CB3u32, 0x3F11AC2Bu32, 0x3ED00FB9u32, 0x00000000u32,
+            0xBE39FEF5u32, 0xBEDEC591u32, 0x3F0C27FAu32, 0x00000000u32,
+            0x00000000u32, 0x00000000u32, 0x00000000u32, 0x3F800000u32,
+        ],
+        // axis=(1,0,0), angle=-2pi (0xC0C90FDB)
+        [
+            0x3F800000u32, 0x00000000u32, 0x00000000u32, 0x00000000u32,
+            0x00000000u32, 0x3F800000u32, 0xB52EEF4Cu32, 0x00000000u32,
+            0x00000000u32, 0x352EEF4Cu32, 0x3F800000u32, 0x00000000u32,
+            0x00000000u32, 0x00000000u32, 0x00000000u32, 0x3F800000u32,
+        ],
+        // axis=(0,1,0), angle=+3pi/2 (0x40C90FDB)
+        [
+            0x3F800000u32, 0x00000000u32, 0xB52EEF4Cu32, 0x00000000u32,
+            0x00000000u32, 0x3F800000u32, 0x00000000u32, 0x00000000u32,
+            0x352EEF4Cu32, 0x00000000u32, 0x3F800000u32, 0x00000000u32,
+            0x00000000u32, 0x00000000u32, 0x00000000u32, 0x3F800000u32,
+        ],
+        // axis=(1,0,0), angle=+pi/4 (0x3F490FDB)
+        [
+            0x3F800000u32, 0x00000000u32, 0x00000000u32, 0x00000000u32,
+            0x00000000u32, 0x3F3504F1u32, 0x3F3504F5u32, 0x00000000u32,
+            0x00000000u32, 0xBF3504F5u32, 0x3F3504F1u32, 0x00000000u32,
+            0x00000000u32, 0x00000000u32, 0x00000000u32, 0x3F800000u32,
+        ],
+        // axis=(1,0,0), angle=-pi/4 (0xBF490FDB)
+        [
+            0x3F800000u32, 0x00000000u32, 0x00000000u32, 0x00000000u32,
+            0x00000000u32, 0x3F3504F1u32, 0xBF3504F5u32, 0x00000000u32,
+            0x00000000u32, 0x3F3504F5u32, 0x3F3504F1u32, 0x00000000u32,
+            0x00000000u32, 0x00000000u32, 0x00000000u32, 0x3F800000u32,
+        ],
+        // axis=(0,1,0), angle=-0.0 (0x80000000)
+        [
+            0x3F800000u32, 0x00000000u32, 0x00000000u32, 0x00000000u32,
+            0x00000000u32, 0x3F800000u32, 0x00000000u32, 0x00000000u32,
+            0x00000000u32, 0x00000000u32, 0x3F800000u32, 0x00000000u32,
+            0x00000000u32, 0x00000000u32, 0x00000000u32, 0x3F800000u32,
+        ],
+        // axis=(1,2,3), angle=10.0 (0x41200000)
+        [
+            0x3F800000u32, 0x4002F2EEu32, 0x40D35E44u32, 0x00000000u32,
+            0x40A9ED38u32, 0x40D08D03u32, 0x4127D8B3u32, 0x00000000u32,
+            0x408DBBC3u32, 0x41394153u32, 0x417B66AFu32, 0x00000000u32,
+            0x00000000u32, 0x00000000u32, 0x00000000u32, 0x3F800000u32,
+        ],
+    ]
+    let axes: [[u32; 4]; 14] = [
+        [0x3F800000u32, 0u32, 0u32, 0u32],
+        [0x3F800000u32, 0u32, 0u32, 0u32],
+        [0u32, 0x3F800000u32, 0u32, 0u32],
+        [0u32, 0u32, 0x3F800000u32, 0u32],
+        [0x3F800000u32, 0u32, 0u32, 0u32],
+        [0x3F800000u32, 0x40000000u32, 0x40400000u32, 0x7FC00000u32],
+        [0xBF800000u32, 0x80000000u32, 0u32, 0xFFFFFFFFu32],
+        [0x3F000000u32, 0xBE800000u32, 0x3E000000u32, 0u32],
+        [0x3F800000u32, 0u32, 0u32, 0u32],
+        [0u32, 0x3F800000u32, 0u32, 0u32],
+        [0x3F800000u32, 0u32, 0u32, 0u32],
+        [0x3F800000u32, 0u32, 0u32, 0u32],
+        [0u32, 0x3F800000u32, 0u32, 0u32],
+        [0x3F800000u32, 0x40000000u32, 0x40400000u32, 0u32],
+    ]
+    let angles: [u32; 14] = [
+        0x00000000u32, 0x3FC90FDBu32, 0x3FC90FDBu32, 0xBFC90FDBu32,
+        0x40490FDBu32, 0x3F400000u32, 0xC0490FDBu32, 0x3F800000u32,
+        0xC0C90FDBu32, 0x40C90FDBu32, 0x3F490FDBu32, 0xBF490FDBu32,
+        0x80000000u32, 0x41200000u32,
+    ]
+
+    let i: u64 = 0u64
+    while i < 14u64 {
+        e5bb8h_t_fill_range(mut ls, 0x0FC0u64, 0x1080u64, 0xCCu8)
+        let ax = axes[i]
+        e5bb8h_t_run_8e30(
+            mut ls,
+            mut gpr,
+            0x1000u32,
+            ax[0], ax[1], ax[2], ax[3],
+            angles[i],
+        )
+        e5bb8h_t_assert_matrix(ls, 0x1000u32, golden[i])
+        assert ls[0x0FFFu64] == 0xCCu8
+        assert ls[0x1040u64] == 0xCCu8
+        assert gpr[12] == 0x1000u32
+        assert gpr[16] == ax[0]
+        assert gpr[20] == angles[i]
+        i += 1u64
+    }
+
+    // gpr[3] is masked to a 16-byte aligned Local Store address.
+    e5bb8h_t_fill_range(mut ls, 0x12330u64, 0x12390u64, 0xCCu8)
+    e5bb8h_t_run_8e30(
+        mut ls, mut gpr,
+        0x12345u32,
+        0x3F800000u32, 0x40000000u32, 0x40400000u32, 0x7FC00000u32,
+        0x3F400000u32,
+    )
+    e5bb8h_t_assert_matrix(ls, 0x12340u32, golden[5])
+    assert ls[0x1233Fu64] == 0xCCu8
+    assert ls[0x12380u64] == 0xCCu8
+
+    e5bb8h_t_fill_range(mut ls, 0x12330u64, 0x12390u64, 0xCCu8)
+    e5bb8h_t_run_8e30(
+        mut ls, mut gpr,
+        0xFFF12345u32,
+        0x3F800000u32, 0x40000000u32, 0x40400000u32, 0x7FC00000u32,
+        0x3F400000u32,
+    )
+    e5bb8h_t_assert_matrix(ls, 0x12340u32, golden[5])
+    assert ls[0x1233Fu64] == 0xCCu8
+    assert ls[0x12380u64] == 0xCCu8
+
+    // xfq clamping: Inf/NaN axis lanes equal pre-clamped +-FLT_MAX lanes.
+    e5bb8h_t_fill_range(mut ls, 0x2000u64, 0x2040u64, 0u8)
+    e5bb8h_t_run_8e30(
+        mut ls, mut gpr,
+        0x2000u32,
+        0x7F800000u32, 0xFF800000u32, 0x7FC00000u32, 0xFFC00000u32,
+        0x3F400000u32,
+    )
+    let clamped_axis_ls: [u32; 16] = [
+        std.bytes.load_u32_be(ls, 0x2000u64),
+        std.bytes.load_u32_be(ls, 0x2004u64),
+        std.bytes.load_u32_be(ls, 0x2008u64),
+        std.bytes.load_u32_be(ls, 0x200Cu64),
+        std.bytes.load_u32_be(ls, 0x2010u64),
+        std.bytes.load_u32_be(ls, 0x2014u64),
+        std.bytes.load_u32_be(ls, 0x2018u64),
+        std.bytes.load_u32_be(ls, 0x201Cu64),
+        std.bytes.load_u32_be(ls, 0x2020u64),
+        std.bytes.load_u32_be(ls, 0x2024u64),
+        std.bytes.load_u32_be(ls, 0x2028u64),
+        std.bytes.load_u32_be(ls, 0x202Cu64),
+        std.bytes.load_u32_be(ls, 0x2030u64),
+        std.bytes.load_u32_be(ls, 0x2034u64),
+        std.bytes.load_u32_be(ls, 0x2038u64),
+        std.bytes.load_u32_be(ls, 0x203Cu64),
+    ]
+    e5bb8h_t_run_8e30(
+        mut ls, mut gpr,
+        0x2000u32,
+        0x7F7FFFFFu32, 0xFF7FFFFFu32, 0x7F7FFFFFu32, 0u32,
+        0x3F400000u32,
+    )
+    e5bb8h_t_assert_matrix(ls, 0x2000u32, clamped_axis_ls)
+
+    // xfq clamping for the angle: +Inf/+NaN == +FLT_MAX, -Inf/-NaN == -FLT_MAX.
+    e5bb8h_t_fill_range(mut ls, 0x3000u64, 0x3040u64, 0u8)
+    e5bb8h_t_run_8e30(
+        mut ls, mut gpr,
+        0x3000u32,
+        0x3F800000u32, 0x40000000u32, 0x40400000u32, 0u32,
+        0x7F7FFFFFu32,
+    )
+    let clamped_pos_ls: [u32; 16] = [
+        std.bytes.load_u32_be(ls, 0x3000u64),
+        std.bytes.load_u32_be(ls, 0x3004u64),
+        std.bytes.load_u32_be(ls, 0x3008u64),
+        std.bytes.load_u32_be(ls, 0x300Cu64),
+        std.bytes.load_u32_be(ls, 0x3010u64),
+        std.bytes.load_u32_be(ls, 0x3014u64),
+        std.bytes.load_u32_be(ls, 0x3018u64),
+        std.bytes.load_u32_be(ls, 0x301Cu64),
+        std.bytes.load_u32_be(ls, 0x3020u64),
+        std.bytes.load_u32_be(ls, 0x3024u64),
+        std.bytes.load_u32_be(ls, 0x3028u64),
+        std.bytes.load_u32_be(ls, 0x302Cu64),
+        std.bytes.load_u32_be(ls, 0x3030u64),
+        std.bytes.load_u32_be(ls, 0x3034u64),
+        std.bytes.load_u32_be(ls, 0x3038u64),
+        std.bytes.load_u32_be(ls, 0x303Cu64),
+    ]
+    e5bb8h_t_run_8e30(
+        mut ls, mut gpr,
+        0x3000u32,
+        0x3F800000u32, 0x40000000u32, 0x40400000u32, 0u32,
+        0x7F800000u32,
+    )
+    e5bb8h_t_assert_matrix(ls, 0x3000u32, clamped_pos_ls)
+    e5bb8h_t_run_8e30(
+        mut ls, mut gpr,
+        0x3000u32,
+        0x3F800000u32, 0x40000000u32, 0x40400000u32, 0u32,
+        0x7FC00000u32,
+    )
+    e5bb8h_t_assert_matrix(ls, 0x3000u32, clamped_pos_ls)
+
+    e5bb8h_t_run_8e30(
+        mut ls, mut gpr,
+        0x3000u32,
+        0x3F800000u32, 0x40000000u32, 0x40400000u32, 0u32,
+        0xFF7FFFFFu32,
+    )
+    let clamped_neg_ls: [u32; 16] = [
+        std.bytes.load_u32_be(ls, 0x3000u64),
+        std.bytes.load_u32_be(ls, 0x3004u64),
+        std.bytes.load_u32_be(ls, 0x3008u64),
+        std.bytes.load_u32_be(ls, 0x300Cu64),
+        std.bytes.load_u32_be(ls, 0x3010u64),
+        std.bytes.load_u32_be(ls, 0x3014u64),
+        std.bytes.load_u32_be(ls, 0x3018u64),
+        std.bytes.load_u32_be(ls, 0x301Cu64),
+        std.bytes.load_u32_be(ls, 0x3020u64),
+        std.bytes.load_u32_be(ls, 0x3024u64),
+        std.bytes.load_u32_be(ls, 0x3028u64),
+        std.bytes.load_u32_be(ls, 0x302Cu64),
+        std.bytes.load_u32_be(ls, 0x3030u64),
+        std.bytes.load_u32_be(ls, 0x3034u64),
+        std.bytes.load_u32_be(ls, 0x3038u64),
+        std.bytes.load_u32_be(ls, 0x303Cu64),
+    ]
+    e5bb8h_t_run_8e30(
+        mut ls, mut gpr,
+        0x3000u32,
+        0x3F800000u32, 0x40000000u32, 0x40400000u32, 0u32,
+        0xFF800000u32,
+    )
+    e5bb8h_t_assert_matrix(ls, 0x3000u32, clamped_neg_ls)
+    e5bb8h_t_run_8e30(
+        mut ls, mut gpr,
+        0x3000u32,
+        0x3F800000u32, 0x40000000u32, 0x40400000u32, 0u32,
+        0xFFC00000u32,
+    )
+    e5bb8h_t_assert_matrix(ls, 0x3000u32, clamped_neg_ls)
+}
+
+test "e5bb8_h 8E30 wraps 16-byte rows at the end of Local Store and bounds safety" {
+    let ls: [u8; 262144] = [0x5Au8; 262144]
+    let gpr: [u32; 512] = [0u32; 512]
+
+    // Golden matrix for axis=(1,2,3,ignored), angle=0.75.
+    let expected: [u32; 16] = [
+        0x3F800000u32, 0x402537EEu32, 0xBF0EEFA7u32, 0x00000000u32,
+        0xBFC10FC9u32, 0x3FE7080Eu32, 0x4012A806u32, 0x00000000u32,
+        0x400AC3F7u32, 0x3F6DA055u32, 0x40496012u32, 0x00000000u32,
+        0x00000000u32, 0x00000000u32, 0x00000000u32, 0x3F800000u32,
+    ]
+    let dsts: [u32; 4] = [0x3FFC0u32, 0x3FFD0u32, 0x3FFE0u32, 0x3FFF0u32]
+
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let dst_m = dsts[i]
+        e5bb8h_t_fill_range(mut ls, 0u64, 128u64, 0x5Au8)
+        e5bb8h_t_fill_range(mut ls, 262016u64, 262144u64, 0x5Au8)
+        e5bb8h_t_run_8e30(
+            mut ls, mut gpr,
+            0xFFFC0000u32 | dst_m | 0xFu32,
+            0x3F800000u32, 0x40000000u32, 0x40400000u32, 0u32,
+            0x3F400000u32,
+        )
+        e5bb8h_t_assert_matrix(ls, dst_m, expected)
+
+        // Every byte in both edge regions that is not inside a written row
+        // must still contain the sentinel.
+        let off: u32 = 0u32
+        while off < 128u32 {
+            let written: bool = false
+            let r: u32 = 0u32
+            while r < 4u32 {
+                let base = (dst_m + r * 16u32) & E5BB8H_T_LS_ALIGN16
+                if off >= base && off < base + 16u32 {
+                    written = true
+                }
+                r += 1u32
+            }
+            if !written {
+                assert ls[off.to_u64()] == 0x5Au8
+            }
+            let end_off = 262016u32 + off
+            let written_end: bool = false
+            let r: u32 = 0u32
+            while r < 4u32 {
+                let base = (dst_m + r * 16u32) & E5BB8H_T_LS_ALIGN16
+                if end_off >= base && end_off < base + 16u32 {
+                    written_end = true
+                }
+                r += 1u32
+            }
+            if !written_end {
+                assert ls[end_off.to_u64()] == 0x5Au8
+            }
+            off += 1u32
+        }
+        i += 1u64
+    }
+
+    // Bounds safety: truncated LS or GPR is rejected without writes.
+    let short_ls: [u8; 262143] = [0x5Au8; 262143]
+    e5bb8h_t_run_8e30(
+        mut short_ls, mut gpr,
+        0x3FFF0u32,
+        0x3F800000u32, 0u32, 0u32, 0u32,
+        0u32,
+    )
+    assert short_ls[262142u64] == 0x5Au8
+    assert short_ls[0u64] == 0x5Au8
+
+    let short_gpr: [u32; 511] = [0u32; 511]
+    short_gpr[12] = 0x3FFC0u32
+    spu_nk_e5BB8_8E30(mut ls, mut short_gpr)
+    assert short_gpr[12] == 0x3FFC0u32
+}
+
+// ----------------------------------------------------------------------------
+// 5. Zero-allocation budget check across all four kernels
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn e5bb8h_t_zero_alloc_all(mut ls: [u8], mut gpr: [u32]) -> (u32, u32, u32, u32) {
+    gpr[12] = 0x3C00u32
+    spu_nk_e5BB8_9390(mut ls, mut gpr)
+    let r9390 = gpr[12]
+
+    gpr[12] = 0x100u32
+    spu_nk_e5BB8_9888(mut ls, mut gpr)
+    let r9888 = gpr[12]
+
+    gpr[12] = 0x200u32
+    gpr[16] = 0x3F800000u32
+    gpr[17] = 0xC0000000u32
+    gpr[18] = 0x3F000000u32
+    gpr[19] = 0u32
+    spu_nk_e5BB8_9640(mut ls, mut gpr)
+    let r9640 = std.bytes.load_u32_be(ls, 0x200u64)
+
+    gpr[12] = 0x1000u32
+    gpr[16] = 0x3F800000u32
+    gpr[17] = 0u32
+    gpr[18] = 0u32
+    gpr[19] = 0u32
+    gpr[20] = 0u32
+    spu_nk_e5BB8_8E30(mut ls, mut gpr)
+    let r8e30 = std.bytes.load_u32_be(ls, 0x1000u64)
+
+    (r9390, r9888, r9640, r8e30)
+}
+
+test "e5bb8_h all four kernels run with zero heap allocations" {
+    let ls: [u8; 262144] = [0u8; 262144]
+    let gpr: [u32; 512] = [0u32; 512]
+    std.bytes.store_u16_be_slice(mut ls, 0x100u64, 0x3C00u16)
+    std.bytes.store_u16_be_slice(mut ls, 0x102u64, 0xC000u16)
+    std.bytes.store_u16_be_slice(mut ls, 0x104u64, 0x3800u16)
+    ls[0x0FFFu64] = 0xAAu8
+    ls[0x2006u64] = 0xAAu8
+    ls[0x1040u64] = 0xAAu8
+
+    let (r9390, r9888, r9640, r8e30) = e5bb8h_t_zero_alloc_all(mut ls, mut gpr)
+    assert r9390 == 0x3F800000u32
+    assert r9888 == 0x3F800000u32
+    assert r9640 == 0x3C00C000u32
+    assert r8e30 == 0x3F800000u32
+    assert gpr[15] == 0u32
+    assert ls[0x0FFFu64] == 0xAAu8
+    assert ls[0x2006u64] == 0xAAu8
+    assert ls[0x1040u64] == 0xAAu8
+    assert ls[0x103Cu64] == 0x3Fu8
+    assert ls[0x103Du64] == 0x80u8
+}

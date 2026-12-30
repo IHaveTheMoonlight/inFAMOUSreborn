@@ -1,0 +1,351 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Portable Blood 0.0.28 rewrites of the four native SPU e5BB8 helpers.
+//
+// Source reference: ps3recomp/runtime/spu/spu_native_kernels.h
+//   1. spu_nk_e5BB8_9390  scalar FP16 (r3.w0 low 16 bits) -> FP32 bits in r3.w0
+//   2. spu_nk_e5BB8_9888  3x big-endian FP16 at LS[r3] -> vec3 FP32 in r3
+//   3. spu_nk_e5BB8_9640  vec3 FP32 in r4 -> 3x big-endian FP16 at LS[r3]
+//   4. spu_nk_e5BB8_8E30  axis-angle (r4, r5.w0) -> 4x4 rotation at LS[r3]
+//
+// ABI:
+//   ls  : 256 KiB SPU Local Store, big-endian vector quantities.
+//   gpr : flat 128 x 4 = 512 u32 words matching ctx->gpr[r]._u32[lane],
+//         i.e. gpr[r * 4 + lane] == ctx->gpr[r]._u32[lane].
+//
+// Every kernel is hardware-agnostic (std.bytes + std.simd.{u32x4,f32x4}),
+// zero-allocation, and bit-exact with the C reference. Local Store addresses
+// use the architectural SPU masks:
+//   byte accesses    : addr & 0x3FFFF  (wraps modulo 256 KiB)
+//   16-byte accesses : addr & 0x3FFF0  (16-byte aligned wrap)
+//
+// Short `ls`/`gpr` slices are rejected safely without trapping or writing.
+// ============================================================================
+
+priv const E5BB8H_LS_SIZE: u32 = 0x40000u32
+priv const E5BB8H_LS_MASK: u32 = 0x3FFFFu32
+priv const E5BB8H_LS_ALIGN16_MASK: u32 = 0x3FFF0u32
+priv const E5BB8H_GPR_WORDS: u64 = 512u64
+
+// Word offsets into the flat 128x4 GPR array (r * 4 + lane).
+priv const E5BB8H_GPR3_W0: u64 = 12u64
+priv const E5BB8H_GPR4_W0: u64 = 16u64
+priv const E5BB8H_GPR5_W0: u64 = 20u64
+
+// ----------------------------------------------------------------------------
+// Portable SIMD / bit helpers
+// ----------------------------------------------------------------------------
+
+// Exact SPU xfloat clamp (spu__xfq): exponent 255 is clamped to +-FLT_MAX.
+@inline
+@overflow(wrap)
+priv fn e5bb8h_xfq_bits(u: u32) -> u32 {
+    if (u & 0x7F800000u32) == 0x7F800000u32 {
+        (u & 0x80000000u32) | 0x7F7FFFFFu32
+    } else {
+        u
+    }
+}
+
+// Branchless 4-lane form of the same clamp (bit-exact across all u32 patterns).
+@inline
+@overflow(wrap)
+priv fn e5bb8h_xfq_u32x4(v: simd<u32, 4>) -> simd<u32, 4> {
+    let exp_mask = std.simd.u32x4.splat(0x7F800000u32)
+    let sign_mask = std.simd.u32x4.splat(0x80000000u32)
+    let max_finite = std.simd.u32x4.splat(0x7F7FFFFFu32)
+    let is_inf = (v & exp_mask) == exp_mask
+    let clamped = (v & sign_mask) | max_finite
+    std.simd.u32x4.select(is_inf, clamped, v)
+}
+
+@inline
+@overflow(wrap)
+priv fn e5bb8h_f32x4_to_u32x4(v: simd<f32, 4>) -> simd<u32, 4> {
+    let a = std.simd.f32x4.to_array(v)
+    std.simd.u32x4.from_array([
+        std.f32.to_bits(a[0]),
+        std.f32.to_bits(a[1]),
+        std.f32.to_bits(a[2]),
+        std.f32.to_bits(a[3]),
+    ])
+}
+
+@inline
+@overflow(wrap)
+priv fn e5bb8h_u32x4_to_f32x4(v: simd<u32, 4>) -> simd<f32, 4> {
+    let a = std.simd.u32x4.to_array(v)
+    std.simd.f32x4.from_array([
+        std.f32.from_bits(a[0]),
+        std.f32.from_bits(a[1]),
+        std.f32.from_bits(a[2]),
+        std.f32.from_bits(a[3]),
+    ])
+}
+
+// C `(int32_t)float` on the reference x86 host (cvttss2si): truncate toward
+// zero; NaN and out-of-int32-range values produce INT32_MIN (0x80000000).
+// Blood's std.f32.to_i32 saturates instead, so guard the out-of-range cases.
+@inline
+@overflow(wrap)
+priv fn e5bb8h_f32_to_i32_cvtt(x: f32) -> i32 {
+    if x >= -2147483648.0f32 && x < 2147483648.0f32 {
+        std.f32.to_i32(x)
+    } else {
+        -2147483648i32
+    }
+}
+
+// 3x FP16 bit patterns -> 4x FP32 bit patterns (lane 3 is zero).
+// Matches spu_nk_e5BB8_9888 / spu_nk_e5BB8_9390 bit-for-bit.
+@inline
+@overflow(wrap)
+priv fn e5bb8h_f16x3_to_f32_bits_x4(h0: u16, h1: u16, h2: u16) -> simd<u32, 4> {
+    let h = std.simd.u32x4.from_array([
+        h0.to_u32(),
+        h1.to_u32(),
+        h2.to_u32(),
+        0u32,
+    ])
+    let sign = (h & std.simd.u32x4.splat(0x8000u32)) << std.simd.u32x4.splat(16u32)
+    let exp = (h >> std.simd.u32x4.splat(10u32)) & std.simd.u32x4.splat(0x1Fu32)
+    let mant = (h & std.simd.u32x4.splat(0x03FFu32)) << std.simd.u32x4.splat(13u32)
+    let nz = exp != std.simd.u32x4.splat(0u32)
+    let exp_bits = (exp + std.simd.u32x4.splat(112u32)) << std.simd.u32x4.splat(23u32)
+    let fexp = std.simd.u32x4.select(nz, exp_bits, std.simd.u32x4.splat(0u32))
+    sign | fexp | mant
+}
+
+// 4x FP32 bit patterns -> 4x FP16 bit patterns (low 16 bits of each lane).
+// Matches spu_nk_e5BB8_9640 / spu_nk_f32_to_fp16_u16 bit-for-bit.
+@inline
+@overflow(wrap)
+priv fn e5bb8h_f32x4_to_fp16_bits_x4(vu: simd<u32, 4>) -> simd<u32, 4> {
+    let sign = (vu >> std.simd.u32x4.splat(16u32)) & std.simd.u32x4.splat(0x8000u32)
+    let vr = (vu >> std.simd.u32x4.splat(13u32)) | (vu << std.simd.u32x4.splat(19u32))
+    let vexp = vr & std.simd.u32x4.splat(0x3FC00u32)
+    let vmant = vr & std.simd.u32x4.splat(0x03FFu32)
+    let vnz = vexp != std.simd.u32x4.splat(0u32)
+
+    // C clamps the signed biased exponent (vexp + 0xFFFE4000) into
+    // [0x0400, 0x7C00]. Since vexp == (exp8 << 10), that is exactly
+    // clamp(exp8 - 112, 1, 31) << 10 == (clamp(exp8, 113, 143) - 112) << 10.
+    let exp8 = vexp >> std.simd.u32x4.splat(10u32)
+    let exp_clamped = std.simd.u32x4.min(
+        std.simd.u32x4.max(exp8, std.simd.u32x4.splat(113u32)),
+        std.simd.u32x4.splat(143u32),
+    )
+    let ve16 = std.simd.u32x4.select(
+        vnz,
+        (exp_clamped - std.simd.u32x4.splat(112u32)) << std.simd.u32x4.splat(10u32),
+        std.simd.u32x4.splat(0u32),
+    )
+    sign | ve16 | vmant
+}
+
+// Big-endian u16 read/write with per-byte Local Store wrap.
+@inline
+@overflow(wrap)
+priv fn e5bb8h_ls_read_u16_be_wrapped(ls: [u8], addr: u32) -> u16 {
+    let hi = ls[(addr & E5BB8H_LS_MASK).to_u64()].to_u32()
+    let lo = ls[((addr + 1u32) & E5BB8H_LS_MASK).to_u64()].to_u32()
+    ((hi << 8u32) | lo).to_u16()
+}
+
+@inline
+@overflow(wrap)
+priv fn e5bb8h_ls_write_u16_be_wrapped(mut ls: [u8], addr: u32, value: u16) {
+    let v = value.to_u32()
+    ls[(addr & E5BB8H_LS_MASK).to_u64()] = (v >> 8u32).to_u8()
+    ls[((addr + 1u32) & E5BB8H_LS_MASK).to_u64()] = v.to_u8()
+}
+
+// Store one SPU quadword of f32 lanes in big-endian word order at the
+// 16-byte-aligned Local Store address (matches spu_nk_st_f4/_raw).
+@inline
+@overflow(wrap)
+priv fn e5bb8h_ls_store_f32x4_be(mut ls: [u8], addr: u32, v: simd<f32, 4>) {
+    let off = (addr & E5BB8H_LS_ALIGN16_MASK).to_u64()
+    let a = std.simd.f32x4.to_array(v)
+    std.bytes.store_u32_be_slice(mut ls, off, std.f32.to_bits(a[0]))
+    std.bytes.store_u32_be_slice(mut ls, off + 4u64, std.f32.to_bits(a[1]))
+    std.bytes.store_u32_be_slice(mut ls, off + 8u64, std.f32.to_bits(a[2]))
+    std.bytes.store_u32_be_slice(mut ls, off + 12u64, std.f32.to_bits(a[3]))
+}
+
+// ----------------------------------------------------------------------------
+// 1. spu_nk_e5BB8_9390 -- scalar FP16 -> FP32 bits in r3.w0
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn spu_nk_e5BB8_9390(mut ls: [u8], mut gpr: [u32]) {
+    if gpr.len() < E5BB8H_GPR_WORDS {
+        return
+    }
+    let h = gpr[E5BB8H_GPR3_W0] & 0xFFFFu32
+    let sign = (h & 0x8000u32) << 16u32
+    let exp = (h >> 10u32) & 0x1Fu32
+    let mant = (h & 0x03FFu32) << 13u32
+    let exp_bits = if exp != 0u32 { (exp + 112u32) << 23u32 } else { 0u32 }
+    gpr[E5BB8H_GPR3_W0] = sign | exp_bits | mant
+}
+
+// ----------------------------------------------------------------------------
+// 2. spu_nk_e5BB8_9888 -- unpack 3x BE FP16 at LS[r3] -> vec3 FP32 in r3
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn spu_nk_e5BB8_9888(mut ls: [u8], mut gpr: [u32]) {
+    if ls.len() < E5BB8H_LS_SIZE.to_u64() || gpr.len() < E5BB8H_GPR_WORDS {
+        return
+    }
+    let addr = gpr[E5BB8H_GPR3_W0] & E5BB8H_LS_MASK
+    let (h0, h1, h2) = if addr <= E5BB8H_LS_SIZE - 6u32 {
+        let off = addr.to_u64()
+        (
+            std.bytes.load_u16_be(ls, off),
+            std.bytes.load_u16_be(ls, off + 2u64),
+            std.bytes.load_u16_be(ls, off + 4u64),
+        )
+    } else {
+        (
+            e5bb8h_ls_read_u16_be_wrapped(ls, addr),
+            e5bb8h_ls_read_u16_be_wrapped(ls, addr + 2u32),
+            e5bb8h_ls_read_u16_be_wrapped(ls, addr + 4u32),
+        )
+    }
+    let out = e5bb8h_f16x3_to_f32_bits_x4(h0, h1, h2)
+    std.simd.u32x4.store_slice(out, mut gpr, E5BB8H_GPR3_W0)
+}
+
+// ----------------------------------------------------------------------------
+// 3. spu_nk_e5BB8_9640 -- pack vec3 FP32 in r4 -> 3x BE FP16 at LS[r3]
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn spu_nk_e5BB8_9640(mut ls: [u8], mut gpr: [u32]) {
+    if ls.len() < E5BB8H_LS_SIZE.to_u64() || gpr.len() < E5BB8H_GPR_WORDS {
+        return
+    }
+    let addr = gpr[E5BB8H_GPR3_W0] & E5BB8H_LS_MASK
+    let vu = std.simd.u32x4.load_slice(gpr, E5BB8H_GPR4_W0)
+    let vres = e5bb8h_f32x4_to_fp16_bits_x4(vu)
+    let lanes = std.simd.u32x4.to_array(vres)
+    let p0 = (lanes[0] & 0xFFFFu32).to_u16()
+    let p1 = (lanes[1] & 0xFFFFu32).to_u16()
+    let p2 = (lanes[2] & 0xFFFFu32).to_u16()
+    if addr <= E5BB8H_LS_SIZE - 6u32 {
+        let off = addr.to_u64()
+        std.bytes.store_u16_be_slice(mut ls, off, p0)
+        std.bytes.store_u16_be_slice(mut ls, off + 2u64, p1)
+        std.bytes.store_u16_be_slice(mut ls, off + 4u64, p2)
+    } else {
+        e5bb8h_ls_write_u16_be_wrapped(mut ls, addr, p0)
+        e5bb8h_ls_write_u16_be_wrapped(mut ls, addr + 2u32, p1)
+        e5bb8h_ls_write_u16_be_wrapped(mut ls, addr + 4u32, p2)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 4. spu_nk_e5BB8_8E30 -- axis-angle (r4, r5.w0) -> 4x4 rotation at LS[r3]
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn spu_nk_e5BB8_8E30(mut ls: [u8], mut gpr: [u32]) {
+    if ls.len() < E5BB8H_LS_SIZE.to_u64() || gpr.len() < E5BB8H_GPR_WORDS {
+        return
+    }
+    let dst_m = gpr[E5BB8H_GPR3_W0] & E5BB8H_LS_ALIGN16_MASK
+
+    // axis = xfq(gpr[4]) with lane 3 forced to +0.0f.
+    let axis_raw = e5bb8h_xfq_u32x4(std.simd.u32x4.load_slice(gpr, E5BB8H_GPR4_W0))
+    let axis_words = std.simd.u32x4.to_array(axis_raw)
+    let axis = std.simd.f32x4.from_array([
+        std.f32.from_bits(axis_words[0]),
+        std.f32.from_bits(axis_words[1]),
+        std.f32.from_bits(axis_words[2]),
+        0.0f32,
+    ])
+    // angle = xfq(gpr[5].w0 as f32).
+    let ang = std.f32.from_bits(e5bb8h_xfq_bits(gpr[E5BB8H_GPR5_W0]))
+
+    let k_2_pi = std.f32.from_bits(0x3F22F983u32)
+    let k_pi_2_hi = std.f32.from_bits(0x3FC90FD9u32)
+    // The C source writes 7.549789948768648e-8f with a stale /* 0x33A22168 */
+    // comment; the compiled float literal is actually 0x33A22169.
+    let k_pi_2_lo = std.f32.from_bits(0x33A22169u32)
+
+    let scaled = ang * k_2_pi
+    let scaled_neg = (std.f32.to_bits(scaled) & 0x80000000u32) != 0u32
+    let biased = scaled + (if scaled_neg { -0.5f32 } else { 0.5f32 })
+    let q = e5bb8h_f32_to_i32_cvtt(biased)
+    let fq = q.to_f32()
+    let x = std.f32.fma(
+        -fq,
+        k_pi_2_lo,
+        std.f32.fma(-fq, k_pi_2_hi, ang),
+    )
+    let x2 = x * x
+    let x3 = x2 * x
+
+    let c_c3 = std.f32.from_bits(0xBAB24992u32)
+    let c_c2 = std.f32.from_bits(0x3D2AA035u32)
+    let c_c1 = std.f32.from_bits(0xBEFFFFDFu32)
+    let c_s3 = std.f32.from_bits(0xB94C8C6Du32)
+    let c_s2 = std.f32.from_bits(0x3C088342u32)
+    let c_s1 = std.f32.from_bits(0xBE2AAAA1u32)
+    let pc = std.f32.fma(
+        std.f32.fma(std.f32.fma(x2, c_c3, c_c2), x2, c_c1),
+        x2,
+        1.0f32,
+    )
+    let ps = std.f32.fma(
+        std.f32.fma(std.f32.fma(x2, c_s3, c_s2), x2, c_s1),
+        x3,
+        x,
+    )
+
+    let q0 = q.to_u32() & 3u32
+    let q1 = (q0 + 1u32) & 3u32
+    let s0 = if (q0 & 1u32) == 0u32 { ps } else { pc }
+    let s = if (q0 & 2u32) != 0u32 { -s0 } else { s0 }
+    let c0 = if (q1 & 1u32) == 0u32 { ps } else { pc }
+    let c = if (q1 & 2u32) != 0u32 { -c0 } else { c0 }
+
+    let vs = std.simd.f32x4.splat(s)
+    let omc = std.simd.f32x4.splat(1.0f32 - c)
+    let ax_s = std.simd.f32x4.mul(axis, vs)
+    let nax_s = std.simd.f32x4.neg(ax_s)
+    let ax = std.simd.f32x4.to_array(axis)
+    let axs = std.simd.f32x4.to_array(ax_s)
+    let naxs = std.simd.f32x4.to_array(nax_s)
+
+    // Skew + diagonal basis, with lane 3 kept at exact +0.0f.
+    let b0 = std.simd.f32x4.from_array([c, axs[2], naxs[1], 0.0f32])
+    let b1 = std.simd.f32x4.from_array([naxs[2], c, axs[0], 0.0f32])
+    let b2 = std.simd.f32x4.from_array([axs[1], naxs[0], c, 0.0f32])
+
+    let ax_x = std.simd.f32x4.splat(ax[0])
+    let ax_y = std.simd.f32x4.splat(ax[1])
+    let ax_z = std.simd.f32x4.splat(ax[2])
+    let r0 = std.simd.f32x4.fma(std.simd.f32x4.mul(axis, ax_x), omc, b0)
+    let r1 = std.simd.f32x4.fma(std.simd.f32x4.mul(axis, ax_y), omc, b1)
+    let r2 = std.simd.f32x4.fma(std.simd.f32x4.mul(axis, ax_z), omc, b2)
+    let r3 = std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+
+    // Each 16-byte row wraps independently modulo 256 KiB, matching both the
+    // contiguous fast path and the aligned-wrap slow path of the C kernel.
+    e5bb8h_ls_store_f32x4_be(mut ls, dst_m + 0x00u32, r0)
+    e5bb8h_ls_store_f32x4_be(mut ls, dst_m + 0x10u32, r1)
+    e5bb8h_ls_store_f32x4_be(mut ls, dst_m + 0x20u32, r2)
+    e5bb8h_ls_store_f32x4_be(mut ls, dst_m + 0x30u32, r3)
+}

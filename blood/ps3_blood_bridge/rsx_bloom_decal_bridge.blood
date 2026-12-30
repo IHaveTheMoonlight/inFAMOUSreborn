@@ -1,0 +1,383 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable HDR bloom
+// pyramid, OBB decal projector/clipper/angle fade, normal-compression,
+// shadow-map and contrast-adaptive sharpening kernels in ps3_rsx_backend.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_rsx_fx_fast_kernel_addr() and call them directly on the hot path.
+//
+// Slot map (0..11):
+//   0  HDR bloom soft-knee prefilter (RGB32F)
+//   1  Karis-weighted 2x2 bloom downsample (RGB32F)
+//   2  bilinear / tent bloom upsample with additive blend (RGB32F)
+//   3  radial chromatic aberration row split (RGBA8)
+//   4  OBB decal UV projection batch
+//   5  3D Sutherland-Hodgman convex polygon plane clipper
+//   6  normal-angle decal fade batch
+//   7  octahedral normal encode (3x f32 -> 2x i16 SNORM16)
+//   8  octahedral normal decode (2x i16 SNORM16 -> 3x f32)
+//   9  texel-snapped orthographic shadow projection matrix
+//  10  shadow-caster AABB batch culling
+//  11  contrast-adaptive unsharp-mask RGBA8 scanline
+// ============================================================================
+
+extern service RsxBloomDecalFastKernels {
+    @c_symbol("blood_rsx7_bloom_prefilter_fast")
+    fn bloom_prefilter_fast() -> std.ffi.CFn<fn([f32], u32, f32, f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx7_bloom_downsample_karis_fast")
+    fn bloom_downsample_karis_fast() -> std.ffi.CFn<fn([f32], u32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx7_bloom_upsample_tent_add_fast")
+    fn bloom_upsample_tent_add_fast() -> std.ffi.CFn<fn([f32], u32, u32, mut [f32], u32, u32, f32) -> i32>
+    @c_symbol("blood_rsx7_chromatic_aberration_row_fast")
+    fn chromatic_aberration_row_fast() -> std.ffi.CFn<fn([u8], u32, i32, mut [u8]) -> i32>
+    @c_symbol("blood_rsx7_obb_project_uv_batch_fast")
+    fn obb_project_uv_batch_fast() -> std.ffi.CFn<fn([f32], u32, [f32], mut [u8], mut [f32]) -> i32>
+    @c_symbol("blood_rsx7_clip_poly_plane_3d_fast")
+    fn clip_poly_plane_3d_fast() -> std.ffi.CFn<fn([f32], u32, [f32], mut [f32], u32) -> i32>
+    @c_symbol("blood_rsx7_decal_angle_fade_batch_fast")
+    fn decal_angle_fade_batch_fast() -> std.ffi.CFn<fn([f32], u32, [f32], f32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx7_oct_encode_normals_fast")
+    fn oct_encode_normals_fast() -> std.ffi.CFn<fn([f32], u32, mut [i16]) -> i32>
+    @c_symbol("blood_rsx7_oct_decode_normals_fast")
+    fn oct_decode_normals_fast() -> std.ffi.CFn<fn([i16], u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx7_ortho_texel_snap_fast")
+    fn ortho_texel_snap_fast() -> std.ffi.CFn<fn([f32], [f32], u32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx7_cull_shadow_casters_fast")
+    fn cull_shadow_casters_fast() -> std.ffi.CFn<fn([f32], [f32], [f32], [f32], u32, mut [u8]) -> i32>
+    @c_symbol("blood_rsx7_unsharp_mask_row_fast")
+    fn unsharp_mask_row_fast() -> std.ffi.CFn<fn([u8], [u8], [u8], u32, f32, mut [u8]) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// Slot 0: HDR bloom soft-knee prefilter over RGB32F pixels.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx7_bloom_prefilter_fast", signal_safe: true)
+pub fn rsx7_br_bloom_prefilter_fast(
+    src_rgb: [f32],
+    pixel_count: u32,
+    threshold: f32,
+    knee: f32,
+    max_clamp: f32,
+    mut dst_rgb: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_bloom_prefilter_rgb32f(
+        src_rgb,
+        pixel_count,
+        threshold,
+        knee,
+        max_clamp,
+        mut dst_rgb,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 1: Karis-weighted 2x2 bloom downsample over RGB32F pixels.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx7_bloom_downsample_karis_fast", signal_safe: true)
+pub fn rsx7_br_bloom_downsample_karis_fast(
+    src_rgb: [f32],
+    src_w: u32,
+    src_h: u32,
+    mut dst_rgb: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_bloom_downsample_karis_rgb32f(
+        src_rgb,
+        src_w,
+        src_h,
+        mut dst_rgb,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 2: bilinear / tent bloom upsample with additive blend (RGB32F).
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx7_bloom_upsample_tent_add_fast", signal_safe: true)
+pub fn rsx7_br_bloom_upsample_tent_add_fast(
+    low_rgb: [f32],
+    low_w: u32,
+    low_h: u32,
+    mut high_rgb: [f32],
+    high_w: u32,
+    high_h: u32,
+    intensity: f32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_bloom_upsample_tent_add_rgb32f(
+        low_rgb,
+        low_w,
+        low_h,
+        mut high_rgb,
+        high_w,
+        high_h,
+        intensity,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 3: radial chromatic aberration row split for packed RGBA8 pixels.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx7_chromatic_aberration_row_fast", signal_safe: true)
+pub fn rsx7_br_chromatic_aberration_row_fast(
+    src_row: [u8],
+    width: u32,
+    shift_px: i32,
+    mut dst_row: [u8],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_chromatic_aberration_row_rgba8(
+        src_row,
+        width,
+        shift_px,
+        mut dst_row,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 4: OBB decal UV projection batch.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx7_obb_project_uv_batch_fast", signal_safe: true)
+pub fn rsx7_br_obb_project_uv_batch_fast(
+    pts3: [f32],
+    count: u32,
+    inv_mat12: [f32],
+    mut out_inside: [u8],
+    mut out_uv2: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_obb_project_uv_batch(
+        pts3,
+        count,
+        inv_mat12,
+        mut out_inside,
+        mut out_uv2,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 5: Sutherland-Hodgman 3D convex polygon plane clipper.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx7_clip_poly_plane_3d_fast", signal_safe: true)
+pub fn rsx7_br_clip_poly_plane_3d_fast(
+    in_pts3: [f32],
+    in_count: u32,
+    plane4: [f32],
+    mut out_pts3: [f32],
+    max_out: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_clip_poly_plane_3d(
+        in_pts3,
+        in_count,
+        plane4,
+        mut out_pts3,
+        max_out,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 6: normal-angle decal fade batch.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx7_decal_angle_fade_batch_fast", signal_safe: true)
+pub fn rsx7_br_decal_angle_fade_batch_fast(
+    surf_n3: [f32],
+    count: u32,
+    decal_n3: [f32],
+    cos_outer: f32,
+    cos_inner: f32,
+    mut out_fade: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_decal_angle_fade_batch(
+        surf_n3,
+        count,
+        decal_n3,
+        cos_outer,
+        cos_inner,
+        mut out_fade,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 7: octahedral normal encoding (3x f32 -> 2x i16 SNORM16).
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx7_oct_encode_normals_fast", signal_safe: true)
+pub fn rsx7_br_oct_encode_normals_fast(
+    normals_xyz: [f32],
+    count: u32,
+    mut out_xy_i16: [i16],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_oct_encode_normals_sn16(
+        normals_xyz,
+        count,
+        mut out_xy_i16,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 8: octahedral normal decoding (2x i16 SNORM16 -> 3x f32).
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx7_oct_decode_normals_fast", signal_safe: true)
+pub fn rsx7_br_oct_decode_normals_fast(
+    in_xy_i16: [i16],
+    count: u32,
+    mut out_xyz: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_oct_decode_normals_sn16(
+        in_xy_i16,
+        count,
+        mut out_xyz,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 9: texel-snapped orthographic shadow projection matrix ([0..1] depth).
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx7_ortho_texel_snap_fast", signal_safe: true)
+pub fn rsx7_br_ortho_texel_snap_fast(
+    min_xyz: [f32],
+    max_xyz: [f32],
+    map_res: u32,
+    mut out_mat16: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_ortho_texel_snap_mat4(
+        min_xyz,
+        max_xyz,
+        map_res,
+        mut out_mat16,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 10: shadow-caster AABB batch culling against a light-space box.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx7_cull_shadow_casters_fast", signal_safe: true)
+pub fn rsx7_br_cull_shadow_casters_fast(
+    light_min3: [f32],
+    light_max3: [f32],
+    caster_min_xyz: [f32],
+    caster_max_xyz: [f32],
+    count: u32,
+    mut out_vis: [u8],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_cull_shadow_casters_batch(
+        light_min3,
+        light_max3,
+        caster_min_xyz,
+        caster_max_xyz,
+        count,
+        mut out_vis,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Slot 11: contrast-adaptive unsharp-mask RGBA8 scanline pass.
+// ----------------------------------------------------------------------------
+@c_fn("blood_rsx7_unsharp_mask_row_fast", signal_safe: true)
+pub fn rsx7_br_unsharp_mask_row_fast(
+    prev_row: [u8],
+    cur_row: [u8],
+    next_row: [u8],
+    width: u32,
+    strength: f32,
+    mut out_row: [u8],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_unsharp_mask_rgba8_row(
+        prev_row,
+        cur_row,
+        next_row,
+        width,
+        strength,
+        mut out_row,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Raw C function pointer lookup for C/C++ callers (fetch once at init).
+// ----------------------------------------------------------------------------
+@export("blood_rsx_fx_fast_kernel_addr")
+pub fn blood_rsx_fx_fast_kernel_addr(slot: u32) -> u64 needs { RsxBloomDecalFastKernels } {
+    match slot {
+        0u32 => RsxBloomDecalFastKernels.bloom_prefilter_fast().raw(),
+        1u32 => RsxBloomDecalFastKernels.bloom_downsample_karis_fast().raw(),
+        2u32 => RsxBloomDecalFastKernels.bloom_upsample_tent_add_fast().raw(),
+        3u32 => RsxBloomDecalFastKernels.chromatic_aberration_row_fast().raw(),
+        4u32 => RsxBloomDecalFastKernels.obb_project_uv_batch_fast().raw(),
+        5u32 => RsxBloomDecalFastKernels.clip_poly_plane_3d_fast().raw(),
+        6u32 => RsxBloomDecalFastKernels.decal_angle_fade_batch_fast().raw(),
+        7u32 => RsxBloomDecalFastKernels.oct_encode_normals_fast().raw(),
+        8u32 => RsxBloomDecalFastKernels.oct_decode_normals_fast().raw(),
+        9u32 => RsxBloomDecalFastKernels.ortho_texel_snap_fast().raw(),
+        10u32 => RsxBloomDecalFastKernels.cull_shadow_casters_fast().raw(),
+        11u32 => RsxBloomDecalFastKernels.unsharp_mask_row_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_rsx_fx_fast_kernel_count")
+pub fn blood_rsx_fx_fast_kernel_count() -> u32 {
+    12u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "rsx_bloom_decal_bridge kernel count and addr table" {
+    assert blood_rsx_fx_fast_kernel_count() == 12u32
+    provide { RsxBloomDecalFastKernels } {
+        for s in 0u32..12u32 {
+            assert blood_rsx_fx_fast_kernel_addr(s) != 0u64
+        }
+        assert blood_rsx_fx_fast_kernel_addr(12u32) == 0u64
+        assert blood_rsx_fx_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "rsx_bloom_decal_bridge smoke decal angle fade and chromatic aberration" {
+    // Slot 6 wrapper: decal fade maps dot 1.0 -> 1, 0.5 -> 0.5, 0.25 -> 0.
+    let decal_n: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let surf_n: [f32; 9] = [
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.5f32,
+        0.0f32, 0.0f32, 0.25f32,
+    ]
+    let fade: [f32; 3] = [-1.0f32; 3]
+    assert rsx7_br_decal_angle_fade_batch_fast(
+        surf_n,
+        3u32,
+        decal_n,
+        0.25f32,
+        0.75f32,
+        mut fade,
+    ) == 3i32
+    assert fade[0] == 1.0f32
+    assert fade[1] == 0.5f32
+    assert fade[2] == 0.0f32
+
+    // Slot 3 wrapper: shift +2 moves R left (x + 2) and B right (x - 2)
+    // with edge clamping, leaving G and A untouched.
+    let src: [u8; 20] = [
+        100u8, 120u8, 140u8, 160u8,
+        101u8, 121u8, 141u8, 161u8,
+        102u8, 122u8, 142u8, 162u8,
+        103u8, 123u8, 143u8, 163u8,
+        104u8, 124u8, 144u8, 164u8,
+    ]
+    let dst: [u8; 20] = [0u8; 20]
+    assert rsx7_br_chromatic_aberration_row_fast(
+        src,
+        5u32,
+        2i32,
+        mut dst,
+    ) == 5i32
+    assert dst[0] == 102u8
+    assert dst[1] == 120u8
+    assert dst[2] == 140u8
+    assert dst[3] == 160u8
+    assert dst[8] == 104u8
+    assert dst[9] == 122u8
+    assert dst[10] == 140u8
+    assert dst[11] == 162u8
+    assert dst[16] == 104u8
+    assert dst[17] == 124u8
+    assert dst[18] == 142u8
+    assert dst[19] == 164u8
+}

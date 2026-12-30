@@ -1,0 +1,473 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for mesh_skin_dualquat_fast
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn dqs_t_nan() -> f32 {
+    std.f32.from_bits(0x7FC00000u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn dqs_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) {
+        return false
+    }
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn dqs_t_all_f32_eq(buf: [f32], expected: f32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != expected {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dqs_t_zero_alloc_to_dualquat(
+    qt7: [f32],
+    mut out_dq8: [f32],
+    count: u32,
+) -> i32 {
+    native_rsx_quat_trans_to_dualquat_batch(qt7, mut out_dq8, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dqs_t_zero_alloc_skin(
+    pos_xyz: [f32],
+    norm_xyz: [f32],
+    bone_idx4: [u16],
+    bone_w4: [f32],
+    bone_dq8: [f32],
+    bone_count: u32,
+    mut out_pos_xyz: [f32],
+    mut out_norm_xyz: [f32],
+    vert_count: u32,
+) -> i32 {
+    native_rsx_skin_dualquat_4bone_batch(
+        pos_xyz,
+        norm_xyz,
+        bone_idx4,
+        bone_w4,
+        bone_dq8,
+        bone_count,
+        mut out_pos_xyz,
+        mut out_norm_xyz,
+        vert_count,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dqs_t_zero_alloc_slerp(
+    qa4: [f32],
+    qb4: [f32],
+    t: f32,
+    mut out4: [f32],
+    count: u32,
+) -> i32 {
+    native_rsx_quat_slerp_batch(qa4, qb4, t, mut out4, count)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1 & 2: identity dual-quat + pure translation preserves normals and
+// shifts positions exactly.
+// ----------------------------------------------------------------------------
+test "mesh_skin_dualquat identity + pure translation shifts positions exactly" {
+    // Identity rotation with translation (3, -4, 5).
+    let qt: [f32; 7] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 3.0f32, -4.0f32, 5.0f32]
+    let dq: [f32; 8] = [-99.0f32; 8]
+    assert native_rsx_quat_trans_to_dualquat_batch(qt, mut dq, 1u32) == 1i32
+
+    // Real part is identity, dual part is half the pure translation quaternion.
+    assert dq[0] == 0.0f32
+    assert dq[1] == 0.0f32
+    assert dq[2] == 0.0f32
+    assert dq[3] == 1.0f32
+    assert dqs_t_approx(dq[4], 1.5f32, 1e-6f32)
+    assert dqs_t_approx(dq[5], -2.0f32, 1e-6f32)
+    assert dqs_t_approx(dq[6], 2.5f32, 1e-6f32)
+    assert dqs_t_approx(dq[7], 0.0f32, 1e-6f32)
+
+    let pos: [f32; 6] = [
+        1.0f32, 2.0f32, 3.0f32,
+        -5.0f32, 0.5f32, 10.0f32,
+    ]
+    let norm: [f32; 6] = [
+        0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+    ]
+    let idx: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    let wts: [f32; 8] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let out_pos: [f32; 6] = [-77.0f32; 6]
+    let out_norm: [f32; 6] = [-77.0f32; 6]
+    assert native_rsx_skin_dualquat_4bone_batch(
+        pos, norm, idx, wts, dq, 1u32, mut out_pos, mut out_norm, 2u32,
+    ) == 2i32
+
+    // Exact position shift.
+    assert out_pos[0] == 4.0f32
+    assert out_pos[1] == -2.0f32
+    assert out_pos[2] == 8.0f32
+    assert out_pos[3] == -2.0f32
+    assert out_pos[4] == -3.5f32
+    assert out_pos[5] == 15.0f32
+
+    // Normals are preserved exactly under identity rotation.
+    assert out_norm[0] == 0.0f32
+    assert out_norm[1] == 0.0f32
+    assert out_norm[2] == 1.0f32
+    assert out_norm[3] == 1.0f32
+    assert out_norm[4] == 0.0f32
+    assert out_norm[5] == 0.0f32
+
+    // NaN quaternion falls back to identity; NaN translation component -> 0.
+    let qt_nan: [f32; 7] = [
+        dqs_t_nan(), 0.0f32, 0.0f32, 0.0f32,
+        dqs_t_nan(), 2.0f32, 3.0f32,
+    ]
+    let dq_nan: [f32; 8] = [-99.0f32; 8]
+    assert native_rsx_quat_trans_to_dualquat_batch(qt_nan, mut dq_nan, 1u32) == 1i32
+    assert dq_nan[0] == 0.0f32
+    assert dq_nan[1] == 0.0f32
+    assert dq_nan[2] == 0.0f32
+    assert dq_nan[3] == 1.0f32
+    assert dqs_t_approx(dq_nan[4], 0.0f32, 1e-6f32)
+    assert dqs_t_approx(dq_nan[5], 1.0f32, 1e-6f32)
+    assert dqs_t_approx(dq_nan[6], 1.5f32, 1e-6f32)
+    assert dqs_t_approx(dq_nan[7], 0.0f32, 1e-6f32)
+
+    // Zero-length quaternion also falls back to identity.
+    let qt_zero: [f32; 7] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    let dq_zero: [f32; 8] = [-99.0f32; 8]
+    assert native_rsx_quat_trans_to_dualquat_batch(qt_zero, mut dq_zero, 1u32) == 1i32
+    assert dq_zero[3] == 1.0f32
+    assert dqs_t_approx(dq_zero[4], 0.5f32, 1e-6f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 90-degree Z rotation + translation matches the exact rigid
+// transform for both positions and normals.
+// ----------------------------------------------------------------------------
+test "mesh_skin_dualquat 90deg Z rotation + translation matches rigid transform" {
+    let s = 0.70710678f32
+    // +90 deg about Z: q = (0, 0, sin45, cos45); t = (10, 20, 30).
+    let qt: [f32; 7] = [0.0f32, 0.0f32, s, s, 10.0f32, 20.0f32, 30.0f32]
+    let dq: [f32; 8] = [0.0f32; 8]
+    assert native_rsx_quat_trans_to_dualquat_batch(qt, mut dq, 1u32) == 1i32
+
+    let pos: [f32; 9] = [
+        1.0f32, 0.0f32, 0.0f32,
+        2.0f32, 3.0f32, -4.0f32,
+        0.0f32, -5.0f32, 7.0f32,
+    ]
+    let norm: [f32; 9] = [
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+    ]
+    let idx: [u16; 12] = [
+        0u16, 0u16, 0u16, 0u16,
+        0u16, 0u16, 0u16, 0u16,
+        0u16, 0u16, 0u16, 0u16,
+    ]
+    let wts: [f32; 12] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    let out_pos: [f32; 9] = [-99.0f32; 9]
+    let out_norm: [f32; 9] = [-99.0f32; 9]
+    assert native_rsx_skin_dualquat_4bone_batch(
+        pos, norm, idx, wts, dq, 1u32, mut out_pos, mut out_norm, 3u32,
+    ) == 3i32
+
+    // (x, y, z) -> (-y, x, z) + (10, 20, 30).
+    assert dqs_t_approx(out_pos[0], 10.0f32, 1e-5f32)
+    assert dqs_t_approx(out_pos[1], 21.0f32, 1e-5f32)
+    assert dqs_t_approx(out_pos[2], 30.0f32, 1e-5f32)
+
+    assert dqs_t_approx(out_pos[3], 7.0f32, 1e-5f32)
+    assert dqs_t_approx(out_pos[4], 22.0f32, 1e-5f32)
+    assert dqs_t_approx(out_pos[5], 26.0f32, 1e-5f32)
+
+    assert dqs_t_approx(out_pos[6], 15.0f32, 1e-5f32)
+    assert dqs_t_approx(out_pos[7], 20.0f32, 1e-5f32)
+    assert dqs_t_approx(out_pos[8], 37.0f32, 1e-5f32)
+
+    // Normals: +X -> +Y, +Y -> -X, +Z -> +Z.
+    assert dqs_t_approx(out_norm[0], 0.0f32, 1e-5f32)
+    assert dqs_t_approx(out_norm[1], 1.0f32, 1e-5f32)
+    assert dqs_t_approx(out_norm[2], 0.0f32, 1e-5f32)
+
+    assert dqs_t_approx(out_norm[3], -1.0f32, 1e-5f32)
+    assert dqs_t_approx(out_norm[4], 0.0f32, 1e-5f32)
+    assert dqs_t_approx(out_norm[5], 0.0f32, 1e-5f32)
+
+    assert dqs_t_approx(out_norm[6], 0.0f32, 1e-5f32)
+    assert dqs_t_approx(out_norm[7], 0.0f32, 1e-5f32)
+    assert dqs_t_approx(out_norm[8], 1.0f32, 1e-5f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 2-bone 50/50 blend with opposite-sign hemisphere (-q vs +q)
+// follows the shortest path instead of collapsing to identity.
+// ----------------------------------------------------------------------------
+test "mesh_skin_dualquat 2-bone opposite hemisphere shortest path" {
+    let s = 0.70710678f32
+    // Bone 0: identity. Bone 1: -(90 deg Z) = (0, 0, -s, -s).
+    // dot(qr0, qr1) = -s < 0 so w1 is negated, giving the +45 deg midpoint.
+    let bones: [f32; 16] = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, -s, -s, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    let pos: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let norm: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let idx: [u16; 4] = [0u16, 1u16, 0u16, 0u16]
+    let wts: [f32; 4] = [0.5f32, 0.5f32, 0.0f32, 0.0f32]
+    let out_pos: [f32; 3] = [-99.0f32; 3]
+    let out_norm: [f32; 3] = [-99.0f32; 3]
+    assert native_rsx_skin_dualquat_4bone_batch(
+        pos, norm, idx, wts, bones, 2u32, mut out_pos, mut out_norm, 1u32,
+    ) == 1i32
+
+    // Rotating (1,0,0) by 45 deg about Z yields (cos45, sin45, 0).
+    assert dqs_t_approx(out_pos[0], 0.70710678f32, 1e-5f32)
+    assert dqs_t_approx(out_pos[1], 0.70710678f32, 1e-5f32)
+    assert dqs_t_approx(out_pos[2], 0.0f32, 1e-5f32)
+    assert dqs_t_approx(out_norm[0], 0.70710678f32, 1e-5f32)
+    assert dqs_t_approx(out_norm[1], 0.70710678f32, 1e-5f32)
+    assert dqs_t_approx(out_norm[2], 0.0f32, 1e-5f32)
+    // Explicitly not collapsed to identity.
+    assert !dqs_t_approx(out_pos[0], 1.0f32, 1e-3f32)
+
+    // Same rotation represented as +q and -q with 50/50 weights must yield the
+    // full 90 deg rotation, not identity.
+    let bones_same: [f32; 16] = [
+        0.0f32, 0.0f32, s, s, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, -s, -s, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    let out_pos2: [f32; 3] = [-99.0f32; 3]
+    let out_norm2: [f32; 3] = [-99.0f32; 3]
+    assert native_rsx_skin_dualquat_4bone_batch(
+        pos, norm, idx, wts, bones_same, 2u32, mut out_pos2, mut out_norm2, 1u32,
+    ) == 1i32
+    assert dqs_t_approx(out_pos2[0], 0.0f32, 1e-5f32)
+    assert dqs_t_approx(out_pos2[1], 1.0f32, 1e-5f32)
+    assert dqs_t_approx(out_pos2[2], 0.0f32, 1e-5f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: SLERP endpoints, 45-degree midpoint, opposite-sign shortest path,
+// clamping and invalid t rejection.
+// ----------------------------------------------------------------------------
+test "mesh_skin_dualquat slerp endpoints midpoint and shortest path" {
+    let s = 0.70710678f32
+    let qa: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let qb: [f32; 4] = [0.0f32, 0.0f32, s, s]
+    let out: [f32; 4] = [-99.0f32; 4]
+
+    // t = 0 returns qa.
+    assert native_rsx_quat_slerp_batch(qa, qb, 0.0f32, mut out, 1u32) == 1i32
+    assert dqs_t_approx(out[0], 0.0f32, 1e-5f32)
+    assert dqs_t_approx(out[1], 0.0f32, 1e-5f32)
+    assert dqs_t_approx(out[2], 0.0f32, 1e-5f32)
+    assert dqs_t_approx(out[3], 1.0f32, 1e-5f32)
+
+    // t = 1 returns qb.
+    assert native_rsx_quat_slerp_batch(qa, qb, 1.0f32, mut out, 1u32) == 1i32
+    assert dqs_t_approx(out[0], 0.0f32, 1e-5f32)
+    assert dqs_t_approx(out[1], 0.0f32, 1e-5f32)
+    assert dqs_t_approx(out[2], s, 1e-5f32)
+    assert dqs_t_approx(out[3], s, 1e-5f32)
+
+    // t = 0.5 is the 45-degree midpoint: (0, 0, sin22.5, cos22.5).
+    assert native_rsx_quat_slerp_batch(qa, qb, 0.5f32, mut out, 1u32) == 1i32
+    assert dqs_t_approx(out[0], 0.0f32, 1e-5f32)
+    assert dqs_t_approx(out[1], 0.0f32, 1e-5f32)
+    assert dqs_t_approx(out[2], 0.38268343f32, 1e-5f32)
+    assert dqs_t_approx(out[3], 0.92387953f32, 1e-5f32)
+
+    // Opposite-sign hemisphere: qb = -(90 deg Z). Shortest path flips qb.
+    let qb_neg: [f32; 4] = [0.0f32, 0.0f32, -s, -s]
+    assert native_rsx_quat_slerp_batch(qa, qb_neg, 0.5f32, mut out, 1u32) == 1i32
+    assert dqs_t_approx(out[2], 0.38268343f32, 1e-5f32)
+    assert dqs_t_approx(out[3], 0.92387953f32, 1e-5f32)
+
+    // t = 1 with opposite-sign qb returns the flipped +90 deg quaternion.
+    assert native_rsx_quat_slerp_batch(qa, qb_neg, 1.0f32, mut out, 1u32) == 1i32
+    assert dqs_t_approx(out[2], s, 1e-5f32)
+    assert dqs_t_approx(out[3], s, 1e-5f32)
+
+    // t is clamped to [0, 1].
+    assert native_rsx_quat_slerp_batch(qa, qb, -0.5f32, mut out, 1u32) == 1i32
+    assert dqs_t_approx(out[2], 0.0f32, 1e-5f32)
+    assert dqs_t_approx(out[3], 1.0f32, 1e-5f32)
+    assert native_rsx_quat_slerp_batch(qa, qb, 1.5f32, mut out, 1u32) == 1i32
+    assert dqs_t_approx(out[2], s, 1e-5f32)
+    assert dqs_t_approx(out[3], s, 1e-5f32)
+
+    // Non-unit inputs are normalized before interpolation.
+    let qa_scaled: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 3.0f32]
+    let qb_scaled: [f32; 4] = [0.0f32, 0.0f32, 2.0f32 * s, 2.0f32 * s]
+    assert native_rsx_quat_slerp_batch(qa_scaled, qb_scaled, 0.5f32, mut out, 1u32) == 1i32
+    assert dqs_t_approx(out[2], 0.38268343f32, 1e-5f32)
+    assert dqs_t_approx(out[3], 0.92387953f32, 1e-5f32)
+}
+
+// ----------------------------------------------------------------------------
+// OOB bone index and invalid slice / NaN parameter rejection must leave all
+// output buffers untouched.
+// ----------------------------------------------------------------------------
+test "mesh_skin_dualquat rejects OOB indices and invalid slices atomically" {
+    let s = 0.70710678f32
+    let bones: [f32; 16] = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, s, s, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    let pos: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let norm: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let ok_idx: [u16; 4] = [0u16, 1u16, 0u16, 0u16]
+    let ok_w: [f32; 4] = [0.5f32, 0.5f32, 0.0f32, 0.0f32]
+    let guard_pos: [f32; 3] = [42.0f32, 43.0f32, 44.0f32]
+    let guard_norm: [f32; 3] = [45.0f32, 46.0f32, 47.0f32]
+
+    // OOB bone index in slot 0 / 1 / 2 / 3.
+    let bad_idx0: [u16; 4] = [2u16, 1u16, 0u16, 0u16]
+    let bad_idx1: [u16; 4] = [0u16, 2u16, 0u16, 0u16]
+    let bad_idx2: [u16; 4] = [0u16, 1u16, 0xFFFFu16, 0u16]
+    let bad_idx3: [u16; 4] = [0u16, 1u16, 0u16, 7u16]
+    assert native_rsx_skin_dualquat_4bone_batch(
+        pos, norm, bad_idx0, ok_w, bones, 2u32, mut guard_pos, mut guard_norm, 1u32,
+    ) == -1i32
+    assert native_rsx_skin_dualquat_4bone_batch(
+        pos, norm, bad_idx1, ok_w, bones, 2u32, mut guard_pos, mut guard_norm, 1u32,
+    ) == -1i32
+    assert native_rsx_skin_dualquat_4bone_batch(
+        pos, norm, bad_idx2, ok_w, bones, 2u32, mut guard_pos, mut guard_norm, 1u32,
+    ) == -1i32
+    assert native_rsx_skin_dualquat_4bone_batch(
+        pos, norm, bad_idx3, ok_w, bones, 2u32, mut guard_pos, mut guard_norm, 1u32,
+    ) == -1i32
+
+    // bone_count == 0 rejects even index 0.
+    let zero_idx: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+    assert native_rsx_skin_dualquat_4bone_batch(
+        pos, norm, zero_idx, ok_w, bones, 0u32, mut guard_pos, mut guard_norm, 1u32,
+    ) == -1i32
+
+    // Short input / output slices.
+    let short2: [f32; 2] = [0.0f32, 0.0f32]
+    let short3_idx: [u16; 3] = [0u16, 1u16, 0u16]
+    let short3_w: [f32; 3] = [0.5f32, 0.5f32, 0.0f32]
+    let short_bones: [f32; 15] = [0.0f32; 15]
+    assert native_rsx_skin_dualquat_4bone_batch(
+        short2, norm, ok_idx, ok_w, bones, 2u32, mut guard_pos, mut guard_norm, 1u32,
+    ) == -1i32
+    assert native_rsx_skin_dualquat_4bone_batch(
+        pos, short2, ok_idx, ok_w, bones, 2u32, mut guard_pos, mut guard_norm, 1u32,
+    ) == -1i32
+    assert native_rsx_skin_dualquat_4bone_batch(
+        pos, norm, short3_idx, ok_w, bones, 2u32, mut guard_pos, mut guard_norm, 1u32,
+    ) == -1i32
+    assert native_rsx_skin_dualquat_4bone_batch(
+        pos, norm, ok_idx, short3_w, bones, 2u32, mut guard_pos, mut guard_norm, 1u32,
+    ) == -1i32
+    assert native_rsx_skin_dualquat_4bone_batch(
+        pos, norm, ok_idx, ok_w, short_bones, 2u32, mut guard_pos, mut guard_norm, 1u32,
+    ) == -1i32
+    assert native_rsx_skin_dualquat_4bone_batch(
+        pos, norm, ok_idx, ok_w, bones, 2u32, mut short2, mut guard_norm, 1u32,
+    ) == -1i32
+    assert native_rsx_skin_dualquat_4bone_batch(
+        pos, norm, ok_idx, ok_w, bones, 2u32, mut guard_pos, mut short2, 1u32,
+    ) == -1i32
+
+    // vert_count beyond i32 return range.
+    assert native_rsx_skin_dualquat_4bone_batch(
+        pos, norm, ok_idx, ok_w, bones, 2u32, mut guard_pos, mut guard_norm, 0x80000000u32,
+    ) == -1i32
+
+    // All rejected calls left the guard buffers untouched.
+    assert guard_pos[0] == 42.0f32
+    assert guard_pos[1] == 43.0f32
+    assert guard_pos[2] == 44.0f32
+    assert guard_norm[0] == 45.0f32
+    assert guard_norm[1] == 46.0f32
+    assert guard_norm[2] == 47.0f32
+
+    // Kernel 1: short qt7 / out_dq8 slices reject without writes.
+    let qt: [f32; 7] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 2.0f32, 3.0f32]
+    let qt_short: [f32; 6] = [0.0f32; 6]
+    let dq_guard: [f32; 8] = [9.0f32; 8]
+    assert native_rsx_quat_trans_to_dualquat_batch(qt_short, mut dq_guard, 1u32) == -1i32
+    let dq_short: [f32; 7] = [9.0f32; 7]
+    assert native_rsx_quat_trans_to_dualquat_batch(qt, mut dq_short, 1u32) == -1i32
+    assert native_rsx_quat_trans_to_dualquat_batch(qt, mut dq_guard, 0x80000000u32) == -1i32
+    assert dqs_t_all_f32_eq(dq_guard, 9.0f32)
+    assert dqs_t_all_f32_eq(dq_short, 9.0f32)
+
+    // Kernel 3: NaN / infinite t reject without writes; short slices reject.
+    let qa: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let qb: [f32; 4] = [0.0f32, 0.0f32, s, s]
+    let slerp_guard: [f32; 4] = [11.0f32, 12.0f32, 13.0f32, 14.0f32]
+    assert native_rsx_quat_slerp_batch(qa, qb, dqs_t_nan(), mut slerp_guard, 1u32) == -1i32
+    assert native_rsx_quat_slerp_batch(qa, qb, std.f32.INFINITY, mut slerp_guard, 1u32) == -1i32
+    assert native_rsx_quat_slerp_batch(qa, qb, std.f32.NEG_INFINITY, mut slerp_guard, 1u32) == -1i32
+    let qa_short: [f32; 3] = [0.0f32; 3]
+    let qb_short: [f32; 3] = [0.0f32; 3]
+    let out_short: [f32; 3] = [11.0f32; 3]
+    assert native_rsx_quat_slerp_batch(qa_short, qb, 0.5f32, mut slerp_guard, 1u32) == -1i32
+    assert native_rsx_quat_slerp_batch(qa, qb_short, 0.5f32, mut slerp_guard, 1u32) == -1i32
+    assert native_rsx_quat_slerp_batch(qa, qb, 0.5f32, mut out_short, 1u32) == -1i32
+    assert native_rsx_quat_slerp_batch(qa, qb, 0.5f32, mut slerp_guard, 0x80000000u32) == -1i32
+    assert slerp_guard[0] == 11.0f32
+    assert slerp_guard[1] == 12.0f32
+    assert slerp_guard[2] == 13.0f32
+    assert slerp_guard[3] == 14.0f32
+    assert dqs_t_all_f32_eq(out_short, 11.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+test "mesh_skin_dualquat kernels run under @budget(max_heap_allocs: 0)" {
+    let s = 0.70710678f32
+    let qt: [f32; 7] = [0.0f32, 0.0f32, s, s, 4.0f32, 5.0f32, 6.0f32]
+    let dq: [f32; 8] = [0.0f32; 8]
+    assert dqs_t_zero_alloc_to_dualquat(qt, mut dq, 1u32) == 1i32
+    assert dqs_t_approx(dq[3], s, 1e-6f32)
+    assert dqs_t_approx(dq[2], s, 1e-6f32)
+
+    let pos: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let norm: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+    let idx: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+    let wts: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let out_pos: [f32; 3] = [0.0f32; 3]
+    let out_norm: [f32; 3] = [0.0f32; 3]
+    assert dqs_t_zero_alloc_skin(
+        pos, norm, idx, wts, dq, 1u32, mut out_pos, mut out_norm, 1u32,
+    ) == 1i32
+    // 90 deg Z: (1,0,0) -> (0,1,0) + (4,5,6).
+    assert dqs_t_approx(out_pos[0], 4.0f32, 1e-5f32)
+    assert dqs_t_approx(out_pos[1], 6.0f32, 1e-5f32)
+    assert dqs_t_approx(out_pos[2], 6.0f32, 1e-5f32)
+    assert dqs_t_approx(out_norm[0], 0.0f32, 1e-5f32)
+    assert dqs_t_approx(out_norm[1], 1.0f32, 1e-5f32)
+    assert dqs_t_approx(out_norm[2], 0.0f32, 1e-5f32)
+
+    let qa: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let qb: [f32; 4] = [0.0f32, 0.0f32, s, s]
+    let out4: [f32; 4] = [0.0f32; 4]
+    assert dqs_t_zero_alloc_slerp(qa, qb, 0.5f32, mut out4, 1u32) == 1i32
+    assert dqs_t_approx(out4[2], 0.38268343f32, 1e-5f32)
+    assert dqs_t_approx(out4[3], 0.92387953f32, 1e-5f32)
+}

@@ -1,0 +1,435 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX dual-quaternion mesh skinning kernels.
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.f32`, `std.u32` and `std.u16` scalar operations. No architecture- or
+// vendor-specific intrinsics are used, so the same code runs on every CPU and
+// every GPU:
+//
+//   1. Convert quaternion + translation (qt7) into unit dual quaternions
+//      (dq8) for a batch of transforms.
+//   2. Skin positions and normals with 4-bone dual-quaternion linear blending
+//      (DLB), including shortest-arc antipodal sign correction, translation
+//      recovery and normal renormalization.
+//   3. Spherical linear interpolation (SLERP) of quaternion pairs with
+//      shortest-arc hemisphere handling and NLERP fallback for near-parallel
+//      inputs.
+//
+// Every kernel validates all slice bounds and numeric parameters before any
+// output is written and returns -1 on invalid arguments / OOB / NaN
+// (leaving caller buffers untouched).
+// ============================================================================
+
+// Minimum real-part length accepted before falling back to identity.
+priv const dqs_k_EPS: f32 = 1.0e-6f32
+
+// Minimum rotated normal length accepted before falling back to +Z.
+priv const dqs_k_NORM_EPS: f32 = 1.0e-12f32
+
+// Dot threshold above which SLERP uses normalized linear interpolation.
+priv const dqs_k_SLERP_DOT_THRESHOLD: f32 = 0.9995f32
+
+// ----------------------------------------------------------------------------
+// Euclidean length of a quaternion (x, y, z, w).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn dqs_k_quat_len(x: f32, y: f32, z: f32, w: f32) -> f32 {
+    std.f32.sqrt(x * x + y * y + z * z + w * w)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: convert quaternion + translation to dual quaternion.
+//
+// Input stride is 7 floats: [qx, qy, qz, qw, tx, ty, tz].
+// Output stride is 8 floats: [rx, ry, rz, rw, dx, dy, dz, dw].
+//
+// The real part `q_r` is normalized; a degenerate (length < 1e-6) or non-
+// finite quaternion falls back to identity (0, 0, 0, 1). Any NaN translation
+// component is treated as 0.0. The dual part is
+//   q_d = 0.5 * (tx, ty, tz, 0) * q_r
+// expanded as:
+//   dx =  0.5 * ( tx*rw + ty*rz - tz*ry)
+//   dy =  0.5 * (-tx*rz + ty*rw + tz*rx)
+//   dz =  0.5 * ( tx*ry - ty*rx + tz*rw)
+//   dw =  0.5 * (-tx*rx - ty*ry - tz*rz)
+//
+// Returns `count` on success, or -1 on OOB slice / count overflow (out_dq8
+// untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_quat_trans_to_dualquat_batch(
+    qt7: [f32],
+    mut out_dq8: [f32],
+    count: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if qt7.len() < n * 7u64 || out_dq8.len() < n * 8u64 {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let ib = i * 7u64
+        let ob = i * 8u64
+
+        let qx = qt7[ib]
+        let qy = qt7[ib + 1u64]
+        let qz = qt7[ib + 2u64]
+        let qw = qt7[ib + 3u64]
+        let qlen = dqs_k_quat_len(qx, qy, qz, qw)
+        let q_ok = std.f32.is_finite(qlen) && qlen >= dqs_k_EPS
+        let q_inv = if q_ok { 1.0f32 / qlen } else { 0.0f32 }
+        let rx = if q_ok { qx * q_inv } else { 0.0f32 }
+        let ry = if q_ok { qy * q_inv } else { 0.0f32 }
+        let rz = if q_ok { qz * q_inv } else { 0.0f32 }
+        let rw = if q_ok { qw * q_inv } else { 1.0f32 }
+
+        let tx_raw = qt7[ib + 4u64]
+        let ty_raw = qt7[ib + 5u64]
+        let tz_raw = qt7[ib + 6u64]
+        let tx = if std.f32.is_nan(tx_raw) { 0.0f32 } else { tx_raw }
+        let ty = if std.f32.is_nan(ty_raw) { 0.0f32 } else { ty_raw }
+        let tz = if std.f32.is_nan(tz_raw) { 0.0f32 } else { tz_raw }
+
+        let dx = 0.5f32 * (tx * rw + ty * rz - tz * ry)
+        let dy = 0.5f32 * (-tx * rz + ty * rw + tz * rx)
+        let dz = 0.5f32 * (tx * ry - ty * rx + tz * rw)
+        let dw = 0.5f32 * (-tx * rx - ty * ry - tz * rz)
+
+        out_dq8[ob] = rx
+        out_dq8[ob + 1u64] = ry
+        out_dq8[ob + 2u64] = rz
+        out_dq8[ob + 3u64] = rw
+        out_dq8[ob + 4u64] = dx
+        out_dq8[ob + 5u64] = dy
+        out_dq8[ob + 6u64] = dz
+        out_dq8[ob + 7u64] = dw
+
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 4-bone dual-quaternion linear-blend skinning.
+//
+// `bone_idx4` holds `vert_count * 4` u16 bone indices and `bone_w4` holds
+// `vert_count * 4` f32 weights. `bone_dq8` holds `bone_count` dual quaternions
+// with stride 8: [qx, qy, qz, qw, dx, dy, dz, dw].
+//
+// All bone indices are pre-validated against `bone_count` before any output
+// is written. For each vertex:
+//   - For k = 1..3, if dot(qr0, qrk) < 0.0 the k-th weight is negated so the
+//     blend follows the shortest arc between quaternion hemispheres.
+//   - Real and dual parts are accumulated with the signed weights, then both
+//     are divided by |qr| (identity fallback when |qr| < 1e-6 or non-finite).
+//   - Translation is recovered as t = 2 * qd * conj(qr).
+//   - Positions are rotated by qr and translated by t.
+//   - Normals are rotated by qr and renormalized (fallback (0, 0, 1) when the
+//     rotated normal is degenerate or non-finite).
+//
+// Returns `vert_count` on success, or -1 on invalid parameters / OOB slice /
+// OOB bone index / count overflow (all outputs untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_skin_dualquat_4bone_batch(
+    pos_xyz: [f32],
+    norm_xyz: [f32],
+    bone_idx4: [u16],
+    bone_w4: [f32],
+    bone_dq8: [f32],
+    bone_count: u32,
+    mut out_pos_xyz: [f32],
+    mut out_norm_xyz: [f32],
+    vert_count: u32,
+) -> i32 {
+    let vn = vert_count.to_u64()
+    let bn = bone_count.to_u64()
+    if bone_count == 0u32 {
+        return -1i32
+    }
+    if vn > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if bone_dq8.len() < bn * 8u64 {
+        return -1i32
+    }
+    let v3 = vn * 3u64
+    let v4 = vn * 4u64
+    if pos_xyz.len() < v3
+        || norm_xyz.len() < v3
+        || out_pos_xyz.len() < v3
+        || out_norm_xyz.len() < v3
+        || bone_idx4.len() < v4
+        || bone_w4.len() < v4 {
+        return -1i32
+    }
+
+    // Pre-validate every bone index before any output is written.
+    let k: u64 = 0u64
+    while k < v4 {
+        if bone_idx4[k].to_u64() >= bn {
+            return -1i32
+        }
+        k += 1u64
+    }
+    if vn == 0u64 {
+        return 0i32
+    }
+
+    let v: u64 = 0u64
+    while v < vn {
+        let wb = v * 4u64
+        let b0 = bone_idx4[wb].to_u64() * 8u64
+        let b1 = bone_idx4[wb + 1u64].to_u64() * 8u64
+        let b2 = bone_idx4[wb + 2u64].to_u64() * 8u64
+        let b3 = bone_idx4[wb + 3u64].to_u64() * 8u64
+
+        let w0 = bone_w4[wb]
+        let w1 = bone_w4[wb + 1u64]
+        let w2 = bone_w4[wb + 2u64]
+        let w3 = bone_w4[wb + 3u64]
+
+        // Reference real part from bone 0.
+        let r0x = bone_dq8[b0]
+        let r0y = bone_dq8[b0 + 1u64]
+        let r0z = bone_dq8[b0 + 2u64]
+        let r0w = bone_dq8[b0 + 3u64]
+
+        // Antipodal sign correction against the reference bone.
+        let dot1 = r0x * bone_dq8[b1]
+            + r0y * bone_dq8[b1 + 1u64]
+            + r0z * bone_dq8[b1 + 2u64]
+            + r0w * bone_dq8[b1 + 3u64]
+        let dot2 = r0x * bone_dq8[b2]
+            + r0y * bone_dq8[b2 + 1u64]
+            + r0z * bone_dq8[b2 + 2u64]
+            + r0w * bone_dq8[b2 + 3u64]
+        let dot3 = r0x * bone_dq8[b3]
+            + r0y * bone_dq8[b3 + 1u64]
+            + r0z * bone_dq8[b3 + 2u64]
+            + r0w * bone_dq8[b3 + 3u64]
+
+        let sw0 = w0
+        let sw1 = if dot1 < 0.0f32 { -w1 } else { w1 }
+        let sw2 = if dot2 < 0.0f32 { -w2 } else { w2 }
+        let sw3 = if dot3 < 0.0f32 { -w3 } else { w3 }
+
+        // Blend real and dual parts.
+        let qr_x = sw0 * bone_dq8[b0]
+            + sw1 * bone_dq8[b1]
+            + sw2 * bone_dq8[b2]
+            + sw3 * bone_dq8[b3]
+        let qr_y = sw0 * bone_dq8[b0 + 1u64]
+            + sw1 * bone_dq8[b1 + 1u64]
+            + sw2 * bone_dq8[b2 + 1u64]
+            + sw3 * bone_dq8[b3 + 1u64]
+        let qr_z = sw0 * bone_dq8[b0 + 2u64]
+            + sw1 * bone_dq8[b1 + 2u64]
+            + sw2 * bone_dq8[b2 + 2u64]
+            + sw3 * bone_dq8[b3 + 2u64]
+        let qr_w = sw0 * bone_dq8[b0 + 3u64]
+            + sw1 * bone_dq8[b1 + 3u64]
+            + sw2 * bone_dq8[b2 + 3u64]
+            + sw3 * bone_dq8[b3 + 3u64]
+        let qd_x = sw0 * bone_dq8[b0 + 4u64]
+            + sw1 * bone_dq8[b1 + 4u64]
+            + sw2 * bone_dq8[b2 + 4u64]
+            + sw3 * bone_dq8[b3 + 4u64]
+        let qd_y = sw0 * bone_dq8[b0 + 5u64]
+            + sw1 * bone_dq8[b1 + 5u64]
+            + sw2 * bone_dq8[b2 + 5u64]
+            + sw3 * bone_dq8[b3 + 5u64]
+        let qd_z = sw0 * bone_dq8[b0 + 6u64]
+            + sw1 * bone_dq8[b1 + 6u64]
+            + sw2 * bone_dq8[b2 + 6u64]
+            + sw3 * bone_dq8[b3 + 6u64]
+        let qd_w = sw0 * bone_dq8[b0 + 7u64]
+            + sw1 * bone_dq8[b1 + 7u64]
+            + sw2 * bone_dq8[b2 + 7u64]
+            + sw3 * bone_dq8[b3 + 7u64]
+
+        // Normalize the blended dual quaternion by |qr|, falling back to
+        // identity when the real part is degenerate or non-finite.
+        let qlen = dqs_k_quat_len(qr_x, qr_y, qr_z, qr_w)
+        let q_ok = std.f32.is_finite(qlen) && qlen >= dqs_k_EPS
+        let q_inv = if q_ok { 1.0f32 / qlen } else { 0.0f32 }
+        let rx = if q_ok { qr_x * q_inv } else { 0.0f32 }
+        let ry = if q_ok { qr_y * q_inv } else { 0.0f32 }
+        let rz = if q_ok { qr_z * q_inv } else { 0.0f32 }
+        let rw = if q_ok { qr_w * q_inv } else { 1.0f32 }
+        let dx = if q_ok { qd_x * q_inv } else { 0.0f32 }
+        let dy = if q_ok { qd_y * q_inv } else { 0.0f32 }
+        let dz = if q_ok { qd_z * q_inv } else { 0.0f32 }
+        let dw = if q_ok { qd_w * q_inv } else { 0.0f32 }
+
+        // Recover translation: t = 2 * qd * conj(qr).
+        let tx = 2.0f32 * (-dw * rx + dx * rw - dy * rz + dz * ry)
+        let ty = 2.0f32 * (-dw * ry + dx * rz + dy * rw - dz * rx)
+        let tz = 2.0f32 * (-dw * rz - dx * ry + dy * rx + dz * rw)
+
+        // Rotate position by qr and translate.
+        let pb = v * 3u64
+        let px = pos_xyz[pb]
+        let py = pos_xyz[pb + 1u64]
+        let pz = pos_xyz[pb + 2u64]
+        let ptx = 2.0f32 * (ry * pz - rz * py)
+        let pty = 2.0f32 * (rz * px - rx * pz)
+        let ptz = 2.0f32 * (rx * py - ry * px)
+        let rpx = px + rw * ptx + (ry * ptz - rz * pty)
+        let rpy = py + rw * pty + (rz * ptx - rx * ptz)
+        let rpz = pz + rw * ptz + (rx * pty - ry * ptx)
+        out_pos_xyz[pb] = rpx + tx
+        out_pos_xyz[pb + 1u64] = rpy + ty
+        out_pos_xyz[pb + 2u64] = rpz + tz
+
+        // Rotate normal by qr and renormalize.
+        let nx = norm_xyz[pb]
+        let ny = norm_xyz[pb + 1u64]
+        let nz = norm_xyz[pb + 2u64]
+        let ntx = 2.0f32 * (ry * nz - rz * ny)
+        let nty = 2.0f32 * (rz * nx - rx * nz)
+        let ntz = 2.0f32 * (rx * ny - ry * nx)
+        let rnx = nx + rw * ntx + (ry * ntz - rz * nty)
+        let rny = ny + rw * nty + (rz * ntx - rx * ntz)
+        let rnz = nz + rw * ntz + (rx * nty - ry * ntx)
+        let nlen = std.f32.sqrt(rnx * rnx + rny * rny + rnz * rnz)
+        let n_ok = std.f32.is_finite(nlen) && nlen >= dqs_k_NORM_EPS
+        let n_inv = if n_ok { 1.0f32 / nlen } else { 0.0f32 }
+        out_norm_xyz[pb] = if n_ok { rnx * n_inv } else { 0.0f32 }
+        out_norm_xyz[pb + 1u64] = if n_ok { rny * n_inv } else { 0.0f32 }
+        out_norm_xyz[pb + 2u64] = if n_ok { rnz * n_inv } else { 1.0f32 }
+
+        v += 1u64
+    }
+    vert_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: batch quaternion spherical linear interpolation.
+//
+// `qa4` and `qb4` hold `count` quaternions each with stride 4 [x, y, z, w].
+// `t` must be finite and is clamped to [0.0, 1.0]. Both inputs are normalized
+// (identity fallback when degenerate/non-finite). If the dot product is
+// negative, `qb` is negated to take the shortest arc and the dot is negated.
+// For dot > 0.9995 the kernel uses normalized linear interpolation (NLERP);
+// otherwise it evaluates standard SLERP with
+//   theta = acos(clamp(dot, -1.0, 1.0))
+//   out   = qa * sin((1 - t) * theta) / sin(theta)
+//         + qb * sin(t * theta) / sin(theta)
+//
+// Returns `count` on success, or -1 on non-finite `t` / OOB slice / count
+// overflow (out4 untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_quat_slerp_batch(
+    qa4: [f32],
+    qb4: [f32],
+    t: f32,
+    mut out4: [f32],
+    count: u32,
+) -> i32 {
+    if !std.f32.is_finite(t) {
+        return -1i32
+    }
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let needed = n * 4u64
+    if qa4.len() < needed || qb4.len() < needed || out4.len() < needed {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+    let tc = std.f32.clamp(t, 0.0f32, 1.0f32)
+
+    let i: u64 = 0u64
+    while i < n {
+        let ib = i * 4u64
+
+        let ax0 = qa4[ib]
+        let ay0 = qa4[ib + 1u64]
+        let az0 = qa4[ib + 2u64]
+        let aw0 = qa4[ib + 3u64]
+        let alen = dqs_k_quat_len(ax0, ay0, az0, aw0)
+        let a_ok = std.f32.is_finite(alen) && alen >= dqs_k_EPS
+        let a_inv = if a_ok { 1.0f32 / alen } else { 0.0f32 }
+        let ax = if a_ok { ax0 * a_inv } else { 0.0f32 }
+        let ay = if a_ok { ay0 * a_inv } else { 0.0f32 }
+        let az = if a_ok { az0 * a_inv } else { 0.0f32 }
+        let aw = if a_ok { aw0 * a_inv } else { 1.0f32 }
+
+        let bx0 = qb4[ib]
+        let by0 = qb4[ib + 1u64]
+        let bz0 = qb4[ib + 2u64]
+        let bw0 = qb4[ib + 3u64]
+        let blen = dqs_k_quat_len(bx0, by0, bz0, bw0)
+        let b_ok = std.f32.is_finite(blen) && blen >= dqs_k_EPS
+        let b_inv = if b_ok { 1.0f32 / blen } else { 0.0f32 }
+        let bx_n = if b_ok { bx0 * b_inv } else { 0.0f32 }
+        let by_n = if b_ok { by0 * b_inv } else { 0.0f32 }
+        let bz_n = if b_ok { bz0 * b_inv } else { 0.0f32 }
+        let bw_n = if b_ok { bw0 * b_inv } else { 1.0f32 }
+
+        let dot_raw = ax * bx_n + ay * by_n + az * bz_n + aw * bw_n
+        let flip = dot_raw < 0.0f32
+        let bx = if flip { -bx_n } else { bx_n }
+        let by = if flip { -by_n } else { by_n }
+        let bz = if flip { -bz_n } else { bz_n }
+        let bw = if flip { -bw_n } else { bw_n }
+        let dot = if flip { -dot_raw } else { dot_raw }
+
+        if dot > dqs_k_SLERP_DOT_THRESHOLD {
+            // NLERP for near-parallel quaternions.
+            let lx = (1.0f32 - tc) * ax + tc * bx
+            let ly = (1.0f32 - tc) * ay + tc * by
+            let lz = (1.0f32 - tc) * az + tc * bz
+            let lw = (1.0f32 - tc) * aw + tc * bw
+            let llen = dqs_k_quat_len(lx, ly, lz, lw)
+            let l_ok = std.f32.is_finite(llen) && llen >= dqs_k_EPS
+            let l_inv = if l_ok { 1.0f32 / llen } else { 0.0f32 }
+            out4[ib] = if l_ok { lx * l_inv } else { 0.0f32 }
+            out4[ib + 1u64] = if l_ok { ly * l_inv } else { 0.0f32 }
+            out4[ib + 2u64] = if l_ok { lz * l_inv } else { 0.0f32 }
+            out4[ib + 3u64] = if l_ok { lw * l_inv } else { 1.0f32 }
+        } else {
+            let dot_c = std.f32.clamp(dot, -1.0f32, 1.0f32)
+            let theta = std.f32.acos(dot_c)
+            let sin_theta = std.f32.sin(theta)
+            let w0 = std.f32.sin((1.0f32 - tc) * theta) / sin_theta
+            let w1 = std.f32.sin(tc * theta) / sin_theta
+            let ox = ax * w0 + bx * w1
+            let oy = ay * w0 + by * w1
+            let oz = az * w0 + bz * w1
+            let ow = aw * w0 + bw * w1
+            let olen = dqs_k_quat_len(ox, oy, oz, ow)
+            let o_ok = std.f32.is_finite(olen) && olen >= dqs_k_EPS
+            let o_inv = if o_ok { 1.0f32 / olen } else { 0.0f32 }
+            out4[ib] = if o_ok { ox * o_inv } else { 0.0f32 }
+            out4[ib + 1u64] = if o_ok { oy * o_inv } else { 0.0f32 }
+            out4[ib + 2u64] = if o_ok { oz * o_inv } else { 0.0f32 }
+            out4[ib + 3u64] = if o_ok { ow * o_inv } else { 1.0f32 }
+        }
+
+        i += 1u64
+    }
+    count.to_i32()
+}

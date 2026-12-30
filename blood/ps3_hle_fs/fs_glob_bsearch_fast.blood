@@ -1,0 +1,192 @@
+namespace ps3_hle_fs
+
+// ============================================================================
+// Portable PS3 cellFs fast matching, lookup and sector-aligned I/O planning
+//
+// 100% hardware-agnostic, zero-allocation scalar kernels built only from
+// portable std.u32 / std.u64 / byte operations. No OS filesystem APIs and no
+// architecture-specific intrinsics are used.
+//
+// Every public kernel validates all slice bounds and overflow preconditions
+// upfront, leaves output slices untouched on invalid input (-1), performs
+// zero heap allocations (@budget(max_heap_allocs: 0)) and uses wrapping
+// arithmetic (@overflow(wrap)).
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Fold a byte for case-insensitive path matching: ASCII A..Z -> a..z and
+// '\' (92) -> '/' (47). Other bytes, including high bytes, are unchanged.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn fs_gbf_fold(b: u8) -> u8 {
+    if b == 92u8 {
+        47u8
+    } else if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Iterative case-insensitive glob matcher
+//
+// Classic two-pointer wildcard matcher with single-star backtracking:
+//   '*'  matches zero or more of any byte
+//   '?'  matches exactly one byte (any value)
+//   other bytes compare case-insensitively (ASCII A..Z/a..z), with '\' and
+//   '/' treated as equivalent path separators.
+//
+// Uses no recursion and no heap allocation, and never backtracks
+// exponentially (only the most recent '*' is remembered). Returns 1 on match,
+// 0 on mismatch, or -1 if pat_len/text_len exceed their slice bounds.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_fs_glob_match_ci(
+    pattern: [u8],
+    pat_len: u32,
+    text: [u8],
+    text_len: u32,
+) -> i32 {
+    let pn = pat_len.to_u64()
+    let tn = text_len.to_u64()
+    if pn > pattern.len() {
+        return -1i32
+    }
+    if tn > text.len() {
+        return -1i32
+    }
+
+    let p: u64 = 0u64
+    let t: u64 = 0u64
+    let star_p: u64 = 0u64
+    let star_t: u64 = 0u64
+    let has_star = false
+
+    while t < tn {
+        if p < pn && pattern[p] == 42u8 {
+            // Remember the most recent '*' and try matching it as empty first.
+            star_p = p
+            star_t = t
+            has_star = true
+            p += 1u64
+        } else if p < pn
+            && (pattern[p] == 63u8
+                || fs_gbf_fold(pattern[p]) == fs_gbf_fold(text[t])) {
+            p += 1u64
+            t += 1u64
+        } else if has_star {
+            // Let the most recent '*' consume one more byte and retry.
+            p = star_p + 1u64
+            star_t += 1u64
+            t = star_t
+        } else {
+            return 0i32
+        }
+    }
+
+    // Remaining pattern bytes may only be '*'.
+    while p < pn && pattern[p] == 42u8 {
+        p += 1u64
+    }
+    if p == pn {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Binary search over an ascending sorted u64 table
+//
+// Searches table[0..count] in O(log N). Returns the matching index in
+// 0..count-1, -2 when the needle is absent (including an empty table), or -1
+// when count exceeds the slice length or the i32 index range.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_fs_bsearch_u64_sorted(table: [u64], count: u32, needle: u64) -> i32 {
+    let n = count.to_u64()
+    if n > table.len() {
+        return -1i32
+    }
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let v = table[mid]
+        if v == needle {
+            return mid.to_i32()
+        }
+        if v < needle {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    -2i32
+}
+
+// ----------------------------------------------------------------------------
+// Sector-aligned I/O planner
+//
+// Plans a read/write spanning [offset, offset + byte_len) on a device whose
+// sector_size is a power of two. Writes out_plan3[0..3] = [aligned_offset,
+// aligned_length, head_skip_bytes]:
+//   - zero length: [offset & ~(sec - 1), 0, 0], returns 0
+//   - non-zero:    [aligned_off, end_aligned - aligned_off,
+//                   offset - aligned_off], returns 1
+// Returns -1 without touching out_plan3 if sector_size is not a power of two
+// >= 1, out_plan3 has fewer than 3 elements, or alignment rounding overflows
+// u64.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_fs_plan_aligned_io(
+    offset: u64,
+    byte_len: u64,
+    sector_size: u32,
+    mut out_plan3: [u64],
+) -> i32 {
+    let sec = sector_size.to_u64()
+    if sec < 1u64 || (sec & (sec - 1u64)) != 0u64 {
+        return -1i32
+    }
+    if out_plan3.len() < 3u64 {
+        return -1i32
+    }
+    if byte_len > 0xFFFFFFFFFFFFFFFFu64 - offset {
+        return -1i32
+    }
+
+    let mask = sec - 1u64
+    let aligned_off = offset & (~mask)
+    if byte_len == 0u64 {
+        out_plan3[0u64] = aligned_off
+        out_plan3[1u64] = 0u64
+        out_plan3[2u64] = 0u64
+        return 0i32
+    }
+
+    let head_skip = offset - aligned_off
+    let end_raw = offset + byte_len
+    if end_raw > 0xFFFFFFFFFFFFFFFFu64 - mask {
+        return -1i32
+    }
+    let end_aligned = (end_raw + mask) & (~mask)
+    if end_aligned < aligned_off {
+        return -1i32
+    }
+    let aligned_len = end_aligned - aligned_off
+
+    out_plan3[0u64] = aligned_off
+    out_plan3[1u64] = aligned_len
+    out_plan3[2u64] = head_skip
+    1i32
+}

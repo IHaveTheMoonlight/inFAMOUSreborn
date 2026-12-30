@@ -1,0 +1,511 @@
+namespace ps3_hle_fs
+
+// ============================================================================
+// Unit, edge-case, bounds, overflow and zero-allocation tests for
+// fs_glob_bsearch_fast.blood.
+//
+// Every test name contains "fs_glob_bsearch" so
+//   blood test ps3_hle_fs -k fs_glob_bsearch
+// runs the complete suite. Every private helper and constant is prefixed
+// fidx_t_ so it cannot collide with other files in the ps3_hle_fs namespace.
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn fidx_t_zero_glob(
+    pattern: [u8],
+    pat_len: u32,
+    text: [u8],
+    text_len: u32,
+) -> i32 {
+    native_fs_glob_match_ci(pattern, pat_len, text, text_len)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn fidx_t_zero_bsearch(table: [u64], count: u32, needle: u64) -> i32 {
+    native_fs_bsearch_u64_sorted(table, count, needle)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn fidx_t_zero_plan(
+    offset: u64,
+    byte_len: u64,
+    sector_size: u32,
+    mut out_plan3: [u64],
+) -> i32 {
+    native_fs_plan_aligned_io(offset, byte_len, sector_size, mut out_plan3)
+}
+
+// ----------------------------------------------------------------------------
+// Iterative case-insensitive glob matcher
+// ----------------------------------------------------------------------------
+
+test "fs_glob_bsearch glob case-insensitive, separators and basic wildcards" {
+    let psarc_pat: [u8] = "*.PSARC"
+    let psarc_txt: [u8] = "Data/Level01.psarc"
+    assert native_fs_glob_match_ci(
+        psarc_pat,
+        psarc_pat.len().to_u32(),
+        psarc_txt,
+        psarc_txt.len().to_u32(),
+    ) == 1i32
+
+    let eboot_upper: [u8] = "EBOOT.BIN"
+    let eboot_lower: [u8] = "eboot.bin"
+    assert native_fs_glob_match_ci(
+        eboot_upper,
+        eboot_upper.len().to_u32(),
+        eboot_lower,
+        eboot_lower.len().to_u32(),
+    ) == 1i32
+    assert native_fs_glob_match_ci(
+        eboot_lower,
+        eboot_lower.len().to_u32(),
+        eboot_upper,
+        eboot_upper.len().to_u32(),
+    ) == 1i32
+
+    // Wrong suffix does not match.
+    let bad_txt: [u8] = "Data/Level01.psar"
+    assert native_fs_glob_match_ci(
+        psarc_pat,
+        psarc_pat.len().to_u32(),
+        bad_txt,
+        bad_txt.len().to_u32(),
+    ) == 0i32
+
+    // '\' and '/' are equivalent path separators in either direction.
+    let win_pat: [u8] = "Data\\Level01.psarc"
+    let posix_txt: [u8] = "data/level01.PSARC"
+    assert native_fs_glob_match_ci(
+        win_pat,
+        win_pat.len().to_u32(),
+        posix_txt,
+        posix_txt.len().to_u32(),
+    ) == 1i32
+    let posix_pat: [u8] = "data/level01.psarc"
+    let win_txt: [u8] = "DATA\\LEVEL01.PSARC"
+    assert native_fs_glob_match_ci(
+        posix_pat,
+        posix_pat.len().to_u32(),
+        win_txt,
+        win_txt.len().to_u32(),
+    ) == 1i32
+
+    // '?' matches any single byte, including a path separator.
+    let q_pat: [u8] = "a?c"
+    let slash_txt: [u8] = "a/c"
+    assert native_fs_glob_match_ci(
+        q_pat,
+        q_pat.len().to_u32(),
+        slash_txt,
+        slash_txt.len().to_u32(),
+    ) == 1i32
+
+    // ASCII folding leaves high bytes alone.
+    let hi_a: [u8; 1] = [0xC1u8]
+    let hi_b: [u8; 1] = [0xE1u8]
+    let q_only: [u8] = "?"
+    assert native_fs_glob_match_ci(hi_a, 1u32, hi_b, 1u32) == 0i32
+    assert native_fs_glob_match_ci(hi_a, 1u32, hi_a, 1u32) == 1i32
+    assert native_fs_glob_match_ci(q_only, 1u32, hi_a, 1u32) == 1i32
+
+    // Requested lengths may select a prefix shorter than the slice.
+    let abc: [u8] = "abc"
+    let ab: [u8] = "ab"
+    assert native_fs_glob_match_ci(abc, 2u32, ab, 2u32) == 1i32
+    assert native_fs_glob_match_ci(abc, 3u32, ab, 2u32) == 0i32
+    assert native_fs_glob_match_ci(abc, 0u32, ab, 0u32) == 1i32
+}
+
+test "fs_glob_bsearch glob multiple stars, question marks, empty and pathological" {
+    // Multiple '*' and '?' wildcards.
+    let pat1: [u8] = "a*b*c?.txt"
+    let txt1: [u8] = "axxxbzzc9.TXT"
+    assert native_fs_glob_match_ci(pat1, pat1.len().to_u32(), txt1, txt1.len().to_u32()) == 1i32
+    let txt2: [u8] = "axxxbzzc.txt"
+    assert native_fs_glob_match_ci(pat1, pat1.len().to_u32(), txt2, txt2.len().to_u32()) == 0i32
+    let txt3: [u8] = "aXXbYYcZ.TxT"
+    assert native_fs_glob_match_ci(pat1, pat1.len().to_u32(), txt3, txt3.len().to_u32()) == 1i32
+
+    let pat2: [u8] = "*a*b*"
+    let txt4: [u8] = "xxayybzz"
+    assert native_fs_glob_match_ci(pat2, pat2.len().to_u32(), txt4, txt4.len().to_u32()) == 1i32
+    let txt5: [u8] = "xxayyzz"
+    assert native_fs_glob_match_ci(pat2, pat2.len().to_u32(), txt5, txt5.len().to_u32()) == 0i32
+
+    let pat3: [u8] = "a?c?e"
+    let txt6: [u8] = "AbCdE"
+    assert native_fs_glob_match_ci(pat3, pat3.len().to_u32(), txt6, txt6.len().to_u32()) == 1i32
+
+    let q3: [u8] = "???"
+    let t3: [u8] = "abc"
+    let t2: [u8] = "ab"
+    let t4: [u8] = "abcd"
+    assert native_fs_glob_match_ci(q3, 3u32, t3, 3u32) == 1i32
+    assert native_fs_glob_match_ci(q3, 3u32, t2, 2u32) == 0i32
+    assert native_fs_glob_match_ci(q3, 3u32, t4, 4u32) == 0i32
+
+    // Empty pattern/text cases.
+    let empty: [u8] = []
+    let one: [u8] = "a"
+    let star: [u8] = "*"
+    let stars: [u8] = "**"
+    let star_q: [u8] = "*?"
+    assert native_fs_glob_match_ci(empty, 0u32, empty, 0u32) == 1i32
+    assert native_fs_glob_match_ci(empty, 0u32, one, 1u32) == 0i32
+    assert native_fs_glob_match_ci(one, 1u32, empty, 0u32) == 0i32
+    assert native_fs_glob_match_ci(star, 1u32, empty, 0u32) == 1i32
+    assert native_fs_glob_match_ci(stars, 2u32, empty, 0u32) == 1i32
+    assert native_fs_glob_match_ci(star, 1u32, one, 1u32) == 1i32
+    assert native_fs_glob_match_ci(star_q, 2u32, empty, 0u32) == 0i32
+    assert native_fs_glob_match_ci(star_q, 2u32, one, 1u32) == 1i32
+
+    // '*' matches zero bytes and can consume path separators.
+    let ab_pat: [u8] = "a*b"
+    let ab_txt: [u8] = "ab"
+    let aslashb: [u8] = "a/b"
+    assert native_fs_glob_match_ci(ab_pat, 3u32, ab_txt, 2u32) == 1i32
+    assert native_fs_glob_match_ci(ab_pat, 3u32, aslashb, 3u32) == 1i32
+
+    // Trailing and leading stars.
+    let trail: [u8] = "abc***"
+    let lead: [u8] = "***abc"
+    let abc: [u8] = "abc"
+    let abcd: [u8] = "abcd"
+    let zabc: [u8] = "zzabc"
+    let zzab: [u8] = "zzab"
+    assert native_fs_glob_match_ci(trail, trail.len().to_u32(), abc, 3u32) == 1i32
+    assert native_fs_glob_match_ci(trail, trail.len().to_u32(), abcd, 4u32) == 1i32
+    assert native_fs_glob_match_ci(abc, 3u32, abcd, 4u32) == 0i32
+    assert native_fs_glob_match_ci(lead, lead.len().to_u32(), abc, 3u32) == 1i32
+    assert native_fs_glob_match_ci(lead, lead.len().to_u32(), zabc, zabc.len().to_u32()) == 1i32
+    assert native_fs_glob_match_ci(lead, lead.len().to_u32(), zzab, 4u32) == 0i32
+
+    // Greedy star backtracking correctness.
+    let s1: [u8] = "*abc"
+    let ts1: [u8] = "xxabcabc"
+    let s2: [u8] = "*ab"
+    let ts2: [u8] = "aaab"
+    let s3: [u8] = "a*a"
+    let ts3a: [u8] = "a"
+    let ts3b: [u8] = "aa"
+    let ts3c: [u8] = "ab"
+    let ts3d: [u8] = "aba"
+    assert native_fs_glob_match_ci(s1, 4u32, ts1, ts1.len().to_u32()) == 1i32
+    assert native_fs_glob_match_ci(s2, 3u32, ts2, 4u32) == 1i32
+    assert native_fs_glob_match_ci(s3, 3u32, ts3a, 1u32) == 0i32
+    assert native_fs_glob_match_ci(s3, 3u32, ts3b, 2u32) == 1i32
+    assert native_fs_glob_match_ci(s3, 3u32, ts3c, 2u32) == 0i32
+    assert native_fs_glob_match_ci(s3, 3u32, ts3d, 3u32) == 1i32
+    let sb: [u8] = "*b"
+    let aaa: [u8] = "aaa"
+    assert native_fs_glob_match_ci(sb, 2u32, aaa, 3u32) == 0i32
+
+    // Pathological many-star pattern must not blow up exponentially.
+    let many: [u8; 4096] = [97u8; 4096]
+    let evil: [u8] = "a*a*a*a*a*a*b"
+    assert native_fs_glob_match_ci(evil, evil.len().to_u32(), many, 4096u32) == 0i32
+    many[4095u64] = 98u8
+    assert native_fs_glob_match_ci(evil, evil.len().to_u32(), many, 4096u32) == 1i32
+}
+
+test "fs_glob_bsearch glob rejects out-of-bounds lengths" {
+    let pat: [u8] = "abc"
+    let txt: [u8] = "abc"
+    assert native_fs_glob_match_ci(pat, 4u32, txt, 3u32) == -1i32
+    assert native_fs_glob_match_ci(pat, 3u32, txt, 4u32) == -1i32
+    assert native_fs_glob_match_ci(pat, 4u32, txt, 4u32) == -1i32
+    assert native_fs_glob_match_ci(pat, 0xFFFFFFFFu32, txt, 3u32) == -1i32
+    assert native_fs_glob_match_ci(pat, 3u32, txt, 0x80000000u32) == -1i32
+
+    let empty: [u8] = []
+    assert native_fs_glob_match_ci(empty, 0u32, empty, 0u32) == 1i32
+    assert native_fs_glob_match_ci(empty, 1u32, empty, 0u32) == -1i32
+    assert native_fs_glob_match_ci(empty, 0u32, empty, 1u32) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Sorted u64 binary search
+// ----------------------------------------------------------------------------
+
+test "fs_glob_bsearch binary search on empty, one and sorted tables" {
+    let empty: [u64] = []
+    assert native_fs_bsearch_u64_sorted(empty, 0u32, 0u64) == -2i32
+    assert native_fs_bsearch_u64_sorted(empty, 0u32, 42u64) == -2i32
+
+    let one: [u64; 1] = [42u64]
+    assert native_fs_bsearch_u64_sorted(one, 1u32, 42u64) == 0i32
+    assert native_fs_bsearch_u64_sorted(one, 1u32, 41u64) == -2i32
+    assert native_fs_bsearch_u64_sorted(one, 1u32, 43u64) == -2i32
+    assert native_fs_bsearch_u64_sorted(one, 0u32, 42u64) == -2i32
+
+    let seven: [u64; 7] = [10u64, 20u64, 30u64, 40u64, 50u64, 60u64, 70u64]
+    assert native_fs_bsearch_u64_sorted(seven, 7u32, 10u64) == 0i32
+    assert native_fs_bsearch_u64_sorted(seven, 7u32, 40u64) == 3i32
+    assert native_fs_bsearch_u64_sorted(seven, 7u32, 70u64) == 6i32
+    assert native_fs_bsearch_u64_sorted(seven, 7u32, 5u64) == -2i32
+    assert native_fs_bsearch_u64_sorted(seven, 7u32, 15u64) == -2i32
+    assert native_fs_bsearch_u64_sorted(seven, 7u32, 45u64) == -2i32
+    assert native_fs_bsearch_u64_sorted(seven, 7u32, 75u64) == -2i32
+    assert native_fs_bsearch_u64_sorted(seven, 7u32, 0u64) == -2i32
+    assert native_fs_bsearch_u64_sorted(seven, 7u32, 0xFFFFFFFFFFFFFFFFu64) == -2i32
+
+    // Entries at or past `count` are not searched.
+    let extra: [u64; 4] = [1u64, 3u64, 5u64, 7u64]
+    assert native_fs_bsearch_u64_sorted(extra, 2u32, 1u64) == 0i32
+    assert native_fs_bsearch_u64_sorted(extra, 2u32, 3u64) == 1i32
+    assert native_fs_bsearch_u64_sorted(extra, 2u32, 5u64) == -2i32
+    assert native_fs_bsearch_u64_sorted(extra, 2u32, 7u64) == -2i32
+    assert native_fs_bsearch_u64_sorted(extra, 3u32, 5u64) == 2i32
+    assert native_fs_bsearch_u64_sorted(extra, 0u32, 1u64) == -2i32
+
+    // u64 extremes.
+    let extremes: [u64; 3] = [0u64, 1u64, 0xFFFFFFFFFFFFFFFFu64]
+    assert native_fs_bsearch_u64_sorted(extremes, 3u32, 0u64) == 0i32
+    assert native_fs_bsearch_u64_sorted(extremes, 3u32, 1u64) == 1i32
+    assert native_fs_bsearch_u64_sorted(extremes, 3u32, 0xFFFFFFFFFFFFFFFFu64) == 2i32
+    assert native_fs_bsearch_u64_sorted(extremes, 3u32, 2u64) == -2i32
+    assert native_fs_bsearch_u64_sorted(extremes, 3u32, 0xFFFFFFFFFFFFFFFEu64) == -2i32
+}
+
+test "fs_glob_bsearch binary search on 1024 entries and OOB counts" {
+    let arr: [u64; 1024] = [0u64; 1024]
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        arr[i] = i * 0x100000001B3u64 + 7u64
+        i += 1u64
+    }
+    assert native_fs_bsearch_u64_sorted(arr, 1024u32, arr[0u64]) == 0i32
+    assert native_fs_bsearch_u64_sorted(arr, 1024u32, arr[512u64]) == 512i32
+    assert native_fs_bsearch_u64_sorted(arr, 1024u32, arr[1023u64]) == 1023i32
+    assert native_fs_bsearch_u64_sorted(arr, 1024u32, arr[1023u64] + 1u64) == -2i32
+    assert native_fs_bsearch_u64_sorted(arr, 1024u32, arr[512u64] - 1u64) == -2i32
+    assert native_fs_bsearch_u64_sorted(arr, 512u32, arr[512u64]) == -2i32
+    assert native_fs_bsearch_u64_sorted(arr, 1024u32, 0u64) == -2i32
+
+    // Count beyond slice bounds or i32 index range.
+    assert native_fs_bsearch_u64_sorted(arr, 1025u32, arr[0u64]) == -1i32
+    assert native_fs_bsearch_u64_sorted(arr, 0xFFFFFFFFu32, arr[0u64]) == -1i32
+    assert native_fs_bsearch_u64_sorted(arr, 0x80000000u32, arr[0u64]) == -1i32
+
+    let empty: [u64] = []
+    assert native_fs_bsearch_u64_sorted(empty, 1u32, 0u64) == -1i32
+    let extra: [u64; 4] = [1u64, 3u64, 5u64, 7u64]
+    assert native_fs_bsearch_u64_sorted(extra, 5u32, 1u64) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Sector-aligned I/O planner
+// ----------------------------------------------------------------------------
+
+test "fs_glob_bsearch aligned io plans mid-sector, aligned and multi-sector spans" {
+    let sentinel: u64 = 0xDEADBEEFDEADBEEFu64
+
+    // 4KB sector, unaligned mid-sector request.
+    let p1: [u64; 4] = [sentinel; 4]
+    assert native_fs_plan_aligned_io(5000u64, 100u64, 4096u32, mut p1) == 1i32
+    assert p1[0u64] == 4096u64
+    assert p1[1u64] == 4096u64
+    assert p1[2u64] == 904u64
+    assert p1[3u64] == sentinel
+
+    // Exactly sector-aligned offset and length.
+    let p2: [u64; 4] = [sentinel; 4]
+    assert native_fs_plan_aligned_io(8192u64, 4096u64, 4096u32, mut p2) == 1i32
+    assert p2[0u64] == 8192u64
+    assert p2[1u64] == 4096u64
+    assert p2[2u64] == 0u64
+    assert p2[3u64] == sentinel
+
+    // Span crossing three 4KB sectors.
+    let p3: [u64; 4] = [sentinel; 4]
+    assert native_fs_plan_aligned_io(4196u64, 9000u64, 4096u32, mut p3) == 1i32
+    assert p3[0u64] == 4096u64
+    assert p3[1u64] == 12288u64
+    assert p3[2u64] == 100u64
+    assert p3[3u64] == sentinel
+
+    // Boundary-aligned edge cases.
+    let p4: [u64; 4] = [sentinel; 4]
+    assert native_fs_plan_aligned_io(0u64, 4096u64, 4096u32, mut p4) == 1i32
+    assert p4[0u64] == 0u64
+    assert p4[1u64] == 4096u64
+    assert p4[2u64] == 0u64
+    assert p4[3u64] == sentinel
+
+    let p5: [u64; 4] = [sentinel; 4]
+    assert native_fs_plan_aligned_io(1u64, 4095u64, 4096u32, mut p5) == 1i32
+    assert p5[0u64] == 0u64
+    assert p5[1u64] == 4096u64
+    assert p5[2u64] == 1u64
+
+    let p6: [u64; 4] = [sentinel; 4]
+    assert native_fs_plan_aligned_io(1u64, 4096u64, 4096u32, mut p6) == 1i32
+    assert p6[0u64] == 0u64
+    assert p6[1u64] == 8192u64
+    assert p6[2u64] == 1u64
+
+    let p7: [u64; 4] = [sentinel; 4]
+    assert native_fs_plan_aligned_io(4095u64, 1u64, 4096u32, mut p7) == 1i32
+    assert p7[0u64] == 0u64
+    assert p7[1u64] == 4096u64
+    assert p7[2u64] == 4095u64
+
+    let p8: [u64; 4] = [sentinel; 4]
+    assert native_fs_plan_aligned_io(4096u64, 1u64, 4096u32, mut p8) == 1i32
+    assert p8[0u64] == 4096u64
+    assert p8[1u64] == 4096u64
+    assert p8[2u64] == 0u64
+
+    let p9: [u64; 4] = [sentinel; 4]
+    assert native_fs_plan_aligned_io(12287u64, 1u64, 4096u32, mut p9) == 1i32
+    assert p9[0u64] == 8192u64
+    assert p9[1u64] == 4096u64
+    assert p9[2u64] == 4095u64
+
+    // 512-byte sector and sector size 1.
+    let p10: [u64; 4] = [sentinel; 4]
+    assert native_fs_plan_aligned_io(1000u64, 24u64, 512u32, mut p10) == 1i32
+    assert p10[0u64] == 512u64
+    assert p10[1u64] == 512u64
+    assert p10[2u64] == 488u64
+
+    let p11: [u64; 4] = [sentinel; 4]
+    assert native_fs_plan_aligned_io(1000u64, 25u64, 512u32, mut p11) == 1i32
+    assert p11[0u64] == 512u64
+    assert p11[1u64] == 1024u64
+    assert p11[2u64] == 488u64
+
+    let p12: [u64; 4] = [sentinel; 4]
+    assert native_fs_plan_aligned_io(123u64, 45u64, 1u32, mut p12) == 1i32
+    assert p12[0u64] == 123u64
+    assert p12[1u64] == 45u64
+    assert p12[2u64] == 0u64
+}
+
+test "fs_glob_bsearch aligned io zero length and invalid input rejection" {
+    let sentinel: u64 = 0xA5A5A5A5A5A5A5A5u64
+
+    // Zero-length requests return 0 with head_skip 0.
+    let z1: [u64; 4] = [sentinel; 4]
+    assert native_fs_plan_aligned_io(5000u64, 0u64, 4096u32, mut z1) == 0i32
+    assert z1[0u64] == 4096u64
+    assert z1[1u64] == 0u64
+    assert z1[2u64] == 0u64
+    assert z1[3u64] == sentinel
+
+    let z2: [u64; 4] = [sentinel; 4]
+    assert native_fs_plan_aligned_io(4096u64, 0u64, 4096u32, mut z2) == 0i32
+    assert z2[0u64] == 4096u64
+    assert z2[1u64] == 0u64
+    assert z2[2u64] == 0u64
+
+    let z3: [u64; 4] = [sentinel; 4]
+    assert native_fs_plan_aligned_io(0u64, 0u64, 4096u32, mut z3) == 0i32
+    assert z3[0u64] == 0u64
+    assert z3[1u64] == 0u64
+    assert z3[2u64] == 0u64
+
+    let z4: [u64; 4] = [sentinel; 4]
+    assert native_fs_plan_aligned_io(
+        0xFFFFFFFFFFFFFFFFu64,
+        0u64,
+        4096u32,
+        mut z4,
+    ) == 0i32
+    assert z4[0u64] == 0xFFFFFFFFFFFFF000u64
+    assert z4[1u64] == 0u64
+    assert z4[2u64] == 0u64
+
+    let z5: [u64; 4] = [sentinel; 4]
+    assert native_fs_plan_aligned_io(1000u64, 0u64, 512u32, mut z5) == 0i32
+    assert z5[0u64] == 512u64
+    assert z5[1u64] == 0u64
+    assert z5[2u64] == 0u64
+
+    // Non-power-of-two and zero sector sizes are rejected untouched.
+    let bad_sector: [u64; 4] = [sentinel; 4]
+    assert native_fs_plan_aligned_io(0u64, 1u64, 0u32, mut bad_sector) == -1i32
+    assert native_fs_plan_aligned_io(0u64, 1u64, 3u32, mut bad_sector) == -1i32
+    assert native_fs_plan_aligned_io(0u64, 1u64, 5u32, mut bad_sector) == -1i32
+    assert native_fs_plan_aligned_io(0u64, 1u64, 4095u32, mut bad_sector) == -1i32
+    assert native_fs_plan_aligned_io(0u64, 1u64, 8193u32, mut bad_sector) == -1i32
+    assert native_fs_plan_aligned_io(0u64, 1u64, 0xFFFFFFFFu32, mut bad_sector) == -1i32
+    let k: u64 = 0u64
+    while k < 4u64 {
+        assert bad_sector[k] == sentinel
+        k += 1u64
+    }
+
+    // Output slice must have at least three u64 slots.
+    let short2: [u64; 2] = [sentinel; 2]
+    assert native_fs_plan_aligned_io(0u64, 1u64, 4096u32, mut short2) == -1i32
+    assert short2[0u64] == sentinel
+    assert short2[1u64] == sentinel
+
+    let short0: [u64; 0] = []
+    assert native_fs_plan_aligned_io(0u64, 1u64, 4096u32, mut short0) == -1i32
+
+    // u64 overflow in offset + byte_len or alignment rounding is rejected.
+    let ovf1: [u64; 4] = [sentinel; 4]
+    assert native_fs_plan_aligned_io(
+        0xFFFFFFFFFFFFFFFFu64,
+        1u64,
+        4096u32,
+        mut ovf1,
+    ) == -1i32
+    assert native_fs_plan_aligned_io(
+        0xFFFFFFFFFFFFFFF5u64,
+        100u64,
+        4096u32,
+        mut ovf1,
+    ) == -1i32
+    assert native_fs_plan_aligned_io(
+        0u64,
+        0xFFFFFFFFFFFFFFFFu64,
+        4096u32,
+        mut ovf1,
+    ) == -1i32
+    assert native_fs_plan_aligned_io(
+        0xFFFFFFFFFFFFFF9Bu64,
+        100u64,
+        4096u32,
+        mut ovf1,
+    ) == -1i32
+    k = 0u64
+    while k < 4u64 {
+        assert ovf1[k] == sentinel
+        k += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "fs_glob_bsearch kernels run under @budget(max_heap_allocs: 0)" {
+    let pat: [u8] = "*.PSARC"
+    let txt: [u8] = "Data/Level01.psarc"
+    assert fidx_t_zero_glob(pat, pat.len().to_u32(), txt, txt.len().to_u32()) == 1i32
+    assert fidx_t_zero_glob(pat, 99u32, txt, txt.len().to_u32()) == -1i32
+
+    let table: [u64; 8] = [3u64, 11u64, 19u64, 29u64, 37u64, 47u64, 59u64, 71u64]
+    assert fidx_t_zero_bsearch(table, 8u32, 3u64) == 0i32
+    assert fidx_t_zero_bsearch(table, 8u32, 47u64) == 5i32
+    assert fidx_t_zero_bsearch(table, 8u32, 71u64) == 7i32
+    assert fidx_t_zero_bsearch(table, 8u32, 50u64) == -2i32
+    assert fidx_t_zero_bsearch(table, 9u32, 3u64) == -1i32
+
+    let plan: [u64; 3] = [0u64; 3]
+    assert fidx_t_zero_plan(5000u64, 100u64, 4096u32, mut plan) == 1i32
+    assert plan[0u64] == 4096u64
+    assert plan[1u64] == 4096u64
+    assert plan[2u64] == 904u64
+    assert fidx_t_zero_plan(5000u64, 0u64, 4096u32, mut plan) == 0i32
+    assert plan[0u64] == 4096u64
+    assert plan[1u64] == 0u64
+    assert plan[2u64] == 0u64
+}

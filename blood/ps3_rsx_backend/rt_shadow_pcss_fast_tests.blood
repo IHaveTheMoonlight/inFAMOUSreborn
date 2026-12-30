@@ -1,0 +1,663 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, NaN-Safety, OOB & Zero-Alloc Budget Tests for
+// rt_shadow_pcss_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn pcss_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn pcss_t_all_eq_f32(buf: [f32], expected: f32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != expected {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pcss_t_zero_alloc_blocker_search(
+    depth_map: [f32],
+    w: u32,
+    h: u32,
+    u: f32,
+    v: f32,
+    receiver_z: f32,
+    search_radius_uv: f32,
+    bias: f32,
+    n_samples: u32,
+    rot_rad: f32,
+    mut out_avg_z1: [f32],
+) -> i32 {
+    native_rsx_pcss_blocker_search_2d(
+        depth_map,
+        w,
+        h,
+        u,
+        v,
+        receiver_z,
+        search_radius_uv,
+        bias,
+        n_samples,
+        rot_rad,
+        mut out_avg_z1,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pcss_t_zero_alloc_penumbra(
+    receiver_z: f32,
+    avg_blocker_z: f32,
+    light_size_uv: f32,
+    min_r: f32,
+    max_r: f32,
+    mut out_r1: [f32],
+) -> i32 {
+    native_rsx_pcss_penumbra_radius(
+        receiver_z,
+        avg_blocker_z,
+        light_size_uv,
+        min_r,
+        max_r,
+        mut out_r1,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pcss_t_zero_alloc_vogel_pcf(
+    depth_map: [f32],
+    w: u32,
+    h: u32,
+    u: f32,
+    v: f32,
+    receiver_z: f32,
+    filter_radius_uv: f32,
+    bias: f32,
+    n_samples: u32,
+    rot_rad: f32,
+    mut out_vis1: [f32],
+) -> i32 {
+    native_rsx_pcss_vogel_pcf_2d(
+        depth_map,
+        w,
+        h,
+        u,
+        v,
+        receiver_z,
+        filter_radius_uv,
+        bias,
+        n_samples,
+        rot_rad,
+        mut out_vis1,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: blocker search unoccluded, uniform blocker and NaN depth
+// ----------------------------------------------------------------------------
+
+test "rt_shadow_pcss blocker search unoccluded and uniform blocker" {
+    let lit_map: [f32; 64] = [1.0f32; 64]
+    let out: [f32; 3] = [-7.0f32; 3]
+    let rc0 = native_rsx_pcss_blocker_search_2d(
+        lit_map,
+        8u32,
+        8u32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        0.25f32,
+        0.01f32,
+        16u32,
+        0.3f32,
+        mut out,
+    )
+    assert rc0 == 0i32
+    assert out[0] == 0.0f32
+    assert out[1] == -7.0f32
+    assert out[2] == -7.0f32
+
+    let blocker_map: [f32; 64] = [0.2f32; 64]
+    let bout: [f32; 3] = [-7.0f32; 3]
+    let rc1 = native_rsx_pcss_blocker_search_2d(
+        blocker_map,
+        8u32,
+        8u32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        0.25f32,
+        0.01f32,
+        16u32,
+        0.3f32,
+        mut bout,
+    )
+    assert rc1 == 16i32
+    assert pcss_t_approx(bout[0], 0.2f32, 1.0e-6f32)
+    assert bout[1] == -7.0f32
+    assert bout[2] == -7.0f32
+
+    // A single-sample blocker average is exactly the sampled depth.
+    let one: [f32; 1] = [-7.0f32; 1]
+    let rc2 = native_rsx_pcss_blocker_search_2d(
+        blocker_map,
+        8u32,
+        8u32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        0.25f32,
+        0.01f32,
+        1u32,
+        0.0f32,
+        mut one,
+    )
+    assert rc2 == 1i32
+    assert one[0] == 0.2f32
+
+    // Bias lowers the threshold: 0.2 is no longer closer than 0.5 - 0.4.
+    let no_block: [f32; 1] = [-7.0f32; 1]
+    let rc3 = native_rsx_pcss_blocker_search_2d(
+        blocker_map,
+        8u32,
+        8u32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        0.25f32,
+        0.4f32,
+        16u32,
+        0.0f32,
+        mut no_block,
+    )
+    assert rc3 == 0i32
+    assert no_block[0] == 0.0f32
+
+    // Non-finite depth texels are ignored rather than counted as blockers.
+    let nan_map: [f32; 64] = [std.f32.NAN; 64]
+    let nan_out: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_pcss_blocker_search_2d(
+        nan_map,
+        8u32,
+        8u32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        0.25f32,
+        0.0f32,
+        16u32,
+        0.0f32,
+        mut nan_out,
+    ) == 0i32
+    assert nan_out[0] == 0.0f32
+
+    // Maximum sample count covers the whole disk.
+    let max_out: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_pcss_blocker_search_2d(
+        blocker_map,
+        8u32,
+        8u32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        0.25f32,
+        0.0f32,
+        64u32,
+        0.0f32,
+        mut max_out,
+    ) == 64i32
+    assert pcss_t_approx(max_out[0], 0.2f32, 1.0e-6f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: penumbra radius growth and [min_r, max_r] clamping
+// ----------------------------------------------------------------------------
+
+test "rt_shadow_pcss penumbra radius tighter blocker and clamping" {
+    let r_out: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_pcss_penumbra_radius(
+        0.5f32,
+        0.49f32,
+        0.5f32,
+        0.01f32,
+        1.0f32,
+        mut r_out,
+    ) == 0i32
+    let r_close = r_out[0]
+    assert pcss_t_approx(r_close, 0.5f32 * 0.01f32 / 0.49f32, 1.0e-6f32)
+    assert r_out[1] == -7.0f32
+
+    // A closer blocker gives a tighter penumbra than a farther blocker.
+    let r_far_out: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_pcss_penumbra_radius(
+        0.5f32,
+        0.2f32,
+        0.5f32,
+        0.01f32,
+        1.0f32,
+        mut r_far_out,
+    ) == 0i32
+    let r_far = r_far_out[0]
+    assert pcss_t_approx(r_far, 0.75f32, 1.0e-6f32)
+    assert r_far > r_close
+
+    // A farther receiver widens the penumbra further, clamped to max_r.
+    let r_max_out: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_pcss_penumbra_radius(
+        0.8f32,
+        0.2f32,
+        0.5f32,
+        0.01f32,
+        1.0f32,
+        mut r_max_out,
+    ) == 0i32
+    assert r_max_out[0] == 1.0f32
+    assert r_max_out[0] > r_far
+
+    // Receiver at or behind the blocker clamps up to min_r.
+    let r_min_out: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_pcss_penumbra_radius(
+        0.1f32,
+        0.2f32,
+        0.5f32,
+        0.01f32,
+        1.0f32,
+        mut r_min_out,
+    ) == 0i32
+    assert r_min_out[0] == 0.01f32
+
+    // Zero light size also clamps to min_r.
+    let r_zero_out: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_pcss_penumbra_radius(
+        0.9f32,
+        0.2f32,
+        0.0f32,
+        0.02f32,
+        0.5f32,
+        mut r_zero_out,
+    ) == 0i32
+    assert r_zero_out[0] == 0.02f32
+
+    // min_r == max_r is valid and pins the result.
+    let r_pin_out: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_pcss_penumbra_radius(
+        0.9f32,
+        0.2f32,
+        2.0f32,
+        0.25f32,
+        0.25f32,
+        mut r_pin_out,
+    ) == 0i32
+    assert r_pin_out[0] == 0.25f32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: Vogel PCF fully lit, fully shadowed, split half-shadow and NaN
+// ----------------------------------------------------------------------------
+
+test "rt_shadow_pcss vogel pcf lit shadowed and split visibility" {
+    let lit_map: [f32; 64] = [1.0f32; 64]
+    let out_lit: [f32; 3] = [-7.0f32; 3]
+    let rc_lit = native_rsx_pcss_vogel_pcf_2d(
+        lit_map,
+        8u32,
+        8u32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        0.25f32,
+        0.01f32,
+        16u32,
+        0.3f32,
+        mut out_lit,
+    )
+    assert rc_lit == 16i32
+    assert out_lit[0] == 1.0f32
+    assert out_lit[1] == -7.0f32
+    assert out_lit[2] == -7.0f32
+
+    let shadow_map: [f32; 64] = [0.2f32; 64]
+    let out_shadow: [f32; 1] = [-7.0f32; 1]
+    let rc_shadow = native_rsx_pcss_vogel_pcf_2d(
+        shadow_map,
+        8u32,
+        8u32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        0.25f32,
+        0.0f32,
+        16u32,
+        0.3f32,
+        mut out_shadow,
+    )
+    assert rc_shadow == 0i32
+    assert out_shadow[0] == 0.0f32
+
+    // Half-shadow map: left half shadowed, right half lit.
+    let split: [f32; 16] = [
+        0.2f32, 0.2f32, 0.8f32, 0.8f32,
+        0.2f32, 0.2f32, 0.8f32, 0.8f32,
+        0.2f32, 0.2f32, 0.8f32, 0.8f32,
+        0.2f32, 0.2f32, 0.8f32, 0.8f32,
+    ]
+    let out_split: [f32; 1] = [-7.0f32; 1]
+    let rc_split = native_rsx_pcss_vogel_pcf_2d(
+        split,
+        4u32,
+        4u32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        0.25f32,
+        0.0f32,
+        32u32,
+        0.0f32,
+        mut out_split,
+    )
+    assert rc_split > 0i32 && rc_split < 32i32
+    assert out_split[0] > 0.0f32 && out_split[0] < 1.0f32
+    assert pcss_t_approx(
+        out_split[0],
+        rc_split.to_f32() / 32.0f32,
+        1.0e-6f32,
+    )
+
+    // NaN depth samples are treated as lit.
+    let nan_map: [f32; 16] = [std.f32.NAN; 16]
+    let out_nan: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_pcss_vogel_pcf_2d(
+        nan_map,
+        4u32,
+        4u32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        0.25f32,
+        0.0f32,
+        16u32,
+        0.0f32,
+        mut out_nan,
+    ) == 16i32
+    assert out_nan[0] == 1.0f32
+
+    // Bias lowers the threshold so a shadowed map becomes fully lit.
+    let out_bias: [f32; 1] = [-7.0f32; 1]
+    assert native_rsx_pcss_vogel_pcf_2d(
+        shadow_map,
+        8u32,
+        8u32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        0.25f32,
+        0.4f32,
+        16u32,
+        0.0f32,
+        mut out_bias,
+    ) == 16i32
+    assert out_bias[0] == 1.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Invalid scalar parameters, OOB slices and NaN rejection leave outputs
+// untouched
+// ----------------------------------------------------------------------------
+
+test "rt_shadow_pcss invalid inputs OOB and NaN rejection" {
+    let map: [f32; 16] = [0.2f32; 16]
+    let empty_out: [f32; 0] = []
+
+    // Blocker search: bad dimensions, sample count, bounds and parameters.
+    let out: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_pcss_blocker_search_2d(
+        map, 0u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 8u32, 0.0f32, mut out,
+    ) == -1i32
+    assert native_rsx_pcss_blocker_search_2d(
+        map, 4u32, 0u32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 8u32, 0.0f32, mut out,
+    ) == -1i32
+    assert native_rsx_pcss_blocker_search_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 0u32, 0.0f32, mut out,
+    ) == -1i32
+    assert native_rsx_pcss_blocker_search_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 65u32, 0.0f32, mut out,
+    ) == -1i32
+    assert native_rsx_pcss_blocker_search_2d(
+        map, 5u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 8u32, 0.0f32, mut out,
+    ) == -1i32
+    assert native_rsx_pcss_blocker_search_2d(
+        map, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 8u32, 0.0f32, mut out,
+    ) == -1i32
+    assert native_rsx_pcss_blocker_search_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 8u32, 0.0f32, mut empty_out,
+    ) == -1i32
+    assert native_rsx_pcss_blocker_search_2d(
+        map, 4u32, 4u32, std.f32.NAN, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 8u32, 0.0f32, mut out,
+    ) == -1i32
+    assert native_rsx_pcss_blocker_search_2d(
+        map, 4u32, 4u32, 0.5f32, std.f32.NAN, 0.5f32,
+        0.25f32, 0.0f32, 8u32, 0.0f32, mut out,
+    ) == -1i32
+    assert native_rsx_pcss_blocker_search_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, std.f32.NAN,
+        0.25f32, 0.0f32, 8u32, 0.0f32, mut out,
+    ) == -1i32
+    assert native_rsx_pcss_blocker_search_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        std.f32.NAN, 0.0f32, 8u32, 0.0f32, mut out,
+    ) == -1i32
+    assert native_rsx_pcss_blocker_search_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, std.f32.NAN, 8u32, 0.0f32, mut out,
+    ) == -1i32
+    assert native_rsx_pcss_blocker_search_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 8u32, std.f32.NAN, mut out,
+    ) == -1i32
+    assert native_rsx_pcss_blocker_search_2d(
+        map, 4u32, 4u32, std.f32.INFINITY, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 8u32, 0.0f32, mut out,
+    ) == -1i32
+    assert native_rsx_pcss_blocker_search_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 8u32, std.f32.NEG_INFINITY, mut out,
+    ) == -1i32
+    assert native_rsx_pcss_blocker_search_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        -0.1f32, 0.0f32, 8u32, 0.0f32, mut out,
+    ) == -1i32
+    assert native_rsx_pcss_blocker_search_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, -0.1f32, 8u32, 0.0f32, mut out,
+    ) == -1i32
+    assert pcss_t_all_eq_f32(out, -7.0f32)
+
+    // Penumbra radius: non-positive / non-finite blocker depth, bad floats.
+    let out_r: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_pcss_penumbra_radius(
+        0.5f32, 0.2f32, 0.5f32, 0.01f32, 1.0f32, mut empty_out,
+    ) == -1i32
+    assert native_rsx_pcss_penumbra_radius(
+        std.f32.NAN, 0.2f32, 0.5f32, 0.01f32, 1.0f32, mut out_r,
+    ) == -1i32
+    assert native_rsx_pcss_penumbra_radius(
+        std.f32.INFINITY, 0.2f32, 0.5f32, 0.01f32, 1.0f32, mut out_r,
+    ) == -1i32
+    assert native_rsx_pcss_penumbra_radius(
+        0.5f32, std.f32.NAN, 0.5f32, 0.01f32, 1.0f32, mut out_r,
+    ) == -1i32
+    assert native_rsx_pcss_penumbra_radius(
+        0.5f32, std.f32.INFINITY, 0.5f32, 0.01f32, 1.0f32, mut out_r,
+    ) == -1i32
+    assert native_rsx_pcss_penumbra_radius(
+        0.5f32, 0.0f32, 0.5f32, 0.01f32, 1.0f32, mut out_r,
+    ) == -1i32
+    assert native_rsx_pcss_penumbra_radius(
+        0.5f32, -0.2f32, 0.5f32, 0.01f32, 1.0f32, mut out_r,
+    ) == -1i32
+    assert native_rsx_pcss_penumbra_radius(
+        0.5f32, 1.0e-6f32, 0.5f32, 0.01f32, 1.0f32, mut out_r,
+    ) == -1i32
+    assert native_rsx_pcss_penumbra_radius(
+        0.5f32, 0.2f32, std.f32.NAN, 0.01f32, 1.0f32, mut out_r,
+    ) == -1i32
+    assert native_rsx_pcss_penumbra_radius(
+        0.5f32, 0.2f32, -0.5f32, 0.01f32, 1.0f32, mut out_r,
+    ) == -1i32
+    assert native_rsx_pcss_penumbra_radius(
+        0.5f32, 0.2f32, 0.5f32, std.f32.NAN, 1.0f32, mut out_r,
+    ) == -1i32
+    assert native_rsx_pcss_penumbra_radius(
+        0.5f32, 0.2f32, 0.5f32, -0.01f32, 1.0f32, mut out_r,
+    ) == -1i32
+    assert native_rsx_pcss_penumbra_radius(
+        0.5f32, 0.2f32, 0.5f32, 0.01f32, std.f32.NAN, mut out_r,
+    ) == -1i32
+    assert native_rsx_pcss_penumbra_radius(
+        0.5f32, 0.2f32, 0.5f32, 0.01f32, std.f32.INFINITY, mut out_r,
+    ) == -1i32
+    assert native_rsx_pcss_penumbra_radius(
+        0.5f32, 0.2f32, 0.5f32, 0.5f32, 0.25f32, mut out_r,
+    ) == -1i32
+    assert pcss_t_all_eq_f32(out_r, -7.0f32)
+
+    // Vogel PCF: bad dimensions, sample count, bounds and parameters.
+    let vis: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_pcss_vogel_pcf_2d(
+        map, 0u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 8u32, 0.0f32, mut vis,
+    ) == -1i32
+    assert native_rsx_pcss_vogel_pcf_2d(
+        map, 4u32, 0u32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 8u32, 0.0f32, mut vis,
+    ) == -1i32
+    assert native_rsx_pcss_vogel_pcf_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 0u32, 0.0f32, mut vis,
+    ) == -1i32
+    assert native_rsx_pcss_vogel_pcf_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 65u32, 0.0f32, mut vis,
+    ) == -1i32
+    assert native_rsx_pcss_vogel_pcf_2d(
+        map, 5u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 8u32, 0.0f32, mut vis,
+    ) == -1i32
+    assert native_rsx_pcss_vogel_pcf_2d(
+        map, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 8u32, 0.0f32, mut vis,
+    ) == -1i32
+    assert native_rsx_pcss_vogel_pcf_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 8u32, 0.0f32, mut empty_out,
+    ) == -1i32
+    assert native_rsx_pcss_vogel_pcf_2d(
+        map, 4u32, 4u32, std.f32.NAN, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 8u32, 0.0f32, mut vis,
+    ) == -1i32
+    assert native_rsx_pcss_vogel_pcf_2d(
+        map, 4u32, 4u32, 0.5f32, std.f32.NAN, 0.5f32,
+        0.25f32, 0.0f32, 8u32, 0.0f32, mut vis,
+    ) == -1i32
+    assert native_rsx_pcss_vogel_pcf_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, std.f32.NAN,
+        0.25f32, 0.0f32, 8u32, 0.0f32, mut vis,
+    ) == -1i32
+    assert native_rsx_pcss_vogel_pcf_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        std.f32.NAN, 0.0f32, 8u32, 0.0f32, mut vis,
+    ) == -1i32
+    assert native_rsx_pcss_vogel_pcf_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, std.f32.NAN, 8u32, 0.0f32, mut vis,
+    ) == -1i32
+    assert native_rsx_pcss_vogel_pcf_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, 0.0f32, 8u32, std.f32.NAN, mut vis,
+    ) == -1i32
+    assert native_rsx_pcss_vogel_pcf_2d(
+        map, 4u32, 4u32, 0.5f32, std.f32.NEG_INFINITY, 0.5f32,
+        0.25f32, 0.0f32, 8u32, 0.0f32, mut vis,
+    ) == -1i32
+    assert native_rsx_pcss_vogel_pcf_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, std.f32.INFINITY,
+        0.25f32, 0.0f32, 8u32, 0.0f32, mut vis,
+    ) == -1i32
+    assert native_rsx_pcss_vogel_pcf_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        -0.1f32, 0.0f32, 8u32, 0.0f32, mut vis,
+    ) == -1i32
+    assert native_rsx_pcss_vogel_pcf_2d(
+        map, 4u32, 4u32, 0.5f32, 0.5f32, 0.5f32,
+        0.25f32, -0.1f32, 8u32, 0.0f32, mut vis,
+    ) == -1i32
+    assert pcss_t_all_eq_f32(vis, -7.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "rt_shadow_pcss kernels run under @budget(max_heap_allocs: 0)" {
+    let map: [f32; 16] = [0.2f32; 16]
+
+    let out_avg: [f32; 1] = [-7.0f32; 1]
+    assert pcss_t_zero_alloc_blocker_search(
+        map,
+        4u32,
+        4u32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        0.25f32,
+        0.0f32,
+        8u32,
+        0.0f32,
+        mut out_avg,
+    ) == 8i32
+    assert pcss_t_approx(out_avg[0], 0.2f32, 1.0e-6f32)
+
+    let out_r: [f32; 1] = [-7.0f32; 1]
+    assert pcss_t_zero_alloc_penumbra(
+        0.5f32,
+        0.2f32,
+        0.5f32,
+        0.01f32,
+        1.0f32,
+        mut out_r,
+    ) == 0i32
+    assert pcss_t_approx(out_r[0], 0.75f32, 1.0e-6f32)
+
+    let out_vis: [f32; 1] = [-7.0f32; 1]
+    assert pcss_t_zero_alloc_vogel_pcf(
+        map,
+        4u32,
+        4u32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        0.25f32,
+        0.0f32,
+        8u32,
+        0.0f32,
+        mut out_vis,
+    ) == 0i32
+    assert out_vis[0] == 0.0f32
+}

@@ -1,0 +1,286 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX PCSS shadow fast kernels (Blood 0.0.28)
+//
+// 100% hardware-agnostic and zero-allocation: only portable `std.f32` and
+// `std.u32` scalar operations are used, with no architecture- or
+// vendor-specific intrinsics. The same code runs on every CPU and GPU backend:
+//   1. 2D Vogel-disk blocker search over a nearest-texel depth map
+//   2. PCSS penumbra radius from receiver and average blocker depth
+//   3. 2D Vogel-disk PCF visibility filter with NaN-as-lit semantics
+//
+// Every public kernel validates all scalar parameters and slice bounds before
+// writing and returns -1i32 on invalid input with outputs left untouched.
+// ============================================================================
+
+priv const pcss_k_golden_angle: f32 = 2.3999632297f32
+priv const pcss_k_min_avg_blocker_z: f32 = 1.0e-6f32
+
+// Validate the shared 2D sample-kernel inputs: dimensions, sample count,
+// float finiteness / sign constraints and slice bounds.
+@inline(always)
+@overflow(wrap)
+priv fn pcss_k_sample_params_valid(
+    depth_map: [f32],
+    w: u32,
+    h: u32,
+    u: f32,
+    v: f32,
+    receiver_z: f32,
+    radius_uv: f32,
+    bias: f32,
+    n_samples: u32,
+    rot_rad: f32,
+    out_len: u64,
+) -> bool {
+    if w < 1u32 || h < 1u32 {
+        return false
+    }
+    if n_samples < 1u32 || n_samples > 64u32 {
+        return false
+    }
+    if out_len < 1u64 {
+        return false
+    }
+    if !std.f32.is_finite(u) || !std.f32.is_finite(v) ||
+        !std.f32.is_finite(receiver_z) || !std.f32.is_finite(radius_uv) ||
+        !std.f32.is_finite(bias) || !std.f32.is_finite(rot_rad) {
+        return false
+    }
+    if !(radius_uv >= 0.0f32) || !(bias >= 0.0f32) {
+        return false
+    }
+    let texels = w.to_u64() * h.to_u64()
+    depth_map.len() >= texels
+}
+
+// Fetch the nearest-texel depth for Vogel disk sample `i` at texture
+// coordinate (u, v) with radius `radius_uv` and rotation `rot_rad`.
+@inline(always)
+@overflow(wrap)
+priv fn pcss_k_sample_depth_2d(
+    depth_map: [f32],
+    w: u64,
+    h: u64,
+    u: f32,
+    v: f32,
+    radius_uv: f32,
+    n_f: f32,
+    i: u64,
+    rot_rad: f32,
+) -> f32 {
+    let fi = i.to_f32()
+    let r = std.f32.sqrt((fi + 0.5f32) / n_f) * radius_uv
+    let theta = fi * pcss_k_golden_angle + rot_rad
+    let su = std.f32.clamp(u + r * std.f32.cos(theta), 0.0f32, 1.0f32)
+    let sv = std.f32.clamp(v + r * std.f32.sin(theta), 0.0f32, 1.0f32)
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let px_raw = std.f32.to_u32_sat(std.f32.floor(su * wf)).to_u64()
+    let py_raw = std.f32.to_u32_sat(std.f32.floor(sv * hf)).to_u64()
+    let max_x = w - 1u64
+    let max_y = h - 1u64
+    let px = if px_raw > max_x { max_x } else { px_raw }
+    let py = if py_raw > max_y { max_y } else { py_raw }
+    depth_map[py * w + px]
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: 2D Vogel-disk blocker search.
+//
+// Samples `n_samples` (1..64) nearest-texel depths in a Vogel disk of radius
+// `search_radius_uv` around (u, v), rotated by `rot_rad`. Samples whose finite
+// depth is strictly closer than `receiver_z - bias` contribute to the average
+// blocker depth. Writes the average blocker depth to `out_avg_z1[0]`, or
+// 0.0 when no blocker was found, and returns the blocker count.
+//
+// Returns -1 when w/h are 0, n_samples is outside 1..64, any float parameter
+// is non-finite, radius or bias is negative, `depth_map` has fewer than
+// w * h elements, or `out_avg_z1` is empty. Output is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pcss_blocker_search_2d(
+    depth_map: [f32],
+    w: u32,
+    h: u32,
+    u: f32,
+    v: f32,
+    receiver_z: f32,
+    search_radius_uv: f32,
+    bias: f32,
+    n_samples: u32,
+    rot_rad: f32,
+    mut out_avg_z1: [f32],
+) -> i32 {
+    if !pcss_k_sample_params_valid(
+        depth_map,
+        w,
+        h,
+        u,
+        v,
+        receiver_z,
+        search_radius_uv,
+        bias,
+        n_samples,
+        rot_rad,
+        out_avg_z1.len(),
+    ) {
+        return -1i32
+    }
+
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = n_samples.to_u64()
+    let n_f = n_samples.to_f32()
+    let threshold = receiver_z - bias
+    let blocker_sum: f32 = 0.0f32
+    let blockers: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let d = pcss_k_sample_depth_2d(
+            depth_map,
+            wu,
+            hu,
+            u,
+            v,
+            search_radius_uv,
+            n_f,
+            i,
+            rot_rad,
+        )
+        if std.f32.is_finite(d) && d < threshold {
+            blocker_sum += d
+            blockers += 1u32
+        }
+        i += 1u64
+    }
+
+    if blockers > 0u32 {
+        out_avg_z1[0] = blocker_sum / blockers.to_f32()
+    } else {
+        out_avg_z1[0] = 0.0f32
+    }
+    blockers.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: PCSS penumbra radius.
+//
+//     raw = light_size_uv * max(receiver_z - avg_blocker_z, 0) / avg_blocker_z
+//     out_r1[0] = clamp(raw, min_r, max_r)
+//
+// Returns 0, or -1 when any float parameter is non-finite, avg_blocker_z is
+// not greater than 1e-6, light_size_uv or min_r is negative, max_r < min_r,
+// or `out_r1` is empty. Output is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pcss_penumbra_radius(
+    receiver_z: f32,
+    avg_blocker_z: f32,
+    light_size_uv: f32,
+    min_r: f32,
+    max_r: f32,
+    mut out_r1: [f32],
+) -> i32 {
+    if out_r1.len() < 1u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(receiver_z) ||
+        !std.f32.is_finite(avg_blocker_z) ||
+        !std.f32.is_finite(light_size_uv) ||
+        !std.f32.is_finite(min_r) ||
+        !std.f32.is_finite(max_r) {
+        return -1i32
+    }
+    if !(avg_blocker_z > pcss_k_min_avg_blocker_z) {
+        return -1i32
+    }
+    if !(light_size_uv >= 0.0f32) || !(min_r >= 0.0f32) ||
+        !(max_r >= min_r) {
+        return -1i32
+    }
+
+    let delta = std.f32.max(receiver_z - avg_blocker_z, 0.0f32)
+    let raw = light_size_uv * delta / avg_blocker_z
+    out_r1[0] = std.f32.clamp(raw, min_r, max_r)
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: 2D Vogel-disk PCF visibility filter.
+//
+// Samples `n_samples` (1..64) nearest-texel depths in a Vogel disk of radius
+// `filter_radius_uv` around (u, v), rotated by `rot_rad`. A sample is lit when
+// its depth is finite and `receiver_z - bias <= d`, or when its depth is NaN.
+// Writes `lit / n_samples` to `out_vis1[0]` and returns the lit sample count.
+//
+// Returns -1 when w/h are 0, n_samples is outside 1..64, any float parameter
+// is non-finite, radius or bias is negative, `depth_map` has fewer than
+// w * h elements, or `out_vis1` is empty. Output is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_pcss_vogel_pcf_2d(
+    depth_map: [f32],
+    w: u32,
+    h: u32,
+    u: f32,
+    v: f32,
+    receiver_z: f32,
+    filter_radius_uv: f32,
+    bias: f32,
+    n_samples: u32,
+    rot_rad: f32,
+    mut out_vis1: [f32],
+) -> i32 {
+    if !pcss_k_sample_params_valid(
+        depth_map,
+        w,
+        h,
+        u,
+        v,
+        receiver_z,
+        filter_radius_uv,
+        bias,
+        n_samples,
+        rot_rad,
+        out_vis1.len(),
+    ) {
+        return -1i32
+    }
+
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = n_samples.to_u64()
+    let n_f = n_samples.to_f32()
+    let threshold = receiver_z - bias
+    let lit: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let d = pcss_k_sample_depth_2d(
+            depth_map,
+            wu,
+            hu,
+            u,
+            v,
+            filter_radius_uv,
+            n_f,
+            i,
+            rot_rad,
+        )
+        if std.f32.is_nan(d) ||
+            (std.f32.is_finite(d) && threshold <= d) {
+            lit += 1u32
+        }
+        i += 1u64
+    }
+
+    out_vis1[0] = lit.to_f32() / n_f
+    lit.to_i32()
+}

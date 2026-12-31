@@ -86,7 +86,7 @@ typedef struct {
 
 static AtracSlot s_slots[ATRAC_MAX_SLOTS];
 static u32 s_slots_used;   /* bit i set iff s_slots[i].handle_ea != 0 */
-static int s_slot_hint = -1;
+static AtracSlot* s_slot_hint;
 
 static inline int atrac_ctz32(u32 v)
 {
@@ -158,7 +158,7 @@ int atrac_parse_riff(const u8* f, u32 bytes, AtracTrackInfo* t)
     return 0;
 }
 
-static AtracSlot* slot_of(u32 handle_ea)
+static ATRAC_NOINLINE AtracSlot* slot_of_slow(u32 handle_ea)
 {
     if (!handle_ea) {
         /* Free-slot lookup used by SetData: handle_ea == 0 means unused. */
@@ -166,20 +166,26 @@ static AtracSlot* slot_of(u32 handle_ea)
         if (!free_mask) return NULL;
         return &s_slots[atrac_ctz32(free_mask)];
     }
-    const int hint = s_slot_hint;
-    if (hint >= 0 && (s_slots_used & (1u << hint)) &&
-        s_slots[hint].handle_ea == handle_ea)
-        return &s_slots[hint];
     u32 mask = s_slots_used;
     while (mask) {
         int i = atrac_ctz32(mask);
         mask &= mask - 1u;
         if (s_slots[i].handle_ea == handle_ea) {
-            s_slot_hint = i;
+            s_slot_hint = &s_slots[i];
             return &s_slots[i];
         }
     }
     return NULL;
+}
+
+/* Hot lookup: the last-used slot hits in a couple of loads, keeping the
+ * entry points leaf functions; the free-slot/miss scan stays out of line. */
+static inline AtracSlot* slot_of(u32 handle_ea)
+{
+    AtracSlot* const hint = s_slot_hint;
+    if (handle_ea && hint && hint->handle_ea == handle_ea)
+        return hint;
+    return slot_of_slow(handle_ea);
 }
 
 /* Puts decoder-stream frame k in s->pcm, decoding forward from wherever the
@@ -237,8 +243,8 @@ s32 cellAtracSetDataAndGetMemSize(u32 pHandle, u32 pucBufferAddr, u32 uiReadByte
                                   u32 uiBufferByte, u32 puiWorkMemByte)
 {
     if (!pHandle || !pucBufferAddr) return (s32)CELL_ATRAC_ERROR_API_FAIL;
-    AtracSlot* s = slot_of(pHandle);
-    if (!s) s = slot_of(0);
+    AtracSlot* s = slot_of_slow(pHandle);
+    if (!s) s = slot_of_slow(0);
     if (!s) return (s32)CELL_ATRAC_ERROR_API_FAIL;
     const u8* file = vm_base + pucBufferAddr;
     /* Parse into scratch inside the slot (past all live fields) so the
@@ -257,7 +263,7 @@ s32 cellAtracSetDataAndGetMemSize(u32 pHandle, u32 pucBufferAddr, u32 uiReadByte
     memset(s, 0, offsetof(AtracSlot, parse_tmp));
     s_slots_used |= (1u << slot_idx);
     s->handle_ea = pHandle;
-    s_slot_hint = slot_idx;
+    s_slot_hint = s;
     s->file = file;
     s->t = *t;
     s->pos = t->first;
@@ -298,7 +304,7 @@ s32 cellAtracDeleteDecoder(u32 pHandle)
     const int slot_idx = (int)(s - s_slots);
     memset(s, 0, sizeof(*s));
     s_slots_used &= ~(1u << slot_idx);
-    if (s_slot_hint == slot_idx) s_slot_hint = -1;
+    if (s_slot_hint == s) s_slot_hint = NULL;
     return CELL_OK;
 }
 

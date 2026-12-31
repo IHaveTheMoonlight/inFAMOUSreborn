@@ -67,12 +67,17 @@
 #define ADEC_SCRATCH_BASE   (VM_HLE_INJECT_BASE + 0x40000u)
 #define ADEC_SCRATCH_STRIDE 0x4000u
 #define ADEC_ITEM_EA(h)     (ADEC_SCRATCH_BASE + (u32)(h) * ADEC_SCRATCH_STRIDE)
-#define ADEC_PCM_EA(h)      (ADEC_ITEM_EA(h) + 0x100u)
+#define ADEC_PCM_OFFSET     0x100u
+#define ADEC_PCM_EA(h)      (ADEC_ITEM_EA(h) + ADEC_PCM_OFFSET)
 /* The codec info block the PcmItem's bsiInfo points to, in the gap between
  * the 0x30-byte item and the PCM buffer. */
 #define ADEC_BSI_OFFSET     0x40u
 #define ADEC_BSI_EA(h)      (ADEC_ITEM_EA(h) + ADEC_BSI_OFFSET)
 #define ADEC_BSI_BYTES      0x40u
+/* The whole per-handle scratch span from the item through the end of PCM is
+ * one contiguous block, so one range gate and one clear cover item/bsi/pcm. */
+#define ADEC_SCRATCH_SPAN   (ADEC_PCM_OFFSET + ADEC_PCM_BYTES)
+#define ADEC_ZERO_SPAN      (ADEC_SCRATCH_SPAN - ADEC_BSI_OFFSET)
 
 /* ---------------------------------------------------------------------------
  * Internal state
@@ -451,13 +456,10 @@ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
     {
         const u32 it = a->itemEa;
         const u32 pcm = a->pcmEa;
-        /* itemEa is always ADEC_ITEM_EA(handle), so bsi is a fixed offset from
-         * it and the whole item+bsi span is the constant 0x80 bytes. */
+        /* itemEa/bsi/pcm are one fixed contiguous scratch block per handle. */
         const u32 bsi = it + ADEC_BSI_OFFSET;
-        const u32 head_bytes = ADEC_BSI_OFFSET + ADEC_BSI_BYTES;
         if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
-                             vm_block_first_reserved(it, head_bytes, NULL) ||
-                             vm_block_first_reserved(pcm, ADEC_PCM_BYTES, NULL))) {
+                             vm_block_first_reserved(it, ADEC_SCRATCH_SPAN, NULL))) {
             /* bsiInfo must point at a codec info block, not be null. Resistance:
              * Fall of Man sizes each AC3 block from bsiInfo+0x14; with a null
              * pointer that read address 0x14 and came back 0, so its ring buffer
@@ -468,9 +470,8 @@ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
         } else {
             u8* const itp = vm_ptr8(it);
             u8* const bsip = vm_ptr8(bsi);
-            memset(vm_ptr8(pcm), 0, ADEC_PCM_BYTES);
+            memset(bsip, 0, ADEC_ZERO_SPAN);
             adec_put_be32x4(itp, (u32)handle, 0u, pcm, ADEC_PCM_BYTES);
-            memset(bsip, 0, ADEC_BSI_BYTES);
             adec_put_be32(bsip + 0x14, ADEC_PCM_BYTES);
             adec_put_be32(itp + PCMITEM_BSI_INFO, bsi);
             /* The AU echo is already big-endian guest memory: copying the

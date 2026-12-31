@@ -91,10 +91,19 @@ static PPU_MEM_NOINLINE void atrac3p_write_pcm_info_slow(u32 ea, u32 ch, u32 sr)
     vm_write32(ea + 12u, 16u);
 }
 
+#if defined(__clang__) || defined(__GNUC__)
+  #define ATRAC3P_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+  #define ATRAC3P_NOINLINE __declspec(noinline)
+#else
+  #define ATRAC3P_NOINLINE
+#endif
+
 /* Write the 16-byte CellAdecAtrac3pPcmInfo block. Common path is one guarded
  * 16-byte store with byte-swapped words; watch/reservation/coherence paths
- * keep the exact per-word vm_write32 sequence. */
-static inline void atrac3p_write_pcm_info(u32 ea, const Atrac3pSlot* s)
+ * keep the exact per-word vm_write32 sequence. Out of line so Decode and
+ * GetPcmInfo keep the range scan out of their hot frames. */
+static ATRAC3P_NOINLINE void atrac3p_write_pcm_info(u32 ea, const Atrac3pSlot* s)
 {
     const u32 ch = s->channels;
     const u32 sr = s->sampleRate;

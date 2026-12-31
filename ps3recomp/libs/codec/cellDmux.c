@@ -228,13 +228,8 @@ s32 cellDmuxEnableEs(CellDmuxHandle handle, const CellDmuxEsFilterId* esFilterId
     return (s32)CELL_DMUX_ERROR_BUSY;
 }
 
-s32 cellDmuxDisableEs(CellDmuxEsHandle esHandle)
+static inline s32 dmux_disable_es_core(CellDmuxEsHandle esHandle)
 {
-    if (PPU_MEM_UNLIKELY(s_dmux_disable_logs < DMUX_HOT_LOG_CAP)) {
-        s_dmux_disable_logs++;
-        dmux_log_disable_es(esHandle);
-    }
-
     if (esHandle >= CELL_DMUX_MAX_ES || !s_es[esHandle].in_use)
         return (s32)CELL_DMUX_ERROR_ARG;
 
@@ -244,6 +239,16 @@ s32 cellDmuxDisableEs(CellDmuxEsHandle esHandle)
     s_es[esHandle].in_use = 0;
     s_es_used_mask &= ~(1u << esHandle);
     return CELL_OK;
+}
+
+s32 cellDmuxDisableEs(CellDmuxEsHandle esHandle)
+{
+    const s32 rc = dmux_disable_es_core(esHandle);
+    if (PPU_MEM_UNLIKELY(s_dmux_disable_logs < DMUX_HOT_LOG_CAP)) {
+        s_dmux_disable_logs++;
+        dmux_log_disable_es(esHandle);
+    }
+    return rc;
 }
 
 /* ---------------------------------------------------------------------------
@@ -324,13 +329,8 @@ s32 cellDmuxSetStream(CellDmuxHandle handle, u32 streamAddr, u32 streamSize,
     return CELL_OK;
 }
 
-s32 cellDmuxResetStream(CellDmuxHandle handle)
+static inline s32 dmux_reset_stream_core(CellDmuxHandle handle)
 {
-    if (PPU_MEM_UNLIKELY(s_dmux_reset_logs < DMUX_HOT_LOG_CAP)) {
-        s_dmux_reset_logs++;
-        dmux_log_reset_stream(handle);
-    }
-
     if (handle >= CELL_DMUX_MAX_HANDLES || !s_dmux[handle].in_use)
         return (s32)CELL_DMUX_ERROR_ARG;
 
@@ -342,6 +342,16 @@ s32 cellDmuxResetStream(CellDmuxHandle handle)
     dmux->auSeqNo = 0;
 
     return CELL_OK;
+}
+
+s32 cellDmuxResetStream(CellDmuxHandle handle)
+{
+    const s32 rc = dmux_reset_stream_core(handle);
+    if (PPU_MEM_UNLIKELY(s_dmux_reset_logs < DMUX_HOT_LOG_CAP)) {
+        s_dmux_reset_logs++;
+        dmux_log_reset_stream(handle);
+    }
+    return rc;
 }
 
 s32 cellDmuxResetStreamAndWaitDone(CellDmuxHandle handle)

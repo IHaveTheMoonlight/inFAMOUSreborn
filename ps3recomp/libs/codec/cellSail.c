@@ -41,10 +41,14 @@ static SailPlayer s_players[CELL_SAIL_PLAYER_MAX];
 /* Players registered by cellSailPlayerInitialize2, keyed by the guest struct EA
  * the title passed as `pSelf`. Declared here because the adapter setters below
  * need it -- they take that same pointer, not an index into s_players[]. */
-static struct { u32 self_ea, allocator_ea, callback_ea, arg_ea; int in_use; int state; }
-    s_sail_players[CELL_SAIL_PLAYER_MAX];
+typedef struct {
+    u32 self_ea, allocator_ea, callback_ea, arg_ea;
+    int in_use;
+    int state;
+} SailAdapterPlayer;
+static SailAdapterPlayer s_sail_players[CELL_SAIL_PLAYER_MAX];
 static u32 s_sail_in_use_mask = 0;
-static int s_sail_player_hint = -1;
+static SailAdapterPlayer* s_sail_player_hint;
 
 static inline int sail_ctz32(u32 v)
 {
@@ -250,22 +254,28 @@ static PPU_MEM_NOINLINE void sail_log_mem_allocator_init(u32 alloc_ea, u32 funcs
  * and then blocks forever joining an audio thread that will not exit.
  *
  * One lookup, used by all of them, so the disagreement cannot come back. */
-static inline int sail_player_slot(u32 self_ea)
+static SAIL_NOINLINE SailAdapterPlayer* sail_player_slot_slow(u32 self_ea)
 {
-    const int hint = s_sail_player_hint;
-    if (hint >= 0 && (s_sail_in_use_mask & (1u << hint)) &&
-        s_sail_players[hint].self_ea == self_ea)
-        return hint;
     u32 mask = s_sail_in_use_mask;
     while (mask) {
         const int i = sail_ctz32(mask);
         mask &= mask - 1u;
         if (s_sail_players[i].self_ea == self_ea) {
-            s_sail_player_hint = i;
-            return i;
+            s_sail_player_hint = &s_sail_players[i];
+            return &s_sail_players[i];
         }
     }
-    return -1;
+    return NULL;
+}
+
+/* Hot lookup: the last-used player hits without a scan, so player entry
+ * points collapse to leaf frames; the miss scan stays out of line. */
+static inline SailAdapterPlayer* sail_player_slot(u32 self_ea)
+{
+    SailAdapterPlayer* const hint = s_sail_player_hint;
+    if (hint && hint->self_ea == self_ea)
+        return hint;
+    return sail_player_slot_slow(self_ea);
 }
 
 /* Lifecycle */
@@ -318,13 +328,14 @@ s32 cellSailPlayerCreate(const CellSailPlayerAttribute* attr,
 s32 cellSailPlayerDestroy(CellSailPlayerHandle handle)
 {
     sail_log_player_destroy(handle);
-    const int _sp = sail_player_slot((u32)handle);
-    if (_sp < 0)
+    SailAdapterPlayer* const p = sail_player_slot((u32)handle);
+    if (!p)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
-    s_sail_players[_sp].in_use = 0;
-    s_sail_players[_sp].state = CELL_SAIL_PLAYER_STATE_CLOSED;
-    s_sail_in_use_mask &= ~(1u << _sp);
-    if (s_sail_player_hint == _sp) s_sail_player_hint = -1;
+    p->in_use = 0;
+    p->state = CELL_SAIL_PLAYER_STATE_CLOSED;
+    s_sail_in_use_mask &= ~(1u << (int)(p - s_sail_players));
+    if (s_sail_player_hint == p)
+        s_sail_player_hint = NULL;
     return CELL_OK;
 }
 
@@ -337,12 +348,12 @@ s32 cellSailPlayerDestroy(CellSailPlayerHandle handle)
 enum { SAIL_CALL_BOOT = 1, SAIL_CALL_OPEN_STREAM = 2, SAIL_CALL_CLOSE_STREAM = 3,
        SAIL_CALL_START = 10, SAIL_CALL_STOP = 11 };
 
-static SAIL_NOINLINE void sail_notify(int slot, u32 major, u32 minor, u64 arg0)
+static SAIL_NOINLINE void sail_notify(SailAdapterPlayer* p, u32 major, u32 minor, u64 arg0)
 {
-    if (slot < 0 || !g_ps3_guest_caller) return;
-    const u32 cb = s_sail_players[slot].callback_ea;
+    if (!p || !g_ps3_guest_caller) return;
+    const u32 cb = p->callback_ea;
     if (!cb) return;
-    g_ps3_guest_caller(cb, s_sail_players[slot].arg_ea,
+    g_ps3_guest_caller(cb, p->arg_ea,
                        ((u64)major << 32) | minor, arg0, 0, 0, 0, 0, 0);
 }
 
@@ -359,22 +370,22 @@ enum { SAIL_ST_BOOT_TRANSITION = 1, SAIL_ST_CLOSED = 2, SAIL_ST_OPEN_TRANSITION 
        SAIL_ST_STOP_TRANSITION = 7, SAIL_ST_CLOSE_TRANSITION = 8 };
 
 /* One synchronous call: transition state, completion, settled state. */
-static SAIL_NOINLINE void sail_call(int slot, u32 call, u32 via, u32 to)
+static SAIL_NOINLINE void sail_call(SailAdapterPlayer* p, u32 call, u32 via, u32 to)
 {
-    sail_notify(slot, SAIL_EV_STATE_CHANGED, 0, via);
-    sail_notify(slot, SAIL_EV_CALL_COMPLETED, call, 0);
-    sail_notify(slot, SAIL_EV_STATE_CHANGED, 0, to);
+    sail_notify(p, SAIL_EV_STATE_CHANGED, 0, via);
+    sail_notify(p, SAIL_EV_CALL_COMPLETED, call, 0);
+    sail_notify(p, SAIL_EV_STATE_CHANGED, 0, to);
 }
 
 s32 cellSailPlayerBoot(CellSailPlayerHandle handle, u64 userParam)
 {
     (void)userParam;
     sail_log_player_boot(handle);
-    const int _sp = sail_player_slot((u32)handle);
-    if (_sp < 0)
+    SailAdapterPlayer* const p = sail_player_slot((u32)handle);
+    if (!p)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
-    s_sail_players[_sp].state = CELL_SAIL_PLAYER_STATE_RUNNING;
-    sail_call(_sp, SAIL_CALL_BOOT, SAIL_ST_BOOT_TRANSITION, SAIL_ST_CLOSED);
+    p->state = CELL_SAIL_PLAYER_STATE_RUNNING;
+    sail_call(p, SAIL_CALL_BOOT, SAIL_ST_BOOT_TRANSITION, SAIL_ST_CLOSED);
     return CELL_OK;
 }
 
@@ -383,74 +394,73 @@ s32 cellSailPlayerOpenStream(CellSailPlayerHandle handle, const char* path)
     /* path is a GUEST address; printing it as a host char* faulted here the
      * same way it did in CreateDescriptor. Copy it out of guest memory. */
     sail_log_open_stream(handle, (u32)(uintptr_t)path, path != NULL);
-    const int _sp = sail_player_slot((u32)handle);
-    if (_sp < 0)
+    SailAdapterPlayer* const p = sail_player_slot((u32)handle);
+    if (!p)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     /* Stub: don't actually open anything */
-    sail_call(_sp, SAIL_CALL_OPEN_STREAM, SAIL_ST_OPEN_TRANSITION, SAIL_ST_OPENED);
+    sail_call(p, SAIL_CALL_OPEN_STREAM, SAIL_ST_OPEN_TRANSITION, SAIL_ST_OPENED);
     return CELL_OK;
 }
 
 s32 cellSailPlayerCloseStream(CellSailPlayerHandle handle)
 {
-    const int _sp = sail_player_slot((u32)handle);
-    if (_sp < 0)
+    SailAdapterPlayer* const p = sail_player_slot((u32)handle);
+    if (!p)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
-    sail_call(_sp, SAIL_CALL_CLOSE_STREAM, SAIL_ST_CLOSE_TRANSITION, SAIL_ST_CLOSED);
+    sail_call(p, SAIL_CALL_CLOSE_STREAM, SAIL_ST_CLOSE_TRANSITION, SAIL_ST_CLOSED);
     return CELL_OK;
 }
 
 s32 cellSailPlayerStart(CellSailPlayerHandle handle)
 {
     sail_log_player_start(handle);
-    const int _sp = sail_player_slot((u32)handle);
-    if (_sp < 0)
+    SailAdapterPlayer* const p = sail_player_slot((u32)handle);
+    if (!p)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     /* Immediately signal finished since we don't play anything */
-    s_sail_players[_sp].state = CELL_SAIL_PLAYER_STATE_FINISHED;
-    sail_call(_sp, SAIL_CALL_START, SAIL_ST_START_TRANSITION, SAIL_ST_RUNNING);
+    p->state = CELL_SAIL_PLAYER_STATE_FINISHED;
+    sail_call(p, SAIL_CALL_START, SAIL_ST_START_TRANSITION, SAIL_ST_RUNNING);
     /* Nothing decodes the stream, so it has already ended: a finished stream
      * drops the player back to OPENED, which is what a title waiting out a
      * movie (Midway's logo AVIs) watches for. */
-    sail_notify(_sp, SAIL_EV_STATE_CHANGED, 0, SAIL_ST_STOP_TRANSITION);
-    sail_notify(_sp, SAIL_EV_STATE_CHANGED, 0, SAIL_ST_OPENED);
+    sail_notify(p, SAIL_EV_STATE_CHANGED, 0, SAIL_ST_STOP_TRANSITION);
+    sail_notify(p, SAIL_EV_STATE_CHANGED, 0, SAIL_ST_OPENED);
     return CELL_OK;
 }
 
 s32 cellSailPlayerStop(CellSailPlayerHandle handle)
 {
     sail_log_player_stop(handle);
-    const int _sp = sail_player_slot((u32)handle);
-    if (_sp < 0)
+    SailAdapterPlayer* const p = sail_player_slot((u32)handle);
+    if (!p)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
-    s_sail_players[_sp].state = CELL_SAIL_PLAYER_STATE_FINISHED;
-    sail_call(_sp, SAIL_CALL_STOP, SAIL_ST_STOP_TRANSITION, SAIL_ST_OPENED);
+    p->state = CELL_SAIL_PLAYER_STATE_FINISHED;
+    sail_call(p, SAIL_CALL_STOP, SAIL_ST_STOP_TRANSITION, SAIL_ST_OPENED);
     return CELL_OK;
 }
 
 s32 cellSailPlayerPause(CellSailPlayerHandle handle)
 {
-    const int _sp = sail_player_slot((u32)handle);
-    if (_sp < 0)
+    SailAdapterPlayer* const p = sail_player_slot((u32)handle);
+    if (!p)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
-    s_sail_players[_sp].state = CELL_SAIL_PLAYER_STATE_PAUSE;
+    p->state = CELL_SAIL_PLAYER_STATE_PAUSE;
     return CELL_OK;
 }
 
 s32 cellSailPlayerGetState(CellSailPlayerHandle handle, s32* state)
 {
-    const int _sp = sail_player_slot((u32)handle);
-    if (_sp < 0)
+    const SailAdapterPlayer* const p = sail_player_slot((u32)handle);
+    if (!p)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     if (!state) return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
-    vm_write32((u32)(uintptr_t)state, (u32)s_sail_players[_sp].state);
+    vm_write32((u32)(uintptr_t)state, (u32)p->state);
     return CELL_OK;
 }
 
 s32 cellSailPlayerGetStreamNum(CellSailPlayerHandle handle, u32* streamNum)
 {
-    const int _sp = sail_player_slot((u32)handle);
-    if (_sp < 0)
+    if (!sail_player_slot((u32)handle))
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     if (!streamNum) return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     vm_write32((u32)(uintptr_t)streamNum, 0);   /* no streams in stub */
@@ -461,8 +471,7 @@ s32 cellSailPlayerGetStreamInfo(CellSailPlayerHandle handle, u32 streamIndex,
                                   CellSailStreamInfo* info)
 {
     (void)streamIndex;
-    const int _sp = sail_player_slot((u32)handle);
-    if (_sp < 0)
+    if (!sail_player_slot((u32)handle))
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     if (!info) return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     return (s32)CELL_SAIL_ERROR_NOT_FOUND;
@@ -481,7 +490,7 @@ s32 cellSailPlayerGetStreamInfo(CellSailPlayerHandle handle, u32 streamIndex,
 s32 cellSailPlayerSetSoundAdapter(CellSailPlayerHandle handle, u32 index, void* adapter)
 {
     (void)index; (void)adapter;
-    return (sail_player_slot((u32)handle) >= 0) ? CELL_OK : (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
+    return sail_player_slot((u32)handle) ? CELL_OK : (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
 }
 
 /* r3 is a CellSailPlayer* -- a GUEST POINTER, the same `pSelf` that
@@ -497,32 +506,31 @@ s32 cellSailPlayerSetSoundAdapter(CellSailPlayerHandle handle, u32 index, void* 
 s32 cellSailPlayerSetGraphicsAdapter(CellSailPlayerHandle handle, u32 index, void* adapter)
 {
     (void)index; (void)adapter;
-    return (sail_player_slot((u32)handle) >= 0) ? CELL_OK : (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
+    return sail_player_slot((u32)handle) ? CELL_OK : (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
 }
 
 s32 cellSailPlayerCancel(CellSailPlayerHandle handle)
 {
-    const int _sp = sail_player_slot((u32)handle);
-    if (_sp < 0)
+    SailAdapterPlayer* const p = sail_player_slot((u32)handle);
+    if (!p)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
-    s_sail_players[_sp].state = CELL_SAIL_PLAYER_STATE_FINISHED;
+    p->state = CELL_SAIL_PLAYER_STATE_FINISHED;
     return CELL_OK;
 }
 
 s32 cellSailPlayerIsPaused(CellSailPlayerHandle handle)
 {
-    const int _sp = sail_player_slot((u32)handle);
-    if (_sp < 0)
+    const SailAdapterPlayer* const p = sail_player_slot((u32)handle);
+    if (!p)
         return 0;
-    return (s_sail_players[_sp].state == CELL_SAIL_PLAYER_STATE_PAUSE) ? 1 : 0;
+    return (p->state == CELL_SAIL_PLAYER_STATE_PAUSE) ? 1 : 0;
 }
 
 s32 cellSailPlayerSetRepeatMode(CellSailPlayerHandle handle, s32 repeatMode, void* command)
 {
     (void)command;
     sail_log_repeat_mode(handle, repeatMode);
-    const int _sp = sail_player_slot((u32)handle);
-    if (_sp < 0)
+    if (!sail_player_slot((u32)handle))
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     /* Real ABI returns the (now-set) repeat mode in r3, not an error code. */
     return repeatMode;
@@ -724,7 +732,7 @@ s32 cellSailPlayerInitialize2(u32 pSelf, u32 pAllocator, u32 pCallback,
         s_sail_players[i].callback_ea  = pCallback;
         s_sail_players[i].arg_ea       = pUserParam;
         s_sail_in_use_mask |= (1u << i);
-        s_sail_player_hint = i;
+        s_sail_player_hint = &s_sail_players[i];
     }
     return CELL_OK;
 }

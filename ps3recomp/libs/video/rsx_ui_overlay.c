@@ -765,6 +765,12 @@ static ID3D12Resource* s_vb[UIOV_FRAMES];
 static UVert* s_vbmap[UIOV_FRAMES];
 static UINT64 s_vb_va[UIOV_FRAMES];
 static unsigned s_vbi;
+UIOV_INLINE void next_frame(void)
+{
+    unsigned next = s_vbi + 1u;
+    if (next >= UIOV_FRAMES) next = 0;
+    s_vbi = next;
+}
 
 static UIOV_NOINLINE UIOV_COLD int gfx_init(ID3D12Device* dev, DXGI_FORMAT rtfmt)
 {
@@ -933,7 +939,7 @@ static int s_menu_inited, s_menu_sel, s_menu_confirm, s_menu_csel, s_restart_not
 static ULONGLONG s_menu_t_open;
 static unsigned s_menu_prev;
 static float s_row_y0[MR_N], s_row_y1[MR_N], s_row_x0, s_row_x1, s_hint_r[4];
-static int s_hint_on, s_menu_quitonly;
+static int s_hint_on, s_menu_quitonly, s_hint_env;
 static int s_wm_on; static ULONGLONG s_wm_last;   /* v238 pause watermark */
 static float s_cbtn[2][4];   /* v195: confirm buttons (mouse) */
 static int mi_match(const MItem* m, const char* v)
@@ -967,6 +973,8 @@ static UIOV_NOINLINE UIOV_COLD void menu_save(void)
 static UIOV_NOINLINE UIOV_COLD void menu_init(HWND hwnd)
 {
     s_menu_inited = 1;
+    const char* he = getenv("UI_PAUSE_HINT");
+    s_hint_env = he && *he == '1';
     for (int i = 0; i < MI_N; i++) {
         MItem* m = &s_mi[i];
         int k = mi_match(m, getenv(m->key));
@@ -982,20 +990,20 @@ static UIOV_NOINLINE UIOV_COLD void menu_init(HWND hwnd)
       if (f) { fclose(f);
           for (int i = 0; i < MI_N; i++) if (!s_mi[i].restart) menu_apply(i, hwnd); } }
 }
-static UIOV_NOINLINE void menu_open(void)
+static UIOV_NOINLINE UIOV_COLD void menu_open(void)
 {
     s_menu_open = 1; g_uiov_menu_open = 1; s_menu_sel = 0; s_menu_confirm = 0; s_menu_t_open = GetTickCount64();
     s_menu_prev = 0xFFFFFFFFu;
     fprintf(stderr, "[settings] menu open\n");
 }
-static UIOV_NOINLINE void menu_close(void)
+static UIOV_NOINLINE UIOV_COLD void menu_close(void)
 {
     s_menu_open = 0; g_uiov_menu_open = 0; s_menu_close_ms = GetTickCount64(); s_menu_need_clear = 1; s_menu_quitonly = 0;
     int dirty = 0; for (int i = 0; i < MI_N; i++) if (s_mi[i].cur != s_mi[i].saved) dirty = 1;
     if (dirty) { menu_save(); for (int i = 0; i < MI_N; i++) s_mi[i].saved = s_mi[i].cur; }
     fprintf(stderr, "[settings] menu closed\n");
 }
-static UIOV_NOINLINE void menu_change(int i, int d, HWND hwnd)
+static UIOV_NOINLINE UIOV_COLD void menu_change(int i, int d, HWND hwnd)
 {
     MItem* m = &s_mi[i];
     m->cur = (m->cur + d + m->n) % m->n;
@@ -1027,9 +1035,7 @@ static UIOV_NOINLINE int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh, ULONGL
         const int req = g_uiov_request;
         if (req) { g_uiov_request = 0; if (!D.active) open = req; }
         /* v195: the old "F10 / Back" hint is gone (UI_PAUSE_HINT=1 brings it back) */
-        static int hint_env = -1;
-        if (hint_env < 0) { const char* e = getenv("UI_PAUSE_HINT"); hint_env = e && *e == '1'; }
-        s_hint_on = hint_env && paused && !D.active;
+        s_hint_on = s_hint_env && paused && !D.active;
         /* v238 pause-screen watermark, only on the real pause menu. "paused" (world clock stopped) is also true
          * in cutscenes, so it is shown only if the pause menu was built shortly before or during this pause. */
         { static int was_paused; static ULONGLONG t_pause;
@@ -1115,7 +1121,7 @@ static UIOV_NOINLINE int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh, ULONGL
 }
 /* v238 PAUSE WATERMARK: faint centred title in the pause screen's empty top black bar (the game draws nothing there).
  * UI_WATERMARK=<text> overrides it, UI_WATERMARK=0 turns it off; UI_WATERMARK_ALPHA (default 0.22). Fades in 0.3 s. */
-static UIOV_NOINLINE void build_watermark(void)
+static UIOV_NOINLINE void build_watermark(ULONGLONG now)
 {
     static const char* txt = NULL; static float a_max = 0.22f, w = 0.0f; static int tlen = 0;
     if (!txt) { const char* e = getenv("UI_WATERMARK"); txt = (e && *e) ? e : "Infamous Reborn";
@@ -1125,7 +1131,7 @@ static UIOV_NOINLINE void build_watermark(void)
                 tlen = (int)strlen(txt);
                 if (tlen) w = text_width(txt, tlen, 34.0f); }
     if (!tlen) return;
-    static ULONGLONG t_on = 0; const ULONGLONG now = GetTickCount64();
+    static ULONGLONG t_on = 0;
     if (!t_on || now - s_wm_last > 200) t_on = now;   /* new pause -> restart the fade */
     s_wm_last = now;
     float k = (float)(now - t_on) / 300.0f; if (k > 1.0f) k = 1.0f;
@@ -1251,12 +1257,12 @@ static void tr_move(const uiov_trainer_api* t, int n, int d)
     for (int k = 0; k < n; k++) { i = (i + d + n) % n; if (tr_selectable(t, i)) { s_tr_sel = i; return; } }
     s_tr_sel = -1;
 }
-static UIOV_NOINLINE void tr_open(void)
+static UIOV_NOINLINE UIOV_COLD void tr_open(void)
 {
     s_tr_open = 1; g_uiov_menu_open = 1; s_tr_t_open = GetTickCount64(); s_tr_prev = 0xFFFFFFFFu; s_tr_rep_key = 0;
     fprintf(stderr, "[trainer] open\n");
 }
-static UIOV_NOINLINE void tr_close(void)
+static UIOV_NOINLINE UIOV_COLD void tr_close(void)
 {
     s_tr_open = 0; g_uiov_menu_open = 0; s_tr_close_ms = GetTickCount64(); s_tr_need_clear = 1;
     fprintf(stderr, "[trainer] closed\n");
@@ -1654,13 +1660,17 @@ static UIOV_NOINLINE void build_savedata_picker(int is_save, int count, int sel,
 UIOV_INLINE void fps_only(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh, DXGI_FORMAT rtfmt, int font_ok, ULONGLONG now)
 {
     if ((!g_uiov_show_fps && !s_toast_busy) || !font_ok || !gfx_ready(dev, rtfmt)) return;
-    s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
-    s_vbi = (s_vbi + 1) % UIOV_FRAMES;
+    next_frame();
     s_v = s_vbmap[s_vbi]; s_nv = 0;
     fps_build();
     if (s_toast_busy) toast_build(now);
     if (s_nv) uiov_draw_list(cl, rtv, bbw, bbh);
 }
+static UIOV_NOINLINE UIOV_COLD void dialog_log_answer(int answer, int kind)
+{
+    fprintf(stderr, "[uiov] dialog answered: %s\n", answer == 1 ? (kind == 2 ? "YES" : "OK") : "NO");
+}
+
 /* Shared input handling for the modal dialog; caller holds s_cs. */
 static UIOV_NOINLINE void dialog_poll_input_locked(HWND hwnd, unsigned bbw, unsigned bbh, ULONGLONG now)
 {
@@ -1700,7 +1710,7 @@ static UIOV_NOINLINE void dialog_poll_input_locked(HWND hwnd, unsigned bbw, unsi
             D.fade_close = 1.0f; memcpy(D.last_msg, D.msg, sizeof D.msg); D.last_kind = D.kind;
             D.last_sel = answer == 2 && D.kind == 2 ? 1 : 0;
             s_dialog_busy = 1; s_dialog_gate_busy = 1;
-            fprintf(stderr, "[uiov] dialog answered: %s\n", answer == 1 ? (D.kind == 2 ? "YES" : "OK") : "NO");
+            dialog_log_answer(answer, D.kind);
             s_nb = 0;
         }
     } else if (D.active) {
@@ -1713,7 +1723,10 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
 {
     fps_tick();   /* v212 */
     if (hwnd && hwnd != s_last_hwnd) s_last_hwnd = hwnd;
-    if (bbw && bbh && (bbw != s_last_bbw || bbh != s_last_bbh)) { s_last_bbw = bbw; s_last_bbh = bbh; }
+    if (bbw && bbh && (bbw != s_last_bbw || bbh != s_last_bbh)) {
+        s_last_bbw = bbw; s_last_bbh = bbh;
+        s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
+    }
     const int font_ok = font_ready();
     const ULONGLONG now = GetTickCount64();
     /* In-game Save/Load slot picker takes priority over pause/trainer menus. */
@@ -1742,9 +1755,8 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
             float alpha = 1.0f - (1.0f - t) * (1.0f - t);
             unlock();
             if (font_ok && gfx_ready(dev, rtfmt)) {
-                s_vbi = (s_vbi + 1) % UIOV_FRAMES;
+                next_frame();
                 s_v = s_vbmap[s_vbi]; s_nv = 0;
-                s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
                 BtnRect br[8]; int nb = 0;
                 build_savedata_picker(is_save, count, sel, scroll, titles, subs, dates, alpha, br, &nb);
                 lock();
@@ -1765,12 +1777,11 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
         if (!s_tr_open) want |= menu_tick(hwnd, bbw, bbh, now);
         if (want && gfx_ready(dev, rtfmt)) {
             s_last_draw_ms = now;
-            s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
-            s_vbi = (s_vbi + 1) % UIOV_FRAMES;
+            next_frame();
             s_v = s_vbmap[s_vbi]; s_nv = 0;
             if (s_tr_open) build_trainer();
             else if (s_menu_open) build_menu();
-            else { if (s_hint_on) build_hint(); if (s_wm_on) build_watermark(); else tr_hud_build(); }   /* v238 */
+            else { if (s_hint_on) build_hint(); if (s_wm_on) build_watermark(now); else tr_hud_build(); }   /* v238 */
             fps_build();   /* v212 */
             if (s_toast_busy) toast_build(now);
             if (s_nv) uiov_draw_list(cl, rtv, bbw, bbh);
@@ -1813,9 +1824,8 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
     unlock();
 
     if (!font_ok || !gfx_ready(dev, rtfmt)) return;
-    s_vbi = (s_vbi + 1) % UIOV_FRAMES;
+    next_frame();
     s_v = s_vbmap[s_vbi]; s_nv = 0;
-    s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
     BtnRect br[2]; int nb = build_dialog(msg, kind, sel, alpha, 1.0f, br);
     lock();
     int still_active = D.active;

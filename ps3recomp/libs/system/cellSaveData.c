@@ -48,10 +48,12 @@
 
 #ifdef _MSC_VER
 #  define SD_NOINLINE __declspec(noinline)
+#  define SD_COLD
 #  define SD_LIKELY(x)   (x)
 #  define SD_UNLIKELY(x) (x)
 #else
 #  define SD_NOINLINE __attribute__((noinline))
+#  define SD_COLD __attribute__((cold))
 #  define SD_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define SD_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #endif
@@ -75,7 +77,7 @@ extern int  uiov_savedata_pick(int is_save, const char* const* titles,
                                int count, int default_idx);
 extern void uiov_toast(const char* msg, int duration_ms);
 
-static SD_NOINLINE int savedata_overlay_enabled_init(void)
+static SD_NOINLINE SD_COLD int savedata_overlay_enabled_init(void)
 {
     const char* e = getenv("MSGDIALOG_NATIVE");
     return (!e || !e[0] || e[0] == '0') ? 0 : 1;
@@ -92,7 +94,7 @@ static inline int savedata_overlay_enabled(void)
 }
 #endif
 
-static SD_NOINLINE void savedata_log_save_root(const char* root)
+static SD_NOINLINE SD_COLD void savedata_log_save_root(const char* root)
 {
     printf("[cellSaveData] v219 SAVEDATA_ROOT -> %s\n", root);
 }
@@ -189,7 +191,7 @@ static const char* savedata_host_str(const char* p)
 }
 
 static int savedata_probe_save(const char* path, HOST_STAT_T* out_dir_st,
-                               int* out_has_dir_st)
+                               int* out_has_dir_st, char sfo_path[1024])
 {
     if (out_has_dir_st) *out_has_dir_st = 0;
     HOST_STAT_T st;
@@ -204,10 +206,9 @@ static int savedata_probe_save(const char* path, HOST_STAT_T* out_dir_st,
         *out_dir_st = st;
         *out_has_dir_st = 1;
     }
-    char sfo[1024];
-    sd_join_path(sfo, sizeof(sfo), path, strlen(path), "PARAM.SFO", 9);
+    sd_join_path(sfo_path, 1024, path, strlen(path), "PARAM.SFO", 9);
     HOST_STAT_T sfo_st;
-    return HOST_STAT(sfo, &sfo_st) == 0;
+    return HOST_STAT(sfo_path, &sfo_st) == 0;
 }
 
 /* ---------------------------------------------------------------------------
@@ -262,6 +263,18 @@ static uint32_t scratch_alloc(uint32_t size)
     return addr;
 }
 
+static inline void sd_put_be32(void* dst, u32 v)
+{
+    u32 be = ps3_bswap32(v);
+    memcpy(dst, &be, sizeof(be));
+}
+
+static inline void sd_put_be64(void* dst, u64 v)
+{
+    u64 be = ps3_bswap64(v);
+    memcpy(dst, &be, sizeof(be));
+}
+
 /* Big-endian struct field writers. Offsets are in PS3 ABI layout.
  *
  * CellSaveDataCBResult (sysutil_savedata.h) is 20 bytes, and invalidMsg is a
@@ -279,11 +292,12 @@ static uint32_t scratch_alloc(uint32_t size)
  * so leaving it zero made it dispatch through guest address 104, read the VM's
  * zero-fill, and report CELL_SAVEDATA_CBRESULT_ERR_NODATA (-4) -- it never
  * reached its own handler at all. */
-static void marshal_cbresult_init(uint32_t addr, s32 result, uint32_t userdata_ea)
+static inline void marshal_cbresult_init(uint32_t addr, s32 result, uint32_t userdata_ea)
 {
-    /* The callback struct comes from zeroed scratch; only the live fields
-     * need explicit stores (the other three stay zero). */
-    vm_write32(addr + 0,  (uint32_t)result);     /* result */
+    /* The callback struct comes from zeroed scratch; only non-zero live fields
+     * need explicit stores (OK_NEXT == 0 and the other three stay zero). */
+    if (SD_UNLIKELY(result != 0))
+        vm_write32(addr + 0, (uint32_t)result);  /* result */
     vm_write32(addr + 16, userdata_ea);          /* userdata (echoed back) */
 }
 
@@ -316,12 +330,12 @@ static s32 marshal_cbresult_read_result(uint32_t addr)
 #define SAVEDATA_FILEGET_SIZE   0x44u
 #define SAVEDATA_FILESET_SIZE   0x30u
 
-static SD_NOINLINE void savedata_log_scratch_fail(void)
+static SD_NOINLINE SD_COLD void savedata_log_scratch_fail(void)
 {
     printf("[cellSaveData] scratch alloc failed\n");
 }
 
-static SD_NOINLINE void savedata_log_stat_dispatch(uint32_t func_opd, uint32_t cb_ea,
+static SD_NOINLINE SD_COLD void savedata_log_stat_dispatch(uint32_t func_opd, uint32_t cb_ea,
                                                    uint32_t get_ea, uint32_t set_ea,
                                                    int is_new, uint32_t userdata_ea)
 {
@@ -329,19 +343,19 @@ static SD_NOINLINE void savedata_log_stat_dispatch(uint32_t func_opd, uint32_t c
            func_opd, cb_ea, get_ea, set_ea, is_new, userdata_ea);
 }
 
-static SD_NOINLINE void savedata_log_stat_result(s32 result)
+static SD_NOINLINE SD_COLD void savedata_log_stat_result(s32 result)
 {
     printf("[cellSaveData] funcStat returned cbResult.result=%d\n", result);
 }
 
-static SD_NOINLINE void savedata_log_select_dispatch(const char* who, uint32_t func_opd,
+static SD_NOINLINE SD_COLD void savedata_log_select_dispatch(const char* who, uint32_t func_opd,
                                                      uint32_t dirCount, uint32_t listed)
 {
     printf("[cellSaveData] dispatching %s OPD=0x%08X (dirNum=%u listed=%u)%c",
            who, func_opd, dirCount, listed, 10);
 }
 
-static SD_NOINLINE void savedata_log_select_result(const char* who, s32 result,
+static SD_NOINLINE SD_COLD void savedata_log_select_result(const char* who, s32 result,
                                                    uint32_t fixed_n, int has_new,
                                                    const char* selected)
 {
@@ -349,18 +363,18 @@ static SD_NOINLINE void savedata_log_select_result(const char* who, s32 result,
            who, result, fixed_n, has_new ? "yes" : "no", selected, 10);
 }
 
-static SD_NOINLINE void savedata_log_exec_begin(int is_save, const char* dirName, int is_new)
+static SD_NOINLINE SD_COLD void savedata_log_exec_begin(int is_save, const char* dirName, int is_new)
 {
     printf("[cellSaveData] %s dir='%s' (new=%d)\n",
            is_save ? "SAVE" : "LOAD", dirName, is_new);
 }
 
-static SD_NOINLINE void savedata_log_stat_error(s32 result)
+static SD_NOINLINE SD_COLD void savedata_log_stat_error(s32 result)
 {
     printf("[cellSaveData] stat callback returned error %d\n", result);
 }
 
-static SD_NOINLINE void savedata_log_file_op(const CellSaveDataFileSet* fileSet, s32 exc)
+static SD_NOINLINE SD_COLD void savedata_log_file_op(const CellSaveDataFileSet* fileSet, s32 exc)
 {
     printf("[cellSaveData] file op=%u type=%u name='%s' off=%u size=%u buf=%u -> %d\n",
            fileSet->fileOperation, fileSet->fileType,
@@ -368,29 +382,29 @@ static SD_NOINLINE void savedata_log_file_op(const CellSaveDataFileSet* fileSet,
            fileSet->fileSize, fileSet->fileBufSize, exc);
 }
 
-static SD_NOINLINE void savedata_log_exec_complete(int is_save, const char* dirName)
+static SD_NOINLINE SD_COLD void savedata_log_exec_complete(int is_save, const char* dirName)
 {
     printf("[cellSaveData] %s complete for '%s'\n",
            is_save ? "SAVE" : "LOAD", dirName);
 }
 
-static SD_NOINLINE void savedata_log_file_open_fail(const char* what, const char* path)
+static SD_NOINLINE SD_COLD void savedata_log_file_open_fail(const char* what, const char* path)
 {
     printf("[cellSaveData] file %s: cannot open '%s'\n", what, path);
 }
 
-static SD_NOINLINE void savedata_log_fixed_call(uint32_t funcFixed, u32 listed, u32 count)
+static SD_NOINLINE SD_COLD void savedata_log_fixed_call(uint32_t funcFixed, u32 listed, u32 count)
 {
     printf("[cellSaveData] savedata_fixed: calling funcFixed=0x%08X (%u dirs listed of %u)\n",
            funcFixed, listed, count);
 }
 
-static SD_NOINLINE void savedata_log_fixed_result(s32 result)
+static SD_NOINLINE SD_COLD void savedata_log_fixed_result(s32 result)
 {
     printf("[cellSaveData] savedata_fixed: funcFixed returned cbresult=%d\n", result);
 }
 
-static SD_NOINLINE void savedata_log_fixed_reject(s32 result, u32 listed, u32 count,
+static SD_NOINLINE SD_COLD void savedata_log_fixed_reject(s32 result, u32 listed, u32 count,
                                                   u32 prefix_ea, const char* root)
 {
     printf("[cellSaveData] savedata_fixed: cbresult=%d listed=%u/%u prefix='%s' root='%s'\n",
@@ -398,7 +412,7 @@ static SD_NOINLINE void savedata_log_fixed_reject(s32 result, u32 listed, u32 co
            prefix_ea ? (const char*)(vm_base + prefix_ea) : "", root);
 }
 
-static SD_NOINLINE void savedata_log_fixed_proceed(const char* directory, u32 listed)
+static SD_NOINLINE SD_COLD void savedata_log_fixed_proceed(const char* directory, u32 listed)
 {
     printf("[cellSaveData] %s: proceeding with dir='%s' (%u listed)\n",
            "savedata_fixed", directory, listed);
@@ -416,10 +430,10 @@ static s32 dispatch_func_file(uint32_t func_opd, uint32_t* userdata_ea,
     u32 set_ea = scratch_alloc(SAVEDATA_FILESET_SIZE);
     if (!cb_ea || !get_ea || !set_ea) return CELL_SAVEDATA_CBRESULT_ERR_FAILURE;
     marshal_cbresult_init(cb_ea, CELL_SAVEDATA_CBRESULT_OK_NEXT, *userdata_ea);
-    vm_write32(get_ea, exc_size);
+    if (exc_size) vm_write32(get_ea, exc_size);   /* scratch is already zeroed */
     g_ps3_guest_caller(func_opd, cb_ea, get_ea, set_ea, 0, 0, 0, 0, 0);
     *userdata_ea = vm_read32(cb_ea + 16);
-    memset(out, 0, sizeof(*out));
+    out->reserved = NULL;
     out->fileOperation = vm_read32(set_ea);
     out->fileType = vm_read32(set_ea + 8);
     memcpy(out->secureFileId, vm_base + set_ea + 12, 16);
@@ -435,15 +449,13 @@ static s32 dispatch_func_file(uint32_t func_opd, uint32_t* userdata_ea,
     return marshal_cbresult_read_result(cb_ea);
 }
 
-static void marshal_statget_init(uint32_t addr, int is_new, const char* dirName)
+static void marshal_statget_init(uint32_t addr, const char* dirName)
 {
-    /* Scratch is already zeroed by scratch_alloc(): only isNewData and the
-     * directory name are needed here; the caller fills the rest from input. */
-    vm_write32(addr + 4, is_new ? 1 : 0);    /* isNewData */
+    /* Scratch is already zeroed by scratch_alloc(): only the directory name
+     * bytes need copying; its NUL terminator is part of the zeroed slack. */
     if (dirName) {
         size_t len = strnlen(dirName, CELL_SAVEDATA_DIRNAME_SIZE - 1);
         memcpy(vm_base + addr + 32, dirName, len);
-        ((char*)vm_base)[addr + 32 + len] = 0;
     }
 }
 
@@ -466,22 +478,30 @@ static s32 dispatch_func_stat_full(uint32_t func_opd, int is_new, const char* di
     }
 
     marshal_cbresult_init(cb_ea, CELL_SAVEDATA_CBRESULT_OK_NEXT, *userdata_ea);
-    marshal_statget_init(get_ea, is_new, dirName);
+    marshal_statget_init(get_ea, dirName);
+    /* Pack the 32-byte StatGet header (hddFreeSizeKB, isNewData, dir times)
+     * once instead of issuing one coherence-probed store per field. */
+    unsigned char head[32];
+    sd_put_be32(head + 0,  input ? (u32)input->hddFreeSizeKB : (u32)(1024 * 1024));
+    sd_put_be32(head + 4,  is_new ? 1u : 0u);
+    sd_put_be64(head + 8,  input ? (u64)input->dir.st_atime : 0);
+    sd_put_be64(head + 16, input ? (u64)input->dir.st_mtime : 0);
+    sd_put_be64(head + 24, input ? (u64)input->dir.st_ctime : 0);
+    vm_memcpy_to(get_ea, head, sizeof(head));
     if (input) {
-        vm_write32(get_ea, (u32)input->hddFreeSizeKB);
-        vm_write64(get_ea + 8, (u64)input->dir.st_atime);
-        vm_write64(get_ea + 16, (u64)input->dir.st_mtime);
-        vm_write64(get_ea + 24, (u64)input->dir.st_ctime);
         memcpy(vm_base + get_ea + 64, &input->getParam, 1552);
         vm_write32(get_ea + 64 + 1280, input->getParam.attribute);
-        vm_write32(get_ea + 1616, input->bind);
-        vm_write32(get_ea + 1620, (u32)input->sizeKB);
-        vm_write32(get_ea + 1624, (u32)input->sysSizeKB);
-        vm_write32(get_ea + 1628, input->fileNum);
-        vm_write32(get_ea + 1632, input->fileListNum);
         u32 files = input->fileListNum ? scratch_alloc(input->fileListNum * 56) : 0;
         if (input->fileListNum && !files) return CELL_SAVEDATA_CBRESULT_ERR_FAILURE;
-        vm_write32(get_ea + 1636, files);
+        /* Pack the tail (bind .. fileList pointer) in one 24-byte block. */
+        unsigned char tail[24];
+        sd_put_be32(tail + 0,  input->bind);
+        sd_put_be32(tail + 4,  (u32)input->sizeKB);
+        sd_put_be32(tail + 8,  (u32)input->sysSizeKB);
+        sd_put_be32(tail + 12, input->fileNum);
+        sd_put_be32(tail + 16, input->fileListNum);
+        sd_put_be32(tail + 20, files);
+        vm_memcpy_to(get_ea + 1616, tail, sizeof(tail));
         /* Build contiguous 56-byte big-endian records in a small stack block
          * and commit each block to guest memory with one vm_memcpy_to. */
         unsigned char recs[64 * 56];
@@ -491,24 +511,18 @@ static s32 dispatch_func_stat_full(uint32_t func_opd, int is_new, const char* di
             for (u32 k = 0; k < n; k++) {
                 const CellSaveDataFileStat* f = input->fileList + done + k;
                 unsigned char* rec = recs + (size_t)k * 56u;
-                memset(rec, 0, 56u);
-                u32 v32 = ps3_bswap32(f->fileType);
-                memcpy(rec, &v32, 4);
-                u64 v64 = ps3_bswap64(f->st_size);
-                memcpy(rec + 8, &v64, 8);
-                v64 = ps3_bswap64((u64)f->st_atime);
-                memcpy(rec + 16, &v64, 8);
-                v64 = ps3_bswap64((u64)f->st_mtime);
-                memcpy(rec + 24, &v64, 8);
-                v64 = ps3_bswap64((u64)f->st_ctime);
-                memcpy(rec + 32, &v64, 8);
+                sd_put_be32(rec + 0, f->fileType);
+                memset(rec + 4, 0, 4);
+                sd_put_be64(rec + 8, f->st_size);
+                sd_put_be64(rec + 16, (u64)f->st_atime);
+                sd_put_be64(rec + 24, (u64)f->st_mtime);
+                sd_put_be64(rec + 32, (u64)f->st_ctime);
                 memcpy(rec + 40, f->fileName, CELL_SAVEDATA_FILENAME_SIZE);
+                memset(rec + 53, 0, 3);
             }
             vm_memcpy_to(files + done * 56u, recs, (size_t)n * 56u);
             done += n;
         }
-    } else {
-        vm_write32(get_ea + 0, 1024 * 1024);    /* hddFreeSizeKB = 1 GB */
     }
     /* StatSet zero-init by scratch_alloc */
 
@@ -577,6 +591,15 @@ static void sd_read_guest_str(uint32_t ea, char* out, size_t cap)
     out[len] = '\0';
 }
 
+static void marshal_listget_head(uint32_t addr, u32 total, u32 listed, u32 list_ea)
+{
+    unsigned char head[12];
+    sd_put_be32(head + 0, total);
+    sd_put_be32(head + 4, listed);
+    sd_put_be32(head + 8, list_ea);
+    vm_memcpy_to(addr, head, sizeof(head));
+}
+
 static s32 dispatch_func_select(uint32_t func_opd, const CellSaveDataDirList* dirList,
                                 uint32_t totalDirCount, uint32_t dirCount,
                                 uint32_t setBuf_ea, int is_save,
@@ -609,9 +632,7 @@ static s32 dispatch_func_select(uint32_t func_opd, const CellSaveDataDirList* di
         vm_memcpy_to(buf_ea, dirList, (size_t)listed * 48u);
 
     marshal_cbresult_init(cb_ea, CELL_SAVEDATA_CBRESULT_OK_NEXT, userdata_ea ? *userdata_ea : 0);
-    vm_write32(get_ea + 0, totalDirCount);   /* dirNum     */
-    vm_write32(get_ea + 4, listed);          /* dirListNum */
-    vm_write32(get_ea + 8, listed ? buf_ea : 0);
+    marshal_listget_head(get_ea, totalDirCount, listed, listed ? buf_ea : 0);
 
     savedata_log_select_dispatch(who, func_opd, totalDirCount, listed);
     g_ps3_guest_caller(func_opd, cb_ea, get_ea, set_ea, 0, 0, 0, 0, 0);
@@ -682,8 +703,8 @@ static int sd_enum_cmp(const void* a, const void* b)
     return (s_enum_sort_order == CELL_SAVEDATA_SORTORDER_ASCENT) ? cmp : -cmp;
 }
 
-static void read_param_sfo_list_param(const char* save_path,
-                                      char out[CELL_SAVEDATA_SYSP_LPARAM_SIZE]);
+static void read_param_sfo_list_param_path(const char* sfo_path,
+                                           char out[CELL_SAVEDATA_SYSP_LPARAM_SIZE]);
 
 /* Enumerate valid save directories (containing PARAM.SFO) matching a prefix,
  * populate listParam, and sort by sortType/sortOrder. */
@@ -729,18 +750,20 @@ static u32 enumerate_save_dirs_sorted(const char* prefix, CellSaveDataDirList* d
                 continue;
             if (prefix_len && strncmp(fd.cFileName, prefix, prefix_len) != 0)
                 continue;
-            char full[1024];
+            char full[1024], sfo_path[1024];
+            const size_t name_len = strlen(fd.cFileName);
             sd_join_path(full, sizeof(full), s_save_root, root_len,
-                         fd.cFileName, strlen(fd.cFileName));
+                         fd.cFileName, name_len);
             HOST_STAT_T hst;
             int has_hst = 0;
-            if (!savedata_probe_save(full, &hst, &has_hst))
+            if (!savedata_probe_save(full, &hst, &has_hst, sfo_path))
                 continue;
             if (entries && kept < max) {
                 memset(&entries[kept], 0, sizeof(SavedataEnumEntry));
-                const size_t nlen = strnlen(fd.cFileName, CELL_SAVEDATA_DIRNAME_SIZE - 1);
+                const size_t nlen = name_len < CELL_SAVEDATA_DIRNAME_SIZE - 1
+                                  ? name_len : CELL_SAVEDATA_DIRNAME_SIZE - 1;
                 memcpy(entries[kept].item.dirName, fd.cFileName, nlen);
-                read_param_sfo_list_param(full, entries[kept].item.listParam);
+                read_param_sfo_list_param_path(sfo_path, entries[kept].item.listParam);
                 entries[kept].mtime = has_hst ? (s64)hst.st_mtime : 0;
                 kept++;
             }
@@ -774,18 +797,20 @@ static u32 enumerate_save_dirs_sorted(const char* prefix, CellSaveDataDirList* d
 #endif
             if (prefix_len && strncmp(de->d_name, prefix, prefix_len) != 0)
                 continue;
-            char full[1024];
+            char full[1024], sfo_path[1024];
+            const size_t name_len = strlen(de->d_name);
             sd_join_path(full, sizeof(full), s_save_root, root_len,
-                         de->d_name, strlen(de->d_name));
+                         de->d_name, name_len);
             HOST_STAT_T hst;
             int has_hst = 0;
-            if (!savedata_probe_save(full, &hst, &has_hst))
+            if (!savedata_probe_save(full, &hst, &has_hst, sfo_path))
                 continue;
             if (entries && kept < max) {
                 memset(&entries[kept], 0, sizeof(SavedataEnumEntry));
-                const size_t nlen = strnlen(de->d_name, CELL_SAVEDATA_DIRNAME_SIZE - 1);
+                const size_t nlen = name_len < CELL_SAVEDATA_DIRNAME_SIZE - 1
+                                  ? name_len : CELL_SAVEDATA_DIRNAME_SIZE - 1;
                 memcpy(entries[kept].item.dirName, de->d_name, nlen);
-                read_param_sfo_list_param(full, entries[kept].item.listParam);
+                read_param_sfo_list_param_path(sfo_path, entries[kept].item.listParam);
 #if defined(__APPLE__)
                 entries[kept].mtime = has_hst ? (s64)hst.st_mtimespec.tv_sec : 0;
 #else
@@ -874,38 +899,43 @@ static void pfd_cache_destroy(SavedataPfdCache* c)
     if (c->heap) free(c->data);
 }
 
+/* Cold loader: keeps the 4 KB path/stdio scratch out of the per-file probe
+ * frame so pfd_cache_has() stays a leaf scan once loaded. */
+static SD_NOINLINE SD_COLD void pfd_cache_load(SavedataPfdCache* c, const char* save_path)
+{
+    c->loaded = 1;
+    char path[1024];
+    pfd_path(save_path, path, sizeof(path));
+    FILE* fp = fopen(path, "rb");
+    if (!fp) return;
+    char fbuf[4096];
+    setvbuf(fp, fbuf, _IOFBF, sizeof(fbuf));
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (sz <= 0 || sz > (1 << 20)) { fclose(fp); return; }
+    if ((size_t)sz + 1u <= sizeof(c->stack_buf)) {
+        c->data = c->stack_buf;
+    } else {
+        c->data = (char*)malloc((size_t)sz + 1u);
+        if (!c->data) { fclose(fp); return; }
+        c->heap = 1;
+    }
+    size_t got = fread(c->data, 1, (size_t)sz, fp);
+    fclose(fp);
+    if (got == 0) return;
+    c->data[got] = '\0';
+    /* Split into NUL-terminated lines in place */
+    for (size_t i = 0; i < got; i++) {
+        if (c->data[i] == '\r' || c->data[i] == '\n') c->data[i] = '\0';
+    }
+    c->len = got;
+    c->has_entries = 1;
+}
+
 static int pfd_cache_has(SavedataPfdCache* c, const char* save_path, const char* name)
 {
-    if (!c->loaded) {
-        c->loaded = 1;
-        char path[1024];
-        pfd_path(save_path, path, sizeof(path));
-        FILE* fp = fopen(path, "rb");
-        if (!fp) return 0;
-        char fbuf[4096];
-        setvbuf(fp, fbuf, _IOFBF, sizeof(fbuf));
-        fseek(fp, 0, SEEK_END);
-        long sz = ftell(fp);
-        fseek(fp, 0, SEEK_SET);
-        if (sz <= 0 || sz > (1 << 20)) { fclose(fp); return 0; }
-        if ((size_t)sz + 1u <= sizeof(c->stack_buf)) {
-            c->data = c->stack_buf;
-        } else {
-            c->data = (char*)malloc((size_t)sz + 1u);
-            if (!c->data) { fclose(fp); return 0; }
-            c->heap = 1;
-        }
-        size_t got = fread(c->data, 1, (size_t)sz, fp);
-        fclose(fp);
-        if (got == 0) return 0;
-        c->data[got] = '\0';
-        /* Split into NUL-terminated lines in place */
-        for (size_t i = 0; i < got; i++) {
-            if (c->data[i] == '\r' || c->data[i] == '\n') c->data[i] = '\0';
-        }
-        c->len = got;
-        c->has_entries = 1;
-    }
+    if (SD_UNLIKELY(!c->loaded)) pfd_cache_load(c, save_path);
     if (!c->has_entries) return 0;
     const size_t name_len = strlen(name);
     size_t pos = 0;
@@ -1250,14 +1280,17 @@ static int sfo_read_small(const char* path, char* buf, size_t cap, size_t* out_l
 
 static const char* sfo_next_line(const char* p, const char* end, size_t* out_len)
 {
-    const char* nl = (const char*)memchr(p, '\n', (size_t)(end - p));
-    const char* le = nl ? nl : end;
+    const char* q = p;
+    const char* nul = NULL;
+    while (q < end && *q != '\n') {
+        if (*q == '\0' && !nul) nul = q;
+        q++;
+    }
+    const char* le = nul ? nul : q;
     size_t len = (size_t)(le - p);
-    const char* nul = (const char*)memchr(p, '\0', len);
-    if (nul) len = (size_t)(nul - p);
     while (len > 0 && p[len - 1] == '\r') len--;
     *out_len = len;
-    return nl ? nl + 1 : end;
+    return q < end ? q + 1 : end;
 }
 
 static void sfo_parse_param_line(const char* line, size_t len,
@@ -1302,28 +1335,11 @@ static void sfo_parse_list_line(const char* line, size_t len,
     memcpy(out, tmp, CELL_SAVEDATA_SYSP_LPARAM_SIZE);
 }
 
-/* Read simplified PARAM.SFO into an already zeroed destination. */
-static void read_param_sfo_raw(const char* save_path, CellSaveDataSystemFileParam* param)
+/* Cold streaming fallback for unusually large/multi-buffer PARAM.SFO files;
+ * kept out of line so the common one-fread path pays no 8 KB stack frame. */
+static SD_NOINLINE SD_COLD void read_param_sfo_raw_stream(const char* sfo_path,
+                                                           CellSaveDataSystemFileParam* param)
 {
-    char sfo_path[1024];
-    sd_join_path(sfo_path, sizeof(sfo_path), save_path, strlen(save_path), "PARAM.SFO", 9);
-
-    char small[4096];
-    size_t slen = 0;
-    const int sr = sfo_read_small(sfo_path, small, sizeof(small), &slen);
-    if (sr == 0) return;
-    if (sr == 1) {
-        const char* p = small;
-        const char* end = small + slen;
-        while (p < end) {
-            size_t len = 0;
-            const char* next = sfo_next_line(p, end, &len);
-            if (len) sfo_parse_param_line(p, len, param);
-            p = next;
-        }
-        return;
-    }
-
     FILE* fp = fopen(sfo_path, "rb");
     if (!fp) return;
     char fbuf[4096];
@@ -1340,25 +1356,10 @@ static void read_param_sfo_raw(const char* save_path, CellSaveDataSystemFilePara
     fclose(fp);
 }
 
-#ifdef _WIN32
-/* Read simplified PARAM.SFO (only the native overlay paths need all fields). */
-static void read_param_sfo(const char* save_path, CellSaveDataSystemFileParam* param)
+/* Read simplified PARAM.SFO into an already zeroed destination. */
+static SD_NOINLINE void read_param_sfo_raw_path(const char* sfo_path,
+                                                CellSaveDataSystemFileParam* param)
 {
-    if (!param) return;
-    memset(param, 0, sizeof(CellSaveDataSystemFileParam));
-    read_param_sfo_raw(save_path, param);
-}
-#endif
-
-/* Directory enumeration only needs LIST_PARAM from each PARAM.SFO. */
-static void read_param_sfo_list_param(const char* save_path,
-                                      char out[CELL_SAVEDATA_SYSP_LPARAM_SIZE])
-{
-    memset(out, 0, CELL_SAVEDATA_SYSP_LPARAM_SIZE);
-
-    char sfo_path[1024];
-    sd_join_path(sfo_path, sizeof(sfo_path), save_path, strlen(save_path), "PARAM.SFO", 9);
-
     char small[4096];
     size_t slen = 0;
     const int sr = sfo_read_small(sfo_path, small, sizeof(small), &slen);
@@ -1369,12 +1370,30 @@ static void read_param_sfo_list_param(const char* save_path,
         while (p < end) {
             size_t len = 0;
             const char* next = sfo_next_line(p, end, &len);
-            if (len >= 11) sfo_parse_list_line(p, len, out);
+            if (len) sfo_parse_param_line(p, len, param);
             p = next;
         }
         return;
     }
+    read_param_sfo_raw_stream(sfo_path, param);
+}
 
+#ifdef _WIN32
+/* Read simplified PARAM.SFO (only the native overlay paths need all fields). */
+static void read_param_sfo(const char* save_path, CellSaveDataSystemFileParam* param)
+{
+    if (!param) return;
+    memset(param, 0, sizeof(CellSaveDataSystemFileParam));
+    char sfo_path[1024];
+    sd_join_path(sfo_path, sizeof(sfo_path), save_path, strlen(save_path), "PARAM.SFO", 9);
+    read_param_sfo_raw_path(sfo_path, param);
+}
+#endif
+
+/* Directory enumeration only needs LIST_PARAM from each PARAM.SFO. */
+static SD_NOINLINE SD_COLD void read_param_sfo_list_stream(const char* sfo_path,
+                                                            char out[CELL_SAVEDATA_SYSP_LPARAM_SIZE])
+{
     FILE* fp = fopen(sfo_path, "rb");
     if (!fp) return;
     char fbuf[4096];
@@ -1390,6 +1409,30 @@ static void read_param_sfo_list_param(const char* save_path,
     }
     fclose(fp);
 }
+
+static SD_NOINLINE void read_param_sfo_list_param_path(const char* sfo_path,
+                                                       char out[CELL_SAVEDATA_SYSP_LPARAM_SIZE])
+{
+    memset(out, 0, CELL_SAVEDATA_SYSP_LPARAM_SIZE);
+
+    char small[4096];
+    size_t slen = 0;
+    const int sr = sfo_read_small(sfo_path, small, sizeof(small), &slen);
+    if (sr == 0) return;
+    if (sr == 1) {
+        const char* p = small;
+        const char* end = small + slen;
+        while (p < end) {
+            size_t len = 0;
+            const char* next = sfo_next_line(p, end, &len);
+            if (len >= 11 && p[0] == 'L') sfo_parse_list_line(p, len, out);
+            p = next;
+        }
+        return;
+    }
+    read_param_sfo_list_stream(sfo_path, out);
+}
+
 
 /* Save and load run headlessly: no host OS prompts. The configured save
  * directory is the only destination, and controller input stays entirely
@@ -1411,7 +1454,8 @@ static s32 savedata_execute(const char* dirName, int is_save,
     /* Single stat on save_path reused for both existence and timestamps. */
     HOST_STAT_T hst;
     int has_hst = 0;
-    int is_new = !savedata_probe_save(save_path, &hst, &has_hst);
+    char sfo_path[1024];
+    int is_new = !savedata_probe_save(save_path, &hst, &has_hst, sfo_path);
 
     savedata_log_exec_begin(is_save, dirName, is_new);
 
@@ -1465,7 +1509,7 @@ static s32 savedata_execute(const char* dirName, int is_save,
             statGet.dir.st_ctime = (s64)hst.st_ctim.tv_sec;
 #endif
         }
-        read_param_sfo_raw(save_path, &statGet.getParam);
+        read_param_sfo_raw_path(sfo_path, &statGet.getParam);
     }
 
     statGet.fileNum = fileNum;
@@ -1811,7 +1855,7 @@ s32 cellSaveDataListLoad2(u32 version, CellSaveDataSetList* setList,
  * cellSaveDataFixedLoad2 and repeatedly offers to cancel the load; naming the
  * branch is the difference between that and a day of bisecting. Diagnostic
  * only -- the value returned is unchanged. */
-static SD_NOINLINE void savedata_reject_log(const char* fn, const char* why, int rc)
+static SD_NOINLINE SD_COLD void savedata_reject_log(const char* fn, const char* why, int rc)
 {
     printf("[cellSaveData] %s: %s (rc=0x%08X)\n", fn, why, (unsigned)rc);
 }
@@ -1857,7 +1901,7 @@ static s32 savedata_fixed(int is_save, CellSaveDataSetList* setList,
         return CELL_SAVEDATA_ERROR_INTERNAL;
     }
     marshal_cbresult_init(cb, CELL_SAVEDATA_CBRESULT_OK_NEXT, (u32)(uintptr_t)userdata);
-    vm_write32(get, count); vm_write32(get + 4, listed); vm_write32(get + 8, list);
+    marshal_listget_head(get, count, listed, list);
     if (listed) vm_memcpy_to(list, dirs, (size_t)listed * 48u);
     if (dirs_heap) free(dirs);
     savedata_log_fixed_call((u32)(uintptr_t)funcFixed, listed, count);

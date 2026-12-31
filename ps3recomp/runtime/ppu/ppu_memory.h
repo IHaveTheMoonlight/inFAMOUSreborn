@@ -570,14 +570,8 @@ static PPU_FORCEINLINE void vm_memcpy_to(uint32_t guest_dst, const void* host_sr
     if (len == 0) return;   /* empty block: skip the libc tail call */
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
     int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
-#if !defined(SPU_COHERENCY_H)
-    if (PPU_MEM_UNLIKELY(armed < 0)) {
-        vm_memcpy_to_weak_(guest_dst, host_src, len);
-        return;
-    }
-#endif
-    uint32_t first_hit = 0;
     if (armed > 0) {
+        uint32_t first_hit = 0;
         uint32_t first = guest_dst & ~127u;
         uint32_t last  = (uint32_t)(guest_dst + (len - 1)) & ~127u;
         if (PPU_MEM_UNLIKELY(vm_block_scan_(first, last, &first_hit))) {
@@ -585,6 +579,12 @@ static PPU_FORCEINLINE void vm_memcpy_to(uint32_t guest_dst, const void* host_sr
             return;
         }
     }
+#if !defined(SPU_COHERENCY_H)
+    else if (PPU_MEM_UNLIKELY(armed < 0)) {
+        vm_memcpy_to_weak_(guest_dst, host_src, len);
+        return;
+    }
+#endif
     memcpy(vm_ptr8(guest_dst), host_src, len);
 #else
     uint32_t first_hit = 0;
@@ -601,14 +601,8 @@ static PPU_FORCEINLINE void vm_memset(uint32_t guest_dst, int val, size_t len)
     if (len == 0) return;   /* empty block: skip the libc tail call */
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
     int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
-#if !defined(SPU_COHERENCY_H)
-    if (PPU_MEM_UNLIKELY(armed < 0)) {
-        vm_memset_weak_(guest_dst, val, len);
-        return;
-    }
-#endif
-    uint32_t first_hit = 0;
     if (armed > 0) {
+        uint32_t first_hit = 0;
         uint32_t first = guest_dst & ~127u;
         uint32_t last  = (uint32_t)(guest_dst + (len - 1)) & ~127u;
         if (PPU_MEM_UNLIKELY(vm_block_scan_(first, last, &first_hit))) {
@@ -616,6 +610,12 @@ static PPU_FORCEINLINE void vm_memset(uint32_t guest_dst, int val, size_t len)
             return;
         }
     }
+#if !defined(SPU_COHERENCY_H)
+    else if (PPU_MEM_UNLIKELY(armed < 0)) {
+        vm_memset_weak_(guest_dst, val, len);
+        return;
+    }
+#endif
     memset(vm_ptr8(guest_dst), val, len);
 #else
     uint32_t first_hit = 0;

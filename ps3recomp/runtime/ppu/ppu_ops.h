@@ -63,6 +63,32 @@
 #  define PPU_OPS_UNUSED
 #endif
 
+/* GCC's SLP reduction vectorizer folds a scalar binary operation on two
+ * adjacent GPR slots into a packed movdqa/psrldq/paddq sequence (3 extra ops
+ * and a cross-domain move per instruction).  __builtin_assoc_barrier (GCC 10+)
+ * keeps the scalar form without emitting any code; Clang already stays scalar
+ * and does not provide the builtin. */
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 10)
+#  define PPU_OPS_ASSOC_(x) __builtin_assoc_barrier(x)
+#else
+#  define PPU_OPS_ASSOC_(x) (x)
+#endif
+
+/* Carry/borrow helpers for the add/sub-with-carry instructions.  The overflow
+ * builtins let GCC/Clang emit a single add/adc or sub/sbb pair and reuse its
+ * flags instead of a vector reduction or a second compare. */
+#if defined(__clang__) || (defined(__GNUC__) && (__GNUC__ >= 5))
+#  define PPU_OPS_ADD_OV_(a, b, out) ((uint32_t)__builtin_add_overflow((a), (b), (out)))
+#  define PPU_OPS_SUB_OV_(a, b, out) ((uint32_t)__builtin_sub_overflow((a), (b), (out)))
+#else
+#  define PPU_OPS_ADD_OV_(a, b, out)                                        \
+    ((void)(*(out) = (uint64_t)(a) + (uint64_t)(b)),                       \
+     (uint32_t)(*(out) < (uint64_t)(a)))
+#  define PPU_OPS_SUB_OV_(a, b, out)                                        \
+    ((void)(*(out) = (uint64_t)(a) - (uint64_t)(b)),                       \
+     (uint32_t)((uint64_t)(a) < (uint64_t)(b)))
+#endif
+
 #if PPU_OPS_NEON
 #  include <arm_neon.h>
 #endif
@@ -119,9 +145,18 @@ extern "C" {
 
 static PPU_FORCEINLINE void ppu_ops_set_ca_(ppu_context* ctx, uint32_t ca)
 {
-    /* Bit-select (same as ppu_xer_set_ca): fewer ALU ops on GCC. */
+    /* Bit-select (same as ppu_xer_set_ca): fewer ALU ops on GCC when the
+     * carry comes from an addition (GCC folds sbb into the mask directly). */
     uint32_t m = (uint32_t)0u - (uint32_t)(ca != 0u);
     ctx->xer ^= (ctx->xer ^ m) & PPU_XER_CA;
+}
+
+/* Shift-form CA update for helpers whose carry is already a 0/1 result
+ * (variable/immediate shifts): GCC emits setcc+shl+and+or instead of
+ * neg/xor/and/xor, saving one instruction on GCC with no change on Clang. */
+static PPU_FORCEINLINE void ppu_ops_set_ca_shift_(ppu_context* ctx, uint32_t ca)
+{
+    ctx->xer = (ctx->xer & ~PPU_XER_CA) | (ca << 29);
 }
 
 static PPU_FORCEINLINE uint32_t ppu_ops_rotl32_(uint32_t v, uint32_t sh)
@@ -183,7 +218,7 @@ static PPU_FORCEINLINE int32_t ppu_ops_sraw_(ppu_context* ctx, int32_t s, uint32
     uint64_t w = (uint64_t)(int64_t)s;
     int64_t r = (int64_t)w >> sh;
     uint32_t ca = ((uint32_t)s >> 31) & (uint32_t)(w != ((uint64_t)r << sh));
-    ppu_ops_set_ca_(ctx, ca);
+    ppu_ops_set_ca_shift_(ctx, ca);
     return (int32_t)r;
 }
 
@@ -192,12 +227,12 @@ static PPU_FORCEINLINE int64_t ppu_ops_srad_(ppu_context* ctx, int64_t s, uint32
     uint64_t u = (uint64_t)s;
     uint32_t hi = (uint32_t)(n >= 64u);   /* 0/1: shift count >= 64 */
     /* eff = n for n < 64, else 63; branchless and defined for every n. */
-    uint32_t eff = (n & 63u) | ((0u - hi) & 63u);
+    uint32_t eff = n < 64u ? n : 63u;
     int64_t r = s >> eff;
     /* A left shift by eff reconstructs u with the shifted-out bits cleared. */
     uint32_t lost = hi | (uint32_t)(u != ((uint64_t)r << eff));
     uint32_t ca = (uint32_t)(u >> 63) & lost;
-    ppu_ops_set_ca_(ctx, ca);
+    ppu_ops_set_ca_shift_(ctx, ca);
     return r;
 }
 
@@ -236,7 +271,7 @@ static PPU_MEM_NOINLINE PPU_OPS_UNUSED void ppu_ops_stvx_slow_(uint32_t ea, uint
 
 /* 64-bit add / sub */
 #define PPU_ADD(ctx, rd, ra, rb) \
-    (ctx)->gpr[rd] = (ctx)->gpr[ra] + (ctx)->gpr[rb]
+    (ctx)->gpr[rd] = PPU_OPS_ASSOC_((ctx)->gpr[ra]) + (ctx)->gpr[rb]
 
 #define PPU_ADDI(ctx, rd, ra, simm) \
     (ctx)->gpr[rd] = ((ra) ? (ctx)->gpr[ra] : 0) + (int64_t)(int16_t)(simm)
@@ -247,16 +282,18 @@ static PPU_MEM_NOINLINE PPU_OPS_UNUSED void ppu_ops_stvx_slow_(uint32_t ea, uint
 #define PPU_ADDIC(ctx, rd, ra, simm) do {                           \
     uint64_t _a = (ctx)->gpr[ra];                                   \
     uint64_t _b = (uint64_t)(int64_t)(int16_t)(simm);               \
-    uint64_t _r = _a + _b;                                          \
-    ppu_ops_set_ca_(ctx, (uint32_t)(_r < _a));                      \
+    uint64_t _r;                                                    \
+    uint32_t _c = PPU_OPS_ADD_OV_(_a, _b, &_r);                     \
     (ctx)->gpr[rd] = _r;                                            \
+    ppu_ops_set_ca_(ctx, _c);                                       \
 } while(0)
 
 #define PPU_ADDC(ctx, rd, ra, rb) do {                              \
     uint64_t _a = (ctx)->gpr[ra];                                   \
-    uint64_t _r = _a + (ctx)->gpr[rb];                              \
-    ppu_ops_set_ca_(ctx, (uint32_t)(_r < _a));                      \
+    uint64_t _r;                                                    \
+    uint32_t _c = PPU_OPS_ADD_OV_(_a, (ctx)->gpr[rb], &_r);         \
     (ctx)->gpr[rd] = _r;                                            \
+    ppu_ops_set_ca_(ctx, _c);                                       \
 } while(0)
 
 #define PPU_ADDE(ctx, rd, ra, rb) do {                              \
@@ -264,11 +301,12 @@ static PPU_MEM_NOINLINE PPU_OPS_UNUSED void ppu_ops_stvx_slow_(uint32_t ea, uint
     uint64_t _b = (ctx)->gpr[rb];                                   \
     uint32_t _xer = (ctx)->xer;                                     \
     uint64_t _ca = (uint64_t)((_xer >> 29) & 1u);                   \
-    uint64_t _s = _a + _b;                                          \
-    uint64_t _r = _s + _ca;                                         \
-    uint32_t _c = (uint32_t)((_s < _a) | (_r < _s));                \
-    (ctx)->xer = (_xer & ~PPU_XER_CA) | (_c ? PPU_XER_CA : 0u);     \
+    uint64_t _s;                                                    \
+    uint32_t _c1 = PPU_OPS_ADD_OV_(_a, _b, &_s);                    \
+    uint64_t _r;                                                    \
+    uint32_t _c2 = PPU_OPS_ADD_OV_(_s, _ca, &_r);                   \
     (ctx)->gpr[rd] = _r;                                            \
+    ppu_ops_set_ca_(ctx, _c1 | _c2);                                \
 } while(0)
 
 #define PPU_ADDZE(ctx, rd, ra) do {                                 \
@@ -297,9 +335,11 @@ static PPU_MEM_NOINLINE PPU_OPS_UNUSED void ppu_ops_stvx_slow_(uint32_t ea, uint
 #define PPU_SUBFIC(ctx, rd, ra, simm) do {                          \
     uint64_t _a = (ctx)->gpr[ra];                                   \
     uint64_t _b = (uint64_t)(int64_t)(int16_t)(simm);               \
-    uint64_t _r = _b - _a;                                          \
+    uint64_t _r;                                                    \
+    uint32_t _borrow = PPU_OPS_SUB_OV_(_b, _a, &_r);                \
     (ctx)->gpr[rd] = _r;                                            \
-    ppu_ops_set_ca_(ctx, (uint32_t)(_r <= _b));                     \
+    (ctx)->xer = ((ctx)->xer & ~PPU_XER_CA) |                       \
+                 ((uint32_t)(!_borrow) << 29);                      \
 } while(0)
 
 #define PPU_SUBFE(ctx, rd, ra, rb) do {                             \
@@ -307,11 +347,12 @@ static PPU_MEM_NOINLINE PPU_OPS_UNUSED void ppu_ops_stvx_slow_(uint32_t ea, uint
     uint64_t _b = (ctx)->gpr[rb];                                   \
     uint32_t _xer = (ctx)->xer;                                     \
     uint64_t _ca = (uint64_t)((_xer >> 29) & 1u);                   \
-    uint64_t _s = _na + _b;                                         \
-    uint64_t _r = _s + _ca;                                         \
-    uint32_t _c = (uint32_t)((_s < _na) | (_r < _s));               \
-    (ctx)->xer = (_xer & ~PPU_XER_CA) | (_c ? PPU_XER_CA : 0u);     \
+    uint64_t _s;                                                    \
+    uint32_t _c1 = PPU_OPS_ADD_OV_(_na, _b, &_s);                   \
+    uint64_t _r;                                                    \
+    uint32_t _c2 = PPU_OPS_ADD_OV_(_s, _ca, &_r);                   \
     (ctx)->gpr[rd] = _r;                                            \
+    ppu_ops_set_ca_(ctx, _c1 | _c2);                                \
 } while(0)
 
 #define PPU_NEG(ctx, rd, ra) \
@@ -396,18 +437,18 @@ static PPU_MEM_NOINLINE PPU_OPS_UNUSED void ppu_ops_stvx_slow_(uint32_t ea, uint
  * Logical
  * =====================================================================*/
 
-#define PPU_AND(ctx, rd, rs, rb)    (ctx)->gpr[rd] = (ctx)->gpr[rs] & (ctx)->gpr[rb]
+#define PPU_AND(ctx, rd, rs, rb)    (ctx)->gpr[rd] = PPU_OPS_ASSOC_((ctx)->gpr[rs]) & (ctx)->gpr[rb]
 #define PPU_ANDI(ctx, rd, rs, imm)  (ctx)->gpr[rd] = (ctx)->gpr[rs] & (uint64_t)(uint16_t)(imm)
 #define PPU_ANDIS(ctx, rd, rs, imm) (ctx)->gpr[rd] = (ctx)->gpr[rs] & ((uint64_t)(uint16_t)(imm) << 16)
-#define PPU_OR(ctx, rd, rs, rb)     (ctx)->gpr[rd] = (ctx)->gpr[rs] | (ctx)->gpr[rb]
+#define PPU_OR(ctx, rd, rs, rb)     (ctx)->gpr[rd] = PPU_OPS_ASSOC_((ctx)->gpr[rs]) | (ctx)->gpr[rb]
 #define PPU_ORI(ctx, rd, rs, imm)   (ctx)->gpr[rd] = (ctx)->gpr[rs] | (uint64_t)(uint16_t)(imm)
 #define PPU_ORIS(ctx, rd, rs, imm)  (ctx)->gpr[rd] = (ctx)->gpr[rs] | ((uint64_t)(uint16_t)(imm) << 16)
-#define PPU_XOR(ctx, rd, rs, rb)    (ctx)->gpr[rd] = (ctx)->gpr[rs] ^ (ctx)->gpr[rb]
+#define PPU_XOR(ctx, rd, rs, rb)    (ctx)->gpr[rd] = PPU_OPS_ASSOC_((ctx)->gpr[rs]) ^ (ctx)->gpr[rb]
 #define PPU_XORI(ctx, rd, rs, imm)  (ctx)->gpr[rd] = (ctx)->gpr[rs] ^ (uint64_t)(uint16_t)(imm)
 #define PPU_XORIS(ctx, rd, rs, imm) (ctx)->gpr[rd] = (ctx)->gpr[rs] ^ ((uint64_t)(uint16_t)(imm) << 16)
-#define PPU_NAND(ctx, rd, rs, rb)   (ctx)->gpr[rd] = ~((ctx)->gpr[rs] & (ctx)->gpr[rb])
-#define PPU_NOR(ctx, rd, rs, rb)    (ctx)->gpr[rd] = ~((ctx)->gpr[rs] | (ctx)->gpr[rb])
-#define PPU_EQV(ctx, rd, rs, rb)    (ctx)->gpr[rd] = ~((ctx)->gpr[rs] ^ (ctx)->gpr[rb])
+#define PPU_NAND(ctx, rd, rs, rb)   (ctx)->gpr[rd] = ~(PPU_OPS_ASSOC_((ctx)->gpr[rs]) & (ctx)->gpr[rb])
+#define PPU_NOR(ctx, rd, rs, rb)    (ctx)->gpr[rd] = ~(PPU_OPS_ASSOC_((ctx)->gpr[rs]) | (ctx)->gpr[rb])
+#define PPU_EQV(ctx, rd, rs, rb)    (ctx)->gpr[rd] = ~(PPU_OPS_ASSOC_((ctx)->gpr[rs]) ^ (ctx)->gpr[rb])
 #define PPU_ANDC(ctx, rd, rs, rb)   (ctx)->gpr[rd] = (ctx)->gpr[rs] & ~(ctx)->gpr[rb]
 #define PPU_ORC(ctx, rd, rs, rb)    (ctx)->gpr[rd] = (ctx)->gpr[rs] | ~(ctx)->gpr[rb]
 
@@ -439,7 +480,7 @@ static PPU_MEM_NOINLINE PPU_OPS_UNUSED void ppu_ops_stvx_slow_(uint32_t ea, uint
     uint32_t _sh = (uint32_t)(sh) & 0x1Fu;                          \
     int32_t  _r = _s >> _sh;                                        \
     uint32_t _ca = (_u >> 31) & (uint32_t)((_u & ((1u << _sh) - 1u)) != 0u); \
-    ppu_ops_set_ca_(ctx, _ca);                                      \
+    ppu_ops_set_ca_shift_(ctx, _ca);                                \
     (ctx)->gpr[rd] = (uint64_t)(int64_t)_r;                         \
 } while(0)
 
@@ -469,7 +510,7 @@ static PPU_MEM_NOINLINE PPU_OPS_UNUSED void ppu_ops_stvx_slow_(uint32_t ea, uint
     uint32_t _sh = (uint32_t)(sh) & 0x3Fu;                          \
     int64_t  _r = _s >> _sh;                                        \
     uint32_t _ca = (uint32_t)(_u >> 63) & (uint32_t)((_u & ((1ULL << _sh) - 1ULL)) != 0ULL); \
-    ppu_ops_set_ca_(ctx, _ca);                                      \
+    ppu_ops_set_ca_shift_(ctx, _ca);                                \
     (ctx)->gpr[rd] = (uint64_t)_r;                                  \
 } while(0)
 

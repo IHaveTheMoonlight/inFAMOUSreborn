@@ -78,10 +78,17 @@ priv fn vm_pt_apply_range(
     } else {
         first_old & (first_mask ^ 0xFFFFFFFFFFFFFFFFu64)
     }
-    // Interior words are covered completely; fill them 32 bytes at a time.
+    // Interior words are covered completely; fill them 128 bytes at a time.
     let fill_word = if mark_used { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
     let fill_v = std.simd.u64x4.splat(fill_word)
     let w = first_word + 1u64
+    while w + 16u64 <= last_word {
+        std.simd.u64x4.store_slice(fill_v, mut bitmap, w)
+        std.simd.u64x4.store_slice(fill_v, mut bitmap, w + 4u64)
+        std.simd.u64x4.store_slice(fill_v, mut bitmap, w + 8u64)
+        std.simd.u64x4.store_slice(fill_v, mut bitmap, w + 12u64)
+        w += 16u64
+    }
     while w + 4u64 <= last_word {
         std.simd.u64x4.store_slice(fill_v, mut bitmap, w)
         w += 4u64
@@ -132,7 +139,21 @@ priv fn vm_pt_alloc_core(
     let run_start: u64 = 0u64
     let run_len: u64 = 0u64
     let w: u64 = 0u64
+    let full_words = total >> 6u64
+    let allones_v = std.simd.u64x4.splat(0xFFFFFFFFFFFFFFFFu64)
     while w < need_words {
+        // Skip four fully-allocated words in one vector compare.
+        while w + 4u64 <= full_words {
+            let words_v = std.simd.u64x4.load_slice(bitmap, w)
+            if std.simd.boolx4.bitmask(words_v != allones_v) != 0u32 {
+                break
+            }
+            run_len = 0u64
+            w += 4u64
+        }
+        if w >= need_words {
+            break
+        }
         let word_base = w << 6u64
         let rem_bits = total - word_base
         let valid_bits = if rem_bits >= 64u64 { 64u64 } else { rem_bits }
@@ -268,6 +289,20 @@ priv fn vm_pt_prot_core(
     requires end_page <= prot_bytes.len() {
     let mask_v = std.simd.u8x32.splat(req_mask)
     let page = first_page
+    while page < end_page && end_page - page >= 128u64 {
+        let v0 = std.simd.u8x32.load(prot_bytes, page)
+        let v1 = std.simd.u8x32.load(prot_bytes, page + 32u64)
+        let v2 = std.simd.u8x32.load(prot_bytes, page + 64u64)
+        let v3 = std.simd.u8x32.load(prot_bytes, page + 96u64)
+        let ok0 = (v0 & mask_v) == mask_v
+        let ok1 = (v1 & mask_v) == mask_v
+        let ok2 = (v2 & mask_v) == mask_v
+        let ok3 = (v3 & mask_v) == mask_v
+        if !std.simd.boolx32.all((ok0 & ok1) & (ok2 & ok3)) {
+            return 0i32
+        }
+        page += 128u64
+    }
     while page < end_page && end_page - page >= 64u64 {
         let v0 = std.simd.u8x32.load(prot_bytes, page)
         let v1 = std.simd.u8x32.load(prot_bytes, page + 32u64)

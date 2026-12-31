@@ -91,6 +91,45 @@ priv fn vmxp_vperm_core(
     let select_bit32 = std.simd.u8x32.splat(0x10u8)
     let zero32 = std.simd.u8x32.splat(0u8)
     let off: u64 = 0u64
+    while off + 128u64 <= bytes {
+        let out0 = vmxp_vperm_v32(
+            std.simd.u8x32.load(va, off),
+            std.simd.u8x32.load(vb, off),
+            std.simd.u8x32.load(vc, off),
+            lane_mask32,
+            select_bit32,
+            zero32,
+        )
+        let out1 = vmxp_vperm_v32(
+            std.simd.u8x32.load(va, off + 32u64),
+            std.simd.u8x32.load(vb, off + 32u64),
+            std.simd.u8x32.load(vc, off + 32u64),
+            lane_mask32,
+            select_bit32,
+            zero32,
+        )
+        let out2 = vmxp_vperm_v32(
+            std.simd.u8x32.load(va, off + 64u64),
+            std.simd.u8x32.load(vb, off + 64u64),
+            std.simd.u8x32.load(vc, off + 64u64),
+            lane_mask32,
+            select_bit32,
+            zero32,
+        )
+        let out3 = vmxp_vperm_v32(
+            std.simd.u8x32.load(va, off + 96u64),
+            std.simd.u8x32.load(vb, off + 96u64),
+            std.simd.u8x32.load(vc, off + 96u64),
+            lane_mask32,
+            select_bit32,
+            zero32,
+        )
+        std.simd.u8x32.store(out0, mut vd, off)
+        std.simd.u8x32.store(out1, mut vd, off + 32u64)
+        std.simd.u8x32.store(out2, mut vd, off + 64u64)
+        std.simd.u8x32.store(out3, mut vd, off + 96u64)
+        off += 128u64
+    }
     while off + 64u64 <= bytes {
         let out0 = vmxp_vperm_v32(
             std.simd.u8x32.load(va, off),
@@ -294,22 +333,27 @@ priv fn vmxp_vsldoi_core(
     requires vd.len() >= bytes
     requires shift <= 16u32 {
     let off: u64 = 0u64
-    while off + 32u64 <= bytes {
+    while off + 64u64 <= bytes {
         let av0 = std.simd.u8x16.load(va, off)
         let bv0 = std.simd.u8x16.load(vb, off)
         let av1 = std.simd.u8x16.load(va, off + 16u64)
         let bv1 = std.simd.u8x16.load(vb, off + 16u64)
-        let out0 = std.simd.u8x16.alignr(av0, bv0, shift)
-        let out1 = std.simd.u8x16.alignr(av1, bv1, shift)
-        std.simd.u8x16.store(out0, mut vd, off)
-        std.simd.u8x16.store(out1, mut vd, off + 16u64)
-        off += 32u64
+        let av2 = std.simd.u8x16.load(va, off + 32u64)
+        let bv2 = std.simd.u8x16.load(vb, off + 32u64)
+        let av3 = std.simd.u8x16.load(va, off + 48u64)
+        let bv3 = std.simd.u8x16.load(vb, off + 48u64)
+        std.simd.u8x16.store(std.simd.u8x16.alignr(av0, bv0, shift), mut vd, off)
+        std.simd.u8x16.store(std.simd.u8x16.alignr(av1, bv1, shift), mut vd, off + 16u64)
+        std.simd.u8x16.store(std.simd.u8x16.alignr(av2, bv2, shift), mut vd, off + 32u64)
+        std.simd.u8x16.store(std.simd.u8x16.alignr(av3, bv3, shift), mut vd, off + 48u64)
+        off += 64u64
     }
-    if off + 16u64 <= bytes {
+    while off + 16u64 <= bytes {
         let av = std.simd.u8x16.load(va, off)
         let bv = std.simd.u8x16.load(vb, off)
         let out = std.simd.u8x16.alignr(av, bv, shift)
         std.simd.u8x16.store(out, mut vd, off)
+        off += 16u64
     }
 }
 

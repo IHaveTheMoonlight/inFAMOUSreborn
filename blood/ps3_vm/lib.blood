@@ -59,12 +59,8 @@ pub struct GuestVm {
 }
 
 pub fn GuestVm.new() -> GuestVm {
-    let dir = Vec.with_capacity<i32>(VM_NUM_CHUNKS)
-    let prot = Vec.with_capacity<u8>(VM_NUM_CHUNKS)
-    for _i in 0u64..VM_NUM_CHUNKS {
-        dir.push(-1i32)
-        prot.push(PROT_RWX)
-    }
+    let dir = Vec.filled<i32>(VM_NUM_CHUNKS, -1i32)
+    let prot = Vec.filled<u8>(VM_NUM_CHUNKS, PROT_RWX)
     GuestVm {
         page_dir: dir,
         page_prot: prot,
@@ -126,6 +122,34 @@ pub fn GuestVm.committed_bytes(vm: GuestVm) -> u64 {
     vm.chunks.len() * VM_CHUNK_SIZE
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn fill_u8_slice(mut dst: [u8], val: u8) {
+    let n = dst.len()
+    let fill32 = std.simd.u8x32.splat(val)
+    let i: u64 = 0u64
+    while i + 128u64 <= n {
+        std.simd.u8x32.store(fill32, mut dst, i)
+        std.simd.u8x32.store(fill32, mut dst, i + 32u64)
+        std.simd.u8x32.store(fill32, mut dst, i + 64u64)
+        std.simd.u8x32.store(fill32, mut dst, i + 96u64)
+        i += 128u64
+    }
+    while i + 32u64 <= n {
+        std.simd.u8x32.store(fill32, mut dst, i)
+        i += 32u64
+    }
+    if i + 16u64 <= n {
+        let fill16 = std.simd.u8x16.splat(val)
+        std.simd.u8x16.store(fill16, mut dst, i)
+        i += 16u64
+    }
+    while i < n {
+        dst[i] = val
+        i += 1u64
+    }
+}
+
 @overflow(wrap)
 pub fn GuestVm.map_region(mut vm: GuestVm, base: u32, size: u32, prot: u8) -> i32 {
     if size == 0u32 { return ps3_core.CELL_OK }
@@ -135,8 +159,10 @@ pub fn GuestVm.map_region(mut vm: GuestVm, base: u32, size: u32, prot: u8) -> i3
     let clamped_end = if end_chunk >= VM_NUM_CHUNKS { VM_NUM_CHUNKS - 1u64 } else { end_chunk }
     for ci in start_chunk..=clamped_end {
         let _ = vm.ensure_chunk(ci)
-        vm.page_prot[ci] = prot
     }
+    let count = clamped_end - start_chunk + 1u64
+    let dst = vm.page_prot.items.slice_mut(start_chunk, start_chunk + count)
+    fill_u8_slice(mut dst, prot)
     vm.regions.push(MemRegion { base, size, prot })
     ps3_core.CELL_OK
 }
@@ -148,9 +174,9 @@ pub fn GuestVm.protect(mut vm: GuestVm, base: u32, size: u32, prot: u8) -> i32 {
     let end_addr = base.to_u64() + size.to_u64() - 1u64
     let end_chunk = end_addr >> 16u64
     let clamped_end = if end_chunk >= VM_NUM_CHUNKS { VM_NUM_CHUNKS - 1u64 } else { end_chunk }
-    for ci in start_chunk..=clamped_end {
-        vm.page_prot[ci] = prot
-    }
+    let count = clamped_end - start_chunk + 1u64
+    let dst = vm.page_prot.items.slice_mut(start_chunk, start_chunk + count)
+    fill_u8_slice(mut dst, prot)
     ps3_core.CELL_OK
 }
 
@@ -486,27 +512,34 @@ priv fn fill_chunk_byte(
     n: u64,
 ) {
     let chunk = vm.chunks[slot].items.slice_mut(off, off + n)
+    fill_u8_slice(mut chunk, val)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fill_chunk_u32_be(mut chunk: [u8], be_val: u32) {
     let m = chunk.len()
-    let fill32 = std.simd.u8x32.splat(val)
+    let fill32 = std.simd.u32x8.splat(be_val)
     let i: u64 = 0u64
     while i + 128u64 <= m {
-        std.simd.u8x32.store(fill32, mut chunk, i)
-        std.simd.u8x32.store(fill32, mut chunk, i + 32u64)
-        std.simd.u8x32.store(fill32, mut chunk, i + 64u64)
-        std.simd.u8x32.store(fill32, mut chunk, i + 96u64)
+        std.simd.u32x8.store(fill32, mut chunk, i)
+        std.simd.u32x8.store(fill32, mut chunk, i + 32u64)
+        std.simd.u32x8.store(fill32, mut chunk, i + 64u64)
+        std.simd.u32x8.store(fill32, mut chunk, i + 96u64)
         i += 128u64
     }
     while i + 32u64 <= m {
-        std.simd.u8x32.store(fill32, mut chunk, i)
+        std.simd.u32x8.store(fill32, mut chunk, i)
         i += 32u64
     }
     if i + 16u64 <= m {
-        let fill16 = std.simd.u8x16.splat(val)
-        std.simd.u8x16.store(fill16, mut chunk, i)
+        let fill16 = std.simd.u32x4.splat(be_val)
+        std.simd.u32x4.store(fill16, mut chunk, i)
         i += 16u64
     }
     while i < m {
-        chunk[i] = val
+        let j = i & 3u64
+        chunk[i] = (be_val >> (j * 8u64).to_u32()).to_u8()
         i += 1u64
     }
 }
@@ -567,7 +600,7 @@ pub fn GuestVm.read_bytes(vm: GuestVm, addr: u32, len: u64) -> Vec<u8> {
     if len == 0u64 { return out }
     // Fast path: whole range inside one mapped chunk.
     let off0 = (addr & VM_CHUNK_MASK).to_u64()
-    if off0 + len <= VM_CHUNK_SIZE {
+    if len <= VM_CHUNK_SIZE - off0 {
         let ci0 = (addr >> VM_CHUNK_SHIFT).to_u64()
         let slot0 = vm.page_dir[ci0]
         if slot0 >= 0i32 {
@@ -601,7 +634,7 @@ pub fn GuestVm.write_bytes(mut vm: GuestVm, addr: u32, data: [u8]) {
     if len == 0u64 { return }
     // Fast path: whole range inside one chunk.
     let off0 = (addr & VM_CHUNK_MASK).to_u64()
-    if off0 + len <= VM_CHUNK_SIZE {
+    if len <= VM_CHUNK_SIZE - off0 {
         let ci0 = (addr >> VM_CHUNK_SHIFT).to_u64()
         let raw_slot = vm.page_dir[ci0]
         let slot0 = if raw_slot >= 0i32 { raw_slot.to_u64() } else { vm.ensure_chunk(ci0) }
@@ -632,10 +665,20 @@ pub fn GuestVm.write_bytes(mut vm: GuestVm, addr: u32, data: [u8]) {
 @overflow(wrap)
 pub fn GuestVm.fill_u32_be(mut vm: GuestVm, addr: u32, val: u32, count: u64) {
     if count == 0u64 { return }
+    let be_val = std.u32.swap_bytes(val)
+    let off0 = (addr & VM_CHUNK_MASK).to_u64()
+    if count <= ((VM_CHUNK_SIZE - off0) >> 2u64) {
+        let ci0 = (addr >> VM_CHUNK_SHIFT).to_u64()
+        let raw_slot = vm.page_dir[ci0]
+        let slot0 = if raw_slot >= 0i32 { raw_slot.to_u64() } else { vm.ensure_chunk(ci0) }
+        let nbytes = count * 4u64
+        let chunk = vm.chunks[slot0].items.slice_mut(off0, off0 + nbytes)
+        fill_chunk_u32_be(mut chunk, be_val)
+        invalidate_reservation_range(mut vm, addr, nbytes)
+        return
+    }
     let rem = count
     let cur = addr
-    let be_val = std.u32.swap_bytes(val)
-    let fill32 = std.simd.u32x8.splat(be_val)
     while rem > 0u64 {
         let ci = (cur >> VM_CHUNK_SHIFT).to_u64()
         let off = (cur & VM_CHUNK_MASK).to_u64()
@@ -651,29 +694,7 @@ pub fn GuestVm.fill_u32_be(mut vm: GuestVm, addr: u32, val: u32, count: u64) {
         let slot = if raw_slot >= 0i32 { raw_slot.to_u64() } else { vm.ensure_chunk(ci) }
         let nbytes = n * 4u64
         let chunk = vm.chunks[slot].items.slice_mut(off, off + nbytes)
-        let m = chunk.len()
-        let i: u64 = 0u64
-        while i + 128u64 <= m {
-            std.simd.u32x8.store(fill32, mut chunk, i)
-            std.simd.u32x8.store(fill32, mut chunk, i + 32u64)
-            std.simd.u32x8.store(fill32, mut chunk, i + 64u64)
-            std.simd.u32x8.store(fill32, mut chunk, i + 96u64)
-            i += 128u64
-        }
-        while i + 32u64 <= m {
-            std.simd.u32x8.store(fill32, mut chunk, i)
-            i += 32u64
-        }
-        if i + 16u64 <= m {
-            let fill16 = std.simd.u32x4.splat(be_val)
-            std.simd.u32x4.store(fill16, mut chunk, i)
-            i += 16u64
-        }
-        while i < m {
-            let j = i & 3u64
-            chunk[i] = (be_val >> (j * 8u64).to_u32()).to_u8()
-            i += 1u64
-        }
+        fill_chunk_u32_be(mut chunk, be_val)
         cur = cur + nbytes.to_u32()
         rem -= n
     }
@@ -683,6 +704,15 @@ pub fn GuestVm.fill_u32_be(mut vm: GuestVm, addr: u32, val: u32, count: u64) {
 @overflow(wrap)
 pub fn GuestVm.memset(mut vm: GuestVm, addr: u32, val: u8, len: u64) {
     if len == 0u64 { return }
+    let off0 = (addr & VM_CHUNK_MASK).to_u64()
+    if len <= VM_CHUNK_SIZE - off0 {
+        let ci0 = (addr >> VM_CHUNK_SHIFT).to_u64()
+        let raw_slot = vm.page_dir[ci0]
+        let slot0 = if raw_slot >= 0i32 { raw_slot.to_u64() } else { vm.ensure_chunk(ci0) }
+        fill_chunk_byte(mut vm, slot0, off0, val, len)
+        invalidate_reservation_range(mut vm, addr, len)
+        return
+    }
     let rem = len
     let cur = addr
     while rem > 0u64 {

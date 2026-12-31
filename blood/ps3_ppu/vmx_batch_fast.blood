@@ -58,6 +58,52 @@ priv fn vmx_batch_store_f32x4_be(
 
 @inline(always)
 @overflow(wrap)
+priv fn vmx_batch_load_f32x8_be(
+    vm: [u8],
+    off: u64,
+) -> simd<f32, 8> requires off <= vm.len() && vm.len() - off >= 32u64 {
+    std.simd.f32x8.from_array([
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off)),
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 4u64)),
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 8u64)),
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 12u64)),
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 16u64)),
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 20u64)),
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 24u64)),
+        std.f32.from_bits(std.bytes.load_u32_be(vm, off + 28u64)),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vmx_batch_store_f32x8_be(
+    mut vm: [u8],
+    off: u64,
+    v: simd<f32, 8>,
+) requires off <= vm.len() && vm.len() - off >= 32u64 {
+    let a = std.simd.f32x8.to_array(v)
+    std.bytes.store_u32_be_slice(mut vm, off, std.f32.to_bits(a[0]))
+    std.bytes.store_u32_be_slice(mut vm, off + 4u64, std.f32.to_bits(a[1]))
+    std.bytes.store_u32_be_slice(mut vm, off + 8u64, std.f32.to_bits(a[2]))
+    std.bytes.store_u32_be_slice(mut vm, off + 12u64, std.f32.to_bits(a[3]))
+    std.bytes.store_u32_be_slice(mut vm, off + 16u64, std.f32.to_bits(a[4]))
+    std.bytes.store_u32_be_slice(mut vm, off + 20u64, std.f32.to_bits(a[5]))
+    std.bytes.store_u32_be_slice(mut vm, off + 24u64, std.f32.to_bits(a[6]))
+    std.bytes.store_u32_be_slice(mut vm, off + 28u64, std.f32.to_bits(a[7]))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vmx_batch_dup_f32x4(v: simd<f32, 4>) -> simd<f32, 8> {
+    let a = std.simd.f32x4.to_array(v)
+    std.simd.f32x8.from_array([
+        a[0], a[1], a[2], a[3],
+        a[0], a[1], a[2], a[3],
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn vmx_batch_load_mat4_be(
     vm: [u8],
     off: u64,
@@ -70,21 +116,7 @@ priv fn vmx_batch_load_mat4_be(
     }
 }
 
-@inline(always)
-@overflow(wrap)
-priv fn vmx_batch_store_mat4_be(
-    mut vm: [u8],
-    off: u64,
-    m: VmxBatchMat4,
-) requires off <= vm.len() && vm.len() - off >= 64u64 {
-    vmx_batch_store_f32x4_be(mut vm, off, m.r0)
-    vmx_batch_store_f32x4_be(mut vm, off + 16u64, m.r1)
-    vmx_batch_store_f32x4_be(mut vm, off + 32u64, m.r2)
-    vmx_batch_store_f32x4_be(mut vm, off + 48u64, m.r3)
-}
-
 // Row-vector multiply: row * mat = sum_k row[k] * mat.row_k.
-// Also computes a matrix product row and a vec4 transform through a mat4.
 @inline(always)
 @overflow(wrap)
 priv fn vmx_batch_mul_row(row: simd<f32, 4>, m: VmxBatchMat4) -> simd<f32, 4> {
@@ -102,6 +134,19 @@ priv fn vmx_batch_mul_row(row: simd<f32, 4>, m: VmxBatchMat4) -> simd<f32, 4> {
             ),
         ),
     )
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vmx_batch_store_mat4_be(
+    mut vm: [u8],
+    off: u64,
+    m: VmxBatchMat4,
+) requires off <= vm.len() && vm.len() - off >= 64u64 {
+    vmx_batch_store_f32x4_be(mut vm, off, m.r0)
+    vmx_batch_store_f32x4_be(mut vm, off + 16u64, m.r1)
+    vmx_batch_store_f32x4_be(mut vm, off + 32u64, m.r2)
+    vmx_batch_store_f32x4_be(mut vm, off + 48u64, m.r3)
 }
 
 @inline(always)
@@ -129,6 +174,81 @@ priv fn vmx_batch_mat4_mul_at(
     vmx_batch_mat4_mul(a, b)
 }
 
+@derive(Copy)
+priv struct VmxBatchMat4Pair {
+    lo: simd<f32, 8>
+    hi: simd<f32, 8>
+}
+
+priv struct VmxBatchParent8 {
+    lo0: simd<f32, 8>
+    lo1: simd<f32, 8>
+    lo2: simd<f32, 8>
+    lo3: simd<f32, 8>
+    hi0: simd<f32, 8>
+    hi1: simd<f32, 8>
+    hi2: simd<f32, 8>
+    hi3: simd<f32, 8>
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vmx_batch_prep_parent(a: VmxBatchMat4) -> VmxBatchParent8 {
+    let a0 = std.simd.f32x4.to_array(a.r0)
+    let a1 = std.simd.f32x4.to_array(a.r1)
+    let a2 = std.simd.f32x4.to_array(a.r2)
+    let a3 = std.simd.f32x4.to_array(a.r3)
+    VmxBatchParent8 {
+        lo0: std.simd.f32x8.from_array([a0[0], a0[0], a0[0], a0[0], a1[0], a1[0], a1[0], a1[0]]),
+        lo1: std.simd.f32x8.from_array([a0[1], a0[1], a0[1], a0[1], a1[1], a1[1], a1[1], a1[1]]),
+        lo2: std.simd.f32x8.from_array([a0[2], a0[2], a0[2], a0[2], a1[2], a1[2], a1[2], a1[2]]),
+        lo3: std.simd.f32x8.from_array([a0[3], a0[3], a0[3], a0[3], a1[3], a1[3], a1[3], a1[3]]),
+        hi0: std.simd.f32x8.from_array([a2[0], a2[0], a2[0], a2[0], a3[0], a3[0], a3[0], a3[0]]),
+        hi1: std.simd.f32x8.from_array([a2[1], a2[1], a2[1], a2[1], a3[1], a3[1], a3[1], a3[1]]),
+        hi2: std.simd.f32x8.from_array([a2[2], a2[2], a2[2], a2[2], a3[2], a3[2], a3[2], a3[2]]),
+        hi3: std.simd.f32x8.from_array([a2[3], a2[3], a2[3], a2[3], a3[3], a3[3], a3[3], a3[3]]),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vmx_batch_mul_prepped(
+    local: VmxBatchMat4,
+    p: VmxBatchParent8,
+) -> VmxBatchMat4Pair {
+    let l0 = vmx_batch_dup_f32x4(local.r0)
+    let l1 = vmx_batch_dup_f32x4(local.r1)
+    let l2 = vmx_batch_dup_f32x4(local.r2)
+    let l3 = vmx_batch_dup_f32x4(local.r3)
+    VmxBatchMat4Pair {
+        lo: std.simd.f32x8.fma(
+            p.lo3, l3,
+            std.simd.f32x8.fma(
+                p.lo2, l2,
+                std.simd.f32x8.fma(p.lo1, l1, std.simd.f32x8.mul(p.lo0, l0)),
+            ),
+        ),
+        hi: std.simd.f32x8.fma(
+            p.hi3, l3,
+            std.simd.f32x8.fma(
+                p.hi2, l2,
+                std.simd.f32x8.fma(p.hi1, l1, std.simd.f32x8.mul(p.hi0, l0)),
+            ),
+        ),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vmx_batch_store_pair_be(
+    mut vm: [u8],
+    off: u64,
+    p: VmxBatchMat4Pair,
+) requires off <= vm.len() && vm.len() - off >= 64u64 {
+    vmx_batch_store_f32x8_be(mut vm, off, p.lo)
+    vmx_batch_store_f32x8_be(mut vm, off + 32u64, p.hi)
+}
+
 @inline(always)
 @overflow(wrap)
 priv fn vmx_batch_mat4_batch_mul_core(
@@ -141,13 +261,13 @@ priv fn vmx_batch_mat4_batch_mul_core(
 ) requires parent_off <= vm.len() && vm.len() - parent_off >= 64u64
     requires locals_base <= vm.len() && vm.len() - locals_base >= bytes
     requires worlds_base <= vm.len() && vm.len() - worlds_base >= bytes {
-    let parent = vmx_batch_load_mat4_be(vm, parent_off)
+    let parent = vmx_batch_prep_parent(vmx_batch_load_mat4_be(vm, parent_off))
     let i: u32 = 0u32
     while i < count {
         let off = i.to_u64() * 64u64
         let local = vmx_batch_load_mat4_be(vm, locals_base + off)
-        let world = vmx_batch_mat4_mul(parent, local)
-        vmx_batch_store_mat4_be(mut vm, worlds_base + off, world)
+        let world = vmx_batch_mul_prepped(local, parent)
+        vmx_batch_store_pair_be(mut vm, worlds_base + off, world)
         i += 1u32
     }
 }
@@ -166,13 +286,38 @@ priv fn vmx_batch_vec4_transform_core(
     requires in_base <= vm.len() && vm.len() - in_base >= bytes
     requires out_base <= out_vm.len() && out_vm.len() - out_base >= bytes {
     let m = vmx_batch_load_mat4_be(vm, mat_off)
+    let m0 = vmx_batch_dup_f32x4(m.r0)
+    let m1 = vmx_batch_dup_f32x4(m.r1)
+    let m2 = vmx_batch_dup_f32x4(m.r2)
+    let m3 = vmx_batch_dup_f32x4(m.r3)
     let i: u32 = 0u32
-    while i < count {
+    while i < count && count - i >= 2u32 {
+        let off = i.to_u64() * 16u64
+        let v8 = vmx_batch_load_f32x8_be(vm, in_base + off)
+        let a0 = std.simd.f32x8.lane(v8, 0u64)
+        let a1 = std.simd.f32x8.lane(v8, 1u64)
+        let a2 = std.simd.f32x8.lane(v8, 2u64)
+        let a3 = std.simd.f32x8.lane(v8, 3u64)
+        let b0 = std.simd.f32x8.lane(v8, 4u64)
+        let b1 = std.simd.f32x8.lane(v8, 5u64)
+        let b2 = std.simd.f32x8.lane(v8, 6u64)
+        let b3 = std.simd.f32x8.lane(v8, 7u64)
+        let c0 = std.simd.f32x8.from_array([a0, a0, a0, a0, b0, b0, b0, b0])
+        let c1 = std.simd.f32x8.from_array([a1, a1, a1, a1, b1, b1, b1, b1])
+        let c2 = std.simd.f32x8.from_array([a2, a2, a2, a2, b2, b2, b2, b2])
+        let c3 = std.simd.f32x8.from_array([a3, a3, a3, a3, b3, b3, b3, b3])
+        let out = std.simd.f32x8.fma(
+            c3, m3,
+            std.simd.f32x8.fma(c2, m2, std.simd.f32x8.fma(c1, m1, std.simd.f32x8.mul(c0, m0))),
+        )
+        vmx_batch_store_f32x8_be(mut out_vm, out_base + off, out)
+        i += 2u32
+    }
+    if i < count {
         let off = i.to_u64() * 16u64
         let v = vmx_batch_load_f32x4_be(vm, in_base + off)
         let out = vmx_batch_mul_row(v, m)
         vmx_batch_store_f32x4_be(mut out_vm, out_base + off, out)
-        i += 1u32
     }
 }
 
@@ -228,8 +373,10 @@ pub fn native_ppu_mat4_mul_be(
         || !vmx_batch_range_ok(out_vm, out_ea, 64u64) {
         return -1i32
     }
-    let out = vmx_batch_mat4_mul_at(vm, a_ea.to_u64(), b_ea.to_u64())
-    vmx_batch_store_mat4_be(mut out_vm, out_ea.to_u64(), out)
+    let a = vmx_batch_load_mat4_be(vm, a_ea.to_u64())
+    let b = vmx_batch_load_mat4_be(vm, b_ea.to_u64())
+    let out = vmx_batch_mul_prepped(b, vmx_batch_prep_parent(a))
+    vmx_batch_store_pair_be(mut out_vm, out_ea.to_u64(), out)
     1i32
 }
 

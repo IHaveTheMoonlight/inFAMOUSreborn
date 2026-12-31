@@ -184,34 +184,34 @@ priv fn vm_tlb_invalidate_core(
 ) -> i32 requires tags.len() >= cap.to_u64() {
     let cap64 = cap.to_u64()
     let invalidated: i32 = 0i32
-    let lo_v = std.simd.u32x4.splat(vpn_lo)
-    let hi_v = std.simd.u32x4.splat(vpn_hi)
-    let ff_v = std.simd.u32x4.splat(0xFFFFFFFFu32)
+    let lo_v = std.simd.u32x8.splat(vpn_lo)
+    let hi_v = std.simd.u32x8.splat(vpn_hi)
+    let ff_v = std.simd.u32x8.splat(0xFFFFFFFFu32)
     let i: u64 = 0u64
-    while i + 8u64 <= cap64 {
-        let t0 = std.simd.u32x4.load_slice(tags, i)
-        let t1 = std.simd.u32x4.load_slice(tags, i + 4u64)
+    while i + 16u64 <= cap64 {
+        let t0 = std.simd.u32x8.load_slice(tags, i)
+        let t1 = std.simd.u32x8.load_slice(tags, i + 8u64)
         let m0 = (t0 >= lo_v) & (t0 <= hi_v)
         let m1 = (t1 >= lo_v) & (t1 <= hi_v)
-        let bits0 = std.simd.boolx4.bitmask(m0)
-        let bits1 = std.simd.boolx4.bitmask(m1)
+        let bits0 = std.simd.boolx8.bitmask(m0)
+        let bits1 = std.simd.boolx8.bitmask(m1)
         if (bits0 | bits1) != 0u32 {
-            std.simd.u32x4.store_slice(std.simd.u32x4.select(m0, ff_v, t0), mut tags, i)
-            std.simd.u32x4.store_slice(std.simd.u32x4.select(m1, ff_v, t1), mut tags, i + 4u64)
+            std.simd.u32x8.store_slice(std.simd.u32x8.select(m0, ff_v, t0), mut tags, i)
+            std.simd.u32x8.store_slice(std.simd.u32x8.select(m1, ff_v, t1), mut tags, i + 8u64)
             invalidated += std.u32.popcount(bits0).to_i32()
             invalidated += std.u32.popcount(bits1).to_i32()
         }
-        i += 8u64
+        i += 16u64
     }
-    while i + 4u64 <= cap64 {
-        let t = std.simd.u32x4.load_slice(tags, i)
+    while i + 8u64 <= cap64 {
+        let t = std.simd.u32x8.load_slice(tags, i)
         let m = (t >= lo_v) & (t <= hi_v)
-        let bits = std.simd.boolx4.bitmask(m)
+        let bits = std.simd.boolx8.bitmask(m)
         if bits != 0u32 {
-            std.simd.u32x4.store_slice(std.simd.u32x4.select(m, ff_v, t), mut tags, i)
+            std.simd.u32x8.store_slice(std.simd.u32x8.select(m, ff_v, t), mut tags, i)
             invalidated += std.u32.popcount(bits).to_i32()
         }
-        i += 4u64
+        i += 8u64
     }
     while i < cap64 {
         let tag = tags[i]
@@ -261,6 +261,22 @@ pub fn native_vm_tlb_invalidate_range(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+priv fn vm_dirty_mark_word_masked(
+    mut bitset: [u64],
+    w: u64,
+    mask: u64,
+) -> i32 requires w < bitset.len() {
+    let old = bitset[w]
+    let newly = mask & (old ^ 0xFFFFFFFFFFFFFFFFu64)
+    if newly != 0u64 {
+        bitset[w] = old | mask
+        return std.u64.popcount(newly).to_i32()
+    }
+    0i32
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn vm_dirty_mark_core(
     mut bitset: [u64],
     first_word: u64,
@@ -270,43 +286,66 @@ priv fn vm_dirty_mark_core(
 ) -> i32
     requires last_word < bitset.len() {
     let newly_dirtied: i32 = 0i32
-    let w = first_word
-    while w <= last_word {
+    let allones = 0xFFFFFFFFFFFFFFFFu64
+    let w: u64 = first_word
+    // Possibly partial first word.
+    if (vpn_lo & 63u64) != 0u64 {
         let word_base = w << 6u64
-        let lo_off = if vpn_lo > word_base { vpn_lo - word_base } else { 0u64 }
+        let lo_off = vpn_lo - word_base
         let hi_off = if end_excl < word_base + 64u64 {
             end_excl - word_base
         } else {
             64u64
         }
-        if lo_off == 0u64 && hi_off >= 64u64 {
-            // Fully covered word: mark all 64 bits without building masks.
-            let old = bitset[w]
-            if old != 0xFFFFFFFFFFFFFFFFu64 {
-                bitset[w] = 0xFFFFFFFFFFFFFFFFu64
-                newly_dirtied += std.u64.popcount(old ^ 0xFFFFFFFFFFFFFFFFu64).to_i32()
-            }
-            w += 1u64
-            continue
+        let lo_mask = allones << lo_off
+        let hi_mask = if hi_off >= 64u64 { allones } else { (1u64 << hi_off) - 1u64 }
+        newly_dirtied += vm_dirty_mark_word_masked(mut bitset, w, lo_mask & hi_mask)
+        w += 1u64
+    }
+    // Fully covered words: mark 32 bytes at a time using vector popcount.
+    let full_end = end_excl >> 6u64
+    let allones_v = std.simd.u64x4.splat(allones)
+    while w + 8u64 <= full_end {
+        let old0 = std.simd.u64x4.load_slice(bitset, w)
+        let old1 = std.simd.u64x4.load_slice(bitset, w + 4u64)
+        let added0 = std.simd.u64x4.reduce_add(
+            std.simd.u64x4.popcount(old0 ^ allones_v),
+        )
+        let added1 = std.simd.u64x4.reduce_add(
+            std.simd.u64x4.popcount(old1 ^ allones_v),
+        )
+        let added = added0 + added1
+        if added != 0u64 {
+            std.simd.u64x4.store_slice(allones_v, mut bitset, w)
+            std.simd.u64x4.store_slice(allones_v, mut bitset, w + 4u64)
+            newly_dirtied += added.to_i32()
         }
-        let lo_mask = if lo_off == 0u64 {
-            0xFFFFFFFFFFFFFFFFu64
-        } else {
-            0xFFFFFFFFFFFFFFFFu64 << lo_off
+        w += 8u64
+    }
+    while w + 4u64 <= full_end {
+        let old = std.simd.u64x4.load_slice(bitset, w)
+        let added = std.simd.u64x4.reduce_add(
+            std.simd.u64x4.popcount(old ^ allones_v),
+        )
+        if added != 0u64 {
+            std.simd.u64x4.store_slice(allones_v, mut bitset, w)
+            newly_dirtied += added.to_i32()
         }
-        let hi_mask = if hi_off >= 64u64 {
-            0xFFFFFFFFFFFFFFFFu64
-        } else {
-            (1u64 << hi_off) - 1u64
-        }
-        let mask = lo_mask & hi_mask
+        w += 4u64
+    }
+    while w < full_end {
         let old = bitset[w]
-        let newly = mask & (old ^ 0xFFFFFFFFFFFFFFFFu64)
-        if newly != 0u64 {
-            bitset[w] = old | mask
-            newly_dirtied += std.u64.popcount(newly).to_i32()
+        if old != allones {
+            bitset[w] = allones
+            newly_dirtied += std.u64.popcount(old ^ allones).to_i32()
         }
         w += 1u64
+    }
+    // Possibly partial final word.
+    if (end_excl & 63u64) != 0u64 && w <= last_word {
+        let hi_off = end_excl - (w << 6u64)
+        let mask = (1u64 << hi_off) - 1u64
+        newly_dirtied += vm_dirty_mark_word_masked(mut bitset, w, mask)
     }
     newly_dirtied
 }
@@ -371,19 +410,32 @@ priv fn vm_dirty_drain_core(
     requires bitset.len() >= need_words
     requires out_vpns.len() >= cap {
     let drained: u64 = 0u64
+    let full_words = total >> 6u64
+    let tail_bits = total & 63u64
     let w: u64 = 0u64
-    while w < need_words && drained < cap {
-        let word_base = w << 6u64
-        let rem = total - word_base
-        let valid_bits = if rem >= 64u64 { 64u64 } else { rem }
-        let valid_mask = if valid_bits >= 64u64 {
-            0xFFFFFFFFFFFFFFFFu64
-        } else {
-            (1u64 << valid_bits) - 1u64
-        }
+    while w < full_words && drained < cap {
         let old = bitset[w]
-        let pending0 = old & valid_mask
+        if old != 0u64 {
+            let word_base = w << 6u64
+            let pending = old
+            while pending != 0u64 && drained < cap {
+                let bit = std.u64.trailing_zeros(pending)
+                out_vpns[drained] = (word_base + bit).to_u32()
+                drained += 1u64
+                pending = pending & (pending - 1u64)
+            }
+            if pending != old {
+                bitset[w] = pending
+            }
+        }
+        w += 1u64
+    }
+    if tail_bits != 0u64 && drained < cap {
+        let old = bitset[full_words]
+        let tail_mask = (1u64 << tail_bits) - 1u64
+        let pending0 = old & tail_mask
         if pending0 != 0u64 {
+            let word_base = full_words << 6u64
             let pending = pending0
             while pending != 0u64 && drained < cap {
                 let bit = std.u64.trailing_zeros(pending)
@@ -393,10 +445,9 @@ priv fn vm_dirty_drain_core(
             }
             let cleared = pending0 ^ pending
             if cleared != 0u64 {
-                bitset[w] = old & (cleared ^ 0xFFFFFFFFFFFFFFFFu64)
+                bitset[full_words] = old & (cleared ^ 0xFFFFFFFFFFFFFFFFu64)
             }
         }
-        w += 1u64
     }
     drained.to_i32()
 }

@@ -51,6 +51,13 @@ priv fn vslab_k_clear_range(
     free_bits[first_word] = free_bits[first_word] & (first_mask ^ 0xFFFFFFFFFFFFFFFFu64)
     let zero_v = std.simd.u64x4.splat(0u64)
     let w = first_word + 1u64
+    while w + 16u64 <= last_word {
+        std.simd.u64x4.store_slice(zero_v, mut free_bits, w)
+        std.simd.u64x4.store_slice(zero_v, mut free_bits, w + 4u64)
+        std.simd.u64x4.store_slice(zero_v, mut free_bits, w + 8u64)
+        std.simd.u64x4.store_slice(zero_v, mut free_bits, w + 12u64)
+        w += 16u64
+    }
     while w + 4u64 <= last_word {
         std.simd.u64x4.store_slice(zero_v, mut free_bits, w)
         w += 4u64
@@ -82,7 +89,20 @@ priv fn vslab_alloc_slot_core(
     requires free_bits.len() >= ((total + 63u64) >> 6u64) {
     let full_words = total >> 6u64
     let tail_bits = total & 63u64
+    let zero_v = std.simd.u64x4.splat(0u64)
     let w: u64 = 0u64
+    while w + 4u64 <= full_words {
+        let words_v = std.simd.u64x4.load_slice(free_bits, w)
+        let nz = std.simd.boolx4.bitmask(words_v != zero_v)
+        if nz != 0u32 {
+            let ww = w + std.u64.trailing_zeros(nz.to_u64())
+            let word = free_bits[ww]
+            let bit = std.u64.trailing_zeros(word)
+            free_bits[ww] = word & (word - 1u64)
+            return ((ww << 6u64) + bit).to_i32()
+        }
+        w += 4u64
+    }
     while w < full_words {
         let word = free_bits[w]
         if word != 0u64 {
@@ -180,15 +200,27 @@ priv fn vslab_count_free_core(
     full_words: u64,
     tail_bits: u64,
 ) -> i32 requires free_bits.len() >= full_words {
-    let free_count: u64 = 0u64
+    let count_v = std.simd.u64x4.splat(0u64)
     let w: u64 = 0u64
-    while w < full_words && full_words - w >= 4u64 {
-        free_count += std.u64.popcount(free_bits[w])
-        free_count += std.u64.popcount(free_bits[w + 1u64])
-        free_count += std.u64.popcount(free_bits[w + 2u64])
-        free_count += std.u64.popcount(free_bits[w + 3u64])
+    while w + 8u64 <= full_words {
+        count_v = std.simd.u64x4.wrapping_add(
+            count_v,
+            std.simd.u64x4.popcount(std.simd.u64x4.load_slice(free_bits, w)),
+        )
+        count_v = std.simd.u64x4.wrapping_add(
+            count_v,
+            std.simd.u64x4.popcount(std.simd.u64x4.load_slice(free_bits, w + 4u64)),
+        )
+        w += 8u64
+    }
+    while w + 4u64 <= full_words {
+        count_v = std.simd.u64x4.wrapping_add(
+            count_v,
+            std.simd.u64x4.popcount(std.simd.u64x4.load_slice(free_bits, w)),
+        )
         w += 4u64
     }
+    let free_count: u64 = std.simd.u64x4.reduce_add(count_v)
     while w < full_words {
         free_count += std.u64.popcount(free_bits[w])
         w += 1u64
@@ -239,7 +271,20 @@ priv fn vslab_alloc_contiguous_core(
     let found_start: u64 = 0u64
     let found = false
     let w: u64 = 0u64
+    let full_words = total >> 6u64
+    let zero_v = std.simd.u64x4.splat(0u64)
     while w < words && !found {
+        while w + 4u64 <= full_words {
+            let words_v = std.simd.u64x4.load_slice(free_bits, w)
+            if std.simd.boolx4.bitmask(words_v != zero_v) != 0u32 {
+                break
+            }
+            run_len_cur = 0u64
+            w += 4u64
+        }
+        if w >= words {
+            break
+        }
         let word_base = w << 6u64
         let rem = total - word_base
         let valid_bits = if rem >= 64u64 { 64u64 } else { rem }

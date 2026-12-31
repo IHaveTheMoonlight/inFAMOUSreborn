@@ -39,6 +39,17 @@ priv fn vm_memset_core(
 ) requires off <= vm.len() && vm.len() - off >= n {
     let fill32 = std.simd.u8x32.splat(val)
     let i: u64 = 0u64
+    while i + 256u64 <= n {
+        std.simd.u8x32.store(fill32, mut vm, off + i)
+        std.simd.u8x32.store(fill32, mut vm, off + i + 32u64)
+        std.simd.u8x32.store(fill32, mut vm, off + i + 64u64)
+        std.simd.u8x32.store(fill32, mut vm, off + i + 96u64)
+        std.simd.u8x32.store(fill32, mut vm, off + i + 128u64)
+        std.simd.u8x32.store(fill32, mut vm, off + i + 160u64)
+        std.simd.u8x32.store(fill32, mut vm, off + i + 192u64)
+        std.simd.u8x32.store(fill32, mut vm, off + i + 224u64)
+        i += 256u64
+    }
     while i + 128u64 <= n {
         std.simd.u8x32.store(fill32, mut vm, off + i)
         std.simd.u8x32.store(fill32, mut vm, off + i + 32u64)
@@ -95,6 +106,25 @@ priv fn vm_copy_forward_core(
 ) requires dst <= vm.len() && vm.len() - dst >= n
     requires src <= vm.len() && vm.len() - src >= n {
     let i: u64 = 0u64
+    while i + 256u64 <= n {
+        let v0 = std.simd.u8x32.load(vm, src + i)
+        let v1 = std.simd.u8x32.load(vm, src + i + 32u64)
+        let v2 = std.simd.u8x32.load(vm, src + i + 64u64)
+        let v3 = std.simd.u8x32.load(vm, src + i + 96u64)
+        std.simd.u8x32.store(v0, mut vm, dst + i)
+        std.simd.u8x32.store(v1, mut vm, dst + i + 32u64)
+        std.simd.u8x32.store(v2, mut vm, dst + i + 64u64)
+        std.simd.u8x32.store(v3, mut vm, dst + i + 96u64)
+        let v4 = std.simd.u8x32.load(vm, src + i + 128u64)
+        let v5 = std.simd.u8x32.load(vm, src + i + 160u64)
+        let v6 = std.simd.u8x32.load(vm, src + i + 192u64)
+        let v7 = std.simd.u8x32.load(vm, src + i + 224u64)
+        std.simd.u8x32.store(v4, mut vm, dst + i + 128u64)
+        std.simd.u8x32.store(v5, mut vm, dst + i + 160u64)
+        std.simd.u8x32.store(v6, mut vm, dst + i + 192u64)
+        std.simd.u8x32.store(v7, mut vm, dst + i + 224u64)
+        i += 256u64
+    }
     while i + 128u64 <= n {
         let v0 = std.simd.u8x32.load(vm, src + i)
         let v1 = std.simd.u8x32.load(vm, src + i + 32u64)
@@ -140,6 +170,25 @@ priv fn vm_copy_backward_core(
 ) requires dst <= vm.len() && vm.len() - dst >= n
     requires src <= vm.len() && vm.len() - src >= n {
     let i: u64 = n
+    while i >= 256u64 {
+        i -= 256u64
+        let v4 = std.simd.u8x32.load(vm, src + i + 128u64)
+        let v5 = std.simd.u8x32.load(vm, src + i + 160u64)
+        let v6 = std.simd.u8x32.load(vm, src + i + 192u64)
+        let v7 = std.simd.u8x32.load(vm, src + i + 224u64)
+        std.simd.u8x32.store(v4, mut vm, dst + i + 128u64)
+        std.simd.u8x32.store(v5, mut vm, dst + i + 160u64)
+        std.simd.u8x32.store(v6, mut vm, dst + i + 192u64)
+        std.simd.u8x32.store(v7, mut vm, dst + i + 224u64)
+        let v0 = std.simd.u8x32.load(vm, src + i)
+        let v1 = std.simd.u8x32.load(vm, src + i + 32u64)
+        let v2 = std.simd.u8x32.load(vm, src + i + 64u64)
+        let v3 = std.simd.u8x32.load(vm, src + i + 96u64)
+        std.simd.u8x32.store(v0, mut vm, dst + i)
+        std.simd.u8x32.store(v1, mut vm, dst + i + 32u64)
+        std.simd.u8x32.store(v2, mut vm, dst + i + 64u64)
+        std.simd.u8x32.store(v3, mut vm, dst + i + 96u64)
+    }
     while i >= 128u64 {
         i -= 128u64
         let v0 = std.simd.u8x32.load(vm, src + i)
@@ -233,6 +282,35 @@ priv fn vm_memcmp_core(
     requires b_off <= vm.len() && vm.len() - b_off >= n
     requires out_cmp.len() >= 1u64 {
     let i: u64 = 0u64
+    let all_eq = 0xFFFFFFFFFFFFFFFFu64
+    while i + 128u64 <= n {
+        let va0 = std.simd.u8x32.load(vm, a_off + i)
+        let vb0 = std.simd.u8x32.load(vm, b_off + i)
+        let va1 = std.simd.u8x32.load(vm, a_off + i + 32u64)
+        let vb1 = std.simd.u8x32.load(vm, b_off + i + 32u64)
+        let va2 = std.simd.u8x32.load(vm, a_off + i + 64u64)
+        let vb2 = std.simd.u8x32.load(vm, b_off + i + 64u64)
+        let va3 = std.simd.u8x32.load(vm, a_off + i + 96u64)
+        let vb3 = std.simd.u8x32.load(vm, b_off + i + 96u64)
+        let eq0 = std.simd.boolx32.bitmask(va0 == vb0).to_u64()
+        let eq1 = std.simd.boolx32.bitmask(va1 == vb1).to_u64()
+        let eq2 = std.simd.boolx32.bitmask(va2 == vb2).to_u64()
+        let eq3 = std.simd.boolx32.bitmask(va3 == vb3).to_u64()
+        let eq_lo = eq0 | (eq1 << 32u64)
+        let eq_hi = eq2 | (eq3 << 32u64)
+        if (eq_lo & eq_hi) != all_eq {
+            let pos = if eq_lo != all_eq {
+                i + std.u64.trailing_zeros(eq_lo ^ all_eq)
+            } else {
+                i + 64u64 + std.u64.trailing_zeros(eq_hi ^ all_eq)
+            }
+            let ab = vm[a_off + pos]
+            let bb = vm[b_off + pos]
+            out_cmp[0] = if ab < bb { -1i32 } else { 1i32 }
+            return 0i32
+        }
+        i += 128u64
+    }
     while i + 64u64 <= n {
         let va0 = std.simd.u8x32.load(vm, a_off + i)
         let vb0 = std.simd.u8x32.load(vm, b_off + i)
@@ -241,8 +319,8 @@ priv fn vm_memcmp_core(
         let eq0 = std.simd.boolx32.bitmask(va0 == vb0).to_u64()
         let eq1 = std.simd.boolx32.bitmask(va1 == vb1).to_u64()
         let eq = eq0 | (eq1 << 32u64)
-        if eq != 0xFFFFFFFFFFFFFFFFu64 {
-            let lane = std.u64.trailing_zeros(eq ^ 0xFFFFFFFFFFFFFFFFu64)
+        if eq != all_eq {
+            let lane = std.u64.trailing_zeros(eq ^ all_eq)
             let ab = vm[a_off + i + lane]
             let bb = vm[b_off + i + lane]
             out_cmp[0] = if ab < bb { -1i32 } else { 1i32 }
@@ -330,6 +408,27 @@ priv fn vm_strlen_core(
     let zero32 = std.simd.u8x32.splat(0u8)
     let zero16 = std.simd.u8x16.splat(0u8)
     let i: u64 = 0u64
+    while i + 128u64 <= n {
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load(vm, off + i) == zero32).to_u64()
+        let m1 = std.simd.boolx32.bitmask(
+            std.simd.u8x32.load(vm, off + i + 32u64) == zero32,
+        ).to_u64()
+        let m2 = std.simd.boolx32.bitmask(
+            std.simd.u8x32.load(vm, off + i + 64u64) == zero32,
+        ).to_u64()
+        let m3 = std.simd.boolx32.bitmask(
+            std.simd.u8x32.load(vm, off + i + 96u64) == zero32,
+        ).to_u64()
+        let lo = m0 | (m1 << 32u64)
+        let hi = m2 | (m3 << 32u64)
+        if (lo | hi) != 0u64 {
+            if lo != 0u64 {
+                return i + std.u64.trailing_zeros(lo)
+            }
+            return i + 64u64 + std.u64.trailing_zeros(hi)
+        }
+        i += 128u64
+    }
     while i + 64u64 <= n {
         let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load(vm, off + i) == zero32).to_u64()
         let m1 = std.simd.boolx32.bitmask(
@@ -405,26 +504,16 @@ priv fn vm_dirty_page_scan_core(
     requires last_word < dirty_bits.len()
     requires out_pages.len() >= cap {
     let emitted: u64 = 0u64
-    let w = first_word
-    while w <= last_word {
-        if emitted >= cap {
-            break
-        }
+    let allones = 0xFFFFFFFFFFFFFFFFu64
+    let w: u64 = first_word
+    // Possibly partial first word.
+    if (start & 63u64) != 0u64 && emitted < cap {
         let word_base = w << 6u64
-        let lo_off = if start > word_base { start - word_base } else { 0u64 }
+        let lo_off = start - word_base
         let hi_off = if end < word_base + 64u64 { end - word_base } else { 64u64 }
-        let lo_mask = if lo_off == 0u64 {
-            0xFFFFFFFFFFFFFFFFu64
-        } else {
-            0xFFFFFFFFFFFFFFFFu64 << lo_off
-        }
-        let hi_mask = if hi_off >= 64u64 {
-            0xFFFFFFFFFFFFFFFFu64
-        } else {
-            (1u64 << hi_off) - 1u64
-        }
-        let bits = dirty_bits[w] & lo_mask & hi_mask
-        let pending = bits
+        let lo_mask = allones << lo_off
+        let hi_mask = if hi_off >= 64u64 { allones } else { (1u64 << hi_off) - 1u64 }
+        let pending = dirty_bits[w] & lo_mask & hi_mask
         while pending != 0u64 && emitted < cap {
             let bit = std.u64.trailing_zeros(pending)
             out_pages[emitted] = (word_base + bit).to_u32()
@@ -432,6 +521,32 @@ priv fn vm_dirty_page_scan_core(
             pending = pending & (pending - 1u64)
         }
         w += 1u64
+    }
+    // Fully covered words need no mask construction.
+    let full_end = end >> 6u64
+    while w < full_end && emitted < cap {
+        let word_base = w << 6u64
+        let pending = dirty_bits[w]
+        while pending != 0u64 && emitted < cap {
+            let bit = std.u64.trailing_zeros(pending)
+            out_pages[emitted] = (word_base + bit).to_u32()
+            emitted += 1u64
+            pending = pending & (pending - 1u64)
+        }
+        w += 1u64
+    }
+    // Possibly partial final word.
+    if emitted < cap && (end & 63u64) != 0u64 && w <= last_word {
+        let word_base = w << 6u64
+        let hi_off = end - word_base
+        let hi_mask = (1u64 << hi_off) - 1u64
+        let pending = dirty_bits[w] & hi_mask
+        while pending != 0u64 && emitted < cap {
+            let bit = std.u64.trailing_zeros(pending)
+            out_pages[emitted] = (word_base + bit).to_u32()
+            emitted += 1u64
+            pending = pending & (pending - 1u64)
+        }
     }
     emitted
 }

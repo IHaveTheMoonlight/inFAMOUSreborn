@@ -48,22 +48,22 @@ priv fn pbit_rlwinm_batch_core(
     rot: u32,
     mask: u32,
 ) requires src.len() >= n && dst.len() >= n {
-    let mask_v = std.simd.u32x4.splat(mask)
+    let mask_v = std.simd.u32x8.splat(mask)
     let i: u64 = 0u64
-    while i + 8u64 <= n {
-        let v0 = std.simd.u32x4.load_slice(src, i)
-        let v1 = std.simd.u32x4.load_slice(src, i + 4u64)
-        let r0 = std.simd.u32x4.rotate_left(v0, rot) & mask_v
-        let r1 = std.simd.u32x4.rotate_left(v1, rot) & mask_v
-        std.simd.u32x4.store_slice(r0, mut dst, i)
-        std.simd.u32x4.store_slice(r1, mut dst, i + 4u64)
-        i += 8u64
+    while i + 16u64 <= n {
+        let v0 = std.simd.u32x8.load_slice(src, i)
+        let v1 = std.simd.u32x8.load_slice(src, i + 8u64)
+        let r0 = std.simd.u32x8.rotate_left(v0, rot) & mask_v
+        let r1 = std.simd.u32x8.rotate_left(v1, rot) & mask_v
+        std.simd.u32x8.store_slice(r0, mut dst, i)
+        std.simd.u32x8.store_slice(r1, mut dst, i + 8u64)
+        i += 16u64
     }
-    while i + 4u64 <= n {
-        let v = std.simd.u32x4.load_slice(src, i)
-        let r = std.simd.u32x4.rotate_left(v, rot) & mask_v
-        std.simd.u32x4.store_slice(r, mut dst, i)
-        i += 4u64
+    while i + 8u64 <= n {
+        let v = std.simd.u32x8.load_slice(src, i)
+        let r = std.simd.u32x8.rotate_left(v, rot) & mask_v
+        std.simd.u32x8.store_slice(r, mut dst, i)
+        i += 8u64
     }
     while i < n {
         dst[i] = std.u32.rotate_left(src[i], rot) & mask

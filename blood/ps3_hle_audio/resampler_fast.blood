@@ -53,6 +53,29 @@ priv fn aud_rs_soft_clip_f32x4_with_consts(
     std.simd.f32x4.min(std.simd.f32x4.max(clean, vlo), vhi)
 }
 
+// Portable f32x8 version of the rational tanh approximation.
+@inline(always)
+@overflow(wrap)
+priv fn aud_rs_soft_clip_f32x8_with_consts(
+    v: simd<f32, 8>,
+    vzero: simd<f32, 8>,
+    vlo: simd<f32, 8>,
+    vhi: simd<f32, 8>,
+    vlim_lo: simd<f32, 8>,
+    vlim_hi: simd<f32, 8>,
+    v27: simd<f32, 8>,
+    v9: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let safe = std.simd.f32x8.select(v == v, v, vzero)
+    let x = std.simd.f32x8.min(std.simd.f32x8.max(safe, vlim_lo), vlim_hi)
+    let x2 = std.simd.f32x8.mul(x, x)
+    let num = std.simd.f32x8.mul(x, std.simd.f32x8.add(v27, x2))
+    let den = std.simd.f32x8.add(v27, std.simd.f32x8.mul(v9, x2))
+    let y = std.simd.f32x8.div(num, den)
+    let clean = std.simd.f32x8.select(y == y, y, vzero)
+    std.simd.f32x8.min(std.simd.f32x8.max(clean, vlo), vhi)
+}
+
 @inline(always)
 @overflow(wrap)
 priv fn aud_rs_soft_clip_sample(v: f32) -> f32 {
@@ -154,17 +177,16 @@ pub fn native_audio_gain_ramp_f32x4(
         return 1i32
     }
     if g0 == g1 {
-        let vg = std.simd.f32x4.splat(g1)
+        let vg8 = std.simd.f32x8.splat(g1)
         let end8 = n & 0xFFFFFFFFFFFFFFF8u64
         let end4 = n & 0xFFFFFFFFFFFFFFFCu64
         let i: u64 = 0u64
         while i < end8 {
-            let v0 = std.simd.f32x4.load_slice(buf, i)
-            let v1 = std.simd.f32x4.load_slice(buf, i + 4u64)
-            std.simd.f32x4.store_slice(std.simd.f32x4.mul(v0, vg), mut buf, i)
-            std.simd.f32x4.store_slice(std.simd.f32x4.mul(v1, vg), mut buf, i + 4u64)
+            let v = std.simd.f32x8.load_slice(buf, i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(v, vg8), mut buf, i)
             i = i + 8u64
         }
+        let vg = std.simd.f32x4.splat(g1)
         while i < end4 {
             let v = std.simd.f32x4.load_slice(buf, i)
             std.simd.f32x4.store_slice(std.simd.f32x4.mul(v, vg), mut buf, i)
@@ -178,30 +200,35 @@ pub fn native_audio_gain_ramp_f32x4(
     }
     let last = n - 1u64
     let step = (g1 - g0) / last.to_f32()
-    let vstep = std.simd.f32x4.splat(step)
-    let vstart = std.simd.f32x4.splat(g0)
-    let vfour = std.simd.f32x4.splat(4.0f32)
-    let veight = std.simd.f32x4.splat(8.0f32)
-    let vi = std.simd.f32x4.from_array([0.0f32, 1.0f32, 2.0f32, 3.0f32])
+    let vstep8 = std.simd.f32x8.splat(step)
+    let vstart8 = std.simd.f32x8.splat(g0)
+    let veight8 = std.simd.f32x8.splat(8.0f32)
+    let vi8 = std.simd.f32x8.from_array([
+        0.0f32, 1.0f32, 2.0f32, 3.0f32,
+        4.0f32, 5.0f32, 6.0f32, 7.0f32,
+    ])
     let end8 = last & 0xFFFFFFFFFFFFFFF8u64
     let end4 = last & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
     while i < end8 {
-        let vi1 = std.simd.f32x4.add(vi, vfour)
-        let vg0 = std.simd.f32x4.fma(vi, vstep, vstart)
-        let vg1 = std.simd.f32x4.fma(vi1, vstep, vstart)
-        let v0 = std.simd.f32x4.load_slice(buf, i)
-        let v1 = std.simd.f32x4.load_slice(buf, i + 4u64)
-        std.simd.f32x4.store_slice(std.simd.f32x4.mul(v0, vg0), mut buf, i)
-        std.simd.f32x4.store_slice(std.simd.f32x4.mul(v1, vg1), mut buf, i + 4u64)
-        vi = std.simd.f32x4.add(vi, veight)
+        let vg = std.simd.f32x8.fma(vi8, vstep8, vstart8)
+        let v = std.simd.f32x8.load_slice(buf, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(v, vg), mut buf, i)
+        vi8 = std.simd.f32x8.add(vi8, veight8)
         i = i + 8u64
     }
-    while i < end4 {
+    let vstep = std.simd.f32x4.splat(step)
+    let vstart = std.simd.f32x4.splat(g0)
+    let vi = std.simd.f32x4.from_array([
+        i.to_f32(),
+        (i + 1u64).to_f32(),
+        (i + 2u64).to_f32(),
+        (i + 3u64).to_f32(),
+    ])
+    if i < end4 {
         let vg = std.simd.f32x4.fma(vi, vstep, vstart)
         let v = std.simd.f32x4.load_slice(buf, i)
         std.simd.f32x4.store_slice(std.simd.f32x4.mul(v, vg), mut buf, i)
-        vi = std.simd.f32x4.add(vi, vfour)
         i = i + 4u64
     }
     while i < last {
@@ -224,6 +251,27 @@ pub fn native_audio_soft_clip_tanh_approx_f32x4(mut buf: [f32], count: u32) -> i
     if n > AUD_RS_I32_MAX || buf.len() < n {
         return -1i32
     }
+    let vzero8 = std.simd.f32x8.splat(0.0f32)
+    let vlo8 = std.simd.f32x8.splat(-1.0f32)
+    let vhi8 = std.simd.f32x8.splat(1.0f32)
+    let vlim_lo8 = std.simd.f32x8.splat(-3.0f32)
+    let vlim_hi8 = std.simd.f32x8.splat(3.0f32)
+    let v27_8 = std.simd.f32x8.splat(27.0f32)
+    let v9_8 = std.simd.f32x8.splat(9.0f32)
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end8 {
+        let v = std.simd.f32x8.load_slice(buf, i)
+        std.simd.f32x8.store_slice(
+            aud_rs_soft_clip_f32x8_with_consts(
+                v, vzero8, vlo8, vhi8, vlim_lo8, vlim_hi8, v27_8, v9_8,
+            ),
+            mut buf,
+            i,
+        )
+        i = i + 8u64
+    }
     let vzero = std.simd.f32x4.splat(0.0f32)
     let vlo = std.simd.f32x4.splat(-1.0f32)
     let vhi = std.simd.f32x4.splat(1.0f32)
@@ -231,28 +279,6 @@ pub fn native_audio_soft_clip_tanh_approx_f32x4(mut buf: [f32], count: u32) -> i
     let vlim_hi = std.simd.f32x4.splat(3.0f32)
     let v27 = std.simd.f32x4.splat(27.0f32)
     let v9 = std.simd.f32x4.splat(9.0f32)
-    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
-    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
-    let i: u64 = 0u64
-    while i < end8 {
-        let v0 = std.simd.f32x4.load_slice(buf, i)
-        let v1 = std.simd.f32x4.load_slice(buf, i + 4u64)
-        std.simd.f32x4.store_slice(
-            aud_rs_soft_clip_f32x4_with_consts(
-                v0, vzero, vlo, vhi, vlim_lo, vlim_hi, v27, v9,
-            ),
-            mut buf,
-            i,
-        )
-        std.simd.f32x4.store_slice(
-            aud_rs_soft_clip_f32x4_with_consts(
-                v1, vzero, vlo, vhi, vlim_lo, vlim_hi, v27, v9,
-            ),
-            mut buf,
-            i + 4u64,
-        )
-        i = i + 8u64
-    }
     while i < end4 {
         let v = std.simd.f32x4.load_slice(buf, i)
         std.simd.f32x4.store_slice(
@@ -291,42 +317,49 @@ pub fn native_audio_peak_rms_f32x4(
         out_peak_rms[1] = 0.0f32
         return 0i32
     }
-    let vzero = std.simd.f32x4.splat(0.0f32)
-    let vmax0 = vzero
-    let vmax1 = vzero
-    let vsum0 = vzero
-    let vsum1 = vzero
+    let vzero8 = std.simd.f32x8.splat(0.0f32)
+    let vmax8 = vzero8
+    let vsum8 = vzero8
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
     while i < end8 {
-        let v0 = std.simd.f32x4.load_slice(buf, i)
-        let v1 = std.simd.f32x4.load_slice(buf, i + 4u64)
-        let safe0 = std.simd.f32x4.select(v0 == v0, v0, vzero)
-        let safe1 = std.simd.f32x4.select(v1 == v1, v1, vzero)
-        vmax0 = std.simd.f32x4.max(vmax0, std.simd.f32x4.abs(safe0))
-        vmax1 = std.simd.f32x4.max(vmax1, std.simd.f32x4.abs(safe1))
-        vsum0 = std.simd.f32x4.fma(safe0, safe0, vsum0)
-        vsum1 = std.simd.f32x4.fma(safe1, safe1, vsum1)
+        let v = std.simd.f32x8.load_slice(buf, i)
+        let safe = std.simd.f32x8.select(v == v, v, vzero8)
+        vmax8 = std.simd.f32x8.max(vmax8, std.simd.f32x8.abs(safe))
+        vsum8 = std.simd.f32x8.fma(safe, safe, vsum8)
         i = i + 8u64
     }
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vmax4 = vzero
+    let vsum4 = vzero
     while i < end4 {
         let v = std.simd.f32x4.load_slice(buf, i)
         let safe = std.simd.f32x4.select(v == v, v, vzero)
-        vmax0 = std.simd.f32x4.max(vmax0, std.simd.f32x4.abs(safe))
-        vsum0 = std.simd.f32x4.fma(safe, safe, vsum0)
+        vmax4 = std.simd.f32x4.max(vmax4, std.simd.f32x4.abs(safe))
+        vsum4 = std.simd.f32x4.fma(safe, safe, vsum4)
         i = i + 4u64
     }
-    let max_lanes = std.simd.f32x4.to_array(std.simd.f32x4.max(vmax0, vmax1))
-    let sum_lanes = std.simd.f32x4.to_array(std.simd.f32x4.add(vsum0, vsum1))
+    let max_lanes = std.simd.f32x8.to_array(vmax8)
+    let sum_lanes = std.simd.f32x8.to_array(vsum8)
     let peak: f32 = 0.0f32
     let sum: f64 = 0.0f64
     let l: u64 = 0u64
-    while l < 4u64 {
+    while l < 8u64 {
         if max_lanes[l] > peak {
             peak = max_lanes[l]
         }
         sum = sum + sum_lanes[l].to_f64()
+        l = l + 1u64
+    }
+    let max_tail = std.simd.f32x4.to_array(vmax4)
+    let sum_tail = std.simd.f32x4.to_array(vsum4)
+    l = 0u64
+    while l < 4u64 {
+        if max_tail[l] > peak {
+            peak = max_tail[l]
+        }
+        sum = sum + sum_tail[l].to_f64()
         l = l + 1u64
     }
     while i < n {

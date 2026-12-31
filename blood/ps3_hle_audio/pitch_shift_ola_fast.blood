@@ -50,42 +50,30 @@ pub fn native_audio_ola_hann_accum_f32(
     if off + n > dst.len() || off + n > norm_acc.len() {
         return -1i32
     }
-    let vzero = std.simd.f32x4.splat(0.0f32)
-    let vgain = std.simd.f32x4.splat(gain)
+    let vzero8 = std.simd.f32x8.splat(0.0f32)
+    let vgain8 = std.simd.f32x8.splat(gain)
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
     while i < end8 {
-        let vw0 = std.simd.f32x4.load_slice(win, i)
-        let vs0 = std.simd.f32x4.load_slice(src, i)
-        let vw1 = std.simd.f32x4.load_slice(win, i + 4u64)
-        let vs1 = std.simd.f32x4.load_slice(src, i + 4u64)
-        let w0 = std.simd.f32x4.select(vw0 == vw0, vw0, vzero)
-        let s0 = std.simd.f32x4.select(vs0 == vs0, vs0, vzero)
-        let w1 = std.simd.f32x4.select(vw1 == vw1, vw1, vzero)
-        let s1 = std.simd.f32x4.select(vs1 == vs1, vs1, vzero)
-        let o0 = off + i
-        let o1 = o0 + 4u64
-        let vd0 = std.simd.f32x4.load_slice(dst, o0)
-        let vd1 = std.simd.f32x4.load_slice(dst, o1)
-        let vn0 = std.simd.f32x4.load_slice(norm_acc, o0)
-        let vn1 = std.simd.f32x4.load_slice(norm_acc, o1)
-        let added0 = std.simd.f32x4.mul(std.simd.f32x4.mul(s0, w0), vgain)
-        let added1 = std.simd.f32x4.mul(std.simd.f32x4.mul(s1, w1), vgain)
-        std.simd.f32x4.store_slice(std.simd.f32x4.add(vd0, added0), mut dst, o0)
-        std.simd.f32x4.store_slice(std.simd.f32x4.add(vd1, added1), mut dst, o1)
-        std.simd.f32x4.store_slice(
-            std.simd.f32x4.add(vn0, std.simd.f32x4.mul(w0, w0)),
+        let vw = std.simd.f32x8.load_slice(win, i)
+        let vs = std.simd.f32x8.load_slice(src, i)
+        let w = std.simd.f32x8.select(vw == vw, vw, vzero8)
+        let s = std.simd.f32x8.select(vs == vs, vs, vzero8)
+        let o = off + i
+        let vd = std.simd.f32x8.load_slice(dst, o)
+        let vn = std.simd.f32x8.load_slice(norm_acc, o)
+        let added = std.simd.f32x8.mul(std.simd.f32x8.mul(s, w), vgain8)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(vd, added), mut dst, o)
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.add(vn, std.simd.f32x8.mul(w, w)),
             mut norm_acc,
-            o0,
-        )
-        std.simd.f32x4.store_slice(
-            std.simd.f32x4.add(vn1, std.simd.f32x4.mul(w1, w1)),
-            mut norm_acc,
-            o1,
+            o,
         )
         i = i + 8u64
     }
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vgain = std.simd.f32x4.splat(gain)
     while i < end4 {
         let vw = std.simd.f32x4.load_slice(win, i)
         let vs = std.simd.f32x4.load_slice(src, i)
@@ -129,32 +117,23 @@ pub fn native_audio_ola_normalize_f32(
     if n > OLA_K_I32_MAX || dst.len() < n || norm_acc.len() < n {
         return -1i32
     }
-    let vzero = std.simd.f32x4.splat(0.0f32)
-    let veps = std.simd.f32x4.splat(OLA_K_NORM_EPS)
+    let vzero8 = std.simd.f32x8.splat(0.0f32)
+    let veps8 = std.simd.f32x8.splat(OLA_K_NORM_EPS)
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
     while i < end8 {
-        let norm0 = std.simd.f32x4.load_slice(norm_acc, i)
-        let value0 = std.simd.f32x4.load_slice(dst, i)
-        let norm1 = std.simd.f32x4.load_slice(norm_acc, i + 4u64)
-        let value1 = std.simd.f32x4.load_slice(dst, i + 4u64)
-        let ok0 = (norm0 > veps)
-            & (std.simd.f32x4.sub(norm0, norm0) == vzero)
-            & (std.simd.f32x4.sub(value0, value0) == vzero)
-        let ok1 = (norm1 > veps)
-            & (std.simd.f32x4.sub(norm1, norm1) == vzero)
-            & (std.simd.f32x4.sub(value1, value1) == vzero)
-        let q0 = std.simd.f32x4.div(value0, norm0)
-        let q1 = std.simd.f32x4.div(value1, norm1)
-        std.simd.f32x4.store_slice(std.simd.f32x4.select(ok0, q0, vzero), mut dst, i)
-        std.simd.f32x4.store_slice(
-            std.simd.f32x4.select(ok1, q1, vzero),
-            mut dst,
-            i + 4u64,
-        )
+        let norm = std.simd.f32x8.load_slice(norm_acc, i)
+        let value = std.simd.f32x8.load_slice(dst, i)
+        let ok = (norm > veps8)
+            & (std.simd.f32x8.sub(norm, norm) == vzero8)
+            & (std.simd.f32x8.sub(value, value) == vzero8)
+        let q = std.simd.f32x8.div(value, norm)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(ok, q, vzero8), mut dst, i)
         i = i + 8u64
     }
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let veps = std.simd.f32x4.splat(OLA_K_NORM_EPS)
     while i < end4 {
         let norm = std.simd.f32x4.load_slice(norm_acc, i)
         let value = std.simd.f32x4.load_slice(dst, i)
@@ -214,16 +193,41 @@ pub fn native_audio_autocorr_pitch_lag_f32(
     let best_lag: u64 = min_lag.to_u64()
     let lag = min_lag.to_u64()
     let lag_end = max_lag.to_u64()
+    let vzero8 = std.simd.f32x8.splat(0.0f32)
     let vzero = std.simd.f32x4.splat(0.0f32)
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     while lag <= lag_end {
         let num: f32 = 0.0f32
         let e0: f32 = 0.0f32
         let e1: f32 = 0.0f32
+        let vnum8 = vzero8
+        let ve08 = vzero8
+        let ve18 = vzero8
+        let i: u64 = 0u64
+        while i < end8 {
+            let va = std.simd.f32x8.load_slice(samples, i)
+            let vb = std.simd.f32x8.load_slice(samples, i + lag)
+            let a = std.simd.f32x8.select(va == va, va, vzero8)
+            let b = std.simd.f32x8.select(vb == vb, vb, vzero8)
+            vnum8 = std.simd.f32x8.fma(a, b, vnum8)
+            ve08 = std.simd.f32x8.fma(a, a, ve08)
+            ve18 = std.simd.f32x8.fma(b, b, ve18)
+            i = i + 8u64
+        }
+        let nl8 = std.simd.f32x8.to_array(vnum8)
+        let e08l = std.simd.f32x8.to_array(ve08)
+        let e18l = std.simd.f32x8.to_array(ve18)
+        let lane8: u64 = 0u64
+        while lane8 < 8u64 {
+            num = num + nl8[lane8]
+            e0 = e0 + e08l[lane8]
+            e1 = e1 + e18l[lane8]
+            lane8 = lane8 + 1u64
+        }
         let vnum = vzero
         let ve0 = vzero
         let ve1 = vzero
-        let i: u64 = 0u64
         while i < end4 {
             let va = std.simd.f32x4.load_slice(samples, i)
             let vb = std.simd.f32x4.load_slice(samples, i + lag)

@@ -53,6 +53,20 @@ priv fn dyn_comp_flush_f32x4_with_consts(
     std.simd.f32x4.select(small, vzero, clean)
 }
 
+// Portable f32x8 version of the finite + denormal flush.
+@inline(always)
+@overflow(wrap)
+priv fn dyn_comp_flush_f32x8_with_consts(
+    v: simd<f32, 8>,
+    vzero: simd<f32, 8>,
+    veps: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let finite = std.simd.f32x8.sub(v, v) == vzero
+    let clean = std.simd.f32x8.select(finite, v, vzero)
+    let small = std.simd.f32x8.abs(clean) < veps
+    std.simd.f32x8.select(small, vzero, clean)
+}
+
 // ============================================================================
 // Public Kernels
 // ============================================================================
@@ -86,12 +100,15 @@ pub fn native_audio_envelope_follow_f32(
         return 0i32
     }
     let one = 1.0f32
+    let attack_scale = one - attack_coeff
+    let release_scale = one - release_coeff
     let env: f32 = dyn_comp_flush_f32(state[0u64])
     let i: u64 = 0u64
     while i < n {
         let x = dyn_comp_flush_f32(std.f32.abs(src[i]))
         let coeff = if x > env { attack_coeff } else { release_coeff }
-        let next_env = dyn_comp_flush_f32(std.f32.fma(coeff, env, (one - coeff) * x))
+        let scale = if x > env { attack_scale } else { release_scale }
+        let next_env = dyn_comp_flush_f32(std.f32.fma(coeff, env, scale * x))
         env = next_env
         out_env[i] = env
         i = i + 1u64
@@ -143,6 +160,8 @@ pub fn native_audio_compressor_stereo_f32(
         return 0i32
     }
     let one = 1.0f32
+    let attack_scale = one - attack_coeff
+    let release_scale = one - release_coeff
     let env: f32 = dyn_comp_flush_f32(state[0u64])
     let f: u64 = 0u64
     while f < n {
@@ -153,7 +172,8 @@ pub fn native_audio_compressor_stereo_f32(
         let ar = std.f32.abs(r)
         let peak = if al > ar { al } else { ar }
         let coeff = if peak > env { attack_coeff } else { release_coeff }
-        let next_env = dyn_comp_flush_f32(std.f32.fma(coeff, env, (one - coeff) * peak))
+        let scale = if peak > env { attack_scale } else { release_scale }
+        let next_env = dyn_comp_flush_f32(std.f32.fma(coeff, env, scale * peak))
         env = next_env
         let gain: f32 = makeup_gain
         if env > threshold_lin {
@@ -193,30 +213,26 @@ pub fn native_audio_crossfade_eq_power_f32x4(
     let gb = std.f32.sqrt(tc)
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let vga8 = std.simd.f32x8.splat(ga)
+    let vgb8 = std.simd.f32x8.splat(gb)
+    let vzero8 = std.simd.f32x8.splat(0.0f32)
+    let veps8 = std.simd.f32x8.splat(DYN_COMP_DENORMAL_EPS)
+    let i: u64 = 0u64
+    while i < end8 {
+        let va = std.simd.f32x8.load_slice(a, i)
+        let vb = std.simd.f32x8.load_slice(b, i)
+        let mixed = std.simd.f32x8.fma(va, vga8, std.simd.f32x8.mul(vb, vgb8))
+        std.simd.f32x8.store_slice(
+            dyn_comp_flush_f32x8_with_consts(mixed, vzero8, veps8),
+            mut out,
+            i,
+        )
+        i = i + 8u64
+    }
     let vga = std.simd.f32x4.splat(ga)
     let vgb = std.simd.f32x4.splat(gb)
     let vzero = std.simd.f32x4.splat(0.0f32)
     let veps = std.simd.f32x4.splat(DYN_COMP_DENORMAL_EPS)
-    let i: u64 = 0u64
-    while i < end8 {
-        let va0 = std.simd.f32x4.load_slice(a, i)
-        let vb0 = std.simd.f32x4.load_slice(b, i)
-        let va1 = std.simd.f32x4.load_slice(a, i + 4u64)
-        let vb1 = std.simd.f32x4.load_slice(b, i + 4u64)
-        let mixed0 = std.simd.f32x4.fma(va0, vga, std.simd.f32x4.mul(vb0, vgb))
-        let mixed1 = std.simd.f32x4.fma(va1, vga, std.simd.f32x4.mul(vb1, vgb))
-        std.simd.f32x4.store_slice(
-            dyn_comp_flush_f32x4_with_consts(mixed0, vzero, veps),
-            mut out,
-            i,
-        )
-        std.simd.f32x4.store_slice(
-            dyn_comp_flush_f32x4_with_consts(mixed1, vzero, veps),
-            mut out,
-            i + 4u64,
-        )
-        i = i + 8u64
-    }
     while i < end4 {
         let va = std.simd.f32x4.load_slice(a, i)
         let vb = std.simd.f32x4.load_slice(b, i)

@@ -193,11 +193,61 @@ pub fn native_audio_stereo_width_mix_f32x4(
     let w1 = wg * (wd / 2.0f32 + 0.5f32)
     let w2 = wg * ((1.0f32 - wd) / 2.0f32)
 
+    let vw1_8 = std.simd.f32x8.splat(w1)
+    let vw2_8 = std.simd.f32x8.splat(w2)
+    let vdg8 = std.simd.f32x8.splat(dg)
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
+    let f: u64 = 0u64
+    while f < end8 {
+        let vl = std.simd.f32x8.load_slice(wet_l, f)
+        let vr = std.simd.f32x8.load_slice(wet_r, f)
+        let o = f * 2u64
+        let d0 = std.simd.f32x8.load_slice(dst_interleaved, o)
+        let d1 = std.simd.f32x8.load_slice(dst_interleaved, o + 8u64)
+        let d0a = std.simd.f32x8.to_array(d0)
+        let d1a = std.simd.f32x8.to_array(d1)
+        let vdry_l = std.simd.f32x8.from_array([
+            d0a[0], d0a[2], d0a[4], d0a[6],
+            d1a[0], d1a[2], d1a[4], d1a[6],
+        ])
+        let vdry_r = std.simd.f32x8.from_array([
+            d0a[1], d0a[3], d0a[5], d0a[7],
+            d1a[1], d1a[3], d1a[5], d1a[7],
+        ])
+        let out_l = std.simd.f32x8.fma(
+            vl,
+            vw1_8,
+            std.simd.f32x8.fma(vr, vw2_8, std.simd.f32x8.mul(vdry_l, vdg8)),
+        )
+        let out_r = std.simd.f32x8.fma(
+            vr,
+            vw1_8,
+            std.simd.f32x8.fma(vl, vw2_8, std.simd.f32x8.mul(vdry_r, vdg8)),
+        )
+        let ola = std.simd.f32x8.to_array(out_l)
+        let ora = std.simd.f32x8.to_array(out_r)
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                ola[0], ora[0], ola[1], ora[1],
+                ola[2], ora[2], ola[3], ora[3],
+            ]),
+            mut dst_interleaved,
+            o,
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([
+                ola[4], ora[4], ola[5], ora[5],
+                ola[6], ora[6], ola[7], ora[7],
+            ]),
+            mut dst_interleaved,
+            o + 8u64,
+        )
+        f = f + 8u64
+    }
     let vw1 = std.simd.f32x4.splat(w1)
     let vw2 = std.simd.f32x4.splat(w2)
     let vdg = std.simd.f32x4.splat(dg)
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
-    let f: u64 = 0u64
     while f < end4 {
         let vl = std.simd.f32x4.load_slice(wet_l, f)
         let vr = std.simd.f32x4.load_slice(wet_r, f)
@@ -271,16 +321,20 @@ pub fn native_audio_clear_f32x4(mut buf: [f32], count: u32) -> i32 {
     if n > AUD_RV_I32_MAX || buf.len() < n {
         return -1i32
     }
-    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vzero8 = std.simd.f32x8.splat(0.0f32)
     let end16 = n & 0xFFFFFFFFFFFFFFF0u64
     let i: u64 = 0u64
     while i < end16 {
-        std.simd.f32x4.store_slice(vzero, mut buf, i)
-        std.simd.f32x4.store_slice(vzero, mut buf, i + 4u64)
-        std.simd.f32x4.store_slice(vzero, mut buf, i + 8u64)
-        std.simd.f32x4.store_slice(vzero, mut buf, i + 12u64)
+        std.simd.f32x8.store_slice(vzero8, mut buf, i)
+        std.simd.f32x8.store_slice(vzero8, mut buf, i + 8u64)
         i = i + 16u64
     }
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
+    while i < end8 {
+        std.simd.f32x8.store_slice(vzero8, mut buf, i)
+        i = i + 8u64
+    }
+    let vzero = std.simd.f32x4.splat(0.0f32)
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     while i < end4 {
         std.simd.f32x4.store_slice(vzero, mut buf, i)

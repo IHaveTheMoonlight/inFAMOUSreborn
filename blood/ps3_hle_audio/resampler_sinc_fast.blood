@@ -183,25 +183,20 @@ pub fn native_audio_lr_to_ms_f32x4(
         mid.len() < n || side.len() < n {
         return -1i32
     }
-    let vhalf = std.simd.f32x4.splat(0.5f32)
+    let vhalf8 = std.simd.f32x8.splat(0.5f32)
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
     while i < end8 {
-        let vl0 = std.simd.f32x4.load_slice(left, i)
-        let vr0 = std.simd.f32x4.load_slice(right, i)
-        let vl1 = std.simd.f32x4.load_slice(left, i + 4u64)
-        let vr1 = std.simd.f32x4.load_slice(right, i + 4u64)
-        let vm0 = std.simd.f32x4.mul(std.simd.f32x4.add(vl0, vr0), vhalf)
-        let vs0 = std.simd.f32x4.mul(std.simd.f32x4.sub(vl0, vr0), vhalf)
-        let vm1 = std.simd.f32x4.mul(std.simd.f32x4.add(vl1, vr1), vhalf)
-        let vs1 = std.simd.f32x4.mul(std.simd.f32x4.sub(vl1, vr1), vhalf)
-        std.simd.f32x4.store_slice(vm0, mut mid, i)
-        std.simd.f32x4.store_slice(vs0, mut side, i)
-        std.simd.f32x4.store_slice(vm1, mut mid, i + 4u64)
-        std.simd.f32x4.store_slice(vs1, mut side, i + 4u64)
+        let vl = std.simd.f32x8.load_slice(left, i)
+        let vr = std.simd.f32x8.load_slice(right, i)
+        let vm = std.simd.f32x8.mul(std.simd.f32x8.add(vl, vr), vhalf8)
+        let vs = std.simd.f32x8.mul(std.simd.f32x8.sub(vl, vr), vhalf8)
+        std.simd.f32x8.store_slice(vm, mut mid, i)
+        std.simd.f32x8.store_slice(vs, mut side, i)
         i = i + 8u64
     }
+    let vhalf = std.simd.f32x4.splat(0.5f32)
     while i < end4 {
         let vl = std.simd.f32x4.load_slice(left, i)
         let vr = std.simd.f32x4.load_slice(right, i)
@@ -243,14 +238,10 @@ pub fn native_audio_ms_to_lr_f32x4(
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
     while i < end8 {
-        let vm0 = std.simd.f32x4.load_slice(mid, i)
-        let vs0 = std.simd.f32x4.load_slice(side, i)
-        let vm1 = std.simd.f32x4.load_slice(mid, i + 4u64)
-        let vs1 = std.simd.f32x4.load_slice(side, i + 4u64)
-        std.simd.f32x4.store_slice(std.simd.f32x4.add(vm0, vs0), mut left, i)
-        std.simd.f32x4.store_slice(std.simd.f32x4.sub(vm0, vs0), mut right, i)
-        std.simd.f32x4.store_slice(std.simd.f32x4.add(vm1, vs1), mut left, i + 4u64)
-        std.simd.f32x4.store_slice(std.simd.f32x4.sub(vm1, vs1), mut right, i + 4u64)
+        let vm = std.simd.f32x8.load_slice(mid, i)
+        let vs = std.simd.f32x8.load_slice(side, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(vm, vs), mut left, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.sub(vm, vs), mut right, i)
         i = i + 8u64
     }
     while i < end4 {

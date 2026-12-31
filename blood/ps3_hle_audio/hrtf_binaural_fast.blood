@@ -31,6 +31,17 @@ priv fn aud_hr_clamp_dist_f32x4(
     std.simd.f32x4.min(std.simd.f32x4.max(safe, vref), vmax)
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn aud_hr_clamp_dist_f32x8(
+    raw: simd<f32, 8>,
+    vref: simd<f32, 8>,
+    vmax: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let safe = std.simd.f32x8.select(raw == raw, raw, vmax)
+    std.simd.f32x8.min(std.simd.f32x8.max(safe, vref), vmax)
+}
+
 // ============================================================================
 // Public Kernels
 // ============================================================================
@@ -242,21 +253,17 @@ pub fn native_audio_frac_delay_read_batch(
 
     let pos = base
     let i: u64 = 0u64
-    let vfrac = std.simd.f32x4.splat(frac)
+    let vfrac8 = std.simd.f32x8.splat(frac)
     while i + 8u64 <= n && pos.to_u64() + 8u64 < rlen {
         let p0 = pos.to_u64()
-        let p1 = p0 + 4u64
-        let a0 = std.simd.f32x4.load_slice(ring, p0)
-        let a1 = std.simd.f32x4.load_slice(ring, p0 + 1u64)
-        let b0 = std.simd.f32x4.load_slice(ring, p1)
-        let b1 = std.simd.f32x4.load_slice(ring, p1 + 1u64)
-        let v0 = std.simd.f32x4.fma(std.simd.f32x4.sub(a1, a0), vfrac, a0)
-        let v1 = std.simd.f32x4.fma(std.simd.f32x4.sub(b1, b0), vfrac, b0)
-        std.simd.f32x4.store_slice(v0, mut out_samples, i)
-        std.simd.f32x4.store_slice(v1, mut out_samples, i + 4u64)
+        let a0 = std.simd.f32x8.load_slice(ring, p0)
+        let a1 = std.simd.f32x8.load_slice(ring, p0 + 1u64)
+        let v = std.simd.f32x8.fma(std.simd.f32x8.sub(a1, a0), vfrac8, a0)
+        std.simd.f32x8.store_slice(v, mut out_samples, i)
         pos = pos + 8u32
         i = i + 8u64
     }
+    let vfrac = std.simd.f32x4.splat(frac)
     while i + 4u64 <= n && pos + 4u32 < ring_len {
         let p = pos.to_u64()
         let s0 = std.simd.f32x4.load_slice(ring, p)
@@ -323,28 +330,43 @@ pub fn native_audio_distance_atten_batch(
     }
 
     let span = max_dist - ref_dist
+    let vref8 = std.simd.f32x8.splat(ref_dist)
+    let vmax8 = std.simd.f32x8.splat(max_dist)
+    let vroll8 = std.simd.f32x8.splat(rolloff)
+    let vzero8 = std.simd.f32x8.splat(0.0f32)
+    let vone8 = std.simd.f32x8.splat(1.0f32)
     let vref = std.simd.f32x4.splat(ref_dist)
     let vmax = std.simd.f32x4.splat(max_dist)
     let vroll = std.simd.f32x4.splat(rolloff)
     let vzero = std.simd.f32x4.splat(0.0f32)
     let vone = std.simd.f32x4.splat(1.0f32)
+    let end16 = n & 0xFFFFFFFFFFFFFFF0u64
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
     if mode == 0u32 {
+        while i < end16 {
+            let raw0 = std.simd.f32x8.load_slice(dists, i)
+            let raw1 = std.simd.f32x8.load_slice(dists, i + 8u64)
+            let d0 = aud_hr_clamp_dist_f32x8(raw0, vref8, vmax8)
+            let d1 = aud_hr_clamp_dist_f32x8(raw1, vref8, vmax8)
+            let denom0 = std.simd.f32x8.fma(vroll8, std.simd.f32x8.sub(d0, vref8), vref8)
+            let denom1 = std.simd.f32x8.fma(vroll8, std.simd.f32x8.sub(d1, vref8), vref8)
+            let g0 = std.simd.f32x8.div(vref8, denom0)
+            let g1 = std.simd.f32x8.div(vref8, denom1)
+            let safe0 = std.simd.f32x8.select(denom0 > vzero8, g0, vzero8)
+            let safe1 = std.simd.f32x8.select(denom1 > vzero8, g1, vzero8)
+            std.simd.f32x8.store_slice(safe0, mut out_gains, i)
+            std.simd.f32x8.store_slice(safe1, mut out_gains, i + 8u64)
+            i = i + 16u64
+        }
         while i < end8 {
-            let raw0 = std.simd.f32x4.load_slice(dists, i)
-            let raw1 = std.simd.f32x4.load_slice(dists, i + 4u64)
-            let d0 = aud_hr_clamp_dist_f32x4(raw0, vref, vmax)
-            let d1 = aud_hr_clamp_dist_f32x4(raw1, vref, vmax)
-            let denom0 = std.simd.f32x4.fma(vroll, std.simd.f32x4.sub(d0, vref), vref)
-            let denom1 = std.simd.f32x4.fma(vroll, std.simd.f32x4.sub(d1, vref), vref)
-            let g0 = std.simd.f32x4.div(vref, denom0)
-            let g1 = std.simd.f32x4.div(vref, denom1)
-            let safe0 = std.simd.f32x4.select(denom0 > vzero, g0, vzero)
-            let safe1 = std.simd.f32x4.select(denom1 > vzero, g1, vzero)
-            std.simd.f32x4.store_slice(safe0, mut out_gains, i)
-            std.simd.f32x4.store_slice(safe1, mut out_gains, i + 4u64)
+            let raw = std.simd.f32x8.load_slice(dists, i)
+            let d = aud_hr_clamp_dist_f32x8(raw, vref8, vmax8)
+            let denom = std.simd.f32x8.fma(vroll8, std.simd.f32x8.sub(d, vref8), vref8)
+            let g = std.simd.f32x8.div(vref8, denom)
+            let safe = std.simd.f32x8.select(denom > vzero8, g, vzero8)
+            std.simd.f32x8.store_slice(safe, mut out_gains, i)
             i = i + 8u64
         }
         while i < end4 {
@@ -378,30 +400,45 @@ pub fn native_audio_distance_atten_batch(
         return count.to_i32()
     }
     if mode == 1u32 {
+        let vspan8 = std.simd.f32x8.splat(span)
         let vspan = std.simd.f32x4.splat(span)
+        while i < end16 {
+            let raw0 = std.simd.f32x8.load_slice(dists, i)
+            let raw1 = std.simd.f32x8.load_slice(dists, i + 8u64)
+            let d0 = aud_hr_clamp_dist_f32x8(raw0, vref8, vmax8)
+            let d1 = aud_hr_clamp_dist_f32x8(raw1, vref8, vmax8)
+            let lin0 = std.simd.f32x8.sub(
+                vone8,
+                std.simd.f32x8.div(
+                    std.simd.f32x8.mul(vroll8, std.simd.f32x8.sub(d0, vref8)),
+                    vspan8,
+                ),
+            )
+            let lin1 = std.simd.f32x8.sub(
+                vone8,
+                std.simd.f32x8.div(
+                    std.simd.f32x8.mul(vroll8, std.simd.f32x8.sub(d1, vref8)),
+                    vspan8,
+                ),
+            )
+            let g0 = std.simd.f32x8.min(std.simd.f32x8.max(lin0, vzero8), vone8)
+            let g1 = std.simd.f32x8.min(std.simd.f32x8.max(lin1, vzero8), vone8)
+            std.simd.f32x8.store_slice(g0, mut out_gains, i)
+            std.simd.f32x8.store_slice(g1, mut out_gains, i + 8u64)
+            i = i + 16u64
+        }
         while i < end8 {
-            let raw0 = std.simd.f32x4.load_slice(dists, i)
-            let raw1 = std.simd.f32x4.load_slice(dists, i + 4u64)
-            let d0 = aud_hr_clamp_dist_f32x4(raw0, vref, vmax)
-            let d1 = aud_hr_clamp_dist_f32x4(raw1, vref, vmax)
-            let lin0 = std.simd.f32x4.sub(
-                vone,
-                std.simd.f32x4.div(
-                    std.simd.f32x4.mul(vroll, std.simd.f32x4.sub(d0, vref)),
-                    vspan,
+            let raw = std.simd.f32x8.load_slice(dists, i)
+            let d = aud_hr_clamp_dist_f32x8(raw, vref8, vmax8)
+            let lin = std.simd.f32x8.sub(
+                vone8,
+                std.simd.f32x8.div(
+                    std.simd.f32x8.mul(vroll8, std.simd.f32x8.sub(d, vref8)),
+                    vspan8,
                 ),
             )
-            let lin1 = std.simd.f32x4.sub(
-                vone,
-                std.simd.f32x4.div(
-                    std.simd.f32x4.mul(vroll, std.simd.f32x4.sub(d1, vref)),
-                    vspan,
-                ),
-            )
-            let g0 = std.simd.f32x4.min(std.simd.f32x4.max(lin0, vzero), vone)
-            let g1 = std.simd.f32x4.min(std.simd.f32x4.max(lin1, vzero), vone)
-            std.simd.f32x4.store_slice(g0, mut out_gains, i)
-            std.simd.f32x4.store_slice(g1, mut out_gains, i + 4u64)
+            let g = std.simd.f32x8.min(std.simd.f32x8.max(lin, vzero8), vone8)
+            std.simd.f32x8.store_slice(g, mut out_gains, i)
             i = i + 8u64
         }
         while i < end4 {
@@ -437,8 +474,7 @@ pub fn native_audio_distance_atten_batch(
     }
     if rolloff == 0.0f32 {
         while i < end8 {
-            std.simd.f32x4.store_slice(vone, mut out_gains, i)
-            std.simd.f32x4.store_slice(vone, mut out_gains, i + 4u64)
+            std.simd.f32x8.store_slice(vone8, mut out_gains, i)
             i = i + 8u64
         }
         while i < end4 {

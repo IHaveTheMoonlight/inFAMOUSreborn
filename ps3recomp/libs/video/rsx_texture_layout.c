@@ -452,34 +452,39 @@ static inline u32 rsx_linear32_rotate_sse2_span(u8* d, const u8* sr, u32 x,
     const __m128i am = _mm_set1_epi32((int)amask);
 #define RSX_LIN32_ROT(v) \
     _mm_or_si128(_mm_srli_epi32((v), 8), _mm_slli_epi32((v), 24))
+/* Four 16-byte vectors (16 texels) per group keeps the live set inside the
+ * 16-register SSE2 file; keeping all eight live spilled two XMMs to the red
+ * zone in the 32-texel loop. */
+#define RSX_LIN32_AMASK4(SP, DP) do {                                        \
+    const __m128i v0 = _mm_or_si128(                                         \
+        RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)(SP))), am);           \
+    const __m128i v1 = _mm_or_si128(                                         \
+        RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)((SP) + 16u))), am);   \
+    const __m128i v2 = _mm_or_si128(                                         \
+        RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)((SP) + 32u))), am);   \
+    const __m128i v3 = _mm_or_si128(                                         \
+        RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)((SP) + 48u))), am);   \
+    _mm_storeu_si128((__m128i*)((DP)),       v0);                            \
+    _mm_storeu_si128((__m128i*)((DP) + 16u), v1);                            \
+    _mm_storeu_si128((__m128i*)((DP) + 32u), v2);                            \
+    _mm_storeu_si128((__m128i*)((DP) + 48u), v3);                            \
+} while (0)
+#define RSX_LIN32_PLAIN4(SP, DP) do {                                        \
+    const __m128i v0 = RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)(SP))); \
+    const __m128i v1 = RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)((SP) + 16u))); \
+    const __m128i v2 = RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)((SP) + 32u))); \
+    const __m128i v3 = RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)((SP) + 48u))); \
+    _mm_storeu_si128((__m128i*)((DP)),       v0);                            \
+    _mm_storeu_si128((__m128i*)((DP) + 16u), v1);                            \
+    _mm_storeu_si128((__m128i*)((DP) + 32u), v2);                            \
+    _mm_storeu_si128((__m128i*)((DP) + 48u), v3);                            \
+} while (0)
     if (amask) {
         for (; x + 32u <= n; x += 32u) {
             const u8* sp = sr + (size_t)x * 4u;
             u8* dp = d + (size_t)x * 4u;
-            const __m128i a0 = _mm_or_si128(
-                RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)(sp))), am);
-            const __m128i a1 = _mm_or_si128(
-                RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)(sp + 16u))), am);
-            const __m128i a2 = _mm_or_si128(
-                RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)(sp + 32u))), am);
-            const __m128i a3 = _mm_or_si128(
-                RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)(sp + 48u))), am);
-            const __m128i b0 = _mm_or_si128(
-                RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)(sp + 64u))), am);
-            const __m128i b1 = _mm_or_si128(
-                RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)(sp + 80u))), am);
-            const __m128i b2 = _mm_or_si128(
-                RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)(sp + 96u))), am);
-            const __m128i b3 = _mm_or_si128(
-                RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)(sp + 112u))), am);
-            _mm_storeu_si128((__m128i*)(dp),         a0);
-            _mm_storeu_si128((__m128i*)(dp + 16u),   a1);
-            _mm_storeu_si128((__m128i*)(dp + 32u),   a2);
-            _mm_storeu_si128((__m128i*)(dp + 48u),   a3);
-            _mm_storeu_si128((__m128i*)(dp + 64u),   b0);
-            _mm_storeu_si128((__m128i*)(dp + 80u),   b1);
-            _mm_storeu_si128((__m128i*)(dp + 96u),   b2);
-            _mm_storeu_si128((__m128i*)(dp + 112u),  b3);
+            RSX_LIN32_AMASK4(sp, dp);
+            RSX_LIN32_AMASK4(sp + 64u, dp + 64u);
         }
         for (; x + 16u <= n; x += 16u) {
             const u8* sp = sr + (size_t)x * 4u;
@@ -514,22 +519,8 @@ static inline u32 rsx_linear32_rotate_sse2_span(u8* d, const u8* sr, u32 x,
         for (; x + 32u <= n; x += 32u) {
             const u8* sp = sr + (size_t)x * 4u;
             u8* dp = d + (size_t)x * 4u;
-            const __m128i a0 = RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)(sp)));
-            const __m128i a1 = RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)(sp + 16u)));
-            const __m128i a2 = RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)(sp + 32u)));
-            const __m128i a3 = RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)(sp + 48u)));
-            const __m128i b0 = RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)(sp + 64u)));
-            const __m128i b1 = RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)(sp + 80u)));
-            const __m128i b2 = RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)(sp + 96u)));
-            const __m128i b3 = RSX_LIN32_ROT(_mm_loadu_si128((const __m128i*)(sp + 112u)));
-            _mm_storeu_si128((__m128i*)(dp),         a0);
-            _mm_storeu_si128((__m128i*)(dp + 16u),   a1);
-            _mm_storeu_si128((__m128i*)(dp + 32u),   a2);
-            _mm_storeu_si128((__m128i*)(dp + 48u),   a3);
-            _mm_storeu_si128((__m128i*)(dp + 64u),   b0);
-            _mm_storeu_si128((__m128i*)(dp + 80u),   b1);
-            _mm_storeu_si128((__m128i*)(dp + 96u),   b2);
-            _mm_storeu_si128((__m128i*)(dp + 112u),  b3);
+            RSX_LIN32_PLAIN4(sp, dp);
+            RSX_LIN32_PLAIN4(sp + 64u, dp + 64u);
         }
         for (; x + 16u <= n; x += 16u) {
             const u8* sp = sr + (size_t)x * 4u;
@@ -557,6 +548,8 @@ static inline u32 rsx_linear32_rotate_sse2_span(u8* d, const u8* sr, u32 x,
         }
     }
 #undef RSX_LIN32_ROT
+#undef RSX_LIN32_AMASK4
+#undef RSX_LIN32_PLAIN4
     return x;
 }
 #endif
@@ -817,6 +810,34 @@ static void rsx_decode_linear32_argb_span(u8* d, const u8* sr, u32 n,
 #endif
 #if defined(RSX_TEX_SSE2) && !defined(RSX_TEX_SSSE3)
         const __m128i am_sse2 = _mm_set1_epi32((int)amask);
+        for (; x + 32u <= n; x += 32u) {
+            const u8* sp = sr + (size_t)x * 4u;
+            u8* dp = d + (size_t)x * 4u;
+            const __m128i a0 = _mm_or_si128(
+                _mm_loadu_si128((const __m128i*)(sp)), am_sse2);
+            const __m128i a1 = _mm_or_si128(
+                _mm_loadu_si128((const __m128i*)(sp + 16u)), am_sse2);
+            const __m128i a2 = _mm_or_si128(
+                _mm_loadu_si128((const __m128i*)(sp + 32u)), am_sse2);
+            const __m128i a3 = _mm_or_si128(
+                _mm_loadu_si128((const __m128i*)(sp + 48u)), am_sse2);
+            _mm_storeu_si128((__m128i*)(dp), a0);
+            _mm_storeu_si128((__m128i*)(dp + 16u), a1);
+            _mm_storeu_si128((__m128i*)(dp + 32u), a2);
+            _mm_storeu_si128((__m128i*)(dp + 48u), a3);
+            const __m128i b0 = _mm_or_si128(
+                _mm_loadu_si128((const __m128i*)(sp + 64u)), am_sse2);
+            const __m128i b1 = _mm_or_si128(
+                _mm_loadu_si128((const __m128i*)(sp + 80u)), am_sse2);
+            const __m128i b2 = _mm_or_si128(
+                _mm_loadu_si128((const __m128i*)(sp + 96u)), am_sse2);
+            const __m128i b3 = _mm_or_si128(
+                _mm_loadu_si128((const __m128i*)(sp + 112u)), am_sse2);
+            _mm_storeu_si128((__m128i*)(dp + 64u), b0);
+            _mm_storeu_si128((__m128i*)(dp + 80u), b1);
+            _mm_storeu_si128((__m128i*)(dp + 96u), b2);
+            _mm_storeu_si128((__m128i*)(dp + 112u), b3);
+        }
         for (; x + 16u <= n; x += 16u) {
             const u8* sp = sr + (size_t)x * 4u;
             u8* dp = d + (size_t)x * 4u;
@@ -1819,23 +1840,23 @@ static inline uint8x16_t rsx_depth24_4x_neon(uint8x16_t raw)
     for (; x + 32u <= n; x += 32u) {                                                    \
         const u8* sp = s + (size_t)x * 2u;                                              \
         u8* dp = d + (size_t)x * 4u;                                                    \
-        __m128i a0, a1, a2, a3, a4, a5, a6, a7;                                         \
+        __m128i a0, a1, a2, a3;                                                         \
         rsx_unpack_8x_packed16_sse(                                                     \
             (BASEF), _mm_loadu_si128((const __m128i*)(sp)), &a0, &a1);                  \
         rsx_unpack_8x_packed16_sse(                                                     \
             (BASEF), _mm_loadu_si128((const __m128i*)(sp + 16u)), &a2, &a3);            \
-        rsx_unpack_8x_packed16_sse(                                                     \
-            (BASEF), _mm_loadu_si128((const __m128i*)(sp + 32u)), &a4, &a5);            \
-        rsx_unpack_8x_packed16_sse(                                                     \
-            (BASEF), _mm_loadu_si128((const __m128i*)(sp + 48u)), &a6, &a7);            \
         _mm_storeu_si128((__m128i*)(dp),        a0);                                    \
         _mm_storeu_si128((__m128i*)(dp + 16u),  a1);                                    \
         _mm_storeu_si128((__m128i*)(dp + 32u),  a2);                                    \
         _mm_storeu_si128((__m128i*)(dp + 48u),  a3);                                    \
-        _mm_storeu_si128((__m128i*)(dp + 64u),  a4);                                    \
-        _mm_storeu_si128((__m128i*)(dp + 80u),  a5);                                    \
-        _mm_storeu_si128((__m128i*)(dp + 96u),  a6);                                    \
-        _mm_storeu_si128((__m128i*)(dp + 112u), a7);                                    \
+        rsx_unpack_8x_packed16_sse(                                                     \
+            (BASEF), _mm_loadu_si128((const __m128i*)(sp + 32u)), &a0, &a1);            \
+        rsx_unpack_8x_packed16_sse(                                                     \
+            (BASEF), _mm_loadu_si128((const __m128i*)(sp + 48u)), &a2, &a3);            \
+        _mm_storeu_si128((__m128i*)(dp + 64u),  a0);                                    \
+        _mm_storeu_si128((__m128i*)(dp + 80u),  a1);                                    \
+        _mm_storeu_si128((__m128i*)(dp + 96u),  a2);                                    \
+        _mm_storeu_si128((__m128i*)(dp + 112u), a3);                                    \
     }                                                                                   \
     for (; x + 16u <= n; x += 16u) {                                                    \
         const u8* sp = s + (size_t)x * 2u;                                              \
@@ -2750,6 +2771,31 @@ static void rsx_decode_swizzled_r8_tiles(u8* d, u32 dst_pitch, const u8* src,
         }
 #else
         if (w >= 8u) {
+            for (; bx + 4u <= nbx; bx += 4u) {
+                const u8* sa = sy + xblk[bx];
+                const u8* sb = sy + xblk[bx + 2u];
+                const __m128i va0 = rsx_deint_r8_128(
+                    _mm_loadu_si128((const __m128i*)sa), deint128);
+                const __m128i vb0 = rsx_deint_r8_128(
+                    _mm_loadu_si128((const __m128i*)(sa + 16u)), deint128);
+                const __m128i r01a = _mm_unpacklo_epi32(va0, vb0);
+                const __m128i r23a = _mm_unpackhi_epi32(va0, vb0);
+                const __m128i va1 = rsx_deint_r8_128(
+                    _mm_loadu_si128((const __m128i*)sb), deint128);
+                const __m128i vb1 = rsx_deint_r8_128(
+                    _mm_loadu_si128((const __m128i*)(sb + 16u)), deint128);
+                const __m128i r01b = _mm_unpacklo_epi32(va1, vb1);
+                const __m128i r23b = _mm_unpackhi_epi32(va1, vb1);
+                const u32 dx = bx << 2;
+                _mm_storeu_si128((__m128i*)(d0 + dx),
+                    _mm_unpacklo_epi64(r01a, r01b));
+                _mm_storeu_si128((__m128i*)(d1 + dx),
+                    _mm_unpackhi_epi64(r01a, r01b));
+                _mm_storeu_si128((__m128i*)(d2 + dx),
+                    _mm_unpacklo_epi64(r23a, r23b));
+                _mm_storeu_si128((__m128i*)(d3 + dx),
+                    _mm_unpackhi_epi64(r23a, r23b));
+            }
             for (; bx + 2u <= nbx; bx += 2u) {
                 const u8* sblk = sy + xblk[bx];
                 const u32 dx = bx << 2;
@@ -2887,19 +2933,19 @@ static inline __m128i rsx_tile_bs16_128(__m128i v, __m128i shuf)
             const __m128i r01b = _mm_shuffle_epi32(v0b, _MM_SHUFFLE(3, 1, 2, 0));            \
             const __m128i r23b = _mm_shuffle_epi32(v1b, _MM_SHUFFLE(3, 1, 2, 0));            \
             if ((MODE) == 2) {                                                               \
-                __m128i u0, u1, u2, u3, u4, u5, u6, u7;                                      \
+                __m128i u0, u1;                                                              \
                 rsx_unpack_8x_packed16_sse((BASEF), r01a, &u0, &u1);                         \
-                rsx_unpack_8x_packed16_sse((BASEF), r23a, &u2, &u3);                         \
-                rsx_unpack_8x_packed16_sse((BASEF), r01b, &u4, &u5);                         \
-                rsx_unpack_8x_packed16_sse((BASEF), r23b, &u6, &u7);                         \
                 _mm_storeu_si128((__m128i*)(d0 + dx), u0);                                   \
                 _mm_storeu_si128((__m128i*)(d1 + dx), u1);                                   \
-                _mm_storeu_si128((__m128i*)(d2 + dx), u2);                                   \
-                _mm_storeu_si128((__m128i*)(d3 + dx), u3);                                   \
-                _mm_storeu_si128((__m128i*)(d0 + dx + 16u), u4);                             \
-                _mm_storeu_si128((__m128i*)(d1 + dx + 16u), u5);                             \
-                _mm_storeu_si128((__m128i*)(d2 + dx + 16u), u6);                             \
-                _mm_storeu_si128((__m128i*)(d3 + dx + 16u), u7);                             \
+                rsx_unpack_8x_packed16_sse((BASEF), r23a, &u0, &u1);                         \
+                _mm_storeu_si128((__m128i*)(d2 + dx), u0);                                   \
+                _mm_storeu_si128((__m128i*)(d3 + dx), u1);                                   \
+                rsx_unpack_8x_packed16_sse((BASEF), r01b, &u0, &u1);                         \
+                _mm_storeu_si128((__m128i*)(d0 + dx + 16u), u0);                             \
+                _mm_storeu_si128((__m128i*)(d1 + dx + 16u), u1);                             \
+                rsx_unpack_8x_packed16_sse((BASEF), r23b, &u0, &u1);                         \
+                _mm_storeu_si128((__m128i*)(d2 + dx + 16u), u0);                             \
+                _mm_storeu_si128((__m128i*)(d3 + dx + 16u), u1);                             \
             } else {                                                                         \
                 _mm_storeu_si128((__m128i*)(d0 + dx), _mm_unpacklo_epi64(r01a, r01b));       \
                 _mm_storeu_si128((__m128i*)(d1 + dx), _mm_unpackhi_epi64(r01a, r01b));       \
@@ -2935,13 +2981,13 @@ static inline __m128i rsx_tile_bs16_128(__m128i v, __m128i shuf)
                 const __m128i r01 = _mm_shuffle_epi32(v0, _MM_SHUFFLE(3, 1, 2, 0));          \
                 const __m128i r23 = _mm_shuffle_epi32(v1, _MM_SHUFFLE(3, 1, 2, 0));          \
                 if ((MODE) == 2) {                                                           \
-                    __m128i u0, u1, u2, u3;                                                  \
+                    __m128i u0, u1;                                                          \
                     rsx_unpack_8x_packed16_sse((BASEF), r01, &u0, &u1);                      \
-                    rsx_unpack_8x_packed16_sse((BASEF), r23, &u2, &u3);                      \
                     _mm_storeu_si128((__m128i*)(d0 + dx), u0);                               \
                     _mm_storeu_si128((__m128i*)(d1 + dx), u1);                               \
-                    _mm_storeu_si128((__m128i*)(d2 + dx), u2);                               \
-                    _mm_storeu_si128((__m128i*)(d3 + dx), u3);                               \
+                    rsx_unpack_8x_packed16_sse((BASEF), r23, &u0, &u1);                      \
+                    _mm_storeu_si128((__m128i*)(d2 + dx), u0);                               \
+                    _mm_storeu_si128((__m128i*)(d3 + dx), u1);                               \
                 } else {                                                                     \
                     _mm_storel_epi64((__m128i*)(d0 + dx), r01);                              \
                     _mm_storeh_pi((__m64*)(d1 + dx), _mm_castsi128_ps(r01));                 \

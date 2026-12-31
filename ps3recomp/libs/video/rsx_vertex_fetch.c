@@ -2362,25 +2362,62 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
     const u8* const src = source + base_off;
     u32 i = 0;
 
+/* Strided/interleaved tail: advance source/output pointers directly and
+ * decode four independent vertices per iteration so the per-element SSE/NEON
+ * chains overlap instead of serialising through one loop iteration. */
+#define RSX_BATCH_TAIL4(DEC)                                                        \
+    do {                                                                            \
+        const u8* sp = src + (size_t)i * stride;                                    \
+        float* op = dst + (size_t)i * 4u;                                           \
+        for (; i + 4u <= limit; i += 4u) {                                          \
+            DEC(sp, op);                                                            \
+            DEC(sp + (size_t)stride, op + 4u);                                      \
+            DEC(sp + (size_t)stride * 2u, op + 8u);                                 \
+            DEC(sp + (size_t)stride * 3u, op + 12u);                                \
+            sp += (size_t)stride * 4u;                                              \
+            op += 16u;                                                              \
+        }                                                                           \
+        for (; i < limit; i++) {                                                    \
+            DEC(sp, op);                                                            \
+            sp += stride;                                                           \
+            op += 4u;                                                               \
+        }                                                                           \
+    } while (0)
+
 #define RSX_BATCH_LOW_TAIL(GEN, PFX)                                                \
     do {                                                                            \
         if (n == 3u) {                                                              \
-            for (; i < limit; i++)                                                  \
-                rsx_vtx_decode_##PFX##_3_alpha(                                     \
-                    src + (size_t)i * stride, dst + (size_t)i * 4u);                \
+            RSX_BATCH_TAIL4(rsx_vtx_decode_##PFX##_3_alpha);                        \
             return limit;                                                           \
         }                                                                           \
         if (n == 2u) {                                                              \
-            for (; i < limit; i++)                                                  \
-                rsx_vtx_decode_##PFX##_2_alpha(                                     \
-                    src + (size_t)i * stride, dst + (size_t)i * 4u);                \
+            RSX_BATCH_TAIL4(rsx_vtx_decode_##PFX##_2_alpha);                        \
             return limit;                                                           \
         }                                                                           \
-        for (; i < limit; i++) {                                                    \
-            float* const o = dst + (size_t)i * 4u;                                  \
-            o[0] = 0.0f; o[1] = 0.0f; o[2] = 0.0f; o[3] = 1.0f;                     \
-            if (n) rsx_vtx_decode_##GEN##_generic(1u,                               \
-                src + (size_t)i * stride, o);                                       \
+        {                                                                           \
+            const u8* sp = src + (size_t)i * stride;                                \
+            float* op = dst + (size_t)i * 4u;                                       \
+            for (; i + 4u <= limit; i += 4u) {                                      \
+                op[0] = 0.0f; op[1] = 0.0f; op[2] = 0.0f; op[3] = 1.0f;             \
+                if (n) rsx_vtx_decode_##GEN##_generic(1u, sp, op);                  \
+                op[4] = 0.0f; op[5] = 0.0f; op[6] = 0.0f; op[7] = 1.0f;             \
+                if (n) rsx_vtx_decode_##GEN##_generic(1u, sp + (size_t)stride,      \
+                                                       op + 4u);                        \
+                op[8] = 0.0f; op[9] = 0.0f; op[10] = 0.0f; op[11] = 1.0f;           \
+                if (n) rsx_vtx_decode_##GEN##_generic(1u, sp + (size_t)stride * 2u,\
+                                                       op + 8u);                        \
+                op[12] = 0.0f; op[13] = 0.0f; op[14] = 0.0f; op[15] = 1.0f;         \
+                if (n) rsx_vtx_decode_##GEN##_generic(1u, sp + (size_t)stride * 3u,\
+                                                       op + 12u);                       \
+                sp += (size_t)stride * 4u;                                          \
+                op += 16u;                                                          \
+            }                                                                       \
+            for (; i < limit; i++) {                                                \
+                op[0] = 0.0f; op[1] = 0.0f; op[2] = 0.0f; op[3] = 1.0f;             \
+                if (n) rsx_vtx_decode_##GEN##_generic(1u, sp, op);                  \
+                sp += stride;                                                       \
+                op += 4u;                                                           \
+            }                                                                       \
         }                                                                           \
         return limit;                                                               \
     } while (0)
@@ -2492,10 +2529,7 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
                 }
             }
 #endif
-            for (; i < limit; i++) {
-                rsx_vtx_decode_f32_4_out(src + (size_t)i * stride,
-                                         dst + (size_t)i * 4u);
-            }
+            RSX_BATCH_TAIL4(rsx_vtx_decode_f32_4_out);
             return limit;
         }
         RSX_BATCH_LOW_TAIL(f32, f32);
@@ -2632,10 +2666,7 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
                 }
             }
 #endif
-            for (; i < limit; i++) {
-                rsx_vtx_decode_f16_4_out(src + (size_t)i * stride,
-                                         dst + (size_t)i * 4u);
-            }
+            RSX_BATCH_TAIL4(rsx_vtx_decode_f16_4_out);
             return limit;
         }
         RSX_BATCH_LOW_TAIL(f16, f16);
@@ -2777,10 +2808,7 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
                 }
             }
 #endif
-            for (; i < limit; i++) {
-                rsx_vtx_decode_snorm16_4_out(src + (size_t)i * stride,
-                                             dst + (size_t)i * 4u);
-            }
+            RSX_BATCH_TAIL4(rsx_vtx_decode_snorm16_4_out);
             return limit;
         }
         RSX_BATCH_LOW_TAIL(snorm16, snorm16);
@@ -2908,10 +2936,7 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
                 }
             }
 #endif
-            for (; i < limit; i++) {
-                rsx_vtx_decode_unorm8_4_out(src + (size_t)i * stride,
-                                            dst + (size_t)i * 4u);
-            }
+            RSX_BATCH_TAIL4(rsx_vtx_decode_unorm8_4_out);
             return limit;
         }
         RSX_BATCH_LOW_TAIL(unorm8, unorm8);
@@ -3041,9 +3066,7 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
                 }
             }
 #endif
-            for (; i < limit; i++)
-                rsx_vtx_decode_sint16_4_out(src + (size_t)i * stride,
-                                            dst + (size_t)i * 4u);
+            RSX_BATCH_TAIL4(rsx_vtx_decode_sint16_4_out);
             return limit;
         }
         RSX_BATCH_LOW_TAIL(sint16, sint16);
@@ -3161,9 +3184,7 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
                 }
             }
 #endif
-            for (; i < limit; i++)
-                rsx_vtx_decode_uint8_4_out(src + (size_t)i * stride,
-                                           dst + (size_t)i * 4u);
+            RSX_BATCH_TAIL4(rsx_vtx_decode_uint8_4_out);
             return limit;
         }
         RSX_BATCH_LOW_TAIL(uint8, uint8);
@@ -3287,14 +3308,12 @@ u32 rsx_vertex_decode_batch_into(u32 vtype, u32 size, u32 stride,
             }
 #endif
         }
-        for (; i < limit; i++) {
-            rsx_vtx_cmp_decode_lut(src + (size_t)i * stride,
-                                   dst + (size_t)i * 4u);
-        }
+        RSX_BATCH_TAIL4(rsx_vtx_cmp_decode_lut);
         return limit;
     }
     default:
         return 0;
     }
 #undef RSX_BATCH_LOW_TAIL
+#undef RSX_BATCH_TAIL4
 }

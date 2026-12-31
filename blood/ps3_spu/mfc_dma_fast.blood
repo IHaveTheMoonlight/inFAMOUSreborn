@@ -44,16 +44,21 @@ priv fn mfc_fast_copy_bytes(
     n: u64,
 ) {
     let i: u64 = 0u64
-    while i + 64u64 <= n {
-        let v0 = std.simd.u8x16.load(src, s + i)
-        let v1 = std.simd.u8x16.load(src, s + i + 16u64)
-        let v2 = std.simd.u8x16.load(src, s + i + 32u64)
-        let v3 = std.simd.u8x16.load(src, s + i + 48u64)
-        std.simd.u8x16.store(v0, mut dst, d + i)
-        std.simd.u8x16.store(v1, mut dst, d + i + 16u64)
-        std.simd.u8x16.store(v2, mut dst, d + i + 32u64)
-        std.simd.u8x16.store(v3, mut dst, d + i + 48u64)
-        i += 64u64
+    while i + 128u64 <= n {
+        let v0 = std.simd.u8x32.load(src, s + i)
+        let v1 = std.simd.u8x32.load(src, s + i + 32u64)
+        let v2 = std.simd.u8x32.load(src, s + i + 64u64)
+        let v3 = std.simd.u8x32.load(src, s + i + 96u64)
+        std.simd.u8x32.store(v0, mut dst, d + i)
+        std.simd.u8x32.store(v1, mut dst, d + i + 32u64)
+        std.simd.u8x32.store(v2, mut dst, d + i + 64u64)
+        std.simd.u8x32.store(v3, mut dst, d + i + 96u64)
+        i += 128u64
+    }
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load(src, s + i)
+        std.simd.u8x32.store(v, mut dst, d + i)
+        i += 32u64
     }
     while i + 16u64 <= n {
         let v = std.simd.u8x16.load(src, s + i)
@@ -309,7 +314,7 @@ pub fn native_spu_mfc_exec_put_list(
 // Unknown update types return 0.  Implemented with arithmetic masks only.
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn mfc_fast_eq_mask(a: u32, b: u32) -> u32 {
     let x = a ^ b

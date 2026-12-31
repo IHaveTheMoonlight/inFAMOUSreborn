@@ -140,7 +140,6 @@ pub fn SpuCoherencyTracker.release(mut coh: SpuCoherencyTracker, spu_id: u32) {
     }
 }
 
-@overflow(wrap)
 pub fn SpuCoherencyTracker.is_reserved(coh: SpuCoherencyTracker, addr: u32) -> bool {
     coh.reserved_lines.contains(addr & 0xFFFFFF80u32)
 }
@@ -178,37 +177,37 @@ pub fn SpuCoherencyTracker.unregister(mut coh: SpuCoherencyTracker, spu_id: u32)
 // MFC Command Classification
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn mfc_is_get(cmd: u32) -> bool {
     (cmd & 0x40u32) != 0u32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn mfc_is_put(cmd: u32) -> bool {
     (cmd & 0x60u32) == 0x20u32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn mfc_is_list(cmd: u32) -> bool {
     (cmd & 0x04u32) != 0u32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn mfc_is_barrier(cmd: u32) -> bool {
     (cmd & 0x01u32) != 0u32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn mfc_is_fence(cmd: u32) -> bool {
     (cmd & 0x02u32) != 0u32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn mfc_is_atomic(cmd: u32) -> bool {
     cmd >= 0xB0u32 && (
@@ -219,7 +218,7 @@ pub fn mfc_is_atomic(cmd: u32) -> bool {
     )
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_channel_is_mfc(ch: u32) -> bool {
     // Channels 9, 12, and 16..=27 -> bitmask 0x0FFF1200
@@ -230,7 +229,7 @@ pub fn spu_channel_is_mfc(ch: u32) -> bool {
 // Guest Memory Range Safety & SIMD Bulk Transfer Helpers
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn copy_line_128(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64) {
     let v0 = std.simd.u8x32.load(src, src_off)
@@ -243,7 +242,7 @@ priv fn copy_line_128(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64) {
     std.simd.u8x32.store(v3, mut dst, dst_off + 96u64)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn copy_line_128_dual(
     mut ls: [u8],
@@ -266,7 +265,7 @@ priv fn copy_line_128_dual(
     std.simd.u8x32.store(v3, mut snap, 96u64)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn copy_line_128_if_eq(
     mut ls: [u8],
@@ -275,34 +274,22 @@ priv fn copy_line_128_if_eq(
     src_off: u64,
     snap: [u8],
 ) -> bool {
-    let r0 = std.simd.u8x16.load(snap, 0u64)
-    let r1 = std.simd.u8x16.load(snap, 16u64)
-    let r2 = std.simd.u8x16.load(snap, 32u64)
-    let r3 = std.simd.u8x16.load(snap, 48u64)
-    let r4 = std.simd.u8x16.load(snap, 64u64)
-    let r5 = std.simd.u8x16.load(snap, 80u64)
-    let r6 = std.simd.u8x16.load(snap, 96u64)
-    let r7 = std.simd.u8x16.load(snap, 112u64)
-    if !std.simd.boolx16.all(std.simd.u8x16.load(src, src_off) == r0) { return false }
-    if !std.simd.boolx16.all(std.simd.u8x16.load(src, src_off + 16u64) == r1) { return false }
-    if !std.simd.boolx16.all(std.simd.u8x16.load(src, src_off + 32u64) == r2) { return false }
-    if !std.simd.boolx16.all(std.simd.u8x16.load(src, src_off + 48u64) == r3) { return false }
-    if !std.simd.boolx16.all(std.simd.u8x16.load(src, src_off + 64u64) == r4) { return false }
-    if !std.simd.boolx16.all(std.simd.u8x16.load(src, src_off + 80u64) == r5) { return false }
-    if !std.simd.boolx16.all(std.simd.u8x16.load(src, src_off + 96u64) == r6) { return false }
-    if !std.simd.boolx16.all(std.simd.u8x16.load(src, src_off + 112u64) == r7) { return false }
-    std.simd.u8x16.store(r0, mut ls, ls_off)
-    std.simd.u8x16.store(r1, mut ls, ls_off + 16u64)
-    std.simd.u8x16.store(r2, mut ls, ls_off + 32u64)
-    std.simd.u8x16.store(r3, mut ls, ls_off + 48u64)
-    std.simd.u8x16.store(r4, mut ls, ls_off + 64u64)
-    std.simd.u8x16.store(r5, mut ls, ls_off + 80u64)
-    std.simd.u8x16.store(r6, mut ls, ls_off + 96u64)
-    std.simd.u8x16.store(r7, mut ls, ls_off + 112u64)
+    let r0 = std.simd.u8x32.load(snap, 0u64)
+    let r1 = std.simd.u8x32.load(snap, 32u64)
+    let r2 = std.simd.u8x32.load(snap, 64u64)
+    let r3 = std.simd.u8x32.load(snap, 96u64)
+    if !std.simd.boolx32.all(std.simd.u8x32.load(src, src_off) == r0) { return false }
+    if !std.simd.boolx32.all(std.simd.u8x32.load(src, src_off + 32u64) == r1) { return false }
+    if !std.simd.boolx32.all(std.simd.u8x32.load(src, src_off + 64u64) == r2) { return false }
+    if !std.simd.boolx32.all(std.simd.u8x32.load(src, src_off + 96u64) == r3) { return false }
+    std.simd.u8x32.store(r0, mut ls, ls_off)
+    std.simd.u8x32.store(r1, mut ls, ls_off + 32u64)
+    std.simd.u8x32.store(r2, mut ls, ls_off + 64u64)
+    std.simd.u8x32.store(r3, mut ls, ls_off + 96u64)
     true
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn zero_line_128(mut dst: [u8], dst_off: u64) {
     let z = std.simd.u8x32.splat(0u8)
@@ -312,20 +299,16 @@ priv fn zero_line_128(mut dst: [u8], dst_off: u64) {
     std.simd.u8x32.store(z, mut dst, dst_off + 96u64)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn line_128_eq_chunk(chunk: [u8], chunk_off: u64, snap: [u8]) -> bool {
-    if !std.simd.boolx4.all(std.simd.u32x4.load(chunk, chunk_off) == std.simd.u32x4.load(snap, 0u64)) { return false }
-    if !std.simd.boolx4.all(std.simd.u32x4.load(chunk, chunk_off + 16u64) == std.simd.u32x4.load(snap, 16u64)) { return false }
-    if !std.simd.boolx4.all(std.simd.u32x4.load(chunk, chunk_off + 32u64) == std.simd.u32x4.load(snap, 32u64)) { return false }
-    if !std.simd.boolx4.all(std.simd.u32x4.load(chunk, chunk_off + 48u64) == std.simd.u32x4.load(snap, 48u64)) { return false }
-    if !std.simd.boolx4.all(std.simd.u32x4.load(chunk, chunk_off + 64u64) == std.simd.u32x4.load(snap, 64u64)) { return false }
-    if !std.simd.boolx4.all(std.simd.u32x4.load(chunk, chunk_off + 80u64) == std.simd.u32x4.load(snap, 80u64)) { return false }
-    if !std.simd.boolx4.all(std.simd.u32x4.load(chunk, chunk_off + 96u64) == std.simd.u32x4.load(snap, 96u64)) { return false }
-    std.simd.boolx4.all(std.simd.u32x4.load(chunk, chunk_off + 112u64) == std.simd.u32x4.load(snap, 112u64))
+    if !std.simd.boolx32.all(std.simd.u8x32.load(chunk, chunk_off) == std.simd.u8x32.load(snap, 0u64)) { return false }
+    if !std.simd.boolx32.all(std.simd.u8x32.load(chunk, chunk_off + 32u64) == std.simd.u8x32.load(snap, 32u64)) { return false }
+    if !std.simd.boolx32.all(std.simd.u8x32.load(chunk, chunk_off + 64u64) == std.simd.u8x32.load(snap, 64u64)) { return false }
+    std.simd.boolx32.all(std.simd.u8x32.load(chunk, chunk_off + 96u64) == std.simd.u8x32.load(snap, 96u64))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn invalidate_vm_reservation_range(mut vm: ps3_vm.GuestVm, ea: u32, size: u32) {
     if vm.reservation_valid {
@@ -374,12 +357,13 @@ priv fn mfc_line_matches_snapshot(vm: ps3_vm.GuestVm, ea: u32, snap: [u8; 128]) 
     true
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn line_128_eq_pair(a: [u8; 128], b: [u8; 128]) -> bool {
     line_128_eq_chunk(a, 0u64, b)
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn getllar_backoff_common(mut rt: SpuRuntimeState, ea: u32, same: bool) {
     if same {
@@ -393,14 +377,14 @@ priv fn getllar_backoff_common(mut rt: SpuRuntimeState, ea: u32, same: bool) {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn getllar_backoff_fast(mut rt: SpuRuntimeState, ea: u32) {
     let same = rt.llb_valid && rt.llb_ea == ea
     getllar_backoff_common(mut rt, ea, same)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn getllar_backoff_slow(mut rt: SpuRuntimeState, ea: u32) {
     let same = rt.llb_valid && rt.llb_ea == ea && line_128_eq_pair(rt.llb_line, rt.resv_line)
@@ -569,19 +553,24 @@ priv fn mfc_execute_atomic(
         let vm_ok = vm.reservation_valid && vm.reservation_addr == ea && vm.reservation_epoch == spu.reserve_epoch
         let bytes_ok = line_128_eq_chunk(vm.chunks[slot_idx].view_of(), chunk_off, rt.resv_line)
         if spu.reserve_valid && spu.reserve_ea == ea && vm_ok && bytes_ok {
-            // Word-wise changed-word commit directly into the VM chunk (port of spu_putllc_commit)
+            // Vectorized 128-byte compare; the chunk already matches resv_line
+            // (bytes_ok), so committing all differing words equals writing the
+            // whole line when any byte changed.
             let ls_view = spu.ls.view_of()
-            let chunk_dst = vm.chunks[slot_idx].items.slice_mut(0u64, ps3_vm.VM_CHUNK_SIZE)
-            let changed = false
-            for w in 0u64..32u64 {
-                let off = w * 4u64
-                let ls_off = lsa + off
-                let new_w = ps3_core.read_be_u32(ls_view, ls_off)
-                let old_w = ps3_core.read_be_u32(rt.resv_line, off)
-                if new_w != old_w {
-                    ps3_core.write_be_u32(mut chunk_dst, chunk_off + off, new_w)
-                    changed = true
-                }
+            let l0 = std.simd.u8x32.load(ls_view, lsa)
+            let l1 = std.simd.u8x32.load(ls_view, lsa + 32u64)
+            let l2 = std.simd.u8x32.load(ls_view, lsa + 64u64)
+            let l3 = std.simd.u8x32.load(ls_view, lsa + 96u64)
+            let changed = !std.simd.boolx32.all(l0 == std.simd.u8x32.load(rt.resv_line, 0u64))
+                || !std.simd.boolx32.all(l1 == std.simd.u8x32.load(rt.resv_line, 32u64))
+                || !std.simd.boolx32.all(l2 == std.simd.u8x32.load(rt.resv_line, 64u64))
+                || !std.simd.boolx32.all(l3 == std.simd.u8x32.load(rt.resv_line, 96u64))
+            if changed {
+                let chunk_dst = vm.chunks[slot_idx].items.slice_mut(0u64, ps3_vm.VM_CHUNK_SIZE)
+                std.simd.u8x32.store(l0, mut chunk_dst, chunk_off)
+                std.simd.u8x32.store(l1, mut chunk_dst, chunk_off + 32u64)
+                std.simd.u8x32.store(l2, mut chunk_dst, chunk_off + 64u64)
+                std.simd.u8x32.store(l3, mut chunk_dst, chunk_off + 96u64)
             }
             if changed && vm.reservation_valid && (vm.reservation_addr & 0xFFFFFF80u32) == ea {
                 vm.reservation_epoch = vm.reservation_epoch + 1u64

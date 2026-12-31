@@ -24,6 +24,38 @@ priv const NK_BSWAP4: [u8; 16] = [
 
 @inline(always)
 @overflow(wrap)
+priv fn nk_u32x4_to_f32x4(v: simd<u32, 4>) -> simd<f32, 4> {
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.u32x4.store(v, mut tmp, 0u64)
+    std.simd.f32x4.load(tmp, 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn nk_f32x4_to_u32x4(v: simd<f32, 4>) -> simd<u32, 4> {
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.f32x4.store(v, mut tmp, 0u64)
+    std.simd.u32x4.load(tmp, 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn nk_u32x4_to_i32x4(v: simd<u32, 4>) -> simd<i32, 4> {
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.u32x4.store(v, mut tmp, 0u64)
+    std.simd.i32x4.load(tmp, 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn nk_i32x4_to_u32x4(v: simd<i32, 4>) -> simd<u32, 4> {
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.i32x4.store(v, mut tmp, 0u64)
+    std.simd.u32x4.load(tmp, 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn nk_xf_bits(u: u32) -> u32 {
     if (u & 0x7F800000u32) == 0x7F800000u32 {
         (u & 0x80000000u32) | 0x7F7FFFFFu32
@@ -316,13 +348,13 @@ pub fn spu_nk_e3D90_7598(mut ctx: ps3_cpu_state.SpuContext) {
 // 4. e3D90::00004778 — frustum visibility + occlusion BSP traversal
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn nk_sse_max(pmin: simd<f32, 4>, pmax: simd<f32, 4>) -> simd<f32, 4> {
     std.simd.f32x4.select(pmin > pmax, pmin, pmax)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn nk_sse_min(pmin: simd<f32, 4>, pmax: simd<f32, 4>) -> simd<f32, 4> {
     std.simd.f32x4.select(pmin < pmax, pmin, pmax)
@@ -522,14 +554,14 @@ pub fn spu_nk_e3D90_4210(mut ctx: ps3_cpu_state.SpuContext) -> bool {
 // 6. Bit-exact SIMD FP helpers: fi, fcgt, cflts, shlqbii/shlqbi
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn nk_f64_p2(exp: i32) -> f64 {
     let bits = (1023i32 + exp).to_i64().to_u64() << 52u64
     std.f64.from_bits(bits)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn nk_ldexp_f32(x: f32, exp: i32) -> f32 {
     if x == 0.0f32 { return x }
@@ -544,6 +576,7 @@ priv fn nk_ldexp_f32(x: f32, exp: i32) -> f32 {
     x * scale
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn nk_fi_lane_exact(ra: u32, rb: u32) -> u32 {
     let exp = ((rb >> 23u32) & 0xFFu32).to_i32()
@@ -559,58 +592,37 @@ priv fn nk_fi_lane_exact(ra: u32, rb: u32) -> u32 {
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_fi_simd(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
-    let aw = std.simd.u32x4.to_array(a.to_simd_u32x4())
-    let bw = std.simd.u32x4.to_array(b.to_simd_u32x4())
-
-    let all_ok = true
-    let i = 0u64
-    while i < 4u64 {
-        let e = (bw[i] >> 23u32) & 0xFFu32
-        if e < 14u32 || e > 244u32 { all_ok = false }
-        i = i + 1u64
-    }
-    if !all_ok {
+    let aw = std.simd.u32x4.from_array([a.w0, a.w1, a.w2, a.w3])
+    let bw = std.simd.u32x4.from_array([b.w0, b.w1, b.w2, b.w3])
+    let e = (bw >> std.simd.u32x4.splat(23u32)) & std.simd.u32x4.splat(0xFFu32)
+    let exp_ok = (e >= std.simd.u32x4.splat(14u32)) & (e <= std.simd.u32x4.splat(244u32))
+    if !std.simd.boolx4.all(exp_ok) {
         return ps3_core.U128.from_u32s(
-            nk_fi_lane_exact(aw[0], bw[0]),
-            nk_fi_lane_exact(aw[1], bw[1]),
-            nk_fi_lane_exact(aw[2], bw[2]),
-            nk_fi_lane_exact(aw[3], bw[3]),
+            nk_fi_lane_exact(a.w0, b.w0),
+            nk_fi_lane_exact(a.w1, b.w1),
+            nk_fi_lane_exact(a.w2, b.w2),
+            nk_fi_lane_exact(a.w3, b.w3),
         )
     }
 
-    let base_f: [f32; 4] = [0.0f32; 4]
-    let step_f: [f32; 4] = [0.0f32; 4]
-    let y_f: [f32; 4] = [0.0f32; 4]
-    i = 0u64
-    while i < 4u64 {
-        let rb = bw[i]
-        let e = (rb >> 23u32) & 0xFFu32
-        let base_bits = rb & 0xFFFFFC00u32
-        let p2 = std.f32.from_bits((e - 13u32) << 23u32)
-        let step0 = (rb & 0x3FFu32).to_f32() * p2
-        let step = if (base_bits & 0x80000000u32) != 0u32 {
-            std.f32.from_bits(std.f32.to_bits(step0) ^ 0x80000000u32)
-        } else {
-            step0
-        }
-        base_f[i] = std.f32.from_bits(base_bits)
-        step_f[i] = step
-        y_f[i] = (aw[i] & 0x7FFFFu32).to_f32() * (1.0f32 / 524288.0f32)
-        i = i + 1u64
-    }
-
-    let base = std.simd.f32x4.from_array(base_f)
-    let step = std.simd.f32x4.from_array(step_f)
-    let y = std.simd.f32x4.from_array(y_f)
+    let base_bits = bw & std.simd.u32x4.splat(0xFFFFFC00u32)
+    let p2_bits = std.simd.u32x4.wrapping_sub(e, std.simd.u32x4.splat(13u32))
+        << std.simd.u32x4.splat(23u32)
+    let p2 = nk_u32x4_to_f32x4(p2_bits)
+    let frac_bits = bw & std.simd.u32x4.splat(0x3FFu32)
+    let frac_f = std.simd.i32x4.to_f32(nk_u32x4_to_i32x4(frac_bits))
+    let step0 = std.simd.f32x4.mul(frac_f, p2)
+    let step_bits = nk_f32x4_to_u32x4(step0)
+        ^ (base_bits & std.simd.u32x4.splat(0x80000000u32))
+    let step = nk_u32x4_to_f32x4(step_bits)
+    let y_bits = aw & std.simd.u32x4.splat(0x7FFFFu32)
+    let y_f = std.simd.i32x4.to_f32(nk_u32x4_to_i32x4(y_bits))
+    let y = std.simd.f32x4.mul(y_f, std.simd.f32x4.splat(1.0f32 / 524288.0f32))
+    let base = nk_u32x4_to_f32x4(base_bits)
     let prod = std.simd.f32x4.mul(step, y)
     let res = std.simd.f32x4.sub(base, prod)
-    let ra = std.simd.f32x4.to_array(res)
-    ps3_core.U128.from_u32s(
-        std.f32.to_bits(ra[0]),
-        std.f32.to_bits(ra[1]),
-        std.f32.to_bits(ra[2]),
-        std.f32.to_bits(ra[3]),
-    )
+    let ra = std.simd.u32x4.to_array(nk_f32x4_to_u32x4(res))
+    ps3_core.U128.from_u32s(ra[0], ra[1], ra[2], ra[3])
 }
 
 @inline(always)
@@ -628,6 +640,7 @@ pub fn spu_fcgt_simd(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128.from_simd_u32x4(out)
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn nk_cflts_trunc(v: f64) -> u32 {
     if std.f64.is_nan(v) { return 0u32 }

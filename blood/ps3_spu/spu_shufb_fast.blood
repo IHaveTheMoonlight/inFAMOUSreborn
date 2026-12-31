@@ -99,8 +99,8 @@ pub fn native_spu_shufb_batch(
     let sign80 = std.simd.u8x16.splat(0x80u8)
 
     let i: u64 = 0u64
+    let off: u64 = 0u64
     while i < n {
-        let off = i * 16u64
         let av = std.simd.u8x16.load(a_buf, off)
         let bv = std.simd.u8x16.load(b_buf, off)
         let cv = std.simd.u8x16.load(pat_buf, off)
@@ -115,6 +115,7 @@ pub fn native_spu_shufb_batch(
         let r2 = std.simd.u8x16.select((cv & mask_e0) == sel_e0, sign80, r1)
         std.simd.u8x16.store(r2, mut out_buf, off)
         i += 1u64
+        off += 16u64
     }
 
     quad_count.to_i32()
@@ -146,12 +147,29 @@ pub fn native_spu_rotqby_batch(
 
     let sh = shift_bytes & 15u32
     let i: u64 = 0u64
+    let off: u64 = 0u64
     if sh == 0u32 {
-        while i < n {
-            let off = i * 16u64
+        while i + 8u64 <= n {
+            let v0 = std.simd.u8x32.load(in_buf, off)
+            let v1 = std.simd.u8x32.load(in_buf, off + 32u64)
+            let v2 = std.simd.u8x32.load(in_buf, off + 64u64)
+            let v3 = std.simd.u8x32.load(in_buf, off + 96u64)
+            std.simd.u8x32.store(v0, mut out_buf, off)
+            std.simd.u8x32.store(v1, mut out_buf, off + 32u64)
+            std.simd.u8x32.store(v2, mut out_buf, off + 64u64)
+            std.simd.u8x32.store(v3, mut out_buf, off + 96u64)
+            i += 8u64
+            off += 128u64
+        }
+        while i + 2u64 <= n {
+            let v = std.simd.u8x32.load(in_buf, off)
+            std.simd.u8x32.store(v, mut out_buf, off)
+            i += 2u64
+            off += 32u64
+        }
+        if i < n {
             let v = std.simd.u8x16.load(in_buf, off)
             std.simd.u8x16.store(v, mut out_buf, off)
-            i += 1u64
         }
         return quad_count.to_i32()
     }
@@ -160,10 +178,10 @@ pub fn native_spu_rotqby_batch(
     let base = std.simd.u8x16.from_array(SPU_SHUF_INDEX)
     let idx = (base + std.simd.u8x16.splat(sh.to_u8())) & mask_0f
     while i < n {
-        let off = i * 16u64
         let v = std.simd.u8x16.load(in_buf, off)
         std.simd.u8x16.store(std.simd.u8x16.swizzle(v, idx), mut out_buf, off)
         i += 1u64
+        off += 16u64
     }
 
     quad_count.to_i32()
@@ -203,16 +221,18 @@ pub fn native_spu_gather_bits_batch(
     let zero32 = std.simd.u32x4.splat(0u32)
 
     let i: u64 = 0u64
+    let off: u64 = 0u64
     if mode == 2u32 {
         let w_hi = std.simd.u8x16.from_array(SPU_SHUF_GBB_HI)
         let w_lo = std.simd.u8x16.from_array(SPU_SHUF_GBB_LO)
         while i < n {
-            let v = std.simd.u8x16.load(in_buf, i * 16u64)
+            let v = std.simd.u8x16.load(in_buf, off)
             let lsb = v & one16
             let hi = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, lsb, w_hi))
             let lo = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, lsb, w_lo))
             out_masks[i] = (hi << 8u32) | lo
             i += 1u64
+            off += 16u64
         }
     } else {
         let w_lo = if mode == 1u32 {
@@ -221,10 +241,11 @@ pub fn native_spu_gather_bits_batch(
             std.simd.u8x16.from_array(SPU_SHUF_GB_LO)
         }
         while i < n {
-            let v = std.simd.u8x16.load(in_buf, i * 16u64)
+            let v = std.simd.u8x16.load(in_buf, off)
             let lsb = v & one16
             out_masks[i] = std.simd.u32x4.reduce_add(std.simd.u8x16.udot(zero32, lsb, w_lo))
             i += 1u64
+            off += 16u64
         }
     }
 
@@ -261,8 +282,8 @@ pub fn native_spu_absdb_sum2i_batch(
     let zero32 = std.simd.u32x4.splat(0u32)
 
     let i: u64 = 0u64
+    let off: u64 = 0u64
     while i < n {
-        let off = i * 16u64
         let av = std.simd.u8x16.load(a_buf, off)
         let bv = std.simd.u8x16.load(b_buf, off)
         let diff = std.simd.u8x16.wrapping_sub(
@@ -273,6 +294,7 @@ pub fn native_spu_absdb_sum2i_batch(
         let word_sums = std.simd.u8x16.udot(zero32, diff, ones)
         out_sad[i] = std.simd.u32x4.reduce_add(word_sums)
         i += 1u64
+        off += 16u64
     }
 
     quad_count.to_i32()

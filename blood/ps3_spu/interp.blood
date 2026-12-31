@@ -691,13 +691,13 @@ priv fn dec_ri7(op11: u32) -> SpuOp {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ls_fetch_u32(ls: [u8], pc: u32) -> u32 {
     std.bytes.load_u32_be(ls, pc.to_u64())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ls_load_u128(ls: [u8], lsa: u32) -> ps3_core.U128 {
     let a = (lsa & 0x3FFF0u32).to_u64()
@@ -711,7 +711,7 @@ priv fn ls_load_u128(ls: [u8], lsa: u32) -> ps3_core.U128 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ls_store_u128(mut ls: [u8], lsa: u32, val: ps3_core.U128) {
     let a = (lsa & 0x3FFF0u32).to_u64()

@@ -10,8 +10,159 @@ pub const ELF_DATA_2MSB: u8 = 2u8
 pub const ELF_PT_LOAD: u32 = 1u32
 pub const ELF_SHT_NOBITS: u32 = 8u32
 
+@inline(always)
+@overflow(wrap)
+priv fn raw_copy_bytes_simd(
+    mut dst: [u8],
+    dst_off: u64,
+    src: [u8],
+    src_off: u64,
+    len: u64,
+) {
+    if len == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i + 128u64 <= len {
+        let v0 = std.simd.u8x32.load(src, src_off + i)
+        let v1 = std.simd.u8x32.load(src, src_off + i + 32u64)
+        let v2 = std.simd.u8x32.load(src, src_off + i + 64u64)
+        let v3 = std.simd.u8x32.load(src, src_off + i + 96u64)
+        std.simd.u8x32.store(v0, mut dst, dst_off + i)
+        std.simd.u8x32.store(v1, mut dst, dst_off + i + 32u64)
+        std.simd.u8x32.store(v2, mut dst, dst_off + i + 64u64)
+        std.simd.u8x32.store(v3, mut dst, dst_off + i + 96u64)
+        i += 128u64
+    }
+    while i + 32u64 <= len {
+        let v = std.simd.u8x32.load(src, src_off + i)
+        std.simd.u8x32.store(v, mut dst, dst_off + i)
+        i += 32u64
+    }
+    while i + 16u64 <= len {
+        let v = std.simd.u8x16.load(src, src_off + i)
+        std.simd.u8x16.store(v, mut dst, dst_off + i)
+        i += 16u64
+    }
+    while i < len {
+        dst[dst_off + i] = src[src_off + i]
+        i += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn raw_zero_bytes_simd(mut dst: [u8], dst_off: u64, len: u64) {
+    if len == 0u64 {
+        return
+    }
+    let z32 = std.simd.u8x32.splat(0u8)
+    let z16 = std.simd.u8x16.splat(0u8)
+    let i: u64 = 0u64
+    while i + 128u64 <= len {
+        std.simd.u8x32.store(z32, mut dst, dst_off + i)
+        std.simd.u8x32.store(z32, mut dst, dst_off + i + 32u64)
+        std.simd.u8x32.store(z32, mut dst, dst_off + i + 64u64)
+        std.simd.u8x32.store(z32, mut dst, dst_off + i + 96u64)
+        i += 128u64
+    }
+    while i + 32u64 <= len {
+        std.simd.u8x32.store(z32, mut dst, dst_off + i)
+        i += 32u64
+    }
+    while i + 16u64 <= len {
+        std.simd.u8x16.store(z16, mut dst, dst_off + i)
+        i += 16u64
+    }
+    while i < len {
+        dst[dst_off + i] = 0u8
+        i += 1u64
+    }
+}
+
+// Copies guest memory into Local Store; unmapped source bytes read as zero.
+@inline(always)
+@overflow(wrap)
+priv fn raw_vm_copy_to_ls(
+    vm: ps3_vm.GuestVm,
+    src_ea: u32,
+    mut ls: [u8],
+    lsa_off: u64,
+    len: u64,
+) {
+    if len == 0u64 {
+        return
+    }
+    let rem = len
+    let cur = src_ea
+    let dst = lsa_off
+    while rem > 0u64 {
+        let ci = (cur >> ps3_vm.VM_CHUNK_SHIFT).to_u64()
+        let off = (cur & ps3_vm.VM_CHUNK_MASK).to_u64()
+        let avail = ps3_vm.VM_CHUNK_SIZE - off
+        let n = if rem < avail { rem } else { avail }
+        let slot = vm.page_dir[ci]
+        if slot >= 0i32 {
+            let chunk = vm.chunks[slot.to_u64()].view_of()
+            raw_copy_bytes_simd(mut ls, dst, chunk, off, n)
+        } else {
+            raw_zero_bytes_simd(mut ls, dst, n)
+        }
+        cur = cur + n.to_u32()
+        dst = dst + n
+        rem = rem - n
+    }
+}
+
+// Copies Local Store into guest memory, allocating chunks as needed and
+// invalidating any reservation line touched by the written range.
+@inline(always)
+@overflow(wrap)
+priv fn raw_vm_write_from_ls(
+    mut vm: ps3_vm.GuestVm,
+    dst_ea: u32,
+    ls: [u8],
+    lsa_off: u64,
+    len: u64,
+) {
+    if len == 0u64 {
+        return
+    }
+    let rem = len
+    let cur = dst_ea
+    let src = lsa_off
+    while rem > 0u64 {
+        let ci = (cur >> ps3_vm.VM_CHUNK_SHIFT).to_u64()
+        let off = (cur & ps3_vm.VM_CHUNK_MASK).to_u64()
+        let avail = ps3_vm.VM_CHUNK_SIZE - off
+        let n = if rem < avail { rem } else { avail }
+        let slot = vm.ensure_chunk(ci)
+        let chunk = vm.chunks[slot].items.slice_mut(off, off + n)
+        raw_copy_bytes_simd(mut chunk, 0u64, ls, src, n)
+        if vm.reservation_valid {
+            let res_line = vm.reservation_addr & 0xFFFFFF80u32
+            let first_line = cur & 0xFFFFFF80u32
+            let last_addr = (cur + n.to_u32()).wrapping_sub(1u32)
+            let last_line = last_addr & 0xFFFFFF80u32
+            let hit = if first_line <= last_line {
+                res_line >= first_line && res_line <= last_line
+            } else {
+                res_line >= first_line || res_line <= last_line
+            }
+            if hit {
+                vm.reservation_valid = false
+                vm.reservation_epoch = vm.reservation_epoch + 1u64
+            }
+        }
+        cur = cur + n.to_u32()
+        src = src + n
+        rem = rem - n
+    }
+}
+
 // Compute the true on-disk span of a 32-bit big-endian SPU ELF image.
 // Returns 0 if `bytes` is not a valid 32-bit BE ELF header.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_elf_image_size(bytes: [u8]) -> u64 {
     let max_avail = bytes.len()
@@ -56,6 +207,7 @@ pub fn spu_elf_image_size(bytes: [u8]) -> u64 {
 // Load a 32-bit Big-Endian SPU ELF directly into `spu.ls`.
 // Copies each PT_LOAD segment to its p_vaddr, zero-fills BSS (p_memsz - p_filesz),
 // sets `spu.pc = e_entry`, and returns `.Ok(e_entry)` on success.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn load_spu_elf_bytes(mut spu: ps3_cpu_state.SpuContext, bytes: [u8]) -> Result<u32, i32> {
     let img_sz = bytes.len()
@@ -94,12 +246,9 @@ pub fn load_spu_elf_bytes(mut spu: ps3_cpu_state.SpuContext, bytes: [u8]) -> Res
         if p_offset + p_filesz > img_sz {
             return .Err(ps3_core.CELL_ENOEXEC)
         }
-        for k in 0u64..p_filesz {
-            spu.ls[p_vaddr + k] = bytes[p_offset + k]
-        }
-        for k in p_filesz..p_memsz {
-            spu.ls[p_vaddr + k] = 0u8
-        }
+        let ls_view = spu.ls.items.slice_mut(0u64, ps3_cpu_state.SPU_LS_SIZE)
+        raw_copy_bytes_simd(mut ls_view, p_vaddr, bytes, p_offset, p_filesz)
+        raw_zero_bytes_simd(mut ls_view, p_vaddr + p_filesz, p_memsz - p_filesz)
     }
 
     if e_entry.to_u64() >= ps3_cpu_state.SPU_LS_SIZE {
@@ -113,6 +262,7 @@ pub fn load_spu_elf_bytes(mut spu: ps3_cpu_state.SpuContext, bytes: [u8]) -> Res
 // Workload Fingerprint & Registry (port of spu_workload.c)
 // ============================================================================
 
+@budget(max_heap_allocs: 0)
 pub fn spu_workload_fingerprint(bytes: [u8]) -> u64 {
     ps3_core.fnv1a_64(bytes)
 }
@@ -244,6 +394,7 @@ pub const SPU_STOP_THREAD_EXIT: u32 = 0x0102u32
 pub const SPU_STOP_GROUP_EXIT: u32 = 0x0101u32
 pub const SPU_STOP_RECEIVE_EVENT: u32 = 0x0110u32
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_lifted_thread_setup(
     mut spu: ps3_cpu_state.SpuContext,
@@ -263,6 +414,7 @@ pub fn spu_lifted_thread_setup(
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn spu_classify_stop(spu: ps3_cpu_state.SpuContext) -> SpuLiftedThreadResult {
     if (spu.status & ps3_cpu_state.SPU_STATUS_STOPPED_BY_HALT) != 0u32 {
         return SpuLiftedThreadResult {
@@ -300,6 +452,7 @@ pub fn spu_classify_stop(spu: ps3_cpu_state.SpuContext) -> SpuLiftedThreadResult
 // Raw SPU MMIO Window Manager (port of spu_raw.c)
 // ============================================================================
 
+@inline(always)
 @overflow(wrap)
 priv fn spu_in_mbox_free(count: u32) -> u32 {
     if count >= ps3_cpu_state.SPU_IN_MBOX_HW_DEPTH {
@@ -309,11 +462,13 @@ priv fn spu_in_mbox_free(count: u32) -> u32 {
     }
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_mbox_status_word(out_n: u32, in_n: u32, intr_n: u32) -> u32 {
     (out_n & 0xFFu32) | ((spu_in_mbox_free(in_n) & 0xFFu32) << 8u32) | ((intr_n & 0xFFu32) << 16u32)
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_raw_is_reg(ea: u32) -> bool {
     let off = ea - SPU_RAW_BASE
@@ -418,7 +573,6 @@ pub fn RawSpuManager.get_int_mask(mgr: RawSpuManager, id: u32) -> Result<u32, i3
     .Ok(mgr.slots[id.to_u64()].int_mask)
 }
 
-@overflow(wrap)
 pub fn RawSpuManager.set_int_stat(mut mgr: RawSpuManager, id: u32, clear_bits: u32) -> i32 {
     if id >= SPU_RAW_COUNT { return ps3_core.CELL_EINVAL }
     let s = mgr.slots[id.to_u64()].int_stat
@@ -426,7 +580,6 @@ pub fn RawSpuManager.set_int_stat(mut mgr: RawSpuManager, id: u32, clear_bits: u
     ps3_core.CELL_OK
 }
 
-@overflow(wrap)
 pub fn RawSpuManager.get_int_stat(mgr: RawSpuManager, id: u32) -> Result<u32, i32> {
     if id >= SPU_RAW_COUNT { return .Err(ps3_core.CELL_EINVAL) }
     let idx = id.to_u64()
@@ -462,13 +615,11 @@ pub fn RawSpuManager.image_load_from_vm(
         let max_sz = ps3_cpu_state.SPU_LS_SIZE.to_u32() - lsa
         let sz = if raw_size > max_sz { max_sz } else { raw_size }
         if seg_type == 1u32 && src != 0u32 {
-            for k in 0u32..sz {
-                mgr.slots[idx].ctx.ls[(lsa + k).to_u64()] = vm.read_u8(src + k)
-            }
+            let ls_view = mgr.slots[idx].ctx.ls.items.slice_mut(0u64, ps3_cpu_state.SPU_LS_SIZE)
+            raw_vm_copy_to_ls(vm, src, mut ls_view, lsa.to_u64(), sz.to_u64())
         } else if seg_type == 2u32 {
-            for k in 0u32..sz {
-                mgr.slots[idx].ctx.ls[(lsa + k).to_u64()] = 0u8
-            }
+            let ls_view = mgr.slots[idx].ctx.ls.items.slice_mut(0u64, ps3_cpu_state.SPU_LS_SIZE)
+            raw_zero_bytes_simd(mut ls_view, lsa.to_u64(), sz.to_u64())
         }
     }
     mgr.slots[idx].npc = entry
@@ -476,6 +627,7 @@ pub fn RawSpuManager.image_load_from_vm(
     ps3_core.CELL_OK
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn raw_slot_index(ea: u32) -> Option<(u64, u32)> {
     let off = ea - SPU_RAW_BASE
@@ -509,9 +661,8 @@ pub fn RawSpuManager.reg_store(
             let cmd = val & 0xFFFFu32
             if (cmd & 0x40u32) != 0u32 {
                 // GET: EA -> LS
-                for k in 0u32..sz {
-                    mgr.slots[idx].ctx.ls[(lsa + k).to_u64()] = vm.read_u8(dma_ea + k)
-                }
+                let ls_view = mgr.slots[idx].ctx.ls.items.slice_mut(0u64, ps3_cpu_state.SPU_LS_SIZE)
+                raw_vm_copy_to_ls(vm, dma_ea, mut ls_view, lsa.to_u64(), sz.to_u64())
                 let r: u32 = 0u32
                 let nruns = mgr.slots[idx].get_runs
                 while r < nruns && mgr.slots[idx].get_hi[r.to_u64()] != lsa {
@@ -526,9 +677,13 @@ pub fn RawSpuManager.reg_store(
                 }
             } else if (cmd & 0x20u32) != 0u32 {
                 // PUT: LS -> EA
-                for k in 0u32..sz {
-                    vm.write_u8(dma_ea + k, mgr.slots[idx].ctx.ls[(lsa + k).to_u64()])
-                }
+                raw_vm_write_from_ls(
+                    mut vm,
+                    dma_ea,
+                    mgr.slots[idx].ctx.ls.view_of(),
+                    lsa.to_u64(),
+                    sz.to_u64(),
+                )
             }
             mgr.slots[idx].mfc_class_cmd = 0u32
         }

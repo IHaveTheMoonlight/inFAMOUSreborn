@@ -408,6 +408,7 @@ s32 cellSync2SemaphoreAcquire(CellSync2Semaphore* sem, u32 count,
     Sync2SemInternal* s = (Sync2SemInternal*)sem;
     if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&s->initialized)))
         return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+    if (count == 0u) return CELL_OK;
 
 #ifdef _WIN32
     DWORD ms = (timeoutUsec == 0) ? INFINITE : (DWORD)(timeoutUsec / 1000);
@@ -417,22 +418,23 @@ s32 cellSync2SemaphoreAcquire(CellSync2Semaphore* sem, u32 count,
         if (rc != WAIT_OBJECT_0) return CELL_SYNC2_ERROR_STAT;
     }
 #else
-    int have_dl = 0;
-    struct timespec ts = { 0, 0 };
-    for (u32 i = 0; i < count; i++) {
-        if (timeoutUsec == 0) {
+    if (timeoutUsec == 0) {
+        for (u32 i = 0; i < count; i++)
             ps3_sem_wait(&s->sem);
-        } else {
-            if (ps3_sem_trywait(&s->sem) == 0)
-                continue;
-            if (!have_dl) {
-                ts = sync2_deadline_usec(CLOCK_REALTIME, timeoutUsec);
-                have_dl = 1;
-            }
-            if (ps3_sem_timedwait(&s->sem, &ts) != 0) {
-                if (errno == ETIMEDOUT) return CELL_SYNC2_ERROR_TIMEDOUT;
-                return CELL_SYNC2_ERROR_STAT;
-            }
+        return CELL_OK;
+    }
+    int have_dl = 0;
+    struct timespec ts;
+    for (u32 i = 0; i < count; i++) {
+        if (ps3_sem_trywait(&s->sem) == 0)
+            continue;
+        if (!have_dl) {
+            ts = sync2_deadline_usec(CLOCK_REALTIME, timeoutUsec);
+            have_dl = 1;
+        }
+        if (ps3_sem_timedwait(&s->sem, &ts) != 0) {
+            if (errno == ETIMEDOUT) return CELL_SYNC2_ERROR_TIMEDOUT;
+            return CELL_SYNC2_ERROR_STAT;
         }
     }
 #endif
@@ -446,6 +448,20 @@ s32 cellSync2SemaphoreTryAcquire(CellSync2Semaphore* sem, u32 count)
     Sync2SemInternal* s = (Sync2SemInternal*)sem;
     if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&s->initialized)))
         return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+    if (count == 0u) return CELL_OK;
+
+    if (count == 1u) {
+#ifdef _WIN32
+        DWORD rc = WaitForSingleObject(s->sem, 0);
+        if (rc == WAIT_OBJECT_0) return CELL_OK;
+        return (rc == WAIT_TIMEOUT) ? CELL_SYNC2_ERROR_BUSY
+                                    : CELL_SYNC2_ERROR_STAT;
+#else
+        if (ps3_sem_trywait(&s->sem) == 0) return CELL_OK;
+        return (errno == EAGAIN) ? CELL_SYNC2_ERROR_BUSY
+                                 : CELL_SYNC2_ERROR_STAT;
+#endif
+    }
 
     for (u32 i = 0; i < count; i++) {
 #ifdef _WIN32
@@ -474,8 +490,11 @@ s32 cellSync2SemaphoreRelease(CellSync2Semaphore* sem, u32 count)
     if (count > 0)
         ReleaseSemaphore(s->sem, (LONG)count, NULL);
 #else
-    for (u32 i = 0; i < count; i++)
+    if (count == 1u)
         ps3_sem_post(&s->sem);
+    else if (count > 1u)
+        for (u32 i = 0; i < count; i++)
+            ps3_sem_post(&s->sem);
 #endif
 
     return CELL_OK;
@@ -574,10 +593,16 @@ s32 cellSync2QueuePush(CellSync2Queue* queue, const void* data,
 
 #ifdef _WIN32
     EnterCriticalSection(&q->cs);
-    DWORD ms = (timeoutUsec == 0) ? INFINITE : (DWORD)(timeoutUsec / 1000);
+    DWORD ms = INFINITE;
+    int have_ms = 0;
     u32 c = SYNC2_LOAD_REL(&q->count);
     while (c >= depth) {
         q->pushWaiters++;
+        if (!have_ms) {
+            if (timeoutUsec != 0)
+                ms = (DWORD)(timeoutUsec / 1000);
+            have_ms = 1;
+        }
         BOOL ok = SleepConditionVariableCS(&q->notFull, &q->cs, ms);
         q->pushWaiters--;
         if (!ok) {
@@ -598,7 +623,7 @@ s32 cellSync2QueuePush(CellSync2Queue* queue, const void* data,
 #else
     pthread_mutex_lock(&q->mtx);
     int have_dl = 0;
-    struct timespec ts = { 0, 0 };
+    struct timespec ts;
     u32 c = SYNC2_LOAD_REL(&q->count);
     while (c >= depth) {
         q->pushWaiters++;
@@ -648,7 +673,7 @@ s32 cellSync2QueueTryPush(CellSync2Queue* queue, const void* data)
         return CELL_SYNC2_ERROR_OVERFLOW;
 
 #ifdef _WIN32
-    if (!TryEnterCriticalSection(&q->cs))
+    if (SYNC2_UNLIKELY(!TryEnterCriticalSection(&q->cs)))
         return CELL_SYNC2_ERROR_BUSY;
 
     u32 c = SYNC2_LOAD_REL(&q->count);
@@ -666,7 +691,7 @@ s32 cellSync2QueueTryPush(CellSync2Queue* queue, const void* data)
     if (q->popWaiters) WakeConditionVariable(&q->notEmpty);
     LeaveCriticalSection(&q->cs);
 #else
-    if (pthread_mutex_trylock(&q->mtx) != 0)
+    if (SYNC2_UNLIKELY(pthread_mutex_trylock(&q->mtx) != 0))
         return CELL_SYNC2_ERROR_BUSY;
 
     u32 c = SYNC2_LOAD_REL(&q->count);
@@ -702,10 +727,16 @@ s32 cellSync2QueuePop(CellSync2Queue* queue, void* data,
 
 #ifdef _WIN32
     EnterCriticalSection(&q->cs);
-    DWORD ms = (timeoutUsec == 0) ? INFINITE : (DWORD)(timeoutUsec / 1000);
+    DWORD ms = INFINITE;
+    int have_ms = 0;
     u32 c = SYNC2_LOAD_REL(&q->count);
     while (c == 0u) {
         q->popWaiters++;
+        if (!have_ms) {
+            if (timeoutUsec != 0)
+                ms = (DWORD)(timeoutUsec / 1000);
+            have_ms = 1;
+        }
         BOOL ok = SleepConditionVariableCS(&q->notEmpty, &q->cs, ms);
         q->popWaiters--;
         if (!ok) {
@@ -726,7 +757,7 @@ s32 cellSync2QueuePop(CellSync2Queue* queue, void* data,
 #else
     pthread_mutex_lock(&q->mtx);
     int have_dl = 0;
-    struct timespec ts = { 0, 0 };
+    struct timespec ts;
     u32 c = SYNC2_LOAD_REL(&q->count);
     while (c == 0u) {
         q->popWaiters++;
@@ -776,7 +807,7 @@ s32 cellSync2QueueTryPop(CellSync2Queue* queue, void* data)
         return CELL_SYNC2_ERROR_EMPTY;
 
 #ifdef _WIN32
-    if (!TryEnterCriticalSection(&q->cs))
+    if (SYNC2_UNLIKELY(!TryEnterCriticalSection(&q->cs)))
         return CELL_SYNC2_ERROR_BUSY;
 
     u32 c = SYNC2_LOAD_REL(&q->count);
@@ -794,7 +825,7 @@ s32 cellSync2QueueTryPop(CellSync2Queue* queue, void* data)
     if (q->pushWaiters) WakeConditionVariable(&q->notFull);
     LeaveCriticalSection(&q->cs);
 #else
-    if (pthread_mutex_trylock(&q->mtx) != 0)
+    if (SYNC2_UNLIKELY(pthread_mutex_trylock(&q->mtx) != 0))
         return CELL_SYNC2_ERROR_BUSY;
 
     u32 c = SYNC2_LOAD_REL(&q->count);

@@ -161,14 +161,40 @@ static inline __attribute__((always_inline)) float eB_rcp_exact_clamped(float a)
     return eB_rcp_core(bits, a);
 }
 
+/* Exact rcp for the segment lengths produced by eB_sqrt_d2_exact: either +0
+ * (degenerate segment, rare fallback) or a positive normal in [~2^-63, ~2^64]
+ * whose frest exponent is always inside the [33,244] fast range. */
+static inline __attribute__((always_inline)) float eB_rcp_len_clamped(float a) {
+    uint32_t bits; memcpy(&bits, &a, 4);
+    const uint32_t exp = (bits >> 23) & 0xFFu;
+    /* Out-of-range (zero/degenerate or unexpected) path preserves raw rcp result
+     * with the same xfq the callers applied before. */
+    if (__builtin_expect(exp < 64u || exp > 191u, 0)) {
+        return eB_xfq1(eB_rcp_core(bits, a));
+    }
+    const uint32_t rexp = 253u - exp;
+    const uint32_t est_u = (rexp << 23) |
+        (spu_frest_fraction_lut[(bits >> 18) & 0x1Fu] & 0x7FFFFFu);
+    const uint32_t base_bits = est_u & 0xFFFFFC00u;
+    float base; memcpy(&base, &base_bits, 4);
+    const uint32_t sb = (rexp - 32u) << 23;
+    float scale; memcpy(&scale, &sb, 4);
+    const float step = (float)(est_u & 0x3FFu) * scale;
+    const float fy = (float)(bits & 0x7FFFFu);
+    const float y = eB_mulsub_unfused(step, fy, base);
+    const float err = eB_fnms1(y, a, 1.0f);
+    return eB_fma1(err, y, y);
+}
+
 /* Core exact sqrt for an already xfq-clamped input ax. */
 static inline __attribute__((always_inline)) float eB_sqrt_ax(float ax) {
     uint32_t k_min = 0x00800000u;
     float f_min; memcpy(&f_min, &k_min, 4);
     if (__builtin_expect(!(ax > f_min), 0)) return 0.0f;
     uint32_t bits; memcpy(&bits, &ax, 4);
+    /* ax > f_min guarantees a positive normal exponent in [1,254]. */
     uint32_t exp = (bits >> 23) & 0xFFu;
-    uint32_t rexp = (exp == 0u) ? 0xFFu : (190u - (exp + 1u) / 2u);
+    uint32_t rexp = 190u - (exp + 1u) / 2u;
     uint32_t est_u = (rexp << 23) | (spu_frsqest_fraction_lut[(bits >> 18) & 0x3Fu] & 0x7FFFFFu);
     /* For 1 <= exp <= 254, rexp is in [63,189] so spu_nk_fi_exact always takes
      * its [33,244] fast path (no branch/slow path, y is finite, no xfq needed). */
@@ -369,10 +395,10 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F650(spu_context* ctx) {
         float py_x = eB_xfq1(fy);
         off += 8u;
 
-        /* Iteration 0 (may have non-zero frac). */
-        const float frac = t_sx - eB_xfq1(floor_f);
-        const float frac_x = eB_xfq1(frac);
-        float rem  = dist;
+        /* floor_f and frac are already finite in xfq range. */
+        const float frac = t_sx - floor_f;
+        const float frac_x = frac;
+        float rem  = d_x;
         {
             eB_rd_f32x2_raw(ls + off, &fx, &fy);
             off += 8u;
@@ -383,11 +409,11 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F650(spu_context* ctx) {
             px_x = nx_x; py_x = ny_x;
             const float d2 = eB_d2_unfused(dx, dy);
             const float seg_len = eB_sqrt_d2_exact(d2);
-            const float seg_left = eB_xfq1(1.0f - frac_x) * seg_len;
-            const float rem_old = eB_xfq1(rem);
-            const float inv_len = eB_rcp_exact_clamped(seg_len);
-            rem = rem_old - eB_xfq1(seg_left);
-            const float pos = eB_fma1(eB_xfq1(inv_len), rem_old, frac_x);
+            const float seg_left = (1.0f - frac_x) * seg_len;
+            const float rem_old = d_x;
+            const float inv_len = eB_rcp_len_clamped(seg_len);
+            rem = rem_old - seg_left;
+            const float pos = eB_fma1(inv_len, rem_old, frac_x);
             const float pos_x = eB_xfq1(pos);
             if (1.0f > pos_x) {
                 ctx->gpr[3] = spu__fst(_mm_set1_ps(pos_x + (float)idx));
@@ -407,9 +433,9 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F650(spu_context* ctx) {
             const float d2 = eB_d2_unfused(dx, dy);
             const float seg_len = eB_sqrt_d2_exact(d2);
             const float rem_old = eB_xfq1(rem);
-            const float inv_len = eB_rcp_exact_clamped(seg_len);
+            const float inv_len = eB_rcp_len_clamped(seg_len);
             rem = rem_old - seg_len;
-            const float pos = eB_fma1(eB_xfq1(inv_len), rem_old, 0.0f);
+            const float pos = eB_fma1(inv_len, rem_old, 0.0f);
             const float pos_x = eB_xfq1(pos);
             if (1.0f > pos_x) {
                 ctx->gpr[3] = spu__fst(_mm_set1_ps(pos_x + (float)idx));
@@ -425,7 +451,7 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F650(spu_context* ctx) {
             idx = count - 2;
             frac = 1.0f;
         } else {
-            frac = t_sx - eB_xfq1(floor_f);
+            frac = t_sx - floor_f;
         }
         if (idx < 0) {
             ctx->gpr[3] = spu_il(0);
@@ -438,11 +464,11 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F650(spu_context* ctx) {
         float px_x = eB_xfq1(fx);
         float py_x = eB_xfq1(fy);
         off -= 8u;
-        float rem = dist;
+        float rem = d_x;
 
-        /* Iteration 0 (may have frac != 1.0f). */
+        /* Iteration 0 (may have frac != 1.0f); floor_f/frac are already finite in xfq range. */
         {
-            const float frac_x = eB_xfq1(frac);
+            const float frac_x = frac;
             eB_rd_f32x2_raw(ls + off, &fx, &fy);
             off -= 8u;
             const float nx_x = eB_xfq1(fx);
@@ -452,11 +478,11 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F650(spu_context* ctx) {
             px_x = nx_x; py_x = ny_x;
             const float d2 = eB_d2_unfused(dx, dy);
             const float seg_len = eB_sqrt_d2_exact(d2);
-            const float rem_old = eB_xfq1(rem);
-            const float inv_len = eB_rcp_exact_clamped(seg_len);
+            const float rem_old = d_x;
+            const float inv_len = eB_rcp_len_clamped(seg_len);
             const float seg_used = frac_x * seg_len;
-            rem = rem_old - eB_xfq1(seg_used);
-            const float pos = eB_fma1(eB_xfq1(inv_len), rem_old, frac_x);
+            rem = rem_old - seg_used;
+            const float pos = eB_fma1(inv_len, rem_old, frac_x);
             const float pos_x = eB_xfq1(pos);
             if (!(0.0f > pos_x)) {
                 ctx->gpr[3] = spu__fst(_mm_set1_ps(pos_x + (float)idx));
@@ -476,9 +502,9 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F650(spu_context* ctx) {
             const float d2 = eB_d2_unfused(dx, dy);
             const float seg_len = eB_sqrt_d2_exact(d2);
             const float rem_old = eB_xfq1(rem);
-            const float inv_len = eB_rcp_exact_clamped(seg_len);
+            const float inv_len = eB_rcp_len_clamped(seg_len);
             rem = rem_old - seg_len;
-            const float pos = eB_fma1(eB_xfq1(inv_len), rem_old, 1.0f);
+            const float pos = eB_fma1(inv_len, rem_old, 1.0f);
             const float pos_x = eB_xfq1(pos);
             if (!(0.0f > pos_x)) {
                 ctx->gpr[3] = spu__fst(_mm_set1_ps(pos_x + (float)idx));

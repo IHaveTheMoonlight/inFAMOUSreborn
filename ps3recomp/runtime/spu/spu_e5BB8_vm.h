@@ -101,17 +101,22 @@ static inline __attribute__((always_inline)) uint16_t e5_f32_fp16(float f) {
     return spu_nk_f32_to_fp16_u16(u);
 }
 
-/* Exact SPU 92E8 (scalar f32 -> fp16 u16). */
+/* Exact SPU 92E8 (scalar f32 -> fp16 u16), branchless for all inputs. */
 static inline __attribute__((always_inline)) uint16_t e5_92E8_u16(float f) {
     uint32_t u; memcpy(&u, &f, 4);
     const uint32_t sign = (u >> 16) & 0x8000u;
     const uint32_t exp8 = (u >> 23) & 0xFFu;
     const uint32_t mant = (u >> 13) & 0x03FFu;
-    if (exp8 == 0u) return (uint16_t)(sign | mant);
     int32_t e = (int32_t)exp8 - 112;
-    if (e > 31) e = 31;
-    else if (e <= 0) e = 1;
-    return (uint16_t)(sign | ((uint32_t)(e & 31) << 10) | mant);
+    e = (e <= 0) ? 1 : e;
+    e = (e > 31) ? 31 : e;
+    const uint32_t nz_mask = 0u - (uint32_t)(exp8 != 0u);
+    return (uint16_t)(sign | (((uint32_t)e << 10) & nz_mask) | mant);
+}
+
+/* Outlined cold fi path (est exponent outside the [33,244] fast range). */
+static __attribute__((noinline)) float e5_rcp_fi_slow(uint32_t bits, uint32_t est_u) {
+    return spu_nk_fi_exact(bits, est_u);
 }
 
 /* Exact 1-lane SPU frest + fi + 1 NR step for 1.0f / a. */
@@ -126,7 +131,24 @@ static inline __attribute__((always_inline)) float e5_rcp_exact(float a) {
         uint32_t rexp = (exp >= 253u) ? 0u : (253u - exp);
         est_u = sign | (rexp << 23) | (spu_frest_fraction_lut[(bits >> 18) & 0x1Fu] & 0x7FFFFFu);
     }
-    float y0 = spu_nk_fi_exact(bits, est_u);
+    const uint32_t est_exp = (est_u >> 23) & 0xFFu;
+    float y0;
+    if (__builtin_expect(est_exp >= 33u && est_exp <= 244u, 1)) {
+        const uint32_t base_bits = est_u & 0xFFFFFC00u;
+        float base; memcpy(&base, &base_bits, 4);
+        const uint32_t sb = (est_exp - 32u) << 23;
+        float scale; memcpy(&scale, &sb, 4);
+        float step = (float)(est_u & 0x3FFu) * scale;
+        const float fy = (float)(bits & 0x7FFFFu);
+        if (base < 0.0f) step = -step;
+        __m128 prod = _mm_mul_ss(_mm_set_ss(step), _mm_set_ss(fy));
+#if defined(__GNUC__)
+        __asm__("" : "+x"(prod));
+#endif
+        y0 = _mm_cvtss_f32(_mm_sub_ss(_mm_set_ss(base), prod));
+    } else {
+        y0 = e5_rcp_fi_slow(bits, est_u);
+    }
     float err = e5_fnms1(y0, a, 1.0f);
     return e5_fma1(err, y0, y0);
 }
@@ -366,7 +388,9 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
         }
         const int32_t life_ticks = prev_life_ticks;
         const __m128i q0_raw = _mm_loadu_si128((const __m128i*)(ls + r84m));
-        const int32_t birth_t = (int32_t)__builtin_bswap32((uint32_t)_mm_extract_epi32(q0_raw, 3));
+        /* q_pos_raw has already byte-swapped lane 3, so its raw bits are birth_t. */
+        const __m128 q_pos_raw = _mm_castsi128_ps(_mm_shuffle_epi8(q0_raw, bswap4));
+        const int32_t birth_t = (int32_t)_mm_extract_epi32(_mm_castps_si128(q_pos_raw), 3);
         if ((int32_t)((uint32_t)life_ticks + (uint32_t)birth_t) <= cur_time) {
             goto next_particle;
         }
@@ -380,8 +404,7 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
         r86_off = (r86_off + 32u) & SPU_LS_MASK;
         r112++;
 
-        /* Load pos (x,y,z,z) matching r96/r91/r92/r97 shuffle (lane 3 = z). */
-        const __m128 q_pos_raw = _mm_castsi128_ps(_mm_shuffle_epi8(q0_raw, bswap4));
+        /* Unpack pos (x,y,z,z) matching r96/r91/r92/r97 shuffle (lane 3 = z). */
         const __m128 v_pos = _mm_shuffle_ps(q_pos_raw, q_pos_raw, _MM_SHUFFLE(2, 2, 1, 0));
 
         /* Transform velocity by (m0, m1, m2, m3) and integrate position. */

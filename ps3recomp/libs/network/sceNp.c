@@ -12,6 +12,128 @@
 #include <stdint.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write*: guest EA -> host, byte-swapped */
 
+/* Portable SIMD selection for fixed profile copies and teardown zeroing:
+ * x86-64 SSE2/SSE4.1/AVX2, ARM64 NEON, or the portable word-wise fallback. */
+#if (defined(__aarch64__) || defined(_M_ARM64)) && \
+    (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(_M_ARM64))
+#  if defined(_MSC_VER)
+#    include <arm64_neon.h>
+#  else
+#    include <arm_neon.h>
+#  endif
+#  define NP_HAVE_NEON 1
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#  include <immintrin.h>
+#  if defined(__AVX2__)
+#    define NP_HAVE_AVX2 1
+#  endif
+#  if defined(__SSE2__) || defined(_M_X64) || \
+      (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#    define NP_HAVE_SSE2 1
+#  endif
+#endif
+
+#if defined(_MSC_VER)
+#  define NP_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#  define NP_NOINLINE __attribute__((noinline))
+#else
+#  define NP_NOINLINE
+#endif
+
+static NP_NOINLINE void np_zero_bytes(void* dst, size_t n)
+{
+    uint8_t* p = (uint8_t*)dst;
+#if defined(NP_HAVE_AVX2)
+    {
+        const __m256i z = _mm256_setzero_si256();
+        while (n >= 32) {
+            _mm256_storeu_si256((__m256i*)(void*)p, z);
+            p += 32; n -= 32;
+        }
+    }
+#endif
+#if defined(NP_HAVE_SSE2)
+    {
+        const __m128i z = _mm_setzero_si128();
+        while (n >= 16) {
+            _mm_storeu_si128((__m128i*)(void*)p, z);
+            p += 16; n -= 16;
+        }
+    }
+#elif defined(NP_HAVE_NEON)
+    {
+        const uint8x16_t z = vdupq_n_u8(0);
+        while (n >= 16) {
+            vst1q_u8(p, z);
+            p += 16; n -= 16;
+        }
+    }
+#else
+    while (n >= 8) {
+        uint64_t z = 0;
+        memcpy(p, &z, sizeof(z));
+        p += 8; n -= 8;
+    }
+#endif
+    if (n >= 8) {
+        uint64_t z = 0;
+        memcpy(p, &z, sizeof(z));
+        p += 8; n -= 8;
+    }
+    if (n >= 4) {
+        uint32_t z = 0;
+        memcpy(p, &z, sizeof(z));
+        p += 4; n -= 4;
+    }
+    if (n) memset(p, 0, n);
+}
+
+static NP_NOINLINE void np_copy_bytes(void* dst, const void* src, size_t n)
+{
+    uint8_t* d = (uint8_t*)dst;
+    const uint8_t* s = (const uint8_t*)src;
+#if defined(NP_HAVE_AVX2)
+    while (n >= 32) {
+        _mm256_storeu_si256((__m256i*)(void*)d,
+                            _mm256_loadu_si256((const __m256i*)(const void*)s));
+        d += 32; s += 32; n -= 32;
+    }
+#endif
+#if defined(NP_HAVE_SSE2)
+    while (n >= 16) {
+        _mm_storeu_si128((__m128i*)(void*)d,
+                         _mm_loadu_si128((const __m128i*)(const void*)s));
+        d += 16; s += 16; n -= 16;
+    }
+#elif defined(NP_HAVE_NEON)
+    while (n >= 16) {
+        vst1q_u8(d, vld1q_u8(s));
+        d += 16; s += 16; n -= 16;
+    }
+#else
+    while (n >= 8) {
+        uint64_t t;
+        memcpy(&t, s, sizeof(t));
+        memcpy(d, &t, sizeof(t));
+        d += 8; s += 8; n -= 8;
+    }
+#endif
+    if (n >= 8) {
+        uint64_t t;
+        memcpy(&t, s, sizeof(t));
+        memcpy(d, &t, sizeof(t));
+        d += 8; s += 8; n -= 8;
+    }
+    if (n >= 4) {
+        uint32_t t;
+        memcpy(&t, s, sizeof(t));
+        memcpy(d, &t, sizeof(t));
+        d += 4; s += 4; n -= 4;
+    }
+    if (n) memcpy(d, s, n);
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 #  define NP_LOAD_RLX32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
 #  define NP_STORE_RLX32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
@@ -122,18 +244,18 @@ void sceNpSetFakeUsername(const char* username)
         const char* src = GUEST_PTR(username, const char*);
         if (src) {
             size_t n = strnlen(src, SCE_NP_ONLINEID_MAX_LENGTH);
-            memset(s_fake_username, 0, sizeof(s_fake_username));
-            memcpy(s_fake_username, src, n);
+            np_zero_bytes(s_fake_username, sizeof(s_fake_username));
+            np_copy_bytes(s_fake_username, src, n);
 
-            memset(&s_fake_online_id, 0, sizeof(s_fake_online_id));
-            memcpy(s_fake_online_id.data, s_fake_username, n);
-            memset(&s_fake_np_id, 0, sizeof(s_fake_np_id));
-            memcpy(s_fake_np_id.handle.data, s_fake_username, n);
-            memset(&s_fake_online_name, 0, sizeof(s_fake_online_name));
-            memcpy(s_fake_online_name.data, s_fake_username, n);
-            memset(&s_fake_user_info, 0, sizeof(s_fake_user_info));
-            memcpy(s_fake_user_info.npId.handle.data, s_fake_username, n);
-            memcpy(s_fake_user_info.onlineName.data, s_fake_username, n);
+            np_zero_bytes(&s_fake_online_id, sizeof(s_fake_online_id));
+            np_copy_bytes(s_fake_online_id.data, s_fake_username, n);
+            np_zero_bytes(&s_fake_np_id, sizeof(s_fake_np_id));
+            np_copy_bytes(s_fake_np_id.handle.data, s_fake_username, n);
+            np_zero_bytes(&s_fake_online_name, sizeof(s_fake_online_name));
+            np_copy_bytes(s_fake_online_name.data, s_fake_username, n);
+            np_zero_bytes(&s_fake_user_info, sizeof(s_fake_user_info));
+            np_copy_bytes(s_fake_user_info.npId.handle.data, s_fake_username, n);
+            np_copy_bytes(s_fake_user_info.onlineName.data, s_fake_username, n);
         }
     }
 }

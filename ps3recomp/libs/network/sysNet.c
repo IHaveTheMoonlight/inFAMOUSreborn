@@ -54,6 +54,118 @@
 #include <string.h>
 #include <stdlib.h>
 
+/* Portable SIMD selection for fixed copies, zeroing and 32-bit byte swaps:
+ * x86-64 SSE2/SSSE3/SSE4.1/AVX2, ARM64 NEON, or the portable word-wise
+ * fallback below. */
+#if (defined(__aarch64__) || defined(_M_ARM64)) && \
+    (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(_M_ARM64))
+#  if defined(_MSC_VER)
+#    include <arm64_neon.h>
+#  else
+#    include <arm_neon.h>
+#  endif
+#  define SYSNET_HAVE_NEON 1
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#  include <immintrin.h>
+#  if defined(__AVX2__)
+#    define SYSNET_HAVE_AVX2 1
+#  endif
+#  if defined(__SSE4_1__) || defined(__SSSE3__)
+#    define SYSNET_HAVE_SSSE3 1
+#  endif
+#  if defined(__SSE2__) || defined(_M_X64) || \
+      (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#    define SYSNET_HAVE_SSE2 1
+#  endif
+#endif
+
+static inline void sysnet_zero128(void* dst)
+{
+    uint8_t* p = (uint8_t*)dst;
+#if defined(SYSNET_HAVE_AVX2)
+    const __m256i z = _mm256_setzero_si256();
+    _mm256_storeu_si256((__m256i*)(void*)(p +  0), z);
+    _mm256_storeu_si256((__m256i*)(void*)(p + 32), z);
+    _mm256_storeu_si256((__m256i*)(void*)(p + 64), z);
+    _mm256_storeu_si256((__m256i*)(void*)(p + 96), z);
+#elif defined(SYSNET_HAVE_SSE2)
+    const __m128i z = _mm_setzero_si128();
+    _mm_storeu_si128((__m128i*)(void*)(p +   0), z);
+    _mm_storeu_si128((__m128i*)(void*)(p +  16), z);
+    _mm_storeu_si128((__m128i*)(void*)(p +  32), z);
+    _mm_storeu_si128((__m128i*)(void*)(p +  48), z);
+    _mm_storeu_si128((__m128i*)(void*)(p +  64), z);
+    _mm_storeu_si128((__m128i*)(void*)(p +  80), z);
+    _mm_storeu_si128((__m128i*)(void*)(p +  96), z);
+    _mm_storeu_si128((__m128i*)(void*)(p + 112), z);
+#elif defined(SYSNET_HAVE_NEON)
+    const uint8x16_t z = vdupq_n_u8(0);
+    vst1q_u8(p +   0, z);
+    vst1q_u8(p +  16, z);
+    vst1q_u8(p +  32, z);
+    vst1q_u8(p +  48, z);
+    vst1q_u8(p +  64, z);
+    vst1q_u8(p +  80, z);
+    vst1q_u8(p +  96, z);
+    vst1q_u8(p + 112, z);
+#else
+    memset(p, 0, 128);
+#endif
+}
+
+static inline void sysnet_store_be_words(uint8_t* dst, const uint32_t* src,
+                                         uint32_t nwords)
+{
+    uint32_t w = 0;
+#if defined(SYSNET_HAVE_AVX2)
+    {
+        const __m256i sh = _mm256_setr_epi8(
+            3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+            3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+        for (; w + 8u <= nwords; w += 8u) {
+            __m256i v = _mm256_loadu_si256(
+                (const __m256i*)(const void*)(src + w));
+            _mm256_storeu_si256((__m256i*)(void*)(dst + (size_t)w * 4u),
+                                _mm256_shuffle_epi8(v, sh));
+        }
+    }
+#endif
+#if defined(SYSNET_HAVE_SSSE3)
+    {
+        const __m128i sh = _mm_setr_epi8(
+            3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+        for (; w + 4u <= nwords; w += 4u) {
+            __m128i v = _mm_loadu_si128(
+                (const __m128i*)(const void*)(src + w));
+            _mm_storeu_si128((__m128i*)(void*)(dst + (size_t)w * 4u),
+                             _mm_shuffle_epi8(v, sh));
+        }
+    }
+#elif defined(SYSNET_HAVE_SSE2)
+    {
+        for (; w + 4u <= nwords; w += 4u) {
+            __m128i v = _mm_loadu_si128(
+                (const __m128i*)(const void*)(src + w));
+            v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
+            v = _mm_shufflelo_epi16(v, _MM_SHUFFLE(2, 3, 0, 1));
+            v = _mm_shufflehi_epi16(v, _MM_SHUFFLE(2, 3, 0, 1));
+            _mm_storeu_si128((__m128i*)(void*)(dst + (size_t)w * 4u), v);
+        }
+    }
+#elif defined(SYSNET_HAVE_NEON)
+    {
+        for (; w + 4u <= nwords; w += 4u) {
+            uint8x16_t v = vld1q_u8((const uint8_t*)(const void*)(src + w));
+            vst1q_u8(dst + (size_t)w * 4u, vrev32q_u8(v));
+        }
+    }
+#endif
+    for (; w < nwords; w++) {
+        uint32_t be = ps3_bswap32(src[w]);
+        memcpy(dst + (size_t)w * 4u, &be, sizeof(be));
+    }
+}
+
 extern void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*));
 
 #define EA(p) ((uint32_t)(uintptr_t)(p))
@@ -246,19 +358,31 @@ static void write_sockaddr(uint32_t ea, uint32_t len_ea, const struct sockaddr_i
     if (len_ea) vm_write32(len_ea, 16);
 }
 
+/* Two-digit lookup keeps the four inlined IPv4 octet formatters tiny and
+ * division-free for 0..99 (and q=1..2 for the 100..255 lead digit). */
+static const char k_dec_pairs[] =
+    "00010203040506070809"
+    "10111213141516171819"
+    "20212223242526272829"
+    "30313233343536373839"
+    "40414243444546474849"
+    "50515253545556575859"
+    "60616263646566676869"
+    "70717273747576777879"
+    "80818283848586878889"
+    "90919293949596979899";
+
 static inline char* fmt_u8_dec(char* dst, uint32_t v)
 {
     if (v >= 100u) {
         uint32_t q = v / 100u;
         v -= q * 100u;
         *dst++ = (char)('0' + q);
-        uint32_t d = v / 10u;
-        *dst++ = (char)('0' + d);
-        *dst++ = (char)('0' + (v - d * 10u));
+        memcpy(dst, &k_dec_pairs[v * 2u], 2);
+        dst += 2;
     } else if (v >= 10u) {
-        uint32_t d = v / 10u;
-        *dst++ = (char)('0' + d);
-        *dst++ = (char)('0' + (v - d * 10u));
+        memcpy(dst, &k_dec_pairs[v * 2u], 2);
+        dst += 2;
     } else {
         *dst++ = (char)('0' + v);
     }
@@ -925,14 +1049,10 @@ static void write_fdset(uint32_t ea, const uint32_t* words, uint32_t nwords,
         return;
     }
     uint8_t* dst = vm_ptr8(ea);
-    memset(dst, 0, 128);
+    sysnet_zero128(dst);
     if (any_set && words) {
-        for (uint32_t w = 0; w < nwords; w++) {
-            if (words[w]) {
-                uint32_t be = ps3_bswap32(words[w]);
-                memcpy(dst + w * 4, &be, 4);
-            }
-        }
+        uint32_t n = nwords > 32u ? 32u : nwords;
+        sysnet_store_be_words(dst, words, n);
     }
 }
 

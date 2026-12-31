@@ -22,6 +22,117 @@
 /* HLE args arrive as guest effective addresses; translate before deref. */
 #define GUEST_PTR(p, T) ((T)((p) ? (void*)(vm_base + (uint32_t)(uintptr_t)(p)) : (void*)0))
 
+/* Portable SIMD selection for guest copy/zero and flag byte swaps: x86-64
+ * SSE2/SSE4.1/AVX2, ARM64 NEON, or the portable word-wise fallback below. */
+#if (defined(__aarch64__) || defined(_M_ARM64)) && \
+    (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(_M_ARM64))
+#  if defined(_MSC_VER)
+#    include <arm64_neon.h>
+#  else
+#    include <arm_neon.h>
+#  endif
+#  define TROPHY_HAVE_NEON 1
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#  include <immintrin.h>
+#  if defined(__AVX2__)
+#    define TROPHY_HAVE_AVX2 1
+#  endif
+#  if defined(__AVX2__) || defined(__SSE4_1__) || defined(__SSSE3__)
+#    define TROPHY_HAVE_SSSE3 1
+#  endif
+#  if defined(__SSE2__) || defined(_M_X64) || \
+      (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#    define TROPHY_HAVE_SSE2 1
+#  endif
+#endif
+
+static inline void trophy_zero_bytes(void* dst, size_t n)
+{
+    uint8_t* p = (uint8_t*)dst;
+#if defined(TROPHY_HAVE_AVX2)
+    {
+        const __m256i z = _mm256_setzero_si256();
+        while (n >= 32) {
+            _mm256_storeu_si256((__m256i*)(void*)p, z);
+            p += 32; n -= 32;
+        }
+    }
+#endif
+#if defined(TROPHY_HAVE_SSE2)
+    {
+        const __m128i z = _mm_setzero_si128();
+        while (n >= 16) {
+            _mm_storeu_si128((__m128i*)(void*)p, z);
+            p += 16; n -= 16;
+        }
+    }
+#elif defined(TROPHY_HAVE_NEON)
+    {
+        const uint8x16_t z = vdupq_n_u8(0);
+        while (n >= 16) {
+            vst1q_u8(p, z);
+            p += 16; n -= 16;
+        }
+    }
+#else
+    while (n >= 8) {
+        uint64_t z = 0;
+        memcpy(p, &z, sizeof(z));
+        p += 8; n -= 8;
+    }
+#endif
+    if (n >= 8) {
+        uint64_t z = 0;
+        memcpy(p, &z, sizeof(z));
+        p += 8; n -= 8;
+    }
+    if (n >= 4) {
+        uint32_t z = 0;
+        memcpy(p, &z, sizeof(z));
+        p += 4; n -= 4;
+    }
+    if (n) memset(p, 0, n);
+}
+
+static inline void trophy_zero16(void* dst)
+{
+    uint8_t* p = (uint8_t*)dst;
+#if defined(TROPHY_HAVE_SSE2)
+    _mm_storeu_si128((__m128i*)(void*)p, _mm_setzero_si128());
+#elif defined(TROPHY_HAVE_NEON)
+    vst1q_u8(p, vdupq_n_u8(0));
+#else
+    uint64_t z = 0;
+    memcpy(p, &z, sizeof(z));
+    memcpy(p + 8, &z, sizeof(z));
+#endif
+}
+
+/* Store four host-order 32-bit bitmap words as guest big-endian. */
+static inline void trophy_store_be16(uint8_t* dst, const uint32_t* bits)
+{
+#if defined(TROPHY_HAVE_SSSE3)
+    const __m128i sh = _mm_setr_epi8(
+        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    __m128i v = _mm_loadu_si128((const __m128i*)(const void*)bits);
+    _mm_storeu_si128((__m128i*)(void*)dst, _mm_shuffle_epi8(v, sh));
+#elif defined(TROPHY_HAVE_SSE2)
+    __m128i v = _mm_loadu_si128((const __m128i*)(const void*)bits);
+    v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
+    v = _mm_shufflelo_epi16(v, _MM_SHUFFLE(2, 3, 0, 1));
+    v = _mm_shufflehi_epi16(v, _MM_SHUFFLE(2, 3, 0, 1));
+    _mm_storeu_si128((__m128i*)(void*)dst, v);
+#elif defined(TROPHY_HAVE_NEON)
+    uint8x16_t v = vld1q_u8((const uint8_t*)(const void*)bits);
+    vst1q_u8(dst, vrev32q_u8(v));
+#else
+    for (u32 w = 0; w < 4u; w++) {
+        u32 be = ps3_bswap32(bits[w]);
+        memcpy(dst + w * 4u, &be, sizeof(be));
+    }
+#endif
+}
+
 #ifdef _WIN32
 #include <direct.h>
 #include <io.h>
@@ -191,6 +302,12 @@ typedef struct {
 /* ID zero is the firmware invalid sentinel; retain all four usable slots. */
 static TrophyContext s_contexts[SCE_NP_TROPHY_MAX_CONTEXTS + 1];
 static TrophyHandle  s_handles[SCE_NP_TROPHY_MAX_HANDLES + 1];
+
+/* Constant default game details: one bulk copy replaces a 1172-byte memset
+ * followed by per-field stores and string copies. */
+static const SceNpTrophyGameDetails k_default_trophy_game_details = {
+    32u, 1u, 2u, 8u, 21u, "PS3 Game", "Trophy set"
+};
 
 static inline int trophy_valid_context(s32 context)
 {
@@ -420,8 +537,8 @@ s32 sceNpTrophyInit(void* poolPtr, u32 poolSize, u32 containerId, u64 options)
     if (TROPHY_LOAD_RLX32(&s_trophy_initialized))
         return SCE_NP_TROPHY_ERROR_ALREADY_INITIALIZED;
 
-    memset(s_contexts, 0, sizeof(s_contexts));
-    memset(s_handles, 0, sizeof(s_handles));
+    trophy_zero_bytes(s_contexts, sizeof(s_contexts));
+    trophy_zero_bytes(s_handles, sizeof(s_handles));
     TROPHY_STORE_RLX32(&s_trophy_initialized, 1);
     return CELL_OK;
 }
@@ -440,8 +557,8 @@ s32 sceNpTrophyTerm(void)
             trophy_save(&s_contexts[i]);
     }
 
-    memset(s_contexts, 0, sizeof(s_contexts));
-    memset(s_handles, 0, sizeof(s_handles));
+    trophy_zero_bytes(s_contexts, sizeof(s_contexts));
+    trophy_zero_bytes(s_handles, sizeof(s_handles));
     TROPHY_STORE_RLX32(&s_trophy_initialized, 0);
     return CELL_OK;
 }
@@ -469,7 +586,7 @@ s32 sceNpTrophyCreateContext(SceNpTrophyContext* context,
 
     for (s32 i = 1; i <= SCE_NP_TROPHY_MAX_CONTEXTS; i++) {
         if (!s_contexts[i].in_use) {
-            memset(&s_contexts[i], 0, sizeof(TrophyContext));
+            trophy_zero_bytes(&s_contexts[i], sizeof(TrophyContext));
             s_contexts[i].in_use = 1;
             s_contexts[i].commId = *commId_h;
             s_contexts[i].total_trophies = SCE_NP_TROPHY_MAX_NUM_TROPHIES;
@@ -656,14 +773,8 @@ s32 sceNpTrophyGetGameInfo(SceNpTrophyContext context,
     data = GUEST_PTR(data, SceNpTrophyGameData*);
 
     if (details) {
-        memset(details, 0, sizeof(SceNpTrophyGameDetails));
-        details->numTrophies = 32; /* default trophy set */
-        details->numPlatinum = 1;
-        details->numGold     = 2;
-        details->numSilver   = 8;
-        details->numBronze   = 21;
-        memcpy(details->title, "PS3 Game", sizeof("PS3 Game"));
-        memcpy(details->description, "Trophy set", sizeof("Trophy set"));
+        memcpy(details, &k_default_trophy_game_details,
+               sizeof(SceNpTrophyGameDetails));
     }
 
     if (data) {
@@ -718,7 +829,7 @@ s32 sceNpTrophyGetTrophyInfo(SceNpTrophyContext context,
     }
 
     if (data) {
-        memset(data, 0, sizeof(SceNpTrophyData));
+        trophy_zero16(data);
         data->trophyId = (u32)trophyId;
         data->unlocked = (u8)trophy_is_unlocked(ctx, (u32)trophyId);
         data->timestamp = ctx->unlock_time[trophyId];
@@ -810,14 +921,10 @@ s32 sceNpTrophyGetTrophyUnlockState(SceNpTrophyContext context,
                       !trophy_state_reserved(flags_ea, count_ea))) {
         const u32* bits = ctx->unlocked_bits;
         u8* dst = vm_ptr8(flags_ea);
-        if (TROPHY_LIKELY((bits[0] | bits[1] | bits[2] | bits[3]) == 0u)) {
-            memset(dst, 0, 16);
-        } else {
-            for (u32 w = 0; w < (SCE_NP_TROPHY_MAX_NUM_TROPHIES / 32); w++) {
-                u32 be = ps3_bswap32(bits[w]);
-                memcpy(dst + w * 4u, &be, 4);
-            }
-        }
+        if (TROPHY_LIKELY((bits[0] | bits[1] | bits[2] | bits[3]) == 0u))
+            trophy_zero16(dst);
+        else
+            trophy_store_be16(dst, bits);
         u32 total_be = ps3_bswap32(ctx->total_trophies);
         memcpy(vm_ptr8(count_ea), &total_be, sizeof(total_be));
         return CELL_OK;

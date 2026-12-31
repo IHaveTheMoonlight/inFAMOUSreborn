@@ -32,6 +32,7 @@ namespace infamous_recompiled
 // ----------------------------------------------------------------------------
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_spurs_stamp_and_zero_done(
     mut vm: [u8],
     ptrs_ea: u32,
@@ -93,6 +94,7 @@ pub fn native_spurs_stamp_and_zero_done(
 // ----------------------------------------------------------------------------
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_spurs_scan_done_window(
     vm: [u8],
     done_ea: u32,
@@ -102,7 +104,7 @@ pub fn native_spurs_scan_done_window(
     let n = job_count.to_u64()
     let all_done = (n << 32u64) | n
     let done_off = done_ea.to_u64()
-    if done_off + n > vm.len() { return all_done }
+    if done_off > vm.len() || vm.len() - done_off < n { return all_done }
 
     let mut_i = start_idx.to_u64()
     if mut_i > n { mut_i = n }
@@ -169,6 +171,7 @@ pub fn native_spurs_scan_done_window(
 // ----------------------------------------------------------------------------
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_spurs_topo_pack_chain(
     mut vm: [u8],
     slot_jobs_ea: u32,
@@ -315,17 +318,19 @@ pub fn native_spurs_find_next_ready(
     active_count: u32,
     cur_r28: i32,
 ) -> u64 {
+    let vm_len = vm.len()
+    let done_off = done_ea.to_u64()
+    let ids_off = ids_ea.to_u64()
+    let active64 = active_count.to_u64()
     if start_idx < 0i32
         || start_idx >= end_idx
         || end_idx.to_u32() > active_count
-        || done_ea.to_u64() + active_count.to_u64() > vm.len()
-        || ids_ea.to_u64() + active_count.to_u64() * 4u64 > vm.len() {
+        || done_off > vm_len || vm_len - done_off < active64
+        || ids_off > vm_len || vm_len - ids_off < active64 * 4u64 {
         return ((cur_r28.to_u32().to_u64()) << 32u64)
             | (end_idx.to_u32().to_u64())
     }
 
-    let done_off = done_ea.to_u64()
-    let ids_off = ids_ea.to_u64()
     let zero16 = std.simd.u8x16.splat(0u8)
     let r28 = cur_r28
     let idx = start_idx

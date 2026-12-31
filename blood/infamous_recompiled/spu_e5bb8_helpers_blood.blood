@@ -38,7 +38,7 @@ priv const E5BB8H_GPR5_W0: u64 = 20u64
 // ----------------------------------------------------------------------------
 
 // Exact SPU xfloat clamp (spu__xfq): exponent 255 is clamped to +-FLT_MAX.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn e5bb8h_xfq_bits(u: u32) -> u32 {
     if (u & 0x7F800000u32) == 0x7F800000u32 {
@@ -49,7 +49,7 @@ priv fn e5bb8h_xfq_bits(u: u32) -> u32 {
 }
 
 // Branchless 4-lane form of the same clamp (bit-exact across all u32 patterns).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn e5bb8h_xfq_u32x4(v: simd<u32, 4>) -> simd<u32, 4> {
     let exp_mask = std.simd.u32x4.splat(0x7F800000u32)
@@ -60,7 +60,7 @@ priv fn e5bb8h_xfq_u32x4(v: simd<u32, 4>) -> simd<u32, 4> {
     std.simd.u32x4.select(is_inf, clamped, v)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn e5bb8h_f32x4_to_u32x4(v: simd<f32, 4>) -> simd<u32, 4> {
     let a = std.simd.f32x4.to_array(v)
@@ -72,7 +72,7 @@ priv fn e5bb8h_f32x4_to_u32x4(v: simd<f32, 4>) -> simd<u32, 4> {
     ])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn e5bb8h_u32x4_to_f32x4(v: simd<u32, 4>) -> simd<f32, 4> {
     let a = std.simd.u32x4.to_array(v)
@@ -87,7 +87,7 @@ priv fn e5bb8h_u32x4_to_f32x4(v: simd<u32, 4>) -> simd<f32, 4> {
 // C `(int32_t)float` on the reference x86 host (cvttss2si): truncate toward
 // zero; NaN and out-of-int32-range values produce INT32_MIN (0x80000000).
 // Blood's std.f32.to_i32 saturates instead, so guard the out-of-range cases.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn e5bb8h_f32_to_i32_cvtt(x: f32) -> i32 {
     if x >= -2147483648.0f32 && x < 2147483648.0f32 {
@@ -99,7 +99,7 @@ priv fn e5bb8h_f32_to_i32_cvtt(x: f32) -> i32 {
 
 // 3x FP16 bit patterns -> 4x FP32 bit patterns (lane 3 is zero).
 // Matches spu_nk_e5BB8_9888 / spu_nk_e5BB8_9390 bit-for-bit.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn e5bb8h_f16x3_to_f32_bits_x4(h0: u16, h1: u16, h2: u16) -> simd<u32, 4> {
     let h = std.simd.u32x4.from_array([
@@ -119,7 +119,7 @@ priv fn e5bb8h_f16x3_to_f32_bits_x4(h0: u16, h1: u16, h2: u16) -> simd<u32, 4> {
 
 // 4x FP32 bit patterns -> 4x FP16 bit patterns (low 16 bits of each lane).
 // Matches spu_nk_e5BB8_9640 / spu_nk_f32_to_fp16_u16 bit-for-bit.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn e5bb8h_f32x4_to_fp16_bits_x4(vu: simd<u32, 4>) -> simd<u32, 4> {
     let sign = (vu >> std.simd.u32x4.splat(16u32)) & std.simd.u32x4.splat(0x8000u32)
@@ -145,7 +145,7 @@ priv fn e5bb8h_f32x4_to_fp16_bits_x4(vu: simd<u32, 4>) -> simd<u32, 4> {
 }
 
 // Big-endian u16 read/write with per-byte Local Store wrap.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn e5bb8h_ls_read_u16_be_wrapped(ls: [u8], addr: u32) -> u16 {
     let hi = ls[(addr & E5BB8H_LS_MASK).to_u64()].to_u32()
@@ -153,7 +153,7 @@ priv fn e5bb8h_ls_read_u16_be_wrapped(ls: [u8], addr: u32) -> u16 {
     ((hi << 8u32) | lo).to_u16()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn e5bb8h_ls_write_u16_be_wrapped(mut ls: [u8], addr: u32, value: u16) {
     let v = value.to_u32()
@@ -163,7 +163,7 @@ priv fn e5bb8h_ls_write_u16_be_wrapped(mut ls: [u8], addr: u32, value: u16) {
 
 // Store one SPU quadword of f32 lanes in big-endian word order at the
 // 16-byte-aligned Local Store address (matches spu_nk_st_f4/_raw).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn e5bb8h_ls_store_f32x4_be(mut ls: [u8], addr: u32, v: simd<f32, 4>) {
     let off = (addr & E5BB8H_LS_ALIGN16_MASK).to_u64()
@@ -178,7 +178,7 @@ priv fn e5bb8h_ls_store_f32x4_be(mut ls: [u8], addr: u32, v: simd<f32, 4>) {
 // 1. spu_nk_e5BB8_9390 -- scalar FP16 -> FP32 bits in r3.w0
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn spu_nk_e5BB8_9390(mut ls: [u8], mut gpr: [u32]) {
@@ -197,7 +197,7 @@ pub fn spu_nk_e5BB8_9390(mut ls: [u8], mut gpr: [u32]) {
 // 2. spu_nk_e5BB8_9888 -- unpack 3x BE FP16 at LS[r3] -> vec3 FP32 in r3
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn spu_nk_e5BB8_9888(mut ls: [u8], mut gpr: [u32]) {
@@ -227,7 +227,7 @@ pub fn spu_nk_e5BB8_9888(mut ls: [u8], mut gpr: [u32]) {
 // 3. spu_nk_e5BB8_9640 -- pack vec3 FP32 in r4 -> 3x BE FP16 at LS[r3]
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn spu_nk_e5BB8_9640(mut ls: [u8], mut gpr: [u32]) {
@@ -257,7 +257,7 @@ pub fn spu_nk_e5BB8_9640(mut ls: [u8], mut gpr: [u32]) {
 // 4. spu_nk_e5BB8_8E30 -- axis-angle (r4, r5.w0) -> 4x4 rotation at LS[r3]
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn spu_nk_e5BB8_8E30(mut ls: [u8], mut gpr: [u32]) {

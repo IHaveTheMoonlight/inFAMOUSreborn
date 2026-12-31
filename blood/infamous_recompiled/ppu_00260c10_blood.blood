@@ -138,25 +138,25 @@ pub const PPU00260C10_QPREP_OUT_WORDS: u64 = 4u64
 // Private byte / SIMD helpers
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu00260c10_range_ok(vm: [u8], ea: u32, len: u64) -> bool {
     ea.to_u64() + len <= vm.len()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu00260c10_load_be32(vm: [u8], ea: u32) -> u32 {
     std.bytes.load_u32_be(vm, ea.to_u64())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu00260c10_store_be32(mut vm: [u8], ea: u32, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu00260c10_load_be_f32x4(vm: [u8], ea: u32) -> simd<f32, 4> {
     let off = ea.to_u64()
@@ -168,7 +168,7 @@ priv fn ppu00260c10_load_be_f32x4(vm: [u8], ea: u32) -> simd<f32, 4> {
     ])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu00260c10_store_be_f32x4(mut vm: [u8], ea: u32, value: simd<f32, 4>) {
     let lanes = std.simd.f32x4.to_array(value)
@@ -179,14 +179,14 @@ priv fn ppu00260c10_store_be_f32x4(mut vm: [u8], ea: u32, value: simd<f32, 4>) {
     std.bytes.store_u32_be_slice(mut vm, off + 12u64, std.f32.to_bits(lanes[3]))
 }
 
-@inline
+@inline(always)
 priv fn ppu00260c10_splat_lane(v: simd<f32, 4>, lane: u64) -> simd<f32, 4> {
     std.simd.f32x4.splat(std.simd.f32x4.lane(v, lane))
 }
 
 // Exact VMX multiply-add used throughout the lifted block:
 //   add(mul(a, b), c)   (never fused)
-@inline
+@inline(always)
 priv fn ppu00260c10_madd(
     a: simd<f32, 4>,
     b: simd<f32, 4>,

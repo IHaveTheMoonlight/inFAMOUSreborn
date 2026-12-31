@@ -15,46 +15,23 @@ pub fn lifted_spu_count() -> u64 {
     7306u64
 }
 
+@budget(max_heap_allocs: 0)
 pub fn dispatch_ppu_lifted(addr: u32, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> bool {
-    if addr == 0x0047B898u32 {
-        ppu_native_0047B898(mut ctx, vm)
-        return true
+    match addr {
+        0x0047B898u32 => { ppu_native_0047B898(mut ctx, vm); true }
+        0x004D3EC0u32 => { ppu_native_004D3EC0(mut ctx, mut vm); true }
+        0x00369118u32 => { ppu_native_00369118(mut ctx, mut vm); true }
+        0x003559D0u32 => { ppu_native_003559D0(mut ctx, mut vm); true }
+        0x0041D028u32 => { ppu_native_0041D028(mut ctx, vm); true }
+        0x004BCB70u32 => { ppu_native_004BCB70(mut ctx, mut vm); true }
+        0x004A1068u32 => { ppu_native_004A1068(mut ctx, mut vm); true }
+        0x00337030u32 => { ppu_native_00337030(mut ctx, vm); true }
+        0x00385700u32 => { ppu_native_00385700(mut ctx, mut vm); true }
+        _ => dispatch_lifted_func(addr, mut ctx, mut vm),
     }
-    if addr == 0x004D3EC0u32 {
-        ppu_native_004D3EC0(mut ctx, mut vm)
-        return true
-    }
-    if addr == 0x00369118u32 {
-        ppu_native_00369118(mut ctx, mut vm)
-        return true
-    }
-    if addr == 0x003559D0u32 {
-        ppu_native_003559D0(mut ctx, mut vm)
-        return true
-    }
-    if addr == 0x0041D028u32 {
-        ppu_native_0041D028(mut ctx, vm)
-        return true
-    }
-    if addr == 0x004BCB70u32 {
-        ppu_native_004BCB70(mut ctx, mut vm)
-        return true
-    }
-    if addr == 0x004A1068u32 {
-        ppu_native_004A1068(mut ctx, mut vm)
-        return true
-    }
-    if addr == 0x00337030u32 {
-        ppu_native_00337030(mut ctx, vm)
-        return true
-    }
-    if addr == 0x00385700u32 {
-        ppu_native_00385700(mut ctx, mut vm)
-        return true
-    }
-    dispatch_lifted_func(addr, mut ctx, mut vm)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn dispatch_spu_image_lifted(
     image_idx: u32,
     mut ctx: ps3_cpu_state.SpuContext,
@@ -63,25 +40,13 @@ pub fn dispatch_spu_image_lifted(
     target_pc: u32,
 ) -> bool {
     if image_idx == 8u32 {
-        if target_pc == 0x000028F0u32 {
-            let _ = pmwws_native_000028F0(mut ctx)
-            return true
-        }
-        if target_pc == 0x00002930u32 {
-            pmwws_native_00002930(mut ctx)
-            return true
-        }
-        if target_pc == 0x00002C60u32 {
-            let _ = pmwws_native_00002C60(mut ctx)
-            return true
-        }
-        if target_pc == 0x00002BF0u32 {
-            pmwws_native_00002BF0(mut ctx, mut rt, mut vm)
-            return true
-        }
-        if target_pc == 0x00002D40u32 {
-            pmwws_native_00002D40(mut ctx, mut rt, mut vm)
-            return true
+        match target_pc {
+            0x000028F0u32 => { let _ = pmwws_native_000028F0(mut ctx); return true }
+            0x00002930u32 => { pmwws_native_00002930(mut ctx); return true }
+            0x00002C60u32 => { let _ = pmwws_native_00002C60(mut ctx); return true }
+            0x00002BF0u32 => { pmwws_native_00002BF0(mut ctx, mut rt, mut vm); return true }
+            0x00002D40u32 => { pmwws_native_00002D40(mut ctx, mut rt, mut vm); return true }
+            _ => {}
         }
     }
     match image_idx {
@@ -98,6 +63,7 @@ pub fn dispatch_spu_image_lifted(
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn dispatch_spu0_lifted(
     mut ctx: ps3_cpu_state.SpuContext,
     mut rt: ps3_spu.SpuRuntimeState,

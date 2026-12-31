@@ -34,39 +34,39 @@ pub const PPU_002039A0_OOB: i32 = -1i32
 // Shared portable guest-memory helpers
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0020_range_ok(vm_len: u64, ea: u32, size: u64) -> bool {
     ea.to_u64() + size <= vm_len
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0020_load_be32(vm: [u8], ea: u32) -> u32 {
     std.bytes.load_u32_be(vm, ea.to_u64())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0020_store_be32(mut vm: [u8], ea: u32, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0020_load_be64(vm: [u8], ea: u32) -> u64 {
     std.bytes.load_u64_be(vm, ea.to_u64())
 }
 
 // ppc_sraw(low32, 0x16): arithmetic shift right by 22, returning int32.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0020_sraw22(value_low32: u32) -> i32 {
     value_low32.to_i32() >> 22i32
 }
 
 // rlwinm((sraw + 1), 6, 0, 25) == ((sraw + 1) << 6) & 0xFFFFFFC0 (u32 wrap).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0020_index_offset(sraw_value: i32) -> u32 {
     ((sraw_value.to_u32() + 1u32) << 6u32) & 0xFFFFFFC0u32
@@ -74,40 +74,37 @@ priv fn ppu0020_index_offset(sraw_value: i32) -> u32 {
 
 // Preflight the four aligned 16-byte vector chunks used by both vector-copy
 // kernels.  Chunk addresses wrap at 32 bits exactly like the lifted stores.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0020_copy_ok(vm_len: u64, dst_aligned: u32, src_aligned: u32) -> bool {
-    let chunk: u32 = 0u32
-    while chunk < 4u32 {
-        let byte_off = chunk << 4u32
-        if !ppu0020_range_ok(vm_len, src_aligned + byte_off, 16u64) {
-            return false
-        }
-        if !ppu0020_range_ok(vm_len, dst_aligned + byte_off, 16u64) {
-            return false
-        }
-        chunk += 1u32
-    }
-    true
+    ppu0020_range_ok(vm_len, src_aligned, 16u64)
+        && ppu0020_range_ok(vm_len, src_aligned + 0x10u32, 16u64)
+        && ppu0020_range_ok(vm_len, src_aligned + 0x20u32, 16u64)
+        && ppu0020_range_ok(vm_len, src_aligned + 0x30u32, 16u64)
+        && ppu0020_range_ok(vm_len, dst_aligned, 16u64)
+        && ppu0020_range_ok(vm_len, dst_aligned + 0x10u32, 16u64)
+        && ppu0020_range_ok(vm_len, dst_aligned + 0x20u32, 16u64)
+        && ppu0020_range_ok(vm_len, dst_aligned + 0x30u32, 16u64)
 }
 
 // Forward sequential copy of four aligned 16-byte vector chunks.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0020_copy_64_aligned(
     mut vm: [u8],
     dst_aligned: u32,
     src_aligned: u32,
 ) {
-    let chunk: u32 = 0u32
-    while chunk < 4u32 {
-        let byte_off = chunk << 4u32
-        let src_off = (src_aligned + byte_off).to_u64()
-        let dst_off = (dst_aligned + byte_off).to_u64()
-        let v = std.simd.u8x16.load(vm, src_off)
-        std.simd.u8x16.store(v, mut vm, dst_off)
-        chunk += 1u32
-    }
+    let s0 = src_aligned.to_u64()
+    let d0 = dst_aligned.to_u64()
+    let v0 = std.simd.u8x16.load(vm, s0)
+    std.simd.u8x16.store(v0, mut vm, d0)
+    let v1 = std.simd.u8x16.load(vm, s0 + 16u64)
+    std.simd.u8x16.store(v1, mut vm, d0 + 16u64)
+    let v2 = std.simd.u8x16.load(vm, s0 + 32u64)
+    std.simd.u8x16.store(v2, mut vm, d0 + 32u64)
+    let v3 = std.simd.u8x16.load(vm, s0 + 48u64)
+    std.simd.u8x16.store(v3, mut vm, d0 + 48u64)
 }
 
 // ============================================================================
@@ -149,6 +146,7 @@ pub fn native_ppu_00202d00_scan(
         return (false, 0u32, 0u32)
     }
     let count = ppu0020_load_be32(vm, count_ea)
+    let match_cap = matched_entries.len()
     if count.to_i32() <= 0i32 {
         return (true, 0u32, 0u32)
     }
@@ -172,7 +170,7 @@ pub fn native_ppu_00202d00_scan(
             return (false, 0u32, 0u32)
         }
         if vm[flag_ea.to_u64()] == 0u8 {
-            if matched.to_u64() >= matched_entries.len() {
+            if matched.to_u64() >= match_cap {
                 return (false, 0u32, 0u32)
             }
             matched_entries[matched.to_u64()] = entry_ea

@@ -90,61 +90,61 @@ priv const P2_CALL_R4_RLDICL_34: u32 = 0x3FFFFFFFu32
 // Small scalar / CR helpers (exact PPC wrapping semantics)
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_range_ok(vm: [u8], ea: u32, len: u64) -> bool {
     ea.to_u64() + len <= vm.len()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_align16(ea: u32) -> u32 {
     ea & 0xFFFFFFF0u32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_ld16(vm: [u8], ea: u32) -> u16 {
     std.bytes.load_u16_be(vm, ea.to_u64())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_ld32(vm: [u8], ea: u32) -> u32 {
     std.bytes.load_u32_be(vm, ea.to_u64())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_ld64(vm: [u8], ea: u32) -> u64 {
     std.bytes.load_u64_be(vm, ea.to_u64())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_st8(mut vm: [u8], ea: u32, value: u8) {
     vm[ea.to_u64()] = value
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_st16(mut vm: [u8], ea: u32, value: u16) {
     std.bytes.store_u16_be_slice(mut vm, ea.to_u64(), value)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_st32(mut vm: [u8], ea: u32, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_st64(mut vm: [u8], ea: u32, value: u64) {
     std.bytes.store_u64_be_slice(mut vm, ea.to_u64(), value)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_cr0_s32(a: i32, b: i32) -> u32 {
     if a < b {
@@ -156,7 +156,7 @@ priv fn p2_cr0_s32(a: i32, b: i32) -> u32 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_cr0_u32(a: u32, b: u32) -> u32 {
     if a < b {
@@ -168,7 +168,7 @@ priv fn p2_cr0_u32(a: u32, b: u32) -> u32 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_mask32(mb: u32, me: u32) -> u32 {
     let lo = 0xFFFFFFFFu32 >> mb
@@ -176,14 +176,14 @@ priv fn p2_mask32(mb: u32, me: u32) -> u32 {
     if mb <= me { lo & hi } else { lo | hi }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_rlwinm(rs: u32, sh: u32, mb: u32, me: u32) -> u32 {
     std.u32.rotate_left(rs, sh & 31u32) & p2_mask32(mb & 31u32, me & 31u32)
 }
 
 // Low 32 bits of `ppc_sraw(rs, 31)` (0 or 0xFFFFFFFF).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_sraw31_low(rs: u32) -> u32 {
     if (rs & 0x80000000u32) != 0u32 {
@@ -195,7 +195,7 @@ priv fn p2_sraw31_low(rs: u32) -> u32 {
 
 // Exact lifted `sraw(31) + xor + sub` low-word sequence used at loc_00223008:
 //   s = sraw(x, 31); r = s - (s ^ x)
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_abs_neg_low(x: u32) -> u32 {
     let s = p2_sraw31_low(x)
@@ -205,14 +205,14 @@ priv fn p2_abs_neg_low(x: u32) -> u32 {
 // Exact lifted `sraw(31) + xor + sub` low-word sequence used at loc_00223168
 // and loc_0022330C:
 //   s = sraw(x, 31); r = (s ^ x) - s
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_abs_low(x: u32) -> u32 {
     let s = p2_sraw31_low(x)
     (s ^ x).wrapping_sub(s)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_sign_extend32_to_u64(x: u32) -> u64 {
     x.to_i32().to_i64().to_u64()
@@ -220,7 +220,7 @@ priv fn p2_sign_extend32_to_u64(x: u32) -> u64 {
 
 // C `(float)(double)(float)bits` round-trip used when the lifted code loads a
 // single-precision value through a double FPR and stores it back as a single.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_f32_roundtrip_bits(bits: u32) -> u32 {
     std.f32.to_bits(std.f32.from_bits(bits).to_f64().to_f32())
@@ -230,19 +230,19 @@ priv fn p2_f32_roundtrip_bits(bits: u32) -> u32 {
 // Raw VMX vector helpers (4 guest big-endian 32-bit words per register)
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_raw_zero() -> simd<u32, 4> {
     std.simd.u32x4.splat(0u32)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_raw_splat(value: u32) -> simd<u32, 4> {
     std.simd.u32x4.splat(value)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_raw_be_lane(lane: u32, value: u32) -> simd<u32, 4> {
     let out: [u32; 4] = [0u32; 4]
@@ -256,7 +256,7 @@ priv fn p2_raw_be_lane(lane: u32, value: u32) -> simd<u32, 4> {
     std.simd.u32x4.from_array(out)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_raw_load(vm: [u8], ea: u32) -> simd<u32, 4> {
     let off = ea.to_u64()
@@ -268,7 +268,7 @@ priv fn p2_raw_load(vm: [u8], ea: u32) -> simd<u32, 4> {
     ])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_raw_store(mut vm: [u8], ea: u32, value: simd<u32, 4>) {
     let lanes = std.simd.u32x4.to_array(value)
@@ -281,7 +281,7 @@ priv fn p2_raw_store(mut vm: [u8], ea: u32, value: simd<u32, 4>) {
 
 // `v241_f(x)`: raw guest word -> float32 bit pattern (identity in raw-word
 // representation because each lane already stores the guest big-endian word).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_raw_to_f32(v: simd<u32, 4>) -> simd<f32, 4> {
     let lanes = std.simd.u32x4.to_array(v)
@@ -294,7 +294,7 @@ priv fn p2_raw_to_f32(v: simd<u32, 4>) -> simd<f32, 4> {
 }
 
 // `v241_i(x)`: float32 bit pattern -> raw guest word.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_raw_from_f32(v: simd<f32, 4>) -> simd<u32, 4> {
     let lanes = std.simd.f32x4.to_array(v)
@@ -307,7 +307,7 @@ priv fn p2_raw_from_f32(v: simd<f32, 4>) -> simd<u32, 4> {
 }
 
 // `v241_bs(x)`: byte-swap every 32-bit word.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_raw_bs(v: simd<u32, 4>) -> simd<u32, 4> {
     let lanes = std.simd.u32x4.to_array(v)
@@ -322,7 +322,7 @@ priv fn p2_raw_bs(v: simd<u32, 4>) -> simd<u32, 4> {
 // `v241_i(_mm_cvtepi32_ps(v241_bs(x)))`: the lifted byte swap turns the guest
 // big-endian word into a native signed integer equal to the raw lane value;
 // convert that signed 32-bit integer to float32 and return raw float bits.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_raw_int_to_f32(v: simd<u32, 4>) -> simd<u32, 4> {
     let lanes = std.simd.u32x4.to_array(v)
@@ -335,14 +335,14 @@ priv fn p2_raw_int_to_f32(v: simd<u32, 4>) -> simd<u32, 4> {
     p2_raw_from_f32(ints.to_f32())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_raw_splat_lane(v: simd<u32, 4>, lane: u64) -> simd<u32, 4> {
     let lanes = std.simd.u32x4.to_array(v)
     std.simd.u32x4.splat(lanes[lane])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_raw_unpacklo(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
     let av = std.simd.u32x4.to_array(a)
@@ -350,7 +350,7 @@ priv fn p2_raw_unpacklo(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
     std.simd.u32x4.from_array([av[0], bv[0], av[1], bv[1]])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_raw_unpackhi(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
     let av = std.simd.u32x4.to_array(a)
@@ -360,7 +360,7 @@ priv fn p2_raw_unpackhi(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
 
 // `_mm_alignr_epi8(a, b, k_lanes * 4)`: concatenate a:b, shift right by k
 // 32-bit lanes, keep the low 16 bytes.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_raw_mm_alignr(
     a: simd<u32, 4>,
@@ -387,14 +387,14 @@ priv fn p2_raw_mm_alignr(
 // sequence (lines 11071-11084):
 //   control bytes = {4,5,6,7, 8,9,10,11, 0,1,2,3, 4,5,6,7}
 // i.e. lane permutation [1, 2, 0, 1].
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_raw_vperm_1201(v: simd<u32, 4>) -> simd<u32, 4> {
     let lanes = std.simd.u32x4.to_array(v)
     std.simd.u32x4.from_array([lanes[1], lanes[2], lanes[0], lanes[1]])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_raw_and(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
     let av = std.simd.u32x4.to_array(a)
@@ -408,25 +408,25 @@ priv fn p2_raw_and(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
 }
 
 // Unfused vector arithmetic matching `v241_i(_mm_*_ps(v241_f(..), ..))`.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_vadd(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
     p2_raw_from_f32(std.simd.f32x4.add(p2_raw_to_f32(a), p2_raw_to_f32(b)))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_vsub(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
     p2_raw_from_f32(std.simd.f32x4.sub(p2_raw_to_f32(a), p2_raw_to_f32(b)))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_vdiv(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
     p2_raw_from_f32(std.simd.f32x4.div(p2_raw_to_f32(a), p2_raw_to_f32(b)))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_vmadd(
     a: simd<u32, 4>,
@@ -439,7 +439,7 @@ priv fn p2_vmadd(
     ))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_vmsub(
     a: simd<u32, 4>,
@@ -668,7 +668,7 @@ pub struct Ppu00222d30PrologueInfo {
     pub cr0: u32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_prologue_empty() -> Ppu00222d30PrologueInfo {
     Ppu00222d30PrologueInfo {
@@ -994,7 +994,7 @@ pub struct Ppu00222d30MatrixVectors {
     pub v18: simd<u32, 4>,
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_matrix_empty() -> Ppu00222d30MatrixVectors {
     Ppu00222d30MatrixVectors {
@@ -1142,7 +1142,7 @@ pub struct Ppu00222d30FallbackMatrix {
     pub v31: simd<u32, 4>,
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_fallback_empty() -> Ppu00222d30FallbackMatrix {
     Ppu00222d30FallbackMatrix {
@@ -1245,7 +1245,7 @@ pub struct Ppu00222d30Post0021c6f8Vectors {
     pub v0: simd<u32, 4>,
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_post1c_empty() -> Ppu00222d30Post0021c6f8Vectors {
     Ppu00222d30Post0021c6f8Vectors {
@@ -1350,7 +1350,7 @@ pub struct Ppu00222d30TransformResult {
     pub v31: simd<u32, 4>,
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_transform_empty() -> Ppu00222d30TransformResult {
     let z = p2_raw_zero()
@@ -1553,7 +1553,7 @@ pub struct Ppu00222d30LoopVectors {
     pub v31: simd<u32, 4>,
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_loop_vectors_empty() -> Ppu00222d30LoopVectors {
     let z = p2_raw_zero()
@@ -1588,7 +1588,7 @@ pub struct Ppu00222d30LoopSetup {
     pub vectors: Ppu00222d30LoopVectors,
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_loop_setup_empty() -> Ppu00222d30LoopSetup {
     Ppu00222d30LoopSetup {
@@ -1788,7 +1788,7 @@ pub struct Ppu00222d30NodePrepare {
     pub vectors: Ppu00222d30LoopVectors,
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_loop_vectors_copy(v: Ppu00222d30LoopVectors) -> Ppu00222d30LoopVectors {
     Ppu00222d30LoopVectors {
@@ -1811,7 +1811,7 @@ priv fn p2_loop_vectors_copy(v: Ppu00222d30LoopVectors) -> Ppu00222d30LoopVector
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p2_node_prepare_empty() -> Ppu00222d30NodePrepare {
     Ppu00222d30NodePrepare {

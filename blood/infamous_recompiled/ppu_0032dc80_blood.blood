@@ -66,38 +66,38 @@ namespace infamous_recompiled
 // Shared guest-memory, CR and PPC arithmetic helpers
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_in_range(vm: [u8], ea: u32, width: u64) -> bool {
     ea.to_u64() + width <= vm.len()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_ld32(vm: [u8], ea: u32) -> u32 {
     std.bytes.load_u32_be(vm, ea.to_u64())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_st32(mut vm: [u8], ea: u32, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_ld64(vm: [u8], ea: u32) -> u64 {
     std.bytes.load_u64_be(vm, ea.to_u64())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_st64(mut vm: [u8], ea: u32, value: u64) {
     std.bytes.store_u64_be_slice(mut vm, ea.to_u64(), value)
 }
 
 // PPC CR0 encoding for cmpwi value, 0 (LT = 8, GT = 4, EQ = 2).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_cr0_s32_zero(value: u32) -> u32 {
     if (value & 0x80000000u32) != 0u32 {
@@ -110,7 +110,7 @@ priv fn ppu0032_cr0_s32_zero(value: u32) -> u32 {
 }
 
 // PPC CR0 encoding for cmplwi a, b (unsigned: LT = 8, GT = 4, EQ = 2).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_cr_u32(a: u32, b: u32) -> u32 {
     if a < b {
@@ -122,7 +122,7 @@ priv fn ppu0032_cr_u32(a: u32, b: u32) -> u32 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_merge_cr0(cr: u32, cr0: u32) -> u32 {
     (cr & 0xFFFFFFF0u32) | (cr0 & 0xFu32)
@@ -132,7 +132,7 @@ priv fn ppu0032_merge_cr0(cr: u32, cr0: u32) -> u32 {
 //   r9  = size + align
 //   r29 = 0 - align
 //   r9  = (r9 - 1) & r29            (all 64-bit wrapping)
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_align_up_u64(size: u32, align: u32) -> u64 {
     let s = size.to_u64()
@@ -144,7 +144,7 @@ priv fn ppu0032_align_up_u64(size: u32, align: u32) -> u64 {
 //   r0 = (uint64_t)ppc_sraw((int32_t)size, 31)
 //   r9 = ((r0 ^ size) - r0) - 1
 // Also returns the XER CA bit written by sraw.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_sraw31_bits(size: u32) -> (u64, u32) {
     let negative = (size & 0x80000000u32) != 0u32
@@ -212,7 +212,7 @@ pub struct Ppu00361A30Result {
     pub out_lr: u32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_empty_00361a30() -> Ppu00361A30Result {
     Ppu00361A30Result {
@@ -371,7 +371,7 @@ pub struct Ppu00361B78Result {
     pub out_lr: u32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_empty_00361b78() -> Ppu00361B78Result {
     Ppu00361B78Result {
@@ -523,7 +523,7 @@ pub struct Ppu0032DB80Result {
     pub out_lr: u64
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_empty_0032db80() -> Ppu0032DB80Result {
     Ppu0032DB80Result {
@@ -721,7 +721,7 @@ pub struct Ppu0032DC80Result {
     pub out_lr: u32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_empty_0032dc80() -> Ppu0032DC80Result {
     Ppu0032DC80Result {

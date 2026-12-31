@@ -123,37 +123,6 @@ priv fn edf40k_lane0(v: simd<u32, 4>) -> u32 {
 // SPU quadword byte rotations
 // ----------------------------------------------------------------------------
 
-// Logical SPU byte order of a quadword is the big-endian byte stream of its
-// four 32-bit lanes.
-@inline(always)
-@overflow(wrap)
-priv fn edf40k_to_be_u8x16(v: simd<u32, 4>) -> simd<u8, 16> {
-    let w = std.simd.u32x4.to_array(v)
-    let b: [u8; 16] = [0u8; 16]
-    for i in 0u64..4u64 {
-        let x = w[i]
-        b[i * 4u64] = (x >> 24u32).to_u8()
-        b[i * 4u64 + 1u64] = (x >> 16u32).to_u8()
-        b[i * 4u64 + 2u64] = (x >> 8u32).to_u8()
-        b[i * 4u64 + 3u64] = x.to_u8()
-    }
-    std.simd.u8x16.from_array(b)
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn edf40k_from_be_u8x16(b: simd<u8, 16>) -> simd<u32, 4> {
-    let x = std.simd.u8x16.to_array(b)
-    let w: [u32; 4] = [0u32; 4]
-    for i in 0u64..4u64 {
-        w[i] = (x[i * 4u64].to_u32() << 24u32)
-            | (x[i * 4u64 + 1u64].to_u32() << 16u32)
-            | (x[i * 4u64 + 2u64].to_u32() << 8u32)
-            | x[i * 4u64 + 3u64].to_u32()
-    }
-    std.simd.u32x4.from_array(w)
-}
-
 // Exact SPU rotqbyi(..., 8): rotate the 16-byte quadword left by 8 bytes.
 @inline(always)
 @overflow(wrap)
@@ -171,17 +140,31 @@ priv fn edf40k_rotqbyi4(v: simd<u32, 4>) -> simd<u32, 4> {
 }
 
 // Exact SPU rotqby: rotate the big-endian 16-byte quadword left by (sh & 15)
-// bytes, matching spu__t_rot[sh & 0xF] bit-for-bit.
+// bytes, matching spu__t_rot[sh & 0xF] bit-for-bit.  Word-level funnel shifts
+// avoid the byte-array/index-loop/swizzle path on this hot call.
 @inline(always)
 @overflow(wrap)
 priv fn edf40k_rotqby(v: simd<u32, 4>, sh: u32) -> simd<u32, 4> {
-    let bytes = edf40k_to_be_u8x16(v)
+    let w = std.simd.u32x4.to_array(v)
     let s = sh & 15u32
-    let idx: [u8; 16] = [0u8; 16]
-    for i in 0u64..16u64 {
-        idx[i] = ((i.to_u32().wrapping_add(s)) & 15u32).to_u8()
+    let q = s >> 2u32
+    let r = s & 3u32
+    let a0 = w[(q & 3u32).to_u64()]
+    let a1 = w[((q + 1u32) & 3u32).to_u64()]
+    let a2 = w[((q + 2u32) & 3u32).to_u64()]
+    let a3 = w[((q + 3u32) & 3u32).to_u64()]
+    if r == 0u32 {
+        std.simd.u32x4.from_array([a0, a1, a2, a3])
+    } else {
+        let shl = r << 3u32
+        let shr = 32u32 - shl
+        std.simd.u32x4.from_array([
+            (a0 << shl) | (a1 >> shr),
+            (a1 << shl) | (a2 >> shr),
+            (a2 << shl) | (a3 >> shr),
+            (a3 << shl) | (a0 >> shr),
+        ])
     }
-    edf40k_from_be_u8x16(std.simd.u8x16.swizzle(bytes, std.simd.u8x16.from_array(idx)))
 }
 
 // ----------------------------------------------------------------------------

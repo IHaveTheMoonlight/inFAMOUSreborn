@@ -50,32 +50,19 @@ priv struct DrawlistKey {
 @inline(always)
 @overflow(wrap)
 priv fn drawlist_load_be32(vm: [u8], off: u64) -> u32 {
-    std.u32.swap_bytes(std.bytes.load_u32_le(vm, off))
+    std.bytes.load_u32_be(vm, off)
 }
 
 @inline(always)
 @overflow(wrap)
 priv fn drawlist_store_be32(mut vm: [u8], off: u64, value: u32) {
-    std.bytes.store_u32_le_slice(mut vm, off, std.u32.swap_bytes(value))
+    std.bytes.store_u32_be_slice(mut vm, off, value)
 }
 
 @inline(always)
 @overflow(wrap)
 priv fn drawlist_load_key(vm: [u8], obj_ea: u32) -> DrawlistKey {
     let obj_base = obj_ea.to_u64()
-    let vlen = vm.len()
-    if obj_base <= vlen && vlen - obj_base >= DRAW_OBJ_SPAN {
-        let vt_base = drawlist_load_be32(vm, obj_base).to_u64()
-        if vt_base <= vlen && vlen - vt_base >= DRAW_VT_SPAN {
-            return DrawlistKey {
-                k0: drawlist_load_be32(vm, vt_base + DRAW_VT_KEY0_OFF),
-                k1: drawlist_load_be32(vm, obj_base + DRAW_OBJ_KEY1_OFF),
-                k2: drawlist_load_be32(vm, vt_base + DRAW_VT_KEY2_OFF),
-                k3: drawlist_load_be32(vm, vt_base + DRAW_VT_KEY3_OFF),
-            }
-        }
-    }
-    // Out-of-bounds fallback keeps the original trapping load semantics.
     let vt_base = drawlist_load_be32(vm, obj_base).to_u64()
     DrawlistKey {
         k0: drawlist_load_be32(vm, vt_base + DRAW_VT_KEY0_OFF),
@@ -88,11 +75,6 @@ priv fn drawlist_load_key(vm: [u8], obj_ea: u32) -> DrawlistKey {
 @inline(always)
 @overflow(wrap)
 priv fn drawlist_element_key(vm: [u8], elem_off: u64) -> DrawlistKey {
-    let vlen = vm.len()
-    if elem_off <= vlen && vlen - elem_off >= 4u64 {
-        let obj_ea = std.u32.swap_bytes(std.bytes.load_u32_le(vm, elem_off))
-        return drawlist_load_key(vm, obj_ea)
-    }
     let obj_ea = drawlist_load_be32(vm, elem_off)
     drawlist_load_key(vm, obj_ea)
 }
@@ -156,8 +138,10 @@ priv fn drawlist_copy_vm_to_slice(
     size: u64,
 ) {
     let k: u64 = 0u64
-    if size <= 64u64 && dst.len() >= 64u64
-        && src <= vm.len() && vm.len() - src >= size {
+    let vlen = vm.len()
+    let dlen = dst.len()
+    if size <= 64u64 && dlen >= 64u64
+        && src <= vlen && vlen - src >= size {
         while k + 16u64 <= size {
             let v = std.simd.u8x16.load(vm, src + k)
             std.simd.u8x16.store(v, mut dst, k)
@@ -194,8 +178,10 @@ priv fn drawlist_copy_slice_to_vm(
     size: u64,
 ) {
     let k: u64 = 0u64
-    if size <= 64u64 && src.len() >= 64u64
-        && dst <= vm.len() && vm.len() - dst >= size {
+    let vlen = vm.len()
+    let slen = src.len()
+    if size <= 64u64 && slen >= 64u64
+        && dst <= vlen && vlen - dst >= size {
         while k + 16u64 <= size {
             let v = std.simd.u8x16.load(src, k)
             std.simd.u8x16.store(v, mut vm, dst + k)
@@ -232,9 +218,10 @@ priv fn drawlist_copy_vm_range(
     size: u64,
 ) {
     let k: u64 = 0u64
+    let vlen = vm.len()
     if size <= 64u64
-        && dst <= vm.len() && vm.len() - dst >= size
-        && src <= vm.len() && vm.len() - src >= size {
+        && dst <= vlen && vlen - dst >= size
+        && src <= vlen && vlen - src >= size {
         while k + 16u64 <= size {
             let v = std.simd.u8x16.load(vm, src + k)
             std.simd.u8x16.store(v, mut vm, dst + k)
@@ -275,9 +262,10 @@ priv fn drawlist_swap_elements(
     let off_a = list_off + a * size
     let off_b = list_off + b * size
     let k: u64 = 0u64
+    let vlen = vm.len()
     if size <= 64u64
-        && off_a <= vm.len() && vm.len() - off_a >= size
-        && off_b <= vm.len() && vm.len() - off_b >= size {
+        && off_a <= vlen && vlen - off_a >= size
+        && off_b <= vlen && vlen - off_b >= size {
         while k + 16u64 <= size {
             let va = std.simd.u8x16.load(vm, off_a + k)
             let vb = std.simd.u8x16.load(vm, off_b + k)
@@ -315,7 +303,7 @@ priv fn drawlist_swap_elements(
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn drawlist_insertion_sort(
     mut vm: [u8],
@@ -349,7 +337,7 @@ priv fn drawlist_insertion_sort(
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn drawlist_sift_down(
     mut vm: [u8],
@@ -396,7 +384,7 @@ priv fn drawlist_sift_down(
     drawlist_copy_slice_to_vm(mut vm, final_dst, root_elem, size)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn drawlist_heapsort(
     mut vm: [u8],
@@ -420,7 +408,7 @@ priv fn drawlist_heapsort(
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn drawlist_pivot_key(
     vm: [u8],

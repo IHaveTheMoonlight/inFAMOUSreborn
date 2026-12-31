@@ -110,19 +110,19 @@ pub const B0880_CLEANUP_FINALIZE: u32 = 8u32
 // Guest-memory helpers (big-endian u32, bounds checks).
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn b0880_ld32(vm: [u8], off: u64) -> u32 {
     std.bytes.load_u32_be(vm, off)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn b0880_st32(mut vm: [u8], off: u64, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, off, value)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn b0880_range_ok(vm: [u8], ea: u32, bytes: u64) -> bool {
     ea.to_u64() + bytes <= vm.len()
@@ -481,7 +481,7 @@ pub fn native_000b0880_secondary_value(
 // Returns (kind, opd_ea, target_ea, toc_ea, arg_ea); kind 0 means OOB.
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn b0880_vtable_dispatch_plan(
     vm: [u8],

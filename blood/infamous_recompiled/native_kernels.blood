@@ -90,6 +90,7 @@ priv const DMA_TAG_LUT: [u16; 256] = [
     0x02FCu16, 0x02FDu16, 0x02FEu16, 0x02FFu16, 0x01FEu16, 0x01FFu16, 0x00FFu16, 0xFFFFu16,
 ]
 
+@budget(max_heap_allocs: 0)
 @inline
 @overflow(wrap)
 pub fn native_pm_wwsjob_alloc_dma_tag(mut ls: [u8]) -> i32 {
@@ -125,6 +126,7 @@ pub fn native_pm_wwsjob_alloc_dma_tag(mut ls: [u8]) -> i32 {
 }
 
 // Exact SpuContext ABI wrapper (matches pmwws_spu_func_000028F0 bit-for-bit)
+@budget(max_heap_allocs: 0)
 @inline
 @overflow(wrap)
 pub fn pmwws_native_000028F0(mut ctx: ps3_cpu_state.SpuContext) -> bool {
@@ -210,7 +212,7 @@ pub fn pmwws_native_000028F0(mut ctx: ps3_cpu_state.SpuContext) -> bool {
 //    128-bit big-endian bitvectors (lo_q = bits 0..127, hi_q = bits 128..255).
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn be_mask64_range(start: u32, end: u32, seg_base: u32) -> u64 {
     let seg_end = seg_base + 64u32
@@ -227,7 +229,8 @@ priv fn be_mask64_range(start: u32, end: u32, seg_base: u32) -> u64 {
     top_ones >> lo.to_u64()
 }
 
-@inline
+@budget(max_heap_allocs: 0)
+@inline(always)
 @overflow(wrap)
 pub fn native_pm_wwsjob_bitrange_mask(start_bit: u32, bit_len: u32) -> (ps3_core.U128, ps3_core.U128) {
     let end_bit = start_bit + bit_len
@@ -241,7 +244,8 @@ pub fn native_pm_wwsjob_bitrange_mask(start_bit: u32, bit_len: u32) -> (ps3_core
     )
 }
 
-@inline
+@budget(max_heap_allocs: 0)
+@inline(always)
 @overflow(wrap)
 pub fn pmwws_native_00002930(mut ctx: ps3_cpu_state.SpuContext) {
     let s = ctx.gpr[3].w0
@@ -258,6 +262,7 @@ pub fn pmwws_native_00002930(mut ctx: ps3_cpu_state.SpuContext) {
 //    native 16-byte SIMD unrolled stores.
 // ----------------------------------------------------------------------------
 
+@budget(max_heap_allocs: 0)
 @inline
 @overflow(wrap)
 pub fn native_pm_wwsjob_ls_fill64(mut ls: [u8], dst_addr: u32, byte_len: u32, val_hi: u32, val_lo: u32) {
@@ -292,7 +297,8 @@ pub fn native_pm_wwsjob_ls_fill64(mut ls: [u8], dst_addr: u32, byte_len: u32, va
 //    non-zero descriptor entry, returning (slot_index, header_word).
 // ----------------------------------------------------------------------------
 
-@inline
+@budget(max_heap_allocs: 0)
+@inline(always)
 @overflow(wrap)
 pub fn native_pm_wwsjob_scan_queue(
     ls: [u8],
@@ -305,7 +311,7 @@ pub fn native_pm_wwsjob_scan_queue(
     while idx < max_slots {
         let off = ((ring_base + (idx << 3u32)) & ps3_cpu_state.SPU_LS_MASK).to_u64()
         if off + 4u64 <= cap {
-            let hdr = ps3_core.read_be_u32(ls, off)
+            let hdr = std.bytes.load_u32_be(ls, off)
             if hdr != 0u32 {
                 return (idx, hdr)
             }
@@ -321,16 +327,26 @@ pub fn native_pm_wwsjob_scan_queue(
 //    Vectorized 4-wide using std.simd.u32x4 + exact GuestVm ABI wrapper.
 // ----------------------------------------------------------------------------
 
+@budget(max_heap_allocs: 0)
 @inline
 @overflow(wrap)
 pub fn native_ppu_table_find_u32(table: [u32], needle: u32) -> i32 {
     let n = table.len()
     let i: u64 = 0u64
+    let needle8 = std.simd.u32x8.splat(needle)
+    while i + 8u64 <= n {
+        let m = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(table, i) == needle8)
+        if m != 0u32 {
+            return (i + std.u32.trailing_zeros(m).to_u64()).to_i32()
+        }
+        i += 8u64
+    }
+    let needle4 = std.simd.u32x4.splat(needle)
     while i + 4u64 <= n {
-        if table[i] == needle { return i.to_i32() }
-        if table[i + 1u64] == needle { return (i + 1u64).to_i32() }
-        if table[i + 2u64] == needle { return (i + 2u64).to_i32() }
-        if table[i + 3u64] == needle { return (i + 3u64).to_i32() }
+        let m = std.simd.boolx4.bitmask(std.simd.u32x4.load_slice(table, i) == needle4)
+        if m != 0u32 {
+            return (i + std.u32.trailing_zeros(m).to_u64()).to_i32()
+        }
         i += 4u64
     }
     while i < n {
@@ -344,6 +360,7 @@ pub fn native_ppu_table_find_u32(table: [u32], needle: u32) -> i32 {
 //   r3 = struct { u32 data_ptr; i32 count; }*
 //   r4 = u32* needle_ptr
 //   returns r3 = matching index or -1
+@budget(max_heap_allocs: 0)
 @inline
 @overflow(wrap)
 pub fn ppu_native_0047B898(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm) {
@@ -371,7 +388,7 @@ pub fn ppu_native_0047B898(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm
             let n64 = n.to_u64()
             let off: u64 = 0u64
             // 16-wide (2x u32x8 = 64B cache line) SIMD scan on pre-sliced chunk bytes.
-            while i + 16u64 <= n64 && off + 64u64 <= byte_span {
+            while i + 16u64 <= n64 {
                 let v0 = std.simd.u32x8.load(tbl, off)
                 let v1 = std.simd.u32x8.load(tbl, off + 32u64)
                 let eq0 = v0 == needle_v8
@@ -389,7 +406,7 @@ pub fn ppu_native_0047B898(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm
                 i += 16u64
                 off += 64u64
             }
-            while i + 8u64 <= n64 && off + 32u64 <= byte_span {
+            while i + 8u64 <= n64 {
                 let v = std.simd.u32x8.load(tbl, off)
                 let mask = std.simd.boolx8.bitmask(v == needle_v8)
                 if mask != 0u32 {
@@ -399,7 +416,7 @@ pub fn ppu_native_0047B898(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm
                 i += 8u64
                 off += 32u64
             }
-            while i + 4u64 <= n64 && off + 16u64 <= byte_span {
+            while i + 4u64 <= n64 {
                 let v = std.simd.u32x4.load(tbl, off)
                 let mask = std.simd.boolx4.bitmask(v == needle_v4)
                 if mask != 0u32 {
@@ -409,8 +426,8 @@ pub fn ppu_native_0047B898(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm
                 i += 4u64
                 off += 16u64
             }
-            while i < n64 && off + 4u64 <= byte_span {
-                if ps3_core.read_be_u32(tbl, off) == needle {
+            while i < n64 {
+                if std.bytes.load_u32_be(tbl, off) == needle {
                     ctx.gpr[3] = i
                     return
                 }
@@ -436,6 +453,7 @@ pub fn ppu_native_0047B898(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm
 //    and clears *r5 = 0.
 // ----------------------------------------------------------------------------
 
+@budget(max_heap_allocs: 0)
 @inline
 @overflow(wrap)
 pub fn ppu_native_004D3EC0(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) {
@@ -467,6 +485,7 @@ pub fn ppu_native_004D3EC0(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.Gue
 // 7. NATIVE VMX / SPU GEOMETRY & SKINNING KERNELS (100% std.simd.f32x4)
 // ----------------------------------------------------------------------------
 
+@budget(max_heap_allocs: 0)
 @inline
 pub fn native_mat4_mul_simd(a: Mat4, b: Mat4) -> Mat4 {
     // Row-major 4x4 matrix multiply: 16 fused multiply-adds (zero scalar loops)
@@ -518,6 +537,7 @@ pub fn native_mat4_mul_simd(a: Mat4, b: Mat4) -> Mat4 {
 }
 
 // Batch transform N float4 vertices through MVP matrix (256-bit f32x8 + FMA, zero alloc)
+@budget(max_heap_allocs: 0)
 @inline
 @overflow(wrap)
 pub fn native_vec4_transform_batch_simd(mvp: Mat4, src: [f32], mut dst: [f32], count: u64) {
@@ -582,7 +602,7 @@ pub fn native_vec4_transform_batch_simd(mvp: Mat4, src: [f32], mut dst: [f32], c
     }
 }
 
-@inline
+@inline(always)
 priv fn mat_pair_row(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 8> {
     let aa = std.simd.f32x4.to_array(a)
     let ba = std.simd.f32x4.to_array(b)
@@ -590,6 +610,7 @@ priv fn mat_pair_row(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 8> {
 }
 
 // 4-bone skeletal vertex skinning (256-bit f32x8 bone-pair FMA, pow2 mask, branchless)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_skin_verts_4bone_simd(
     bones: [Mat4],
@@ -717,7 +738,7 @@ pub fn native_skin_verts_4bone_simd(
     }
 }
 
-@inline
+@inline(always)
 priv fn pvert_plane_sd8_sel(
     px: simd<f32, 8>, py: simd<f32, 8>, pz: simd<f32, 8>, pd: simd<f32, 8>,
     sx: simd<bool, 8>, sy: simd<bool, 8>, sz: simd<bool, 8>,
@@ -731,7 +752,7 @@ priv fn pvert_plane_sd8_sel(
     std.simd.f32x8.fma(cz, pz, std.simd.f32x8.fma(cy, py, std.simd.f32x8.fma(cx, px, pd)))
 }
 
-@inline
+@inline(always)
 priv fn transpose_4_xyz_f32x4(src: [f32]) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
     let a0 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(src, 0u64))
     let a1 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(src, 4u64))
@@ -748,14 +769,14 @@ priv fn transpose_4_xyz_f32x4(src: [f32]) -> (simd<f32, 4>, simd<f32, 4>, simd<f
     )
 }
 
-@inline
+@inline(always)
 priv fn join_f32x4_pair(lo: simd<f32, 4>, hi: simd<f32, 4>) -> simd<f32, 8> {
     let a = std.simd.f32x4.to_array(lo)
     let b = std.simd.f32x4.to_array(hi)
     std.simd.f32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
 }
 
-@inline
+@inline(always)
 priv fn transpose_8_xyz_inlane(src: [f32]) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
     let (x0, y0, z0) = transpose_4_xyz_f32x4(src[0u64..16u64])
     let (x1, y1, z1) = transpose_4_xyz_f32x4(src[16u64..32u64])
@@ -763,6 +784,7 @@ priv fn transpose_8_xyz_inlane(src: [f32]) -> (simd<f32, 8>, simd<f32, 8>, simd<
 }
 
 // 6-plane AABB Frustum Culling (8-wide f32x8, branchless vblendvps + 4x4->8x3 transpose)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_frustum_cull_aabb_batch_simd(
     planes: [simd<f32, 4>; 6],
@@ -800,7 +822,7 @@ pub fn native_frustum_cull_aabb_batch_simd(
     let visible: u64 = 0u64
     let i: u64 = 0u64
     let off: u64 = 0u64
-    while i + 8u64 <= count && off + 32u64 <= total {
+    while i + 8u64 <= count {
         let (mnx, mny, mnz) = transpose_8_xyz_inlane(aabb_min[off..off + 32u64])
         let (mxx, mxy, mxz) = transpose_8_xyz_inlane(aabb_max[off..off + 32u64])
 
@@ -850,6 +872,7 @@ pub fn native_frustum_cull_aabb_batch_simd(
 //    Uses single-instruction SSSE3/AVX2 pshufb via std.simd.u8x16.swizzle.
 // ----------------------------------------------------------------------------
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_rsx_vtx_bswap_unpack_simd(src_be: [u8], mut dst_le: [u8], vec4_count: u64) {
     let end = vec4_count * 16u64
@@ -887,8 +910,11 @@ pub fn native_rsx_vtx_bswap_unpack_simd(src_be: [u8], mut dst_le: [u8], vec4_cou
     }
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
-pub fn native_rsx_index16_bswap_simd(src_be: [u8], mut dst_u32: [u32], count: u64) {
+pub fn native_rsx_index16_bswap_simd(src_be: [u8], mut dst_u32: [u32], count: u64)
+    requires count <= src_be.len() / 2u64 && count <= dst_u32.len()
+{
     let sw16 = std.simd.u8x16.from_array([
         1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
         9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
@@ -915,7 +941,8 @@ pub fn native_rsx_index16_bswap_simd(src_be: [u8], mut dst_u32: [u32], count: u6
 }
 
 // Fast 64-bit FNV-1a hash (unrolled 4x, used by shader/SRV caches)
-@inline
+@budget(max_heap_allocs: 0)
+@inline(always)
 @overflow(wrap)
 pub fn native_fnv1a64(data: [u8]) -> u64 {
     let h: u64 = 14695981039346656037u64
@@ -945,6 +972,7 @@ pub fn native_fnv1a64(data: [u8]) -> u64 {
 //      Sucker Punch scripting bytecode VM dispatcher (zero register-file spill)
 // ----------------------------------------------------------------------------
 
+@budget(max_heap_allocs: 0)
 @inline
 pub fn native_jobmod_7548_dot_sign_align_simd(
     a_vecs: [f32],
@@ -963,15 +991,16 @@ pub fn native_jobmod_7548_dot_sign_align_simd(
         let p = std.simd.f32x4.to_array(prod)
         let dot3 = p[0] + p[1] + p[2]
         let vq = std.simd.f32x4.load_slice(q_in, off)
-        let flip = flags[i] == 0u32 && dot3 > 0.0f32
-        let res = if flip { std.simd.f32x4.neg(vq) } else { vq }
+        let flip = std.simd.boolx4.splat(flags[i] == 0u32 && dot3 > 0.0f32)
+        let res = std.simd.f32x4.select(flip, std.simd.f32x4.neg(vq), vq)
         std.simd.f32x4.store_slice(res, mut q_out, off)
         off += 4u64
         i += 1u64
     }
 }
 
-@inline
+@budget(max_heap_allocs: 0)
+@inline(always)
 pub fn native_mat4_transpose_simd(m: Mat4) -> Mat4 {
     let a = std.simd.f32x4.to_array(m.r0)
     let b = std.simd.f32x4.to_array(m.r1)
@@ -986,6 +1015,7 @@ pub fn native_mat4_transpose_simd(m: Mat4) -> Mat4 {
 }
 
 // Native Blood rewrite of jobmod_e8de8458194f_eDF40_spu_func_0000FFD0/00010000
+@budget(max_heap_allocs: 0)
 pub fn native_jobmod_ffd0_transpose_xform_batch(
     mats: [Mat4],
     vecs: [f32],
@@ -996,8 +1026,9 @@ pub fn native_jobmod_ffd0_transpose_xform_batch(
     if nm == 0u64 { return }
     let i: u64 = 0u64
     let off: u64 = 0u64
+    let mi: u64 = 0u64
     while i < count {
-        let mt = native_mat4_transpose_simd(mats[i % nm])
+        let mt = native_mat4_transpose_simd(mats[mi])
         let vx = std.simd.f32x4.splat(vecs[off])
         let vy = std.simd.f32x4.splat(vecs[off + 1u64])
         let vz = std.simd.f32x4.splat(vecs[off + 2u64])
@@ -1005,12 +1036,15 @@ pub fn native_jobmod_ffd0_transpose_xform_batch(
         std.simd.f32x4.store_slice(acc, mut out, off)
         off += 4u64
         i += 1u64
+        mi += 1u64
+        if mi == nm { mi = 0u64 }
     }
 }
 
 // Native Blood rewrite of func_000DF220 (inFamous scripting bytecode VM core loop)
 // Replaces 18-GPR stack spill + big-endian vm_read32 jump-table dispatch with a flat
 // zero-allocation Blood bytecode loop operating directly on decoded instructions.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_ppu_000DF220_script_vm_run(code: [u32], mut regs: [i32], max_steps: u64) -> i32 {
     let pc: u64 = 0u64

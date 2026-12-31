@@ -70,13 +70,13 @@ priv fn e5_xfq1(v: f32) -> f32 {
 @inline(always)
 @overflow(wrap)
 priv fn e5_xfq4(v: simd<f32, 4>) -> simd<f32, 4> {
-    let a = std.simd.f32x4.to_array(v)
-    std.simd.f32x4.from_array([
-        std.f32.from_bits(e5_xfq_bits(std.f32.to_bits(a[0]))),
-        std.f32.from_bits(e5_xfq_bits(std.f32.to_bits(a[1]))),
-        std.f32.from_bits(e5_xfq_bits(std.f32.to_bits(a[2]))),
-        std.f32.from_bits(e5_xfq_bits(std.f32.to_bits(a[3]))),
-    ])
+    let u = e5_f32x4_to_bits(v)
+    let exp_mask = std.simd.u32x4.splat(0x7F800000u32)
+    let sign_mask = std.simd.u32x4.splat(0x80000000u32)
+    let max_fin = std.simd.u32x4.splat(0x7F7FFFFFu32)
+    let is_inf = (u & exp_mask) == exp_mask
+    let clamped = (u & sign_mask) | max_fin
+    e5_f32x4_from_bits(std.simd.u32x4.select(is_inf, clamped, u))
 }
 
 @inline(always)
@@ -186,32 +186,25 @@ priv fn e5_ls_store16(mut ls: [u8], off: u32, b: [u8; 16]) {
 @inline(always)
 @overflow(wrap)
 priv fn e5_put_u16_be_at(mut b: [u8], off: u64, v: u16) {
-    b[off] = (v.to_u32() >> 8u32).to_u8()
-    b[off + 1u64] = v.to_u32().to_u8()
+    std.bytes.store_u16_be_slice(mut b, off, v)
 }
 
 @inline(always)
 @overflow(wrap)
 priv fn e5_put_u32_be_at(mut b: [u8], off: u64, v: u32) {
-    b[off] = (v >> 24u32).to_u8()
-    b[off + 1u64] = (v >> 16u32).to_u8()
-    b[off + 2u64] = (v >> 8u32).to_u8()
-    b[off + 3u64] = v.to_u8()
+    std.bytes.store_u32_be_slice(mut b, off, v)
 }
 
 @inline(always)
 @overflow(wrap)
 priv fn e5_get_u16_be_at(b: [u8], off: u64) -> u16 {
-    ((b[off].to_u32() << 8u32) | b[off + 1u64].to_u32()).to_u16()
+    std.bytes.load_u16_be(b, off)
 }
 
 @inline(always)
 @overflow(wrap)
 priv fn e5_get_u32_be_at(b: [u8], off: u64) -> u32 {
-    (b[off].to_u32() << 24u32)
-        | (b[off + 1u64].to_u32() << 16u32)
-        | (b[off + 2u64].to_u32() << 8u32)
-        | b[off + 3u64].to_u32()
+    std.bytes.load_u32_be(b, off)
 }
 
 // ----------------------------------------------------------------------------
@@ -228,6 +221,8 @@ priv fn e5_fp16_to_f32_bits(h: u32) -> u32 {
     s | fe | m
 }
 
+@budget(max_heap_allocs: 0)
+@inline(always)
 pub fn native_e5bb8_fp16_to_f32_bits(h: u16) -> u32 {
     e5_fp16_to_f32_bits(h.to_u32())
 }
@@ -235,11 +230,12 @@ pub fn native_e5bb8_fp16_to_f32_bits(h: u16) -> u32 {
 @inline(always)
 @overflow(wrap)
 priv fn e5_fp16x4_be_to_f32(q: [u8], off: u64) -> simd<f32, 4> {
+    let raw = std.bytes.load_u64_le(q, off)
     let h = std.simd.u32x4.from_array([
-        (q[off].to_u32() << 8u32) | q[off + 1u64].to_u32(),
-        (q[off + 2u64].to_u32() << 8u32) | q[off + 3u64].to_u32(),
-        (q[off + 4u64].to_u32() << 8u32) | q[off + 5u64].to_u32(),
-        (q[off + 6u64].to_u32() << 8u32) | q[off + 7u64].to_u32(),
+        (((raw & 0xFFu64) << 8u64) | ((raw >> 8u64) & 0xFFu64)).to_u32(),
+        ((((raw >> 16u64) & 0xFFu64) << 8u64) | ((raw >> 24u64) & 0xFFu64)).to_u32(),
+        ((((raw >> 32u64) & 0xFFu64) << 8u64) | ((raw >> 40u64) & 0xFFu64)).to_u32(),
+        ((((raw >> 48u64) & 0xFFu64) << 8u64) | ((raw >> 56u64) & 0xFFu64)).to_u32(),
     ])
     let zero = std.simd.u32x4.splat(0u32)
     let sign = (h & std.simd.u32x4.splat(0x8000u32)) << std.simd.u32x4.splat(16u32)
@@ -278,6 +274,8 @@ priv fn e5_f32_bits_to_fp16(u: u32) -> u16 {
     (sign | e16 | mant).to_u16()
 }
 
+@budget(max_heap_allocs: 0)
+@inline(always)
 pub fn native_e5bb8_f32_to_fp16_u16(bits: u32) -> u16 {
     e5_f32_bits_to_fp16(bits)
 }
@@ -377,6 +375,8 @@ priv fn e5_rcp_exact(a: f32) -> f32 {
     std.f32.fma(err, y0, y0)
 }
 
+@budget(max_heap_allocs: 0)
+@inline(always)
 pub fn native_e5bb8_rcp_exact(a: f32) -> f32 {
     e5_rcp_exact(a)
 }
@@ -500,6 +500,8 @@ priv fn e5_wrap_angle_cold(a: f32) -> f32 {
     e5_spu_fs(r3b, pi)
 }
 
+@budget(max_heap_allocs: 0)
+@inline(always)
 pub fn native_e5bb8_wrap_angle(a: f32) -> f32 {
     e5_wrap_angle_cold(a)
 }

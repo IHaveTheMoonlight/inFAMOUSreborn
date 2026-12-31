@@ -74,25 +74,25 @@ priv const PPU_004841F0_ENTRY_NEXT_OFF: u32 = 0x18u32
 priv const PPU_0037F258_MATRIX_BYTES: u64 = 0x40u64
 priv const PPU_0037F258_ALIGN_MASK: u32 = 0xFFFFFFF0u32
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu00484_range_ok(vm: [u8], ea: u32, width: u64) -> bool {
     ea.to_u64() + width <= vm.len()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu00484_ld32(vm: [u8], ea: u32) -> u32 {
     std.bytes.load_u32_be(vm, ea.to_u64())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0037f258_range_ok(vm: [u8], ea: u32, width: u64) -> bool {
     ea.to_u64() + width <= vm.len()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0037f258_load_f32x4_be(vm: [u8], ea: u32) -> simd<f32, 4> {
     let off = ea.to_u64()
@@ -104,7 +104,7 @@ priv fn ppu0037f258_load_f32x4_be(vm: [u8], ea: u32) -> simd<f32, 4> {
     ])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0037f258_store_f32x4_be(mut vm: [u8], ea: u32, value: simd<f32, 4>) {
     let lanes = std.simd.f32x4.to_array(value)
@@ -115,7 +115,7 @@ priv fn ppu0037f258_store_f32x4_be(mut vm: [u8], ea: u32, value: simd<f32, 4>) {
     std.bytes.store_u32_be_slice(mut vm, off + 12u64, std.f32.to_bits(lanes[3]))
 }
 
-@inline
+@inline(always)
 priv fn ppu0037f258_madd(
     a: simd<f32, 4>,
     b: simd<f32, 4>,
@@ -125,12 +125,12 @@ priv fn ppu0037f258_madd(
     std.simd.f32x4.add(std.simd.f32x4.mul(a, b), c)
 }
 
-@inline
+@inline(always)
 priv fn ppu0037f258_splat_lane(v: simd<f32, 4>, lane: u64) -> simd<f32, 4> {
     std.simd.f32x4.splat(std.simd.f32x4.lane(v, lane))
 }
 
-@inline
+@inline(always)
 priv fn ppu0037f258_column(
     r0: simd<f32, 4>,
     r1: simd<f32, 4>,
@@ -146,7 +146,7 @@ priv fn ppu0037f258_column(
     ])
 }
 
-@inline
+@inline(always)
 priv fn ppu0037f258_gram_row(
     col0: simd<f32, 4>,
     col1: simd<f32, 4>,

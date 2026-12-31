@@ -40,13 +40,13 @@ namespace infamous_recompiled
 // Guest memory / arithmetic helpers
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p00207_in_bounds(vm: [u8], ea: u32, size: u64) -> bool {
     ea.to_u64() + size <= vm.len()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p00207_sraw2(v: u32) -> u32 {
     (v.to_i32() >> 2i32).to_u32()
@@ -54,7 +54,7 @@ priv fn p00207_sraw2(v: u32) -> u32 {
 
 // PPC CR0 encoding for a floating-point compare: 0x1 unordered, 0x8 LT,
 // 0x4 GT, 0x2 EQ.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p00207_cr_f32(a: f32, b: f32) -> u32 {
     if a != a || b != b {
@@ -69,7 +69,7 @@ priv fn p00207_cr_f32(a: f32, b: f32) -> u32 {
 }
 
 // Bit-exact memmove semantics of func_00448368 over a flat guest byte slice.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p00207_memmove_raw(
     mut vm: [u8],
@@ -87,14 +87,46 @@ priv fn p00207_memmove_raw(
         return false
     }
     if dst_ea > src_ea && dst_ea < (src_ea + byte_len) {
-        let i: u64 = 0u64
-        while i < n {
-            let k = n - 1u64 - i
-            vm[dst + k] = vm[src + k]
-            i += 1u64
+        let rem = n
+        while rem >= 16u64 {
+            let k = rem - 16u64
+            let v = std.simd.u8x16.load(vm, src + k)
+            std.simd.u8x16.store(v, mut vm, dst + k)
+            rem -= 16u64
+        }
+        if rem >= 8u64 {
+            let k = rem - 8u64
+            let v = std.bytes.load_u64_le(vm, src + k)
+            std.bytes.store_u64_le_slice(mut vm, dst + k, v)
+            rem -= 8u64
+        }
+        if rem >= 4u64 {
+            let k = rem - 4u64
+            let v = std.bytes.load_u32_le(vm, src + k)
+            std.bytes.store_u32_le_slice(mut vm, dst + k, v)
+            rem -= 4u64
+        }
+        while rem > 0u64 {
+            rem -= 1u64
+            vm[dst + rem] = vm[src + rem]
         }
     } else {
         let i: u64 = 0u64
+        while i + 16u64 <= n {
+            let v = std.simd.u8x16.load(vm, src + i)
+            std.simd.u8x16.store(v, mut vm, dst + i)
+            i += 16u64
+        }
+        if i + 8u64 <= n {
+            let v = std.bytes.load_u64_le(vm, src + i)
+            std.bytes.store_u64_le_slice(mut vm, dst + i, v)
+            i += 8u64
+        }
+        if i + 4u64 <= n {
+            let v = std.bytes.load_u32_le(vm, src + i)
+            std.bytes.store_u32_le_slice(mut vm, dst + i, v)
+            i += 4u64
+        }
         while i < n {
             vm[dst + i] = vm[src + i]
             i += 1u64
@@ -108,7 +140,7 @@ priv fn p00207_memmove_raw(
 // ----------------------------------------------------------------------------
 
 // Portable memmove helper matching func_00448368's overlap direction rules.
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_00207D10_memmove(

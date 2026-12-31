@@ -37,44 +37,44 @@ pub const PPU0025_STATUS_OOB: i32 = -1i32
 // Shared bounds-checked guest-memory helpers
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0025_range_ok(vm: [u8], ea: u32, width: u64) -> bool {
     ea.to_u64() + width <= vm.len()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0025_ld_u8(vm: [u8], ea: u32) -> u8 {
     vm[ea.to_u64()]
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0025_ld_u16(vm: [u8], ea: u32) -> u16 {
     std.bytes.load_u16_be(vm, ea.to_u64())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0025_ld_u32(vm: [u8], ea: u32) -> u32 {
     std.bytes.load_u32_be(vm, ea.to_u64())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0025_ld_u64(vm: [u8], ea: u32) -> u64 {
     std.bytes.load_u64_be(vm, ea.to_u64())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0025_st_u32(mut vm: [u8], ea: u32, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
 }
 
 // PPC CR0 field encoding for cmpwi/cmpw: LT=8, GT=4, EQ=2, SO=1.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0025_cr_s32(a: i32, b: i32) -> u32 {
     if a < b {
@@ -417,7 +417,7 @@ pub struct Ppu0025B9C8Hooks {
     ) -> i32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0025_f32_bits_to_f64_bits(bits: u32) -> u64 {
     let sign = (bits >> 31u32).to_u64() << 63u64
@@ -450,13 +450,13 @@ priv fn ppu0025_f32_bits_to_f64_bits(bits: u32) -> u64 {
     sign | dexp | dmant
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0025_fp_quiet_f64_bits(bits: u64) -> u64 {
     bits | 0x0008000000000000u64
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0025_fp_single_f64_bits(bits: u64) -> u64 {
     let value = std.f64.from_bits(bits)
@@ -467,7 +467,7 @@ priv fn ppu0025_fp_single_f64_bits(bits: u64) -> u64 {
     ppu0025_f32_bits_to_f64_bits(std.f32.to_bits(narrowed))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0025_frsp_f64_bits(bits: u64) -> u64 {
     let value = std.f64.from_bits(bits)
@@ -478,7 +478,7 @@ priv fn ppu0025_frsp_f64_bits(bits: u64) -> u64 {
     ppu0025_f32_bits_to_f64_bits(std.f32.to_bits(narrowed))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0025_fmul_f_f64_bits(a_bits: u64, b_bits: u64) -> u64 {
     let a = std.f64.from_bits(a_bits)

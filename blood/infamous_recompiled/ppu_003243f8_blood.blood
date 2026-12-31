@@ -24,50 +24,50 @@ namespace infamous_recompiled
 // Shared guest-memory helpers
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_load_u32_be(vm: [u8], ea: u32) -> u32 {
     std.bytes.load_u32_be(vm, ea.to_u64())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_store_u32_be(mut vm: [u8], ea: u32, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_load_u16_be(vm: [u8], ea: u32) -> u16 {
     std.bytes.load_u16_be(vm, ea.to_u64())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_load_f32_be(vm: [u8], ea: u32) -> f32 {
     std.f32.from_bits(ppu0032_load_u32_be(vm, ea))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_store_f32_be(mut vm: [u8], ea: u32, value: f32) {
     ppu0032_store_u32_be(mut vm, ea, std.f32.to_bits(value))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_range_ok(vm: [u8], ea: u32, size: u64) -> bool {
     ea.to_u64() + size <= vm.len()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_aligned16_ok(vm: [u8], ea: u32) -> bool {
     let aligned = (ea & 0xFFFFFFF0u32).to_u64()
     aligned + 16u64 <= vm.len()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_load_vec4_be(vm: [u8], ea: u32) -> simd<f32, 4> {
     let base = (ea & 0xFFFFFFF0u32).to_u64()
@@ -83,7 +83,7 @@ priv fn ppu0032_load_vec4_be(vm: [u8], ea: u32) -> simd<f32, 4> {
     ])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu0032_store_vec4_be(mut vm: [u8], ea: u32, value: simd<f32, 4>) {
     let base = (ea & 0xFFFFFFF0u32).to_u64()
@@ -224,7 +224,7 @@ priv fn Ppu003243f8Callback.none() -> Ppu003243f8Callback {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu003243f8_slot_ea(base_ea: u32, slot: u32) -> u32 {
     base_ea
@@ -232,7 +232,7 @@ priv fn ppu003243f8_slot_ea(base_ea: u32, slot: u32) -> u32 {
         .wrapping_add(slot.wrapping_mul(PPU_003243F8_SLOT_STRIDE))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu003243f8_emit_step(
     st: Ppu003243f8State,
@@ -856,7 +856,7 @@ priv fn Ppu00323e40TransformResult.bounds_error() -> Ppu00323e40TransformResult 
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu00323e40_madd(
     a: simd<f32, 4>,
@@ -866,21 +866,21 @@ priv fn ppu00323e40_madd(
     std.simd.f32x4.add(std.simd.f32x4.mul(a, b), c)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu00323e40_clear_lane3(v: simd<f32, 4>) -> simd<f32, 4> {
     let a = std.simd.f32x4.to_array(v)
     std.simd.f32x4.from_array([a[0], a[1], a[2], std.f32.from_bits(0u32)])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu00323e40_replace_lane3(v: simd<f32, 4>, lane3: f32) -> simd<f32, 4> {
     let a = std.simd.f32x4.to_array(v)
     std.simd.f32x4.from_array([a[0], a[1], a[2], lane3])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu00323e40_emit_step(
     st: Ppu00323e40State,

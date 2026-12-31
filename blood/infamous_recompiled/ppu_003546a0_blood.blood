@@ -26,43 +26,43 @@ namespace infamous_recompiled
 // Shared bounds-checked guest-memory helpers
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_has(vm: [u8], ea: u32, len: u32) -> bool {
     ea.to_u64() + len.to_u64() <= vm.len()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_ld32(vm: [u8], ea: u32) -> u32 {
     std.bytes.load_u32_be(vm, ea.to_u64())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_st32(mut vm: [u8], ea: u32, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_ld8(vm: [u8], ea: u32) -> u8 {
     vm[ea.to_u64()]
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_zero_vec() -> simd<u32, 4> {
     std.simd.u32x4.splat(0u32)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_ones_vec() -> simd<u32, 4> {
     std.simd.u32x4.splat(0xFFFFFFFFu32)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_ld_vec4(vm: [u8], ea: u32) -> simd<u32, 4> {
     let off = ea.to_u64()
@@ -74,7 +74,7 @@ priv fn p003546a0_ld_vec4(vm: [u8], ea: u32) -> simd<u32, 4> {
     ])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_st_vec4(mut vm: [u8], ea: u32, value: simd<u32, 4>) {
     let w = std.simd.u32x4.to_array(value)
@@ -85,7 +85,7 @@ priv fn p003546a0_st_vec4(mut vm: [u8], ea: u32, value: simd<u32, 4>) {
     std.bytes.store_u32_be_slice(mut vm, off + 12u64, w[3])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_quad_ea(ea: u32) -> u32 {
     ea & 0xFFFFFFF0u32
@@ -96,7 +96,7 @@ priv fn p003546a0_quad_ea(ea: u32) -> u32 {
 // unpack / shuffle_epi32 on big-endian guest vector bytes).
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_vec_to_bytes(v: simd<u32, 4>) -> [u8; 16] {
     let w = std.simd.u32x4.to_array(v)
@@ -114,7 +114,7 @@ priv fn p003546a0_vec_to_bytes(v: simd<u32, 4>) -> [u8; 16] {
     out
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_vec_from_bytes(b: [u8; 16]) -> simd<u32, 4> {
     std.simd.u32x4.from_array([
@@ -138,7 +138,7 @@ priv fn p003546a0_vec_from_bytes(b: [u8; 16]) -> simd<u32, 4> {
 }
 
 // _mm_alignr_epi8(a, b, imm): (b || a) >> imm bytes.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_alignr(a: simd<u32, 4>, b: simd<u32, 4>, imm: u32) -> simd<u32, 4> {
     let ab = p003546a0_vec_to_bytes(a)
@@ -155,7 +155,7 @@ priv fn p003546a0_alignr(a: simd<u32, 4>, b: simd<u32, 4>, imm: u32) -> simd<u32
 }
 
 // PPC vperm: selector low 4 bits index; bit 4 selects source b.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_vperm(a: simd<u32, 4>, b: simd<u32, 4>, c: simd<u32, 4>) -> simd<u32, 4> {
     let ab = p003546a0_vec_to_bytes(a)
@@ -173,7 +173,7 @@ priv fn p003546a0_vperm(a: simd<u32, 4>, b: simd<u32, 4>, c: simd<u32, 4>) -> si
 }
 
 // lvsl base byte: bytes (base + i) mod 256.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_lvsl(base: u8) -> simd<u32, 4> {
     let out: [u8; 16] = [0u8; 16]
@@ -186,7 +186,7 @@ priv fn p003546a0_lvsl(base: u8) -> simd<u32, 4> {
 }
 
 // _mm_shuffle_epi32(v, imm).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_shuffle32(v: simd<u32, 4>, imm: u32) -> simd<u32, 4> {
     let w = std.simd.u32x4.to_array(v)
@@ -197,7 +197,7 @@ priv fn p003546a0_shuffle32(v: simd<u32, 4>, imm: u32) -> simd<u32, 4> {
     std.simd.u32x4.from_array([w[i0], w[i1], w[i2], w[i3]])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_splat_lane(v: simd<u32, 4>, lane: u32) -> simd<u32, 4> {
     let w = std.simd.u32x4.to_array(v)
@@ -207,7 +207,7 @@ priv fn p003546a0_splat_lane(v: simd<u32, 4>, lane: u32) -> simd<u32, 4> {
 }
 
 // _mm_unpacklo_epi32 / _mm_unpackhi_epi32.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_unpacklo32(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
     let wa = std.simd.u32x4.to_array(a)
@@ -215,7 +215,7 @@ priv fn p003546a0_unpacklo32(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
     std.simd.u32x4.from_array([wa[0], wb[0], wa[1], wb[1]])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_unpackhi32(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
     let wa = std.simd.u32x4.to_array(a)
@@ -227,7 +227,7 @@ priv fn p003546a0_unpackhi32(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
 // Bit-exact guest big-endian f32x4 arithmetic (strictly unfused).
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_to_f32(v: simd<u32, 4>) -> simd<f32, 4> {
     let w = std.simd.u32x4.to_array(v)
@@ -239,7 +239,7 @@ priv fn p003546a0_to_f32(v: simd<u32, 4>) -> simd<f32, 4> {
     ])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_from_f32(v: simd<f32, 4>) -> simd<u32, 4> {
     let a = std.simd.f32x4.to_array(v)
@@ -251,7 +251,7 @@ priv fn p003546a0_from_f32(v: simd<f32, 4>) -> simd<u32, 4> {
     ])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_vadd(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
     p003546a0_from_f32(std.simd.f32x4.add(
@@ -260,7 +260,7 @@ priv fn p003546a0_vadd(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
     ))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_vsub(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
     p003546a0_from_f32(std.simd.f32x4.sub(
@@ -269,7 +269,7 @@ priv fn p003546a0_vsub(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
     ))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_vmul(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
     p003546a0_from_f32(std.simd.f32x4.mul(
@@ -278,7 +278,7 @@ priv fn p003546a0_vmul(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
     ))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_vdiv(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
     p003546a0_from_f32(std.simd.f32x4.div(
@@ -317,7 +317,7 @@ priv fn Ppu0035DispatchCall.zero() -> Ppu0035DispatchCall {
 }
 
 // Resolve obj -> vtable -> slot_off -> descriptor -> (target, toc).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_resolve_vtable(
     vm: [u8],
@@ -417,7 +417,7 @@ pub fn native_ppu_003546A0_dispatch(vm: [u8], self_ea: u32) -> Ppu003546A0Result
 // returns obj+0xA0; otherwise returns 0.
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_00354780_active_ptr(vm: [u8], self_ea: u32) -> u32 {
@@ -851,7 +851,7 @@ priv fn Ppu00354D88Result.empty() -> Ppu00354D88Result {
 //   r10 = (uint64_t)ppc_sraw((int32_t)r0, 31)
 //   r9 = rlwinm((uint32_t)((r10 ^ r0) - r10 - 1), 1, 31, 31)
 //   result = (int32_t)res8 < (int32_t)r9
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_00354d88_less(res8: u32, field60: u32) -> bool {
     let r0: u64 = field60.to_u64() ^ 0xFFFFFFFFFFFFFFFFu64
@@ -866,7 +866,7 @@ priv fn p003546a0_00354d88_less(res8: u32, field60: u32) -> bool {
     res8.to_i32() < r9_bit
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p003546a0_append_call(
     mut out: Ppu00354D88Result,

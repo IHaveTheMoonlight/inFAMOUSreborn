@@ -34,8 +34,9 @@ namespace infamous_recompiled
 
 // Exact SpuContext ABI wrapper matching pmwws_spu_func_00002C60 bit-for-bit.
 // Returns true if a job state is active (next PC = 0x2C68), false if idle (0x2CE0).
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn pmwws_native_00002C60(mut ctx: ps3_cpu_state.SpuContext) -> bool {
     let state = ctx.ls_read128(0x12A0u32)
     ctx.gpr[2] = state
@@ -53,6 +54,7 @@ pub fn pmwws_native_00002C60(mut ctx: ps3_cpu_state.SpuContext) -> bool {
 // lifted helpers when DMA or ring writes are active.
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn pmwws_native_00002BF0(
     mut ctx: ps3_cpu_state.SpuContext,
     mut rt: ps3_spu.SpuRuntimeState,
@@ -164,6 +166,7 @@ pub fn pmwws_native_00002BF0(
 // Inlines 0x2660 and the empty-ring fast path of 0x2808.
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn pmwws_native_00002D40(
     mut ctx: ps3_cpu_state.SpuContext,
     mut rt: ps3_spu.SpuRuntimeState,
@@ -199,24 +202,27 @@ pub fn pmwws_native_00002D40(
 // Bit-exact 4-wide SIMD rewrite of SPU callee 0x00009390 (f16 bits -> f32 bits).
 // Matches SPU selb behavior identically, including exp == 0 preserving mantissa
 // bits with zeroed exponent (SPU subnormal/denorm representation).
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_jobmod_69f0_f16_to_f32_bits_x4(h: simd<u32, 4>) -> simd<u32, 4> {
-    let a = std.simd.u32x4.to_array(h)
-    let out: [u32; 4] = [0u32; 4]
-    for lane in 0u64..4u64 {
-        let bits = a[lane] & 0xFFFFu32
-        let sign = (bits >> 15u32) << 31u32
-        let exp = (bits >> 10u32) & 0x1Fu32
-        let mant = (bits & 0x3FFu32) << 13u32
-        let exp_bits = if exp == 0u32 { 0u32 } else { (exp + 112u32) << 23u32 }
-        out[lane] = sign | exp_bits | mant
-    }
-    std.simd.u32x4.from_array(out)
+    let zero = std.simd.u32x4.splat(0u32)
+    let bits = h & std.simd.u32x4.splat(0xFFFFu32)
+    let sign = (bits >> std.simd.u32x4.splat(15u32)) << std.simd.u32x4.splat(31u32)
+    let exp = (bits >> std.simd.u32x4.splat(10u32)) & std.simd.u32x4.splat(0x1Fu32)
+    let mant = (bits & std.simd.u32x4.splat(0x3FFu32)) << std.simd.u32x4.splat(13u32)
+    let nz = exp != zero
+    let exp_bits = std.simd.u32x4.select(
+        nz,
+        (exp + std.simd.u32x4.splat(112u32)) << std.simd.u32x4.splat(23u32),
+        zero,
+    )
+    sign | exp_bits | mant
 }
 
 // Zero-alloc 4-wide batch f16 -> f32 conversion matching 0x00009390 bit-for-bit.
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_jobmod_69f0_f16_to_f32_batch_simd(
     src_h: [u16],
     mut dst_f32: [f32],
@@ -251,8 +257,9 @@ pub fn native_jobmod_69f0_f16_to_f32_batch_simd(
 // Exact angle-to-bucket index from jobmod_d46637430ef9_e5BB8_spu_func_000069F0:
 //   f = f16_to_f32(angle_f16)
 //   idx = spu_cflts(spu_fma(f, 1440.0f32, 0.5f32), 173) + base_idx
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_jobmod_69f0_bucket_index(angle_f16: u16, base_idx: u32) -> i32 {
     let bits = angle_f16.to_u32()
     let sign = (bits >> 15u32) << 31u32
@@ -261,12 +268,8 @@ pub fn native_jobmod_69f0_bucket_index(angle_f16: u16, base_idx: u32) -> i32 {
     let exp_bits = if exp == 0u32 { 0u32 } else { (exp + 112u32) << 23u32 }
     let f = std.f32.from_bits(sign | exp_bits | mant)
     // Exact constants from 0x69F0: ilhu(0x44B4) = 1440.0f32, ilhu(0x3F00) = 0.5f32
-    let v_scaled = std.simd.f32x4.fma(
-        std.simd.f32x4.splat(f),
-        std.simd.f32x4.splat(1440.0f32),
-        std.simd.f32x4.splat(0.5f32),
-    )
-    let truncated = std.f32.to_i32_sat(std.simd.f32x4.lane(v_scaled, 0u64))
+    let v_scaled = std.f32.fma(f, 1440.0f32, 0.5f32)
+    let truncated = std.f32.to_i32_sat(v_scaled)
     truncated + base_idx.to_i32()
 }
 
@@ -274,6 +277,7 @@ pub fn native_jobmod_69f0_bucket_index(angle_f16: u16, base_idx: u32) -> i32 {
 // 0x6B10 (lines 3063-3081). Uses exact SPU constant 0x3A360B60 (1/1440) and
 // single IEEE-754 FMA Newton-Raphson refinement step.
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_jobmod_69f0_xform_and_recip_simd(
     m: Mat4,
     pts: [f32],
@@ -285,7 +289,7 @@ pub fn native_jobmod_69f0_xform_and_recip_simd(
     mut out_t: [f32],
     count: u64,
 ) {
-    let inv1440 = std.simd.f32x4.splat(std.f32.from_bits(0x3A360B60u32))
+    let inv1440 = std.f32.from_bits(0x3A360B60u32)
     let ones = std.simd.f32x4.splat(1.0f32)
     let i: u64 = 0u64
     let off: u64 = 0u64
@@ -309,7 +313,7 @@ pub fn native_jobmod_69f0_xform_and_recip_simd(
         //   y0 = 1/d; err = fnms(y0, d, 1.0) = 1.0 - y0*d; y1 = fma(err, y0, y0)
         let d = denom[i]
         let r_scale = std.f32.from_bits(0x36800000u32) * delta_i32[i].to_f32()
-        let scaled = r_scale * std.simd.f32x4.lane(inv1440, 0u64)
+        let scaled = r_scale * inv1440
         let vd = std.simd.f32x4.splat(d)
         let y0 = std.simd.f32x4.div(ones, vd)
         let err = std.simd.f32x4.fma(std.simd.f32x4.neg(y0), vd, ones)
@@ -322,8 +326,9 @@ pub fn native_jobmod_69f0_xform_and_recip_simd(
 }
 
 // Exact big-endian 3x signed i16 unpack from callee 0x00009888 (first stage).
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_jobmod_69f0_unpack_int3_s16_be(bytes: [u8], off: u64) -> [i32; 3] {
     let x = (((bytes[off].to_u32() << 8u32) | bytes[off + 1u64].to_u32()).to_u16().to_i16()).to_i32()
     let y = (((bytes[off + 2u64].to_u32() << 8u32) | bytes[off + 3u64].to_u32()).to_u16().to_i16()).to_i32()
@@ -340,8 +345,9 @@ pub fn native_jobmod_69f0_unpack_int3_s16_be(bytes: [u8], off: u64) -> [i32; 3] 
 // 0xFD20..0xFD98 in jobmod_e8de8458194f_eDF40_spu_func_0000FBF0.
 // Matches truncating-toward-zero quotient and dividend-signed remainder 100%
 // bit-for-bit (and avoids trapping on INT32_MIN / -1 or den == 0).
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_jobmod_fbf0_sdiv_mod(num: i32, den: i32) -> (i32, i32) {
     if den == 0i32 {
         return (0i32, 0i32)
@@ -358,8 +364,9 @@ pub fn native_jobmod_fbf0_sdiv_mod(num: i32, den: i32) -> (i32, i32) {
 //   (_, rem) = sdiv_mod(idx + 1, 3)
 //   ea_off   = 21888 + (rem << 9)
 //   dma_size = (raw_size + 15) & ~15
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_jobmod_fbf0_slot_addr(idx: i32, raw_size: u32) -> (u32, u32) {
     let (_, rem) = native_jobmod_fbf0_sdiv_mod(idx + 1i32, 3i32)
     let ea_off = 21888u32 + (rem.to_u32() << 9u32)
@@ -369,8 +376,9 @@ pub fn native_jobmod_fbf0_slot_addr(idx: i32, raw_size: u32) -> (u32, u32) {
 
 // Exact active-entry check from 0xFBF0 entry (lines 13500-13514):
 //   flag_byte == 0 || ((tag_word << 24) >>_s 29) == expected_tag
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_jobmod_fbf0_select_active_mask(
     flag_byte: u8,
     tag_word: u32,
@@ -390,7 +398,8 @@ pub fn native_jobmod_fbf0_select_active_mask(
 
 // Exact SIMD 3x3 cross-product cofactors & determinant from 0xB834 (lines 8580-8653):
 //   c0 = v0 x v1,  c1 = v2 x v0,  c2 = v1 x v2,  det = dot3(c0, v2)
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn native_jobmod_b668_cross3_det_simd(
     v0: simd<f32, 4>,
     v1: simd<f32, 4>,
@@ -417,13 +426,10 @@ pub fn native_jobmod_b668_cross3_det_simd(
     (c0, c1, c2, det)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn write_be_u32_checked(mut dst: [u8], off: u64, v: u32) {
-    dst[off] = (v >> 24u32).to_u8()
-    dst[off + 1u64] = (v >> 16u32).to_u8()
-    dst[off + 2u64] = (v >> 8u32).to_u8()
-    dst[off + 3u64] = v.to_u8()
+    std.bytes.store_u32_be_slice(mut dst, off, v)
 }
 
 // Bounds-checked zero-alloc 72-byte big-endian record packer matching 0xB688:
@@ -432,13 +438,14 @@ priv fn write_be_u32_checked(mut dst: [u8], off: u64, v: u32) {
 //   [+0x08..+0x48] = 4x4 f32 matrix in big-endian word order
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_jobmod_b668_pack_record72(
     mut dst: [u8],
     off: u64,
     tag_word: u32,
     m: Mat4,
 ) -> bool {
-    if off + 72u64 > dst.len() {
+    if off > dst.len() || dst.len() - off < 72u64 {
         return false
     }
     write_be_u32_checked(mut dst, off, 0x00441EFCu32)
@@ -463,7 +470,7 @@ pub fn native_jobmod_b668_pack_record72(
 //    fused 4-plane frustum visibility test (0x4778).
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn spu_shl_u32(val: u32, shift: u32) -> u32 {
     if shift >= 32u32 { 0u32 } else { val << shift }
@@ -475,8 +482,9 @@ priv fn spu_shl_u32(val: u32, shift: u32) -> u32 {
 //   sy = b[4], extent = (u8(b[5]), u8(b[6]), u8(b[7])) << sy
 //   scaled by exact csflt(x, 155) = 2^-18 = std.f32.from_bits(0x36800000).
 // Returns (aabb_min, aabb_max) = (center - extent, center + extent).
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_jobmod_5334_unpack_qaabb_simd(
     bytes: [u8],
     off: u64,
@@ -505,7 +513,8 @@ pub fn native_jobmod_5334_unpack_qaabb_simd(
 }
 
 // Exact native rewrite of jobmod_50f371dc382d_e3D90_spu_func_00007598 (Arvo OBB transform).
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn native_jobmod_5334_transform_obb_simd(
     m: Mat4,
     aabb_min: simd<f32, 4>,
@@ -560,7 +569,7 @@ priv fn cull_qaabb_batch8_slow(
     mask
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn qaabb_gather_i8_f32x8(
     q_lo: simd<u8, 32>,
@@ -576,7 +585,7 @@ priv fn qaabb_gather_i8_f32x8(
     std.simd.f32x8.load(std.simd.u8x32.to_array(u), 0u64) - sub_bias
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn qaabb_gather_u8_f32x8(
     q_lo: simd<u8, 32>,
@@ -591,7 +600,7 @@ priv fn qaabb_gather_u8_f32x8(
     std.simd.f32x8.load(std.simd.u8x32.to_array(u), 0u64) - sub_bias
 }
 
-@inline
+@inline(always)
 priv fn qaabb_eval_plane(
     cx: simd<f32, 8>, cy: simd<f32, 8>, cz: simd<f32, 8>,
     ex: simd<f32, 8>, ey: simd<f32, 8>, ez: simd<f32, 8>,
@@ -691,6 +700,7 @@ priv fn cull_qaabb_batch8_mixed(
 //   (0x4B000000 - 8388608 / 8388736) — zero scalar byte loads, zero vpinsrb,
 //   zero vcvtsi2ss, and zero spilled plane YMM vectors.
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_jobmod_5334_cull_qaabb_batch_simd(
     planes: [simd<f32, 4>; 4],
     m: Mat4,
@@ -698,7 +708,8 @@ pub fn native_jobmod_5334_cull_qaabb_batch_simd(
     mut vis_out: [u8],
     count: u64,
 ) -> u64 {
-    if count == 0u64 || qaabb_bytes.len() < count * 8u64 || vis_out.len() < count {
+    let qaabb_len = qaabb_bytes.len()
+    if count == 0u64 || count > qaabb_len / 8u64 || vis_out.len() < count {
         return 0u64
     }
     let mr0 = std.simd.f32x4.to_array(m.r0)
@@ -808,20 +819,20 @@ pub fn native_jobmod_5334_cull_qaabb_batch_simd(
     let visible: u64 = 0u64
     let i: u64 = 0u64
     let off: u64 = 0u64
+    let tmp_m: [u8; 32] = [0u8; 32]
     while i + 8u64 <= count {
         let b = qaabb_bytes[off..off + 64u64]
-        let q_lo = std.simd.u8x32.load(b, 0u64)
-        let q_hi = std.simd.u8x32.load(b, 32u64)
-        let u_lo = std.simd.u32x8.load(b, 0u64) & m_sh_u32
-        let u_hi = std.simd.u32x8.load(b, 32u64) & m_sh_u32
-        let sx0 = b[0].to_u32()
-        let sy0 = b[4].to_u32()
+        let q_lo = std.simd.u8x32.load(qaabb_bytes, off)
+        let q_hi = std.simd.u8x32.load(qaabb_bytes, off + 32u64)
+        let u_lo = std.simd.u32x8.load(qaabb_bytes, off) & m_sh_u32
+        let u_hi = std.simd.u32x8.load(qaabb_bytes, off + 32u64) & m_sh_u32
+        let sx0 = qaabb_bytes[off].to_u32()
+        let sy0 = qaabb_bytes[off + 4u64].to_u32()
         let s0_v = std.simd.u32x8.from_array([sx0, sy0, sx0, sy0, sx0, sy0, sx0, sy0])
         let all_eq = std.simd.boolx8.bitmask((u_lo == s0_v) & (u_hi == s0_v)) == 0xFFu32
         let mask: u64 = if all_eq && sx0 < 23u32 && sy0 < 23u32 {
             // Fold 2^sx0 / 2^sy0 directly into the exact IEEE-754 float-bias magic exponent
             // (eliminates all 6 vmulps scale ops in the common uniform-shift case).
-            let tmp_m: [u8; 32] = [0u8; 32]
             std.simd.u32x8.store(std.simd.u32x8.splat(0x4B000000u32 + (sx0 << 23u32)), mut tmp_m, 0u64)
             let magic_cx = std.simd.u8x32.load(tmp_m, 0u64)
             std.simd.u32x8.store(std.simd.u32x8.splat(0x4B000000u32 + (sy0 << 23u32)), mut tmp_m, 0u64)
@@ -859,15 +870,14 @@ pub fn native_jobmod_5334_cull_qaabb_batch_simd(
         i += 8u64
     }
     while i < count {
-        let b = qaabb_bytes[off..off + 8u64]
-        let sx = b[0].to_u32()
-        let sy = b[4].to_u32()
-        let cx = spu_shl_u32(b[1].to_i8().to_i32().to_u32(), sx).to_i32().to_f32()
-        let cy = spu_shl_u32(b[2].to_i8().to_i32().to_u32(), sx).to_i32().to_f32()
-        let cz = spu_shl_u32(b[3].to_i8().to_i32().to_u32(), sx).to_i32().to_f32()
-        let ex = spu_shl_u32(b[5].to_u32(), sy).to_i32().to_f32()
-        let ey = spu_shl_u32(b[6].to_u32(), sy).to_i32().to_f32()
-        let ez = spu_shl_u32(b[7].to_u32(), sy).to_i32().to_f32()
+        let sx = qaabb_bytes[off].to_u32()
+        let sy = qaabb_bytes[off + 4u64].to_u32()
+        let cx = spu_shl_u32(qaabb_bytes[off + 1u64].to_i8().to_i32().to_u32(), sx).to_i32().to_f32()
+        let cy = spu_shl_u32(qaabb_bytes[off + 2u64].to_i8().to_i32().to_u32(), sx).to_i32().to_f32()
+        let cz = spu_shl_u32(qaabb_bytes[off + 3u64].to_i8().to_i32().to_u32(), sx).to_i32().to_f32()
+        let ex = spu_shl_u32(qaabb_bytes[off + 5u64].to_u32(), sy).to_i32().to_f32()
+        let ey = spu_shl_u32(qaabb_bytes[off + 6u64].to_u32(), sy).to_i32().to_f32()
+        let ez = spu_shl_u32(qaabb_bytes[off + 7u64].to_u32(), sy).to_i32().to_f32()
         let ok = (cx * c0x_s + cy * c0y_s + cz * c0z_s + d0_s + ex * e0x_s + ey * e0y_s + ez * e0z_s) >= 0.0f32
             && (cx * c1x_s + cy * c1y_s + cz * c1z_s + d1_s + ex * e1x_s + ey * e1y_s + ez * e1z_s) >= 0.0f32
             && (cx * c2x_s + cy * c2y_s + cz * c2z_s + d2_s + ex * e2x_s + ey * e2y_s + ez * e2z_s) >= 0.0f32
@@ -886,7 +896,8 @@ pub fn native_jobmod_5334_cull_qaabb_batch_simd(
 // ----------------------------------------------------------------------------
 
 // Exact native SIMD rewrite of the 4 parallel FMA chains in 0x55B0 (lines 1715-1778).
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn native_jobmod_55b0_xform_affine_node_simd(
     parent: Mat4,
     pos_in: [f32; 3],
@@ -930,10 +941,11 @@ pub fn native_jobmod_55b0_xform_affine_node_simd(
 
 // Bounds-checked zero-alloc 64-byte big-endian node writer matching 0x55B0
 // (lines 1815-1818: stores r0 at +0x00, r1 at +0x10, r2 at +0x20, r3 at +0x30).
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_jobmod_55b0_pack_node64_be(mut dst: [u8], off: u64, xformed: Mat4) -> bool {
-    if off + 64u64 > dst.len() {
+    if off > dst.len() || dst.len() - off < 64u64 {
         return false
     }
     let r0 = std.simd.f32x4.to_array(xformed.r0)

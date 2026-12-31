@@ -102,37 +102,37 @@ priv struct Ppu25CopyPlan {
 // Guest-memory access helpers (all guest words are big-endian).
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu25_has_range(vm: [u8], off: u64, len: u64) -> bool {
     off <= vm.len() && len <= vm.len() - off
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu25_load_be16(vm: [u8], off: u64) -> u16 {
     std.bytes.load_u16_be(vm, off)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu25_load_be32(vm: [u8], off: u64) -> u32 {
     std.bytes.load_u32_be(vm, off)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu25_store_be32(mut vm: [u8], off: u64, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, off, value)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu25_load_be_f32(vm: [u8], off: u64) -> f32 {
     std.f32.from_bits(ppu25_load_be32(vm, off))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu25_load_rect(vm: [u8], rect_ea: u32) -> simd<f32, 4> {
     let off = rect_ea.to_u64()
@@ -151,13 +151,13 @@ priv fn ppu25_load_rect(vm: [u8], rect_ea: u32) -> simd<f32, 4> {
 // back to f32 via ppu_fp_single(), preserving PPC NaN quieting rules.
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu25_fp_quiet(x: f64) -> f64 {
     std.f64.from_bits(std.f64.to_bits(x) | 0x0008000000000000u64)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu25_fp_bin(a: f64, b: f64, r: f64) -> f64 {
     if std.f64.is_nan(a) { return ppu25_fp_quiet(a) }
@@ -166,25 +166,25 @@ priv fn ppu25_fp_bin(a: f64, b: f64, r: f64) -> f64 {
     r
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu25_fadd(a: f64, b: f64) -> f64 {
     ppu25_fp_bin(a, b, a + b)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu25_fsub(a: f64, b: f64) -> f64 {
     ppu25_fp_bin(a, b, a - b)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu25_fmul(a: f64, b: f64) -> f64 {
     ppu25_fp_bin(a, b, a * b)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu25_fmadd_core(a: f64, c: f64, b: f64) -> f64 {
     if std.f64.is_nan(a) { return ppu25_fp_quiet(a) }
@@ -195,31 +195,31 @@ priv fn ppu25_fmadd_core(a: f64, c: f64, b: f64) -> f64 {
     r
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu25_fp_single(r: f64) -> f64 {
     if std.f64.is_nan(r) { r } else { r.to_f32().to_f64() }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu25_add_s(a: f64, b: f64) -> f64 {
     ppu25_fp_single(ppu25_fadd(a, b))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu25_sub_s(a: f64, b: f64) -> f64 {
     ppu25_fp_single(ppu25_fsub(a, b))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu25_mul_s(a: f64, b: f64) -> f64 {
     ppu25_fp_single(ppu25_fmul(a, b))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu25_fma_s(a: f64, c: f64, b: f64) -> f64 {
     ppu25_fp_single(ppu25_fmadd_core(a, c, b))
@@ -234,7 +234,7 @@ priv fn ppu25_fma_s(a: f64, c: f64, b: f64) -> f64 {
 // and writes (old & 0x00FFFFFF) | tag to *(u32*)(item[+0x1C] + 8).
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_0025E418_header_tag(sum: u32) -> u32 {

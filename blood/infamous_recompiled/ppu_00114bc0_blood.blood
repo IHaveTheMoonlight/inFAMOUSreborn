@@ -167,22 +167,22 @@ pub fn P114F60Hooks.noop() -> P114F60Hooks {
 // Portable 128-bit vector helpers (raw guest words, big-endian byte order).
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 priv fn p114_v4_zero() -> P114V4 {
     P114V4 { w0: 0u32, w1: 0u32, w2: 0u32, w3: 0u32 }
 }
 
-@inline
+@inline(always)
 priv fn p114_v4_splat(x: u32) -> P114V4 {
     P114V4 { w0: x, w1: x, w2: x, w3: x }
 }
 
-@inline
+@inline(always)
 priv fn p114_v4_splat_f32(x: f32) -> P114V4 {
     p114_v4_splat(std.f32.to_bits(x))
 }
 
-@inline
+@inline(always)
 priv fn p114_v4_lane(v: P114V4, idx: u32) -> u32 {
     match idx {
         0u32 => v.w0,
@@ -192,7 +192,7 @@ priv fn p114_v4_lane(v: P114V4, idx: u32) -> u32 {
     }
 }
 
-@inline
+@inline(always)
 priv fn p114_v4_to_f32x4(v: P114V4) -> simd<f32, 4> {
     std.simd.f32x4.from_array([
         std.f32.from_bits(v.w0),
@@ -202,7 +202,7 @@ priv fn p114_v4_to_f32x4(v: P114V4) -> simd<f32, 4> {
     ])
 }
 
-@inline
+@inline(always)
 priv fn p114_v4_from_f32x4(v: simd<f32, 4>) -> P114V4 {
     let a = std.simd.f32x4.to_array(v)
     P114V4 {
@@ -213,7 +213,7 @@ priv fn p114_v4_from_f32x4(v: simd<f32, 4>) -> P114V4 {
     }
 }
 
-@inline
+@inline(always)
 priv fn p114_v4_add(a: P114V4, b: P114V4) -> P114V4 {
     p114_v4_from_f32x4(std.simd.f32x4.add(
         p114_v4_to_f32x4(a),
@@ -221,7 +221,7 @@ priv fn p114_v4_add(a: P114V4, b: P114V4) -> P114V4 {
     ))
 }
 
-@inline
+@inline(always)
 priv fn p114_v4_sub(a: P114V4, b: P114V4) -> P114V4 {
     p114_v4_from_f32x4(std.simd.f32x4.sub(
         p114_v4_to_f32x4(a),
@@ -229,7 +229,7 @@ priv fn p114_v4_sub(a: P114V4, b: P114V4) -> P114V4 {
     ))
 }
 
-@inline
+@inline(always)
 priv fn p114_v4_mul(a: P114V4, b: P114V4) -> P114V4 {
     p114_v4_from_f32x4(std.simd.f32x4.mul(
         p114_v4_to_f32x4(a),
@@ -237,7 +237,7 @@ priv fn p114_v4_mul(a: P114V4, b: P114V4) -> P114V4 {
     ))
 }
 
-@inline
+@inline(always)
 priv fn p114_v4_mul_add(a: P114V4, b: P114V4, c: P114V4) -> P114V4 {
     let af = p114_v4_to_f32x4(a)
     let bf = p114_v4_to_f32x4(b)
@@ -248,12 +248,12 @@ priv fn p114_v4_mul_add(a: P114V4, b: P114V4, c: P114V4) -> P114V4 {
     ))
 }
 
-@inline
+@inline(always)
 priv fn p114_v4_square_add_zero(v: P114V4) -> P114V4 {
     p114_v4_mul_add(v, v, p114_v4_zero())
 }
 
-@inline
+@inline(always)
 priv fn p114_v4_abs(v: P114V4) -> P114V4 {
     P114V4 {
         w0: v.w0 & 0x7FFFFFFFu32,
@@ -263,7 +263,7 @@ priv fn p114_v4_abs(v: P114V4) -> P114V4 {
     }
 }
 
-@inline
+@inline(always)
 priv fn p114_v4_and(a: P114V4, b: P114V4) -> P114V4 {
     P114V4 {
         w0: a.w0 & b.w0,
@@ -273,7 +273,7 @@ priv fn p114_v4_and(a: P114V4, b: P114V4) -> P114V4 {
     }
 }
 
-@inline
+@inline(always)
 priv fn p114_mask_lanes012() -> P114V4 {
     P114V4 {
         w0: 0xFFFFFFFFu32,
@@ -283,7 +283,7 @@ priv fn p114_mask_lanes012() -> P114V4 {
     }
 }
 
-@inline
+@inline(always)
 priv fn p114_mask_lane3() -> P114V4 {
     P114V4 {
         w0: 0u32,
@@ -293,7 +293,7 @@ priv fn p114_mask_lane3() -> P114V4 {
     }
 }
 
-@inline
+@inline(always)
 priv fn p114_mask_lane2() -> P114V4 {
     P114V4 {
         w0: 0u32,
@@ -303,14 +303,14 @@ priv fn p114_mask_lane2() -> P114V4 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p114_word_byte_be(w: u32, idx: u64) -> u8 {
     let sh = (24u64 - idx * 8u64).to_u32()
     (w >> sh).to_u8()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p114_v4_byte(v: P114V4, idx: u64) -> u8 {
     let lane = (idx >> 2u64).to_u32()
@@ -318,7 +318,7 @@ priv fn p114_v4_byte(v: P114V4, idx: u64) -> u8 {
     p114_word_byte_be(word, idx & 3u64)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p114_v4_from_bytes(b: [u8; 16]) -> P114V4 {
     P114V4 {
@@ -333,7 +333,7 @@ priv fn p114_v4_from_bytes(b: [u8; 16]) -> P114V4 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p114_vperm(a: P114V4, b: P114V4, c: P114V4) -> P114V4 {
     let out: [u8; 16] = [0u8; 16]
@@ -348,7 +348,7 @@ priv fn p114_vperm(a: P114V4, b: P114V4, c: P114V4) -> P114V4 {
     p114_v4_from_bytes(out)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p114_alignr_bytes(a: P114V4, b: P114V4, n: u64) -> P114V4 {
     let out: [u8; 16] = [0u8; 16]
@@ -362,17 +362,17 @@ priv fn p114_alignr_bytes(a: P114V4, b: P114V4, n: u64) -> P114V4 {
     p114_v4_from_bytes(out)
 }
 
-@inline
+@inline(always)
 priv fn p114_unpacklo32(a: P114V4, b: P114V4) -> P114V4 {
     P114V4 { w0: a.w0, w1: b.w0, w2: a.w1, w3: b.w1 }
 }
 
-@inline
+@inline(always)
 priv fn p114_unpackhi32(a: P114V4, b: P114V4) -> P114V4 {
     P114V4 { w0: a.w2, w1: b.w2, w2: a.w3, w3: b.w3 }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p114_shuffle32(v: P114V4, imm: u32) -> P114V4 {
     let i0 = imm & 3u32
@@ -387,7 +387,7 @@ priv fn p114_shuffle32(v: P114V4, imm: u32) -> P114V4 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p114_blendv_bytes(a: P114V4, b: P114V4, mask: P114V4) -> P114V4 {
     let out: [u8; 16] = [0u8; 16]
@@ -405,12 +405,12 @@ priv fn p114_blendv_bytes(a: P114V4, b: P114V4, mask: P114V4) -> P114V4 {
 // PPC floating-point helpers (bit-exact NaN / signed-zero rules).
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 priv fn p114_quiet_f32(x: f32) -> f32 {
     std.f32.from_bits(std.f32.to_bits(x) | 0x00400000u32)
 }
 
-@inline
+@inline(always)
 priv fn p114_fmul_f32(a: f32, b: f32) -> f32 {
     if a != a { return p114_quiet_f32(a) }
     if b != b { return p114_quiet_f32(b) }
@@ -419,7 +419,7 @@ priv fn p114_fmul_f32(a: f32, b: f32) -> f32 {
     r.to_f32()
 }
 
-@inline
+@inline(always)
 priv fn p114_cr_f64(a: f64, b: f64) -> u32 {
     if a != a || b != b {
         1u32
@@ -432,7 +432,7 @@ priv fn p114_cr_f64(a: f64, b: f64) -> u32 {
     }
 }
 
-@inline
+@inline(always)
 priv fn p114_vmax_f32(a: f32, b: f32) -> f32 {
     if a != a { return p114_quiet_f32(a) }
     if b != b { return p114_quiet_f32(b) }
@@ -442,7 +442,7 @@ priv fn p114_vmax_f32(a: f32, b: f32) -> f32 {
     std.f32.from_bits(std.f32.to_bits(a) & std.f32.to_bits(b))
 }
 
-@inline
+@inline(always)
 priv fn p114_vmin_f32(a: f32, b: f32) -> f32 {
     if a != a { return p114_quiet_f32(a) }
     if b != b { return p114_quiet_f32(b) }
@@ -452,7 +452,7 @@ priv fn p114_vmin_f32(a: f32, b: f32) -> f32 {
     std.f32.from_bits(std.f32.to_bits(a) | std.f32.to_bits(b))
 }
 
-@inline
+@inline(always)
 priv fn p114_v4_max(a: P114V4, b: P114V4) -> P114V4 {
     let af = p114_v4_to_f32x4(a)
     let bf = p114_v4_to_f32x4(b)
@@ -466,7 +466,7 @@ priv fn p114_v4_max(a: P114V4, b: P114V4) -> P114V4 {
     }
 }
 
-@inline
+@inline(always)
 priv fn p114_v4_min(a: P114V4, b: P114V4) -> P114V4 {
     let af = p114_v4_to_f32x4(a)
     let bf = p114_v4_to_f32x4(b)
@@ -484,51 +484,51 @@ priv fn p114_v4_min(a: P114V4, b: P114V4) -> P114V4 {
 // Guest-memory access helpers (callers validate ranges first).
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p114_u8_ok(vm: [u8], ea: u32) -> bool {
     ea.to_u64() + 1u64 <= vm.len()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p114_u16_ok(vm: [u8], ea: u32) -> bool {
     ea.to_u64() + 2u64 <= vm.len()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p114_u32_ok(vm: [u8], ea: u32) -> bool {
     ea.to_u64() + 4u64 <= vm.len()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p114_vec_ok(vm: [u8], ea: u32) -> bool {
     (ea & 0xFFFFFFF0u32).to_u64() + 16u64 <= vm.len()
 }
 
-@inline
+@inline(always)
 priv fn p114_load_u8(vm: [u8], ea: u32) -> u8 {
     vm[ea.to_u64()]
 }
 
-@inline
+@inline(always)
 priv fn p114_load_u16_be(vm: [u8], ea: u32) -> u16 {
     std.bytes.load_u16_be(vm, ea.to_u64())
 }
 
-@inline
+@inline(always)
 priv fn p114_load_u32_be(vm: [u8], ea: u32) -> u32 {
     std.bytes.load_u32_be(vm, ea.to_u64())
 }
 
-@inline
+@inline(always)
 priv fn p114_load_f32(vm: [u8], ea: u32) -> f32 {
     std.f32.from_bits(p114_load_u32_be(vm, ea))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p114_vec_load(vm: [u8], ea: u32) -> P114V4 {
     let base = (ea & 0xFFFFFFF0u32).to_u64()
@@ -540,12 +540,12 @@ priv fn p114_vec_load(vm: [u8], ea: u32) -> P114V4 {
     }
 }
 
-@inline
+@inline(always)
 priv fn p114_store_u8(mut vm: [u8], ea: u32, value: u8) {
     vm[ea.to_u64()] = value
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn p114_vec_store(mut vm: [u8], ea: u32, v: P114V4) {
     let base = (ea & 0xFFFFFFF0u32).to_u64()
@@ -555,7 +555,7 @@ priv fn p114_vec_store(mut vm: [u8], ea: u32, v: P114V4) {
     std.bytes.store_u32_be_slice(mut vm, base + 12u64, v.w3)
 }
 
-@inline
+@inline(always)
 priv fn p114_broadcast_scalar_via_vperm(bits: u32, selector: P114V4) -> P114V4 {
     let lane = P114V4 { w0: bits, w1: 0u32, w2: 0u32, w3: 0u32 }
     let res = p114_vperm(p114_v4_zero(), lane, selector)

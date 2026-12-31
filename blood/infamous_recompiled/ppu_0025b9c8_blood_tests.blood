@@ -670,7 +670,7 @@ test "0025AA18 conditional reset calls submit and clears flag" {
     assert t0025_zero_alloc_aa18(mut vm, T0025_AA18_TOC, T0025_AA18_OBJ, hooks) == PPU0025_STATUS_OK
     assert t0025_log_count(vm) == 1u32
     assert t0025_log_get32(vm, 0u32, 0u64) == T0025_KIND_AA18_SUBMIT
-    assert t0025_log_get32(vm, 0u32, 4u64) == 0xDEADBEEFu32
+    assert t0025_log_get32(vm, 0u32, 4u64) == T0025_AA18_RESET_ARG
     assert t0025_log_get32(vm, 0u32, 8u64) == 0u32 // r4 = 0
     assert t0025_log_get32(vm, 0u32, 12u64) == T0025_AA18_RESET_PTR
     assert t0025_log_get32(vm, 0u32, 16u64) == 0x80000001u32 // r0 = flag
@@ -684,7 +684,7 @@ test "0025AA18 conditional reset calls submit and clears flag" {
     assert t0025_log_count(vm) == 2u32
     assert t0025_log_get32(vm, 0u32, 0u64) == T0025_KIND_AA18_EMIT
     assert t0025_log_get32(vm, 1u32, 0u64) == T0025_KIND_AA18_SUBMIT
-    assert t0025_log_get32(vm, 1u32, 4u64) == 0xDEADBEEFu32
+    assert t0025_log_get32(vm, 1u32, 4u64) == T0025_AA18_RESET_ARG
     assert t0025_get_be32(vm, T0025_AA18_FLAG_OBJ.to_u64() + 0x7D4u64) == 0u32
 }
 
@@ -724,7 +724,7 @@ test "0025AA18 integrates with the real 003D6130 emitter hook" {
     // Reset path ran and submitted reset arg.
     assert t0025_get_be32(vm, T0025_AA18_FLAG_OBJ.to_u64() + 0x7D4u64) == 0u32
     assert t0025_log_count(vm) == 1u32
-    assert t0025_log_get32(vm, 0u32, 4u64) == 0xDEADBEEFu32
+    assert t0025_log_get32(vm, 0u32, 4u64) == T0025_AA18_RESET_ARG
 }
 
 test "0025AA18 rejects out-of-bounds reads without invoking hooks" {
@@ -778,10 +778,10 @@ test "0025AA18 rejects out-of-bounds reads without invoking hooks" {
     assert t0025_zero_alloc_aa18(mut vm, T0025_AA18_TOC, T0025_AA18_OBJ, hooks) == PPU0025_STATUS_OOB
     assert t0025_log_count(vm) == 0u32
 
-    // Reset arg read OOB.
+    // Reset arg read OOB: r30-0x7FD8 slot yields an out-of-range reset pointer.
     t0025_scratch_reset(mut vm)
     t0025_setup_aa18(mut vm, 0u32, 1u32, 0x8800u32)
-    t0025_put_be32(mut vm, T0025_AA18_RESET_PTR.to_u64(), 0x0000FFFEu32)
+    t0025_put_be32(mut vm, T0025_AA18_GLOBAL.to_u64() - 0x7FD8u64, 0x0000FFFEu32)
     assert t0025_zero_alloc_aa18(mut vm, T0025_AA18_TOC, T0025_AA18_OBJ, hooks) == PPU0025_STATUS_OOB
     assert t0025_log_count(vm) == 0u32
     assert t0025_get_be32(vm, T0025_AA18_FLAG_OBJ.to_u64() + 0x7D4u64) == 1u32
@@ -1525,8 +1525,8 @@ test "0025CD40 copies vertices with halfword-swapped words and masked indices" {
 
     // Vertex 1 wrote nothing: its record words must not appear at slot 0.
     assert t0025_get_be32(vm, T0025_CD40_TABLE_BASE.to_u64()) == 0x5A5A5A5Au32
-    // Neighbour bytes outside the 16-byte destination slots stay sentinel.
-    assert vm[T0025_CD40_TABLE_BASE.to_u64() + 0x2Fu64] == 0x5Au8
+    // Slot at +0x20 is written through its final byte; neighbours stay sentinel.
+    assert vm[T0025_CD40_TABLE_BASE.to_u64() + 0x2Fu64] == 0xEEu8
     assert vm[T0025_CD40_TABLE_BASE.to_u64() + 0x40u64] == 0x5Au8
     assert vm[T0025_CD40_TABLE_BASE.to_u64() + 0x1Fu64] == 0x5Au8
 }
@@ -1582,7 +1582,7 @@ test "0025CD40 lazy setup hook receives args and supplies fields" {
     // Hook did overwrite fields, but no record/list/dest access occurred.
     assert t0025_get_be32(vm, T0025_CD40_OBJ.to_u64() + 0x1Cu64) == 0x00009999u32
     assert t0025_get_be32(vm, T0025_CD40_OBJ.to_u64() + 0x24u64) == 0x0000AAAAu32
-    assert vm[T0025_CD40_TABLE_BASE.to_u64() + 0x10u64] == 0x5Au8
+    assert vm[T0025_CD40_TABLE_BASE.to_u64() + 0x20u64] == 0x5Au8
 }
 
 test "0025CD40 start index offset and signed wrap guard" {
@@ -1625,7 +1625,7 @@ test "0025CD40 start index offset and signed wrap guard" {
         hooks,
     )
     assert rc_guard == PPU0025_STATUS_OK
-    assert t0025_get_be32(vm, T0025_CD40_TABLE_BASE.to_u64() + 0x40u64) == 0x5A5A5A5Au32
+    assert t0025_get_be32(vm, T0025_CD40_TABLE_BASE.to_u64() + 0x60u64) == 0x5A5A5A5Au32
 
     // Wrap path: start=0xFFFFFFFE, count=4 -> end=2, signed -2 < 2 true; 4 iterations.
     t0025_scratch_reset(mut vm)
@@ -1647,7 +1647,7 @@ test "0025CD40 start index offset and signed wrap guard" {
             mut vm,
             T0025_CD40_LISTS + k * 0x40u32,
             1u16,
-            slot.to_u16(),
+            (slot >> 4u32).to_u16(),
             0u16,
         )
         k += 1u32

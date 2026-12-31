@@ -28,40 +28,42 @@ namespace infamous_recompiled
 // Guest-memory helpers (all 32-bit guest words are big-endian).
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn scene_load_be32(vm: [u8], off: u64) -> u32 {
     std.bytes.load_u32_be(vm, off)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn scene_store_be32(mut vm: [u8], off: u64, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, off, value)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn scene_load_be_f32(vm: [u8], off: u64) -> f32 {
     std.f32.from_bits(std.bytes.load_u32_be(vm, off))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn scene_field_in_bounds(vm: [u8], ea: u32, off: u32) -> bool {
-    ea.to_u64() + off.to_u64() + 4u64 <= vm.len()
+priv fn scene_field_in_bounds(vm_len: u64, ea: u32, off: u32) -> bool {
+    let start = ea.to_u64() + off.to_u64()
+    start <= vm_len && vm_len - start >= 4u64
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn scene_node_fields_in_bounds(vm: [u8], ea: u32, next_off: u32, prev_off: u32) -> bool {
-    scene_field_in_bounds(vm, ea, next_off) && scene_field_in_bounds(vm, ea, prev_off)
+priv fn scene_node_fields_in_bounds(vm_len: u64, ea: u32, next_off: u32, prev_off: u32) -> bool {
+    scene_field_in_bounds(vm_len, ea, next_off) && scene_field_in_bounds(vm_len, ea, prev_off)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn scene_pos_in_bounds(vm: [u8], obj_ea: u32, pos_off: u32) -> bool {
-    obj_ea.to_u64() + pos_off.to_u64() + 12u64 <= vm.len()
+priv fn scene_pos_in_bounds(vm_len: u64, obj_ea: u32, pos_off: u32) -> bool {
+    let start = obj_ea.to_u64() + pos_off.to_u64()
+    start <= vm_len && vm_len - start >= 12u64
 }
 
 // ============================================================================
@@ -84,6 +86,7 @@ priv fn scene_pos_in_bounds(vm: [u8], obj_ea: u32, pos_off: u32) -> bool {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_scene_bucket_drain_0020a930(
     mut vm: [u8],
     buckets_ea: u32,
@@ -114,9 +117,8 @@ pub fn native_scene_bucket_drain_0020a930(
 
         if count_u64 == 0u64 {
             // An empty bucket has nothing to extract; normalize its header.
-            scene_store_be32(mut vm, header_off, 0u32)
-            scene_store_be32(mut vm, header_off + 4u64, 0u32)
-            scene_store_be32(mut vm, header_off + 8u64, 0u32)
+            std.bytes.store_u64_le_slice(mut vm, header_off, 0u64)
+            std.bytes.store_u32_le_slice(mut vm, header_off + 8u64, 0u32)
             bi += 1u64
             continue
         }
@@ -132,16 +134,22 @@ pub fn native_scene_bucket_drain_0020a930(
 
         // Copy all active entry pointers (guest BE u32 -> host u32).
         let k: u64 = 0u64
+        while k + 4u64 <= count_u64 {
+            let src = entries_off + k * 4u64
+            out_ptrs[drained + k] = scene_load_be32(vm, src)
+            out_ptrs[drained + k + 1u64] = scene_load_be32(vm, src + 4u64)
+            out_ptrs[drained + k + 2u64] = scene_load_be32(vm, src + 8u64)
+            out_ptrs[drained + k + 3u64] = scene_load_be32(vm, src + 12u64)
+            k += 4u64
+        }
         while k < count_u64 {
-            let entry_ea = scene_load_be32(vm, entries_off + k * 4u64)
-            out_ptrs[drained + k] = entry_ea
+            out_ptrs[drained + k] = scene_load_be32(vm, entries_off + k * 4u64)
             k += 1u64
         }
 
-        // Clear the drained bucket header atomically (all three words).
-        scene_store_be32(mut vm, header_off, 0u32)
-        scene_store_be32(mut vm, header_off + 4u64, 0u32)
-        scene_store_be32(mut vm, header_off + 8u64, 0u32)
+        // Clear the drained bucket header atomically (12 zero bytes).
+        std.bytes.store_u64_le_slice(mut vm, header_off, 0u64)
+        std.bytes.store_u32_le_slice(mut vm, header_off + 8u64, 0u32)
 
         drained += count_u64
         bi += 1u64
@@ -170,7 +178,7 @@ pub fn native_scene_bucket_drain_0020a930(
 // Returns the number of nodes collected/unlinked.
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn scene_node_seen(nodes: [u32], count: u64, ea: u32) -> bool {
     let i: u64 = 0u64
@@ -183,6 +191,7 @@ priv fn scene_node_seen(nodes: [u32], count: u64, ea: u32) -> bool {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_scene_intrusive_unlink_walk(
     mut vm: [u8],
     list_head_ea: u32,
@@ -195,8 +204,9 @@ pub fn native_scene_intrusive_unlink_walk(
     if mut_limit > out_nodes.len() { mut_limit = out_nodes.len() }
     if mut_limit == 0u64 { return 0u32 }
 
+    let vm_len = vm.len()
     let head_slot_off = list_head_ea.to_u64()
-    if head_slot_off + 4u64 > vm.len() { return 0u32 }
+    if head_slot_off > vm_len || vm_len - head_slot_off < 4u64 { return 0u32 }
 
     let head_ea = scene_load_be32(vm, head_slot_off)
     if head_ea == 0u32 { return 0u32 }
@@ -206,7 +216,7 @@ pub fn native_scene_intrusive_unlink_walk(
 
     while cur != 0u32 && collected < mut_limit {
         if scene_node_seen(out_nodes, collected, cur) { break }
-        if !scene_node_fields_in_bounds(vm, cur, next_off, prev_off) { break }
+        if !scene_node_fields_in_bounds(vm_len, cur, next_off, prev_off) { break }
 
         let next_ea = scene_load_be32(vm, cur.to_u64() + next_off.to_u64())
         let prev_ea = scene_load_be32(vm, cur.to_u64() + prev_off.to_u64())
@@ -219,7 +229,7 @@ pub fn native_scene_intrusive_unlink_walk(
             0u32
         } else if next_ea == 0u32 {
             0u32
-        } else if !scene_node_fields_in_bounds(vm, next_ea, next_off, prev_off) {
+        } else if !scene_node_fields_in_bounds(vm_len, next_ea, next_off, prev_off) {
             0u32
         } else {
             next_ea
@@ -231,7 +241,7 @@ pub fn native_scene_intrusive_unlink_walk(
             0u32
         } else if prev_ea == 0u32 {
             0u32
-        } else if !scene_node_fields_in_bounds(vm, prev_ea, next_off, prev_off) {
+        } else if !scene_node_fields_in_bounds(vm_len, prev_ea, next_off, prev_off) {
             0u32
         } else {
             prev_ea
@@ -280,10 +290,11 @@ pub fn native_scene_intrusive_unlink_walk(
 // passing objects.
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn scene_sphere_test_one(
     vm: [u8],
+    vm_len: u64,
     obj_ea: u32,
     pos_off: u32,
     ref_x: f32,
@@ -291,7 +302,7 @@ priv fn scene_sphere_test_one(
     ref_z: f32,
     max_dist_sq: f32,
 ) -> bool {
-    if !scene_pos_in_bounds(vm, obj_ea, pos_off) { return false }
+    if !scene_pos_in_bounds(vm_len, obj_ea, pos_off) { return false }
     let base = obj_ea.to_u64() + pos_off.to_u64()
     let x = scene_load_be_f32(vm, base)
     let y = scene_load_be_f32(vm, base + 4u64)
@@ -308,6 +319,7 @@ priv fn scene_sphere_test_one(
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_scene_sphere_dist_batch_f32x4(
     vm: [u8],
     ref_x: f32,
@@ -323,6 +335,8 @@ pub fn native_scene_sphere_dist_batch_f32x4(
     if mut_limit > obj_ptrs.len() { mut_limit = obj_ptrs.len() }
     if mut_limit > out_pass_mask.len() { mut_limit = out_pass_mask.len() }
     if mut_limit == 0u64 { return 0u32 }
+    let vm_len = vm.len()
+    let pos_off64 = pos_off.to_u64()
 
     let ref_xv = std.simd.f32x4.splat(ref_x)
     let ref_yv = std.simd.f32x4.splat(ref_y)
@@ -338,14 +352,14 @@ pub fn native_scene_sphere_dist_batch_f32x4(
         let p2 = obj_ptrs[i + 2u64]
         let p3 = obj_ptrs[i + 3u64]
 
-        if scene_pos_in_bounds(vm, p0, pos_off)
-            && scene_pos_in_bounds(vm, p1, pos_off)
-            && scene_pos_in_bounds(vm, p2, pos_off)
-            && scene_pos_in_bounds(vm, p3, pos_off) {
-            let b0 = p0.to_u64() + pos_off.to_u64()
-            let b1 = p1.to_u64() + pos_off.to_u64()
-            let b2 = p2.to_u64() + pos_off.to_u64()
-            let b3 = p3.to_u64() + pos_off.to_u64()
+        if scene_pos_in_bounds(vm_len, p0, pos_off)
+            && scene_pos_in_bounds(vm_len, p1, pos_off)
+            && scene_pos_in_bounds(vm_len, p2, pos_off)
+            && scene_pos_in_bounds(vm_len, p3, pos_off) {
+            let b0 = p0.to_u64() + pos_off64
+            let b1 = p1.to_u64() + pos_off64
+            let b2 = p2.to_u64() + pos_off64
+            let b3 = p3.to_u64() + pos_off64
 
             let x4 = std.simd.f32x4.from_array([
                 scene_load_be_f32(vm, b0),
@@ -386,6 +400,7 @@ pub fn native_scene_sphere_dist_batch_f32x4(
                 let idx = i + j
                 let pass = scene_sphere_test_one(
                     vm,
+                    vm_len,
                     obj_ptrs[idx],
                     pos_off,
                     ref_x,
@@ -404,6 +419,7 @@ pub fn native_scene_sphere_dist_batch_f32x4(
     while i < mut_limit {
         let pass = scene_sphere_test_one(
             vm,
+            vm_len,
             obj_ptrs[i],
             pos_off,
             ref_x,

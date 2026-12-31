@@ -32,13 +32,13 @@ namespace infamous_recompiled
 // Shared guest-memory helpers
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu_003f_ld32(vm: [u8], base_ea: u32, off: u32) -> u32 {
     std.bytes.load_u32_be(vm, base_ea.to_u64() + off.to_u64())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu_003f_st32(mut vm: [u8], base_ea: u32, off: u32, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, base_ea.to_u64() + off.to_u64(), value)
@@ -67,7 +67,7 @@ pub struct Ppu003f2ea0Hooks {
     pub commit_003f2e58: fn(mut [u8], u32) -> bool
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu_003f2ea0_bump_counter(mut vm: [u8], obj_ea: u32) -> i32 {
     let old = ppu_003f_ld32(vm, obj_ea, 0x78u32)
@@ -269,7 +269,7 @@ pub fn native_ppu_003F2EA0_capacity_check(
 // 003F3890 helper
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu_003f3890_step(
     mut vm: [u8],
@@ -297,7 +297,7 @@ priv fn ppu_003f3890_step(
 // Port of func_003F3890.  Reads *(u32*)(obj+0xC0) and *(u32*)(obj+0xBC); if
 // they are equal it calls func_0041D3E0(obj) and returns whether that call's
 // low byte is non-zero, otherwise it returns 0 without calling the probe.
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_003F3890_probe(
@@ -412,7 +412,7 @@ priv fn ppu_003f3b28_run(
 // without changes.  State == 2 first checks +0xBC != 0, then pumps, checks
 // func_003F3890, retries up to the 1,000,000-iteration timeout, invokes
 // func_0044F918 on timeout, and finally clears +0xCC on completion.
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_ppu_003F3B28_retry_loop(

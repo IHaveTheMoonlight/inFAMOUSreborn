@@ -21,7 +21,7 @@ namespace infamous_recompiled
 // Private low-level bit-exact VMX / PPC helpers
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 priv fn u128_to_f32x4(v: ps3_core.U128) -> simd<f32, 4> {
     std.simd.f32x4.from_array([
         std.f32.from_bits(v.w0),
@@ -31,7 +31,7 @@ priv fn u128_to_f32x4(v: ps3_core.U128) -> simd<f32, 4> {
     ])
 }
 
-@inline
+@inline(always)
 priv fn f32x4_to_u128(v: simd<f32, 4>) -> ps3_core.U128 {
     let a = std.simd.f32x4.to_array(v)
     ps3_core.U128 {
@@ -42,7 +42,7 @@ priv fn f32x4_to_u128(v: simd<f32, 4>) -> ps3_core.U128 {
     }
 }
 
-@inline
+@inline(always)
 priv fn f32x4_splat_w(v: ps3_core.U128, lane: u32) -> simd<f32, 4> {
     let w = match lane {
         0u32 => v.w0,
@@ -53,7 +53,7 @@ priv fn f32x4_splat_w(v: ps3_core.U128, lane: u32) -> simd<f32, 4> {
     std.simd.f32x4.splat(std.f32.from_bits(w))
 }
 
-@inline
+@inline(always)
 priv fn u128_vsel(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128 {
         w0: (a.w0 & (c.w0 ^ 0xFFFFFFFFu32)) | (b.w0 & c.w0),
@@ -63,19 +63,7 @@ priv fn u128_vsel(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_c
     }
 }
 
-@inline
-priv fn u128_get_byte(v: ps3_core.U128, idx: u64) -> u8 {
-    let w = match idx >> 2u64 {
-        0u64 => v.w0,
-        1u64 => v.w1,
-        2u64 => v.w2,
-        _ => v.w3,
-    }
-    let sh = (24u64 - ((idx & 3u64) << 3u64)).to_u32()
-    (w >> sh).to_u8()
-}
-
-@inline
+@inline(always)
 priv fn u128_from_bytes(b: [u8; 16]) -> ps3_core.U128 {
     ps3_core.U128 {
         w0: (b[0].to_u32() << 24u32) | (b[1].to_u32() << 16u32) | (b[2].to_u32() << 8u32) | b[3].to_u32(),
@@ -85,21 +73,37 @@ priv fn u128_from_bytes(b: [u8; 16]) -> ps3_core.U128 {
     }
 }
 
-@inline
-priv fn u128_vperm(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
+@inline(always)
+@overflow(wrap)
+priv fn u128_to_bytes(v: ps3_core.U128) -> [u8; 16] {
     let out: [u8; 16] = [0u8; 16]
-    for i in 0u64..16u64 {
-        let sel = (u128_get_byte(c, i) & 0x1Fu8).to_u64()
-        out[i] = if sel < 16u64 {
-            u128_get_byte(a, sel)
-        } else {
-            u128_get_byte(b, sel - 16u64)
-        }
-    }
-    u128_from_bytes(out)
+    std.bytes.store_u32_be_slice(mut out, 0u64, v.w0)
+    std.bytes.store_u32_be_slice(mut out, 4u64, v.w1)
+    std.bytes.store_u32_be_slice(mut out, 8u64, v.w2)
+    std.bytes.store_u32_be_slice(mut out, 12u64, v.w3)
+    out
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
+priv fn u128_vperm(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
+    let av = std.simd.u8x16.from_array(u128_to_bytes(a))
+    let bv = std.simd.u8x16.from_array(u128_to_bytes(b))
+    let cv = std.simd.u8x16.from_array(u128_to_bytes(c))
+    let sel = cv & std.simd.u8x16.splat(0x1Fu8)
+    let in_a = sel < std.simd.u8x16.splat(16u8)
+    let zero_idx = std.simd.u8x16.splat(0x80u8)
+    let idx_a = std.simd.u8x16.select(in_a, sel, zero_idx)
+    let idx_b = std.simd.u8x16.select(
+        in_a,
+        zero_idx,
+        std.simd.u8x16.wrapping_sub(sel, std.simd.u8x16.splat(16u8)),
+    )
+    let out = std.simd.u8x16.swizzle(av, idx_a) | std.simd.u8x16.swizzle(bv, idx_b)
+    u128_from_bytes(std.simd.u8x16.to_array(out))
+}
+
+@inline(always)
 @overflow(wrap)
 priv fn sraw_i32(rs: i32, sh_in: u32) -> (i32, u32) {
     let sh = sh_in & 0x3Fu32
@@ -116,7 +120,7 @@ priv fn sraw_i32(rs: i32, sh_in: u32) -> (i32, u32) {
     (res, ca)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn bsp_node_ea_base(nodes_base: u32, max_node_ea: u32, raw_idx: u16) -> u32 {
     let idx = raw_idx.to_i16()
@@ -126,19 +130,19 @@ priv fn bsp_node_ea_base(nodes_base: u32, max_node_ea: u32, raw_idx: u16) -> u32
     if cand < max_node_ea { cand } else { 0u32 }
 }
 
-@inline
+@inline(always)
 priv fn dot3_f32(a: simd<f32, 4>, b: simd<f32, 4>) -> f32 {
     let p = std.simd.f32x4.to_array(std.simd.f32x4.mul(a, b))
     (p[0] + p[1]) + p[2]
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ppu_quiet_f32_local(x: f32) -> f32 {
     std.f32.from_bits(std.f32.to_bits(x) | 0x00400000u32)
 }
 
-@inline
+@inline(always)
 priv fn ppu_fp_bin_f32_local(a: f32, b: f32, r: f32) -> f32 {
     if a != a { return ppu_quiet_f32_local(a) }
     if b != b { return ppu_quiet_f32_local(b) }
@@ -146,19 +150,19 @@ priv fn ppu_fp_bin_f32_local(a: f32, b: f32, r: f32) -> f32 {
     r
 }
 
-@inline
+@inline(always)
 priv fn ppu_fsub_f32_local(a: f32, b: f32) -> f32 {
     let r = a - b
     if r != r { ppu_fp_bin_f32_local(a, b, r) } else { r }
 }
 
-@inline
+@inline(always)
 priv fn ppu_fdiv_f32_local(a: f32, b: f32) -> f32 {
     let r = a / b
     if r != r { ppu_fp_bin_f32_local(a, b, r) } else { r }
 }
 
-@inline
+@inline(always)
 priv fn bsp_interp_f4(
     p0: simd<f32, 4>,
     p1: simd<f32, 4>,
@@ -171,7 +175,7 @@ priv fn bsp_interp_f4(
     std.simd.f32x4.add(std.simd.f32x4.mul(p0, v_omt), inner)
 }
 
-@inline
+@inline(always)
 priv fn broadcast_scalar_via_vperm(val: f32, perm: ps3_core.U128) -> simd<f32, 4> {
     // Matches PPC: stfs sp+0x2070; lvewx (lane 0); vperm(0, tmp, vr19); vspltw 0
     let tmp = ps3_core.U128 {
@@ -184,7 +188,7 @@ priv fn broadcast_scalar_via_vperm(val: f32, perm: ps3_core.U128) -> simd<f32, 4
     std.simd.f32x4.splat(std.f32.from_bits(res.w0))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn bsp_record_count(out_ptr: u32, out_base: u32, inv7: i32) -> i32 {
     let diff = (out_ptr - out_base).to_i32()
@@ -200,6 +204,7 @@ priv fn bsp_record_count(out_ptr: u32, out_base: u32, inv7: i32) -> i32 {
 // ----------------------------------------------------------------------------
 
 @inline
+@budget(max_heap_allocs: 0)
 pub fn native_ppu_003559D0_quat_to_xform(
     q: ps3_core.U128,
     local_scale: ps3_core.U128,
@@ -259,6 +264,7 @@ pub fn native_ppu_003559D0_quat_to_xform(
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ppu_native_003559D0(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) {
     let out_ea = ctx.gpr[3].to_u32()
     let src_ea = ctx.gpr[4].to_u32()
@@ -312,6 +318,7 @@ priv fn BspClipEntry.zero() -> BspClipEntry {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ppu_native_00369118(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) {
     let tree_ea = ctx.gpr[3].to_u32()
     let max_node_ea = ctx.gpr[4].to_u32()
@@ -553,7 +560,8 @@ pub fn ppu_native_00369118(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.Gue
 //    candidate sphere (node+0x80). Skips all non-overlapping and flag-0 nodes.
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn native_ppu_002AF2F8_sphere_overlap(s0: simd<f32, 4>, s1: simd<f32, 4>) -> bool {
     let a = std.simd.f32x4.to_array(s0)
     let b = std.simd.f32x4.to_array(s1)
@@ -567,6 +575,7 @@ pub fn native_ppu_002AF2F8_sphere_overlap(s0: simd<f32, 4>, s1: simd<f32, 4>) ->
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ppu_native_002AF2F8_scan_next(
     mut ctx: ps3_cpu_state.PpuContext,
     vm: ps3_vm.GuestVm,
@@ -594,8 +603,9 @@ pub fn ppu_native_002AF2F8_scan_next(
     (false, 0u32, 0u32)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ppu_native_002AF2F8_init_and_scan(
     mut ctx: ps3_cpu_state.PpuContext,
     vm: ps3_vm.GuestVm,
@@ -616,8 +626,9 @@ pub fn ppu_native_002AF2F8_init_and_scan(
 //    Core list-gather loop (loc_00024A90) & single-precision timer step.
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ppu_native_00024A10_gather_list(mut vm: ps3_vm.GuestVm, self_ea: u32) -> u32 {
     let owner_ea = vm.read_u32(self_ea)
     let node = vm.read_u32(owner_ea + 0x618u32)
@@ -636,7 +647,8 @@ pub fn ppu_native_00024A10_gather_list(mut vm: ps3_vm.GuestVm, self_ea: u32) -> 
     count
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn native_ppu_00024A10_step_timer(
     cur: f32,
     dt: f32,
@@ -664,6 +676,7 @@ pub fn native_ppu_00024A10_step_timer(
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_ppu_002CF5C8_pack_descriptors(
     vm: ps3_vm.GuestVm,
     desc_ea: u32,
@@ -679,6 +692,8 @@ pub fn native_ppu_002CF5C8_pack_descriptors(
     let total_pages: u32 = 0u32
     let emitted: u32 = 0u32
     let cur = desc_ea
+    let pay_cap = out_payloads.len()
+    let page_cap = out_pages.len()
 
     for _i in 0i32..count {
         let flags = vm.read_u32(cur + 8u32)
@@ -693,7 +708,7 @@ pub fn native_ppu_002CF5C8_pack_descriptors(
         if (flags & 2u32) != 0u32 {
             let payload = vm.read_u32(cur + 4u32)
             if payload != 0u32 {
-                if emitted > 2u32 || emitted.to_u64() >= out_payloads.len() || emitted.to_u64() >= out_pages.len() {
+                if emitted > 2u32 || emitted.to_u64() >= pay_cap || emitted.to_u64() >= page_cap {
                     return (false, 0u32, total_size, emitted)
                 }
                 let ei = emitted.to_u64()
@@ -722,8 +737,9 @@ pub fn native_ppu_002CF5C8_pack_descriptors(
 //      - loc_0028755C: scan done[] + parent[] for next ready unvisited item
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ppu_native_00287058_stamp_indices(mut vm: ps3_vm.GuestVm, ptrs_ea: u32, count: i32) {
     if count <= 0i32 { return }
     let cur = ptrs_ea
@@ -734,8 +750,9 @@ pub fn ppu_native_00287058_stamp_indices(mut vm: ps3_vm.GuestVm, ptrs_ea: u32, c
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ppu_native_00287058_find_unvisited(
     vm: ps3_vm.GuestVm,
     done_ea: u32,
@@ -766,6 +783,7 @@ pub fn ppu_native_00287058_find_unvisited(
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_ppu_0041D028_lanes_done(
     vm: ps3_vm.GuestVm,
     mgr_ea: u32,
@@ -787,9 +805,9 @@ pub fn native_ppu_0041D028_lanes_done(
     if off1 <= ps3_vm.VM_CHUNK_SIZE - 16u64 {
         let s1 = vm.page_dir[ci1]
         if s1 >= 0i32 {
-            let chunk = vm.chunks[s1.to_u64()].view_of()[off1..off1 + 16u64]
-            let hi = std.u64.swap_bytes(std.bytes.load_u64_le(chunk, 0u64))
-            let lo = std.u64.swap_bytes(std.bytes.load_u64_le(chunk, 8u64))
+            let chunk = vm.chunks[s1.to_u64()].view_of()
+            let hi = std.u64.swap_bytes(std.bytes.load_u64_le(chunk, off1))
+            let lo = std.u64.swap_bytes(std.bytes.load_u64_le(chunk, off1 + 8u64))
             let c0 = ((hi >> 32u64) & 0xFFFFu64).to_u32()
             let c1 = ((hi >> 16u64) & 0xFFFFu64).to_u32()
             let c2 = (hi & 0xFFFFu64).to_u32()
@@ -797,7 +815,6 @@ pub fn native_ppu_0041D028_lanes_done(
             let c4 = ((lo >> 32u64) & 0xFFFFu64).to_u32()
             let c5 = ((lo >> 16u64) & 0xFFFFu64).to_u32()
             let c6 = (lo & 0xFFFFu64).to_u32()
-            // Balanced min tree (depth 3 vs serial 6)
             let m01 = if c0 < c1 { c0 } else { c1 }
             let m23 = if c2 < c3 { c2 } else { c3 }
             let m45 = if c4 < c5 { c4 } else { c5 }
@@ -807,25 +824,26 @@ pub fn native_ppu_0041D028_lanes_done(
         }
     } else {
         let v = vm.read_u128(slot)
-        m = v.w0 & 0xFFFFu32
+        let c0 = v.w0 & 0xFFFFu32
         let c1 = v.w1 >> 16u32
-        if c1 < m { m = c1 }
         let c2 = v.w1 & 0xFFFFu32
-        if c2 < m { m = c2 }
         let c3 = v.w2 >> 16u32
-        if c3 < m { m = c3 }
         let c4 = v.w2 & 0xFFFFu32
-        if c4 < m { m = c4 }
         let c5 = v.w3 >> 16u32
-        if c5 < m { m = c5 }
         let c6 = v.w3 & 0xFFFFu32
-        if c6 < m { m = c6 }
+        let m01 = if c0 < c1 { c0 } else { c1 }
+        let m23 = if c2 < c3 { c2 } else { c3 }
+        let m45 = if c4 < c5 { c4 } else { c5 }
+        let m03 = if m01 < m23 { m01 } else { m23 }
+        let m46 = if m45 < c6 { m45 } else { c6 }
+        m = if m03 < m46 { m03 } else { m46 }
     }
     if m < target { 0u32 } else { 1u32 }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ppu_native_0041D028(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm) {
     let mgr_ea = ctx.gpr[3].to_u32()
     let bucket = ctx.gpr[4].to_u32()
@@ -843,6 +861,7 @@ pub fn ppu_native_0041D028(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_ppu_004BCB70_fill_u32(
     mut vm: ps3_vm.GuestVm,
     vec_ea: u32,
@@ -945,8 +964,9 @@ pub fn native_ppu_004BCB70_fill_u32(
     vm.write_u32(vec_ea + 4u32, len + count.to_u32())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ppu_native_004BCB70(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) {
     native_ppu_004BCB70_fill_u32(
         mut vm,
@@ -962,8 +982,9 @@ pub fn ppu_native_004BCB70(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.Gue
 //    len = *(u32*)(r3+4) } and advances len once.
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_ppu_004A1068_fill_u8(
     mut vm: ps3_vm.GuestVm,
     buf_ea: u32,
@@ -979,8 +1000,9 @@ pub fn native_ppu_004A1068_fill_u8(
     vm.write_u32(buf_ea + 4u32, len + count.to_u32())
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ppu_native_004A1068(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) {
     native_ppu_004A1068_fill_u8(
         mut vm,
@@ -996,13 +1018,14 @@ pub fn ppu_native_004A1068(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.Gue
 //     Returns r3 = 0/1, CR0 = EQ (2). Zero guest memory writes.
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 priv fn hsum3_f4(v: simd<f32, 4>) -> f32 {
     let a = std.simd.f32x4.to_array(v)
     (a[0] + a[1]) + a[2]
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ppu_native_00337030(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm) {
     let tree_ea = ctx.gpr[3].to_u32()
     let aabb_ea = ctx.gpr[4].to_u32()
@@ -1085,6 +1108,7 @@ pub fn ppu_native_00337030(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm
 //     r5 = mat_ptr (4 rows @ +0x00..+0x30), r2 = TOC
 // ----------------------------------------------------------------------------
 
+@budget(max_heap_allocs: 0)
 pub fn native_ppu_00385700_transform(
     a_min: simd<f32, 4>,
     a_max: simd<f32, 4>,
@@ -1136,6 +1160,7 @@ pub fn native_ppu_00385700_transform(
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ppu_native_00385700(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) {
     let out_ea = ctx.gpr[3].to_u32()
     let aabb_ea = ctx.gpr[4].to_u32()

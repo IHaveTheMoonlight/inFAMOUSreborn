@@ -60,28 +60,40 @@ priv const PACKET_TAIL_STRIDE: u32 = 0x10u32
 priv const PACKET_TAIL_FLAG: u32 = 0xB80u32
 priv const PACKET_FIXED_OVERHEAD: u32 = 0xCu32
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn packet_load_be16(vm: [u8], off: u64) -> u32 {
     std.bytes.load_u16_be(vm, off).to_u32()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn packet_load_be32(vm: [u8], off: u64) -> u32 {
     std.bytes.load_u32_be(vm, off)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn packet_store_be32(mut vm: [u8], off: u64, value: u32) {
     std.bytes.store_u32_be_slice(mut vm, off, value)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn packet_copy_bytes(mut vm: [u8], dst_off: u64, src_off: u64, count: u64) {
     let i: u64 = 0u64
+    while i + 64u64 <= count {
+        let c0 = std.simd.u8x32.load(vm, src_off + i)
+        let c1 = std.simd.u8x32.load(vm, src_off + i + 32u64)
+        std.simd.u8x32.store(c0, mut vm, dst_off + i)
+        std.simd.u8x32.store(c1, mut vm, dst_off + i + 32u64)
+        i += 64u64
+    }
+    while i + 32u64 <= count {
+        let chunk = std.simd.u8x32.load(vm, src_off + i)
+        std.simd.u8x32.store(chunk, mut vm, dst_off + i)
+        i += 32u64
+    }
     while i + 16u64 <= count {
         let chunk = std.simd.u8x16.load(vm, src_off + i)
         std.simd.u8x16.store(chunk, mut vm, dst_off + i)
@@ -95,6 +107,7 @@ priv fn packet_copy_bytes(mut vm: [u8], dst_off: u64, src_off: u64, count: u64) 
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_ppu_0041aa70_copy_packet(
     mut vm: [u8],
     dst_ea: u32,
@@ -206,6 +219,7 @@ priv const SPURS_INFO_SIZE: u64 = 0x30u64
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn native_ppu_0041dc00_drain_poll(
     vm: [u8],
     desc_ea: u32,

@@ -225,6 +225,11 @@ priv fn edf40_dma_get(
         return false
     }
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load(vm, vm_off + i)
+        std.simd.u8x32.store(v, mut ls, ls_off + i)
+        i += 32u64
+    }
     while i + 16u64 <= n {
         let v = std.simd.u8x16.load(vm, vm_off + i)
         std.simd.u8x16.store(v, mut ls, ls_off + i)

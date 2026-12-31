@@ -293,14 +293,15 @@ priv fn unpack_xform_qaabb(
 ) -> (simd<f32, 4>, simd<f32, 4>, bool)
     requires src <= cmd.len() && cmd.len() - src >= 8u64
 {
-    let b0 = cmd[src]
-    let b1 = cmd[src + 1u64]
-    let b2 = cmd[src + 2u64]
-    let b3 = cmd[src + 3u64]
-    let b4 = cmd[src + 4u64]
-    let b5 = cmd[src + 5u64]
-    let b6 = cmd[src + 6u64]
-    let b7 = cmd[src + 7u64]
+    let qbytes = std.bytes.load_u64_le(cmd, src)
+    let b0 = qbytes.to_u8()
+    let b1 = (qbytes >> 8u64).to_u8()
+    let b2 = (qbytes >> 16u64).to_u8()
+    let b3 = (qbytes >> 24u64).to_u8()
+    let b4 = (qbytes >> 32u64).to_u8()
+    let b5 = (qbytes >> 40u64).to_u8()
+    let b6 = (qbytes >> 48u64).to_u8()
+    let b7 = (qbytes >> 56u64).to_u8()
 
     let sh_c = b0.to_u32() & 0x3Fu32
     let sh_e = b4.to_u32() & 0x3Fu32
@@ -1438,7 +1439,7 @@ pub fn native_e3d90_walk_all(
                                     let raw4 = std.bytes.load_u32_be(c, 4u64)
                                     let d2v = cur_w1.wrapping_add(idx.wrapping_mul(draw_stride))
                                     let ro = out_off_cur.to_u64()
-                                    if ro + 16u64 <= ls.len() {
+                                    if ro + 16u64 <= ls_len {
                                         emit_draw_rec(mut ls[ro..ro + 16u64], marker, raw4, d2v, cur_w2)
                                     }
                                     out_off_cur = out_off_cur.wrapping_add(16u32)
@@ -1492,7 +1493,7 @@ pub fn native_e3d90_walk_all(
                             let d2v = cur_w1.wrapping_add(idx.wrapping_mul(draw_stride))
                             if out_aligned {
                                 let d64 = dst.to_u64()
-                                if d64 + 16u64 <= ls.len() {
+                                if d64 + 16u64 <= ls_len {
                                     emit_draw_rec(mut ls[d64..d64 + 16u64], marker, raw4, d2v, cur_w2)
                                 } else {
                                     ls_wr_u8(mut ls, dst, marker)
@@ -1722,7 +1723,7 @@ pub fn native_e3d90_walk_all(
                         pos += 28u64
                     }
                 } else {
-                    let sk = ps3_core.read_be_u32(
+                    let sk = std.bytes.load_u32_be(
                         ls,
                         (0x8030u32.wrapping_add(op.to_u32() << 2u32) & SPU_LS_MASK).to_u64(),
                     )

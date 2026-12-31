@@ -10,6 +10,7 @@
 
 #if defined(_MSC_VER)
 #  include <intrin.h>
+#  define MEM_NOINLINE __declspec(noinline)
 #  define MEM_LIKELY(x)   (x)
 #  define MEM_UNLIKELY(x) (x)
 #  define MEM_LOAD_RLX32(p)      (*(const volatile int32_t*)(p))
@@ -26,7 +27,11 @@ static __forceinline void mem_store_rel_u32(volatile uint32_t* p, uint32_t v) {
 #  define MEM_STORE_REL_U32(p,v)  mem_store_rel_u32((volatile uint32_t*)(p), (uint32_t)(v))
 #  define MEM_FADD_RLX_U32(p,v)   ((void)InterlockedExchangeAdd((volatile LONG*)(p), (LONG)(v)))
 #  define MEM_FSUB_RLX_U32(p,v)   ((void)InterlockedExchangeAdd((volatile LONG*)(p), -(LONG)(v)))
+#  define MEM_FADD_RET_RLX_U32(p,v) ((uint32_t)InterlockedExchangeAdd((volatile LONG*)(p), (LONG)(v)))
+#  define MEM_FENCE_ACQ()         do { _ReadWriteBarrier(); MemoryBarrier(); } while (0)
+#  define MEM_FENCE_REL()         do { _ReadWriteBarrier(); MemoryBarrier(); } while (0)
 #else
+#  define MEM_NOINLINE __attribute__((noinline))
 #  define MEM_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define MEM_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define MEM_LOAD_RLX32(p)       __atomic_load_n((p), __ATOMIC_RELAXED)
@@ -37,20 +42,49 @@ static __forceinline void mem_store_rel_u32(volatile uint32_t* p, uint32_t v) {
 #  define MEM_STORE_REL_U32(p,v)  __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #  define MEM_FADD_RLX_U32(p,v)   ((void)__atomic_fetch_add((p), (v), __ATOMIC_RELAXED))
 #  define MEM_FSUB_RLX_U32(p,v)   ((void)__atomic_fetch_sub((p), (v), __ATOMIC_RELAXED))
+#  define MEM_FADD_RET_RLX_U32(p,v) ((uint32_t)__atomic_fetch_add((p), (v), __ATOMIC_RELAXED))
+#  define MEM_FENCE_ACQ()         __atomic_thread_fence(__ATOMIC_ACQUIRE)
+#  define MEM_FENCE_REL()         __atomic_thread_fence(__ATOMIC_RELEASE)
 #endif
 
 /* Cached mirror of ps3_log_verbose() (one-time env resolution, TSan-clean). */
 static int s_mem_verbose = -1;
+static MEM_NOINLINE int mem_log_verbose_slow(void)
+{
+    const char* e = getenv("PS3_VERBOSE");
+    int v;
+    if (e) v = (e[0] && e[0] != '0') ? 1 : 0;
+    else   v = !PS3_ISATTY_STDERR();
+    MEM_STORE_RLX32(&s_mem_verbose, v);
+    return v;
+}
 static inline int mem_log_verbose(void)
 {
     int v = MEM_LOAD_RLX32(&s_mem_verbose);
-    if (MEM_UNLIKELY(v < 0)) {
-        const char* e = getenv("PS3_VERBOSE");
-        if (e) v = (e[0] && e[0] != '0') ? 1 : 0;
-        else   v = !PS3_ISATTY_STDERR();
-        MEM_STORE_RLX32(&s_mem_verbose, v);
-    }
+    if (MEM_UNLIKELY(v < 0)) return mem_log_verbose_slow();
     return v;
+}
+
+/* Cold trace helpers keep formatting and diagnostics out of the syscall
+ * frames; every call site is gated on the cached verbose flag. */
+static MEM_NOINLINE void mem_trace_alloc(uint32_t size, uint32_t flags)
+{
+    fprintf(stderr, "[sys_memory] allocate(size=0x%X, flags=0x%X)\n", size, flags);
+}
+static MEM_NOINLINE void mem_trace_alloc_done(uint32_t addr)
+{
+    fprintf(stderr, "[sys_memory] allocate -> 0x%08X\n", addr);
+}
+static MEM_NOINLINE void mem_trace_user_size(void)
+{
+    fprintf(stderr, "[sys_memory] get_user_memory_size()\n");
+}
+static MEM_NOINLINE void mem_trace_mmapper_alloc(uint32_t size, uint32_t addr)
+{
+    static uint32_t n = 0;
+    if (MEM_FADD_RET_RLX_U32(&n, 1u) < 4u)
+        fprintf(stderr, "[sys_memory] mmapper_allocate_memory size=0x%X -> 0x%08X\n",
+                size, addr);
 }
 
 /* ---------------------------------------------------------------------------
@@ -110,6 +144,7 @@ static inline void mem_mru_publish(uint32_t addr, uint32_t size, uint32_t page_s
 {
     uint32_t seq = MEM_LOAD_RLX_U32(&s_mru_snap.seq);
     MEM_STORE_REL_U32(&s_mru_snap.seq, seq + 1u);       /* odd: writer active */
+    MEM_FENCE_REL();                                    /* odd marker before fields */
     MEM_STORE_RLX_U32(&s_mru_snap.addr, addr);
     MEM_STORE_RLX_U32(&s_mru_snap.size, size);
     MEM_STORE_RLX_U32(&s_mru_snap.page_size, page_size);
@@ -123,7 +158,8 @@ static inline int mem_mru_lookup(uint32_t addr, uint32_t* page_size)
     uint32_t a  = MEM_LOAD_RLX_U32(&s_mru_snap.addr);
     uint32_t sz = MEM_LOAD_RLX_U32(&s_mru_snap.size);
     uint32_t ps = MEM_LOAD_RLX_U32(&s_mru_snap.page_size);
-    if (MEM_UNLIKELY(MEM_LOAD_ACQ_U32(&s_mru_snap.seq) != s0)) return 0;
+    MEM_FENCE_ACQ();                                    /* fields before re-check */
+    if (MEM_UNLIKELY(MEM_LOAD_RLX_U32(&s_mru_snap.seq) != s0)) return 0;
     if (sz == 0 || addr - a >= sz) return 0;
     *page_size = ps ? ps : 0x10000u;
     return 1;
@@ -176,31 +212,31 @@ static void mem_hash_insert(uint32_t addr, int slot)
     }
 }
 
-static int mem_hash_find(uint32_t addr)
+static int mem_hash_find_pos(uint32_t addr, uint32_t* out_pos)
 {
     uint32_t h = mem_hash_addr(addr);
     for (uint32_t i = 0; i < MEM_HASH_SIZE; i++) {
         uint32_t s = (h + i) & MEM_HASH_MASK;
         uint32_t cur = s_alloc_hash[s].slot_plus1;
         if (cur == 0) return -1;
-        if (cur != 0xFFFFFFFFu && s_alloc_hash[s].addr == addr)
+        if (cur != 0xFFFFFFFFu && s_alloc_hash[s].addr == addr) {
+            if (out_pos) *out_pos = s;
             return (int)(cur - 1);
+        }
     }
     return -1;
 }
 
+static inline int mem_hash_find(uint32_t addr)
+{
+    return mem_hash_find_pos(addr, NULL);
+}
+
 static void mem_hash_remove(uint32_t addr, int slot)
 {
-    uint32_t h = mem_hash_addr(addr);
-    for (uint32_t i = 0; i < MEM_HASH_SIZE; i++) {
-        uint32_t s = (h + i) & MEM_HASH_MASK;
-        uint32_t cur = s_alloc_hash[s].slot_plus1;
-        if (cur == 0) return;
-        if (cur == (uint32_t)(slot + 1) && s_alloc_hash[s].addr == addr) {
-            s_alloc_hash[s].slot_plus1 = 0xFFFFFFFFu;
-            return;
-        }
-    }
+    uint32_t pos = 0;
+    if (mem_hash_find_pos(addr, &pos) == slot)
+        s_alloc_hash[pos].slot_plus1 = 0xFFFFFFFFu;
 }
 
 /* Guest threads are real host threads; serialize the bump allocator. */
@@ -223,6 +259,16 @@ static inline void write_be32(uint32_t addr, uint32_t val)
     memcpy(vm_to_host(addr), &val, 4);
 }
 
+static inline void write_be32x2(uint32_t addr, uint32_t v0, uint32_t v1)
+{
+    uint32_t out[2] = { v0, v1 };
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+    out[0] = MEM_BSWAP32(out[0]);
+    out[1] = MEM_BSWAP32(out[1]);
+#endif
+    memcpy(vm_to_host(addr), out, sizeof(out));
+}
+
 /* ---------------------------------------------------------------------------
  * sys_memory_allocate
  *
@@ -237,8 +283,7 @@ int64_t sys_memory_allocate(ppu_context* ctx)
     uint32_t addr_out  = LV2_ARG_PTR(ctx, 2);
 
     if (MEM_UNLIKELY(mem_log_verbose()))
-        fprintf(stderr, "[sys_memory] allocate(size=0x%X, flags=0x%X)\n",
-                size, flags);
+        mem_trace_alloc(size, flags);
 
     /* Determine alignment based on page size flags */
     uint32_t alignment;
@@ -310,7 +355,7 @@ int64_t sys_memory_allocate(ppu_context* ctx)
     }
 
     if (MEM_UNLIKELY(mem_log_verbose()))
-        fprintf(stderr, "[sys_memory] allocate -> 0x%08X\n", alloc_addr);
+        mem_trace_alloc_done(alloc_addr);
 
     if (addr_out != 0) {
         write_be32(addr_out, alloc_addr);
@@ -329,9 +374,10 @@ int64_t sys_memory_free(ppu_context* ctx)
     uint32_t addr = LV2_ARG_U32(ctx, 0);
 
     bump_lock();
-    int slot = mem_hash_find(addr);
+    uint32_t hash_pos = 0;
+    int slot = mem_hash_find_pos(addr, &hash_pos);
     if (slot >= 0 && g_sys_mem_allocs[slot].active && g_sys_mem_allocs[slot].addr == addr) {
-        mem_hash_remove(addr, slot);
+        s_alloc_hash[hash_pos].slot_plus1 = 0xFFFFFFFFu;
         if (s_last_alloc_slot == slot) mem_set_mru_locked(-1);
         MEM_FSUB_RLX_U32(&s_total_allocated, g_sys_mem_allocs[slot].size);
         g_sys_mem_allocs[slot].active = 0;
@@ -363,15 +409,14 @@ int64_t sys_memory_get_user_memory_size(ppu_context* ctx)
     uint32_t out_addr = LV2_ARG_PTR(ctx, 0);
 
     if (MEM_UNLIKELY(mem_log_verbose()))
-        fprintf(stderr, "[sys_memory] get_user_memory_size()\n");
+        mem_trace_user_size();
     if (out_addr != 0) {
         /* Lock-free relaxed read: s_total_allocated is maintained atomically
          * under bump_lock, so this hot query never contends on the mutex. */
         uint32_t used = MEM_LOAD_RLX_U32(&s_total_allocated);
         uint32_t total = SYS_MEM_USER_TOTAL;
         uint32_t avail = total - used;
-        write_be32(out_addr + 0, total);
-        write_be32(out_addr + 4, avail);
+        write_be32x2(out_addr, total, avail);
     }
 
     return CELL_OK;
@@ -413,9 +458,11 @@ int64_t sys_memory_get_page_attribute(ppu_context* ctx)
             }
         }
         if (!hit) {
+            uint32_t a1 = addr & ~0xFFFFFu;
+            uint32_t a2 = addr & ~0xFFFFu;
             int s = mem_hash_find(addr);
-            if (s < 0) s = mem_hash_find(addr & ~0xFFFFFu);
-            if (s < 0) s = mem_hash_find(addr & ~0xFFFFu);
+            if (s < 0 && a1 != addr) s = mem_hash_find(a1);
+            if (s < 0 && a2 != addr && a2 != a1) s = mem_hash_find(a2);
             if (s >= 0) {
                 const sys_mem_alloc_info* m = &g_sys_mem_allocs[s];
                 if (m->active && addr >= m->addr && addr < m->addr + m->size) {
@@ -440,12 +487,18 @@ int64_t sys_memory_get_page_attribute(ppu_context* ctx)
     }
 
     if (attr_out != 0) {
-        write_be32(attr_out + 0x00, 0);          /* attribute    (hi) */
-        write_be32(attr_out + 0x04, 0x00040000); /* attribute    (lo) PROT_READ_WRITE-ish */
-        write_be32(attr_out + 0x08, 0);          /* access_right (hi) */
-        write_be32(attr_out + 0x0C, 0x00000008); /* access_right (lo) PPU_THREAD-ish */
-        write_be32(attr_out + 0x10, page_size);  /* page_size */
-        write_be32(attr_out + 0x14, 0);          /* pad */
+        uint32_t out[6] = {
+            0,          /* attribute    (hi) */
+            0x00040000, /* attribute    (lo) PROT_READ_WRITE-ish */
+            0,          /* access_right (hi) */
+            0x00000008, /* access_right (lo) PPU_THREAD-ish */
+            page_size,  /* page_size */
+            0           /* pad */
+        };
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+        for (int i = 0; i < 6; i++) out[i] = MEM_BSWAP32(out[i]);
+#endif
+        memcpy(vm_to_host(attr_out), out, sizeof(out));
     }
     return CELL_OK;
 }
@@ -520,8 +573,7 @@ int64_t sys_memory_container_get_size(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
     if (out_addr != 0) {
-        write_be32(out_addr + 0, c->total_size);
-        write_be32(out_addr + 4, c->used_size);
+        write_be32x2(out_addr, c->total_size, c->used_size);
     }
 
     return CELL_OK;
@@ -670,9 +722,8 @@ int64_t sys_mmapper_allocate_memory(ppu_context* ctx)
     if (addr_out != 0)
         write_be32(addr_out, addr);
 
-    { static int n = 0; if (n < 4 && n++ < 4 && MEM_UNLIKELY(mem_log_verbose()))
-        fprintf(stderr, "[sys_memory] mmapper_allocate_memory size=0x%X -> 0x%08X\n",
-                size, addr); }
+    if (MEM_UNLIKELY(mem_log_verbose()))
+        mem_trace_mmapper_alloc(size, addr);
 
     return CELL_OK;
 }

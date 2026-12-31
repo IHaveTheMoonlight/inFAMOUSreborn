@@ -74,50 +74,75 @@ static inline void thr_write_be32(uint32_t addr, int32_t val)
     memcpy(vm_to_host(addr), &u, 4);
 }
 
+static inline void thr_write_be32x2(uint32_t addr, uint32_t v0, uint32_t v1)
+{
+    uint32_t out[2] = { v0, v1 };
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+    out[0] = THR_BSWAP32(out[0]);
+    out[1] = THR_BSWAP32(out[1]);
+#endif
+    memcpy(vm_to_host(addr), out, sizeof(out));
+}
+
 /* One-time cached environment / trace helpers. All caches start at -1 and are
- * read/written atomically so concurrent guest host-threads stay TSan-clean. */
+ * read/written atomically so concurrent guest host-threads stay TSan-clean.
+ * The getenv() resolution lives in noinline slow paths so every hot caller
+ * only pays one relaxed load and a predicted branch. */
 static int s_thr_verbose = -1;
+static THR_NOINLINE int thr_log_verbose_slow(void)
+{
+    const char* e = getenv("PS3_VERBOSE");
+    int v;
+    if (e) v = (e[0] && e[0] != '0') ? 1 : 0;
+    else   v = !PS3_ISATTY_STDERR();
+    THR_STORE_RLX32(&s_thr_verbose, v);
+    return v;
+}
 static inline int thr_log_verbose(void)
 {
     int v = THR_LOAD_RLX32(&s_thr_verbose);
-    if (THR_UNLIKELY(v < 0)) {
-        const char* e = getenv("PS3_VERBOSE");
-        if (e) v = (e[0] && e[0] != '0') ? 1 : 0;
-        else   v = !PS3_ISATTY_STDERR();
-        THR_STORE_RLX32(&s_thr_verbose, v);
-    }
+    if (THR_UNLIKELY(v < 0)) return thr_log_verbose_slow();
     return v;
 }
 
+static THR_NOINLINE int thr_env_flag_slow(int* cache, const char* name)
+{
+    int v = getenv(name) ? 1 : 0;
+    THR_STORE_RLX32(cache, v);
+    return v;
+}
 static inline int thr_env_flag(int* cache, const char* name)
 {
     int v = THR_LOAD_RLX32(cache);
-    if (THR_UNLIKELY(v < 0)) {
-        v = getenv(name) ? 1 : 0;
-        THR_STORE_RLX32(cache, v);
-    }
+    if (THR_UNLIKELY(v < 0)) return thr_env_flag_slow(cache, name);
     return v;
 }
 
+static THR_NOINLINE int thr_env_absent_slow(int* cache, const char* name)
+{
+    int v = getenv(name) ? 0 : 1;
+    THR_STORE_RLX32(cache, v);
+    return v;
+}
 static inline int thr_env_absent(int* cache, const char* name)
 {
     int v = THR_LOAD_RLX32(cache);
-    if (THR_UNLIKELY(v < 0)) {
-        v = getenv(name) ? 0 : 1;
-        THR_STORE_RLX32(cache, v);
-    }
+    if (THR_UNLIKELY(v < 0)) return thr_env_absent_slow(cache, name);
     return v;
 }
 
 #ifdef _WIN32
+static THR_NOINLINE int thr_env_default_on_slow(int* cache, const char* name)
+{
+    const char* e = getenv(name);
+    int v = (e && *e == '0') ? 0 : 1;
+    THR_STORE_RLX32(cache, v);
+    return v;
+}
 static inline int thr_env_default_on(int* cache, const char* name)
 {
     int v = THR_LOAD_RLX32(cache);
-    if (THR_UNLIKELY(v < 0)) {
-        const char* e = getenv(name);
-        v = (e && *e == '0') ? 0 : 1;
-        THR_STORE_RLX32(cache, v);
-    }
+    if (THR_UNLIKELY(v < 0)) return thr_env_default_on_slow(cache, name);
     return v;
 }
 #endif
@@ -197,13 +222,38 @@ static int find_free_slot(void)
     return -1;
 }
 
-/* Find thread by ID. The ID is the index + 1 (0 is invalid). */
+/* Find thread by ID. The ID is the index + 1 (0 is invalid). Single unsigned
+ * range check rejects both 0 and out-of-range IDs. */
+static inline ppu_thread_info* thread_slot(uint64_t thread_id)
+{
+    if (THR_UNLIKELY((thread_id - 1u) >= (uint64_t)PPU_THREAD_MAX)) return NULL;
+    return &g_ppu_threads[thread_id - 1u];
+}
+
 static ppu_thread_info* find_thread(uint64_t thread_id)
 {
-    if (thread_id == 0 || thread_id > PPU_THREAD_MAX) return NULL;
-    ppu_thread_info* t = &g_ppu_threads[thread_id - 1];
-    if (t->state == PPU_THREAD_STATE_FREE) return NULL;
+    ppu_thread_info* t = thread_slot(thread_id);
+    if (THR_UNLIKELY(!t) || t->state == PPU_THREAD_STATE_FREE) return NULL;
     return t;
+}
+
+/* Lock-free lookup for read-mostly accessors: acquire-load the released state
+ * before touching fields published by thread creation/priority updates. */
+static inline ppu_thread_info* find_thread_fast(uint64_t thread_id)
+{
+    ppu_thread_info* t = thread_slot(thread_id);
+    if (THR_UNLIKELY(!t)) return NULL;
+    if (THR_LIKELY(THR_LOAD_ACQ32(&t->state) != PPU_THREAD_STATE_FREE))
+        return t;
+    return NULL;
+}
+
+/* Clear every descriptor field except `state`, which is already FREE and is
+ * read concurrently by lock-free accessors. */
+static inline void thread_clear_fields(ppu_thread_info* t)
+{
+    const size_t after_state = offsetof(ppu_thread_info, state) + sizeof(t->state);
+    memset((uint8_t*)t + after_state, 0, sizeof(*t) - after_state);
 }
 
 /* ---------------------------------------------------------------------------
@@ -354,9 +404,9 @@ uint64_t ppu_thread_register_main(void)
     table_lock();
     ppu_thread_info* t = &g_ppu_threads[0];
     if (t->state == PPU_THREAD_STATE_FREE) {
-        memset(t, 0, sizeof(*t));
+        thread_clear_fields(t);
         t->ctx.thread_id = 1;
-        t->joinable = 0;                    /* nobody joins the main thread */
+        THR_STORE_RLX32(&t->joinable, 0);   /* nobody joins the main thread */
         strncpy(t->name, "main", sizeof(t->name) - 1);
 #ifdef _WIN32
         t->finish_event = CreateEventA(NULL, TRUE, FALSE, NULL);
@@ -452,6 +502,62 @@ void ppu_prof_stamp(void* vctx, unsigned lr)
     THR_STORE_RLX_U32(&t->prof_pc, (uint32_t)lr);
 }
 
+/* Cold diagnostics: formatting lives behind noinline helpers so the hot
+ * create/exit/join paths keep only a cached flag test and call. */
+static THR_NOINLINE void thr_trace_create(uint64_t thread_id, const char* name,
+                                          uint64_t entry, uint64_t arg,
+                                          uint32_t stack_size, int32_t priority)
+{
+    fprintf(stderr, "[SYS] sys_ppu_thread_create tid=%llu name=\"%s\" entry=0x%08llX arg=0x%llX stack=0x%X prio=%d\n",
+            (unsigned long long)thread_id, name, (unsigned long long)entry,
+            (unsigned long long)arg, stack_size, priority);
+}
+
+/* YDKJ: dump the worker arg-object: func_000750A8 (thread body) does
+ * this=[arg+0x8], vtable=[arg+0xC], method=[vtable+0]. If this(+0x8) is null
+ * the worker dispatches its job on a null object -> construction never runs. */
+static THR_NOINLINE void thr_trace_threadarg(uint32_t a)
+{
+    extern uint8_t* vm_base;
+#define THR_RB(o) (((uint32_t)vm_base[(a+(o))&0x0FFFFFFFu]<<24)|((uint32_t)vm_base[(a+(o)+1)&0x0FFFFFFFu]<<16)|((uint32_t)vm_base[(a+(o)+2)&0x0FFFFFFFu]<<8)|vm_base[(a+(o)+3)&0x0FFFFFFFu])
+    uint32_t self = THR_RB(0x0), thisp = THR_RB(0x8), vtbl = THR_RB(0xC);
+    fprintf(stderr, "[THREADARG] arg=0x%08X [+0]=0x%08X this[+8]=0x%08X vtbl[+C]=0x%08X\n",
+            a, self, thisp, vtbl);
+#undef THR_RB
+}
+
+static THR_NOINLINE void thr_trace_suppressed(uint64_t entry)
+{
+    fprintf(stderr, "[SYS]   (suppressed libsre handler thread entry=0x%08llX)\n",
+            (unsigned long long)entry);
+}
+
+#ifndef _WIN32
+static THR_NOINLINE void thr_trace_stack_fallback(uint64_t thread_id, int rc)
+{
+    fprintf(stderr, "[SYS] tid=%llu: no %zu MB host stack (%d), "
+                    "falling back to the default\n",
+            (unsigned long long)thread_id,
+            (size_t)(PPU_HOST_STACK_BYTES / (1024 * 1024)), rc);
+}
+#endif
+
+static THR_NOINLINE void thr_trace_exit(uint64_t tid, uint64_t status)
+{
+    fprintf(stderr, "[SYS] sys_ppu_thread_exit(tid=%llu status=%llu)\n",
+            (unsigned long long)tid, (unsigned long long)status);
+}
+
+static THR_NOINLINE void thr_trace_join(uint64_t tid)
+{
+    static int n = 0;
+    int k = THR_LOAD_RLX32(&n);
+    if (k < 30) {
+        THR_STORE_RLX32(&n, k + 1);
+        fprintf(stderr, "[WAIT] ppu_thread_join(tid=%llu)\n", (unsigned long long)tid);
+    }
+}
+
 int64_t sys_ppu_thread_create(ppu_context* ctx)
 {
     uint32_t tid_out_addr = LV2_ARG_PTR(ctx, 0);
@@ -474,7 +580,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
     }
 
     ppu_thread_info* t = &g_ppu_threads[slot];
-    memset(t, 0, sizeof(*t));
+    thread_clear_fields(t);   /* state stays FREE until all fields are published */
 
     /* Allocate guest stack */
     uint32_t stack_addr = vm_stack_allocate(&g_vm_stack_alloc, stack_size);
@@ -495,11 +601,10 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
     t->ctx.thread_id = thread_id;
 
     t->priority   = priority;
-    t->joinable   = 1;
+    THR_STORE_RLX32(&t->joinable, 1);
     t->stack_addr = stack_addr;
     t->stack_size = stack_size;
     t->entry_addr = entry;
-    THR_STORE_REL32(&t->state, PPU_THREAD_STATE_RUNNING);
 
     /* Copy thread name if provided */
     if (name_addr != 0) {
@@ -517,38 +622,29 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
     t->finished = 0;
 #endif
 
+    /* Publish the slot last: lock-free accessors acquire this state before
+     * reading priority, join state, stack bounds or name. */
+    THR_STORE_REL32(&t->state, PPU_THREAD_STATE_RUNNING);
+
     /* Write thread ID to output pointer */
     if (tid_out_addr != 0) {
-        uint64_t* out = (uint64_t*)vm_to_host(tid_out_addr);
         /* Store as big-endian u64 */
         uint64_t be_id = thread_id;
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-        be_id = ((be_id >> 56) & 0xFF) |
-                ((be_id >> 40) & 0xFF00) |
-                ((be_id >> 24) & 0xFF0000) |
-                ((be_id >>  8) & 0xFF000000ULL) |
-                ((be_id <<  8) & 0xFF00000000ULL) |
-                ((be_id << 24) & 0xFF0000000000ULL) |
-                ((be_id << 40) & 0xFF000000000000ULL) |
-                ((be_id << 56) & 0xFF00000000000000ULL);
+        be_id = THR_BSWAP64(be_id);
 #endif
-        *out = be_id;
+        memcpy(vm_to_host(tid_out_addr), &be_id, sizeof(be_id));
     }
 
     if (THR_UNLIKELY(thr_log_verbose()))
-        fprintf(stderr, "[SYS] sys_ppu_thread_create tid=%llu name=\"%s\" entry=0x%08llX arg=0x%llX stack=0x%X prio=%d\n",
-                (unsigned long long)thread_id, t->name, (unsigned long long)entry, (unsigned long long)arg,
-                stack_size, priority);
+        thr_trace_create(thread_id, t->name, entry, arg, stack_size, priority);
+
     /* YDKJ: dump the worker arg-object: func_000750A8 (thread body) does
      * this=[arg+0x8], vtable=[arg+0xC], method=[vtable+0]. If this(+0x8) is null
      * the worker dispatches its job on a null object -> construction never runs. */
-    { extern uint8_t* vm_base; uint32_t a=(uint32_t)arg;
-      if(a && a<0x50000000u && thr_env_flag(&s_env_threadarg, "PPU_THREADARG")){
-        #define RB(o) (((uint32_t)vm_base[(a+(o))&0x0FFFFFFFu]<<24)|((uint32_t)vm_base[(a+(o)+1)&0x0FFFFFFFu]<<16)|((uint32_t)vm_base[(a+(o)+2)&0x0FFFFFFFu]<<8)|vm_base[(a+(o)+3)&0x0FFFFFFFu])
-        uint32_t self=RB(0x0), thisp=RB(0x8), vtbl=RB(0xC);
-        fprintf(stderr,"[THREADARG] arg=0x%08X [+0]=0x%08X this[+8]=0x%08X vtbl[+C]=0x%08X\n", a, self, thisp, vtbl);
-        #undef RB
-      } }
+    { uint32_t a = (uint32_t)arg;
+      if (a && a < 0x50000000u && thr_env_flag(&s_env_threadarg, "PPU_THREADARG"))
+          thr_trace_threadarg(a); }
 
     /* Diagnostic (YDKJ_NOHDLR): suppress libsre's SPURS handler threads (entry in
      * the libsre image range) -- they assert that the SPU side isn't operational
@@ -556,9 +652,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
      * cellSpursInitialize) keep running, to see how far it gets. The thread is
      * "created" (tid returned) but never spawned. */
     if (thr_env_flag(&s_env_nohdlr, "YDKJ_NOHDLR") && entry >= 0x30000000 && entry < 0x30040000) {
-        fprintf(stderr, "[SYS]   (suppressed libsre handler thread entry=0x%08llX)\n",
-                (unsigned long long)entry);
-        t->state = PPU_THREAD_STATE_RUNNING; /* leave it parked */
+        thr_trace_suppressed(entry);
         table_unlock();
         return CELL_OK;
     }
@@ -577,7 +671,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
                                   (unsigned (__stdcall*)(void*))ppu_host_thread_proc, t,
                                   _initflag, (unsigned*)&t->host_tid);
     if (t->host_thread == NULL) {
-        t->state = PPU_THREAD_STATE_FREE;
+        THR_STORE_REL32(&t->state, PPU_THREAD_STATE_FREE);
         CloseHandle(t->finish_event);
         table_unlock();
         return (int64_t)(int32_t)CELL_EAGAIN;
@@ -625,15 +719,12 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
          * default stack. A shallow guest thread runs fine there, and a deep
          * one crashing beats not starting at all. */
         if (rc != 0) {
-            fprintf(stderr, "[SYS] tid=%llu: no %zu MB host stack (%d), "
-                            "falling back to the default\n",
-                    (unsigned long long)thread_id,
-                    (size_t)(PPU_HOST_STACK_BYTES / (1024 * 1024)), rc);
+            thr_trace_stack_fallback(thread_id, rc);
             rc = pthread_create(&t->host_thread, NULL, ppu_host_thread_proc, t);
         }
     }
     if (rc != 0) {
-        t->state = PPU_THREAD_STATE_FREE;
+        THR_STORE_REL32(&t->state, PPU_THREAD_STATE_FREE);
         pthread_mutex_destroy(&t->finish_mutex);
         pthread_cond_destroy(&t->finish_cond);
         table_unlock();
@@ -655,17 +746,16 @@ int64_t sys_ppu_thread_exit(ppu_context* ctx)
     uint64_t status = LV2_ARG_U64(ctx, 0);
     uint64_t tid = ctx->thread_id;
     if (THR_UNLIKELY(thr_log_verbose()))
-        fprintf(stderr, "[SYS] sys_ppu_thread_exit(tid=%llu status=%llu)\n",
-                (unsigned long long)tid, (unsigned long long)status);
+        thr_trace_exit(tid, status);
 
     table_lock();
     ppu_thread_info* t = find_thread(tid);
     if (t) {
         t->exit_status = (int64_t)status;
         if (t->state == PPU_THREAD_STATE_DETACHED) {
-            t->state = PPU_THREAD_STATE_FREE;
+            THR_STORE_REL32(&t->state, PPU_THREAD_STATE_FREE);
         } else {
-            t->state = PPU_THREAD_STATE_FINISHED;
+            THR_STORE_REL32(&t->state, PPU_THREAD_STATE_FINISHED);
         }
 
 #ifdef _WIN32
@@ -698,14 +788,8 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
 {
     uint64_t tid          = LV2_ARG_U64(ctx, 0);
     uint32_t status_addr  = LV2_ARG_PTR(ctx, 1);
-    if (THR_UNLIKELY(thr_log_verbose())) {
-        static int n = 0;
-        int k = THR_LOAD_RLX32(&n);
-        if (k < 30 && k++ < 30) {
-            THR_STORE_RLX32(&n, k);
-            fprintf(stderr, "[WAIT] ppu_thread_join(tid=%llu)\n", (unsigned long long)tid);
-        }
-    }
+    if (THR_UNLIKELY(thr_log_verbose()))
+        thr_trace_join(tid);
 
     table_lock();
     ppu_thread_info* t = find_thread(tid);
@@ -733,20 +817,11 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
     /* Write exit status */
     if (status_addr != 0) {
         int64_t es = t->exit_status;
-        int64_t* out = (int64_t*)vm_to_host(status_addr);
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-        uint64_t u = (uint64_t)es;
-        u = ((u >> 56) & 0xFF) |
-            ((u >> 40) & 0xFF00) |
-            ((u >> 24) & 0xFF0000) |
-            ((u >>  8) & 0xFF000000ULL) |
-            ((u <<  8) & 0xFF00000000ULL) |
-            ((u << 24) & 0xFF0000000000ULL) |
-            ((u << 40) & 0xFF000000000000ULL) |
-            ((u << 56) & 0xFF00000000000000ULL);
-        *out = (int64_t)u;
+        uint64_t u = THR_BSWAP64((uint64_t)es);
+        memcpy(vm_to_host(status_addr), &u, sizeof(u));
 #else
-        *out = es;
+        memcpy(vm_to_host(status_addr), &es, sizeof(es));
 #endif
     }
 
@@ -779,7 +854,7 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
     pthread_mutex_destroy(&t->finish_mutex);
     pthread_cond_destroy(&t->finish_cond);
 #endif
-    t->state = PPU_THREAD_STATE_FREE;
+    THR_STORE_REL32(&t->state, PPU_THREAD_STATE_FREE);
     table_unlock();
 
     return CELL_OK;
@@ -811,10 +886,10 @@ int64_t sys_ppu_thread_detach(ppu_context* ctx)
         pthread_mutex_destroy(&t->finish_mutex);
         pthread_cond_destroy(&t->finish_cond);
 #endif
-        t->state = PPU_THREAD_STATE_FREE;
+        THR_STORE_REL32(&t->state, PPU_THREAD_STATE_FREE);
     } else {
-        t->state = PPU_THREAD_STATE_DETACHED;
-        t->joinable = 0;
+        THR_STORE_RLX32(&t->joinable, 0);
+        THR_STORE_REL32(&t->state, PPU_THREAD_STATE_DETACHED);
 #ifndef _WIN32
         pthread_detach(t->host_thread);
 #endif
@@ -1240,13 +1315,19 @@ static THR_NOINLINE void ppu_yield_diag(ppu_context* ctx, int diag)
     }
 }
 
-int64_t sys_ppu_thread_yield(ppu_context* ctx)
+static THR_NOINLINE void ppu_yield_diag_check(ppu_context* ctx)
 {
     int diag = THR_LOAD_RLX32(&s_yield_diag);
-    if (THR_UNLIKELY(diag != 0)) {
-        if (diag < 0) diag = ppu_yield_diag_init();
-        if (diag) ppu_yield_diag(ctx, diag);
-    }
+    if (diag < 0) diag = ppu_yield_diag_init();
+    if (diag) ppu_yield_diag(ctx, diag);
+}
+
+int64_t sys_ppu_thread_yield(ppu_context* ctx)
+{
+    /* One relaxed load on the common path; env resolution and the PS1
+     * instrumentation are both out of line. */
+    if (THR_UNLIKELY(THR_LOAD_RLX32(&s_yield_diag) != 0))
+        ppu_yield_diag_check(ctx);
 #ifdef _WIN32
     SwitchToThread();
 #else
@@ -1269,11 +1350,9 @@ int64_t sys_ppu_thread_get_priority(ppu_context* ctx)
     /* Lock-free fast read: state is release-published after create/init and
      * priority is written atomically. Zero contention on s_table_lock. */
     int32_t prio = 1000;
-    if (THR_LIKELY(tid >= 1 && tid <= PPU_THREAD_MAX)) {
-        ppu_thread_info* t = &g_ppu_threads[tid - 1];
-        if (THR_LOAD_ACQ32(&t->state) != PPU_THREAD_STATE_FREE)
-            prio = THR_LOAD_RLX32(&t->priority);
-    }
+    ppu_thread_info* t = find_thread_fast(tid);
+    if (THR_LIKELY(t != NULL))
+        prio = THR_LOAD_RLX32(&t->priority);
     if (prio_addr != 0)
         thr_write_be32(prio_addr, prio);
     return CELL_OK;
@@ -1293,12 +1372,10 @@ int64_t sys_ppu_thread_set_priority(ppu_context* ctx)
     /* Lock-free fast path mirroring get_priority: the slot state is acquired
      * before writing the atomic priority field, avoiding s_table_lock on this
      * hot SPU/audio lane priority update path. */
-    if (THR_LIKELY(tid >= 1 && tid <= PPU_THREAD_MAX)) {
-        ppu_thread_info* t = &g_ppu_threads[tid - 1];
-        if (THR_LOAD_ACQ32(&t->state) != PPU_THREAD_STATE_FREE) {
-            THR_STORE_RLX32(&t->priority, priority);
-            return CELL_OK;
-        }
+    ppu_thread_info* t = find_thread_fast(tid);
+    if (THR_LIKELY(t != NULL)) {
+        THR_STORE_RLX32(&t->priority, priority);
+        return CELL_OK;
     }
     return (int64_t)(int32_t)CELL_ESRCH;
 }
@@ -1342,11 +1419,9 @@ int64_t sys_ppu_thread_get_join_state(ppu_context* ctx)
     uint64_t tid = ctx->thread_id;
 
     int32_t joinable = 0;
-    if (THR_LIKELY(tid >= 1 && tid <= PPU_THREAD_MAX)) {
-        ppu_thread_info* t = &g_ppu_threads[tid - 1];
-        if (THR_LOAD_ACQ32(&t->state) != PPU_THREAD_STATE_FREE)
-            joinable = THR_LOAD_RLX32(&t->joinable);
-    }
+    ppu_thread_info* t = find_thread_fast(tid);
+    if (THR_LIKELY(t != NULL))
+        joinable = THR_LOAD_RLX32(&t->joinable);
 
     if (out_addr != 0)
         thr_write_be32(out_addr, joinable);
@@ -1367,18 +1442,14 @@ int64_t sys_ppu_thread_get_stack_information(ppu_context* ctx)
 
     uint32_t sa = VM_STACK_BASE;
     uint32_t ss = VM_PPU_STACK_SIZE;
-    if (THR_LIKELY(tid >= 1 && tid <= PPU_THREAD_MAX)) {
-        ppu_thread_info* t = &g_ppu_threads[tid - 1];
-        if (THR_LOAD_ACQ32(&t->state) != PPU_THREAD_STATE_FREE) {
-            sa = THR_LOAD_RLX_U32(&t->stack_addr);
-            ss = THR_LOAD_RLX_U32(&t->stack_size);
-        }
+    ppu_thread_info* t = find_thread_fast(tid);
+    if (THR_LIKELY(t != NULL)) {
+        sa = THR_LOAD_RLX_U32(&t->stack_addr);
+        ss = THR_LOAD_RLX_U32(&t->stack_size);
     }
 
-    if (out_addr != 0) {
-        thr_write_be32(out_addr + 0, (int32_t)sa);
-        thr_write_be32(out_addr + 4, (int32_t)ss);
-    }
+    if (out_addr != 0)
+        thr_write_be32x2(out_addr, sa, ss);
 
     return CELL_OK;
 }

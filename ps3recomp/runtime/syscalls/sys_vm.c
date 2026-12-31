@@ -33,11 +33,13 @@
 #if defined(_MSC_VER)
 #  include <intrin.h>
 #  define VM_ALIGN64 __declspec(align(64))
+#  define VM_NOINLINE __declspec(noinline)
 #  define VM_BSWAP32(x) _byteswap_ulong((unsigned long)(x))
 #  define VM_LOAD_RLX32(p)      (*(const volatile int32_t*)(p))
 #  define VM_STORE_RLX32(p, v)  (*(volatile int32_t*)(p) = (int32_t)(v))
 #else
 #  define VM_ALIGN64 __attribute__((aligned(64)))
+#  define VM_NOINLINE __attribute__((noinline))
 #  define VM_BSWAP32(x) __builtin_bswap32((uint32_t)(x))
 #  define VM_LOAD_RLX32(p)      __atomic_load_n((p), __ATOMIC_RELAXED)
 #  define VM_STORE_RLX32(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELAXED)
@@ -45,16 +47,31 @@
 
 /* Cached mirror of ps3_log_verbose() (one-time env resolution, TSan-clean). */
 static int s_vm_verbose = -1;
+static VM_NOINLINE int vm_log_verbose_slow(void)
+{
+    const char* e = getenv("PS3_VERBOSE");
+    int v;
+    if (e) v = (e[0] && e[0] != '0') ? 1 : 0;
+    else   v = !PS3_ISATTY_STDERR();
+    VM_STORE_RLX32(&s_vm_verbose, v);
+    return v;
+}
 static inline int vm_log_verbose(void)
 {
     int v = VM_LOAD_RLX32(&s_vm_verbose);
-    if (VM_UNLIKELY(v < 0)) {
-        const char* e = getenv("PS3_VERBOSE");
-        if (e) v = (e[0] && e[0] != '0') ? 1 : 0;
-        else   v = !PS3_ISATTY_STDERR();
-        VM_STORE_RLX32(&s_vm_verbose, v);
-    }
+    if (VM_UNLIKELY(v < 0)) return vm_log_verbose_slow();
     return v;
+}
+
+/* Cold trace helpers keep formatting out of the map/unmap frames. */
+static VM_NOINLINE void vm_trace_map(uint32_t vsize, uint32_t psize, uint32_t base)
+{
+    fprintf(stderr, "[sys_vm] memory_map(vsize=0x%X, psize=0x%X) -> 0x%08X\n",
+            vsize, psize, base);
+}
+static VM_NOINLINE void vm_trace_unmap(uint32_t addr)
+{
+    fprintf(stderr, "[sys_vm] unmap(0x%08X)\n", addr);
 }
 
 /* ---------------------------------------------------------------------------
@@ -88,9 +105,9 @@ static inline void write_be32(uint32_t addr, uint32_t val)
 
 static inline sys_vm_map_info* find_map_locked(uint32_t addr)
 {
-    if (s_vm_active_count == 0) return NULL;
+    if (VM_UNLIKELY(s_vm_active_count == 0)) return NULL;
     sys_vm_map_info* mru = &g_sys_vm_maps[s_vm_mru];
-    if (mru->active == 1 && mru->addr == addr) return mru;
+    if (VM_LIKELY(mru->active == 1 && mru->addr == addr)) return mru;
     for (int i = 0; i < SYS_VM_MAX; i++) {
         if (g_sys_vm_maps[i].active == 1 && g_sys_vm_maps[i].addr == addr) {
             s_vm_mru = i;
@@ -112,15 +129,15 @@ int64_t sys_vm_memory_map(ppu_context* ctx)
     uint32_t psize    = LV2_ARG_U32(ctx, 1);
     uint32_t addr_out = LV2_ARG_PTR(ctx, 5);
 
-    if (vsize == 0 || psize == 0 ||
+    if (VM_UNLIKELY(vsize == 0 || psize == 0 ||
         (vsize & (SYS_VM_VSIZE_ALIGN - 1u)) != 0 ||
         (psize & (SYS_VM_PSIZE_ALIGN - 1u)) != 0 ||
-        vsize > (SYS_VM_REGION_END - SYS_VM_REGION_BASE))
+        vsize > (SYS_VM_REGION_END - SYS_VM_REGION_BASE)))
         return (int64_t)(int32_t)CELL_EINVAL;
 
     vm_lock();
 
-    if (vsize > (SYS_VM_REGION_END - s_vm_bump_ptr)) {
+    if (VM_UNLIKELY(vsize > (SYS_VM_REGION_END - s_vm_bump_ptr))) {
         vm_unlock();
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
@@ -129,14 +146,18 @@ int64_t sys_vm_memory_map(ppu_context* ctx)
     for (int i = 0; i < SYS_VM_MAX; i++) {
         if (!g_sys_vm_maps[i].active) { slot = i; break; }
     }
-    if (slot < 0) {
+    if (VM_UNLIKELY(slot < 0)) {
         vm_unlock();
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
 
     uint32_t base = s_vm_bump_ptr;
     s_vm_bump_ptr += vsize;
-    g_sys_vm_maps[slot].active = 2;   /* reserve slot + range while committing */
+    sys_vm_map_info* m = &g_sys_vm_maps[slot];
+    m->addr   = base;
+    m->vsize  = vsize;
+    m->psize  = psize;
+    m->active = 2;   /* reserve slot + range while committing (hidden from lookups) */
 
     vm_unlock();
 
@@ -144,8 +165,8 @@ int64_t sys_vm_memory_map(ppu_context* ctx)
      * the global VM lock so unrelated unmap/append/return calls do not stall. */
     if (vm_commit(base, vsize) != CELL_OK) {
         vm_lock();
-        if (g_sys_vm_maps[slot].active == 2)
-            g_sys_vm_maps[slot].active = 0;
+        if (m->active == 2)
+            m->active = 0;
         /* Shrink the bump cursor only if no later mapping raced past us. */
         if (s_vm_bump_ptr == base + vsize)
             s_vm_bump_ptr = base;
@@ -155,11 +176,7 @@ int64_t sys_vm_memory_map(ppu_context* ctx)
     /* freshly committed pages are already zeroed by the OS */
 
     vm_lock();
-    sys_vm_map_info* m = &g_sys_vm_maps[slot];
-    m->addr   = base;
-    m->vsize  = vsize;
-    m->psize  = psize;
-    m->active = 1;
+    m->active = 1;   /* publish: fields are already populated */
     s_vm_active_count++;
     s_vm_mru = slot;
     vm_unlock();
@@ -168,8 +185,7 @@ int64_t sys_vm_memory_map(ppu_context* ctx)
         write_be32(addr_out, base);
 
     if (VM_UNLIKELY(vm_log_verbose()))
-        fprintf(stderr, "[sys_vm] memory_map(vsize=0x%X, psize=0x%X) -> 0x%08X\n",
-                vsize, psize, base);
+        vm_trace_map(vsize, psize, base);
     return CELL_OK;
 }
 
@@ -184,7 +200,7 @@ int64_t sys_vm_unmap(ppu_context* ctx)
 
     vm_lock();
     sys_vm_map_info* m = find_map_locked(addr);
-    if (!m) {
+    if (VM_UNLIKELY(!m)) {
         vm_unlock();
         return (int64_t)(int32_t)CELL_EINVAL;
     }
@@ -197,7 +213,7 @@ int64_t sys_vm_unmap(ppu_context* ctx)
     vm_unlock();
 
     if (VM_UNLIKELY(vm_log_verbose()))
-        fprintf(stderr, "[sys_vm] unmap(0x%08X)\n", addr);
+        vm_trace_unmap(addr);
     return CELL_OK;
 }
 
@@ -213,12 +229,12 @@ int64_t sys_vm_append_memory(ppu_context* ctx)
     uint32_t addr = LV2_ARG_U32(ctx, 0);
     uint32_t size = LV2_ARG_U32(ctx, 1);
 
-    if (size == 0 || (size & (SYS_VM_PSIZE_ALIGN - 1u)) != 0)
+    if (VM_UNLIKELY(size == 0 || (size & (SYS_VM_PSIZE_ALIGN - 1u)) != 0))
         return (int64_t)(int32_t)CELL_EINVAL;
 
     vm_lock();
     sys_vm_map_info* m = find_map_locked(addr);
-    if (!m || size > (UINT32_MAX - m->psize)) {
+    if (VM_UNLIKELY(!m || size > (UINT32_MAX - m->psize))) {
         vm_unlock();
         return (int64_t)(int32_t)CELL_EINVAL;
     }
@@ -233,12 +249,12 @@ int64_t sys_vm_return_memory(ppu_context* ctx)
     uint32_t addr = LV2_ARG_U32(ctx, 0);
     uint32_t size = LV2_ARG_U32(ctx, 1);
 
-    if (size == 0 || (size & (SYS_VM_PSIZE_ALIGN - 1u)) != 0)
+    if (VM_UNLIKELY(size == 0 || (size & (SYS_VM_PSIZE_ALIGN - 1u)) != 0))
         return (int64_t)(int32_t)CELL_EINVAL;
 
     vm_lock();
     sys_vm_map_info* m = find_map_locked(addr);
-    if (!m || size > m->psize) {
+    if (VM_UNLIKELY(!m || size > m->psize)) {
         vm_unlock();
         return (int64_t)(int32_t)CELL_EINVAL;
     }

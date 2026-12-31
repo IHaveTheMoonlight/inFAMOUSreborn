@@ -100,6 +100,7 @@ priv fn ttf_tag_eq(d: [u8], off: u64, t0: u8, t1: u8, t2: u8, t3: u8) -> bool {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ttf_find_table(d: [u8], font_start: u64, t0: u8, t1: u8, t2: u8, t3: u8) -> u64 {
     if font_start + 12u64 > d.len() { return 0u64 }
     let num_tables = ttf_u16(d, font_start + 4u64).to_u64()
@@ -114,7 +115,9 @@ priv fn ttf_find_table(d: [u8], font_start: u64, t0: u8, t1: u8, t2: u8, t3: u8)
     0u64
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ttf_font_offset_for_index(data: [u8], index: u32) -> Option<u64> {
     if data.len() < 12u64 { return .None }
     let tag = ttf_u32(data, 0u64)
@@ -135,6 +138,7 @@ pub fn ttf_font_offset_for_index(data: [u8], index: u32) -> Option<u64> {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ttf_select_cmap_subtable(d: [u8], cmap_off: u64) -> u64 {
     if cmap_off == 0u64 || cmap_off + 4u64 > d.len() { return 0u64 }
     let num_tables = ttf_u16(d, cmap_off + 2u64).to_u64()
@@ -229,6 +233,9 @@ pub fn TtfFont.parse(src: [u8], font_index: u32) -> Option<TtfFont> {
     })
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn TtfFont.scale_for_pixel_height(font: TtfFont, pixel_height: f32) -> f32 {
     let fheight = (font.ascent - font.descent).to_f32()
     if fheight <= 0.0f32 {
@@ -237,15 +244,23 @@ pub fn TtfFont.scale_for_pixel_height(font: TtfFont, pixel_height: f32) -> f32 {
     pixel_height / fheight
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn TtfFont.scale_for_em(font: TtfFont, pixel_em: f32) -> f32 {
     pixel_em / font.units_per_em.to_f32()
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn TtfFont.get_vmetrics(font: TtfFont) -> TtfVMetrics {
     TtfVMetrics { ascent: font.ascent, descent: font.descent, line_gap: font.line_gap }
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn TtfFont.find_glyph_index(font: TtfFont, codepoint: u32) -> u32 {
     let d = font.data.view_of()
     let sub = font.cmap_sub_off
@@ -331,7 +346,9 @@ pub fn TtfFont.find_glyph_index(font: TtfFont, codepoint: u32) -> u32 {
     0u32
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn TtfFont.get_glyph_hmetrics(font: TtfFont, glyph_idx: u32) -> TtfHMetrics {
     let d = font.data.view_of()
     if font.num_hmetrics == 0u32 {
@@ -352,7 +369,9 @@ pub fn TtfFont.get_glyph_hmetrics(font: TtfFont, glyph_idx: u32) -> TtfHMetrics 
     }
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn TtfFont.get_glyph_kern_advance(font: TtfFont, g1: u32, g2: u32) -> i32 {
     if font.kern_off == 0u64 { return 0i32 }
     let d = font.data.view_of()
@@ -385,7 +404,9 @@ pub fn TtfFont.get_glyph_kern_advance(font: TtfFont, g1: u32, g2: u32) -> i32 {
     0i32
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ttf_glyph_offset(d: [u8], font: TtfFont, glyph_idx: u32) -> Option<u64> {
     if font.glyf_off == 0u64 || font.loca_off == 0u64 { return .None }
     if glyph_idx >= font.num_glyphs { return .None }
@@ -408,7 +429,9 @@ priv fn ttf_glyph_offset(d: [u8], font: TtfFont, glyph_idx: u32) -> Option<u64> 
     .Some(abs_off)
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn TtfFont.get_glyph_box(font: TtfFont, glyph_idx: u32) -> Option<TtfBox> {
     let d = font.data.view_of()
     let .Some(g) = ttf_glyph_offset(d, font, glyph_idx) else {
@@ -422,6 +445,9 @@ pub fn TtfFont.get_glyph_box(font: TtfFont, glyph_idx: u32) -> Option<TtfBox> {
     })
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn TtfFont.get_glyph_bitmap_box(font: TtfFont, glyph_idx: u32, scale_x: f32, scale_y: f32) -> TtfBox {
     let .Some(b) = font.get_glyph_box(glyph_idx) else {
         return TtfBox { x0: 0i32, y0: 0i32, x1: 0i32, y1: 0i32 }

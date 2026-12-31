@@ -223,11 +223,30 @@ pub fn CellPadData.write_guest(data: CellPadData, mut vm: ps3_vm.GuestVm, ea: u3
     // issue a single range copy instead of 65 individual guest writes.
     let buf: [u8; 132] = [0u8; 132]
     std.bytes.store_u32_be_slice(mut buf, 0u64, data.len.to_u32())
+    let swap16 = std.simd.u8x16.from_array([
+        1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
+        9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
+    ])
     let i: u64 = 0u64
     while i < 64u64 {
-        let w = (data.button[i].to_u32() << 16u32) | data.button[i + 1u64].to_u32()
-        std.bytes.store_u32_be_slice(mut buf, 4u64 + i * 2u64, w)
-        i += 2u64
+        let tmp: [u8; 32] = [0u8; 32]
+        std.simd.u16x16.store(
+            std.simd.u16x16.load_slice(data.button, i),
+            mut tmp,
+            0u64,
+        )
+        let out_off = 4u64 + i * 2u64
+        std.simd.u8x16.store(
+            std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 0u64), swap16),
+            mut buf,
+            out_off,
+        )
+        std.simd.u8x16.store(
+            std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 16u64), swap16),
+            mut buf,
+            out_off + 16u64,
+        )
+        i += 16u64
     }
     vm.write_bytes(ea, buf)
 }
@@ -242,17 +261,29 @@ pub fn CellPadData.read_guest(vm: ps3_vm.GuestVm, ea: u32) -> CellPadData {
         if slot >= 0i32 {
             let view = vm.chunks[slot.to_u64()].view_of()
             out.len = ps3_core.read_be_u32(view, off0).to_i32()
+            let swap16 = std.simd.u8x16.from_array([
+                1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
+                9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
+            ])
             let blk: u64 = 0u64
             while blk < 4u64 {
-                let raw = std.simd.u8x32.load(view, off0 + 4u64 + blk * 32u64)
-                let bb = std.simd.u8x32.to_array(raw)
-                let j: u64 = 0u64
-                while j < 16u64 {
-                    let b = j * 2u64
-                    out.button[blk * 16u64 + j] = (bb[b].to_u16() << 8u16)
-                        | bb[b + 1u64].to_u16()
-                    j += 1u64
-                }
+                let raw_off = off0 + 4u64 + blk * 32u64
+                let lo = std.simd.u8x16.swizzle(
+                    std.simd.u8x16.load(view, raw_off),
+                    swap16,
+                )
+                let hi = std.simd.u8x16.swizzle(
+                    std.simd.u8x16.load(view, raw_off + 16u64),
+                    swap16,
+                )
+                let tmp: [u8; 32] = [0u8; 32]
+                std.simd.u8x16.store(lo, mut tmp, 0u64)
+                std.simd.u8x16.store(hi, mut tmp, 16u64)
+                std.simd.u16x16.store_slice(
+                    std.simd.u16x16.load(tmp, 0u64),
+                    mut out.button,
+                    blk * 16u64,
+                )
                 blk += 1u64
             }
             return out
@@ -570,7 +601,7 @@ pub fn CellPadRuntime.clear_buf(mut rt: CellPadRuntime, port_no: u32) -> i32 {
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn CellPadRuntime.push_host_state(mut rt: CellPadRuntime, port_no: u32, state: PadHostState, now_ms: u64) {

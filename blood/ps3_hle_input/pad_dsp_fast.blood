@@ -118,7 +118,7 @@ priv fn pad_dsp_stick_axis_u8(v: f32) -> u8 {
 // in dst_be, pressure_12 or sensors_4 is left untouched / ignored.
 // Returns 24 (u16 words written) or -1 on OOB (dst_be is untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_pad_pack_cell_data_be(

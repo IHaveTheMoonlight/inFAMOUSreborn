@@ -53,6 +53,58 @@ priv fn flay_emit_line(
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
+priv fn flay_u8x16_to_f32x8(v: simd<u8, 16>, high: bool) -> simd<f32, 8> {
+    let tmp: [u8; 32] = [0u8; 32]
+    let w = std.simd.i16x16.widen_u8(v)
+    std.simd.i16x16.store(w, mut tmp, 0u64)
+    let lo_i16 = if high {
+        std.simd.i16x8.load(tmp, 16u64)
+    } else {
+        std.simd.i16x8.load(tmp, 0u64)
+    }
+    std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(lo_i16))
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn flay_sdf_curve8(
+    bytes: simd<f32, 8>,
+    v255: simd<f32, 8>,
+    v_edge0: simd<f32, 8>,
+    v_range: simd<f32, 8>,
+    v_three: simd<f32, 8>,
+    v_two: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let d = std.simd.f32x8.div(bytes, v255)
+    let t = std.simd.f32x8.clamp(
+        std.simd.f32x8.div(std.simd.f32x8.sub(d, v_edge0), v_range),
+        0.0f32,
+        1.0f32,
+    )
+    let t2 = std.simd.f32x8.mul(t, t)
+    let curve = std.simd.f32x8.sub(v_three, std.simd.f32x8.mul(v_two, t))
+    std.simd.f32x8.mul(std.simd.f32x8.mul(t2, curve), v255)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn flay_sdf_pack8(scaled: simd<f32, 8>, mut block: [u8; 32], at: u64) {
+    let lanes = std.simd.f32x8.to_array(scaled)
+    block[at] = std.f32.to_u32_sat(std.f32.round(lanes[0])).to_u8()
+    block[at + 1u64] = std.f32.to_u32_sat(std.f32.round(lanes[1])).to_u8()
+    block[at + 2u64] = std.f32.to_u32_sat(std.f32.round(lanes[2])).to_u8()
+    block[at + 3u64] = std.f32.to_u32_sat(std.f32.round(lanes[3])).to_u8()
+    block[at + 4u64] = std.f32.to_u32_sat(std.f32.round(lanes[4])).to_u8()
+    block[at + 5u64] = std.f32.to_u32_sat(std.f32.round(lanes[5])).to_u8()
+    block[at + 6u64] = std.f32.to_u32_sat(std.f32.round(lanes[6])).to_u8()
+    block[at + 7u64] = std.f32.to_u32_sat(std.f32.round(lanes[7])).to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn flay_pack_unit_channel(v: f32) -> u32 {
     if std.f32.is_nan(v) {
         return 0u32
@@ -493,43 +545,40 @@ pub fn native_font_sdf_smoothstep_u8(
     let v_three = std.simd.f32x8.splat(3.0f32)
     let v_two = std.simd.f32x8.splat(2.0f32)
     let i: u64 = 0u64
-    // 32 bytes per iteration: one vector load, four f32x8 smoothstep groups,
-    // and one vector store into the alpha output.
+    // 32 bytes per iteration: two u8x16 loads widened straight into four
+    // f32x8 smoothstep groups and one vector store into the alpha output.
     while i + 32u64 <= n {
-        let src = std.simd.u8x32.to_array(
-            std.simd.u8x32.load_slice(sdf_in, i),
-        )
+        let lo_v = std.simd.u8x16.load(sdf_in, i)
+        let hi_v = std.simd.u8x16.load(sdf_in, i + 16u64)
         let block: [u8; 32] = [0u8; 32]
-        let g: u64 = 0u64
-        while g < 4u64 {
-            let b = g * 8u64
-            let bytes = std.simd.f32x8.from_array([
-                src[b].to_f32(),
-                src[b + 1u64].to_f32(),
-                src[b + 2u64].to_f32(),
-                src[b + 3u64].to_f32(),
-                src[b + 4u64].to_f32(),
-                src[b + 5u64].to_f32(),
-                src[b + 6u64].to_f32(),
-                src[b + 7u64].to_f32(),
-            ])
-            let d = std.simd.f32x8.div(bytes, v255)
-            let t = std.simd.f32x8.clamp(
-                std.simd.f32x8.div(std.simd.f32x8.sub(d, v_edge0), v_range),
-                0.0f32,
-                1.0f32,
-            )
-            let t2 = std.simd.f32x8.mul(t, t)
-            let curve = std.simd.f32x8.sub(v_three, std.simd.f32x8.mul(v_two, t))
-            let scaled = std.simd.f32x8.mul(std.simd.f32x8.mul(t2, curve), v255)
-            let lanes = std.simd.f32x8.to_array(scaled)
-            let j: u64 = 0u64
-            while j < 8u64 {
-                block[b + j] = std.f32.to_u32_sat(std.f32.round(lanes[j])).to_u8()
-                j += 1u64
-            }
-            g += 1u64
-        }
+        flay_sdf_pack8(
+            flay_sdf_curve8(
+                flay_u8x16_to_f32x8(lo_v, false),
+                v255, v_edge0, v_range, v_three, v_two,
+            ),
+            mut block, 0u64,
+        )
+        flay_sdf_pack8(
+            flay_sdf_curve8(
+                flay_u8x16_to_f32x8(lo_v, true),
+                v255, v_edge0, v_range, v_three, v_two,
+            ),
+            mut block, 8u64,
+        )
+        flay_sdf_pack8(
+            flay_sdf_curve8(
+                flay_u8x16_to_f32x8(hi_v, false),
+                v255, v_edge0, v_range, v_three, v_two,
+            ),
+            mut block, 16u64,
+        )
+        flay_sdf_pack8(
+            flay_sdf_curve8(
+                flay_u8x16_to_f32x8(hi_v, true),
+                v255, v_edge0, v_range, v_three, v_two,
+            ),
+            mut block, 24u64,
+        )
         std.simd.u8x32.store(std.simd.u8x32.from_array(block), mut alpha_out, i)
         i += 32u64
     }

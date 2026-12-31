@@ -11,7 +11,7 @@ pub const BITMAP_FONT_W: i32 = 8i32
 pub const BITMAP_FONT_H: i32 = 16i32
 pub const BITMAP_FONT_BASELINE: i32 = 12i32
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn bitmap_has_glyph(code: u32) -> bool {
@@ -318,16 +318,24 @@ pub fn bitmap_measure_text(text: str, pixel_h: i32) -> (i32, i32) {
     let pos: u64 = 0u64
     let n = raw.len()
     let ascii_hi = std.simd.u8x32.splat(0x80u8)
-    // Count whole 32-byte ASCII runs without per-codepoint decoding.
-    while pos + 32u64 <= n {
-        let chunk = std.simd.u8x32.load(raw, pos)
-        if std.simd.boolx32.bitmask(chunk < ascii_hi) != 0xFFFFFFFFu32 {
-            break
-        }
-        pos += 32u64
-        count += 32i32
-    }
     while pos < n {
+        if raw[pos] < 0x80u8 {
+            // Count whole 32-byte ASCII runs anywhere in the string without
+            // per-codepoint decoding, then finish the short ASCII tail.
+            while pos + 32u64 <= n {
+                let chunk = std.simd.u8x32.load(raw, pos)
+                if std.simd.boolx32.bitmask(chunk < ascii_hi) != 0xFFFFFFFFu32 {
+                    break
+                }
+                pos += 32u64
+                count += 32i32
+            }
+            while pos < n && raw[pos] < 0x80u8 {
+                pos += 1u64
+                count += 1i32
+            }
+            continue
+        }
         let (_, step) = utf8_next_codepoint(raw, pos)
         if step == 0u64 { break }
         pos = pos + step

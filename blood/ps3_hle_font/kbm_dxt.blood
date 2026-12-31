@@ -36,8 +36,9 @@ pub fn rgb565_decode(c: u16) -> [u8; 3] {
     ]
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn rgb565_encode(r: f64, g: f64, b: f64) -> u16 {
     let ri = std.f64.clamp(r, 0.0f64, 255.0f64).to_i32()
     let gi = std.f64.clamp(g, 0.0f64, 255.0f64).to_i32()
@@ -218,28 +219,50 @@ pub fn dxt5_decode(data: [u8], width: u32, height: u32) -> Vec<u8> {
             let a16 = std.simd.u8x16.swizzle(pal_a16, aidx)
             let row_dst = block_row_base + (bx << 4u64)
             let dst_base = row_dst
-            let ry: u64 = 0u64
-            while ry < 4u64 {
-                let rmod = std.simd.u8x16.wrapping_add(
-                    row_base_idx,
-                    std.simd.u8x16.splat((ry * 4u64).to_u8()),
-                )
-                let rv = std.simd.u8x16.swizzle(r16, rmod)
-                let gv = std.simd.u8x16.swizzle(g16, rmod)
-                let bv = std.simd.u8x16.swizzle(b16, rmod)
-                let av = std.simd.u8x16.swizzle(a16, rmod)
-                let rowv = std.simd.u8x16.select(
-                    mask_r,
-                    rv,
-                    std.simd.u8x16.select(
-                        mask_g,
-                        gv,
-                        std.simd.u8x16.select(mask_b, bv, av),
-                    ),
-                )
-                std.simd.u8x16.store(rowv, mut out, dst_base + ry * stride)
-                ry += 1u64
-            }
+            let rmod0 = row_base_idx
+            let rmod1 = std.simd.u8x16.wrapping_add(row_base_idx, std.simd.u8x16.splat(4u8))
+            let rmod2 = std.simd.u8x16.wrapping_add(row_base_idx, std.simd.u8x16.splat(8u8))
+            let rmod3 = std.simd.u8x16.wrapping_add(row_base_idx, std.simd.u8x16.splat(12u8))
+            let rowv0 = std.simd.u8x16.select(
+                mask_r,
+                std.simd.u8x16.swizzle(r16, rmod0),
+                std.simd.u8x16.select(
+                    mask_g,
+                    std.simd.u8x16.swizzle(g16, rmod0),
+                    std.simd.u8x16.select(mask_b, std.simd.u8x16.swizzle(b16, rmod0), std.simd.u8x16.swizzle(a16, rmod0)),
+                ),
+            )
+            let rowv1 = std.simd.u8x16.select(
+                mask_r,
+                std.simd.u8x16.swizzle(r16, rmod1),
+                std.simd.u8x16.select(
+                    mask_g,
+                    std.simd.u8x16.swizzle(g16, rmod1),
+                    std.simd.u8x16.select(mask_b, std.simd.u8x16.swizzle(b16, rmod1), std.simd.u8x16.swizzle(a16, rmod1)),
+                ),
+            )
+            let rowv2 = std.simd.u8x16.select(
+                mask_r,
+                std.simd.u8x16.swizzle(r16, rmod2),
+                std.simd.u8x16.select(
+                    mask_g,
+                    std.simd.u8x16.swizzle(g16, rmod2),
+                    std.simd.u8x16.select(mask_b, std.simd.u8x16.swizzle(b16, rmod2), std.simd.u8x16.swizzle(a16, rmod2)),
+                ),
+            )
+            let rowv3 = std.simd.u8x16.select(
+                mask_r,
+                std.simd.u8x16.swizzle(r16, rmod3),
+                std.simd.u8x16.select(
+                    mask_g,
+                    std.simd.u8x16.swizzle(g16, rmod3),
+                    std.simd.u8x16.select(mask_b, std.simd.u8x16.swizzle(b16, rmod3), std.simd.u8x16.swizzle(a16, rmod3)),
+                ),
+            )
+            std.simd.u8x16.store(rowv0, mut out, dst_base)
+            std.simd.u8x16.store(rowv1, mut out, dst_base + stride)
+            std.simd.u8x16.store(rowv2, mut out, dst_base + stride * 2u64)
+            std.simd.u8x16.store(rowv3, mut out, dst_base + stride * 3u64)
         }
     }
     out
@@ -247,6 +270,9 @@ pub fn dxt5_decode(data: [u8], width: u32, height: u32) -> Vec<u8> {
 
 /// Jacobi eigendecomposition of a symmetric 3x3 matrix `a`.
 /// Returns the unit eigenvector corresponding to the largest eigenvalue.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn symmetric_3x3_principal_axis(cov: [f64; 9]) -> [f64; 3] {
     let a = [
         cov[0], cov[1], cov[2],
@@ -378,12 +404,6 @@ pub fn dxt5_encode(rgba: [u8], width: u32, height: u32) -> Vec<u8> {
                     ab = ab | (best_k << (3u64 * i))
                 }
             }
-            out.push(amax.to_u8())
-            out.push(amin.to_u8())
-            for k in 0u64..6u64 {
-                out.push(((ab >> (k * 8u64)) & 0xFFu64).to_u8())
-            }
-
             // Select visible pixels (alpha > 8) for PCA, else all 16
             let use_w8 = false
             for i in 0u64..16u64 {
@@ -484,22 +504,34 @@ pub fn dxt5_encode(rgba: [u8], width: u32, height: u32) -> Vec<u8> {
                 }
             }
 
-            out.push(c0.to_u8())
-            out.push((c0 >> 8u16).to_u8())
-            out.push(c1.to_u8())
-            out.push((c1 >> 8u16).to_u8())
-            out.push(ci.to_u8())
-            out.push((ci >> 8u32).to_u8())
-            out.push((ci >> 16u32).to_u8())
-            out.push((ci >> 24u32).to_u8())
+            let block: [u8; 16] = [
+                amax.to_u8(),
+                amin.to_u8(),
+                (ab & 0xFFu64).to_u8(),
+                ((ab >> 8u64) & 0xFFu64).to_u8(),
+                ((ab >> 16u64) & 0xFFu64).to_u8(),
+                ((ab >> 24u64) & 0xFFu64).to_u8(),
+                ((ab >> 32u64) & 0xFFu64).to_u8(),
+                ((ab >> 40u64) & 0xFFu64).to_u8(),
+                c0.to_u8(),
+                (c0 >> 8u16).to_u8(),
+                c1.to_u8(),
+                (c1 >> 8u16).to_u8(),
+                ci.to_u8(),
+                (ci >> 8u32).to_u8(),
+                (ci >> 16u32).to_u8(),
+                (ci >> 24u32).to_u8(),
+            ]
+            out.push_bytes(block)
         }
     }
     out
 }
 
 /// Exact strided 4-byte FNV-1a texture checksum matching kbm_glyphs_dxt.py.
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn tex_csum(data: [u8], n: u64) -> u32 {
     let lim = if n < data.len() { n } else { data.len() }
     if lim < 4u64 { return 2166136261u32 }

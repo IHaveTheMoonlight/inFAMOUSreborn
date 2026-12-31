@@ -201,11 +201,14 @@ pub fn native_input_trigger_hysteresis_batch(
             t4.to_f32(), t5.to_f32(), t6.to_f32(), t7.to_f32(),
         ])
         let mask = std.simd.boolx8.bitmask(raw_v >= th_v)
-        let j: u64 = 0u64
-        while j < 8u64 {
-            out_pressed[i + j] = ((mask >> j.to_u32()) & 1u32).to_u8()
-            j += 1u64
-        }
+        out_pressed[i] = (mask & 1u32).to_u8()
+        out_pressed[i + 1u64] = ((mask >> 1u32) & 1u32).to_u8()
+        out_pressed[i + 2u64] = ((mask >> 2u32) & 1u32).to_u8()
+        out_pressed[i + 3u64] = ((mask >> 3u32) & 1u32).to_u8()
+        out_pressed[i + 4u64] = ((mask >> 4u32) & 1u32).to_u8()
+        out_pressed[i + 5u64] = ((mask >> 5u32) & 1u32).to_u8()
+        out_pressed[i + 6u64] = ((mask >> 6u32) & 1u32).to_u8()
+        out_pressed[i + 7u64] = ((mask >> 7u32) & 1u32).to_u8()
         i += 8u64
     }
     while i < n {
@@ -236,6 +239,29 @@ pub fn native_input_trigger_hysteresis_batch(
 //
 // Returns count, or -1 on OOB (out_motors2 untouched).
 // ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn padf_k_rumble_event(events_4f: [f32], base: u64) -> (f32, f32) {
+    let amp_small = events_4f[base]
+    let amp_large = events_4f[base + 1u64]
+    let rem_ms = events_4f[base + 2u64]
+    let dur_ms = events_4f[base + 3u64]
+    if dur_ms > 0.0f32 && rem_ms > 0.0f32
+        && std.f32.is_finite(amp_small)
+        && std.f32.is_finite(amp_large)
+        && std.f32.is_finite(rem_ms)
+        && std.f32.is_finite(dur_ms)
+    {
+        let env = std.f32.clamp(rem_ms / dur_ms, 0.0f32, 1.0f32)
+        let small = std.f32.clamp(amp_small, 0.0f32, 1.0f32)
+        let large = std.f32.clamp(amp_large, 0.0f32, 1.0f32)
+        (small * env, large * env)
+    } else {
+        (0.0f32, 0.0f32)
+    }
+}
+
 @inline
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -256,23 +282,21 @@ pub fn native_input_rumble_mix_motors(
     let sum_l = 0.0f32
     let limit = n * 4u64
     let base: u64 = 0u64
-    while base < limit {
-        let amp_small = events_4f[base]
-        let amp_large = events_4f[base + 1u64]
-        let rem_ms = events_4f[base + 2u64]
-        let dur_ms = events_4f[base + 3u64]
-        if dur_ms > 0.0f32 && rem_ms > 0.0f32
-            && std.f32.is_finite(amp_small)
-            && std.f32.is_finite(amp_large)
-            && std.f32.is_finite(rem_ms)
-            && std.f32.is_finite(dur_ms)
-        {
-            let env = std.f32.clamp(rem_ms / dur_ms, 0.0f32, 1.0f32)
-            let small = std.f32.clamp(amp_small, 0.0f32, 1.0f32)
-            let large = std.f32.clamp(amp_large, 0.0f32, 1.0f32)
-            sum_s = sum_s + small * env
-            sum_l = sum_l + large * env
-        }
+    // Unroll two events per iteration while keeping the left-to-right
+    // per-motor accumulation order identical to the scalar loop.
+    while base + 8u64 <= limit {
+        let (s0, l0) = padf_k_rumble_event(events_4f, base)
+        let (s1, l1) = padf_k_rumble_event(events_4f, base + 4u64)
+        sum_s = sum_s + s0
+        sum_s = sum_s + s1
+        sum_l = sum_l + l0
+        sum_l = sum_l + l1
+        base += 8u64
+    }
+    if base + 4u64 <= limit {
+        let (s0, l0) = padf_k_rumble_event(events_4f, base)
+        sum_s = sum_s + s0
+        sum_l = sum_l + l0
         base += 4u64
     }
 

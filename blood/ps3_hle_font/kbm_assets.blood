@@ -1158,18 +1158,43 @@ pub fn build_ui_font_bin(lang_xpp: [u8], txt_tex_oid: u32, ico_tex_oid: u32) -> 
 
     // Unswizzle text font atlas (white RGB + coverage alpha)
     let txt = unswizzle_argb_morton(lang_xpp, trec.data_offset, trec.width, trec.height)
-    let sum0: f64 = 0.0f64
-    let sum3: f64 = 0.0f64
+    let txt_v = txt.view_of()
     let t_pix = trec.width.to_u64() * trec.height.to_u64()
-    for i in 0u64..t_pix {
-        sum0 = sum0 + txt[i * 4u64].to_f64()
-        sum3 = sum3 + txt[i * 4u64 + 3u64].to_f64()
+    let sum0: u64 = 0u64
+    let sum3: u64 = 0u64
+    let ch0_w = std.simd.i8x32.from_array([
+        1i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8,
+        1i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8,
+        1i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8,
+        1i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8,
+    ])
+    let ch3_w = std.simd.i8x32.from_array([
+        0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 1i8,
+        0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 1i8,
+        0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 1i8,
+        0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 1i8,
+    ])
+    let zero_i32x8 = std.simd.i32x8.splat(0i32)
+    let pi: u64 = 0u64
+    while pi + 8u64 <= t_pix {
+        let v = std.simd.u8x32.load_slice(txt_v, pi * 4u64)
+        sum0 += std.simd.i32x8.reduce_add(
+            std.simd.u8x32.usdot(zero_i32x8, v, ch0_w),
+        ).to_u64()
+        sum3 += std.simd.i32x8.reduce_add(
+            std.simd.u8x32.usdot(zero_i32x8, v, ch3_w),
+        ).to_u64()
+        pi += 8u64
+    }
+    while pi < t_pix {
+        sum0 += txt_v[pi * 4u64].to_u64()
+        sum3 += txt_v[pi * 4u64 + 3u64].to_u64()
+        pi += 1u64
     }
     let use_ch3 = sum3 > sum0
     let tw = trec.width.to_u64()
     let th = if trec.height.to_u64() > atlas_h { atlas_h } else { trec.height.to_u64() }
     let tw_lim = if tw > atlas_w { atlas_w } else { tw }
-    let txt_v = txt.view_of()
     let sw_ch3_32 = std.simd.u8x32.from_array([
         3u8, 3u8, 3u8, 3u8, 7u8, 7u8, 7u8, 7u8,
         11u8, 11u8, 11u8, 11u8, 15u8, 15u8, 15u8, 15u8,
@@ -1308,7 +1333,9 @@ pub fn build_ui_font_bin(lang_xpp: [u8], txt_tex_oid: u32, ico_tex_oid: u32) -> 
 // Minimal Pure-Blood PSARC v1.x (zlib) Reader (port of psarc.py)
 // ============================================================================
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn read_be_u40(b: [u8], at: u64) -> u64 {
     (b[at].to_u64() << 32u64)
         | (b[at + 1u64].to_u64() << 24u64)

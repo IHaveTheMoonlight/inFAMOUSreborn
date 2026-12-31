@@ -32,6 +32,21 @@ namespace ps3_hle_font
 // exceed the supplied slice bounds or `src_len` cannot fit an i32 result.
 // Decoding stops cleanly when `out_cp` reaches `max_cp`.
 // ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn gr_store_ascii_u8x16(src: [u8], at: u64, mut out_cp: [u32], out_at: u64) {
+    let tmp: [u8; 32] = [0u8; 32]
+    let w = std.simd.i16x16.widen_u8(std.simd.u8x16.load(src, at))
+    std.simd.i16x16.store(w, mut tmp, 0u64)
+    let lo = std.simd.i32x8.widen_i16(std.simd.i16x8.load(tmp, 0u64))
+    let hi = std.simd.i32x8.widen_i16(std.simd.i16x8.load(tmp, 16u64))
+    std.simd.i32x8.store(lo, mut tmp, 0u64)
+    std.simd.u32x8.store_slice(std.simd.u32x8.load(tmp, 0u64), mut out_cp, out_at)
+    std.simd.i32x8.store(hi, mut tmp, 0u64)
+    std.simd.u32x8.store_slice(std.simd.u32x8.load(tmp, 0u64), mut out_cp, out_at + 8u64)
+}
+
 @inline
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -63,50 +78,8 @@ pub fn native_font_utf8_to_utf32_batch(
                 if std.simd.boolx32.bitmask(chunk < ascii_hi) != 0xFFFFFFFFu32 {
                     break
                 }
-                let w0 = std.simd.u32x8.from_array([
-                    src[i].to_u32(),
-                    src[i + 1u64].to_u32(),
-                    src[i + 2u64].to_u32(),
-                    src[i + 3u64].to_u32(),
-                    src[i + 4u64].to_u32(),
-                    src[i + 5u64].to_u32(),
-                    src[i + 6u64].to_u32(),
-                    src[i + 7u64].to_u32(),
-                ])
-                let w1 = std.simd.u32x8.from_array([
-                    src[i + 8u64].to_u32(),
-                    src[i + 9u64].to_u32(),
-                    src[i + 10u64].to_u32(),
-                    src[i + 11u64].to_u32(),
-                    src[i + 12u64].to_u32(),
-                    src[i + 13u64].to_u32(),
-                    src[i + 14u64].to_u32(),
-                    src[i + 15u64].to_u32(),
-                ])
-                let w2 = std.simd.u32x8.from_array([
-                    src[i + 16u64].to_u32(),
-                    src[i + 17u64].to_u32(),
-                    src[i + 18u64].to_u32(),
-                    src[i + 19u64].to_u32(),
-                    src[i + 20u64].to_u32(),
-                    src[i + 21u64].to_u32(),
-                    src[i + 22u64].to_u32(),
-                    src[i + 23u64].to_u32(),
-                ])
-                let w3 = std.simd.u32x8.from_array([
-                    src[i + 24u64].to_u32(),
-                    src[i + 25u64].to_u32(),
-                    src[i + 26u64].to_u32(),
-                    src[i + 27u64].to_u32(),
-                    src[i + 28u64].to_u32(),
-                    src[i + 29u64].to_u32(),
-                    src[i + 30u64].to_u32(),
-                    src[i + 31u64].to_u32(),
-                ])
-                std.simd.u32x8.store_slice(w0, mut out_cp, written)
-                std.simd.u32x8.store_slice(w1, mut out_cp, written + 8u64)
-                std.simd.u32x8.store_slice(w2, mut out_cp, written + 16u64)
-                std.simd.u32x8.store_slice(w3, mut out_cp, written + 24u64)
+                gr_store_ascii_u8x16(src, i, mut out_cp, written)
+                gr_store_ascii_u8x16(src, i + 16u64, mut out_cp, written + 16u64)
                 written += 32u64
                 i += 32u64
             }
@@ -520,25 +493,36 @@ pub fn native_font_measure_utf32_advance(
     let total: u32 = 0u32
     let i: u64 = 0u64
     if table_len >= 256u64 {
-        // Full 256-entry table: unroll 8 codepoints per iteration so the
-        // clamp/lookup loop overhead is amortised across eight advances.
+        // Full 256-entry table: test eight codepoints at once with a u32x8
+        // range compare, then gather advances only for in-range lanes. Common
+        // all-in-range / all-fallback blocks skip the per-lane branches.
+        let limit_v = std.simd.u32x8.splat(256u32)
         while i + 8u64 <= n {
-            let c0 = codepoints[i]
-            let c1 = codepoints[i + 1u64]
-            let c2 = codepoints[i + 2u64]
-            let c3 = codepoints[i + 3u64]
-            let c4 = codepoints[i + 4u64]
-            let c5 = codepoints[i + 5u64]
-            let c6 = codepoints[i + 6u64]
-            let c7 = codepoints[i + 7u64]
-            total += if c0 < 256u32 { adv_table_256[c0.to_u64()].to_u32() } else { fb }
-            total += if c1 < 256u32 { adv_table_256[c1.to_u64()].to_u32() } else { fb }
-            total += if c2 < 256u32 { adv_table_256[c2.to_u64()].to_u32() } else { fb }
-            total += if c3 < 256u32 { adv_table_256[c3.to_u64()].to_u32() } else { fb }
-            total += if c4 < 256u32 { adv_table_256[c4.to_u64()].to_u32() } else { fb }
-            total += if c5 < 256u32 { adv_table_256[c5.to_u64()].to_u32() } else { fb }
-            total += if c6 < 256u32 { adv_table_256[c6.to_u64()].to_u32() } else { fb }
-            total += if c7 < 256u32 { adv_table_256[c7.to_u64()].to_u32() } else { fb }
+            let cp_v = std.simd.u32x8.load_slice(codepoints, i)
+            let mask = std.simd.boolx8.bitmask(cp_v < limit_v)
+            let cps = std.simd.u32x8.to_array(cp_v)
+            if mask == 0xFFu32 {
+                total += adv_table_256[cps[0].to_u64()].to_u32()
+                total += adv_table_256[cps[1].to_u64()].to_u32()
+                total += adv_table_256[cps[2].to_u64()].to_u32()
+                total += adv_table_256[cps[3].to_u64()].to_u32()
+                total += adv_table_256[cps[4].to_u64()].to_u32()
+                total += adv_table_256[cps[5].to_u64()].to_u32()
+                total += adv_table_256[cps[6].to_u64()].to_u32()
+                total += adv_table_256[cps[7].to_u64()].to_u32()
+            } else if mask == 0u32 {
+                total += fb * 8u32
+            } else {
+                let j: u64 = 0u64
+                while j < 8u64 {
+                    if ((mask >> j.to_u32()) & 1u32) != 0u32 {
+                        total += adv_table_256[cps[j].to_u64()].to_u32()
+                    } else {
+                        total += fb
+                    }
+                    j += 1u64
+                }
+            }
             i += 8u64
         }
         while i < n {

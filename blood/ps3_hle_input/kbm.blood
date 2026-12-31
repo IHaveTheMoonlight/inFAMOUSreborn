@@ -358,6 +358,8 @@ pub fn KbmTranslator.new(config: KbmConfig) -> KbmTranslator {
     }
 }
 
+@inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn KbmTranslator.note_device(mut tr: KbmTranslator, dev: ActiveInputDevice) {
     if tr.active_device != dev {
@@ -366,6 +368,7 @@ pub fn KbmTranslator.note_device(mut tr: KbmTranslator, dev: ActiveInputDevice) 
     }
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn KbmTranslator.note_gamepad_raw(mut tr: KbmTranslator, buttons: u16, lx: i16, ly: i16, rx: i16, ry: i16) {
     let th = tr.config.stick_switch_threshold.to_i32()
@@ -380,6 +383,7 @@ pub fn KbmTranslator.note_gamepad_raw(mut tr: KbmTranslator, buttons: u16, lx: i
     }
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn KbmTranslator.note_gamepad_u8(mut tr: KbmTranslator, buttons: u16, lx: u8, ly: u8, rx: u8, ry: u8) {
     let moved = lx < 80u8 || lx > 176u8 || ly < 80u8 || ly > 176u8 || rx < 80u8 || rx > 176u8 || ry < 80u8 || ry > 176u8
@@ -417,6 +421,7 @@ priv fn apply_deadzone_offset(val: f32, dz: f32) -> f32 {
     }
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn KbmTranslator.release_capture(mut tr: KbmTranslator) {
     tr.capture.captured = false
@@ -425,6 +430,7 @@ pub fn KbmTranslator.release_capture(mut tr: KbmTranslator) {
     tr.smooth_my = 0.0f32
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn KbmTranslator.set_menu_free(mut tr: KbmTranslator, free: bool) {
     tr.capture.menu_free = free
@@ -693,6 +699,7 @@ priv fn KbmTranslator.translate_legacy(tr: KbmTranslator, frame: KbmInputFrame, 
 }
 
 // v151/v152 direct velocity-based mouse look with sqrt pre-compensation for v*|v| getter.
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn KbmTranslator.consume_direct_mouse(mut tr: KbmTranslator, dt_sec: f32, now_ms: u64) -> DirectMouseOutput {
     let dx = tr.raw_acc_dx
@@ -732,6 +739,7 @@ pub fn KbmTranslator.consume_direct_mouse(mut tr: KbmTranslator, dt_sec: f32, no
     DirectMouseOutput { active: true, x, y, mag: m }
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn KbmTranslator.note_rstick_read(mut tr: KbmTranslator, site: u32, which: u32, kind: u32) {
@@ -845,6 +853,7 @@ pub fn KbmTranslator.inject_mouse_to_guest(mut tr: KbmTranslator, mut vm: ps3_vm
     true
 }
 
+@inline(always)
 @budget(max_heap_allocs: 0)
 pub fn KbmTranslator.mouse_raw_turn_active(tr: KbmTranslator, now_ms: u64) -> bool {
     if !tr.config.mouse_raw_turn || !tr.capture.captured || !tr.config.enabled || !tr.config.mouse_direct {

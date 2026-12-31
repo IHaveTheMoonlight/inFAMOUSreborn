@@ -161,6 +161,7 @@ pub fn CellMouseRuntime.connect(mut rt: CellMouseRuntime, port_no: u32, connecte
     rt.ports[port_no.to_u64()].connected = connected
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn CellMouseRuntime.move_event(mut rt: CellMouseRuntime, port_no: u32, dx: i8, dy: i8) {
@@ -172,6 +173,8 @@ pub fn CellMouseRuntime.move_event(mut rt: CellMouseRuntime, port_no: u32, dx: i
     rt.ports[idx].updated = true
 }
 
+@inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn CellMouseRuntime.button_event(mut rt: CellMouseRuntime, port_no: u32, button_mask: u8, pressed: bool) {
     if !rt.initialized || port_no >= CELL_MOUSE_MAX_MICE { return }
@@ -185,6 +188,7 @@ pub fn CellMouseRuntime.button_event(mut rt: CellMouseRuntime, port_no: u32, but
     rt.ports[idx].updated = true
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn CellMouseRuntime.wheel_event(mut rt: CellMouseRuntime, port_no: u32, wheel: i8) {
@@ -195,6 +199,7 @@ pub fn CellMouseRuntime.wheel_event(mut rt: CellMouseRuntime, port_no: u32, whee
     rt.ports[idx].updated = true
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn CellMouseRuntime.tilt_event(mut rt: CellMouseRuntime, port_no: u32, tilt: i8) {
@@ -205,6 +210,7 @@ pub fn CellMouseRuntime.tilt_event(mut rt: CellMouseRuntime, port_no: u32, tilt:
     rt.ports[idx].updated = true
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn CellMouseRuntime.push_sample(mut rt: CellMouseRuntime, port_no: u32) {

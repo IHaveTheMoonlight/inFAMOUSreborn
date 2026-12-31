@@ -1636,10 +1636,8 @@ unsigned long long ps3_qpc_us(void)
     return (unsigned long long)(n.QuadPart / (f.QuadPart / 1000000));
 }
 
-static int gcm_ref_publish_one(void)
+static GCM_FORCEINLINE int gcm_ref_publish_at(u32 h)
 {
-    const u32 h = GCM_ATOMIC_LOAD_RELX_U32(&s_ref_qhead);
-    if (h == GCM_ATOMIC_LOAD_ACQ_U32(&s_ref_qtail)) return 0;
     const u32 val = s_ref_q[h & GCM_REF_QMASK];
     vm_write32(GCM_CONTROL_GUEST_ADDR + 8, val);
     /* stderr, deliberately: [DRAIN] uses printf and stdout is block-buffered
@@ -1653,6 +1651,13 @@ static int gcm_ref_publish_one(void)
     GCM_ATOMIC_STORE_REL_U32(&s_ref_qhead, h + 1u);
     g_gcm_ref_pub_count++;
     return 1;
+}
+
+static int gcm_ref_publish_one(void)
+{
+    const u32 h = GCM_ATOMIC_LOAD_RELX_U32(&s_ref_qhead);
+    if (h == GCM_ATOMIC_LOAD_ACQ_U32(&s_ref_qtail)) return 0;
+    return gcm_ref_publish_at(h);
 }
 
 /* Read-driven fence publication. cellGcmFinish / FIFO-space waits spin-read the
@@ -1876,7 +1881,7 @@ static GCM_NOINLINE void cellGcm_ref_on_poll_publish(LARGE_INTEGER now, LONGLONG
     const u32 dep = t - h;
     int dry = 0;
     if (dep) {
-        if (now.QuadPart - GCM_ATOMIC_LOAD_RELX_I64(&s_ref_last_pub) >= min_gap && gcm_ref_publish_one()) {
+        if (now.QuadPart - GCM_ATOMIC_LOAD_RELX_I64(&s_ref_last_pub) >= min_gap && gcm_ref_publish_at(h)) {
             GCM_ATOMIC_STORE_RELX_I64(&s_ref_last_pub, now.QuadPart);
             dry = (dep == 1u);
         }
@@ -1895,7 +1900,7 @@ static GCM_NOINLINE void cellGcm_ref_on_poll_publish(LARGE_INTEGER now, LONGLONG
     }
 }
 
-static GCM_NOINLINE void cellGcm_ref_on_poll_slow(void)
+static GCM_NOINLINE void cellGcm_ref_on_poll_slow(u32 h0, u32 t0)
 {
     /* Pace: leave each published value observable for >= ~200us of spins
      * (equality-waiters at any poll rate see every value; still ~5000/s so
@@ -1904,8 +1909,6 @@ static GCM_NOINLINE void cellGcm_ref_on_poll_slow(void)
 
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     const LONGLONG base = GCM_ATOMIC_LOAD_ACQ_I64(&s_ref_gap_base);
-    const u32 h0 = GCM_ATOMIC_LOAD_RELX_U32(&s_ref_qhead);
-    const u32 t0 = GCM_ATOMIC_LOAD_ACQ_U32(&s_ref_qtail);
     const u32 dep0 = t0 - h0;
     gcm_ref_poll_tls_t* const ts = &t_ref_poll_stats;
     ts->polls++;
@@ -1932,8 +1935,9 @@ void cellGcm_ref_on_poll(void)
     /* Common spin state: the fence queue is empty. Skip the SRW lock, QPC
      * read, and shared diagnostic counters; keep the kick fence intact so
      * wakeup ordering is preserved. */
-    if (__builtin_expect(GCM_ATOMIC_LOAD_RELX_U32(&s_ref_qhead) ==
-                         GCM_ATOMIC_LOAD_ACQ_U32(&s_ref_qtail) && !rfbound, 1)) {
+    const u32 h = GCM_ATOMIC_LOAD_RELX_U32(&s_ref_qhead);
+    const u32 t = GCM_ATOMIC_LOAD_ACQ_U32(&s_ref_qtail);
+    if (__builtin_expect(h == t && !rfbound, 1)) {
         gcm_ref_poll_tls_t* const ts = &t_ref_poll_stats;
         ts->polls++;
         ts->dry++;
@@ -1947,7 +1951,7 @@ void cellGcm_ref_on_poll(void)
         }
         return;
     }
-    cellGcm_ref_on_poll_slow();
+    cellGcm_ref_on_poll_slow(h, t);
 }
 
 /* v221C DCOAL: coalesce the 256-index words of one DRAW_INDEX_ARRAY packet (see the GCM_GEN_FAST loop below). */
@@ -1985,8 +1989,7 @@ static __attribute__((noinline)) int gcm_fifo_handle_flip_word(u32 w, u32* p_get
     *p_getoff += 4u;
     { static unsigned long long flips = 0;
       const int dbg = (gcm_diag_mask() & GCM_DIAG_FLIPCOUNT) ? 1 : 0;
-      ++flips;
-      if (dbg && (flips <= 8ull || (flips % 200ull) == 0))
+      if (dbg && (++flips <= 8ull || (flips % 200ull) == 0))
           fprintf(stderr, "[flipword] %llu FIFO flip words decoded%c", flips, 10); }
     if ((w & 0xFFFFFF00u) == GCM_FLIP_MARKER) {
         s_current_display_buffer_id = w & 7u;
@@ -2797,10 +2800,15 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
             /* Wave 53D: prefetch upcoming GCM command words within the current valid FIFO span. */
             {
                 const u32 pf_rem = (seg_end > getoff) ? (seg_end - getoff) : 0u;
-                if (__builtin_expect(pf_rem > 16u, 1)) GCM_PREFETCH_T0(pword + 16);
-                if (__builtin_expect(pf_rem > 64u, 1)) GCM_PREFETCH_T0(pword + 64);
-                if (__builtin_expect(pf_rem > 128u, 1)) GCM_PREFETCH_R(pword + 128);
-                if (__builtin_expect(pf_rem > 256u, 0)) GCM_PREFETCH_R(pword + 256);
+                if (__builtin_expect(pf_rem > 128u, 1)) {
+                    GCM_PREFETCH_T0(pword + 16);
+                    GCM_PREFETCH_T0(pword + 64);
+                    GCM_PREFETCH_R(pword + 128);
+                    if (__builtin_expect(pf_rem > 256u, 0)) GCM_PREFETCH_R(pword + 256);
+                } else if (pf_rem > 16u) {
+                    GCM_PREFETCH_T0(pword + 16);
+                    if (pf_rem > 64u) GCM_PREFETCH_T0(pword + 64);
+                }
             }
             const u32 w = gcm_be32_w(pword);
             /* Bulk-skip runs of empty (all-zero) NOP words. A zero word is a
@@ -2879,68 +2887,6 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
                             }
                             getoff = next_off; goto next_pkt_n;
                         }
-                        if (method == NV4097_SET_BEGIN_END) {
-                            if (d == 0u) {
-                                if (__builtin_expect(st->imm_count == 0u, 1)) {
-                                    st->in_begin_end = 0; getoff = next_off;
-                                    goto next_pkt_n;
-                                }
-                                goto mblk_unhandled;
-                            }
-                            rsx_begin_draw_fast(st, d); getoff = next_off;
-                            goto next_pkt_n;
-                        }
-                        if (method == NV4097_DRAW_INDEX_ARRAY) {
-                            rsx_draw_index_run(st, d & 0xFFFFFFu, (d >> 24) + 1u);
-                            getoff = next_off; goto next_pkt_n;
-                        }
-                        if (method == NV4097_DRAW_ARRAYS) {
-                            rsx_process_method(st, method, d);
-                            getoff = next_off; goto next_pkt_n;
-                        }
-                        if (method == NV4097_SET_INDEX_ARRAY_ADDRESS) { st->index_array_offset = d; getoff = next_off; goto next_pkt_n; }
-                        if (method == NV4097_SET_INDEX_ARRAY_DMA)     { st->index_array_dma = d;    getoff = next_off; goto next_pkt_n; }
-                        if (method == NV4097_SET_SHADER_PROGRAM) {
-                            if (st->shader_program != d) { st->shader_program = d; st->fragment_program_addr = d & ~0x3u; st->shader_dirty = 1; }
-                            getoff = next_off; goto next_pkt_n;
-                        }
-                        if (method == NV4097_SET_SHADER_CONTROL) {
-                            if (st->shader_control != d) { st->shader_control = d; st->shader_dirty = 1; }
-                            getoff = next_off; goto next_pkt_n;
-                        }
-                        if (method == NV4097_SET_TRANSFORM_PROGRAM_START) {
-                            if (st->transform_program_start != d) { st->transform_program_start = d; st->vp_dirty = 1; st->shader_dirty = 1; }
-                            getoff = next_off; goto next_pkt_n;
-                        }
-                        if (method == NV4097_SET_TRANSFORM_PROGRAM_LOAD) {
-                            st->vp_ucode_write = d * 16u;
-                            if (st->transform_program_load != d) { st->transform_program_load = d; st->shader_dirty = 1; }
-                            getoff = next_off; goto next_pkt_n;
-                        }
-                        if (method == NV4097_SET_COLOR_MASK) {
-                            if (st->color_mask != d) { st->color_mask = d; st->color_mask_dirty = 1; }
-                            getoff = next_off; goto next_pkt_n;
-                        }
-                        if (method == NV4097_SET_BLEND_ENABLE) {
-                            const int v = d ? 1 : 0;
-                            if (st->blend_enable != v) { st->blend_enable = v; st->blend_dirty = 1; }
-                            getoff = next_off; goto next_pkt_n;
-                        }
-                        if (method == NV4097_SET_DEPTH_TEST_ENABLE) {
-                            const int v = d ? 1 : 0;
-                            if (st->depth_test_enable != v) { st->depth_test_enable = v; st->depth_dirty = 1; }
-                            getoff = next_off; goto next_pkt_n;
-                        }
-                        if (method == NV4097_SET_DEPTH_MASK) {
-                            const int v = d ? 1 : 0;
-                            if (st->depth_mask != v) { st->depth_mask = v; st->depth_dirty = 1; }
-                            getoff = next_off; goto next_pkt_n;
-                        }
-                        if (method == NV4097_SET_ALPHA_TEST_ENABLE) {
-                            const int v = d ? 1 : 0;
-                            if (st->alpha_test_enable != v) { st->alpha_test_enable = v; st->alpha_dirty = 1; }
-                            getoff = next_off; goto next_pkt_n;
-                        }
                         const u32 voff_off = method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET;
                         if (__builtin_expect(voff_off < RSX_MAX_VERTEX_ATTRIBS * 4u, 1)) {
                             rsx_vertex_attrib* const a = &st->vertex_attribs[voff_off >> 2];
@@ -2958,6 +2904,66 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
                                 st->vertex_dirty = 1; g_rsx_vattr_gen++;
                             }
                             getoff = next_off; goto next_pkt_n;
+                        }
+                        switch (method) {
+                        case NV4097_SET_BEGIN_END:
+                            if (d == 0u) {
+                                if (__builtin_expect(st->imm_count == 0u, 1)) {
+                                    st->in_begin_end = 0; getoff = next_off;
+                                    goto next_pkt_n;
+                                }
+                                goto mblk_unhandled;
+                            }
+                            rsx_begin_draw_fast(st, d); getoff = next_off;
+                            goto next_pkt_n;
+                        case NV4097_DRAW_INDEX_ARRAY:
+                            rsx_draw_index_run(st, d & 0xFFFFFFu, (d >> 24) + 1u);
+                            getoff = next_off; goto next_pkt_n;
+                        case NV4097_DRAW_ARRAYS:
+                            rsx_process_method(st, method, d);
+                            getoff = next_off; goto next_pkt_n;
+                        case NV4097_SET_INDEX_ARRAY_ADDRESS:
+                            st->index_array_offset = d; getoff = next_off; goto next_pkt_n;
+                        case NV4097_SET_INDEX_ARRAY_DMA:
+                            st->index_array_dma = d; getoff = next_off; goto next_pkt_n;
+                        case NV4097_SET_SHADER_PROGRAM:
+                            if (st->shader_program != d) { st->shader_program = d; st->fragment_program_addr = d & ~0x3u; st->shader_dirty = 1; }
+                            getoff = next_off; goto next_pkt_n;
+                        case NV4097_SET_SHADER_CONTROL:
+                            if (st->shader_control != d) { st->shader_control = d; st->shader_dirty = 1; }
+                            getoff = next_off; goto next_pkt_n;
+                        case NV4097_SET_TRANSFORM_PROGRAM_START:
+                            if (st->transform_program_start != d) { st->transform_program_start = d; st->vp_dirty = 1; st->shader_dirty = 1; }
+                            getoff = next_off; goto next_pkt_n;
+                        case NV4097_SET_TRANSFORM_PROGRAM_LOAD:
+                            st->vp_ucode_write = d * 16u;
+                            if (st->transform_program_load != d) { st->transform_program_load = d; st->shader_dirty = 1; }
+                            getoff = next_off; goto next_pkt_n;
+                        case NV4097_SET_COLOR_MASK:
+                            if (st->color_mask != d) { st->color_mask = d; st->color_mask_dirty = 1; }
+                            getoff = next_off; goto next_pkt_n;
+                        case NV4097_SET_BLEND_ENABLE: {
+                            const int v = d ? 1 : 0;
+                            if (st->blend_enable != v) { st->blend_enable = v; st->blend_dirty = 1; }
+                            getoff = next_off; goto next_pkt_n;
+                        }
+                        case NV4097_SET_DEPTH_TEST_ENABLE: {
+                            const int v = d ? 1 : 0;
+                            if (st->depth_test_enable != v) { st->depth_test_enable = v; st->depth_dirty = 1; }
+                            getoff = next_off; goto next_pkt_n;
+                        }
+                        case NV4097_SET_DEPTH_MASK: {
+                            const int v = d ? 1 : 0;
+                            if (st->depth_mask != v) { st->depth_mask = v; st->depth_dirty = 1; }
+                            getoff = next_off; goto next_pkt_n;
+                        }
+                        case NV4097_SET_ALPHA_TEST_ENABLE: {
+                            const int v = d ? 1 : 0;
+                            if (st->alpha_test_enable != v) { st->alpha_test_enable = v; st->alpha_dirty = 1; }
+                            getoff = next_off; goto next_pkt_n;
+                        }
+                        default:
+                            break;
                         }
                         if (__builtin_expect(method == 0x0050u, 0)) {
                             if (g_rsx_vtx_sync) g_rsx_vtx_sync();
@@ -4784,15 +4790,12 @@ volatile u32 g_gcm_last_flip_off = 0;
  * drops a one-word marker into the guest command stream (as the real library writes its
  * flip there); the drain sets g_gcm_fifo_flip_off when it reaches it, so the backend
  * presents the buffer of the last flip the RSX has actually executed up to. */
-static GCM_FORCEINLINE int gcm_flip_ordered_on(void)
+/* ctx_override = 0 selects the default GCM context; otherwise the flip marker
+ * is appended to the caller-provided command-buffer context. */
+static void gcm_flip_note_into_fifo(u32 ctx_override, u32 bufferId, u32 diag)
 {
-    return (gcm_diag_mask() & GCM_DIAG_FLIP_ORDERED) ? 1 : 0;
-}
-static u32 s_flip_note_ctx = 0;   /* context of the current flip call (0 = default) */
-static void gcm_flip_note_into_fifo(u32 bufferId)
-{
-    const u32 ctx = s_flip_note_ctx ? s_flip_note_ctx : s_gcm_context_ea;
-    if (!ctx || !gcm_flip_ordered_on()) return;
+    const u32 ctx = ctx_override ? ctx_override : s_gcm_context_ea;
+    if (!ctx || !(diag & GCM_DIAG_FLIP_ORDERED)) return;
     const u32 end = vm_read32(ctx + 4), cur = vm_read32(ctx + 8);
     /* the default ring keeps its wrap reserve; inFamous flips through small per-buffer
      * contexts (4 KB each, CALLed from the main stream) that only need room for the word */
@@ -4806,9 +4809,8 @@ static void gcm_flip_note_into_fifo(u32 bufferId)
     vm_write32(cur, GCM_FLIP_NOTE | (bufferId & 7u));
     vm_write32(ctx + 8, cur + 4);
 }
-static s32 gcm_flip_request(u32 bufferId, int in_fifo)
+static s32 gcm_flip_request_diag(u32 bufferId, int in_fifo, u32 diag)
 {
-    const u32 diag = gcm_diag_mask();
     hz_guest_flip();   /* v225A */
     if (bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM && s_display_buffer_set[bufferId])
         g_gcm_last_flip_off = s_display_buffers[bufferId].offset;
@@ -4908,17 +4910,28 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
      * handler against half-built state. Tokyo Jungle faults that way, in
      * func_001F2D3C, dereferencing a singleton it has not constructed yet.
      * GCM_FLIPCB_ONTICK=1 leaves the callback to the tick alone. */
-    if (s_flip_handler_opd && g_ps3_guest_caller && !gcm_flipcb_on_tick_only())
+    if (s_flip_handler_opd && g_ps3_guest_caller && !(diag & GCM_DIAG_FLIPCB_ONTICK))
         g_ps3_guest_caller(s_flip_handler_opd, 0, 0, 0, 0, 0, 0, 0, 0);  /* head 0 = primary display */
 
     return CELL_OK;
 }
 
+static s32 gcm_flip_request(u32 bufferId, int in_fifo)
+{
+    return gcm_flip_request_diag(bufferId, in_fifo, gcm_diag_mask());
+}
+
+static s32 gcm_flip_command_ctx(u32 bufferId, u32 ctx_override)
+{
+    const u32 diag = gcm_diag_mask();
+    if (bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM && s_display_buffer_set[bufferId])
+        gcm_flip_note_into_fifo(ctx_override, bufferId, diag);   /* v62 */
+    return gcm_flip_request_diag(bufferId, 0, diag);
+}
+
 s32 cellGcmSetFlipCommand(u32 bufferId)
 {
-    if (bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM && s_display_buffer_set[bufferId])
-        gcm_flip_note_into_fifo(bufferId);   /* v62 */
-    return gcm_flip_request(bufferId, 0);
+    return gcm_flip_command_ctx(bufferId, 0u);
 }
 
 /* The real _cellGcmSetFlipCommand appends the flip to the command buffer, so
@@ -4962,14 +4975,11 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
  * a no-op, GetFlipStatus never cleared, and init timed out into exit(-1). */
 s32 cellGcmSetFlip(void* context, u32 bufferId)
 {
-    s_flip_note_ctx = (u32)(uintptr_t)context;   /* v62: marker goes into THIS context */
-    s32 r = cellGcmSetFlipCommand(bufferId);
-    s_flip_note_ctx = 0;
-    return r;
+    return gcm_flip_command_ctx(bufferId, (u32)(uintptr_t)context);   /* v62: marker goes into THIS context */
 }
 
-/* NID: 0xD01B570F */
-s32 cellGcmSetFlipCommandWithWaitLabel(u32 bufferId, u32 labelIndex, u32 labelValue)
+static s32 gcm_flip_command_with_wait_label(u32 bufferId, u32 labelIndex,
+                                            u32 labelValue, u32 ctx_override)
 {
     if (labelIndex >= CELL_GCM_MAX_LABEL_COUNT)
         return CELL_GCM_ERROR_INVALID_VALUE;
@@ -4978,7 +4988,13 @@ s32 cellGcmSetFlipCommandWithWaitLabel(u32 bufferId, u32 labelIndex, u32 labelVa
      * live in guest memory (see cellGcmGetLabelAddress) so the game can poll. */
     vm_write32(GCM_LABEL_GUEST_BASE + labelIndex * GCM_LABEL_STRIDE, labelValue);
 
-    return cellGcmSetFlipCommand(bufferId);
+    return gcm_flip_command_ctx(bufferId, ctx_override);
+}
+
+/* NID: 0xD01B570F */
+s32 cellGcmSetFlipCommandWithWaitLabel(u32 bufferId, u32 labelIndex, u32 labelValue)
+{
+    return gcm_flip_command_with_wait_label(bufferId, labelIndex, labelValue, 0u);
 }
 
 /* NID: 0xA2478CA3 */
@@ -5698,22 +5714,18 @@ s32 cellGcmSetDefaultFifoSize(u32 size)
 /* NID: 0x21397818 */
 s32 _cellGcmSetFlipCommand(void* ctx, u32 bufferId)
 {
-    if (gcm_flip_into_fifo((u32)(uintptr_t)ctx, bufferId))
+    const u32 ctx_ea = (u32)(uintptr_t)ctx;
+    if (gcm_flip_into_fifo(ctx_ea, bufferId))
         return gcm_flip_request(bufferId, 1);
-    s_flip_note_ctx = (u32)(uintptr_t)ctx;   /* v62 */
-    s32 r = cellGcmSetFlipCommand(bufferId);
-    s_flip_note_ctx = 0;
-    return r;
+    return gcm_flip_command_ctx(bufferId, ctx_ea);   /* v62 */
 }
 
 /* NID: 0xD8F88E1A */
 s32 _cellGcmSetFlipCommandWithWaitLabel(void* ctx, u32 bufferId,
                                         u32 labelIndex, u32 labelValue)
 {
-    s_flip_note_ctx = (u32)(uintptr_t)ctx;   /* v62 */
-    s32 r = cellGcmSetFlipCommandWithWaitLabel(bufferId, labelIndex, labelValue);
-    s_flip_note_ctx = 0;
-    return r;
+    return gcm_flip_command_with_wait_label(bufferId, labelIndex, labelValue,
+                                            (u32)(uintptr_t)ctx);   /* v62 */
 }
 
 /* ---------------------------------------------------------------------------

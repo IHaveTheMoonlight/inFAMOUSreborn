@@ -334,36 +334,30 @@ pub fn is_hex_string(s: str) -> bool {
     }
     let lo_digit = std.simd.u8x64.splat(48u8)
     let hi_digit = std.simd.u8x64.splat(57u8)
-    let lo_upper = std.simd.u8x64.splat(65u8)
-    let hi_upper = std.simd.u8x64.splat(70u8)
     let lo_lower = std.simd.u8x64.splat(97u8)
     let hi_lower = std.simd.u8x64.splat(102u8)
     let i: u64 = 0u64
     while i + 256u64 <= n {
-        let v0 = std.simd.u8x64.load_slice(raw, i)
+        let v0 = std.simd.u8x64.to_ascii_lower(std.simd.u8x64.load_slice(raw, i))
         let ok0 = ((v0 >= lo_digit) & (v0 <= hi_digit))
-            | ((v0 >= lo_upper) & (v0 <= hi_upper))
             | ((v0 >= lo_lower) & (v0 <= hi_lower))
         if !std.simd.boolx64.all(ok0) {
             return false
         }
-        let v1 = std.simd.u8x64.load_slice(raw, i + 64u64)
+        let v1 = std.simd.u8x64.to_ascii_lower(std.simd.u8x64.load_slice(raw, i + 64u64))
         let ok1 = ((v1 >= lo_digit) & (v1 <= hi_digit))
-            | ((v1 >= lo_upper) & (v1 <= hi_upper))
             | ((v1 >= lo_lower) & (v1 <= hi_lower))
         if !std.simd.boolx64.all(ok1) {
             return false
         }
-        let v2 = std.simd.u8x64.load_slice(raw, i + 128u64)
+        let v2 = std.simd.u8x64.to_ascii_lower(std.simd.u8x64.load_slice(raw, i + 128u64))
         let ok2 = ((v2 >= lo_digit) & (v2 <= hi_digit))
-            | ((v2 >= lo_upper) & (v2 <= hi_upper))
             | ((v2 >= lo_lower) & (v2 <= hi_lower))
         if !std.simd.boolx64.all(ok2) {
             return false
         }
-        let v3 = std.simd.u8x64.load_slice(raw, i + 192u64)
+        let v3 = std.simd.u8x64.to_ascii_lower(std.simd.u8x64.load_slice(raw, i + 192u64))
         let ok3 = ((v3 >= lo_digit) & (v3 <= hi_digit))
-            | ((v3 >= lo_upper) & (v3 <= hi_upper))
             | ((v3 >= lo_lower) & (v3 <= hi_lower))
         if !std.simd.boolx64.all(ok3) {
             return false
@@ -371,9 +365,8 @@ pub fn is_hex_string(s: str) -> bool {
         i += 256u64
     }
     while i + 64u64 <= n {
-        let v = std.simd.u8x64.load_slice(raw, i)
+        let v = std.simd.u8x64.to_ascii_lower(std.simd.u8x64.load_slice(raw, i))
         let ok = ((v >= lo_digit) & (v <= hi_digit))
-            | ((v >= lo_upper) & (v <= hi_upper))
             | ((v >= lo_lower) & (v <= hi_lower))
         if !std.simd.boolx64.all(ok) {
             return false
@@ -382,9 +375,8 @@ pub fn is_hex_string(s: str) -> bool {
     }
     if i < n && n >= 64u64 {
         let tail = n - 64u64
-        let v = std.simd.u8x64.load_slice(raw, tail)
+        let v = std.simd.u8x64.to_ascii_lower(std.simd.u8x64.load_slice(raw, tail))
         let ok = ((v >= lo_digit) & (v <= hi_digit))
-            | ((v >= lo_upper) & (v <= hi_upper))
             | ((v >= lo_lower) & (v <= hi_lower))
         return std.simd.boolx64.all(ok)
     }

@@ -14,64 +14,86 @@ pub const SECTOR: u64 = 2048u64
 // FIPS 197 AES-128 (decrypt + encrypt for round-trip verification)
 // ============================================================================
 
+priv const AES_SBOX: [u8; 256] = [
+    0x63u8, 0x7Cu8, 0x77u8, 0x7Bu8, 0xF2u8, 0x6Bu8, 0x6Fu8, 0xC5u8,
+    0x30u8, 0x01u8, 0x67u8, 0x2Bu8, 0xFEu8, 0xD7u8, 0xABu8, 0x76u8,
+    0xCAu8, 0x82u8, 0xC9u8, 0x7Du8, 0xFAu8, 0x59u8, 0x47u8, 0xF0u8,
+    0xADu8, 0xD4u8, 0xA2u8, 0xAFu8, 0x9Cu8, 0xA4u8, 0x72u8, 0xC0u8,
+    0xB7u8, 0xFDu8, 0x93u8, 0x26u8, 0x36u8, 0x3Fu8, 0xF7u8, 0xCCu8,
+    0x34u8, 0xA5u8, 0xE5u8, 0xF1u8, 0x71u8, 0xD8u8, 0x31u8, 0x15u8,
+    0x04u8, 0xC7u8, 0x23u8, 0xC3u8, 0x18u8, 0x96u8, 0x05u8, 0x9Au8,
+    0x07u8, 0x12u8, 0x80u8, 0xE2u8, 0xEBu8, 0x27u8, 0xB2u8, 0x75u8,
+    0x09u8, 0x83u8, 0x2Cu8, 0x1Au8, 0x1Bu8, 0x6Eu8, 0x5Au8, 0xA0u8,
+    0x52u8, 0x3Bu8, 0xD6u8, 0xB3u8, 0x29u8, 0xE3u8, 0x2Fu8, 0x84u8,
+    0x53u8, 0xD1u8, 0x00u8, 0xEDu8, 0x20u8, 0xFCu8, 0xB1u8, 0x5Bu8,
+    0x6Au8, 0xCBu8, 0xBEu8, 0x39u8, 0x4Au8, 0x4Cu8, 0x58u8, 0xCFu8,
+    0xD0u8, 0xEFu8, 0xAAu8, 0xFBu8, 0x43u8, 0x4Du8, 0x33u8, 0x85u8,
+    0x45u8, 0xF9u8, 0x02u8, 0x7Fu8, 0x50u8, 0x3Cu8, 0x9Fu8, 0xA8u8,
+    0x51u8, 0xA3u8, 0x40u8, 0x8Fu8, 0x92u8, 0x9Du8, 0x38u8, 0xF5u8,
+    0xBCu8, 0xB6u8, 0xDAu8, 0x21u8, 0x10u8, 0xFFu8, 0xF3u8, 0xD2u8,
+    0xCDu8, 0x0Cu8, 0x13u8, 0xECu8, 0x5Fu8, 0x97u8, 0x44u8, 0x17u8,
+    0xC4u8, 0xA7u8, 0x7Eu8, 0x3Du8, 0x64u8, 0x5Du8, 0x19u8, 0x73u8,
+    0x60u8, 0x81u8, 0x4Fu8, 0xDCu8, 0x22u8, 0x2Au8, 0x90u8, 0x88u8,
+    0x46u8, 0xEEu8, 0xB8u8, 0x14u8, 0xDEu8, 0x5Eu8, 0x0Bu8, 0xDBu8,
+    0xE0u8, 0x32u8, 0x3Au8, 0x0Au8, 0x49u8, 0x06u8, 0x24u8, 0x5Cu8,
+    0xC2u8, 0xD3u8, 0xACu8, 0x62u8, 0x91u8, 0x95u8, 0xE4u8, 0x79u8,
+    0xE7u8, 0xC8u8, 0x37u8, 0x6Du8, 0x8Du8, 0xD5u8, 0x4Eu8, 0xA9u8,
+    0x6Cu8, 0x56u8, 0xF4u8, 0xEAu8, 0x65u8, 0x7Au8, 0xAEu8, 0x08u8,
+    0xBAu8, 0x78u8, 0x25u8, 0x2Eu8, 0x1Cu8, 0xA6u8, 0xB4u8, 0xC6u8,
+    0xE8u8, 0xDDu8, 0x74u8, 0x1Fu8, 0x4Bu8, 0xBDu8, 0x8Bu8, 0x8Au8,
+    0x70u8, 0x3Eu8, 0xB5u8, 0x66u8, 0x48u8, 0x03u8, 0xF6u8, 0x0Eu8,
+    0x61u8, 0x35u8, 0x57u8, 0xB9u8, 0x86u8, 0xC1u8, 0x1Du8, 0x9Eu8,
+    0xE1u8, 0xF8u8, 0x98u8, 0x11u8, 0x69u8, 0xD9u8, 0x8Eu8, 0x94u8,
+    0x9Bu8, 0x1Eu8, 0x87u8, 0xE9u8, 0xCEu8, 0x55u8, 0x28u8, 0xDFu8,
+    0x8Cu8, 0xA1u8, 0x89u8, 0x0Du8, 0xBFu8, 0xE6u8, 0x42u8, 0x68u8,
+    0x41u8, 0x99u8, 0x2Du8, 0x0Fu8, 0xB0u8, 0x54u8, 0xBBu8, 0x16u8,
+]
+
+priv const AES_INV_SBOX: [u8; 256] = [
+    0x52u8, 0x09u8, 0x6Au8, 0xD5u8, 0x30u8, 0x36u8, 0xA5u8, 0x38u8,
+    0xBFu8, 0x40u8, 0xA3u8, 0x9Eu8, 0x81u8, 0xF3u8, 0xD7u8, 0xFBu8,
+    0x7Cu8, 0xE3u8, 0x39u8, 0x82u8, 0x9Bu8, 0x2Fu8, 0xFFu8, 0x87u8,
+    0x34u8, 0x8Eu8, 0x43u8, 0x44u8, 0xC4u8, 0xDEu8, 0xE9u8, 0xCBu8,
+    0x54u8, 0x7Bu8, 0x94u8, 0x32u8, 0xA6u8, 0xC2u8, 0x23u8, 0x3Du8,
+    0xEEu8, 0x4Cu8, 0x95u8, 0x0Bu8, 0x42u8, 0xFAu8, 0xC3u8, 0x4Eu8,
+    0x08u8, 0x2Eu8, 0xA1u8, 0x66u8, 0x28u8, 0xD9u8, 0x24u8, 0xB2u8,
+    0x76u8, 0x5Bu8, 0xA2u8, 0x49u8, 0x6Du8, 0x8Bu8, 0xD1u8, 0x25u8,
+    0x72u8, 0xF8u8, 0xF6u8, 0x64u8, 0x86u8, 0x68u8, 0x98u8, 0x16u8,
+    0xD4u8, 0xA4u8, 0x5Cu8, 0xCCu8, 0x5Du8, 0x65u8, 0xB6u8, 0x92u8,
+    0x6Cu8, 0x70u8, 0x48u8, 0x50u8, 0xFDu8, 0xEDu8, 0xB9u8, 0xDAu8,
+    0x5Eu8, 0x15u8, 0x46u8, 0x57u8, 0xA7u8, 0x8Du8, 0x9Du8, 0x84u8,
+    0x90u8, 0xD8u8, 0xABu8, 0x00u8, 0x8Cu8, 0xBCu8, 0xD3u8, 0x0Au8,
+    0xF7u8, 0xE4u8, 0x58u8, 0x05u8, 0xB8u8, 0xB3u8, 0x45u8, 0x06u8,
+    0xD0u8, 0x2Cu8, 0x1Eu8, 0x8Fu8, 0xCAu8, 0x3Fu8, 0x0Fu8, 0x02u8,
+    0xC1u8, 0xAFu8, 0xBDu8, 0x03u8, 0x01u8, 0x13u8, 0x8Au8, 0x6Bu8,
+    0x3Au8, 0x91u8, 0x11u8, 0x41u8, 0x4Fu8, 0x67u8, 0xDCu8, 0xEAu8,
+    0x97u8, 0xF2u8, 0xCFu8, 0xCEu8, 0xF0u8, 0xB4u8, 0xE6u8, 0x73u8,
+    0x96u8, 0xACu8, 0x74u8, 0x22u8, 0xE7u8, 0xADu8, 0x35u8, 0x85u8,
+    0xE2u8, 0xF9u8, 0x37u8, 0xE8u8, 0x1Cu8, 0x75u8, 0xDFu8, 0x6Eu8,
+    0x47u8, 0xF1u8, 0x1Au8, 0x71u8, 0x1Du8, 0x29u8, 0xC5u8, 0x89u8,
+    0x6Fu8, 0xB7u8, 0x62u8, 0x0Eu8, 0xAAu8, 0x18u8, 0xBEu8, 0x1Bu8,
+    0xFCu8, 0x56u8, 0x3Eu8, 0x4Bu8, 0xC6u8, 0xD2u8, 0x79u8, 0x20u8,
+    0x9Au8, 0xDBu8, 0xC0u8, 0xFEu8, 0x78u8, 0xCDu8, 0x5Au8, 0xF4u8,
+    0x1Fu8, 0xDDu8, 0xA8u8, 0x33u8, 0x88u8, 0x07u8, 0xC7u8, 0x31u8,
+    0xB1u8, 0x12u8, 0x10u8, 0x59u8, 0x27u8, 0x80u8, 0xECu8, 0x5Fu8,
+    0x60u8, 0x51u8, 0x7Fu8, 0xA9u8, 0x19u8, 0xB5u8, 0x4Au8, 0x0Du8,
+    0x2Du8, 0xE5u8, 0x7Au8, 0x9Fu8, 0x93u8, 0xC9u8, 0x9Cu8, 0xEFu8,
+    0xA0u8, 0xE0u8, 0x3Bu8, 0x4Du8, 0xAEu8, 0x2Au8, 0xF5u8, 0xB0u8,
+    0xC8u8, 0xEBu8, 0xBBu8, 0x3Cu8, 0x83u8, 0x53u8, 0x99u8, 0x61u8,
+    0x17u8, 0x2Bu8, 0x04u8, 0x7Eu8, 0xBAu8, 0x77u8, 0xD6u8, 0x26u8,
+    0xE1u8, 0x69u8, 0x14u8, 0x63u8, 0x55u8, 0x21u8, 0x0Cu8, 0x7Du8,
+]
+
 @inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
-priv fn gmul(a_in: u8, b_in: u8) -> u8 {
-    let a = a_in
-    let b = b_in
-    let p: u8 = 0u8
-    while b != 0u8 {
-        if (b & 1u8) != 0u8 {
-            p ^= a
-        }
-        let hi = a & 0x80u8
-        a = a << 1u8
-        if hi != 0u8 {
-            a ^= 0x1Bu8
-        }
-        b = b >> 1u8
+priv fn aes_xtime(x: u8) -> u8 {
+    let d = x << 1u8
+    if (x & 0x80u8) != 0u8 {
+        d ^ 0x1Bu8
+    } else {
+        d
     }
-    p
-}
-
-@overflow(wrap)
-priv fn gf_inv(x: u8) -> u8 {
-    if x == 0u8 {
-        return 0u8
-    }
-    for y in 1u32..256u32 {
-        let yb = y.to_u8()
-        if gmul(x, yb) == 1u8 {
-            return yb
-        }
-    }
-    0u8
-}
-
-@overflow(wrap)
-priv fn build_sbox() -> [u8; 256] {
-    let sbox: [u8; 256] = [0u8; 256]
-    for x in 0u64..256 {
-        let b = gf_inv(x.to_u8())
-        let s = b
-            ^ std.u8.rotate_left(b, 1u8)
-            ^ std.u8.rotate_left(b, 2u8)
-            ^ std.u8.rotate_left(b, 3u8)
-            ^ std.u8.rotate_left(b, 4u8)
-            ^ 0x63u8
-        sbox[x] = s
-    }
-    sbox
-}
-
-@overflow(wrap)
-priv fn build_inv_sbox(sbox: [u8; 256]) -> [u8; 256] {
-    let inv: [u8; 256] = [0u8; 256]
-    for x in 0u64..256 {
-        inv[sbox[x].to_u64()] = x.to_u8()
-    }
-    inv
 }
 
 @overflow(wrap)
@@ -79,10 +101,17 @@ priv fn build_td0(inv: [u8; 256]) -> [u32; 256] {
     let td: [u32; 256] = [0u32; 256]
     for x in 0u64..256 {
         let s = inv[x]
-        td[x] = (gmul(s, 0x0Eu8).to_u32() << 24u32)
-            | (gmul(s, 0x09u8).to_u32() << 16u32)
-            | (gmul(s, 0x0Du8).to_u32() << 8u32)
-            | gmul(s, 0x0Bu8).to_u32()
+        let x2 = aes_xtime(s)
+        let x4 = aes_xtime(x2)
+        let x8 = aes_xtime(x4)
+        let m9 = x8 ^ s
+        let mb = x8 ^ x2 ^ s
+        let md = x8 ^ x4 ^ s
+        let me = x8 ^ x4 ^ x2
+        td[x] = (me.to_u32() << 24u32)
+            | (m9.to_u32() << 16u32)
+            | (md.to_u32() << 8u32)
+            | mb.to_u32()
     }
     td
 }
@@ -98,8 +127,7 @@ pub struct Aes128Dec {
 
 @overflow(wrap)
 pub fn Aes128Dec.new(key: [u8; 16]) -> Aes128Dec {
-    let sbox = build_sbox()
-    let inv = build_inv_sbox(sbox)
+    let inv = AES_INV_SBOX
     let td0 = build_td0(inv)
     let td1: [u32; 256] = [0u32; 256]
     let td2: [u32; 256] = [0u32; 256]
@@ -115,18 +143,20 @@ pub fn Aes128Dec.new(key: [u8; 16]) -> Aes128Dec {
         w[i] = ps3_core.read_be_u32(key[..], i * 4)
     }
     let rcon: u8 = 1u8
-    for i in 4u64..44 {
-        let tmp = w[i - 1]
-        if (i % 4) == 0 {
-            let r = std.u32.rotate_left(tmp, 8u32)
-            tmp = (sbox[((r >> 24u32) & 0xFFu32).to_u64()].to_u32() << 24u32)
-                | (sbox[((r >> 16u32) & 0xFFu32).to_u64()].to_u32() << 16u32)
-                | (sbox[((r >> 8u32) & 0xFFu32).to_u64()].to_u32() << 8u32)
-                | sbox[(r & 0xFFu32).to_u64()].to_u32()
-            tmp ^= rcon.to_u32() << 24u32
-            rcon = gmul(rcon, 2u8)
-        }
-        w[i] = w[i - 4] ^ tmp
+    let r: u64 = 4u64
+    while r < 44u64 {
+        let rot = std.u32.rotate_left(w[r - 1u64], 8u32)
+        let sw = (AES_SBOX[((rot >> 24u32) & 0xFFu32).to_u64()].to_u32() << 24u32)
+            | (AES_SBOX[((rot >> 16u32) & 0xFFu32).to_u64()].to_u32() << 16u32)
+            | (AES_SBOX[((rot >> 8u32) & 0xFFu32).to_u64()].to_u32() << 8u32)
+            | AES_SBOX[(rot & 0xFFu32).to_u64()].to_u32()
+        let t = sw ^ (rcon.to_u32() << 24u32)
+        w[r] = w[r - 4u64] ^ t
+        w[r + 1u64] = w[r - 3u64] ^ w[r]
+        w[r + 2u64] = w[r - 2u64] ^ w[r + 1u64]
+        w[r + 3u64] = w[r - 1u64] ^ w[r + 2u64]
+        rcon = aes_xtime(rcon)
+        r += 4u64
     }
     let rk: [u32; 44] = [0u32; 44]
     for r in 0u64..11 {
@@ -136,10 +166,10 @@ pub fn Aes128Dec.new(key: [u8; 16]) -> Aes128Dec {
     }
     for i in 4u64..40 {
         let x = rk[i]
-        rk[i] = td0[sbox[((x >> 24u32) & 0xFFu32).to_u64()].to_u64()]
-            ^ td1[sbox[((x >> 16u32) & 0xFFu32).to_u64()].to_u64()]
-            ^ td2[sbox[((x >> 8u32) & 0xFFu32).to_u64()].to_u64()]
-            ^ td3[sbox[(x & 0xFFu32).to_u64()].to_u64()]
+        rk[i] = td0[AES_SBOX[((x >> 24u32) & 0xFFu32).to_u64()].to_u64()]
+            ^ td1[AES_SBOX[((x >> 16u32) & 0xFFu32).to_u64()].to_u64()]
+            ^ td2[AES_SBOX[((x >> 8u32) & 0xFFu32).to_u64()].to_u64()]
+            ^ td3[AES_SBOX[(x & 0xFFu32).to_u64()].to_u64()]
     }
     Aes128Dec { rk, inv, td0, td1, td2, td3 }
 }
@@ -205,12 +235,187 @@ pub fn Aes128Dec.decrypt_block(aes: Aes128Dec, mut block: [u8; 16]) {
     aes.decrypt_block_at(mut block[..], 0)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn aes_dec_last_round(aes: Aes128Dec, s0: u32, s1: u32, s2: u32, s3: u32) -> (u32, u32, u32, u32) {
+    let o0 = ((aes.inv[((s0 >> 24u32) & 0xFFu32).to_u64()].to_u32() << 24u32)
+        | (aes.inv[((s3 >> 16u32) & 0xFFu32).to_u64()].to_u32() << 16u32)
+        | (aes.inv[((s2 >> 8u32) & 0xFFu32).to_u64()].to_u32() << 8u32)
+        | aes.inv[(s1 & 0xFFu32).to_u64()].to_u32()) ^ aes.rk[40]
+    let o1 = ((aes.inv[((s1 >> 24u32) & 0xFFu32).to_u64()].to_u32() << 24u32)
+        | (aes.inv[((s0 >> 16u32) & 0xFFu32).to_u64()].to_u32() << 16u32)
+        | (aes.inv[((s3 >> 8u32) & 0xFFu32).to_u64()].to_u32() << 8u32)
+        | aes.inv[(s2 & 0xFFu32).to_u64()].to_u32()) ^ aes.rk[41]
+    let o2 = ((aes.inv[((s2 >> 24u32) & 0xFFu32).to_u64()].to_u32() << 24u32)
+        | (aes.inv[((s1 >> 16u32) & 0xFFu32).to_u64()].to_u32() << 16u32)
+        | (aes.inv[((s0 >> 8u32) & 0xFFu32).to_u64()].to_u32() << 8u32)
+        | aes.inv[(s3 & 0xFFu32).to_u64()].to_u32()) ^ aes.rk[42]
+    let o3 = ((aes.inv[((s3 >> 24u32) & 0xFFu32).to_u64()].to_u32() << 24u32)
+        | (aes.inv[((s2 >> 16u32) & 0xFFu32).to_u64()].to_u32() << 16u32)
+        | (aes.inv[((s1 >> 8u32) & 0xFFu32).to_u64()].to_u32() << 8u32)
+        | aes.inv[(s0 & 0xFFu32).to_u64()].to_u32()) ^ aes.rk[43]
+    (o0, o1, o2, o3)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn Aes128Dec.decrypt_four_at(aes: Aes128Dec, mut data: [u8], at: u64) {
+    let a0 = ps3_core.read_be_u32(data, at) ^ aes.rk[0]
+    let a1 = ps3_core.read_be_u32(data, at + 4u64) ^ aes.rk[1]
+    let a2 = ps3_core.read_be_u32(data, at + 8u64) ^ aes.rk[2]
+    let a3 = ps3_core.read_be_u32(data, at + 12u64) ^ aes.rk[3]
+    let b0 = ps3_core.read_be_u32(data, at + 16u64) ^ aes.rk[0]
+    let b1 = ps3_core.read_be_u32(data, at + 20u64) ^ aes.rk[1]
+    let b2 = ps3_core.read_be_u32(data, at + 24u64) ^ aes.rk[2]
+    let b3 = ps3_core.read_be_u32(data, at + 28u64) ^ aes.rk[3]
+    let c0 = ps3_core.read_be_u32(data, at + 32u64) ^ aes.rk[0]
+    let c1 = ps3_core.read_be_u32(data, at + 36u64) ^ aes.rk[1]
+    let c2 = ps3_core.read_be_u32(data, at + 40u64) ^ aes.rk[2]
+    let c3 = ps3_core.read_be_u32(data, at + 44u64) ^ aes.rk[3]
+    let d0 = ps3_core.read_be_u32(data, at + 48u64) ^ aes.rk[0]
+    let d1 = ps3_core.read_be_u32(data, at + 52u64) ^ aes.rk[1]
+    let d2 = ps3_core.read_be_u32(data, at + 56u64) ^ aes.rk[2]
+    let d3 = ps3_core.read_be_u32(data, at + 60u64) ^ aes.rk[3]
+    for r in 1u64..10 {
+        let kb = r * 4u64
+        let k0 = aes.rk[kb]
+        let k1 = aes.rk[kb + 1u64]
+        let k2 = aes.rk[kb + 2u64]
+        let k3 = aes.rk[kb + 3u64]
+
+        let na0 = aes.td0[((a0 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((a3 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((a2 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(a1 & 0xFFu32).to_u64()] ^ k0
+        let na1 = aes.td0[((a1 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((a0 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((a3 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(a2 & 0xFFu32).to_u64()] ^ k1
+        let na2 = aes.td0[((a2 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((a1 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((a0 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(a3 & 0xFFu32).to_u64()] ^ k2
+        let na3 = aes.td0[((a3 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((a2 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((a1 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(a0 & 0xFFu32).to_u64()] ^ k3
+
+        let nb0 = aes.td0[((b0 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((b3 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((b2 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(b1 & 0xFFu32).to_u64()] ^ k0
+        let nb1 = aes.td0[((b1 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((b0 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((b3 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(b2 & 0xFFu32).to_u64()] ^ k1
+        let nb2 = aes.td0[((b2 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((b1 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((b0 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(b3 & 0xFFu32).to_u64()] ^ k2
+        let nb3 = aes.td0[((b3 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((b2 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((b1 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(b0 & 0xFFu32).to_u64()] ^ k3
+
+        let nc0 = aes.td0[((c0 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((c3 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((c2 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(c1 & 0xFFu32).to_u64()] ^ k0
+        let nc1 = aes.td0[((c1 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((c0 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((c3 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(c2 & 0xFFu32).to_u64()] ^ k1
+        let nc2 = aes.td0[((c2 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((c1 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((c0 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(c3 & 0xFFu32).to_u64()] ^ k2
+        let nc3 = aes.td0[((c3 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((c2 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((c1 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(c0 & 0xFFu32).to_u64()] ^ k3
+
+        let nd0 = aes.td0[((d0 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((d3 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((d2 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(d1 & 0xFFu32).to_u64()] ^ k0
+        let nd1 = aes.td0[((d1 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((d0 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((d3 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(d2 & 0xFFu32).to_u64()] ^ k1
+        let nd2 = aes.td0[((d2 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((d1 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((d0 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(d3 & 0xFFu32).to_u64()] ^ k2
+        let nd3 = aes.td0[((d3 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((d2 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((d1 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(d0 & 0xFFu32).to_u64()] ^ k3
+
+        a0 = na0
+        a1 = na1
+        a2 = na2
+        a3 = na3
+        b0 = nb0
+        b1 = nb1
+        b2 = nb2
+        b3 = nb3
+        c0 = nc0
+        c1 = nc1
+        c2 = nc2
+        c3 = nc3
+        d0 = nd0
+        d1 = nd1
+        d2 = nd2
+        d3 = nd3
+    }
+    let (oa0, oa1, oa2, oa3) = aes_dec_last_round(aes, a0, a1, a2, a3)
+    let (ob0, ob1, ob2, ob3) = aes_dec_last_round(aes, b0, b1, b2, b3)
+    let (oc0, oc1, oc2, oc3) = aes_dec_last_round(aes, c0, c1, c2, c3)
+    let (od0, od1, od2, od3) = aes_dec_last_round(aes, d0, d1, d2, d3)
+    ps3_core.write_be_u32(mut data, at, oa0)
+    ps3_core.write_be_u32(mut data, at + 4u64, oa1)
+    ps3_core.write_be_u32(mut data, at + 8u64, oa2)
+    ps3_core.write_be_u32(mut data, at + 12u64, oa3)
+    ps3_core.write_be_u32(mut data, at + 16u64, ob0)
+    ps3_core.write_be_u32(mut data, at + 20u64, ob1)
+    ps3_core.write_be_u32(mut data, at + 24u64, ob2)
+    ps3_core.write_be_u32(mut data, at + 28u64, ob3)
+    ps3_core.write_be_u32(mut data, at + 32u64, oc0)
+    ps3_core.write_be_u32(mut data, at + 36u64, oc1)
+    ps3_core.write_be_u32(mut data, at + 40u64, oc2)
+    ps3_core.write_be_u32(mut data, at + 44u64, oc3)
+    ps3_core.write_be_u32(mut data, at + 48u64, od0)
+    ps3_core.write_be_u32(mut data, at + 52u64, od1)
+    ps3_core.write_be_u32(mut data, at + 56u64, od2)
+    ps3_core.write_be_u32(mut data, at + 60u64, od3)
+}
+
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn Aes128Dec.decrypt_cbc(aes: Aes128Dec, iv: [u8; 16], mut data: [u8]) {
     let prev_v = std.simd.u8x16.from_array(iv)
     let nblocks = data.len() / 16u64
     let bi: u64 = 0u64
+    while bi + 4u64 <= nblocks {
+        let off = bi * 16u64
+        let c0 = std.simd.u8x16.load(data, off)
+        let c1 = std.simd.u8x16.load(data, off + 16u64)
+        let c2 = std.simd.u8x16.load(data, off + 32u64)
+        let c3 = std.simd.u8x16.load(data, off + 48u64)
+        aes.decrypt_four_at(mut data, off)
+        let p0 = std.simd.u8x16.load(data, off) ^ prev_v
+        let p1 = std.simd.u8x16.load(data, off + 16u64) ^ c0
+        let p2 = std.simd.u8x16.load(data, off + 32u64) ^ c1
+        let p3 = std.simd.u8x16.load(data, off + 48u64) ^ c2
+        std.simd.u8x16.store(p0, mut data, off)
+        std.simd.u8x16.store(p1, mut data, off + 16u64)
+        std.simd.u8x16.store(p2, mut data, off + 32u64)
+        std.simd.u8x16.store(p3, mut data, off + 48u64)
+        prev_v = c3
+        bi += 4u64
+    }
     while bi < nblocks {
         let off = bi * 16u64
         let ct_v = std.simd.u8x16.load(data, off)
@@ -222,92 +427,132 @@ pub fn Aes128Dec.decrypt_cbc(aes: Aes128Dec, iv: [u8; 16], mut data: [u8]) {
     }
 }
 
-pub struct Aes128Enc {
-    priv rk: [u32; 44]
-    priv sbox: [u8; 256]
-}
+priv const AES_SHIFT_ROWS_IDX: [u8; 16] = [
+    0u8, 5u8, 10u8, 15u8,
+    4u8, 9u8, 14u8, 3u8,
+    8u8, 13u8, 2u8, 7u8,
+    12u8, 1u8, 6u8, 11u8,
+]
 
+priv const AES_ROT1_IDX: [u8; 16] = [
+    1u8, 2u8, 3u8, 0u8,
+    5u8, 6u8, 7u8, 4u8,
+    9u8, 10u8, 11u8, 8u8,
+    13u8, 14u8, 15u8, 12u8,
+]
+
+priv const AES_ROT2_IDX: [u8; 16] = [
+    2u8, 3u8, 0u8, 1u8,
+    6u8, 7u8, 4u8, 5u8,
+    10u8, 11u8, 8u8, 9u8,
+    14u8, 15u8, 12u8, 13u8,
+]
+
+priv const AES_ROT3_IDX: [u8; 16] = [
+    3u8, 0u8, 1u8, 2u8,
+    7u8, 4u8, 5u8, 6u8,
+    11u8, 8u8, 9u8, 10u8,
+    15u8, 12u8, 13u8, 14u8,
+]
+
+@inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
-pub fn Aes128Enc.new(key: [u8; 16]) -> Aes128Enc {
-    let sbox = build_sbox()
-    let w: [u32; 44] = [0u32; 44]
-    for i in 0u64..4 {
-        w[i] = ps3_core.read_be_u32(key[..], i * 4)
-    }
-    let rcon: u8 = 1u8
-    for i in 4u64..44 {
-        let tmp = w[i - 1]
-        if (i % 4) == 0 {
-            let r = std.u32.rotate_left(tmp, 8u32)
-            tmp = (sbox[((r >> 24u32) & 0xFFu32).to_u64()].to_u32() << 24u32)
-                | (sbox[((r >> 16u32) & 0xFFu32).to_u64()].to_u32() << 16u32)
-                | (sbox[((r >> 8u32) & 0xFFu32).to_u64()].to_u32() << 8u32)
-                | sbox[(r & 0xFFu32).to_u64()].to_u32()
-            tmp ^= rcon.to_u32() << 24u32
-            rcon = gmul(rcon, 2u8)
-        }
-        w[i] = w[i - 4] ^ tmp
-    }
-    Aes128Enc { rk: w, sbox }
+priv fn aes_xtime_vec(v: simd<u8, 16>) -> simd<u8, 16> {
+    let doubled = std.simd.u8x16.wrapping_add(v, v)
+    let hi = std.simd.u8x16.in_range(v, 0x80u8, 0xFFu8)
+    doubled ^ std.simd.boolx16.select_u8(hi, 0x1Bu8, 0x00u8)
 }
 
 @inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
-priv fn mix_col(a: u8, b: u8, c: u8, d: u8) -> u32 {
-    let r0 = gmul(a, 2u8) ^ gmul(b, 3u8) ^ c ^ d
-    let r1 = a ^ gmul(b, 2u8) ^ gmul(c, 3u8) ^ d
-    let r2 = a ^ b ^ gmul(c, 2u8) ^ gmul(d, 3u8)
-    let r3 = gmul(a, 3u8) ^ b ^ c ^ gmul(d, 2u8)
-    (r0.to_u32() << 24u32) | (r1.to_u32() << 16u32) | (r2.to_u32() << 8u32) | r3.to_u32()
+priv fn aes_sub_bytes_vec(sv: simd<u8, 16>) -> simd<u8, 16> {
+    let s = std.simd.u8x16.to_array(sv)
+    std.simd.u8x16.from_array([
+        AES_SBOX[s[0].to_u64()], AES_SBOX[s[1].to_u64()],
+        AES_SBOX[s[2].to_u64()], AES_SBOX[s[3].to_u64()],
+        AES_SBOX[s[4].to_u64()], AES_SBOX[s[5].to_u64()],
+        AES_SBOX[s[6].to_u64()], AES_SBOX[s[7].to_u64()],
+        AES_SBOX[s[8].to_u64()], AES_SBOX[s[9].to_u64()],
+        AES_SBOX[s[10].to_u64()], AES_SBOX[s[11].to_u64()],
+        AES_SBOX[s[12].to_u64()], AES_SBOX[s[13].to_u64()],
+        AES_SBOX[s[14].to_u64()], AES_SBOX[s[15].to_u64()],
+    ])
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn aes_encrypt_round(sv: simd<u8, 16>, rk_b: [u8; 176], off: u64) -> simd<u8, 16> {
+    let t = aes_sub_bytes_vec(sv)
+    let t = std.simd.u8x16.swizzle(t, std.simd.u8x16.from_array(AES_SHIFT_ROWS_IDX))
+    let x1 = std.simd.u8x16.swizzle(t, std.simd.u8x16.from_array(AES_ROT1_IDX))
+    let x2 = std.simd.u8x16.swizzle(t, std.simd.u8x16.from_array(AES_ROT2_IDX))
+    let x3 = std.simd.u8x16.swizzle(t, std.simd.u8x16.from_array(AES_ROT3_IDX))
+    let all = t ^ x1 ^ x2 ^ x3
+    let mixed = t ^ all ^ aes_xtime_vec(t ^ x1)
+    mixed ^ std.simd.u8x16.load(rk_b[..], off)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn aes_encrypt_block_simd(rk_b: [u8; 176], input: simd<u8, 16>) -> simd<u8, 16> {
+    let s = input ^ std.simd.u8x16.load(rk_b[..], 0u64)
+    s = aes_encrypt_round(s, rk_b, 16u64)
+    s = aes_encrypt_round(s, rk_b, 32u64)
+    s = aes_encrypt_round(s, rk_b, 48u64)
+    s = aes_encrypt_round(s, rk_b, 64u64)
+    s = aes_encrypt_round(s, rk_b, 80u64)
+    s = aes_encrypt_round(s, rk_b, 96u64)
+    s = aes_encrypt_round(s, rk_b, 112u64)
+    s = aes_encrypt_round(s, rk_b, 128u64)
+    s = aes_encrypt_round(s, rk_b, 144u64)
+    let t = aes_sub_bytes_vec(s)
+    let t = std.simd.u8x16.swizzle(t, std.simd.u8x16.from_array(AES_SHIFT_ROWS_IDX))
+    t ^ std.simd.u8x16.load(rk_b[..], 160u64)
+}
+
+pub struct Aes128Enc {
+    priv rk_b: [u8; 176]
 }
 
 @overflow(wrap)
+pub fn Aes128Enc.new(key: [u8; 16]) -> Aes128Enc {
+    let w: [u32; 44] = [0u32; 44]
+    for i in 0u64..4 {
+        w[i] = ps3_core.read_be_u32(key[..], i * 4)
+    }
+    let rcon: u8 = 1u8
+    let r: u64 = 4u64
+    while r < 44u64 {
+        let rot = std.u32.rotate_left(w[r - 1u64], 8u32)
+        let sw = (AES_SBOX[((rot >> 24u32) & 0xFFu32).to_u64()].to_u32() << 24u32)
+            | (AES_SBOX[((rot >> 16u32) & 0xFFu32).to_u64()].to_u32() << 16u32)
+            | (AES_SBOX[((rot >> 8u32) & 0xFFu32).to_u64()].to_u32() << 8u32)
+            | AES_SBOX[(rot & 0xFFu32).to_u64()].to_u32()
+        let t = sw ^ (rcon.to_u32() << 24u32)
+        w[r] = w[r - 4u64] ^ t
+        w[r + 1u64] = w[r - 3u64] ^ w[r]
+        w[r + 2u64] = w[r - 2u64] ^ w[r + 1u64]
+        w[r + 3u64] = w[r - 1u64] ^ w[r + 2u64]
+        rcon = aes_xtime(rcon)
+        r += 4u64
+    }
+    let rk_b: [u8; 176] = [0u8; 176]
+    for i in 0u64..44u64 {
+        ps3_core.write_be_u32(mut rk_b[..], i * 4u64, w[i])
+    }
+    Aes128Enc { rk_b }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn Aes128Enc.encrypt_block_at(aes: Aes128Enc, mut data: [u8], at: u64) {
-    let s: [u8; 16] = [0u8; 16]
-    for i in 0u64..16 {
-        s[i] = data[at + i]
-    }
-    for c in 0u64..4 {
-        let kw = aes.rk[c]
-        s[c * 4] ^= (kw >> 24u32).to_u8()
-        s[c * 4 + 1] ^= (kw >> 16u32).to_u8()
-        s[c * 4 + 2] ^= (kw >> 8u32).to_u8()
-        s[c * 4 + 3] ^= kw.to_u8()
-    }
-    for r in 1u64..11 {
-        let sb: [u8; 16] = [0u8; 16]
-        for i in 0u64..16 {
-            sb[i] = aes.sbox[s[i].to_u64()]
-        }
-        // ShiftRows (column-major state)
-        let sh: [u8; 16] = [
-            sb[0], sb[5], sb[10], sb[15],
-            sb[4], sb[9], sb[14], sb[3],
-            sb[8], sb[13], sb[2], sb[7],
-            sb[12], sb[1], sb[6], sb[11],
-        ]
-        if r < 10 {
-            for c in 0u64..4 {
-                let mc = mix_col(sh[c * 4], sh[c * 4 + 1], sh[c * 4 + 2], sh[c * 4 + 3]) ^ aes.rk[r * 4 + c]
-                s[c * 4] = (mc >> 24u32).to_u8()
-                s[c * 4 + 1] = (mc >> 16u32).to_u8()
-                s[c * 4 + 2] = (mc >> 8u32).to_u8()
-                s[c * 4 + 3] = mc.to_u8()
-            }
-        } else {
-            for c in 0u64..4 {
-                let kw = aes.rk[40 + c]
-                s[c * 4] = sh[c * 4] ^ (kw >> 24u32).to_u8()
-                s[c * 4 + 1] = sh[c * 4 + 1] ^ (kw >> 16u32).to_u8()
-                s[c * 4 + 2] = sh[c * 4 + 2] ^ (kw >> 8u32).to_u8()
-                s[c * 4 + 3] = sh[c * 4 + 3] ^ kw.to_u8()
-            }
-        }
-    }
-    for i in 0u64..16 {
-        data[at + i] = s[i]
-    }
+    let input = std.simd.u8x16.load(data, at)
+    std.simd.u8x16.store(aes_encrypt_block_simd(aes.rk_b, input), mut data, at)
 }
 
 @budget(max_heap_allocs: 0)
@@ -319,9 +564,9 @@ pub fn Aes128Enc.encrypt_cbc(aes: Aes128Enc, iv: [u8; 16], mut data: [u8]) {
     while bi < nblocks {
         let off = bi * 16u64
         let xv = std.simd.u8x16.load(data, off) ^ prev_v
-        std.simd.u8x16.store(xv, mut data, off)
-        aes.encrypt_block_at(mut data, off)
-        prev_v = std.simd.u8x16.load(data, off)
+        let ct = aes_encrypt_block_simd(aes.rk_b, xv)
+        std.simd.u8x16.store(ct, mut data, off)
+        prev_v = ct
         bi += 1u64
     }
 }
@@ -538,27 +783,54 @@ priv const UTF16BE_ASCII_LO: [u8; 32] = [
     0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
 ]
 
+priv const UTF16BE_ASCII_LO64: [u8; 64] = [
+    1u8, 3u8, 5u8, 7u8, 9u8, 11u8, 13u8, 15u8,
+    17u8, 19u8, 21u8, 23u8, 25u8, 27u8, 29u8, 31u8,
+    33u8, 35u8, 37u8, 39u8, 41u8, 43u8, 45u8, 47u8,
+    49u8, 51u8, 53u8, 55u8, 57u8, 59u8, 61u8, 63u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
 priv fn decode_utf16_be(raw: [u8]) -> str {
     let out = std.bytes.Bytes.with_capacity(raw.len())
     let n = raw.len()
     let sw = std.simd.u8x32.from_array(UTF16BE_ASCII_LO)
+    let sw64 = std.simd.u8x64.from_array(UTF16BE_ASCII_LO64)
     let zero_v = std.simd.u8x32.splat(0u8)
+    let zero64 = std.simd.u8x64.splat(0u8)
     let tmp: [u8; 32] = [0u8; 32]
+    let tmp64: [u8; 64] = [0u8; 64]
     let i: u64 = 0
-    while i + 64u64 <= n {
-        let v0 = std.simd.u8x32.load_slice(raw, i)
-        let v1 = std.simd.u8x32.load_slice(raw, i + 32u64)
-        let z0 = std.simd.boolx32.bitmask(v0 == zero_v)
-        let z1 = std.simd.boolx32.bitmask(v1 == zero_v)
-        if (z0 & 0x55555555u32) != 0x55555555u32 || (z1 & 0x55555555u32) != 0x55555555u32 {
+    while i + 128u64 <= n {
+        let v0 = std.simd.u8x64.load_slice(raw, i)
+        let v1 = std.simd.u8x64.load_slice(raw, i + 64u64)
+        let z0 = std.simd.boolx64.bitmask(v0 == zero64)
+        let z1 = std.simd.boolx64.bitmask(v1 == zero64)
+        if (z0 & 0x5555555555555555u64) != 0x5555555555555555u64
+            || (z1 & 0x5555555555555555u64) != 0x5555555555555555u64
+        {
             break
         }
-        let lows0 = std.simd.u8x32.swizzle(v0, sw)
-        std.simd.u8x32.store(lows0, mut tmp, 0u64)
-        out.push_bytes(tmp[0u64..16u64])
-        let lows1 = std.simd.u8x32.swizzle(v1, sw)
-        std.simd.u8x32.store(lows1, mut tmp, 0u64)
-        out.push_bytes(tmp[0u64..16u64])
+        let lows0 = std.simd.u8x64.swizzle(v0, sw64)
+        std.simd.u8x64.store(lows0, mut tmp64, 0u64)
+        out.push_bytes(tmp64[0u64..32u64])
+        let lows1 = std.simd.u8x64.swizzle(v1, sw64)
+        std.simd.u8x64.store(lows1, mut tmp64, 0u64)
+        out.push_bytes(tmp64[0u64..32u64])
+        i += 128u64
+    }
+    while i + 64u64 <= n {
+        let v = std.simd.u8x64.load_slice(raw, i)
+        let z = std.simd.boolx64.bitmask(v == zero64)
+        if (z & 0x5555555555555555u64) != 0x5555555555555555u64 {
+            break
+        }
+        let lows = std.simd.u8x64.swizzle(v, sw64)
+        std.simd.u8x64.store(lows, mut tmp64, 0u64)
+        out.push_bytes(tmp64[0u64..32u64])
         i += 64u64
     }
     while i + 32u64 <= n {

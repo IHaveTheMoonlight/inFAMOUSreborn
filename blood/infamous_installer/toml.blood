@@ -449,6 +449,9 @@ priv fn Parser.basic_string(mut p: Parser) -> str fails { TomlError } {
     let quote_v = std.simd.u8x64.splat(34u8)
     let slash_v = std.simd.u8x64.splat(92u8)
     let nl_v = std.simd.u8x64.splat(10u8)
+    let q32 = std.simd.u8x32.splat(34u8)
+    let s32 = std.simd.u8x32.splat(92u8)
+    let n32 = std.simd.u8x32.splat(10u8)
     let i = p.pos
     if i >= n {
         fail p.fail_here("unterminated string")
@@ -479,6 +482,15 @@ priv fn Parser.basic_string(mut p: Parser) -> str fails { TomlError } {
                 break
             }
             i += 64u64
+        }
+        while i + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(src, i)
+            let mask = std.simd.boolx32.bitmask((v == q32) | (v == s32) | (v == n32))
+            if mask != 0u32 {
+                i += std.u32.trailing_zeros(mask).to_u64()
+                break
+            }
+            i += 32u64
         }
         if i > run_start {
             out.push_bytes(src[run_start..i])
@@ -651,6 +663,8 @@ priv fn Parser.literal_string(mut p: Parser) -> str fails { TomlError } {
     let n = src.len()
     let quote_v = std.simd.u8x64.splat(39u8)
     let nl_v = std.simd.u8x64.splat(10u8)
+    let q32 = std.simd.u8x32.splat(39u8)
+    let n32 = std.simd.u8x32.splat(10u8)
     let i = p.pos
     let closed = false
     while i < n {
@@ -678,6 +692,15 @@ priv fn Parser.literal_string(mut p: Parser) -> str fails { TomlError } {
                 break
             }
             i += 64u64
+        }
+        while i + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(src, i)
+            let mask = std.simd.boolx32.bitmask((v == q32) | (v == n32))
+            if mask != 0u32 {
+                i += std.u32.trailing_zeros(mask).to_u64()
+                break
+            }
+            i += 32u64
         }
         if i >= n {
             p.pos = i
@@ -836,6 +859,19 @@ priv fn Parser.single_key(mut p: Parser) -> str fails { TomlError } {
                 }
                 i += 64u64
             }
+            if i + 32u64 <= n {
+                let v = std.simd.u8x32.load_slice(src, i)
+                let ok = ((v >= std.simd.u8x32.splat(65u8)) & (v <= std.simd.u8x32.splat(90u8)))
+                    | ((v >= std.simd.u8x32.splat(97u8)) & (v <= std.simd.u8x32.splat(122u8)))
+                    | ((v >= std.simd.u8x32.splat(48u8)) & (v <= std.simd.u8x32.splat(57u8)))
+                    | (v == std.simd.u8x32.splat(95u8)) | (v == std.simd.u8x32.splat(45u8))
+                let bad = std.simd.boolx32.bitmask(ok) ^ 0xFFFFFFFFu32
+                if bad != 0u32 {
+                    i += std.u32.trailing_zeros(bad).to_u64()
+                } else {
+                    i += 32u64
+                }
+            }
             while i < n && is_bare_key_char(src[i]) {
                 i += 1u64
             }
@@ -912,6 +948,19 @@ priv fn Parser.parse_int(mut p: Parser) -> i64 fails { TomlError } {
             break
         }
         p.pos += 64u64
+    }
+    if p.pos + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(src, p.pos)
+        let ok = ((v >= std.simd.u8x32.splat(65u8)) & (v <= std.simd.u8x32.splat(90u8)))
+            | ((v >= std.simd.u8x32.splat(97u8)) & (v <= std.simd.u8x32.splat(122u8)))
+            | ((v >= std.simd.u8x32.splat(48u8)) & (v <= std.simd.u8x32.splat(57u8)))
+            | (v == std.simd.u8x32.splat(95u8))
+        let bad = std.simd.boolx32.bitmask(ok) ^ 0xFFFFFFFFu32
+        if bad != 0u32 {
+            p.pos += std.u32.trailing_zeros(bad).to_u64()
+        } else {
+            p.pos += 32u64
+        }
     }
     while p.pos < n {
         let c = src[p.pos]
@@ -1270,6 +1319,17 @@ priv fn is_plain_key(k: str) -> bool {
             return false
         }
         i += 64u64
+    }
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(raw, i)
+        let ok = ((v >= std.simd.u8x32.splat(65u8)) & (v <= std.simd.u8x32.splat(90u8)))
+            | ((v >= std.simd.u8x32.splat(97u8)) & (v <= std.simd.u8x32.splat(122u8)))
+            | ((v >= std.simd.u8x32.splat(48u8)) & (v <= std.simd.u8x32.splat(57u8)))
+            | (v == std.simd.u8x32.splat(95u8)) | (v == std.simd.u8x32.splat(45u8))
+        if std.simd.boolx32.bitmask(ok) != 0xFFFFFFFFu32 {
+            return false
+        }
+        i += 32u64
     }
     while i < n {
         if !is_bare_key_char(raw[i]) {

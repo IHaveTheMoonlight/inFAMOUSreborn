@@ -640,6 +640,19 @@ priv fn JsonParser.parse_val(mut p: JsonParser) -> JsonVal fails { infamous_inst
             }
             p.i += 64u64
         }
+        if p.i + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(src, p.i)
+            let ok = (v == std.simd.u8x32.splat(45u8)) | (v == std.simd.u8x32.splat(43u8))
+                | (v == std.simd.u8x32.splat(46u8))
+                | (v == std.simd.u8x32.splat(101u8)) | (v == std.simd.u8x32.splat(69u8))
+                | ((v >= std.simd.u8x32.splat(48u8)) & (v <= std.simd.u8x32.splat(57u8)))
+            let bad = std.simd.boolx32.bitmask(ok) ^ 0xFFFFFFFFu32
+            if bad != 0u32 {
+                p.i += std.u32.trailing_zeros(bad).to_u64()
+            } else {
+                p.i += 32u64
+            }
+        }
         while p.i < n {
             let b = src[p.i]
             if b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E' || std.text.is_ascii_digit(b) {
@@ -759,32 +772,34 @@ pub fn crlf_to_lf(d: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(n)
     let cr_v = std.simd.u8x64.splat(13u8)
     let i: u64 = 0
-    while i + 128u64 <= n {
-        let m0 = std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(d, i) == cr_v)
-        let m1 = std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(d, i + 64u64) == cr_v)
-        if (m0 | m1) == 0u64 {
-            out.push_bytes(d[i..(i + 128u64)])
-            i += 128u64
+    while i + 64u64 <= n {
+        let v = std.simd.u8x64.load_slice(d, i)
+        let mask = std.simd.boolx64.bitmask(v == cr_v)
+        if mask == 0u64 {
+            out.push_bytes(d[i..(i + 64u64)])
+            i += 64u64
             continue
         }
-        break
+        let chunk_end = i + 64u64
+        let prev: u64 = i
+        let m = mask
+        while m != 0u64 {
+            let pos = i + std.u64.trailing_zeros(m)
+            if pos > prev {
+                out.push_bytes(d[prev..pos])
+            }
+            if !(pos + 1u64 < n && d[pos + 1u64] == 10u8) {
+                out.push_byte(13u8)
+            }
+            prev = pos + 1u64
+            m = m & (m - 1u64)
+        }
+        if prev < chunk_end {
+            out.push_bytes(d[prev..chunk_end])
+        }
+        i = chunk_end
     }
     while i < n {
-        if i + 64u64 <= n {
-            let v = std.simd.u8x64.load_slice(d, i)
-            let mask = std.simd.boolx64.bitmask(v == cr_v)
-            if mask == 0u64 {
-                out.push_bytes(d[i..(i + 64u64)])
-                i += 64u64
-                continue
-            }
-            let stop = i + std.u64.trailing_zeros(mask)
-            if stop > i {
-                out.push_bytes(d[i..stop])
-                i = stop
-                continue
-            }
-        }
         if d[i] == 13u8 && i + 1u64 < n && d[i + 1u64] == 10u8 {
             i += 1u64
             continue
@@ -800,32 +815,35 @@ pub fn lf_to_crlf(d: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(n + n / 16)
     let lf_v = std.simd.u8x64.splat(10u8)
     let i: u64 = 0
-    while i + 128u64 <= n {
-        let m0 = std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(d, i) == lf_v)
-        let m1 = std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(d, i + 64u64) == lf_v)
-        if (m0 | m1) == 0u64 {
-            out.push_bytes(d[i..(i + 128u64)])
-            i += 128u64
+    while i + 64u64 <= n {
+        let v = std.simd.u8x64.load_slice(d, i)
+        let mask = std.simd.boolx64.bitmask(v == lf_v)
+        if mask == 0u64 {
+            out.push_bytes(d[i..(i + 64u64)])
+            i += 64u64
             continue
         }
-        break
+        let chunk_end = i + 64u64
+        let prev: u64 = i
+        let m = mask
+        while m != 0u64 {
+            let pos = i + std.u64.trailing_zeros(m)
+            if pos > prev {
+                out.push_bytes(d[prev..pos])
+            }
+            if pos == 0u64 || d[pos - 1u64] != 13u8 {
+                out.push_byte(13u8)
+            }
+            out.push_byte(10u8)
+            prev = pos + 1u64
+            m = m & (m - 1u64)
+        }
+        if prev < chunk_end {
+            out.push_bytes(d[prev..chunk_end])
+        }
+        i = chunk_end
     }
     while i < n {
-        if i + 64u64 <= n {
-            let v = std.simd.u8x64.load_slice(d, i)
-            let mask = std.simd.boolx64.bitmask(v == lf_v)
-            if mask == 0u64 {
-                out.push_bytes(d[i..(i + 64u64)])
-                i += 64u64
-                continue
-            }
-            let stop = i + std.u64.trailing_zeros(mask)
-            if stop > i {
-                out.push_bytes(d[i..stop])
-                i = stop
-                continue
-            }
-        }
         let c = d[i]
         if c == 10u8 && (i == 0 || d[i - 1u64] != 13u8) {
             out.push_byte(13u8)
@@ -840,65 +858,24 @@ pub fn lf_to_crlf(d: [u8]) -> Vec<u8> {
 priv fn has_crlf_bytes(d: [u8]) -> bool {
     let n = d.len()
     let cr_v = std.simd.u8x64.splat(13u8)
+    let lf_v = std.simd.u8x64.splat(10u8)
     let i: u64 = 0u64
-    while i + 128u64 <= n {
-        let bits0 = std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(d, i) == cr_v)
-        let bits1 = std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(d, i + 64u64) == cr_v)
-        if (bits0 | bits1) != 0u64 {
-            if bits0 != 0u64 {
-                let b0 = bits0
-                while b0 != 0u64 {
-                    let pos0 = i + std.u64.trailing_zeros(b0)
-                    if pos0 + 1u64 < n && d[pos0 + 1u64] == 10u8 {
-                        return true
-                    }
-                    b0 = b0 & (b0 - 1u64)
-                }
-            }
-            if bits1 != 0u64 {
-                let base1 = i + 64u64
-                let b1 = bits1
-                while b1 != 0u64 {
-                    let pos1 = base1 + std.u64.trailing_zeros(b1)
-                    if pos1 + 1u64 < n && d[pos1 + 1u64] == 10u8 {
-                        return true
-                    }
-                    b1 = b1 & (b1 - 1u64)
-                }
-            }
-        }
-        i += 128u64
-    }
+    let prev_cr = false
     while i + 64u64 <= n {
         let v = std.simd.u8x64.load_slice(d, i)
-        let cr_bits = std.simd.boolx64.bitmask(v == cr_v)
-        if cr_bits != 0u64 {
-            let bits = cr_bits
-            while bits != 0u64 {
-                let pos = i + std.u64.trailing_zeros(bits)
-                if pos + 1u64 < n && d[pos + 1u64] == 10u8 {
-                    return true
-                }
-                bits = bits & (bits - 1u64)
-            }
+        let cr = std.simd.boolx64.bitmask(v == cr_v)
+        let lf = std.simd.boolx64.bitmask(v == lf_v)
+        if prev_cr && (lf & 1u64) != 0u64 {
+            return true
         }
+        if (cr & (lf >> 1u64)) != 0u64 {
+            return true
+        }
+        prev_cr = ((cr >> 63u64) & 1u64) != 0u64
         i += 64u64
     }
-    if i < n && n >= 64u64 {
-        let tail = n - 64u64
-        let v = std.simd.u8x64.load_slice(d, tail)
-        let bits0 = std.simd.boolx64.bitmask(v == cr_v)
-        if bits0 != 0u64 {
-            let bits = bits0
-            while bits != 0u64 {
-                let pos = tail + std.u64.trailing_zeros(bits)
-                if pos + 1u64 < n && d[pos + 1u64] == 10u8 {
-                    return true
-                }
-                bits = bits & (bits - 1u64)
-            }
-        }
-        return false
+    if prev_cr && i < n && d[i] == 10u8 {
+        return true
     }
     while i + 1u64 < n {
         if d[i] == 13u8 && d[i + 1u64] == 10u8 {

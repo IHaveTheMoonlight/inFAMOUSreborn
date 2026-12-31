@@ -47,13 +47,53 @@ pub fn Vars.expand(v: Vars, s: str) -> str fails { infamous_installer.util.Insta
     let out = std.bytes.Bytes.with_capacity(s.len() + 16)
     let raw: [u8] = s
     let n = raw.len()
-    let open_v = std.simd.u8x32.splat(123u8)
-    let close_v = std.simd.u8x32.splat(125u8)
+    let open_v = std.simd.u8x64.splat(123u8)
+    let close_v = std.simd.u8x64.splat(125u8)
+    let open32 = std.simd.u8x32.splat(123u8)
+    let close32 = std.simd.u8x32.splat(125u8)
     let i: u64 = 0
     while i < n {
+        if i + 128u64 <= n {
+            let v0 = std.simd.u8x64.load_slice(raw, i)
+            let v1 = std.simd.u8x64.load_slice(raw, i + 64u64)
+            let m0 = std.simd.boolx64.bitmask((v0 == open_v) | (v0 == close_v))
+            let m1 = std.simd.boolx64.bitmask((v1 == open_v) | (v1 == close_v))
+            if (m0 | m1) == 0u64 {
+                out.push_bytes(raw[i..(i + 128u64)])
+                i += 128u64
+                continue
+            }
+            if m0 == 0u64 {
+                let stop = i + 64u64 + std.u64.trailing_zeros(m1)
+                out.push_bytes(raw[i..stop])
+                i = stop
+                continue
+            }
+            let stop0 = i + std.u64.trailing_zeros(m0)
+            if stop0 > i {
+                out.push_bytes(raw[i..stop0])
+                i = stop0
+                continue
+            }
+        }
+        if i + 64u64 <= n {
+            let vec = std.simd.u8x64.load_slice(raw, i)
+            let mask = std.simd.boolx64.bitmask((vec == open_v) | (vec == close_v))
+            if mask == 0u64 {
+                out.push_bytes(raw[i..(i + 64u64)])
+                i += 64u64
+                continue
+            }
+            let stop = i + std.u64.trailing_zeros(mask)
+            if stop > i {
+                out.push_bytes(raw[i..stop])
+                i = stop
+                continue
+            }
+        }
         if i + 32u64 <= n {
             let vec = std.simd.u8x32.load_slice(raw, i)
-            let mask = std.simd.boolx32.bitmask((vec == open_v) | (vec == close_v))
+            let mask = std.simd.boolx32.bitmask((vec == open32) | (vec == close32))
             if mask == 0u32 {
                 out.push_bytes(raw[i..(i + 32u64)])
                 i += 32u64

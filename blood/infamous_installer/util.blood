@@ -652,27 +652,42 @@ pub fn strip_underscores(s: str) -> str {
     let raw: [u8] = s
     let n = raw.len()
     let b = std.bytes.Bytes.with_capacity(n)
+    let us64 = std.simd.u8x64.splat(95u8)
     let us_v = std.simd.u8x32.splat(95u8)
     let i: u64 = 0u64
     while i < n {
-        if i + 64u64 <= n {
-            let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, i) == us_v)
-            let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, i + 32u64) == us_v)
-            if (m0 | m1) == 0u32 {
-                b.push_bytes(raw[i..(i + 64u64)])
-                i += 64u64
+        if i + 128u64 <= n {
+            let m0 = std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(raw, i) == us64)
+            let m1 = std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(raw, i + 64u64) == us64)
+            if (m0 | m1) == 0u64 {
+                b.push_bytes(raw[i..(i + 128u64)])
+                i += 128u64
                 continue
             }
-            if m0 == 0u32 {
-                let stop = i + 32u64 + std.u32.trailing_zeros(m1).to_u64()
+            if m0 == 0u64 {
+                let stop = i + 64u64 + std.u64.trailing_zeros(m1)
                 b.push_bytes(raw[i..stop])
                 i = stop
                 continue
             }
-            let stop0 = i + std.u32.trailing_zeros(m0).to_u64()
+            let stop0 = i + std.u64.trailing_zeros(m0)
             if stop0 > i {
                 b.push_bytes(raw[i..stop0])
                 i = stop0
+                continue
+            }
+        }
+        if i + 64u64 <= n {
+            let mask = std.simd.boolx64.bitmask(std.simd.u8x64.load_slice(raw, i) == us64)
+            if mask == 0u64 {
+                b.push_bytes(raw[i..(i + 64u64)])
+                i += 64u64
+                continue
+            }
+            let stop = i + std.u64.trailing_zeros(mask)
+            if stop > i {
+                b.push_bytes(raw[i..stop])
+                i = stop
                 continue
             }
         }
@@ -902,6 +917,34 @@ pub fn is_abs_path(p: str) -> bool {
 }
 
 pub fn join_slash(root: str, rel: str) -> str {
+    let rel_raw: [u8] = rel
+    let rn = rel_raw.len()
+    let simple = rn > 0u64 && !(rn == 1u64 && rel_raw[0] == 46u8)
+    let k: u64 = 0u64
+    if simple {
+        while k < rn {
+            let b = rel_raw[k]
+            if b == 47u8 || b == 92u8 {
+                simple = false
+                break
+            }
+            k += 1u64
+        }
+    }
+    if simple {
+        let cur = strip_win_verbatim(root)
+        let sep = if ps3_core.is_windows() { "\\" } else { "/" }
+        let out = std.bytes.Bytes.with_capacity(cur.len() + rn + 2u64)
+        out.push_str(cur)
+        if out.len() > 0u64 {
+            let last = out.byte(out.len() - 1u64)
+            if !is_sep(last) {
+                out.push_str(sep)
+            }
+        }
+        out.push_str(rel)
+        return out.into_str_lossy()
+    }
     let cur = strip_win_verbatim(root)
     let clean = to_forward_slashes(rel)
     let parts = std.text.split(clean, "/")

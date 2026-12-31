@@ -1038,12 +1038,36 @@ pub const BUILTIN_NID_HT: [u64; 4096] = [
 pub fn builtin_nid_index(nid: u32) -> Option<u64> {
     let slot: u32 = (nid.wrapping_mul(0x9E3779B1u32) >> 20u32) & BUILTIN_NID_HT_MASK
     loop {
-        let entry = BUILTIN_NID_HT[slot.to_u64()]
-        if entry == 0u64 {
+        let e0 = BUILTIN_NID_HT[slot.to_u64()]
+        if e0 == 0u64 {
             return .None
         }
-        if (entry >> 32u64).to_u32() == nid {
-            return .Some((entry & 0xFFFFu64) - 1u64)
+        if (e0 >> 32u64).to_u32() == nid {
+            return .Some((e0 & 0xFFFFu64) - 1u64)
+        }
+        slot = (slot + 1u32) & BUILTIN_NID_HT_MASK
+        let e1 = BUILTIN_NID_HT[slot.to_u64()]
+        if e1 == 0u64 {
+            return .None
+        }
+        if (e1 >> 32u64).to_u32() == nid {
+            return .Some((e1 & 0xFFFFu64) - 1u64)
+        }
+        slot = (slot + 1u32) & BUILTIN_NID_HT_MASK
+        let e2 = BUILTIN_NID_HT[slot.to_u64()]
+        if e2 == 0u64 {
+            return .None
+        }
+        if (e2 >> 32u64).to_u32() == nid {
+            return .Some((e2 & 0xFFFFu64) - 1u64)
+        }
+        slot = (slot + 1u32) & BUILTIN_NID_HT_MASK
+        let e3 = BUILTIN_NID_HT[slot.to_u64()]
+        if e3 == 0u64 {
+            return .None
+        }
+        if (e3 >> 32u64).to_u32() == nid {
+            return .Some((e3 & 0xFFFFu64) - 1u64)
         }
         slot = (slot + 1u32) & BUILTIN_NID_HT_MASK
     }

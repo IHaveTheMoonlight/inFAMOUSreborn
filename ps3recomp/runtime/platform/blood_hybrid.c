@@ -854,27 +854,11 @@ typedef struct {
 
 static BH_ALIGN64 BhNidCacheSlot s_nid_cache[512];
 
-int blood_hybrid_resolve_nid(u32 nid, char* out_name, size_t out_cap) {
-    if (!out_name || out_cap < 2) return 0;
-    BH_GET_FN(s_fn_resolve_nid, fn_blood_resolve_nid_t);
-
-    uint32_t slot = (nid ^ (nid >> 9) ^ (nid >> 18)) & 511u;
-    BhNidCacheSlot* e = &s_nid_cache[slot];
-    uint32_t s0 = bh_atomic_load_u32_acq(&e->seq);
-    if ((s0 & 1u) == 0u && s0 != 0u && e->nid == nid) {
-        uint32_t clen = e->len;
-        if (clen > 0u && clen < sizeof(e->name) && (size_t)clen + 1u <= out_cap) {
-            char tmp[sizeof(e->name)];
-            memcpy(tmp, e->name, (size_t)clen + 1u);
-            if (bh_atomic_load_u32_acq(&e->seq) == s0) {
-                memcpy(out_name, tmp, (size_t)clen + 1u);
-                bh_ensure_thread();
-                bh_stat_inc_if_diag(BH_CAT_NID);
-                return 1;
-            }
-        }
-    }
-
+/* Cold miss/cache-fill path: outlined so a cache hit is a leaf probe with a
+ * single direct copy (speculative copy + post-validation recheck) and no
+ * stack temporary/canary or callee-saved spills. */
+static BH_COLD_NOINLINE int bh_resolve_nid_miss(u32 nid, char* out_name, size_t out_cap,
+                                                fn_blood_resolve_nid_t fn, BhNidCacheSlot* e) {
     bh_ensure_thread();
     int32_t n = fn(nid, (uint8_t*)out_name, out_cap);
     if (n <= 0) return 0;
@@ -890,6 +874,61 @@ int blood_hybrid_resolve_nid(u32 nid, char* out_name, size_t out_cap) {
     }
     bh_stat_inc_if_diag(BH_CAT_NID);
     return 1;
+}
+
+/* Rare caller buffers smaller than a full cache-line name: keep the
+ * variable-length copy libcall out of the hot function's register allocation. */
+static BH_COLD_NOINLINE int bh_resolve_nid_small(u32 nid, char* out_name, size_t out_cap,
+                                                 fn_blood_resolve_nid_t fn, BhNidCacheSlot* e) {
+    uint32_t s0 = bh_atomic_load_u32_acq(&e->seq);
+    if ((s0 & 1u) == 0u && s0 != 0u && e->nid == nid) {
+        uint32_t clen = e->len;
+        if (clen > 0u && clen < sizeof(e->name) && (size_t)clen + 1u <= out_cap) {
+            memcpy(out_name, e->name, (size_t)clen + 1u);
+            if (bh_atomic_load_u32_acq(&e->seq) == s0) {
+                bh_ensure_thread();
+                bh_stat_inc_if_diag(BH_CAT_NID);
+                return 1;
+            }
+        }
+    }
+    return bh_resolve_nid_miss(nid, out_name, out_cap, fn, e);
+}
+
+static BH_COLD_NOINLINE int bh_resolve_nid_unresolved(u32 nid, char* out_name, size_t out_cap) {
+    fn_blood_resolve_nid_t fn =
+        (fn_blood_resolve_nid_t)bh_get_fn_slow((void* const*)&s_fn_resolve_nid);
+    if (!fn) return 0;
+    return blood_hybrid_resolve_nid(nid, out_name, out_cap);
+}
+
+int blood_hybrid_resolve_nid(u32 nid, char* out_name, size_t out_cap) {
+    if (!out_name || out_cap < 2) return 0;
+    fn_blood_resolve_nid_t fn =
+        (fn_blood_resolve_nid_t)bh_atomic_load_ptr_acq((void* const*)&s_fn_resolve_nid);
+    if (__builtin_expect(!fn, 0)) return bh_resolve_nid_unresolved(nid, out_name, out_cap);
+
+    uint32_t slot = (nid ^ (nid >> 9) ^ (nid >> 18)) & 511u;
+    BhNidCacheSlot* e = &s_nid_cache[slot];
+    uint32_t s0 = bh_atomic_load_u32_acq(&e->seq);
+    if (__builtin_expect((s0 & 1u) == 0u && s0 != 0u && e->nid == nid, 1)) {
+        uint32_t clen = e->len;
+        if (__builtin_expect(clen > 0u && clen < sizeof(e->name), 1)) {
+            if (__builtin_expect(out_cap >= sizeof(e->name), 1)) {
+                /* Fixed-size inline copy (callers size name buffers >= 116);
+                 * avoids a variable-length memcpy libcall and its spills. */
+                memcpy(out_name, e->name, sizeof(e->name));
+                if (bh_atomic_load_u32_acq(&e->seq) == s0) {
+                    bh_ensure_thread();
+                    bh_stat_inc_if_diag(BH_CAT_NID);
+                    return 1;
+                }
+            } else {
+                return bh_resolve_nid_small(nid, out_name, out_cap, fn, e);
+            }
+        }
+    }
+    return bh_resolve_nid_miss(nid, out_name, out_cap, fn, e);
 }
 
 int blood_hybrid_compute_nid(const char* name, u32* out_nid) {
@@ -919,21 +958,25 @@ int blood_hybrid_sha1(const u8* data, u32 len, u8 out20[20]) {
     return 1;
 }
 
-static u64 bh_fnv1a64(const u8* p, u32 n) {
+/* Fused VP ucode length scan + FNV-1a cache key: walks 16-byte blocks once,
+ * hashing both 8-byte words in the block and stopping on the same end marker
+ * as bh_vp_ucode_bytes, so the cache probe reads the ucode only once. */
+static u64 bh_vp_scan_hash(const u8* ucode, u32 max_bytes, u32* out_send_bytes) {
     u64 h = 14695981039346656037ULL;
-    u32 i = 0;
-    while (i + 8u <= n) {
-        u64 w;
-        memcpy(&w, p + i, 8);
-        h ^= w;
+    u32 off = 0u;
+    while (off + 16u <= max_bytes && off < 16384u) {
+        u32 d3 = read_le32(ucode + off + 12u);
+        u64 w0, w1;
+        memcpy(&w0, ucode + off, 8);
+        memcpy(&w1, ucode + off + 8, 8);
+        h ^= w0;
         h *= 1099511628211ULL;
-        i += 8u;
-    }
-    while (i < n) {
-        h ^= (u64)p[i];
+        h ^= w1;
         h *= 1099511628211ULL;
-        i++;
+        off += 16u;
+        if (d3 & 1u) break;
     }
+    *out_send_bytes = off;
     return h;
 }
 
@@ -959,31 +1002,18 @@ typedef struct {
 
 static BH_ALIGN64 BhVpInputsCache s_vp_in_cache[256];
 
-int blood_hybrid_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
-                                   u32* out_input_mask, int* out_exact) {
-    if (!ucode || max_bytes < 16) return -1;
-    BH_GET_FN_RET(s_fn_vp_inputs, fn_blood_vp_inputs_t, -1);
-    u32 send_bytes = bh_vp_ucode_bytes(ucode, max_bytes);
-    if (send_bytes < 16u) return -1;
-
-    u64 h = bh_fnv1a64(ucode, send_bytes);
-    u32 slot = (u32)((h ^ (h >> 32)) & 255u);
-    BhVpInputsCache* e = &s_vp_in_cache[slot];
-    uint32_t s0 = bh_atomic_load_u32_acq(&e->seq);
-    if ((s0 & 1u) == 0u && s0 != 0u) {
-        u64 eh = e->hash;
-        u32 elen = e->len;
-        int einstrs = e->instrs;
-        u32 emask = e->input_mask;
-        int eexact = e->exact;
-        if (bh_atomic_load_u32_acq(&e->seq) == s0 &&
-            einstrs > 0 && eh == h && elen == send_bytes) {
-            if (out_input_mask) *out_input_mask = emask;
-            if (out_exact) *out_exact = eexact;
-            return einstrs;
-        }
+/* Cold VP analyze miss/cache-fill path: outlined so the hit probe is a leaf
+ * scan+probe with no bridge call, fn register or stack canary. Also handles
+ * lazy init/symbol resolution so the hot path never loads the bridge slot. */
+static BH_COLD_NOINLINE int bh_vp_analyze_miss(const u8* ucode, u32 send_bytes, u64 h,
+                                               BhVpInputsCache* e,
+                                               u32* out_input_mask, int* out_exact) {
+    fn_blood_vp_inputs_t fn =
+        (fn_blood_vp_inputs_t)bh_atomic_load_ptr_acq((void* const*)&s_fn_vp_inputs);
+    if (!fn) {
+        fn = (fn_blood_vp_inputs_t)bh_get_fn_slow((void* const*)&s_fn_vp_inputs);
+        if (!fn) return -1;
     }
-
     bh_ensure_thread();
     uint32_t mask = 0, exact = 0;
     int32_t instrs = fn(ucode, (size_t)send_bytes, &mask, 1u, &exact, 1u);
@@ -1001,6 +1031,32 @@ int blood_hybrid_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
     if (out_exact) *out_exact = (int)exact;
     bh_stat_inc_if_diag(BH_CAT_OTHER);
     return (int)instrs;
+}
+
+int blood_hybrid_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
+                                   u32* out_input_mask, int* out_exact) {
+    if (!ucode || max_bytes < 16) return -1;
+    u32 send_bytes = 0u;
+    u64 h = bh_vp_scan_hash(ucode, max_bytes, &send_bytes);
+    if (send_bytes < 16u) return -1;
+
+    u32 slot = (u32)((h ^ (h >> 32)) & 255u);
+    BhVpInputsCache* e = &s_vp_in_cache[slot];
+    uint32_t s0 = bh_atomic_load_u32_acq(&e->seq);
+    if (__builtin_expect((s0 & 1u) == 0u && s0 != 0u, 1)) {
+        u64 eh = e->hash;
+        u32 elen = e->len;
+        int einstrs = e->instrs;
+        u32 emask = e->input_mask;
+        int eexact = e->exact;
+        if (__builtin_expect(bh_atomic_load_u32_acq(&e->seq) == s0 &&
+                             einstrs > 0 && eh == h && elen == send_bytes, 1)) {
+            if (out_input_mask) *out_input_mask = emask;
+            if (out_exact) *out_exact = eexact;
+            return einstrs;
+        }
+    }
+    return bh_vp_analyze_miss(ucode, send_bytes, h, e, out_input_mask, out_exact);
 }
 
 int blood_hybrid_vp_decompile(const u8* ucode, u32 max_bytes,

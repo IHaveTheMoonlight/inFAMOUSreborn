@@ -69,10 +69,13 @@ s32 cellGemGetInfo(CellGemInfo* info)
     if (GEM_UNLIKELY(!info)) return (s32)CELL_GEM_ERROR_INVALID_ARGUMENT;
 
     u32 info_ea = (u32)(uintptr_t)info;
-    /* Zero nowConnect/status[]/port[] in one bulk store, then publish
-     * maxConnect once. status[] stays DISCONNECTED (0). */
-    vm_memset(info_ea + 4u, 0, sizeof(CellGemInfo) - 4u);
-    vm_write32(info_ea + 0, s_max_connect);   /* maxConnect */
+    /* Publish the whole 40-byte CellGemInfo (maxConnect + zeroed
+     * nowConnect/status[]/port[]) through one coherence probe + block copy
+     * instead of separate vm_memset and vm_write32 probes. status[] stays
+     * DISCONNECTED (0). */
+    uint32_t info_words[sizeof(CellGemInfo) / sizeof(uint32_t)] = {0};
+    info_words[0] = ps3_bswap32(s_max_connect);
+    vm_memcpy_to(info_ea, info_words, sizeof info_words);
     return CELL_OK;
 }
 

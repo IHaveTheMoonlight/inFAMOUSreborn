@@ -46,13 +46,16 @@ static int s_started     = 0;
 static u32 s_frame       = 0;
 
 #if defined(_MSC_VER)
-#define CAM_NOINLINE __declspec(noinline)
-#define CAM_ALIGN64  __declspec(align(64))
+#define CAM_NOINLINE      __declspec(noinline)
+#define CAM_COLD_NOINLINE __declspec(noinline)
+#define CAM_ALIGN64       __declspec(align(64))
 #elif defined(__GNUC__) || defined(__clang__)
-#define CAM_NOINLINE __attribute__((noinline, cold))
-#define CAM_ALIGN64  _Alignas(64)
+#define CAM_NOINLINE      __attribute__((noinline))
+#define CAM_COLD_NOINLINE __attribute__((noinline, cold))
+#define CAM_ALIGN64       _Alignas(64)
 #else
 #define CAM_NOINLINE
+#define CAM_COLD_NOINLINE
 #define CAM_ALIGN64
 #endif
 
@@ -68,8 +71,9 @@ static u32 s_frame       = 0;
  * Cached once so attach-wait polling loops only read a static int. */
 static int s_cam_present = -1;
 
-/* One-time environment probe: kept cold/noinline so idle polling is a single
- * relaxed load and a predicted-not-taken branch. */
+/* One-time environment probe: kept plain noinline (not cold-attributed so
+ * the probe body stays out of .text.unlikely) while idle polling is a single
+ * relaxed load and predicted-not-taken branch. */
 static CAM_NOINLINE int cam_present_probe(void)
 {
     const char* e = getenv("PS3_CAMERA");
@@ -94,18 +98,18 @@ static inline int cam_present(void)
 }
 
 /* Cold trace helpers keep printf formatting out of camera hot/poll paths. */
-static CAM_NOINLINE void log_cam_init(void)
+static CAM_COLD_NOINLINE void log_cam_init(void)
 {
     printf("[cellCamera] Init (virtual EyeToy2, RAW8 %ux%u @ guest 0x%08X)\n",
            CAM_W, CAM_H, CAM_BUFFER_GUEST_EA);
 }
 
-static CAM_NOINLINE void log_cam_open(void)
+static CAM_COLD_NOINLINE void log_cam_open(void)
 {
     printf("[cellCamera] OpenEx -> virtual frames at 0x%08X\n", CAM_BUFFER_GUEST_EA);
 }
 
-static CAM_NOINLINE void log_cam_first_read(void)
+static CAM_COLD_NOINLINE void log_cam_first_read(void)
 {
     printf("[cellCamera] frame reads begin\n");
 }
@@ -288,7 +292,7 @@ static const unsigned char s_cam_row_odd[CAM_W] = {
 static CAM_ALIGN64 unsigned char s_cam_base[CAM_W * CAM_H];
 static int s_cam_base_ready = 0;
 
-static CAM_NOINLINE void cam_build_base(void)
+static CAM_COLD_NOINLINE void cam_build_base(void)
 {
     unsigned char* dst = s_cam_base;
     /* One even/odd row pair per iteration: 16-byte chunks, direct byte-lane

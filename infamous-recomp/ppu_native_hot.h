@@ -243,6 +243,15 @@ static inline void pnh_stf32(uint8_t* b, uint32_t a, float f) {
     uint32_t u; memcpy(&u, &f, 4);
     pnh_st32(b, a, u);
 }
+static inline void pnh_ldf32_pair(uint8_t* b, uint32_t a, float& lo, float& hi) {
+    const uint64_t w = pnh_ld64(b, a);
+    const uint32_t u0 = (uint32_t)(w >> 32), u1 = (uint32_t)w;
+    memcpy(&lo, &u0, 4); memcpy(&hi, &u1, 4);
+}
+static inline void pnh_stf32_pair(uint8_t* b, uint32_t a, float lo, float hi) {
+    uint32_t u0, u1; memcpy(&u0, &lo, 4); memcpy(&u1, &hi, 4);
+    pnh_st64(b, a, ((uint64_t)u0 << 32) | u1);
+}
 static inline void pnh_st32_raw(uint8_t* b, uint32_t a, uint32_t v) {
     uint32_t w = PNH_BSWAP32(v);
     memcpy(b + a, &w, 4);
@@ -3360,11 +3369,10 @@ loc_0025E470:
     func_00196ED0(ctx);
     r11 = (uint32_t)ctx->gpr[11]; cr = ctx->cr;
     {
-        uint32_t u; float ff;
-        u = pnh_ld32(vmb, r1 + 0x90u); memcpy(&ff, &u, 4); f11 = (double)ff;
-        u = pnh_ld32(vmb, r1 + 0x94u); memcpy(&ff, &u, 4); f0 = (double)ff;
-        u = pnh_ld32(vmb, r1 + 0x98u); memcpy(&ff, &u, 4); f12 = (double)ff;
-        u = pnh_ld32(vmb, r1 + 0x9Cu); memcpy(&ff, &u, 4); f13 = (double)ff;
+        float a0, a1, a2, a3;
+        pnh_ldf32_pair(vmb, r1 + 0x90u, a0, a1);
+        pnh_ldf32_pair(vmb, r1 + 0x98u, a2, a3);
+        f11 = (double)a0; f0 = (double)a1; f12 = (double)a2; f13 = (double)a3;
     }
     f10 = ppu_fp_single(ppu_fadd_f(f12, f11));
     f9 = ppu_fp_single(ppu_fadd_f(f13, f0));
@@ -3384,10 +3392,8 @@ loc_0025E470:
     f9 = ppu_fp_single(ppu_fmadd_core_f(f9, f8, f0, 0, 0));
     f12 = ppu_fp_single(ppu_fmul_f(f12, f11));
     f13 = ppu_fp_single(ppu_fmul_f(f13, f8));
-    { uint32_t u; float ff = (float)f10; memcpy(&u, &ff, 4); pnh_st32(vmb, r1 + 0xB8u, u); }
-    { uint32_t u; float ff = (float)f9; memcpy(&u, &ff, 4); pnh_st32(vmb, r1 + 0xBCu, u); }
-    { uint32_t u; float ff = (float)f12; memcpy(&u, &ff, 4); pnh_st32(vmb, r1 + 0xB0u, u); }
-    { uint32_t u; float ff = (float)f13; memcpy(&u, &ff, 4); pnh_st32(vmb, r1 + 0xB4u, u); }
+    pnh_stf32_pair(vmb, r1 + 0xB8u, (float)f10, (float)f9);
+    pnh_stf32_pair(vmb, r1 + 0xB0u, (float)f12, (float)f13);
     memcpy(ctx->vr[0].b, vmb + ((r1 + 0xB0u) & ~0xFu), 16);
     pnh_stvx16(vmb, (r1 + 0xA0u) & ~0xFu, ctx->vr[0].b);
     ctx->lr = 0x0025E580u;
@@ -3408,11 +3414,10 @@ loc_0025E584:
     func_00196ED0(ctx);
     r9 = (uint32_t)ctx->gpr[9]; r11 = (uint32_t)ctx->gpr[11]; cr = ctx->cr;
     {
-        uint32_t u; float ff;
-        u = pnh_ld32(vmb, r1 + 0x90u); memcpy(&ff, &u, 4); f13 = (double)ff;
-        u = pnh_ld32(vmb, r1 + 0x94u); memcpy(&ff, &u, 4); f0 = (double)ff;
-        u = pnh_ld32(vmb, r1 + 0x98u); memcpy(&ff, &u, 4); f10 = (double)ff;
-        u = pnh_ld32(vmb, r1 + 0x9Cu); memcpy(&ff, &u, 4); f11 = (double)ff;
+        float a0, a1, a2, a3;
+        pnh_ldf32_pair(vmb, r1 + 0x90u, a0, a1);
+        pnh_ldf32_pair(vmb, r1 + 0x98u, a2, a3);
+        f13 = (double)a0; f0 = (double)a1; f10 = (double)a2; f11 = (double)a3;
     }
     f9 = ppu_fp_single(ppu_fsub_f(f10, f13));
     f8 = ppu_fp_single(ppu_fsub_f(f11, f0));
@@ -3424,22 +3429,18 @@ loc_0025E584:
     { uint32_t u = pnh_ld32(vmb, r30 + 0xFFFF810Cu); float ff; memcpy(&ff, &u, 4); f0 = (double)ff; }
     r4 = pnh_ld32(vmb, r31 + 0x30Cu);
     r28 = 0xC0;
-    { uint32_t u; float ff = (float)f13; memcpy(&u, &ff, 4); pnh_st32(vmb, r1 + 0x88u, u); }
-    { uint32_t u; float ff = (float)f13; memcpy(&u, &ff, 4); pnh_st32(vmb, r1 + 0x8Cu, u); }
+    pnh_stf32_pair(vmb, r1 + 0x88u, (float)f13, (float)f13);
     r27 = (uint32_t)ctx->gpr[27];
     r3 = pnh_ld32(vmb, r27 + 0u);
     r5 = r29;
-    { uint32_t u; float ff = (float)f13; memcpy(&u, &ff, 4); pnh_st32(vmb, r1 + 0x7Cu, u); }
-    { uint32_t u; float ff = (float)f13; memcpy(&u, &ff, 4); pnh_st32(vmb, r1 + 0x78u, u); }
+    pnh_stf32_pair(vmb, r1 + 0x78u, (float)f13, (float)f13);
     f9 = ppu_fp_single(ppu_fmul_f(f9, f13));
     f8 = ppu_fp_single(ppu_fmul_f(f8, f12));
     f10 = ppu_fp_single(ppu_fmul_f(f10, f13));
     f11 = ppu_fp_single(ppu_fmadd_core_f(f11, f12, f0, 0, 0));
-    { uint32_t u; float ff = (float)f9; memcpy(&u, &ff, 4); pnh_st32(vmb, r1 + 0x80u, u); }
-    { uint32_t u; float ff = (float)f8; memcpy(&u, &ff, 4); pnh_st32(vmb, r1 + 0x84u, u); }
+    pnh_stf32_pair(vmb, r1 + 0x80u, (float)f9, (float)f8);
     memcpy(ctx->vr[0].b, vmb + ((r1 + 0x80u) & ~0xFu), 16);
-    { uint32_t u; float ff = (float)f10; memcpy(&u, &ff, 4); pnh_st32(vmb, r1 + 0x70u, u); }
-    { uint32_t u; float ff = (float)f11; memcpy(&u, &ff, 4); pnh_st32(vmb, r1 + 0x74u, u); }
+    pnh_stf32_pair(vmb, r1 + 0x70u, (float)f10, (float)f11);
     pnh_stvx16(vmb, (r1 + 0xC0u) & ~0xFu, ctx->vr[0].b);
     memcpy(ctx->vr[31].b, vmb + ((r1 + 0x70u) & ~0xFu), 16);
     ctx->lr = 0x0025E62Cu;
@@ -3806,6 +3807,7 @@ static inline int ppu_native_002CF5C8(ppu_context* ctx) {
     pnh_st64(vmb, r1 + 0x178u, r31_0);
     uint32_t r0 = 0, r3 = r3_0, r4 = r4_0, r6 = r6_0, r7 = r7_0, r8 = r8_0;
     uint64_t ctr_l = 0;
+    uint32_t count_b0 = 0;
     uint64_t r5 = r5_0;
     uint32_t r9 = 0, r10 = r10_0, r11 = r11_0, r12 = cr_orig;
     uint32_t r14 = 0, r15 = r4_0, r16 = r8_0, r17 = 0, r18 = r4_0, r19 = r4_0 + 0x24u;
@@ -3851,11 +3853,15 @@ loc_002CF740:
     pnh_st8(vmb, r9 + 0x44u, (uint8_t)r3);
 loc_002CF74C:
     r0 = r10 + 1u;
-    pnh_st32(vmb, r1 + 0xB0u, r0);
+    count_b0 = r0;
 loc_002CF754:
     r7 = r7 + 0xCu;
     ctr_l = ctr_l - 1u;
-    if (ctr_l == 0u) { ctx->ctr = 0u; goto loc_002CF804; }
+    if (ctr_l == 0u) {
+        pnh_st32(vmb, r1 + 0xB0u, count_b0);
+        ctx->ctr = 0u;
+        goto loc_002CF804;
+    }
 loc_002CF75C:
     r11 = (uint32_t)r7;
     r9 = r11 + 0x188u;
@@ -3866,7 +3872,11 @@ loc_002CF75C:
     r9 = pnh_ld32(vmb, r11 + 0u);
     r22 = r22 + r9;
     cr = (cr & ~0xFu) | pnh_cr_u32(r22, r4);
-    if ((cr & 4u) != 0u) { ctx->ctr = ctr_l; goto loc_002CF65C; }
+    if ((cr & 4u) != 0u) {
+        pnh_st32(vmb, r1 + 0xB0u, count_b0);
+        ctx->ctr = ctr_l;
+        goto loc_002CF65C;
+    }
     r0 = r9 + 0x3FFFu;
     r0 = ppc_rlwinm(r0, 18, 14, 31);
     r6 = r6 + r0;
@@ -3879,9 +3889,13 @@ loc_002CF794:
     r8 = pnh_ld32(vmb, r9 + 0u);
     cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r0, 0);
     if ((cr & 2u) != 0u) goto loc_002CF754;
-    r10 = pnh_ld32(vmb, r1 + 0xB0u);
+    r10 = count_b0;
     cr = (cr & ~0xFu) | pnh_cr_u32(r10, 2u);
-    if ((cr & 4u) != 0u) { ctx->ctr = ctr_l; goto loc_002CF65C; }
+    if ((cr & 4u) != 0u) {
+        pnh_st32(vmb, r1 + 0xB0u, count_b0);
+        ctx->ctr = ctr_l;
+        goto loc_002CF65C;
+    }
     r9 = ppc_rlwinm(r10, 2, 0, 29);
     r9 = (uint32_t)(int32_t)r9;
     r9 = r5 + r9;
@@ -4581,17 +4595,14 @@ loc_00260CEC:
         cr = (cr & ~(0xFu << 4)) | (v241_cr6(_m) << 4);
     }
     if (((cr >> 4) & 8u) != 0u) goto loc_00260E28;
-    _mm_store_si128((__m128i*)&ctx->vr[18], _mm_set1_epi32(0x01000000));
+    {
+    const __m128i c18 = _mm_set1_epi32(0x01000000);
+    _mm_store_si128((__m128i*)&ctx->vr[18], c18);
     v0 = _mm_setzero_si128();
     r9 = 0x80u;
     r11 = 0x90u;
     r10 = 0xA0u;
-    {
-        uint8_t tmp[32];
-        memcpy(tmp, &ctx->vr[18], 16);
-        memcpy(tmp + 16, &v0, 16);
-        memcpy(&v12, tmp + 12, 16);
-    }
+    v12 = _mm_alignr_epi8(v0, c18, 12);
     r0 = 0xB0u;
     v8 = _mm_loadu_si128((const __m128i*)(vmb + ((r1 + r9) & ~0xFu)));
     v9 = _mm_loadu_si128((const __m128i*)(vmb + ((r1 + r11) & ~0xFu)));
@@ -4604,59 +4615,40 @@ loc_00260CEC:
     v5 = _mm_shuffle_epi32(v9, 0x00);
     v10 = _mm_shuffle_epi32(v11, 0x00);
     v13 = v241_i(_mm_cvtepi32_ps(v241_bs(v13)));
-    _mm_store_si128((__m128i*)&ctx->vr[19], _mm_shuffle_epi32(v2, 0x55));
+    const __m128i c19_lo = _mm_shuffle_epi32(v2, 0x55);
+    const __m128i c4_lo  = _mm_shuffle_epi32(v8, 0x55);
+    const __m128i c3_lo  = _mm_shuffle_epi32(v9, 0x55);
     v12 = _mm_alignr_epi8(v12, v0, 8);
-    _mm_store_si128((__m128i*)&ctx->vr[4], _mm_shuffle_epi32(v8, 0x55));
-    _mm_store_si128((__m128i*)&ctx->vr[3], _mm_shuffle_epi32(v9, 0x55));
     v7 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v1), v241_f(v7)), v241_f(v17)));
-    {
-        uint8_t tmp[32];
-        memcpy(tmp, &v0, 16);
-        memcpy(tmp + 16, &ctx->vr[18], 16);
-        memcpy(&v0, tmp + 4, 16);
-    }
+    v0 = _mm_alignr_epi8(c18, v0, 4);
     v10 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v1), v241_f(v10)), v241_f(v17)));
     v5 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v1), v241_f(v5)), v241_f(v17)));
     v1 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v1), v241_f(v6)), v241_f(v17)));
     v6 = _mm_shuffle_epi32(v11, 0x55);
     v12 = v241_i(_mm_cvtepi32_ps(v241_bs(v12)));
     v0 = v241_i(_mm_cvtepi32_ps(v241_bs(v0)));
-    {
-        __m128i c4 = _mm_load_si128((const __m128i*)&ctx->vr[4]);
-        _mm_store_si128((__m128i*)&ctx->vr[4], v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v13), v241_f(c4)), v241_f(v7))));
-    }
+    const __m128i vr4v = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v13), v241_f(c4_lo)), v241_f(v7)));
+    _mm_store_si128((__m128i*)&ctx->vr[4], vr4v);
     v7 = _mm_shuffle_epi32(v8, 0xAA);
     v6 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v13), v241_f(v6)), v241_f(v10)));
     v10 = _mm_shuffle_epi32(v11, 0xAA);
-    {
-        __m128i c3 = _mm_load_si128((const __m128i*)&ctx->vr[3]);
-        _mm_store_si128((__m128i*)&ctx->vr[3], v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v13), v241_f(c3)), v241_f(v5))));
-    }
+    const __m128i vr3v = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v13), v241_f(c3_lo)), v241_f(v5)));
+    _mm_store_si128((__m128i*)&ctx->vr[3], vr3v);
     v5 = _mm_shuffle_epi32(v9, 0xAA);
-    {
-        __m128i c19 = _mm_load_si128((const __m128i*)&ctx->vr[19]);
-        v13 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v13), v241_f(c19)), v241_f(v1)));
-    }
+    v13 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v13), v241_f(c19_lo)), v241_f(v1)));
     v1 = _mm_set1_epi32(-1);
-    _mm_store_si128((__m128i*)&ctx->vr[19], _mm_shuffle_epi32(v2, 0xAA));
+    const __m128i vr19_hi = _mm_shuffle_epi32(v2, 0xAA);
+    _mm_store_si128((__m128i*)&ctx->vr[19], vr19_hi);
     v8 = _mm_shuffle_epi32(v8, 0xFF);
     v9 = _mm_shuffle_epi32(v9, 0xFF);
     v1 = _mm_alignr_epi8(v17, v1, 12);
     v2 = _mm_shuffle_epi32(v2, 0xFF);
     v11 = _mm_shuffle_epi32(v11, 0xFF);
-    {
-        __m128i b4 = _mm_load_si128((const __m128i*)&ctx->vr[4]);
-        v7 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v12), v241_f(v7)), v241_f(b4)));
-    }
+    v7 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v12), v241_f(v7)), v241_f(vr4v)));
     v1 = _mm_alignr_epi8(v1, v17, 8);
     v10 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v12), v241_f(v10)), v241_f(v6)));
-    {
-        __m128i b3 = _mm_load_si128((const __m128i*)&ctx->vr[3]);
-        v5 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v12), v241_f(v5)), v241_f(b3)));
-    }
-    {
-        __m128i c19 = _mm_load_si128((const __m128i*)&ctx->vr[19]);
-        v12 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v12), v241_f(c19)), v241_f(v13)));
+    v5 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v12), v241_f(v5)), v241_f(vr3v)));
+    v12 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v12), v241_f(vr19_hi)), v241_f(v13)));
     }
     v0 = _mm_or_si128(_mm_andnot_si128(v1, v0), _mm_and_si128(v16, v1));
     v8 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v0), v241_f(v8)), v241_f(v7)));
@@ -5883,6 +5875,7 @@ static inline int ppu_native_003243F8(ppu_context* ctx) {
 
     uint32_t r0 = 0, r2 = r2_0, r3 = r3_0, r7 = r7_0, r8 = r8_0, r9 = 0, r10 = r10_0, r11 = r11_0;
     uint64_t ctr_l = 0;
+    uint32_t trim_base = 0;
     uint32_t r24 = r3_0;
     uint32_t r25, r26, r27 = 0, r28, r29, r30, r31;
     r9 = r3_0 + 0x10000u;
@@ -5938,6 +5931,7 @@ loc_00324468:
 
 loc_003244A8:
     r0 = pnh_ld32(vmb, r31 + 0u);
+    trim_base = r0;
     r7 = ppc_rlwinm(r29, 2, 0, 29);
     r9 = r0 + r7;
     r8 = pnh_ld32(vmb, r9 + 0u);
@@ -5955,25 +5949,30 @@ loc_003244A8:
     ctx->ctr = ctr_l;
     r0 = pnh_ld32(vmb, r9 + 0u);
     cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r0, 0);
-    if ((cr & 2u) != 0u) goto loc_0032451C;
-    goto loc_00324530;
-
-loc_00324500:
-    r9 = pnh_ld32(vmb, r31 + 0u);
-    r9 = r11 + r9;
-    r9 = r9 - 4u;
-    r0 = pnh_ld32(vmb, r9 + 0u);
-    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r0, 0);
-    if ((cr & 2u) == 0u) { ctx->ctr = ctr_l; goto loc_00324530; }
-
-loc_0032451C:
-    r0 = r10 - 1u;
-    r11 = ppc_rlwinm(r0, 2, 0, 29);
-    pnh_st32(vmb, r31 + 4u, r0);
-    r10 = r0;
-    ctr_l = ctr_l - 1u;
-    if (ctr_l != 0u) goto loc_00324500;
-    ctx->ctr = 0u;
+    if ((cr & 2u) != 0u) {
+        /* Trim trailing zero slots with a hoisted base pointer and one final
+         * count store (no calls inside this loop). */
+        for (;;) {
+            r0 = r10 - 1u;
+            r11 = ppc_rlwinm(r0, 2, 0, 29);
+            r10 = r0;
+            ctr_l = ctr_l - 1u;
+            if (ctr_l == 0u) {
+                pnh_st32(vmb, r31 + 4u, r10);
+                ctx->ctr = 0u;
+                break;
+            }
+            r9 = trim_base + r11;
+            r9 = r9 - 4u;
+            r0 = pnh_ld32(vmb, r9 + 0u);
+            cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r0, 0);
+            if ((cr & 2u) == 0u) {
+                pnh_st32(vmb, r31 + 4u, r10);
+                ctx->ctr = ctr_l;
+                break;
+            }
+        }
+    }
 
 loc_00324530:
     cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r10, (int32_t)r29);
@@ -6730,6 +6729,7 @@ static inline int ppu_native_000B0ED0(ppu_context* ctx) {
     const uint64_t lr64 = ctx->lr;
     uint32_t cr = ctx->cr;
     uint64_t ctr_l = 0;
+    uint32_t sum290 = 0;
 
     uint64_t r0 = 0, r1 = r1_0 - 0x350u, r2 = r2_0, r3 = r3_0, r4 = 0, r5 = r5_0;
     uint64_t r8 = r8_0, r9 = 0, r10 = r10_0, r11 = r11_0;
@@ -6812,6 +6812,7 @@ loc_000B0F4C:
     ctr_l = (uint32_t)r9;
     ctx->ctr = ctr_l;
     r9 = 0;
+    sum290 = 0u;
     pnh_st32(vmb, (uint32_t)(r1 + 0x290u), (uint32_t)r9);
 
 loc_000B0FD0:
@@ -6823,15 +6824,15 @@ loc_000B0FD0:
     r9 = ppc_rlwinm((uint32_t)r9, 2, 0, 29);
     r10 = pnh_ld32(vmb, (uint32_t)(r11 + 0u));
     r9 = (uint64_t)(int64_t)(int32_t)r9;
-    r11 = pnh_ld32(vmb, (uint32_t)(r1 + 0x290u));
     r9 = r31 + r9;
-    r11 = r11 + r10;
-    pnh_st32(vmb, (uint32_t)(r1 + 0x290u), (uint32_t)r11);
+    r11 = sum290 + r10;
+    sum290 = r11;
     r0 = pnh_ld32(vmb, (uint32_t)(r9 + 0x28u));
     r0 = r0 + r10;
     pnh_st32(vmb, (uint32_t)(r9 + 0x28u), (uint32_t)r0);
     ctr_l = ctr_l - 1u;
     if (ctr_l != 0u) goto loc_000B0FD0;
+    pnh_st32(vmb, (uint32_t)(r1 + 0x290u), sum290);
     ctx->ctr = 0u;
 
 loc_000B1010:
@@ -7433,13 +7434,16 @@ loc_0021FC80:
         float f13 = pnh_ldf32(vmb, (uint32_t)(r11 + 4u));
         float f12 = pnh_ldf32(vmb, (uint32_t)(r11 + 8u));
         float ff0 = pnh_ldf32(vmb, (uint32_t)(r11 + 0u));
+        const float f13q = pnh_0021fb90_f2d2f(f13);
+        const float f12q = pnh_0021fb90_f2d2f(f12);
         f0 = ff0;
         ctx->fpr[13] = (double)f13;
         ctx->fpr[12] = (double)f12;
-        pnh_stf32(vmb, (uint32_t)(r1 + 0xA0u), ff0);
-        pnh_stf32(vmb, (uint32_t)(r1 + 0xA4u), pnh_0021fb90_f2d2f(f13));
-        pnh_stf32(vmb, (uint32_t)(r1 + 0xACu), pnh_0021fb90_f2d2f(f12));
-        pnh_stf32(vmb, (uint32_t)(r1 + 0xA8u), pnh_0021fb90_f2d2f(f12));
+        uint32_t w0, w4, w8, w12;
+        memcpy(&w0, &ff0, 4); memcpy(&w4, &f13q, 4);
+        memcpy(&w8, &f12q, 4); memcpy(&w12, &f12q, 4);
+        pnh_st64(vmb, (uint32_t)(r1 + 0xA0u), ((uint64_t)w0 << 32) | w4);
+        pnh_st64(vmb, (uint32_t)(r1 + 0xA8u), ((uint64_t)w8 << 32) | w12);
     }
     {
         uint32_t val = ((uint32_t*)&v0)[0];
@@ -7456,23 +7460,14 @@ loc_0021FC80:
         memcpy(&v13, d, 16);
     }
     v0 = _mm_shuffle_epi32(v0, 0xAA);
-    {
-        float a[4], b[4], d[4];
-        ppu_vldf4(&v1, a); ppu_vldf4(&v13, b);
-        for (int i = 0; i < 4; i++)
-            d[i] = (a[i] != a[i]) ? a[i] + a[i] : (b[i] != b[i]) ? b[i] + b[i]
-                 : ((a[i] > b[i]) ? a[i] : (b[i] > a[i]) ? b[i] : (signbit(a[i]) ? b[i] : a[i]));
-        ppu_vstf4(&v1, d);
-    }
+    /* pnh_vmax/v241_vmax reproduces the scalar signed-zero + NaN tie rule. */
+    v1 = v241_i(v241_vmax(v241_f(v1), v241_f(v13)));
     v1 = v241_i(v241_vmax(v241_f(v1), v241_f(v0)));
     {
-        float a[4], b[4];
-        ppu_vldf4(&ctx->vr[12], a); ppu_vldf4(&v1, b);
-        uint32_t d[4]; int t = 0;
-        for (int i = 0; i < 4; i++) { int r = (a[i] > b[i]); d[i] = r ? ~0u : 0u; t += r; }
-        memcpy(&ctx->vr[12], d, 16);
-        uint32_t c6 = (t == 4 ? 8u : 0u) | (t == 0 ? 2u : 0u);
-        cr = (cr & ~(0xFu << 4)) | (c6 << 4);
+        const __m128 _m = _mm_cmpgt_ps(
+            v241_f(_mm_load_si128((const __m128i*)&ctx->vr[12])), v241_f(v1));
+        _mm_store_si128((__m128i*)&ctx->vr[12], _mm_castps_si128(_m));
+        cr = (cr & ~(0xFu << 4)) | (v241_cr6(_m) << 4);
     }
     if ((cr & (8u << 4)) == 0u) goto loc_0021FDC8;
 

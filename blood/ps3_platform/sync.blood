@@ -702,6 +702,8 @@ pub enum ThreadState {
     Joined
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ThreadState.name(s: ThreadState) -> str {
     match s {
         .Created => "created",
@@ -840,12 +842,16 @@ pub fn ThreadRegistry.find_view(reg: ThreadRegistry, tid: u64) -> Option<view Th
     .Some(reg.threads[i])
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ThreadRegistry.set_state(mut reg: ThreadRegistry, tid: u64, state: ThreadState) -> bool {
     let .Some(i) = find_thread_index(reg, tid) else { return false }
     reg.threads[i].state = state
     true
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ThreadRegistry.set_wait_info(mut reg: ThreadRegistry, tid: u64, syscall_num: u32, wait_object_id: u64) -> bool {
     let .Some(i) = find_thread_index(reg, tid) else { return false }
     reg.threads[i].state = .Waiting
@@ -854,12 +860,16 @@ pub fn ThreadRegistry.set_wait_info(mut reg: ThreadRegistry, tid: u64, syscall_n
     true
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ThreadRegistry.set_priority(mut reg: ThreadRegistry, tid: u64, prio: i32) -> bool {
     let .Some(i) = find_thread_index(reg, tid) else { return false }
     reg.threads[i].priority = prio
     true
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ThreadRegistry.set_affinity(mut reg: ThreadRegistry, tid: u64, mask: u64) -> Option<u64> {
     let .Some(i) = find_thread_index(reg, tid) else { return .None }
     let prev = reg.threads[i].affinity_mask
@@ -867,6 +877,8 @@ pub fn ThreadRegistry.set_affinity(mut reg: ThreadRegistry, tid: u64, mask: u64)
     .Some(prev)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ThreadRegistry.suspend(mut reg: ThreadRegistry, tid: u64) -> Option<u32> {
     let .Some(i) = find_thread_index(reg, tid) else { return .None }
     let prev = reg.threads[i].suspend_count
@@ -875,6 +887,8 @@ pub fn ThreadRegistry.suspend(mut reg: ThreadRegistry, tid: u64) -> Option<u32> 
     .Some(prev)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ThreadRegistry.resume(mut reg: ThreadRegistry, tid: u64) -> Option<u32> {
     let .Some(i) = find_thread_index(reg, tid) else { return .None }
     let prev = reg.threads[i].suspend_count
@@ -888,6 +902,8 @@ pub fn ThreadRegistry.resume(mut reg: ThreadRegistry, tid: u64) -> Option<u32> {
     .Some(prev)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ThreadRegistry.mark_exited(mut reg: ThreadRegistry, tid: u64, exit_code: i64) -> bool {
     let .Some(i) = find_thread_index(reg, tid) else { return false }
     reg.threads[i].exit_code = exit_code

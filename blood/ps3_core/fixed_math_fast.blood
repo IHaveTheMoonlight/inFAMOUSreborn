@@ -56,10 +56,8 @@ priv fn core_fxm_isqrt_u64(n: u64) -> u64 {
     if n == 0u64 {
         return 0u64
     }
-    let bit: u64 = 1u64 << 62u64
-    while bit > n {
-        bit >>= 2u64
-    }
+    let msb = 63u64 - std.u64.leading_zeros(n)
+    let bit: u64 = 1u64 << (msb & 0xFFFFFFFFFFFFFFFEu64)
     let res: u64 = 0u64
     let rem: u64 = n
     while bit != 0u64 {
@@ -287,6 +285,39 @@ pub fn native_core_fast_sincos_batch(
 
     let i: u64 = 0u64
     let inf_v = std.simd.f32x8.splat(std.f32.INFINITY)
+    while i + 32u64 <= n {
+        let x0 = std.simd.f32x8.load_slice(angles_rad, i)
+        let x1 = std.simd.f32x8.load_slice(angles_rad, i + 8u64)
+        let x2 = std.simd.f32x8.load_slice(angles_rad, i + 16u64)
+        let x3 = std.simd.f32x8.load_slice(angles_rad, i + 24u64)
+        let ok0 = std.simd.boolx8.bitmask(std.simd.f32x8.abs(x0) < inf_v) == 0xFFu32
+        let ok1 = std.simd.boolx8.bitmask(std.simd.f32x8.abs(x1) < inf_v) == 0xFFu32
+        let ok2 = std.simd.boolx8.bitmask(std.simd.f32x8.abs(x2) < inf_v) == 0xFFu32
+        let ok3 = std.simd.boolx8.bitmask(std.simd.f32x8.abs(x3) < inf_v) == 0xFFu32
+        if ok0 && ok1 && ok2 && ok3 {
+            let (s0, c0) = core_fxm_sincos_vec8(x0)
+            let (s1, c1) = core_fxm_sincos_vec8(x1)
+            let (s2, c2) = core_fxm_sincos_vec8(x2)
+            let (s3, c3) = core_fxm_sincos_vec8(x3)
+            std.simd.f32x8.store_slice(s0, mut out_sin, i)
+            std.simd.f32x8.store_slice(c0, mut out_cos, i)
+            std.simd.f32x8.store_slice(s1, mut out_sin, i + 8u64)
+            std.simd.f32x8.store_slice(c1, mut out_cos, i + 8u64)
+            std.simd.f32x8.store_slice(s2, mut out_sin, i + 16u64)
+            std.simd.f32x8.store_slice(c2, mut out_cos, i + 16u64)
+            std.simd.f32x8.store_slice(s3, mut out_sin, i + 24u64)
+            std.simd.f32x8.store_slice(c3, mut out_cos, i + 24u64)
+        } else {
+            let j: u64 = 0u64
+            while j < 32u64 {
+                let (s, c) = core_fxm_sincos_scalar(angles_rad[i + j])
+                out_sin[i + j] = s
+                out_cos[i + j] = c
+                j += 1u64
+            }
+        }
+        i += 32u64
+    }
     while i + 8u64 <= n {
         let xv = std.simd.f32x8.load_slice(angles_rad, i)
         if std.simd.boolx8.bitmask(std.simd.f32x8.abs(xv) < inf_v) == 0xFFu32 {
@@ -412,6 +443,29 @@ pub fn native_core_fast_exp2_batch(
 
     let i: u64 = 0u64
     let inf_v = std.simd.f32x8.splat(std.f32.INFINITY)
+    while i + 32u64 <= n {
+        let x0 = std.simd.f32x8.load_slice(x_in, i)
+        let x1 = std.simd.f32x8.load_slice(x_in, i + 8u64)
+        let x2 = std.simd.f32x8.load_slice(x_in, i + 16u64)
+        let x3 = std.simd.f32x8.load_slice(x_in, i + 24u64)
+        let ok0 = std.simd.boolx8.bitmask(std.simd.f32x8.abs(x0) < inf_v) == 0xFFu32
+        let ok1 = std.simd.boolx8.bitmask(std.simd.f32x8.abs(x1) < inf_v) == 0xFFu32
+        let ok2 = std.simd.boolx8.bitmask(std.simd.f32x8.abs(x2) < inf_v) == 0xFFu32
+        let ok3 = std.simd.boolx8.bitmask(std.simd.f32x8.abs(x3) < inf_v) == 0xFFu32
+        if ok0 && ok1 && ok2 && ok3 {
+            std.simd.f32x8.store_slice(core_fxm_exp2_vec8(x0), mut out_exp2, i)
+            std.simd.f32x8.store_slice(core_fxm_exp2_vec8(x1), mut out_exp2, i + 8u64)
+            std.simd.f32x8.store_slice(core_fxm_exp2_vec8(x2), mut out_exp2, i + 16u64)
+            std.simd.f32x8.store_slice(core_fxm_exp2_vec8(x3), mut out_exp2, i + 24u64)
+        } else {
+            let j: u64 = 0u64
+            while j < 32u64 {
+                out_exp2[i + j] = core_fxm_exp2_scalar(x_in[i + j])
+                j += 1u64
+            }
+        }
+        i += 32u64
+    }
     while i + 8u64 <= n {
         let xv = std.simd.f32x8.load_slice(x_in, i)
         if std.simd.boolx8.bitmask(std.simd.f32x8.abs(xv) < inf_v) == 0xFFu32 {
@@ -560,6 +614,45 @@ pub fn native_core_fast_log2_batch(
     let zero_v = std.simd.f32x8.splat(0.0f32)
     let exp_zero = std.simd.u32x8.splat(0u32)
     let exp_max = std.simd.u32x8.splat(255u32)
+    while i + 32u64 <= n {
+        let x0 = std.simd.f32x8.load_slice(x_in, i)
+        let x1 = std.simd.f32x8.load_slice(x_in, i + 8u64)
+        let x2 = std.simd.f32x8.load_slice(x_in, i + 16u64)
+        let x3 = std.simd.f32x8.load_slice(x_in, i + 24u64)
+        let b0 = core_fxm_f32x8_to_u32x8(x0)
+        let b1 = core_fxm_f32x8_to_u32x8(x1)
+        let b2 = core_fxm_f32x8_to_u32x8(x2)
+        let b3 = core_fxm_f32x8_to_u32x8(x3)
+        let e0 = (b0 >> std.simd.u32x8.splat(23u32)) & exp_max
+        let e1 = (b1 >> std.simd.u32x8.splat(23u32)) & exp_max
+        let e2 = (b2 >> std.simd.u32x8.splat(23u32)) & exp_max
+        let e3 = (b3 >> std.simd.u32x8.splat(23u32)) & exp_max
+        let ok0 = std.simd.boolx8.bitmask(e0 > exp_zero) == 0xFFu32
+            && std.simd.boolx8.bitmask(e0 < exp_max) == 0xFFu32
+            && std.simd.boolx8.bitmask(x0 > zero_v) == 0xFFu32
+        let ok1 = std.simd.boolx8.bitmask(e1 > exp_zero) == 0xFFu32
+            && std.simd.boolx8.bitmask(e1 < exp_max) == 0xFFu32
+            && std.simd.boolx8.bitmask(x1 > zero_v) == 0xFFu32
+        let ok2 = std.simd.boolx8.bitmask(e2 > exp_zero) == 0xFFu32
+            && std.simd.boolx8.bitmask(e2 < exp_max) == 0xFFu32
+            && std.simd.boolx8.bitmask(x2 > zero_v) == 0xFFu32
+        let ok3 = std.simd.boolx8.bitmask(e3 > exp_zero) == 0xFFu32
+            && std.simd.boolx8.bitmask(e3 < exp_max) == 0xFFu32
+            && std.simd.boolx8.bitmask(x3 > zero_v) == 0xFFu32
+        if ok0 && ok1 && ok2 && ok3 {
+            std.simd.f32x8.store_slice(core_fxm_log2_vec8(x0, b0), mut out_log2, i)
+            std.simd.f32x8.store_slice(core_fxm_log2_vec8(x1, b1), mut out_log2, i + 8u64)
+            std.simd.f32x8.store_slice(core_fxm_log2_vec8(x2, b2), mut out_log2, i + 16u64)
+            std.simd.f32x8.store_slice(core_fxm_log2_vec8(x3, b3), mut out_log2, i + 24u64)
+        } else {
+            let j: u64 = 0u64
+            while j < 32u64 {
+                out_log2[i + j] = core_fxm_log2_scalar(x_in[i + j])
+                j += 1u64
+            }
+        }
+        i += 32u64
+    }
     while i + 8u64 <= n {
         let xv = std.simd.f32x8.load_slice(x_in, i)
         let xb = core_fxm_f32x8_to_u32x8(xv)

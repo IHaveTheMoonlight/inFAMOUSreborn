@@ -119,6 +119,8 @@ pub fn frame_interval_ns(target_fps: u32) -> u64 {
     NS_PER_SEC / target_fps.to_u64()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn FramePacer.new(target_fps: u32) -> FramePacer {
     FramePacer {
         target_fps,
@@ -131,6 +133,8 @@ pub fn FramePacer.new(target_fps: u32) -> FramePacer {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn FramePacer.set_target_fps(mut p: FramePacer, target_fps: u32) {
     p.target_fps = target_fps
     p.target_frame_ns = frame_interval_ns(target_fps)
@@ -197,6 +201,8 @@ pub fn FramePacer.pace_next(mut p: FramePacer) -> u64 needs { std.sys.Clock } {
     wait
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn FramePacer.fps_estimate(p: FramePacer) -> f64 {
     if p.last_frame_ns == 0u64 { return 0.0f64 }
     NS_PER_SEC.to_f64() / p.last_frame_ns.to_f64()
@@ -229,6 +235,8 @@ pub const HZ_GFLIP_LAST_TSC: u64 = 19u64
 pub const HZ_GFLIP_MAX_TSC: u64 = 20u64
 pub const HZ_COUNT: u64 = 32u64
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn hz_counter_name(idx: u64) -> str {
     match idx {
         0 => "fs_tsc",
@@ -482,6 +490,8 @@ pub fn HzStats.store(h: HzStats, idx: u64, val: i64) {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HzStats.take_max_flip_gap(h: HzStats) -> u64 {
     h.c20.swap(0u64, .AcqRel)
 }
@@ -528,6 +538,8 @@ pub fn HzStats.snapshot(h: HzStats, captured_ns: u64) -> HzSnapshot {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HzStats.record_fs_read(h: HzStats, elapsed_ticks: u64, bytes: u64, is_main: bool) {
     h.add(HZ_FS_TSC, elapsed_ticks.to_i64())
     h.add(HZ_FS_BYTES, bytes.to_i64())
@@ -572,6 +584,8 @@ priv fn frame_hist_bucket_index(dt_ns: u64) -> u64 {
     lo
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn frame_hist_bucket_label(idx: u64) -> str {
     match idx {
         0 => "<0.5ms",

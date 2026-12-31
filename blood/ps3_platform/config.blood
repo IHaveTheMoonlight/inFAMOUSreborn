@@ -67,10 +67,14 @@ pub struct RuntimeConfig {
     pub lockstep_quantum: u64 = 0u64
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn RuntimeConfig.default() -> RuntimeConfig {
     RuntimeConfig {}
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn env_flag_from_str(v: str) -> i32 {
     let t = std.text.trim_view(v)
     if t.len() == 0u64 { return 0i32 }
@@ -88,12 +92,16 @@ priv fn env_flag_from_str(v: str) -> i32 {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn env_i32_from_str(v: str, fallback: i32) -> i32 {
     let t = std.text.trim_view(v)
     if t.len() == 0u64 { return fallback }
     (try std.num.parse_i32(t)).ok() ?? fallback
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn env_u64_from_str(v: str, fallback: u64) -> u64 {
     let t = std.text.trim_view(v)
     if t.len() == 0u64 { return fallback }
@@ -104,6 +112,8 @@ priv fn env_u64_from_str(v: str, fallback: u64) -> u64 {
     (try std.num.parse_u64(t)).ok() ?? fallback
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn env_lookup_flag(m: Map<str, str>, key: str) -> i32 {
     if m.get_view_str(key) is .Some(v) {
         env_flag_from_str(v)
@@ -112,6 +122,8 @@ priv fn env_lookup_flag(m: Map<str, str>, key: str) -> i32 {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn env_lookup_i32(m: Map<str, str>, key: str, fallback: i32) -> i32 {
     if m.get_view_str(key) is .Some(v) {
         env_i32_from_str(v, fallback)
@@ -120,6 +132,8 @@ priv fn env_lookup_i32(m: Map<str, str>, key: str, fallback: i32) -> i32 {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn env_lookup_u64(m: Map<str, str>, key: str, fallback: u64) -> u64 {
     if m.get_view_str(key) is .Some(v) {
         env_u64_from_str(v, fallback)
@@ -137,6 +151,8 @@ priv fn env_lookup_str(m: Map<str, str>, key: str, fallback: str) -> str {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn env_lookup_nonempty(m: Map<str, str>, key: str) -> bool {
     if m.get_view_str(key) is .Some(v) {
         std.text.trim_view(v).len() > 0u64
@@ -445,6 +461,8 @@ pub fn PlatformConfig.from_host_env() -> PlatformConfig needs { std.sys.Env } {
     PlatformConfig.from_map(m)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn PlatformConfig.preferred_path_target(cfg: PlatformConfig) -> PathTarget {
     if cfg.is_wine { return .Wine }
     if cfg.is_windows { return .Windows }

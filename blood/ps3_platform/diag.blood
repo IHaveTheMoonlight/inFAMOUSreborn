@@ -79,6 +79,8 @@ pub struct LogFilter {
     pub rules: Vec<LogRule>
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn LogFilter.default() -> LogFilter {
     LogFilter { default_level: .Info, rules: [] }
 }
@@ -402,6 +404,8 @@ pub fn MilestoneTracker.kv_set(mut mt: MilestoneTracker, key: str, value: i64) {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn MilestoneTracker.unique_count(mt: MilestoneTracker) -> u64 {
     mt.entries.len()
 }
@@ -528,6 +532,8 @@ pub const YZ_FT_QUEUE_RECEIVE_POP: u32 = 2u32
 pub const YZ_FT_QUEUE_PUSH_FULL: u32 = 3u32
 pub const YZ_FT_QUEUE_PUSH_OK: u32 = 4u32
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn frontier_event_name(event_type: u32) -> str {
     match event_type {
         1 => "arm",
@@ -615,6 +621,8 @@ pub struct FrontierDump {
     pub tsv_text: str
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn next_pow2_min2(n: u64) -> u64 {
     let p: u64 = 2u64
     while p < n && p < 0x80000000u64 {
@@ -966,6 +974,8 @@ pub enum TrapKind {
     Unknown
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TrapKind.name(k: TrapKind) -> str {
     match k {
         .GuestSegfault => "GUEST_SEGFAULT",
@@ -1207,6 +1217,8 @@ pub fn TrapRing.record(mut tr: TrapRing, move report: CrashReport) {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn TrapRing.count(tr: TrapRing) -> u64 {
     tr.reports.len()
 }

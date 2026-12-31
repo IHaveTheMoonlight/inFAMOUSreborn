@@ -106,15 +106,19 @@ pub const CELL_ERROR_BASE_VDEC: u32 = 0x80610100u32
 pub const CELL_ERROR_BASE_ADEC: u32 = 0x80610200u32
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn module_error(base: u32, code: u32) -> i32 {
     (base | code).to_i32()
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn is_error(code: i32) -> bool {
     code < 0
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn error_name(code: i32) -> str {
     match code {
         0 => "CELL_OK",
@@ -153,21 +157,25 @@ pub struct U128 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn U128.zero() -> U128 {
     U128 { w0: 0u32, w1: 0u32, w2: 0u32, w3: 0u32 }
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn U128.from_u32s(w0: u32, w1: u32, w2: u32, w3: u32) -> U128 {
     U128 { w0, w1, w2, w3 }
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn U128.splat_u32(x: u32) -> U128 {
     U128 { w0: x, w1: x, w2: x, w3: x }
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn U128.from_f32s(f0: f32, f1: f32, f2: f32, f3: f32) -> U128 {
     U128 {
         w0: std.f32.to_bits(f0),
@@ -178,6 +186,7 @@ pub fn U128.from_f32s(f0: f32, f1: f32, f2: f32, f3: f32) -> U128 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn U128.splat_f32(f: f32) -> U128 {
     let b = std.f32.to_bits(f)
     U128 { w0: b, w1: b, w2: b, w3: b }
@@ -185,6 +194,7 @@ pub fn U128.splat_f32(f: f32) -> U128 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn U128.from_u64s(hi: u64, lo: u64) -> U128 {
     U128 {
         w0: (hi >> 32u64).to_u32(),
@@ -196,17 +206,20 @@ pub fn U128.from_u64s(hi: u64, lo: u64) -> U128 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn U128.hi_u64(v: U128) -> u64 {
     (v.w0.to_u64() << 32u64) | v.w1.to_u64()
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn U128.lo_u64(v: U128) -> u64 {
     (v.w2.to_u64() << 32u64) | v.w3.to_u64()
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn U128.word(v: U128, i: u64) -> u32 {
     match i & 3u64 {
         0 => v.w0,
@@ -217,6 +230,7 @@ pub fn U128.word(v: U128, i: u64) -> u32 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn U128.with_word(v: U128, i: u64, val: u32) -> U128 {
     match i & 3u64 {
         0 => U128 { w0: val, ..v },
@@ -227,11 +241,13 @@ pub fn U128.with_word(v: U128, i: u64, val: u32) -> U128 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn U128.f32_lane(v: U128, i: u64) -> f32 {
     std.f32.from_bits(v.word(i))
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn U128.f64_lane(v: U128, i: u64) -> f64 {
     if (i & 1u64) == 0u64 {
         std.f64.from_bits(v.hi_u64())
@@ -242,6 +258,7 @@ pub fn U128.f64_lane(v: U128, i: u64) -> f64 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn U128.half_be(v: U128, i: u64) -> u16 {
     let idx = i & 7u64
     let w = v.word(idx >> 1u64)
@@ -254,6 +271,7 @@ pub fn U128.half_be(v: U128, i: u64) -> u16 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn U128.byte_be(v: U128, i: u64) -> u8 {
     let idx = i & 15u64
     let w = v.word(idx >> 2u64)
@@ -263,6 +281,7 @@ pub fn U128.byte_be(v: U128, i: u64) -> u8 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn U128.from_be_bytes(b: [u8; 16]) -> U128 {
     U128 {
         w0: std.bytes.load_u32_be(b, 0u64),
@@ -274,6 +293,7 @@ pub fn U128.from_be_bytes(b: [u8; 16]) -> U128 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn U128.to_be_bytes(v: U128) -> [u8; 16] {
     let out: [u8; 16] = [0u8; 16]
     std.bytes.store_u32_be_slice(mut out, 0u64, v.w0)
@@ -284,17 +304,20 @@ pub fn U128.to_be_bytes(v: U128) -> [u8; 16] {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn U128.to_simd_u32x4(v: U128) -> simd<u32, 4> {
     std.simd.u32x4.from_array([v.w0, v.w1, v.w2, v.w3])
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn U128.from_simd_u32x4(s: simd<u32, 4>) -> U128 {
     let a = std.simd.u32x4.to_array(s)
     U128 { w0: a[0], w1: a[1], w2: a[2], w3: a[3] }
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn U128.to_simd_f32x4(v: U128) -> simd<f32, 4> {
     std.simd.f32x4.from_array([
         std.f32.from_bits(v.w0),
@@ -305,37 +328,44 @@ pub fn U128.to_simd_f32x4(v: U128) -> simd<f32, 4> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn U128.from_simd_f32x4(s: simd<f32, 4>) -> U128 {
     let a = std.simd.f32x4.to_array(s)
     U128.from_f32s(a[0], a[1], a[2], a[3])
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn U128.to_simd_u8x16(v: U128) -> simd<u8, 16> {
     std.simd.u8x16.from_array(v.to_be_bytes())
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn U128.from_simd_u8x16(s: simd<u8, 16>) -> U128 {
     U128.from_be_bytes(std.simd.u8x16.to_array(s))
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn U128.bit_and(a: U128, b: U128) -> U128 {
     U128 { w0: a.w0 & b.w0, w1: a.w1 & b.w1, w2: a.w2 & b.w2, w3: a.w3 & b.w3 }
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn U128.bit_or(a: U128, b: U128) -> U128 {
     U128 { w0: a.w0 | b.w0, w1: a.w1 | b.w1, w2: a.w2 | b.w2, w3: a.w3 | b.w3 }
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn U128.bit_xor(a: U128, b: U128) -> U128 {
     U128 { w0: a.w0 ^ b.w0, w1: a.w1 ^ b.w1, w2: a.w2 ^ b.w2, w3: a.w3 ^ b.w3 }
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn U128.bit_not(a: U128) -> U128 {
     U128 { w0: a.w0 ^ 0xFFFFFFFFu32, w1: a.w1 ^ 0xFFFFFFFFu32, w2: a.w2 ^ 0xFFFFFFFFu32, w3: a.w3 ^ 0xFFFFFFFFu32 }
 }
@@ -483,6 +513,17 @@ pub fn fnv1a_32(data: [u8]) -> u32 {
     let h: u32 = 2166136261u32
     let n = data.len()
     let i: u64 = 0u64
+    while i + 64u64 <= n {
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 8u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 16u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 24u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 32u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 40u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 48u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 56u64))
+        i += 64u64
+    }
     while i + 32u64 <= n {
         h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i))
         h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 8u64))
@@ -521,6 +562,17 @@ pub fn fnv1a_64(data: [u8]) -> u64 {
     let h: u64 = 14695981039346656037u64
     let n = data.len()
     let i: u64 = 0u64
+    while i + 64u64 <= n {
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 8u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 16u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 24u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 32u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 40u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 48u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 56u64))
+        i += 64u64
+    }
     while i + 32u64 <= n {
         h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i))
         h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 8u64))
@@ -710,16 +762,19 @@ pub fn compute_ps3_nid(name: str) -> u32 {
 // ============================================================================
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn is_linux() -> bool {
     std.os.target() is .Linux
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn is_windows() -> bool {
     std.os.target() is .Windows
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn target_name() -> str {
     match std.os.target() {
         .Linux => "linux",

@@ -120,6 +120,8 @@ pub struct GuestStubState {
     pub bctrl_ring_dumps: u64
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn GuestStubState.new() -> GuestStubState {
     GuestStubState {
         resv_store_active: false,

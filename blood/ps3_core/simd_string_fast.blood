@@ -236,6 +236,26 @@ pub fn native_core_u64_to_hex_upper(val: u64, min_digits: u32, mut out_ascii: [u
     let remaining = val
     let pos: u32 = out_len
     let written: u32 = 0u32
+    while written + 8u32 <= digits {
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CORE_SS_HEX_UPPER_DIGITS[remaining & 0xFu64]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CORE_SS_HEX_UPPER_DIGITS[(remaining >> 4u64) & 0xFu64]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CORE_SS_HEX_UPPER_DIGITS[(remaining >> 8u64) & 0xFu64]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CORE_SS_HEX_UPPER_DIGITS[(remaining >> 12u64) & 0xFu64]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CORE_SS_HEX_UPPER_DIGITS[(remaining >> 16u64) & 0xFu64]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CORE_SS_HEX_UPPER_DIGITS[(remaining >> 20u64) & 0xFu64]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CORE_SS_HEX_UPPER_DIGITS[(remaining >> 24u64) & 0xFu64]
+        pos -= 1u32
+        out_ascii[pos.to_u64()] = CORE_SS_HEX_UPPER_DIGITS[(remaining >> 28u64) & 0xFu64]
+        remaining >>= 32u64
+        written += 8u32
+    }
     while written + 4u32 <= digits {
         pos -= 1u32
         out_ascii[pos.to_u64()] = CORE_SS_HEX_UPPER_DIGITS[remaining & 0xFu64]
@@ -300,6 +320,31 @@ pub fn native_core_parse_u64_hex(ascii: [u8], len: u32, mut out_val: [u64]) -> i
 
     let acc: u64 = 0u64
     let i: u64 = start
+    while i + 8u64 <= n {
+        let d0 = core_ss_hex_nibble(ascii[i])
+        let d1 = core_ss_hex_nibble(ascii[i + 1u64])
+        let d2 = core_ss_hex_nibble(ascii[i + 2u64])
+        let d3 = core_ss_hex_nibble(ascii[i + 3u64])
+        let d4 = core_ss_hex_nibble(ascii[i + 4u64])
+        let d5 = core_ss_hex_nibble(ascii[i + 5u64])
+        let d6 = core_ss_hex_nibble(ascii[i + 6u64])
+        let d7 = core_ss_hex_nibble(ascii[i + 7u64])
+        if d0 < 0i32 || d1 < 0i32 || d2 < 0i32 || d3 < 0i32
+            || d4 < 0i32 || d5 < 0i32 || d6 < 0i32 || d7 < 0i32
+        {
+            return 0i32
+        }
+        acc = (acc << 32u64)
+            | (d0.to_u64() << 28u64)
+            | (d1.to_u64() << 24u64)
+            | (d2.to_u64() << 20u64)
+            | (d3.to_u64() << 16u64)
+            | (d4.to_u64() << 12u64)
+            | (d5.to_u64() << 8u64)
+            | (d6.to_u64() << 4u64)
+            | d7.to_u64()
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let c0 = ascii[i]
         let c1 = ascii[i + 1u64]

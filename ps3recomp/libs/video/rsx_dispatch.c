@@ -46,6 +46,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define RSX_DSP_FORCEINLINE __attribute__((always_inline)) inline
+#define RSX_DSP_NOINLINE __attribute__((noinline))
+#define RSX_DSP_COLD_NOINLINE __attribute__((noinline, cold))
+#define RSX_DSP_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define RSX_DSP_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#elif defined(_MSC_VER)
+#define RSX_DSP_FORCEINLINE __forceinline
+#define RSX_DSP_NOINLINE __declspec(noinline)
+#define RSX_DSP_COLD_NOINLINE __declspec(noinline)
+#define RSX_DSP_LIKELY(x)   (x)
+#define RSX_DSP_UNLIKELY(x) (x)
+#else
+#define RSX_DSP_FORCEINLINE inline
+#define RSX_DSP_NOINLINE
+#define RSX_DSP_COLD_NOINLINE
+#define RSX_DSP_LIKELY(x)   (x)
+#define RSX_DSP_UNLIKELY(x) (x)
+#endif
+
 #define M_DMA_COLOR1            0x018C
 #define M_DMA_COLOR0            0x0194
 #define M_DMA_ZETA              0x0198
@@ -132,7 +152,7 @@
 #define DMA_HANDLE_LOCAL        0xFEED0000u
 #define DMA_HANDLE_MAIN         0xFEED0001u
 
-static u32 dma_to_location(u32 handle)
+static RSX_DSP_FORCEINLINE u32 dma_to_location(u32 handle)
 {
     return handle == DMA_HANDLE_MAIN ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL;
 }
@@ -259,27 +279,23 @@ void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, 
  * on every glyph, and 58 draws a frame reached an all-black screen. Fold each
  * variant into the 4F slots rsx_dsp_vertex_default reads. Offsets and packing
  * from the SDK (gcm_implementation_sub.h; x is the LOW byte/half). */
-static inline u32 vtx_f32_bits(float v)
+static RSX_DSP_FORCEINLINE u32 vtx_f32_bits(float v)
 {
     u32 w;
     memcpy(&w, &v, 4);
     return w;
 }
 
-#if (defined(_M_X64) || defined(__x86_64__)) && (defined(__SSE4_1__) || defined(__SSE2__))
+#if (defined(_M_X64) || defined(__x86_64__)) && (defined(__SSE4_1__) || defined(__AVX2__))
+#include <smmintrin.h>
+#define RSX_DSP_SSE41 1
+#endif
+#if (defined(_M_X64) || defined(__x86_64__)) && (defined(__SSE4_1__) || defined(__SSE2__) || defined(__AVX2__))
 #include <emmintrin.h>
 #define RSX_DSP_SSE2 1
 #endif
 
-#if defined(__GNUC__) || defined(__clang__)
-#define RSX_DSP_LIKELY(x)   __builtin_expect(!!(x), 1)
-#define RSX_DSP_UNLIKELY(x) __builtin_expect(!!(x), 0)
-#else
-#define RSX_DSP_LIKELY(x)   (x)
-#define RSX_DSP_UNLIKELY(x) (x)
-#endif
-
-static inline u32 rsx_dsp_bswap32(u32 v)
+static RSX_DSP_FORCEINLINE u32 rsx_dsp_bswap32(u32 v)
 {
 #if defined(__GNUC__) || defined(__clang__)
     return __builtin_bswap32(v);
@@ -291,86 +307,101 @@ static inline u32 rsx_dsp_bswap32(u32 v)
 #endif
 }
 
-/* Caller has already routed only the SET_VERTEX_DATA windows here. Split them
- * as a small range tree and write each contiguous vec4 block directly instead
- * of recomputing the attribute slot through a helper for every lane. */
-static void vtx_const_fold(rsx_dispatch* rsx, u32 m, u32 arg)
+/* Specialized SET_VERTEX_DATA folds. rsx_dispatch_method dispatches on the
+ * exact method window first, so each here is force-inlined with no range
+ * checks or unreachable variant branches; all write the same contiguous 4F
+ * vec4 slots rsx_dsp_vertex_default reads. */
+#define RSX_DSP_F32_ONE_BITS 0x3F800000u
+
+static RSX_DSP_FORCEINLINE void vtx_const_fold_scaled4s(rsx_dispatch* rsx, u32 m, u32 arg)
 {
-    const u32 one = vtx_f32_bits(1.0f);
-    if (m < 0x1600u) {
-        if (m < 0x0B00u) {                            /* DATA_SCALED4S: 0x0A80..0x0AFC */
-            const u32 rel = m - 0x0A80u;
-            const u32 attr = rel >> 3;
-            const u32 word = (rel >> 2) & 1u;
-            const float k = 1.0f / 32767.0f;
-            u32* dst = &rsx->regs[(M_VTX_ATTR_4F + attr * 0x10) >> 2];
-            dst[word * 2u + 0u] = vtx_f32_bits((float)(int16_t)(arg & 0xFFFF) * k);
-            dst[word * 2u + 1u] = vtx_f32_bits((float)(int16_t)(arg >> 16) * k);
-        } else {                                      /* DATA3F: 0x1500..0x15FC */
-            const u32 rel = m - 0x1500u;
-            const u32 attr = rel >> 4;
-            const u32 word = (rel >> 2) & 3u;
-            u32* dst = &rsx->regs[(M_VTX_ATTR_4F + attr * 0x10) >> 2];
-            if (word < 3u) dst[word] = arg;
-            if (word == 0u) dst[3] = one;
-        }
-        return;
-    }
-    if (m < 0x1A00u) {
-        if (m < 0x1900u) {                            /* DATA2F: 0x1880..0x18FC */
-            const u32 rel = m - 0x1880u;
-            const u32 attr = rel >> 3;
-            const u32 word = (rel >> 2) & 1u;
-            u32* dst = &rsx->regs[(M_VTX_ATTR_4F + attr * 0x10) >> 2];
-            dst[word] = arg;
-            if (word == 0u) { dst[2] = 0u; dst[3] = one; }
-        } else if (m < 0x1940u) {                     /* DATA2S: 0x1900..0x193C */
-            const u32 attr = (m - 0x1900u) >> 2;
-            u32* dst = &rsx->regs[(M_VTX_ATTR_4F + attr * 0x10) >> 2];
-            dst[0] = vtx_f32_bits((float)(int16_t)(arg & 0xFFFF));
-            dst[1] = vtx_f32_bits((float)(int16_t)(arg >> 16));
-            dst[2] = 0u;
-            dst[3] = one;
-        } else if (m < 0x1980u) {                     /* DATA4UB: 0x1940..0x197C */
-            const u32 attr = (m - 0x1940u) >> 2;
-            u32* dst = &rsx->regs[(M_VTX_ATTR_4F + attr * 0x10) >> 2];
-#ifdef RSX_DSP_SSE2
-            /* Bit-exact IEEE 754 division across all 4 lanes simultaneously. */
-            const __m128i iv = _mm_setr_epi32(
-                (int)( arg        & 0xFFu),
-                (int)((arg >>  8) & 0xFFu),
-                (int)((arg >> 16) & 0xFFu),
-                (int)((arg >> 24) & 0xFFu));
-            const __m128 fv = _mm_div_ps(_mm_cvtepi32_ps(iv), _mm_set1_ps(255.0f));
-            _mm_storeu_ps((float*)dst, fv);
+    const u32 rel = m - 0x0A80u;
+    const u32 attr = rel >> 3;
+    const u32 word = (rel >> 2) & 1u;
+    const float k = 1.0f / 32767.0f;
+    u32* const dst = &rsx->regs[(M_VTX_ATTR_4F >> 2) + attr * 4u];
+    dst[word * 2u + 0u] = vtx_f32_bits((float)(int16_t)(arg & 0xFFFF) * k);
+    dst[word * 2u + 1u] = vtx_f32_bits((float)(int16_t)(arg >> 16) * k);
+}
+
+static RSX_DSP_FORCEINLINE void vtx_const_fold_data3f(rsx_dispatch* rsx, u32 m, u32 arg)
+{
+    const u32 rel = m - 0x1500u;
+    const u32 attr = rel >> 4;
+    const u32 word = (rel >> 2) & 3u;
+    u32* const dst = &rsx->regs[(M_VTX_ATTR_4F >> 2) + attr * 4u];
+    if (word < 3u) dst[word] = arg;
+    if (word == 0u) dst[3] = RSX_DSP_F32_ONE_BITS;
+}
+
+static RSX_DSP_FORCEINLINE void vtx_const_fold_data2f(rsx_dispatch* rsx, u32 m, u32 arg)
+{
+    const u32 rel = m - 0x1880u;
+    const u32 attr = rel >> 3;
+    const u32 word = (rel >> 2) & 1u;
+    u32* const dst = &rsx->regs[(M_VTX_ATTR_4F >> 2) + attr * 4u];
+    dst[word] = arg;
+    if (word == 0u) { dst[2] = 0u; dst[3] = RSX_DSP_F32_ONE_BITS; }
+}
+
+static RSX_DSP_FORCEINLINE void vtx_const_fold_data2s(rsx_dispatch* rsx, u32 m, u32 arg)
+{
+    const u32 attr = (m - 0x1900u) >> 2;
+    u32* const dst = &rsx->regs[(M_VTX_ATTR_4F >> 2) + attr * 4u];
+    dst[0] = vtx_f32_bits((float)(int16_t)(arg & 0xFFFF));
+    dst[1] = vtx_f32_bits((float)(int16_t)(arg >> 16));
+    dst[2] = 0u;
+    dst[3] = RSX_DSP_F32_ONE_BITS;
+}
+
+static RSX_DSP_FORCEINLINE void vtx_const_fold_data4ub(rsx_dispatch* rsx, u32 m, u32 arg)
+{
+    const u32 attr = (m - 0x1940u) >> 2;
+    u32* const dst = &rsx->regs[(M_VTX_ATTR_4F >> 2) + attr * 4u];
+#ifdef RSX_DSP_SSE41
+    /* Bit-exact IEEE 754 division across all 4 lanes simultaneously; the low
+     * byte of arg maps to dst[0] (explicit zero-extension + PMOVZXBD). */
+    const __m128i iv = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)arg));
+    const __m128 fv = _mm_div_ps(_mm_cvtepi32_ps(iv), _mm_set1_ps(255.0f));
+    _mm_storeu_ps((float*)dst, fv);
+#elif defined(RSX_DSP_SSE2)
+    const __m128i iv = _mm_setr_epi32(
+        (int)( arg        & 0xFFu),
+        (int)((arg >>  8) & 0xFFu),
+        (int)((arg >> 16) & 0xFFu),
+        (int)((arg >> 24) & 0xFFu));
+    const __m128 fv = _mm_div_ps(_mm_cvtepi32_ps(iv), _mm_set1_ps(255.0f));
+    _mm_storeu_ps((float*)dst, fv);
 #else
-            for (u32 c = 0; c < 4; c++)
-                dst[c] = vtx_f32_bits((float)((arg >> (8 * c)) & 0xFF) / 255.0f);
+    for (u32 c = 0; c < 4; c++)
+        dst[c] = vtx_f32_bits((float)((arg >> (8 * c)) & 0xFF) / 255.0f);
 #endif
-        } else {                                      /* DATA4S: 0x1980..0x19FC */
-            const u32 rel = m - 0x1980u;
-            const u32 attr = rel >> 3;
-            const u32 word = (rel >> 2) & 1u;
-            u32* dst = &rsx->regs[(M_VTX_ATTR_4F + attr * 0x10) >> 2];
-            dst[word * 2u + 0u] = vtx_f32_bits((float)(int16_t)(arg & 0xFFFF));
-            dst[word * 2u + 1u] = vtx_f32_bits((float)(int16_t)(arg >> 16));
-        }
-        return;
-    }
-    {                                                 /* DATA1F: 0x1E40..0x1E7C */
-        const u32 attr = (m - 0x1E40u) >> 2;
-        u32* dst = &rsx->regs[(M_VTX_ATTR_4F + attr * 0x10) >> 2];
-        dst[0] = arg;
-        dst[1] = 0u;
-        dst[2] = 0u;
-        dst[3] = one;
-    }
+}
+
+static RSX_DSP_FORCEINLINE void vtx_const_fold_data4s(rsx_dispatch* rsx, u32 m, u32 arg)
+{
+    const u32 rel = m - 0x1980u;
+    const u32 attr = rel >> 3;
+    const u32 word = (rel >> 2) & 1u;
+    u32* const dst = &rsx->regs[(M_VTX_ATTR_4F >> 2) + attr * 4u];
+    dst[word * 2u + 0u] = vtx_f32_bits((float)(int16_t)(arg & 0xFFFF));
+    dst[word * 2u + 1u] = vtx_f32_bits((float)(int16_t)(arg >> 16));
+}
+
+static RSX_DSP_FORCEINLINE void vtx_const_fold_data1f(rsx_dispatch* rsx, u32 m, u32 arg)
+{
+    const u32 attr = (m - 0x1E40u) >> 2;
+    u32* const dst = &rsx->regs[(M_VTX_ATTR_4F >> 2) + attr * 4u];
+    dst[0] = arg;
+    dst[1] = 0u;
+    dst[2] = 0u;
+    dst[3] = RSX_DSP_F32_ONE_BITS;
 }
 
 /* Cold RSX_CONST_LOG diagnostic: kept out of rsx_dispatch_method's hot path.
  * s_const_log_lo == -1 means disabled, -2 means "parse env on first upload". */
 static int s_const_log_lo = -2, s_const_log_hi = 0, s_const_log_n = 0;
-static void rsx_dispatch_const_log(u32 slot, u32 word, u32 arg, u32 method, u32 load_id)
+static RSX_DSP_COLD_NOINLINE void rsx_dispatch_const_log(u32 slot, u32 word, u32 arg, u32 method, u32 load_id)
 {
     if (s_const_log_lo == -2) {
         const char* e = getenv("RSX_CONST_LOG");
@@ -385,6 +416,16 @@ static void rsx_dispatch_const_log(u32 slot, u32 word, u32 arg, u32 method, u32 
     }
 }
 
+static RSX_DSP_COLD_NOINLINE void rsx_dispatch_log_oob(u32 method, u32 arg)
+{
+    static int n = 0;
+    if (n < 8) {
+        n++;
+        fprintf(stderr, "[rsx-dispatch] method 0x%05X (arg 0x%08X) out of range -- dropped\n",
+                method, arg);
+    }
+}
+
 void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
 {
     method &= 0xFFFFC;
@@ -395,10 +436,7 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
      * "load constant 461" command header, i.e. FIFO words stored as shader
      * constants. Drop it, and say what it was. */
     if (RSX_DSP_UNLIKELY(idx >= RSX_DSP_NUM_REGS)) {
-        static int n = 0;
-        if ((n < 8 && n++ < 8))
-            fprintf(stderr, "[rsx-dispatch] method 0x%05X (arg 0x%08X) out of range -- dropped\n",
-                    method, arg);
+        rsx_dispatch_log_oob(method, arg);
         return;
     }
     rsx->seen[idx]++;
@@ -417,6 +455,11 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
             rsx_dispatch_const_log(slot, word, arg, method, load_id);
         return;
     }
+
+    /* Plain low state writes (surface, alpha/blend/depth/stencil, shader
+     * state, viewport) need no folding; skip the execution switch entirely. */
+    if (method < 0x0A80u)
+        return;
 
     /* Fast execution switch ahead of vtx_const_fold so draw/begin/end/inline
      * methods never walk the vertex-constant folding branches. */
@@ -487,18 +530,22 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
     }
 
     /* Remaining special write windows as a range tree. Everything else is a
-     * plain register store (already recorded above): the 0x1600..0x187F hole
-     * where VTXBUF_OFFSET/VTXFMT/IDXBUF/TEX_SIZE1 and 0x1A00..0x1E3F texture /
-     * 4F attribute state live fall out in three compares. */
+     * plain register store (already recorded above). Each fold helper is
+     * force-inlined for its exact window, so no variant-range checks remain. */
     if (method >= 0x1880u) {
-        if (method < 0x1A00u ||
-            (method >= 0x1E40u && method < 0x1E80u))
-            vtx_const_fold(rsx, method, arg);
+        if (method < 0x1A00u) {
+            if (method < 0x1900u)      vtx_const_fold_data2f(rsx, method, arg);
+            else if (method < 0x1940u) vtx_const_fold_data2s(rsx, method, arg);
+            else if (method < 0x1980u) vtx_const_fold_data4ub(rsx, method, arg);
+            else                       vtx_const_fold_data4s(rsx, method, arg);
+        } else if (method >= 0x1E40u && method < 0x1E80u) {
+            vtx_const_fold_data1f(rsx, method, arg);
+        }
         return;
     }
     if (method >= 0x1500u) {
         if (method < 0x1600u)
-            vtx_const_fold(rsx, method, arg);
+            vtx_const_fold_data3f(rsx, method, arg);
         return;
     }
     if (method >= M_VP_UPLOAD_INST) {
@@ -516,8 +563,8 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
         }
         return;
     }
-    if (method >= 0x0A80u && method < 0x0B00u)
-        vtx_const_fold(rsx, method, arg);
+    if (method < 0x0B00u)
+        vtx_const_fold_scaled4s(rsx, method, arg);
 }
 
 /* ---- getters ----------------------------------------------------------- */

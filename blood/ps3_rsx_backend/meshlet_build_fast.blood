@@ -18,78 +18,6 @@ namespace ps3_rsx_backend
 // ============================================================================
 
 // ----------------------------------------------------------------------------
-// Find `v` in the first `count` entries of a stack unique-vertex array.
-// Returns the local index in [0, count) or -1 when not present.
-// ----------------------------------------------------------------------------
-@inline(always)
-@overflow(wrap)
-priv fn mlt_find_vert(uniq: [u16], count: u32, v: u16) -> i32 {
-    let i: u32 = 0u32
-    while i < count {
-        if uniq[i.to_u64()] == v {
-            return i.to_i32()
-        }
-        i += 1u32
-    }
-    -1i32
-}
-
-// ----------------------------------------------------------------------------
-// Number of distinct vertices in triangle (a, b, c) that are not already in
-// the current meshlet's unique-vertex array.
-// ----------------------------------------------------------------------------
-@inline(always)
-@overflow(wrap)
-priv fn mlt_tri_new_vert_count(
-    uniq: [u16],
-    count: u32,
-    a: u16,
-    b: u16,
-    c: u16,
-) -> u32 {
-    let have_a = mlt_find_vert(uniq, count, a) >= 0i32
-    let have_b = mlt_find_vert(uniq, count, b) >= 0i32
-    let have_c = mlt_find_vert(uniq, count, c) >= 0i32
-    let need: u32 = 0u32
-    if !have_a {
-        need += 1u32
-    }
-    if !have_b {
-        if !(a == b && !have_a) {
-            need += 1u32
-        }
-    }
-    if !have_c {
-        let dup_a = a == c && !have_a
-        let dup_b = b == c && !have_b
-        if !dup_a && !dup_b {
-            need += 1u32
-        }
-    }
-    need
-}
-
-// ----------------------------------------------------------------------------
-// Append `v` to the meshlet unique-vertex array when absent, otherwise reuse
-// its existing local index. Returns (local_index, new_count).
-// ----------------------------------------------------------------------------
-@inline(always)
-@overflow(wrap)
-priv fn mlt_add_or_find_vert(
-    mut uniq: [u16],
-    count: u32,
-    v: u16,
-) -> (u32, u32) {
-    let found = mlt_find_vert(uniq, count, v)
-    if found >= 0i32 {
-        (found.to_u32(), count)
-    } else {
-        uniq[count.to_u64()] = v
-        (count, count + 1u32)
-    }
-}
-
-// ----------------------------------------------------------------------------
 // Greedy meshlet packing pass. When `write_outputs` is false this is a dry run
 // that validates max_meshlets / out_unique_verts capacity without touching any
 // output slice, so capacity failures return -2 with outputs untouched.
@@ -121,7 +49,44 @@ priv fn mlt_build_pass(
         let a = indices[base]
         let b = indices[base + 1u64]
         let c = indices[base + 2u64]
-        let need = mlt_tri_new_vert_count(uniq, cur_verts, a, b, c)
+
+        // One scan resolves all three vertices against the current meshlet.
+        let fa: i32 = -1i32
+        let fb: i32 = -1i32
+        let fc: i32 = -1i32
+        let scan: u32 = 0u32
+        while scan < cur_verts {
+            let u = uniq[scan.to_u64()]
+            if u == a {
+                fa = scan.to_i32()
+            }
+            if u == b {
+                fb = scan.to_i32()
+            }
+            if u == c {
+                fc = scan.to_i32()
+            }
+            scan += 1u32
+        }
+        let have_a = fa >= 0i32
+        let have_b = fb >= 0i32
+        let have_c = fc >= 0i32
+        let need: u32 = 0u32
+        if !have_a {
+            need += 1u32
+        }
+        if !have_b {
+            if !(a == b && !have_a) {
+                need += 1u32
+            }
+        }
+        if !have_c {
+            let dup_a = a == c && !have_a
+            let dup_b = b == c && !have_b
+            if !dup_a && !dup_b {
+                need += 1u32
+            }
+        }
         let flush_now = cur_tris > 0u32 &&
             (cur_tris >= max_tris || cur_verts + need > max_verts)
         if flush_now {
@@ -152,12 +117,40 @@ priv fn mlt_build_pass(
             cur_tri_offset = tri_index.to_u32()
         }
 
-        let (la, nv_a) = mlt_add_or_find_vert(mut uniq, cur_verts, a)
-        cur_verts = nv_a
-        let (lb, nv_b) = mlt_add_or_find_vert(mut uniq, cur_verts, b)
-        cur_verts = nv_b
-        let (lc, nv_c) = mlt_add_or_find_vert(mut uniq, cur_verts, c)
-        cur_verts = nv_c
+        let la: u32 = if flush_now || !have_a {
+            let li = cur_verts
+            uniq[li.to_u64()] = a
+            cur_verts += 1u32
+            li
+        } else {
+            fa.to_u32()
+        }
+        let lb: u32 = if !flush_now && have_b {
+            fb.to_u32()
+        } else if (flush_now || !have_a) && a == b {
+            la
+        } else {
+            let li = cur_verts
+            uniq[li.to_u64()] = b
+            cur_verts += 1u32
+            li
+        }
+        let lc: u32 = if !flush_now && have_c {
+            fc.to_u32()
+        } else if !flush_now && fa >= 0i32 && a == c {
+            fa.to_u32()
+        } else if !flush_now && fb >= 0i32 && b == c {
+            fb.to_u32()
+        } else if (flush_now || !have_a) && a == c {
+            la
+        } else if (flush_now || !have_b) && b == c {
+            lb
+        } else {
+            let li = cur_verts
+            uniq[li.to_u64()] = c
+            cur_verts += 1u32
+            li
+        }
 
         if write_outputs {
             let out_off = tri_index * 3u64
@@ -375,26 +368,49 @@ pub fn native_rsx_compute_meshlet_bounds(
         if lbase + lcount > local_tris.len() {
             return -1i32
         }
-        let k: u64 = 0u64
-        while k < vcount {
-            let gv = unique_verts[vo + k].to_u64()
-            if gv >= total_verts {
-                return -1i32
+        if total_verts < 65536u64 {
+            let limit_u = std.simd.u16x16.splat(total_verts.to_u16())
+            let k: u64 = 0u64
+            while k + 16u64 <= vcount {
+                let uv = std.simd.u16x16.load_slice(unique_verts, vo + k)
+                if std.simd.boolx16.bitmask(uv >= limit_u) != 0u32 {
+                    return -1i32
+                }
+                k += 16u64
             }
-            k += 1u64
+            while k < vcount {
+                if unique_verts[vo + k].to_u64() >= total_verts {
+                    return -1i32
+                }
+                k += 1u64
+            }
         }
-        let j: u64 = 0u64
-        while j < lcount {
-            let li = local_tris[lbase + j].to_u64()
-            if li >= vcount {
-                return -1i32
+        if vcount < 256u64 {
+            let hi = (vcount - 1u64).to_u8()
+            let j: u64 = 0u64
+            while j + 16u64 <= lcount {
+                let lv = std.simd.u8x16.load(local_tris, lbase + j)
+                if std.simd.boolx16.bitmask(
+                    std.simd.u8x16.in_range(lv, 0u8, hi),
+                ) != 0xFFFFu32 {
+                    return -1i32
+                }
+                j += 16u64
             }
-            j += 1u64
+            while j < lcount {
+                if local_tris[lbase + j].to_u64() >= vcount {
+                    return -1i32
+                }
+                j += 1u64
+            }
         }
         m += 1u64
     }
 
     // Pass 2: compute bounding sphere + normal cone metadata.
+    // Cache face normals for meshlets within the builder's 126-triangle cap
+    // so the normal-cone pass does not recompute them.
+    let fn_cache: [f32; 378] = [0.0f32; 378]
     let mi: u64 = 0u64
     while mi < mc {
         let m4 = mi * 4u64
@@ -427,20 +443,22 @@ pub fn native_rsx_compute_meshlet_bounds(
         let cy = (min_y + max_y) * 0.5f32
         let cz = (min_z + max_z) * 0.5f32
 
-        let radius: f32 = 0.0f32
+        let max_d2: f32 = 0.0f32
         k = 0u64
         while k < vcount {
             let gv = unique_verts[vo + k].to_u64() * 3u64
             let dx = positions_xyz[gv] - cx
             let dy = positions_xyz[gv + 1u64] - cy
             let dz = positions_xyz[gv + 2u64] - cz
-            let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
-            if dist > radius {
-                radius = dist
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 > max_d2 {
+                max_d2 = d2
             }
             k += 1u64
         }
+        let radius = std.f32.sqrt(max_d2)
 
+        let cache_ok = tcount <= 126u64
         let sum_x: f32 = 0.0f32
         let sum_y: f32 = 0.0f32
         let sum_z: f32 = 0.0f32
@@ -457,6 +475,12 @@ pub fn native_rsx_compute_meshlet_bounds(
             sum_x += nx
             sum_y += ny
             sum_z += nz
+            if cache_ok {
+                let ci = t * 3u64
+                fn_cache[ci] = nx
+                fn_cache[ci + 1u64] = ny
+                fn_cache[ci + 2u64] = nz
+            }
             t += 1u64
         }
         let axis_len_sq = sum_x * sum_x + sum_y * sum_y + sum_z * sum_z
@@ -471,20 +495,33 @@ pub fn native_rsx_compute_meshlet_bounds(
             axis_z = sum_z * inv_len
             let min_dot = std.f32.INFINITY
             t = 0u64
-            while t < tcount {
-                let (nx, ny, nz) = mlt_face_normal(
-                    positions_xyz,
-                    unique_verts,
-                    local_tris,
-                    vo,
-                    to,
-                    t,
-                )
-                let d = nx * axis_x + ny * axis_y + nz * axis_z
-                if d < min_dot {
-                    min_dot = d
+            if cache_ok {
+                while t < tcount {
+                    let ci = t * 3u64
+                    let d = fn_cache[ci] * axis_x +
+                        fn_cache[ci + 1u64] * axis_y +
+                        fn_cache[ci + 2u64] * axis_z
+                    if d < min_dot {
+                        min_dot = d
+                    }
+                    t += 1u64
                 }
-                t += 1u64
+            } else {
+                while t < tcount {
+                    let (nx, ny, nz) = mlt_face_normal(
+                        positions_xyz,
+                        unique_verts,
+                        local_tris,
+                        vo,
+                        to,
+                        t,
+                    )
+                    let d = nx * axis_x + ny * axis_y + nz * axis_z
+                    if d < min_dot {
+                        min_dot = d
+                    }
+                    t += 1u64
+                }
             }
             if min_dot <= 0.0f32 {
                 cutoff = 1.0f32

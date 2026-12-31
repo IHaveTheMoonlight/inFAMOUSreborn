@@ -79,7 +79,138 @@ pub fn native_rsx_quat_trans_to_dualquat_batch(
         return 0i32
     }
 
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let half = std.simd.f32x4.splat(0.5f32)
+    let eps_v = std.simd.f32x4.splat(dqs_k_EPS)
+    let inf_v = std.simd.f32x4.splat(std.f32.INFINITY)
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let b0 = i * 7u64
+        let b1 = b0 + 7u64
+        let b2 = b0 + 14u64
+        let b3 = b0 + 21u64
+        let qx = std.simd.f32x4.from_array([
+            qt7[b0], qt7[b1], qt7[b2], qt7[b3],
+        ])
+        let qy = std.simd.f32x4.from_array([
+            qt7[b0 + 1u64], qt7[b1 + 1u64],
+            qt7[b2 + 1u64], qt7[b3 + 1u64],
+        ])
+        let qz = std.simd.f32x4.from_array([
+            qt7[b0 + 2u64], qt7[b1 + 2u64],
+            qt7[b2 + 2u64], qt7[b3 + 2u64],
+        ])
+        let qw = std.simd.f32x4.from_array([
+            qt7[b0 + 3u64], qt7[b1 + 3u64],
+            qt7[b2 + 3u64], qt7[b3 + 3u64],
+        ])
+        let qlen = std.simd.f32x4.sqrt(std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(qx, qx),
+                    std.simd.f32x4.mul(qy, qy),
+                ),
+                std.simd.f32x4.mul(qz, qz),
+            ),
+            std.simd.f32x4.mul(qw, qw),
+        ))
+        let q_ok = (std.simd.f32x4.abs(qlen) < inf_v) & (qlen >= eps_v)
+        let q_inv = std.simd.f32x4.select(
+            q_ok, std.simd.f32x4.div(one, qlen), zero,
+        )
+        let rx = std.simd.f32x4.select(
+            q_ok, std.simd.f32x4.mul(qx, q_inv), zero,
+        )
+        let ry = std.simd.f32x4.select(
+            q_ok, std.simd.f32x4.mul(qy, q_inv), zero,
+        )
+        let rz = std.simd.f32x4.select(
+            q_ok, std.simd.f32x4.mul(qz, q_inv), zero,
+        )
+        let rw = std.simd.f32x4.select(
+            q_ok, std.simd.f32x4.mul(qw, q_inv), one,
+        )
+
+        let tx_raw = std.simd.f32x4.from_array([
+            qt7[b0 + 4u64], qt7[b1 + 4u64],
+            qt7[b2 + 4u64], qt7[b3 + 4u64],
+        ])
+        let ty_raw = std.simd.f32x4.from_array([
+            qt7[b0 + 5u64], qt7[b1 + 5u64],
+            qt7[b2 + 5u64], qt7[b3 + 5u64],
+        ])
+        let tz_raw = std.simd.f32x4.from_array([
+            qt7[b0 + 6u64], qt7[b1 + 6u64],
+            qt7[b2 + 6u64], qt7[b3 + 6u64],
+        ])
+        let tx = std.simd.f32x4.select(tx_raw == tx_raw, tx_raw, zero)
+        let ty = std.simd.f32x4.select(ty_raw == ty_raw, ty_raw, zero)
+        let tz = std.simd.f32x4.select(tz_raw == tz_raw, tz_raw, zero)
+
+        let dx = std.simd.f32x4.mul(
+            half,
+            std.simd.f32x4.sub(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(tx, rw),
+                    std.simd.f32x4.mul(ty, rz),
+                ),
+                std.simd.f32x4.mul(tz, ry),
+            ),
+        )
+        let dy = std.simd.f32x4.mul(
+            half,
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(std.simd.f32x4.neg(tx), rz),
+                    std.simd.f32x4.mul(ty, rw),
+                ),
+                std.simd.f32x4.mul(tz, rx),
+            ),
+        )
+        let dz = std.simd.f32x4.mul(
+            half,
+            std.simd.f32x4.add(
+                std.simd.f32x4.sub(
+                    std.simd.f32x4.mul(tx, ry),
+                    std.simd.f32x4.mul(ty, rx),
+                ),
+                std.simd.f32x4.mul(tz, rw),
+            ),
+        )
+        let dw = std.simd.f32x4.mul(
+            half,
+            std.simd.f32x4.sub(
+                std.simd.f32x4.sub(
+                    std.simd.f32x4.mul(std.simd.f32x4.neg(tx), rx),
+                    std.simd.f32x4.mul(ty, ry),
+                ),
+                std.simd.f32x4.mul(tz, rz),
+            ),
+        )
+        let rxa = std.simd.f32x4.to_array(rx)
+        let rya = std.simd.f32x4.to_array(ry)
+        let rza = std.simd.f32x4.to_array(rz)
+        let rwa = std.simd.f32x4.to_array(rw)
+        let dxa = std.simd.f32x4.to_array(dx)
+        let dya = std.simd.f32x4.to_array(dy)
+        let dza = std.simd.f32x4.to_array(dz)
+        let dwa = std.simd.f32x4.to_array(dw)
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let ob = (i + k) * 8u64
+            out_dq8[ob] = rxa[k]
+            out_dq8[ob + 1u64] = rya[k]
+            out_dq8[ob + 2u64] = rza[k]
+            out_dq8[ob + 3u64] = rwa[k]
+            out_dq8[ob + 4u64] = dxa[k]
+            out_dq8[ob + 5u64] = dya[k]
+            out_dq8[ob + 6u64] = dza[k]
+            out_dq8[ob + 7u64] = dwa[k]
+            k += 1u64
+        }
+        i += 4u64
+    }
     while i < n {
         let ib = i * 7u64
         let ob = i * 8u64
@@ -275,29 +406,36 @@ pub fn native_rsx_skin_dualquat_4bone_batch(
             std.simd.f32x4.mul(sv3, bd3),
         )
         let qr_arr = std.simd.f32x4.to_array(qr_v)
-        let qd_arr = std.simd.f32x4.to_array(qd_v)
         let qr_x = qr_arr[0]
         let qr_y = qr_arr[1]
         let qr_z = qr_arr[2]
         let qr_w = qr_arr[3]
-        let qd_x = qd_arr[0]
-        let qd_y = qd_arr[1]
-        let qd_z = qd_arr[2]
-        let qd_w = qd_arr[3]
 
         // Normalize the blended dual quaternion by |qr|, falling back to
         // identity when the real part is degenerate or non-finite.
         let qlen = dqs_k_quat_len(qr_x, qr_y, qr_z, qr_w)
         let q_ok = std.f32.is_finite(qlen) && qlen >= dqs_k_EPS
         let q_inv = if q_ok { 1.0f32 / qlen } else { 0.0f32 }
-        let rx = if q_ok { qr_x * q_inv } else { 0.0f32 }
-        let ry = if q_ok { qr_y * q_inv } else { 0.0f32 }
-        let rz = if q_ok { qr_z * q_inv } else { 0.0f32 }
-        let rw = if q_ok { qr_w * q_inv } else { 1.0f32 }
-        let dx = if q_ok { qd_x * q_inv } else { 0.0f32 }
-        let dy = if q_ok { qd_y * q_inv } else { 0.0f32 }
-        let dz = if q_ok { qd_z * q_inv } else { 0.0f32 }
-        let dw = if q_ok { qd_w * q_inv } else { 0.0f32 }
+        let q_ok_v = std.simd.boolx4.splat(q_ok)
+        let q_inv_v = std.simd.f32x4.splat(q_inv)
+        let qr_n = std.simd.f32x4.to_array(std.simd.f32x4.select(
+            q_ok_v,
+            std.simd.f32x4.mul(qr_v, q_inv_v),
+            std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32]),
+        ))
+        let qd_n = std.simd.f32x4.to_array(std.simd.f32x4.select(
+            q_ok_v,
+            std.simd.f32x4.mul(qd_v, q_inv_v),
+            std.simd.f32x4.splat(0.0f32),
+        ))
+        let rx = qr_n[0]
+        let ry = qr_n[1]
+        let rz = qr_n[2]
+        let rw = qr_n[3]
+        let dx = qd_n[0]
+        let dy = qd_n[1]
+        let dz = qd_n[2]
+        let dw = qd_n[3]
 
         // Recover translation: t = 2 * qd * conj(qr).
         let tx = 2.0f32 * (-dw * rx + dx * rw - dy * rz + dz * ry)
@@ -382,15 +520,18 @@ pub fn native_rsx_quat_slerp_batch(
         return 0i32
     }
     let tc = std.f32.clamp(t, 0.0f32, 1.0f32)
-
+    let t_other = 1.0f32 - tc
     let i: u64 = 0u64
     while i < n {
         let ib = i * 4u64
 
-        let ax0 = qa4[ib]
-        let ay0 = qa4[ib + 1u64]
-        let az0 = qa4[ib + 2u64]
-        let aw0 = qa4[ib + 3u64]
+        let a_in = std.simd.f32x4.to_array(
+            std.simd.f32x4.load_slice(qa4, ib),
+        )
+        let ax0 = a_in[0]
+        let ay0 = a_in[1]
+        let az0 = a_in[2]
+        let aw0 = a_in[3]
         let alen = dqs_k_quat_len(ax0, ay0, az0, aw0)
         let a_ok = std.f32.is_finite(alen) && alen >= dqs_k_EPS
         let a_inv = if a_ok { 1.0f32 / alen } else { 0.0f32 }
@@ -399,10 +540,13 @@ pub fn native_rsx_quat_slerp_batch(
         let az = if a_ok { az0 * a_inv } else { 0.0f32 }
         let aw = if a_ok { aw0 * a_inv } else { 1.0f32 }
 
-        let bx0 = qb4[ib]
-        let by0 = qb4[ib + 1u64]
-        let bz0 = qb4[ib + 2u64]
-        let bw0 = qb4[ib + 3u64]
+        let b_in = std.simd.f32x4.to_array(
+            std.simd.f32x4.load_slice(qb4, ib),
+        )
+        let bx0 = b_in[0]
+        let by0 = b_in[1]
+        let bz0 = b_in[2]
+        let bw0 = b_in[3]
         let blen = dqs_k_quat_len(bx0, by0, bz0, bw0)
         let b_ok = std.f32.is_finite(blen) && blen >= dqs_k_EPS
         let b_inv = if b_ok { 1.0f32 / blen } else { 0.0f32 }
@@ -421,10 +565,10 @@ pub fn native_rsx_quat_slerp_batch(
 
         if dot > dqs_k_SLERP_DOT_THRESHOLD {
             // NLERP for near-parallel quaternions.
-            let lx = (1.0f32 - tc) * ax + tc * bx
-            let ly = (1.0f32 - tc) * ay + tc * by
-            let lz = (1.0f32 - tc) * az + tc * bz
-            let lw = (1.0f32 - tc) * aw + tc * bw
+            let lx = t_other * ax + tc * bx
+            let ly = t_other * ay + tc * by
+            let lz = t_other * az + tc * bz
+            let lw = t_other * aw + tc * bw
             let llen = dqs_k_quat_len(lx, ly, lz, lw)
             let l_ok = std.f32.is_finite(llen) && llen >= dqs_k_EPS
             let l_inv = if l_ok { 1.0f32 / llen } else { 0.0f32 }
@@ -436,7 +580,7 @@ pub fn native_rsx_quat_slerp_batch(
             let dot_c = std.f32.clamp(dot, -1.0f32, 1.0f32)
             let theta = std.f32.acos(dot_c)
             let sin_theta = std.f32.sin(theta)
-            let w0 = std.f32.sin((1.0f32 - tc) * theta) / sin_theta
+            let w0 = std.f32.sin(t_other * theta) / sin_theta
             let w1 = std.f32.sin(tc * theta) / sin_theta
             let ox = ax * w0 + bx * w1
             let oy = ay * w0 + by * w1

@@ -212,50 +212,69 @@ pub fn native_rsx_rebase_indices_u16(
 
     // Pass 1: validate every index before writing anything.
     let i: u64 = 0u64
-    while i + 16u64 <= n {
-        let v = std.simd.u16x16.load_slice(idx, i)
-        let ge = v >= base_vec
-        let ok = if restart_en != 0u32 {
-            let is_restart = v == restart_vec
-            ge | is_restart
-        } else {
-            ge
+    if restart_en != 0u32 {
+        while i + 16u64 <= n {
+            let v = std.simd.u16x16.load_slice(idx, i)
+            let ok = (v >= base_vec) | (v == restart_vec)
+            if std.simd.boolx16.bitmask(ok) != 0xFFFFu32 {
+                return -1i32
+            }
+            i += 16u64
         }
-        if std.simd.boolx16.bitmask(ok) != 0xFFFFu32 {
-            return -1i32
+        while i < n {
+            let v = idx[i]
+            if v != restart_idx && v < base_offset {
+                return -1i32
+            }
+            i += 1u64
         }
-        i += 16u64
-    }
-    while i < n {
-        let v = idx[i]
-        let is_restart = restart_en != 0u32 && v == restart_idx
-        if !is_restart && v < base_offset {
-            return -1i32
+    } else {
+        while i + 16u64 <= n {
+            let v = std.simd.u16x16.load_slice(idx, i)
+            if std.simd.boolx16.bitmask(v >= base_vec) != 0xFFFFu32 {
+                return -1i32
+            }
+            i += 16u64
         }
-        i += 1u64
+        while i < n {
+            if idx[i] < base_offset {
+                return -1i32
+            }
+            i += 1u64
+        }
     }
 
     // Pass 2: subtract the base, preserving restart sentinels.
     i = 0u64
-    while i + 16u64 <= n {
-        let v = std.simd.u16x16.load_slice(idx, i)
-        let sub = v - base_vec
-        let out = if restart_en != 0u32 {
+    if restart_en != 0u32 {
+        while i + 16u64 <= n {
+            let v = std.simd.u16x16.load_slice(idx, i)
+            let sub = v - base_vec
             let is_restart = v == restart_vec
-            std.simd.u16x16.select(is_restart, v, sub)
-        } else {
-            sub
+            std.simd.u16x16.store_slice(
+                std.simd.u16x16.select(is_restart, v, sub),
+                mut idx,
+                i,
+            )
+            i += 16u64
         }
-        std.simd.u16x16.store_slice(out, mut idx, i)
-        i += 16u64
-    }
-    while i < n {
-        let v = idx[i]
-        let is_restart = restart_en != 0u32 && v == restart_idx
-        if !is_restart {
-            idx[i] = v - base_offset
+        while i < n {
+            let v = idx[i]
+            if v != restart_idx {
+                idx[i] = v - base_offset
+            }
+            i += 1u64
         }
-        i += 1u64
+    } else {
+        while i + 16u64 <= n {
+            let v = std.simd.u16x16.load_slice(idx, i)
+            std.simd.u16x16.store_slice(v - base_vec, mut idx, i)
+            i += 16u64
+        }
+        while i < n {
+            idx[i] = idx[i] - base_offset
+            i += 1u64
+        }
     }
     count.to_i32()
 }
@@ -315,7 +334,28 @@ pub fn native_rsx_deinterleave_vtx_attrib(
     }
 
     let i: u64 = 0u64
-    if attr_bytes == 16u32 {
+    if stride == ab && off == 0u64 {
+        // Tight source and destination: bulk copy with wide unaligned moves.
+        while i + 32u64 <= total {
+            let v = std.simd.u8x32.load(src, i)
+            std.simd.u8x32.store(v, mut dst, i)
+            i += 32u64
+        }
+        while i + 16u64 <= total {
+            let v = std.simd.u8x16.load(src, i)
+            std.simd.u8x16.store(v, mut dst, i)
+            i += 16u64
+        }
+        while i + 4u64 <= total {
+            let v = std.bytes.load_u32_le(src, i)
+            std.bytes.store_u32_le_slice(mut dst, i, v)
+            i += 4u64
+        }
+        while i < total {
+            dst[i] = src[i]
+            i += 1u64
+        }
+    } else if attr_bytes == 16u32 {
         while i < n {
             let s_off = i * stride + off
             let d_off = i * 16u64

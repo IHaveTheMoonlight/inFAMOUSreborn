@@ -64,7 +64,97 @@ pub fn native_rsx_vel_from_clip_batch(
 
     let half_w = 0.5f32 * vp_w
     let half_h = 0.5f32 * vp_h
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let half_wv = std.simd.f32x4.splat(half_w)
+    let half_hv = std.simd.f32x4.splat(half_h)
+    let max_vel_v = std.simd.f32x4.splat(max_vel_px)
+    let eps_v = std.simd.f32x4.splat(1e-6f32)
+    let inf_v = std.simd.f32x4.splat(std.f32.INFINITY)
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let b0 = i * 4u64
+        let b1 = b0 + 4u64
+        let b2 = b0 + 8u64
+        let b3 = b0 + 12u64
+        let cx = std.simd.f32x4.from_array([
+            cur_clip4[b0], cur_clip4[b1], cur_clip4[b2], cur_clip4[b3],
+        ])
+        let cy = std.simd.f32x4.from_array([
+            cur_clip4[b0 + 1u64], cur_clip4[b1 + 1u64],
+            cur_clip4[b2 + 1u64], cur_clip4[b3 + 1u64],
+        ])
+        let cz = std.simd.f32x4.from_array([
+            cur_clip4[b0 + 2u64], cur_clip4[b1 + 2u64],
+            cur_clip4[b2 + 2u64], cur_clip4[b3 + 2u64],
+        ])
+        let cw = std.simd.f32x4.from_array([
+            cur_clip4[b0 + 3u64], cur_clip4[b1 + 3u64],
+            cur_clip4[b2 + 3u64], cur_clip4[b3 + 3u64],
+        ])
+        let px = std.simd.f32x4.from_array([
+            prev_clip4[b0], prev_clip4[b1], prev_clip4[b2], prev_clip4[b3],
+        ])
+        let py = std.simd.f32x4.from_array([
+            prev_clip4[b0 + 1u64], prev_clip4[b1 + 1u64],
+            prev_clip4[b2 + 1u64], prev_clip4[b3 + 1u64],
+        ])
+        let pz = std.simd.f32x4.from_array([
+            prev_clip4[b0 + 2u64], prev_clip4[b1 + 2u64],
+            prev_clip4[b2 + 2u64], prev_clip4[b3 + 2u64],
+        ])
+        let pw = std.simd.f32x4.from_array([
+            prev_clip4[b0 + 3u64], prev_clip4[b1 + 3u64],
+            prev_clip4[b2 + 3u64], prev_clip4[b3 + 3u64],
+        ])
+
+        let not_nan = (cx == cx) & (cy == cy) & (cz == cz) & (cw == cw) &
+            (px == px) & (py == py) & (pz == pz) & (pw == pw)
+        let valid_in = not_nan &
+            (std.simd.f32x4.abs(cw) >= eps_v) &
+            (std.simd.f32x4.abs(pw) >= eps_v)
+
+        let cur_x = std.simd.f32x4.div(cx, cw)
+        let cur_y = std.simd.f32x4.div(cy, cw)
+        let prev_x = std.simd.f32x4.div(px, pw)
+        let prev_y = std.simd.f32x4.div(py, pw)
+        let vx = std.simd.f32x4.mul(
+            std.simd.f32x4.sub(cur_x, prev_x), half_wv,
+        )
+        let vy = std.simd.f32x4.mul(
+            std.simd.f32x4.sub(prev_y, cur_y), half_hv,
+        )
+        let finite_v = (std.simd.f32x4.abs(vx) < inf_v) &
+            (std.simd.f32x4.abs(vy) < inf_v)
+        let speed = std.simd.f32x4.sqrt(std.simd.f32x4.add(
+            std.simd.f32x4.mul(vx, vx),
+            std.simd.f32x4.mul(vy, vy),
+        ))
+        let over = speed > max_vel_v
+        let scale = std.simd.f32x4.div(max_vel_v, speed)
+        let ox = std.simd.f32x4.select(
+            over, std.simd.f32x4.mul(vx, scale), vx,
+        )
+        let oy = std.simd.f32x4.select(
+            over, std.simd.f32x4.mul(vy, scale), vy,
+        )
+        let keep = valid_in & finite_v
+        let rx = std.simd.f32x4.to_array(
+            std.simd.f32x4.select(keep, ox, zero),
+        )
+        let ry = std.simd.f32x4.to_array(
+            std.simd.f32x4.select(keep, oy, zero),
+        )
+        let o0 = i * 2u64
+        out_vel2[o0] = rx[0]
+        out_vel2[o0 + 1u64] = ry[0]
+        out_vel2[o0 + 2u64] = rx[1]
+        out_vel2[o0 + 3u64] = ry[1]
+        out_vel2[o0 + 4u64] = rx[2]
+        out_vel2[o0 + 5u64] = ry[2]
+        out_vel2[o0 + 6u64] = rx[3]
+        out_vel2[o0 + 7u64] = ry[3]
+        i += 4u64
+    }
     while i < n {
         let base = i * 4u64
         let cx = cur_clip4[base]
@@ -171,6 +261,36 @@ pub fn native_rsx_vel_tile_max_16x16(
             while y < y1 {
                 let row = y * w
                 let x = x0
+                while x + 4u64 <= x1 {
+                    let off = (row + x) * 2u64
+                    let vx = std.simd.f32x4.from_array([
+                        vel2[off], vel2[off + 2u64],
+                        vel2[off + 4u64], vel2[off + 6u64],
+                    ])
+                    let vy = std.simd.f32x4.from_array([
+                        vel2[off + 1u64], vel2[off + 3u64],
+                        vel2[off + 5u64], vel2[off + 7u64],
+                    ])
+                    let mag = std.simd.f32x4.add(
+                        std.simd.f32x4.mul(vx, vx),
+                        std.simd.f32x4.mul(vy, vy),
+                    )
+                    let valid = (vx == vx) & (vy == vy)
+                    let va = std.simd.f32x4.to_array(vx)
+                    let vb = std.simd.f32x4.to_array(vy)
+                    let vm = std.simd.f32x4.to_array(mag)
+                    let vk: u64 = 0u64
+                    while vk < 4u64 {
+                        if std.simd.boolx4.lane(valid, vk) &&
+                            vm[vk] > best_mag {
+                            best_mag = vm[vk]
+                            best_vx = va[vk]
+                            best_vy = vb[vk]
+                        }
+                        vk += 1u64
+                    }
+                    x += 4u64
+                }
                 while x < x1 {
                     let off = (row + x) * 2u64
                     let vx = vel2[off]
@@ -196,6 +316,27 @@ pub fn native_rsx_vel_tile_max_16x16(
         ty += 1u64
     }
     total_tiles.to_i32()
+}
+
+// Update (best_vx, best_vy, best_mag) with one neighbor tile, ignoring NaN.
+@inline(always)
+@overflow(wrap)
+priv fn mbl_tile_pick(
+    tile_vel2: [f32],
+    off: u64,
+    best_vx_in: f32,
+    best_vy_in: f32,
+    best_mag_in: f32,
+) -> (f32, f32, f32) {
+    let vx = tile_vel2[off]
+    let vy = tile_vel2[off + 1u64]
+    if !std.f32.is_nan(vx) && !std.f32.is_nan(vy) {
+        let mag = vx * vx + vy * vy
+        if mag > best_mag_in {
+            return (vx, vy, mag)
+        }
+    }
+    (best_vx_in, best_vy_in, best_mag_in)
 }
 
 // ----------------------------------------------------------------------------
@@ -236,44 +377,81 @@ pub fn native_rsx_vel_tile_neighbor_max_3x3(
 
     let ty: u64 = 0u64
     while ty < ty_count {
+        let y_prev = if ty == 0u64 { 0u64 } else { ty - 1u64 }
+        let y_next = if ty + 1u64 >= ty_count { ty_count - 1u64 } else { ty + 1u64 }
+        let row_prev = y_prev * tx_count
+        let row_mid = ty * tx_count
+        let row_next = y_next * tx_count
         let tx: u64 = 0u64
         while tx < tx_count {
+            let x_prev = if tx == 0u64 { 0u64 } else { tx - 1u64 }
+            let x_next = if tx + 1u64 >= tx_count { tx_count - 1u64 } else { tx + 1u64 }
             let best_vx = 0.0f32
             let best_vy = 0.0f32
             let best_mag = -1.0f32
-            let dy: u32 = 0u32
-            while dy < 3u32 {
-                let ny = if ty == 0u64 && dy == 0u32 {
-                    0u64
-                } else if ty + 1u64 >= ty_count && dy == 2u32 {
-                    ty_count - 1u64
-                } else {
-                    ty + dy.to_u64() - 1u64
-                }
-                let dx: u32 = 0u32
-                while dx < 3u32 {
-                    let nx = if tx == 0u64 && dx == 0u32 {
-                        0u64
-                    } else if tx + 1u64 >= tx_count && dx == 2u32 {
-                        tx_count - 1u64
-                    } else {
-                        tx + dx.to_u64() - 1u64
-                    }
-                    let off = (ny * tx_count + nx) * 2u64
-                    let vx = tile_vel2[off]
-                    let vy = tile_vel2[off + 1u64]
-                    if !std.f32.is_nan(vx) && !std.f32.is_nan(vy) {
-                        let mag = vx * vx + vy * vy
-                        if mag > best_mag {
-                            best_mag = mag
-                            best_vx = vx
-                            best_vy = vy
-                        }
-                    }
-                    dx += 1u32
-                }
-                dy += 1u32
-            }
+            let (vx0, vy0, m0) = mbl_tile_pick(
+                tile_vel2, (row_prev + x_prev) * 2u64,
+                best_vx, best_vy, best_mag,
+            )
+            best_vx = vx0
+            best_vy = vy0
+            best_mag = m0
+            let (vx1, vy1, m1) = mbl_tile_pick(
+                tile_vel2, (row_prev + tx) * 2u64,
+                best_vx, best_vy, best_mag,
+            )
+            best_vx = vx1
+            best_vy = vy1
+            best_mag = m1
+            let (vx2, vy2, m2) = mbl_tile_pick(
+                tile_vel2, (row_prev + x_next) * 2u64,
+                best_vx, best_vy, best_mag,
+            )
+            best_vx = vx2
+            best_vy = vy2
+            best_mag = m2
+            let (vx3, vy3, m3) = mbl_tile_pick(
+                tile_vel2, (row_mid + x_prev) * 2u64,
+                best_vx, best_vy, best_mag,
+            )
+            best_vx = vx3
+            best_vy = vy3
+            best_mag = m3
+            let (vx4, vy4, m4) = mbl_tile_pick(
+                tile_vel2, (row_mid + tx) * 2u64,
+                best_vx, best_vy, best_mag,
+            )
+            best_vx = vx4
+            best_vy = vy4
+            best_mag = m4
+            let (vx5, vy5, m5) = mbl_tile_pick(
+                tile_vel2, (row_mid + x_next) * 2u64,
+                best_vx, best_vy, best_mag,
+            )
+            best_vx = vx5
+            best_vy = vy5
+            best_mag = m5
+            let (vx6, vy6, m6) = mbl_tile_pick(
+                tile_vel2, (row_next + x_prev) * 2u64,
+                best_vx, best_vy, best_mag,
+            )
+            best_vx = vx6
+            best_vy = vy6
+            best_mag = m6
+            let (vx7, vy7, m7) = mbl_tile_pick(
+                tile_vel2, (row_next + tx) * 2u64,
+                best_vx, best_vy, best_mag,
+            )
+            best_vx = vx7
+            best_vy = vy7
+            best_mag = m7
+            let (vx8, vy8, m8) = mbl_tile_pick(
+                tile_vel2, (row_next + x_next) * 2u64,
+                best_vx, best_vy, best_mag,
+            )
+            best_vx = vx8
+            best_vy = vy8
+            best_mag = m8
             let o = (ty * tx_count + tx) * 2u64
             out_dilated2[o] = best_vx
             out_dilated2[o + 1u64] = best_vy

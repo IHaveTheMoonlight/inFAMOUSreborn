@@ -84,7 +84,7 @@ static inline const char* guest_cstr(const void* p)
     return (ea && vm_base) ? (const char*)(vm_base + ea) : NULL;
 }
 
-static inline void dialog_copy_str(char* dst, size_t cap, const char* src)
+static DIALOG_NOINLINE void dialog_copy_str(char* dst, size_t cap, const char* src)
 {
     if (!cap) return;
     const size_t max = cap - 1;
@@ -175,7 +175,25 @@ static inline int dialog_overlay_active(void) { return 0; }
 static inline void dialog_close_overlay_active(void) { }
 #endif
 
+/* Shared Close/Abort teardown: both stop the dialog, drop any overlay and
+ * queue the title callback with their respective button result. */
+static DIALOG_NOINLINE s32 dialog_dismiss(s32 result)
+{
+    if (!dialog_is_open())
+        return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED;
 
+    dialog_set_open(0);
+    s_nobutton_deadline = 0;
+    if (dialog_overlay_active())
+        dialog_close_overlay_active();
+
+    if (s_callback) {
+        CellMsgDialogCallback cb = s_callback;
+        s_callback = NULL;
+        return queue_dialog_callback(cb, result, s_userdata);
+    }
+    return CELL_OK;
+}
 
 static int32_t s_nobutton_grace_ms = -1;
 static DIALOG_COLD unsigned nobutton_grace_ms_init(void)
@@ -209,9 +227,12 @@ static ProgressBarState s_progress[MAX_PROGRESS_BARS];
  * API implementations
  * -----------------------------------------------------------------------*/
 
-static inline unsigned char ascii_lower(unsigned char c)
+/* All needles passed here are lowercase ASCII words.  OR-ing bit 5 folds
+ * 'A'..'Z' onto 'a'..'z' and leaves lowercase letters and spaces unchanged;
+ * bytes >= 0x80 keep the high bit and can never match an ASCII needle. */
+static inline unsigned char ascii_fold(unsigned char c)
 {
-    return (unsigned char)((c >= 'A' && c <= 'Z') ? (c + 32) : c);
+    return (unsigned char)(c | 0x20u);
 }
 
 static DIALOG_COLD void dialog_log_already_open(void)
@@ -219,16 +240,16 @@ static DIALOG_COLD void dialog_log_already_open(void)
     printf("[cellMsgDialog] WARNING: dialog already open, closing previous\n");
 }
 
-static int ascii_contains_ci(const char* msg, const char* needle, size_t n)
+static DIALOG_NOINLINE int ascii_contains_ci(const char* msg, const char* needle, size_t n)
 {
     if (!msg) return 0;
     if (!n) return msg[0] != '\0';
     const unsigned char first = (unsigned char)needle[0];
     for (const char* p = msg; *p; p++) {
-        if (ascii_lower((unsigned char)*p) != first) continue;
+        if (ascii_fold((unsigned char)*p) != first) continue;
         size_t i = 1;
         while (i < n && p[i] &&
-               (unsigned char)ascii_lower((unsigned char)p[i]) == (unsigned char)needle[i])
+               (unsigned char)ascii_fold((unsigned char)p[i]) == (unsigned char)needle[i])
             i++;
         if (i == n) return 1;
     }
@@ -524,45 +545,13 @@ s32 cellMsgDialogOpenErrorCode(u32 errorCode, CellMsgDialogCallback callback,
 s32 cellMsgDialogClose(float delayMs)
 {
     printf("[cellMsgDialog] Close(delay=%.1f ms)\n", delayMs);
-
-    if (!dialog_is_open()) {
-        return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED;
-    }
-
-    dialog_set_open(0);
-    s_nobutton_deadline = 0;
-    if (dialog_overlay_active())
-        dialog_close_overlay_active();
-
-    if (s_callback) {
-        CellMsgDialogCallback cb = s_callback;
-        s_callback = NULL;
-        return queue_dialog_callback(cb, CELL_MSGDIALOG_BUTTON_NONE, s_userdata);
-    }
-
-    return CELL_OK;
+    return dialog_dismiss(CELL_MSGDIALOG_BUTTON_NONE);
 }
 
 s32 cellMsgDialogAbort(void)
 {
     printf("[cellMsgDialog] Abort()\n");
-
-    if (!dialog_is_open()) {
-        return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED;
-    }
-
-    dialog_set_open(0);
-    s_nobutton_deadline = 0;
-    if (dialog_overlay_active())
-        dialog_close_overlay_active();
-
-    if (s_callback) {
-        CellMsgDialogCallback cb = s_callback;
-        s_callback = NULL;
-        return queue_dialog_callback(cb, CELL_MSGDIALOG_BUTTON_ESCAPE, s_userdata);
-    }
-
-    return CELL_OK;
+    return dialog_dismiss(CELL_MSGDIALOG_BUTTON_ESCAPE);
 }
 
 s32 cellMsgDialogProgressBarSetMsg(u32 progressBarIndex, const char* msgString)

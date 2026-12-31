@@ -146,7 +146,7 @@ static inline void intr_store_guest32_fast(uint32_t ea, u32 val)
 
 /* Tags */
 
-static inline s32 intr_tag_create_impl(sys_interrupt_tag_t* tag, u32 classId)
+static INTR_NOINLINE s32 intr_tag_create_impl(sys_interrupt_tag_t* tag, u32 classId)
 {
     (void)classId;
     if (!tag) return (s32)CELL_INTERRUPT_ERROR_INVAL;
@@ -171,7 +171,7 @@ static inline s32 intr_tag_create_impl(sys_interrupt_tag_t* tag, u32 classId)
     }
 }
 
-static inline s32 intr_tag_destroy_impl(sys_interrupt_tag_t tag)
+static INTR_NOINLINE s32 intr_tag_destroy_impl(sys_interrupt_tag_t tag)
 {
     if (tag >= SYS_INTERRUPT_TAG_MAX)
         return (s32)CELL_INTERRUPT_ERROR_NOT_FOUND;
@@ -214,7 +214,7 @@ s32 sys_interrupt_tag_destroy(sys_interrupt_tag_t tag)
 
 /* Interrupt threads */
 
-static inline s32 intr_thread_establish_impl(sys_interrupt_thread_handle_t* handle,
+static INTR_NOINLINE s32 intr_thread_establish_impl(sys_interrupt_thread_handle_t* handle,
                                               sys_interrupt_tag_t tag,
                                               u64 intrthread, u64 arg)
 {
@@ -245,7 +245,7 @@ static inline s32 intr_thread_establish_impl(sys_interrupt_thread_handle_t* hand
     }
 }
 
-static inline s32 intr_thread_disestablish_impl(sys_interrupt_thread_handle_t handle)
+static INTR_NOINLINE s32 intr_thread_disestablish_impl(sys_interrupt_thread_handle_t handle)
 {
     if (handle >= SYS_INTERRUPT_THREAD_MAX)
         return (s32)CELL_INTERRUPT_ERROR_NOT_FOUND;

@@ -10,6 +10,7 @@
 #  include <windows.h>
 #  include <intrin.h>
 #  define SYSMOD_COLD     __declspec(noinline)
+#  define SYSMOD_NOINLINE __declspec(noinline)
 #  define SYSMOD_LIKELY(x)   (x)
 #  define SYSMOD_UNLIKELY(x) (x)
 #  define SYSMOD_ALIGN64 __declspec(align(64))
@@ -23,6 +24,7 @@ static __forceinline u32 sysmodule_fetch_and32(volatile u32* p, u32 v) {
 }
 #else
 #  define SYSMOD_COLD     __attribute__((noinline, cold))
+#  define SYSMOD_NOINLINE __attribute__((noinline))
 #  define SYSMOD_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define SYSMOD_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define SYSMOD_ALIGN64 __attribute__((aligned(64)))
@@ -53,18 +55,16 @@ static inline u32 sysmodule_fetch_and32(volatile u32* p, u32 v) {
 #define SYSMODULE_BITMAP_WORDS ((2 * CELL_SYSMODULE_MAX_ID + 31) / 32)
 static SYSMOD_ALIGN64 u32 s_module_loaded_bits[SYSMODULE_BITMAP_WORDS];
 
-/* Resolve a module id to its bitmap word and bit mask in one step. Returns 0
+/* Resolve a module id to its bitmap word and bit mask in one step. The two
+ * valid ranges map to slots 0..0x1FF with one subtract and one bounds check
+ * (anything in the 0x01xx..0xEFxx gap underflows to a huge slot). Returns 0
  * for an unknown id (neither the core 0x00xx nor the 0xF0xx range). */
 static inline u32 sysmodule_lookup(u16 id, u32* word_index)
 {
-    u32 slot;
-    if (SYSMOD_LIKELY(id < CELL_SYSMODULE_MAX_ID)) {
-        slot = id;
-    } else {
-        const u32 ext = (u32)id - 0xF000u;
-        if (SYSMOD_UNLIKELY(ext >= CELL_SYSMODULE_MAX_ID)) return 0;
-        slot = (u32)CELL_SYSMODULE_MAX_ID + ext;
-    }
+    u32 slot = id;
+    if (id >= CELL_SYSMODULE_MAX_ID)
+        slot = (u32)id - (0xF000u - CELL_SYSMODULE_MAX_ID);
+    if (SYSMOD_UNLIKELY(slot >= 2u * CELL_SYSMODULE_MAX_ID)) return 0;
     *word_index = slot >> 5;
     return 1u << (slot & 31u);
 }
@@ -159,7 +159,7 @@ static SYSMOD_COLD void sysmodule_log_is_loaded(u16 id)
 s32 cellSysmoduleInitialize(void) { return CELL_OK; }
 s32 cellSysmoduleFinalize(void)   { return CELL_OK; }
 
-static inline s32 sysmodule_load_impl(u16 id)
+static SYSMOD_NOINLINE s32 sysmodule_load_impl(u16 id)
 {
     u32 word;
     const u32 bit = sysmodule_lookup(id, &word);
@@ -170,7 +170,7 @@ static inline s32 sysmodule_load_impl(u16 id)
     return CELL_OK;  /* Already loaded also returns CELL_OK (some games treat DUPLICATED as fatal) */
 }
 
-static inline s32 sysmodule_unload_impl(u16 id)
+static SYSMOD_NOINLINE s32 sysmodule_unload_impl(u16 id)
 {
     u32 word;
     const u32 bit = sysmodule_lookup(id, &word);
@@ -184,7 +184,7 @@ static inline s32 sysmodule_unload_impl(u16 id)
     return CELL_OK;
 }
 
-static inline s32 sysmodule_is_loaded_impl(u16 id)
+static SYSMOD_NOINLINE s32 sysmodule_is_loaded_impl(u16 id)
 {
     u32 word;
     const u32 bit = sysmodule_lookup(id, &word);

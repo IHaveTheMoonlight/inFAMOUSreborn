@@ -65,38 +65,37 @@ static inline int game_log_verbose(void)
     return v;
 }
 
-static inline void game_copy_bytes(char* dst, const char* src, size_t n)
-{
-    for (size_t i = 0; i < n; i++) dst[i] = src[i];
-}
-
-static inline size_t game_copy_path(char* dst, size_t cap,
-                                    const char* p0, size_t l0,
-                                    const char* p1, size_t l1,
-                                    const char* p2, size_t l2)
+/* Path assembly is setup/boot work, never a per-frame path.  Keep one
+ * out-of-line implementation so the entry points stay small; memcpy lets the
+ * compiler lower each bounded segment to the best copy sequence for the
+ * target (SSE2/AVX/NEON/portable scalar) instead of three byte loops. */
+static GAME_NOINLINE size_t game_copy_path(char* dst, size_t cap,
+                                           const char* p0, size_t l0,
+                                           const char* p1, size_t l1,
+                                           const char* p2, size_t l2)
 {
     if (!cap) return 0;
     size_t pos = 0;
     size_t rem = cap - 1;
     if (l0 > rem) l0 = rem;
-    if (l0) { game_copy_bytes(dst + pos, p0, l0); pos += l0; rem -= l0; }
+    if (l0) { memcpy(dst, p0, l0); pos = l0; rem -= l0; }
     if (l1 > rem) l1 = rem;
-    if (l1) { game_copy_bytes(dst + pos, p1, l1); pos += l1; rem -= l1; }
+    if (l1) { memcpy(dst + pos, p1, l1); pos += l1; rem -= l1; }
     if (l2 > rem) l2 = rem;
-    if (l2) { game_copy_bytes(dst + pos, p2, l2); pos += l2; }
+    if (l2) { memcpy(dst + pos, p2, l2); pos += l2; }
     dst[pos] = '\0';
     return pos;
 }
 
-static inline size_t game_copy_str(char* dst, size_t cap, const char* src)
+/* String copies are short host/guest field copies; keep the common path
+ * out-of-line so every caller does not grow its own byte-copy loop and
+ * use the C library's portable strnlen/memcpy lowering. */
+static GAME_NOINLINE size_t game_copy_str(char* dst, size_t cap, const char* src)
 {
     if (!cap) return 0;
     const size_t max = cap - 1;
-    size_t n = 0;
-    while (n < max && src[n]) {
-        dst[n] = src[n];
-        n++;
-    }
+    const size_t n = strnlen(src, max);
+    if (n) memcpy(dst, src, n);
     dst[n] = '\0';
     return n;
 }
@@ -112,11 +111,27 @@ static inline int game_guest_store_needs_slow(uint32_t ea)
            ppu_mem_coh_maybe_(ea);
 }
 
-static inline void game_guest_store32_fast(uint32_t ea, u32 val)
+static inline void game_guest_store32_fast_base(uint8_t* base, uint32_t ea, u32 val)
 {
-    uint8_t* const base = vm_base;
     const u32 raw = ps3_bswap32(val);
     memcpy(base + ea, &raw, 4);
+}
+
+static inline void game_guest_store32_fast(uint32_t ea, u32 val)
+{
+    game_guest_store32_fast_base(vm_base, ea, val);
+}
+
+/* Marshals a group of fields that share one gate snapshot (used by the
+ * scratch-struct callbacks); every field still takes the coherence gate so
+ * watch/SPU reservation semantics match individual vm_write32 calls. */
+static inline void game_guest_store32_gated(uint8_t* base, u32 gate,
+                                            uint32_t ea, u32 val)
+{
+    if (GAME_UNLIKELY(gate != 0u || ppu_mem_coh_maybe_(ea)))
+        vm_write32_slow_(ea, val);
+    else
+        game_guest_store32_fast_base(base, ea, val);
 }
 
 static inline void game_write_size_ea(uint32_t ea, u32 free_kb)
@@ -286,9 +301,7 @@ static int dir_exists(const char* path);
 static GAME_NOINLINE void ensure_dirs_create(const char* path)
 {
     char tmp[CELL_GAME_PATH_MAX];
-    size_t len = strnlen(path, sizeof(tmp) - 1);
-    memcpy(tmp, path, len);
-    tmp[len] = '\0';
+    game_copy_str(tmp, sizeof tmp, path);
 
     for (char* p = tmp + 1; *p; p++) {
         if (*p == '/' || *p == '\\') {
@@ -327,9 +340,7 @@ static s32 content_free_kb(void)
 {
     char path[CELL_GAME_PATH_MAX];
     const char* base = s_content_path[0] ? s_content_path : ".";
-    size_t len = strnlen(base, sizeof(path) - 1);
-    memcpy(path, base, len);
-    path[len] = '\0';
+    size_t len = game_copy_str(path, sizeof path, base);
     for (;;) {
 #ifdef _WIN32
         ULARGE_INTEGER available;
@@ -416,9 +427,7 @@ const char* cellGame_get_title(void)
 void cellGame_set_content_path(const char* path)
 {
     if (!path) return;
-    s_content_path_len = strnlen(path, sizeof(s_content_path) - 1);
-    memcpy(s_content_path, path, s_content_path_len);
-    s_content_path[s_content_path_len] = '\0';
+    s_content_path_len = game_copy_str(s_content_path, sizeof s_content_path, path);
     GAME_STORE_REL32(&s_content_path_state, 2);   /* explicit override beats content_root() init */
 }
 
@@ -596,9 +605,15 @@ s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
     uint32_t attr_ea = (uint32_t)(uintptr_t)attributes;
     uint32_t size_ea = (uint32_t)(uintptr_t)size;
     uint32_t dir_ea  = (uint32_t)(uintptr_t)dirName;
+    uint8_t* const base = vm_base;
 
-    if (type_ea) vm_write32(type_ea, (uint32_t)s_game_type);
-    if (attr_ea) vm_write32(attr_ea, 0);
+    if (type_ea || attr_ea) {
+        const u32 gate = g_ww_hi | (u32)g_resv_store_active;
+        if (type_ea)
+            game_guest_store32_gated(base, gate, type_ea, (uint32_t)s_game_type);
+        if (attr_ea)
+            game_guest_store32_gated(base, gate, attr_ea, 0);
+    }
 
     if (size_ea)
         game_write_size_ea(size_ea, (u32)content_free_kb());
@@ -606,8 +621,7 @@ s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
     if (dir_ea) {
         size_t len = tlen;
         if (len > CELL_GAME_DIRNAME_SIZE - 1) len = CELL_GAME_DIRNAME_SIZE - 1;
-        memcpy(vm_base + dir_ea, s_title_id, len);
-        vm_base[dir_ea + len] = '\0';
+        game_copy_str((char*)(base + dir_ea), len + 1, s_title_id);
     }
 
     s_boot_checked = 1;
@@ -819,27 +833,29 @@ static s32 gamedata_stat_callback(const char* tag, u32 version, uint32_t dir_ea,
         return CELL_GAMEDATA_CBRESULT_OK;
 
     /* Guest scratch for the 3 callback structs: CBResult(0x18)/StatGet(0xBE8)/StatSet(0x0C). */
+    uint8_t* const base = vm_base;
+    const u32 gate = g_ww_hi | (u32)g_resv_store_active;
     uint32_t cb  = GAMEDATA_CB_BASE;
     uint32_t get = cb + 0x20;
     uint32_t set = get + 0xC00;
-    memset(vm_base + cb, 0, (set + 0x20) - cb);
+    memset(base + cb, 0, (set + 0x20) - cb);
 
     /* CellGameDataStatGet (offsets per SDK, RPCS3-verified). */
-    vm_write32(get + 0x000, (u32)content_free_kb());
-    vm_write32(get + 0x004, is_new_data);                            /* isNewData = 0 (data exists) */
+    game_guest_store32_gated(base, gate, get + 0x000, (u32)content_free_kb());
+    game_guest_store32_gated(base, gate, get + 0x004, is_new_data);       /* isNewData = 0 (data exists) */
     size_t dlen = strlen(dir);
-    game_copy_path((char*)(vm_base + get + 0x008), 96,
+    game_copy_path((char*)(base + get + 0x008), 96,
                    "/dev_hdd0/game/", 15, dir, dlen, NULL, 0);          /* contentInfoPath */
-    game_copy_path((char*)(vm_base + get + 0x427), 96,
+    game_copy_path((char*)(base + get + 0x427), 96,
                    "/dev_hdd0/game/", 15, dir, dlen, "/USRDIR", 7);    /* gameDataPath */
-    vm_write32(get + 0xB9C, 0xFFFFFFFFu);                  /* sizeKB = NOTCALC (-1) */
-    vm_write32(get + 0xBA0, 0);                            /* sysSizeKB */
+    game_guest_store32_gated(base, gate, get + 0xB9C, 0xFFFFFFFFu);     /* sizeKB = NOTCALC (-1) */
+    game_guest_store32_gated(base, gate, get + 0xBA0, 0);               /* sysSizeKB */
     /* getParam (CellGameDataSystemFileParam @0x860): title / titleId / dataVersion / attribute. */
     uint32_t gp = get + 0x860;
-    game_copy_str((char*)(vm_base + gp + 0x000), 128, s_title);
-    game_copy_str((char*)(vm_base + gp + 0xA80), 10,  dir);            /* titleId = dir (e.g. BLUS30443) */
-    game_copy_str((char*)(vm_base + gp + 0xA8C), 6,   s_app_ver);      /* dataVersion */
-    vm_write32(gp + 0xA98, 0);                                      /* attribute = CELL_GAMEDATA_ATTR_NORMAL */
+    game_copy_str((char*)(base + gp + 0x000), 128, s_title);
+    game_copy_str((char*)(base + gp + 0xA80), 10,  dir);            /* titleId = dir (e.g. BLUS30443) */
+    game_copy_str((char*)(base + gp + 0xA8C), 6,   s_app_ver);      /* dataVersion */
+    game_guest_store32_gated(base, gate, gp + 0xA98, 0);            /* attribute = CELL_GAMEDATA_ATTR_NORMAL */
 
     /* StatSet left zeroed (setParam = NULL: callback chooses whether to modify). */
 

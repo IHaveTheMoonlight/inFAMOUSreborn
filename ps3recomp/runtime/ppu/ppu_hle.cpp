@@ -596,13 +596,14 @@ struct HleFastCacheEntry {
     const char* name;
 };
 static_assert(sizeof(HleFastCacheEntry) == 32, "HleFastCacheEntry must stay compact");
-static inline const HleFastCacheEntry* hle_ht_lookup_cached(const HleFastTable* tab,
-                                                           uint32_t gen, uint32_t nid)
+alignas(64) static thread_local HleFastCacheEntry s_hle_nid_cache[HLE_NID_CACHE_WAYS];
+/* Non-way-0 hits (promoted to way 0) and shared-table misses. Out of line so
+ * the hot dispatch only compares way 0 and stays frameless/spill-free. */
+HLE_NOINLINE static const HleFastCacheEntry* hle_ht_lookup_cached(const HleFastTable* tab,
+                                                                 uint32_t gen, uint32_t nid)
 {
-    alignas(64) static thread_local HleFastCacheEntry s_cache[HLE_NID_CACHE_WAYS];
-    HleFastCacheEntry* const c = s_cache;
+    HleFastCacheEntry* const c = s_hle_nid_cache;
     const uint64_t key = ((uint64_t)gen << 32) | nid;
-    if (__builtin_expect(c[0].key == key, 1)) return &c[0];
     if (c[1].key == key) {
         HleFastCacheEntry t = c[1]; c[1] = c[0]; c[0] = t;
         return &c[0];
@@ -1563,6 +1564,30 @@ HLE_NOINLINE static void ps3_hle_call_fast(ppu_context* ctx, void* ra, uint32_t 
     if (rec_inflight) g_hle_inflight[t] = nullptr;
 }
 
+/* L1-cache miss / non-way-0 tail of ps3_hle_call. Out of line so the common
+ * way-0 hit in ps3_hle_call is a frameless tail-jump with no spills. */
+HLE_NOINLINE static void ps3_hle_call_cached(uint32_t nid, ppu_context* ctx, void* ra, uint64_t pub)
+{
+    const HleFastTable* tab = &s_hle_ht_buf[(pub >> 2) & 1u];
+    const HleFastCacheEntry* e = hle_ht_lookup_cached(tab, (uint32_t)(pub >> 32), nid);
+    if (__builtin_expect(e == nullptr, 0)) {
+        ps3_hle_call_slow(nid, ctx, ra);
+        return;
+    }
+    const uint32_t kind = e->kind;
+    if (__builtin_expect((kind - 1u) > 2u, 0)) {   /* empty (0) or force-slow (4) */
+        ps3_hle_call_slow(nid, ctx, ra);
+        return;
+    }
+    void* const fn_ptr = e->fn;
+    const char* const name = e->name;
+    if (__builtin_expect(!s_fz_off, 0)) {
+        ps3_hle_call_ent_fz(nid, ctx, ra, kind, fn_ptr, name);
+        return;
+    }
+    ps3_hle_call_fast(ctx, ra, kind, fn_ptr, name);
+}
+
 extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
 {
     void* const ra = __builtin_return_address(0);
@@ -1584,19 +1609,18 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
         ps3_hle_call_lwm_fast_path(nid, ctx, ra);
         return;
     }
-    const HleFastTable* tab = &s_hle_ht_buf[(pub >> 2) & 1u];
-    const HleFastCacheEntry* e = hle_ht_lookup_cached(tab, (uint32_t)(pub >> 32), nid);
-    if (__builtin_expect(e == nullptr, 0)) {
-        ps3_hle_call_slow(nid, ctx, ra);
+    const uint64_t key = ((uint64_t)(uint32_t)(pub >> 32) << 32) | nid;
+    if (__builtin_expect(s_hle_nid_cache[0].key != key, 0)) {
+        ps3_hle_call_cached(nid, ctx, ra, pub);
         return;
     }
-    const uint32_t kind = e->kind;
+    const uint32_t kind = s_hle_nid_cache[0].kind;
     if (__builtin_expect((kind - 1u) > 2u, 0)) {   /* empty (0) or force-slow (4) */
         ps3_hle_call_slow(nid, ctx, ra);
         return;
     }
-    void* const fn_ptr = e->fn;
-    const char* const name = e->name;
+    void* const fn_ptr = s_hle_nid_cache[0].fn;
+    const char* const name = s_hle_nid_cache[0].name;
     if (__builtin_expect(!s_fz_off, 0)) {
         ps3_hle_call_ent_fz(nid, ctx, ra, kind, fn_ptr, name);
         return;

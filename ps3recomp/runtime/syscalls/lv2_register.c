@@ -761,6 +761,24 @@ static inline uint32_t lv2_ctz32(uint32_t x)
     return (uint32_t)__builtin_ctz(x);
 #endif
 }
+static inline uint32_t lv2_ctz64(uint64_t x)
+{
+#if defined(_MSC_VER)
+#  if defined(_M_X64) || defined(_M_ARM64)
+    unsigned long i;
+    _BitScanForward64(&i, x);
+    return (uint32_t)i;
+#  else
+    const uint32_t lo = (uint32_t)x;
+    unsigned long i;
+    if (lo) { _BitScanForward(&i, lo); return (uint32_t)i; }
+    _BitScanForward(&i, (uint32_t)(x >> 32));
+    return (uint32_t)(i + 32u);
+#  endif
+#else
+    return (uint32_t)__builtin_ctzll(x);
+#endif
+}
 
 /* Lowest-index in-use thread with an image whose connected_queue is q, or
  * NULL. Queue ids outside the map fall back to the original linear scan. */
@@ -1535,7 +1553,7 @@ int spu_dispatch_frame_by_queue(uint32_t comp_queue, uint32_t work_ea)
     /* Default-off leaf reject: one load/branch, no prologue, no stack frame. */
     const int v = LV2_ATOM_LOAD_RLX(&s_env_rd_spu_interp);
     if (LV2_LIKELY(v == 0)) return 0;
-    if (LV2_UNLIKELY(v < 0) && !lv2_env_bool(&s_env_rd_spu_interp, "RD_SPU_INTERP"))
+    if (LV2_UNLIKELY(v < 0) && !lv2_env_bool_slow(&s_env_rd_spu_interp, "RD_SPU_INTERP"))
         return 0;
     return spu_dispatch_frame_by_queue_enabled(comp_queue, work_ea);
 }
@@ -2046,38 +2064,105 @@ static int64_t sys_spu_thread_set_argument_handler(ppu_context* ctx)
  * is idempotent (MultiStream's is). A worker that carries live state in
  * registers across an idle-park would need the context saved at the park and
  * restored here instead. */
+extern void spu_ch_wake(spu_context* c);
+
+/* Cold logging / wait / fallback arms of sys_spu_thread_write_spu_mb_handler,
+ * outlined so the common live-worker write is compact and canary-free. */
+static LV2_NOINLINE void spu_mb_missing_log(uint32_t tid)
+{
+    /* Not the guest's error -- ours. Our SPU threads are not resident:
+     * a group whose work runs on the interpreter reports "1 ran
+     * synchronously" and is gone by the time the PPU writes to it, so a
+     * lookup the title is entitled to expect to succeed fails here.
+     *
+     * Before this syscall was implemented it fell through to the generic
+     * stub, which returns CELL_OK, and every title carried on. A hard
+     * failure instead turns our gap into the title's crash: Rubber
+     * Ducky's spu_printf_handler calls this with the printf port 0x3F,
+     * gets the error, and calls sys_ppu_thread_exit -- taking the scene
+     * load, the shaders and every draw with it. It rendered a complete
+     * bathroom before this landed and drew nothing after.
+     *
+     * So keep the contract every port was built against, and be loud
+     * about it rather than silent.
+     * ponytail: reports success for a word it could not deliver. The
+     * real fix is resident SPU threads, or a printf port that resolves
+     * to its thread; this is the floor until one of those exists. */
+    fprintf(stderr, "[SPU] write_spu_mb: thread 0x%X not found -- "
+                    "dropping the word and reporting CELL_OK, as the "
+                    "unimplemented stub did\n", tid);
+    fflush(stderr);
+}
+/* Full mailbox: WAIT for the worker to drain it, do not reject.
+ *
+ * The slot is single-entry and spu_channel_write overwrites, so a write
+ * arriving while the previous command is unread would destroy it. The first
+ * attempt at fixing that returned CELL_EBUSY, on the theory that the caller
+ * retries -- and one code path does, spinning thousands of times and burning
+ * CPU the renderer needs. But another path does NOT retry: it writes once,
+ * takes the error as "sent", and goes straight to sys_event_queue_receive.
+ * That deadlocks outright -- the worker waits for a command that was refused
+ * while the PPU waits for its reply.
+ *
+ * Waiting fixes both: no command is ever dropped, and a PPU thread that would
+ * otherwise spin sleeps instead. Real hardware has a 4-deep inbox, so this
+ * blocks far more often than it should -- a proper FIFO would be the faithful
+ * fix.
+ *
+ * ponytail: bounded 250 ms so a wedged worker degrades to the old EBUSY
+ * instead of hanging the PPU thread forever. */
+static LV2_NOINLINE int spu_mb_wait_drain(spu_context* c, uint32_t tid, uint32_t val)
+{
+    spu_ch_wake(c);                       /* only it can drain the slot */
+    int waited = 0;
+    while (spu_channel_has_data(&c->ch_in_mbox) && waited < 250) {
+#ifdef _WIN32
+        Sleep(1);
+#else
+        { struct timespec ts = {0, 1000000}; nanosleep(&ts, 0); }
+#endif
+        waited++;
+    }
+    if (spu_channel_has_data(&c->ch_in_mbox)) {
+        static int _n = 0;
+        if ((_n < 8 && _n++ < 8))
+            fprintf(stderr, "[SPU] write_spu_mb tid=0x%X val=0x%08X -> BUSY after "
+                    "%d ms (mailbox still holds 0x%08X)\n",
+                    tid, val, waited, c->ch_in_mbox.value);
+        return 0;
+    }
+    { static int _n = 0;
+      if ((_n < 8 && _n++ < 8))
+          fprintf(stderr, "[SPU] write_spu_mb tid=0x%X: waited %d ms for the "
+                  "mailbox to drain\n", tid, waited); }
+    return 1;
+}
+static LV2_NOINLINE void spu_mb_live_log(uint32_t tid, uint32_t val)
+{
+    fprintf(stderr, "[SPU] write_spu_mb tid=0x%X val=0x%08X -> live worker\n", tid, val);
+}
+static int s_mb_live_n = 0;
+/* Fallback: no run in flight (the worker finished). Queue the word and
+ * re-run it from its entry with the value pre-loaded. */
+static LV2_NOINLINE void spu_mb_fallback(spu_thread_t* t, uint32_t tid, uint32_t val)
+{
+    t->pending_inmbox = val;
+    fprintf(stderr, "[SPU] write_spu_mb tid=0x%X val=0x%08X%s\n", tid, val,
+            t->fb_handler ? " -> re-running worker" : " (no fallback: queued only)");
+    fflush(stderr);
+
+    if (t->fb_handler)
+        t->exit_status = t->fb_handler(t->tid, t->args_ea, t->args_size, t->fb_user);
+}
 static int64_t sys_spu_thread_write_spu_mb_handler(ppu_context* ctx)
 {
     uint32_t tid = (uint32_t)ctx->gpr[3];
     uint32_t val = (uint32_t)ctx->gpr[4];
 
     spu_thread_t* t = spu_find_thread(tid);
-    if (!t) {
-        /* Not the guest's error -- ours. Our SPU threads are not resident:
-         * a group whose work runs on the interpreter reports "1 ran
-         * synchronously" and is gone by the time the PPU writes to it, so a
-         * lookup the title is entitled to expect to succeed fails here.
-         *
-         * Before this syscall was implemented it fell through to the generic
-         * stub, which returns CELL_OK, and every title carried on. A hard
-         * failure instead turns our gap into the title's crash: Rubber
-         * Ducky's spu_printf_handler calls this with the printf port 0x3F,
-         * gets the error, and calls sys_ppu_thread_exit -- taking the scene
-         * load, the shaders and every draw with it. It rendered a complete
-         * bathroom before this landed and drew nothing after.
-         *
-         * So keep the contract every port was built against, and be loud
-         * about it rather than silent.
-         * ponytail: reports success for a word it could not deliver. The
-         * real fix is resident SPU threads, or a printf port that resolves
-         * to its thread; this is the floor until one of those exists. */
+    if (LV2_UNLIKELY(!t)) {
         static int warned = 0;
-        if ((warned < 8 && warned++ < 8)) {
-            fprintf(stderr, "[SPU] write_spu_mb: thread 0x%X not found -- "
-                            "dropping the word and reporting CELL_OK, as the "
-                            "unimplemented stub did\n", tid);
-            fflush(stderr);
-        }
+        if ((warned < 8 && warned++ < 8)) spu_mb_missing_log(tid);
         ctx->gpr[3] = CELL_OK;
         return CELL_OK;
     }
@@ -2085,8 +2170,7 @@ static int64_t sys_spu_thread_write_spu_mb_handler(ppu_context* ctx)
     /* Preferred path: the worker is alive and blocked in rdch on its own host
      * thread. Write its mailbox and wake it, so it resumes exactly where it was
      * with its registers intact. */
-    if (t->live_ctx || t->sctx) {
-        extern void spu_ch_wake(spu_context* c);
+    if (LV2_LIKELY(t->live_ctx != NULL || t->sctx != NULL)) {
         spu_context* c = t->live_ctx ? (spu_context*)t->live_ctx : t->sctx;
 
         /* Back-pressure. The inbound mailbox is a single slot and
@@ -2099,70 +2183,24 @@ static int64_t sys_spu_thread_write_spu_mb_handler(ppu_context* ctx)
          *
          * Still wake the worker: it is the only thing that can drain the slot,
          * and a missed wake here would turn back-pressure into a livelock. */
-        /* Full mailbox: WAIT for the worker to drain it, do not reject.
-         *
-         * The slot is single-entry and spu_channel_write overwrites, so a write
-         * arriving while the previous command is unread would destroy it. The
-         * first attempt at fixing that returned CELL_EBUSY, on the theory that
-         * the caller retries -- and one code path does, spinning thousands of
-         * times and burning CPU the renderer needs. But another path does NOT
-         * retry: it writes once, takes the error as "sent", and goes straight to
-         * sys_event_queue_receive. That deadlocks outright -- the worker waits
-         * for a command that was refused while the PPU waits for its reply.
-         *
-         * Waiting fixes both: no command is ever dropped, and a PPU thread that
-         * would otherwise spin sleeps instead. Real hardware has a 4-deep inbox,
-         * so this blocks far more often than it should -- a proper FIFO would be
-         * the faithful fix.
-         *
-         * ponytail: bounded 250 ms so a wedged worker degrades to the old EBUSY
-         * instead of hanging the PPU thread forever. */
-        if (spu_channel_has_data(&c->ch_in_mbox)) {
-            spu_ch_wake(c);                       /* only it can drain the slot */
-            int waited = 0;
-            while (spu_channel_has_data(&c->ch_in_mbox) && waited < 250) {
-#ifdef _WIN32
-                Sleep(1);
-#else
-                { struct timespec ts = {0, 1000000}; nanosleep(&ts, 0); }
-#endif
-                waited++;
-            }
-            if (spu_channel_has_data(&c->ch_in_mbox)) {
-                static int _n = 0;
-                if ((_n < 8 && _n++ < 8))
-                    fprintf(stderr, "[SPU] write_spu_mb tid=0x%X val=0x%08X -> BUSY after "
-                            "%d ms (mailbox still holds 0x%08X)\n",
-                            tid, val, waited, c->ch_in_mbox.value);
+        if (LV2_UNLIKELY(spu_channel_has_data(&c->ch_in_mbox))) {
+            if (!spu_mb_wait_drain(c, tid, val)) {
                 ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)CELL_EBUSY;
                 return (int64_t)(int32_t)CELL_EBUSY;
             }
-            { static int _n = 0;
-              if ((_n < 8 && _n++ < 8))
-                  fprintf(stderr, "[SPU] write_spu_mb tid=0x%X: waited %d ms for the "
-                          "mailbox to drain\n", tid, waited); }
         }
 
-        { static int _n = 0;
-          if ((_n < 32 && _n++ < 32))
-              fprintf(stderr, "[SPU] write_spu_mb tid=0x%X val=0x%08X -> live worker\n",
-                      tid, val); }
+        if (LV2_UNLIKELY(s_mb_live_n < 32)) {
+            s_mb_live_n++;
+            spu_mb_live_log(tid, val);
+        }
         spu_channel_write(&c->ch_in_mbox, val);
         spu_ch_wake(c);
         ctx->gpr[3] = 0;
         return 0;
     }
 
-    /* Fallback: no run in flight (the worker finished). Queue the word and
-     * re-run it from its entry with the value pre-loaded. */
-    t->pending_inmbox = val;
-    fprintf(stderr, "[SPU] write_spu_mb tid=0x%X val=0x%08X%s\n", tid, val,
-            t->fb_handler ? " -> re-running worker" : " (no fallback: queued only)");
-    fflush(stderr);
-
-    if (t->fb_handler)
-        t->exit_status = t->fb_handler(t->tid, t->args_ea, t->args_size, t->fb_user);
-
+    spu_mb_fallback(t, tid, val);
     ctx->gpr[3] = 0;
     return 0;
 }
@@ -2205,8 +2243,11 @@ static int64_t sys_spu_thread_group_connect_event_all_threads_handler(ppu_contex
     else {
         result = CELL_EISCONN;
         AcquireSRWLockExclusive(&s_spu_port_lock);
-        for (unsigned port = 0; port < 64; ++port) {
-            if ((requested & (1ull << port)) && !g->user_event_ports[port]) {
+        uint64_t pending = requested;
+        while (pending) {
+            const uint32_t port = lv2_ctz64(pending);
+            pending &= pending - 1u;
+            if (!g->user_event_ports[port]) {
                 g->user_event_ports[port] = (uint32_t)ctx->gpr[4];
                 vm_base[output] = (uint8_t)port;
                 result = CELL_OK;

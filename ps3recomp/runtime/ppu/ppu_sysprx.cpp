@@ -1163,6 +1163,7 @@ struct LwcRuntimeCfg {
     long      max_ms;         /* PS3_LWCOND_MAX_MS (default 3000) */
     int       trace;          /* PS3_LWCOND_TRACE */
     int       poll_sleep;     /* PS3_LWCOND_POLL_SLEEP == "1" */
+    int       fast_wake;      /* 1 iff lws==0 && trace==0 && per_obj_env */
 };
 alignas(64) static LwcRuntimeCfg g_lwc_rt_cfg;
 LWM_NOINLINE static void lwc_rt_cfg_init_slow()
@@ -1183,6 +1184,8 @@ LWM_NOINLINE static void lwc_rt_cfg_init_slow()
         e = getenv("PS3_LWCOND_MAX_MS");     g_lwc_rt_cfg.max_ms        = e ? atol(e) : 3000;
         e = getenv("PS3_LWCOND_TRACE");      g_lwc_rt_cfg.trace         = e ? atoi(e) : 0;
         e = getenv("PS3_LWCOND_POLL_SLEEP"); g_lwc_rt_cfg.poll_sleep    = (e && *e == '1') ? 1 : 0;
+        g_lwc_rt_cfg.fast_wake = (!g_lwc_rt_cfg.lws && !g_lwc_rt_cfg.trace &&
+                                  g_lwc_rt_cfg.per_obj_env) ? 1 : 0;
         __atomic_store_n(&g_lwc_rt_cfg.inited, 1, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&g_lwc_rt_cfg.lock, 0, __ATOMIC_RELEASE);
@@ -1407,8 +1410,7 @@ static inline int lwc_wake_try(uint32_t cond)
     if (__builtin_expect(!__atomic_load_n(&g_lwc_rt_cfg.inited, __ATOMIC_ACQUIRE), 0))
         return 0;
     const LwcRuntimeCfg& lc = g_lwc_rt_cfg;
-    if (__builtin_expect(lc.lws != 0 || lc.trace != 0 ||
-                         !lc.per_obj_env || g_ab_mask == lc.ab_phase, 0))
+    if (__builtin_expect(!lc.fast_wake || g_ab_mask == lc.ab_phase, 0))
         return 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const LwcBucket& b = lwc_bucket(cond);
@@ -1422,6 +1424,53 @@ LWM_NOINLINE static void lwc_wake_slow_and_finish(uint32_t cond, bool all, ppu_c
 {
     lwc_wake_slow(cond, all, ctx, what, fence);
     ctx->gpr[3] = 0;
+}
+/* Cold strict-wait arm of sys_lwcond_wait (selected only for configured call
+ * sites or PS3_LWCOND_STRICT=1). Outlined so the default non-strict poll/wait
+ * path stays compact with a smaller frame and fewer spills. */
+LWM_NOINLINE static int lwc_wait_strict(ppu_context* ctx, uint32_t lwcond, uint32_t lwmutex,
+                                        uint64_t timeout_us, bool lws, LwsSite* site,
+                                        const LwcRuntimeCfg& lc, bool use_obj, int fast,
+                                        struct LwmSlot* sl, HANDLE s)
+{
+    if (lws) s_lws_strict++;
+    LwcBucket& bk = lwc_bucket(lwcond);
+    std::mutex& M = use_obj ? bk.m : g_lwc_m;
+    std::condition_variable& CV = use_obj ? bk.cv : g_lwc_cv;
+    std::unique_lock<std::mutex> lk(M);
+    LwcState& st = use_obj ? lwc_get_bucket_locked(bk, lwcond)
+                           : lwc_get_map_locked(g_lwc, g_lwc_last_cond, g_lwc_last_state, lwcond);
+    st.waiters++;
+    if (use_obj) {
+        if (st.waiters == 1) bk.waiting_conds++;
+        bk.waiters.fetch_add(1, std::memory_order_seq_cst);
+    } else {
+        g_lwc_old_waiters.fetch_add(1, std::memory_order_seq_cst);
+    }
+    lwm_vm_write_pair(lwmutex, 0u, 0u);
+    if (fast) lwm_word_unlock(sl); else ReleaseSemaphore(s, 1, NULL);
+    const long max_ms = lc.max_ms;
+    bool guest_tmo = timeout_us != 0;
+    long long lim_ms = guest_tmo ? (long long)((timeout_us + 999) / 1000) : (long long)max_ms;
+    auto pred = [&]{ return st.pending > 0; };
+    bool got;
+    if (!guest_tmo && max_ms <= 0) { CV.wait(lk, pred); got = true; }
+    else got = CV.wait_for(lk, std::chrono::milliseconds(lim_ms), pred);
+    if (got) st.pending--;
+    st.waiters--;
+    if (use_obj && st.waiters == 0) bk.waiting_conds--;
+    if (st.pending > st.waiters) st.pending = st.waiters;
+    if (use_obj) bk.waiters.fetch_sub(1, std::memory_order_release);
+    else         g_lwc_old_waiters.fetch_sub(1, std::memory_order_release);
+    lk.unlock();
+    if (got) { if (lws) s_lws_sig_wake++; if (site) site->sig++; }
+    else if (guest_tmo) { if (lws) s_lws_tmo_wake++; }
+    else { if (lws) s_lws_poll_wake++; if (site) site->poll++; }
+    if (!got) {
+        if (guest_tmo) return (int)0x8001000Bu;   /* ETIMEDOUT */
+        lwc_wait_safety_log(ctx, lwcond, max_ms);
+    }
+    return 0;
 }
 } /* namespace */
 static void sys_lwcond_destroy(ppu_context* ctx)
@@ -1494,9 +1543,6 @@ static void sys_lwcond_wait(ppu_context* ctx)
         const int s_poll_sleep = lc.poll_sleep;
         const bool strict = lwc_strict(lr);
         const bool use_obj = lc.per_obj_env && g_ab_mask != lc.ab_phase;
-        LwcBucket& bk = lwc_bucket(lwcond);
-        std::mutex& M = use_obj ? bk.m : g_lwc_m;
-        std::condition_variable& CV = use_obj ? bk.cv : g_lwc_cv;
         if (lws && !use_obj) { s_lws_old++; }
         if (!strict && s_poll_sleep) {
             lwm_vm_write_pair(lwmutex, 0u, 0u);
@@ -1505,6 +1551,9 @@ static void sys_lwcond_wait(ppu_context* ctx)
             if (lws) s_lws_poll_wake++;
             if (site) site->poll++;
         } else if (!strict) {
+            LwcBucket& bk = lwc_bucket(lwcond);
+            std::mutex& M = use_obj ? bk.m : g_lwc_m;
+            std::condition_variable& CV = use_obj ? bk.cv : g_lwc_cv;
             std::unique_lock<std::mutex> lk(M);
             LwcState& st = use_obj ? lwc_get_bucket_locked(bk, lwcond)
                                    : lwc_get_map_locked(g_lwc, g_lwc_last_cond, g_lwc_last_state, lwcond);
@@ -1533,40 +1582,8 @@ static void sys_lwcond_wait(ppu_context* ctx)
             else if (guest_cap) { if (lws) s_lws_tmo_wake++; }
             else { if (lws) s_lws_poll_wake++; if (site) site->poll++; }
         } else {
-            if (lws) s_lws_strict++;
-            std::unique_lock<std::mutex> lk(M);
-            LwcState& st = use_obj ? lwc_get_bucket_locked(bk, lwcond)
-                                   : lwc_get_map_locked(g_lwc, g_lwc_last_cond, g_lwc_last_state, lwcond);
-            st.waiters++;
-            if (use_obj) {
-                if (st.waiters == 1) bk.waiting_conds++;
-                bk.waiters.fetch_add(1, std::memory_order_seq_cst);
-            } else {
-                g_lwc_old_waiters.fetch_add(1, std::memory_order_seq_cst);
-            }
-            lwm_vm_write_pair(lwmutex, 0u, 0u);
-            if (fast) lwm_word_unlock(sl); else ReleaseSemaphore(s, 1, NULL);
-            const long max_ms = lc.max_ms;
-            bool guest_tmo = timeout_us != 0;
-            long long lim_ms = guest_tmo ? (long long)((timeout_us + 999) / 1000) : (long long)max_ms;
-            auto pred = [&]{ return st.pending > 0; };
-            bool got;
-            if (!guest_tmo && max_ms <= 0) { CV.wait(lk, pred); got = true; }
-            else got = CV.wait_for(lk, std::chrono::milliseconds(lim_ms), pred);
-            if (got) st.pending--;
-            st.waiters--;
-            if (use_obj && st.waiters == 0) bk.waiting_conds--;
-            if (st.pending > st.waiters) st.pending = st.waiters;
-            if (use_obj) bk.waiters.fetch_sub(1, std::memory_order_release);
-            else         g_lwc_old_waiters.fetch_sub(1, std::memory_order_release);
-            lk.unlock();
-            if (got) { if (lws) s_lws_sig_wake++; if (site) site->sig++; }
-            else if (guest_tmo) { if (lws) s_lws_tmo_wake++; }
-            else { if (lws) s_lws_poll_wake++; if (site) site->poll++; }
-            if (!got) {
-                if (guest_tmo) rc_ret = (int)0x8001000Bu;   /* ETIMEDOUT */
-                else lwc_wait_safety_log(ctx, lwcond, max_ms);
-            }
+            rc_ret = lwc_wait_strict(ctx, lwcond, lwmutex, timeout_us, lws, site, lc,
+                                     use_obj, fast, sl, s);
         }
         const long long t_w1 = lws ? lwc_now_us() : 0;
         if (lws) s_lws_wait_us += t_w1 - t_w0;

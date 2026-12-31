@@ -56,6 +56,92 @@ priv fn veh_k_all_finite(s: [f32], n: u64) -> bool {
     true
 }
 
+// Load four contiguous 3-float records and transpose them into three lane
+// vectors (lane j = record j of the block).
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn veh_k_load4_aos3(
+    s: [f32],
+    base: u64,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let a = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base))
+    let b = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 4u64))
+    let c = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 8u64))
+    (
+        std.simd.f32x4.from_array([a[0], a[3], b[2], c[1]]),
+        std.simd.f32x4.from_array([a[1], b[0], b[3], c[2]]),
+        std.simd.f32x4.from_array([a[2], b[1], c[0], c[3]]),
+    )
+}
+
+// Load eight contiguous 3-float records and transpose them into three lane
+// vectors (lane j = record j of the block).
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn veh_k_load8_aos3(
+    s: [f32],
+    base: u64,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let v0 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base))
+    let v1 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base + 8u64))
+    let v2 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base + 16u64))
+    (
+        std.simd.f32x8.from_array([
+            v0[0], v0[3], v0[6], v1[1], v1[4], v1[7], v2[2], v2[5],
+        ]),
+        std.simd.f32x8.from_array([
+            v0[1], v0[4], v0[7], v1[2], v1[5], v2[0], v2[3], v2[6],
+        ]),
+        std.simd.f32x8.from_array([
+            v0[2], v0[5], v1[0], v1[3], v1[6], v2[1], v2[4], v2[7],
+        ]),
+    )
+}
+
+// Load four contiguous 4-float records and transpose them into four lane
+// vectors (lane j = record j of the block).
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn veh_k_load4_aos4(
+    s: [f32],
+    base: u64,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let r0 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base))
+    let r1 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 4u64))
+    let r2 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 8u64))
+    let r3 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 12u64))
+    (
+        std.simd.f32x4.from_array([r0[0], r1[0], r2[0], r3[0]]),
+        std.simd.f32x4.from_array([r0[1], r1[1], r2[1], r3[1]]),
+        std.simd.f32x4.from_array([r0[2], r1[2], r2[2], r3[2]]),
+        std.simd.f32x4.from_array([r0[3], r1[3], r2[3], r3[3]]),
+    )
+}
+
+// Load eight contiguous 4-float records and transpose them into four lane
+// vectors (lane j = record j of the block).
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn veh_k_load8_aos4(
+    s: [f32],
+    base: u64,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let a = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base))
+    let b = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base + 8u64))
+    let c = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base + 16u64))
+    let d = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base + 24u64))
+    (
+        std.simd.f32x8.from_array([a[0], a[4], b[0], b[4], c[0], c[4], d[0], d[4]]),
+        std.simd.f32x8.from_array([a[1], a[5], b[1], b[5], c[1], c[5], d[1], d[5]]),
+        std.simd.f32x8.from_array([a[2], a[6], b[2], b[6], c[2], c[6], d[2], d[6]]),
+        std.simd.f32x8.from_array([a[3], a[7], b[3], b[7], c[3], c[7], d[3], d[7]]),
+    )
+}
+
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
@@ -576,58 +662,10 @@ pub fn native_game_rigid_integrate_batch(
     while i + 8u64 <= count {
         let p3 = i * 3u64
         let q4 = i * 4u64
-        let pos_x8 = std.simd.f32x8.from_array([
-            pos3[p3], pos3[p3 + 3u64], pos3[p3 + 6u64], pos3[p3 + 9u64],
-            pos3[p3 + 12u64], pos3[p3 + 15u64], pos3[p3 + 18u64], pos3[p3 + 21u64],
-        ])
-        let pos_y8 = std.simd.f32x8.from_array([
-            pos3[p3 + 1u64], pos3[p3 + 4u64], pos3[p3 + 7u64], pos3[p3 + 10u64],
-            pos3[p3 + 13u64], pos3[p3 + 16u64], pos3[p3 + 19u64], pos3[p3 + 22u64],
-        ])
-        let pos_z8 = std.simd.f32x8.from_array([
-            pos3[p3 + 2u64], pos3[p3 + 5u64], pos3[p3 + 8u64], pos3[p3 + 11u64],
-            pos3[p3 + 14u64], pos3[p3 + 17u64], pos3[p3 + 20u64], pos3[p3 + 23u64],
-        ])
-        let lv_x8 = std.simd.f32x8.from_array([
-            lin_vel3[p3], lin_vel3[p3 + 3u64], lin_vel3[p3 + 6u64], lin_vel3[p3 + 9u64],
-            lin_vel3[p3 + 12u64], lin_vel3[p3 + 15u64], lin_vel3[p3 + 18u64], lin_vel3[p3 + 21u64],
-        ])
-        let lv_y8 = std.simd.f32x8.from_array([
-            lin_vel3[p3 + 1u64], lin_vel3[p3 + 4u64], lin_vel3[p3 + 7u64], lin_vel3[p3 + 10u64],
-            lin_vel3[p3 + 13u64], lin_vel3[p3 + 16u64], lin_vel3[p3 + 19u64], lin_vel3[p3 + 22u64],
-        ])
-        let lv_z8 = std.simd.f32x8.from_array([
-            lin_vel3[p3 + 2u64], lin_vel3[p3 + 5u64], lin_vel3[p3 + 8u64], lin_vel3[p3 + 11u64],
-            lin_vel3[p3 + 14u64], lin_vel3[p3 + 17u64], lin_vel3[p3 + 20u64], lin_vel3[p3 + 23u64],
-        ])
-        let av_x8 = std.simd.f32x8.from_array([
-            ang_vel3[p3], ang_vel3[p3 + 3u64], ang_vel3[p3 + 6u64], ang_vel3[p3 + 9u64],
-            ang_vel3[p3 + 12u64], ang_vel3[p3 + 15u64], ang_vel3[p3 + 18u64], ang_vel3[p3 + 21u64],
-        ])
-        let av_y8 = std.simd.f32x8.from_array([
-            ang_vel3[p3 + 1u64], ang_vel3[p3 + 4u64], ang_vel3[p3 + 7u64], ang_vel3[p3 + 10u64],
-            ang_vel3[p3 + 13u64], ang_vel3[p3 + 16u64], ang_vel3[p3 + 19u64], ang_vel3[p3 + 22u64],
-        ])
-        let av_z8 = std.simd.f32x8.from_array([
-            ang_vel3[p3 + 2u64], ang_vel3[p3 + 5u64], ang_vel3[p3 + 8u64], ang_vel3[p3 + 11u64],
-            ang_vel3[p3 + 14u64], ang_vel3[p3 + 17u64], ang_vel3[p3 + 20u64], ang_vel3[p3 + 23u64],
-        ])
-        let q_x8 = std.simd.f32x8.from_array([
-            quat4[q4], quat4[q4 + 4u64], quat4[q4 + 8u64], quat4[q4 + 12u64],
-            quat4[q4 + 16u64], quat4[q4 + 20u64], quat4[q4 + 24u64], quat4[q4 + 28u64],
-        ])
-        let q_y8 = std.simd.f32x8.from_array([
-            quat4[q4 + 1u64], quat4[q4 + 5u64], quat4[q4 + 9u64], quat4[q4 + 13u64],
-            quat4[q4 + 17u64], quat4[q4 + 21u64], quat4[q4 + 25u64], quat4[q4 + 29u64],
-        ])
-        let q_z8 = std.simd.f32x8.from_array([
-            quat4[q4 + 2u64], quat4[q4 + 6u64], quat4[q4 + 10u64], quat4[q4 + 14u64],
-            quat4[q4 + 18u64], quat4[q4 + 22u64], quat4[q4 + 26u64], quat4[q4 + 30u64],
-        ])
-        let q_w8 = std.simd.f32x8.from_array([
-            quat4[q4 + 3u64], quat4[q4 + 7u64], quat4[q4 + 11u64], quat4[q4 + 15u64],
-            quat4[q4 + 19u64], quat4[q4 + 23u64], quat4[q4 + 27u64], quat4[q4 + 31u64],
-        ])
+        let (pos_x8, pos_y8, pos_z8) = veh_k_load8_aos3(pos3, p3)
+        let (lv_x8, lv_y8, lv_z8) = veh_k_load8_aos3(lin_vel3, p3)
+        let (av_x8, av_y8, av_z8) = veh_k_load8_aos3(ang_vel3, p3)
+        let (q_x8, q_y8, q_z8, q_w8) = veh_k_load8_aos4(quat4, q4)
         let m8 = std.simd.f32x8.load_slice(inv_mass, i)
 
         let nv_x = std.simd.f32x8.mul(
@@ -790,45 +828,10 @@ pub fn native_game_rigid_integrate_batch(
     while i + 4u64 <= count {
         let p3 = i * 3u64
         let q4 = i * 4u64
-        let pos_x4 = std.simd.f32x4.from_array([
-            pos3[p3], pos3[p3 + 3u64], pos3[p3 + 6u64], pos3[p3 + 9u64],
-        ])
-        let pos_y4 = std.simd.f32x4.from_array([
-            pos3[p3 + 1u64], pos3[p3 + 4u64], pos3[p3 + 7u64], pos3[p3 + 10u64],
-        ])
-        let pos_z4 = std.simd.f32x4.from_array([
-            pos3[p3 + 2u64], pos3[p3 + 5u64], pos3[p3 + 8u64], pos3[p3 + 11u64],
-        ])
-        let lv_x4 = std.simd.f32x4.from_array([
-            lin_vel3[p3], lin_vel3[p3 + 3u64], lin_vel3[p3 + 6u64], lin_vel3[p3 + 9u64],
-        ])
-        let lv_y4 = std.simd.f32x4.from_array([
-            lin_vel3[p3 + 1u64], lin_vel3[p3 + 4u64], lin_vel3[p3 + 7u64], lin_vel3[p3 + 10u64],
-        ])
-        let lv_z4 = std.simd.f32x4.from_array([
-            lin_vel3[p3 + 2u64], lin_vel3[p3 + 5u64], lin_vel3[p3 + 8u64], lin_vel3[p3 + 11u64],
-        ])
-        let av_x4 = std.simd.f32x4.from_array([
-            ang_vel3[p3], ang_vel3[p3 + 3u64], ang_vel3[p3 + 6u64], ang_vel3[p3 + 9u64],
-        ])
-        let av_y4 = std.simd.f32x4.from_array([
-            ang_vel3[p3 + 1u64], ang_vel3[p3 + 4u64], ang_vel3[p3 + 7u64], ang_vel3[p3 + 10u64],
-        ])
-        let av_z4 = std.simd.f32x4.from_array([
-            ang_vel3[p3 + 2u64], ang_vel3[p3 + 5u64], ang_vel3[p3 + 8u64], ang_vel3[p3 + 11u64],
-        ])
-        let q_x4 = std.simd.f32x4.from_array([
-            quat4[q4], quat4[q4 + 4u64], quat4[q4 + 8u64], quat4[q4 + 12u64],
-        ])
-        let q_y4 = std.simd.f32x4.from_array([
-            quat4[q4 + 1u64], quat4[q4 + 5u64], quat4[q4 + 9u64], quat4[q4 + 13u64],
-        ])
-        let q_z4 = std.simd.f32x4.from_array([
-            quat4[q4 + 2u64], quat4[q4 + 6u64], quat4[q4 + 10u64], quat4[q4 + 14u64],
-        ])
-        let q_w4 = std.simd.f32x4.from_array([
-            quat4[q4 + 3u64], quat4[q4 + 7u64], quat4[q4 + 11u64], quat4[q4 + 15u64],
-        ])
+        let (pos_x4, pos_y4, pos_z4) = veh_k_load4_aos3(pos3, p3)
+        let (lv_x4, lv_y4, lv_z4) = veh_k_load4_aos3(lin_vel3, p3)
+        let (av_x4, av_y4, av_z4) = veh_k_load4_aos3(ang_vel3, p3)
+        let (q_x4, q_y4, q_z4, q_w4) = veh_k_load4_aos4(quat4, q4)
         let m4 = std.simd.f32x4.load_slice(inv_mass, i)
 
         let nv_x = std.simd.f32x4.mul(

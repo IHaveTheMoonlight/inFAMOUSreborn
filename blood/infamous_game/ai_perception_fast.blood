@@ -662,6 +662,8 @@ pub fn native_game_ai_best_cover_2d(
     let has_best: bool = false
     let best_idx: u32 = 0u32
     let best_score: f32 = 0.0f32
+    let neg_inf_v = std.simd.f32x4.splat(std.f32.from_bits(0xFF800000u32))
+    let neg_inf8 = std.simd.f32x8.splat(std.f32.from_bits(0xFF800000u32))
 
     let zero_v = std.simd.f32x4.splat(0.0f32)
     let one_v = std.simd.f32x4.splat(1.0f32)
@@ -720,17 +722,17 @@ pub fn native_game_ai_best_cover_2d(
                 std.simd.f32x8.mul(shield, two8),
                 std.simd.f32x8.div(dist, max_run8),
             )
-            let scores = std.simd.f32x8.to_array(score)
-            let m = vbits
-            while m != 0u32 {
-                let lane = std.u32.trailing_zeros(m).to_u64()
-                let sc = scores[lane]
-                if !has_best || sc > best_score {
-                    best_score = sc
-                    best_idx = (i + lane).to_u32()
-                    has_best = true
-                }
-                m = m & (m - 1u32)
+            let block_max = std.simd.f32x8.reduce_max(
+                std.simd.f32x8.select(valid, score, neg_inf8),
+            )
+            if !has_best || block_max > best_score {
+                let max_mask = std.simd.boolx8.bitmask(
+                    valid & (score == std.simd.f32x8.splat(block_max)),
+                )
+                let lane = std.u32.trailing_zeros(max_mask).to_u64()
+                best_score = block_max
+                best_idx = (i + lane).to_u32()
+                has_best = true
             }
         }
         i += 8u64
@@ -771,17 +773,17 @@ pub fn native_game_ai_best_cover_2d(
                 std.simd.f32x4.mul(shield, two_v),
                 std.simd.f32x4.div(dist, max_run_v),
             )
-            let scores = std.simd.f32x4.to_array(score)
-            let m = vbits
-            while m != 0u32 {
-                let lane = std.u32.trailing_zeros(m).to_u64()
-                let sc = scores[lane]
-                if !has_best || sc > best_score {
-                    best_score = sc
-                    best_idx = (i + lane).to_u32()
-                    has_best = true
-                }
-                m = m & (m - 1u32)
+            let block_max = std.simd.f32x4.reduce_max(
+                std.simd.f32x4.select(valid, score, neg_inf_v),
+            )
+            if !has_best || block_max > best_score {
+                let max_mask = std.simd.boolx4.bitmask(
+                    valid & (score == std.simd.f32x4.splat(block_max)),
+                )
+                let lane = std.u32.trailing_zeros(max_mask).to_u64()
+                best_score = block_max
+                best_idx = (i + lane).to_u32()
+                has_best = true
             }
         }
         i += 4u64

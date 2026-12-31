@@ -37,6 +37,14 @@ priv fn dmg_k_finite_mask8(v: simd<f32, 8>) -> simd<bool, 8> {
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
+priv fn dmg_k_finite_mask8_4(v: simd<f32, 4>) -> simd<bool, 4> {
+    let lim = std.simd.f32x4.splat(std.f32.from_bits(0x7F7FFFFFu32))
+    std.simd.f32x4.abs(v) <= lim
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn dmg_k_finite8(v: simd<f32, 8>) -> bool {
     std.simd.boolx8.all(dmg_k_finite_mask8(v))
 }
@@ -104,6 +112,176 @@ priv fn dmg_k_store8_aos3(
         ]),
         mut out,
         base + 16u64,
+    )
+}
+
+// Load four contiguous 4-float records and transpose them into four lane
+// vectors (lane j = record j of the block).
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn dmg_k_load4_aos4(
+    s: [f32],
+    base: u64,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let r0 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base))
+    let r1 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 4u64))
+    let r2 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 8u64))
+    let r3 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 12u64))
+    (
+        std.simd.f32x4.from_array([r0[0], r1[0], r2[0], r3[0]]),
+        std.simd.f32x4.from_array([r0[1], r1[1], r2[1], r3[1]]),
+        std.simd.f32x4.from_array([r0[2], r1[2], r2[2], r3[2]]),
+        std.simd.f32x4.from_array([r0[3], r1[3], r2[3], r3[3]]),
+    )
+}
+
+// Load eight contiguous 4-float records and transpose them into four lane
+// vectors (lane j = record j of the block).
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn dmg_k_load8_aos4(
+    s: [f32],
+    base: u64,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let a = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base))
+    let b = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base + 8u64))
+    let c = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base + 16u64))
+    let d = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base + 24u64))
+    (
+        std.simd.f32x8.from_array([a[0], a[4], b[0], b[4], c[0], c[4], d[0], d[4]]),
+        std.simd.f32x8.from_array([a[1], a[5], b[1], b[5], c[1], c[5], d[1], d[5]]),
+        std.simd.f32x8.from_array([a[2], a[6], b[2], b[6], c[2], c[6], d[2], d[6]]),
+        std.simd.f32x8.from_array([a[3], a[7], b[3], b[7], c[3], c[7], d[3], d[7]]),
+    )
+}
+
+// Load four contiguous 3-float records and transpose them into three lane
+// vectors (lane j = record j of the block).
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn dmg_k_load4_aos3(
+    s: [f32],
+    base: u64,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let a = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base))
+    let b = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 4u64))
+    let c = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(s, base + 8u64))
+    (
+        std.simd.f32x4.from_array([a[0], a[3], b[2], c[1]]),
+        std.simd.f32x4.from_array([a[1], b[0], b[3], c[2]]),
+        std.simd.f32x4.from_array([a[2], b[1], c[0], c[3]]),
+    )
+}
+
+// Load eight contiguous 3-float records and transpose them into three lane
+// vectors (lane j = record j of the block).
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn dmg_k_load8_aos3(
+    s: [f32],
+    base: u64,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let v0 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base))
+    let v1 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base + 8u64))
+    let v2 = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(s, base + 16u64))
+    (
+        std.simd.f32x8.from_array([
+            v0[0], v0[3], v0[6], v1[1], v1[4], v1[7], v2[2], v2[5],
+        ]),
+        std.simd.f32x8.from_array([
+            v0[1], v0[4], v0[7], v1[2], v1[5], v2[0], v2[3], v2[6],
+        ]),
+        std.simd.f32x8.from_array([
+            v0[2], v0[5], v1[0], v1[3], v1[6], v2[1], v2[4], v2[7],
+        ]),
+    )
+}
+
+// Store four lane vectors as four contiguous 4-float records.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn dmg_k_store4_aos4(
+    x: simd<f32, 4>,
+    y: simd<f32, 4>,
+    z: simd<f32, 4>,
+    w: simd<f32, 4>,
+    mut out: [f32],
+    base: u64,
+) {
+    let ax = std.simd.f32x4.to_array(x)
+    let ay = std.simd.f32x4.to_array(y)
+    let az = std.simd.f32x4.to_array(z)
+    let aw = std.simd.f32x4.to_array(w)
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            ax[0], ay[0], az[0], aw[0],
+            ax[1], ay[1], az[1], aw[1],
+        ]),
+        mut out,
+        base,
+    )
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            ax[2], ay[2], az[2], aw[2],
+            ax[3], ay[3], az[3], aw[3],
+        ]),
+        mut out,
+        base + 8u64,
+    )
+}
+
+// Store eight lane vectors as eight contiguous 4-float records.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn dmg_k_store8_aos4(
+    x: simd<f32, 8>,
+    y: simd<f32, 8>,
+    z: simd<f32, 8>,
+    w: simd<f32, 8>,
+    mut out: [f32],
+    base: u64,
+) {
+    let ax = std.simd.f32x8.to_array(x)
+    let ay = std.simd.f32x8.to_array(y)
+    let az = std.simd.f32x8.to_array(z)
+    let aw = std.simd.f32x8.to_array(w)
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            ax[0], ay[0], az[0], aw[0],
+            ax[1], ay[1], az[1], aw[1],
+        ]),
+        mut out,
+        base,
+    )
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            ax[2], ay[2], az[2], aw[2],
+            ax[3], ay[3], az[3], aw[3],
+        ]),
+        mut out,
+        base + 8u64,
+    )
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            ax[4], ay[4], az[4], aw[4],
+            ax[5], ay[5], az[5], aw[5],
+        ]),
+        mut out,
+        base + 16u64,
+    )
+    std.simd.f32x8.store_slice(
+        std.simd.f32x8.from_array([
+            ax[6], ay[6], az[6], aw[6],
+            ax[7], ay[7], az[7], aw[7],
+        ]),
+        mut out,
+        base + 24u64,
     )
 }
 
@@ -189,22 +367,7 @@ pub fn native_game_damage_calc_batch(
     let i: u64 = 0u64
     while i + 8u64 <= n {
         let p = i * 4u64
-        let base_v = std.simd.f32x8.from_array([
-            in_4f[p], in_4f[p + 4u64], in_4f[p + 8u64], in_4f[p + 12u64],
-            in_4f[p + 16u64], in_4f[p + 20u64], in_4f[p + 24u64], in_4f[p + 28u64],
-        ])
-        let armor_v = std.simd.f32x8.from_array([
-            in_4f[p + 1u64], in_4f[p + 5u64], in_4f[p + 9u64], in_4f[p + 13u64],
-            in_4f[p + 17u64], in_4f[p + 21u64], in_4f[p + 25u64], in_4f[p + 29u64],
-        ])
-        let resist_v = std.simd.f32x8.from_array([
-            in_4f[p + 2u64], in_4f[p + 6u64], in_4f[p + 10u64], in_4f[p + 14u64],
-            in_4f[p + 18u64], in_4f[p + 22u64], in_4f[p + 26u64], in_4f[p + 30u64],
-        ])
-        let crit_v = std.simd.f32x8.from_array([
-            in_4f[p + 3u64], in_4f[p + 7u64], in_4f[p + 11u64], in_4f[p + 15u64],
-            in_4f[p + 19u64], in_4f[p + 23u64], in_4f[p + 27u64], in_4f[p + 31u64],
-        ])
+        let (base_v, armor_v, resist_v, crit_v) = dmg_k_load8_aos4(in_4f, p)
         if dmg_k_finite8(base_v) && dmg_k_finite8(armor_v)
             && dmg_k_finite8(resist_v) && dmg_k_finite8(crit_v)
         {
@@ -246,27 +409,10 @@ pub fn native_game_damage_calc_batch(
     let hundred_v = std.simd.f32x4.splat(100.0f32)
     while i + 4u64 <= n {
         let p = i * 4u64
-        let e0 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(in_4f, p))
-        let e1 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(in_4f, p + 4u64))
-        let e2 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(in_4f, p + 8u64))
-        let e3 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(in_4f, p + 12u64))
-        if dmg_k_finite4(e0[0u64], e0[1u64], e0[2u64], e0[3u64])
-            && dmg_k_finite4(e1[0u64], e1[1u64], e1[2u64], e1[3u64])
-            && dmg_k_finite4(e2[0u64], e2[1u64], e2[2u64], e2[3u64])
-            && dmg_k_finite4(e3[0u64], e3[1u64], e3[2u64], e3[3u64])
-        {
-            let base_v = std.simd.f32x4.from_array([
-                e0[0u64], e1[0u64], e2[0u64], e3[0u64],
-            ])
-            let armor_v = std.simd.f32x4.from_array([
-                e0[1u64], e1[1u64], e2[1u64], e3[1u64],
-            ])
-            let resist_v = std.simd.f32x4.from_array([
-                e0[2u64], e1[2u64], e2[2u64], e3[2u64],
-            ])
-            let crit_v = std.simd.f32x4.from_array([
-                e0[3u64], e1[3u64], e2[3u64], e3[3u64],
-            ])
+        let (base_v, armor_v, resist_v, crit_v) = dmg_k_load4_aos4(in_4f, p)
+        let fin_v = dmg_k_finite_mask8_4(base_v) & dmg_k_finite_mask8_4(armor_v)
+            & dmg_k_finite_mask8_4(resist_v) & dmg_k_finite_mask8_4(crit_v)
+        if std.simd.boolx4.all(fin_v) {
             let base = std.simd.f32x4.max(base_v, zero_v)
             let arm = std.simd.f32x4.max(armor_v, zero_v)
             let res = std.simd.f32x4.clamp(resist_v, -1.0f32, 1.0f32)
@@ -284,10 +430,14 @@ pub fn native_game_damage_calc_batch(
             )
             std.simd.f32x4.store_slice(out_v, mut out_dmg, i)
         } else {
-            out_dmg[i] = dmg_k_calc_one(e0[0u64], e0[1u64], e0[2u64], e0[3u64])
-            out_dmg[i + 1u64] = dmg_k_calc_one(e1[0u64], e1[1u64], e1[2u64], e1[3u64])
-            out_dmg[i + 2u64] = dmg_k_calc_one(e2[0u64], e2[1u64], e2[2u64], e2[3u64])
-            out_dmg[i + 3u64] = dmg_k_calc_one(e3[0u64], e3[1u64], e3[2u64], e3[3u64])
+            let ba = std.simd.f32x4.to_array(base_v)
+            let aa = std.simd.f32x4.to_array(armor_v)
+            let ra = std.simd.f32x4.to_array(resist_v)
+            let ca = std.simd.f32x4.to_array(crit_v)
+            out_dmg[i] = dmg_k_calc_one(ba[0], aa[0], ra[0], ca[0])
+            out_dmg[i + 1u64] = dmg_k_calc_one(ba[1], aa[1], ra[1], ca[1])
+            out_dmg[i + 2u64] = dmg_k_calc_one(ba[2], aa[2], ra[2], ca[2])
+            out_dmg[i + 3u64] = dmg_k_calc_one(ba[3], aa[3], ra[3], ca[3])
         }
         i += 4u64
     }
@@ -352,21 +502,7 @@ pub fn native_game_status_timers_step(
     let i: u64 = 0u64
     while i + 8u64 <= n {
         let p = i * 3u64
-        let rem_v = std.simd.f32x8.from_array([
-            state_3f[p], state_3f[p + 3u64], state_3f[p + 6u64],
-            state_3f[p + 9u64], state_3f[p + 12u64], state_3f[p + 15u64],
-            state_3f[p + 18u64], state_3f[p + 21u64],
-        ])
-        let acc_v = std.simd.f32x8.from_array([
-            state_3f[p + 1u64], state_3f[p + 4u64], state_3f[p + 7u64],
-            state_3f[p + 10u64], state_3f[p + 13u64], state_3f[p + 16u64],
-            state_3f[p + 19u64], state_3f[p + 22u64],
-        ])
-        let period_v = std.simd.f32x8.from_array([
-            state_3f[p + 2u64], state_3f[p + 5u64], state_3f[p + 8u64],
-            state_3f[p + 11u64], state_3f[p + 14u64], state_3f[p + 17u64],
-            state_3f[p + 20u64], state_3f[p + 23u64],
-        ])
+        let (rem_v, acc_v, period_v) = dmg_k_load8_aos3(state_3f, p)
         let valid = dmg_k_finite_mask8(rem_v) & dmg_k_finite_mask8(acc_v)
             & dmg_k_finite_mask8(period_v) & (rem_v > zero8)
         let safe_rem = std.simd.f32x8.select(valid, rem_v, zero8)
@@ -404,17 +540,7 @@ pub fn native_game_status_timers_step(
     let zero_u4 = std.simd.u32x4.splat(0u32)
     while i + 4u64 <= n {
         let p = i * 3u64
-        let rem_v = std.simd.f32x4.from_array([
-            state_3f[p], state_3f[p + 3u64], state_3f[p + 6u64], state_3f[p + 9u64],
-        ])
-        let acc_v = std.simd.f32x4.from_array([
-            state_3f[p + 1u64], state_3f[p + 4u64],
-            state_3f[p + 7u64], state_3f[p + 10u64],
-        ])
-        let period_v = std.simd.f32x4.from_array([
-            state_3f[p + 2u64], state_3f[p + 5u64],
-            state_3f[p + 8u64], state_3f[p + 11u64],
-        ])
+        let (rem_v, acc_v, period_v) = dmg_k_load4_aos3(state_3f, p)
         let valid = (std.simd.f32x4.abs(rem_v) < inf_v)
             & (std.simd.f32x4.abs(acc_v) < inf_v)
             & (std.simd.f32x4.abs(period_v) < inf_v)
@@ -519,22 +645,7 @@ pub fn native_game_energy_regen_batch(
     let i: u64 = 0u64
     while i + 8u64 <= n {
         let p = i * 4u64
-        let cur_v = std.simd.f32x8.from_array([
-            state_4f[p], state_4f[p + 4u64], state_4f[p + 8u64], state_4f[p + 12u64],
-            state_4f[p + 16u64], state_4f[p + 20u64], state_4f[p + 24u64], state_4f[p + 28u64],
-        ])
-        let max_v = std.simd.f32x8.from_array([
-            state_4f[p + 1u64], state_4f[p + 5u64], state_4f[p + 9u64], state_4f[p + 13u64],
-            state_4f[p + 17u64], state_4f[p + 21u64], state_4f[p + 25u64], state_4f[p + 29u64],
-        ])
-        let regen_v = std.simd.f32x8.from_array([
-            state_4f[p + 2u64], state_4f[p + 6u64], state_4f[p + 10u64], state_4f[p + 14u64],
-            state_4f[p + 18u64], state_4f[p + 22u64], state_4f[p + 26u64], state_4f[p + 30u64],
-        ])
-        let delay_v = std.simd.f32x8.from_array([
-            state_4f[p + 3u64], state_4f[p + 7u64], state_4f[p + 11u64], state_4f[p + 15u64],
-            state_4f[p + 19u64], state_4f[p + 23u64], state_4f[p + 27u64], state_4f[p + 31u64],
-        ])
+        let (cur_v, max_v, regen_v, delay_v) = dmg_k_load8_aos4(state_4f, p)
         if dmg_k_finite8(cur_v) && dmg_k_finite8(max_v)
             && dmg_k_finite8(regen_v) && dmg_k_finite8(delay_v)
             && std.simd.boolx8.all(max_v > zero8)
@@ -548,15 +659,14 @@ pub fn native_game_energy_regen_batch(
                 zero8,
                 std.simd.f32x8.min(max_v, sum),
             )
-            let out = std.simd.f32x8.to_array(new_cur)
-            state_4f[p] = out[0]
-            state_4f[p + 4u64] = out[1]
-            state_4f[p + 8u64] = out[2]
-            state_4f[p + 12u64] = out[3]
-            state_4f[p + 16u64] = out[4]
-            state_4f[p + 20u64] = out[5]
-            state_4f[p + 24u64] = out[6]
-            state_4f[p + 28u64] = out[7]
+            dmg_k_store8_aos4(
+                new_cur,
+                max_v,
+                regen_v,
+                delay_v,
+                mut state_4f,
+                p,
+            )
         } else {
             dmg_k_energy_step(mut state_4f, p, dt)
             dmg_k_energy_step(mut state_4f, p + 4u64, dt)
@@ -574,28 +684,12 @@ pub fn native_game_energy_regen_batch(
     let dt_v = std.simd.f32x4.splat(dt)
     while i + 4u64 <= n {
         let p = i * 4u64
-        let e0 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(state_4f, p))
-        let e1 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(state_4f, p + 4u64))
-        let e2 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(state_4f, p + 8u64))
-        let e3 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(state_4f, p + 12u64))
-        if dmg_k_finite4(e0[0u64], e0[1u64], e0[2u64], e0[3u64])
-            && dmg_k_finite4(e1[0u64], e1[1u64], e1[2u64], e1[3u64])
-            && dmg_k_finite4(e2[0u64], e2[1u64], e2[2u64], e2[3u64])
-            && dmg_k_finite4(e3[0u64], e3[1u64], e3[2u64], e3[3u64])
-            && e0[1u64] > 0.0f32 && e1[1u64] > 0.0f32
-            && e2[1u64] > 0.0f32 && e3[1u64] > 0.0f32
-            && e0[3u64] <= 0.0f32 && e1[3u64] <= 0.0f32
-            && e2[3u64] <= 0.0f32 && e3[3u64] <= 0.0f32
-        {
-            let cur_v = std.simd.f32x4.from_array([
-                e0[0u64], e1[0u64], e2[0u64], e3[0u64],
-            ])
-            let max_v = std.simd.f32x4.from_array([
-                e0[1u64], e1[1u64], e2[1u64], e3[1u64],
-            ])
-            let regen_v = std.simd.f32x4.from_array([
-                e0[2u64], e1[2u64], e2[2u64], e3[2u64],
-            ])
+        let (cur_v, max_v, regen_v, delay_v) = dmg_k_load4_aos4(state_4f, p)
+        let fin_v = dmg_k_finite_mask8_4(cur_v) & dmg_k_finite_mask8_4(max_v)
+            & dmg_k_finite_mask8_4(regen_v) & dmg_k_finite_mask8_4(delay_v)
+        let pos_max = max_v > zero_v
+        let no_delay = delay_v <= zero_v
+        if std.simd.boolx4.all(fin_v & pos_max & no_delay) {
             let sum = std.simd.f32x4.add(
                 cur_v,
                 std.simd.f32x4.mul(regen_v, dt_v),
@@ -604,11 +698,14 @@ pub fn native_game_energy_regen_batch(
                 zero_v,
                 std.simd.f32x4.min(max_v, sum),
             )
-            let out = std.simd.f32x4.to_array(new_cur)
-            state_4f[p] = out[0u64]
-            state_4f[p + 4u64] = out[1u64]
-            state_4f[p + 8u64] = out[2u64]
-            state_4f[p + 12u64] = out[3u64]
+            dmg_k_store4_aos4(
+                new_cur,
+                max_v,
+                regen_v,
+                delay_v,
+                mut state_4f,
+                p,
+            )
         } else {
             dmg_k_energy_step(mut state_4f, p, dt)
             dmg_k_energy_step(mut state_4f, p + 4u64, dt)

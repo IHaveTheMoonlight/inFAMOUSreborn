@@ -428,6 +428,8 @@ pub fn native_game_cone_best_target(
     let best_idx: u64 = 0u64
     let best_dist = 0.0f32
     let best_score = 0.0f32
+    let neg_inf4 = std.simd.f32x4.splat(std.f32.from_bits(0xFF800000u32))
+    let neg_inf8 = std.simd.f32x8.splat(std.f32.from_bits(0xFF800000u32))
 
     let one_v = std.simd.f32x4.splat(1.0f32)
     let eps_v = std.simd.f32x4.splat(1.0e-5f32)
@@ -487,19 +489,19 @@ pub fn native_game_cone_best_target(
                     std.simd.f32x8.div(dist, max_dist8),
                 ),
             )
-            let scores = std.simd.f32x8.to_array(score)
-            let dists = std.simd.f32x8.to_array(dist)
-            let m = vbits
-            while m != 0u32 {
-                let lane = std.u32.trailing_zeros(m).to_u64()
-                let sc = scores[lane]
-                if !found || sc > best_score {
-                    found = true
-                    best_idx = i + lane
-                    best_dist = dists[lane]
-                    best_score = sc
-                }
-                m = m & (m - 1u32)
+            let block_max = std.simd.f32x8.reduce_max(
+                std.simd.f32x8.select(valid, score, neg_inf8),
+            )
+            if !found || block_max > best_score {
+                let max_mask = std.simd.boolx8.bitmask(
+                    valid & (score == std.simd.f32x8.splat(block_max)),
+                )
+                let lane = std.u32.trailing_zeros(max_mask).to_u64()
+                let dists = std.simd.f32x8.to_array(dist)
+                found = true
+                best_idx = i + lane
+                best_dist = dists[lane]
+                best_score = block_max
             }
         }
         i += 8u64
@@ -539,19 +541,19 @@ pub fn native_game_cone_best_target(
                     std.simd.f32x4.div(dist, max_dist_v),
                 ),
             )
-            let scores = std.simd.f32x4.to_array(score)
-            let dists = std.simd.f32x4.to_array(dist)
-            let m = vbits
-            while m != 0u32 {
-                let lane = std.u32.trailing_zeros(m).to_u64()
-                let sc = scores[lane]
-                if !found || sc > best_score {
-                    found = true
-                    best_idx = i + lane
-                    best_dist = dists[lane]
-                    best_score = sc
-                }
-                m = m & (m - 1u32)
+            let block_max = std.simd.f32x4.reduce_max(
+                std.simd.f32x4.select(valid, score, neg_inf4),
+            )
+            if !found || block_max > best_score {
+                let max_mask = std.simd.boolx4.bitmask(
+                    valid & (score == std.simd.f32x4.splat(block_max)),
+                )
+                let lane = std.u32.trailing_zeros(max_mask).to_u64()
+                let dists = std.simd.f32x4.to_array(dist)
+                found = true
+                best_idx = i + lane
+                best_dist = dists[lane]
+                best_score = block_max
             }
         }
         i += 4u64

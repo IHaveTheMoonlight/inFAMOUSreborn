@@ -79,14 +79,21 @@ static inline void lwm_rsx_watch_check(uint32_t ea, uint32_t size)
         rsx_watch_on_write(ea, size);
 }
 
-static inline uint32_t lwm_vm_read32(uint32_t x)
+static LWM_FORCEINLINE int lwm_vm_read32_try(uint32_t x, uint32_t* out)
 {
     if (__builtin_expect((uint64_t)x + 4u <= g_ppu_ld32_lim &&
                          x != ppu_hle_inject_base + 0x2008u, 1)) {
         uint32_t v;
         memcpy(&v, vm_base + x, 4);
-        return __builtin_bswap32(v);
+        *out = __builtin_bswap32(v);
+        return 1;
     }
+    return 0;
+}
+static inline uint32_t lwm_vm_read32(uint32_t x)
+{
+    uint32_t v;
+    if (__builtin_expect(lwm_vm_read32_try(x, &v), 1)) return v;
     return vm_read32(x);
 }
 
@@ -264,7 +271,7 @@ LWM_NOINLINE static void lwm_vm_write_pair_slow(uint32_t lwm, uint32_t owner, ui
 
 /* Write guest sys_lwmutex_t {+0x00 owner, +0x0C recur} with a single line/page/watch gate
  * when both words lie in the same 128-byte line (always true for aligned lwmutexes). */
-static LWM_FORCEINLINE void lwm_vm_write_pair(uint32_t lwm, uint32_t owner, uint32_t recur)
+static LWM_FORCEINLINE int lwm_vm_write_pair_try(uint32_t lwm, uint32_t owner, uint32_t recur)
 {
     if (__builtin_expect((lwm & 127u) <= 112u && g_ppu_store_observer.size == 0u, 1)) {
 #ifdef _WIN32
@@ -278,10 +285,15 @@ static LWM_FORCEINLINE void lwm_vm_write_pair(uint32_t lwm, uint32_t owner, uint
                 const uint32_t be_rec = __builtin_bswap32(recur);
                 memcpy(b + lwm + 0x00, &be_own, 4);
                 memcpy(b + lwm + 0x0C, &be_rec, 4);
-                return;
+                return 1;
             }
         }
     }
+    return 0;
+}
+static LWM_FORCEINLINE void lwm_vm_write_pair(uint32_t lwm, uint32_t owner, uint32_t recur)
+{
+    if (__builtin_expect(lwm_vm_write_pair_try(lwm, owner, recur), 1)) return;
     lwm_vm_write_pair_slow(lwm, owner, recur);
 }
 
@@ -529,12 +541,19 @@ static struct LwmSlot* lwm_slot(uint32_t addr)
 }
 /* Per-thread direct-mapped cache of immutable addr -> LwmSlot* mappings (slots in g_lwm are
  * never freed, moved, or reassigned). 64 entries (1 KB) stay L1D-resident with zero sharing. */
+struct LwmCacheEnt { uint32_t addr; struct LwmSlot* sl; };
+alignas(64) static thread_local LwmCacheEnt g_lwm_tls_cache[64];
+/* Pure L1 hit test: returns nullptr on a miss (stored sl is never null). */
+static LWM_FORCEINLINE struct LwmSlot* lwm_tls_lookup(uint32_t addr)
+{
+    if (!addr) return nullptr;
+    const LwmCacheEnt& ce = g_lwm_tls_cache[(addr * 2654435761u) >> 26];
+    return __builtin_expect(ce.addr == addr, 1) ? ce.sl : nullptr;
+}
 static inline struct LwmSlot* lwm_slot_fast(uint32_t addr)
 {
     if (__builtin_expect(!addr, 0)) return nullptr;
-    struct LwmCacheEnt { uint32_t addr; struct LwmSlot* sl; };
-    alignas(64) static thread_local LwmCacheEnt tls_cache[64];
-    LwmCacheEnt& ce = tls_cache[(addr * 2654435761u) >> 26];
+    LwmCacheEnt& ce = g_lwm_tls_cache[(addr * 2654435761u) >> 26];
     if (__builtin_expect(ce.addr == addr, 1)) return ce.sl;
     struct LwmSlot* sl = lwm_slot(addr);
     if (sl) { ce.addr = addr; ce.sl = sl; }
@@ -761,6 +780,42 @@ LWM_NOINLINE static void sys_lwmutex_lock_contended(ppu_context* ctx, struct Lwm
     lwm_vm_write_pair(lwm, self, 1u);
     ctx->gpr[3] = 0;   // CELL_OK
 }
+/* Cold tails for hle_sys_lwmutex_lock_fast: all calls on the uncontended fast
+ * path are tail jumps, keeping that path a frame-free leaf. */
+LWM_NOINLINE static void lwm_lock_no_slot_end(ppu_context* ctx, uint32_t lwm, uint32_t self)
+{
+    lwm_vm_write_pair(lwm, self, 1u);
+    ctx->gpr[3] = 0;
+}
+LWM_NOINLINE static void lwm_lock_pair_slow_end(ppu_context* ctx, uint32_t lwm, uint32_t self)
+{
+    lwm_vm_write_pair_slow(lwm, self, 1u);
+    ctx->gpr[3] = 0;
+}
+LWM_NOINLINE static void lwm_lock_cache_miss(ppu_context* ctx, uint32_t lwm, uint32_t self);
+static LWM_FORCEINLINE void lwm_lock_with_slot(ppu_context* ctx, uint32_t lwm, uint32_t self,
+                                               struct LwmSlot* sl)
+{
+    /* Invariant: whenever sl->state == 0, owner == 0 and recur == 0 (all unlock/reset paths
+     * clear guest owner/recur before releasing sl->state). Skip guest owner/recur reads when free. */
+    if (__builtin_expect(__atomic_load_n(&sl->waiters, __ATOMIC_RELAXED) == 0, 1)) {
+        if (__builtin_expect(lwm_word_trylock(sl), 1)) {
+            if (__builtin_expect(lwm_vm_write_pair_try(lwm, self, 1u), 1)) {
+                ctx->gpr[3] = 0;
+                return;
+            }
+            lwm_lock_pair_slow_end(ctx, lwm, self);
+            return;
+        }
+    }
+    sys_lwmutex_lock_contended(ctx, sl, lwm, self);
+}
+LWM_NOINLINE static void lwm_lock_cache_miss(ppu_context* ctx, uint32_t lwm, uint32_t self)
+{
+    struct LwmSlot* sl = lwm_slot_fast(lwm);
+    if (!sl) { lwm_lock_no_slot_end(ctx, lwm, self); return; }
+    lwm_lock_with_slot(ctx, lwm, self, sl);
+}
 /* Direct fast-path entry called by ps3_hle_call (NID 0x1573DC3F) and registered in g_ctx. */
 extern "C" void hle_sys_lwmutex_lock_fast(ppu_context* ctx)
 {
@@ -770,22 +825,16 @@ extern "C" void hle_sys_lwmutex_lock_fast(ppu_context* ctx)
     }
     const uint32_t lwm  = (uint32_t)ctx->gpr[3];
     const uint32_t self = LWM_SELF(ctx);
-    struct LwmSlot* sl = lwm_slot_fast(lwm);
-    if (__builtin_expect(!sl, 0)) {
-        lwm_vm_write_pair(lwm, self, 1u);
-        ctx->gpr[3] = 0;
+    if (__builtin_expect(lwm == 0u, 0)) {
+        lwm_lock_no_slot_end(ctx, lwm, self);
         return;
     }
-    /* Invariant: whenever sl->state == 0, owner == 0 and recur == 0 (all unlock/reset paths
-     * clear guest owner/recur before releasing sl->state). Skip guest owner/recur reads when free. */
-    if (__builtin_expect(__atomic_load_n(&sl->waiters, __ATOMIC_RELAXED) == 0, 1)) {
-        if (__builtin_expect(lwm_word_trylock(sl), 1)) {
-            lwm_vm_write_pair(lwm, self, 1u);
-            ctx->gpr[3] = 0;
-            return;
-        }
+    struct LwmSlot* sl = lwm_tls_lookup(lwm);
+    if (__builtin_expect(!sl, 0)) {
+        lwm_lock_cache_miss(ctx, lwm, self);
+        return;
     }
-    sys_lwmutex_lock_contended(ctx, sl, lwm, self);
+    lwm_lock_with_slot(ctx, lwm, self, sl);
 }
 static void sys_lwmutex_trylock(ppu_context* ctx)
 {
@@ -884,6 +933,53 @@ LWM_NOINLINE static void sys_lwmutex_unlock_slow(ppu_context* ctx)
 #endif
     ctx->gpr[3] = 0;
 }
+/* Cold tails for hle_sys_lwmutex_unlock_fast. */
+LWM_NOINLINE static void lwm_unlock_recursive(ppu_context* ctx, uint32_t lwm, uint32_t rc)
+{
+    lwm_vm_write32(lwm + LWM_RECUR, rc - 1u);
+    ctx->gpr[3] = 0;
+}
+LWM_NOINLINE static void lwm_unlock_wake_end(ppu_context* ctx, struct LwmSlot* sl)
+{
+    WakeByAddressSingle((PVOID)&sl->state);
+    ctx->gpr[3] = 0;
+}
+LWM_NOINLINE static void lwm_unlock_pair_slow_end(ppu_context* ctx, uint32_t lwm, struct LwmSlot* sl)
+{
+    lwm_vm_write_pair_slow(lwm, 0u, 0u);
+    if (sl) lwm_word_unlock(sl);
+    ctx->gpr[3] = 0;
+}
+static LWM_FORCEINLINE void lwm_unlock_with_rc(ppu_context* ctx, uint32_t lwm,
+                                               struct LwmSlot* sl, uint32_t rc)
+{
+    if (__builtin_expect(rc > 1u, 0)) {   /* recursive hold: count down, keep the lock */
+        lwm_unlock_recursive(ctx, lwm, rc);
+        return;
+    }
+    if (__builtin_expect(!lwm_vm_write_pair_try(lwm, 0u, 0u), 0)) {
+        lwm_unlock_pair_slow_end(ctx, lwm, sl);
+        return;
+    }
+    if (sl != nullptr &&
+        __builtin_expect(__atomic_exchange_n(&sl->state, 0, __ATOMIC_RELEASE) == 2, 0)) {
+        lwm_unlock_wake_end(ctx, sl);
+        return;
+    }
+    ctx->gpr[3] = 0;
+}
+LWM_NOINLINE static void lwm_unlock_cache_miss(ppu_context* ctx, uint32_t lwm)
+{
+    /* Start the slot cache lookup before guest memory accesses so OoO overlaps them. */
+    struct LwmSlot* sl = lwm_slot_fast(lwm);
+    uint32_t rc;
+    if (!lwm_vm_read32_try(lwm + LWM_RECUR, &rc)) rc = vm_read32(lwm + LWM_RECUR);
+    lwm_unlock_with_rc(ctx, lwm, sl, rc);
+}
+LWM_NOINLINE static void lwm_unlock_read_slow(ppu_context* ctx, uint32_t lwm, struct LwmSlot* sl)
+{
+    lwm_unlock_with_rc(ctx, lwm, sl, vm_read32(lwm + LWM_RECUR));
+}
 /* Direct fast-path entry called by ps3_hle_call (NID 0x1BC200F4) and registered in g_ctx. */
 extern "C" void hle_sys_lwmutex_unlock_fast(ppu_context* ctx)
 {
@@ -893,17 +989,17 @@ extern "C" void hle_sys_lwmutex_unlock_fast(ppu_context* ctx)
     }
     const uint32_t lwm = (uint32_t)ctx->gpr[3];
     /* Start the slot cache lookup before guest memory accesses so OoO overlaps them. */
-    struct LwmSlot* sl = lwm_slot_fast(lwm);
-    const uint32_t rc  = lwm_vm_read32(lwm + LWM_RECUR);
-    if (__builtin_expect(rc > 1u, 0)) {   /* recursive hold: count down, keep the lock */
-        lwm_vm_write32(lwm + LWM_RECUR, rc - 1u);
-        ctx->gpr[3] = 0;
+    struct LwmSlot* sl = lwm_tls_lookup(lwm);
+    if (__builtin_expect(lwm != 0u && sl == nullptr, 0)) {
+        lwm_unlock_cache_miss(ctx, lwm);
         return;
     }
-    lwm_vm_write_pair(lwm, 0u, 0u);
-    if (__builtin_expect(sl != nullptr, 1))
-        lwm_word_unlock(sl);
-    ctx->gpr[3] = 0;
+    uint32_t rc;
+    if (__builtin_expect(lwm_vm_read32_try(lwm + LWM_RECUR, &rc), 1)) {
+        lwm_unlock_with_rc(ctx, lwm, sl, rc);
+    } else {
+        lwm_unlock_read_slow(ctx, lwm, sl);
+    }
 }
 
 /* sys_lwcond (sysPrxForUser) — guest-side condition variable, paired with an
@@ -1274,23 +1370,29 @@ LWM_NOINLINE static void lwc_wake_slow(uint32_t cond, bool all, ppu_context* ctx
 }
 
 /* Common signal path: no waiters, per-object model, no tracing. Keeps the
- * StoreLoad fence and the lock-free waiter checks, but avoids the C++ lock_guard
- * / notify frame and stack canary of the contended/old-model path. */
-static inline void lwc_wake(uint32_t cond, bool all, ppu_context* ctx, const char* what)
+ * StoreLoad fence and the lock-free waiter checks, returning:
+ *   2 = handled (no wake needed), 1 = call slow path without another fence,
+ *   0 = call slow path with the StoreLoad fence (also covers cold cfg init). */
+static inline int lwc_wake_try(uint32_t cond)
 {
-    const LwcRuntimeCfg& lc = lwc_rt_cfg();
-    const bool lws = lc.lws != 0;
-    const bool per_obj = lc.per_obj_env && g_ab_mask != lc.ab_phase;
-    if (__builtin_expect(lws || lc.trace != 0 || !per_obj, 0)) {
-        lwc_wake_slow(cond, all, ctx, what, true);
-        return;
-    }
+    if (__builtin_expect(!__atomic_load_n(&g_lwc_rt_cfg.inited, __ATOMIC_ACQUIRE), 0))
+        return 0;
+    const LwcRuntimeCfg& lc = g_lwc_rt_cfg;
+    if (__builtin_expect(lc.lws != 0 || lc.trace != 0 ||
+                         !lc.per_obj_env || g_ab_mask == lc.ab_phase, 0))
+        return 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    LwcBucket& b = lwc_bucket(cond);
+    const LwcBucket& b = lwc_bucket(cond);
     if (__builtin_expect(b.waiters.load(std::memory_order_relaxed) > 0 ||
-                         g_lwc_old_waiters.load(std::memory_order_relaxed) > 0, 0)) {
-        lwc_wake_slow(cond, all, ctx, what, false);
-    }
+                         g_lwc_old_waiters.load(std::memory_order_relaxed) > 0, 0))
+        return 1;
+    return 2;
+}
+LWM_NOINLINE static void lwc_wake_slow_and_finish(uint32_t cond, bool all, ppu_context* ctx,
+                                                  const char* what, bool fence)
+{
+    lwc_wake_slow(cond, all, ctx, what, fence);
+    ctx->gpr[3] = 0;
 }
 } /* namespace */
 static void sys_lwcond_destroy(ppu_context* ctx)
@@ -1305,9 +1407,27 @@ static void sys_lwcond_destroy(ppu_context* ctx)
       lwc_erase_bucket_locked(b, cond); }
     ctx->gpr[3] = 0;
 }
-static void sys_lwcond_signal(ppu_context* ctx)     { lwc_wake((uint32_t)ctx->gpr[3], false, ctx, "signal");     ctx->gpr[3] = 0; }
-static void sys_lwcond_signal_all(ppu_context* ctx) { lwc_wake((uint32_t)ctx->gpr[3], true,  ctx, "signal_all"); ctx->gpr[3] = 0; }
-static void sys_lwcond_signal_to(ppu_context* ctx)  { lwc_wake((uint32_t)ctx->gpr[3], false, ctx, "signal_to");  ctx->gpr[3] = 0; }
+static void sys_lwcond_signal(ppu_context* ctx)
+{
+    const uint32_t cond = (uint32_t)ctx->gpr[3];
+    const int r = lwc_wake_try(cond);
+    if (__builtin_expect(r == 2, 1)) { ctx->gpr[3] = 0; return; }
+    lwc_wake_slow_and_finish(cond, false, ctx, "signal", r == 0);
+}
+static void sys_lwcond_signal_all(ppu_context* ctx)
+{
+    const uint32_t cond = (uint32_t)ctx->gpr[3];
+    const int r = lwc_wake_try(cond);
+    if (__builtin_expect(r == 2, 1)) { ctx->gpr[3] = 0; return; }
+    lwc_wake_slow_and_finish(cond, true, ctx, "signal_all", r == 0);
+}
+static void sys_lwcond_signal_to(ppu_context* ctx)
+{
+    const uint32_t cond = (uint32_t)ctx->gpr[3];
+    const int r = lwc_wake_try(cond);
+    if (__builtin_expect(r == 2, 1)) { ctx->gpr[3] = 0; return; }
+    lwc_wake_slow_and_finish(cond, false, ctx, "signal_to", r == 0);
+}
 /* Release the paired lwmutex, block until signalled (see above), reacquire.
  * Registers as a waiter BEFORE dropping the guest mutex so a signal sent by the
  * next holder cannot be lost. Handles recursive holds by saving the count.

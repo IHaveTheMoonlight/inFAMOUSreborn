@@ -2239,7 +2239,9 @@ static LV2_NOINLINE int spu_deliver_task_exit_event(spu_context* spu, unsigned c
         uint32_t flag_id = spu_channel_read(&spu->ch_out_mbox);
         uint32_t bit = value & 0xFFFFFFu;
         if (bit < 64) {
-            ppu_context call = {0};
+            /* sys_event_flag_set only consumes r3/r4; avoid a ~1.1 KB zeroing
+             * memset of the whole ppu_context on every SPU task-exit event. */
+            ppu_context call;
             call.gpr[3] = flag_id;
             call.gpr[4] = 1ull << bit;
             result = (uint32_t)sys_event_flag_set(&call);
@@ -2259,16 +2261,18 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
     /* No lv2 group: SPU code under SPURS. Only its user events route, through
      * the ports cellSpursAttachLv2EventQueue bound; the rest stays as it was. */
     if (!group_id) {
-        if (code < 128) spurs_q = spurs_port_queue(code & 63);
-        if (code >= 128 || !spurs_q) {
-            if (code < 128 && s_spu_evt_drop_n < 16)
+        if (code >= 128) return 0;
+        spurs_q = spurs_port_queue(code & 63);
+        if (!spurs_q) {
+            if (s_spu_evt_drop_n < 16)
                 spu_evt_log_spurs_drop(spu, code, value);
             return 0;
         }
+    } else {
+        if (code == 128 || code == 192)
+            return spu_deliver_task_exit_event(spu, code, value);
+        if (code >= 128) return 0;
     }
-    if (code == 128 || code == 192)
-        return spu_deliver_task_exit_event(spu, code, value);
-    if (code >= 128) return 0;
     uint32_t result = CELL_EINVAL;
     if (spu->ch_out_mbox.count) {
         uint32_t data = spu_channel_read(&spu->ch_out_mbox);
@@ -2298,7 +2302,7 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
             int rc = sys_event_queue_push_by_id(queue, 0xFFFFFFFF53505501ull,
                 spu_id, ((uint64_t)port << 32) | (value & 0xFFFFFFu), data);
             result = rc == 0 ? CELL_OK : CELL_EBUSY;
-            if (rc == 0 && group_id && thread) {
+            if (rc == 0 && thread) {   /* thread is only set on the lv2-group path */
                 thread->recv_user_events++;
             }
             if (__builtin_expect(s_spu_evt_user_n < 32, 0))

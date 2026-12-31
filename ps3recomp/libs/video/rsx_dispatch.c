@@ -469,6 +469,21 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
      * 0x1800..0x183C do anything beyond the plain register store. */
     if (method >= 0x1600u && method < 0x1880u) {
         if (method >= 0x1800u && method < 0x1840u) {
+            /* Ordered by submission frequency: array/index batches are the
+             * bulk of the draw stream, begin/end frames them, inline arrays
+             * are rare immediate-mode batches. */
+            if (method == M_VB_VERTEX_BATCH) {
+                if (rsx->sink.draw_arrays)
+                    rsx->sink.draw_arrays(rsx->sink.user, rsx,
+                                          arg & 0xFFFFFF, (arg >> 24) + 1);
+                return;
+            }
+            if (method == M_VB_INDEX_BATCH) {
+                if (rsx->sink.draw_index_array)
+                    rsx->sink.draw_index_array(rsx->sink.user, rsx,
+                                               arg & 0xFFFFFF, (arg >> 24) + 1);
+                return;
+            }
             switch (method) {
             case M_VERTEX_BEGIN_END:
                 if (arg) {
@@ -507,18 +522,6 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
                 }
                 return;
             }
-
-            case M_VB_VERTEX_BATCH:
-                if (rsx->sink.draw_arrays)
-                    rsx->sink.draw_arrays(rsx->sink.user, rsx,
-                                          arg & 0xFFFFFF, (arg >> 24) + 1);
-                return;
-
-            case M_VB_INDEX_BATCH:
-                if (rsx->sink.draw_index_array)
-                    rsx->sink.draw_index_array(rsx->sink.user, rsx,
-                                               arg & 0xFFFFFF, (arg >> 24) + 1);
-                return;
 
             default:
                 break;

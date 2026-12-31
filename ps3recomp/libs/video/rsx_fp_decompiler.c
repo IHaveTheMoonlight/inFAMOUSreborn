@@ -15,6 +15,14 @@
 #include <stdio.h>
 #include <string.h>
 
+#if defined(_MSC_VER)
+#define FP_COLD_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define FP_COLD_NOINLINE __attribute__((noinline, cold))
+#else
+#define FP_COLD_NOINLINE
+#endif
+
 /* ---- DWORD 0 (OPDEST) --------------------------------------------------- */
 #define FP_END              (1u << 0)
 #define FP_OUT_REG_SHIFT    1
@@ -98,6 +106,27 @@ const char* rsx_fp_opcode_name(u32 op)
     case OP_FENCT: return "FENCT"; case OP_FENCB: return "FENCB";
     default:     return "?";
     }
+}
+
+/* Mnemonic lengths mirroring rsx_fp_opcode_name (unknown opcode -> "?"). */
+static const u8 fp_opcode_name_len_tab[64] = {
+    [OP_NOP] = 3, [OP_MOV] = 3, [OP_MUL] = 3, [OP_ADD] = 3, [OP_MAD] = 3,
+    [OP_DP3] = 3, [OP_DP4] = 3, [OP_DST] = 3, [OP_MIN] = 3, [OP_MAX] = 3,
+    [OP_SLT] = 3, [OP_SGE] = 3, [OP_SLE] = 3, [OP_SGT] = 3, [OP_SNE] = 3,
+    [OP_SEQ] = 3, [OP_FRC] = 3, [OP_FLR] = 3, [OP_KIL] = 3,
+    [OP_DDX] = 3, [OP_DDY] = 3, [OP_TEX] = 3, [OP_TXP] = 3,
+    [OP_TXD] = 3, [OP_RCP] = 3, [OP_RSQ] = 3, [OP_EX2] = 3, [OP_LG2] = 3,
+    [OP_LIT] = 3, [OP_LRP] = 3, [OP_STR] = 3, [OP_SFL] = 3, [OP_COS] = 3,
+    [OP_SIN] = 3, [OP_POW] = 3, [OP_DP2A] = 4,
+    [OP_TXL] = 3, [OP_TXB] = 3, [OP_RFL] = 3, [OP_DP2] = 3, [OP_NRM] = 3,
+    [OP_DIV] = 3, [OP_DIVSQ] = 5, [OP_LIF] = 3, [OP_FENCT] = 5, [OP_FENCB] = 5
+};
+
+static inline u32 fp_opcode_name_len(u32 op)
+{
+    if (op >= 64u) return 1u;
+    const u8 n = fp_opcode_name_len_tab[op];
+    return n ? (u32)n : 1u;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -252,16 +281,49 @@ static inline u64 fp_hash_byte(u64 hash, u8 b)
     return (hash ^ (u64)b) * 1099511628211ull;
 }
 
+/* Load four consecutive bytes as one little-endian word on any host. */
+static inline u32 fp_load_le32(const u8* p)
+{
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    u32 w;
+    memcpy(&w, p, 4u);
+    return w;
+#elif defined(_MSC_VER) || defined(_WIN32)
+    u32 w;
+    memcpy(&w, p, 4u);
+    return w;
+#else
+    return (u32)p[0] | ((u32)p[1] << 8) |
+           ((u32)p[2] << 16) | ((u32)p[3] << 24);
+#endif
+}
+
+/* Word-wide FNV-1a step: exact same byte sequence as four fp_hash_byte calls. */
+static inline u64 fp_hash_u32_le(u64 hash, u32 w)
+{
+    hash = fp_hash_byte(hash, (u8)(w & 0xFFu));
+    hash = fp_hash_byte(hash, (u8)((w >> 8) & 0xFFu));
+    hash = fp_hash_byte(hash, (u8)((w >> 16) & 0xFFu));
+    hash = fp_hash_byte(hash, (u8)(w >> 24));
+    return hash;
+}
+
+static inline u32 fp_hash32_u32_le(u32 h, u32 w)
+{
+    h = (h ^ (w & 0xFFu)) * 16777619u;
+    h = (h ^ ((w >> 8) & 0xFFu)) * 16777619u;
+    h = (h ^ ((w >> 16) & 0xFFu)) * 16777619u;
+    h = (h ^ (w >> 24)) * 16777619u;
+    return h;
+}
+
 static inline u64 fp_hash_16(const u8* p, u64 h)
 {
-    h = fp_hash_byte(h, p[0]);  h = fp_hash_byte(h, p[1]);
-    h = fp_hash_byte(h, p[2]);  h = fp_hash_byte(h, p[3]);
-    h = fp_hash_byte(h, p[4]);  h = fp_hash_byte(h, p[5]);
-    h = fp_hash_byte(h, p[6]);  h = fp_hash_byte(h, p[7]);
-    h = fp_hash_byte(h, p[8]);  h = fp_hash_byte(h, p[9]);
-    h = fp_hash_byte(h, p[10]); h = fp_hash_byte(h, p[11]);
-    h = fp_hash_byte(h, p[12]); h = fp_hash_byte(h, p[13]);
-    h = fp_hash_byte(h, p[14]); h = fp_hash_byte(h, p[15]);
+    h = fp_hash_u32_le(h, fp_load_le32(p + 0));
+    h = fp_hash_u32_le(h, fp_load_le32(p + 4));
+    h = fp_hash_u32_le(h, fp_load_le32(p + 8));
+    h = fp_hash_u32_le(h, fp_load_le32(p + 12));
     return h;
 }
 
@@ -269,15 +331,206 @@ static u64 fp_hash_bytes(const void* data, u32 size, u64 hash)
 {
     const u8* bytes = (const u8*)data;
     u32 i = 0;
-    for (; i + 4u <= size; i += 4u) {
-        hash = fp_hash_byte(hash, bytes[i + 0u]);
-        hash = fp_hash_byte(hash, bytes[i + 1u]);
-        hash = fp_hash_byte(hash, bytes[i + 2u]);
-        hash = fp_hash_byte(hash, bytes[i + 3u]);
+    for (; i + 16u <= size; i += 16u) {
+        hash = fp_hash_u32_le(hash, fp_load_le32(bytes + i + 0u));
+        hash = fp_hash_u32_le(hash, fp_load_le32(bytes + i + 4u));
+        hash = fp_hash_u32_le(hash, fp_load_le32(bytes + i + 8u));
+        hash = fp_hash_u32_le(hash, fp_load_le32(bytes + i + 12u));
     }
+    for (; i + 4u <= size; i += 4u)
+        hash = fp_hash_u32_le(hash, fp_load_le32(bytes + i));
     for (; i < size; ++i)
         hash = fp_hash_byte(hash, bytes[i]);
     return hash;
+}
+
+/* Two decimal digits per byte pair, for branch-light small integer output. */
+static const char fp_dig2[201] =
+    "00010203040506070809"
+    "10111213141516171819"
+    "20212223242526272829"
+    "30313233343536373839"
+    "40414243444546474849"
+    "50515253545556575859"
+    "60616263646566676869"
+    "70717273747576777879"
+    "80818283848586878889"
+    "90919293949596979899";
+
+/* Append a decimal u32 to a caller-sized cursor buffer. */
+static inline char* fp_append_u32(char* d, u32 v)
+{
+    if (v < 10u) {
+        *d++ = (char)('0' + v);
+        return d;
+    }
+    if (v < 100u) {
+        const char* s = fp_dig2 + (v << 1);
+        d[0] = s[0]; d[1] = s[1];
+        return d + 2;
+    }
+    if (v < 10000u) {
+        const u32 q = v / 100u;
+        const u32 r = v - q * 100u;
+        const char* ls = fp_dig2 + (r << 1);
+        if (q < 10u) {
+            d[0] = (char)('0' + q);
+            d[1] = ls[0]; d[2] = ls[1];
+            return d + 3;
+        }
+        const char* hs = fp_dig2 + (q << 1);
+        d[0] = hs[0]; d[1] = hs[1]; d[2] = ls[0]; d[3] = ls[1];
+        return d + 4;
+    }
+    char tmp[10];
+    u32 n = 0;
+    do {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v);
+    do { *d++ = tmp[--n]; } while (n);
+    return d;
+}
+
+/* Emit value / 10^frac_digits (value < 10^precision, no trailing zeros),
+ * returning NULL when %g would switch to scientific notation (exponent < -4).
+ * Callers only produce values with nd <= precision <= 9 digits. */
+static inline char* fp_emit_scaled_decimal(char* d, u32 value, u32 frac_digits)
+{
+    char digs[12];
+    u32 nd = 0;
+    u32 v = value;
+    while (v) {
+        digs[nd++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    if ((int)nd - 1 - (int)frac_digits < -4)
+        return NULL;
+    if (nd <= frac_digits) {
+        *d++ = '0';
+        *d++ = '.';
+        for (u32 z = nd; z < frac_digits; z++) *d++ = '0';
+        for (u32 i = nd; i > 0u; i--) *d++ = digs[i - 1u];
+    } else {
+        for (u32 i = nd; i > frac_digits; i--) *d++ = digs[i - 1u];
+        *d++ = '.';
+        for (u32 i = frac_digits; i > 0u; i--) *d++ = digs[i - 1u];
+    }
+    return d;
+}
+
+/* Fast finite float -> %g (precision 6 or 9) for values whose exact decimal
+ * expansion needs at most `precision` significant digits and prints in fixed
+ * notation: zero, integral values below 10^precision, and short dyadics such
+ * as 0.5/0.25/0.125. Returns -1 for everything else (caller uses snprintf so
+ * rounding and exponent spellings stay byte-identical). Writes no NUL. */
+static inline int fp_fmt_f32_g_fast(char* dst, float v, u32 precision)
+{
+    if (precision != 6u && precision != 9u)
+        return -1;
+    u32 bits;
+    memcpy(&bits, &v, 4u);
+    const u32 sign = bits >> 31;
+    const u32 exp_bits = (bits >> 23) & 0xFFu;
+    const u32 mant = bits & 0x7FFFFFu;
+    if (exp_bits == 0xFFu)
+        return -1;
+    char* d = dst;
+    if (exp_bits == 0u) {
+        if (mant == 0u) {
+            if (sign) *d++ = '-';
+            *d++ = '0';
+            return (int)(d - dst);
+        }
+        return -1; /* subnormal: exponent always scientific */
+    }
+    u32 sig = mant | 0x800000u;
+    const int shift = (int)exp_bits - 150;
+    const u64 limit = precision == 6u ? 1000000ull : 1000000000ull;
+    u64 value;
+    u32 frac_digits = 0u;
+    if (shift >= 0) {
+        if (shift > 32)
+            return -1;
+        value = (u64)sig << shift;
+        if (value >= limit)
+            return -1;
+    } else {
+        frac_digits = (u32)(-shift);
+        while (frac_digits > 0u && (sig & 1u) == 0u) {
+            sig >>= 1;
+            frac_digits--;
+        }
+        value = sig;
+        if (frac_digits > 0u) {
+            for (u32 i = 0; i < frac_digits; i++) {
+                value *= 5u;
+                if (value >= limit)
+                    return -1;
+            }
+        } else if (value >= limit) {
+            return -1;
+        }
+    }
+    if (sign) *d++ = '-';
+    if (frac_digits == 0u) {
+        char* e = fp_append_u32(d, (u32)value);
+        return (int)(e - dst);
+    }
+    char* e = fp_emit_scaled_decimal(d, (u32)value, frac_digits);
+    if (!e)
+        return -1;
+    return (int)(e - dst);
+}
+
+FP_COLD_NOINLINE static int fp_fmt_float_g_slow(char* dst, size_t cap,
+                                                float v, u32 precision)
+{
+    if (precision == 6u)
+        return snprintf(dst, cap, "%g", (double)v);
+    if (precision == 9u)
+        return snprintf(dst, cap, "%.9g", (double)v);
+    return snprintf(dst, cap, "%.*g", (int)precision, (double)v);
+}
+
+/* snprintf-compatible scalar %g formatter (NUL-terminates when cap > 0). */
+static inline int fp_fmt_float_g(char* dst, size_t cap, float v, u32 precision)
+{
+    const int n = fp_fmt_f32_g_fast(dst, v, precision);
+    if (n >= 0 && (size_t)n < cap) {
+        dst[n] = '\0';
+        return n;
+    }
+    return fp_fmt_float_g_slow(dst, cap, v, precision);
+}
+
+FP_COLD_NOINLINE static int fp_format_float4_slow(char* dst, size_t cap,
+                                                  const float* k)
+{
+    return snprintf(dst, cap, "float4(%g,%g,%g,%g)",
+                    (double)k[0], (double)k[1], (double)k[2], (double)k[3]);
+}
+
+/* snprintf-compatible "float4(%g,%g,%g,%g)" builder. */
+static inline int fp_format_float4_literal(char* dst, size_t cap,
+                                           const float* k)
+{
+    if (cap < 96u)
+        return fp_format_float4_slow(dst, cap, k);
+    char* d = dst;
+    memcpy(d, "float4(", 7u);
+    d += 7u;
+    for (u32 i = 0; i < 4u; i++) {
+        if (i) *d++ = ',';
+        const size_t rem = cap - (size_t)(d - dst);
+        const int n = fp_fmt_float_g(d, rem, k[i], 6u);
+        if (n < 0 || (size_t)n + 2u > rem)
+            return fp_format_float4_slow(dst, cap, k);
+        d += (size_t)n;
+    }
+    *d++ = ')';
+    *d = '\0';
+    return (int)(d - dst);
 }
 
 u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed)
@@ -334,9 +587,8 @@ u64 rsx_fp_literal_source_hash(
                 &constants.values[slot][component],
                 sizeof(value[component]));
         char literal[128];
-        const int length = snprintf(
-            literal, sizeof(literal), "float4(%g,%g,%g,%g)",
-            value[0], value[1], value[2], value[3]);
+        const int length = fp_format_float4_literal(
+            literal, sizeof(literal), value);
         if (length < 0 || (u32)length >= sizeof(literal))
             return 0;
         hash = fp_hash_bytes(literal, (u32)length, hash);
@@ -379,12 +631,33 @@ int rsx_vertex_constant_ring_plan(
  * overhead. */
 typedef struct { char* p; u32 cap; u32 len; int ok; } Out;
 
+/* Short copies inline to fixed-width moves; only long fragments call memcpy. */
+static inline void fp_copy_small(char* d, const char* s, u32 n)
+{
+    if (n >= 16u) {
+        memcpy(d, s, 16); d += 16; s += 16; n -= 16u;
+        if (n >= 16u) {
+            memcpy(d, s, 16); d += 16; s += 16; n -= 16u;
+            if (n >= 16u) {
+                memcpy(d, s, 16); d += 16; s += 16; n -= 16u;
+            }
+        }
+    }
+    if (n >= 8u) { memcpy(d, s, 8); d += 8; s += 8; n -= 8u; }
+    if (n >= 4u) { memcpy(d, s, 4); d += 4; s += 4; n -= 4u; }
+    if (n >= 2u) { memcpy(d, s, 2); d += 2; s += 2; n -= 2u; }
+    if (n) d[0] = s[0];
+}
+
 static inline void out_bytes(Out* o, const char* s, u32 n)
 {
     if (!o->ok) return;
     const u32 len = o->len;
     if (len + n + 1u > o->cap) { o->ok = 0; return; }
-    memcpy(o->p + len, s, n);
+    if (n <= 63u)
+        fp_copy_small(o->p + len, s, n);
+    else
+        memcpy(o->p + len, s, n);
     o->len = len + n;
 }
 
@@ -404,17 +677,33 @@ static inline void out_terminate(Out* o)
     if (o->cap && o->len < o->cap) o->p[o->len] = '\0';
 }
 
-/* Append a decimal u32 to a caller-sized cursor buffer. */
-static inline char* fp_append_u32(char* d, u32 v)
+FP_COLD_NOINLINE static int fp_decompile_error(Out* o, int terminate)
 {
-    char tmp[10];
-    u32 n = 0;
-    do {
-        tmp[n++] = (char)('0' + (v % 10u));
-        v /= 10u;
-    } while (v);
-    do { *d++ = tmp[--n]; } while (n);
-    return d;
+    if (terminate && o) out_terminate(o);
+    return -1;
+}
+
+FP_COLD_NOINLINE static void fp_diag_loop(const char* kind, u32 init,
+                                          u32 end_n, u32 inc, int depth)
+{
+    static int n = 0;
+    if (n < 16) {
+        fprintf(stderr, "[FP] %s loop init=%u end=%u inc=%u depth=%d\n",
+                kind, init, end_n, inc, depth);
+        n++;
+    }
+}
+
+FP_COLD_NOINLINE static void fp_diag_extract_consts(int n, const float* out)
+{
+    static int m = 0;
+    if (m < 3) {
+        m++;
+        fprintf(stderr, "[FPK] %d consts%c", n, 10);
+        for (int q = 0; q < n; q++)
+            fprintf(stderr, "   k[%2d] = (%g %g %g %g)%c", q, out[q * 4 + 0],
+                    out[q * 4 + 1], out[q * 4 + 2], out[q * 4 + 3], 10);
+    }
 }
 
 static inline void out_u32(Out* o, u32 v)
@@ -425,6 +714,36 @@ static inline void out_u32(Out* o, u32 v)
         if (len + 2u > o->cap) { o->ok = 0; return; }
         o->p[len] = (char)('0' + v);
         o->len = len + 1u;
+        return;
+    }
+    if (v < 100u) {
+        const u32 len = o->len;
+        if (len + 3u > o->cap) { o->ok = 0; return; }
+        const char* s = fp_dig2 + (v << 1);
+        char* d = o->p + len;
+        d[0] = s[0]; d[1] = s[1];
+        o->len = len + 2u;
+        return;
+    }
+    if (v < 10000u) {
+        const u32 q = v / 100u;
+        const u32 r = v - q * 100u;
+        const char* ls = fp_dig2 + (r << 1);
+        if (q < 10u) {
+            const u32 len = o->len;
+            if (len + 4u > o->cap) { o->ok = 0; return; }
+            char* d = o->p + len;
+            d[0] = (char)('0' + q);
+            d[1] = ls[0]; d[2] = ls[1];
+            o->len = len + 3u;
+            return;
+        }
+        const u32 len = o->len;
+        if (len + 5u > o->cap) { o->ok = 0; return; }
+        const char* hs = fp_dig2 + (q << 1);
+        char* d = o->p + len;
+        d[0] = hs[0]; d[1] = hs[1]; d[2] = ls[0]; d[3] = ls[1];
+        o->len = len + 4u;
         return;
     }
     char tmp[10];
@@ -444,11 +763,6 @@ static inline void out_i32(Out* o, int v)
 {
     if (v < 0) { out_ch(o, '-'); out_u32(o, (u32)(-(long long)v)); }
     else       { out_u32(o, (u32)v); }
-}
-
-static inline void out_puts(Out* o, const char* s)
-{
-    out_bytes(o, s, (u32)strlen(s));
 }
 
 /* Decoded view of one source word. */
@@ -686,7 +1000,8 @@ static int rsx_fp_decompile_internal(
     const u8* ucode, u32 max_bytes, u32 ctrl, u32 tex_cube_mask,
     int buffered, char* out, u32 out_size, u32* out_constant_count)
 {
-    if (!ucode || !out || out_size == 0) return -1;
+    if (!ucode || !out || out_size == 0)
+        return fp_decompile_error(NULL, 0);
 
     u32 buffered_constant_count = 0;
     if (out_constant_count)
@@ -775,14 +1090,12 @@ static int rsx_fp_decompile_internal(
 
         /* Inline constant: any CONST source pulls the next 16 bytes as a
          * float4 literal and advances past it. */
-        float k[4] = {0,0,0,0};
+        float k[4];
         if (has_k) {
             if (buffered) {
                 if (off + 16 > max_bytes ||
-                    constant_slot >= RSX_FP_MAX_INLINE_CONSTANTS) {
-                    out_terminate(&o);
-                    return -1;
-                }
+                    constant_slot >= RSX_FP_MAX_INLINE_CONSTANTS)
+                    return fp_decompile_error(&o, 1);
                 off += 16;
                 buffered_constant_count++;
             } else if (off + 16 <= max_bytes) {
@@ -799,6 +1112,8 @@ static int rsx_fp_decompile_internal(
                 memcpy(&k[2], &c2, 4);
                 memcpy(&k[3], &c3, 4);
                 off += 16;
+            } else {
+                k[0] = 0; k[1] = 0; k[2] = 0; k[3] = 0;
             }
         }
         const u32 this_slot = constant_slot;
@@ -835,9 +1150,8 @@ static int rsx_fp_decompile_internal(
                     out_lit(&o, "; _l"); out_i32(&o, n_loop); out_lit(&o, " < "); out_u32(&o, end_n);
                     out_lit(&o, "; _l"); out_i32(&o, n_loop); out_lit(&o, " += "); out_u32(&o, inc ? inc : 1u);
                     out_lit(&o, ") {\n");
-                    { static int n = 0; if ((n < 16 && n++ < 16))
-                        fprintf(stderr, "[FP] %s loop init=%u end=%u inc=%u depth=%d\n",
-                                opcode == 0x03 ? "LOOP" : "REP", init, end_n, inc, loops_open + 1); }
+                    fp_diag_loop(opcode == 0x03 ? "LOOP" : "REP",
+                                 init, end_n, inc, loops_open + 1);
                     n_loop++;
                     loops_open++;
                 }
@@ -919,9 +1233,8 @@ static int rsx_fp_decompile_internal(
                 *d++ = ']';
                 const_len = (u32)(d - k_buf);
             } else {
-                const int n = snprintf(k_buf, sizeof(k_buf),
-                                       "float4(%g,%g,%g,%g)",
-                                       k[0], k[1], k[2], k[3]);
+                const int n = fp_format_float4_literal(
+                    k_buf, sizeof(k_buf), k);
                 if (n > 0)
                     const_len = (u32)n < sizeof(k_buf)
                         ? (u32)n : (u32)(sizeof(k_buf) - 1u);
@@ -1091,7 +1404,8 @@ static int rsx_fp_decompile_internal(
         default:
             o.len = saved_len;
             out_lit(&o, "    /* TODO: unhandled FP opcode ");
-            out_puts(&o, rsx_fp_opcode_name(opcode));
+            out_bytes(&o, rsx_fp_opcode_name(opcode),
+                      fp_opcode_name_len(opcode));
             out_lit(&o, " */\n");
             handled = 0;
             break;
@@ -1232,10 +1546,8 @@ static int rsx_fp_decompile_internal(
 
         if (w0 & FP_END) { ended = 1; break; }
     }
-    if (buffered && !ended) {
-        out_terminate(&o);
-        return -1;
-    }
+    if (buffered && !ended)
+        return fp_decompile_error(&o, 1);
     if (out_constant_count)
         *out_constant_count = buffered_constant_count;
     /* A block whose end address is at or past END never saw it: close it. */
@@ -1338,8 +1650,8 @@ static int rsx_fp_decompile_internal(
     }
 
     out_terminate(&o);
-    if (!o.ok || !p.ok) return -1;
-    if (o.len + p.len + 1 > out_size) return -1;
+    if (!o.ok || !p.ok) return fp_decompile_error(NULL, 0);
+    if (o.len + p.len + 1 > out_size) return fp_decompile_error(NULL, 0);
     memmove(out + p.len, out, o.len + 1);
     memcpy(out, preamble, p.len);
     return count;
@@ -1433,14 +1745,9 @@ float rsx_fp_alpha_ref(u32 raw, u32 surface_color_format)
  * test has one input however many targets the program feeds. `cmp` is the
  * CELL_GCM function minus 0x200, with NEVER (0) spelled out and ALWAYS (7)
  * already handled by the caller. */
-static void fp_alpha_pass_expr(u32 cmp, const char* alpha, char* out, u32 out_size)
-{
-    static const char* op[8] = { NULL, "<", "==", "<=", ">", "!=", ">=", NULL };
-    if (cmp == 0 || cmp >= 7 || !op[cmp])
-        snprintf(out, out_size, "false");
-    else
-        snprintf(out, out_size, "%s.a %s _rsx_alpha_ref", alpha, op[cmp]);
-}
+static const char* const fp_alpha_cmp_txt[8] =
+    { NULL, "<", "==", "<=", ">", "!=", ">=", NULL };
+static const u8 fp_alpha_cmp_len[8] = { 0, 1, 2, 2, 1, 2, 2, 0 };
 
 /* Where that alpha lives, and what type the value being returned has. */
 static int fp_returns_struct(const char* hlsl)
@@ -1485,21 +1792,39 @@ int rsx_fp_apply_alpha_test(char* hlsl, u32 out_size, u32 func, float ref)
     output[expr_len] = '\0';
 
     const int mrt = fp_returns_struct(hlsl);
-    char pass[96];
-    fp_alpha_pass_expr(cmp, mrt ? "_rsx_out.t0" : "_rsx_out", pass, sizeof(pass));
     char suffix[512];
-    const int n = snprintf(suffix, sizeof(suffix),
-        "    %s _rsx_out = %s;\n"
-        "    const float _rsx_alpha_ref = %.9g;\n"
-        "    if (!(%s)) discard;\n"
-        "    return _rsx_out;\n}\n",
-        mrt ? "PSOutput" : "float4", output, (double)ref, pass);
-    if (n < 0 || (u32)n >= sizeof(suffix))
+    Out so = { suffix, sizeof(suffix), 0u, 1 };
+    if (mrt)
+        out_lit(&so, "    PSOutput _rsx_out = ");
+    else
+        out_lit(&so, "    float4 _rsx_out = ");
+    out_bytes(&so, output, (u32)expr_len);
+    out_lit(&so, ";\n    const float _rsx_alpha_ref = ");
+    char ref_text[32];
+    const int ref_len = fp_fmt_float_g(ref_text, sizeof(ref_text), ref, 9u);
+    if (ref_len < 0 || (u32)ref_len >= sizeof(ref_text))
         return -1;
+    out_bytes(&so, ref_text, (u32)ref_len);
+    out_lit(&so, ";\n    if (!(");
+    if (cmp == 0 || cmp >= 7 || !fp_alpha_cmp_txt[cmp]) {
+        out_lit(&so, "false");
+    } else {
+        if (mrt)
+            out_lit(&so, "_rsx_out.t0.a ");
+        else
+            out_lit(&so, "_rsx_out.a ");
+        out_bytes(&so, fp_alpha_cmp_txt[cmp], fp_alpha_cmp_len[cmp]);
+        out_lit(&so, " _rsx_alpha_ref");
+    }
+    out_lit(&so, ")) discard;\n    return _rsx_out;\n}\n");
+    out_terminate(&so);
+    if (!so.ok)
+        return -1;
+    const size_t n = (size_t)so.len;
     const size_t prefix = (size_t)(marker - hlsl);
-    if (prefix + (size_t)n + 1 > out_size)
+    if (prefix + n + 1 > out_size)
         return -1;
-    memcpy(marker, suffix, (size_t)n + 1);
+    memcpy(marker, suffix, n + 1);
     return 1;
 }
 
@@ -1527,7 +1852,6 @@ int rsx_fp_apply_alpha_test_buffered(
     char output[96];
     memcpy(output, expression, expr_len);
     const int mrt = fp_returns_struct(hlsl);
-    static const char* const op[8] = { NULL, "<", "==", "<=", ">", "!=", ">=", NULL };
 
     const size_t prefix = (size_t)(marker - hlsl);
     Out so = { marker, out_size - (u32)prefix, 0u, 1 };
@@ -1537,14 +1861,14 @@ int rsx_fp_apply_alpha_test_buffered(
         out_lit(&so, "    float4 _rsx_out = ");
     out_bytes(&so, output, (u32)expr_len);
     out_lit(&so, ";\n    const float _rsx_alpha_ref = fp_alpha.x;\n    if (!(");
-    if (cmp == 0 || cmp >= 7 || !op[cmp]) {
+    if (cmp == 0 || cmp >= 7 || !fp_alpha_cmp_txt[cmp]) {
         out_lit(&so, "false");
     } else {
         if (mrt)
             out_lit(&so, "_rsx_out.t0.a ");
         else
             out_lit(&so, "_rsx_out.a ");
-        out_puts(&so, op[cmp]);
+        out_bytes(&so, fp_alpha_cmp_txt[cmp], fp_alpha_cmp_len[cmp]);
         out_lit(&so, " _rsx_alpha_ref");
     }
     out_lit(&so, ")) discard;\n    return _rsx_out;\n}\n");
@@ -1599,11 +1923,7 @@ int rsx_fp_extract_consts(const u8* ucode, u32 max_bytes, float* out, int max_ou
     }
     { static int dbg = -1;
       if (dbg < 0) { const char* e = getenv("FP_KDBG"); dbg = e ? atoi(e) : 0; }
-      if (dbg) { static int m = 0; if ((m < 3 && m++ < 3)) {
-        fprintf(stderr, "[FPK] %d consts%c", n, 10);
-        for (int _q = 0; _q < n; _q++)
-            fprintf(stderr, "   k[%2d] = (%g %g %g %g)%c", _q, out[_q*4+0],
-                    out[_q*4+1], out[_q*4+2], out[_q*4+3], 10); } }
+      if (dbg) fp_diag_extract_consts(n, out);
     }
     return n;
 }
@@ -1624,14 +1944,10 @@ u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes)
         const u32 w2 = fp_read_word_fast(ucode + off + 8);
         const u32 w3 = fp_read_word_fast(ucode + off + 12);
         const u8* p = ucode + off;
-        h = (h ^ p[0])  * 16777619u; h = (h ^ p[1])  * 16777619u;
-        h = (h ^ p[2])  * 16777619u; h = (h ^ p[3])  * 16777619u;
-        h = (h ^ p[4])  * 16777619u; h = (h ^ p[5])  * 16777619u;
-        h = (h ^ p[6])  * 16777619u; h = (h ^ p[7])  * 16777619u;
-        h = (h ^ p[8])  * 16777619u; h = (h ^ p[9])  * 16777619u;
-        h = (h ^ p[10]) * 16777619u; h = (h ^ p[11]) * 16777619u;
-        h = (h ^ p[12]) * 16777619u; h = (h ^ p[13]) * 16777619u;
-        h = (h ^ p[14]) * 16777619u; h = (h ^ p[15]) * 16777619u;
+        h = fp_hash32_u32_le(h, fp_load_le32(p + 0));
+        h = fp_hash32_u32_le(h, fp_load_le32(p + 4));
+        h = fp_hash32_u32_le(h, fp_load_le32(p + 8));
+        h = fp_hash32_u32_le(h, fp_load_le32(p + 12));
         off += 16;
         const int is_branch = (w2 & FP_BRANCH) != 0;
         const int has_k = !is_branch &&
@@ -1668,6 +1984,44 @@ u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes)
  * Cube units are skipped: their coordinate is a float3 direction, and
  * RSX_TEX_FMT_UNNORM has no meaning for one.
  */
+/* Fast exact %.9g spelling of 1/2^k for power-of-two dimensions whose decimal
+ * expansion fits in 9 significant digits in fixed notation; -1 otherwise. */
+static inline int fp_fmt_inv_pow2_g9(char* dst, u32 d)
+{
+    if (d == 0u || (d & (d - 1u)) != 0u)
+        return -1;
+    u32 k = 0;
+    for (u32 x = d; x > 1u; x >>= 1) k++;
+    if (k == 0u) {
+        dst[0] = '1';
+        dst[1] = '\0';
+        return 1;
+    }
+    u64 D = 1;
+    for (u32 i = 0; i < k; i++) {
+        D *= 5u;
+        if (D >= 1000000000ull)
+            return -1;
+    }
+    char* e = fp_emit_scaled_decimal(dst, (u32)D, k);
+    if (!e)
+        return -1;
+    *e = '\0';
+    return (int)(e - dst);
+}
+
+FP_COLD_NOINLINE static u32 fp_format_unnorm_scale_slow(
+    char* scale, u32 cap, u32 w, u32 h)
+{
+    const int n = snprintf(scale, cap, " * float2(%.9g, %.9g)",
+                           1.0 / (double)w, 1.0 / (double)h);
+    if (n <= 0) {
+        scale[0] = '\0';
+        return 0u;
+    }
+    return (u32)strlen(scale);
+}
+
 int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
                               const u32 dim[][2], u32 cube_mask)
 {
@@ -1713,9 +2067,26 @@ int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
 
         /* The scale suffix is invariant for every sample site of this unit. */
         char scale[80];
-        snprintf(scale, sizeof scale, " * float2(%.9g, %.9g)",
-                 1.0 / (double)w, 1.0 / (double)h);
-        const u32 slen = (u32)strlen(scale);
+        char sw[24], sh[24];
+        const int lw = fp_fmt_inv_pow2_g9(sw, w);
+        const int lh = fp_fmt_inv_pow2_g9(sh, h);
+        u32 slen;
+        if (lw > 0 && lh > 0) {
+            char* s = scale;
+            memcpy(s, " * float2(", 10u);
+            s += 10u;
+            memcpy(s, sw, (size_t)lw);
+            s += lw;
+            *s++ = ',';
+            *s++ = ' ';
+            memcpy(s, sh, (size_t)lh);
+            s += lh;
+            *s++ = ')';
+            *s = '\0';
+            slen = (u32)(s - scale);
+        } else {
+            slen = fp_format_unnorm_scale_slow(scale, sizeof(scale), w, h);
+        }
 
         for (int nidx = 0; nidx < 2; nidx++) {
             const char* needle = needle_ptr[nidx];

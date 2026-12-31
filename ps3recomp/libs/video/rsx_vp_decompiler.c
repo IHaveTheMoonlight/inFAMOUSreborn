@@ -36,10 +36,16 @@
 
 #if defined(_MSC_VER)
 #define VP_INLINE static __forceinline
+#define VP_NOINLINE __declspec(noinline)
+#define VP_COLD_NOINLINE __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)
 #define VP_INLINE static inline __attribute__((always_inline))
+#define VP_NOINLINE __attribute__((noinline))
+#define VP_COLD_NOINLINE __attribute__((noinline, cold))
 #else
 #define VP_INLINE static inline
+#define VP_NOINLINE
+#define VP_COLD_NOINLINE
 #endif
 
 /* ---- little-endian word read (RPCS3-capture native order) --------------- */
@@ -58,12 +64,15 @@ const char* rsx_vp_vec_name(u32 op)
         "SNE","STR","SSG","?","?","TXL"};
     return op < 26 ? n[op] : "?";
 }
+static const char* const vp_sca_names[21] = {
+    "NOP","MOV","RCP","RCC","RSQ","EXP","LOG","LIT",
+    "BRA","BRI","CAL","CLI","RET","LG2","EX2","SIN","COS","BRB","CLB","PSH","POP"};
 const char* rsx_vp_sca_name(u32 op)
 {
-    static const char* n[] = {"NOP","MOV","RCP","RCC","RSQ","EXP","LOG","LIT",
-        "BRA","BRI","CAL","CLI","RET","LG2","EX2","SIN","COS","BRB","CLB","PSH","POP"};
-    return op < 21 ? n[op] : "?";
+    return op < 21 ? vp_sca_names[op] : "?";
 }
+/* Every scalar mnemonic above is exactly three characters; unknown is one. */
+VP_INLINE u32 vp_sca_name_len(u32 op) { return op < 21 ? 3u : 1u; }
 
 u32 rsx_vp_program_size_instrs(const u8* ucode, u32 max_bytes)
 {
@@ -102,7 +111,7 @@ VP_INLINE void copy_small(char* d, const char* s, u32 n)
     if (n) d[0] = s[0];
 }
 
-static void out_long(Out* o, const char* s, u32 n)
+VP_NOINLINE static void out_long(Out* o, const char* s, u32 n)
 {
     if (o->len + n >= o->cap) { o->overflow = 1; return; }
     memcpy(o->p + o->len, s, n);
@@ -231,11 +240,6 @@ VP_INLINE void out_i32(Out* o, int v)
     }
 }
 
-VP_INLINE void emit(Out* o, const char* s)
-{
-    out_bytes(o, s, (u32)strlen(s));
-}
-
 /* ---- source operand ---------------------------------------------------- */
 static const char SWZ[4] = {'x','y','z','w'};
 
@@ -344,14 +348,15 @@ VP_INLINE u32 vp_branch_target(u32 d0, u32 d2, u32 d3)
  * cond: 0 = never, 1 LT, 2 EQ, 3 LE, 4 GT, 5 NE, 6 GE, 7 = always. */
 typedef struct { int test; u32 cond, sel; char swz[4]; } CondCtx;
 
+static const char* const VP_CMP_TXT[8] = { 0, "<", "==", "<=", ">", "!=", ">=", 0 };
+static const u8 VP_CMP_LEN[8] = { 0, 1, 2, 2, 1, 2, 2, 0 };
+
 /* Emit the store, predicated per component when a cond test is active. */
 VP_INLINE void emit_store_cc_fast(Out* b, const char* dst_prefix, u32 prefix_len,
                                   u32 idx, const char* m, u32 mlen, const CondCtx* cc)
 {
     if (!cc->test) { emit_store_fast(b, dst_prefix, prefix_len, idx, m, mlen); return; }
     if (cc->cond == 0) return;                      /* FL: never writes */
-    static const char* const cmp[8] = { 0, "<", "==", "<=", ">", "!=", ">=", 0 };
-    static const u8 cmplen[8] = { 0, 1, 2, 2, 1, 2, 2, 0 };
     for (u32 k = 0; k < mlen; k++) {
         const char ch = m[k];
         const int ci = (ch == 'x') ? 0 : (ch == 'y') ? 1 : (ch == 'z') ? 2 : 3;
@@ -360,7 +365,7 @@ VP_INLINE void emit_store_cc_fast(Out* b, const char* dst_prefix, u32 prefix_len
         out_lit(b, "].");
         out_ch(b, cc->swz[ci]);
         out_ch(b, ' ');
-        out_bytes(b, cmp[cc->cond], cmplen[cc->cond]);
+        out_bytes(b, VP_CMP_TXT[cc->cond], VP_CMP_LEN[cc->cond]);
         out_lit(b, " 0.0) ");
         out_bytes(b, dst_prefix, prefix_len);
         out_ch(b, '[');
@@ -387,6 +392,28 @@ static const u8 VP_SCA_USE[32] = {
     4,  0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, /* 10..17 */
    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80  /* 18..1F */
 };
+
+VP_COLD_NOINLINE static int vp_analysis_fail(rsx_vp_input_analysis* analysis)
+{
+    analysis->input_mask = 0xFFFFu;
+    analysis->exact = 0;
+    return -1;
+}
+
+VP_COLD_NOINLINE static int vp_decompile_fail(void)
+{
+    return -1;
+}
+
+VP_COLD_NOINLINE static void vp_log_flow_program(int instrs, int iters)
+{
+    static int n = 0;
+    if (n < 16) {
+        fprintf(stderr, "[VP] flow-control program (%d instrs) -> state machine, cap %d steps/vertex\n",
+                instrs, iters);
+        n++;
+    }
+}
 
 int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
                           rsx_vp_input_analysis* analysis)
@@ -452,11 +479,8 @@ int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
             }
         }
     }
-    if (!ended) {
-        analysis->input_mask = 0xFFFFu;
-        analysis->exact = 0;
-        return -1;
-    }
+    if (!ended)
+        return vp_analysis_fail(analysis);
     analysis->input_mask = exact ? input_mask : 0xFFFFu;
     analysis->exact = exact;
     return instrs;
@@ -508,7 +532,7 @@ static int rsx_vp_decompile_impl(
     const u8* ucode, u32 max_bytes, u32 vtex_mask, int compact_inputs,
     u32 input_mask, char* out, u32 out_size)
 {
-    if (!ucode || !out || out_size < 256) return -1;
+    if (!ucode || !out || out_size < 256) return vp_decompile_fail();
 
     /* Emit directly into the caller's buffer (no intermediate body copy). */
     Out b = { out, out_size, 0, 0 };
@@ -716,8 +740,10 @@ static int rsx_vp_decompile_impl(
          * text took that constant's alpha of 0 and the alpha test discarded
          * every glyph. */
         CondCtx cc = { cond_test && cond != 7, cond, (d0 >> 25) & 1, {0} };
-        cc.swz[0] = SWZ[(d0 >> 8) & 3]; cc.swz[1] = SWZ[(d0 >> 6) & 3];
-        cc.swz[2] = SWZ[(d0 >> 4) & 3]; cc.swz[3] = SWZ[(d0 >> 2) & 3];
+        if (cc.test && cond != 0) {
+            cc.swz[0] = SWZ[(d0 >> 8) & 3]; cc.swz[1] = SWZ[(d0 >> 6) & 3];
+            cc.swz[2] = SWZ[(d0 >> 4) & 3]; cc.swz[3] = SWZ[(d0 >> 2) & 3];
+        }
         const int cc_update = ((d0 >> 14) & 1) && ((d0 >> 29) & 1);
         if (cc.test) n_cond_skipped++;
 
@@ -871,11 +897,12 @@ static int rsx_vp_decompile_impl(
          * silently. Mark it, with the decoded target, so a dump shows where a
          * program branches. */
         char flow_term[256];
-        Out ft = { flow_term, sizeof(flow_term), 0, 0 };
+        u32 flow_len = 0;
         if (vp_is_flow(sca_op)) {
+            Out ft = { flow_term, sizeof(flow_term), 0, 0 };
             const u32 tgt = vp_branch_target(d0, d2, d3);
             out_lit(&b, "    /* FLOW ");
-            emit(&b, rsx_vp_sca_name(sca_op));
+            out_bytes(&b, rsx_vp_sca_name(sca_op), vp_sca_name_len(sca_op));
             out_lit(&b, " @");
             out_i32(&b, instrs - 1);
             out_lit(&b, " -> ");
@@ -892,7 +919,6 @@ static int rsx_vp_decompile_impl(
             out_lit(&b, " */\n");
             /* The condition applies whether or not cond_test is set: every
              * branch in these programs has test=0 with a real cond. */
-            static const char* const cmp[8] = { 0, "<", "==", "<=", ">", "!=", ">=", 0 };
             char c[48];
             Out co = { c, sizeof(c), 0, 0 };
             if (cond == 7)      out_lit(&co, "true");
@@ -903,7 +929,7 @@ static int rsx_vp_decompile_impl(
                 out_lit(&co, "].");
                 out_ch(&co, SWZ[(d0 >> 8) & 3]);
                 out_ch(&co, ' ');
-                emit(&co, cmp[cond]);
+                out_bytes(&co, VP_CMP_TXT[cond], VP_CMP_LEN[cond]);
                 out_lit(&co, " 0.0)");
             }
             const int next = instrs;
@@ -936,9 +962,10 @@ static int rsx_vp_decompile_impl(
                 out_lit(&ft, "        _pc = ");
                 out_i32(&ft, next);
                 out_lit(&ft, "; /* TODO: ");
-                emit(&ft, rsx_vp_sca_name(sca_op));
+                out_bytes(&ft, rsx_vp_sca_name(sca_op), vp_sca_name_len(sca_op));
                 out_lit(&ft, " not modelled */\n");
             }
+            flow_len = ft.len;
         }
         /* ---- scalar ALU (reads SRC2) ---- */
         if (sm && sca_op != 0x00) {
@@ -1007,8 +1034,8 @@ static int rsx_vp_decompile_impl(
             }
         }
 
-        if (has_flow && ft.len) {
-            out_bytes(&b, flow_term, ft.len);
+        if (has_flow && flow_len) {
+            out_bytes(&b, flow_term, flow_len);
             out_lit(&b, "    }\n");
             block_open = 0;
         }
@@ -1016,16 +1043,9 @@ static int rsx_vp_decompile_impl(
     }
     if (block_open) out_lit(&b, "        _pc = -1;\n    }\n");
 
-    if (has_flow) {
-        static int n = 0;
-        if (n < 16) {
-            fprintf(stderr, "[VP] flow-control program (%d instrs) -> state machine, cap %d steps/vertex\n",
-                    instrs, s_iters);
-            n++;
-        }
-    }
-    if (b.overflow) return -1;
-    if (b.len - body_start >= body_cap) return -1;
+    if (has_flow) vp_log_flow_program(instrs, s_iters);
+    if (b.overflow) return vp_decompile_fail();
+    if (b.len - body_start >= body_cap) return vp_decompile_fail();
     if (has_flow) out_lit(&b, "    }\n");
 
     /* Output register map (see header comment): o0 = HPOS through the RSX
@@ -1042,7 +1062,7 @@ static int rsx_vp_decompile_impl(
 
     (void)n_cond_skipped;
     (void)n_flow_skipped;
-    if (b.overflow) return -1;
+    if (b.overflow) return vp_decompile_fail();
     out[b.len] = '\0';
     return instrs;
 }

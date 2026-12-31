@@ -97,6 +97,8 @@ pub fn native_rsx_smaa_luma_edges_2d(
         return -1i32
     }
 
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let th8 = std.simd.f32x8.splat(threshold)
     let zero = std.simd.f32x4.splat(0.0f32)
     let th = std.simd.f32x4.splat(threshold)
     let edges: u64 = 0u64
@@ -115,6 +117,32 @@ pub fn native_rsx_smaa_luma_edges_2d(
         }
 
         let x: u64 = 1u64
+        while x + 8u64 <= w64 {
+            let c0 = std.simd.f32x8.load_slice(luma, row + x)
+            let l0 = std.simd.f32x8.load_slice(luma, row + x - 1u64)
+            let t0 = std.simd.f32x8.load_slice(luma, row_t + x)
+            let c = std.simd.f32x8.select(c0 != c0, zero8, c0)
+            let l = std.simd.f32x8.select(l0 != l0, zero8, l0)
+            let t = std.simd.f32x8.select(t0 != t0, zero8, t0)
+            let b0 = std.simd.f32x8.abs(std.simd.f32x8.sub(c, l)) >= th8
+            let b1 = std.simd.f32x8.abs(std.simd.f32x8.sub(c, t)) >= th8
+            let m0bits = std.simd.boolx8.bitmask(b0)
+            let m1bits = std.simd.boolx8.bitmask(b1)
+            let e0 = (m0bits & 1u32) | ((m1bits & 1u32) << 1u32)
+            let e1 = ((m0bits >> 1u32) & 1u32) | (((m1bits >> 1u32) & 1u32) << 1u32)
+            let e2 = ((m0bits >> 2u32) & 1u32) | (((m1bits >> 2u32) & 1u32) << 1u32)
+            let e3 = ((m0bits >> 3u32) & 1u32) | (((m1bits >> 3u32) & 1u32) << 1u32)
+            let e4 = ((m0bits >> 4u32) & 1u32) | (((m1bits >> 4u32) & 1u32) << 1u32)
+            let e5 = ((m0bits >> 5u32) & 1u32) | (((m1bits >> 5u32) & 1u32) << 1u32)
+            let e6 = ((m0bits >> 6u32) & 1u32) | (((m1bits >> 6u32) & 1u32) << 1u32)
+            let e7 = ((m0bits >> 7u32) & 1u32) | (((m1bits >> 7u32) & 1u32) << 1u32)
+            let lo = e0 | (e1 << 8u32) | (e2 << 16u32) | (e3 << 24u32)
+            let hi = e4 | (e5 << 8u32) | (e6 << 16u32) | (e7 << 24u32)
+            let packed = lo.to_u64() | (hi.to_u64() << 32u64)
+            std.bytes.store_u64_le_slice(mut out_edges, row + x, packed)
+            edges += std.u32.popcount(m0bits | m1bits).to_u64()
+            x += 8u64
+        }
         while x + 4u64 <= w64 {
             let c0 = std.simd.f32x4.load_slice(luma, row + x)
             let l0 = std.simd.f32x4.load_slice(luma, row + x - 1u64)

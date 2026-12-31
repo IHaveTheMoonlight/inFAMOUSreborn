@@ -106,8 +106,8 @@ pub fn native_rsx_bilateral_upsample_2x_f32(
     let fh_f = fh.to_f32()
     let max_xi = hw64.to_i64() - 1i64
     let max_yi = hh64.to_i64() - 1i64
-    let one4 = std.simd.f32x4.splat(1.0f32)
-    let sig4 = std.simd.f32x4.splat(sigma_z)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let sig8 = std.simd.f32x8.splat(sigma_z)
 
     let y: u64 = 0u64
     while y < fh64 {
@@ -123,6 +123,93 @@ pub fn native_rsx_bilateral_upsample_2x_f32(
         let wy1 = uy
         let full_row = y * fw64
         let x: u64 = 0u64
+        while x + 2u64 <= fw64 {
+            let hx0 = ((x.to_f32() + 0.5f32) * hw_f / fw_f) - 0.5f32
+            let ixf0 = std.f32.floor(hx0)
+            let ux0 = hx0 - ixf0
+            let ix_raw0 = ixf0.to_i32().to_i64()
+            let x0a = bup_k_clamp_i64(ix_raw0, max_xi).to_u64()
+            let x1a = bup_k_clamp_i64(ix_raw0 + 1i64, max_xi).to_u64()
+            let wx0a = 1.0f32 - ux0
+            let wx1a = ux0
+
+            let x1p = x + 1u64
+            let hx1 = ((x1p.to_f32() + 0.5f32) * hw_f / fw_f) - 0.5f32
+            let ixf1 = std.f32.floor(hx1)
+            let ux1 = hx1 - ixf1
+            let ix_raw1 = ixf1.to_i32().to_i64()
+            let x0b = bup_k_clamp_i64(ix_raw1, max_xi).to_u64()
+            let x1b = bup_k_clamp_i64(ix_raw1 + 1i64, max_xi).to_u64()
+            let wx0b = 1.0f32 - ux1
+            let wx1b = ux1
+
+            let fza = bup_k_nan_to_zero(full_depth[full_row + x])
+            let fzb = bup_k_nan_to_zero(full_depth[full_row + x1p])
+            let i00 = y0_row + x0a
+            let i10 = y0_row + x1a
+            let i01 = y1_row + x0a
+            let i11 = y1_row + x1a
+            let j00 = y0_row + x0b
+            let j10 = y0_row + x1b
+            let j01 = y1_row + x0b
+            let j11 = y1_row + x1b
+
+            let v8 = std.simd.f32x8.from_array([
+                bup_k_nan_to_zero(half_val[i00]),
+                bup_k_nan_to_zero(half_val[i10]),
+                bup_k_nan_to_zero(half_val[i01]),
+                bup_k_nan_to_zero(half_val[i11]),
+                bup_k_nan_to_zero(half_val[j00]),
+                bup_k_nan_to_zero(half_val[j10]),
+                bup_k_nan_to_zero(half_val[j01]),
+                bup_k_nan_to_zero(half_val[j11]),
+            ])
+            let hz8 = std.simd.f32x8.from_array([
+                half_depth[i00], half_depth[i10],
+                half_depth[i01], half_depth[i11],
+                half_depth[j00], half_depth[j10],
+                half_depth[j01], half_depth[j11],
+            ])
+            let ws8 = std.simd.f32x8.from_array([
+                wx0a * wy0, wx1a * wy0, wx0a * wy1, wx1a * wy1,
+                wx0b * wy0, wx1b * wy0, wx0b * wy1, wx1b * wy1,
+            ])
+            let fz8 = std.simd.f32x8.from_array([
+                fza, fza, fza, fza,
+                fzb, fzb, fzb, fzb,
+            ])
+            let dz8 = std.simd.f32x8.div(
+                std.simd.f32x8.abs(
+                    std.simd.f32x8.sub(hz8, fz8),
+                ),
+                sig8,
+            )
+            let wz8 = std.simd.f32x8.div(
+                one8,
+                std.simd.f32x8.add(
+                    one8,
+                    std.simd.f32x8.mul(dz8, dz8),
+                ),
+            )
+            let wt8 = std.simd.f32x8.mul(ws8, wz8)
+            let p = std.simd.f32x8.to_array(std.simd.f32x8.mul(v8, wt8))
+            let w = std.simd.f32x8.to_array(wt8)
+            let sum0 = 0.0f32 + p[0] + p[1] + p[2] + p[3]
+            let wsum0 = 0.0f32 + w[0] + w[1] + w[2] + w[3]
+            let sum1 = 0.0f32 + p[4] + p[5] + p[6] + p[7]
+            let wsum1 = 0.0f32 + w[4] + w[5] + w[6] + w[7]
+            out_full[full_row + x] = if wsum0 > 1.0e-12f32 {
+                sum0 / wsum0
+            } else {
+                0.0f32
+            }
+            out_full[full_row + x1p] = if wsum1 > 1.0e-12f32 {
+                sum1 / wsum1
+            } else {
+                0.0f32
+            }
+            x += 2u64
+        }
         while x < fw64 {
             let hx = ((x.to_f32() + 0.5f32) * hw_f / fw_f) - 0.5f32
             let ixf = std.f32.floor(hx)
@@ -159,6 +246,8 @@ pub fn native_rsx_bilateral_upsample_2x_f32(
                 wx0 * wy1,
                 wx1 * wy1,
             ])
+            let one4 = std.simd.f32x4.splat(1.0f32)
+            let sig4 = std.simd.f32x4.splat(sigma_z)
             let dz4 = std.simd.f32x4.div(
                 std.simd.f32x4.abs(
                     std.simd.f32x4.sub(hz4, std.simd.f32x4.splat(fz)),

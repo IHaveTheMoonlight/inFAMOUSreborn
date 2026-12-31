@@ -144,11 +144,28 @@ pub fn native_rsx_separable_blur_r32f_row(
         x += 1u64
     }
     if mid_begin < mid_end {
-        while x + 4u64 <= mid_end {
-            let acc4 = std.simd.f32x4.splat(0.0f32)
+        while x + 8u64 <= mid_end {
+            let acc8 = std.simd.f32x8.splat(0.0f32)
+            let base = x - r
             let j: u64 = 0u64
             while j < kernel_len {
-                let s = std.simd.f32x4.load_slice(src, x + j - r)
+                let s = std.simd.f32x8.load_slice(src, base + j)
+                let wv = std.simd.f32x8.splat(weights[j])
+                acc8 = std.simd.f32x8.add(
+                    acc8,
+                    std.simd.f32x8.mul(s, wv),
+                )
+                j += 1u64
+            }
+            std.simd.f32x8.store_slice(acc8, mut dst, x)
+            x += 8u64
+        }
+        while x + 4u64 <= mid_end {
+            let acc4 = std.simd.f32x4.splat(0.0f32)
+            let base = x - r
+            let j: u64 = 0u64
+            while j < kernel_len {
+                let s = std.simd.f32x4.load_slice(src, base + j)
                 let wv = std.simd.f32x4.splat(weights[j])
                 acc4 = std.simd.f32x4.add(
                     acc4,
@@ -202,8 +219,26 @@ pub fn native_rsx_vsm_pack_moments_f32x4(
         return -1i32
     }
 
-    let quarter = std.simd.f32x4.splat(0.25f32)
+    let q8 = std.simd.f32x8.splat(0.25f32)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let d = std.simd.f32x8.load_slice(depth, i)
+        let gx = std.simd.f32x8.load_slice(ddx, i)
+        let gy = std.simd.f32x8.load_slice(ddy, i)
+        let d2 = std.simd.f32x8.mul(d, d)
+        let grad2 = std.simd.f32x8.add(
+            std.simd.f32x8.mul(gx, gx),
+            std.simd.f32x8.mul(gy, gy),
+        )
+        let m2 = std.simd.f32x8.add(
+            d2,
+            std.simd.f32x8.mul(q8, grad2),
+        )
+        std.simd.f32x8.store_slice(d, mut out_m1, i)
+        std.simd.f32x8.store_slice(m2, mut out_m2, i)
+        i += 8u64
+    }
+    let quarter = std.simd.f32x4.splat(0.25f32)
     while i + 4u64 <= n {
         let d = std.simd.f32x4.load_slice(depth, i)
         let gx = std.simd.f32x4.load_slice(ddx, i)
@@ -271,9 +306,26 @@ pub fn native_rsx_compute_slope_depth_bias_batch(
         return -1i32
     }
 
+    let const8 = std.simd.f32x8.splat(const_bias)
+    let scale8 = std.simd.f32x8.splat(slope_scale)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let gx = std.simd.f32x8.load_slice(dz_dx, i)
+        let gy = std.simd.f32x8.load_slice(dz_dy, i)
+        let slope = std.simd.f32x8.max(
+            std.simd.f32x8.abs(gx),
+            std.simd.f32x8.abs(gy),
+        )
+        let raw = std.simd.f32x8.add(
+            const8,
+            std.simd.f32x8.mul(scale8, slope),
+        )
+        let clamped = std.simd.f32x8.clamp(raw, 0.0f32, max_bias)
+        std.simd.f32x8.store_slice(clamped, mut out_bias, i)
+        i += 8u64
+    }
     let const_v = std.simd.f32x4.splat(const_bias)
     let scale_v = std.simd.f32x4.splat(slope_scale)
-    let i: u64 = 0u64
     while i + 4u64 <= n {
         let gx = std.simd.f32x4.load_slice(dz_dx, i)
         let gy = std.simd.f32x4.load_slice(dz_dy, i)

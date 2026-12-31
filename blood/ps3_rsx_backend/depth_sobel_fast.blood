@@ -175,11 +175,16 @@ pub fn native_rsx_depth_to_normals_2d(
         return -1i32
     }
 
-    let zero = std.simd.f32x4.splat(0.0f32)
-    let one = std.simd.f32x4.splat(1.0f32)
-    let half = std.simd.f32x4.splat(0.5f32)
-    let sxv = std.simd.f32x4.splat(scale_x)
-    let syv = std.simd.f32x4.splat(scale_y)
+    let zero4 = std.simd.f32x4.splat(0.0f32)
+    let one4 = std.simd.f32x4.splat(1.0f32)
+    let half4 = std.simd.f32x4.splat(0.5f32)
+    let sxv4 = std.simd.f32x4.splat(scale_x)
+    let syv4 = std.simd.f32x4.splat(scale_y)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let one = std.simd.f32x8.splat(1.0f32)
+    let half = std.simd.f32x8.splat(0.5f32)
+    let sxv = std.simd.f32x8.splat(scale_x)
+    let syv = std.simd.f32x8.splat(scale_y)
 
     let y: u64 = 0u64
     while y < h {
@@ -195,36 +200,86 @@ pub fn native_rsx_depth_to_normals_2d(
                 scale_x, scale_y, mut out_norm3,
             )
             x = 1u64
+            while x + 8u64 <= w - 1u64 {
+                let dl0 = std.simd.f32x8.load_slice(lin_depth, row + x - 1u64)
+                let dr0 = std.simd.f32x8.load_slice(lin_depth, row + x + 1u64)
+                let du0 = std.simd.f32x8.load_slice(lin_depth, row_m + x)
+                let dd0 = std.simd.f32x8.load_slice(lin_depth, row_p + x)
+                let dl = std.simd.f32x8.select(dl0 != dl0, zero, dl0)
+                let dr = std.simd.f32x8.select(dr0 != dr0, zero, dr0)
+                let du = std.simd.f32x8.select(du0 != du0, zero, du0)
+                let dd = std.simd.f32x8.select(dd0 != dd0, zero, dd0)
+                let dx0 = std.simd.f32x8.mul(
+                    std.simd.f32x8.sub(dr, dl),
+                    half,
+                )
+                let dy0 = std.simd.f32x8.mul(
+                    std.simd.f32x8.sub(dd, du),
+                    half,
+                )
+                let dzdx = std.simd.f32x8.select(dx0 != dx0, zero, dx0)
+                let dzdy = std.simd.f32x8.select(dy0 != dy0, zero, dy0)
+                let nx = std.simd.f32x8.mul(std.simd.f32x8.neg(dzdx), sxv)
+                let ny = std.simd.f32x8.mul(std.simd.f32x8.neg(dzdy), syv)
+                let len2 = std.simd.f32x8.add(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.mul(nx, nx),
+                        std.simd.f32x8.mul(ny, ny),
+                    ),
+                    one,
+                )
+                let inv_len = std.simd.f32x8.div(
+                    one,
+                    std.simd.f32x8.sqrt(len2),
+                )
+                let ox = std.simd.f32x8.to_array(
+                    std.simd.f32x8.mul(nx, inv_len),
+                )
+                let oy = std.simd.f32x8.to_array(
+                    std.simd.f32x8.mul(ny, inv_len),
+                )
+                let oz = std.simd.f32x8.to_array(inv_len)
+                let o0 = (row + x) * 3u64
+                let k: u64 = 0u64
+                while k < 8u64 {
+                    let ok = o0 + k * 3u64
+                    out_norm3[ok] = ox[k]
+                    out_norm3[ok + 1u64] = oy[k]
+                    out_norm3[ok + 2u64] = oz[k]
+                    k += 1u64
+                }
+                x += 8u64
+            }
             while x + 4u64 <= w - 1u64 {
                 let dl0 = std.simd.f32x4.load_slice(lin_depth, row + x - 1u64)
                 let dr0 = std.simd.f32x4.load_slice(lin_depth, row + x + 1u64)
                 let du0 = std.simd.f32x4.load_slice(lin_depth, row_m + x)
                 let dd0 = std.simd.f32x4.load_slice(lin_depth, row_p + x)
-                let dl = std.simd.f32x4.select(dl0 != dl0, zero, dl0)
-                let dr = std.simd.f32x4.select(dr0 != dr0, zero, dr0)
-                let du = std.simd.f32x4.select(du0 != du0, zero, du0)
-                let dd = std.simd.f32x4.select(dd0 != dd0, zero, dd0)
+                let dl = std.simd.f32x4.select(dl0 != dl0, zero4, dl0)
+                let dr = std.simd.f32x4.select(dr0 != dr0, zero4, dr0)
+                let du = std.simd.f32x4.select(du0 != du0, zero4, du0)
+                let dd = std.simd.f32x4.select(dd0 != dd0, zero4, dd0)
                 let dx0 = std.simd.f32x4.mul(
                     std.simd.f32x4.sub(dr, dl),
-                    half,
+                    half4,
                 )
                 let dy0 = std.simd.f32x4.mul(
                     std.simd.f32x4.sub(dd, du),
-                    half,
+                    half4,
                 )
-                let dzdx = std.simd.f32x4.select(dx0 != dx0, zero, dx0)
-                let dzdy = std.simd.f32x4.select(dy0 != dy0, zero, dy0)
-                let nx = std.simd.f32x4.mul(std.simd.f32x4.neg(dzdx), sxv)
-                let ny = std.simd.f32x4.mul(std.simd.f32x4.neg(dzdy), syv)
+                let dzdx = std.simd.f32x4.select(dx0 != dx0, zero4, dx0)
+                let dzdy = std.simd.f32x4.select(dy0 != dy0, zero4, dy0)
+                let nx = std.simd.f32x4.mul(std.simd.f32x4.neg(dzdx), sxv4)
+                let ny = std.simd.f32x4.mul(std.simd.f32x4.neg(dzdy), syv4)
                 let len2 = std.simd.f32x4.add(
                     std.simd.f32x4.add(
                         std.simd.f32x4.mul(nx, nx),
                         std.simd.f32x4.mul(ny, ny),
                     ),
-                    one,
+                    one4,
                 )
                 let inv_len = std.simd.f32x4.div(
-                    one,
+                    one4,
                     std.simd.f32x4.sqrt(len2),
                 )
                 let ox = std.simd.f32x4.to_array(
@@ -235,18 +290,14 @@ pub fn native_rsx_depth_to_normals_2d(
                 )
                 let oz = std.simd.f32x4.to_array(inv_len)
                 let o0 = (row + x) * 3u64
-                out_norm3[o0] = ox[0]
-                out_norm3[o0 + 1u64] = oy[0]
-                out_norm3[o0 + 2u64] = oz[0]
-                out_norm3[o0 + 3u64] = ox[1]
-                out_norm3[o0 + 4u64] = oy[1]
-                out_norm3[o0 + 5u64] = oz[1]
-                out_norm3[o0 + 6u64] = ox[2]
-                out_norm3[o0 + 7u64] = oy[2]
-                out_norm3[o0 + 8u64] = oz[2]
-                out_norm3[o0 + 9u64] = ox[3]
-                out_norm3[o0 + 10u64] = oy[3]
-                out_norm3[o0 + 11u64] = oz[3]
+                let k: u64 = 0u64
+                while k < 4u64 {
+                    let ok = o0 + k * 3u64
+                    out_norm3[ok] = ox[k]
+                    out_norm3[ok + 1u64] = oy[k]
+                    out_norm3[ok + 2u64] = oz[k]
+                    k += 1u64
+                }
                 x += 4u64
             }
         }
@@ -300,8 +351,10 @@ pub fn native_rsx_sobel_mag_2d_f32(
         return -1i32
     }
 
-    let zero = std.simd.f32x4.splat(0.0f32)
-    let two = std.simd.f32x4.splat(2.0f32)
+    let zero4 = std.simd.f32x4.splat(0.0f32)
+    let two4 = std.simd.f32x4.splat(2.0f32)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let two = std.simd.f32x8.splat(2.0f32)
 
     let y: u64 = 0u64
     while y < h {
@@ -314,6 +367,46 @@ pub fn native_rsx_sobel_mag_2d_f32(
         if w > 1u64 {
             out_mag[row] = ssnr_sobel_pixel(src, row, row_m, row_p, 0u64, 0u64, 1u64)
             x = 1u64
+            while x + 8u64 <= w - 1u64 {
+                let tl0 = std.simd.f32x8.load_slice(src, row_m + x - 1u64)
+                let tm0 = std.simd.f32x8.load_slice(src, row_m + x)
+                let tr0 = std.simd.f32x8.load_slice(src, row_m + x + 1u64)
+                let ml0 = std.simd.f32x8.load_slice(src, row + x - 1u64)
+                let mr0 = std.simd.f32x8.load_slice(src, row + x + 1u64)
+                let bl0 = std.simd.f32x8.load_slice(src, row_p + x - 1u64)
+                let bm0 = std.simd.f32x8.load_slice(src, row_p + x)
+                let br0 = std.simd.f32x8.load_slice(src, row_p + x + 1u64)
+                let tl = std.simd.f32x8.select(tl0 != tl0, zero, tl0)
+                let tm = std.simd.f32x8.select(tm0 != tm0, zero, tm0)
+                let tr = std.simd.f32x8.select(tr0 != tr0, zero, tr0)
+                let ml = std.simd.f32x8.select(ml0 != ml0, zero, ml0)
+                let mr = std.simd.f32x8.select(mr0 != mr0, zero, mr0)
+                let bl = std.simd.f32x8.select(bl0 != bl0, zero, bl0)
+                let bm = std.simd.f32x8.select(bm0 != bm0, zero, bm0)
+                let br = std.simd.f32x8.select(br0 != br0, zero, br0)
+                let gx = std.simd.f32x8.add(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.sub(tr, tl),
+                        std.simd.f32x8.mul(two, std.simd.f32x8.sub(mr, ml)),
+                    ),
+                    std.simd.f32x8.sub(br, bl),
+                )
+                let gy = std.simd.f32x8.add(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.sub(bl, tl),
+                        std.simd.f32x8.mul(two, std.simd.f32x8.sub(bm, tm)),
+                    ),
+                    std.simd.f32x8.sub(br, tr),
+                )
+                let mag = std.simd.f32x8.sqrt(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.mul(gx, gx),
+                        std.simd.f32x8.mul(gy, gy),
+                    ),
+                )
+                std.simd.f32x8.store_slice(mag, mut out_mag, row + x)
+                x += 8u64
+            }
             while x + 4u64 <= w - 1u64 {
                 let tl0 = std.simd.f32x4.load_slice(src, row_m + x - 1u64)
                 let tm0 = std.simd.f32x4.load_slice(src, row_m + x)
@@ -323,25 +416,25 @@ pub fn native_rsx_sobel_mag_2d_f32(
                 let bl0 = std.simd.f32x4.load_slice(src, row_p + x - 1u64)
                 let bm0 = std.simd.f32x4.load_slice(src, row_p + x)
                 let br0 = std.simd.f32x4.load_slice(src, row_p + x + 1u64)
-                let tl = std.simd.f32x4.select(tl0 != tl0, zero, tl0)
-                let tm = std.simd.f32x4.select(tm0 != tm0, zero, tm0)
-                let tr = std.simd.f32x4.select(tr0 != tr0, zero, tr0)
-                let ml = std.simd.f32x4.select(ml0 != ml0, zero, ml0)
-                let mr = std.simd.f32x4.select(mr0 != mr0, zero, mr0)
-                let bl = std.simd.f32x4.select(bl0 != bl0, zero, bl0)
-                let bm = std.simd.f32x4.select(bm0 != bm0, zero, bm0)
-                let br = std.simd.f32x4.select(br0 != br0, zero, br0)
+                let tl = std.simd.f32x4.select(tl0 != tl0, zero4, tl0)
+                let tm = std.simd.f32x4.select(tm0 != tm0, zero4, tm0)
+                let tr = std.simd.f32x4.select(tr0 != tr0, zero4, tr0)
+                let ml = std.simd.f32x4.select(ml0 != ml0, zero4, ml0)
+                let mr = std.simd.f32x4.select(mr0 != mr0, zero4, mr0)
+                let bl = std.simd.f32x4.select(bl0 != bl0, zero4, bl0)
+                let bm = std.simd.f32x4.select(bm0 != bm0, zero4, bm0)
+                let br = std.simd.f32x4.select(br0 != br0, zero4, br0)
                 let gx = std.simd.f32x4.add(
                     std.simd.f32x4.add(
                         std.simd.f32x4.sub(tr, tl),
-                        std.simd.f32x4.mul(two, std.simd.f32x4.sub(mr, ml)),
+                        std.simd.f32x4.mul(two4, std.simd.f32x4.sub(mr, ml)),
                     ),
                     std.simd.f32x4.sub(br, bl),
                 )
                 let gy = std.simd.f32x4.add(
                     std.simd.f32x4.add(
                         std.simd.f32x4.sub(bl, tl),
-                        std.simd.f32x4.mul(two, std.simd.f32x4.sub(bm, tm)),
+                        std.simd.f32x4.mul(two4, std.simd.f32x4.sub(bm, tm)),
                     ),
                     std.simd.f32x4.sub(br, tr),
                 )
@@ -402,8 +495,10 @@ pub fn native_rsx_depth_dilate_min_3x3(
         return -1i32
     }
 
-    let inf_v = std.simd.f32x4.splat(std.f32.INFINITY)
-    let one = std.simd.f32x4.splat(1.0f32)
+    let inf4 = std.simd.f32x4.splat(std.f32.INFINITY)
+    let one4 = std.simd.f32x4.splat(1.0f32)
+    let inf_v = std.simd.f32x8.splat(std.f32.INFINITY)
+    let one = std.simd.f32x8.splat(1.0f32)
 
     let y: u64 = 0u64
     while y < h {
@@ -416,6 +511,58 @@ pub fn native_rsx_depth_dilate_min_3x3(
         if w > 1u64 {
             dst[row] = ssnr_dilate_pixel(src, row, row_m, row_p, 0u64, 0u64, 1u64)
             x = 1u64
+            while x + 8u64 <= w - 1u64 {
+                let a00 = std.simd.f32x8.load_slice(src, row_m + x - 1u64)
+                let a01 = std.simd.f32x8.load_slice(src, row_m + x)
+                let a02 = std.simd.f32x8.load_slice(src, row_m + x + 1u64)
+                let a10 = std.simd.f32x8.load_slice(src, row + x - 1u64)
+                let a11 = std.simd.f32x8.load_slice(src, row + x)
+                let a12 = std.simd.f32x8.load_slice(src, row + x + 1u64)
+                let a20 = std.simd.f32x8.load_slice(src, row_p + x - 1u64)
+                let a21 = std.simd.f32x8.load_slice(src, row_p + x)
+                let a22 = std.simd.f32x8.load_slice(src, row_p + x + 1u64)
+                let v00 = std.simd.f32x8.select(
+                    std.simd.f32x8.abs(a00) < inf_v, a00, inf_v,
+                )
+                let v01 = std.simd.f32x8.select(
+                    std.simd.f32x8.abs(a01) < inf_v, a01, inf_v,
+                )
+                let v02 = std.simd.f32x8.select(
+                    std.simd.f32x8.abs(a02) < inf_v, a02, inf_v,
+                )
+                let v10 = std.simd.f32x8.select(
+                    std.simd.f32x8.abs(a10) < inf_v, a10, inf_v,
+                )
+                let v11 = std.simd.f32x8.select(
+                    std.simd.f32x8.abs(a11) < inf_v, a11, inf_v,
+                )
+                let v12 = std.simd.f32x8.select(
+                    std.simd.f32x8.abs(a12) < inf_v, a12, inf_v,
+                )
+                let v20 = std.simd.f32x8.select(
+                    std.simd.f32x8.abs(a20) < inf_v, a20, inf_v,
+                )
+                let v21 = std.simd.f32x8.select(
+                    std.simd.f32x8.abs(a21) < inf_v, a21, inf_v,
+                )
+                let v22 = std.simd.f32x8.select(
+                    std.simd.f32x8.abs(a22) < inf_v, a22, inf_v,
+                )
+                let m0 = inf_v
+                let m1 = std.simd.f32x8.select(v00 < m0, v00, m0)
+                let m2 = std.simd.f32x8.select(v01 < m1, v01, m1)
+                let m3 = std.simd.f32x8.select(v02 < m2, v02, m2)
+                let m4 = std.simd.f32x8.select(v10 < m3, v10, m3)
+                let m5 = std.simd.f32x8.select(v11 < m4, v11, m4)
+                let m6 = std.simd.f32x8.select(v12 < m5, v12, m5)
+                let m7 = std.simd.f32x8.select(v20 < m6, v20, m6)
+                let m8 = std.simd.f32x8.select(v21 < m7, v21, m7)
+                let m9 = std.simd.f32x8.select(v22 < m8, v22, m8)
+                let out = std.simd.f32x8.select(m9 < inf_v, m9, one)
+                std.simd.f32x8.store_slice(out, mut dst, row + x)
+                x += 8u64
+            }
+            x = 1u64
             while x + 4u64 <= w - 1u64 {
                 let a00 = std.simd.f32x4.load_slice(src, row_m + x - 1u64)
                 let a01 = std.simd.f32x4.load_slice(src, row_m + x)
@@ -427,33 +574,33 @@ pub fn native_rsx_depth_dilate_min_3x3(
                 let a21 = std.simd.f32x4.load_slice(src, row_p + x)
                 let a22 = std.simd.f32x4.load_slice(src, row_p + x + 1u64)
                 let v00 = std.simd.f32x4.select(
-                    std.simd.f32x4.abs(a00) < inf_v, a00, inf_v,
+                    std.simd.f32x4.abs(a00) < inf4, a00, inf4,
                 )
                 let v01 = std.simd.f32x4.select(
-                    std.simd.f32x4.abs(a01) < inf_v, a01, inf_v,
+                    std.simd.f32x4.abs(a01) < inf4, a01, inf4,
                 )
                 let v02 = std.simd.f32x4.select(
-                    std.simd.f32x4.abs(a02) < inf_v, a02, inf_v,
+                    std.simd.f32x4.abs(a02) < inf4, a02, inf4,
                 )
                 let v10 = std.simd.f32x4.select(
-                    std.simd.f32x4.abs(a10) < inf_v, a10, inf_v,
+                    std.simd.f32x4.abs(a10) < inf4, a10, inf4,
                 )
                 let v11 = std.simd.f32x4.select(
-                    std.simd.f32x4.abs(a11) < inf_v, a11, inf_v,
+                    std.simd.f32x4.abs(a11) < inf4, a11, inf4,
                 )
                 let v12 = std.simd.f32x4.select(
-                    std.simd.f32x4.abs(a12) < inf_v, a12, inf_v,
+                    std.simd.f32x4.abs(a12) < inf4, a12, inf4,
                 )
                 let v20 = std.simd.f32x4.select(
-                    std.simd.f32x4.abs(a20) < inf_v, a20, inf_v,
+                    std.simd.f32x4.abs(a20) < inf4, a20, inf4,
                 )
                 let v21 = std.simd.f32x4.select(
-                    std.simd.f32x4.abs(a21) < inf_v, a21, inf_v,
+                    std.simd.f32x4.abs(a21) < inf4, a21, inf4,
                 )
                 let v22 = std.simd.f32x4.select(
-                    std.simd.f32x4.abs(a22) < inf_v, a22, inf_v,
+                    std.simd.f32x4.abs(a22) < inf4, a22, inf4,
                 )
-                let m0 = inf_v
+                let m0 = inf4
                 let m1 = std.simd.f32x4.select(v00 < m0, v00, m0)
                 let m2 = std.simd.f32x4.select(v01 < m1, v01, m1)
                 let m3 = std.simd.f32x4.select(v02 < m2, v02, m2)
@@ -463,7 +610,7 @@ pub fn native_rsx_depth_dilate_min_3x3(
                 let m7 = std.simd.f32x4.select(v20 < m6, v20, m6)
                 let m8 = std.simd.f32x4.select(v21 < m7, v21, m7)
                 let m9 = std.simd.f32x4.select(v22 < m8, v22, m8)
-                let out = std.simd.f32x4.select(m9 < inf_v, m9, one)
+                let out = std.simd.f32x4.select(m9 < inf4, m9, one4)
                 std.simd.f32x4.store_slice(out, mut dst, row + x)
                 x += 4u64
             }

@@ -46,13 +46,6 @@ static inline uint64_t pm_load_raw64(const uint8_t* p)
     return raw;
 }
 
-static inline uint32_t pm_load_be32(const uint8_t* p)
-{
-    uint32_t raw;
-    memcpy(&raw, p, sizeof(raw));
-    return ps3_bswap32(raw);
-}
-
 static inline uint64_t pm_load_be64(const uint8_t* p)
 {
     return ps3_bswap64(pm_load_raw64(p));
@@ -68,6 +61,22 @@ static inline void pm_store_be64(uint8_t* p, uint64_t v)
 {
     uint64_t raw = ps3_bswap64(v);
     memcpy(p, &raw, sizeof(raw));
+}
+
+/* Store a big-endian u64 whose high 32 bits are zero and whose low 32 bits
+ * are copied verbatim from src (the guest/LS byte order is already big-endian).
+ * One 8-byte store, with no double byte-swap on little-endian hosts. */
+static inline void pm_store_be64_low_raw32(uint8_t* p, const uint8_t* src)
+{
+    uint32_t raw;
+    memcpy(&raw, src, sizeof(raw));
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    const uint64_t out = (uint64_t)raw;
+#else
+    const uint64_t out = (uint64_t)raw << 32;
+#endif
+    memcpy(p, &out, sizeof(out));
 }
 
 /* Select the next task to run: first task that is ready and not running, scanning
@@ -183,7 +192,7 @@ void spurs_pm_mark_running(uint32_t taskset_ea, uint32_t taskId)
     /* All three touched bytes are in the first 0x74 bytes of the taskset.
      * On the common path (no diagnostics/reservation/coherence hook) do the
      * two RMWs and the byte store directly under one hook check. */
-    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u ||
                          pm_block_reserved(taskset_ea,
                                            CSTS_LAST_SCHEDULED + 1u))) {
         pm_mark_running_slow(taskset_ea, taskId);
@@ -258,7 +267,7 @@ uint64_t spurs_pm_build_context(uint8_t* ls, uint32_t taskset_ea, uint32_t taskI
         /* Low 32 bits of the be64 spurs pointer copied at LS 0x2760..0x2767.
          * Zero the high half and place the surviving low word in one BE64
          * store (same bytes as a zero word plus a 4-byte copy). */
-        LS_BE64(0x1C0, (uint64_t)pm_load_be32(ls + STC_BASE + 0x64));
+        pm_store_be64_low_raw32(ls + 0x1C0, ls + STC_BASE + 0x64);
         /* spuNum @0x1C8 + dmaTagId @0x1CC are adjacent. */
         LS_BE64(0x1C8, ((uint64_t)spuNum << 32) | (uint64_t)dmaTagId);
         /* The task library's fast-path check FSMs on the halfword at 0x1E8

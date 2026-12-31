@@ -19,13 +19,14 @@
 
 typedef struct {
     /* The whole queue fits in one cache line: push and wait touch only this
-     * state, and 64-byte alignment keeps queue slots off each other's lines.
+     * state, and 128-byte alignment keeps queue slots off each other's lines
+     * on both 64-byte (x86-64) and 128-byte (ARM64/Apple) cache lines.
      * Completion tracking is a monotonic window instead of a 1 KB ring:
      * job IDs are assigned 1,2,3,... and every pushed job completes
      * immediately, so completedMaxId also equals the total number of jobs
      * completed and the retained window size is min(completedMaxId, MAX_JOBS).
      * The next ID and high-water mark stay adjacent in the same 8-byte word. */
-    _Alignas(64) u32 maxJobs;
+    _Alignas(128) u32 maxJobs;
     u32 in_use;         /* flag read by every lookup */
     u32 nextJobId;
     u32 completedMaxId; /* highest job ID completed */
@@ -230,7 +231,7 @@ static inline s32 jq_push_state(JqState* q, const void* job,
     const u32 jobId = q->nextJobId;
     u32 ea = (u32)(uintptr_t)id_ea;
     if (id_ea) {
-        if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+        if (PPU_MEM_UNLIKELY((g_ww_hi | (u32)g_resv_store_active) != 0u ||
                              ppu_mem_coh_maybe_(ea))) {
             /* Preserve the slow path's increment-before-store ordering. */
             q->nextJobId = jobId + 1u;

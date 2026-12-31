@@ -59,9 +59,9 @@ static inline int ts_armed_snapshot(void)
 
 /* Scan 128-byte line indices [guest_dst>>7, (guest_dst+len-1)>>7].
  * Every caller passes len <= 128, so the range touches at most two lines. */
-static inline int ts_line_reserved(uint32_t idx)
+static inline int ts_probe_line(uint32_t idx, const unsigned char* bm)
 {
-    return (int)((__atomic_load_n(&s_coh_bitmap[idx >> 3], __ATOMIC_RELAXED)
+    return (int)((__atomic_load_n(&bm[idx >> 3], __ATOMIC_RELAXED)
                   >> (idx & 7u)) & 1u);
 }
 
@@ -69,9 +69,9 @@ static inline int ts_range_reserved(uint32_t guest_dst, size_t len)
 {
     const uint32_t idx  = guest_dst >> 7;
     const uint32_t last = (uint32_t)(guest_dst + (len - 1)) >> 7;
-    if (PPU_MEM_UNLIKELY(ts_line_reserved(idx)))
+    if (PPU_MEM_UNLIKELY(ts_probe_line(idx, s_coh_bitmap)))
         return 1;
-    if (last != idx && PPU_MEM_UNLIKELY(ts_line_reserved(last)))
+    if (last != idx && PPU_MEM_UNLIKELY(ts_probe_line(last, s_coh_bitmap)))
         return 1;
     return 0;
 }
@@ -93,27 +93,6 @@ static inline int ts_block_reserved_armed(int armed, uint32_t guest_dst, size_t 
 }
 #endif
 
-/* Probe two disjoint ranges under one armed/weak-symbol gate check. */
-static inline int ts_blocks_reserved2(uint32_t dst1, size_t len1,
-                                      uint32_t dst2, size_t len2)
-{
-#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_COHERENCY_H)
-    if (len1 == 0)
-        return len2 != 0 && ts_block_reserved_armed(ts_armed_snapshot(), dst2, len2);
-    if (len2 == 0)
-        return ts_block_reserved_armed(ts_armed_snapshot(), dst1, len1);
-    const int armed = ts_armed_snapshot();
-    if (PPU_MEM_UNLIKELY(armed <= 0))
-        return armed < 0;
-    if (PPU_MEM_UNLIKELY(ts_range_reserved(dst1, len1))) return 1;
-    if (PPU_MEM_UNLIKELY(ts_range_reserved(dst2, len2))) return 1;
-    return 0;
-#else
-    if (vm_block_first_reserved(dst1, len1, NULL)) return 1;
-    return vm_block_first_reserved(dst2, len2, NULL);
-#endif
-}
-
 /* Three 32-byte clears: GCC lowers a single 96-byte memset to rep stosq here,
  * while 32-byte chunks stay in vector stores on both GCC and Clang. */
 static inline void ts_zero_header(uint8_t* p)
@@ -131,7 +110,7 @@ static PPU_MEM_NOINLINE void ts_init_slow(uint32_t taskset_ea, uint32_t spurs_ea
     /* Preserve per-store PPU reservation breaks / watch hooks / coherence
      * notifications on the rare diagnostic/atomic paths. */
     /* clear running/ready/pending_ready/enabled/signalled/waiting */
-    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0 || g_ww_hi != 0u)) {
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u)) {
         for (uint32_t off = CSTS_RUNNING; off <= CSTS_WAITING; off += 0x10) {
             vm_write64(taskset_ea + off + 0, 0);
             vm_write64(taskset_ea + off + 8, 0);
@@ -156,25 +135,36 @@ void spurs_taskset_init(uint32_t taskset_ea, uint32_t spurs_ea, uint64_t args,
 {
     /* One reservation gate covers the whole 0x00..0x7F header (bitsets plus
      * spurs/args/wid/x78) and the 0x1890..0x189F tail words. */
-    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0 || g_ww_hi != 0u ||
-                         ts_blocks_reserved2(taskset_ea, CSTS_X78 + 8u,
-                                             taskset_ea + CSTS_SIZE_FIELD, 0x10u))) {
+    int slow = ((g_ww_hi | (uint32_t)g_resv_store_active) != 0u);
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_COHERENCY_H)
+    if (!slow) {
+        const int armed = ts_armed_snapshot();
+        if (armed <= 0) slow = armed < 0;
+        else slow = ts_range_reserved(taskset_ea, CSTS_X78 + 8u) ||
+                    ts_range_reserved(taskset_ea + CSTS_SIZE_FIELD, 0x10u);
+    }
+#else
+    if (!slow)
+        slow = vm_block_first_reserved(taskset_ea, CSTS_X78 + 8u, NULL) ||
+               vm_block_first_reserved(taskset_ea + CSTS_SIZE_FIELD, 0x10u, NULL);
+#endif
+    if (PPU_MEM_UNLIKELY(slow)) {
         ts_init_slow(taskset_ea, spurs_ea, args, wid, size, evf1, evf2);
         return;
     }
 
     /* Common path: no hooks are active, so publish the header fields with
      * direct big-endian stores (0x70..0x73 stay untouched, as before). Hold
-     * vm_base in a local so the stores below cannot force a reload of it. */
-    uint8_t* const vb = vm_base;
-    ts_zero_header(vb + (uint32_t)taskset_ea);
-    ts_put_be64(vb + (uint32_t)(taskset_ea + CSTS_SPURS), (uint64_t)spurs_ea);
-    ts_put_be64(vb + (uint32_t)(taskset_ea + CSTS_ARGS),  args);
-    ts_put_be32(vb + (uint32_t)(taskset_ea + CSTS_WID),   wid);
-    ts_put_be64(vb + (uint32_t)(taskset_ea + CSTS_X78),   0);
-    ts_put_be32(vb + (uint32_t)(taskset_ea + CSTS_SIZE_FIELD), size);
+     * the translated header pointer so the stores need no reloads. */
+    uint8_t* const p = vm_base + (uint32_t)taskset_ea;
+    ts_zero_header(p);
+    ts_put_be64(p + CSTS_SPURS, (uint64_t)spurs_ea);
+    ts_put_be64(p + CSTS_ARGS,  args);
+    ts_put_be32(p + CSTS_WID,   wid);
+    ts_put_be64(p + CSTS_X78,   0);
+    ts_put_be32(p + CSTS_SIZE_FIELD, size);
     /* Event-flag IDs 1/2 are adjacent; write them as one big-endian u64. */
-    ts_put_be64(vb + (uint32_t)(taskset_ea + CSTS_EVENT_FLAG_ID1),
+    ts_put_be64(p + CSTS_EVENT_FLAG_ID1,
                 ((uint64_t)evf1 << 32) | (uint64_t)evf2);
 }
 
@@ -196,7 +186,7 @@ static PPU_MEM_NOINLINE void ts_add_task_slow(uint32_t taskset_ea, uint32_t task
                                               const uint32_t ls_pattern[4])
 {
     uint32_t ti = spurs_taskset_taskinfo_ea(taskset_ea, taskId);
-    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0 || g_ww_hi != 0u)) {
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u)) {
         /* Preserve per-store PPU reservation breaks / watch hooks on the rare
          * diagnostic/atomic paths. */
         for (int i = 0; i < 4; i++) vm_write32(ti + TI_ARGS + i * 4, arg ? arg[i] : 0);
@@ -241,7 +231,7 @@ void spurs_taskset_add_task(uint32_t taskset_ea, uint32_t taskId, uint64_t elf_e
     uint32_t ti = spurs_taskset_taskinfo_ea(taskset_ea, taskId);
     /* Snapshot hook and reservation gates once so both the TaskInfo and bitset
      * stores use the same direct-store decision. */
-    const int hooks = (g_resv_store_active > 0 || g_ww_hi != 0u);
+    const int hooks = ((g_ww_hi | (uint32_t)g_resv_store_active) != 0u);
     const int armed = ts_armed_snapshot();
 
     if (PPU_MEM_UNLIKELY(hooks ||
@@ -255,22 +245,23 @@ void spurs_taskset_add_task(uint32_t taskset_ea, uint32_t taskId, uint64_t elf_e
      * one byte-swapped u64 store (6 stores instead of 12); the arg and
      * ls-pattern pairs load/shuffle as u64 too. */
     uint8_t* const vb = vm_base;
+    uint8_t* const ti_p = vb + (uint32_t)ti;
     uint64_t a0 = 0, a1 = 0;
     if (arg) {
         a0 = ts_be32x2_raw(arg);
         a1 = ts_be32x2_raw(arg + 2);
     }
-    memcpy(vb + (uint32_t)(ti + TI_ARGS),     &a0, 8u);
-    memcpy(vb + (uint32_t)(ti + TI_ARGS + 8), &a1, 8u);
-    ts_put_be64(vb + (uint32_t)(ti + TI_ELF),      elf_ea);
-    ts_put_be64(vb + (uint32_t)(ti + TI_CONTEXT),  context);
+    memcpy(ti_p + TI_ARGS,     &a0, 8u);
+    memcpy(ti_p + TI_ARGS + 8, &a1, 8u);
+    ts_put_be64(ti_p + TI_ELF,      elf_ea);
+    ts_put_be64(ti_p + TI_CONTEXT,  context);
     uint64_t p0 = 0, p1 = 0;
     if (ls_pattern) {
         p0 = ts_be32x2_raw(ls_pattern);
         p1 = ts_be32x2_raw(ls_pattern + 2);
     }
-    memcpy(vb + (uint32_t)(ti + TI_LS_PATTERN),     &p0, 8u);
-    memcpy(vb + (uint32_t)(ti + TI_LS_PATTERN + 8), &p1, 8u);
+    memcpy(ti_p + TI_LS_PATTERN,     &p0, 8u);
+    memcpy(ti_p + TI_LS_PATTERN + 8, &p1, 8u);
 
     uint32_t word_off = (taskId >> 5) << 2;
     uint32_t mask = 0x80000000u >> (taskId & 31u);

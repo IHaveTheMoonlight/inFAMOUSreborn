@@ -934,11 +934,15 @@ pub fn rasterize_vertices_aa(
                     std.simd.f32x8.add(scaled, vhalf),
                 ),
             )
-            let k: u64 = 0u64
-            while k < 8u64 {
-                out[row_base + (px + k.to_i32()).to_u64()] = lanes[k].to_u8()
-                k += 1u64
-            }
+            let dst = row_base + px.to_u64()
+            out[dst] = lanes[0].to_u8()
+            out[dst + 1u64] = lanes[1].to_u8()
+            out[dst + 2u64] = lanes[2].to_u8()
+            out[dst + 3u64] = lanes[3].to_u8()
+            out[dst + 4u64] = lanes[4].to_u8()
+            out[dst + 5u64] = lanes[5].to_u8()
+            out[dst + 6u64] = lanes[6].to_u8()
+            out[dst + 7u64] = lanes[7].to_u8()
             px += 8i32
         }
         while px < w {
@@ -952,14 +956,72 @@ pub fn rasterize_vertices_aa(
 /// Optional horizontal dilation pass to emulate synthetic bold (`effect_weight > 0`).
 priv fn dilate_alpha_horizontal(src: [u8], w: i32, h: i32, weight: f32) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(src.len())
+    if w <= 0i32 || h <= 0i32 { return out }
     let strength = std.f32.clamp(weight, 0.0f32, 1.0f32)
+    let v_strength = std.simd.f32x8.splat(strength)
+    let v_075 = std.simd.f32x8.splat(0.75f32)
+    let v_half = std.simd.f32x8.splat(0.5f32)
+    let vzero = std.simd.f32x8.splat(0.0f32)
+    let v255 = std.simd.f32x8.splat(255.0f32)
     for y in 0i32..h {
         let base = y.to_u64() * w.to_u64()
-        for x in 0i32..w {
+        out.push(src[base])
+        let x: i32 = 1i32
+        while x + 8i32 <= w {
+            let p0 = (x - 1i32).to_u64()
+            let c0 = x.to_u64()
+            let cur_v = std.simd.f32x8.from_array([
+                src[base + c0].to_f32(),
+                src[base + c0 + 1u64].to_f32(),
+                src[base + c0 + 2u64].to_f32(),
+                src[base + c0 + 3u64].to_f32(),
+                src[base + c0 + 4u64].to_f32(),
+                src[base + c0 + 5u64].to_f32(),
+                src[base + c0 + 6u64].to_f32(),
+                src[base + c0 + 7u64].to_f32(),
+            ])
+            let prev_v = std.simd.f32x8.from_array([
+                src[base + p0].to_f32(),
+                src[base + p0 + 1u64].to_f32(),
+                src[base + p0 + 2u64].to_f32(),
+                src[base + p0 + 3u64].to_f32(),
+                src[base + p0 + 4u64].to_f32(),
+                src[base + p0 + 5u64].to_f32(),
+                src[base + p0 + 6u64].to_f32(),
+                src[base + p0 + 7u64].to_f32(),
+            ])
+            let add = std.simd.f32x8.mul(
+                std.simd.f32x8.mul(prev_v, v_strength),
+                v_075,
+            )
+            let boosted = std.simd.f32x8.max(
+                cur_v,
+                std.simd.f32x8.add(cur_v, add),
+            )
+            let clamped = std.simd.f32x8.max(boosted, vzero)
+            let lanes = std.simd.u32x8.to_array(
+                std.simd.f32x8.to_u32(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.min(clamped, v255),
+                        v_half,
+                    ),
+                ),
+            )
+            let block: [u8; 8] = [
+                lanes[0].to_u8(), lanes[1].to_u8(),
+                lanes[2].to_u8(), lanes[3].to_u8(),
+                lanes[4].to_u8(), lanes[5].to_u8(),
+                lanes[6].to_u8(), lanes[7].to_u8(),
+            ]
+            out.push_bytes(block)
+            x += 8i32
+        }
+        while x < w {
             let cur = src[base + x.to_u64()].to_f32()
-            let prev = if x > 0i32 { src[base + (x - 1i32).to_u64()].to_f32() } else { 0.0f32 }
+            let prev = src[base + (x - 1i32).to_u64()].to_f32()
             let boosted = std.f32.max(cur, cur + prev * strength * 0.75f32)
             out.push(std.f32.round(std.f32.clamp(boosted, 0.0f32, 255.0f32)).to_i32().to_u8())
+            x += 1i32
         }
     }
     out
@@ -986,10 +1048,7 @@ pub fn TtfFont.rasterize_glyph(
     }
     let pad_w = w + extra_x
     let verts = font.get_glyph_shape(glyph_idx)
-    let pixels = Vec.with_capacity<u8>(pad_w.to_u64() * h.to_u64())
-    for _i in 0u64..(pad_w.to_u64() * h.to_u64()) {
-        pixels.push(0u8)
-    }
+    let pixels = Vec.zeroed_u8(pad_w.to_u64() * h.to_u64())
     rasterize_vertices_aa(
         verts.view_of(),
         scale_x,

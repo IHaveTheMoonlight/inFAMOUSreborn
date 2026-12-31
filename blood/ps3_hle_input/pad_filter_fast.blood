@@ -90,21 +90,6 @@ pub fn native_input_stick_radial_deadzone(
 @inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn padf_k_u8x16_to_f32x8(v: simd<u8, 16>, high: bool) -> simd<f32, 8> {
-    let tmp: [u8; 32] = [0u8; 32]
-    let w = std.simd.i16x16.widen_u8(v)
-    std.simd.i16x16.store(w, mut tmp, 0u64)
-    let lanes = if high {
-        std.simd.i16x8.load(tmp, 16u64)
-    } else {
-        std.simd.i16x8.load(tmp, 0u64)
-    }
-    std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(lanes))
-}
-
-@inline(always)
-@overflow(wrap)
-@budget(max_heap_allocs: 0)
 priv fn padf_k_trigger_analog8(
     mut out_analog: [f32],
     at: u64,
@@ -118,7 +103,31 @@ priv fn padf_k_trigger_analog8(
     std.simd.f32x8.store_slice(analog_v, mut out_analog, at)
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn padf_k_trigger_analog16(
+    mut out_analog: [f32],
+    at: u64,
+    v: simd<u8, 16>,
+    vzero: simd<f32, 8>,
+    vdz: simd<f32, 8>,
+    vinv: simd<f32, 8>,
+) {
+    let tmp: [u8; 32] = [0u8; 32]
+    let w = std.simd.i16x16.widen_u8(v)
+    std.simd.i16x16.store(w, mut tmp, 0u64)
+    let lo = std.simd.i32x8.widen_i16(std.simd.i16x8.load(tmp, 0u64))
+    let hi = std.simd.i32x8.widen_i16(std.simd.i16x8.load(tmp, 16u64))
+    padf_k_trigger_analog8(
+        mut out_analog, at, std.simd.i32x8.to_f32(lo), vzero, vdz, vinv,
+    )
+    padf_k_trigger_analog8(
+        mut out_analog, at + 8u64, std.simd.i32x8.to_f32(hi), vzero, vdz, vinv,
+    )
+}
+
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_input_trigger_hysteresis_batch(
@@ -163,24 +172,13 @@ pub fn native_input_trigger_hysteresis_batch(
         let th_v = std.simd.u8x32.select(prev_v != zero8, release8, press8)
         let pressed_v = std.simd.u8x32.select(raw_v >= th_v, one8, zero8)
         std.simd.u8x32.store_slice(pressed_v, mut out_pressed, i)
-        let raw32 = std.simd.u8x32.to_array(raw_v)
-        let lo16 = std.simd.u8x16.load(raw32, 0u64)
-        let hi16 = std.simd.u8x16.load(raw32, 16u64)
-        padf_k_trigger_analog8(
-            mut out_analog, i, padf_k_u8x16_to_f32x8(lo16, false),
-            vzero, vdz, vinv,
+        let lo16 = std.simd.u8x16.load(raw_vals, i)
+        let hi16 = std.simd.u8x16.load(raw_vals, i + 16u64)
+        padf_k_trigger_analog16(
+            mut out_analog, i, lo16, vzero, vdz, vinv,
         )
-        padf_k_trigger_analog8(
-            mut out_analog, i + 8u64, padf_k_u8x16_to_f32x8(lo16, true),
-            vzero, vdz, vinv,
-        )
-        padf_k_trigger_analog8(
-            mut out_analog, i + 16u64, padf_k_u8x16_to_f32x8(hi16, false),
-            vzero, vdz, vinv,
-        )
-        padf_k_trigger_analog8(
-            mut out_analog, i + 24u64, padf_k_u8x16_to_f32x8(hi16, true),
-            vzero, vdz, vinv,
+        padf_k_trigger_analog16(
+            mut out_analog, i + 16u64, hi16, vzero, vdz, vinv,
         )
         i += 32u64
     }
@@ -197,12 +195,9 @@ pub fn native_input_trigger_hysteresis_batch(
             v0.to_f32(), v1.to_f32(), v2.to_f32(), v3.to_f32(),
             v4.to_f32(), v5.to_f32(), v6.to_f32(), v7.to_f32(),
         ])
-        let scaled = std.simd.f32x8.mul(
-            std.simd.f32x8.sub(raw_v, vdz),
-            vinv,
+        padf_k_trigger_analog8(
+            mut out_analog, i, raw_v, vzero, vdz, vinv,
         )
-        let analog_v = std.simd.f32x8.select(raw_v > vdz, scaled, vzero)
-        std.simd.f32x8.store_slice(analog_v, mut out_analog, i)
 
         let t0 = if prev_pressed[i] != 0u8 { release_thresh } else { press_thresh }
         let t1 = if prev_pressed[i + 1u64] != 0u8 { release_thresh } else { press_thresh }
@@ -278,7 +273,7 @@ priv fn padf_k_rumble_event(events_4f: [f32], base: u64) -> (f32, f32) {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_input_rumble_mix_motors(

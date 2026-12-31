@@ -80,6 +80,9 @@ pub fn dxt5_decode(data: [u8], width: u32, height: u32) -> Vec<u8> {
         0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8,
         2u8, 2u8, 2u8, 2u8, 3u8, 3u8, 3u8, 3u8,
     ])
+    let rmod1 = std.simd.u8x16.wrapping_add(row_base_idx, std.simd.u8x16.splat(4u8))
+    let rmod2 = std.simd.u8x16.wrapping_add(row_base_idx, std.simd.u8x16.splat(8u8))
+    let rmod3 = std.simd.u8x16.wrapping_add(row_base_idx, std.simd.u8x16.splat(12u8))
     let mask_r = std.simd.boolx16.from_array([
         true, false, false, false, true, false, false, false,
         true, false, false, false, true, false, false, false,
@@ -219,17 +222,13 @@ pub fn dxt5_decode(data: [u8], width: u32, height: u32) -> Vec<u8> {
             let a16 = std.simd.u8x16.swizzle(pal_a16, aidx)
             let row_dst = block_row_base + (bx << 4u64)
             let dst_base = row_dst
-            let rmod0 = row_base_idx
-            let rmod1 = std.simd.u8x16.wrapping_add(row_base_idx, std.simd.u8x16.splat(4u8))
-            let rmod2 = std.simd.u8x16.wrapping_add(row_base_idx, std.simd.u8x16.splat(8u8))
-            let rmod3 = std.simd.u8x16.wrapping_add(row_base_idx, std.simd.u8x16.splat(12u8))
             let rowv0 = std.simd.u8x16.select(
                 mask_r,
-                std.simd.u8x16.swizzle(r16, rmod0),
+                std.simd.u8x16.swizzle(r16, row_base_idx),
                 std.simd.u8x16.select(
                     mask_g,
-                    std.simd.u8x16.swizzle(g16, rmod0),
-                    std.simd.u8x16.select(mask_b, std.simd.u8x16.swizzle(b16, rmod0), std.simd.u8x16.swizzle(a16, rmod0)),
+                    std.simd.u8x16.swizzle(g16, row_base_idx),
+                    std.simd.u8x16.select(mask_b, std.simd.u8x16.swizzle(b16, row_base_idx), std.simd.u8x16.swizzle(a16, row_base_idx)),
                 ),
             )
             let rowv1 = std.simd.u8x16.select(
@@ -366,6 +365,7 @@ pub fn dxt5_encode(rgba: [u8], width: u32, height: u32) -> Vec<u8> {
             let alpha: [i32; 16] = [0i32; 16]
             let amin: i32 = 255i32
             let amax: i32 = 0i32
+            let use_w8 = false
 
             for i in 0u64..16u64 {
                 let py = by * 4u64 + (i / 4u64)
@@ -378,6 +378,7 @@ pub fn dxt5_encode(rgba: [u8], width: u32, height: u32) -> Vec<u8> {
                 alpha[i] = a
                 if a < amin { amin = a }
                 if a > amax { amax = a }
+                if a > 8i32 { use_w8 = true }
             }
 
             // Encode 8-byte alpha block (a0 >= a1 -> 8-level mode when amax > amin)
@@ -405,10 +406,6 @@ pub fn dxt5_encode(rgba: [u8], width: u32, height: u32) -> Vec<u8> {
                 }
             }
             // Select visible pixels (alpha > 8) for PCA, else all 16
-            let use_w8 = false
-            for i in 0u64..16u64 {
-                if alpha[i] > 8i32 { use_w8 = true }
-            }
             let mean: [f64; 3] = [0.0f64; 3]
             let count: f64 = 0.0f64
             for i in 0u64..16u64 {
@@ -539,7 +536,42 @@ pub fn tex_csum(data: [u8], n: u64) -> u32 {
     let step: u64 = if lim > 4096u64 { lim / 1024u64 } else { 4u64 }
     let i: u64 = 0u64
     if step == 4u64 {
-        // Unrolled four sequential FNV steps for the common dense checksum.
+        // Unrolled sixteen sequential FNV steps for the common dense checksum.
+        while i + 64u64 <= lim {
+            let w0 = ps3_core.read_le_u32(data, i)
+            let w1 = ps3_core.read_le_u32(data, i + 4u64)
+            let w2 = ps3_core.read_le_u32(data, i + 8u64)
+            let w3 = ps3_core.read_le_u32(data, i + 12u64)
+            let w4 = ps3_core.read_le_u32(data, i + 16u64)
+            let w5 = ps3_core.read_le_u32(data, i + 20u64)
+            let w6 = ps3_core.read_le_u32(data, i + 24u64)
+            let w7 = ps3_core.read_le_u32(data, i + 28u64)
+            let w8 = ps3_core.read_le_u32(data, i + 32u64)
+            let w9 = ps3_core.read_le_u32(data, i + 36u64)
+            let w10 = ps3_core.read_le_u32(data, i + 40u64)
+            let w11 = ps3_core.read_le_u32(data, i + 44u64)
+            let w12 = ps3_core.read_le_u32(data, i + 48u64)
+            let w13 = ps3_core.read_le_u32(data, i + 52u64)
+            let w14 = ps3_core.read_le_u32(data, i + 56u64)
+            let w15 = ps3_core.read_le_u32(data, i + 60u64)
+            h = (h ^ w0) * 16777619u32
+            h = (h ^ w1) * 16777619u32
+            h = (h ^ w2) * 16777619u32
+            h = (h ^ w3) * 16777619u32
+            h = (h ^ w4) * 16777619u32
+            h = (h ^ w5) * 16777619u32
+            h = (h ^ w6) * 16777619u32
+            h = (h ^ w7) * 16777619u32
+            h = (h ^ w8) * 16777619u32
+            h = (h ^ w9) * 16777619u32
+            h = (h ^ w10) * 16777619u32
+            h = (h ^ w11) * 16777619u32
+            h = (h ^ w12) * 16777619u32
+            h = (h ^ w13) * 16777619u32
+            h = (h ^ w14) * 16777619u32
+            h = (h ^ w15) * 16777619u32
+            i = i + 64u64
+        }
         while i + 16u64 <= lim {
             let w0 = ps3_core.read_le_u32(data, i)
             let w1 = ps3_core.read_le_u32(data, i + 4u64)

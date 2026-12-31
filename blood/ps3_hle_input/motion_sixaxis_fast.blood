@@ -132,6 +132,11 @@ pub fn native_input_button_edges_debounce(
     let flip_mask: u32 = 0u32
     if diff == 0u32 {
         std.simd.u8x32.store_slice(std.simd.u8x32.splat(0u8), mut counters, 0u64)
+    } else if threshold == 1u32 {
+        // One-frame debounce: every mismatching bit flips immediately and all
+        // counters remain reset.
+        std.simd.u8x32.store_slice(std.simd.u8x32.splat(0u8), mut counters, 0u64)
+        flip_mask = diff
     } else {
         let old_counts = std.simd.u8x32.to_array(
             std.simd.u8x32.load_slice(counters, 0u64),

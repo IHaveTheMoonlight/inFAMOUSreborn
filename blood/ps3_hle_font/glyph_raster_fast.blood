@@ -71,8 +71,23 @@ pub fn native_font_utf8_to_utf32_batch(
     while i < n && written < cap {
         let b0 = src[i]
         if b0 < 0x80u8 {
-            // Fast ASCII runs: validate 32-byte chunks with one u8x32 compare
+            // Fast ASCII runs: validate 64-byte pairs with two u8x32 compares
             // before widening bytes into the UTF-32 output buffer.
+            while i + 64u64 <= n && written + 64u64 <= cap {
+                let chunk0 = std.simd.u8x32.load(src, i)
+                let chunk1 = std.simd.u8x32.load(src, i + 32u64)
+                if std.simd.boolx32.bitmask(chunk0 < ascii_hi) != 0xFFFFFFFFu32
+                    || std.simd.boolx32.bitmask(chunk1 < ascii_hi) != 0xFFFFFFFFu32
+                {
+                    break
+                }
+                gr_store_ascii_u8x16(src, i, mut out_cp, written)
+                gr_store_ascii_u8x16(src, i + 16u64, mut out_cp, written + 16u64)
+                gr_store_ascii_u8x16(src, i + 32u64, mut out_cp, written + 32u64)
+                gr_store_ascii_u8x16(src, i + 48u64, mut out_cp, written + 48u64)
+                written += 64u64
+                i += 64u64
+            }
             while i + 32u64 <= n && written + 32u64 <= cap {
                 let chunk = std.simd.u8x32.load(src, i)
                 if std.simd.boolx32.bitmask(chunk < ascii_hi) != 0xFFFFFFFFu32 {
@@ -301,16 +316,16 @@ priv fn gr_blit_mixed8(
             ),
         ),
     )
-    let block: [u8; 32] = [0u8; 32]
-    let j: u64 = 0u64
-    while j < 8u64 {
-        let o = j * 4u64
-        block[o] = oa[j].to_u8()
-        block[o + 1u64] = orr[j].to_u8()
-        block[o + 2u64] = og[j].to_u8()
-        block[o + 3u64] = ob[j].to_u8()
-        j += 1u64
-    }
+    let block: [u8; 32] = [
+        oa[0].to_u8(), orr[0].to_u8(), og[0].to_u8(), ob[0].to_u8(),
+        oa[1].to_u8(), orr[1].to_u8(), og[1].to_u8(), ob[1].to_u8(),
+        oa[2].to_u8(), orr[2].to_u8(), og[2].to_u8(), ob[2].to_u8(),
+        oa[3].to_u8(), orr[3].to_u8(), og[3].to_u8(), ob[3].to_u8(),
+        oa[4].to_u8(), orr[4].to_u8(), og[4].to_u8(), ob[4].to_u8(),
+        oa[5].to_u8(), orr[5].to_u8(), og[5].to_u8(), ob[5].to_u8(),
+        oa[6].to_u8(), orr[6].to_u8(), og[6].to_u8(), ob[6].to_u8(),
+        oa[7].to_u8(), orr[7].to_u8(), og[7].to_u8(), ob[7].to_u8(),
+    ]
     std.simd.u8x32.store(std.simd.u8x32.from_array(block), mut dst_be, doff)
 }
 
@@ -429,6 +444,9 @@ pub fn native_font_blit_a8_to_argb8_be(
     let fg_r8 = fg_r.to_u8()
     let fg_g8 = fg_g.to_u8()
     let fg_b8 = fg_b.to_u8()
+    let fg_rf = fg_r.to_f32()
+    let fg_gf = fg_g.to_f32()
+    let fg_bf = fg_b.to_f32()
 
     let opaque32 = std.simd.u8x32.from_array([
         0xFFu8, fg_r8, fg_g8, fg_b8,
@@ -478,7 +496,7 @@ pub fn native_font_blit_a8_to_argb8_be(
                     while j < 32u64 {
                         gr_blit_mixed8(
                             mut dst_be, doff + j * 4u64, aa, j,
-                            fg_r.to_f32(), fg_g.to_f32(), fg_b.to_f32(),
+                            fg_rf, fg_gf, fg_bf,
                         )
                         j += 8u64
                     }
@@ -506,7 +524,7 @@ pub fn native_font_blit_a8_to_argb8_be(
                     while j < 16u64 {
                         gr_blit_mixed8(
                             mut dst_be, doff + j * 4u64, aa, j,
-                            fg_r.to_f32(), fg_g.to_f32(), fg_b.to_f32(),
+                            fg_rf, fg_gf, fg_bf,
                         )
                         j += 8u64
                     }

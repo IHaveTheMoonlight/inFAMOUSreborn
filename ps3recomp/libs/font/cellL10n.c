@@ -42,6 +42,12 @@
 #else
 #  define L10N_HAS_AVX2 0
 #endif
+#if (defined(_M_X64) || defined(__x86_64__)) && (defined(__AVX2__) || defined(__SSE4_1__))
+#  include <immintrin.h>
+#  define L10N_HAS_SSE4_1 1
+#else
+#  define L10N_HAS_SSE4_1 0
+#endif
 #if defined(_M_ARM64) || (defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)))
 #  if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
 #    define L10N_HAS_NEON 1
@@ -216,7 +222,22 @@ static inline u32 l10n_ascii_span_u8(const u8* s, u32 limit)
         }
     }
 #endif
-#if L10N_HAS_SSE2
+#if L10N_HAS_SSE4_1
+    const __m128i sign128 = _mm_set1_epi8((char)0x80);
+    for (; i + 32u <= limit; i += 32u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(s + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(s + i + 16u));
+        if (!_mm_testz_si128(_mm_or_si128(a, b), sign128))
+            break;
+    }
+    for (; i + 16u <= limit; i += 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(s + i));
+        if (!_mm_testz_si128(v, sign128)) {
+            while (s[i] < 0x80u) i++;
+            return i;
+        }
+    }
+#elif L10N_HAS_SSE2
     for (; i + 32u <= limit; i += 32u) {
         __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(s + i));
         __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(s + i + 16u));
@@ -277,7 +298,22 @@ static inline u32 l10n_ascii_span_u16(const u16* s, u32 limit)
         }
     }
 #endif
-#if L10N_HAS_SSE2
+#if L10N_HAS_SSE4_1
+    const __m128i mask128_41 = _mm_set1_epi16((short)0xFF80);
+    for (; i + 16u <= limit; i += 16u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(s + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(s + i + 8u));
+        if (!_mm_testz_si128(_mm_or_si128(a, b), mask128_41))
+            break;
+    }
+    for (; i + 8u <= limit; i += 8u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(s + i));
+        if (!_mm_testz_si128(v, mask128_41)) {
+            while (s[i] < 0x80u) i++;
+            return i;
+        }
+    }
+#elif L10N_HAS_SSE2
     const __m128i mask128 = _mm_set1_epi16((short)0xFF80);
     const __m128i zero128 = _mm_setzero_si128();
     for (; i + 16u <= limit; i += 16u) {
@@ -418,7 +454,21 @@ static inline u32 l10n_ascii_copy_u8(u8* dst, const u8* src, u32 limit)
         _mm256_storeu_si256((__m256i*)(void*)(dst + i), v);
     }
 #endif
-#if L10N_HAS_SSE2
+#if L10N_HAS_SSE4_1
+    const __m128i copy_sign128 = _mm_set1_epi8((char)0x80);
+    for (; i + 32u <= limit; i += 32u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(src + i + 16u));
+        if (!_mm_testz_si128(_mm_or_si128(a, b), copy_sign128)) break;
+        _mm_storeu_si128((__m128i*)(void*)(dst + i), a);
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 16u), b);
+    }
+    for (; i + 16u <= limit; i += 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        if (!_mm_testz_si128(v, copy_sign128)) break;
+        _mm_storeu_si128((__m128i*)(void*)(dst + i), v);
+    }
+#elif L10N_HAS_SSE2
     for (; i + 32u <= limit; i += 32u) {
         __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
         __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(src + i + 16u));
@@ -481,7 +531,25 @@ static inline u32 l10n_ascii_widen_u8_u16(u16* dst, const u8* src, u32 limit)
         _mm256_storeu_si256((__m256i*)(void*)(dst + i + 16u), _mm256_cvtepu8_epi16(hi));
     }
 #endif
-#if L10N_HAS_SSE2
+#if L10N_HAS_SSE4_1
+    const __m128i widen_zero_41 = _mm_setzero_si128();
+    const __m128i widen_sign128 = _mm_set1_epi8((char)0x80);
+    for (; i + 32u <= limit; i += 32u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(src + i + 16u));
+        if (!_mm_testz_si128(_mm_or_si128(a, b), widen_sign128)) break;
+        _mm_storeu_si128((__m128i*)(void*)(dst + i), _mm_unpacklo_epi8(a, widen_zero_41));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 8u), _mm_unpackhi_epi8(a, widen_zero_41));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 16u), _mm_unpacklo_epi8(b, widen_zero_41));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 24u), _mm_unpackhi_epi8(b, widen_zero_41));
+    }
+    for (; i + 16u <= limit; i += 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        if (!_mm_testz_si128(v, widen_sign128)) break;
+        _mm_storeu_si128((__m128i*)(void*)(dst + i), _mm_unpacklo_epi8(v, widen_zero_41));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 8u), _mm_unpackhi_epi8(v, widen_zero_41));
+    }
+#elif L10N_HAS_SSE2
     const __m128i zero = _mm_setzero_si128();
     for (; i + 32u <= limit; i += 32u) {
         __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
@@ -547,7 +615,49 @@ static inline u32 l10n_ascii_widen_u8_u32(u32* dst, const u8* src, u32 limit)
                             _mm256_cvtepu8_epi32(_mm_srli_si128(v, 8)));
     }
 #endif
-#if L10N_HAS_SSE2
+#if L10N_HAS_SSE4_1
+    const __m128i w32_sign128 = _mm_set1_epi8((char)0x80);
+    const __m128i w32_zero = _mm_setzero_si128();
+    for (; i + 32u <= limit; i += 32u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(src + i + 16u));
+        if (!_mm_testz_si128(_mm_or_si128(a, b), w32_sign128)) break;
+        __m128i alo = _mm_unpacklo_epi8(a, w32_zero);
+        __m128i ahi = _mm_unpackhi_epi8(a, w32_zero);
+        __m128i blo = _mm_unpacklo_epi8(b, w32_zero);
+        __m128i bhi = _mm_unpackhi_epi8(b, w32_zero);
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_unpacklo_epi16(alo, w32_zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 4u),
+                         _mm_unpackhi_epi16(alo, w32_zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 8u),
+                         _mm_unpacklo_epi16(ahi, w32_zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 12u),
+                         _mm_unpackhi_epi16(ahi, w32_zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 16u),
+                         _mm_unpacklo_epi16(blo, w32_zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 20u),
+                         _mm_unpackhi_epi16(blo, w32_zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 24u),
+                         _mm_unpacklo_epi16(bhi, w32_zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 28u),
+                         _mm_unpackhi_epi16(bhi, w32_zero));
+    }
+    for (; i + 16u <= limit; i += 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        if (!_mm_testz_si128(v, w32_sign128)) break;
+        __m128i lo = _mm_unpacklo_epi8(v, w32_zero);
+        __m128i hi = _mm_unpackhi_epi8(v, w32_zero);
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_unpacklo_epi16(lo, w32_zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 4u),
+                         _mm_unpackhi_epi16(lo, w32_zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 8u),
+                         _mm_unpacklo_epi16(hi, w32_zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 12u),
+                         _mm_unpackhi_epi16(hi, w32_zero));
+    }
+#elif L10N_HAS_SSE2
     const __m128i zero = _mm_setzero_si128();
     for (; i + 16u <= limit; i += 16u) {
         __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
@@ -611,7 +721,29 @@ static inline u32 l10n_ascii_widen_u16_u32(u32* dst, const u16* src, u32 limit)
                             _mm256_cvtepu16_epi32(_mm256_extracti128_si256(v, 1)));
     }
 #endif
-#if L10N_HAS_SSE2
+#if L10N_HAS_SSE4_1
+    const __m128i wu16_mask128 = _mm_set1_epi16((short)0xFF80);
+    const __m128i wu16_zero = _mm_setzero_si128();
+    for (; i + 16u <= limit; i += 16u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(src + i + 8u));
+        if (!_mm_testz_si128(_mm_or_si128(a, b), wu16_mask128)) break;
+        _mm_storeu_si128((__m128i*)(void*)(dst + i),
+                         _mm_unpacklo_epi16(a, wu16_zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 4u),
+                         _mm_unpackhi_epi16(a, wu16_zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 8u),
+                         _mm_unpacklo_epi16(b, wu16_zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 12u),
+                         _mm_unpackhi_epi16(b, wu16_zero));
+    }
+    for (; i + 8u <= limit; i += 8u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        if (!_mm_testz_si128(v, wu16_mask128)) break;
+        _mm_storeu_si128((__m128i*)(void*)(dst + i), _mm_unpacklo_epi16(v, wu16_zero));
+        _mm_storeu_si128((__m128i*)(void*)(dst + i + 4u), _mm_unpackhi_epi16(v, wu16_zero));
+    }
+#elif L10N_HAS_SSE2
     const __m128i mask128 = _mm_set1_epi16((short)0xFF80);
     const __m128i zero = _mm_setzero_si128();
     for (; i + 8u <= limit; i += 8u) {
@@ -662,7 +794,20 @@ static inline u32 l10n_ascii_narrow_u16_u8(u8* dst, const u16* src, u32 limit)
                                           _mm256_extracti128_si256(v, 1)));
     }
 #endif
-#if L10N_HAS_SSE2
+#if L10N_HAS_SSE4_1
+    const __m128i n16_mask128 = _mm_set1_epi16((short)0xFF80);
+    for (; i + 16u <= limit; i += 16u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(src + i + 8u));
+        if (!_mm_testz_si128(_mm_or_si128(a, b), n16_mask128)) break;
+        _mm_storeu_si128((__m128i*)(void*)(dst + i), _mm_packus_epi16(a, b));
+    }
+    for (; i + 8u <= limit; i += 8u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        if (!_mm_testz_si128(a, n16_mask128)) break;
+        _mm_storel_epi64((__m128i*)(void*)(dst + i), _mm_packus_epi16(a, a));
+    }
+#elif L10N_HAS_SSE2
     const __m128i mask128 = _mm_set1_epi16((short)0xFF80);
     const __m128i zero = _mm_setzero_si128();
     for (; i + 16u <= limit; i += 16u) {
@@ -709,7 +854,7 @@ static inline u32 l10n_ascii_narrow_u32_u8(u8* dst, const u32* src, u32 limit)
     for (; i + 16u <= limit; i += 16u) {
         __m256i a = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
         __m256i b = _mm256_loadu_si256((const __m256i*)(const void*)(src + i + 8u));
-        if (!_mm256_testz_si256(a, mask256) || !_mm256_testz_si256(b, mask256)) break;
+        if (!_mm256_testz_si256(_mm256_or_si256(a, b), mask256)) break;
         __m128i p16a = _mm_packs_epi32(_mm256_castsi256_si128(a),
                                        _mm256_extracti128_si256(a, 1));
         __m128i p16b = _mm_packs_epi32(_mm256_castsi256_si128(b),
@@ -724,7 +869,25 @@ static inline u32 l10n_ascii_narrow_u32_u8(u8* dst, const u32* src, u32 limit)
         _mm_storel_epi64((__m128i*)(void*)(dst + i), _mm_packus_epi16(p16, p16));
     }
 #endif
-#if L10N_HAS_SSE2
+#if L10N_HAS_SSE4_1
+    const __m128i n32_mask128 = _mm_set1_epi32((int)0xFFFFFF80u);
+    const __m128i n32_zero = _mm_setzero_si128();
+    for (; i + 8u <= limit; i += 8u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(src + i + 4u));
+        if (!_mm_testz_si128(_mm_or_si128(a, b), n32_mask128)) break;
+        __m128i p16 = _mm_packs_epi32(a, b);
+        _mm_storel_epi64((__m128i*)(void*)(dst + i), _mm_packus_epi16(p16, n32_zero));
+    }
+    for (; i + 4u <= limit; i += 4u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        if (!_mm_testz_si128(v, n32_mask128)) break;
+        __m128i p16 = _mm_packs_epi32(v, n32_zero);
+        __m128i p8 = _mm_packus_epi16(p16, n32_zero);
+        u32 bits = (u32)_mm_cvtsi128_si32(p8);
+        memcpy(dst + i, &bits, sizeof(bits));
+    }
+#elif L10N_HAS_SSE2
     const __m128i mask128 = _mm_set1_epi32((int)0xFFFFFF80u);
     const __m128i zero = _mm_setzero_si128();
     for (; i + 8u <= limit; i += 8u) {
@@ -779,7 +942,7 @@ static inline u32 l10n_ascii_narrow_u32_u16(u16* dst, const u32* src, u32 limit)
     for (; i + 16u <= limit; i += 16u) {
         __m256i a = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
         __m256i b = _mm256_loadu_si256((const __m256i*)(const void*)(src + i + 8u));
-        if (!_mm256_testz_si256(a, mask256) || !_mm256_testz_si256(b, mask256)) break;
+        if (!_mm256_testz_si256(_mm256_or_si256(a, b), mask256)) break;
         _mm_storeu_si128((__m128i*)(void*)(dst + i),
                          _mm_packs_epi32(_mm256_castsi256_si128(a),
                                          _mm256_extracti128_si256(a, 1)));
@@ -795,7 +958,21 @@ static inline u32 l10n_ascii_narrow_u32_u16(u16* dst, const u32* src, u32 limit)
                                          _mm256_extracti128_si256(v, 1)));
     }
 #endif
-#if L10N_HAS_SSE2
+#if L10N_HAS_SSE4_1
+    const __m128i n32u16_mask128 = _mm_set1_epi32((int)0xFFFFFF80u);
+    const __m128i n32u16_zero = _mm_setzero_si128();
+    for (; i + 8u <= limit; i += 8u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(src + i + 4u));
+        if (!_mm_testz_si128(_mm_or_si128(a, b), n32u16_mask128)) break;
+        _mm_storeu_si128((__m128i*)(void*)(dst + i), _mm_packs_epi32(a, b));
+    }
+    for (; i + 4u <= limit; i += 4u) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(src + i));
+        if (!_mm_testz_si128(a, n32u16_mask128)) break;
+        _mm_storel_epi64((__m128i*)(void*)(dst + i), _mm_packs_epi32(a, n32u16_zero));
+    }
+#elif L10N_HAS_SSE2
     const __m128i mask128 = _mm_set1_epi32((int)0xFFFFFF80u);
     const __m128i zero = _mm_setzero_si128();
     for (; i + 8u <= limit; i += 8u) {

@@ -34,6 +34,14 @@
 #  define FONT_HAS_AVX2 0
 #endif
 
+/* pshufb (SSSE3, bundled with SSE4.1) byte-shuffles guest big-endian stores. */
+#if (defined(_M_X64) || defined(__x86_64__)) && \
+    (defined(__AVX2__) || defined(__SSE4_1__))
+#  define FONT_HAS_SSE4_1 1
+#else
+#  define FONT_HAS_SSE4_1 0
+#endif
+
 /* ARM64 NEON glyph blitter; byte-lane select requires little-endian. */
 #if defined(_M_ARM64) || (defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)))
 #  if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
@@ -344,6 +352,24 @@ static inline void font_blit_row_1byte(u8* dst, const u8* src, int count)
 #endif
 #if (defined(_M_X64) || defined(__x86_64__)) && (defined(__AVX2__) || defined(__SSE4_1__))
     const __m128i zero128 = _mm_setzero_si128();
+    for (; col + 64 <= count; col += 64) {
+        __m128i s0 = _mm_loadu_si128((const __m128i*)(src + col));
+        __m128i s1 = _mm_loadu_si128((const __m128i*)(src + col + 16));
+        __m128i s2 = _mm_loadu_si128((const __m128i*)(src + col + 32));
+        __m128i s3 = _mm_loadu_si128((const __m128i*)(src + col + 48));
+        __m128i d0 = _mm_loadu_si128((const __m128i*)(dst + col));
+        __m128i d1 = _mm_loadu_si128((const __m128i*)(dst + col + 16));
+        __m128i d2 = _mm_loadu_si128((const __m128i*)(dst + col + 32));
+        __m128i d3 = _mm_loadu_si128((const __m128i*)(dst + col + 48));
+        __m128i z0 = _mm_cmpeq_epi8(s0, zero128);
+        __m128i z1 = _mm_cmpeq_epi8(s1, zero128);
+        __m128i z2 = _mm_cmpeq_epi8(s2, zero128);
+        __m128i z3 = _mm_cmpeq_epi8(s3, zero128);
+        _mm_storeu_si128((__m128i*)(dst + col),      _mm_blendv_epi8(s0, d0, z0));
+        _mm_storeu_si128((__m128i*)(dst + col + 16), _mm_blendv_epi8(s1, d1, z1));
+        _mm_storeu_si128((__m128i*)(dst + col + 32), _mm_blendv_epi8(s2, d2, z2));
+        _mm_storeu_si128((__m128i*)(dst + col + 48), _mm_blendv_epi8(s3, d3, z3));
+    }
     for (; col + 32 <= count; col += 32) {
         __m128i s0 = _mm_loadu_si128((const __m128i*)(src + col));
         __m128i s1 = _mm_loadu_si128((const __m128i*)(src + col + 16));
@@ -362,10 +388,31 @@ static inline void font_blit_row_1byte(u8* dst, const u8* src, int count)
                          _mm_blendv_epi8(s, d, is_zero));
         col += 16;
     }
-#endif
-#if FONT_HAS_SSE2
+#elif FONT_HAS_SSE2
     {
         const __m128i z = _mm_setzero_si128();
+        for (; col + 64 <= count; col += 64) {
+            __m128i s0 = _mm_loadu_si128((const __m128i*)(src + col));
+            __m128i s1 = _mm_loadu_si128((const __m128i*)(src + col + 16));
+            __m128i s2 = _mm_loadu_si128((const __m128i*)(src + col + 32));
+            __m128i s3 = _mm_loadu_si128((const __m128i*)(src + col + 48));
+            __m128i d0 = _mm_loadu_si128((const __m128i*)(dst + col));
+            __m128i d1 = _mm_loadu_si128((const __m128i*)(dst + col + 16));
+            __m128i d2 = _mm_loadu_si128((const __m128i*)(dst + col + 32));
+            __m128i d3 = _mm_loadu_si128((const __m128i*)(dst + col + 48));
+            __m128i m0 = _mm_cmpeq_epi8(s0, z);
+            __m128i m1 = _mm_cmpeq_epi8(s1, z);
+            __m128i m2 = _mm_cmpeq_epi8(s2, z);
+            __m128i m3 = _mm_cmpeq_epi8(s3, z);
+            _mm_storeu_si128((__m128i*)(dst + col),
+                             _mm_or_si128(s0, _mm_and_si128(d0, m0)));
+            _mm_storeu_si128((__m128i*)(dst + col + 16),
+                             _mm_or_si128(s1, _mm_and_si128(d1, m1)));
+            _mm_storeu_si128((__m128i*)(dst + col + 32),
+                             _mm_or_si128(s2, _mm_and_si128(d2, m2)));
+            _mm_storeu_si128((__m128i*)(dst + col + 48),
+                             _mm_or_si128(s3, _mm_and_si128(d3, m3)));
+        }
         for (; col + 32 <= count; col += 32) {
             __m128i s0 = _mm_loadu_si128((const __m128i*)(src + col));
             __m128i s1 = _mm_loadu_si128((const __m128i*)(src + col + 16));
@@ -634,6 +681,15 @@ static inline void font_store_words_be(u8* dst, const u32* words, u32 n)
                             _mm256_shuffle_epi8(v, shuf));
     }
 #endif
+#if FONT_HAS_SSE4_1
+    const __m128i shuf128 = _mm_setr_epi8(
+        3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+    for (; i + 4u <= n; i += 4u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(words + i));
+        _mm_storeu_si128((__m128i*)(void*)(dst + (size_t)i * 4u),
+                         _mm_shuffle_epi8(v, shuf128));
+    }
+#endif
 #if FONT_HAS_NEON
     for (; i + 8u <= n; i += 8u) {
         uint8x16_t a = vreinterpretq_u8_u32(
@@ -649,7 +705,7 @@ static inline void font_store_words_be(u8* dst, const u32* words, u32 n)
         vst1q_u8(dst + (size_t)i * 4u, vrev32q_u8(a));
     }
 #endif
-#if FONT_HAS_SSE2
+#if FONT_HAS_SSE2 && !FONT_HAS_SSE4_1
     for (; i + 4u <= n; i += 4u) {
         __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(words + i));
         v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));

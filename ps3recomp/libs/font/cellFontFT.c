@@ -25,6 +25,12 @@
 #else
 #  define FONTFT_HAS_AVX2 0
 #endif
+#if (defined(_M_X64) || defined(__x86_64__)) && (defined(__AVX2__) || defined(__SSE4_1__))
+#  include <immintrin.h>
+#  define FONTFT_HAS_SSE4_1 1
+#else
+#  define FONTFT_HAS_SSE4_1 0
+#endif
 #if defined(_M_ARM64) || (defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)))
 #  if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
 #    define FONTFT_HAS_NEON 1
@@ -113,6 +119,15 @@ static inline void ft_store_words_be(u8* dst, const u32* words, u32 n)
                             _mm256_shuffle_epi8(v, shuf));
     }
 #endif
+#if FONTFT_HAS_SSE4_1
+    const __m128i shuf128 = _mm_setr_epi8(
+        3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+    for (; i + 4u <= n; i += 4u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(words + i));
+        _mm_storeu_si128((__m128i*)(void*)(dst + (size_t)i * 4u),
+                         _mm_shuffle_epi8(v, shuf128));
+    }
+#endif
 #if FONTFT_HAS_NEON
     for (; i + 8u <= n; i += 8u) {
         uint8x16_t a = vreinterpretq_u8_u32(
@@ -128,7 +143,7 @@ static inline void ft_store_words_be(u8* dst, const u32* words, u32 n)
         vst1q_u8(dst + (size_t)i * 4u, vrev32q_u8(a));
     }
 #endif
-#if FONTFT_HAS_SSE2
+#if FONTFT_HAS_SSE2 && !FONTFT_HAS_SSE4_1
     for (; i + 4u <= n; i += 4u) {
         __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(words + i));
         v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));

@@ -629,6 +629,8 @@ static inline uint32_t spu_thread_evt_queue(spu_thread_t* t, uint32_t port)
 {
     const int n = t->evt_bind_n;
     if (n <= 0) return 0;
+    if (n == 1)
+        return t->evt_bind[0].spup == port ? t->evt_bind[0].queue : 0;
     const int last = LV2_ATOM_LOAD_RLX(&t->evt_last);
     if (last >= 0 && last < n && t->evt_bind[last].spup == port)
         return t->evt_bind[last].queue;
@@ -644,6 +646,8 @@ static inline uint32_t spu_thread_recv_queue(spu_thread_t* t, uint32_t key)
 {
     const int n = t->recv_bind_n;
     if (n <= 0) return 0;
+    /* Single binding: the old fallback returned it for any key. */
+    if (n == 1) return t->recv_bind[0].queue;
     const int last = LV2_ATOM_LOAD_RLX(&t->recv_last);
     if (last >= 0 && last < n && t->recv_bind[last].spuq_num == key)
         return t->recv_bind[last].queue;
@@ -653,7 +657,6 @@ static inline uint32_t spu_thread_recv_queue(spu_thread_t* t, uint32_t key)
             return t->recv_bind[i].queue;
         }
     }
-    if (n == 1) return t->recv_bind[0].queue;
     return 0;
 }
 
@@ -686,6 +689,7 @@ static spu_thread_t* spu_alloc_thread(void)
 #define SPU_QUEUE_MAP_WORDS  ((MAX_SPU_THREADS + 31) / 32)
 static uint32_t s_spu_queue_map[SPU_QUEUE_MAP_SIZE][SPU_QUEUE_MAP_WORDS];
 static uint32_t s_spu_queue_count[SPU_QUEUE_MAP_SIZE];   /* bound bits per queue */
+static uint16_t s_spu_queue_hint[SPU_QUEUE_MAP_SIZE];    /* lowest matching thread index + 1, validated */
 
 #if defined(_MSC_VER)
 #  define LV2_ATOM_LOAD_U32_ACQ(p) ((uint32_t)lv2_atom_load_acq32((const volatile int32_t*)(p)))
@@ -703,6 +707,10 @@ static void spu_queue_map_bind(uint32_t q, uint32_t idx)
         const uint32_t bit = 1u << (idx & 31);
         const uint32_t old = LV2_ATOM_OR_U32(&s_spu_queue_map[q][idx >> 5], bit);
         if (!(old & bit)) LV2_ATOM_INC_U32(&s_spu_queue_count[q]);
+        const uint32_t want = idx + 1u;
+        const uint32_t cur = (uint32_t)LV2_ATOM_LOAD_U16_RLX(&s_spu_queue_hint[q]);
+        if (cur == 0 || want < cur)
+            LV2_ATOM_STORE_U16_RLX(&s_spu_queue_hint[q], (uint16_t)want);
     }
 }
 
@@ -711,7 +719,13 @@ static void spu_queue_map_unbind(uint32_t q, uint32_t idx)
     if (q < SPU_QUEUE_MAP_SIZE && idx < MAX_SPU_THREADS) {
         const uint32_t bit = 1u << (idx & 31);
         const uint32_t old = LV2_ATOM_AND_U32(&s_spu_queue_map[q][idx >> 5], ~bit);
-        if (old & bit) LV2_ATOM_DEC_U32(&s_spu_queue_count[q]);
+        if (old & bit) {
+            if (LV2_ATOM_LOAD_U32_RLX(&s_spu_queue_count[q]) == 1)
+                LV2_ATOM_STORE_U16_RLX(&s_spu_queue_hint[q], 0);
+            else if (LV2_ATOM_LOAD_U16_RLX(&s_spu_queue_hint[q]) == (uint16_t)(idx + 1u))
+                LV2_ATOM_STORE_U16_RLX(&s_spu_queue_hint[q], 0);
+            LV2_ATOM_DEC_U32(&s_spu_queue_count[q]);
+        }
     }
 }
 
@@ -731,6 +745,15 @@ static inline uint32_t lv2_ctz32(uint32_t x)
 static spu_thread_t* spu_find_connected_thread(uint32_t q)
 {
     if (LV2_LIKELY(q < SPU_QUEUE_MAP_SIZE)) {
+        uint32_t hv = (uint32_t)LV2_ATOM_LOAD_U16_RLX(&s_spu_queue_hint[q]);
+        if (LV2_LIKELY(hv != 0)) {
+            uint32_t idx = hv - 1u;
+            if (LV2_LIKELY(idx < MAX_SPU_THREADS)) {
+                spu_thread_t* t = &s_spu_threads[idx];
+                if (LV2_LIKELY(t->in_use && t->connected_queue == q && t->img_ea))
+                    return t;
+            }
+        }
         if (LV2_ATOM_LOAD_U32_RLX(&s_spu_queue_count[q]) == 0) return NULL;
         for (uint32_t w = 0; w < SPU_QUEUE_MAP_WORDS; w++) {
             uint32_t bits = LV2_ATOM_LOAD_U32_ACQ(&s_spu_queue_map[q][w]);
@@ -740,8 +763,10 @@ static spu_thread_t* spu_find_connected_thread(uint32_t q)
                 uint32_t idx = (w << 5) + b;
                 if (idx >= MAX_SPU_THREADS) break;
                 spu_thread_t* t = &s_spu_threads[idx];
-                if (t->in_use && t->connected_queue == q && t->img_ea)
+                if (t->in_use && t->connected_queue == q && t->img_ea) {
+                    LV2_ATOM_STORE_U16_RLX(&s_spu_queue_hint[q], (uint16_t)(idx + 1u));
                     return t;
+                }
             }
         }
         return NULL;
@@ -1235,19 +1260,19 @@ static int spu_lifted_recv_hook(spu_context* sc, uint32_t key, uint32_t out[4])
     /* The worker is back at its receive: the previous request is finished.
      * SPU_SPEED=1 logs how long each request took on the SPU thread. */
     if (t->recv_inflight) {
-      int _sp = spu_speed_flags();
-      static unsigned long long s_n = 0; static double s_tot = 0;
-      if (_sp) {
-          LARGE_INTEGER t1, fq; QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
-          double ms = (double)(t1.QuadPart - s_recv_t0.QuadPart) * 1000.0 / (double)fq.QuadPart;
-          s_n++; s_tot += ms;
-          if (s_n <= 20 || (s_n % 100) == 0 || (_sp & 2))
-              fprintf(stderr, "[spu-speed] lifted tid=0x%X request #%llu took %.2f ms (avg %.2f ms)\n",
-                      t->tid, s_n, ms, s_tot / (double)s_n);
-      } }
-    if (t->recv_inflight) {
+        const uint32_t prev_req = t->recv_inflight;
+        int _sp = spu_speed_flags();
+        static unsigned long long s_n = 0; static double s_tot = 0;
+        if (_sp) {
+            LARGE_INTEGER t1, fq; QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
+            double ms = (double)(t1.QuadPart - s_recv_t0.QuadPart) * 1000.0 / (double)fq.QuadPart;
+            s_n++; s_tot += ms;
+            if (s_n <= 20 || (s_n % 100) == 0 || (_sp & 2))
+                fprintf(stderr, "[spu-speed] lifted tid=0x%X request #%llu took %.2f ms (avg %.2f ms)\n",
+                        t->tid, s_n, ms, s_tot / (double)s_n);
+        }
         if (t->recv_user_events == t->recv_user_events_at_req)
-            spu_lifted_recv_fake_completion(t, t->recv_inflight);
+            spu_lifted_recv_fake_completion(t, prev_req);
         t->recv_inflight = 0;
     }
     extern int sys_event_queue_receive_host(uint32_t, sys_event_t*, uint32_t);
@@ -2380,6 +2405,13 @@ static uint8_t* spu_thread_get_or_alloc_ls(spu_thread_t* t)
     return t->local_store;
 }
 
+/* LS range check: rejects non-{1,2,4,8} sizes and 32-bit offset+size wrap. */
+static inline int spu_ls_range_ok(uint32_t offset, uint32_t type)
+{
+    if (type != 1u && type != 2u && type != 4u && type != 8u) return 0;
+    return offset <= SPU_LS_SIZE - type;
+}
+
 /* sys_spu_thread_write_ls(tid, ls_offset, value, type)
  * Writes 1/2/4/8 bytes (per `type`: 1/2/4/8) into the SPU thread's LS
  * at ls_offset. Real PS3 sees this stored to the SPU's local memory; we
@@ -2396,7 +2428,7 @@ static int64_t sys_spu_thread_write_ls_handler(ppu_context* ctx)
         ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010005; /* CELL_ESRCH */
         return -1;
     }
-    if (ls_offset + type > SPU_LS_SIZE) {
+    if (!spu_ls_range_ok(ls_offset, type)) {
         ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002; /* CELL_EFAULT */
         return -1;
     }
@@ -2457,7 +2489,7 @@ static int64_t sys_spu_thread_read_ls_handler(ppu_context* ctx)
      * query result travels. */
     { extern const uint8_t* spurs_job_ls_for_handle(uint32_t);
       const uint8_t* jls = spurs_job_ls_for_handle(tid);
-      if (jls && value_ea && vm_base && ls_offset + type <= SPU_LS_SIZE) {
+      if (jls && value_ea && vm_base && spu_ls_range_ok(ls_offset, type)) {
           uint64_t v = 0;
           for (uint32_t k = 0; k < type && k < 8; k++)
               v = (v << 8) | jls[ls_offset + k];
@@ -2475,7 +2507,7 @@ static int64_t sys_spu_thread_read_ls_handler(ppu_context* ctx)
         ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010005; /* CELL_ESRCH */
         return -1;
     }
-    if (ls_offset + type > SPU_LS_SIZE) {
+    if (!spu_ls_range_ok(ls_offset, type)) {
         ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002;
         return -1;
     }

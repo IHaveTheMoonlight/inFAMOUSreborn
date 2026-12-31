@@ -30,6 +30,7 @@
 
 extern "C" uint8_t*      vm_base;
 extern "C" uint64_t      g_ppu_ld32_lim;
+extern "C" uint64_t      g_ppu_st_lim2;
 extern "C" uint64_t      g_ppu_st32_lim2;
 extern "C" unsigned char s_coh_bitmap[];
 extern "C" uint32_t      ppu_hle_inject_base;
@@ -110,6 +111,17 @@ static inline void lwm_vm_write64(uint32_t x, uint64_t v)
         return;
     }
 #endif
+    if (__builtin_expect((uint64_t)(uint32_t)(x - 0x1000u) + 8u <= g_ppu_st_lim2 &&
+                         (x & 127u) <= 120u, 1)) {
+        const uint32_t line = x >> 7;
+        if (__builtin_expect(((s_coh_bitmap[line >> 3] >> (line & 7u)) & 1u) == 0u, 1)) {
+            const uint64_t be = __builtin_bswap64(v);
+            memcpy(vm_base + x, &be, 8);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            lwm_rsx_watch_check(x, 8u);
+            return;
+        }
+    }
     vm_write64(x, v);
 }
 
@@ -919,10 +931,54 @@ struct alignas(64) LwcBucket {
     std::condition_variable cv;
     std::unordered_map<uint32_t, LwcState> map;
     int waiting_conds = 0;
+    /* Validated one-entry hint for the map under m: hot waits/signals target the
+     * same lwcond repeatedly and skip the hash/bucket walk. */
+    uint32_t  last_cond = 0;
+    LwcState* last_state = nullptr;
     alignas(64) std::atomic<int> waiters{0};   /* isolated from m/cv/map to prevent false sharing on signal */
 };
 LwcBucket g_lwcb[LWC_NB];
 inline LwcBucket& lwc_bucket(uint32_t cond) { return g_lwcb[(uint32_t)((cond >> 3) * 2654435761u) >> 24]; }
+/* Old model map hint, protected by g_lwc_m. */
+uint32_t  g_lwc_last_cond = 0;
+LwcState* g_lwc_last_state = nullptr;
+
+static inline LwcState* lwc_find_map_locked(std::unordered_map<uint32_t, LwcState>& map,
+                                            uint32_t& hint_cond, LwcState*& hint_state,
+                                            uint32_t cond)
+{
+    if (hint_state && hint_cond == cond) return hint_state;
+    auto it = map.find(cond);
+    if (it == map.end()) return nullptr;
+    hint_cond = cond;
+    hint_state = &it->second;
+    return hint_state;
+}
+static inline LwcState& lwc_get_map_locked(std::unordered_map<uint32_t, LwcState>& map,
+                                           uint32_t& hint_cond, LwcState*& hint_state,
+                                           uint32_t cond)
+{
+    if (hint_state && hint_cond == cond) return *hint_state;
+    LwcState& st = map[cond];
+    hint_cond = cond;
+    hint_state = &st;
+    return st;
+}
+static inline LwcState* lwc_find_bucket_locked(LwcBucket& b, uint32_t cond)
+{
+    return lwc_find_map_locked(b.map, b.last_cond, b.last_state, cond);
+}
+static inline LwcState& lwc_get_bucket_locked(LwcBucket& b, uint32_t cond)
+{
+    return lwc_get_map_locked(b.map, b.last_cond, b.last_state, cond);
+}
+static inline void lwc_erase_bucket_locked(LwcBucket& b, uint32_t cond)
+{
+    auto it = b.map.find(cond);
+    if (it == b.map.end() || it->second.waiters != 0) return;
+    if (b.last_state == &it->second) { b.last_state = nullptr; b.last_cond = 0; }
+    b.map.erase(it);
+}
 std::atomic<long> g_lwc_old_waiters{0};   /* waiters currently parked in the OLD structure (phase switches) */
 /* [LWCOND-STAT] counters (every 10 s) */
 std::atomic<long long> s_lws_wait{0}, s_lws_strict{0}, s_lws_sig_wake{0}, s_lws_tmo_wake{0}, s_lws_poll_wake{0},
@@ -1145,14 +1201,14 @@ void lwc_wake(uint32_t cond, bool all, ppu_context* ctx, const char* what)
     LwcBucket& b = lwc_bucket(cond);
     if (__builtin_expect(b.waiters.load(std::memory_order_relaxed) > 0, 0)) {   /* v103C per-object structure */
         std::lock_guard<std::mutex> g(b.m);
-        auto it = b.map.find(cond);
-        int bw = (it == b.map.end()) ? 0 : it->second.waiters;
+        LwcState* stp = lwc_find_bucket_locked(b, cond);
+        int bw = stp ? stp->waiters : 0;
         if (bw > 0) {
             if (all) {
-                it->second.pending = bw;
+                stp->pending = bw;
                 b.cv.notify_all();
             } else {
-                if (it->second.pending < bw) it->second.pending++;
+                if (stp->pending < bw) stp->pending++;
                 if (b.waiting_conds == 1) b.cv.notify_one();
                 else                      b.cv.notify_all();
             }
@@ -1163,11 +1219,11 @@ void lwc_wake(uint32_t cond, bool all, ppu_context* ctx, const char* what)
      * started in it are still parked there (phase switch) */
     if (__builtin_expect(!per_obj || g_lwc_old_waiters.load(std::memory_order_relaxed) > 0, 0)) {
         std::lock_guard<std::mutex> g(g_lwc_m);
-        auto it = g_lwc.find(cond);
-        int ow = (it == g_lwc.end()) ? 0 : it->second.waiters;
+        LwcState* stp = lwc_find_map_locked(g_lwc, g_lwc_last_cond, g_lwc_last_state, cond);
+        int ow = stp ? stp->waiters : 0;
         if (ow > 0) {
-            if (all) it->second.pending = ow;
-            else if (it->second.pending < ow) it->second.pending++;
+            if (all) stp->pending = ow;
+            else if (stp->pending < ow) stp->pending++;
             g_lwc_cv.notify_all();
         }
         w += ow;
@@ -1179,9 +1235,13 @@ void lwc_wake(uint32_t cond, bool all, ppu_context* ctx, const char* what)
 static void sys_lwcond_destroy(ppu_context* ctx)
 {
     uint32_t cond = (uint32_t)ctx->gpr[3];
-    { std::lock_guard<std::mutex> g(g_lwc_m); auto it = g_lwc.find(cond); if (it != g_lwc.end() && it->second.waiters == 0) g_lwc.erase(it); }
+    { std::lock_guard<std::mutex> g(g_lwc_m); auto it = g_lwc.find(cond);
+      if (it != g_lwc.end() && it->second.waiters == 0) {
+          if (g_lwc_last_state == &it->second) { g_lwc_last_state = nullptr; g_lwc_last_cond = 0; }
+          g_lwc.erase(it);
+      } }
     { LwcBucket& b = lwc_bucket(cond); std::lock_guard<std::mutex> g(b.m);
-      auto it = b.map.find(cond); if (it != b.map.end() && it->second.waiters == 0) b.map.erase(it); }
+      lwc_erase_bucket_locked(b, cond); }
     ctx->gpr[3] = 0;
 }
 static void sys_lwcond_signal(ppu_context* ctx)     { lwc_wake((uint32_t)ctx->gpr[3], false, ctx, "signal");     ctx->gpr[3] = 0; }
@@ -1227,7 +1287,6 @@ static void sys_lwcond_wait(ppu_context* ctx)
         LwcBucket& bk = lwc_bucket(lwcond);
         std::mutex& M = use_obj ? bk.m : g_lwc_m;
         std::condition_variable& CV = use_obj ? bk.cv : g_lwc_cv;
-        std::unordered_map<uint32_t, LwcState>& MAP = use_obj ? bk.map : g_lwc;
         if (lws && !use_obj) { s_lws_old++; }
         if (!strict && s_poll_sleep) {
             lwm_vm_write_pair(lwmutex, 0u, 0u);
@@ -1237,7 +1296,8 @@ static void sys_lwcond_wait(ppu_context* ctx)
             if (site) site->poll++;
         } else if (!strict) {
             std::unique_lock<std::mutex> lk(M);
-            LwcState& st = MAP[lwcond];
+            LwcState& st = use_obj ? lwc_get_bucket_locked(bk, lwcond)
+                                   : lwc_get_map_locked(g_lwc, g_lwc_last_cond, g_lwc_last_state, lwcond);
             st.waiters++;
             if (use_obj) {
                 if (st.waiters == 1) bk.waiting_conds++;
@@ -1265,7 +1325,8 @@ static void sys_lwcond_wait(ppu_context* ctx)
         } else {
             if (lws) s_lws_strict++;
             std::unique_lock<std::mutex> lk(M);
-            LwcState& st = MAP[lwcond];
+            LwcState& st = use_obj ? lwc_get_bucket_locked(bk, lwcond)
+                                   : lwc_get_map_locked(g_lwc, g_lwc_last_cond, g_lwc_last_state, lwcond);
             st.waiters++;
             if (use_obj) {
                 if (st.waiters == 1) bk.waiting_conds++;

@@ -62,6 +62,11 @@ priv fn md5_copy_span(
     count: u64,
 ) {
     let k: u64 = 0u64
+    while k + 32u64 <= count {
+        let chunk = std.simd.u8x32.load_slice(src, src_pos + k)
+        std.simd.u8x32.store_slice(chunk, mut dst, dst_pos + k)
+        k += 32u64
+    }
     while k + 16u64 <= count {
         let chunk = std.simd.u8x16.load_slice(src, src_pos + k)
         std.simd.u8x16.store_slice(chunk, mut dst, dst_pos + k)
@@ -76,8 +81,13 @@ priv fn md5_copy_span(
 @inline(always)
 @overflow(wrap)
 priv fn md5_zero_span(mut dst: [u8], start: u64, end: u64) {
+    let z32 = std.simd.u8x32.splat(0u8)
     let z = std.simd.u8x16.splat(0u8)
     let k: u64 = start
+    while k + 32u64 <= end {
+        std.simd.u8x32.store_slice(z32, mut dst, k)
+        k += 32u64
+    }
     while k + 16u64 <= end {
         std.simd.u8x16.store_slice(z, mut dst, k)
         k += 16u64
@@ -86,6 +96,23 @@ priv fn md5_zero_span(mut dst: [u8], start: u64, end: u64) {
         dst[k] = 0u8
         k += 1u64
     }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn md5_round(
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    f: u32,
+    wv: u32,
+    k: u32,
+    s: u32,
+) -> (u32, u32, u32, u32) {
+    let sum = f + a + k + wv
+    let rot = std.u32.rotate_left(sum, s)
+    (d, b + rot, b, c)
 }
 
 // Compress one 64-byte block starting at `at` inside `block` into `h`.
@@ -100,7 +127,10 @@ priv fn md5_compress(
     let i: u64 = 0u64
     while i < 16u64 {
         w[i] = std.bytes.load_u32_le(block, at + i * 4u64)
-        i += 1u64
+        w[i + 1u64] = std.bytes.load_u32_le(block, at + (i + 1u64) * 4u64)
+        w[i + 2u64] = std.bytes.load_u32_le(block, at + (i + 2u64) * 4u64)
+        w[i + 3u64] = std.bytes.load_u32_le(block, at + (i + 3u64) * 4u64)
+        i += 4u64
     }
 
     let a0 = h[0]
@@ -112,48 +142,98 @@ priv fn md5_compress(
     let c = c0
     let d = d0
     let r: u64 = 0u64
-    while r < 16u64 {
-        let f = (b & c) | ((b ^ 0xFFFFFFFFu32) & d)
-        let sum = f + a + md5_k[r] + w[r]
-        let rot = std.u32.rotate_left(sum, md5_s[r])
-        a = d
-        d = c
-        c = b
-        b = b + rot
-        r += 1u64
-    }
-    while r < 32u64 {
-        let f = (d & b) | ((d ^ 0xFFFFFFFFu32) & c)
-        let g = (5u64 * r + 1u64) & 15u64
-        let sum = f + a + md5_k[r] + w[g]
-        let rot = std.u32.rotate_left(sum, md5_s[r])
-        a = d
-        d = c
-        c = b
-        b = b + rot
-        r += 1u64
-    }
-    while r < 48u64 {
-        let f = b ^ c ^ d
-        let g = (3u64 * r + 5u64) & 15u64
-        let sum = f + a + md5_k[r] + w[g]
-        let rot = std.u32.rotate_left(sum, md5_s[r])
-        a = d
-        d = c
-        c = b
-        b = b + rot
-        r += 1u64
-    }
     while r < 64u64 {
-        let f = c ^ (b | (d ^ 0xFFFFFFFFu32))
-        let g = (7u64 * r) & 15u64
-        let sum = f + a + md5_k[r] + w[g]
-        let rot = std.u32.rotate_left(sum, md5_s[r])
-        a = d
-        d = c
-        c = b
-        b = b + rot
-        r += 1u64
+        if r < 16u64 {
+            let f0 = (b & c) | ((b ^ 0xFFFFFFFFu32) & d)
+            let (a1, b1, c1, d1) =
+                md5_round(a, b, c, d, f0, w[r], md5_k[r], md5_s[r])
+            let f1 = (b1 & c1) | ((b1 ^ 0xFFFFFFFFu32) & d1)
+            let (a2, b2, c2, d2) =
+                md5_round(a1, b1, c1, d1, f1, w[r + 1u64], md5_k[r + 1u64], md5_s[r + 1u64])
+            let f2 = (b2 & c2) | ((b2 ^ 0xFFFFFFFFu32) & d2)
+            let (a3, b3, c3, d3) =
+                md5_round(a2, b2, c2, d2, f2, w[r + 2u64], md5_k[r + 2u64], md5_s[r + 2u64])
+            let f3 = (b3 & c3) | ((b3 ^ 0xFFFFFFFFu32) & d3)
+            let (a4, b4, c4, d4) =
+                md5_round(a3, b3, c3, d3, f3, w[r + 3u64], md5_k[r + 3u64], md5_s[r + 3u64])
+            a = a4
+            b = b4
+            c = c4
+            d = d4
+        } else if r < 32u64 {
+            let f0 = (d & b) | ((d ^ 0xFFFFFFFFu32) & c)
+            let g0 = (5u64 * r + 1u64) & 15u64
+            let (a1, b1, c1, d1) =
+                md5_round(a, b, c, d, f0, w[g0], md5_k[r], md5_s[r])
+            let f1 = (d1 & b1) | ((d1 ^ 0xFFFFFFFFu32) & c1)
+            let g1 = (5u64 * (r + 1u64) + 1u64) & 15u64
+            let (a2, b2, c2, d2) = md5_round(
+                a1, b1, c1, d1, f1, w[g1], md5_k[r + 1u64], md5_s[r + 1u64],
+            )
+            let f2 = (d2 & b2) | ((d2 ^ 0xFFFFFFFFu32) & c2)
+            let g2 = (5u64 * (r + 2u64) + 1u64) & 15u64
+            let (a3, b3, c3, d3) = md5_round(
+                a2, b2, c2, d2, f2, w[g2], md5_k[r + 2u64], md5_s[r + 2u64],
+            )
+            let f3 = (d3 & b3) | ((d3 ^ 0xFFFFFFFFu32) & c3)
+            let g3 = (5u64 * (r + 3u64) + 1u64) & 15u64
+            let (a4, b4, c4, d4) = md5_round(
+                a3, b3, c3, d3, f3, w[g3], md5_k[r + 3u64], md5_s[r + 3u64],
+            )
+            a = a4
+            b = b4
+            c = c4
+            d = d4
+        } else if r < 48u64 {
+            let f0 = b ^ c ^ d
+            let g0 = (3u64 * r + 5u64) & 15u64
+            let (a1, b1, c1, d1) =
+                md5_round(a, b, c, d, f0, w[g0], md5_k[r], md5_s[r])
+            let f1 = b1 ^ c1 ^ d1
+            let g1 = (3u64 * (r + 1u64) + 5u64) & 15u64
+            let (a2, b2, c2, d2) = md5_round(
+                a1, b1, c1, d1, f1, w[g1], md5_k[r + 1u64], md5_s[r + 1u64],
+            )
+            let f2 = b2 ^ c2 ^ d2
+            let g2 = (3u64 * (r + 2u64) + 5u64) & 15u64
+            let (a3, b3, c3, d3) = md5_round(
+                a2, b2, c2, d2, f2, w[g2], md5_k[r + 2u64], md5_s[r + 2u64],
+            )
+            let f3 = b3 ^ c3 ^ d3
+            let g3 = (3u64 * (r + 3u64) + 5u64) & 15u64
+            let (a4, b4, c4, d4) = md5_round(
+                a3, b3, c3, d3, f3, w[g3], md5_k[r + 3u64], md5_s[r + 3u64],
+            )
+            a = a4
+            b = b4
+            c = c4
+            d = d4
+        } else {
+            let f0 = c ^ (b | (d ^ 0xFFFFFFFFu32))
+            let g0 = (7u64 * r) & 15u64
+            let (a1, b1, c1, d1) =
+                md5_round(a, b, c, d, f0, w[g0], md5_k[r], md5_s[r])
+            let f1 = c1 ^ (b1 | (d1 ^ 0xFFFFFFFFu32))
+            let g1 = (7u64 * (r + 1u64)) & 15u64
+            let (a2, b2, c2, d2) = md5_round(
+                a1, b1, c1, d1, f1, w[g1], md5_k[r + 1u64], md5_s[r + 1u64],
+            )
+            let f2 = c2 ^ (b2 | (d2 ^ 0xFFFFFFFFu32))
+            let g2 = (7u64 * (r + 2u64)) & 15u64
+            let (a3, b3, c3, d3) = md5_round(
+                a2, b2, c2, d2, f2, w[g2], md5_k[r + 2u64], md5_s[r + 2u64],
+            )
+            let f3 = c3 ^ (b3 | (d3 ^ 0xFFFFFFFFu32))
+            let g3 = (7u64 * (r + 3u64)) & 15u64
+            let (a4, b4, c4, d4) = md5_round(
+                a3, b3, c3, d3, f3, w[g3], md5_k[r + 3u64], md5_s[r + 3u64],
+            )
+            a = a4
+            b = b4
+            c = c4
+            d = d4
+        }
+        r += 4u64
     }
 
     h[0] = a0 + a
@@ -244,6 +324,11 @@ priv fn sha1_copy_span(
     count: u64,
 ) {
     let k: u64 = 0u64
+    while k + 32u64 <= count {
+        let chunk = std.simd.u8x32.load_slice(src, src_pos + k)
+        std.simd.u8x32.store_slice(chunk, mut dst, dst_pos + k)
+        k += 32u64
+    }
     while k + 16u64 <= count {
         let chunk = std.simd.u8x16.load_slice(src, src_pos + k)
         std.simd.u8x16.store_slice(chunk, mut dst, dst_pos + k)
@@ -258,8 +343,13 @@ priv fn sha1_copy_span(
 @inline(always)
 @overflow(wrap)
 priv fn sha1_zero_span(mut dst: [u8], start: u64, end: u64) {
+    let z32 = std.simd.u8x32.splat(0u8)
     let z = std.simd.u8x16.splat(0u8)
     let k: u64 = start
+    while k + 32u64 <= end {
+        std.simd.u8x32.store_slice(z32, mut dst, k)
+        k += 32u64
+    }
     while k + 16u64 <= end {
         std.simd.u8x16.store_slice(z, mut dst, k)
         k += 16u64
@@ -268,6 +358,22 @@ priv fn sha1_zero_span(mut dst: [u8], start: u64, end: u64) {
         dst[k] = 0u8
         k += 1u64
     }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sha1_round(
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    e: u32,
+    f: u32,
+    k: u32,
+    wv: u32,
+) -> (u32, u32, u32, u32, u32) {
+    let temp = std.u32.rotate_left(a, 5u32) + f + e + k + wv
+    (temp, a, std.u32.rotate_left(b, 30u32), c, d)
 }
 
 // Compress one 64-byte block starting at `at` inside `block` into `h`.
@@ -282,12 +388,24 @@ priv fn sha1_compress(
     let i: u64 = 0u64
     while i < 16u64 {
         w[i] = std.bytes.load_u32_be(block, at + i * 4u64)
-        i += 1u64
+        w[i + 1u64] = std.bytes.load_u32_be(block, at + (i + 1u64) * 4u64)
+        w[i + 2u64] = std.bytes.load_u32_be(block, at + (i + 2u64) * 4u64)
+        w[i + 3u64] = std.bytes.load_u32_be(block, at + (i + 3u64) * 4u64)
+        i += 4u64
     }
     while i < 80u64 {
-        let x = w[i - 3u64] ^ w[i - 8u64] ^ w[i - 14u64] ^ w[i - 16u64]
-        w[i] = std.u32.rotate_left(x, 1u32)
-        i += 1u64
+        let x0 = w[i - 3u64] ^ w[i - 8u64] ^ w[i - 14u64] ^ w[i - 16u64]
+        w[i] = std.u32.rotate_left(x0, 1u32)
+        let i1 = i + 1u64
+        let x1 = w[i1 - 3u64] ^ w[i1 - 8u64] ^ w[i1 - 14u64] ^ w[i1 - 16u64]
+        w[i1] = std.u32.rotate_left(x1, 1u32)
+        let i2 = i + 2u64
+        let x2 = w[i2 - 3u64] ^ w[i2 - 8u64] ^ w[i2 - 14u64] ^ w[i2 - 16u64]
+        w[i2] = std.u32.rotate_left(x2, 1u32)
+        let i3 = i + 3u64
+        let x3 = w[i3 - 3u64] ^ w[i3 - 8u64] ^ w[i3 - 14u64] ^ w[i3 - 16u64]
+        w[i3] = std.u32.rotate_left(x3, 1u32)
+        i += 4u64
     }
 
     let a = h[0]
@@ -297,44 +415,84 @@ priv fn sha1_compress(
     let e = h[4]
     let r: u64 = 0u64
     while r < 20u64 {
-        let f = (b & c) | ((b ^ 0xFFFFFFFFu32) & d)
-        let temp = std.u32.rotate_left(a, 5u32) + f + e + 0x5A827999u32 + w[r]
-        e = d
-        d = c
-        c = std.u32.rotate_left(b, 30u32)
-        b = a
-        a = temp
-        r += 1u64
+        let f0 = (b & c) | ((b ^ 0xFFFFFFFFu32) & d)
+        let (a1, b1, c1, d1, e1) =
+            sha1_round(a, b, c, d, e, f0, 0x5A827999u32, w[r])
+        let f1 = (b1 & c1) | ((b1 ^ 0xFFFFFFFFu32) & d1)
+        let (a2, b2, c2, d2, e2) =
+            sha1_round(a1, b1, c1, d1, e1, f1, 0x5A827999u32, w[r + 1u64])
+        let f2 = (b2 & c2) | ((b2 ^ 0xFFFFFFFFu32) & d2)
+        let (a3, b3, c3, d3, e3) =
+            sha1_round(a2, b2, c2, d2, e2, f2, 0x5A827999u32, w[r + 2u64])
+        let f3 = (b3 & c3) | ((b3 ^ 0xFFFFFFFFu32) & d3)
+        let (a4, b4, c4, d4, e4) =
+            sha1_round(a3, b3, c3, d3, e3, f3, 0x5A827999u32, w[r + 3u64])
+        a = a4
+        b = b4
+        c = c4
+        d = d4
+        e = e4
+        r += 4u64
     }
     while r < 40u64 {
-        let f = b ^ c ^ d
-        let temp = std.u32.rotate_left(a, 5u32) + f + e + 0x6ED9EBA1u32 + w[r]
-        e = d
-        d = c
-        c = std.u32.rotate_left(b, 30u32)
-        b = a
-        a = temp
-        r += 1u64
+        let f0 = b ^ c ^ d
+        let (a1, b1, c1, d1, e1) =
+            sha1_round(a, b, c, d, e, f0, 0x6ED9EBA1u32, w[r])
+        let f1 = b1 ^ c1 ^ d1
+        let (a2, b2, c2, d2, e2) =
+            sha1_round(a1, b1, c1, d1, e1, f1, 0x6ED9EBA1u32, w[r + 1u64])
+        let f2 = b2 ^ c2 ^ d2
+        let (a3, b3, c3, d3, e3) =
+            sha1_round(a2, b2, c2, d2, e2, f2, 0x6ED9EBA1u32, w[r + 2u64])
+        let f3 = b3 ^ c3 ^ d3
+        let (a4, b4, c4, d4, e4) =
+            sha1_round(a3, b3, c3, d3, e3, f3, 0x6ED9EBA1u32, w[r + 3u64])
+        a = a4
+        b = b4
+        c = c4
+        d = d4
+        e = e4
+        r += 4u64
     }
     while r < 60u64 {
-        let f = (b & c) | (b & d) | (c & d)
-        let temp = std.u32.rotate_left(a, 5u32) + f + e + 0x8F1BBCDCu32 + w[r]
-        e = d
-        d = c
-        c = std.u32.rotate_left(b, 30u32)
-        b = a
-        a = temp
-        r += 1u64
+        let f0 = (b & c) | (b & d) | (c & d)
+        let (a1, b1, c1, d1, e1) =
+            sha1_round(a, b, c, d, e, f0, 0x8F1BBCDCu32, w[r])
+        let f1 = (b1 & c1) | (b1 & d1) | (c1 & d1)
+        let (a2, b2, c2, d2, e2) =
+            sha1_round(a1, b1, c1, d1, e1, f1, 0x8F1BBCDCu32, w[r + 1u64])
+        let f2 = (b2 & c2) | (b2 & d2) | (c2 & d2)
+        let (a3, b3, c3, d3, e3) =
+            sha1_round(a2, b2, c2, d2, e2, f2, 0x8F1BBCDCu32, w[r + 2u64])
+        let f3 = (b3 & c3) | (b3 & d3) | (c3 & d3)
+        let (a4, b4, c4, d4, e4) =
+            sha1_round(a3, b3, c3, d3, e3, f3, 0x8F1BBCDCu32, w[r + 3u64])
+        a = a4
+        b = b4
+        c = c4
+        d = d4
+        e = e4
+        r += 4u64
     }
     while r < 80u64 {
-        let f = b ^ c ^ d
-        let temp = std.u32.rotate_left(a, 5u32) + f + e + 0xCA62C1D6u32 + w[r]
-        e = d
-        d = c
-        c = std.u32.rotate_left(b, 30u32)
-        b = a
-        a = temp
-        r += 1u64
+        let f0 = b ^ c ^ d
+        let (a1, b1, c1, d1, e1) =
+            sha1_round(a, b, c, d, e, f0, 0xCA62C1D6u32, w[r])
+        let f1 = b1 ^ c1 ^ d1
+        let (a2, b2, c2, d2, e2) =
+            sha1_round(a1, b1, c1, d1, e1, f1, 0xCA62C1D6u32, w[r + 1u64])
+        let f2 = b2 ^ c2 ^ d2
+        let (a3, b3, c3, d3, e3) =
+            sha1_round(a2, b2, c2, d2, e2, f2, 0xCA62C1D6u32, w[r + 2u64])
+        let f3 = b3 ^ c3 ^ d3
+        let (a4, b4, c4, d4, e4) =
+            sha1_round(a3, b3, c3, d3, e3, f3, 0xCA62C1D6u32, w[r + 3u64])
+        a = a4
+        b = b4
+        c = c4
+        d = d4
+        e = e4
+        r += 4u64
     }
 
     h[0] += a

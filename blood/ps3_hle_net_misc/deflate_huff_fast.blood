@@ -270,6 +270,11 @@ priv fn zlibh_copy_span(
     count: u64,
 ) {
     let k: u64 = 0u64
+    while k + 32u64 <= count {
+        let chunk = std.simd.u8x32.load_slice(src, src_pos + k)
+        std.simd.u8x32.store_slice(chunk, mut dst, dst_pos + k)
+        k += 32u64
+    }
     while k + 16u64 <= count {
         let chunk = std.simd.u8x16.load_slice(src, src_pos + k)
         std.simd.u8x16.store_slice(chunk, mut dst, dst_pos + k)

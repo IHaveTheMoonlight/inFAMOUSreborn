@@ -51,6 +51,11 @@ priv fn hmac_sha256_copy(
     count: u64,
 ) {
     let k: u64 = 0u64
+    while k + 32u64 <= count {
+        let chunk = std.simd.u8x32.load_slice(src, src_pos + k)
+        std.simd.u8x32.store_slice(chunk, mut dst, dst_pos + k)
+        k += 32u64
+    }
     while k + 16u64 <= count {
         let chunk = std.simd.u8x16.load_slice(src, src_pos + k)
         std.simd.u8x16.store_slice(chunk, mut dst, dst_pos + k)
@@ -60,6 +65,33 @@ priv fn hmac_sha256_copy(
         dst[dst_pos + k] = src[src_pos + k]
         k += 1u64
     }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hmac_sha256_round(
+    a: u32,
+    bv: u32,
+    c: u32,
+    d: u32,
+    e: u32,
+    f: u32,
+    g: u32,
+    hh: u32,
+    k: u32,
+    wv: u32,
+) -> (u32, u32, u32, u32, u32, u32, u32, u32) {
+    let s1 = std.u32.rotate_right(e, 6u32)
+        ^ std.u32.rotate_right(e, 11u32)
+        ^ std.u32.rotate_right(e, 25u32)
+    let ch = (e & f) ^ ((e ^ 0xFFFFFFFFu32) & g)
+    let t1 = hh + s1 + ch + k + wv
+    let s0 = std.u32.rotate_right(a, 2u32)
+        ^ std.u32.rotate_right(a, 13u32)
+        ^ std.u32.rotate_right(a, 22u32)
+    let maj = (a & bv) ^ (a & c) ^ (bv & c)
+    let t2 = s0 + maj
+    (t1 + t2, a, bv, c, d + t1, e, f, g)
 }
 
 // Compress one 64-byte block starting at `at` inside `block` into `h`.
@@ -86,7 +118,40 @@ priv fn hmac_sha256_compress(
             ^ std.u32.rotate_right(x2, 19u32)
             ^ (x2 >> 10u32)
         w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
-        i += 1u64
+
+        let i1 = i + 1u64
+        let y15 = w[i1 - 15u64]
+        let t0 = std.u32.rotate_right(y15, 7u32)
+            ^ std.u32.rotate_right(y15, 18u32)
+            ^ (y15 >> 3u32)
+        let y2 = w[i1 - 2u64]
+        let t1 = std.u32.rotate_right(y2, 17u32)
+            ^ std.u32.rotate_right(y2, 19u32)
+            ^ (y2 >> 10u32)
+        w[i1] = w[i1 - 16u64] + t0 + w[i1 - 7u64] + t1
+
+        let i2 = i + 2u64
+        let z15 = w[i2 - 15u64]
+        let u0 = std.u32.rotate_right(z15, 7u32)
+            ^ std.u32.rotate_right(z15, 18u32)
+            ^ (z15 >> 3u32)
+        let z2 = w[i2 - 2u64]
+        let u1 = std.u32.rotate_right(z2, 17u32)
+            ^ std.u32.rotate_right(z2, 19u32)
+            ^ (z2 >> 10u32)
+        w[i2] = w[i2 - 16u64] + u0 + w[i2 - 7u64] + u1
+
+        let i3 = i + 3u64
+        let q15 = w[i3 - 15u64]
+        let v0 = std.u32.rotate_right(q15, 7u32)
+            ^ std.u32.rotate_right(q15, 18u32)
+            ^ (q15 >> 3u32)
+        let q2 = w[i3 - 2u64]
+        let v1 = std.u32.rotate_right(q2, 17u32)
+            ^ std.u32.rotate_right(q2, 19u32)
+            ^ (q2 >> 10u32)
+        w[i3] = w[i3 - 16u64] + v0 + w[i3 - 7u64] + v1
+        i += 4u64
     }
 
     let a = h[0]
@@ -99,25 +164,27 @@ priv fn hmac_sha256_compress(
     let hh = h[7]
     let r: u64 = 0u64
     while r < 64u64 {
-        let s1 = std.u32.rotate_right(e, 6u32)
-            ^ std.u32.rotate_right(e, 11u32)
-            ^ std.u32.rotate_right(e, 25u32)
-        let ch = (e & f) ^ ((e ^ 0xFFFFFFFFu32) & g)
-        let t1 = hh + s1 + ch + hmac_sha256_k[r] + w[r]
-        let s0 = std.u32.rotate_right(a, 2u32)
-            ^ std.u32.rotate_right(a, 13u32)
-            ^ std.u32.rotate_right(a, 22u32)
-        let maj = (a & bv) ^ (a & c) ^ (bv & c)
-        let t2 = s0 + maj
-        hh = g
-        g = f
-        f = e
-        e = d + t1
-        d = c
-        c = bv
-        bv = a
-        a = t1 + t2
-        r += 1u64
+        let (a1, b1, c1, d1, e1, f1, g1, h1) = hmac_sha256_round(
+            a, bv, c, d, e, f, g, hh, hmac_sha256_k[r], w[r],
+        )
+        let (a2, b2, c2, d2, e2, f2, g2, h2) = hmac_sha256_round(
+            a1, b1, c1, d1, e1, f1, g1, h1, hmac_sha256_k[r + 1u64], w[r + 1u64],
+        )
+        let (a3, b3, c3, d3, e3, f3, g3, h3) = hmac_sha256_round(
+            a2, b2, c2, d2, e2, f2, g2, h2, hmac_sha256_k[r + 2u64], w[r + 2u64],
+        )
+        let (a4, b4, c4, d4, e4, f4, g4, h4) = hmac_sha256_round(
+            a3, b3, c3, d3, e3, f3, g3, h3, hmac_sha256_k[r + 3u64], w[r + 3u64],
+        )
+        a = a4
+        bv = b4
+        c = c4
+        d = d4
+        e = e4
+        f = f4
+        g = g4
+        hh = h4
+        r += 4u64
     }
 
     h[0] += a
@@ -421,19 +488,42 @@ pub fn native_misc_ct_memeq(a: [u8], b: [u8], len: u32) -> i32 {
     if n > a.len() || n > b.len() {
         return -1i32
     }
-    let diff_v = std.simd.u8x16.splat(0u8)
+    let diff32 = std.simd.u8x32.splat(0u8)
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let av = std.simd.u8x32.load_slice(a, i)
+        let bv = std.simd.u8x32.load_slice(b, i)
+        diff32 = diff32 | (av ^ bv)
+        i += 32u64
+    }
+    let tail16 = std.simd.u8x16.splat(0u8)
     while i + 16u64 <= n {
         let av = std.simd.u8x16.load_slice(a, i)
         let bv = std.simd.u8x16.load_slice(b, i)
-        diff_v = diff_v | (av ^ bv)
+        tail16 = tail16 | (av ^ bv)
         i += 16u64
     }
-    let lanes = std.simd.u8x16.to_array(diff_v)
-    let diff: u32 = lanes[0].to_u32()
-    let li: u64 = 1u64
+    let lanes32 = std.simd.u8x32.to_array(diff32)
+    let diff: u32 = lanes32[0].to_u32() | lanes32[1].to_u32()
+        | lanes32[2].to_u32() | lanes32[3].to_u32()
+        | lanes32[4].to_u32() | lanes32[5].to_u32()
+        | lanes32[6].to_u32() | lanes32[7].to_u32()
+        | lanes32[8].to_u32() | lanes32[9].to_u32()
+        | lanes32[10].to_u32() | lanes32[11].to_u32()
+        | lanes32[12].to_u32() | lanes32[13].to_u32()
+        | lanes32[14].to_u32() | lanes32[15].to_u32()
+        | lanes32[16].to_u32() | lanes32[17].to_u32()
+        | lanes32[18].to_u32() | lanes32[19].to_u32()
+        | lanes32[20].to_u32() | lanes32[21].to_u32()
+        | lanes32[22].to_u32() | lanes32[23].to_u32()
+        | lanes32[24].to_u32() | lanes32[25].to_u32()
+        | lanes32[26].to_u32() | lanes32[27].to_u32()
+        | lanes32[28].to_u32() | lanes32[29].to_u32()
+        | lanes32[30].to_u32() | lanes32[31].to_u32()
+    let lanes16 = std.simd.u8x16.to_array(tail16)
+    let li: u64 = 0u64
     while li < 16u64 {
-        diff = diff | lanes[li].to_u32()
+        diff = diff | lanes16[li].to_u32()
         li += 1u64
     }
     while i < n {

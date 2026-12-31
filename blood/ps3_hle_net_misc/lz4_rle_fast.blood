@@ -26,6 +26,11 @@ priv fn lz4f_copy_span(
     count: u64,
 ) {
     let k: u64 = 0u64
+    while k + 32u64 <= count {
+        let chunk = std.simd.u8x32.load_slice(src, src_pos + k)
+        std.simd.u8x32.store_slice(chunk, mut dst, dst_pos + k)
+        k += 32u64
+    }
     while k + 16u64 <= count {
         let chunk = std.simd.u8x16.load_slice(src, src_pos + k)
         std.simd.u8x16.store_slice(chunk, mut dst, dst_pos + k)
@@ -40,8 +45,13 @@ priv fn lz4f_copy_span(
 @inline(always)
 @overflow(wrap)
 priv fn lz4f_fill_span(mut dst: [u8], dst_pos: u64, b: u8, count: u64) {
+    let fill32 = std.simd.u8x32.splat(b)
     let fill = std.simd.u8x16.splat(b)
     let k: u64 = 0u64
+    while k + 32u64 <= count {
+        std.simd.u8x32.store_slice(fill32, mut dst, dst_pos + k)
+        k += 32u64
+    }
     while k + 16u64 <= count {
         std.simd.u8x16.store_slice(fill, mut dst, dst_pos + k)
         k += 16u64
@@ -65,6 +75,13 @@ priv fn lz4f_match_copy(mut dst: [u8], dst_pos: u64, offset: u64, count: u64) {
     let src_pos = dst_pos - offset
     if offset >= 16u64 {
         let k: u64 = 0u64
+        if offset >= 32u64 {
+            while k + 32u64 <= count {
+                let chunk = std.simd.u8x32.load_slice(dst, src_pos + k)
+                std.simd.u8x32.store_slice(chunk, mut dst, dst_pos + k)
+                k += 32u64
+            }
+        }
         while k + 16u64 <= count {
             let chunk = std.simd.u8x16.load_slice(dst, src_pos + k)
             std.simd.u8x16.store_slice(chunk, mut dst, dst_pos + k)

@@ -330,32 +330,42 @@ pub fn native_misc_delta_varint_decode_u32(
     let prev: u32 = 0u32
     let idx: u64 = 0u64
     while idx < n {
-        let zz: u32 = 0u32
-        let shift: u32 = 0u32
-        let bcount: u64 = 0u64
-        let done = false
-        while !done {
-            if sp >= end {
-                return -2i32
-            }
-            let b = src[sp]
+        if sp >= end {
+            return -2i32
+        }
+        let first = src[sp]
+        let zz: u32 = if first < 0x80u8 {
             sp += 1u64
-            if bcount == 4u64 {
-                // 5th byte carries only bits 28..31 and no continuation.
-                if b > 0x0Fu8 {
+            first.to_u32()
+        } else {
+            let acc: u32 = 0u32
+            let shift: u32 = 0u32
+            let bcount: u64 = 0u64
+            let done = false
+            while !done {
+                if sp >= end {
                     return -2i32
                 }
-                zz |= b.to_u32() << 28u32
-                done = true
-            } else {
-                zz |= (b & 0x7Fu8).to_u32() << shift
-                bcount += 1u64
-                if (b & 0x80u8) == 0u8 {
+                let b = src[sp]
+                sp += 1u64
+                if bcount == 4u64 {
+                    // 5th byte carries only bits 28..31 and no continuation.
+                    if b > 0x0Fu8 {
+                        return -2i32
+                    }
+                    acc |= b.to_u32() << 28u32
                     done = true
                 } else {
-                    shift += 7u32
+                    acc |= (b & 0x7Fu8).to_u32() << shift
+                    bcount += 1u64
+                    if (b & 0x80u8) == 0u8 {
+                        done = true
+                    } else {
+                        shift += 7u32
+                    }
                 }
             }
+            acc
         }
 
         let delta = (zz >> 1u32) ^ 0u32.wrapping_sub(zz & 1u32)

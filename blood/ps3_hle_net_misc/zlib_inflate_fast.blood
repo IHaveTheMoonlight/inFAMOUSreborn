@@ -105,6 +105,11 @@ priv fn zinf_copy_span(
     count: u64,
 ) {
     let k: u64 = 0u64
+    while k + 32u64 <= count {
+        let chunk = std.simd.u8x32.load_slice(src, src_pos + k)
+        std.simd.u8x32.store_slice(chunk, mut dst, dst_pos + k)
+        k += 32u64
+    }
     while k + 16u64 <= count {
         let chunk = std.simd.u8x16.load_slice(src, src_pos + k)
         std.simd.u8x16.store_slice(chunk, mut dst, dst_pos + k)
@@ -119,8 +124,13 @@ priv fn zinf_copy_span(
 @inline(always)
 @overflow(wrap)
 priv fn zinf_fill_span(mut dst: [u8], dst_pos: u64, b: u8, count: u64) {
+    let fill32 = std.simd.u8x32.splat(b)
     let fill = std.simd.u8x16.splat(b)
     let k: u64 = 0u64
+    while k + 32u64 <= count {
+        std.simd.u8x32.store_slice(fill32, mut dst, dst_pos + k)
+        k += 32u64
+    }
     while k + 16u64 <= count {
         std.simd.u8x16.store_slice(fill, mut dst, dst_pos + k)
         k += 16u64
@@ -144,6 +154,13 @@ priv fn zinf_match_copy(mut dst: [u8], dst_pos: u64, dist: u64, count: u64) {
     let src_pos = dst_pos - dist
     if dist >= 16u64 {
         let k: u64 = 0u64
+        if dist >= 32u64 {
+            while k + 32u64 <= count {
+                let chunk = std.simd.u8x32.load_slice(dst, src_pos + k)
+                std.simd.u8x32.store_slice(chunk, mut dst, dst_pos + k)
+                k += 32u64
+            }
+        }
         while k + 16u64 <= count {
             let chunk = std.simd.u8x16.load_slice(dst, src_pos + k)
             std.simd.u8x16.store_slice(chunk, mut dst, dst_pos + k)
@@ -190,7 +207,7 @@ priv fn zinf_match_copy(mut dst: [u8], dst_pos: u64, dist: u64, count: u64) {
 // and writes the value to out_val[0]. Returns 1 on success, -2 on EOF (state
 // and out_val untouched), or -1 on invalid arguments / corrupt state.
 // ----------------------------------------------------------------------------
-@budget(max_heap_allocs: 0)
+@inline(always)
 @overflow(wrap)
 priv fn zinf_read_bits_hot(
     src: [u8],
@@ -214,6 +231,13 @@ priv fn zinf_read_bits_hot(
     let work_pos = pos
     let work_buf = buf
     let work_cnt = cnt
+    // Prefetch 4 bytes at a time when the buffered bits are insufficient;
+    // fall back to single bytes near the end of the source slice.
+    if work_cnt < need && work_pos + 4u64 <= src_len {
+        work_buf |= std.bytes.load_u32_le(src, work_pos).to_u64() << work_cnt
+        work_pos += 4u64
+        work_cnt += 32u64
+    }
     while work_cnt < need && work_pos < src_len {
         work_buf |= src[work_pos].to_u64() << work_cnt
         work_pos += 1u64
@@ -235,26 +259,6 @@ priv fn zinf_read_bits_hot(
     state[2] = work_cnt - need
     out_val[0] = value
     1i32
-}
-
-@budget(max_heap_allocs: 0)
-priv fn zinf_read_bits(
-    src: [u8],
-    src_len: u64,
-    mut state: [u64],
-    nbits: u32,
-    mut out_val: [u32],
-) -> i32 {
-    if state.len() < 3u64 || out_val.len() < 1u64 {
-        return -1i32
-    }
-    if nbits > 24u32 || src_len > src.len() {
-        return -1i32
-    }
-    if state[0] > src_len || state[2] > 64u64 {
-        return -1i32
-    }
-    zinf_read_bits_hot(src, src_len, mut state, nbits, mut out_val)
 }
 
 // ----------------------------------------------------------------------------
@@ -345,7 +349,7 @@ priv fn zinf_build_huff(
 // writing out_sym[0], -2 on EOF / invalid code / corrupt table, or -1 on
 // invalid slices / state. State and out_sym are untouched on errors.
 // ----------------------------------------------------------------------------
-@budget(max_heap_allocs: 0)
+@inline(always)
 @overflow(wrap)
 priv fn zinf_decode_huff_hot(
     src: [u8],
@@ -379,9 +383,15 @@ priv fn zinf_decode_huff_hot(
             if work_pos >= src_len {
                 return -2i32
             }
-            work_buf = src[work_pos].to_u64()
-            work_pos += 1u64
-            work_cnt = 8u64
+            if work_pos + 4u64 <= src_len {
+                work_buf = std.bytes.load_u32_le(src, work_pos).to_u64()
+                work_pos += 4u64
+                work_cnt = 32u64
+            } else {
+                work_buf = src[work_pos].to_u64()
+                work_pos += 1u64
+                work_cnt = 8u64
+            }
         }
         let bit = (work_buf & 1u64).to_i64()
         work_buf >>= 1u64
@@ -408,27 +418,6 @@ priv fn zinf_decode_huff_hot(
         len += 1u64
     }
     -2i32
-}
-
-@budget(max_heap_allocs: 0)
-priv fn zinf_decode_huff(
-    src: [u8],
-    src_len: u64,
-    mut state: [u64],
-    counts: [u16],
-    syms: [u16],
-    mut out_sym: [u16],
-) -> i32 {
-    if state.len() < 3u64 || counts.len() < 16u64 || out_sym.len() < 1u64 {
-        return -1i32
-    }
-    if src_len > src.len() {
-        return -1i32
-    }
-    if state[0] > src_len || state[2] > 64u64 {
-        return -1i32
-    }
-    zinf_decode_huff_hot(src, src_len, mut state, counts, syms, mut out_sym)
 }
 
 // ----------------------------------------------------------------------------
@@ -682,7 +671,7 @@ priv fn zinf_block_dynamic(
 ) -> i32 {
     let bits_box: [u32; 1] = [0u32]
 
-    if zinf_read_bits(src, src_len, mut state, 5u32, mut bits_box) != 1i32 {
+    if zinf_read_bits_hot(src, src_len, mut state, 5u32, mut bits_box) != 1i32 {
         return -2i32
     }
     let nlit = bits_box[0].to_u64() + 257u64
@@ -690,7 +679,7 @@ priv fn zinf_block_dynamic(
         return -2i32
     }
 
-    if zinf_read_bits(src, src_len, mut state, 5u32, mut bits_box) != 1i32 {
+    if zinf_read_bits_hot(src, src_len, mut state, 5u32, mut bits_box) != 1i32 {
         return -2i32
     }
     let ndist = bits_box[0].to_u64() + 1u64
@@ -698,7 +687,7 @@ priv fn zinf_block_dynamic(
         return -2i32
     }
 
-    if zinf_read_bits(src, src_len, mut state, 4u32, mut bits_box) != 1i32 {
+    if zinf_read_bits_hot(src, src_len, mut state, 4u32, mut bits_box) != 1i32 {
         return -2i32
     }
     let nclen = bits_box[0].to_u64() + 4u64
@@ -709,7 +698,7 @@ priv fn zinf_block_dynamic(
     let cl_lens: [u8; 19] = [0u8; 19]
     let i: u64 = 0u64
     while i < nclen {
-        if zinf_read_bits(src, src_len, mut state, 3u32, mut bits_box) != 1i32 {
+        if zinf_read_bits_hot(src, src_len, mut state, 3u32, mut bits_box) != 1i32 {
             return -2i32
         }
         cl_lens[ZINF_CL_ORDER[i].to_u64()] = bits_box[0].to_u8()
@@ -733,7 +722,7 @@ priv fn zinf_block_dynamic(
     let idx: u64 = 0u64
     let sym_box: [u16; 1] = [0u16]
     while idx < total {
-        if zinf_decode_huff(
+        if zinf_decode_huff_hot(
             src,
             src_len,
             mut state,
@@ -751,7 +740,7 @@ priv fn zinf_block_dynamic(
             if idx == 0u64 {
                 return -2i32
             }
-            if zinf_read_bits(src, src_len, mut state, 2u32, mut bits_box) != 1i32 {
+            if zinf_read_bits_hot(src, src_len, mut state, 2u32, mut bits_box) != 1i32 {
                 return -2i32
             }
             let rep = bits_box[0].to_u64() + 3u64
@@ -766,7 +755,7 @@ priv fn zinf_block_dynamic(
                 j += 1u64
             }
         } else if sym == 17u32 {
-            if zinf_read_bits(src, src_len, mut state, 3u32, mut bits_box) != 1i32 {
+            if zinf_read_bits_hot(src, src_len, mut state, 3u32, mut bits_box) != 1i32 {
                 return -2i32
             }
             let rep = bits_box[0].to_u64() + 3u64
@@ -780,7 +769,7 @@ priv fn zinf_block_dynamic(
                 j += 1u64
             }
         } else if sym == 18u32 {
-            if zinf_read_bits(src, src_len, mut state, 7u32, mut bits_box) != 1i32 {
+            if zinf_read_bits_hot(src, src_len, mut state, 7u32, mut bits_box) != 1i32 {
                 return -2i32
             }
             let rep = bits_box[0].to_u64() + 11u64
@@ -853,7 +842,7 @@ priv fn zinf_inflate_deflate(
     let hdr: [u32; 1] = [0u32]
 
     loop {
-        if zinf_read_bits(src, src_len, mut state, 3u32, mut hdr) != 1i32 {
+        if zinf_read_bits_hot(src, src_len, mut state, 3u32, mut hdr) != 1i32 {
             return -2i32
         }
         let hbits = hdr[0]

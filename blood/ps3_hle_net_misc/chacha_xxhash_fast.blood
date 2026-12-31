@@ -16,14 +16,30 @@ namespace ps3_hle_net_misc
 
 @inline(always)
 @overflow(wrap)
-priv fn cha_rotl32(x: u32, n: u32) -> u32 {
-    (x << n) | (x >> (32u32 - n))
+priv fn cha_rotl64(x: u64, n: u32) -> u64 {
+    (x << n) | (x >> (64u32 - n))
+}
+
+// Rotate the four u32 lanes of a ChaCha row by one, two or three positions.
+@inline(always)
+@overflow(wrap)
+priv fn cha_row_rotl1(v: simd<u32, 4>) -> simd<u32, 4> {
+    let a = std.simd.u32x4.to_array(v)
+    std.simd.u32x4.from_array([a[1], a[2], a[3], a[0]])
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn cha_rotl64(x: u64, n: u32) -> u64 {
-    (x << n) | (x >> (64u32 - n))
+priv fn cha_row_rotl2(v: simd<u32, 4>) -> simd<u32, 4> {
+    let a = std.simd.u32x4.to_array(v)
+    std.simd.u32x4.from_array([a[2], a[3], a[0], a[1]])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cha_row_rotl3(v: simd<u32, 4>) -> simd<u32, 4> {
+    let a = std.simd.u32x4.to_array(v)
+    std.simd.u32x4.from_array([a[3], a[0], a[1], a[2]])
 }
 
 // ----------------------------------------------------------------------------
@@ -86,153 +102,86 @@ pub fn native_misc_chacha20_xor(
     while pos < n {
         let s12 = counter
 
-        let x0 = s0
-        let x1 = s1
-        let x2 = s2
-        let x3 = s3
-        let x4 = s4
-        let x5 = s5
-        let x6 = s6
-        let x7 = s7
-        let x8 = s8
-        let x9 = s9
-        let x10 = s10
-        let x11 = s11
-        let x12 = s12
-        let x13 = s13
-        let x14 = s14
-        let x15 = s15
+        // Four u32x4 rows execute each double-round 4-wide: the column
+        // quarter-rounds map directly to lanes, and the diagonal round is a
+        // lane rotation of rows 1..3 before/after the same operations.
+        let r0 = std.simd.u32x4.from_array([s0, s1, s2, s3])
+        let r1 = std.simd.u32x4.from_array([s4, s5, s6, s7])
+        let r2 = std.simd.u32x4.from_array([s8, s9, s10, s11])
+        let r3 = std.simd.u32x4.from_array([s12, s13, s14, s15])
+        let a = r0
+        let b = r1
+        let c = r2
+        let d = r3
 
         let round: u32 = 0u32
         while round < 10u32 {
-            // Column rounds: (0,4,8,12), (1,5,9,13), (2,6,10,14), (3,7,11,15)
-            x0 = x0 + x4
-            x12 = cha_rotl32(x12 ^ x0, 16u32)
-            x8 = x8 + x12
-            x4 = cha_rotl32(x4 ^ x8, 12u32)
-            x0 = x0 + x4
-            x12 = cha_rotl32(x12 ^ x0, 8u32)
-            x8 = x8 + x12
-            x4 = cha_rotl32(x4 ^ x8, 7u32)
+            // Column quarter-rounds: (0,4,8,12) etc. across the four lanes.
+            a = a + b
+            d = std.simd.u32x4.rotate_left(d ^ a, 16u32)
+            c = c + d
+            b = std.simd.u32x4.rotate_left(b ^ c, 12u32)
+            a = a + b
+            d = std.simd.u32x4.rotate_left(d ^ a, 8u32)
+            c = c + d
+            b = std.simd.u32x4.rotate_left(b ^ c, 7u32)
 
-            x1 = x1 + x5
-            x13 = cha_rotl32(x13 ^ x1, 16u32)
-            x9 = x9 + x13
-            x5 = cha_rotl32(x5 ^ x9, 12u32)
-            x1 = x1 + x5
-            x13 = cha_rotl32(x13 ^ x1, 8u32)
-            x9 = x9 + x13
-            x5 = cha_rotl32(x5 ^ x9, 7u32)
-
-            x2 = x2 + x6
-            x14 = cha_rotl32(x14 ^ x2, 16u32)
-            x10 = x10 + x14
-            x6 = cha_rotl32(x6 ^ x10, 12u32)
-            x2 = x2 + x6
-            x14 = cha_rotl32(x14 ^ x2, 8u32)
-            x10 = x10 + x14
-            x6 = cha_rotl32(x6 ^ x10, 7u32)
-
-            x3 = x3 + x7
-            x15 = cha_rotl32(x15 ^ x3, 16u32)
-            x11 = x11 + x15
-            x7 = cha_rotl32(x7 ^ x11, 12u32)
-            x3 = x3 + x7
-            x15 = cha_rotl32(x15 ^ x3, 8u32)
-            x11 = x11 + x15
-            x7 = cha_rotl32(x7 ^ x11, 7u32)
-
-            // Diagonal rounds: (0,5,10,15), (1,6,11,12), (2,7,8,13), (3,4,9,14)
-            x0 = x0 + x5
-            x15 = cha_rotl32(x15 ^ x0, 16u32)
-            x10 = x10 + x15
-            x5 = cha_rotl32(x5 ^ x10, 12u32)
-            x0 = x0 + x5
-            x15 = cha_rotl32(x15 ^ x0, 8u32)
-            x10 = x10 + x15
-            x5 = cha_rotl32(x5 ^ x10, 7u32)
-
-            x1 = x1 + x6
-            x12 = cha_rotl32(x12 ^ x1, 16u32)
-            x11 = x11 + x12
-            x6 = cha_rotl32(x6 ^ x11, 12u32)
-            x1 = x1 + x6
-            x12 = cha_rotl32(x12 ^ x1, 8u32)
-            x11 = x11 + x12
-            x6 = cha_rotl32(x6 ^ x11, 7u32)
-
-            x2 = x2 + x7
-            x13 = cha_rotl32(x13 ^ x2, 16u32)
-            x8 = x8 + x13
-            x7 = cha_rotl32(x7 ^ x8, 12u32)
-            x2 = x2 + x7
-            x13 = cha_rotl32(x13 ^ x2, 8u32)
-            x8 = x8 + x13
-            x7 = cha_rotl32(x7 ^ x8, 7u32)
-
-            x3 = x3 + x4
-            x14 = cha_rotl32(x14 ^ x3, 16u32)
-            x9 = x9 + x14
-            x4 = cha_rotl32(x4 ^ x9, 12u32)
-            x3 = x3 + x4
-            x14 = cha_rotl32(x14 ^ x3, 8u32)
-            x9 = x9 + x14
-            x4 = cha_rotl32(x4 ^ x9, 7u32)
+            // Diagonalize rows 1..3, run the same quarter-rounds, undo.
+            b = cha_row_rotl1(b)
+            c = cha_row_rotl2(c)
+            d = cha_row_rotl3(d)
+            a = a + b
+            d = std.simd.u32x4.rotate_left(d ^ a, 16u32)
+            c = c + d
+            b = std.simd.u32x4.rotate_left(b ^ c, 12u32)
+            a = a + b
+            d = std.simd.u32x4.rotate_left(d ^ a, 8u32)
+            c = c + d
+            b = std.simd.u32x4.rotate_left(b ^ c, 7u32)
+            b = cha_row_rotl3(b)
+            c = cha_row_rotl2(c)
+            d = cha_row_rotl1(d)
 
             round += 1u32
         }
 
-        x0 = x0 + s0
-        x1 = x1 + s1
-        x2 = x2 + s2
-        x3 = x3 + s3
-        x4 = x4 + s4
-        x5 = x5 + s5
-        x6 = x6 + s6
-        x7 = x7 + s7
-        x8 = x8 + s8
-        x9 = x9 + s9
-        x10 = x10 + s10
-        x11 = x11 + s11
-        x12 = x12 + s12
-        x13 = x13 + s13
-        x14 = x14 + s14
-        x15 = x15 + s15
+        a = a + r0
+        b = b + r1
+        c = c + r2
+        d = d + r3
 
+        let oa = std.simd.u32x4.to_array(a)
+        let ob = std.simd.u32x4.to_array(b)
+        let oc = std.simd.u32x4.to_array(c)
+        let od = std.simd.u32x4.to_array(d)
         let ks: [u8; 64] = [0u8; 64]
-        std.bytes.store_u32_le_slice(mut ks, 0u64, x0)
-        std.bytes.store_u32_le_slice(mut ks, 4u64, x1)
-        std.bytes.store_u32_le_slice(mut ks, 8u64, x2)
-        std.bytes.store_u32_le_slice(mut ks, 12u64, x3)
-        std.bytes.store_u32_le_slice(mut ks, 16u64, x4)
-        std.bytes.store_u32_le_slice(mut ks, 20u64, x5)
-        std.bytes.store_u32_le_slice(mut ks, 24u64, x6)
-        std.bytes.store_u32_le_slice(mut ks, 28u64, x7)
-        std.bytes.store_u32_le_slice(mut ks, 32u64, x8)
-        std.bytes.store_u32_le_slice(mut ks, 36u64, x9)
-        std.bytes.store_u32_le_slice(mut ks, 40u64, x10)
-        std.bytes.store_u32_le_slice(mut ks, 44u64, x11)
-        std.bytes.store_u32_le_slice(mut ks, 48u64, x12)
-        std.bytes.store_u32_le_slice(mut ks, 52u64, x13)
-        std.bytes.store_u32_le_slice(mut ks, 56u64, x14)
-        std.bytes.store_u32_le_slice(mut ks, 60u64, x15)
+        std.bytes.store_u32_le_slice(mut ks, 0u64, oa[0])
+        std.bytes.store_u32_le_slice(mut ks, 4u64, oa[1])
+        std.bytes.store_u32_le_slice(mut ks, 8u64, oa[2])
+        std.bytes.store_u32_le_slice(mut ks, 12u64, oa[3])
+        std.bytes.store_u32_le_slice(mut ks, 16u64, ob[0])
+        std.bytes.store_u32_le_slice(mut ks, 20u64, ob[1])
+        std.bytes.store_u32_le_slice(mut ks, 24u64, ob[2])
+        std.bytes.store_u32_le_slice(mut ks, 28u64, ob[3])
+        std.bytes.store_u32_le_slice(mut ks, 32u64, oc[0])
+        std.bytes.store_u32_le_slice(mut ks, 36u64, oc[1])
+        std.bytes.store_u32_le_slice(mut ks, 40u64, oc[2])
+        std.bytes.store_u32_le_slice(mut ks, 44u64, oc[3])
+        std.bytes.store_u32_le_slice(mut ks, 48u64, od[0])
+        std.bytes.store_u32_le_slice(mut ks, 52u64, od[1])
+        std.bytes.store_u32_le_slice(mut ks, 56u64, od[2])
+        std.bytes.store_u32_le_slice(mut ks, 60u64, od[3])
 
         let remaining = n - pos
         let take = if remaining < 64u64 { remaining } else { 64u64 }
         if take == 64u64 {
             let ks_view = ks[0u64..64u64]
-            let s0v = std.simd.u8x16.load_slice(src, pos)
-            let k0v = std.simd.u8x16.load_slice(ks_view, 0u64)
-            std.simd.u8x16.store_slice(s0v ^ k0v, mut dst, pos)
-            let s1v = std.simd.u8x16.load_slice(src, pos + 16u64)
-            let k1v = std.simd.u8x16.load_slice(ks_view, 16u64)
-            std.simd.u8x16.store_slice(s1v ^ k1v, mut dst, pos + 16u64)
-            let s2v = std.simd.u8x16.load_slice(src, pos + 32u64)
-            let k2v = std.simd.u8x16.load_slice(ks_view, 32u64)
-            std.simd.u8x16.store_slice(s2v ^ k2v, mut dst, pos + 32u64)
-            let s3v = std.simd.u8x16.load_slice(src, pos + 48u64)
-            let k3v = std.simd.u8x16.load_slice(ks_view, 48u64)
-            std.simd.u8x16.store_slice(s3v ^ k3v, mut dst, pos + 48u64)
+            let s0v = std.simd.u8x32.load_slice(src, pos)
+            let k0v = std.simd.u8x32.load_slice(ks_view, 0u64)
+            std.simd.u8x32.store_slice(s0v ^ k0v, mut dst, pos)
+            let s1v = std.simd.u8x32.load_slice(src, pos + 32u64)
+            let k1v = std.simd.u8x32.load_slice(ks_view, 32u64)
+            std.simd.u8x32.store_slice(s1v ^ k1v, mut dst, pos + 32u64)
         } else {
             let j: u64 = 0u64
             while j < take {

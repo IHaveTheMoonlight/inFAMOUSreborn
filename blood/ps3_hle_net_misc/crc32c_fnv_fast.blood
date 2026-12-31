@@ -166,6 +166,17 @@ priv fn crc32c_k_rotl32(x: u32, n: u32) -> u32 {
     (x << n) | (x >> (32u32 - n))
 }
 
+// One slicing-by-4 step: folds a little-endian 32-bit word into the CRC state.
+@inline(always)
+@overflow(wrap)
+priv fn crc32c_k_mix_word(crc: u32, word: u32) -> u32 {
+    let x = crc ^ word
+    crc32c_k_slice3[(x & 0xFFu32).to_u64()]
+        ^ crc32c_k_slice2[((x >> 8u32) & 0xFFu32).to_u64()]
+        ^ crc32c_k_slice1[((x >> 16u32) & 0xFFu32).to_u64()]
+        ^ crc32c_k_slice0[((x >> 24u32) & 0xFFu32).to_u64()]
+}
+
 // ----------------------------------------------------------------------------
 // Portable Castagnoli CRC-32C update.
 //
@@ -184,12 +195,16 @@ pub fn native_misc_crc32c_update(data: [u8], len: u32, init_crc: u32) -> u32 {
 
     let crc = init_crc ^ 0xFFFFFFFFu32
     let i: u64 = 0u64
+    // 4x unrolled slicing-by-4 (16 bytes per iteration).
+    while i + 16u64 <= n {
+        crc = crc32c_k_mix_word(crc, std.bytes.load_u32_le(data, i))
+        crc = crc32c_k_mix_word(crc, std.bytes.load_u32_le(data, i + 4u64))
+        crc = crc32c_k_mix_word(crc, std.bytes.load_u32_le(data, i + 8u64))
+        crc = crc32c_k_mix_word(crc, std.bytes.load_u32_le(data, i + 12u64))
+        i += 16u64
+    }
     while i + 4u64 <= n {
-        let x = crc ^ std.bytes.load_u32_le(data, i)
-        crc = crc32c_k_slice3[(x & 0xFFu32).to_u64()]
-            ^ crc32c_k_slice2[((x >> 8u32) & 0xFFu32).to_u64()]
-            ^ crc32c_k_slice1[((x >> 16u32) & 0xFFu32).to_u64()]
-            ^ crc32c_k_slice0[((x >> 24u32) & 0xFFu32).to_u64()]
+        crc = crc32c_k_mix_word(crc, std.bytes.load_u32_le(data, i))
         i += 4u64
     }
     while i < n {
@@ -216,6 +231,17 @@ pub fn native_misc_fnv1a_64_update(data: [u8], len: u32, seed: u64) -> u64 {
 
     let h = if seed == 0u64 { crc32c_k_fnv_offset } else { seed }
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        h = (h ^ data[i].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 1u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 2u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 3u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 4u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 5u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 6u64].to_u64()) * crc32c_k_fnv_prime
+        h = (h ^ data[i + 7u64].to_u64()) * crc32c_k_fnv_prime
+        i += 8u64
+    }
     while i + 4u64 <= n {
         h = (h ^ data[i].to_u64()) * crc32c_k_fnv_prime
         h = (h ^ data[i + 1u64].to_u64()) * crc32c_k_fnv_prime
@@ -250,6 +276,26 @@ pub fn native_misc_murmur3_32(data: [u8], len: u32, seed: u32) -> u32 {
     let nbytes = n.to_u64()
     let nblocks = nbytes / 4u64
     let bi: u64 = 0u64
+    while bi + 4u64 <= nblocks {
+        let o = bi * 4u64
+        let k0 = std.bytes.load_u32_le(data, o)
+        let k1 = std.bytes.load_u32_le(data, o + 4u64)
+        let k2 = std.bytes.load_u32_le(data, o + 8u64)
+        let k3 = std.bytes.load_u32_le(data, o + 12u64)
+        let m0 = crc32c_k_rotl32(k0 * c1, 15u32) * c2
+        let m1 = crc32c_k_rotl32(k1 * c1, 15u32) * c2
+        let m2 = crc32c_k_rotl32(k2 * c1, 15u32) * c2
+        let m3 = crc32c_k_rotl32(k3 * c1, 15u32) * c2
+        h = h ^ m0
+        h = crc32c_k_rotl32(h, 13u32) * 5u32 + 0xE6546B64u32
+        h = h ^ m1
+        h = crc32c_k_rotl32(h, 13u32) * 5u32 + 0xE6546B64u32
+        h = h ^ m2
+        h = crc32c_k_rotl32(h, 13u32) * 5u32 + 0xE6546B64u32
+        h = h ^ m3
+        h = crc32c_k_rotl32(h, 13u32) * 5u32 + 0xE6546B64u32
+        bi += 4u64
+    }
     while bi < nblocks {
         let o = bi * 4u64
         let k1 = std.bytes.load_u32_le(data, o)

@@ -12,6 +12,29 @@
 #include <stdlib.h>   /* getenv -- cached one-time below */
 #include <string.h>
 
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#  define FONTFT_HAS_SSE2 1
+#  include <emmintrin.h>
+#else
+#  define FONTFT_HAS_SSE2 0
+#endif
+#if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
+#  include <immintrin.h>
+#  define FONTFT_HAS_AVX2 1
+#else
+#  define FONTFT_HAS_AVX2 0
+#endif
+#if defined(_M_ARM64) || (defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)))
+#  if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#    define FONTFT_HAS_NEON 1
+#    include <arm_neon.h>
+#  endif
+#endif
+#ifndef FONTFT_HAS_NEON
+#  define FONTFT_HAS_NEON 0
+#endif
+
 /* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
 static int s_fontft_verbose = -1;
 static inline int fontft_trace_on(void)
@@ -79,7 +102,42 @@ static inline u32 ft_float_bits(float v)
 
 static inline void ft_store_words_be(u8* dst, const u32* words, u32 n)
 {
-    for (u32 i = 0; i < n; i++) {
+    u32 i = 0;
+#if FONTFT_HAS_AVX2
+    const __m256i shuf = _mm256_setr_epi8(
+        3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12,
+        3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+    for (; i + 8u <= n; i += 8u) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(const void*)(words + i));
+        _mm256_storeu_si256((__m256i*)(void*)(dst + (size_t)i * 4u),
+                            _mm256_shuffle_epi8(v, shuf));
+    }
+#endif
+#if FONTFT_HAS_NEON
+    for (; i + 8u <= n; i += 8u) {
+        uint8x16_t a = vreinterpretq_u8_u32(
+            vld1q_u32((const uint32_t*)(const void*)(words + i)));
+        uint8x16_t b = vreinterpretq_u8_u32(
+            vld1q_u32((const uint32_t*)(const void*)(words + i + 4u)));
+        vst1q_u8(dst + (size_t)i * 4u, vrev32q_u8(a));
+        vst1q_u8(dst + (size_t)i * 4u + 16u, vrev32q_u8(b));
+    }
+    for (; i + 4u <= n; i += 4u) {
+        uint8x16_t a = vreinterpretq_u8_u32(
+            vld1q_u32((const uint32_t*)(const void*)(words + i)));
+        vst1q_u8(dst + (size_t)i * 4u, vrev32q_u8(a));
+    }
+#endif
+#if FONTFT_HAS_SSE2
+    for (; i + 4u <= n; i += 4u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(words + i));
+        v = _mm_or_si128(_mm_slli_epi16(v, 8), _mm_srli_epi16(v, 8));
+        v = _mm_shufflelo_epi16(v, 0xB1);
+        v = _mm_shufflehi_epi16(v, 0xB1);
+        _mm_storeu_si128((__m128i*)(void*)(dst + (size_t)i * 4u), v);
+    }
+#endif
+    for (; i < n; i++) {
         u32 raw = ps3_bswap32(words[i]);
         memcpy(dst + (size_t)i * 4u, &raw, 4u);
     }

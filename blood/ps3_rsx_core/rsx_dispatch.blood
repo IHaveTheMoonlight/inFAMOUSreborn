@@ -684,7 +684,35 @@ pub fn dsp_process_state_packet_fast(mut rsx: RsxDispatch, method: u32, count: u
         let regs = rsx.regs.items.slice_mut(0u64, RSX_DSP_NUM_REGS)
         let seen = rsx.seen.items.slice_mut(0u64, RSX_DSP_NUM_REGS)
         let vp = rsx.vp.items.slice_mut(0u64, RSX_DSP_VP_WORDS)
-        for i in 0u32..count {
+        let i: u32 = 0u32
+        if lane0 == 0u32 && load <= 0x3FFFFFF0u32 {
+            // Aligned four-word uploads: one big-endian u8x16 swizzle fills a
+            // full VP instruction, mirrors it into the register file and
+            // bumps all four seen counters with a single u32x4 add.
+            let sw32 = std.simd.u8x16.from_array([
+                3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+                11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+            ])
+            let one4 = std.simd.u32x4.splat(1u32)
+            while i + 4u32 <= count {
+                let off = src_off + i.to_u64() * 4u64
+                let bytes = std.simd.u8x16.to_array(
+                    std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, off), sw32),
+                )
+                let v = std.simd.u32x4.load(bytes, 0u64)
+                let r_off = reg_base + i.to_u64()
+                std.simd.u32x4.store_slice(v, mut regs, r_off)
+                let sv = std.simd.u32x4.load_slice(seen, r_off)
+                std.simd.u32x4.store_slice(std.simd.u32x4.wrapping_add(sv, one4), mut seen, r_off)
+                let vpos = (load * 4u32).to_u64()
+                if vpos + 4u64 <= RSX_DSP_VP_WORDS {
+                    std.simd.u32x4.store_slice(v, mut vp, vpos)
+                }
+                load = load + 1u32
+                i = i + 4u32
+            }
+        }
+        while i < count {
             let iu = i.to_u64()
             let arg = ps3_core.read_be_u32(src_be, src_off + iu * 4u64)
             regs[reg_base + iu] = arg
@@ -697,6 +725,7 @@ pub fn dsp_process_state_packet_fast(mut rsx: RsxDispatch, method: u32, count: u
             if lane == 3u32 {
                 load = load + 1u32
             }
+            i = i + 1u32
         }
         regs[load_idx] = load
         return true

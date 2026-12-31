@@ -100,6 +100,8 @@ pub fn Vec4.to_simd(v: Vec4) -> simd<f32, 4> {
     std.simd.f32x4.from_array([v.x, v.y, v.z, v.w])
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.lane(v: Vec4, i: u32) -> f32 {
     match i & 3u32 {
         0 => v.x,
@@ -109,6 +111,8 @@ pub fn Vec4.lane(v: Vec4, i: u32) -> f32 {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.with_lane(v: Vec4, i: u32, val: f32) -> Vec4 {
     match i & 3u32 {
         0 => Vec4 { x: val, ..v },
@@ -118,6 +122,8 @@ pub fn Vec4.with_lane(v: Vec4, i: u32, val: f32) -> Vec4 {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.swizzle(v: Vec4, sx: u32, sy: u32, sz: u32, sw: u32) -> Vec4 {
     Vec4 {
         x: v.lane(sx),
@@ -127,62 +133,90 @@ pub fn Vec4.swizzle(v: Vec4, sx: u32, sy: u32, sz: u32, sw: u32) -> Vec4 {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.add(a: Vec4, b: Vec4) -> Vec4 {
     Vec4.from_simd(std.simd.f32x4.add(a.to_simd(), b.to_simd()))
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.sub(a: Vec4, b: Vec4) -> Vec4 {
     Vec4.from_simd(std.simd.f32x4.sub(a.to_simd(), b.to_simd()))
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.mul(a: Vec4, b: Vec4) -> Vec4 {
     Vec4.from_simd(std.simd.f32x4.mul(a.to_simd(), b.to_simd()))
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.div(a: Vec4, b: Vec4) -> Vec4 {
     Vec4.from_simd(std.simd.f32x4.div(a.to_simd(), b.to_simd()))
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.fma(a: Vec4, b: Vec4, c: Vec4) -> Vec4 {
     Vec4.from_simd(std.simd.f32x4.fma(a.to_simd(), b.to_simd(), c.to_simd()))
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.neg(v: Vec4) -> Vec4 {
     Vec4.from_simd(std.simd.f32x4.neg(v.to_simd()))
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.abs(v: Vec4) -> Vec4 {
     Vec4.from_simd(std.simd.f32x4.abs(v.to_simd()))
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.min(a: Vec4, b: Vec4) -> Vec4 {
     Vec4.from_simd(std.simd.f32x4.min(a.to_simd(), b.to_simd()))
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.max(a: Vec4, b: Vec4) -> Vec4 {
     Vec4.from_simd(std.simd.f32x4.max(a.to_simd(), b.to_simd()))
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.clamp(v: Vec4, lo: f32, hi: f32) -> Vec4 {
     let min_v = std.simd.f32x4.splat(lo)
     let max_v = std.simd.f32x4.splat(hi)
     Vec4.from_simd(std.simd.f32x4.min(std.simd.f32x4.max(v.to_simd(), min_v), max_v))
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.saturate(v: Vec4) -> Vec4 {
     v.clamp(0.0f32, 1.0f32)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.dot3(a: Vec4, b: Vec4) -> f32 {
     let p = std.simd.f32x4.mul(a.to_simd(), b.to_simd())
     let arr = std.simd.f32x4.to_array(p)
     arr[0] + arr[1] + arr[2]
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.dot4(a: Vec4, b: Vec4) -> f32 {
     std.simd.f32x4.reduce_add(std.simd.f32x4.mul(a.to_simd(), b.to_simd()))
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Vec4.dot2(a: Vec4, b: Vec4) -> f32 {
     let p = std.simd.f32x4.mul(a.to_simd(), b.to_simd())
     let arr = std.simd.f32x4.to_array(p)
@@ -208,10 +242,14 @@ pub fn Vec4.to_rgba8(v: Vec4) -> [u8; 4] {
 }
 
 // NV40 vertex legacy multiply: 0.0 * anything (including Inf and NaN) == 0.0.
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn nv_mul1(a: f32, b: f32) -> f32 {
     if a == 0.0f32 || b == 0.0f32 { 0.0f32 } else { a * b }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn nv_mul4(a: Vec4, b: Vec4) -> Vec4 {
     Vec4 {
         x: nv_mul1(a.x, b.x),
@@ -344,6 +382,15 @@ pub fn fnv1a_64_feed(h: u64, data: [u8]) -> u64 {
     let acc = h
     let n = data.len()
     let i: u64 = 0u64
+    // Feed 32 bytes per iteration (four little-endian qwords) before the
+    // 8-byte and scalar tails, cutting loop/bounds overhead on long buffers.
+    while i + 32u64 <= n {
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 8u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 16u64))
+        acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i + 24u64))
+        i += 32u64
+    }
     while i + 8u64 <= n {
         acc = fnv1a_64_feed_le_u64(acc, std.bytes.load_u64_le(data, i))
         i += 8u64
@@ -439,6 +486,13 @@ pub fn fnv1a_32_feed(h: u32, data: [u8]) -> u32 {
     let acc = h
     let n = data.len()
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i))
+        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 4u64))
+        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 8u64))
+        acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i + 12u64))
+        i += 16u64
+    }
     while i + 4u64 <= n {
         acc = fnv1a_32_feed_u32(acc, std.bytes.load_u32_le(data, i))
         i += 4u64
@@ -701,6 +755,8 @@ pub const GCM_ALPHA_NOTEQUAL: u32 = 0x205u32
 pub const GCM_ALPHA_GEQUAL: u32 = 0x206u32
 pub const GCM_ALPHA_ALWAYS: u32 = 0x207u32
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn alpha_test_passes(alpha: f32, func: u32, alpha_ref: f32) -> bool {
     let cmp = if func >= 0x200u32 && func <= 0x207u32 { func - 0x200u32 } else { 7u32 }
     match cmp {
@@ -730,6 +786,8 @@ pub fn alpha_test_pass_expr(func: u32, alpha_expr: str, ref_expr: str) -> str {
     out
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn fp_eval_cond(lhs: f32, cmp_bits: u32) -> bool {
     let lt = (cmp_bits & 1u32) != 0u32
     let eq = (cmp_bits & 2u32) != 0u32
@@ -739,6 +797,8 @@ pub fn fp_eval_cond(lhs: f32, cmp_bits: u32) -> bool {
     (lt && lhs < 0.0f32) || (eq && lhs == 0.0f32) || (gt && lhs > 0.0f32)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn vp_eval_cond(lhs: f32, cond: u32) -> bool {
     match cond {
         0 => false,

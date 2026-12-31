@@ -153,7 +153,8 @@ pub struct VpOutput {
     pub steps: u32 = 0u32
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn eval_swizzle(v: Vec4, sx: u32, sy: u32, sz: u32, sw: u32) -> Vec4 {
     if sx == 0u32 && sy == 1u32 && sz == 2u32 && sw == 3u32 {
         v
@@ -162,18 +163,21 @@ priv fn eval_swizzle(v: Vec4, sx: u32, sy: u32, sz: u32, sw: u32) -> Vec4 {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn vp_frac1(x: f32) -> f32 {
     x - std.f32.floor(x)
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn vp_sign1(x: f32) -> f32 {
     if x > 0.0f32 { 1.0f32 } else if x < 0.0f32 { -1.0f32 } else { 0.0f32 }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vp_read_src(
     src: VpSrc,
     ins: VpInstr,
@@ -202,7 +206,8 @@ priv fn vp_read_src(
     if src.neg { ab.neg() } else { ab }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn vp_apply_write(dst: Vec4, val: Vec4, mx: bool, my: bool, mz: bool, mw: bool, ins: VpInstr, cc: [Vec4; 2]) -> Vec4 {
     let cc_active = ins.cond_test && ins.cond != VP_COND_TR
     if !cc_active && mx && my && mz && mw {
@@ -515,7 +520,8 @@ pub struct FpOutput {
     pub steps: u32 = 0u32
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn fp_read_input(input: FpInput, input_src: u32) -> Vec4 {
     match input_src {
         0x0 => input.position,
@@ -528,7 +534,8 @@ priv fn fp_read_input(input: FpInput, input_src: u32) -> Vec4 {
     }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn fp_read_src(
     s: FpSrc,
     input: FpInput,
@@ -550,7 +557,8 @@ priv fn fp_read_src(
     if s.negate { ab.neg() } else { ab }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn fp_nan_guard(v: Vec4) -> Vec4 {
     if std.f32.is_nan(v.x) || std.f32.is_nan(v.y) || std.f32.is_nan(v.z) || std.f32.is_nan(v.w) {
         Vec4.zero()
@@ -641,13 +649,15 @@ priv fn fp_up2us(x: f32) -> Vec4 {
     Vec4.new(lo, hi, lo, hi)
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn fp_linear_to_srgb1(x: f32) -> f32 {
     let c = std.f32.clamp(x, 0.0f32, 1.0f32)
     if c <= 0.0031308f32 { c * 12.92f32 } else { 1.055f32 * std.f32.pow(c, 1.0f32 / 2.4f32) - 0.055f32 }
 }
 
-@inline
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn fp_srgb_to_linear1(x: f32) -> f32 {
     let c = std.f32.clamp(x, 0.0f32, 1.0f32)
     if c <= 0.04045f32 { c / 12.92f32 } else { std.f32.pow((c + 0.055f32) / 1.055f32, 2.4f32) }

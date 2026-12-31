@@ -1733,6 +1733,7 @@ priv fn raw_vp_src_valid(src_raw: u32, const_idx: u32) -> bool {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn raw_vp_src_ib(
     mut ib: [u8],
     pos_in: u64,
@@ -1784,6 +1785,7 @@ priv fn grow_bytes_cold(mut out: std.bytes.Bytes, new_cap: u64) -> [u8] {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn raw_vp_store_line(mut dst: [u8], pos_in: u64, is_out: bool, reg_idx: u32, m: u32) -> u64 {
     let slot: u64 = if is_out { (reg_idx & 15u32).to_u64() } else { 16u64 + (reg_idx & 31u32).to_u64() }
     std.simd.u8x16.store_slice(std.simd.u8x16.load(VP_OR_TAG_16, slot * 16u64), mut dst, pos_in)
@@ -1795,6 +1797,7 @@ priv fn raw_vp_store_line(mut dst: [u8], pos_in: u64, is_out: bool, reg_idx: u32
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn raw_vp_store_close(mut dst: [u8], pos_in: u64, is_out: bool, reg_idx: u32, m: u32) -> u64 {
     let p = raw_vp_store_line(mut dst, pos_in, is_out, reg_idx, m)
     std.bytes.store_u64_le_slice(mut dst, p, 0x00000A7D20202020u64)
@@ -1803,6 +1806,7 @@ priv fn raw_vp_store_close(mut dst: [u8], pos_in: u64, is_out: bool, reg_idx: u3
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn raw_vp_emit_fast_instr(
     mut ib: [u8],
     d0: u32,
@@ -2008,6 +2012,7 @@ priv fn hlsl_vp_emit_slow_into(
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn raw_vp_emit_fast_loop(ucode: [u8], mut dst: [u8], wp_in: u64) -> (u64, u32) {
     let len = ucode.len()
     let cap = dst.len()
@@ -2098,6 +2103,7 @@ priv fn hlsl_vp_emit_raw_noflow_into(
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn hlsl_vp_prescan_inputs(ucode: [u8]) -> Result<(u32, bool, u32, bool), str> {
     let input_mask: u32 = 0u32
     let input_exact = true
@@ -2285,6 +2291,7 @@ priv struct HlslFpMeta {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn hlsl_fp_prescan(ucode: [u8], ctrl: u32) -> Result<HlslFpMeta, str> {
     let len = ucode.len()
     let off: u64 = 0u64
@@ -3087,12 +3094,14 @@ priv fn hlsl_fp_emit_epilogue(mut out: std.bytes.Bytes, meta: HlslFpMeta) {
 
 @cold
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn raw_fp_in_src_slow(mut dst: [u8], p: u64, input_src: u32) -> u64 {
     raw_copy_bytes(mut dst, p, FP_IN_SRC_LUT[(input_src & 15u32).to_u64()])
 }
 
 @cold
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn raw_fp_tex_arr_slow(mut dst: [u8], p: u64, tu: u32) -> u64 {
     raw_copy_bytes(mut dst, p, FP_TEX_ARR_SAMPLE_LUT[(tu & 15u32).to_u64()])
 }
@@ -3201,6 +3210,7 @@ priv const FP_OP_SFX_LEN: [u64; 32] = [
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn raw_fp_src(
     mut dst: [u8],
     pos_in: u64,
@@ -3250,6 +3260,7 @@ priv fn raw_fp_src(
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn raw_fp_emit_fast_instr(
     mut tmp: [u8],
     p0: u64,
@@ -3368,6 +3379,7 @@ priv fn raw_fp_emit_fast_instr(
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn raw_fp_emit_fast_loop(ucode: [u8], mut dst: [u8], wp_in: u64) -> (u64, u32, u64) {
     let len = ucode.len()
     let cap = dst.len()

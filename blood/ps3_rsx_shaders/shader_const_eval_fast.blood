@@ -260,7 +260,7 @@ pub fn native_rsx_fp_scan_tex_and_consts(
 // Counts set bits in the first min(mask16.len(), 16) words; extra words are
 // ignored and short slices are handled safely.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_mask16_popcount(mask16: [u32]) -> u32 {
@@ -296,7 +296,7 @@ pub fn native_rsx_mask16_popcount(mask16: [u32]) -> u32 {
 // on invalid/OOB arguments (mask16 < 16 words or out_lo_hi < 2 words) without
 // writing outputs.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_mask16_range_bounds(

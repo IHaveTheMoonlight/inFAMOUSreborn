@@ -189,6 +189,16 @@ pub fn native_rsx_spv_emit_string_op(
     let str_base: u64 = op_base + prefix_len
     let full_words: u64 = text.len() / 4u64
     let wi: u64 = 0u64
+    while wi + 8u64 <= full_words {
+        let v = std.simd.u32x8.load(text, wi * 4u64)
+        std.simd.u32x8.store_slice(v, mut out_words, str_base + wi)
+        wi += 8u64
+    }
+    while wi + 4u64 <= full_words {
+        let v = std.simd.u32x4.load(text, wi * 4u64)
+        std.simd.u32x4.store_slice(v, mut out_words, str_base + wi)
+        wi += 4u64
+    }
     while wi < full_words {
         out_words[str_base + wi] = std.bytes.load_u32_le(text, wi * 4u64)
         wi += 1u64
@@ -271,6 +281,13 @@ pub fn native_rsx_spv_validate_and_hash(
             return -1i32
         }
         let j: u64 = pos
+        while j + 4u64 <= next {
+            h = spv_hash_word(h, ws[j])
+            h = spv_hash_word(h, ws[j + 1u64])
+            h = spv_hash_word(h, ws[j + 2u64])
+            h = spv_hash_word(h, ws[j + 3u64])
+            j += 4u64
+        }
         while j < next {
             h = spv_hash_word(h, ws[j])
             j += 1u64

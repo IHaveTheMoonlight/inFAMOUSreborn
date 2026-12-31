@@ -214,20 +214,36 @@ pub fn native_rsx_diff_tex_units_16(prev_words: [u32], cur_words: [u32]) -> u32 
 
     let dirty: u32 = 0u32
     let unit: u64 = 0u64
+    // 16 units split into four unrolled groups of four, each group loaded as
+    // eight contiguous u32x8 vectors so the loop branch and bounds checks are
+    // amortized over 32 words.
     while unit < RSX_SD_TEX_UNITS {
-        let base0 = unit * RSX_SD_TEX_UNIT_WORDS
-        let base1 = base0 + RSX_SD_TEX_UNIT_WORDS
-        let p0 = std.simd.u32x8.load_slice(prev_words, base0)
-        let c0 = std.simd.u32x8.load_slice(cur_words, base0)
-        let p1 = std.simd.u32x8.load_slice(prev_words, base1)
-        let c1 = std.simd.u32x8.load_slice(cur_words, base1)
+        let b0 = unit * RSX_SD_TEX_UNIT_WORDS
+        let b1 = b0 + RSX_SD_TEX_UNIT_WORDS
+        let b2 = b0 + RSX_SD_TEX_UNIT_WORDS * 2u64
+        let b3 = b0 + RSX_SD_TEX_UNIT_WORDS * 3u64
+        let p0 = std.simd.u32x8.load_slice(prev_words, b0)
+        let c0 = std.simd.u32x8.load_slice(cur_words, b0)
+        let p1 = std.simd.u32x8.load_slice(prev_words, b1)
+        let c1 = std.simd.u32x8.load_slice(cur_words, b1)
+        let p2 = std.simd.u32x8.load_slice(prev_words, b2)
+        let c2 = std.simd.u32x8.load_slice(cur_words, b2)
+        let p3 = std.simd.u32x8.load_slice(prev_words, b3)
+        let c3 = std.simd.u32x8.load_slice(cur_words, b3)
+        let u = unit.to_u32()
         if std.simd.boolx8.bitmask(p0 != c0) != 0u32 {
-            dirty = dirty | (1u32 << unit.to_u32())
+            dirty |= 1u32 << u
         }
         if std.simd.boolx8.bitmask(p1 != c1) != 0u32 {
-            dirty = dirty | (1u32 << (unit + 1u64).to_u32())
+            dirty |= 1u32 << (u + 1u32)
         }
-        unit = unit + 2u64
+        if std.simd.boolx8.bitmask(p2 != c2) != 0u32 {
+            dirty |= 1u32 << (u + 2u32)
+        }
+        if std.simd.boolx8.bitmask(p3 != c3) != 0u32 {
+            dirty |= 1u32 << (u + 3u32)
+        }
+        unit += 4u64
     }
     dirty
 }

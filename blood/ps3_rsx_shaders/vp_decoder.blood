@@ -220,6 +220,7 @@ pub struct VpScanMeta {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vp_fnv1a_32_feed_qwords(h: u32, q0: u64, q1: u64) -> u32 {
     let a = h
     a = (a ^ (q0 & 0xFFu64).to_u32()) * FNV1A_32_PRIME
@@ -242,6 +243,7 @@ priv fn vp_fnv1a_32_feed_qwords(h: u32, q0: u64, q1: u64) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn vp_fnv1a_64_feed_qwords(h: u64, q0: u64, q1: u64) -> u64 {
     let a = h
     a = (a ^ (q0 & 0xFFu64)) * FNV1A_64_PRIME

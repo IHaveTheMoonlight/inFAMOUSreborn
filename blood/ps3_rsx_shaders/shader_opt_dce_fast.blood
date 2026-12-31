@@ -41,7 +41,7 @@ priv const SHADER_OPT_DCE_OP_SAT: u32 = 8u32
 // intermediate vector, which `inner` itself fetched from lane(inner, j) of the
 // original vector. Chained swizzles therefore collapse into one byte.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_shader_swizzle_compose(outer_swz: u8, inner_swz: u8) -> u8 {
@@ -66,7 +66,7 @@ pub fn native_rsx_shader_swizzle_compose(outer_swz: u8, inner_swz: u8) -> u8 {
 // any select value, so emitters can omit redundant `.xyzw` swizzles under
 // partial writemasks (and a zero writemask is vacuously identity).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_shader_swizzle_is_identity(swz: u8, writemask: u8) -> u32 {

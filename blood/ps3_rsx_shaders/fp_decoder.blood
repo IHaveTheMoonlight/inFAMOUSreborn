@@ -293,24 +293,18 @@ pub fn fp_has_const_word(w1: u32, w2: u32, w3: u32) -> bool {
     (w3 & FP_REG_TYPE_MASK) == FP_REG_TYPE_CONST
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fp_fnv1a_32_feed16(h: u32, b: [u8], at: u64) -> u32 {
-    let acc = h
-    for i in 0u64..16u64 {
-        acc = (acc ^ b[at + i].to_u32()) * FNV1A_32_PRIME
-    }
-    acc
+    fnv1a_32_feed(h, b[at..at + 16u64])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fp_fnv1a_64_feed16(h: u64, b: [u8], at: u64) -> u64 {
-    let acc = h
-    for i in 0u64..16u64 {
-        acc = (acc ^ b[at + i].to_u64()) * FNV1A_64_PRIME
-    }
-    acc
+    fnv1a_64_feed(h, b[at..at + 16u64])
 }
 
 @derive(Copy, Eq)
@@ -719,6 +713,7 @@ pub fn fp_code_hash(ucode: [u8]) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn fnv1a_32_feed_be_qword_pair(h1: u32, h2: u32, q: u64) -> (u32, u32) {
     let a = h1
     let c = h2
@@ -754,6 +749,7 @@ pub fn fp_scan_meta_fast(ucode: [u8]) -> FpScanMeta {
     let tex_mask: u32 = 0u32
     let insn_count: u32 = 0u32
     let has_branch = false
+    let has_const = false
     let ended = false
     let off: u64 = 0u64
     let len = ucode.len()
@@ -769,10 +765,11 @@ pub fn fp_scan_meta_fast(ucode: [u8]) -> FpScanMeta {
         let b10 = (q1 >> 40u64).to_u8()
         let b13 = (q1 >> 16u64).to_u8()
 
-        if const_count == 0u32 {
+        if !has_const {
+            // Until the first inline constant the code and full chains are
+            // identical, so keep a single sequential FNV dependency.
             code_h = fnv1a_32_feed_be_u64(code_h, q0)
             code_h = fnv1a_32_feed_be_u64(code_h, q1)
-            full_h = code_h
         } else {
             let (c0, f0) = fnv1a_32_feed_be_qword_pair(code_h, full_h, q0)
             let (c1, f1) = fnv1a_32_feed_be_qword_pair(c0, f0, q1)
@@ -795,6 +792,10 @@ pub fn fp_scan_meta_fast(ucode: [u8]) -> FpScanMeta {
                 if off + 16u64 > len || const_count >= FP_MAX_INLINE_CONSTANTS {
                     return FpScanMeta { tex_mask: 0xFFFFu32, ..FpScanMeta {} }
                 }
+                if !has_const {
+                    full_h = code_h
+                    has_const = true
+                }
                 let cq0 = std.bytes.load_u64_be(ucode, off)
                 let cq1 = std.bytes.load_u64_be(ucode, off + 8u64)
                 full_h = fnv1a_32_feed_be_u64(full_h, cq0)
@@ -811,6 +812,9 @@ pub fn fp_scan_meta_fast(ucode: [u8]) -> FpScanMeta {
 
     if !ended {
         return FpScanMeta { tex_mask: 0xFFFFu32, ..FpScanMeta {} }
+    }
+    if !has_const {
+        full_h = code_h
     }
     if has_branch {
         tex_mask = 0xFFFFu32

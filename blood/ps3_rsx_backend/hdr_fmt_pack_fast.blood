@@ -51,7 +51,7 @@ priv fn hdr_fmt_pack_unorm2(v: f32) -> u32 {
 // Channels are clamped to [0.0, 1.0] (NaN -> 0.0) before quantization.
 // Returns `count`, or -1 when any slice bound is exceeded.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pack_r10g10b10a2_unorm_batch(
@@ -73,7 +73,117 @@ pub fn native_rsx_pack_r10g10b10a2_unorm_batch(
     let zero4 = std.simd.f32x4.splat(0.0f32)
     let scale10 = std.simd.f32x4.splat(1023.0f32)
     let scale2 = std.simd.f32x4.splat(3.0f32)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let scale10_8 = std.simd.f32x8.splat(1023.0f32)
+    let scale2_8 = std.simd.f32x8.splat(3.0f32)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let s = i * 4u64
+        let r0 = std.simd.f32x8.load_slice(src_rgba, s)
+        let r1 = std.simd.f32x8.load_slice(src_rgba, s + 8u64)
+        let r2 = std.simd.f32x8.load_slice(src_rgba, s + 16u64)
+        let r3 = std.simd.f32x8.load_slice(src_rgba, s + 24u64)
+        let rv = std.simd.f32x8.from_array([
+            std.simd.f32x8.lane(r0, 0u64),
+            std.simd.f32x8.lane(r0, 4u64),
+            std.simd.f32x8.lane(r1, 0u64),
+            std.simd.f32x8.lane(r1, 4u64),
+            std.simd.f32x8.lane(r2, 0u64),
+            std.simd.f32x8.lane(r2, 4u64),
+            std.simd.f32x8.lane(r3, 0u64),
+            std.simd.f32x8.lane(r3, 4u64),
+        ])
+        let gv = std.simd.f32x8.from_array([
+            std.simd.f32x8.lane(r0, 1u64),
+            std.simd.f32x8.lane(r0, 5u64),
+            std.simd.f32x8.lane(r1, 1u64),
+            std.simd.f32x8.lane(r1, 5u64),
+            std.simd.f32x8.lane(r2, 1u64),
+            std.simd.f32x8.lane(r2, 5u64),
+            std.simd.f32x8.lane(r3, 1u64),
+            std.simd.f32x8.lane(r3, 5u64),
+        ])
+        let bv = std.simd.f32x8.from_array([
+            std.simd.f32x8.lane(r0, 2u64),
+            std.simd.f32x8.lane(r0, 6u64),
+            std.simd.f32x8.lane(r1, 2u64),
+            std.simd.f32x8.lane(r1, 6u64),
+            std.simd.f32x8.lane(r2, 2u64),
+            std.simd.f32x8.lane(r2, 6u64),
+            std.simd.f32x8.lane(r3, 2u64),
+            std.simd.f32x8.lane(r3, 6u64),
+        ])
+        let av = std.simd.f32x8.from_array([
+            std.simd.f32x8.lane(r0, 3u64),
+            std.simd.f32x8.lane(r0, 7u64),
+            std.simd.f32x8.lane(r1, 3u64),
+            std.simd.f32x8.lane(r1, 7u64),
+            std.simd.f32x8.lane(r2, 3u64),
+            std.simd.f32x8.lane(r2, 7u64),
+            std.simd.f32x8.lane(r3, 3u64),
+            std.simd.f32x8.lane(r3, 7u64),
+        ])
+        let rc = std.simd.f32x8.select(
+            rv != rv,
+            zero8,
+            std.simd.f32x8.clamp(rv, 0.0f32, 1.0f32),
+        )
+        let gc = std.simd.f32x8.select(
+            gv != gv,
+            zero8,
+            std.simd.f32x8.clamp(gv, 0.0f32, 1.0f32),
+        )
+        let bc = std.simd.f32x8.select(
+            bv != bv,
+            zero8,
+            std.simd.f32x8.clamp(bv, 0.0f32, 1.0f32),
+        )
+        let ac = std.simd.f32x8.select(
+            av != av,
+            zero8,
+            std.simd.f32x8.clamp(av, 0.0f32, 1.0f32),
+        )
+        let rq = std.simd.f32x8.to_array(std.simd.f32x8.mul(rc, scale10_8))
+        let gq = std.simd.f32x8.to_array(std.simd.f32x8.mul(gc, scale10_8))
+        let bq = std.simd.f32x8.to_array(std.simd.f32x8.mul(bc, scale10_8))
+        let aq = std.simd.f32x8.to_array(std.simd.f32x8.mul(ac, scale2_8))
+        let wv = std.simd.u32x8.from_array([
+            ((std.f32.round(aq[0]).to_u32()) << 30u32) |
+                ((std.f32.round(bq[0]).to_u32()) << 20u32) |
+                ((std.f32.round(gq[0]).to_u32()) << 10u32) |
+                std.f32.round(rq[0]).to_u32(),
+            ((std.f32.round(aq[1]).to_u32()) << 30u32) |
+                ((std.f32.round(bq[1]).to_u32()) << 20u32) |
+                ((std.f32.round(gq[1]).to_u32()) << 10u32) |
+                std.f32.round(rq[1]).to_u32(),
+            ((std.f32.round(aq[2]).to_u32()) << 30u32) |
+                ((std.f32.round(bq[2]).to_u32()) << 20u32) |
+                ((std.f32.round(gq[2]).to_u32()) << 10u32) |
+                std.f32.round(rq[2]).to_u32(),
+            ((std.f32.round(aq[3]).to_u32()) << 30u32) |
+                ((std.f32.round(bq[3]).to_u32()) << 20u32) |
+                ((std.f32.round(gq[3]).to_u32()) << 10u32) |
+                std.f32.round(rq[3]).to_u32(),
+            ((std.f32.round(aq[4]).to_u32()) << 30u32) |
+                ((std.f32.round(bq[4]).to_u32()) << 20u32) |
+                ((std.f32.round(gq[4]).to_u32()) << 10u32) |
+                std.f32.round(rq[4]).to_u32(),
+            ((std.f32.round(aq[5]).to_u32()) << 30u32) |
+                ((std.f32.round(bq[5]).to_u32()) << 20u32) |
+                ((std.f32.round(gq[5]).to_u32()) << 10u32) |
+                std.f32.round(rq[5]).to_u32(),
+            ((std.f32.round(aq[6]).to_u32()) << 30u32) |
+                ((std.f32.round(bq[6]).to_u32()) << 20u32) |
+                ((std.f32.round(gq[6]).to_u32()) << 10u32) |
+                std.f32.round(rq[6]).to_u32(),
+            ((std.f32.round(aq[7]).to_u32()) << 30u32) |
+                ((std.f32.round(bq[7]).to_u32()) << 20u32) |
+                ((std.f32.round(gq[7]).to_u32()) << 10u32) |
+                std.f32.round(rq[7]).to_u32(),
+        ])
+        std.simd.u32x8.store_slice(wv, mut dst_u32, i)
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let s = i * 4u64
         let r0 = std.simd.f32x4.load_slice(src_rgba, s)
@@ -174,7 +284,7 @@ pub fn native_rsx_pack_r10g10b10a2_unorm_batch(
 // Exact inverse of `native_rsx_pack_r10g10b10a2_unorm_batch`.
 // Returns `count`, or -1 when any slice bound is exceeded.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_unpack_r10g10b10a2_unorm_batch(
@@ -197,7 +307,52 @@ pub fn native_rsx_unpack_r10g10b10a2_unorm_batch(
     let mask2 = std.simd.u32x4.splat(0x3u32)
     let den10 = std.simd.f32x4.splat(1023.0f32)
     let den2 = std.simd.f32x4.splat(3.0f32)
+    let mask10_8 = std.simd.u32x8.splat(0x3FFu32)
+    let mask2_8 = std.simd.u32x8.splat(0x3u32)
+    let den10_8 = std.simd.f32x8.splat(1023.0f32)
+    let den2_8 = std.simd.f32x8.splat(3.0f32)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let wv = std.simd.u32x8.load_slice(src_u32, i)
+        let rv = std.simd.f32x8.div(
+            std.simd.u32x8.to_f32(wv & mask10_8),
+            den10_8,
+        )
+        let gv = std.simd.f32x8.div(
+            std.simd.u32x8.to_f32((wv >> 10u32) & mask10_8),
+            den10_8,
+        )
+        let bv = std.simd.f32x8.div(
+            std.simd.u32x8.to_f32((wv >> 20u32) & mask10_8),
+            den10_8,
+        )
+        let av = std.simd.f32x8.div(
+            std.simd.u32x8.to_f32((wv >> 30u32) & mask2_8),
+            den2_8,
+        )
+        let ra = std.simd.f32x8.to_array(rv)
+        let ga = std.simd.f32x8.to_array(gv)
+        let ba = std.simd.f32x8.to_array(bv)
+        let aa = std.simd.f32x8.to_array(av)
+        let d = i * 4u64
+        let s0 = std.simd.f32x8.from_array([
+            ra[0], ga[0], ba[0], aa[0], ra[1], ga[1], ba[1], aa[1],
+        ])
+        let s1 = std.simd.f32x8.from_array([
+            ra[2], ga[2], ba[2], aa[2], ra[3], ga[3], ba[3], aa[3],
+        ])
+        let s2 = std.simd.f32x8.from_array([
+            ra[4], ga[4], ba[4], aa[4], ra[5], ga[5], ba[5], aa[5],
+        ])
+        let s3 = std.simd.f32x8.from_array([
+            ra[6], ga[6], ba[6], aa[6], ra[7], ga[7], ba[7], aa[7],
+        ])
+        std.simd.f32x8.store_slice(s0, mut dst_rgba, d)
+        std.simd.f32x8.store_slice(s1, mut dst_rgba, d + 8u64)
+        std.simd.f32x8.store_slice(s2, mut dst_rgba, d + 16u64)
+        std.simd.f32x8.store_slice(s3, mut dst_rgba, d + 24u64)
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let wv = std.simd.u32x4.load_slice(src_u32, i)
         let rv = std.simd.f32x4.div(
@@ -459,6 +614,59 @@ priv fn hdr_fmt_unpack_ufield_vec4(
     std.simd.f32x4.select(sub_mask, sub, normal)
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn hdr_fmt_unpack_ufield_vec8(
+    bits: simd<u32, 8>,
+    mant_bits: u32,
+) -> simd<f32, 8> {
+    let zero8 = std.simd.u32x8.splat(0u32)
+    let exp_mask = std.simd.u32x8.splat(0x1Fu32)
+    let mant_mask = std.simd.u32x8.splat((1u32 << mant_bits) - 1u32)
+    let exp = (bits >> mant_bits) & exp_mask
+    let mant = bits & mant_mask
+    let exp_zero = exp == zero8
+    let exp_inf = exp == std.simd.u32x8.splat(31u32)
+    let mant_zero = mant == zero8
+    let shift = 23u32 - mant_bits
+    let normal_bits = (std.simd.u32x8.wrapping_add(
+        exp,
+        std.simd.u32x8.splat(112u32),
+    ) << 23u32) | (mant << shift)
+    let inf_tail = std.simd.u32x8.select(
+        mant_zero,
+        zero8,
+        std.simd.u32x8.splat(0x400000u32) | (mant << shift),
+    )
+    let inf_bits = std.simd.u32x8.splat(0x7F800000u32) | inf_tail
+    let out_bits = std.simd.u32x8.select(
+        exp_inf,
+        inf_bits,
+        std.simd.u32x8.select(exp_zero, zero8, normal_bits),
+    )
+    let ba = std.simd.u32x8.to_array(out_bits)
+    let normal = std.simd.f32x8.from_array([
+        std.f32.from_bits(ba[0]),
+        std.f32.from_bits(ba[1]),
+        std.f32.from_bits(ba[2]),
+        std.f32.from_bits(ba[3]),
+        std.f32.from_bits(ba[4]),
+        std.f32.from_bits(ba[5]),
+        std.f32.from_bits(ba[6]),
+        std.f32.from_bits(ba[7]),
+    ])
+    let unit_exp = (127i32 - 14i32 - mant_bits.to_i32()).to_u32()
+    let sub_scale = std.simd.f32x8.splat(
+        std.f32.from_bits(unit_exp << 23u32),
+    )
+    let sub = std.simd.f32x8.mul(
+        std.simd.u32x8.to_f32(mant),
+        sub_scale,
+    )
+    let sub_mask = exp_zero & (mant > zero8)
+    std.simd.f32x8.select(sub_mask, sub, normal)
+}
+
 // ----------------------------------------------------------------------------
 // Pack R,G,B f32 values into R11G11B10_FLOAT words.
 //
@@ -466,7 +674,7 @@ priv fn hdr_fmt_unpack_ufield_vec4(
 // 0, finite overflow clamps to the channel's max finite value, +Inf encodes
 // as Inf. Returns `count`, or -1 when any slice bound is exceeded.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pack_r11g11b10_float_batch(
@@ -504,7 +712,7 @@ pub fn native_rsx_pack_r11g11b10_float_batch(
 // subnormal, zero, Inf and NaN encodings. Returns `count`, or -1 when any
 // slice bound is exceeded.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_unpack_r11g11b10_float_batch(
@@ -525,7 +733,56 @@ pub fn native_rsx_unpack_r11g11b10_float_batch(
 
     let mask11 = std.simd.u32x4.splat(0x7FFu32)
     let mask10 = std.simd.u32x4.splat(0x3FFu32)
+    let mask11_8 = std.simd.u32x8.splat(0x7FFu32)
+    let mask10_8 = std.simd.u32x8.splat(0x3FFu32)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let wv = std.simd.u32x8.load_slice(src_u32, i)
+        let rv = hdr_fmt_unpack_ufield_vec8(wv & mask11_8, 6u32)
+        let gv = hdr_fmt_unpack_ufield_vec8(
+            (wv >> 11u32) & mask11_8,
+            6u32,
+        )
+        let bv = hdr_fmt_unpack_ufield_vec8(
+            (wv >> 22u32) & mask10_8,
+            5u32,
+        )
+        let s0 = std.simd.f32x8.from_array([
+            std.simd.f32x8.lane(rv, 0u64),
+            std.simd.f32x8.lane(gv, 0u64),
+            std.simd.f32x8.lane(bv, 0u64),
+            std.simd.f32x8.lane(rv, 1u64),
+            std.simd.f32x8.lane(gv, 1u64),
+            std.simd.f32x8.lane(bv, 1u64),
+            std.simd.f32x8.lane(rv, 2u64),
+            std.simd.f32x8.lane(gv, 2u64),
+        ])
+        let s1 = std.simd.f32x8.from_array([
+            std.simd.f32x8.lane(bv, 2u64),
+            std.simd.f32x8.lane(rv, 3u64),
+            std.simd.f32x8.lane(gv, 3u64),
+            std.simd.f32x8.lane(bv, 3u64),
+            std.simd.f32x8.lane(rv, 4u64),
+            std.simd.f32x8.lane(gv, 4u64),
+            std.simd.f32x8.lane(bv, 4u64),
+            std.simd.f32x8.lane(rv, 5u64),
+        ])
+        let s2 = std.simd.f32x8.from_array([
+            std.simd.f32x8.lane(gv, 5u64),
+            std.simd.f32x8.lane(bv, 5u64),
+            std.simd.f32x8.lane(rv, 6u64),
+            std.simd.f32x8.lane(gv, 6u64),
+            std.simd.f32x8.lane(bv, 6u64),
+            std.simd.f32x8.lane(rv, 7u64),
+            std.simd.f32x8.lane(gv, 7u64),
+            std.simd.f32x8.lane(bv, 7u64),
+        ])
+        let d = i * 3u64
+        std.simd.f32x8.store_slice(s0, mut dst_rgb, d)
+        std.simd.f32x8.store_slice(s1, mut dst_rgb, d + 8u64)
+        std.simd.f32x8.store_slice(s2, mut dst_rgb, d + 16u64)
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let wv = std.simd.u32x4.load_slice(src_u32, i)
         let rv = hdr_fmt_unpack_ufield_vec4(wv & mask11, 6u32)

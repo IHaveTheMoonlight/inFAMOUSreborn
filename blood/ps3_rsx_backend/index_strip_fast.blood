@@ -20,7 +20,7 @@ namespace ps3_rsx_backend
 // index count ((idx_count / 4) * 6), or -1 on source/destination OOB (nothing
 // is written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_quads_to_trilist_u16(
@@ -40,6 +40,70 @@ pub fn native_rsx_quads_to_trilist_u16(
 
     let q: u64 = 0u64
     let o: u64 = 0u64
+    while q + 8u64 <= quads {
+        let b = q * 4u64
+        let a = std.simd.u16x16.load_slice(src_idx, b)
+        let c = std.simd.u16x16.load_slice(src_idx, b + 16u64)
+        let v0 = std.simd.u16x16.from_array([
+            std.simd.u16x16.lane(a, 0u64),
+            std.simd.u16x16.lane(a, 1u64),
+            std.simd.u16x16.lane(a, 2u64),
+            std.simd.u16x16.lane(a, 0u64),
+            std.simd.u16x16.lane(a, 2u64),
+            std.simd.u16x16.lane(a, 3u64),
+            std.simd.u16x16.lane(a, 4u64),
+            std.simd.u16x16.lane(a, 5u64),
+            std.simd.u16x16.lane(a, 6u64),
+            std.simd.u16x16.lane(a, 4u64),
+            std.simd.u16x16.lane(a, 6u64),
+            std.simd.u16x16.lane(a, 7u64),
+            std.simd.u16x16.lane(a, 8u64),
+            std.simd.u16x16.lane(a, 9u64),
+            std.simd.u16x16.lane(a, 10u64),
+            std.simd.u16x16.lane(a, 8u64),
+        ])
+        let v1 = std.simd.u16x16.from_array([
+            std.simd.u16x16.lane(a, 10u64),
+            std.simd.u16x16.lane(a, 11u64),
+            std.simd.u16x16.lane(a, 12u64),
+            std.simd.u16x16.lane(a, 13u64),
+            std.simd.u16x16.lane(a, 14u64),
+            std.simd.u16x16.lane(a, 12u64),
+            std.simd.u16x16.lane(a, 14u64),
+            std.simd.u16x16.lane(a, 15u64),
+            std.simd.u16x16.lane(c, 0u64),
+            std.simd.u16x16.lane(c, 1u64),
+            std.simd.u16x16.lane(c, 2u64),
+            std.simd.u16x16.lane(c, 0u64),
+            std.simd.u16x16.lane(c, 2u64),
+            std.simd.u16x16.lane(c, 3u64),
+            std.simd.u16x16.lane(c, 4u64),
+            std.simd.u16x16.lane(c, 5u64),
+        ])
+        let v2 = std.simd.u16x16.from_array([
+            std.simd.u16x16.lane(c, 6u64),
+            std.simd.u16x16.lane(c, 4u64),
+            std.simd.u16x16.lane(c, 6u64),
+            std.simd.u16x16.lane(c, 7u64),
+            std.simd.u16x16.lane(c, 8u64),
+            std.simd.u16x16.lane(c, 9u64),
+            std.simd.u16x16.lane(c, 10u64),
+            std.simd.u16x16.lane(c, 8u64),
+            std.simd.u16x16.lane(c, 10u64),
+            std.simd.u16x16.lane(c, 11u64),
+            std.simd.u16x16.lane(c, 12u64),
+            std.simd.u16x16.lane(c, 13u64),
+            std.simd.u16x16.lane(c, 14u64),
+            std.simd.u16x16.lane(c, 12u64),
+            std.simd.u16x16.lane(c, 14u64),
+            std.simd.u16x16.lane(c, 15u64),
+        ])
+        std.simd.u16x16.store_slice(v0, mut dst_idx, o)
+        std.simd.u16x16.store_slice(v1, mut dst_idx, o + 16u64)
+        std.simd.u16x16.store_slice(v2, mut dst_idx, o + 32u64)
+        o += 48u64
+        q += 8u64
+    }
     while q + 4u64 <= quads {
         let b = q * 4u64
         let a = std.simd.u16x16.load_slice(src_idx, b)
@@ -102,7 +166,7 @@ pub fn native_rsx_quads_to_trilist_u16(
 // emitted index count, or -1 on source/destination OOB (nothing is written on
 // error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_quad_strip_to_trilist_u16(
@@ -122,6 +186,71 @@ pub fn native_rsx_quad_strip_to_trilist_u16(
 
     let q: u64 = 0u64
     let o: u64 = 0u64
+    while q + 8u64 <= quads {
+        let b = q * 2u64
+        let a = std.simd.u16x16.load_slice(src_idx, b)
+        let s16 = src_idx[b + 16u64]
+        let s17 = src_idx[b + 17u64]
+        let v0 = std.simd.u16x16.from_array([
+            std.simd.u16x16.lane(a, 0u64),
+            std.simd.u16x16.lane(a, 1u64),
+            std.simd.u16x16.lane(a, 2u64),
+            std.simd.u16x16.lane(a, 1u64),
+            std.simd.u16x16.lane(a, 3u64),
+            std.simd.u16x16.lane(a, 2u64),
+            std.simd.u16x16.lane(a, 2u64),
+            std.simd.u16x16.lane(a, 3u64),
+            std.simd.u16x16.lane(a, 4u64),
+            std.simd.u16x16.lane(a, 3u64),
+            std.simd.u16x16.lane(a, 5u64),
+            std.simd.u16x16.lane(a, 4u64),
+            std.simd.u16x16.lane(a, 4u64),
+            std.simd.u16x16.lane(a, 5u64),
+            std.simd.u16x16.lane(a, 6u64),
+            std.simd.u16x16.lane(a, 5u64),
+        ])
+        let v1 = std.simd.u16x16.from_array([
+            std.simd.u16x16.lane(a, 7u64),
+            std.simd.u16x16.lane(a, 6u64),
+            std.simd.u16x16.lane(a, 6u64),
+            std.simd.u16x16.lane(a, 7u64),
+            std.simd.u16x16.lane(a, 8u64),
+            std.simd.u16x16.lane(a, 7u64),
+            std.simd.u16x16.lane(a, 9u64),
+            std.simd.u16x16.lane(a, 8u64),
+            std.simd.u16x16.lane(a, 8u64),
+            std.simd.u16x16.lane(a, 9u64),
+            std.simd.u16x16.lane(a, 10u64),
+            std.simd.u16x16.lane(a, 9u64),
+            std.simd.u16x16.lane(a, 11u64),
+            std.simd.u16x16.lane(a, 10u64),
+            std.simd.u16x16.lane(a, 10u64),
+            std.simd.u16x16.lane(a, 11u64),
+        ])
+        let v2 = std.simd.u16x16.from_array([
+            std.simd.u16x16.lane(a, 12u64),
+            std.simd.u16x16.lane(a, 11u64),
+            std.simd.u16x16.lane(a, 13u64),
+            std.simd.u16x16.lane(a, 12u64),
+            std.simd.u16x16.lane(a, 12u64),
+            std.simd.u16x16.lane(a, 13u64),
+            std.simd.u16x16.lane(a, 14u64),
+            std.simd.u16x16.lane(a, 13u64),
+            std.simd.u16x16.lane(a, 15u64),
+            std.simd.u16x16.lane(a, 14u64),
+            std.simd.u16x16.lane(a, 14u64),
+            std.simd.u16x16.lane(a, 15u64),
+            s16,
+            std.simd.u16x16.lane(a, 15u64),
+            s17,
+            s16,
+        ])
+        std.simd.u16x16.store_slice(v0, mut dst_idx, o)
+        std.simd.u16x16.store_slice(v1, mut dst_idx, o + 16u64)
+        std.simd.u16x16.store_slice(v2, mut dst_idx, o + 32u64)
+        o += 48u64
+        q += 8u64
+    }
     while q < quads {
         let b = q * 2u64
         let v0 = src_idx[b]
@@ -150,7 +279,7 @@ pub fn native_rsx_quad_strip_to_trilist_u16(
 // vertex index. Returns the emitted index count, or -1 on source/destination
 // OOB (nothing is written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_trifan_to_trilist_u16(
@@ -255,7 +384,7 @@ pub fn native_rsx_trifan_to_trilist_u16(
 // ordinary vertex index. Returns the emitted index count, or -1 on
 // source/destination OOB (nothing is written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_tristrip_to_trilist_u16(

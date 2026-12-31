@@ -41,7 +41,7 @@ priv const INST_B_INDIRECT_WORDS: u64 = 5u64
 // visible (or `count == 0`), or -1 on OOB / capacity failure (output
 // untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pack_instances_4x3_filtered(
@@ -68,8 +68,19 @@ pub fn native_rsx_pack_instances_4x3_filtered(
     let max_cap = max_out.to_u64()
     let capacity = if out_cap < max_cap { out_cap } else { max_cap }
     let zero16 = std.simd.u8x16.splat(0u8)
+    let zero32 = std.simd.u8x32.splat(0u8)
     let visible: u64 = 0u64
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let mask = std.simd.u8x32.load_slice(vis_mask, i) != zero32
+        visible += std.u32.popcount(
+            std.simd.boolx32.bitmask(mask),
+        ).to_u64()
+        if visible > capacity {
+            return -1i32
+        }
+        i += 32u64
+    }
     while i + 16u64 <= n {
         let mask = std.simd.u8x16.load_slice(vis_mask, i) != zero16
         visible += std.u32.popcount(
@@ -151,7 +162,7 @@ pub fn native_rsx_pack_instances_4x3_filtered(
 // (counts and offsets are still zeroed / prefix-filled), or -1 on OOB /
 // invalid mesh id (all outputs untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_group_instances_by_mesh(
@@ -194,7 +205,12 @@ pub fn native_rsx_group_instances_by_mesh(
 
     // Pass 2: clear per-mesh counts.
     let zero4 = std.simd.u32x4.splat(0u32)
+    let zero8 = std.simd.u32x8.splat(0u32)
     let m: u64 = 0u64
+    while m + 8u64 <= nm {
+        std.simd.u32x8.store_slice(zero8, mut mesh_counts, m)
+        m = m + 8u64
+    }
     while m + 4u64 <= nm {
         std.simd.u32x4.store_slice(zero4, mut mesh_counts, m)
         m = m + 4u64
@@ -237,6 +253,13 @@ pub fn native_rsx_group_instances_by_mesh(
 
     // Pass 6: rewind cursors back to each mesh's range start.
     m = 0u64
+    while m + 8u64 <= nm {
+        let cur = std.simd.u32x8.load_slice(mesh_offsets, m)
+        let cnt = std.simd.u32x8.load_slice(mesh_counts, m)
+        let start = std.simd.u32x8.wrapping_sub(cur, cnt)
+        std.simd.u32x8.store_slice(start, mut mesh_offsets, m)
+        m = m + 8u64
+    }
     while m + 4u64 <= nm {
         let cur = std.simd.u32x4.load_slice(mesh_offsets, m)
         let cnt = std.simd.u32x4.load_slice(mesh_counts, m)
@@ -265,7 +288,7 @@ pub fn native_rsx_group_instances_by_mesh(
 // Returns the number of emitted commands, 0 when every mesh is empty (or
 // `mesh_count == 0`), or -1 on OOB / capacity failure (output untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_build_instanced_indirect_cmds(
@@ -288,8 +311,18 @@ pub fn native_rsx_build_instanced_indirect_cmds(
     let max_cap = max_cmds.to_u64()
     let capacity = if out_cap < max_cap { out_cap } else { max_cap }
     let zero4 = std.simd.u32x4.splat(0u32)
+    let zero8 = std.simd.u32x8.splat(0u32)
     let nonempty: u64 = 0u64
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let cv = std.simd.u32x8.load_slice(mesh_counts, i)
+        let mask = std.simd.boolx8.bitmask(cv != zero8)
+        nonempty += std.u32.popcount(mask).to_u64()
+        if nonempty > capacity || nonempty > 0x7FFFFFFFu64 {
+            return -1i32
+        }
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let cv = std.simd.u32x4.load_slice(mesh_counts, i)
         let mask = std.simd.boolx4.bitmask(cv != zero4)

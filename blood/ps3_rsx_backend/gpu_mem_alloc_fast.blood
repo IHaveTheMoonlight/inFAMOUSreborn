@@ -62,7 +62,7 @@ priv fn vma_cf_valid_state(
 //
 // Returns 1i32 on success, -1i32 on invalid arguments / OOB.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_vram_fl_init(
@@ -103,7 +103,7 @@ pub fn native_rsx_vram_fl_init(
 // Returns 0i32 when no admissible block fits (OOM / fragmented), and -1i32 on
 // invalid arguments / OOB without touching out_offset.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_vram_fl_alloc(
@@ -214,7 +214,7 @@ pub fn native_rsx_vram_fl_alloc(
 // Returns the new block_count (>= 1) on success, or -1i32 / -2i32 / -3i32 on
 // error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_vram_fl_free(
@@ -328,7 +328,7 @@ pub fn native_rsx_vram_fl_free(
 // Validates state slices, meta and out_stats.len() >= 4 before writing.
 // Returns 1i32 on success, -1i32 on invalid arguments / OOB.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_vram_fl_stats(
@@ -348,20 +348,29 @@ pub fn native_rsx_vram_fl_stats(
     let total_free: u64 = 0u64
     let largest: u64 = 0u64
     let i: u64 = 0u64
-    if block_count >= 4u64 {
-        let zero4 = std.simd.u64x4.splat(0u64)
-        let sum4 = std.simd.u64x4.splat(0u64)
-        let max4 = zero4
+    if block_count >= 8u64 {
+        let zero8 = std.simd.u64x8.splat(0u64)
+        let sum8 = std.simd.u64x8.splat(0u64)
+        let max8 = zero8
         let vi: u64 = 0u64
-        while vi + 4u64 <= block_count {
-            let lv = std.simd.u64x4.load_slice(lens, vi)
-            sum4 = std.simd.u64x4.wrapping_add(sum4, lv)
-            max4 = std.simd.u64x4.max(max4, lv)
-            vi += 4u64
+        while vi + 8u64 <= block_count {
+            let lv = std.simd.u64x8.load_slice(lens, vi)
+            sum8 = std.simd.u64x8.wrapping_add(sum8, lv)
+            max8 = std.simd.u64x8.max(max8, lv)
+            vi += 8u64
         }
-        total_free = std.simd.u64x4.reduce_add(sum4)
-        largest = std.simd.u64x4.reduce_max(max4)
+        total_free = std.simd.u64x8.reduce_add(sum8)
+        largest = std.simd.u64x8.reduce_max(max8)
         i = vi
+    }
+    while i + 4u64 <= block_count {
+        let lv = std.simd.u64x4.load_slice(lens, i)
+        total_free = total_free + std.simd.u64x4.reduce_add(lv)
+        let block_max = std.simd.u64x4.reduce_max(lv)
+        if block_max > largest {
+            largest = block_max
+        }
+        i += 4u64
     }
     while i < block_count {
         let l = lens[i]

@@ -21,7 +21,7 @@ namespace ps3_rsx_backend
 // index count ((idx_count / 4) * 6), or -1 on source/destination OOB (nothing
 // is written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_quads_to_trilist_u32(
@@ -41,6 +41,46 @@ pub fn native_rsx_quads_to_trilist_u32(
 
     let q: u64 = 0u64
     let o: u64 = 0u64
+    while q + 4u64 <= quads {
+        let b = q * 4u64
+        let a = std.simd.u32x8.load_slice(src_idx, b)
+        let c = std.simd.u32x8.load_slice(src_idx, b + 8u64)
+        let v0 = std.simd.u32x8.from_array([
+            std.simd.u32x8.lane(a, 0u64),
+            std.simd.u32x8.lane(a, 1u64),
+            std.simd.u32x8.lane(a, 2u64),
+            std.simd.u32x8.lane(a, 0u64),
+            std.simd.u32x8.lane(a, 2u64),
+            std.simd.u32x8.lane(a, 3u64),
+            std.simd.u32x8.lane(a, 4u64),
+            std.simd.u32x8.lane(a, 5u64),
+        ])
+        let v1 = std.simd.u32x8.from_array([
+            std.simd.u32x8.lane(a, 6u64),
+            std.simd.u32x8.lane(a, 4u64),
+            std.simd.u32x8.lane(a, 6u64),
+            std.simd.u32x8.lane(a, 7u64),
+            std.simd.u32x8.lane(c, 0u64),
+            std.simd.u32x8.lane(c, 1u64),
+            std.simd.u32x8.lane(c, 2u64),
+            std.simd.u32x8.lane(c, 0u64),
+        ])
+        let v2 = std.simd.u32x8.from_array([
+            std.simd.u32x8.lane(c, 2u64),
+            std.simd.u32x8.lane(c, 3u64),
+            std.simd.u32x8.lane(c, 4u64),
+            std.simd.u32x8.lane(c, 5u64),
+            std.simd.u32x8.lane(c, 6u64),
+            std.simd.u32x8.lane(c, 4u64),
+            std.simd.u32x8.lane(c, 6u64),
+            std.simd.u32x8.lane(c, 7u64),
+        ])
+        std.simd.u32x8.store_slice(v0, mut dst_idx, o)
+        std.simd.u32x8.store_slice(v1, mut dst_idx, o + 8u64)
+        std.simd.u32x8.store_slice(v2, mut dst_idx, o + 16u64)
+        o += 24u64
+        q += 4u64
+    }
     while q + 2u64 <= quads {
         let b = q * 4u64
         let a = std.simd.u32x4.load_slice(src_idx, b)
@@ -97,7 +137,7 @@ pub fn native_rsx_quads_to_trilist_u32(
 // vertex index. Returns the emitted index count, or -1 on source/destination
 // OOB (nothing is written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_trifan_to_trilist_u32(
@@ -202,7 +242,7 @@ pub fn native_rsx_trifan_to_trilist_u32(
 // ordinary vertex index. Returns the emitted index count, or -1 on
 // source/destination OOB (nothing is written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_tristrip_to_trilist_u32(
@@ -344,7 +384,7 @@ pub fn native_rsx_tristrip_to_trilist_u32(
 // source/destination OOB or count exceeding the i32 return range (nothing is
 // written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_widen_u16_to_u32_batch(
@@ -364,6 +404,53 @@ pub fn native_rsx_widen_u16_to_u32_batch(
     let restart_in = std.simd.u32x8.splat(restart_u16.to_u32())
     let restart_out = std.simd.u32x8.splat(restart_u32)
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let v16a = std.simd.u16x16.load_slice(src_u16, i)
+        let v16b = std.simd.u16x16.load_slice(src_u16, i + 16u64)
+        let vaa = std.simd.u16x16.to_array(v16a)
+        let vab = std.simd.u16x16.to_array(v16b)
+        let lo0 = std.simd.u32x8.from_array([
+            vaa[0].to_u32(), vaa[1].to_u32(), vaa[2].to_u32(), vaa[3].to_u32(),
+            vaa[4].to_u32(), vaa[5].to_u32(), vaa[6].to_u32(), vaa[7].to_u32(),
+        ])
+        let hi0 = std.simd.u32x8.from_array([
+            vaa[8].to_u32(), vaa[9].to_u32(), vaa[10].to_u32(), vaa[11].to_u32(),
+            vaa[12].to_u32(), vaa[13].to_u32(), vaa[14].to_u32(), vaa[15].to_u32(),
+        ])
+        let lo1 = std.simd.u32x8.from_array([
+            vab[0].to_u32(), vab[1].to_u32(), vab[2].to_u32(), vab[3].to_u32(),
+            vab[4].to_u32(), vab[5].to_u32(), vab[6].to_u32(), vab[7].to_u32(),
+        ])
+        let hi1 = std.simd.u32x8.from_array([
+            vab[8].to_u32(), vab[9].to_u32(), vab[10].to_u32(), vab[11].to_u32(),
+            vab[12].to_u32(), vab[13].to_u32(), vab[14].to_u32(), vab[15].to_u32(),
+        ])
+        let out0 = if use_restart {
+            std.simd.u32x8.select(lo0 == restart_in, restart_out, lo0)
+        } else {
+            lo0
+        }
+        let out1 = if use_restart {
+            std.simd.u32x8.select(hi0 == restart_in, restart_out, hi0)
+        } else {
+            hi0
+        }
+        let out2 = if use_restart {
+            std.simd.u32x8.select(lo1 == restart_in, restart_out, lo1)
+        } else {
+            lo1
+        }
+        let out3 = if use_restart {
+            std.simd.u32x8.select(hi1 == restart_in, restart_out, hi1)
+        } else {
+            hi1
+        }
+        std.simd.u32x8.store_slice(out0, mut dst_u32, i)
+        std.simd.u32x8.store_slice(out1, mut dst_u32, i + 8u64)
+        std.simd.u32x8.store_slice(out2, mut dst_u32, i + 16u64)
+        std.simd.u32x8.store_slice(out3, mut dst_u32, i + 24u64)
+        i += 32u64
+    }
     while i + 16u64 <= n {
         let v16 = std.simd.u16x16.load_slice(src_u16, i)
         let va = std.simd.u16x16.to_array(v16)

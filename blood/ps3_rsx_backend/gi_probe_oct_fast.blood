@@ -290,6 +290,191 @@ priv fn oct_k_store_xyz4(
 
 @inline(always)
 @overflow(wrap)
+priv fn oct_k_load_xyz8(
+    norm_xyz: [f32],
+    base: u64,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let p0 = std.simd.f32x8.load_slice(norm_xyz, base)
+    let p1 = std.simd.f32x8.load_slice(norm_xyz, base + 8u64)
+    let p2 = std.simd.f32x8.load_slice(norm_xyz, base + 16u64)
+    let x = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(p0, 0u64),
+        std.simd.f32x8.lane(p0, 3u64),
+        std.simd.f32x8.lane(p0, 6u64),
+        std.simd.f32x8.lane(p1, 1u64),
+        std.simd.f32x8.lane(p1, 4u64),
+        std.simd.f32x8.lane(p1, 7u64),
+        std.simd.f32x8.lane(p2, 2u64),
+        std.simd.f32x8.lane(p2, 5u64),
+    ])
+    let y = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(p0, 1u64),
+        std.simd.f32x8.lane(p0, 4u64),
+        std.simd.f32x8.lane(p0, 7u64),
+        std.simd.f32x8.lane(p1, 2u64),
+        std.simd.f32x8.lane(p1, 5u64),
+        std.simd.f32x8.lane(p2, 0u64),
+        std.simd.f32x8.lane(p2, 3u64),
+        std.simd.f32x8.lane(p2, 6u64),
+    ])
+    let z = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(p0, 2u64),
+        std.simd.f32x8.lane(p0, 5u64),
+        std.simd.f32x8.lane(p1, 0u64),
+        std.simd.f32x8.lane(p1, 3u64),
+        std.simd.f32x8.lane(p1, 6u64),
+        std.simd.f32x8.lane(p2, 1u64),
+        std.simd.f32x8.lane(p2, 4u64),
+        std.simd.f32x8.lane(p2, 7u64),
+    ])
+    (x, y, z)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn oct_k_encode_vec8(
+    x: simd<f32, 8>,
+    y: simd<f32, 8>,
+    z: simd<f32, 8>,
+) -> (simd<f32, 8>, simd<f32, 8>) {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let one = std.simd.f32x8.splat(1.0f32)
+    let neg_one = std.simd.f32x8.splat(-1.0f32)
+    let l1 = std.simd.f32x8.add(
+        std.simd.f32x8.add(
+            std.simd.f32x8.abs(x),
+            std.simd.f32x8.abs(y),
+        ),
+        std.simd.f32x8.abs(z),
+    )
+    let valid = (x == x) & (y == y) & (z == z) &
+        (l1 >= std.simd.f32x8.splat(oct_k_EPSILON))
+    let inv_l1 = std.simd.f32x8.div(one, l1)
+    let px = std.simd.f32x8.mul(x, inv_l1)
+    let py = std.simd.f32x8.mul(y, inv_l1)
+    let pz = std.simd.f32x8.mul(z, inv_l1)
+    let pz_neg = pz < zero
+    let sign_x = std.simd.f32x8.select(px >= zero, one, neg_one)
+    let sign_y = std.simd.f32x8.select(py >= zero, one, neg_one)
+    let fold_x = std.simd.f32x8.mul(
+        std.simd.f32x8.sub(one, std.simd.f32x8.abs(py)),
+        sign_x,
+    )
+    let fold_y = std.simd.f32x8.mul(
+        std.simd.f32x8.sub(one, std.simd.f32x8.abs(px)),
+        sign_y,
+    )
+    let ox = std.simd.f32x8.select(
+        valid,
+        std.simd.f32x8.select(pz_neg, fold_x, px),
+        zero,
+    )
+    let oy = std.simd.f32x8.select(
+        valid,
+        std.simd.f32x8.select(pz_neg, fold_y, py),
+        zero,
+    )
+    (ox, oy)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn oct_k_decode_vec8(
+    u: simd<f32, 8>,
+    v: simd<f32, 8>,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let one = std.simd.f32x8.splat(1.0f32)
+    let neg_one = std.simd.f32x8.splat(-1.0f32)
+    let uu = std.simd.f32x8.select(
+        u != u,
+        zero,
+        std.simd.f32x8.clamp(u, -1.0f32, 1.0f32),
+    )
+    let vv = std.simd.f32x8.select(
+        v != v,
+        zero,
+        std.simd.f32x8.clamp(v, -1.0f32, 1.0f32),
+    )
+    let z = std.simd.f32x8.sub(
+        std.simd.f32x8.sub(one, std.simd.f32x8.abs(uu)),
+        std.simd.f32x8.abs(vv),
+    )
+    let neg_z = z < zero
+    let fold_x = std.simd.f32x8.mul(
+        std.simd.f32x8.sub(one, std.simd.f32x8.abs(vv)),
+        std.simd.f32x8.select(uu >= zero, one, neg_one),
+    )
+    let fold_y = std.simd.f32x8.mul(
+        std.simd.f32x8.sub(one, std.simd.f32x8.abs(uu)),
+        std.simd.f32x8.select(vv >= zero, one, neg_one),
+    )
+    let x = std.simd.f32x8.select(neg_z, fold_x, uu)
+    let y = std.simd.f32x8.select(neg_z, fold_y, vv)
+    let len2 = std.simd.f32x8.add(
+        std.simd.f32x8.add(
+            std.simd.f32x8.mul(x, x),
+            std.simd.f32x8.mul(y, y),
+        ),
+        std.simd.f32x8.mul(z, z),
+    )
+    let inv_len = std.simd.f32x8.div(
+        one,
+        std.simd.f32x8.sqrt(len2),
+    )
+    (
+        std.simd.f32x8.mul(x, inv_len),
+        std.simd.f32x8.mul(y, inv_len),
+        std.simd.f32x8.mul(z, inv_len),
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn oct_k_store_xyz8(
+    nx: simd<f32, 8>,
+    ny: simd<f32, 8>,
+    nz: simd<f32, 8>,
+    mut out_norm_xyz: [f32],
+    off: u64,
+) {
+    let s0 = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(nx, 0u64),
+        std.simd.f32x8.lane(ny, 0u64),
+        std.simd.f32x8.lane(nz, 0u64),
+        std.simd.f32x8.lane(nx, 1u64),
+        std.simd.f32x8.lane(ny, 1u64),
+        std.simd.f32x8.lane(nz, 1u64),
+        std.simd.f32x8.lane(nx, 2u64),
+        std.simd.f32x8.lane(ny, 2u64),
+    ])
+    let s1 = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(nz, 2u64),
+        std.simd.f32x8.lane(nx, 3u64),
+        std.simd.f32x8.lane(ny, 3u64),
+        std.simd.f32x8.lane(nz, 3u64),
+        std.simd.f32x8.lane(nx, 4u64),
+        std.simd.f32x8.lane(ny, 4u64),
+        std.simd.f32x8.lane(nz, 4u64),
+        std.simd.f32x8.lane(nx, 5u64),
+    ])
+    let s2 = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(ny, 5u64),
+        std.simd.f32x8.lane(nz, 5u64),
+        std.simd.f32x8.lane(nx, 6u64),
+        std.simd.f32x8.lane(ny, 6u64),
+        std.simd.f32x8.lane(nz, 6u64),
+        std.simd.f32x8.lane(nx, 7u64),
+        std.simd.f32x8.lane(ny, 7u64),
+        std.simd.f32x8.lane(nz, 7u64),
+    ])
+    std.simd.f32x8.store_slice(s0, mut out_norm_xyz, off)
+    std.simd.f32x8.store_slice(s1, mut out_norm_xyz, off + 8u64)
+    std.simd.f32x8.store_slice(s2, mut out_norm_xyz, off + 16u64)
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn oct_k_unpack_component(raw: u32) -> f32 {
     let sx: i32 = if raw >= 32768u32 {
         raw.to_i32() - 65536i32
@@ -299,6 +484,37 @@ priv fn oct_k_unpack_component(raw: u32) -> f32 {
     std.f32.clamp(sx.to_f32() / oct_k_SNORM16_MAX, -1.0f32, 1.0f32)
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn oct_k_unpack_word_pack8(
+    wv: simd<u32, 8>,
+    mask16: simd<u32, 8>,
+) -> (simd<f32, 8>, simd<f32, 8>) {
+    let lo = std.simd.u32x8.to_array(wv & mask16)
+    let hi = std.simd.u32x8.to_array((wv >> 16u32) & mask16)
+    let u = std.simd.f32x8.from_array([
+        oct_k_unpack_component(lo[0]),
+        oct_k_unpack_component(lo[1]),
+        oct_k_unpack_component(lo[2]),
+        oct_k_unpack_component(lo[3]),
+        oct_k_unpack_component(lo[4]),
+        oct_k_unpack_component(lo[5]),
+        oct_k_unpack_component(lo[6]),
+        oct_k_unpack_component(lo[7]),
+    ])
+    let v = std.simd.f32x8.from_array([
+        oct_k_unpack_component(hi[0]),
+        oct_k_unpack_component(hi[1]),
+        oct_k_unpack_component(hi[2]),
+        oct_k_unpack_component(hi[3]),
+        oct_k_unpack_component(hi[4]),
+        oct_k_unpack_component(hi[5]),
+        oct_k_unpack_component(hi[6]),
+        oct_k_unpack_component(hi[7]),
+    ])
+    (u, v)
+}
+
 // ----------------------------------------------------------------------------
 // Batch octahedral encode: xyz normals -> uv pairs (f32).
 //
@@ -306,7 +522,7 @@ priv fn oct_k_unpack_component(raw: u32) -> f32 {
 // range, `norm_xyz.len() < count * 3`, or `out_uv2.len() < count * 2`
 // (nothing written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_oct_encode_f32_batch(
@@ -322,6 +538,34 @@ pub fn native_rsx_oct_encode_f32_batch(
         return -1i32
     }
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let (x, y, z) = oct_k_load_xyz8(norm_xyz, i * 3u64)
+        let (ox, oy) = oct_k_encode_vec8(x, y, z)
+        let s0 = std.simd.f32x8.from_array([
+            std.simd.f32x8.lane(ox, 0u64),
+            std.simd.f32x8.lane(oy, 0u64),
+            std.simd.f32x8.lane(ox, 1u64),
+            std.simd.f32x8.lane(oy, 1u64),
+            std.simd.f32x8.lane(ox, 2u64),
+            std.simd.f32x8.lane(oy, 2u64),
+            std.simd.f32x8.lane(ox, 3u64),
+            std.simd.f32x8.lane(oy, 3u64),
+        ])
+        let s1 = std.simd.f32x8.from_array([
+            std.simd.f32x8.lane(ox, 4u64),
+            std.simd.f32x8.lane(oy, 4u64),
+            std.simd.f32x8.lane(ox, 5u64),
+            std.simd.f32x8.lane(oy, 5u64),
+            std.simd.f32x8.lane(ox, 6u64),
+            std.simd.f32x8.lane(oy, 6u64),
+            std.simd.f32x8.lane(ox, 7u64),
+            std.simd.f32x8.lane(oy, 7u64),
+        ])
+        let obase = i * 2u64
+        std.simd.f32x8.store_slice(s0, mut out_uv2, obase)
+        std.simd.f32x8.store_slice(s1, mut out_uv2, obase + 8u64)
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let (x, y, z) = oct_k_load_xyz4(norm_xyz, i * 3u64)
         let (ox, oy) = oct_k_encode_vec4(x, y, z)
@@ -364,7 +608,7 @@ pub fn native_rsx_oct_encode_f32_batch(
 // range, `uv2.len() < count * 2`, or `out_norm_xyz.len() < count * 3`
 // (nothing written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_oct_decode_f32_batch(
@@ -380,6 +624,34 @@ pub fn native_rsx_oct_decode_f32_batch(
         return -1i32
     }
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let ibase = i * 2u64
+        let p0 = std.simd.f32x8.load_slice(uv2, ibase)
+        let p1 = std.simd.f32x8.load_slice(uv2, ibase + 8u64)
+        let u = std.simd.f32x8.from_array([
+            std.simd.f32x8.lane(p0, 0u64),
+            std.simd.f32x8.lane(p0, 2u64),
+            std.simd.f32x8.lane(p0, 4u64),
+            std.simd.f32x8.lane(p0, 6u64),
+            std.simd.f32x8.lane(p1, 0u64),
+            std.simd.f32x8.lane(p1, 2u64),
+            std.simd.f32x8.lane(p1, 4u64),
+            std.simd.f32x8.lane(p1, 6u64),
+        ])
+        let v = std.simd.f32x8.from_array([
+            std.simd.f32x8.lane(p0, 1u64),
+            std.simd.f32x8.lane(p0, 3u64),
+            std.simd.f32x8.lane(p0, 5u64),
+            std.simd.f32x8.lane(p0, 7u64),
+            std.simd.f32x8.lane(p1, 1u64),
+            std.simd.f32x8.lane(p1, 3u64),
+            std.simd.f32x8.lane(p1, 5u64),
+            std.simd.f32x8.lane(p1, 7u64),
+        ])
+        let (nx, ny, nz) = oct_k_decode_vec8(u, v)
+        oct_k_store_xyz8(nx, ny, nz, mut out_norm_xyz, i * 3u64)
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let ibase = i * 2u64
         let p0 = std.simd.f32x4.load_slice(uv2, ibase)
@@ -433,7 +705,7 @@ priv fn oct_k_pack_snorm16_pair(ox: f32, oy: f32) -> u32 {
 // range, `norm_xyz.len() < count * 3`, or `out_u32.len() < count`
 // (nothing written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_oct_pack_snorm16_batch(
@@ -449,6 +721,24 @@ pub fn native_rsx_oct_pack_snorm16_batch(
         return -1i32
     }
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let (x, y, z) = oct_k_load_xyz8(norm_xyz, i * 3u64)
+        let (ox, oy) = oct_k_encode_vec8(x, y, z)
+        let oxa = std.simd.f32x8.to_array(ox)
+        let oya = std.simd.f32x8.to_array(oy)
+        let wv = std.simd.u32x8.from_array([
+            oct_k_pack_snorm16_pair(oxa[0], oya[0]),
+            oct_k_pack_snorm16_pair(oxa[1], oya[1]),
+            oct_k_pack_snorm16_pair(oxa[2], oya[2]),
+            oct_k_pack_snorm16_pair(oxa[3], oya[3]),
+            oct_k_pack_snorm16_pair(oxa[4], oya[4]),
+            oct_k_pack_snorm16_pair(oxa[5], oya[5]),
+            oct_k_pack_snorm16_pair(oxa[6], oya[6]),
+            oct_k_pack_snorm16_pair(oxa[7], oya[7]),
+        ])
+        std.simd.u32x8.store_slice(wv, mut out_u32, i)
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let (x, y, z) = oct_k_load_xyz4(norm_xyz, i * 3u64)
         let (ox, oy) = oct_k_encode_vec4(x, y, z)
@@ -485,7 +775,7 @@ pub fn native_rsx_oct_pack_snorm16_batch(
 // range, `packed_u32.len() < count`, or `out_norm_xyz.len() < count * 3`
 // (nothing written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_oct_unpack_snorm16_batch(
@@ -501,7 +791,15 @@ pub fn native_rsx_oct_unpack_snorm16_batch(
         return -1i32
     }
     let mask16 = std.simd.u32x4.splat(0xFFFFu32)
+    let mask16_8 = std.simd.u32x8.splat(0xFFFFu32)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let wv = std.simd.u32x8.load_slice(packed_u32, i)
+        let (u, v) = oct_k_unpack_word_pack8(wv, mask16_8)
+        let (nx, ny, nz) = oct_k_decode_vec8(u, v)
+        oct_k_store_xyz8(nx, ny, nz, mut out_norm_xyz, i * 3u64)
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let wv = std.simd.u32x4.load_slice(packed_u32, i)
         let lo = std.simd.u32x4.to_array(wv & mask16)

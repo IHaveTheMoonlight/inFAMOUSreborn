@@ -58,7 +58,7 @@ priv fn pbr_lut_g1_smith_ggx(x: f32, a2: f32) -> f32 {
 // sample_count in 1..4096). Returns the (A, B) scale/bias terms, clamped to
 // [0, 1].
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn pbr_lut_integrate_brdf_impl(
     n_dot_v: f32,
@@ -128,7 +128,7 @@ priv fn pbr_lut_integrate_brdf_impl(
 // Requires n >= 1, i < n and out_uv2.len() >= 2.
 // Returns 1 on success, -1 on invalid/OOB input (output untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pbr_hammersley_2d(
@@ -162,7 +162,7 @@ pub fn native_rsx_pbr_hammersley_2d(
 // Requires sample_count in 1..4096 and out_ab2.len() >= 2.
 // Returns 1 on success, -1 on invalid/OOB input (output untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pbr_integrate_brdf_point(
@@ -199,7 +199,7 @@ pub fn native_rsx_pbr_integrate_brdf_point(
 // Returns width * height on success, -1 on invalid/OOB input (output
 // untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pbr_gen_brdf_lut_rg32f(
@@ -261,7 +261,7 @@ pub fn native_rsx_pbr_gen_brdf_lut_rg32f(
 // f0_r/f0_g/f0_b in [0, 1].
 // Returns count on success, -1 on invalid/OOB input (output untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pbr_fresnel_schlick_batch(
@@ -300,7 +300,66 @@ pub fn native_rsx_pbr_fresnel_schlick_batch(
     let inv_r = std.simd.f32x4.splat(1.0f32 - f0_r)
     let inv_g = std.simd.f32x4.splat(1.0f32 - f0_g)
     let inv_b = std.simd.f32x4.splat(1.0f32 - f0_b)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let fr8 = std.simd.f32x8.splat(f0_r)
+    let fg8 = std.simd.f32x8.splat(f0_g)
+    let fb8 = std.simd.f32x8.splat(f0_b)
+    let inv_r8 = std.simd.f32x8.splat(1.0f32 - f0_r)
+    let inv_g8 = std.simd.f32x8.splat(1.0f32 - f0_g)
+    let inv_b8 = std.simd.f32x8.splat(1.0f32 - f0_b)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let cv = std.simd.f32x8.load_slice(cos_theta, i)
+        let safe = std.simd.f32x8.select(
+            cv != cv,
+            zero8,
+            std.simd.f32x8.clamp(cv, 0.0f32, 1.0f32),
+        )
+        let m = std.simd.f32x8.sub(one8, safe)
+        let m2 = std.simd.f32x8.mul(m, m)
+        let m3 = std.simd.f32x8.mul(m2, m)
+        let m4 = std.simd.f32x8.mul(m3, m)
+        let m5 = std.simd.f32x8.mul(m4, m)
+        let rv = std.simd.f32x8.add(fr8, std.simd.f32x8.mul(inv_r8, m5))
+        let gv = std.simd.f32x8.add(fg8, std.simd.f32x8.mul(inv_g8, m5))
+        let bv = std.simd.f32x8.add(fb8, std.simd.f32x8.mul(inv_b8, m5))
+        let s0 = std.simd.f32x8.from_array([
+            std.simd.f32x8.lane(rv, 0u64),
+            std.simd.f32x8.lane(gv, 0u64),
+            std.simd.f32x8.lane(bv, 0u64),
+            std.simd.f32x8.lane(rv, 1u64),
+            std.simd.f32x8.lane(gv, 1u64),
+            std.simd.f32x8.lane(bv, 1u64),
+            std.simd.f32x8.lane(rv, 2u64),
+            std.simd.f32x8.lane(gv, 2u64),
+        ])
+        let s1 = std.simd.f32x8.from_array([
+            std.simd.f32x8.lane(bv, 2u64),
+            std.simd.f32x8.lane(rv, 3u64),
+            std.simd.f32x8.lane(gv, 3u64),
+            std.simd.f32x8.lane(bv, 3u64),
+            std.simd.f32x8.lane(rv, 4u64),
+            std.simd.f32x8.lane(gv, 4u64),
+            std.simd.f32x8.lane(bv, 4u64),
+            std.simd.f32x8.lane(rv, 5u64),
+        ])
+        let s2 = std.simd.f32x8.from_array([
+            std.simd.f32x8.lane(gv, 5u64),
+            std.simd.f32x8.lane(bv, 5u64),
+            std.simd.f32x8.lane(rv, 6u64),
+            std.simd.f32x8.lane(gv, 6u64),
+            std.simd.f32x8.lane(bv, 6u64),
+            std.simd.f32x8.lane(rv, 7u64),
+            std.simd.f32x8.lane(gv, 7u64),
+            std.simd.f32x8.lane(bv, 7u64),
+        ])
+        let off = i * 3u64
+        std.simd.f32x8.store_slice(s0, mut out_rgb, off)
+        std.simd.f32x8.store_slice(s1, mut out_rgb, off + 8u64)
+        std.simd.f32x8.store_slice(s2, mut out_rgb, off + 16u64)
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let cv = std.simd.f32x4.load_slice(cos_theta, i)
         let safe = std.simd.f32x4.select(

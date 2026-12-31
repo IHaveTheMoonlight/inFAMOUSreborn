@@ -26,7 +26,7 @@ namespace ps3_rsx_backend
 // ----------------------------------------------------------------------------
 
 // max(1, d >> 1)
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn tlcf_half_dim(d: u32) -> u32 {
     let half = d >> 1u32
@@ -39,7 +39,7 @@ priv fn tlcf_half_dim(d: u32) -> u32 {
 
 // NaN-defensive depth sample sanitizers: a missing/invalid min depth becomes
 // the farthest value 1.0, and a missing/invalid max depth becomes 0.0.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn tlcf_min_sample(v: f32) -> f32 {
     if std.f32.is_nan(v) {
@@ -49,7 +49,7 @@ priv fn tlcf_min_sample(v: f32) -> f32 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn tlcf_max_sample(v: f32) -> f32 {
     if std.f32.is_nan(v) {
@@ -59,7 +59,7 @@ priv fn tlcf_max_sample(v: f32) -> f32 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn tlcf_min2(a: f32, b: f32) -> f32 {
     if a < b {
@@ -69,7 +69,7 @@ priv fn tlcf_min2(a: f32, b: f32) -> f32 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn tlcf_max2(a: f32, b: f32) -> f32 {
     if a > b {
@@ -82,7 +82,7 @@ priv fn tlcf_max2(a: f32, b: f32) -> f32 {
 // Exact scalar sphere-AABB test: clamp the light center to the AABB and
 // compare squared distance against radius^2. Negative/NaN radius never hits;
 // NaN coordinates propagate to NaN dist_sq and therefore fail the comparison.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn tlcf_sphere_aabb_hit(
     min_x: f32,
@@ -294,6 +294,8 @@ pub fn native_rsx_tile_depth_bounds_16x16(
         return -1i32
     }
 
+    let inf_v = std.simd.f32x4.splat(std.f32.INFINITY)
+    let neg_inf_v = std.simd.f32x4.neg(inf_v)
     let ty: u64 = 0u64
     while ty < tiles_y {
         let y0 = ty * 16u64
@@ -312,6 +314,40 @@ pub fn native_rsx_tile_depth_bounds_16x16(
             while y < y1 {
                 let row = y * w
                 let x = x0
+                while x + 4u64 <= x1 {
+                    let vv = std.simd.f32x4.load_slice(
+                        depth_buf,
+                        row + x,
+                    )
+                    let nan_mask = vv != vv
+                    if std.simd.boolx4.bitmask(nan_mask) != 0xFu32 {
+                        let min_cand = std.simd.f32x4.select(
+                            nan_mask,
+                            inf_v,
+                            vv,
+                        )
+                        let max_cand = std.simd.f32x4.select(
+                            nan_mask,
+                            neg_inf_v,
+                            vv,
+                        )
+                        let cmin = std.simd.f32x4.reduce_min(min_cand)
+                        let cmax = std.simd.f32x4.reduce_max(max_cand)
+                        if !seen {
+                            min_z = cmin
+                            max_z = cmax
+                            seen = true
+                        } else {
+                            if cmin < min_z {
+                                min_z = cmin
+                            }
+                            if cmax > max_z {
+                                max_z = cmax
+                            }
+                        }
+                    }
+                    x += 4u64
+                }
                 while x < x1 {
                     let v = depth_buf[row + x]
                     if !std.f32.is_nan(v) {
@@ -406,6 +442,12 @@ pub fn native_rsx_tile_cull_point_lights(
         let max_x = tile_aabbs6[abase + 3u64]
         let max_y = tile_aabbs6[abase + 4u64]
         let max_z = tile_aabbs6[abase + 5u64]
+        let lo_x_v = std.simd.f32x4.splat(min_x)
+        let lo_y_v = std.simd.f32x4.splat(min_y)
+        let lo_z_v = std.simd.f32x4.splat(min_z)
+        let hi_x_v = std.simd.f32x4.splat(max_x)
+        let hi_y_v = std.simd.f32x4.splat(max_y)
+        let hi_z_v = std.simd.f32x4.splat(max_z)
         let base_out = t * cap
         let count: u64 = 0u64
         let li: u64 = 0u64
@@ -435,9 +477,18 @@ pub fn native_rsx_tile_cull_point_lights(
             let rad = std.simd.f32x4.from_array([
                 l0[3], l1[3], l2[3], l3[3],
             ])
-            let cx = std.simd.f32x4.clamp(lx, min_x, max_x)
-            let cy = std.simd.f32x4.clamp(ly, min_y, max_y)
-            let cz = std.simd.f32x4.clamp(lz, min_z, max_z)
+            let cx = std.simd.f32x4.min(
+                std.simd.f32x4.max(lx, lo_x_v),
+                hi_x_v,
+            )
+            let cy = std.simd.f32x4.min(
+                std.simd.f32x4.max(ly, lo_y_v),
+                hi_y_v,
+            )
+            let cz = std.simd.f32x4.min(
+                std.simd.f32x4.max(lz, lo_z_v),
+                hi_z_v,
+            )
             let dx = std.simd.f32x4.sub(lx, cx)
             let dy = std.simd.f32x4.sub(ly, cy)
             let dz = std.simd.f32x4.sub(lz, cz)
@@ -451,14 +502,12 @@ pub fn native_rsx_tile_cull_point_lights(
             let rad_sq = std.simd.f32x4.mul(rad, rad)
             let hit = (dist_sq <= rad_sq) & (rad >= zero_v)
             let mask = std.simd.boolx4.bitmask(hit)
-            let j: u64 = 0u64
-            while j < 4u64 && count < cap {
-                let bit = 1u32 << j.to_u32()
-                if (mask & bit) != 0u32 {
-                    out_indices[base_out + count] = (li + j).to_u16()
-                    count += 1u64
-                }
-                j += 1u64
+            let bits = mask
+            while bits != 0u32 && count < cap {
+                let j = bits.trailing_zeros().to_u64()
+                out_indices[base_out + count] = (li + j).to_u16()
+                count += 1u64
+                bits = bits & (bits - 1u32)
             }
             li += 4u64
         }

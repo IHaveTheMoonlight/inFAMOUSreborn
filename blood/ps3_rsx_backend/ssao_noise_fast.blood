@@ -19,7 +19,7 @@ priv const SSAO_HEMISPHERE_MIN_SCALE: f32 = 0.1f32
 priv const SSAO_HEMISPHERE_SCALE_RANGE: f32 = 0.9f32
 
 // Van der Corput radical inverse in `base` for a positive 1-based index.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ssao_radical_inverse(index: u32, base: u32) -> f32 {
     let i = index
@@ -79,11 +79,13 @@ pub fn native_rsx_gen_ssao_hemisphere(
     let count_f = count.to_f32()
     let i: u64 = 0u64
     while i < n {
-        let halton_index = (i + 1u64).to_u32()
+        let one_based = i + 1u64
+        let fi = one_based.to_f32()
+        let halton_index = one_based.to_u32()
         let u1 = ssao_radical_inverse(halton_index, SSAO_HALTON_BASE_X)
         let u2 = ssao_radical_inverse(halton_index, SSAO_HALTON_BASE_Y)
         let (dx, dy, dz) = ssao_cosine_hemisphere(u1, u2)
-        let t = (i + 1u64).to_f32() / count_f
+        let t = fi / count_f
         let scale = SSAO_HEMISPHERE_MIN_SCALE +
             SSAO_HEMISPHERE_SCALE_RANGE * (t * t)
         let base = i * 3u64
@@ -134,9 +136,10 @@ pub fn native_rsx_gen_vogel_disk(
         let fi = i.to_f32()
         let r = std.f32.sqrt((fi + 0.5f32) / count_f)
         let theta = fi * SSAO_GOLDEN_ANGLE + angle_offset
+        let (sin_theta, cos_theta) = std.f32.sin_cos(theta)
         let base = i * 2u64
-        out_uv[base] = r * std.f32.cos(theta)
-        out_uv[base + 1u64] = r * std.f32.sin(theta)
+        out_uv[base] = r * cos_theta
+        out_uv[base + 1u64] = r * sin_theta
         i += 1u64
     }
     count.to_i32()
@@ -187,32 +190,61 @@ pub fn native_rsx_joint_bilateral_depth_row(
     }
 
     let r = radius.to_i64()
+    let ru = radius.to_u64()
     let max_x = width.to_i64() - 1i64
+    let span = ru * 2u64 + 1u64
+    // Spatial-only exponent terms depend only on k, not on x.
+    let spatial: [f32; 17] = [0.0f32; 17]
+    let sj: u64 = 0u64
+    while sj < span {
+        let k = sj.to_i64() - r
+        let ws = k.to_f32() / sigma_spatial
+        spatial[sj] = -0.5f32 * (ws * ws)
+        sj += 1u64
+    }
     let x: u64 = 0u64
     while x < w {
         let xi = x.to_i64()
         let dc = depth_in[x]
         let acc: f32 = 0.0f32
         let wsum: f32 = 0.0f32
-        let k: i64 = -r
-        while k <= r {
-            let raw = xi + k
-            let nx_i = if raw < 0i64 {
-                0i64
-            } else if raw > max_x {
-                max_x
-            } else {
-                raw
+        if x >= ru && x + ru < w {
+            // Interior: every tap is in bounds, no index clamping needed.
+            let j: u64 = 0u64
+            let k: i64 = -r
+            while j < span {
+                let nx = (xi + k).to_u64()
+                let wd = (depth_in[nx] - dc) / sigma_depth
+                let wt = std.f32.exp(
+                    spatial[j] - 0.5f32 * (wd * wd),
+                )
+                acc += ao_in[nx] * wt
+                wsum += wt
+                j += 1u64
+                k += 1i64
             }
-            let nx = nx_i.to_u64()
-            let ws = k.to_f32() / sigma_spatial
-            let wd = (depth_in[nx] - dc) / sigma_depth
-            let wt = std.f32.exp(
-                -0.5f32 * (ws * ws) - 0.5f32 * (wd * wd),
-            )
-            acc += ao_in[nx] * wt
-            wsum += wt
-            k += 1i64
+        } else {
+            let j: u64 = 0u64
+            let k: i64 = -r
+            while j < span {
+                let raw = xi + k
+                let nx_i = if raw < 0i64 {
+                    0i64
+                } else if raw > max_x {
+                    max_x
+                } else {
+                    raw
+                }
+                let nx = nx_i.to_u64()
+                let wd = (depth_in[nx] - dc) / sigma_depth
+                let wt = std.f32.exp(
+                    spatial[j] - 0.5f32 * (wd * wd),
+                )
+                acc += ao_in[nx] * wt
+                wsum += wt
+                j += 1u64
+                k += 1i64
+            }
         }
         ao_out[x] = acc / wsum
         x += 1u64
@@ -258,7 +290,26 @@ pub fn native_rsx_linearize_depth_batch(
 
     let near_far = near_z * far_z
     let depth_range = far_z - near_z
+    let near_far_v = std.simd.f32x8.splat(near_far)
+    let far_v = std.simd.f32x8.splat(far_z)
+    let range_v = std.simd.f32x8.splat(depth_range)
+    let one_v = std.simd.f32x8.splat(1.0f32)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let raw = std.simd.f32x8.load_slice(ndc_z, i)
+        let clamped = std.simd.f32x8.clamp(raw, 0.0f32, 1.0f32)
+        let z = std.simd.f32x8.select(raw != raw, one_v, clamped)
+        let denom = std.simd.f32x8.sub(
+            far_v,
+            std.simd.f32x8.mul(z, range_v),
+        )
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.div(near_far_v, denom),
+            mut out_view_z,
+            i,
+        )
+        i += 8u64
+    }
     while i < n {
         let raw = ndc_z[i]
         let z: f32 = if std.f32.is_nan(raw) {

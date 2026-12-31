@@ -27,7 +27,7 @@ namespace ps3_rsx_backend
 // Pack four 0/1 visibility bits into four little-endian bytes and return the
 // visible-lane popcount. Callers guarantee out_vis has at least 4 bytes from
 // `base`.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn csm_fast_store_vis4(
     mut out_vis: [u8],
@@ -35,10 +35,8 @@ priv fn csm_fast_store_vis4(
     mask: u32,
 ) -> u32 {
     let m = mask & 0xFu32
-    let packed = (m & 1u32) |
-        (((m >> 1u32) & 1u32) << 8u32) |
-        (((m >> 2u32) & 1u32) << 16u32) |
-        (((m >> 3u32) & 1u32) << 24u32)
+    // Bit k of m lands on bit 8*k; the other product bits are discarded.
+    let packed = (m * 0x00204081u32) & 0x01010101u32
     std.bytes.store_u32_le_slice(mut out_vis, base, packed)
     std.u32.popcount(m)
 }
@@ -191,22 +189,26 @@ pub fn native_rsx_ortho_texel_snap_mat4(
     }
 
     // Row-major 4x4, column-vector convention.
-    out_mat16[0] = sx
-    out_mat16[1] = 0.0f32
-    out_mat16[2] = 0.0f32
-    out_mat16[3] = tx
-    out_mat16[4] = 0.0f32
-    out_mat16[5] = sy
-    out_mat16[6] = 0.0f32
-    out_mat16[7] = ty
-    out_mat16[8] = 0.0f32
-    out_mat16[9] = 0.0f32
-    out_mat16[10] = sz
-    out_mat16[11] = tz
-    out_mat16[12] = 0.0f32
-    out_mat16[13] = 0.0f32
-    out_mat16[14] = 0.0f32
-    out_mat16[15] = 1.0f32
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([sx, 0.0f32, 0.0f32, tx]),
+        mut out_mat16,
+        0u64,
+    )
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([0.0f32, sy, 0.0f32, ty]),
+        mut out_mat16,
+        4u64,
+    )
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([0.0f32, 0.0f32, sz, tz]),
+        mut out_mat16,
+        8u64,
+    )
+    std.simd.f32x4.store_slice(
+        std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32]),
+        mut out_mat16,
+        12u64,
+    )
     0i32
 }
 
@@ -240,12 +242,18 @@ pub fn native_rsx_transform_aabb_mat4_f32x4(
         return -1i32
     }
 
-    let cx = (in_min3[0] + in_max3[0]) * 0.5f32
-    let cy = (in_min3[1] + in_max3[1]) * 0.5f32
-    let cz = (in_min3[2] + in_max3[2]) * 0.5f32
-    let ex = std.f32.abs((in_max3[0] - in_min3[0]) * 0.5f32)
-    let ey = std.f32.abs((in_max3[1] - in_min3[1]) * 0.5f32)
-    let ez = std.f32.abs((in_max3[2] - in_min3[2]) * 0.5f32)
+    let in_min_x = in_min3[0]
+    let in_min_y = in_min3[1]
+    let in_min_z = in_min3[2]
+    let in_max_x = in_max3[0]
+    let in_max_y = in_max3[1]
+    let in_max_z = in_max3[2]
+    let cx = (in_min_x + in_max_x) * 0.5f32
+    let cy = (in_min_y + in_max_y) * 0.5f32
+    let cz = (in_min_z + in_max_z) * 0.5f32
+    let ex = std.f32.abs((in_max_x - in_min_x) * 0.5f32)
+    let ey = std.f32.abs((in_max_y - in_min_y) * 0.5f32)
+    let ez = std.f32.abs((in_max_z - in_min_z) * 0.5f32)
 
     let col0 = std.simd.f32x4.from_array([
         mat16[0], mat16[4], mat16[8], mat16[12],

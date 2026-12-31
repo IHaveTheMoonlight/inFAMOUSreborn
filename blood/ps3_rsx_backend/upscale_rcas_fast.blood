@@ -15,37 +15,49 @@ namespace ps3_rsx_backend
 // ============================================================================
 
 // ----------------------------------------------------------------------------
-// Clamp a floating-point channel value to [0..255] and round to nearest
-// (half up) using only portable f32 operations.
+// Unpack one little-endian RGBA8 texel into four f32 channels.
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
-priv fn ups_f32_to_u8(v: f32) -> u32 {
-    std.f32.to_u32_sat(std.f32.clamp(v, 0.0f32, 255.0f32) + 0.5f32)
+priv fn ups_u32_to_f32x4(packed: u32) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([
+        (packed & 0xFFu32).to_f32(),
+        ((packed >> 8u32) & 0xFFu32).to_f32(),
+        ((packed >> 16u32) & 0xFFu32).to_f32(),
+        ((packed >> 24u32) & 0xFFu32).to_f32(),
+    ])
 }
 
-// ----------------------------------------------------------------------------
-// Bilinear blend of one RGBA8 channel from four clamped source texels.
-// ----------------------------------------------------------------------------
+// Load one RGBA8 texel from `src` at `at` as four f32 channels.
 @inline(always)
 @overflow(wrap)
-priv fn ups_bilinear_channel(
-    src: [u8],
-    o00: u64,
-    o10: u64,
-    o01: u64,
-    o11: u64,
-    ch: u64,
-    w00: f32,
-    w10: f32,
-    w01: f32,
-    w11: f32,
+priv fn ups_load_pixel_f32x4(src: [u8], at: u64) -> simd<f32, 4> {
+    ups_u32_to_f32x4(std.bytes.load_u32_le(src, at))
+}
+
+// Clamp four f32 channels to [0..255] and round to nearest (half up),
+// matching ups_f32_to_u8 lane for lane.
+@inline(always)
+@overflow(wrap)
+priv fn ups_f32x4_to_u32x4(v: simd<f32, 4>) -> simd<u32, 4> {
+    let clamped = std.simd.f32x4.clamp(v, 0.0f32, 255.0f32)
+    let rounded = std.simd.f32x4.add(
+        clamped,
+        std.simd.f32x4.splat(0.5f32),
+    )
+    std.simd.f32x4.to_u32(rounded)
+}
+
+// Pack four rounded channels into one little-endian RGBA8 word.
+@inline(always)
+@overflow(wrap)
+priv fn ups_pack_rgba8(
+    r: u32,
+    g: u32,
+    b: u32,
+    a: u32,
 ) -> u32 {
-    let v = src[o00 + ch].to_f32() * w00 +
-        src[o10 + ch].to_f32() * w10 +
-        src[o01 + ch].to_f32() * w01 +
-        src[o11 + ch].to_f32() * w11
-    ups_f32_to_u8(v)
+    r | (g << 8u32) | (b << 16u32) | (a << 24u32)
 }
 
 // ----------------------------------------------------------------------------
@@ -130,89 +142,34 @@ pub fn native_rsx_bilinear_scale_rgba8(
             let o11 = row1 + ix1 * 4u64
             let ifx = 1.0f32 - fx
             let ify = 1.0f32 - fy
-            let w00 = ifx * ify
-            let w10 = fx * ify
-            let w01 = ifx * fy
-            let w11 = fx * fy
-            let r = ups_bilinear_channel(
-                src,
-                o00,
-                o10,
-                o01,
-                o11,
-                0u64,
-                w00,
-                w10,
-                w01,
-                w11,
+            let w00 = std.simd.f32x4.splat(ifx * ify)
+            let w10 = std.simd.f32x4.splat(fx * ify)
+            let w01 = std.simd.f32x4.splat(ifx * fy)
+            let w11 = std.simd.f32x4.splat(fx * fy)
+            let c00 = ups_load_pixel_f32x4(src, o00)
+            let c10 = ups_load_pixel_f32x4(src, o10)
+            let c01 = ups_load_pixel_f32x4(src, o01)
+            let c11 = ups_load_pixel_f32x4(src, o11)
+            let acc = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.add(
+                        std.simd.f32x4.mul(c00, w00),
+                        std.simd.f32x4.mul(c10, w10),
+                    ),
+                    std.simd.f32x4.mul(c01, w01),
+                ),
+                std.simd.f32x4.mul(c11, w11),
             )
-            let g = ups_bilinear_channel(
-                src,
-                o00,
-                o10,
-                o01,
-                o11,
-                1u64,
-                w00,
-                w10,
-                w01,
-                w11,
+            let ch = std.simd.u32x4.to_array(
+                ups_f32x4_to_u32x4(acc),
             )
-            let b = ups_bilinear_channel(
-                src,
-                o00,
-                o10,
-                o01,
-                o11,
-                2u64,
-                w00,
-                w10,
-                w01,
-                w11,
-            )
-            let a = ups_bilinear_channel(
-                src,
-                o00,
-                o10,
-                o01,
-                o11,
-                3u64,
-                w00,
-                w10,
-                w01,
-                w11,
-            )
-            let packed = r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+            let packed = ups_pack_rgba8(ch[0], ch[1], ch[2], ch[3])
             std.bytes.store_u32_le_slice(mut dst, drow + dx * 4u64, packed)
             dx += 1u64
         }
         dy += 1u64
     }
     dst_pixels.to_i32()
-}
-
-// ----------------------------------------------------------------------------
-// Catmull-Rom cubic blend of one RGBA8 channel from four clamped taps.
-// ----------------------------------------------------------------------------
-@inline(always)
-@overflow(wrap)
-priv fn ups_cubic_channel(
-    src_row: [u8],
-    o0: u64,
-    o1: u64,
-    o2: u64,
-    o3: u64,
-    ch: u64,
-    w0: f32,
-    w1: f32,
-    w2: f32,
-    w3: f32,
-) -> u32 {
-    let v = src_row[o0 + ch].to_f32() * w0 +
-        src_row[o1 + ch].to_f32() * w1 +
-        src_row[o2 + ch].to_f32() * w2 +
-        src_row[o3 + ch].to_f32() * w3
-    ups_f32_to_u8(v)
 }
 
 // ----------------------------------------------------------------------------
@@ -286,90 +243,26 @@ pub fn native_rsx_bicubic_row_rgba8(
         let o1 = ix.to_u64() * 4u64
         let o2 = xp1.to_u64() * 4u64
         let o3 = xp2.to_u64() * 4u64
-        let r = ups_cubic_channel(
-            src_row,
-            o0,
-            o1,
-            o2,
-            o3,
-            0u64,
-            w0,
-            w1,
-            w2,
-            w3,
+        let c0 = ups_load_pixel_f32x4(src_row, o0)
+        let c1 = ups_load_pixel_f32x4(src_row, o1)
+        let c2 = ups_load_pixel_f32x4(src_row, o2)
+        let c3 = ups_load_pixel_f32x4(src_row, o3)
+        let acc = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(c0, std.simd.f32x4.splat(w0)),
+                    std.simd.f32x4.mul(c1, std.simd.f32x4.splat(w1)),
+                ),
+                std.simd.f32x4.mul(c2, std.simd.f32x4.splat(w2)),
+            ),
+            std.simd.f32x4.mul(c3, std.simd.f32x4.splat(w3)),
         )
-        let g = ups_cubic_channel(
-            src_row,
-            o0,
-            o1,
-            o2,
-            o3,
-            1u64,
-            w0,
-            w1,
-            w2,
-            w3,
-        )
-        let b = ups_cubic_channel(
-            src_row,
-            o0,
-            o1,
-            o2,
-            o3,
-            2u64,
-            w0,
-            w1,
-            w2,
-            w3,
-        )
-        let a = ups_cubic_channel(
-            src_row,
-            o0,
-            o1,
-            o2,
-            o3,
-            3u64,
-            w0,
-            w1,
-            w2,
-            w3,
-        )
-        let packed = r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+        let ch = std.simd.u32x4.to_array(ups_f32x4_to_u32x4(acc))
+        let packed = ups_pack_rgba8(ch[0], ch[1], ch[2], ch[3])
         std.bytes.store_u32_le_slice(mut dst_row, dx * 4u64, packed)
         dx += 1u64
     }
     dst_w.to_i32()
-}
-
-// ----------------------------------------------------------------------------
-// Ringing-free adaptive RCAS sharpening for one RGB channel.
-//
-//   min4 = min(N, S, W, E), max4 = max(N, S, W, E)
-//   lobe = -0.18 * sharpness * min(min4, 255 - max4) / max(max4, 1)
-//          clamped to [-0.18, 0.0]
-//   out  = (C + lobe * (N + S + W + E)) / (1 + 4 * lobe)
-//
-// The negative lobe is scaled down near white so highlights never ring or
-// clip, and the result is clamped to [0..255].
-// ----------------------------------------------------------------------------
-@inline(always)
-@overflow(wrap)
-priv fn ups_rcas_channel(
-    c: f32,
-    n: f32,
-    s: f32,
-    w: f32,
-    e: f32,
-    sharpness: f32,
-) -> u32 {
-    let min4 = std.f32.min(std.f32.min(n, s), std.f32.min(w, e))
-    let max4 = std.f32.max(std.f32.max(n, s), std.f32.max(w, e))
-    let lobe_raw = (-0.18f32 * sharpness *
-        std.f32.min(min4, 255.0f32 - max4)) /
-        std.f32.max(max4, 1.0f32)
-    let lobe = std.f32.clamp(lobe_raw, -0.18f32, 0.0f32)
-    let out = (c + lobe * (n + s + w + e)) / (1.0f32 + 4.0f32 * lobe)
-    ups_f32_to_u8(out)
 }
 
 // ----------------------------------------------------------------------------
@@ -413,45 +306,82 @@ pub fn native_rsx_rcas_sharpen_2d_rgba8(
 
     let w64 = width.to_u64()
     let h64 = height.to_u64()
+    let neg_sharp_v = std.simd.f32x4.splat(-0.18f32 * sharpness)
+    let c255_v = std.simd.f32x4.splat(255.0f32)
+    let one_v = std.simd.f32x4.splat(1.0f32)
+    let four_v = std.simd.f32x4.splat(4.0f32)
     let y: u64 = 0u64
     while y < h64 {
         let yn = if y == 0u64 { 0u64 } else { y - 1u64 }
         let ys = if y + 1u64 >= h64 { h64 - 1u64 } else { y + 1u64 }
+        let row_c = y * w64 * 4u64
+        let row_n = yn * w64 * 4u64
+        let row_s = ys * w64 * 4u64
         let x: u64 = 0u64
         while x < w64 {
             let xw = if x == 0u64 { 0u64 } else { x - 1u64 }
             let xe = if x + 1u64 >= w64 { w64 - 1u64 } else { x + 1u64 }
-            let coff = (y * w64 + x) * 4u64
-            let noff = (yn * w64 + x) * 4u64
-            let soff = (ys * w64 + x) * 4u64
-            let woff = (y * w64 + xw) * 4u64
-            let eoff = (y * w64 + xe) * 4u64
-            let r = ups_rcas_channel(
-                src[coff].to_f32(),
-                src[noff].to_f32(),
-                src[soff].to_f32(),
-                src[woff].to_f32(),
-                src[eoff].to_f32(),
-                sharpness,
+            let x4 = x * 4u64
+            let coff = row_c + x4
+            let cp = std.bytes.load_u32_le(src, coff)
+            let cv = ups_u32_to_f32x4(cp)
+            let nv = ups_u32_to_f32x4(
+                std.bytes.load_u32_le(src, row_n + x4),
             )
-            let g = ups_rcas_channel(
-                src[coff + 1u64].to_f32(),
-                src[noff + 1u64].to_f32(),
-                src[soff + 1u64].to_f32(),
-                src[woff + 1u64].to_f32(),
-                src[eoff + 1u64].to_f32(),
-                sharpness,
+            let sv = ups_u32_to_f32x4(
+                std.bytes.load_u32_le(src, row_s + x4),
             )
-            let b = ups_rcas_channel(
-                src[coff + 2u64].to_f32(),
-                src[noff + 2u64].to_f32(),
-                src[soff + 2u64].to_f32(),
-                src[woff + 2u64].to_f32(),
-                src[eoff + 2u64].to_f32(),
-                sharpness,
+            let wv = ups_u32_to_f32x4(
+                std.bytes.load_u32_le(src, row_c + xw * 4u64),
             )
-            let a = src[coff + 3u64].to_u32()
-            let packed = r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+            let ev = ups_u32_to_f32x4(
+                std.bytes.load_u32_le(src, row_c + xe * 4u64),
+            )
+            let min4 = std.simd.f32x4.min(
+                std.simd.f32x4.min(nv, sv),
+                std.simd.f32x4.min(wv, ev),
+            )
+            let max4 = std.simd.f32x4.max(
+                std.simd.f32x4.max(nv, sv),
+                std.simd.f32x4.max(wv, ev),
+            )
+            let lobe_raw = std.simd.f32x4.div(
+                std.simd.f32x4.mul(
+                    neg_sharp_v,
+                    std.simd.f32x4.min(
+                        min4,
+                        std.simd.f32x4.sub(c255_v, max4),
+                    ),
+                ),
+                std.simd.f32x4.max(max4, one_v),
+            )
+            let lobe = std.simd.f32x4.clamp(
+                lobe_raw,
+                -0.18f32,
+                0.0f32,
+            )
+            let neigh = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.add(nv, sv),
+                    wv,
+                ),
+                ev,
+            )
+            let out = std.simd.f32x4.div(
+                std.simd.f32x4.add(
+                    cv,
+                    std.simd.f32x4.mul(lobe, neigh),
+                ),
+                std.simd.f32x4.add(
+                    one_v,
+                    std.simd.f32x4.mul(four_v, lobe),
+                ),
+            )
+            let ch = std.simd.u32x4.to_array(
+                ups_f32x4_to_u32x4(out),
+            )
+            let a = (cp >> 24u32) & 0xFFu32
+            let packed = ups_pack_rgba8(ch[0], ch[1], ch[2], a)
             std.bytes.store_u32_le_slice(mut dst, coff, packed)
             x += 1u64
         }

@@ -38,7 +38,7 @@ priv const SKY_EXTINCTION_SCALE: f32 = 0.45f32
 // Safe normalization of a direction triple. Non-finite or zero-length input
 // yields the zero vector (0, 0, 0); finite non-zero input yields a unit vector
 // without intermediate overflow/underflow.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn sky_normalize_dir3(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
     if !std.f32.is_finite(x) || !std.f32.is_finite(y) ||
@@ -63,8 +63,79 @@ priv fn sky_normalize_dir3(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
     (sx * inv, sy * inv, sz * inv)
 }
 
+// Vectorized sky_normalize_dir3 for four directions. Invalid lanes (any
+// non-finite component, zero length, or non-finite length) yield (0, 0, 0).
+@inline(always)
+@overflow(wrap)
+priv fn sky_normalize_dir3_x4(
+    x: simd<f32, 4>,
+    y: simd<f32, 4>,
+    z: simd<f32, 4>,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let inf = std.simd.f32x4.splat(std.f32.INFINITY)
+    let finite = (std.simd.f32x4.abs(x) < inf) &
+        (std.simd.f32x4.abs(y) < inf) &
+        (std.simd.f32x4.abs(z) < inf)
+    let xf = std.simd.f32x4.select(finite, x, zero)
+    let yf = std.simd.f32x4.select(finite, y, zero)
+    let zf = std.simd.f32x4.select(finite, z, zero)
+    let ax = std.simd.f32x4.abs(xf)
+    let ay = std.simd.f32x4.abs(yf)
+    let az = std.simd.f32x4.abs(zf)
+    let m = std.simd.f32x4.max(
+        ax,
+        std.simd.f32x4.max(ay, az),
+    )
+    let mpos = m > zero
+    let safe_m = std.simd.f32x4.select(mpos, m, one)
+    let sx = std.simd.f32x4.div(xf, safe_m)
+    let sy = std.simd.f32x4.div(yf, safe_m)
+    let sz = std.simd.f32x4.div(zf, safe_m)
+    let len2 = std.simd.f32x4.add(
+        std.simd.f32x4.add(
+            std.simd.f32x4.mul(sx, sx),
+            std.simd.f32x4.mul(sy, sy),
+        ),
+        std.simd.f32x4.mul(sz, sz),
+    )
+    let len = std.simd.f32x4.sqrt(len2)
+    let good = mpos & (len > zero) & (len < inf)
+    let safe_len = std.simd.f32x4.select(good, len, one)
+    let inv = std.simd.f32x4.div(one, safe_len)
+    let ox = std.simd.f32x4.select(
+        good,
+        std.simd.f32x4.mul(sx, inv),
+        zero,
+    )
+    let oy = std.simd.f32x4.select(
+        good,
+        std.simd.f32x4.mul(sy, inv),
+        zero,
+    )
+    let oz = std.simd.f32x4.select(
+        good,
+        std.simd.f32x4.mul(sz, inv),
+        zero,
+    )
+    (ox, oy, oz)
+}
+
+// Four-lane radiance sanitizer with the same NaN/<=0/overflow clamping as
+// sky_sanitize_radiance.
+@inline(always)
+@overflow(wrap)
+priv fn sky_sanitize_radiance_x4(v: simd<f32, 4>) -> simd<f32, 4> {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let max_v = std.simd.f32x4.splat(std.f32.MAX)
+    let invalid = (v != v) | (v <= zero)
+    let hi_clamped = std.simd.f32x4.select(v <= max_v, v, max_v)
+    std.simd.f32x4.select(invalid, zero, hi_clamped)
+}
+
 // Clamp a radiance channel to a non-negative finite value.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn sky_sanitize_radiance(v: f32) -> f32 {
     if std.f32.is_nan(v) || v <= 0.0f32 {
@@ -77,7 +148,7 @@ priv fn sky_sanitize_radiance(v: f32) -> f32 {
 }
 
 // Unnormalized cubemap face direction for a, b in [-1, 1].
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn sky_cubemap_raw_dir(
     face: u32,
@@ -104,6 +175,36 @@ priv fn sky_cubemap_raw_dir(
         (-a, b, -1.0f32)
     } else {
         (0.0f32, 0.0f32, 0.0f32)
+    }
+}
+
+// Vectorized cubemap raw direction for four (a, b) pairs.
+@inline(always)
+@overflow(wrap)
+priv fn sky_cubemap_raw_dir_x4(
+    face: u32,
+    a: simd<f32, 4>,
+    b: simd<f32, 4>,
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let one = std.simd.f32x4.splat(1.0f32)
+    let neg_one = std.simd.f32x4.splat(-1.0f32)
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let neg_a = std.simd.f32x4.neg(a)
+    let neg_b = std.simd.f32x4.neg(b)
+    if face == 0u32 {
+        (one, b, neg_a)
+    } else if face == 1u32 {
+        (neg_one, b, a)
+    } else if face == 2u32 {
+        (a, one, neg_b)
+    } else if face == 3u32 {
+        (a, neg_one, b)
+    } else if face == 4u32 {
+        (a, b, one)
+    } else if face == 5u32 {
+        (neg_a, b, neg_one)
+    } else {
+        (zero, zero, zero)
     }
 }
 
@@ -170,12 +271,158 @@ pub fn native_rsx_rayleigh_mie_sky_batch(
 
     let g = mie_g
     let one_minus_g2 = 1.0f32 - g * g
+    let one_plus_g2 = 1.0f32 + g * g
     let two_g = 2.0f32 * g
     let beta_m = SKY_MIE_BETA
     let phase_const = SKY_RAYLEIGH_PHASE
     let four_pi = SKY_FOUR_PI
 
+    let zero_v = std.simd.f32x4.splat(0.0f32)
+    let one_v = std.simd.f32x4.splat(1.0f32)
+    let neg_one_v = std.simd.f32x4.splat(-1.0f32)
+    let sun_x_v = std.simd.f32x4.splat(sun_x)
+    let sun_y_v = std.simd.f32x4.splat(sun_y)
+    let sun_z_v = std.simd.f32x4.splat(sun_z)
+    let phase_const_v = std.simd.f32x4.splat(phase_const)
+    let one_plus_g2_v = std.simd.f32x4.splat(one_plus_g2)
+    let two_g_v = std.simd.f32x4.splat(two_g)
+    let one_minus_g2_v = std.simd.f32x4.splat(one_minus_g2)
+    let four_pi_v = std.simd.f32x4.splat(four_pi)
+    let airmass_offset_v = std.simd.f32x4.splat(SKY_AIRMASS_OFFSET)
+    let sun_int_v = std.simd.f32x4.splat(sun_intensity)
+    let beta_m_v = std.simd.f32x4.splat(beta_m)
+    let beta_r_v = std.simd.f32x4.splat(SKY_RAYLEIGH_BETA_R)
+    let beta_g_v = std.simd.f32x4.splat(SKY_RAYLEIGH_BETA_G)
+    let beta_b_v = std.simd.f32x4.splat(SKY_RAYLEIGH_BETA_B)
+
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let base = i * 3u64
+        let (vx, vy, vz) = sky_normalize_dir3_x4(
+            std.simd.f32x4.from_array([
+                view_dirs3[base],
+                view_dirs3[base + 3u64],
+                view_dirs3[base + 6u64],
+                view_dirs3[base + 9u64],
+            ]),
+            std.simd.f32x4.from_array([
+                view_dirs3[base + 1u64],
+                view_dirs3[base + 4u64],
+                view_dirs3[base + 7u64],
+                view_dirs3[base + 10u64],
+            ]),
+            std.simd.f32x4.from_array([
+                view_dirs3[base + 2u64],
+                view_dirs3[base + 5u64],
+                view_dirs3[base + 8u64],
+                view_dirs3[base + 11u64],
+            ]),
+        )
+        let nonzero = (vx != zero_v) | (vy != zero_v) | (vz != zero_v)
+
+        let cos_raw = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(vx, sun_x_v),
+                std.simd.f32x4.mul(vy, sun_y_v),
+            ),
+            std.simd.f32x4.mul(vz, sun_z_v),
+        )
+        let cos_t = std.simd.f32x4.min(
+            std.simd.f32x4.max(cos_raw, neg_one_v),
+            one_v,
+        )
+        let pr = std.simd.f32x4.mul(
+            phase_const_v,
+            std.simd.f32x4.add(one_v, std.simd.f32x4.mul(cos_t, cos_t)),
+        )
+        let mie_base = std.simd.f32x4.sub(
+            one_plus_g2_v,
+            std.simd.f32x4.mul(two_g_v, cos_t),
+        )
+        let mb = std.simd.f32x4.to_array(mie_base)
+        let pm_v = std.simd.f32x4.div(
+            one_minus_g2_v,
+            std.simd.f32x4.mul(
+                four_pi_v,
+                std.simd.f32x4.from_array([
+                    std.f32.pow(mb[0], 1.5f32),
+                    std.f32.pow(mb[1], 1.5f32),
+                    std.f32.pow(mb[2], 1.5f32),
+                    std.f32.pow(mb[3], 1.5f32),
+                ]),
+            ),
+        )
+
+        let zen = std.simd.f32x4.min(
+            std.simd.f32x4.max(vy, std.simd.f32x4.splat(SKY_ZENITH_MIN)),
+            one_v,
+        )
+        let airmass = std.simd.f32x4.div(
+            one_v,
+            std.simd.f32x4.add(zen, airmass_offset_v),
+        )
+        let am = std.simd.f32x4.to_array(airmass)
+        let trans_v = std.simd.f32x4.from_array([
+            1.0f32 - std.f32.exp(-am[0] * SKY_EXTINCTION_SCALE),
+            1.0f32 - std.f32.exp(-am[1] * SKY_EXTINCTION_SCALE),
+            1.0f32 - std.f32.exp(-am[2] * SKY_EXTINCTION_SCALE),
+            1.0f32 - std.f32.exp(-am[3] * SKY_EXTINCTION_SCALE),
+        ])
+        let scale = std.simd.f32x4.mul(sun_int_v, trans_v)
+
+        let r_v = std.simd.f32x4.mul(
+            scale,
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(beta_r_v, pr),
+                std.simd.f32x4.mul(beta_m_v, pm_v),
+            ),
+        )
+        let g_v = std.simd.f32x4.mul(
+            scale,
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(beta_g_v, pr),
+                std.simd.f32x4.mul(beta_m_v, pm_v),
+            ),
+        )
+        let b_v = std.simd.f32x4.mul(
+            scale,
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(beta_b_v, pr),
+                std.simd.f32x4.mul(beta_m_v, pm_v),
+            ),
+        )
+        let r_out = std.simd.f32x4.select(
+            nonzero,
+            sky_sanitize_radiance_x4(r_v),
+            zero_v,
+        )
+        let g_out = std.simd.f32x4.select(
+            nonzero,
+            sky_sanitize_radiance_x4(g_v),
+            zero_v,
+        )
+        let b_out = std.simd.f32x4.select(
+            nonzero,
+            sky_sanitize_radiance_x4(b_v),
+            zero_v,
+        )
+        let ra = std.simd.f32x4.to_array(r_out)
+        let ga = std.simd.f32x4.to_array(g_out)
+        let ba = std.simd.f32x4.to_array(b_out)
+        out_rgb3[base] = ra[0]
+        out_rgb3[base + 1u64] = ga[0]
+        out_rgb3[base + 2u64] = ba[0]
+        out_rgb3[base + 3u64] = ra[1]
+        out_rgb3[base + 4u64] = ga[1]
+        out_rgb3[base + 5u64] = ba[1]
+        out_rgb3[base + 6u64] = ra[2]
+        out_rgb3[base + 7u64] = ga[2]
+        out_rgb3[base + 8u64] = ba[2]
+        out_rgb3[base + 9u64] = ra[3]
+        out_rgb3[base + 10u64] = ga[3]
+        out_rgb3[base + 11u64] = ba[3]
+        i += 4u64
+    }
     while i < n {
         let base = i * 3u64
         let (vx, vy, vz) = sky_normalize_dir3(
@@ -197,7 +444,7 @@ pub fn native_rsx_rayleigh_mie_sky_batch(
             1.0f32,
         )
         let pr = phase_const * (1.0f32 + cos_t * cos_t)
-        let mie_base = 1.0f32 + g * g - two_g * cos_t
+        let mie_base = one_plus_g2 - two_g * cos_t
         let pm = one_minus_g2 /
             (four_pi * std.f32.pow(mie_base, 1.5f32))
 
@@ -258,7 +505,60 @@ pub fn native_rsx_cubemap_uv_to_dir_batch(
         return 0i32
     }
 
+    let zero_v = std.simd.f32x4.splat(0.0f32)
+    let one_v = std.simd.f32x4.splat(1.0f32)
+    let two_v = std.simd.f32x4.splat(2.0f32)
+    let inf_v = std.simd.f32x4.splat(std.f32.INFINITY)
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let ibase = i * 2u64
+        let u = std.simd.f32x4.from_array([
+            uv2[ibase],
+            uv2[ibase + 2u64],
+            uv2[ibase + 4u64],
+            uv2[ibase + 6u64],
+        ])
+        let v = std.simd.f32x4.from_array([
+            uv2[ibase + 1u64],
+            uv2[ibase + 3u64],
+            uv2[ibase + 5u64],
+            uv2[ibase + 7u64],
+        ])
+        let finite = (std.simd.f32x4.abs(u) < inf_v) &
+            (std.simd.f32x4.abs(v) < inf_v)
+        let uf = std.simd.f32x4.select(finite, u, zero_v)
+        let vf = std.simd.f32x4.select(finite, v, zero_v)
+        let a = std.simd.f32x4.sub(
+            std.simd.f32x4.mul(two_v, uf),
+            one_v,
+        )
+        let b = std.simd.f32x4.sub(
+            one_v,
+            std.simd.f32x4.mul(two_v, vf),
+        )
+        let (rx, ry, rz) = sky_cubemap_raw_dir_x4(face, a, b)
+        let (dx, dy, dz) = sky_normalize_dir3_x4(rx, ry, rz)
+        let dxo = std.simd.f32x4.select(finite, dx, zero_v)
+        let dyo = std.simd.f32x4.select(finite, dy, zero_v)
+        let dzo = std.simd.f32x4.select(finite, dz, zero_v)
+        let dxa = std.simd.f32x4.to_array(dxo)
+        let dya = std.simd.f32x4.to_array(dyo)
+        let dza = std.simd.f32x4.to_array(dzo)
+        let obase = i * 3u64
+        out_dir3[obase] = dxa[0]
+        out_dir3[obase + 1u64] = dya[0]
+        out_dir3[obase + 2u64] = dza[0]
+        out_dir3[obase + 3u64] = dxa[1]
+        out_dir3[obase + 4u64] = dya[1]
+        out_dir3[obase + 5u64] = dza[1]
+        out_dir3[obase + 6u64] = dxa[2]
+        out_dir3[obase + 7u64] = dya[2]
+        out_dir3[obase + 8u64] = dza[2]
+        out_dir3[obase + 9u64] = dxa[3]
+        out_dir3[obase + 10u64] = dya[3]
+        out_dir3[obase + 11u64] = dza[3]
+        i += 4u64
+    }
     while i < n {
         let ibase = i * 2u64
         let obase = i * 3u64
@@ -317,7 +617,80 @@ pub fn native_rsx_equirect_uv_to_dir_batch(
     }
 
     let two_pi = 2.0f32 * std.f32.PI
+    let zero_v = std.simd.f32x4.splat(0.0f32)
+    let half_v = std.simd.f32x4.splat(0.5f32)
+    let two_pi_v = std.simd.f32x4.splat(two_pi)
+    let pi_v = std.simd.f32x4.splat(std.f32.PI)
+    let inf_v = std.simd.f32x4.splat(std.f32.INFINITY)
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let ibase = i * 2u64
+        let u = std.simd.f32x4.from_array([
+            uv2[ibase],
+            uv2[ibase + 2u64],
+            uv2[ibase + 4u64],
+            uv2[ibase + 6u64],
+        ])
+        let v = std.simd.f32x4.from_array([
+            uv2[ibase + 1u64],
+            uv2[ibase + 3u64],
+            uv2[ibase + 5u64],
+            uv2[ibase + 7u64],
+        ])
+        let finite = (std.simd.f32x4.abs(u) < inf_v) &
+            (std.simd.f32x4.abs(v) < inf_v)
+        let uf = std.simd.f32x4.select(finite, u, zero_v)
+        let vf = std.simd.f32x4.select(finite, v, zero_v)
+        let phi = std.simd.f32x4.mul(
+            std.simd.f32x4.sub(uf, half_v),
+            two_pi_v,
+        )
+        let theta = std.simd.f32x4.mul(vf, pi_v)
+        let angles_ok = finite &
+            (std.simd.f32x4.abs(phi) < inf_v) &
+            (std.simd.f32x4.abs(theta) < inf_v)
+        let pa = std.simd.f32x4.to_array(phi)
+        let ta = std.simd.f32x4.to_array(theta)
+        let (st0, ct0) = std.f32.sin_cos(ta[0])
+        let (st1, ct1) = std.f32.sin_cos(ta[1])
+        let (st2, ct2) = std.f32.sin_cos(ta[2])
+        let (st3, ct3) = std.f32.sin_cos(ta[3])
+        let (sp0, cp0) = std.f32.sin_cos(pa[0])
+        let (sp1, cp1) = std.f32.sin_cos(pa[1])
+        let (sp2, cp2) = std.f32.sin_cos(pa[2])
+        let (sp3, cp3) = std.f32.sin_cos(pa[3])
+        let sin_t = std.simd.f32x4.from_array([st0, st1, st2, st3])
+        let cos_t = std.simd.f32x4.from_array([ct0, ct1, ct2, ct3])
+        let sin_p = std.simd.f32x4.from_array([sp0, sp1, sp2, sp3])
+        let cos_p = std.simd.f32x4.from_array([cp0, cp1, cp2, cp3])
+        let dx = std.simd.f32x4.mul(sin_t, sin_p)
+        let dy = cos_t
+        let dz = std.simd.f32x4.mul(sin_t, cos_p)
+        let result_ok = angles_ok &
+            (std.simd.f32x4.abs(dx) < inf_v) &
+            (std.simd.f32x4.abs(dy) < inf_v) &
+            (std.simd.f32x4.abs(dz) < inf_v)
+        let dxo = std.simd.f32x4.select(result_ok, dx, zero_v)
+        let dyo = std.simd.f32x4.select(result_ok, dy, zero_v)
+        let dzo = std.simd.f32x4.select(result_ok, dz, zero_v)
+        let dxa = std.simd.f32x4.to_array(dxo)
+        let dya = std.simd.f32x4.to_array(dyo)
+        let dza = std.simd.f32x4.to_array(dzo)
+        let obase = i * 3u64
+        out_dir3[obase] = dxa[0]
+        out_dir3[obase + 1u64] = dya[0]
+        out_dir3[obase + 2u64] = dza[0]
+        out_dir3[obase + 3u64] = dxa[1]
+        out_dir3[obase + 4u64] = dya[1]
+        out_dir3[obase + 5u64] = dza[1]
+        out_dir3[obase + 6u64] = dxa[2]
+        out_dir3[obase + 7u64] = dya[2]
+        out_dir3[obase + 8u64] = dza[2]
+        out_dir3[obase + 9u64] = dxa[3]
+        out_dir3[obase + 10u64] = dya[3]
+        out_dir3[obase + 11u64] = dza[3]
+        i += 4u64
+    }
     while i < n {
         let ibase = i * 2u64
         let obase = i * 3u64
@@ -339,10 +712,8 @@ pub fn native_rsx_equirect_uv_to_dir_batch(
             i += 1u64
             continue
         }
-        let sin_theta = std.f32.sin(theta)
-        let cos_theta = std.f32.cos(theta)
-        let sin_phi = std.f32.sin(phi)
-        let cos_phi = std.f32.cos(phi)
+        let (sin_theta, cos_theta) = std.f32.sin_cos(theta)
+        let (sin_phi, cos_phi) = std.f32.sin_cos(phi)
         let dx = sin_theta * sin_phi
         let dy = cos_theta
         let dz = sin_theta * cos_phi

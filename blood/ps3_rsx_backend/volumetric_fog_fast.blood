@@ -16,7 +16,7 @@ namespace ps3_rsx_backend
 // ============================================================================
 
 // Clamp one angle cosine into [-1, 1]; NaN is treated as 0 (isotropic).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn vfog_clamp_cos(v: f32) -> f32 {
     if std.f32.is_nan(v) {
@@ -27,7 +27,7 @@ priv fn vfog_clamp_cos(v: f32) -> f32 {
 }
 
 // Sanitize a transmittance value into [0, 1]; NaN degrades to fully fogged.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn vfog_clamp_trans(v: f32) -> f32 {
     if std.f32.is_nan(v) {
@@ -69,7 +69,35 @@ pub fn native_rsx_henyey_greenstein_batch(
         return -1i32
     }
 
+    let one_plus_g2 = 1.0f32 + g * g
+    let one_minus_g2 = 1.0f32 - g * g
+    let two_g = 2.0f32 * g
+    let zero_v = std.simd.f32x8.splat(0.0f32)
+    let one_plus_g2_v = std.simd.f32x8.splat(one_plus_g2)
+    let one_minus_g2_v = std.simd.f32x8.splat(one_minus_g2)
+    let two_g_v = std.simd.f32x8.splat(two_g)
+    let min_denom_v = std.simd.f32x8.splat(1.0e-6f32)
+    let four_pi_v = std.simd.f32x8.splat(12.5663706f32)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let raw = std.simd.f32x8.load_slice(cos_theta, i)
+        let clamped = std.simd.f32x8.clamp(raw, -1.0f32, 1.0f32)
+        let c = std.simd.f32x8.select(raw != raw, zero_v, clamped)
+        let denom_raw = std.simd.f32x8.sub(
+            one_plus_g2_v,
+            std.simd.f32x8.mul(two_g_v, c),
+        )
+        let denom = std.simd.f32x8.max(min_denom_v, denom_raw)
+        let phase = std.simd.f32x8.div(
+            one_minus_g2_v,
+            std.simd.f32x8.mul(
+                std.simd.f32x8.mul(four_pi_v, denom),
+                std.simd.f32x8.sqrt(denom),
+            ),
+        )
+        std.simd.f32x8.store_slice(phase, mut out_phase, i)
+        i += 8u64
+    }
     while i < n {
         let c = vfog_clamp_cos(cos_theta[i])
         let denom = std.f32.max(
@@ -128,7 +156,18 @@ pub fn native_rsx_height_fog_transmittance_batch(
         return -1i32
     }
     // Reject non-finite per-segment inputs before modifying the destination.
+    let inf_v = std.simd.f32x8.splat(std.f32.INFINITY)
     let check: u64 = 0u64
+    while check + 8u64 <= n {
+        let yv = std.simd.f32x8.load_slice(world_y, check)
+        let dv = std.simd.f32x8.load_slice(dist, check)
+        let ok = (std.simd.f32x8.abs(yv) < inf_v) &
+            (std.simd.f32x8.abs(dv) < inf_v)
+        if std.simd.boolx8.bitmask(ok) != 0xFFu32 {
+            return -1i32
+        }
+        check += 8u64
+    }
     while check < n {
         if !std.f32.is_finite(world_y[check]) ||
             !std.f32.is_finite(dist[check]) {
@@ -137,6 +176,8 @@ pub fn native_rsx_height_fog_transmittance_batch(
         check += 1u64
     }
 
+    let exp_cam = std.f32.exp(-height_falloff * cam_y)
+    let base_exp_cam = base_density * exp_cam
     let i: u64 = 0u64
     while i < n {
         let d = std.f32.max(0.0f32, dist[i])
@@ -150,7 +191,7 @@ pub fn native_rsx_height_fog_transmittance_batch(
         } else {
             std.f32.max(
                 0.0f32,
-                base_density * std.f32.exp(-height_falloff * cam_y) *
+                base_exp_cam *
                     ((1.0f32 - std.f32.exp(-t)) / t) * d,
             )
         }
@@ -199,44 +240,77 @@ pub fn native_rsx_froxel_integrate_column(
         return -1i32
     }
     // Reject non-finite inputs before modifying the destination.
+    let inf_v = std.simd.f32x8.splat(std.f32.INFINITY)
     let check: u64 = 0u64
+    while check + 8u64 <= n {
+        let dv = std.simd.f32x8.load_slice(slice_depths, check)
+        if std.simd.boolx8.bitmask(
+            std.simd.f32x8.abs(dv) < inf_v,
+        ) != 0xFFu32 {
+            return -1i32
+        }
+        check += 8u64
+    }
     while check < n {
         if !std.f32.is_finite(slice_depths[check]) {
             return -1i32
         }
-        let base = check * 4u64
-        if !std.f32.is_finite(in_scat_ext4[base]) ||
-            !std.f32.is_finite(in_scat_ext4[base + 1u64]) ||
-            !std.f32.is_finite(in_scat_ext4[base + 2u64]) ||
-            !std.f32.is_finite(in_scat_ext4[base + 3u64]) {
-            return -1i32
-        }
         check += 1u64
     }
+    let check4: u64 = 0u64
+    while check4 + 8u64 <= n4 {
+        let sv = std.simd.f32x8.load_slice(in_scat_ext4, check4)
+        if std.simd.boolx8.bitmask(
+            std.simd.f32x8.abs(sv) < inf_v,
+        ) != 0xFFu32 {
+            return -1i32
+        }
+        check4 += 8u64
+    }
+    while check4 < n4 {
+        if !std.f32.is_finite(in_scat_ext4[check4]) {
+            return -1i32
+        }
+        check4 += 1u64
+    }
 
-    let accum_r: f32 = 0.0f32
-    let accum_g: f32 = 0.0f32
-    let accum_b: f32 = 0.0f32
+    let mask_rgb = std.simd.boolx4.from_array([
+        true, true, true, false,
+    ])
+    let zero_v = std.simd.f32x4.splat(0.0f32)
+    let acc_v = zero_v
     let trans: f32 = 1.0f32
     let z: u64 = 0u64
     while z < n {
         let base = z * 4u64
         let step_len = std.f32.max(0.0f32, slice_depths[z])
-        let ext = std.f32.max(0.0f32, in_scat_ext4[base + 3u64])
+        let sv = std.simd.f32x4.load_slice(in_scat_ext4, base)
+        let ext = std.f32.max(
+            0.0f32,
+            std.simd.f32x4.lane(sv, 3u64),
+        )
         let slice_trans = std.f32.exp(-ext * step_len)
         let scat_int = if ext > 1.0e-5f32 {
             (1.0f32 - slice_trans) / ext
         } else {
             step_len
         }
-        accum_r = accum_r + trans * in_scat_ext4[base] * scat_int
-        accum_g = accum_g + trans * in_scat_ext4[base + 1u64] * scat_int
-        accum_b = accum_b + trans * in_scat_ext4[base + 2u64] * scat_int
+        let rgb_v = std.simd.f32x4.select(mask_rgb, sv, zero_v)
+        let contrib = std.simd.f32x4.mul(
+            std.simd.f32x4.mul(
+                std.simd.f32x4.splat(trans),
+                rgb_v,
+            ),
+            std.simd.f32x4.splat(scat_int),
+        )
+        acc_v = std.simd.f32x4.add(acc_v, contrib)
         trans = trans * slice_trans
-        out_accum_trans4[base] = accum_r
-        out_accum_trans4[base + 1u64] = accum_g
-        out_accum_trans4[base + 2u64] = accum_b
-        out_accum_trans4[base + 3u64] = trans
+        let out_v = std.simd.f32x4.select(
+            mask_rgb,
+            acc_v,
+            std.simd.f32x4.splat(trans),
+        )
+        std.simd.f32x4.store_slice(out_v, mut out_accum_trans4, base)
         z += 1u64
     }
     slice_count.to_i32()

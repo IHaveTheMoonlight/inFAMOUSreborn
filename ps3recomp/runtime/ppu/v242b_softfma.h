@@ -186,36 +186,25 @@ static V242B_ALWAYS_INLINE double v242b_fma(double a, double b, double c)
 }
 #else
 #if !V242B_HW_FMA
-static V242B_ALWAYS_INLINE int v242b__is_zero_pd(__m128d x)
+/* Cold half of the float FMA: exact float-midpoint results in RN (where the
+ * fast double add could double-round) and subnormal/underflow results (whose
+ * midpoint grid is not aligned to the double mantissa). Uses round-to-odd in
+ * double for RN; directed rounding composes, so those modes just use the
+ * caller-mode double add. */
+static V242B_NOINL float v242b__fmaf_slow(float a, float b, float c)
 {
-    const __m128i b = _mm_castpd_si128(x);
-    const __m128i lo = _mm_shuffle_epi32(b, _MM_SHUFFLE(1, 0, 1, 0));
-    const __m128i mag = _mm_and_si128(lo, _mm_set_epi32(0x7FFFFFFF, -1, 0x7FFFFFFF, -1));
-    return _mm_movemask_epi8(_mm_cmpeq_epi32(mag, _mm_setzero_si128())) == 0xFFFF;
-}
-#endif
-
-static V242B_ALWAYS_INLINE float v242b_fmaf(float a, float b, float c)
-{
-#if V242B_HW_FMA
-    return _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(a), _mm_set_ss(b), _mm_set_ss(c)));
-#else
     const unsigned csr = v242b__getcsr();
 #  if !defined(_MSC_VER) && (defined(__GNUC__) || defined(__clang__))
     /* Tie the FP conversions to the MXCSR read so the compiler cannot hoist
      * them across an intervening _mm_setcsr / v242b__setcsr. */
     __asm__ volatile("" : "+x"(a), "+x"(b), "+x"(c) : "r"(csr));
 #  endif
-    /* conversions + product in the caller's mode: DAZ applies to the float inputs; the product is exact */
     __m128d p  = _mm_mul_sd(_mm_cvtss_sd(_mm_setzero_pd(), _mm_set_ss(a)),
                             _mm_cvtss_sd(_mm_setzero_pd(), _mm_set_ss(b)));
     __m128d cd = _mm_cvtss_sd(_mm_setzero_pd(), _mm_set_ss(c));
-    if ((csr & 0x6000u) == 0x6000u)   /* RZ: RZ_float(RZ_double(x)) == RZ_float(x) */
+    if ((csr & 0x6000u) != 0u)   /* RD/RU/RZ: directed double rounding composes */
         return _mm_cvtss_f32(_mm_cvtsd_ss(_mm_setzero_ps(), _mm_add_sd(p, cd)));
 #  if !defined(_MSC_VER) && (defined(__GNUC__) || defined(__clang__))
-    /* Round-to-odd: do the add in RZ and restore the caller's mode with ordered
-     * intrinsics + compiler barriers so the compiler cannot move the add or the
-     * final conversion across the MXCSR mode switches. */
     const unsigned rzcsr = (csr & ~0x603Fu) | 0x6000u;
     v242b__setcsr(rzcsr);
     __asm__ volatile("" : "+x"(p), "+x"(cd) : "r"(rzcsr) : "memory");
@@ -225,14 +214,6 @@ static V242B_ALWAYS_INLINE float v242b_fmaf(float a, float b, float c)
     v242b__setcsr(csr);
     __asm__ volatile("" : "+x"(s) :: "memory");
     if (flags & 0x20u) s = _mm_castsi128_pd(_mm_or_si128(_mm_castpd_si128(s), _mm_cvtsi32_si128(1)));
-    /* RD: the RZ add produced +0 for an exact cancellation / opposite-sign zeros;
-     * IEEE FMA in RD returns -0 there unless both product and c are +0. */
-    if (V242B_UNLIKELY((csr & 0x6000u) == 0x2000u && v242b__is_zero_pd(s))) {
-        const __m128i sign = _mm_and_si128(
-            _mm_or_si128(_mm_castpd_si128(p), _mm_castpd_si128(cd)),
-            _mm_set_epi64x(0, (long long)0x8000000000000000ULL));
-        s = _mm_castsi128_pd(sign);
-    }
     return _mm_cvtss_f32(_mm_cvtsd_ss(_mm_setzero_ps(), s));
 #  else
     v242b__setcsr((csr & ~0x603Fu) | 0x6000u);   /* toward zero, flags cleared */
@@ -241,14 +222,34 @@ static V242B_ALWAYS_INLINE float v242b_fmaf(float a, float b, float c)
     const unsigned inexact = v242b__getcsr() & 0x20u;
     v242b__setcsr(csr);
     if (inexact) s = _mm_castsi128_pd(_mm_or_si128(_mm_castpd_si128(s), _mm_cvtsi32_si128(1)));
-    if (V242B_UNLIKELY((csr & 0x6000u) == 0x2000u && v242b__is_zero_pd(s))) {
-        const __m128i sign = _mm_and_si128(
-            _mm_or_si128(_mm_castpd_si128(p), _mm_castpd_si128(cd)),
-            _mm_set_epi64x(0, (long long)0x8000000000000000ULL));
-        s = _mm_castsi128_pd(sign);
-    }
     return _mm_cvtss_f32(_mm_cvtsd_ss(_mm_setzero_ps(), s));
 #  endif
+}
+#endif
+
+static V242B_ALWAYS_INLINE float v242b_fmaf(float a, float b, float c)
+{
+#if V242B_HW_FMA
+    return _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(a), _mm_set_ss(b), _mm_set_ss(c)));
+#else
+    /* Double precision has enough headroom (53 >= 2*24 + 2) that a caller-mode
+     * double add followed by the float conversion equals the single-rounded FMA
+     * except when the double sum lands exactly on a float midpoint (RN only)
+     * or in the float-subnormal range, where the midpoint grid shifts. Those
+     * rare cases take the outlined exact path above; no MXCSR switch on the
+     * common path. */
+    __m128d p  = _mm_mul_sd(_mm_cvtss_sd(_mm_setzero_pd(), _mm_set_ss(a)),
+                            _mm_cvtss_sd(_mm_setzero_pd(), _mm_set_ss(b)));
+    __m128d cd = _mm_cvtss_sd(_mm_setzero_pd(), _mm_set_ss(c));
+    __m128d s  = _mm_add_sd(p, cd);
+    uint64_t bits; memcpy(&bits, &s, sizeof(bits));
+    const uint64_t abits = bits & 0x7FFFFFFFFFFFFFFFull;
+    const unsigned exp = (unsigned)(abits >> 52);
+    if (V242B_UNLIKELY(abits != 0 &&
+                       (exp < 897u ||
+                        (exp < 2047u && (abits & 0x1FFFFFFFull) == 0x10000000ull))))
+        return v242b__fmaf_slow(a, b, c);
+    return _mm_cvtss_f32(_mm_cvtsd_ss(_mm_setzero_ps(), s));
 #endif
 }
 
@@ -346,7 +347,6 @@ static V242B_ALWAYS_INLINE double v242b_fma(double a, double b, double c)
 static V242B_NOINL double v242b_fma(double a, double b, double c)
 {
     const unsigned csr = v242b__getcsr();
-    const unsigned rc = (csr >> 13) & 3u;   /* 0 RN, 1 RD, 2 RU, 3 RZ */
     uint64_t ua, ub, uc;
     memcpy(&ua, &a, 8); memcpy(&ub, &b, 8); memcpy(&uc, &c, 8);
     if (V242B_UNLIKELY((csr & 0x40u) != 0)) {   /* DAZ: denormal inputs are zeros */
@@ -397,18 +397,17 @@ static V242B_NOINL double v242b_fma(double a, double b, double c)
       const int xs = p_ge_c ? xc : xp;
       const unsigned sl = p_ge_c ? sp : sc;
       const unsigned ss = p_ge_c ? sc : sp;
-      const int d = xl - xs;
+      const int d = xl - xs;   /* >= 0; d == 0 leaves S unchanged below */
       unsigned __int128 Ss = S;
-      if (d > 0) {
-          if (V242B_UNLIKELY(d >= 127)) Ss = 1;
-          else {
-              const unsigned __int128 lost = Ss & (((unsigned __int128)1 << d) - 1);
-              Ss = (Ss >> d) | (lost ? 1 : 0);
-          }
+      if (V242B_UNLIKELY(d >= 127)) Ss = 1;
+      else {
+          const unsigned __int128 lost = S & (((unsigned __int128)1 << d) - 1);
+          Ss = (S >> d) | (lost ? 1 : 0);
       }
       const unsigned __int128 smask = (unsigned __int128)0 - (unsigned __int128)(sl == ss);
       const unsigned __int128 addS = (Ss & smask) | ((0 - Ss) & ~smask);
       const unsigned __int128 R = L + addS;
+      const unsigned rc = (csr >> 13) & 3u;   /* 0 RN, 1 RD, 2 RU, 3 RZ */
       if (V242B_UNLIKELY(!R)) return (rc == 1) ? -0.0 : 0.0;   /* exact cancellation */
       const unsigned sign = sl;
       /* round-to-odd to a 63-bit significand: value = M * 2^E */

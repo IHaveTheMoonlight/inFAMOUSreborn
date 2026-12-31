@@ -1198,7 +1198,7 @@ extern "C" int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val)
         return __atomic_compare_exchange_n((uint32_t*)(vm_base + ea), &exp_raw, new_raw,
                                            0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
     ppu_context* self = g_active_ctx;
-    if (__builtin_expect(resv_diag() && self, 0)) resv_check_reg(self);
+    if (__builtin_expect(resv_diag() != 0, 0) && self) resv_check_reg(self);
     volatile LONG* L = resv_slot(ea);
     resv_lock(L);
     if (__builtin_expect(self && self->reserve_addr != (uint32_t)ea, 0)) { resv_unlock(L); return 0; }   /* reservation lost */
@@ -1222,7 +1222,7 @@ extern "C" int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val)
         if (ok) spu_coh_notify_write(ea32);
         spu_lockline_unlock_ea(ea32);
     }
-    if (__builtin_expect(ok && g_dep_trace_enabled, 0))
+    if (ok && __builtin_expect(g_dep_trace_enabled, 0))
         dep_note(ea32, expected, val, 4, self ? (uint32_t)self->lr : 0u, self ? (uint32_t)self->thread_id : 0u);
     if (ok) ppu_resv_break(ea);
     resv_unlock(L);
@@ -1243,32 +1243,33 @@ extern "C" int ppu_stdcx64(uint64_t ea, uint64_t expected, uint64_t val)
         return __atomic_compare_exchange_n((uint64_t*)(vm_base + ea), &exp_raw, new_raw,
                                            0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
     ppu_context* self = g_active_ctx;
-    if (resv_diag() && self) resv_check_reg(self);
+    if (__builtin_expect(resv_diag() != 0, 0) && self) resv_check_reg(self);
+    const uint32_t ea32 = (uint32_t)ea;
     volatile LONG* L = resv_slot(ea);   /* ea and ea+4 share a 16-byte-block slot */
     resv_lock(L);
-    if (self && self->reserve_addr != (uint32_t)ea) { resv_unlock(L); return 0; }
+    if (self && self->reserve_addr != ea32) { resv_unlock(L); return 0; }
     extern unsigned char s_coh_bitmap[];
-    const uint32_t coh_line = ((uint32_t)ea) >> 7;
+    const uint32_t coh_line = ea32 >> 7;
     const int coh = (s_coh_bitmap[coh_line >> 3] >> (coh_line & 7u)) & 1u;
-    if (coh) spu_lockline_lock_ea((uint32_t)ea);   /* v32d stripe */
+    if (__builtin_expect(coh, 0)) spu_lockline_lock_ea(ea32);   /* v32d stripe */
     int ok = __atomic_compare_exchange_n((uint64_t*)(vm_base + ea), &exp_raw, new_raw, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
-    if (coh) {
-        if (ok) spu_coh_notify_write((uint32_t)ea);
-        spu_lockline_unlock_ea((uint32_t)ea);
+    if (__builtin_expect(coh, 0)) {
+        if (ok) spu_coh_notify_write(ea32);
+        spu_lockline_unlock_ea(ea32);
     }
     if (ok && __builtin_expect(g_dep_trace_enabled, 0)) {   /* v31f DEP_TRACE: both halves */
         const uint32_t lr = self ? (uint32_t)self->lr : 0u;
         const uint32_t tid = self ? (uint32_t)self->thread_id : 0u;
-        dep_note((uint32_t)ea, (uint32_t)(expected >> 32), (uint32_t)(val >> 32), 4, lr, tid);
-        dep_note((uint32_t)ea + 4, (uint32_t)expected, (uint32_t)val, 4, lr, tid); }
+        dep_note(ea32, (uint32_t)(expected >> 32), (uint32_t)(val >> 32), 4, lr, tid);
+        dep_note(ea32 + 4, (uint32_t)expected, (uint32_t)val, 4, lr, tid); }
     if (ok) { ppu_resv_break(ea); ppu_resv_break(ea + 4); }  /* 8-byte store spans two words */
     resv_unlock(L);
-    if (ok && g_ww_lo && (uint32_t)ea + 4u >= g_ww_lo && (uint32_t)ea < g_ww_hi) {
+    if (__builtin_expect(ok && g_ww_lo && ea32 + 4u >= g_ww_lo && ea32 < g_ww_hi, 0)) {
         /* Report as two words: the watch window is word-granular, and a
          * doubleword CAS on a counter pair is exactly the case worth seeing. */
-        ppu_ww_note_atomic((uint32_t)ea,     (uint32_t)(val >> 32), 4,
+        ppu_ww_note_atomic(ea32,     (uint32_t)(val >> 32), 4,
                            __builtin_return_address(0));
-        ppu_ww_note_atomic((uint32_t)ea + 4, (uint32_t)val, 4,
+        ppu_ww_note_atomic(ea32 + 4, (uint32_t)val, 4,
                            __builtin_return_address(0));
     }
     return ok;
@@ -1961,7 +1962,7 @@ static PS3L_NOINLINE PS3L_COLD uint8_t vm_read8_cold(uint64_t a, void* ra)
 }
 uint8_t  vm_read8 (uint64_t a) {
     const uint32_t ea = (uint32_t)a;
-    if (__builtin_expect((uint64_t)ea + 1u <= g_vm_ldlim, 1)) return vm_base[ea];
+    if (__builtin_expect((uint64_t)ea < g_vm_ldlim, 1)) return vm_base[ea];
     return vm_read8_cold(a, __builtin_return_address(0));
 }
 static PS3L_NOINLINE PS3L_COLD uint16_t vm_read16_cold(uint64_t a, void* ra)
@@ -2128,10 +2129,11 @@ static PS3L_NOINLINE PS3L_COLD uint32_t vm_read32_cold(uint64_t a, void* ra)
 }
 uint32_t vm_read32(uint64_t a) {
     const uint32_t ea = (uint32_t)a;
-    if (__builtin_expect((uint64_t)ea + 4u <= g_vm_ld32lim &&
-                         ea != (VM_HLE_INJECT_BASE + 0x2008u), 1)) {
-        uint32_t fv; memcpy(&fv, vm_base + ea, 4);
-        return __builtin_bswap32(fv);
+    if (__builtin_expect((uint64_t)ea + 4u <= g_vm_ld32lim, 1)) {
+        if (__builtin_expect(ea != (VM_HLE_INJECT_BASE + 0x2008u), 1)) {
+            uint32_t fv; memcpy(&fv, vm_base + ea, 4);
+            return __builtin_bswap32(fv);
+        }
     }
     return vm_read32_cold(a, __builtin_return_address(0));
 }
@@ -2369,7 +2371,7 @@ static PS3L_NOINLINE PS3L_COLD void vm_write8_cold(uint64_t a, uint8_t v, void* 
 }
 void vm_write8 (uint64_t a, uint8_t  v) {
     const uint32_t ea = (uint32_t)a;
-    if (__builtin_expect((uint64_t)(uint32_t)(ea - 0x1000u) + 1u <= g_vm_stlim &&
+    if (__builtin_expect((uint64_t)(uint32_t)(ea - 0x1000u) < g_vm_stlim &&
                          !vm_coh_reserved(ea), 1)) {
         vm_base[ea] = v;
         return;
@@ -2434,16 +2436,18 @@ static PS3L_NOINLINE PS3L_COLD void vm_write32_observed(uint64_t a, uint32_t v, 
 }
 void vm_write32(uint64_t a, uint32_t v) {
     const uint32_t ea = (uint32_t)a;
-    if (__builtin_expect(ea - g_ppu_store_observer.begin < g_ppu_store_observer.size, 0)) {
+    if (__builtin_expect(g_ppu_store_observer.size != 0u &&
+                         ea - g_ppu_store_observer.begin < g_ppu_store_observer.size, 0)) {
         vm_write32_observed(a, v, __builtin_return_address(0));
         return;
     }
     if (__builtin_expect((uint64_t)(uint32_t)(ea - 0x1000u) + 4u <= g_vm_st32lim &&
-                         !vm_coh_reserved(ea) &&
-                         ea != (VM_HLE_INJECT_BASE + 0x2000u), 1)) {
-        const uint32_t rv = __builtin_bswap32(v);
-        __builtin_memcpy(vm_base + ea, &rv, 4);
-        return;
+                         !vm_coh_reserved(ea), 1)) {
+        if (__builtin_expect(ea != (VM_HLE_INJECT_BASE + 0x2000u), 1)) {
+            const uint32_t rv = __builtin_bswap32(v);
+            __builtin_memcpy(vm_base + ea, &rv, 4);
+            return;
+        }
     }
     vm_write32_cold(a, v, __builtin_return_address(0));
 }
@@ -5700,21 +5704,29 @@ extern "C" uint32_t ppu_load_elf(const char* path)
 }
 
 /* Resolve an OPD descriptor {u32 func, u32 toc}. */
-extern "C" int ppu_opd_resolve(uint32_t opd, uint32_t* code, uint32_t* toc)
+/* Cold half: uninitialised/slow accessor path or an OPD past the fast window.
+ * Outlined so the common path is a leaf with no caller-saved spill frame in
+ * either GCC or Clang (Clang otherwise pushed four registers before the
+ * single 64-bit load). */
+static PS3L_NOINLINE PS3L_COLD int ppu_opd_resolve_slow(uint32_t opd, uint32_t* code, uint32_t* toc)
 {
-    uint32_t c, t;
-    if (__builtin_expect((uint64_t)opd + 8u <= g_vm_ldlim, 1)) {
-        uint64_t raw; memcpy(&raw, vm_base + opd, 8);
-        const uint64_t v = __builtin_bswap64(raw);
-        c = (uint32_t)(v >> 32);
-        t = (uint32_t)v;
-    } else {
-        c = vm_read32(opd);
-        t = vm_read32(opd + 4u);
-    }
+    const uint32_t c = vm_read32(opd);
+    const uint32_t t = vm_read32(opd + 4u);
     if (code) *code = c;
     if (toc)  *toc  = t;
     return c != 0;
+}
+extern "C" int ppu_opd_resolve(uint32_t opd, uint32_t* code, uint32_t* toc)
+{
+    if (__builtin_expect((uint64_t)opd + 8u <= g_vm_ldlim, 1)) {
+        uint64_t raw; memcpy(&raw, vm_base + opd, 8);
+        const uint64_t v = __builtin_bswap64(raw);
+        const uint32_t c = (uint32_t)(v >> 32);
+        if (code) *code = c;
+        if (toc)  *toc  = (uint32_t)v;
+        return c != 0;
+    }
+    return ppu_opd_resolve_slow(opd, code, toc);
 }
 
 /* Run from an entry OPD: set up r1 (stack) + r2 (TOC) and dispatch the entry

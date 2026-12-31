@@ -12341,27 +12341,64 @@ typedef D3D12_ALIGN64 struct {
     u32 vb_byte_offset;
     u32 draw_count;     /* index_count if ib_kind >= 0, else vertex_count */
     u32 ib_first;       /* ib_off >> 2 */
-    u32 sref;
     u32 zmin_b;
     u32 zmax_b;
     u16 vp_x, vp_y, vp_w, vp_h;
-    s16 zs_slot;
-    s16 samp_tbl;       /* pre-clamped to [0, s_samp_n - 1] */
     u16 vb_stride;      /* pre-clamped to [16, 256] */
     u16 flags;
+    u16 samp_tbl;       /* pre-clamped to [0, s_samp_n - 1] */
+    u16 pad;
+    /* Hot small fields packed into one aligned 64-bit word (offset 56) so the
+     * record loop loads sref/ZS/RT/IB/VB-chunk/MRT slots with a single load. */
+    u8  sref;           /* guest stencil ref (0..255) */
+    s8  zs_slot;        /* depth target (-1 none, 0..MAX_ZS-1) */
     s8  rt_slot;        /* resolved target (-1 backbuffer, 0..MAX_OFF_RTS-1 OffRT) */
-    u8  vb_chunk;
     s8  ib_kind;        /* -1 non-indexed, 0 frame IB, 1/2 IC bank */
-    u8  pad;
+    u8  vb_chunk;
+    u8  mrt0, mrt1, mrt2;   /* optional MRT1..3 slots + 1 (0 = unbound) */
 } RmtRec;
 _Static_assert(sizeof(RmtRec) == 64, "RmtRec must be 64 bytes");
 _Static_assert(offsetof(RmtRec, zmax_b) == offsetof(RmtRec, zmin_b) + 4, "RmtRec zmin_b/zmax_b must be adjacent");
 _Static_assert(offsetof(RmtRec, vp_y) == offsetof(RmtRec, vp_x) + 2, "RmtRec vp_x/vp_y must be adjacent");
 _Static_assert(offsetof(RmtRec, vp_w) == offsetof(RmtRec, vp_x) + 4, "RmtRec vp_x/vp_w must be adjacent");
 _Static_assert(offsetof(RmtRec, vp_h) == offsetof(RmtRec, vp_x) + 6, "RmtRec vp_x/vp_h must be adjacent");
+_Static_assert(offsetof(RmtRec, sref) == 56, "RmtRec packed small fields must start at offset 56");
+_Static_assert(offsetof(RmtRec, mrt2) == 63, "RmtRec packed small fields must end at offset 63");
 _Static_assert(MAX_OFF_RTS <= 127, "RmtRec.rt_slot overflow");
-_Static_assert(SAMP_TBL_MAX <= 32767, "RmtRec.samp_tbl overflow");
+_Static_assert(MAX_OFF_RTS <= 254, "RmtRec.mrt slot+1 overflow");
+_Static_assert(MAX_ZS <= 127, "RmtRec.zs_slot overflow");
+_Static_assert(SAMP_TBL_MAX <= 65535, "RmtRec.samp_tbl overflow");
 _Static_assert(VP_MAX_CHUNKS < 255 && VC_CHUNK_ID < 256, "RmtRec.vb_chunk overflow");
+/* Record state key for RT0/ZETA/MRT1..3 (all byte values are slot+1, top 24 bits zero).
+ * The invalid sentinel (~0ull) can never collide with a valid key. */
+static inline u64 rmt_state_key(int want, int want_zs, u32 mrt_k)
+{
+    return (u64)(u32)(want + 1) | ((u64)(u32)(want_zs + 1) << 8) | ((u64)mrt_k << 16);
+}
+static inline u32 rmt_mrt_key(int m0, int m1, int m2)
+{
+    return (u32)(u32)(m0 + 1) | ((u32)(u32)(m1 + 1) << 8) | ((u32)(u32)(m2 + 1) << 16);
+}
+/* Extract the packed 8-byte small-field word (offset 56): all supported Windows
+ * targets are little-endian, so byte 0..7 = sref,zs,rt,ib_kind,vb_chunk,mrt0..2. */
+typedef struct {
+    u32 sref;
+    int zs_slot, rt_slot, ib_kind;
+    u32 vb_chunk, mrt_k;
+} RmtSmall;
+static inline RmtSmall rmt_small(const RmtRec* r)
+{
+    u64 sb;
+    memcpy(&sb, &r->sref, sizeof sb);
+    RmtSmall o;
+    o.sref = (u32)(sb & 0xFFu);
+    o.zs_slot = (int)(s8)((sb >> 8) & 0xFFu);
+    o.rt_slot = (int)(s8)((sb >> 16) & 0xFFu);
+    o.ib_kind = (int)(s8)((sb >> 24) & 0xFFu);
+    o.vb_chunk = (u32)((sb >> 32) & 0xFFu);
+    o.mrt_k = (u32)((sb >> 40) & 0xFFFFFFu);
+    return o;
+}
 
 typedef D3D12_ALIGN64 struct {
     D3D12_ALIGN64 u32 d0;
@@ -12486,7 +12523,8 @@ static inline void rmt_bar_push_zs(D3D12_RESOURCE_BARRIER* bars, UINT* nb,
     zs_st[i] = to;
 }
 
-static inline void rmt_rt_trans(ID3D12GraphicsCommandList* cl, D3D12_RESOURCE_STATES* rt_st,
+static inline void rmt_rt_trans(const ID3D12GraphicsCommandListVtbl* vt,
+                                ID3D12GraphicsCommandList* cl, D3D12_RESOURCE_STATES* rt_st,
                                 int slot, D3D12_RESOURCE_STATES to)
 {
     if (!s_d3d.off_rt[slot].res || rt_st[slot] == to) return;
@@ -12496,11 +12534,12 @@ static inline void rmt_rt_trans(ID3D12GraphicsCommandList* cl, D3D12_RESOURCE_ST
     b.Transition.StateBefore = rt_st[slot];
     b.Transition.StateAfter  = to;
     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    cl->lpVtbl->ResourceBarrier(cl, 1, &b);
+    vt->ResourceBarrier(cl, 1, &b);
     rt_st[slot] = to;
 }
 
-static inline void rmt_zs_trans(ID3D12GraphicsCommandList* cl, D3D12_RESOURCE_STATES* zs_st,
+static inline void rmt_zs_trans(const ID3D12GraphicsCommandListVtbl* vt,
+                                ID3D12GraphicsCommandList* cl, D3D12_RESOURCE_STATES* zs_st,
                                 int i, D3D12_RESOURCE_STATES to)
 {
     if (!s_zs[i].res || zs_st[i] == to) return;
@@ -12510,16 +12549,17 @@ static inline void rmt_zs_trans(ID3D12GraphicsCommandList* cl, D3D12_RESOURCE_ST
     b.Transition.StateBefore = zs_st[i];
     b.Transition.StateAfter  = to;
     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    cl->lpVtbl->ResourceBarrier(cl, 1, &b);
+    vt->ResourceBarrier(cl, 1, &b);
     zs_st[i] = to;
 }
 
-static inline void rmt_zs_init(ID3D12GraphicsCommandList* cl, D3D12_RESOURCE_STATES* zs_st,
+static inline void rmt_zs_init(const ID3D12GraphicsCommandListVtbl* vt,
+                               ID3D12GraphicsCommandList* cl, D3D12_RESOURCE_STATES* zs_st,
                                u8* zs_need_init, int i)
 {
     if (i < 0 || !zs_need_init[i]) return;
-    rmt_zs_trans(cl, zs_st, i, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-    cl->lpVtbl->ClearDepthStencilView(cl, zs_dsv(i),
+    rmt_zs_trans(vt, cl, zs_st, i, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    vt->ClearDepthStencilView(cl, zs_dsv(i),
         D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, NULL);
     zs_need_init[i] = 0;
 }
@@ -12528,6 +12568,10 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
 {
     ID3D12GraphicsCommandList* const cl = jb->cl;
     ID3D12GraphicsCommandList1* const cl1 = jb->cl1;
+    /* COM vtables are immutable for the lifetime of the command list; caching
+     * them avoids reloading cl->lpVtbl before every emitted call. */
+    const ID3D12GraphicsCommandListVtbl* const clvt = cl->lpVtbl;
+    const ID3D12GraphicsCommandList1Vtbl* const cl1vt = cl1 ? cl1->lpVtbl : NULL;
     D3D12_RESOURCE_STATES* const rt_st = jb->rt_st;
     D3D12_RESOURCE_STATES* const fb_st = jb->fb_st;
     D3D12_RESOURCE_STATES* const zs_st = jb->zs_st;
@@ -12577,6 +12621,8 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                      jb->is_first ? -1 : jb->init_cur_m[2] };
     int cur_zs = jb->is_first ? -1 : jb->init_cur_zs;
     int need_rt_bind = !jb->is_first;
+    u64 cur_rkey = need_rt_bind ? ~0ull
+                 : rmt_state_key(cur_rt, cur_zs, rmt_mrt_key(cur_m[0], cur_m[1], cur_m[2]));
     int lsk_prev = jb->init_lsk_prev;
     int lsk_prev_zs = jb->init_lsk_prev_zs;
     int vp_memo_rt = -100, vp_memo_rtoff = 0;   /* -100 = invalid (cur_rt is always >= -99) */
@@ -12603,6 +12649,7 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
     const int mdi_on = s_mdi_on;
     const int bt_on = s_bt_on;
     const int lsk_on = s_lsk_stk != 0;   /* set in prepass before recording starts; per-draw global load was pure overhead */
+    ID3D12CommandSignature* const mdi_sig = s_mdi_sig;
     ID3D12Resource* const mdi_buf = mdi_on ? s_mdi_buf[sh->fi] : NULL;
     D3D12_DRAW_INDEXED_ARGUMENTS* const mdi_args = mdi_on ? s_mdi_map[sh->fi] : NULL;
     u32 mdi_cursor = jb->d0;
@@ -12615,10 +12662,10 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
 #define RMT_FLUSH_MDI() do { \
     if (__builtin_expect(mdi_run_len != 0u, 0)) { \
         if (mdi_run_len == 1u) { \
-            cl->lpVtbl->DrawIndexedInstanced(cl, mdi_first.IndexCountPerInstance, 1u, \
+            clvt->DrawIndexedInstanced(cl, mdi_first.IndexCountPerInstance, 1u, \
                 mdi_first.StartIndexLocation, mdi_first.BaseVertexLocation, mdi_first.StartInstanceLocation); \
         } else { \
-            cl->lpVtbl->ExecuteIndirect(cl, s_mdi_sig, mdi_run_len, mdi_buf, \
+            clvt->ExecuteIndirect(cl, mdi_sig, mdi_run_len, mdi_buf, \
                 (UINT64)mdi_run_start * sizeof(D3D12_DRAW_INDEXED_ARGUMENTS), NULL, 0); \
             mdi_cursor += mdi_run_len; \
             if (telem_on) st_mdi_batches++; \
@@ -12640,7 +12687,7 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
          * Works for BOTH mdi_on==1 (ExecuteIndirect) and mdi_on==0 (native Windows/NVIDIA direct cbuffer(b0) path). */
         if (__builtin_expect((f & RMTF_BATCH_CONT) && bc_ok, 1)) {
             const u32 run_d0 = d;
-            if (mdi_on) {
+            if (__builtin_expect(mdi_on, 1)) {
                 if (__builtin_expect(mdi_run_len == 1u, 0)) {
                     mdi_run_start = mdi_cursor;
                     mdi_dst = mdi_args + mdi_run_start;
@@ -12648,7 +12695,7 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                 }
                 D3D12_DRAW_INDEXED_ARGUMENTS* dst = mdi_dst;
                 u32 rlen = mdi_run_len;
-                if (bt_on) {
+                if (__builtin_expect(bt_on, 1)) {
                     do {
                         /* No per-draw prefetch here: records stream sequentially (HW prefetcher
                          * covers it) and the run head was prefetched by the outer loop. */
@@ -12671,12 +12718,12 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                 do {
                     const RmtRec* const rr = &s_rmt_recs[d];
                     if (rr->vcb_slot != cur_vcb_slot) {
-                        cl->lpVtbl->SetGraphicsRootConstantBufferView(cl, 0,
+                        clvt->SetGraphicsRootConstantBufferView(cl, 0,
                             vcb_frame_base + (u64)rr->vcb_slot * VP_CB_STRIDE);
                         cur_vcb_slot = rr->vcb_slot;
                         st_vcb++;
                     }
-                    cl->lpVtbl->DrawIndexedInstanced(cl, rr->draw_count, 1, rr->ib_first, 0, 0);
+                    clvt->DrawIndexedInstanced(cl, rr->draw_count, 1, rr->ib_first, 0, 0);
                     d++;
                 } while (d < d_end && (s_rmt_recs[d].flags & RMTF_BATCH_CONT));
             }
@@ -12693,8 +12740,9 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
         }
         if (__builtin_expect(!(f & RMTF_VP), 0)) { bc_ok = 0; continue; }
 
-        const int want_zs = (int)r->zs_slot;
-        const int want = (int)r->rt_slot;
+        const RmtSmall rs = rmt_small(r);
+        const int want_zs = rs.zs_slot;
+        const int want = rs.rt_slot;
 
         if (__builtin_expect((f & RMTF_SLOW) != 0, 0)) {
             const D3D12DrawRecord* dr = &sh->draws[d];
@@ -12705,37 +12753,37 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                     RMT_FLUSH_MDI();
                     if (s_zconv_pso && s_d3d.off_rt[crt].res) {
                         zconv_cnt++;
-                        rmt_zs_init(cl, zs_st, zs_need_init, zi);
+                        rmt_zs_init(clvt, cl, zs_st, zs_need_init, zi);
                         {
                             D3D12_RESOURCE_BARRIER b[2];
                             UINT nb = 0;
                             rmt_bar_push_zs(b, &nb, zs_st, zi, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                             rmt_bar_push_rt(b, &nb, rt_st, crt, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                            if (nb) cl->lpVtbl->ResourceBarrier(cl, nb, b);
+                            if (nb) clvt->ResourceBarrier(cl, nb, b);
                         }
                         D3D12_CPU_DESCRIPTOR_HANDLE rtv = off_rt_rtv(crt);
-                        cl->lpVtbl->OMSetRenderTargets(cl, 1, &rtv, FALSE, NULL);
+                        clvt->OMSetRenderTargets(cl, 1, &rtv, FALSE, NULL);
                         D3D12_VIEWPORT zvp = {0, 0, (float)s_zs[zi].w, (float)s_zs[zi].h, 0.0f, 1.0f};
                         D3D12_RECT zsc = {0, 0, (LONG)s_zs[zi].w, (LONG)s_zs[zi].h};
-                        cl->lpVtbl->RSSetViewports(cl, 1, &zvp); bound_vp = zvp;
-                        cl->lpVtbl->RSSetScissorRects(cl, 1, &zsc); bound_sc = zsc;
+                        clvt->RSSetViewports(cl, 1, &zvp); bound_vp = zvp;
+                        clvt->RSSetScissorRects(cl, 1, &zsc); bound_sc = zsc;
                         bound_rect_valid = 1;
-                        if (s_zconv_pso != bound_pso) { cl->lpVtbl->SetPipelineState(cl, s_zconv_pso); bound_pso = s_zconv_pso; }
+                        if (s_zconv_pso != bound_pso) { clvt->SetPipelineState(cl, s_zconv_pso); bound_pso = s_zconv_pso; }
                         D3D12_GPU_DESCRIPTOR_HANDLE zg = sh->gh_base;
                         zg.ptr += (u64)(ZS_SRV_BASE + (u32)zi * RSX_D3D_TEX_UNITS) * s_d3d.srv_inc;
-                        cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 1, zg);
-                        cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
+                        clvt->SetGraphicsRootDescriptorTable(cl, 1, zg);
+                        clvt->DrawInstanced(cl, 3, 1, 0, 0);
                         {
                             D3D12_RESOURCE_BARRIER b[2];
                             UINT nb = 0;
                             rmt_bar_push_zs(b, &nb, zs_st, zi, D3D12_RESOURCE_STATE_DEPTH_WRITE);
                             rmt_bar_push_rt(b, &nb, rt_st, crt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                            if (nb) cl->lpVtbl->ResourceBarrier(cl, nb, b);
+                            if (nb) clvt->ResourceBarrier(cl, nb, b);
                         }
                         zs_dirty[zi] = 0;
                     }
                     cur_rt = -99; cur_zs = -2; cur_srv_src = 0xFFFFFFFFu; vp_memo_rt = -100;
-                    need_rt_bind = 0;
+                    cur_rkey = ~0ull; need_rt_bind = 0;
                 }
             }
 
@@ -12744,27 +12792,27 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                 if (lsk_c && want_zs >= 0 && !(lsk_prev && lsk_prev_zs == want_zs)) {
                     RMT_FLUSH_MDI();
                     if (s_zs[want_zs].res) {
-                        rmt_zs_trans(cl, zs_st, want_zs, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                        rmt_zs_trans(clvt, cl, zs_st, want_zs, D3D12_RESOURCE_STATE_DEPTH_WRITE);
                         if (zs_need_init[want_zs]) lsk_marked[want_zs] = 0;
-                        rmt_zs_init(cl, zs_st, zs_need_init, want_zs);
+                        rmt_zs_init(clvt, cl, zs_st, zs_need_init, want_zs);
                         const int add = lsk_marked[want_zs] ? 1 : 0;
                         ID3D12PipelineState* lp = s_lsk_mark_pso[add];
                         if (lp) {
                             D3D12_CPU_DESCRIPTOR_HANDLE ldsv = zs_dsv(want_zs);
-                            cl->lpVtbl->OMSetRenderTargets(cl, 0, NULL, FALSE, &ldsv);
+                            clvt->OMSetRenderTargets(cl, 0, NULL, FALSE, &ldsv);
                             D3D12_VIEWPORT lvp = {0, 0, (float)s_zs[want_zs].w, (float)s_zs[want_zs].h, 0.0f, 1.0f};
                             D3D12_RECT lsc = {0, 0, (LONG)s_zs[want_zs].w, (LONG)s_zs[want_zs].h};
-                            cl->lpVtbl->RSSetViewports(cl, 1, &lvp); bound_vp = lvp;
-                            cl->lpVtbl->RSSetScissorRects(cl, 1, &lsc); bound_sc = lsc;
+                            clvt->RSSetViewports(cl, 1, &lvp); bound_vp = lvp;
+                            clvt->RSSetScissorRects(cl, 1, &lsc); bound_sc = lsc;
                             bound_rect_valid = 1;
-                            if (lp != bound_pso) { cl->lpVtbl->SetPipelineState(cl, lp); bound_pso = lp; }
-                            cl->lpVtbl->OMSetStencilRef(cl, LSK_BIT);
-                            cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
+                            if (lp != bound_pso) { clvt->SetPipelineState(cl, lp); bound_pso = lp; }
+                            clvt->OMSetStencilRef(cl, LSK_BIT);
+                            clvt->DrawInstanced(cl, 3, 1, 0, 0);
                             lsk_marked[want_zs] = 1;
                         }
                     }
                     cur_rt = -99; cur_zs = -2; cur_sref = 0xFFFFFFFFu; vp_memo_rt = -100;
-                    need_rt_bind = 0;
+                    cur_rkey = ~0ull; need_rt_bind = 0;
                 }
                 lsk_prev = lsk_c; lsk_prev_zs = want_zs;
             }
@@ -12778,17 +12826,13 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
         }
         if (want >= 0) { last_drawn_slot = want; last_drawn_idx = d; }
 
-        int wm0 = -1, wm1 = -1, wm2 = -1;
-        if (__builtin_expect((f & RMTF_MRT) != 0, 0)) {
-            const D3D12DrawRecord* dr = &sh->draws[d];
-            wm0 = dr->rt_mrt[0] ? dr->mrt_slot[0] : -1;
-            wm1 = dr->rt_mrt[1] ? dr->mrt_slot[1] : -1;
-            wm2 = dr->rt_mrt[2] ? dr->mrt_slot[2] : -1;
-        }
-
+        const u32 mrt_k = rs.mrt_k;
+        const u64 rkey = rmt_state_key(want, want_zs, mrt_k);
         int st_state_chg = 0;
-        if (__builtin_expect(need_rt_bind || want != cur_rt || wm0 != cur_m[0] ||
-                             wm1 != cur_m[1] || wm2 != cur_m[2] || want_zs != cur_zs, 0)) {
+        if (__builtin_expect(need_rt_bind || rkey != cur_rkey, 0)) {
+            const int wm0 = (int)(mrt_k & 0xFFu) - 1;
+            const int wm1 = (int)((mrt_k >> 8) & 0xFFu) - 1;
+            const int wm2 = (int)((mrt_k >> 16) & 0xFFu) - 1;
             RMT_FLUSH_MDI();
             st_state_chg = 1;
             const int clear_shared_dsv = (want_zs < 0 && want_zs != cur_zs);
@@ -12811,22 +12855,23 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                 rmt_bar_push_rt(rb, &nrb, rt_st, wma[_m], D3D12_RESOURCE_STATE_RENDER_TARGET);
                 rh[nrt++] = off_rt_rtv(wma[_m]);
             }
-            if (nrb) cl->lpVtbl->ResourceBarrier(cl, nrb, rb);
+            if (nrb) clvt->ResourceBarrier(cl, nrb, rb);
             if (want_zs >= 0 && zs_need_init[want_zs]) {
-                cl->lpVtbl->ClearDepthStencilView(cl, dsv_use,
+                clvt->ClearDepthStencilView(cl, dsv_use,
                     D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, NULL);
                 zs_need_init[want_zs] = 0;
             }
-            cl->lpVtbl->OMSetRenderTargets(cl, nrt, rh, FALSE, &dsv_use);
+            clvt->OMSetRenderTargets(cl, nrt, rh, FALSE, &dsv_use);
             /* Viewport/scissor deferred to the next non-clear draw (clears ignore them,
              * and draws set their own guest rect / zmin..zmax immediately after). */
             vp_memo_rt = -100;
             if (clear_shared_dsv)
-                cl->lpVtbl->ClearDepthStencilView(cl, sh->dsv_handle,
+                clvt->ClearDepthStencilView(cl, sh->dsv_handle,
                     D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, NULL);
             cur_zs = want_zs;
             cur_rt = want;
             cur_m[0] = wm0; cur_m[1] = wm1; cur_m[2] = wm2;
+            cur_rkey = rkey;
             need_rt_bind = 0;
         }
 
@@ -12838,8 +12883,8 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                 D3D12_CLEAR_FLAGS cf = (D3D12_CLEAR_FLAGS)0;
                 if (dr->clr_mask & 1u) cf |= D3D12_CLEAR_FLAG_DEPTH;
                 if (dr->clr_mask & 2u) cf |= D3D12_CLEAR_FLAG_STENCIL;
-                rmt_zs_trans(cl, zs_st, want_zs, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-                cl->lpVtbl->ClearDepthStencilView(cl, zs_dsv(want_zs),
+                rmt_zs_trans(clvt, cl, zs_st, want_zs, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                clvt->ClearDepthStencilView(cl, zs_dsv(want_zs),
                     cf, dr->clr_depth, (UINT8)dr->clr_stencil, 0, NULL);
                 zs_need_init[want_zs] = 0;
                 zs_dirty[want_zs] = 1;
@@ -12848,10 +12893,10 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
             }
             if (dr->is_clear == 2 || !(dr->clr_mask & 0xF0u)) continue;
             D3D12_CPU_DESCRIPTOR_HANDLE rh = (cur_rt >= 0) ? off_rt_rtv(cur_rt) : sh->rtv_handle;
-            cl->lpVtbl->ClearRenderTargetView(cl, rh, dr->cc, 0, NULL);
+            clvt->ClearRenderTargetView(cl, rh, dr->cc, 0, NULL);
             for (int _m = 0; _m < 3; _m++)
                 if (cur_m[_m] >= 0)
-                    cl->lpVtbl->ClearRenderTargetView(cl, off_rt_rtv(cur_m[_m]), dr->cc, 0, NULL);
+                    clvt->ClearRenderTargetView(cl, off_rt_rtv(cur_m[_m]), dr->cc, 0, NULL);
             continue;
         }
 
@@ -12864,14 +12909,14 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                 if (mn > mx) { float t = mn; mn = mx; mx = t; }
                 if (!bound_db_valid || bound_dbmin != mn || bound_dbmax != mx) {
                     RMT_FLUSH_MDI();
-                    cl1->lpVtbl->OMSetDepthBounds(cl1, mn, mx);
+                    cl1vt->OMSetDepthBounds(cl1, mn, mx);
                     bound_dbmin = mn; bound_dbmax = mx; bound_db_valid = 1;
                 }
             }
         }
-        if (r->pso != bound_pso) {
+        if (__builtin_expect(r->pso != bound_pso, 0)) {
             RMT_FLUSH_MDI();
-            cl->lpVtbl->SetPipelineState(cl, r->pso);
+            clvt->SetPipelineState(cl, r->pso);
             bound_pso = r->pso;
             st_pso++; st_state_chg = 1;
         }
@@ -12922,13 +12967,13 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                                   (LONG)(dvp.TopLeftY + dvp.Height)};
                 if (!bound_rect_valid || !vp_bits_eq(&bound_vp, &dvp)) {
                     RMT_FLUSH_MDI();
-                    cl->lpVtbl->RSSetViewports(cl, 1, &dvp); bound_vp = dvp;
+                    clvt->RSSetViewports(cl, 1, &dvp); bound_vp = dvp;
                     st_state_chg = 1;
                 }
                 if (!bound_rect_valid || bound_sc.left != dsc.left || bound_sc.top != dsc.top ||
                     bound_sc.right != dsc.right || bound_sc.bottom != dsc.bottom) {
                     RMT_FLUSH_MDI();
-                    cl->lpVtbl->RSSetScissorRects(cl, 1, &dsc); bound_sc = dsc;
+                    clvt->RSSetScissorRects(cl, 1, &dsc); bound_sc = dsc;
                     st_state_chg = 1;
                 }
                 bound_rect_valid = 1;
@@ -12951,7 +12996,7 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                 for (int _u = 0; _u < 4; _u++) {
                     int zi = dr->shz[_u];
                     if (!((dr->shkey >> _u) & 1u) || zi < 0 || zi == cur_zs || !s_zs[zi].res) continue;
-                    if (zs_need_init[zi]) rmt_zs_init(cl, zs_st, zs_need_init, zi);
+                    if (zs_need_init[zi]) rmt_zs_init(clvt, cl, zs_st, zs_need_init, zi);
                     rmt_bar_push_zs(psrb, &npsrb, zs_st, zi, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 }
             }
@@ -12992,11 +13037,11 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                                     bar_set_transition(&fbb[nfbb++], rto->feedback, fb_st[rt], D3D12_RESOURCE_STATE_COPY_DEST);
                                     fb_st[rt] = D3D12_RESOURCE_STATE_COPY_DEST;
                                 }
-                                if (nfbb) cl->lpVtbl->ResourceBarrier(cl, nfbb, fbb);
-                                cl->lpVtbl->CopyResource(cl, rto->feedback, rto->res);
+                                if (nfbb) clvt->ResourceBarrier(cl, nfbb, fbb);
+                                clvt->CopyResource(cl, rto->feedback, rto->res);
                                 bar_set_transition(&fbb[0], rto->feedback, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                                 bar_set_transition(&fbb[1], rto->res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                                cl->lpVtbl->ResourceBarrier(cl, 2, fbb);
+                                clvt->ResourceBarrier(cl, 2, fbb);
                                 fb_st[rt] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
                                 rt_st[rt] = D3D12_RESOURCE_STATE_RENDER_TARGET;
                             }
@@ -13006,50 +13051,50 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                     }
                 }
             }
-            if (npsrb) cl->lpVtbl->ResourceBarrier(cl, npsrb, psrb);
+            if (npsrb) clvt->ResourceBarrier(cl, npsrb, psrb);
         }
-        if (!(f & RMTF_BTEX) && r->srv_src != cur_srv_src) {
+        if (__builtin_expect(!(f & RMTF_BTEX) && r->srv_src != cur_srv_src, 1)) {
             RMT_FLUSH_MDI();
             D3D12_GPU_DESCRIPTOR_HANDLE gh = { srv_frame_base + (u64)r->srv_src * srv_step };
-            cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 1, gh);
+            clvt->SetGraphicsRootDescriptorTable(cl, 1, gh);
             cur_srv_src = r->srv_src;
             st_srv++; st_state_chg = 1;
         }
-        if (has_samp && (int)r->samp_tbl != cur_samp) {
+        if (__builtin_expect(has_samp && (int)r->samp_tbl != cur_samp, 0)) {
             RMT_FLUSH_MDI();
             const int st_ = (int)r->samp_tbl;
             D3D12_GPU_DESCRIPTOR_HANDLE sh_ = { sh->samp_base.ptr + (u64)s_samp_off[st_] * samp_inc };
-            cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 3, sh_);
+            clvt->SetGraphicsRootDescriptorTable(cl, 3, sh_);
             cur_samp = st_;
             st_samp++; st_state_chg = 1;
         }
-        if (!mdi_on && r->vcb_slot != cur_vcb_slot) {
-            cl->lpVtbl->SetGraphicsRootConstantBufferView(cl, 0,
+        if (__builtin_expect(!mdi_on, 0) && r->vcb_slot != cur_vcb_slot) {
+            clvt->SetGraphicsRootConstantBufferView(cl, 0,
                 vcb_frame_base + (u64)r->vcb_slot * VP_CB_STRIDE);
             cur_vcb_slot = r->vcb_slot;
             st_vcb++;
         }
-        if (!(f & RMTF_BTEX) && has_fcb && r->fcb_slot != cur_fcb_slot) {
+        if (__builtin_expect(has_fcb && !(f & RMTF_BTEX) && r->fcb_slot != cur_fcb_slot, 0)) {
             RMT_FLUSH_MDI();
-            cl->lpVtbl->SetGraphicsRootConstantBufferView(cl, 2,
+            clvt->SetGraphicsRootConstantBufferView(cl, 2,
                 fcb_frame_base + (u64)r->fcb_slot * VP_FPCB_STRIDE);
             cur_fcb_slot = r->fcb_slot;
             st_fcb++;
         }
         u32 vbase = 0;
         const u32 vb_stride = (u32)r->vb_stride;
-        if (__builtin_expect(r->vb_chunk == VC_CHUNK_ID, 1)) {
+        if (__builtin_expect(rs.vb_chunk == VC_CHUNK_ID, 1)) {
             if (__builtin_expect(vc_gpu_va != 0 &&
                 (cur_vb_chunk != VC_CHUNK_ID || cur_vb_stride != vb_stride), 0)) {
                 RMT_FLUSH_MDI();
                 D3D12_VERTEX_BUFFER_VIEW vbv = { vc_gpu_va, vc_size, vb_stride };
-                cl->lpVtbl->IASetVertexBuffers(cl, 0, 1, &vbv);
+                clvt->IASetVertexBuffers(cl, 0, 1, &vbv);
                 cur_vb_chunk = VC_CHUNK_ID; cur_vb_stride = vb_stride;
                 cur_vb_loc = vc_gpu_va; cur_vb_size = vc_size;
                 st_vb++; st_state_chg = 1;
             }
         } else {
-            const u32 vck = r->vb_chunk < VP_MAX_CHUNKS ? r->vb_chunk : 0;
+            const u32 vck = rs.vb_chunk < VP_MAX_CHUNKS ? rs.vb_chunk : 0;
             const u64 cva = sh->vpc_gpu_va[vck];
             const u32 vbo = r->vb_byte_offset;
             if (__builtin_expect(cva != 0 && vbo < vp_buf_bytes, 1)) {
@@ -13069,24 +13114,24 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                 if (loc != cur_vb_loc || vb_stride != cur_vb_stride || sz != cur_vb_size) {
                     RMT_FLUSH_MDI();
                     D3D12_VERTEX_BUFFER_VIEW vbv = { loc, sz, vb_stride };
-                    cl->lpVtbl->IASetVertexBuffers(cl, 0, 1, &vbv);
+                    clvt->IASetVertexBuffers(cl, 0, 1, &vbv);
                     cur_vb_chunk = (u8)vck; cur_vb_stride = vb_stride;
                     cur_vb_loc = loc; cur_vb_size = sz;
                     st_vb++; st_state_chg = 1;
                 }
             }
         }
-        if (__builtin_expect(r->sref != cur_sref, 0)) {
+        if (__builtin_expect(rs.sref != cur_sref, 0)) {
             RMT_FLUSH_MDI();
-            cl->lpVtbl->OMSetStencilRef(cl, r->sref);
-            cur_sref = r->sref;
+            cur_sref = rs.sref;
+            clvt->OMSetStencilRef(cl, cur_sref);
             st_state_chg = 1;
         }
-        const int ib_kind = (int)r->ib_kind;
+        const int ib_kind = rs.ib_kind;
         if (__builtin_expect(ib_kind >= 0, 1)) {
             if (__builtin_expect(cur_ib_kind != ib_kind, 0)) {
                 RMT_FLUSH_MDI();
-                cl->lpVtbl->IASetIndexBuffer(cl, ib_kind == 0 ? &sh->fibv : &sh->icbv[ib_kind - 1]);
+                clvt->IASetIndexBuffer(cl, ib_kind == 0 ? &sh->fibv : &sh->icbv[ib_kind - 1]);
                 cur_ib_kind = ib_kind;
                 st_ib++; st_state_chg = 1;
             }
@@ -13110,23 +13155,23 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                     rmt_mdi_write_vbase(mdi_dst++, r, (INT)vbase, sinst);
                     mdi_run_len++;
                 }
-                bc_ok = (vc_gpu_va != 0 && r->vb_chunk == VC_CHUNK_ID &&
+                bc_ok = (vc_gpu_va != 0 && rs.vb_chunk == VC_CHUNK_ID &&
                          !(f & (RMTF_SLOW | RMTF_CLEAR | RMTF_FULL_VP |
                                 RMTF_DB | RMTF_SHKEY | RMTF_TEX_RT | RMTF_PSO_NEG)));
             } else {
                 RMT_FLUSH_MDI();
                 const UINT sinst = bt_on ? d : (mdi_on ? r->vcb_slot : 0u);
-                cl->lpVtbl->DrawIndexedInstanced(cl, r->draw_count, 1, r->ib_first, (INT)vbase, sinst);
+                clvt->DrawIndexedInstanced(cl, r->draw_count, 1, r->ib_first, (INT)vbase, sinst);
                 if (telem_on) st_exec_calls++;
                 /* v166 signed blend pass N (pre-resolved in rmt_plan_chunks) */
                 if (__builtin_expect((f & RMTF_PSO_NEG) != 0, 0)) {
                     bc_ok = 0;
                     ID3D12PipelineState* const pn = s_rmt_pso_neg[d];
-                    if (pn != bound_pso) { cl->lpVtbl->SetPipelineState(cl, pn); bound_pso = pn; }
-                    cl->lpVtbl->DrawIndexedInstanced(cl, r->draw_count, 1, r->ib_first, (INT)vbase, sinst);
+                    if (pn != bound_pso) { clvt->SetPipelineState(cl, pn); bound_pso = pn; }
+                    clvt->DrawIndexedInstanced(cl, r->draw_count, 1, r->ib_first, (INT)vbase, sinst);
                     if (telem_on) st_exec_calls++;
                 } else {
-                    bc_ok = (!mdi_on && vc_gpu_va != 0 && r->vb_chunk == VC_CHUNK_ID &&
+                    bc_ok = (!mdi_on && vc_gpu_va != 0 && rs.vb_chunk == VC_CHUNK_ID &&
                              !(f & (RMTF_SLOW | RMTF_CLEAR | RMTF_FULL_VP |
                                     RMTF_DB | RMTF_SHKEY | RMTF_TEX_RT | RMTF_PSO_NEG)));
                 }
@@ -13137,11 +13182,11 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
             prev_simple_ok = 0;
             if (telem_on) { st_draws++; st_exec_calls++; }
             const UINT sinst = bt_on ? d : (mdi_on ? r->vcb_slot : 0u);
-            cl->lpVtbl->DrawInstanced(cl, r->draw_count, 1, vbase, sinst);
+            clvt->DrawInstanced(cl, r->draw_count, 1, vbase, sinst);
             if (__builtin_expect((f & RMTF_PSO_NEG) != 0, 0)) {
                 ID3D12PipelineState* const pn = s_rmt_pso_neg[d];
-                if (pn != bound_pso) { cl->lpVtbl->SetPipelineState(cl, pn); bound_pso = pn; }
-                cl->lpVtbl->DrawInstanced(cl, r->draw_count, 1, vbase, sinst);
+                if (pn != bound_pso) { clvt->SetPipelineState(cl, pn); bound_pso = pn; }
+                clvt->DrawInstanced(cl, r->draw_count, 1, vbase, sinst);
                 if (telem_on) st_exec_calls++;
             }
         }
@@ -13202,26 +13247,28 @@ static DWORD WINAPI rmt_worker_fn(LPVOID arg)
             const RmtShared* sh = &s_rmt_shared;
             ID3D12CommandAllocator* const alloc = s_rmt_alloc[sh->fi][id];
             ID3D12GraphicsCommandList* const cl = s_rmt_cl[id];
-            alloc->lpVtbl->Reset(alloc);
-            cl->lpVtbl->Reset(cl, alloc, NULL);
-            cl->lpVtbl->SetGraphicsRootSignature(cl, s_d3d.vp_root_sig);
+            const ID3D12CommandAllocatorVtbl* const avt = alloc->lpVtbl;
+            const ID3D12GraphicsCommandListVtbl* const wvt = cl->lpVtbl;
+            avt->Reset(alloc);
+            wvt->Reset(cl, alloc, NULL);
+            wvt->SetGraphicsRootSignature(cl, s_d3d.vp_root_sig);
             if (s_mdi_on) {
                 const u64 _vcb_fb = sh->vp_cb_base + (u64)sh->rf_parity * s_max_draws * VP_CB_STRIDE;
-                cl->lpVtbl->SetGraphicsRootShaderResourceView(cl, (UINT)s_vp_bindless_rp, _vcb_fb);
-                cl->lpVtbl->IASetVertexBuffers(cl, 1, 1, &s_mdi_id_vbv);
+                wvt->SetGraphicsRootShaderResourceView(cl, (UINT)s_vp_bindless_rp, _vcb_fb);
+                wvt->IASetVertexBuffers(cl, 1, 1, &s_mdi_id_vbv);
             }
             ID3D12DescriptorHeap* heaps[2] = { s_d3d.srv_heap, s_d3d.samp_heap };
-            cl->lpVtbl->SetDescriptorHeaps(cl, sh->has_samp ? 2 : 1, heaps);
+            wvt->SetDescriptorHeaps(cl, sh->has_samp ? 2 : 1, heaps);
             if (s_bt_on) {
                 D3D12_GPU_DESCRIPTOR_HANDLE bt_gh = { sh->gh_base.ptr + (u64)VPTEX_SRV_BASE * s_d3d.srv_inc };
                 const u64 _fcb_fb = sh->fp_cb_base + (u64)sh->rf_parity * s_max_draws * VP_FPCB_STRIDE;
-                cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, (UINT)s_bt_tex_rp, bt_gh);
-                cl->lpVtbl->SetGraphicsRootShaderResourceView(cl, (UINT)s_bt_meta_rp, s_bt_meta_va[sh->fi]);
-                cl->lpVtbl->SetGraphicsRootShaderResourceView(cl, (UINT)s_bt_fcb_rp, _fcb_fb);
+                wvt->SetGraphicsRootDescriptorTable(cl, (UINT)s_bt_tex_rp, bt_gh);
+                wvt->SetGraphicsRootShaderResourceView(cl, (UINT)s_bt_meta_rp, s_bt_meta_va[sh->fi]);
+                wvt->SetGraphicsRootShaderResourceView(cl, (UINT)s_bt_fcb_rp, _fcb_fb);
             }
-            cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            wvt->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             if (sh->frame_ib_bound)
-                cl->lpVtbl->IASetIndexBuffer(cl, &sh->fibv);
+                wvt->IASetIndexBuffer(cl, &sh->fibv);
             LONG pr = __atomic_load_n(&s_rmt_plan_ready, __ATOMIC_ACQUIRE);
             for (unsigned sp = 0; pr == 0; sp++) {
                 if ((sp & 255u) == 255u) SwitchToThread();
@@ -13230,7 +13277,7 @@ static DWORD WINAPI rmt_worker_fn(LPVOID arg)
             }
             if (pr > 0)
                 rmt_record_chunk(sh, &s_rmt_jobs[id]);
-            cl->lpVtbl->Close(cl);
+            wvt->Close(cl);
         }
         InterlockedIncrement(&s_rmt_done);
     }
@@ -13349,6 +13396,7 @@ static int rmt_plan_chunks(const RmtShared* sh, int nw)
             r->flags = 0;
             r->zs_slot = -1;
             r->rt_slot = -1;
+            r->mrt0 = 0; r->mrt1 = 0; r->mrt2 = 0;
             p1_bc_ok = 0;
             s_rmt_wsum[d] = wsum;
             continue;
@@ -13371,16 +13419,20 @@ static int rmt_plan_chunks(const RmtShared* sh, int nw)
             if (!s_rmt_fb_logged) { s_rmt_fb_logged = 1; fprintf(stderr, "[REC_MT] fallback: unresolved rt_slot draw %u%c", d, 10); }
             return 0;
         }
-        if (__builtin_expect((dr->rt_mrt[0] | dr->rt_mrt[1] | dr->rt_mrt[2]) != 0u, 0)) {
+        const u32 mrt_k = rmt_mrt_key(dr->rt_mrt[0] ? dr->mrt_slot[0] : -1,
+                                      dr->rt_mrt[1] ? dr->mrt_slot[1] : -1,
+                                      dr->rt_mrt[2] ? dr->mrt_slot[2] : -1);
+        if (mrt_k != 0u) {
             fl |= RMTF_MRT;
             cost += 2u;
         }
-        if (want != prev_want || wz != prev_zs || ((fl & RMTF_MRT) != 0) != prev_has_mrt) {
+        if (want != prev_want || wz != prev_zs || (mrt_k != 0u) != prev_has_mrt) {
             cost += 24u;
-            prev_want = want; prev_zs = wz; prev_has_mrt = (fl & RMTF_MRT) != 0;
+            prev_want = want; prev_zs = wz; prev_has_mrt = (mrt_k != 0u);
         }
-        r->zs_slot = (s16)wz;
+        r->zs_slot = (s8)wz;
         r->rt_slot = (s8)want;
+        r->mrt0 = (u8)mrt_k; r->mrt1 = (u8)(mrt_k >> 8); r->mrt2 = (u8)(mrt_k >> 16);
 
         if (__builtin_expect(dr->is_clear != 0, 0)) {
             fl |= RMTF_CLEAR | RMTF_SLOW;
@@ -13472,10 +13524,10 @@ static int rmt_plan_chunks(const RmtShared* sh, int nw)
         r->vb_byte_offset = dr->vb_byte_offset;
         r->draw_count = (ib_kind >= 0) ? dr->index_count : dr->vertex_count;
         r->ib_first = (ib_kind >= 0) ? (dr->ib_off >> 2) : 0u;
-        r->sref = dr->sref;
+        r->sref = (u8)dr->sref;
         memcpy(&r->zmin_b, &zmm, 8);
         memcpy(&r->vp_x, &vp_xywh, 8);
-        r->samp_tbl = (s16)st_;
+        r->samp_tbl = (u16)st_;
         r->vb_stride = vb_stride_c;
         r->vb_chunk = (u8)dr->vb_chunk;
         r->ib_kind = (s8)ib_kind;
@@ -13484,9 +13536,6 @@ static int rmt_plan_chunks(const RmtShared* sh, int nw)
             if (pso_use != p1_pso) cost += 12u;
             if (srv_s != p1_srv) cost += 12u;
             if (dr->fcb_slot != p1_fcb) cost += 6u;
-            const u32 mrt_k = ((u32)(dr->rt_mrt[0] ? dr->mrt_slot[0] : -1) + 1u) |
-                              (((u32)(dr->rt_mrt[1] ? dr->mrt_slot[1] : -1) + 1u) << 8) |
-                              (((u32)(dr->rt_mrt[2] ? dr->mrt_slot[2] : -1) + 1u) << 16);
             const int bc_elig = (ib_kind >= 0 && dr->vb_chunk == VC_CHUNK_ID &&
                 !(fl & (RMTF_SLOW | RMTF_CLEAR | RMTF_FULL_VP |
                         RMTF_DB | RMTF_SHKEY | RMTF_TEX_RT | RMTF_PSO_NEG)));
@@ -13516,14 +13565,25 @@ rmt_pass1_done:
     if (need_zconv && !s_zconv_pso) zs_build_conv_pso();
     if (need_lsk && !s_lsk_mark_pso[0]) lsk_build_mark_pso();
 
-    /* Pick weighted balanced cut boundaries avoiding mid-clear / mid-feedback-run splits */
+    /* Pick weighted balanced cut boundaries avoiding mid-clear / mid-feedback-run splits.
+     * Chunk 0 runs on the render thread and additionally closes its command list, resets
+     * the epilogue allocator/list and joins the workers, so give it 90% of an equal share
+     * and spread the remainder over the worker chunks. */
     u32 cuts[REC_MT_MAX + 1];
     cuts[0] = 0;
     cuts[nw] = cnt;
     const u32 total_w = wsum;
     u32 search_c = 0;
     for (int k = 1; k < nw; k++) {
-        const u32 target_w = (u32)(((u64)total_w * (u64)k) / (u64)nw);
+        u64 target_w;
+        if (k == 1) {
+            target_w = ((u64)total_w * 9ull) / ((u64)nw * 10ull);
+        } else {
+            const u64 num = 9ull * (u64)(nw - 1) +
+                            (u64)(k - 1) * (10ull * (u64)nw - 9ull);
+            const u64 den = 10ull * (u64)nw * (u64)(nw - 1);
+            target_w = ((u64)total_w * num) / den;
+        }
         u32 lo = search_c, hi = cnt;
         while (lo < hi) {
             const u32 mid = lo + ((hi - lo) >> 1);
@@ -13618,13 +13678,9 @@ rmt_pass1_done:
             lsk_prev = 0; lsk_prev_zs = want_zs;
         }
 
-        int wm0 = -1, wm1 = -1, wm2 = -1;
-        if (__builtin_expect((f & RMTF_MRT) != 0, 0)) {
-            const D3D12DrawRecord* dr = &sh->draws[d];
-            wm0 = dr->rt_mrt[0] ? dr->mrt_slot[0] : -1;
-            wm1 = dr->rt_mrt[1] ? dr->mrt_slot[1] : -1;
-            wm2 = dr->rt_mrt[2] ? dr->mrt_slot[2] : -1;
-        }
+        const int wm0 = (int)r->mrt0 - 1;
+        const int wm1 = (int)r->mrt1 - 1;
+        const int wm2 = (int)r->mrt2 - 1;
         if (want != cur_rt || wm0 != cur_m[0] || wm1 != cur_m[1] || wm2 != cur_m[2] || want_zs != cur_zs) {
             if (want_zs >= 0) { zs_st[want_zs] = D3D12_RESOURCE_STATE_DEPTH_WRITE; zs_need_init[want_zs] = 0; }
             if (want >= 0) rt_st[want] = D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -14308,6 +14364,7 @@ static void render_frame_exec(void)
                 RmtRec* r = &s_rmt_recs[_d];
                 if (!dr->is_vp) {
                     r->flags = 0; r->zs_slot = -1; r->rt_slot = -1;
+                    r->mrt0 = 0; r->mrt1 = 0; r->mrt2 = 0;
                     _pp_bc_ok = 0;
                     s_rmt_wsum[_d] = _pp_wsum;
                 } else {
@@ -14319,12 +14376,16 @@ static void render_frame_exec(void)
                     const int want = dr->rt_off ? dr->rt_slot : ((_pre_disp_rt && dr->disp_off && dr->rt_slot >= 0) ? dr->rt_slot : -1);
                     if (dr->rt_off && dr->rt_slot < 0) { _pre_pack = 0; }
                     else {
+                        const u32 mrt_k = rmt_mrt_key(dr->rt_mrt[0] ? dr->mrt_slot[0] : -1,
+                                                      dr->rt_mrt[1] ? dr->mrt_slot[1] : -1,
+                                                      dr->rt_mrt[2] ? dr->mrt_slot[2] : -1);
                         u16 fl = RMTF_VP | RMTF_CLEAR | RMTF_SLOW;
-                        if ((dr->rt_mrt[0] | dr->rt_mrt[1] | dr->rt_mrt[2]) != 0u) fl |= RMTF_MRT;
-                        if (want != _pp_want || wz != _pp_zs || ((fl & RMTF_MRT) != 0) != _pp_mrt) {
-                            _pp_wsum += 6u; _pp_want = want; _pp_zs = wz; _pp_mrt = (fl & RMTF_MRT) != 0;
+                        if (mrt_k != 0u) fl |= RMTF_MRT;
+                        if (want != _pp_want || wz != _pp_zs || (mrt_k != 0u) != _pp_mrt) {
+                            _pp_wsum += 6u; _pp_want = want; _pp_zs = wz; _pp_mrt = (mrt_k != 0u);
                         }
-                        r->zs_slot = (s16)wz; r->rt_slot = (s8)want; r->flags = fl;
+                        r->zs_slot = (s8)wz; r->rt_slot = (s8)want; r->flags = fl;
+                        r->mrt0 = (u8)mrt_k; r->mrt1 = (u8)(mrt_k >> 8); r->mrt2 = (u8)(mrt_k >> 16);
                         _pp_bc_ok = 0;
                         s_rmt_pso_neg[_d] = NULL;
                         _pp_wsum += 1u;
@@ -15028,11 +15089,11 @@ bt_skip_srv:
                 r->vb_byte_offset = dr->vb_byte_offset;
                 r->draw_count = (ib_kind >= 0) ? dr->index_count : dr->vertex_count;
                 r->ib_first = (ib_kind >= 0) ? (dr->ib_off >> 2) : 0u;
-                r->sref = dr->sref;
+                r->sref = (u8)dr->sref;
                 memcpy(&r->zmin_b, &zmm, 8);
                 memcpy(&r->vp_x, &vp_xywh, 8);
-                r->zs_slot = (s16)wz;
-                r->samp_tbl = (s16)st_;
+                r->zs_slot = (s8)wz;
+                r->samp_tbl = (u16)st_;
                 r->vb_stride = vb_stride_c;
                 r->rt_slot = (s8)want;
                 r->vb_chunk = (u8)dr->vb_chunk;
@@ -15041,9 +15102,10 @@ bt_skip_srv:
                 {
                     /* MRT draws can batch too: pack the 3 optional target slots (0 = unbound,
                      * slot+1 otherwise) and require equality with the previous draw. */
-                    const u32 mrt_k = ((u32)(dr->rt_mrt[0] ? dr->mrt_slot[0] : -1) + 1u) |
-                                      (((u32)(dr->rt_mrt[1] ? dr->mrt_slot[1] : -1) + 1u) << 8) |
-                                      (((u32)(dr->rt_mrt[2] ? dr->mrt_slot[2] : -1) + 1u) << 16);
+                    const u32 mrt_k = rmt_mrt_key(dr->rt_mrt[0] ? dr->mrt_slot[0] : -1,
+                                                  dr->rt_mrt[1] ? dr->mrt_slot[1] : -1,
+                                                  dr->rt_mrt[2] ? dr->mrt_slot[2] : -1);
+                    r->mrt0 = (u8)mrt_k; r->mrt1 = (u8)(mrt_k >> 8); r->mrt2 = (u8)(mrt_k >> 16);
                     const int bc_elig = (ib_kind >= 0 && dr->vb_chunk == VC_CHUNK_ID &&
                         !(fl & (RMTF_SLOW | RMTF_CLEAR | RMTF_FULL_VP |
                                 RMTF_DB | RMTF_SHKEY | RMTF_TEX_RT | RMTF_PSO_NEG)));

@@ -2646,8 +2646,12 @@ static __attribute__((noinline)) void spu_wrch_mfc_plain_put_fast(
             else spu_wrch_mfc_plain_put_span_fast(ctx, v);
             return;
         }
+        /* Single-line span: a 128 B line never crosses a 64 KB page, so the
+         * range check reduces to the line's own page bit (size 1 lets the
+         * compiler fold away pg1 and keep this path free of an extra
+         * callee-saved register). */
         if (__builtin_expect(!spu_ch_line_reserved_fast(a0), 1) &&
-            __builtin_expect(mfc_pg_range_ok(g_vm_page_bitmap, ea, sz), 1)) {
+            __builtin_expect(mfc_pg_range_ok(g_vm_page_bitmap, a0, 1u), 1)) {
             const uint32_t m_lsa = ctx->mfc_lsa & SPU_LS_MASK;
             spu_ch_dma_copy(vm_base + ea, ctx->ls + m_lsa, sz);
             spu_seq_cst_fence();

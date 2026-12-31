@@ -905,9 +905,12 @@ void spu_coh_putlluc_unlock(spu_context* ctx, uint32_t ea)
     LLStripe* const stripe = &g_ll[st];
     if (__builtin_expect(coh_stripe_reserved(stripe), 0))
         return coh_putlluc_unlock_notify_slow(ctx, ea, st);
+    /* The stripe mask is known empty here, so only release the slot's private
+     * rline; skip the redundant resv_mask RMW on this unconditional path. */
     __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
     ctx->atomic_stat = 2;
-    if (__builtin_expect(!coh_release_locked_fast_stripe(ctx, stripe), 0))
+    int s;
+    if (__builtin_expect(!coh_release_slot_fast(ctx, &s), 0))
         return coh_putlluc_unlock_release_slow(ctx, ea, st);
     ll_rel(&stripe->v);
 }

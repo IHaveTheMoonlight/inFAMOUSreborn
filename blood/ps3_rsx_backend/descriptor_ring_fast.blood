@@ -60,7 +60,7 @@ pub const RSX_UPLOAD_SPAN_WORDS: u64 = 2u64
 //   -1i32 : invalid alignment or cursor/out_off slice is empty; nothing is
 //           modified.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_ring_bump_alloc(
@@ -105,7 +105,17 @@ pub fn native_rsx_ring_bump_alloc(
 //
 // Returns the matching slot 0..7, or -1i32 on a miss.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn desc_rg_first_bit(m: u32) -> i32 {
+    if (m & 1u32) != 0u32 { return 0i32 }
+    if (m & 2u32) != 0u32 { return 1i32 }
+    if (m & 4u32) != 0u32 { return 2i32 }
+    3i32
+}
+
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_cbv_slot_dedup_lru8(
@@ -114,15 +124,30 @@ pub fn native_rsx_cbv_slot_dedup_lru8(
     key_hash: u64,
 ) -> i32 {
     let len = hashes_8.len()
+    let mask = valid_mask & 0xFFu32
+    if len >= 8u64 {
+        let key_v = std.simd.u64x4.splat(key_hash)
+        let eq0 = std.simd.u64x4.load_slice(hashes_8, 0u64) == key_v
+        let m0 = std.simd.boolx4.bitmask(eq0) & (mask & 0xFu32)
+        if m0 != 0u32 {
+            return desc_rg_first_bit(m0)
+        }
+        let eq1 = std.simd.u64x4.load_slice(hashes_8, 4u64) == key_v
+        let m1 = std.simd.boolx4.bitmask(eq1) & ((mask >> 4u32) & 0xFu32)
+        if m1 != 0u32 {
+            return 4i32 + desc_rg_first_bit(m1)
+        }
+        return -1i32
+    }
     let avail = if len < 8u64 { len } else { 8u64 }
     let hs = hashes_8[0u64..avail]
-    let mask = valid_mask & 0xFFu32
+    let bits = mask
     let i: u64 = 0u64
     while i < avail {
-        if (mask & 1u32) != 0u32 && hs[i] == key_hash {
+        if (bits & 1u32) != 0u32 && hs[i] == key_hash {
             return i.to_i32()
         }
-        mask = mask >> 1u32
+        bits = bits >> 1u32
         i += 1u64
     }
     -1i32
@@ -179,7 +204,7 @@ pub fn native_rsx_pack_sampler_key_u64(
 //
 // Returns (found, start, end) where end is exclusive.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn desc_rg_next_span(
     offsets: [u32],
@@ -248,7 +273,7 @@ priv fn desc_rg_next_span(
 // -1i32 on OOB, output capacity overflow, unrepresentable u32 span size, or
 // i32 return overflow (out_spans is left untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_coalesce_upload_spans(

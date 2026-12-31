@@ -57,6 +57,13 @@ priv fn ds_fast_bswap_u32x4(v: simd<u32, 4>, mask: simd<u32, 4>) -> simd<u32, 4>
     ((r & mask) << 8u32) | ((r >> 8u32) & mask)
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn ds_fast_bswap_u32x8(v: simd<u32, 8>, mask: simd<u32, 8>) -> simd<u32, 8> {
+    let r = std.simd.u32x8.rotate_left(v, 16u32)
+    ((r & mask) << 8u32) | ((r >> 8u32) & mask)
+}
+
 // Unpack four big-endian Z24S8 words at `i` into f32 depth + packed u8 stencil.
 @inline(always)
 @overflow(wrap)
@@ -78,6 +85,31 @@ priv fn ds_fast_unpack_z24s8_4(
     let s8 = std.simd.u32x4.to_array(sw & s8_mask)
     let packed = s8[0] | (s8[1] << 8u32) | (s8[2] << 16u32) | (s8[3] << 24u32)
     std.bytes.store_u32_le_slice(mut dst_s8, i, packed)
+}
+
+// Unpack eight big-endian Z24S8 words at `i` into f32 depth + packed u8 stencil.
+@inline(always)
+@overflow(wrap)
+priv fn ds_fast_unpack_z24s8_8(
+    src_be: [u8],
+    mut dst_d32f: [f32],
+    mut dst_s8: [u8],
+    i: u64,
+    mask: simd<u32, 8>,
+    s8_mask: simd<u32, 8>,
+    denom: simd<f32, 8>,
+) {
+    let raw = std.simd.u32x8.load(src_be, i * 4u64)
+    let sw = ds_fast_bswap_u32x8(raw, mask)
+    let d24 = sw >> 8u32
+    let df = std.simd.f32x8.div(std.simd.u32x8.to_f32(d24), denom)
+    std.simd.f32x8.store_slice(df, mut dst_d32f, i)
+
+    let s8 = std.simd.u32x8.to_array(sw & s8_mask)
+    let lo = s8[0] | (s8[1] << 8u32) | (s8[2] << 16u32) | (s8[3] << 24u32)
+    let hi = s8[4] | (s8[5] << 8u32) | (s8[6] << 16u32) | (s8[7] << 24u32)
+    std.bytes.store_u32_le_slice(mut dst_s8, i, lo)
+    std.bytes.store_u32_le_slice(mut dst_s8, i + 4u64, hi)
 }
 
 @inline(always)
@@ -109,7 +141,7 @@ priv fn ds_fast_stencil_op_code(op: u32) -> u32 {
 // results are bit-identical.  Returns `pixel_count`, or -1 when any slice
 // bound is exceeded (nothing is written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_unpack_z24s8_be_to_f32_u8(
@@ -132,12 +164,14 @@ pub fn native_rsx_unpack_z24s8_be_to_f32_u8(
     let mask = std.simd.u32x4.splat(0x00FF00FFu32)
     let s8_mask = std.simd.u32x4.splat(0x000000FFu32)
     let denom = std.simd.f32x4.splat(RSX_Z24_MAX.to_f32())
+    let mask8 = std.simd.u32x8.splat(0x00FF00FFu32)
+    let s8_mask8 = std.simd.u32x8.splat(0x000000FFu32)
+    let denom8 = std.simd.f32x8.splat(RSX_Z24_MAX.to_f32())
     let denom_scalar = RSX_Z24_MAX.to_f32()
 
     let i: u64 = 0u64
     while i + 8u64 <= n {
-        ds_fast_unpack_z24s8_4(src_be, mut dst_d32f, mut dst_s8, i, mask, s8_mask, denom)
-        ds_fast_unpack_z24s8_4(src_be, mut dst_d32f, mut dst_s8, i + 4u64, mask, s8_mask, denom)
+        ds_fast_unpack_z24s8_8(src_be, mut dst_d32f, mut dst_s8, i, mask8, s8_mask8, denom8)
         i += 8u64
     }
     if i + 4u64 <= n {
@@ -163,7 +197,7 @@ pub fn native_rsx_unpack_z24s8_be_to_f32_u8(
 // Returns `pixel_count`, or -1 when any slice bound is exceeded (nothing is
 // written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_unpack_d16_be_to_f32(
@@ -185,9 +219,35 @@ pub fn native_rsx_unpack_d16_be_to_f32(
     let swap_mask = std.simd.u32x4.splat(0x00FF00FFu32)
     let low16_mask = std.simd.u32x4.splat(0x0000FFFFu32)
     let denom = std.simd.f32x4.splat(RSX_D16_MAX.to_f32())
+    let swap_mask8 = std.simd.u32x8.splat(0x00FF00FFu32)
+    let low16_mask8 = std.simd.u32x8.splat(0x0000FFFFu32)
+    let denom8 = std.simd.f32x8.splat(RSX_D16_MAX.to_f32())
     let denom_scalar = RSX_D16_MAX.to_f32()
 
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let raw = std.simd.u32x8.load(src_be, i * 2u64)
+        let sw = ((raw & swap_mask8) << 8u32) | ((raw >> 8u32) & swap_mask8)
+        let even = std.simd.f32x8.div(
+            std.simd.u32x8.to_f32(sw & low16_mask8),
+            denom8,
+        )
+        let odd = std.simd.f32x8.div(
+            std.simd.u32x8.to_f32(sw >> 16u32),
+            denom8,
+        )
+        let e = std.simd.f32x8.to_array(even)
+        let o = std.simd.f32x8.to_array(odd)
+        let packed0 = std.simd.f32x8.from_array([
+            e[0], o[0], e[1], o[1], e[2], o[2], e[3], o[3],
+        ])
+        let packed1 = std.simd.f32x8.from_array([
+            e[4], o[4], e[5], o[5], e[6], o[6], e[7], o[7],
+        ])
+        std.simd.f32x8.store_slice(packed0, mut dst_d32f, i)
+        std.simd.f32x8.store_slice(packed1, mut dst_d32f, i + 8u64)
+        i += 16u64
+    }
     while i + 8u64 <= n {
         let raw = std.simd.u32x4.load(src_be, i * 2u64)
         let sw = ((raw & swap_mask) << 8u32) | ((raw >> 8u32) & swap_mask)
@@ -239,7 +299,7 @@ pub fn native_rsx_unpack_d16_be_to_f32(
 // Returns the number of pixels written (`w * h`), 0 for an empty rect, or -1
 // on invalid pitch / OOB / i32 return overflow (nothing is written on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_clear_rect_u32_simd(
@@ -292,6 +352,17 @@ pub fn native_rsx_clear_rect_u32_simd(
     while row < h64 {
         let base = row_base
         let off: u64 = 0u64
+        while off + 256u64 <= row_bytes {
+            std.simd.u32x8.store(pat8, mut dst, base + off)
+            std.simd.u32x8.store(pat8, mut dst, base + off + 32u64)
+            std.simd.u32x8.store(pat8, mut dst, base + off + 64u64)
+            std.simd.u32x8.store(pat8, mut dst, base + off + 96u64)
+            std.simd.u32x8.store(pat8, mut dst, base + off + 128u64)
+            std.simd.u32x8.store(pat8, mut dst, base + off + 160u64)
+            std.simd.u32x8.store(pat8, mut dst, base + off + 192u64)
+            std.simd.u32x8.store(pat8, mut dst, base + off + 224u64)
+            off += 256u64
+        }
         while off + 128u64 <= row_bytes {
             std.simd.u32x8.store(pat8, mut dst, base + off)
             std.simd.u32x8.store(pat8, mut dst, base + off + 32u64)
@@ -326,7 +397,7 @@ pub fn native_rsx_clear_rect_u32_simd(
 // both masks are canonicalized to zero.  Thus redundant RSX register writes
 // to inactive state produce identical keys and hit the same cached pipeline.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pack_depth_stencil_key(

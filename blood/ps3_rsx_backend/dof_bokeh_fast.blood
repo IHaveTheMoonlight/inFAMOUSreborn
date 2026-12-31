@@ -70,6 +70,18 @@ priv fn dof_k_clamp_v(
     std.simd.f32x4.select(v > hi, hi, a)
 }
 
+// Vector clamp matching std.f32.clamp (8-wide): NaN / signed-zero ties pass through.
+@inline(always)
+@overflow(wrap)
+priv fn dof_k_clamp_v8(
+    v: simd<f32, 8>,
+    lo: simd<f32, 8>,
+    hi: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let a = std.simd.f32x8.select(v < lo, lo, v)
+    std.simd.f32x8.select(v > hi, hi, a)
+}
+
 // ----------------------------------------------------------------------------
 // Kernel 1: linear-depth circle-of-confusion batch generation.
 //
@@ -85,7 +97,7 @@ priv fn dof_k_clamp_v(
 // fewer than `count` elements. Output is untouched on error; count == 0
 // writes nothing and returns 0.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_dof_coc_batch(
@@ -114,8 +126,20 @@ pub fn native_rsx_dof_coc_batch(
     }
 
     let zero = std.simd.f32x4.splat(0.0f32)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
     let i: u64 = 0u64
     if max_coc_px == 0.0f32 {
+        while i + 32u64 <= n {
+            std.simd.f32x8.store_slice(zero8, mut out_coc, i)
+            std.simd.f32x8.store_slice(zero8, mut out_coc, i + 8u64)
+            std.simd.f32x8.store_slice(zero8, mut out_coc, i + 16u64)
+            std.simd.f32x8.store_slice(zero8, mut out_coc, i + 24u64)
+            i += 32u64
+        }
+        while i + 8u64 <= n {
+            std.simd.f32x8.store_slice(zero8, mut out_coc, i)
+            i += 8u64
+        }
         while i + 4u64 <= n {
             std.simd.f32x4.store_slice(zero, mut out_coc, i)
             i += 4u64
@@ -131,6 +155,26 @@ pub fn native_rsx_dof_coc_batch(
     let range_v = std.simd.f32x4.splat(focus_range)
     let max_v = std.simd.f32x4.splat(max_coc_px)
     let neg_max_v = std.simd.f32x4.splat(-max_coc_px)
+    let focus_v8 = std.simd.f32x8.splat(focus_dist)
+    let range_v8 = std.simd.f32x8.splat(focus_range)
+    let max_v8 = std.simd.f32x8.splat(max_coc_px)
+    let neg_max_v8 = std.simd.f32x8.splat(-max_coc_px)
+    while i + 8u64 <= n {
+        let d = std.simd.f32x8.load_slice(lin_depth, i)
+        let ds = std.simd.f32x8.select(d != d, zero8, d)
+        let dpos = std.simd.f32x8.select(ds <= zero8, zero8, ds)
+        let raw = std.simd.f32x8.mul(
+            std.simd.f32x8.div(
+                std.simd.f32x8.sub(dpos, focus_v8),
+                range_v8,
+            ),
+            max_v8,
+        )
+        let clamped = dof_k_clamp_v8(raw, neg_max_v8, max_v8)
+        let out = std.simd.f32x8.select(dpos > zero8, clamped, zero8)
+        std.simd.f32x8.store_slice(out, mut out_coc, i)
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let d = std.simd.f32x4.load_slice(lin_depth, i)
         let ds = std.simd.f32x4.select(d != d, zero, d)
@@ -178,7 +222,7 @@ pub fn native_rsx_dof_coc_batch(
 // max_radius > 16, or any slice is too short. Destination is untouched on
 // error.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_dof_bokeh_gather_row(
@@ -232,14 +276,10 @@ pub fn native_rsx_dof_bokeh_gather_row(
                 }
                 let sx = sx_i.to_u64()
                 let cs = dof_k_sanitize_coc(coc[sx])
-                let weight = if dx == 0i64 {
-                    1.0f32
-                } else {
-                    let dw = dof_k_depth_weight(c0, cs)
-                    let tent = 1.0f32 -
-                        std.f32.abs(dx.to_f32()) / denom
-                    dw * tent
-                }
+                let dw = dof_k_depth_weight(c0, cs)
+                let tent = 1.0f32 -
+                    std.f32.abs(dx.to_f32()) / denom
+                let weight = dw * tent
                 let src_off = sx * 4u64
                 let spx = std.simd.f32x4.load_slice(src_rgba, src_off)
                 sum4 = std.simd.f32x4.add(
@@ -280,7 +320,7 @@ pub fn native_rsx_dof_bokeh_gather_row(
 // `count` elements. Output is untouched on error; count == 0 writes nothing
 // and returns 0.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_dof_composite_near_far_batch(
@@ -309,7 +349,43 @@ pub fn native_rsx_dof_composite_near_far_batch(
     let zero = std.simd.f32x4.splat(0.0f32)
     let one = std.simd.f32x4.splat(1.0f32)
     let max_v = std.simd.f32x4.splat(max_coc_px)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let max_v8 = std.simd.f32x8.splat(max_coc_px)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let cr = std.simd.f32x8.load_slice(coc, i)
+        let c = std.simd.f32x8.select(cr != cr, zero8, cr)
+        let q = std.simd.f32x8.div(c, max_v8)
+        let far_v = dof_k_clamp_v8(q, zero8, one8)
+        let near_v = dof_k_clamp_v8(std.simd.f32x8.neg(q), zero8, one8)
+        let fw8 = std.simd.f32x8.to_array(far_v)
+        let nw8 = std.simd.f32x8.to_array(near_v)
+        let k8: u64 = 0u64
+        while k8 < 8u64 {
+            let base = (i + k8) * 3u64
+            let far_w = fw8[k8]
+            let near_w = nw8[k8]
+            let r0 = std.f32.lerp(
+                sharp_rgb[base], far_rgb[base], far_w,
+            )
+            let g0 = std.f32.lerp(
+                sharp_rgb[base + 1u64], far_rgb[base + 1u64], far_w,
+            )
+            let b0 = std.f32.lerp(
+                sharp_rgb[base + 2u64], far_rgb[base + 2u64], far_w,
+            )
+            out_rgb[base] = std.f32.lerp(r0, near_rgb[base], near_w)
+            out_rgb[base + 1u64] = std.f32.lerp(
+                g0, near_rgb[base + 1u64], near_w,
+            )
+            out_rgb[base + 2u64] = std.f32.lerp(
+                b0, near_rgb[base + 2u64], near_w,
+            )
+            k8 += 1u64
+        }
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let cr = std.simd.f32x4.load_slice(coc, i)
         let c = std.simd.f32x4.select(cr != cr, zero, cr)

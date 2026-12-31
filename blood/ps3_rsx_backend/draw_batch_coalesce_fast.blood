@@ -58,6 +58,17 @@ priv fn rsx_bool_bit(value: u32) -> u32 {
     (value | (0u32 - value)) >> 31u32
 }
 
+// Load and byte-swap eight big-endian u32 words into host order.
+@inline(always)
+@overflow(wrap)
+priv fn db_coalesce_load_words8(words_be: [u8], off: u64) -> [u32; 8] {
+    let raw = std.simd.u32x8.load(words_be, off)
+    let r = std.simd.u32x8.rotate_left(raw, 16u32)
+    let mask8 = std.simd.u32x8.splat(0x00FF00FFu32)
+    let sw = ((r & mask8) << 8u32) | ((r >> 8u32) & mask8)
+    std.simd.u32x8.to_array(sw)
+}
+
 // ----------------------------------------------------------------------------
 // Coalesce a burst of big-endian NV4097_DRAW_INDEX_ARRAY words.
 //
@@ -71,7 +82,7 @@ priv fn rsx_bool_bit(value: u32) -> u32 {
 // the number of coalesced runs, or -1 on OOB/capacity failure (out_runs is
 // left untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_coalesce_draw_index_runs(
@@ -102,6 +113,25 @@ pub fn native_rsx_coalesce_draw_index_runs(
     let prev_count = (w0 >> 24u32) + 1u32
     let i: u64 = 1u64
     let off: u64 = 4u64
+    while i + 8u64 <= count {
+        let wa = db_coalesce_load_words8(words_be, off)
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let w = wa[k]
+            let first = w & RSX_DRAW_INDEX_FIRST_MASK
+            let index_count = (w >> 24u32) + 1u32
+            if prev_first + prev_count == first {
+                prev_count = prev_count + index_count
+            } else {
+                run_count = run_count + 1u64
+                prev_first = first
+                prev_count = index_count
+            }
+            k += 1u64
+        }
+        off += 32u64
+        i += 8u64
+    }
     while i < count {
         let w = std.bytes.load_u32_be(words_be, off)
         let first = w & RSX_DRAW_INDEX_FIRST_MASK
@@ -126,6 +156,27 @@ pub fn native_rsx_coalesce_draw_index_runs(
     let cur_count = (w0 >> 24u32) + 1u32
     let j: u64 = 1u64
     let off2: u64 = 4u64
+    while j + 8u64 <= count {
+        let wa = db_coalesce_load_words8(words_be, off2)
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let w = wa[k]
+            let next_first = w & RSX_DRAW_INDEX_FIRST_MASK
+            let next_count = (w >> 24u32) + 1u32
+            if cur_first + cur_count == next_first {
+                cur_count = cur_count + next_count
+            } else {
+                out_runs[out_idx] = cur_first
+                out_runs[out_idx + 1u64] = cur_count
+                out_idx = out_idx + RSX_DRAW_RUN_WORDS.to_u64()
+                cur_first = next_first
+                cur_count = next_count
+            }
+            k += 1u64
+        }
+        off2 += 32u64
+        j += 8u64
+    }
     while j < count {
         let w = std.bytes.load_u32_be(words_be, off2)
         let next_first = w & RSX_DRAW_INDEX_FIRST_MASK
@@ -199,7 +250,7 @@ pub fn native_rsx_pack_cull_raster_key(
 // keys or transitions exceed out_boundaries/max_out (out is untouched on
 // error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_diff_state_keys_u64(
@@ -223,6 +274,17 @@ pub fn native_rsx_diff_state_keys_u64(
     let ks = keys[0u64..n]
     let transitions: u64 = 0u64
     let i: u64 = 1u64
+    while i + 8u64 <= n {
+        let eq0 = std.simd.u64x4.load_slice(ks, i) ==
+            std.simd.u64x4.load_slice(ks, i - 1u64)
+        let eq1 = std.simd.u64x4.load_slice(ks, i + 4u64) ==
+            std.simd.u64x4.load_slice(ks, i + 3u64)
+        let eq_mask = (std.simd.boolx4.bitmask(eq0) & 0xFu32) |
+            ((std.simd.boolx4.bitmask(eq1) & 0xFu32) << 4u32)
+        transitions = transitions +
+            (8u32 - std.u32.popcount(eq_mask)).to_u64()
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let eq = std.simd.u64x4.load_slice(ks, i) ==
             std.simd.u64x4.load_slice(ks, i - 1u64)
@@ -247,7 +309,26 @@ pub fn native_rsx_diff_state_keys_u64(
     // Pass 2: emit the validated boundary indices.
     let out_idx: u64 = 0u64
     let j: u64 = 1u64
-    let prev_j = ks[0]
+    while j + 8u64 <= n {
+        let neq0 = std.simd.u64x4.load_slice(ks, j) !=
+            std.simd.u64x4.load_slice(ks, j - 1u64)
+        let neq1 = std.simd.u64x4.load_slice(ks, j + 4u64) !=
+            std.simd.u64x4.load_slice(ks, j + 3u64)
+        let mask = (std.simd.boolx4.bitmask(neq0) & 0xFu32) |
+            ((std.simd.boolx4.bitmask(neq1) & 0xFu32) << 4u32)
+        if mask != 0u32 {
+            let k: u64 = 0u64
+            while k < 8u64 {
+                if (mask & (1u32 << k.to_u32())) != 0u32 {
+                    out_boundaries[out_idx] = (j + k).to_u32()
+                    out_idx = out_idx + 1u64
+                }
+                k += 1u64
+            }
+        }
+        j += 8u64
+    }
+    let prev_j = ks[j - 1u64]
     while j < n {
         let cur = ks[j]
         if cur != prev_j {
@@ -270,7 +351,7 @@ pub fn native_rsx_diff_state_keys_u64(
 // Returns the number of records written (run_count), or -1 on OOB (out_args
 // is untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_compute_draw_indirect_args(
@@ -294,6 +375,26 @@ pub fn native_rsx_compute_draw_indirect_args(
 
     let base_bits = base_vertex.to_u32()
     let i: u64 = 0u64
+    while i + 2u64 <= n {
+        let in_idx = i * run_words
+        let out_idx = i * record_words
+        let rr = std.simd.u32x4.to_array(
+            std.simd.u32x4.load_slice(runs, in_idx),
+        )
+        let first0 = rr[0]
+        let count0 = rr[1]
+        let first1 = rr[2]
+        let count1 = rr[3]
+        let v0 = std.simd.u32x8.from_array([
+            count0, 1u32, first0, base_bits, 0u32, count1, 1u32, first1,
+        ])
+        let v1 = std.simd.u32x8.from_array([
+            first0, base_bits, 0u32, count1, 1u32, first1, base_bits, 0u32,
+        ])
+        std.simd.u32x8.store_slice(v0, mut out_args, out_idx)
+        std.simd.u32x8.store_slice(v1, mut out_args, out_idx + 2u64)
+        i += 2u64
+    }
     while i < n {
         let in_idx = i * run_words
         let out_idx = i * record_words

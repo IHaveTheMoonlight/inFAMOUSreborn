@@ -156,6 +156,28 @@ priv fn dth_sanitize_hdr_v(v: simd<f32, 4>) -> simd<f32, 4> {
     std.simd.f32x4.select(b > max_hdr, max_hdr, b)
 }
 
+// Vector [0, 1] clamp matching dth_clamp01/dth_sanitize_ldr bit-for-bit (8-wide).
+@inline(always)
+@overflow(wrap)
+priv fn dth_clamp01_v8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let one = std.simd.f32x8.splat(1.0f32)
+    let a = std.simd.f32x8.select(v != v, zero, v)
+    let b = std.simd.f32x8.select(a <= zero, zero, a)
+    std.simd.f32x8.select(b >= one, one, b)
+}
+
+// Vector HDR sanitize matching dth_sanitize_hdr (8-wide).
+@inline(always)
+@overflow(wrap)
+priv fn dth_sanitize_hdr_v8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let max_hdr = std.simd.f32x8.splat(1.0e30f32)
+    let a = std.simd.f32x8.select(v != v, zero, v)
+    let b = std.simd.f32x8.select(a <= zero, zero, a)
+    std.simd.f32x8.select(b > max_hdr, max_hdr, b)
+}
+
 // ----------------------------------------------------------------------------
 // Extended Reinhard luminance-preserving tonemapping over RGB triples.
 //
@@ -171,7 +193,7 @@ priv fn dth_sanitize_hdr_v(v: simd<f32, 4>) -> simd<f32, 4> {
 // either slice is shorter than `count * 3` floats (destination untouched on
 // error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_reinhard_luma_tonemap_batch(
@@ -201,6 +223,97 @@ pub fn native_rsx_reinhard_luma_tonemap_batch(
     let lr_v = std.simd.f32x4.splat(0.2126f32)
     let lg_v = std.simd.f32x4.splat(0.7152f32)
     let lb_v = std.simd.f32x4.splat(0.0722f32)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let wp2_v8 = std.simd.f32x8.splat(wp2)
+    let eps_v8 = std.simd.f32x8.splat(1.0e-6f32)
+    let lr_v8 = std.simd.f32x8.splat(0.2126f32)
+    let lg_v8 = std.simd.f32x8.splat(0.7152f32)
+    let lb_v8 = std.simd.f32x8.splat(0.0722f32)
+    while i + 8u64 <= n {
+        let base = i * 3u64
+        let r = dth_sanitize_hdr_v8(std.simd.f32x8.from_array([
+            hdr_rgb[base],
+            hdr_rgb[base + 3u64],
+            hdr_rgb[base + 6u64],
+            hdr_rgb[base + 9u64],
+            hdr_rgb[base + 12u64],
+            hdr_rgb[base + 15u64],
+            hdr_rgb[base + 18u64],
+            hdr_rgb[base + 21u64],
+        ]))
+        let g = dth_sanitize_hdr_v8(std.simd.f32x8.from_array([
+            hdr_rgb[base + 1u64],
+            hdr_rgb[base + 4u64],
+            hdr_rgb[base + 7u64],
+            hdr_rgb[base + 10u64],
+            hdr_rgb[base + 13u64],
+            hdr_rgb[base + 16u64],
+            hdr_rgb[base + 19u64],
+            hdr_rgb[base + 22u64],
+        ]))
+        let b = dth_sanitize_hdr_v8(std.simd.f32x8.from_array([
+            hdr_rgb[base + 2u64],
+            hdr_rgb[base + 5u64],
+            hdr_rgb[base + 8u64],
+            hdr_rgb[base + 11u64],
+            hdr_rgb[base + 14u64],
+            hdr_rgb[base + 17u64],
+            hdr_rgb[base + 20u64],
+            hdr_rgb[base + 23u64],
+        ]))
+        let l_raw = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(lr_v8, r),
+                std.simd.f32x8.mul(lg_v8, g),
+            ),
+            std.simd.f32x8.mul(lb_v8, b),
+        )
+        let l = std.simd.f32x8.select(l_raw > zero8, l_raw, zero8)
+        let l_out = std.simd.f32x8.div(
+            std.simd.f32x8.mul(
+                l,
+                std.simd.f32x8.add(
+                    one8,
+                    std.simd.f32x8.div(l, wp2_v8),
+                ),
+            ),
+            std.simd.f32x8.add(one8, l),
+        )
+        let denom_l = std.simd.f32x8.select(l > eps_v8, l, eps_v8)
+        let scale = std.simd.f32x8.div(l_out, denom_l)
+        let out_r = dth_clamp01_v8(std.simd.f32x8.mul(r, scale))
+        let out_g = dth_clamp01_v8(std.simd.f32x8.mul(g, scale))
+        let out_b = dth_clamp01_v8(std.simd.f32x8.mul(b, scale))
+        let ra = std.simd.f32x8.to_array(out_r)
+        let ga = std.simd.f32x8.to_array(out_g)
+        let ba = std.simd.f32x8.to_array(out_b)
+        ldr_rgb[base] = ra[0]
+        ldr_rgb[base + 3u64] = ra[1]
+        ldr_rgb[base + 6u64] = ra[2]
+        ldr_rgb[base + 9u64] = ra[3]
+        ldr_rgb[base + 12u64] = ra[4]
+        ldr_rgb[base + 15u64] = ra[5]
+        ldr_rgb[base + 18u64] = ra[6]
+        ldr_rgb[base + 21u64] = ra[7]
+        ldr_rgb[base + 1u64] = ga[0]
+        ldr_rgb[base + 4u64] = ga[1]
+        ldr_rgb[base + 7u64] = ga[2]
+        ldr_rgb[base + 10u64] = ga[3]
+        ldr_rgb[base + 13u64] = ga[4]
+        ldr_rgb[base + 16u64] = ga[5]
+        ldr_rgb[base + 19u64] = ga[6]
+        ldr_rgb[base + 22u64] = ga[7]
+        ldr_rgb[base + 2u64] = ba[0]
+        ldr_rgb[base + 5u64] = ba[1]
+        ldr_rgb[base + 8u64] = ba[2]
+        ldr_rgb[base + 11u64] = ba[3]
+        ldr_rgb[base + 14u64] = ba[4]
+        ldr_rgb[base + 17u64] = ba[5]
+        ldr_rgb[base + 20u64] = ba[6]
+        ldr_rgb[base + 23u64] = ba[7]
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let base = i * 3u64
         let r = dth_sanitize_hdr_v(std.simd.f32x4.from_array([
@@ -440,6 +553,166 @@ priv fn dth_quantize_store4(
     std.simd.u8x16.store(px, mut dst_rgba8, doff)
 }
 
+// Quantize eight dithered channels at once into 0..255 integers.
+@inline(always)
+@overflow(wrap)
+priv fn dth_quantize8_ch(
+    v: simd<f32, 8>,
+    dither: simd<f32, 8>,
+) -> simd<u32, 8> {
+    let x = std.simd.f32x8.add(dth_clamp01_v8(v), dither)
+    let xc = dth_clamp01_v8(x)
+    let scaled = std.simd.f32x8.clamp(
+        std.simd.f32x8.add(
+            std.simd.f32x8.mul(xc, std.simd.f32x8.splat(255.0f32)),
+            std.simd.f32x8.splat(0.5f32),
+        ),
+        0.0f32,
+        255.0f32,
+    )
+    std.simd.f32x8.to_u32(scaled)
+}
+
+// Vectorized 4x4 Bayer threshold for eight horizontal pixels.
+@inline(always)
+@overflow(wrap)
+priv fn dth_bayer_dither8(x: u32, y: u32) -> simd<f32, 8> {
+    let xv = std.simd.u32x8.from_array([
+        x, x + 1u32, x + 2u32, x + 3u32,
+        x + 4u32, x + 5u32, x + 6u32, x + 7u32,
+    ])
+    let one = std.simd.u32x8.splat(1u32)
+    let three = std.simd.u32x8.splat(3u32)
+    let xb = xv & three
+    let yb = std.simd.u32x8.splat(y & 3u32)
+    let sub = ((xb & one) << 1u32) ^ (((yb & one) << 1u32) | (yb & one))
+    let xhi = (xb >> 1u32) & one
+    let yhi = (yb >> 1u32) & one
+    let block = (xhi << 1u32) ^ ((yhi << 1u32) | yhi)
+    let m = (sub << 2u32) | block
+    let noises = std.simd.f32x8.div(
+        std.simd.f32x8.add(
+            std.simd.u32x8.to_f32(m),
+            std.simd.f32x8.splat(0.5f32),
+        ),
+        std.simd.f32x8.splat(16.0f32),
+    )
+    std.simd.f32x8.div(
+        std.simd.f32x8.sub(noises, std.simd.f32x8.splat(0.5f32)),
+        std.simd.f32x8.splat(255.0f32),
+    )
+}
+
+// Non-negative finite fractional part matching dth_fract (8-wide).
+@inline(always)
+@overflow(wrap)
+priv fn dth_fract_unit_v8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let big = std.simd.f32x8.splat(8388608.0f32)
+    let safe = std.simd.f32x8.select(v >= big, zero, v)
+    let ti = std.simd.f32x8.to_i32(safe)
+    std.simd.f32x8.sub(safe, std.simd.i32x8.to_f32(ti))
+}
+
+// Vectorized Interleaved Gradient Noise dither for eight horizontal pixels.
+@inline(always)
+@overflow(wrap)
+priv fn dth_ign_dither8(x: u32, y: u32, frame_idx: u32) -> simd<f32, 8> {
+    let frame_f = std.simd.f32x8.splat(frame_idx.to_f32())
+    let xv = std.simd.u32x8.to_f32(std.simd.u32x8.from_array([
+        x, x + 1u32, x + 2u32, x + 3u32,
+        x + 4u32, x + 5u32, x + 6u32, x + 7u32,
+    ]))
+    let yv = std.simd.f32x8.splat(y.to_f32())
+    let fx = std.simd.f32x8.add(
+        xv,
+        std.simd.f32x8.mul(
+            std.simd.f32x8.splat(0.7548776662466927f32),
+            frame_f,
+        ),
+    )
+    let fy = std.simd.f32x8.add(
+        yv,
+        std.simd.f32x8.mul(
+            std.simd.f32x8.splat(0.5698402909980532f32),
+            frame_f,
+        ),
+    )
+    let inner = dth_fract_unit_v8(std.simd.f32x8.add(
+        std.simd.f32x8.mul(
+            std.simd.f32x8.splat(0.06711056f32),
+            fx,
+        ),
+        std.simd.f32x8.mul(
+            std.simd.f32x8.splat(0.00583715f32),
+            fy,
+        ),
+    ))
+    let noise = dth_fract_unit_v8(std.simd.f32x8.mul(
+        std.simd.f32x8.splat(52.9829189f32),
+        inner,
+    ))
+    std.simd.f32x8.div(
+        std.simd.f32x8.sub(noise, std.simd.f32x8.splat(0.5f32)),
+        std.simd.f32x8.splat(255.0f32),
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dth_quantize_store8(
+    src_rgb32f: [f32],
+    mut dst_rgba8: [u8],
+    so: u64,
+    doff: u64,
+    dither: simd<f32, 8>,
+) {
+    let r = std.simd.f32x8.from_array([
+        src_rgb32f[so],
+        src_rgb32f[so + 3u64],
+        src_rgb32f[so + 6u64],
+        src_rgb32f[so + 9u64],
+        src_rgb32f[so + 12u64],
+        src_rgb32f[so + 15u64],
+        src_rgb32f[so + 18u64],
+        src_rgb32f[so + 21u64],
+    ])
+    let g = std.simd.f32x8.from_array([
+        src_rgb32f[so + 1u64],
+        src_rgb32f[so + 4u64],
+        src_rgb32f[so + 7u64],
+        src_rgb32f[so + 10u64],
+        src_rgb32f[so + 13u64],
+        src_rgb32f[so + 16u64],
+        src_rgb32f[so + 19u64],
+        src_rgb32f[so + 22u64],
+    ])
+    let b = std.simd.f32x8.from_array([
+        src_rgb32f[so + 2u64],
+        src_rgb32f[so + 5u64],
+        src_rgb32f[so + 8u64],
+        src_rgb32f[so + 11u64],
+        src_rgb32f[so + 14u64],
+        src_rgb32f[so + 17u64],
+        src_rgb32f[so + 20u64],
+        src_rgb32f[so + 23u64],
+    ])
+    let rq = std.simd.u32x8.to_array(dth_quantize8_ch(r, dither))
+    let gq = std.simd.u32x8.to_array(dth_quantize8_ch(g, dither))
+    let bq = std.simd.u32x8.to_array(dth_quantize8_ch(b, dither))
+    let px = std.simd.u8x32.from_array([
+        rq[0].to_u8(), gq[0].to_u8(), bq[0].to_u8(), 255u8,
+        rq[1].to_u8(), gq[1].to_u8(), bq[1].to_u8(), 255u8,
+        rq[2].to_u8(), gq[2].to_u8(), bq[2].to_u8(), 255u8,
+        rq[3].to_u8(), gq[3].to_u8(), bq[3].to_u8(), 255u8,
+        rq[4].to_u8(), gq[4].to_u8(), bq[4].to_u8(), 255u8,
+        rq[5].to_u8(), gq[5].to_u8(), bq[5].to_u8(), 255u8,
+        rq[6].to_u8(), gq[6].to_u8(), bq[6].to_u8(), 255u8,
+        rq[7].to_u8(), gq[7].to_u8(), bq[7].to_u8(), 255u8,
+    ])
+    std.simd.u8x32.store(px, mut dst_rgba8, doff)
+}
+
 // ----------------------------------------------------------------------------
 // Dithered RGB32F -> RGBA8 quantizer with alpha fixed at 255.
 //
@@ -458,7 +731,7 @@ priv fn dth_quantize_store4(
 // count exceeds the non-negative i32 range, or either slice is too short
 // (destination untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_quantize_dither_rgba8_2d(
@@ -484,7 +757,8 @@ pub fn native_rsx_quantize_dither_rgba8_2d(
         return -1i32
     }
 
-    let full_w = w - (w & 3u64)
+    let full_w8 = w - (w & 7u64)
+    let full_w4 = w - (w & 3u64)
     let y: u64 = 0u64
     if use_ign == 0u32 {
         while y < h {
@@ -493,7 +767,14 @@ pub fn native_rsx_quantize_dither_rgba8_2d(
             let so = row_p * 3u64
             let doff = row_p * 4u64
             let x: u64 = 0u64
-            while x < full_w {
+            while x < full_w8 {
+                let dither = dth_bayer_dither8(x.to_u32(), y32)
+                dth_quantize_store8(src_rgb32f, mut dst_rgba8, so, doff, dither)
+                so += 24u64
+                doff += 32u64
+                x += 8u64
+            }
+            while x < full_w4 {
                 let dither = dth_bayer_dither4(x.to_u32(), y32)
                 dth_quantize_store4(src_rgb32f, mut dst_rgba8, so, doff, dither)
                 so += 12u64
@@ -520,7 +801,14 @@ pub fn native_rsx_quantize_dither_rgba8_2d(
             let so = row_p * 3u64
             let doff = row_p * 4u64
             let x: u64 = 0u64
-            while x < full_w {
+            while x < full_w8 {
+                let dither = dth_ign_dither8(x.to_u32(), y32, frame_idx)
+                dth_quantize_store8(src_rgb32f, mut dst_rgba8, so, doff, dither)
+                so += 24u64
+                doff += 32u64
+                x += 8u64
+            }
+            while x < full_w4 {
                 let dither = dth_ign_dither4(x.to_u32(), y32, frame_idx)
                 dth_quantize_store4(src_rgb32f, mut dst_rgba8, so, doff, dither)
                 so += 12u64

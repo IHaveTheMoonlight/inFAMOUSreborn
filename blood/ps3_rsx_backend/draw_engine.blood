@@ -1225,7 +1225,8 @@ pub fn RsxDrawEngine.total_completed_records(eng: RsxDrawEngine) -> u64 {
 }
 
 /// Counts exact adjacent transitions across a 64-bit key stream (PSO or SRV keys)
-/// starting from `init_prev` using u64x4 compares with scalar tail.
+/// starting from `init_prev` using 16-key unrolled u64x4 compares with scalar tail.
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn count_u64_key_transitions(keys: [u64], init_prev: u64) -> u64 {
@@ -1233,6 +1234,22 @@ pub fn count_u64_key_transitions(keys: [u64], init_prev: u64) -> u64 {
     if n == 0u64 { return 0u64 }
     let eq: u64 = if keys[0] == init_prev { 1u64 } else { 0u64 }
     let i: u64 = 1u64
+    while i + 16u64 <= n {
+        let cmp0 = std.simd.u64x4.load_slice(keys, i) ==
+            std.simd.u64x4.load_slice(keys, i - 1u64)
+        let cmp1 = std.simd.u64x4.load_slice(keys, i + 4u64) ==
+            std.simd.u64x4.load_slice(keys, i + 3u64)
+        let cmp2 = std.simd.u64x4.load_slice(keys, i + 8u64) ==
+            std.simd.u64x4.load_slice(keys, i + 7u64)
+        let cmp3 = std.simd.u64x4.load_slice(keys, i + 12u64) ==
+            std.simd.u64x4.load_slice(keys, i + 11u64)
+        let mask = (std.simd.boolx4.bitmask(cmp0) & 0xFu32) |
+            ((std.simd.boolx4.bitmask(cmp1) & 0xFu32) << 4u32) |
+            ((std.simd.boolx4.bitmask(cmp2) & 0xFu32) << 8u32) |
+            ((std.simd.boolx4.bitmask(cmp3) & 0xFu32) << 12u32)
+        eq = eq + std.u32.popcount(mask).to_u64()
+        i += 16u64
+    }
     while i + 4u64 <= n {
         let cmp = std.simd.u64x4.load_slice(keys, i) ==
             std.simd.u64x4.load_slice(keys, i - 1u64)
@@ -1251,6 +1268,7 @@ pub fn count_u64_key_transitions(keys: [u64], init_prev: u64) -> u64 {
 /// 64-bit key stream using explicit 256-bit AVX2 `std.simd.u32x8` equality
 /// with branchless `wrapping_sub` lane accumulation and 64-draw unrolling
 /// (zero `vmovmskps` / `popcnt` stalls in the hot loop).
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn count_split_key_transitions_simd(lo: [u32], hi: [u32], init_prev: u64) -> u64 {
@@ -1314,6 +1332,7 @@ pub fn count_split_key_transitions_simd(lo: [u32], hi: [u32], init_prev: u64) ->
 /// Counts exact adjacent transitions across split 32-bit low/high halves using
 /// 256-bit AVX2 `std.simd.u32x8` equality + `select` + `wrapping_add` with low
 /// register pressure (zero YMM stack spills on Zen 2).
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn count_split_key_transitions_avx2(lo: [u32], hi: [u32], init_prev: u64) -> u64 {
@@ -1326,7 +1345,24 @@ pub fn count_split_key_transitions_avx2(lo: [u32], hi: [u32], init_prev: u64) ->
     let one = std.simd.u32x8.splat(1u32)
     let acc0 = zero
     let acc1 = zero
+    let acc2 = zero
+    let acc3 = zero
     let i: u64 = 1u64
+    while i + 32u64 <= n {
+        let eq0 = (std.simd.u32x8.load_slice(l, i) == std.simd.u32x8.load_slice(l, i - 1u64)) &
+                  (std.simd.u32x8.load_slice(h, i) == std.simd.u32x8.load_slice(h, i - 1u64))
+        acc0 = std.simd.u32x8.wrapping_add(acc0, std.simd.u32x8.select(eq0, zero, one))
+        let eq1 = (std.simd.u32x8.load_slice(l, i + 8u64) == std.simd.u32x8.load_slice(l, i + 7u64)) &
+                  (std.simd.u32x8.load_slice(h, i + 8u64) == std.simd.u32x8.load_slice(h, i + 7u64))
+        acc1 = std.simd.u32x8.wrapping_add(acc1, std.simd.u32x8.select(eq1, zero, one))
+        let eq2 = (std.simd.u32x8.load_slice(l, i + 16u64) == std.simd.u32x8.load_slice(l, i + 15u64)) &
+                  (std.simd.u32x8.load_slice(h, i + 16u64) == std.simd.u32x8.load_slice(h, i + 15u64))
+        acc2 = std.simd.u32x8.wrapping_add(acc2, std.simd.u32x8.select(eq2, zero, one))
+        let eq3 = (std.simd.u32x8.load_slice(l, i + 24u64) == std.simd.u32x8.load_slice(l, i + 23u64)) &
+                  (std.simd.u32x8.load_slice(h, i + 24u64) == std.simd.u32x8.load_slice(h, i + 23u64))
+        acc3 = std.simd.u32x8.wrapping_add(acc3, std.simd.u32x8.select(eq3, zero, one))
+        i = i + 32u64
+    }
     while i + 16u64 <= n {
         let eq0 = (std.simd.u32x8.load_slice(l, i) == std.simd.u32x8.load_slice(l, i - 1u64)) &
                   (std.simd.u32x8.load_slice(h, i) == std.simd.u32x8.load_slice(h, i - 1u64))
@@ -1336,7 +1372,15 @@ pub fn count_split_key_transitions_avx2(lo: [u32], hi: [u32], init_prev: u64) ->
         acc1 = std.simd.u32x8.wrapping_add(acc1, std.simd.u32x8.select(eq1, zero, one))
         i = i + 16u64
     }
-    binds = binds + std.simd.u32x8.reduce_add(std.simd.u32x8.wrapping_add(acc0, acc1)).to_u64()
+    while i + 8u64 <= n {
+        let eq0 = (std.simd.u32x8.load_slice(l, i) == std.simd.u32x8.load_slice(l, i - 1u64)) &
+                  (std.simd.u32x8.load_slice(h, i) == std.simd.u32x8.load_slice(h, i - 1u64))
+        acc0 = std.simd.u32x8.wrapping_add(acc0, std.simd.u32x8.select(eq0, zero, one))
+        i = i + 8u64
+    }
+    let s01 = std.simd.u32x8.wrapping_add(acc0, acc1)
+    let s23 = std.simd.u32x8.wrapping_add(acc2, acc3)
+    binds = binds + std.simd.u32x8.reduce_add(std.simd.u32x8.wrapping_add(s01, s23)).to_u64()
     while i < n {
         if l[i] != l[i - 1u64] || h[i] != h[i - 1u64] { binds = binds + 1u64 }
         i = i + 1u64

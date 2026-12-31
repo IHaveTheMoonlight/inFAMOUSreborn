@@ -882,22 +882,50 @@ priv fn upscale_pack_rgba4(
 ) {
     let c255 = std.simd.f32x4.splat(255.0f32)
     let chalf = std.simd.f32x4.splat(0.5f32)
-    let ra = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(
+    let cmask = std.simd.u32x4.splat(0xFFu32)
+    let ra = std.simd.f32x4.to_u32(
         std.simd.f32x4.add(std.simd.f32x4.mul(r, c255), chalf),
-    ))
-    let ga = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(
+    )
+    let ga = std.simd.f32x4.to_u32(
         std.simd.f32x4.add(std.simd.f32x4.mul(g, c255), chalf),
-    ))
-    let ba = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(
+    )
+    let ba = std.simd.f32x4.to_u32(
         std.simd.f32x4.add(std.simd.f32x4.mul(b, c255), chalf),
-    ))
-    let px = std.simd.u8x16.from_array([
-        ra[0].to_u8(), ga[0].to_u8(), ba[0].to_u8(), 255u8,
-        ra[1].to_u8(), ga[1].to_u8(), ba[1].to_u8(), 255u8,
-        ra[2].to_u8(), ga[2].to_u8(), ba[2].to_u8(), 255u8,
-        ra[3].to_u8(), ga[3].to_u8(), ba[3].to_u8(), 255u8,
-    ])
-    std.simd.u8x16.store(px, mut dst, doff)
+    )
+    let packed = (ra & cmask)
+        | ((ga & cmask) << 8u32)
+        | ((ba & cmask) << 16u32)
+        | std.simd.u32x4.splat(0xFF000000u32)
+    std.simd.u32x4.store(packed, mut dst, doff)
+}
+
+// Pack eight RGB float pixels into eight little-endian RGBA8 texels (alpha 255).
+@inline(always)
+@overflow(wrap)
+priv fn upscale_pack_rgba8(
+    r: simd<f32, 8>,
+    g: simd<f32, 8>,
+    b: simd<f32, 8>,
+    mut dst: [u8],
+    doff: u64,
+) {
+    let c255 = std.simd.f32x8.splat(255.0f32)
+    let chalf = std.simd.f32x8.splat(0.5f32)
+    let cmask = std.simd.u32x8.splat(0xFFu32)
+    let ra = std.simd.f32x8.to_u32(
+        std.simd.f32x8.add(std.simd.f32x8.mul(r, c255), chalf),
+    )
+    let ga = std.simd.f32x8.to_u32(
+        std.simd.f32x8.add(std.simd.f32x8.mul(g, c255), chalf),
+    )
+    let ba = std.simd.f32x8.to_u32(
+        std.simd.f32x8.add(std.simd.f32x8.mul(b, c255), chalf),
+    )
+    let packed = (ra & cmask)
+        | ((ga & cmask) << 8u32)
+        | ((ba & cmask) << 16u32)
+        | std.simd.u32x8.splat(0xFF000000u32)
+    std.simd.u32x8.store(packed, mut dst, doff)
 }
 
 // Pure-Blood software upscale fallback (bilinear + optional RCAS-style unsharp mask)
@@ -913,15 +941,81 @@ pub fn upscale_software_frame(src: SoftwareFramebuffer, out_w: u32, out_h: u32, 
     let sharp = std.f32.clamp(sharpness, 0.0f32, 1.0f32)
     let inv_ow = 1.0f32 / dw.to_f32()
     let inv_oh = 1.0f32 / dh.to_f32()
-    let full_w = dw - (dw & 3u32)
+    let full_w8 = dw - (dw & 7u32)
+    let full_w4 = dw - (dw & 3u32)
     let doff: u64 = 0u64
     if sharp > 0.0f32 {
         let sharp_v = std.simd.f32x4.splat(sharp)
+        let sharp_v8 = std.simd.f32x8.splat(sharp)
         for y in 0u32..dh {
             let v = (y.to_f32() + 0.5f32) * inv_oh
             let u = 0.5f32 * inv_ow
             let x: u32 = 0u32
-            while x < full_w {
+            while x < full_w8 {
+                let u0 = u
+                let u1 = u0 + inv_ow
+                let u2 = u1 + inv_ow
+                let u3 = u2 + inv_ow
+                let u4 = u3 + inv_ow
+                let u5 = u4 + inv_ow
+                let u6 = u5 + inv_ow
+                let u7 = u6 + inv_ow
+                u = u7 + inv_ow
+                let (c0, a0) = sample_bilinear_5tap_rgb_clamp(src_v, sw, sh, u0, v)
+                let (c1, a1) = sample_bilinear_5tap_rgb_clamp(src_v, sw, sh, u1, v)
+                let (c2, a2) = sample_bilinear_5tap_rgb_clamp(src_v, sw, sh, u2, v)
+                let (c3, a3) = sample_bilinear_5tap_rgb_clamp(src_v, sw, sh, u3, v)
+                let (c4, a4) = sample_bilinear_5tap_rgb_clamp(src_v, sw, sh, u4, v)
+                let (c5, a5) = sample_bilinear_5tap_rgb_clamp(src_v, sw, sh, u5, v)
+                let (c6, a6) = sample_bilinear_5tap_rgb_clamp(src_v, sw, sh, u6, v)
+                let (c7, a7) = sample_bilinear_5tap_rgb_clamp(src_v, sw, sh, u7, v)
+                let cr = std.simd.f32x8.from_array([
+                    c0[0], c1[0], c2[0], c3[0], c4[0], c5[0], c6[0], c7[0],
+                ])
+                let cg = std.simd.f32x8.from_array([
+                    c0[1], c1[1], c2[1], c3[1], c4[1], c5[1], c6[1], c7[1],
+                ])
+                let cb = std.simd.f32x8.from_array([
+                    c0[2], c1[2], c2[2], c3[2], c4[2], c5[2], c6[2], c7[2],
+                ])
+                let ar = std.simd.f32x8.from_array([
+                    a0[0], a1[0], a2[0], a3[0], a4[0], a5[0], a6[0], a7[0],
+                ])
+                let ag = std.simd.f32x8.from_array([
+                    a0[1], a1[1], a2[1], a3[1], a4[1], a5[1], a6[1], a7[1],
+                ])
+                let ab = std.simd.f32x8.from_array([
+                    a0[2], a1[2], a2[2], a3[2], a4[2], a5[2], a6[2], a7[2],
+                ])
+                let rr = std.simd.f32x8.clamp(
+                    std.simd.f32x8.add(
+                        cr,
+                        std.simd.f32x8.mul(std.simd.f32x8.sub(cr, ar), sharp_v8),
+                    ),
+                    0.0f32,
+                    1.0f32,
+                )
+                let rg = std.simd.f32x8.clamp(
+                    std.simd.f32x8.add(
+                        cg,
+                        std.simd.f32x8.mul(std.simd.f32x8.sub(cg, ag), sharp_v8),
+                    ),
+                    0.0f32,
+                    1.0f32,
+                )
+                let rb = std.simd.f32x8.clamp(
+                    std.simd.f32x8.add(
+                        cb,
+                        std.simd.f32x8.mul(std.simd.f32x8.sub(cb, ab), sharp_v8),
+                    ),
+                    0.0f32,
+                    1.0f32,
+                )
+                upscale_pack_rgba8(rr, rg, rb, mut dst_m, doff)
+                doff = doff + 32u64
+                x += 8u32
+            }
+            while x < full_w4 {
                 let u0 = u
                 let u1 = u0 + inv_ow
                 let u2 = u1 + inv_ow
@@ -985,7 +1079,38 @@ pub fn upscale_software_frame(src: SoftwareFramebuffer, out_w: u32, out_h: u32, 
             let v = (y.to_f32() + 0.5f32) * inv_oh
             let u = 0.5f32 * inv_ow
             let x: u32 = 0u32
-            while x < full_w {
+            while x < full_w8 {
+                let u0 = u
+                let u1 = u0 + inv_ow
+                let u2 = u1 + inv_ow
+                let u3 = u2 + inv_ow
+                let u4 = u3 + inv_ow
+                let u5 = u4 + inv_ow
+                let u6 = u5 + inv_ow
+                let u7 = u6 + inv_ow
+                u = u7 + inv_ow
+                let c0 = sample_bilinear_rgb_clamp(src_v, sw, sh, u0, v)
+                let c1 = sample_bilinear_rgb_clamp(src_v, sw, sh, u1, v)
+                let c2 = sample_bilinear_rgb_clamp(src_v, sw, sh, u2, v)
+                let c3 = sample_bilinear_rgb_clamp(src_v, sw, sh, u3, v)
+                let c4 = sample_bilinear_rgb_clamp(src_v, sw, sh, u4, v)
+                let c5 = sample_bilinear_rgb_clamp(src_v, sw, sh, u5, v)
+                let c6 = sample_bilinear_rgb_clamp(src_v, sw, sh, u6, v)
+                let c7 = sample_bilinear_rgb_clamp(src_v, sw, sh, u7, v)
+                let cr = std.simd.f32x8.from_array([
+                    c0[0], c1[0], c2[0], c3[0], c4[0], c5[0], c6[0], c7[0],
+                ])
+                let cg = std.simd.f32x8.from_array([
+                    c0[1], c1[1], c2[1], c3[1], c4[1], c5[1], c6[1], c7[1],
+                ])
+                let cb = std.simd.f32x8.from_array([
+                    c0[2], c1[2], c2[2], c3[2], c4[2], c5[2], c6[2], c7[2],
+                ])
+                upscale_pack_rgba8(cr, cg, cb, mut dst_m, doff)
+                doff = doff + 32u64
+                x += 8u32
+            }
+            while x < full_w4 {
                 let u0 = u
                 let u1 = u0 + inv_ow
                 let u2 = u1 + inv_ow

@@ -50,12 +50,11 @@ pub fn native_vcb_mark_dirty_range(
     // Invalid range: all 16 words of every history entry become 0xFFFFFFFF.
     if rlo > rhi || rhi >= VCB_SLOTS {
         let all_ones = std.simd.u32x8.splat(0xFFFFFFFFu32)
-        let h: u32 = 0u32
-        while h < entries {
-            let base = h.to_u64() * VCB_WORDS.to_u64()
-            std.simd.u32x8.store_slice(all_ones, mut hist_masks, base)
-            std.simd.u32x8.store_slice(all_ones, mut hist_masks, base + 8u64)
-            h += 1u32
+        let total_words = entries.to_u64() * VCB_WORDS.to_u64()
+        let w: u64 = 0u64
+        while w + 8u64 <= total_words {
+            std.simd.u32x8.store_slice(all_ones, mut hist_masks, w)
+            w += 8u64
         }
         return
     }
@@ -80,18 +79,24 @@ pub fn native_vcb_mark_dirty_range(
     }
 
     // Multi-word range: partial first word, full interior words, partial last.
+    let all_ones = std.simd.u32x8.splat(0xFFFFFFFFu32)
     let h: u32 = 0u32
+    let base: u64 = 0u64
     while h < entries {
-        let base = h.to_u64() * VCB_WORDS.to_u64()
         let first = base + w0.to_u64()
         hist_masks[first] = hist_masks[first] | lo_mask
         let wi = w0 + 1u32
+        while wi + 8u32 <= w1 {
+            std.simd.u32x8.store_slice(all_ones, mut hist_masks, base + wi.to_u64())
+            wi += 8u32
+        }
         while wi < w1 {
             hist_masks[base + wi.to_u64()] = 0xFFFFFFFFu32
             wi += 1u32
         }
         let last = base + w1.to_u64()
         hist_masks[last] = hist_masks[last] | hi_mask
+        base += VCB_WORDS.to_u64()
         h += 1u32
     }
 }
@@ -101,9 +106,9 @@ pub fn native_vcb_mark_dirty_range(
 //
 // For each 32-bit mask word, only the set bits of
 // `(dirty_mask16[w] & used_mask16[w])` are visited using `trailing_zeros`.
-// Adjacent active slots are compared as a 32-byte pair with
-// `std.simd.u32x8`; isolated slots use `std.simd.u32x4`. Only slots whose
-// contents differ from `dst` are copied from `src`.
+// Four adjacent active slots are compared as two 32-byte pairs, adjacent
+// pairs as one 32-byte compare with `std.simd.u32x8`, and isolated slots use
+// `std.simd.u32x4`. Only slots whose contents differ from `dst` are copied.
 //
 // Returns the number of modified 16-byte constant slots (0 means every active
 // dirty slot already matches `src`, so the caller can skip the WC upload).
@@ -138,7 +143,14 @@ pub fn native_vcb_diff_and_copy_masked(
     // Materialize active bits so cross-word adjacent pairs coalesce cleanly.
     let active: [u32; 16] = [0u32; 16]
     let word_limit = (slot_limit + 31u32) >> 5u32
+    let full_words = slot_limit >> 5u32
     let wi: u32 = 0u32
+    while wi + 8u32 <= full_words {
+        let d = std.simd.u32x8.load_slice(dirty_mask16, wi.to_u64())
+        let u = std.simd.u32x8.load_slice(used_mask16, wi.to_u64())
+        std.simd.u32x8.store_slice(d & u, mut active, wi.to_u64())
+        wi += 8u32
+    }
     while wi < word_limit {
         let word = dirty_mask16[wi.to_u64()] & used_mask16[wi.to_u64()]
         let base_slot = wi << 5u32
@@ -154,11 +166,39 @@ pub fn native_vcb_diff_and_copy_masked(
     let changed: u32 = 0u32
     let w: u32 = 0u32
     while w < word_limit {
-        let bits = active[w.to_u64()]
-        while bits != 0u32 {
+        let mut_bits = active[w.to_u64()]
+        while mut_bits != 0u32 {
+            let bits = mut_bits
             let bit = std.u32.trailing_zeros(bits)
             let slot = (w << 5u32) + bit
             let off = slot.to_u64() << 4u64
+
+            // Four consecutive slots inside one word become two 32-byte pairs.
+            let four_adjacent = if bit <= 28u32 {
+                ((bits >> bit) & 0xFu32) == 0xFu32
+            } else {
+                false
+            }
+            if four_adjacent {
+                let sv0 = std.simd.u32x8.load(src, off)
+                let dv0 = std.simd.u32x8.load(dst, off)
+                let diff0 = std.simd.boolx8.bitmask(sv0 != dv0)
+                if diff0 != 0u32 {
+                    std.simd.u32x8.store(sv0, mut dst, off)
+                    if (diff0 & 0x0Fu32) != 0u32 { changed += 1u32 }
+                    if (diff0 & 0xF0u32) != 0u32 { changed += 1u32 }
+                }
+                let sv1 = std.simd.u32x8.load(src, off + 32u64)
+                let dv1 = std.simd.u32x8.load(dst, off + 32u64)
+                let diff1 = std.simd.boolx8.bitmask(sv1 != dv1)
+                if diff1 != 0u32 {
+                    std.simd.u32x8.store(sv1, mut dst, off + 32u64)
+                    if (diff1 & 0x0Fu32) != 0u32 { changed += 1u32 }
+                    if (diff1 & 0xF0u32) != 0u32 { changed += 1u32 }
+                }
+                mut_bits = bits & (0xFFFFFFFFu32 ^ (0xFu32 << bit))
+                continue
+            }
 
             let next_adjacent = if bit < 31u32 {
                 ((bits >> (bit + 1u32)) & 1u32) != 0u32
@@ -179,9 +219,9 @@ pub fn native_vcb_diff_and_copy_masked(
                     if (diff & 0xF0u32) != 0u32 { changed += 1u32 }
                 }
                 if bit < 31u32 {
-                    bits = bits & (0xFFFFFFFFu32 ^ (3u32 << bit))
+                    mut_bits = bits & (0xFFFFFFFFu32 ^ (3u32 << bit))
                 } else {
-                    bits = 0u32
+                    mut_bits = 0u32
                     let next_w = (w + 1u32).to_u64()
                     active[next_w] = active[next_w] & 0xFFFFFFFEu32
                 }
@@ -192,7 +232,7 @@ pub fn native_vcb_diff_and_copy_masked(
                     std.simd.u32x4.store(sv, mut dst, off)
                     changed += 1u32
                 }
-                bits = bits & (0xFFFFFFFFu32 ^ (1u32 << bit))
+                mut_bits = bits & (0xFFFFFFFFu32 ^ (1u32 << bit))
             }
         }
         w += 1u32
@@ -204,8 +244,8 @@ pub fn native_vcb_diff_and_copy_masked(
 // Copy only the active constant slots set in `used_mask16`.
 //
 // Consecutive active slots are coalesced into runs: even pairs are stored with
-// 32-byte `std.simd.u32x8` stores (four-pair unrolled for long runs), and an
-// odd trailing slot uses a 16-byte `std.simd.u32x4` store.
+// 32-byte `std.simd.u32x8` stores (eight-pair unrolled for long runs, then
+// four-pair), and an odd trailing slot uses a 16-byte `std.simd.u32x4` store.
 //
 // Returns the total number of 16-byte constant slots copied.
 // ----------------------------------------------------------------------------
@@ -257,6 +297,26 @@ pub fn native_vcb_copy_used_consts(
         let run_end = if j > slot_limit { slot_limit } else { j }
 
         let s = run_start
+        while s + 16u32 <= run_end {
+            let off = s.to_u64() << 4u64
+            let v0 = std.simd.u32x8.load(src, off)
+            let v1 = std.simd.u32x8.load(src, off + 32u64)
+            let v2 = std.simd.u32x8.load(src, off + 64u64)
+            let v3 = std.simd.u32x8.load(src, off + 96u64)
+            let v4 = std.simd.u32x8.load(src, off + 128u64)
+            let v5 = std.simd.u32x8.load(src, off + 160u64)
+            let v6 = std.simd.u32x8.load(src, off + 192u64)
+            let v7 = std.simd.u32x8.load(src, off + 224u64)
+            std.simd.u32x8.store(v0, mut dst, off)
+            std.simd.u32x8.store(v1, mut dst, off + 32u64)
+            std.simd.u32x8.store(v2, mut dst, off + 64u64)
+            std.simd.u32x8.store(v3, mut dst, off + 96u64)
+            std.simd.u32x8.store(v4, mut dst, off + 128u64)
+            std.simd.u32x8.store(v5, mut dst, off + 160u64)
+            std.simd.u32x8.store(v6, mut dst, off + 192u64)
+            std.simd.u32x8.store(v7, mut dst, off + 224u64)
+            s += 16u32
+        }
         while s + 8u32 <= run_end {
             let off = s.to_u64() << 4u64
             let v0 = std.simd.u32x8.load(src, off)

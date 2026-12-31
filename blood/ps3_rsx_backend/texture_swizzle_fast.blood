@@ -133,17 +133,32 @@ priv fn rsx_unswizzle_4x4_u32(
 
 @inline(always)
 @overflow(wrap)
+priv fn rsx_swizzle_morton_mask_u16() -> simd<u8, 16> {
+    std.simd.u8x16.from_array([
+        0u8, 1u8, 2u8, 3u8, 8u8, 9u8, 10u8, 11u8,
+        4u8, 5u8, 6u8, 7u8, 12u8, 13u8, 14u8, 15u8,
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rsx_swizzle_morton_mask_u8() -> simd<u8, 16> {
+    std.simd.u8x16.from_array([
+        0u8, 1u8, 4u8, 5u8, 2u8, 3u8, 6u8, 7u8,
+        8u8, 9u8, 12u8, 13u8, 10u8, 11u8, 14u8, 15u8,
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn rsx_unswizzle_4x4_u16(
     src: [u8],
     s: u64,
     mut dst: [u8],
     d0: u64,
     dp: u64,
+    pat: simd<u8, 16>,
 ) {
-    let pat = std.simd.u8x16.from_array([
-        0u8, 1u8, 2u8, 3u8, 8u8, 9u8, 10u8, 11u8,
-        4u8, 5u8, 6u8, 7u8, 12u8, 13u8, 14u8, 15u8,
-    ])
     let a = std.simd.u8x16.to_array(
         std.simd.u8x16.swizzle(std.simd.u8x16.load(src, s), pat),
     )
@@ -165,11 +180,8 @@ priv fn rsx_unswizzle_4x4_u8(
     mut dst: [u8],
     d0: u64,
     dp: u64,
+    pat: simd<u8, 16>,
 ) {
-    let pat = std.simd.u8x16.from_array([
-        0u8, 1u8, 4u8, 5u8, 2u8, 3u8, 6u8, 7u8,
-        8u8, 9u8, 12u8, 13u8, 10u8, 11u8, 14u8, 15u8,
-    ])
     let r = std.simd.u8x16.to_array(
         std.simd.u8x16.swizzle(std.simd.u8x16.load(src, s), pat),
     )
@@ -277,6 +289,7 @@ pub fn native_rsx_unswizzle_2d_u16(
     let my: u32 = 0u32
     let y: u32 = 0u32
     if m >= 2u32 {
+        let pat = rsx_swizzle_morton_mask_u16()
         while y < height {
             let row_base = my | ((y >> m) << high_shift)
             let drow = y.to_u64() * pitch
@@ -286,7 +299,7 @@ pub fn native_rsx_unswizzle_2d_u16(
                 let x_high = (x >> m) << high_shift
                 let s_off = (row_base | mx | x_high).to_u64() << 1u64
                 let d_off = drow + (x.to_u64() << 1u64)
-                rsx_unswizzle_4x4_u16(src, s_off, mut dst, d_off, pitch)
+                rsx_unswizzle_4x4_u16(src, s_off, mut dst, d_off, pitch, pat)
                 mx = rsx_morton_step4(mx, x_mask, y_mask)
                 x += 4u32
             }
@@ -344,6 +357,7 @@ pub fn native_rsx_unswizzle_2d_u8(
     let my: u32 = 0u32
     let y: u32 = 0u32
     if m >= 2u32 {
+        let pat = rsx_swizzle_morton_mask_u8()
         while y < height {
             let row_base = my | ((y >> m) << high_shift)
             let drow = y.to_u64() * pitch
@@ -353,7 +367,7 @@ pub fn native_rsx_unswizzle_2d_u8(
                 let x_high = (x >> m) << high_shift
                 let s_off = (row_base | mx | x_high).to_u64()
                 let d_off = drow + x.to_u64()
-                rsx_unswizzle_4x4_u8(src, s_off, mut dst, d_off, pitch)
+                rsx_unswizzle_4x4_u8(src, s_off, mut dst, d_off, pitch, pat)
                 mx = rsx_morton_step4(mx, x_mask, y_mask)
                 x += 4u32
             }
@@ -407,7 +421,15 @@ pub fn native_rsx_argb8_be_to_rgba8(
     }
 
     let i: u64 = 0u64
-    while i + 8u64 <= count {
+    while i + 16u64 <= count {
+        let off = i * 4u64
+        let v0 = std.simd.u32x8.load(src, off)
+        let v1 = std.simd.u32x8.load(src, off + 32u64)
+        std.simd.u32x8.store(std.simd.u32x8.rotate_right(v0, 8u32), mut dst, off)
+        std.simd.u32x8.store(std.simd.u32x8.rotate_right(v1, 8u32), mut dst, off + 32u64)
+        i += 16u64
+    }
+    if i + 8u64 <= count {
         let off = i * 4u64
         let v = std.simd.u32x8.load(src, off)
         let swizzled = std.simd.u32x8.rotate_right(v, 8u32)
@@ -484,7 +506,14 @@ pub fn native_rsx_dxt_pitch_copy(
         let srow = y * sp
         let drow = y * dp
         let off: u64 = 0u64
-        while off + 32u64 <= row_bytes {
+        while off + 64u64 <= row_bytes {
+            let b0 = std.simd.u8x32.load(src, srow + off)
+            let b1 = std.simd.u8x32.load(src, srow + off + 32u64)
+            std.simd.u8x32.store(b0, mut dst, drow + off)
+            std.simd.u8x32.store(b1, mut dst, drow + off + 32u64)
+            off += 64u64
+        }
+        if off + 32u64 <= row_bytes {
             let block = std.simd.u8x32.load(src, srow + off)
             std.simd.u8x32.store(block, mut dst, drow + off)
             off += 32u64

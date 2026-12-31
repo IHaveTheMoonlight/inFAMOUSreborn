@@ -317,8 +317,11 @@ static inline __attribute__((always_inline)) void spu_dma_copy(
             vst1q_u8(d + n - 16u, v1);
             return;
         }
+        if (n == 8u) { uint64_t a; __builtin_memcpy(&a, s, 8); __builtin_memcpy(d, &a, 8); return; }
         if (n >= 8u) { uint64_t a, b; __builtin_memcpy(&a, s, 8); __builtin_memcpy(&b, s + n - 8u, 8); __builtin_memcpy(d, &a, 8); __builtin_memcpy(d + n - 8u, &b, 8); return; }
+        if (n == 4u) { uint32_t a; __builtin_memcpy(&a, s, 4); __builtin_memcpy(d, &a, 4); return; }
         if (n >= 4u) { uint32_t a, b; __builtin_memcpy(&a, s, 4); __builtin_memcpy(&b, s + n - 4u, 4); __builtin_memcpy(d, &a, 4); __builtin_memcpy(d + n - 4u, &b, 4); return; }
+        if (n == 2u) { uint16_t a; __builtin_memcpy(&a, s, 2); __builtin_memcpy(d, &a, 2); return; }
         if (n >= 2u) { uint16_t a, b; __builtin_memcpy(&a, s, 2); __builtin_memcpy(&b, s + n - 2u, 2); __builtin_memcpy(d, &a, 2); __builtin_memcpy(d + n - 2u, &b, 2); return; }
         if (n == 1u) { *d = *s; }
         return;
@@ -376,8 +379,11 @@ static inline __attribute__((always_inline)) void spu_dma_copy(
             _mm_storeu_si128((__m128i*)(void*)(d + n - 16u), v1);
             return;
         }
+        if (n == 8u) { uint64_t a; __builtin_memcpy(&a, s, 8); __builtin_memcpy(d, &a, 8); return; }
         if (n >= 8u) { uint64_t a, b; __builtin_memcpy(&a, s, 8); __builtin_memcpy(&b, s + n - 8u, 8); __builtin_memcpy(d, &a, 8); __builtin_memcpy(d + n - 8u, &b, 8); return; }
+        if (n == 4u) { uint32_t a; __builtin_memcpy(&a, s, 4); __builtin_memcpy(d, &a, 4); return; }
         if (n >= 4u) { uint32_t a, b; __builtin_memcpy(&a, s, 4); __builtin_memcpy(&b, s + n - 4u, 4); __builtin_memcpy(d, &a, 4); __builtin_memcpy(d + n - 4u, &b, 4); return; }
+        if (n == 2u) { uint16_t a; __builtin_memcpy(&a, s, 2); __builtin_memcpy(d, &a, 2); return; }
         if (n >= 2u) { uint16_t a, b; __builtin_memcpy(&a, s, 2); __builtin_memcpy(&b, s + n - 2u, 2); __builtin_memcpy(d, &a, 2); __builtin_memcpy(d + n - 2u, &b, 2); return; }
         if (n == 1u) { *d = *s; }
         return;
@@ -461,8 +467,11 @@ static inline __attribute__((always_inline)) void spu_dma_copy(
             _mm_storeu_si128((__m128i*)(void*)(d + n - 16u), v1);
             return;
         }
+        if (n == 8u) { uint64_t a; __builtin_memcpy(&a, s, 8); __builtin_memcpy(d, &a, 8); return; }
         if (n >= 8u) { uint64_t a, b; __builtin_memcpy(&a, s, 8); __builtin_memcpy(&b, s + n - 8u, 8); __builtin_memcpy(d, &a, 8); __builtin_memcpy(d + n - 8u, &b, 8); return; }
+        if (n == 4u) { uint32_t a; __builtin_memcpy(&a, s, 4); __builtin_memcpy(d, &a, 4); return; }
         if (n >= 4u) { uint32_t a, b; __builtin_memcpy(&a, s, 4); __builtin_memcpy(&b, s + n - 4u, 4); __builtin_memcpy(d, &a, 4); __builtin_memcpy(d + n - 4u, &b, 4); return; }
+        if (n == 2u) { uint16_t a; __builtin_memcpy(&a, s, 2); __builtin_memcpy(d, &a, 2); return; }
         if (n >= 2u) { uint16_t a, b; __builtin_memcpy(&a, s, 2); __builtin_memcpy(&b, s + n - 2u, 2); __builtin_memcpy(d, &a, 2); __builtin_memcpy(d + n - 2u, &b, 2); return; }
         if (n == 1u) { *d = *s; }
         return;
@@ -1535,6 +1544,22 @@ static inline __attribute__((always_inline)) int mfc_span_any_reserved_fast(uint
 
 typedef struct mfc_put_span { uint32_t a0, a1; } mfc_put_span;
 
+static __attribute__((noinline, cold)) void mfc_list_stall_log(
+    const spu_context* spu, uint32_t t, uint32_t el, uint32_t left, uint32_t dest_lsa)
+{
+    static int _n = 0;
+    if (_n < 200 && _n++ < 200)
+        fprintf(stderr, "[mfc-list] STALL img=%d tag=%u elem@0x%05X "
+                "left=%u dest=0x%05X (SN raised, parked mask=0x%X) "
+                "loadJobState@12A0=%02X%02X%02X%02X %02X%02X%02X%02X\n",
+                spu->image_id, t, el, left, dest_lsa,
+                spu->list_stall_mask,
+                spu->ls[0x12A0], spu->ls[0x12A1],
+                spu->ls[0x12A2], spu->ls[0x12A3],
+                spu->ls[0x12A4], spu->ls[0x12A5],
+                spu->ls[0x12A6], spu->ls[0x12A7]);
+}
+
 static inline __attribute__((always_inline)) void mfc_putl_flush_dekker(
     spu_context* spu, mfc_put_span* pending, uint32_t* pending_n)
 {
@@ -1639,6 +1664,7 @@ static __attribute__((noinline)) uint32_t mfc_run_list_put_fast(
 {
     mfc_put_span pending_put[64];
     uint32_t pending_n = 0u;
+    uint32_t last_a0 = 0u, last_a1 = 0u;
     uint32_t dest_lsa = *dest_lsa_io;
     uint32_t cached_pg = ~0u;
     uint32_t i = 0u;
@@ -1677,18 +1703,20 @@ static __attribute__((noinline)) uint32_t mfc_run_list_put_fast(
         if (__builtin_expect(coh_armed && spu_coh_range_reserved_armed_fast(a0, a1), 0)) break;
         if (__builtin_expect(!mfc_pg_range_ok_cached(pg_bm, eal, xfer_size, &cached_pg), 0)) break;
         spu_dma_copy(vm + eal, ls_base + transfer_lsa, xfer_size);
-        if (pending_n > 0u && pending_put[pending_n - 1u].a1 < 0xFFFFFF80u &&
-            a0 <= pending_put[pending_n - 1u].a1 + 128u &&
-            a1 >= pending_put[pending_n - 1u].a0 &&
-            pending_put[pending_n - 1u].a1 - pending_put[pending_n - 1u].a0 < 0x10000u) {
-            if (a0 < pending_put[pending_n - 1u].a0) pending_put[pending_n - 1u].a0 = a0;
-            if (a1 > pending_put[pending_n - 1u].a1) pending_put[pending_n - 1u].a1 = a1;
+        if (pending_n > 0u && last_a1 < 0xFFFFFF80u &&
+            a0 <= last_a1 + 128u &&
+            a1 >= last_a0 &&
+            last_a1 - last_a0 < 0x10000u) {
+            if (a0 < last_a0) { last_a0 = a0; pending_put[pending_n - 1u].a0 = a0; }
+            if (a1 > last_a1) { last_a1 = a1; pending_put[pending_n - 1u].a1 = a1; }
         } else {
             if (__builtin_expect(pending_n == 64u, 0))
                 mfc_putl_flush_dekker(spu, pending_put, &pending_n);
             pending_put[pending_n].a0 = a0;
             pending_put[pending_n].a1 = a1;
             pending_n++;
+            last_a0 = a0;
+            last_a1 = a1;
         }
         if (__builtin_expect(put_hook != NULL, 0)) {
             mfc_putl_flush_dekker(spu, pending_put, &pending_n);
@@ -1824,20 +1852,31 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
               unsigned d = spu_sn_defer_ticks();
               if (d) { g_sn_defer_ctx = (void*)spu; g_sn_defer = d; } }
             spu_ch_wake(spu);
-            { static int _n = 0; if (_n < 200 && _n++ < 200)
-                fprintf(stderr, "[mfc-list] STALL img=%d tag=%u elem@0x%05X "
-                        "left=%u dest=0x%05X (SN raised, parked mask=0x%X) "
-                        "loadJobState@12A0=%02X%02X%02X%02X %02X%02X%02X%02X\n",
-                        spu->image_id, t, el, num_left - i - 1, dest_lsa,
-                        spu->list_stall_mask,
-                        spu->ls[0x12A0], spu->ls[0x12A1],
-                        spu->ls[0x12A2], spu->ls[0x12A3],
-                        spu->ls[0x12A4], spu->ls[0x12A5],
-                        spu->ls[0x12A6], spu->ls[0x12A7]); }
+            mfc_list_stall_log(spu, t, el, num_left - i - 1, dest_lsa);
             return 0;
         }
     }
     return 0;
+}
+
+static __attribute__((noinline, cold)) void mfc_list_resume_log(
+    const spu_context* spu, uint32_t t)
+{
+    static int _n = 0;
+    if (_n < 200 && _n++ < 200)
+        fprintf(stderr, "[mfc-list] RESUME img=%d tag=%u elem@0x%05X left=%u\n",
+                spu->image_id, t, spu->list_stall_elem_lsa[t],
+                spu->list_stall_remaining[t]);
+    static int _nre = 0;
+    if (_nre < 200 && _nre++ < 200) {
+        uint32_t _e = spu->list_stall_elem_lsa[t] & SPU_LS_MASK;
+        fprintf(stderr, "[mfc-list] RESUME-ELEMS dest=0x%05X elems\n0x%05X:",
+                spu->list_stall_dest_lsa[t], _e);
+        for (uint32_t _o = 0; _o < 16 && (_e + _o) + 3 < SPU_LS_SIZE; _o += 4)
+            fprintf(stderr, " %02X%02X%02X%02X", spu->ls[_e+_o], spu->ls[_e+_o+1],
+                    spu->ls[_e+_o+2], spu->ls[_e+_o+3]);
+        fprintf(stderr, "\n");
+    }
 }
 
 /* Resume a parked list after MFC_WrListStallAck names its tag group. May park
@@ -1854,23 +1893,12 @@ static inline int mfc_list_stall_ack(struct mfc_engine* mfc, spu_context* spu,
         return 0;
     }
     spu->list_stall_mask &= ~(1u << t);          /* clears; re-set if it re-parks */
-    { static int _n = 0; if (_n < 200 && _n++ < 200)   /* v102 */
-        fprintf(stderr, "[mfc-list] RESUME img=%d tag=%u elem@0x%05X left=%u\n",
-                spu->image_id, t, spu->list_stall_elem_lsa[t],
-                spu->list_stall_remaining[t]); }
     /* What the stall handler left in the remaining elements, and where they are
      * about to land. If the handler was supposed to fill in the claimed job's
      * EA and did not, the elements read back empty and the transfer is a no-op
-     * -- which looks identical to "the pipeline never ran" from the PPU side. */
-    /* 2026-10-04: was UNCAPPED -- 6 unbuffered stderr writes per stall-resume, ~1000/s
-     * in-game across all SPU threads. Now first 200 only. */
-    { static int _nre = 0; if (_nre < 200 && _nre++ < 200) { uint32_t _e = spu->list_stall_elem_lsa[t] & SPU_LS_MASK;
-      fprintf(stderr, "[mfc-list] RESUME-ELEMS dest=0x%05X elems\n0x%05X:",
-              spu->list_stall_dest_lsa[t], _e);
-      for (uint32_t _o = 0; _o < 16 && (_e + _o) + 3 < SPU_LS_SIZE; _o += 4)
-          fprintf(stderr, " %02X%02X%02X%02X", spu->ls[_e+_o], spu->ls[_e+_o+1],
-                  spu->ls[_e+_o+2], spu->ls[_e+_o+3]);
-      fprintf(stderr, "\n"); } }
+     * -- which looks identical to "the pipeline never ran" from the PPU side.
+     * Logging is capped (200) and kept out of line. */
+    mfc_list_resume_log(spu, t);
     int rc = mfc_run_list(spu, spu->list_stall_elem_lsa[t], spu->list_stall_remaining[t],
                           spu->list_stall_dest_lsa[t], spu->list_stall_ea_base[t],
                           spu->list_stall_cmd[t], t);
@@ -2476,6 +2504,17 @@ static __attribute__((noinline, cold)) void mfc_repeat_halt_slow(
     spu_halt(spu);
 }
 
+static __attribute__((noinline, cold)) void mfc_submit_log_list_issue(
+    const spu_context* spu, uint32_t cmd, uint32_t lsa, uint32_t list_lsa,
+    uint32_t size, uint32_t tag)
+{
+    static int _l = 0;
+    if (_l < 32 && _l++ < 32)
+        fprintf(stderr, "[mfc-list] ISSUE img=%d cmd=0x%02X dest_lsa=0x%05X "
+                "list\n0x%05X size=0x%X (%u elems) tag=%u\n",
+                spu->image_id, cmd, lsa, list_lsa, size, size / 8, tag);
+}
+
 /*
  * Submit and immediately execute an MFC command.
  * This is the main entry point called when the SPU writes to MFC_Cmd.
@@ -2565,11 +2604,7 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
          * never fills. Always report the issue: the DESTINATION lsa is the
          * value the whole transfer hangs on. */
         if (__builtin_expect(g_spu_dmastat_enabled, 0)) g_spu_dmastat.n_list++;   /* v102 [DMASTAT] */
-        { static int _l = 0; if (_l < 32 && _l++ < 32)   /* v102: was a shared RMW per list DMA */
-            fprintf(stderr, "[mfc-list] ISSUE img=%d cmd=0x%02X dest_lsa=0x%05X "
-                    "list\n0x%05X size=0x%X (%u elems) tag=%u\n",
-                    spu->image_id, cmd, lsa, (uint32_t)ea & SPU_LS_MASK,
-                    size, size / 8, tag); }
+        mfc_submit_log_list_issue(spu, cmd, lsa, (uint32_t)ea & SPU_LS_MASK, size, tag);
         rc = mfc_do_list_transfer(spu, (uint32_t)ea & SPU_LS_MASK,
                                   ea & 0xFFFFFFFF00000000ull, size, cmd);
     } else {

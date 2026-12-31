@@ -186,10 +186,11 @@ static int ls_release_locked(spu_context* ctx, int keep_runnable)
     int idx = ls_find_slot(ctx);
     uint64_t now = ls_now_ns();
 
-    if (s_holder == ctx && idx >= 0 && ls_any_other_active(idx)) {
-        uint64_t held = now - s_holder_acquired_ns;
+    if (s_holder == ctx && idx >= 0) {
+        const uint64_t held = now - s_holder_acquired_ns;
         if (__builtin_expect(held > YZ_LOCKSTEP_STARVE_NS &&
-                             s_watchdog_prints < YZ_LOCKSTEP_STARVE_PRINTS, 0))
+                             s_watchdog_prints < YZ_LOCKSTEP_STARVE_PRINTS, 0) &&
+            ls_any_other_active(idx))
             ls_warn_starvation(ctx);
     }
 

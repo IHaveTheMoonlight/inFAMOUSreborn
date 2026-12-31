@@ -583,10 +583,12 @@ void spu_depth_guard(spu_context* ctx)
     static _Thread_local struct {
         uint32_t ring[SPU_DEPTH_RING];
         uint32_t n;
+        uint32_t idx;
     } s_ring;
     if (__builtin_expect(g_spu_depth_lim == 0, 0)) g_spu_depth_lim = max;   /* v30: arms the inline gate */
     if (ctx->host_depth + 64 < max) return;
-    s_ring.ring[s_ring.n % SPU_DEPTH_RING] = ((uint32_t)ctx->pc & SPU_LS_MASK);
+    s_ring.ring[s_ring.idx] = ((uint32_t)ctx->pc & SPU_LS_MASK);
+    if (++s_ring.idx == SPU_DEPTH_RING) s_ring.idx = 0u;
     s_ring.n++;
 
     if (ctx->host_depth < max) return;
@@ -777,9 +779,8 @@ run_fn:
 void spu_drain_call(spu_context* ctx, uint32_t return_pc)
 {
     spu_depth_guard_fast(ctx);
-    const uint32_t ret_pc = return_pc & SPU_LS_MASK;
     void (*fn)(spu_context*) = g_spu_trampoline_fn;
-    if (__builtin_expect(((ctx->pc ^ ret_pc) & SPU_LS_MASK) == 0u, 1)) {
+    if (__builtin_expect(((ctx->pc ^ return_pc) & SPU_LS_MASK) == 0u, 1)) {
         if (__builtin_expect(!fn, 1)) {
             int fr = __atomic_load_n(&s_drain_fastret, __ATOMIC_RELAXED);
             if (__builtin_expect(fr < 0, 0)) fr = spu_drain_fastret_init();
@@ -794,5 +795,5 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
             return;
         }
     }
-    spu_drain_call_slow(ctx, ret_pc, fn);
+    spu_drain_call_slow(ctx, return_pc & SPU_LS_MASK, fn);
 }

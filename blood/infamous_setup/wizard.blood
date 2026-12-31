@@ -11,7 +11,7 @@ namespace infamous_setup
 //   5 = Done (Launch inFamous, Open Install Folder, Close)
 // ============================================================================
 
-pub const SETUP_VERSION: str = "1.2.11"
+pub const SETUP_VERSION: str = "1.2.12"
 pub const GAME_TITLE: str    = "inFamous"
 pub const LINK_NAME: str     = "Infamous (Europe) (Fr,De,Es,It,Nl)"
 
@@ -1138,7 +1138,7 @@ pub fn run_win32_wizard(
     payload_count: u64,
     payload_bytes: u64,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32, std.Unsafe } {
-    let hwnd = win32_create_dialog_window(c"inFAMOUS PC Setup 1.2.11", SW_W, SW_H)
+    let hwnd = win32_create_dialog_window(c"inFAMOUS PC Setup 1.2.12", SW_W, SW_H)
     if hwnd == 0u64 {
         return 1u8
     }

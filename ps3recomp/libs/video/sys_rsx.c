@@ -146,6 +146,7 @@
 #if defined(_MSC_VER)
 #  define SYS_RSX_NOINLINE         __declspec(noinline)
 #  define SYS_RSX_COLD             __declspec(noinline)
+#  define SYS_RSX_ALIGN64          __declspec(align(64))
 #  define SYS_RSX_LOAD_RLX32(p)    (*(const volatile int32_t*)(p))
 #  define SYS_RSX_STORE_RLX32(p,v) (*(volatile int32_t*)(p) = (int32_t)(v))
 #  define SYS_RSX_LOAD_RLX_U32(p)    (*(const volatile uint32_t*)(p))
@@ -153,6 +154,7 @@
 #elif defined(__clang__) || defined(__GNUC__)
 #  define SYS_RSX_NOINLINE         __attribute__((noinline))
 #  define SYS_RSX_COLD             __attribute__((noinline, cold))
+#  define SYS_RSX_ALIGN64          __attribute__((aligned(64)))
 #  define SYS_RSX_LOAD_RLX32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
 #  define SYS_RSX_STORE_RLX32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
 #  define SYS_RSX_LOAD_RLX_U32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
@@ -160,6 +162,7 @@
 #else
 #  define SYS_RSX_NOINLINE
 #  define SYS_RSX_COLD
+#  define SYS_RSX_ALIGN64
 #  define SYS_RSX_LOAD_RLX32(p)    (*(const volatile int32_t*)(p))
 #  define SYS_RSX_STORE_RLX32(p,v) (*(volatile int32_t*)(p) = (int32_t)(v))
 #  define SYS_RSX_LOAD_RLX_U32(p)    (*(const volatile uint32_t*)(p))
@@ -184,13 +187,28 @@ static inline int rsx_dbg_maybe(void)
     return SYS_RSX_LOAD_RLX32(&s_rsx_dbg) != 0;
 }
 
-static SYS_RSX_COLD void rsx_log_memory_allocate(ppu_context* ctx,
-                                                 u32 size, u32 local)
+/* Fast guest stores: callers gate on write-watch/reservation/coherence first
+ * and route the slow arm out of line, so these stores never pull a slow-call
+ * frame into the hot entry paths. */
+static inline void rsx_store32_direct(u32 ea, u32 val)
+{
+    const u32 raw = ps3_bswap32(val);
+    memcpy(vm_ptr8(ea), &raw, sizeof(raw));
+}
+
+static inline void rsx_store64_direct(u32 ea, u64 val)
+{
+    const u64 raw = ps3_bswap64(val);
+    memcpy(vm_ptr8(ea), &raw, sizeof(raw));
+}
+
+static SYS_RSX_COLD void rsx_log_memory_allocate(u32 size, u32 flags,
+                                                 u32 local)
 {
     if (!rsx_dbg()) return;
     fprintf(stderr, "[sys_rsx] memory_allocate(size=0x%X flags=0x%X) -> "
                     "local=0x%08X handle=0x%08X\n",
-            size, (u32)ctx->gpr[6], local, RSX_MEM_HANDLE);
+            size, flags, local, RSX_MEM_HANDLE);
 }
 
 static SYS_RSX_COLD void rsx_log_iomap(u32 io, u32 ea, u32 size)
@@ -427,6 +445,27 @@ static void rsx_isr_queue_bringup(void)
 static int64_t sc_rsx_device_open(ppu_context* ctx)  { (void)ctx; return CELL_OK; }
 static int64_t sc_rsx_device_close(ppu_context* ctx) { (void)ctx; return CELL_OK; }
 
+/* Cold slow arm for memory_allocate's two guest stores: routes both through
+ * the full vm_write hooks (write-watch, reservation break, SPU coherence) and
+ * handles the optional debug log before tail-returning from the syscall. */
+static SYS_RSX_COLD int64_t rsx_memory_allocate_slow(u32 h_ea, u32 addr_ea,
+                                                     u32 local, u32 size,
+                                                     u32 flags)
+{
+    if (h_ea)    vm_write32(h_ea, RSX_MEM_HANDLE);
+    if (addr_ea) vm_write64(addr_ea, (uint64_t)local);
+    if (SYS_RSX_UNLIKELY(rsx_dbg_maybe()))
+        rsx_log_memory_allocate(size, flags, local);
+    return CELL_OK;
+}
+
+static SYS_RSX_COLD int64_t rsx_memory_allocate_logged(u32 size, u32 flags,
+                                                       u32 local)
+{
+    rsx_log_memory_allocate(size, flags, local);
+    return CELL_OK;
+}
+
 /* 668: sys_rsx_memory_allocate(u32* handle, u64* addr, u32 size, u32 flags,
  *                              u64 a5, u64 a6, u64 a7)
  * Hands back the base of RSX local memory. cellGcmSys.c owns that address (its
@@ -434,18 +473,28 @@ static int64_t sc_rsx_device_close(ppu_context* ctx) { (void)ctx; return CELL_OK
  * take it from there rather than inventing a second one. */
 static int64_t sc_rsx_memory_allocate(ppu_context* ctx)
 {
-    u32 h_ea    = (u32)ctx->gpr[3];
-    u32 addr_ea = (u32)ctx->gpr[4];
-    u32 size    = (u32)ctx->gpr[5];
-
-    u32 local = cellGcm_syscall_bringup(size);
+    /* Only size and ctx stay live across the two bring-up calls; the guest
+     * output addresses and flags are reloaded from the context afterwards so
+     * the syscall does not spill four arguments to the stack. */
+    const u32 size = (u32)ctx->gpr[5];
+    const u32 local = cellGcm_syscall_bringup(size);
     rsx_driver_info_init(size);
 
-    if (h_ea)    vm_write32(h_ea, RSX_MEM_HANDLE);
-    if (addr_ea) vm_write64(addr_ea, (uint64_t)local);
+    const u32 h_ea    = (u32)ctx->gpr[3];
+    const u32 addr_ea = (u32)ctx->gpr[4];
+    const u32 flags   = (u32)ctx->gpr[6];
+
+    if (SYS_RSX_UNLIKELY((h_ea | addr_ea) != 0u &&
+                         ((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                          (h_ea && ppu_mem_coh_maybe_(h_ea)) ||
+                          (addr_ea && ppu_mem_coh_maybe_(addr_ea)))))
+        return rsx_memory_allocate_slow(h_ea, addr_ea, local, size, flags);
+
+    if (h_ea)    rsx_store32_direct(h_ea, RSX_MEM_HANDLE);
+    if (addr_ea) rsx_store64_direct(addr_ea, (uint64_t)local);
 
     if (SYS_RSX_UNLIKELY(rsx_dbg_maybe()))
-        rsx_log_memory_allocate(ctx, size, local);
+        return rsx_memory_allocate_logged(size, flags, local);
     return CELL_OK;
 }
 
@@ -535,8 +584,8 @@ static int64_t sc_rsx_context_iounmap(ppu_context* ctx)
  * Accepted packets this firmware sends that we do not emulate are reported
  * once each (up to 32 ids) using a 128-byte L1d bitmap for ids < 1024 plus a
  * small fallback list. */
-static u64 s_attr_seen_bits[16];
-static u32 s_attr_seen_hi[32];
+static SYS_RSX_ALIGN64 u64 s_attr_seen_bits[16];
+static SYS_RSX_ALIGN64 u32 s_attr_seen_hi[32];
 static int s_attr_seen_n = 0, s_attr_seen_hi_n = 0;
 
 static SYS_RSX_COLD int64_t rsx_context_attribute_other(ppu_context* ctx,
@@ -609,23 +658,53 @@ static int64_t sc_rsx_context_attribute(ppu_context* ctx)
     return rsx_context_attribute_other(ctx, pkt);
 }
 
+/* Cold arms for device_map: keeping the slow vm_write hooks and logging out
+ * of the hot function lets the map fast path stay a leaf with no frame. */
+static SYS_RSX_COLD int64_t rsx_device_map_missing(u64 dev)
+{
+    if (rsx_dbg_maybe())
+        rsx_log_device_map_missing(dev);
+    return CELL_EINVAL;
+}
+
+static SYS_RSX_COLD int64_t rsx_device_map_slow(u32 a_ea, u32 b_ea)
+{
+    if (a_ea) vm_write64(a_ea, (uint64_t)RSX_DEVICE_EA);
+    if (b_ea) vm_write64(b_ea, 0);
+    if (SYS_RSX_UNLIKELY(rsx_dbg_maybe()))
+        rsx_log_device_map_ok();
+    return CELL_OK;
+}
+
+static SYS_RSX_COLD int64_t rsx_device_map_logged_ok(void)
+{
+    rsx_log_device_map_ok();
+    return CELL_OK;
+}
+
 /* 675: sys_rsx_device_map(u64* out_addr, u64* out_a2, u64 dev_id)
  * dev_id 8 is the GPU. The image also probes dev_id 9 (map then immediately
  * unmap) and copes with a failure, so report only the device we have. */
 static int64_t sc_rsx_device_map(ppu_context* ctx)
 {
-    u32 a_ea = (u32)ctx->gpr[3], b_ea = (u32)ctx->gpr[4];
-    uint64_t dev = ctx->gpr[5];
+    const u32 a_ea = (u32)ctx->gpr[3];
+    const u32 b_ea = (u32)ctx->gpr[4];
+    const uint64_t dev = ctx->gpr[5];
 
-    if (dev != 8) {
-        if (SYS_RSX_UNLIKELY(rsx_dbg_maybe()))
-            rsx_log_device_map_missing(dev);
-        return CELL_EINVAL;
-    }
-    if (a_ea) vm_write64(a_ea, (uint64_t)RSX_DEVICE_EA);
-    if (b_ea) vm_write64(b_ea, 0);
+    if (SYS_RSX_UNLIKELY(dev != 8))
+        return rsx_device_map_missing(dev);
+
+    if (SYS_RSX_UNLIKELY((a_ea | b_ea) != 0u &&
+                         ((g_ww_hi | (u32)g_resv_store_active) != 0u ||
+                          (a_ea && ppu_mem_coh_maybe_(a_ea)) ||
+                          (b_ea && ppu_mem_coh_maybe_(b_ea)))))
+        return rsx_device_map_slow(a_ea, b_ea);
+
+    if (a_ea) rsx_store64_direct(a_ea, (uint64_t)RSX_DEVICE_EA);
+    if (b_ea) rsx_store64_direct(b_ea, 0);
+
     if (SYS_RSX_UNLIKELY(rsx_dbg_maybe()))
-        rsx_log_device_map_ok();
+        return rsx_device_map_logged_ok();
     return CELL_OK;
 }
 

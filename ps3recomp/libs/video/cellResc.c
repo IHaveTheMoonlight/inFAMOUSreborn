@@ -19,6 +19,7 @@
 #  define RESC_UNLIKELY(x) (x)
 #  define RESC_NOINLINE    __declspec(noinline)
 #  define RESC_NOINLINE_ONLY __declspec(noinline)
+#  define RESC_ALIGN64     __declspec(align(64))
 #  define RESC_LOAD_RLX32(p)    (*(const volatile int32_t*)(p))
 #  define RESC_STORE_RLX32(p,v) (*(volatile int32_t*)(p) = (int32_t)(v))
 #else
@@ -26,6 +27,11 @@
 #  define RESC_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define RESC_NOINLINE    __attribute__((noinline, cold))
 #  define RESC_NOINLINE_ONLY __attribute__((noinline))
+#  if defined(__GNUC__) || defined(__clang__)
+#    define RESC_ALIGN64 __attribute__((aligned(64)))
+#  else
+#    define RESC_ALIGN64
+#  endif
 #  define RESC_LOAD_RLX32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
 #  define RESC_STORE_RLX32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
 #endif
@@ -118,8 +124,8 @@ static RESC_NOINLINE void resc_log_adjust_aspect(float horizontal, float vertica
 static int s_initialized = 0;
 static CellRescInitConfig s_config;
 static u32 s_display_mode = CELL_RESC_1280x720;
-static CellRescSrc s_src[8]; /* up to 8 color buffers */
-static CellRescDsts s_dsts[4]; /* one per display mode */
+static RESC_ALIGN64 CellRescSrc s_src[8]; /* up to 8 color buffers */
+static RESC_ALIGN64 CellRescDsts s_dsts[4]; /* one per display mode */
 /* Guest OPD addresses, not host function pointers: what a title passes is a
  * guest function descriptor, and calling it as a host pointer is a crash
  * waiting for the first title that sets one. Invoked through ps3_invoke_guest,
@@ -182,11 +188,51 @@ static RESC_NOINLINE s32 resc_create_interlace_table_logged(u32 tableLen,
     return rc;
 }
 
+/* Inline SetDsts body shared by the hot entry point and its cold verbose arm.
+ * Keeping the log call behind the cold wrapper lets GCC keep the hot entry
+ * frame-free instead of reserving the helper call's stack slot up front. */
+static inline s32 resc_set_dsts_apply(u32 displayMode, const CellRescDsts* dsts)
+{
+    if (RESC_UNLIKELY(!s_initialized))
+        return (s32)CELL_RESC_ERROR_NOT_INITIALIZED;
+
+    if (RESC_UNLIKELY(!dsts))
+        return (s32)CELL_RESC_ERROR_BAD_ARGUMENT;
+
+    /* Map display mode to index */
+    int idx = 0;
+    if (displayMode & CELL_RESC_720x576) idx = 1;
+    else if (displayMode & CELL_RESC_1280x720) idx = 2;
+    else if (displayMode & CELL_RESC_1920x1080) idx = 3;
+
+    s_dsts[idx] = *GUEST_PTR(dsts, const CellRescDsts*);
+    return CELL_OK;
+}
+
+static RESC_NOINLINE s32 resc_set_dsts_logged(u32 displayMode,
+                                              const CellRescDsts* dsts)
+{
+    resc_log_set_dsts(displayMode);
+    return resc_set_dsts_apply(displayMode, dsts);
+}
+
 /* Guest callback invocation (8 register args) is outlined so its outgoing
  * argument area stays out of the flip hot paths. */
 static RESC_NOINLINE_ONLY void resc_invoke_guest_opd(u32 opd)
 {
     ps3_invoke_guest(opd, 1, 0, 0, 0, 0, 0, 0, 0);
+}
+
+/* Complete an auto-completed flip and fire whichever guest callbacks are
+ * registered. Outlined so the common no-handler GetFlipStatus path stays a
+ * leaf with no stack frame; the live status load also keeps this a tail call. */
+static RESC_NOINLINE_ONLY s32 resc_flip_status_callbacks(void)
+{
+    if (s_flip_handler_opd)
+        resc_invoke_guest_opd(s_flip_handler_opd);
+    if (s_vblank_handler_opd)
+        resc_invoke_guest_opd(s_vblank_handler_opd);
+    return RESC_LOAD_RLX32(&s_flip_status);
 }
 
 /* Fast guest stores that tail-call the existing vm_write slow path only when
@@ -351,7 +397,7 @@ s32 cellRescSetSrc(s32 index, const CellRescSrc* src)
     s32 rc;
     if (RESC_UNLIKELY(!s_initialized)) {
         rc = (s32)CELL_RESC_ERROR_NOT_INITIALIZED;
-    } else if (RESC_UNLIKELY(!src || index < 0 || index >= 8)) {
+    } else if (RESC_UNLIKELY(!src || (u32)index >= 8u)) {
         rc = (s32)CELL_RESC_ERROR_BAD_ARGUMENT;
     } else {
         /* Decoded to host order: the guest struct is big-endian. Read the whole
@@ -400,22 +446,8 @@ s32 cellRescSetSrc(s32 index, const CellRescSrc* src)
 s32 cellRescSetDsts(u32 displayMode, const CellRescDsts* dsts)
 {
     if (RESC_UNLIKELY(resc_log_maybe()))
-        resc_log_set_dsts(displayMode);
-
-    if (RESC_UNLIKELY(!s_initialized))
-        return (s32)CELL_RESC_ERROR_NOT_INITIALIZED;
-
-    if (RESC_UNLIKELY(!dsts))
-        return (s32)CELL_RESC_ERROR_BAD_ARGUMENT;
-
-    /* Map display mode to index */
-    int idx = 0;
-    if (displayMode & CELL_RESC_720x576) idx = 1;
-    else if (displayMode & CELL_RESC_1280x720) idx = 2;
-    else if (displayMode & CELL_RESC_1920x1080) idx = 3;
-
-    s_dsts[idx] = *GUEST_PTR(dsts, const CellRescDsts*);
-    return CELL_OK;
+        return resc_set_dsts_logged(displayMode, dsts);
+    return resc_set_dsts_apply(displayMode, dsts);
 }
 
 s32 cellRescSetConvertAndFlip(s32 index)
@@ -507,10 +539,8 @@ s32 cellRescGetFlipStatus(void)
     if (RESC_UNLIKELY(!resc_try_clear_flip_status()))
         return RESC_LOAD_RLX32(&s_flip_status);
     s_last_flip_time++;
-    if (RESC_UNLIKELY(s_flip_handler_opd))
-        resc_invoke_guest_opd(s_flip_handler_opd);
-    if (RESC_UNLIKELY(s_vblank_handler_opd))
-        resc_invoke_guest_opd(s_vblank_handler_opd);
+    if (RESC_UNLIKELY((s_flip_handler_opd | s_vblank_handler_opd) != 0u))
+        return resc_flip_status_callbacks();
     return RESC_LOAD_RLX32(&s_flip_status);
 }
 

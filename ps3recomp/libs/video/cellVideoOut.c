@@ -18,6 +18,7 @@
 #  define VOUT_LIKELY(x)   (x)
 #  define VOUT_UNLIKELY(x) (x)
 #  define VOUT_NOINLINE    __declspec(noinline)
+#  define VOUT_ALIGN64     __declspec(align(64))
 #  define VOUT_LOAD_RLX32(p)    (*(const volatile int32_t*)(p))
 #  define VOUT_STORE_RLX32(p,v) (*(volatile int32_t*)(p) = (int32_t)(v))
 #  define VOUT_LOAD_RLX_U32(p)    (*(const volatile u32*)(p))
@@ -26,6 +27,11 @@
 #  define VOUT_LIKELY(x)   __builtin_expect(!!(x), 1)
 #  define VOUT_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define VOUT_NOINLINE    __attribute__((noinline, cold))
+#  if defined(__GNUC__) || defined(__clang__)
+#    define VOUT_ALIGN64 __attribute__((aligned(64)))
+#  else
+#    define VOUT_ALIGN64
+#  endif
 #  define VOUT_LOAD_RLX32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
 #  define VOUT_STORE_RLX32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
 #  define VOUT_LOAD_RLX_U32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
@@ -65,25 +71,6 @@ static VOUT_NOINLINE s32 vout_log_resolution(u32 resolutionId, u16 w, u16 h)
     if (vout_log_verbose())
         printf("[cellVideoOut] GetResolution(id=%u) -> %ux%u\n",
                resolutionId, (u32)w, (u32)h);
-    return CELL_OK;
-}
-
-static VOUT_NOINLINE s32 vout_log_configure_error(u32 videoOut, s32 result)
-{
-    if (vout_log_verbose())
-        printf("[cellVideoOut] Configure(videoOut=%u)\n", videoOut);
-    return result;
-}
-
-static VOUT_NOINLINE s32 vout_log_configure_ok(u32 videoOut, u32 resolutionId,
-                                                 u32 colorFormat, u32 aspect,
-                                                 u32 pitch)
-{
-    if (vout_log_verbose()) {
-        printf("[cellVideoOut] Configure(videoOut=%u)\n", videoOut);
-        printf("[cellVideoOut] Configure: resId=%u, format=%u, aspect=%u, pitch=%u\n",
-               resolutionId, colorFormat, aspect, pitch);
-    }
     return CELL_OK;
 }
 
@@ -156,10 +143,11 @@ void cellVideoOut_set_resolution(u8 resolutionId)
  * Helpers
  * -----------------------------------------------------------------------*/
 
-/* L1d-resident LUT (56 bytes, 1 Zen 2 cache line) replacing switch.
- * Entries pack width (high 16) and height (low 16), so GetResolution can
- * swap the whole pair with one bswap32 and a single guest store. */
-static const u32 s_res_lut[14] = {
+/* L1d-resident LUT (56 bytes, 1 cache line) replacing switch. Aligned so it
+ * never straddles two lines. Entries pack width (high 16) and height (low 16),
+ * so GetResolution can swap the whole pair with one bswap32 and a single guest
+ * store. */
+static VOUT_ALIGN64 const u32 s_res_lut[14] = {
     (1280u << 16) |  720u, /* 0: UNDEFINED (default) */
     (1920u << 16) | 1080u, /* 1: 1080 */
     (1280u << 16) |  720u, /* 2: 720 */
@@ -176,7 +164,10 @@ static const u32 s_res_lut[14] = {
     ( 960u << 16) | 1080u, /* 13: 960x1080 */
 };
 
-static const CellVideoOutDeviceInfo s_default_device_info = {
+typedef char vout_device_info_size_must_be_268[
+    (sizeof(CellVideoOutDeviceInfo) == 268u) ? 1 : -1];
+
+static VOUT_ALIGN64 const CellVideoOutDeviceInfo s_default_device_info = {
     /* portType */       CELL_VIDEO_OUT_OUTPUT_HDMI,
     /* colorSpace */     CELL_VIDEO_OUT_COLOR_SPACE_RGB,
     /* latency */        0,
@@ -205,6 +196,79 @@ static inline void get_resolution_wh(u32 resId, u16* w, u16* h)
     *h = (u16)wh;
 }
 
+/* Shared implementation of Configure. The out-values are only populated for
+ * the cold verbose wrapper; passing NULL from the hot entry point lets the
+ * compiler fold every branch away. */
+static inline s32 vout_configure_apply(u32 videoOut,
+                                       CellVideoOutConfiguration* config,
+                                       u32* out_resolutionId,
+                                       u32* out_colorFormat,
+                                       u32* out_aspect,
+                                       u32* out_pitch)
+{
+    if (VOUT_UNLIKELY(!config))
+        return CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER;
+    if (VOUT_UNLIKELY(videoOut != CELL_VIDEO_OUT_PRIMARY))
+        return CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT;
+
+    config = GUEST_PTR(config, CellVideoOutConfiguration*);
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    const u32 resolutionId = config->resolutionId;
+    const u32 colorFormat  = config->format;
+    const u32 aspect       = config->aspect;
+    const u32 pitch_raw    = config->pitch;
+#else
+    /* config is a guest BE struct: on little-endian hosts read the three
+     * leading byte fields as one word and the pitch at +12 (memcpy keeps the
+     * unaligned guest reads safe). */
+    const u8* cfgp = (const u8*)config;
+    u32 head;
+    u32 pitch_raw;
+    memcpy(&head, cfgp, sizeof(head));          /* resolutionId, format, aspect, reserved */
+    memcpy(&pitch_raw, cfgp + 12, sizeof(pitch_raw));
+    const u32 resolutionId = (u32)(head & 0xFFu);
+    const u32 colorFormat  = (u32)((head >> 8) & 0xFFu);
+    const u32 aspect       = (u32)((head >> 16) & 0xFFu);
+#endif
+
+    VOUT_STORE_RLX_U32(&s_resolution_id, resolutionId);
+    VOUT_STORE_RLX_U32(&s_color_format, colorFormat);
+    VOUT_STORE_RLX_U32(&s_aspect, aspect);
+
+    u32 pitch = ps3_bswap32(pitch_raw);
+    if (VOUT_UNLIKELY(pitch == 0)) {
+        u16 w, h;
+        get_resolution_wh(resolutionId, &w, &h);
+        pitch = (u32)w * 4;
+    }
+    VOUT_STORE_RLX_U32(&s_pitch, pitch);
+
+    if (out_resolutionId) *out_resolutionId = resolutionId;
+    if (out_colorFormat)  *out_colorFormat  = colorFormat;
+    if (out_aspect)       *out_aspect       = aspect;
+    if (out_pitch)        *out_pitch        = pitch;
+    return CELL_OK;
+}
+
+/* Cold verbose arm: keeps every logging call (and its printf argument frame)
+ * out of Configure's hot path for both GCC and Clang. */
+static VOUT_NOINLINE s32 vout_configure_logged(u32 videoOut,
+                                               CellVideoOutConfiguration* config)
+{
+    u32 resolutionId = 0, colorFormat = 0, aspect = 0, pitch = 0;
+    const s32 rc = vout_configure_apply(videoOut, config,
+                                        &resolutionId, &colorFormat,
+                                        &aspect, &pitch);
+    if (vout_log_verbose()) {
+        printf("[cellVideoOut] Configure(videoOut=%u)\n", videoOut);
+        if (rc == CELL_OK)
+            printf("[cellVideoOut] Configure: resId=%u, format=%u, aspect=%u, pitch=%u\n",
+                   resolutionId, colorFormat, aspect, pitch);
+    }
+    return rc;
+}
+
 /* ---------------------------------------------------------------------------
  * API implementations
  * ----------------------------------------------------------------------- */
@@ -228,10 +292,13 @@ s32 cellVideoOutGetState(u32 videoOut, u32 deviceIndex, CellVideoOutState* state
 
     u8* dst = vm_base + (uint32_t)(uintptr_t)state;
     if (VOUT_LIKELY(videoOut == CELL_VIDEO_OUT_PRIMARY)) {
-        /* state=0 (ENABLED; PhyreEngine gates RT config on ENABLED), colorSpace=RGB (1) */
+        /* state=0 (ENABLED; PhyreEngine gates RT config on ENABLED), colorSpace=RGB;
+         * displayMode: resolutionId, scanMode=PROGRESSIVE, conversion=0, aspect=16:9,
+         * refreshRates=be16(0x0001) (59.94Hz flag). Pack both 8-byte halves so every
+         * compiler emits two wide guest stores instead of byte stores. */
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
         static const u8 hdr[8] = { 0, CELL_VIDEO_OUT_COLOR_SPACE_RGB, 0, 0, 0, 0, 0, 0 };
-        /* displayMode: resolutionId, scanMode=PROGRESSIVE, conversion=0, aspect=16:9,
-         * refreshRates=be16(0x0001) (59.94Hz flag). Build in exact guest byte order. */
         u8 dm[8];
         dm[0] = (u8)VOUT_LOAD_RLX_U32(&s_resolution_id);
         dm[1] = CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE;
@@ -241,8 +308,17 @@ s32 cellVideoOutGetState(u32 videoOut, u32 deviceIndex, CellVideoOutState* state
         dm[5] = 0;
         dm[6] = 0x00;
         dm[7] = 0x01;
-        memcpy(dst + 0, hdr, 8);
-        memcpy(dst + 8, dm, 8);
+        memcpy(dst + 0, hdr, sizeof(hdr));
+        memcpy(dst + 8, dm, sizeof(dm));
+#else
+        const u64 hdr = (u64)(u32)CELL_VIDEO_OUT_COLOR_SPACE_RGB << 8;
+        const u64 dm = (u64)(u8)VOUT_LOAD_RLX_U32(&s_resolution_id)
+                     | ((u64)CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE << 8)
+                     | ((u64)CELL_VIDEO_OUT_ASPECT_16_9 << 24)
+                     | (1ull << 56);
+        memcpy(dst + 0, &hdr, sizeof(hdr));
+        memcpy(dst + 8, &dm, sizeof(dm));
+#endif
     } else {
         memset(dst, 0, sizeof(CellVideoOutState));
     }
@@ -278,57 +354,9 @@ s32 cellVideoOutConfigure(u32 videoOut, CellVideoOutConfiguration* config,
     (void)option;
     (void)waitForEvent;
 
-    if (VOUT_UNLIKELY(!config)) {
-        const s32 err = CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER;
-        if (VOUT_UNLIKELY(vout_log_maybe()))
-            return vout_log_configure_error(videoOut, err);
-        return err;
-    }
-
-    if (VOUT_UNLIKELY(videoOut != CELL_VIDEO_OUT_PRIMARY)) {
-        const s32 err = CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT;
-        if (VOUT_UNLIKELY(vout_log_maybe()))
-            return vout_log_configure_error(videoOut, err);
-        return err;
-    }
-
-    config = GUEST_PTR(config, CellVideoOutConfiguration*);
-#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
-    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    const u32 resolutionId = config->resolutionId;
-    const u32 colorFormat  = config->format;
-    const u32 aspect       = config->aspect;
-    const u32 pitch_raw    = config->pitch;
-#else
-    /* config is a guest BE struct: on little-endian hosts read the three
-     * leading byte fields as one word and the pitch at +12 (memcpy keeps the
-     * unaligned guest reads safe). */
-    const u8* cfgp = (const u8*)config;
-    u32 head;
-    u32 pitch_raw;
-    memcpy(&head, cfgp, sizeof(head));          /* resolutionId, format, aspect, reserved */
-    memcpy(&pitch_raw, cfgp + 12, sizeof(pitch_raw));
-    const u32 resolutionId = (u32)(head & 0xFFu);
-    const u32 colorFormat  = (u32)((head >> 8) & 0xFFu);
-    const u32 aspect       = (u32)((head >> 16) & 0xFFu);
-#endif
-
-    VOUT_STORE_RLX_U32(&s_resolution_id, resolutionId);
-    VOUT_STORE_RLX_U32(&s_color_format, colorFormat);
-    VOUT_STORE_RLX_U32(&s_aspect, aspect);
-
-    u32 pitch = ps3_bswap32(pitch_raw);
-    if (VOUT_UNLIKELY(pitch == 0)) {
-        u16 w, h;
-        get_resolution_wh(resolutionId, &w, &h);
-        pitch = (u32)w * 4;
-    }
-    VOUT_STORE_RLX_U32(&s_pitch, pitch);
-
     if (VOUT_UNLIKELY(vout_log_maybe()))
-        return vout_log_configure_ok(videoOut, resolutionId, colorFormat,
-                                     aspect, pitch);
-    return CELL_OK;
+        return vout_configure_logged(videoOut, config);
+    return vout_configure_apply(videoOut, config, NULL, NULL, NULL, NULL);
 }
 
 s32 cellVideoOutGetConfiguration(u32 videoOut, CellVideoOutConfiguration* config,
@@ -391,8 +419,24 @@ s32 cellVideoOutGetDeviceInfo(u32 videoOut, u32 deviceIndex,
         return err;
     }
 
-    memcpy(vm_base + (uint32_t)(uintptr_t)info,
-           &s_default_device_info, sizeof(s_default_device_info));
+    /* Copy the fixed 268-byte guest device info in 16-byte chunks plus 8+4
+     * tails so both GCC and Clang inline the copy and keep the hot path a leaf
+     * (Clang otherwise emits a PLT memcpy call and a callee-saved spill). */
+    u8* dst = vm_base + (uint32_t)(uintptr_t)info;
+    const u8* src = (const u8*)&s_default_device_info;
+    for (u32 off = 0; off < 256u; off += 16u) {
+        u64 lo, hi;
+        memcpy(&lo, src + off, sizeof(lo));
+        memcpy(&hi, src + off + 8, sizeof(hi));
+        memcpy(dst + off, &lo, sizeof(lo));
+        memcpy(dst + off + 8, &hi, sizeof(hi));
+    }
+    u64 tail8;
+    memcpy(&tail8, src + 256, sizeof(tail8));
+    memcpy(dst + 256, &tail8, sizeof(tail8));
+    u32 tail4;
+    memcpy(&tail4, src + 264, sizeof(tail4));
+    memcpy(dst + 264, &tail4, sizeof(tail4));
 
     if (VOUT_UNLIKELY(vout_log_maybe()))
         return vout_log_device_info(videoOut, deviceIndex, CELL_OK);

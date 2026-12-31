@@ -41,6 +41,12 @@
  *      both mask and index; e3D90_4210 uses a pointer-driven stride-16 histogram walk
  *      and AVX2 widened off[] stores; 7E84 uses a vector zero test and splat store.
  *
+ * Pass-4 tuning (bit-exact):
+ *   Inline the ordered depth>=1 aligned BSP traversal into walk_all, removing
+ *   the m0..m3/am0..am2 XMM spill/reload pairs around every hot BSP call; keep
+ *   the cold unordered specialization outlined. Move plane_qw from e3_walk_cache
+ *   to a local array (shrinks the walk cache from 160B to 128B).
+ *
  * Preserves the exact 1-slot double-buffer prefetch visitation order and exact SPU
  * floating-point / rounding semantics (bit-exact under FZ+DAZ+RTZ, RN, RU, and RD).
  */
@@ -210,7 +216,6 @@ typedef struct {
     float lod_th_sq[8];
     uint32_t bsp_entry;
     uint32_t bsp_p0_neg_off, bsp_p0_pos_off;
-    uint32_t plane_qw[6];
     uint8_t bsp_aligned;
     uint8_t cache_safe;
 } e3_walk_cache;
@@ -220,9 +225,10 @@ static __attribute__((noinline)) void e3_load_cache(
     uint32_t r104, uint32_t init_out_ptr, uint32_t init_out_cnt, e3_walk_cache* __restrict wc)
 {
     __m128 p[4];
+    uint32_t plane_qw[6];
     uint32_t node = bsp_root;
     for (int i = 0; i < 4; i++) {
-        wc->plane_qw[i] = node & (SPU_LS_MASK & ~0xFu);
+        plane_qw[i] = node & (SPU_LS_MASK & ~0xFu);
         p[i] = spu__xfq(spu_nk_ld_f4(ls, node));
         const uint32_t step = spu_nk_rd32_be(ls, node + 0x14u);
         node += (step << 5);
@@ -234,12 +240,12 @@ static __attribute__((noinline)) void e3_load_cache(
     wc->fp_d = p[3];
     wc->bsp_entry = node;
     wc->bsp_aligned = ((node & 15u) == 0u) ? 1u : 0u;
-    wc->plane_qw[4] = node & (SPU_LS_MASK & ~0xFu);
-    wc->plane_qw[5] = (node + 16u) & (SPU_LS_MASK & ~0xFu);
+    plane_qw[4] = node & (SPU_LS_MASK & ~0xFu);
+    plane_qw[5] = (node + 16u) & (SPU_LS_MASK & ~0xFu);
     wc->bsp_p0 = spu__xfq(spu_nk_ld_f4(ls, node));
     if (wc->bsp_aligned) {
         uint64_t np;
-        memcpy(&np, ls + wc->plane_qw[5], 8);
+        memcpy(&np, ls + plane_qw[5], 8);
         /* One 64-bit bswap yields both BE child offsets (high->neg, low->pos). */
         const uint64_t nps = __builtin_bswap64(np);
         wc->bsp_p0_pos_off = (uint32_t)nps << 5;
@@ -290,7 +296,7 @@ static __attribute__((noinline)) void e3_load_cache(
         bad |= (uint32_t)((lod_hi > out_lo) & (lod_lo < out_hi));
         bad |= (uint32_t)((lod_hi > cur_lo) & (lod_lo < cur_hi));
         for (int i = 0; i < 6; i++) {
-            const uint32_t q = wc->plane_qw[i];
+            const uint32_t q = plane_qw[i];
             bad |= (uint32_t)((q + 16u > out_lo) & (q < out_hi));
             bad |= (uint32_t)((q + 16u > cur_lo) & (q < cur_hi));
         }
@@ -342,10 +348,11 @@ static __attribute__((noinline, cold)) int e3_test_bsp_unaligned(
     }
 }
 
-/* Outlined depth>=1 aligned BSP traversal: keeps stk[256] and loop body off walk_all's
- * hot L1i footprint and cuts XMM register pressure in case 1 / case 2. The ordered
- * (finite bmin <= bmax) and unordered specializations are instantiated from one
- * always_inline body so the inner loop has no branch on `ordered`. */
+/* Depth>=1 aligned BSP traversal. The ordered (finite bmin <= bmax) specialization
+ * is inlined into the walk so the caller's live matrix XMM registers (m0..m3,
+ * am0..am2) are not spilled to the stack around the hot BSP call; the cold
+ * unordered specialization is still outlined from the same always_inline body so
+ * the inner loop has no branch on `ordered`. */
 static inline __attribute__((always_inline)) int e3_test_bsp_deep_body(
     const uint8_t* __restrict ls, uint32_t node, uint32_t stk0, uint32_t sp0,
     __m128 bmin, __m128 bmax, int ordered)
@@ -420,7 +427,7 @@ static inline __attribute__((always_inline)) int e3_test_bsp_deep_body(
     }
 }
 
-static __attribute__((noinline)) int e3_test_bsp_deep_ordered(
+static inline __attribute__((always_inline)) int e3_test_bsp_deep_ordered(
     const uint8_t* __restrict ls, uint32_t node, uint32_t stk0, uint32_t sp0,
     __m128 bmin, __m128 bmax)
 {

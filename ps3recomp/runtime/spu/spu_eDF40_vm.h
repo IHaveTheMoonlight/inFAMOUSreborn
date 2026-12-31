@@ -63,6 +63,12 @@
  *      and prepares the 0x6510 jump-table dispatch state.
  *      Returns 0=fallback, 1=jump to 0x661C, 2=jump to 0x6510.
  *
+ * Pass-4 tuning (bit-exact):
+ *   - 5348: fold the header word into the payload load, writing each 40B record
+ *     with two AVX2 stores instead of three (3 vs 4 stores on SSE4.1).
+ *   - 9940: copy cached matrix rows as raw 16B lines (drops 6 pshufbs on miss).
+ *   - FCA0: inline 32B DMA copy for runtime size==32 (avoids outlined copy call).
+ *
  * 100% cross-vendor portable (SSE4.1 + FMA3, optional AVX2 DMA copy via
  * spu_nk_dma_copy: AMD, Intel, NVIDIA/any x86-64).
  * 100.000% bit-exact with lifted eDF40 under live SPU MXCSR (FZ+DAZ+RTZ).
@@ -714,7 +720,7 @@ static inline __attribute__((always_inline)) void ed_dma_get_env_ok(
             ctx->mfc_eal  = ea;
             ctx->mfc_size = size;
             ctx->mfc_tag  = tag & 0x1Fu;
-            if (__builtin_constant_p(size) && size == 32u) {
+            if (size == 32u) {
 #if defined(__AVX2__)
                 const __m256i v0 = _mm256_loadu_si256((const __m256i*)(vm_base + ea));
                 _mm256_storeu_si256((__m256i*)(void*)(ctx->ls + m_lsa), v0);
@@ -1422,17 +1428,21 @@ static __attribute__((noinline)) int ed_5348_slow(
         const uint8_t* src = ls + r19;
         const uint32_t w36_raw = ed_ld32_raw_p(src + 36u);
         const uint64_t tail = (uint64_t)__builtin_bswap32(hdr1) | ((uint64_t)w36_raw << 32);
-        ed_wr32_be_p(dst + 0u, hdr0);
+        /* Header word replaces the first 4B of the payload load so the 40B record
+         * needs one fewer store (AVX2: 32B + tail 8B; SSE: 16B + 16B + tail 8B).
+         * src+0..39 is in-bounds and the first dword's loaded value is discarded,
+         * so configured overlap checks on [src+4..src+40) remain exact. */
+        const uint32_t hdr0_raw = __builtin_bswap32(hdr0);
 #if defined(__AVX2__)
-        /* One 32B move covers the exact 28B [r19+4..r19+31] plus 4 slack bytes that
-         * the 8B tail store at dst+32 overwrites (proven non-aliasing, in-bounds). */
-        const __m256i m = _mm256_loadu_si256((const __m256i*)(src + 4u));
-        _mm256_storeu_si256((__m256i*)(dst + 4u), m);
+        const __m256i m = _mm256_blend_epi32(
+            _mm256_loadu_si256((const __m256i*)(src + 0u)),
+            _mm256_castsi128_si256(_mm_cvtsi32_si128((int)hdr0_raw)), 0x01);
+        _mm256_storeu_si256((__m256i*)(dst + 0u), m);
 #else
-        /* Overlapping 16B+16B copy covers exact 28B [r19+4..r19+31] (proven non-aliasing). */
-        const __m128i m0 = _mm_loadu_si128((const __m128i*)(src +  4u));
+        const __m128i m0 = _mm_insert_epi32(
+            _mm_loadu_si128((const __m128i*)(src + 0u)), (int)hdr0_raw, 0);
         const __m128i m1 = _mm_loadu_si128((const __m128i*)(src + 16u));
-        _mm_storeu_si128((__m128i*)(dst +  4u), m0);
+        _mm_storeu_si128((__m128i*)(dst + 0u), m0);
         _mm_storeu_si128((__m128i*)(dst + 16u), m1);
 #endif
         memcpy(dst + 32u, &tail, 8);
@@ -2404,18 +2414,19 @@ static inline int spu_nk_eDF40_9940(spu_context* ctx) {
     }
 
     /* Update the cached matrix in the exact lifted order (handles aliasing).
-     * First write: reload raw A0 row now instead of keeping A0 live across math. */
+     * The cached rows are raw BE bytes; copy each 16B row directly instead of
+     * load-bswap + store-bswap (saves 6 pshufbs while preserving read/store order). */
     const uint32_t r89 = ctx->gpr[89]._u32[0];
     _mm_storeu_si128((__m128i*)(ls + ((r89 + 21616u) & 0x3FFF0u)),
                      _mm_loadu_si128((const __m128i*)(ls + ((r84 + 0x00u) & 0x3FFF0u))));
-    const __m128 r38 = _mm_castsi128_ps(ed_ld_u32x4(ls, (r84 + 0x10u) & 0x3FFF0u));
+    const __m128i r38 = _mm_loadu_si128((const __m128i*)(ls + ((r84 + 0x10u) & 0x3FFF0u)));
     const __m128 r37 = _mm_castsi128_ps(ed_ld_u32x4(ls, (r88 + 1152u + 0x10u) & 0x3FFF0u));
-    ed_st_u32x4(ls, (r9_in + 21616u + 0x10u) & 0x3FFF0u, _mm_castps_si128(r38));
-    const __m128 r36 = _mm_castsi128_ps(ed_ld_u32x4(ls, (r84 + 0x20u) & 0x3FFF0u));
+    _mm_storeu_si128((__m128i*)(ls + ((r9_in + 21616u + 0x10u) & 0x3FFF0u)), r38);
+    const __m128i r36 = _mm_loadu_si128((const __m128i*)(ls + ((r84 + 0x20u) & 0x3FFF0u)));
     const __m128 r80_out = _mm_shuffle_ps(r37, r37, _MM_SHUFFLE(1, 0, 3, 2));
-    ed_st_u32x4(ls, (r9_in + 21616u + 0x20u) & 0x3FFF0u, _mm_castps_si128(r36));
-    const __m128 r35 = _mm_castsi128_ps(ed_ld_u32x4(ls, (r84 + 0x30u) & 0x3FFF0u));
-    ed_st_u32x4(ls, (r9_in + 21616u + 0x30u) & 0x3FFF0u, _mm_castps_si128(r35));
+    _mm_storeu_si128((__m128i*)(ls + ((r9_in + 21616u + 0x20u) & 0x3FFF0u)), r36);
+    const __m128i r35 = _mm_loadu_si128((const __m128i*)(ls + ((r84 + 0x30u) & 0x3FFF0u)));
+    _mm_storeu_si128((__m128i*)(ls + ((r9_in + 21616u + 0x30u) & 0x3FFF0u)), r35);
     ctx->gpr[80] = spu__vo(_mm_castps_si128(r80_out));
 
     if (__builtin_expect(_mm_extract_epi32(_mm_castps_si128(r37), 2) < 0, 0)) {

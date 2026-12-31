@@ -45,12 +45,12 @@ extern "C" {
 extern int g_spu_ls_watch_n;
 void spu_ls_watch_slow(uint32_t lsa, int is_write, const uint8_t* p, uint32_t pc, uint32_t lr);
 unsigned* spu_ls_watch_list(int* out_n);   /* the armed lines (n may be 0) */
-static inline void spu_ls_watch_hit2(uint32_t lsa, int is_write, const uint8_t* p,
+static inline __attribute__((always_inline)) void spu_ls_watch_hit2(uint32_t lsa, int is_write, const uint8_t* p,
                                      uint32_t pc, uint32_t lr) {
     if (__builtin_expect(g_spu_ls_watch_n == 0, 1)) return;
     spu_ls_watch_slow(lsa, is_write, p, pc, lr);
 }
-static inline void spu_ls_watch_hit(uint32_t lsa, int is_write, const uint8_t* p) {
+static inline __attribute__((always_inline)) void spu_ls_watch_hit(uint32_t lsa, int is_write, const uint8_t* p) {
     spu_ls_watch_hit2(lsa, is_write, p, 0, 0);
 }
 
@@ -416,7 +416,7 @@ typedef struct spu_context {
 /* ---------------------------------------------------------------------------
  * Initialization
  * -----------------------------------------------------------------------*/
-static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
+static inline __attribute__((always_inline)) void spu_context_init(spu_context* ctx, uint32_t spu_id)
 {
     memset(ctx, 0, sizeof(*ctx));
     ctx->ls     = ctx->ls_store;   /* a raw SPU repoints this at guest memory */
@@ -787,6 +787,12 @@ static inline __attribute__((always_inline)) u128 spu_make_preferred_u32(uint32_
     u128 r;
     memcpy(&r, &x, sizeof(r));
     return r;
+#elif SPU_LS_NEON
+    uint32x4_t v = vdupq_n_u32(0);
+    v = vsetq_lane_u32(val, v, 0);
+    u128 r;
+    vst1q_u32(r._u32, v);
+    return r;
 #else
     u128 r;
     r._u32[0] = val;
@@ -819,7 +825,7 @@ static inline __attribute__((always_inline)) u128 spu_make_preferred_u32(uint32_
 #define SPU_CH_UNLOCK(ch) __atomic_store_n(&(ch)->lock, 0, __ATOMIC_RELEASE)
 #endif
 
-static inline void spu_channel_write(spu_channel* ch, uint32_t val)
+static inline __attribute__((always_inline)) void spu_channel_write(spu_channel* ch, uint32_t val)
 {
     SPU_CH_LOCK(ch);
     if (ch->count >= SPU_CHANNEL_CAP) {
@@ -842,7 +848,7 @@ static inline void spu_channel_write(spu_channel* ch, uint32_t val)
     SPU_CH_UNLOCK(ch);
 }
 
-static inline uint32_t spu_channel_read(spu_channel* ch)
+static inline __attribute__((always_inline)) uint32_t spu_channel_read(spu_channel* ch)
 {
     SPU_CH_LOCK(ch);
     uint32_t val = ch->value;
@@ -855,7 +861,7 @@ static inline uint32_t spu_channel_read(spu_channel* ch)
     return val;
 }
 
-static inline int spu_channel_has_data(const spu_channel* ch)
+static inline __attribute__((always_inline)) int spu_channel_has_data(const spu_channel* ch)
 {
     return ch->count > 0;
 }
@@ -899,7 +905,7 @@ void spu_task_launch_check(spu_context* ctx, void* fn); /* SPURS task-launch    
 /* Restore image_id after a call-bracket (adopt-on-serve); re-applies the
  * persistent LS-0xA00 workload module if one is set. Inlined (410M+ calls/min
  * in Clang 23 PGO profile) so LLVM can hoist/CSE module_img_a00 across loops. */
-static inline void spu_img_restore(spu_context* ctx, int32_t saved_img)
+static inline __attribute__((always_inline)) void spu_img_restore(spu_context* ctx, int32_t saved_img)
 {
     ctx->image_id = ctx->module_img_a00 ? ctx->module_img_a00 : saved_img;
 }
@@ -929,12 +935,12 @@ extern SPU_THREAD_LOCAL uint32_t g_spu_recent[32];   /* spu_drain.c ring ([pm-en
 extern SPU_THREAD_LOCAL uint32_t g_spu_recent_n;
 void spu_check_stack_reset(spu_context* ctx, void (*fn)(spu_context*));
 void spu_ls0_job_end(spu_context* ctx);              /* LS-0 job completion: log + halt */
-static inline void spu_depth_guard_fast(spu_context* ctx)
+static inline __attribute__((always_inline)) void spu_depth_guard_fast(spu_context* ctx)
 {
     if (__builtin_expect(ctx->host_depth + 64u >= g_spu_depth_lim, 0))
         spu_depth_guard(ctx);
 }
-static inline int spu_tailret_on(void)
+static inline __attribute__((always_inline)) int spu_tailret_on(void)
 {
     int v = g_spu_tailret;
     return __builtin_expect(v < 0, 0) ? spu_tailret_enabled() : v;
@@ -1028,7 +1034,7 @@ static inline __attribute__((always_inline)) void spu_wrch_inl(spu_context* ctx,
 #  define SPU_PCH_NOTE(ctx) ((void)0)
 #endif
 SPU_GATE int g_spu_dtail = -1;   /* -1 = not initialised (spu_drain.c), 0 off, 1 on */
-static inline void spu_xfer_fast_refresh(void)
+static inline __attribute__((always_inline)) void spu_xfer_fast_refresh(void)
 {
     g_spu_xfer_fast = (g_spu_dtail > 0 && g_spu_tlc_slow == 0 &&
                        g_yz_lockstep_on == 0 && g_spu_stack_reset_n == 0) ? 1 : 0;
@@ -1088,7 +1094,7 @@ static inline __attribute__((always_inline)) void spu_drain_call_inl(spu_context
  *
  * Extents from the .symtab embedded in ps1_netemu (firmware file offset
  * 0x171100), so they are exact rather than guessed. */
-static inline void spu_pchist_tick(const spu_context* ctx)
+static inline __attribute__((always_inline)) void spu_pchist_tick(const spu_context* ctx)
 {
     /* Single test per hop when disabled: en stays 0 after the first call, and
      * only the cold initialiser (-1) or the enabled path (1) enters. */

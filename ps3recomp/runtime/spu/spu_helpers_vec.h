@@ -707,30 +707,15 @@ static inline __attribute__((always_inline)) u128 spu__v_fi(u128 a, u128 b) {
 #endif
     return spu__fst(_mm_sub_ps(base, prod));
 }
-#if defined(__AVX2__)
-/* frest / frsqest: the same exponent rules and fraction LUTs as the references, lanes in parallel (gather). */
+/* frest / frsqest: same exponent rules and fraction LUTs as the references,
+ * lanes in parallel via the byte-planar pshufb tables in spu_helpers.h (no
+ * gathers; every index is a 16/64-entry lookup). */
 static inline __attribute__((always_inline)) u128 spu__v_frest(u128 a) {
-    const __m128i A = spu__vi(a);
-    const __m128i sign = _mm_and_si128(A, _mm_set1_epi32((int)0x80000000u));
-    const __m128i ex = _mm_and_si128(_mm_srli_epi32(A, 23), _mm_set1_epi32(0xFF));
-    const __m128i fi = _mm_and_si128(_mm_srli_epi32(A, 18), _mm_set1_epi32(0x1F));
-    const __m128i fr = _mm_and_si128(_mm_i32gather_epi32((const int*)spu_frest_fraction_lut, fi, 4), _mm_set1_epi32(0x7FFFFF));
-    const __m128i big = _mm_cmpgt_epi32(ex, _mm_set1_epi32(252));                       /* exp >= 253 -> rexp 0 */
-    const __m128i rexp = _mm_andnot_si128(big, _mm_sub_epi32(_mm_set1_epi32(253), ex));
-    const __m128i norm = _mm_or_si128(sign, _mm_or_si128(_mm_slli_epi32(rexp, 23), fr));
-    const __m128i zero = _mm_cmpeq_epi32(ex, _mm_setzero_si128());                      /* exp == 0 -> sign|0x7FFFFFFF */
-    return spu__vo(_mm_blendv_epi8(norm, _mm_or_si128(sign, _mm_set1_epi32(0x7FFFFFFF)), zero));
+    return spu__vo(spu__frest_sse(spu__vi(a)));
 }
 static inline __attribute__((always_inline)) u128 spu__v_frsqest(u128 a) {
-    const __m128i A = spu__vi(a);
-    const __m128i ex = _mm_and_si128(_mm_srli_epi32(A, 23), _mm_set1_epi32(0xFF));
-    const __m128i fi = _mm_and_si128(_mm_srli_epi32(A, 18), _mm_set1_epi32(0x3F));
-    const __m128i fr = _mm_and_si128(_mm_i32gather_epi32((const int*)spu_frsqest_fraction_lut, fi, 4), _mm_set1_epi32(0x7FFFFF));
-    __m128i rexp = _mm_sub_epi32(_mm_set1_epi32(190), _mm_srli_epi32(_mm_add_epi32(ex, _mm_set1_epi32(1)), 1));
-    rexp = _mm_blendv_epi8(rexp, _mm_set1_epi32(0xFF), _mm_cmpeq_epi32(ex, _mm_setzero_si128()));
-    return spu__vo(_mm_or_si128(_mm_slli_epi32(rexp, 23), fr));
+    return spu__vo(spu__frsqest_sse(spu__vi(a)));
 }
-#endif
 /* Quadword BIT shifts/rotates by 0..7 (word 0 = most significant, as the references assemble it). */
 static inline __attribute__((always_inline)) u128 spu__v_qshl_bits(u128 a, int sh, int rot) {
     const __m128i A = spu__vi(a);
@@ -760,8 +745,8 @@ static inline __attribute__((always_inline)) u128 spu__v_rotqmbi(u128 a, u128 b)
 #define spu_csflt   spu__v_csflt
 #define spu_cuflt   spu__v_cuflt
 #define spu_fi      spu__v_fi
-/* frest: gather is slower than the reference on current CPUs -- not redirected */
-/* frsqest: idem */
+#define spu_frest   spu__v_frest
+#define spu_frsqest spu__v_frsqest
 #define spu_shlqbii spu__v_shlqbii
 #define spu_rotqbii spu__v_rotqbii
 #define spu_shlqbi  spu__v_shlqbi

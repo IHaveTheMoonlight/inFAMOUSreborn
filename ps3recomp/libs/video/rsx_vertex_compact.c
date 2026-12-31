@@ -2109,7 +2109,7 @@ RSX_CMP_ALWAYS_INLINE static inline int rsx_vertex_fetch_one_core(
     return 1;
 }
 
-int rsx_vertex_fetch_one(
+RSX_CMP_NOINLINE int rsx_vertex_fetch_one(
     const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* ref, u8* out)
 {
     if (RSX_CMP_UNLIKELY(!plan || !ref || (!out && plan->layout.stride)))
@@ -2650,7 +2650,13 @@ static inline int rsx_cmp_decode_pair_neon(
 }
 #endif
 
-RSX_CMP_ALWAYS_INLINE static inline int rsx_cmp_decode_pair_dispatch(
+#if defined(RSX_CMP_SSE2) || defined(RSX_CMP_NEON)
+/* One shared out-of-line copy of the paired SIMD format switch.  The
+ * four-vertex batch below calls it for each pair; keeping the switch out of
+ * the batch loop avoids two inlined copies of every format and keeps the
+ * hot loop's register pressure low.  FLOAT4 (the overwhelmingly common
+ * position format) has its own inline fast path in the quad fetcher. */
+static RSX_CMP_NOINLINE int rsx_cmp_decode_pair_dispatch(
     u32 type, u32 size, const u8* s0, const u8* s1,
     float* o0, float* o1)
 {
@@ -2658,13 +2664,11 @@ RSX_CMP_ALWAYS_INLINE static inline int rsx_cmp_decode_pair_dispatch(
     return rsx_cmp_decode_pair_avx2(type, size, s0, s1, o0, o1);
 #elif defined(RSX_CMP_NEON)
     return rsx_cmp_decode_pair_neon(type, size, s0, s1, o0, o1);
-#elif defined(RSX_CMP_SSE2)
-    return rsx_cmp_decode_pair_sse2(type, size, s0, s1, o0, o1);
 #else
-    (void)type; (void)size; (void)s0; (void)s1; (void)o0; (void)o1;
-    return 0;
+    return rsx_cmp_decode_pair_sse2(type, size, s0, s1, o0, o1);
 #endif
 }
+#endif
 
 #if defined(RSX_CMP_SSE2) || defined(RSX_CMP_NEON)
 #define RSX_CMP_PAIR_BATCH 1
@@ -2832,12 +2836,37 @@ RSX_CMP_ALWAYS_INLINE static inline int rsx_vertex_fetch_quad(
             (u64)(base2 - stable_first) * fstride;
         const u8* const s3 = stable_base +
             (u64)(base3 - stable_first) * fstride;
-        const int ok = rsx_cmp_decode_pair_dispatch(
-                           type, size, s0, s1,
-                           (float*)(void*)v0, (float*)(void*)v1) &&
-                       rsx_cmp_decode_pair_dispatch(
-                           type, size, s2, s3,
-                           (float*)(void*)v2, (float*)(void*)v3);
+        int ok;
+#if defined(RSX_CMP_AVX2) || defined(RSX_CMP_NEON)
+        if (RSX_CMP_LIKELY(type == RSX_VTX_TYPE_FLOAT && size == 4u)) {
+#ifdef RSX_CMP_AVX2
+            const __m128i bs32 = _mm_setr_epi8(
+                3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+            _mm_storeu_si128((__m128i*)v0, _mm_shuffle_epi8(
+                _mm_loadu_si128((const __m128i*)s0), bs32));
+            _mm_storeu_si128((__m128i*)v1, _mm_shuffle_epi8(
+                _mm_loadu_si128((const __m128i*)s1), bs32));
+            _mm_storeu_si128((__m128i*)v2, _mm_shuffle_epi8(
+                _mm_loadu_si128((const __m128i*)s2), bs32));
+            _mm_storeu_si128((__m128i*)v3, _mm_shuffle_epi8(
+                _mm_loadu_si128((const __m128i*)s3), bs32));
+#else
+            vst1q_u8(v0, vrev32q_u8(vld1q_u8(s0)));
+            vst1q_u8(v1, vrev32q_u8(vld1q_u8(s1)));
+            vst1q_u8(v2, vrev32q_u8(vld1q_u8(s2)));
+            vst1q_u8(v3, vrev32q_u8(vld1q_u8(s3)));
+#endif
+            ok = 1;
+        } else
+#endif
+        {
+            ok = rsx_cmp_decode_pair_dispatch(
+                     type, size, s0, s1,
+                     (float*)(void*)v0, (float*)(void*)v1) &&
+                 rsx_cmp_decode_pair_dispatch(
+                     type, size, s2, s3,
+                     (float*)(void*)v2, (float*)(void*)v3);
+        }
         if (RSX_CMP_UNLIKELY(!ok)) {
             if (RSX_CMP_UNLIKELY(!rsx_cmp_decode_quad_fallback(
                     type, size, s0, s1, s2, s3,
@@ -2877,8 +2906,7 @@ int rsx_vertex_fetch_batch(
     }
 #endif
     for (; i < count; i++) {
-        if (RSX_CMP_UNLIKELY(!rsx_vertex_fetch_one_core(
-                plan, &refs[i], dst)))
+        if (RSX_CMP_UNLIKELY(!rsx_vertex_fetch_one(plan, &refs[i], dst)))
             return 0;
         if (stride) dst += stride;
     }

@@ -1964,6 +1964,65 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
     return handle;
 }
 
+/* Once-per-frame mutation check for a cached texture. Out of line because a
+ * cache hit within the current frame never enters it, so it keeps the lookup
+ * path free of the hash and re-upload register pressure. */
+static RSX_DE_NOINLINE void eng_texture_slot_refresh(
+    eng_texture* e, u32 levels, u32 span)
+{
+    const u32 location = e->location, offset = e->offset;
+    const u32 fmt = e->format, w = e->width, h = e->height;
+    const u32 pitch = e->pitch, remap = e->remap;
+    int readable = 0;
+    const u64 hash = eng_texture_content_hash(location, offset, span,
+                                              &readable);
+    e->last_hash_frame = g.frames;
+    if (readable && hash != e->content_hash) {
+        const u32 fresh = eng_texture_upload(location, offset, fmt, w, h,
+                                             levels, pitch,
+                                             (int)e->cubemap, remap);
+        if (fresh) {
+            g.be->texture_release(g.be->user, e->handle);
+            e->handle = fresh;
+            e->content_hash = hash;
+        }
+    }
+}
+
+/* Cache miss: allocate/evict a slot, hash the guest bytes and upload. Kept
+ * out of the lookup path so the common cached bind stays small. */
+static RSX_DE_NOINLINE u32 eng_texture_slot_alloc(
+    eng_texture* e, u32 levels, u32 span)
+{
+    u32 index;
+    u32 evicted = 0;
+    if (g.n_textures < ENG_MAX_TEXTURES) {
+        index = g.n_textures++;
+    } else {
+        index = 0;
+        for (u32 i = 1; i < g.n_textures; i++)
+            if (g.textures[i].last_use_serial < g.textures[index].last_use_serial)
+                index = i;
+        evicted = g.textures[index].handle;
+    }
+
+    e->last_hash_frame = g.frames;
+    e->last_use_serial = ++g.texture_use_serial;
+    { int readable = 0;
+      e->content_hash = eng_texture_content_hash(e->location, e->offset,
+                                                 span, &readable); }
+    e->handle = eng_texture_upload(e->location, e->offset, e->format,
+                                   e->width, e->height, levels, e->pitch,
+                                   (int)e->cubemap, e->remap);
+    if (e->handle && evicted) g.be->texture_release(g.be->user, evicted);
+    if (e->handle || !evicted) {
+        if (evicted) eng_tex_hash_remove(index);
+        g.textures[index] = *e;
+        eng_tex_hash_insert(index);
+    }
+    return e->handle;
+}
+
 /* The cache slot for a texture unit's bytes, keyed on where they are and what
  * the registers say they are. An already-cached entry is re-hashed at most
  * once per presented frame and re-decoded when the guest changed it, which is
@@ -1992,55 +2051,17 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
             pos = (pos + 1u) & mask;
             continue;
         }
-        if (e->handle && e->last_hash_frame != g.frames) {
-            int readable = 0;
-            const u64 hash = eng_texture_content_hash(location, offset, span,
-                                                      &readable);
-            e->last_hash_frame = g.frames;
-            if (readable && hash != e->content_hash) {
-                const u32 fresh = eng_texture_upload(location, offset, fmt, w, h,
-                                                     levels, pitch, cube, remap);
-                if (fresh) {
-                    g.be->texture_release(g.be->user, e->handle);
-                    e->handle = fresh;
-                    e->content_hash = hash;
-                }
-            }
-        }
+        if (e->handle && e->last_hash_frame != g.frames)
+            eng_texture_slot_refresh(e, levels, span);
         e->last_use_serial = ++g.texture_use_serial;
         return e->handle;
     }
 
-    u32 index;
-    u32 evicted = 0;
-    if (g.n_textures < ENG_MAX_TEXTURES) {
-        index = g.n_textures++;
-    } else {
-        index = 0;
-        for (u32 i = 1; i < g.n_textures; i++)
-            if (g.textures[i].last_use_serial < g.textures[index].last_use_serial)
-                index = i;
-        evicted = g.textures[index].handle;
-    }
-
-    eng_texture e;
-    memset(&e, 0, sizeof(e));
-    e.location = location; e.offset = offset; e.format = fmt;
-    e.width = w; e.height = h; e.pitch = pitch;
-    e.remap = remap; e.cubemap = cubemap;
-    e.last_hash_frame = g.frames;
-    e.last_use_serial = ++g.texture_use_serial;
-    { int readable = 0;
-      e.content_hash = eng_texture_content_hash(location, offset, span, &readable); }
-    e.handle = eng_texture_upload(location, offset, fmt, w, h, levels, pitch,
-                                  cube, remap);
-    if (e.handle && evicted) g.be->texture_release(g.be->user, evicted);
-    if (e.handle || !evicted) {
-        if (evicted) eng_tex_hash_remove(index);
-        g.textures[index] = e;
-        eng_tex_hash_insert(index);
-    }
-    return e.handle;
+    eng_texture ne;
+    ne.location = location; ne.offset = offset; ne.format = fmt;
+    ne.width = w; ne.height = h; ne.pitch = pitch;
+    ne.remap = remap; ne.cubemap = cubemap;
+    return eng_texture_slot_alloc(&ne, levels, span);
 }
 
 /* SET_TEXTURE_FILTER's min field is [18:16] (1 NEAREST, 2 LINEAR, then 3..6,

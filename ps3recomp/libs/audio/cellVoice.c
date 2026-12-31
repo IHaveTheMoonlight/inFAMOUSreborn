@@ -80,13 +80,6 @@ static PPU_MEM_NOINLINE int voice_trace_resolve(void)
     VOICE_STORE_RLX32(&s_state.trace, v);
     return v;
 }
-static inline int voice_trace_on(void)
-{
-    const int v = VOICE_LOAD_RLX32(&s_state.trace);
-    if (PPU_MEM_UNLIKELY(v < 0)) return voice_trace_resolve();
-    return v;
-}
-
 /* Cold trace helpers keep formatting/code size out of the hot API frames. */
 static PPU_MEM_NOINLINE void voice_trace_init(void)
 {
@@ -105,13 +98,56 @@ static PPU_MEM_NOINLINE void voice_trace_stop(void)
     printf("[cellVoice] Stop()\n");
 }
 
+/* Trace-enabled / first-call paths run out of line so the ordinary
+ * PS3_VERBOSE-off API entries are frameless leaf functions. */
+static PPU_MEM_NOINLINE s32 voice_cold_init(int trace)
+{
+    if (trace < 0) trace = voice_trace_resolve();
+    if (trace) voice_trace_init();
+    if (PPU_MEM_UNLIKELY(VOICE_LOAD_RLX32(&s_state.initialized)))
+        return (s32)CELL_VOICE_ERROR_ALREADY_INITIALIZED;
+    /* Clearing the usage bitmask is enough: a reserved slot's param copy is
+     * always written in full by CreatePort, and GetPortInfo checks the mask. */
+    s_state.ports_used = 0;
+    VOICE_STORE_RLX32(&s_state.initialized, 1);
+    VOICE_STORE_RLX32(&s_state.started, 0);
+    return CELL_OK;
+}
+static PPU_MEM_NOINLINE s32 voice_cold_end(int trace)
+{
+    if (trace < 0) trace = voice_trace_resolve();
+    if (trace) voice_trace_end();
+    VOICE_STORE_RLX32(&s_state.initialized, 0);
+    VOICE_STORE_RLX32(&s_state.started, 0);
+    return CELL_OK;
+}
+static PPU_MEM_NOINLINE s32 voice_cold_start(int trace)
+{
+    if (trace < 0) trace = voice_trace_resolve();
+    if (trace) voice_trace_start();
+    if (PPU_MEM_UNLIKELY(!VOICE_LOAD_RLX32(&s_state.initialized)))
+        return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
+    VOICE_STORE_RLX32(&s_state.started, 1);
+    return CELL_OK;
+}
+static PPU_MEM_NOINLINE s32 voice_cold_stop(int trace)
+{
+    if (trace < 0) trace = voice_trace_resolve();
+    if (trace) voice_trace_stop();
+    if (PPU_MEM_UNLIKELY(!VOICE_LOAD_RLX32(&s_state.initialized)))
+        return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
+    VOICE_STORE_RLX32(&s_state.started, 0);
+    return CELL_OK;
+}
+
 /* API */
 
 s32 cellVoiceInit(const CellVoiceInitParam* param)
 {
     (void)param;
-    if (PPU_MEM_UNLIKELY(voice_trace_on()))
-        voice_trace_init();
+    const int trace = VOICE_LOAD_RLX32(&s_state.trace);
+    if (PPU_MEM_UNLIKELY(trace != 0))
+        return voice_cold_init(trace);
     if (PPU_MEM_UNLIKELY(VOICE_LOAD_RLX32(&s_state.initialized)))
         return (s32)CELL_VOICE_ERROR_ALREADY_INITIALIZED;
     /* Clearing the usage bitmask is enough: a reserved slot's param copy is
@@ -124,8 +160,9 @@ s32 cellVoiceInit(const CellVoiceInitParam* param)
 
 s32 cellVoiceEnd(void)
 {
-    if (PPU_MEM_UNLIKELY(voice_trace_on()))
-        voice_trace_end();
+    const int trace = VOICE_LOAD_RLX32(&s_state.trace);
+    if (PPU_MEM_UNLIKELY(trace != 0))
+        return voice_cold_end(trace);
     VOICE_STORE_RLX32(&s_state.initialized, 0);
     VOICE_STORE_RLX32(&s_state.started, 0);
     return CELL_OK;
@@ -178,8 +215,9 @@ s32 cellVoiceDisconnectIPortFromOPort(CellVoicePortId inPortId, CellVoicePortId 
 
 s32 cellVoiceStart(void)
 {
-    if (PPU_MEM_UNLIKELY(voice_trace_on()))
-        voice_trace_start();
+    const int trace = VOICE_LOAD_RLX32(&s_state.trace);
+    if (PPU_MEM_UNLIKELY(trace != 0))
+        return voice_cold_start(trace);
     if (PPU_MEM_UNLIKELY(!VOICE_LOAD_RLX32(&s_state.initialized)))
         return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
     VOICE_STORE_RLX32(&s_state.started, 1);
@@ -188,8 +226,9 @@ s32 cellVoiceStart(void)
 
 s32 cellVoiceStop(void)
 {
-    if (PPU_MEM_UNLIKELY(voice_trace_on()))
-        voice_trace_stop();
+    const int trace = VOICE_LOAD_RLX32(&s_state.trace);
+    if (PPU_MEM_UNLIKELY(trace != 0))
+        return voice_cold_stop(trace);
     if (PPU_MEM_UNLIKELY(!VOICE_LOAD_RLX32(&s_state.initialized)))
         return (s32)CELL_VOICE_ERROR_NOT_INITIALIZED;
     VOICE_STORE_RLX32(&s_state.started, 0);

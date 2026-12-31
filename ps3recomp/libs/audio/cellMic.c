@@ -44,13 +44,6 @@ static PPU_MEM_NOINLINE int mic_trace_resolve(void)
     MIC_STORE_RLX32(&s_state.trace, v);
     return v;
 }
-static inline int mic_trace_on(void)
-{
-    const int v = MIC_LOAD_RLX32(&s_state.trace);
-    if (PPU_MEM_UNLIKELY(v < 0)) return mic_trace_resolve();
-    return v;
-}
-
 /* Cold trace helpers keep formatting/code size out of the hot API frames. */
 static PPU_MEM_NOINLINE void mic_trace_init(void)
 {
@@ -65,12 +58,38 @@ static PPU_MEM_NOINLINE void mic_trace_open(s32 devNum)
     printf("[cellMic] Open(%d) - no device\n", devNum);
 }
 
+/* Trace-enabled / first-call paths run entirely out of line so the ordinary
+ * PS3_VERBOSE-off API entry has no call and no stack adjustment. */
+static PPU_MEM_NOINLINE s32 mic_cold_init(int trace)
+{
+    if (trace < 0) trace = mic_trace_resolve();
+    if (trace) mic_trace_init();
+    if (PPU_MEM_UNLIKELY(MIC_LOAD_RLX32(&s_state.initialized)))
+        return (s32)CELL_MIC_ERROR_ALREADY_INITIALIZED;
+    MIC_STORE_RLX32(&s_state.initialized, 1);
+    return CELL_OK;
+}
+static PPU_MEM_NOINLINE s32 mic_cold_end(int trace)
+{
+    if (trace < 0) trace = mic_trace_resolve();
+    if (trace) mic_trace_end();
+    MIC_STORE_RLX32(&s_state.initialized, 0);
+    return CELL_OK;
+}
+static PPU_MEM_NOINLINE s32 mic_cold_open(int trace, s32 devNum)
+{
+    if (trace < 0) trace = mic_trace_resolve();
+    if (trace) mic_trace_open(devNum);
+    return (s32)CELL_MIC_ERROR_DEVICE_NOT_FOUND;
+}
+
 /* API */
 
 s32 cellMicInit(void)
 {
-    if (PPU_MEM_UNLIKELY(mic_trace_on()))
-        mic_trace_init();
+    const int trace = MIC_LOAD_RLX32(&s_state.trace);
+    if (PPU_MEM_UNLIKELY(trace != 0))
+        return mic_cold_init(trace);
     if (PPU_MEM_UNLIKELY(MIC_LOAD_RLX32(&s_state.initialized)))
         return (s32)CELL_MIC_ERROR_ALREADY_INITIALIZED;
     MIC_STORE_RLX32(&s_state.initialized, 1);
@@ -79,8 +98,9 @@ s32 cellMicInit(void)
 
 s32 cellMicEnd(void)
 {
-    if (PPU_MEM_UNLIKELY(mic_trace_on()))
-        mic_trace_end();
+    const int trace = MIC_LOAD_RLX32(&s_state.trace);
+    if (PPU_MEM_UNLIKELY(trace != 0))
+        return mic_cold_end(trace);
     MIC_STORE_RLX32(&s_state.initialized, 0);
     return CELL_OK;
 }
@@ -88,8 +108,9 @@ s32 cellMicEnd(void)
 s32 cellMicOpen(s32 devNum, u32 sampleRate)
 {
     (void)sampleRate;
-    if (PPU_MEM_UNLIKELY(mic_trace_on()))
-        mic_trace_open(devNum);
+    const int trace = MIC_LOAD_RLX32(&s_state.trace);
+    if (PPU_MEM_UNLIKELY(trace != 0))
+        return mic_cold_open(trace, devNum);
     return (s32)CELL_MIC_ERROR_DEVICE_NOT_FOUND;
 }
 

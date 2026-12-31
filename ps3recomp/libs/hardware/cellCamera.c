@@ -34,6 +34,28 @@
 #define CAM_BUFFER_GUEST_EA  0x03200000u
 #define CAM_W 640
 #define CAM_H 480
+#define CAM_SQUARE 96
+
+/* Portable SIMD selection for the static frame base and square overlay:
+ * x86-64 SSE2/AVX2, ARM64 NEON, or the portable word-wise fallback below. */
+#if (defined(__aarch64__) || defined(_M_ARM64)) && \
+    (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(_M_ARM64))
+#  if defined(_MSC_VER)
+#    include <arm64_neon.h>
+#  else
+#    include <arm_neon.h>
+#  endif
+#  define CAM_HAVE_NEON 1
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#  include <immintrin.h>
+#  if defined(__AVX2__)
+#    define CAM_HAVE_AVX2 1
+#  endif
+#  if defined(__SSE2__) || defined(_M_X64) || \
+      (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#    define CAM_HAVE_SSE2 1
+#  endif
+#endif
 
 /* SDK enum values (cell/camera.h): CellCameraType EYETOY2 = 2;
  * CellCameraFormat RAW8 = 2; CellCameraResolution VGA = 1. (This header's
@@ -313,15 +335,46 @@ static int s_cam_base_ready = 0;
 static CAM_COLD_NOINLINE void cam_build_base(void)
 {
     unsigned char* dst = s_cam_base;
-    /* One even/odd row pair per iteration: 16-byte chunks, direct byte-lane
-     * green mask (no per-row stack array/memcpy), no template branch. */
+    /* One even/odd row pair per iteration: wide template load + byte-lane
+     * green broadcast OR, no per-row stack array/memcpy. 255/480 reduces to
+     * 17/32, so the gradient is a multiply/shift (exact integer floor). */
     for (int y = 0; y < CAM_H; y += 2) {
         unsigned char* row0 = dst + (unsigned)y * CAM_W;
         unsigned char* row1 = row0 + CAM_W;
-        const unsigned char g0 = (unsigned char)(y * 255 / CAM_H);
-        const unsigned char g1 = (unsigned char)((y + 1) * 255 / CAM_H);
+        const uint32_t g0 = ((uint32_t)y * 17u) >> 5;
+        const uint32_t g1 = ((uint32_t)(y + 1) * 17u) >> 5;
         const uint64_t gm0 = (uint64_t)g0 * 0x0001000100010001ULL;
         const uint64_t gm1 = (uint64_t)g1 * 0x0100010001000100ULL;
+#if defined(CAM_HAVE_AVX2)
+        const __m256i vgm0 = _mm256_set1_epi64x((long long)gm0);
+        const __m256i vgm1 = _mm256_set1_epi64x((long long)gm1);
+        for (int off = 0; off < CAM_W; off += 32) {
+            const __m256i e = _mm256_or_si256(
+                _mm256_loadu_si256((const __m256i*)(const void*)(s_cam_row_even + off)), vgm0);
+            const __m256i o = _mm256_or_si256(
+                _mm256_loadu_si256((const __m256i*)(const void*)(s_cam_row_odd + off)), vgm1);
+            _mm256_storeu_si256((__m256i*)(void*)(row0 + off), e);
+            _mm256_storeu_si256((__m256i*)(void*)(row1 + off), o);
+        }
+#elif defined(CAM_HAVE_SSE2)
+        const __m128i vgm0 = _mm_set1_epi64x((long long)gm0);
+        const __m128i vgm1 = _mm_set1_epi64x((long long)gm1);
+        for (int off = 0; off < CAM_W; off += 16) {
+            const __m128i e = _mm_or_si128(
+                _mm_loadu_si128((const __m128i*)(const void*)(s_cam_row_even + off)), vgm0);
+            const __m128i o = _mm_or_si128(
+                _mm_loadu_si128((const __m128i*)(const void*)(s_cam_row_odd + off)), vgm1);
+            _mm_storeu_si128((__m128i*)(void*)(row0 + off), e);
+            _mm_storeu_si128((__m128i*)(void*)(row1 + off), o);
+        }
+#elif defined(CAM_HAVE_NEON)
+        const uint8x16_t vgm0 = vreinterpretq_u8_u64(vdupq_n_u64(gm0));
+        const uint8x16_t vgm1 = vreinterpretq_u8_u64(vdupq_n_u64(gm1));
+        for (int off = 0; off < CAM_W; off += 16) {
+            vst1q_u8(row0 + off, vorrq_u8(vld1q_u8(s_cam_row_even + off), vgm0));
+            vst1q_u8(row1 + off, vorrq_u8(vld1q_u8(s_cam_row_odd + off), vgm1));
+        }
+#else
         for (int off = 0; off < CAM_W; off += 16) {
             uint64_t e0, e1, o0, o1;
             memcpy(&e0, s_cam_row_even + off, sizeof e0);
@@ -335,6 +388,7 @@ static CAM_COLD_NOINLINE void cam_build_base(void)
             memcpy(row1 + off, &o0, sizeof o0);
             memcpy(row1 + off + 8, &o1, sizeof o1);
         }
+#endif
     }
 #if defined(__GNUC__) || defined(__clang__)
     __atomic_store_n(&s_cam_base_ready, 1, __ATOMIC_RELEASE);
@@ -356,14 +410,64 @@ static CAM_NOINLINE void cam_fill_frame(void)
     if (CAM_UNLIKELY(!ready)) cam_build_base();
     memcpy(dst, s_cam_base, sizeof s_cam_base);
     u32 t = s_frame;
-    const int sq_w = 96;
-    int bx = (int)((t * 5u) % (u32)(CAM_W - 96));
-    int by = (int)((t * 3u) % (u32)(CAM_H - 96));
-    /* Square overlay after the background copy: same byte span, no per-row branch. */
-    unsigned char* sq = dst + (unsigned)by * CAM_W + bx;
-    for (int y = 0; y < sq_w; y++) {
-        memset(sq + (unsigned)y * CAM_W, 250, (size_t)sq_w);
+    const u32 bx = (t * 5u) % (u32)(CAM_W - CAM_SQUARE);
+    const u32 by = (t * 3u) % (u32)(CAM_H - CAM_SQUARE);
+    /* Square overlay after the background copy: same byte span, wide stores
+     * in a compact fixed-trip loop so both compilers keep one small body. */
+    unsigned char* sq = dst + by * CAM_W + bx;
+#if defined(CAM_HAVE_AVX2)
+    {
+        const __m256i v = _mm256_set1_epi8((char)0xFA);
+        unsigned char* p = sq;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+        for (int y = 0; y < CAM_SQUARE; y += 2) {
+            _mm256_storeu_si256((__m256i*)(void*)(p + 0), v);
+            _mm256_storeu_si256((__m256i*)(void*)(p + 32), v);
+            _mm256_storeu_si256((__m256i*)(void*)(p + 64), v);
+            unsigned char* p1 = p + CAM_W;
+            _mm256_storeu_si256((__m256i*)(void*)(p1 + 0), v);
+            _mm256_storeu_si256((__m256i*)(void*)(p1 + 32), v);
+            _mm256_storeu_si256((__m256i*)(void*)(p1 + 64), v);
+            p = p1 + CAM_W;
+        }
     }
+#elif defined(CAM_HAVE_SSE2)
+    {
+        const __m128i v = _mm_set1_epi8((char)0xFA);
+        unsigned char* p = sq;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+        for (int y = 0; y < CAM_SQUARE; y += 2) {
+            for (int off = 0; off < CAM_SQUARE; off += 16) {
+                _mm_storeu_si128((__m128i*)(void*)(p + off), v);
+                _mm_storeu_si128((__m128i*)(void*)(p + CAM_W + off), v);
+            }
+            p += CAM_W * 2;
+        }
+    }
+#elif defined(CAM_HAVE_NEON)
+    {
+        const uint8x16_t v = vdupq_n_u8(250u);
+        unsigned char* p = sq;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+        for (int y = 0; y < CAM_SQUARE; y += 2) {
+            for (int off = 0; off < CAM_SQUARE; off += 16) {
+                vst1q_u8(p + off, v);
+                vst1q_u8(p + CAM_W + off, v);
+            }
+            p += CAM_W * 2;
+        }
+    }
+#else
+    for (int y = 0; y < CAM_SQUARE; y++) {
+        memset(sq + (unsigned)y * CAM_W, 250, (size_t)CAM_SQUARE);
+    }
+#endif
 }
 
 static int s_read_logged = 0;

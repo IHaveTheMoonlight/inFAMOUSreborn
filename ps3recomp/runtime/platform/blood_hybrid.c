@@ -348,6 +348,27 @@ static BH_ALIGN64 unsigned long long s_fallbacks = 0;
 #define BH_NOSSP
 #endif
 
+/* Portable SIMD selection for the 116-byte NID cache-line name copy:
+ * x86-64 SSE2/AVX2, ARM64 NEON, or the portable C fallback below. */
+#if (defined(__aarch64__) || defined(_M_ARM64)) && \
+    (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(_M_ARM64))
+#  if defined(_MSC_VER)
+#    include <arm64_neon.h>
+#  else
+#    include <arm_neon.h>
+#  endif
+#  define BH_HAVE_NEON 1
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#  include <immintrin.h>
+#  if defined(__AVX2__)
+#    define BH_HAVE_AVX2 1
+#  endif
+#  if defined(__SSE2__) || defined(_M_X64) || \
+      (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#    define BH_HAVE_SSE2 1
+#  endif
+#endif
+
 /* Keep the per-thread stat-slot pointer in the static TLS block on ELF targets
  * so registered wrappers read it with one %fs-relative load instead of a
  * general-dynamic __tls_get_addr call. On Windows use native TLS (instead of
@@ -447,7 +468,8 @@ static BH_COLD_NOINLINE int bh_done_slow(int cat) {
 }
 
 static inline int bh_done(int cat) {
-    if (__builtin_expect(!s_tls_stats || s_diag_on != 0, 0))
+    const uintptr_t tls = (uintptr_t)s_tls_stats;
+    if (__builtin_expect((tls == 0u) | (s_diag_on != 0), 0))
         return bh_done_slow(cat);
     return 1;
 }
@@ -882,6 +904,58 @@ typedef struct {
 
 static BH_ALIGN64 BhNidCacheSlot s_nid_cache[512];
 
+/* Fixed 116-byte cache-line name copy: overlapping tail stores cover the
+ * non-multiple-of-vector remainder without a scalar/libcall tail. */
+static inline void bh_copy_nid_name(char out_name[116], const BhNidCacheSlot* e)
+{
+#if defined(BH_HAVE_AVX2)
+    const __m256i a = _mm256_loadu_si256((const __m256i*)(const void*)(e->name + 0));
+    const __m256i b = _mm256_loadu_si256((const __m256i*)(const void*)(e->name + 32));
+    const __m256i c = _mm256_loadu_si256((const __m256i*)(const void*)(e->name + 64));
+    const __m256i d = _mm256_loadu_si256((const __m256i*)(const void*)(e->name + 84));
+    _mm256_storeu_si256((__m256i*)(void*)(out_name + 0), a);
+    _mm256_storeu_si256((__m256i*)(void*)(out_name + 32), b);
+    _mm256_storeu_si256((__m256i*)(void*)(out_name + 64), c);
+    _mm256_storeu_si256((__m256i*)(void*)(out_name + 84), d);
+#elif defined(BH_HAVE_SSE2)
+    const __m128i a = _mm_loadu_si128((const __m128i*)(const void*)(e->name + 0));
+    const __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(e->name + 16));
+    const __m128i c = _mm_loadu_si128((const __m128i*)(const void*)(e->name + 32));
+    const __m128i d = _mm_loadu_si128((const __m128i*)(const void*)(e->name + 48));
+    const __m128i f = _mm_loadu_si128((const __m128i*)(const void*)(e->name + 64));
+    const __m128i g = _mm_loadu_si128((const __m128i*)(const void*)(e->name + 80));
+    const __m128i h = _mm_loadu_si128((const __m128i*)(const void*)(e->name + 96));
+    const __m128i i = _mm_loadu_si128((const __m128i*)(const void*)(e->name + 100));
+    _mm_storeu_si128((__m128i*)(void*)(out_name + 0), a);
+    _mm_storeu_si128((__m128i*)(void*)(out_name + 16), b);
+    _mm_storeu_si128((__m128i*)(void*)(out_name + 32), c);
+    _mm_storeu_si128((__m128i*)(void*)(out_name + 48), d);
+    _mm_storeu_si128((__m128i*)(void*)(out_name + 64), f);
+    _mm_storeu_si128((__m128i*)(void*)(out_name + 80), g);
+    _mm_storeu_si128((__m128i*)(void*)(out_name + 96), h);
+    _mm_storeu_si128((__m128i*)(void*)(out_name + 100), i);
+#elif defined(BH_HAVE_NEON)
+    const uint8x16_t a = vld1q_u8((const uint8_t*)(const void*)(e->name + 0));
+    const uint8x16_t b = vld1q_u8((const uint8_t*)(const void*)(e->name + 16));
+    const uint8x16_t c = vld1q_u8((const uint8_t*)(const void*)(e->name + 32));
+    const uint8x16_t d = vld1q_u8((const uint8_t*)(const void*)(e->name + 48));
+    const uint8x16_t f = vld1q_u8((const uint8_t*)(const void*)(e->name + 64));
+    const uint8x16_t g = vld1q_u8((const uint8_t*)(const void*)(e->name + 80));
+    const uint8x16_t h = vld1q_u8((const uint8_t*)(const void*)(e->name + 96));
+    const uint8x16_t i = vld1q_u8((const uint8_t*)(const void*)(e->name + 100));
+    vst1q_u8((uint8_t*)(void*)(out_name + 0), a);
+    vst1q_u8((uint8_t*)(void*)(out_name + 16), b);
+    vst1q_u8((uint8_t*)(void*)(out_name + 32), c);
+    vst1q_u8((uint8_t*)(void*)(out_name + 48), d);
+    vst1q_u8((uint8_t*)(void*)(out_name + 64), f);
+    vst1q_u8((uint8_t*)(void*)(out_name + 80), g);
+    vst1q_u8((uint8_t*)(void*)(out_name + 96), h);
+    vst1q_u8((uint8_t*)(void*)(out_name + 100), i);
+#else
+    memcpy(out_name, e->name, sizeof(e->name));
+#endif
+}
+
 /* Cold miss/cache-fill path: outlined so a cache hit is a leaf probe with a
  * single direct copy (speculative copy + post-validation recheck) and no
  * stack temporary/canary or callee-saved spills. */
@@ -940,7 +1014,7 @@ int blood_hybrid_resolve_nid(u32 nid, char* out_name, size_t out_cap) {
             /* Fixed-size inline copy (callers size name buffers >= 116);
              * length validation is only needed by the small-buffer fallback,
              * since every committed cache fill has a valid length. */
-            memcpy(out_name, e->name, sizeof(e->name));
+            bh_copy_nid_name(out_name, e);
             if (bh_atomic_load_u32_acq(&e->seq) == s0)
                 return bh_done(BH_CAT_NID);
         } else {
@@ -992,9 +1066,15 @@ static u64 bh_vp_scan_hash(const u8* ucode, u32 max_bytes, u32* out_send_bytes) 
         h *= 1099511628211ULL;
         h ^= w1;
         h *= 1099511628211ULL;
+        /* Byte 12 lives in the already-loaded w1 on little-endian hosts. */
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
         const int end = (read_le32(ucode + off + 12u) & 1u) != 0;
+#else
+        const int end = ((w1 >> 32) & 1u) != 0;
+#endif
         off += 16u;
-        if (end) break;
+        if (__builtin_expect(end, 0)) break;
     }
     *out_send_bytes = off;
     return h;

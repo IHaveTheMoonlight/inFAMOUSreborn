@@ -89,7 +89,7 @@ priv fn pso_cf_valid_table(
 // cache's Murmur3-64 key hash is therefore named
 // `native_rsx_pso_cache_key_hash64` to avoid a duplicate namespace symbol.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pso_cache_key_hash64(words: [u32], count: u32) -> u64 {
@@ -98,6 +98,20 @@ pub fn native_rsx_pso_cache_key_hash64(words: [u32], count: u32) -> u64 {
     let n = if requested < available { requested } else { available }
     let h: u64 = 0x9E3779B97F4A7C15u64
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let w = std.simd.u32x8.to_array(
+            std.simd.u32x8.load_slice(words, i),
+        )
+        h = pso_cf_absorb(h, w[0])
+        h = pso_cf_absorb(h, w[1])
+        h = pso_cf_absorb(h, w[2])
+        h = pso_cf_absorb(h, w[3])
+        h = pso_cf_absorb(h, w[4])
+        h = pso_cf_absorb(h, w[5])
+        h = pso_cf_absorb(h, w[6])
+        h = pso_cf_absorb(h, w[7])
+        i += 8u64
+    }
     while i + 4u64 <= n {
         h = pso_cf_absorb(h, words[i])
         h = pso_cf_absorb(h, words[i + 1u64])
@@ -125,7 +139,7 @@ pub fn native_rsx_pso_cache_key_hash64(words: [u32], count: u32) -> u64 {
 // and returns the slot index.  On empty slot or probe-limit miss: returns -2
 // without touching out_val or stamps.  Returns -1 on invalid arguments/OOB.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pso_table_lookup(
@@ -185,7 +199,7 @@ pub fn native_rsx_pso_table_lookup(
 //
 // Returns the written slot index, or -1 on invalid arguments/OOB.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pso_table_insert(
@@ -258,7 +272,7 @@ pub fn native_rsx_pso_table_insert(
 //
 // Returns the number of evicted slots (>= 0), or -1 on invalid arguments/OOB.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_pso_table_evict_stale(
@@ -274,7 +288,26 @@ pub fn native_rsx_pso_table_evict_stale(
     }
     let c = cap.to_u64()
     let evicted: u64 = 0u64
+    let tick_v = std.simd.u32x8.splat(frame_tick)
+    let age_v = std.simd.u32x8.splat(max_age)
     let i: u64 = 0u64
+    while i + 8u64 <= c {
+        let st = std.simd.u32x8.load_slice(stamps, i)
+        let ages = std.simd.u32x8.wrapping_sub(tick_v, st)
+        let hits = std.simd.boolx8.bitmask(ages > age_v)
+        while hits != 0u32 {
+            let bit = std.u32.trailing_zeros(hits)
+            let slot = i + bit.to_u64()
+            if keys[slot] != 0u64 {
+                keys[slot] = 0u64
+                vals[slot] = 0u32
+                stamps[slot] = 0u32
+                evicted += 1u64
+            }
+            hits = hits & (hits - 1u32)
+        }
+        i += 8u64
+    }
     while i < c {
         let k = keys[i]
         if k != 0u64 {

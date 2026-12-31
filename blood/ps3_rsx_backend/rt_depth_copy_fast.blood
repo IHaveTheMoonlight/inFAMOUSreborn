@@ -57,7 +57,7 @@ priv fn dcp_finite_or_zero(v: f32) -> f32 {
 // `count` overflows i32 or either slice is shorter than `count` (destination
 // untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_f32_to_u16_unorm_batch(
@@ -73,7 +73,60 @@ pub fn native_rsx_f32_to_u16_unorm_batch(
         return -1i32
     }
 
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let scale = std.simd.f32x8.splat(65535.0f32)
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let v0 = std.simd.f32x8.load_slice(src, i)
+        let v1 = std.simd.f32x8.load_slice(src, i + 8u64)
+        let s0raw = std.simd.f32x8.select(v0 == v0, v0, zero)
+        let s1raw = std.simd.f32x8.select(v1 == v1, v1, zero)
+        let c0 = std.simd.f32x8.mul(
+            std.simd.f32x8.clamp(s0raw, 0.0f32, 1.0f32), scale,
+        )
+        let c1 = std.simd.f32x8.mul(
+            std.simd.f32x8.clamp(s1raw, 0.0f32, 1.0f32), scale,
+        )
+        let a0 = std.simd.f32x8.to_array(c0)
+        let a1 = std.simd.f32x8.to_array(c1)
+        let packed = std.simd.u16x16.from_array([
+            std.f32.to_u32_sat(std.f32.round(a0[0])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a0[1])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a0[2])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a0[3])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a0[4])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a0[5])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a0[6])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a0[7])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a1[0])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a1[1])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a1[2])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a1[3])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a1[4])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a1[5])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a1[6])).to_u16(),
+            std.f32.to_u32_sat(std.f32.round(a1[7])).to_u16(),
+        ])
+        std.simd.u16x16.store_slice(packed, mut dst, i)
+        i += 16u64
+    }
+    while i + 8u64 <= n {
+        let v0 = std.simd.f32x8.load_slice(src, i)
+        let s0raw = std.simd.f32x8.select(v0 == v0, v0, zero)
+        let c0 = std.simd.f32x8.mul(
+            std.simd.f32x8.clamp(s0raw, 0.0f32, 1.0f32), scale,
+        )
+        let a0 = std.simd.f32x8.to_array(c0)
+        dst[i] = std.f32.to_u32_sat(std.f32.round(a0[0])).to_u16()
+        dst[i + 1u64] = std.f32.to_u32_sat(std.f32.round(a0[1])).to_u16()
+        dst[i + 2u64] = std.f32.to_u32_sat(std.f32.round(a0[2])).to_u16()
+        dst[i + 3u64] = std.f32.to_u32_sat(std.f32.round(a0[3])).to_u16()
+        dst[i + 4u64] = std.f32.to_u32_sat(std.f32.round(a0[4])).to_u16()
+        dst[i + 5u64] = std.f32.to_u32_sat(std.f32.round(a0[5])).to_u16()
+        dst[i + 6u64] = std.f32.to_u32_sat(std.f32.round(a0[6])).to_u16()
+        dst[i + 7u64] = std.f32.to_u32_sat(std.f32.round(a0[7])).to_u16()
+        i += 8u64
+    }
     while i + 4u64 <= n {
         dst[i] = dcp_f32_to_u16_unorm(src[i])
         dst[i + 1u64] = dcp_f32_to_u16_unorm(src[i + 1u64])
@@ -95,7 +148,7 @@ pub fn native_rsx_f32_to_u16_unorm_batch(
 // Returns `count`, or -1 when `count` overflows i32 or either slice is
 // shorter than `count` (destination untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_u16_unorm_to_f32_batch(
@@ -111,7 +164,35 @@ pub fn native_rsx_u16_unorm_to_f32_batch(
         return -1i32
     }
 
+    let inv = std.simd.f32x8.splat(1.0f32 / 65535.0f32)
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let raw = std.simd.u16x16.load_slice(src, i)
+        let a = std.simd.u16x16.to_array(raw)
+        let v0 = std.simd.f32x8.from_array([
+            a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(),
+            a[4].to_f32(), a[5].to_f32(), a[6].to_f32(), a[7].to_f32(),
+        ])
+        let v1 = std.simd.f32x8.from_array([
+            a[8].to_f32(), a[9].to_f32(), a[10].to_f32(), a[11].to_f32(),
+            a[12].to_f32(), a[13].to_f32(), a[14].to_f32(), a[15].to_f32(),
+        ])
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(v0, inv), mut dst, i)
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.mul(v1, inv), mut dst, i + 8u64,
+        )
+        i += 16u64
+    }
+    while i + 8u64 <= n {
+        let v0 = std.simd.f32x8.from_array([
+            src[i].to_f32(), src[i + 1u64].to_f32(),
+            src[i + 2u64].to_f32(), src[i + 3u64].to_f32(),
+            src[i + 4u64].to_f32(), src[i + 5u64].to_f32(),
+            src[i + 6u64].to_f32(), src[i + 7u64].to_f32(),
+        ])
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(v0, inv), mut dst, i)
+        i += 8u64
+    }
     while i + 4u64 <= n {
         dst[i] = dcp_u16_unorm_to_f32(src[i])
         dst[i + 1u64] = dcp_u16_unorm_to_f32(src[i + 1u64])
@@ -135,7 +216,7 @@ pub fn native_rsx_u16_unorm_to_f32_batch(
 // shorter than `count`, or `out_bits` is shorter than `ceil(count / 64)`
 // (destination untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_stencil_match_bitmask(
@@ -155,8 +236,10 @@ pub fn native_rsx_stencil_match_bitmask(
     }
 
     let ref_masked = ref_val & read_mask
-    let mask_v = std.simd.u8x16.splat(read_mask)
-    let ref_v = std.simd.u8x16.splat(ref_masked)
+    let mask_v16 = std.simd.u8x16.splat(read_mask)
+    let ref_v16 = std.simd.u8x16.splat(ref_masked)
+    let mask_v32 = std.simd.u8x32.splat(read_mask)
+    let ref_v32 = std.simd.u8x32.splat(ref_masked)
     let matches: u64 = 0u64
     let w: u64 = 0u64
     let base: u64 = 0u64
@@ -165,9 +248,18 @@ pub fn native_rsx_stencil_match_bitmask(
         let bits: u64 = 0u64
         let bitpos: u64 = 0u64
         let pos = base
+        while pos + 32u64 <= word_end {
+            let v = std.simd.u8x32.load(stencil, pos)
+            let m = std.simd.boolx32.bitmask((v & mask_v32) == ref_v32)
+            let mu = m.to_u64()
+            bits = bits | (mu << bitpos)
+            matches += std.u64.popcount(mu)
+            pos += 32u64
+            bitpos += 32u64
+        }
         while pos + 16u64 <= word_end {
             let v = std.simd.u8x16.load(stencil, pos)
-            let m = std.simd.boolx16.bitmask((v & mask_v) == ref_v)
+            let m = std.simd.boolx16.bitmask((v & mask_v16) == ref_v16)
             let mu = m.to_u64()
             bits = bits | (mu << bitpos)
             matches += std.u64.popcount(mu)
@@ -204,7 +296,7 @@ pub fn native_rsx_stencil_match_bitmask(
 // Returns `dst_w * dst_h`, or -1 on zero dimensions, OOB slices or i32
 // count overflow (destination untouched on error).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_r32f_box_downsample_2x2(
@@ -231,6 +323,8 @@ pub fn native_rsx_r32f_box_downsample_2x2(
         return -1i32
     }
 
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let quarter8 = std.simd.f32x8.splat(0.25f32)
     let y: u64 = 0u64
     while y < dh {
         let y0 = y << 1u64
@@ -245,6 +339,67 @@ pub fn native_rsx_r32f_box_downsample_2x2(
             let s0 = row0
             let s1 = row1
             let d_off = dst_row
+            while x + 8u64 <= dw {
+                let p00 = std.simd.f32x8.load_slice(src, s0)
+                let p01 = std.simd.f32x8.load_slice(src, s0 + 8u64)
+                let p10 = std.simd.f32x8.load_slice(src, s1)
+                let p11 = std.simd.f32x8.load_slice(src, s1 + 8u64)
+                let a0 = std.simd.f32x8.from_array([
+                    std.simd.f32x8.lane(p00, 0u64),
+                    std.simd.f32x8.lane(p00, 2u64),
+                    std.simd.f32x8.lane(p00, 4u64),
+                    std.simd.f32x8.lane(p00, 6u64),
+                    std.simd.f32x8.lane(p01, 0u64),
+                    std.simd.f32x8.lane(p01, 2u64),
+                    std.simd.f32x8.lane(p01, 4u64),
+                    std.simd.f32x8.lane(p01, 6u64),
+                ])
+                let b0 = std.simd.f32x8.from_array([
+                    std.simd.f32x8.lane(p00, 1u64),
+                    std.simd.f32x8.lane(p00, 3u64),
+                    std.simd.f32x8.lane(p00, 5u64),
+                    std.simd.f32x8.lane(p00, 7u64),
+                    std.simd.f32x8.lane(p01, 1u64),
+                    std.simd.f32x8.lane(p01, 3u64),
+                    std.simd.f32x8.lane(p01, 5u64),
+                    std.simd.f32x8.lane(p01, 7u64),
+                ])
+                let c0 = std.simd.f32x8.from_array([
+                    std.simd.f32x8.lane(p10, 0u64),
+                    std.simd.f32x8.lane(p10, 2u64),
+                    std.simd.f32x8.lane(p10, 4u64),
+                    std.simd.f32x8.lane(p10, 6u64),
+                    std.simd.f32x8.lane(p11, 0u64),
+                    std.simd.f32x8.lane(p11, 2u64),
+                    std.simd.f32x8.lane(p11, 4u64),
+                    std.simd.f32x8.lane(p11, 6u64),
+                ])
+                let d0 = std.simd.f32x8.from_array([
+                    std.simd.f32x8.lane(p10, 1u64),
+                    std.simd.f32x8.lane(p10, 3u64),
+                    std.simd.f32x8.lane(p10, 5u64),
+                    std.simd.f32x8.lane(p10, 7u64),
+                    std.simd.f32x8.lane(p11, 1u64),
+                    std.simd.f32x8.lane(p11, 3u64),
+                    std.simd.f32x8.lane(p11, 5u64),
+                    std.simd.f32x8.lane(p11, 7u64),
+                ])
+                let a = std.simd.f32x8.select(a0 == a0, a0, zero8)
+                let b = std.simd.f32x8.select(b0 == b0, b0, zero8)
+                let c = std.simd.f32x8.select(c0 == c0, c0, zero8)
+                let d = std.simd.f32x8.select(d0 == d0, d0, zero8)
+                let sum = std.simd.f32x8.mul(
+                    std.simd.f32x8.add(
+                        std.simd.f32x8.add(std.simd.f32x8.add(a, b), c), d,
+                    ),
+                    quarter8,
+                )
+                std.simd.f32x8.store_slice(sum, mut dst, d_off)
+                x += 8u64
+                s0 += 16u64
+                s1 += 16u64
+                d_off += 8u64
+            }
             while x < dw {
                 let a = dcp_finite_or_zero(src[s0])
                 let b = dcp_finite_or_zero(src[s0 + 1u64])

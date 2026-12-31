@@ -63,7 +63,7 @@ priv fn rbd_pixel_differs(a_word: u32, b_word: u32, tolerance: u32) -> bool {
 // Returns pixel_count, or -1 when either slice is too small or pixel_count
 // exceeds the i32 return range.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_rgba8_swap_rb_simd(
@@ -88,13 +88,51 @@ pub fn native_rsx_rgba8_swap_rb_simd(
         14u8, 13u8, 12u8, 15u8,
     ])
     let i: u64 = 0u64
+    while i + 32u64 <= count {
+        let off = i * 4u64
+        let v0 = std.simd.u8x16.load(src, off)
+        let v1 = std.simd.u8x16.load(src, off + 16u64)
+        let v2 = std.simd.u8x16.load(src, off + 32u64)
+        let v3 = std.simd.u8x16.load(src, off + 48u64)
+        let v4 = std.simd.u8x16.load(src, off + 64u64)
+        let v5 = std.simd.u8x16.load(src, off + 80u64)
+        let v6 = std.simd.u8x16.load(src, off + 96u64)
+        let v7 = std.simd.u8x16.load(src, off + 112u64)
+        std.simd.u8x16.store(
+            std.simd.u8x16.swizzle(v0, swap_idx), mut dst, off,
+        )
+        std.simd.u8x16.store(
+            std.simd.u8x16.swizzle(v1, swap_idx), mut dst, off + 16u64,
+        )
+        std.simd.u8x16.store(
+            std.simd.u8x16.swizzle(v2, swap_idx), mut dst, off + 32u64,
+        )
+        std.simd.u8x16.store(
+            std.simd.u8x16.swizzle(v3, swap_idx), mut dst, off + 48u64,
+        )
+        std.simd.u8x16.store(
+            std.simd.u8x16.swizzle(v4, swap_idx), mut dst, off + 64u64,
+        )
+        std.simd.u8x16.store(
+            std.simd.u8x16.swizzle(v5, swap_idx), mut dst, off + 80u64,
+        )
+        std.simd.u8x16.store(
+            std.simd.u8x16.swizzle(v6, swap_idx), mut dst, off + 96u64,
+        )
+        std.simd.u8x16.store(
+            std.simd.u8x16.swizzle(v7, swap_idx), mut dst, off + 112u64,
+        )
+        i += 32u64
+    }
     while i + 16u64 <= count {
         let off = i * 4u64
         let v0 = std.simd.u8x16.load(src, off)
         let v1 = std.simd.u8x16.load(src, off + 16u64)
         let v2 = std.simd.u8x16.load(src, off + 32u64)
         let v3 = std.simd.u8x16.load(src, off + 48u64)
-        std.simd.u8x16.store(std.simd.u8x16.swizzle(v0, swap_idx), mut dst, off)
+        std.simd.u8x16.store(
+            std.simd.u8x16.swizzle(v0, swap_idx), mut dst, off,
+        )
         std.simd.u8x16.store(
             std.simd.u8x16.swizzle(v1, swap_idx), mut dst, off + 16u64,
         )
@@ -135,7 +173,7 @@ pub fn native_rsx_rgba8_swap_rb_simd(
 // Returns height, or -1 when row_bytes/height are zero, a pitch is smaller
 // than row_bytes, a slice is too short, or height exceeds the i32 range.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_copy_flip_y_rows_simd(
@@ -167,16 +205,21 @@ pub fn native_rsx_copy_flip_y_rows_simd(
         let srow = y.to_u64() * sp
         let drow = (height - 1u32 - y).to_u64() * dp
         let off: u64 = 0u64
-        while off + 64u64 <= rb {
-            let v0 = std.simd.u8x16.load(src, srow + off)
-            let v1 = std.simd.u8x16.load(src, srow + off + 16u64)
-            let v2 = std.simd.u8x16.load(src, srow + off + 32u64)
-            let v3 = std.simd.u8x16.load(src, srow + off + 48u64)
-            std.simd.u8x16.store(v0, mut dst, drow + off)
-            std.simd.u8x16.store(v1, mut dst, drow + off + 16u64)
-            std.simd.u8x16.store(v2, mut dst, drow + off + 32u64)
-            std.simd.u8x16.store(v3, mut dst, drow + off + 48u64)
-            off += 64u64
+        while off + 128u64 <= rb {
+            let v0 = std.simd.u8x32.load(src, srow + off)
+            let v1 = std.simd.u8x32.load(src, srow + off + 32u64)
+            let v2 = std.simd.u8x32.load(src, srow + off + 64u64)
+            let v3 = std.simd.u8x32.load(src, srow + off + 96u64)
+            std.simd.u8x32.store(v0, mut dst, drow + off)
+            std.simd.u8x32.store(v1, mut dst, drow + off + 32u64)
+            std.simd.u8x32.store(v2, mut dst, drow + off + 64u64)
+            std.simd.u8x32.store(v3, mut dst, drow + off + 96u64)
+            off += 128u64
+        }
+        while off + 32u64 <= rb {
+            let v = std.simd.u8x32.load(src, srow + off)
+            std.simd.u8x32.store(v, mut dst, drow + off)
+            off += 32u64
         }
         while off + 16u64 <= rb {
             let v = std.simd.u8x16.load(src, srow + off)
@@ -207,7 +250,7 @@ pub fn native_rsx_copy_flip_y_rows_simd(
 // are identical within tolerance, writes [0, 0, 0, 0] and returns 0. Invalid
 // arguments / OOB return -1 and leave out_bbox4 untouched.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_find_diff_bbox_rgba8(
@@ -240,6 +283,7 @@ pub fn native_rsx_find_diff_bbox_rgba8(
 
     let tol = tolerance.to_u32()
     let tol_vec = std.simd.u8x16.splat(tolerance)
+    let tol_vec32 = std.simd.u8x32.splat(tolerance)
     let min_x: u32 = width
     let min_y: u32 = height
     let max_x: u32 = 0u32
@@ -251,6 +295,32 @@ pub fn native_rsx_find_diff_bbox_rgba8(
         let row = y.to_u64() * p
         let row_hit = false
         let x: u32 = 0u32
+        while x + 8u32 <= width {
+            let off = row + x.to_u64() * 4u64
+            let va = std.simd.u8x32.load(a, off)
+            let vb = std.simd.u8x32.load(b, off)
+            let diff = std.simd.u8x32.wrapping_sub(
+                std.simd.u8x32.max(va, vb),
+                std.simd.u8x32.min(va, vb),
+            )
+            let changed = std.simd.boolx32.bitmask(diff > tol_vec32)
+            if changed != 0u32 {
+                row_hit = true
+                // Reduce each 4-bit pixel lane group to one bit per pixel.
+                let px_bits = (changed | (changed >> 1u32) |
+                    (changed >> 2u32) | (changed >> 3u32)) & 0x11111111u32
+                diff_count += std.u32.popcount(px_bits)
+                let px_lo = x + (std.u32.trailing_zeros(px_bits) >> 2u32)
+                let px_hi = x + ((31u32 - std.u32.leading_zeros(px_bits)) >> 2u32)
+                if px_lo < min_x {
+                    min_x = px_lo
+                }
+                if px_hi > max_x {
+                    max_x = px_hi
+                }
+            }
+            x += 8u32
+        }
         while x + 4u32 <= width {
             let off = row + x.to_u64() * 4u64
             let va = std.simd.u8x16.load(a, off)

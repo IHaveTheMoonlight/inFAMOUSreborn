@@ -28,7 +28,7 @@ namespace ps3_rsx_backend
 // Validates atlas_w >= 1, atlas_h >= 1 and meta4.len() >= 4.  Writes
 // meta4 = [atlas_w, atlas_h, 0, 0] and returns 1, or -1 on invalid/OOB.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_atlas_shelf_init(
@@ -69,7 +69,7 @@ pub fn native_rsx_atlas_shelf_init(
 // full, leaving state and output untouched.  Returns -1 on invalid/OOB input,
 // also leaving state and output untouched.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_atlas_shelf_alloc(
@@ -172,7 +172,7 @@ pub fn native_rsx_atlas_shelf_alloc(
 // y + h <= atlas_h and out_uv4.len() >= 4 (using overflow-safe arithmetic).
 // Returns 1 on success, or -1 on invalid/OOB without touching out_uv4.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_atlas_uv_scale_bias(
@@ -237,7 +237,7 @@ pub fn native_rsx_atlas_uv_scale_bias(
 // count == 0), returns 0 and leaves out_bbox4 untouched.  Returns -1 on
 // invalid/OOB input, also leaving out_bbox4 untouched.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_dirty_rects_union(
@@ -264,8 +264,63 @@ pub fn native_rsx_dirty_rects_union(
     let max_x1: u32 = 0u32
     let max_y1: u32 = 0u32
     let merged: u32 = 0u32
+    let vmin_x0 = std.simd.u32x4.splat(0xFFFFFFFFu32)
+    let vmin_y0 = std.simd.u32x4.splat(0xFFFFFFFFu32)
+    let vmax_x1 = std.simd.u32x4.splat(0u32)
+    let vmax_y1 = std.simd.u32x4.splat(0u32)
+    let inf4 = std.simd.u32x4.splat(0xFFFFFFFFu32)
+    let zero4 = std.simd.u32x4.splat(0u32)
     let base: u64 = 0u64
     let end = n * 4u64
+    while base + 16u64 <= end {
+        let r0 = std.simd.u32x4.to_array(
+            std.simd.u32x4.load_slice(rects4, base),
+        )
+        let r1 = std.simd.u32x4.to_array(
+            std.simd.u32x4.load_slice(rects4, base + 4u64),
+        )
+        let r2 = std.simd.u32x4.to_array(
+            std.simd.u32x4.load_slice(rects4, base + 8u64),
+        )
+        let r3 = std.simd.u32x4.to_array(
+            std.simd.u32x4.load_slice(rects4, base + 12u64),
+        )
+        let x0v = std.simd.u32x4.from_array([
+            r0[0], r1[0], r2[0], r3[0],
+        ])
+        let y0v = std.simd.u32x4.from_array([
+            r0[1], r1[1], r2[1], r3[1],
+        ])
+        let x1v = std.simd.u32x4.from_array([
+            r0[2], r1[2], r2[2], r3[2],
+        ])
+        let y1v = std.simd.u32x4.from_array([
+            r0[3], r1[3], r2[3], r3[3],
+        ])
+        let valid = (x0v < x1v) & (y0v < y1v)
+        vmin_x0 = std.simd.u32x4.min(
+            vmin_x0, std.simd.u32x4.select(valid, x0v, inf4),
+        )
+        vmin_y0 = std.simd.u32x4.min(
+            vmin_y0, std.simd.u32x4.select(valid, y0v, inf4),
+        )
+        vmax_x1 = std.simd.u32x4.max(
+            vmax_x1, std.simd.u32x4.select(valid, x1v, zero4),
+        )
+        vmax_y1 = std.simd.u32x4.max(
+            vmax_y1, std.simd.u32x4.select(valid, y1v, zero4),
+        )
+        merged += std.u32.popcount(std.simd.boolx4.bitmask(valid))
+        base += 16u64
+    }
+    let vrx0 = std.simd.u32x4.reduce_min(vmin_x0)
+    let vry0 = std.simd.u32x4.reduce_min(vmin_y0)
+    let vrx1 = std.simd.u32x4.reduce_max(vmax_x1)
+    let vry1 = std.simd.u32x4.reduce_max(vmax_y1)
+    if vrx0 < min_x0 { min_x0 = vrx0 }
+    if vry0 < min_y0 { min_y0 = vry0 }
+    if vrx1 > max_x1 { max_x1 = vrx1 }
+    if vry1 > max_y1 { max_y1 = vry1 }
     while base < end {
         let x0 = rects4[base]
         let y0 = rects4[base + 1u64]

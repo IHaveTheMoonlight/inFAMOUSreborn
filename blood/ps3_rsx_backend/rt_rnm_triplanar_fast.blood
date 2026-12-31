@@ -35,6 +35,129 @@ priv const rnm_k_SUM_MIN: f32 = 1e-12f32
 priv const rnm_k_SHARPNESS_MAX: f32 = 32.0f32
 
 // ----------------------------------------------------------------------------
+// Packed xyz triple load/store helpers for 8-vertex f32x8 batches.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn rnm_k_load_xyz8(
+    xyz: [f32],
+    base: u64,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let p0 = std.simd.f32x8.load_slice(xyz, base)
+    let p1 = std.simd.f32x8.load_slice(xyz, base + 8u64)
+    let p2 = std.simd.f32x8.load_slice(xyz, base + 16u64)
+    let x = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(p0, 0u64),
+        std.simd.f32x8.lane(p0, 3u64),
+        std.simd.f32x8.lane(p0, 6u64),
+        std.simd.f32x8.lane(p1, 1u64),
+        std.simd.f32x8.lane(p1, 4u64),
+        std.simd.f32x8.lane(p1, 7u64),
+        std.simd.f32x8.lane(p2, 2u64),
+        std.simd.f32x8.lane(p2, 5u64),
+    ])
+    let y = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(p0, 1u64),
+        std.simd.f32x8.lane(p0, 4u64),
+        std.simd.f32x8.lane(p0, 7u64),
+        std.simd.f32x8.lane(p1, 2u64),
+        std.simd.f32x8.lane(p1, 5u64),
+        std.simd.f32x8.lane(p2, 0u64),
+        std.simd.f32x8.lane(p2, 3u64),
+        std.simd.f32x8.lane(p2, 6u64),
+    ])
+    let z = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(p0, 2u64),
+        std.simd.f32x8.lane(p0, 5u64),
+        std.simd.f32x8.lane(p1, 0u64),
+        std.simd.f32x8.lane(p1, 3u64),
+        std.simd.f32x8.lane(p1, 6u64),
+        std.simd.f32x8.lane(p2, 1u64),
+        std.simd.f32x8.lane(p2, 4u64),
+        std.simd.f32x8.lane(p2, 7u64),
+    ])
+    (x, y, z)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rnm_k_store_xyz8(
+    x: simd<f32, 8>,
+    y: simd<f32, 8>,
+    z: simd<f32, 8>,
+    mut out_xyz: [f32],
+    off: u64,
+) {
+    let s0 = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(x, 0u64),
+        std.simd.f32x8.lane(y, 0u64),
+        std.simd.f32x8.lane(z, 0u64),
+        std.simd.f32x8.lane(x, 1u64),
+        std.simd.f32x8.lane(y, 1u64),
+        std.simd.f32x8.lane(z, 1u64),
+        std.simd.f32x8.lane(x, 2u64),
+        std.simd.f32x8.lane(y, 2u64),
+    ])
+    let s1 = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(z, 2u64),
+        std.simd.f32x8.lane(x, 3u64),
+        std.simd.f32x8.lane(y, 3u64),
+        std.simd.f32x8.lane(z, 3u64),
+        std.simd.f32x8.lane(x, 4u64),
+        std.simd.f32x8.lane(y, 4u64),
+        std.simd.f32x8.lane(z, 4u64),
+        std.simd.f32x8.lane(x, 5u64),
+    ])
+    let s2 = std.simd.f32x8.from_array([
+        std.simd.f32x8.lane(y, 5u64),
+        std.simd.f32x8.lane(z, 5u64),
+        std.simd.f32x8.lane(x, 6u64),
+        std.simd.f32x8.lane(y, 6u64),
+        std.simd.f32x8.lane(z, 6u64),
+        std.simd.f32x8.lane(x, 7u64),
+        std.simd.f32x8.lane(y, 7u64),
+        std.simd.f32x8.lane(z, 7u64),
+    ])
+    std.simd.f32x8.store_slice(s0, mut out_xyz, off)
+    std.simd.f32x8.store_slice(s1, mut out_xyz, off + 8u64)
+    std.simd.f32x8.store_slice(s2, mut out_xyz, off + 16u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rnm_k_normalize3_v(
+    x: simd<f32, 8>,
+    y: simd<f32, 8>,
+    z: simd<f32, 8>,
+    eps: f32,
+    infv: simd<f32, 8>,
+    zero: simd<f32, 8>,
+    one: simd<f32, 8>,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let len2 = std.simd.f32x8.add(
+        std.simd.f32x8.add(
+            std.simd.f32x8.mul(x, x),
+            std.simd.f32x8.mul(y, y),
+        ),
+        std.simd.f32x8.mul(z, z),
+    )
+    let len = std.simd.f32x8.sqrt(len2)
+    let finite = (len == len) &
+        (std.simd.f32x8.abs(len) < infv) &
+        (len >= std.simd.f32x8.splat(eps))
+    let nx = std.simd.f32x8.select(
+        finite, std.simd.f32x8.div(x, len), zero,
+    )
+    let ny = std.simd.f32x8.select(
+        finite, std.simd.f32x8.div(y, len), zero,
+    )
+    let nz = std.simd.f32x8.select(
+        finite, std.simd.f32x8.div(z, len), one,
+    )
+    (nx, ny, nz)
+}
+
+// ----------------------------------------------------------------------------
 // Map NaN to 0 and pass every other value through unchanged.
 // ----------------------------------------------------------------------------
 @inline(always)
@@ -77,7 +200,7 @@ priv fn rnm_k_normalize3(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
 // Returns `count as i32` on success, or -1 when `count` exceeds the i32
 // range or any slice is shorter than `count * 3` (outputs untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_rnm_blend_normals_batch(
@@ -95,7 +218,56 @@ pub fn native_rsx_rnm_blend_normals_batch(
         return -1i32
     }
 
+    let infv = std.simd.f32x8.splat(std.f32.INFINITY)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let one = std.simd.f32x8.splat(1.0f32)
+    let tzmin = std.simd.f32x8.splat(rnm_k_TZ_MIN)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let off = i * 3u64
+        let (bxr, byr, bzr) = rnm_k_load_xyz8(base_xyz, off)
+        let (dxr, dyr, dzr) = rnm_k_load_xyz8(detail_xyz, off)
+        let (bx, by, bz) = rnm_k_normalize3_v(
+            bxr, byr, bzr, rnm_k_EPSILON, infv, zero, one,
+        )
+        let (dx, dy, dz) = rnm_k_normalize3_v(
+            dxr, dyr, dzr, rnm_k_EPSILON, infv, zero, one,
+        )
+
+        let tx = bx
+        let ty = by
+        let tz_raw = std.simd.f32x8.add(bz, one)
+        let tz = std.simd.f32x8.select(
+            tz_raw > tzmin, tz_raw, tzmin,
+        )
+        let ux = std.simd.f32x8.neg(dx)
+        let uy = std.simd.f32x8.neg(dy)
+        let uz = dz
+
+        let dot_tu = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.mul(tx, ux),
+                std.simd.f32x8.mul(ty, uy),
+            ),
+            std.simd.f32x8.mul(tz_raw, uz),
+        )
+        let scale = std.simd.f32x8.div(dot_tu, tz)
+        let rx = std.simd.f32x8.sub(
+            std.simd.f32x8.mul(tx, scale), ux,
+        )
+        let ry = std.simd.f32x8.sub(
+            std.simd.f32x8.mul(ty, scale), uy,
+        )
+        let rz = std.simd.f32x8.sub(
+            std.simd.f32x8.mul(tz_raw, scale), uz,
+        )
+
+        let (ox, oy, oz) = rnm_k_normalize3_v(
+            rx, ry, rz, rnm_k_EPSILON, infv, zero, one,
+        )
+        rnm_k_store_xyz8(ox, oy, oz, mut out_xyz, off)
+        i += 8u64
+    }
     while i < n {
         let off = i * 3u64
         let (bx, by, bz) = rnm_k_normalize3(
@@ -144,7 +316,7 @@ pub fn native_rsx_rnm_blend_normals_batch(
 // outside (0, 32], `count` exceeds the i32 range, or either slice is shorter
 // than `count * 3` (outputs untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_triplanar_weights_batch(
@@ -166,7 +338,60 @@ pub fn native_rsx_triplanar_weights_batch(
         return -1i32
     }
 
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let one = std.simd.f32x8.splat(1.0f32)
+    let sum_min = std.simd.f32x8.splat(rnm_k_SUM_MIN)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let off = i * 3u64
+        let (nxr, nyr, nzr) = rnm_k_load_xyz8(norm_xyz, off)
+        let nx = std.simd.f32x8.select(nxr == nxr, nxr, zero)
+        let ny = std.simd.f32x8.select(nyr == nyr, nyr, zero)
+        let nz = std.simd.f32x8.select(nzr == nzr, nzr, zero)
+        let nxa = std.simd.f32x8.to_array(std.simd.f32x8.abs(nx))
+        let nya = std.simd.f32x8.to_array(std.simd.f32x8.abs(ny))
+        let nza = std.simd.f32x8.to_array(std.simd.f32x8.abs(nz))
+        let axr = [
+            std.f32.pow(nxa[0], sharpness), std.f32.pow(nxa[1], sharpness),
+            std.f32.pow(nxa[2], sharpness), std.f32.pow(nxa[3], sharpness),
+            std.f32.pow(nxa[4], sharpness), std.f32.pow(nxa[5], sharpness),
+            std.f32.pow(nxa[6], sharpness), std.f32.pow(nxa[7], sharpness),
+        ]
+        let ayr = [
+            std.f32.pow(nya[0], sharpness), std.f32.pow(nya[1], sharpness),
+            std.f32.pow(nya[2], sharpness), std.f32.pow(nya[3], sharpness),
+            std.f32.pow(nya[4], sharpness), std.f32.pow(nya[5], sharpness),
+            std.f32.pow(nya[6], sharpness), std.f32.pow(nya[7], sharpness),
+        ]
+        let azr = [
+            std.f32.pow(nza[0], sharpness), std.f32.pow(nza[1], sharpness),
+            std.f32.pow(nza[2], sharpness), std.f32.pow(nza[3], sharpness),
+            std.f32.pow(nza[4], sharpness), std.f32.pow(nza[5], sharpness),
+            std.f32.pow(nza[6], sharpness), std.f32.pow(nza[7], sharpness),
+        ]
+        let ax0 = std.simd.f32x8.from_array(axr)
+        let ay0 = std.simd.f32x8.from_array(ayr)
+        let az0 = std.simd.f32x8.from_array(azr)
+        let ax = std.simd.f32x8.select(ax0 == ax0, ax0, zero)
+        let ay = std.simd.f32x8.select(ay0 == ay0, ay0, zero)
+        let az = std.simd.f32x8.select(az0 == az0, az0, zero)
+        let sum = std.simd.f32x8.add(
+            std.simd.f32x8.add(ax, ay), az,
+        )
+        let fallback = sum <= sum_min
+        let safe_sum = std.simd.f32x8.select(fallback, one, sum)
+        let ox = std.simd.f32x8.select(
+            fallback, zero, std.simd.f32x8.div(ax, safe_sum),
+        )
+        let oy = std.simd.f32x8.select(
+            fallback, one, std.simd.f32x8.div(ay, safe_sum),
+        )
+        let oz = std.simd.f32x8.select(
+            fallback, zero, std.simd.f32x8.div(az, safe_sum),
+        )
+        rnm_k_store_xyz8(ox, oy, oz, mut out_w3, off)
+        i += 8u64
+    }
     while i < n {
         let off = i * 3u64
         let nx = rnm_k_sanitize_nan(norm_xyz[off])
@@ -209,7 +434,7 @@ pub fn native_rsx_triplanar_weights_batch(
 // range, `inv_vp16.len() < 16`, any matrix entry is non-finite, or either
 // other slice is shorter than `count * 3` (outputs untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_reconstruct_world_pos_batch(
@@ -244,6 +469,91 @@ pub fn native_rsx_reconstruct_world_pos_batch(
     let m12 = inv_vp16[12]; let m13 = inv_vp16[13]
     let m14 = inv_vp16[14]; let m15 = inv_vp16[15]
 
+    let two8 = std.simd.f32x8.splat(2.0f32)
+    let one8 = std.simd.f32x8.splat(1.0f32)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let wmin8 = std.simd.f32x8.splat(rnm_k_W_MIN)
+    let m0v8 = std.simd.f32x8.splat(m0); let m1v8 = std.simd.f32x8.splat(m1)
+    let m2v8 = std.simd.f32x8.splat(m2); let m3v8 = std.simd.f32x8.splat(m3)
+    let m4v8 = std.simd.f32x8.splat(m4); let m5v8 = std.simd.f32x8.splat(m5)
+    let m6v8 = std.simd.f32x8.splat(m6); let m7v8 = std.simd.f32x8.splat(m7)
+    let m8v8 = std.simd.f32x8.splat(m8); let m9v8 = std.simd.f32x8.splat(m9)
+    let m10v8 = std.simd.f32x8.splat(m10); let m11v8 = std.simd.f32x8.splat(m11)
+    let m12v8 = std.simd.f32x8.splat(m12); let m13v8 = std.simd.f32x8.splat(m13)
+    let m14v8 = std.simd.f32x8.splat(m14); let m15v8 = std.simd.f32x8.splat(m15)
+
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let o0 = i * 3u64
+        let (u_raw, v_raw, z_raw) = rnm_k_load_xyz8(uvz3, o0)
+        let u = std.simd.f32x8.select(u_raw == u_raw, u_raw, zero8)
+        let v = std.simd.f32x8.select(v_raw == v_raw, v_raw, zero8)
+        let z = std.simd.f32x8.select(z_raw == z_raw, z_raw, zero8)
+
+        let ndc_x = std.simd.f32x8.sub(
+            std.simd.f32x8.mul(u, two8), one8,
+        )
+        let ndc_y = std.simd.f32x8.sub(
+            one8, std.simd.f32x8.mul(v, two8),
+        )
+        let ndc_z = z
+
+        let clip_x = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(m0v8, ndc_x),
+                    std.simd.f32x8.mul(m4v8, ndc_y),
+                ),
+                std.simd.f32x8.mul(m8v8, ndc_z),
+            ),
+            m12v8,
+        )
+        let clip_y = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(m1v8, ndc_x),
+                    std.simd.f32x8.mul(m5v8, ndc_y),
+                ),
+                std.simd.f32x8.mul(m9v8, ndc_z),
+            ),
+            m13v8,
+        )
+        let clip_z = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(m2v8, ndc_x),
+                    std.simd.f32x8.mul(m6v8, ndc_y),
+                ),
+                std.simd.f32x8.mul(m10v8, ndc_z),
+            ),
+            m14v8,
+        )
+        let clip_w = std.simd.f32x8.add(
+            std.simd.f32x8.add(
+                std.simd.f32x8.add(
+                    std.simd.f32x8.mul(m3v8, ndc_x),
+                    std.simd.f32x8.mul(m7v8, ndc_y),
+                ),
+                std.simd.f32x8.mul(m11v8, ndc_z),
+            ),
+            m15v8,
+        )
+
+        let good = std.simd.f32x8.abs(clip_w) >= wmin8
+        let safe_w = std.simd.f32x8.select(good, clip_w, one8)
+        let out_x = std.simd.f32x8.select(
+            good, std.simd.f32x8.div(clip_x, safe_w), zero8,
+        )
+        let out_y = std.simd.f32x8.select(
+            good, std.simd.f32x8.div(clip_y, safe_w), zero8,
+        )
+        let out_z = std.simd.f32x8.select(
+            good, std.simd.f32x8.div(clip_z, safe_w), zero8,
+        )
+        rnm_k_store_xyz8(out_x, out_y, out_z, mut out_xyz, o0)
+        i += 8u64
+    }
+
     let two4 = std.simd.f32x4.splat(2.0f32)
     let one4 = std.simd.f32x4.splat(1.0f32)
     let zero4 = std.simd.f32x4.splat(0.0f32)
@@ -257,7 +567,6 @@ pub fn native_rsx_reconstruct_world_pos_batch(
     let m12v = std.simd.f32x4.splat(m12); let m13v = std.simd.f32x4.splat(m13)
     let m14v = std.simd.f32x4.splat(m14); let m15v = std.simd.f32x4.splat(m15)
 
-    let i: u64 = 0u64
     while i + 4u64 <= n {
         let o0 = i * 3u64
         let o1 = o0 + 3u64

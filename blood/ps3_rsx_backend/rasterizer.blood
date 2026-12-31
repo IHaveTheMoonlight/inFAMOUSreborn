@@ -118,6 +118,7 @@ priv const U8_NORM_LUT: [f32; 256] = [
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn simd_fill_rgba8(mut dst: [u8], px_count: u64, r: u8, g: u8, b: u8, a: u8) {
     let total = px_count << 2u64
     let px = r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32) | (a.to_u32() << 24u32)
@@ -199,6 +200,7 @@ pub fn SoftTexture.load_f4(tex: SoftTexture, x: i32, y: i32, wrap_mode: u8) -> [
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn sample_bilinear_rgba8(pixels: [u8], w: u32, h: u32, u: f32, v: f32, wrap_mode: u8) -> [f32; 4] {
     if w == 0u32 || h == 0u32 {
         return [1.0f32, 0.0f32, 1.0f32, 1.0f32]
@@ -247,6 +249,7 @@ pub fn sample_bilinear_rgba8(pixels: [u8], w: u32, h: u32, u: f32, v: f32, wrap_
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn sample_bilinear_rgb_clamp(pixels: [u8], w: u32, h: u32, u: f32, v: f32) -> [f32; 3] {
     let wi = w.to_i32()
     let hi = h.to_i32()
@@ -293,6 +296,7 @@ pub fn sample_bilinear_rgb_clamp(pixels: [u8], w: u32, h: u32, u: f32, v: f32) -
 // floor(), one bilinear weight set, and 12 RGB texel fetches instead of 20 RGBA fetches.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn sample_bilinear_5tap_rgb_clamp(pixels: [u8], w: u32, h: u32, u: f32, v: f32) -> ([f32; 3], [f32; 3]) {
     let wi = w.to_i32()
     let hi = h.to_i32()
@@ -375,6 +379,7 @@ pub fn SoftTexture.sample_bilinear(tex: SoftTexture, u: f32, v: f32, wrap_mode: 
 // avoiding 4 inner divisions, 4 floor calls, and wrap_coord on interior pixels).
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn sample_bspline_rgb_slice(pixels: [u8], w: u32, h: u32, u: f32, v: f32) -> [f32; 3] {
     let wi = w.to_i32()
     let hi = h.to_i32()
@@ -571,6 +576,7 @@ pub fn SoftwareFramebuffer.clear_color_argb(mut fb: SoftwareFramebuffer, argb: u
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SoftwareFramebuffer.clear_depth(mut fb: SoftwareFramebuffer, d: f32) {
     let cd = std.f32.clamp(d, 0.0f32, 1.0f32)
     let count = fb.width.to_u64() * fb.height.to_u64()
@@ -599,6 +605,7 @@ pub fn SoftwareFramebuffer.clear_depth(mut fb: SoftwareFramebuffer, d: f32) {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SoftwareFramebuffer.clear_stencil(mut fb: SoftwareFramebuffer, s: u8) {
     let count = fb.width.to_u64() * fb.height.to_u64()
     let sv = fb.stencil.items.slice_mut(0u64, count)
@@ -722,6 +729,7 @@ pub fn SoftwareFramebuffer.set_stencil(mut fb: SoftwareFramebuffer, x: u32, y: u
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SoftwareFramebuffer.count_nonzero_pixels(fb: SoftwareFramebuffer) -> u64 {
     let count = fb.width.to_u64() * fb.height.to_u64()
     let total = count << 2u64
@@ -842,6 +850,7 @@ priv fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SoftwareFramebuffer.draw_triangle(
     mut fb: SoftwareFramebuffer,
     v0: SoftVertex,
@@ -1152,6 +1161,7 @@ pub fn SoftwareFramebuffer.draw_triangle(
     fb.pixels_written = fb.pixels_written + px_written
 }
 
+@budget(max_heap_allocs: 0)
 pub fn SoftwareFramebuffer.draw_indexed_triangles(
     mut fb: SoftwareFramebuffer,
     verts: [SoftVertex],
@@ -1189,6 +1199,14 @@ pub fn SoftwareFramebuffer.downsample_box(fb: SoftwareFramebuffer, dst_w: u32, d
     let fbw_i = fb.width.to_i32()
     let sx_scale = fb.width.to_f32() / ow.to_f32()
     let sy_scale = fb.height.to_f32() / oh.to_f32()
+    let ds_gather = std.simd.u8x16.from_array([
+        0u8, 4u8, 8u8, 12u8,
+        1u8, 5u8, 9u8, 13u8,
+        2u8, 6u8, 10u8, 14u8,
+        3u8, 7u8, 11u8, 15u8,
+    ])
+    let ones16 = std.simd.u8x16.splat(1u8)
+    let zero32 = std.simd.u32x4.splat(0u32)
     let doff: u64 = 0u64
     for y in 0u32..oh {
         let sy0 = clamp_i32(std.f32.floor(y.to_f32() * sy_scale).to_i32(), 0i32, fbh_i - 1i32)
@@ -1200,16 +1218,32 @@ pub fn SoftwareFramebuffer.downsample_box(fb: SoftwareFramebuffer, dst_w: u32, d
             let sg: u32 = 0u32
             let sb: u32 = 0u32
             let sa: u32 = 0u32
+            let acc = std.simd.u32x4.splat(0u32)
             for sy in sy0..sy1 {
                 let off = (sy.to_u64() * fbw + sx0.to_u64()) << 2u64
-                for _sx in sx0..sx1 {
+                let cur_x = sx0
+                while cur_x + 4i32 <= sx1 {
+                    let v = std.simd.u8x16.load(fb_v, off)
+                    let grouped = std.simd.u8x16.swizzle(v, ds_gather)
+                    let sums = std.simd.u8x16.udot(zero32, grouped, ones16)
+                    acc = std.simd.u32x4.wrapping_add(acc, sums)
+                    cur_x += 4i32
+                    off += 16u64
+                }
+                while cur_x < sx1 {
                     sr = sr + fb_v[off].to_u32()
                     sg = sg + fb_v[off + 1u64].to_u32()
                     sb = sb + fb_v[off + 2u64].to_u32()
                     sa = sa + fb_v[off + 3u64].to_u32()
+                    cur_x += 1i32
                     off = off + 4u64
                 }
             }
+            let av = std.simd.u32x4.to_array(acc)
+            sr = sr + av[0]
+            sg = sg + av[1]
+            sb = sb + av[2]
+            sa = sa + av[3]
             let cnt = ((sy1 - sy0) * (sx1 - sx0)).to_u32()
             let inv = 1.0f32 / (if cnt > 0u32 { cnt.to_f32() } else { 1.0f32 } * 255.0f32)
             let packed = u8_from_unit(sr.to_f32() * inv).to_u32()
@@ -1221,6 +1255,23 @@ pub fn SoftwareFramebuffer.downsample_box(fb: SoftwareFramebuffer, dst_w: u32, d
         }
     }
     tex
+}
+
+// Load one RGBA8 channel of eight consecutive pixels as u32x8 lanes.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn raster_load_lane8_u32(row: [u8], off: u64, ch: u64) -> simd<u32, 8> {
+    std.simd.u32x8.from_array([
+        row[off + ch].to_u32(),
+        row[off + 4u64 + ch].to_u32(),
+        row[off + 8u64 + ch].to_u32(),
+        row[off + 12u64 + ch].to_u32(),
+        row[off + 16u64 + ch].to_u32(),
+        row[off + 20u64 + ch].to_u32(),
+        row[off + 24u64 + ch].to_u32(),
+        row[off + 28u64 + ch].to_u32(),
+    ])
 }
 
 // Truly separable [1, 2, 1] x [1, 2, 1] / 16 Gaussian blur using exact integer sums.
@@ -1242,6 +1293,7 @@ priv fn separable_blur_3x3(src: SoftTexture) -> SoftTexture {
     let row_stride = wu << 2u64
     let wi = w.to_i32()
     let hi = h.to_i32()
+    let one32 = std.simd.u32x8.splat(1u32)
 
     // Pass 1: horizontal [1, 2, 1]
     for y in 0u32..h {
@@ -1254,15 +1306,63 @@ priv fn separable_blur_3x3(src: SoftTexture) -> SoftTexture {
         tm[row + 1u64] = sv[pl + 1u64].to_u32() + (sv[pc + 1u64].to_u32() << 1u32) + sv[pr + 1u64].to_u32()
         tm[row + 2u64] = sv[pl + 2u64].to_u32() + (sv[pc + 2u64].to_u32() << 1u32) + sv[pr + 2u64].to_u32()
         tm[row + 3u64] = sv[pl + 3u64].to_u32() + (sv[pc + 3u64].to_u32() << 1u32) + sv[pr + 3u64].to_u32()
-        // Interior (zero clamping)
+        // Interior (zero clamping): evaluate eight pixels across each channel.
         if w > 2u32 {
-            let off = row + 4u64
-            for _x in 1u32..(w - 1u32) {
+            let x: u32 = 1u32
+            while x + 8u32 <= w - 1u32 {
+                let off = row + x.to_u64() * 4u64
+                let r = std.simd.u32x8.wrapping_add(
+                    std.simd.u32x8.wrapping_add(
+                        raster_load_lane8_u32(sv, off - 4u64, 0u64),
+                        raster_load_lane8_u32(sv, off, 0u64) << one32,
+                    ),
+                    raster_load_lane8_u32(sv, off + 4u64, 0u64),
+                )
+                let g = std.simd.u32x8.wrapping_add(
+                    std.simd.u32x8.wrapping_add(
+                        raster_load_lane8_u32(sv, off - 4u64, 1u64),
+                        raster_load_lane8_u32(sv, off, 1u64) << one32,
+                    ),
+                    raster_load_lane8_u32(sv, off + 4u64, 1u64),
+                )
+                let b = std.simd.u32x8.wrapping_add(
+                    std.simd.u32x8.wrapping_add(
+                        raster_load_lane8_u32(sv, off - 4u64, 2u64),
+                        raster_load_lane8_u32(sv, off, 2u64) << one32,
+                    ),
+                    raster_load_lane8_u32(sv, off + 4u64, 2u64),
+                )
+                let a = std.simd.u32x8.wrapping_add(
+                    std.simd.u32x8.wrapping_add(
+                        raster_load_lane8_u32(sv, off - 4u64, 3u64),
+                        raster_load_lane8_u32(sv, off, 3u64) << one32,
+                    ),
+                    raster_load_lane8_u32(sv, off + 4u64, 3u64),
+                )
+                let ra = std.simd.u32x8.to_array(r)
+                let ga = std.simd.u32x8.to_array(g)
+                let ba = std.simd.u32x8.to_array(b)
+                let aa = std.simd.u32x8.to_array(a)
+                let k: u64 = 0u64
+                while k < 8u64 {
+                    std.simd.u32x4.store_slice(
+                        std.simd.u32x4.from_array([
+                            ra[k], ga[k], ba[k], aa[k],
+                        ]),
+                        mut tm,
+                        off + k * 4u64,
+                    )
+                    k += 1u64
+                }
+                x += 8u32
+            }
+            while x + 1u32 < w {
+                let off = row + x.to_u64() * 4u64
                 tm[off] = sv[off - 4u64].to_u32() + (sv[off].to_u32() << 1u32) + sv[off + 4u64].to_u32()
                 tm[off + 1u64] = sv[off - 3u64].to_u32() + (sv[off + 1u64].to_u32() << 1u32) + sv[off + 5u64].to_u32()
                 tm[off + 2u64] = sv[off - 2u64].to_u32() + (sv[off + 2u64].to_u32() << 1u32) + sv[off + 6u64].to_u32()
                 tm[off + 3u64] = sv[off - 1u64].to_u32() + (sv[off + 3u64].to_u32() << 1u32) + sv[off + 7u64].to_u32()
-                off = off + 4u64
+                x += 1u32
             }
         }
         // Right edge

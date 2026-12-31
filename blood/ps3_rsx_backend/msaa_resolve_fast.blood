@@ -51,7 +51,7 @@ priv fn msaa_r_halton(index: u32, base: u32) -> f32 {
 // `out_xy` has fewer than 2 elements or either render dimension is zero
 // (destination untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_halton_2_3_jitter(
@@ -83,6 +83,27 @@ priv fn msaa_r_avg4_u8(a: u8, b: u8, c: u8, d: u8) -> u32 {
 }
 
 // ----------------------------------------------------------------------------
+// Resolve one 16-byte 4-sample RGBA8 pixel into one packed RGBA8 u32.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn msaa_r_resolve_px(
+    v: simd<u8, 16>,
+    gather: simd<u8, 16>,
+    ones16: simd<u8, 16>,
+    zero32: simd<u32, 4>,
+    round_bias: simd<u32, 4>,
+    shift2: simd<u32, 4>,
+) -> u32 {
+    let grouped = std.simd.u8x16.swizzle(v, gather)
+    let sums = std.simd.u8x16.udot(zero32, grouped, ones16)
+    let avg = std.simd.u32x4.wrapping_add(sums, round_bias) >> shift2
+    let lanes = std.simd.u32x4.to_array(avg)
+    lanes[0] | (lanes[1] << 8u32) |
+        (lanes[2] << 16u32) | (lanes[3] << 24u32)
+}
+
+// ----------------------------------------------------------------------------
 // Kernel 2: 4x MSAA RGBA8 -> 1x RGBA8 resolve.
 //
 // Source layout is 16 bytes per pixel: four contiguous RGBA8 samples
@@ -94,7 +115,7 @@ priv fn msaa_r_avg4_u8(a: u8, b: u8, c: u8, d: u8) -> u32 {
 // resolve, or -1 when either slice is too small or `pixel_count` overflows
 // i32 (destination untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_msaa4x_resolve_rgba8(
@@ -125,15 +146,52 @@ pub fn native_rsx_msaa4x_resolve_rgba8(
     let round_bias = std.simd.u32x4.splat(2u32)
     let shift2 = std.simd.u32x4.splat(2u32)
     let p: u64 = 0u64
+    while p + 8u64 <= count {
+        let s = p * 16u64
+        let a0 = msaa_r_resolve_px(
+            std.simd.u8x16.load(src_4x, s), gather, ones16,
+            zero32, round_bias, shift2,
+        )
+        let a1 = msaa_r_resolve_px(
+            std.simd.u8x16.load(src_4x, s + 16u64), gather, ones16,
+            zero32, round_bias, shift2,
+        )
+        let a2 = msaa_r_resolve_px(
+            std.simd.u8x16.load(src_4x, s + 32u64), gather, ones16,
+            zero32, round_bias, shift2,
+        )
+        let a3 = msaa_r_resolve_px(
+            std.simd.u8x16.load(src_4x, s + 48u64), gather, ones16,
+            zero32, round_bias, shift2,
+        )
+        let a4 = msaa_r_resolve_px(
+            std.simd.u8x16.load(src_4x, s + 64u64), gather, ones16,
+            zero32, round_bias, shift2,
+        )
+        let a5 = msaa_r_resolve_px(
+            std.simd.u8x16.load(src_4x, s + 80u64), gather, ones16,
+            zero32, round_bias, shift2,
+        )
+        let a6 = msaa_r_resolve_px(
+            std.simd.u8x16.load(src_4x, s + 96u64), gather, ones16,
+            zero32, round_bias, shift2,
+        )
+        let a7 = msaa_r_resolve_px(
+            std.simd.u8x16.load(src_4x, s + 112u64), gather, ones16,
+            zero32, round_bias, shift2,
+        )
+        let packed8 = std.simd.u32x8.from_array([
+            a0, a1, a2, a3, a4, a5, a6, a7,
+        ])
+        std.simd.u32x8.store(packed8, mut dst_1x, p * 4u64)
+        p += 8u64
+    }
     while p < count {
         let s = p * 16u64
-        let v = std.simd.u8x16.load(src_4x, s)
-        let grouped = std.simd.u8x16.swizzle(v, gather)
-        let sums = std.simd.u8x16.udot(zero32, grouped, ones16)
-        let avg = std.simd.u32x4.wrapping_add(sums, round_bias) >> shift2
-        let lanes = std.simd.u32x4.to_array(avg)
-        let packed = lanes[0] | (lanes[1] << 8u32) |
-            (lanes[2] << 16u32) | (lanes[3] << 24u32)
+        let packed = msaa_r_resolve_px(
+            std.simd.u8x16.load(src_4x, s), gather, ones16,
+            zero32, round_bias, shift2,
+        )
         std.bytes.store_u32_le_slice(mut dst_1x, p * 4u64, packed)
         p += 1u64
     }
@@ -155,7 +213,7 @@ pub fn native_rsx_msaa4x_resolve_rgba8(
 // Returns 4 (weights written), or -1 when a slice has fewer than 4 elements
 // or `inv_sigma_sq` is negative, NaN or non-finite (destination untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_bilateral_luma_weights_f32x4(
@@ -225,6 +283,127 @@ priv fn msaa_r_f32_to_u8(v: f32) -> u8 {
 }
 
 // ----------------------------------------------------------------------------
+// Load one channel of eight consecutive RGBA8 pixels as f32x8 lanes.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn msaa_r_load_lane8(row: [u8], off: u64, ch: u64) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([
+        row[off + ch].to_f32(),
+        row[off + 4u64 + ch].to_f32(),
+        row[off + 8u64 + ch].to_f32(),
+        row[off + 12u64 + ch].to_f32(),
+        row[off + 16u64 + ch].to_f32(),
+        row[off + 20u64 + ch].to_f32(),
+        row[off + 24u64 + ch].to_f32(),
+        row[off + 28u64 + ch].to_f32(),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn msaa_r_unsharp_one_channel(
+    c: simd<f32, 8>,
+    l: simd<f32, 8>,
+    r: simd<f32, 8>,
+    u: simd<f32, 8>,
+    d: simd<f32, 8>,
+    s_v8: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let quarter = std.simd.f32x8.splat(0.25f32)
+    let inv255 = std.simd.f32x8.splat(1.0f32 / 255.0f32)
+    let blur = std.simd.f32x8.mul(
+        std.simd.f32x8.add(
+            std.simd.f32x8.add(l, r),
+            std.simd.f32x8.add(u, d),
+        ),
+        quarter,
+    )
+    let mn = std.simd.f32x8.min(
+        std.simd.f32x8.min(
+            std.simd.f32x8.min(c, l),
+            std.simd.f32x8.min(r, u),
+        ),
+        d,
+    )
+    let mx = std.simd.f32x8.max(
+        std.simd.f32x8.max(
+            std.simd.f32x8.max(c, l),
+            std.simd.f32x8.max(r, u),
+        ),
+        d,
+    )
+    let contrast = std.simd.f32x8.mul(
+        std.simd.f32x8.sub(mx, mn), inv255,
+    )
+    let boost = std.simd.f32x8.mul(contrast, s_v8)
+    let delta = std.simd.f32x8.sub(c, blur)
+    std.simd.f32x8.add(c, std.simd.f32x8.mul(delta, boost))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn msaa_r_unsharp_px(
+    prev_row: [u8],
+    cur_row: [u8],
+    next_row: [u8],
+    x: u32,
+    width: u32,
+    s_v: simd<f32, 4>,
+    quarter: simd<f32, 4>,
+    inv255: simd<f32, 4>,
+    mut out_row: [u8],
+) {
+    let xm = if x > 0u32 { x - 1u32 } else { 0u32 }
+    let xp = if x + 1u32 < width { x + 1u32 } else { width - 1u32 }
+    let off = x.to_u64() * 4u64
+    let c = msaa_r_load_rgba_f32x4(cur_row, off)
+    let l = msaa_r_load_rgba_f32x4(cur_row, xm.to_u64() * 4u64)
+    let r = msaa_r_load_rgba_f32x4(cur_row, xp.to_u64() * 4u64)
+    let u = msaa_r_load_rgba_f32x4(prev_row, off)
+    let d = msaa_r_load_rgba_f32x4(next_row, off)
+
+    let blur = std.simd.f32x4.mul(
+        std.simd.f32x4.add(
+            std.simd.f32x4.add(l, r),
+            std.simd.f32x4.add(u, d),
+        ),
+        quarter,
+    )
+    let mn = std.simd.f32x4.min(
+        std.simd.f32x4.min(
+            std.simd.f32x4.min(c, l),
+            std.simd.f32x4.min(r, u),
+        ),
+        d,
+    )
+    let mx = std.simd.f32x4.max(
+        std.simd.f32x4.max(
+            std.simd.f32x4.max(c, l),
+            std.simd.f32x4.max(r, u),
+        ),
+        d,
+    )
+    let contrast = std.simd.f32x4.mul(std.simd.f32x4.sub(mx, mn), inv255)
+    let boost = std.simd.f32x4.mul(contrast, s_v)
+    let delta = std.simd.f32x4.sub(c, blur)
+    let sharpened = std.simd.f32x4.add(
+        c,
+        std.simd.f32x4.mul(delta, boost),
+    )
+    let arr = std.simd.f32x4.to_array(sharpened)
+    let r8 = msaa_r_f32_to_u8(arr[0]).to_u32()
+    let g8 = msaa_r_f32_to_u8(arr[1]).to_u32()
+    let b8 = msaa_r_f32_to_u8(arr[2]).to_u32()
+    let a8 = cur_row[off + 3u64].to_u32()
+    std.bytes.store_u32_le_slice(
+        mut out_row,
+        off,
+        r8 | (g8 << 8u32) | (b8 << 16u32) | (a8 << 24u32),
+    )
+}
+
+// ----------------------------------------------------------------------------
 // Kernel 4: Contrast-adaptive unsharp-mask RGBA8 scanline pass.
 //
 // Each pixel uses the 3x3 cross neighborhood (left/right from `cur_row`,
@@ -243,7 +422,7 @@ priv fn msaa_r_f32_to_u8(v: f32) -> u8 {
 // when any slice is shorter than width * 4 bytes or width overflows i32
 // (destination untouched).
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_rsx_unsharp_mask_rgba8_row(
@@ -274,57 +453,92 @@ pub fn native_rsx_unsharp_mask_rgba8_row(
         strength
     }
     let s_v = std.simd.f32x4.splat(s)
+    let s_v8 = std.simd.f32x8.splat(s)
     let quarter = std.simd.f32x4.splat(0.25f32)
     let inv255 = std.simd.f32x4.splat(1.0f32 / 255.0f32)
 
     let x: u32 = 0u32
-    while x < width {
-        let xm = if x > 0u32 { x - 1u32 } else { 0u32 }
-        let xp = if x + 1u32 < width { x + 1u32 } else { width - 1u32 }
+    // Leftmost pixel (edge clamp) in scalar f32x4.
+    msaa_r_unsharp_px(
+        prev_row, cur_row, next_row, 0u32, width,
+        s_v, quarter, inv255, mut out_row,
+    )
+    x = 1u32
+    // Interior eight-pixel chunks: all four neighbor rows are unclamped.
+    while x + 8u32 < width {
         let off = x.to_u64() * 4u64
-        let c = msaa_r_load_rgba_f32x4(cur_row, off)
-        let l = msaa_r_load_rgba_f32x4(cur_row, xm.to_u64() * 4u64)
-        let r = msaa_r_load_rgba_f32x4(cur_row, xp.to_u64() * 4u64)
-        let u = msaa_r_load_rgba_f32x4(prev_row, off)
-        let d = msaa_r_load_rgba_f32x4(next_row, off)
-
-        let blur = std.simd.f32x4.mul(
-            std.simd.f32x4.add(
-                std.simd.f32x4.add(l, r),
-                std.simd.f32x4.add(u, d),
-            ),
-            quarter,
+        let loff = off - 4u64
+        let roff = off + 4u64
+        let cr = msaa_r_unsharp_one_channel(
+            msaa_r_load_lane8(cur_row, off, 0u64),
+            msaa_r_load_lane8(cur_row, loff, 0u64),
+            msaa_r_load_lane8(cur_row, roff, 0u64),
+            msaa_r_load_lane8(prev_row, off, 0u64),
+            msaa_r_load_lane8(next_row, off, 0u64),
+            s_v8,
         )
-        let mn = std.simd.f32x4.min(
-            std.simd.f32x4.min(
-                std.simd.f32x4.min(c, l),
-                std.simd.f32x4.min(r, u),
-            ),
-            d,
+        let cg = msaa_r_unsharp_one_channel(
+            msaa_r_load_lane8(cur_row, off, 1u64),
+            msaa_r_load_lane8(cur_row, loff, 1u64),
+            msaa_r_load_lane8(cur_row, roff, 1u64),
+            msaa_r_load_lane8(prev_row, off, 1u64),
+            msaa_r_load_lane8(next_row, off, 1u64),
+            s_v8,
         )
-        let mx = std.simd.f32x4.max(
-            std.simd.f32x4.max(
-                std.simd.f32x4.max(c, l),
-                std.simd.f32x4.max(r, u),
-            ),
-            d,
+        let cb = msaa_r_unsharp_one_channel(
+            msaa_r_load_lane8(cur_row, off, 2u64),
+            msaa_r_load_lane8(cur_row, loff, 2u64),
+            msaa_r_load_lane8(cur_row, roff, 2u64),
+            msaa_r_load_lane8(prev_row, off, 2u64),
+            msaa_r_load_lane8(next_row, off, 2u64),
+            s_v8,
         )
-        let contrast = std.simd.f32x4.mul(std.simd.f32x4.sub(mx, mn), inv255)
-        let boost = std.simd.f32x4.mul(contrast, s_v)
-        let delta = std.simd.f32x4.sub(c, blur)
-        let sharpened = std.simd.f32x4.add(
-            c,
-            std.simd.f32x4.mul(delta, boost),
-        )
-        let arr = std.simd.f32x4.to_array(sharpened)
-        let r8 = msaa_r_f32_to_u8(arr[0]).to_u32()
-        let g8 = msaa_r_f32_to_u8(arr[1]).to_u32()
-        let b8 = msaa_r_f32_to_u8(arr[2]).to_u32()
-        let a8 = cur_row[off + 3u64].to_u32()
-        std.bytes.store_u32_le_slice(
+        let ar = std.simd.f32x8.to_array(cr)
+        let ag = std.simd.f32x8.to_array(cg)
+        let ab = std.simd.f32x8.to_array(cb)
+        let p0 = msaa_r_f32_to_u8(ar[0]).to_u32()
+            | (msaa_r_f32_to_u8(ag[0]).to_u32() << 8u32)
+            | (msaa_r_f32_to_u8(ab[0]).to_u32() << 16u32)
+            | (cur_row[off + 3u64].to_u32() << 24u32)
+        let p1 = msaa_r_f32_to_u8(ar[1]).to_u32()
+            | (msaa_r_f32_to_u8(ag[1]).to_u32() << 8u32)
+            | (msaa_r_f32_to_u8(ab[1]).to_u32() << 16u32)
+            | (cur_row[off + 7u64].to_u32() << 24u32)
+        let p2 = msaa_r_f32_to_u8(ar[2]).to_u32()
+            | (msaa_r_f32_to_u8(ag[2]).to_u32() << 8u32)
+            | (msaa_r_f32_to_u8(ab[2]).to_u32() << 16u32)
+            | (cur_row[off + 11u64].to_u32() << 24u32)
+        let p3 = msaa_r_f32_to_u8(ar[3]).to_u32()
+            | (msaa_r_f32_to_u8(ag[3]).to_u32() << 8u32)
+            | (msaa_r_f32_to_u8(ab[3]).to_u32() << 16u32)
+            | (cur_row[off + 15u64].to_u32() << 24u32)
+        let p4 = msaa_r_f32_to_u8(ar[4]).to_u32()
+            | (msaa_r_f32_to_u8(ag[4]).to_u32() << 8u32)
+            | (msaa_r_f32_to_u8(ab[4]).to_u32() << 16u32)
+            | (cur_row[off + 19u64].to_u32() << 24u32)
+        let p5 = msaa_r_f32_to_u8(ar[5]).to_u32()
+            | (msaa_r_f32_to_u8(ag[5]).to_u32() << 8u32)
+            | (msaa_r_f32_to_u8(ab[5]).to_u32() << 16u32)
+            | (cur_row[off + 23u64].to_u32() << 24u32)
+        let p6 = msaa_r_f32_to_u8(ar[6]).to_u32()
+            | (msaa_r_f32_to_u8(ag[6]).to_u32() << 8u32)
+            | (msaa_r_f32_to_u8(ab[6]).to_u32() << 16u32)
+            | (cur_row[off + 27u64].to_u32() << 24u32)
+        let p7 = msaa_r_f32_to_u8(ar[7]).to_u32()
+            | (msaa_r_f32_to_u8(ag[7]).to_u32() << 8u32)
+            | (msaa_r_f32_to_u8(ab[7]).to_u32() << 16u32)
+            | (cur_row[off + 31u64].to_u32() << 24u32)
+        std.simd.u32x8.store(
+            std.simd.u32x8.from_array([p0, p1, p2, p3, p4, p5, p6, p7]),
             mut out_row,
             off,
-            r8 | (g8 << 8u32) | (b8 << 16u32) | (a8 << 24u32),
+        )
+        x += 8u32
+    }
+    while x < width {
+        msaa_r_unsharp_px(
+            prev_row, cur_row, next_row, x, width,
+            s_v, quarter, inv255, mut out_row,
         )
         x += 1u32
     }

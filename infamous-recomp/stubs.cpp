@@ -655,12 +655,15 @@ static STUBS_NOINLINE void inf_cell_probe_slow(int32_t idx, int ready)
 extern "C" void inf_cell_probe(uint32_t g, int32_t idx, int ready)
 {
     static int on = -1;
-    if (STUBS_UNLIKELY(on < 0)) { const char* e = std::getenv("CELL_PROBE"); on = (e && *e == '0') ? 0 : 1; }
-    if (STUBS_UNLIKELY(!on || (uint32_t)idx >= 128u)) return;
+    if (STUBS_UNLIKELY(on <= 0)) {
+        if (on < 0) { const char* e = std::getenv("CELL_PROBE"); on = (e && *e == '0') ? 0 : 1; }
+        if (!on) return;
+    }
+    if (STUBS_UNLIKELY((uint32_t)idx >= 128u)) return;
     s_cell_q++; s_cell_last_g = g;
     if (!ready) s_cell_nr++;
     const bool transition = (s_cell_waiting[idx] == (ready != 0));
-    if (STUBS_LIKELY(!transition && s_cell_win0_init && (s_cell_q & 255u) != 0u)) return;
+    if (STUBS_LIKELY(s_cell_win0_init && !transition && (s_cell_q & 255u) != 0u)) return;
     inf_cell_probe_slow(idx, ready);
 }
 
@@ -679,7 +682,7 @@ extern "C" unsigned ppu_boot_frames_presented(void);
 namespace {
 struct AlEnt { uint32_t obj; uint16_t sz; uint16_t player; uint32_t chk; };   /* v219: player = Cole's object (never skipped) */
 static AlEnt s_al[8192];
-static unsigned long long s_al_kick[16], s_al_skip, s_al_frames0, s_al_calls;
+static unsigned long long s_al_kick[16], s_al_skip, s_al_frames0;
 static unsigned s_al_last_frame = 0;
 /* v219 COLE GUARD: the LOD must never skip the player's own animation job (v217: player anim drives movement ->
  * weird gravity / speed-ups). Cole's world position is the vec4 at 0x00915430 (found with the MEMCMD memory tool:
@@ -864,13 +867,6 @@ extern "C" void infamous_anim_lod_note(ppu_context* ctx)
     if (STUBS_LIKELY(!al_enabled())) return;
     const uint32_t jo = (uint32_t)ctx->gpr[3];
     if (jo < 0x10000u || jo >= 0xF0000000u) return;
-    { static int n = 12; if (n < 12) { n++;   /* v216b (off since v218): what the AddJob wrapper really gets (first calls) */
-        const uint32_t a0 = vm_read32(jo), a1 = vm_read32(jo + 4);
-        std::fprintf(stderr, "[ANIMLOD] note r3=0x%08X [0]=0x%08X [4]=0x%08X lr=0x%08X |", jo, a0, a1, (uint32_t)ctx->lr);
-        for (int i = 0; i < 12 && a0 >= 0x10000u && a0 < 0xF0000000u; i++) std::fprintf(stderr, " %08X", vm_read32(a0 + 4u * i));
-        std::fprintf(stderr, " |");
-        for (int i = 0; i < 12 && a1 >= 0x10000u && a1 < 0xF0000000u; i++) std::fprintf(stderr, " %08X", vm_read32(a1 + 4u * i));
-        std::fprintf(stderr, "\n"); } }
     /* v218: [0] = the job's parameter block (per-frame 0x48CFxxxx command stream), [4] = its size in 16-byte units
      * (perf217: 0x30 / 0x40 ...). Only calls from the animation kick func_000282C8 (lr 0x28554) count. */
     if ((uint32_t)ctx->lr != 0x00028554u) return;

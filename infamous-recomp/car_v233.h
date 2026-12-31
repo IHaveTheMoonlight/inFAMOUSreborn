@@ -61,7 +61,7 @@ extern "C" volatile int g_ab_phase;
 namespace carv {
 static uint8_t s_init = 0, s_vis = 0, s_phase = 0, s_k_active = 0, s_any = 0;
 /* 0 = uninitialized, 1 = initialized/inactive, 2 = initialized/active (hot-path single-byte state) */
-static uint8_t s_vis_state = 0, s_dscale_state = 0;
+static uint8_t s_vis_state = 0, s_dscale_state = 0, s_traffic_scan = 0, s_traffic_table = 0;
 static float s_k = 1.0f, s_radius = 0.0f, s_spmin = 0.0f, s_spvr = 0.0f, s_spmin2 = 0.0f;
 static double s_k2 = 1.0, s_inv_k2 = 1.0;
 static const uint32_t EA_SPAWN_MIN2 = 0x0076B564u, EA_SPAWN_VISR = 0x0076B580u;   /* traffic-module literal pool */
@@ -89,7 +89,9 @@ static CARV_NOINLINE void init()
     }
     s_spmin2 = s_spmin * s_spmin;
     e = std::getenv("CAR_V233_PHASE");     s_phase = (e && *e == '1') ? 1 : 0;
-    s_any = (s_vis || s_k_active || s_radius > 0.0f || s_spmin > 0.0f || s_spvr > 0.0f) ? 1 : 0;
+    s_traffic_table = (s_vis || s_k_active) ? 1 : 0;
+    s_traffic_scan = (s_traffic_table || s_radius > 0.0f) ? 1 : 0;
+    s_any = (s_traffic_scan || s_spmin > 0.0f || s_spvr > 0.0f) ? 1 : 0;
     s_dscale_state = s_k_active ? 2 : 1;
     s_vis_state = s_any ? 2 : 1;
     if (s_any)
@@ -190,14 +192,14 @@ static void traffic_tick()
 {
     if (s_spmin > 0.0f) { const float d2 = knobs_now() ? s_spmin2 : 2.5e7f; if (rf(EA_SPAWN_MIN2) != d2) wf(EA_SPAWN_MIN2, d2); }
     if (s_spvr > 0.0f)  { const float r = knobs_now() ? s_spvr : 1000.0f;  if (rf(EA_SPAWN_VISR) != r) wf(EA_SPAWN_VISR, r); }
-    if (CARV_LIKELY(!(s_vis || s_k_active || s_radius > 0.0f))) return;   /* spawn knobs only: no traffic scan */
+    if (CARV_LIKELY(!s_traffic_scan)) return;   /* spawn knobs only: no traffic scan */
     const uint32_t tm = vm_read32(0x00917144u);
     if (!va(tm)) return;
     if (s_radius > 0.0f) {
         const float want = knobs_now() ? s_radius : 14000.0f;   /* odd phase = game default */
         if (rf(tm + 0xA0) != want) { wf(tm + 0xA0, want); vm_write8(0x00917140u, 1); }
     }
-    if (CARV_LIKELY(!(s_vis || s_k_active))) return;   /* radius knob only: no table/log bookkeeping */
+    if (CARV_LIKELY(!s_traffic_table)) return;   /* radius knob only: no table/log bookkeeping */
     const uint32_t slots = vm_read32(tm + 0x130), objs = vm_read32(tm + 0x140);
     int n = (int)vm_read32(tm + 0x134);
     if (!va(slots) || !va(objs) || n <= 0) return;
@@ -391,7 +393,7 @@ extern "C" double car_v233_dscale(ppu_context* ctx)
     int idx = find_slot(inst, &empty);
     if (idx >= 0 && (s_tab_flags[idx] & (F_TRAFFIC | F_MODEL))) return s_inv_k2;
     /* parked cars etc.: same model pointer as a traffic vehicle */
-    const uint32_t m = va(inst) ? vm_read32(inst) : 0;
+    const uint32_t m = vm_read32(inst);
     if (m && is_vmodel(m)) {
         if (idx < 0 && empty >= 0) idx = insert_at(empty, inst);
         if (idx >= 0) { s_tab_flags[idx] |= F_MODEL; s_tab_meta[idx].model = m; }
@@ -432,7 +434,7 @@ extern "C" void car_v233_vis(ppu_context* ctx)
     auto calc_d = [&]() -> float {
         const bool valid = ((vm_read16(inst + 0x92) & vm_read32(view + 0x284)) & 7u) != 0;
         double d2 = ctx->fpr[31];
-        if (is_veh() && s_k_active && knobs_now()) d2 *= s_k2;   /* undo the scale for the log */
+        if (s_k_active && knobs_now() && is_veh()) d2 *= s_k2;   /* undo the scale for the log */
         return (valid && d2 >= 0) ? (float)std::sqrt(d2) : -1.0f;
     };
     if (CARV_UNLIKELY(!e.last || fr - e.last > 30)) {   /* new lifetime */

@@ -326,10 +326,8 @@ static ICP_NOINLINE void report(const Clock::time_point& now)
                  100.0 * st_lo / st_n, 100.0 * st_hi / st_n);
     win = now; st_sum = st_ms = 0; st_n = st_lo = st_hi = st_act = 0;
 }
-static void begin()
+static ICP_NOINLINE void begin()
 {
-    if (ICP_UNLIKELY(on < 0)) init();
-    if (ICP_LIKELY(!on)) return;
     const Clock::time_point now = Clock::now();
     if (win == Clock::time_point{}) win = now;
     if (last_end != Clock::time_point{}) {
@@ -351,23 +349,31 @@ static void begin()
     }
     if (ICP_UNLIKELY(now - win >= std::chrono::seconds(10) && st_n)) report(now);
 }
-static void end() { if (ICP_UNLIKELY(on > 0)) last_end = Clock::now(); }
+static void end() { last_end = Clock::now(); }
 static inline bool active()
 {
-    if (ICP_UNLIKELY(on < 0)) init();
-    return on > 0;
+    int v = on;
+    if (ICP_UNLIKELY(v < 0)) { init(); v = on; }
+    return v > 0;
 }
 }
 static ICP_NOINLINE void cap_pace()
 {
     const bool lod_on = lodadapt::active();
-    if (lod_on) lodadapt::begin();
+    if (ICP_UNLIKELY(lod_on)) lodadapt::begin();
     cap_pace_inner();
-    if (lod_on) lodadapt::end();
+    if (ICP_UNLIKELY(lod_on)) lodadapt::end();
+}
+/* Cap-only observer: the observer range is narrowed to the raw-dt word, so
+ * clock-field stores never pay for the SIM factor probe. */
+static void observe_cap(uint32_t addr, uint32_t value, uint32_t lr)
+{
+    (void)value; (void)lr;
+    if (ICP_LIKELY(addr == base && cap_on)) cap_pace();
 }
 static void observe_all(uint32_t addr, uint32_t value, uint32_t lr)
 {
-    if (ICP_LIKELY(addr == base && cap_on)) cap_pace();
+    if (ICP_UNLIKELY(addr == base && cap_on)) cap_pace();
     if (ICP_UNLIKELY(sim_on)) observe(addr, value, lr);
 }
 static void mark_line(uint32_t a)
@@ -398,7 +404,8 @@ static void init()
         cap_on = (cap_period.count() > 0);
         mark_line(base);   // the raw-dt store must leave the inline fast path to reach the observer
         s_coh_armed = 1;
-        g_ppu_store_observer = {base, 0x74, observe_all};
+        if (sim_on) g_ppu_store_observer = {base, 0x74, observe_all};
+        else        g_ppu_store_observer = {base, 4, observe_cap};
         std::fprintf(stderr, "[FPSCAP] v148 frame cap %.1f fps (INFAMOUS_FPS_CAP; paced at the per-frame clock update)\n", cap_fps);
     }
     if (!sim_on) return;

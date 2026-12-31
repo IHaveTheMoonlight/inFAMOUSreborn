@@ -290,25 +290,34 @@ static DWORD WINAPI frame_clock(LPVOID)
         if ((long long)(now - next_tick) >= 0) {
             ULONGLONG due = (now - next_tick) / 16 + 1;
             if (due > 240) due = 240;
-            do {
-                cellGcmTickVBlank();
-                cellGcmTickFlip();
-                /* Present a pending flip BEFORE draining any further. The flip
-                 * fires at a get==put frame boundary on the guest thread, so the
-                 * batch held right now is exactly the completed frame; presenting
-                 * after the drain races the guest's next-frame writes and shows a
-                 * mixed one. */
-                if (MAIN_LIKELY(rsx_ok) && MAIN_UNLIKELY(cellGcm_take_flip_pending())) {
-                    present_guest_frame();
-                    last_flip = cellGcm_flip_request_count();
-                }
-                /* Drain the FIFO every tick. This is what writes the RSX sync-fence
-                 * labels the game's per-frame logic blocks on, so it has to keep
-                 * advancing at 60 Hz even while present() throttles. */
-                if (MAIN_LIKELY(rsx_ok)) { g_fifo_where = 2; cellGcm_rsx_process_fifo(); g_fifo_where = 0; }
-                next_tick += 16;             /* ~60 Hz */
-                fired++;
-            } while (fired < (int)due);
+            if (MAIN_LIKELY(rsx_ok)) {
+                do {
+                    cellGcmTickVBlank();
+                    cellGcmTickFlip();
+                    /* Present a pending flip BEFORE draining any further. The flip
+                     * fires at a get==put frame boundary on the guest thread, so the
+                     * batch held right now is exactly the completed frame; presenting
+                     * after the drain races the guest's next-frame writes and shows a
+                     * mixed one. */
+                    if (MAIN_UNLIKELY(cellGcm_take_flip_pending())) {
+                        present_guest_frame();
+                        last_flip = cellGcm_flip_request_count();
+                    }
+                    /* Drain the FIFO every tick. This is what writes the RSX sync-fence
+                     * labels the game's per-frame logic blocks on, so it has to keep
+                     * advancing at 60 Hz even while present() throttles. */
+                    g_fifo_where = 2; cellGcm_rsx_process_fifo(); g_fifo_where = 0;
+                    next_tick += 16;             /* ~60 Hz */
+                    fired++;
+                } while (fired < (int)due);
+            } else {
+                do {
+                    cellGcmTickVBlank();
+                    cellGcmTickFlip();
+                    next_tick += 16;             /* ~60 Hz */
+                    fired++;
+                } while (fired < (int)due);
+            }
         }
         if (MAIN_UNLIKELY(fired >= 240)) next_tick = now;   /* fell too far behind -- resync */
 

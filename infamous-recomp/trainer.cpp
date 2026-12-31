@@ -78,8 +78,6 @@ constexpr const char* kSpeedName[] = { "Off", "x1.5", "x2", "x3", "x5" };
 constexpr int      kSpeedN        = (int)(sizeof kSpeedMult / sizeof kSpeedMult[0]);
 constexpr float    kSpeedMinRun   = 100.0f;     /* cm/s: below this he is standing / turning -- leave it alone */
 constexpr float    kSpeedCap      = 8000.0f;    /* cm/s, safety cap on the result */
-constexpr int      kStickDead     = 40;         /* left stick deflection (of 128) that counts as 'held' */
-constexpr float    kExcessKeep    = 0.46f;      /* share of our extra velocity the game keeps per tick (fit: 0.44-0.49) */
 constexpr uint32_t kOffTeam       = 0x8ACu, kOffRel = 0x8C0u;
 constexpr uint32_t kCharList      = 0x007BA070u;
 constexpr uint32_t kCharEntrySize = 12u;
@@ -904,7 +902,8 @@ void trainer_tick(void)
     /* Idle fast path: one cached flag load, zero guest VM reads or formatting. */
     const uint32_t flags = g_tick_flags.load(std::memory_order_acquire);
     if (TR_LIKELY((flags & kTickMask) == 0u)) return;
-    if (flags & kReqMask) g_tick_flags.fetch_and(~kReqMask, std::memory_order_acq_rel);
+    const uint32_t req_bits = flags & kReqMask;
+    if (req_bits) g_tick_flags.fetch_and(~req_bits, std::memory_order_acq_rel);
 
     const int maxhp_idx = g_maxhp.load(std::memory_order_relaxed);
     const int god_on = g_god.load(std::memory_order_relaxed);

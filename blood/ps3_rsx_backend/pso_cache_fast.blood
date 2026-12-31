@@ -27,7 +27,7 @@ namespace ps3_rsx_backend
 // ----------------------------------------------------------------------------
 // Murmur3-64 final avalanche mixer.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn pso_cf_mix64(v: u64) -> u64 {
     let x = v ^ (v >> 33u64)
@@ -38,10 +38,24 @@ priv fn pso_cf_mix64(v: u64) -> u64 {
 }
 
 // ----------------------------------------------------------------------------
+// Absorb one 32-bit key word into the running 64-bit hash state.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn pso_cf_absorb(h_in: u64, word: u32) -> u64 {
+    let k = word.to_u64().wrapping_mul(0x87C37B91114253D5u64)
+    let kr = std.u64.rotate_left(k, 31u64)
+    let kf = kr.wrapping_mul(0x4CF5AD432745937Fu64)
+    let h0 = h_in ^ kf
+    let h1 = std.u64.rotate_left(h0, 27u64)
+    h1.wrapping_mul(5u64).wrapping_add(0x52DCE729u64)
+}
+
+// ----------------------------------------------------------------------------
 // Shared table validation: cap >= 8, power of two, and all three table slices
 // covering at least cap entries.
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn pso_cf_valid_table(
     keys: [u64],
@@ -84,13 +98,15 @@ pub fn native_rsx_pso_cache_key_hash64(words: [u32], count: u32) -> u64 {
     let n = if requested < available { requested } else { available }
     let h: u64 = 0x9E3779B97F4A7C15u64
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        h = pso_cf_absorb(h, words[i])
+        h = pso_cf_absorb(h, words[i + 1u64])
+        h = pso_cf_absorb(h, words[i + 2u64])
+        h = pso_cf_absorb(h, words[i + 3u64])
+        i += 4u64
+    }
     while i < n {
-        let k = words[i].to_u64().wrapping_mul(0x87C37B91114253D5u64)
-        let kr = std.u64.rotate_left(k, 31u64)
-        let kf = kr.wrapping_mul(0x4CF5AD432745937Fu64)
-        h = h ^ kf
-        h = std.u64.rotate_left(h, 27u64)
-        h = h.wrapping_mul(5u64).wrapping_add(0x52DCE729u64)
+        h = pso_cf_absorb(h, words[i])
         i += 1u64
     }
     h = h ^ n
@@ -128,8 +144,9 @@ pub fn native_rsx_pso_table_lookup(
     if key == 0u64 || max_probe == 0u32 || out_val.len() == 0u64 {
         return -1i32
     }
-    let mask = (cap - 1u32).to_u64()
-    let start = (key.to_u32() & (cap - 1u32)).to_u64()
+    let mask_u32 = cap - 1u32
+    let mask = mask_u32.to_u64()
+    let start = (key.to_u32() & mask_u32).to_u64()
     let probes = if max_probe < cap {
         max_probe.to_u64()
     } else {
@@ -187,8 +204,9 @@ pub fn native_rsx_pso_table_insert(
     if key == 0u64 || max_probe == 0u32 {
         return -1i32
     }
-    let mask = (cap - 1u32).to_u64()
-    let start = (key.to_u32() & (cap - 1u32)).to_u64()
+    let mask_u32 = cap - 1u32
+    let mask = mask_u32.to_u64()
+    let start = (key.to_u32() & mask_u32).to_u64()
     let probes = if max_probe < cap {
         max_probe.to_u64()
     } else {

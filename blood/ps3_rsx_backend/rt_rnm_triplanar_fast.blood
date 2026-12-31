@@ -234,7 +234,119 @@ pub fn native_rsx_reconstruct_world_pos_batch(
         k += 1u64
     }
 
+    // Hoist the 16 validated matrix entries out of the per-vertex loop.
+    let m0 = inv_vp16[0]; let m1 = inv_vp16[1]
+    let m2 = inv_vp16[2]; let m3 = inv_vp16[3]
+    let m4 = inv_vp16[4]; let m5 = inv_vp16[5]
+    let m6 = inv_vp16[6]; let m7 = inv_vp16[7]
+    let m8 = inv_vp16[8]; let m9 = inv_vp16[9]
+    let m10 = inv_vp16[10]; let m11 = inv_vp16[11]
+    let m12 = inv_vp16[12]; let m13 = inv_vp16[13]
+    let m14 = inv_vp16[14]; let m15 = inv_vp16[15]
+
+    let two4 = std.simd.f32x4.splat(2.0f32)
+    let one4 = std.simd.f32x4.splat(1.0f32)
+    let zero4 = std.simd.f32x4.splat(0.0f32)
+    let wmin4 = std.simd.f32x4.splat(rnm_k_W_MIN)
+    let m0v = std.simd.f32x4.splat(m0); let m1v = std.simd.f32x4.splat(m1)
+    let m2v = std.simd.f32x4.splat(m2); let m3v = std.simd.f32x4.splat(m3)
+    let m4v = std.simd.f32x4.splat(m4); let m5v = std.simd.f32x4.splat(m5)
+    let m6v = std.simd.f32x4.splat(m6); let m7v = std.simd.f32x4.splat(m7)
+    let m8v = std.simd.f32x4.splat(m8); let m9v = std.simd.f32x4.splat(m9)
+    let m10v = std.simd.f32x4.splat(m10); let m11v = std.simd.f32x4.splat(m11)
+    let m12v = std.simd.f32x4.splat(m12); let m13v = std.simd.f32x4.splat(m13)
+    let m14v = std.simd.f32x4.splat(m14); let m15v = std.simd.f32x4.splat(m15)
+
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let o0 = i * 3u64
+        let o1 = o0 + 3u64
+        let o2 = o0 + 6u64
+        let o3 = o0 + 9u64
+        let u_raw = std.simd.f32x4.from_array([
+            uvz3[o0], uvz3[o1], uvz3[o2], uvz3[o3],
+        ])
+        let v_raw = std.simd.f32x4.from_array([
+            uvz3[o0 + 1u64], uvz3[o1 + 1u64],
+            uvz3[o2 + 1u64], uvz3[o3 + 1u64],
+        ])
+        let z_raw = std.simd.f32x4.from_array([
+            uvz3[o0 + 2u64], uvz3[o1 + 2u64],
+            uvz3[o2 + 2u64], uvz3[o3 + 2u64],
+        ])
+        let u = std.simd.f32x4.select(u_raw == u_raw, u_raw, zero4)
+        let v = std.simd.f32x4.select(v_raw == v_raw, v_raw, zero4)
+        let z = std.simd.f32x4.select(z_raw == z_raw, z_raw, zero4)
+
+        let ndc_x = std.simd.f32x4.sub(std.simd.f32x4.mul(u, two4), one4)
+        let ndc_y = std.simd.f32x4.sub(one4, std.simd.f32x4.mul(v, two4))
+        let ndc_z = z
+
+        let clip_x = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(m0v, ndc_x),
+                    std.simd.f32x4.mul(m4v, ndc_y),
+                ),
+                std.simd.f32x4.mul(m8v, ndc_z),
+            ),
+            m12v,
+        )
+        let clip_y = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(m1v, ndc_x),
+                    std.simd.f32x4.mul(m5v, ndc_y),
+                ),
+                std.simd.f32x4.mul(m9v, ndc_z),
+            ),
+            m13v,
+        )
+        let clip_z = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(m2v, ndc_x),
+                    std.simd.f32x4.mul(m6v, ndc_y),
+                ),
+                std.simd.f32x4.mul(m10v, ndc_z),
+            ),
+            m14v,
+        )
+        let clip_w = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(m3v, ndc_x),
+                    std.simd.f32x4.mul(m7v, ndc_y),
+                ),
+                std.simd.f32x4.mul(m11v, ndc_z),
+            ),
+            m15v,
+        )
+
+        let good = std.simd.f32x4.abs(clip_w) >= wmin4
+        let safe_w = std.simd.f32x4.select(good, clip_w, one4)
+        let out_x = std.simd.f32x4.select(
+            good, std.simd.f32x4.div(clip_x, safe_w), zero4,
+        )
+        let out_y = std.simd.f32x4.select(
+            good, std.simd.f32x4.div(clip_y, safe_w), zero4,
+        )
+        let out_z = std.simd.f32x4.select(
+            good, std.simd.f32x4.div(clip_z, safe_w), zero4,
+        )
+        let ox = std.simd.f32x4.to_array(out_x)
+        let oy = std.simd.f32x4.to_array(out_y)
+        let oz = std.simd.f32x4.to_array(out_z)
+        out_xyz[o0] = ox[0]; out_xyz[o0 + 1u64] = oy[0]
+        out_xyz[o0 + 2u64] = oz[0]
+        out_xyz[o1] = ox[1]; out_xyz[o1 + 1u64] = oy[1]
+        out_xyz[o1 + 2u64] = oz[1]
+        out_xyz[o2] = ox[2]; out_xyz[o2 + 1u64] = oy[2]
+        out_xyz[o2 + 2u64] = oz[2]
+        out_xyz[o3] = ox[3]; out_xyz[o3 + 1u64] = oy[3]
+        out_xyz[o3 + 2u64] = oz[3]
+        i += 4u64
+    }
     while i < n {
         let off = i * 3u64
         let u = rnm_k_sanitize_nan(uvz3[off])
@@ -245,18 +357,10 @@ pub fn native_rsx_reconstruct_world_pos_batch(
         let ndc_y = 1.0f32 - v * 2.0f32
         let ndc_z = z
 
-        let clip_x =
-            ((inv_vp16[0] * ndc_x + inv_vp16[4] * ndc_y) +
-                inv_vp16[8] * ndc_z) + inv_vp16[12]
-        let clip_y =
-            ((inv_vp16[1] * ndc_x + inv_vp16[5] * ndc_y) +
-                inv_vp16[9] * ndc_z) + inv_vp16[13]
-        let clip_z =
-            ((inv_vp16[2] * ndc_x + inv_vp16[6] * ndc_y) +
-                inv_vp16[10] * ndc_z) + inv_vp16[14]
-        let clip_w =
-            ((inv_vp16[3] * ndc_x + inv_vp16[7] * ndc_y) +
-                inv_vp16[11] * ndc_z) + inv_vp16[15]
+        let clip_x = ((m0 * ndc_x + m4 * ndc_y) + m8 * ndc_z) + m12
+        let clip_y = ((m1 * ndc_x + m5 * ndc_y) + m9 * ndc_z) + m13
+        let clip_z = ((m2 * ndc_x + m6 * ndc_y) + m10 * ndc_z) + m14
+        let clip_w = ((m3 * ndc_x + m7 * ndc_y) + m11 * ndc_z) + m15
 
         if !(std.f32.abs(clip_w) >= rnm_k_W_MIN) {
             out_xyz[off] = 0.0f32

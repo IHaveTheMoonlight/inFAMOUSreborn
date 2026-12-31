@@ -112,36 +112,29 @@ pub fn native_rsx_msaa4x_resolve_rgba8(
         return -1i32
     }
 
+    // Gather each channel's four samples into one 4-byte group, then a
+    // single portable u8x16 dot product produces [R, G, B, A] sums.
+    let gather = std.simd.u8x16.from_array([
+        0u8, 4u8, 8u8, 12u8,
+        1u8, 5u8, 9u8, 13u8,
+        2u8, 6u8, 10u8, 14u8,
+        3u8, 7u8, 11u8, 15u8,
+    ])
+    let ones16 = std.simd.u8x16.splat(1u8)
+    let zero32 = std.simd.u32x4.splat(0u32)
+    let round_bias = std.simd.u32x4.splat(2u32)
+    let shift2 = std.simd.u32x4.splat(2u32)
     let p: u64 = 0u64
     while p < count {
         let s = p * 16u64
-        let d = p * 4u64
-        let r = msaa_r_avg4_u8(
-            src_4x[s],
-            src_4x[s + 4u64],
-            src_4x[s + 8u64],
-            src_4x[s + 12u64],
-        )
-        let g = msaa_r_avg4_u8(
-            src_4x[s + 1u64],
-            src_4x[s + 5u64],
-            src_4x[s + 9u64],
-            src_4x[s + 13u64],
-        )
-        let b = msaa_r_avg4_u8(
-            src_4x[s + 2u64],
-            src_4x[s + 6u64],
-            src_4x[s + 10u64],
-            src_4x[s + 14u64],
-        )
-        let a = msaa_r_avg4_u8(
-            src_4x[s + 3u64],
-            src_4x[s + 7u64],
-            src_4x[s + 11u64],
-            src_4x[s + 15u64],
-        )
-        let packed = r | (g << 8u32) | (b << 16u32) | (a << 24u32)
-        std.bytes.store_u32_le_slice(mut dst_1x, d, packed)
+        let v = std.simd.u8x16.load(src_4x, s)
+        let grouped = std.simd.u8x16.swizzle(v, gather)
+        let sums = std.simd.u8x16.udot(zero32, grouped, ones16)
+        let avg = std.simd.u32x4.wrapping_add(sums, round_bias) >> shift2
+        let lanes = std.simd.u32x4.to_array(avg)
+        let packed = lanes[0] | (lanes[1] << 8u32) |
+            (lanes[2] << 16u32) | (lanes[3] << 24u32)
+        std.bytes.store_u32_le_slice(mut dst_1x, p * 4u64, packed)
         p += 1u64
     }
     pixel_count.to_i32()
@@ -184,13 +177,14 @@ pub fn native_rsx_bilateral_luma_weights_f32x4(
     let diff = std.simd.f32x4.sub(nbr_v, center_v)
     let d2 = std.simd.f32x4.mul(diff, diff)
     let d2_arr = std.simd.f32x4.to_array(d2)
+    let flat_scale = inv_sigma_sq == 0.0f32
 
     let i: u64 = 0u64
     while i < 4u64 {
         let d2v = d2_arr[i]
         let w = if std.f32.is_nan(d2v) {
             0.0f32
-        } else if inv_sigma_sq == 0.0f32 {
+        } else if flat_scale {
             1.0f32
         } else {
             let raw = std.f32.exp(-d2v * inv_sigma_sq)
@@ -322,13 +316,16 @@ pub fn native_rsx_unsharp_mask_rgba8_row(
             c,
             std.simd.f32x4.mul(delta, boost),
         )
-        let clamped = std.simd.f32x4.clamp(sharpened, 0.0f32, 255.0f32)
-        let arr = std.simd.f32x4.to_array(clamped)
-
-        out_row[off] = msaa_r_f32_to_u8(arr[0])
-        out_row[off + 1u64] = msaa_r_f32_to_u8(arr[1])
-        out_row[off + 2u64] = msaa_r_f32_to_u8(arr[2])
-        out_row[off + 3u64] = cur_row[off + 3u64]
+        let arr = std.simd.f32x4.to_array(sharpened)
+        let r8 = msaa_r_f32_to_u8(arr[0]).to_u32()
+        let g8 = msaa_r_f32_to_u8(arr[1]).to_u32()
+        let b8 = msaa_r_f32_to_u8(arr[2]).to_u32()
+        let a8 = cur_row[off + 3u64].to_u32()
+        std.bytes.store_u32_le_slice(
+            mut out_row,
+            off,
+            r8 | (g8 << 8u32) | (b8 << 16u32) | (a8 << 24u32),
+        )
         x += 1u32
     }
     width.to_i32()

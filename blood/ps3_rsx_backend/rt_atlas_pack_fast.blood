@@ -108,27 +108,26 @@ pub fn native_rsx_atlas_shelf_alloc(
         return 0i32
     }
 
-    // Best-height-fit scan across existing shelves.
-    let best_found = false
+    // Best-height-fit scan across existing shelves. A u64 sentinel folds
+    // the "first fit" check into the height comparison (shelf heights are u32).
+    let no_fit: u64 = 0xFFFFFFFFFFFFFFFFu64
     let best_idx: u64 = 0u64
-    let best_h: u64 = 0u64
+    let best_h: u64 = no_fit
     let shelf_count64 = shelf_count.to_u64()
+    let base: u64 = 0u64
     let i: u64 = 0u64
     while i < shelf_count64 {
-        let base = i * 3u64
         let sh_h = shelves3[base + 1u64].to_u64()
         let cur_x = shelves3[base + 2u64].to_u64()
-        if sh_h >= eh && cur_x + ew <= atlas_w64 {
-            if !best_found || sh_h < best_h {
-                best_found = true
-                best_idx = i
-                best_h = sh_h
-            }
+        if sh_h >= eh && cur_x + ew <= atlas_w64 && sh_h < best_h {
+            best_idx = i
+            best_h = sh_h
         }
+        base += 3u64
         i += 1u64
     }
 
-    if best_found {
+    if best_h != no_fit {
         let base = best_idx * 3u64
         let alloc_x = shelves3[base + 2u64]
         let alloc_y = shelves3[base]
@@ -265,9 +264,9 @@ pub fn native_rsx_dirty_rects_union(
     let max_x1: u32 = 0u32
     let max_y1: u32 = 0u32
     let merged: u32 = 0u32
-    let i: u64 = 0u64
-    while i < n {
-        let base = i * 4u64
+    let base: u64 = 0u64
+    let end = n * 4u64
+    while base < end {
         let x0 = rects4[base]
         let y0 = rects4[base + 1u64]
         let x1 = rects4[base + 2u64]
@@ -287,7 +286,7 @@ pub fn native_rsx_dirty_rects_union(
             }
             merged += 1u32
         }
-        i += 1u64
+        base += 4u64
     }
 
     if merged == 0u32 {

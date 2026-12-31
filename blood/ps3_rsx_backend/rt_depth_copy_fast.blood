@@ -74,6 +74,13 @@ pub fn native_rsx_f32_to_u16_unorm_batch(
     }
 
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        dst[i] = dcp_f32_to_u16_unorm(src[i])
+        dst[i + 1u64] = dcp_f32_to_u16_unorm(src[i + 1u64])
+        dst[i + 2u64] = dcp_f32_to_u16_unorm(src[i + 2u64])
+        dst[i + 3u64] = dcp_f32_to_u16_unorm(src[i + 3u64])
+        i += 4u64
+    }
     while i < n {
         dst[i] = dcp_f32_to_u16_unorm(src[i])
         i += 1u64
@@ -105,6 +112,13 @@ pub fn native_rsx_u16_unorm_to_f32_batch(
     }
 
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        dst[i] = dcp_u16_unorm_to_f32(src[i])
+        dst[i + 1u64] = dcp_u16_unorm_to_f32(src[i + 1u64])
+        dst[i + 2u64] = dcp_u16_unorm_to_f32(src[i + 2u64])
+        dst[i + 3u64] = dcp_u16_unorm_to_f32(src[i + 3u64])
+        i += 4u64
+    }
     while i < n {
         dst[i] = dcp_u16_unorm_to_f32(src[i])
         i += 1u64
@@ -140,23 +154,37 @@ pub fn native_rsx_stencil_match_bitmask(
         return -1i32
     }
 
-    let w: u64 = 0u64
-    while w < words {
-        out_bits[w] = 0u64
-        w += 1u64
-    }
-
     let ref_masked = ref_val & read_mask
+    let mask_v = std.simd.u8x16.splat(read_mask)
+    let ref_v = std.simd.u8x16.splat(ref_masked)
     let matches: u64 = 0u64
-    let i: u64 = 0u64
-    while i < n {
-        if (stencil[i] & read_mask) == ref_masked {
-            let word_idx = i >> 6u64
-            let bit_idx = i & 63u64
-            out_bits[word_idx] = out_bits[word_idx] | (1u64 << bit_idx)
-            matches += 1u64
+    let w: u64 = 0u64
+    let base: u64 = 0u64
+    while w < words {
+        let word_end = if base + 64u64 < n { base + 64u64 } else { n }
+        let bits: u64 = 0u64
+        let bitpos: u64 = 0u64
+        let pos = base
+        while pos + 16u64 <= word_end {
+            let v = std.simd.u8x16.load(stencil, pos)
+            let m = std.simd.boolx16.bitmask((v & mask_v) == ref_v)
+            let mu = m.to_u64()
+            bits = bits | (mu << bitpos)
+            matches += std.u64.popcount(mu)
+            pos += 16u64
+            bitpos += 16u64
         }
-        i += 1u64
+        while pos < word_end {
+            if (stencil[pos] & read_mask) == ref_masked {
+                bits = bits | (1u64 << bitpos)
+                matches += 1u64
+            }
+            pos += 1u64
+            bitpos += 1u64
+        }
+        out_bits[w] = bits
+        base += 64u64
+        w += 1u64
     }
     matches.to_i32()
 }
@@ -205,21 +233,33 @@ pub fn native_rsx_r32f_box_downsample_2x2(
 
     let y: u64 = 0u64
     while y < dh {
-        let y0 = y * 2u64
-        let y1 = if y0 + 1u64 < sh { y0 + 1u64 } else { sh - 1u64 }
+        let y0 = y << 1u64
         let row0 = y0 * sw
-        let row1 = y1 * sw
+        // For sh >= 2 every destination row pairs (2y, 2y + 1); only a 1-row
+        // source clamps the partner row back to 0.
+        let row1 = if sh > 1u64 { row0 + sw } else { row0 }
         let dst_row = y * dw
-        let x: u64 = 0u64
-        while x < dw {
-            let x0 = x * 2u64
-            let x1 = if x0 + 1u64 < sw { x0 + 1u64 } else { sw - 1u64 }
-            let a = dcp_finite_or_zero(src[row0 + x0])
-            let b = dcp_finite_or_zero(src[row0 + x1])
-            let c = dcp_finite_or_zero(src[row1 + x0])
-            let d = dcp_finite_or_zero(src[row1 + x1])
-            dst[dst_row + x] = 0.25f32 * (((a + b) + c) + d)
-            x += 1u64
+        if sw > 1u64 {
+            // For sw >= 2 every destination column pairs (2x, 2x + 1).
+            let x: u64 = 0u64
+            let s0 = row0
+            let s1 = row1
+            let d_off = dst_row
+            while x < dw {
+                let a = dcp_finite_or_zero(src[s0])
+                let b = dcp_finite_or_zero(src[s0 + 1u64])
+                let c = dcp_finite_or_zero(src[s1])
+                let d = dcp_finite_or_zero(src[s1 + 1u64])
+                dst[d_off] = 0.25f32 * (((a + b) + c) + d)
+                x += 1u64
+                s0 += 2u64
+                s1 += 2u64
+                d_off += 1u64
+            }
+        } else {
+            let a = dcp_finite_or_zero(src[row0])
+            let c = dcp_finite_or_zero(src[row1])
+            dst[dst_row] = 0.25f32 * (((a + a) + c) + c)
         }
         y += 1u64
     }

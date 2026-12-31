@@ -78,7 +78,17 @@ pub fn native_rsx_plan_barriers_batch(
     }
 
     // Pass 1: validate every requested resource id before mutating state.
+    // Fold 4 ids at a time into a running maximum (all ids must be < res_cap).
+    let max_ids = std.simd.u32x4.splat(0u32)
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let ids = std.simd.u32x4.load_slice(req_res_ids, i)
+        max_ids = std.simd.u32x4.max(max_ids, ids)
+        i += 4u64
+    }
+    if std.simd.u32x4.reduce_max(max_ids).to_u64() >= cap {
+        return -1i32
+    }
     while i < n {
         if req_res_ids[i].to_u64() >= cap {
             return -1i32
@@ -100,8 +110,29 @@ pub fn native_rsx_plan_barriers_batch(
             let new_state = req_states[r]
             let before = cur_states[rid]
             // Resolve the state produced by earlier requests to this resource.
+            // Scan backward four ids at a time with portable u32x4 equality.
+            let rid32 = rid.to_u32()
+            let rid_v = std.simd.u32x4.splat(rid32)
             let k: u64 = r
             let scanning = true
+            while scanning && k >= 4u64 {
+                k -= 4u64
+                let ids = std.simd.u32x4.load_slice(req_res_ids, k)
+                let hits = std.simd.boolx4.bitmask(ids == rid_v)
+                if hits != 0u32 {
+                    let lane: u64 = if (hits & 8u32) != 0u32 {
+                        3u64
+                    } else if (hits & 4u32) != 0u32 {
+                        2u64
+                    } else if (hits & 2u32) != 0u32 {
+                        1u64
+                    } else {
+                        0u64
+                    }
+                    before = req_states[k + lane]
+                    scanning = false
+                }
+            }
             while scanning && k > 0u64 {
                 k -= 1u64
                 if req_res_ids[k].to_u64() == rid {
@@ -164,6 +195,9 @@ pub fn native_rsx_detect_rt_tex_hazards(
     tex_mask: u32,
 ) -> u32 {
     let active = tex_mask & RSX_BARRIER_TEX_MASK
+    if active == 0u32 {
+        return 0u32
+    }
     let rt_n = rt_count.to_u64()
     if rt_n > RSX_BARRIER_MAX_RTS {
         rt_n = RSX_BARRIER_MAX_RTS
@@ -175,9 +209,26 @@ pub fn native_rsx_detect_rt_tex_hazards(
     if tex_n > RSX_BARRIER_MAX_TEX {
         tex_n = RSX_BARRIER_MAX_TEX
     }
+    if rt_n == 0u64 || tex_n == 0u64 {
+        return 0u32
+    }
 
     let hazards: u32 = 0u32
     let t: u64 = 0u64
+    while t + 4u64 <= tex_n {
+        let tv = std.simd.u32x4.load_slice(tex_offsets16, t)
+        let match_mask: u32 = 0u32
+        let r: u64 = 0u64
+        while r < rt_n {
+            let rv = std.simd.u32x4.splat(rt_offsets4[r])
+            match_mask = match_mask | std.simd.boolx4.bitmask(tv == rv)
+            r += 1u64
+        }
+        let active_chunk = (active >> t.to_u32()) & 0xFu32
+        hazards = hazards |
+            ((match_mask & active_chunk) << t.to_u32())
+        t += 4u64
+    }
     while t < tex_n {
         let bit = 1u32 << t.to_u32()
         if (active & bit) != 0u32 {

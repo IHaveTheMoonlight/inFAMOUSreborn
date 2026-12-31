@@ -80,16 +80,36 @@ pub fn native_rsx_rgba8_swap_rb_simd(
         return -1i32
     }
 
-    let keep_ag = std.simd.u32x4.splat(0xFF00FF00u32)
-    let low_byte = std.simd.u32x4.splat(0x000000FFu32)
+    // Byte swizzle swaps each pixel's R/B lanes (4 pixels per u8x16).
+    let swap_idx = std.simd.u8x16.from_array([
+        2u8, 1u8, 0u8, 3u8,
+        6u8, 5u8, 4u8, 7u8,
+        10u8, 9u8, 8u8, 11u8,
+        14u8, 13u8, 12u8, 15u8,
+    ])
     let i: u64 = 0u64
+    while i + 16u64 <= count {
+        let off = i * 4u64
+        let v0 = std.simd.u8x16.load(src, off)
+        let v1 = std.simd.u8x16.load(src, off + 16u64)
+        let v2 = std.simd.u8x16.load(src, off + 32u64)
+        let v3 = std.simd.u8x16.load(src, off + 48u64)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(v0, swap_idx), mut dst, off)
+        std.simd.u8x16.store(
+            std.simd.u8x16.swizzle(v1, swap_idx), mut dst, off + 16u64,
+        )
+        std.simd.u8x16.store(
+            std.simd.u8x16.swizzle(v2, swap_idx), mut dst, off + 32u64,
+        )
+        std.simd.u8x16.store(
+            std.simd.u8x16.swizzle(v3, swap_idx), mut dst, off + 48u64,
+        )
+        i += 16u64
+    }
     while i + 4u64 <= count {
         let off = i * 4u64
-        let p = std.simd.u32x4.load(src, off)
-        let swapped = (p & keep_ag) |
-            ((p & low_byte) << 16u32) |
-            ((p >> 16u32) & low_byte)
-        std.simd.u32x4.store(swapped, mut dst, off)
+        let v = std.simd.u8x16.load(src, off)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(v, swap_idx), mut dst, off)
         i += 4u64
     }
     while i < count {
@@ -147,6 +167,17 @@ pub fn native_rsx_copy_flip_y_rows_simd(
         let srow = y.to_u64() * sp
         let drow = (height - 1u32 - y).to_u64() * dp
         let off: u64 = 0u64
+        while off + 64u64 <= rb {
+            let v0 = std.simd.u8x16.load(src, srow + off)
+            let v1 = std.simd.u8x16.load(src, srow + off + 16u64)
+            let v2 = std.simd.u8x16.load(src, srow + off + 32u64)
+            let v3 = std.simd.u8x16.load(src, srow + off + 48u64)
+            std.simd.u8x16.store(v0, mut dst, drow + off)
+            std.simd.u8x16.store(v1, mut dst, drow + off + 16u64)
+            std.simd.u8x16.store(v2, mut dst, drow + off + 32u64)
+            std.simd.u8x16.store(v3, mut dst, drow + off + 48u64)
+            off += 64u64
+        }
         while off + 16u64 <= rb {
             let v = std.simd.u8x16.load(src, srow + off)
             std.simd.u8x16.store(v, mut dst, drow + off)
@@ -218,6 +249,7 @@ pub fn native_rsx_find_diff_bbox_rgba8(
     let y: u32 = 0u32
     while y < height {
         let row = y.to_u64() * p
+        let row_hit = false
         let x: u32 = 0u32
         while x + 4u32 <= width {
             let off = row + x.to_u64() * 4u64
@@ -229,25 +261,18 @@ pub fn native_rsx_find_diff_bbox_rgba8(
             )
             let changed = std.simd.boolx16.bitmask(diff > tol_vec)
             if changed != 0u32 {
-                let lane_px: u32 = 0u32
-                while lane_px < 4u32 {
-                    if ((changed >> (lane_px * 4u32)) & 0xFu32) != 0u32 {
-                        let px = x + lane_px
-                        diff_count += 1u32
-                        if px < min_x {
-                            min_x = px
-                        }
-                        if px > max_x {
-                            max_x = px
-                        }
-                        if y < min_y {
-                            min_y = y
-                        }
-                        if y > max_y {
-                            max_y = y
-                        }
-                    }
-                    lane_px += 1u32
+                row_hit = true
+                // Reduce each 4-bit pixel lane group to one bit at 0/4/8/12.
+                let px_bits = (changed | (changed >> 1u32) |
+                    (changed >> 2u32) | (changed >> 3u32)) & 0x1111u32
+                diff_count += std.u32.popcount(px_bits)
+                let px_lo = x + (std.u32.trailing_zeros(px_bits) >> 2u32)
+                let px_hi = x + ((31u32 - std.u32.leading_zeros(px_bits)) >> 2u32)
+                if px_lo < min_x {
+                    min_x = px_lo
+                }
+                if px_hi > max_x {
+                    max_x = px_hi
                 }
             }
             x += 4u32
@@ -257,6 +282,7 @@ pub fn native_rsx_find_diff_bbox_rgba8(
             let aw = std.bytes.load_u32_le(a, off)
             let bw = std.bytes.load_u32_le(b, off)
             if rbd_pixel_differs(aw, bw, tol) {
+                row_hit = true
                 diff_count += 1u32
                 if x < min_x {
                     min_x = x
@@ -264,14 +290,16 @@ pub fn native_rsx_find_diff_bbox_rgba8(
                 if x > max_x {
                     max_x = x
                 }
-                if y < min_y {
-                    min_y = y
-                }
-                if y > max_y {
-                    max_y = y
-                }
             }
             x += 1u32
+        }
+        if row_hit {
+            if y < min_y {
+                min_y = y
+            }
+            if y > max_y {
+                max_y = y
+            }
         }
         y += 1u32
     }

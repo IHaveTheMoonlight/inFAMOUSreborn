@@ -47,7 +47,7 @@ pub struct ScissorRect {
     pub h: u32 = 720u32
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct RasterPipeline {
     pub viewport: Viewport = Viewport {}
     pub scissor: ScissorRect = ScissorRect {}
@@ -688,10 +688,11 @@ pub fn SoftwareFramebuffer.blend_pixel_f32(mut fb: SoftwareFramebuffer, x: u32, 
     let sa = std.f32.clamp(a, 0.0f32, 1.0f32)
     if sa <= 0.0f32 { return }
     let off = (y.to_u64() * fb.width.to_u64() + x.to_u64()) * 4u64
-    let dr = fb.color[off].to_f32() / 255.0f32
-    let dg = fb.color[off + 1u64].to_f32() / 255.0f32
-    let db = fb.color[off + 2u64].to_f32() / 255.0f32
-    let da = fb.color[off + 3u64].to_f32() / 255.0f32
+    // U8_NORM_LUT is bit-identical to byte.to_f32() / 255.0f32.
+    let dr = U8_NORM_LUT[fb.color[off].to_u64()]
+    let dg = U8_NORM_LUT[fb.color[off + 1u64].to_u64()]
+    let db = U8_NORM_LUT[fb.color[off + 2u64].to_u64()]
+    let da = U8_NORM_LUT[fb.color[off + 3u64].to_u64()]
     let inv = 1.0f32 - sa
     fb.color[off] = u8_from_unit(r * sa + dr * inv)
     fb.color[off + 1u64] = u8_from_unit(g * sa + dg * inv)
@@ -770,6 +771,7 @@ pub fn SoftwareFramebuffer.readback_center_argb(fb: SoftwareFramebuffer) -> u32 
 // Stencil & Blending Helpers
 // ============================================================================
 
+@inline(always)
 @overflow(wrap)
 priv fn apply_stencil_op(op: u32, cur: u8, r: u8) -> u8 {
     match op {
@@ -784,6 +786,7 @@ priv fn apply_stencil_op(op: u32, cur: u8, r: u8) -> u8 {
     }
 }
 
+@inline(always)
 priv fn blend_factor_rgb(factor: u32, src: [f32; 4], dst: [f32; 4]) -> [f32; 3] {
     match factor {
         RSX_BLEND_ZERO => [0.0f32, 0.0f32, 0.0f32],
@@ -804,6 +807,7 @@ priv fn blend_factor_rgb(factor: u32, src: [f32; 4], dst: [f32; 4]) -> [f32; 3] 
     }
 }
 
+@inline(always)
 priv fn blend_factor_a(factor: u32, src: [f32; 4], dst: [f32; 4]) -> f32 {
     match factor {
         RSX_BLEND_ZERO => 0.0f32,
@@ -817,6 +821,7 @@ priv fn blend_factor_a(factor: u32, src: [f32; 4], dst: [f32; 4]) -> f32 {
     }
 }
 
+@inline(always)
 priv fn blend_eq(eq: u32, s: f32, d: f32) -> f32 {
     match eq {
         RSX_BLEND_EQ_SUBTRACT => s - d,
@@ -931,6 +936,11 @@ pub fn SoftwareFramebuffer.draw_triangle(
     let px0_f = min_x.to_f32() + 0.5f32
     let px_written: u64 = 0u64
     let is_untex_opaque = (tex_opt is .None) && !stest && !blend_on && !alpha_on && write_all
+    // Exact edge-function coefficients: avoids recomputing vertex subtractions
+    // on every scanline while keeping the same multiply/add order.
+    let e0_dx0 = cx - bx; let e0_dy0 = cy - by; let e0_px = px0_f - bx
+    let e1_dx0 = ax - cx; let e1_dy0 = ay - cy; let e1_px = px0_f - cx
+    let e2_dx0 = bx - ax; let e2_dy0 = by - ay; let e2_px = px0_f - ax
 
     fb.triangles_rasterized = fb.triangles_rasterized + 1u64
 
@@ -939,9 +949,9 @@ pub fn SoftwareFramebuffer.draw_triangle(
         if aff {
             for py_i in min_y..max_y {
                 let py = py_i.to_f32() + 0.5f32
-                let e0 = edge_fn(bx, by, cx, cy, px0_f, py)
-                let e1 = edge_fn(cx, cy, ax, ay, px0_f, py)
-                let e2 = edge_fn(ax, ay, bx, by, px0_f, py)
+                let e0 = e0_dx0 * (py - by) - e0_dy0 * e0_px
+                let e1 = e1_dx0 * (py - cy) - e1_dy0 * e1_px
+                let e2 = e2_dx0 * (py - ay) - e2_dy0 * e2_px
                 let idx = py_i.to_u64() * fbw + min_x.to_u64()
                 let off = idx << 2u64
                 for _px_i in min_x..max_x {
@@ -978,9 +988,9 @@ pub fn SoftwareFramebuffer.draw_triangle(
         } else {
             for py_i in min_y..max_y {
                 let py = py_i.to_f32() + 0.5f32
-                let e0 = edge_fn(bx, by, cx, cy, px0_f, py)
-                let e1 = edge_fn(cx, cy, ax, ay, px0_f, py)
-                let e2 = edge_fn(ax, ay, bx, by, px0_f, py)
+                let e0 = e0_dx0 * (py - by) - e0_dy0 * e0_px
+                let e1 = e1_dx0 * (py - cy) - e1_dy0 * e1_px
+                let e2 = e2_dx0 * (py - ay) - e2_dy0 * e2_px
                 let idx = py_i.to_u64() * fbw + min_x.to_u64()
                 let off = idx << 2u64
                 for _px_i in min_x..max_x {
@@ -1023,9 +1033,9 @@ pub fn SoftwareFramebuffer.draw_triangle(
 
     for py_i in min_y..max_y {
         let py = py_i.to_f32() + 0.5f32
-        let e0 = edge_fn(bx, by, cx, cy, px0_f, py)
-        let e1 = edge_fn(cx, cy, ax, ay, px0_f, py)
-        let e2 = edge_fn(ax, ay, bx, by, px0_f, py)
+        let e0 = e0_dx0 * (py - by) - e0_dy0 * e0_px
+        let e1 = e1_dx0 * (py - cy) - e1_dy0 * e1_px
+        let e2 = e2_dx0 * (py - ay) - e2_dy0 * e2_px
         let idx = py_i.to_u64() * fbw + min_x.to_u64()
         let off = idx << 2u64
         for _px_i in min_x..max_x {
@@ -1149,12 +1159,14 @@ pub fn SoftwareFramebuffer.draw_indexed_triangles(
     pipe: RasterPipeline,
     tex_opt: Option<view SoftTexture>,
 ) {
+    let n = indices.len()
+    let vlen = verts.len()
     let i: u64 = 0u64
-    while i + 2u64 < indices.len() {
+    while i + 2u64 < n {
         let i0 = indices[i].to_u64()
         let i1 = indices[i + 1u64].to_u64()
         let i2 = indices[i + 2u64].to_u64()
-        if i0 < verts.len() && i1 < verts.len() && i2 < verts.len() {
+        if i0 < vlen && i1 < vlen && i2 < vlen {
             fb.draw_triangle(verts[i0], verts[i1], verts[i2], pipe, tex_opt)
         }
         i = i + 3u64

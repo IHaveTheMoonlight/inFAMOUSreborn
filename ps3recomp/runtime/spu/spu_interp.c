@@ -191,6 +191,11 @@ static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
 #define SPU_DC_SHIFT 11
 #define SPU_DC_N (1u << SPU_DC_SHIFT)
 #define SPU_DC_VALID 8u
+/* Tag bits 0..2: SPU_DCF_*, bit 3: valid, bits 4..15: pc >> (2+SPU_DC_SHIFT). */
+#define SPU_DC_TAG(pc) ((uint32_t)(((pc) >> (2u + SPU_DC_SHIFT)) << 4) | SPU_DC_VALID)
+/* Expected token for the hot hit test: low 3 bits are pc bits 11..9 and are
+ * ignored by the `(tag ^ tok) > 7` comparison. */
+#define SPU_DC_TOK(pc) ((uint32_t)((pc) >> (SPU_DC_SHIFT - 2u)) | SPU_DC_VALID)
 typedef struct {
     uint32_t insn;
     union { int32_t imm; uint32_t tgt; } u;
@@ -200,6 +205,9 @@ typedef struct {
     uint8_t  pad;
 } spu_dc_ent;
 typedef char spu_dc_ent_is_16[sizeof(spu_dc_ent) == 16 ? 1 : -1];
+/* Read the slow-path flags separately so the hot fetch path only tests the
+ * already-loaded tag word instead of materialising the extracted value. */
+#define SPU_DC_SLOW_FLAGS(ce) ((uint32_t)(*(const volatile uint16_t*)&(ce)->tag_flags) & 7u)
 /* Byte offset of the direct-mapped entry: ((pc >> 2) & (SPU_DC_N-1)) * 16,
  * expressed as one mask + scaled index so x86 emits [base + idx*4]. */
 #define SPU_DC_PTR(base, pc) ((spu_dc_ent*)((char*)(base) + (((pc) & ((SPU_DC_N - 1u) << 2)) << 2)))
@@ -223,7 +231,7 @@ typedef char spu_op_fits_u8[SPU_OP_COUNT <= 255 ? 1 : -1];
 #else
 #define SPU_DC_ROT_FAST 0
 #endif
-static SPU_INTERP_TLS spu_dc_ent t_spu_dc[SPU_DC_N];
+static SPU_INTERP_TLS spu_dc_ent t_spu_dc[SPU_DC_N] __attribute__((aligned(16)));
 static SPU_INTERP_TLS uint32_t   t_spu_dc_gen;
 /* v98f differential test (SPU_INTERP_DIFF): dry runs stop BEFORE any instruction with an effect
  * outside gpr/LS (channel ops, stop, iret, interrupt branches, conditional halts). */
@@ -663,23 +671,30 @@ static __attribute__((noinline)) spu_dc_ent* spu_dc_refill(spu_context* ctx, uin
     spu_dc_ent* ce = SPU_DC_PTR(t_spu_dc, pc);
     spu_ins d;
     spu_decode1(spu_bswap32(insn_raw), pc, &d);
-    ce->insn = insn_raw;
-    ce->u.tgt = d.u.tgt;
-    ce->op = d.op;
+    uint32_t u = d.u.tgt;
+    uint8_t op = d.op;
 #if SPU_DC_SHUFB_SAME
-    if (d.op == SPU_shufb && d.ra == d.rb) ce->op = SPU_DC_OP_SHUFB_SAME;
+    if (d.op == SPU_shufb && d.ra == d.rb) op = SPU_DC_OP_SHUFB_SAME;
 #endif
 #if SPU_DC_ROT_FAST
-    if (d.op == SPU_rotqbyi) ce->u.imm = d.u.imm & 0x0F;
-    else if (d.op == SPU_shlqbyi) ce->u.imm = d.u.imm & 0x1F;
-    else if (d.op == SPU_rotqmbyi) ce->u.imm = (int32_t)((0 - d.u.imm) & 0x1F);
+    if (d.op == SPU_rotqbyi) u = (uint32_t)d.u.imm & 0x0Fu;
+    else if (d.op == SPU_shlqbyi) u = (uint32_t)d.u.imm & 0x1Fu;
+    else if (d.op == SPU_rotqmbyi) u = (uint32_t)((0 - d.u.imm) & 0x1F);
 #endif
-    ce->rt = (uint8_t)(d.rt << 1); ce->ra = (uint8_t)(d.ra << 1);
-    ce->rb = (uint8_t)(d.rb << 1); ce->rc = (uint8_t)(d.rc << 1);
     const uint32_t lif = (pc >= 0x40000u || (g_spu_fn_bitmap[pc >> 5] & (1u << ((pc >> 2) & 7)))) ? SPU_DCF_LIFTED : 0u;
     const uint32_t fl = lif | (pc == 0xA70u ? SPU_DCF_A70 : 0u)
                       | ((!lif && (g_abx & 0x10) && spu_plug_lookup(ctx, pc)) ? SPU_DCF_PLUG : 0u);
-    ce->tag_flags = (uint16_t)(((pc >> (2u + SPU_DC_SHIFT)) << 4) | SPU_DC_VALID | fl);
+    const uint16_t tag = (uint16_t)(SPU_DC_TAG(pc) | fl);
+    /* Pack the 16-byte entry into two 64-bit stores (fields match spu_dc_ent). */
+    const uint64_t lo = (uint64_t)insn_raw | ((uint64_t)u << 32);
+    const uint64_t hi = (uint64_t)tag
+                      | ((uint64_t)op << 16)
+                      | ((uint64_t)(uint8_t)(d.rt << 1) << 24)
+                      | ((uint64_t)(uint8_t)(d.ra << 1) << 32)
+                      | ((uint64_t)(uint8_t)(d.rb << 1) << 40)
+                      | ((uint64_t)(uint8_t)(d.rc << 1) << 48);
+    memcpy(ce, &lo, 8);
+    memcpy((char*)ce + 8, &hi, 8);
     return ce;
 }
 
@@ -728,6 +743,14 @@ static inline __attribute__((always_inline, unused)) u128 spu_fast_ls_rd(const u
 }
 static inline __attribute__((always_inline, unused)) void spu_fast_ls_wr(uint8_t* ls, uint32_t lsa, u128 v) {
     spu__ls_st128(ls + (lsa & (SPU_LS_MASK & ~0xFu)), v);
+}
+/* lqa/lqr/stqa/stqr decode targets are already masked to 0x3FFF0: skip the
+ * redundant alignment mask in the probe-free fast loop. */
+static inline __attribute__((always_inline, unused)) u128 spu_fast_ls_rd_aligned(const uint8_t* ls, uint32_t lsa) {
+    return spu__ls_ld128(ls + lsa);
+}
+static inline __attribute__((always_inline, unused)) void spu_fast_ls_wr_aligned(uint8_t* ls, uint32_t lsa, u128 v) {
+    spu__ls_st128(ls + lsa, v);
 }
 
 /* Resolve the lazily-initialised LS diagnostic probe gates once (same defaults as
@@ -828,7 +851,7 @@ static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, 
         [SPU_bg] = &&op_bg, [SPU_bgx] = &&op_bgx,
         [SPU_mpyi] = &&op_mpyi, [SPU_mpyui] = &&op_mpyui, [SPU_mpy] = &&op_mpy, [SPU_mpyu] = &&op_mpyu,
         [SPU_mpya] = &&op_mpya, [SPU_mpys] = &&op_mpys, [SPU_mpyh] = &&op_mpyh, [SPU_mpyhh] = &&op_mpyhh,
-        [SPU_mpyhhu] = &&op_mpyhhu,
+        [SPU_mpyhhu] = &&op_mpyhhu, [SPU_mpyhha] = &&op_mpyhha, [SPU_mpyhhau] = &&op_mpyhhau,
         [SPU_and] = &&op_and, [SPU_or] = &&op_or, [SPU_xor] = &&op_xor, [SPU_andc] = &&op_andc,
         [SPU_nand] = &&op_nand, [SPU_nor] = &&op_nor, [SPU_orc] = &&op_orc, [SPU_eqv] = &&op_eqv,
         [SPU_andi] = &&op_andi, [SPU_ori] = &&op_ori, [SPU_xori] = &&op_xori,
@@ -845,6 +868,8 @@ static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, 
         [SPU_rothm] = &&op_rothm, [SPU_rothmi] = &&op_rothmi, [SPU_rotmah] = &&op_rotmah, [SPU_rotmahi] = &&op_rotmahi,
         [SPU_shlqby] = &&op_shlqby, [SPU_shlqbyi] = &&op_shlqbyi,
         [SPU_rotqby] = &&op_rotqby, [SPU_rotqbyi] = &&op_rotqbyi, [SPU_rotqmbyi] = &&op_rotqmbyi,
+        [SPU_rotqmby] = &&op_rotqmby, [SPU_rotqmbii] = &&op_rotqmbii,
+        [SPU_rotqmbi] = &&op_rotqmbi, [SPU_rotqmbybi] = &&op_rotqmbybi,
         [SPU_shlqbi] = &&op_shlqbi, [SPU_shlqbii] = &&op_shlqbii, [SPU_rotqbi] = &&op_rotqbi,
         [SPU_rotqbii] = &&op_rotqbii, [SPU_shlqbybi] = &&op_shlqbybi, [SPU_rotqbybi] = &&op_rotqbybi,
         [SPU_selb] = &&op_selb, [SPU_shufb] = &&op_shufb,
@@ -853,11 +878,13 @@ static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, 
         [SPU_clz] = &&op_clz, [SPU_cntb] = &&op_cntb,
         [SPU_absdb] = &&op_absdb, [SPU_avgb] = &&op_avgb, [SPU_sumb] = &&op_sumb,
         [SPU_cbd] = &&op_cbd, [SPU_chd] = &&op_chd, [SPU_cwd] = &&op_cwd, [SPU_cdd] = &&op_cdd,
+        [SPU_cbx] = &&op_cbx, [SPU_chx] = &&op_chx, [SPU_cwx] = &&op_cwx, [SPU_cdx] = &&op_cdx,
         [SPU_xsbh] = &&op_xsbh, [SPU_xshw] = &&op_xshw, [SPU_xswd] = &&op_xswd,
         [SPU_fa] = &&op_fa, [SPU_fs] = &&op_fs, [SPU_fm] = &&op_fm,
         [SPU_fma] = &&op_fma, [SPU_fms] = &&op_fms, [SPU_fnms] = &&op_fnms,
         [SPU_fcgt] = &&op_fcgt, [SPU_fceq] = &&op_fceq, [SPU_fcmgt] = &&op_fcmgt, [SPU_fcmeq] = &&op_fcmeq,
         [SPU_cflts] = &&op_cflts, [SPU_cfltu] = &&op_cfltu, [SPU_csflt] = &&op_csflt, [SPU_cuflt] = &&op_cuflt,
+        [SPU_frest] = &&op_frest, [SPU_frsqest] = &&op_frsqest,
         [SPU_fi] = &&op_fi,
         [SPU_nop] = &&op_nop, [SPU_lnop] = &&op_nop, [SPU_hbr] = &&op_nop, [SPU_hbra] = &&op_nop, [SPU_hbrr] = &&op_nop,
         [SPU_sync] = &&op_nop, [SPU_dsync] = &&op_nop, [SPU_mtspr] = &&op_nop, [SPU_mfspr] = &&op_nop,
@@ -877,26 +904,26 @@ static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, 
 #pragma GCC diagnostic pop
 #endif
     const spu_dc_ent* ce;
-    uint32_t insn;
 #define CG_LBL2(p, l) p##l
 #define CG_LBL(p, l) CG_LBL2(p, l)
 #define CG_FETCH() do { \
-        insn = spu_fetch_raw32(ls, pc); \
+        const uint32_t _insn = spu_fetch_raw32(ls, pc); \
         ce = SPU_DC_PTR(dc, pc); \
-        const uint32_t _tok = (pc >> (SPU_DC_SHIFT - 2u)) | SPU_DC_VALID; \
-        if (__builtin_expect(((ce->tag_flags ^ _tok) > 7u) | (ce->insn != insn), 0)) { \
+        const uint32_t _tok = SPU_DC_TOK(pc); \
+        uint32_t _tag = ce->tag_flags; \
+        if (__builtin_expect(((_tag ^ _tok) > 7u) | (ce->insn != _insn), 0)) { \
             gen = __atomic_load_n(&g_spu_fn_reg_gen, __ATOMIC_RELAXED); \
-            ce = spu_dc_refill(ctx, pc, insn, gen); \
+            ce = spu_dc_refill(ctx, pc, _insn, gen); \
+            _tag = ce->tag_flags; \
         } \
-        const uint32_t _fl = ce->tag_flags & 7u; \
-        if (__builtin_expect(_fl != 0u, 0)) goto CG_LBL(_cg_slow_, __LINE__); \
+        if (__builtin_expect((_tag & 7u) != 0u, 0)) goto CG_LBL(_cg_slow_, __LINE__); \
         if (__builtin_expect(pc == stop_cmp, 0)) goto CG_LBL(_cg_slow_, __LINE__); \
         CG_LBL(_cg_disp_, __LINE__): ; \
         steps++; \
         goto *s_disp[ce->op]; \
         CG_LBL(_cg_slow_, __LINE__): { \
             uint32_t _pc = pc, _ret = 0; \
-            int _frc = spu_fast_handle_flags(ctx, &_pc, stop_lsa, _fl, steps, &_ret); \
+            int _frc = spu_fast_handle_flags(ctx, &_pc, stop_lsa, SPU_DC_SLOW_FLAGS(ce), steps, &_ret); \
             pc = _pc; \
             if (_frc == 1) return _ret; \
             if (_frc == 2) goto cg_top; \
@@ -940,6 +967,7 @@ op_fsmbi:   CG_T = spu_fsmbi(CG_I); CG_NEXT();
  * only runs probe-free. The one per-access check kept is the image-2 WWS code-buffer
  * write probe at aligned LS 0x1320: one masked compare, no global load. */
 #define CG_LS_RD(addr) spu_fast_ls_rd(ls, (addr))
+#define CG_LS_RD_TGT(addr) spu_fast_ls_rd_aligned(ls, (addr))
 #define CG_LS_WR(addr, val) do { \
     const uint32_t _lsa = (addr); \
     if (__builtin_expect((_lsa & (SPU_LS_MASK & ~0xFu)) == 0x1320u, 0)) { \
@@ -948,16 +976,26 @@ op_fsmbi:   CG_T = spu_fsmbi(CG_I); CG_NEXT();
         spu_fast_ls_wr(ls, _lsa, (val)); \
     } \
 } while (0)
+#define CG_LS_WR_TGT(addr, val) do { \
+    const uint32_t _lsa = (addr); \
+    if (__builtin_expect(_lsa == 0x1320u, 0)) { \
+        ctx->pc = pc; spu_ls_write128(ctx, _lsa, (val)); \
+    } else { \
+        spu_fast_ls_wr_aligned(ls, _lsa, (val)); \
+    } \
+} while (0)
 op_lqd:     CG_T = CG_LS_RD(CG_A._u32[0] + (uint32_t)CG_I); CG_NEXT();
 op_lqx:     CG_T = CG_LS_RD(CG_A._u32[0] + CG_B._u32[0]); CG_NEXT();
 op_lqa:
-op_lqr:     CG_T = CG_LS_RD(CG_TG); CG_NEXT();
+op_lqr:     CG_T = CG_LS_RD_TGT(CG_TG); CG_NEXT();
 op_stqd:    CG_LS_WR(CG_A._u32[0] + (uint32_t)CG_I, CG_T); CG_NEXT();
 op_stqx:    CG_LS_WR(CG_A._u32[0] + CG_B._u32[0], CG_T); CG_NEXT();
 op_stqa:
-op_stqr:    CG_LS_WR(CG_TG, CG_T); CG_NEXT();
+op_stqr:    CG_LS_WR_TGT(CG_TG, CG_T); CG_NEXT();
 #undef CG_LS_RD
+#undef CG_LS_RD_TGT
 #undef CG_LS_WR
+#undef CG_LS_WR_TGT
 op_a:       CG_T = spu_a(CG_A, CG_B); CG_NEXT();
 op_ai:      CG_T = spu_ai(CG_A, CG_I); CG_NEXT();
 op_sf:      CG_T = spu_sf(CG_A, CG_B); CG_NEXT();
@@ -1098,6 +1136,21 @@ op_xswd:    CG_T = spu_xswd(CG_A); CG_NEXT_SHARED();
 op_fi:      CG_T = spu_fi(CG_A, CG_B); CG_NEXT_SHARED();
 op_bihz:    CG_JUMP_SHARED(((CG_T._u32[0] & 0xFFFFu) == 0u) ? (CG_A._u32[0] & 0x3FFFCu) : (pc + 4));
 op_bihnz:   CG_JUMP_SHARED(((CG_T._u32[0] & 0xFFFFu) != 0u) ? (CG_A._u32[0] & 0x3FFFCu) : (pc + 4));
+/* Remaining quadword rotate/mask, generate-control, multiply-high-accumulate
+ * and estimate ops. Kept after the hottest handlers and on the shared fetch
+ * site (Clang) so they do not shift the hot dispatch body out of L1i. */
+op_rotqmby: CG_T = spu_rotqmby(CG_A, CG_B); CG_NEXT_SHARED();
+op_rotqmbii:CG_T = spu_rotqmbii(CG_A, (int)CG_I); CG_NEXT_SHARED();
+op_rotqmbi: CG_T = spu_rotqmbi(CG_A, CG_B); CG_NEXT_SHARED();
+op_rotqmbybi:CG_T = spu_rotqmbybi(CG_A, CG_B); CG_NEXT_SHARED();
+op_cbx:     CG_T = spu_cbx(CG_A, CG_B); CG_NEXT_SHARED();
+op_chx:     CG_T = spu_chx(CG_A, CG_B); CG_NEXT_SHARED();
+op_cwx:     CG_T = spu_cwx(CG_A, CG_B); CG_NEXT_SHARED();
+op_cdx:     CG_T = spu_cdx(CG_A, CG_B); CG_NEXT_SHARED();
+op_mpyhha:  CG_T = spu_mpyhha(CG_A, CG_B, CG_T); CG_NEXT_SHARED();
+op_mpyhhau: CG_T = spu_mpyhhau(CG_A, CG_B, CG_T); CG_NEXT_SHARED();
+op_frest:   CG_T = spu_frest(CG_A); CG_NEXT_SHARED();
+op_frsqest: CG_T = spu_frsqest(CG_A); CG_NEXT_SHARED();
 /* Channel ops keep ctx->pc current across the out-of-line helper (probes/logs
  * read it) and reproduce the dry-run abort the cold path took. */
 #define CG_DRY_STOP() do { \
@@ -1124,7 +1177,7 @@ op_cold: {
     d.op = ce->op;
     d.rt = ce->rt >> 1; d.ra = ce->ra >> 1; d.rb = ce->rb >> 1; d.rc = ce->rc >> 1;
     d.u.tgt = ce->u.tgt;
-    if (__builtin_expect(spu_step_cold_fast(ctx, &_pc, spu_bswap32(insn), d) != 0, 0)) {
+    if (__builtin_expect(spu_step_cold_fast(ctx, &_pc, spu_bswap32(spu_fetch_raw32(ls, pc)), d) != 0, 0)) {
         pc = _pc;
         if (ctx->stop_code == 0x110 && s_spu_pending_evt_valid && !t_spu_dry_abort) {
             spu_channel_read(&ctx->ch_out_mbox);
@@ -1161,15 +1214,14 @@ op_cold: {
     for (;;) {
         uint32_t insn_raw = spu_fetch_raw32(ls, pc);
         const spu_dc_ent* ce = SPU_DC_PTR(dc, pc);
-        const uint32_t tok = (pc >> (SPU_DC_SHIFT - 2u)) | SPU_DC_VALID;
+        const uint32_t tok = SPU_DC_TOK(pc);
         if (__builtin_expect(((ce->tag_flags ^ tok) > 7u) | (ce->insn != insn_raw), 0)) {
             gen = __atomic_load_n(&g_spu_fn_reg_gen, __ATOMIC_RELAXED);
             ce = spu_dc_refill(ctx, pc, insn_raw, gen);
         }
-        const uint32_t fl = ce->tag_flags & 7u;
-        if (__builtin_expect(fl != 0u || pc == stop_cmp, 0)) {
+        if (__builtin_expect((ce->tag_flags & 7u) != 0u || pc == stop_cmp, 0)) {
             uint32_t _pc = pc, ret = 0;
-            int frc = spu_fast_handle_flags(ctx, &_pc, stop_lsa, fl, steps, &ret);
+            int frc = spu_fast_handle_flags(ctx, &_pc, stop_lsa, SPU_DC_SLOW_FLAGS(ce), steps, &ret);
             pc = _pc;
             if (frc == 1) return ret;
             if (frc == 2) continue;

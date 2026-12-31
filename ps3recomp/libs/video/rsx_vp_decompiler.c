@@ -174,7 +174,13 @@ VP_INLINE void out_expr(Out* o, const char* s, u32 n)
         memcpy(d + 16u, s + 16u, 16u);
         memcpy(d + n - 16u, s + n - 16u, 16u);
     } else if (n > 48u) {
-        memcpy(d, s, n);
+        u32 off = 0;
+        do {
+            memcpy(d + off, s + off, 16u);
+            off += 16u;
+        } while (off + 16u <= n);
+        if (off != n)
+            memcpy(d + n - 16u, s + n - 16u, 16u);
     } else if (n >= 4u) {
         memcpy(d, s, 4u);
         memcpy(d + n - 4u, s + n - 4u, 4u);
@@ -362,6 +368,19 @@ static const char VP_MASK_STR[16][5] = {
 };
 static const u8 VP_MASK_LEN[16] = {0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4};
 
+/* Write an exact 1..4 byte writemask without a runtime-length memcpy. */
+VP_INLINE void vp_copy_mask(char* d, const char* s, u32 n)
+{
+    if (n == 4u) {
+        memcpy(d, s, 4u);
+    } else if (n >= 2u) {
+        memcpy(d, s, 2u);
+        memcpy(d + n - 2u, s + n - 2u, 2u);
+    } else if (n) {
+        d[0] = s[0];
+    }
+}
+
 VP_COLD_NOINLINE static void emit_store_fast_slow(Out* b, const char* dst_prefix,
                                                  u32 prefix_len, u32 idx,
                                                  const char* m, u32 mlen)
@@ -401,9 +420,9 @@ VP_INLINE void emit_store_fast(Out* b, const char* dst_prefix, u32 prefix_len,
         d[0] = ds[0]; d[1] = ds[1]; d += 2;
     }
     d[0] = ']'; d[1] = '.'; d += 2;
-    memcpy(d, m, mlen); d += mlen;
+    vp_copy_mask(d, m, mlen); d += mlen;
     memcpy(d, " = _v.", 6u); d += 6;
-    memcpy(d, m, mlen); d += mlen;
+    vp_copy_mask(d, m, mlen); d += mlen;
     d[0] = ';'; d[1] = '\n';
     b->len += total;
 }
@@ -655,10 +674,23 @@ int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
     }
     if (!ended) {
         /* Scan the remainder for D3.end only; mask/exact are already forced
-         * to their conservative values once an inexact opcode is seen. */
-        for (; idx < n_avail; idx++) {
-            const u32 d3 = rd_le(ucode + (idx << 4) + 12);
+         * to their conservative values once an inexact opcode is seen.
+         * Four slots per iteration matches rsx_vp_program_size_instrs. */
+        u32 off = idx << 4;
+        while (idx + 4u <= n_avail) {
+            if (rd_le(ucode + off + 12) & 1u) { instrs += 1; ended = 1; break; }
+            if (rd_le(ucode + off + 28) & 1u) { instrs += 2; ended = 1; break; }
+            if (rd_le(ucode + off + 44) & 1u) { instrs += 3; ended = 1; break; }
+            if (rd_le(ucode + off + 60) & 1u) { instrs += 4; ended = 1; break; }
+            instrs += 4;
+            idx += 4u;
+            off += 64u;
+        }
+        while (!ended && idx < n_avail) {
+            const u32 d3 = rd_le(ucode + off + 12);
             instrs++;
+            idx++;
+            off += 16u;
             if (d3 & 1u) {
                 ended = 1;
                 break;
@@ -757,12 +789,17 @@ static int rsx_vp_decompile_impl(
             } \
             if (e3 & 1u) goto vp_scan_done; \
         } while (0)
-        while (k + 1u < lim) {
+        while (k + 3u < lim) {
             VP_SCAN_STEP(k);
             VP_SCAN_STEP(k + 1u);
-            k += 2u;
+            VP_SCAN_STEP(k + 2u);
+            VP_SCAN_STEP(k + 3u);
+            k += 4u;
         }
-        if (k < lim) VP_SCAN_STEP(k);
+        while (k < lim) {
+            VP_SCAN_STEP(k);
+            k++;
+        }
 #undef VP_SCAN_STEP
 vp_scan_done: ;
     }

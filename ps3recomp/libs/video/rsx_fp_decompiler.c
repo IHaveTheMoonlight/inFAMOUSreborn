@@ -46,9 +46,13 @@
 #if defined(__GNUC__) || defined(__clang__)
 #define FP_LIKELY(x)   __builtin_expect(!!(x), 1)
 #define FP_UNLIKELY(x) __builtin_expect(!!(x), 0)
+/* Bypasses the fortified memcpy wrapper for known-constant small copies so
+ * the compiler always expands them to inline register moves. */
+#define FP_MEMCPY_SMALL __builtin_memcpy
 #else
 #define FP_LIKELY(x)   (x)
 #define FP_UNLIKELY(x) (x)
+#define FP_MEMCPY_SMALL memcpy
 #endif
 
 /* ---- DWORD 0 (OPDEST) --------------------------------------------------- */
@@ -418,12 +422,32 @@ u32 rsx_fp_sanitize_constant_word(u32 w)
 
 FP_FORCEINLINE fp_words16 fp_sanitize_words16(fp_words16 w)
 {
+#if defined(FP_HAVE_SSE2)
+    {
+        const __m128i v = _mm_loadu_si128((const __m128i*)&w);
+        const __m128i m = _mm_and_si128(v, _mm_set1_epi32(0x7FFFFFFF));
+        const __m128i gt = _mm_cmpgt_epi32(m, _mm_set1_epi32(0x7F61B1E6));
+        if (FP_LIKELY(_mm_movemask_epi8(gt) == 0))
+            return w;
+    }
+#elif defined(FP_HAVE_NEON)
+    {
+        uint32x4_t v;
+        memcpy(&v, &w, sizeof(v));
+        const uint32x4_t m = vandq_u32(v, vdupq_n_u32(0x7FFFFFFFu));
+        const uint32x4_t gt = vcgtq_u32(m, vdupq_n_u32(0x7F61B1E6u));
+        if (FP_LIKELY((vgetq_lane_u32(gt, 0) | vgetq_lane_u32(gt, 1) |
+                       vgetq_lane_u32(gt, 2) | vgetq_lane_u32(gt, 3)) == 0))
+            return w;
+    }
+#else
     const u32 m = 0x7FFFFFFFu;
     if (FP_LIKELY(((w.w0 & m) <= 0x7F61B1E6u) &&
                   ((w.w1 & m) <= 0x7F61B1E6u) &&
                   ((w.w2 & m) <= 0x7F61B1E6u) &&
                   ((w.w3 & m) <= 0x7F61B1E6u)))
         return w;
+#endif
     w.w0 = fp_sanitize_constant_word(w.w0);
     w.w1 = fp_sanitize_constant_word(w.w1);
     w.w2 = fp_sanitize_constant_word(w.w2);
@@ -673,12 +697,40 @@ FP_FORCEINLINE char* fp_emit_scaled_decimal(char* d, u32 value, u32 frac_digits)
     return d;
 }
 
+/* Copy a short runtime-length string inline (no libc memcpy call in the hot
+ * operand path). The caller's 200-byte scratch buffers always have slack past
+ * the logical end; the loop copies 16 bytes at a time with an overlapping
+ * tail so only bytes [0,n) are written. */
+FP_FORCEINLINE void fp_copy_inline(char* d, const char* s, u32 n)
+{
+    if (n >= 16u) {
+        u32 off = 0;
+        do {
+            FP_MEMCPY_SMALL(d + off, s + off, 16u);
+            off += 16u;
+        } while (off + 16u <= n);
+        if (off != n)
+            FP_MEMCPY_SMALL(d + n - 16u, s + n - 16u, 16u);
+    } else if (n >= 8u) {
+        FP_MEMCPY_SMALL(d, s, 8u);
+        FP_MEMCPY_SMALL(d + n - 8u, s + n - 8u, 8u);
+    } else if (n >= 4u) {
+        FP_MEMCPY_SMALL(d, s, 4u);
+        FP_MEMCPY_SMALL(d + n - 4u, s + n - 4u, 4u);
+    } else if (n >= 2u) {
+        FP_MEMCPY_SMALL(d, s, 2u);
+        FP_MEMCPY_SMALL(d + n - 2u, s + n - 2u, 2u);
+    } else if (n) {
+        d[0] = s[0];
+    }
+}
+
 /* Fast finite float -> %g (precision 6 or 9) for values whose exact decimal
  * expansion needs at most `precision` significant digits and prints in fixed
  * notation: zero, integral values below 10^precision, and short dyadics such
- * as 0.5/0.25/0.125. Returns -1 for everything else (caller uses snprintf so
- * rounding and exponent spellings stay byte-identical). Writes no NUL. */
-FP_FORCEINLINE int fp_fmt_f32_g_fast(char* dst, float v, u32 precision)
+ * as 0.5/0.25/0.125. Returns -1 for everything else so the caller can use the
+ * exact general formatter below. Writes no NUL. */
+FP_FORCEINLINE int fp_fmt_f32_g_dyadic(char* dst, float v, u32 precision)
 {
     if (precision != 6u && precision != 9u)
         return -1;
@@ -746,6 +798,258 @@ FP_FORCEINLINE int fp_fmt_f32_g_fast(char* dst, float v, u32 precision)
     return (int)(e - dst);
 }
 
+/* ---- Exact general %g formatter ---------------------------------------- */
+/* `%.6g`/`%.9g` of a finite float promoted to double, with the exact
+ * round-half-even digit rounding glibc performs, implemented with a small
+ * portable 160-bit accumulator and integer arithmetic. This handles the
+ * arbitrary game constants that need decimal rounding (0.1, 3.14, ...) that
+ * the dyadic fast path above rejects. Writes no NUL. */
+
+typedef struct { u32 w[5]; } fp_u160;   /* little-endian 5 x 32-bit limbs */
+
+static inline u32 fp_bitlen_u64(u64 v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return v ? (u32)(64 - __builtin_clzll(v)) : 0u;
+#else
+    u32 n = 0;
+    while (v) { n++; v >>= 1; }
+    return n;
+#endif
+}
+
+static const u64 fp_pow10_u64[10] = {
+    1ull, 10ull, 100ull, 1000ull, 10000ull,
+    100000ull, 1000000ull, 10000000ull, 100000000ull, 1000000000ull
+};
+
+/* floor(log10(value)) estimate from floor(log2(value)); accurate to within
+ * one and only used to seed the exact digit loop, which corrects it. */
+FP_FORCEINLINE int fp_log10_floor_approx(int p2)
+{
+    const double d = (double)p2 * 0.30102999566398119521;
+    int e = (int)d;
+    if (d < (double)e) e--;
+    return e;
+}
+
+FP_FORCEINLINE void fp_u160_set(fp_u160* x, u64 v)
+{
+    x->w[0] = (u32)v;
+    x->w[1] = (u32)(v >> 32);
+    x->w[2] = x->w[3] = x->w[4] = 0u;
+}
+
+FP_FORCEINLINE void fp_u160_mul5(fp_u160* x)
+{
+    u64 carry = 0;
+    for (u32 i = 0; i < 5u; i++) {
+        const u64 cur = (u64)x->w[i] * 5u + carry;
+        x->w[i] = (u32)cur;
+        carry = cur >> 32;
+    }
+}
+
+FP_FORCEINLINE u64 fp_u160_get_bits64(const fp_u160* x, u32 pos)
+{
+    const u32 idx = pos >> 5;
+    const u32 off = pos & 31u;
+    if (idx >= 5u) return 0u;
+    u64 v = (u64)x->w[idx] >> off;
+    if (off && idx + 1u < 5u)
+        v |= (u64)x->w[idx + 1u] << (32u - off);
+    else if (!off && idx + 1u < 5u)
+        v |= (u64)x->w[idx + 1u] << 32;
+    if (off && idx + 2u < 5u)
+        v |= (u64)x->w[idx + 2u] << (64u - off);
+    return v;
+}
+
+FP_FORCEINLINE u32 fp_u160_bit(const fp_u160* x, u32 pos)
+{
+    const u32 idx = pos >> 5;
+    if (idx >= 5u) return 0u;
+    return (x->w[idx] >> (pos & 31u)) & 1u;
+}
+
+FP_FORCEINLINE u32 fp_u160_any_below(const fp_u160* x, u32 nbits)
+{
+    const u32 full = nbits >> 5;
+    const u32 rem = nbits & 31u;
+    for (u32 i = 0; i < full && i < 5u; i++)
+        if (x->w[i]) return 1u;
+    if (rem && full < 5u && (x->w[full] & ((1u << rem) - 1u)))
+        return 1u;
+    return 0u;
+}
+
+/* round_half_even(m * 2^e * 10^k) as a u64. Returns -1 if unsupported. */
+static int fp_round_scaled_u64(u64 m, int e, int k, u64* out)
+{
+    if (k >= 0) {
+        fp_u160 n;
+        fp_u160_set(&n, m);
+        for (u32 i = 0; i < (u32)k; i++)
+            fp_u160_mul5(&n);
+        const int shift = e + k;
+        if (shift >= 0) {
+            if (shift > 30) return -1;
+            if (n.w[2] | n.w[3] | n.w[4]) return -1;
+            *out = (n.w[0] | ((u64)n.w[1] << 32)) << (u32)shift;
+            return 0;
+        }
+        const u32 s = (u32)(-shift);
+        if (s == 0u || s > 159u) return -1;
+        u64 q = fp_u160_get_bits64(&n, s);
+        const u32 guard = fp_u160_bit(&n, s - 1u);
+        const u32 sticky = fp_u160_any_below(&n, s - 1u);
+        if (guard && (sticky || (q & 1u)))
+            q++;
+        *out = q;
+        return 0;
+    }
+    /* k < 0: scaled = m * 2^(e+k) / 5^(-k) */
+#if defined(__SIZEOF_INT128__)
+    const u32 kk = (u32)(-k);
+    __uint128_t five = 1;
+    for (u32 i = 0; i < kk; i++) {
+        five *= 5u;
+        if (five > ((__uint128_t)1u << 120))
+            return -1;
+    }
+    __uint128_t num = (__uint128_t)m;
+    __uint128_t den = five;
+    const int ee = e - (int)kk;
+    if (ee > 0) {
+        if (ee > 100) return -1;
+        num <<= (u32)ee;
+    } else if (ee < 0) {
+        if (-ee > 100) return -1;
+        den <<= (u32)(-ee);
+    }
+    if (den == 0) return -1;
+    u64 q = (u64)(num / den);
+    const __uint128_t rem = num - (__uint128_t)q * den;
+    const __uint128_t twice = rem << 1;
+    if (twice > den || (twice == den && (q & 1u)))
+        q++;
+    *out = q;
+    return 0;
+#else
+    (void)m; (void)e; (void)out;
+    return -1;
+#endif
+}
+
+static int fp_emit_g_from_q(char* dst, u64 q, u32 p, int E, int neg)
+{
+    char* d = dst;
+    if (neg) *d++ = '-';
+    char dig[12];
+    u64 t = q;
+    for (u32 i = p; i-- > 0u; ) {
+        dig[i] = (char)('0' + (u32)(t % 10u));
+        t /= 10u;
+    }
+    if (E < -4 || E >= (int)p) {
+        u32 end = p;
+        while (end > 1u && dig[end - 1u] == '0') end--;
+        *d++ = dig[0];
+        if (end > 1u) {
+            *d++ = '.';
+            u32 k = end - 1u;
+            for (u32 i = 0; i < k; i++) d[i] = dig[1u + i];
+            d += k;
+        }
+        *d++ = 'e';
+        int ex = E;
+        if (ex < 0) { *d++ = '-'; ex = -ex; }
+        else        { *d++ = '+'; }
+        if (ex >= 100) {
+            *d++ = (char)('0' + ex / 100);
+            ex %= 100;
+        }
+        *d++ = (char)('0' + ex / 10);
+        *d++ = (char)('0' + ex % 10);
+    } else if (E >= 0) {
+        const u32 int_digits = (u32)E + 1u;
+        for (u32 i = 0; i < int_digits; i++)
+            *d++ = dig[i];
+        u32 end = p;
+        while (end > int_digits && dig[end - 1u] == '0') end--;
+        if (end > int_digits) {
+            *d++ = '.';
+            const u32 k = end - int_digits;
+            for (u32 i = 0; i < k; i++) d[i] = dig[int_digits + i];
+            d += k;
+        }
+    } else {
+        *d++ = '0'; *d++ = '.';
+        for (int z = 0; z < -E - 1; z++)
+            *d++ = '0';
+        u32 end = p;
+        while (end > 0u && dig[end - 1u] == '0') end--;
+        for (u32 i = 0; i < end; i++) d[i] = dig[i];
+        d += end;
+    }
+    return (int)(d - dst);
+}
+
+static int fp_fmt_f32_g_general(char* dst, float v, u32 precision)
+{
+    if (precision != 6u && precision != 9u)
+        return -1;
+    u32 bits;
+    memcpy(&bits, &v, 4u);
+    const int neg = (int)(bits >> 31);
+    const u32 exp_bits = (bits >> 23) & 0xFFu;
+    const u32 mant = bits & 0x7FFFFFu;
+    if (exp_bits == 0xFFu)
+        return -1;
+    u64 m;
+    int e;
+    if (exp_bits == 0u) {
+        if (mant == 0u) {
+            char* d = dst;
+            if (neg) *d++ = '-';
+            *d++ = '0';
+            return (int)(d - dst);
+        }
+        m = mant;
+        e = -149;
+    } else {
+        m = (u64)(mant | 0x800000u);
+        e = (int)exp_bits - 150;
+    }
+    const u32 p = precision;
+    const int p2 = e + (int)fp_bitlen_u64(m) - 1;
+    int E = fp_log10_floor_approx(p2);
+    u64 q = 0;
+    int ok = 0;
+    for (int iter = 0; iter < 4; iter++) {
+        const int k = (int)p - 1 - E;
+        u64 qq;
+        if (fp_round_scaled_u64(m, e, k, &qq) != 0)
+            return -1;
+        if (qq >= fp_pow10_u64[p]) { E++; continue; }
+        if (qq < fp_pow10_u64[p - 1u]) { E--; continue; }
+        q = qq;
+        ok = 1;
+        break;
+    }
+    if (!ok)
+        return -1;
+    return fp_emit_g_from_q(dst, q, p, E, neg);
+}
+
+FP_FORCEINLINE int fp_fmt_f32_g_fast(char* dst, float v, u32 precision)
+{
+    const int n = fp_fmt_f32_g_dyadic(dst, v, precision);
+    if (FP_LIKELY(n >= 0))
+        return n;
+    return fp_fmt_f32_g_general(dst, v, precision);
+}
+
 FP_COLD_NOINLINE static int fp_fmt_float_g_slow(char* dst, size_t cap,
                                                 float v, u32 precision)
 {
@@ -786,8 +1090,8 @@ FP_FORCEINLINE int fp_format_float4_literal(char* dst, size_t cap,
     for (u32 i = 0; i < 4u; i++) {
         if (i) *d++ = ',';
         const size_t rem = cap - (size_t)(d - dst);
-        const int n = fp_fmt_float_g(d, rem, k[i], 6u);
-        if (n < 0 || (size_t)n + 2u > rem)
+        const int n = fp_fmt_f32_g_fast(d, k[i], 6u);
+        if (FP_UNLIKELY(n < 0 || (size_t)n + 2u > rem))
             return fp_format_float4_slow(dst, cap, k);
         d += (size_t)n;
     }
@@ -1004,7 +1308,13 @@ FP_FORCEINLINE void out_expr(Out* o, const char* s, u32 n)
     }
     char* d = o->p + len;
     if (n > 64u) {
-        memcpy(d, s, n);
+        u32 off = 0;
+        do {
+            memcpy(d + off, s + off, 16u);
+            off += 16u;
+        } while (off + 16u <= n);
+        if (off != n)
+            memcpy(d + n - 16u, s + n - 16u, 16u);
     } else if (n >= 8u && n <= 16u) {
         memcpy(d, s, 8u);
         memcpy(d + n - 8u, s + n - 8u, 8u);
@@ -1158,6 +1468,19 @@ FP_FORCEINLINE void out_i32(Out* o, int v)
     else       { out_u32(o, (u32)v); }
 }
 
+/* Write an exact 1..4 byte register mask without a runtime-length memcpy. */
+FP_FORCEINLINE void fp_copy_mask(char* d, const char* s, u32 n)
+{
+    if (n == 4u) {
+        memcpy(d, s, 4u);
+    } else if (n >= 2u) {
+        memcpy(d, s, 2u);
+        memcpy(d + n - 2u, s + n - 2u, 2u);
+    } else if (n) {
+        d[0] = s[0];
+    }
+}
+
 /* Emit " reg[idx].mask = _v.mask; }\n" for the common unconditional store.
  * The common path formats the whole store through one capacity check; a
  * near-full buffer falls back to the piecewise appends to keep exact overflow
@@ -1197,9 +1520,9 @@ FP_FORCEINLINE void fp_store_uncond(Out* o, char reg_c, u32 idx,
         d[0] = ds[0]; d[1] = ds[1]; d += 2;
     }
     d[0] = ']'; d[1] = '.'; d += 2;
-    memcpy(d, mstr, mlen); d += mlen;
+    fp_copy_mask(d, mstr, mlen); d += mlen;
     memcpy(d, " = _v.", 6u); d += 6;
-    memcpy(d, mstr, mlen); d += mlen;
+    fp_copy_mask(d, mstr, mlen); d += mlen;
     d[0] = ';'; d[1] = ' '; d[2] = '}'; d[3] = '\n';
     o->len = len + total;
 }
@@ -1242,9 +1565,9 @@ FP_FORCEINLINE void fp_finish_uncond(Out* o, u32 res_scale, int sat,
     }
     char* d = o->p + len;
     *d++ = ')';
-    if (slen) { memcpy(d, fp_scale_txt[res_scale], slen); d += slen; }
+    if (slen) { memcpy(d, fp_scale_txt[res_scale], 6u); d += 6u; }
     *d++ = ';';
-    if (sat) { memcpy(d, sat_txt, satlen); d += satlen; }
+    if (sat) { memcpy(d, sat_txt, sizeof(sat_txt) - 1u); d += sizeof(sat_txt) - 1u; }
     *d++ = ' ';
     *d++ = reg_c;
     *d++ = '[';
@@ -1254,9 +1577,9 @@ FP_FORCEINLINE void fp_finish_uncond(Out* o, u32 res_scale, int sat,
         d[0] = ds[0]; d[1] = ds[1]; d += 2;
     }
     d[0] = ']'; d[1] = '.'; d += 2;
-    memcpy(d, mstr, mlen); d += mlen;
+    fp_copy_mask(d, mstr, mlen); d += mlen;
     memcpy(d, " = _v.", 6u); d += 6;
-    memcpy(d, mstr, mlen); d += mlen;
+    fp_copy_mask(d, mstr, mlen); d += mlen;
     d[0] = ';'; d[1] = ' '; d[2] = '}'; d[3] = '\n';
     o->len = len + total;
 }
@@ -1268,7 +1591,7 @@ typedef struct {
     u8 half;
     u8 negate;
     u8 abs;
-    char swz[4];    /* e.g. "xyzw" */
+    u8 swz_idx;     /* index into fp_swz_tab */
 } Src;
 
 /* Four-character swizzle strings indexed by SRC swizzle bits 9..16. */
@@ -1309,12 +1632,12 @@ static const char fp_swz_tab[256][5] = {
 
 FP_FORCEINLINE void decode_src(u32 w, u32 abs_bit, Src* s)
 {
-    s->type   = w & FP_REG_TYPE_MASK;
-    s->index  = (w & FP_SRC_REG_MASK)  >> FP_SRC_REG_SHIFT;
-    s->half   = (w & FP_SRC_HALF) ? 1u : 0u;
-    s->negate = (w & FP_SRC_NEGATE) ? 1u : 0u;
-    s->abs    = abs_bit ? 1u : 0u;
-    memcpy(s->swz, fp_swz_tab[(w >> FP_SRC_SWZ_SHIFT) & 0xFFu], 4u);
+    s->type    = w & FP_REG_TYPE_MASK;
+    s->index   = (w & FP_SRC_REG_MASK)  >> FP_SRC_REG_SHIFT;
+    s->half    = (w & FP_SRC_HALF) ? 1u : 0u;
+    s->negate  = (w & FP_SRC_NEGATE) ? 1u : 0u;
+    s->abs     = abs_bit ? 1u : 0u;
+    s->swz_idx = (u8)((w >> FP_SRC_SWZ_SHIFT) & 0xFFu);
 }
 
 #define FP_RETURN_INPUT_LITERAL(lit) \
@@ -1380,11 +1703,11 @@ FP_FORCEINLINE u32 fmt_src_fast(const Src* s, const char* input_text, u32 input_
         }
         *d++ = ']';
     } else if (s->type == FP_REG_TYPE_INPUT) {
-        memcpy(d, input_text, input_len);
+        fp_copy_inline(d, input_text, input_len);
         d += input_len;
     } else { /* CONST */
         if (const_text) {
-            memcpy(d, const_text, const_len);
+            fp_copy_inline(d, const_text, const_len);
             d += const_len;
         } else {
             memcpy(d, "float4(0,0,0,0)", 15u);
@@ -1393,8 +1716,11 @@ FP_FORCEINLINE u32 fmt_src_fast(const Src* s, const char* input_text, u32 input_
     }
     *d++ = ')';
     *d++ = '.';
-    memcpy(d, s->swz, 4u);
-    d += 4;
+    {
+        const char* sw = fp_swz_tab[s->swz_idx];
+        d[0] = sw[0]; d[1] = sw[1]; d[2] = sw[2]; d[3] = sw[3];
+        d += 4;
+    }
     if (s->abs)    *d++ = ')';
     if (s->negate) *d++ = ')';
     return (u32)(d - buf);
@@ -1628,15 +1954,12 @@ static int rsx_fp_decompile_internal(
                 off += 16;
                 buffered_constant_count++;
             } else if (off + 16 <= max_bytes) {
-                const fp_words16 cw = fp_read_words16_fast(ucode + off);
-                const u32 c0 = fp_sanitize_constant_word(cw.w0);
-                const u32 c1 = fp_sanitize_constant_word(cw.w1);
-                const u32 c2 = fp_sanitize_constant_word(cw.w2);
-                const u32 c3 = fp_sanitize_constant_word(cw.w3);
-                memcpy(&k[0], &c0, 4);
-                memcpy(&k[1], &c1, 4);
-                memcpy(&k[2], &c2, 4);
-                memcpy(&k[3], &c3, 4);
+                const fp_words16 cw = fp_sanitize_words16(
+                    fp_read_words16_fast(ucode + off));
+                memcpy(&k[0], &cw.w0, 4);
+                memcpy(&k[1], &cw.w1, 4);
+                memcpy(&k[2], &cw.w2, 4);
+                memcpy(&k[3], &cw.w3, 4);
                 off += 16;
             } else {
                 k[0] = 0; k[1] = 0; k[2] = 0; k[3] = 0;
@@ -2565,6 +2888,39 @@ static inline int fp_fmt_inv_pow2_g9(char* dst, u32 d)
     return (int)(e - dst);
 }
 
+/* Exact %.9g of 1.0/(double)d for every non-zero u32 d, avoiding snprintf
+ * in the per-draw unnorm-texture path. Uses the same exact rounding/emitter
+ * helpers as the general finite-float formatter above. */
+static int fp_fmt_recip_u32_g9(char* dst, u32 d)
+{
+    if (!d) return -1;
+    const double v = 1.0 / (double)d;
+    u64 bits;
+    memcpy(&bits, &v, 8u);
+    const u32 exp_bits = (u32)((bits >> 52) & 0x7FFu);
+    const u64 mant = bits & ((1ull << 52) - 1ull);
+    if (exp_bits == 0u || exp_bits == 0x7FFu)
+        return -1;
+    const u64 sig = mant | (1ull << 52);
+    const int e = (int)exp_bits - 1075;
+    const int p2 = e + (int)fp_bitlen_u64(sig) - 1;
+    int E = fp_log10_floor_approx(p2);
+    u64 q = 0;
+    int ok = 0;
+    for (int iter = 0; iter < 4; iter++) {
+        u64 qq;
+        if (fp_round_scaled_u64(sig, e, 8 - E, &qq) != 0)
+            return -1;
+        if (qq >= fp_pow10_u64[9]) { E++; continue; }
+        if (qq < fp_pow10_u64[8]) { E--; continue; }
+        q = qq;
+        ok = 1;
+        break;
+    }
+    if (!ok) return -1;
+    return fp_emit_g_from_q(dst, q, 9u, E, 0);
+}
+
 FP_COLD_NOINLINE static u32 fp_format_unnorm_scale_slow(
     char* scale, u32 cap, u32 w, u32 h)
 {
@@ -2623,18 +2979,20 @@ int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
         /* The scale suffix is invariant for every sample site of this unit. */
         char scale[80];
         char sw[24], sh[24];
-        const int lw = fp_fmt_inv_pow2_g9(sw, w);
-        const int lh = fp_fmt_inv_pow2_g9(sh, h);
+        int lw = fp_fmt_inv_pow2_g9(sw, w);
+        int lh = fp_fmt_inv_pow2_g9(sh, h);
+        if (FP_UNLIKELY(lw <= 0)) lw = fp_fmt_recip_u32_g9(sw, w);
+        if (FP_UNLIKELY(lh <= 0)) lh = fp_fmt_recip_u32_g9(sh, h);
         u32 slen;
         if (lw > 0 && lh > 0) {
             char* s = scale;
             memcpy(s, " * float2(", 10u);
             s += 10u;
-            memcpy(s, sw, (size_t)lw);
+            fp_copy_inline(s, sw, (u32)lw);
             s += lw;
             *s++ = ',';
             *s++ = ' ';
-            memcpy(s, sh, (size_t)lh);
+            fp_copy_inline(s, sh, (u32)lh);
             s += lh;
             *s++ = ')';
             *s = '\0';

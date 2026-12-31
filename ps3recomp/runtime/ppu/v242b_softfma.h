@@ -7,16 +7,41 @@
  *               truncation composes, so the plain (float)(p + c) is already exact there (fast path).
  *   v242b_fma:  double, exact integer arithmetic (106-bit product, 128-bit aligned sum with sticky, round-to-odd to
  *               63 bits, then rounded to 53 bits in the MXCSR rounding mode; subnormal / overflow per mode).
+ * AArch64 always has hardware FMA: the same API is implemented directly with the FPCR rounding/FZ controls
+ * (there is no MXCSR; v242b__getcsr/v242b__setcsr translate between the two register layouts). When the x86
+ * build does enable FMA (-mfma / __FMA__), the hardware instruction is used directly as well.
  * Verified bit-for-bit against vfmadd under RN/RZ/RU/RD (+FTZ/DAZ) by tools/v242b_fmatest.c (bench job 980).
  * NaN inputs: a quiet NaN comes back (payload choice may differ from the hardware's operand order). */
 #ifndef V242B_SOFTFMA_H
 #define V242B_SOFTFMA_H
 #include <stdint.h>
 #include <string.h>
-#include <emmintrin.h>
-#include <xmmintrin.h>
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+#  define V242B_ARM64 1
+#else
+#  define V242B_ARM64 0
+#endif
+
 #if defined(_MSC_VER)
 #  include <intrin.h>
+#  if V242B_ARM64 && !defined(__clang__)
+#    include <arm64intr.h>
+#    include <math.h>
+#  endif
+#endif
+
+#if V242B_ARM64
+#  define V242B_HW_FMA 0
+#else
+#  include <emmintrin.h>
+#  include <xmmintrin.h>
+#  if defined(__FMA__) && (defined(__GNUC__) || defined(__clang__))
+#    include <immintrin.h>
+#    define V242B_HW_FMA 1
+#  else
+#    define V242B_HW_FMA 0
+#  endif
 #endif
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -46,90 +71,222 @@
 #  define V242B_UNLIKELY(x) (x)
 #endif
 
+#if V242B_ARM64
+static V242B_ALWAYS_INLINE uint64_t v242b__read_fpcr(void)
+{
+#  if defined(__GNUC__) || defined(__clang__)
+    uint64_t v;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(v));
+    return v;
+#  else
+    return (uint64_t)_ReadStatusReg(ARM64_FPCR);
+#  endif
+}
+static V242B_ALWAYS_INLINE void v242b__write_fpcr(uint64_t v)
+{
+#  if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("msr fpcr, %0" :: "r"(v));
+#  else
+    _WriteStatusReg(ARM64_FPCR, (__int64)v);
+#  endif
+}
+static V242B_ALWAYS_INLINE uint64_t v242b__read_fpsr(void)
+{
+#  if defined(__GNUC__) || defined(__clang__)
+    uint64_t v;
+    __asm__ volatile("mrs %0, fpsr" : "=r"(v));
+    return v;
+#  else
+    return (uint64_t)_ReadStatusReg(ARM64_FPSR);
+#  endif
+}
+static V242B_ALWAYS_INLINE void v242b__write_fpsr(uint64_t v)
+{
+#  if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("msr fpsr, %0" :: "r"(v));
+#  else
+    _WriteStatusReg(ARM64_FPSR, (__int64)v);
+#  endif
+}
 
+/* MXCSR <-> FPCR: x86 RC is RN=0, RD=1, RU=2, RZ=3; AArch64 RMode is RN=0, RP=1, RM=2, RZ=3.
+ * The two non-RZ directed modes swap their 2-bit codes. FZ in FPCR flushes inputs and outputs
+ * (the combined DAZ|FTZ behaviour), so it maps to both bits of the MXCSR view. */
 static V242B_ALWAYS_INLINE unsigned v242b__getcsr(void)
 {
-#if defined(_MSC_VER)
-    return _mm_getcsr();
+    const uint64_t fpcr = v242b__read_fpcr();
+    const unsigned rm = (unsigned)((fpcr >> 22) & 3u);
+    const unsigned rc = ((rm & 1u) << 1) | ((rm >> 1) & 1u);
+    unsigned csr = rc << 13;
+    if (fpcr & (1ull << 24)) csr |= 0x8000u | 0x0040u;   /* FZ -> FTZ | DAZ */
+    const unsigned af = (unsigned)(v242b__read_fpsr() & 0xFFu);
+    csr |= (af & 0x01u) ? (1u << 0) : 0u;   /* IOC -> IE */
+    csr |= (af & 0x80u) ? (1u << 1) : 0u;   /* IDC -> DE */
+    csr |= (af & 0x02u) ? (1u << 2) : 0u;   /* DZC -> ZE */
+    csr |= (af & 0x04u) ? (1u << 3) : 0u;   /* OFC -> OE */
+    csr |= (af & 0x08u) ? (1u << 4) : 0u;   /* UFC -> UE */
+    csr |= (af & 0x10u) ? (1u << 5) : 0u;   /* IXC -> PE */
+    return csr;
+}
+static V242B_ALWAYS_INLINE void v242b__setcsr(unsigned csr)
+{
+    uint64_t fpcr = v242b__read_fpcr();
+    const unsigned rc = (csr >> 13) & 3u;
+    const unsigned rm = ((rc & 1u) << 1) | ((rc >> 1) & 1u);
+    fpcr = (fpcr & ~(3ull << 22)) | ((uint64_t)rm << 22);
+    if (csr & 0x8040u) fpcr |= (1ull << 24); else fpcr &= ~(1ull << 24);
+    v242b__write_fpcr(fpcr);
+    uint64_t fpsr = v242b__read_fpsr() & ~0x9Full;
+    if (csr & (1u << 0)) fpsr |= 0x01u;
+    if (csr & (1u << 1)) fpsr |= 0x80u;
+    if (csr & (1u << 2)) fpsr |= 0x02u;
+    if (csr & (1u << 3)) fpsr |= 0x04u;
+    if (csr & (1u << 4)) fpsr |= 0x08u;
+    if (csr & (1u << 5)) fpsr |= 0x10u;
+    v242b__write_fpsr(fpsr);
+}
 #else
+static V242B_ALWAYS_INLINE unsigned v242b__getcsr(void)
+{
+#  if defined(_MSC_VER)
+    return _mm_getcsr();
+#  else
     unsigned csr;
     __asm__ volatile("stmxcsr %0" : "=m"(csr));
     return csr;
-#endif
+#  endif
 }
 
 static V242B_ALWAYS_INLINE void v242b__setcsr(unsigned csr)
 {
-#if defined(_MSC_VER)
+#  if defined(_MSC_VER)
     _mm_setcsr(csr);
-#else
+#  else
     __asm__ volatile("ldmxcsr %0" :: "m"(csr));
-#endif
+#  endif
 }
+#endif
+
+#if V242B_ARM64
+static V242B_ALWAYS_INLINE float v242b_fmaf(float a, float b, float c)
+{
+#  if defined(__GNUC__) || defined(__clang__)
+    float r;
+    __asm__ volatile("fmadd %s0, %s1, %s2, %s3"
+                     : "=w"(r) : "w"(a), "w"(b), "w"(c));
+    return r;
+#  else
+    return fmaf(a, b, c);
+#  endif
+}
+
+static V242B_ALWAYS_INLINE double v242b_fma(double a, double b, double c)
+{
+#  if defined(__GNUC__) || defined(__clang__)
+    double r;
+    __asm__ volatile("fmadd %d0, %d1, %d2, %d3"
+                     : "=w"(r) : "w"(a), "w"(b), "w"(c));
+    return r;
+#  else
+    return fma(a, b, c);
+#  endif
+}
+#else
+#if !V242B_HW_FMA
+static V242B_ALWAYS_INLINE int v242b__is_zero_pd(__m128d x)
+{
+    const __m128i b = _mm_castpd_si128(x);
+    const __m128i lo = _mm_shuffle_epi32(b, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m128i mag = _mm_and_si128(lo, _mm_set_epi32(0x7FFFFFFF, -1, 0x7FFFFFFF, -1));
+    return _mm_movemask_epi8(_mm_cmpeq_epi32(mag, _mm_setzero_si128())) == 0xFFFF;
+}
+#endif
 
 static V242B_ALWAYS_INLINE float v242b_fmaf(float a, float b, float c)
 {
+#if V242B_HW_FMA
+    return _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(a), _mm_set_ss(b), _mm_set_ss(c)));
+#else
     const unsigned csr = v242b__getcsr();
-#if !defined(_MSC_VER) && (defined(__GNUC__) || defined(__clang__))
+#  if !defined(_MSC_VER) && (defined(__GNUC__) || defined(__clang__))
     /* Tie the FP conversions to the MXCSR read so the compiler cannot hoist
      * them across an intervening _mm_setcsr / v242b__setcsr. */
     __asm__ volatile("" : "+x"(a), "+x"(b), "+x"(c) : "r"(csr));
-#endif
+#  endif
     /* conversions + product in the caller's mode: DAZ applies to the float inputs; the product is exact */
     const __m128d p  = _mm_mul_sd(_mm_cvtss_sd(_mm_setzero_pd(), _mm_set_ss(a)),
                                   _mm_cvtss_sd(_mm_setzero_pd(), _mm_set_ss(b)));
     const __m128d cd = _mm_cvtss_sd(_mm_setzero_pd(), _mm_set_ss(c));
     if ((csr & 0x6000u) == 0x6000u)   /* RZ: RZ_float(RZ_double(x)) == RZ_float(x) */
         return _mm_cvtss_f32(_mm_cvtsd_ss(_mm_setzero_ps(), _mm_add_sd(p, cd)));
-#if !defined(_MSC_VER) && (defined(__GNUC__) || defined(__clang__))
-    /* Round-to-odd: do the add in RZ as one ordered asm block so the compiler
-     * cannot move it across the MXCSR mode switches, then restore the caller's
-     * mode in a block that also orders the final conversion after the restore. */
+#  if !defined(_MSC_VER) && (defined(__GNUC__) || defined(__clang__))
+    /* Round-to-odd: do the add in RZ and restore the caller's mode in one ordered
+     * block so the compiler cannot move the add or the final conversion across the
+     * MXCSR mode switches. */
     const unsigned rzcsr = (csr & ~0x603Fu) | 0x6000u;
     unsigned flags;
     __m128d s = p;
-    __asm__ volatile("ldmxcsr %2\n\taddsd %3, %0\n\tstmxcsr %1"
-                     : "+x"(s), "=m"(flags) : "m"(rzcsr), "x"(cd));
-    __asm__ volatile("ldmxcsr %1" : "+x"(s) : "m"(csr));
+    __asm__ volatile("ldmxcsr %2\n\t"
+                     "addsd %3, %0\n\t"
+                     "stmxcsr %1\n\t"
+                     "ldmxcsr %4"
+                     : "+x"(s), "=&m"(flags)
+                     : "m"(rzcsr), "x"(cd), "m"(csr));
     if (flags & 0x20u) s = _mm_castsi128_pd(_mm_or_si128(_mm_castpd_si128(s), _mm_cvtsi32_si128(1)));
     /* RD: the RZ add produced +0 for an exact cancellation / opposite-sign zeros;
      * IEEE FMA in RD returns -0 there unless both product and c are +0. */
-    if (V242B_UNLIKELY((csr & 0x6000u) == 0x2000u &&
-                          _mm_cvtsd_f64(s) == 0.0)) {
+    if (V242B_UNLIKELY((csr & 0x6000u) == 0x2000u && v242b__is_zero_pd(s))) {
         const __m128i sign = _mm_and_si128(
             _mm_or_si128(_mm_castpd_si128(p), _mm_castpd_si128(cd)),
             _mm_set_epi64x(0, (long long)0x8000000000000000ULL));
         s = _mm_castsi128_pd(sign);
     }
     return _mm_cvtss_f32(_mm_cvtsd_ss(_mm_setzero_ps(), s));
-#else
+#  else
     v242b__setcsr((csr & ~0x603Fu) | 0x6000u);   /* toward zero, flags cleared */
     __m128d s = _mm_add_sd(p, cd);
     V242B_BARRIER(s);
     const unsigned inexact = v242b__getcsr() & 0x20u;
     v242b__setcsr(csr);
     if (inexact) s = _mm_castsi128_pd(_mm_or_si128(_mm_castpd_si128(s), _mm_cvtsi32_si128(1)));
-    if (V242B_UNLIKELY((csr & 0x6000u) == 0x2000u &&
-                          _mm_cvtsd_f64(s) == 0.0)) {
+    if (V242B_UNLIKELY((csr & 0x6000u) == 0x2000u && v242b__is_zero_pd(s))) {
         const __m128i sign = _mm_and_si128(
             _mm_or_si128(_mm_castpd_si128(p), _mm_castpd_si128(cd)),
             _mm_set_epi64x(0, (long long)0x8000000000000000ULL));
         s = _mm_castsi128_pd(sign);
     }
     return _mm_cvtss_f32(_mm_cvtsd_ss(_mm_setzero_ps(), s));
+#  endif
 #endif
 }
 
+#if !V242B_HW_FMA
 static V242B_ALWAYS_INLINE int v242b__clz64(uint64_t x)
 {
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long i;
+    _BitScanReverse64(&i, x);
+    return 63 - (int)i;
+#else
     return __builtin_clzll(x);
+#endif
 }
 
 static V242B_ALWAYS_INLINE int v242b__clz128(unsigned __int128 x)
 {
     const uint64_t hi = (uint64_t)(x >> 64);
-    if (V242B_LIKELY(hi != 0)) return __builtin_clzll(hi);
-    return 64 + __builtin_clzll((uint64_t)x);
+    if (V242B_LIKELY(hi != 0)) return v242b__clz64(hi);
+    return 64 + v242b__clz64((uint64_t)x);
+}
+
+/* Branchless final rounding step shared by the normal and subnormal paths. */
+static V242B_ALWAYS_INLINE uint64_t v242b__round_inc(unsigned rc, unsigned sign,
+                                                     uint64_t rem, uint64_t half, uint64_t q)
+{
+    const int is_rn = (rc == 0u);
+    const int rn_up = (rem > half) | ((rem == half) & (int)(q & 1u));
+    const int directed_up = (rem != 0u) & (int)((rc != 3u) & ((rc == 2u) ^ (sign != 0u)));
+    return (uint64_t)(is_rn ? rn_up : directed_up);
 }
 
 static V242B_NOINL double v242b__fma_special(double a, double b, double c)
@@ -145,7 +302,14 @@ static V242B_NOINL double v242b__fma_special(double a, double b, double c)
     const __m128d p = _mm_mul_sd(_mm_set_sd(a), _mm_set_sd(b));
     return _mm_cvtsd_f64(_mm_add_sd(p, _mm_set_sd(c)));
 }
+#endif
 
+#if V242B_HW_FMA
+static V242B_ALWAYS_INLINE double v242b_fma(double a, double b, double c)
+{
+    return _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c)));
+}
+#else
 static V242B_NOINL double v242b_fma(double a, double b, double c)
 {
     const unsigned csr = v242b__getcsr();
@@ -222,11 +386,7 @@ static V242B_NOINL double v242b_fma(double a, double b, double c)
       if (V242B_LIKELY(x >= -1022)) {
           /* Normal result: fixed 10-bit drop, constant shifts. */
           Q = M >> 10; rem = M & 0x3FFu; half = 0x200u;
-          int up;
-          if (rc == 0) up = rem > half || (rem == half && (Q & 1));
-          else if (rc == 3) up = 0;
-          else up = rem && ((rc == 2) ^ (sign != 0));
-          Q += (uint64_t)up;
+          Q += v242b__round_inc(rc, sign, rem, half, Q);
           int xe = x;
           if (V242B_UNLIKELY(Q >> 53)) { Q >>= 1; xe++; }
           uint64_t bits;
@@ -241,11 +401,7 @@ static V242B_NOINL double v242b_fma(double a, double b, double c)
       int shift = 10 + (-1022 - x);
       if (shift >= 64) { Q = 0; rem = 1; half = 2; /* nonzero, below half */ }
       else { Q = M >> shift; rem = M & ((1ull << shift) - 1); half = 1ull << (shift - 1); }
-      int up;
-      if (rc == 0) up = rem > half || (rem == half && (Q & 1));
-      else if (rc == 3) up = 0;
-      else up = rem && ((rc == 2) ^ (sign != 0));
-      Q += (uint64_t)up;
+      Q += v242b__round_inc(rc, sign, rem, half, Q);
       if (V242B_UNLIKELY((csr & 0x8000u) != 0)) {
           /* FTZ: flush tiny results to signed zero. Hardware checks tininess
            * on the 53-bit significand normalized at the minimum exponent, so a
@@ -265,4 +421,6 @@ static V242B_NOINL double v242b_fma(double a, double b, double c)
       return r;
     }
 }
+#endif
+#endif
 #endif

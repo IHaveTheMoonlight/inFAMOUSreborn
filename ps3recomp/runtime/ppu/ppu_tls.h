@@ -13,15 +13,30 @@
  * the qualifier existed do not define it at all, so the scaffold has to carry
  * its own reachable definition or it fails to build against exactly those
  * (older, not yet re-lifted) titles.
+ *
+ * Per-platform spelling (all are the native, guard-free TLS model so a read
+ * compiles to a single TP-relative load/store):
+ *   - MSVC / clang-cl: __declspec(thread). clang-cl additionally needs
+ *     require_constant_initialization in C++ or it emits an on-demand TLS-init
+ *     guard in front of every access to an extern thread-local (v181).
+ *   - ELF (Linux/BSD) GCC/Clang: __thread with initial-exec, which resolves the
+ *     offset from the thread pointer instead of calling __tls_get_addr from
+ *     -fPIC lifted code. The runtime/executable is statically linked, so IE is
+ *     safe; layout is unchanged.
+ *   - macOS (Mach-O): __thread uses the native TLV access; tls_model is ELF-only
+ *     and is deliberately not applied.
+ *   - Windows clang (gnu target): __declspec(thread) selects native TLS rather
+ *     than emutls. MinGW GCC keeps __thread (native TLS where supported).
+ *   - Everything else: GNU __thread, the baseline accepted by GCC/Clang.
  */
 #ifndef PS3RECOMP_PPU_TLS_H
 #define PS3RECOMP_PPU_TLS_H
 
 #ifndef PPU_THREAD_LOCAL
-#  if defined(_MSC_VER) && defined(__clang__) && defined(__cplusplus)
-     /* v181: clang-cl (MSVC >= 19.25 compat) puts an on-demand TLS-init guard (__tls_guard test + call) in front of
-      * EVERY access to an extern thread-local -- ~200k sites in the lifted PPU code (the g_trampoline_fn drain after
-      * each call). require_constant_initialization tells it the object needs no dynamic init (clang ENFORCES that
+#  if defined(_WIN32) && defined(__clang__) && defined(__cplusplus)
+     /* v181: clang-cl / clang Windows (MSVC >= 19.25 compat) puts an on-demand TLS-init guard (__tls_guard test + call) in
+      * front of EVERY access to an extern thread-local -- ~200k sites in the lifted PPU code (the g_trampoline_fn drain
+      * after each call). require_constant_initialization tells it the object needs no dynamic init (clang ENFORCES that
       * at every definition: a non-constant initializer is a compile error), so the guard goes. C ignores it. */
 #    define PPU_THREAD_LOCAL __attribute__((require_constant_initialization)) __declspec(thread)
 #  elif defined(_MSC_VER)
@@ -31,6 +46,10 @@
       * pointer directly instead of emitting a general-dynamic __tls_get_addr
       * call on every hot read in -fPIC builds. Layout is unchanged. */
 #    define PPU_THREAD_LOCAL __thread __attribute__((tls_model("initial-exec")))
+#  elif defined(_WIN32) && defined(__clang__)
+#    define PPU_THREAD_LOCAL __declspec(thread)
+#  elif defined(__APPLE__) && (defined(__GNUC__) || defined(__clang__))
+#    define PPU_THREAD_LOCAL __thread
 #  else
 #    define PPU_THREAD_LOCAL __thread
 #  endif

@@ -57,6 +57,11 @@ extern "C" { PpuStoreObserver g_ppu_store_observer = {}; }
 #  define PS3L_NOINLINE
 #  define PS3L_COLD
 #endif
+#if defined(__GNUC__) || defined(__clang__)
+#  define PS3L_PREFETCH_W(p) __builtin_prefetch((const void*)(p), 1, 3)
+#else
+#  define PS3L_PREFETCH_W(p) ((void)0)
+#endif
 
 /* Resolve the GUEST function on the host stack (closest lifted entry below
  * each frame) -- the same trick the [BLOCK] profiler uses. */
@@ -2454,11 +2459,12 @@ static uint32_t  g_fn_count = 0;
 #define ICF_SETS     (1u << ICF_SET_BITS)
 #define ICF_N        (ICF_SETS * 2u)
 alignas(64) static uint64_t s_icf[ICF_N];
+static int s_icf_used = 0;   /* set (release) before the first front-cache entry is stored */
 static inline uint32_t icf_set_base(uint32_t a)
 {
     return ((a * 2654435761u) >> (32 - ICF_SET_BITS)) << 1;
 }
-static inline void ppu_register_function_impl(uint32_t a, ppu_fn fn)
+static inline void icf_clear_for(uint32_t a)
 {
     const uint32_t sb = icf_set_base(a);
     /* v221B: never shadow a (re-)registration. During bulk boot registration
@@ -2467,7 +2473,16 @@ static inline void ppu_register_function_impl(uint32_t a, ppu_fn fn)
         __atomic_store_n(&s_icf[sb], 0ull, __ATOMIC_RELEASE);
     if (__atomic_load_n(&s_icf[sb + 1u], __ATOMIC_RELAXED) != 0ull)
         __atomic_store_n(&s_icf[sb + 1u], 0ull, __ATOMIC_RELEASE);
-    const uint32_t start = (a * 2654435761u) & PPU_HASH_MASK;
+}
+static PS3L_NOINLINE PS3L_COLD void ppu_fn_table_full(uint32_t a)
+{
+    static int warned = 0;
+    if ((warned < 4 && warned++ < 4))
+        fprintf(stderr, "[ppu] function table full (%u/%u) -- raise PPU_HASH_BITS; "
+                "0x%08X dropped\n", g_fn_count, (unsigned)PPU_HASH_SIZE, a);
+}
+static inline void ppu_fn_insert(uint32_t a, ppu_fn fn, uint32_t start)
+{
     uint32_t i = start;
     /* Bounded probe: never loop past the whole table. A full table (function
      * count >= PPU_HASH_SIZE) would otherwise spin forever here at startup. */
@@ -2476,12 +2491,15 @@ static inline void ppu_register_function_impl(uint32_t a, ppu_fn fn)
         if (slot.fn == nullptr) { slot.addr = a; slot.fn = fn; g_fn_count++; return; }
         if (slot.addr == a) { slot.fn = fn; return; }   /* overwrite */
         i = (i + 1u) & PPU_HASH_MASK;
-        if (__builtin_expect(i == start, 0)) break;
+        if (__builtin_expect(i == start, 0)) { ppu_fn_table_full(a); return; }
     }
-    static int warned = 0;
-    if ((warned < 4 && warned++ < 4))
-        fprintf(stderr, "[ppu] function table full (%u/%u) -- raise PPU_HASH_BITS; "
-                "0x%08X dropped\n", g_fn_count, (unsigned)PPU_HASH_SIZE, a);
+}
+static inline void ppu_register_function_impl(uint32_t a, ppu_fn fn)
+{
+    const uint32_t h = a * 2654435761u;
+    if (__atomic_load_n(&s_icf_used, __ATOMIC_RELAXED) != 0)
+        icf_clear_for(a);
+    ppu_fn_insert(a, fn, h & PPU_HASH_MASK);
 }
 extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
 {
@@ -2563,9 +2581,28 @@ extern "C" void ppu_recomp_register(void)
 {
     const func_entry* const tbl = function_table;
     const uint64_t n = function_table_count;
-    for (uint64_t i = 0; i < n; i++) {
-        const func_entry& e = tbl[i];
-        ppu_register_function_impl((uint32_t)e.addr, e.func);
+    if (__builtin_expect(__atomic_load_n(&s_icf_used, __ATOMIC_ACQUIRE) == 0, 1)) {
+        /* Bulk boot registration: the ICALL_FC front cache is still empty, so
+         * skip its 2x64KB probe/clear traffic entirely and prefetch the next
+         * hash slot (the 4MB function table is the cold part of this loop). */
+        for (uint64_t i = 0; i < n; i++) {
+            const func_entry& e = tbl[i];
+            const uint32_t a = (uint32_t)e.addr;
+            if (i + 1 < n) {
+                const uint32_t na = (uint32_t)tbl[i + 1].addr;
+                PS3L_PREFETCH_W(&g_fn_tab[(na * 2654435761u) & PPU_HASH_MASK]);
+            }
+            ppu_fn_insert(a, e.func, (a * 2654435761u) & PPU_HASH_MASK);
+        }
+        /* If a cache miss populated the front cache concurrently, conservatively
+         * invalidate the sets we just registered (not expected during boot). */
+        if (__builtin_expect(__atomic_load_n(&s_icf_used, __ATOMIC_ACQUIRE) != 0, 0))
+            for (uint64_t i = 0; i < n; i++) icf_clear_for((uint32_t)tbl[i].addr);
+    } else {
+        for (uint64_t i = 0; i < n; i++) {
+            const func_entry& e = tbl[i];
+            ppu_register_function_impl((uint32_t)e.addr, e.func);
+        }
     }
     /* Override the mis-lifted optimized memmove with a correct native one. */
     if (getenv("YDKJ_MEMFIX")) {
@@ -3227,6 +3264,7 @@ static ppu_fn icf_lookup_miss(uint32_t a, uint32_t sb)
             if ((uint32_t)e0 == a || e0 == 0ull)      slot = sb;
             else if ((uint32_t)e1 == a || e1 == 0ull) slot = sb + 1u;
             else                                      slot = sb + (uint32_t)(m & 1u);
+            __atomic_store_n(&s_icf_used, 1, __ATOMIC_RELEASE);
             __atomic_store_n(&s_icf[slot], ent, __ATOMIC_RELEASE);
         }
     }
@@ -4865,6 +4903,45 @@ static inline uint32_t sc_resolve_host_cached(void* ra)
 }
 
 extern "C" uint32_t ps3_mmapper_block_size(uint32_t mem_id);
+/* Cold lv2-syscall diagnostics, outlined from lv2_syscall_slow so its hot
+ * dispatch frame stays small and free of linear function_table scans. */
+static PS3L_NOINLINE PS3L_COLD uint32_t ps3_guest_func_below(uintptr_t tgt, uintptr_t* off_out)
+{
+    uint32_t bg = 0; uintptr_t bh = 0;
+    for (uint64_t k = 0; k < function_table_count; k++) {
+        uintptr_t h = (uintptr_t)function_table[k].func;
+        if (h <= tgt && h > bh) { bh = h; bg = function_table[k].addr; }
+    }
+    if (off_out) *off_out = tgt - bh;
+    return bg;
+}
+static PS3L_NOINLINE PS3L_COLD void sc_worker_trace(ppu_context* ctx, uint64_t num)
+{
+    static int _n = 0;
+    if (_n < 200 && _n++ < 200)
+        fprintf(stderr,"[WORKERSC tid=%llu #%d] syscall %llu r3=%08X r4=%08X r5=%08X r6=%08X\n",
+                (unsigned long long)ctx->thread_id,_n,(unsigned long long)num,
+                (uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],
+                (uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6]);
+}
+static PS3L_NOINLINE PS3L_COLD void sc_flag100_log(ppu_context* ctx, void* ra)
+{
+    static int _s = 0;
+    if (_s < 3 && _s++ < 3) {
+        uintptr_t off = 0; const uint32_t bg = ps3_guest_func_below((uintptr_t)ra, &off);
+        fprintf(stderr,"[sc-caller] flag=100 syscall from func_%08X+0x%llX (r5/mode=0x%08X r7/timeout=0x%08X lr=0x%08X)\n",
+                bg,(unsigned long long)off,(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[7],(uint32_t)ctx->lr);
+    }
+}
+static PS3L_NOINLINE PS3L_COLD void sc_port1_log(ppu_context* ctx, void* ra)
+{
+    static int _s = 0;
+    if (_s < 4 && _s++ < 4) {
+        uintptr_t off = 0; const uint32_t bg = ps3_guest_func_below((uintptr_t)ra, &off);
+        fprintf(stderr,"[sc-caller] port_send(port=1) from func_%08X+0x%llX data=0x%08X/0x%08X/0x%08X\n",
+                bg,(unsigned long long)off,(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6]);
+    }
+}
 static __attribute__((noinline)) void lv2_syscall_slow(ppu_context* ctx, void* caller_ra);
 
 extern "C" void lv2_syscall(ppu_context* ctx)
@@ -4935,29 +5012,18 @@ static __attribute__((noinline)) void lv2_syscall_slow(ppu_context* ctx, void* c
      * (tid=1) so we can see what it does AFTER receiving its q=1 event and why
      * it never registers handlers / loads assets. */
     { static int64_t ws=-2;
-      if(ws==-2){ const char* e=getenv("PS3_SCTRACE_TID"); ws=e?(int64_t)strtoul(e,0,0):-1; }
-      if(ws>=0 && ctx->thread_id==(uint64_t)ws){ static int _n=0; if((_n < 200 && _n++ < 200))
-        fprintf(stderr,"[WORKERSC tid=%llu #%d] syscall %llu r3=%08X r4=%08X r5=%08X r6=%08X\n",
-          (unsigned long long)ctx->thread_id,_n,(unsigned long long)num,
-          (uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],
-          (uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6]); } }
+      if(__builtin_expect(ws==-2, 0)){ const char* e=getenv("PS3_SCTRACE_TID"); ws=e?(int64_t)strtoul(e,0,0):-1; }
+      if(__builtin_expect(ws>=0 && ctx->thread_id==(uint64_t)ws, 0))
+        sc_worker_trace(ctx, num); }
     /* One-shot: resolve the guest function that makes the flag=100 spin syscall
      * (num=141 r3=0x64), so we can inspect its lifted arg setup (is mode=garbage a
      * lift bug or a real uninit-object field?). */
-    if (num==141 && (uint32_t)ctx->gpr[3]==0x64) { static int _s=0; if((_s < 3 && _s++ < 3)){
-        void* ra=__builtin_return_address(0);
-        uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
-        for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
-        fprintf(stderr,"[sc-caller] flag=100 syscall from func_%08X+0x%llX (r5/mode=0x%08X r7/timeout=0x%08X lr=0x%08X)\n",
-                bg,(unsigned long long)(tgt-bh),(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[7],(uint32_t)ctx->lr); } }
+    if (__builtin_expect(num==141 && (uint32_t)ctx->gpr[3]==0x64, 0))
+        sc_flag100_log(ctx, __builtin_return_address(0));
     /* Trace the port_send(port=1) sender (the cri kick): who sends it + the data
      * (data=0 seen -> is the decode-job payload null? a real uninit field?). */
-    if (num==138 && (uint32_t)ctx->gpr[3]==1) { static int _s=0; if((_s < 4 && _s++ < 4)){
-        void* ra=__builtin_return_address(0);
-        uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
-        for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
-        fprintf(stderr,"[sc-caller] port_send(port=1) from func_%08X+0x%llX data=0x%08X/0x%08X/0x%08X\n",
-                bg,(unsigned long long)(tgt-bh),(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6]); } }
+    if (__builtin_expect(num==138 && (uint32_t)ctx->gpr[3]==1, 0))
+        sc_port1_log(ctx, __builtin_return_address(0));
     switch (num) {
     case 352: {   /* sys_memory_get_user_memory_size(sys_memory_info_t* info)
                    * info = { u32 total_user_memory; u32 available_user_memory } */
@@ -5272,9 +5338,16 @@ static __attribute__((noinline)) void lv2_syscall_slow(ppu_context* ctx, void* c
  * their vaddrs and zero-fills BSS (memsz > filesz). Returns e_entry (an OPD
  * address) or 0 on error. Assumes vm_base is allocated large enough.
  * -----------------------------------------------------------------------*/
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__BYTE_ORDER__) && \
+    (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+static inline uint16_t be16(const uint8_t* p) { uint16_t v; memcpy(&v, p, 2); return __builtin_bswap16(v); }
+static inline uint32_t be32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return __builtin_bswap32(v); }
+static inline uint64_t be64(const uint8_t* p) { uint64_t v; memcpy(&v, p, 8); return __builtin_bswap64(v); }
+#else
 static inline uint16_t be16(const uint8_t* p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
 static inline uint32_t be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
 static inline uint64_t be64(const uint8_t* p) { return ((uint64_t)be32(p) << 32) | be32(p + 4); }
+#endif
 
 extern "C" uint32_t ppu_load_elf(const char* path)
 {

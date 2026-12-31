@@ -76,8 +76,9 @@ extern "C" {
 
 static PPU_FORCEINLINE void ppu_ops_set_ca_(ppu_context* ctx, uint32_t ca)
 {
-    ctx->xer = (ctx->xer & ~PPU_XER_CA) |
-               ((uint32_t)(ca != 0u) * PPU_XER_CA);
+    /* Bit-select (same as ppu_xer_set_ca): fewer ALU ops on GCC. */
+    uint32_t m = (uint32_t)0u - (uint32_t)(ca != 0u);
+    ctx->xer ^= (ctx->xer ^ m) & PPU_XER_CA;
 }
 
 static PPU_FORCEINLINE uint32_t ppu_ops_rotl32_(uint32_t v, uint32_t sh)
@@ -173,7 +174,7 @@ static PPU_MEM_NOINLINE PPU_OPS_UNUSED void ppu_ops_stvx_slow_(uint32_t ea, uint
     uint64_t raw[2];
     raw[0] = ps3_bswap64(lo);
     raw[1] = ps3_bswap64(hi);
-    if (PPU_MEM_UNLIKELY(spu_coh_is_reserved(ea))) {
+    if (PPU_MEM_UNLIKELY(ppu_mem_coh_is_(ea))) {
         spu_lockline_lock();
         memcpy(vm_ptr8(ea), raw, 16);
         spu_coh_notify_write(ea);
@@ -627,7 +628,7 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
 #define PPU_STVX(ctx, vs, ra, rb) do {                              \
     uint32_t _ea = (uint32_t)(((ra) ? (ctx)->gpr[ra] : 0) + (ctx)->gpr[rb]); \
     _ea &= ~0xFu;                                                   \
-    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 || spu_coh_is_reserved(_ea))) { \
+    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 || ppu_mem_coh_maybe_(_ea))) { \
         const u128* _src = &(ctx)->vr[vs];                          \
         ppu_ops_stvx_slow_(_ea, _src->_u64[0], _src->_u64[1]);      \
     } else {                                                        \
@@ -648,7 +649,7 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
 #define PPU_STVX(ctx, vs, ra, rb) do {                              \
     uint32_t _ea = (uint32_t)(((ra) ? (ctx)->gpr[ra] : 0) + (ctx)->gpr[rb]); \
     _ea &= ~0xFu;                                                   \
-    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 || spu_coh_is_reserved(_ea))) { \
+    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 || ppu_mem_coh_maybe_(_ea))) { \
         const u128* _src = &(ctx)->vr[vs];                          \
         ppu_ops_stvx_slow_(_ea, _src->_u64[0], _src->_u64[1]);      \
     } else {                                                        \
@@ -668,7 +669,7 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
 #define PPU_STVX(ctx, vs, ra, rb) do {                              \
     uint32_t _ea = (uint32_t)(((ra) ? (ctx)->gpr[ra] : 0) + (ctx)->gpr[rb]); \
     _ea &= ~0xFu;                                                   \
-    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 || spu_coh_is_reserved(_ea))) { \
+    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 || ppu_mem_coh_maybe_(_ea))) { \
         const u128* _src = &(ctx)->vr[vs];                          \
         ppu_ops_stvx_slow_(_ea, _src->_u64[0], _src->_u64[1]);      \
     } else {                                                        \

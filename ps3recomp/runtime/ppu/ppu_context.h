@@ -193,8 +193,10 @@ static PPU_FORCEINLINE int ppu_xer_get_ca(const ppu_context* ctx) { return (ctx-
 
 static PPU_FORCEINLINE void ppu_xer_set_ca(ppu_context* ctx, int ca)
 {
-    ctx->xer = (ctx->xer & ~PPU_XER_CA) |
-               ((uint32_t)(ca != 0) * PPU_XER_CA);
+    /* Bit-select: xor the CA bit with a full mask built from the predicate.
+     * GCC emits neg/sbb/xor/and/xor (no separate test/setne/shift/or). */
+    uint32_t m = (uint32_t)0u - (uint32_t)(ca != 0);
+    ctx->xer ^= (ctx->xer ^ m) & PPU_XER_CA;
 }
 
 static PPU_FORCEINLINE void ppu_xer_set_ov(ppu_context* ctx, int ov)

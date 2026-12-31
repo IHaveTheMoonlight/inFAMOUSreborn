@@ -69,6 +69,15 @@ typedef struct ppu__v16_tmp { uint64_t lo, hi; } __attribute__((aligned(16))) pp
 #    define PPU_V243_FORCEINLINE inline
 #  endif
 #endif
+#ifndef PPU_V243_NOINLINE
+#  if defined(_MSC_VER)
+#    define PPU_V243_NOINLINE __declspec(noinline)
+#  elif defined(__GNUC__) || defined(__clang__)
+#    define PPU_V243_NOINLINE __attribute__((noinline, cold))
+#  else
+#    define PPU_V243_NOINLINE
+#  endif
+#endif
 static PPU_V243_FORCEINLINE int ppu__v243a_pick(void) {
     int s = g_v243a_sel;
     if (PPU_V243_LIKELY(s == 3)) return 1;   /* default: lean always, no g_ab_phase load */
@@ -101,13 +110,22 @@ static PPU_V243_FORCEINLINE void ppu__st64L(uint8_t* PPU_V243_RESTRICT b, uint32
     if (PPU_V243_LIKELY(!(g_v243a_stflag[x >> 7] & 3u))) { uint64_t w = PPU_V243_BSWAP64(v); memcpy(b + x, &w, 8); return; }
     PPU_SLOW_W(64, x, v);
 }
-/* Copy src into a local only on the cold path so caller's register-cached __m128i _t does not escape into
- * PPU_SLOW_STVX, eliminating the hot-path stack spill + store-to-load forwarding reload. */
+/* Out-of-line cold half of stvx16: owns the 16-byte staging copy so neither the
+ * local buffer nor a stack-protector canary is materialised in the caller (the
+ * hot path then has no stack frame at all).  The two 64-bit halves are passed by
+ * value and preserve the raw source bytes on every host endianness. */
+static PPU_V243_NOINLINE void ppu__stvx16L_slow_(uint32_t x, uint64_t lo, uint64_t hi) {
+    ppu__v16_tmp_t tmp;
+    tmp.lo = lo;
+    tmp.hi = hi;
+    PPU_SLOW_STVX(x, &tmp);
+}
 static PPU_V243_FORCEINLINE void ppu__stvx16L(uint8_t* PPU_V243_RESTRICT b, uint32_t ea, const void* src) {
     uint32_t x = ea & ~0xFu;
     if (PPU_V243_LIKELY(!(g_v243a_stflag[x >> 7] & 3u))) { memcpy(b + x, src, 16); return; }
-    ppu__v16_tmp_t tmp;
-    memcpy(&tmp, src, 16);
-    PPU_SLOW_STVX(x, &tmp);
+    uint64_t lo, hi;
+    memcpy(&lo, src, 8);
+    memcpy(&hi, (const uint8_t*)src + 8, 8);
+    ppu__stvx16L_slow_(x, lo, hi);
 }
 /* ---- end v243A block ---- */

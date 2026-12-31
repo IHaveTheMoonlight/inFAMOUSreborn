@@ -463,16 +463,14 @@ static inline uint64_t fs_hash_path(const char* s, size_t len)
         rem -= 8;
     }
     if (rem > 0) {
+        /* One overlapping final word for len >= 8: every byte stays inside
+         * [s, s+len), so the byte-at-a-time tail switch disappears. */
         uint64_t tail = 0;
-        switch (rem) {
-        case 7: tail |= (uint64_t)p[6] << 48; /* fall through */
-        case 6: tail |= (uint64_t)p[5] << 40; /* fall through */
-        case 5: tail |= (uint64_t)p[4] << 32; /* fall through */
-        case 4: tail |= (uint64_t)p[3] << 24; /* fall through */
-        case 3: tail |= (uint64_t)p[2] << 16; /* fall through */
-        case 2: tail |= (uint64_t)p[1] << 8;  /* fall through */
-        case 1: tail |= (uint64_t)p[0];       break;
-        default: break;
+        if (len >= 8) {
+            memcpy(&tail, (const unsigned char*)s + (len - 8), 8);
+        } else {
+            for (size_t i = 0; i < rem; i++)
+                tail |= (uint64_t)p[i] << (i * 8);
         }
         h = (h ^ tail) * 0x94D049BB133111EBULL;
     }
@@ -480,6 +478,53 @@ static inline uint64_t fs_hash_path(const char* s, size_t len)
     h *= 0xD6E8FEB86659FD93ULL;
     h ^= h >> 32;
     return h;
+}
+
+/* Length-known inline compare/copy: the cache hot paths validate and copy
+ * paths whose length is already part of the key, so avoiding libc calls
+ * removes argument spills and stack frames without any over-read. */
+static inline int fs_memeq_(const void* a, const void* b, size_t n)
+{
+    const unsigned char* x = (const unsigned char*)a;
+    const unsigned char* y = (const unsigned char*)b;
+    size_t i = 0;
+    if (n >= 8) {
+        for (; i + 8 <= n; i += 8) {
+            uint64_t u, v;
+            memcpy(&u, x + i, 8);
+            memcpy(&v, y + i, 8);
+            if (u != v) return 0;
+        }
+        if (i < n) {
+            uint64_t u, v;
+            memcpy(&u, x + n - 8, 8);
+            memcpy(&v, y + n - 8, 8);
+            return u == v;
+        }
+        return 1;
+    }
+    for (; i < n; i++)
+        if (x[i] != y[i]) return 0;
+    return 1;
+}
+
+static inline void fs_path_copy_(char* dst, const char* src, size_t n)
+{
+    size_t i = 0;
+    if (n >= 8) {
+        for (; i + 8 <= n; i += 8) {
+            uint64_t w;
+            memcpy(&w, src + i, 8);
+            memcpy(dst + i, &w, 8);
+        }
+        if (i < n) {
+            uint64_t w;
+            memcpy(&w, src + n - 8, 8);
+            memcpy(dst + n - 8, &w, 8);
+        }
+        return;
+    }
+    for (; i < n; i++) dst[i] = src[i];
 }
 
 /* ---- thread-local positive stat cache (invalidated by mutations) ---- */
@@ -527,37 +572,16 @@ static inline void fs_stat_gen_bump_(void)
  * it directly to avoid a second acquire load per path translation. */
 /* h_valid says the caller already hashed this exact (guest, glen) path (the
  * stat cache does), so a stat-cache miss does not hash the path twice. */
-static void host_path_base_env_h(char* out, size_t cap, const char* guest,
-                                 size_t glen, const FsEnvCfg* env,
-                                 uint64_t h, int h_valid)
+static FS_NOINLINE void host_path_base_env_slow_(char* out, size_t cap,
+                                                 const char* guest, size_t glen,
+                                                 const FsEnvCfg* env, uint64_t h,
+                                                 int cacheable)
 {
     const char* root = ppu_vfs_root;
-    FsPathCacheEntry* ce = nullptr;
-    int cacheable = 0;
-    int have_rlen = 0;
-    size_t rlen = 0;
-    if (glen < sizeof(s_tls_path_cache[0].guest_path)) {
-        if (!h_valid) h = fs_hash_path(guest, glen);
-        ce = &s_tls_path_cache[h & (FS_PATH_CACHE_SLOTS - 1)];
-        if (FS_LIKELY(ce->valid && ce->hash == h &&
-            ce->guest_len == (uint16_t)glen &&
-            ce->hdd0_root == env->hdd0_root &&
-            ce->dev_flash_root == env->dev_flash_root &&
-            (size_t)ce->host_len + 1 <= cap &&
-            memcmp(ce->guest_path, guest, glen + 1) == 0)) {
-            rlen = strlen(root);
-            have_rlen = 1;
-            if (FS_LIKELY(rlen < sizeof(ce->root_path) &&
-                ce->root_len == (uint16_t)rlen &&
-                memcmp(ce->root_path, root, rlen + 1) == 0)) {
-                memcpy(out, ce->host_path, (size_t)ce->host_len + 1);
-                return;
-            }
-        }
-        cacheable = 1;
-    }
-    if (!have_rlen) rlen = strlen(root);
+    size_t rlen = strlen(root);
     cacheable = cacheable && rlen < sizeof(s_tls_path_cache[0].root_path);
+    FsPathCacheEntry* ce = cacheable
+        ? &s_tls_path_cache[h & (FS_PATH_CACHE_SLOTS - 1)] : nullptr;
 
     const char* rel = guest;
     size_t rel_len = glen;
@@ -630,6 +654,33 @@ static void host_path_base_env_h(char* out, size_t cap, const char* guest,
             memcpy(ce->host_path, out, hlen + 1);
         }
     }
+}
+
+static inline void host_path_base_env_h(char* out, size_t cap, const char* guest,
+                                        size_t glen, const FsEnvCfg* env,
+                                        uint64_t h, int h_valid)
+{
+    if (glen < sizeof(s_tls_path_cache[0].guest_path)) {
+        if (!h_valid) h = fs_hash_path(guest, glen);
+        const FsPathCacheEntry* ce =
+            &s_tls_path_cache[h & (FS_PATH_CACHE_SLOTS - 1)];
+        if (FS_LIKELY(ce->valid && ce->hash == h &&
+            ce->guest_len == (uint16_t)glen &&
+            ce->hdd0_root == env->hdd0_root &&
+            ce->dev_flash_root == env->dev_flash_root &&
+            (size_t)ce->host_len + 1 <= cap &&
+            fs_memeq_(ce->guest_path, guest, glen + 1))) {
+            const char* root = ppu_vfs_root;
+            if (FS_LIKELY(ce->root_len < sizeof(ce->root_path) &&
+                          strcmp(ce->root_path, root) == 0)) {
+                fs_path_copy_(out, ce->host_path, (size_t)ce->host_len + 1);
+                return;
+            }
+        }
+        host_path_base_env_slow_(out, cap, guest, glen, env, h, 1);
+        return;
+    }
+    host_path_base_env_slow_(out, cap, guest, glen, env, h, 0);
 }
 
 static inline void host_path_base_env(char* out, size_t cap, const char* guest,
@@ -763,8 +814,7 @@ static void cellFsOpen(ppu_context* ctx)
     char* const gpath = s_open_scratch.gpath;
     char* const hpath = s_open_scratch.hpath;
     size_t glen = guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof s_open_scratch.gpath);
-    uint32_t flags  = (uint32_t)ctx->gpr[4];
-    uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
+    const uint32_t open_flags = (uint32_t)ctx->gpr[4];
     const FsEnvCfg* env = fs_env();
     const uint32_t diag = env->diag;
 
@@ -773,12 +823,12 @@ static void cellFsOpen(ppu_context* ctx)
      * real open() flags from the access mode (low 2 bits) + the modifiers, then
      * wrap the fd in a FILE* with fdopen() (which neither creates nor truncates
      * -- that was already decided by open()). */
-    int acc = flags & 0x3;
-    int oflags = (acc == CELL_FS_O_RDWR)   ? O_RDWR
-               : (acc == CELL_FS_O_WRONLY) ? O_WRONLY : O_RDONLY;
-    if (flags & CELL_FS_O_CREAT)  oflags |= O_CREAT;
-    if (flags & CELL_FS_O_TRUNC)  oflags |= O_TRUNC;
-    if (flags & CELL_FS_O_APPEND) oflags |= O_APPEND;
+    const int open_acc = open_flags & 0x3;
+    int oflags = (open_acc == CELL_FS_O_RDWR)   ? O_RDWR
+               : (open_acc == CELL_FS_O_WRONLY) ? O_WRONLY : O_RDONLY;
+    if (open_flags & CELL_FS_O_CREAT)  oflags |= O_CREAT;
+    if (open_flags & CELL_FS_O_TRUNC)  oflags |= O_TRUNC;
+    if (open_flags & CELL_FS_O_APPEND) oflags |= O_APPEND;
 
     int hfd;
     uint64_t open_size = 0;
@@ -916,6 +966,11 @@ static void cellFsOpen(ppu_context* ctx)
         }
 #endif
     }
+    /* Reload the guest arguments from the handler context instead of keeping
+     * them live across the host open/pread/fstat calls; ctx itself survives in
+     * a callee-saved register, and none of those calls touch ctx->gpr. */
+    const uint32_t flags = (uint32_t)ctx->gpr[4];
+    const int acc = flags & 0x3;
     const char* fmode = (acc == CELL_FS_O_RDWR)
                         ? ((flags & CELL_FS_O_APPEND) ? "ab+" : "rb+")
                         : (acc == CELL_FS_O_WRONLY)
@@ -928,6 +983,7 @@ static void cellFsOpen(ppu_context* ctx)
     }
     int fd = fd_alloc_file(f);
     if (fd < 0) { fclose(f); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    const uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
     if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
     uint8_t fflags = 0;
     if (acc == CELL_FS_O_RDONLY) fflags |= (uint8_t)(FD_FLAG_RDONLY | FD_FLAG_POSVALID);
@@ -969,16 +1025,18 @@ static void cellFsOpen(ppu_context* ctx)
  * (gpr[6]) and its size (gpr[7]) are ignored. */
 static void cellFsSdataOpen(ppu_context* ctx)
 {
-    char gpath[1024], hpath[1100];
-    size_t glen = guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+    char* const gpath = s_open_scratch.gpath;
+    char* const hpath = s_open_scratch.hpath;
+    unsigned char* const magic = s_open_scratch.magic;
+    size_t glen = guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof s_open_scratch.gpath);
     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
     const FsEnvCfg* env = fs_env();
     const uint32_t diag = env->diag;
-    host_path_base_env(hpath, sizeof hpath, gpath, glen, env);
+    host_path_base_env(hpath, sizeof s_open_scratch.hpath, gpath, glen, env);
 
     int hfd = open(hpath, O_RDONLY | O_BINARY, 0666);
     if (hfd < 0 && fs_path_needs_fallback(hpath)) {
-        ps3_vfs_ps3game_fallback(hpath, sizeof hpath);
+        ps3_vfs_ps3game_fallback(hpath, sizeof s_open_scratch.hpath);
         hfd = open(hpath, O_RDONLY | O_BINARY, 0666);
     }
     if (hfd < 0) {
@@ -988,11 +1046,11 @@ static void cellFsSdataOpen(ppu_context* ctx)
     /* Same NPDRM step cellFsOpen does: an encrypted container is decrypted once
      * into a cache file and that is opened in its place. Probe the magic on the
      * fd we already opened; only NPD files pay for edat_resolve and a reopen. */
-    unsigned char magic[4] = {0};
+    magic[0] = magic[1] = magic[2] = magic[3] = 0;
     int got = fs_read_magic4(hfd, magic);
     if (got == 4 && magic[0]=='N' && magic[1]=='P' && magic[2]=='D' && magic[3]==0) {
         close(hfd);
-        fs_edat_resolve_path_(hpath, sizeof hpath);
+        fs_edat_resolve_path_(hpath, sizeof s_open_scratch.hpath);
         fs_stat_gen_bump_();
         hfd = open(hpath, O_RDONLY | O_BINARY, 0666);
         if (hfd < 0) {
@@ -1495,7 +1553,7 @@ static void cellFsStat(ppu_context* ctx)
             sc->hdd0_root == env->hdd0_root &&
             sc->dev_flash_root == env->dev_flash_root &&
             sc->hash == h && sc->guest_len == (uint16_t)glen &&
-            memcmp(sc->guest_path, gs, glen) == 0)) {
+            fs_memeq_(sc->guest_path, gs, glen))) {
             if (sb) write_stat(sb, sc->mode, sc->size);
             ctx->gpr[3] = CELL_OK;
             return;
@@ -1617,14 +1675,15 @@ static FS_NOINLINE void fs_opendir_diag_(const char* gpath, const char* result)
 
 static void cellFsOpendir(ppu_context* ctx)
 {
-    char gpath[1024], hpath[1100];
-    size_t glen = guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+    char* const gpath = s_open_scratch.gpath;
+    char* const hpath = s_open_scratch.hpath;
+    size_t glen = guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof s_open_scratch.gpath);
     uint32_t fd_ptr = (uint32_t)ctx->gpr[4];
     const FsEnvCfg* env = fs_env();
-    host_path_base_env(hpath, sizeof hpath, gpath, glen, env);
+    host_path_base_env(hpath, sizeof s_open_scratch.hpath, gpath, glen, env);
     DIR* d = opendir(hpath);
     if (!d && fs_path_needs_fallback(hpath)) {
-        ps3_vfs_ps3game_fallback(hpath, sizeof hpath);
+        ps3_vfs_ps3game_fallback(hpath, sizeof s_open_scratch.hpath);
         d = opendir(hpath);
     }
     if (FS_UNLIKELY(env->diag & FS_DIAG_LOG))

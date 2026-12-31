@@ -413,16 +413,14 @@ static inline u64 fs_hash_path(const char* s, size_t* out_len)
         rem -= 8;
     }
     if (rem > 0) {
+        /* One overlapping final word for len >= 8: every byte stays inside
+         * [s, s+len), so the byte-at-a-time tail switch disappears. */
         u64 tail = 0;
-        switch (rem) {
-        case 7: tail |= (u64)p[6] << 48; /* fall through */
-        case 6: tail |= (u64)p[5] << 40; /* fall through */
-        case 5: tail |= (u64)p[4] << 32; /* fall through */
-        case 4: tail |= (u64)p[3] << 24; /* fall through */
-        case 3: tail |= (u64)p[2] << 16; /* fall through */
-        case 2: tail |= (u64)p[1] << 8;  /* fall through */
-        case 1: tail |= (u64)p[0];       break;
-        default: break;
+        if (len >= 8) {
+            memcpy(&tail, (const unsigned char*)s + (len - 8), 8);
+        } else {
+            for (size_t i = 0; i < rem; i++)
+                tail |= (u64)p[i] << (i * 8);
         }
         h = (h ^ tail) * 0x94D049BB133111EBULL;
     }
@@ -430,6 +428,52 @@ static inline u64 fs_hash_path(const char* s, size_t* out_len)
     h *= 0xD6E8FEB86659FD93ULL;
     h ^= h >> 32;
     return h;
+}
+
+/* Length-known inline compare/copy: cache keys already carry the path length,
+ * so validating/copying a hit needs no libc call and no argument spills. */
+static inline int cfs_memeq_(const void* a, const void* b, size_t n)
+{
+    const unsigned char* x = (const unsigned char*)a;
+    const unsigned char* y = (const unsigned char*)b;
+    size_t i = 0;
+    if (n >= 8) {
+        for (; i + 8 <= n; i += 8) {
+            u64 u, v;
+            memcpy(&u, x + i, 8);
+            memcpy(&v, y + i, 8);
+            if (u != v) return 0;
+        }
+        if (i < n) {
+            u64 u, v;
+            memcpy(&u, x + n - 8, 8);
+            memcpy(&v, y + n - 8, 8);
+            return u == v;
+        }
+        return 1;
+    }
+    for (; i < n; i++)
+        if (x[i] != y[i]) return 0;
+    return 1;
+}
+
+static inline void cfs_path_copy_(char* dst, const char* src, size_t n)
+{
+    size_t i = 0;
+    if (n >= 8) {
+        for (; i + 8 <= n; i += 8) {
+            u64 w;
+            memcpy(&w, src + i, 8);
+            memcpy(dst + i, &w, 8);
+        }
+        if (i < n) {
+            u64 w;
+            memcpy(&w, src + n - 8, 8);
+            memcpy(dst + n - 8, &w, 8);
+        }
+        return;
+    }
+    for (; i < n; i++) dst[i] = src[i];
 }
 
 static inline int fs_prefix_is_readonly(const char* ps3_prefix)
@@ -587,7 +631,7 @@ static CFS_NOINLINE int translate_path_slow(const char* ps3_path, char* host_buf
     if (cacheable) {
         FsPathCacheEntry* e = &s_path_cache[h & (FS_PATH_CACHE_SIZE - 1)];
         if (e->valid && e->cfg_gen == cfg_gen && e->hash == h &&
-            e->ps3_len == (u16)plen && memcmp(e->ps3_path, ps3_path, plen + 1) == 0) {
+            e->ps3_len == (u16)plen && cfs_memeq_(e->ps3_path, ps3_path, plen + 1)) {
             if (!e->fb_resolved || e->fb_gen == stat_gen) {
                 if ((size_t)e->host_len + 1 <= buf_size) {
                     const u16 hlen = e->host_len;
@@ -752,6 +796,19 @@ static CFS_NOINLINE int translate_path_slow(const char* ps3_path, char* host_buf
     return 0;
 }
 
+/* Cold continuation for a cached hit that still needs the PS3_GAME/USRDIR
+ * fallback probe. Kept out of line so the common hit has no call at all. */
+static CFS_NOINLINE int cfs_translate_hit_fallback_(char* host_buf, size_t buf_size,
+                                                     int* out_is_ro, int* out_needs_fb,
+                                                     int is_ro, int needs_fb)
+{
+    extern void ps3_vfs_ps3game_fallback(char* path, size_t cap);
+    ps3_vfs_ps3game_fallback(host_buf, buf_size);
+    if (out_is_ro) *out_is_ro = is_ro;
+    if (out_needs_fb) *out_needs_fb = needs_fb;
+    return 0;
+}
+
 static int translate_path_ex_h(const char* ps3_path, char* host_buf, size_t buf_size,
                                int* out_is_ro, int* out_needs_fb, int skip_fallback,
                                u64 h, size_t plen)
@@ -761,16 +818,16 @@ static int translate_path_ex_h(const char* ps3_path, char* host_buf, size_t buf_
         FsPathCacheEntry* t = &s_tls_path_cache[h & (FS_TLS_PATH_SLOTS - 1)];
         if (t->valid && t->cfg_gen == cfg_now &&
             t->hash == h && t->ps3_len == (u16)plen &&
-            memcmp(t->ps3_path, ps3_path, plen + 1) == 0 &&
+            cfs_memeq_(t->ps3_path, ps3_path, plen + 1) &&
             (size_t)t->host_len + 1 <= buf_size &&
             (t->fb_gen == 0 || t->fb_gen == CFS_LOAD_ACQ32(&s_stat_gen_pub))) {
-            memcpy(host_buf, t->host_path, (size_t)t->host_len + 1);
+            cfs_path_copy_(host_buf, t->host_path, (size_t)t->host_len + 1);
             const int needs_fb = t->needs_fallback;
             const int is_ro = t->is_readonly;
-            if (needs_fb && !skip_fallback) {
-                extern void ps3_vfs_ps3game_fallback(char* path, size_t cap);
-                ps3_vfs_ps3game_fallback(host_buf, buf_size);
-            }
+            if (CFS_UNLIKELY(needs_fb && !skip_fallback))
+                return cfs_translate_hit_fallback_(host_buf, buf_size,
+                                                   out_is_ro, out_needs_fb,
+                                                   is_ro, needs_fb);
             if (out_is_ro) *out_is_ro = is_ro;
             if (out_needs_fb) *out_needs_fb = needs_fb;
             return 0;
@@ -780,7 +837,7 @@ static int translate_path_ex_h(const char* ps3_path, char* host_buf, size_t buf_
                                out_is_ro, out_needs_fb, skip_fallback);
 }
 
-static int translate_path_ex(const char* ps3_path, char* host_buf, size_t buf_size,
+static CFS_NOINLINE int translate_path_ex(const char* ps3_path, char* host_buf, size_t buf_size,
                              int* out_is_ro, int* out_needs_fb, int skip_fallback)
 {
     if (!ps3_path || !host_buf || buf_size == 0)
@@ -1059,6 +1116,9 @@ static inline s64 cfs_ftell64(FILE* f) { return (s64)ftello(f); }
 /* NID: 0x718BF5F8 */
 typedef struct {
     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
+#ifdef _WIN32
+    char search_path[CELL_FS_MAX_FS_PATH_LENGTH];
+#endif
     int  is_ro;
 } FsOpenScratch;
 static CFS_THREAD_LOCAL FsOpenScratch s_open_scratch;
@@ -1384,7 +1444,7 @@ static CFS_NOINLINE s32 cellfs_stat_slow_(const char* gp, CellFsStat* dst,
             FsStatCacheEntry* se = &s_stat_cache[h & (FS_STAT_CACHE_SIZE - 1)];
             if (se->valid && se->cfg_gen == cfg_gen && se->stat_gen == stat_gen &&
                 se->hash == h && se->ps3_len == (u16)plen &&
-                memcmp(se->ps3_path, gp, plen + 1) == 0) {
+                cfs_memeq_(se->ps3_path, gp, plen + 1)) {
                 memcpy(dst, &se->stat, sizeof(CellFsStat));
                 FsStatCacheEntry* ts = &s_tls_stat_cache[h & (FS_TLS_STAT_SLOTS - 1)];
                 ts->hash     = h;
@@ -1474,7 +1534,7 @@ s32 cellFsStat(const char* path, CellFsStat* sb)
         FsStatCacheEntry* ts = &s_tls_stat_cache[h & (FS_TLS_STAT_SLOTS - 1)];
         if (CFS_LIKELY(ts->valid && ts->cfg_gen == cfg_now && ts->stat_gen == stat_now &&
             ts->hash == h && ts->ps3_len == (u16)plen &&
-            memcmp(ts->ps3_path, gp, plen + 1) == 0)) {
+            cfs_memeq_(ts->ps3_path, gp, plen + 1))) {
             memcpy(dst, &ts->stat, sizeof(CellFsStat));
             return CELL_OK;
         }
@@ -1619,8 +1679,11 @@ s32 cellFsOpendir(const char* path, CellFsDir* fd)
     if (!path || !fd)
         return CELL_EFAULT;
 
-    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
-    if (translate_path(gp, host_path, sizeof(host_path)) != 0)
+    /* Per-thread open scratch: opendir does not nest into open, and the
+     * host path is copied into s_dirs[slot] before this call returns, so the
+     * 1 KB path need not sit on the stack or arm a stack canary. */
+    char* const host_path = s_open_scratch.host_path;
+    if (translate_path(gp, host_path, sizeof s_open_scratch.host_path) != 0)
         return (s32)CELL_ENOENT;
 
     CellFsDir slot = alloc_dir();
@@ -1637,8 +1700,8 @@ s32 cellFsOpendir(const char* path, CellFsDir* fd)
 
 #ifdef _WIN32
     {
-        char search_path[CELL_FS_MAX_FS_PATH_LENGTH];
-        snprintf(search_path, sizeof(search_path), "%s\\*", host_path);
+        char* const search_path = s_open_scratch.search_path;
+        snprintf(search_path, CELL_FS_MAX_FS_PATH_LENGTH, "%s\\*", host_path);
         s_dirs[slot].find_handle = FindFirstFileA(search_path, &s_dirs[slot].find_data);
         if (s_dirs[slot].find_handle == INVALID_HANDLE_VALUE) {
             s_dirs[slot].in_use = 0;

@@ -12,7 +12,10 @@
 /* Internal state */
 
 static int s_initialized = 0;
-static u32 s_max_connect = 0;
+/* Pre-built big-endian CellGemInfo image: maxConnect at word 0, the
+ * nowConnect/status[]/port[] tail permanently zero. Published by GetInfo with
+ * one coherence-probed 40-byte block copy and no per-call stack temporary. */
+static u32 s_info_words[sizeof(CellGemInfo) / sizeof(u32)];
 
 #if defined(_MSC_VER)
 #define GEM_NOINLINE __declspec(noinline)
@@ -50,8 +53,9 @@ GEM_COLD s32 cellGemInit(const CellGemAttribute* attr)
     if (GEM_UNLIKELY(s_initialized))
         return (s32)CELL_GEM_ERROR_ALREADY_INITIALIZED;
     if (GEM_UNLIKELY(!attr)) return (s32)CELL_GEM_ERROR_INVALID_ARGUMENT;
-    s_max_connect = vm_read32((u32)(uintptr_t)attr + 4);   /* maxConnect */
-    if (s_max_connect > CELL_GEM_MAX_NUM) s_max_connect = CELL_GEM_MAX_NUM;
+    u32 max_connect = vm_read32((u32)(uintptr_t)attr + 4);   /* maxConnect */
+    if (max_connect > CELL_GEM_MAX_NUM) max_connect = CELL_GEM_MAX_NUM;
+    s_info_words[0] = ps3_bswap32(max_connect);
     s_initialized = 1;
     return CELL_OK;
 }
@@ -70,12 +74,9 @@ s32 cellGemGetInfo(CellGemInfo* info)
 
     u32 info_ea = (u32)(uintptr_t)info;
     /* Publish the whole 40-byte CellGemInfo (maxConnect + zeroed
-     * nowConnect/status[]/port[]) through one coherence probe + block copy
-     * instead of separate vm_memset and vm_write32 probes. status[] stays
-     * DISCONNECTED (0). */
-    uint32_t info_words[sizeof(CellGemInfo) / sizeof(uint32_t)] = {0};
-    info_words[0] = ps3_bswap32(s_max_connect);
-    vm_memcpy_to(info_ea, info_words, sizeof info_words);
+     * nowConnect/status[]/port[]) through one coherence probe + block copy.
+     * status[] stays DISCONNECTED (0). */
+    vm_memcpy_to(info_ea, s_info_words, sizeof s_info_words);
     return CELL_OK;
 }
 

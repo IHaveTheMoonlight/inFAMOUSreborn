@@ -65,6 +65,31 @@ static u32 s_frame       = 0;
 #define CAM_UNLIKELY(x) (x)
 #endif
 
+/* Compile-time big-endian guest word for the static CellCameraInfoEx images. */
+#define CAM_BE32(x) ((((u32)(x) & 0x000000FFu) << 24) | \
+                    (((u32)(x) & 0x0000FF00u) << 8)  | \
+                    (((u32)(x) & 0x00FF0000u) >> 8)  | \
+                    (((u32)(x) & 0xFF000000u) >> 24))
+
+/* Constant OpenEx fields (all 4-byte, 32-bit guest ABI). The 24-byte head
+ * covers buffer..guid at +12..+35; the 12-byte tail covers read_mode/pbuf[]
+ * at +44..+55. info_ver/container at +36/+40 stay caller-owned. Storing each
+ * contiguous run with one vm_memcpy_to replaces nine separate vm_write32
+ * coherence probes. */
+static const u32 s_cam_open_head[6] = {
+    CAM_BE32(CAM_BUFFER_GUEST_EA),  /* buffer   */
+    CAM_BE32(CAM_W * CAM_H),        /* bytesize */
+    CAM_BE32(CAM_W),                /* width    */
+    CAM_BE32(CAM_H),                /* height   */
+    CAM_BE32(0),                    /* dev_num  */
+    CAM_BE32(0x00EE7031u),          /* guid     */
+};
+static const u32 s_cam_open_tail[3] = {
+    CAM_BE32(0),                    /* read_mode: direct buffer */
+    CAM_BE32(CAM_BUFFER_GUEST_EA),  /* pbuf[0]  */
+    CAM_BE32(CAM_BUFFER_GUEST_EA),  /* pbuf[1]  */
+};
+
 /* PS3_CAMERA=0 reports no camera attached: camera-optional apps (wave) then
  * fall back to their file-based input, matching RPCS3's no-camera behavior.
  * Default stays attached -- demosaic's whole input is the virtual camera.
@@ -138,15 +163,8 @@ s32 cellCameraOpenEx(s32 devNum, void* info)
     if (CAM_UNLIKELY(!ea)) return (s32)CELL_CAMERA_ERROR_INVALID_ARGUMENT;
     if (CAM_UNLIKELY(!cam_present())) return (s32)CELL_CAMERA_ERROR_DEVICE_NOT_FOUND;
     /* The app requested format/resolution; always serve RAW8 VGA frames. */
-    vm_write32(ea + 12, CAM_BUFFER_GUEST_EA);       /* buffer   */
-    vm_write32(ea + 16, CAM_W * CAM_H);             /* bytesize */
-    vm_write32(ea + 20, CAM_W);                     /* width    */
-    vm_write32(ea + 24, CAM_H);                     /* height   */
-    vm_write32(ea + 28, 0);                         /* dev_num  */
-    vm_write32(ea + 32, 0x00EE7031u);               /* guid     */
-    vm_write32(ea + 44, 0);                         /* read_mode: direct buffer */
-    vm_write32(ea + 48, CAM_BUFFER_GUEST_EA);       /* pbuf[0]  */
-    vm_write32(ea + 52, CAM_BUFFER_GUEST_EA);       /* pbuf[1]  */
+    vm_memcpy_to(ea + 12, s_cam_open_head, sizeof s_cam_open_head);
+    vm_memcpy_to(ea + 44, s_cam_open_tail, sizeof s_cam_open_tail);
     s_open = 1;
     log_cam_open();
     return CELL_OK;
@@ -327,7 +345,7 @@ static CAM_COLD_NOINLINE void cam_build_base(void)
 
 static void cam_fill_frame(void)
 {
-    if (!vm_base) return;
+    if (CAM_UNLIKELY(!vm_base)) return;
     unsigned char* dst = vm_base + CAM_BUFFER_GUEST_EA;
     int ready;
 #if defined(__GNUC__) || defined(__clang__)

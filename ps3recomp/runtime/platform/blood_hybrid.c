@@ -424,6 +424,21 @@ static inline void bh_stat_inc_if_diag(int cat) {
     if (__builtin_expect(s_diag_on, 0)) bh_stat_note(cat);
 }
 
+/* Leaf cache-hit epilogue: register the thread and record diag stats only
+ * when needed, outlined as a cold helper so the hit path needs no stack
+ * alignment frame and only one combined branch. */
+static BH_COLD_NOINLINE int bh_done_slow(int cat) {
+    bh_ensure_thread();
+    bh_stat_inc_if_diag(cat);
+    return 1;
+}
+
+static inline int bh_done(int cat) {
+    if (__builtin_expect(!s_tls_stats || s_diag_on != 0, 0))
+        return bh_done_slow(cat);
+    return 1;
+}
+
 static BH_NOINLINE void bh_collect_stats(unsigned long long out_cats[BH_CAT_COUNT], unsigned long long* out_total) {
     memset(out_cats, 0, sizeof(unsigned long long) * BH_CAT_COUNT);
     int n = bh_atomic_load_int_acq(&s_stat_slot_count);
@@ -912,20 +927,15 @@ int blood_hybrid_resolve_nid(u32 nid, char* out_name, size_t out_cap) {
     BhNidCacheSlot* e = &s_nid_cache[slot];
     uint32_t s0 = bh_atomic_load_u32_acq(&e->seq);
     if (__builtin_expect((s0 & 1u) == 0u && s0 != 0u && e->nid == nid, 1)) {
-        uint32_t clen = e->len;
-        if (__builtin_expect(clen > 0u && clen < sizeof(e->name), 1)) {
-            if (__builtin_expect(out_cap >= sizeof(e->name), 1)) {
-                /* Fixed-size inline copy (callers size name buffers >= 116);
-                 * avoids a variable-length memcpy libcall and its spills. */
-                memcpy(out_name, e->name, sizeof(e->name));
-                if (bh_atomic_load_u32_acq(&e->seq) == s0) {
-                    bh_ensure_thread();
-                    bh_stat_inc_if_diag(BH_CAT_NID);
-                    return 1;
-                }
-            } else {
-                return bh_resolve_nid_small(nid, out_name, out_cap, fn, e);
-            }
+        if (__builtin_expect(out_cap >= sizeof(e->name), 1)) {
+            /* Fixed-size inline copy (callers size name buffers >= 116);
+             * length validation is only needed by the small-buffer fallback,
+             * since every committed cache fill has a valid length. */
+            memcpy(out_name, e->name, sizeof(e->name));
+            if (bh_atomic_load_u32_acq(&e->seq) == s0)
+                return bh_done(BH_CAT_NID);
+        } else {
+            return bh_resolve_nid_small(nid, out_name, out_cap, fn, e);
         }
     }
     return bh_resolve_nid_miss(nid, out_name, out_cap, fn, e);
@@ -963,9 +973,9 @@ int blood_hybrid_sha1(const u8* data, u32 len, u8 out20[20]) {
  * as bh_vp_ucode_bytes, so the cache probe reads the ucode only once. */
 static u64 bh_vp_scan_hash(const u8* ucode, u32 max_bytes, u32* out_send_bytes) {
     u64 h = 14695981039346656037ULL;
+    const u32 cap = max_bytes < 16384u ? max_bytes : 16384u;
     u32 off = 0u;
-    while (off + 16u <= max_bytes && off < 16384u) {
-        u32 d3 = read_le32(ucode + off + 12u);
+    while (off + 16u <= cap) {
         u64 w0, w1;
         memcpy(&w0, ucode + off, 8);
         memcpy(&w1, ucode + off + 8, 8);
@@ -973,19 +983,20 @@ static u64 bh_vp_scan_hash(const u8* ucode, u32 max_bytes, u32* out_send_bytes) 
         h *= 1099511628211ULL;
         h ^= w1;
         h *= 1099511628211ULL;
+        const int end = (read_le32(ucode + off + 12u) & 1u) != 0;
         off += 16u;
-        if (d3 & 1u) break;
+        if (end) break;
     }
     *out_send_bytes = off;
     return h;
 }
 
 static u32 bh_vp_ucode_bytes(const u8* ucode, u32 max_bytes) {
+    const u32 cap = max_bytes < 16384u ? max_bytes : 16384u;
     u32 send_bytes = 0;
-    for (u32 off = 0; off + 16u <= max_bytes && off < 16384u; off += 16u) {
-        u32 d3 = read_le32(ucode + off + 12u);
+    for (u32 off = 0; off + 16u <= cap; off += 16u) {
         send_bytes = off + 16u;
-        if (d3 & 1u) break;
+        if (read_le32(ucode + off + 12u) & 1u) break;
     }
     return send_bytes;
 }
@@ -1046,14 +1057,17 @@ int blood_hybrid_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
     if (__builtin_expect((s0 & 1u) == 0u && s0 != 0u, 1)) {
         u64 eh = e->hash;
         u32 elen = e->len;
-        int einstrs = e->instrs;
-        u32 emask = e->input_mask;
-        int eexact = e->exact;
-        if (__builtin_expect(bh_atomic_load_u32_acq(&e->seq) == s0 &&
-                             einstrs > 0 && eh == h && elen == send_bytes, 1)) {
-            if (out_input_mask) *out_input_mask = emask;
-            if (out_exact) *out_exact = eexact;
-            return einstrs;
+        if (__builtin_expect(eh == h && elen == send_bytes, 1)) {
+            /* Committed fills always have instrs > 0; copy outputs before the
+             * seqlock recheck confirms the snapshot is stable. */
+            int einstrs = e->instrs;
+            u32 emask = e->input_mask;
+            int eexact = e->exact;
+            if (bh_atomic_load_u32_acq(&e->seq) == s0) {
+                if (out_input_mask) *out_input_mask = emask;
+                if (out_exact) *out_exact = eexact;
+                return einstrs;
+            }
         }
     }
     return bh_vp_analyze_miss(ucode, send_bytes, h, e, out_input_mask, out_exact);
@@ -1077,23 +1091,22 @@ int blood_hybrid_vp_decompile(const u8* ucode, u32 max_bytes,
 }
 
 static u32 bh_fp_ucode_bytes(const u8* ucode, u32 max_bytes) {
-    u32 cap = max_bytes > 8192u ? 8192u : max_bytes;
+    const u32 cap = max_bytes > 8192u ? 8192u : max_bytes;
     u32 off = 0;
     while (off + 16u <= cap) {
-        u32 w0 = ((u32)ucode[off + 2] << 24) | ((u32)ucode[off + 3] << 16) |
-                 ((u32)ucode[off + 0] << 8)  |  (u32)ucode[off + 1];
-        u32 w1 = ((u32)ucode[off + 6] << 24) | ((u32)ucode[off + 7] << 16) |
-                 ((u32)ucode[off + 4] << 8)  |  (u32)ucode[off + 5];
-        u32 w2 = ((u32)ucode[off + 10] << 24) | ((u32)ucode[off + 11] << 16) |
-                 ((u32)ucode[off + 8]  << 8)  |  (u32)ucode[off + 9];
-        u32 w3 = ((u32)ucode[off + 14] << 24) | ((u32)ucode[off + 15] << 16) |
-                 ((u32)ucode[off + 12] << 8)  |  (u32)ucode[off + 13];
+        const u8* p = ucode + off;
+        /* Only the low bits of the swapped-endian words are tested:
+         * w1/w2/w3 & 3 == p[5]/p[9]/p[13] & 3, w0 & 1 == p[1] & 1. */
+        const int w0_end = (p[1] & 1u) != 0;
+        const unsigned skip = ((p[5] & 3u) == 2u) |
+                              ((p[9] & 3u) == 2u) |
+                              ((p[13] & 3u) == 2u);
         off += 16u;
-        if (((w1 & 3u) == 2u) || ((w2 & 3u) == 2u) || ((w3 & 3u) == 2u)) {
+        if (skip) {
             if (off + 16u > cap) break;
             off += 16u;
         }
-        if (w0 & 1u) break;
+        if (w0_end) break;
     }
     return off >= 16u ? off : cap;
 }
@@ -1891,46 +1904,90 @@ BH_HOT void* blood_hybrid_fast_kernel_ptr(blood_fast_table_id tbl, u32 slot) {
     return bh_fast_kernel_ptr_inline(tbl, slot);
 }
 
-int blood_hybrid_zlib_inflate_stream_fast(const u8* src, u32 src_len,
-                                          u8* dst, u32 dst_cap, u32* out_written) {
-    if (!src || !dst || !out_written) return 0;
-    fn_blood_zlib_inflate_fast_t fn =
-        (fn_blood_zlib_inflate_fast_t)bh_fast_kernel_ptr_inline(BLOOD_FTBL_NET_CRYPTO, 1u);
-    if (!fn) return 0;
+static inline int bh_zlib_fast_call(fn_blood_zlib_inflate_fast_t fn,
+                                    const u8* src, u32 src_len,
+                                    u8* dst, u32 dst_cap, u32* out_written) {
     uint32_t w = 0u;
     int32_t rc = fn(src, (size_t)src_len, src_len, dst, (size_t)dst_cap, dst_cap, &w, 1u);
     if (rc < 0) return 0;
     *out_written = (u32)w;
     return 1;
+}
+
+static BH_COLD_NOINLINE int bh_zlib_fast_slow(const u8* src, u32 src_len,
+                                              u8* dst, u32 dst_cap, u32* out_written) {
+    fn_blood_zlib_inflate_fast_t fn =
+        (fn_blood_zlib_inflate_fast_t)bh_fast_kernel_ptr_slow(BLOOD_FTBL_NET_CRYPTO, 1u);
+    if (!fn) return 0;
+    return bh_zlib_fast_call(fn, src, src_len, dst, dst_cap, out_written);
+}
+
+int blood_hybrid_zlib_inflate_stream_fast(const u8* src, u32 src_len,
+                                          u8* dst, u32 dst_cap, u32* out_written) {
+    if (!src || !dst || !out_written) return 0;
+    fn_blood_zlib_inflate_fast_t fn =
+        (fn_blood_zlib_inflate_fast_t)s_fast_tables[BLOOD_FTBL_NET_CRYPTO][1u];
+    if (__builtin_expect(!fn, 0)) return bh_zlib_fast_slow(src, src_len, dst, dst_cap, out_written);
+    return bh_zlib_fast_call(fn, src, src_len, dst, dst_cap, out_written);
+}
+
+static inline int bh_lz4_fast_call(fn_blood_lz4_decomp_fast_t fn,
+                                   const u8* src, u32 src_len,
+                                   u8* dst, u32 dst_cap, u32* out_written) {
+    uint32_t w = 0u;
+    int32_t rc = fn(src, (size_t)src_len, src_len, dst, (size_t)dst_cap, dst_cap, &w, 1u);
+    if (rc < 0) return 0;
+    *out_written = (u32)w;
+    return 1;
+}
+
+static BH_COLD_NOINLINE int bh_lz4_fast_slow(const u8* src, u32 src_len,
+                                             u8* dst, u32 dst_cap, u32* out_written) {
+    fn_blood_lz4_decomp_fast_t fn =
+        (fn_blood_lz4_decomp_fast_t)bh_fast_kernel_ptr_slow(BLOOD_FTBL_NET_CRYPTO, 2u);
+    if (!fn) return 0;
+    return bh_lz4_fast_call(fn, src, src_len, dst, dst_cap, out_written);
 }
 
 int blood_hybrid_lz4_decompress_block_fast(const u8* src, u32 src_len,
                                            u8* dst, u32 dst_cap, u32* out_written) {
     if (!src || !dst || !out_written) return 0;
     fn_blood_lz4_decomp_fast_t fn =
-        (fn_blood_lz4_decomp_fast_t)bh_fast_kernel_ptr_inline(BLOOD_FTBL_NET_CRYPTO, 2u);
+        (fn_blood_lz4_decomp_fast_t)s_fast_tables[BLOOD_FTBL_NET_CRYPTO][2u];
+    if (__builtin_expect(!fn, 0)) return bh_lz4_fast_slow(src, src_len, dst, dst_cap, out_written);
+    return bh_lz4_fast_call(fn, src, src_len, dst, dst_cap, out_written);
+}
+
+static BH_COLD_NOINLINE int bh_crc32c_fast_slow(const u8* data, u32 len,
+                                                u32 init_crc, u32* out_crc) {
+    fn_blood_crc32c_fast_t fn =
+        (fn_blood_crc32c_fast_t)bh_fast_kernel_ptr_slow(BLOOD_FTBL_PAD_CRC_OLA, 6u);
     if (!fn) return 0;
-    uint32_t w = 0u;
-    int32_t rc = fn(src, (size_t)src_len, src_len, dst, (size_t)dst_cap, dst_cap, &w, 1u);
-    if (rc < 0) return 0;
-    *out_written = (u32)w;
+    *out_crc = (u32)fn(data, (size_t)len, len, init_crc);
     return 1;
 }
 
 int blood_hybrid_crc32c_fast(const u8* data, u32 len, u32 init_crc, u32* out_crc) {
     if (!data || !out_crc) return 0;
     fn_blood_crc32c_fast_t fn =
-        (fn_blood_crc32c_fast_t)bh_fast_kernel_ptr_inline(BLOOD_FTBL_PAD_CRC_OLA, 6u);
-    if (!fn) return 0;
+        (fn_blood_crc32c_fast_t)s_fast_tables[BLOOD_FTBL_PAD_CRC_OLA][6u];
+    if (__builtin_expect(!fn, 0)) return bh_crc32c_fast_slow(data, len, init_crc, out_crc);
     *out_crc = (u32)fn(data, (size_t)len, len, init_crc);
     return 1;
+}
+
+static BH_COLD_NOINLINE int bh_sha256_fast_slow(const u8* data, u32 len, u8 out_digest32[32]) {
+    fn_blood_sha256_fast_t fn =
+        (fn_blood_sha256_fast_t)bh_fast_kernel_ptr_slow(BLOOD_FTBL_RSX_CULL, 11u);
+    if (!fn) return 0;
+    return fn(data, (size_t)len, len, out_digest32, 32u) >= 0 ? 1 : 0;
 }
 
 int blood_hybrid_sha256_fast(const u8* data, u32 len, u8 out_digest32[32]) {
     if (!data || !out_digest32) return 0;
     fn_blood_sha256_fast_t fn =
-        (fn_blood_sha256_fast_t)bh_fast_kernel_ptr_inline(BLOOD_FTBL_RSX_CULL, 11u);
-    if (!fn) return 0;
+        (fn_blood_sha256_fast_t)s_fast_tables[BLOOD_FTBL_RSX_CULL][11u];
+    if (__builtin_expect(!fn, 0)) return bh_sha256_fast_slow(data, len, out_digest32);
     return fn(data, (size_t)len, len, out_digest32, 32u) >= 0 ? 1 : 0;
 }
 

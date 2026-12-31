@@ -825,8 +825,8 @@ static EDAT_FORCEINLINE void cmac_shift_left(const uint8_t in[16], uint8_t out[1
 #define AES_CMAC_STEP_SW(w, p, x0, x1, x2, x3) do { \
     uint32_t _co0, _co1, _co2, _co3; \
     aes128_encrypt_rounds_sw((w), \
-        ((x0) ^ be32((p) +  0)) ^ (w)[0], ((x1) ^ be32((p) +  4)) ^ (w)[1], \
-        ((x2) ^ be32((p) +  8)) ^ (w)[2], ((x3) ^ be32((p) + 12)) ^ (w)[3], \
+        (x0) ^ (be32((p) +  0) ^ (w)[0]), (x1) ^ (be32((p) +  4) ^ (w)[1]), \
+        (x2) ^ (be32((p) +  8) ^ (w)[2]), (x3) ^ (be32((p) + 12) ^ (w)[3]), \
         &_co0, &_co1, &_co2, &_co3); \
     (x0) = _co0; (x1) = _co1; (x2) = _co2; (x3) = _co3; \
 } while (0)
@@ -866,8 +866,8 @@ static EDAT_NOINLINE void aes128_cmac_rk_sw(const uint8_t rk[176], const uint8_t
     }
     uint32_t o0, o1, o2, o3;
     aes128_encrypt_rounds_sw(w,
-        (x0 ^ b0) ^ w[0], (x1 ^ b1) ^ w[1],
-        (x2 ^ b2) ^ w[2], (x3 ^ b3) ^ w[3],
+        x0 ^ (b0 ^ w[0]), x1 ^ (b1 ^ w[1]),
+        x2 ^ (b2 ^ w[2]), x3 ^ (b3 ^ w[3]),
         &o0, &o1, &o2, &o3);
     put_be32(mac +  0, o0);
     put_be32(mac +  4, o1);
@@ -917,8 +917,8 @@ static EDAT_NOINLINE void aes128_cmac_cbc_rk_sw(const uint8_t rk[176], const uin
     }
     uint32_t o0, o1, o2, o3;
     aes128_encrypt_rounds_sw(w,
-        (x0 ^ b0) ^ w[0], (x1 ^ b1) ^ w[1],
-        (x2 ^ b2) ^ w[2], (x3 ^ b3) ^ w[3],
+        x0 ^ (b0 ^ w[0]), x1 ^ (b1 ^ w[1]),
+        x2 ^ (b2 ^ w[2]), x3 ^ (b3 ^ w[3]),
         &o0, &o1, &o2, &o3);
     put_be32(mac +  0, o0);
     put_be32(mac +  4, o1);
@@ -963,10 +963,23 @@ static void aes128_expand_hw(const uint8_t key[16], uint8_t rk[176])
     k = aes128_key_expand_step(k, _mm_aeskeygenassist_si128(k, 0x36)); _mm_storeu_si128((__m128i*)(rk + 160), k);
 }
 
+/* Encrypt x ^ add.  The initial AddRoundKey of add is folded into the
+ * caller-independent xor (add ^ k[0]) so the serial CBC/CMAC recurrence only
+ * pays one xor on its critical path per block instead of two. */
+/* Keep the add^k[0] xor independent of the serial chain: GCC otherwise
+ * reassociates the two pxors back onto the recurrence. */
+#if !defined(_MSC_VER) && (defined(__GNUC__) || defined(__clang__))
+  #define EDAT_KEEP_XMM(v) __asm__("" : "+x"(v))
+#else
+  #define EDAT_KEEP_XMM(v) ((void)(v))
+#endif
+
 EDAT_TARGET_AES
-static EDAT_FORCEINLINE __m128i aes128_enc_m128(const __m128i k[11], __m128i x)
+static EDAT_FORCEINLINE __m128i aes128_enc_m128_xor(const __m128i k[11], __m128i x, __m128i add)
 {
-    x = _mm_xor_si128(x, k[0]);
+    __m128i addk = _mm_xor_si128(add, k[0]);
+    EDAT_KEEP_XMM(addk);
+    x = _mm_xor_si128(x, addk);
     x = _mm_aesenc_si128(x, k[1]);
     x = _mm_aesenc_si128(x, k[2]);
     x = _mm_aesenc_si128(x, k[3]);
@@ -977,6 +990,12 @@ static EDAT_FORCEINLINE __m128i aes128_enc_m128(const __m128i k[11], __m128i x)
     x = _mm_aesenc_si128(x, k[8]);
     x = _mm_aesenc_si128(x, k[9]);
     return _mm_aesenclast_si128(x, k[10]);
+}
+
+EDAT_TARGET_AES
+static EDAT_FORCEINLINE __m128i aes128_enc_m128(const __m128i k[11], __m128i x)
+{
+    return aes128_enc_m128_xor(k, x, _mm_setzero_si128());
 }
 
 /* CMAC subkey doubling (big-endian 128-bit left shift with the Rb xor) in
@@ -1009,7 +1028,7 @@ static EDAT_COLD __m128i cmac_tail_incomplete_hw(const uint8_t rk[176], __m128i 
     __m128i k[11];
     for (int i = 0; i < 11; i++) k[i] = _mm_loadu_si128((const __m128i*)(rk + i * 16));
     __m128i last = _mm_xor_si128(_mm_loadu_si128((const __m128i*)blk), k2);
-    return aes128_enc_m128(k, _mm_xor_si128(x, last));
+    return aes128_enc_m128_xor(k, x, last);
 }
 
 /* One AES encryption round pair and one inverse-cipher round pair issued
@@ -1018,10 +1037,12 @@ static EDAT_COLD __m128i cmac_tail_incomplete_hw(const uint8_t rk[176], __m128i 
  * out-of-order cores execute the CBC AESDEC work in the CMAC shadow. */
 EDAT_TARGET_AES
 static EDAT_FORCEINLINE __m128i aes128_enc_dec_m128(const __m128i k[11], __m128i x,
-                                                    const __m128i d[11], __m128i s,
-                                                    __m128i* dec_out)
+                                                    __m128i add, const __m128i d[11],
+                                                    __m128i s, __m128i* dec_out)
 {
-    x = _mm_xor_si128(x, k[0]);
+    __m128i addk = _mm_xor_si128(add, k[0]);
+    EDAT_KEEP_XMM(addk);
+    x = _mm_xor_si128(x, addk);
     s = _mm_xor_si128(s, d[0]);
 #define EDAT_AES_ENC_DEC_PAIR(r) do { \
         x = _mm_aesenc_si128(x, k[r]); \
@@ -1200,24 +1221,12 @@ static void aes128_cmac_rk_hw(const uint8_t rk[176], const uint8_t* msg, size_t 
 
     __m128i x = _mm_setzero_si128();
     const uint8_t* p = msg;
-    for (size_t i = 0; i + 1 < n; i++, p += 16) {
-        x = _mm_xor_si128(x, _mm_loadu_si128((const __m128i*)p));
-        x = _mm_xor_si128(x, k[0]);
-        x = _mm_aesenc_si128(x, k[1]);
-        x = _mm_aesenc_si128(x, k[2]);
-        x = _mm_aesenc_si128(x, k[3]);
-        x = _mm_aesenc_si128(x, k[4]);
-        x = _mm_aesenc_si128(x, k[5]);
-        x = _mm_aesenc_si128(x, k[6]);
-        x = _mm_aesenc_si128(x, k[7]);
-        x = _mm_aesenc_si128(x, k[8]);
-        x = _mm_aesenc_si128(x, k[9]);
-        x = _mm_aesenclast_si128(x, k[10]);
-    }
+    for (size_t i = 0; i + 1 < n; i++, p += 16)
+        x = aes128_enc_m128_xor(k, x, _mm_loadu_si128((const __m128i*)p));
 
     if (complete) {
         __m128i last = _mm_xor_si128(_mm_loadu_si128((const __m128i*)p), K1);
-        x = aes128_enc_m128(k, _mm_xor_si128(x, last));
+        x = aes128_enc_m128_xor(k, x, last);
     } else {
         x = cmac_tail_incomplete_hw(rk, x, p, len & 15, K2);
     }
@@ -1258,7 +1267,7 @@ static void aes128_cmac_cbc_rk_hw(const uint8_t rk[176], const uint8_t iv[16],
     for (size_t i = 0; i < prefix; i++) {
         __m128i ci = _mm_loadu_si128((const __m128i*)(in + i * 16));
         __m128i dec;
-        x = aes128_enc_dec_m128(k, _mm_xor_si128(x, ci), d, ci, &dec);
+        x = aes128_enc_dec_m128(k, x, ci, d, ci, &dec);
         _mm_storeu_si128((__m128i*)(out + i * 16),
                          _mm_xor_si128(dec, cbc_chain));
         cbc_chain = ci;
@@ -1268,7 +1277,7 @@ static void aes128_cmac_cbc_rk_hw(const uint8_t rk[176], const uint8_t iv[16],
         __m128i c = _mm_loadu_si128((const __m128i*)(in + prefix * 16));
         __m128i last = _mm_xor_si128(c, K1);
         __m128i dec;
-        x = aes128_enc_dec_m128(k, _mm_xor_si128(x, last), d, c, &dec);
+        x = aes128_enc_dec_m128(k, x, last, d, c, &dec);
         _mm_storeu_si128((__m128i*)(out + prefix * 16),
                          _mm_xor_si128(dec, cbc_chain));
     } else {

@@ -14,10 +14,35 @@
 
 #ifdef _WIN32
 #include <direct.h>
+#include <fcntl.h>
+#include <io.h>
 #define mkdir_p(path, mode) _mkdir(path)
+#define FSU_OPEN _open
+#define FSU_CLOSE _close
+#define FSU_READ(fd, buf, n) _read((fd), (buf), (unsigned int)(n))
+#define FSU_WRITE(fd, buf, n) _write((fd), (buf), (unsigned int)(n))
+#define FSU_O_RDONLY _O_RDONLY
+#define FSU_O_WRONLY _O_WRONLY
+#define FSU_O_CREAT  _O_CREAT
+#define FSU_O_TRUNC  _O_TRUNC
+#define FSU_O_BINARY _O_BINARY
+#define FSU_CREATE_MODE (_S_IREAD | _S_IWRITE)
+typedef int fsu_ssize_t;
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #define mkdir_p(path, mode) mkdir(path, mode)
+#define FSU_OPEN open
+#define FSU_CLOSE close
+#define FSU_READ read
+#define FSU_WRITE write
+#define FSU_O_RDONLY O_RDONLY
+#define FSU_O_WRONLY O_WRONLY
+#define FSU_O_CREAT  O_CREAT
+#define FSU_O_TRUNC  O_TRUNC
+#define FSU_O_BINARY 0
+#define FSU_CREATE_MODE 0666
+typedef ssize_t fsu_ssize_t;
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -29,7 +54,6 @@
 #endif
 
 #if defined(__linux__)
-#include <fcntl.h>
 #include <sys/sendfile.h>
 #include <sys/types.h>
 #endif
@@ -109,13 +133,29 @@ s32 cellFsUtilReadFile(const char* path, void* buf, u64 bufSize, u64* bytesRead)
     path = GUEST_PTR(path, const char*);
     if (!path || !buf) return (s32)CELL_FS_UTIL_ERROR_INVALID_ARGUMENT;
 
-    FILE* f = fopen(path, "rb");
-    if (!f) return (s32)CELL_FS_UTIL_ERROR_NOT_FOUND;
+    /* Raw descriptors skip stdio's per-call buffer allocation and locking.
+     * Loop for partial reads and cap each request at the Linux rw_verify_area
+     * limit so huge buffers still make progress without EINVAL. */
+    int fd = FSU_OPEN(path, FSU_O_RDONLY | FSU_O_BINARY);
+    if (fd < 0) return (s32)CELL_FS_UTIL_ERROR_NOT_FOUND;
 
-    size_t n = fread(buf, 1, (size_t)bufSize, f);
-    fclose(f);
+    const size_t want = (size_t)bufSize;
+    size_t total = 0;
+    unsigned char* dst = (unsigned char*)buf;
+    while (total < want) {
+        size_t chunk = want - total;
+        if (chunk > 0x7ffff000u) chunk = 0x7ffff000u;
+        fsu_ssize_t r = FSU_READ(fd, dst + total, chunk);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        total += (size_t)r;
+    }
+    FSU_CLOSE(fd);
 
-    if (bytesRead) vm_write64((u32)(uintptr_t)bytesRead, (u64)n);
+    if (bytesRead) vm_write64((u32)(uintptr_t)bytesRead, (u64)total);
     return CELL_OK;
 }
 
@@ -125,13 +165,27 @@ s32 cellFsUtilWriteFile(const char* path, const void* buf, u64 size, u64* bytesW
     path = GUEST_PTR(path, const char*);
     if (!path || !buf) return (s32)CELL_FS_UTIL_ERROR_INVALID_ARGUMENT;
 
-    FILE* f = fopen(path, "wb");
-    if (!f) return (s32)CELL_FS_UTIL_ERROR_IO;
+    int fd = FSU_OPEN(path, FSU_O_WRONLY | FSU_O_CREAT | FSU_O_TRUNC | FSU_O_BINARY,
+                      FSU_CREATE_MODE);
+    if (fd < 0) return (s32)CELL_FS_UTIL_ERROR_IO;
 
-    size_t n = fwrite(buf, 1, (size_t)size, f);
-    fclose(f);
+    const size_t want = (size_t)size;
+    size_t total = 0;
+    const unsigned char* src = (const unsigned char*)buf;
+    while (total < want) {
+        size_t chunk = want - total;
+        if (chunk > 0x7ffff000u) chunk = 0x7ffff000u;
+        fsu_ssize_t r = FSU_WRITE(fd, src + total, chunk);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        total += (size_t)r;
+    }
+    FSU_CLOSE(fd);
 
-    if (bytesWritten) vm_write64((u32)(uintptr_t)bytesWritten, (u64)n);
+    if (bytesWritten) vm_write64((u32)(uintptr_t)bytesWritten, (u64)total);
     return CELL_OK;
 }
 

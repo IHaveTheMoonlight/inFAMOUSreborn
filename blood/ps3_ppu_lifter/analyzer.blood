@@ -52,44 +52,64 @@ pub struct ElfAnalysis {
 // Instruction Predicates (zero-alloc on PpuInsnFast)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn fast_is_mflr_r0(f: PpuInsnFast) -> bool {
     f.opcode == 31u8 && f.xo == 339u16 && f.uimm == 8u32 && f.rd == 0u8
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn fast_is_mtlr_r0(f: PpuInsnFast) -> bool {
     f.opcode == 31u8 && f.xo == 467u16 && f.uimm == 8u32 && f.rd == 0u8
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn fast_is_blr(f: PpuInsnFast) -> bool {
     f.opcode == 19u8 && f.xo == 16u16 && f.bo == 20u8 && f.bi == 0u8 && !f.lk
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn fast_is_bctr(f: PpuInsnFast) -> bool {
     f.opcode == 19u8 && f.xo == 528u16 && f.bo == 20u8 && f.bi == 0u8 && !f.lk
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn fast_is_store_lr(f: PpuInsnFast) -> bool {
     (f.opcode == 36u8 || f.opcode == 62u8) && f.rd == 0u8 && f.ra == 1u8 && (f.opcode == 36u8 || f.xo == 0u16)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn fast_is_stack_alloc(f: PpuInsnFast) -> bool {
     (f.opcode == 37u8 || (f.opcode == 62u8 && f.xo == 1u16)) && f.rd == 1u8 && f.ra == 1u8 && f.simm < 0i32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn fast_is_bl(f: PpuInsnFast) -> bool {
     f.opcode == 18u8 && f.lk && !f.aa && f.has_branch_target
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn fast_is_cfg_branch(f: PpuInsnFast) -> bool {
     (f.opcode == 18u8 && !f.lk) || (f.opcode == 16u8 && !f.lk)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn fast_is_uncond_end(f: PpuInsnFast) -> bool {
     fast_is_blr(f) || fast_is_bctr(f) ||
     (f.opcode == 18u8 && !f.lk) ||
     (f.opcode == 19u8 && f.xo == 18u16)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn abs_simm(s: i32) -> u32 {
     if s < 0i32 { (0i64 - s.to_i64()).to_u32() } else { s.to_u32() }
 }
@@ -218,6 +238,8 @@ pub fn discover_import_stubs(insns: [PpuInsn]) -> Vec<ImportStub> {
 //   - Multi-TOC candidate scoring favoring targets nearest the dispatcher
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn is_in_text(addr: u32, text_lo: u32, text_hi: u32) -> bool {
     addr >= text_lo && addr < text_hi && (addr & 3u32) == 0u32
 }
@@ -366,6 +388,7 @@ priv fn resolve_reg_addr_backward(
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn score_table_distance(bctr_addr: u32, targets: [u32]) -> u64 {
     if targets.len() == 0u64 { return 0xFFFFFFFFFFFFFFFFu64 }
     let max_d: u64 = 0u64
@@ -456,21 +479,25 @@ priv fn discover_jump_tables_core(
         }
         if !has_lwzx { continue }
 
-        // Candidate base registers in priority order:
+        // Candidate base registers in priority order (at most two distinct):
         // if offset-table `add` paired a specific register with lwzx_rd, try it first!
-        let cand_regs: Vec<u8> = []
+        let cand0: u8 = 0u8
+        let cand1: u8 = 0u8
+        let cand_n: u64 = 0u64
         if has_add && (add_other_reg == lwzx_ra || add_other_reg == lwzx_rb) {
-            cand_regs.push(add_other_reg)
+            cand0 = add_other_reg
+            cand_n = 1u64
         }
-        if lwzx_ra != 0u8 && (cand_regs.len() == 0u64 || cand_regs[0] != lwzx_ra) {
-            cand_regs.push(lwzx_ra)
+        if lwzx_ra != 0u8 && (cand_n == 0u64 || cand0 != lwzx_ra) {
+            if cand_n == 0u64 { cand0 = lwzx_ra } else { cand1 = lwzx_ra }
+            cand_n = cand_n + 1u64
         }
         if lwzx_rb != 0u8 {
-            let dup = false
-            for ci in 0u64..cand_regs.len() {
-                if cand_regs[ci] == lwzx_rb { dup = true }
+            let dup = (cand_n > 0u64 && cand0 == lwzx_rb) || (cand_n > 1u64 && cand1 == lwzx_rb)
+            if !dup {
+                if cand_n == 0u64 { cand0 = lwzx_rb } else { cand1 = lwzx_rb }
+                cand_n = cand_n + 1u64
             }
-            if !dup { cand_regs.push(lwzx_rb) }
         }
 
         // Score all (toc, base_reg) candidates.
@@ -486,17 +513,12 @@ priv fn discover_jump_tables_core(
         let best_toc: u32 = 0u32
         let has_best = false
 
-        let toc_list: Vec<u32> = []
-        if tocs.len() == 0u64 {
-            toc_list.push(0u32)
-        } else {
-            for ti in 0u64..tocs.len() { toc_list.push(tocs[ti]) }
-        }
+        let toc_n = if tocs.len() == 0u64 { 1u64 } else { tocs.len() }
 
-        for ti in 0u64..toc_list.len() {
-            let toc = toc_list[ti]
-            for ci in 0u64..cand_regs.len() {
-                let creg = cand_regs[ci]
+        for ti in 0u64..toc_n {
+            let toc = if tocs.len() == 0u64 { 0u32 } else { tocs[ti] }
+            for ci in 0u64..cand_n {
+                let creg = if ci == 0u64 { cand0 } else { cand1 }
                 let .Some(tbl_addr) = resolve_reg_addr_backward(
                     insns, lwzx_idx, creg, toc, 48u64,
                     mem_data, phdrs, big_endian, flat_mem, flat_base, use_flat,
@@ -628,6 +650,8 @@ priv fn make_func_rec(start: u32, end: u32) -> FuncRec {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn addr_to_idx_opt(insns: [PpuInsnFast], seg_lo: u32, seg_hi: u32, addr: u32) -> Option<u64> {
     if addr < seg_lo || addr >= seg_hi || (addr & 3u32) != 0u32 {
         return .None
@@ -648,6 +672,8 @@ priv fn addr_to_idx_opt(insns: [PpuInsnFast], seg_lo: u32, seg_hi: u32, addr: u3
     .None
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn lower_bound_u32(sorted: [u32], val: u32) -> u64 {
     let lo: u64 = 0u64
     let hi: u64 = sorted.len()
@@ -658,6 +684,8 @@ priv fn lower_bound_u32(sorted: [u32], val: u32) -> u64 {
     lo
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn is_covered_by(starts: [u32], ends: [u32], addr: u32) -> bool {
     if starts.len() == 0u64 { return false }
     let lo: u64 = 0u64
@@ -919,13 +947,9 @@ pub fn analyze_elf_functions(elf_bytes: [u8]) -> Result<ElfAnalysis, str> {
             if sd == st || st - sd > 32u32 { return }
             let .Some(idx0) = addr_to_idx_opt(insn_view, seg_lo, seg_hi, sd) else { return }
             let .Some(idx1) = addr_to_idx_opt(insn_view, seg_lo, seg_hi, st) else { return }
-            let has_sep = false
-            for k in idx0..idx1 {
-                if fast_is_uncond_end(insn_view[k]) {
-                    has_sep = true
-                    break
-                }
-            }
+            let has_sep = for k in idx0..idx1 {
+                if fast_is_uncond_end(insn_view[k]) { break true }
+            } else { false }
             if !has_sep { drop_list.push(st) }
         })
         for d in 0u64..drop_list.len() {

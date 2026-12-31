@@ -55,7 +55,7 @@ pub const R_PPC64_TOC16_HA: u32 = 50u32
 // SCE / SELF Structures (unfself.py)
 // ============================================================================
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct SceSelfHeader {
     pub magic: u32
     pub version: u32
@@ -106,11 +106,16 @@ pub struct SceSectionInfo {
     pub sh_size: u64
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn is_sce_self(data: [u8]) -> bool {
     if data.len() < 4u64 { return false }
     ps3_core.read_be_u32(data, 0u64) == SCE_SELF_MAGIC
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn is_elf_magic(data: [u8], off: u64) -> bool {
     if off + 4u64 > data.len() { return false }
     data[off] == 0x7Fu8 && data[off + 1u64] == 0x45u8 && data[off + 2u64] == 0x4Cu8 && data[off + 3u64] == 0x46u8
@@ -187,6 +192,8 @@ pub fn parse_sce_header(data: [u8]) -> Result<SceSelfHeader, str> {
     })
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SceSelfHeader.tail_delta(h: SceSelfHeader) -> i64 {
     h.shdr_off.to_i64() - h.e_shoff.to_i64()
 }
@@ -435,17 +442,23 @@ pub struct Elf64Info {
     pub has_opd_section: bool
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn read_u16_e(data: [u8], off: u64, be: bool) -> u16 {
     if be { ps3_core.read_be_u16(data, off) } else { ps3_core.read_le_u16(data, off) }
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn read_u32_e(data: [u8], off: u64, be: bool) -> u32 {
     if be { ps3_core.read_be_u32(data, off) } else { ps3_core.read_le_u32(data, off) }
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn read_u64_e(data: [u8], off: u64, be: bool) -> u64 {
     if be { ps3_core.read_be_u64(data, off) } else { ps3_core.read_le_u64(data, off) }
 }
@@ -487,6 +500,8 @@ pub fn parse_elf64_header(data: [u8], off: u64) -> Result<Elf64Header, str> {
     })
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn in_addr_ranges(addr: u32, ranges: [AddrRange]) -> bool {
     for i in 0u64..ranges.len() {
         let r = ranges[i]
@@ -497,6 +512,8 @@ pub fn in_addr_ranges(addr: u32, ranges: [AddrRange]) -> bool {
     false
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn elf_vaddr_to_offset(phdrs: [ProgramHeader], vaddr: u32) -> Option<u64> {
     let va = vaddr.to_u64()
     for i in 0u64..phdrs.len() {
@@ -508,18 +525,24 @@ pub fn elf_vaddr_to_offset(phdrs: [ProgramHeader], vaddr: u32) -> Option<u64> {
     .None
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn elf_read_vaddr_u32(data: [u8], phdrs: [ProgramHeader], vaddr: u32, be: bool) -> Option<u32> {
     let .Some(off) = elf_vaddr_to_offset(phdrs, vaddr) else { return .None }
     if off + 4u64 > data.len() { return .None }
     .Some(read_u32_e(data, off, be))
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn elf_read_vaddr_u16(data: [u8], phdrs: [ProgramHeader], vaddr: u32, be: bool) -> Option<u16> {
     let .Some(off) = elf_vaddr_to_offset(phdrs, vaddr) else { return .None }
     if off + 2u64 > data.len() { return .None }
     .Some(read_u16_e(data, off, be))
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn elf_read_vaddr_u8(data: [u8], phdrs: [ProgramHeader], vaddr: u32) -> Option<u8> {
     let .Some(off) = elf_vaddr_to_offset(phdrs, vaddr) else { return .None }
     if off >= data.len() { return .None }
@@ -570,16 +593,12 @@ priv fn find_opd_section(shdrs: [SectionHeader], entry: u64) -> Option<(u32, u32
 @overflow(wrap)
 pub fn parse_elf_imports(data: [u8], phdrs: [ProgramHeader], be: bool) -> Vec<ElfImportEntry> {
     let out: Vec<ElfImportEntry> = []
-    let pp: u32 = 0u32
-    let found_pp = false
-    for i in 0u64..phdrs.len() {
+    let pp_opt: Option<u32> = for i in 0u64..phdrs.len() {
         if phdrs[i].p_type == PT_PROC_PRX_PARAM {
-            pp = phdrs[i].p_vaddr.to_u32()
-            found_pp = true
-            break
+            break .Some(phdrs[i].p_vaddr.to_u32())
         }
-    }
-    if !found_pp { return out }
+    } else { .None }
+    let .Some(pp) = pp_opt else { return out }
     let .Some(magic) = elf_read_vaddr_u32(data, phdrs, pp + 4u32, be) else { return out }
     if magic != PROC_PRX_PARAM_MAGIC { return out }
     let .Some(libstub_start) = elf_read_vaddr_u32(data, phdrs, pp + 24u32, be) else { return out }
@@ -719,7 +738,8 @@ pub fn parse_elf64(data: [u8]) -> Result<Elf64Info, str> {
         if ph.p_type == PT_SCE_PPURELA && ph.p_filesz > 0u64 {
             let off = ph.p_offset
             let end = off + ph.p_filesz
-            while off + 24u64 <= end && off + 24u64 <= data.len() {
+            let lim = if end < data.len() { end } else { data.len() }
+            while off + 24u64 <= lim {
                 let r_offset = read_u64_e(data, off, be)
                 let r_info = read_u64_e(data, off + 8u64, be)
                 let r_addend = read_u64_e(data, off + 16u64, be).to_i64()
@@ -880,7 +900,9 @@ pub fn parse_elf64(data: [u8]) -> Result<Elf64Info, str> {
 // PRX Relocation Pre-Linker (prx_relocate.py)
 // ============================================================================
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ppc_ha16(v: u32) -> u16 {
     (((v >> 16u32) + ((v >> 15u32) & 1u32)) & 0xFFFFu32).to_u16()
 }

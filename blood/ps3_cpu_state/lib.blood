@@ -60,26 +60,34 @@ pub fn PpuContext.new() -> PpuContext {
     }
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PpuContext.cr_get(ctx: PpuContext, field: u32) -> u8 {
     let shift = 28u32 - ((field & 7u32) * 4u32)
     ((ctx.cr >> shift) & 0xFu32).to_u8()
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PpuContext.cr_set(mut ctx: PpuContext, field: u32, value: u8) {
     let shift = 28u32 - ((field & 7u32) * 4u32)
     let mask = (0xFu32 << shift) ^ 0xFFFFFFFFu32
     ctx.cr = (ctx.cr & mask) | ((value & 0xFu8).to_u32() << shift)
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PpuContext.cr_bit(ctx: PpuContext, bit: u32) -> bool {
     let shift = 31u32 - (bit & 31u32)
     ((ctx.cr >> shift) & 1u32) != 0u32
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PpuContext.cr_set_bit(mut ctx: PpuContext, bit: u32, val: bool) {
     let shift = 31u32 - (bit & 31u32)
     let mask = 1u32 << shift
@@ -90,26 +98,41 @@ pub fn PpuContext.cr_set_bit(mut ctx: PpuContext, bit: u32, val: bool) {
     }
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PpuContext.cr_set_s64(mut ctx: PpuContext, field: u32, a: i64, b: i64) {
     let val: u8 = if a < b { PPU_CR_LT } else if a > b { PPU_CR_GT } else { PPU_CR_EQ }
     let so: u8 = if (ctx.xer & PPU_XER_SO) != 0u32 { PPU_CR_SO } else { 0u8 }
     ctx.cr_set(field, val | so)
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PpuContext.cr_set_u64(mut ctx: PpuContext, field: u32, a: u64, b: u64) {
     let val: u8 = if a < b { PPU_CR_LT } else if a > b { PPU_CR_GT } else { PPU_CR_EQ }
     let so: u8 = if (ctx.xer & PPU_XER_SO) != 0u32 { PPU_CR_SO } else { 0u8 }
     ctx.cr_set(field, val | so)
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PpuContext.cr_set_s32(mut ctx: PpuContext, field: u32, a: i32, b: i32) {
     ctx.cr_set_s64(field, a.to_i64(), b.to_i64())
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PpuContext.cr_set_u32(mut ctx: PpuContext, field: u32, a: u32, b: u32) {
     ctx.cr_set_u64(field, a.to_u64(), b.to_u64())
 }
 
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PpuContext.cr_set_f64(mut ctx: PpuContext, field: u32, a: f64, b: f64) {
     let val: u8 = if std.f64.is_nan(a) || std.f64.is_nan(b) {
         PPU_CR_SO
@@ -123,19 +146,27 @@ pub fn PpuContext.cr_set_f64(mut ctx: PpuContext, field: u32, a: f64, b: f64) {
     ctx.cr_set(field, val)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn PpuContext.xer_ca(ctx: PpuContext) -> bool {
     (ctx.xer & PPU_XER_CA) != 0u32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn PpuContext.xer_ov(ctx: PpuContext) -> bool {
     (ctx.xer & PPU_XER_OV) != 0u32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn PpuContext.xer_so(ctx: PpuContext) -> bool {
     (ctx.xer & PPU_XER_SO) != 0u32
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PpuContext.xer_set_ca(mut ctx: PpuContext, ca: bool) {
     if ca {
         ctx.xer = ctx.xer | PPU_XER_CA
@@ -144,7 +175,9 @@ pub fn PpuContext.xer_set_ca(mut ctx: PpuContext, ca: bool) {
     }
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PpuContext.xer_set_ov(mut ctx: PpuContext, ov: bool) {
     if ov {
         ctx.xer = ctx.xer | PPU_XER_OV | PPU_XER_SO
@@ -153,20 +186,28 @@ pub fn PpuContext.xer_set_ov(mut ctx: PpuContext, ov: bool) {
     }
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn PpuContext.set_stack(mut ctx: PpuContext, stack_base: u64, stack_size: u64) {
     let sp = (stack_base + stack_size - 48u64) & 0xFFFFFFFFFFFFFFF0u64
     ctx.gpr[1] = sp
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn PpuContext.arg(ctx: PpuContext, idx: u64) -> u64 {
     ctx.gpr[3u64 + (idx & 7u64)]
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn PpuContext.set_ret(mut ctx: PpuContext, val: u64) {
     ctx.gpr[3] = val
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn PpuContext.set_ret_i32(mut ctx: PpuContext, val: i32) {
     ctx.gpr[3] = val.to_i64().to_u64()
 }
@@ -255,7 +296,9 @@ pub fn SpuChannel.new() -> SpuChannel {
     }
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpuChannel.push(mut ch: SpuChannel, val: u32) -> bool {
     if ch.count >= 64u32 { return false }
     let idx = ((ch.head + ch.count) & 63u32).to_u64()
@@ -264,7 +307,9 @@ pub fn SpuChannel.push(mut ch: SpuChannel, val: u32) -> bool {
     true
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpuChannel.pop(mut ch: SpuChannel) -> Option<u32> {
     if ch.count == 0u32 { return .None }
     let v = ch.q[(ch.head & 63u32).to_u64()]
@@ -353,13 +398,17 @@ pub fn SpuContext.new(spu_id: u32) -> SpuContext {
     }
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpuContext.ls_read_u32(ctx: SpuContext, lsa: u32) -> u32 {
     let a = (lsa & 0x3FFFCu32).to_u64()
     ps3_core.read_be_u32(ctx.ls.view_of(), a)
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpuContext.ls_write_u32(mut ctx: SpuContext, lsa: u32, val: u32) {
     let a = (lsa & 0x3FFFCu32).to_u64()
     ctx.ls[a] = (val >> 24u32).to_u8()
@@ -368,7 +417,9 @@ pub fn SpuContext.ls_write_u32(mut ctx: SpuContext, lsa: u32, val: u32) {
     ctx.ls[a + 3u64] = val.to_u8()
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpuContext.ls_read128(ctx: SpuContext, lsa: u32) -> ps3_core.U128 {
     let a = (lsa & 0x3FFF0u32).to_u64()
     let raw = ctx.ls.view_of()
@@ -380,7 +431,9 @@ pub fn SpuContext.ls_read128(ctx: SpuContext, lsa: u32) -> ps3_core.U128 {
     }
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpuContext.ls_write128(mut ctx: SpuContext, lsa: u32, val: ps3_core.U128) {
     let a = lsa & 0x3FFF0u32
     ctx.ls_write_u32(a, val.w0)

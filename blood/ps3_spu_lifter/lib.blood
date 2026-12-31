@@ -36,13 +36,17 @@ pub fn package_ready() -> bool {
 // Formatting & Bit Helpers
 // ============================================================================
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn sign_extend(value: u32, nbits: u32) -> i32 {
     let shift = 32u32 - nbits
     ((value << shift).to_i32()) >> shift.to_i32()
 }
 
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn bits_be(insn: u32, hi: u32, lo: u32) -> u32 {
     let shift = 31u32 - lo
     let width = lo - hi + 1u32
@@ -52,45 +56,47 @@ pub fn bits_be(insn: u32, hi: u32, lo: u32) -> u32 {
 
 pub fn push_hex_upper(mut out: std.bytes.Bytes, val: u64, min_width: u64) {
     let digits = "0123456789ABCDEF"
-    let tmp = std.bytes.Bytes.with_capacity(16u64)
-    let v = val
-    if v == 0u64 {
-        tmp.push_byte(48u8)
-    } else {
-        while v > 0u64 {
-            let nib = v & 0xFu64
-            tmp.push_byte(std.text.byte(digits, nib))
-            v = v >> 4u64
+    let digit_count: u64 = 1u64
+    let probe = val >> 4u64
+    while probe > 0u64 {
+        digit_count = digit_count + 1u64
+        probe = probe >> 4u64
+    }
+    let width = if min_width > digit_count { min_width } else { digit_count }
+    let k: u64 = 0u64
+    while k < width {
+        let d = width - 1u64 - k
+        let ch: u8 = if d >= digit_count {
+            48u8
+        } else {
+            let nib = (val >> (d * 4u64)) & 0xFu64
+            std.text.byte(digits, nib)
         }
-    }
-    while tmp.len() < min_width {
-        tmp.push_byte(48u8)
-    }
-    let n = tmp.len()
-    for k in 0u64..n {
-        out.push_byte(tmp.byte(n - 1u64 - k))
+        out.push_byte(ch)
+        k = k + 1u64
     }
 }
 
 pub fn push_hex_lower(mut out: std.bytes.Bytes, val: u64, min_width: u64) {
     let digits = "0123456789abcdef"
-    let tmp = std.bytes.Bytes.with_capacity(16u64)
-    let v = val
-    if v == 0u64 {
-        tmp.push_byte(48u8)
-    } else {
-        while v > 0u64 {
-            let nib = v & 0xFu64
-            tmp.push_byte(std.text.byte(digits, nib))
-            v = v >> 4u64
+    let digit_count: u64 = 1u64
+    let probe = val >> 4u64
+    while probe > 0u64 {
+        digit_count = digit_count + 1u64
+        probe = probe >> 4u64
+    }
+    let width = if min_width > digit_count { min_width } else { digit_count }
+    let k: u64 = 0u64
+    while k < width {
+        let d = width - 1u64 - k
+        let ch: u8 = if d >= digit_count {
+            48u8
+        } else {
+            let nib = (val >> (d * 4u64)) & 0xFu64
+            std.text.byte(digits, nib)
         }
-    }
-    while tmp.len() < min_width {
-        tmp.push_byte(48u8)
-    }
-    let n = tmp.len()
-    for k in 0u64..n {
-        out.push_byte(tmp.byte(n - 1u64 - k))
+        out.push_byte(ch)
+        k = k + 1u64
     }
 }
 
@@ -148,6 +154,8 @@ pub fn push_unique_u8(mut xs: Vec<u8>, v: u8) {
     xs.push(v)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn contains_u8(xs: [u8], v: u8) -> bool {
     for i in 0u64..xs.len() {
         if xs[i] == v {
@@ -157,6 +165,8 @@ pub fn contains_u8(xs: [u8], v: u8) -> bool {
     false
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn contains_u32(xs: [u32], v: u32) -> bool {
     for i in 0u64..xs.len() {
         if xs[i] == v {
@@ -166,6 +176,7 @@ pub fn contains_u32(xs: [u32], v: u32) -> bool {
     false
 }
 
+@budget(max_heap_allocs: 0)
 pub fn sort_u8_vec(mut xs: Vec<u8>) {
     // Insertion sort (at most 128 SPU GPRs)
     let n = xs.len()

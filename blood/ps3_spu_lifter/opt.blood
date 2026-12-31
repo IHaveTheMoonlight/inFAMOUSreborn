@@ -68,11 +68,13 @@ priv fn reg_mask_clear_raw(mut m: [u64; 2], r: u8) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn reg_mask_or(a: [u64; 2], b: [u64; 2]) -> [u64; 2] {
     [a[0] | b[0], a[1] | b[1]]
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn collect_insn_reads_mask(ins: SpuInsn) -> [u64; 2] {
     let m: [u64; 2] = [0u64; 2]
     let mn = ins.mnemonic

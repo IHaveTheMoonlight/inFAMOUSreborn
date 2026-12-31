@@ -120,6 +120,20 @@ priv fn push_reg_expr(mut out: std.bytes.Bytes, reg: u8, cached: bool) {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn contains_sorted_u32(xs: [u32], v: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let x = xs[mid]
+        if x == v { return true }
+        if x < v { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
 @inline
 priv fn push_func_name(mut out: std.bytes.Bytes, pfx: str, addr: u32) {
     out.push_str(pfx)
@@ -401,14 +415,12 @@ priv fn lift_spu_function_internal(
     }
 
     // Detect infinite no-op self-loop halt idiom (`br .` or nop* + br back into self)
-    let all_nop_br = true
-    for i in 0u64..fin.len() {
+    let all_nop_br = for i in 0u64..fin.len() {
         let mn = fin[i].mnemonic
         if mn != "nop" && mn != "lnop" && mn != "br" && mn != "bra" {
-            all_nop_br = false
-            break
+            break false
         }
-    }
+    } else { true }
     if all_nop_br {
         let last = fin[fin.len() - 1u64]
         if (last.mnemonic == "br" || last.mnemonic == "bra") && last.has_target && last.target >= start && last.target < end {
@@ -829,7 +841,7 @@ priv fn lift_spu_function_internal(
                     push_code_addr_expr(mut out, tgt, opts.reloc)
                     out.push_byte(10u8)
                     out.push_str(ind)
-                    if contains_u32(defined_starts, tgt) {
+                    if contains_sorted_u32(defined_starts, tgt) {
                         push_func_name(mut out, pfx, tgt)
                         out.push_str("(mut ctx, mut rt, mut vm)\n")
                     } else {
@@ -874,7 +886,7 @@ priv fn lift_spu_function_internal(
                 }
             } else if mn == "bi" {
                 let tgt_reg = ins.ra
-                let is_ret = (tgt_reg == 0u8 && !contains_u32(bi_r0_jumps, addr)) || contains_u32(link_returns, addr)
+                let is_ret = (tgt_reg == 0u8 && !contains_sorted_u32(bi_r0_jumps, addr)) || contains_sorted_u32(link_returns, addr)
                 if opts.ibfast && can_lb {
                     out.push_str(ind)
                     out.push_str("if ((")
@@ -1012,7 +1024,7 @@ priv fn lift_spu_function_internal(
                 if use_rc {
                     push_spill_dirty(mut out, ind, rc_plan.written_regs.view_of())
                 }
-                if contains_u32(defined_starts, end) {
+                if contains_sorted_u32(defined_starts, end) {
                     ext_br.push(end)
                 }
                 out.push_str(ind)

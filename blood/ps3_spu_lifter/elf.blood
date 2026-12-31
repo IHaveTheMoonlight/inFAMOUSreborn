@@ -537,16 +537,32 @@ pub fn wrap_spu_elf(code: [u8], base: u32, entry: u32, symbols: [SpuSymbol]) -> 
 // (ported from find_spu_functions.py + spu_lifter.py)
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn is_valid_code_addr(addr: u32, code_start: u32, code_end: u32) -> bool {
     (addr & 3u32) == 0u32 && addr >= code_start && addr < code_end
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn insn_index_by_addr(insns: [SpuInsn], base: u32, addr: u32) -> Option<u64> {
     if addr < base || ((addr - base) & 3u32) != 0u32 {
         return .None
     }
     let idx = ((addr - base) >> 2u32).to_u64()
     if idx < insns.len() { .Some(idx) } else { .None }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn lower_bound_insn_addr(insns: [SpuInsn], addr: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi = insns.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if insns[mid].addr < addr { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
 }
 
 @overflow(wrap)
@@ -689,8 +705,7 @@ priv fn collect_all_seeds(
         } else if mn == "ilhu" {
             ilhu_val.insert(rt, (uimm & 0xFFFFu32) << 16u32)
         } else if mn == "iohl" {
-            if ilhu_val.contains(rt) {
-                let hi_v = ilhu_val.get(rt) ?? 0u32
+            if ilhu_val.get_view(rt) is .Some(hi_v) {
                 let cand = hi_v | (uimm & 0xFFFFu32)
                 ilhu_val.remove(rt)
                 if cand != 0u32 && is_valid_code_addr(cand, code_start, code_end) {
@@ -951,9 +966,8 @@ pub fn compute_bi_r0_jumps(insns: [SpuInsn], bounds: [SpuFuncRange]) -> Vec<u32>
     for bi in 0u64..bounds.len() {
         let s = bounds[bi].start
         let e = bounds[bi].end
-        for idx in 0u64..n {
+        for idx in lower_bound_insn_addr(insns, s)..n {
             let a = insns[idx].addr
-            if a < s { continue }
             if a >= e { break }
             let .Some(tr) = spu_bi_target_reg(insns[idx]) else { continue }
             if tr != 0u8 { continue }
@@ -1025,9 +1039,8 @@ pub fn compute_link_returns(insns: [SpuInsn], bounds: [SpuFuncRange]) -> Vec<u32
     for bi in 0u64..bounds.len() {
         let s = bounds[bi].start
         let e = bounds[bi].end
-        for idx in 0u64..n {
+        for idx in lower_bound_insn_addr(insns, s)..n {
             let a = insns[idx].addr
-            if a < s { continue }
             if a >= e { break }
             let .Some(rn) = spu_bi_target_reg(insns[idx]) else { continue }
             if rn == 0u8 || !link_regs.contains(rn) { continue }
@@ -1145,6 +1158,8 @@ pub fn analyze_spu_raw_blob(data: [u8], base_addr: u32, entry_addr: u32, is_relo
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn empty_shdrs() -> Vec<SpuShdr> {
     []
 }

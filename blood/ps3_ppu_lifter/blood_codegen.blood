@@ -29,6 +29,7 @@ pub fn LiftOptions.default() -> LiftOptions {
     }
 }
 
+@derive(Copy)
 priv struct EmitCtx {
     pub cache_gpr: u32
     pub cache_fpr: u32
@@ -133,6 +134,7 @@ priv fn push_ea_disp(mut b: std.bytes.Bytes, ec: EmitCtx, ra: u8, disp: i32) {
     }
 }
 
+@inline(always)
 priv fn push_ea_idx(mut b: std.bytes.Bytes, ec: EmitCtx, ra: u8, rb: u8) {
     if ra == 0u8 {
         push_gpr(mut b, ec, rb)
@@ -148,115 +150,126 @@ priv fn push_ea_idx(mut b: std.bytes.Bytes, ec: EmitCtx, ra: u8, rb: u8) {
 
 @overflow(wrap)
 priv fn emit_spill_cached(mut b: std.bytes.Bytes, ec: EmitCtx, depth: u64) {
-    for r in 0u64..32u64 {
+    let gm = ec.cache_gpr
+    while gm != 0u32 {
+        let r = std.u32.trailing_zeros(gm).to_u64()
         let bit = 1u32 << r.to_u32()
-        if (ec.cache_gpr & bit) != 0u32 {
-            push_indent(mut b, depth)
-            b.push_str("ctx.gpr[")
-            b.push_u64(r)
-            b.push_str("] = rc_g")
-            b.push_u64(r)
-            b.push_str("\n")
-        }
+        push_indent(mut b, depth)
+        b.push_str("ctx.gpr[")
+        b.push_u64(r)
+        b.push_str("] = rc_g")
+        b.push_u64(r)
+        b.push_str("\n")
+        gm = gm ^ bit
     }
-    for r in 0u64..32u64 {
+    let fm = ec.cache_fpr
+    while fm != 0u32 {
+        let r = std.u32.trailing_zeros(fm).to_u64()
         let bit = 1u32 << r.to_u32()
-        if (ec.cache_fpr & bit) != 0u32 {
-            push_indent(mut b, depth)
-            b.push_str("ctx.fpr[")
-            b.push_u64(r)
-            b.push_str("] = rc_f")
-            b.push_u64(r)
-            b.push_str("\n")
-        }
+        push_indent(mut b, depth)
+        b.push_str("ctx.fpr[")
+        b.push_u64(r)
+        b.push_str("] = rc_f")
+        b.push_u64(r)
+        b.push_str("\n")
+        fm = fm ^ bit
     }
-    for r in 0u64..32u64 {
+    let vm = ec.cache_vr
+    while vm != 0u32 {
+        let r = std.u32.trailing_zeros(vm).to_u64()
         let bit = 1u32 << r.to_u32()
-        if (ec.cache_vr & bit) != 0u32 {
-            push_indent(mut b, depth)
-            b.push_str("ctx.vr[")
-            b.push_u64(r)
-            b.push_str("] = rc_v")
-            b.push_u64(r)
-            b.push_str("\n")
-        }
+        push_indent(mut b, depth)
+        b.push_str("ctx.vr[")
+        b.push_u64(r)
+        b.push_str("] = rc_v")
+        b.push_u64(r)
+        b.push_str("\n")
+        vm = vm ^ bit
     }
 }
 
 @overflow(wrap)
 priv fn emit_reload_cached(mut b: std.bytes.Bytes, ec: EmitCtx, depth: u64) {
-    for r in 0u64..32u64 {
+    let gm = ec.cache_gpr
+    while gm != 0u32 {
+        let r = std.u32.trailing_zeros(gm).to_u64()
         let bit = 1u32 << r.to_u32()
-        if (ec.cache_gpr & bit) != 0u32 {
-            push_indent(mut b, depth)
-            b.push_str("rc_g")
-            b.push_u64(r)
-            b.push_str(" = ctx.gpr[")
-            b.push_u64(r)
-            b.push_str("]\n")
-        }
+        push_indent(mut b, depth)
+        b.push_str("rc_g")
+        b.push_u64(r)
+        b.push_str(" = ctx.gpr[")
+        b.push_u64(r)
+        b.push_str("]\n")
+        gm = gm ^ bit
     }
-    for r in 0u64..32u64 {
+    let fm = ec.cache_fpr
+    while fm != 0u32 {
+        let r = std.u32.trailing_zeros(fm).to_u64()
         let bit = 1u32 << r.to_u32()
-        if (ec.cache_fpr & bit) != 0u32 {
-            push_indent(mut b, depth)
-            b.push_str("rc_f")
-            b.push_u64(r)
-            b.push_str(" = ctx.fpr[")
-            b.push_u64(r)
-            b.push_str("]\n")
-        }
+        push_indent(mut b, depth)
+        b.push_str("rc_f")
+        b.push_u64(r)
+        b.push_str(" = ctx.fpr[")
+        b.push_u64(r)
+        b.push_str("]\n")
+        fm = fm ^ bit
     }
-    for r in 0u64..32u64 {
+    let vm = ec.cache_vr
+    while vm != 0u32 {
+        let r = std.u32.trailing_zeros(vm).to_u64()
         let bit = 1u32 << r.to_u32()
-        if (ec.cache_vr & bit) != 0u32 {
-            push_indent(mut b, depth)
-            b.push_str("rc_v")
-            b.push_u64(r)
-            b.push_str(" = ctx.vr[")
-            b.push_u64(r)
-            b.push_str("]\n")
-        }
+        push_indent(mut b, depth)
+        b.push_str("rc_v")
+        b.push_u64(r)
+        b.push_str(" = ctx.vr[")
+        b.push_u64(r)
+        b.push_str("]\n")
+        vm = vm ^ bit
     }
 }
 
 @overflow(wrap)
 priv fn emit_decl_cached(mut b: std.bytes.Bytes, ec: EmitCtx, depth: u64) {
-    for r in 0u64..32u64 {
+    let gm = ec.cache_gpr
+    while gm != 0u32 {
+        let r = std.u32.trailing_zeros(gm).to_u64()
         let bit = 1u32 << r.to_u32()
-        if (ec.cache_gpr & bit) != 0u32 {
-            push_indent(mut b, depth)
-            b.push_str("let rc_g")
-            b.push_u64(r)
-            b.push_str(": u64 = ctx.gpr[")
-            b.push_u64(r)
-            b.push_str("]\n")
-        }
+        push_indent(mut b, depth)
+        b.push_str("let rc_g")
+        b.push_u64(r)
+        b.push_str(": u64 = ctx.gpr[")
+        b.push_u64(r)
+        b.push_str("]\n")
+        gm = gm ^ bit
     }
-    for r in 0u64..32u64 {
+    let fm = ec.cache_fpr
+    while fm != 0u32 {
+        let r = std.u32.trailing_zeros(fm).to_u64()
         let bit = 1u32 << r.to_u32()
-        if (ec.cache_fpr & bit) != 0u32 {
-            push_indent(mut b, depth)
-            b.push_str("let rc_f")
-            b.push_u64(r)
-            b.push_str(": f64 = ctx.fpr[")
-            b.push_u64(r)
-            b.push_str("]\n")
-        }
+        push_indent(mut b, depth)
+        b.push_str("let rc_f")
+        b.push_u64(r)
+        b.push_str(": f64 = ctx.fpr[")
+        b.push_u64(r)
+        b.push_str("]\n")
+        fm = fm ^ bit
     }
-    for r in 0u64..32u64 {
+    let vm = ec.cache_vr
+    while vm != 0u32 {
+        let r = std.u32.trailing_zeros(vm).to_u64()
         let bit = 1u32 << r.to_u32()
-        if (ec.cache_vr & bit) != 0u32 {
-            push_indent(mut b, depth)
-            b.push_str("let rc_v")
-            b.push_u64(r)
-            b.push_str(": ps3_core.U128 = ctx.vr[")
-            b.push_u64(r)
-            b.push_str("]\n")
-        }
+        push_indent(mut b, depth)
+        b.push_str("let rc_v")
+        b.push_u64(r)
+        b.push_str(": ps3_core.U128 = ctx.vr[")
+        b.push_u64(r)
+        b.push_str("]\n")
+        vm = vm ^ bit
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn has_any_cached(ec: EmitCtx) -> bool {
     ec.cache_gpr != 0u32 || ec.cache_fpr != 0u32 || ec.cache_vr != 0u32
 }
@@ -327,6 +340,8 @@ priv fn emit_call_target(mut b: std.bytes.Bytes, ec: EmitCtx, target: u32, known
     emit_reload_cached(mut b, ec, depth)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn find_jt_match(jump_tables: [JumpTable], addr: u32) -> Option<u64> {
     for i in 0u64..jump_tables.len() {
         if jump_tables[i].bctr_addr == addr {

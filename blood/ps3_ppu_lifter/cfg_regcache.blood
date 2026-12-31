@@ -512,6 +512,8 @@ pub fn insn_reg_effects(ins: PpuInsn) -> InsnRegEffects {
 // Basic-Block CFG Builder
 // ============================================================================
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn find_jt_for_addr(jump_tables: [JumpTable], addr: u32) -> Option<u64> {
     for i in 0u64..jump_tables.len() {
         if jump_tables[i].bctr_addr == addr {
@@ -817,6 +819,7 @@ priv fn make_rc_name(prefix: str, idx: u8) -> str {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn count_bits_u32(mask: u32) -> u64 {
     std.u32.popcount(mask).to_u64()
 }

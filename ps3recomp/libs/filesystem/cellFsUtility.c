@@ -7,6 +7,7 @@
 
 #include "cellFsUtility.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host pointer */
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -19,6 +20,12 @@
 #define mkdir_p(path, mode) mkdir(path, mode)
 #endif
 
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/sendfile.h>
+#include <sys/types.h>
+#endif
+
 /* Create directory and all parents */
 s32 cellFsUtilMkdirAll(const char* path, u32 mode)
 {
@@ -28,6 +35,16 @@ s32 cellFsUtilMkdirAll(const char* path, u32 mode)
     char tmp[1024];
     size_t len = strlen(path);
     if (len >= sizeof(tmp)) return (s32)CELL_FS_UTIL_ERROR_INVALID_ARGUMENT;
+
+    /* Fast path: a single mkdir either creates the leaf directly or tells us
+     * the whole path already exists (the common repeat-call case). Paths with
+     * backslashes keep the old separator-normalisation path below. */
+    int has_backslash = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (path[i] == '\\') { has_backslash = 1; break; }
+    }
+    if (!has_backslash && (mkdir_p(path, mode) == 0 || errno == EEXIST))
+        return CELL_OK;
 
     memcpy(tmp, path, len + 1);
 
@@ -94,6 +111,36 @@ s32 cellFsUtilCopyFile(const char* srcPath, const char* dstPath)
     dstPath = GUEST_PTR(dstPath, const char*);
     srcPath = GUEST_PTR(srcPath, const char*);
     if (!srcPath || !dstPath) return (s32)CELL_FS_UTIL_ERROR_INVALID_ARGUMENT;
+
+#if defined(__linux__)
+    int sfd = open(srcPath, O_RDONLY);
+    if (sfd < 0) return (s32)CELL_FS_UTIL_ERROR_NOT_FOUND;
+
+    struct stat st;
+    if (fstat(sfd, &st) == 0 && S_ISREG(st.st_mode)) {
+        int dfd = open(dstPath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (dfd < 0) { close(sfd); return (s32)CELL_FS_UTIL_ERROR_IO; }
+
+        off_t off = 0;
+        int ok = 1, retry_stdio = 0;
+        for (;;) {
+            ssize_t n = sendfile(dfd, sfd, &off, (size_t)1 << 20);
+            if (n > 0) continue;
+            if (n == 0) break;
+            if (errno == EINTR) continue;
+            if (errno == EINVAL || errno == ENOSYS || errno == EXDEV || errno == EOPNOTSUPP)
+                retry_stdio = 1;
+            ok = 0;
+            break;
+        }
+        if (close(dfd) != 0) ok = 0;
+        close(sfd);
+        if (ok) return CELL_OK;
+        if (!retry_stdio) return (s32)CELL_FS_UTIL_ERROR_IO;
+    } else {
+        close(sfd);
+    }
+#endif
 
     FILE* src = fopen(srcPath, "rb");
     if (!src) return (s32)CELL_FS_UTIL_ERROR_NOT_FOUND;

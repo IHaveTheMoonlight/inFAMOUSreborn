@@ -45,6 +45,8 @@ pub fn Ps3Semaphore.waiter_count(s: Ps3Semaphore) -> u64 {
     s.waiters.load(.Acquire)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3Semaphore.try_wait(s: Ps3Semaphore) -> i32 {
     if s.sem.try_acquire_one() {
         ps3_core.CELL_OK
@@ -86,6 +88,8 @@ pub fn Ps3Semaphore.timed_wait_ns(s: Ps3Semaphore, timeout_ns: u64) -> i32 {
     if ok { ps3_core.CELL_OK } else { ps3_core.CELL_ETIMEDOUT }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3Semaphore.post(s: Ps3Semaphore, count: u64) -> i32 {
     if count == 0u64 { return ps3_core.CELL_OK }
     let cur = s.sem.available_permits()
@@ -108,6 +112,8 @@ pub fn Ps3WaitFlag.new() -> Ps3WaitFlag {
     Ps3WaitFlag { flag: std.sync.WaitFlag.new() }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3WaitFlag.set(w: Ps3WaitFlag) {
     w.flag.notify_all()
 }
@@ -160,6 +166,8 @@ pub fn Ps3Condvar.waiter_count(cv: Ps3Condvar) -> u64 {
     cv.waiters.load(.Acquire)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3Condvar.signal(cv: Ps3Condvar) {
     let _ = cv.seq.fetch_add(1u64, .AcqRel)
     if cv.waiters.load(.Acquire) > 0u64 {
@@ -167,6 +175,8 @@ pub fn Ps3Condvar.signal(cv: Ps3Condvar) {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3Condvar.broadcast(cv: Ps3Condvar) {
     let _ = cv.seq.fetch_add(1u64, .AcqRel)
     let w = cv.waiters.load(.Acquire)
@@ -240,6 +250,8 @@ pub fn Ps3Event.is_signaled(ev: Ps3Event) -> bool {
     ev.signaled.load(.Acquire) != 0u32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3Event.set(ev: Ps3Event) {
     ev.signaled.store(1u32, .Release)
     if ev.manual_reset {
@@ -255,6 +267,8 @@ pub fn Ps3Event.reset(ev: Ps3Event) {
     ev.signaled.store(0u32, .Release)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3Event.pulse(ev: Ps3Event) {
     ev.signaled.store(1u32, .Release)
     if ev.manual_reset {
@@ -324,6 +338,8 @@ pub fn Ps3EventFlag.get(ef: Ps3EventFlag) -> u64 {
     ef.pattern.load(.Acquire)
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3EventFlag.set(ef: Ps3EventFlag, bitptn: u64) -> i32 {
     let _ = ef.pattern.fetch_or(bitptn, .AcqRel)
     ef.cv.broadcast()
@@ -331,22 +347,30 @@ pub fn Ps3EventFlag.set(ef: Ps3EventFlag, bitptn: u64) -> i32 {
 }
 
 // PS3 Lv-2 semantics: pattern &= keep_mask
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3EventFlag.clear_mask(ef: Ps3EventFlag, keep_mask: u64) -> i32 {
     let _ = ef.pattern.fetch_and(keep_mask, .AcqRel)
     ps3_core.CELL_OK
 }
 
 // Convenience helper: clears specified bits (pattern &= ~bits_to_clear)
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3EventFlag.clear_bits(ef: Ps3EventFlag, bits_to_clear: u64) -> i32 {
     let _ = ef.pattern.fetch_and(bits_to_clear ^ 0xFFFFFFFFFFFFFFFFu64, .AcqRel)
     ps3_core.CELL_OK
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3EventFlag.cancel(ef: Ps3EventFlag) {
     ef.canceled.store(1u32, .Release)
     ef.cv.broadcast()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3EventFlag.reset_cancel(ef: Ps3EventFlag) {
     ef.canceled.store(0u32, .Release)
 }
@@ -459,6 +483,8 @@ pub fn Ps3RwLock.is_locked(rw: Ps3RwLock) -> bool {
     rw.state.load(.Acquire) != 0i64
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3RwLock.try_read_lock(rw: Ps3RwLock) -> bool {
     if rw.writers_waiting.load(.Acquire) > 0u64 {
         return false
@@ -487,6 +513,8 @@ pub fn Ps3RwLock.read_lock_timeout_ms(rw: Ps3RwLock, timeout_ms: u64) -> i32 {
     ps3_core.CELL_ETIMEDOUT
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3RwLock.read_unlock(rw: Ps3RwLock) -> i32 {
     let prev = rw.state.fetch_sub(1i64, .AcqRel)
     if prev <= 0i64 {
@@ -533,6 +561,8 @@ pub fn Ps3RwLock.write_lock_timeout_ms(rw: Ps3RwLock, timeout_ms: u64) -> i32 {
     rc
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3RwLock.write_unlock(rw: Ps3RwLock) -> i32 {
     let (_actual, ok) = rw.state.compare_exchange(-1i64, 0i64, .AcqRel, .Acquire)
     if !ok { return ps3_core.CELL_EPERM }
@@ -576,6 +606,8 @@ pub fn Ps3SpinLock.try_lock(sl: Ps3SpinLock) -> bool {
     ok
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn Ps3SpinLock.lock(sl: Ps3SpinLock) {
     if sl.try_lock() { return }
     let _ = sl.contention.fetch_add(1u64, .Relaxed)
@@ -616,6 +648,8 @@ pub fn WaitableTimer.new(manual_reset: bool) -> WaitableTimer {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn WaitableTimer.set(mut t: WaitableTimer, now_ns: u64, delay_ms: u64, period_ms: u64) {
     t.active = true
     t.signaled = false
@@ -623,6 +657,8 @@ pub fn WaitableTimer.set(mut t: WaitableTimer, now_ns: u64, delay_ms: u64, perio
     t.period_ns = period_ms * NS_PER_MS
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn WaitableTimer.cancel(mut t: WaitableTimer) {
     t.active = false
     t.period_ns = 0u64
@@ -788,6 +824,8 @@ pub fn ThreadRegistry.register(
     tid
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn find_thread_index(reg: ThreadRegistry, tid: u64) -> Option<u64> {
     for i in 0u64..reg.threads.len() {
         if reg.threads[i].tid == tid {
@@ -867,6 +905,7 @@ pub fn ThreadRegistry.unregister(mut reg: ThreadRegistry, tid: u64) -> bool {
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn ThreadRegistry.active_count(reg: ThreadRegistry) -> u64 {
     let n: u64 = 0u64
     for i in 0u64..reg.threads.len() {
@@ -878,6 +917,8 @@ pub fn ThreadRegistry.active_count(reg: ThreadRegistry) -> u64 {
     n
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ThreadRegistry.count(reg: ThreadRegistry) -> u64 {
     reg.threads.len()
 }

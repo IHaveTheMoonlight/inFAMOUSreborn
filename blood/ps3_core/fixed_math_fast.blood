@@ -50,6 +50,7 @@ priv const CORE_FXM_LOG_C9: f32 = std.f32.from_bits(0x3DE38E39u32)
 // Exact integer floor(sqrt(n)) using the bit-by-bit restoring algorithm.
 // Pure integer arithmetic (zero floating point).
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn core_fxm_isqrt_u64(n: u64) -> u64 {
     if n == 0u64 {
@@ -130,6 +131,7 @@ pub fn native_core_q16_sqrt(x: i32) -> i32 {
 // reduction, evaluates degree-7 sin and degree-6 cos polynomials, then selects
 // the quadrant. NaN and infinities return (0.0, 0.0).
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn core_fxm_sincos_scalar(x: f32) -> (f32, f32) {
     let xb = std.f32.to_bits(x)
@@ -173,6 +175,7 @@ priv fn core_fxm_sincos_scalar(x: f32) -> (f32, f32) {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn core_fxm_f32x8_to_u32x8(v: simd<f32, 8>) -> simd<u32, 8> {
     let t: [u8; 32] = [0u8; 32]
@@ -181,6 +184,7 @@ priv fn core_fxm_f32x8_to_u32x8(v: simd<f32, 8>) -> simd<u32, 8> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn core_fxm_i32x8_to_u32x8(v: simd<i32, 8>) -> simd<u32, 8> {
     let t: [u8; 32] = [0u8; 32]
@@ -189,6 +193,7 @@ priv fn core_fxm_i32x8_to_u32x8(v: simd<i32, 8>) -> simd<u32, 8> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn core_fxm_u32x8_to_f32x8(v: simd<u32, 8>) -> simd<f32, 8> {
     let t: [u8; 32] = [0u8; 32]
@@ -197,6 +202,7 @@ priv fn core_fxm_u32x8_to_f32x8(v: simd<u32, 8>) -> simd<f32, 8> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn core_fxm_sincos_vec8(x: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
     let zero = std.simd.f32x8.splat(0.0f32)
@@ -312,6 +318,7 @@ pub fn native_core_fast_sincos_batch(
 // 2^n from exponent bits ((n + 127) << 23), and multiplies by a degree-4
 // minimax polynomial for 2^f. NaN returns 0.0.
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn core_fxm_exp2_scalar(x: f32) -> f32 {
     let xb = std.f32.to_bits(x)
@@ -343,6 +350,7 @@ priv fn core_fxm_exp2_scalar(x: f32) -> f32 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn core_fxm_exp2_vec8(x: simd<f32, 8>) -> simd<f32, 8> {
     let lo = std.simd.f32x8.splat(-126.0f32)
@@ -429,6 +437,7 @@ pub fn native_core_fast_exp2_batch(
 // mantissa into [sqrt(0.5), sqrt(2)], and evaluates an odd atanh-form minimax
 // polynomial. NaN returns 0.0; non-positive inputs clamp to -128.0.
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn core_fxm_log2_scalar(x: f32) -> f32 {
     let xb = std.f32.to_bits(x)
@@ -480,6 +489,7 @@ priv fn core_fxm_log2_scalar(x: f32) -> f32 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn core_fxm_log2_vec8(x: simd<f32, 8>, xb: simd<u32, 8>) -> simd<f32, 8> {
     let exp_u = (xb >> std.simd.u32x8.splat(23u32)) & std.simd.u32x8.splat(0xFFu32)

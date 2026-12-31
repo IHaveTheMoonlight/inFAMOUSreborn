@@ -114,6 +114,7 @@ pub fn native_core_spsc_ring_read(
 // are preserved, including earlier bits in the starting byte. Returns the
 // ending bit offset as i32, -1i32 on invalid parameters, or -2i32 if the write
 // would exceed `dst_bytes * 8` bits (dst untouched).
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_core_bitwriter_put_msb(
@@ -161,6 +162,38 @@ pub fn native_core_bitwriter_put_msb(
         }
         return end_bits.to_i32()
     }
+
+    // Unaligned fast paths: patch one 32-bit big-endian window (and, when the
+    // value crosses the window boundary, a fifth trailing byte).
+    let byte_index = p >> 3u64
+    let bit_off = (p & 7u64).to_u32()
+    let dst_n = dst_bytes.to_u64()
+    if byte_index + 4u64 <= dst_n {
+        let cur = std.bytes.load_u32_be(dst, byte_index)
+        if bit_off + nbits <= 32u32 {
+            let mask_n = (1u32 << nbits) - 1u32
+            let shift = 32u32 - bit_off - nbits
+            let mask = mask_n << shift
+            let patched = (cur & (0xFFFFFFFFu32 ^ mask)) | ((value & mask_n) << shift)
+            std.bytes.store_u32_be_slice(mut dst, byte_index, patched)
+            return end_bits.to_i32()
+        }
+        if byte_index + 5u64 <= dst_n {
+            let first_bits = 32u32 - bit_off
+            let tail_bits = nbits - first_bits
+            let first_mask = (1u32 << first_bits) - 1u32
+            let patched = (cur & (0xFFFFFFFFu32 ^ first_mask)) | ((value >> tail_bits) & first_mask)
+            std.bytes.store_u32_be_slice(mut dst, byte_index, patched)
+            let tail_index = byte_index + 4u64
+            let tail_mask = (1u32 << tail_bits) - 1u32
+            let tail_shift = 8u32 - tail_bits
+            let keep = (1u32 << tail_shift) - 1u32
+            let cur_tail = dst[tail_index].to_u32()
+            dst[tail_index] = ((cur_tail & keep) | ((value & tail_mask) << tail_shift)).to_u8()
+            return end_bits.to_i32()
+        }
+    }
+
     while p < end_bits {
         let byte_index = p >> 3u64
         let bit_off = (p & 7u64).to_u32()
@@ -182,6 +215,7 @@ pub fn native_core_bitwriter_put_msb(
 // Bit 0 is the MSB (0x80) of `src[0]`. Stores the value into `out_val1[0]` and
 // returns the ending bit offset as i32, -1i32 on invalid parameters, or -2i32
 // if the read would exceed `src_bytes * 8` bits (out_val1 untouched).
+@inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn native_core_bitreader_get_msb(
@@ -225,6 +259,31 @@ pub fn native_core_bitreader_get_msb(
         out_val1[0] = acc
         return end_bits.to_i32()
     }
+
+    // Unaligned fast paths: extract from one 32-bit big-endian window, or from
+    // a 40-bit window (four bytes + fifth byte) when the read crosses it.
+    let byte_index = p >> 3u64
+    let bit_off = (p & 7u64).to_u32()
+    let src_n = src_bytes.to_u64()
+    let mask_n: u32 = if nbits == 32u32 { 0xFFFFFFFFu32 } else { (1u32 << nbits) - 1u32 }
+    if byte_index + 4u64 <= src_n {
+        let word = std.bytes.load_u32_be(src, byte_index)
+        if bit_off + nbits <= 32u32 {
+            let shift = 32u32 - bit_off - nbits
+            acc = (word >> shift) & mask_n
+            out_val1[0] = acc
+            return end_bits.to_i32()
+        }
+        if byte_index + 5u64 <= src_n {
+            let next = src[byte_index + 4u64].to_u32()
+            let combined: u64 = (word.to_u64() << 8u64) | next.to_u64()
+            let shift = 40u64 - bit_off.to_u64() - nbits.to_u64()
+            acc = ((combined >> shift) & mask_n.to_u64()).to_u32()
+            out_val1[0] = acc
+            return end_bits.to_i32()
+        }
+    }
+
     while p < end_bits {
         let byte_index = p >> 3u64
         let bit_off = (p & 7u64).to_u32()

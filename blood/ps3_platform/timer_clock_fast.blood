@@ -27,6 +27,7 @@ namespace ps3_platform
 // `out_q1` has fewer than 1 slot, or -2 without modifying outputs when the
 // quotient overflows u64 (`hi >= denom`).
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_plat_mul_div_u64(
@@ -243,16 +244,10 @@ pub fn native_plat_frametime_stats_f32(
         sum = sum + a[7]
         i += 8u64
     }
-    let min_arr = std.simd.f32x8.to_array(min_vec)
-    let max_arr = std.simd.f32x8.to_array(max_vec)
-    let min_v: f32 = min_arr[0]
-    let max_v: f32 = max_arr[0]
-    let k: u64 = 1u64
-    while k < 8u64 {
-        if min_arr[k] < min_v { min_v = min_arr[k] }
-        if max_arr[k] > max_v { max_v = max_arr[k] }
-        k += 1u64
-    }
+    let min_scalar = std.simd.f32x8.reduce_min(min_vec)
+    let max_scalar = std.simd.f32x8.reduce_max(max_vec)
+    let min_v: f32 = min_scalar
+    let max_v: f32 = max_scalar
     while i < n {
         let s = samples_ms[i]
         if !std.f32.is_finite(s) || s < 0.0f32 {

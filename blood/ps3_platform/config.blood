@@ -366,6 +366,8 @@ pub fn PlatformConfig.default() -> PlatformConfig {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn parse_frontier_mode(v: str) -> u32 {
     let t = std.text.trim_view(v)
     if t.len() == 0u64 { return 0u32 }

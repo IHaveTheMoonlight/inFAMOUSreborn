@@ -345,82 +345,98 @@ pub fn U128.bit_not(a: U128) -> U128 {
 // ============================================================================
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn read_be_u16(b: [u8], at: u64) -> u16 {
     std.bytes.load_u16_be(b, at)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn read_be_u32(b: [u8], at: u64) -> u32 {
     std.bytes.load_u32_be(b, at)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn read_be_u64(b: [u8], at: u64) -> u64 {
     std.bytes.load_u64_be(b, at)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn read_be_f32(b: [u8], at: u64) -> f32 {
     std.f32.from_bits(read_be_u32(b, at))
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn read_be_f64(b: [u8], at: u64) -> f64 {
     std.f64.from_bits(read_be_u64(b, at))
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn write_be_u16(mut b: [u8], at: u64, v: u16) {
     std.bytes.store_u16_be_slice(mut b, at, v)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn write_be_u32(mut b: [u8], at: u64, v: u32) {
     std.bytes.store_u32_be_slice(mut b, at, v)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn write_be_u64(mut b: [u8], at: u64, v: u64) {
     std.bytes.store_u64_be_slice(mut b, at, v)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn read_le_u16(b: [u8], at: u64) -> u16 {
     std.bytes.load_u16_le(b, at)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn read_le_u32(b: [u8], at: u64) -> u32 {
     std.bytes.load_u32_le(b, at)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn read_le_u64(b: [u8], at: u64) -> u64 {
     std.bytes.load_u64_le(b, at)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn write_le_u16(mut b: [u8], at: u64, v: u16) {
     std.bytes.store_u16_le_slice(mut b, at, v)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn write_le_u32(mut b: [u8], at: u64, v: u32) {
     std.bytes.store_u32_le_slice(mut b, at, v)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn write_le_u64(mut b: [u8], at: u64, v: u64) {
     std.bytes.store_u64_le_slice(mut b, at, v)
@@ -433,41 +449,54 @@ pub fn write_le_u64(mut b: [u8], at: u64, v: u64) {
 @inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
+priv fn core_fnv1a_32_u64_word(h: u32, w: u64) -> u32 {
+    let v: u32 = h
+    v = (v ^ (w & 0xFFu64).to_u32()) * 16777619u32
+    v = (v ^ ((w >> 8u64) & 0xFFu64).to_u32()) * 16777619u32
+    v = (v ^ ((w >> 16u64) & 0xFFu64).to_u32()) * 16777619u32
+    v = (v ^ ((w >> 24u64) & 0xFFu64).to_u32()) * 16777619u32
+    v = (v ^ ((w >> 32u64) & 0xFFu64).to_u32()) * 16777619u32
+    v = (v ^ ((w >> 40u64) & 0xFFu64).to_u32()) * 16777619u32
+    v = (v ^ ((w >> 48u64) & 0xFFu64).to_u32()) * 16777619u32
+    (v ^ (w >> 56u64).to_u32()) * 16777619u32
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn core_fnv1a_64_u64_word(h: u64, w: u64) -> u64 {
+    let v: u64 = h
+    v = (v ^ (w & 0xFFu64)) * 1099511628211u64
+    v = (v ^ ((w >> 8u64) & 0xFFu64)) * 1099511628211u64
+    v = (v ^ ((w >> 16u64) & 0xFFu64)) * 1099511628211u64
+    v = (v ^ ((w >> 24u64) & 0xFFu64)) * 1099511628211u64
+    v = (v ^ ((w >> 32u64) & 0xFFu64)) * 1099511628211u64
+    v = (v ^ ((w >> 40u64) & 0xFFu64)) * 1099511628211u64
+    v = (v ^ ((w >> 48u64) & 0xFFu64)) * 1099511628211u64
+    (v ^ (w >> 56u64)) * 1099511628211u64
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn fnv1a_32(data: [u8]) -> u32 {
     let h: u32 = 2166136261u32
     let n = data.len()
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 8u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 16u64))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 24u64))
+        i += 32u64
+    }
     while i + 16u64 <= n {
-        let w0 = std.bytes.load_u64_le(data, i)
-        let w1 = std.bytes.load_u64_le(data, i + 8u64)
-        h = (h ^ (w0 & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ ((w0 >> 8u64) & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ ((w0 >> 16u64) & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ ((w0 >> 24u64) & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ ((w0 >> 32u64) & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ ((w0 >> 40u64) & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ ((w0 >> 48u64) & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ (w0 >> 56u64).to_u32()) * 16777619u32
-        h = (h ^ (w1 & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ ((w1 >> 8u64) & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ ((w1 >> 16u64) & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ ((w1 >> 24u64) & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ ((w1 >> 32u64) & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ ((w1 >> 40u64) & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ ((w1 >> 48u64) & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ (w1 >> 56u64).to_u32()) * 16777619u32
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i))
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i + 8u64))
         i += 16u64
     }
     while i + 8u64 <= n {
-        let w = std.bytes.load_u64_le(data, i)
-        h = (h ^ (w & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ ((w >> 8u64) & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ ((w >> 16u64) & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ ((w >> 24u64) & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ ((w >> 32u64) & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ ((w >> 40u64) & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ ((w >> 48u64) & 0xFFu64).to_u32()) * 16777619u32
-        h = (h ^ (w >> 56u64).to_u32()) * 16777619u32
+        h = core_fnv1a_32_u64_word(h, std.bytes.load_u64_le(data, i))
         i += 8u64
     }
     while i + 4u64 <= n {
@@ -492,37 +521,20 @@ pub fn fnv1a_64(data: [u8]) -> u64 {
     let h: u64 = 14695981039346656037u64
     let n = data.len()
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 8u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 16u64))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 24u64))
+        i += 32u64
+    }
     while i + 16u64 <= n {
-        let w0 = std.bytes.load_u64_le(data, i)
-        let w1 = std.bytes.load_u64_le(data, i + 8u64)
-        h = (h ^ (w0 & 0xFFu64)) * 1099511628211u64
-        h = (h ^ ((w0 >> 8u64) & 0xFFu64)) * 1099511628211u64
-        h = (h ^ ((w0 >> 16u64) & 0xFFu64)) * 1099511628211u64
-        h = (h ^ ((w0 >> 24u64) & 0xFFu64)) * 1099511628211u64
-        h = (h ^ ((w0 >> 32u64) & 0xFFu64)) * 1099511628211u64
-        h = (h ^ ((w0 >> 40u64) & 0xFFu64)) * 1099511628211u64
-        h = (h ^ ((w0 >> 48u64) & 0xFFu64)) * 1099511628211u64
-        h = (h ^ (w0 >> 56u64)) * 1099511628211u64
-        h = (h ^ (w1 & 0xFFu64)) * 1099511628211u64
-        h = (h ^ ((w1 >> 8u64) & 0xFFu64)) * 1099511628211u64
-        h = (h ^ ((w1 >> 16u64) & 0xFFu64)) * 1099511628211u64
-        h = (h ^ ((w1 >> 24u64) & 0xFFu64)) * 1099511628211u64
-        h = (h ^ ((w1 >> 32u64) & 0xFFu64)) * 1099511628211u64
-        h = (h ^ ((w1 >> 40u64) & 0xFFu64)) * 1099511628211u64
-        h = (h ^ ((w1 >> 48u64) & 0xFFu64)) * 1099511628211u64
-        h = (h ^ (w1 >> 56u64)) * 1099511628211u64
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i))
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i + 8u64))
         i += 16u64
     }
     while i + 8u64 <= n {
-        let w = std.bytes.load_u64_le(data, i)
-        h = (h ^ (w & 0xFFu64)) * 1099511628211u64
-        h = (h ^ ((w >> 8u64) & 0xFFu64)) * 1099511628211u64
-        h = (h ^ ((w >> 16u64) & 0xFFu64)) * 1099511628211u64
-        h = (h ^ ((w >> 24u64) & 0xFFu64)) * 1099511628211u64
-        h = (h ^ ((w >> 32u64) & 0xFFu64)) * 1099511628211u64
-        h = (h ^ ((w >> 40u64) & 0xFFu64)) * 1099511628211u64
-        h = (h ^ ((w >> 48u64) & 0xFFu64)) * 1099511628211u64
-        h = (h ^ (w >> 56u64)) * 1099511628211u64
+        h = core_fnv1a_64_u64_word(h, std.bytes.load_u64_le(data, i))
         i += 8u64
     }
     while i + 4u64 <= n {

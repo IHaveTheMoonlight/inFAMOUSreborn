@@ -30,31 +30,37 @@ pub fn mul_div_u64(x: u64, num: u64, den: u64) -> u64 {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ticks_from_ns(ns: u64) -> u64 {
     mul_div_u64(ns, PS3_TIMEBASE_HZ, NS_PER_SEC)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ns_from_ticks(ticks: u64) -> u64 {
     mul_div_u64(ticks, NS_PER_SEC, PS3_TIMEBASE_HZ)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ticks_from_us(us: u64) -> u64 {
     mul_div_u64(us, PS3_TIMEBASE_HZ, US_PER_SEC)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn us_from_ticks(ticks: u64) -> u64 {
     mul_div_u64(ticks, US_PER_SEC, PS3_TIMEBASE_HZ)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ticks_from_ms(ms: u64) -> u64 {
     mul_div_u64(ms, PS3_TIMEBASE_HZ, MS_PER_SEC)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn ms_from_ticks(ticks: u64) -> u64 {
     mul_div_u64(ticks, MS_PER_SEC, PS3_TIMEBASE_HZ)
 }
@@ -256,6 +262,8 @@ pub struct HzSnapshot {
     pub captured_ns: u64
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HzSnapshot.zero() -> HzSnapshot {
     HzSnapshot {
         counters: [0i64; 32],
@@ -264,6 +272,8 @@ pub fn HzSnapshot.zero() -> HzSnapshot {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HzSnapshot.diff(curr: HzSnapshot, prev: HzSnapshot) -> HzSnapshot {
     let out: [i64; 32] = [0i64; 32]
     let i: u64 = 0u64
@@ -349,6 +359,8 @@ pub fn HzStats.new() -> HzStats {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HzStats.add(h: HzStats, idx: u64, delta: i64) {
     let d = delta.to_u64()
     match idx {
@@ -388,6 +400,8 @@ pub fn HzStats.add(h: HzStats, idx: u64, delta: i64) {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HzStats.load(h: HzStats, idx: u64) -> i64 {
     let v: u64 = match idx {
         0 => h.c0.load(.Relaxed),
@@ -427,6 +441,8 @@ pub fn HzStats.load(h: HzStats, idx: u64) -> i64 {
     v.to_i64()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HzStats.store(h: HzStats, idx: u64, val: i64) {
     let v = val.to_u64()
     match idx {

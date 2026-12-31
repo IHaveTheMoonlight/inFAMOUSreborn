@@ -33,6 +33,8 @@ pub fn LogLevel.rank(lvl: LogLevel) -> u8 {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn LogLevel.name(lvl: LogLevel) -> str {
     match lvl {
         .Off => "OFF",
@@ -111,6 +113,8 @@ pub fn LogFilter.parse(spec: str) -> LogFilter {
     LogFilter { default_level, rules }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn LogFilter.level_for(f: LogFilter, module: str) -> LogLevel {
     let matched: Option<LogLevel> = .None
     for i in 0u64..f.rules.len() {
@@ -122,6 +126,8 @@ pub fn LogFilter.level_for(f: LogFilter, module: str) -> LogLevel {
     matched ?? f.default_level
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn LogFilter.enabled(f: LogFilter, module: str, level: LogLevel) -> bool {
     let req = level.rank()
     if req == 0u8 { return false }
@@ -203,6 +209,8 @@ pub fn DiagLogger.log_stderr(mut lg: DiagLogger, level: LogLevel, module: str, m
     true
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn DiagLogger.count(lg: DiagLogger) -> u64 {
     lg.ring.len()
 }

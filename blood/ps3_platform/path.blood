@@ -80,6 +80,7 @@ priv fn ascii_upper(b: u8) -> u8 {
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn find_first_byte_or_len(b: [u8], target: u8) -> u64 {
+    // Bounds are checked here so callers can forward arbitrary slices safely.
     let n = b.len()
     if n <= 0x7FFFFFFFu64 {
         let r = ps3_core.native_core_find_byte_simd(b, n.to_u32(), target)
@@ -189,9 +190,17 @@ priv fn join_posix(root: str, rel_parts: [str]) -> str {
     while end > 1u64 && (rb[end - 1u64] == 47u8 || rb[end - 1u64] == 92u8) {
         end = end - 1u64
     }
-    for i in 0u64..end {
-        let c = rb[i]
-        b.push_byte(if c == 92u8 { 47u8 } else { c })
+    let first_bs = find_first_byte_or_len(rb[0u64..end], 92u8)
+    if first_bs == end {
+        b.push_bytes(rb[0u64..end])
+    } else {
+        if first_bs > 0u64 {
+            b.push_bytes(rb[0u64..first_bs])
+        }
+        for i in first_bs..end {
+            let c = rb[i]
+            b.push_byte(if c == 92u8 { 47u8 } else { c })
+        }
     }
     for i in 0u64..rel_parts.len() {
         if b.len() > 0u64 && b.view_of()[b.len() - 1u64] != 47u8 {
@@ -218,12 +227,18 @@ pub fn posix_to_windows_path(p: str) -> str {
         return p.clone()
     }
     let out = std.bytes.Bytes.with_capacity(n)
-    if first_slash > 0u64 {
-        out.push_bytes(b[0u64..first_slash])
-    }
-    for i in first_slash..n {
-        let c = b[i]
-        out.push_byte(if c == 47u8 { 92u8 } else { c })
+    let start: u64 = 0u64
+    while start < n {
+        let slash = start + find_first_byte_or_len(b[start..n], 47u8)
+        if slash >= n {
+            out.push_bytes(b[start..n])
+            break
+        }
+        if slash > start {
+            out.push_bytes(b[start..slash])
+        }
+        out.push_byte(92u8)
+        start = slash + 1u64
     }
     std.bytes.Bytes.into_str(move out) ?? ""
 }
@@ -249,9 +264,19 @@ pub fn posix_to_wine_path(p: str, wine_drive: str) -> str {
     if pb.len() == 0u64 || (pb[0] != 47u8 && pb[0] != 92u8) {
         out.push_byte(92u8)
     }
-    for i in 0u64..pb.len() {
-        let c = pb[i]
-        out.push_byte(if c == 47u8 { 92u8 } else { c })
+    let start: u64 = 0u64
+    let n = pb.len()
+    while start < n {
+        let slash = start + find_first_byte_or_len(pb[start..n], 47u8)
+        if slash >= n {
+            out.push_bytes(pb[start..n])
+            break
+        }
+        if slash > start {
+            out.push_bytes(pb[start..slash])
+        }
+        out.push_byte(92u8)
+        start = slash + 1u64
     }
     (try out.to_str()).ok() ?? ""
 }
@@ -267,12 +292,18 @@ pub fn wine_to_posix_path(p: str) -> str {
             return p.clone()
         }
         let out = std.bytes.Bytes.with_capacity(n)
-        if first_bs > 0u64 {
-            out.push_bytes(pb[0u64..first_bs])
-        }
-        for i in first_bs..n {
-            let c = pb[i]
-            out.push_byte(if c == 92u8 { 47u8 } else { c })
+        let start: u64 = 0u64
+        while start < n {
+            let bs = start + find_first_byte_or_len(pb[start..n], 92u8)
+            if bs >= n {
+                out.push_bytes(pb[start..n])
+                break
+            }
+            if bs > start {
+                out.push_bytes(pb[start..bs])
+            }
+            out.push_byte(47u8)
+            start = bs + 1u64
         }
         return std.bytes.Bytes.into_str(move out) ?? ""
     }
@@ -292,9 +323,19 @@ pub fn wine_to_posix_path(p: str) -> str {
             out.push_byte(47u8)
         }
     }
-    for i in 2u64..pb.len() {
-        let c = pb[i]
-        out.push_byte(if c == 92u8 { 47u8 } else { c })
+    let n = pb.len()
+    let start: u64 = 2u64
+    while start < n {
+        let bs = start + find_first_byte_or_len(pb[start..n], 92u8)
+        if bs >= n {
+            out.push_bytes(pb[start..n])
+            break
+        }
+        if bs > start {
+            out.push_bytes(pb[start..bs])
+        }
+        out.push_byte(47u8)
+        start = bs + 1u64
     }
     (try out.to_str()).ok() ?? ""
 }

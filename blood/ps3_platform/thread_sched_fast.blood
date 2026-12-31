@@ -237,6 +237,10 @@ pub fn native_plat_affinity_distribute(
         remaining_bits = remaining_bits & (remaining_bits - 1u64)
     }
 
+    if ncores == 1u32 {
+        std.slice.fill(mut out_cores[0u64..worker_count.to_u64()], cores[0u64])
+        return worker_count.to_i32()
+    }
     let i: u32 = 0u32
     let ci: u32 = 0u32
     while i < worker_count {

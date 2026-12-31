@@ -39,6 +39,8 @@ pub enum HostDrawMode {
     MrtA
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn HostDrawMode.flag_name(mode: HostDrawMode) -> str {
     match mode {
         .ClearOnly => "",
@@ -78,6 +80,8 @@ pub fn HostDrawMode.runs_guest_programs(mode: HostDrawMode) -> bool {
     }
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn parse_host_draw_mode(flag: str) -> Option<HostDrawMode> {
     if flag == "--draw" { return .Some(.Triangle) }
     if flag == "--tex" { return .Some(.Textured) }

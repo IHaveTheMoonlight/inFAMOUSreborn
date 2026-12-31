@@ -33,12 +33,15 @@
 /* Force-inline tiny hot policy predicates whose cold init lives out of line. */
 #if defined(_MSC_VER) && !defined(__clang__)
 #define SPURS_ALWAYS_INLINE __forceinline
+#define SPURS_NOINLINE __declspec(noinline)
 #define SPURS_UNUSED
 #elif defined(__GNUC__) || defined(__clang__)
 #define SPURS_ALWAYS_INLINE inline __attribute__((always_inline))
+#define SPURS_NOINLINE __attribute__((noinline))
 #define SPURS_UNUSED __attribute__((unused))
 #else
 #define SPURS_ALWAYS_INLINE inline
+#define SPURS_NOINLINE
 #define SPURS_UNUSED
 #endif
 
@@ -169,7 +172,7 @@ typedef struct {
 /* Global workload table (per-SPURS instance in a real system, simplified) */
 static SpursWorkload s_workloads[CELL_SPURS_MAX_WORKLOAD];
 static _Alignas(64) volatile uint32_t s_wkl_in_use_mask = 0;   /* bit wid = s_workloads[wid].in_use */
-static SpursTask     s_tasks[CELL_SPURS_MAX_TASK];
+static _Alignas(64) SpursTask s_tasks[CELL_SPURS_MAX_TASK];
 static u32           s_next_task_id = 0;
 
 /* ---------------------------------------------------------------------------
@@ -442,12 +445,45 @@ static SPURS_ALWAYS_INLINE int ef_set_diag(void)
     return v;
 }
 
+/* Cold Set diagnostics, kept out of the lock-line hot path. */
+static SPURS_NOINLINE void ef_set_obj_diag(uint32_t obj, u16 bits)
+{
+    /* The object (flag - 0x80) is another 128-byte line shared with
+     * SPU readers: serialize the 17 stores under its own line stripe. */
+    ef_line_begin(obj);
+    ef_w16(obj + EF_EVENTS, bits);
+    for (uint32_t s = 0; s < 16; s++)
+        ef_w16(obj + EF_PENDING_RECV_EVT + 2u * s, bits);
+    ef_line_end(obj);
+}
+static SPURS_NOINLINE void ef_set_wake_diag(uint32_t ea)
+{
+    if (vm_read8(ea + EF_DIRECTION) != 2) return;
+    uint32_t taskset_ea = (uint32_t)vm_read64(ea + EF_ADDR);
+    /* The task waiting for THIS flag parked on object (flag - 0x80):
+     * YDKJ CRI obj 0x006B4500/4780/4A00 <-> flag 0x006B4580/4800/4A80.
+     * Fall back to any parked task of the taskset if none matches. */
+    extern int spu_taskset_signal_parked_obj(uint32_t, uint32_t);
+    int woke = spu_taskset_signal_parked_obj(taskset_ea, ea - 0x80u);
+    if (!woke) woke = spu_taskset_signal_parked_obj(taskset_ea, 0);
+    if (!woke) {   /* nobody parked yet -- do not lose the wakeup */
+        extern void spu_taskset_latch_wake(uint32_t);
+        spu_taskset_latch_wake(taskset_ea);
+    }
+    static int _n = 0;
+    if (woke && (_n < 12 && _n++ < 12))
+        fprintf(stderr, "[cellSpurs] EventFlagSet 0x%08X woke %d parked "
+                        "task(s) on taskset 0x%08X (no wait slot)\n",
+                ea, woke, taskset_ea);
+}
+
 static void spurs_ef_set_locked(uint32_t ea, u16 bits)
 {
     ef_line_begin(ea);
     u16 events        = ef_r16(ea + EF_EVENTS);
-    u16 spu_pend      = ef_r16(ea + EF_SPU_PENDING_RECV);
-    u16 used          = (u16)(ef_r16(ea + EF_SPU_USED_SLOTS) & ~spu_pend);
+    const u16 raw_used = ef_r16(ea + EF_SPU_USED_SLOTS);
+    u16 spu_pend      = raw_used ? ef_r16(ea + EF_SPU_PENDING_RECV) : 0;
+    u16 used          = (u16)(raw_used & ~spu_pend);
     u16 eventsToClear = 0;
     u16 pendingRecv   = 0;
 
@@ -504,7 +540,7 @@ static void spurs_ef_set_locked(uint32_t ea, u16 bits)
      * so the post silently never happened. An unclaimed post is harmless: it is
      * only ever consumed by a task that names this exact object in its wait. */
     const int set_diag = ef_set_diag();
-    if (ea > 0x80u) {
+    if (bits && ea > 0x80u) {
         uint32_t obj = ea - 0x80u;
         /* Write NOW *and* record for consume time. The two orderings are both
          * real and neither alone is enough: if the task has not read yet the
@@ -513,39 +549,12 @@ static void spurs_ef_set_locked(uint32_t ea, u16 bits)
          * replays it just before returning. Writing the same bits twice is
          * idempotent, so covering both costs nothing and removes the race that
          * made this fire in only 1 of 4 runs. */
-        if (__builtin_expect((set_diag & EFSD_OBJ) != 0, 0)) {
-            /* The object (flag - 0x80) is another 128-byte line shared with
-             * SPU readers: serialize the 17 stores under its own line stripe. */
-            ef_line_begin(obj);
-            ef_w16(obj + EF_EVENTS, bits);
-            for (uint32_t s = 0; s < 16; s++)
-                ef_w16(obj + EF_PENDING_RECV_EVT + 2u * s, bits);
-            ef_line_end(obj);
-        }
+        if (__builtin_expect((set_diag & EFSD_OBJ) != 0, 0)) ef_set_obj_diag(obj, bits);
         { extern void spu_ef_bits_post(uint32_t, uint16_t);
           spu_ef_bits_post(obj, bits); }
     }
-    if (!pendingRecv) {
-        if (__builtin_expect((set_diag & EFSD_WAKE) != 0, 0) && vm_read8(ea + EF_DIRECTION) == 2) {
-            uint32_t taskset_ea = (uint32_t)vm_read64(ea + EF_ADDR);
-            /* The task waiting for THIS flag parked on object (flag - 0x80):
-             * YDKJ CRI obj 0x006B4500/4780/4A00 <-> flag 0x006B4580/4800/4A80.
-             * Fall back to any parked task of the taskset if none matches. */
-            extern int spu_taskset_signal_parked_obj(uint32_t, uint32_t);
-
-            int woke = spu_taskset_signal_parked_obj(taskset_ea, ea - 0x80u);
-            if (!woke) woke = spu_taskset_signal_parked_obj(taskset_ea, 0);
-            if (!woke) {   /* nobody parked yet -- do not lose the wakeup */
-                extern void spu_taskset_latch_wake(uint32_t);
-                spu_taskset_latch_wake(taskset_ea);
-            }
-            static int _n = 0;
-            if (woke && (_n < 12 && _n++ < 12))
-                fprintf(stderr, "[cellSpurs] EventFlagSet 0x%08X woke %d parked "
-                                "task(s) on taskset 0x%08X (no wait slot)\n",
-                        ea, woke, taskset_ea);
-        }
-    }
+    if (!pendingRecv && __builtin_expect((set_diag & EFSD_WAKE) != 0, 0))
+        ef_set_wake_diag(ea);
 }
 
 /* SPU-side entry (Layer 2): a task's flag Set arriving via the taskset
@@ -2768,7 +2777,7 @@ static int spurs_lane_spin_us_wid(u32 wid)
 _Alignas(64) static volatile uint32_t s_gpool_pending = 0;   /* bit wid = unclaimed lanes waiting */
 _Alignas(64) static volatile long     s_gpool_waiters = 0;   /* workers parked in WaitOnAddress */
 _Alignas(64) static volatile long     s_gpool_wake_seq = 0;  /* bumped by pre-wake on PPU taskwait */
-static volatile long s_gpool_init_state = 0;                 /* 0 uninit, 1 initing, 2 ready */
+static _Alignas(64) volatile long s_gpool_init_state = 0;     /* 0 uninit, 1 initing, 2 ready */
 static int s_gpool_n = 0;
 
 static volatile int s_shared_pool_on = -1;
@@ -3966,9 +3975,10 @@ static inline void spurs_lane_pool_kick(
             const long waiters = __atomic_load_n(&s_gpool_waiters, __ATOMIC_SEQ_CST);
             if (waiters > 0) {
                 __atomic_add_fetch(&s_gpool_wake_seq, 1, __ATOMIC_RELEASE);
-                if (tgt == 1) {
-                    WakeByAddressSingle((PVOID)&s_gpool_pending);
-                } else if (tgt <= 2 && waiters > tgt) {
+                /* One wake per lane slot is enough when more workers are parked
+                 * than the pass can use; waiting on all of them just makes the
+                 * excess wake, contend on sh_next and park again. */
+                if (waiters > tgt) {
                     for (long i = 0; i < tgt; i++) WakeByAddressSingle((PVOID)&s_gpool_pending);
                 } else {
                     WakeByAddressAll((PVOID)&s_gpool_pending);
@@ -4984,7 +4994,9 @@ void ps3_taskwait_spin(void)
              * the unconditional one.  Long waits get 32, then 64 total.  This reduces
              * issue/cache pressure on the SPU lane which must finish the list without
              * the scheduler hand-off that regressed TASKWAIT_EVENT. */
-            if (k > 256) {
+            /* Once cached as disabled (the default on >=12 CPU configs) this
+             * whole block is one TLS test per spin, not a policy re-evaluation. */
+            if (k > 256 && t_tw_adapt_on != 0) {
                 int adapt = t_tw_adapt_on;
                 if (__builtin_expect(adapt < 0, 0)) { adapt = taskwait_adapt_active(); t_tw_adapt_on = adapt; }
                 if (adapt) {
@@ -4997,56 +5009,8 @@ void ps3_taskwait_spin(void)
         }
     }
 }
-void ps3_taskwait_end(void)
+static SPURS_NOINLINE void taskwait_report_slow(long long now)
 {
-    if (t_tw_spins) { s_tw_spins += t_tw_spins; t_tw_spins = 0; }
-    if (t_tw_event_waits) {
-        InterlockedExchangeAdd(&s_tw_event_waits, t_tw_event_waits); t_tw_event_waits = 0;
-        InterlockedExchangeAdd(&s_tw_event_wakes, t_tw_event_wakes); t_tw_event_wakes = 0;
-        InterlockedExchangeAdd(&s_tw_event_timeouts, t_tw_event_timeouts); t_tw_event_timeouts = 0;
-    }
-    w16p_end();   /* v241A W16PROF */
-    if (t_tw_bw >= 0) { InterlockedDecrement(&g_tw_wid_n[t_tw_bw]); t_tw_bw = -1; }   /* v132 */
-    if (t_tw_marked & 1) InterlockedDecrement(&g_spurs_ppu_waiting);
-    if (t_tw_marked & 2) InterlockedDecrement(&g_spurs_ppu_tw);
-    g_spurs_tw_open_us = 0;
-    t_tw_marked = 0;
-    t_tw_event_wid = -1;
-    if (t_tw_adapt_scans) {
-        InterlockedExchangeAdd64(&s_tw_adapt_scans, t_tw_adapt_scans);
-        InterlockedExchangeAdd64(&s_tw_adapt_pauses, t_tw_adapt_pauses);
-        InterlockedIncrement64(&s_tw_adapt_waits);
-    }
-    long long now = tw_now_us(), d = now - t_tw_t0;
-    if (__builtin_expect(s_tw_us_record, 0)) {
-        const int tw_idx = (t_tw_wid >= 0 && t_tw_wid <= 16) ? t_tw_wid : 16;
-        g_fr_tw_us[tw_idx] += d;   /* v113 (read by the RSX frame report / FRAMEREC) */
-        if (s_fr_on) g_fr_tw_n[tw_idx]++;
-    }
-    { const int twf = tw_diag_flags();
-      if (__builtin_expect(twf != 0, 0)) tw_end_diag_slow(twf, d, t_tw_wid); }   /* v202 BJDIAG + v246 W6TL */
-    s_tw_n++; s_tw_us += d; if (d > s_tw_max) s_tw_max = d; if (d < 5) s_tw_fast++;
-    if (t_tws_t0 && t_tw_wid >= 0 && t_tw_wid <= 16) {   /* v241A [TWSPLIT]: the tail rescan before the end counts too */
-        const unsigned long long n = __rdtsc();
-        if (n - t_tws_last <= s_tws_lim) t_tws_idle += n - t_tws_last;
-        tws_gap(n - t_tws_last);
-        s_tws_idle[t_tw_wid] += (long long)t_tws_idle; s_tws_tot[t_tw_wid] += (long long)(n - t_tws_t0); t_tws_t0 = 0;
-    }
-    if (t_tw_wid >= 0 && t_tw_wid <= 16) { const int w = t_tw_wid;   /* v97f [TWCUR] */
-        s_tww_n[w]++; s_tww_us[w] += d; if (d >= 100) s_tww_long[w]++; if (d > s_tww_max[w]) s_tww_max[w] = d;
-        /* v221A [TWTHR]: the same waits split by the WAITING thread (which of them is the main guest thread: match the
-         * host tid with "[PCORE] main guest thread (hosttid N)"). b027's main-thread samples spin under func_0041FC38
-         * (CTaskMgr waits), not func_00287058 (w16), so [TWCUR]'s per-wid totals mix several PPU threads. */
-        if (t_twt == -1) {
-            const long i = InterlockedIncrement(&s_twt_used) - 1;
-            t_twt = i < TWT_N ? (int)i : -2;
-            if (t_twt >= 0) { s_twt[t_twt].gtid = g_active_ctx ? (long long)g_active_ctx->thread_id : -1;
-                              s_twt[t_twt].tid = (long)GetCurrentThreadId(); }
-        }
-        if (t_twt >= 0) { InterlockedExchangeAdd64(&s_twt[t_twt].us[w], d); InterlockedIncrement(&s_twt[t_twt].n[w]); } }
-    t_tw_wid = -1;
-    if (!s_tw_win0) s_tw_win0 = now;
-    else if (__builtin_expect(now - s_tw_win0 >= 10000000LL, 0)) {
         double w = (double)(now - s_tw_win0);
         fprintf(stderr, "[TASKWAIT] 10s: %lld waits, %.0f ms waiting (%.1f%% of wall), mean %.0f us, max %lld us, %lld done < 5 us, %lld spins (ab phase %d abx 0x%02X)\n",
                 s_tw_n, s_tw_us / 1000.0, 100.0 * s_tw_us / w, s_tw_n ? (double)s_tw_us / s_tw_n : 0.0, s_tw_max, s_tw_fast, s_tw_spins, g_ab_mask, g_abx);
@@ -5104,7 +5068,57 @@ void ps3_taskwait_end(void)
             fprintf(stderr, "%s (woke %ld) (abx 0x%X)\n", r, (long)InterlockedExchange(&s_rcs_woke, 0), (unsigned)g_abx);
         }
         s_tw_n = s_tw_us = s_tw_max = s_tw_fast = s_tw_spins = 0; s_tw_win0 = now;
+}
+void ps3_taskwait_end(void)
+{
+    if (t_tw_spins) { s_tw_spins += t_tw_spins; t_tw_spins = 0; }
+    if (t_tw_event_waits) {
+        InterlockedExchangeAdd(&s_tw_event_waits, t_tw_event_waits); t_tw_event_waits = 0;
+        InterlockedExchangeAdd(&s_tw_event_wakes, t_tw_event_wakes); t_tw_event_wakes = 0;
+        InterlockedExchangeAdd(&s_tw_event_timeouts, t_tw_event_timeouts); t_tw_event_timeouts = 0;
     }
+    w16p_end();   /* v241A W16PROF */
+    if (t_tw_bw >= 0) { InterlockedDecrement(&g_tw_wid_n[t_tw_bw]); t_tw_bw = -1; }   /* v132 */
+    if (t_tw_marked & 1) InterlockedDecrement(&g_spurs_ppu_waiting);
+    if (t_tw_marked & 2) InterlockedDecrement(&g_spurs_ppu_tw);
+    g_spurs_tw_open_us = 0;
+    t_tw_marked = 0;
+    t_tw_event_wid = -1;
+    if (t_tw_adapt_scans) {
+        InterlockedExchangeAdd64(&s_tw_adapt_scans, t_tw_adapt_scans);
+        InterlockedExchangeAdd64(&s_tw_adapt_pauses, t_tw_adapt_pauses);
+        InterlockedIncrement64(&s_tw_adapt_waits);
+    }
+    long long now = tw_now_us(), d = now - t_tw_t0;
+    if (__builtin_expect(s_tw_us_record, 0)) {
+        const int tw_idx = (t_tw_wid >= 0 && t_tw_wid <= 16) ? t_tw_wid : 16;
+        g_fr_tw_us[tw_idx] += d;   /* v113 (read by the RSX frame report / FRAMEREC) */
+        if (s_fr_on) g_fr_tw_n[tw_idx]++;
+    }
+    { const int twf = tw_diag_flags();
+      if (__builtin_expect(twf != 0, 0)) tw_end_diag_slow(twf, d, t_tw_wid); }   /* v202 BJDIAG + v246 W6TL */
+    s_tw_n++; s_tw_us += d; if (d > s_tw_max) s_tw_max = d; if (d < 5) s_tw_fast++;
+    if (t_tws_t0 && t_tw_wid >= 0 && t_tw_wid <= 16) {   /* v241A [TWSPLIT]: the tail rescan before the end counts too */
+        const unsigned long long n = __rdtsc();
+        if (n - t_tws_last <= s_tws_lim) t_tws_idle += n - t_tws_last;
+        tws_gap(n - t_tws_last);
+        s_tws_idle[t_tw_wid] += (long long)t_tws_idle; s_tws_tot[t_tw_wid] += (long long)(n - t_tws_t0); t_tws_t0 = 0;
+    }
+    if (t_tw_wid >= 0 && t_tw_wid <= 16) { const int w = t_tw_wid;   /* v97f [TWCUR] */
+        s_tww_n[w]++; s_tww_us[w] += d; if (d >= 100) s_tww_long[w]++; if (d > s_tww_max[w]) s_tww_max[w] = d;
+        /* v221A [TWTHR]: the same waits split by the WAITING thread (which of them is the main guest thread: match the
+         * host tid with "[PCORE] main guest thread (hosttid N)"). b027's main-thread samples spin under func_0041FC38
+         * (CTaskMgr waits), not func_00287058 (w16), so [TWCUR]'s per-wid totals mix several PPU threads. */
+        if (t_twt == -1) {
+            const long i = InterlockedIncrement(&s_twt_used) - 1;
+            t_twt = i < TWT_N ? (int)i : -2;
+            if (t_twt >= 0) { s_twt[t_twt].gtid = g_active_ctx ? (long long)g_active_ctx->thread_id : -1;
+                              s_twt[t_twt].tid = (long)GetCurrentThreadId(); }
+        }
+        if (t_twt >= 0) { InterlockedExchangeAdd64(&s_twt[t_twt].us[w], d); InterlockedIncrement(&s_twt[t_twt].n[w]); } }
+    t_tw_wid = -1;
+    if (!s_tw_win0) s_tw_win0 = now;
+    else if (__builtin_expect(now - s_tw_win0 >= 10000000LL, 0)) taskwait_report_slow(now);
 }
 static SPURS_ALWAYS_INLINE void spurs_kick_slot_bump(unsigned i)
 {
@@ -5664,13 +5678,17 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
         if (!enabled) continue;
 
         /* Snapshot wklSignal1 BE u16 once per pass; iterate only set bits in wklEnabled (bits 31..16). */
-        const u8* inst_base = vm_base + ea;
-        const u16 pass_sig = (u16)(((u16)inst_base[SPURS_WKL_SIGNAL1] << 8) | inst_base[SPURS_WKL_SIGNAL1 + 1]);
+        const u16 pass_sig = (u16)(((u16)vm_base[ea + SPURS_WKL_SIGNAL1] << 8) | vm_base[ea + SPURS_WKL_SIGNAL1 + 1]);
         const u32 own_bits = (own_bits_norm == own_bits_ab) ? own_bits_norm
                                                              : (v97_ab_off() ? own_bits_ab : own_bits_norm);
-        for (u32 rem = enabled & own_bits; rem; ) {
+        const u32 cand = enabled & own_bits;
+        if (!cand) continue;
+        const uint32_t live_mask = __atomic_load_n(&s_wkl_in_use_mask, __ATOMIC_ACQUIRE) & 0xFFFFu;
+        const u8* inst_base = vm_base + ea;
+        for (u32 rem = cand; rem; ) {
             u32 wid = spurs_clz32(rem);
             rem &= ~(0x80000000u >> wid);
+            if (!((live_mask >> wid) & 1u)) continue;   /* host workload removed / not yet added */
             if (inst_base[SPURS_WKL_STATE1 + wid] != 2) continue;
             if (!s_workloads[wid].in_use || s_workloads[wid].spurs_ea != ea) continue;
             k_owned_new |= 1u << wid;   /* v132 */
@@ -6389,26 +6407,26 @@ s32 cellSpursEventFlagTryWait(CellSpursEventFlag* eventFlag, u16* bits,
     u16 pattern = vm_read16(bits_ea);
     /* Lock-free pre-check: avoid taking the coherence stripe while polling an
      * unmet event flag. */
-    {
-        u16 peek = ef_r16(ea + EF_EVENTS);
-        if (is_and ? ((peek & pattern) != pattern) : ((peek & pattern) == 0))
-            return CELL_SPURS_TASK_ERROR_BUSY;
+    u16 peek = ef_r16(ea + EF_EVENTS);
+    if (is_and ? ((peek & pattern) != pattern) : ((peek & pattern) == 0))
+        return CELL_SPURS_TASK_ERROR_BUSY;
+    /* MANUAL clear consumes nothing: the single-copy atomic read above is a
+     * valid linearization point, so no line-stripe lock is needed. */
+    if (__builtin_expect(vm_read8(ea + EF_CLEAR_MODE) != CELL_SPURS_EVENT_FLAG_CLEAR_AUTO, 1)) {
+        vm_write16(bits_ea, peek);
+        return CELL_OK;
     }
 
-    /* Consume atomically with respect to concurrent Set/SPU commits. */
+    /* AUTO clear: consume atomically with respect to concurrent Set/SPU commits. */
     ef_line_begin(ea);
     u16 current = ef_r16(ea + EF_EVENTS);
     if (is_and ? ((current & pattern) != pattern) : ((current & pattern) == 0)) {
         ef_line_unlock(ea);
         return CELL_SPURS_TASK_ERROR_BUSY;
     }
-    if (vm_read8(ea + EF_CLEAR_MODE) == CELL_SPURS_EVENT_FLAG_CLEAR_AUTO) {
-        const u16 received = is_and ? pattern : (u16)(current & pattern);
-        ef_w16(ea + EF_EVENTS, (u16)(current & ~received));
-        ef_line_end(ea);
-    } else {
-        ef_line_unlock(ea);
-    }
+    const u16 received = is_and ? pattern : (u16)(current & pattern);
+    ef_w16(ea + EF_EVENTS, (u16)(current & ~received));
+    ef_line_end(ea);
     vm_write16(bits_ea, current);
     return CELL_OK;
 }
@@ -6418,6 +6436,8 @@ s32 cellSpursEventFlagClear(CellSpursEventFlag* eventFlag, u16 bits)
     uint32_t ea = (uint32_t)(uintptr_t)eventFlag;
     if (!ea)
         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+    if (!bits)
+        return CELL_OK;
 
     ef_line_begin(ea);
     ef_w16(ea + EF_EVENTS, (u16)(ef_r16(ea + EF_EVENTS) & ~bits));

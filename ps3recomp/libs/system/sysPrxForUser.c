@@ -47,6 +47,17 @@
 #endif
 #endif
 
+/* Portable SIMD for the small honoured memcpy/memset kernels. Every target
+ * has a plain word-wise fallback, so non-SSE/NEON/MSVC builds stay identical. */
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#  define HLE_SYS_HAVE_NEON 1
+#  include <arm_neon.h>
+#elif defined(__SSE2__) || defined(_M_X64) || \
+      (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#  define HLE_SYS_HAVE_SSE2 1
+#  include <emmintrin.h>
+#endif
+
 /* Keep ps3_log_verbose's lazy getenv/isatty init out of every hot entry point.
  * The header's function-local cache is still used, but only through this one
  * cold initializer instead of being re-inlined at each call site. */
@@ -232,6 +243,11 @@ static inline void* yz_g2h(const void* g)
     u32 ea = (u32)(uintptr_t)g;
     return ea ? (void*)(vm_base + ea) : (void*)0;
 }
+/* Translate a guest argument the caller has already checked non-NULL. */
+static inline void* yz_g2h_nn(const void* g)
+{
+    return (void*)(vm_base + (u32)(uintptr_t)g);
+}
 
 /* Guest-aware printf core: the varargs reach us as raw 64-bit register values
  * (the generic HLE adapter forwards gpr3..10), so a %s argument is a GUEST
@@ -332,24 +348,24 @@ s32 _sys_strlen(const char* str)
 
 s32 _sys_strncpy(char* dst, const char* src, u32 size)
 {
-    char* d = (char*)yz_g2h(dst); const char* s = (const char*)yz_g2h(src);
-    if (!d || !s) return CELL_EFAULT;
+    if (!dst || !src) return CELL_EFAULT;
+    char* d = (char*)yz_g2h_nn(dst); const char* s = (const char*)yz_g2h_nn(src);
     strncpy(d, s, size);
     return CELL_OK;
 }
 
 s32 _sys_strcat(char* dst, const char* src)
 {
-    char* d = (char*)yz_g2h(dst); const char* s = (const char*)yz_g2h(src);
-    if (!d || !s) return CELL_EFAULT;
+    if (!dst || !src) return CELL_EFAULT;
+    char* d = (char*)yz_g2h_nn(dst); const char* s = (const char*)yz_g2h_nn(src);
     strcat(d, s);
     return CELL_OK;
 }
 
 s32 _sys_strcmp(const char* s1, const char* s2)
 {
-    const char* a = (const char*)yz_g2h(s1); const char* b = (const char*)yz_g2h(s2);
-    if (!a || !b) return -1;
+    if (!s1 || !s2) return -1;
+    const char* a = (const char*)yz_g2h_nn(s1); const char* b = (const char*)yz_g2h_nn(s2);
     return strcmp(a, b);
 }
 
@@ -357,22 +373,26 @@ s32 _sys_strcmp(const char* s1, const char* s2)
  * return value), not the host pointer. */
 char* _sys_strcpy(char* dst, const char* src)
 {
-    char* d = (char*)yz_g2h(dst); const char* s = (const char*)yz_g2h(src);
-    if (d && s) strcpy(d, s);
+    if (dst && src) {
+        char* d = (char*)yz_g2h_nn(dst); const char* s = (const char*)yz_g2h_nn(src);
+        strcpy(d, s);
+    }
     return dst;
 }
 
 char* _sys_strncat(char* dst, const char* src, u32 size)
 {
-    char* d = (char*)yz_g2h(dst); const char* s = (const char*)yz_g2h(src);
-    if (d && s) strncat(d, s, size);
+    if (dst && src) {
+        char* d = (char*)yz_g2h_nn(dst); const char* s = (const char*)yz_g2h_nn(src);
+        strncat(d, s, size);
+    }
     return dst;
 }
 
 s32 _sys_strncmp(const char* s1, const char* s2, u32 size)
 {
-    const char* a = (const char*)yz_g2h(s1); const char* b = (const char*)yz_g2h(s2);
-    if (!a || !b) return -1;
+    if (!s1 || !s2) return -1;
+    const char* a = (const char*)yz_g2h_nn(s1); const char* b = (const char*)yz_g2h_nn(s2);
     return strncmp(a, b, size);
 }
 
@@ -484,6 +504,71 @@ static inline void hle_rsx_watch_span(uint32_t ea, uint32_t size)
     hle_rsx_watch_span_wide(ea, size, p0, p1_raw);
 }
 
+static HLE_SYS_FORCEINLINE void hle_copy16(u8* d, const u8* s)
+{
+#if defined(HLE_SYS_HAVE_SSE2)
+    const __m128i v = _mm_loadu_si128((const __m128i*)(const void*)s);
+    _mm_storeu_si128((__m128i*)(void*)d, v);
+#elif defined(HLE_SYS_HAVE_NEON)
+    vst1q_u8(d, vld1q_u8(s));
+#else
+    uint64_t v0, v1;
+    memcpy(&v0, s, 8); memcpy(&v1, s + 8u, 8);
+    memcpy(d, &v0, 8); memcpy(d + 8u, &v1, 8);
+#endif
+}
+
+/* Two overlapping 16-byte chunks cover 17..32 bytes. Both loads complete
+ * before any store so a forwarding/destructive overlap stays memmove-safe. */
+static HLE_SYS_FORCEINLINE void hle_copy16x2(u8* d, const u8* s, u32 size)
+{
+#if defined(HLE_SYS_HAVE_SSE2)
+    const __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)s);
+    const __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + size - 16u));
+    _mm_storeu_si128((__m128i*)(void*)d, v0);
+    _mm_storeu_si128((__m128i*)(void*)(d + size - 16u), v1);
+#elif defined(HLE_SYS_HAVE_NEON)
+    const uint8x16_t v0 = vld1q_u8(s);
+    const uint8x16_t v1 = vld1q_u8(s + size - 16u);
+    vst1q_u8(d, v0);
+    vst1q_u8(d + size - 16u, v1);
+#else
+    uint64_t v0, v1, v2, v3;
+    memcpy(&v0, s, 8);           memcpy(&v1, s + 8u, 8);
+    memcpy(&v2, s + size - 16u, 8); memcpy(&v3, s + size - 8u, 8);
+    memcpy(d, &v0, 8);           memcpy(d + 8u, &v1, 8);
+    memcpy(d + size - 16u, &v2, 8); memcpy(d + size - 8u, &v3, 8);
+#endif
+}
+
+static HLE_SYS_FORCEINLINE void hle_fill16(u8* d, uint64_t v)
+{
+#if defined(HLE_SYS_HAVE_SSE2)
+    const __m128i x = _mm_set_epi64x((long long)v, (long long)v);
+    _mm_storeu_si128((__m128i*)(void*)d, x);
+#elif defined(HLE_SYS_HAVE_NEON)
+    vst1q_u8(d, vreinterpretq_u8_u64(vdupq_n_u64(v)));
+#else
+    memcpy(d, &v, 8); memcpy(d + 8u, &v, 8);
+#endif
+}
+
+static HLE_SYS_FORCEINLINE void hle_fill16x2(u8* d, u32 size, uint64_t v)
+{
+#if defined(HLE_SYS_HAVE_SSE2)
+    const __m128i x = _mm_set_epi64x((long long)v, (long long)v);
+    _mm_storeu_si128((__m128i*)(void*)d, x);
+    _mm_storeu_si128((__m128i*)(void*)(d + size - 16u), x);
+#elif defined(HLE_SYS_HAVE_NEON)
+    const uint8x16_t x = vreinterpretq_u8_u64(vdupq_n_u64(v));
+    vst1q_u8(d, x);
+    vst1q_u8(d + size - 16u, x);
+#else
+    memcpy(d, &v, 8); memcpy(d + 8u, &v, 8);
+    memcpy(d + size - 16u, &v, 8); memcpy(d + size - 8u, &v, 8);
+#endif
+}
+
 /* Overlap-safe inline copy for small sizes (all loads complete before any store). */
 static HLE_SYS_FORCEINLINE void hle_copy_bytes_small(u8* d, const u8* s, u32 size)
 {
@@ -503,17 +588,17 @@ static HLE_SYS_FORCEINLINE void hle_copy_bytes_small(u8* d, const u8* s, u32 siz
         }
         return;
     }
-    if (size <= 16u) {
+    if (size < 16u) {
         uint64_t v0, v1;
         memcpy(&v0, s, 8); memcpy(&v1, s + size - 8u, 8);
         memcpy(d, &v0, 8); memcpy(d + size - 8u, &v1, 8);
         return;
     }
-    uint64_t v0, v1, v2, v3;
-    memcpy(&v0, s, 8);           memcpy(&v1, s + 8u, 8);
-    memcpy(&v2, s + size - 16u, 8); memcpy(&v3, s + size - 8u, 8);
-    memcpy(d, &v0, 8);           memcpy(d + 8u, &v1, 8);
-    memcpy(d + size - 16u, &v2, 8); memcpy(d + size - 8u, &v3, 8);
+    if (size == 16u) {
+        hle_copy16(d, s);
+        return;
+    }
+    hle_copy16x2(d, s, size);
 }
 
 static HLE_SYS_FORCEINLINE void hle_fill_bytes_small(u8* d, int fill, u32 size)
@@ -535,12 +620,15 @@ static HLE_SYS_FORCEINLINE void hle_fill_bytes_small(u8* d, int fill, u32 size)
         return;
     }
     const uint64_t v = (uint64_t)b * 0x0101010101010101ULL;
-    if (size <= 16u) {
+    if (size < 16u) {
         memcpy(d, &v, 8); memcpy(d + size - 8u, &v, 8);
         return;
     }
-    memcpy(d, &v, 8); memcpy(d + 8u, &v, 8);
-    memcpy(d + size - 16u, &v, 8); memcpy(d + size - 8u, &v, 8);
+    if (size == 16u) {
+        hle_fill16(d, v);
+        return;
+    }
+    hle_fill16x2(d, size, v);
 }
 
 static HLE_SYS_FORCEINLINE void hle_copy_raw(u8* d, const u8* s, u32 ea_d, u32 ea_s, u32 size)
@@ -634,9 +722,8 @@ void* _sys_memmove(void* dst, const void* src, u32 size)
 
 s32 _sys_memcmp(const void* s1, const void* s2, u32 size)
 {
-    const void* a = yz_g2h(s1); const void* b = yz_g2h(s2);
-    if (!a || !b) return 0;
-    return memcmp(a, b, size);
+    if (!s1 || !s2) return 0;
+    return memcmp(yz_g2h_nn(s1), yz_g2h_nn(s2), size);
 }
 
 s32 _sys_toupper(s32 c) { return toupper(c); }
@@ -659,6 +746,9 @@ extern u8* vm_base;  /* for guest-address diagnostics in the boot log */
  * here -- whichever registers last wins. Both are now correct about
  * translation, so the order no longer decides whether it crashes. */
 #define YZ_XLAT(p, T) ((p) = (p) ? (T)(void*)(vm_base + (u32)(uintptr_t)(p)) : (T)0)
+/* For an argument already checked non-NULL: one check in the caller instead of
+ * a second host-pointer null test after translation. */
+#define YZ_XLAT_NN(p, T) ((p) = (T)(void*)(vm_base + (u32)(uintptr_t)(p)))
 
 /* Allocation is shared by explicit creation and the guest's static
  * initializer path. The caller holds s_slot_lock across the guest slot write. */
@@ -745,9 +835,9 @@ s32 sys_ppu_thread_once(u32 once_ctrl_ea, u32 init_opd)
 
 s32 sys_lwmutex_create(sys_lwmutex_t_hle* lwmutex, const sys_lwmutex_attribute_t* attr)
 {
-    YZ_XLAT(lwmutex, sys_lwmutex_t_hle*);
-    YZ_XLAT(attr, const sys_lwmutex_attribute_t*);
     if (!lwmutex) return CELL_EFAULT;
+    YZ_XLAT_NN(lwmutex, sys_lwmutex_t_hle*);
+    YZ_XLAT(attr, const sys_lwmutex_attribute_t*);
     slot_lock();
     s32 rc = lwmutex_register_locked(lwmutex, attr);
     slot_unlock();
@@ -827,8 +917,8 @@ static HLE_SYS_NOINLINE HLE_SYS_COLD void lwmutex_destroy_log(const char* msg)
 s32 sys_lwmutex_lock(sys_lwmutex_t_hle* lwmutex, u64 timeout)
 {
     (void)timeout;
-    YZ_XLAT(lwmutex, sys_lwmutex_t_hle*);
     if (!lwmutex) return CELL_EFAULT;
+    YZ_XLAT_NN(lwmutex, sys_lwmutex_t_hle*);
 
     u32 queue = 0;
     s32 rc = lwmutex_ensure_registered(lwmutex, &queue);
@@ -861,8 +951,8 @@ s32 sys_lwmutex_lock(sys_lwmutex_t_hle* lwmutex, u64 timeout)
 
 s32 sys_lwmutex_trylock(sys_lwmutex_t_hle* lwmutex)
 {
-    YZ_XLAT(lwmutex, sys_lwmutex_t_hle*);
     if (!lwmutex) return CELL_EFAULT;
+    YZ_XLAT_NN(lwmutex, sys_lwmutex_t_hle*);
 
     u32 queue = 0;
     s32 rc = lwmutex_ensure_registered(lwmutex, &queue);
@@ -888,8 +978,8 @@ s32 sys_lwmutex_trylock(sys_lwmutex_t_hle* lwmutex)
 
 s32 sys_lwmutex_unlock(sys_lwmutex_t_hle* lwmutex)
 {
-    YZ_XLAT(lwmutex, sys_lwmutex_t_hle*);
     if (!lwmutex) return CELL_EFAULT;
+    YZ_XLAT_NN(lwmutex, sys_lwmutex_t_hle*);
 
     u32 slot = lwmutex->sleep_queue - 1;
     if (__builtin_expect(slot >= MAX_LWMUTEX || !s_lwmutex[slot].in_use, 0))
@@ -910,16 +1000,17 @@ s32 sys_lwmutex_unlock(sys_lwmutex_t_hle* lwmutex)
 
 s32 sys_lwmutex_destroy(sys_lwmutex_t_hle* lwmutex)
 {
-    YZ_XLAT(lwmutex, sys_lwmutex_t_hle*);
-    if (__builtin_expect(hle_verbose(), 0))
-        lwmutex_destroy_log_entry(lwmutex);
-
-    if (!lwmutex) return CELL_EFAULT;
+    const int verbose = __builtin_expect(hle_verbose(), 0);
+    if (!lwmutex) {
+        if (verbose) lwmutex_destroy_log_entry(NULL);
+        return CELL_EFAULT;
+    }
+    YZ_XLAT_NN(lwmutex, sys_lwmutex_t_hle*);
+    if (verbose) lwmutex_destroy_log_entry(lwmutex);
 
     u32 slot = lwmutex->sleep_queue - 1;
     if (slot >= MAX_LWMUTEX || !s_lwmutex[slot].in_use) {
-        if (__builtin_expect(hle_verbose(), 0))
-            lwmutex_destroy_log("ESRCH");
+        if (verbose) lwmutex_destroy_log("ESRCH");
         return CELL_ESRCH;   /* already destroyed / never created */
     }
 
@@ -928,8 +1019,7 @@ s32 sys_lwmutex_destroy(sys_lwmutex_t_hle* lwmutex)
      * from: the EBUSY keeps the lock (and the heap) alive. */
 #ifdef _WIN32
     if (!TryEnterCriticalSection(&s_lwmutex[slot].cs)) {
-        if (__builtin_expect(hle_verbose(), 0))
-            lwmutex_destroy_log("EBUSY");
+        if (verbose) lwmutex_destroy_log("EBUSY");
         return CELL_EBUSY;
     }
     LeaveCriticalSection(&s_lwmutex[slot].cs);
@@ -943,8 +1033,7 @@ s32 sys_lwmutex_destroy(sys_lwmutex_t_hle* lwmutex)
     s_lwmutex[slot].in_use = 0;
 
     memset(lwmutex, 0, sizeof(*lwmutex));
-    if (__builtin_expect(hle_verbose(), 0))
-        lwmutex_destroy_log("OK");
+    if (verbose) lwmutex_destroy_log("OK");
     return CELL_OK;
 }
 
@@ -1007,8 +1096,8 @@ s32 sys_lwcond_create(sys_lwcond_t_hle* lwcond, sys_lwmutex_t_hle* lwmutex,
 
 s32 sys_lwcond_signal(sys_lwcond_t_hle* lwcond)
 {
-    YZ_XLAT(lwcond, sys_lwcond_t_hle*);
     if (!lwcond) return CELL_EFAULT;
+    YZ_XLAT_NN(lwcond, sys_lwcond_t_hle*);
 
     u32 slot = lwcond->lwcond_queue - 1;
     if (slot >= MAX_LWCOND || !s_lwcond[slot].in_use)
@@ -1024,8 +1113,8 @@ s32 sys_lwcond_signal(sys_lwcond_t_hle* lwcond)
 
 s32 sys_lwcond_signal_all(sys_lwcond_t_hle* lwcond)
 {
-    YZ_XLAT(lwcond, sys_lwcond_t_hle*);
     if (!lwcond) return CELL_EFAULT;
+    YZ_XLAT_NN(lwcond, sys_lwcond_t_hle*);
 
     u32 slot = lwcond->lwcond_queue - 1;
     if (slot >= MAX_LWCOND || !s_lwcond[slot].in_use)
@@ -1041,10 +1130,10 @@ s32 sys_lwcond_signal_all(sys_lwcond_t_hle* lwcond)
 
 HLE_SYS_NOSTACKPROTECTOR s32 sys_lwcond_wait(sys_lwcond_t_hle* lwcond, u64 timeout)
 {
-    YZ_XLAT(lwcond, sys_lwcond_t_hle*);
     if (__builtin_expect(hle_verbose(), 0))
         lwcond_wait_log(timeout);
     if (!lwcond) return CELL_EFAULT;
+    YZ_XLAT_NN(lwcond, sys_lwcond_t_hle*);
 
     u32 cslot = lwcond->lwcond_queue - 1;
     if (__builtin_expect(cslot >= MAX_LWCOND || !s_lwcond[cslot].in_use, 0))
@@ -1093,11 +1182,10 @@ HLE_SYS_NOSTACKPROTECTOR s32 sys_lwcond_wait(sys_lwcond_t_hle* lwcond, u64 timeo
 
 s32 sys_lwcond_destroy(sys_lwcond_t_hle* lwcond)
 {
-    YZ_XLAT(lwcond, sys_lwcond_t_hle*);
     if (__builtin_expect(hle_verbose(), 0))
         lwcond_destroy_log();
-
     if (!lwcond) return CELL_EFAULT;
+    YZ_XLAT_NN(lwcond, sys_lwcond_t_hle*);
 
     u32 slot = lwcond->lwcond_queue - 1;
     if (slot < MAX_LWCOND && s_lwcond[slot].in_use) {
@@ -1515,7 +1603,7 @@ s32 sys_prx_get_module_id_by_name(const char* name, u64 flags, u32* id)
 s32 sys_get_random_number(void* buf, u64 size)
 {
     if (!buf || size == 0) return CELL_EFAULT;
-    buf = yz_g2h(buf);   /* guest EA -> host pointer before the OS fills it */
+    buf = yz_g2h_nn(buf);   /* guest EA -> host pointer before the OS fills it */
 
 #ifdef _WIN32
     /* Use BCryptGenRandom on Windows */
@@ -1575,6 +1663,6 @@ s32 sys_process_get_paramsfo(void* buf)
 {
     /* PARAM.SFO data — return a minimal valid SFO with title ID */
     if (!buf) return CELL_EFAULT;
-    memset(yz_g2h(buf), 0, 256);
+    memset(yz_g2h_nn(buf), 0, 256);
     return CELL_OK;
 }

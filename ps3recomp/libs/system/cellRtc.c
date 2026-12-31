@@ -91,12 +91,12 @@ static inline void get_host_unix_sec_usec(u64* out_sec, u32* out_usec)
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME_COARSE, &ts);
     *out_sec  = (u64)ts.tv_sec;
-    *out_usec = (u32)(ts.tv_nsec / 1000L);
+    *out_usec = (u32)ts.tv_nsec / 1000u;   /* tv_nsec is 0..999999999 */
 #elif defined(CLOCK_REALTIME)
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     *out_sec  = (u64)ts.tv_sec;
-    *out_usec = (u32)(ts.tv_nsec / 1000L);
+    *out_usec = (u32)ts.tv_nsec / 1000u;
 #else
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -223,8 +223,10 @@ static void rtc_civil_from_unix_utc(s64 unix_sec, u32 usec,
         *out_wday = (int)wd;
     }
 
-    s64 z   = days + 719468;
-    s64 era = (z >= 0 ? z : z - 146096) / 146097;
+    s64 z = days + 719468;
+    s64 era;
+    if (RTC_LIKELY(z >= 0)) era = (s64)((u64)z / 146097u);
+    else                    era = (z - 146096) / 146097;
     u32 doe = (u32)(z - era * 146097);
     u32 yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
     s64 y   = (s64)yoe + era * 400;
@@ -308,7 +310,9 @@ static RTC_NOINLINE RTC_COLD RTC_NOSTACKPROTECTOR s64 rtc_local_utc_offset_slow(
 
 static RTC_FORCEINLINE s64 rtc_local_utc_offset_for(s64 now_sec)
 {
-    s64 bucket = (now_sec >= 0) ? (now_sec / 60) : ((now_sec - 59) / 60);
+    s64 bucket;
+    if (RTC_LIKELY(now_sec >= 0)) bucket = (s64)((u64)now_sec / 60u);
+    else                          bucket = (now_sec - 59) / 60;
     /* Bias bucket by +2^31 and offset by +0x40000 (19 bits covers +/-262143s > +/-14h). */
     uint64_t key = (uint64_t)(bucket + (s64)0x80000000LL);
     uint64_t packed = rtc_load_rlx64(&s_tz_offset_cache);
@@ -661,8 +665,10 @@ RTC_NOSTACKPROTECTOR s32 cellRtcFormatRfc2822(char* pszDateTime, const CellRtcTi
     int wday = 0;
     rtc_civil_from_unix_utc(unix_time, 0, &dt, &wday);
 
-    s32 tz_h = abs(iTimeZoneMinutes / 60);
-    s32 tz_m = abs(iTimeZoneMinutes) % 60;
+    const u32 tz_abs = (iTimeZoneMinutes < 0)
+        ? (0u - (u32)iTimeZoneMinutes) : (u32)iTimeZoneMinutes;
+    const s32 tz_h = (s32)(tz_abs / 60u);
+    const s32 tz_m = (s32)(tz_abs - (u32)tz_h * 60u);
     char* dst = rtc_str(pszDateTime);
 
     if (RTC_LIKELY(unix_time >= -(s64)PS3_UNIX_EPOCH_DIFF && dt.year <= 9999u && tz_h <= 99)) {
@@ -706,8 +712,10 @@ RTC_NOSTACKPROTECTOR s32 cellRtcFormatRfc3339(char* pszDateTime, const CellRtcTi
     rtc_civil_from_unix_utc(unix_time, 0, &dt, NULL);
 
     char* dst = rtc_str(pszDateTime);
-    s32 tz_h = abs(iTimeZoneMinutes / 60);
-    s32 tz_m = abs(iTimeZoneMinutes) % 60;
+    const u32 tz_abs = (iTimeZoneMinutes < 0)
+        ? (0u - (u32)iTimeZoneMinutes) : (u32)iTimeZoneMinutes;
+    const s32 tz_h = (s32)(tz_abs / 60u);
+    const s32 tz_m = (s32)(tz_abs - (u32)tz_h * 60u);
 
     if (RTC_LIKELY(unix_time >= -(s64)PS3_UNIX_EPOCH_DIFF && dt.year <= 9999u && tz_h <= 99)) {
         /* "1994-11-06T08:49:37" (19 bytes) */

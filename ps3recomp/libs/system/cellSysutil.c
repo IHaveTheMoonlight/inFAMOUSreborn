@@ -7,6 +7,7 @@
 
 #include "cellSysutil.h"
 #include "ps3emu/guest_call.h"
+#include "ps3emu/endian.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,36 @@ extern void vm_write16(uint64_t addr, uint16_t v);
 extern void vm_write32(uint64_t addr, uint32_t v);
 extern void vm_write64(uint64_t addr, uint64_t v);
 extern uint8_t* vm_base;
+
+/* Batched aligned stores skip the per-word checked writers only when the
+ * whole range sits in one idle 128-byte line. This mirrors the gate in
+ * ppu_memory.h without pulling its force-inlined slow writers into this TU. */
+extern uint32_t g_ww_hi;
+extern int g_resv_store_active;
+extern int spu_coh_is_reserved(uint32_t addr);
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+extern unsigned char s_coh_bitmap[];
+#pragma weak s_coh_bitmap
+__attribute__((weak)) volatile int s_coh_armed = -1;
+static inline int sysutil_store_slow_gate(uint32_t ea)
+{
+    const uint32_t extra = g_ww_hi | (uint32_t)g_resv_store_active;
+    int armed = __atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED);
+    if (armed > 0) {
+        const uint32_t line = ea >> 7;
+        const uint32_t bit = (uint32_t)((__atomic_load_n(&s_coh_bitmap[line >> 3],
+                                                         __ATOMIC_RELAXED)
+                                        >> (line & 7u)) & 1u);
+        return (int)(extra | bit);
+    }
+    return extra != 0u || armed < 0;
+}
+#else
+static inline int sysutil_store_slow_gate(uint32_t ea)
+{
+    return g_ww_hi != 0u || g_resv_store_active != 0 || spu_coh_is_reserved(ea);
+}
+#endif
 
 /* ---------------------------------------------------------------------------
  * Guest callback dispatch hook (set by the game's host code at startup).
@@ -494,6 +525,20 @@ static SYSUTIL_NOINLINE void sysutil_write_param_string(u32 buf_ea, u32 bufsize,
     vm_write8(buf_ea + n, 0);
 }
 
+static SYSUTIL_NOINLINE SYSUTIL_COLD void sysutil_write_nickname_slow(u32 ea)
+{
+    vm_write64(ea + 0u, 0x7073337265636f6du); /* "ps3recom" */
+    vm_write32(ea + 8u, 0x705f7573u);         /* "p_us" */
+    vm_write16(ea + 12u, 0x6572u);            /* "er" */
+    vm_write8(ea + 14u, 0u);
+}
+
+static SYSUTIL_NOINLINE SYSUTIL_COLD void sysutil_write_username_slow(u32 ea)
+{
+    vm_write32(ea, 0x55736572u);              /* "User" */
+    vm_write8(ea + 4u, 0u);
+}
+
 s32 cellSysutilGetSystemParamString(s32 id, u32 buf_ea, u32 bufsize)
 {
     if (!buf_ea || bufsize == 0)
@@ -502,10 +547,21 @@ s32 cellSysutilGetSystemParamString(s32 id, u32 buf_ea, u32 bufsize)
     switch (id) {
     case CELL_SYSUTIL_SYSTEMPARAM_ID_NICKNAME:
         if (SYSUTIL_LIKELY(bufsize >= 15u && (buf_ea & 7u) == 0u)) {
-            vm_write64(buf_ea + 0u, 0x7073337265636f6du); /* "ps3recom" */
-            vm_write32(buf_ea + 8u, 0x705f7573u);   /* "p_us" */
-            vm_write16(buf_ea + 12u, 0x6572u);      /* "er" */
-            vm_write8(buf_ea + 14u, 0u);
+            /* 8-byte alignment + (ea & 127) <= 112 keeps all 15 bytes in one
+             * 128-byte line, so one gate covers the whole batched store. */
+            if (SYSUTIL_LIKELY((buf_ea & 127u) <= 112u &&
+                               !sysutil_store_slow_gate(buf_ea))) {
+                const uint64_t w0 = ps3_bswap64(0x7073337265636f6dull); /* "ps3recom" */
+                const uint32_t w1 = ps3_bswap32(0x705f7573u);           /* "p_us" */
+                const uint16_t w2 = ps3_bswap16(0x6572u);               /* "er" */
+                uint8_t* p = vm_base + buf_ea;
+                memcpy(p + 0u, &w0, sizeof(w0));
+                memcpy(p + 8u, &w1, sizeof(w1));
+                memcpy(p + 12u, &w2, sizeof(w2));
+                p[14] = 0u;
+            } else {
+                sysutil_write_nickname_slow(buf_ea);
+            }
         } else {
             sysutil_write_param_string(buf_ea, bufsize, "ps3recomp_user",
                                        (u32)(sizeof("ps3recomp_user") - 1));
@@ -513,8 +569,15 @@ s32 cellSysutilGetSystemParamString(s32 id, u32 buf_ea, u32 bufsize)
         break;
     case CELL_SYSUTIL_SYSTEMPARAM_ID_CURRENT_USERNAME:
         if (SYSUTIL_LIKELY(bufsize >= 5u)) {
-            vm_write32(buf_ea, 0x55736572u);        /* "User" */
-            vm_write8(buf_ea + 4u, 0u);
+            if (SYSUTIL_LIKELY((buf_ea & 127u) <= 123u &&
+                               !sysutil_store_slow_gate(buf_ea))) {
+                const uint32_t w = ps3_bswap32(0x55736572u); /* "User" */
+                uint8_t* p = vm_base + buf_ea;
+                memcpy(p, &w, sizeof(w));
+                p[4] = 0u;
+            } else {
+                sysutil_write_username_slow(buf_ea);
+            }
         } else {
             sysutil_write_param_string(buf_ea, bufsize, "User",
                                        (u32)(sizeof("User") - 1));
@@ -555,6 +618,13 @@ static SYSUTIL_NOINLINE void sysutil_bgm_status_unaligned(u32 ea, u32 status)
         vm_write32(ea + o, 0);
 }
 
+static SYSUTIL_NOINLINE SYSUTIL_COLD void sysutil_bgm_status_aligned_slow(u32 ea, u32 status)
+{
+    vm_write64(ea, (uint64_t)(uint8_t)status << 56);
+    for (uint32_t o = 8; o < 0x28; o += 8)
+        vm_write64(ea + o, 0);
+}
+
 s32 cellSysutilGetBgmPlaybackStatus(s32* status)
 {
     /* `status` is a GUEST address (YDKJ's "FMOD BGM status query thread" passes its
@@ -572,9 +642,22 @@ s32 cellSysutilGetBgmPlaybackStatus(s32* status)
 
     /* playerState is byte 0 (the MSB of the big-endian word at +0). */
     if (SYSUTIL_LIKELY((out_ea & 7u) == 0u)) {
-        vm_write64(out_ea, (uint64_t)(uint8_t)s_bgm_status << 56);
-        for (uint32_t o = 8; o < 0x28; o += 8)
-            vm_write64(out_ea + o, 0);
+        /* 40 bytes stay within one 128-byte line when the 8-aligned offset
+         * is <= 88; one coherence/watch/reservation gate then covers all five
+         * 64-bit stores. The slow path keeps the exact per-qword stores. */
+        if (SYSUTIL_LIKELY((out_ea & 127u) <= 88u &&
+                           !sysutil_store_slow_gate(out_ea))) {
+            const uint64_t first = ps3_bswap64((uint64_t)(uint8_t)s_bgm_status << 56);
+            const uint64_t zero = 0u;
+            uint8_t* p = vm_base + out_ea;
+            memcpy(p + 0u, &first, sizeof(first));
+            memcpy(p + 8u, &zero, sizeof(zero));
+            memcpy(p + 16u, &zero, sizeof(zero));
+            memcpy(p + 24u, &zero, sizeof(zero));
+            memcpy(p + 32u, &zero, sizeof(zero));
+        } else {
+            sysutil_bgm_status_aligned_slow(out_ea, (u32)(uint8_t)s_bgm_status);
+        }
     } else {
         sysutil_bgm_status_unaligned(out_ea, (u32)(uint8_t)s_bgm_status);
     }

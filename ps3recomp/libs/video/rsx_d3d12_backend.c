@@ -9618,6 +9618,34 @@ static __attribute__((noinline)) void vp_record_fpcb_slow(
     }
 }
 
+static inline int vcb_zeq(const float* a, const float* b)
+{
+    u64 a0, a1, b0, b1;
+    memcpy(&a0, a, 8); memcpy(&a1, (const u8*)a + 8, 8);
+    memcpy(&b0, b, 8); memcpy(&b1, (const u8*)b + 8, 8);
+    return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+}
+#if defined(__AVX2__)
+static inline void vcb_mask_or16(u32* dm, const u32* rm)
+{
+    _mm256_storeu_si256((__m256i*)dm, _mm256_or_si256(_mm256_loadu_si256((const __m256i*)dm),
+                                                      _mm256_loadu_si256((const __m256i*)rm)));
+    _mm256_storeu_si256((__m256i*)(dm + 8), _mm256_or_si256(_mm256_loadu_si256((const __m256i*)(dm + 8)),
+                                                            _mm256_loadu_si256((const __m256i*)(rm + 8))));
+}
+#elif defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
+static inline void vcb_mask_or16(u32* dm, const u32* rm)
+{
+    for (int i = 0; i < 16; i += 4)
+        _mm_storeu_si128((__m128i*)(dm + i), _mm_or_si128(_mm_loadu_si128((const __m128i*)(dm + i)),
+                                                          _mm_loadu_si128((const __m128i*)(rm + i))));
+}
+#else
+static inline void vcb_mask_or16(u32* dm, const u32* rm)
+{
+    for (int i = 0; i < 16; i++) dm[i] |= rm[i];
+}
+#endif
 static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
 {
     const rsx_state* st = s_d3d.current_rsx_state;
@@ -9836,12 +9864,13 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                     const u32 m = m_lo & m_hi;
                     for (int _hi = 0; _hi < s_vcb_hn; _hi++) s_vcb_hist[_hi].dirty_mask[w0] |= m;
                 } else {
-                    for (int _hi = 0; _hi < s_vcb_hn; _hi++) {
-                        u32* const dm = s_vcb_hist[_hi].dirty_mask;
-                        dm[w0] |= m_lo;
-                        for (u32 wi = w0 + 1u; wi < w1; wi++) dm[wi] = 0xFFFFFFFFu;
-                        dm[w1] |= m_hi;
-                    }
+                    /* Wave 57: build the 16-word range mask once and OR it into each history
+                     * entry with 64-byte SIMD (was up to 16*15 scalar RMWs per dirty range). */
+                    u32 rm[16]; memset(rm, 0, sizeof rm);
+                    rm[w0] = m_lo;
+                    for (u32 wi = w0 + 1u; wi < w1; wi++) rm[wi] = 0xFFFFFFFFu;
+                    rm[w1] = m_hi;
+                    for (int _hi = 0; _hi < s_vcb_hn; _hi++) vcb_mask_or16(s_vcb_hist[_hi].dirty_mask, rm);
                 }
             }
         }
@@ -9861,10 +9890,57 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         }
         const float zin[4] = { st->viewport_scale[2], st->viewport_offset[2], st->clip_min, st->clip_max };
         if (dd && dr && !(abx & 0x8000000u) && ve) {
-            if (s_vcb_ve == (const void*)ve && s_vcb_hash == ve->hash && s_vcb_vs == vs_idx &&
-                s_vcb_slot < s_vcb_alloc && s_vcb_frame == s_frame_no && s_vcb_batch == s_batch_epoch && s_vcb_par == (int)par &&
-                !memcmp(zin, s_vcb_z, sizeof zin) && s_vcb_dq == dlss_q &&
-                (!cchg || (s_vcb_cmp > 0 && s_vcb_sh_ok && ve->cvalid && !ve->crel && !(abx & 0x40000000u) && vcb_runs_equal(ve, st)))) {
+            int reuse = 0;
+            if (__builtin_expect(!cchg, 1)) {
+                if (s_vcb_ve == (const void*)ve && s_vcb_hash == ve->hash && s_vcb_vs == vs_idx &&
+                    s_vcb_slot < s_vcb_alloc && s_vcb_frame == s_frame_no && s_vcb_batch == s_batch_epoch && s_vcb_par == (int)par &&
+                    vcb_zeq(zin, s_vcb_z) && s_vcb_dq == dlss_q) {
+                    reuse = 1;
+                } else {
+                    /* Wave 48B/57: scan 16-entry dirty_mask history newest-first (exact, zero byte
+                     * compare, zero WC write); recent clean slot wins -> stable vcb_slot. */
+                    const int use_cuse = (ve->cvalid && !ve->crel);
+                    for (u32 k = 0; k < (u32)s_vcb_hn; k++) {
+                        const u32 hi = (s_vcb_hpos - 1u - k) & 15u;
+                        const VcbHistEnt* he = &s_vcb_hist[hi];
+                        if (he->ve != (const void*)ve || he->hash != ve->hash || he->vs_idx != vs_idx ||
+                            he->dlss_q != dlss_q || he->vslot >= s_vcb_alloc || !vcb_zeq(zin, he->z))
+                            continue;
+                        int clean = 1;
+                        if (use_cuse) {
+#if defined(__AVX2__)
+                            __m256i _d0 = _mm256_and_si256(_mm256_loadu_si256((const __m256i*)he->dirty_mask),
+                                                           _mm256_loadu_si256((const __m256i*)ve->cuse));
+                            __m256i _d1 = _mm256_and_si256(_mm256_loadu_si256((const __m256i*)(he->dirty_mask + 8)),
+                                                           _mm256_loadu_si256((const __m256i*)(ve->cuse + 8)));
+                            __m256i _da = _mm256_or_si256(_d0, _d1);
+                            clean = _mm256_testz_si256(_da, _da);
+#else
+                            for (u32 wi = 0; wi < 16u; wi++) if (he->dirty_mask[wi] & ve->cuse[wi]) { clean = 0; break; }
+#endif
+                        } else {
+                            for (u32 wi = 0; wi < 16u; wi++) if (he->dirty_mask[wi]) { clean = 0; break; }
+                        }
+                        if (clean) {
+                            if (s_vcb_slot != he->vslot) s_vcb_sh_ok = 0;
+                            s_vcb_slot = he->vslot; s_vcb_frame = s_frame_no; s_vcb_batch = s_batch_epoch;
+                            s_vcb_par = (int)par; s_vcb_vs = vs_idx; s_vcb_ve = ve; s_vcb_hash = ve->hash;
+                            memcpy(s_vcb_z, zin, sizeof zin); s_vcb_dq = dlss_q;
+                            reuse = 1;
+                            break;
+                        }
+                    }
+                }
+            } else if (s_vcb_cmp > 0 && s_vcb_sh_ok && ve->cvalid && !ve->crel && !(abx & 0x40000000u) &&
+                       s_vcb_ve == (const void*)ve && s_vcb_hash == ve->hash && s_vcb_vs == vs_idx &&
+                       s_vcb_slot < s_vcb_alloc && s_vcb_frame == s_frame_no && s_vcb_batch == s_batch_epoch && s_vcb_par == (int)par &&
+                       vcb_zeq(zin, s_vcb_z) && s_vcb_dq == dlss_q && vcb_runs_equal(ve, st)) {
+                /* VCB_CMP=1: same constants re-sent with identical bytes -> keep last slot.
+                 * The dirty history cannot be clean once cchg is set: the current dirty range was
+                 * OR'ed into every entry above, so skip the futile 16-entry mask scan. */
+                reuse = 1;
+            }
+            if (reuse) {
                 ((D3D12DrawRecord*)dr)->vcb_slot = s_vcb_slot;
                 s_vcb_hit++;
                 if (__builtin_expect(s_frame_no >= s_vcb_rep_next, 0)) {
@@ -9873,43 +9949,6 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                             (unsigned long long)s_vcb_full, 100.0 * s_vcb_hit / (double)(s_vcb_hit + s_vcb_full + 1), 10);
                     s_vcb_hit = s_vcb_full = 0; }
                 return;
-            }
-            /* Wave 48B: scan 16-entry dirty_mask history (exact, zero byte compare, zero WC write). */
-            const int use_cuse = (ve->cvalid && !ve->crel);
-            for (int _hi = 0; _hi < s_vcb_hn; _hi++) {
-                const VcbHistEnt* he = &s_vcb_hist[_hi];
-                if (he->ve != (const void*)ve || he->hash != ve->hash || he->vs_idx != vs_idx ||
-                    he->dlss_q != dlss_q || he->vslot >= s_vcb_alloc || memcmp(zin, he->z, sizeof zin) != 0)
-                    continue;
-                int clean = 1;
-                if (use_cuse) {
-#if defined(__AVX2__)
-                    __m256i _d0 = _mm256_and_si256(_mm256_loadu_si256((const __m256i*)he->dirty_mask),
-                                                   _mm256_loadu_si256((const __m256i*)ve->cuse));
-                    __m256i _d1 = _mm256_and_si256(_mm256_loadu_si256((const __m256i*)(he->dirty_mask + 8)),
-                                                   _mm256_loadu_si256((const __m256i*)(ve->cuse + 8)));
-                    __m256i _da = _mm256_or_si256(_d0, _d1);
-                    clean = _mm256_testz_si256(_da, _da);
-#else
-                    for (u32 wi = 0; wi < 16u; wi++) if (he->dirty_mask[wi] & ve->cuse[wi]) { clean = 0; break; }
-#endif
-                } else {
-                    for (u32 wi = 0; wi < 16u; wi++) if (he->dirty_mask[wi]) { clean = 0; break; }
-                }
-                if (clean) {
-                    if (s_vcb_slot != he->vslot) s_vcb_sh_ok = 0;
-                    ((D3D12DrawRecord*)dr)->vcb_slot = he->vslot;
-                    s_vcb_slot = he->vslot; s_vcb_frame = s_frame_no; s_vcb_batch = s_batch_epoch;
-                    s_vcb_par = (int)par; s_vcb_vs = vs_idx; s_vcb_ve = ve; s_vcb_hash = ve->hash;
-                    memcpy(s_vcb_z, zin, sizeof zin); s_vcb_dq = dlss_q;
-                    s_vcb_hit++;
-                    if (__builtin_expect(s_frame_no >= s_vcb_rep_next, 0)) {
-                        s_vcb_rep_next = (s_frame_no / 600u + 1u) * 600u;
-                        fprintf(stderr, "[VCB_DEDUP] %llu re-used, %llu written (%.1f %% re-used)%c", (unsigned long long)s_vcb_hit,
-                                (unsigned long long)s_vcb_full, 100.0 * s_vcb_hit / (double)(s_vcb_hit + s_vcb_full + 1), 10);
-                        s_vcb_hit = s_vcb_full = 0; }
-                    return;
-                }
             }
         }
         s_vcb_full++;
@@ -12529,6 +12568,11 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
             }
             const u32 nrun = d - run_d0;
             if (telem_on) { st_batch_cb += nrun; st_draws += nrun; if (!mdi_on) st_exec_calls += nrun; }
+            if ((f & RMTF_DISP_REC) != 0) {
+                const int wrun = (int)r->rt_slot;
+                last_disp_slot = wrun;
+                if (wrun >= 0 && wrun < 64) disp_drawn |= 1ull << wrun;
+            }
             if (cur_rt >= 0) { last_drawn_slot = cur_rt; last_drawn_idx = d - 1u; }
             d--;   /* outer for() advances to the next unprocessed draw */
             continue;
@@ -12953,7 +12997,7 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                     mdi_run_len++;
                 }
                 bc_ok = (vc_gpu_va != 0 && r->vb_chunk == VC_CHUNK_ID &&
-                         !(f & (RMTF_SLOW | RMTF_MRT | RMTF_CLEAR | RMTF_FULL_VP | RMTF_DISP_REC |
+                         !(f & (RMTF_SLOW | RMTF_CLEAR | RMTF_FULL_VP |
                                 RMTF_DB | RMTF_SHKEY | RMTF_TEX_RT | RMTF_PSO_NEG)));
             } else {
                 RMT_FLUSH_MDI();
@@ -12969,7 +13013,7 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                     if (telem_on) st_exec_calls++;
                 } else {
                     bc_ok = (!mdi_on && vc_gpu_va != 0 && r->vb_chunk == VC_CHUNK_ID &&
-                             !(f & (RMTF_SLOW | RMTF_MRT | RMTF_CLEAR | RMTF_FULL_VP | RMTF_DISP_REC |
+                             !(f & (RMTF_SLOW | RMTF_CLEAR | RMTF_FULL_VP |
                                     RMTF_DB | RMTF_SHKEY | RMTF_TEX_RT | RMTF_PSO_NEG)));
                 }
             }
@@ -13172,7 +13216,7 @@ static int rmt_plan_chunks(const RmtShared* sh, int nw)
     int prev_want = -1, prev_zs = -1, prev_has_mrt = 0;
     int p1_bc_ok = 0, p1_want_bc = -1, p1_zs_bc = -1, p1_samp = -1, p1_ib_kind = -1;
     ID3D12PipelineState* p1_pso = NULL;
-    u32 p1_srv = 0xFFFFFFFFu, p1_fcb = 0xFFFFFFFFu, p1_sref = 0xFFFFFFFFu;
+    u32 p1_srv = 0xFFFFFFFFu, p1_fcb = 0xFFFFFFFFu, p1_sref = 0xFFFFFFFFu, p1_bc_mrt = 0;
     u16 p1_vb_stride = 0, p1_bc_fl = 0;
     u64 p1_vp_xywh = 0, p1_zmm = 0;
     static int s_rmt_fb_logged = 0;
@@ -13326,11 +13370,14 @@ static int rmt_plan_chunks(const RmtShared* sh, int nw)
             if (pso_use != p1_pso) cost += 12u;
             if (srv_s != p1_srv) cost += 12u;
             if (dr->fcb_slot != p1_fcb) cost += 6u;
+            const u32 mrt_k = ((u32)(dr->rt_mrt[0] ? dr->mrt_slot[0] : -1) + 1u) |
+                              (((u32)(dr->rt_mrt[1] ? dr->mrt_slot[1] : -1) + 1u) << 8) |
+                              (((u32)(dr->rt_mrt[2] ? dr->mrt_slot[2] : -1) + 1u) << 16);
             const int bc_elig = (ib_kind >= 0 && dr->vb_chunk == VC_CHUNK_ID &&
-                !(fl & (RMTF_SLOW | RMTF_MRT | RMTF_CLEAR | RMTF_FULL_VP | RMTF_DISP_REC |
+                !(fl & (RMTF_SLOW | RMTF_CLEAR | RMTF_FULL_VP |
                         RMTF_DB | RMTF_SHKEY | RMTF_TEX_RT | RMTF_PSO_NEG)));
-            const u16 bc_fl = (u16)(fl & (RMTF_RT_OFF_NZ | RMTF_ZS_DIRTY));
-            if (bc_elig && p1_bc_ok && want == p1_want_bc && wz == p1_zs_bc &&
+            const u16 bc_fl = (u16)(fl & (RMTF_RT_OFF_NZ | RMTF_ZS_DIRTY | RMTF_DISP_REC));
+            if (bc_elig && p1_bc_ok && want == p1_want_bc && wz == p1_zs_bc && mrt_k == p1_bc_mrt &&
                 pso_use == p1_pso && srv_s == p1_srv && st_ == p1_samp &&
                 dr->fcb_slot == p1_fcb && vb_stride_c == p1_vb_stride &&
                 dr->sref == p1_sref && ib_kind == p1_ib_kind &&
@@ -13340,7 +13387,7 @@ static int rmt_plan_chunks(const RmtShared* sh, int nw)
                 cost += 8u;
             }
             p1_bc_ok = bc_elig;
-            p1_want_bc = want; p1_zs_bc = wz;
+            p1_want_bc = want; p1_zs_bc = wz; p1_bc_mrt = mrt_k;
             p1_pso = pso_use; p1_srv = srv_s; p1_samp = st_;
             p1_fcb = dr->fcb_slot; p1_vb_stride = vb_stride_c;
             p1_sref = dr->sref; p1_ib_kind = ib_kind;
@@ -14105,7 +14152,7 @@ static void render_frame_exec(void)
     u32 _pp_srv = 0xFFFFFFFFu, _pp_fcb = 0xFFFFFFFFu;
     int _pp_bc_ok = 0, _pp_bc_want = -1, _pp_bc_zs = -1, _pp_bc_samp = -1, _pp_bc_ib = -1;
     ID3D12PipelineState* _pp_bc_pso = NULL;
-    u32 _pp_bc_srv = 0xFFFFFFFFu, _pp_bc_fcb = 0xFFFFFFFFu, _pp_bc_sref = 0xFFFFFFFFu;
+    u32 _pp_bc_srv = 0xFFFFFFFFu, _pp_bc_fcb = 0xFFFFFFFFu, _pp_bc_sref = 0xFFFFFFFFu, _pp_bc_mrt = 0;
     u16 _pp_bc_stride = 0, _pp_bc_fl = 0;
     u64 _pp_bc_xywh = 0, _pp_bc_zmm = 0;
     u32 _pp_wsum = 0;
@@ -14847,12 +14894,17 @@ bt_skip_srv:
                 r->ib_kind = (s8)ib_kind;
                 r->pad = 0;
                 {
+                    /* MRT draws can batch too: pack the 3 optional target slots (0 = unbound,
+                     * slot+1 otherwise) and require equality with the previous draw. */
+                    const u32 mrt_k = ((u32)(dr->rt_mrt[0] ? dr->mrt_slot[0] : -1) + 1u) |
+                                      (((u32)(dr->rt_mrt[1] ? dr->mrt_slot[1] : -1) + 1u) << 8) |
+                                      (((u32)(dr->rt_mrt[2] ? dr->mrt_slot[2] : -1) + 1u) << 16);
                     const int bc_elig = (ib_kind >= 0 && dr->vb_chunk == VC_CHUNK_ID &&
-                        !(fl & (RMTF_SLOW | RMTF_MRT | RMTF_CLEAR | RMTF_FULL_VP | RMTF_DISP_REC |
+                        !(fl & (RMTF_SLOW | RMTF_CLEAR | RMTF_FULL_VP |
                                 RMTF_DB | RMTF_SHKEY | RMTF_TEX_RT | RMTF_PSO_NEG)));
-                    const u16 bc_fl = (u16)(fl & (RMTF_RT_OFF_NZ | RMTF_ZS_DIRTY | RMTF_BTEX));
+                    const u16 bc_fl = (u16)(fl & (RMTF_RT_OFF_NZ | RMTF_ZS_DIRTY | RMTF_BTEX | RMTF_DISP_REC));
                     const int srv_fcb_same = _bt_ok ? 1 : (srv_s == _pp_bc_srv && dr->fcb_slot == _pp_bc_fcb);
-                    if (bc_elig && _pp_bc_ok && want == _pp_bc_want && wz == _pp_bc_zs &&
+                    if (bc_elig && _pp_bc_ok && want == _pp_bc_want && wz == _pp_bc_zs && mrt_k == _pp_bc_mrt &&
                         pso_use == _pp_bc_pso && srv_fcb_same && st_ == _pp_bc_samp &&
                         vb_stride_c == _pp_bc_stride &&
                         dr->sref == _pp_bc_sref && ib_kind == _pp_bc_ib &&
@@ -14862,7 +14914,7 @@ bt_skip_srv:
                         cost += 8u;
                     }
                     _pp_bc_ok = bc_elig;
-                    _pp_bc_want = want; _pp_bc_zs = wz;
+                    _pp_bc_want = want; _pp_bc_zs = wz; _pp_bc_mrt = mrt_k;
                     _pp_bc_pso = pso_use;
                     if (!_bt_ok) { _pp_bc_srv = srv_s; _pp_bc_fcb = dr->fcb_slot; }
                     _pp_bc_samp = st_;
@@ -18013,6 +18065,125 @@ static int va_submit(const u32* list, u32 first, u32 n, VPSlot* out)
     return 1;
 }
 static u32 s_va_uniq[1u << 20];
+/* Exact [min, max] range handed down from DCOAL's per-block scan so vc_lookup / vib_build /
+ * drw_regions skip a second pass over the same index list. Valid only while the pointer and
+ * count match exactly (single FIFO thread; cleared after each chunk call). */
+static const u32* s_vc_hint_L = NULL;
+static u32 s_vc_hint_n = 0, s_vc_hint_mn = 0, s_vc_hint_mx = 0;
+/* Wave 40E/57: exact u32 min/max and index rewrite helpers shared by vib_build, vc_lookup
+ * and drw_regions. AVX2 (16 indices/iter), SSE4.1 (16/iter), SSE2 (16/8 index rewrite),
+ * 4-way scalar fallback for every other host CPU. */
+static inline void vc_minmax_u32(const u32* L, u32 n, u32* pmn, u32* pmx)
+{
+    u32 mn = 0xFFFFFFFFu, mx = 0, j = 0;
+#if defined(__AVX2__) || defined(__SSE4_1__)
+    if (n >= 16) {
+#if defined(__AVX2__)
+        __m256i vmn0 = _mm256_set1_epi32(-1), vmx0 = _mm256_setzero_si256();
+        __m256i vmn1 = vmn0, vmx1 = vmx0;
+        for (; j + 16 <= n; j += 16) {
+            const __m256i v0 = _mm256_loadu_si256((const __m256i*)(L + j));
+            const __m256i v1 = _mm256_loadu_si256((const __m256i*)(L + j + 8));
+            vmn0 = _mm256_min_epu32(vmn0, v0); vmx0 = _mm256_max_epu32(vmx0, v0);
+            vmn1 = _mm256_min_epu32(vmn1, v1); vmx1 = _mm256_max_epu32(vmx1, v1);
+        }
+        if (j + 8 <= n) {
+            const __m256i v = _mm256_loadu_si256((const __m256i*)(L + j));
+            vmn0 = _mm256_min_epu32(vmn0, v); vmx0 = _mm256_max_epu32(vmx0, v);
+            j += 8;
+        }
+        vmn0 = _mm256_min_epu32(vmn0, vmn1);
+        vmx0 = _mm256_max_epu32(vmx0, vmx1);
+        __m128i mn128 = _mm_min_epu32(_mm256_castsi256_si128(vmn0), _mm256_extracti128_si256(vmn0, 1));
+        __m128i mx128 = _mm_max_epu32(_mm256_castsi256_si128(vmx0), _mm256_extracti128_si256(vmx0, 1));
+#else   /* v242B PORT_CPU_COMPAT (no AVX2): same min/max, SSE4.1 */
+        __m128i vmn0 = _mm_set1_epi32(-1), vmx0 = _mm_setzero_si128(), vmn1 = vmn0, vmx1 = vmx0;
+        for (; j + 16 <= n; j += 16) {
+            const __m128i a0 = _mm_loadu_si128((const __m128i*)(L + j));
+            const __m128i a1 = _mm_loadu_si128((const __m128i*)(L + j + 4));
+            const __m128i a2 = _mm_loadu_si128((const __m128i*)(L + j + 8));
+            const __m128i a3 = _mm_loadu_si128((const __m128i*)(L + j + 12));
+            vmn0 = _mm_min_epu32(vmn0, a0); vmx0 = _mm_max_epu32(vmx0, a0);
+            vmn1 = _mm_min_epu32(vmn1, a1); vmx1 = _mm_max_epu32(vmx1, a1);
+            vmn0 = _mm_min_epu32(vmn0, a2); vmx0 = _mm_max_epu32(vmx0, a2);
+            vmn1 = _mm_min_epu32(vmn1, a3); vmx1 = _mm_max_epu32(vmx1, a3);
+        }
+        if (j + 8 <= n) {
+            const __m128i v0 = _mm_loadu_si128((const __m128i*)(L + j)), v1 = _mm_loadu_si128((const __m128i*)(L + j + 4));
+            vmn0 = _mm_min_epu32(vmn0, v0); vmx0 = _mm_max_epu32(vmx0, v0);
+            vmn1 = _mm_min_epu32(vmn1, v1); vmx1 = _mm_max_epu32(vmx1, v1);
+            j += 8;
+        }
+        __m128i mn128 = _mm_min_epu32(vmn0, vmn1);
+        __m128i mx128 = _mm_max_epu32(vmx0, vmx1);
+#endif
+        mn128 = _mm_min_epu32(mn128, _mm_shuffle_epi32(mn128, _MM_SHUFFLE(1, 0, 3, 2)));
+        mn128 = _mm_min_epu32(mn128, _mm_shuffle_epi32(mn128, _MM_SHUFFLE(2, 3, 0, 1)));
+        mx128 = _mm_max_epu32(mx128, _mm_shuffle_epi32(mx128, _MM_SHUFFLE(1, 0, 3, 2)));
+        mx128 = _mm_max_epu32(mx128, _mm_shuffle_epi32(mx128, _MM_SHUFFLE(2, 3, 0, 1)));
+        mn = (u32)_mm_cvtsi128_si32(mn128);
+        mx = (u32)_mm_cvtsi128_si32(mx128);
+    }
+#endif
+    /* 4-way scalar tail / fallback hides min/max dependency latency on non-SIMD hosts. */
+    if (n - j >= 4u) {
+        u32 mn0 = 0xFFFFFFFFu, mn1 = 0xFFFFFFFFu, mn2 = 0xFFFFFFFFu, mn3 = 0xFFFFFFFFu;
+        u32 mx0 = 0, mx1 = 0, mx2 = 0, mx3 = 0;
+        for (; j + 4u <= n; j += 4u) {
+            const u32 v0 = L[j], v1 = L[j + 1u], v2 = L[j + 2u], v3 = L[j + 3u];
+            if (v0 < mn0) mn0 = v0; if (v0 > mx0) mx0 = v0;
+            if (v1 < mn1) mn1 = v1; if (v1 > mx1) mx1 = v1;
+            if (v2 < mn2) mn2 = v2; if (v2 > mx2) mx2 = v2;
+            if (v3 < mn3) mn3 = v3; if (v3 > mx3) mx3 = v3;
+        }
+        { const u32 t0 = mn0 < mn1 ? mn0 : mn1, t1 = mn2 < mn3 ? mn2 : mn3;
+          const u32 t = t0 < t1 ? t0 : t1; if (t < mn) mn = t; }
+        { const u32 t0 = mx0 > mx1 ? mx0 : mx1, t1 = mx2 > mx3 ? mx2 : mx3;
+          const u32 t = t0 > t1 ? t0 : t1; if (t > mx) mx = t; }
+    }
+    for (; j < n; j++) { const u32 v = L[j]; mn = v < mn ? v : mn; mx = v > mx ? v : mx; }
+    *pmn = mn; *pmx = mx;
+}
+static inline void vc_ib_fill(u32* ib, const u32* L, u32 n, u32 add)
+{
+    u32 j = 0;
+#if defined(__AVX2__)
+    const __m256i va = _mm256_set1_epi32((int)add);
+    for (; j + 16 <= n; j += 16) {
+        const __m256i v0 = _mm256_loadu_si256((const __m256i*)(L + j));
+        const __m256i v1 = _mm256_loadu_si256((const __m256i*)(L + j + 8));
+        _mm256_storeu_si256((__m256i*)(ib + j), _mm256_add_epi32(v0, va));
+        _mm256_storeu_si256((__m256i*)(ib + j + 8), _mm256_add_epi32(v1, va));
+    }
+    if (j + 8 <= n) {
+        _mm256_storeu_si256((__m256i*)(ib + j), _mm256_add_epi32(_mm256_loadu_si256((const __m256i*)(L + j)), va));
+        j += 8;
+    }
+#elif defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
+    const __m128i va = _mm_set1_epi32((int)add);
+    for (; j + 16 <= n; j += 16) {
+        const __m128i v0 = _mm_loadu_si128((const __m128i*)(L + j));
+        const __m128i v1 = _mm_loadu_si128((const __m128i*)(L + j + 4));
+        const __m128i v2 = _mm_loadu_si128((const __m128i*)(L + j + 8));
+        const __m128i v3 = _mm_loadu_si128((const __m128i*)(L + j + 12));
+        _mm_storeu_si128((__m128i*)(ib + j), _mm_add_epi32(v0, va));
+        _mm_storeu_si128((__m128i*)(ib + j + 4), _mm_add_epi32(v1, va));
+        _mm_storeu_si128((__m128i*)(ib + j + 8), _mm_add_epi32(v2, va));
+        _mm_storeu_si128((__m128i*)(ib + j + 12), _mm_add_epi32(v3, va));
+    }
+    if (j + 8 <= n) {
+        _mm_storeu_si128((__m128i*)(ib + j), _mm_add_epi32(_mm_loadu_si128((const __m128i*)(L + j)), va));
+        _mm_storeu_si128((__m128i*)(ib + j + 4), _mm_add_epi32(_mm_loadu_si128((const __m128i*)(L + j + 4)), va));
+        j += 8;
+    }
+#else
+    for (; j + 4u <= n; j += 4u) {
+        ib[j] = L[j] + add; ib[j + 1u] = L[j + 1u] + add;
+        ib[j + 2u] = L[j + 2u] + add; ib[j + 3u] = L[j + 3u] + add;
+    }
+#endif
+    for (; j < n; j++) ib[j] = L[j] + add;
+}
 /* v46 VIB_RANGE (default 1; 0 = always hash): the per-index dedup hash below was the RSX
  * thread's biggest cost in the world (~2.6M indices/frame -> "vtx" ~30 ms/frame in PERF).
  * Most index lists address a compact range of their vertex array; when [min, max] holds at
@@ -18028,40 +18199,26 @@ static inline int vib_range_on(void)
 static u32 vib_build(const rsx_state* st, const u32* L, u32 n, VPSlot* out, u32* ib, u32 bias)
 {
     if (vib_range_on() && n && va_on() > 0 && s_vf_ok && !st->imm_active) {   /* v46 */
-        /* Wave 56: four independent min/max accumulators hide compare latency
-         * on large index lists; scalar so it stays portable to every host CPU. */
-        u32 mn = 0xFFFFFFFFu, mx = 0;
-        u32 j = 0;
-        if (n >= 4u) {
-            u32 mn0 = 0xFFFFFFFFu, mn1 = 0xFFFFFFFFu, mn2 = 0xFFFFFFFFu, mn3 = 0xFFFFFFFFu;
-            u32 mx0 = 0, mx1 = 0, mx2 = 0, mx3 = 0;
-            const u32 n4 = n & ~3u;
-            for (; j < n4; j += 4u) {
-                const u32 v0 = L[j], v1 = L[j + 1u], v2 = L[j + 2u], v3 = L[j + 3u];
-                if (v0 < mn0) mn0 = v0; if (v0 > mx0) mx0 = v0;
-                if (v1 < mn1) mn1 = v1; if (v1 > mx1) mx1 = v1;
-                if (v2 < mn2) mn2 = v2; if (v2 > mx2) mx2 = v2;
-                if (v3 < mn3) mn3 = v3; if (v3 > mx3) mx3 = v3;
-            }
-            mn = (mn0 < mn1 ? mn0 : mn1);
-            { const u32 t = (mn2 < mn3 ? mn2 : mn3); if (t < mn) mn = t; }
-            mx = (mx0 > mx1 ? mx0 : mx1);
-            { const u32 t = (mx2 > mx3 ? mx2 : mx3); if (t > mx) mx = t; }
+        u32 mn, mx;
+        if (__builtin_expect(L == s_vc_hint_L && n == s_vc_hint_n, 0)) {
+            mn = s_vc_hint_mn; mx = s_vc_hint_mx;
+        } else {
+            vc_minmax_u32(L, n, &mn, &mx);
         }
-        for (; j < n; j++) { u32 v = L[j]; mn = v < mn ? v : mn; mx = v > mx ? v : mx; }
         u32 span = mx - mn + 1u;
         if (mx >= mn && span <= n && span <= (1u << 20)) {
+            const u32 add = bias - mn;
             if (span < va_min()) {
                 VFAttr vfa[16]; memcpy(vfa, s_vfa, sizeof vfa);
                 for (u32 q = 0; q < span; q++)
                     read_vp_vertex_fast_p(st, vfa, mn + q, &out[(size_t)q * s_vpk]);
                 s_va_inline_draws++; s_va_inline_verts += span;
-                for (u32 j = 0; j < n; j++) ib[j] = bias + (L[j] - mn);
+                vc_ib_fill(ib, L, n, add);
                 s_perf_vconv += span; s_vib_range_hits++;
                 return span;
             }
             if (va_submit(NULL, mn, span, out)) {
-                for (u32 j = 0; j < n; j++) ib[j] = bias + (L[j] - mn);
+                vc_ib_fill(ib, L, n, add);
                 s_perf_vconv += span; s_vib_range_hits++;
                 return span;
             }
@@ -19704,97 +19861,6 @@ static inline u32 vc_div_vpk(u32 data, u32 vpk)
         return (u32)(((u64)q * mul[vpk]) >> 32);
     return data / (vpk * 16u);
 }
-static inline void vc_minmax_u32(const u32* L, u32 n, u32* pmn, u32* pmx)
-{
-    /* Wave 40E: 2x unrolled SIMD + in-register horizontal min/max (1.05x-1.53x faster on Zen 2). */
-    u32 mn = 0xFFFFFFFFu, mx = 0, j = 0;
-#if defined(__AVX2__) || defined(__SSE4_1__)
-    if (n >= 16) {
-#if defined(__AVX2__)
-        __m256i vmn0 = _mm256_set1_epi32(-1), vmx0 = _mm256_setzero_si256();
-        __m256i vmn1 = vmn0, vmx1 = vmx0;
-        for (; j + 16 <= n; j += 16) {
-            const __m256i v0 = _mm256_loadu_si256((const __m256i*)(L + j));
-            const __m256i v1 = _mm256_loadu_si256((const __m256i*)(L + j + 8));
-            vmn0 = _mm256_min_epu32(vmn0, v0); vmx0 = _mm256_max_epu32(vmx0, v0);
-            vmn1 = _mm256_min_epu32(vmn1, v1); vmx1 = _mm256_max_epu32(vmx1, v1);
-        }
-        if (j + 8 <= n) {
-            const __m256i v = _mm256_loadu_si256((const __m256i*)(L + j));
-            vmn0 = _mm256_min_epu32(vmn0, v); vmx0 = _mm256_max_epu32(vmx0, v);
-            j += 8;
-        }
-        vmn0 = _mm256_min_epu32(vmn0, vmn1);
-        vmx0 = _mm256_max_epu32(vmx0, vmx1);
-        __m128i mn128 = _mm_min_epu32(_mm256_castsi256_si128(vmn0), _mm256_extracti128_si256(vmn0, 1));
-        __m128i mx128 = _mm_max_epu32(_mm256_castsi256_si128(vmx0), _mm256_extracti128_si256(vmx0, 1));
-#else   /* v242B PORT_CPU_COMPAT (no AVX2): same min/max, SSE4.1 */
-        __m128i vmn0 = _mm_set1_epi32(-1), vmx0 = _mm_setzero_si128(), vmn1 = vmn0, vmx1 = vmx0;
-        for (; j + 16 <= n; j += 16) {
-            const __m128i a0 = _mm_loadu_si128((const __m128i*)(L + j));
-            const __m128i a1 = _mm_loadu_si128((const __m128i*)(L + j + 4));
-            const __m128i a2 = _mm_loadu_si128((const __m128i*)(L + j + 8));
-            const __m128i a3 = _mm_loadu_si128((const __m128i*)(L + j + 12));
-            vmn0 = _mm_min_epu32(vmn0, a0); vmx0 = _mm_max_epu32(vmx0, a0);
-            vmn1 = _mm_min_epu32(vmn1, a1); vmx1 = _mm_max_epu32(vmx1, a1);
-            vmn0 = _mm_min_epu32(vmn0, a2); vmx0 = _mm_max_epu32(vmx0, a2);
-            vmn1 = _mm_min_epu32(vmn1, a3); vmx1 = _mm_max_epu32(vmx1, a3);
-        }
-        if (j + 8 <= n) {
-            const __m128i v0 = _mm_loadu_si128((const __m128i*)(L + j)), v1 = _mm_loadu_si128((const __m128i*)(L + j + 4));
-            vmn0 = _mm_min_epu32(vmn0, v0); vmx0 = _mm_max_epu32(vmx0, v0);
-            vmn1 = _mm_min_epu32(vmn1, v1); vmx1 = _mm_max_epu32(vmx1, v1);
-            j += 8;
-        }
-        __m128i mn128 = _mm_min_epu32(vmn0, vmn1);
-        __m128i mx128 = _mm_max_epu32(vmx0, vmx1);
-#endif
-        mn128 = _mm_min_epu32(mn128, _mm_shuffle_epi32(mn128, _MM_SHUFFLE(1, 0, 3, 2)));
-        mn128 = _mm_min_epu32(mn128, _mm_shuffle_epi32(mn128, _MM_SHUFFLE(2, 3, 0, 1)));
-        mx128 = _mm_max_epu32(mx128, _mm_shuffle_epi32(mx128, _MM_SHUFFLE(1, 0, 3, 2)));
-        mx128 = _mm_max_epu32(mx128, _mm_shuffle_epi32(mx128, _MM_SHUFFLE(2, 3, 0, 1)));
-        mn = (u32)_mm_cvtsi128_si32(mn128);
-        mx = (u32)_mm_cvtsi128_si32(mx128);
-    }
-#endif
-    for (; j < n; j++) { const u32 v = L[j]; mn = v < mn ? v : mn; mx = v > mx ? v : mx; }
-    *pmn = mn; *pmx = mx;
-}
-static inline void vc_ib_fill(u32* ib, const u32* L, u32 n, u32 add)
-{
-    u32 j = 0;
-#if defined(__AVX2__)
-    const __m256i va = _mm256_set1_epi32((int)add);
-    for (; j + 16 <= n; j += 16) {
-        const __m256i v0 = _mm256_loadu_si256((const __m256i*)(L + j));
-        const __m256i v1 = _mm256_loadu_si256((const __m256i*)(L + j + 8));
-        _mm256_storeu_si256((__m256i*)(ib + j), _mm256_add_epi32(v0, va));
-        _mm256_storeu_si256((__m256i*)(ib + j + 8), _mm256_add_epi32(v1, va));
-    }
-    if (j + 8 <= n) {
-        _mm256_storeu_si256((__m256i*)(ib + j), _mm256_add_epi32(_mm256_loadu_si256((const __m256i*)(L + j)), va));
-        j += 8;
-    }
-#else   /* v242B PORT_CPU_COMPAT (no AVX2) */
-    const __m128i va = _mm_set1_epi32((int)add);
-    for (; j + 16 <= n; j += 16) {
-        const __m128i v0 = _mm_loadu_si128((const __m128i*)(L + j));
-        const __m128i v1 = _mm_loadu_si128((const __m128i*)(L + j + 4));
-        const __m128i v2 = _mm_loadu_si128((const __m128i*)(L + j + 8));
-        const __m128i v3 = _mm_loadu_si128((const __m128i*)(L + j + 12));
-        _mm_storeu_si128((__m128i*)(ib + j), _mm_add_epi32(v0, va));
-        _mm_storeu_si128((__m128i*)(ib + j + 4), _mm_add_epi32(v1, va));
-        _mm_storeu_si128((__m128i*)(ib + j + 8), _mm_add_epi32(v2, va));
-        _mm_storeu_si128((__m128i*)(ib + j + 12), _mm_add_epi32(v3, va));
-    }
-    if (j + 8 <= n) {
-        _mm_storeu_si128((__m128i*)(ib + j), _mm_add_epi32(_mm_loadu_si128((const __m128i*)(L + j)), va));
-        _mm_storeu_si128((__m128i*)(ib + j + 4), _mm_add_epi32(_mm_loadu_si128((const __m128i*)(L + j + 4)), va));
-        j += 8;
-    }
-#endif
-    for (; j < n; j++) ib[j] = L[j] + add;
-}
 /* v219i VC_SEQ (default 1; 0 = off; ABX 0x10000000 = off for in-run A/B): latency hiding by FRAME ORDER. The FIFO
  * thread's top stalls (b007 exe) were two cache misses per batch -- the v208 memo line (1 MB table, random) and the
  * hash-table slot (32 MB, DRAM) -- plus the first lines of each batch's cold vertex bytes. A frame issues its batches
@@ -19841,14 +19907,39 @@ static int vc_succ_on(void)
     }
     return v && !(g_abx & 0x100000);
 }
-static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* span_out, int store_only)
+/* Wave 57: vc_lookup's keyed/VC_SWD path already builds the plan key, source regions,
+ * region identity and (on a hit/miss) locates the cache entry. Pass those to drw_store so
+ * the DRW-dirty refresh does not rebuild the same key/regions and re-probe the VcFk/VC tables. */
+#define VC_SAVE_MAXR 8u
+typedef struct {
+    u64 key0, full;               /* plan+range key prefix; full content key (== VcFk::full) */
+    const u8* lo[VC_SAVE_MAXR];
+    u32 len[VC_SAVE_MAXR];
+    u32 nr, mn, span, data, pad;  /* pad == VcFk::pad (hash frame/generation) */
+    int e;                        /* VC entry index */
+    int valid;
+} VcSave;
+static inline void vcsave_set(VcSave* vs, u64 key0, u64 full, const u8* const* lo, const u32* len,
+                              u32 nr, u32 mn, u32 span, int e, u32 data, u32 pad)
 {
+    if (!vs) return;
+    if (nr > VC_SAVE_MAXR) { vs->valid = 0; return; }
+    vs->key0 = key0; vs->full = full;
+    for (u32 r = 0; r < nr; r++) { vs->lo[r] = lo[r]; vs->len[r] = len[r]; }
+    vs->nr = nr; vs->mn = mn; vs->span = span; vs->e = e; vs->data = data; vs->pad = pad;
+    vs->valid = 1;
+}
+static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* span_out, int store_only, VcSave* vs)
+{
+    if (vs) vs->valid = 0;
     s_sc_cur = NULL;   /* v221C */
     if (!s_vf_ok || st->imm_active || !n) return 0;
     const u32 stride = VP_VERT_STRIDE;
     u32 mn = 0xFFFFFFFFu, mx = 0;
     const int pfon = vc_pf_on();   /* v208 */
-    if (pfon) vc_minmax_u32(L, n, &mn, &mx);
+    if (__builtin_expect(L == s_vc_hint_L && n == s_vc_hint_n, 0)) {
+        mn = s_vc_hint_mn; mx = s_vc_hint_mx;
+    } else if (pfon) vc_minmax_u32(L, n, &mn, &mx);
     else for (u32 j = 0; j < n; j++) { u32 v = L[j]; mn = v < mn ? v : mn; mx = v > mx ? v : mx; }
     u32 span = mx - mn + 1u;
     if (mx < mn || span > n || span > 4096u) {
@@ -19900,6 +19991,7 @@ static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* spa
         if (!merged) { lo[nr] = p0; len[nr] = l; nr++; }
     }
     if (!keyed && !store_only) return 0;
+    const u64 key0 = key;
     /* v192 VC_ASYNC: hand the hash + lookup + miss conversion to the VCACHE worker. The record only needs the
      * span (known here); the worker writes this batch's absolute cache indices into ib[] before the frame is
      * handed to the render thread (rsx_vtx_sync drains it at every point where the guest could reuse vertex
@@ -19910,6 +20002,7 @@ static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* spa
     }
     vcw_drain();   /* sync path below owns the cache state now */
     int e = -1; u32 hit_data = 0;
+    VcFk* m_save = NULL;
     if (keyed && (vc_fk_active() | swd_use())) {   /* v198 VC_FASTKEY: reuse the last full key when nothing visible changed */
         const int sw = swd_use();     /* v220 VC_SWD: software page-dirty map (no poll, no sampling); v243C phase-gated */
         const int ww = sw ? 0 : ww_active();   /* v219: exact page write tracking instead of the 16-probe sample */
@@ -19935,6 +20028,7 @@ static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* spa
             for (int r = 0; r < nr; r++) { ik = vc_mix(vc_mix(ik, (u64)(uintptr_t)lo[r]), len[r]); if (!ww) smp = vc_fk_probe(lo[r], len[r], smp); tot += len[r]; }
         }
         VcFk* m = &s_vc_fk[vc_slot(ik) & (VC_FK_N - 1)];
+        m_save = m;
         if (swq) swq->m = (u32)(m - s_vc_fk);
         int same = 0, mapclean = 0;
         if (m->ik == ik && (!ww || wwok)) {
@@ -19953,8 +20047,10 @@ static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* spa
                 s_vc_fk_fast++; s_vc_fk_bytes_saved += tot;
                 s_vc_ent[e2].last = s_frame_no;
                 if (vc_lru_exact()) { VcEnt* x = &s_vc_ent[e2]; if (s_vc_lru_head[x->cls] != e2) { vc_lru_unlink(e2); vc_lru_front(e2); } }
-                const u32 vb = vc_div_vpk(s_vc_ht[sl].data, s_vpk);
+                const u32 hdata = s_vc_ht[sl].data;
+                const u32 vb = vc_div_vpk(hdata, s_vpk);
                 vc_ib_fill(ib, L, n, vb - mn);
+                if (vs) vcsave_set(vs, key0, m->full, lo, len, (u32)nr, mn, span, e2, hdata, m->pad);
                 *span_out = span;
                 s_vc_hits++; s_vc_hitv += span;
                 return 1;
@@ -20035,6 +20131,7 @@ static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* spa
         u32 vb = vc_div_vpk(hit_data, s_vpk);
         if (pfon) vc_ib_fill(ib, L, n, vb - mn);
         else for (u32 j = 0; j < n; j++) ib[j] = vb + (L[j] - mn);
+        if (vs && m_save) vcsave_set(vs, key0, key, lo, len, (u32)nr, mn, span, e, hit_data, m_save->pad);
         *span_out = span;
         s_vc_hits++; s_vc_hitv += span;
         return 1;
@@ -20050,6 +20147,7 @@ static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* spa
     x->key = key; x->data = data; x->last = s_frame_no; x->live = keyed;
     vc_lru_front(e);
     if (keyed) vc_ht_insert(key, e);
+    if (vs && m_save) vcsave_set(vs, key0, key, lo, len, (u32)nr, mn, span, e, data, m_save->pad);
     if (s_sc_cur && keyed) { s_sc_cur->e = e; s_sc_cur->slot = vc_slot(key); }   /* v221C VC_SUCC: next frame prefetches this entry */
     VPSlot* out = (VPSlot*)(vp_cur_base() + s_d3d.vp_vb_offset);
     if (span < va_min() || !va_submit(NULL, mn, span, out)) {
@@ -20676,7 +20774,9 @@ static u64 drw_psig(u32 mn, u32 span)
 static int drw_regions(const u32* L, u32 n, u64* key_out, const u8** lo, u32* len, int* nr_out, u32* mn_out, u32* span_out)
 {
     const u32 stride = VP_VERT_STRIDE;
-    u32 mn, mx; vc_minmax_u32(L, n, &mn, &mx);
+    u32 mn, mx;
+    if (__builtin_expect(L == s_vc_hint_L && n == s_vc_hint_n, 0)) { mn = s_vc_hint_mn; mx = s_vc_hint_mx; }
+    else vc_minmax_u32(L, n, &mn, &mx);
     const u32 span = mx - mn + 1u;
     if (mx < mn || span > n || span > 4096u) return 0;
     const u64 bytes = (u64)span * stride;
@@ -20833,36 +20933,81 @@ static DrwEnt* drw_probe(const rsx_state* st, u32 first, u32 n, u32 hcfg, u64* i
     *hit_out = 1;
     return d;
 }
+/* Inline index-list copy for DRW replay (avoids a libc memcpy call for the common
+ * 12..4096-index range; all three paths are exact word copies). */
+static inline void vc_copy_u32(u32* dst, const u32* src, u32 n)
+{
+    u32 j = 0;
+#if defined(__AVX2__)
+    for (; j + 32u <= n; j += 32u) {
+        const __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + j));
+        const __m256i v1 = _mm256_loadu_si256((const __m256i*)(src + j + 8u));
+        const __m256i v2 = _mm256_loadu_si256((const __m256i*)(src + j + 16u));
+        const __m256i v3 = _mm256_loadu_si256((const __m256i*)(src + j + 24u));
+        _mm256_storeu_si256((__m256i*)(dst + j), v0);
+        _mm256_storeu_si256((__m256i*)(dst + j + 8u), v1);
+        _mm256_storeu_si256((__m256i*)(dst + j + 16u), v2);
+        _mm256_storeu_si256((__m256i*)(dst + j + 24u), v3);
+    }
+    for (; j + 8u <= n; j += 8u)
+        _mm256_storeu_si256((__m256i*)(dst + j), _mm256_loadu_si256((const __m256i*)(src + j)));
+#elif defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
+    for (; j + 16u <= n; j += 16u) {
+        const __m128i v0 = _mm_loadu_si128((const __m128i*)(src + j));
+        const __m128i v1 = _mm_loadu_si128((const __m128i*)(src + j + 4u));
+        const __m128i v2 = _mm_loadu_si128((const __m128i*)(src + j + 8u));
+        const __m128i v3 = _mm_loadu_si128((const __m128i*)(src + j + 12u));
+        _mm_storeu_si128((__m128i*)(dst + j), v0);
+        _mm_storeu_si128((__m128i*)(dst + j + 4u), v1);
+        _mm_storeu_si128((__m128i*)(dst + j + 8u), v2);
+        _mm_storeu_si128((__m128i*)(dst + j + 12u), v3);
+    }
+    for (; j + 4u <= n; j += 4u)
+        _mm_storeu_si128((__m128i*)(dst + j), _mm_loadu_si128((const __m128i*)(src + j)));
+#endif
+    for (; j < n; j++) dst[j] = src[j];
+}
 /* Replay: same side effects as a vc_lookup hit (entry stamped, stats) + last frame's absolute indices. */
 static __attribute__((always_inline)) inline void drw_emit(DrwEnt* d, u32* ib, u32* span_out)
 {
     const int e = d->e;
     s_vc_ent[e].last = s_frame_no;   /* unconditional store: line already hot from drw_probe, removes branch */
     if (__builtin_expect(s_vc_lru_ex == 1, 0)) { VcEnt* x = &s_vc_ent[e]; if (s_vc_lru_head[x->cls] != e) { vc_lru_unlink(e); vc_lru_front(e); } }
-    if (ib) memcpy(ib, s_drw_cold[d - s_drw].ib, (size_t)d->n * 4u);
+    if (ib) vc_copy_u32(ib, s_drw_cold[d - s_drw].ib, d->n);
     *span_out = d->span;
     s_vc_hits++; s_vc_hitv += d->span; s_drw_hit++;
 }
 /* After a successful vc_lookup on the normal path: remember what it did (only for the VC_SWD keyed path). */
-static void drw_store(DrwEnt* d, u64 id, u64 ih, const u32* L, u32 n)
+static void drw_store(DrwEnt* d, u64 id, u64 ih, const u32* L, u32 n, const VcSave* vs)
 {
     DrwCold* dc = &s_drw_cold[d - s_drw];
-    const u8* lo[48]; u32 len[48]; int nr = 0; u64 key0; u32 mn, span;
+    const u8* lo[48]; u32 len[48]; int nr = 0; u32 mn, span;
+    u64 full; int e; u32 data, pad;
     d->id = 0; d->n = 0; d->rw_tg = 0; d->ih_tg = 0;
-    if (!drw_regions(L, n, &key0, lo, len, &nr, &mn, &span) || nr > DRW_MAXR) { s_drw_nostore++; return; }
-    u64 ik = vc_mix(key0, (u64)nr);
-    for (int r = 0; r < nr; r++) ik = vc_mix(vc_mix(ik, (u64)(uintptr_t)lo[r]), len[r]);
-    const VcFk* m = &s_vc_fk[vc_slot(ik) & (VC_FK_N - 1)];
-    if (m->ik != ik) { s_drw_nostore++; return; }
-    u32 sl; const int e = vc_find(m->full, &sl);
-    if (e < 0 || !s_vc_ent[e].live) { s_drw_nostore++; return; }
+    if (vs && vs->valid) {
+        /* Wave 57: vc_lookup already built the key/regions and located this entry. */
+        nr = (int)vs->nr;
+        if (nr > DRW_MAXR) { s_drw_nostore++; return; }
+        full = vs->full; e = vs->e; data = vs->data; pad = vs->pad;
+        mn = vs->mn; span = vs->span;
+        if ((u32)e >= VC_ENTS || !s_vc_ent[e].live) { s_drw_nostore++; return; }
+    } else {
+        u64 key0;
+        if (!drw_regions(L, n, &key0, lo, len, &nr, &mn, &span) || nr > DRW_MAXR) { s_drw_nostore++; return; }
+        u64 ik = vc_mix(key0, (u64)nr);
+        for (int r = 0; r < nr; r++) ik = vc_mix(vc_mix(ik, (u64)(uintptr_t)lo[r]), len[r]);
+        const VcFk* m = &s_vc_fk[vc_slot(ik) & (VC_FK_N - 1)];
+        if (m->ik != ik) { s_drw_nostore++; return; }
+        u32 sl; e = vc_find(m->full, &sl);
+        if (e < 0 || !s_vc_ent[e].live) { s_drw_nostore++; return; }
+        full = m->full; data = s_vc_ht[sl].data; pad = m->pad;
+    }
     if (dc->cap < n) {
         const u32 nc = n < 256u ? 256u : n;
         u32* q = (u32*)realloc(dc->ib, (size_t)nc * 4u);
         if (!q) { s_drw_nostore++; return; }
         dc->ib = q; dc->cap = nc;
     }
-    const u32 data = s_vc_ht[sl].data;
     vc_ib_fill(dc->ib, L, n, vc_div_vpk(data, s_vpk) - mn);
     /* Wave 27b ICACHE: keep existing s_ic_res slot on 64-frame re-verify when indices & VC slot are
      * identical (zero re-allocation, zero copy!); otherwise leave unpromoted until the 2nd hit
@@ -20871,8 +21016,10 @@ static void drw_store(DrwEnt* d, u64 id, u64 ih, const u32* L, u32 n)
           dc->ic_ih == ih && dc->ic_data == data && dc->ic_n == n && dc->mn == mn)) {
         d->ic_off = 0xFFFFFFFFu; d->ic_ep = 0;
     }
-    d->ih = ih; d->ih_gen = s_frame_no; d->key = m->full; d->e = e; d->data = data; dc->mn = mn; d->span = (u16)span; d->hgen = m->pad; d->n = n;
-    dc->nr = nr; memcpy(dc->lo, lo, (size_t)nr * sizeof lo[0]); memcpy(dc->len, len, (size_t)nr * sizeof len[0]);
+    d->ih = ih; d->ih_gen = s_frame_no; d->key = full; d->e = e; d->data = data; dc->mn = mn; d->span = (u16)span; d->hgen = pad; d->n = n;
+    dc->nr = nr;
+    if (vs && vs->valid) { memcpy(dc->lo, vs->lo, (size_t)nr * sizeof vs->lo[0]); memcpy(dc->len, vs->len, (size_t)nr * sizeof vs->len[0]); }
+    else { memcpy(dc->lo, lo, (size_t)nr * sizeof lo[0]); memcpy(dc->len, len, (size_t)nr * sizeof len[0]); }
     dc->psig = drw_psig(mn, span);
     { extern volatile u32 g_gcm_iomap_gen; d->io_gen = g_gcm_iomap_gen; }
     d->id = id;
@@ -21058,9 +21205,10 @@ static __attribute__((noinline)) int draw_indexed_vc_slow(
             const double _tv = __builtin_expect(p_on, 0) ? perf_now() : 0.0;
             const int vc_merge = !cont_old && pq_idx_merge;
             u32* ib = (u32*)(s_ib_map[par] + s_ib_off);
-            const int vc_ok = !cont_old && vc_lookup(st, L, nout, ib, &span, vc_merge);
+            VcSave vsv;
+            const int vc_ok = !cont_old && vc_lookup(st, L, nout, ib, &span, vc_merge, dw ? &vsv : NULL);
             if (vc_ok) {
-                if (dw) drw_store(dw, dw_id, dw_ih, L, nout);
+                if (dw) drw_store(dw, dw_id, dw_ih, L, nout, dw ? &vsv : NULL);
                 s_ic_misses++;
                 if (__builtin_expect(p_on, 0)) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += nout; }
                 if (vc_merge) {
@@ -21499,13 +21647,14 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
     s_dc_blocks += nb;
     for (u32 b = 0; b < nb; ) {
         u32 mn = 0xFFFFFFFFu, mx = 0, ntot = 0; int best = -1;
+        u32 best_mn = blk[b].mn, best_mx = blk[b].mx;
         const u32 elim = (b + maxb < nb) ? (b + maxb) : nb;
         for (u32 e = b; e < elim; e++) {
             const DcBlk be = blk[e];
             mn = be.mn < mn ? be.mn : mn; mx = be.mx > mx ? be.mx : mx;
             ntot += (e + 1u < nb) ? 256u : last_k;
             if (mx < mn || (mx - mn) >= cap) break;
-            if ((mx - mn) < ntot) best = (int)e;
+            if ((mx - mn) < ntot) { best = (int)e; best_mn = mn; best_mx = mx; }
         }
         const u32 eb = best >= 0 ? (u32)best : b;
         if (best < 0) s_dc_sparse1++;
@@ -21513,7 +21662,10 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
         s_dc_chunks++;
         const u32 o = b << 8, next = (eb + 1u) << 8, end = next < count ? next : count;
         if (dr) { dr_ends_dst[dr->nch++] = end; s_drw_runact = 1; s_drw_runih = dr_ih; }   /* v223 DRW */
+        s_vc_hint_L = s_dc_buf + o; s_vc_hint_n = end - o;
+        s_vc_hint_mn = best_mn; s_vc_hint_mx = best_mx;
         d3d12_draw_indexed_one(ud, primitive, first + o, end - o);
+        s_vc_hint_L = NULL;
         s_drw_runact = 0;
         b = eb + 1u;
     }

@@ -27,6 +27,12 @@ static int s_ldd_count = 0;
 #define USBD_NOINLINE
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define USBD_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define USBD_UNLIKELY(x) (x)
+#endif
+
 /* Cold trace helpers keep printf formatting out of lifecycle/poll paths. */
 static USBD_NOINLINE void log_usbd_init(void)
 {
@@ -51,7 +57,7 @@ static USBD_NOINLINE void log_usbd_register_ldd(const CellUsbdLddOps* ops)
 s32 cellUsbdInit(void)
 {
     log_usbd_init();
-    if (s_initialized)
+    if (USBD_UNLIKELY(s_initialized))
         return (s32)CELL_USBD_ERROR_ALREADY_INITIALIZED;
     s_ldd_count = 0;
     memset(s_ldd_ops, 0, sizeof(s_ldd_ops));
@@ -69,16 +75,16 @@ s32 cellUsbdEnd(void)
 s32 cellUsbdRegisterLdd(const CellUsbdLddOps* ops)
 {
     log_usbd_register_ldd(ops);
-    if (!s_initialized) return (s32)CELL_USBD_ERROR_NOT_INITIALIZED;
-    if (!ops) return (s32)CELL_USBD_ERROR_INVALID_ARGUMENT;
-    if (s_ldd_count >= MAX_LDD_OPS) return (s32)CELL_USBD_ERROR_INVALID_ARGUMENT;
+    if (USBD_UNLIKELY(!s_initialized)) return (s32)CELL_USBD_ERROR_NOT_INITIALIZED;
+    if (USBD_UNLIKELY(!ops)) return (s32)CELL_USBD_ERROR_INVALID_ARGUMENT;
+    if (USBD_UNLIKELY(s_ldd_count >= MAX_LDD_OPS)) return (s32)CELL_USBD_ERROR_INVALID_ARGUMENT;
     s_ldd_ops[s_ldd_count++] = ops;
     return CELL_OK;
 }
 
 s32 cellUsbdUnregisterLdd(const CellUsbdLddOps* ops)
 {
-    if (!s_initialized) return (s32)CELL_USBD_ERROR_NOT_INITIALIZED;
+    if (USBD_UNLIKELY(!s_initialized)) return (s32)CELL_USBD_ERROR_NOT_INITIALIZED;
     for (int i = 0; i < s_ldd_count; i++) {
         if (s_ldd_ops[i] == ops) {
             for (int j = i; j < s_ldd_count - 1; j++)
@@ -94,8 +100,8 @@ s32 cellUsbdGetDeviceList(CellUsbdDeviceInfo* list, u32 maxDevices,
                             u32* numDevices)
 {
     (void)list; (void)maxDevices;
-    if (!s_initialized) return (s32)CELL_USBD_ERROR_NOT_INITIALIZED;
-    if (!numDevices) return (s32)CELL_USBD_ERROR_INVALID_ARGUMENT;
+    if (USBD_UNLIKELY(!s_initialized)) return (s32)CELL_USBD_ERROR_NOT_INITIALIZED;
+    if (USBD_UNLIKELY(!numDevices)) return (s32)CELL_USBD_ERROR_INVALID_ARGUMENT;
     vm_write32((u32)(uintptr_t)numDevices, 0); /* no devices */
     return CELL_OK;
 }

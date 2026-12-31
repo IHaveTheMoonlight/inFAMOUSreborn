@@ -316,12 +316,15 @@ static unsigned long long s_fallbacks = 0;
 #if defined(_MSC_VER)
 #define BH_NOINLINE      __declspec(noinline)
 #define BH_COLD_NOINLINE __declspec(noinline)
+#define BH_HOT
 #elif defined(__GNUC__) || defined(__clang__)
 #define BH_NOINLINE      __attribute__((noinline))
 #define BH_COLD_NOINLINE __attribute__((noinline, cold))
+#define BH_HOT           __attribute__((hot))
 #else
 #define BH_NOINLINE
 #define BH_COLD_NOINLINE
+#define BH_HOT
 #endif
 
 /* Cache-line-isolated per-thread call counters (eliminates cross-core false sharing
@@ -388,12 +391,15 @@ static inline void bh_stat_inc(BhStatSlot* slot, int cat) {
     }
 }
 
-/* BLOOD_DIAG off: one predictably-not-taken branch and no TLS reload. */
+/* Entire diagnostic path (TLS reload + slot increment) is outlined cold so
+ * BLOOD_DIAG-off wrappers pay only one predicted-not-taken branch. */
+static BH_COLD_NOINLINE void bh_stat_note(int cat) {
+    BhStatSlot* slot = bh_ensure_thread_slot();
+    bh_stat_inc(slot, cat);
+}
+
 static inline void bh_stat_inc_if_diag(int cat) {
-    if (__builtin_expect(s_diag_on, 0)) {
-        BhStatSlot* slot = bh_ensure_thread_slot();
-        bh_stat_inc(slot, cat);
-    }
+    if (__builtin_expect(s_diag_on, 0)) bh_stat_note(cat);
 }
 
 static BH_NOINLINE void bh_collect_stats(unsigned long long out_cats[BH_CAT_COUNT], unsigned long long* out_total) {
@@ -1790,7 +1796,7 @@ static BH_COLD_NOINLINE void* bh_fast_kernel_ptr_slow(blood_fast_table_id tbl, u
     return s_fast_tables[tbl][slot];
 }
 
-void* blood_hybrid_fast_kernel_ptr(blood_fast_table_id tbl, u32 slot) {
+BH_HOT void* blood_hybrid_fast_kernel_ptr(blood_fast_table_id tbl, u32 slot) {
     /* Resolved-table hot path: no atomics and no init check once populated. */
     if (__builtin_expect((unsigned)tbl < (unsigned)BLOOD_FTBL_COUNT &&
                          slot < BH_FAST_TABLE_MAX_SLOTS, 1)) {

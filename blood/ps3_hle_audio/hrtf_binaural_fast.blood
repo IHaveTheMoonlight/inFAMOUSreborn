@@ -254,36 +254,36 @@ pub fn native_audio_frac_delay_read_batch(
     let pos = base
     let i: u64 = 0u64
     let vfrac8 = std.simd.f32x8.splat(frac)
-    while i + 8u64 <= n && pos.to_u64() + 8u64 < rlen {
-        let p0 = pos.to_u64()
-        let a0 = std.simd.f32x8.load_slice(ring, p0)
-        let a1 = std.simd.f32x8.load_slice(ring, p0 + 1u64)
-        let v = std.simd.f32x8.fma(std.simd.f32x8.sub(a1, a0), vfrac8, a0)
-        std.simd.f32x8.store_slice(v, mut out_samples, i)
-        pos = pos + 8u32
-        i = i + 8u64
-    }
     let vfrac = std.simd.f32x4.splat(frac)
-    while i + 4u64 <= n && pos + 4u32 < ring_len {
-        let p = pos.to_u64()
-        let s0 = std.simd.f32x4.load_slice(ring, p)
-        let s1 = std.simd.f32x4.load_slice(ring, p + 1u64)
-        let v = std.simd.f32x4.fma(
-            std.simd.f32x4.sub(s1, s0),
-            vfrac,
-            s0,
-        )
-        std.simd.f32x4.store_slice(v, mut out_samples, i)
-        pos = pos + 4u32
-        i = i + 4u64
-    }
     while i < n {
-        let next = if pos + 1u32 < ring_len { pos + 1u32 } else { 0u32 }
-        let s0 = ring[pos.to_u64()]
-        let s1 = ring[next.to_u64()]
-        out_samples[i] = std.f32.fma(s1 - s0, frac, s0)
-        pos = next
-        i = i + 1u64
+        if i + 8u64 <= n && pos.to_u64() + 8u64 < rlen {
+            let p0 = pos.to_u64()
+            let a0 = std.simd.f32x8.load_slice(ring, p0)
+            let a1 = std.simd.f32x8.load_slice(ring, p0 + 1u64)
+            let v = std.simd.f32x8.fma(std.simd.f32x8.sub(a1, a0), vfrac8, a0)
+            std.simd.f32x8.store_slice(v, mut out_samples, i)
+            pos = pos + 8u32
+            i = i + 8u64
+        } else if i + 4u64 <= n && pos.to_u64() + 4u64 < rlen {
+            let p = pos.to_u64()
+            let s0 = std.simd.f32x4.load_slice(ring, p)
+            let s1 = std.simd.f32x4.load_slice(ring, p + 1u64)
+            let v = std.simd.f32x4.fma(
+                std.simd.f32x4.sub(s1, s0),
+                vfrac,
+                s0,
+            )
+            std.simd.f32x4.store_slice(v, mut out_samples, i)
+            pos = pos + 4u32
+            i = i + 4u64
+        } else {
+            let next = if pos + 1u32 < ring_len { pos + 1u32 } else { 0u32 }
+            let s0 = ring[pos.to_u64()]
+            let s1 = ring[next.to_u64()]
+            out_samples[i] = std.f32.fma(s1 - s0, frac, s0)
+            pos = next
+            i = i + 1u64
+        }
     }
     count.to_i32()
 }

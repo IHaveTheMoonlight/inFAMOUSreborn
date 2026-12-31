@@ -198,14 +198,20 @@ priv fn simd_load_f32x4_be(chunk: [u8], at: u64) -> simd<f32, 4> {
 @overflow(wrap)
 priv fn simd_zero_f32_slice(mut buf: [f32]) {
     let n = buf.len()
-    let vzero = std.simd.f32x4.splat(0.0f32)
-    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
+    let vzero8 = std.simd.f32x8.splat(0.0f32)
+    let end16 = n & 0xFFFFFFFFFFFFFFF0u64
     let i: u64 = 0u64
+    while i < end16 {
+        std.simd.f32x8.store_slice(vzero8, mut buf, i)
+        std.simd.f32x8.store_slice(vzero8, mut buf, i + 8u64)
+        i = i + 16u64
+    }
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     while i < end8 {
-        std.simd.f32x4.store_slice(vzero, mut buf, i)
-        std.simd.f32x4.store_slice(vzero, mut buf, i + 4u64)
+        std.simd.f32x8.store_slice(vzero8, mut buf, i)
         i = i + 8u64
     }
+    let vzero = std.simd.f32x4.splat(0.0f32)
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     while i < end4 {
         std.simd.f32x4.store_slice(vzero, mut buf, i)
@@ -792,6 +798,31 @@ priv fn mix_8port_all_f32x4(
     let s6 = p6[0u64..n]
     let s7 = p7[0u64..n]
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s1, i), vg1, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s0, i), vg0))
+        let a1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s3, i), vg3, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s2, i), vg2))
+        a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s4, i), vg4, a0)
+        a1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s5, i), vg5, a1)
+        a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s6, i), vg6, a0)
+        a1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s7, i), vg7, a1)
+        let acc0 = std.simd.f32x8.add(a0, a1)
+        std.simd.f32x8.store_slice(acc0, mut out, i)
+
+        let j = i + 8u64
+        let b0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s1, j), vg1, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s0, j), vg0))
+        let b1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s3, j), vg3, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s2, j), vg2))
+        b0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s4, j), vg4, b0)
+        b1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s5, j), vg5, b1)
+        b0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s6, j), vg6, b0)
+        b1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s7, j), vg7, b1)
+        let acc1 = std.simd.f32x8.add(b0, b1)
+        std.simd.f32x8.store_slice(acc1, mut out, j)
+
+        ok_bits = ok_bits & std.simd.boolx8.bitmask(
+            (std.simd.f32x8.abs(acc0) <= vhi) & (std.simd.f32x8.abs(acc1) <= vhi),
+        )
+        i = i + 16u64
+    }
     while i + 8u64 <= n {
         let a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s1, i), vg1, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s0, i), vg0))
         let a1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s3, i), vg3, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s2, i), vg2))

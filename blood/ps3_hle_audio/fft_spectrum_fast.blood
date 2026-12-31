@@ -70,61 +70,61 @@ priv fn fft_fast_fft_impl(mut re: [f32], mut im: [f32], n: u64, inverse: u32) {
         let wlen_r = std.f64.cos(ang)
         let wlen_i = std.f64.sin(ang)
         let half = len >> 1u64
-        let base: u64 = 0u64
-        while base < n {
-            let wr: f64 = 1.0f64
-            let wi: f64 = 0.0f64
-            let j: u64 = 0u64
-            while j + 8u64 <= half {
-                // Advancing the exact f64 recurrence eight times keeps the
-                // twiddle values bit-identical to the scalar progression.
-                let w0r = wr.to_f32()
-                let w0i = wi.to_f32()
-                let (t1r, t1i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
-                wr = t1r
-                wi = t1i
-                let w1r = wr.to_f32()
-                let w1i = wi.to_f32()
-                let (t2r, t2i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
-                wr = t2r
-                wi = t2i
-                let w2r = wr.to_f32()
-                let w2i = wi.to_f32()
-                let (t3r, t3i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
-                wr = t3r
-                wi = t3i
-                let w3r = wr.to_f32()
-                let w3i = wi.to_f32()
-                let (t4r, t4i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
-                wr = t4r
-                wi = t4i
-                let w4r = wr.to_f32()
-                let w4i = wi.to_f32()
-                let (t5r, t5i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
-                wr = t5r
-                wi = t5i
-                let w5r = wr.to_f32()
-                let w5i = wi.to_f32()
-                let (t6r, t6i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
-                wr = t6r
-                wi = t6i
-                let w6r = wr.to_f32()
-                let w6i = wi.to_f32()
-                let (t7r, t7i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
-                wr = t7r
-                wi = t7i
-                let w7r = wr.to_f32()
-                let w7i = wi.to_f32()
-                let (t8r, t8i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
-                wr = t8r
-                wi = t8i
+        // Compute each twiddle once per stage index and reuse it across every
+        // block, keeping the exact f64 recurrence order bit-identical.
+        let wr: f64 = 1.0f64
+        let wi: f64 = 0.0f64
+        let j: u64 = 0u64
+        while j + 8u64 <= half {
+            let w0r = wr.to_f32()
+            let w0i = wi.to_f32()
+            let (t1r, t1i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t1r
+            wi = t1i
+            let w1r = wr.to_f32()
+            let w1i = wi.to_f32()
+            let (t2r, t2i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t2r
+            wi = t2i
+            let w2r = wr.to_f32()
+            let w2i = wi.to_f32()
+            let (t3r, t3i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t3r
+            wi = t3i
+            let w3r = wr.to_f32()
+            let w3i = wi.to_f32()
+            let (t4r, t4i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t4r
+            wi = t4i
+            let w4r = wr.to_f32()
+            let w4i = wi.to_f32()
+            let (t5r, t5i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t5r
+            wi = t5i
+            let w5r = wr.to_f32()
+            let w5i = wi.to_f32()
+            let (t6r, t6i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t6r
+            wi = t6i
+            let w6r = wr.to_f32()
+            let w6i = wi.to_f32()
+            let (t7r, t7i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t7r
+            wi = t7i
+            let w7r = wr.to_f32()
+            let w7i = wi.to_f32()
+            let (t8r, t8i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t8r
+            wi = t8i
 
-                let vwr = std.simd.f32x8.from_array([
-                    w0r, w1r, w2r, w3r, w4r, w5r, w6r, w7r,
-                ])
-                let vwi = std.simd.f32x8.from_array([
-                    w0i, w1i, w2i, w3i, w4i, w5i, w6i, w7i,
-                ])
+            let vwr = std.simd.f32x8.from_array([
+                w0r, w1r, w2r, w3r, w4r, w5r, w6r, w7r,
+            ])
+            let vwi = std.simd.f32x8.from_array([
+                w0i, w1i, w2i, w3i, w4i, w5i, w6i, w7i,
+            ])
+            let base: u64 = 0u64
+            while base < n {
                 let u = base + j
                 let v = u + half
                 let ur = std.simd.f32x8.load_slice(re, u)
@@ -143,38 +143,36 @@ priv fn fft_fast_fft_impl(mut re: [f32], mut im: [f32], n: u64, inverse: u32) {
                 std.simd.f32x8.store_slice(std.simd.f32x8.add(ui, vi), mut im, u)
                 std.simd.f32x8.store_slice(std.simd.f32x8.sub(ur, vr), mut re, v)
                 std.simd.f32x8.store_slice(std.simd.f32x8.sub(ui, vi), mut im, v)
-                j = j + 8u64
+                base = base + len
             }
-            while j + 4u64 <= half {
-                // Advance the exact f64 twiddle recurrence four times, then
-                // apply four independent butterflies with portable f32x4.
-                let w0r = wr.to_f32()
-                let w0i = wi.to_f32()
-                let t1r = wr * wlen_r - wi * wlen_i
-                let t1i = wr * wlen_i + wi * wlen_r
-                wr = t1r
-                wi = t1i
-                let w1r = wr.to_f32()
-                let w1i = wi.to_f32()
-                let t2r = wr * wlen_r - wi * wlen_i
-                let t2i = wr * wlen_i + wi * wlen_r
-                wr = t2r
-                wi = t2i
-                let w2r = wr.to_f32()
-                let w2i = wi.to_f32()
-                let t3r = wr * wlen_r - wi * wlen_i
-                let t3i = wr * wlen_i + wi * wlen_r
-                wr = t3r
-                wi = t3i
-                let w3r = wr.to_f32()
-                let w3i = wi.to_f32()
-                let t4r = wr * wlen_r - wi * wlen_i
-                let t4i = wr * wlen_i + wi * wlen_r
-                wr = t4r
-                wi = t4i
+            j = j + 8u64
+        }
+        if j + 4u64 <= half {
+            let w0r = wr.to_f32()
+            let w0i = wi.to_f32()
+            let (t1r, t1i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t1r
+            wi = t1i
+            let w1r = wr.to_f32()
+            let w1i = wi.to_f32()
+            let (t2r, t2i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t2r
+            wi = t2i
+            let w2r = wr.to_f32()
+            let w2i = wi.to_f32()
+            let (t3r, t3i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t3r
+            wi = t3i
+            let w3r = wr.to_f32()
+            let w3i = wi.to_f32()
+            let (t4r, t4i) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = t4r
+            wi = t4i
 
-                let vwr = std.simd.f32x4.from_array([w0r, w1r, w2r, w3r])
-                let vwi = std.simd.f32x4.from_array([w0i, w1i, w2i, w3i])
+            let vwr = std.simd.f32x4.from_array([w0r, w1r, w2r, w3r])
+            let vwi = std.simd.f32x4.from_array([w0i, w1i, w2i, w3i])
+            let base: u64 = 0u64
+            while base < n {
                 let u = base + j
                 let v = u + half
                 let ur = std.simd.f32x4.load_slice(re, u)
@@ -193,13 +191,17 @@ priv fn fft_fast_fft_impl(mut re: [f32], mut im: [f32], n: u64, inverse: u32) {
                 std.simd.f32x4.store_slice(std.simd.f32x4.add(ui, vi), mut im, u)
                 std.simd.f32x4.store_slice(std.simd.f32x4.sub(ur, vr), mut re, v)
                 std.simd.f32x4.store_slice(std.simd.f32x4.sub(ui, vi), mut im, v)
-                j = j + 4u64
+                base = base + len
             }
-            while j < half {
+            j = j + 4u64
+        }
+        while j < half {
+            let wrf = wr.to_f32()
+            let wif = wi.to_f32()
+            let base: u64 = 0u64
+            while base < n {
                 let u = base + j
                 let v = u + half
-                let wrf = wr.to_f32()
-                let wif = wi.to_f32()
                 let vr = re[v] * wrf - im[v] * wif
                 let vi = re[v] * wif + im[v] * wrf
                 let ur = re[u]
@@ -208,13 +210,12 @@ priv fn fft_fast_fft_impl(mut re: [f32], mut im: [f32], n: u64, inverse: u32) {
                 im[u] = ui + vi
                 re[v] = ur - vr
                 im[v] = ui - vi
-                let nwr = wr * wlen_r - wi * wlen_i
-                let nwi = wr * wlen_i + wi * wlen_r
-                wr = nwr
-                wi = nwi
-                j = j + 1u64
+                base = base + len
             }
-            base = base + len
+            let (nwr, nwi) = fft_fast_step_twiddle(wr, wi, wlen_r, wlen_i)
+            wr = nwr
+            wi = nwi
+            j = j + 1u64
         }
         len = len << 1u64
     }

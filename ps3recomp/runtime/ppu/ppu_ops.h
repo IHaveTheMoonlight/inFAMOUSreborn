@@ -138,12 +138,15 @@ static PPU_FORCEINLINE uint64_t ppu_ops_cntlzd_(uint64_t v)
 static PPU_FORCEINLINE int32_t ppu_ops_sraw_(ppu_context* ctx, int32_t s, uint32_t n)
 {
     uint32_t u = (uint32_t)s;
-    uint32_t eff = (n < 32u) ? n : 31u;
+    uint32_t hi = (uint32_t)(n >= 32u);   /* 0/1: shift count >= 32 */
+    /* eff = n for n < 32, else 31; branchless and defined for every n. */
+    uint32_t eff = (n & 31u) | ((0u - hi) & 31u);
     int32_t r = s >> eff;
 #if PPU_OPS_BMI2
     uint32_t lost = _bzhi_u32(u, n);
 #else
-    uint32_t lost = (n < 32u) ? (u & ((1u << (n & 31u)) - 1u)) : u;
+    /* All shifted-out bits: low (n & 31) mask, or all ones when n >= 32. */
+    uint32_t lost = u & (((1u << (n & 31u)) - 1u) | (0u - hi));
 #endif
     uint32_t ca = (u >> 31) & (uint32_t)(lost != 0u);
     ppu_ops_set_ca_(ctx, ca);
@@ -153,12 +156,15 @@ static PPU_FORCEINLINE int32_t ppu_ops_sraw_(ppu_context* ctx, int32_t s, uint32
 static PPU_FORCEINLINE int64_t ppu_ops_srad_(ppu_context* ctx, int64_t s, uint32_t n)
 {
     uint64_t u = (uint64_t)s;
-    uint32_t eff = (n < 64u) ? n : 63u;
+    uint32_t hi = (uint32_t)(n >= 64u);   /* 0/1: shift count >= 64 */
+    /* eff = n for n < 64, else 63; branchless and defined for every n. */
+    uint32_t eff = (n & 63u) | ((0u - hi) & 63u);
     int64_t r = s >> eff;
 #if PPU_OPS_BMI2 && (defined(__x86_64__) || defined(_M_X64))
     uint64_t lost = _bzhi_u64(u, n);
 #else
-    uint64_t lost = (n < 64u) ? (u & ((1ull << (n & 63u)) - 1ull)) : u;
+    /* All shifted-out bits: low (n & 63) mask, or all ones when n >= 64. */
+    uint64_t lost = u & (((1ull << (n & 63u)) - 1ull) | (uint64_t)(0ull - (uint64_t)hi));
 #endif
     uint32_t ca = (uint32_t)(u >> 63) & (uint32_t)(lost != 0ull);
     ppu_ops_set_ca_(ctx, ca);
@@ -634,7 +640,7 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
 #define PPU_STVX(ctx, vs, ra, rb) do {                              \
     uint32_t _ea = (uint32_t)(((ra) ? (ctx)->gpr[ra] : 0) + (ctx)->gpr[rb]); \
     _ea &= ~0xFu;                                                   \
-    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 || ppu_mem_coh_maybe_(_ea))) { \
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u || ppu_mem_coh_maybe_(_ea))) { \
         const u128* _src = &(ctx)->vr[vs];                          \
         ppu_ops_stvx_slow_(_ea, _src->_u64[0], _src->_u64[1]);      \
     } else {                                                        \
@@ -655,7 +661,7 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
 #define PPU_STVX(ctx, vs, ra, rb) do {                              \
     uint32_t _ea = (uint32_t)(((ra) ? (ctx)->gpr[ra] : 0) + (ctx)->gpr[rb]); \
     _ea &= ~0xFu;                                                   \
-    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 || ppu_mem_coh_maybe_(_ea))) { \
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u || ppu_mem_coh_maybe_(_ea))) { \
         const u128* _src = &(ctx)->vr[vs];                          \
         ppu_ops_stvx_slow_(_ea, _src->_u64[0], _src->_u64[1]);      \
     } else {                                                        \
@@ -675,7 +681,7 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
 #define PPU_STVX(ctx, vs, ra, rb) do {                              \
     uint32_t _ea = (uint32_t)(((ra) ? (ctx)->gpr[ra] : 0) + (ctx)->gpr[rb]); \
     _ea &= ~0xFu;                                                   \
-    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 || ppu_mem_coh_maybe_(_ea))) { \
+    if (PPU_MEM_UNLIKELY((g_ww_hi | (uint32_t)g_resv_store_active) != 0u || ppu_mem_coh_maybe_(_ea))) { \
         const u128* _src = &(ctx)->vr[vs];                          \
         ppu_ops_stvx_slow_(_ea, _src->_u64[0], _src->_u64[1]);      \
     } else {                                                        \
@@ -946,7 +952,10 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
     __m128i _idx = _mm_and_si128(_c, _mm_set1_epi8(0x0F));         \
     __m128i _pa  = _mm_shuffle_epi8(_a, _idx);                     \
     __m128i _pb  = _mm_shuffle_epi8(_b, _idx);                     \
-    __m128i _sel = _mm_and_si128(_mm_slli_epi16(_c, 3), _mm_set1_epi8((char)0x80)); \
+    /* blendv reads only bit 7 of each byte; the 16-bit shift puts control \
+     * bit 4 there (cross-byte bits land in bits 0..2 and are ignored), so \
+     * no mask AND is needed. */ \
+    __m128i _sel = _mm_slli_epi16(_c, 3);                           \
     _mm_store_si128((__m128i*)&(ctx)->vr[vd], _mm_blendv_epi8(_pa, _pb, _sel)); \
 } while(0)
 #elif PPU_OPS_SSSE3

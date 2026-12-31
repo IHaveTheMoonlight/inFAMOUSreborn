@@ -85,7 +85,7 @@ static PPU_V243_FORCEINLINE int ppu__v243a_pick(void) {
      * (-1/0) or invalid.  The unsigned range test folds the old s>0 guard
      * into the phase-api compare and avoids a second branch. */
     uint32_t k = (uint32_t)(s - 1);
-    return k < 2u && (g_ab_phase & 1) == (int)k;
+    return k < 2u && (((uint32_t)g_ab_phase ^ k) & 1u) == 0u;
 }
 #define V243A_PICK() ppu__v243a_pick()
 static PPU_V243_FORCEINLINE uint8_t ppu__ld8L(uint8_t* b, uint32_t x) { return b[x]; }

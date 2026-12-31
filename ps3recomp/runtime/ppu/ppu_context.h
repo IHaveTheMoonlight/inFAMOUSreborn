@@ -135,13 +135,14 @@ static PPU_FORCEINLINE void ppu_context_init(ppu_context* ctx)
 /* Get a 4-bit CR field (0-7). */
 static PPU_FORCEINLINE uint8_t ppu_cr_get(const ppu_context* ctx, int field)
 {
-    return (uint8_t)((ctx->cr >> (28 - field * 4)) & 0xF);
+    /* 7 - field == field ^ 7 for field 0..7; XOR avoids the subtract. */
+    return (uint8_t)((ctx->cr >> ((field ^ 7) << 2)) & 0xF);
 }
 
 /* Set a 4-bit CR field (0-7). */
 static PPU_FORCEINLINE void ppu_cr_set(ppu_context* ctx, int field, uint8_t value)
 {
-    uint32_t shift = (uint32_t)(28 - field * 4);
+    uint32_t shift = (uint32_t)(field ^ 7) << 2;
     ctx->cr = (ctx->cr & ~(0xFu << shift)) | ((uint32_t)(value & 0xF) << shift);
 }
 
@@ -157,7 +158,7 @@ static PPU_FORCEINLINE void ppu_cr_set_cmp_(ppu_context* ctx, int field,
 {
     uint32_t d = gt + 3u * lt;
     uint32_t val = (d << 1) + 2u + (ctx->xer >> 31);
-    uint32_t shift = (uint32_t)(28 - field * 4);
+    uint32_t shift = (uint32_t)(field ^ 7) << 2;
     ctx->cr = (ctx->cr & ~(0xFu << shift)) | (val << shift);
 }
 

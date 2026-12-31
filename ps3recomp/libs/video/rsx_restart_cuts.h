@@ -108,6 +108,21 @@ static RSX_CUT_FORCE_INLINE u32 rsx_cut_ctz32(u32 v)
 #endif
 }
 
+static RSX_CUT_FORCE_INLINE u32 rsx_cut_ctz64(u64 v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return (u32)__builtin_ctzll(v);
+#elif defined(_MSC_VER) && defined(_M_X64)
+    unsigned long bit = 0;
+    _BitScanForward64(&bit, v);
+    return (u32)bit;
+#else
+    u32 n = 0;
+    while ((v & 1u) == 0u) { v >>= 1; n++; }
+    return n;
+#endif
+}
+
 /* Guest index streams are big-endian. */
 static RSX_CUT_FORCE_INLINE u16 rsx_restart_read_u16_be(const u8* p)
 {
@@ -141,15 +156,19 @@ static RSX_CUT_FORCE_INLINE u64 rsx_cut_load_be64(const u8* p)
 #endif
 }
 
-/* Exact "any 16/32-bit lane is zero" for SWAR chunks. */
+/* Exact "any 16/32-bit lane is zero" for SWAR chunks. The add-based form does
+ * not borrow across lanes, so a hit is never a false positive from a
+ * neighbour lane (unlike the classic subtract form). */
 static RSX_CUT_FORCE_INLINE u64 rsx_cut_swar_zero16(u64 x)
 {
-    return (x - 0x0001000100010001ULL) & ~x & 0x8000800080008000ULL;
+    return ~(((x & 0x7FFF7FFF7FFF7FFFu) + 0x7FFF7FFF7FFF7FFFu) | x) &
+           0x8000800080008000ULL;
 }
 
 static RSX_CUT_FORCE_INLINE u64 rsx_cut_swar_zero32(u64 x)
 {
-    return (x - 0x0000000100000001ULL) & ~x & 0x8000000080000000ULL;
+    return ~(((x & 0x7FFFFFFF7FFFFFFFULL) + 0x7FFFFFFF7FFFFFFFULL) | x) &
+           0x8000000080000000ULL;
 }
 
 /* Index of the first big-endian u16 index at or after `start` equal to
@@ -166,51 +185,100 @@ static RSX_CUT_FORCE_INLINE u32 rsx_restart_find_next_u16(
 #if defined(RSX_CUT_AVX2)
     {
         const __m256i cmp = _mm256_set1_epi16((short)rsx_cut_bswap16(want));
-        for (; i + 16u <= count; i += 16u) {
+        for (; count - i >= 32u; i += 32u) {
+            const __m256i v0 = _mm256_loadu_si256(
+                (const __m256i*)(const void*)(indices + (size_t)i * 2u));
+            const __m256i v1 = _mm256_loadu_si256(
+                (const __m256i*)(const void*)(indices + (size_t)(i + 16u) * 2u));
+            const u32 m0 = (u32)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi16(v0, cmp));
+            const u32 m1 = (u32)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi16(v1, cmp));
+            if (RSX_CUT_UNLIKELY((m0 | m1) != 0u)) {
+                if (m0)
+                    return i + (rsx_cut_ctz32(m0) >> 1);
+                return i + 16u + (rsx_cut_ctz32(m1) >> 1);
+            }
+        }
+        for (; count - i >= 16u; i += 16u) {
             const __m256i v = _mm256_loadu_si256(
                 (const __m256i*)(const void*)(indices + (size_t)i * 2u));
-            const int mask = _mm256_movemask_epi8(
+            const u32 mask = (u32)_mm256_movemask_epi8(
                 _mm256_cmpeq_epi16(v, cmp));
-            if (RSX_CUT_UNLIKELY(mask != 0))
-                return i + (rsx_cut_ctz32((u32)mask) >> 1);
+            if (RSX_CUT_UNLIKELY(mask != 0u))
+                return i + (rsx_cut_ctz32(mask) >> 1);
         }
     }
 #endif
 #if defined(RSX_CUT_SSE2)
     {
         const __m128i cmp = _mm_set1_epi16((short)rsx_cut_bswap16(want));
-        for (; i + 8u <= count; i += 8u) {
+        for (; count - i >= 16u; i += 16u) {
+            const __m128i v0 = _mm_loadu_si128(
+                (const __m128i*)(const void*)(indices + (size_t)i * 2u));
+            const __m128i v1 = _mm_loadu_si128(
+                (const __m128i*)(const void*)(indices + (size_t)(i + 8u) * 2u));
+            const u32 m0 = (u32)_mm_movemask_epi8(_mm_cmpeq_epi16(v0, cmp));
+            const u32 m1 = (u32)_mm_movemask_epi8(_mm_cmpeq_epi16(v1, cmp));
+            if (RSX_CUT_UNLIKELY((m0 | m1) != 0u)) {
+                if (m0)
+                    return i + (rsx_cut_ctz32(m0) >> 1);
+                return i + 8u + (rsx_cut_ctz32(m1) >> 1);
+            }
+        }
+        for (; count - i >= 8u; i += 8u) {
             const __m128i v = _mm_loadu_si128(
                 (const __m128i*)(const void*)(indices + (size_t)i * 2u));
-            const int mask = _mm_movemask_epi8(_mm_cmpeq_epi16(v, cmp));
-            if (RSX_CUT_UNLIKELY(mask != 0))
-                return i + (rsx_cut_ctz32((u32)mask) >> 1);
+            const u32 mask = (u32)_mm_movemask_epi8(_mm_cmpeq_epi16(v, cmp));
+            if (RSX_CUT_UNLIKELY(mask != 0u))
+                return i + (rsx_cut_ctz32(mask) >> 1);
         }
     }
 #endif
 #if defined(RSX_CUT_NEON)
     {
         const uint16x8_t cmp = vdupq_n_u16((uint16_t)rsx_cut_bswap16(want));
-        for (; i + 8u <= count; i += 8u) {
+        for (; count - i >= 16u; i += 16u) {
+            const uint16x8_t v0 = vreinterpretq_u16_u8(
+                vld1q_u8(indices + (size_t)i * 2u));
+            const uint16x8_t v1 = vreinterpretq_u16_u8(
+                vld1q_u8(indices + (size_t)(i + 8u) * 2u));
+            const u64 b0 = (u64)vget_lane_u64(vreinterpret_u64_u8(
+                vmovn_u16(vceqq_u16(v0, cmp))), 0);
+            const u64 b1 = (u64)vget_lane_u64(vreinterpret_u64_u8(
+                vmovn_u16(vceqq_u16(v1, cmp))), 0);
+            if (RSX_CUT_UNLIKELY((b0 | b1) != 0u)) {
+                if (b0)
+                    return i + (rsx_cut_ctz64(b0) >> 3);
+                return i + 8u + (rsx_cut_ctz64(b1) >> 3);
+            }
+        }
+        for (; count - i >= 8u; i += 8u) {
             const uint16x8_t v = vreinterpretq_u16_u8(
                 vld1q_u8(indices + (size_t)i * 2u));
-            const uint16x8_t eq = vceqq_u16(v, cmp);
-            if (RSX_CUT_UNLIKELY(vmaxvq_u16(eq) != 0u)) {
-                if (vgetq_lane_u16(eq, 0) != 0u) return i;
-                if (vgetq_lane_u16(eq, 1) != 0u) return i + 1u;
-                if (vgetq_lane_u16(eq, 2) != 0u) return i + 2u;
-                if (vgetq_lane_u16(eq, 3) != 0u) return i + 3u;
-                if (vgetq_lane_u16(eq, 4) != 0u) return i + 4u;
-                if (vgetq_lane_u16(eq, 5) != 0u) return i + 5u;
-                if (vgetq_lane_u16(eq, 6) != 0u) return i + 6u;
-                return i + 7u;
-            }
+            const u64 bits = (u64)vget_lane_u64(vreinterpret_u64_u8(
+                vmovn_u16(vceqq_u16(v, cmp))), 0);
+            if (RSX_CUT_UNLIKELY(bits != 0u))
+                return i + (rsx_cut_ctz64(bits) >> 3);
         }
     }
 #endif
     {
         const u64 rep = (u64)want * 0x0001000100010001ULL;
-        for (; i + 4u <= count; i += 4u) {
+        for (; count - i >= 8u; i += 8u) {
+            const u64 x0 = rsx_cut_load_be64(indices + (size_t)i * 2u) ^ rep;
+            const u64 x1 = rsx_cut_load_be64(
+                indices + (size_t)(i + 4u) * 2u) ^ rep;
+            if (RSX_CUT_UNLIKELY((rsx_cut_swar_zero16(x0) |
+                                  rsx_cut_swar_zero16(x1)) != 0u)) {
+                for (u32 k = 0; k < 8u; k++) {
+                    if (rsx_restart_read_u16_be(
+                            indices + (size_t)(i + k) * 2u) == want)
+                        return i + k;
+                }
+            }
+        }
+        for (; count - i >= 4u; i += 4u) {
             const u64 x = rsx_cut_load_be64(indices + (size_t)i * 2u) ^ rep;
             if (RSX_CUT_UNLIKELY(rsx_cut_swar_zero16(x) != 0u)) {
                 for (u32 k = 0; k < 4u; k++) {
@@ -239,13 +307,28 @@ static RSX_CUT_FORCE_INLINE u32 rsx_restart_find_next_u32(
     {
         const __m256i cmp = _mm256_set1_epi32(
             (int)rsx_cut_bswap32(restart_value));
-        for (; i + 8u <= count; i += 8u) {
+        for (; count - i >= 16u; i += 16u) {
+            const __m256i v0 = _mm256_loadu_si256(
+                (const __m256i*)(const void*)(indices + (size_t)i * 4u));
+            const __m256i v1 = _mm256_loadu_si256(
+                (const __m256i*)(const void*)(indices + (size_t)(i + 8u) * 4u));
+            const u32 m0 = (u32)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi32(v0, cmp));
+            const u32 m1 = (u32)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi32(v1, cmp));
+            if (RSX_CUT_UNLIKELY((m0 | m1) != 0u)) {
+                if (m0)
+                    return i + (rsx_cut_ctz32(m0) >> 2);
+                return i + 8u + (rsx_cut_ctz32(m1) >> 2);
+            }
+        }
+        for (; count - i >= 8u; i += 8u) {
             const __m256i v = _mm256_loadu_si256(
                 (const __m256i*)(const void*)(indices + (size_t)i * 4u));
-            const int mask = _mm256_movemask_epi8(
+            const u32 mask = (u32)_mm256_movemask_epi8(
                 _mm256_cmpeq_epi32(v, cmp));
-            if (RSX_CUT_UNLIKELY(mask != 0))
-                return i + (rsx_cut_ctz32((u32)mask) >> 2);
+            if (RSX_CUT_UNLIKELY(mask != 0u))
+                return i + (rsx_cut_ctz32(mask) >> 2);
         }
     }
 #endif
@@ -253,34 +336,65 @@ static RSX_CUT_FORCE_INLINE u32 rsx_restart_find_next_u32(
     {
         const __m128i cmp = _mm_set1_epi32(
             (int)rsx_cut_bswap32(restart_value));
-        for (; i + 4u <= count; i += 4u) {
+        for (; count - i >= 8u; i += 8u) {
+            const __m128i v0 = _mm_loadu_si128(
+                (const __m128i*)(const void*)(indices + (size_t)i * 4u));
+            const __m128i v1 = _mm_loadu_si128(
+                (const __m128i*)(const void*)(indices + (size_t)(i + 4u) * 4u));
+            const u32 m0 = (u32)_mm_movemask_epi8(_mm_cmpeq_epi32(v0, cmp));
+            const u32 m1 = (u32)_mm_movemask_epi8(_mm_cmpeq_epi32(v1, cmp));
+            if (RSX_CUT_UNLIKELY((m0 | m1) != 0u)) {
+                if (m0)
+                    return i + (rsx_cut_ctz32(m0) >> 2);
+                return i + 4u + (rsx_cut_ctz32(m1) >> 2);
+            }
+        }
+        for (; count - i >= 4u; i += 4u) {
             const __m128i v = _mm_loadu_si128(
                 (const __m128i*)(const void*)(indices + (size_t)i * 4u));
-            const int mask = _mm_movemask_epi8(_mm_cmpeq_epi32(v, cmp));
-            if (RSX_CUT_UNLIKELY(mask != 0))
-                return i + (rsx_cut_ctz32((u32)mask) >> 2);
+            const u32 mask = (u32)_mm_movemask_epi8(_mm_cmpeq_epi32(v, cmp));
+            if (RSX_CUT_UNLIKELY(mask != 0u))
+                return i + (rsx_cut_ctz32(mask) >> 2);
         }
     }
 #endif
 #if defined(RSX_CUT_NEON)
     {
         const uint32x4_t cmp = vdupq_n_u32(rsx_cut_bswap32(restart_value));
-        for (; i + 4u <= count; i += 4u) {
+        for (; count - i >= 8u; i += 8u) {
+            const uint32x4_t v0 = vreinterpretq_u32_u8(
+                vld1q_u8(indices + (size_t)i * 4u));
+            const uint32x4_t v1 = vreinterpretq_u32_u8(
+                vld1q_u8(indices + (size_t)(i + 4u) * 4u));
+            const uint64x2_t q0 = vreinterpretq_u64_u32(vceqq_u32(v0, cmp));
+            const uint64x2_t q1 = vreinterpretq_u64_u32(vceqq_u32(v1, cmp));
+            const u64 l0 = (u64)vgetq_lane_u64(q0, 0);
+            const u64 h0 = (u64)vgetq_lane_u64(q0, 1);
+            const u64 l1 = (u64)vgetq_lane_u64(q1, 0);
+            const u64 h1 = (u64)vgetq_lane_u64(q1, 1);
+            if (RSX_CUT_UNLIKELY((l0 | h0 | l1 | h1) != 0u)) {
+                if (l0) return i + (rsx_cut_ctz64(l0) >> 5);
+                if (h0) return i + 2u + (rsx_cut_ctz64(h0) >> 5);
+                if (l1) return i + 4u + (rsx_cut_ctz64(l1) >> 5);
+                return i + 6u + (rsx_cut_ctz64(h1) >> 5);
+            }
+        }
+        for (; count - i >= 4u; i += 4u) {
             const uint32x4_t v = vreinterpretq_u32_u8(
                 vld1q_u8(indices + (size_t)i * 4u));
-            const uint32x4_t eq = vceqq_u32(v, cmp);
-            if (RSX_CUT_UNLIKELY(vmaxvq_u32(eq) != 0u)) {
-                if (vgetq_lane_u32(eq, 0) != 0u) return i;
-                if (vgetq_lane_u32(eq, 1) != 0u) return i + 1u;
-                if (vgetq_lane_u32(eq, 2) != 0u) return i + 2u;
-                return i + 3u;
+            const uint64x2_t q = vreinterpretq_u64_u32(vceqq_u32(v, cmp));
+            const u64 lo = (u64)vgetq_lane_u64(q, 0);
+            const u64 hi = (u64)vgetq_lane_u64(q, 1);
+            if (RSX_CUT_UNLIKELY((lo | hi) != 0u)) {
+                if (lo) return i + (rsx_cut_ctz64(lo) >> 5);
+                return i + 2u + (rsx_cut_ctz64(hi) >> 5);
             }
         }
     }
 #endif
     {
         const u64 rep = ((u64)restart_value << 32) | (u64)restart_value;
-        for (; i + 4u <= count; i += 4u) {
+        for (; count - i >= 4u; i += 4u) {
             const u8* p = indices + (size_t)i * 4u;
             const u64 x0 = rsx_cut_load_be64(p) ^ rep;
             const u64 x1 = rsx_cut_load_be64(p + 8u) ^ rep;

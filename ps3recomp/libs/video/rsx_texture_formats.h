@@ -91,25 +91,6 @@ static const u8 rsx_texture_dxgi_lut[256] = {
     /* 0xF0 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
 };
 
-static const u8 rsx_texture_block_bytes_lut[256] = {
-    /* 0x00 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-    /* 0x10 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-    /* 0x20 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-    /* 0x30 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-    /* 0x40 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-    /* 0x50 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-    /* 0x60 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-    /* 0x70 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-    /* 0x80 */   0,   0,   0,   0,   0,   0,   8,  16,  16,   0,   0,   0,   0,   0,   0,   0,
-    /* 0x90 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-    /* 0xA0 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-    /* 0xB0 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-    /* 0xC0 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-    /* 0xD0 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-    /* 0xE0 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-    /* 0xF0 */   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-};
-
 /* Extract the base format from the full texture format word.
  * The format field is in bits 8-15 of the NV4097_SET_TEXTURE_FORMAT register. */
 static RSX_TEX_FORCE_INLINE u32 rsx_texture_get_format(u32 format_word)
@@ -138,10 +119,14 @@ static RSX_TEX_FORCE_INLINE int rsx_texture_is_compressed(u32 format)
            (u32)(RSX_TEXTURE_COMPRESSED_DXT45 - RSX_TEXTURE_COMPRESSED_DXT1);
 }
 
-/* Bytes in one 4x4 compressed block (8 for DXT1, 16 for DXT3/5, else 0). */
+/* Bytes in one 4x4 compressed block (8 for DXT1, 16 for DXT3/5, else 0).
+ * Only the three contiguous DXT codes have blocks, and their 8/16-byte block
+ * size is exactly twice the 4/8-bpp value already in the bpp table, so no
+ * third table is needed. The range check guarantees format < 256. */
 static RSX_TEX_FORCE_INLINE u32 rsx_texture_block_size(u32 format)
 {
-    return format < 256u ? (u32)rsx_texture_block_bytes_lut[format] : 0u;
+    return rsx_texture_is_compressed(format)
+        ? (u32)rsx_texture_bpp_lut[format] * 2u : 0u;
 }
 
 /* DXGI format constants (subset needed for texture mapping) */

@@ -74,24 +74,14 @@ static RSX_PRIM_ALWAYS_INLINE int rsx_primitive_needs_expansion(u32 rsx_prim)
  * LINE_STRIP, matching the approximation described above. */
 static RSX_PRIM_ALWAYS_INLINE rsx_topology rsx_primitive_topology(u32 rsx_prim)
 {
-    /* Indexed by the raw NV4097 primitive id. Values outside 0..15 are
-     * unsupported; 11..15 stay at UNSUPPORTED just like the old default. */
-    static const u8 k_topology[16] = {
-        0, /* 0  unused / END */
-        1, /* 1  POINTS         */
-        2, /* 2  LINES          */
-        3, /* 3  LINE_LOOP      (approximated as LINE_STRIP) */
-        3, /* 4  LINE_STRIP     */
-        4, /* 5  TRIANGLES      */
-        5, /* 6  TRIANGLE_STRIP */
-        4, /* 7  TRIANGLE_FAN   (expanded to a list) */
-        4, /* 8  QUADS          */
-        4, /* 9  QUAD_STRIP     */
-        4, /* 10 POLYGON        */
-        0, 0, 0, 0, 0
-    };
+    /* Indexed by the raw NV4097 primitive id, one nibble per entry so the
+     * 16-entry table lives in one immediate instead of a rodata load:
+     *   0:END 0, 1:POINTS 1, 2:LINES 2, 3:LOOP 3, 4:STRIP 3,
+     *   5:TRIANGLES 4, 6:STRIP 5, 7:FAN 4, 8:QUADS 4, 9:QSTRIP 4,
+     *   10:POLYGON 4, 11..15:0. Values outside 0..15 are unsupported. */
     return rsx_prim < 16u
-        ? (rsx_topology)k_topology[rsx_prim] : RSX_TOPOLOGY_UNSUPPORTED;
+        ? (rsx_topology)((0x0000044445433210ULL >> (rsx_prim << 2)) & 0xFu)
+        : RSX_TOPOLOGY_UNSUPPORTED;
 }
 
 /* Index count for a single restart-free strip/fan segment of `vertices`
@@ -121,11 +111,17 @@ static RSX_PRIM_ALWAYS_INLINE u32 rsx_primitive_emit_strip_indices(
     const u32 triangles = count - 2u;
     u32* p = out;
     u32 i = 0u;
-    for (; i + 1u < triangles; i += 2u) {
+    for (; triangles - i > 3u; i += 4u, p += 12) {
         const u32 v = first + i;
         p[0] = v;      p[1] = v + 1u; p[2] = v + 2u;
         p[3] = v + 2u; p[4] = v + 1u; p[5] = v + 3u;
-        p += 6;
+        p[6] = v + 2u; p[7] = v + 3u; p[8] = v + 4u;
+        p[9] = v + 4u; p[10] = v + 3u; p[11] = v + 5u;
+    }
+    for (; triangles - i > 1u; i += 2u, p += 6) {
+        const u32 v = first + i;
+        p[0] = v;      p[1] = v + 1u; p[2] = v + 2u;
+        p[3] = v + 2u; p[4] = v + 1u; p[5] = v + 3u;
     }
     if (i < triangles) {
         const u32 v = first + i;
@@ -145,11 +141,17 @@ static RSX_PRIM_ALWAYS_INLINE u32 rsx_primitive_emit_fan_indices(
     const u32 triangles = count - 2u;
     u32* p = out;
     u32 i = 1u;
-    for (; i < triangles; i += 2u) {
+    for (; i < triangles && triangles - i > 2u; i += 4u, p += 12) {
         const u32 v = first + i;
         p[0] = first; p[1] = v;      p[2] = v + 1u;
         p[3] = first; p[4] = v + 1u; p[5] = v + 2u;
-        p += 6;
+        p[6] = first; p[7] = v + 2u; p[8] = v + 3u;
+        p[9] = first; p[10] = v + 3u; p[11] = v + 4u;
+    }
+    for (; i < triangles; i += 2u, p += 6) {
+        const u32 v = first + i;
+        p[0] = first; p[1] = v;      p[2] = v + 1u;
+        p[3] = first; p[4] = v + 1u; p[5] = v + 2u;
     }
     if (i + 1u < count) {
         const u32 v = first + i;
@@ -167,7 +169,17 @@ static RSX_PRIM_ALWAYS_INLINE u32 rsx_primitive_emit_quad_indices(
     u32* p = out;
     u32 base = first_vertex;
     u32 q = 0u;
-    for (; q + 1u < quads; q += 2u, base += 8u, p += 12) {
+    for (; quads - q >= 4u; q += 4u, base += 16u, p += 24) {
+        p[0] = base;       p[1] = base + 1u;  p[2] = base + 2u;
+        p[3] = base + 2u;  p[4] = base + 3u;  p[5] = base;
+        p[6] = base + 4u;  p[7] = base + 5u;  p[8] = base + 6u;
+        p[9] = base + 6u;  p[10] = base + 7u; p[11] = base + 4u;
+        p[12] = base + 8u; p[13] = base + 9u; p[14] = base + 10u;
+        p[15] = base + 10u; p[16] = base + 11u; p[17] = base + 8u;
+        p[18] = base + 12u; p[19] = base + 13u; p[20] = base + 14u;
+        p[21] = base + 14u; p[22] = base + 15u; p[23] = base + 12u;
+    }
+    for (; quads - q >= 2u; q += 2u, base += 8u, p += 12) {
         p[0] = base;      p[1] = base + 1u; p[2] = base + 2u;
         p[3] = base + 2u; p[4] = base + 3u; p[5] = base;
         p[6] = base + 4u; p[7] = base + 5u; p[8] = base + 6u;

@@ -73,18 +73,39 @@ static u32 osk_guest_utf16(u32 ea, CellOskDialogChar* dst, u32 max)
         return 0;
     const u8* src = vm_ptr8(ea);
     u32 n = 0;
-    /* Two code units per 32-bit load and swap (host is little-endian). */
+    /* Four code units per 64-bit load/swap, then a 32-bit and scalar tail. */
+    while (n + 3u < max) {
+        uint64_t raw;
+        memcpy(&raw, src + (size_t)n * 2u, sizeof(raw));
+        const uint64_t be = ps3_bswap64(raw);
+        const u16 c0 = (u16)(be >> 48);
+        if (!c0)
+            goto done;
+        dst[n++] = c0;
+        const u16 c1 = (u16)(be >> 32);
+        if (!c1)
+            goto done;
+        dst[n++] = c1;
+        const u16 c2 = (u16)(be >> 16);
+        if (!c2)
+            goto done;
+        dst[n++] = c2;
+        const u16 c3 = (u16)be;
+        if (!c3)
+            goto done;
+        dst[n++] = c3;
+    }
     while (n + 1u < max) {
         uint32_t raw;
         memcpy(&raw, src + (size_t)n * 2u, sizeof(raw));
         const uint32_t be = ps3_bswap32(raw);
         const u16 c0 = (u16)(be >> 16);
         if (!c0)
-            break;
+            goto done;
         dst[n++] = c0;
         const u16 c1 = (u16)be;
         if (!c1)
-            break;
+            goto done;
         dst[n++] = c1;
     }
     if (n < max) {
@@ -94,6 +115,7 @@ static u32 osk_guest_utf16(u32 ea, CellOskDialogChar* dst, u32 max)
         if (c)
             dst[n++] = c;
     }
+done:
     dst[n] = 0;
     return n;
 }
@@ -101,22 +123,22 @@ static u32 osk_guest_utf16(u32 ea, CellOskDialogChar* dst, u32 max)
 /* Cold trace helpers keep formatting and stack buffers out of hot frames. */
 static PPU_MEM_NOINLINE void osk_trace_init(void)
 {
-    printf("[cellOskDialog] Init()\n");
+    puts("[cellOskDialog] Init()");
 }
 
 static PPU_MEM_NOINLINE void osk_trace_end(void)
 {
-    printf("[cellOskDialog] End()\n");
+    puts("[cellOskDialog] End()");
 }
 
 static PPU_MEM_NOINLINE void osk_trace_unload(void)
 {
-    printf("[cellOskDialog] UnloadAsync()\n");
+    puts("[cellOskDialog] UnloadAsync()");
 }
 
 static PPU_MEM_NOINLINE void osk_trace_abort(void)
 {
-    printf("[cellOskDialog] Abort()\n");
+    puts("[cellOskDialog] Abort()");
 }
 
 static PPU_MEM_NOINLINE void osk_trace_key_layout(u32 layout)
@@ -164,16 +186,30 @@ static void osk_store_guest_utf16(u32 ea, const CellOskDialogChar* src, u32 coun
             PS3_WW_CHECK(ea + i * 2u, src[i], 2);
     }
 
-    u16 be[64];
-    u32 done = 0;
-    while (done < count) {
-        u32 chunk = count - done;
-        if (chunk > 64u)
-            chunk = 64u;
-        for (u32 i = 0; i < chunk; i++)
-            be[i] = ps3_bswap16(src[done + i]);
-        vm_memcpy_to(ea + done * 2u, be, (size_t)chunk * 2u);
-        done += chunk;
+    u32 first_hit = 0;
+    const int reserved = PPU_MEM_UNLIKELY(
+        vm_block_first_reserved(ea, nbytes, &first_hit));
+    if (reserved)
+        spu_lockline_lock();
+
+    u8* const dst = vm_ptr8(ea);
+    u32 i = 0;
+    /* Swap bytes within each 16-bit lane, four units per 64-bit store. */
+    for (; i + 4u <= count; i += 4u) {
+        uint64_t raw;
+        memcpy(&raw, src + i, sizeof(raw));
+        raw = ((raw & 0x00FF00FF00FF00FFull) << 8) |
+              ((raw & 0xFF00FF00FF00FF00ull) >> 8);
+        memcpy(dst + (size_t)i * 2u, &raw, sizeof(raw));
+    }
+    for (; i < count; i++) {
+        const u16 be = ps3_bswap16(src[i]);
+        memcpy(dst + (size_t)i * 2u, &be, sizeof(be));
+    }
+
+    if (reserved) {
+        vm_block_notify_from(first_hit, ea, nbytes);
+        spu_lockline_unlock();
     }
 }
 
@@ -245,9 +281,11 @@ s32 cellOskDialogLoadAsync(u32 container,
 
     s_osk_loaded = 1;
 
-    u32 info_ea    = GUEST_EA(inputFieldInfo);
-    u32 message_ea = info_ea ? vm_read32(info_ea + OSKIF_O_MESSAGE)   : 0;
-    u32 init_ea    = info_ea ? vm_read32(info_ea + OSKIF_O_INIT_TEXT) : 0;
+    const u32 info_ea = GUEST_EA(inputFieldInfo);
+    /* message and init_text are adjacent 4-byte EAs at offsets 0 and 4. */
+    const uint64_t msg_init = info_ea ? vm_read64(info_ea) : 0;
+    const u32 message_ea = (u32)(msg_init >> 32);
+    const u32 init_ea    = (u32)msg_init;
 
     static CellOskDialogChar host_init[CELL_OSK_MAX_TEXT_LENGTH + 1];
     u32 init_len = osk_guest_utf16(init_ea, host_init, CELL_OSK_MAX_TEXT_LENGTH);

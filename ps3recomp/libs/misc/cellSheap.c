@@ -15,17 +15,19 @@
 /* Internal state */
 
 typedef struct {
-    int in_use;
     u8* base;
     u32 totalSize;
     u32 alignMask;  /* alignment - 1; offset is always kept aligned to it */
     u32 offset;     /* bump pointer offset from base */
-    int blockCount;
-    /* Pointers stay sorted by bump address. */
-    uintptr_t blockPtrs[CELL_SHEAP_BLOCK_MAX];
+    u32 blockCount;
+    u32 in_use;
 } SheapState;
 
+/* Keep the small headers apart from the block table: both array strides are
+ * then powers of two (32 and 2048 bytes), so indexing is shifts instead of
+ * multiplies on every allocate/free. Pointers stay sorted by bump address. */
 static SheapState s_heaps[CELL_SHEAP_MAX];
+static uintptr_t s_blockPtrs[CELL_SHEAP_MAX][CELL_SHEAP_BLOCK_MAX];
 
 static inline u32 sheap_align_up(u32 val, u32 alignMask)
 {
@@ -34,7 +36,7 @@ static inline u32 sheap_align_up(u32 val, u32 alignMask)
 
 static PPU_MEM_NOINLINE void sheap_trace_initialize(void)
 {
-    printf("[cellSheap] Initialize()\n");
+    puts("[cellSheap] Initialize()");
 }
 
 static PPU_MEM_NOINLINE void sheap_trace_finalize(u32 handle)
@@ -54,8 +56,9 @@ s32 cellSheapInitialize(const CellSheapAttr* attr, CellSheapHandle* handle)
     u32 attr_ea   = GUEST_EA(attr);
     u32 heap_base = 0, heap_size = 0, attr_algn = 0;
     if (attr_ea) {
-        heap_base = vm_read32(attr_ea + 0);
-        heap_size = vm_read32(attr_ea + 4);
+        const uint64_t base_size = vm_read64(attr_ea);
+        heap_base = (u32)(base_size >> 32);
+        heap_size = (u32)base_size;
         attr_algn = vm_read32(attr_ea + 8);
     }
 
@@ -70,7 +73,7 @@ s32 cellSheapInitialize(const CellSheapAttr* attr, CellSheapHandle* handle)
     for (int i = 0; i < CELL_SHEAP_MAX; i++) {
         SheapState* h = &s_heaps[i];
         if (!h->in_use) {
-            h->in_use = 1;
+            h->in_use = 1u;
             h->base = vm_base + heap_base;
             h->totalSize = heap_size;
             h->alignMask = alignment - 1u;
@@ -105,13 +108,13 @@ void* cellSheapAllocate(CellSheapHandle handle, u32 size)
     if (PPU_MEM_UNLIKELY(aligned_size > h->totalSize - aligned_offset))
         return NULL;
 
-    const int count = h->blockCount;
+    const u32 count = h->blockCount;
     if (PPU_MEM_UNLIKELY(count >= CELL_SHEAP_BLOCK_MAX))
         return NULL;
 
     void* ptr = h->base + aligned_offset;
-    h->blockPtrs[count] = (uintptr_t)ptr;
-    h->blockCount = count + 1;
+    s_blockPtrs[handle][count] = (uintptr_t)ptr;
+    h->blockCount = count + 1u;
     h->offset = aligned_offset + aligned_size;
 
     return ptr;
@@ -124,34 +127,35 @@ s32 cellSheapFree(CellSheapHandle handle, void* ptr)
         return (s32)CELL_SHEAP_ERROR_INVAL;
 
     SheapState* h = &s_heaps[handle];
-    const int count = h->blockCount;
+    uintptr_t* const blocks = s_blockPtrs[handle];
+    const u32 count = h->blockCount;
     const uintptr_t target = (uintptr_t)ptr;
 
     /* LIFO free is the common case: last table entry, no shifting needed. */
-    if (count > 0 && h->blockPtrs[count - 1] == target) {
-        h->blockCount = count - 1;
+    if (count > 0 && blocks[count - 1u] == target) {
+        h->blockCount = count - 1u;
         return CELL_OK;
     }
 
-    int lo = 0;
-    int hi = count;
+    u32 lo = 0;
+    u32 hi = count;
 
     while (lo < hi) {
-        const int mid = lo + ((hi - lo) >> 1);
-        if (h->blockPtrs[mid] < target)
-            lo = mid + 1;
+        const u32 mid = lo + ((hi - lo) >> 1);
+        if (blocks[mid] < target)
+            lo = mid + 1u;
         else
             hi = mid;
     }
-    if (lo < count && h->blockPtrs[lo] == target) {
-        const int tail = count - lo - 1;
-        if (tail == 1) {
-            h->blockPtrs[lo] = h->blockPtrs[lo + 1];
-        } else if (tail > 1) {
-            memmove(&h->blockPtrs[lo], &h->blockPtrs[lo + 1],
-                    (size_t)tail * sizeof(h->blockPtrs[0]));
+    if (lo < count && blocks[lo] == target) {
+        const u32 tail = count - lo - 1u;
+        if (tail == 1u) {
+            blocks[lo] = blocks[lo + 1u];
+        } else if (tail > 1u) {
+            memmove(&blocks[lo], &blocks[lo + 1u],
+                    (size_t)tail * sizeof(blocks[0]));
         }
-        h->blockCount = count - 1;
+        h->blockCount = count - 1u;
         return CELL_OK;
     }
     return (s32)CELL_SHEAP_ERROR_INVAL;

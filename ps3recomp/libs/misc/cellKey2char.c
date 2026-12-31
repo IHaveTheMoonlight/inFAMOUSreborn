@@ -52,7 +52,6 @@
 
 typedef struct {
     int  in_use;
-    u32  arrangement;
     s32  mode; /* 0 = normal, 1 = dead-key compose */
 } K2CContext;
 
@@ -124,7 +123,6 @@ s32 cellKey2CharOpen(u32 arrangement, CellKey2CharHandle* handle)
         K2CContext* c = &s_contexts[i];
         if (!c->in_use) {
             c->in_use = 1;
-            c->arrangement = arrangement;
             c->mode = 0;
             vm_write32((u32)(uintptr_t)handle, (u32)i);
             return CELL_OK;
@@ -162,9 +160,7 @@ s32 cellKey2CharKeyCodeToChar(CellKey2CharHandle handle,
         return CELL_OK;
     }
 
-    const u32 shift = (mkey & MKEY_SHIFT) != 0;
-    const u32 caps  = (led & LED_CAPS_LOCK) != 0;
-    const u32 mode  = shift | (caps << 1);
+    const u32 mode  = ((mkey & MKEY_SHIFT) != 0) | (led & LED_CAPS_LOCK);
     /* Every in-range scancode maps to a non-zero character. */
     charCode[0] = s_k2c_map[idx][mode];
     vm_write32((u32)(uintptr_t)charNum, 1);

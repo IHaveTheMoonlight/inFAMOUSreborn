@@ -193,12 +193,11 @@ s32 cellNetResolverStartAsynDNS(u32 resolver_id, const char* hostname,
         return (s32)CELL_NET_ERROR_INVALID_ARG;
 
     /* Synchronous DNS lookup using host resolver */
-    struct addrinfo hints, *result = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-
-    int rc = getaddrinfo(hostname, NULL, &hints, &result);
+    static const struct addrinfo s_net_hints = {
+        .ai_family = AF_INET, .ai_socktype = SOCK_STREAM
+    };
+    struct addrinfo* result = NULL;
+    int rc = getaddrinfo(hostname, NULL, &s_net_hints, &result);
     if (PPU_MEM_UNLIKELY(rc != 0 || !result)) {
         if (PPU_MEM_UNLIKELY(trace))
             net_trace_resolve_failed(hostname);

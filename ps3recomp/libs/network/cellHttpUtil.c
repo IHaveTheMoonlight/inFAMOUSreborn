@@ -693,19 +693,25 @@ static inline s32 http_escape_emit_chunk(char* out, u32 outSize, u32* pos,
 
 #if defined(HTTP_UTIL_X86_SIMD)
 /* Opaque vector constants stop GCC from rematerializing splats inside hot
- * loops when register pressure is high; values stay live (or spill) instead. */
+ * loops when register pressure is high; values stay live (or spill) instead.
+ * Clang instead spills every opaque constant to the stack and reloads it per
+ * iteration, so leave its constants visible for memory-operand folding. */
 static inline __m128i http_util_opaque128(__m128i v)
 {
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__)
     __asm__ volatile("" : "+x"(v));
+#else
+    (void)v;
 #endif
     return v;
 }
 #if defined(__AVX2__)
 static inline __m256i http_util_opaque256(__m256i v)
 {
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__)
     __asm__ volatile("" : "+x"(v));
+#else
+    (void)v;
 #endif
     return v;
 }
@@ -722,11 +728,34 @@ static inline __m256i http_util_opaque256(__m256i v)
  * local u32 for `written`), so translating them a second time sent the escaped
  * output and its length somewhere else entirely. An entry point cannot be
  * called from inside the library it lives in. */
-static s32 http_escape_uri_host(char* out, u32 outSize,
-                                const u8* src, u32 srcSize, u32* written)
+typedef struct {
+    s32 rc;
+    u32 len;
+} HttpUriEscapeResult;
+
+static inline HttpUriEscapeResult http_escape_fail(s32 rc)
+{
+    HttpUriEscapeResult r;
+    r.rc = rc;
+    r.len = 0;
+    return r;
+}
+
+static inline HttpUriEscapeResult http_escape_ok(u32 len)
+{
+    HttpUriEscapeResult r;
+    r.rc = CELL_OK;
+    r.len = len;
+    return r;
+}
+
+/* Returns the length in a register pair so callers never need an address-
+ * taken local (which would force a stack canary under -fstack-protector). */
+static HttpUriEscapeResult http_escape_uri_host(char* out, u32 outSize,
+                                                 const u8* src, u32 srcSize)
 {
     if (!out || !src)
-        return (s32)CELL_HTTP_UTIL_ERROR_INVALID_PARAM;
+        return http_escape_fail((s32)CELL_HTTP_UTIL_ERROR_INVALID_PARAM);
 
     u32 pos = 0;
     u32 i = 0;
@@ -760,7 +789,7 @@ static s32 http_escape_uri_host(char* out, u32 outSize,
                 const s32 rc = http_escape_emit_chunk(out, outSize, &pos,
                                                       src + i, m, 32u);
                 if (rc != CELL_OK)
-                    return rc;
+                    return http_escape_fail(rc);
                 i += 32u;
                 continue;
             }
@@ -798,7 +827,7 @@ static s32 http_escape_uri_host(char* out, u32 outSize,
                 const s32 rc = http_escape_emit_chunk(out, outSize, &pos,
                                                       src + i, m, 16u);
                 if (rc != CELL_OK)
-                    return rc;
+                    return http_escape_fail(rc);
                 i += 16u;
                 continue;
             }
@@ -833,7 +862,7 @@ static s32 http_escape_uri_host(char* out, u32 outSize,
                 const s32 rc = http_escape_emit_chunk(out, outSize, &pos,
                                                       src + i, m, 16u);
                 if (rc != CELL_OK)
-                    return rc;
+                    return http_escape_fail(rc);
                 i += 16u;
                 continue;
             }
@@ -847,11 +876,11 @@ static s32 http_escape_uri_host(char* out, u32 outSize,
         const u8 c = src[i];
         if (s_uri_unreserved[c]) {
             if (pos >= outSize)
-                return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
+                return http_escape_fail((s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER);
             out[pos++] = (char)c;
         } else {
             if (pos + 3 > outSize)
-                return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
+                return http_escape_fail((s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER);
             out[pos++] = '%';
             out[pos++] = s_hex[(c >> 4) & 0xF];
             out[pos++] = s_hex[c & 0xF];
@@ -861,21 +890,17 @@ static s32 http_escape_uri_host(char* out, u32 outSize,
     if (pos < outSize)
         out[pos] = '\0';
 
-    if (written)
-        *written = pos;
-
-    return CELL_OK;
+    return http_escape_ok(pos);
 }
 
 s32 cellHttpUtilEscapeUri(char* out, u32 outSize,
                            const u8* src, u32 srcSize, u32* written)
 {
-    u32 n = 0;
-    s32 rc = http_escape_uri_host(GUEST_PTR(out, char*), outSize,
-                                  GUEST_PTR(src, const u8*), srcSize, &n);
-    if (rc == CELL_OK && written)
-        vm_write32((u32)(uintptr_t)written, n);
-    return rc;
+    const HttpUriEscapeResult r = http_escape_uri_host(
+        GUEST_PTR(out, char*), outSize, GUEST_PTR(src, const u8*), srcSize);
+    if (r.rc == CELL_OK && written)
+        vm_write32((u32)(uintptr_t)written, r.len);
+    return r.rc;
 }
 
 s32 cellHttpUtilUnescapeUri(u8* out, u32 outSize,
@@ -949,14 +974,11 @@ s32 cellHttpUtilFormUrlEncode(char* out, u32 outSize,
     key   = GUEST_PTR(key, const char*);
     value = GUEST_PTR(value, const char*);
 
-    u32 key_esc_len = outSize;
-    u32 pos = 0;
-
     /* Encode key */
-    s32 rc = http_escape_uri_host(out, outSize, (const u8*)key,
-                                    (u32)strlen(key), &key_esc_len);
-    if (rc != CELL_OK) return rc;
-    pos = key_esc_len;
+    HttpUriEscapeResult r = http_escape_uri_host(
+        out, outSize, (const u8*)key, (u32)strlen(key));
+    if (r.rc != CELL_OK) return r.rc;
+    u32 pos = r.len;
 
     /* = */
     if (pos >= outSize)
@@ -964,11 +986,10 @@ s32 cellHttpUtilFormUrlEncode(char* out, u32 outSize,
     out[pos++] = '=';
 
     /* Encode value */
-    u32 val_esc_len = outSize - pos;
-    rc = http_escape_uri_host(out + pos, outSize - pos, (const u8*)value,
-                                (u32)strlen(value), &val_esc_len);
-    if (rc != CELL_OK) return rc;
-    pos += val_esc_len;
+    r = http_escape_uri_host(out + pos, outSize - pos, (const u8*)value,
+                              (u32)strlen(value));
+    if (r.rc != CELL_OK) return r.rc;
+    pos += r.len;
 
     if (pos < outSize)
         out[pos] = '\0';

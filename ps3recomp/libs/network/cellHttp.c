@@ -12,6 +12,16 @@
 #include <string.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write*: guest EA -> host, byte-swapped */
 
+/* Plain noinline (unlike PPU_MEM_NOINLINE, no cold attribute): keeps helpers
+ * out of hot frames without letting compilers propagate coldness into callers. */
+#if defined(__GNUC__) || defined(__clang__)
+#  define HTTP_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#  define HTTP_NOINLINE __declspec(noinline)
+#else
+#  define HTTP_NOINLINE
+#endif
+
 #if (defined(_M_X64) || defined(__x86_64__)) && \
     (defined(__AVX2__) || defined(__SSE4_1__) || defined(__SSE2__))
   #include <immintrin.h>
@@ -325,7 +335,7 @@ static PPU_MEM_NOINLINE void http_trace_abort_transaction(u32 transId)
  * -----------------------------------------------------------------------*/
 
 /* Apply a timeout (in microseconds) to the transaction's socket. */
-static inline void http_apply_timeout(http_socket_t sock, int send, u32 usec)
+static HTTP_NOINLINE void http_apply_timeout(http_socket_t sock, int send, u32 usec)
 {
     if (sock == HTTP_INVALID_SOCKET)
         return;
@@ -451,8 +461,49 @@ static inline size_t http_buf_append_u64(char* dst, size_t cap, size_t pos, u64 
     return http_buf_append_bytes(dst, cap, pos, tmp + i, sizeof(tmp) - i);
 }
 
+/* Cold truncated-decimal prefix writer (buffer ends mid-number). */
+static PPU_MEM_NOINLINE void http_buf_append_u32_prefix(char* p, size_t room,
+                                                         u32 v, u32 div)
+{
+    for (size_t k = 0; k < room; k++) {
+        p[k] = (char)('0' + (v / div) % 10u);
+        div /= 10u;
+    }
+}
+
+/* Decimal append without a local array, keeping callers canary-free. */
+static HTTP_NOINLINE size_t http_buf_append_u32(char* dst, size_t cap,
+                                                 size_t pos, u32 v)
+{
+    if (pos + 1 >= cap)
+        return pos;
+    const size_t room = cap - 1 - pos;
+    char* p = dst + pos;
+    u32 x = v;
+    u32 k = 0;
+    u32 div = 1;
+    do {
+        if (k < room)
+            p[k] = (char)('0' + (x % 10u));
+        x /= 10u;
+        if (x != 0u)
+            div *= 10u;
+        k++;
+    } while (x != 0u);
+    if (k <= room) {
+        for (u32 a = 0, b = k - 1u; a < b; a++, b--) {
+            const char t = p[a];
+            p[a] = p[b];
+            p[b] = t;
+        }
+        return pos + k;
+    }
+    http_buf_append_u32_prefix(p, room, v, div);
+    return pos + room;
+}
+
 /* Find "\r\n\r\n" in a buffer, return pointer to start of body or NULL. */
-static const char* http_find_header_end(const char* buf, u32 len)
+static HTTP_NOINLINE const char* http_find_header_end(const char* buf, u32 len)
 {
     if (len < 4)
         return NULL;
@@ -571,7 +622,7 @@ static PPU_FORCEINLINE unsigned char http_ascii_lower(unsigned char c)
 }
 
 /* Length-bounded case-insensitive substring search (no NUL terminator needed). */
-static const char* http_memcasestr(const char* hay, u32 hay_len,
+static HTTP_NOINLINE const char* http_memcasestr(const char* hay, u32 hay_len,
                                    const char* needle, u32 needle_len)
 {
     if (!hay || !needle) return NULL;
@@ -746,7 +797,7 @@ static PPU_FORCEINLINE void http_find_fields_at(const char* buf, u32 len, u32 po
 /* Find the first case-insensitive "content-length:" and "connection:" in one
  * SIMD pass over the header block, preserving the substring-search semantics
  * of the old two full-buffer scans. */
-static void http_find_response_fields(const char* buf, u32 len,
+static HTTP_NOINLINE void http_find_response_fields(const char* buf, u32 len,
                                       const char** cl_out, const char** conn_out)
 {
     const char* cl = NULL;
@@ -900,7 +951,7 @@ static PPU_MEM_NOINLINE void http_stash_body_overflow(HttpTransSlot* t,
 /* Parse the response headers that have been accumulated in hdr_buf.
  * Extracts status code, Content-Length, Connection: close.
  * Returns 0 on success, -1 on parse failure. */
-static int http_parse_response_headers(HttpTransSlot* t, const char* hdr_end,
+static HTTP_NOINLINE int http_parse_response_headers(HttpTransSlot* t, const char* hdr_end,
                                        int trace)
 {
     u32 hdr_len = (u32)(hdr_end - t->hdr_buf);
@@ -1132,7 +1183,7 @@ s32 cellHttpCreateTransaction(CellHttpTransId* transId, CellHttpClientId clientI
             upos = http_buf_append_bytes(t->url, sizeof(t->url), upos, "://", 3);
             upos = http_buf_append_cstr(t->url, sizeof(t->url), upos, t->hostname);
             upos = http_buf_append_bytes(t->url, sizeof(t->url), upos, ":", 1);
-            upos = http_buf_append_u64(t->url, sizeof(t->url), upos, t->port);
+            upos = http_buf_append_u32(t->url, sizeof(t->url), upos, t->port);
             upos = http_buf_append_cstr(t->url, sizeof(t->url), upos, t->path);
             t->url[upos] = '\0';
 
@@ -1191,14 +1242,12 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
     size_t plen = http_buf_append_u64(port_str, sizeof(port_str), 0, t->port);
     port_str[plen] = '\0';
 
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family   = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-
+    static const struct addrinfo s_http_hints = {
+        .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM,
+        .ai_protocol = IPPROTO_TCP
+    };
     struct addrinfo* result = NULL;
-    int gai = getaddrinfo(t->hostname, port_str, &hints, &result);
+    int gai = getaddrinfo(t->hostname, port_str, &s_http_hints, &result);
     if (gai != 0 || !result) {
         if (trace)
             http_trace_getaddrinfo_failed(t->hostname, gai);

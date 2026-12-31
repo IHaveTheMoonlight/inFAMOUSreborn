@@ -22,6 +22,32 @@ priv const hlum_k_LAST_BIN: u64 = 63u64
 priv const hlum_k_BIN_SPAN: f32 = 62.0f32
 priv const hlum_k_LUMA_EPS: f32 = 1.0e-5f32
 
+// Map one finite positive luminance to its clamped [0, 63] histogram bin.
+@inline(always)
+@overflow(wrap)
+priv fn hlum_k_lum_bin(
+    lum: f32,
+    min_log_lum: f32,
+    log_range: f32,
+) -> u64 {
+    if !std.f32.is_finite(lum) || lum <= hlum_k_LUMA_EPS {
+        0u64
+    } else {
+        let t_raw = (std.f32.log2(lum) - min_log_lum) / log_range
+        let t = std.f32.clamp(t_raw, 0.0f32, 1.0f32)
+        let raw = 1u64 + std.f32.to_u32_sat(
+            std.f32.floor(t * hlum_k_BIN_SPAN + 0.5f32),
+        ).to_u64()
+        if raw < 1u64 {
+            1u64
+        } else if raw > hlum_k_LAST_BIN {
+            hlum_k_LAST_BIN
+        } else {
+            raw
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------
 // 64-bin log2-luminance histogram for HDR eye adaptation.
 //
@@ -69,37 +95,62 @@ pub fn native_rsx_hdr_lum_histogram64(
         return -1i32
     }
 
+    let zero4 = std.simd.u32x4.splat(0u32)
     let z: u64 = 0u64
     while z < hlum_k_HIST_BINS {
-        out_bins64[z] = 0u32
-        z += 1u64
+        std.simd.u32x4.store_slice(zero4, mut out_bins64, z)
+        z += 4u64
     }
 
     let log_range = max_log_lum - min_log_lum
+    let lr = std.simd.f32x4.splat(0.2126f32)
+    let lg = std.simd.f32x4.splat(0.7152f32)
+    let lb = std.simd.f32x4.splat(0.0722f32)
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let base = i * 3u64
+        let r = std.simd.f32x4.from_array([
+            rgb32f[base],
+            rgb32f[base + 3u64],
+            rgb32f[base + 6u64],
+            rgb32f[base + 9u64],
+        ])
+        let g = std.simd.f32x4.from_array([
+            rgb32f[base + 1u64],
+            rgb32f[base + 4u64],
+            rgb32f[base + 7u64],
+            rgb32f[base + 10u64],
+        ])
+        let b = std.simd.f32x4.from_array([
+            rgb32f[base + 2u64],
+            rgb32f[base + 5u64],
+            rgb32f[base + 8u64],
+            rgb32f[base + 11u64],
+        ])
+        let lum4 = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(lr, r),
+                std.simd.f32x4.mul(lg, g),
+            ),
+            std.simd.f32x4.mul(lb, b),
+        )
+        let la = std.simd.f32x4.to_array(lum4)
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let lum = la[k]
+            let bin = hlum_k_lum_bin(lum, min_log_lum, log_range)
+            out_bins64[bin] = out_bins64[bin] + 1u32
+            k += 1u64
+        }
+        i += 4u64
+    }
     while i < n {
         let base = i * 3u64
         let r = rgb32f[base]
         let g = rgb32f[base + 1u64]
         let b = rgb32f[base + 2u64]
         let lum = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
-
-        let bin: u64 = if !std.f32.is_finite(lum) || lum <= hlum_k_LUMA_EPS {
-            0u64
-        } else {
-            let t_raw = (std.f32.log2(lum) - min_log_lum) / log_range
-            let t = std.f32.clamp(t_raw, 0.0f32, 1.0f32)
-            let raw = 1u64 + std.f32.to_u32_sat(
-                std.f32.floor(t * hlum_k_BIN_SPAN + 0.5f32),
-            ).to_u64()
-            if raw < 1u64 {
-                1u64
-            } else if raw > hlum_k_LAST_BIN {
-                hlum_k_LAST_BIN
-            } else {
-                raw
-            }
-        }
+        let bin = hlum_k_lum_bin(lum, min_log_lum, log_range)
         out_bins64[bin] = out_bins64[bin] + 1u32
         i += 1u64
     }
@@ -155,6 +206,13 @@ pub fn native_rsx_hdr_hist_avg_lum(
 
     let total: u64 = 0u64
     let b: u64 = 1u64
+    while b + 4u64 <= hlum_k_HIST_BINS {
+        total += bins64[b].to_u64() +
+            bins64[b + 1u64].to_u64() +
+            bins64[b + 2u64].to_u64() +
+            bins64[b + 3u64].to_u64()
+        b += 4u64
+    }
     while b < hlum_k_HIST_BINS {
         total += bins64[b].to_u64()
         b += 1u64

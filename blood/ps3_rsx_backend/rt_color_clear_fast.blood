@@ -88,6 +88,14 @@ pub fn native_rsx_clear_rgba8_rect_simd(
     while y < rh64 {
         let row = (ry64 + y) * pitch + rx64 * 4u64
         let x: u64 = 0u64
+        while x + 16u64 <= rw64 {
+            let off = row + x * 4u64
+            std.simd.u8x16.store(fill, mut dst, off)
+            std.simd.u8x16.store(fill, mut dst, off + 16u64)
+            std.simd.u8x16.store(fill, mut dst, off + 32u64)
+            std.simd.u8x16.store(fill, mut dst, off + 48u64)
+            x += 16u64
+        }
         while x + 4u64 <= rw64 {
             std.simd.u8x16.store(fill, mut dst, row + x * 4u64)
             x += 4u64
@@ -143,6 +151,14 @@ pub fn native_rsx_clear_rgba32f_simd(
 
     let fill = std.simd.f32x4.from_array([r, g, b, a])
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let off = i * 4u64
+        std.simd.f32x4.store_slice(fill, mut dst_rgba, off)
+        std.simd.f32x4.store_slice(fill, mut dst_rgba, off + 4u64)
+        std.simd.f32x4.store_slice(fill, mut dst_rgba, off + 8u64)
+        std.simd.f32x4.store_slice(fill, mut dst_rgba, off + 12u64)
+        i += 4u64
+    }
     while i < n {
         std.simd.f32x4.store_slice(fill, mut dst_rgba, i * 4u64)
         i += 1u64
@@ -182,19 +198,154 @@ pub fn native_rsx_alpha_over_premul_rgba8(
         return -1i32
     }
 
+    let zero32 = std.simd.u32x4.splat(0u32)
+    let m_r = std.simd.u8x16.from_array([
+        1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+        1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+    ])
+    let m_g = std.simd.u8x16.from_array([
+        0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8,
+        0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8,
+    ])
+    let m_b = std.simd.u8x16.from_array([
+        0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8,
+        0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8,
+    ])
+    let m_a = std.simd.u8x16.from_array([
+        0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8,
+        0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8,
+    ])
+    let c127 = std.simd.f32x4.splat(127.0f32)
+    let inv255 = std.simd.f32x4.splat(1.0f32 / 255.0f32)
+    let max255 = std.simd.u32x4.splat(255u32)
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let off = i * 4u64
+        let sv = std.simd.u8x16.load(src, off)
+        let dv = std.simd.u8x16.load(dst, off)
+        let inv4 = std.simd.u32x4.wrapping_sub(
+            max255,
+            std.simd.u8x16.udot(zero32, sv, m_a),
+        )
+        let invf = std.simd.u32x4.to_f32(inv4)
+        let sr = std.simd.u32x4.min(
+            std.simd.u32x4.wrapping_add(
+                std.simd.u8x16.udot(zero32, sv, m_r),
+                std.simd.f32x4.to_u32(
+                    std.simd.f32x4.mul(
+                        std.simd.f32x4.add(
+                            std.simd.f32x4.mul(
+                                std.simd.u32x4.to_f32(
+                                    std.simd.u8x16.udot(zero32, dv, m_r),
+                                ),
+                                invf,
+                            ),
+                            c127,
+                        ),
+                        inv255,
+                    ),
+                ),
+            ),
+            max255,
+        )
+        let sg = std.simd.u32x4.min(
+            std.simd.u32x4.wrapping_add(
+                std.simd.u8x16.udot(zero32, sv, m_g),
+                std.simd.f32x4.to_u32(
+                    std.simd.f32x4.mul(
+                        std.simd.f32x4.add(
+                            std.simd.f32x4.mul(
+                                std.simd.u32x4.to_f32(
+                                    std.simd.u8x16.udot(zero32, dv, m_g),
+                                ),
+                                invf,
+                            ),
+                            c127,
+                        ),
+                        inv255,
+                    ),
+                ),
+            ),
+            max255,
+        )
+        let sb = std.simd.u32x4.min(
+            std.simd.u32x4.wrapping_add(
+                std.simd.u8x16.udot(zero32, sv, m_b),
+                std.simd.f32x4.to_u32(
+                    std.simd.f32x4.mul(
+                        std.simd.f32x4.add(
+                            std.simd.f32x4.mul(
+                                std.simd.u32x4.to_f32(
+                                    std.simd.u8x16.udot(zero32, dv, m_b),
+                                ),
+                                invf,
+                            ),
+                            c127,
+                        ),
+                        inv255,
+                    ),
+                ),
+            ),
+            max255,
+        )
+        let sa = std.simd.u32x4.min(
+            std.simd.u32x4.wrapping_add(
+                std.simd.u8x16.udot(zero32, sv, m_a),
+                std.simd.f32x4.to_u32(
+                    std.simd.f32x4.mul(
+                        std.simd.f32x4.add(
+                            std.simd.f32x4.mul(
+                                std.simd.u32x4.to_f32(
+                                    std.simd.u8x16.udot(zero32, dv, m_a),
+                                ),
+                                invf,
+                            ),
+                            c127,
+                        ),
+                        inv255,
+                    ),
+                ),
+            ),
+            max255,
+        )
+        let ra = std.simd.u32x4.to_array(sr)
+        let ga = std.simd.u32x4.to_array(sg)
+        let ba = std.simd.u32x4.to_array(sb)
+        let aa = std.simd.u32x4.to_array(sa)
+        let p0 = ra[0] | (ga[0] << 8u32) | (ba[0] << 16u32) |
+            (aa[0] << 24u32)
+        let p1 = ra[1] | (ga[1] << 8u32) | (ba[1] << 16u32) |
+            (aa[1] << 24u32)
+        let p2 = ra[2] | (ga[2] << 8u32) | (ba[2] << 16u32) |
+            (aa[2] << 24u32)
+        let p3 = ra[3] | (ga[3] << 8u32) | (ba[3] << 16u32) |
+            (aa[3] << 24u32)
+        std.simd.u32x4.store(
+            std.simd.u32x4.from_array([p0, p1, p2, p3]),
+            mut dst,
+            off,
+        )
+        i += 4u64
+    }
     while i < n {
         let off = i * 4u64
         let inv_a = 255u32 - src[off + 3u64].to_u32()
-        let c: u64 = 0u64
-        while c < 4u64 {
-            let s = src[off + c].to_u32()
-            let d = dst[off + c].to_u32()
-            let blended = s + ((d * inv_a + 127u32) / 255u32)
-            let clamped = if blended > 255u32 { 255u32 } else { blended }
-            dst[off + c] = clamped.to_u8()
-            c += 1u64
-        }
+        let s0 = src[off].to_u32()
+        let d0 = dst[off].to_u32()
+        let b0 = s0 + ((d0 * inv_a + 127u32) / 255u32)
+        dst[off] = (if b0 > 255u32 { 255u32 } else { b0 }).to_u8()
+        let s1 = src[off + 1u64].to_u32()
+        let d1 = dst[off + 1u64].to_u32()
+        let b1 = s1 + ((d1 * inv_a + 127u32) / 255u32)
+        dst[off + 1u64] = (if b1 > 255u32 { 255u32 } else { b1 }).to_u8()
+        let s2 = src[off + 2u64].to_u32()
+        let d2 = dst[off + 2u64].to_u32()
+        let b2 = s2 + ((d2 * inv_a + 127u32) / 255u32)
+        dst[off + 2u64] = (if b2 > 255u32 { 255u32 } else { b2 }).to_u8()
+        let s3 = src[off + 3u64].to_u32()
+        let d3 = dst[off + 3u64].to_u32()
+        let b3 = s3 + ((d3 * inv_a + 127u32) / 255u32)
+        dst[off + 3u64] = (if b3 > 255u32 { 255u32 } else { b3 }).to_u8()
         i += 1u64
     }
     count.to_i32()

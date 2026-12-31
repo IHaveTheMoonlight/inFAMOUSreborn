@@ -149,7 +149,124 @@ pub fn native_rsx_asc_cdl_grade_batch(
         return -1i32
     }
 
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let lr = std.simd.f32x4.splat(0.2126f32)
+    let lg = std.simd.f32x4.splat(0.7152f32)
+    let lb = std.simd.f32x4.splat(0.0722f32)
+    let sat_v = std.simd.f32x4.splat(saturation)
+    let s0v = std.simd.f32x4.splat(s0)
+    let s1v = std.simd.f32x4.splat(s1)
+    let s2v = std.simd.f32x4.splat(s2)
+    let o0v = std.simd.f32x4.splat(o0)
+    let o1v = std.simd.f32x4.splat(o1)
+    let o2v = std.simd.f32x4.splat(o2)
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let base = i * 3u64
+        let r0 = std.simd.f32x4.from_array([
+            src_rgb[base],
+            src_rgb[base + 3u64],
+            src_rgb[base + 6u64],
+            src_rgb[base + 9u64],
+        ])
+        let g0 = std.simd.f32x4.from_array([
+            src_rgb[base + 1u64],
+            src_rgb[base + 4u64],
+            src_rgb[base + 7u64],
+            src_rgb[base + 10u64],
+        ])
+        let b0 = std.simd.f32x4.from_array([
+            src_rgb[base + 2u64],
+            src_rgb[base + 5u64],
+            src_rgb[base + 8u64],
+            src_rgb[base + 11u64],
+        ])
+        let r = std.simd.f32x4.select(r0 != r0, zero, r0)
+        let g = std.simd.f32x4.select(g0 != g0, zero, g0)
+        let b = std.simd.f32x4.select(b0 != b0, zero, b0)
+        let vr_raw = std.simd.f32x4.add(
+            std.simd.f32x4.mul(r, s0v),
+            o0v,
+        )
+        let vg_raw = std.simd.f32x4.add(
+            std.simd.f32x4.mul(g, s1v),
+            o1v,
+        )
+        let vb_raw = std.simd.f32x4.add(
+            std.simd.f32x4.mul(b, s2v),
+            o2v,
+        )
+        let vr = std.simd.f32x4.select(vr_raw > zero, vr_raw, zero)
+        let vg = std.simd.f32x4.select(vg_raw > zero, vg_raw, zero)
+        let vb = std.simd.f32x4.select(vb_raw > zero, vb_raw, zero)
+        let vra = std.simd.f32x4.to_array(vr)
+        let vga = std.simd.f32x4.to_array(vg)
+        let vba = std.simd.f32x4.to_array(vb)
+        let gr = std.simd.f32x4.from_array([
+            std.f32.pow(vra[0], p0),
+            std.f32.pow(vra[1], p0),
+            std.f32.pow(vra[2], p0),
+            std.f32.pow(vra[3], p0),
+        ])
+        let gg = std.simd.f32x4.from_array([
+            std.f32.pow(vga[0], p1),
+            std.f32.pow(vga[1], p1),
+            std.f32.pow(vga[2], p1),
+            std.f32.pow(vga[3], p1),
+        ])
+        let gb = std.simd.f32x4.from_array([
+            std.f32.pow(vba[0], p2),
+            std.f32.pow(vba[1], p2),
+            std.f32.pow(vba[2], p2),
+            std.f32.pow(vba[3], p2),
+        ])
+        let lum = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(lr, gr),
+                std.simd.f32x4.mul(lg, gg),
+            ),
+            std.simd.f32x4.mul(lb, gb),
+        )
+        let or_raw = std.simd.f32x4.add(
+            lum,
+            std.simd.f32x4.mul(
+                sat_v,
+                std.simd.f32x4.sub(gr, lum),
+            ),
+        )
+        let og_raw = std.simd.f32x4.add(
+            lum,
+            std.simd.f32x4.mul(
+                sat_v,
+                std.simd.f32x4.sub(gg, lum),
+            ),
+        )
+        let ob_raw = std.simd.f32x4.add(
+            lum,
+            std.simd.f32x4.mul(
+                sat_v,
+                std.simd.f32x4.sub(gb, lum),
+            ),
+        )
+        let ora = std.simd.f32x4.to_array(
+            std.simd.f32x4.select(or_raw > zero, or_raw, zero),
+        )
+        let oga = std.simd.f32x4.to_array(
+            std.simd.f32x4.select(og_raw > zero, og_raw, zero),
+        )
+        let oba = std.simd.f32x4.to_array(
+            std.simd.f32x4.select(ob_raw > zero, ob_raw, zero),
+        )
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let o = base + k * 3u64
+            dst_rgb[o] = ora[k]
+            dst_rgb[o + 1u64] = oga[k]
+            dst_rgb[o + 2u64] = oba[k]
+            k += 1u64
+        }
+        i += 4u64
+    }
     while i < n {
         let base = i * 3u64
         let sr = cdl_k_sanitize(src_rgb[base])
@@ -233,11 +350,102 @@ pub fn native_rsx_vignette_apply_2d_rgb32f(
     let wf = w.to_f32()
     let hf = h.to_f32()
     let range = outer_r - inner_r
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let two = std.simd.f32x4.splat(2.0f32)
+    let three = std.simd.f32x4.splat(3.0f32)
+    let half_v = std.simd.f32x4.splat(0.5f32)
+    let wf_v = std.simd.f32x4.splat(wf)
+    let inner_v = std.simd.f32x4.splat(inner_r)
+    let range_v = std.simd.f32x4.splat(range)
+    let strength_v = std.simd.f32x4.splat(strength)
     let y: u32 = 0u32
     while y < h {
         let ny = ((y.to_f32() + 0.5f32) / hf) * 2.0f32 - 1.0f32
+        let ny_v = std.simd.f32x4.splat(ny)
         let row = y.to_u64() * w64
         let x: u32 = 0u32
+        while x + 4u32 <= w {
+            // Recompute each nx with the exact per-pixel formula in SoA.
+            let xs = std.simd.f32x4.from_array([
+                x.to_f32(),
+                (x + 1u32).to_f32(),
+                (x + 2u32).to_f32(),
+                (x + 3u32).to_f32(),
+            ])
+            let nx = std.simd.f32x4.sub(
+                std.simd.f32x4.mul(
+                    std.simd.f32x4.div(
+                        std.simd.f32x4.add(xs, half_v),
+                        wf_v,
+                    ),
+                    two,
+                ),
+                one,
+            )
+            let r = std.simd.f32x4.sqrt(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(nx, nx),
+                    std.simd.f32x4.mul(ny_v, ny_v),
+                ),
+            )
+            let t = std.simd.f32x4.clamp(
+                std.simd.f32x4.div(
+                    std.simd.f32x4.sub(r, inner_v),
+                    range_v,
+                ),
+                0.0f32,
+                1.0f32,
+            )
+            let s = std.simd.f32x4.mul(
+                std.simd.f32x4.mul(t, t),
+                std.simd.f32x4.sub(three, std.simd.f32x4.mul(two, t)),
+            )
+            let atten = std.simd.f32x4.sub(
+                one,
+                std.simd.f32x4.mul(strength_v, s),
+            )
+            let off = (row + x.to_u64()) * 3u64
+            let r0 = std.simd.f32x4.from_array([
+                rgb[off],
+                rgb[off + 3u64],
+                rgb[off + 6u64],
+                rgb[off + 9u64],
+            ])
+            let g0 = std.simd.f32x4.from_array([
+                rgb[off + 1u64],
+                rgb[off + 4u64],
+                rgb[off + 7u64],
+                rgb[off + 10u64],
+            ])
+            let b0 = std.simd.f32x4.from_array([
+                rgb[off + 2u64],
+                rgb[off + 5u64],
+                rgb[off + 8u64],
+                rgb[off + 11u64],
+            ])
+            let ro = std.simd.f32x4.mul(r0, atten)
+            let go = std.simd.f32x4.mul(g0, atten)
+            let bo = std.simd.f32x4.mul(b0, atten)
+            let ra = std.simd.f32x4.to_array(
+                std.simd.f32x4.select(ro != ro, zero, ro),
+            )
+            let ga = std.simd.f32x4.to_array(
+                std.simd.f32x4.select(go != go, zero, go),
+            )
+            let ba = std.simd.f32x4.to_array(
+                std.simd.f32x4.select(bo != bo, zero, bo),
+            )
+            let k: u64 = 0u64
+            while k < 4u64 {
+                let o = off + k * 3u64
+                rgb[o] = ra[k]
+                rgb[o + 1u64] = ga[k]
+                rgb[o + 2u64] = ba[k]
+                k += 1u64
+            }
+            x += 4u32
+        }
         while x < w {
             let nx = ((x.to_f32() + 0.5f32) / wf) * 2.0f32 - 1.0f32
             let r = std.f32.sqrt(nx * nx + ny * ny)

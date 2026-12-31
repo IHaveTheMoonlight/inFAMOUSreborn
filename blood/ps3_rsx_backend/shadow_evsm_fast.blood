@@ -45,6 +45,43 @@ priv fn evsm_k_clamp_tap(x: u64, offset: i64, max_x: u64) -> u64 {
     }
 }
 
+// Clamped 5-tap blur for one output pixel (used at edges and short tails).
+@inline(always)
+@overflow(wrap)
+priv fn evsm_k_blur5_tap_vec(
+    src_rgba: [f32],
+    x: u64,
+    max_x: u64,
+) -> simd<f32, 4> {
+    let x0 = evsm_k_clamp_tap(x, -2i64, max_x)
+    let x1 = evsm_k_clamp_tap(x, -1i64, max_x)
+    let x3 = evsm_k_clamp_tap(x, 1i64, max_x)
+    let x4 = evsm_k_clamp_tap(x, 2i64, max_x)
+    let v0 = std.simd.f32x4.load_slice(src_rgba, x0 * 4u64)
+    let v1 = std.simd.f32x4.load_slice(src_rgba, x1 * 4u64)
+    let v2 = std.simd.f32x4.load_slice(src_rgba, x * 4u64)
+    let v3 = std.simd.f32x4.load_slice(src_rgba, x3 * 4u64)
+    let v4 = std.simd.f32x4.load_slice(src_rgba, x4 * 4u64)
+    let w1 = std.simd.f32x4.splat(1.0f32)
+    let w4 = std.simd.f32x4.splat(4.0f32)
+    let w6 = std.simd.f32x4.splat(6.0f32)
+    let inv16 = std.simd.f32x4.splat(0.0625f32)
+    let left = std.simd.f32x4.add(
+        std.simd.f32x4.mul(v0, w1),
+        std.simd.f32x4.mul(v1, w4),
+    )
+    let center = std.simd.f32x4.mul(v2, w6)
+    let right = std.simd.f32x4.add(
+        std.simd.f32x4.mul(v3, w4),
+        std.simd.f32x4.mul(v4, w1),
+    )
+    let sum = std.simd.f32x4.add(
+        std.simd.f32x4.add(left, center),
+        right,
+    )
+    std.simd.f32x4.mul(sum, inv16)
+}
+
 // Chebyshev upper-bound visibility for one exponential depth channel.
 // Returns 1.0 when the receiver is in front of (or at) the mean occluder
 // depth; otherwise applies the variance bound with a floor of `min_var` and
@@ -72,6 +109,39 @@ priv fn evsm_k_chebyshev(
     let p = variance / (variance + d * d)
     let reduced = (p - bleed_reduce) / (1.0f32 - bleed_reduce)
     std.f32.clamp(reduced, 0.0f32, 1.0f32)
+}
+
+// Four-lane Chebyshev upper-bound visibility with the same branch/tie rules
+// as evsm_k_chebyshev: raw variance below min_var (or NaN) uses min_var and
+// t <= m1 (or NaN t/m1) yields full visibility.
+@inline(always)
+@overflow(wrap)
+priv fn evsm_k_chebyshev_x4(
+    m1: simd<f32, 4>,
+    m2: simd<f32, 4>,
+    t: simd<f32, 4>,
+    min_var_v: simd<f32, 4>,
+    bleed_v: simd<f32, 4>,
+    denom_v: simd<f32, 4>,
+) -> simd<f32, 4> {
+    let one = std.simd.f32x4.splat(1.0f32)
+    let raw_var = std.simd.f32x4.sub(m2, std.simd.f32x4.mul(m1, m1))
+    let variance = std.simd.f32x4.select(
+        raw_var > min_var_v,
+        raw_var,
+        min_var_v,
+    )
+    let d = std.simd.f32x4.sub(t, m1)
+    let p = std.simd.f32x4.div(
+        variance,
+        std.simd.f32x4.add(variance, std.simd.f32x4.mul(d, d)),
+    )
+    let reduced = std.simd.f32x4.div(
+        std.simd.f32x4.sub(p, bleed_v),
+        denom_v,
+    )
+    let clamped = std.simd.f32x4.clamp(reduced, 0.0f32, 1.0f32)
+    std.simd.f32x4.select(t <= m1, one, clamped)
 }
 
 // ----------------------------------------------------------------------------
@@ -116,7 +186,46 @@ pub fn native_rsx_evsm_warp_depth_batch(
         return -1i32
     }
 
+    let one = std.simd.f32x4.splat(1.0f32)
+    let two = std.simd.f32x4.splat(2.0f32)
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let raw = std.simd.f32x4.load_slice(depth01, i)
+        let safe = std.simd.f32x4.select(raw != raw, one, raw)
+        let z4 = std.simd.f32x4.clamp(safe, 0.0f32, 1.0f32)
+        let d4 = std.simd.f32x4.sub(std.simd.f32x4.mul(two, z4), one)
+        let da = std.simd.f32x4.to_array(d4)
+        let p0 = std.f32.exp(c_pos * da[0])
+        let p1 = std.f32.exp(c_pos * da[1])
+        let p2 = std.f32.exp(c_pos * da[2])
+        let p3 = std.f32.exp(c_pos * da[3])
+        let n0 = -std.f32.exp(-c_neg * da[0])
+        let n1 = -std.f32.exp(-c_neg * da[1])
+        let n2 = -std.f32.exp(-c_neg * da[2])
+        let n3 = -std.f32.exp(-c_neg * da[3])
+        let base = i * 4u64
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([p0, p0 * p0, n0, n0 * n0]),
+            mut out_evsm4,
+            base,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([p1, p1 * p1, n1, n1 * n1]),
+            mut out_evsm4,
+            base + 4u64,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([p2, p2 * p2, n2, n2 * n2]),
+            mut out_evsm4,
+            base + 8u64,
+        )
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.from_array([p3, p3 * p3, n3, n3 * n3]),
+            mut out_evsm4,
+            base + 12u64,
+        )
+        i += 4u64
+    }
     while i < n {
         let z = evsm_k_clamp01_nan_far(depth01[i])
         let d = 2.0f32 * z - 1.0f32
@@ -130,6 +239,43 @@ pub fn native_rsx_evsm_warp_depth_batch(
         i += 1u64
     }
     count.to_i32()
+}
+
+// Clamp-to-edge 5-tap blur for one RGBA texel (row edges and vector tails).
+@inline(always)
+@overflow(wrap)
+priv fn evsm_k_blur5_pixel(
+    src_rgba: [f32],
+    x: u64,
+    max_x: u64,
+    w1: simd<f32, 4>,
+    w4: simd<f32, 4>,
+    w6: simd<f32, 4>,
+    inv16: simd<f32, 4>,
+) -> simd<f32, 4> {
+    let x0 = evsm_k_clamp_tap(x, -2i64, max_x)
+    let x1 = evsm_k_clamp_tap(x, -1i64, max_x)
+    let x3 = evsm_k_clamp_tap(x, 1i64, max_x)
+    let x4 = evsm_k_clamp_tap(x, 2i64, max_x)
+    let v0 = std.simd.f32x4.load_slice(src_rgba, x0 * 4u64)
+    let v1 = std.simd.f32x4.load_slice(src_rgba, x1 * 4u64)
+    let v2 = std.simd.f32x4.load_slice(src_rgba, x * 4u64)
+    let v3 = std.simd.f32x4.load_slice(src_rgba, x3 * 4u64)
+    let v4 = std.simd.f32x4.load_slice(src_rgba, x4 * 4u64)
+    let left = std.simd.f32x4.add(
+        std.simd.f32x4.mul(v0, w1),
+        std.simd.f32x4.mul(v1, w4),
+    )
+    let center = std.simd.f32x4.mul(v2, w6)
+    let right = std.simd.f32x4.add(
+        std.simd.f32x4.mul(v3, w4),
+        std.simd.f32x4.mul(v4, w1),
+    )
+    let sum = std.simd.f32x4.add(
+        std.simd.f32x4.add(left, center),
+        right,
+    )
+    std.simd.f32x4.mul(sum, inv16)
 }
 
 // ----------------------------------------------------------------------------
@@ -172,33 +318,48 @@ pub fn native_rsx_evsm_blur5_row_f32x4(
     let inv16 = std.simd.f32x4.splat(0.0625f32)
 
     let x: u64 = 0u64
+    // Left edge texels whose taps clamp beyond x = 0.
+    while x < w && x < 2u64 {
+        let out = evsm_k_blur5_pixel(src_rgba, x, max_x, w1, w4, w6, inv16)
+        std.simd.f32x4.store_slice(out, mut dst_rgba, x * 4u64)
+        x += 1u64
+    }
+    // Interior: slide a five-texel window so each output only loads one
+    // new RGBA vector instead of five.
+    if x + 2u64 < w {
+        let v0 = std.simd.f32x4.load_slice(src_rgba, (x - 2u64) * 4u64)
+        let v1 = std.simd.f32x4.load_slice(src_rgba, (x - 1u64) * 4u64)
+        let v2 = std.simd.f32x4.load_slice(src_rgba, x * 4u64)
+        let v3 = std.simd.f32x4.load_slice(src_rgba, (x + 1u64) * 4u64)
+        let v4 = std.simd.f32x4.load_slice(src_rgba, (x + 2u64) * 4u64)
+        while x + 2u64 < w {
+            let left = std.simd.f32x4.add(
+                std.simd.f32x4.mul(v0, w1),
+                std.simd.f32x4.mul(v1, w4),
+            )
+            let center = std.simd.f32x4.mul(v2, w6)
+            let right = std.simd.f32x4.add(
+                std.simd.f32x4.mul(v3, w4),
+                std.simd.f32x4.mul(v4, w1),
+            )
+            let sum = std.simd.f32x4.add(
+                std.simd.f32x4.add(left, center),
+                right,
+            )
+            let out = std.simd.f32x4.mul(sum, inv16)
+            std.simd.f32x4.store_slice(out, mut dst_rgba, x * 4u64)
+            x += 1u64
+            v0 = v1
+            v1 = v2
+            v2 = v3
+            v3 = v4
+            if x + 2u64 < w {
+                v4 = std.simd.f32x4.load_slice(src_rgba, (x + 2u64) * 4u64)
+            }
+        }
+    }
     while x < w {
-        let x0 = evsm_k_clamp_tap(x, -2i64, max_x)
-        let x1 = evsm_k_clamp_tap(x, -1i64, max_x)
-        let x2 = x
-        let x3 = evsm_k_clamp_tap(x, 1i64, max_x)
-        let x4 = evsm_k_clamp_tap(x, 2i64, max_x)
-
-        let v0 = std.simd.f32x4.load_slice(src_rgba, x0 * 4u64)
-        let v1 = std.simd.f32x4.load_slice(src_rgba, x1 * 4u64)
-        let v2 = std.simd.f32x4.load_slice(src_rgba, x2 * 4u64)
-        let v3 = std.simd.f32x4.load_slice(src_rgba, x3 * 4u64)
-        let v4 = std.simd.f32x4.load_slice(src_rgba, x4 * 4u64)
-
-        let left = std.simd.f32x4.add(
-            std.simd.f32x4.mul(v0, w1),
-            std.simd.f32x4.mul(v1, w4),
-        )
-        let center = std.simd.f32x4.mul(v2, w6)
-        let right = std.simd.f32x4.add(
-            std.simd.f32x4.mul(v3, w4),
-            std.simd.f32x4.mul(v4, w1),
-        )
-        let sum = std.simd.f32x4.add(
-            std.simd.f32x4.add(left, center),
-            right,
-        )
-        let out = std.simd.f32x4.mul(sum, inv16)
+        let out = evsm_k_blur5_pixel(src_rgba, x, max_x, w1, w4, w6, inv16)
         std.simd.f32x4.store_slice(out, mut dst_rgba, x * 4u64)
         x += 1u64
     }
@@ -261,7 +422,66 @@ pub fn native_rsx_evsm_chebyshev_batch(
         return -1i32
     }
 
+    let one = std.simd.f32x4.splat(1.0f32)
+    let two = std.simd.f32x4.splat(2.0f32)
+    let min_var_v = std.simd.f32x4.splat(min_var)
+    let bleed_v = std.simd.f32x4.splat(bleed_reduce)
+    let denom_v = std.simd.f32x4.splat(1.0f32 - bleed_reduce)
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let raw = std.simd.f32x4.load_slice(receiver_depth01, i)
+        let safe = std.simd.f32x4.select(raw != raw, one, raw)
+        let z4 = std.simd.f32x4.clamp(safe, 0.0f32, 1.0f32)
+        let d4 = std.simd.f32x4.sub(std.simd.f32x4.mul(two, z4), one)
+        let da = std.simd.f32x4.to_array(d4)
+        let pos_z = std.simd.f32x4.from_array([
+            std.f32.exp(c_pos * da[0]),
+            std.f32.exp(c_pos * da[1]),
+            std.f32.exp(c_pos * da[2]),
+            std.f32.exp(c_pos * da[3]),
+        ])
+        let neg_z = std.simd.f32x4.from_array([
+            -std.f32.exp(-c_neg * da[0]),
+            -std.f32.exp(-c_neg * da[1]),
+            -std.f32.exp(-c_neg * da[2]),
+            -std.f32.exp(-c_neg * da[3]),
+        ])
+        let base = i * 4u64
+        let m1p = std.simd.f32x4.from_array([
+            evsm4[base],
+            evsm4[base + 4u64],
+            evsm4[base + 8u64],
+            evsm4[base + 12u64],
+        ])
+        let m2p = std.simd.f32x4.from_array([
+            evsm4[base + 1u64],
+            evsm4[base + 5u64],
+            evsm4[base + 9u64],
+            evsm4[base + 13u64],
+        ])
+        let m1n = std.simd.f32x4.from_array([
+            evsm4[base + 2u64],
+            evsm4[base + 6u64],
+            evsm4[base + 10u64],
+            evsm4[base + 14u64],
+        ])
+        let m2n = std.simd.f32x4.from_array([
+            evsm4[base + 3u64],
+            evsm4[base + 7u64],
+            evsm4[base + 11u64],
+            evsm4[base + 15u64],
+        ])
+        let vis_pos = evsm_k_chebyshev_x4(
+            m1p, m2p, pos_z, min_var_v, bleed_v, denom_v,
+        )
+        let vis_neg = evsm_k_chebyshev_x4(
+            m1n, m2n, neg_z, min_var_v, bleed_v, denom_v,
+        )
+        let vis = std.simd.f32x4.min(vis_pos, vis_neg)
+        let clamped = std.simd.f32x4.clamp(vis, 0.0f32, 1.0f32)
+        std.simd.f32x4.store_slice(clamped, mut out_vis, i)
+        i += 4u64
+    }
     while i < n {
         let z = evsm_k_clamp01_nan_far(receiver_depth01[i])
         let d = 2.0f32 * z - 1.0f32

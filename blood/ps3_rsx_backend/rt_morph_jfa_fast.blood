@@ -30,6 +30,117 @@ priv fn mrph_k_clamp_plus(v: u64, last: u64) -> u64 {
     if v < last { v + 1u64 } else { last }
 }
 
+// Scalar 3x3 erosion pixel (clamped edges and vector tails).
+@inline(always)
+@overflow(wrap)
+priv fn mrph_k_erode_pixel(
+    src: [u8],
+    row: u64,
+    row_m: u64,
+    row_p: u64,
+    x: u64,
+    xm: u64,
+    xp: u64,
+) -> u8 {
+    let mn = src[row_m + xm]
+    let v01 = src[row_m + x]
+    if v01 < mn { mn = v01 }
+    let v02 = src[row_m + xp]
+    if v02 < mn { mn = v02 }
+    let v10 = src[row + xm]
+    if v10 < mn { mn = v10 }
+    let v11 = src[row + x]
+    if v11 < mn { mn = v11 }
+    let v12 = src[row + xp]
+    if v12 < mn { mn = v12 }
+    let v20 = src[row_p + xm]
+    if v20 < mn { mn = v20 }
+    let v21 = src[row_p + x]
+    if v21 < mn { mn = v21 }
+    let v22 = src[row_p + xp]
+    if v22 < mn { mn = v22 }
+    mn
+}
+
+// Scalar 3x3 dilation pixel (clamped edges and vector tails).
+@inline(always)
+@overflow(wrap)
+priv fn mrph_k_dilate_pixel(
+    src: [u8],
+    row: u64,
+    row_m: u64,
+    row_p: u64,
+    x: u64,
+    xm: u64,
+    xp: u64,
+) -> u8 {
+    let mx = src[row_m + xm]
+    let v01 = src[row_m + x]
+    if v01 > mx { mx = v01 }
+    let v02 = src[row_m + xp]
+    if v02 > mx { mx = v02 }
+    let v10 = src[row + xm]
+    if v10 > mx { mx = v10 }
+    let v11 = src[row + x]
+    if v11 > mx { mx = v11 }
+    let v12 = src[row + xp]
+    if v12 > mx { mx = v12 }
+    let v20 = src[row_p + xm]
+    if v20 > mx { mx = v20 }
+    let v21 = src[row_p + x]
+    if v21 > mx { mx = v21 }
+    let v22 = src[row_p + xp]
+    if v22 > mx { mx = v22 }
+    mx
+}
+
+// Scan one candidate row (three column offsets, dx ascending) for the jump
+// flooding step, preserving first-candidate tie order.
+@inline(always)
+@overflow(wrap)
+priv fn mrph_k_jfa_scan_row(
+    src_xy2: [i16],
+    row_off: u64,
+    row_ok: bool,
+    xi: i64,
+    yi: i64,
+    si: i64,
+    wi: i64,
+    found: bool,
+    best_d: i64,
+    best_x: i64,
+    best_y: i64,
+) -> (bool, i64, i64, i64) {
+    let f = found
+    let bd = best_d
+    let bx = best_x
+    let by = best_y
+    if row_ok {
+        let ox: i64 = -1i64
+        while ox <= 1i64 {
+            let nx = xi + ox * si
+            if nx >= 0i64 && nx < wi {
+                let nu = row_off + nx.to_u64() * 2u64
+                let sx = src_xy2[nu].to_i64()
+                let sy = src_xy2[nu + 1u64].to_i64()
+                if sx >= 0i64 && sy >= 0i64 {
+                    let dx = sx - xi
+                    let dy = sy - yi
+                    let d = dx * dx + dy * dy
+                    if !f || d < bd {
+                        f = true
+                        bd = d
+                        bx = sx
+                        by = sy
+                    }
+                }
+            }
+            ox += 1i64
+        }
+    }
+    (f, bd, bx, by)
+}
+
 // ----------------------------------------------------------------------------
 // Kernel 1: 3x3 grayscale erosion (minimum) with clamp-to-edge boundaries.
 //
@@ -65,30 +176,47 @@ pub fn native_rsx_morph_erode_3x3_u8(
         let row = y * w64
         let row_m = ym * w64
         let row_p = yp * w64
-        let x: u64 = 0u64
+        let xp0 = mrph_k_clamp_plus(0u64, w64 - 1u64)
+        dst[row] = mrph_k_erode_pixel(
+            src, row, row_m, row_p, 0u64, 0u64, xp0,
+        )
+        let x: u64 = 1u64
+        // Interior: 16 output bytes at a time with 9 aligned u8x16 taps.
+        while x + 16u64 < w64 {
+            let top = std.simd.u8x16.min(
+                std.simd.u8x16.min(
+                    std.simd.u8x16.load(src, row_m + x - 1u64),
+                    std.simd.u8x16.load(src, row_m + x),
+                ),
+                std.simd.u8x16.load(src, row_m + x + 1u64),
+            )
+            let mid = std.simd.u8x16.min(
+                std.simd.u8x16.min(
+                    std.simd.u8x16.load(src, row + x - 1u64),
+                    std.simd.u8x16.load(src, row + x),
+                ),
+                std.simd.u8x16.load(src, row + x + 1u64),
+            )
+            let bot = std.simd.u8x16.min(
+                std.simd.u8x16.min(
+                    std.simd.u8x16.load(src, row_p + x - 1u64),
+                    std.simd.u8x16.load(src, row_p + x),
+                ),
+                std.simd.u8x16.load(src, row_p + x + 1u64),
+            )
+            let res = std.simd.u8x16.min(
+                std.simd.u8x16.min(top, mid),
+                bot,
+            )
+            std.simd.u8x16.store(res, mut dst, row + x)
+            x += 16u64
+        }
         while x < w64 {
             let xm = mrph_k_clamp_minus(x)
             let xp = mrph_k_clamp_plus(x, w64 - 1u64)
-
-            let mn = src[row_m + xm]
-            let v01 = src[row_m + x]
-            if v01 < mn { mn = v01 }
-            let v02 = src[row_m + xp]
-            if v02 < mn { mn = v02 }
-            let v10 = src[row + xm]
-            if v10 < mn { mn = v10 }
-            let v11 = src[row + x]
-            if v11 < mn { mn = v11 }
-            let v12 = src[row + xp]
-            if v12 < mn { mn = v12 }
-            let v20 = src[row_p + xm]
-            if v20 < mn { mn = v20 }
-            let v21 = src[row_p + x]
-            if v21 < mn { mn = v21 }
-            let v22 = src[row_p + xp]
-            if v22 < mn { mn = v22 }
-
-            dst[row + x] = mn
+            dst[row + x] = mrph_k_erode_pixel(
+                src, row, row_m, row_p, x, xm, xp,
+            )
             x += 1u64
         }
         y += 1u64
@@ -131,30 +259,47 @@ pub fn native_rsx_morph_dilate_3x3_u8(
         let row = y * w64
         let row_m = ym * w64
         let row_p = yp * w64
-        let x: u64 = 0u64
+        let xp0 = mrph_k_clamp_plus(0u64, w64 - 1u64)
+        dst[row] = mrph_k_dilate_pixel(
+            src, row, row_m, row_p, 0u64, 0u64, xp0,
+        )
+        let x: u64 = 1u64
+        // Interior: 16 output bytes at a time with 9 aligned u8x16 taps.
+        while x + 16u64 < w64 {
+            let top = std.simd.u8x16.max(
+                std.simd.u8x16.max(
+                    std.simd.u8x16.load(src, row_m + x - 1u64),
+                    std.simd.u8x16.load(src, row_m + x),
+                ),
+                std.simd.u8x16.load(src, row_m + x + 1u64),
+            )
+            let mid = std.simd.u8x16.max(
+                std.simd.u8x16.max(
+                    std.simd.u8x16.load(src, row + x - 1u64),
+                    std.simd.u8x16.load(src, row + x),
+                ),
+                std.simd.u8x16.load(src, row + x + 1u64),
+            )
+            let bot = std.simd.u8x16.max(
+                std.simd.u8x16.max(
+                    std.simd.u8x16.load(src, row_p + x - 1u64),
+                    std.simd.u8x16.load(src, row_p + x),
+                ),
+                std.simd.u8x16.load(src, row_p + x + 1u64),
+            )
+            let res = std.simd.u8x16.max(
+                std.simd.u8x16.max(top, mid),
+                bot,
+            )
+            std.simd.u8x16.store(res, mut dst, row + x)
+            x += 16u64
+        }
         while x < w64 {
             let xm = mrph_k_clamp_minus(x)
             let xp = mrph_k_clamp_plus(x, w64 - 1u64)
-
-            let mx = src[row_m + xm]
-            let v01 = src[row_m + x]
-            if v01 > mx { mx = v01 }
-            let v02 = src[row_m + xp]
-            if v02 > mx { mx = v02 }
-            let v10 = src[row + xm]
-            if v10 > mx { mx = v10 }
-            let v11 = src[row + x]
-            if v11 > mx { mx = v11 }
-            let v12 = src[row + xp]
-            if v12 > mx { mx = v12 }
-            let v20 = src[row_p + xm]
-            if v20 > mx { mx = v20 }
-            let v21 = src[row_p + x]
-            if v21 > mx { mx = v21 }
-            let v22 = src[row_p + xp]
-            if v22 > mx { mx = v22 }
-
-            dst[row + x] = mx
+            dst[row + x] = mrph_k_dilate_pixel(
+                src, row, row_m, row_p, x, xm, xp,
+            )
             x += 1u64
         }
         y += 1u64
@@ -208,6 +353,15 @@ pub fn native_rsx_jfa_step_2d_i16(
     let y: u64 = 0u64
     while y < h64 {
         let yi = y.to_i64()
+        let out_base = y * w64 * 2u64
+        // Row validity and row byte offsets are constant across the row.
+        let ny_m = yi - si
+        let ny_p = yi + si
+        let ok_m = ny_m >= 0i64 && ny_m < hi
+        let ok_p = ny_p >= 0i64 && ny_p < hi
+        let row_m = if ok_m { (ny_m * wi * 2i64).to_u64() } else { 0u64 }
+        let row_z = (yi * wi * 2i64).to_u64()
+        let row_p = if ok_p { (ny_p * wi * 2i64).to_u64() } else { 0u64 }
         let x: u64 = 0u64
         while x < w64 {
             let xi = x.to_i64()
@@ -216,40 +370,23 @@ pub fn native_rsx_jfa_step_2d_i16(
             let best_x: i64 = -1i64
             let best_y: i64 = -1i64
 
-            let oy: i64 = -1i64
-            while oy <= 1i64 {
-                let ny = yi + oy * si
-                if ny >= 0i64 && ny < hi {
-                    let ox: i64 = -1i64
-                    while ox <= 1i64 {
-                        let nx = xi + ox * si
-                        if nx >= 0i64 && nx < wi {
-                            let noff = (ny * wi + nx) * 2i64
-                            let nu = noff.to_u64()
-                            let sx = src_xy2[nu].to_i64()
-                            let sy = src_xy2[nu + 1u64].to_i64()
-                            if sx >= 0i64 && sy >= 0i64 {
-                                let dx = sx - xi
-                                let dy = sy - yi
-                                let d = dx * dx + dy * dy
-                                if !found || d < best_d {
-                                    found = true
-                                    best_d = d
-                                    best_x = sx
-                                    best_y = sy
-                                }
-                            }
-                        }
-                        ox += 1i64
-                    }
-                }
-                oy += 1i64
-            }
+            let (f0, d0, x0, y0) = mrph_k_jfa_scan_row(
+                src_xy2, row_m, ok_m, xi, yi, si, wi,
+                found, best_d, best_x, best_y,
+            )
+            let (f1, d1, x1, y1) = mrph_k_jfa_scan_row(
+                src_xy2, row_z, true, xi, yi, si, wi,
+                f0, d0, x0, y0,
+            )
+            let (f2, d2, x2, y2) = mrph_k_jfa_scan_row(
+                src_xy2, row_p, ok_p, xi, yi, si, wi,
+                f1, d1, x1, y1,
+            )
 
-            let out_off = (y * w64 + x) * 2u64
-            if found {
-                dst_xy2[out_off] = best_x.to_i16()
-                dst_xy2[out_off + 1u64] = best_y.to_i16()
+            let out_off = out_base + x * 2u64
+            if f2 {
+                dst_xy2[out_off] = x2.to_i16()
+                dst_xy2[out_off + 1u64] = y2.to_i16()
                 count += 1i32
             } else {
                 dst_xy2[out_off] = -1i16

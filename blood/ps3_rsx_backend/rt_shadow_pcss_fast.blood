@@ -57,12 +57,16 @@ priv fn pcss_k_sample_params_valid(
 
 // Fetch the nearest-texel depth for Vogel disk sample `i` at texture
 // coordinate (u, v) with radius `radius_uv` and rotation `rot_rad`.
+// Dimension conversions and clamp bounds are hoisted by the caller.
 @inline(always)
 @overflow(wrap)
 priv fn pcss_k_sample_depth_2d(
     depth_map: [f32],
     w: u64,
-    h: u64,
+    wf: f32,
+    max_x: u64,
+    hf: f32,
+    max_y: u64,
     u: f32,
     v: f32,
     radius_uv: f32,
@@ -75,12 +79,8 @@ priv fn pcss_k_sample_depth_2d(
     let theta = fi * pcss_k_golden_angle + rot_rad
     let su = std.f32.clamp(u + r * std.f32.cos(theta), 0.0f32, 1.0f32)
     let sv = std.f32.clamp(v + r * std.f32.sin(theta), 0.0f32, 1.0f32)
-    let wf = w.to_f32()
-    let hf = h.to_f32()
     let px_raw = std.f32.to_u32_sat(std.f32.floor(su * wf)).to_u64()
     let py_raw = std.f32.to_u32_sat(std.f32.floor(sv * hf)).to_u64()
-    let max_x = w - 1u64
-    let max_y = h - 1u64
     let px = if px_raw > max_x { max_x } else { px_raw }
     let py = if py_raw > max_y { max_y } else { py_raw }
     depth_map[py * w + px]
@@ -132,7 +132,10 @@ pub fn native_rsx_pcss_blocker_search_2d(
     }
 
     let wu = w.to_u64()
-    let hu = h.to_u64()
+    let wf = w.to_f32()
+    let max_x = wu - 1u64
+    let hf = h.to_f32()
+    let max_y = h.to_u64() - 1u64
     let n = n_samples.to_u64()
     let n_f = n_samples.to_f32()
     let threshold = receiver_z - bias
@@ -143,7 +146,10 @@ pub fn native_rsx_pcss_blocker_search_2d(
         let d = pcss_k_sample_depth_2d(
             depth_map,
             wu,
-            hu,
+            wf,
+            max_x,
+            hf,
+            max_y,
             u,
             v,
             search_radius_uv,
@@ -256,7 +262,10 @@ pub fn native_rsx_pcss_vogel_pcf_2d(
     }
 
     let wu = w.to_u64()
-    let hu = h.to_u64()
+    let wf = w.to_f32()
+    let max_x = wu - 1u64
+    let hf = h.to_f32()
+    let max_y = h.to_u64() - 1u64
     let n = n_samples.to_u64()
     let n_f = n_samples.to_f32()
     let threshold = receiver_z - bias
@@ -266,7 +275,10 @@ pub fn native_rsx_pcss_vogel_pcf_2d(
         let d = pcss_k_sample_depth_2d(
             depth_map,
             wu,
-            hu,
+            wf,
+            max_x,
+            hf,
+            max_y,
             u,
             v,
             filter_radius_uv,

@@ -18,14 +18,17 @@ namespace ps3_rsx_backend
 // ----------------------------------------------------------------------------
 // Clamp a normalized coordinate to the nearest texel index in [0, dim).
 // NaN coordinates map to texel 0; out-of-range coordinates clamp to the edge.
-// Caller guarantees dim >= 1.
+// `dim_f` and `max_i` are the hoisted f32 forms of dim and dim - 1.
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
-priv fn lflr_k_texel_index(coord: f32, dim: u32) -> u64 {
+priv fn lflr_k_texel_index(
+    coord: f32,
+    dim_f: f32,
+    max_i: f32,
+) -> u64 {
     let safe = if std.f32.is_nan(coord) { 0.0f32 } else { coord }
-    let scaled = std.f32.floor(safe * dim.to_f32())
-    let max_i = (dim - 1u32).to_f32()
+    let scaled = std.f32.floor(safe * dim_f)
     let clamped = std.f32.clamp(scaled, 0.0f32, max_i)
     std.f32.to_u32_sat(clamped).to_u64()
 }
@@ -40,21 +43,6 @@ priv fn lflr_k_nan_zero(v: f32) -> f32 {
         0.0f32
     } else {
         v
-    }
-}
-
-// ----------------------------------------------------------------------------
-// Bright-pass component: max(v - threshold, 0), with NaN mapped to 0.
-// ----------------------------------------------------------------------------
-@inline(always)
-@overflow(wrap)
-priv fn lflr_k_bright(v: f32, threshold: f32) -> f32 {
-    let safe = lflr_k_nan_zero(v)
-    let excess = safe - threshold
-    if excess > 0.0f32 {
-        excess
-    } else {
-        0.0f32
     }
 }
 
@@ -101,7 +89,59 @@ pub fn native_rsx_lens_ghost_positions(
 
     let gv_x = (0.5f32 - light_u) * dispersal
     let gv_y0 = (0.5f32 - light_v) * dispersal
+    let one = std.simd.f32x4.splat(1.0f32)
+    let half_v = std.simd.f32x4.splat(0.5f32)
+    let lu_v = std.simd.f32x4.splat(light_u)
+    let lv_v = std.simd.f32x4.splat(light_v)
+    let gvx_v = std.simd.f32x4.splat(gv_x)
+    let gvy_v = std.simd.f32x4.splat(gv_y0)
+    let inv_diag = std.simd.f32x4.splat(0.70710678f32)
     let i: u32 = 0u32
+    while i + 4u32 <= n_ghosts {
+        let ks = std.simd.f32x4.from_array([
+            (i + 1u32).to_f32(),
+            (i + 2u32).to_f32(),
+            (i + 3u32).to_f32(),
+            (i + 4u32).to_f32(),
+        ])
+        let gu = std.simd.f32x4.add(
+            lu_v,
+            std.simd.f32x4.mul(gvx_v, ks),
+        )
+        let gy = std.simd.f32x4.add(
+            lv_v,
+            std.simd.f32x4.mul(gvy_v, ks),
+        )
+        let dx = std.simd.f32x4.sub(gu, half_v)
+        let dy = std.simd.f32x4.sub(gy, half_v)
+        let d = std.simd.f32x4.div(
+            std.simd.f32x4.sqrt(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(dx, dx),
+                    std.simd.f32x4.mul(dy, dy),
+                ),
+            ),
+            inv_diag,
+        )
+        let w0 = std.simd.f32x4.clamp(
+            std.simd.f32x4.sub(one, d),
+            0.0f32,
+            1.0f32,
+        )
+        let w = std.simd.f32x4.mul(w0, w0)
+        let gua = std.simd.f32x4.to_array(gu)
+        let gya = std.simd.f32x4.to_array(gy)
+        let wa = std.simd.f32x4.to_array(w)
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let off = (i.to_u64() + k) * 3u64
+            out_uvw3[off] = gua[k]
+            out_uvw3[off + 1u64] = gya[k]
+            out_uvw3[off + 2u64] = wa[k]
+            k += 1u64
+        }
+        i += 4u32
+    }
     while i < n_ghosts {
         let k = (i + 1u32).to_f32()
         let gu = light_u + gv_x * k
@@ -195,6 +235,10 @@ pub fn native_rsx_radial_godray_pixel_rgb32f(
         return -1i32
     }
 
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let max_xf = (w - 1u32).to_f32()
+    let max_yf = (h - 1u32).to_f32()
     let cu = u
     let cv = v
     let illum = 1.0f32
@@ -205,8 +249,8 @@ pub fn native_rsx_radial_godray_pixel_rgb32f(
     while s < n_steps {
         cu -= du
         cv -= dv
-        let px = lflr_k_texel_index(cu, w)
-        let py = lflr_k_texel_index(cv, h)
+        let px = lflr_k_texel_index(cu, wf, max_xf)
+        let py = lflr_k_texel_index(cv, hf, max_yf)
         let off = (py * w64 + px) * 3u64
         let sr = lflr_k_nan_zero(src_rgb[off])
         let sg = lflr_k_nan_zero(src_rgb[off + 1u64])
@@ -265,40 +309,65 @@ pub fn native_rsx_anamorphic_streak_row_rgb32f(
     }
 
     let w64 = width.to_u64()
-    let fwd_r = 0.0f32
-    let fwd_g = 0.0f32
-    let fwd_b = 0.0f32
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let th_v = std.simd.f32x4.splat(threshold)
+    let atten_v = std.simd.f32x4.splat(atten)
+    let fwd = zero
     let x: u64 = 0u64
     while x < w64 {
         let off = x * 3u64
-        let br = lflr_k_bright(src_rgb[off], threshold)
-        let bg = lflr_k_bright(src_rgb[off + 1u64], threshold)
-        let bb = lflr_k_bright(src_rgb[off + 2u64], threshold)
-        fwd_r = br + atten * fwd_r
-        fwd_g = bg + atten * fwd_g
-        fwd_b = bb + atten * fwd_b
-        dst_rgb[off] = fwd_r
-        dst_rgb[off + 1u64] = fwd_g
-        dst_rgb[off + 2u64] = fwd_b
+        let sv0 = std.simd.f32x4.from_array([
+            src_rgb[off],
+            src_rgb[off + 1u64],
+            src_rgb[off + 2u64],
+            0.0f32,
+        ])
+        let sv = std.simd.f32x4.select(sv0 != sv0, zero, sv0)
+        let excess = std.simd.f32x4.sub(sv, th_v)
+        let bright = std.simd.f32x4.select(excess > zero, excess, zero)
+        fwd = std.simd.f32x4.add(
+            bright,
+            std.simd.f32x4.mul(atten_v, fwd),
+        )
+        let fa = std.simd.f32x4.to_array(fwd)
+        dst_rgb[off] = fa[0]
+        dst_rgb[off + 1u64] = fa[1]
+        dst_rgb[off + 2u64] = fa[2]
         x += 1u64
     }
 
-    let bwd_r = 0.0f32
-    let bwd_g = 0.0f32
-    let bwd_b = 0.0f32
+    let bwd = zero
     let xi: u64 = w64
     while xi > 0u64 {
         xi -= 1u64
         let off = xi * 3u64
-        let br = lflr_k_bright(src_rgb[off], threshold)
-        let bg = lflr_k_bright(src_rgb[off + 1u64], threshold)
-        let bb = lflr_k_bright(src_rgb[off + 2u64], threshold)
-        bwd_r = br + atten * bwd_r
-        bwd_g = bg + atten * bwd_g
-        bwd_b = bb + atten * bwd_b
-        dst_rgb[off] = dst_rgb[off] + (bwd_r - br)
-        dst_rgb[off + 1u64] = dst_rgb[off + 1u64] + (bwd_g - bg)
-        dst_rgb[off + 2u64] = dst_rgb[off + 2u64] + (bwd_b - bb)
+        let sv0 = std.simd.f32x4.from_array([
+            src_rgb[off],
+            src_rgb[off + 1u64],
+            src_rgb[off + 2u64],
+            0.0f32,
+        ])
+        let sv = std.simd.f32x4.select(sv0 != sv0, zero, sv0)
+        let excess = std.simd.f32x4.sub(sv, th_v)
+        let bright = std.simd.f32x4.select(excess > zero, excess, zero)
+        bwd = std.simd.f32x4.add(
+            bright,
+            std.simd.f32x4.mul(atten_v, bwd),
+        )
+        let dv = std.simd.f32x4.from_array([
+            dst_rgb[off],
+            dst_rgb[off + 1u64],
+            dst_rgb[off + 2u64],
+            0.0f32,
+        ])
+        let out = std.simd.f32x4.add(
+            dv,
+            std.simd.f32x4.sub(bwd, bright),
+        )
+        let oa = std.simd.f32x4.to_array(out)
+        dst_rgb[off] = oa[0]
+        dst_rgb[off + 1u64] = oa[1]
+        dst_rgb[off + 2u64] = oa[2]
     }
     width.to_i32()
 }

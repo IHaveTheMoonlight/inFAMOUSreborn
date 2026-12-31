@@ -54,8 +54,10 @@ static inline u32 intr_fetch_and32(volatile u32* p, u32 v) {
 }
 static inline int intr_cas32(volatile u32* p, u32 expected, u32 desired, u32* prev) {
     u32 old = expected;
+    /* Failure only refreshes the bitmap snapshot for retry; success carries
+     * the release/acquire ordering for the claimed slot's state. */
     const int ok = __atomic_compare_exchange_n(p, &old, desired, 0,
-                                               __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                                               __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     *prev = old;
     return ok;
 }
@@ -144,7 +146,7 @@ s32 sys_interrupt_tag_create(sys_interrupt_tag_t* tag, u32 intrtag, u32 classId)
 
     if (!tag) return (s32)CELL_INTERRUPT_ERROR_INVAL;
 
-    u32 mask = intr_load_acq32(&s_tag_inuse);
+    u32 mask = intr_load_rlx32(&s_tag_inuse);
     for (;;) {
         const u32 free_mask = ~mask;
         if (INTR_UNLIKELY(!free_mask))
@@ -189,7 +191,7 @@ s32 sys_interrupt_thread_establish(sys_interrupt_thread_handle_t* handle,
         !(intr_load_acq32(&s_tag_inuse) & (1u << tag)))
         return (s32)CELL_INTERRUPT_ERROR_NOT_FOUND;
 
-    u32 mask = intr_load_acq32(&s_thread_inuse);
+    u32 mask = intr_load_rlx32(&s_thread_inuse);
     for (;;) {
         const u32 free_mask = ~mask & INTR_THREAD_MASK;
         if (INTR_UNLIKELY(!free_mask))

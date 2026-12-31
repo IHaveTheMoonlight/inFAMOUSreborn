@@ -68,10 +68,16 @@ static inline void dialog_store_rlx32(volatile int32_t* p, int32_t v) {
  * pointer would jump into the middle of guest memory. */
 extern uint8_t* vm_base;
 
-static const char* guest_str(const void* p)
+static inline const char* guest_cstr(const void* p)
 {
     uint32_t ea = (uint32_t)(uintptr_t)p;
-    return (ea && vm_base) ? (const char*)(vm_base + ea) : "<null>";
+    return (ea && vm_base) ? (const char*)(vm_base + ea) : NULL;
+}
+
+static const char* guest_str(const void* p)
+{
+    const char* s = guest_cstr(p);
+    return s ? s : "<null>";
 }
 
 static inline void dialog_copy_str(char* dst, size_t cap, const char* src)
@@ -405,10 +411,10 @@ static s32 dialog_open_impl(CellMsgDialogType type, const char* msg,
      * Correct-but-hangs is worse than wrong-but-boots for a title people are
      * trying to run, so this waits behind MSGDIALOG_NOBUTTON_WAITS=1 until the
      * stall behind it is understood. */
-    const int nobutton_waits = nobutton_waits_enabled();
-    int stays_open = has_progress ||
-                     (nobutton_waits && !msg_empty &&
-                      button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_NONE);
+    int stays_open = 1;
+    if (!has_progress)
+        stays_open = button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_NONE &&
+                     !msg_empty && nobutton_waits_enabled();
 
     if (!stays_open) {
         const int interactive = !msg_empty &&
@@ -447,9 +453,8 @@ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
                         void* extParam)
 {
     (void)extParam;
-    uint32_t ea = (uint32_t)(uintptr_t)msgString;
-    const char* msg = (ea && vm_base) ? (const char*)(vm_base + ea) : "";
-    return dialog_open_impl(type, msg, callback, userdata);
+    const char* msg = guest_cstr(msgString);
+    return dialog_open_impl(type, msg ? msg : "", callback, userdata);
 }
 
 /* cellMsgDialogOpen -- the pre-3.40 entry point, identical arguments and
@@ -534,7 +539,7 @@ s32 cellMsgDialogProgressBarSetMsg(u32 progressBarIndex, const char* msgString)
         return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED;
 
     if (msgString) {
-        const char* gmsg = GUEST_PTR(msgString, const char*);
+        const char* gmsg = guest_cstr(msgString);
         if (gmsg)
             dialog_copy_str(s_progress[progressBarIndex].message,
                             sizeof(s_progress[progressBarIndex].message), gmsg);
@@ -636,6 +641,9 @@ static DIALOG_NOINLINE void cellMsgDialog_tick_slow(void)
 
 void cellMsgDialog_tick(void)
 {
-    if (DIALOG_LIKELY(!dialog_is_open())) return;
+    /* Relaxed is enough for the idle fast exit: if a concurrent open is not
+     * observed yet, the next poll picks it up; the slow path rechecks with
+     * acquire before touching dialog state. */
+    if (DIALOG_LIKELY(dialog_load_rlx32(&s_dialog_open) == 0)) return;
     cellMsgDialog_tick_slow();
 }

@@ -59,18 +59,20 @@ static inline u32 sysmodule_fetch_and32(volatile u32* p, u32 v) {
 #define SYSMODULE_BITMAP_WORDS ((2 * CELL_SYSMODULE_MAX_ID + 31) / 32)
 static SYSMOD_ALIGN64 u32 s_module_loaded_bits[SYSMODULE_BITMAP_WORDS];
 
-static inline int sysmodule_slot(u16 id)
+/* Resolve a module id to its bitmap word and bit mask in one step. Returns 0
+ * for an unknown id (neither the core 0x00xx nor the 0xF0xx range). */
+static inline u32 sysmodule_lookup(u16 id, u32* word_index)
 {
-    if (SYSMOD_LIKELY(id < CELL_SYSMODULE_MAX_ID)) return (int)id;
-    const u32 ext = (u32)id - 0xF000u;
-    if (ext < CELL_SYSMODULE_MAX_ID) return (int)(CELL_SYSMODULE_MAX_ID + ext);
-    return -1;
-}
-
-static inline int sysmodule_slot_loaded(int slot)
-{
-    const u32 word = sysmodule_load_acq32(&s_module_loaded_bits[(u32)slot >> 5]);
-    return (word & (1u << ((u32)slot & 31u))) != 0;
+    u32 slot;
+    if (SYSMOD_LIKELY(id < CELL_SYSMODULE_MAX_ID)) {
+        slot = id;
+    } else {
+        const u32 ext = (u32)id - 0xF000u;
+        if (SYSMOD_UNLIKELY(ext >= CELL_SYSMODULE_MAX_ID)) return 0;
+        slot = (u32)CELL_SYSMODULE_MAX_ID + ext;
+    }
+    *word_index = slot >> 5;
+    return 1u << (slot & 31u);
 }
 
 static const char* sysmodule_id_to_name(u16 id)
@@ -176,12 +178,12 @@ s32 cellSysmoduleLoadModule(u16 id)
     if (SYSMOD_UNLIKELY(sysmodule_log_verbose()))
         sysmodule_log_load(id);
 
-    const int slot = sysmodule_slot(id);
-    if (SYSMOD_UNLIKELY(slot < 0))
+    u32 word;
+    const u32 bit = sysmodule_lookup(id, &word);
+    if (SYSMOD_UNLIKELY(!bit))
         return CELL_SYSMODULE_ERROR_UNKNOWN;
 
-    const u32 bit = 1u << ((u32)slot & 31u);
-    sysmodule_fetch_or32(&s_module_loaded_bits[(u32)slot >> 5], bit);
+    sysmodule_fetch_or32(&s_module_loaded_bits[word], bit);
     return CELL_OK;  /* Already loaded also returns CELL_OK (some games treat DUPLICATED as fatal) */
 }
 
@@ -191,12 +193,12 @@ s32 cellSysmoduleUnloadModule(u16 id)
     if (SYSMOD_UNLIKELY(sysmodule_log_verbose()))
         sysmodule_log_unload(id);
 
-    const int slot = sysmodule_slot(id);
-    if (SYSMOD_UNLIKELY(slot < 0))
+    u32 word;
+    const u32 bit = sysmodule_lookup(id, &word);
+    if (SYSMOD_UNLIKELY(!bit))
         return CELL_SYSMODULE_ERROR_UNKNOWN;
 
-    const u32 bit = 1u << ((u32)slot & 31u);
-    const u32 old = sysmodule_fetch_and32(&s_module_loaded_bits[(u32)slot >> 5], ~bit);
+    const u32 old = sysmodule_fetch_and32(&s_module_loaded_bits[word], ~bit);
     if (!(old & bit))
         return CELL_SYSMODULE_ERROR_UNLOADED;
 
@@ -209,9 +211,11 @@ s32 cellSysmoduleIsLoaded(u16 id)
     if (SYSMOD_UNLIKELY(sysmodule_log_verbose()))
         sysmodule_log_is_loaded(id);
 
-    const int slot = sysmodule_slot(id);
-    if (SYSMOD_UNLIKELY(slot < 0))
+    u32 word;
+    const u32 bit = sysmodule_lookup(id, &word);
+    if (SYSMOD_UNLIKELY(!bit))
         return CELL_SYSMODULE_ERROR_UNKNOWN;
 
-    return sysmodule_slot_loaded(slot) ? CELL_OK : CELL_SYSMODULE_ERROR_UNLOADED;
+    return (sysmodule_load_acq32(&s_module_loaded_bits[word]) & bit)
+         ? CELL_OK : CELL_SYSMODULE_ERROR_UNLOADED;
 }

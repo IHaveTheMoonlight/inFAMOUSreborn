@@ -81,6 +81,14 @@ static size_t game_copy_path(char* dst, size_t cap,
     return pos;
 }
 
+static inline void game_copy_str(char* dst, size_t cap, const char* src)
+{
+    if (!cap) return;
+    size_t n = strnlen(src, cap - 1);
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
 #ifdef _WIN32
 #  include <windows.h>
 #  include <direct.h>
@@ -450,29 +458,19 @@ void cellGame_init_from_paramsfo(const char* sfo_path)
     };
     unsigned mask = sfo_read_multi(sfo_path, reqs, 5u);
     if ((mask & (1u << 0)) && tid[0]) {
-        size_t n = strnlen(tid, sizeof(s_title_id) - 1);
-        memcpy(s_title_id, tid, n);
-        s_title_id[n] = '\0';
+        game_copy_str(s_title_id, sizeof(s_title_id), tid);
         game_log_sfo_title(sfo_path, s_title_id);
     } else {
         game_log_sfo_missing(sfo_path, s_title_id);
     }
-    if ((mask & (1u << 1)) && title[0]) {
-        size_t n = strnlen(title, sizeof(s_title) - 1);
-        memcpy(s_title, title, n); s_title[n] = '\0';
-    }
-    if ((mask & (1u << 2)) && ver[0]) {
-        size_t n = strnlen(ver, sizeof(s_version) - 1);
-        memcpy(s_version, ver, n); s_version[n] = '\0';
-    }
-    if ((mask & (1u << 3)) && sysver[0]) {
-        size_t n = strnlen(sysver, sizeof(s_system_ver) - 1);
-        memcpy(s_system_ver, sysver, n); s_system_ver[n] = '\0';
-    }
-    if ((mask & (1u << 4)) && appver[0]) {
-        size_t n = strnlen(appver, sizeof(s_app_ver) - 1);
-        memcpy(s_app_ver, appver, n); s_app_ver[n] = '\0';
-    }
+    if ((mask & (1u << 1)) && title[0])
+        game_copy_str(s_title, sizeof(s_title), title);
+    if ((mask & (1u << 2)) && ver[0])
+        game_copy_str(s_version, sizeof(s_version), ver);
+    if ((mask & (1u << 3)) && sysver[0])
+        game_copy_str(s_system_ver, sizeof(s_system_ver), sysver);
+    if ((mask & (1u << 4)) && appver[0])
+        game_copy_str(s_app_ver, sizeof(s_app_ver), appver);
 }
 
 /* Central title-id accessor so other modules (cellSysutil etc.) don't hardcode it. */
@@ -560,6 +558,7 @@ s32 cellGameContentPermit(char* contentInfoPath, char* usrdirPath)
     if (GAME_UNLIKELY(game_log_verbose()))
         game_log_content_permit(s_check_is_disc);
 
+    size_t clen = 0;
     if (!s_check_is_disc) {
         /* Ensure directories exist. IMPORTANT: also create them at the SAME host
          * location the VFS (ppu_fs.cpp host_path) maps /dev_hdd0/game/<title>/ to,
@@ -567,15 +566,16 @@ s32 cellGameContentPermit(char* contentInfoPath, char* usrdirPath)
          * ./gamedata/dev_hdd0/game/... which cellFs never looks at, so a game that
          * polls cellFsStat for its game-data USRDIR (LBP's boot bringup stage) stalls
          * forever and exits. Create it where cellFs will actually find it. */
+        clen = strlen(s_check_dir);
         ensure_dirs(s_content_info_path);
         ensure_dirs(s_usrdir_path);
         {
-            extern const char* ppu_vfs_root;
+            const char* vroot = ppu_vfs_root ? ppu_vfs_root : ".";
             char vpath[CELL_GAME_PATH_MAX];
             size_t vlen = game_copy_path(vpath, sizeof vpath,
-                                         ppu_vfs_root, strlen(ppu_vfs_root),
+                                         vroot, strlen(vroot),
                                          "/game/", 6,
-                                         s_check_dir, strlen(s_check_dir));
+                                         s_check_dir, clen);
             game_copy_path(vpath + vlen, sizeof(vpath) - vlen,
                            "/USRDIR", 7, NULL, 0, NULL, 0);
             ensure_dirs(vpath);
@@ -593,7 +593,7 @@ s32 cellGameContentPermit(char* contentInfoPath, char* usrdirPath)
             memcpy(vm_base + cip_ea, k_disc_cip, sizeof(k_disc_cip));
         } else {
             game_copy_path((char*)(vm_base + cip_ea), CELL_GAME_PATH_MAX,
-                           "/dev_hdd0/game/", 15, s_check_dir, strlen(s_check_dir), NULL, 0);
+                           "/dev_hdd0/game/", 15, s_check_dir, clen, NULL, 0);
         }
     }
     if (usr_ea) {
@@ -602,7 +602,7 @@ s32 cellGameContentPermit(char* contentInfoPath, char* usrdirPath)
             memcpy(vm_base + usr_ea, k_disc_usr, sizeof(k_disc_usr));
         } else {
             game_copy_path((char*)(vm_base + usr_ea), CELL_GAME_PATH_MAX,
-                           "/dev_hdd0/game/", 15, s_check_dir, strlen(s_check_dir), "/USRDIR", 7);
+                           "/dev_hdd0/game/", 15, s_check_dir, clen, "/USRDIR", 7);
         }
     }
 
@@ -715,15 +715,18 @@ static s32 gamedata_stat_callback(const char* tag, u32 version, uint32_t dir_ea,
     /* CellGameDataStatGet (offsets per SDK, RPCS3-verified). */
     vm_write32(get + 0x000, (u32)content_free_kb());
     vm_write32(get + 0x004, is_new_data);                            /* isNewData = 0 (data exists) */
-    snprintf((char*)(vm_base + get + 0x008), 96, "/dev_hdd0/game/%s", dir);          /* contentInfoPath */
-    snprintf((char*)(vm_base + get + 0x427), 96, "/dev_hdd0/game/%s/USRDIR", dir);   /* gameDataPath */
+    size_t dlen = strlen(dir);
+    game_copy_path((char*)(vm_base + get + 0x008), 96,
+                   "/dev_hdd0/game/", 15, dir, dlen, NULL, 0);          /* contentInfoPath */
+    game_copy_path((char*)(vm_base + get + 0x427), 96,
+                   "/dev_hdd0/game/", 15, dir, dlen, "/USRDIR", 7);    /* gameDataPath */
     vm_write32(get + 0xB9C, 0xFFFFFFFFu);                  /* sizeKB = NOTCALC (-1) */
     vm_write32(get + 0xBA0, 0);                            /* sysSizeKB */
     /* getParam (CellGameDataSystemFileParam @0x860): title / titleId / dataVersion / attribute. */
     uint32_t gp = get + 0x860;
-    snprintf((char*)(vm_base + gp + 0x000), 128, "%.127s", s_title);
-    snprintf((char*)(vm_base + gp + 0xA80), 10,  "%.9s",  dir);        /* titleId = dir (e.g. BLUS30443) */
-    snprintf((char*)(vm_base + gp + 0xA8C), 6,   "%.5s",  s_app_ver);  /* dataVersion */
+    game_copy_str((char*)(vm_base + gp + 0x000), 128, s_title);
+    game_copy_str((char*)(vm_base + gp + 0xA80), 10,  dir);            /* titleId = dir (e.g. BLUS30443) */
+    game_copy_str((char*)(vm_base + gp + 0xA8C), 6,   s_app_ver);      /* dataVersion */
     vm_write32(gp + 0xA98, 0);                                      /* attribute = CELL_GAMEDATA_ATTR_NORMAL */
 
     /* StatSet left zeroed (setParam = NULL: callback chooses whether to modify). */
@@ -849,9 +852,7 @@ s32 cellGameSetParamString(s32 id, const char* buf)
             return CELL_OK;
         }
     }
-    size_t n = strnlen(src, cap - 1);
-    memcpy(dst, src, n);
-    dst[n] = '\0';
+    game_copy_str(dst, cap, src);
     game_log_set_param(id, dst);
     return CELL_OK;
 }
@@ -932,9 +933,7 @@ s32 cellGameGetParamString(s32 id, char* buf, u32 bufsize)
             break;
         }
     }
-    size_t len = strnlen(src, (size_t)bufsize - 1u);
-    memcpy(hbuf, src, len);
-    hbuf[len] = '\0';
+    game_copy_str(hbuf, (size_t)bufsize, src);
     return CELL_OK;
 }
 
@@ -1007,9 +1006,12 @@ static GAME_NOINLINE void game_log_delete_game_data_safety(void)
 
 s32 cellGameDeleteGameData(const char* dirName)
 {
-    game_log_delete_game_data(dirName);
+    /* dirName is a GUEST address, like DataCheck/ContentErrorDialog's. */
+    uint32_t dir_ea = (uint32_t)(uintptr_t)dirName;
+    const char* dir = (dir_ea && vm_base) ? (const char*)(vm_base + dir_ea) : "<null>";
+    game_log_delete_game_data(dir);
 
-    if (!dirName)
+    if (!dir_ea || !vm_base)
         return CELL_GAME_ERROR_PARAM;
 
     /* We won't recursively delete host directories for safety.
@@ -1051,7 +1053,10 @@ s32 cellGameGetLocalWebContentPath(char* path)
     if (!path)
         return CELL_GAME_ERROR_PARAM;
 
-    game_copy_path(GUEST_PTR(path, char*), CELL_GAME_PATH_MAX,
+    uint32_t path_ea = (uint32_t)(uintptr_t)path;
+    if (!vm_base)
+        return CELL_GAME_ERROR_PARAM;
+    game_copy_path((char*)(vm_base + path_ea), CELL_GAME_PATH_MAX,
                    "/dev_hdd0/game/", 15, s_title_id, strlen(s_title_id),
                    "/USRDIR/web", 11);
 

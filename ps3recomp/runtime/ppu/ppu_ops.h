@@ -33,6 +33,12 @@
 #  define PPU_OPS_SSSE3 0
 #endif
 
+#if defined(__SSE4_1__) || defined(__AVX__) || defined(__AVX2__)
+#  define PPU_OPS_SSE41 1
+#else
+#  define PPU_OPS_SSE41 0
+#endif
+
 #if defined(__BMI2__)
 #  define PPU_OPS_BMI2 1
 #else
@@ -60,7 +66,7 @@
 #if PPU_OPS_NEON
 #  include <arm_neon.h>
 #endif
-#if PPU_OPS_SSE2 || PPU_OPS_SSSE3 || PPU_OPS_BMI2 || PPU_OPS_LZCNT
+#if PPU_OPS_SSE2 || PPU_OPS_SSSE3 || PPU_OPS_SSE41 || PPU_OPS_BMI2 || PPU_OPS_LZCNT
 #  include <immintrin.h>
 #elif defined(_MSC_VER) && !defined(__clang__) && !defined(__GNUC__)
 #  include <intrin.h>
@@ -927,8 +933,23 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
 } while(0)
 #endif
 
-/* Vector permute (SSSE3: 6 ops, zero stack spill, zero blendv/cmpgt) */
-#if PPU_OPS_SSSE3
+/* Vector permute (SSSE3: 6 ops, zero stack spill, zero blendv/cmpgt).
+ * On SSE4.1/AVX2 the blend form uses two splat masks instead of three: the
+ * low 4 control bits index both tables and bit 4 selects the table.  The
+ * 16-bit shift moves each byte's bit 4 to its bit 7, which blendv reads;
+ * the mask discards the shifted cross-byte bits. */
+#if PPU_OPS_SSE41
+#define PPU_VPERM(ctx, vd, va, vb, vc) do {                        \
+    __m128i _a   = _mm_load_si128((const __m128i*)&(ctx)->vr[va]); \
+    __m128i _b   = _mm_load_si128((const __m128i*)&(ctx)->vr[vb]); \
+    __m128i _c   = _mm_load_si128((const __m128i*)&(ctx)->vr[vc]); \
+    __m128i _idx = _mm_and_si128(_c, _mm_set1_epi8(0x0F));         \
+    __m128i _pa  = _mm_shuffle_epi8(_a, _idx);                     \
+    __m128i _pb  = _mm_shuffle_epi8(_b, _idx);                     \
+    __m128i _sel = _mm_and_si128(_mm_slli_epi16(_c, 3), _mm_set1_epi8((char)0x80)); \
+    _mm_store_si128((__m128i*)&(ctx)->vr[vd], _mm_blendv_epi8(_pa, _pb, _sel)); \
+} while(0)
+#elif PPU_OPS_SSSE3
 #define PPU_VPERM(ctx, vd, va, vb, vc) do {                        \
     __m128i _a   = _mm_load_si128((const __m128i*)&(ctx)->vr[va]); \
     __m128i _b   = _mm_load_si128((const __m128i*)&(ctx)->vr[vb]); \

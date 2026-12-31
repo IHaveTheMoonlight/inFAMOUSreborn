@@ -81,7 +81,11 @@ typedef struct ppu__v16_tmp { uint64_t lo, hi; } __attribute__((aligned(16))) pp
 static PPU_V243_FORCEINLINE int ppu__v243a_pick(void) {
     int s = g_v243a_sel;
     if (PPU_V243_LIKELY(s == 3)) return 1;   /* default: lean always, no g_ab_phase load */
-    return s > 0 && (g_ab_phase & 1) == s - 1;
+    /* s in {1,2} selects the even/odd phase twin; every other value is off
+     * (-1/0) or invalid.  The unsigned range test folds the old s>0 guard
+     * into the phase-api compare and avoids a second branch. */
+    uint32_t k = (uint32_t)(s - 1);
+    return k < 2u && (g_ab_phase & 1) == (int)k;
 }
 #define V243A_PICK() ppu__v243a_pick()
 static PPU_V243_FORCEINLINE uint8_t ppu__ld8L(uint8_t* b, uint32_t x) { return b[x]; }

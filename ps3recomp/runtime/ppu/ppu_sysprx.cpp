@@ -543,12 +543,16 @@ static struct LwmSlot* lwm_slot(uint32_t addr)
  * never freed, moved, or reassigned). 64 entries (1 KB) stay L1D-resident with zero sharing. */
 struct LwmCacheEnt { uint32_t addr; struct LwmSlot* sl; };
 alignas(64) static thread_local LwmCacheEnt g_lwm_tls_cache[64];
-/* Pure L1 hit test: returns nullptr on a miss (stored sl is never null). */
-static LWM_FORCEINLINE struct LwmSlot* lwm_tls_lookup(uint32_t addr)
+/* Pure L1 hit test (caller guarantees addr != 0; a matching entry always has a
+ * non-null slot because lwm_slot_fast only stores successful lookups). */
+static LWM_FORCEINLINE int lwm_tls_hit(uint32_t addr, struct LwmSlot** out)
 {
-    if (!addr) return nullptr;
     const LwmCacheEnt& ce = g_lwm_tls_cache[(addr * 2654435761u) >> 26];
-    return __builtin_expect(ce.addr == addr, 1) ? ce.sl : nullptr;
+    if (__builtin_expect(ce.addr == addr, 1)) {
+        *out = ce.sl;
+        return 1;
+    }
+    return 0;
 }
 static inline struct LwmSlot* lwm_slot_fast(uint32_t addr)
 {
@@ -829,41 +833,51 @@ extern "C" void hle_sys_lwmutex_lock_fast(ppu_context* ctx)
         lwm_lock_no_slot_end(ctx, lwm, self);
         return;
     }
-    struct LwmSlot* sl = lwm_tls_lookup(lwm);
-    if (__builtin_expect(!sl, 0)) {
+    struct LwmSlot* sl;
+    if (__builtin_expect(!lwm_tls_hit(lwm, &sl), 0)) {
         lwm_lock_cache_miss(ctx, lwm, self);
         return;
     }
     lwm_lock_with_slot(ctx, lwm, self, sl);
 }
-static void sys_lwmutex_trylock(ppu_context* ctx)
+/* Cold tails for sys_lwmutex_trylock: the uncontended fast path stays a
+ * frame-free leaf with only the CAS + guest pair store inlined. */
+LWM_NOINLINE static void lwm_trylock_contended(ppu_context* ctx, uint32_t lwm, uint32_t self)
+{
+    if (lwm_vm_read32(lwm + LWM_OWNER) == self) {
+        const uint32_t recur = lwm_vm_read32(lwm + LWM_RECUR);
+        if (recur > 0u) {
+            lwm_vm_write32(lwm + LWM_RECUR, recur + 1u);
+            ctx->gpr[3] = 0;
+            return;
+        }
+    }
+    ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000Bu;   /* EBUSY */
+}
+static LWM_FORCEINLINE void lwm_trylock_with_slot(ppu_context* ctx, uint32_t lwm,
+                                                  uint32_t self, struct LwmSlot* sl)
+{
+    if (__builtin_expect(lwm_word_trylock(sl), 1)) {
+        if (__builtin_expect(lwm_vm_write_pair_try(lwm, self, 1u), 1)) {
+            ctx->gpr[3] = 0;
+            return;
+        }
+        lwm_lock_pair_slow_end(ctx, lwm, self);
+        return;
+    }
+    lwm_trylock_contended(ctx, lwm, self);
+}
+LWM_NOINLINE static void lwm_trylock_cache_miss(ppu_context* ctx, uint32_t lwm, uint32_t self)
+{
+    struct LwmSlot* sl = lwm_slot_fast(lwm);
+    if (!sl) { lwm_lock_no_slot_end(ctx, lwm, self); return; }
+    lwm_trylock_with_slot(ctx, lwm, self, sl);
+}
+LWM_NOINLINE static void sys_lwmutex_trylock_slow(ppu_context* ctx)
 {
     const uint32_t lwm  = (uint32_t)ctx->gpr[3];
     const uint32_t self = LWM_SELF(ctx);
 #if 1 /* lwmutex/lwcond: real on every host (win32_compat.h shims the Win32 sync API off Windows) */
-    if (__builtin_expect(__atomic_load_n(&g_lwm_cfg.fast_plain, __ATOMIC_ACQUIRE) == 1, 1)) {
-        struct LwmSlot* sl = lwm_slot_fast(lwm);
-        if (__builtin_expect(!sl, 0)) {
-            lwm_vm_write_pair(lwm, self, 1u);
-            ctx->gpr[3] = 0;
-            return;
-        }
-        if (__builtin_expect(lwm_word_trylock(sl), 1)) {
-            lwm_vm_write_pair(lwm, self, 1u);
-            ctx->gpr[3] = 0;
-            return;
-        }
-        if (lwm_vm_read32(lwm + LWM_OWNER) == self) {
-            const uint32_t recur = lwm_vm_read32(lwm + LWM_RECUR);
-            if (recur > 0u) {
-                lwm_vm_write32(lwm + LWM_RECUR, recur + 1u);
-                ctx->gpr[3] = 0;
-                return;
-            }
-        }
-        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000Bu;   /* EBUSY */
-        return;
-    }
     lwm_cfg_ensure();
     struct LwmSlot* sl = lwm_slot_fast(lwm); HANDLE s = sl ? sl->sem : nullptr;
     if (sl && (g_lwm_cfg.fast || s)) {
@@ -878,6 +892,21 @@ static void sys_lwmutex_trylock(ppu_context* ctx)
 #endif
     lwm_vm_write_pair(lwm, self, 1u);
     ctx->gpr[3] = 0;
+}
+static void sys_lwmutex_trylock(ppu_context* ctx)
+{
+    if (__builtin_expect(__atomic_load_n(&g_lwm_cfg.fast_plain, __ATOMIC_ACQUIRE) != 1, 0)) {
+        sys_lwmutex_trylock_slow(ctx);
+        return;
+    }
+    const uint32_t lwm  = (uint32_t)ctx->gpr[3];
+    const uint32_t self = LWM_SELF(ctx);
+    struct LwmSlot* sl = nullptr;
+    if (__builtin_expect(lwm == 0u || !lwm_tls_hit(lwm, &sl), 0)) {
+        lwm_trylock_cache_miss(ctx, lwm, self);
+        return;
+    }
+    lwm_trylock_with_slot(ctx, lwm, self, sl);
 }
 LWM_NOINLINE static void lwm_trace_release(ppu_context* ctx, struct LwmSlot* sl, uint32_t lwm)
 {
@@ -989,8 +1018,8 @@ extern "C" void hle_sys_lwmutex_unlock_fast(ppu_context* ctx)
     }
     const uint32_t lwm = (uint32_t)ctx->gpr[3];
     /* Start the slot cache lookup before guest memory accesses so OoO overlaps them. */
-    struct LwmSlot* sl = lwm_tls_lookup(lwm);
-    if (__builtin_expect(lwm != 0u && sl == nullptr, 0)) {
+    struct LwmSlot* sl = nullptr;
+    if (lwm != 0u && __builtin_expect(!lwm_tls_hit(lwm, &sl), 0)) {
         lwm_unlock_cache_miss(ctx, lwm);
         return;
     }
@@ -1979,11 +2008,27 @@ static inline uint32_t spin_owner_idx(uint32_t ea)
 {
     return (ea * 2654435761u) >> 26;
 }
-static inline void spin_note_acquire(uint32_t ea)
+/* Cache the host tid per thread so the hot spinlock paths pay a TLS load and
+ * not a syscall/slow-call frame; first-touch lookup is outlined. */
+static thread_local DWORD s_spin_tid = 0;
+LWM_NOINLINE static void spin_note_acquire_slow(uint32_t ea)
 {
+    const DWORD tid = GetCurrentThreadId();
+    s_spin_tid = tid;
     const uint32_t idx = spin_owner_idx(ea);
     __atomic_store_n(&s_spin_owner[idx].ea, ea, __ATOMIC_RELAXED);
-    __atomic_store_n(&s_spin_owner[idx].tid, (unsigned long)GetCurrentThreadId(), __ATOMIC_RELAXED);
+    __atomic_store_n(&s_spin_owner[idx].tid, (unsigned long)tid, __ATOMIC_RELAXED);
+}
+static inline void spin_note_acquire(uint32_t ea)
+{
+    const DWORD tid = s_spin_tid;
+    if (__builtin_expect(tid == 0, 0)) {
+        spin_note_acquire_slow(ea);
+        return;
+    }
+    const uint32_t idx = spin_owner_idx(ea);
+    __atomic_store_n(&s_spin_owner[idx].ea, ea, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_spin_owner[idx].tid, (unsigned long)tid, __ATOMIC_RELAXED);
 }
 static inline void spin_note_release(uint32_t ea)
 {
@@ -2033,10 +2078,10 @@ static void sys_spinlock_trylock(ppu_context* ctx)
 {
     uint32_t ea = (uint32_t)ctx->gpr[3];
     int got = (ea && spin_try(ea));
-    if (got) spin_note_acquire(ea);
     ctx->gpr[3] = got
                 ? 0                                            /* CELL_OK */
                 : (uint64_t)(int64_t)(int32_t)0x8001000Au;     /* EBUSY   */
+    if (got) spin_note_acquire(ea);
 }
 
 static void sys_spinlock_unlock(ppu_context* ctx)

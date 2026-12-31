@@ -57,8 +57,10 @@ static __forceinline void lv2_atom_store_rel32(volatile int32_t* p, int32_t v) {
 #endif
 #if defined(_MSC_VER)
 #  define LV2_NOINLINE __declspec(noinline)
+#  define LV2_THREAD_LOCAL __declspec(thread)
 #else
 #  define LV2_NOINLINE __attribute__((noinline))
+#  define LV2_THREAD_LOCAL _Thread_local
 #endif
 #include "lv2_syscall_table.h"
 #include "sys_ppu_thread.h"
@@ -219,6 +221,143 @@ static const char* spu_dump_import_dir(void)
     return dir;
 }
 
+/* Outlined diagnostics for sys_tty_write: TTY_BT / YDKJ_CRIBT / YDKJ_ASSERTBT /
+ * POOLTRACE / FLOW_PSSGTRACE hooks keep their 512-byte scratch buffers and stack
+ * canary out of the normal tty write path. */
+static LV2_NOINLINE void sys_tty_write_diag(ppu_context* ctx, uint32_t buf_ea, uint32_t len)
+{
+    /* TTY_BT=<substring>: dump the guest LR back-chain whenever the title
+     * prints a line containing it. The two hooks below do exactly this for
+     * one hardcoded string each, which only ever helped the title they were
+     * written for. A title's own error message is the cheapest breakpoint
+     * there is -- it fires exactly when the thing went wrong, in the thread
+     * it went wrong on -- so make it a knob rather than an edit.
+     *
+     * Virtua Fighter 5: TTY_BT="Command Buffer Overflow" names the AMGL
+     * function whose free-space check is failing. */
+    { static const char* pat = (const char*)1;
+      if (pat == (const char*)1) pat = getenv("TTY_BT");
+      if (pat && *pat && len < 4096) {
+          char tmp[512]; uint32_t n = len < 511 ? len : 511;
+          memcpy(tmp, vm_base + buf_ea, n); tmp[n] = 0;
+          if (strstr(tmp, pat)) {
+              static int _n = 0;
+              if ((_n < 4 && _n++ < 4)) {
+                  uint32_t sp = (uint32_t)ctx->gpr[1];
+                  fprintf(stderr, "[TTY_BT] \"%.70s\" tid=%llu cia=0x%08X lr=0x%08X chain:",
+                          tmp, (unsigned long long)ctx->thread_id,
+                          (uint32_t)ctx->cia, (uint32_t)ctx->lr);
+                  for (int i = 0; i < 24 && sp && sp < 0x10000000u; i++) {
+                      uint32_t nsp; memcpy(&nsp, vm_base + sp, 4);
+                      nsp = ((nsp>>24)&0xFF)|((nsp>>8)&0xFF00)|((nsp<<8)&0xFF0000)|((nsp<<24)&0xFF000000);
+                      if (nsp <= sp || nsp >= 0x10000000u) break;
+                      uint32_t lr; memcpy(&lr, vm_base + nsp + 0x10, 4);
+                      lr = ((lr>>24)&0xFF)|((lr>>8)&0xFF00)|((lr<<8)&0xFF0000)|((lr<<24)&0xFF000000);
+                      fprintf(stderr, " %08X", lr); sp = nsp;
+                  }
+                  fprintf(stderr, "\n"); fflush(stderr);
+              }
+          }
+      } }
+
+    /* CRI error back-chain (YDKJ_CRIBT=1): dump the guest LR chain when a CRI
+     * null-pointer / criFs error is printed, to locate the failing call. */
+    { int diag = tty_diag_flags();
+      if (LV2_UNLIKELY((diag & 1) && len < 4096)) {
+        static int _cb = 0;
+        if (_cb < 4) {
+          char tmp[256]; uint32_t n = len < 255 ? len : 255;
+          memcpy(tmp, vm_base + buf_ea, n); tmp[n] = 0;
+          if (strstr(tmp, "NULL pointer") || strstr(tmp, "E2004090") || strstr(tmp, "CRICRS")) {
+              if (_cb < 4 && _cb++ < 4) {
+                  uint32_t sp = (uint32_t)ctx->gpr[1];
+                  fprintf(stderr, "[CRIBT] \"%.60s\" cia=0x%08X lr=0x%08X chain:", tmp,
+                          (uint32_t)ctx->cia, (uint32_t)ctx->lr);
+                  for (int i = 0; i < 24 && sp && sp < 0x10000000u; i++) {
+                      uint32_t nsp; memcpy(&nsp, vm_base + sp, 4);
+                      nsp = LV2_BSWAP32(nsp);
+                      if (nsp <= sp || nsp >= 0x10000000u) break;
+                      uint32_t lr; memcpy(&lr, vm_base + nsp + 0x10, 4);
+                      lr = LV2_BSWAP32(lr);
+                      fprintf(stderr, " %08X", lr); sp = nsp;
+                  }
+                  fprintf(stderr, "\n"); fflush(stderr);
+              }
+          }
+        }
+      }
+    /* YDKJ_ASSERTBT: the libspurs _cellSpursIsLaunchedFromTuner assertion (which
+     * aborts the SPURS task subsystem) prints through here. Dump the guest LR +
+     * back-chain to locate the asserting function so it can be suppressed. */
+      if (LV2_UNLIKELY((diag & 2) && len < 4096)) {
+        static int _ab = 0;
+        if (_ab < 4) {
+          char tmp[256]; uint32_t n = len < 255 ? len : 255;
+          memcpy(tmp, vm_base + buf_ea, n); tmp[n] = 0;
+          if (strstr(tmp, "ASSERT") || strstr(tmp, "Tuner") || strstr(tmp, "usertrace") ||
+              strstr(tmp, "libspurs")) {
+              if (_ab < 4 && _ab++ < 4) {
+                  uint32_t sp = (uint32_t)ctx->gpr[1];
+                  fprintf(stderr, "\n[ASSERTBT] \"%.70s\" cia=0x%08X lr=0x%08X chain:", tmp,
+                          (uint32_t)ctx->cia, (uint32_t)ctx->lr);
+                  for (int i = 0; i < 28 && sp && sp < 0x10000000u; i++) {
+                      uint32_t nsp; memcpy(&nsp, vm_base + sp, 4);
+                      nsp = LV2_BSWAP32(nsp);
+                      if (nsp <= sp || nsp >= 0x10000000u) break;
+                      uint32_t lr; memcpy(&lr, vm_base + nsp + 0x10, 4);
+                      lr = LV2_BSWAP32(lr);
+                      fprintf(stderr, " %08X", lr); sp = nsp;
+                  }
+                  fprintf(stderr, "\n"); fflush(stderr);
+              }
+          }
+        }
+      }
+    /* POOL CORRUPTION TRACE: when the game's debug allocator reports a bad
+     * block / wrong pool / zeroed sentinel, dump the host call chain (resolved
+     * to guest funcs) to find who passed/corrupted the block. */
+      { static int _pn = 0;
+        if (_pn < 3 && len < 4096) {
+            char ptmp[256]; uint32_t pn = len < 255 ? len : 255;
+            memcpy(ptmp, vm_base + buf_ea, pn); ptmp[pn] = 0;
+            if (strstr(ptmp, "Pool possibly") || strstr(ptmp, "Bad signature") ||
+                strstr(ptmp, "double-deallocate") ||
+                strstr(ptmp, "out of memory on request")) {
+                extern void ppu_log_host_chain(const char*);
+                if (_pn < 3 && _pn++ < 3) { fprintf(stderr, "[POOLTRACE] %.90s\n", ptmp); ppu_log_host_chain("pool-corrupt"); }
+            }
+        } }
+    /* DIAGNOSTIC (FLOW_PSSGTRACE=1): when the title logs a PhyreEngine
+     * init failure, dump the guest back-chain so we can locate the failing
+     * function (the message itself goes through here, not _sys_printf). */
+      if (LV2_UNLIKELY((diag & 4) && len < 4096)) {
+        char tmp[256]; uint32_t n = len < 255 ? len : 255;
+        memcpy(tmp, vm_base + buf_ea, n); tmp[n] = 0;
+        /* The PhyreEngine failure message is written in fragments, so no
+         * single buffer holds "PSSG". Dump the back-chain for any fragment
+         * carrying init/error/Phyre keywords. */
+        if (strstr(tmp, "PSSG") || strstr(tmp, "Init") || strstr(tmp, "App") ||
+            strstr(tmp, "fail") || strstr(tmp, "Error") || strstr(tmp, "rror") ||
+            strstr(tmp, "PSpu") || strstr(tmp, "ation") || strstr(tmp, "Mystery")) {
+            uint32_t sp = (uint32_t)ctx->gpr[1];
+            fprintf(stderr, "[pssg-bt] tty_write \"%.50s\" lr=0x%08X\n", tmp, (uint32_t)ctx->lr);
+            /* The back-chain below is unreliable under the DRAIN/fragment
+             * model (LR slots read 0); the host-backtrace mapper is not. */
+            { extern void ppu_guest_callstack(const char*); ppu_guest_callstack("tty"); }
+            for (int i = 0; i < 28 && sp && sp < 0x10000000u; i++) {
+                uint32_t nsp; memcpy(&nsp, vm_base + sp, 4);
+                nsp = LV2_BSWAP32(nsp);
+                if (nsp <= sp || nsp >= 0x10000000u) break;
+                uint32_t lr; memcpy(&lr, vm_base + nsp + 0x10, 4);
+                lr = LV2_BSWAP32(lr);
+                fprintf(stderr, "[pssg-bt]   #%d lr=0x%08X\n", i, lr);
+                sp = nsp;
+            }
+            fflush(stderr);
+        }
+      } }
+}
+
 static int64_t sys_tty_write(ppu_context* ctx)
 {
     /* s32 sys_tty_write(s32 ch, const void* buf, u32 len, u32* pwritelen) */
@@ -233,136 +372,7 @@ static int64_t sys_tty_write(ppu_context* ctx)
         /* Write guest string data to host stderr */
         fwrite(vm_base + buf_ea, 1, len, stderr);
         fflush(stderr);
-        /* TTY_BT=<substring>: dump the guest LR back-chain whenever the title
-         * prints a line containing it. The two hooks below do exactly this for
-         * one hardcoded string each, which only ever helped the title they were
-         * written for. A title's own error message is the cheapest breakpoint
-         * there is -- it fires exactly when the thing went wrong, in the thread
-         * it went wrong on -- so make it a knob rather than an edit.
-         *
-         * Virtua Fighter 5: TTY_BT="Command Buffer Overflow" names the AMGL
-         * function whose free-space check is failing. */
-        { static const char* pat = (const char*)1;
-          if (pat == (const char*)1) pat = getenv("TTY_BT");
-          if (pat && *pat && len < 4096) {
-              char tmp[512]; uint32_t n = len < 511 ? len : 511;
-              memcpy(tmp, vm_base + buf_ea, n); tmp[n] = 0;
-              if (strstr(tmp, pat)) {
-                  static int _n = 0;
-                  if ((_n < 4 && _n++ < 4)) {
-                      uint32_t sp = (uint32_t)ctx->gpr[1];
-                      fprintf(stderr, "[TTY_BT] \"%.70s\" tid=%llu cia=0x%08X lr=0x%08X chain:",
-                              tmp, (unsigned long long)ctx->thread_id,
-                              (uint32_t)ctx->cia, (uint32_t)ctx->lr);
-                      for (int i = 0; i < 24 && sp && sp < 0x10000000u; i++) {
-                          uint32_t nsp; memcpy(&nsp, vm_base + sp, 4);
-                          nsp = ((nsp>>24)&0xFF)|((nsp>>8)&0xFF00)|((nsp<<8)&0xFF0000)|((nsp<<24)&0xFF000000);
-                          if (nsp <= sp || nsp >= 0x10000000u) break;
-                          uint32_t lr; memcpy(&lr, vm_base + nsp + 0x10, 4);
-                          lr = ((lr>>24)&0xFF)|((lr>>8)&0xFF00)|((lr<<8)&0xFF0000)|((lr<<24)&0xFF000000);
-                          fprintf(stderr, " %08X", lr); sp = nsp;
-                      }
-                      fprintf(stderr, "\n"); fflush(stderr);
-                  }
-              }
-          } }
-
-        /* CRI error back-chain (YDKJ_CRIBT=1): dump the guest LR chain when a CRI
-         * null-pointer / criFs error is printed, to locate the failing call. */
-        { int diag = tty_diag_flags();
-          if (LV2_UNLIKELY((diag & 1) && len < 4096)) {
-            static int _cb = 0;
-            if (_cb < 4) {
-              char tmp[256]; uint32_t n = len < 255 ? len : 255;
-              memcpy(tmp, vm_base + buf_ea, n); tmp[n] = 0;
-              if (strstr(tmp, "NULL pointer") || strstr(tmp, "E2004090") || strstr(tmp, "CRICRS")) {
-                  if (_cb < 4 && _cb++ < 4) {
-                      uint32_t sp = (uint32_t)ctx->gpr[1];
-                      fprintf(stderr, "[CRIBT] \"%.60s\" cia=0x%08X lr=0x%08X chain:", tmp,
-                              (uint32_t)ctx->cia, (uint32_t)ctx->lr);
-                      for (int i = 0; i < 24 && sp && sp < 0x10000000u; i++) {
-                          uint32_t nsp; memcpy(&nsp, vm_base + sp, 4);
-                          nsp = LV2_BSWAP32(nsp);
-                          if (nsp <= sp || nsp >= 0x10000000u) break;
-                          uint32_t lr; memcpy(&lr, vm_base + nsp + 0x10, 4);
-                          lr = LV2_BSWAP32(lr);
-                          fprintf(stderr, " %08X", lr); sp = nsp;
-                      }
-                      fprintf(stderr, "\n"); fflush(stderr);
-                  }
-              }
-            }
-          }
-        /* YDKJ_ASSERTBT: the libspurs _cellSpursIsLaunchedFromTuner assertion (which
-         * aborts the SPURS task subsystem) prints through here. Dump the guest LR +
-         * back-chain to locate the asserting function so it can be suppressed. */
-          if (LV2_UNLIKELY((diag & 2) && len < 4096)) {
-            static int _ab = 0;
-            if (_ab < 4) {
-              char tmp[256]; uint32_t n = len < 255 ? len : 255;
-              memcpy(tmp, vm_base + buf_ea, n); tmp[n] = 0;
-              if (strstr(tmp, "ASSERT") || strstr(tmp, "Tuner") || strstr(tmp, "usertrace") ||
-                  strstr(tmp, "libspurs")) {
-                  if (_ab < 4 && _ab++ < 4) {
-                      uint32_t sp = (uint32_t)ctx->gpr[1];
-                      fprintf(stderr, "\n[ASSERTBT] \"%.70s\" cia=0x%08X lr=0x%08X chain:", tmp,
-                              (uint32_t)ctx->cia, (uint32_t)ctx->lr);
-                      for (int i = 0; i < 28 && sp && sp < 0x10000000u; i++) {
-                          uint32_t nsp; memcpy(&nsp, vm_base + sp, 4);
-                          nsp = LV2_BSWAP32(nsp);
-                          if (nsp <= sp || nsp >= 0x10000000u) break;
-                          uint32_t lr; memcpy(&lr, vm_base + nsp + 0x10, 4);
-                          lr = LV2_BSWAP32(lr);
-                          fprintf(stderr, " %08X", lr); sp = nsp;
-                      }
-                      fprintf(stderr, "\n"); fflush(stderr);
-                  }
-              }
-            }
-          }
-        /* POOL CORRUPTION TRACE: when the game's debug allocator reports a bad
-         * block / wrong pool / zeroed sentinel, dump the host call chain (resolved
-         * to guest funcs) to find who passed/corrupted the block. */
-          { static int _pn = 0;
-            if (_pn < 3 && len < 4096) {
-                char ptmp[256]; uint32_t pn = len < 255 ? len : 255;
-                memcpy(ptmp, vm_base + buf_ea, pn); ptmp[pn] = 0;
-                if (strstr(ptmp, "Pool possibly") || strstr(ptmp, "Bad signature") ||
-                    strstr(ptmp, "double-deallocate") ||
-                    strstr(ptmp, "out of memory on request")) {
-                    extern void ppu_log_host_chain(const char*);
-                    if (_pn < 3 && _pn++ < 3) { fprintf(stderr, "[POOLTRACE] %.90s\n", ptmp); ppu_log_host_chain("pool-corrupt"); }
-                }
-            } }
-        /* DIAGNOSTIC (FLOW_PSSGTRACE=1): when the title logs a PhyreEngine
-         * init failure, dump the guest back-chain so we can locate the failing
-         * function (the message itself goes through here, not _sys_printf). */
-          if (LV2_UNLIKELY((diag & 4) && len < 4096)) {
-            char tmp[256]; uint32_t n = len < 255 ? len : 255;
-            memcpy(tmp, vm_base + buf_ea, n); tmp[n] = 0;
-            /* The PhyreEngine failure message is written in fragments, so no
-             * single buffer holds "PSSG". Dump the back-chain for any fragment
-             * carrying init/error/Phyre keywords. */
-            if (strstr(tmp, "PSSG") || strstr(tmp, "Init") || strstr(tmp, "App") ||
-                strstr(tmp, "fail") || strstr(tmp, "Error") || strstr(tmp, "rror") ||
-                strstr(tmp, "PSpu") || strstr(tmp, "ation") || strstr(tmp, "Mystery")) {
-                uint32_t sp = (uint32_t)ctx->gpr[1];
-                fprintf(stderr, "[pssg-bt] tty_write \"%.50s\" lr=0x%08X\n", tmp, (uint32_t)ctx->lr);
-                /* The back-chain below is unreliable under the DRAIN/fragment
-                 * model (LR slots read 0); the host-backtrace mapper is not. */
-                { extern void ppu_guest_callstack(const char*); ppu_guest_callstack("tty"); }
-                for (int i = 0; i < 28 && sp && sp < 0x10000000u; i++) {
-                    uint32_t nsp; memcpy(&nsp, vm_base + sp, 4);
-                    nsp = LV2_BSWAP32(nsp);
-                    if (nsp <= sp || nsp >= 0x10000000u) break;
-                    uint32_t lr; memcpy(&lr, vm_base + nsp + 0x10, 4);
-                    lr = LV2_BSWAP32(lr);
-                    fprintf(stderr, "[pssg-bt]   #%d lr=0x%08X\n", i, lr);
-                    sp = nsp;
-                }
-                fflush(stderr);
-            }
-          } }
+        sys_tty_write_diag(ctx, buf_ea, len);
     }
 
     /* Write back the number of bytes written */
@@ -2239,9 +2249,10 @@ static LV2_NOINLINE int spu_deliver_task_exit_event(spu_context* spu, unsigned c
         uint32_t flag_id = spu_channel_read(&spu->ch_out_mbox);
         uint32_t bit = value & 0xFFFFFFu;
         if (bit < 64) {
-            /* sys_event_flag_set only consumes r3/r4; avoid a ~1.1 KB zeroing
-             * memset of the whole ppu_context on every SPU task-exit event. */
-            ppu_context call;
+            /* sys_event_flag_set only consumes r3/r4; use a per-thread scratch
+             * context so SPU task-exit events pay neither a ~1.1 KB memset nor
+             * a ~1.1 KB stack frame + canary on every delivery. */
+            static LV2_THREAD_LOCAL ppu_context call;
             call.gpr[3] = flag_id;
             call.gpr[4] = 1ull << bit;
             result = (uint32_t)sys_event_flag_set(&call);

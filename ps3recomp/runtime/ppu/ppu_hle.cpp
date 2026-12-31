@@ -1516,8 +1516,9 @@ HLE_NOINLINE static void ps3_hle_call_ent_fz(uint32_t nid, ppu_context* ctx, voi
     ps3_fz_exit(ctx, fz_sv);
 }
 
-/* Common FLOW_NOSPILL lwmutex fast path (NID checked by the caller). */
-static inline void ps3_hle_call_lwm_fast_path(uint32_t nid, ppu_context* ctx, void* ra)
+/* Common FLOW_NOSPILL lwmutex fast path (NID checked by the caller).
+ * Out of line so ps3_hle_call's dispatcher stays frameless and tail-calls it. */
+HLE_NOINLINE static void ps3_hle_call_lwm_fast_path(uint32_t nid, ppu_context* ctx, void* ra)
 {
     hle_gcm_pump_if_pending();
     ppu_prof_stamp(ctx, hle_resolve_host_cached_fast(ra));
@@ -1530,6 +1531,34 @@ static inline void ps3_hle_call_lwm_fast_path(uint32_t nid, ppu_context* ctx, vo
     } else {
         if (rec_inflight) g_hle_inflight[t] = "sys_lwmutex_unlock";
         hle_sys_lwmutex_unlock_fast(ctx);
+    }
+    if (rec_inflight) g_hle_inflight[t] = nullptr;
+}
+
+/* Hot FREEZE_DUMP=0 handler tail, out of line so ps3_hle_call stays frameless
+ * on every fast path and only pays the dispatcher's registers for a call. */
+HLE_NOINLINE static void ps3_hle_call_fast(ppu_context* ctx, void* ra, uint32_t kind,
+                                           void* fn_ptr, const char* name)
+{
+    hle_gcm_pump_if_pending();
+    ppu_prof_stamp(ctx, hle_resolve_host_cached_fast(ra));
+    const uint64_t toc = ctx->gpr[2];
+    const uint64_t sp  = ctx->gpr[1];
+    const int spill = !s_nospill;
+    if (spill) hle_vm_write64_fast(sp + 0x28, toc);
+    const unsigned t = (unsigned)ctx->thread_id;
+    const int rec_inflight = s_inflight_on && (t < PS3_HLE_INFLIGHT_MAX);
+    if (rec_inflight) g_hle_inflight[t] = name;
+    if (__builtin_expect(kind == 1u, 1)) {
+        hle_generic fn = (hle_generic)fn_ptr;
+        ctx->gpr[3] = fn(ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6],
+                         ctx->gpr[7], ctx->gpr[8], ctx->gpr[9], ctx->gpr[10]);
+    } else {
+        ((hle_ctx_fn)fn_ptr)(ctx);
+        if (__builtin_expect(kind == 3u, 0)) {
+            ctx->gpr[2] = toc;
+            if (spill) hle_vm_write64_fast(sp + 0x28, toc);
+        }
     }
     if (rec_inflight) g_hle_inflight[t] = nullptr;
 }
@@ -1567,30 +1596,10 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
         return;
     }
     void* const fn_ptr = e->fn;
-    const unsigned t = (unsigned)ctx->thread_id;
-    const int rec_inflight = s_inflight_on && (t < PS3_HLE_INFLIGHT_MAX);
-    const char* const name = __builtin_expect(rec_inflight || !s_fz_off, 0) ? e->name : nullptr;
+    const char* const name = e->name;
     if (__builtin_expect(!s_fz_off, 0)) {
         ps3_hle_call_ent_fz(nid, ctx, ra, kind, fn_ptr, name);
         return;
     }
-    hle_gcm_pump_if_pending();
-    ppu_prof_stamp(ctx, hle_resolve_host_cached_fast(ra));
-    const uint64_t toc = ctx->gpr[2];
-    const uint64_t sp  = ctx->gpr[1];
-    const int spill = !s_nospill;
-    if (spill) hle_vm_write64_fast(sp + 0x28, toc);
-    if (rec_inflight) g_hle_inflight[t] = name;
-    if (__builtin_expect(kind == 1u, 1)) {
-        hle_generic fn = (hle_generic)fn_ptr;
-        ctx->gpr[3] = fn(ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6],
-                         ctx->gpr[7], ctx->gpr[8], ctx->gpr[9], ctx->gpr[10]);
-    } else {
-        ((hle_ctx_fn)fn_ptr)(ctx);
-        if (__builtin_expect(kind == 3u, 0)) {
-            ctx->gpr[2] = toc;
-            if (spill) hle_vm_write64_fast(sp + 0x28, toc);
-        }
-    }
-    if (rec_inflight) g_hle_inflight[t] = nullptr;
+    ps3_hle_call_fast(ctx, ra, kind, fn_ptr, name);
 }

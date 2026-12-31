@@ -857,36 +857,43 @@ pub fn format_spu_insn(ins: SpuInsn) -> str {
 // ============================================================================
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_is_cond_branch(mn: str) -> bool {
     mn == "brz" || mn == "brnz" || mn == "brhz" || mn == "brhnz"
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_is_cond_indirect_branch(mn: str) -> bool {
     mn == "biz" || mn == "binz" || mn == "bihz" || mn == "bihnz"
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_is_direct_branch(mn: str) -> bool {
     mn == "br" || mn == "bra" || mn == "brsl" || mn == "brasl" || spu_is_cond_branch(mn)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_is_indirect_branch(mn: str) -> bool {
     mn == "bi" || mn == "bisl" || mn == "bisled" || spu_is_cond_indirect_branch(mn)
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_is_call(mn: str) -> bool {
     mn == "brsl" || mn == "brasl" || mn == "bisl" || mn == "bisled"
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_is_terminator(mn: str) -> bool {
     mn == "br" || mn == "bra" || mn == "bi" || mn == "iret" || mn == "stop" || mn == "stopd"
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_is_no_rt_write(mn: str) -> bool {
     mn == "stop" || mn == "stopd" || mn == "lnop" || mn == "nop"
         || mn == "sync" || mn == "syncc" || mn == "dsync"
@@ -901,17 +908,20 @@ pub fn spu_is_no_rt_write(mn: str) -> bool {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_dest_reg(ins: SpuInsn) -> u8 {
     // RRR stores RT in bits 21..27, which decode_spu_insn already placed in ins.rt.
     ins.rt
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_is_identity_move(ins: SpuInsn) -> bool {
     (ins.mnemonic == "ai" || ins.mnemonic == "ori") && ins.rt == ins.ra && ins.imm == 0i32
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_bi_target_reg(ins: SpuInsn) -> Option<u8> {
     if ins.mnemonic == "bi" || spu_is_cond_indirect_branch(ins.mnemonic) {
         return .Some(ins.ra)
@@ -920,6 +930,7 @@ pub fn spu_bi_target_reg(ins: SpuInsn) -> Option<u8> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_branch_target(ins: SpuInsn) -> Option<u32> {
     if ins.has_target && spu_is_direct_branch(ins.mnemonic) {
         return .Some(ins.target)
@@ -928,6 +939,7 @@ pub fn spu_branch_target(ins: SpuInsn) -> Option<u32> {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 pub fn spu_is_return_r0(ins: SpuInsn) -> bool {
     ins.mnemonic == "bi" && ins.ra == 0u8
 }

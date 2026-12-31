@@ -302,7 +302,7 @@ test "jump table recovery offset and absolute second operand" {
     let toc = 0x100000u32
 
     // Flat memory window covering 0x100000..0x100040 (16 words)
-    let mem_off: [u32; 16] = [
+    let _mem_off: [u32; 16] = [
         0u32, 0u32, 0u32, 0u32,
         0x10000u32, 0u32, 0u32, 0u32, // TOC+16 -> table base 0x10000 (we put table at TOC+32)
         0x100u32, 0x200u32, 0x300u32, 0xFFFFFFFFu32,

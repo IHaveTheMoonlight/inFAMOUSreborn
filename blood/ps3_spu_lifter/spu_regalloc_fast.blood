@@ -35,6 +35,7 @@ priv const SPU_RA_FAST_SPILL_BIT: u32 = 0x8000u32
 // fixes `start` and every later touch overwrites `end` with the newest PC.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spu_ra_fast_touch_interval(
     mut start128: [i32],
     mut end128: [i32],
@@ -53,6 +54,7 @@ priv fn spu_ra_fast_touch_interval(
 // Test bit `reg` (0..=127) in a two-word 128-bit register mask.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spu_ra_fast_mask_test(mask: [u64; 2], reg: u8) -> bool {
     if reg >= 128u8 {
         return false
@@ -64,6 +66,7 @@ priv fn spu_ra_fast_mask_test(mask: [u64; 2], reg: u8) -> bool {
 // Set bit `reg` (0..=127) in a two-word 128-bit register mask.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spu_ra_fast_mask_set(mut mask: [u64; 2], reg: u8) {
     if reg >= 128u8 {
         return
@@ -76,6 +79,7 @@ priv fn spu_ra_fast_mask_set(mut mask: [u64; 2], reg: u8) {
 // Clear bit `reg` (0..=127) in a two-word 128-bit register mask.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spu_ra_fast_mask_clear(mut mask: [u64; 2], reg: u8) {
     if reg >= 128u8 {
         return
@@ -116,12 +120,13 @@ pub fn native_spu_live_intervals_build(
         return -1i32
     }
 
+    let neg1 = std.simd.i32x8.splat(-1i32)
     let r: u32 = 0u32
     while r < SPU_RA_FAST_REG_COUNT {
         let idx = r.to_u64()
-        out_start128[idx] = -1i32
-        out_end128[idx] = -1i32
-        r += 1u32
+        std.simd.i32x8.store_slice(neg1, mut out_start128, idx)
+        std.simd.i32x8.store_slice(neg1, mut out_end128, idx)
+        r += 8u32
     }
 
     let pc: u32 = 0u32
@@ -183,14 +188,20 @@ pub fn native_spu_linear_scan_alloc(
         return -1i32
     }
 
-    // Collect active interval register indices into a stack array while
-    // initializing the output slots to UNUSED in the same pass.
+    // Initialize all 128 output slots to UNUSED with 256-bit stores.
+    let unused8 = std.simd.u32x8.splat(SPU_RA_FAST_UNUSED)
+    let init_i: u32 = 0u32
+    while init_i < SPU_RA_FAST_REG_COUNT {
+        std.simd.u32x8.store_slice(unused8, mut out_assign128, init_i.to_u64())
+        init_i += 8u32
+    }
+
+    // Collect active interval register indices into a stack array.
     let order: [u8; 128] = [0u8; 128]
     let n: u32 = 0u32
     let i: u32 = 0u32
     while i < SPU_RA_FAST_REG_COUNT {
         let idx = i.to_u64()
-        out_assign128[idx] = SPU_RA_FAST_UNUSED
         let s = start128[idx]
         let e = end128[idx]
         if s >= 0i32 && e >= s {

@@ -23,6 +23,7 @@ namespace ps3_cpu_state
 // Returns the lowest matching index, -2 when no watchpoint matches, or -1 on
 // invalid input or out-of-bounds slices.
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_cpu_watchpoint_match(
@@ -72,6 +73,7 @@ pub fn native_cpu_watchpoint_match(
 // arithmetic. Returns the written slot index, or -1 on invalid input or
 // out-of-bounds slices (with no writes performed).
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_cpu_pc_trace_push(
@@ -110,6 +112,7 @@ pub fn native_cpu_pc_trace_push(
 // slot index, -2 when the probe window is full, or -1 on invalid input or
 // out-of-bounds slices (with no writes performed).
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_cpu_hot_pc_record(

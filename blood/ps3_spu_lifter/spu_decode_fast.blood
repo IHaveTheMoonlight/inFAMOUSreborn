@@ -56,6 +56,7 @@ priv const SPU_DEC_FAST_LS_MASK: u32 = 0x3FFFFu32
 // Sign-extend the low 16 bits of a 32-bit field.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spu_dec_fast_sx16(v: u32) -> i32 {
     let x = v & 0xFFFFu32
     if (x & 0x8000u32) != 0u32 {
@@ -68,6 +69,7 @@ priv fn spu_dec_fast_sx16(v: u32) -> i32 {
 // Set bit `reg` (0..127) in a two-word 128-bit register mask.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spu_dec_fast_mask_set(mut mask: [u64; 2], reg: u32) {
     let r = (reg & 127u32).to_u64()
     let w = r >> 6u64
@@ -77,6 +79,7 @@ priv fn spu_dec_fast_mask_set(mut mask: [u64; 2], reg: u32) {
 // Write the final read/write masks and return success.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spu_dec_fast_commit_masks(
     mut out_rw4: [u64],
     reads: [u64; 2],
@@ -116,6 +119,7 @@ priv fn spu_dec_fast_commit_masks(
 // avoids both a call boundary and a temporary 4-word output array.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spu_dec_fast_branch_kind_target(insn: u32, pc: u32) -> (u32, u32) {
     let op9 = (insn >> 23u32) & 0x1FFu32
     let op11 = (insn >> 21u32) & 0x7FFu32
@@ -246,6 +250,26 @@ pub fn native_spu_scan_superblock_ends(
     let off: u64 = 0u64
     let pc: u32 = base_pc
     while i < insn_count {
+        // Skip eight consecutive non-branch instructions at once with a
+        // u8x32 leading-byte filter. Candidate branch/terminator leading
+        // opcode bytes are 0x00, 0x20..0x23, 0x25, 0x28, 0x30..0x33, 0x35.
+        if i + 8u32 <= insn_count {
+            let chunk = std.simd.u8x32.load(ls_code_be, off)
+            let hit = std.simd.boolx32.bitmask(
+                std.simd.u8x32.in_range(chunk, 0x20u8, 0x23u8)
+                    | std.simd.u8x32.in_range(chunk, 0x30u8, 0x33u8)
+                    | (chunk == std.simd.u8x32.splat(0x00u8))
+                    | (chunk == std.simd.u8x32.splat(0x25u8))
+                    | (chunk == std.simd.u8x32.splat(0x28u8))
+                    | (chunk == std.simd.u8x32.splat(0x35u8))
+            )
+            if (hit & 0x11111111u32) == 0u32 {
+                i += 8u32
+                off += 32u64
+                pc += 32u32
+                continue
+            }
+        }
         let insn = std.bytes.load_u32_be(ls_code_be, off)
         let (kind, target) = spu_dec_fast_branch_kind_target(insn, pc)
         let op11 = (insn >> 21u32) & 0x7FFu32
@@ -327,6 +351,7 @@ pub fn native_spu_scan_superblock_ends(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spu_dec_fast_rr_is_none(op11: u32) -> bool {
     op11 == 0x000u32 || op11 == 0x140u32
         || op11 == 0x001u32 || op11 == 0x201u32
@@ -337,6 +362,7 @@ priv fn spu_dec_fast_rr_is_none(op11: u32) -> bool {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spu_dec_fast_rr_is_unary(op11: u32) -> bool {
     op11 == 0x1B0u32 || op11 == 0x1B1u32 || op11 == 0x1B2u32
         || op11 == 0x1B4u32 || op11 == 0x1B5u32 || op11 == 0x1B6u32
@@ -348,6 +374,7 @@ priv fn spu_dec_fast_rr_is_unary(op11: u32) -> bool {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spu_dec_fast_rr_is_accum(op11: u32) -> bool {
     op11 == 0x340u32 || op11 == 0x341u32 || op11 == 0x342u32
         || op11 == 0x343u32 || op11 == 0x346u32 || op11 == 0x34Eu32
@@ -357,12 +384,14 @@ priv fn spu_dec_fast_rr_is_accum(op11: u32) -> bool {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spu_dec_fast_rr_is_cond_halt(op11: u32) -> bool {
     op11 == 0x258u32 || op11 == 0x2D8u32 || op11 == 0x3D8u32
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn spu_dec_fast_rr_is_binary(op11: u32) -> bool {
     // Integer arithmetic / logical.
     op11 == 0x040u32 || op11 == 0x041u32 || op11 == 0x042u32

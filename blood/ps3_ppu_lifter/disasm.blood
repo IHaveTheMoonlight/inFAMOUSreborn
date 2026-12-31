@@ -123,6 +123,7 @@ pub struct HeuristicFunc {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ppc_bits(insn: u32, start: u32, end: u32) -> u32 {
     let shift = 31u32 - end
     let width = end - start + 1u32
@@ -132,12 +133,14 @@ pub fn ppc_bits(insn: u32, start: u32, end: u32) -> u32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn ppc_bit(insn: u32, pos: u32) -> bool {
     ((insn >> (31u32 - pos)) & 1u32) != 0u32
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn sign_extend_i32(val: u32, width: u32) -> i32 {
     let shift = 32u32 - width
     ((val << shift).to_i32()) >> shift.to_i32()
@@ -145,6 +148,7 @@ pub fn sign_extend_i32(val: u32, width: u32) -> i32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn sign_extend_i64(val: u32, width: u32) -> i64 {
     let shift = 64u64 - width.to_u64()
     ((val.to_u64() << shift).to_i64()) >> shift.to_i64()
@@ -152,6 +156,7 @@ pub fn sign_extend_i64(val: u32, width: u32) -> i64 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn decode_spr_num(insn: u32) -> u32 {
     let raw = ppc_bits(insn, 11u32, 20u32)
     ((raw & 0x1Fu32) << 5u32) | ((raw >> 5u32) & 0x1Fu32)

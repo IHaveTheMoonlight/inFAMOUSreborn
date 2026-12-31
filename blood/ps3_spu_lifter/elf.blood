@@ -342,9 +342,7 @@ pub fn rebase_spu_blob(data: [u8], base_delta: u32) -> Result<Vec<u8>, str> {
         return .Err("rebase_spu_blob: input is not a 32-bit big-endian SPU ELF")
     }
     let out = Vec.with_capacity<u8>(data.len())
-    for i in 0u64..data.len() {
-        out.push(data[i])
-    }
+    out.push_bytes(data)
     let e_entry = ps3_core.read_be_u32(out.view_of(), 0x18u64)
     let e_phoff = ps3_core.read_be_u32(out.view_of(), 0x1Cu64).to_u64()
     let e_shoff = ps3_core.read_be_u32(out.view_of(), 0x20u64).to_u64()

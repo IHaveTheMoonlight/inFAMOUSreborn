@@ -143,6 +143,7 @@ priv fn collect_insn_reads_mask(ins: SpuInsn) -> [u64; 2] {
 }
 
 @inline(always)
+@budget(max_heap_allocs: 0)
 priv fn collect_insn_writes(ins: SpuInsn) -> Option<u8> {
     if spu_is_no_rt_write(ins.mnemonic) {
         return .None
@@ -420,6 +421,7 @@ pub fn build_ibfast_table(entries: [u32]) -> SpuIbFastTable {
     }
 }
 
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn ibfast_lookup(table: SpuIbFastTable, pc: u32) -> Option<u32> {

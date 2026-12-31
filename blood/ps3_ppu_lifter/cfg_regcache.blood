@@ -156,6 +156,7 @@ pub struct InsnRegEffects {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn reg_bit(r: u8) -> u32 {
     1u32 << (r & 31u8).to_u32()
 }

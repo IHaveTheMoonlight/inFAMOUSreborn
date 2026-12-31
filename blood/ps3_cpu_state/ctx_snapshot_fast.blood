@@ -42,6 +42,7 @@ priv fn ctx_snap_cr_merge(cr: u32, field: u32, field_bits: u32) -> u32 {
 // Signed values are biased by XOR 0x80000000 into unsigned order, so the
 // relation is resolved without overflow and without control-flow branches.
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_cpu_cr_set_field_s32(cr: u32, field: u32, a: i32, b: i32, so: u32) -> u32 {
@@ -59,6 +60,7 @@ pub fn native_cpu_cr_set_field_s32(cr: u32, field: u32, a: i32, b: i32, so: u32)
 // Branchless PowerPC Condition Register field update for unsigned 32-bit
 // compares. Same CR layout and SO normalization as the signed variant.
 // ----------------------------------------------------------------------------
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn native_cpu_cr_set_field_u32(cr: u32, field: u32, a: u32, b: u32, so: u32) -> u32 {
@@ -87,6 +89,13 @@ pub fn native_cpu_gpr32_hash64(gprs: [u64], count: u32) -> u64 {
     let n = if requested < avail { requested } else { avail }
     let h: u64 = CTX_SNAP_HASH_OFFSET_BASIS
     let i: u64 = 0u64
+    while i + 4u64 <= n {
+        h = (h ^ gprs[i]) * CTX_SNAP_HASH_PRIME
+        h = (h ^ gprs[i + 1u64]) * CTX_SNAP_HASH_PRIME
+        h = (h ^ gprs[i + 2u64]) * CTX_SNAP_HASH_PRIME
+        h = (h ^ gprs[i + 3u64]) * CTX_SNAP_HASH_PRIME
+        i += 4u64
+    }
     while i < n {
         h = (h ^ gprs[i]) * CTX_SNAP_HASH_PRIME
         i += 1u64
@@ -124,6 +133,38 @@ priv fn ctx_snap_store_u32x4_be(v: simd<u32, 4>, mut out_be: [u8], at: u64) {
     std.bytes.store_u32_le_slice(mut out_be, at + 12u64, lanes[3])
 }
 
+// Portable 256-bit byte swap for eight u32 lanes (two rotate/mask steps).
+@inline(always)
+@overflow(wrap)
+priv fn ctx_snap_bswap_u32x8(
+    v: simd<u32, 8>,
+    mask: simd<u32, 8>,
+) -> simd<u32, 8> {
+    let r = std.simd.u32x8.rotate_left(v, 16u32)
+    ((r & mask) << 8u32) | ((r >> 8u32) & mask)
+}
+
+// Store eight words as 32 big-endian bytes using explicit little-endian
+// stores so the byte order is identical on every host architecture.
+@inline(always)
+@overflow(wrap)
+priv fn ctx_snap_store_u32x8_be(
+    v: simd<u32, 8>,
+    mask: simd<u32, 8>,
+    mut out_be: [u8],
+    at: u64,
+) {
+    let lanes = std.simd.u32x8.to_array(ctx_snap_bswap_u32x8(v, mask))
+    std.bytes.store_u32_le_slice(mut out_be, at, lanes[0])
+    std.bytes.store_u32_le_slice(mut out_be, at + 4u64, lanes[1])
+    std.bytes.store_u32_le_slice(mut out_be, at + 8u64, lanes[2])
+    std.bytes.store_u32_le_slice(mut out_be, at + 12u64, lanes[3])
+    std.bytes.store_u32_le_slice(mut out_be, at + 16u64, lanes[4])
+    std.bytes.store_u32_le_slice(mut out_be, at + 20u64, lanes[5])
+    std.bytes.store_u32_le_slice(mut out_be, at + 24u64, lanes[6])
+    std.bytes.store_u32_le_slice(mut out_be, at + 28u64, lanes[7])
+}
+
 // ----------------------------------------------------------------------------
 // Portable SIMD u32x4 big-endian serialization of `reg_count` 128-bit SPU
 // registers for save-state/debug dumps.
@@ -147,19 +188,21 @@ pub fn native_cpu_pack_spu_gprs_be(gpr_words: [u32], mut out_be: [u8], reg_count
     if words_needed > gpr_words.len() || bytes_needed > out_be.len() {
         return -1i32
     }
+    let mask = std.simd.u32x8.splat(0x00FF00FFu32)
     let r: u64 = 0u64
     while r + 4u64 <= regs {
         let w = r * 4u64
         let o = r * 16u64
-        let v0 = std.simd.u32x4.load_slice(gpr_words, w)
-        let v1 = std.simd.u32x4.load_slice(gpr_words, w + 4u64)
-        let v2 = std.simd.u32x4.load_slice(gpr_words, w + 8u64)
-        let v3 = std.simd.u32x4.load_slice(gpr_words, w + 12u64)
-        ctx_snap_store_u32x4_be(v0, mut out_be, o)
-        ctx_snap_store_u32x4_be(v1, mut out_be, o + 16u64)
-        ctx_snap_store_u32x4_be(v2, mut out_be, o + 32u64)
-        ctx_snap_store_u32x4_be(v3, mut out_be, o + 48u64)
+        let v0 = std.simd.u32x8.load_slice(gpr_words, w)
+        let v1 = std.simd.u32x8.load_slice(gpr_words, w + 8u64)
+        ctx_snap_store_u32x8_be(v0, mask, mut out_be, o)
+        ctx_snap_store_u32x8_be(v1, mask, mut out_be, o + 32u64)
         r += 4u64
+    }
+    while r + 2u64 <= regs {
+        let v = std.simd.u32x8.load_slice(gpr_words, r * 4u64)
+        ctx_snap_store_u32x8_be(v, mask, mut out_be, r * 16u64)
+        r += 2u64
     }
     while r < regs {
         let v = std.simd.u32x4.load_slice(gpr_words, r * 4u64)

@@ -32,6 +32,7 @@ pub const PPU_DECODE_HIST_SLOTS: u64 = 64u64
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu_decode_sext(val: u32, width: u32) -> i32 {
     let shift = 32u32 - width
     ((val << shift).to_i32()) >> shift.to_i32()
@@ -39,6 +40,7 @@ priv fn ppu_decode_sext(val: u32, width: u32) -> i32 {
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu_decode_rbit(r: u32) -> u32 {
     1u32 << (r & 31u32)
 }
@@ -47,12 +49,14 @@ priv fn ppu_decode_rbit(r: u32) -> u32 {
 // than GPR0. Indexed forms use the same rule for their base RA operand.
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu_decode_base_mask(ra: u32) -> u32 {
     if ra == 0u32 { 0u32 } else { ppu_decode_rbit(ra) }
 }
 
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu_decode_range_mask(first: u32) -> u32 {
     0xFFFFFFFFu32 << (first & 31u32)
 }
@@ -137,6 +141,7 @@ pub fn native_ppu_decode_branch_target(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu_decode_is_block_end(insn: u32) -> bool {
     let op = insn >> 26u32
     match op {
@@ -186,6 +191,23 @@ pub fn native_ppu_scan_basic_blocks(
         if emitted >= cap {
             return emitted.to_i32()
         }
+        // Skip eight consecutive instructions in one u8x32 scan when none of
+        // their leading opcode bytes can be a terminator candidate. Opcode
+        // values 2/3 => byte 8..15, 16..19 => 64..79, 31 => 124..127.
+        if i + 8u64 <= count {
+            let chunk = std.simd.u8x32.load(code_be, off)
+            let hit = std.simd.boolx32.bitmask(
+                std.simd.u8x32.in_range(chunk, 8u8, 15u8)
+                    | std.simd.u8x32.in_range(chunk, 64u8, 79u8)
+                    | std.simd.u8x32.in_range(chunk, 124u8, 127u8)
+            )
+            if (hit & 0x11111111u32) == 0u32 {
+                i += 8u64
+                off += 32u64
+                last_was_end = false
+                continue
+            }
+        }
         let insn = std.bytes.load_u32_be(code_be, off)
         if ppu_decode_is_block_end(insn) {
             out_ends[emitted] = i.to_u32()
@@ -223,6 +245,7 @@ pub fn native_ppu_scan_basic_blocks(
 // ----------------------------------------------------------------------------
 @inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu_decode_op19_is_known(xo: u32) -> bool {
     match xo {
         0u32 | 16u32 | 18u32 | 33u32 | 50u32 | 129u32 | 150u32 | 193u32
@@ -231,8 +254,9 @@ priv fn ppu_decode_op19_is_known(xo: u32) -> bool {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 priv fn ppu_decode_op31_gpr_masks(
     rt: u32,
     ra: u32,
@@ -537,14 +561,41 @@ pub fn native_ppu_count_opcodes_hist(
         return -1i32
     }
 
-    let j: u64 = 0u64
-    while j < PPU_DECODE_HIST_SLOTS {
-        hist_64[j] = 0u32
-        j += 1u64
-    }
+    let zero8 = std.simd.u32x8.splat(0u32)
+    std.simd.u32x8.store_slice(zero8, mut hist_64, 0u64)
+    std.simd.u32x8.store_slice(zero8, mut hist_64, 8u64)
+    std.simd.u32x8.store_slice(zero8, mut hist_64, 16u64)
+    std.simd.u32x8.store_slice(zero8, mut hist_64, 24u64)
+    std.simd.u32x8.store_slice(zero8, mut hist_64, 32u64)
+    std.simd.u32x8.store_slice(zero8, mut hist_64, 40u64)
+    std.simd.u32x8.store_slice(zero8, mut hist_64, 48u64)
+    std.simd.u32x8.store_slice(zero8, mut hist_64, 56u64)
 
     let i: u64 = 0u64
     let off: u64 = 0u64
+    while i + 8u64 <= count {
+        // One 32-byte load covers eight big-endian instructions; only the
+        // first byte of each word contributes to the 6-bit opcode.
+        let bytes = std.simd.u8x32.to_array(std.simd.u8x32.load(code_be, off))
+        let op0 = (bytes[0u64] >> 2u8).to_u64()
+        let op1 = (bytes[4u64] >> 2u8).to_u64()
+        let op2 = (bytes[8u64] >> 2u8).to_u64()
+        let op3 = (bytes[12u64] >> 2u8).to_u64()
+        let op4 = (bytes[16u64] >> 2u8).to_u64()
+        let op5 = (bytes[20u64] >> 2u8).to_u64()
+        let op6 = (bytes[24u64] >> 2u8).to_u64()
+        let op7 = (bytes[28u64] >> 2u8).to_u64()
+        hist_64[op0] = hist_64[op0] + 1u32
+        hist_64[op1] = hist_64[op1] + 1u32
+        hist_64[op2] = hist_64[op2] + 1u32
+        hist_64[op3] = hist_64[op3] + 1u32
+        hist_64[op4] = hist_64[op4] + 1u32
+        hist_64[op5] = hist_64[op5] + 1u32
+        hist_64[op6] = hist_64[op6] + 1u32
+        hist_64[op7] = hist_64[op7] + 1u32
+        i += 8u64
+        off += 32u64
+    }
     while i < count {
         let word = std.bytes.load_u32_be(code_be, off)
         let op = (word >> 26u32).to_u64()

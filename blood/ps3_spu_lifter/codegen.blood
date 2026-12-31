@@ -122,6 +122,18 @@ priv fn push_reg_expr(mut out: std.bytes.Bytes, reg: u8, cached: bool) {
 
 @inline(always)
 @budget(max_heap_allocs: 0)
+priv fn spu_codegen_lower_bound_insn(insns: [SpuInsn], addr: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi = insns.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if insns[mid].addr < addr { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
 priv fn contains_sorted_u32(xs: [u32], v: u32) -> bool {
     let lo: u64 = 0u64
     let hi = xs.len()
@@ -388,13 +400,18 @@ priv fn lift_spu_function_internal(
     let pfx = normalise_prefix(opts.prefix)
     let fn_name = func_name_str(pfx, start)
 
-    // Collect instructions belonging to [start, end)
+    // Collect instructions belonging to [start, end) using the sorted
+    // instruction address array to jump straight to the first in-range insn.
     let fin = Vec.with_capacity<SpuInsn>(64u64)
-    for i in 0u64..insns.len() {
+    let start_i = spu_codegen_lower_bound_insn(insns, start)
+    let i = start_i
+    while i < insns.len() {
         let a = insns[i].addr
-        if a >= start && a < end {
+        if a >= end { break }
+        if a >= start {
             fin.push(clone_spu_insn(insns[i]))
         }
+        i += 1u64
     }
 
     let out = std.bytes.Bytes.with_capacity(512u64 + fin.len() * 64u64)

@@ -18,6 +18,7 @@ pub fn toolchain_name() -> str {
     "ps3_ppu_lifter (pure Blood v0.0.21)"
 }
 
+@derive(Copy)
 pub struct ToolchainSummary {
     pub function_count: u64
     pub import_stub_count: u64

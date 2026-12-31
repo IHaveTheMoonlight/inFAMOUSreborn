@@ -115,14 +115,23 @@ pub fn hex_digest_lower(digest: [u8; 20]) -> str {
 }
 
 pub fn ascii_to_lower(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load(s, i)
+        let lower = std.simd.u8x32.to_array(std.simd.u8x32.to_ascii_lower(v))
+        b.push_bytes(lower)
+        i += 32u64
+    }
+    while i < n {
         let ch = std.text.byte(s, i)
         if ch >= 65u8 && ch <= 90u8 {
             b.push_byte(ch + 32u8)
         } else {
             b.push_byte(ch)
         }
+        i += 1u64
     }
     b.into_str_lossy()
 }

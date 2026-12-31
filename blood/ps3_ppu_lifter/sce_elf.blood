@@ -51,6 +51,42 @@ pub const R_PPC64_TOC16_LO: u32 = 48u32
 pub const R_PPC64_TOC16_HI: u32 = 49u32
 pub const R_PPC64_TOC16_HA: u32 = 50u32
 
+// Bulk forward byte copy using portable 256-bit u8x32 loads/stores with
+// u8x16 and scalar tails. Callers guarantee both ranges are in bounds.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn elf_copy_forward(
+    src: [u8],
+    src_off: u64,
+    mut dst: [u8],
+    dst_off: u64,
+    count: u64,
+) {
+    let k: u64 = 0u64
+    while k + 64u64 <= count {
+        let v0 = std.simd.u8x32.load(src, src_off + k)
+        let v1 = std.simd.u8x32.load(src, src_off + k + 32u64)
+        std.simd.u8x32.store(v0, mut dst, dst_off + k)
+        std.simd.u8x32.store(v1, mut dst, dst_off + k + 32u64)
+        k += 64u64
+    }
+    while k + 32u64 <= count {
+        let v = std.simd.u8x32.load(src, src_off + k)
+        std.simd.u8x32.store(v, mut dst, dst_off + k)
+        k += 32u64
+    }
+    while k + 16u64 <= count {
+        let v = std.simd.u8x16.load(src, src_off + k)
+        std.simd.u8x16.store(v, mut dst, dst_off + k)
+        k += 16u64
+    }
+    while k < count {
+        dst[dst_off + k] = src[src_off + k]
+        k += 1u64
+    }
+}
+
 // ============================================================================
 // SCE / SELF Structures (unfself.py)
 // ============================================================================
@@ -261,22 +297,15 @@ pub fn unwrap_debug_fself(data: [u8]) -> Result<Vec<u8>, str> {
     if !hdr.is_debug {
         return .Err("retail encrypted SELF (key_rev != 0x8000)")
     }
-    let out = Vec.with_capacity<u8>(hdr.elf_filesize)
-    for _i in 0u64..hdr.elf_filesize {
-        out.push(0u8)
-    }
+    let out = std.bytes.Bytes.zeroed(hdr.elf_filesize).into_vec()
     // Copy ELF header (64 bytes)
     if hdr.elf_off + 64u64 <= data.len() && 64u64 <= out.len() {
-        for i in 0u64..64u64 {
-            out[i] = data[hdr.elf_off + i]
-        }
+        elf_copy_forward(data, hdr.elf_off, mut out, 0u64, 64u64)
     }
     // Copy program headers
     let phsz = hdr.e_phnum.to_u64() * hdr.e_phentsize.to_u64()
     if hdr.phdr_off + phsz <= data.len() && hdr.e_phoff + phsz <= out.len() {
-        for i in 0u64..phsz {
-            out[hdr.e_phoff + i] = data[hdr.phdr_off + i]
-        }
+        elf_copy_forward(data, hdr.phdr_off, mut out, hdr.e_phoff, phsz)
     }
     // Unwrap segments
     let segs = parse_sce_segments(data, hdr)
@@ -300,9 +329,7 @@ pub fn unwrap_debug_fself(data: [u8]) -> Result<Vec<u8>, str> {
             if seg.p_offset + seg.p_filesz > out.len() {
                 return .Err("SELF inflated segment exceeds elf_filesize")
             }
-            for k in 0u64..inf.len() {
-                out[seg.p_offset + k] = inf[k]
-            }
+            elf_copy_forward(inf, 0u64, mut out, seg.p_offset, inf.len())
         } else {
             if seg.file_size != seg.p_filesz {
                 return .Err("SELF plain segment size mismatch")
@@ -310,9 +337,7 @@ pub fn unwrap_debug_fself(data: [u8]) -> Result<Vec<u8>, str> {
             if seg.p_offset + seg.p_filesz > out.len() {
                 return .Err("SELF plain segment exceeds elf_filesize")
             }
-            for k in 0u64..seg.file_size {
-                out[seg.p_offset + k] = raw_slice[k]
-            }
+            elf_copy_forward(raw_slice, 0u64, mut out, seg.p_offset, seg.file_size)
         }
     }
     // Copy non-alloc sections from the tail
@@ -329,17 +354,13 @@ pub fn unwrap_debug_fself(data: [u8]) -> Result<Vec<u8>, str> {
         if src + sec.sh_size > data.len() || sec.sh_offset + sec.sh_size > out.len() {
             continue
         }
-        for k in 0u64..sec.sh_size {
-            out[sec.sh_offset + k] = data[src + k]
-        }
+        elf_copy_forward(data, src, mut out, sec.sh_offset, sec.sh_size)
     }
     // Copy section header table
     if hdr.e_shnum > 0u16 {
         let shsz = hdr.e_shnum.to_u64() * hdr.e_shentsize.to_u64()
         if hdr.shdr_off + shsz <= data.len() && hdr.e_shoff + shsz <= out.len() {
-            for i in 0u64..shsz {
-                out[hdr.e_shoff + i] = data[hdr.shdr_off + i]
-            }
+            elf_copy_forward(data, hdr.shdr_off, mut out, hdr.e_shoff, shsz)
         }
     }
     .Ok(move out)
@@ -463,6 +484,7 @@ priv fn read_u64_e(data: [u8], off: u64, be: bool) -> u64 {
     if be { ps3_core.read_be_u64(data, off) } else { ps3_core.read_le_u64(data, off) }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn parse_elf64_header(data: [u8], off: u64) -> Result<Elf64Header, str> {
     if !is_elf_magic(data, off) {
         return .Err("bad ELF magic")
@@ -943,17 +965,18 @@ pub fn relocate_prx_image(data: [u8], base: u32) -> Result<PrxRelocResult, str> 
     if loads.len() == 0u64 {
         return .Err("no PT_LOAD segments in PRX")
     }
-    let img = Vec.with_capacity<u8>(memsz)
-    for _i in 0u64..memsz {
-        img.push(0u8)
-    }
+    let img = std.bytes.Bytes.zeroed(memsz).into_vec()
     for i in 0u64..loads.len() {
         let ph = loads[i]
         let copy_len = if ph.p_offset + ph.p_filesz <= data.len() { ph.p_filesz } else { 0u64 }
-        for k in 0u64..copy_len {
-            if ph.p_vaddr + k < img.len() {
-                img[ph.p_vaddr + k] = data[ph.p_offset + k]
-            }
+        let copy_max = if ph.p_vaddr >= img.len() {
+            0u64
+        } else {
+            let avail = img.len() - ph.p_vaddr
+            if copy_len < avail { copy_len } else { avail }
+        }
+        if copy_max > 0u64 {
+            elf_copy_forward(data, ph.p_offset, mut img, ph.p_vaddr, copy_max)
         }
     }
 

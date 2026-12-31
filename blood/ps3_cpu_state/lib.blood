@@ -37,6 +37,8 @@ pub struct PpuContext {
     pub trampoline_fn: u32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn PpuContext.new() -> PpuContext {
     PpuContext {
         gpr: [0u64; 32],
@@ -288,6 +290,8 @@ pub struct SpuChannel {
     pub count: u32
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
 pub fn SpuChannel.new() -> SpuChannel {
     SpuChannel {
         q: [0u32; 64],
@@ -356,10 +360,7 @@ pub struct SpuContext {
 }
 
 pub fn SpuContext.new(spu_id: u32) -> SpuContext {
-    let ls = Vec.with_capacity<u8>(SPU_LS_SIZE)
-    for _i in 0u64..SPU_LS_SIZE {
-        ls.push(0u8)
-    }
+    let ls = std.bytes.Bytes.zeroed(SPU_LS_SIZE).into_vec()
     SpuContext {
         gpr: [ps3_core.U128.zero(); 128],
         ls,

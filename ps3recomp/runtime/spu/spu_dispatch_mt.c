@@ -21,13 +21,17 @@ typedef void (*spu_dispatch_fn)(spu_context*);
 spu_dispatch_fn spu_ib_lean_resolve(spu_context* ctx);  /* spu_channels.c: inline ovl + t_ib + t_ib_plug */
 void spu_indirect_branch(spu_context* ctx);               /* full resolver in the lib */
 
-/* Diagnostic trace switch: lazily cached env check, kept out of the hot path. */
-static int s_pcwatch = -1;
+/* Diagnostic trace switch: lazily cached env check, kept out of the hot path.
+ * Volatile keeps the hot test a single memory-compare instruction while the
+ * cold lazy initialisation is visible to every lane. */
+static volatile int s_pcwatch = -1;
 static __attribute__((noinline, cold)) void spu_pcwatch_note(const spu_context* ctx, uint32_t pc)
 {
-    if (s_pcwatch < 0) {
-        s_pcwatch = getenv("PS3_SPU_PCWATCH") ? 1 : 0;
-        if (!s_pcwatch) return;
+    int pcw = s_pcwatch;
+    if (pcw < 0) {
+        pcw = getenv("PS3_SPU_PCWATCH") ? 1 : 0;
+        s_pcwatch = pcw;
+        if (!pcw) return;
     }
     static _Thread_local unsigned long long n;
     static _Thread_local uint32_t ring[8];

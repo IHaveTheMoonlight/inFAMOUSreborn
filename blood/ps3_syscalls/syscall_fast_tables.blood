@@ -400,7 +400,7 @@ pub const LV2_EQUEUE_HT_COUNT: u64 = 2u64
 pub const LV2_EQUEUE_HT_WORDS: u64 = 3u64
 pub const LV2_EQUEUE_OUT_WORDS: u64 = 4u64
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn sc_fast_equeue_geometry_ok(ring: [u64], cap: u32, htc: [u32]) -> bool {
     if cap == 0u32 || htc.len() < LV2_EQUEUE_HT_WORDS {
@@ -507,7 +507,7 @@ pub const LV2_LWMUTEX_STEP_RECURSIVE: u32 = 2u32
 pub const LV2_LWMUTEX_STEP_CONTENDED: u32 = 3u32
 pub const LV2_LWMUTEX_STEP_DEADLOCK: u32 = 4u32
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn sc_fast_lwmutex_emit(mut out_state: [u32], owner: u32, rec_count: u32, step: u32) {
     out_state[LV2_LWMUTEX_OUT_OWNER] = owner

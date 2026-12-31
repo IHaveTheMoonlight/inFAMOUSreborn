@@ -1626,6 +1626,7 @@ priv fn decode_texel(tl: RsxTexLayout, src: [u8], s_off: u64, mut dst: [u8], d_o
     }
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn rsx_texture_decode(mut dst: [u8], dst_pitch: u32, src: [u8], w: u32, h: u32, tl: RsxTexLayout, argb_as_rgba: bool) {
     if w == 0u32 || h == 0u32 {
@@ -1822,6 +1823,7 @@ priv fn rsx_texture_decode_fast32_16bit(mut dst: [u8], dst_pitch: u32, src: [u8]
     true
 }
 
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn rsx_texture_decode_fast32(mut dst: [u8], dst_pitch: u32, src: [u8], w: u32, h: u32, tl: RsxTexLayout, argb_as_rgba: bool) -> bool {
     if w == 0u32 || h == 0u32 || tl.compressed || w > 4096u32 {

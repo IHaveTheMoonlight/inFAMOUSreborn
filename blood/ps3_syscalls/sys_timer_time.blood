@@ -4,30 +4,39 @@ namespace ps3_syscalls
 // Deterministic Timer Progression & Optional Host Clock Sync
 // ============================================================================
 
+@budget(max_heap_allocs: 0)
 pub fn Lv2Kernel.timebase_now(kernel: Lv2Kernel) -> u64 {
     let secs = kernel.now_usec / 1000000u64
     let rem_us = kernel.now_usec % 1000000u64
     secs * PS3_TIMEBASE_FREQ + (rem_us * PS3_TIMEBASE_FREQ) / 1000000u64
 }
 
+@budget(max_heap_allocs: 0)
 pub fn Lv2Kernel.advance_time_us(mut kernel: Lv2Kernel, delta_us: u64) {
     kernel.now_usec = kernel.now_usec + delta_us
     let now = kernel.now_usec
     for i in 0u64..kernel.timers.len() {
-        if !kernel.timers[i].active || !kernel.timers[i].running { continue }
-        let period = kernel.timers[i].period_usec
+        let t = kernel.timers[i]
+        if !t.active || !t.running { continue }
+        let period = t.period_usec
         if period == 0u64 { continue }
+        let qid = t.event_queue_id
+        let src = t.source
+        let d1 = t.data1
+        let last_exp = t.last_exp_usec
+        let next_exp = t.next_exp_usec
         let fires = 0u64
-        while kernel.timers[i].next_exp_usec <= now && fires < 16u64 {
-            kernel.timers[i].last_exp_usec = kernel.timers[i].next_exp_usec
-            kernel.timers[i].next_exp_usec = kernel.timers[i].next_exp_usec + period
-            let qid = kernel.timers[i].event_queue_id
-            let src = kernel.timers[i].source
-            let d1 = kernel.timers[i].data1
+        while next_exp <= now && fires < 16u64 {
+            last_exp = next_exp
+            next_exp = next_exp + period
             if qid != 0u32 {
-                let _ = kernel.event_queue_push_by_id(qid, src, d1, kernel.timers[i].last_exp_usec, 0u64)
+                let _ = kernel.event_queue_push_by_id(qid, src, d1, last_exp, 0u64)
             }
             fires = fires + 1u64
+        }
+        if fires > 0u64 {
+            kernel.timers[i].last_exp_usec = last_exp
+            kernel.timers[i].next_exp_usec = next_exp
         }
     }
 }

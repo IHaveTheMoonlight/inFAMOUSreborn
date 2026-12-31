@@ -17,7 +17,7 @@ namespace ps3_hle_font
 // Internal helpers (prefixed flay_ to stay unique within namespace).
 // ----------------------------------------------------------------------------
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn flay_adv_px(ascii_adv_px: [u16], b: u8) -> u64 {
     if b < 128u8 {
@@ -27,7 +27,7 @@ priv fn flay_adv_px(ascii_adv_px: [u16], b: u8) -> u64 {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn flay_emit_line(
     mut out_lines3: [u32],
@@ -47,7 +47,7 @@ priv fn flay_emit_line(
     true
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn flay_pack_unit_channel(v: f32) -> u32 {
     if std.f32.is_nan(v) {

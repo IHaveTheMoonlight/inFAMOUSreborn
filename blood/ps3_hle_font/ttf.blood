@@ -68,23 +68,27 @@ pub struct TtfFont {
     pub line_gap: i32
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn ttf_u16(d: [u8], off: u64) -> u16 {
     if off + 2u64 > d.len() { return 0u16 }
     ps3_core.read_be_u16(d, off)
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn ttf_i16(d: [u8], off: u64) -> i32 {
     ttf_u16(d, off).to_i16().to_i32()
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn ttf_u32(d: [u8], off: u64) -> u32 {
     if off + 4u64 > d.len() { return 0u32 }
     ps3_core.read_be_u32(d, off)
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn ttf_tag_eq(d: [u8], off: u64, t0: u8, t1: u8, t2: u8, t3: u8) -> bool {
     if off + 4u64 > d.len() { return false }
@@ -198,9 +202,7 @@ pub fn TtfFont.parse(src: [u8], font_index: u32) -> Option<TtfFont> {
     if cmap_sub == 0u64 { return .None }
 
     let copy = Vec.with_capacity<u8>(src.len())
-    for i in 0u64..src.len() {
-        copy.push(src[i])
-    }
+    copy.push_bytes(src)
 
     .Some(TtfFont {
         data: copy,
@@ -436,7 +438,6 @@ priv fn push_curve_or_line(mut verts: Vec<TtfVertex>, x: f32, y: f32, cx: f32, c
     }
 }
 
-@overflow(wrap)
 priv fn ttf_close_contour(mut verts: Vec<TtfVertex>, sx: f32, sy: f32, scx: f32, scy: f32, cx: f32, cy: f32, start_off: bool, was_off: bool) {
     if start_off {
         if was_off {
@@ -682,8 +683,11 @@ pub fn TtfFont.get_glyph_shape(font: TtfFont, glyph_idx: u32) -> Vec<TtfVertex> 
 priv struct SegEdge {
     x0: f32
     y0: f32
-    x1: f32
-    y1: f32
+    dx: f32
+    dy: f32
+    y_lo: f32
+    y_hi: f32
+    dir: i32
 }
 
 @derive(Copy)
@@ -703,6 +707,33 @@ priv struct Crossing {
     dir: i32
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn push_seg_edge(mut edges: Vec<SegEdge>, x0: f32, y0: f32, x1: f32, y1: f32) {
+    if y0 == y1 { return }
+    if y0 < y1 {
+        edges.push(SegEdge {
+            x0,
+            y0,
+            dx: x1 - x0,
+            dy: y1 - y0,
+            y_lo: y0,
+            y_hi: y1,
+            dir: 1i32,
+        })
+    } else {
+        edges.push(SegEdge {
+            x0,
+            y0,
+            dx: x1 - x0,
+            dy: y1 - y0,
+            y_lo: y1,
+            y_hi: y0,
+            dir: -1i32,
+        })
+    }
+}
+
 priv fn flatten_quad(x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32, flat_sq: f32, mut edges: Vec<SegEdge>) {
     let stack: Vec<QuadTask> = []
     stack.push(QuadTask { x0, y0, cx, cy, x1, y1, depth: 0i32 })
@@ -714,9 +745,7 @@ priv fn flatten_quad(x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32, flat_
         let dy = (t.y0 + t.y1) * 0.5f32 - my
         let err_sq = dx * dx + dy * dy
         if err_sq <= flat_sq || t.depth >= 10i32 {
-            if t.y0 != t.y1 {
-                edges.push(SegEdge { x0: t.x0, y0: t.y0, x1: t.x1, y1: t.y1 })
-            }
+            push_seg_edge(mut edges, t.x0, t.y0, t.x1, t.y1)
         } else {
             let ax = (t.x0 + t.cx) * 0.5f32
             let ay = (t.y0 + t.cy) * 0.5f32
@@ -747,8 +776,8 @@ pub fn rasterize_vertices_aa(
 ) {
     if w <= 0i32 || h <= 0i32 { return }
     let total = w.to_u64() * h.to_u64()
-    while out.len() < total {
-        out.push(0u8)
+    if out.len() < total {
+        out.resize_u8(total, 0u8)
     }
 
     let y_sign: f32 = if flip_y { -1.0f32 } else { 1.0f32 }
@@ -768,8 +797,8 @@ pub fn rasterize_vertices_aa(
         let px = v.x * scale_x + slant * (-raw_y) - x_off
 
         if v.kind == TTF_VMOVE {
-            if have_start && cy != sy {
-                edges.push(SegEdge { x0: cx, y0: cy, x1: sx, y1: sy })
+            if have_start {
+                push_seg_edge(mut edges, cx, cy, sx, sy)
             }
             sx = px
             sy = py
@@ -777,9 +806,7 @@ pub fn rasterize_vertices_aa(
             cy = py
             have_start = true
         } else if v.kind == TTF_VLINE {
-            if cy != py {
-                edges.push(SegEdge { x0: cx, y0: cy, x1: px, y1: py })
-            }
+            push_seg_edge(mut edges, cx, cy, px, py)
             cx = px
             cy = py
         } else if v.kind == TTF_VCURVE {
@@ -791,23 +818,19 @@ pub fn rasterize_vertices_aa(
             cy = py
         }
     }
-    if have_start && cy != sy {
-        edges.push(SegEdge { x0: cx, y0: cy, x1: sx, y1: sy })
+    if have_start {
+        push_seg_edge(mut edges, cx, cy, sx, sy)
     }
 
     if edges.len() == 0u64 { return }
 
-    let row_cov = Vec.with_capacity<f32>(w.to_u64())
-    for _x in 0i32..w {
-        row_cov.push(0.0f32)
-    }
+    let rw = w.to_u64()
+    let row_cov = Vec.filled<f32>(rw, 0.0f32)
     let crossings: Vec<Crossing> = []
     let w_f = w.to_f32()
 
     for py in 0i32..h {
-        for x in 0i32..w {
-            row_cov[x.to_u64()] = 0.0f32
-        }
+        std.slice.fill(mut row_cov.items.slice_mut(0u64, rw), 0.0f32)
         // 4 vertical sub-scanlines per pixel row
         for sub in 0i32..4i32 {
             let scan_y = py.to_f32() + (sub.to_f32() + 0.5f32) * 0.25f32
@@ -815,13 +838,10 @@ pub fn rasterize_vertices_aa(
 
             for ei in 0u64..edges.len() {
                 let e = edges[ei]
-                let down = e.y0 <= scan_y && e.y1 > scan_y
-                let up = e.y1 <= scan_y && e.y0 > scan_y
-                if down || up {
-                    let t = (scan_y - e.y0) / (e.y1 - e.y0)
-                    let xc = e.x0 + t * (e.x1 - e.x0)
-                    let dir: i32 = if down { 1i32 } else { -1i32 }
-                    crossings.push(Crossing { x: xc, dir })
+                if scan_y >= e.y_lo && scan_y < e.y_hi {
+                    let t = (scan_y - e.y0) / e.dy
+                    let xc = e.x0 + t * e.dx
+                    crossings.push(Crossing { x: xc, dir: e.dir })
                 }
             }
 

@@ -807,7 +807,7 @@ pub fn sys_raw_spu_set_int_stat(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.Pp
     if id >= kernel.raw_spus.len() {
         return set_ret(mut ctx, ps3_core.CELL_EINVAL)
     }
-    kernel.raw_spus[id].int_stat = kernel.raw_spus[id].int_stat & (stat ^ 0xFFFFFFFFu32)
+    kernel.raw_spus[id].int_stat = kernel.raw_spus[id].int_stat & (0u32 - stat - 1u32)
     set_ret(mut ctx, ps3_core.CELL_OK)
 }
 
@@ -1149,10 +1149,9 @@ pub fn sys_tty_read(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mu
     let n = if len < avail { len } else { avail }
     if buf_ea != 0u32 && n > 0u64 {
         let raw = kernel.tty_in.view_of()
-        for i in 0u64..n {
-            vm.write_u8(buf_ea + i.to_u32(), raw[kernel.tty_in_pos + i])
-        }
-        kernel.tty_in_pos = kernel.tty_in_pos + n
+        let pos = kernel.tty_in_pos
+        vm.write_bytes(buf_ea, raw[pos..pos + n])
+        kernel.tty_in_pos = pos + n
     }
     if pread_ea != 0u32 {
         vm.write_u32(pread_ea, n.to_u32())
@@ -1216,12 +1215,12 @@ priv fn str_find_sub(s: str, needle: str) -> Option<u64> {
     if nb.len() > sb.len() { return .None }
     let limit = sb.len() - nb.len() + 1u64
     for i in 0u64..limit {
-        let ok = true
-        for j in 0u64..nb.len() {
+        let ok = for j in 0u64..nb.len() {
             if sb[i + j] != nb[j] {
-                ok = false
-                break
+                break false
             }
+        } else {
+            true
         }
         if ok { return .Some(i) }
     }
@@ -1285,9 +1284,7 @@ priv fn find_vfs_file(kernel: Lv2Kernel, path: str) -> Option<u64> {
 
 pub fn Lv2Kernel.mount_vfs_file(mut kernel: Lv2Kernel, path: str, data: [u8]) {
     let vec = Vec.with_capacity<u8>(data.len())
-    for i in 0u64..data.len() {
-        vec.push(data[i])
-    }
+    vec.push_bytes(data)
     if find_vfs_file(kernel, path) is .Some(idx) {
         kernel.vfs_files[idx].data = move vec
         kernel.vfs_files[idx].is_dir = false
@@ -1431,9 +1428,7 @@ pub fn sys_fs_read(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut
     let avail = if pos < flen { flen - pos } else { 0u64 }
     let n = if size < avail { size } else { avail }
     if buf_ea != 0u32 && n > 0u64 {
-        for i in 0u64..n {
-            vm.write_u8(buf_ea + i.to_u32(), kernel.vfs_files[vidx].data[pos + i])
-        }
+        vm.write_bytes(buf_ea, kernel.vfs_files[vidx].data[pos..pos + n])
         kernel.fs_fds[slot].pos = pos + n
     }
     if nread_ea != 0u32 {
@@ -1465,13 +1460,21 @@ pub fn sys_fs_write(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mu
     while kernel.vfs_files[vidx].data.len() < pos {
         kernel.vfs_files[vidx].data.push(0u8)
     }
-    for i in 0u64..size {
-        let at = pos + i
-        if at < kernel.vfs_files[vidx].data.len() {
-            kernel.vfs_files[vidx].data[at] = chunk[i]
-        } else {
-            kernel.vfs_files[vidx].data.push(chunk[i])
-        }
+    let cur_len = kernel.vfs_files[vidx].data.len()
+    let overwrite = if pos < cur_len {
+        let room = cur_len - pos
+        if size < room { size } else { room }
+    } else {
+        0u64
+    }
+    if overwrite > 0u64 {
+        let _ = std.slice.copy_bytes(
+            mut kernel.vfs_files[vidx].data[pos..pos + overwrite],
+            chunk[0u64..overwrite],
+        )
+    }
+    if overwrite < size {
+        kernel.vfs_files[vidx].data.push_bytes(chunk[overwrite..size])
     }
     kernel.fs_fds[slot].pos = pos + size
     if nwr_ea != 0u32 {
@@ -1742,11 +1745,10 @@ pub fn sys_fs_ftruncate(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext
         return set_ret(mut ctx, ps3_core.CELL_EBADF)
     }
     let vidx = kernel.fs_fds[slot].vfs_idx.to_u64()
-    while kernel.vfs_files[vidx].data.len() > size {
-        let _ = try kernel.vfs_files[vidx].data.pop()
-    }
-    while kernel.vfs_files[vidx].data.len() < size {
-        kernel.vfs_files[vidx].data.push(0u8)
+    if kernel.vfs_files[vidx].data.len() > size {
+        kernel.vfs_files[vidx].data.truncate(size)
+    } else if kernel.vfs_files[vidx].data.len() < size {
+        kernel.vfs_files[vidx].data.resize_u8(size, 0u8)
     }
     set_ret(mut ctx, ps3_core.CELL_OK)
 }

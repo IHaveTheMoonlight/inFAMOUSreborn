@@ -181,8 +181,14 @@ pub fn native_rsx_calc_tex_mip_total_bytes(
         return -1i32
     }
 
-    let bw = block_w.to_u64()
-    let bh = block_h.to_u64()
+    // Lookup block sizes are always 1 or 4 texels; use exact power-of-two
+    // ceiling shifts instead of per-level integer division.
+    let bw_shift = if block_w == 4u32 { 2u32 } else { 0u32 }
+    let bh_shift = if block_h == 4u32 { 2u32 } else { 0u32 }
+    let bw_mask = (1u64 << bw_shift.to_u64()) - 1u64
+    let bh_mask = (1u64 << bh_shift.to_u64()) - 1u64
+    let bw_shift64 = bw_shift.to_u64()
+    let bh_shift64 = bh_shift.to_u64()
     let bpu = bytes_per_unit.to_u64()
     let levels = mip_levels.to_u64()
 
@@ -192,8 +198,8 @@ pub fn native_rsx_calc_tex_mip_total_bytes(
     let total: u64 = 0u64
     let level: u64 = 0u64
     while level < levels {
-        let blocks_x = (cur_w + bw - 1u64) / bw
-        let blocks_y = (cur_h + bh - 1u64) / bh
+        let blocks_x = (cur_w + bw_mask) >> bw_shift64
+        let blocks_y = (cur_h + bh_mask) >> bh_shift64
         total = total + blocks_x * blocks_y * cur_d * bpu
         if cur_w > 1u64 {
             cur_w = cur_w >> 1u64

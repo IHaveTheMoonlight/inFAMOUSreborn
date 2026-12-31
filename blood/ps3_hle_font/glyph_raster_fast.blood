@@ -310,6 +310,18 @@ pub fn native_font_blit_a8_copy_rows(
         let s_base = y * sp
         let d_base = y * dp
         let x: u64 = 0u64
+        while x + 64u64 <= w {
+            let v0 = std.simd.u8x32.load(src_a8, s_base + x)
+            let v1 = std.simd.u8x32.load(src_a8, s_base + x + 32u64)
+            std.simd.u8x32.store(v0, mut dst_a8, d_base + x)
+            std.simd.u8x32.store(v1, mut dst_a8, d_base + x + 32u64)
+            x += 64u64
+        }
+        while x + 32u64 <= w {
+            let v = std.simd.u8x32.load(src_a8, s_base + x)
+            std.simd.u8x32.store(v, mut dst_a8, d_base + x)
+            x += 32u64
+        }
         while x + 16u64 <= w {
             let v = std.simd.u8x16.load(src_a8, s_base + x)
             std.simd.u8x16.store(v, mut dst_a8, d_base + x)
@@ -349,15 +361,22 @@ pub fn native_font_measure_utf32_advance(
     let fb = fallback_adv.to_u32()
     let total: u32 = 0u32
     let i: u64 = 0u64
-    while i < n {
-        let cp = codepoints[i]
-        if cp < 256u32 {
-            let idx = cp.to_u64()
-            if idx < table_len {
-                total += adv_table_256[idx].to_u32()
+    if table_len >= 256u64 {
+        while i < n {
+            let cp = codepoints[i]
+            if cp < 256u32 {
+                total += adv_table_256[cp.to_u64()].to_u32()
             } else {
                 total += fb
             }
+            i += 1u64
+        }
+        return total
+    }
+    while i < n {
+        let cp = codepoints[i]
+        if cp < 256u32 && cp.to_u64() < table_len {
+            total += adv_table_256[cp.to_u64()].to_u32()
         } else {
             total += fb
         }

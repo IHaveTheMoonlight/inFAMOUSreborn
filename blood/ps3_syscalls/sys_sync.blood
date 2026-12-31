@@ -4,7 +4,7 @@ namespace ps3_syscalls
 // Helpers: thread priority lookup & waiter ordering
 // ============================================================================
 
-@inline
+@inline(always)
 priv fn thread_priority(kernel: Lv2Kernel, tid: u64) -> i32 {
     if tid != 0u64 {
         let direct = tid - 1u64
@@ -20,7 +20,7 @@ priv fn thread_priority(kernel: Lv2Kernel, tid: u64) -> i32 {
     1000i32
 }
 
-@inline
+@inline(always)
 priv fn remove_waiter_at(mut waiters: Vec<u64>, idx: u64) {
     let i = idx
     let last = waiters.len() - 1u64
@@ -28,7 +28,7 @@ priv fn remove_waiter_at(mut waiters: Vec<u64>, idx: u64) {
         waiters[i] = waiters[i + 1u64]
         i = i + 1u64
     }
-    let _ = try waiters.pop()
+    waiters.truncate(last)
 }
 
 priv fn insert_mutex_waiter(mut kernel: Lv2Kernel, idx: u64, protocol: u32, tid: u64) {
@@ -57,6 +57,7 @@ priv fn insert_mutex_waiter(mut kernel: Lv2Kernel, idx: u64, protocol: u32, tid:
     }
 }
 
+@inline(always)
 priv fn remove_waiter(mut waiters: Vec<u64>, tid: u64) {
     let found: Option<u64> = .None
     for i in 0u64..waiters.len() {
@@ -67,11 +68,12 @@ priv fn remove_waiter(mut waiters: Vec<u64>, tid: u64) {
     }
     let .Some(idx) = found else { return }
     let i = idx
-    while i + 1u64 < waiters.len() {
+    let last = waiters.len() - 1u64
+    while i < last {
         waiters[i] = waiters[i + 1u64]
         i = i + 1u64
     }
-    let _ = try waiters.pop()
+    waiters.truncate(last)
 }
 
 // ============================================================================
@@ -382,7 +384,7 @@ pub fn Lv2Kernel.cond_begin_wait(mut kernel: Lv2Kernel, cond_id: u32, tid: u64) 
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
 priv fn remove_cond_waiter_at(mut waiters: Vec<CondWaiter>, idx: u64) {
     let i = idx
     let last = waiters.len() - 1u64
@@ -390,7 +392,7 @@ priv fn remove_cond_waiter_at(mut waiters: Vec<CondWaiter>, idx: u64) {
         waiters[i] = waiters[i + 1u64]
         i = i + 1u64
     }
-    let _ = try waiters.pop()
+    waiters.truncate(last)
 }
 
 pub fn Lv2Kernel.cond_complete_wait(mut kernel: Lv2Kernel, cond_id: u32, tid: u64) -> i32 {
@@ -856,12 +858,12 @@ pub fn sys_rwlock_runlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuConte
         return set_ret(mut ctx, ps3_core.CELL_ESRCH)
     }
     let tid = ctx.thread_id
-    let found = false
-    for i in 0u64..kernel.rwlocks[idx].readers.len() {
+    let found = for i in 0u64..kernel.rwlocks[idx].readers.len() {
         if kernel.rwlocks[idx].readers[i] == tid {
-            found = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if !found {
         return set_ret(mut ctx, ps3_core.CELL_EPERM)

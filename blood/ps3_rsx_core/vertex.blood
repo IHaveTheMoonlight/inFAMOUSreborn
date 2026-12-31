@@ -540,6 +540,7 @@ priv fn rsx_decode_vm_attrib(vtype: u32, n: u32, vm: ps3_vm.GuestVm, ea: u32, de
 // Zero-allocation batch decode from a byte slice into tightly-packed [f32; 4] slots.
 // Hoists format dispatch and bounds calculations outside the vertex loop.
 // Returns the number of vertices decoded.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn rsx_vertex_decode_batch_into(vtype: u32, size: u32, stride: u32, source: [u8], base_off: u64, count: u64, mut dst: [f32]) -> u64 {
     let n = if size > 4u32 { 4u32 } else { size }
@@ -1269,6 +1270,7 @@ priv fn rsx_decode_vm_attrib_cached(
 
 // Zero-allocation fetch of one compact vertex (count * [f32; 4]) into dst[dst_off..].
 // Returns false if enabled ATTR0 fails to decode or dst is too small.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn rsx_vertex_fetch_one_into(plan: RsxVertexFetchPlan, gcm: GcmState, vm: ps3_vm.GuestVm, vref: RsxVertexRef, mut dst: [f32], dst_off: u64) -> bool {
     let nslots = plan.layout.count.to_u64()
@@ -1331,6 +1333,7 @@ pub fn rsx_vertex_fetch_one_into(plan: RsxVertexFetchPlan, gcm: GcmState, vm: ps
 // Zero-allocation batch fetch into dst. Writes valid vertices tightly packed at stride count*4 floats.
 // Caches the active 64 KB VM chunk across vertices & slots.
 // Returns the number of vertices written.
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn rsx_vertex_fetch_batch_into(plan: RsxVertexFetchPlan, gcm: GcmState, vm: ps3_vm.GuestVm, refs: [RsxVertexRef], mut dst: [f32]) -> u64 {
     let nslots = plan.layout.count.to_u64()
@@ -1351,8 +1354,7 @@ pub fn rsx_vertex_fetch_batch_into(plan: RsxVertexFetchPlan, gcm: GcmState, vm: 
             break
         }
         let vref = refs[i]
-        let ok = true
-        for slot in 0u64..nslots {
+        let ok = for slot in 0u64..nslots {
             let attr = plan.layout.attrs[slot].to_u64()
             let fetch = plan.attrs[attr]
             let def = fetch.default_value
@@ -1390,14 +1392,15 @@ pub fn rsx_vertex_fetch_batch_into(plan: RsxVertexFetchPlan, gcm: GcmState, vm: 
                 dst[d_off + 3u64] = v[3]
             } else {
                 if attr == 0u64 {
-                    ok = false
-                    break
+                    break false
                 }
                 dst[d_off] = def[0]
                 dst[d_off + 1u64] = def[1]
                 dst[d_off + 2u64] = def[2]
                 dst[d_off + 3u64] = def[3]
             }
+        } else {
+            true
         }
         if ok {
             written = written + 1u64

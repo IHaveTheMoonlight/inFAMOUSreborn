@@ -1289,7 +1289,7 @@ pub fn rsx_process_method(mut state: RsxState, mut vm: ps3_vm.GuestVm, method: u
 // GCM_STATE_PACKET / GCM_STATE_PACKET2 / DCOAL)
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn swizzle_be_u32x4(src_be: [u8], off: u64, sw32: simd<u8, 16>) -> simd<u8, 16> {
     std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, off), sw32)

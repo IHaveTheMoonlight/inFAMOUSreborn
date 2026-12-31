@@ -28,6 +28,16 @@ priv const GCM_TZC_ZCULL_WORDS: u64 = 48u64
 priv const GCM_TZC_TILED_MAX_PITCH: u32 = 0x10000u32
 priv const GCM_TZC_ALIGN64_MASK_U64: u64 = 0xFFFFFFFFFFFFFFC0u64
 priv const GCM_TZC_ALIGN64K_MASK_U64: u64 = 0xFFFFFFFFFFFF0000u64
+priv const GCM_TZC_TILED_PITCHES: [u32; 32] = [
+    0x0200u32, 0x0300u32, 0x0400u32, 0x0500u32,
+    0x0600u32, 0x0700u32, 0x0800u32, 0x0A00u32,
+    0x0C00u32, 0x0D00u32, 0x0E00u32, 0x1000u32,
+    0x1400u32, 0x1800u32, 0x1A00u32, 0x1C00u32,
+    0x2000u32, 0x2800u32, 0x3000u32, 0x3400u32,
+    0x3800u32, 0x4000u32, 0x5000u32, 0x6000u32,
+    0x6800u32, 0x7000u32, 0x8000u32, 0xA000u32,
+    0xC000u32, 0xD000u32, 0xE000u32, 0x10000u32,
+]
 
 // ----------------------------------------------------------------------------
 // 1. Tile region lookup
@@ -130,22 +140,19 @@ pub fn native_rsx_gcm_align_tiled_pitch(raw_pitch: u32) -> i32 {
         return -1i32
     }
 
-    let pitches: [u32; 32] = [
-        0x0200u32, 0x0300u32, 0x0400u32, 0x0500u32,
-        0x0600u32, 0x0700u32, 0x0800u32, 0x0A00u32,
-        0x0C00u32, 0x0D00u32, 0x0E00u32, 0x1000u32,
-        0x1400u32, 0x1800u32, 0x1A00u32, 0x1C00u32,
-        0x2000u32, 0x2800u32, 0x3000u32, 0x3400u32,
-        0x3800u32, 0x4000u32, 0x5000u32, 0x6000u32,
-        0x6800u32, 0x7000u32, 0x8000u32, 0xA000u32,
-        0xC000u32, 0xD000u32, 0xE000u32, 0x10000u32,
-    ]
-    let i: u64 = 0u64
-    while i < 32u64 {
-        if pitches[i] >= raw_pitch {
-            return pitches[i].to_i32()
+    let lo: u64 = 0u64
+    let hi: u64 = 32u64
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let pitch = GCM_TZC_TILED_PITCHES[mid]
+        if pitch < raw_pitch {
+            lo = mid + 1u64
+        } else {
+            hi = mid
         }
-        i += 1u64
+    }
+    if lo < 32u64 {
+        return GCM_TZC_TILED_PITCHES[lo].to_i32()
     }
     -1i32
 }

@@ -235,37 +235,77 @@ pub fn native_rsx_clip_outcode_batch(
         return -1i32
     }
 
-    let z01 = zero_to_one_z != 0u32
     let inside: i32 = 0i32
     let i: u64 = 0u64
+    if zero_to_one_z != 0u32 {
+        while i < n {
+            let base = i * 4u64
+            let x = clip_xyzw[base]
+            let y = clip_xyzw[base + 1u64]
+            let z = clip_xyzw[base + 2u64]
+            let w = clip_xyzw[base + 3u64]
+            let neg_w = 0.0f32 - w
+
+            let code: u8 = 0u8
+            if x < neg_w {
+                code = code | 0x01u8
+            }
+            if x > w {
+                code = code | 0x02u8
+            }
+            if y < neg_w {
+                code = code | 0x04u8
+            }
+            if y > w {
+                code = code | 0x08u8
+            }
+            if z < 0.0f32 {
+                code = code | 0x10u8
+            }
+            if z > w {
+                code = code | 0x20u8
+            }
+            let bad = std.f32.is_nan(x) ||
+                std.f32.is_nan(y) ||
+                std.f32.is_nan(z) ||
+                std.f32.is_nan(w) ||
+                w <= 0.0f32
+            if bad {
+                code = code | 0x40u8
+            }
+
+            out_codes[i] = code
+            if code == 0u8 {
+                inside = inside + 1i32
+            }
+            i = i + 1u64
+        }
+        return inside
+    }
+
     while i < n {
         let base = i * 4u64
         let x = clip_xyzw[base]
         let y = clip_xyzw[base + 1u64]
         let z = clip_xyzw[base + 2u64]
         let w = clip_xyzw[base + 3u64]
+        let neg_w = 0.0f32 - w
 
         let code: u8 = 0u8
-        if x < 0.0f32 - w {
+        if x < neg_w {
             code = code | 0x01u8
         }
         if x > w {
             code = code | 0x02u8
         }
-        if y < 0.0f32 - w {
+        if y < neg_w {
             code = code | 0x04u8
         }
         if y > w {
             code = code | 0x08u8
         }
-        if z01 {
-            if z < 0.0f32 {
-                code = code | 0x10u8
-            }
-        } else {
-            if z < 0.0f32 - w {
-                code = code | 0x10u8
-            }
+        if z < neg_w {
+            code = code | 0x10u8
         }
         if z > w {
             code = code | 0x20u8

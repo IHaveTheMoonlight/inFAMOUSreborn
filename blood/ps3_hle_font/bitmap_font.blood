@@ -13,7 +13,7 @@ pub const BITMAP_FONT_BASELINE: i32 = 12i32
 
 @overflow(wrap)
 pub fn bitmap_has_glyph(code: u32) -> bool {
-    if code >= 0x20u32 && code <= 0x7Eu32 {
+    if code - 0x20u32 < 0x5Fu32 {
         return true
     }
     code == 0x2190u32 || code == 0x2191u32 || code == 0x2192u32 || code == 0x2193u32
@@ -144,7 +144,8 @@ pub fn bitmap_render_scaled(code: u32, out_w: i32, out_h: i32, weight: f32, slan
     let w = if out_w < 1i32 { 1i32 } else { out_w }
     let h = if out_h < 1i32 { 1i32 } else { out_h }
     let rows = bitmap_glyph_rows(code)
-    let buf = Vec.with_capacity<u8>(w.to_u64() * h.to_u64())
+    let rw = w.to_u64()
+    let buf = Vec.zeroed_u8(rw * h.to_u64())
     let inv_w = 8.0f32 / w.to_f32()
     let inv_h = 16.0f32 / h.to_f32()
     let bold_expand = if weight > 0.0f32 { std.f32.min(weight * 0.4f32, 0.8f32) } else { 0.0f32 }
@@ -167,11 +168,9 @@ pub fn bitmap_render_scaled(code: u32, out_w: i32, out_h: i32, weight: f32, slan
             if iy3 >= 0i32 && iy3 < 16i32 { rows[iy3.to_u64()] } else { 0u8 },
         ]
         if !bold_on && no_slant && (rbytes[0] | rbytes[1] | rbytes[2] | rbytes[3]) == 0u8 {
-            for _px in 0i32..w {
-                buf.push(0u8)
-            }
             continue
         }
+        let row_base = py.to_u64() * rw
         let sh0 = slant * (12.0f32 - (base_y + 0.125f32) * inv_h) * 0.5f32
         let sh1 = slant * (12.0f32 - (base_y + 0.375f32) * inv_h) * 0.5f32
         let sh2 = slant * (12.0f32 - (base_y + 0.625f32) * inv_h) * 0.5f32
@@ -223,7 +222,7 @@ pub fn bitmap_render_scaled(code: u32, out_w: i32, out_h: i32, weight: f32, slan
                 }
             }
             let alpha = std.f32.round(std.f32.clamp(acc * inv16, 0.0f32, 255.0f32)).to_i32()
-            buf.push(alpha.to_u8())
+            buf[row_base + px.to_u64()] = alpha.to_u8()
         }
     }
     buf

@@ -178,11 +178,9 @@ pub fn sys_process_get_paramsfo(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCon
 pub fn Lv2Kernel.set_paramsfo(mut kernel: Lv2Kernel, data: [u8]) {
     kernel.paramsfo.clear()
     let n = if data.len() < 256u64 { data.len() } else { 256u64 }
-    for i in 0u64..n {
-        kernel.paramsfo.push(data[i])
-    }
-    while kernel.paramsfo.len() < 256u64 {
-        kernel.paramsfo.push(0u8)
+    kernel.paramsfo.push_bytes(data[0u64..n])
+    if kernel.paramsfo.len() < 256u64 {
+        kernel.paramsfo.resize_u8(256u64, 0u8)
     }
 }
 

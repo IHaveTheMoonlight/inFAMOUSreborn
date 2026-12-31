@@ -33,6 +33,9 @@
 #include "ppu_tls.h"   /* PPU_THREAD_LOCAL, without a second ppu_context */
 #include "ppu_store_observer.h"
 #include "ppu_recomp.h"
+#ifndef PPU_INJECT_BASE_C
+#  define PPU_INJECT_BASE_C 0x20000000u   /* matches the port header default */
+#endif
 #include "ps3emu/milestone.h"   /* ps3_ms / ps3_msf -- boot milestone log */     /* ppu_context, func decls, ppu_recomp_register */
 #include "../memory/vm.h"   /* vm_commit -- sys_mmapper_search_and_map maps for real */
 #include "../platform/win32_compat.h"      /* Win32 types, interlocked ops, Sleep/QPC on POSIX */
@@ -957,6 +960,7 @@ extern "C" void spu_coh_notify_write(uint32_t addr);
  * -----------------------------------------------------------------------*/
 extern "C" PPU_THREAD_LOCAL ppu_context* g_active_ctx;   /* fwd (defined below) */
 extern "C" void dep_note(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);   /* v31f, spu_channels.c */
+extern "C" int  g_dep_trace_enabled;   /* spu_channels.c: fast DEP_TRACE gate */
 extern "C" void dep_dump_ea(uint32_t);
 extern "C" void dep_dump_job(uint32_t, int);   /* v32 */
 extern "C" void spurs_pm_dump_lanes(uint32_t);   /* v31h, spurs_policy.c */
@@ -1220,9 +1224,8 @@ extern "C" int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val)
         if (ok) spu_coh_notify_write(ea32);
         spu_lockline_unlock_ea(ea32);
     }
-    { extern int g_dep_trace_enabled;
-      if (__builtin_expect(ok && g_dep_trace_enabled, 0))
-          dep_note(ea32, expected, val, 4, self ? (uint32_t)self->lr : 0u, self ? (uint32_t)self->thread_id : 0u); }
+    if (__builtin_expect(ok && g_dep_trace_enabled, 0))
+        dep_note(ea32, expected, val, 4, self ? (uint32_t)self->lr : 0u, self ? (uint32_t)self->thread_id : 0u);
     if (ok) ppu_resv_break(ea);
     resv_unlock(L);
     if (__builtin_expect(s_stwcx_diag != 0, 0))
@@ -1257,9 +1260,11 @@ extern "C" int ppu_stdcx64(uint64_t ea, uint64_t expected, uint64_t val)
         if (ok) spu_coh_notify_write((uint32_t)ea);
         spu_lockline_unlock_ea((uint32_t)ea);
     }
-    if (ok) { ppu_context* _sx = g_active_ctx;   /* v31f DEP_TRACE: both halves */
-              dep_note((uint32_t)ea, (uint32_t)(expected >> 32), (uint32_t)(val >> 32), 4, _sx ? (uint32_t)_sx->lr : 0u, _sx ? (uint32_t)_sx->thread_id : 0u);
-              dep_note((uint32_t)ea + 4, (uint32_t)expected, (uint32_t)val, 4, _sx ? (uint32_t)_sx->lr : 0u, _sx ? (uint32_t)_sx->thread_id : 0u); }
+    if (ok && __builtin_expect(g_dep_trace_enabled, 0)) {   /* v31f DEP_TRACE: both halves */
+        const uint32_t lr = self ? (uint32_t)self->lr : 0u;
+        const uint32_t tid = self ? (uint32_t)self->thread_id : 0u;
+        dep_note((uint32_t)ea, (uint32_t)(expected >> 32), (uint32_t)(val >> 32), 4, lr, tid);
+        dep_note((uint32_t)ea + 4, (uint32_t)expected, (uint32_t)val, 4, lr, tid); }
     if (ok) { ppu_resv_break(ea); ppu_resv_break(ea + 4); }  /* 8-byte store spans two words */
     resv_unlock(L);
     if (ok && g_ww_lo && (uint32_t)ea + 4u >= g_ww_lo && (uint32_t)ea < g_ww_hi) {
@@ -1441,7 +1446,7 @@ static uint32_t g_tls_vaddr = 0, g_tls_filesz = 0, g_tls_memsz = 0;
  * memory and stays on the fast path (spu_raw_is_reg excludes it). */
 #include "../spu/spu_raw.h"
 
-static int vm_oob_report(uint32_t a, uint32_t n)
+static PS3L_NOINLINE PS3L_COLD int vm_oob_report(uint32_t a, uint32_t n)
 {
     {
         static int logged = 0;
@@ -1522,7 +1527,7 @@ extern "C" { uint32_t g_null_sweep_hi = 0; }   /* 0 = not sweeping */
 extern "C" void ppu_vm_gate_update(void);  /* v96b: recompute the inline-access limits (below) */
 static uint32_t g_null_sweep_last = 0;
 static unsigned g_null_sweep_tid = 0;
-static int vm_null_store_report(uint32_t a, uint32_t v, int width, void* ra)
+static PS3L_NOINLINE PS3L_COLD int vm_null_store_report(uint32_t a, uint32_t v, int width, void* ra)
 {
     static int en = -1;
     if (en < 0) { const char* e = getenv("PS3_NULL_WRITE");
@@ -1574,7 +1579,7 @@ static int vm_null_store_report(uint32_t a, uint32_t v, int width, void* ra)
  * title. If it becomes load-bearing, replace it with a faulting store. */
 
 
-static int vm_null_sweep(uint32_t a)
+static PS3L_NOINLINE PS3L_COLD int vm_null_sweep(uint32_t a)
 {
     /* Only the sweeping thread's stores count. The flag is global so the hot
      * path stays one compare, but every other thread keeps storing while a
@@ -1678,37 +1683,45 @@ static inline int vm_coh_reserved(uint32_t ea)
     return (s_coh_bitmap[line >> 3] >> (line & 7)) & 1u;
 }
 extern "C" void dep_note_span(uint32_t, const uint8_t*, const uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t);
-/* v32: 8/16-bit stores were invisible to DEP_TRACE -- and the WWS dependency
+/* v32: 8/16-bit stores were invisible to DEP_TRACE -- the WWS dependency
  * counter is the HIGH HALFWORD of its word (`CCCC wid05`), so a PPU `sth` that
  * bumps it never showed up. Note the containing word's old/new value. */
-extern "C" int dep_trace_on(void);
 static inline void vm_dep_note_small(uint32_t a, const uint8_t* src, uint32_t n)
 {
-    if (!dep_trace_on()) return;
+    if (__builtin_expect(g_dep_trace_enabled == 0, 1)) return;
     uint32_t w = a & ~3u;
     if (((a + n - 1) & ~3u) != w) return;
     uint8_t ow[4], nw[4];
     memcpy(ow, vm_base + w, 4); memcpy(nw, ow, 4);
     memcpy(nw + (a - w), src, n);
     if (memcmp(ow, nw, 4) == 0) return;
-    dep_note_span(w, ow, nw, 4, 7, g_active_ctx ? (uint32_t)g_active_ctx->lr : 0u,
-                  g_active_ctx ? (uint32_t)g_active_ctx->thread_id : 0u);
+    ppu_context* const c = g_active_ctx;
+    dep_note_span(w, ow, nw, 4, 7, c ? (uint32_t)c->lr : 0u,
+                  c ? (uint32_t)c->thread_id : 0u);
+}
+static PS3L_NOINLINE PS3L_COLD void vm_coh_write_slow(uint32_t ea, const void* src, uint32_t n)
+{
+    const uint32_t l0 = ea & ~127u, l1 = (ea + n - 1u) & ~127u;
+    if (l0 == l1) spu_lockline_lock_ea(l0); else spu_lockline_lock();
+    memcpy(vm_base + ea, src, n);
+    spu_coh_notify_write(ea);
+    if (l0 == l1) spu_lockline_unlock_ea(l0); else spu_lockline_unlock();
 }
 #define VM_WRITE_COH(a, src, n)                                               \
     do {                                                                      \
-        if ((n) >= 4) dep_note_span((uint32_t)(a), vm_base + (uint32_t)(a),  \
-            (const uint8_t*)(src), (n), 5, g_active_ctx ? (uint32_t)g_active_ctx->lr : 0u, \
-            g_active_ctx ? (uint32_t)g_active_ctx->thread_id : 0u);           \
-        else vm_dep_note_small((uint32_t)(a), (const uint8_t*)(src), (n));   \
-        if (vm_coh_reserved((uint32_t)(a))) {                                 \
-            uint32_t _l0 = (uint32_t)(a) & ~127u, _l1 = ((uint32_t)(a) + (n) - 1u) & ~127u; \
-            if (_l0 == _l1) spu_lockline_lock_ea(_l0); else spu_lockline_lock(); \
+        if ((n) >= 4) {                                                       \
+            if (__builtin_expect(g_dep_trace_enabled != 0, 0)) {              \
+                ppu_context* const _dc = g_active_ctx;                        \
+                dep_note_span((uint32_t)(a), vm_base + (uint32_t)(a),         \
+                    (const uint8_t*)(src), (n), 5,                            \
+                    _dc ? (uint32_t)_dc->lr : 0u,                             \
+                    _dc ? (uint32_t)_dc->thread_id : 0u);                     \
+            }                                                                 \
+        } else vm_dep_note_small((uint32_t)(a), (const uint8_t*)(src), (n));  \
+        if (__builtin_expect(vm_coh_reserved((uint32_t)(a)), 0))               \
+            vm_coh_write_slow((uint32_t)(a), (const void*)(src), (n));        \
+        else                                                                  \
             memcpy(vm_base + (uint32_t)(a), (src), (n));                      \
-            spu_coh_notify_write((uint32_t)(a));                              \
-            if (_l0 == _l1) spu_lockline_unlock_ea(_l0); else spu_lockline_unlock(); \
-        } else {                                                              \
-            memcpy(vm_base + (uint32_t)(a), (src), (n));                      \
-        }                                                                     \
     } while (0)
 
 /* 2026-10-04 (FPS v28): FAST guest-memory accessors. Every lifted PPU load/store
@@ -1801,6 +1814,8 @@ static int vm_fast_init(void)
     { const char* e = getenv("PS3_NULL_READ"); (void)e; }
     fprintf(stderr, "[vm] guest memory accessors: %s path%s\n", fast ? "FAST" : "slow (diagnostics)",
             fast ? " (VM_SLOW=1 / VM_HOTREAD=1 for the diagnostic hooks)" : "");
+    { const char* e = getenv("DEP_TRACE");
+      g_dep_trace_enabled = (e && *e == '1') ? 1 : 0; }
     g_vm_fast = fast;
     { const char* e = getenv("PPU_INLINE_LOADS");
       g_vm_fast_inline = (fast && !(e && *e == '0')) ? 1 : 0;
@@ -1889,12 +1904,13 @@ static inline void ppu_null_read_report(uint32_t a, int width, void* ra)
     fflush(stderr);
 }
 
-uint8_t  vm_read8 (uint64_t a) { if (vm_oob((uint32_t)a,1)) return 0;
-    if (VM_FAST()) return vm_base[(uint32_t)a];
+static PS3L_NOINLINE PS3L_COLD uint8_t vm_read8_cold(uint64_t a, void* ra)
+{
+    if (g_vm_fast < 0 && vm_fast_init()) return vm_base[(uint32_t)a];
     vm_hotmap((uint32_t)a,1);
-    if ((uint32_t)a < 0x10000u) ppu_null_read_report((uint32_t)a, 1, __builtin_return_address(0));
+    if ((uint32_t)a < 0x10000u) ppu_null_read_report((uint32_t)a, 1, ra);
 #ifdef VM_SAMPLE_READS
-    { static uint64_t c=0; if ((++c % 2000000ull)==0) fprintf(stderr, "[sample] read8  0x%08X ra0=%p ra1=%p\n", (uint32_t)a, __builtin_return_address(0), __builtin_return_address(1)); }
+    { static uint64_t c=0; if ((++c % 2000000ull)==0) fprintf(stderr, "[sample] read8  0x%08X ra0=%p ra1=%p\n", (uint32_t)a, ra, __builtin_return_address(1)); }
 #endif
     /* PPU_FORCE_READ_ADDR also applies at byte width. The u32 path has had this
      * for a while; a title's own feature flags are usually BYTES, so the u32
@@ -1918,27 +1934,60 @@ uint8_t  vm_read8 (uint64_t a) { if (vm_oob((uint32_t)a,1)) return 0;
      *
      * Every width shares one window so a byte-at-a-time strcmp is caught as
      * readily as a word load. */
-    ppu_rwatch_hit((uint32_t)a, 1, __builtin_return_address(0));
+    ppu_rwatch_hit((uint32_t)a, 1, ra);
     { static PPU_THREAD_LOCAL uint32_t last=0xFFFFFFFFu; static PPU_THREAD_LOCAL uint32_t n=0;
       if ((uint32_t)a==last) { if (++n==200000) {
           fprintf(stderr, "[HOTREAD8] spinning on 0x%08X val=0x%02X tid=%lu guest-fn=0x%08X\n",
                   (uint32_t)a, vm_base[(uint32_t)a], (unsigned long)GetCurrentThreadId(),
-                  ppu_prof_resolve_host(__builtin_return_address(0)));
+                  ppu_prof_resolve_host(ra));
           n=0; } }
       else { last=(uint32_t)a; n=0; } }
-    return vm_base[(uint32_t)a]; }
-uint16_t vm_read16(uint64_t a) { if (vm_oob((uint32_t)a,2)) return 0;
-    if (VM_FAST()) { uint16_t fv; memcpy(&fv, vm_base + (uint32_t)a, 2); return __builtin_bswap16(fv); }
-    ppu_rwatch_hit((uint32_t)a, 2, __builtin_return_address(0)); vm_hotmap((uint32_t)a,2); uint16_t v; memcpy(&v, vm_base + (uint32_t)a, 2);
+    return vm_base[(uint32_t)a];
+}
+uint8_t  vm_read8 (uint64_t a) {
+    if (__builtin_expect(vm_oob((uint32_t)a, 1), 0)) return 0;
+    if (__builtin_expect(g_vm_fast > 0, 1)) return vm_base[(uint32_t)a];
+    return vm_read8_cold(a, __builtin_return_address(0));
+}
+static PS3L_NOINLINE PS3L_COLD uint16_t vm_read16_cold(uint64_t a, void* ra)
+{
+    if (g_vm_fast < 0 && vm_fast_init()) {
+        uint16_t fv; memcpy(&fv, vm_base + (uint32_t)a, 2);
+        return __builtin_bswap16(fv);
+    }
+    ppu_rwatch_hit((uint32_t)a, 2, ra); vm_hotmap((uint32_t)a,2); uint16_t v; memcpy(&v, vm_base + (uint32_t)a, 2);
     { static PPU_THREAD_LOCAL uint32_t last=0xFFFFFFFFu; static PPU_THREAD_LOCAL uint32_t n=0;
       if ((uint32_t)a==last) { if (++n==200000) { fprintf(stderr, "[HOTREAD16] spinning on 0x%08X\n", (uint32_t)a); n=0; } } else { last=(uint32_t)a; n=0; } }
-    return __builtin_bswap16(v); }
-uint32_t vm_read32(uint64_t a) { if (vm_oob((uint32_t)a,4)) return 0;
-    if (VM_FAST() && (uint32_t)a != (VM_HLE_INJECT_BASE + 0x2008u)) {
-        if (spu_raw_is_reg((uint32_t)a)) { uint32_t _rv; if (spu_raw_reg_load((uint32_t)a, &_rv)) return _rv; }
-        uint32_t fv; memcpy(&fv, vm_base + (uint32_t)a, 4); return __builtin_bswap32(fv); }
-    ppu_rwatch_hit((uint32_t)a, 4, __builtin_return_address(0));
-    if ((uint32_t)a < 0x10000u) ppu_null_read_report((uint32_t)a, 4, __builtin_return_address(0));
+    return __builtin_bswap16(v);
+}
+uint16_t vm_read16(uint64_t a) {
+    if (__builtin_expect(vm_oob((uint32_t)a, 2), 0)) return 0;
+    if (__builtin_expect(g_vm_fast > 0, 1)) {
+        uint16_t fv; memcpy(&fv, vm_base + (uint32_t)a, 2);
+        return __builtin_bswap16(fv);
+    }
+    return vm_read16_cold(a, __builtin_return_address(0));
+}
+static PS3L_NOINLINE PS3L_COLD uint32_t vm_read32_spu(uint32_t ea)
+{
+    uint32_t rv;
+    if (spu_raw_reg_load(ea, &rv)) return rv;
+    uint32_t fv; memcpy(&fv, vm_base + ea, 4);
+    return __builtin_bswap32(fv);
+}
+static PS3L_NOINLINE PS3L_COLD uint32_t vm_read32_cold(uint64_t a, void* ra)
+{
+    const uint32_t ea = (uint32_t)a;
+    if (g_vm_fast < 0 && vm_fast_init() && ea != (VM_HLE_INJECT_BASE + 0x2008u)) {
+        if (spu_raw_is_reg(ea)) {
+            uint32_t rv;
+            if (spu_raw_reg_load(ea, &rv)) return rv;
+        }
+        uint32_t fv; memcpy(&fv, vm_base + ea, 4);
+        return __builtin_bswap32(fv);
+    }
+    ppu_rwatch_hit((uint32_t)a, 4, ra);
+    if ((uint32_t)a < 0x10000u) ppu_null_read_report((uint32_t)a, 4, ra);
     /* Raw SPU problem state: reading the outbound mailbox POPS it, so that one
      * cannot be served out of memory. Everything else in the window the SPU
      * thread keeps current, so it falls through to the plain load. */
@@ -2050,17 +2099,32 @@ uint32_t vm_read32(uint64_t a) { if (vm_oob((uint32_t)a,4)) return 0;
 #endif
       } }
       else { last=(uint32_t)a; n=0; } }
-    return __builtin_bswap32(v); }
-uint64_t vm_read64(uint64_t a) { if (vm_oob((uint32_t)a,8)) return 0;
-    if (VM_FAST()) { uint64_t fv; memcpy(&fv, vm_base + (uint32_t)a, 8); return __builtin_bswap64(fv); }
+    return __builtin_bswap32(v);
+}
+uint32_t vm_read32(uint64_t a) {
+    const uint32_t ea = (uint32_t)a;
+    if (__builtin_expect(vm_oob(ea, 4), 0)) return 0;
+    if (__builtin_expect(g_vm_fast > 0 && ea != (VM_HLE_INJECT_BASE + 0x2008u), 1)) {
+        if (__builtin_expect(spu_raw_is_reg(ea), 0)) return vm_read32_spu(ea);
+        uint32_t fv; memcpy(&fv, vm_base + ea, 4);
+        return __builtin_bswap32(fv);
+    }
+    return vm_read32_cold(a, __builtin_return_address(0));
+}
+static PS3L_NOINLINE PS3L_COLD uint64_t vm_read64_cold(uint64_t a, void* ra)
+{
+    if (g_vm_fast < 0 && vm_fast_init()) {
+        uint64_t fv; memcpy(&fv, vm_base + (uint32_t)a, 8);
+        return __builtin_bswap64(fv);
+    }
     vm_hotmap((uint32_t)a,8);
-    if ((uint32_t)a < 0x10000u) ppu_null_read_report((uint32_t)a, 8, __builtin_return_address(0));
+    if ((uint32_t)a < 0x10000u) ppu_null_read_report((uint32_t)a, 8, ra);
     uint64_t v; memcpy(&v, vm_base + (uint32_t)a, 8);
 #ifdef VM_SAMPLE_READS
     { static uint64_t c=0; if ((++c % 2000000ull)==0) fprintf(stderr, "[sample] read64 0x%08X\n", (uint32_t)a); }
 #endif
     { static PPU_THREAD_LOCAL uint32_t last=0xFFFFFFFFu; static PPU_THREAD_LOCAL uint32_t n=0;
-      if ((uint32_t)a==last) { if (++n==200000) { fprintf(stderr, "[HOTREAD64] spinning on 0x%08X (=0x%016llX) guest-fn=0x%08X\n", (uint32_t)a, (unsigned long long)__builtin_bswap64(v), ppu_prof_resolve_host(__builtin_return_address(0))); n=0;
+      if ((uint32_t)a==last) { if (++n==200000) { fprintf(stderr, "[HOTREAD64] spinning on 0x%08X (=0x%016llX) guest-fn=0x%08X\n", (uint32_t)a, (unsigned long long)__builtin_bswap64(v), ppu_prof_resolve_host(ra)); n=0;
 #ifdef _WIN32
         { static int64_t wa=-2; if(wa==-2){const char*e=getenv("PPU_SPINBT"); wa=e?(int64_t)strtoul(e,0,0):-1;}
           if(wa>=0 && (uint32_t)a==(uint32_t)wa){ static int once=0; if(!once){ once=1;
@@ -2081,7 +2145,16 @@ uint64_t vm_read64(uint64_t a) { if (vm_oob((uint32_t)a,8)) return 0;
             if(bg&&(tgt-bh)<0x1400) p+=snprintf(ln+p,sizeof(ln)-p," func_%08X+0x%llX",bg,(unsigned long long)(tgt-bh)); }
           fprintf(stderr,"%s\n",ln); } } } }
 #endif
-    return __builtin_bswap64(v); }
+    return __builtin_bswap64(v);
+}
+uint64_t vm_read64(uint64_t a) {
+    if (__builtin_expect(vm_oob((uint32_t)a, 8), 0)) return 0;
+    if (__builtin_expect(g_vm_fast > 0, 1)) {
+        uint64_t fv; memcpy(&fv, vm_base + (uint32_t)a, 8);
+        return __builtin_bswap64(fv);
+    }
+    return vm_read64_cold(a, __builtin_return_address(0));
+}
 /* Self-arming write-watch on the Bink SPURS sync area (skip-freeze debug).
  * The barrier probe in the lifted code sets g_barrier_sync_watch = sync base;
  * any PPU store into [base+0x40, base+0xC0) is then logged with its guest
@@ -2247,11 +2320,13 @@ extern "C" void ppu_ww_note_atomic(uint32_t ea, uint32_t val, int width, void* r
 {
     barrier_watch_hit(ea, val, width, ra);
 }
-void vm_write8 (uint64_t a, uint8_t  v) {
-    if (VM_FAST() && !g_barrier_sync_watch) {
-        if (vm_oob((uint32_t)a,1) || vm_null_store((uint32_t)a, v, 1, __builtin_return_address(0))) return;
-        VM_WRITE_COH(a, &v, 1); return; }
-    barrier_watch_hit((uint32_t)a, v, 1, __builtin_return_address(0)); if (vm_oob((uint32_t)a,1) || vm_null_store((uint32_t)a, v, 1, __builtin_return_address(0))) return;
+static PS3L_NOINLINE PS3L_COLD void vm_write8_cold(uint64_t a, uint8_t v, void* ra)
+{
+    if (g_vm_fast < 0 && vm_fast_init() && !g_barrier_sync_watch) {
+        if (vm_oob((uint32_t)a, 1) || vm_null_store((uint32_t)a, v, 1, ra)) return;
+        VM_WRITE_COH(a, &v, 1); return;
+    }
+    barrier_watch_hit((uint32_t)a, v, 1, ra); if (vm_oob((uint32_t)a,1) || vm_null_store((uint32_t)a, v, 1, ra)) return;
 #ifdef _WIN32
     /* PT detector: does this byte-write turn its word into the hunted truncated value? */
     { if(g_pt_val==-2){const char*e=getenv("PT"); g_pt_val=e?(int64_t)strtoul(e,0,16):-1;}
@@ -2260,23 +2335,50 @@ void vm_write8 (uint64_t a, uint8_t  v) {
         if(nw==(uint32_t)g_pt_val && cur!=(uint32_t)g_pt_val) pt_record(wa);
         else if(((uint32_t)a&3)==0 && v!=0) pt_restore(wa); /* MSB byte set non-zero = restored */ } }
 #endif
-    VM_WRITE_COH(a, &v, 1); }
+    VM_WRITE_COH(a, &v, 1);
+}
+void vm_write8 (uint64_t a, uint8_t  v) {
+    const uint32_t ea = (uint32_t)a;
+    if (__builtin_expect(g_vm_fast > 0 && !g_barrier_sync_watch &&
+                         ea >= 0x1000u && g_null_sweep_hi == 0 &&
+                         (ppu_vm_size == 0 || (uint64_t)ea + 1u <= ppu_vm_size) &&
+                         g_dep_trace_enabled == 0 && !vm_coh_reserved(ea), 1)) {
+        vm_base[ea] = v;
+        return;
+    }
+    vm_write8_cold(a, v, __builtin_return_address(0));
+}
+static PS3L_NOINLINE PS3L_COLD void vm_write16_cold(uint64_t a, uint16_t v, void* ra)
+{
+    if (g_vm_fast < 0 && vm_fast_init() && !g_barrier_sync_watch) {
+        if (vm_oob((uint32_t)a, 2) || vm_null_store((uint32_t)a, v, 2, ra)) return;
+        const uint16_t rv = __builtin_bswap16(v); VM_WRITE_COH(a, &rv, 2); return;
+    }
+    barrier_watch_hit((uint32_t)a, v, 2, ra); if (vm_oob((uint32_t)a,2) || vm_null_store((uint32_t)a, v, 2, ra)) return;
+    v = __builtin_bswap16(v); VM_WRITE_COH(a, &v, 2);
+}
 void vm_write16(uint64_t a, uint16_t v) {
-    if (VM_FAST() && !g_barrier_sync_watch) {
-        if (vm_oob((uint32_t)a,2) || vm_null_store((uint32_t)a, v, 2, __builtin_return_address(0))) return;
-        v = __builtin_bswap16(v); VM_WRITE_COH(a, &v, 2); return; }
-    barrier_watch_hit((uint32_t)a, v, 2, __builtin_return_address(0)); if (vm_oob((uint32_t)a,2) || vm_null_store((uint32_t)a, v, 2, __builtin_return_address(0))) return;
-    v = __builtin_bswap16(v); VM_WRITE_COH(a, &v, 2); }
-void vm_write32(uint64_t a, uint32_t v) {
-    if (__builtin_expect((uint32_t)a - g_ppu_store_observer.begin < g_ppu_store_observer.size, 0))
-        g_ppu_store_observer.notify((uint32_t)a, v, ppu_active_lr());
-    if (VM_FAST() && !g_barrier_sync_watch) {
-        if (vm_oob((uint32_t)a,4) || vm_null_store((uint32_t)a, v, 4, __builtin_return_address(0))) return;
-        uint32_t _fv = __builtin_bswap32(v); VM_WRITE_COH(a, &_fv, 4);
+    const uint32_t ea = (uint32_t)a;
+    if (__builtin_expect(g_vm_fast > 0 && !g_barrier_sync_watch &&
+                         ea >= 0x1000u && g_null_sweep_hi == 0 &&
+                         (ppu_vm_size == 0 || (uint64_t)ea + 2u <= ppu_vm_size) &&
+                         g_dep_trace_enabled == 0 && !vm_coh_reserved(ea), 1)) {
+        const uint16_t rv = __builtin_bswap16(v);
+        __builtin_memcpy(vm_base + ea, &rv, 2);
+        return;
+    }
+    vm_write16_cold(a, v, __builtin_return_address(0));
+}
+static PS3L_NOINLINE PS3L_COLD void vm_write32_cold(uint64_t a, uint32_t v, void* ra)
+{
+    if (g_vm_fast < 0 && vm_fast_init() && !g_barrier_sync_watch) {
+        if (vm_oob((uint32_t)a, 4) || vm_null_store((uint32_t)a, v, 4, ra)) return;
+        const uint32_t rv = __builtin_bswap32(v); VM_WRITE_COH(a, &rv, 4);
         if (spu_raw_is_reg((uint32_t)a)) spu_raw_reg_store((uint32_t)a, v, 4);
-        if (__builtin_expect((uint32_t)a == (VM_HLE_INJECT_BASE + 0x2000u), 0)) { if (s_putstat) gcm_putstat(v); cellGcm_put_kick(); }   /* v221B PUTSTAT */
-        return; }
-    barrier_watch_hit((uint32_t)a, v, 4, __builtin_return_address(0)); if (vm_oob((uint32_t)a,4) || vm_null_store((uint32_t)a, v, 4, __builtin_return_address(0))) return;
+        if ((uint32_t)a == (VM_HLE_INJECT_BASE + 0x2000u)) { if (s_putstat) gcm_putstat(v); cellGcm_put_kick(); }
+        return;
+    }
+    barrier_watch_hit((uint32_t)a, v, 4, ra); if (vm_oob((uint32_t)a,4) || vm_null_store((uint32_t)a, v, 4, ra)) return;
 #ifdef _WIN32
     /* PT restore: a full-word store of a valid pointer (high byte set) to a
      * previously-truncated slot clears the record (that truncation was transient). */
@@ -2288,7 +2390,31 @@ void vm_write32(uint64_t a, uint32_t v) {
        * have side effects. The plain store above still happens -- the registers
        * are guest memory and the PPU reads most of them straight back. */
       if (spu_raw_is_reg((uint32_t)a)) spu_raw_reg_store((uint32_t)a, _v, 4);
-      if ((uint32_t)a == (VM_HLE_INJECT_BASE + 0x2000u)) { if (s_putstat) gcm_putstat(_v); cellGcm_put_kick(); } } }   /* v221B PUTSTAT */
+      if ((uint32_t)a == (VM_HLE_INJECT_BASE + 0x2000u)) { if (s_putstat) gcm_putstat(_v); cellGcm_put_kick(); } }   /* v221B PUTSTAT */
+}
+static PS3L_NOINLINE PS3L_COLD void vm_write32_observed(uint64_t a, uint32_t v, void* ra)
+{
+    g_ppu_store_observer.notify((uint32_t)a, v, ppu_active_lr());
+    vm_write32_cold(a, v, ra);
+}
+void vm_write32(uint64_t a, uint32_t v) {
+    const uint32_t ea = (uint32_t)a;
+    if (__builtin_expect(ea - g_ppu_store_observer.begin < g_ppu_store_observer.size, 0)) {
+        vm_write32_observed(a, v, __builtin_return_address(0));
+        return;
+    }
+    if (__builtin_expect(g_vm_fast > 0 && !g_barrier_sync_watch &&
+                         ea >= 0x1000u && g_null_sweep_hi == 0 &&
+                         (ppu_vm_size == 0 || (uint64_t)ea + 4u <= ppu_vm_size) &&
+                         g_dep_trace_enabled == 0 && !vm_coh_reserved(ea) &&
+                         !spu_raw_is_reg(ea) &&
+                         ea != (VM_HLE_INJECT_BASE + 0x2000u), 1)) {
+        const uint32_t rv = __builtin_bswap32(v);
+        __builtin_memcpy(vm_base + ea, &rv, 4);
+        return;
+    }
+    vm_write32_cold(a, v, __builtin_return_address(0));
+}
 /* v31i: the lifted PPU code wrote stvx (16 B) and dcbz (128 B) with a raw memcpy/memset
  * into vm_base -- no SPU lock-line serialisation, no reservation-lost notify, invisible
  * to DEP_TRACE. The freeze trace showed a WWS dependency counter being reset by exactly
@@ -2352,19 +2478,34 @@ extern "C" uint64_t ppu_atomic_add16(uint32_t ea, int32_t delta)
     spu_lockline_unlock_ea(ea);
     return v;
 }
-void vm_write64(uint64_t a, uint64_t v) {
-    if (VM_FAST() && !g_barrier_sync_watch) {
-        if (vm_oob((uint32_t)a,8) || vm_null_store((uint32_t)a, (uint32_t)(v >> 32), 8, __builtin_return_address(0))) return;
-        v = __builtin_bswap64(v); VM_WRITE_COH(a, &v, 8); return; }
+static PS3L_NOINLINE PS3L_COLD void vm_write64_cold(uint64_t a, uint64_t v, void* ra)
+{
+    if (g_vm_fast < 0 && vm_fast_init() && !g_barrier_sync_watch) {
+        if (vm_oob((uint32_t)a, 8) || vm_null_store((uint32_t)a, (uint32_t)(v >> 32), 8, ra)) return;
+        const uint64_t rv = __builtin_bswap64(v); VM_WRITE_COH(a, &rv, 8); return;
+    }
     /* PPU_WWATCH covers the 64-bit store too. It did not, which made the watch
      * blind to exactly the code that matters most for it: every bignum and
      * every 64-bit struct field is written with std, so a watch on one would
      * report nothing and read as "nobody writes this". Two halves so an
      * 8-byte store still shows up when only its low or high word is watched. */
-    barrier_watch_hit((uint32_t)a,     (uint32_t)(v >> 32), 4, __builtin_return_address(0));
-    barrier_watch_hit((uint32_t)a + 4, (uint32_t)v,         4, __builtin_return_address(0));
-    if (vm_oob((uint32_t)a,8) || vm_null_store((uint32_t)a, (uint32_t)(v >> 32), 8, __builtin_return_address(0))) return;
-    v = __builtin_bswap64(v); VM_WRITE_COH(a, &v, 8); }
+    barrier_watch_hit((uint32_t)a,     (uint32_t)(v >> 32), 4, ra);
+    barrier_watch_hit((uint32_t)a + 4, (uint32_t)v,         4, ra);
+    if (vm_oob((uint32_t)a,8) || vm_null_store((uint32_t)a, (uint32_t)(v >> 32), 8, ra)) return;
+    v = __builtin_bswap64(v); VM_WRITE_COH(a, &v, 8);
+}
+void vm_write64(uint64_t a, uint64_t v) {
+    const uint32_t ea = (uint32_t)a;
+    if (__builtin_expect(g_vm_fast > 0 && !g_barrier_sync_watch &&
+                         ea >= 0x1000u && g_null_sweep_hi == 0 &&
+                         (ppu_vm_size == 0 || (uint64_t)ea + 8u <= ppu_vm_size) &&
+                         g_dep_trace_enabled == 0 && !vm_coh_reserved(ea), 1)) {
+        const uint64_t rv = __builtin_bswap64(v);
+        __builtin_memcpy(vm_base + ea, &rv, 8);
+        return;
+    }
+    vm_write64_cold(a, v, __builtin_return_address(0));
+}
 }
 
 /* v156: the out-of-line fallback of the inline guest accessors in ppu_recomp.h (lifted code only).

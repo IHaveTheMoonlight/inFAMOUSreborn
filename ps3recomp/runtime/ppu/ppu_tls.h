@@ -44,12 +44,22 @@
 #  elif defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
      /* Static-linked runtime/executable TLS: resolve the offset from the thread
       * pointer directly instead of emitting a general-dynamic __tls_get_addr
-      * call on every hot read in -fPIC builds. Layout is unchanged. */
-#    define PPU_THREAD_LOCAL __thread __attribute__((tls_model("initial-exec")))
+      * call on every hot read in -fPIC builds. Layout is unchanged. v211: clang
+      * C++ also asserts constant initialization here, dropping the TLS-init
+      * guard for the same reason clang-cl needs it above. */
+#    if defined(__clang__) && defined(__cplusplus)
+#      define PPU_THREAD_LOCAL __attribute__((require_constant_initialization)) __thread __attribute__((tls_model("initial-exec")))
+#    else
+#      define PPU_THREAD_LOCAL __thread __attribute__((tls_model("initial-exec")))
+#    endif
 #  elif defined(_WIN32) && defined(__clang__)
 #    define PPU_THREAD_LOCAL __declspec(thread)
 #  elif defined(__APPLE__) && (defined(__GNUC__) || defined(__clang__))
-#    define PPU_THREAD_LOCAL __thread
+#    if defined(__clang__) && defined(__cplusplus)
+#      define PPU_THREAD_LOCAL __attribute__((require_constant_initialization)) __thread
+#    else
+#      define PPU_THREAD_LOCAL __thread
+#    endif
 #  else
 #    define PPU_THREAD_LOCAL __thread
 #  endif

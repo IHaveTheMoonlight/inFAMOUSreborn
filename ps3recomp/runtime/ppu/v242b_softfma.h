@@ -289,6 +289,35 @@ static V242B_ALWAYS_INLINE uint64_t v242b__round_inc(unsigned rc, unsigned sign,
     return (uint64_t)(is_rn ? rn_up : directed_up);
 }
 
+/* Cold half of the double FMA: subnormal / underflow (and FTZ) result encoding.
+ * Outlined so the hot normal path keeps a small frame and straight fallthrough. */
+static V242B_NOINL double v242b__fma_subnormal(uint64_t M, int x, unsigned rc,
+                                               unsigned sign, unsigned csr)
+{
+    int shift = 10 + (-1022 - x);
+    uint64_t Q, rem, half;
+    if (shift >= 64) { Q = 0; rem = 1; half = 2; /* nonzero, below half */ }
+    else { Q = M >> shift; rem = M & ((1ull << shift) - 1); half = 1ull << (shift - 1); }
+    Q += v242b__round_inc(rc, sign, rem, half, Q);
+    if (V242B_UNLIKELY((csr & 0x8000u) != 0)) {
+        /* FTZ: flush tiny results to signed zero. Hardware checks tininess
+         * on the 53-bit significand normalized at the minimum exponent, so a
+         * result that reaches the smallest normal survives only if it also
+         * rounds to it on that grid (thresholds 3/4 ulp for RN, 1/2 ulp for
+         * RU positive / RD negative; Q == 2^52 can only happen at x == -1023). */
+        int keep = 0;
+        if (Q >= (1ull << 52)) {
+            if (rc == 0) keep = rem >= 0x600u;
+            else if ((rc == 2 && !sign) || (rc == 1 && sign)) keep = rem > 0x400u;
+        }
+        if (!keep) Q = 0;
+    }
+    uint64_t bits = Q;   /* subnormal; Q == 2^52 encodes the smallest normal */
+    bits |= (uint64_t)sign << 63;
+    double r; memcpy(&r, &bits, 8);
+    return r;
+}
+
 static V242B_NOINL double v242b__fma_special(double a, double b, double c)
 {
     /* NaN / Inf anywhere: the plain ops give the IEEE special result (one rounding is
@@ -382,40 +411,19 @@ static V242B_NOINL double v242b_fma(double a, double b, double c)
           M = (uint64_t)(R >> sh2) | (lost ? 1 : 0); E = xl + sh2;
       } else { M = (uint64_t)R << (62 - t); E = xl - (62 - t); }
       const int x = E + 62;                      /* unbiased exponent of the top bit */
-      uint64_t Q, rem, half;
-      if (V242B_LIKELY(x >= -1022)) {
-          /* Normal result: fixed 10-bit drop, constant shifts. */
-          Q = M >> 10; rem = M & 0x3FFu; half = 0x200u;
-          Q += v242b__round_inc(rc, sign, rem, half, Q);
-          int xe = x;
-          if (V242B_UNLIKELY(Q >> 53)) { Q >>= 1; xe++; }
-          uint64_t bits;
-          if (V242B_UNLIKELY(xe > 1023)) {   /* overflow */
-              const int to_inf = (rc == 0) || (rc == 2 && !sign) || (rc == 1 && sign);
-              bits = to_inf ? 0x7FF0000000000000ull : 0x7FEFFFFFFFFFFFFFull;
-          } else bits = ((uint64_t)(xe + 1023) << 52) | (Q & 0xFFFFFFFFFFFFFull);
-          bits |= (uint64_t)sign << 63;
-          double r; memcpy(&r, &bits, 8);
-          return r;
-      }
-      int shift = 10 + (-1022 - x);
-      if (shift >= 64) { Q = 0; rem = 1; half = 2; /* nonzero, below half */ }
-      else { Q = M >> shift; rem = M & ((1ull << shift) - 1); half = 1ull << (shift - 1); }
+      if (V242B_UNLIKELY(x < -1022))
+          return v242b__fma_subnormal(M, x, rc, sign, csr);
+      /* Normal result: fixed 10-bit drop, constant shifts. */
+      uint64_t Q = M >> 10, rem = M & 0x3FFu;
+      const uint64_t half = 0x200u;
       Q += v242b__round_inc(rc, sign, rem, half, Q);
-      if (V242B_UNLIKELY((csr & 0x8000u) != 0)) {
-          /* FTZ: flush tiny results to signed zero. Hardware checks tininess
-           * on the 53-bit significand normalized at the minimum exponent, so a
-           * result that reaches the smallest normal survives only if it also
-           * rounds to it on that grid (thresholds 3/4 ulp for RN, 1/2 ulp for
-           * RU positive / RD negative; Q == 2^52 can only happen at x == -1023). */
-          int keep = 0;
-          if (Q >= (1ull << 52)) {
-              if (rc == 0) keep = rem >= 0x600u;
-              else if ((rc == 2 && !sign) || (rc == 1 && sign)) keep = rem > 0x400u;
-          }
-          if (!keep) Q = 0;
-      }
-      uint64_t bits = Q;   /* subnormal; Q == 2^52 encodes the smallest normal */
+      int xe = x;
+      if (V242B_UNLIKELY(Q >> 53)) { Q >>= 1; xe++; }
+      uint64_t bits;
+      if (V242B_UNLIKELY(xe > 1023)) {   /* overflow */
+          const int to_inf = (rc == 0) || (rc == 2 && !sign) || (rc == 1 && sign);
+          bits = to_inf ? 0x7FF0000000000000ull : 0x7FEFFFFFFFFFFFFFull;
+      } else bits = ((uint64_t)(xe + 1023) << 52) | (Q & 0xFFFFFFFFFFFFFull);
       bits |= (uint64_t)sign << 63;
       double r; memcpy(&r, &bits, 8);
       return r;

@@ -178,7 +178,12 @@ static PAD_NOINLINE int start(void)
 
 static uint8_t axis8(float v)
 {
-    int i = 128 + (int)lrintf(v * 127.0f);
+    /* Round v*127 to nearest-even without a libm call: adding 1.5*2^23
+     * (ULP 1.0 across the whole +/-127 range) rounds in the float unit and
+     * subtracting it back yields the exact integer, matching lrintf under
+     * the default rounding mode on x86, ARM64 and MSVC. */
+    const float rounded = (v * 127.0f + 12582912.0f) - 12582912.0f;
+    int i = 128 + (int)rounded;
     return (uint8_t)(i < 0 ? 0 : i > 255 ? 255 : i);
 }
 

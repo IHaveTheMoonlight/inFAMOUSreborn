@@ -32,18 +32,24 @@
  * through the vm accessors (cellPad.c idiom) -- dereferencing the "pointer"
  * as host memory faults (LBP: cellKbGetInfo memset at guest-stack EA
  * 0x0FEFF814 crashed the boot right after the loading phase). */
-static inline void kb_put_be16(u8* p, u16 v)
-{
-    p[0] = (u8)(v >> 8);
-    p[1] = (u8)v;
-}
-
 static inline void kb_put_be32(u8* p, u32 v)
 {
-    p[0] = (u8)(v >> 24);
-    p[1] = (u8)(v >> 16);
-    p[2] = (u8)(v >> 8);
-    p[3] = (u8)v;
+    const u32 be = ps3_bswap32(v);
+    memcpy(p, &be, 4u);
+}
+
+/* Byte-swap count host-order u16 keycodes in place to guest big-endian.  The
+ * simple loop auto-vectorizes to SSE2/SSE4.1/AVX2 or NEON swaps on every
+ * optimizing compiler and stays a correct portable scalar loop elsewhere.
+ * Kept out of line so the two slow builders share one compact kernel. */
+static KB_NOINLINE void kb_bswap16_inplace(u8* p, u32 count)
+{
+    for (u32 i = 0; i < count; i++) {
+        u16 w;
+        memcpy(&w, p + (size_t)i * 2u, 2u);
+        w = ps3_bswap16(w);
+        memcpy(p + (size_t)i * 2u, &w, 2u);
+    }
 }
 
 /* One batched guest store for a prepared big-endian packet: one coherence
@@ -362,9 +368,10 @@ static KB_NOINLINE s32 kb_getdata_packet_slow(KbPortState* kb, u32 ea,
         for (s32 i = 0; i < lim; i++) {
             u16 code = kb->event_buf[i];
             if (ascii) code = kb_raw_to_ascii(code, mkey);
-            kb_put_be16(out + total, code);
+            memcpy(out + total, &code, 2u);
             total += 2;
         }
+        kb_bswap16_inplace(out + 12, (u32)lim);
         /* Clear event buffer after reading */
         kb->event_count = 0;
     }
@@ -388,11 +395,12 @@ static KB_NOINLINE s32 kb_getdata_keys_slow(KbPortState* kb, u32 ea,
             bits &= bits - 1;
             u16 code = (u16)((w << 6) + bit);
             if (ascii) code = kb_raw_to_ascii(code, mkey);
-            kb_put_be16(out + total, code);
+            memcpy(out + total, &code, 2u);
             total += 2;
             count++;
         }
     }
+    kb_bswap16_inplace(out + 12, (u32)count);
     kb_put_be32(out + 0x08, (u32)count);
     kb_vm_write_packed(ea, out, total);
     return CELL_OK;
@@ -446,14 +454,17 @@ s32 cellKbGetData(u32 port_no, CellKbData* data)
  * not u32s -- SDK/RPCS3 layout). */
 static KB_FORCEINLINE void kb_build_info(u8* out)
 {
-    kb_put_be32(out + 0x00, s_kb_max_connect);
+    const u32 max_connect = s_kb_max_connect;     /* Init allows 1 or 2 */
+    const int on0 = s_kb_ports[0].connected != 0;
+    kb_put_be32(out + 0x00, max_connect);
     kb_put_be32(out + 0x08, 0);                    /* system info flags */
+    out[0x0C] = (u8)(on0 ? CELL_KB_STATUS_CONNECTED : 0);
 
-    u32 connected = 0;
-    for (u32 i = 0; i < s_kb_max_connect; i++) {
-        int on = s_kb_ports[i].connected;
-        out[0x0C + i] = (u8)(on ? CELL_KB_STATUS_CONNECTED : 0);
-        if (on) connected++;
+    u32 connected = (u32)on0;
+    if (max_connect > 1u) {
+        const int on1 = s_kb_ports[1].connected != 0;
+        out[0x0D] = (u8)(on1 ? CELL_KB_STATUS_CONNECTED : 0);
+        connected += (u32)on1;
     }
     kb_put_be32(out + 0x04, connected);            /* now_connect */
 }

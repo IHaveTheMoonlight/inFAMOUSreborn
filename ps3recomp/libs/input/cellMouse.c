@@ -490,21 +490,25 @@ s32 cellMouseGetDataList(u32 port_no, CellMouseDataList* data)
 #define MOUSE_INFO_PRODUCT   0x10Au
 #define MOUSE_INFO_STATUS    0x208u
 #define MOUSE_INFO_SIZE      0x287u
-#define MOUSE_INFO_MAX_MICE  127u
 
 static MOUSE_FORCEINLINE void mouse_build_info(u8* out)
 {
     memset(out, 0, MOUSE_INFO_SIZE);
     mouse_put_be32(out + 0, s_mouse_max_connect);
 
+    /* Init accepts max_connect 1..CELL_MOUSE_MAX_MICE (2), so unroll the two
+     * possible port slots without the 127/table bounds checks. */
     u32 connected = 0;
-    for (u32 i = 0; i < s_mouse_max_connect && i < MOUSE_INFO_MAX_MICE
-                    && i < CELL_MOUSE_MAX_MICE; i++) {
-        if (!s_mouse_ports[i].connected)
-            continue;
-        out[MOUSE_INFO_STATUS + i] = CELL_MOUSE_STATUS_CONNECTED;
-        mouse_put_be16(out + MOUSE_INFO_VENDOR  + i * 2, 0x054C); /* Sony */
-        mouse_put_be16(out + MOUSE_INFO_PRODUCT + i * 2, 0x0001);
+    if (s_mouse_ports[0].connected) {
+        out[MOUSE_INFO_STATUS + 0] = CELL_MOUSE_STATUS_CONNECTED;
+        mouse_put_be16(out + MOUSE_INFO_VENDOR  + 0, 0x054C); /* Sony */
+        mouse_put_be16(out + MOUSE_INFO_PRODUCT + 0, 0x0001);
+        connected = 1;
+    }
+    if (s_mouse_max_connect > 1u && s_mouse_ports[1].connected) {
+        out[MOUSE_INFO_STATUS + 1] = CELL_MOUSE_STATUS_CONNECTED;
+        mouse_put_be16(out + MOUSE_INFO_VENDOR  + 2, 0x054C);
+        mouse_put_be16(out + MOUSE_INFO_PRODUCT + 2, 0x0001);
         connected++;
     }
     mouse_put_be32(out + 4, connected);

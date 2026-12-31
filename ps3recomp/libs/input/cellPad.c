@@ -141,11 +141,35 @@ PAD_ALIGN64 static int s_data_fresh[PAD_MAX_HOST_PORTS];
  * key tap that starts and ends between two reads -- "Press Start" ignored. */
 PAD_ALIGN64 static volatile long s_latch[PAD_MAX_HOST_PORTS];
 
-/* Branchless digital button -> pressure-byte (0 or 255) fill. */
-static inline u8 pad_btn_press_u8(u16 btns, u16 mask)
-{
-    return (u8)(-((btns & mask) != 0));
-}
+/* Branchless digital button -> pressure-byte (0 or 255) fill.
+ *
+ * The ten pressure bytes are contiguous and only depend on the d-pad nibble,
+ * the face-button nibble and the L1/R1 pair, so a few tiny shared LUTs replace
+ * ten test/set/neg/store sequences with three small copies.  Byte arrays keep
+ * the table endian-neutral on every host. */
+static const u8 s_pad_press_dpad[16][4] = {
+    { 0x00, 0x00, 0x00, 0x00 }, { 0x00, 0x00, 0xFF, 0x00 },
+    { 0xFF, 0x00, 0x00, 0x00 }, { 0xFF, 0x00, 0xFF, 0x00 },
+    { 0x00, 0x00, 0x00, 0xFF }, { 0x00, 0x00, 0xFF, 0xFF },
+    { 0xFF, 0x00, 0x00, 0xFF }, { 0xFF, 0x00, 0xFF, 0xFF },
+    { 0x00, 0xFF, 0x00, 0x00 }, { 0x00, 0xFF, 0xFF, 0x00 },
+    { 0xFF, 0xFF, 0x00, 0x00 }, { 0xFF, 0xFF, 0xFF, 0x00 },
+    { 0x00, 0xFF, 0x00, 0xFF }, { 0x00, 0xFF, 0xFF, 0xFF },
+    { 0xFF, 0xFF, 0x00, 0xFF }, { 0xFF, 0xFF, 0xFF, 0xFF }
+};
+static const u8 s_pad_press_face[16][4] = {
+    { 0x00, 0x00, 0x00, 0x00 }, { 0xFF, 0x00, 0x00, 0x00 },
+    { 0x00, 0xFF, 0x00, 0x00 }, { 0xFF, 0xFF, 0x00, 0x00 },
+    { 0x00, 0x00, 0xFF, 0x00 }, { 0xFF, 0x00, 0xFF, 0x00 },
+    { 0x00, 0xFF, 0xFF, 0x00 }, { 0xFF, 0xFF, 0xFF, 0x00 },
+    { 0x00, 0x00, 0x00, 0xFF }, { 0xFF, 0x00, 0x00, 0xFF },
+    { 0x00, 0xFF, 0x00, 0xFF }, { 0xFF, 0xFF, 0x00, 0xFF },
+    { 0x00, 0x00, 0xFF, 0xFF }, { 0xFF, 0x00, 0xFF, 0xFF },
+    { 0x00, 0xFF, 0xFF, 0xFF }, { 0xFF, 0xFF, 0xFF, 0xFF }
+};
+static const u8 s_pad_press_shoulder[4][2] = {
+    { 0x00, 0x00 }, { 0xFF, 0x00 }, { 0x00, 0xFF }, { 0xFF, 0xFF }
+};
 
 static inline void pad_fill_press_from_buttons(PadHostState* hs, u16 btns)
 {
@@ -154,16 +178,9 @@ static inline void pad_fill_press_from_buttons(PadHostState* hs, u16 btns)
         memset(&hs->press_right, 0, 10);
         return;
     }
-    hs->press_right    = pad_btn_press_u8(btns, CELL_PAD_CTRL_RIGHT);
-    hs->press_left     = pad_btn_press_u8(btns, CELL_PAD_CTRL_LEFT);
-    hs->press_up       = pad_btn_press_u8(btns, CELL_PAD_CTRL_UP);
-    hs->press_down     = pad_btn_press_u8(btns, CELL_PAD_CTRL_DOWN);
-    hs->press_triangle = pad_btn_press_u8(btns, CELL_PAD_CTRL_TRIANGLE);
-    hs->press_circle   = pad_btn_press_u8(btns, CELL_PAD_CTRL_CIRCLE);
-    hs->press_cross    = pad_btn_press_u8(btns, CELL_PAD_CTRL_CROSS);
-    hs->press_square   = pad_btn_press_u8(btns, CELL_PAD_CTRL_SQUARE);
-    hs->press_l1       = pad_btn_press_u8(btns, CELL_PAD_CTRL_L1);
-    hs->press_r1       = pad_btn_press_u8(btns, CELL_PAD_CTRL_R1);
+    memcpy(&hs->press_right, s_pad_press_dpad[(btns >> 4) & 0xFu], 4u);
+    memcpy(&hs->press_triangle, s_pad_press_face[(btns >> 12) & 0xFu], 4u);
+    memcpy(&hs->press_l1, s_pad_press_shoulder[(btns >> 10) & 0x3u], 2u);
 }
 #ifdef _WIN32
   #define PAD_LATCH_OR(p, v)      InterlockedOr(&s_latch[p], (long)(v))
@@ -2170,6 +2187,28 @@ static inline void pad_vm_zero_pad_packet(u32 ea)
     if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) ppu_resv_break_store(ea);
 }
 
+/* PPU_WWATCH cold logging for the all-zero (disconnected / invalid port)
+ * packet: same 4-byte length word and 2-byte slot widths as the general path. */
+static PAD_NOINLINE void pad_zero_packet_watch(u32 ea)
+{
+    PS3_WW_CHECK(ea + 0, 0u, 4);
+    for (u32 i = 0; i < CELL_PAD_MAX_CODES; i++)
+        PS3_WW_CHECK(ea + 4u + i * 2u, 0u, 2);
+}
+
+/* Disconnected / out-of-host-table port: the whole CellPadData is zeros
+ * (len=0, no active codes), independent of env overrides and fresh/latch
+ * state.  Keep it out of the struct-building outlined path so polling every
+ * absent port costs a compact guarded zero-fill instead of a canary frame. */
+static PAD_NOINLINE s32 pad_getdata_zero_packet(u32 ea)
+{
+    const u32 packet_bytes = 4u + (u32)CELL_PAD_MAX_CODES * 2u;
+    if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + packet_bytes > g_ww_lo))
+        pad_zero_packet_watch(ea);
+    pad_vm_zero_pad_packet(ea);
+    return CELL_OK;
+}
+
 /* Consolidated env-var bitmask for cellPadGetData so normal gameplay pays a
  * single branch instead of 8 separate static-int env checks per poll. */
 enum {
@@ -2460,18 +2499,15 @@ static PAD_NOINLINE void pad_intro_skip_apply(u16* d1p, u16* d2p, int intro_open
 
 static PAD_NOINLINE s32 pad_getdata_outlined(u32 port_no, u32 env_flags, u32 ea, int gate)
 {
-    /* Build only the populated prefix in _d; tail bytes of be_buf are zeroed once. */
+    /* Build only the populated prefix in _d; tail bytes of be_buf are zeroed once.
+     * cellPadGetData routes disconnected / out-of-range ports to the all-zero
+     * packet path first, so this builder only sees a valid host-table port. */
     CellPadData _d; CellPadData* data = &_d;
-    u32 active_codes = 0;
+    u32 active_codes;
     u16 latched_used = 0;
 
-    if (port_no >= PAD_MAX_HOST_PORTS || (!s_host_state[port_no].connected && port_no != 0)) {
-        data->len = 0;
-        goto emit;   /* len=0, active_codes=0 -> full zeroed packet */
-    }
     /* port 0 is always a valid (virtual) pad; s_host_state[0] is neutral if no
      * physical device, which yields no-buttons-pressed data below. */
-
     {
     PadHostState* hs = &s_host_state[port_no];
     /* An in-game system dialog (libs/video/rsx_ui_overlay.c) owns the pad while it is up, as on
@@ -2616,7 +2652,6 @@ static PAD_NOINLINE s32 pad_getdata_outlined(u32 port_no, u32 env_flags, u32 ea,
     }
     }  /* end connected block */
 
-emit:
     {
         if (!(env_flags & PAD_ENV_ALWAYS_CHANGE) && port_no < PAD_MAX_HOST_PORTS && data->len) {
             if (!PAD_FRESH_LOAD(port_no)) data->len = 0;   /* nothing new: end the drain */
@@ -2628,24 +2663,14 @@ emit:
     }
     {
         const u32 packet_bytes = 4u + (u32)CELL_PAD_MAX_CODES * 2u;
-        if (active_codes == 0) {
-            /* Disconnected / invalid port: the whole packet is zeros. */
-            if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + packet_bytes > g_ww_lo)) {
-                PS3_WW_CHECK(ea + 0, (u32)data->len, 4);
-                for (u32 _i = 0; _i < CELL_PAD_MAX_CODES; _i++)
-                    PS3_WW_CHECK(ea + 4 + _i * 2u, 0u, 2);
+        if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + packet_bytes > g_ww_lo)) {
+            PS3_WW_CHECK(ea + 0, (u32)data->len, 4);
+            for (u32 _i = 0; _i < CELL_PAD_MAX_CODES; _i++) {
+                u16 hv = (_i < active_codes) ? data->button[_i] : 0u;
+                PS3_WW_CHECK(ea + 4 + _i * 2u, hv, 2);
             }
-            pad_vm_zero_pad_packet(ea);
-        } else {
-            if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + packet_bytes > g_ww_lo)) {
-                PS3_WW_CHECK(ea + 0, (u32)data->len, 4);
-                for (u32 _i = 0; _i < CELL_PAD_MAX_CODES; _i++) {
-                    u16 hv = (_i < active_codes) ? data->button[_i] : 0u;
-                    PS3_WW_CHECK(ea + 4 + _i * 2u, hv, 2);
-                }
-            }
-            pad_vm_write_pad_packet(ea, data->len, data->button, active_codes);
         }
+        pad_vm_write_pad_packet(ea, data->len, data->button, active_codes);
     }
     return CELL_OK;
 }
@@ -2677,7 +2702,7 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
     const u32 ea = (u32)(uintptr_t)data_guest;
     if (PAD_UNLIKELY(port_no >= PAD_MAX_HOST_PORTS ||
                      (!s_host_state[port_no].connected && port_no != 0)))
-        return pad_getdata_outlined(port_no, env_flags, ea, 0);
+        return pad_getdata_zero_packet(ea);
 
     extern int uiov_pad_gate(void);
     const int gate = uiov_pad_gate();

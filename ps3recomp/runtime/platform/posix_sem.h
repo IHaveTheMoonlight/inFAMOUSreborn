@@ -34,7 +34,7 @@
 #include <time.h>
 
 #if defined(__GNUC__) || defined(__clang__)
-#  define PS3_SEM_COLD static __attribute__((noinline, unused))
+#  define PS3_SEM_COLD static __attribute__((noinline, cold, unused))
 #else
 #  define PS3_SEM_COLD static inline
 #endif

@@ -87,7 +87,8 @@ typedef struct ps3_w32_cpu_anchor {
     uint32_t pad;
     uint64_t tsc0;
     uint64_t mono0_ns;
-    uint8_t  pad_line[40];
+    uint64_t ns_q32;       /* cached copy of s_w32_tsc_ns_q32 on the anchor line */
+    uint8_t  pad_line[32];
 } ps3_w32_cpu_anchor;
 
 #define PS3_W32_CPU_ANCHOR_MAX 256u
@@ -181,6 +182,7 @@ static const ps3_w32_cpu_anchor* w32_anchor_init_cpu(unsigned int cpu_slot, uint
         if (!__atomic_load_n(&target->inited, __ATOMIC_RELAXED)) {
             target->tsc0     = (uint64_t)c;
             target->mono0_ns = (uint64_t)m.tv_sec * 1000000000ull + (uint64_t)m.tv_nsec;
+            target->ns_q32   = s_w32_tsc_ns_q32;
             __atomic_store_n(&target->inited, 1, __ATOMIC_RELEASE);
         }
         a = target;
@@ -209,10 +211,13 @@ static PS3__NOINLINE unsigned long long w32_mono_ns_anchor_slow(unsigned int cpu
                                                                uint64_t now_tsc)
 {
     const ps3_w32_cpu_anchor* a = w32_anchor_init_cpu(cpu, &now_tsc);
-    uint64_t dt = __builtin_expect(now_tsc >= a->tsc0, 1)
-                ? (now_tsc - a->tsc0) : 0ull;
-    unsigned long long ns = (unsigned long long)a->mono0_ns
-                          + (unsigned long long)(((__uint128_t)dt * s_w32_tsc_ns_q32) >> 32);
+    uint64_t tsc0  = a->tsc0;
+    uint64_t mono0 = a->mono0_ns;
+    uint64_t q32   = a->ns_q32;
+    uint64_t dt = __builtin_expect(now_tsc >= tsc0, 1)
+                ? (now_tsc - tsc0) : 0ull;
+    unsigned long long ns = (unsigned long long)mono0
+                          + (unsigned long long)(((__uint128_t)dt * q32) >> 32);
     unsigned long long last = t_w32_last_mono_ns;
     if (__builtin_expect(ns < last, 0)) return last;
     t_w32_last_mono_ns = ns;
@@ -233,10 +238,13 @@ unsigned long long ps3_mono_ns_fast(void)
     const ps3_w32_cpu_anchor* a = &s_w32_cpu_anchors[cpu];
     if (__builtin_expect(!__atomic_load_n(&a->inited, __ATOMIC_ACQUIRE), 0))
         return w32_mono_ns_anchor_slow(cpu, now_tsc);
-    uint64_t dt = __builtin_expect(now_tsc >= a->tsc0, 1)
-                ? (now_tsc - a->tsc0) : 0ull;
-    unsigned long long ns = (unsigned long long)a->mono0_ns
-                          + (unsigned long long)(((__uint128_t)dt * s_w32_tsc_ns_q32) >> 32);
+    uint64_t tsc0  = a->tsc0;
+    uint64_t mono0 = a->mono0_ns;
+    uint64_t q32   = a->ns_q32;
+    uint64_t dt = __builtin_expect(now_tsc >= tsc0, 1)
+                ? (now_tsc - tsc0) : 0ull;
+    unsigned long long ns = (unsigned long long)mono0
+                          + (unsigned long long)(((__uint128_t)dt * q32) >> 32);
     unsigned long long last = t_w32_last_mono_ns;
     if (__builtin_expect(ns < last, 0)) return last;
     t_w32_last_mono_ns = ns;
@@ -359,7 +367,7 @@ static void obj_release_locked(ps3_obj* o)
 }
 
 /* Something a waiter might be waiting for changed. Call with s_lock held. */
-static void obj_changed_locked(ps3_obj* o)
+static PS3__ALWAYS_INLINE void obj_changed_locked(ps3_obj* o)
 {
     if (o->waiters) pthread_cond_broadcast(&o->cv);
     if (s_multi_waiters) pthread_cond_broadcast(&s_multi);
@@ -380,9 +388,7 @@ static unsigned long long mono_ns(void)
  * reports its creation and exit stamps in. */
 static unsigned long long now_ft(void)
 {
-    FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    return ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    return ps3__filetime_now_u64();
 }
 
 static void ft_store(FILETIME* out, unsigned long long v)
@@ -436,25 +442,20 @@ static void obj_consume_locked(ps3_obj* o, unsigned long long now)
 
 /* The earliest time at which `o` could become signaled by the clock alone,
  * or 0 if never. Call with s_lock held. */
-static unsigned long long obj_next_due_locked(const ps3_obj* o)
+static PS3__ALWAYS_INLINE unsigned long long obj_next_due_locked(const ps3_obj* o)
 {
     return (o->kind == OBJ_TIMER && o->timer_set) ? o->due_ns : 0ull;
 }
 
-/* Wait on `cv` (with s_lock) until `deadline_ns` (monotonic; 0 = forever),
- * capped by `due_ns` when non-zero. `now` is the caller's current monotonic
- * reading whenever the wait is bounded; only an unbounded wait ignores it.
- * Returns 0 on wake, ETIMEDOUT past the deadline. Call with s_lock held. */
-static int wait_until_locked(pthread_cond_t* cv, unsigned long long deadline_ns,
-                             unsigned long long due_ns, unsigned long long now)
+/* Timed half of wait_until_locked, outlined so the infinite/timer-expired
+ * fast paths do not carry the address-taken timespec (and its stack canary
+ * under GCC). Call with s_lock held. */
+static PS3__NOINLINE int wait_until_locked_timed(pthread_cond_t* cv,
+                                                 unsigned long long deadline_ns,
+                                                 unsigned long long target,
+                                                 unsigned long long now)
 {
-    unsigned long long target = deadline_ns;
-    if (due_ns && (!target || due_ns < target)) target = due_ns;
-    if (!target) return pthread_cond_wait(cv, &s_lock);
-
-    if (deadline_ns && now >= deadline_ns) return ETIMEDOUT;
-    if (now >= target) return 0;               /* a timer came due: re-check */
-
+    (void)now;
     struct timespec ts;
 #if defined(__linux__)
     /* Waitable-object condvars use CLOCK_MONOTONIC on Linux, and target is
@@ -482,6 +483,24 @@ static int wait_until_locked(pthread_cond_t* cv, unsigned long long deadline_ns,
     if (rc == ETIMEDOUT && (!deadline_ns || mono_ns() < deadline_ns)) rc = 0;
 #endif
     return rc;
+}
+
+/* Wait on `cv` (with s_lock) until `deadline_ns` (monotonic; 0 = forever),
+ * capped by `due_ns` when non-zero. `now` is the caller's current monotonic
+ * reading whenever the wait is bounded; only an unbounded wait ignores it.
+ * Returns 0 on wake, ETIMEDOUT past the deadline. Call with s_lock held. */
+static PS3__ALWAYS_INLINE int wait_until_locked(pthread_cond_t* cv,
+                                                unsigned long long deadline_ns,
+                                                unsigned long long due_ns,
+                                                unsigned long long now)
+{
+    unsigned long long target = deadline_ns;
+    if (due_ns && (!target || due_ns < target)) target = due_ns;
+    if (!target) return pthread_cond_wait(cv, &s_lock);
+
+    if (deadline_ns && now >= deadline_ns) return ETIMEDOUT;
+    if (now >= target) return 0;               /* a timer came due: re-check */
+    return wait_until_locked_timed(cv, deadline_ns, target, now);
 }
 
 /* --- events ---------------------------------------------------------------- */
@@ -596,8 +615,7 @@ BOOL SetWaitableTimer(HANDLE h, const LARGE_INTEGER* due, LONG period_ms,
     } else {
         /* Absolute FILETIME: distance from the wall clock, applied to the
          * monotonic clock. */
-        FILETIME ft; GetSystemTimeAsFileTime(&ft);
-        unsigned long long wall = ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+        unsigned long long wall = ps3__filetime_now_u64();
         unsigned long long tgt  = (unsigned long long)due->QuadPart;
         due_ns = tgt > wall ? now + (tgt - wall) * 100ull : now;
     }
@@ -1729,6 +1747,19 @@ static inline int pl_equal_aligned(const volatile void* a, const void* cmp, size
 }
 
 #if defined(__linux__)
+/* Timed futex leg, outlined so wait_on_address_u32_slow's infinite path and
+ * loop do not own an address-taken timespec (GCC stack canary). The syscall
+ * itself dominates the extra call. */
+static PS3__NOINLINE long pl_futex_wait_until(const volatile uint32_t* addr32,
+                                              uint32_t exp, unsigned long long rem_ns)
+{
+    struct timespec rel;
+    rel.tv_sec  = (time_t)(rem_ns / 1000000000ull);
+    rel.tv_nsec = (long)(rem_ns % 1000000000ull);
+    return syscall(SYS_futex, (int*)(uintptr_t)addr32, FUTEX_WAIT_PRIVATE,
+                   (int)exp, &rel, NULL, 0);
+}
+
 static PS3__NOINLINE BOOL wait_on_address_u32_slow(const volatile uint32_t* addr32,
                                                    uint32_t exp, DWORD ms)
 {
@@ -1739,9 +1770,11 @@ static PS3__NOINLINE BOOL wait_on_address_u32_slow(const volatile uint32_t* addr
     for (;;) {
         if (__atomic_load_n(addr32, __ATOMIC_ACQUIRE) != exp)
             break;
-        struct timespec rel;
-        struct timespec* ptimeout = NULL;
-        if (ms != INFINITE) {
+        long r;
+        if (ms == INFINITE) {
+            r = syscall(SYS_futex, (int*)(uintptr_t)addr32, FUTEX_WAIT_PRIVATE,
+                        (int)exp, NULL, NULL, 0);
+        } else {
             unsigned long long now = mono_ns();
             if (!deadline) {
                 deadline = now + (unsigned long long)ms * 1000000ull;
@@ -1749,13 +1782,8 @@ static PS3__NOINLINE BOOL wait_on_address_u32_slow(const volatile uint32_t* addr
                 ok = FALSE;
                 break;
             }
-            unsigned long long rem = deadline - now;
-            rel.tv_sec  = (time_t)(rem / 1000000000ull);
-            rel.tv_nsec = (long)(rem % 1000000000ull);
-            ptimeout = &rel;
+            r = pl_futex_wait_until(addr32, exp, deadline - now);
         }
-        long r = syscall(SYS_futex, (int*)(uintptr_t)addr32, FUTEX_WAIT_PRIVATE,
-                         (int)exp, ptimeout, NULL, 0);
         if (r == 0 || errno == EAGAIN) {
             /* Re-read with ACQUIRE so callers/TSan observe waker's publish. */
             (void)__atomic_load_n(addr32, __ATOMIC_ACQUIRE);
@@ -1777,6 +1805,19 @@ static PS3__NOINLINE BOOL wait_on_address_u32_slow(const volatile uint32_t* addr
 }
 #endif
 
+/* Timed condvar leg for the generic parking-lot path, out of line for the
+ * same timespec/stack-canary reason as pl_futex_wait_until. */
+static PS3__NOINLINE int pl_cond_timedwait_bucket(unsigned b, DWORD ms)
+{
+    struct timespec ts;
+#if defined(__linux__)
+    ts = ps3__deadline_mono_ms(ms);
+#else
+    ts = ps3__deadline_ms(ms);
+#endif
+    return pthread_cond_timedwait(&s_pl[b].c, &s_pl[b].m, &ts);
+}
+
 static PS3__NOINLINE BOOL wait_on_address_generic(volatile VOID* address, PVOID compare,
                                                   SIZE_T size, DWORD ms)
 {
@@ -1791,12 +1832,7 @@ static PS3__NOINLINE BOOL wait_on_address_generic(volatile VOID* address, PVOID 
         if (ms == INFINITE) {
             rc = pthread_cond_wait(&s_pl[b].c, &s_pl[b].m);
         } else {
-#if defined(__linux__)
-            struct timespec ts = ps3__deadline_mono_ms(ms);
-#else
-            struct timespec ts = ps3__deadline_ms(ms);
-#endif
-            rc = pthread_cond_timedwait(&s_pl[b].c, &s_pl[b].m, &ts);
+            rc = pl_cond_timedwait_bucket(b, ms);
         }
         if (rc == ETIMEDOUT && pl_equal(address, compare, size)) ok = FALSE;
     }
@@ -1809,7 +1845,9 @@ static PS3__NOINLINE BOOL wait_on_address_generic(volatile VOID* address, PVOID 
 static PS3__NOINLINE BOOL wait_on_address_unaligned(volatile VOID* address, PVOID compare,
                                                      SIZE_T size, DWORD ms)
 {
-    if (!pl_equal(address, compare, size))
+    /* Called only after the alignment test failed, so pl_equal would take its
+     * slow memcmp leg anyway; skip the inline alignment check. */
+    if (!pl_equal_slow(address, compare, size))
         return TRUE;
     if (ms == 0) {
         SetLastError(ERROR_TIMEOUT);
@@ -1820,8 +1858,30 @@ static PS3__NOINLINE BOOL wait_on_address_unaligned(volatile VOID* address, PVOI
 
 BOOL WaitOnAddress(volatile VOID* address, PVOID compare, SIZE_T size, DWORD ms)
 {
-    if (__builtin_expect(!address || !compare ||
-                         (size != 1 && size != 2 && size != 4 && size != 8), 0)) {
+    if (__builtin_expect(!address || !compare, 0)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+#if defined(__linux__)
+    /* Aligned 4-byte WaitOnAddress is the Linux futex fast path; keeping it
+     * explicit avoids the generic size dispatch (which Clang lowers to a
+     * jump table) and the duplicate compare load on the wait leg. */
+    if (__builtin_expect(size == 4, 1)) {
+        if (__builtin_expect((((uintptr_t)address & 3u) != 0), 0))
+            return wait_on_address_unaligned(address, compare, size, ms);
+        uint32_t exp;
+        memcpy(&exp, compare, 4);
+        if (__builtin_expect(__atomic_load_n((const volatile uint32_t*)address,
+                                            __ATOMIC_ACQUIRE) != exp, 0))
+            return TRUE;
+        if (__builtin_expect(ms == 0, 0)) {
+            SetLastError(ERROR_TIMEOUT);
+            return FALSE;
+        }
+        return wait_on_address_u32_slow((const volatile uint32_t*)address, exp, ms);
+    }
+#endif
+    if (__builtin_expect(size != 1 && size != 2 && size != 4 && size != 8, 0)) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1836,14 +1896,6 @@ BOOL WaitOnAddress(volatile VOID* address, PVOID compare, SIZE_T size, DWORD ms)
         SetLastError(ERROR_TIMEOUT);
         return FALSE;
     }
-#if defined(__linux__)
-    /* Aligned 4-byte WaitOnAddress waits on Linux futex directly. */
-    if (__builtin_expect(size == 4, 1)) {
-        uint32_t exp;
-        memcpy(&exp, compare, 4);
-        return wait_on_address_u32_slow((const volatile uint32_t*)address, exp, ms);
-    }
-#endif
     return wait_on_address_generic(address, compare, size, ms);
 }
 

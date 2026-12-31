@@ -831,24 +831,39 @@ static PS3__ALWAYS_INLINE DWORD     GetTickCount(void)   { return (DWORD)(ps3__m
 static PS3__ALWAYS_INLINE BOOL QueryPerformanceFrequency(LARGE_INTEGER* f) { f->QuadPart = 1000000000LL; return TRUE; }
 static PS3__ALWAYS_INLINE BOOL QueryPerformanceCounter  (LARGE_INTEGER* c) { c->QuadPart = (LONGLONG)ps3__mono_ns(); return TRUE; }
 
-/* 100 ns units since 1601-01-01, as GetSystemTimeAsFileTime reports. */
-static PS3__ALWAYS_INLINE void GetSystemTimeAsFileTime(FILETIME* ft)
+/* 100 ns units since 1601-01-01, as GetSystemTimeAsFileTime reports.
+ * Outlined so callers do not each inherit clock_gettime's address-taken
+ * timespec (a stack canary under GCC's default stack protector) and the
+ * invariant conversion constants. Internal callers take the value directly
+ * so they need no FILETIME local either. */
+static PS3__NOINLINE unsigned long long ps3__filetime_now_u64(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
-    unsigned long long t = (unsigned long long)ts.tv_sec * 10000000ull
-                         + (unsigned long long)ts.tv_nsec / 100ull
-                         + 116444736000000000ull;
+    return (unsigned long long)ts.tv_sec * 10000000ull
+         + (unsigned long long)ts.tv_nsec / 100ull
+         + 116444736000000000ull;
+}
+static PS3__NOINLINE void ps3__filetime_now_slow(FILETIME* ft)
+{
+    unsigned long long t = ps3__filetime_now_u64();
     ft->dwLowDateTime  = (DWORD)t;
     ft->dwHighDateTime = (DWORD)(t >> 32);
 }
-static PS3__ALWAYS_INLINE void GetSystemTimePreciseAsFileTime(FILETIME* ft) { GetSystemTimeAsFileTime(ft); }
+static PS3__ALWAYS_INLINE void GetSystemTimeAsFileTime(FILETIME* ft)
+{ ps3__filetime_now_slow(ft); }
+static PS3__ALWAYS_INLINE void GetSystemTimePreciseAsFileTime(FILETIME* ft)
+{ ps3__filetime_now_slow(ft); }
 
+static PS3__NOINLINE void ps3__sleep_slow(DWORD ms)
+{
+    struct timespec d = { (time_t)(ms / 1000u), (long)(ms % 1000u) * 1000000L };
+    nanosleep(&d, NULL);
+}
 static PS3__ALWAYS_INLINE void Sleep(DWORD ms)
 {
     if (ms == 0) { sched_yield(); return; }      /* Sleep(0) yields, as on Windows */
-    struct timespec d = { (time_t)(ms / 1000u), (long)(ms % 1000u) * 1000000L };
-    nanosleep(&d, NULL);
+    ps3__sleep_slow(ms);
 }
 static PS3__ALWAYS_INLINE DWORD SleepEx(DWORD ms, BOOL alertable) { (void)alertable; Sleep(ms); return 0; }
 static PS3__ALWAYS_INLINE BOOL  SwitchToThread(void)              { sched_yield(); return TRUE; }

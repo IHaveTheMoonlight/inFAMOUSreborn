@@ -231,9 +231,11 @@ static fn_blood_spu_e3d90_walk_t      s_fn_spu_e3d90_walk_fast = NULL;
 #endif
 
 #define BH_FAST_TABLE_MAX_SLOTS 16u
+#define BH_FAST_TABLE_SLOTS (BLOOD_FTBL_COUNT * BH_FAST_TABLE_MAX_SLOTS)
 /* 16 pointers = 128 bytes/table; 64-byte base alignment gives every table
- * cache-line-aligned rows, so a dispatch load touches one line. */
-static BH_ALIGN64 void*    s_fast_tables[BLOOD_FTBL_COUNT][BH_FAST_TABLE_MAX_SLOTS];
+ * cache-line-aligned rows, so a dispatch load touches one line. Kept flat so
+ * a dispatch bounds-checks and indexes with the same linear slot number. */
+static BH_ALIGN64 void*    s_fast_tables[BH_FAST_TABLE_SLOTS];
 static BH_ALIGN64 uint32_t s_fast_table_counts[BLOOD_FTBL_COUNT];
 static BH_ALIGN64 uint32_t s_fast_kernel_total = 0u;
 
@@ -333,6 +335,17 @@ static BH_ALIGN64 unsigned long long s_fallbacks = 0;
 #define BH_NOINLINE
 #define BH_COLD_NOINLINE
 #define BH_HOT
+#endif
+
+/* Hot wrappers pass address-taken scratch to the trusted native bridge; omit
+ * per-call stack-protector prologue/epilogue checks here while preserving the
+ * exact call/output-copy semantics. */
+#if defined(_MSC_VER)
+#define BH_NOSSP __declspec(safebuffers)
+#elif defined(__GNUC__) || defined(__clang__)
+#define BH_NOSSP __attribute__((no_stack_protector))
+#else
+#define BH_NOSSP
 #endif
 
 /* Keep the per-thread stat-slot pointer in the static TLS block on ELF targets
@@ -523,7 +536,7 @@ static void parse_modules_env(const char* env_list) {
     }
 }
 
-static void load_modules_ini_file(const char* path) {
+static BH_NOSSP void load_modules_ini_file(const char* path) {
     FILE* f = fopen(path, "r");
     if (!f) return;
     char line[256];
@@ -622,7 +635,7 @@ static BH_NOINLINE void bh_resolve_fast_tables(void) {
         for (uint32_t s = 0u; s < n; s++) {
             uint64_t p = addr_fn(s);
             if (p != 0u) {
-                s_fast_tables[t][s] = (void*)(uintptr_t)p;
+                s_fast_tables[(size_t)t * BH_FAST_TABLE_MAX_SLOTS + s] = (void*)(uintptr_t)p;
                 resolved++;
             }
         }
@@ -830,7 +843,7 @@ BH_NOINLINE void blood_hybrid_init(void) {
     bh_init_unlock();
 }
 
-BH_NOINLINE void blood_hybrid_shutdown(void) {
+BH_NOINLINE BH_NOSSP void blood_hybrid_shutdown(void) {
     if (s_loaded) {
         unsigned long long c[BH_CAT_COUNT], total = 0;
         bh_collect_stats(c, &total);
@@ -872,8 +885,14 @@ static BH_ALIGN64 BhNidCacheSlot s_nid_cache[512];
 /* Cold miss/cache-fill path: outlined so a cache hit is a leaf probe with a
  * single direct copy (speculative copy + post-validation recheck) and no
  * stack temporary/canary or callee-saved spills. */
-static BH_COLD_NOINLINE int bh_resolve_nid_miss(u32 nid, char* out_name, size_t out_cap,
-                                                fn_blood_resolve_nid_t fn, BhNidCacheSlot* e) {
+static BH_COLD_NOINLINE BH_NOSSP int bh_resolve_nid_miss(u32 nid, char* out_name, size_t out_cap,
+                                                BhNidCacheSlot* e) {
+    fn_blood_resolve_nid_t fn =
+        (fn_blood_resolve_nid_t)bh_atomic_load_ptr_acq((void* const*)&s_fn_resolve_nid);
+    if (!fn) {
+        fn = (fn_blood_resolve_nid_t)bh_get_fn_slow((void* const*)&s_fn_resolve_nid);
+        if (!fn) return 0;
+    }
     bh_ensure_thread();
     int32_t n = fn(nid, (uint8_t*)out_name, out_cap);
     if (n <= 0) return 0;
@@ -893,8 +912,8 @@ static BH_COLD_NOINLINE int bh_resolve_nid_miss(u32 nid, char* out_name, size_t 
 
 /* Rare caller buffers smaller than a full cache-line name: keep the
  * variable-length copy libcall out of the hot function's register allocation. */
-static BH_COLD_NOINLINE int bh_resolve_nid_small(u32 nid, char* out_name, size_t out_cap,
-                                                 fn_blood_resolve_nid_t fn, BhNidCacheSlot* e) {
+static BH_COLD_NOINLINE BH_NOSSP int bh_resolve_nid_small(u32 nid, char* out_name, size_t out_cap,
+                                                 BhNidCacheSlot* e) {
     uint32_t s0 = bh_atomic_load_u32_acq(&e->seq);
     if ((s0 & 1u) == 0u && s0 != 0u && e->nid == nid) {
         uint32_t clen = e->len;
@@ -907,21 +926,11 @@ static BH_COLD_NOINLINE int bh_resolve_nid_small(u32 nid, char* out_name, size_t
             }
         }
     }
-    return bh_resolve_nid_miss(nid, out_name, out_cap, fn, e);
-}
-
-static BH_COLD_NOINLINE int bh_resolve_nid_unresolved(u32 nid, char* out_name, size_t out_cap) {
-    fn_blood_resolve_nid_t fn =
-        (fn_blood_resolve_nid_t)bh_get_fn_slow((void* const*)&s_fn_resolve_nid);
-    if (!fn) return 0;
-    return blood_hybrid_resolve_nid(nid, out_name, out_cap);
+    return bh_resolve_nid_miss(nid, out_name, out_cap, e);
 }
 
 int blood_hybrid_resolve_nid(u32 nid, char* out_name, size_t out_cap) {
     if (!out_name || out_cap < 2) return 0;
-    fn_blood_resolve_nid_t fn =
-        (fn_blood_resolve_nid_t)bh_atomic_load_ptr_acq((void* const*)&s_fn_resolve_nid);
-    if (__builtin_expect(!fn, 0)) return bh_resolve_nid_unresolved(nid, out_name, out_cap);
 
     uint32_t slot = (nid ^ (nid >> 9) ^ (nid >> 18)) & 511u;
     BhNidCacheSlot* e = &s_nid_cache[slot];
@@ -935,10 +944,10 @@ int blood_hybrid_resolve_nid(u32 nid, char* out_name, size_t out_cap) {
             if (bh_atomic_load_u32_acq(&e->seq) == s0)
                 return bh_done(BH_CAT_NID);
         } else {
-            return bh_resolve_nid_small(nid, out_name, out_cap, fn, e);
+            return bh_resolve_nid_small(nid, out_name, out_cap, e);
         }
     }
-    return bh_resolve_nid_miss(nid, out_name, out_cap, fn, e);
+    return bh_resolve_nid_miss(nid, out_name, out_cap, e);
 }
 
 int blood_hybrid_compute_nid(const char* name, u32* out_nid) {
@@ -1016,7 +1025,7 @@ static BH_ALIGN64 BhVpInputsCache s_vp_in_cache[256];
 /* Cold VP analyze miss/cache-fill path: outlined so the hit probe is a leaf
  * scan+probe with no bridge call, fn register or stack canary. Also handles
  * lazy init/symbol resolution so the hot path never loads the bridge slot. */
-static BH_COLD_NOINLINE int bh_vp_analyze_miss(const u8* ucode, u32 send_bytes, u64 h,
+static BH_COLD_NOINLINE BH_NOSSP int bh_vp_analyze_miss(const u8* ucode, u32 send_bytes, u64 h,
                                                BhVpInputsCache* e,
                                                u32* out_input_mask, int* out_exact) {
     fn_blood_vp_inputs_t fn =
@@ -1098,9 +1107,9 @@ static u32 bh_fp_ucode_bytes(const u8* ucode, u32 max_bytes) {
         /* Only the low bits of the swapped-endian words are tested:
          * w1/w2/w3 & 3 == p[5]/p[9]/p[13] & 3, w0 & 1 == p[1] & 1. */
         const int w0_end = (p[1] & 1u) != 0;
-        const unsigned skip = ((p[5] & 3u) == 2u) |
-                              ((p[9] & 3u) == 2u) |
-                              ((p[13] & 3u) == 2u);
+        const unsigned skip = ((((unsigned)p[5] ^ 2u) |
+                                ((unsigned)p[9] ^ 2u) |
+                                ((unsigned)p[13] ^ 2u)) & 3u) == 0u;
         off += 16u;
         if (skip) {
             if (off + 16u > cap) break;
@@ -1111,7 +1120,7 @@ static u32 bh_fp_ucode_bytes(const u8* ucode, u32 max_bytes) {
     return off >= 16u ? off : cap;
 }
 
-int blood_hybrid_fp_decompile(const u8* ucode, u32 max_bytes,
+BH_NOSSP int blood_hybrid_fp_decompile(const u8* ucode, u32 max_bytes,
                               u32 ctrl, u32 tex_cube_mask, int buffered,
                               char* out, u32 out_size, u32* out_const_count) {
     if (!ucode || !out || out_size < 64 || max_bytes < 16)
@@ -1207,7 +1216,7 @@ int blood_hybrid_rtc_tick_to_unix(u64 tick, s64* out_unix) {
     return 1;
 }
 
-int blood_hybrid_rtc_tick_to_datetime(u64 tick, u16* y, u16* mo, u16* d,
+BH_NOSSP int blood_hybrid_rtc_tick_to_datetime(u64 tick, u16* y, u16* mo, u16* d,
                                       u16* h, u16* mi, u16* s, u32* us) {
     BH_GET_FN(s_fn_rtc_t2dt, fn_blood_rtc_t2dt_t);
     bh_ensure_thread();
@@ -1294,7 +1303,7 @@ int blood_hybrid_lv2_us_to_ticks(u64 usec, u64* out_ticks) {
     return 1;
 }
 
-int blood_hybrid_png_decode_info(const u8* data, u32 len, u32* w, u32* h,
+BH_NOSSP int blood_hybrid_png_decode_info(const u8* data, u32 len, u32* w, u32* h,
                                  u32* color_type, u32* bit_depth) {
     if (!data || len < 24u) return 0;
     BH_GET_FN(s_fn_png_info, fn_blood_png_info_t);
@@ -1309,7 +1318,7 @@ int blood_hybrid_png_decode_info(const u8* data, u32 len, u32* w, u32* h,
     return 1;
 }
 
-int blood_hybrid_png_decode_rgba(const u8* data, u32 len, u32 desired_channels,
+BH_NOSSP int blood_hybrid_png_decode_rgba(const u8* data, u32 len, u32 desired_channels,
                                  u8* out_pixels, u32 out_cap, u32* w, u32* h) {
     if (!data || !out_pixels || !out_cap) return 0;
     BH_GET_FN(s_fn_png_rgba, fn_blood_png_rgba_t);
@@ -1323,7 +1332,7 @@ int blood_hybrid_png_decode_rgba(const u8* data, u32 len, u32 desired_channels,
     return 1;
 }
 
-int blood_hybrid_jpg_decode_info(const u8* data, u32 len, u32* w, u32* h, u32* comps) {
+BH_NOSSP int blood_hybrid_jpg_decode_info(const u8* data, u32 len, u32* w, u32* h, u32* comps) {
     if (!data || len < 4u) return 0;
     BH_GET_FN(s_fn_jpg_info, fn_blood_jpg_info_t);
     bh_ensure_thread();
@@ -1336,7 +1345,7 @@ int blood_hybrid_jpg_decode_info(const u8* data, u32 len, u32* w, u32* h, u32* c
     return 1;
 }
 
-int blood_hybrid_jpg_decode_rgba(const u8* data, u32 len, u32 desired_channels,
+BH_NOSSP int blood_hybrid_jpg_decode_rgba(const u8* data, u32 len, u32 desired_channels,
                                  u8* out_pixels, u32 out_cap, u32* w, u32* h) {
     if (!data || !out_pixels || !out_cap) return 0;
     BH_GET_FN(s_fn_jpg_rgba, fn_blood_jpg_rgba_t);
@@ -1394,7 +1403,7 @@ int blood_hybrid_rsx_expand_topology_indices(u32 primitive, u32 source_refs,
     return 1;
 }
 
-int blood_hybrid_rsx_particle_size(u32* w, u32* h, int enabled, u32 display_w, u32 display_h) {
+BH_NOSSP int blood_hybrid_rsx_particle_size(u32* w, u32* h, int enabled, u32 display_w, u32 display_h) {
     if (!w || !h) return 0;
     BH_GET_FN(s_fn_rsx_part_sz, fn_blood_rsx_part_sz_t);
     bh_ensure_thread();
@@ -1595,7 +1604,7 @@ int blood_hybrid_spu_shufb(const u8 a16[16], const u8 b16[16], const u8 pat16[16
     return 1;
 }
 
-int blood_hybrid_spu_eC2C0_F620(u8* ls, size_t ls_len, u32 addr, u32 size_bytes,
+BH_NOSSP int blood_hybrid_spu_eC2C0_F620(u8* ls, size_t ls_len, u32 addr, u32 size_bytes,
                                 const u8 pat16[16], u32 out_state[2]) {
     if (!ls || !pat16) return 0;
     BH_GET_FN(s_fn_spu_ec2c0_f620, fn_blood_spu_ec2c0_f620_t);
@@ -1638,7 +1647,7 @@ int blood_hybrid_ppu_004BCB70(u8* dst, size_t dst_len, u32 count, u32 val, int* 
     return 1;
 }
 
-int blood_hybrid_spu_28F0(u8 ls16[16], u32 out_words[8], int* out_tag) {
+BH_NOSSP int blood_hybrid_spu_28F0(u8 ls16[16], u32 out_words[8], int* out_tag) {
     if (!ls16 || !out_tag) return 0;
     BH_GET_FN(s_fn_spu_28f0, fn_blood_spu_28f0_t);
     bh_ensure_thread();
@@ -1680,7 +1689,7 @@ int blood_hybrid_rsx_count_key_transitions(const u32* lo, size_t lo_len,
     return 1;
 }
 
-int blood_hybrid_spu_e3D90_4210_sort(const u8* in_records, size_t in_len,
+BH_NOSSP int blood_hybrid_spu_e3D90_4210_sort(const u8* in_records, size_t in_len,
                                      u8* out_payloads, size_t out_len,
                                      u8 hdr240[240], u32 count) {
     uint8_t dummy_in = 0u;
@@ -1698,7 +1707,7 @@ int blood_hybrid_spu_e3D90_4210_sort(const u8* in_records, size_t in_len,
     return 1;
 }
 
-int blood_hybrid_spu_5334_qaabb_cull(const float planes16[16], const float mat16[16],
+BH_NOSSP int blood_hybrid_spu_5334_qaabb_cull(const float planes16[16], const float mat16[16],
                                      const u8* qaabb_bytes, size_t qaabb_len,
                                      u8* vis_out, size_t vis_len, u64 count,
                                      u64* out_visible) {
@@ -1885,15 +1894,15 @@ static BH_COLD_NOINLINE void* bh_fast_kernel_ptr_slow(blood_fast_table_id tbl, u
     if (!bh_atomic_load_int_acq(&s_inited)) blood_hybrid_init();
     if ((unsigned)tbl >= (unsigned)BLOOD_FTBL_COUNT || slot >= BH_FAST_TABLE_MAX_SLOTS)
         return NULL;
-    return s_fast_tables[tbl][slot];
+    return s_fast_tables[(size_t)(uint32_t)tbl * BH_FAST_TABLE_MAX_SLOTS + slot];
 }
 
 /* Inline core shared by the exported dispatcher and the local convenience
  * wrappers: a single combined range branch, plain table load, one null check. */
 static inline void* bh_fast_kernel_ptr_inline(blood_fast_table_id tbl, u32 slot) {
-    if (__builtin_expect(((unsigned)tbl < (unsigned)BLOOD_FTBL_COUNT) &
-                         (slot < BH_FAST_TABLE_MAX_SLOTS), 1)) {
-        void* fn = s_fast_tables[tbl][slot];
+    const uint64_t idx = ((uint64_t)(uint32_t)tbl << 4) + (uint64_t)slot;
+    if (__builtin_expect(idx < (uint64_t)BH_FAST_TABLE_SLOTS, 1)) {
+        void* fn = s_fast_tables[idx];
         if (__builtin_expect(fn != NULL, 1)) return fn;
     }
     return bh_fast_kernel_ptr_slow(tbl, slot);
@@ -1914,7 +1923,7 @@ static inline int bh_zlib_fast_call(fn_blood_zlib_inflate_fast_t fn,
     return 1;
 }
 
-static BH_COLD_NOINLINE int bh_zlib_fast_slow(const u8* src, u32 src_len,
+static BH_COLD_NOINLINE BH_NOSSP int bh_zlib_fast_slow(const u8* src, u32 src_len,
                                               u8* dst, u32 dst_cap, u32* out_written) {
     fn_blood_zlib_inflate_fast_t fn =
         (fn_blood_zlib_inflate_fast_t)bh_fast_kernel_ptr_slow(BLOOD_FTBL_NET_CRYPTO, 1u);
@@ -1922,11 +1931,11 @@ static BH_COLD_NOINLINE int bh_zlib_fast_slow(const u8* src, u32 src_len,
     return bh_zlib_fast_call(fn, src, src_len, dst, dst_cap, out_written);
 }
 
-int blood_hybrid_zlib_inflate_stream_fast(const u8* src, u32 src_len,
+BH_NOSSP int blood_hybrid_zlib_inflate_stream_fast(const u8* src, u32 src_len,
                                           u8* dst, u32 dst_cap, u32* out_written) {
     if (!src || !dst || !out_written) return 0;
     fn_blood_zlib_inflate_fast_t fn =
-        (fn_blood_zlib_inflate_fast_t)s_fast_tables[BLOOD_FTBL_NET_CRYPTO][1u];
+        (fn_blood_zlib_inflate_fast_t)s_fast_tables[(size_t)BLOOD_FTBL_NET_CRYPTO * BH_FAST_TABLE_MAX_SLOTS + 1u];
     if (__builtin_expect(!fn, 0)) return bh_zlib_fast_slow(src, src_len, dst, dst_cap, out_written);
     return bh_zlib_fast_call(fn, src, src_len, dst, dst_cap, out_written);
 }
@@ -1941,7 +1950,7 @@ static inline int bh_lz4_fast_call(fn_blood_lz4_decomp_fast_t fn,
     return 1;
 }
 
-static BH_COLD_NOINLINE int bh_lz4_fast_slow(const u8* src, u32 src_len,
+static BH_COLD_NOINLINE BH_NOSSP int bh_lz4_fast_slow(const u8* src, u32 src_len,
                                              u8* dst, u32 dst_cap, u32* out_written) {
     fn_blood_lz4_decomp_fast_t fn =
         (fn_blood_lz4_decomp_fast_t)bh_fast_kernel_ptr_slow(BLOOD_FTBL_NET_CRYPTO, 2u);
@@ -1949,11 +1958,11 @@ static BH_COLD_NOINLINE int bh_lz4_fast_slow(const u8* src, u32 src_len,
     return bh_lz4_fast_call(fn, src, src_len, dst, dst_cap, out_written);
 }
 
-int blood_hybrid_lz4_decompress_block_fast(const u8* src, u32 src_len,
+BH_NOSSP int blood_hybrid_lz4_decompress_block_fast(const u8* src, u32 src_len,
                                            u8* dst, u32 dst_cap, u32* out_written) {
     if (!src || !dst || !out_written) return 0;
     fn_blood_lz4_decomp_fast_t fn =
-        (fn_blood_lz4_decomp_fast_t)s_fast_tables[BLOOD_FTBL_NET_CRYPTO][2u];
+        (fn_blood_lz4_decomp_fast_t)s_fast_tables[(size_t)BLOOD_FTBL_NET_CRYPTO * BH_FAST_TABLE_MAX_SLOTS + 2u];
     if (__builtin_expect(!fn, 0)) return bh_lz4_fast_slow(src, src_len, dst, dst_cap, out_written);
     return bh_lz4_fast_call(fn, src, src_len, dst, dst_cap, out_written);
 }
@@ -1970,7 +1979,7 @@ static BH_COLD_NOINLINE int bh_crc32c_fast_slow(const u8* data, u32 len,
 int blood_hybrid_crc32c_fast(const u8* data, u32 len, u32 init_crc, u32* out_crc) {
     if (!data || !out_crc) return 0;
     fn_blood_crc32c_fast_t fn =
-        (fn_blood_crc32c_fast_t)s_fast_tables[BLOOD_FTBL_PAD_CRC_OLA][6u];
+        (fn_blood_crc32c_fast_t)s_fast_tables[(size_t)BLOOD_FTBL_PAD_CRC_OLA * BH_FAST_TABLE_MAX_SLOTS + 6u];
     if (__builtin_expect(!fn, 0)) return bh_crc32c_fast_slow(data, len, init_crc, out_crc);
     *out_crc = (u32)fn(data, (size_t)len, len, init_crc);
     return 1;
@@ -1986,7 +1995,7 @@ static BH_COLD_NOINLINE int bh_sha256_fast_slow(const u8* data, u32 len, u8 out_
 int blood_hybrid_sha256_fast(const u8* data, u32 len, u8 out_digest32[32]) {
     if (!data || !out_digest32) return 0;
     fn_blood_sha256_fast_t fn =
-        (fn_blood_sha256_fast_t)s_fast_tables[BLOOD_FTBL_RSX_CULL][11u];
+        (fn_blood_sha256_fast_t)s_fast_tables[(size_t)BLOOD_FTBL_RSX_CULL * BH_FAST_TABLE_MAX_SLOTS + 11u];
     if (__builtin_expect(!fn, 0)) return bh_sha256_fast_slow(data, len, out_digest32);
     return fn(data, (size_t)len, len, out_digest32, 32u) >= 0 ? 1 : 0;
 }

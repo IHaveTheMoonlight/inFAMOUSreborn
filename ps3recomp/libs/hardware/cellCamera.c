@@ -343,7 +343,7 @@ static CAM_COLD_NOINLINE void cam_build_base(void)
 #endif
 }
 
-static void cam_fill_frame(void)
+static CAM_NOINLINE void cam_fill_frame(void)
 {
     if (CAM_UNLIKELY(!vm_base)) return;
     unsigned char* dst = vm_base + CAM_BUFFER_GUEST_EA;

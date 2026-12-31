@@ -1949,7 +1949,43 @@ priv fn cfltu_clamp_f64(v: f64) -> u32 {
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_cfltu(a: ps3_core.U128, i8_val: i32) -> ps3_core.U128 {
-    let scale = f64_p2(173i32 - i8_val)
+    let scale_exp = 173i32 - i8_val
+    if scale_exp >= -126i32 && scale_exp <= 179i32 {
+        let x = f32x4_xfloat(a)
+        let scaled = if scale_exp <= 127i32 {
+            let factor = std.f32.from_bits(((127i32 + scale_exp).to_u32()) << 23u32)
+            std.simd.f32x4.mul(x, std.simd.f32x4.splat(factor))
+        } else {
+            let lo = std.simd.f32x4.splat(std.f32.from_bits(0x7F000000u32))
+            let hi = std.simd.f32x4.splat(
+                std.f32.from_bits(scale_exp.to_u32() << 23u32),
+            )
+            std.simd.f32x4.mul(std.simd.f32x4.mul(x, lo), hi)
+        }
+        let q = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(scaled))
+        return ps3_core.U128.from_u32s(q[0], q[1], q[2], q[3])
+    }
+    if scale_exp >= 180i32 && scale_exp <= 1024i32 {
+        let bits = u128_to_u32x4(a)
+        let exp = (bits >> std.simd.u32x4.splat(23u32)) & std.simd.u32x4.splat(0xFFu32)
+        let sanitized = std.simd.u32x4.select(
+            exp == std.simd.u32x4.splat(0xFFu32),
+            (bits & std.simd.u32x4.splat(0x80000000u32)) | std.simd.u32x4.splat(0x7F7FFFFFu32),
+            bits,
+        )
+        let is_neg = (sanitized & std.simd.u32x4.splat(0x80000000u32))
+            != std.simd.u32x4.splat(0u32)
+        let is_zero = (sanitized & std.simd.u32x4.splat(0x7FFFFFFFu32))
+            == std.simd.u32x4.splat(0u32)
+        let sat = std.simd.u32x4.select(
+            is_neg | is_zero,
+            std.simd.u32x4.splat(0u32),
+            std.simd.u32x4.splat(0xFFFFFFFFu32),
+        )
+        let q = std.simd.u32x4.to_array(sat)
+        return ps3_core.U128.from_u32s(q[0], q[1], q[2], q[3])
+    }
+    let scale = f64_p2(scale_exp)
     let xb = std.simd.u32x4.to_array(u128_to_u32x4(spu_xfv(a)))
     let scaled = std.simd.f64x4.mul(
         std.simd.f64x4.from_array([
@@ -1973,6 +2009,12 @@ pub fn spu_cfltu(a: ps3_core.U128, i8_val: i32) -> ps3_core.U128 {
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_csflt(a: ps3_core.U128, i8_val: i32) -> ps3_core.U128 {
+    let scale_exp = 155i32 - i8_val
+    if scale_exp >= -127i32 && scale_exp <= 126i32 {
+        let factor = std.f32.from_bits(((127i32 - scale_exp).to_u32()) << 23u32)
+        let v = std.simd.i32x4.to_f32(u32x4_to_i32x4(u128_to_u32x4(a)))
+        return f32x4_to_u128(std.simd.f32x4.mul(v, std.simd.f32x4.splat(factor)))
+    }
     let scale = f64_p2(i8_val - 155i32)
     let scaled = std.simd.f64x4.mul(
         std.simd.f64x4.from_array([
@@ -1996,6 +2038,12 @@ pub fn spu_csflt(a: ps3_core.U128, i8_val: i32) -> ps3_core.U128 {
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_cuflt(a: ps3_core.U128, i8_val: i32) -> ps3_core.U128 {
+    let scale_exp = 155i32 - i8_val
+    if scale_exp >= -127i32 && scale_exp <= 126i32 {
+        let factor = std.f32.from_bits(((127i32 - scale_exp).to_u32()) << 23u32)
+        let v = std.simd.u32x4.to_f32(u128_to_u32x4(a))
+        return f32x4_to_u128(std.simd.f32x4.mul(v, std.simd.f32x4.splat(factor)))
+    }
     let scale = f64_p2(i8_val - 155i32)
     let scaled = std.simd.f64x4.mul(
         std.simd.f64x4.from_array([

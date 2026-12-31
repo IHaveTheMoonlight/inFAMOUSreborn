@@ -786,7 +786,56 @@ priv fn nk_cflts_trunc(v: f64) -> u32 {
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn spu_cflts_simd(a: ps3_core.U128, i8_val: i32) -> ps3_core.U128 {
-    let scale = nk_f64_p2(173i32 - i8_val)
+    let bits = std.simd.u32x4.from_array([a.w0, a.w1, a.w2, a.w3])
+    let exp = (bits >> std.simd.u32x4.splat(23u32)) & std.simd.u32x4.splat(0xFFu32)
+    let is_nonfinite = exp == std.simd.u32x4.splat(0xFFu32)
+    let san_bits = std.simd.u32x4.select(
+        is_nonfinite,
+        (bits & std.simd.u32x4.splat(0x80000000u32)) | std.simd.u32x4.splat(0x7F7FFFFFu32),
+        bits,
+    )
+    let scale_exp = 173i32 - i8_val
+
+    if scale_exp >= -126i32 && scale_exp <= 179i32 {
+        let x = nk_u32x4_to_f32x4(san_bits)
+        let scaled = if scale_exp <= 127i32 {
+            let factor = std.f32.from_bits(((127i32 + scale_exp).to_u32()) << 23u32)
+            std.simd.f32x4.mul(x, std.simd.f32x4.splat(factor))
+        } else {
+            let lo = std.simd.f32x4.splat(std.f32.from_bits(0x7F000000u32))
+            let hi = std.simd.f32x4.splat(
+                std.f32.from_bits(scale_exp.to_u32() << 23u32),
+            )
+            std.simd.f32x4.mul(std.simd.f32x4.mul(x, lo), hi)
+        }
+        let q = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(scaled))
+        return ps3_core.U128.from_u32s(
+            q[0].to_u32(),
+            q[1].to_u32(),
+            q[2].to_u32(),
+            q[3].to_u32(),
+        )
+    }
+    if scale_exp >= 180i32 && scale_exp <= 1024i32 {
+        let is_zero = (san_bits & std.simd.u32x4.splat(0x7FFFFFFFu32))
+            == std.simd.u32x4.splat(0u32)
+        let is_neg = (san_bits & std.simd.u32x4.splat(0x80000000u32))
+            != std.simd.u32x4.splat(0u32)
+        let sat = std.simd.u32x4.select(
+            is_neg,
+            std.simd.u32x4.splat(0x80000000u32),
+            std.simd.u32x4.splat(0x7FFFFFFFu32),
+        )
+        let out = std.simd.u32x4.select(
+            is_zero,
+            std.simd.u32x4.splat(0u32),
+            sat,
+        )
+        let q = std.simd.u32x4.to_array(out)
+        return ps3_core.U128.from_u32s(q[0], q[1], q[2], q[3])
+    }
+
+    let scale = nk_f64_p2(scale_exp)
     let scaled = std.simd.f64x4.mul(
         std.simd.f64x4.from_array([
             std.f32.from_bits(nk_xf_bits(a.w0)).to_f64(),

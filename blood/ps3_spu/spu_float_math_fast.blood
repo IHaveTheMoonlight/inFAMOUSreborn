@@ -754,6 +754,82 @@ priv fn spu_fm_cflts_scaled_x8(v: simd<f32, 8>, lo: simd<f32, 8>, hi: simd<f32, 
 @inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
+priv fn spu_fm_cflts_mul_x4(v: simd<f32, 4>, factor: simd<f32, 4>) -> simd<i32, 4> {
+    std.simd.f32x4.to_i32(std.simd.f32x4.mul(v, factor))
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_cflts_mul_x8(v: simd<f32, 8>, factor: simd<f32, 8>) -> simd<i32, 8> {
+    std.simd.f32x8.to_i32(std.simd.f32x8.mul(v, factor))
+}
+
+// Single-factor f32 scaling for scale_exp <= 127 (exact for all results
+// whose truncation can be nonzero; factor is a normal power of two).
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_cflts_mul_batch(
+    src: [f32],
+    mut dst_i32: [i32],
+    n: u64,
+    factor: f32,
+) {
+    let factor8 = std.simd.f32x8.splat(factor)
+    let factor4 = std.simd.f32x4.splat(factor)
+    let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let v0 = std.simd.f32x8.load_slice(src, i)
+        let v1 = std.simd.f32x8.load_slice(src, i + 8u64)
+        let v2 = std.simd.f32x8.load_slice(src, i + 16u64)
+        let v3 = std.simd.f32x8.load_slice(src, i + 24u64)
+        let v4 = std.simd.f32x8.load_slice(src, i + 32u64)
+        let v5 = std.simd.f32x8.load_slice(src, i + 40u64)
+        let v6 = std.simd.f32x8.load_slice(src, i + 48u64)
+        let v7 = std.simd.f32x8.load_slice(src, i + 56u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_mul_x8(v0, factor8), mut dst_i32, i)
+        std.simd.i32x8.store_slice(spu_fm_cflts_mul_x8(v1, factor8), mut dst_i32, i + 8u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_mul_x8(v2, factor8), mut dst_i32, i + 16u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_mul_x8(v3, factor8), mut dst_i32, i + 24u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_mul_x8(v4, factor8), mut dst_i32, i + 32u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_mul_x8(v5, factor8), mut dst_i32, i + 40u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_mul_x8(v6, factor8), mut dst_i32, i + 48u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_mul_x8(v7, factor8), mut dst_i32, i + 56u64)
+        i += 64u64
+    }
+    while i + 32u64 <= n {
+        let v0 = std.simd.f32x8.load_slice(src, i)
+        let v1 = std.simd.f32x8.load_slice(src, i + 8u64)
+        let v2 = std.simd.f32x8.load_slice(src, i + 16u64)
+        let v3 = std.simd.f32x8.load_slice(src, i + 24u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_mul_x8(v0, factor8), mut dst_i32, i)
+        std.simd.i32x8.store_slice(spu_fm_cflts_mul_x8(v1, factor8), mut dst_i32, i + 8u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_mul_x8(v2, factor8), mut dst_i32, i + 16u64)
+        std.simd.i32x8.store_slice(spu_fm_cflts_mul_x8(v3, factor8), mut dst_i32, i + 24u64)
+        i += 32u64
+    }
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(src, i)
+        std.simd.i32x8.store_slice(spu_fm_cflts_mul_x8(v, factor8), mut dst_i32, i)
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        let v = std.simd.f32x4.load_slice(src, i)
+        std.simd.i32x4.store_slice(spu_fm_cflts_mul_x4(v, factor4), mut dst_i32, i)
+        i += 4u64
+    }
+    if i < n {
+        let rem = n - i
+        let v = spu_fm_load_f32_tail(src, i, rem, 0.0f32)
+        let out = std.simd.i32x4.to_array(spu_fm_cflts_mul_x4(v, factor4))
+        spu_fm_store_i32_tail(mut dst_i32, i, rem, out)
+    }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn native_spu_cflts_batch(
     src: [f32],
     scale_exp: u32,
@@ -766,6 +842,11 @@ pub fn native_spu_cflts_batch(
     let n = count.to_u64()
     if src.len() < n || dst_i32.len() < n {
         return -1i32
+    }
+    if scale_exp <= 127u32 {
+        let factor = std.f32.from_bits((scale_exp + 127u32) << 23u32)
+        spu_fm_cflts_mul_batch(src, mut dst_i32, n, factor)
+        return count.to_i32()
     }
     let i: u64 = 0u64
     if scale_exp >= 180u32 {
@@ -818,16 +899,9 @@ pub fn native_spu_cflts_batch(
         return count.to_i32()
     }
 
-    let lo_bits: u32 = if scale_exp <= 127u32 {
-        0x3F800000u32
-    } else {
-        0x7F000000u32
-    }
-    let hi_bits: u32 = if scale_exp <= 127u32 {
-        (scale_exp + 127u32) << 23u32
-    } else {
-        scale_exp << 23u32
-    }
+    // scale_exp is now in 128..179: split into two exact power-of-two factors.
+    let lo_bits: u32 = 0x7F000000u32
+    let hi_bits: u32 = scale_exp << 23u32
     let lo = std.simd.f32x8.splat(std.f32.from_bits(lo_bits))
     let hi = std.simd.f32x8.splat(std.f32.from_bits(hi_bits))
     while i + 64u64 <= n {
@@ -972,6 +1046,82 @@ priv fn spu_fm_csflt_underflow_x8(v: simd<i32, 8>) -> simd<f32, 8> {
 @inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
+priv fn spu_fm_csflt_fast_x4(v: simd<i32, 4>, scale4: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.mul(std.simd.i32x4.to_f32(v), scale4)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_csflt_fast_x8(v: simd<i32, 8>, scale8: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.mul(std.simd.i32x8.to_f32(v), scale8)
+}
+
+// For scale_exp <= 126 every nonzero result is a normal f32, so a direct
+// i32->f32 conversion followed by an exact power-of-two scale is single-rounded.
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_csflt_fast_batch(
+    src_i32: [i32],
+    mut dst: [f32],
+    n: u64,
+    scale: f32,
+) {
+    let scale8 = std.simd.f32x8.splat(scale)
+    let scale4 = std.simd.f32x4.splat(scale)
+    let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let v0 = std.simd.i32x8.load_slice(src_i32, i)
+        let v1 = std.simd.i32x8.load_slice(src_i32, i + 8u64)
+        let v2 = std.simd.i32x8.load_slice(src_i32, i + 16u64)
+        let v3 = std.simd.i32x8.load_slice(src_i32, i + 24u64)
+        let v4 = std.simd.i32x8.load_slice(src_i32, i + 32u64)
+        let v5 = std.simd.i32x8.load_slice(src_i32, i + 40u64)
+        let v6 = std.simd.i32x8.load_slice(src_i32, i + 48u64)
+        let v7 = std.simd.i32x8.load_slice(src_i32, i + 56u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_fast_x8(v0, scale8), mut dst, i)
+        std.simd.f32x8.store_slice(spu_fm_csflt_fast_x8(v1, scale8), mut dst, i + 8u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_fast_x8(v2, scale8), mut dst, i + 16u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_fast_x8(v3, scale8), mut dst, i + 24u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_fast_x8(v4, scale8), mut dst, i + 32u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_fast_x8(v5, scale8), mut dst, i + 40u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_fast_x8(v6, scale8), mut dst, i + 48u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_fast_x8(v7, scale8), mut dst, i + 56u64)
+        i += 64u64
+    }
+    while i + 32u64 <= n {
+        let v0 = std.simd.i32x8.load_slice(src_i32, i)
+        let v1 = std.simd.i32x8.load_slice(src_i32, i + 8u64)
+        let v2 = std.simd.i32x8.load_slice(src_i32, i + 16u64)
+        let v3 = std.simd.i32x8.load_slice(src_i32, i + 24u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_fast_x8(v0, scale8), mut dst, i)
+        std.simd.f32x8.store_slice(spu_fm_csflt_fast_x8(v1, scale8), mut dst, i + 8u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_fast_x8(v2, scale8), mut dst, i + 16u64)
+        std.simd.f32x8.store_slice(spu_fm_csflt_fast_x8(v3, scale8), mut dst, i + 24u64)
+        i += 32u64
+    }
+    while i + 8u64 <= n {
+        let v = std.simd.i32x8.load_slice(src_i32, i)
+        std.simd.f32x8.store_slice(spu_fm_csflt_fast_x8(v, scale8), mut dst, i)
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        let v = std.simd.i32x4.load_slice(src_i32, i)
+        std.simd.f32x4.store_slice(spu_fm_csflt_fast_x4(v, scale4), mut dst, i)
+        i += 4u64
+    }
+    if i < n {
+        let rem = n - i
+        let v = spu_fm_load_i32_tail(src_i32, i, rem)
+        let out = std.simd.f32x4.to_array(spu_fm_csflt_fast_x4(v, scale4))
+        spu_fm_store_f32_tail(mut dst, i, rem, out)
+    }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
 pub fn native_spu_csflt_batch(
     src_i32: [i32],
     scale_exp: u32,
@@ -984,6 +1134,11 @@ pub fn native_spu_csflt_batch(
     let n = count.to_u64()
     if src_i32.len() < n || dst.len() < n {
         return -1i32
+    }
+    if scale_exp <= 126u32 {
+        let scale = std.f32.from_bits((127u32 - scale_exp) << 23u32)
+        spu_fm_csflt_fast_batch(src_i32, mut dst, n, scale)
+        return count.to_i32()
     }
     if scale_exp >= 181u32 {
         let i: u64 = 0u64

@@ -64,7 +64,16 @@ pub fn native_zlib_bitreader_read(
     if work_cnt < need {
         let missing = need - work_cnt
         let need_bytes = (missing + 7u64) >> 3u64
-        if work_pos + need_bytes <= src_len {
+        if need_bytes <= 3u64 && work_pos + 4u64 <= src_len {
+            // One 32-bit load supplies the 1..=3 needed bytes; mask off the
+            // lookahead byte(s) so state[1] matches the exact byte-at-a-time
+            // representation.
+            let raw = std.bytes.load_u32_le(src, work_pos).to_u64()
+            let byte_mask = (1u64 << (need_bytes * 8u64)) - 1u64
+            work_buf |= (raw & byte_mask) << work_cnt
+            work_pos += need_bytes
+            work_cnt += need_bytes * 8u64
+        } else if work_pos + need_bytes <= src_len {
             if need_bytes == 1u64 {
                 work_buf |= src[work_pos].to_u64() << work_cnt
             } else if need_bytes == 2u64 {

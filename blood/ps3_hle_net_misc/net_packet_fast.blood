@@ -59,10 +59,24 @@ priv const NET_PKT_B64_ALPHABET: [u8; 64] = [
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn net_pkt_b64_emit(mut dst: [u8], di: u64, triple: u32) {
-    dst[di] = NET_PKT_B64_ALPHABET[((triple >> 18u32) & 63u32).to_u64()]
-    dst[di + 1u64] = NET_PKT_B64_ALPHABET[((triple >> 12u32) & 63u32).to_u64()]
-    dst[di + 2u64] = NET_PKT_B64_ALPHABET[((triple >> 6u32) & 63u32).to_u64()]
-    dst[di + 3u64] = NET_PKT_B64_ALPHABET[(triple & 63u32).to_u64()]
+    let o0 = NET_PKT_B64_ALPHABET[((triple >> 18u32) & 63u32).to_u64()].to_u32()
+    let o1 = NET_PKT_B64_ALPHABET[((triple >> 12u32) & 63u32).to_u64()].to_u32()
+    let o2 = NET_PKT_B64_ALPHABET[((triple >> 6u32) & 63u32).to_u64()].to_u32()
+    let o3 = NET_PKT_B64_ALPHABET[(triple & 63u32).to_u64()].to_u32()
+    std.bytes.store_u32_le_slice(
+        mut dst,
+        di,
+        o0 | (o1 << 8u32) | (o2 << 16u32) | (o3 << 24u32),
+    )
+}
+
+// Loads a 3-byte big-endian triple from `src[off..off+3]`. Callers guarantee
+// `off + 4 <= src.len()` so one 32-bit load replaces three byte loads.
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn net_pkt_b64_triple(src: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_be(src, off) >> 8u32
 }
 
 // ----------------------------------------------------------------------------
@@ -227,6 +241,28 @@ pub fn native_misc_inet_checksum16(data: [u8], len: u32) -> u16 {
     let avail = data.len()
     let requested = len.to_u64()
     let n = if requested > avail { avail } else { requested }
+    // Small buffers (typical IPv4/TCP/UDP headers) skip SIMD mask setup.
+    if n < 64u64 {
+        let s: u32 = 0u32
+        let p: u64 = 0u64
+        while p + 8u64 <= n {
+            s += std.bytes.load_u16_be(data, p).to_u32()
+                + std.bytes.load_u16_be(data, p + 2u64).to_u32()
+                + std.bytes.load_u16_be(data, p + 4u64).to_u32()
+                + std.bytes.load_u16_be(data, p + 6u64).to_u32()
+            p += 8u64
+        }
+        while p + 1u64 < n {
+            s += std.bytes.load_u16_be(data, p).to_u32()
+            p += 2u64
+        }
+        if p < n {
+            s += data[p].to_u32() << 8u32
+        }
+        s = (s & 0xFFFFu32) + (s >> 16u32)
+        s = (s & 0xFFFFu32) + (s >> 16u32)
+        return (0xFFFFu32 ^ (s & 0xFFFFu32)).to_u16()
+    }
     let sum: u32 = 0u32
     let hi_mask = std.simd.i8x32.from_array(NET_PKT_CSUM_HI)
     let lo_mask = std.simd.i8x32.from_array(NET_PKT_CSUM_LO)
@@ -520,40 +556,25 @@ pub fn native_misc_base64_encode(
 
     let si: u64 = 0u64
     let di: u64 = 0u64
-    // 16x unrolled full-triple encoding (48 input -> 64 output bytes).
-    while si + 48u64 <= n {
-        let t0 = (src[si].to_u32() << 16u32)
-            | (src[si + 1u64].to_u32() << 8u32) | src[si + 2u64].to_u32()
-        let t1 = (src[si + 3u64].to_u32() << 16u32)
-            | (src[si + 4u64].to_u32() << 8u32) | src[si + 5u64].to_u32()
-        let t2 = (src[si + 6u64].to_u32() << 16u32)
-            | (src[si + 7u64].to_u32() << 8u32) | src[si + 8u64].to_u32()
-        let t3 = (src[si + 9u64].to_u32() << 16u32)
-            | (src[si + 10u64].to_u32() << 8u32) | src[si + 11u64].to_u32()
-        let t4 = (src[si + 12u64].to_u32() << 16u32)
-            | (src[si + 13u64].to_u32() << 8u32) | src[si + 14u64].to_u32()
-        let t5 = (src[si + 15u64].to_u32() << 16u32)
-            | (src[si + 16u64].to_u32() << 8u32) | src[si + 17u64].to_u32()
-        let t6 = (src[si + 18u64].to_u32() << 16u32)
-            | (src[si + 19u64].to_u32() << 8u32) | src[si + 20u64].to_u32()
-        let t7 = (src[si + 21u64].to_u32() << 16u32)
-            | (src[si + 22u64].to_u32() << 8u32) | src[si + 23u64].to_u32()
-        let t8 = (src[si + 24u64].to_u32() << 16u32)
-            | (src[si + 25u64].to_u32() << 8u32) | src[si + 26u64].to_u32()
-        let t9 = (src[si + 27u64].to_u32() << 16u32)
-            | (src[si + 28u64].to_u32() << 8u32) | src[si + 29u64].to_u32()
-        let t10 = (src[si + 30u64].to_u32() << 16u32)
-            | (src[si + 31u64].to_u32() << 8u32) | src[si + 32u64].to_u32()
-        let t11 = (src[si + 33u64].to_u32() << 16u32)
-            | (src[si + 34u64].to_u32() << 8u32) | src[si + 35u64].to_u32()
-        let t12 = (src[si + 36u64].to_u32() << 16u32)
-            | (src[si + 37u64].to_u32() << 8u32) | src[si + 38u64].to_u32()
-        let t13 = (src[si + 39u64].to_u32() << 16u32)
-            | (src[si + 40u64].to_u32() << 8u32) | src[si + 41u64].to_u32()
-        let t14 = (src[si + 42u64].to_u32() << 16u32)
-            | (src[si + 43u64].to_u32() << 8u32) | src[si + 44u64].to_u32()
-        let t15 = (src[si + 45u64].to_u32() << 16u32)
-            | (src[si + 46u64].to_u32() << 8u32) | src[si + 47u64].to_u32()
+    // 16x unrolled full-triple encoding (48 input -> 64 output bytes). The
+    // extra guard byte lets every triple use a single 4-byte big-endian load.
+    while si + 49u64 <= n {
+        let t0 = net_pkt_b64_triple(src, si)
+        let t1 = net_pkt_b64_triple(src, si + 3u64)
+        let t2 = net_pkt_b64_triple(src, si + 6u64)
+        let t3 = net_pkt_b64_triple(src, si + 9u64)
+        let t4 = net_pkt_b64_triple(src, si + 12u64)
+        let t5 = net_pkt_b64_triple(src, si + 15u64)
+        let t6 = net_pkt_b64_triple(src, si + 18u64)
+        let t7 = net_pkt_b64_triple(src, si + 21u64)
+        let t8 = net_pkt_b64_triple(src, si + 24u64)
+        let t9 = net_pkt_b64_triple(src, si + 27u64)
+        let t10 = net_pkt_b64_triple(src, si + 30u64)
+        let t11 = net_pkt_b64_triple(src, si + 33u64)
+        let t12 = net_pkt_b64_triple(src, si + 36u64)
+        let t13 = net_pkt_b64_triple(src, si + 39u64)
+        let t14 = net_pkt_b64_triple(src, si + 42u64)
+        let t15 = net_pkt_b64_triple(src, si + 45u64)
         net_pkt_b64_emit(mut dst, di, t0)
         net_pkt_b64_emit(mut dst, di + 4u64, t1)
         net_pkt_b64_emit(mut dst, di + 8u64, t2)
@@ -574,23 +595,15 @@ pub fn native_misc_base64_encode(
         di += 64u64
     }
     // 8x unrolled full-triple encoding (24 input -> 32 output bytes).
-    while si + 24u64 <= n {
-        let t0 = (src[si].to_u32() << 16u32)
-            | (src[si + 1u64].to_u32() << 8u32) | src[si + 2u64].to_u32()
-        let t1 = (src[si + 3u64].to_u32() << 16u32)
-            | (src[si + 4u64].to_u32() << 8u32) | src[si + 5u64].to_u32()
-        let t2 = (src[si + 6u64].to_u32() << 16u32)
-            | (src[si + 7u64].to_u32() << 8u32) | src[si + 8u64].to_u32()
-        let t3 = (src[si + 9u64].to_u32() << 16u32)
-            | (src[si + 10u64].to_u32() << 8u32) | src[si + 11u64].to_u32()
-        let t4 = (src[si + 12u64].to_u32() << 16u32)
-            | (src[si + 13u64].to_u32() << 8u32) | src[si + 14u64].to_u32()
-        let t5 = (src[si + 15u64].to_u32() << 16u32)
-            | (src[si + 16u64].to_u32() << 8u32) | src[si + 17u64].to_u32()
-        let t6 = (src[si + 18u64].to_u32() << 16u32)
-            | (src[si + 19u64].to_u32() << 8u32) | src[si + 20u64].to_u32()
-        let t7 = (src[si + 21u64].to_u32() << 16u32)
-            | (src[si + 22u64].to_u32() << 8u32) | src[si + 23u64].to_u32()
+    while si + 25u64 <= n {
+        let t0 = net_pkt_b64_triple(src, si)
+        let t1 = net_pkt_b64_triple(src, si + 3u64)
+        let t2 = net_pkt_b64_triple(src, si + 6u64)
+        let t3 = net_pkt_b64_triple(src, si + 9u64)
+        let t4 = net_pkt_b64_triple(src, si + 12u64)
+        let t5 = net_pkt_b64_triple(src, si + 15u64)
+        let t6 = net_pkt_b64_triple(src, si + 18u64)
+        let t7 = net_pkt_b64_triple(src, si + 21u64)
         net_pkt_b64_emit(mut dst, di, t0)
         net_pkt_b64_emit(mut dst, di + 4u64, t1)
         net_pkt_b64_emit(mut dst, di + 8u64, t2)
@@ -602,15 +615,11 @@ pub fn native_misc_base64_encode(
         si += 24u64
         di += 32u64
     }
-    while si + 12u64 <= n {
-        let t0 = (src[si].to_u32() << 16u32)
-            | (src[si + 1u64].to_u32() << 8u32) | src[si + 2u64].to_u32()
-        let t1 = (src[si + 3u64].to_u32() << 16u32)
-            | (src[si + 4u64].to_u32() << 8u32) | src[si + 5u64].to_u32()
-        let t2 = (src[si + 6u64].to_u32() << 16u32)
-            | (src[si + 7u64].to_u32() << 8u32) | src[si + 8u64].to_u32()
-        let t3 = (src[si + 9u64].to_u32() << 16u32)
-            | (src[si + 10u64].to_u32() << 8u32) | src[si + 11u64].to_u32()
+    while si + 13u64 <= n {
+        let t0 = net_pkt_b64_triple(src, si)
+        let t1 = net_pkt_b64_triple(src, si + 3u64)
+        let t2 = net_pkt_b64_triple(src, si + 6u64)
+        let t3 = net_pkt_b64_triple(src, si + 9u64)
         net_pkt_b64_emit(mut dst, di, t0)
         net_pkt_b64_emit(mut dst, di + 4u64, t1)
         net_pkt_b64_emit(mut dst, di + 8u64, t2)

@@ -294,6 +294,22 @@ pub fn native_net_dgram_ring_pop(
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn nring_refill_q16(rate_per_sec: u64, elapsed_us: u64) -> u64 {
+    // Common case: both operands fit in 32 bits, so the product fits a single
+    // u64 and avoids the wide mul/div helper.
+    if rate_per_sec <= 0xFFFFFFFFu64 && elapsed_us <= 0xFFFFFFFFu64 {
+        let prod = rate_per_sec * elapsed_us
+        let q = prod / 1_000_000u64
+        let r = prod - q * 1_000_000u64
+        if q > 0x0000FFFFFFFFFFFFu64 {
+            return 0xFFFFFFFFFFFFFFFFu64
+        }
+        let frac = (r * 65536u64) / 1_000_000u64
+        let base = q << 16u64
+        if base > 0xFFFFFFFFFFFFFFFFu64 - frac {
+            return 0xFFFFFFFFFFFFFFFFu64
+        }
+        return base + frac
+    }
     let w = std.u64.mul_wide(rate_per_sec, elapsed_us)
     if w.hi >= 1_000_000u64 {
         return 0xFFFFFFFFFFFFFFFFu64

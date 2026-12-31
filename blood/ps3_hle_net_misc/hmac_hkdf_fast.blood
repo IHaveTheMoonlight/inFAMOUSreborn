@@ -608,19 +608,10 @@ pub fn native_misc_ct_memeq(a: [u8], b: [u8], len: u32) -> i32 {
         tail16 = tail16 | (av ^ bv)
         i += 16u64
     }
-    let lanes32 = std.simd.u32x8.to_array(diff32)
+    let merged = diff32 | diff32b | diff32c | diff32d
+    let lanes32 = std.simd.u32x8.to_array(merged)
     let diff: u32 = lanes32[0] | lanes32[1] | lanes32[2] | lanes32[3]
         | lanes32[4] | lanes32[5] | lanes32[6] | lanes32[7]
-    let lanes32b = std.simd.u32x8.to_array(diff32b)
-    let diffb: u32 = lanes32b[0] | lanes32b[1] | lanes32b[2] | lanes32b[3]
-        | lanes32b[4] | lanes32b[5] | lanes32b[6] | lanes32b[7]
-    let lanes32c = std.simd.u32x8.to_array(diff32c)
-    let diffc: u32 = lanes32c[0] | lanes32c[1] | lanes32c[2] | lanes32c[3]
-        | lanes32c[4] | lanes32c[5] | lanes32c[6] | lanes32c[7]
-    let lanes32d = std.simd.u32x8.to_array(diff32d)
-    let diffd: u32 = lanes32d[0] | lanes32d[1] | lanes32d[2] | lanes32d[3]
-        | lanes32d[4] | lanes32d[5] | lanes32d[6] | lanes32d[7]
-    diff = diff | diffb | diffc | diffd
     let lanes16 = std.simd.u32x4.to_array(tail16)
     diff = diff | lanes16[0] | lanes16[1] | lanes16[2] | lanes16[3]
     while i < n {

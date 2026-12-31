@@ -192,12 +192,9 @@ pub fn str_contains_ascii_ci(haystack: str, needle: str) -> bool {
     while i + 32u64 <= limit {
         let hv = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(h, i))
         let mask = std.simd.boolx32.bitmask(hv == n0v)
-        let j: u32 = 0u32
-        while j < 32u32 {
-            let shifted = mask >> j
-            if shifted == 0u32 { break }
-            let tz = std.u32.trailing_zeros(shifted)
-            let idx = i + j.to_u64() + tz.to_u64()
+        while mask != 0u32 {
+            let tz = std.u32.trailing_zeros(mask)
+            let idx = i + tz.to_u64()
             if ascii_lower_byte(h[idx + nlen - 1u64]) == nlast {
                 if nlen <= 2u64 { return true }
                 let matched = true
@@ -225,7 +222,7 @@ pub fn str_contains_ascii_ci(haystack: str, needle: str) -> bool {
                 }
                 if matched { return true }
             }
-            j = j + tz + 1u32
+            mask = mask & (mask - 1u32)
         }
         i += 32u64
     }

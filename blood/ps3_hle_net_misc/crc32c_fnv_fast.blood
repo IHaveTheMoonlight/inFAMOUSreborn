@@ -389,11 +389,52 @@ pub fn native_misc_crc32c_update(data: [u8], len: u32, init_crc: u32) -> u32 {
 }
 
 // ----------------------------------------------------------------------------
+// Folds a little-endian 64-bit word of eight bytes into the FNV-1a state.
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn crc32c_k_fnv_fold64(h0: u64, word: u64) -> u64 {
+    let h = h0
+    let w = word
+    h = (h ^ (w & 0xFFu64)) * crc32c_k_fnv_prime
+    w >>= 8u64
+    h = (h ^ (w & 0xFFu64)) * crc32c_k_fnv_prime
+    w >>= 8u64
+    h = (h ^ (w & 0xFFu64)) * crc32c_k_fnv_prime
+    w >>= 8u64
+    h = (h ^ (w & 0xFFu64)) * crc32c_k_fnv_prime
+    w >>= 8u64
+    h = (h ^ (w & 0xFFu64)) * crc32c_k_fnv_prime
+    w >>= 8u64
+    h = (h ^ (w & 0xFFu64)) * crc32c_k_fnv_prime
+    w >>= 8u64
+    h = (h ^ (w & 0xFFu64)) * crc32c_k_fnv_prime
+    w >>= 8u64
+    (h ^ w) * crc32c_k_fnv_prime
+}
+
+// Folds a little-endian 32-bit word of four bytes into the FNV-1a state.
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn crc32c_k_fnv_fold32(h0: u64, word: u32) -> u64 {
+    let h = h0
+    let w = word
+    h = (h ^ (w & 0xFFu32).to_u64()) * crc32c_k_fnv_prime
+    w >>= 8u32
+    h = (h ^ (w & 0xFFu32).to_u64()) * crc32c_k_fnv_prime
+    w >>= 8u32
+    h = (h ^ (w & 0xFFu32).to_u64()) * crc32c_k_fnv_prime
+    w >>= 8u32
+    (h ^ (w & 0xFFu32).to_u64()) * crc32c_k_fnv_prime
+}
+
 // Streaming FNV-1a 64-bit update.
 //
 // A seed of 0u64 selects the standard FNV-1a offset basis; any non-zero seed
 // is used as the starting hash state. Processes n = min(len, data.len())
-// bytes, one multiply per byte.
+// bytes, one multiply per byte, batching 8/4-byte loads to avoid per-byte
+// slice indexing.
 // ----------------------------------------------------------------------------
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
@@ -406,75 +447,23 @@ pub fn native_misc_fnv1a_64_update(data: [u8], len: u32, seed: u64) -> u64 {
     let i: u64 = 0u64
     // 32-byte unrolled FNV-1a body before the 16/8/4/1 byte tails.
     while i + 32u64 <= n {
-        h = (h ^ data[i].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 1u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 2u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 3u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 4u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 5u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 6u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 7u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 8u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 9u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 10u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 11u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 12u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 13u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 14u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 15u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 16u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 17u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 18u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 19u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 20u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 21u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 22u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 23u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 24u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 25u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 26u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 27u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 28u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 29u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 30u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 31u64].to_u64()) * crc32c_k_fnv_prime
+        h = crc32c_k_fnv_fold64(h, std.bytes.load_u64_le(data, i))
+        h = crc32c_k_fnv_fold64(h, std.bytes.load_u64_le(data, i + 8u64))
+        h = crc32c_k_fnv_fold64(h, std.bytes.load_u64_le(data, i + 16u64))
+        h = crc32c_k_fnv_fold64(h, std.bytes.load_u64_le(data, i + 24u64))
         i += 32u64
     }
     while i + 16u64 <= n {
-        h = (h ^ data[i].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 1u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 2u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 3u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 4u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 5u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 6u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 7u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 8u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 9u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 10u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 11u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 12u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 13u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 14u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 15u64].to_u64()) * crc32c_k_fnv_prime
+        h = crc32c_k_fnv_fold64(h, std.bytes.load_u64_le(data, i))
+        h = crc32c_k_fnv_fold64(h, std.bytes.load_u64_le(data, i + 8u64))
         i += 16u64
     }
     while i + 8u64 <= n {
-        h = (h ^ data[i].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 1u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 2u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 3u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 4u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 5u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 6u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 7u64].to_u64()) * crc32c_k_fnv_prime
+        h = crc32c_k_fnv_fold64(h, std.bytes.load_u64_le(data, i))
         i += 8u64
     }
     while i + 4u64 <= n {
-        h = (h ^ data[i].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 1u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 2u64].to_u64()) * crc32c_k_fnv_prime
-        h = (h ^ data[i + 3u64].to_u64()) * crc32c_k_fnv_prime
+        h = crc32c_k_fnv_fold32(h, std.bytes.load_u32_le(data, i))
         i += 4u64
     }
     while i < n {

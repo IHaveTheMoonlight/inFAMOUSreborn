@@ -1631,25 +1631,42 @@ pub fn NetRuntime.cell_http_util_build_uri(_rt: NetRuntime, mut vm: ps3_vm.Guest
 @inline(always)
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
-priv fn http_unreserved_mask(v: simd<u8, 32>) -> u32 {
+priv fn http_unreserved_mask(
+    v: simd<u8, 32>,
+    vdash: simd<u8, 32>,
+    vunder: simd<u8, 32>,
+    vdot: simd<u8, 32>,
+    vtilde: simd<u8, 32>,
+) -> u32 {
     std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 65u8, 90u8))
         | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 97u8, 122u8))
         | std.simd.boolx32.bitmask(std.simd.u8x32.in_range(v, 48u8, 57u8))
-        | std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(45u8)) // '-'
-        | std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(95u8)) // '_'
-        | std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(46u8)) // '.'
-        | std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(126u8)) // '~'
+        | std.simd.boolx32.bitmask(v == vdash) // '-'
+        | std.simd.boolx32.bitmask(v == vunder) // '_'
+        | std.simd.boolx32.bitmask(v == vdot) // '.'
+        | std.simd.boolx32.bitmask(v == vtilde) // '~'
 }
 
 pub fn http_escape_uri_bytes(src: [u8]) -> str {
     let n = src.len()
     let b = std.bytes.Bytes.with_capacity(n * 3u64)
+    let vdash = std.simd.u8x32.splat(45u8)
+    let vunder = std.simd.u8x32.splat(95u8)
+    let vdot = std.simd.u8x32.splat(46u8)
+    let vtilde = std.simd.u8x32.splat(126u8)
     let i: u64 = 0u64
     // Vector-classify runs of RFC 3986 unreserved bytes and emit percent
     // escapes only for the remaining lanes.
     while i + 32u64 <= n {
         let v = std.simd.u8x32.load_slice(src, i)
-        let mask = http_unreserved_mask(v)
+        let mask = http_unreserved_mask(v, vdash, vunder, vdot, vtilde)
+        if mask == 0xFFFFFFFFu32 {
+            // Entire 32-byte block is unreserved: bulk-append with no per-lane
+            // scan.
+            b.push_bytes(src[i..(i + 32u64)])
+            i += 32u64
+            continue
+        }
         let j: u32 = 0u32
         while j < 32u32 {
             let shifted = mask >> j
@@ -1771,10 +1788,24 @@ priv fn b64_dec_char(c: u8) -> i32 {
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 priv fn b64_emit4(mut dst: [u8], off: u64, triple: u32) {
-    dst[off] = b64_enc_char(triple >> 18u32)
-    dst[off + 1u64] = b64_enc_char(triple >> 12u32)
-    dst[off + 2u64] = b64_enc_char(triple >> 6u32)
-    dst[off + 3u64] = b64_enc_char(triple)
+    let o0 = b64_enc_char(triple >> 18u32).to_u32()
+    let o1 = b64_enc_char(triple >> 12u32).to_u32()
+    let o2 = b64_enc_char(triple >> 6u32).to_u32()
+    let o3 = b64_enc_char(triple).to_u32()
+    std.bytes.store_u32_le_slice(
+        mut dst,
+        off,
+        o0 | (o1 << 8u32) | (o2 << 16u32) | (o3 << 24u32),
+    )
+}
+
+// Loads a 3-byte big-endian triple from `src[off..off+3]` using one 32-bit
+// load; callers guarantee `off + 4 <= src.len()`.
+@inline(always)
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn http_b64_triple(src: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_be(src, off) >> 8u32
 }
 
 @overflow(wrap)
@@ -1784,23 +1815,15 @@ pub fn http_base64_encode(data: [u8]) -> str {
     let tmp: [u8; 32] = [0u8; 32]
     let i: u64 = 0u64
     // 8x unrolled full-triple encoding (24 input -> 32 output bytes).
-    while i + 24u64 <= n {
-        let t0 = (data[i].to_u32() << 16u32)
-            | (data[i + 1u64].to_u32() << 8u32) | data[i + 2u64].to_u32()
-        let t1 = (data[i + 3u64].to_u32() << 16u32)
-            | (data[i + 4u64].to_u32() << 8u32) | data[i + 5u64].to_u32()
-        let t2 = (data[i + 6u64].to_u32() << 16u32)
-            | (data[i + 7u64].to_u32() << 8u32) | data[i + 8u64].to_u32()
-        let t3 = (data[i + 9u64].to_u32() << 16u32)
-            | (data[i + 10u64].to_u32() << 8u32) | data[i + 11u64].to_u32()
-        let t4 = (data[i + 12u64].to_u32() << 16u32)
-            | (data[i + 13u64].to_u32() << 8u32) | data[i + 14u64].to_u32()
-        let t5 = (data[i + 15u64].to_u32() << 16u32)
-            | (data[i + 16u64].to_u32() << 8u32) | data[i + 17u64].to_u32()
-        let t6 = (data[i + 18u64].to_u32() << 16u32)
-            | (data[i + 19u64].to_u32() << 8u32) | data[i + 20u64].to_u32()
-        let t7 = (data[i + 21u64].to_u32() << 16u32)
-            | (data[i + 22u64].to_u32() << 8u32) | data[i + 23u64].to_u32()
+    while i + 25u64 <= n {
+        let t0 = http_b64_triple(data, i)
+        let t1 = http_b64_triple(data, i + 3u64)
+        let t2 = http_b64_triple(data, i + 6u64)
+        let t3 = http_b64_triple(data, i + 9u64)
+        let t4 = http_b64_triple(data, i + 12u64)
+        let t5 = http_b64_triple(data, i + 15u64)
+        let t6 = http_b64_triple(data, i + 18u64)
+        let t7 = http_b64_triple(data, i + 21u64)
         b64_emit4(mut tmp, 0u64, t0)
         b64_emit4(mut tmp, 4u64, t1)
         b64_emit4(mut tmp, 8u64, t2)
@@ -1813,15 +1836,11 @@ pub fn http_base64_encode(data: [u8]) -> str {
         i += 24u64
     }
     // 4x unrolled full-triple encoding (12 input -> 16 output bytes).
-    while i + 12u64 <= n {
-        let t0 = (data[i].to_u32() << 16u32)
-            | (data[i + 1u64].to_u32() << 8u32) | data[i + 2u64].to_u32()
-        let t1 = (data[i + 3u64].to_u32() << 16u32)
-            | (data[i + 4u64].to_u32() << 8u32) | data[i + 5u64].to_u32()
-        let t2 = (data[i + 6u64].to_u32() << 16u32)
-            | (data[i + 7u64].to_u32() << 8u32) | data[i + 8u64].to_u32()
-        let t3 = (data[i + 9u64].to_u32() << 16u32)
-            | (data[i + 10u64].to_u32() << 8u32) | data[i + 11u64].to_u32()
+    while i + 13u64 <= n {
+        let t0 = http_b64_triple(data, i)
+        let t1 = http_b64_triple(data, i + 3u64)
+        let t2 = http_b64_triple(data, i + 6u64)
+        let t3 = http_b64_triple(data, i + 9u64)
         b64_emit4(mut tmp, 0u64, t0)
         b64_emit4(mut tmp, 4u64, t1)
         b64_emit4(mut tmp, 8u64, t2)

@@ -384,7 +384,6 @@ static inline void lwm_cfg_ensure(void)
  * contended block it logs who holds it and for how long; on unlock it flags a
  * long hold. The leaf holder (the one blocked on a non-lwmutex wait) is the
  * convoy root. Default OFF. */
-static inline int lwm_trace(void){ lwm_cfg_ensure(); return g_lwm_cfg.trace; }
 static long long lwm_now_us(void){
 #ifdef _WIN32
     static LARGE_INTEGER freq={0}; if(!freq.QuadPart) QueryPerformanceFrequency(&freq);
@@ -460,7 +459,10 @@ static inline bool lwm_word_trylock(struct LwmSlot* sl)
 }
 static bool lwm_word_lock(struct LwmSlot* sl, DWORD ms)   /* false = timed out */
 {
-    if (lwm_word_trylock(sl)) return true;
+    /* Callers arrive here after a failed trylock; only retry the locked CAS
+     * when the lock word is visibly free (avoids a redundant RMW while held). */
+    if (__builtin_expect(__atomic_load_n(&sl->state, __ATOMIC_RELAXED) == 0, 0) &&
+        lwm_word_trylock(sl)) return true;
     const ULONGLONG t0 = (ms == INFINITE) ? 0 : GetTickCount64();
     LONG c = _InterlockedExchange(&sl->state, 2);
     while (c != 0) {
@@ -487,7 +489,6 @@ static inline void lwm_word_unlock(struct LwmSlot* sl)
  * 0x405C59F8 while the fios scheduler (tid 13) unlocks and re-locks it in a loop -> streaming starves.
  * Now a locker that finds the word FREE while others sleep on it gives a woken waiter up to ~1-2 ms to take
  * it first (<= ~1-2 ms). Only the fast (word) model needs it: an NT semaphore release satisfies the waiter directly. */
-static inline int lwm_fair(void) { lwm_cfg_ensure(); return g_lwm_cfg.fair; }
 static void lwm_yield_to_waiter(struct LwmSlot* sl)
 {
     for (int i = 0; i < 256 + 192; i++) {   /* ~256 pauses, then up to 192 yields (~1-2 ms worst case) */
@@ -530,6 +531,30 @@ LWM_NOINLINE static void lwm_trace_log(ppu_context* ctx, uint32_t lwm, const cha
     fprintf(stderr, "%s\n", b);
 }
 volatile int g_nd_inpump = 0;
+static volatile LONG s_lwm_slow_bl = 0;
+static volatile LONG s_lwm_cont_bl = 0;
+LWM_NOINLINE static LONG lwm_block_log(ppu_context* ctx, volatile LONG* seq, uint32_t lwm,
+                                       struct LwmSlot* sl, uint64_t timeout_us)
+{
+    const LONG b = InterlockedIncrement(seq);
+    if (g_nd_inpump || b <= 40)
+        fprintf(stderr, "[LWM-BLOCK] tid=%llu lwm=0x%08X owner=%u recur=%u tmo=%lluus\n",
+            (unsigned long long)ctx->thread_id, lwm, vm_read32(lwm + LWM_OWNER),
+            vm_read32(lwm + LWM_RECUR), (unsigned long long)timeout_us);
+    if (g_lwm_cfg.trace) {
+        const LONG h = sl->holder;
+        const long long held = h ? (lwm_now_us() - sl->acq_us) : 0;
+        fprintf(stderr, "[LWM-CONVOY] tid=%llu BLOCKs lwm=0x%08X -> held-by-tid=%ld for %lldus (guest-owner=%u)\n",
+            (unsigned long long)ctx->thread_id, lwm, (long)h, held, vm_read32(lwm + LWM_OWNER));
+        fflush(stderr);
+    }
+    return b;
+}
+LWM_NOINLINE static void lwm_got_log(ppu_context* ctx, uint32_t lwm)
+{
+    fprintf(stderr, "[LWM-GOT] tid=%llu lwm=0x%08X\n",
+            (unsigned long long)ctx->thread_id, lwm);
+}
 LWM_NOINLINE static void sys_lwmutex_lock_slow(ppu_context* ctx)
 {
     uint32_t lwm = (uint32_t)ctx->gpr[3];
@@ -558,14 +583,10 @@ LWM_NOINLINE static void sys_lwmutex_lock_slow(ppu_context* ctx)
             /* Contended: log who we're stuck behind (owner stamped at acquire),
              * then block. Bounded diagnostics for park hunts; uncapped while the
              * probe window is open (g_nd_inpump). */
-            static volatile LONG _bl = 0; LONG _b = InterlockedIncrement(&_bl);
-            if (g_nd_inpump || _b <= 40) fprintf(stderr, "[LWM-BLOCK] tid=%llu lwm=0x%08X owner=%u recur=%u tmo=%lluus\n",
-                (unsigned long long)ctx->thread_id, lwm, vm_read32(lwm + LWM_OWNER), vm_read32(lwm + LWM_RECUR),
-                (unsigned long long)timeout_us);
-            if (g_lwm_cfg.trace) {
-                LONG h = sl->holder; long long held = h ? (lwm_now_us() - sl->acq_us) : 0;
-                fprintf(stderr, "[LWM-CONVOY] tid=%llu BLOCKs lwm=0x%08X -> held-by-tid=%ld for %lldus (guest-owner=%u)\n",
-                    (unsigned long long)ctx->thread_id, lwm, (long)h, held, vm_read32(lwm + LWM_OWNER)); fflush(stderr); }
+            LONG _b = 41;
+            if (__builtin_expect(g_nd_inpump || __atomic_load_n(&s_lwm_slow_bl, __ATOMIC_RELAXED) < 40 ||
+                                 g_lwm_cfg.trace, 0))
+                _b = lwm_block_log(ctx, &s_lwm_slow_bl, lwm, sl, timeout_us);
             long long _blk_start = g_lwm_cfg.trace ? lwm_now_us() : 0;
             DWORD ms = INFINITE;
             if (timeout_us) { uint64_t m = (timeout_us + 999) / 1000; ms = m > 0xFFFFFFFEull ? 0xFFFFFFFEu : (DWORD)m; }
@@ -581,7 +602,7 @@ LWM_NOINLINE static void sys_lwmutex_lock_slow(ppu_context* ctx)
             }
             if (g_lwm_cfg.trace) fprintf(stderr, "[LWM-CONVOY] tid=%llu ACQUIRED lwm=0x%08X after waiting %lldus\n",
                 (unsigned long long)ctx->thread_id, lwm, lwm_now_us() - _blk_start);
-            if (g_nd_inpump || _b <= 40) fprintf(stderr, "[LWM-GOT] tid=%llu lwm=0x%08X\n", (unsigned long long)ctx->thread_id, lwm);
+            if (g_nd_inpump || _b <= 40) lwm_got_log(ctx, lwm);
         }
     }
     if (g_lwm_cfg.trace && sl) { sl->holder = (LONG)self; sl->acq_us = lwm_now_us(); sl->acq_fences = g_gcm_ref_pub_count; sl->acq_cpu_us = ppu_thread_cpu_us(self); }
@@ -623,11 +644,9 @@ LWM_NOINLINE static void sys_lwmutex_lock_contended(ppu_context* ctx, struct Lwm
     }
     if (!lwm_word_trylock(sl)) {
         const uint64_t timeout_us = ctx->gpr[4];
-        static volatile LONG _bl = 0;
-        const LONG _b = InterlockedIncrement(&_bl);
-        if (g_nd_inpump || _b <= 40) fprintf(stderr, "[LWM-BLOCK] tid=%llu lwm=0x%08X owner=%u recur=%u tmo=%lluus\n",
-            (unsigned long long)ctx->thread_id, lwm, vm_read32(lwm + LWM_OWNER), vm_read32(lwm + LWM_RECUR),
-            (unsigned long long)timeout_us);
+        LONG _b = 41;
+        if (__builtin_expect(g_nd_inpump || __atomic_load_n(&s_lwm_cont_bl, __ATOMIC_RELAXED) < 40, 0))
+            _b = lwm_block_log(ctx, &s_lwm_cont_bl, lwm, sl, timeout_us);
         DWORD ms = INFINITE;
         if (timeout_us) { uint64_t m = (timeout_us + 999) / 1000; ms = m > 0xFFFFFFFEull ? 0xFFFFFFFEu : (DWORD)m; }
         InterlockedIncrement(&sl->waiters);   /* v98b */
@@ -637,7 +656,7 @@ LWM_NOINLINE static void sys_lwmutex_lock_contended(ppu_context* ctx, struct Lwm
             ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000Bu;
             return;
         }
-        if (g_nd_inpump || _b <= 40) fprintf(stderr, "[LWM-GOT] tid=%llu lwm=0x%08X\n", (unsigned long long)ctx->thread_id, lwm);
+        if (g_nd_inpump || _b <= 40) lwm_got_log(ctx, lwm);
     }
     lwm_vm_write_pair(lwm, self, 1u);
     ctx->gpr[3] = 0;   // CELL_OK
@@ -905,25 +924,26 @@ static inline LwcRuntimeCfg& lwc_rt_cfg()
         lwc_rt_cfg_init_slow();
     return g_lwc_rt_cfg;
 }
-bool lws_enabled() { return lwc_rt_cfg().lws != 0; }
-int lwc_per_obj_env() { return lwc_rt_cfg().per_obj_env; }
-int lwc_ab_phase() { return lwc_rt_cfg().ab_phase; }
-int lwc_ab_long_phase() { return lwc_rt_cfg().ab_long_phase; }
 }
 extern "C" volatile int g_ab_mask;
 namespace {
 bool lwc_per_obj() { const LwcRuntimeCfg& c = lwc_rt_cfg(); return c.per_obj_env && g_ab_mask != c.ab_phase; }
+LWM_NOINLINE static void lwc_poll_log_once(const LwcRuntimeCfg& c)
+{
+    if (__atomic_exchange_n(&g_lwc_rt_cfg.poll_logged, 1, __ATOMIC_RELAXED) == 0) {
+        fprintf(stderr, "[LWCOND] v103C per-lwcond waits: %s (LWCOND_PER_OBJ; PS3_AB phase %d = old global condvar), non-strict poll cap %.2f ms "
+                        "(LWCOND_POLL_MS; PS3_AB phase %d = %.2f ms LWCOND_POLL_LONG_MS)\n",
+                c.per_obj_env ? "ON" : "off", c.ab_phase, c.poll_us / 1000.0, c.ab_long_phase, c.poll_long_us / 1000.0);
+    }
+}
+static inline long long lwc_poll_us_cfg(const LwcRuntimeCfg& c)
+{
+    if (__builtin_expect(!c.poll_logged, 0)) lwc_poll_log_once(c);
+    return (c.per_obj_env && g_ab_mask == c.ab_long_phase) ? c.poll_long_us : c.poll_us;
+}
 long long lwc_poll_us()
 {
-    LwcRuntimeCfg& c = lwc_rt_cfg();
-    if (__builtin_expect(!c.poll_logged, 0)) {
-        if (__atomic_exchange_n(&g_lwc_rt_cfg.poll_logged, 1, __ATOMIC_RELAXED) == 0) {
-            fprintf(stderr, "[LWCOND] v103C per-lwcond waits: %s (LWCOND_PER_OBJ; PS3_AB phase %d = old global condvar), non-strict poll cap %.2f ms "
-                            "(LWCOND_POLL_MS; PS3_AB phase %d = %.2f ms LWCOND_POLL_LONG_MS)\n",
-                    c.per_obj_env ? "ON" : "off", c.ab_phase, c.poll_us / 1000.0, c.ab_long_phase, c.poll_long_us / 1000.0);
-        }
-    }
-    return (c.per_obj_env && g_ab_mask == c.ab_long_phase) ? c.poll_long_us : c.poll_us;
+    return lwc_poll_us_cfg(lwc_rt_cfg());
 }
 /* v156: per-call-site poll cap for NON-strict waits (LWCOND_SITE_POLL=<hex lr>:<ms>[,...]; default
  * "524824:16"; "0" or empty = off = every site uses LWCOND_POLL_MS as before). A non-strict wait still
@@ -934,29 +954,31 @@ long long lwc_poll_us()
  * [LWCOND-STAT]), every pass several HLE calls (lwmutex lock/unlock, the shared ppu_gcm_pump atomics).
  * FIOS (lr 0x442B80) is NOT in the default list: it relies on the 1 ms poll. */
 struct LwcSitePoll { int n = 0; uint32_t lr[8] = {0}; long long us[8] = {0}; };
+LWM_NOINLINE static LwcSitePoll lwc_site_poll_init()
+{
+    LwcSitePoll c;
+    const char* e = getenv("LWCOND_SITE_POLL");
+    if (!e) e = "524824:16";
+    const char* q = e;
+    while (*q && c.n < 8) {
+        char* end = nullptr;
+        unsigned long a = strtoul(q, &end, 16);
+        if (end == q) break;
+        q = end;
+        double ms = 0;
+        if (*q == ':') { ms = strtod(q + 1, &end); if (end == q + 1) break; q = end; }
+        if (a && ms > 0) { c.lr[c.n] = (uint32_t)a; c.us[c.n] = (long long)(ms * 1000.0); c.n++; }
+        while (*q == ',' || *q == ' ') q++;
+    }
+    char b[300]; int p = snprintf(b, sizeof b, "[LWCOND] v156 per-site poll cap: %s", c.n ? "ON" : "off");
+    for (int i = 0; i < c.n && p < (int)sizeof b - 40; i++)
+        p += snprintf(b + p, sizeof b - p, " lr 0x%08X %.1f ms", c.lr[i], c.us[i] / 1000.0);
+    fprintf(stderr, "%s (LWCOND_SITE_POLL=<lr:ms,...>, 0 = off)\n", b);
+    return c;
+}
 const LwcSitePoll& lwc_site_poll_cfg()
 {
-    static const LwcSitePoll cfg = [] {
-        LwcSitePoll c;
-        const char* e = getenv("LWCOND_SITE_POLL");
-        if (!e) e = "524824:16";
-        const char* q = e;
-        while (*q && c.n < 8) {
-            char* end = nullptr;
-            unsigned long a = strtoul(q, &end, 16);
-            if (end == q) break;
-            q = end;
-            double ms = 0;
-            if (*q == ':') { ms = strtod(q + 1, &end); if (end == q + 1) break; q = end; }
-            if (a && ms > 0) { c.lr[c.n] = (uint32_t)a; c.us[c.n] = (long long)(ms * 1000.0); c.n++; }
-            while (*q == ',' || *q == ' ') q++;
-        }
-        char b[300]; int p = snprintf(b, sizeof b, "[LWCOND] v156 per-site poll cap: %s", c.n ? "ON" : "off");
-        for (int i = 0; i < c.n && p < (int)sizeof b - 40; i++)
-            p += snprintf(b + p, sizeof b - p, " lr 0x%08X %.1f ms", c.lr[i], c.us[i] / 1000.0);
-        fprintf(stderr, "%s (LWCOND_SITE_POLL=<lr:ms,...>, 0 = off)\n", b);
-        return c;
-    }();
+    static const LwcSitePoll cfg = lwc_site_poll_init();
     return cfg;
 }
 long long lwc_site_poll_us(uint32_t lr, long long cap_us)
@@ -1008,28 +1030,58 @@ LWM_NOINLINE static void lws_report()
  *   guest return addresses (inFamous sets 18631C,18638C = SP Movie Player).
  * PS3_LWCOND_STRICT=1: strict for every wait (debug; currently stalls FIOS).
  * PS3_LWCOND_POLL=1: never strict. */
+static int      s_lwc_strict_mode = -1;   /* -1 uninit, 0 never, 1 LR list, 2 all */
+static uint32_t s_lwc_strict_lr[16];
+static int      s_lwc_strict_nlr = 0;
+LWM_NOINLINE static int lwc_strict_init()
+{
+    const char* e = getenv("PS3_LWCOND_STRICT");
+    const int all = (e && *e && *e != '0') ? 1 : 0;
+    e = getenv("PS3_LWCOND_POLL");
+    const int never = (e && *e && *e != '0') ? 1 : 0;
+    int nlr = 0;
+    if (const char* el = getenv("PS3_LWCOND_STRICT_LR")) {
+        const char* q = el;
+        while (*q && nlr < 16) {
+            char* end = nullptr;
+            unsigned long v = strtoul(q, &end, 16);
+            if (end == q) break;
+            s_lwc_strict_lr[nlr++] = (uint32_t)v;
+            q = end;
+            while (*q == ',' || *q == ' ') q++;
+        }
+        fprintf(stderr, "[LWCOND] strict waits at %d call site(s) (PS3_LWCOND_STRICT_LR=%s)\n", nlr, el);
+    }
+    s_lwc_strict_nlr = nlr;
+    const int mode = never ? 0 : (all ? 2 : 1);
+    __atomic_store_n(&s_lwc_strict_mode, mode, __ATOMIC_RELEASE);
+    return mode;
+}
 bool lwc_strict(uint32_t lr)
 {
     /* Cached once; this exact LR match is the inFAMOUS movie-pool strict handshake. */
-    static int all = -1, never = -1; static uint32_t lrs[16]; static int nlr = -1;
-    if (__builtin_expect(all < 0, 0)) { const char* e = getenv("PS3_LWCOND_STRICT"); all = (e && *e && *e != '0') ? 1 : 0; }
-    if (__builtin_expect(never < 0, 0)) { const char* e = getenv("PS3_LWCOND_POLL"); never = (e && *e && *e != '0') ? 1 : 0; }
-    if (__builtin_expect(nlr < 0, 0)) {
-        nlr = 0;
-        if (const char* e = getenv("PS3_LWCOND_STRICT_LR")) {
-            const char* q = e;
-            while (*q && nlr < 16) { char* end = nullptr; unsigned long v = strtoul(q, &end, 16);
-                if (end == q) break; lrs[nlr++] = (uint32_t)v; q = end; while (*q == ',' || *q == ' ') q++; }
-            fprintf(stderr, "[LWCOND] strict waits at %d call site(s) (PS3_LWCOND_STRICT_LR=%s)\n", nlr, e);
-        }
-    }
-    if (__builtin_expect(never != 0, 0)) return false;
-    if (__builtin_expect(all != 0, 0)) return true;
-    for (int i = 0; i < nlr; i++) if (lrs[i] == lr) return true;
+    int mode = __atomic_load_n(&s_lwc_strict_mode, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(mode < 0, 0)) mode = lwc_strict_init();
+    if (mode == 0) return false;
+    if (mode == 2) return true;
+    for (int i = 0; i < s_lwc_strict_nlr; i++) if (s_lwc_strict_lr[i] == lr) return true;
     return false;
 }
-long lwc_max_ms() { const long v = lwc_rt_cfg().max_ms; return v; }
-int lwc_trace() { const int v = lwc_rt_cfg().trace; return v; }
+LWM_NOINLINE static void lwc_wake_trace(const LwcRuntimeCfg& lc, uint32_t cond, int w,
+                                        ppu_context* ctx, const char* what)
+{
+    static long n = 0;
+    if (n++ < lc.trace)
+        fprintf(stderr, "[LWCOND] %s cond=0x%08X waiters=%d tid=%llu lr=0x%08X\n", what, cond, w,
+                (unsigned long long)ctx->thread_id, (uint32_t)ctx->lr);
+}
+LWM_NOINLINE static void lwc_wait_safety_log(ppu_context* ctx, uint32_t lwcond, long max_ms)
+{
+    static long nto = 0;
+    if (nto < 40 && nto++ < 40)
+        fprintf(stderr, "[LWCOND] wait cond=0x%08X tid=%llu lr=0x%08X: no signal in %ld ms -> waking anyway (safety)\n",
+                lwcond, (unsigned long long)ctx->thread_id, (uint32_t)ctx->lr, max_ms);
+}
 void lwc_wake(uint32_t cond, bool all, ppu_context* ctx, const char* what)
 {
     int w = 0;
@@ -1071,10 +1123,7 @@ void lwc_wake(uint32_t cond, bool all, ppu_context* ctx, const char* what)
         w += ow;
     }
     if (lws && w == 0) s_lws_sig_nowaiter++;
-    static long n = 0;
-    if (__builtin_expect(lc.trace != 0, 0) && n++ < lc.trace)
-        fprintf(stderr, "[LWCOND] %s cond=0x%08X waiters=%d tid=%llu lr=0x%08X\n", what, cond, w,
-                (unsigned long long)ctx->thread_id, (uint32_t)ctx->lr);
+    if (__builtin_expect(lc.trace != 0, 0)) lwc_wake_trace(lc, cond, w, ctx, what);
 }
 } /* namespace */
 static void sys_lwcond_destroy(ppu_context* ctx)
@@ -1098,6 +1147,8 @@ static void sys_lwcond_wait(ppu_context* ctx)
     uint32_t lwcond  = (uint32_t)ctx->gpr[3];
     uint32_t lwmutex = lwm_vm_read32(lwcond + 0x00);
     uint64_t timeout_us = ctx->gpr[4];
+    const uint32_t lr = (uint32_t)ctx->lr;
+    const uint64_t tid = ctx->thread_id;
     int rc_ret = 0;
 #if 1 /* lwmutex/lwcond: real on every host (win32_compat.h shims the Win32 sync API off Windows) */
     lwm_cfg_ensure();
@@ -1107,10 +1158,11 @@ static void sys_lwcond_wait(ppu_context* ctx)
     if (sl && (fast || s)) {
         uint32_t own = lwm_vm_read32(lwmutex + LWM_OWNER);
         uint32_t rc  = lwm_vm_read32(lwmutex + LWM_RECUR);
-        const bool lws = lws_enabled();
+        const LwcRuntimeCfg& lc = lwc_rt_cfg();
+        const bool lws = lc.lws != 0;
         if (__builtin_expect(lws, 0)) lws_report();
         const long long t_w0 = lws ? lwc_now_us() : 0;
-        LwsSite* site = lws ? lws_site((uint32_t)ctx->lr) : nullptr;
+        LwsSite* site = lws ? lws_site(lr) : nullptr;
         if (site) site->waits++;
         if (lws) s_lws_wait++;
         /* v28 (FPS): the non-strict "poll" wait used a blind Sleep(1) -- a signalled
@@ -1119,9 +1171,9 @@ static void sys_lwcond_wait(ppu_context* ctx)
          * strict path uses, with a 1 ms cap: an unsignalled wait behaves exactly
          * as before (wake after ~1 ms and re-check, which FIOS relies on), a
          * signalled one wakes immediately. PS3_LWCOND_POLL_SLEEP=1 -> old Sleep(1). */
-        const int s_poll_sleep = lwc_rt_cfg().poll_sleep;
-        bool strict = lwc_strict((uint32_t)ctx->lr);
-        const bool use_obj = lwc_per_obj();
+        const int s_poll_sleep = lc.poll_sleep;
+        const bool strict = lwc_strict(lr);
+        const bool use_obj = lc.per_obj_env && g_ab_mask != lc.ab_phase;
         LwcBucket& bk = lwc_bucket(lwcond);
         std::mutex& M = use_obj ? bk.m : g_lwc_m;
         std::condition_variable& CV = use_obj ? bk.cv : g_lwc_cv;
@@ -1131,7 +1183,8 @@ static void sys_lwcond_wait(ppu_context* ctx)
             lwm_vm_write_pair(lwmutex, 0u, 0u);
             if (fast) lwm_word_unlock(sl); else ReleaseSemaphore(s, 1, NULL);
             Sleep(1);
-            if (lws) s_lws_poll_wake++; if (site) site->poll++;
+            if (lws) s_lws_poll_wake++;
+            if (site) site->poll++;
         } else if (!strict) {
             std::unique_lock<std::mutex> lk(M);
             LwcState& st = MAP[lwcond];
@@ -1144,7 +1197,7 @@ static void sys_lwcond_wait(ppu_context* ctx)
             }
             lwm_vm_write_pair(lwmutex, 0u, 0u);
             if (fast) lwm_word_unlock(sl); else ReleaseSemaphore(s, 1, NULL);
-            long long cap_us = use_obj ? lwc_site_poll_us((uint32_t)ctx->lr, lwc_poll_us()) : 1000;   /* v156 per-site cap */
+            long long cap_us = use_obj ? lwc_site_poll_us(lr, lwc_poll_us_cfg(lc)) : 1000;   /* v156 per-site cap */
             const bool guest_cap = timeout_us && (long long)timeout_us < cap_us;
             if (guest_cap) cap_us = (long long)timeout_us;
             bool got = CV.wait_for(lk, std::chrono::microseconds(cap_us),
@@ -1172,7 +1225,7 @@ static void sys_lwcond_wait(ppu_context* ctx)
             }
             lwm_vm_write_pair(lwmutex, 0u, 0u);
             if (fast) lwm_word_unlock(sl); else ReleaseSemaphore(s, 1, NULL);
-            long max_ms = lwc_max_ms();
+            const long max_ms = lc.max_ms;
             bool guest_tmo = timeout_us != 0;
             long long lim_ms = guest_tmo ? (long long)((timeout_us + 999) / 1000) : (long long)max_ms;
             auto pred = [&]{ return st.pending > 0; };
@@ -1191,17 +1244,12 @@ static void sys_lwcond_wait(ppu_context* ctx)
             else { if (lws) s_lws_poll_wake++; if (site) site->poll++; }
             if (!got) {
                 if (guest_tmo) rc_ret = (int)0x8001000Bu;   /* ETIMEDOUT */
-                else {
-                    static long nto = 0;
-                    if ((nto < 40 && nto++ < 40))
-                        fprintf(stderr, "[LWCOND] wait cond=0x%08X tid=%llu lr=0x%08X: no signal in %ld ms -> waking anyway (safety)\n",
-                                lwcond, (unsigned long long)ctx->thread_id, (uint32_t)ctx->lr, max_ms);
-                }
+                else lwc_wait_safety_log(ctx, lwcond, max_ms);
             }
         }
         const long long t_w1 = lws ? lwc_now_us() : 0;
         if (lws) s_lws_wait_us += t_w1 - t_w0;
-        if (site && ctx->thread_id == 1) site->mus += t_w1 - t_w0;   /* v241C: main-thread share per site */
+        if (site && tid == 1) site->mus += t_w1 - t_w0;   /* v241C: main-thread share per site */
         if (fast && __atomic_load_n(&sl->waiters, __ATOMIC_RELAXED) > 0 && fair) lwm_yield_to_waiter(sl);   /* v98b */
         InterlockedIncrement(&sl->waiters);
         if (fast) lwm_word_lock(sl, INFINITE); else WaitForSingleObject(s, INFINITE);
@@ -1447,8 +1495,10 @@ static void hle_net_sendto(ppu_context* ctx) { ctx->gpr[3] = (uint32_t)ctx->gpr[
  * store address they start at, and how far they span. Read by the SPU DMA
  * path (SPU_DSP_IMAGE_EA in spu_dma.h) to recover a section load whose
  * source address the title lost between import and use. */
-extern "C" uint32_t g_spu_image_src_ea = 0, g_spu_image_ls_start = 0,
-                    g_spu_image_span = 0;
+extern "C" {
+uint32_t g_spu_image_src_ea = 0, g_spu_image_ls_start = 0,
+         g_spu_image_span = 0;
+}
 
 /* img_ea -> the EA of the SPU ELF it was parsed from. Small and fixed: a title
  * has a handful of images, and a repeat import of the same descriptor replaces

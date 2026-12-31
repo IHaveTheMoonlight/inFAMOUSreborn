@@ -552,14 +552,8 @@ static uint32_t     s_spu_group_hint     = 0;
 static uint32_t     s_spu_thread_hint    = 0;
 static int          s_spu_initialized    = 0;
 
-static spu_group_t* spu_find_group(uint32_t id)
+static LV2_NOINLINE spu_group_t* spu_find_group_slow(uint32_t id)
 {
-    uint32_t idx = (uint32_t)LV2_ATOM_LOAD_U8_RLX(&s_spu_group_map[id & (MAX_SPU_GROUPS - 1)]);
-    if (LV2_LIKELY(idx < MAX_SPU_GROUPS)) {
-        spu_group_t* g = &s_spu_groups[idx];
-        if (LV2_LIKELY(g->in_use && g->id == id))
-            return g;
-    }
     uint32_t hwm = LV2_ATOM_LOAD_U32_RLX(&s_spu_group_hwm);
     if (hwm > MAX_SPU_GROUPS) hwm = MAX_SPU_GROUPS;
     for (uint32_t i = 0; i < hwm; i++) {
@@ -569,6 +563,16 @@ static spu_group_t* spu_find_group(uint32_t id)
         }
     }
     return NULL;
+}
+static inline spu_group_t* spu_find_group(uint32_t id)
+{
+    uint32_t idx = (uint32_t)LV2_ATOM_LOAD_U8_RLX(&s_spu_group_map[id & (MAX_SPU_GROUPS - 1)]);
+    if (LV2_LIKELY(idx < MAX_SPU_GROUPS)) {
+        spu_group_t* g = &s_spu_groups[idx];
+        if (LV2_LIKELY(g->in_use && g->id == id))
+            return g;
+    }
+    return spu_find_group_slow(id);
 }
 
 static spu_group_t* spu_alloc_group(void)
@@ -593,14 +597,8 @@ static spu_group_t* spu_alloc_group(void)
     return NULL;
 }
 
-static spu_thread_t* spu_find_thread(uint32_t tid)
+static LV2_NOINLINE spu_thread_t* spu_find_thread_slow(uint32_t tid)
 {
-    uint32_t idx = (uint32_t)LV2_ATOM_LOAD_U16_RLX(&s_spu_thread_map[tid & (MAX_SPU_THREADS - 1)]);
-    if (LV2_LIKELY(idx < MAX_SPU_THREADS)) {
-        spu_thread_t* t = &s_spu_threads[idx];
-        if (LV2_LIKELY(t->in_use && t->tid == tid))
-            return t;
-    }
     uint32_t hwm = LV2_ATOM_LOAD_U32_RLX(&s_spu_thread_hwm);
     if (hwm > MAX_SPU_THREADS) hwm = MAX_SPU_THREADS;
     for (uint32_t i = 0; i < hwm; i++) {
@@ -610,6 +608,16 @@ static spu_thread_t* spu_find_thread(uint32_t tid)
         }
     }
     return NULL;
+}
+static inline spu_thread_t* spu_find_thread(uint32_t tid)
+{
+    uint32_t idx = (uint32_t)LV2_ATOM_LOAD_U16_RLX(&s_spu_thread_map[tid & (MAX_SPU_THREADS - 1)]);
+    if (LV2_LIKELY(idx < MAX_SPU_THREADS)) {
+        spu_thread_t* t = &s_spu_threads[idx];
+        if (LV2_LIKELY(t->in_use && t->tid == tid))
+            return t;
+    }
+    return spu_find_thread_slow(tid);
 }
 
 static spu_thread_t* spu_alloc_thread(void)
@@ -701,7 +709,7 @@ static spu_thread_t* spu_find_connected_thread(uint32_t q)
     return NULL;
 }
 
-static void vm_write_be32(uint32_t guest_addr, uint32_t val)
+static inline void vm_write_be32(uint32_t guest_addr, uint32_t val)
 {
     extern uint8_t* vm_base;
     if (!vm_base || !guest_addr) return;
@@ -711,7 +719,7 @@ static void vm_write_be32(uint32_t guest_addr, uint32_t val)
     memcpy(vm_base + guest_addr, &val, 4);
 }
 
-static uint32_t vm_read_be32(uint32_t guest_addr)
+static inline uint32_t vm_read_be32(uint32_t guest_addr)
 {
     extern uint8_t* vm_base;
     if (!vm_base || !guest_addr) return 0;
@@ -1237,27 +1245,18 @@ static int64_t sys_spu_thread_bind_queue_handler(ppu_context* ctx)
  * connected completion queue is `comp_queue`, feeding `work_ea` into its inbound
  * mailbox (its first rdch InMbox), so it DMAs that frame's descriptor, computes,
  * and signals completion -- satisfying the PPU's wait. Returns 1 if dispatched. */
-static LV2_NOINLINE int spu_dispatch_frame_by_queue_slow(uint32_t comp_queue, uint32_t work_ea)
+static uint32_t s_spu_last_work[64];   /* last work descriptor per queue */
+static LV2_NOINLINE int spu_dispatch_frame_by_queue_slow(uint32_t comp_queue, uint32_t work_ea,
+                                                         spu_thread_t* t, int fresh_request)
 {
     /* Two callers reach here: an event-port send, which carries the frame's
      * work descriptor in data2, and the blocking-receive path, which has none
      * and passes 0. A worker started without a descriptor reads an empty inbox,
      * takes the 0 as its descriptor EA and DMAs its results to the zero page --
      * hundreds of thousands of 128-byte PUTs to EA 0 and no output anywhere.
-     * Remember the last descriptor seen per queue and reuse it when the
-     * receive path re-runs the same worker. */
-    static uint32_t last_work[64];
-    /* A port send carries a new request; a receive-path re-run (work_ea 0)
-     * only replays the last one and must not fabricate a completion. */
-    const int fresh_request = work_ea != 0;
-    if (comp_queue < 64) {
-        if (work_ea) last_work[comp_queue] = work_ea;
-        else         work_ea = last_work[comp_queue];
-    }
-    spu_thread_t* t = spu_find_connected_thread(comp_queue);
-    if (!t) return 0;
+     * The wrapper remembers the last descriptor seen per queue and reuses it
+     * when the receive path re-runs the same worker. */
     {
-        if (t->lifted_recv) return 0;   /* the lifted thread receives the event itself */
         uint8_t* ls = spu_thread_get_or_alloc_ls(t);
         if (!ls) return 0;
         uint32_t entry = spu_load_image_to_ls(t->img_ea, ls);
@@ -1417,7 +1416,16 @@ int spu_dispatch_frame_by_queue(uint32_t comp_queue, uint32_t work_ea)
 {
     if (LV2_LIKELY(!lv2_env_bool(&s_env_rd_spu_interp, "RD_SPU_INTERP")))
         return 0;
-    return spu_dispatch_frame_by_queue_slow(comp_queue, work_ea);
+    /* A port send carries a new request; a receive-path re-run (work_ea 0)
+     * only replays the last one and must not fabricate a completion. */
+    const int fresh_request = work_ea != 0;
+    if (comp_queue < 64) {
+        if (work_ea) s_spu_last_work[comp_queue] = work_ea;
+        else         work_ea = s_spu_last_work[comp_queue];
+    }
+    spu_thread_t* t = spu_find_connected_thread(comp_queue);
+    if (!t || t->lifted_recv) return 0;   /* lifted threads receive the event themselves */
+    return spu_dispatch_frame_by_queue_slow(comp_queue, work_ea, t, fresh_request);
 }
 
 /* sys_spu_thread_group_start(id) */
@@ -2101,17 +2109,39 @@ static int64_t sys_spu_thread_group_connect_event_all_threads_handler(ppu_contex
 
 /* The interrupt mailbox encodes send_event (0..63) or throw_event (64..127).
  * The preceding ordinary mailbox word is data, not a separate PPU event. */
+static int s_spu_evt_drop_n = 0;
+static int s_spu_evt_user_n = 0;
+static LV2_NOINLINE void spu_evt_log_spurs_drop(const spu_context* spu, unsigned code, uint32_t value)
+{
+    const int n = s_spu_evt_drop_n++;
+    if (n < 16)
+        fprintf(stderr, "[spu-evt] SPURS user event on unbound port %u dropped (img=%d value=0x%08X)\n",
+                code & 63, spu->image_id, value);
+}
+static LV2_NOINLINE void spu_evt_log_user(unsigned port, uint32_t spu_id, uint32_t value24,
+                                          uint32_t data, uint32_t queue, uint32_t result)
+{
+    const int n = s_spu_evt_user_n++;
+    if (n < 32)
+        fprintf(stderr, "[spu-evt] user port=%u spu=0x%X data0=0x%06X data1=0x%08X -> q=%u rc=0x%08X\n",
+                port, spu_id, value24, data, queue, result);
+}
 static int spu_deliver_user_event(spu_context* spu, uint32_t value)
 {
-    unsigned code = value >> 24;
+    extern uint32_t spurs_port_queue(uint32_t port);
+    const unsigned code = value >> 24;
+    const uint32_t spu_id = spu->spu_id;
+    const uint32_t group_id = spu->spu_group_id;
+    uint32_t spurs_q = 0;
     /* No lv2 group: SPU code under SPURS. Only its user events route, through
      * the ports cellSpursAttachLv2EventQueue bound; the rest stays as it was. */
-    extern uint32_t spurs_port_queue(uint32_t port);
-    if (!spu->spu_group_id && (code >= 128 || !spurs_port_queue(code & 63))) {
-        if (code < 128) { static int n; if ((n < 16 && n++ < 16))
-            fprintf(stderr, "[spu-evt] SPURS user event on unbound port %u dropped (img=%d value=0x%08X)\n",
-                    code & 63, spu->image_id, value); }
-        return 0;
+    if (!group_id) {
+        if (code < 128) spurs_q = spurs_port_queue(code & 63);
+        if (code >= 128 || !spurs_q) {
+            if (code < 128 && s_spu_evt_drop_n < 16)
+                spu_evt_log_spurs_drop(spu, code, value);
+            return 0;
+        }
     }
     /* Task-exit handlers signal an LV2 flag, not an SPU user-event queue.
      * 128 acknowledges the result; 192 is the impatient, no-ack form. */
@@ -2137,8 +2167,8 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
         unsigned port = code & 63;
         uint32_t queue = 0;
         spu_thread_t* thread = NULL;
-        if (!spu->spu_group_id) {
-            queue = spurs_port_queue(port);
+        if (!group_id) {
+            queue = spurs_q;
         } else {
             /* sys_spu_thread_connect_event binds a USER event port on one raw
              * SPU thread. inFamous uses exactly that API for RAD/Bink port
@@ -2146,7 +2176,7 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
              * (populated by group_connect_event_all_threads, a different API)
              * reports ENOTCONN and silently consumes every decoded-frame
              * completion. Prefer the matching per-thread binding. */
-            thread = spu_find_thread(spu->spu_id);
+            thread = spu_find_thread(spu_id);
             if (thread) {
                 for (int i = 0; i < thread->evt_bind_n; ++i) {
                     if (thread->evt_bind[i].spup == port) {
@@ -2157,7 +2187,7 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
             }
             if (!queue) {
                 AcquireSRWLockShared(&s_spu_port_lock);
-                spu_group_t* group = spu_find_group(spu->spu_group_id);
+                spu_group_t* group = spu_find_group(group_id);
                 if (group) queue = group->user_event_ports[port];
                 ReleaseSRWLockShared(&s_spu_port_lock);
             }
@@ -2165,16 +2195,13 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
         result = CELL_ENOTCONN;
         if (queue) {
             int rc = sys_event_queue_push_by_id(queue, 0xFFFFFFFF53505501ull,
-                spu->spu_id, ((uint64_t)port << 32) | (value & 0xFFFFFFu), data);
+                spu_id, ((uint64_t)port << 32) | (value & 0xFFFFFFu), data);
             result = rc == 0 ? CELL_OK : CELL_EBUSY;
-            if (rc == 0 && spu->spu_group_id && thread) {
+            if (rc == 0 && group_id && thread) {
                 thread->recv_user_events++;
             }
-            { static int n = 0; if ((n < 32 && n++ < 32))
-                fprintf(stderr, "[spu-evt] user port=%u spu=0x%X data0=0x%06X "
-                        "data1=0x%08X -> q=%u rc=0x%08X\n",
-                        port, spu->spu_id, value & 0xFFFFFFu, data, queue,
-                        (uint32_t)result); }
+            if (__builtin_expect(s_spu_evt_user_n < 32, 0))
+                spu_evt_log_user(port, spu_id, value & 0xFFFFFFu, data, queue, (uint32_t)result);
         }
     }
     if (code < 64) spu_channel_write(&spu->ch_in_mbox, result);
@@ -2233,6 +2260,24 @@ static int64_t sys_spu_thread_connect_event_handler(ppu_context* ctx)
  * here (harmless: a handler that doesn't expect data ignores it) gated so we
  * don't flood. */
 extern int sys_event_queue_push_by_id(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int s_ydkj_mbox_trace_n = 0;
+static int s_ydkj_mbox_deliver_n = 0;
+static LV2_NOINLINE void ydkj_spu_mbox_trace_log(uint32_t spu_id, int is_intr, uint32_t value,
+                                                 uint32_t q, int found)
+{
+    const int n = s_ydkj_mbox_trace_n++;
+    if (n < 64)
+        fprintf(stderr, "[SPU->PPU] deliver? spu=0x%X intr=%d val=0x%08X q=%u (thread %s)\n",
+                spu_id, is_intr, value, q, found ? "found" : "MISSING");
+}
+static LV2_NOINLINE void ydkj_spu_mbox_deliver_log(uint32_t spu_id, int is_intr,
+                                                   uint32_t value, uint32_t q)
+{
+    const int n = s_ydkj_mbox_deliver_n++;
+    if (n < 32)
+        fprintf(stderr, "[SPU->PPU] mbox deliver spu=0x%X intr=%d val=0x%08X -> q=%u\n",
+                spu_id, is_intr, value, q);
+}
 static void ydkj_spu_out_mbox_deliver(uint32_t group_id, uint32_t spu_id,
                                       int is_intr, uint32_t value)
 {
@@ -2252,19 +2297,17 @@ static void ydkj_spu_out_mbox_deliver(uint32_t group_id, uint32_t spu_id,
     }
     if (!q && t && t->connected_queue) q = t->connected_queue;
     if (!q) { spu_group_t* g = spu_find_group(group_id); if (g) q = g->event_queue_id; }
-    { static int s_d = 0;
-      if (lv2_env_bool(&s_env_spu_mboxtrace, "SPU_MBOXTRACE") && (s_d < 64 && s_d++ < 64))
-        fprintf(stderr, "[SPU->PPU] deliver? spu=0x%X intr=%d val=0x%08X q=%u (thread %s)\n",
-                spu_id, is_intr, value, q, t ? "found" : "MISSING"); }
+    if (__builtin_expect(s_ydkj_mbox_trace_n < 64, 0) &&
+        lv2_env_bool(&s_env_spu_mboxtrace, "SPU_MBOXTRACE"))
+        ydkj_spu_mbox_trace_log(spu_id, is_intr, value, q, t != NULL);
     if (!q) return;
     /* SPURS SPU-event source convention: high word tags it as an SPU thread
      * event; data1 = the mailbox value. */
     sys_event_queue_push_by_id(q,
         ((uint64_t)spu_id << 32) | (is_intr ? 0x2u : 0x1u),
         (uint64_t)value, 0, 0);
-    { static int s_w = 0; if ((s_w < 32 && s_w++ < 32))
-        fprintf(stderr, "[SPU->PPU] mbox deliver spu=0x%X intr=%d val=0x%08X -> q=%u\n",
-                spu_id, is_intr, value, q); }
+    if (__builtin_expect(s_ydkj_mbox_deliver_n < 32, 0))
+        ydkj_spu_mbox_deliver_log(spu_id, is_intr, value, q);
 }
 
 /* SPU virtual local store. Real hardware: 256 KB per SPU. We allocate on

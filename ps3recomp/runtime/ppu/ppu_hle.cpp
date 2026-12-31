@@ -45,19 +45,31 @@ static int            g_hle_inited = 0;
 
 /* Unified read-mostly config & fast-dispatch gate (initialized once by hle_cfg_init).
  * Kept on its own cache line, completely isolated from g_last_hle_name / g_icall_main. */
-#define HLE_HT_BITS  13u
-#define HLE_HT_CAP   (1u << HLE_HT_BITS)   /* 8192 */
-#define HLE_HT_MASK  (HLE_HT_CAP - 1u)
-#define HLE_HT_SHIFT (32u - HLE_HT_BITS)   /* 19: top bits of Knuth multiplicative hash */
-struct alignas(16) HleFastEntry {
-    uint32_t nid;
-    uint32_t kind;   /* 0 = empty, 1 = generic, 2 = ctx leaf, 3 = ctx full, 4 = force slow path */
-    void*    fn;
+/* v2 direct-lookup NID cache: power-of-two 2-way sets, one 64-byte cache line
+ * per set (2 entries + their name pointers fit in one line, no open-addressed
+ * linear probing). Two-choice cuckoo placement at rebuild time keeps every
+ * registered firmware NID (~1.2k) in its primary or alternate set, so lookup
+ * checks the primary line first and only probes the alternate line for
+ * displaced entries. Includes the watchdog name inline, halving the random
+ * cache-line touches of the old entry+names split array. */
+#define HLE_HT_BITS    11u
+#define HLE_HT_SETS    (1u << HLE_HT_BITS)   /* 2048 sets (128 KB / table) */
+#define HLE_HT_WAYS    2u
+#define HLE_HT_SHIFT   (32u - HLE_HT_BITS)   /* 21: top bits of Knuth multiplicative hash */
+#define HLE_HT_H2_MUL  0xB55A4F09u           /* independent alternate-bucket hash */
+struct HleFastEntry {
+    uint32_t    nid;
+    uint32_t    kind;   /* 0 = empty, 1 = generic, 2 = ctx leaf, 3 = ctx full, 4 = force slow path */
+    void*       fn;
+    const char* name;   /* inline so the hot path touches one cache line */
 };
-static_assert(sizeof(HleFastEntry) == 16, "HleFastEntry must stay 16 bytes (4 entries per cache line)");
+static_assert(sizeof(HleFastEntry) == 24, "HleFastEntry must stay 24 bytes");
+struct alignas(64) HleFastSet {
+    HleFastEntry e[HLE_HT_WAYS];
+};
+static_assert(sizeof(HleFastSet) == 64, "one HleFastSet must be exactly one cache line");
 struct alignas(64) HleFastTable {
-    HleFastEntry entries[HLE_HT_CAP];
-    const char*  names[HLE_HT_CAP];   /* cold parallel array: touched only when inflight tracking is on or slow */
+    HleFastSet sets[HLE_HT_SETS];
 };
 static HleFastTable s_hle_ht_buf[2];
 
@@ -274,7 +286,7 @@ const char*             g_last_hle_name = "";
  * returned), so the CTR the watchdog prints is not the answer either. This is:
  * set on entry, cleared on every exit path by the guard below. */
 #define PS3_HLE_INFLIGHT_MAX 64
-extern "C" const char* g_hle_inflight[PS3_HLE_INFLIGHT_MAX] = { nullptr };
+extern "C" { const char* g_hle_inflight[PS3_HLE_INFLIGHT_MAX] = { nullptr }; }
 
 /* Real-PRX bridge: a loaded system PRX (libsre = cellSpurs/cellSync) may export
  * this NID. If so, dispatch into the REAL recompiled Sony code (its OPD -> our
@@ -356,7 +368,7 @@ extern "C" void flow_spurs_kernel_spawn_postinit(void) {}
  *                        = fail: r3 = CELL_ERROR_ERROR, to find load-bearing
  *                                imports (expect an early, clean shutdown).
  */
-static void ps3_hle_unresolved(uint32_t nid, ppu_context* ctx)
+[[maybe_unused]] static void ps3_hle_unresolved(uint32_t nid, ppu_context* ctx)
 {
     enum { CELL_ERROR_ERROR = (int)0x8001003Fu };  /* generic CELL failure */
     static int s_fake = -1;
@@ -432,21 +444,81 @@ static inline int hle_is_special_nid(uint32_t nid, int gcm_done)
     return 0;
 }
 
+static inline int hle_ht_set_has(const HleFastTable* tab, uint32_t h, uint32_t nid)
+{
+    const HleFastSet* set = &tab->sets[h];
+    return set->e[0].nid == nid || set->e[1].nid == nid;
+}
+
+static inline int hle_ht_put_empty(HleFastTable* tab, uint32_t h, uint32_t nid,
+                                   uint32_t kind, void* fn, const char* name)
+{
+    HleFastSet* set = &tab->sets[h];
+    for (uint32_t w = 0; w < HLE_HT_WAYS; w++) {
+        HleFastEntry* slot = &set->e[w];
+        if (slot->kind == 0) {
+            slot->nid = nid;
+            slot->kind = kind;
+            slot->fn = fn;
+            slot->name = name ? name : "?";
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static inline void hle_ht_insert(HleFastTable* tab, uint32_t nid, uint32_t kind, void* fn, const char* name)
 {
-    uint32_t h = (nid * 2654435761u) >> HLE_HT_SHIFT;
-    for (uint32_t p = 0; p < HLE_HT_CAP; p++) {
-        HleFastEntry* slot = &tab->entries[h];
-        if (slot->kind == 0) {
-            slot->nid     = nid;
-            slot->kind    = kind;
-            slot->fn      = fn;
-            tab->names[h] = name ? name : "?";
-            return;
-        }
-        if (slot->nid == nid) return;   /* first match wins */
-        h = (h + 1u) & HLE_HT_MASK;
+    const uint32_t h1 = (nid * 2654435761u) >> HLE_HT_SHIFT;
+    const uint32_t h2 = (nid * HLE_HT_H2_MUL) >> HLE_HT_SHIFT;
+    if (hle_ht_set_has(tab, h1, nid) || (h2 != h1 && hle_ht_set_has(tab, h2, nid)))
+        return;   /* first match wins */
+    if (hle_ht_put_empty(tab, h1, nid, kind, fn, name)) return;
+    if (h2 != h1 && hle_ht_put_empty(tab, h2, nid, kind, fn, name)) return;
+
+    /* Both candidate sets are full (rare at ~1.2k NIDs in 4096 slots): cuckoo
+     * displacement during cold rebuild. Every displaced key is swapped into one
+     * of its own two hash sets, keeping the lookup invariant intact. */
+    uint32_t cnid = nid, ckind = kind;
+    void* cfn = fn;
+    const char* cname = name;
+    uint32_t rng = nid * 2654435761u;
+    if (!rng) rng = 1u;
+    for (int kick = 0; kick < 128; kick++) {
+        const uint32_t ch1 = (cnid * 2654435761u) >> HLE_HT_SHIFT;
+        const uint32_t ch2 = (cnid * HLE_HT_H2_MUL) >> HLE_HT_SHIFT;
+        if (hle_ht_put_empty(tab, ch1, cnid, ckind, cfn, cname)) return;
+        if (ch2 != ch1 && hle_ht_put_empty(tab, ch2, cnid, ckind, cfn, cname)) return;
+        const uint32_t bh = (rng & 1u) ? ch1 : ch2;
+        const uint32_t bw = (rng >> 1) & 1u;
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        HleFastEntry victim = tab->sets[bh].e[bw];
+        HleFastEntry* dst = &tab->sets[bh].e[bw];
+        dst->nid = cnid;
+        dst->kind = ckind;
+        dst->fn = cfn;
+        dst->name = cname ? cname : "?";
+        cnid = victim.nid;
+        ckind = victim.kind;
+        cfn = victim.fn;
+        cname = victim.name;
+        if (ckind == 0) return;
     }
+    /* Pathological load: the carried entry falls back to the exact slow path. */
+}
+
+static inline const HleFastEntry* hle_ht_lookup(const HleFastTable* tab, uint32_t nid)
+{
+    const uint32_t h1 = (nid * 2654435761u) >> HLE_HT_SHIFT;
+    const HleFastSet* set = &tab->sets[h1];
+    if (__builtin_expect(set->e[0].nid == nid, 1)) return &set->e[0];
+    if (set->e[1].nid == nid) return &set->e[1];
+    const uint32_t h2 = (nid * HLE_HT_H2_MUL) >> HLE_HT_SHIFT;
+    if (h2 == h1) return nullptr;
+    set = &tab->sets[h2];
+    if (set->e[0].nid == nid) return &set->e[0];
+    if (set->e[1].nid == nid) return &set->e[1];
+    return nullptr;
 }
 
 HLE_NOINLINE static void hle_fast_rebuild(void)
@@ -462,7 +534,7 @@ HLE_NOINLINE static void hle_fast_rebuild(void)
 
     HleFastTable* cur = __atomic_load_n(&s_hle_ht_cur, __ATOMIC_RELAXED);
     HleFastTable* next = (cur == &s_hle_ht_buf[0]) ? &s_hle_ht_buf[1] : &s_hle_ht_buf[0];
-    memset(next->entries, 0, sizeof(next->entries));
+    memset(next->sets, 0, sizeof(next->sets));
 
     int lwm_lock_seen = 0, lwm_lock_exact = 0;
     int lwm_unlock_seen = 0, lwm_unlock_exact = 0;
@@ -547,30 +619,44 @@ HLE_NOINLINE static void hle_cfg_init(void)
     __atomic_store_n(&s_hle_cfg_lock, 0, __ATOMIC_RELEASE);
 }
 
-#define HLE_RA_CACHE_BITS  12u
-#define HLE_RA_CACHE_CAP   (1u << HLE_RA_CACHE_BITS)   /* 4096 (32 KB) */
-#define HLE_RA_CACHE_SHIFT (32u - HLE_RA_CACHE_BITS)   /* 20 */
+#define HLE_RA_SET_BITS    9u
+#define HLE_RA_SETS        (1u << HLE_RA_SET_BITS)     /* 512 sets */
+#define HLE_RA_WAYS        2u                          /* 1024 entries (8 KB) */
+#define HLE_RA_SHIFT       (32u - HLE_RA_SET_BITS)     /* 23 */
 static inline int hle_cache_on(void) { return s_cache_on; }
-alignas(64) static uint64_t s_hle_ra_cache[HLE_RA_CACHE_CAP];   /* guest_addr:32 | host_ra_lo32:32 */
+/* guest_addr:32 | host_ra_lo32:32, 2-way set-associative (one 16-byte line). */
+alignas(64) static uint64_t s_hle_ra_cache[HLE_RA_SETS][HLE_RA_WAYS];
 static inline uint32_t hle_resolve_host_cached_fast(void* ra)
 {
     const uint32_t k = (uint32_t)(uintptr_t)ra;
-    const uint32_t h = (k * 2654435761u) >> HLE_RA_CACHE_SHIFT;
-    const uint64_t e = __atomic_load_n(&s_hle_ra_cache[h], __ATOMIC_RELAXED);
-    if (__builtin_expect((uint32_t)e == k, 1)) return (uint32_t)(e >> 32);
+    const uint32_t s = (k * 2654435761u) >> HLE_RA_SHIFT;
+    const uint64_t e0 = __atomic_load_n(&s_hle_ra_cache[s][0], __ATOMIC_RELAXED);
+    if (__builtin_expect((uint32_t)e0 == k, 1)) return (uint32_t)(e0 >> 32);
+    const uint64_t e1 = __atomic_load_n(&s_hle_ra_cache[s][1], __ATOMIC_RELAXED);
+    if (__builtin_expect((uint32_t)e1 == k, 1)) return (uint32_t)(e1 >> 32);
     const uint32_t g = ppu_prof_resolve_host(ra);
-    __atomic_store_n(&s_hle_ra_cache[h], ((uint64_t)g << 32) | k, __ATOMIC_RELAXED);
+    if (__builtin_expect(k != 0, 1)) {
+        const uint64_t v = ((uint64_t)g << 32) | k;
+        if (e0 == 0) __atomic_store_n(&s_hle_ra_cache[s][0], v, __ATOMIC_RELAXED);
+        else         __atomic_store_n(&s_hle_ra_cache[s][1], v, __ATOMIC_RELAXED);
+    }
     return g;
 }
 static uint32_t hle_resolve_host_cached(void* ra)
 {
     if (!hle_cache_on()) return ppu_prof_resolve_host(ra);
     const uint32_t k = (uint32_t)(uintptr_t)ra;
-    const uint32_t h = (k * 2654435761u) >> HLE_RA_CACHE_SHIFT;
-    const uint64_t e = __atomic_load_n(&s_hle_ra_cache[h], __ATOMIC_RELAXED);
-    if (__builtin_expect(e && (uint32_t)e == k, 1)) return (uint32_t)(e >> 32);
+    const uint32_t s = (k * 2654435761u) >> HLE_RA_SHIFT;
+    const uint64_t e0 = __atomic_load_n(&s_hle_ra_cache[s][0], __ATOMIC_RELAXED);
+    if (__builtin_expect(e0 && (uint32_t)e0 == k, 1)) return (uint32_t)(e0 >> 32);
+    const uint64_t e1 = __atomic_load_n(&s_hle_ra_cache[s][1], __ATOMIC_RELAXED);
+    if (__builtin_expect(e1 && (uint32_t)e1 == k, 1)) return (uint32_t)(e1 >> 32);
     const uint32_t g = ppu_prof_resolve_host(ra);
-    __atomic_store_n(&s_hle_ra_cache[h], ((uint64_t)g << 32) | k, __ATOMIC_RELAXED);
+    if (__builtin_expect(k != 0, 1)) {
+        const uint64_t v = ((uint64_t)g << 32) | k;
+        if (e0 == 0) __atomic_store_n(&s_hle_ra_cache[s][0], v, __ATOMIC_RELAXED);
+        else         __atomic_store_n(&s_hle_ra_cache[s][1], v, __ATOMIC_RELAXED);
+    }
     return g;
 }
 static uint32_t hle_ctx_first(uint32_t nid)   /* start index for the g_ctx scan */
@@ -1349,16 +1435,10 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
         return;
     }
     const HleFastTable* tab = __atomic_load_n(&s_hle_ht_cur, __ATOMIC_RELAXED);
-    uint32_t h = (nid * 2654435761u) >> HLE_HT_SHIFT;
-    const HleFastEntry* e;
-    for (;;) {
-        e = &tab->entries[h];
-        if (__builtin_expect(e->nid == nid, 1)) break;
-        if (__builtin_expect(e->kind == 0u, 0)) {
-            ps3_hle_call_slow(nid, ctx, ra);
-            return;
-        }
-        h = (h + 1u) & HLE_HT_MASK;
+    const HleFastEntry* e = hle_ht_lookup(tab, nid);
+    if (__builtin_expect(e == nullptr, 0)) {
+        ps3_hle_call_slow(nid, ctx, ra);
+        return;
     }
     const uint32_t kind = e->kind;
     if (__builtin_expect((kind - 1u) > 2u, 0)) {   /* empty (0) or force-slow (4) */
@@ -1368,7 +1448,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
     void* const fn_ptr = e->fn;
     const unsigned t = (unsigned)ctx->thread_id;
     const int rec_inflight = s_inflight_on && (t < PS3_HLE_INFLIGHT_MAX);
-    const char* const name = __builtin_expect(rec_inflight || !s_fz_off, 0) ? tab->names[h] : nullptr;
+    const char* const name = __builtin_expect(rec_inflight || !s_fz_off, 0) ? e->name : nullptr;
     if (__builtin_expect(!s_fz_off, 0)) {
         ps3_hle_call_ent_fz(nid, ctx, ra, kind, fn_ptr, name);
         return;

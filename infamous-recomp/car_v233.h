@@ -207,7 +207,7 @@ static void traffic_tick()
         uint32_t obj = vm_read32(objs + 4u * (uint32_t)i);
         if (obj && (!va(obj) || (int32_t)vm_read32(sl + 0x180) == -1)) obj = 0;
         const uint32_t prev = s_slot_obj[i];
-        if (obj == prev) {
+        if (CARV_LIKELY(obj == prev)) {
             if (obj) {
                 const uint32_t inst = vm_read32(obj + 0x11C);
                 if (va(inst)) {
@@ -298,9 +298,10 @@ static CARV_NOINLINE void vis_log_generic(unsigned fr, uint32_t inst, const Inst
 static void frame_tick(unsigned fr)
 {
     s_frame = fr;
-    if (s_vis) { s_cole[0] = rf(0x00915430u); s_cole[1] = rf(0x00915434u); s_cole[2] = rf(0x00915438u); }
+    if (CARV_LIKELY(!s_vis)) { traffic_tick(); return; }
+    s_cole[0] = rf(0x00915430u); s_cole[1] = rf(0x00915434u); s_cole[2] = rf(0x00915438u);
     traffic_tick();
-    if (s_vis) report();
+    report();
 }
 } /* namespace carv */
 
@@ -385,6 +386,7 @@ extern "C" double car_v233_dscale(ppu_context* ctx)
     if (CARV_UNLIKELY(st == 0)) { init(); if (CARV_LIKELY(s_dscale_state == 1)) return 1.0; }
     if (CARV_UNLIKELY(!knobs_now())) return 1.0;
     const uint32_t inst = (uint32_t)ctx->gpr[27];
+    if (CARV_UNLIKELY(!va(inst))) return 1.0;
     int empty = -1;
     int idx = find_slot(inst, &empty);
     if (idx >= 0 && (s_tab_flags[idx] & (F_TRAFFIC | F_MODEL))) return s_inv_k2;
@@ -406,10 +408,10 @@ extern "C" void car_v233_vis(ppu_context* ctx)
     if (CARV_LIKELY(st == 1)) return;
     if (CARV_UNLIKELY(st == 0)) { init(); if (CARV_LIKELY(s_vis_state == 1)) return; }
     const unsigned fr = ppu_boot_frames_presented();
-    if (fr != s_frame) frame_tick(fr);
+    if (CARV_UNLIKELY(fr != s_frame)) frame_tick(fr);
     if (CARV_LIKELY(!s_vis)) return;
     const uint32_t inst = (uint32_t)ctx->gpr[27], view = (uint32_t)ctx->gpr[26];
-    if (!va(inst) || !va(view)) return;
+    if (CARV_UNLIKELY(!va(inst) || !va(view))) return;
     const int vi = view_idx(view); s_vcalls[vi]++;
     { const uint32_t cam = vm_read32(view + 0x2E0);
       if (vi == 0 && va(cam)) { s_cam[0] = rf(cam + 0x9B0); s_cam[1] = rf(cam + 0x9B4); s_cam[2] = rf(cam + 0x9B8); } }
@@ -433,7 +435,7 @@ extern "C" void car_v233_vis(ppu_context* ctx)
         if (is_veh() && s_k_active && knobs_now()) d2 *= s_k2;   /* undo the scale for the log */
         return (valid && d2 >= 0) ? (float)std::sqrt(d2) : -1.0f;
     };
-    if (!e.last || fr - e.last > 30) {   /* new lifetime */
+    if (CARV_UNLIKELY(!e.last || fr - e.last > 30)) {   /* new lifetime */
         const float d = calc_d();
         flags &= (F_TRAFFIC | F_MODEL); e.first = fr; e.vis = 0; e.dfirst = d; e.dvis = 0; e.view = (uint8_t)vi;
         e.nearc = vm_read8(inst + 0x2E); e.farc = vm_read8(inst + 0x2F); e.model = vm_read32(inst);

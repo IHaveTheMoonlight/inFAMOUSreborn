@@ -264,15 +264,19 @@ paced:
             cap_work_n++;
         }
     }
+    Clock::time_point after_sleep = now;
     if (cap_next == Clock::time_point{} || now > cap_next + cap_period) cap_next = now;   // first frame / after a hitch: resync cleanly
     else if (now < cap_next) {
         const Clock::duration rem = cap_next - now;
-        const int64_t rem_us = std::chrono::duration_cast<std::chrono::microseconds>(rem).count();
-        if (rem_us > 500) icp_sleep_until_hr(rem_us);
-        while (Clock::now() < cap_next) icp_spin_pause();
+        if (rem > std::chrono::microseconds(500)) {
+            const int64_t rem_us = std::chrono::duration_cast<std::chrono::microseconds>(rem).count();
+            icp_sleep_until_hr(rem_us);
+        }
+        Clock::time_point t = Clock::now();
+        while (t < cap_next) { icp_spin_pause(); t = Clock::now(); }
+        after_sleep = t;
         cap_slept_frames++; cap_slept_ms += std::chrono::duration<double, std::milli>(rem).count();
     }
-    const Clock::time_point after_sleep = Clock::now();
     cap_work_start = after_sleep;
     cap_next += cap_period;
     cap_frames++;
@@ -348,12 +352,18 @@ static void begin()
     if (ICP_UNLIKELY(now - win >= std::chrono::seconds(10) && st_n)) report(now);
 }
 static void end() { if (ICP_UNLIKELY(on > 0)) last_end = Clock::now(); }
+static inline bool active()
+{
+    if (ICP_UNLIKELY(on < 0)) init();
+    return on > 0;
+}
 }
 static ICP_NOINLINE void cap_pace()
 {
-    lodadapt::begin();
+    const bool lod_on = lodadapt::active();
+    if (lod_on) lodadapt::begin();
     cap_pace_inner();
-    lodadapt::end();
+    if (lod_on) lodadapt::end();
 }
 static void observe_all(uint32_t addr, uint32_t value, uint32_t lr)
 {

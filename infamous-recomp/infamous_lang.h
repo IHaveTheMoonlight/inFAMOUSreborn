@@ -54,7 +54,7 @@ static void on_system_language(int cell)
     /* CELL_SYSUTIL_LANG_ -> the game's number: the same up to Polish (16), except Chinese (one, 11); Portuguese (Brazil)
      * 17 -> 7, English (UK) 18 -> 17 */
     const int want = cell == 18 ? 17 : cell == 17 ? 7 : cell == 10 ? 11 : cell;
-    if (want == 1 || want == 2 || want == 3) return;   /* the US list has these */
+    if ((unsigned)(want - 1) < 3u) return;   /* the US list has these */
     for (uint32_t r = 0, meta = LISTS; r < RELEASES; r++, meta += 8u)
         if (vm_read32(meta) != SHIPPED_COUNT[r]) {
             log_layout_mismatch(cell);

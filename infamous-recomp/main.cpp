@@ -191,6 +191,11 @@ extern "C" unsigned ppu_boot_frames_presented(void)
 
 extern "C" volatile int g_fifo_where;   /* v207 [REFPOLL] FIFO-thread state at dry fence polls (cellGcmSys.c) */
 static int s_uncapped_flip = -1;
+static MAIN_NOINLINE int present_resolve_uncapped_flip(void)
+{
+    const char* e = getenv("PRESENT_VSYNC");
+    return (e && *e == '1') ? 0 : 1;
+}
 static void present_guest_frame(void)
 {
     const int fw0 = g_fifo_where; g_fifo_where = 3;
@@ -198,10 +203,7 @@ static void present_guest_frame(void)
     g_fifo_where = fw0;
     /* When uncapped (PRESENT_VSYNC=0), release pending flip status immediately
      * instead of forcing the guest to wait up to 16 ms for the next vblank tick. */
-    if (MAIN_UNLIKELY(s_uncapped_flip < 0)) {
-        const char* e = getenv("PRESENT_VSYNC");
-        s_uncapped_flip = (e && *e == '1') ? 0 : 1;
-    }
+    if (MAIN_UNLIKELY(s_uncapped_flip < 0)) s_uncapped_flip = present_resolve_uncapped_flip();
     if (MAIN_LIKELY(s_uncapped_flip)) cellGcmTickFlip();
     /* This thread increments and guest threads read, so interlocked rather
      * than a volatile ++, which on arm64 is neither atomic nor a fence. */
@@ -240,10 +242,7 @@ static DWORD WINAPI frame_clock(LPVOID)
     if (fast_host)
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
-    if (s_uncapped_flip < 0) {
-        const char* e = getenv("PRESENT_VSYNC");
-        s_uncapped_flip = (e && *e == '1') ? 0 : 1;
-    }
+    if (MAIN_UNLIKELY(s_uncapped_flip < 0)) s_uncapped_flip = present_resolve_uncapped_flip();
     const char* title = getenv("PS3_TITLE");
     if (!title || !*title) title = "inFamous (BCES00220)";
 
@@ -280,47 +279,51 @@ static DWORD WINAPI frame_clock(LPVOID)
               SetThreadPriority(GetCurrentThread(), want ? THREAD_PRIORITY_HIGHEST
                                                          : (fast_host ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL)); } }
 #endif
-        if (s_flat) Sleep(4);
+        if (MAIN_UNLIKELY(s_flat)) Sleep(4);
         else { g_rsx_idle_wait = 1; g_fifo_where = 1; cellGcm_fifo_kick_wait((unsigned)s_idle_ms); g_rsx_idle_wait = 0; g_fifo_where = 0; }
         ULONGLONG now = GetTickCount64();
 #if defined(_WIN32)
-        if (rsx_ok) rsx_d3d12_heartbeat();   /* self-rate-limited to one line per 10 s */
+        if (MAIN_LIKELY(rsx_ok)) rsx_d3d12_heartbeat();   /* self-rate-limited to one line per 10 s */
 #endif
 
         int fired = 0;
-        while ((long long)(now - next_tick) >= 0 && fired < 240) {
-            cellGcmTickVBlank();
-            cellGcmTickFlip();
-            /* Present a pending flip BEFORE draining any further. The flip
-             * fires at a get==put frame boundary on the guest thread, so the
-             * batch held right now is exactly the completed frame; presenting
-             * after the drain races the guest's next-frame writes and shows a
-             * mixed one. */
-            if (MAIN_LIKELY(rsx_ok) && cellGcm_take_flip_pending()) {
-                present_guest_frame();
-                last_flip = cellGcm_flip_request_count();
-            }
-            /* Drain the FIFO every tick. This is what writes the RSX sync-fence
-             * labels the game's per-frame logic blocks on, so it has to keep
-             * advancing at 60 Hz even while present() throttles. */
-            if (MAIN_LIKELY(rsx_ok)) { g_fifo_where = 2; cellGcm_rsx_process_fifo(); g_fifo_where = 0; }
-            next_tick += 16;             /* ~60 Hz */
-            fired++;
+        if ((long long)(now - next_tick) >= 0) {
+            ULONGLONG due = (now - next_tick) / 16 + 1;
+            if (due > 240) due = 240;
+            do {
+                cellGcmTickVBlank();
+                cellGcmTickFlip();
+                /* Present a pending flip BEFORE draining any further. The flip
+                 * fires at a get==put frame boundary on the guest thread, so the
+                 * batch held right now is exactly the completed frame; presenting
+                 * after the drain races the guest's next-frame writes and shows a
+                 * mixed one. */
+                if (MAIN_LIKELY(rsx_ok) && MAIN_UNLIKELY(cellGcm_take_flip_pending())) {
+                    present_guest_frame();
+                    last_flip = cellGcm_flip_request_count();
+                }
+                /* Drain the FIFO every tick. This is what writes the RSX sync-fence
+                 * labels the game's per-frame logic blocks on, so it has to keep
+                 * advancing at 60 Hz even while present() throttles. */
+                if (MAIN_LIKELY(rsx_ok)) { g_fifo_where = 2; cellGcm_rsx_process_fifo(); g_fifo_where = 0; }
+                next_tick += 16;             /* ~60 Hz */
+                fired++;
+            } while (fired < (int)due);
         }
-        if (fired >= 240) next_tick = now;   /* fell too far behind -- resync */
+        if (MAIN_UNLIKELY(fired >= 240)) next_tick = now;   /* fell too far behind -- resync */
 
         /* Drain at the outer cadence too, not only on the 16 ms tick: titles
          * fence every render pass on a label the drain writes, and one wave of
          * those at 16 ms apiece paces the guest into single-figure frame rates.
          * The real RSX writes them in microseconds. */
         if (MAIN_LIKELY(rsx_ok)) {
-            if (cellGcm_take_flip_pending()) {
+            if (MAIN_UNLIKELY(cellGcm_take_flip_pending())) {
                 present_guest_frame();
                 last_flip = cellGcm_flip_request_count();
             }
             g_fifo_where = 2; cellGcm_rsx_process_fifo(); g_fifo_where = 4;
 
-            if (rsx_backend_pump() != 0) {
+            if (MAIN_UNLIKELY(rsx_backend_pump() != 0)) {
                 rsx_ok = 0;              /* window closed */
                 frame_clock_on_close();
                 continue;
@@ -330,10 +333,10 @@ static DWORD WINAPI frame_clock(LPVOID)
              * present freely, so the window is not blank during boot. */
             g_fifo_where = 0;
             unsigned fc = cellGcm_flip_request_count();
-            if (fc != last_flip) {
+            if (MAIN_UNLIKELY(fc != last_flip)) {
                 present_guest_frame();
                 last_flip = fc;
-            } else if (fc == 0) {
+            } else if (MAIN_UNLIKELY(fc == 0)) {
                 rsx_backend_present();
             }
         }

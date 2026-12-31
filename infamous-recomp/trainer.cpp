@@ -913,7 +913,7 @@ void trainer_tick(void)
 
     const uint32_t obj = player_object();
 
-    if (obj != s_obj) { s_obj = obj; s_base = s_written = 0.0f; }
+    if (TR_UNLIKELY(obj != s_obj)) { s_obj = obj; s_base = s_written = 0.0f; }
     if (obj) {
         const int k = kMaxHpMult[maxhp_idx];
         if (k > 1) {
@@ -938,7 +938,7 @@ void trainer_tick(void)
     }
 
     /* God mode / refill: top current health up to max.  Never "revives" (cur <= 0 means the game's death path ran). */
-    const bool refill = g_req_refill.exchange(0, std::memory_order_relaxed) != 0;
+    const bool refill = (flags & TF_REQ_REFILL) && g_req_refill.exchange(0, std::memory_order_relaxed) != 0;
     if (obj && (refill || god_on)) {
         const float mx = rdf(obj + kOffHpMax), cur = rdf(obj + kOffHp);
         if (cur > 0.0f && cur != mx) wrf(obj + kOffHp, mx);   /* also pulls a value above max back down */
@@ -989,34 +989,40 @@ void trainer_tick(void)
     }
 
     /* XP: both the spendable and the lifetime counter, so the powers menu stays consistent. */
-    if (const int n = g_req_xp.exchange(0, std::memory_order_relaxed)) {
-        const uint32_t xp = vm_read32(kXp), tot = vm_read32(kXpTotal);
-        if (xp < 10000000u && tot < 100000000u && tot >= xp) {
-            vm_write32(kXp, xp + kXpStep * (uint32_t)n); vm_write32(kXpTotal, tot + kXpStep * (uint32_t)n);
-            g_res_xp.store((int)(xp + kXpStep * (uint32_t)n)); g_res_xp_ms.store(now_ms());
-            std::fprintf(stderr, "[TRAINER] XP %u -> %u (total %u -> %u)\n", xp, vm_read32(kXp), tot, vm_read32(kXpTotal));
-        } else { g_res_xp.store(-1); g_res_xp_ms.store(now_ms());
-                 std::fprintf(stderr, "[TRAINER] XP not changed: implausible values %u / %u\n", xp, tot); }
+    if (flags & TF_REQ_XP) {
+        if (const int n = g_req_xp.exchange(0, std::memory_order_relaxed)) {
+            const uint32_t xp = vm_read32(kXp), tot = vm_read32(kXpTotal);
+            if (xp < 10000000u && tot < 100000000u && tot >= xp) {
+                vm_write32(kXp, xp + kXpStep * (uint32_t)n); vm_write32(kXpTotal, tot + kXpStep * (uint32_t)n);
+                g_res_xp.store((int)(xp + kXpStep * (uint32_t)n)); g_res_xp_ms.store(now_ms());
+                std::fprintf(stderr, "[TRAINER] XP %u -> %u (total %u -> %u)\n", xp, vm_read32(kXp), tot, vm_read32(kXpTotal));
+            } else { g_res_xp.store(-1); g_res_xp_ms.store(now_ms());
+                     std::fprintf(stderr, "[TRAINER] XP not changed: implausible values %u / %u\n", xp, tot); }
+        }
     }
-    if (const int n = g_req_karma.exchange(0, std::memory_order_relaxed)) {
-        const float k = rdf(kKarma);
-        if (std::isfinite(k) && std::fabs(k) < 100000.0f) {
-            wrf(kKarma, k + kKarmaStep * (float)n);
-            std::fprintf(stderr, "[TRAINER] karma (0x%08X) %.1f -> %.1f\n", kKarma, k, rdf(kKarma));
-        } else std::fprintf(stderr, "[TRAINER] karma not changed: implausible value %f\n", k);
+    if (flags & TF_REQ_KARMA) {
+        if (const int n = g_req_karma.exchange(0, std::memory_order_relaxed)) {
+            const float k = rdf(kKarma);
+            if (std::isfinite(k) && std::fabs(k) < 100000.0f) {
+                wrf(kKarma, k + kKarmaStep * (float)n);
+                std::fprintf(stderr, "[TRAINER] karma (0x%08X) %.1f -> %.1f\n", kKarma, k, rdf(kKarma));
+            } else std::fprintf(stderr, "[TRAINER] karma not changed: implausible value %f\n", k);
+        }
     }
 
     /* Kills go through the game's ModifyHealth so deaths, ragdolls and karma events play out normally. */
-    if (const int which = g_req_kill.exchange(0, std::memory_order_relaxed)) {
-        if (which & KILL_ENEMIES) {
-            const int n = kill_matching(KILL_ENEMIES);
-            g_res_enemies.store(n); g_res_enemies_ms.store(now_ms());
-            std::fprintf(stderr, "[TRAINER] killed %d enemies\n", n);
-        }
-        if (which & KILL_CIVILIANS) {
-            const int n = kill_matching(KILL_CIVILIANS);
-            g_res_civilians.store(n); g_res_civilians_ms.store(now_ms());
-            std::fprintf(stderr, "[TRAINER] killed %d civilians\n", n);
+    if (flags & TF_REQ_KILL) {
+        if (const int which = g_req_kill.exchange(0, std::memory_order_relaxed)) {
+            if (which & KILL_ENEMIES) {
+                const int n = kill_matching(KILL_ENEMIES);
+                g_res_enemies.store(n); g_res_enemies_ms.store(now_ms());
+                std::fprintf(stderr, "[TRAINER] killed %d enemies\n", n);
+            }
+            if (which & KILL_CIVILIANS) {
+                const int n = kill_matching(KILL_CIVILIANS);
+                g_res_civilians.store(n); g_res_civilians_ms.store(now_ms());
+                std::fprintf(stderr, "[TRAINER] killed %d civilians\n", n);
+            }
         }
     }
 
@@ -1238,7 +1244,7 @@ extern "C" void infamous_trainer_move_pre(ppu_context* ctx)
 {
     if (TR_LIKELY(!s_mv_act)) return;
     const uint32_t c = (uint32_t)ctx->gpr[5];
-    if (c != s_mv_c) return;
+    if (TR_UNLIKELY(c != s_mv_c)) return;
     if (rdf(c + kMoveVel) == s_mv_w[0] && rdf(c + kMoveVel + 4) == s_mv_w[1]) {
         wrf(c + kMoveVel, s_mv_n[0]); wrf(c + kMoveVel + 4, s_mv_n[1]);
     }
@@ -1250,7 +1256,7 @@ extern "C" void infamous_trainer_move_set(ppu_context* ctx)
     const int k = g_speed.load(std::memory_order_relaxed);
     if (TR_LIKELY(k <= 0)) { if (TR_UNLIKELY(s_mv_act)) s_mv_act = false; return; }
     const uint32_t c = (uint32_t)ctx->gpr[3];
-    if (!c || c != cole_move_comp()) return;
+    if (TR_UNLIKELY(!c || c != cole_move_comp())) return;
     const float vx = vr_get(ctx, 2, 0), vy = vr_get(ctx, 2, 1);
     const float sp = std::sqrt(vx * vx + vy * vy);
     if (!std::isfinite(sp) || sp <= kSpeedMinRun) { s_mv_act = false; return; }

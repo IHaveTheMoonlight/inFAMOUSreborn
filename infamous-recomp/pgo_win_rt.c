@@ -132,12 +132,13 @@ int __llvm_profile_write_file(void)
     for (uint64_t i = 0; ok && i < num_data; ) {
         uint64_t n = num_data - i;
         if (n > PGO_CHUNK_RECS) n = PGO_CHUNK_RECS;
-        for (uint64_t j = 0; j < n; j++, src += PGO_DATA_ELEM_SIZE) {
-            uint64_t* rec = chunk[j];
-            memcpy(rec, src, PGO_DATA_ELEM_SIZE);
-            if ((rec[2] >> 32) == 0ULL && (rec[2] & 0x80000000ULL) != 0ULL) {
-                rec[2] = (uint64_t)(int64_t)(int32_t)rec[2];
-            }
+        const size_t nbytes = (size_t)n * PGO_DATA_ELEM_SIZE;
+        memcpy(chunk, src, nbytes);
+        src += nbytes;
+        uint64_t* rec = &chunk[0][0];
+        for (uint64_t j = 0; j < n; j++, rec += 9) {
+            /* bits 31..63 == ...001: a zero-extended negative 32-bit relative offset */
+            if ((rec[2] >> 31) == 1ULL) rec[2] |= 0xFFFFFFFF00000000ULL;
         }
         if (fwrite(chunk, PGO_DATA_ELEM_SIZE, (size_t)n, f) != (size_t)n) ok = 0;
         i += n;

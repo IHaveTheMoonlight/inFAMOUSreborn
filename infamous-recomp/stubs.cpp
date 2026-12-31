@@ -656,10 +656,10 @@ extern "C" void inf_cell_probe(uint32_t g, int32_t idx, int ready)
 {
     static int on = -1;
     if (STUBS_UNLIKELY(on < 0)) { const char* e = std::getenv("CELL_PROBE"); on = (e && *e == '0') ? 0 : 1; }
-    if (STUBS_UNLIKELY(!on || idx < 0 || idx >= 128)) return;
+    if (STUBS_UNLIKELY(!on || (uint32_t)idx >= 128u)) return;
     s_cell_q++; s_cell_last_g = g;
     if (!ready) s_cell_nr++;
-    const bool transition = (!ready && !s_cell_waiting[idx]) || (ready && s_cell_waiting[idx]);
+    const bool transition = (s_cell_waiting[idx] == (ready != 0));
     if (STUBS_LIKELY(!transition && s_cell_win0_init && (s_cell_q & 255u) != 0u)) return;
     inf_cell_probe_slow(idx, ready);
 }
@@ -827,8 +827,9 @@ static AlEnt* al_find(uint32_t obj, bool add)
 {
     uint32_t h = (obj * 2654435761u) >> 19;
     for (int k = 0; k < 64; k++, h = (h + 1) & 8191) {
-        if (s_al[h].obj == obj) return &s_al[h];
-        if (!s_al[h].obj) { if (!add) return nullptr; s_al[h].obj = obj; return &s_al[h]; }
+        const uint32_t cur = s_al[h].obj;
+        if (cur == obj) return &s_al[h];
+        if (!cur) { if (!add) return nullptr; s_al[h].obj = obj; return &s_al[h]; }
     }
     return nullptr;
 }

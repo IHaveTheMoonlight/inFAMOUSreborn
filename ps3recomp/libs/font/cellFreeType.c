@@ -11,25 +11,33 @@
 #include <string.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host */
 
-/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
+/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs.
+ * The getenv probe is kept out of line so API entry points only pay one
+ * relaxed load and a predicted-not-taken branch. */
 static int s_freetype_verbose = -1;
+static PPU_MEM_NOINLINE int freetype_trace_probe(void)
+{
+    const char* e = getenv("PS3_VERBOSE");
+    int v = (e && e[0] && e[0] != '0') ? 1 : 0;
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(&s_freetype_verbose, v, __ATOMIC_RELAXED);
+#else
+    s_freetype_verbose = v;
+#endif
+    return v;
+}
+
 static inline int freetype_trace_on(void)
 {
 #if defined(__GNUC__) || defined(__clang__)
     int v = __atomic_load_n(&s_freetype_verbose, __ATOMIC_RELAXED);
-    if (PPU_MEM_UNLIKELY(v < 0)) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        __atomic_store_n(&s_freetype_verbose, v, __ATOMIC_RELAXED);
-    }
+    if (PPU_MEM_UNLIKELY(v < 0))
+        v = freetype_trace_probe();
     return v;
 #else
     int v = s_freetype_verbose;
-    if (v < 0) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        s_freetype_verbose = v;
-    }
+    if (PPU_MEM_UNLIKELY(v < 0))
+        v = freetype_trace_probe();
     return v;
 #endif
 }
@@ -76,31 +84,43 @@ s32 cellFreeTypeEnd(CellFreeTypeLibrary lib)
     return CELL_OK;
 }
 
-s32 cellFreeTypeGetVersion(CellFreeTypeVersion* version)
-{
-    if (!version) return (s32)CELL_FREETYPE_ERROR_INVALID_ARGUMENT;
+/* PS3 firmware 4.x ships FreeType 2.4.12; pre-swapped BE struct bytes. */
+static const u8 k_freetype_version_be[12] = {
+    0, 0, 0, 2u,  0, 0, 0, 4u,  0, 0, 0, 12u
+};
 
-    /* PS3 firmware 4.x ships FreeType 2.4.12; pre-swapped BE struct bytes. */
-    static const u8 k_version_be[12] = {
-        0, 0, 0, 2u,  0, 0, 0, 4u,  0, 0, 0, 12u
-    };
-    u32 ea = (u32)(uintptr_t)version;
-    if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi &&
-                         (u64)ea + sizeof(k_version_be) > g_ww_lo)) {
+static PPU_MEM_NOINLINE void freetype_version_store_slow(u32 ea)
+{
+    if (g_ww_hi && ea < g_ww_hi &&
+        (u64)ea + sizeof(k_freetype_version_be) > g_ww_lo) {
         PS3_WW_CHECK(ea + 0u, 2u, 4);
         PS3_WW_CHECK(ea + 4u, 4u, 4);
         PS3_WW_CHECK(ea + 8u, 12u, 4);
     }
-    if (PPU_MEM_UNLIKELY(vm_block_reserved(ea, sizeof(k_version_be)))) {
-        vm_memcpy_to(ea, k_version_be, sizeof(k_version_be));
-    } else {
-        memcpy(vm_ptr8(ea), k_version_be, sizeof(k_version_be));
-    }
-    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+    if (vm_block_reserved(ea, sizeof(k_freetype_version_be)))
+        vm_memcpy_to(ea, k_freetype_version_be, sizeof(k_freetype_version_be));
+    else
+        memcpy(vm_ptr8(ea), k_freetype_version_be, sizeof(k_freetype_version_be));
+    if (g_resv_store_active > 0) {
         ppu_resv_break_store(ea + 0u);
         ppu_resv_break_store(ea + 4u);
         ppu_resv_break_store(ea + 8u);
     }
+}
+
+s32 cellFreeTypeGetVersion(CellFreeTypeVersion* version)
+{
+    if (!version) return (s32)CELL_FREETYPE_ERROR_INVALID_ARGUMENT;
+
+    u32 ea = (u32)(uintptr_t)version;
+    if (PPU_MEM_UNLIKELY((g_ww_hi && ea < g_ww_hi &&
+                          (u64)ea + sizeof(k_freetype_version_be) > g_ww_lo) ||
+                         g_resv_store_active > 0 ||
+                         vm_block_reserved(ea, sizeof(k_freetype_version_be)))) {
+        freetype_version_store_slow(ea);
+        return CELL_OK;
+    }
+    memcpy(vm_ptr8(ea), k_freetype_version_be, sizeof(k_freetype_version_be));
     return CELL_OK;
 }
 

@@ -15,8 +15,13 @@
 
 #if defined(__GNUC__) || defined(__clang__)
 #  define FONT_LIKELY(x) __builtin_expect(!!(x), 1)
+#  define FONT_ALWAYS_INLINE inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#  define FONT_LIKELY(x) (x)
+#  define FONT_ALWAYS_INLINE __forceinline
 #else
 #  define FONT_LIKELY(x) (x)
+#  define FONT_ALWAYS_INLINE inline
 #endif
 
 #if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__) || \
@@ -67,25 +72,33 @@
   #define FONT_HAS_STB 0
 #endif
 
-/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
+/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs.
+ * The getenv probe is kept out of line so API entry points only pay one
+ * relaxed load and a predicted-not-taken branch. */
 static int s_font_verbose = -1;
+static PPU_MEM_NOINLINE int font_trace_probe(void)
+{
+    const char* e = getenv("PS3_VERBOSE");
+    int v = (e && e[0] && e[0] != '0') ? 1 : 0;
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(&s_font_verbose, v, __ATOMIC_RELAXED);
+#else
+    s_font_verbose = v;
+#endif
+    return v;
+}
+
 static inline int font_trace_on(void)
 {
 #if defined(__GNUC__) || defined(__clang__)
     int v = __atomic_load_n(&s_font_verbose, __ATOMIC_RELAXED);
-    if (PPU_MEM_UNLIKELY(v < 0)) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        __atomic_store_n(&s_font_verbose, v, __ATOMIC_RELAXED);
-    }
+    if (PPU_MEM_UNLIKELY(v < 0))
+        v = font_trace_probe();
     return v;
 #else
     int v = s_font_verbose;
-    if (v < 0) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        s_font_verbose = v;
-    }
+    if (PPU_MEM_UNLIKELY(v < 0))
+        v = font_trace_probe();
     return v;
 #endif
 }
@@ -327,7 +340,7 @@ static inline u32 font_zero_mask32(u32 x)
 static inline void font_blit_row_1byte(u8* dst, const u8* src, int count)
 {
     int col = 0;
-#if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
+#if FONT_HAS_AVX2
     const __m256i zero256 = _mm256_setzero_si256();
     for (; col + 64 <= count; col += 64) {
         __m256i s0 = _mm256_loadu_si256((const __m256i*)(src + col));
@@ -349,8 +362,15 @@ static inline void font_blit_row_1byte(u8* dst, const u8* src, int count)
                             _mm256_blendv_epi8(s, d, is_zero));
         col += 32;
     }
-#endif
-#if (defined(_M_X64) || defined(__x86_64__)) && (defined(__AVX2__) || defined(__SSE4_1__))
+    if (col + 16 <= count) {
+        const __m128i zero128 = _mm_setzero_si128();
+        __m128i s = _mm_loadu_si128((const __m128i*)(src + col));
+        __m128i is_zero = _mm_cmpeq_epi8(s, zero128);
+        __m128i d = _mm_loadu_si128((const __m128i*)(dst + col));
+        _mm_storeu_si128((__m128i*)(dst + col), _mm_blendv_epi8(s, d, is_zero));
+        col += 16;
+    }
+#elif FONT_HAS_SSE4_1
     const __m128i zero128 = _mm_setzero_si128();
     for (; col + 64 <= count; col += 64) {
         __m128i s0 = _mm_loadu_si128((const __m128i*)(src + col));
@@ -384,8 +404,7 @@ static inline void font_blit_row_1byte(u8* dst, const u8* src, int count)
         __m128i s = _mm_loadu_si128((const __m128i*)(src + col));
         __m128i is_zero = _mm_cmpeq_epi8(s, zero128);
         __m128i d = _mm_loadu_si128((const __m128i*)(dst + col));
-        _mm_storeu_si128((__m128i*)(dst + col),
-                         _mm_blendv_epi8(s, d, is_zero));
+        _mm_storeu_si128((__m128i*)(dst + col), _mm_blendv_epi8(s, d, is_zero));
         col += 16;
     }
 #elif FONT_HAS_SSE2
@@ -501,7 +520,7 @@ static inline void font_blend_pixel_4byte(u8* d, u8 a)
     d[0] = (u8)(a | ((u32)d[0] & keep));
 }
 
-#if FONT_HAS_SSE2
+#if FONT_HAS_SSE2 && !FONT_HAS_SSE4_1
 static inline void font_blit4_pixels_sse2(__m128i alpha, u8* dst,
                                           __m128i zero, __m128i hi_mask)
 {
@@ -509,6 +528,18 @@ static inline void font_blit4_pixels_sse2(__m128i alpha, u8* dst,
     __m128i is_zero = _mm_cmpeq_epi32(alpha, zero);
     __m128i keep = _mm_or_si128(hi_mask, is_zero);
     __m128i res = _mm_or_si128(alpha, _mm_and_si128(d, keep));
+    _mm_storeu_si128((__m128i*)dst, res);
+}
+#endif
+
+#if FONT_HAS_SSE4_1
+static inline void font_blit4_pixels_sse4_1(__m128i alpha, u8* dst,
+                                             __m128i zero, __m128i hi_mask)
+{
+    __m128i d = _mm_loadu_si128((const __m128i*)dst);
+    __m128i is_zero = _mm_cmpeq_epi32(alpha, zero);
+    __m128i low = _mm_blendv_epi8(alpha, d, is_zero);
+    __m128i res = _mm_blendv_epi8(low, d, hi_mask);
     _mm_storeu_si128((__m128i*)dst, res);
 }
 #endif
@@ -571,8 +602,49 @@ static inline void font_blit_row_4byte(u8* dst, const u8* src, int count)
         font_blit8_pixels_avx2(p0, dst + (size_t)col * 4u, zero256, hi_mask256);
         col += 8;
     }
-#endif
-#if FONT_HAS_SSE2
+    if (col + 4 <= count) {
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i hi_mask = _mm_set1_epi32((int)0xFFFFFF00u);
+        u32 av;
+        memcpy(&av, src + col, sizeof(av));
+        __m128i a = _mm_cvtsi32_si128((int)av);
+        __m128i p = _mm_cvtepu8_epi32(a);
+        font_blit4_pixels_sse4_1(p, dst + (size_t)col * 4u, zero, hi_mask);
+        col += 4;
+    }
+#elif FONT_HAS_SSE4_1
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i hi_mask = _mm_set1_epi32((int)0xFFFFFF00u);
+    for (; col + 16 <= count; col += 16) {
+        __m128i a = _mm_loadu_si128((const __m128i*)(src + col));
+        __m128i p0 = _mm_cvtepu8_epi32(a);
+        __m128i p1 = _mm_cvtepu8_epi32(_mm_srli_si128(a, 4));
+        __m128i p2 = _mm_cvtepu8_epi32(_mm_srli_si128(a, 8));
+        __m128i p3 = _mm_cvtepu8_epi32(_mm_srli_si128(a, 12));
+        u8* d = dst + (size_t)col * 4u;
+        font_blit4_pixels_sse4_1(p0, d,      zero, hi_mask);
+        font_blit4_pixels_sse4_1(p1, d + 16, zero, hi_mask);
+        font_blit4_pixels_sse4_1(p2, d + 32, zero, hi_mask);
+        font_blit4_pixels_sse4_1(p3, d + 48, zero, hi_mask);
+    }
+    if (col + 8 <= count) {
+        __m128i a = _mm_loadl_epi64((const __m128i*)(src + col));
+        __m128i p0 = _mm_cvtepu8_epi32(a);
+        __m128i p1 = _mm_cvtepu8_epi32(_mm_srli_si128(a, 4));
+        u8* d = dst + (size_t)col * 4u;
+        font_blit4_pixels_sse4_1(p0, d,      zero, hi_mask);
+        font_blit4_pixels_sse4_1(p1, d + 16, zero, hi_mask);
+        col += 8;
+    }
+    if (col + 4 <= count) {
+        u32 av;
+        memcpy(&av, src + col, sizeof(av));
+        __m128i a = _mm_cvtsi32_si128((int)av);
+        __m128i p = _mm_cvtepu8_epi32(a);
+        font_blit4_pixels_sse4_1(p, dst + (size_t)col * 4u, zero, hi_mask);
+        col += 4;
+    }
+#elif FONT_HAS_SSE2
     const __m128i zero = _mm_setzero_si128();
     const __m128i hi_mask = _mm_set1_epi32((int)0xFFFFFF00u);
     for (; col + 16 <= count; col += 16) {
@@ -668,7 +740,7 @@ enum {
 
 #define FONT_EA(p) ((u32)(uintptr_t)(p))
 
-static inline void font_store_words_be(u8* dst, const u32* words, u32 n)
+static FONT_ALWAYS_INLINE void font_store_words_be(u8* dst, const u32* words, u32 n)
 {
     u32 i = 0;
 #if FONT_HAS_AVX2
@@ -720,6 +792,30 @@ static inline void font_store_words_be(u8* dst, const u32* words, u32 n)
     }
 }
 
+/* Cold path of the guest word store: WWATCH reports, the coherence-locked
+ * reserved-line path (which needs a temporary BE buffer), and reservation
+ * breaks.  Outlining it keeps the common store frame-free and lets callers
+ * tail-call into it only when a diagnostic or coherence gate is active. */
+static PPU_MEM_NOINLINE void font_store_words_slow(u32 ea, const u32* words, u32 chunk)
+{
+    size_t len = (size_t)chunk * 4u;
+    if (g_ww_hi && ea < g_ww_hi && (u64)ea + (u64)len > g_ww_lo) {
+        for (u32 i = 0; i < chunk; i++)
+            PS3_WW_CHECK(ea + i * 4u, words[i], 4);
+    }
+    if (vm_block_reserved(ea, len)) {
+        u8 be[32];
+        font_store_words_be(be, words, chunk);
+        vm_memcpy_to(ea, be, len);
+    } else {
+        font_store_words_be(vm_ptr8(ea), words, chunk);
+    }
+    if (g_resv_store_active > 0) {
+        for (u32 i = 0; i < chunk; i++)
+            ppu_resv_break_store(ea + i * 4u);
+    }
+}
+
 /* Batch-store big-endian guest words while preserving WWATCH, SPU coherence
  * and PPU reservation semantics. */
 static void font_store_words(u32 ea, const u32* words, u32 nwords)
@@ -728,22 +824,13 @@ static void font_store_words(u32 ea, const u32* words, u32 nwords)
     while (nwords > 0u) {
         u32 chunk = nwords > 8u ? 8u : nwords;
         size_t len = (size_t)chunk * 4u;
-        if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi &&
-                             (u64)ea + (u64)len > g_ww_lo)) {
-            for (u32 i = 0; i < chunk; i++)
-                PS3_WW_CHECK(ea + i * 4u, words[i], 4);
-        }
-        if (PPU_MEM_UNLIKELY(vm_block_reserved(ea, len))) {
-            u8 be[32];
-            font_store_words_be(be, words, chunk);
-            vm_memcpy_to(ea, be, len);
-        } else {
+        if (PPU_MEM_UNLIKELY((g_ww_hi && ea < g_ww_hi &&
+                              (u64)ea + (u64)len > g_ww_lo) ||
+                             g_resv_store_active > 0 ||
+                             vm_block_reserved(ea, len)))
+            font_store_words_slow(ea, words, chunk);
+        else
             font_store_words_be(vm_ptr8(ea), words, chunk);
-        }
-        if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
-            for (u32 i = 0; i < chunk; i++)
-                ppu_resv_break_store(ea + i * 4u);
-        }
         ea += chunk * 4u;
         words += chunk;
         nwords -= chunk;

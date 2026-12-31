@@ -12,6 +12,14 @@
 #include <stdlib.h>   /* getenv -- cached one-time below */
 #include <string.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define FONTFT_ALWAYS_INLINE inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#  define FONTFT_ALWAYS_INLINE __forceinline
+#else
+#  define FONTFT_ALWAYS_INLINE inline
+#endif
+
 #if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__) || \
     (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #  define FONTFT_HAS_SSE2 1
@@ -41,25 +49,33 @@
 #  define FONTFT_HAS_NEON 0
 #endif
 
-/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs. */
+/* Cached opt-in trace flag: PS3_VERBOSE truthy enables per-call logs.
+ * The getenv probe is kept out of line so API entry points only pay one
+ * relaxed load and a predicted-not-taken branch. */
 static int s_fontft_verbose = -1;
+static PPU_MEM_NOINLINE int fontft_trace_probe(void)
+{
+    const char* e = getenv("PS3_VERBOSE");
+    int v = (e && e[0] && e[0] != '0') ? 1 : 0;
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(&s_fontft_verbose, v, __ATOMIC_RELAXED);
+#else
+    s_fontft_verbose = v;
+#endif
+    return v;
+}
+
 static inline int fontft_trace_on(void)
 {
 #if defined(__GNUC__) || defined(__clang__)
     int v = __atomic_load_n(&s_fontft_verbose, __ATOMIC_RELAXED);
-    if (PPU_MEM_UNLIKELY(v < 0)) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        __atomic_store_n(&s_fontft_verbose, v, __ATOMIC_RELAXED);
-    }
+    if (PPU_MEM_UNLIKELY(v < 0))
+        v = fontft_trace_probe();
     return v;
 #else
     int v = s_fontft_verbose;
-    if (v < 0) {
-        const char* e = getenv("PS3_VERBOSE");
-        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-        s_fontft_verbose = v;
-    }
+    if (PPU_MEM_UNLIKELY(v < 0))
+        v = fontft_trace_probe();
     return v;
 #endif
 }
@@ -106,7 +122,7 @@ static inline u32 ft_float_bits(float v)
     return bits;
 }
 
-static inline void ft_store_words_be(u8* dst, const u32* words, u32 n)
+static FONTFT_ALWAYS_INLINE void ft_store_words_be(u8* dst, const u32* words, u32 n)
 {
     u32 i = 0;
 #if FONTFT_HAS_AVX2
@@ -158,6 +174,30 @@ static inline void ft_store_words_be(u8* dst, const u32* words, u32 n)
     }
 }
 
+/* Cold path of the guest word store: WWATCH reports, the coherence-locked
+ * reserved-line path (which needs a temporary BE buffer), and reservation
+ * breaks.  Outlining it keeps the common store frame-free and lets callers
+ * tail-call into it only when a diagnostic or coherence gate is active. */
+static PPU_MEM_NOINLINE void ft_store_words_slow(u32 ea, const u32* words, u32 chunk)
+{
+    size_t len = (size_t)chunk * 4u;
+    if (g_ww_hi && ea < g_ww_hi && (u64)ea + (u64)len > g_ww_lo) {
+        for (u32 i = 0; i < chunk; i++)
+            PS3_WW_CHECK(ea + i * 4u, words[i], 4);
+    }
+    if (vm_block_reserved(ea, len)) {
+        u8 be[32];
+        ft_store_words_be(be, words, chunk);
+        vm_memcpy_to(ea, be, len);
+    } else {
+        ft_store_words_be(vm_ptr8(ea), words, chunk);
+    }
+    if (g_resv_store_active > 0) {
+        for (u32 i = 0; i < chunk; i++)
+            ppu_resv_break_store(ea + i * 4u);
+    }
+}
+
 /* Batch-store big-endian guest words (nwords <= 8 per chunk), preserving
  * WWATCH, SPU coherence and PPU reservation semantics. */
 static void ft_store_words(u32 ea, const u32* words, u32 nwords)
@@ -166,22 +206,13 @@ static void ft_store_words(u32 ea, const u32* words, u32 nwords)
     while (nwords > 0u) {
         u32 chunk = nwords > 8u ? 8u : nwords;
         size_t len = (size_t)chunk * 4u;
-        if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi &&
-                             (u64)ea + (u64)len > g_ww_lo)) {
-            for (u32 i = 0; i < chunk; i++)
-                PS3_WW_CHECK(ea + i * 4u, words[i], 4);
-        }
-        if (PPU_MEM_UNLIKELY(vm_block_reserved(ea, len))) {
-            u8 be[32];
-            ft_store_words_be(be, words, chunk);
-            vm_memcpy_to(ea, be, len);
-        } else {
+        if (PPU_MEM_UNLIKELY((g_ww_hi && ea < g_ww_hi &&
+                              (u64)ea + (u64)len > g_ww_lo) ||
+                             g_resv_store_active > 0 ||
+                             vm_block_reserved(ea, len)))
+            ft_store_words_slow(ea, words, chunk);
+        else
             ft_store_words_be(vm_ptr8(ea), words, chunk);
-        }
-        if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
-            for (u32 i = 0; i < chunk; i++)
-                ppu_resv_break_store(ea + i * 4u);
-        }
         ea += chunk * 4u;
         words += chunk;
         nwords -= chunk;

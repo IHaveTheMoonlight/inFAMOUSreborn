@@ -45,13 +45,14 @@ extern "C" {
  *    per-tid jittered pause backoff on lost release races + out-of-line slow
  *    path (keeps spu_lockline_lock_ea a tiny leaf function with zero RFO
  *    ping-pong when spinning on a contended SPURS job-queue stripe).
- *  - Per-stripe resv_mask[4] packed into the same 64-byte LLStripe line:
+ *  - Per-stripe resv_mask[4] packed into the same 128-byte LLStripe line:
  *    replaces the global cross-stripe s_coh_active[0] cache line that every
  *    GETLLAR/PUTLLC across all 11+ SPU workers bounced with LOCK OR / LOCK AND.
  *    Only holders of stripe S touch g_ll[S].resv_mask, so plain RMW suffices
  *    (zero extra LOCK ops).
- *  - Cache-line-align LLStripe, g_ll, g_ll_cfg, s_coh_armed, s_v243a_mirror,
- *    s_coh_hi, s_coh_ctxs, g_spu_lr_raise, and per-slot s_coh_rline[]. */
+ *  - 128-byte-align LLStripe, g_ll, g_ll_cfg, s_coh_armed, s_v243a_mirror,
+ *    s_coh_hi, s_coh_ctxs, g_spu_lr_raise, and per-slot s_coh_rline[] so
+ *    128-byte cache-line hosts (Apple ARM64) also avoid false sharing. */
 #define LL_STRIPES 64
 /* 64-bit word-at-a-time clean-range scan for the 4 MiB line bitmap. Guarded
  * for 32-bit targets where an 8-byte atomic may not be lock-free. */
@@ -61,7 +62,7 @@ extern "C" {
 #  define SPU_COH_WORD_ATOMICS 0
 #endif
 typedef struct {
-    _Alignas(64) int inited;
+    _Alignas(128) int inited;
     int count;
     unsigned mask;
 } LLCfg;
@@ -95,12 +96,12 @@ typedef struct {
     _Alignas(64) volatile long v;
     volatile unsigned long owner;
     uint64_t resv_mask[SPU_COH_MASK_WORDS];
-    char pad[64 - sizeof(volatile long) - sizeof(volatile unsigned long) -
+    char pad[128 - sizeof(volatile long) - sizeof(volatile unsigned long) -
              sizeof(uint64_t) * SPU_COH_MASK_WORDS];
 } LLStripe;
-_Static_assert(sizeof(LLStripe) == 64, "LLStripe must be one 64-byte cache line");
+_Static_assert(sizeof(LLStripe) == 128, "LLStripe must be one 128-byte cache line pair");
 _Static_assert(offsetof(LLStripe, v) == 0, "LLStripe.v must be at offset 0");
-static _Alignas(64) LLStripe g_ll[LL_STRIPES];
+static _Alignas(128) LLStripe g_ll[LL_STRIPES];
 
 /* Cache GetCurrentThreadId() once per host thread to avoid an IAT call on every
  * lock-line acquire (only used for the >50 ms [LL-WAIT] diagnostic report). */
@@ -224,10 +225,10 @@ void spu_lockline_lock_ea(uint32_t ea)
 typedef struct {
     _Alignas(64) volatile long v;
     uint64_t resv_mask[SPU_COH_MASK_WORDS];
-    char pad[64 - sizeof(volatile long) - sizeof(uint64_t) * SPU_COH_MASK_WORDS];
+    char pad[128 - sizeof(volatile long) - sizeof(uint64_t) * SPU_COH_MASK_WORDS];
 } LLStripe;
-_Static_assert(sizeof(LLStripe) == 64, "LLStripe must be one 64-byte cache line");
-static _Alignas(64) LLStripe g_ll[LL_STRIPES];
+_Static_assert(sizeof(LLStripe) == 128, "LLStripe must be one 128-byte cache line pair");
+static _Alignas(128) LLStripe g_ll[LL_STRIPES];
 static __attribute__((noinline)) void ll_acq_slow(LLStripe* st)
 {
     volatile long* l = &st->v;
@@ -286,20 +287,20 @@ void spu_lockline_unlock(void) { int n = ll_count_locked(); for (int i = n - 1; 
 #define SPU_COH_LINES       (1u << (32 - SPU_COH_LINE_SHIFT))   /* 2^25 lines */
 #define SPU_COH_BITMAP_SZ   (SPU_COH_LINES / 8)                 /* 4 MiB */
 
-_Alignas(64) unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];   /* non-static: inlined by ppu_loader.cpp VM_WRITE_COH (v28); 64B aligned for word scans */
+_Alignas(128) unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];   /* non-static: inlined by ppu_loader.cpp VM_WRITE_COH (v28); 128B aligned for word scans */
 
 /* Zero until the first GETLLAR anywhere. Keeps the PPU fast path off the
  * bitmap entirely for a title that runs no SPU code, and keeps every existing
  * test that stores through vm_write* paying one compare against a hot global.
  * Written once, under the lock; read unlocked, where a stale zero costs at most
  * one missed event on the very first reservation of the run. */
-_Alignas(64) volatile int s_coh_armed;   /* non-static: see s_coh_bitmap; isolated from hot writes */
+_Alignas(128) volatile int s_coh_armed;   /* non-static: see s_coh_bitmap; isolated from hot writes */
 
 /* The SPU contexts that have reserved a line. Sized to match the MFC engine
  * registry in spu_channels.c, which is the ceiling on live SPU contexts. */
-static _Alignas(64) spu_context* s_coh_ctxs[SPU_COH_MAX_CTX];
+static _Alignas(128) spu_context* s_coh_ctxs[SPU_COH_MAX_CTX];
 /* High-water mark: used by spu_coh_release's cross-thread fallback. */
-static _Alignas(64) volatile int s_coh_hi = 0;
+static _Alignas(128) volatile int s_coh_hi = 0;
 
 /* Policy contexts are reset with memset between runs, so a slot cannot live in
  * spu_context itself.  Cache recent ctx->slot mappings per host worker instead;
@@ -308,20 +309,20 @@ typedef struct { spu_context* ctx; int slot; } CohTlsEnt;
 static SPU_THREAD_LOCAL CohTlsEnt t_coh_slots[16];
 static SPU_THREAD_LOCAL unsigned t_coh_slot_next;
 
-_Alignas(64) unsigned long g_spu_lr_raise = 0;
+_Alignas(128) unsigned long g_spu_lr_raise = 0;
 
 /* v221A V221A_COH (ABX 0x200000 SET or V221A_COH=0 = old).
  * s_coh_rline[slot].v = (reserved line index + 1) of the slot's latest
- * spu_coh_reserve, or 0 after spu_coh_release. Padded to one 64-byte cache line
+ * spu_coh_reserve, or 0 after spu_coh_release. Padded to one 128-byte cache line
  * per slot so concurrent SPU workers never false-share their reservation line. */
 typedef struct {
     _Alignas(64) volatile uint32_t v;
     uint32_t pad0;
     uint64_t stripes;   /* bit(s) of lock stripes this slot has ever set in resv_mask */
-    char pad[48];
+    char pad[112];
 } CohRline;
-_Static_assert(sizeof(CohRline) == 64, "CohRline must be one 64-byte cache line");
-static _Alignas(64) CohRline s_coh_rline[SPU_COH_MAX_CTX];
+_Static_assert(sizeof(CohRline) == 128, "CohRline must be one 128-byte cache line pair");
+static _Alignas(128) CohRline s_coh_rline[SPU_COH_MAX_CTX];
 static int s_coh221 = -1;
 static __attribute__((noinline, cold)) int coh221_init(void)
 {
@@ -340,8 +341,8 @@ static inline int coh221_on(void)
 }
 
 /* v243A: per-line store-flag table of the lean lifted-code accessors (ppu_memory_v243.h); see the block at the end. */
-_Alignas(64) unsigned char g_v243a_stflag[1u << 25];   /* one byte per 128-byte guest line, 32 MiB BSS, touched lazily; 64B aligned for bulk init/scans */
-static _Alignas(64) volatile int s_v243a_mirror = 0;   /* 1 = spu_coh_reserve mirrors reserved lines into bit0 */
+_Alignas(128) unsigned char g_v243a_stflag[1u << 25];   /* one byte per 128-byte guest line, 32 MiB BSS, touched lazily; 128B aligned for bulk init/scans */
+static _Alignas(128) volatile int s_v243a_mirror = 0;   /* 1 = spu_coh_reserve mirrors reserved lines into bit0 */
 static inline void v243a_mirror(uint32_t line)
 {
     if (__builtin_expect(__atomic_load_n(&s_v243a_mirror, __ATOMIC_ACQUIRE) != 0, 1) &&
@@ -430,21 +431,24 @@ static inline __attribute__((always_inline)) void coh_reserve_slot_update(
     spu_context* ctx, uint32_t line, int slot, int cached, int fresh)
 {
     const unsigned s = line & __atomic_load_n(&g_ll_cfg.mask, __ATOMIC_RELAXED);
-    const uint64_t sbit = 1ull << s;
     const uint32_t lv = line + 1u;
     CohRline* const rline = &s_coh_rline[slot];
     if (__atomic_load_n(&rline->v, __ATOMIC_RELAXED) != lv)
         __atomic_store_n(&rline->v, lv, __ATOMIC_RELEASE);
     /* Record this slot in the line's own stripe mask (already locked by the
      * caller). rmask bit set implies stripes bit set, so a repeating stripe
-     * skips the stripes history load entirely. */
+     * skips the stripes history load entirely. Compute the stripe bit only
+     * when that history actually has to be updated. */
     const uint64_t mask = 1ull << (slot & 63);
     uint64_t* const rm = &g_ll[s].resv_mask[slot >> 6];
     const int need_rm = !(*rm & mask);
     if (fresh)
-        __atomic_store_n(&rline->stripes, sbit, __ATOMIC_RELAXED);
-    else if (need_rm && !(__atomic_load_n(&rline->stripes, __ATOMIC_RELAXED) & sbit))
-        __atomic_fetch_or(&rline->stripes, sbit, __ATOMIC_RELAXED);
+        __atomic_store_n(&rline->stripes, 1ull << s, __ATOMIC_RELAXED);
+    else if (need_rm) {
+        const uint64_t sbit = 1ull << s;
+        if (!(__atomic_load_n(&rline->stripes, __ATOMIC_RELAXED) & sbit))
+            __atomic_fetch_or(&rline->stripes, sbit, __ATOMIC_RELAXED);
+    }
     if (!cached)
         coh_cache_slot_mru(ctx, slot);
     if (need_rm) *rm |= mask;
@@ -534,7 +538,7 @@ void spu_coh_release(spu_context* ctx)
         const int s = t_coh_slots[0].slot;
         if (__builtin_expect(s >= 0 && s < SPU_COH_MAX_CTX &&
                              __atomic_load_n(&s_coh_ctxs[s], __ATOMIC_ACQUIRE) == ctx, 1)) {
-            /* Clear only this slot's private 64B line; notify_write on the stripe lazily
+            /* Clear only this slot's private 128B line; notify_write on the stripe lazily
              * clears the stripe bit under its own lock. Zero LOCK ops, zero lock contention
              * (safe even when called without the stripe lock, e.g. spu_ch_check_resv). */
             if (__atomic_load_n(&s_coh_rline[s].v, __ATOMIC_RELAXED) != 0u)
@@ -569,8 +573,7 @@ static __attribute__((noinline)) void coh_release_locked_slow(spu_context* ctx, 
     const unsigned st = (ea >> SPU_COH_LINE_SHIFT) &
                         __atomic_load_n(&g_ll_cfg.mask, __ATOMIC_RELAXED);
     const uint64_t bit = 1ull << (s & 63);
-    if (g_ll[st].resv_mask[s >> 6] & bit)
-        g_ll[st].resv_mask[s >> 6] &= ~bit;
+    g_ll[st].resv_mask[s >> 6] &= ~bit;
 }
 
 /* Internal variant for PUTLLC/PUTLLUC, which call it while holding `ea`'s
@@ -590,8 +593,7 @@ void spu_coh_release_locked(spu_context* ctx, uint32_t ea)
             const unsigned st = (ea >> SPU_COH_LINE_SHIFT) &
                                 __atomic_load_n(&g_ll_cfg.mask, __ATOMIC_RELAXED);
             const uint64_t bit = 1ull << (s & 63);
-            if (g_ll[st].resv_mask[s >> 6] & bit)
-                g_ll[st].resv_mask[s >> 6] &= ~bit;
+            g_ll[st].resv_mask[s >> 6] &= ~bit;
             return;
         }
     }

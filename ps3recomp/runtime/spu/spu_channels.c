@@ -488,16 +488,10 @@ static inline __attribute__((always_inline)) uint64_t spu_line_eq_diff32_128(
     return 1ull | ((uint64_t)diff << 1);
 }
 #endif
-/* Inline DMA copy for the validated channel fast paths. spu_dma_copy handles
- * <=128 B and 16-byte-multiple sizes without a libc call (on SIMD targets);
- * keep the rare >128 B non-multiple case call-free too, since the legacy MFC
- * validation admits it. */
-static inline __attribute__((always_inline)) void spu_ch_dma_copy(uint8_t* d, const uint8_t* s, uint32_t n)
+/* Out-of-line large DMA copy: keeps the branchy >128 B paths out of every
+ * channel fast path/loop frame (<=128 B stays inline via spu_dma_copy). */
+static __attribute__((noinline)) void spu_ch_dma_copy_large(uint8_t* d, const uint8_t* s, uint32_t n)
 {
-    if (__builtin_expect(n <= 128u, 1)) {
-        spu_dma_copy(d, s, n);
-        return;
-    }
     if (__builtin_expect((n & 15u) == 0u, 1)) {
         spu_dma_copy(d, s, n);
         return;
@@ -519,6 +513,40 @@ static inline __attribute__((always_inline)) void spu_ch_dma_copy(uint8_t* d, co
         __builtin_memcpy(d + n - 8u, &b, 8);
     }
 }
+/* Inline DMA copy for the validated channel fast paths. <=128 B stays inline
+ * (the common MFC/list case); anything larger tail-calls the shared helper. */
+static inline __attribute__((always_inline)) void spu_ch_dma_copy(uint8_t* d, const uint8_t* s, uint32_t n)
+{
+    if (__builtin_expect(n <= 128u, 1)) {
+        spu_dma_copy(d, s, n);
+        return;
+    }
+    spu_ch_dma_copy_large(d, s, n);
+}
+/* Single-line reservation bitmap test, same semantics as spu_dma.h's
+ * spu_coh_range_reserved_fast specialized for a0 == a1. The hot plain PUT and
+ * list PUT paths check one line at a time, so keep the multi-line 64-bit scan
+ * out of line instead of inlining it into every fast loop/function frame. */
+static inline __attribute__((always_inline)) int spu_ch_line_reserved_fast(uint32_t line_ea)
+{
+    extern volatile int s_coh_armed;
+    extern unsigned char s_coh_bitmap[];
+    if (__builtin_expect(!__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED), 0)) return 0;
+    const uint32_t line = line_ea >> 7;
+    return (int)((__atomic_load_n(&s_coh_bitmap[line >> 3], __ATOMIC_RELAXED) >> (line & 7u)) & 1u);
+}
+static __attribute__((noinline)) int spu_ch_range_reserved_multi(uint32_t a0, uint32_t a1)
+{
+    extern volatile int s_coh_armed;
+    if (__builtin_expect(!__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED), 0)) return 0;
+    return spu_coh_range_reserved_armed_fast(a0, a1);
+}
+static inline __attribute__((always_inline)) int spu_ch_range_reserved_fast(uint32_t a0, uint32_t a1)
+{
+    if (__builtin_expect(a0 == a1, 1)) return spu_ch_line_reserved_fast(a0);
+    return spu_ch_range_reserved_multi(a0, a1);
+}
+
 #ifndef SPU_PM_TLS
 #ifdef _MSC_VER
 #define SPU_PM_TLS __declspec(thread)
@@ -1776,7 +1804,10 @@ static inline void spu_getllar_backoff_common(spu_context* ctx, uint32_t ea, int
     }
 }
 
-static inline void spu_getllar_backoff(spu_context* ctx, uint32_t ea, uint32_t cfg)
+/* Out of line so the reservation path can tail-call it after unlocking: the
+ * first-reserve path should not carry backoff diagnostics/TLS-copy code or a
+ * stack protector frame from the fallback clock. */
+static __attribute__((noinline)) void spu_getllar_backoff(spu_context* ctx, uint32_t ea, uint32_t cfg)
 {
     if (!spu_getllar_backoff_on(cfg)) { t_llb.ctx = NULL; return; }
     spu_getllar_backoff_common(ctx, ea, 0);
@@ -1842,11 +1873,15 @@ static __attribute__((noinline, cold)) void spu_putllc_why_fail(spu_context* ctx
  * (SPURS lock-free queue spin) in its own leaf frame, away from the PUTLLC
  * commit diff/CAS locals and the PUTLLUC diagnostic hooks. */
 static __attribute__((noinline)) void spu_atomic_getllar_reserve_fast(
-    spu_context* ctx, uint32_t ea, uint8_t* ls, uint8_t* mem, uint32_t cfg)
+    spu_context* ctx, uint32_t ea, uint32_t cfg)
 {
     if (__builtin_expect(spu_ch_load_int_v(&g_yz_lockstep_on) == 1, 0)) yz_lockstep_tick(ctx);
     spu_lockline_lock_ea(ea);
     spu_coh_reserve(ctx, ea);
+    /* Recompute ls/mem after the calls so only ctx/ea/cfg stay live across
+     * them (smaller callee-saved frame on the reservation path). */
+    uint8_t* const ls = ctx->ls + (ctx->mfc_lsa & SPU_LS_MASK);
+    uint8_t* const mem = vm_base + ea;
     spu_line_copy_128_x2(ls, ctx->resv_line, mem);
     ctx->resv_ea = ea;
     __atomic_store_n(&ctx->resv_valid, 1, __ATOMIC_RELEASE);
@@ -1864,27 +1899,30 @@ static __attribute__((noinline)) void spu_atomic_getllar_tick_fast(
 }
 
 static __attribute__((noinline)) void spu_atomic_getllar_fast(
-    spu_context* ctx, uint32_t ea, uint8_t* ls, uint8_t* mem, uint32_t cfg)
+    spu_context* ctx, uint32_t ea, uint32_t cfg)
 {
     if (__builtin_expect(
             __atomic_load_n(&ctx->resv_valid, __ATOMIC_ACQUIRE) &&
             ctx->resv_ea == ea &&
             (cfg & SPU_CH_CFG_LLAR_FAST) != 0u &&
-            !(spu_ch_load_int_v(&g_abx) & 0x400000), 1) &&
-        spu_line_eq_and_copy_128_if_eq(ls, mem, ctx->resv_line)) {
-        if (__builtin_expect(spu_ch_load_int_v(&g_yz_lockstep_on) == 1, 0)) {
-            spu_atomic_getllar_tick_fast(ctx, ea, cfg);
+            !(spu_ch_load_int_v(&g_abx) & 0x400000), 1)) {
+        uint8_t* const mem = vm_base + ea;
+        uint8_t* const ls = ctx->ls + (ctx->mfc_lsa & SPU_LS_MASK);
+        if (spu_line_eq_and_copy_128_if_eq(ls, mem, ctx->resv_line)) {
+            if (__builtin_expect(spu_ch_load_int_v(&g_yz_lockstep_on) == 1, 0)) {
+                spu_atomic_getllar_tick_fast(ctx, ea, cfg);
+                return;
+            }
+            ctx->atomic_stat = 4;
+            spu_getllar_backoff_fast(ctx, ea, cfg);
             return;
         }
-        ctx->atomic_stat = 4;
-        spu_getllar_backoff_fast(ctx, ea, cfg);
-        return;
     }
-    spu_atomic_getllar_reserve_fast(ctx, ea, ls, mem, cfg);
+    spu_atomic_getllar_reserve_fast(ctx, ea, cfg);
 }
 
 static __attribute__((noinline)) void spu_atomic_putllc_fast(
-    spu_context* ctx, uint32_t ea, uint8_t* ls, uint8_t* mem, uint32_t cfg)
+    spu_context* ctx, uint32_t ea)
 {
     /* If no live reservation exists, no peer notify can be in flight for it:
      * fail immediately without taking the stripe lock. */
@@ -1895,17 +1933,51 @@ static __attribute__((noinline)) void spu_atomic_putllc_fast(
     spu_lockline_lock_ea(ea);
     int ok = 0;
     if (__builtin_expect(ctx->resv_valid && ctx->resv_ea == ea, 1)) {
-        if (__builtin_expect((cfg & SPU_CH_CFG_PUTLLC_DIFF_OFF) != 0u, 0)) {
-            if (spu_line_eq_128(mem, ctx->resv_line)) {
-                if (__builtin_expect(g_dep_trace_enabled != 0, 0))
-                    dep_note_span(ea, mem, ls, 128, 1, ctx->pc, (uint32_t)ctx->image_id << 16);
-                spu_line_copy_128(mem, ls);
-                ok = 1;
-            }
-        } else {
-            const uint64_t ed = spu_line_eq_diff32_128(mem, ls, ctx->resv_line);
-            if (__builtin_expect(ed != 0u, 1))
-                ok = spu_putllc_commit_diff_fast(mem, ls, ctx->resv_line, (uint32_t)(ed >> 1));
+        uint8_t* const ls = ctx->ls + (ctx->mfc_lsa & SPU_LS_MASK);
+        uint8_t* const mem = vm_base + ea;
+        const uint64_t ed = spu_line_eq_diff32_128(mem, ls, ctx->resv_line);
+        if (__builtin_expect(ed != 0u, 1))
+            ok = spu_putllc_commit_diff_fast(mem, ls, ctx->resv_line, (uint32_t)(ed >> 1));
+    }
+    __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
+    spu_coh_release_locked(ctx, ea);
+    if (__builtin_expect(ok, 1)) {
+        spu_coh_notify_write(ea);
+        ctx->atomic_stat = 0;
+    } else {
+        ctx->atomic_stat = 1;
+    }
+    spu_lockline_unlock_ea(ea);
+    if (ok) {
+        extern unsigned char g_rsx_watch_pg[]; extern void rsx_watch_on_write(uint32_t, uint32_t);
+        if (__builtin_expect(g_rsx_watch_pg[ea >> 12] == 1u, 0)) rsx_watch_on_write(ea, 128u);
+        if (__builtin_expect(g_spu_line_commit_hook != NULL, 0))
+            g_spu_line_commit_hook(ea);
+        extern volatile uint32_t g_ftl_line; extern void ps3_ftl(int, uint32_t, uint32_t);
+        if (__builtin_expect(g_ftl_line + 1u > 1u && ea == g_ftl_line, 0))
+            ps3_ftl(4, ea, MFC_PUTLLC_CMD);
+    }
+}
+/* SPU_PUTLLC_DIFF=0 diagnostic mode: old unconditional 128-byte memcpy after
+ * the line compare. Out of line so the default CAS path checks no mode flag
+ * while holding the stripe lock. */
+static __attribute__((noinline)) void spu_atomic_putllc_memcpy_fast(
+    spu_context* ctx, uint32_t ea)
+{
+    if (__builtin_expect(!__atomic_load_n(&ctx->resv_valid, __ATOMIC_ACQUIRE), 0)) {
+        ctx->atomic_stat = 1;
+        return;
+    }
+    spu_lockline_lock_ea(ea);
+    int ok = 0;
+    if (__builtin_expect(ctx->resv_valid && ctx->resv_ea == ea, 1)) {
+        uint8_t* const ls = ctx->ls + (ctx->mfc_lsa & SPU_LS_MASK);
+        uint8_t* const mem = vm_base + ea;
+        if (spu_line_eq_128(mem, ctx->resv_line)) {
+            if (__builtin_expect(g_dep_trace_enabled != 0, 0))
+                dep_note_span(ea, mem, ls, 128, 1, ctx->pc, (uint32_t)ctx->image_id << 16);
+            spu_line_copy_128(mem, ls);
+            ok = 1;
         }
     }
     __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
@@ -1929,9 +2001,11 @@ static __attribute__((noinline)) void spu_atomic_putllc_fast(
 }
 
 static __attribute__((noinline)) void spu_atomic_putlluc_fast(
-    spu_context* ctx, uint32_t ea, uint8_t* ls, uint8_t* mem)
+    spu_context* ctx, uint32_t ea)
 {
     spu_lockline_lock_ea(ea);
+    uint8_t* const ls = ctx->ls + (ctx->mfc_lsa & SPU_LS_MASK);
+    uint8_t* const mem = vm_base + ea;
     spu_line_copy_128(mem, ls);
     spu_coh_notify_write(ea);
     __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
@@ -1961,18 +2035,19 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_fast(spu_context
                              ((g_vm_page_bitmap[pg >> 3] >> (pg & 7u)) & 1u) == 0u, 0))
             return 0;
     }
-    uint8_t* const ls = ctx->ls + (ctx->mfc_lsa & SPU_LS_MASK);
-    uint8_t* const mem = vm + ea;
     if (__builtin_expect(cmd == MFC_GETLLAR_CMD, 1)) {
-        spu_atomic_getllar_fast(ctx, ea, ls, mem, cfg);
+        spu_atomic_getllar_fast(ctx, ea, cfg);
         return 1;
     }
     if (cmd == MFC_PUTLLC_CMD) {
-        spu_atomic_putllc_fast(ctx, ea, ls, mem, cfg);
+        if (__builtin_expect((cfg & SPU_CH_CFG_PUTLLC_DIFF_OFF) != 0u, 0))
+            spu_atomic_putllc_memcpy_fast(ctx, ea);
+        else
+            spu_atomic_putllc_fast(ctx, ea);
         return 1;
     }
     if ((cmd & ~0x08u) == MFC_PUTLLUC_CMD) {
-        spu_atomic_putlluc_fast(ctx, ea, ls, mem);
+        spu_atomic_putlluc_fast(ctx, ea);
         return 1;
     }
     return 0;
@@ -2428,6 +2503,15 @@ static __attribute__((noinline)) void spu_put_post_copy_slow(
     void (*const put_hook)(uint32_t, uint32_t) = g_spu_put_hook;
     if (put_hook != NULL) put_hook(ea, sz);
 }
+/* Single-line tail: keeps only ctx/a0/need_notify live across the copy, and
+ * reloads the transfer EA/size from ctx (unchanged by the channel op). */
+static __attribute__((noinline)) void spu_put_post_copy_line_slow(
+    spu_context* ctx, uint32_t a0, int need_notify)
+{
+    if (need_notify) spu_coh_notify_span_slow(ctx, a0, a0);
+    void (*const put_hook)(uint32_t, uint32_t) = g_spu_put_hook;
+    if (put_hook != NULL) put_hook(ctx->mfc_eal, ctx->mfc_size);
+}
 /* Wave 45A: lean MFC_Cmd fast path (no redundant wf/ab_mask/channel checks, u32 arg only,
  * GETL/PUTL outlined to keep GET/PUT/atomic tight in Zen 2's 32 KiB L1i).
  * Wave 57C: GET/PUT share one hoisted validation block (bounds, eah/list-stall,
@@ -2459,24 +2543,44 @@ static __attribute__((noinline)) void spu_wrch_mfc_plain_get_fast(
     }
     spu_wrch_mfc_cmd_slow(ctx, v);
 }
+static __attribute__((noinline)) void spu_wrch_mfc_plain_put_span_fast(
+    spu_context* ctx, uint32_t v, uint32_t ea, uint32_t sz, uint32_t a0, uint32_t a1)
+{
+    extern uint8_t g_vm_page_bitmap[65536 / 8];
+    if (__builtin_expect(!spu_ch_range_reserved_fast(a0, a1), 1) &&
+        __builtin_expect(mfc_pg_range_ok(g_vm_page_bitmap, ea, sz), 1)) {
+        const uint32_t m_lsa = ctx->mfc_lsa & SPU_LS_MASK;
+        spu_ch_dma_copy(vm_base + ea, ctx->ls + m_lsa, sz);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        const int need_notify = spu_ch_range_reserved_fast(a0, a1);
+        if (__builtin_expect(need_notify | (g_spu_put_hook != NULL), 0))
+            spu_put_post_copy_slow(ctx, ea, sz, a0, a1, need_notify);
+        return;
+    }
+    spu_wrch_mfc_cmd_slow(ctx, v);
+}
 static __attribute__((noinline)) void spu_wrch_mfc_plain_put_fast(
     spu_context* ctx, uint32_t v, uint32_t cfg)
 {
     extern uint8_t g_vm_page_bitmap[65536 / 8];
     extern uint32_t g_barrier_sync_watch;
-    const uint32_t m_lsa = ctx->mfc_lsa & SPU_LS_MASK;
     const uint32_t ea = ctx->mfc_eal;
     const uint32_t sz = ctx->mfc_size;
     if (__builtin_expect(g_barrier_sync_watch == 0u && spu_fast_runtime_cfg(cfg), 1)) {
         const uint32_t a0 = ea & ~127u;
         const uint32_t a1 = (ea + sz - 1u) & ~127u;
-        if (__builtin_expect(!spu_coh_range_reserved_fast(a0, a1), 1) &&
+        if (__builtin_expect(a0 != a1 || sz > 128u, 0)) {
+            spu_wrch_mfc_plain_put_span_fast(ctx, v, ea, sz, a0, a1);
+            return;
+        }
+        if (__builtin_expect(!spu_ch_line_reserved_fast(a0), 1) &&
             __builtin_expect(mfc_pg_range_ok(g_vm_page_bitmap, ea, sz), 1)) {
+            const uint32_t m_lsa = ctx->mfc_lsa & SPU_LS_MASK;
             spu_ch_dma_copy(vm_base + ea, ctx->ls + m_lsa, sz);
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            const int need_notify = spu_coh_range_reserved_fast(a0, a1);
+            const int need_notify = spu_ch_line_reserved_fast(a0);
             if (__builtin_expect(need_notify | (g_spu_put_hook != NULL), 0))
-                spu_put_post_copy_slow(ctx, ea, sz, a0, a1, need_notify);
+                spu_put_post_copy_line_slow(ctx, a0, need_notify);
             return;
         }
     }
@@ -2524,7 +2628,7 @@ static __attribute__((noinline)) void spu_wrch_mfc_cmd_fast(
     spu_context* ctx, uint32_t v, uint32_t cfg)
 {
     if (__builtin_expect(!g_spu_lp.on, 1)) {
-        if (((v - 0x40u) <= 2u) | ((v - 0x20u) <= 2u)) {
+        if (((v - 0x20u) & ~0x20u) <= 2u) {
             spu_wrch_mfc_plain_fast(ctx, v, cfg);
             return;
         }
@@ -2532,7 +2636,7 @@ static __attribute__((noinline)) void spu_wrch_mfc_cmd_fast(
             spu_wrch_mfc_atomic_dispatch(ctx, v, cfg);
             return;
         }
-        if (((v - 0x44u) <= 2u) | ((v - 0x24u) <= 2u)) {
+        if (((v - 0x24u) & ~0x20u) <= 2u) {
             spu_wrch_mfc_list_fast(ctx, v, cfg);
             return;
         }
@@ -2567,6 +2671,14 @@ static inline __attribute__((always_inline)) void spu_list_prefetch_next(
  * Each keeps a single copy of the inline DMA copy (instead of both loops
  * sharing one large frame), while the shared validation stays in the leaf
  * dispatcher below. */
+/* Rare per-element DMA fallback for the list fast loops. Out of line so the
+ * inlined mfc_do_transfer fast/legacy validation machinery does not bloat the
+ * vector-copy loops or spill their invariants. */
+static __attribute__((noinline, cold)) int spu_list_elem_fallback(
+    spu_context* ctx, uint32_t transfer_lsa, uint32_t eal, uint32_t xfer_size, uint32_t base_cmd)
+{
+    return mfc_do_transfer(ctx, transfer_lsa, (uint64_t)eal, xfer_size, base_cmd);
+}
 static __attribute__((noinline)) void spu_wrch_mfc_list_get_fast(
     spu_context* ctx, uint32_t v)
 {
@@ -2615,8 +2727,8 @@ static __attribute__((noinline)) void spu_wrch_mfc_list_get_fast(
                 done = 1;
             }
             if (__builtin_expect(!done, 0)) {
-                int rc = mfc_do_transfer(ctx, transfer_lsa, (uint64_t)eal, xfer_size, base_cmd);
-                if (rc != 0) return;
+                if (spu_list_elem_fallback(ctx, transfer_lsa, eal, xfer_size, base_cmd) != 0)
+                    return;
             }
             dest_lsa = (dest_lsa & ~15u) + ((xfer_size + 15u) & ~15u);
         }
@@ -2665,10 +2777,10 @@ static __attribute__((noinline)) void spu_wrch_mfc_list_put_fast(
                     mfc_pg_range_ok(pg_bm, eal, xfer_size), 1)) {
                 const uint32_t a0 = eal & ~127u;
                 const uint32_t a1 = (eal + xfer_size - 1u) & ~127u;
-                if (__builtin_expect(!spu_coh_range_reserved_fast(a0, a1), 1)) {
+                if (__builtin_expect(!spu_ch_range_reserved_fast(a0, a1), 1)) {
                     spu_ch_dma_copy(vm + eal, ls_base + transfer_lsa, xfer_size);
                     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                    if (__builtin_expect(spu_coh_range_reserved_fast(a0, a1), 0))
+                    if (__builtin_expect(spu_ch_range_reserved_fast(a0, a1), 0))
                         spu_coh_notify_span_slow(ctx, a0, a1);
                     if (__builtin_expect(dmastat, 0)) {
                         g_spu_dmastat.n_put++;
@@ -2680,8 +2792,8 @@ static __attribute__((noinline)) void spu_wrch_mfc_list_put_fast(
                 }
             }
             if (__builtin_expect(!done, 0)) {
-                int rc = mfc_do_transfer(ctx, transfer_lsa, (uint64_t)eal, xfer_size, base_cmd);
-                if (rc != 0) return;
+                if (spu_list_elem_fallback(ctx, transfer_lsa, eal, xfer_size, base_cmd) != 0)
+                    return;
             }
             dest_lsa = (dest_lsa & ~15u) + ((xfer_size + 15u) & ~15u);
         }
@@ -2798,58 +2910,60 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
             (&ctx->mfc_lsa)[slot] = v & mask;
             return;
         }
-        if (channel == MFC_WrTagUpdate) {
+        if (channel >= SPU_WrOutMbox) {
+            /* Outbound mailbox writes are one of the most frequent channel ops in
+             * SPU workers. Handle the plain (non-diagnostic, non-LANEPROF) case here
+             * instead of paying the slow frame + per-channel cold diagnostics; the
+             * raw-SPU backpressure loop is kept identical. One TLS read covers both
+             * mailbox channels below. */
+            const int lp_on = g_spu_lp.on;
+            if (channel == SPU_WrOutMbox) {
+                if (__builtin_expect(!(cfg & SPU_CH_CFG_MBOX_DIAG) && !lp_on, 1)) {
+                    if (__builtin_expect(ctx->ls != ctx->ls_store, 0)) {
+                        spu_wrch_outmbox_raw(ctx, v);
+                        return;
+                    }
+                    spu_channel_write(&ctx->ch_out_mbox, v);
+                    return;
+                }
+            } else if (channel == SPU_WrOutIntrMbox) {
+                if (__builtin_expect(!(cfg & SPU_CH_CFG_MBOXTRACE) && !lp_on, 1)) {
+                    if (__builtin_expect(g_spu_user_event_hook == NULL &&
+                                         g_spu_out_mbox_hook == NULL, 1)) {
+                        spu_channel_write(&ctx->ch_out_intr_mbox, v);
+                        return;
+                    }
+                    spu_wrch_outintr_fast(ctx, v);
+                    return;
+                }
+            }
+        } else if (channel == MFC_WrTagUpdate) {
             if (__builtin_expect((ctx->list_stall_mask | (ctx->event_mask & 1u)) == 0u, 1)) {
                 ctx->mfc_tag_status = ctx->mfc_tag_mask;
                 return;
             }
             spu_wrch_tag_update_ev(ctx, value, cfg);
             return;
-        }
-        /* Wave 52: pm_wwsjob::2BF0 writes SPU_WrEventMask on every policy-module run
-         * (~3.1M/10s on w3 alone, plus w0/w6/w9/w10). Avoid spu_wrch_slow/impl frame. */
-        if (channel == SPU_WrEventMask) {
-            ctx->event_mask = v;
-            return;
-        }
-        /* Outbound mailbox writes are one of the most frequent channel ops in
-         * SPU workers. Handle the plain (non-diagnostic, non-LANEPROF) case here
-         * instead of paying the slow frame + per-channel cold diagnostics; the
-         * raw-SPU backpressure loop is kept identical. One TLS read covers both
-         * mailbox channels below. */
-        const int lp_on = g_spu_lp.on;
-        if (channel == SPU_WrOutMbox) {
-            if (__builtin_expect(!(cfg & SPU_CH_CFG_MBOX_DIAG) && !lp_on, 1)) {
-                if (__builtin_expect(ctx->ls != ctx->ls_store, 0)) {
-                    spu_wrch_outmbox_raw(ctx, v);
-                    return;
-                }
-                spu_channel_write(&ctx->ch_out_mbox, v);
+        } else if (channel <= SPU_WrEventAck) {
+            /* Wave 52: pm_wwsjob::2BF0 writes SPU_WrEventMask on every policy-module run
+             * (~3.1M/10s on w3 alone, plus w0/w6/w9/w10). Avoid spu_wrch_slow/impl frame. */
+            if (channel == SPU_WrEventMask) {
+                ctx->event_mask = v;
                 return;
             }
-        }
-        if (channel == SPU_WrOutIntrMbox) {
-            if (__builtin_expect(!(cfg & SPU_CH_CFG_MBOXTRACE) && !lp_on, 1)) {
-                if (__builtin_expect(g_spu_user_event_hook == NULL &&
-                                     g_spu_out_mbox_hook == NULL, 1)) {
-                    spu_channel_write(&ctx->ch_out_intr_mbox, v);
-                    return;
-                }
-                spu_wrch_outintr_fast(ctx, v);
+            if (channel == SPU_WrEventAck) {
+                __atomic_fetch_and(&ctx->event_status, ~v, __ATOMIC_SEQ_CST);
                 return;
             }
-        }
-        if (channel == SPU_WrEventAck) {
-            __atomic_fetch_and(&ctx->event_status, ~v, __ATOMIC_SEQ_CST);
-            return;
-        }
-        if (channel == SPU_WrSRR0) {
-            ctx->srr0 = v;
-            return;
-        }
-        if (channel == SPU_WrDec) {
-            spu_wrch_dec_fast(ctx, v);
-            return;
+        } else if (channel >= SPU_WrDec && channel <= SPU_WrSRR0) {
+            if (channel == SPU_WrSRR0) {
+                ctx->srr0 = v;
+                return;
+            }
+            if (channel == SPU_WrDec) {
+                spu_wrch_dec_fast(ctx, v);
+                return;
+            }
         }
     }
     /* Do NOT use __attribute__((musttail)) here: under Windows x64 ABI + ThinLTO
@@ -3155,57 +3269,62 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
     const uint32_t cfg = (uint32_t)spu_ch_load_int(&s_spu_ch_cfg);
     if (__builtin_expect(cfg == 0u, 0)) return spu_rdch_cfg0(ctx, channel);
     if (__builtin_expect((cfg & SPU_CH_CFG_RDCH_FAST) != 0u, 1)) {
-        if (channel == MFC_RdTagStat)          return spu_ch_ret_u32(ctx->mfc_tag_status);
-        if (channel == MFC_RdAtomicStat)       return spu_ch_ret_u32(ctx->atomic_stat);
-        if (channel == MFC_RdTagMask)          return spu_ch_ret_u32(ctx->mfc_tag_mask);
-        if (channel == SPU_RdDec) {
+        /* Split the fast reads into small channel ranges instead of one dense
+         * 8..27 if-chain, so both GCC and clang keep this a direct compare tree
+         * instead of an indirect jump table. MFC/decrementer reads stay ahead
+         * of the TLS LANEPROF load. */
+        if (channel >= MFC_RdTagStat && channel <= MFC_RdAtomicStat) {
+            if (channel == MFC_RdTagStat)          return spu_ch_ret_u32(ctx->mfc_tag_status);
+            if (channel == MFC_RdAtomicStat)       return spu_ch_ret_u32(ctx->atomic_stat);
+            if (channel == MFC_RdListStallStat) {
+                uint32_t m = ctx->list_stall_stat;
+                ctx->list_stall_stat = 0;
+                return spu_ch_ret_u32(m);
+            }
+        } else if (channel >= SPU_RdDec && channel <= MFC_RdTagMask) {
+            if (channel == MFC_RdTagMask)          return spu_ch_ret_u32(ctx->mfc_tag_mask);
+            if (channel == SPU_RdDec) {
 #if (defined(_WIN32) || defined(__linux__)) && (defined(__x86_64__) || defined(_M_X64)) && defined(__SIZEOF_INT128__)
-            if (__builtin_expect(__atomic_load_n(&s_spu_tsc_state, __ATOMIC_ACQUIRE) == 2, 1)) {
-                const uint64_t now = (uint64_t)(((unsigned __int128)__builtin_ia32_rdtsc() * s_spu_tsc_mult) >> 32);
-                if (__builtin_expect(!ctx->dec_base_ns, 0)) ctx->dec_base_ns = now;
-                const uint64_t elapsed = now - ctx->dec_base_ns;
-                const uint32_t ticks = (uint32_t)((elapsed * 798ull) / 10000ull);
-                return spu_ch_ret_u32(ctx->decrementer - ticks);
-            }
+                if (__builtin_expect(__atomic_load_n(&s_spu_tsc_state, __ATOMIC_ACQUIRE) == 2, 1)) {
+                    const uint64_t now = (uint64_t)(((unsigned __int128)__builtin_ia32_rdtsc() * s_spu_tsc_mult) >> 32);
+                    if (__builtin_expect(!ctx->dec_base_ns, 0)) ctx->dec_base_ns = now;
+                    const uint64_t elapsed = now - ctx->dec_base_ns;
+                    const uint32_t ticks = (uint32_t)((elapsed * 798ull) / 10000ull);
+                    return spu_ch_ret_u32(ctx->decrementer - ticks);
+                }
 #endif
-            return spu_rddec_slow(ctx);
-        }
-        if (channel == MFC_RdListStallStat) {
-            uint32_t m = ctx->list_stall_stat;
-            ctx->list_stall_stat = 0;
-            return spu_ch_ret_u32(m);
-        }
-        /* SPU_RdEventStat and the producer-fed mailbox/signal reads were still
-         * taking the slow frame even with no diagnostics active. Keep the
-         * LANEPROF and empty-blocking cases on the old path; already-ready reads
-         * (including raw SPU threads with forced channel blocking) stay here. */
-        /* One TLS read covers the three producer-fed reads below; the MFC and
-         * decrementer returns above never touch it. */
-        const int lp_on = g_spu_lp.on;
-        if (channel == SPU_RdEventStat) {
-            if (__builtin_expect(!lp_on, 1)) {
-                if (__builtin_expect((ctx->event_mask & 0x400u) != 0u && ctx->resv_valid != 0, 0))
-                    return spu_rdch_eventstat_slow(ctx, cfg);
-                if (__builtin_expect(!spu_ch_block_active(cfg) ||
-                                     (ctx->event_status & ctx->event_mask) != 0u, 1))
-                    return spu_ch_ret_u32(ctx->event_status);
+                return spu_rddec_slow(ctx);
             }
-        }
-        if (channel == SPU_RdInMbox) {
-            if (__builtin_expect(!lp_on &&
-                (!spu_ch_block_active(cfg) ||
-                 ctx->rcv_evt_n > 0 || ctx->ch_in_mbox.count != 0), 1)) {
-                uint32_t v;
-                if (ctx->rcv_evt_n > 0) { v = ctx->rcv_evt[ctx->rcv_evt_i++]; ctx->rcv_evt_n--; }
-                else v = spu_channel_read(&ctx->ch_in_mbox);
-                return spu_ch_ret_u32(v);
+        } else {
+            /* SPU_RdEventStat and the producer-fed mailbox/signal reads were still
+             * taking the slow frame even with no diagnostics active. Keep the
+             * LANEPROF and empty-blocking cases on the old path; already-ready reads
+             * (including raw SPU threads with forced channel blocking) stay here.
+             * One TLS read covers the three producer-fed reads below. */
+            const int lp_on = g_spu_lp.on;
+            if (channel == SPU_RdEventStat) {
+                if (__builtin_expect(!lp_on, 1)) {
+                    if (__builtin_expect((ctx->event_mask & 0x400u) != 0u && ctx->resv_valid != 0, 0))
+                        return spu_rdch_eventstat_slow(ctx, cfg);
+                    if (__builtin_expect(!spu_ch_block_active(cfg) ||
+                                         (ctx->event_status & ctx->event_mask) != 0u, 1))
+                        return spu_ch_ret_u32(ctx->event_status);
+                }
+            } else if (channel == SPU_RdInMbox) {
+                if (__builtin_expect(!lp_on &&
+                    (!spu_ch_block_active(cfg) ||
+                     ctx->rcv_evt_n > 0 || ctx->ch_in_mbox.count != 0), 1)) {
+                    uint32_t v;
+                    if (ctx->rcv_evt_n > 0) { v = ctx->rcv_evt[ctx->rcv_evt_i++]; ctx->rcv_evt_n--; }
+                    else v = spu_channel_read(&ctx->ch_in_mbox);
+                    return spu_ch_ret_u32(v);
+                }
+            } else if (channel == SPU_RdSigNotify1 || channel == SPU_RdSigNotify2) {
+                if (__builtin_expect(!lp_on &&
+                    (!spu_ch_block_active(cfg) ||
+                     ctx->ch_sig_notify[channel - SPU_RdSigNotify1].count != 0), 1))
+                    return spu_ch_ret_u32(spu_channel_read(&ctx->ch_sig_notify[channel - SPU_RdSigNotify1]));
             }
-        }
-        if (channel == SPU_RdSigNotify1 || channel == SPU_RdSigNotify2) {
-            if (__builtin_expect(!lp_on &&
-                (!spu_ch_block_active(cfg) ||
-                 ctx->ch_sig_notify[channel - SPU_RdSigNotify1].count != 0), 1))
-                return spu_ch_ret_u32(spu_channel_read(&ctx->ch_sig_notify[channel - SPU_RdSigNotify1]));
         }
     }
     /* Do NOT use __attribute__((musttail)) here (same Win64 x64 indirect u128
@@ -3456,36 +3575,39 @@ static __attribute__((noinline)) uint32_t spu_rchcnt_mfc_cmd_slow(spu_context* c
 static inline __attribute__((always_inline)) uint32_t spu_rchcnt_special(
     spu_context* ctx, uint32_t channel)
 {
-    /* Flat if/else chain avoids GCC indirect jump-table mispredicts across polled channels.
-     * Cold call-outs are tail returns so this stays a leaf (no stack frame). */
+    /* Split at 28 so the hot mailbox polls (ch28-30) form a tiny branch chain
+     * and the compiler does not merge the whole special set into a 31-entry
+     * indirect jump table. Cold call-outs tail-return, keeping this a leaf. */
+    if (channel >= SPU_WrOutMbox) {
+        if (channel == SPU_RdInMbox) {
+            /* Synchronous persistent-worker park: after its handshake the SPU polls
+             * the inbound mailbox for PPU commands; if empty and parking is armed,
+             * halt (longjmp out of spu_run_with_halt) instead of spinning forever. */
+            if (__builtin_expect(ctx->park_on_empty_inmbox && ctx->rcv_evt_n == 0 &&
+                                 ctx->ch_in_mbox.count == 0, 0))
+                return spu_rchcnt_inmbox_park_slow(ctx);
+            return (uint32_t)ctx->rcv_evt_n + ctx->ch_in_mbox.count;
+        }
+        if (channel == SPU_WrOutMbox)
+            return ctx->ch_out_mbox.count >= SPU_MBOX_DEPTH
+                 ? 0u : (uint32_t)(SPU_MBOX_DEPTH - ctx->ch_out_mbox.count);
+        return ctx->ch_out_intr_mbox.count >= SPU_INTR_MBOX_DEPTH
+             ? 0u : (uint32_t)(SPU_INTR_MBOX_DEPTH - ctx->ch_out_intr_mbox.count);
+    }
+    if (channel > 12u) {
+        if (channel == MFC_Cmd) {
+            spu_mfc_slot* s = t_mfc_slot;
+            if (__builtin_expect(ctx != NULL && s != NULL && s->ctx == ctx, 1))
+                return MFC_QUEUE_DEPTH - s->mfc.queue_count;
+            return spu_rchcnt_mfc_cmd_slow(ctx);
+        }
+        return ctx->list_stall_stat ? 1 : 0;  /* MFC_RdListStallStat */
+    }
     if (channel == SPU_RdEventStat) {
         if (__builtin_expect((ctx->event_mask & 0x400u) != 0u && ctx->resv_valid != 0, 0))
             return spu_rchcnt_eventstat_slow(ctx);
         return (ctx->event_status & ctx->event_mask) != 0;
     }
-    if (channel == SPU_WrOutMbox)
-        return ctx->ch_out_mbox.count >= SPU_MBOX_DEPTH
-             ? 0u : (uint32_t)(SPU_MBOX_DEPTH - ctx->ch_out_mbox.count);
-    if (channel == SPU_RdInMbox) {
-        /* Synchronous persistent-worker park: after its handshake the SPU polls
-         * the inbound mailbox for PPU commands; if empty and parking is armed,
-         * halt (longjmp out of spu_run_with_halt) instead of spinning forever. */
-        if (__builtin_expect(ctx->park_on_empty_inmbox && ctx->rcv_evt_n == 0 &&
-                             ctx->ch_in_mbox.count == 0, 0))
-            return spu_rchcnt_inmbox_park_slow(ctx);
-        return (uint32_t)ctx->rcv_evt_n + ctx->ch_in_mbox.count;
-    }
-    if (channel == MFC_Cmd) {
-        spu_mfc_slot* s = t_mfc_slot;
-        if (__builtin_expect(ctx != NULL && s != NULL && s->ctx == ctx, 1))
-            return MFC_QUEUE_DEPTH - s->mfc.queue_count;
-        return spu_rchcnt_mfc_cmd_slow(ctx);
-    }
-    if (channel == MFC_RdListStallStat)
-        return ctx->list_stall_stat ? 1 : 0;
-    if (channel == SPU_WrOutIntrMbox)
-        return ctx->ch_out_intr_mbox.count >= SPU_INTR_MBOX_DEPTH
-             ? 0u : (uint32_t)(SPU_INTR_MBOX_DEPTH - ctx->ch_out_intr_mbox.count);
     if (channel == SPU_RdSigNotify1)
         return ctx->ch_sig_notify[0].count;
     return ctx->ch_sig_notify[1].count;  /* SPU_RdSigNotify2 */
